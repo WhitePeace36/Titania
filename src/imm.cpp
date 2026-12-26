@@ -238,26 +238,26 @@ void imc_unref_unwind(void *p)
 {
     imc *c = (imc *)p;
     if (!c) return;
-    tt::ScopedLock l(imm_lock);
+    tt_mutex_lock_plain(&imm_lock);
     if (--c->refs == 0) {
         deferred_del_imcs.push_back(c);
         has_deferred_imm.store(true, std::memory_order_release);
     }
+    tt_mutex_unlock_plain(&imm_lock);
 }
 
 void drop_imc_snap_unwind(void *p)
 {
     auto *v = (std::vector<imc *> *)p;
     if (!v) return;
-    {
-        tt::ScopedLock l(imm_lock);
-        for (imc *c : *v) {
-            if (--c->refs == 0) {
-                deferred_del_imcs.push_back(c);
-                has_deferred_imm.store(true, std::memory_order_release);
-            }
+    tt_mutex_lock_plain(&imm_lock);
+    for (imc *c : *v) {
+        if (--c->refs == 0) {
+            deferred_del_imcs.push_back(c);
+            has_deferred_imm.store(true, std::memory_order_release);
         }
     }
+    tt_mutex_unlock_plain(&imm_lock);
     delete v;
 }
 imc *default_imc_for_locked(DWORD tid)
@@ -643,8 +643,10 @@ bool tt_imm_is_ime_window(HWND h)
 
 static void clear_creating_ime_tid_unwind(void *tid)
 {
-    tt::ScopedLock l(imm_lock);
+    if (!tid) return;
+    tt_mutex_lock_plain(&imm_lock);
     creating_ime_tids.erase((DWORD)(uintptr_t)tid);
+    tt_mutex_unlock_plain(&imm_lock);
 }
 
 static HWND create_default_ime_wnd_for_current_thread(void)
@@ -1752,11 +1754,12 @@ struct ime_mod_guard {
     {
         DWORD target_kl = (DWORD)(uintptr_t)hkl;
         if (!target_kl) return;
-        tt::ScopedLock l(imm_lock);
+        tt_mutex_lock_plain(&imm_lock);
         if (HINSTANCE to_free = release_in_use_locked(target_kl)) {
             deferred_unload_imes.push_back({ target_kl, to_free });
             has_deferred_imm.store(true, std::memory_order_release);
         }
+        tt_mutex_unlock_plain(&imm_lock);
     }
 
     static void detach_ui_windows_for_hkl(DWORD kl_target)
@@ -3544,11 +3547,13 @@ static void unlock_imc_unwind(void *arg)
     imc *p = (imc *)arg;
     if (!p) return;
     imc *del = nullptr;
-    {
-        tt::ScopedLock l(imm_lock);
-        unlock_imc_locked(p, &del);
+    tt_mutex_lock_plain(&imm_lock);
+    unlock_imc_locked(p, &del);
+    if (del) {
+        deferred_del_imcs.push_back(del);
+        has_deferred_imm.store(true, std::memory_order_release);
     }
-    if (del) delete_imc(del);
+    tt_mutex_unlock_plain(&imm_lock);
 }
 
 static INPUTCONTEXT_ *lock_imc_impl(void *himc, bool require_ime_wnd)
@@ -3774,9 +3779,16 @@ static WINAPI BOOL tt_ImmProcessKey(HWND hWnd, void *hKL, UINT vKey, LPARAM lKey
     if (!g.acquire(hKL)) return FALSE;
     auto fn = (BOOL (WINAPI *)(void *, UINT, LPARAM, BYTE *))g.proc("ImeProcessKey");
     if (!fn) return FALSE;
-    BYTE kstate[256] = {};
-    if (auto gks = api<BOOL (WINAPI *)(BYTE *)>("user32", "GetKeyboardState")) gks(kstate);
-    BOOL r = fn(c.get(), vKey, lKeyData, kstate);
+    struct KstateScratch { BYTE kstate[256]; };
+    BOOL r = FALSE;
+    {
+        tt::GuestScratch<KstateScratch> ks;
+        if (!ks) return FALSE;
+        memset(ks->kstate, 0, sizeof(ks->kstate));
+        tt::UnwindUndo ks_undo(ks.heap ? (void *)ks.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
+        if (auto gks = api<BOOL (WINAPI *)(BYTE *)>("user32", "GetKeyboardState")) gks(ks->kstate);
+        r = fn(c.get(), vKey, lKeyData, ks->kstate);
+    }
     if (r) {
         tt::ScopedLock l(imm_lock);
         c->last_vk = vKey;
@@ -3860,29 +3872,37 @@ static WINAPI BOOL tt_ImmTranslateMessage(HWND hWnd, UINT msg, WPARAM wParam, LP
     if (!g.acquire(hkl)) return FALSE;
     auto fn = (UINT (WINAPI *)(UINT, UINT, BYTE *, TRANSMSGLIST_ *, UINT, void *))g.proc("ImeToAsciiEx");
     if (!fn) return FALSE;
-    BYTE kstate[256] = {};
-    if (auto gks = api<BOOL (WINAPI *)(BYTE *)>("user32", "GetKeyboardState")) gks(kstate);
+    struct ImmTransScratch {
+        BYTE kstate[256];
+        WCHAR ch[4];
+        TRANSMSGLIST_ list;
+    };
+    tt::GuestScratch<ImmTransScratch> sc;
+    if (!sc) return FALSE;
+    memset(sc->kstate, 0, sizeof(sc->kstate));
+    memset(sc->ch, 0, sizeof(sc->ch));
+    memset(&sc->list, 0, sizeof(sc->list));
+    tt::UnwindUndo sc_undo(sc.heap ? (void *)sc.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
+    if (auto gks = api<BOOL (WINAPI *)(BYTE *)>("user32", "GetKeyboardState")) gks(sc->kstate);
     UINT vkey = orig_vk;
     UINT vsc = (UINT)((lParam >> 16) & 0xFFFFu);
     if ((g.info.fdwProperty & IME_PROP_KBD_CHAR_FIRST_) && !(vsc & 0x8000u)) {
-        WCHAR ch[4] = {};
         auto tu = api<int (WINAPI *)(UINT, UINT, const BYTE *, LPWSTR, int, UINT, void *)>("user32", "ToUnicodeEx");
         if (tu) {
-            int r = tu(orig_vk, vsc & 0xFFu, kstate, ch, 4, 0, hkl);
-            if (r <= 0) r = tu(orig_vk, vsc & 0xFFu, kstate, ch, 4, 0, (void *)(uintptr_t)0x04090409u);
-            if (r == 1 && ch[0]) vkey = (orig_vk & 0xFFFFu) | ((UINT)ch[0] << 16);
+            int r = tu(orig_vk, vsc & 0xFFu, sc->kstate, sc->ch, 4, 0, hkl);
+            if (r <= 0) r = tu(orig_vk, vsc & 0xFFu, sc->kstate, sc->ch, 4, 0, (void *)(uintptr_t)0x04090409u);
+            if (r == 1 && sc->ch[0]) vkey = (orig_vk & 0xFFFFu) | ((UINT)sc->ch[0] << 16);
         }
     }
-    TRANSMSGLIST_ list{};
-    list.uMsgCount = 256;
-    UINT count = fn(vkey, vsc, kstate, &list, 0, c.get());
+    sc->list.uMsgCount = 256;
+    UINT count = fn(vkey, vsc, sc->kstate, &sc->list, 0, c.get());
     if (count == 0 || count == ~0u || count > 256u) return FALSE;
     bool ime_u = (g.info.fdwProperty & IME_PROP_UNICODE_) != 0;
     auto post_w = api<BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("user32", "PostMessageW");
     auto post_a = api<BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("user32", "PostMessageA");
     for (UINT i = 0; i < count; i++) {
-        if (ime_u || !post_a) post_w(hWnd, list.TransMsg[i].message, list.TransMsg[i].wParam, list.TransMsg[i].lParam);
-        else post_a(hWnd, list.TransMsg[i].message, list.TransMsg[i].wParam, list.TransMsg[i].lParam);
+        if (ime_u || !post_a) post_w(hWnd, sc->list.TransMsg[i].message, sc->list.TransMsg[i].wParam, sc->list.TransMsg[i].lParam);
+        else post_a(hWnd, sc->list.TransMsg[i].message, sc->list.TransMsg[i].wParam, sc->list.TransMsg[i].lParam);
     }
     return TRUE;
 }

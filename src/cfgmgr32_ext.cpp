@@ -3576,7 +3576,7 @@ static void dq_worker_unwind(void *p)
     const DEVPROPERTY_ *props = nullptr;
     ULONG plen = 0;
     {
-        tt::ScopedLock l(ctx->mu);
+        tt_mutex_lock_plain(&ctx->mu);
         props = ctx->active_props;
         plen = ctx->active_props_len;
         ctx->active_props = nullptr;
@@ -3584,6 +3584,7 @@ static void dq_worker_unwind(void *p)
         ctx->worker_tid = 0;
         ctx->worker_done = true;
         pthread_cond_broadcast(&ctx->cv);
+        tt_mutex_unlock_plain(&ctx->mu);
     }
     if (props) free_materialized_props(plen, props);
     dq_release(ctx);

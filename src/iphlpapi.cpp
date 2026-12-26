@@ -1232,7 +1232,7 @@ void sub_call(mib_sub *s, void *row, int type)
 {
     static constexpr auto done = [](mib_sub *p) { tt_pin_drop(p); p->running--; pthread_cond_broadcast(&note_cond); };   /* under note_lock */
     /* an exception out of the initial notification (on the program's thread): CancelMibChangeNotify2 waited for good */
-    tt::UnwindUndo running_unwind(nullptr, [](void *p) { if (p) { tt::ScopedLock l(note_lock); done((mib_sub *)p); } }, true);
+    tt::UnwindUndo running_unwind(nullptr, [](void *p) { if (p) { tt_mutex_lock_plain(&note_lock); done((mib_sub *)p); tt_mutex_unlock_plain(&note_lock); } }, true);
     {
         tt::ScopedLock l(note_lock);
         if (s->cancelled || !tt_pin_add(s)) return;
@@ -1314,9 +1314,10 @@ void monitor_ended(void *p)
     if (HANDLE th = tt_thread_create_internal(64 << 10, monitor, p, 0, nullptr, &err)) { tt_handle_close(th); return; }
     close(((monitor_start *)p)->fd);
     delete (monitor_start *)p;
-    tt::ScopedLock l(note_lock);
+    tt_mutex_lock_plain(&note_lock);
     monitor_state = 0;   /* the next caller tries again */
     pthread_cond_broadcast(&note_cond);
+    tt_mutex_unlock_plain(&note_lock);
 }
 WINAPI DWORD monitor(void *arg)
 {
@@ -1681,7 +1682,7 @@ static DWORD subscribe(int kind, ULONG family, void *cb, void *ctx, BOOLEAN init
     /* Populate *out before publishing s into subs so an unwritable out cannot leak a live subscription
      * and callbacks (monitor or synchronous initial) always observe *out already set. */
     if (!tt_poke(out, (HANDLE)s)) { delete s; return ERR_INVALID_PARAMETER; }
-    tt::UnwindUndo on_unwind(nullptr, [](void *p) { if (p) { tt::ScopedLock l(note_lock); sub_unref_locked((mib_sub *)p); } }, true);
+    tt::UnwindUndo on_unwind(nullptr, [](void *p) { if (p) { tt_mutex_lock_plain(&note_lock); sub_unref_locked((mib_sub *)p); tt_mutex_unlock_plain(&note_lock); } }, true);
     {
         tt::ScopedLock l(note_lock);
         subs.push_back(s);

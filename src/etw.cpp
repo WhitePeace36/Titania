@@ -642,7 +642,7 @@ static void invoke_callbacks(const std::vector<PendingCallback> &cbs)
         void *ctx = nullptr;
         bool classic = false;
         ProviderSlot &p = providers[c.slot_idx];
-        tt::UnwindUndo slot_unwind(nullptr, [](void *slot) { if (slot) { tt::ScopedLock lock(etw_lock); callback_done_locked((ProviderSlot *)slot); } }, true);
+        tt::UnwindUndo slot_unwind(nullptr, [](void *slot) { if (slot) { tt_mutex_lock_plain(&etw_lock); callback_done_locked((ProviderSlot *)slot); tt_mutex_unlock_plain(&etw_lock); } }, true);
         {
             tt::ScopedLock lock(etw_lock);
             if (p.tag != c.slot_tag || !p.callback) continue;

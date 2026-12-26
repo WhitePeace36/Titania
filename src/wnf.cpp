@@ -212,15 +212,15 @@ bool start_watcher()
 void watcher_ended(void *)
 {
     bool again;
-    {
-        tt::ScopedLock l(sub_lock);
-        running = nullptr;
-        pthread_cond_broadcast(&sub_cond);
-        again = watcher_started = subs && !subs->empty() && !tt_process_is_terminating();
-    }
+    tt_mutex_lock_plain(&sub_lock);
+    running = nullptr;
+    pthread_cond_broadcast(&sub_cond);
+    again = watcher_started = subs && !subs->empty() && !tt_process_is_terminating();
+    tt_mutex_unlock_plain(&sub_lock);
     if (!again || start_watcher()) return;
-    tt::ScopedLock l(sub_lock);
+    tt_mutex_lock_plain(&sub_lock);
     watcher_started = false;
+    tt_mutex_unlock_plain(&sub_lock);
 }
 
 DWORD WINAPI watcher(void *)

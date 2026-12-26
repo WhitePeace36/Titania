@@ -1291,12 +1291,21 @@ HRESULT encode_one_frame(GpBitmap *b, IWICBitmapEncoder_ *e, const GUID &contain
                     !p.Value || !tt_mem_readable(p.Value, sizeof(ULONG))) continue;
                 ULONG q = 0;
                 tt_read_once(q, (const ULONG *)p.Value);
-                PROPBAG2_ pb = {};
-                static const char16_t quality[] = u"ImageQuality";
-                pb.pstrName = (WCHAR *)quality;
-                PROPVARIANT v = {};
-                v.vt = 4 /* VT_R4 */; v.fltVal = (q > 100 ? 100 : q) / 100.0f;
-                bag->Write(1, &pb, &v);
+                struct JpegQualityScratch {
+                    PROPBAG2_ pb;
+                    PROPVARIANT v;
+                    char16_t name[13];
+                };
+                tt::GuestScratch<JpegQualityScratch> qs;
+                if (!qs) { hr = E_OUTOFMEMORY; break; }
+                static constexpr char16_t kQuality[13] = u"ImageQuality";
+                memset(qs.get(), 0, sizeof(*qs.get()));
+                memcpy(qs->name, kQuality, sizeof(kQuality));
+                qs->pb.pstrName = (WCHAR *)qs->name;
+                qs->v.vt = 4 /* VT_R4 */;
+                qs->v.fltVal = (q > 100 ? 100 : q) / 100.0f;
+                tt::UnwindUndo qs_undo(qs.heap ? (void *)qs.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
+                bag->Write(1, &qs->pb, &qs->v);
             }
     }
     if (SUCCEEDED(hr)) hr = fr->Initialize(bag);

@@ -1407,6 +1407,7 @@ struct FontPoint final : IConnectionPoint_ {
         SinkRef &operator=(SinkRef &&o) noexcept { if (this != &o) { reset(); b_ = o.b_; o.b_ = nullptr; } return *this; }
         ~SinkRef() { reset(); }
         void reset() { SinkBox *old = b_; b_ = nullptr; if (old) old->unpin(); }
+        SinkBox *detach() { SinkBox *old = b_; b_ = nullptr; return old; }
         SinkBox *operator->() const { return b_; }
     };
     OleFontImpl *o = nullptr;
@@ -1418,7 +1419,7 @@ struct FontPoint final : IConnectionPoint_ {
     HRESULT WINAPI QueryInterface(const GUID &id, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
-    HRESULT WINAPI GetConnectionInterface(GUID *out) override { if (!out) return E_POINTER; *out = *iid; return S_OK; }
+    HRESULT WINAPI GetConnectionInterface(GUID *out) override { if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER; *out = *iid; return S_OK; }
     HRESULT WINAPI GetConnectionPointContainer(tt::IUnknown **cpc) override;
     HRESULT WINAPI Advise(tt::IUnknown *sink, DWORD *cookie) override;
     HRESULT WINAPI Unadvise(DWORD cookie) override;
@@ -1769,7 +1770,7 @@ ULONG WINAPI FontPoint::AddRef() { return o->AddRef(); }
 ULONG WINAPI FontPoint::Release() { return o->Release(); }
 HRESULT WINAPI FontPoint::GetConnectionPointContainer(tt::IUnknown **cpc)
 {
-    if (!cpc) return E_POINTER;
+    if (!tt_probe_out_ptr((void **)cpc)) return E_POINTER;
     o->AddRef();
     *cpc = &o->points;
     return S_OK;
@@ -1819,29 +1820,108 @@ HRESULT WINAPI FontPoint::Unadvise(DWORD cookie)
     drop.reset();
     return S_OK;
 }
+/* Safe IEnumConnections over pinned FontPoint::SinkBox entries: zero guest COM calls in
+ * EnumConnections/Clone, probed tt::AppCall AddRef/Release, and CallRefs rollback in Next/Release. */
+struct FontConnEnum final : tt_snap::IEnumBase<tt_snap::CONNECTDATA_> {
+    LONG refs_ = 1;
+    std::vector<std::pair<DWORD, FontPoint::SinkRef>> items;
+    ULONG at = 0;
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) {
+            tt::CallRefs refs;
+            for (size_t i = items.size(); i--;) {
+                if (FontPoint::SinkBox *b = items[i].second.detach())
+                    refs.hold(b, [](void *p) { static_cast<FontPoint::SinkBox *>(p)->unpin(); });
+            }
+            items.clear();
+            delete this;
+        }
+        return (ULONG)r;
+    }
+    HRESULT WINAPI QueryInterface(const GUID &i, void **out) override
+    {
+        if (!tt_probe_out_ptr(out)) return E_POINTER;
+        const GUID *piid = tt_refiid_ptr(i);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        if (*piid == IID_IUnknown || *piid == IID_IEnumConnections_) { AddRef(); *out = this; return S_OK; }
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI Next(ULONG n, tt_snap::CONNECTDATA_ *out, ULONG *got) override
+    {
+        if (!out) return E_POINTER;
+        if (n != 1 && !got) return E_INVALIDARG;
+        const ULONG base = at < (ULONG)items.size() ? at : (ULONG)items.size();
+        const ULONG left = (ULONG)items.size() - base, todo = n < left ? n : left;
+        if (!tt_probe_write_array(out, todo, sizeof(tt_snap::CONNECTDATA_)) || (got && !tt_mem_writable(got, sizeof *got)))
+            return E_POINTER;
+        tt::CallRefs refs;
+        this->AddRef();
+        refs.hold(this, [](void *p) { static_cast<FontConnEnum *>(p)->Release(); });
+        ULONG done = 0;
+        for (ULONG k = 0; k < todo; k++) {
+            const auto &e = items[base + k];
+            if (!tt::com_addref_safe(e.second->p)) {
+                if (got) { ULONG zero = 0; (void)tt_poke_copy(got, &zero, sizeof zero); }
+                return (HRESULT)0x8000FFFF /* E_UNEXPECTED */;
+            }
+            refs.hold(e.second->p, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
+            tt_snap::CONNECTDATA_ cd{ e.second->p, e.first };
+            if (!tt_poke_copy(out + k, &cd, sizeof(cd))) {
+                if (got) { ULONG zero = 0; (void)tt_poke_copy(got, &zero, sizeof zero); }
+                return E_POINTER;
+            }
+            done++;
+        }
+        if (got && !tt_poke_copy(got, &done, sizeof done)) return E_POINTER;
+        for (ULONG k = 0; k < done; k++) refs.give(items[base + k].second->p);
+        const ULONG next_at = base + done;
+        at = next_at <= (ULONG)items.size() ? next_at : (ULONG)items.size();
+        return done == n ? S_OK : S_FALSE;
+    }
+    HRESULT WINAPI Skip(ULONG n) override
+    {
+        const ULONG cur = at < (ULONG)items.size() ? at : (ULONG)items.size();
+        const ULONG left = (ULONG)items.size() - cur;
+        at = cur + (n < left ? n : left);
+        return n <= left ? S_OK : S_FALSE;
+    }
+    HRESULT WINAPI Reset() override { at = 0; return S_OK; }
+    HRESULT WINAPI Clone(tt_snap::IEnumBase<tt_snap::CONNECTDATA_> **out) override
+    {
+        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
+        auto *c = new (std::nothrow) FontConnEnum();
+        if (!c) return E_OUTOFMEMORY;
+        c->items.reserve(items.size());
+        for (const auto &e : items) c->items.push_back(e);
+        c->at = at;
+        if (!tt_poke(out, static_cast<tt_snap::IEnumBase<tt_snap::CONNECTDATA_> *>(c))) { c->Release(); return E_POINTER; }
+        return S_OK;
+    }
+};
+
 HRESULT WINAPI FontPoint::EnumConnections(tt::IUnknown **out)
 {
-    if (!out) return E_POINTER;
-    std::vector<std::pair<DWORD, SinkRef>> items;
+    if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
+    auto *en = new (std::nothrow) FontConnEnum();
+    if (!en) return E_OUTOFMEMORY;
     {
         tt::ScopedLock l(o->lock);
-        items.reserve(sinks.size());
-        for (const auto &s : sinks) items.push_back({ s.first, s.second });
+        en->items.reserve(sinks.size());
+        for (const auto &s : sinks) en->items.push_back({ s.first, s.second });
     }
-    std::vector<tt_snap::CONNECTDATA_> v;
-    v.reserve(items.size());
-    for (const auto &it : items) { tt::com_addref_safe(it.second->p); v.push_back({ it.second->p, it.first }); }
-    auto *en = new (std::nothrow) tt_snap::SnapEnum<tt_snap::CONNECTDATA_>(v, &IID_IEnumConnections_);
-    for (auto &c : v) tt::com_release_safe(c.unk);
-    if (!en) { *out = nullptr; return E_OUTOFMEMORY; }
-    *out = en;
+    if (!tt_poke(out, static_cast<tt::IUnknown *>(en))) { en->Release(); return E_POINTER; }
     return S_OK;
 }
 HRESULT WINAPI FontPoints::EnumConnectionPoints(tt::IUnknown **out)
 {
-    if (!out) return E_POINTER;
-    *out = new (std::nothrow) tt_snap::SnapEnum<tt::IUnknown *>({ &events, &notify }, &IID_IEnumConnectionPoints_);
-    return *out ? S_OK : E_OUTOFMEMORY;
+    if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
+    auto *en = new (std::nothrow) tt_snap::SnapEnum<tt::IUnknown *>({ &events, &notify }, &IID_IEnumConnectionPoints_);
+    if (!en) return E_OUTOFMEMORY;
+    if (!tt_poke(out, static_cast<tt::IUnknown *>(en))) { en->Release(); return E_POINTER; }
+    return S_OK;
 }
 HRESULT WINAPI FontPoints::QueryInterface(const GUID &iid, void **out) { return o->QueryInterface(iid, out); }
 ULONG WINAPI FontPoints::AddRef() { return o->AddRef(); }

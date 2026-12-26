@@ -1236,7 +1236,10 @@ void dispatch_wlan_event(DWORD src, DWORD code, const GUID &guid, const void *da
         tt::UnwindUndo cb_unwind(nullptr, [](void *p) {
             if (!p) return;
             auto *r = static_cast<active_cb_rec *>(p);
-            { tt::ScopedLock l(state().lock); cb_done_locked(state(), r); }
+            wlan_state &st_u = state();
+            tt_mutex_lock_plain(&st_u.lock);
+            cb_done_locked(st_u, r);
+            tt_mutex_unlock_plain(&st_u.lock);
             delete r;
         }, true);
         {

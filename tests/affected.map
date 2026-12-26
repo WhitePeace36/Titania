@@ -14484,3 +14484,14 @@ src/mshtml_events.cpp                ^test_h14_p6a_webms_1440\b
 src/mshtml_activex.cpp               ^test_h14_p6a_webms_1440\b
 src/mshtml_script.cpp                ^test_h14_p6a_webms_1440\b
 tests/test_h14_p6a_webms_1440.c      ^test_h14_p6a_webms_1440\b
+# test_h14_p113t_1440: Hunt-14 Push 113 sibling tail (SIB-H14B-7/11, H14L-43-SIB-OLEAUT, SIB-H14A-4)
+src/imm.cpp                          ^test_h14_p113t_1440\b
+src/gdiplus.cpp                      ^test_h14_p113t_1440\b
+src/snap_enum.h                      ^test_h14_p113t_1440\b
+src/oleaut32_ext.cpp                 ^test_h14_p113t_1440\b
+src/cfgmgr32_ext.cpp                 ^test_h14_p113t_1440\b
+src/etw.cpp                          ^test_h14_p113t_1440\b
+src/iphlpapi.cpp                     ^test_h14_p113t_1440\b
+src/wlanapi.cpp                      ^test_h14_p113t_1440\b
+src/wnf.cpp                          ^test_h14_p113t_1440\b
+tests/test_h14_p113t_1440.c          ^test_h14_p113t_1440\b

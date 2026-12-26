@@ -6956,6 +6956,7 @@ run "test_h14_p6d_sys_1440 (Hunt-14 P6D system/services/CLI/satellites: H14P6D-1
 run "test_h14_p6a_shurl_1440 (Hunt-14 P6A shcore/explorer/shlwapi/shreg/urlmon/shdocvw/qmgr/ieframe/jsproxy hardening)" "TEST_H14_P6A_SHURL_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h14_p6a_shurl_1440.exe
 run "test_h14_p6c_db_1440 (Hunt-14 P6C DB/MSI/TaskSchd/Spooler: H14P6C-10/15/16 ODBC unwind & scratch, EINTR, nothrow/intrusive refs)" "TEST_H14_P6C_DB_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h14_p6c_db_1440.exe
 run "test_h14_p6a_webms_1440 (Hunt-14 P6A web/MSHTML: H14P6A-6/7/8/9/18/20/21/25/26)" "TEST_H14_P6A_WEBMS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h14_p6a_webms_1440.exe
+run "test_h14_p113t_1440 (Hunt-14 Push 113 sibling tail: SIB-H14B-7 imm GuestScratch, SIB-H14B-11 gdiplus JPEG quality, H14L-43-SIB-OLEAUT snap_enum/OleFont, SIB-H14A-4 at_end plain locks)" "TEST_H14_P113T_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h14_p113t_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
