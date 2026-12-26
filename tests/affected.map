@@ -15758,3 +15758,12 @@ src/xaudio2_internal.h               ^test_h16_hdrs_1440\b
 src/d2d1_internal.h                  ^test_h16_hdrs_1440\b
 src/util/disp_table.h                ^test_h16_hdrs_1440\b
 src/mf_ext.h                         ^test_h16_hdrs_1440\b
+# test_h16_p6cf_1440: Hunt-16 P6C/P5A free-file fixes (H16P-14/17/18/19/20/23, H16K-16)
+src/rtl.cpp                          ^test_h16_p6cf_1440\b
+src/menu.cpp                         ^test_h16_p6cf_1440\b
+src/mssign32.cpp                     ^test_h16_p6cf_1440\b
+src/kernelbase_win10_sec.cpp         ^test_h16_p6cf_1440\b
+src/ntdll_nls_ext.cpp                ^test_h16_p6cf_1440\b
+src/upnp.cpp                         ^test_h16_p6cf_1440\b
+src/dwrite_analysis.cpp              ^test_h16_p6cf_1440\b
+tests/test_h16_p6cf_1440.c           ^test_h16_p6cf_1440\b

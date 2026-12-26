@@ -1367,12 +1367,16 @@ static_assert(sizeof(DELAY_DESC_KB1_) == 32, "IMAGE_DELAYLOAD_DESCRIPTOR size");
 static WINAPI NTSTATUS tt_ResolveDelayLoadsFromDll(void *ParentBase, const char *TargetDllName, ULONG Flags)
 {
     if (Flags != 0 || !ParentBase || !TargetDllName) return ST_INVALID_PARAM_KB1;
-    std::string target;
-    DWORD perr = 0;
-    if (!tt_probe_copy_astr_err(TargetDllName, target, 512u, &perr))
-        return perr == ERROR_NOACCESS ? ST_ACCESS_VIOLATION_KB1 : ST_INVALID_PARAM_KB1;
-    if (target.empty()) return ST_INVALID_PARAM_KB1;
-    bool wildcard = (target == "*");
+    char target[513];
+    {
+        std::string s;
+        DWORD perr = 0;
+        if (!tt_probe_copy_astr_err(TargetDllName, s, 512u, &perr))
+            return perr == ERROR_NOACCESS ? ST_ACCESS_VIOLATION_KB1 : ST_INVALID_PARAM_KB1;
+        if (s.empty() || s.size() >= sizeof target) return ST_INVALID_PARAM_KB1;
+        memcpy(target, s.c_str(), s.size() + 1);
+    }
+    bool wildcard = (target[0] == '*' && target[1] == '\0');
 
     SaveLastError guard;
     const BYTE *base = (const BYTE *)ParentBase;
@@ -1427,9 +1431,14 @@ static WINAPI NTSTATUS tt_ResolveDelayLoadsFromDll(void *ParentBase, const char 
         if (!d.DllNameRVA && !d.ImportAddressTableRVA && !d.ImportNameTableRVA) break;
         if (!(d.Attributes & 1u) || !d.DllNameRVA || !d.ImportAddressTableRVA || !d.ImportNameTableRVA) continue;
         const BYTE *dn_p = rva_ptr64(base, d.DllNameRVA);
-        std::string dname;
-        if (!dn_p || !tt_probe_copy_astr_err((const char *)dn_p, dname, 512u, nullptr)) return ST_ACCESS_VIOLATION_KB1;
-        if (!wildcard && strcasecmp(dname.c_str(), target.c_str()) != 0) continue;
+        char dname[513];
+        {
+            std::string s;
+            if (!dn_p || !tt_probe_copy_astr_err((const char *)dn_p, s, 512u, nullptr) || s.size() >= sizeof dname)
+                return ST_ACCESS_VIOLATION_KB1;
+            memcpy(dname, s.c_str(), s.size() + 1);
+        }
+        if (!wildcard && strcasecmp(dname, target) != 0) continue;
 
         /* C1: probe ModuleHandleRVA slot writable before ResolveDelayLoadedAPI touches it. */
         const BYTE *slot_p = nullptr;
@@ -1460,8 +1469,9 @@ static WINAPI NTSTATUS tt_ResolveDelayLoadsFromDll(void *ParentBase, const char 
         }
         /* Minor #7: detect unloadable target DLL and report STATUS_DLL_NOT_FOUND. */
         HMODULE loaded_mod = nullptr;
-        if (slot_p) memcpy(&loaded_mod, slot_p, sizeof loaded_mod);
-        if (!loaded_mod && pGMH) loaded_mod = pGMH(dname.c_str());
+        if (slot_p && !tt_peek_copy(&loaded_mod, slot_p, sizeof loaded_mod))
+            return ST_ACCESS_VIOLATION_KB1;
+        if (!loaded_mod && pGMH) loaded_mod = pGMH(dname);
         if (!loaded_mod) any_failed = true;
     }
     return any_failed ? ST_DLL_NOT_FOUND_KB1 : ST_OK_KB1;

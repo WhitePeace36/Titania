@@ -8,6 +8,7 @@
 #include "util/filetime.h"
 #include "util/clock_sync.h"
 #include "util/dos_wild.h"
+#include "util/guest_copy.h"
 #include "util/sid.h"
 #include "nt_internal.h"
 #include "codepage.h"
@@ -1146,12 +1147,6 @@ bool wildcard_match(const WCHAR *expr, size_t elen, const WCHAR *name, size_t nl
     return tt_dos_wild_match(expr, elen, name, nlen, icase != 0, false);
 }
 
-std::u16string read_u16_copy(const UNICODE_STRING *u)
-{
-    if (!u || !u->Buffer || !u->Length) return {};
-    return std::u16string((const char16_t *)u->Buffer, u->Length / 2);
-}
-
 } // namespace
 
 static WINAPI NTSTATUS tt_RtlInitStringEx(STRING_ *dst, const char *src)
@@ -1721,8 +1716,14 @@ static WINAPI NTSTATUS tt_RtlConvertLCIDToString(ULONG lcid, ULONG base, ULONG p
 
 static WINAPI BOOLEAN tt_RtlCultureNameToLCID(const UNICODE_STRING *name, ULONG *lcid)
 {
-    if (!name || !name->Buffer || !lcid) return FALSE;
-    std::u16string s = read_u16_copy(name);
+    if (!name || !lcid) return FALSE;
+    UNICODE_STRING u = {};
+    NTSTATUS st = ST_SUCCESS;
+    if (!tt_probe_read_val(name, &u, &st) || !u.Buffer) return FALSE;
+    if (u.Length && !tt_probe_read_range(u.Buffer, u.Length, &st)) return FALSE;
+    size_t chars = u.Length / 2;
+    std::u16string s(chars, 0);
+    if (chars && !tt_peek_copy(&s[0], u.Buffer, chars * sizeof(WCHAR))) return FALSE;
     s.push_back(0);
     return tt_RtlLocaleNameToLcid((const WCHAR *)s.c_str(), lcid, 0) == ST_SUCCESS ? TRUE : FALSE;
 }

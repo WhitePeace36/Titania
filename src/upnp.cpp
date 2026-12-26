@@ -6,6 +6,8 @@
 #include "titania.h"
 #include "com.h"
 #include "oleauto.h"
+#include "util/com_box.h"
+#include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/oleaut_decl.h"
@@ -413,8 +415,10 @@ class UPnPDeviceFinderImpl final : public tt::Com<UPnPDeviceFinderImpl, IUPnPDev
         void release()
         {
             if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-                if (cb) { tt::AppCall app; cb->Release(); }
+                IUPnPDeviceFinderCallback_ *c = cb;
+                cb = nullptr;
                 delete this;
+                tt::com_release_safe(c);
             }
         }
     };
@@ -451,20 +455,32 @@ class UPnPDeviceFinderImpl final : public tt::Com<UPnPDeviceFinderImpl, IUPnPDev
             while (!job->ready) pthread_cond_wait(&job->start_cv, &job->start_mu);
         }
         job->worker_tid.store(cur_tid(), std::memory_order_release);
+        tt::UnwindUndo job_undo(job, [](void *p) { static_cast<AsyncFindJob *>(p)->release(); });
         if (!job->cancelled.load(std::memory_order_acquire)) {
-            std::vector<tt_upnp_device_desc> devs = discover_devices_for_type(job->type_uri);
-            for (const auto &d : devs) {
-                if (job->cancelled.load(std::memory_order_acquire)) break;
-                auto *dev = new (std::nothrow) UPnPDeviceImpl(d);
-                if (!dev) continue;
-                { tt::AppCall app; job->cb->DeviceAdded(job->id, dev); }
-                dev->Release();
+            auto *devs = new (std::nothrow) std::vector<tt_upnp_device_desc>(discover_devices_for_type(job->type_uri));
+            if (devs) {
+                tt::UnwindUndo devs_undo(devs, [](void *p) { delete static_cast<std::vector<tt_upnp_device_desc> *>(p); });
+                for (const auto &d : *devs) {
+                    if (job->cancelled.load(std::memory_order_acquire)) break;
+                    auto *dev = new (std::nothrow) UPnPDeviceImpl(d);
+                    if (!dev) continue;
+                    tt::UnwindUndo dev_undo(dev, [](void *p) { static_cast<UPnPDeviceImpl *>(p)->Release(); });
+                    if (tt_probe_com_slots(job->cb, { 3 }, true)) {
+                        tt::AppCall app;
+                        job->cb->DeviceAdded(job->id, dev);
+                    }
+                    dev_undo.end();
+                    dev->Release();
+                }
+                devs_undo.end();
+                delete devs;
             }
-            if (!job->cancelled.load(std::memory_order_acquire)) {
+            if (!job->cancelled.load(std::memory_order_acquire) && tt_probe_com_slots(job->cb, { 5 }, true)) {
                 tt::AppCall app;
                 job->cb->SearchComplete(job->id);
             }
         }
+        job_undo.end();
         job->release();
         return 0;
     }
@@ -473,7 +489,7 @@ public:
     ~UPnPDeviceFinderImpl()
     {
         struct DropItem { AsyncFindJob *job; DWORD wt; HANDLE th; };
-        std::vector<DropItem> to_drop;
+        auto *to_drop = new (std::nothrow) std::vector<DropItem>;
         {
             tt::ScopedLock l(mu_);
             for (auto &kv : jobs_) {
@@ -481,15 +497,31 @@ public:
                 DWORD wt = kv.second->worker_tid.load(std::memory_order_acquire);
                 HANDLE th = kv.second->thread_handle;
                 kv.second->thread_handle = nullptr;
-                to_drop.push_back(DropItem{ kv.second, wt, th });
+                if (to_drop) to_drop->push_back(DropItem{ kv.second, wt, th });
             }
             jobs_.clear();
         }
-        for (auto &p : to_drop) {
-            drain_job_off_lock(p.wt, p.th);
-            p.job->release();
-        }
         pthread_mutex_destroy(&mu_);
+        if (to_drop) {
+            tt::UnwindUndo drop_undo(to_drop, [](void *p) {
+                auto *v = static_cast<std::vector<DropItem> *>(p);
+                while (!v->empty()) {
+                    DropItem item = v->back();
+                    v->pop_back();
+                    drain_job_off_lock(item.wt, item.th);
+                    item.job->release();
+                }
+                delete v;
+            });
+            while (!to_drop->empty()) {
+                DropItem item = to_drop->back();
+                to_drop->pop_back();
+                drain_job_off_lock(item.wt, item.th);
+                item.job->release();
+            }
+            drop_undo.end();
+            delete to_drop;
+        }
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDispatch_, &IID_IUPnPDeviceFinder_ }); }
     UPNP_DISPATCH_IMPL
@@ -512,9 +544,16 @@ public:
         if (!tt_probe_write_obj(plFindData)) return E_POINTER;
         *plFindData = 0;
         if (dwFlags != 0) return E_INVALIDARG;
-        std::string uri;
-        if (!bstrTypeURI || !read_bstr_u8(bstrTypeURI, uri) || !tt_ssdp_is_safe_token(uri, 256))
-            return E_INVALIDARG;
+        char uri_buf[257];
+        size_t uri_len = 0;
+        {
+            std::string uri;
+            if (!bstrTypeURI || !read_bstr_u8(bstrTypeURI, uri) || !tt_ssdp_is_safe_token(uri, 256))
+                return E_INVALIDARG;
+            uri_len = uri.size();
+            memcpy(uri_buf, uri.data(), uri_len);
+            uri_buf[uri_len] = '\0';
+        }
         if (!punkCb || !tt_probe_com_iface(punkCb, 3, true)) return E_INVALIDARG;
 
         tt::UnwindUndo self_undo(nullptr, [](void *p) {
@@ -533,16 +572,16 @@ public:
         { tt::AppCall app; hr = punkCb->QueryInterface(IID_IUPnPDeviceFinderCallback_, (void **)&cb); }
         if (hr < 0 || !cb) return E_NOINTERFACE;
         if (!tt_probe_com_iface(cb, 6, true)) {
-            if (tt_probe_com_iface(cb, 3, true)) { tt::AppCall app; cb->Release(); }
+            tt::com_release_safe(cb);
             return E_INVALIDARG;
         }
 
         auto *job = new (std::nothrow) AsyncFindJob;
         if (!job) {
-            { tt::AppCall app; cb->Release(); }
+            tt::com_release_safe(cb);
             return E_OUTOFMEMORY;
         }
-        job->type_uri = std::move(uri);
+        job->type_uri.assign(uri_buf, uri_len);
         job->cb = cb;
         LONG id = 0;
         {

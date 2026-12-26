@@ -629,16 +629,41 @@ static WINAPI NTSTATUS tt_LdrLoadDll(const WCHAR *path, ULONG *flags, const UNIC
     }
     /* *flags is IMAGE_FILE_* characteristics, not LOAD_LIBRARY_*: kernelbase passes DONT_RESOLVE_DLL_REFERENCES as
      * IMAGE_FILE_EXECUTABLE_IMAGE (0x2). Always an image module; the caller's last error stays. */
-    DWORD saved = tt_get_last_error();
-    NTSTATUS saved_lsv = ldr_get_lsv();
+    struct LdrLoadState {
+        const char *prev_exp;
+        char *exp_path;
+        std::u16string name;
+        DWORD saved_le;
+        NTSTATUS saved_lsv;
+        bool has_exp;
+    };
+    auto *st = new (std::nothrow) LdrLoadState{ nullptr, exp_path, std::move(n), 0, 0, exp_path != nullptr };
+    if (!st) { free(exp_path); return ST_NO_MEMORY; }
     DWORD lflags = ((fval & 0x2u) ? 0x1u /* DONT_RESOLVE_DLL_REFERENCES */ : 0) | search_flags;
-    const char *prev_exp = exp_path ? tt_loader_swap_explicit_path(exp_path) : nullptr;
-    HMODULE m = tt_load_library_ex_w_internal((const WCHAR *)n.c_str(), nullptr, lflags, __builtin_return_address(0));
-    if (exp_path) { tt_loader_swap_explicit_path(prev_exp); free(exp_path); }
+    tt::UnwindUndo undo([&]() -> void * {
+        st->saved_le = tt_get_last_error();
+        st->saved_lsv = ldr_get_lsv();
+        if (st->has_exp) st->prev_exp = tt_loader_swap_explicit_path(st->exp_path);
+        return st;
+    }, [](void *p) {
+        auto *s = static_cast<LdrLoadState *>(p);
+        if (s->has_exp) {
+            tt_loader_swap_explicit_path(s->prev_exp);
+            free(s->exp_path);
+        }
+        tt_set_last_error(s->saved_le);
+        ldr_set_lsv(s->saved_lsv);
+        delete s;
+    });
+    HMODULE m = tt_load_library_ex_w_internal((const WCHAR *)st->name.c_str(), nullptr, lflags, __builtin_return_address(0));
+    undo.back();
+    undo.end();
+    if (st->has_exp) { tt_loader_swap_explicit_path(st->prev_exp); free(st->exp_path); }
     DWORD e = m ? 0 : tt_get_last_error();
-    tt_set_last_error(saved);
-    ldr_set_lsv(saved_lsv);
-    if (m) { *out = m; return ST_SUCCESS; }
+    tt_set_last_error(st->saved_le);
+    ldr_set_lsv(st->saved_lsv);
+    delete st;
+    if (m) return tt_poke(out, m) ? ST_SUCCESS : (NTSTATUS)0xC0000005;
     if (DWORD st = tt_loader_init_status()) return (NTSTATUS)st;   /* STATUS_DLL_INIT_FAILED: a DllMain failed or faulted */
     if (e == ERROR_INVALID_PARAMETER) return ST_INVALID_PARAMETER;
     if (e == 1114 /* ERROR_DLL_INIT_FAILED */) return (NTSTATUS)0xC0000142;   /* STATUS_DLL_INIT_FAILED */

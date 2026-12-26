@@ -30,9 +30,11 @@
  */
 #include "dwrite.h"
 #include "util/guest_array.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/read_once.h"
 #include "util/unwind_lock.h"
+#include "util/unwind_undo.h"
 #include <math.h>
 #include <algorithm>
 #define U_SHOW_CPLUSPLUS_API 0
@@ -568,37 +570,57 @@ HRESULT WINAPI DWriteTextAnalyzer2::GetBaseline(IDWriteFontFace *face, int basel
 {
     if (!coordinate || !exists || !tt_mem_writable(coordinate, sizeof *coordinate) || !tt_mem_writable(exists, sizeof *exists))
         return E_INVALIDARG;
-    *coordinate = 0; *exists = FALSE;
+    if (!tt_poke(coordinate, (INT32)0) || !tt_poke(exists, (BOOL)FALSE)) return E_INVALIDARG;
     if (!baseline) baseline = vertical ? 2 /* CENTRAL */ : 1 /* ROMAN */;
     const ScriptInfo *si = script_info(sa.script);
     if (!face || !tt_probe_com_iface(face, 18, true) || baseline < 0 || baseline > 8 /* MAXIMUM */ || !si) return E_INVALIDARG;
-    std::u16string loc;
-    if (!tt_read_guest_wstr(locale, loc, 256, true)) return E_INVALIDARG;
-    if (base_value(face, baseline, vertical, si, loc.empty() ? nullptr : (const WCHAR *)loc.c_str(), coordinate)) { *exists = TRUE; return S_OK; }
+    WCHAR loc_buf[257];
+    bool has_loc = false;
+    {
+        std::u16string loc;
+        if (!tt_read_guest_wstr(locale, loc, 256, true)) return E_INVALIDARG;
+        if (!loc.empty()) {
+            memcpy(loc_buf, loc.data(), loc.size() * sizeof(WCHAR));
+            loc_buf[loc.size()] = 0;
+            has_loc = true;
+        }
+    }
+    INT32 coord = 0;
+    if (base_value(face, baseline, vertical, si, has_loc ? loc_buf : nullptr, &coord)) {
+        if (!tt_poke(coordinate, coord) || !tt_poke(exists, (BOOL)TRUE)) return E_INVALIDARG;
+        return S_OK;
+    }
     if (!simulation_allowed) return S_OK;
     DWRITE_FONT_METRICS_ m;
     { tt::CallOut app; face->GetMetrics(&m); }
     INT32 a = m.ascent, d = m.descent, hang = m.capHeight * 6 / 7;
     switch (baseline) {
-    case 1: *coordinate = vertical ? d : 0; break;                                  /* ROMAN */
-    case 2: *coordinate = vertical ? (a + d) / 2 : -(a - d) / 2; break;             /* CENTRAL */
-    case 3: *coordinate = vertical ? (a + d) / 2 : -(a + d) / 2; break;             /* MATH */
-    case 4: *coordinate = vertical ? hang + d : -hang; break;                        /* HANGING */
-    case 5: case 7: *coordinate = vertical ? 0 : d; break;                          /* IDEOGRAPHIC_BOTTOM, MINIMUM */
-    default: *coordinate = vertical ? a + d : -a; break;                            /* IDEOGRAPHIC_TOP, MAXIMUM */
+    case 1: coord = vertical ? d : 0; break;                                  /* ROMAN */
+    case 2: coord = vertical ? (a + d) / 2 : -(a - d) / 2; break;             /* CENTRAL */
+    case 3: coord = vertical ? (a + d) / 2 : -(a + d) / 2; break;             /* MATH */
+    case 4: coord = vertical ? hang + d : -hang; break;                       /* HANGING */
+    case 5: case 7: coord = vertical ? 0 : d; break;                          /* IDEOGRAPHIC_BOTTOM, MINIMUM */
+    default: coord = vertical ? a + d : -a; break;                            /* IDEOGRAPHIC_TOP, MAXIMUM */
     }
-    return S_OK;
+    return tt_poke(coordinate, coord) ? S_OK : E_INVALIDARG;
 }
 
 HRESULT WINAPI DWriteTextAnalyzer2::AnalyzeVerticalGlyphOrientation(IDWriteTextAnalysisSource1 *src, UINT32 pos, UINT32 len, IDWriteTextAnalysisSink1 *sink)
 {
     if (!src || !sink || !tt_probe_com_iface(src, 9, true) || !tt_probe_com_iface(sink, 8, true)) return E_INVALIDARG;
     if (!len) return S_OK;
-    tt::TryBuf tb;
-    HRESULT fhr = dwrite_fetch_text(src, pos, len, tb);
+    auto *tb = new (std::nothrow) tt::TryBuf;
+    if (!tb) return E_OUTOFMEMORY;
+    tt::UnwindUndo tb_undo(tb, [](void *p) { delete static_cast<tt::TryBuf *>(p); });
+    struct TbGuard {
+        tt::TryBuf *p;
+        tt::UnwindUndo &u;
+        ~TbGuard() { u.end(); delete p; }
+    } tb_guard{ tb, tb_undo };
+    HRESULT fhr = dwrite_fetch_text(src, pos, len, *tb);
     if (FAILED(fhr)) return fhr;
-    const UChar *text = (const UChar *)tb.data();
-    UINT32 n = (UINT32)(tb.size() / sizeof(char16_t));
+    const UChar *text = (const UChar *)tb->data();
+    UINT32 n = (UINT32)(tb->size() / sizeof(char16_t));
     struct Orient { int angle; UINT8 level; bool side, rtl; bool operator==(const Orient &) const = default; };
     Orient last = {};   /* the previous character's: a combining mark keeps it, so it is shaped with its base */
     for (UINT32 i = 0; i < n;) {
@@ -689,9 +711,12 @@ HRESULT WINAPI DWriteTextAnalyzer2::GetTextComplexity(const WCHAR *text, UINT32 
     *simple = s; *len_read = i;
     if (!s || !glyphs) return S_OK;
     UINT32 cps[256];
+    WCHAR chunk[256];
     for (UINT32 off = 0; off < i; off += 256) {
         UINT32 k = std::min(256u, i - off);
-        for (UINT32 j = 0; j < k; j++) cps[j] = text[off + j];
+        if (!tt_peek_copy(chunk, text + off, (size_t)k * sizeof(WCHAR))) return E_INVALIDARG;
+        if (off && !tt_mem_writable(glyphs + off, (size_t)k * sizeof(UINT16))) return E_INVALIDARG;
+        for (UINT32 j = 0; j < k; j++) cps[j] = chunk[j];
         HRESULT hr;
         { tt::CallOut app; hr = face->GetGlyphIndices(cps, k, glyphs + off); }
         if (FAILED(hr)) return hr;
@@ -797,13 +822,21 @@ HRESULT WINAPI DWriteTextAnalyzer2::GetJustifiedGlyphs(IDWriteFontFace *face, FL
         !tt_mem_readable(justified_offsets, (size_t)glyph_count * sizeof(DWRITE_GLYPH_OFFSET_)) ||
         !tt_mem_readable(props, (size_t)glyph_count * sizeof(DWRITE_SHAPING_GLYPH_PROPERTIES_))))
         return E_INVALIDARG;
-    tt::guest_array<UINT16, 256> map(len);   /* the program's font face, called below, may change its own: each entry is read once */
-    if (len && !map.p) return E_OUTOFMEMORY;
+    UINT16 map_fixed[64];
+    UINT16 *map_heap = len > 64 ? new (std::nothrow) UINT16[len] : nullptr;
+    if (len > 64 && !map_heap) return E_OUTOFMEMORY;
+    UINT16 *map_p = len > 64 ? map_heap : map_fixed;
+    tt::UnwindUndo map_undo(map_heap, [](void *p) { delete[] static_cast<UINT16 *>(p); });
+    struct MapGuard {
+        UINT16 *p;
+        tt::UnwindUndo &u;
+        ~MapGuard() { u.end(); delete[] p; }
+    } map_guard{ map_heap, map_undo };
     for (UINT32 i = 0; i < len; i++) {
         UINT16 c;
         tt_read_once(c, clusters + i);
-        if (c >= glyph_count || (i && c < map.p[i - 1])) return E_INVALIDARG;
-        map.p[i] = c;
+        if (c >= glyph_count || (i && c < map_p[i - 1])) return E_INVALIDARG;
+        map_p[i] = c;
     }
     /* kashidas for the stretched joins of connected scripts, when the font has one */
     UINT16 kashida = 0;
@@ -822,35 +855,61 @@ HRESULT WINAPI DWriteTextAnalyzer2::GetJustifiedGlyphs(IDWriteFontFace *face, FL
             }
         }
     }
-    std::vector<UINT16> insert(glyph_count, 0);   /* kashidas after each glyph */
+    tt::guest_array<UINT16, 32> in_glyphs(glyph_count);
+    tt::guest_array<FLOAT, 32> in_adv(glyph_count), in_jadv(glyph_count);
+    tt::guest_array<DWRITE_GLYPH_OFFSET_, 32> in_joff(glyph_count);
+    tt::guest_array<DWRITE_SHAPING_GLYPH_PROPERTIES_, 32> in_props(glyph_count);
+    tt::guest_array<UINT16, 32> insert(glyph_count);
+    if (glyph_count && (!in_glyphs.p || !in_adv.p || !in_jadv.p || !in_joff.p || !in_props.p || !insert.p))
+        return E_OUTOFMEMORY;
+    if (glyph_count) {
+        if (!tt_peek_copy(in_glyphs.p, glyphs, (size_t)glyph_count * sizeof(UINT16)) ||
+            !tt_peek_copy(in_adv.p, advances, (size_t)glyph_count * sizeof(FLOAT)) ||
+            !tt_peek_copy(in_jadv.p, justified_advances, (size_t)glyph_count * sizeof(FLOAT)) ||
+            !tt_peek_copy(in_joff.p, justified_offsets, (size_t)glyph_count * sizeof(DWRITE_GLYPH_OFFSET_)) ||
+            !tt_peek_copy(in_props.p, props, (size_t)glyph_count * sizeof(DWRITE_SHAPING_GLYPH_PROPERTIES_)))
+            return E_INVALIDARG;
+        memset(insert.p, 0, (size_t)glyph_count * sizeof(UINT16));
+    }
     UINT32 total = glyph_count;
     for (UINT32 g = 0; width > 0 && g + 1 < glyph_count; g++) {
-        if (!props[g + 1].isClusterStart || !kashida_class(props[g + 1].justification)) continue;
-        double stretch = (double)justified_advances[g] - advances[g];
+        if (!in_props.p[g + 1].isClusterStart || !kashida_class(in_props.p[g + 1].justification)) continue;
+        double stretch = (double)in_jadv.p[g] - in_adv.p[g];
         UINT32 k = stretch >= width ? (UINT32)std::min(stretch / width, (double)(0xFFFF - total)) : 0;
-        insert[g] = (UINT16)k;
+        insert.p[g] = (UINT16)k;
         total += k;
     }
-    *actual_count = total;
+    if (!tt_poke(actual_count, total)) return E_INVALIDARG;
     if (total > max_glyphs) return E_NOT_SUFFICIENT_BUFFER_;
     if (total && (!out_glyphs || !out_advances || !out_offsets ||
         !tt_mem_writable(out_glyphs, (size_t)total * sizeof(UINT16)) ||
         !tt_mem_writable(out_advances, (size_t)total * sizeof(FLOAT)) ||
         !tt_mem_writable(out_offsets, (size_t)total * sizeof(DWRITE_GLYPH_OFFSET_))))
         return E_INVALIDARG;
-    /* back to front: the outputs may be the inputs */
+    tt::guest_array<UINT16, 32> og(total);
+    tt::guest_array<FLOAT, 32> oa(total);
+    tt::guest_array<DWRITE_GLYPH_OFFSET_, 32> oo(total);
+    tt::guest_array<UINT16, 32> oc(len);
+    if ((total && (!og.p || !oa.p || !oo.p)) || (len && !oc.p)) return E_OUTOFMEMORY;
     for (UINT32 g = glyph_count, o = total; g-- > 0;) {
-        for (UINT32 k = 0; k < insert[g]; k++) { --o; out_glyphs[o] = kashida; out_advances[o] = (FLOAT)width; out_offsets[o] = {}; }
+        for (UINT32 k = 0; k < insert.p[g]; k++) { --o; og.p[o] = kashida; oa.p[o] = (FLOAT)width; oo.p[o] = {}; }
         --o;
-        out_glyphs[o] = glyphs[g];
-        out_advances[o] = (FLOAT)(justified_advances[g] - insert[g] * width);
-        out_offsets[o] = justified_offsets[g];
+        og.p[o] = in_glyphs.p[g];
+        oa.p[o] = (FLOAT)(in_jadv.p[g] - insert.p[g] * width);
+        oo.p[o] = in_joff.p[g];
     }
     UINT32 shift = 0, g = 0;
     for (UINT32 i = 0; i < len; i++) {
-        for (; g < map.p[i]; g++) shift += insert[g];
-        out_clusters[i] = (UINT16)(map.p[i] + shift);
+        for (; g < map_p[i]; g++) shift += insert.p[g];
+        oc.p[i] = (UINT16)(map_p[i] + shift);
     }
+    if (total && (
+        !tt_poke_copy(out_glyphs, og.p, (size_t)total * sizeof(UINT16)) ||
+        !tt_poke_copy(out_advances, oa.p, (size_t)total * sizeof(FLOAT)) ||
+        !tt_poke_copy(out_offsets, oo.p, (size_t)total * sizeof(DWRITE_GLYPH_OFFSET_))))
+        return E_INVALIDARG;
+    if (len && !tt_poke_copy(out_clusters, oc.p, (size_t)len * sizeof(UINT16)))
+        return E_INVALIDARG;
     return S_OK;
 }
 
@@ -882,20 +941,31 @@ HRESULT WINAPI DWriteTextAnalyzer2::GetTypographicFeatures(IDWriteFontFace *face
         if (!tags || !tt::checked_mul((size_t)max_tags, sizeof(UINT32), &tcb) || !tt_mem_writable(tags, tcb))
             return E_INVALIDARG;
     }
-    std::u16string loc;
-    if (!tt_read_guest_wstr(locale, loc, 256, true)) return E_INVALIDARG;
     UINT32 st[5], lt[4];
-    unsigned ns = script_tags(si, st), nl = language_tags(loc.empty() ? nullptr : (const WCHAR *)loc.c_str(), lt);
-    std::vector<UINT32> found;
+    unsigned ns = script_tags(si, st), nl = 0;
+    {
+        std::u16string loc;
+        if (!tt_read_guest_wstr(locale, loc, 256, true)) return E_INVALIDARG;
+        nl = language_tags(loc.empty() ? nullptr : (const WCHAR *)loc.c_str(), lt);
+    }
+    auto *found = new (std::nothrow) std::vector<UINT32>;
+    if (!found) return E_OUTOFMEMORY;
+    tt::UnwindUndo found_undo(found, [](void *p) { delete static_cast<std::vector<UINT32> *>(p); });
+    struct VecGuard {
+        std::vector<UINT32> *p;
+        tt::UnwindUndo &u;
+        ~VecGuard() { u.end(); delete p; }
+    } found_guard{ found, found_undo };
     for (const char *name : { "GSUB", "GPOS" }) {
         Layout t(face, name);
-        t.features(t.langsys(st, ns, lt, nl), [&](uint32_t index) { if (UINT32 tag = t.feature_tag(index)) found.push_back(tag); });
+        t.features(t.langsys(st, ns, lt, nl), [&](uint32_t index) { if (UINT32 tag = t.feature_tag(index)) found->push_back(tag); });
     }
-    std::sort(found.begin(), found.end());
-    found.erase(std::unique(found.begin(), found.end()), found.end());
-    *actual_tags = (UINT32)found.size();
-    if (found.size() > max_tags) return E_NOT_SUFFICIENT_BUFFER_;
-    for (size_t i = 0; i < found.size(); i++) tags[i] = __builtin_bswap32(found[i]);   /* DWRITE_FONT_FEATURE_TAG */
+    std::sort(found->begin(), found->end());
+    found->erase(std::unique(found->begin(), found->end()), found->end());
+    if (!tt_poke(actual_tags, (UINT32)found->size())) return E_INVALIDARG;
+    if (found->size() > max_tags) return E_NOT_SUFFICIENT_BUFFER_;
+    for (UINT32 &v : *found) v = __builtin_bswap32(v);   /* DWRITE_FONT_FEATURE_TAG */
+    if (!found->empty() && !tt_poke_copy(tags, found->data(), found->size() * sizeof(UINT32))) return E_INVALIDARG;
     return S_OK;
 }
 
@@ -910,15 +980,33 @@ HRESULT WINAPI DWriteTextAnalyzer2::CheckTypographicFeature(IDWriteFontFace *fac
     if (!tt::checked_mul((size_t)glyph_count, sizeof(UINT16), &gcb) ||
         !tt_mem_readable(glyphs, gcb) || !tt_mem_writable(applies, glyph_count))
         return E_INVALIDARG;
-    std::u16string loc;
-    if (!tt_read_guest_wstr(locale, loc, 256, true)) return E_INVALIDARG;
-    memset(applies, 0, glyph_count);
     UINT32 st[5], lt[4], want = __builtin_bswap32(feature);
-    unsigned ns = script_tags(si, st), nl = language_tags(loc.empty() ? nullptr : (const WCHAR *)loc.c_str(), lt);
-    tt::guest_array<UINT32, 256> pending(glyph_count);   /* glyphs the feature is not known to apply to */
-    if (!pending.p) return E_OUTOFMEMORY;
+    unsigned ns = script_tags(si, st), nl = 0;
+    {
+        std::u16string loc;
+        if (!tt_read_guest_wstr(locale, loc, 256, true)) return E_INVALIDARG;
+        nl = language_tags(loc.empty() ? nullptr : (const WCHAR *)loc.c_str(), lt);
+    }
+    struct CheckFeatState {
+        std::unique_ptr<UINT16[]> glyphs;
+        std::unique_ptr<UINT8[]> applies;
+        std::unique_ptr<UINT32[]> pending;
+    };
+    auto *cfs = new (std::nothrow) CheckFeatState{
+        std::unique_ptr<UINT16[]>(new (std::nothrow) UINT16[glyph_count]),
+        std::unique_ptr<UINT8[]>(new (std::nothrow) UINT8[glyph_count]()),
+        std::unique_ptr<UINT32[]>(new (std::nothrow) UINT32[glyph_count])
+    };
+    if (!cfs || !cfs->glyphs || !cfs->applies || !cfs->pending) { delete cfs; return E_OUTOFMEMORY; }
+    tt::UnwindUndo cfs_undo(cfs, [](void *p) { delete static_cast<CheckFeatState *>(p); });
+    struct CfsGuard {
+        CheckFeatState *p;
+        tt::UnwindUndo &u;
+        ~CfsGuard() { u.end(); delete p; }
+    } cfs_guard{ cfs, cfs_undo };
+    if (!tt_peek_copy(cfs->glyphs.get(), glyphs, gcb)) return E_INVALIDARG;
     size_t pending_n = glyph_count;
-    for (UINT32 g = 0; g < glyph_count; g++) pending.p[g] = g;
+    for (UINT32 g = 0; g < glyph_count; g++) cfs->pending[g] = g;
     /* coverage searches and lookup references: a crafted font can repeat features, lookups and subtables; legitimate
      * fonts need far less, so the work stays linear in the input */
     size_t budget = ((size_t)1 << 22) + 64 * (size_t)glyph_count;
@@ -943,7 +1031,7 @@ HRESULT WINAPI DWriteTextAnalyzer2::CheckTypographicFeature(IDWriteFontFace *fac
                     if (budget < cost) { budget = 0; return false; }
                     budget -= cost;
                     for (size_t i = 0; i < pending_n;)   /* matched glyphs leave the list */
-                        if (t.covers(cov, glyphs[pending.p[i]])) { applies[pending.p[i]] = 1; pending.p[i] = pending.p[--pending_n]; }
+                        if (t.covers(cov, cfs->glyphs[cfs->pending[i]])) { cfs->applies[cfs->pending[i]] = 1; cfs->pending[i] = cfs->pending[--pending_n]; }
                         else i++;
                     return pending_n != 0;
                 });
@@ -951,5 +1039,6 @@ HRESULT WINAPI DWriteTextAnalyzer2::CheckTypographicFeature(IDWriteFontFace *fac
         });
     }
     if (!budget) TT_TRACE("dwrite: CheckTypographicFeature: work limit reached, %zu glyphs unchecked\n", pending_n);
+    if (!tt_poke_copy(applies, cfs->applies.get(), glyph_count)) return E_INVALIDARG;
     return S_OK;
 }

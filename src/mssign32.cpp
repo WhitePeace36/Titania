@@ -21,7 +21,9 @@
 #include "util/k32_alloc.h"
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
+#include "util/unwind_undo.h"
 #include <atomic>
+#include <cstddef>
 
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 #include <cstdio>
@@ -989,14 +991,15 @@ static BOOL pvk_save_to_memory_impl(
     ULONG_PTR hCryptProv, DWORD dwKeySpec, HWND hwndOwner,
     const WCHAR *pwszKeyName, DWORD dwFlags, BYTE *pbData, DWORD *pcbData, bool check_prompt)
 {
-    if (!pcbData || !tt_mem_writable(pcbData, sizeof *pcbData))
+    DWORD init_cb = 0;
+    if (!pcbData || !tt_mem_writable(pcbData, sizeof *pcbData) || !tt_peek_u32(pcbData, &init_cb))
         return fail(ERROR_INVALID_PARAMETER);
-    if (pbData && *pcbData && !tt_mem_writable(pbData, *pcbData))
+    if (pbData && init_cb && !tt_mem_writable(pbData, init_cb))
         return fail(ERROR_INVALID_PARAMETER);
     /* Win11 26100: PvkPrivateKeySaveToMemory prompts via modal dialog; WH_CBT HCBT_CREATEWND
      * rejection cancels the dialog, zeroes *pcbData, and fails with ERROR_CANCELLED. */
     if (check_prompt && pvk_prompt_blocked(hwndOwner)) {
-        *pcbData = 0;
+        (void)tt_poke(pcbData, (DWORD)0);
         return fail(1223u /* ERROR_CANCELLED */);
     }
 
@@ -1014,20 +1017,25 @@ static BOOL pvk_save_to_memory_impl(
     if (!pw.empty()) explicit_bzero(pw.data(), pw.size());
     if (!ok) return FALSE;
 
+    DWORD sz = (DWORD)pvk.size();
     if (!pbData) {
-        *pcbData = (DWORD)pvk.size();
         explicit_bzero(pvk.data(), pvk.size());
-        return TRUE;
+        return tt_poke(pcbData, sz) ? TRUE : fail(ERROR_NOACCESS);
     }
-    if (*pcbData < pvk.size()) {
-        *pcbData = (DWORD)pvk.size();
+    DWORD cur_cb = 0;
+    if (!tt_peek_u32(pcbData, &cur_cb)) {
         explicit_bzero(pvk.data(), pvk.size());
+        return fail(ERROR_NOACCESS);
+    }
+    if (cur_cb < sz) {
+        explicit_bzero(pvk.data(), pvk.size());
+        (void)tt_poke(pcbData, sz);
         return fail(ERROR_MORE_DATA_);
     }
-    memcpy(pbData, pvk.data(), pvk.size());
-    *pcbData = (DWORD)pvk.size();
+    bool copied = tt_poke_copy(pbData, pvk.data(), pvk.size());
     explicit_bzero(pvk.data(), pvk.size());
-    return TRUE;
+    if (!copied) return fail(ERROR_NOACCESS);
+    return tt_poke(pcbData, sz) ? TRUE : fail(ERROR_NOACCESS);
 }
 
 static WINAPI BOOL tt_PvkPrivateKeySaveToMemory(
@@ -1048,18 +1056,51 @@ static std::vector<WCHAR> acp_to_wvec(const std::string &s)
     return w;
 }
 
+struct PvkWipedWstr {
+    size_t bytes;
+    WCHAR data[1];
+    static void wipe_free(void *v)
+    {
+        if (!v) return;
+        auto *p = static_cast<PvkWipedWstr *>(v);
+        explicit_bzero(p->data, p->bytes);
+        free(p);
+    }
+};
+
+static bool acp_to_wiped_wstr(const char *psz, PvkWipedWstr **out, DWORD *err)
+{
+    *out = nullptr;
+    if (!psz) return true;
+    std::string s;
+    if (!read_safe_astr(psz, s)) { *err = ERROR_INVALID_PARAMETER; return false; }
+    std::u16string u = tt_acp_to_u16(s);
+    if (!s.empty()) explicit_bzero(s.data(), s.size());
+    size_t bytes = (u.size() + 1) * sizeof(WCHAR);
+    auto *p = static_cast<PvkWipedWstr *>(malloc(offsetof(PvkWipedWstr, data) + bytes));
+    if (!u.empty()) {
+        if (p) memcpy(p->data, u.data(), u.size() * sizeof(WCHAR));
+        explicit_bzero(&u[0], u.size() * sizeof(char16_t));
+    }
+    if (!p) { *err = ERROR_NOT_ENOUGH_MEMORY; return false; }
+    p->bytes = bytes;
+    p->data[u.size()] = 0;
+    *out = p;
+    return true;
+}
+
 static WINAPI BOOL tt_PvkPrivateKeySaveToMemoryA(
     ULONG_PTR hCryptProv, DWORD dwKeySpec, HWND hwndOwner,
     const char *pszKeyName, DWORD dwFlags, BYTE *pbData, DWORD *pcbData)
 {
-    std::string s;
-    if (pszKeyName && !read_safe_astr(pszKeyName, s)) return fail(ERROR_INVALID_PARAMETER);
-    std::vector<WCHAR> ws;
-    if (pszKeyName) ws = acp_to_wvec(s);
+    PvkWipedWstr *ws = nullptr;
+    DWORD err = 0;
+    if (!acp_to_wiped_wstr(pszKeyName, &ws, &err)) return fail(err);
+    tt::UnwindUndo undo(ws, PvkWipedWstr::wipe_free);
     BOOL ok = tt_PvkPrivateKeySaveToMemory(hCryptProv, dwKeySpec, hwndOwner,
-                                           pszKeyName ? ws.data() : nullptr, dwFlags, pbData, pcbData);
-    if (!s.empty()) explicit_bzero(s.data(), s.size());
-    if (!ws.empty()) explicit_bzero(ws.data(), ws.size() * sizeof(WCHAR));
+                                           ws ? ws->data : nullptr, dwFlags, pbData, pcbData);
+    undo.end();
+    PvkWipedWstr::wipe_free(ws);
     return ok;
 }
 
@@ -1085,14 +1126,14 @@ static WINAPI BOOL tt_PvkPrivateKeySaveA(
     ULONG_PTR hCryptProv, HANDLE hFile, DWORD dwKeySpec, HWND hwndOwner,
     const char *pszKeyName, DWORD dwFlags)
 {
-    std::string s;
-    if (pszKeyName && !read_safe_astr(pszKeyName, s)) return fail(ERROR_INVALID_PARAMETER);
-    std::vector<WCHAR> ws;
-    if (pszKeyName) ws = acp_to_wvec(s);
+    PvkWipedWstr *ws = nullptr;
+    DWORD err = 0;
+    if (!acp_to_wiped_wstr(pszKeyName, &ws, &err)) return fail(err);
+    tt::UnwindUndo undo(ws, PvkWipedWstr::wipe_free);
     BOOL ok = tt_PvkPrivateKeySave(hCryptProv, hFile, dwKeySpec, hwndOwner,
-                                   pszKeyName ? ws.data() : nullptr, dwFlags);
-    if (!s.empty()) explicit_bzero(s.data(), s.size());
-    if (!ws.empty()) explicit_bzero(ws.data(), ws.size() * sizeof(WCHAR));
+                                   ws ? ws->data : nullptr, dwFlags);
+    undo.end();
+    PvkWipedWstr::wipe_free(ws);
     return ok;
 }
 

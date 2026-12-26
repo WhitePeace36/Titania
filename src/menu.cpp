@@ -2555,15 +2555,18 @@ static WINAPI BOOL tt_GetMenuItemRect(HWND h, HMENU hm, UINT pos, RECT *r)
     menu_hold hold;
     MenuRef m = get_menu(hm);
     if (!m) { tt_set_last_error(1401); return FALSE; }
-    if (!r) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!r || !tt_mem_writable(r, sizeof *r)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (h && !tt_window_get(h) && !tt_xwin_owner(h, NULL)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     tt::UnwindUndo m_undo(m.get(), menu_ref_unwind, true);
     bool prev = false;
     tt::UnwindUndo ab_undo([&]() -> void * { prev = menu_aborted; return (void *)(uintptr_t)prev; }, menu_aborted_unwind);
     menu_aborted = false;
-    bool ok = item_screen_rect(h, m.get(), (int)pos, r);
+    RECT out = {};
+    bool ok = item_screen_rect(h, m.get(), (int)pos, &out);
     menu_aborted = prev || (cur && menu_aborted);
-    return ok ? TRUE : FALSE;
+    if (!ok) return FALSE;
+    if (!tt_poke_copy(r, &out, sizeof out)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    return TRUE;
 }
 static WINAPI int tt_MenuItemFromPoint(HWND h, HMENU hm, POINT pt)
 {
@@ -2584,12 +2587,13 @@ struct MENUBARINFO_ { DWORD cbSize; RECT rcBar; HMENU hMenu; HWND hwndMenu; BOOL
 static WINAPI BOOL tt_GetMenuBarInfo(HWND h, LONG obj, LONG id, MENUBARINFO_ *mbi)
 {
     tt_window *w = tt_window_get(h);
+    DWORD cb = 0;
     if (!w) {
         if (!tt_xwin_owner(h, NULL)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
-        if (!mbi || !tt_mem_writable(mbi, sizeof *mbi) || mbi->cbSize != sizeof *mbi) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (!mbi || !tt_mem_writable(mbi, sizeof *mbi) || !tt_peek_u32(&mbi->cbSize, &cb) || cb != sizeof *mbi) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         return FALSE;
     }
-    if (!mbi || !tt_mem_writable(mbi, sizeof *mbi) || mbi->cbSize != sizeof *mbi) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!mbi || !tt_mem_writable(mbi, sizeof *mbi) || !tt_peek_u32(&mbi->cbSize, &cb) || cb != sizeof *mbi) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (id < 0) return FALSE;
     menu_hold hold;
     MenuRef m; HWND mwnd = nullptr;
@@ -2626,7 +2630,11 @@ static WINAPI BOOL tt_GetMenuBarInfo(HWND h, LONG obj, LONG id, MENUBARINFO_ *mb
             }
         } else if (!item_screen_rect(nullptr, m.get(), id - 1, &r)) r = {};
         if (menu_aborted) goto out;
-        mbi->rcBar = r; mbi->hMenu = menu_handle(m.get());
+        MENUBARINFO_ out_mbi;
+        memset(&out_mbi, 0, sizeof out_mbi);
+        out_mbi.cbSize = sizeof out_mbi;
+        out_mbi.rcBar = r;
+        out_mbi.hMenu = menu_handle(m.get());
         item mi; MenuRef sub;
         bool has_mi = (id > 0) && copy_item(m.get(), (int)(id - 1), &mi, &sub);
         if (id > 0 && cur && has_mi && sub) {
@@ -2638,11 +2646,12 @@ static WINAPI BOOL tt_GetMenuBarInfo(HWND h, LONG obj, LONG id, MENUBARINFO_ *mb
                     if (cur->pops[k].wnd == h && cur->pops[k + 1].m.get() == sub.get()) { mwnd = cur->pops[k + 1].wnd; break; }
             }
         }
-        mbi->hwndMenu = mwnd;
+        out_mbi.hwndMenu = mwnd;
         bool bar_focus = cur && ((obj == -3 && cur->barwnd == h) || obj == -4);
         bool item_focus = (id == 0) ? bar_focus
                                     : (bar_focus && has_mi && (mi.state & MFS_HILITE_));
-        mbi->fFocused = (bar_focus ? 1 : 0) | (item_focus ? 2 : 0);
+        out_mbi.fFocused = (bar_focus ? 1 : 0) | (item_focus ? 2 : 0);
+        if (!tt_poke_copy(mbi, &out_mbi, sizeof out_mbi)) { tt_set_last_error(ERROR_NOACCESS); goto out; }
         ret = TRUE;
     }
 out:
