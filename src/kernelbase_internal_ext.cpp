@@ -330,9 +330,6 @@ struct PcwNotifierObj {
 
 static pthread_mutex_t g_pcw_mu = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<std::u16string, PcwCounterSetReg *> g_pcw_regs_by_name;
-static size_t g_pcw_reg_count = 0u;
-static size_t g_pcw_query_count = 0u;
-static size_t g_pcw_notifier_count = 0u;
 
 static void pcw_reg_destroy(void *data)
 {
@@ -344,31 +341,18 @@ static void pcw_reg_destroy(void *data)
         if (it != g_pcw_regs_by_name.end() && it->second == reg) {
             g_pcw_regs_by_name.erase(it);
         }
-        if (g_pcw_reg_count > 0u) g_pcw_reg_count--;
     }
     delete reg;
 }
 
 static void pcw_query_destroy(void *data)
 {
-    auto *q = (PcwQueryObj *)data;
-    if (!q) return;
-    {
-        tt::ScopedLock lk(g_pcw_mu);
-        if (g_pcw_query_count > 0u) g_pcw_query_count--;
-    }
-    delete q;
+    delete (PcwQueryObj *)data;
 }
 
 static void pcw_notifier_destroy(void *data)
 {
-    auto *n = (PcwNotifierObj *)data;
-    if (!n) return;
-    {
-        tt::ScopedLock lk(g_pcw_mu);
-        if (g_pcw_notifier_count > 0u) g_pcw_notifier_count--;
-    }
-    delete n;
+    delete (PcwNotifierObj *)data;
 }
 
 static PcwCounterSetReg *get_pcw_reg(HANDLE h, tt::Ref &hold)
@@ -601,7 +585,6 @@ static WINAPI NTSTATUS tt_PcwRegisterCounterSet(HANDLE *ph_reg, const UNICODE_ST
             return ST_OBJECT_NAME_COLLISION_;
         }
         g_pcw_regs_by_name[key] = reg;
-        g_pcw_reg_count++;
     }
 
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
@@ -646,16 +629,8 @@ static WINAPI NTSTATUS tt_PcwCreateQuery(HANDLE *ph_query, const void *reserved)
     if (!tt_probe_write_range(ph_query, sizeof(*ph_query), &st)) return st;
     *ph_query = nullptr;
 
-    {
-        tt::ScopedLock lk(g_pcw_mu);
-        g_pcw_query_count++;
-    }
     auto *q = new (std::nothrow) PcwQueryObj();
-    if (!q) {
-        tt::ScopedLock lk(g_pcw_mu);
-        if (g_pcw_query_count > 0u) g_pcw_query_count--;
-        return ST_INSUFFICIENT_RESOURCES_;
-    }
+    if (!q) return ST_INSUFFICIENT_RESOURCES_;
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
     if (!o) {
         pcw_query_destroy(q);
@@ -831,16 +806,8 @@ static WINAPI NTSTATUS tt_PcwCreateNotifier(HANDLE *ph_notifier, const UNICODE_S
     std::u16string n_name;
     if (name && !probe_unicode_str(name, n_name, &st)) return st;
 
-    {
-        tt::ScopedLock lk(g_pcw_mu);
-        g_pcw_notifier_count++;
-    }
     auto *n = new (std::nothrow) PcwNotifierObj();
-    if (!n) {
-        tt::ScopedLock lk(g_pcw_mu);
-        if (g_pcw_notifier_count > 0u) g_pcw_notifier_count--;
-        return ST_INSUFFICIENT_RESOURCES_;
-    }
+    if (!n) return ST_INSUFFICIENT_RESOURCES_;
     n->name = std::move(n_name);
     n->flags = 0u;
     n->alive = true;
@@ -1457,7 +1424,6 @@ static WINAPI void tt_RegKrnSetTermsrvRegistryExtensionFlags(DWORD flags)
 static pthread_mutex_t g_ac_mu = PTHREAD_MUTEX_INITIALIZER;
 static std::atomic<bool> g_ac_inited{false};
 static std::unordered_map<std::u16string, ULONG> g_ac_cache;
-static std::deque<std::u16string> g_ac_order;
 static std::unordered_set<void *> g_ac_data_allocs;
 
 static WINAPI BOOL tt_BaseInitAppcompatCacheSupport(void)
@@ -1472,7 +1438,6 @@ static WINAPI BOOL tt_BaseCleanupAppcompatCacheSupport(void *param)
     {
         tt::ScopedLock lk(g_ac_mu);
         g_ac_cache.clear();
-        g_ac_order.clear();
     }
     g_ac_inited.store(false, std::memory_order_release);
     return TRUE;
@@ -1511,8 +1476,6 @@ static BOOL check_appcompat_cache_impl(LPCWSTR app_name, HANDLE file_handle,
         auto it = g_ac_cache.find(key);
         if (it != g_ac_cache.end()) {
             reason = it->second;
-            auto o = std::find(g_ac_order.begin(), g_ac_order.end(), key);   /* LRU: most recent last */
-            if (o != g_ac_order.end()) std::rotate(o, o + 1, g_ac_order.end());
             found = TRUE;
         }
     }
@@ -1559,14 +1522,7 @@ static WINAPI BOOL tt_BaseUpdateAppcompatCache(LPCWSTR app_name, HANDLE file_han
     tt::ScopedLock lk(g_ac_mu);
     if (remove_from_cache) {
         g_ac_cache.erase(key);
-        g_ac_order.erase(std::remove(g_ac_order.begin(), g_ac_order.end(), key), g_ac_order.end());
         return TRUE;
-    }
-    if (!g_ac_cache.count(key)) {
-        g_ac_order.push_back(key);
-    } else {
-        auto o = std::find(g_ac_order.begin(), g_ac_order.end(), key);
-        if (o != g_ac_order.end()) std::rotate(o, o + 1, g_ac_order.end());
     }
     g_ac_cache[key] = 1u;
     return TRUE;

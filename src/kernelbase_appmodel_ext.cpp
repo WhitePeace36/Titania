@@ -2727,7 +2727,6 @@ static WINAPI LONG tt_SaveAlternatePackageRootPath(const WCHAR *rootPath, UINT32
     for (const auto &r : g_alt_pkg_roots) {
         if (eq_ascii_ci(r, root)) return ERROR_SUCCESS;
     }
-    if (g_alt_pkg_roots.size() >= 64u) return (LONG)ERROR_OUTOFMEMORY_KB2;
     g_alt_pkg_roots.push_back(std::move(root));
     return ERROR_SUCCESS;
 }
@@ -3417,10 +3416,10 @@ static WINAPI HRESULT_W705 tt_AddPackageNameAliasesByPackageDependency(const WCH
 {
     std::u16string id;
     if (!am_read_wstr(depId, id, 256) || id.empty()) return (HRESULT_W705)0x80070057;
-    if (count > 4096u || (count && (!aliases || !tt_mem_readable(aliases, (size_t)count * sizeof(WCHAR *)))))
+    if (count && !tt_probe_read_array(aliases, count, sizeof(WCHAR *)))
         return (HRESULT_W705)0x80070057;
     std::vector<std::u16string> parsed;
-    for (UINT32 i = 0; i < count && parsed.size() < 64; ++i) {
+    for (UINT32 i = 0; i < count; ++i) {
         const WCHAR *ptr = nullptr;
         if (!tt_probe_read_val(&aliases[i], &ptr)) return (HRESULT_W705)0x80070057;
         std::u16string a;
@@ -3429,10 +3428,7 @@ static WINAPI HRESULT_W705 tt_AddPackageNameAliasesByPackageDependency(const WCH
     pthread_mutex_lock(&g_pkgdep_lock);
     auto it = g_pkgdeps.find(id);
     if (it == g_pkgdeps.end()) { pthread_mutex_unlock(&g_pkgdep_lock); return (HRESULT_W705)0x80070490; }
-    for (auto &a : parsed) {
-        if (it->second.aliases.size() >= 64) break;
-        it->second.aliases.push_back(std::move(a));
-    }
+    for (auto &a : parsed) it->second.aliases.push_back(std::move(a));
     pthread_mutex_unlock(&g_pkgdep_lock);
     return 0;
 }
@@ -3441,7 +3437,7 @@ static WINAPI HRESULT_W705 tt_AddPackageNameAliasesByPackageFullName(const WCHAR
 {
     std::u16string fn;
     if (!am_read_wstr(pkgFullName, fn, 256) || fn.empty()) return (HRESULT_W705)0x80070057;
-    if (count > 4096u || (count && (!aliases || !tt_mem_readable(aliases, (size_t)count * sizeof(WCHAR *)))))
+    if (count && !tt_probe_read_array(aliases, count, sizeof(WCHAR *)))
         return (HRESULT_W705)0x80070057;
     return 0;
 }

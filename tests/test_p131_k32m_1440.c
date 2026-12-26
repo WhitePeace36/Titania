@@ -131,7 +131,8 @@ static void *g_reent_ext = NULL;
 static volatile LONG g_reent_calls = 0;
 static volatile int g_reent_mode = 0; /* 1=same-thread destroy+unmap, 2=concurrent destroy, 3=SEH unwind */
 static HANDLE g_cb_entered_ev = NULL;
-static HANDLE g_cb_release_ev = NULL;
+static HANDLE g_cb_locked_ev = NULL;
+static volatile LONG g_b_stop = 0;
 
 static LONG WINAPI uaf_commit_cb(void *base, void **addr, SIZE_T *size)
 {
@@ -161,7 +162,32 @@ static LONG WINAPI uaf_commit_cb(void *base, void **addr, SIZE_T *size)
     if (g_reent_mode == 3) {
         RaiseException(0xE0001234u, 0, 0, NULL);
     }
+    if (g_reent_mode == 4) {
+        /* Signal Thread B to exercise HeapAlloc/HeapFree on h (acquiring h->lock), then re-entrantly destroy.
+         * xheap_destroy MUST run the h->lock/h->inner drain barrier even when my_pins > 0.
+         * (ext is freed after joining Thread B so Thread B has no guest-side UAF on ext.) */
+        SetEvent(g_cb_entered_ev);
+        WaitForSingleObject(g_cb_locked_ev, 5000);
+        Sleep(15);
+        InterlockedExchange(&g_b_stop, 1);
+        HANDLE rem = g_pDestroyHeap((HANDLE)base);
+        CHECK(rem == NULL, "SIB-H16HC-5d: re-entrant RtlDestroyHeap while other thread exercises h->lock");
+        return (LONG)0xC0000017;
+    }
     return (LONG)0xC0000017;
+}
+
+static DWORD WINAPI heap_lock_holder_thr(LPVOID param)
+{
+    HANDLE h = (HANDLE)param;
+    WaitForSingleObject(g_cb_entered_ev, 5000);
+    SetEvent(g_cb_locked_ev);
+    while (!InterlockedCompareExchange(&g_b_stop, 0, 0)) {
+        void *q = HeapAlloc(h, 0, 64u);
+        if (!q) break;
+        HeapFree(h, 0, q);
+    }
+    return 0u;
 }
 
 static DWORD WINAPI concurrent_destroy_thr(LPVOID param)
@@ -273,6 +299,62 @@ static void test_h16hc_5(void)
             VirtualFree(ext, 0, MEM_RELEASE);
         }
     }
+
+    /* 2d: Re-entrant RtlDestroyHeap inside CommitRoutine while another thread holds HeapLock */
+    {
+        void *ext = VirtualAlloc(NULL, 128u * 1024u, MEM_RESERVE, PAGE_READWRITE);
+        CHECK(ext != NULL, "5d VirtualAlloc");
+        if (ext) {
+            g_cb_entered_ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+            g_cb_locked_ev  = CreateEventA(NULL, TRUE, FALSE, NULL);
+            InterlockedExchange(&g_b_stop, 0);
+            g_reent_ext = ext;
+            g_reent_calls = 0;
+            g_reent_mode = 4;
+            T_RTL_HEAP_PARAMETERS hp;
+            memset(&hp, 0, sizeof(hp));
+            hp.Length = sizeof(hp);
+            hp.CommitRoutine = uaf_commit_cb;
+            HANDLE h = pCreate(0, ext, 128u * 1024u, 8192u, NULL, &hp);
+            CHECK(h != NULL, "5d RtlCreateHeap");
+            if (h) {
+                HANDLE thr = CreateThread(NULL, 0, heap_lock_holder_thr, h, 0, NULL);
+                void *p = HeapAlloc(h, 0, 16384u);
+                CHECK(p == NULL, "SIB-H16HC-5d: HeapAlloc returned NULL after re-entrant destroy");
+                DWORD wr = WaitForSingleObject(thr, 5000);
+                DWORD ec = 99;
+                GetExitCodeThread(thr, &ec);
+                CloseHandle(thr);
+                CHECK(wr == WAIT_OBJECT_0 && ec == 0,
+                      "SIB-H16HC-5d: HeapLock holder thread finished cleanly (wr=%lu ec=%lu)",
+                      (unsigned long)wr, (unsigned long)ec);
+            }
+            CloseHandle(g_cb_entered_ev);
+            CloseHandle(g_cb_locked_ev);
+            g_cb_entered_ev = NULL;
+            g_cb_locked_ev  = NULL;
+            if (g_reent_ext) { VirtualFree(g_reent_ext, 0, MEM_RELEASE); g_reent_ext = NULL; }
+        }
+    }
+
+    /* 2e: Growable heap segment unlinking (xh_not_roomy clears stale next_roomy) */
+    {
+        HANDLE h = HeapCreate(0, 8192u, 0);
+        CHECK(h != NULL, "5e HeapCreate growable");
+        if (h) {
+            void *a = HeapAlloc(h, 0, 56u * 1024u); /* fills seg0 -> xh_not_roomy(&seg0) */
+            void *b = HeapAlloc(h, 0, 200u * 1024u); /* extra segment via xh_grow */
+            void *c = HeapAlloc(h, 0, 200u * 1024u);
+            CHECK(a && b && c, "5e growable heap allocs");
+            if (b) HeapFree(h, 0, b);
+            if (c) HeapFree(h, 0, c);
+            void *d = HeapAlloc(h, 0, 2048u);
+            CHECK(d != NULL, "5e post-unlink alloc");
+            if (d) HeapFree(h, 0, d);
+            if (a) HeapFree(h, 0, a);
+            CHECK(HeapDestroy(h) != 0, "5e HeapDestroy");
+        }
+    }
 }
 
 /* ---- 3. H17E-6: xh_resize_in_place vblk shrink vs RO header & concurrent HeapDestroy ---- */
@@ -351,6 +433,32 @@ static void test_h17e_6(void)
             }
         }
     }
+
+    /* 3c: TerminateThread on thread paused in xh_resize_in_place offlock window must not leak offlock */
+    {
+        HANDLE h = HeapCreate(0, 0, 0);
+        CHECK(h != NULL, "H17E-6c HeapCreate");
+        if (h) {
+            void *p = HeapAlloc(h, 0, 2u * 1024u * 1024u);
+            CHECK(p != NULL, "H17E-6c HeapAlloc 2 MiB vblk");
+            if (p) {
+                pTest(h, 5); /* 200 ms pause */
+                ShrinkArgs args = { h, p, CreateEventA(NULL, TRUE, FALSE, NULL) };
+                HANDLE thr = CreateThread(NULL, 0, shrink_thr, &args, 0, NULL);
+                WaitForSingleObject(args.started_ev, 5000);
+                Sleep(40);
+                CHECK(TerminateThread(thr, 77) != 0, "H17E-6c TerminateThread");
+                DWORD wr = WaitForSingleObject(thr, 5000);
+                CHECK(wr == WAIT_OBJECT_0, "H17E-6c terminated shrink thread exited cleanly");
+                CloseHandle(thr);
+                CloseHandle(args.started_ev);
+                pTest(GetProcessHeap(), 6);
+                CHECK(HeapDestroy(h) != 0, "H17E-6c HeapDestroy did not hang after TerminateThread in offlock");
+            } else {
+                HeapDestroy(h);
+            }
+        }
+    }
 }
 
 /* ---- 4. SIB-ALIM-19 & SIB-ALIM-20: kernelbase_*_ext.cpp + dstorage.cpp ---- */
@@ -385,6 +493,7 @@ static void test_alim_kernelbase_state(void)
     LONG   (WINAPI *pStmInit)(T_STM_STREAM *, void *, ULONG, ULONG, ULONG) = (LONG (WINAPI *)(T_STM_STREAM *, void *, ULONG, ULONG, ULONG))(void *)GetProcAddress(kb, "StmInitialize");
     LONG   (WINAPI *pStmWrite)(T_STM_STREAM *, const void *, ULONG) = (LONG (WINAPI *)(T_STM_STREAM *, const void *, ULONG))(void *)GetProcAddress(kb, "StmWrite");
     LONG   (WINAPI *pStmCoalesce)(T_STM_STREAM *, void *, ULONG) = (LONG (WINAPI *)(T_STM_STREAM *, void *, ULONG))(void *)GetProcAddress(kb, "StmCoalesceChunks");
+    LONG   (WINAPI *pStmReduce)(T_STM_STREAM *, ULONG) = (LONG (WINAPI *)(T_STM_STREAM *, ULONG))(void *)GetProcAddress(kb, "StmReduceSize");
     void   (WINAPI *pStmDeinit)(T_STM_STREAM *) = (void (WINAPI *)(T_STM_STREAM *))(void *)GetProcAddress(kb, "StmDeinitialize");
     BOOL   (WINAPI *pRegGP)(HANDLE, BOOL) = (BOOL (WINAPI *)(HANDLE, BOOL))(void *)GetProcAddress(kb, "RegisterGPNotificationInternal");
     BOOL   (WINAPI *pUnregGP)(HANDLE) = (BOOL (WINAPI *)(HANDLE))(void *)GetProcAddress(kb, "UnregisterGPNotificationInternal");
@@ -449,6 +558,34 @@ static void test_alim_kernelbase_state(void)
         pStmDeinit(&s);
     }
 
+    /* StmReduceSize on cyclic chunk list must fail with STATUS_INVALID_PARAMETER without mutating TotalSize */
+    {
+        typedef struct T_STM_CHUNK {
+            struct T_STM_CHUNK *Next;
+            ULONG Used;
+            ULONG Capacity;
+        } T_STM_CHUNK;
+        T_STM_STREAM s;
+        memset(&s, 0, sizeof(s));
+        CHECK(pStmInit(&s, NULL, 0, 16, 0) == 0, "StmInitialize cycle");
+        char blk[16];
+        memset(blk, 'C', sizeof(blk));
+        CHECK(pStmWrite(&s, blk, 16) == 0 && pStmWrite(&s, blk, 16) == 0, "StmWrite 2 chunks for cycle");
+        T_STM_CHUNK *tail = (T_STM_CHUNK *)s.Tail;
+        T_STM_CHUNK *head = (T_STM_CHUNK *)s.Head;
+        if (tail && head) {
+            tail->Next = head;
+            s.TotalSize = 100;
+            LONG rr = pStmReduce(&s, 80);
+            CHECK(rr == (LONG)0xC000000D && s.TotalSize == 100,
+                  "StmReduceSize cyclic list returns STATUS_INVALID_PARAMETER (rr=0x%08lx tot=%lu)",
+                  (unsigned long)rr, (unsigned long)s.TotalSize);
+            tail->Next = NULL;
+            s.TotalSize = 32;
+        }
+        pStmDeinit(&s);
+    }
+
     /* >256 GP notifications */
     {
         HANDLE evs[265];
@@ -471,6 +608,9 @@ static void test_alim_kernelbase_appmodel(void)
     LONG (WINAPI *pRemSt)(const WCHAR *) = (LONG (WINAPI *)(const WCHAR *))(void *)GetProcAddress(kb, "RemovePackageStatus");
     LONG (WINAPI *pOpenPkg)(const WCHAR *, UINT32, void **) = (LONG (WINAPI *)(const WCHAR *, UINT32, void **))(void *)GetProcAddress(kb, "OpenPackageInfoByFullName");
     LONG (WINAPI *pClosePkg)(void *) = (LONG (WINAPI *)(void *))(void *)GetProcAddress(kb, "ClosePackageInfo");
+    LONG (WINAPI *pSaveAltRoot)(const WCHAR *, UINT32) = (LONG (WINAPI *)(const WCHAR *, UINT32))(void *)GetProcAddress(kb, "SaveAlternatePackageRootPath");
+    LONG (WINAPI *pAddAliases)(const WCHAR *, UINT32, const WCHAR *const *) =
+        (LONG (WINAPI *)(const WCHAR *, UINT32, const WCHAR *const *))(void *)GetProcAddress(kb, "AddPackageNameAliasesByPackageFullName");
 
     /* >2048 machine package status entries */
     int ok_st = 0;
@@ -505,6 +645,27 @@ static void test_alim_kernelbase_appmodel(void)
         CHECK(ok_h == 1040, "SIB-ALIM-19 OpenPackageInfoByFullName > 1024 handles: got %d/1040", ok_h);
         for (int i = 0; i < 1040; i++) if (refs[i]) pClosePkg(refs[i]);
         RegDeleteKeyW(HKEY_LOCAL_MACHINE, reg_path);
+    }
+
+    /* >64 SaveAlternatePackageRootPath entries */
+    int ok_roots = 0;
+    for (int i = 0; i < 70; i++) {
+        WCHAR rp[64];
+        wsprintfW(rp, L"C:\\TitaniaAlimRoot%d", i);
+        if (pSaveAltRoot && pSaveAltRoot(rp, 0) == ERROR_SUCCESS) ok_roots++;
+    }
+    CHECK(ok_roots == 70, "SIB-ALIM-19 SaveAlternatePackageRootPath > 64: got %d/70", ok_roots);
+
+    /* >4096 alias count & >64 distinct aliases in AddPackageNameAliasesByPackageFullName */
+    if (pAddAliases) {
+        const WCHAR **arr = (const WCHAR **)malloc(4100 * sizeof(WCHAR *));
+        WCHAR (*names)[32] = (WCHAR (*)[32])malloc(70 * 32 * sizeof(WCHAR));
+        for (int i = 0; i < 70; i++) wsprintfW(names[i], L"alias_%d", i);
+        for (int i = 0; i < 4100; i++) arr[i] = names[i % 70];
+        LONG hr_al = pAddAliases(full, 4100u, arr);
+        CHECK(hr_al == S_OK, "SIB-ALIM-19 AddPackageNameAliasesByPackageFullName >4096/>64 hr=0x%08lx", (unsigned long)hr_al);
+        free(arr);
+        free(names);
     }
 }
 
@@ -576,6 +737,10 @@ static void test_alim_kernelbase_nls(void)
     HANDLE (WINAPI *pOpenMui)(DWORD) = (HANDLE (WINAPI *)(DWORD))(void *)GetProcAddress(kb, "_OpenMuiStringCache");
     BOOL   (WINAPI *pAddMui)(HANDLE, const WCHAR *, const WCHAR *) = (BOOL (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *))(void *)GetProcAddress(kb, "_AddMUIStringToCache");
     BOOL   (WINAPI *pGetMui)(HANDLE, const WCHAR *, WCHAR *, DWORD *) = (BOOL (WINAPI *)(HANDLE, const WCHAR *, WCHAR *, DWORD *))(void *)GetProcAddress(kb, "_GetMUIStringFromCache");
+    LONG   (WINAPI *pWerRegProc)(DWORD, DWORD) = (LONG (WINAPI *)(DWORD, DWORD))(void *)GetProcAddress(kb, "WerRegisterAdditionalProcess");
+    LONG   (WINAPI *pWerUnregProc)(DWORD) = (LONG (WINAPI *)(DWORD))(void *)GetProcAddress(kb, "WerUnregisterAdditionalProcess");
+    LONG   (WINAPI *pWerRegExcl)(const void *, DWORD) = (LONG (WINAPI *)(const void *, DWORD))(void *)GetProcAddress(kb, "WerRegisterExcludedMemoryBlock");
+    LONG   (WINAPI *pWerUnregExcl)(const void *) = (LONG (WINAPI *)(const void *))(void *)GetProcAddress(kb, "WerUnregisterExcludedMemoryBlock");
 
     /* >64 distinct MUI cache handles (handle #65 must not alias handle #0) */
     HANDLE h0 = pOpenMui(0);
@@ -600,6 +765,30 @@ static void test_alim_kernelbase_nls(void)
           got0, (unsigned long)cch);
     free(long_val);
     free(out);
+
+    /* >64 WerRegisterAdditionalProcess entries (verify 69th is stored, not silently dropped) */
+    if (pWerRegProc && pWerUnregProc) {
+        int ok_wp = 0;
+        for (int i = 0; i < 70; i++) {
+            if (pWerRegProc((DWORD)(10000 + i), 0) == S_OK) ok_wp++;
+        }
+        LONG ur = pWerUnregProc(10068u);
+        CHECK(ok_wp == 70 && ur == S_OK, "SIB-ALIM-19 WerRegisterAdditionalProcess > 64 (ok=%d ur=0x%08lx)",
+              ok_wp, (unsigned long)ur);
+        for (int i = 0; i < 70; i++) if (i != 68) pWerUnregProc((DWORD)(10000 + i));
+    }
+
+    /* >256 WerRegisterExcludedMemoryBlock entries (verify 266th is stored, not silently dropped) */
+    if (pWerRegExcl && pWerUnregExcl) {
+        int ok_we = 0;
+        for (int i = 0; i < 270; i++) {
+            if (pWerRegExcl((const void *)(uintptr_t)(0x20000u + (uintptr_t)i * 16u), 16u) == S_OK) ok_we++;
+        }
+        LONG ur = pWerUnregExcl((const void *)(uintptr_t)(0x20000u + 265u * 16u));
+        CHECK(ok_we == 270 && ur == S_OK, "SIB-ALIM-19 WerRegisterExcludedMemoryBlock > 256 (ok=%d ur=0x%08lx)",
+              ok_we, (unsigned long)ur);
+        for (int i = 0; i < 270; i++) if (i != 265) pWerUnregExcl((const void *)(uintptr_t)(0x20000u + (uintptr_t)i * 16u));
+    }
 }
 
 /* ---- 5. dstorage.cpp: >256-char debug name ---- */

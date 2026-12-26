@@ -3596,7 +3596,7 @@ static WINAPI HRESULT_W705 tt_WerRegisterAdditionalProcess(DWORD pid, DWORD capt
     pthread_mutex_lock(&g_wer_extra_lock);
     bool found = false;
     for (auto &p : g_wer_procs) { if (p.first == pid) { p.second = captureTid; found = true; break; } }
-    if (!found && g_wer_procs.size() < 64) g_wer_procs.push_back({ pid, captureTid });
+    if (!found) g_wer_procs.push_back({ pid, captureTid });
     pthread_mutex_unlock(&g_wer_extra_lock);
     return 0;
 }
@@ -3616,7 +3616,7 @@ static WINAPI HRESULT_W705 tt_WerUnregisterAdditionalProcess(DWORD pid)
 static WINAPI HRESULT_W705 tt_WerRegisterAppLocalDump(const WCHAR *localPath)
 {
     std::u16string s;
-    if (!kb_read_wstr_w705(localPath, s, 260) || s.empty()) return (HRESULT_W705)0x80070057;
+    if (!kb_read_wstr_w705(localPath, s, 32768) || s.empty()) return (HRESULT_W705)0x80070057;
     pthread_mutex_lock(&g_wer_extra_lock);
     g_wer_local_dump = std::move(s);
     pthread_mutex_unlock(&g_wer_extra_lock);
@@ -3635,7 +3635,7 @@ static WINAPI HRESULT_W705 tt_WerRegisterExcludedMemoryBlock(const void *addr, D
 {
     if (!addr || !size) return (HRESULT_W705)0x80070057;
     pthread_mutex_lock(&g_wer_extra_lock);
-    if (g_wer_excl.size() < 256) g_wer_excl.push_back({ (uintptr_t)addr, size });
+    g_wer_excl.push_back({ (uintptr_t)addr, size });
     pthread_mutex_unlock(&g_wer_extra_lock);
     return 0;
 }

@@ -19,6 +19,7 @@
 #include "util/sd_probe.h"
 #include "util/sid.h"
 #include "util/str_conv.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 
 #include <algorithm>
@@ -243,7 +244,7 @@ struct STATE_ENUM_ITEM_KB3 {
 struct StateValue {
     std::u16string orig_name;
     DWORD type = 0;
-    std::vector<uint8_t> data;
+    std::shared_ptr<tt::TryBuf> data;
     uint64_t mod_time = 0;
 };
 
@@ -1284,14 +1285,17 @@ static WINAPI BOOL tt_WriteStateContainerValue(HANDLE container, const WCHAR *na
         tt_set_last_error(ERR_INVALID_PARAMETER_KB3);
         return FALSE;
     }
-    std::vector<uint8_t> bytes;
+    std::shared_ptr<tt::TryBuf> bytes;
     if (data_size > 0) {
         if (!tt_probe_read(data, data_size)) {
             tt_set_last_error(ERR_NOACCESS_KB3);
             return FALSE;
         }
-        bytes.resize(data_size);
-        memcpy(bytes.data(), data, data_size);
+        bytes = std::make_shared<tt::TryBuf>();
+        if (!bytes->append(data, data_size)) {
+            tt_set_last_error(ERR_OUTOFMEMORY_KB3);
+            return FALSE;
+        }
     }
     tt::ScopedLock lk(g_state_mu);
     auto *slot = lookup_slot_locked(g_ctr_handles, container, TAG_CONTAINER_KB3);
@@ -1340,7 +1344,7 @@ static WINAPI BOOL tt_ReadStateContainerValue(HANDLE container, const WCHAR *nam
         return FALSE;
     }
     DWORD vtype = 0;
-    std::vector<uint8_t> bytes;
+    std::shared_ptr<tt::TryBuf> bytes;
     {
         tt::ScopedLock lk(g_state_mu);
         auto *slot = lookup_slot_locked(g_ctr_handles, container, TAG_CONTAINER_KB3);
@@ -1357,7 +1361,7 @@ static WINAPI BOOL tt_ReadStateContainerValue(HANDLE container, const WCHAR *nam
         bytes = it->second.data;
     }
     if (value_type) write_guest(value_type, vtype);
-    UINT32 need = (UINT32)bytes.size();
+    UINT32 need = bytes ? (UINT32)bytes->size() : 0u;
     if (!data || cap < need) {
         write_guest(data_size, need);
         tt_set_last_error(ERR_INSUFFICIENT_BUFFER_KB3);
@@ -1368,7 +1372,7 @@ static WINAPI BOOL tt_ReadStateContainerValue(HANDLE container, const WCHAR *nam
             tt_set_last_error(ERR_NOACCESS_KB3);
             return FALSE;
         }
-        memcpy(data, bytes.data(), need);
+        memcpy(data, bytes->data(), need);
     }
     write_guest(data_size, need);
     return TRUE;
@@ -1429,7 +1433,7 @@ static WINAPI BOOL tt_QueryStateContainerItemInfo(HANDLE container, const WCHAR 
     if (vit != slot->node->values.end()) {
         DWORD it1 = 1;
         DWORD vt = vit->second.type;
-        UINT32 ds = (UINT32)vit->second.data.size();
+        UINT32 ds = vit->second.data ? (UINT32)vit->second.data->size() : 0u;
         lk.unlock();
         if (item_type) write_guest(item_type, it1);
         if (value_type) write_guest(value_type, vt);
@@ -1481,7 +1485,7 @@ static WINAPI BOOL tt_EnumerateStateContainerItems(HANDLE container, DWORD item_
         }
         if (filt & 1u) {
             for (const auto &kv : slot->node->values) {
-                items.emplace_back(1u, kv.second.type, (UINT32)kv.second.data.size(), kv.second.orig_name);
+                items.emplace_back(1u, kv.second.type, kv.second.data ? (UINT32)kv.second.data->size() : 0u, kv.second.orig_name);
             }
         }
         if (filt & 2u) {
@@ -1610,14 +1614,17 @@ static WINAPI BOOL tt_WriteStateAtomValue(HANDLE atom, const WCHAR *name,
         tt_set_last_error(ERR_INVALID_PARAMETER_KB3);
         return FALSE;
     }
-    std::vector<uint8_t> bytes;
+    std::shared_ptr<tt::TryBuf> bytes;
     if (data_size > 0) {
         if (!tt_probe_read(data, data_size)) {
             tt_set_last_error(ERR_NOACCESS_KB3);
             return FALSE;
         }
-        bytes.resize(data_size);
-        memcpy(bytes.data(), data, data_size);
+        bytes = std::make_shared<tt::TryBuf>();
+        if (!bytes->append(data, data_size)) {
+            tt_set_last_error(ERR_OUTOFMEMORY_KB3);
+            return FALSE;
+        }
     }
     tt::ScopedLock lk(g_state_mu);
     auto *slot = lookup_slot_locked(g_atom_handles, atom, TAG_ATOM_KB3);
@@ -1666,7 +1673,7 @@ static WINAPI BOOL tt_ReadStateAtomValue(HANDLE atom, const WCHAR *name,
         return FALSE;
     }
     DWORD vtype = 0;
-    std::vector<uint8_t> bytes;
+    std::shared_ptr<tt::TryBuf> bytes;
     {
         tt::ScopedLock lk(g_state_mu);
         auto *slot = lookup_slot_locked(g_atom_handles, atom, TAG_ATOM_KB3);
@@ -1683,7 +1690,7 @@ static WINAPI BOOL tt_ReadStateAtomValue(HANDLE atom, const WCHAR *name,
         bytes = it->second.data;
     }
     if (value_type) write_guest(value_type, vtype);
-    UINT32 need = (UINT32)bytes.size();
+    UINT32 need = bytes ? (UINT32)bytes->size() : 0u;
     if (!data || cap < need) {
         write_guest(data_size, need);
         tt_set_last_error(ERR_INSUFFICIENT_BUFFER_KB3);
@@ -1694,7 +1701,7 @@ static WINAPI BOOL tt_ReadStateAtomValue(HANDLE atom, const WCHAR *name,
             tt_set_last_error(ERR_NOACCESS_KB3);
             return FALSE;
         }
-        memcpy(data, bytes.data(), need);
+        memcpy(data, bytes->data(), need);
     }
     write_guest(data_size, need);
     return TRUE;
@@ -1752,7 +1759,7 @@ static WINAPI BOOL tt_QueryStateAtomValueInfo(HANDLE atom, const WCHAR *name,
         return FALSE;
     }
     DWORD vt = it->second.type;
-    UINT32 ds = (UINT32)it->second.data.size();
+    UINT32 ds = it->second.data ? (UINT32)it->second.data->size() : 0u;
     lk.unlock();
     if (value_type) write_guest(value_type, vt);
     if (data_size) write_guest(data_size, ds);
@@ -1787,7 +1794,7 @@ static WINAPI BOOL tt_EnumerateStateAtomValues(HANDLE atom, void *buf, UINT32 *b
             return FALSE;
         }
         for (const auto &kv : slot->staged) {
-            items.emplace_back(1u, kv.second.type, (UINT32)kv.second.data.size(), kv.second.orig_name);
+            items.emplace_back(1u, kv.second.type, kv.second.data ? (UINT32)kv.second.data->size() : 0u, kv.second.orig_name);
         }
     }
     DWORD err = 0;
@@ -2739,7 +2746,8 @@ static WINAPI NTSTATUS tt_StmReduceSize(STM_STREAM_KB3 *stream, ULONG new_size)
     STM_CHUNK_KB3 *new_tail = nullptr;
     STM_CHUNK_KB3 *to_free = nullptr;
     std::unordered_set<const void *> seen;
-    while (cur && seen.insert(cur).second) {
+    while (cur) {
+        if (!seen.insert(cur).second) return ST_INVALID_PARAM_KB3;
         STM_CHUNK_KB3 hdr = {};
         if (!tt_probe_read_val(cur, &hdr)) return ST_ACCESS_VIOLATION_KB3;
         if (keep == 0) {
@@ -3363,7 +3371,6 @@ static WINAPI BOOL tt_RegisterGPNotificationInternal(HANDLE event_handle, BOOL m
     }
 
     std::vector<tt_object *> to_release;
-    bool ok = true;
     {
         tt::ScopedLock lk(g_gp_mu);
         bool updated = false;
@@ -3387,10 +3394,6 @@ static WINAPI BOOL tt_RegisterGPNotificationInternal(HANDLE event_handle, BOOL m
         }
     }
     for (tt_object *r : to_release) tt_object_release(r);
-    if (!ok) {
-        tt_set_last_error(ERR_OUTOFMEMORY_KB3);
-        return FALSE;
-    }
     return TRUE;
 }
 
