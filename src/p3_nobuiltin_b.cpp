@@ -1685,8 +1685,10 @@ static WINAPI BOOL tt_sc_CPEncrypt(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR hH
     if (in_len && !tt_mem_readable(pbData, in_len)) return sc_fail(ERROR_INVALID_PARAM_);
     if (req && !tt_mem_writable(pbData, req)) return sc_fail(ERROR_INVALID_PARAM_);
 
+    size_t out_alloc = 0;
+    if (!tt::checked_add((size_t)req, (size_t)bl, &out_alloc)) return sc_fail(ERROR_OUTOFMEMORY_);
     ScWipedBuf plain, out;
-    if (!plain.alloc(in_len) || !out.alloc((size_t)req + bl)) return sc_fail(ERROR_OUTOFMEMORY_);
+    if (!plain.alloc(in_len) || !out.alloc(out_alloc)) return sc_fail(ERROR_OUTOFMEMORY_);
     if (in_len) memcpy(plain.p, pbData, in_len);
     if (h && !sc_hash_data_sync(*h, plain.p, in_len)) return FALSE;
 
@@ -1808,8 +1810,10 @@ static WINAPI BOOL tt_sc_CPDecrypt(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR hH
     if (!sc_sym_key_len_valid(k->algid, k->key_bytes.size())) return sc_fail(SC_NTE_BAD_KEY);
     if (in_len == 0 || (in_len % bl) != 0) return sc_fail(SC_NTE_BAD_LEN);
 
+    size_t out_alloc = 0;
+    if (!tt::checked_add((size_t)in_len, (size_t)bl, &out_alloc)) return sc_fail(ERROR_OUTOFMEMORY_);
     ScWipedBuf enc, out;
-    if (!enc.alloc(in_len) || !out.alloc((size_t)in_len + bl)) return sc_fail(ERROR_OUTOFMEMORY_);
+    if (!enc.alloc(in_len) || !out.alloc(out_alloc)) return sc_fail(ERROR_OUTOFMEMORY_);
     memcpy(enc.p, pbData, in_len);
 
     DWORD mode_local = 1u;

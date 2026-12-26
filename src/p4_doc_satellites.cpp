@@ -2796,7 +2796,7 @@ static WINAPI HRESULT tt_DRMGetUnboundLicenseAttribute(DRMQUERYHANDLE_ hQueryRoo
 static WINAPI HRESULT tt_DRMConstructCertificateChain(UINT cCertificates, WCHAR **rgwszCertificates,
                                                       UINT *pcChain, WCHAR *wszChain)
 {
-    if (cCertificates == 0u || cCertificates > 64u || !rgwszCertificates || !pcChain) return E_INVALIDARG;
+    if (cCertificates == 0u || !rgwszCertificates || !pcChain) return E_INVALIDARG;
     size_t ptr_bytes = 0;
     if (!tt::checked_mul((size_t)cCertificates, sizeof(WCHAR *), &ptr_bytes) ||
         !tt_mem_readable(rgwszCertificates, ptr_bytes))

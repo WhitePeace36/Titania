@@ -418,6 +418,100 @@ static void test_p2_web_script_and_ifaces(void)
         re->lpVtbl->Release(re);
     }
 
+    /* 5B: FSO nested folder depth 35 (> old 32 cap) CopyFolder + DeleteFolder */
+    {
+        static const GUID CLSID_FSO = { 0x0D43FE01, 0xF093, 0x11CF, { 0x89, 0x40, 0x00, 0xA0, 0xC9, 0x05, 0x42, 0x28 } };
+        IDispatch *fso = NULL;
+        hr = CoCreateInstance(&CLSID_FSO, NULL, CLSCTX_INPROC_SERVER, &IID_IDispatch, (void **)&fso);
+        CHECK(SUCCEEDED(hr) && fso != NULL, "CoCreateInstance FSO hr=0x%lx", (unsigned long)hr);
+        if (fso) {
+            WCHAR tmpdir[MAX_PATH];
+            DWORD tlen = GetTempPathW(MAX_PATH, tmpdir);
+            if (tlen > 0 && tlen < MAX_PATH - 40) {
+                WCHAR root_src[MAX_PATH], root_dst[MAX_PATH], cur[1024];
+                swprintf(root_src, MAX_PATH, L"%sh18fso_s_%lu", tmpdir, (unsigned long)GetCurrentProcessId());
+                swprintf(root_dst, MAX_PATH, L"%sh18fso_d_%lu", tmpdir, (unsigned long)GetCurrentProcessId());
+                CreateDirectoryW(root_src, NULL);
+                wcscpy(cur, root_src);
+                for (int d = 0; d < 35; d++) {
+                    wcscat(cur, L"\\d");
+                    CreateDirectoryW(cur, NULL);
+                }
+                LPOLESTR nm_cp = L"CopyFolder", nm_del = L"DeleteFolder";
+                DISPID did_cp = 0, did_del = 0;
+                CHECK(SUCCEEDED(fso->lpVtbl->GetIDsOfNames(fso, &IID_NULL, &nm_cp, 1, 0, &did_cp)), "FSO GetIDsOfNames CopyFolder");
+                CHECK(SUCCEEDED(fso->lpVtbl->GetIDsOfNames(fso, &IID_NULL, &nm_del, 1, 0, &did_del)), "FSO GetIDsOfNames DeleteFolder");
+                VARIANT args[2], res;
+                VariantInit(&args[0]); VariantInit(&args[1]); VariantInit(&res);
+                args[1].vt = VT_BSTR; args[1].bstrVal = SysAllocString(root_src);
+                args[0].vt = VT_BSTR; args[0].bstrVal = SysAllocString(root_dst);
+                DISPPARAMS dp = { args, NULL, 2, 0 };
+                hr = fso->lpVtbl->Invoke(fso, did_cp, &IID_NULL, 0, DISPATCH_METHOD, &dp, &res, NULL, NULL);
+                CHECK(SUCCEEDED(hr), "p2_web_script FSO CopyFolder depth 35 hr=0x%lx", (unsigned long)hr);
+                VariantClear(&res);
+                DISPPARAMS dp1 = { &args[1], NULL, 1, 0 };
+                hr = fso->lpVtbl->Invoke(fso, did_del, &IID_NULL, 0, DISPATCH_METHOD, &dp1, &res, NULL, NULL);
+                CHECK(SUCCEEDED(hr), "p2_web_script FSO DeleteFolder(src) depth 35 hr=0x%lx", (unsigned long)hr);
+                VariantClear(&res);
+                DISPPARAMS dp2 = { &args[0], NULL, 1, 0 };
+                hr = fso->lpVtbl->Invoke(fso, did_del, &IID_NULL, 0, DISPATCH_METHOD, &dp2, &res, NULL, NULL);
+                CHECK(SUCCEEDED(hr), "p2_web_script FSO DeleteFolder(dst) depth 35 hr=0x%lx", (unsigned long)hr);
+                VariantClear(&args[0]); VariantClear(&args[1]); VariantClear(&res);
+            }
+            fso->lpVtbl->Release(fso);
+        }
+    }
+
+    /* 5C: IScriptControl::Run with 260 VARIANT args (> old 256 cap; msscript.ocx is 32-bit-only on Win11) */
+#ifndef _WIN64
+    {
+        static const GUID CLSID_ScriptControl = { 0x0E59F1D5, 0x1FBE, 0x11D0, { 0x8F, 0xF2, 0x00, 0xA0, 0xD1, 0x00, 0x38, 0xBC } };
+        static const GUID IID_IScriptControl_T = { 0x0E59F1D3, 0x1FBE, 0x11D0, { 0x8F, 0xF2, 0x00, 0xA0, 0xD1, 0x00, 0x38, 0xBC } };
+        typedef struct IScriptControl_TVtbl {
+            HRESULT (WINAPI *QueryInterface)(void *, REFIID, void **);
+            ULONG   (WINAPI *AddRef)(void *);
+            ULONG   (WINAPI *Release)(void *);
+            void   *disp_pad[4];
+            HRESULT (WINAPI *get_Language)(void *, BSTR *);
+            HRESULT (WINAPI *put_Language)(void *, BSTR);
+            void   *mid_pad[17];
+            HRESULT (WINAPI *AddCode)(void *, BSTR);
+            HRESULT (WINAPI *Eval)(void *, BSTR, VARIANT *);
+            HRESULT (WINAPI *ExecuteStatement)(void *, BSTR);
+            HRESULT (WINAPI *Run)(void *, BSTR, SAFEARRAY **, VARIANT *);
+        } IScriptControl_TVtbl;
+        typedef struct { const IScriptControl_TVtbl *lpVtbl; } IScriptControl_T;
+        IScriptControl_T *sc = NULL;
+        hr = CoCreateInstance(&CLSID_ScriptControl, NULL, CLSCTX_INPROC_SERVER, &IID_IScriptControl_T, (void **)&sc);
+        CHECK(SUCCEEDED(hr) && sc != NULL, "CoCreateInstance ScriptControl hr=0x%lx", (unsigned long)hr);
+        if (sc) {
+            BSTR blang = SysAllocString(L"JScript");
+            BSTR bcode = SysAllocString(L"function count_args() { return arguments.length; }");
+            BSTR bname = SysAllocString(L"count_args");
+            hr = sc->lpVtbl->put_Language(sc, blang);
+            if (SUCCEEDED(hr)) hr = sc->lpVtbl->AddCode(sc, bcode);
+            SAFEARRAY *sa = SafeArrayCreateVector(VT_VARIANT, 0, 260);
+            CHECK(SUCCEEDED(hr) && sa != NULL, "ScriptControl setup hr=0x%lx", (unsigned long)hr);
+            if (SUCCEEDED(hr) && sa) {
+                VARIANT *elems = NULL;
+                if (SUCCEEDED(SafeArrayAccessData(sa, (void **)&elems))) {
+                    for (LONG i = 0; i < 260; i++) { VariantInit(&elems[i]); elems[i].vt = VT_I4; elems[i].lVal = i; }
+                    SafeArrayUnaccessData(sa);
+                }
+                VARIANT rres; VariantInit(&rres);
+                hr = sc->lpVtbl->Run(sc, bname, &sa, &rres);
+                CHECK(SUCCEEDED(hr) && (rres.vt == VT_I4 || rres.vt == VT_R8) &&
+                      ((rres.vt == VT_I4 && rres.lVal == 260) || (rres.vt == VT_R8 && rres.dblVal == 260.0)),
+                      "p2_web_script ScriptControl::Run(260 args) hr=0x%lx vt=%u", (unsigned long)hr, rres.vt);
+                VariantClear(&rres);
+                SafeArrayDestroy(sa);
+            }
+            SysFreeString(blang); SysFreeString(bcode); SysFreeString(bname);
+            sc->lpVtbl->Release(sc);
+        }
+    }
+#endif
+
     /* 6: p2_web_ifaces ISoftDistExt with >1M WCHAR string (was rejected at kMaxWstrChars=1<<20) */
     static const GUID CLSID_SoftDistExt = { 0xB15B8DC0, 0xC7E1, 0x11D0, { 0x86, 0x80, 0x00, 0xAA, 0x00, 0xBD, 0xCB, 0x71 } };
     static const GUID IID_ISoftDistExt  = { 0xB15B8DC1, 0xC7E1, 0x11D0, { 0x86, 0x80, 0x00, 0xAA, 0x00, 0xBD, 0xCB, 0x71 } };
@@ -527,6 +621,16 @@ static void test_p3_nobuiltin_c(void)
                     CHECK(fGetIdx(arr, idx, &got) == 0 && fV2I(got, &out_v) == 0 && out_v == 42,
                           "p3_nobuiltin_c JsGetIndexedProperty(1048576) out=%d", out_v);
                 }
+                if (sizeof(void *) == 4) {
+                    typedef uint32_t (WINAPI *pfn_c2s)(void *, void **);
+                    pfn_c2s fC2S = (pfn_c2s)(void *)GetProcAddress(hc, "JsConvertValueToString");
+                    void *huge_arr = NULL, *huge_str = NULL;
+                    if (fC2S && fCrtArr(0x80000001u, &huge_arr) == 0 && huge_arr) {
+                        uint32_t se = fC2S(huge_arr, &huge_str);
+                        CHECK(se == 0x20001u /* JsErrorOutOfMemory */,
+                              "p3_nobuiltin_c sparse huge JsArray ToString OOM clean err=0x%x", se);
+                    }
+                }
                 void *ab = NULL;
                 e = fCrtAb((64u << 20) + 4096u, &ab);
                 CHECK(e == 0 && ab != NULL, "p3_nobuiltin_c JsCreateArrayBuffer(64MiB+4K) err=0x%x", e);
@@ -601,10 +705,14 @@ static void test_p4_doc_satellites(void)
     if (!h) return;
     typedef HRESULT (WINAPI *pfn_cr)(WCHAR *, void *, void *, UINT, WCHAR **, WCHAR **, ULONG *);
     typedef HRESULT (WINAPI *pfn_ch)(ULONG);
+    typedef HRESULT (WINAPI *pfn_cc)(UINT, WCHAR **, UINT *, WCHAR *);
+    typedef HRESULT (WINAPI *pfn_gc)(WCHAR *, UINT *);
     pfn_cr pCr = (pfn_cr)(void *)GetProcAddress(h, "DRMCreateRight");
     pfn_ch pCh = (pfn_ch)(void *)GetProcAddress(h, "DRMClosePubHandle");
-    CHECK(pCr && pCh, "msdrm exports");
-    if (pCr && pCh) {
+    pfn_cc pCc = (pfn_cc)(void *)GetProcAddress(h, "DRMConstructCertificateChain");
+    pfn_gc pGc = (pfn_gc)(void *)GetProcAddress(h, "DRMGetCertificateChainCount");
+    CHECK(pCr && pCh && pCc && pGc, "msdrm exports");
+    if (pCr && pCh && pCc && pGc) {
         const size_t rlen = 70000u;
         WCHAR *rname = (WCHAR *)malloc((rlen + 1) * sizeof(WCHAR));
         if (rname) {
@@ -615,6 +723,23 @@ static void test_p4_doc_satellites(void)
             CHECK(SUCCEEDED(hr) && hrgt != 0, "p4_doc_satellites DRMCreateRight(70000) hr=0x%lx", (unsigned long)hr);
             if (hrgt) pCh(hrgt);
             free(rname);
+        }
+        /* DRMConstructCertificateChain with 65 certs (> old 64 cap) */
+        WCHAR *certs[65];
+        for (int i = 0; i < 65; i++) certs[i] = L"cert";
+        UINT need = 0;
+        HRESULT hr = pCc(65, certs, &need, NULL);
+        CHECK(SUCCEEDED(hr) && need > 0, "p4_doc_satellites DRMConstructCertificateChain(65) size hr=0x%lx need=%u", (unsigned long)hr, need);
+        if (SUCCEEDED(hr) && need > 0) {
+            WCHAR *chain = (WCHAR *)malloc(need * sizeof(WCHAR));
+            if (chain) {
+                UINT len = need;
+                hr = pCc(65, certs, &len, chain);
+                UINT cnt = 0;
+                CHECK(SUCCEEDED(hr) && SUCCEEDED(pGc(chain, &cnt)) && cnt == 65u,
+                      "p4_doc_satellites DRMConstructCertificateChain(65) hr=0x%lx cnt=%u", (unsigned long)hr, cnt);
+                free(chain);
+            }
         }
     }
     FreeLibrary(h);

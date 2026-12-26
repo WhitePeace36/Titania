@@ -140,7 +140,9 @@ bool read_guest_wstr_web(const WCHAR *p, std::u16string &out)
     size_t bytes = 0;
     if (!tt::checked_mul(len, sizeof(WCHAR), &bytes)) return false;
     if (bytes >= 65536u) {
-        void *volatile probe = malloc(bytes + sizeof(WCHAR) + 32u);
+        size_t probe_sz = 0;
+        if (!tt::checked_add(bytes, sizeof(WCHAR) + 32u, &probe_sz)) return false;
+        void *volatile probe = malloc(probe_sz);
         if (!probe) return false;
         free(probe);
     }
@@ -157,7 +159,9 @@ bool read_guest_astr_web(const char *p, std::string &out)
     if (!tt_peek_len(p, &len)) return false;
     if (!len) return true;
     if (len >= 65536u) {
-        void *volatile probe = malloc(len + 64u);
+        size_t probe_sz = 0;
+        if (!tt::checked_add(len, 64u, &probe_sz)) return false;
+        void *volatile probe = malloc(probe_sz);
         if (!probe) return false;
         free(probe);
     }
@@ -178,7 +182,9 @@ bool acp_to_u16_web(const std::string &a, std::u16string &out)
     size_t wbytes = 0;
     if (!tt::checked_mul((size_t)need, sizeof(WCHAR), &wbytes)) return false;
     if (wbytes >= 65536u) {
-        void *volatile probe = malloc(wbytes + sizeof(WCHAR) + 32u);
+        size_t probe_sz = 0;
+        if (!tt::checked_add(wbytes, sizeof(WCHAR) + 32u, &probe_sz)) return false;
+        void *volatile probe = malloc(probe_sz);
         if (!probe) return false;
         free(probe);
     }
@@ -1477,7 +1483,9 @@ bool bcp47_read_hstr(void *h, std::u16string &out)
     size_t bytes = 0;
     if (!tt::checked_mul((size_t)len, sizeof(WCHAR), &bytes) || !tt_mem_readable(p, bytes)) return false;
     if (bytes >= 65536u) {
-        void *volatile probe = malloc(bytes + sizeof(WCHAR) + 32u);
+        size_t probe_sz = 0;
+        if (!tt::checked_add(bytes, sizeof(WCHAR) + 32u, &probe_sz)) return false;
+        void *volatile probe = malloc(probe_sz);
         if (!probe) return false;
         free(probe);
     }

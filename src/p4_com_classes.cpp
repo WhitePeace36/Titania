@@ -758,7 +758,23 @@ static bool ascii_ieq_cstr(const std::u16string &a, const char *b) { return b &&
 
 static BSTR alloc_bstr(const std::u16string &w)
 {
+    if (w.size() > UINT32_MAX) return nullptr;
     return tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(w.data()), (UINT)w.size());
+}
+
+static BSTR alloc_bstr_utf8_len(const char *s, size_t n)
+{
+    if (!n) return tt_SysAllocStringLen(nullptr, 0);
+    if (!s || n > (size_t)INT_MAX) return nullptr;
+    int need = tt_utf8_to_utf16(s, (int)n, nullptr, 0);
+    if (need < 0) return nullptr;
+    BSTR b = tt_SysAllocStringLen(nullptr, (UINT)need);
+    if (!b) return nullptr;
+    if (need > 0 && tt_utf8_to_utf16(s, (int)n, b, need) < 0) {
+        tt_SysFreeString(b);
+        return nullptr;
+    }
+    return b;
 }
 
 static WCHAR *alloc_cotask_wstr(const std::u16string &w)
@@ -5539,7 +5555,7 @@ class ADORowsetWrapperObj final : public tt::Com<ADORowsetWrapperObj, IRowsetExa
             HRESULT ret_hr = DB_S_ENDOFROWSET_;
             ULONG_PTR zero_obt = 0;
             if (!tt_poke(obt, zero_obt)) return E_INVALIDARG;
-            for (int iter = 0; iter < 1024; iter++) {
+            for (;;) {
                 gb->got = 0;
                 gb->hrow_slot = 0;
                 gb->p_hrow = &gb->hrow_slot;
@@ -5911,7 +5927,7 @@ public:
         BYTE first_bm = 1 /* DBBMK_FIRST */;
         int32_t cur_bm = 0;
         ULONG_PTR total = 0;
-        for (int iter = 0; iter < 1024; iter++) {
+        for (size_t iter = 0; ; iter++) {
             ULONG_PTR got = 0;
             ULONG_PTR hrow_slot = 0;
             ULONG_PTR *rgh = &hrow_slot;
@@ -9487,6 +9503,7 @@ public:
             void *volatile pr = malloc(end_pos);
             if (!pr) { pthread_mutex_unlock(&mu_); return E_OUTOFMEMORY; }
             free(pr);
+            buf_.reserve(end_pos);
         }
         if (end_pos > buf_.size()) buf_.resize(end_pos, 0);
         if (len > 0) memcpy(buf_.data() + pos_, tmp.get(), len);
@@ -9650,7 +9667,7 @@ public:
                             1u /* FILE_SHARE_READ */, nullptr, 3u /* OPEN_EXISTING */, 0x80u, nullptr);
         if (h == (HANDLE)(intptr_t)-1) return AD_ERR_READFILE_;
         tt::TryBuf raw;
-        uint8_t tmp[4096];
+        uint8_t tmp[2048];
         for (;;) {
             DWORD rd = 0;
             if (!read_f(h, tmp, sizeof(tmp), &rd, nullptr) || rd > sizeof(tmp)) { close_f(h); return AD_ERR_READFILE_; }
@@ -9802,6 +9819,7 @@ public:
             void *volatile pr = malloc(end_pos);
             if (!pr) { pthread_mutex_unlock(&mu_); return E_OUTOFMEMORY; }
             free(pr);
+            buf_.reserve(end_pos);
         }
         if (end_pos > buf_.size()) buf_.resize(end_pos, 0);
         if (!bytes.empty()) memcpy(buf_.data() + pos_, bytes.data(), bytes.size());
@@ -16420,6 +16438,25 @@ public:
             ctx->add.push_back(std::move(box));
         }
         pthread_mutex_lock(&mu_);
+        size_t new_cnt = 0, new_bytes = 0;
+        if (!tt::checked_add(tokens_.size(), ctx->add.size(), &new_cnt) ||
+            !tt::checked_mul(new_cnt, sizeof(ComBox<ISpObjectToken_>), &new_bytes)) {
+            pthread_mutex_unlock(&mu_);
+            ctx_undo.end();
+            delete ctx;
+            return E_OUTOFMEMORY;
+        }
+        if (new_cnt > tokens_.capacity()) {
+            void *volatile pr = malloc(new_bytes);
+            if (!pr) {
+                pthread_mutex_unlock(&mu_);
+                ctx_undo.end();
+                delete ctx;
+                return E_OUTOFMEMORY;
+            }
+            free(pr);
+            tokens_.reserve(new_cnt);
+        }
         for (auto &b : ctx->add) tokens_.push_back(std::move(b));
         pthread_mutex_unlock(&mu_);
         ctx_undo.end();
@@ -17689,12 +17726,16 @@ static std::vector<uint8_t> default_pcm_wfx_blob()
 
 static bool read_wfx_blob(const WAVEFORMATEX_ *w, std::vector<uint8_t> *out)
 {
-    if (!w || !tt_mem_readable(w, sizeof(WAVEFORMATEX_))) return false;
+    WAVEFORMATEX_ hdr{};
+    if (!w || !out || !tt_peek_copy(&hdr, w, sizeof(hdr))) return false;
     size_t total = 0;
-    if (!tt::checked_add(sizeof(WAVEFORMATEX_), (size_t)w->cbSize, &total)) return false;
-    if (!tt_mem_readable(w, total)) return false;
+    if (!tt::checked_add(sizeof(WAVEFORMATEX_), (size_t)hdr.cbSize, &total)) return false;
+    void *volatile pr = malloc(total);
+    if (!pr) return false;
+    free(pr);
     out->resize(total);
-    memcpy(out->data(), w, total);
+    if (!tt_peek_copy(out->data(), w, total)) { out->clear(); return false; }
+    memcpy(out->data(), &hdr, sizeof(hdr));
     return true;
 }
 
@@ -17890,6 +17931,7 @@ public:
             void *volatile pr = malloc(end_pos);
             if (!pr) { pthread_mutex_unlock(&mu_); return E_OUTOFMEMORY; }
             free(pr);
+            data_.reserve(end_pos);
         }
         if (end_pos > data_.size()) data_.resize(end_pos, 0);
         if (cb > 0) memcpy(data_.data() + pos_, tmp.get(), cb);
@@ -17948,6 +17990,7 @@ public:
             void *volatile pr = malloc((size_t)sz);
             if (!pr) { pthread_mutex_unlock(&mu_); return E_OUTOFMEMORY; }
             free(pr);
+            data_.reserve((size_t)sz);
         }
         data_.resize((size_t)sz, 0);
         pthread_mutex_unlock(&mu_);
@@ -18692,10 +18735,17 @@ public:
                 last_sample_ = in[n_in - 1];
                 total_in_samples_ = end_idx;
                 if (out_n > 0) {
-                    ULONG w = 0;
-                    HRESULT hr;
-                    { tt::AppCall app; hr = stm_pin.ptr()->Write(out_pcm, (ULONG)(out_n * sizeof(int16_t)), &w); }
-                    if (hr < 0) { if (written) (void)tt_poke(written, (ULONG)0); return hr; }
+                    const BYTE *wp = reinterpret_cast<const BYTE *>(out_pcm);
+                    size_t rem_b = out_n * sizeof(int16_t);
+                    while (rem_b > 0) {
+                        ULONG step_b = rem_b > 0x7FFFFFFFu ? 0x7FFFFFFFu : (ULONG)rem_b;
+                        ULONG w = 0;
+                        HRESULT hr;
+                        { tt::AppCall app; hr = stm_pin.ptr()->Write(wp, step_b, &w); }
+                        if (hr < 0) { if (written) (void)tt_poke(written, (ULONG)0); return hr; }
+                        wp += step_b;
+                        rem_b -= step_b;
+                    }
                 }
                 if (!pace_audio_) {
                     if (written && !tt_poke(written, cb)) return E_POINTER;
@@ -21246,7 +21296,7 @@ public:
         bool ok = read_regular_file_try(up, &raw);
         free(up);
         if (!ok) return (HRESULT)0x80070002u;
-        BSTR src = alloc_bstr(tt_utf8_to_u16(reinterpret_cast<const char *>(raw.data()), raw.size()));
+        BSTR src = alloc_bstr_utf8_len(raw.data(), raw.size());
         if (!src) return E_OUTOFMEMORY;
         HRESULT hr = AssembleShader(src, flags, errs, consts, r);
         tt_SysFreeString(src);

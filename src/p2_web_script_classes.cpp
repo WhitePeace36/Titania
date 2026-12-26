@@ -806,7 +806,23 @@ static bool safe_read_wstr_len(const WCHAR *s, int n, std::u16string *out)
 
 static BSTR alloc_bstr(const std::u16string &w)
 {
+    if (w.size() > UINT32_MAX) return nullptr;
     return tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(w.data()), (UINT)w.size());
+}
+
+static BSTR alloc_bstr_utf8_len(const char *s, size_t n)
+{
+    if (!n) return tt_SysAllocStringLen(nullptr, 0);
+    if (!s || n > (size_t)INT_MAX) return nullptr;
+    int need = tt_utf8_to_utf16(s, (int)n, nullptr, 0);
+    if (need < 0) return nullptr;
+    BSTR b = tt_SysAllocStringLen(nullptr, (UINT)need);
+    if (!b) return nullptr;
+    if (need > 0 && tt_utf8_to_utf16(s, (int)n, b, need) < 0) {
+        tt_SysFreeString(b);
+        return nullptr;
+    }
+    return b;
 }
 
 static HRESULT alloc_bstr_or_null(const std::u16string &w, BSTR *out)
@@ -2688,13 +2704,13 @@ public:
         }
         tt::TryBuf out;
         if (unicode_) {
-            char16_t chunk[2048];
+            char16_t chunk[1024];
             size_t cn = 0;
             for (LONG i = 0; i < Characters; i++) {
                 int c = next_char_locked();
                 if (c < 0) break;
                 chunk[cn++] = (char16_t)c;
-                if (cn == 2048) {
+                if (cn == 1024) {
                     if (!out.append(chunk, cn * sizeof(char16_t))) {
                         pthread_mutex_unlock(&mu_);
                         return E_OUTOFMEMORY;
@@ -2714,13 +2730,13 @@ public:
             if (!*Text) return E_OUTOFMEMORY;
             return ((LONG)chars < Characters) ? S_FALSE : S_OK;
         } else {
-            char chunk[4096];
+            char chunk[2048];
             size_t cn = 0;
             for (LONG i = 0; i < Characters; i++) {
                 int c = next_char_locked();
                 if (c < 0) break;
                 chunk[cn++] = (char)c;
-                if (cn == 4096) {
+                if (cn == 2048) {
                     if (!out.append(chunk, cn)) {
                         pthread_mutex_unlock(&mu_);
                         return E_OUTOFMEMORY;
@@ -2749,14 +2765,14 @@ public:
         if (peek_char_locked() < 0) { pthread_mutex_unlock(&mu_); return CTL_E_ENDOFFILE_; }
         tt::TryBuf out;
         if (unicode_) {
-            char16_t chunk[2048];
+            char16_t chunk[1024];
             size_t cn = 0;
             for (;;) {
                 int c = next_char_locked();
                 if (c < 0 || c == '\n') break;
                 if (c == '\r' && peek_char_locked() == '\n') { next_char_locked(); break; }
                 chunk[cn++] = (char16_t)c;
-                if (cn == 2048) {
+                if (cn == 1024) {
                     if (!out.append(chunk, cn * sizeof(char16_t))) {
                         pthread_mutex_unlock(&mu_);
                         return E_OUTOFMEMORY;
@@ -2774,14 +2790,14 @@ public:
             *Text = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(out.data()), (UINT)chars);
             return *Text ? S_OK : E_OUTOFMEMORY;
         } else {
-            char chunk[4096];
+            char chunk[2048];
             size_t cn = 0;
             for (;;) {
                 int c = next_char_locked();
                 if (c < 0 || c == '\n') break;
                 if (c == '\r' && peek_char_locked() == '\n') { next_char_locked(); break; }
                 chunk[cn++] = (char)c;
-                if (cn == 4096) {
+                if (cn == 2048) {
                     if (!out.append(chunk, cn)) {
                         pthread_mutex_unlock(&mu_);
                         return E_OUTOFMEMORY;
@@ -2807,12 +2823,12 @@ public:
         if (closed_) { pthread_mutex_unlock(&mu_); return CTL_E_VAR_NOT_SET_; }
         tt::TryBuf out;
         if (unicode_) {
-            char16_t chunk[2048];
+            char16_t chunk[1024];
             size_t cn = 0;
             int c;
             while ((c = next_char_locked()) >= 0) {
                 chunk[cn++] = (char16_t)c;
-                if (cn == 2048) {
+                if (cn == 1024) {
                     if (!out.append(chunk, cn * sizeof(char16_t))) {
                         pthread_mutex_unlock(&mu_);
                         return E_OUTOFMEMORY;
@@ -2831,12 +2847,12 @@ public:
             *Text = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(out.data()), (UINT)chars);
             return *Text ? S_FALSE : E_OUTOFMEMORY;
         } else {
-            char chunk[4096];
+            char chunk[2048];
             size_t cn = 0;
             int c;
             while ((c = next_char_locked()) >= 0) {
                 chunk[cn++] = (char)c;
-                if (cn == 4096) {
+                if (cn == 2048) {
                     if (!out.append(chunk, cn)) {
                         pthread_mutex_unlock(&mu_);
                         return E_OUTOFMEMORY;
@@ -3965,7 +3981,8 @@ static HRESULT fso_delete_file(const std::u16string &path, bool force)
 /* dir: a full path. A link goes, never what it leads to; the first failure ends it, as on Windows */
 static HRESULT delete_folder_recursive(const std::u16string &dir, bool force = false, int depth = 0)
 {
-    if (depth > 32 || dir.size() <= 3 ||
+    (void)depth;
+    if (tt_stack_ends(65536) || dir.size() <= 3 ||
         ((dir.size() == 6 || (dir.size() == 7 && is_sep(dir[6]))) &&
          (!dir.compare(0, 4, u"\\\\?\\") || !dir.compare(0, 4, u"\\\\.\\")) && dir[5] == ':'))
         return CTL_E_PATHNOTFOUND_;
@@ -4046,7 +4063,7 @@ static bool fso_is_same_or_subpath(const std::u16string &src, const std::u16stri
 
 static HRESULT fso_copy_folder_tree(const std::u16string &src, const std::u16string &dst, bool overwrite, int depth = 0)
 {
-    if (depth > 32) return CTL_E_PATHNOTFOUND_;
+    if (tt_stack_ends(65536)) return CTL_E_PATHNOTFOUND_;
     if (depth == 0 && fso_is_same_or_subpath(src, dst)) return CTL_E_PERMISSIONDENIED_;
     auto gfa = lookup_fn<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
     auto cd  = lookup_fn<BOOL (WINAPI *)(const WCHAR *, void *)>("kernel32", "CreateDirectoryW");
@@ -7767,8 +7784,7 @@ public:
             last = me;
         }
         if (!append_buf(src_utf8.data() + last, src_utf8.size() - last)) return E_OUTOFMEMORY;
-        std::u16string out_u16 = tt_utf8_to_u16(reinterpret_cast<const char *>(out.data()), out.size());
-        *pDestString = alloc_bstr(out_u16);
+        *pDestString = alloc_bstr_utf8_len(out.data(), out.size());
         return *pDestString ? S_OK : E_OUTOFMEMORY;
     }
 };
@@ -25240,7 +25256,8 @@ static HRESULT js_preprocess_cc(const std::shared_ptr<ScriptRuntimeState> &rt,
             return l;
         }
         CcVal parse_unary() {
-            if (++depth > 64) { err = (HRESULT)0x800A03EAu; return {}; }
+            if (tt_stack_ends(65536)) { err = (HRESULT)0x800A03EAu; return {}; }
+            ++depth;
             skip_ws();
             CcVal v;
             if (pos < s.size() && s[pos] == '!') {
@@ -29865,11 +29882,15 @@ static HRESULT script_extract_run_args(SAFEARRAY *sa, std::vector<VARIANT> &rev_
         if (d == dims - 1u) dim1_cnt = b.cElements;
     }
     if (dim1_cnt == 0) return S_OK;
-    if (dim1_cnt > 256u || (size_t)dim1_cnt > total_elems)
+    if ((size_t)dim1_cnt > total_elems)
         return E_INVALIDARG;
     size_t bytes = 0;
     if (!tt::checked_mul((size_t)dim1_cnt, sizeof(VARIANT), &bytes))
         return E_INVALIDARG;
+    void *volatile pr = malloc(bytes);
+    if (!pr) return E_OUTOFMEMORY;
+    free(pr);
+    rev_args.reserve((size_t)dim1_cnt);
     auto saad = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *, void **)>("oleaut32", "SafeArrayAccessData");
     auto sauad = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *)>("oleaut32", "SafeArrayUnaccessData");
     if (saad && sauad) {
@@ -35275,26 +35296,29 @@ public:
             tt::CallRefs refs;
             refs.hold(stm, release_com_safe);
             if (!probe_com_vtable(stm, 4)) return E_INVALIDARG;
-            tt::TryBuf raw;
-            char buf[4096];
+            auto *raw = new (std::nothrow) tt::TryBuf();
+            if (!raw) return E_OUTOFMEMORY;
+            refs.hold(raw, [](void *p) { delete static_cast<tt::TryBuf *>(p); });
+            char buf[2048];
             for (;;) {
                 ULONG got = 0;
                 HRESULT rhr;
                 { tt::AppCall app; rhr = stm->Read(buf, sizeof(buf), &got); }
                 if (got > sizeof(buf)) got = (ULONG)sizeof(buf);
-                if (got > 0 && !raw.append(buf, got)) return E_OUTOFMEMORY;
+                if (got > 0 && !raw->append(buf, got)) return E_OUTOFMEMORY;
                 if (FAILED(rhr)) return rhr;
                 if (rhr == S_FALSE || got == 0) break;
             }
             refs.undo(stm);
-            if (raw.size()) {
+            if (raw->size()) {
                 size_t probe = 0;
-                if (!tt::checked_add(raw.size(), 65u, &probe)) return E_OUTOFMEMORY;
+                if (!tt::checked_add(raw->size(), 65u, &probe)) return E_OUTOFMEMORY;
                 void *volatile pr = malloc(probe);
                 if (!pr) return E_OUTOFMEMORY;
                 free(pr);
-                bytes.assign(reinterpret_cast<const char *>(raw.data()), raw.size());
+                bytes.assign(reinterpret_cast<const char *>(raw->data()), raw->size());
             }
+            refs.undo(raw);
             if (from_domdoc && !is_msxml6_) format_domdoc_xml(bytes);
         } else if (v.vt == (VT_ARRAY | VT_UI1) && v.parray && tt_mem_readable(v.parray, sizeof(SAFEARRAY))) {
             SAFEARRAY *sa = v.parray;
@@ -35346,7 +35370,7 @@ public:
         HANDLE h = tt_open_local_url_file(u, false);
         if (h == (HANDLE)(LONG_PTR)-1 || !h) return E_FAIL;
         tt::TryBuf raw;
-        char buf[4096];
+        char buf[2048];
         DWORD got = 0;
         while (rf(h, buf, sizeof buf, &got, nullptr) && got > 0) {
             if (!raw.append(buf, got)) { ch(h); return E_OUTOFMEMORY; }
@@ -37110,6 +37134,7 @@ public:
                 void *volatile pr2 = malloc(probe);
                 if (!pr2) { pthread_mutex_unlock(&mu_); return E_OUTOFMEMORY; }
                 free(pr2);
+                data_.reserve(new_sz);
             }
             data_.append(chunk);
             pthread_mutex_unlock(&mu_);
@@ -38701,7 +38726,7 @@ static bool wsc_read_file(const std::u16string &url, std::string *out)
     HANDLE hf = tt_open_local_url_file(url, false);
     if (!hf || hf == (HANDLE)(intptr_t)-1) return false;
     tt::TryBuf raw;
-    char buf[4096];
+    char buf[2048];
     for (;;) {
         DWORD got = 0;
         if (!read_f(hf, buf, (DWORD)sizeof(buf), &got, nullptr) || got == 0) break;

@@ -783,7 +783,7 @@ static double js_to_number_internal(JsValueObj *v)
     }
 }
 
-static std::u16string js_to_string_rec(JsValueObj *v, std::vector<JsValueObj *> &visiting, int depth)
+static std::u16string js_to_string_rec(JsValueObj *v, std::vector<JsValueObj *> &visiting, int depth, bool *oom = nullptr)
 {
     (void)depth;
     if (!v) return u"undefined";
@@ -812,14 +812,45 @@ static std::u16string js_to_string_rec(JsValueObj *v, std::vector<JsValueObj *> 
         for (JsValueObj *p : visiting)
             if (p == v) return u"";
         visiting.push_back(v);
-        std::u16string r;
+        if (v->array_len > 1u) {
+            size_t min_bytes = 0, min_probe = 0;
+            if (!tt::checked_mul((size_t)(v->array_len - 1u), sizeof(char16_t), &min_bytes) ||
+                !tt::checked_add(min_bytes, sizeof(char16_t) + 64u, &min_probe)) {
+                visiting.pop_back();
+                if (oom) *oom = true;
+                return u"";
+            }
+            void *volatile pr = malloc(min_probe);
+            if (!pr) { visiting.pop_back(); if (oom) *oom = true; return u""; }
+            free(pr);
+        }
+        tt::TryBuf rbuf;
+        static constexpr char16_t kComma = u',';
+        bool failed = false;
         for (uint32_t i = 0; i < v->array_len; i++) {
-            if (i) r.push_back(u',');
+            if (i && !rbuf.append(&kComma, sizeof(kComma))) { failed = true; break; }
             auto it = v->array_elems.find(i);
-            if (it != v->array_elems.end() && it->second && it->second->type != JsUndefined && it->second->type != JsNull)
-                r += js_to_string_rec(it->second, visiting, depth + 1);
+            if (it != v->array_elems.end() && it->second && it->second->type != JsUndefined && it->second->type != JsNull) {
+                std::u16string el = js_to_string_rec(it->second, visiting, depth + 1, oom);
+                if (oom && *oom) { failed = true; break; }
+                size_t eb = 0;
+                if (!el.empty() && (!tt::checked_mul(el.size(), sizeof(char16_t), &eb) || !rbuf.append(el.data(), eb))) {
+                    failed = true;
+                    break;
+                }
+            }
         }
         visiting.pop_back();
+        if (failed) { if (oom) *oom = true; return u""; }
+        std::u16string r;
+        if (rbuf.size()) {
+            size_t probe = 0;
+            if (!tt::checked_add(rbuf.size(), sizeof(char16_t) + 64u, &probe)) { if (oom) *oom = true; return u""; }
+            void *volatile pr = malloc(probe);
+            if (!pr) { if (oom) *oom = true; return u""; }
+            free(pr);
+            r.assign(reinterpret_cast<const char16_t *>(rbuf.data()), rbuf.size() / sizeof(char16_t));
+        }
         return r;
     }
     case JsError: {
@@ -840,10 +871,10 @@ static std::u16string js_to_string_rec(JsValueObj *v, std::vector<JsValueObj *> 
     }
 }
 
-static std::u16string js_to_string_internal(JsValueObj *v)
+static std::u16string js_to_string_internal(JsValueObj *v, bool *oom = nullptr)
 {
     std::vector<JsValueObj *> visiting;
-    return js_to_string_rec(v, visiting, 0);
+    return js_to_string_rec(v, visiting, 0, oom);
 }
 
 static bool js_parse_array_index(const std::u16string &s, uint32_t *out)
@@ -2458,8 +2489,9 @@ static WINAPI JsErrorCode tt_JsConvertValueToString(JsValueRef value, JsValueRef
     if (e != JsNoError) return e;
     JsValueObj *v = nullptr;
     if (!is_valid_value(value, &v)) return JsErrorInvalidArgument;
-    JsOwn<std::u16string> s(js_to_string_internal(v));
-    if (!s) return JsErrorOutOfMemory;
+    bool oom = false;
+    JsOwn<std::u16string> s(js_to_string_internal(v, &oom));
+    if (oom || !s) return JsErrorOutOfMemory;
     JsValueObj *r = js_make_string(ctx, *s);
     if (!r) return JsErrorOutOfMemory;
     if (!tt_poke(stringValue, (JsValueRef)r)) return JsErrorNullArgument;
@@ -6275,7 +6307,7 @@ static WINAPI const char *tt_FindOneOf(const char *pSrc, const char *pMatch)
     if (!tt_peek_len(pSrc, &src_len) || !tt_peek_len(pMatch, &m_len))
         return nullptr;
     bool lut[256]{};
-    unsigned char buf[4096];
+    unsigned char buf[2048];
     for (size_t off = 0; off < m_len; ) {
         size_t n = std::min(sizeof(buf), m_len - off);
         if (!tt_peek_copy(buf, pMatch + off, n)) return nullptr;

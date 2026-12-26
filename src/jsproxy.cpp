@@ -1401,7 +1401,9 @@ BOOL get_proxy_info_impl(const char *url, DWORD url_len, char *host, DWORD host_
         return FALSE;
     }
     if (url_buf.size() >= 65536u) {
-        void *volatile probe = malloc(url_buf.size() + 64u);
+        size_t probe_sz = 0;
+        if (!tt::checked_add(url_buf.size(), 64u, &probe_sz)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        void *volatile probe = malloc(probe_sz);
         if (!probe) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         free(probe);
     }
@@ -1414,7 +1416,9 @@ BOOL get_proxy_info_impl(const char *url, DWORD url_len, char *host, DWORD host_
             return FALSE;
         }
         if (host_buf.size() >= 65536u) {
-            void *volatile probe = malloc(host_buf.size() + 64u);
+            size_t probe_sz = 0;
+            if (!tt::checked_add(host_buf.size(), 64u, &probe_sz)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            void *volatile probe = malloc(probe_sz);
             if (!probe) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
             free(probe);
         }

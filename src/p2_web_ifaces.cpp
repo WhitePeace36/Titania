@@ -31,6 +31,7 @@
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
 #include "util/peek_len.h"
+#include "util/stack_room.h"
 #include "util/com_slots.h"
 #include "util/com_box.h"
 #include "util/call_refs.h"
@@ -115,7 +116,9 @@ static bool safe_read_wstr(const WCHAR *p, std::u16string *out, bool allow_null 
     size_t bytes = 0;
     if (!tt::checked_mul(len, sizeof(WCHAR), &bytes)) return false;
     if (bytes >= 65536u) {
-        void *volatile probe = malloc(bytes + sizeof(WCHAR) + 32u);
+        size_t probe_sz = 0;
+        if (!tt::checked_add(bytes, sizeof(WCHAR) + 32u, &probe_sz)) return false;
+        void *volatile probe = malloc(probe_sz);
         if (!probe) return false;
         free(probe);
     }
@@ -133,7 +136,9 @@ static bool safe_read_wstr_len(const WCHAR *p, int32_t n, std::u16string *out)
     size_t bytes = 0;
     if (!p || !tt::checked_mul((size_t)n, sizeof(WCHAR), &bytes) || !tt_mem_readable(p, bytes)) return false;
     if (bytes >= 65536u) {
-        void *volatile probe = malloc(bytes + sizeof(WCHAR) + 32u);
+        size_t probe_sz = 0;
+        if (!tt::checked_add(bytes, sizeof(WCHAR) + 32u, &probe_sz)) return false;
+        void *volatile probe = malloc(probe_sz);
         if (!probe) return false;
         free(probe);
     }
@@ -3697,7 +3702,8 @@ static HRESULT walk_vb_sax_node(xmlNodePtr node,
                                 volatile LONG *aborted_flag,
                                 int depth)
 {
-    if (depth > 512) return E_FAIL_;
+    (void)depth;
+    if (tt_stack_ends(65536)) return E_FAIL_;
     for (xmlNodePtr cur = node; cur; cur = cur->next) {
         if (aborted_flag && __atomic_load_n(aborted_flag, __ATOMIC_ACQUIRE)) return E_FAIL_;
         if (loc && cur->line > 0) loc->set_pos((int32_t)cur->line, 1);
@@ -4967,7 +4973,8 @@ static std::shared_ptr<SomAttrData> parse_xsd_attr(SomModel &m, xmlNodePtr n, co
     else if (use == "prohibited") a->use = 1;
     else a->use = 0;
     a->type_name = xsd_attr(n, "type");
-    if (depth < 16) {
+    (void)depth;
+    if (!tt_stack_ends(65536)) {
         for (xmlNodePtr c = n->children; c; c = c->next) {
             if (is_xsd_elem(c, "simpleType")) a->type = parse_xsd_type(m, c, ns, depth + 1);
         }
@@ -5005,7 +5012,8 @@ static std::shared_ptr<SomModelGroupData> parse_xsd_model_group(SomModel &m, xml
     else if (is_xsd_elem(n, "all")) g->item_type = kSomAll;
     else g->item_type = kSomSequence;
 
-    if (depth < 16) {
+    (void)depth;
+    if (!tt_stack_ends(65536)) {
         for (xmlNodePtr c = n->children; c; c = c->next) {
             if (is_xsd_elem(c, "element")) {
                 if (auto el = parse_xsd_element(m, c, ns, depth + 1))
@@ -5060,7 +5068,8 @@ static std::shared_ptr<SomTypeData> parse_xsd_type(SomModel &m, xmlNodePtr n, co
         }
     };
 
-    if (depth < 16) {
+    (void)depth;
+    if (!tt_stack_ends(65536)) {
         for (xmlNodePtr c = n->children; c; c = c->next) {
             if (is_xsd_elem(c, "restriction")) {
                 parse_facets(c);
@@ -5134,7 +5143,8 @@ static std::shared_ptr<SomElementData> parse_xsd_element(SomModel &m, xmlNodePtr
     e->type_name = xsd_attr(n, "type");
     e->subst_group_name = strip_prefix(xsd_attr(n, "substitutionGroup"));
 
-    if (depth < 16) {
+    (void)depth;
+    if (!tt_stack_ends(65536)) {
         for (xmlNodePtr c = n->children; c; c = c->next) {
             if (is_xsd_elem(c, "complexType") || is_xsd_elem(c, "simpleType")) {
                 e->type = parse_xsd_type(m, c, ns, depth + 1);
