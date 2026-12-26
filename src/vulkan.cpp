@@ -2813,7 +2813,7 @@ static void ext_win32_translate_device_exts(const VkDeviceCreateInfo *ci, std::v
 {
     *want_mem = *want_nv_mem = *want_km = *want_sem = *want_fence = false;
     exts->clear();
-    if (!ci || !ci->enabledExtensionCount || !ci->ppEnabledExtensionNames || ci->enabledExtensionCount > (1u << 20)) return;
+    if (!ci || !ci->enabledExtensionCount || !ci->ppEnabledExtensionNames) return;
     exts->reserve((size_t)ci->enabledExtensionCount + 3);
     auto push_unique = [&](const char *name) {
         for (const char *e : *exts) if (!strcmp(e, name)) return;
@@ -4970,8 +4970,10 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateDevice(VkPhysicalDevice pd, con
         !tt::checked_mul((size_t)ci->enabledExtensionCount, sizeof(const char *), &ext_bytes) ||
         !vk_can_read(ci->ppEnabledExtensionNames, ext_bytes)))
         return VK_ERROR_INITIALIZATION_FAILED;
-    if (ci->queueCreateInfoCount > (1u << 16)) return VK_ERROR_OUT_OF_HOST_MEMORY;
-    if (ci->queueCreateInfoCount && (!ci->pQueueCreateInfos || !vk_can_read(ci->pQueueCreateInfos, (size_t)ci->queueCreateInfoCount * sizeof(VkDeviceQueueCreateInfo))))
+    size_t qci_bytes = 0;
+    if (ci->queueCreateInfoCount && (!ci->pQueueCreateInfos ||
+        !tt::checked_mul((size_t)ci->queueCreateInfoCount, sizeof(VkDeviceQueueCreateInfo), &qci_bytes) ||
+        !vk_can_read(ci->pQueueCreateInfos, qci_bytes)))
         return VK_ERROR_INITIALIZATION_FAILED;
     if (ci->ppEnabledExtensionNames)
         for (uint32_t i = 0; i < ci->enabledExtensionCount; i++)
@@ -5809,34 +5811,34 @@ static __attribute__((noinline, cold)) VkResult wsi_lost_present(VkQueue q, cons
         x = hdr.pNext;
     }
     uint32_t ns = sems_waited ? 0 : pi_copy.waitSemaphoreCount;
-    std::vector<VkSemaphore> wait_sems;
+    size_t sem_bytes = 0;
+    if (ns && (!pi_copy.pWaitSemaphores || !tt::checked_mul((size_t)ns, sizeof(VkSemaphore), &sem_bytes) ||
+               !vk_can_read(pi_copy.pWaitSemaphores, sem_bytes)))
+        ns = 0;
+    tt::guest_array<VkSemaphore, 16> wait_sems(ns);
+    tt::guest_array<VkPipelineStageFlags, 16> stages(ns);
     if (ns) {
-        size_t sem_bytes = 0;
-        if (!pi_copy.pWaitSemaphores || !tt::checked_mul((size_t)ns, sizeof(VkSemaphore), &sem_bytes) ||
-            !vk_can_read(pi_copy.pWaitSemaphores, sem_bytes)) {
+        if (!wait_sems.p || !stages.p || !tt_peek_copy(wait_sems.p, pi_copy.pWaitSemaphores, sem_bytes)) {
             ns = 0;
         } else {
-            wait_sems.resize(ns);
-            if (!tt_peek_copy(wait_sems.data(), pi_copy.pWaitSemaphores, sem_bytes)) ns = 0;
+            for (uint32_t i = 0; i < ns; i++) stages.p[i] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
         }
     }
-    std::vector<VkPipelineStageFlags> stages(ns, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
-    VkFence fences[64];
+    uint32_t want_nf = (have_pf && pf_copy.pFences && pf_copy.swapchainCount) ? pf_copy.swapchainCount : 0;
+    size_t fence_bytes = 0;
+    if (want_nf && (!tt::checked_mul((size_t)want_nf, sizeof(VkFence), &fence_bytes) ||
+                    !vk_can_read(pf_copy.pFences, fence_bytes)))
+        want_nf = 0;
+    tt::guest_array<VkFence, 16> fences(want_nf);
     uint32_t nf = 0;
-    if (have_pf && pf_copy.pFences && pf_copy.swapchainCount) {
-        uint32_t want_nf = pf_copy.swapchainCount <= 64u ? pf_copy.swapchainCount : 64u;
-        size_t fence_bytes = 0;
-        if (tt::checked_mul((size_t)want_nf, sizeof(VkFence), &fence_bytes) &&
-            tt_peek_copy(fences, pf_copy.pFences, fence_bytes)) {
-            nf = want_nf;
-        }
-    }
+    if (want_nf && fences.p && tt_peek_copy(fences.p, pf_copy.pFences, fence_bytes))
+        nf = want_nf;
     PFN_vkQueueSubmit submit = __atomic_load_n(&tt_real_vkQueueSubmit, __ATOMIC_ACQUIRE);
     for (uint32_t j = 0; j < nf || (j == 0 && ns); j++) {
-        VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, j ? 0 : ns, j ? NULL : wait_sems.data(), j ? NULL : stages.data() };
+        VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, j ? 0 : ns, j ? NULL : wait_sems.p, j ? NULL : stages.p };
         if (submit) {
             vk_nosuspend ns_guard;
-            submit(q, 1, &si, j < nf ? fences[j] : VK_NULL_HANDLE);
+            submit(q, 1, &si, j < nf ? fences.p[j] : VK_NULL_HANDLE);
         }
     }
     size_t res_bytes = 0;
@@ -6164,7 +6166,7 @@ __attribute__((no_stack_protector)) static VkResult local_queue_present(VkQueue 
     }
     if ((res == VK_SUCCESS || (pi_copy.pResults && (res == VK_SUBOPTIMAL_KHR || res == VK_ERROR_OUT_OF_DATE_KHR || res == VK_ERROR_SURFACE_LOST_KHR))) &&
         pi_copy.swapchainCount && pi_copy.pSwapchains) {
-        uint32_t cnt = pi_copy.swapchainCount <= 64u ? pi_copy.swapchainCount : 64u;
+        uint32_t cnt = pi_copy.swapchainCount;
         size_t sc_bytes = 0, res_bytes = 0;
         if (tt::checked_mul((size_t)cnt, sizeof(VkSwapchainKHR), &sc_bytes) &&
             vk_can_read(pi_copy.pSwapchains, sc_bytes) &&

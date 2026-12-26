@@ -5444,10 +5444,12 @@ static NTSTATUS kmt_destroy_allocation_impl(UINT hDevice, UINT hResource, const 
     size_t bytes = 0;
     if (__builtin_mul_overflow((size_t)count, sizeof(UINT), &bytes))
         return KMT_STATUS_INVALID_PARAMETER;
-    tt::guest_array<UINT, 64> handles(count);
     if (count) {
         NTSTATUS pst = 0;
         if (!kmt_probe_read(list, bytes, &pst)) return pst;
+    }
+    tt::guest_array<UINT, 64> handles(count);
+    if (count) {
         if (!handles.p) return KMT_STATUS_NO_MEMORY;
         if (!handles.read(list, count)) return KMT_STATUS_ACCESS_VIOLATION;
     }
@@ -6620,7 +6622,18 @@ tt_object *tt_kmt_nt_bundle_import(int bundle_fd, uint32_t flags)
 
     std::vector<BYTE> res_priv_rt, res_drv;
     std::vector<std::vector<BYTE>> res_allocs;
-    if (has_res) res_allocs.resize(hdr.res_alloc_count);
+    auto try_resize_allocs = [&]() -> bool {
+        if (!has_res || !hdr.res_alloc_count) return true;
+        size_t alloc_bytes = 0;
+        if (hdr.res_alloc_count > res_allocs.max_size() ||
+            !tt::checked_mul((size_t)hdr.res_alloc_count, sizeof(std::vector<BYTE>), &alloc_bytes))
+            return false;
+        void *probe = malloc(alloc_bytes);
+        if (!probe) return false;
+        free(probe);
+        res_allocs.resize(hdr.res_alloc_count);
+        return true;
+    };
 
     if (idx_blob >= 0) {
         int bfd = rx_fds[idx_blob];
@@ -6642,6 +6655,10 @@ tt_object *tt_kmt_nt_bundle_import(int bundle_fd, uint32_t flags)
         auto take = [&](uint32_t n, std::vector<BYTE> *dst) -> bool {
             if ((uint64_t)n > blob_total - pos) return false;
             if (n) {
+                if (n > dst->max_size()) return false;
+                void *probe = malloc(n);
+                if (!probe) return false;
+                free(probe);
                 dst->resize(n);
                 if (!tt_pread_all(bfd, dst->data(), n, (off_t)pos)) return false;
                 pos += n;
@@ -6654,23 +6671,35 @@ tt_object *tt_kmt_nt_bundle_import(int bundle_fd, uint32_t flags)
             return nullptr;
         }
         if (pos < blob_total) {
-            if (!has_res || hdr.res_alloc_count != res_allocs.size()) {
+            if (!has_res || !hdr.res_alloc_count) {
                 close(bfd);
                 close_rx();
                 return nullptr;
             }
+            size_t sz_table_sz = 0;
             uint64_t sz_table = (uint64_t)hdr.res_alloc_count * sizeof(uint32_t);
-            if (sz_table > blob_total - pos) { close(bfd); close_rx(); return nullptr; }
+            if (sz_table > blob_total - pos ||
+                !tt::checked_mul((size_t)hdr.res_alloc_count, sizeof(uint32_t), &sz_table_sz) ||
+                (uint64_t)sz_table_sz != sz_table) {
+                close(bfd);
+                close_rx();
+                return nullptr;
+            }
             std::unique_ptr<uint32_t[]> asizes(new (std::nothrow) uint32_t[hdr.res_alloc_count]);
-            if (!asizes || !tt_pread_all(bfd, asizes.get(), (size_t)sz_table, (off_t)pos)) {
+            if (!asizes || !tt_pread_all(bfd, asizes.get(), sz_table_sz, (off_t)pos)) {
                 close(bfd);
                 close_rx();
                 return nullptr;
             }
             pos += sz_table;
+            if (!try_resize_allocs()) { close(bfd); close_rx(); return nullptr; }
             for (uint32_t i = 0; i < hdr.res_alloc_count; i++) {
                 if (!take(asizes[i], &res_allocs[i])) { close(bfd); close_rx(); return nullptr; }
             }
+        } else if (!try_resize_allocs()) {
+            close(bfd);
+            close_rx();
+            return nullptr;
         }
         close(bfd);
         if (pos != blob_total) {
@@ -6678,6 +6707,9 @@ tt_object *tt_kmt_nt_bundle_import(int bundle_fd, uint32_t flags)
             return nullptr;
         }
     } else if (hdr.res_priv_rt_size || hdr.res_drv_size || hdr.blob_size) {
+        close_rx();
+        return nullptr;
+    } else if (!try_resize_allocs()) {
         close_rx();
         return nullptr;
     }

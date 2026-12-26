@@ -377,7 +377,8 @@ bool decode_png(const BYTE *data, size_t size, icon_obj *o)
     img.format = PNG_FORMAT_BGRA;                            /* little-endian 0xAARRGGBB */
     size_t px = 0, bytes = 0;
     if (!img.width || !img.height || img.width > (png_uint_32)(INT32_MAX / 4) || img.height > (png_uint_32)INT_MAX ||
-        !tt::checked_mul((size_t)img.width, (size_t)img.height, &px) || !tt::checked_mul(px, sizeof(uint32_t), &bytes)) {
+        !tt::checked_mul((size_t)img.width, (size_t)img.height, &px) || !tt::checked_mul(px, sizeof(uint32_t), &bytes) ||
+        px > o->argb.max_size() || px > o->and_mask.max_size()) {
         png_image_free(&img); return false;
     }
     o->w = (int)img.width; o->h = (int)img.height;
@@ -439,6 +440,10 @@ bool decode_dib(const BYTE *data, size_t size, icon_obj *o)
     if (comp != 0 && !((comp == 3 || comp == 6) && (bpp == 16 || bpp == 32))) return false;
     int h = (int)(ah2 / 2);
     if (!h) return false;
+    size_t px_cnt = 0, px_bytes = 0;
+    if (!tt::checked_mul((size_t)w, (size_t)h, &px_cnt) || !tt::checked_mul(px_cnt, sizeof(uint32_t), &px_bytes) ||
+        px_cnt > o->argb.max_size() || px_cnt > o->and_mask.max_size())
+        return false;
     /* biClrUsed beyond 256 is 256, as GDI's DIB size (bug: ncol * 4 wrapped in 32 bits for 0x40000001 colours, the
      * pixel bits were taken from inside the palette and the indices read the palette past the end of the data) */
     size_t pal_entry = core ? 3u : 4u;
@@ -473,22 +478,23 @@ bool decode_dib(const BYTE *data, size_t size, icon_obj *o)
     bool mono = bpp == 1 && ncol >= 2 && colour(0) == 0 && colour(1) == 0xFFFFFF;
     if (mono && !have_and) return false;
     o->w = w; o->h = h;
-    o->argb.assign((size_t)w * h, 0);
-    o->and_mask.assign((size_t)w * h, 0);
+    o->argb.assign(px_cnt, 0);
+    o->and_mask.assign(px_cnt, 0);
     bool any_alpha = false;
     for (int y = 0; y < h; y++) {
         size_t sy = top_down ? (size_t)y : (size_t)(h - 1 - y);
         const BYTE *row = xorb + xstride * sy, *arow = andb + astride * sy;
         for (int x = 0; x < w; x++) {
+            size_t sx = (size_t)x;
             uint32_t px = 0;
             if (bpp == 32) {
-                px = rd32(row + 4 * x);
+                px = rd32(row + 4 * sx);
                 if (custom32) px = (mask_extract8(px, am) << 24) | (mask_extract8(px, rm) << 16) | (mask_extract8(px, gm) << 8) | mask_extract8(px, bm);
                 any_alpha |= (px >> 24) != 0;
             }
-            else if (bpp == 24) px = (uint32_t)row[3 * x] | ((uint32_t)row[3 * x + 1] << 8) | ((uint32_t)row[3 * x + 2] << 16);
+            else if (bpp == 24) px = (uint32_t)row[3 * sx] | ((uint32_t)row[3 * sx + 1] << 8) | ((uint32_t)row[3 * sx + 2] << 16);
             else if (bpp == 16) {
-                WORD v = rd16(row + 2 * x);
+                WORD v = rd16(row + 2 * sx);
                 if (custom16) {
                     px = (mask_extract8(v, am) << 24) | (mask_extract8(v, rm) << 16) | (mask_extract8(v, gm) << 8) | mask_extract8(v, bm);
                     if (am) any_alpha |= (px >> 24) != 0;
@@ -496,14 +502,15 @@ bool decode_dib(const BYTE *data, size_t size, icon_obj *o)
                 else px = ((uint32_t)((v >> 10) & 31) * 255 / 31) << 16 | ((uint32_t)((v >> 5) & 31) * 255 / 31) << 8 | (uint32_t)(v & 31) * 255 / 31;
             }
             else {
-                unsigned idx = bpp == 8 ? row[x] : bpp == 4 ? (row[x / 2] >> (x % 2 ? 0 : 4)) & 15 : (row[x / 8] >> (7 - x % 8)) & 1;
+                unsigned idx = bpp == 8 ? row[sx] : bpp == 4 ? (row[sx / 2] >> (sx % 2 ? 0 : 4)) & 15 : (row[sx / 8] >> (7 - sx % 8)) & 1;
                 if (idx < ncol) {
                     if (core) px = (uint32_t)pal[3 * idx] | ((uint32_t)pal[3 * idx + 1] << 8) | ((uint32_t)pal[3 * idx + 2] << 16);
                     else px = rd32(pal + 4 * idx) & 0xFFFFFF;
                 }
             }
-            o->argb[(size_t)y * w + x] = px;
-            o->and_mask[(size_t)y * w + x] = have_and ? (arow[x / 8] >> (7 - x % 8)) & 1 : 0;
+            size_t di = (size_t)y * (size_t)w + sx;
+            o->argb[di] = px;
+            o->and_mask[di] = have_and ? (arow[sx / 8] >> (7 - sx % 8)) & 1 : 0;
         }
     }
     if ((bpp == 32 || (bpp == 16 && custom16 && am)) && any_alpha) o->alpha = true;
@@ -1103,12 +1110,13 @@ static HICON mono_icon(bool is_icon, int hx, int hy, int w, int h, const BYTE *a
     if (xor_bpp == 1) o->xor_mono.resize((size_t)w * h);
     bool any_alpha = false;
     for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
-        size_t i = (size_t)y * w + x;
-        o->and_mask[i] = (and_bits[astride * y + x / 8] >> (7 - x % 8)) & 1;
+        size_t sy = (size_t)y, sx = (size_t)x;
+        size_t i = sy * (size_t)w + sx;
+        o->and_mask[i] = (and_bits[astride * sy + sx / 8] >> (7 - sx % 8)) & 1;
         uint32_t px;
-        if (xor_bpp == 1) { bool xr = (xor_bits[xstride * y + x / 8] >> (7 - x % 8)) & 1; o->xor_mono[i] = xr; px = xr ? 0xFFFFFF : 0; }
-        else if (xor_bpp == 32) { px = rd32(xor_bits + xstride * y + 4 * x); any_alpha |= (px >> 24) != 0; }
-        else { const BYTE *p = xor_bits + xstride * y + 3 * x; px = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16); }
+        if (xor_bpp == 1) { bool xr = (xor_bits[xstride * sy + sx / 8] >> (7 - sx % 8)) & 1; o->xor_mono[i] = xr; px = xr ? 0xFFFFFF : 0; }
+        else if (xor_bpp == 32) { px = rd32(xor_bits + xstride * sy + 4 * sx); any_alpha |= (px >> 24) != 0; }
+        else { const BYTE *p = xor_bits + xstride * sy + 3 * sx; px = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16); }
         o->argb[i] = px;
     }
     o->alpha = any_alpha;

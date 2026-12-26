@@ -608,6 +608,18 @@ static void test_d3dkmt(void)
                 }
                 free(ais);
                 free(hs);
+                /* R1 #5: DestroyAllocation must probe list BEFORE allocating handles array */
+                void *da_noacc = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS);
+                if (da_noacc) {
+                    KMT_DESTROYALLOC_ da_bad;
+                    memset(&da_bad, 0, sizeof da_bad);
+                    da_bad.hDevice = cd.hDevice;
+                    da_bad.phAllocationList = (const UINT *)da_noacc;
+                    da_bad.AllocationCount = 0x3FFFFFFFu;
+                    NTSTATUS_ st_bad = pDestroyAlloc(&da_bad);
+                    CHECK(st_bad == (NTSTATUS_)0xC000000DL, "R1-5 DestroyAllocation(noacc, 0x3FFFFFFF) expected INVALID_PARAM, got 0x%08lX", (unsigned long)st_bad);
+                    VirtualFree(da_noacc, 0, MEM_RELEASE);
+                }
             }
             if (pCreateSync && pDestroySync && pSignalCpu && pWaitCpu) {
                 const UINT NS = 300;
@@ -771,6 +783,14 @@ static void test_vulkan(void)
     LOAD(inst, vkGetPhysicalDeviceSurfaceFormats2KHR);
     LOAD(inst, vkGetPhysicalDevicePresentRectanglesKHR);
     LOAD(inst, vkGetPhysicalDeviceProperties2);
+    LOAD(inst, vkCreateDevice);
+    LOAD(inst, vkDestroyDevice);
+    LOAD(inst, vkGetDeviceProcAddr);
+    LOAD(inst, vkGetDeviceQueue);
+    LOAD(inst, vkCreateFence);
+    LOAD(inst, vkDestroyFence);
+    LOAD(inst, vkWaitForFences);
+    LOAD(inst, vkGetPhysicalDeviceSurfaceCapabilitiesKHR);
 
     uint32_t npd = 4;
     VkPhysicalDevice pds[4];
@@ -846,6 +866,92 @@ static void test_vulkan(void)
                     pbad.pNext = noacc;
                     vkGetPhysicalDeviceProperties2(pd, &pbad);
                 }
+                /* R1 #4: vkCreateDevice queueCreateInfoCount > 65536 must probe instead of hitting removed cap */
+                if (vkCreateDevice) {
+                    VkDeviceCreateInfo dci_bad;
+                    memset(&dci_bad, 0, sizeof dci_bad);
+                    dci_bad.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+                    dci_bad.queueCreateInfoCount = 70000u;
+                    dci_bad.pQueueCreateInfos = (const VkDeviceQueueCreateInfo *)noacc;
+                    VkDevice dev_bad = VK_NULL_HANDLE;
+                    VkResult r_bad = vkCreateDevice(pd, &dci_bad, NULL, &dev_bad);
+                    CHECK(sizeof(void *) == 8 ? (r_bad == VK_ERROR_INITIALIZATION_FAILED) : (r_bad < 0),
+                          "R1-4 vkCreateDevice(70000 noacc) unexpected r=%d", r_bad);
+                }
+                /* R1 #2: wsi_lost_present must signal >64 fences and handle huge waitSemaphoreCount without OOM abort */
+                if (vkCreateDevice && vkDestroyDevice && vkGetDeviceQueue && vkCreateFence && vkDestroyFence && vkWaitForFences && vkGetPhysicalDeviceSurfaceCapabilitiesKHR) {
+                    float prio = 1.0f;
+                    VkDeviceQueueCreateInfo qci = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, NULL, 0, 0, 1, &prio };
+                    const char *dexts[] = { "VK_KHR_swapchain" };
+                    VkDeviceCreateInfo dci = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, NULL, 0, 1, &qci, 0, NULL, 1, dexts, NULL };
+                    VkDevice dev = VK_NULL_HANDLE;
+                    if (vkCreateDevice(pd, &dci, NULL, &dev) == VK_SUCCESS && dev) {
+                        PFN_vkCreateSwapchainKHR pCreateSc = (PFN_vkCreateSwapchainKHR)(void *)vkGetDeviceProcAddr(dev, "vkCreateSwapchainKHR");
+                        PFN_vkDestroySwapchainKHR pDestroySc = (PFN_vkDestroySwapchainKHR)(void *)vkGetDeviceProcAddr(dev, "vkDestroySwapchainKHR");
+                        PFN_vkQueuePresentKHR pPresent = (PFN_vkQueuePresentKHR)(void *)vkGetDeviceProcAddr(dev, "vkQueuePresentKHR");
+                        VkQueue q = VK_NULL_HANDLE;
+                        vkGetDeviceQueue(dev, 0, 0, &q);
+                        HWND lost_hw = CreateWindowExA(0, "STATIC", "h18lost", WS_POPUP, 0, 0, 64, 64, NULL, NULL, GetModuleHandleA(NULL), NULL);
+                        VkSurfaceKHR lost_surf = VK_NULL_HANDLE;
+                        if (lost_hw && pCreateSc && pDestroySc && pPresent && q) {
+                            VkWin32SurfaceCreateInfoKHR lwsci = { VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR, NULL, 0, GetModuleHandleW(NULL), lost_hw };
+                            if (vkCreateWin32SurfaceKHR(inst, &lwsci, NULL, &lost_surf) == VK_SUCCESS && lost_surf) {
+                                VkSurfaceCapabilitiesKHR caps;
+                                memset(&caps, 0, sizeof caps);
+                                if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(pd, lost_surf, &caps) == VK_SUCCESS) {
+                                    VkSwapchainCreateInfoKHR sci;
+                                    memset(&sci, 0, sizeof sci);
+                                    sci.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
+                                    sci.surface = lost_surf;
+                                    sci.minImageCount = caps.minImageCount ? caps.minImageCount : 2;
+                                    sci.imageFormat = VK_FORMAT_B8G8R8A8_UNORM;
+                                    sci.imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+                                    sci.imageExtent.width = 64;
+                                    sci.imageExtent.height = 64;
+                                    sci.imageArrayLayers = 1;
+                                    sci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+                                    sci.preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+                                    sci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+                                    sci.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+                                    sci.clipped = VK_TRUE;
+                                    VkSwapchainKHR sc = VK_NULL_HANDLE;
+                                    if (pCreateSc(dev, &sci, NULL, &sc) == VK_SUCCESS && sc) {
+                                        DestroyWindow(lost_hw);
+                                        lost_hw = NULL;
+                                        const uint32_t NF = 66;
+                                        VkFence fences[66];
+                                        VkSwapchainKHR scs[66];
+                                        uint32_t idxs[66];
+                                        VkResult ress[66];
+                                        VkFenceCreateInfo fci = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, NULL, 0 };
+                                        uint32_t fmade = 0;
+                                        for (uint32_t i = 0; i < NF; i++) {
+                                            fences[i] = VK_NULL_HANDLE;
+                                            scs[i] = sc;
+                                            idxs[i] = 0;
+                                            ress[i] = VK_SUCCESS;
+                                            if (vkCreateFence(dev, &fci, NULL, &fences[i]) == VK_SUCCESS) fmade++;
+                                        }
+                                        if (fmade == NF) {
+                                            VkSwapchainPresentFenceInfoKHR pfi = { VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_KHR, NULL, NF, fences };
+                                            VkPresentInfoKHR pi = { VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, &pfi, 0x10000000u, (const VkSemaphore *)noacc, NF, scs, idxs, ress };
+                                            VkResult pr = pPresent(q, &pi);
+                                            CHECK(pr == VK_ERROR_SURFACE_LOST_KHR, "R1-2 lost present(66) expected SURFACE_LOST, got %d", pr);
+                                            CHECK(ress[65] == VK_ERROR_SURFACE_LOST_KHR, "R1-2 lost present ress[65]=%d", ress[65]);
+                                            VkResult wr = vkWaitForFences(dev, NF, fences, VK_TRUE, 2000000000ULL);
+                                            CHECK(wr == VK_SUCCESS, "R1-2 lost present fence #65 not signaled (64 cap): wr=%d", wr);
+                                        }
+                                        for (uint32_t i = 0; i < NF; i++) if (fences[i]) vkDestroyFence(dev, fences[i], NULL);
+                                        pDestroySc(dev, sc, NULL);
+                                    }
+                                }
+                                vkDestroySurfaceKHR(inst, lost_surf, NULL);
+                            }
+                        }
+                        if (lost_hw) DestroyWindow(lost_hw);
+                        vkDestroyDevice(dev, NULL);
+                    }
+                }
             }
 
             for (int i = 0; i < created; i++) vkDestroySurfaceKHR(inst, surfs[i], NULL);
@@ -915,6 +1021,22 @@ static void test_wayland_icons_and_hooks(void)
         int bits = p_hints(hw, 0x65);
         CHECK(bits == 0x3F, "H18A-3/8/9 wayland hook mask expected 0x3F, got 0x%X", bits);
         DestroyWindow(hw);
+    }
+    /* R1 #1: decode_dib must reject 32-bit w*h overflow cleanly without heap wrap or abort */
+    {
+        BYTE dib[64];
+        memset(dib, 0, sizeof dib);
+        *(DWORD *)(dib + 0) = 40;
+        *(LONG *)(dib + 4) = 65536;
+        *(LONG *)(dib + 8) = 131072;
+        *(WORD *)(dib + 12) = 1;
+        *(WORD *)(dib + 14) = 1;
+        HICON bad1 = CreateIconFromResourceEx(dib, sizeof dib, TRUE, 0x00030000, 0, 0, 0);
+        CHECK(bad1 == NULL, "R1-1 decode_dib(65536x65536) must fail cleanly");
+        *(LONG *)(dib + 4) = 32768;
+        *(LONG *)(dib + 8) = 65536;
+        HICON bad2 = CreateIconFromResourceEx(dib, sizeof dib, TRUE, 0x00030000, 0, 0, 0);
+        CHECK(bad2 == NULL, "R1-1 decode_dib(32768x32768) must fail cleanly");
     }
 }
 
