@@ -1677,7 +1677,9 @@ std::string tt_wl_app_id(void)
         snprintf(buf, sizeof buf, "steam_app_%llu", (unsigned long long)sid);
         return buf;
     }
-    const char *exe = (tt_argv && tt_argv[0]) ? tt_argv[0] : NULL;
+    extern const char *tt_exe_path(void);
+    const char *exe = tt_exe_path();
+    if (!exe || !*exe) exe = (tt_argv && tt_argv[0]) ? tt_argv[0] : NULL;
     if (exe && *exe) {
         const char *base = exe;
         for (const char *p = exe; *p; p++) if (*p == '/' || *p == '\\') base = p + 1;
@@ -1911,12 +1913,12 @@ void tt_wl_set_owner(struct tt_wl_window *ww, struct tt_wl_window *owner, bool d
     tt_wl_unlock();
     if (wl.ok) flush();
 }
-/* Test hook (TITANIA_TEST_HOOKS=1): H17B-12 destroyed ww guard in tt_wl_set_icon & tt_wl_set_owner. */
+/* Test hook (TITANIA_TEST_HOOKS=1): H17B-12 destroyed ww & owner guards in tt_wl_set_icon & tt_wl_set_owner. */
 int tt_wl_test_h17b12(void)
 {
     struct tt_wl_window dead = {};
-    struct tt_wl_window dummy_owner = {};
-    dummy_owner.win = (tt_window *)(uintptr_t)1;
+    struct tt_wl_window live_ww = {};
+    live_ww.win = (tt_window *)(uintptr_t)1;
     tt_wl_lock();
     int before_sets = icon_sets;
     size_t before_owned = dlg.owned.size();
@@ -1928,13 +1930,16 @@ int tt_wl_test_h17b12(void)
     imgs[0].size = 2;
     imgs[0].px.assign(4, 0xFF112233u);
     tt_wl_set_icon(&dead, imgs);
-    tt_wl_set_owner(&dead, &dummy_owner, true, true);
+    tt_wl_set_owner(&dead, &live_ww, true, true);
+    tt_wl_set_owner(&live_ww, &dead, true, true);
 
     tt_wl_lock();
     wl.ok = saved_ok;
     bool ok = (dead.icon_images == NULL) && (icon_sets == before_sets) &&
+              (live_ww.owner_ww == NULL) &&
               (dlg.owned.size() == before_owned) &&
-              (std::find(dlg.owned.begin(), dlg.owned.end(), &dead) == dlg.owned.end());
+              (std::find(dlg.owned.begin(), dlg.owned.end(), &dead) == dlg.owned.end()) &&
+              (std::find(dlg.owned.begin(), dlg.owned.end(), &live_ww) == dlg.owned.end());
     tt_wl_unlock();
     return ok ? 1 : 0;
 }

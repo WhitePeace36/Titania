@@ -1019,12 +1019,12 @@ $(BUILD)/tests/dbghelp.exe: tests/dbghelp.c | $(BUILD)/tests
 $(BUILD)/tests/debugapi.exe: tests/debugapi.c | $(BUILD)/tests
 	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS) -ldbghelp
 # icons and cursors: generated .ico/.cur/.ani files as resources and for LR_LOADFROMFILE
-$(BUILD)/tests/cursoricon.exe: tests/cursoricon.c tests/cursoricon.rc tests/make_icons.py | $(BUILD)/tests
+$(BUILD)/tests/test.ico: tests/make_icons.py | $(BUILD)/tests
 	python3 -I tests/make_icons.py $(BUILD)/tests
+$(BUILD)/tests/cursoricon.exe: tests/cursoricon.c tests/cursoricon.rc $(BUILD)/tests/test.ico | $(BUILD)/tests
 	$(WINDRES) -I $(BUILD)/tests -o $(BUILD)/tests/cursoricon_rc.o tests/cursoricon.rc
 	$(MINGW) -O2 -static -o $@ $< $(BUILD)/tests/cursoricon_rc.o $(TEST_LIBS)
-$(BUILD)/tests/test_ananicy_icon_1440.exe: tests/test_ananicy_icon_1440.c tests/make_icons.py | $(BUILD)/tests
-	python3 -I tests/make_icons.py $(BUILD)/tests
+$(BUILD)/tests/test_ananicy_icon_1440.exe: tests/test_ananicy_icon_1440.c $(BUILD)/tests/test.ico | $(BUILD)/tests
 	printf '100 ICON "test.ico"\n' | $(WINDRES) -I $(BUILD)/tests -o $(BUILD)/tests/test_ananicy_icon_1440_rc.o
 	$(MINGW) -O2 -static -o $@ $< $(BUILD)/tests/test_ananicy_icon_1440_rc.o $(TEST_LIBS)
 # PlaySound: a WAVE file, also linked in as a resource

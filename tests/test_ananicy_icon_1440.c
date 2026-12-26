@@ -135,29 +135,30 @@ static HICON make_solid_icon(int n, DWORD argb)
     return h;
 }
 
-static int run_child(const char *exe_path, const char *args,
-                     const char *steam_app, const char *steam_game)
+static int run_child_raw(const char *exe_path, char *raw_cmd,
+                         const char *steam_app, const char *steam_game, const char *child_mode)
 {
-    char old_app[128] = "", old_game[128] = "";
+    char old_app[128] = "", old_game[128] = "", old_mode[64] = "";
     DWORD had_app = GetEnvironmentVariableA("SteamAppId", old_app, sizeof old_app);
     DWORD had_game = GetEnvironmentVariableA("SteamGameId", old_game, sizeof old_game);
+    DWORD had_mode = GetEnvironmentVariableA("ANANICY_CHILD_MODE", old_mode, sizeof old_mode);
     SetEnvironmentVariableA("SteamAppId", steam_app);
     SetEnvironmentVariableA("SteamGameId", steam_game);
+    SetEnvironmentVariableA("ANANICY_CHILD_MODE", child_mode);
 
-    char cmd[MAX_PATH * 2];
-    snprintf(cmd, sizeof cmd, "\"%s\" %s", exe_path, args);
     STARTUPINFOA si;
     PROCESS_INFORMATION pi;
     memset(&si, 0, sizeof si);
     memset(&pi, 0, sizeof pi);
     si.cb = sizeof si;
-    BOOL ok = CreateProcessA(exe_path, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+    BOOL ok = CreateProcessA(exe_path, raw_cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
 
     SetEnvironmentVariableA("SteamAppId", had_app ? old_app : NULL);
     SetEnvironmentVariableA("SteamGameId", had_game ? old_game : NULL);
+    SetEnvironmentVariableA("ANANICY_CHILD_MODE", had_mode ? old_mode : NULL);
 
     if (!ok) {
-        printf("  CreateProcessA(%s) failed: %lu\n", cmd, (unsigned long)GetLastError());
+        printf("  CreateProcessA(%s, %s) failed: %lu\n", exe_path, raw_cmd ? raw_cmd : "(null)", (unsigned long)GetLastError());
         return -1;
     }
     DWORD w = WaitForSingleObject(pi.hProcess, 5000);
@@ -167,6 +168,14 @@ static int run_child(const char *exe_path, const char *args,
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     return (int)code;
+}
+
+static int run_child(const char *exe_path, const char *args,
+                     const char *steam_app, const char *steam_game)
+{
+    char cmd[MAX_PATH * 2];
+    snprintf(cmd, sizeof cmd, "\"%s\" %s", exe_path, args);
+    return run_child_raw(exe_path, cmd, steam_app, steam_game, NULL);
 }
 
 static LRESULT CALLBACK wnd_proc(HWND h, UINT m, WPARAM w, LPARAM l)
@@ -195,28 +204,28 @@ static void test_pe_icon_fallback(int wayland_mode)
     DWORD gle = GetLastError();
     CHECK(gle == 0x13572468u);
     CHECK(n >= 3);
-    CHECK((DWORD)p_hints(h, 0x210) == 0xFF00FF00u);
-    CHECK((DWORD)p_hints(h, 0x220) == 0xFFFF0000u);
-    CHECK((DWORD)p_hints(h, 0x230) == 0xFF0000FFu);
+    CHECK((DWORD)p_hints(h, 0x1010) == 0xFF00FF00u);
+    CHECK((DWORD)p_hints(h, 0x1020) == 0xFFFF0000u);
+    CHECK((DWORD)p_hints(h, 0x1030) == 0xFF0000FFu);
 
     /* Setting stock IDI_APPLICATION must still fall back to the embedded .exe icon. */
     HICON app_ico = LoadIconW(NULL, MAKEINTRESOURCEW(32512));
     SendMessageW(h, WM_SETICON, ICON_BIG, (LPARAM)app_ico);
     CHECK(p_hints(h, 0x60) >= 3);
-    CHECK((DWORD)p_hints(h, 0x220) == 0xFFFF0000u);
-    CHECK((DWORD)p_hints(h, 0x230) == 0xFF0000FFu);
+    CHECK((DWORD)p_hints(h, 0x1020) == 0xFFFF0000u);
+    CHECK((DWORD)p_hints(h, 0x1030) == 0xFF0000FFu);
 
     /* Explicit custom WM_SETICON overrides the embedded .exe fallback. */
     HICON custom = make_solid_icon(24, 0xFFFF00FFu);
     CHECK(custom != NULL);
     SendMessageW(h, WM_SETICON, ICON_BIG, (LPARAM)custom);
-    CHECK((DWORD)p_hints(h, 0x218) == 0xFFFF00FFu);
-    CHECK(p_hints(h, 0x230) == 0);
+    CHECK((DWORD)p_hints(h, 0x1018) == 0xFFFF00FFu);
+    CHECK(p_hints(h, 0x1030) == 0);
 
     /* Clearing custom WM_SETICON falls back cleanly to the embedded .exe icon again. */
     SendMessageW(h, WM_SETICON, ICON_BIG, 0);
-    CHECK((DWORD)p_hints(h, 0x220) == 0xFFFF0000u);
-    CHECK((DWORD)p_hints(h, 0x230) == 0xFF0000FFu);
+    CHECK((DWORD)p_hints(h, 0x1020) == 0xFFFF0000u);
+    CHECK((DWORD)p_hints(h, 0x1030) == 0xFF0000FFu);
 
     if (wayland_mode) {
         ShowWindow(h, SW_SHOW);
@@ -251,6 +260,14 @@ int main(int argc, char **argv)
     CHECK(p_hints != NULL);
     CHECK(p_appid != NULL);
 
+    char cmode[64] = "";
+    if (GetEnvironmentVariableA("ANANICY_CHILD_MODE", cmode, sizeof cmode) > 0) {
+        if (strcmp(cmode, "empty") == 0 || strcmp(cmode, "flag") == 0) {
+            check_cmdline_comm("UPPER_GAME.exe", "UPPER_GAME.exe", NULL, NULL);
+            check_app_id("UPPER_GAME.EXE");
+            return fails ? 1 : 0;
+        }
+    }
     if (argc >= 2 && strcmp(argv[1], "child-upper") == 0) {
         check_cmdline_comm("UPPER_GAME.exe", "UPPER_GAME.exe", "child-upper", "hello_world");
         check_app_id("UPPER_GAME.EXE");
@@ -296,6 +313,12 @@ int main(int argc, char **argv)
         CHECK(CopyFileA(self_path, space_exe, FALSE));
 
         CHECK(run_child(upper_exe, "child-upper hello_world", NULL, NULL) == 0);
+        {
+            char empty_cmd[4] = "";
+            char flag_cmd[32] = "-flag_only";
+            CHECK(run_child_raw(upper_exe, empty_cmd, NULL, NULL, "empty") == 0);
+            CHECK(run_child_raw(upper_exe, flag_cmd, NULL, NULL, "flag") == 0);
+        }
         CHECK(run_child(space_exe, "child-space", NULL, NULL) == 0);
         CHECK(run_child(self_path, "child-steam 1145360", "1145360", NULL) == 0);
         CHECK(run_child(self_path, "child-steam 220", "0", "220") == 0);

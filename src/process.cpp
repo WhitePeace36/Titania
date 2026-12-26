@@ -3909,51 +3909,67 @@ static void run_in_other_runtime(char **argv, const char *exe)
     exit(2);
 }
 
+const char *tt_exe_path(void) { return exe_path; }
+
 /* Wine/Proton process-identity protocol for ananicy-cpp-lunar & desktop process monitors:
- * rewrite the original Linux argv span in place with the Windows .exe path (or basename if the
- * full path would overflow/crowd out args, normalizing trailing .EXE to .exe so ananicy-cpp-lunar's
+ * rewrite the original Linux argv span in place with the resolved Windows .exe path (or basename if
+ * the full path would overflow/crowd out args, normalizing trailing .EXE to .exe so ananicy-cpp-lunar's
  * ends_with(".exe") splits on '/' and '\') plus NUL-separated args, then PR_SET_NAME (when not an
  * EOS EAC game, whose anticheat.cpp emits the exact 3rd prctl after image mapping). */
 static void apply_process_identity(char *argv_buf, size_t argv_span, bool preloader_renamed)
 {
     if (steam_launcher || uri_cli_mode || preloader_renamed) return;
-    if (!tt_argv || !tt_argv[0] || !tt_argv[0][0]) return;
-    std::string full_arg0 = tt_argv[0];
+    /* Copy exe_path off the original argv buffer before any in-place overwrite (uintptr_t range check). */
+    bool buf_safe = (argv_buf != nullptr && argv_span > 0);
+    if (buf_safe && exe_path) {
+        uintptr_t ep = (uintptr_t)exe_path;
+        uintptr_t lo = (uintptr_t)argv_buf;
+        if (ep >= lo && ep - lo < argv_span) {
+            char *dup = strdup(exe_path);
+            if (dup) exe_path = dup;
+            else buf_safe = false;
+        }
+    }
+    /* Derive from resolved exe_path (not tt_argv[0], which CreateProcess leaves empty/bare/flag-only). */
+    std::string full_arg0;
+    if (exe_path && *exe_path) {
+        if (char *w = tt_unix_to_win(exe_path)) {
+            full_arg0 = w;
+            free(w);
+        } else {
+            full_arg0 = exe_path;
+        }
+    } else if (tt_argv && tt_argv[0] && tt_argv[0][0]) {
+        full_arg0 = tt_argv[0];
+    } else {
+        return;
+    }
     if (full_arg0.size() >= 4 && !strcasecmp(full_arg0.c_str() + full_arg0.size() - 4, ".exe"))
         memcpy(&full_arg0[full_arg0.size() - 4], ".exe", 4);
     size_t slash = full_arg0.find_last_of("/\\");
     std::string base_arg0 = (slash != std::string::npos) ? full_arg0.substr(slash + 1) : full_arg0;
     if (base_arg0.empty()) return;
 
-    if (argv_buf && base_arg0.size() + 1 <= argv_span) {
-        /* Copy exe_path off the original argv buffer before overwriting it in place. */
-        bool safe = true;
-        if (exe_path && exe_path >= argv_buf && exe_path < argv_buf + argv_span) {
-            char *dup = strdup(exe_path);
-            if (dup) exe_path = dup;
-            else safe = false;
+    if (buf_safe && base_arg0.size() + 1 <= argv_span) {
+        size_t args_bytes = 0;
+        bool args_overflow = false;
+        for (int i = 1; i < tt_argc && tt_argv && tt_argv[i]; i++) {
+            size_t l = strlen(tt_argv[i]) + 1;
+            if (l > argv_span - args_bytes) { args_overflow = true; break; }
+            args_bytes += l;
         }
-        if (safe) {
-            size_t args_bytes = 0;
-            bool args_overflow = false;
-            for (int i = 1; i < tt_argc && tt_argv[i]; i++) {
-                size_t l = strlen(tt_argv[i]) + 1;
-                if (l > argv_span - args_bytes) { args_overflow = true; break; }
-                args_bytes += l;
-            }
-            const std::string &arg0 = (!args_overflow && full_arg0.size() + 1 <= argv_span - args_bytes)
-                                          ? full_arg0
-                                          : base_arg0;
-            size_t pos = arg0.size() + 1;
-            memcpy(argv_buf, arg0.c_str(), pos);
-            for (int i = 1; i < tt_argc && tt_argv[i]; i++) {
-                size_t l = strlen(tt_argv[i]) + 1;
-                if (l > argv_span - pos) break;
-                memcpy(argv_buf + pos, tt_argv[i], l);
-                pos += l;
-            }
-            if (pos < argv_span) memset(argv_buf + pos, 0, argv_span - pos);
+        const std::string &arg0 = (!args_overflow && full_arg0.size() + 1 <= argv_span - args_bytes)
+                                      ? full_arg0
+                                      : base_arg0;
+        size_t pos = arg0.size() + 1;
+        memcpy(argv_buf, arg0.c_str(), pos);
+        for (int i = 1; i < tt_argc && tt_argv && tt_argv[i]; i++) {
+            size_t l = strlen(tt_argv[i]) + 1;
+            if (l > argv_span - pos) break;
+            memcpy(argv_buf + pos, tt_argv[i], l);
+            pos += l;
         }
+        if (pos < argv_span) memset(argv_buf + pos, 0, argv_span - pos);
     }
     extern bool tt_anticheat_eos_game(void);
     if (!tt_anticheat_eos_game()) {

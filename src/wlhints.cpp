@@ -263,8 +263,8 @@ static WINAPI int tt_TitaniaWlTestHints(HWND h, int what)
     if (what == 0x51) return hooks_on() ? tt_wl_test_text_input(w ? w->wl : nullptr) : -1;
     if (what == 0x64) return hooks_on() ? tt_wl_test_h17b12() : -1;
     if (what == 0x60 && w) return (int)icon_images(w).size();
-    if (what >= 0x200 && what < 0x600 && w) {
-        int want = what - 0x200;
+    if (what >= 0x1000 && what <= 0x1400 && w) {
+        int want = what - 0x1000;
         for (const tt_wl_icon_image &i : icon_images(w))
             if (i.size == want) return (int)i.px[(size_t)(i.size / 2) * i.size + i.size / 2];
         return 0;
