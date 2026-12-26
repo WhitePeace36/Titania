@@ -14017,3 +14017,11 @@ src/wayland_foreign.cpp              ^test_h14a_vkwl_1440\b
 src/wayland_popup.cpp                ^test_h14a_vkwl_1440\b
 tests/test_h14a_vkwl_1440.c          ^test_h14a_vkwl_1440\b
 tests/stub_vk_nogipa.c               ^test_h14a_vkwl_1440\b
+# test_h14b_u32win_1440: H14B-1/2/18/19/20/21/22/23/36 user32 window/display/geom/ext/xproc/misc
+src/user32_geom.cpp                  ^test_h14b_u32win_1440\b
+src/user32_window.cpp                ^test_h14b_u32win_1440\b
+src/user32_display.cpp               ^test_h14b_u32win_1440\b
+src/user32_ext.cpp                   ^test_h14b_u32win_1440\b
+src/user32_xproc.cpp                 ^test_h14b_u32win_1440\b
+src/user32_misc.cpp                  ^test_h14b_u32win_1440\b
+tests/test_h14b_u32win_1440.c        ^test_h14b_u32win_1440\b

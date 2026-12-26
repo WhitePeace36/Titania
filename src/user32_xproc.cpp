@@ -185,7 +185,10 @@ static void dde_exec_put(void *local, uint64_t orig)
     if (!local || !orig) return;
     uint64_t key = (uint64_t)(uintptr_t)local;
     pthread_mutex_lock(&dde_exec_lock);
-    if (!dde_exec_map) dde_exec_map = new std::vector<dde_exec_entry>();
+    if (!dde_exec_map) {
+        dde_exec_map = new (std::nothrow) std::vector<dde_exec_entry>();
+        if (!dde_exec_map) { pthread_mutex_unlock(&dde_exec_lock); return; }
+    }
     for (auto &e : *dde_exec_map) {
         if (e.local == key) { e.orig = orig; pthread_mutex_unlock(&dde_exec_lock); return; }
     }
@@ -1610,20 +1613,38 @@ static void *xwatch_thread(void *)
         for (size_t i = 1; i < p.size(); i++) {
             if (!p[i].revents) continue;
             const xwatch &x = snap[i - 1];
-            pthread_mutex_lock(&xwatch_lock);
-            for (size_t j = 0; j < xwatches->size(); j++) {
-                if ((*xwatches)[j].fd == x.fd) {
-                    (*xwatches)[j] = xwatches->back();
-                    xwatches->pop_back();
-                    break;
-                }
-            }
-            pthread_mutex_unlock(&xwatch_lock);
             if (x.reply) {
                 tt_xm_hdr h; std::vector<uint8_t> in;
-                if (x.reply->cb && tt_xm_read(x.fd, &h, &in) && !h.status && h.op == XM_SEND) { x.reply->result = (LRESULT)(int64_t)h.result; queue_sent(x.reply->sender, x.reply); }
+                bool ok = false;
+                if (x.reply->cb) {
+                    errno = 0;
+                    ok = tt_xm_read(x.fd, &h, &in);
+                    if (!ok && (errno == EAGAIN || errno == EWOULDBLOCK) && !(p[i].revents & (POLLHUP | POLLERR | POLLNVAL)))
+                        continue;
+                }
+                pthread_mutex_lock(&xwatch_lock);
+                for (size_t j = 0; j < xwatches->size(); j++) {
+                    if ((*xwatches)[j].fd == x.fd) {
+                        (*xwatches)[j] = xwatches->back();
+                        xwatches->pop_back();
+                        break;
+                    }
+                }
+                pthread_mutex_unlock(&xwatch_lock);
+                if (ok && !h.status && h.op == XM_SEND) { x.reply->result = (LRESULT)(int64_t)h.result; queue_sent(x.reply->sender, x.reply); }
                 else free(x.reply);   /* the receiver went (or NULL callback): no callback (as on Windows) */
-            } else parents = true;
+            } else {
+                pthread_mutex_lock(&xwatch_lock);
+                for (size_t j = 0; j < xwatches->size(); j++) {
+                    if ((*xwatches)[j].fd == x.fd) {
+                        (*xwatches)[j] = xwatches->back();
+                        xwatches->pop_back();
+                        break;
+                    }
+                }
+                pthread_mutex_unlock(&xwatch_lock);
+                parents = true;
+            }
             close(x.fd);
         }
         if (parents) xparents_check();
@@ -1631,15 +1652,28 @@ static void *xwatch_thread(void *)
 }
 static bool xwatch_add(int fd, tt_sent *reply, pid_t pid)
 {
+    if (reply) {
+        int fl = fcntl(fd, F_GETFL, 0);
+        if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+        timeval tv = { 0, 50000 };
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    }
     pthread_mutex_lock(&xwatch_lock);
     if (!xwatches) {
+        xwatches = new (std::nothrow) std::vector<xwatch>();
+        if (!xwatches) { pthread_mutex_unlock(&xwatch_lock); return false; }
         xwatch_efd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
         pthread_t t; pthread_attr_t at; pthread_attr_init(&at);
         pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&at, 256 << 10);
         bool ok = xwatch_efd >= 0 && pthread_create(&t, &at, xwatch_thread, NULL) == 0;
         pthread_attr_destroy(&at);
-        if (!ok) { if (xwatch_efd >= 0) close(xwatch_efd); xwatch_efd = -1; pthread_mutex_unlock(&xwatch_lock); return false; }
-        xwatches = new std::vector<xwatch>;
+        if (!ok) {
+            if (xwatch_efd >= 0) close(xwatch_efd);
+            xwatch_efd = -1;
+            delete xwatches; xwatches = nullptr;
+            pthread_mutex_unlock(&xwatch_lock);
+            return false;
+        }
     }
     if (reply && reply->cb) tt_thread_pin(reply->sender);   /* pin only after watcher exists and a callback will queue back */
     bool dup = false;
@@ -1793,19 +1827,44 @@ void tt_user32::foreign_thread_toplevels(DWORD tid, std::vector<HWND> &out)
 bool tt_user32::foreign_match(const xm_win &w, const void *cls, const void *title, bool unicode)
 {
     if (cls) {
-        WCHAR n[128];
+        WCHAR n[128] = {};
         if ((uintptr_t)cls < 0x10000) {   /* an atom: ours names the class (the system classes' are the same everywhere) */
             tt_class copy;
             if (!find_class_of(cls, NULL, unicode, &copy)) return false;
             memcpy(n, copy.name, sizeof n);
-        } else class_name_from(cls, unicode, n);
+        } else if (unicode) {
+            size_t clen = 0;
+            if (!tt_safe_cwcsnlen((const WCHAR *)cls, 4096, &clen) || clen >= 128) return false;
+            if (clen) memcpy(n, cls, clen * sizeof(WCHAR));
+            n[clen] = 0;
+        } else {
+            size_t clen = 0;
+            if (!tt_safe_cstrnlen((const char *)cls, 4096, &clen) || clen >= 256) return false;
+            std::string ca((const char *)cls, clen);
+            int wn = tt_acp_to_utf16(ca.c_str(), (int)ca.size(), n, 127);
+            if (wn < 0 || wn >= 128) return false;
+            n[wn] = 0;
+        }
         if (wcscmp_ci(n, w.cls.data())) return false;
     }
     if (title) {
-        WCHAR *t = unicode ? (WCHAR *)title : tt_acp2w((const char *)title, -1);
-        bool eq = !wcscmp_ci(w.text.data(), t);
-        if (!unicode) free(t);
-        if (!eq) return false;
+        if (unicode) {
+            size_t tlen = 0;
+            if (!tt_safe_cwcsnlen((const WCHAR *)title, 0x100000, &tlen)) return false;
+            std::vector<WCHAR> tw(tlen + 1);
+            if (tlen) memcpy(tw.data(), title, tlen * sizeof(WCHAR));
+            tw[tlen] = 0;
+            if (wcscmp_ci(w.text.data(), tw.data())) return false;
+        } else {
+            size_t alen = 0;
+            if (!tt_safe_cstrnlen((const char *)title, 0x100000, &alen)) return false;
+            std::string at((const char *)title, alen);
+            WCHAR *t = tt_acp2w(at.c_str(), -1);
+            if (!t) return false;
+            bool eq = !wcscmp_ci(w.text.data(), t);
+            free(t);
+            if (!eq) return false;
+        }
     }
     return true;
 }
@@ -1815,7 +1874,10 @@ static std::vector<xchild> *xchildren;
 void tt_user32::xchild_note(HWND parent, HWND child, bool add)
 {
     pthread_mutex_lock(&win_lock);
-    if (!xchildren) xchildren = new std::vector<xchild>;
+    if (!xchildren) {
+        xchildren = new (std::nothrow) std::vector<xchild>();
+        if (!xchildren) { pthread_mutex_unlock(&win_lock); return; }
+    }
     for (size_t i = 0; i < xchildren->size(); i++) if ((*xchildren)[i].child == child) { xchildren->erase(xchildren->begin() + (long)i); break; }
     if (add && tt_window_get(parent)) xchildren->push_back({ parent, child });
     pthread_mutex_unlock(&win_lock);

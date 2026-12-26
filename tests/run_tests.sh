@@ -2165,6 +2165,7 @@ if [ -n "$TITANIA_TEST_WESTON" ] && command -v weston >/dev/null && want wayland
             sh -c "WAYLAND_DISPLAY=titania-weston-$$ WAYLAND_DEBUG=1 TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_deco_1440.exe minimize 2>&1 | awk -v none=1 -f ../../tests/decoproto.awk"
         run "wlhints requests on Weston (WAYLAND_DEBUG checked by tests/wlproto.py: reshown toplevels keep title, app id, maximized, fullscreen; xdg parents of owned windows, dialogs, no cycles)" "WLPROTO OK" \
             sh -c "WAYLAND_DISPLAY=titania-weston-$$ WAYLAND_DEBUG=1 TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania wlhints.exe proto 2>&1 | python3 -I ../../tests/wlproto.py"
+        run "test_h14b_u32win_1440 wayland on Weston (H14B-1 fullscreen minimize+restore, H14B-20 destroy_window warp lock pm_cache)" "TEST_H14B_U32WIN_1440 WAYLAND OK" env WAYLAND_DISPLAY=titania-weston-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h14b_u32win_1440.exe wayland
         kill $WPID 2>/dev/null; wait $WPID 2>/dev/null
     else cannot_run "Wayland tests on Weston" "weston failed to start"; fi
 fi
@@ -6862,6 +6863,7 @@ run "test_h14c_winmm_1440 (H14C-1/2/8/14/16/20: winmm waveInReset race, MCI CmdU
 run "test_h14_toctou_1440 (Hunt-14 sibling TOCTOU & NX callbacks: LT-C1-09/10/11/12, LT-C2-07)" "TEST_H14_TOCTOU_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h14_toctou_1440.exe
 run "test_h14a_vkwl_1440 (Hunt-14 P1A Vulkan/D3DKMT/Clipboard: H14A-1/2/3/4/5/6/10/12 lock-safe probes, raw clock present timing, cross-proc LUID, sw_sem watch, dnd_dropped action, unseen pResults)" "TEST_H14A_VKWL_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 prlimit --core=1 ../titania test_h14a_vkwl_1440.exe
 run "test_h14a_vkwl_1440 noloader_gipa (H14A-11: libvulkan.so.1 missing vkGetInstanceProcAddr fails cleanly without NULL jump under vk_lock)" "H14A_11_NOLOADER_GIPA OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 LD_LIBRARY_PATH="$PWD/$T/stub_vk_nogipa" prlimit --core=1 ../titania test_h14a_vkwl_1440.exe --case noloader_gipa
+run "test_h14b_u32win_1440 (H14B-2/18/19/21/22/23: non-LAA display, user32 probes/TOCTOU, EnumDisplayMonitors HDC, mixed-DPI DWP, create_window CBT/unwind, xwatch)" "TEST_H14B_U32WIN_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h14b_u32win_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

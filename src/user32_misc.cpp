@@ -2526,7 +2526,8 @@ void tt_user_xembed_killfocus(HWND eh, HWND to)
 {
     tt_window *f = tt_window_get(focus_hwnd);
     if (!f || embed_root(f) != eh) return;
-    xembed_kill *k = new xembed_kill{ eh, to };
+    xembed_kill *k = new (std::nothrow) xembed_kill{ eh, to };
+    if (!k) return;
     if (!tt_post_thread_call(f->thread, xembed_killfocus_run, k)) delete k;
 }
 /* the parent's side: a window under an embedded child took the focus (GetFocus returns it, as with the
@@ -2563,7 +2564,11 @@ int tt_user_xembed_focus_changed(HWND parent, HWND focus)
     if (o == focus) return 1;
     focus_hwnd = focus;
     tt_window *ow = tt_window_get(o);
-    if (ow) { xembed_kill *k = new xembed_kill{ o, focus }; if (!tt_post_thread_call(ow->thread, xembed_kill_run, k)) delete k; }
+    if (ow) {
+        if (xembed_kill *k = new (std::nothrow) xembed_kill{ o, focus }) {
+            if (!tt_post_thread_call(ow->thread, xembed_kill_run, k)) delete k;
+        }
+    }
     return 1;
 }
 /* the child's side: XE_FOCUSIN, the parent's toplevel was activated again: the window under E that had
@@ -2580,7 +2585,8 @@ void tt_user_xembed_focusin(HWND eh, HWND fh)
 {
     tt_window *f = tt_window_get(fh);
     if (!f || embed_root(f) != eh) return;
-    xembed_in *a = new xembed_in{ eh, fh };
+    xembed_in *a = new (std::nothrow) xembed_in{ eh, fh };
+    if (!a) return;
     if (!tt_post_thread_call(f->thread, xembed_focusin_run, a)) delete a;
 }
 static void retarget(MSG *m, tt_window *w)

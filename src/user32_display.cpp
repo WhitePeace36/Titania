@@ -2,12 +2,14 @@
 #include "user32_internal.h"
 #include "monitor_list.h"
 #include "util/display_guid.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/muldiv64.h"
 #include "util/win_id.h"
 #include "nls.h"
 #include <limits.h>
 extern int tt_mouse_buttons_swapped;
+extern HWND tt_gdi_dc_window(HDC h);
 
 /* ------------------------------------------------------------------ monitors & display modes */
 
@@ -187,13 +189,68 @@ static WINAPI BOOL tt_GetMonitorInfoA(HMONITOR h, MONITORINFOEXA *mi)
 typedef BOOL (WINAPI *monenum_fn)(HMONITOR, HDC, RECT *, LPARAM);
 static WINAPI BOOL tt_EnumDisplayMonitors(HDC dc, const RECT *clip, monenum_fn fn, LPARAM lp)
 {
-    (void)dc;
-    if (!fn) return FALSE;
+    if (!tt_code_callable((const void *)fn)) {
+        if (fn) tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     RECT cr = {};
     if (clip) {
         if (!tt_mem_readable(clip, sizeof cr)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         memcpy(&cr, clip, sizeof cr);
-        if (cr.left >= cr.right || cr.top >= cr.bottom) return TRUE;
+    }
+    RECT dc_dev = {};
+    POINT screen_org = { 0, 0 };
+    if (dc) {
+        auto pGot = (DWORD (WINAPI *)(HANDLE))tt_builtin_lookup("gdi32", "GetObjectType");
+        DWORD ot = pGot ? pGot(dc) : 0;
+        if (ot != 3 /* OBJ_DC */ && ot != 10 /* OBJ_MEMDC */) return FALSE;
+        auto pGcb = (int (WINAPI *)(HDC, RECT *))tt_builtin_lookup("gdi32", "GetClipBox");
+        auto pLp2Dp = (BOOL (WINAPI *)(HDC, POINT *, int))tt_builtin_lookup("gdi32", "LPtoDP");
+        if (!pGcb) return FALSE;
+        RECT cbox = {};
+        int ct = pGcb(dc, &cbox);
+        if (ct == 0 /* ERROR */) return FALSE;
+        if (ct == 1 /* NULLREGION */) return TRUE;
+        POINT pts[2] = { { cbox.left, cbox.top }, { cbox.right, cbox.bottom } };
+        if (pLp2Dp) pLp2Dp(dc, pts, 2);
+        dc_dev = { std::min(pts[0].x, pts[1].x), std::min(pts[0].y, pts[1].y),
+                   std::max(pts[0].x, pts[1].x), std::max(pts[0].y, pts[1].y) };
+        if (clip) {
+            POINT cpts[2] = { { cr.left, cr.top }, { cr.right, cr.bottom } };
+            if (pLp2Dp) pLp2Dp(dc, cpts, 2);
+            RECT cdev = { std::min(cpts[0].x, cpts[1].x), std::min(cpts[0].y, cpts[1].y),
+                          std::max(cpts[0].x, cpts[1].x), std::max(cpts[0].y, cpts[1].y) };
+            if (cdev.left == cdev.right || cdev.top == cdev.bottom) return TRUE;
+            dc_dev.left = std::max(dc_dev.left, cdev.left);
+            dc_dev.top = std::max(dc_dev.top, cdev.top);
+            dc_dev.right = std::min(dc_dev.right, cdev.right);
+            dc_dev.bottom = std::min(dc_dev.bottom, cdev.bottom);
+        }
+        if (dc_dev.left >= dc_dev.right || dc_dev.top >= dc_dev.bottom) return TRUE;
+        if (HWND hw = tt_gdi_dc_window(dc)) {
+            if (tt_window *w = tt_window_get(hw)) {
+                tt_window *top = w;
+                for (int d = 0; d < 64 && top->parent && tt_is_child(top); d++) {
+                    tt_window *p = tt_window_get(top->parent);
+                    if (!p) break;
+                    top = p;
+                }
+                RECT sr = {};
+                tt_window_surface_rect(top, &sr);
+                POINT org = { 0, 0 };
+                auto pGdo = (BOOL (WINAPI *)(HDC, POINT *))tt_builtin_lookup("gdi32", "GetDCOrgEx");
+                if (pGdo && pGdo(dc, &org)) {
+                    screen_org.x = sr.left + org.x;
+                    screen_org.y = sr.top + org.y;
+                } else {
+                    LONG cx = 0, cy = 0;
+                    tt_window_client_origin(w, &cx, &cy);
+                    screen_org = { cx, cy };
+                }
+            }
+        }
+    } else if (clip && (cr.left >= cr.right || cr.top >= cr.bottom)) {
+        return TRUE;
     }
     bool vis = is_interactive_winsta();
     struct all { int n; HMONITOR h[16]; RECT r[16]; };   /* before the first call: the program may take its time in it */
@@ -205,7 +262,15 @@ static WINAPI BOOL tt_EnumDisplayMonitors(HDC dc, const RECT *clip, monenum_fn f
     });
     for (int i = 0; i < a.n; i++) {
         RECT r = a.r[i];
-        if (clip) {
+        if (dc) {
+            r.left -= screen_org.x; r.top -= screen_org.y;
+            r.right -= screen_org.x; r.bottom -= screen_org.y;
+            if (r.left < dc_dev.left) r.left = dc_dev.left;
+            if (r.top < dc_dev.top) r.top = dc_dev.top;
+            if (r.right > dc_dev.right) r.right = dc_dev.right;
+            if (r.bottom > dc_dev.bottom) r.bottom = dc_dev.bottom;
+            if (r.left >= r.right || r.top >= r.bottom) continue;
+        } else if (clip) {
             if (r.left < cr.left) r.left = cr.left;
             if (r.top < cr.top) r.top = cr.top;
             if (r.right > cr.right) r.right = cr.right;
@@ -213,7 +278,7 @@ static WINAPI BOOL tt_EnumDisplayMonitors(HDC dc, const RECT *clip, monenum_fn f
             if (r.left >= r.right || r.top >= r.bottom) continue;
         }
         tt::KernelCallback kernel;
-        if (!fn(a.h[i], NULL, &r, lp)) return FALSE;
+        if (!fn(a.h[i], dc, &r, lp)) return FALSE;
     }
     return TRUE;
 }
@@ -247,8 +312,31 @@ static const int std_modes[][2] = { { 640, 480 }, { 800, 600 }, { 1024, 768 }, {
 static int device_monitor(const WCHAR *dev)
 {
     if (!dev) return 0;
-    for (int i = 0; i < tt_wl_monitor_count(); i++) if (!wcscmp_ci(tt_wl_monitor(i)->device, dev)) return i;
+    size_t len = 0;
+    if (!tt_safe_cwcsnlen(dev, 64, &len)) { tt_set_last_error(ERROR_NOACCESS_); return -1; }
+    if (len >= 64) return -1;
+    WCHAR buf[64];
+    if (len) memcpy(buf, dev, len * sizeof(WCHAR));
+    buf[len] = 0;
+    for (int i = 0; i < tt_wl_monitor_count(); i++) if (!wcscmp_ci(tt_wl_monitor(i)->device, buf)) return i;
     return -1;
+}
+static bool read_disp_dev_a(LPCSTR dev, std::u16string &out)
+{
+    out.clear();
+    if (!dev) return true;
+    size_t len = 0;
+    if (!tt_safe_cstrnlen(dev, 64, &len)) { tt_set_last_error(ERROR_NOACCESS_); return false; }
+    if (len >= 64) { out = u"\xFFFF"; return true; }
+    if (!len) return true;
+    char abuf[65];
+    memcpy(abuf, dev, len);
+    abuf[len] = 0;
+    WCHAR wbuf[128] = {};
+    int wn = tt_acp_to_utf16(abuf, (int)len, wbuf, 127);
+    if (wn < 0) wn = 0;
+    out.assign((const char16_t *)wbuf, (size_t)wn);
+    return true;
 }
 #define DM_DISPLAYORIENTATION_ 0x00000080u
 #define EDS_ROTATEDMODE_ 0x00000004u
@@ -406,9 +494,8 @@ static void disp_sync_mon_locked(int mon)
         __atomic_add_fetch(&display_uniqueness, 1, __ATOMIC_RELAXED);
     }
 }
-static BOOL enum_display_settings_w(LPCWSTR dev, DWORD idx, DEVMODEW *dm, DWORD flags, bool clamp_dm_size)
+static BOOL enum_display_settings_w_core(LPCWSTR dev, DWORD idx, DEVMODEW *out, DWORD flags)
 {
-    if (!dm) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     int mon = device_monitor(dev);
     if (mon < 0) return FALSE;
     tt_monitor *m = tt_wl_monitor(mon);
@@ -444,6 +531,14 @@ static BOOL enum_display_settings_w(LPCWSTR dev, DWORD idx, DEVMODEW *dm, DWORD 
         }
         if (orient == 1 || orient == 3) { int t = w; w = h; h = t; }
     }
+    fill_devmode(out, mon, w, h, bpp, orient);
+    return TRUE;
+}
+static BOOL enum_display_settings_w(LPCWSTR dev, DWORD idx, DEVMODEW *dm, DWORD flags, bool clamp_dm_size)
+{
+    if (!dm) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    DEVMODEW tmp = {};
+    if (!enum_display_settings_w_core(dev, idx, &tmp, flags)) return FALSE;
     constexpr size_t disp_sz = offsetof(DEVMODEW, dmICMMethod);
     NTSTATUS pst = 0;
     WORD orig_sz = 0;
@@ -454,8 +549,6 @@ static BOOL enum_display_settings_w(LPCWSTR dev, DWORD idx, DEVMODEW *dm, DWORD 
         if (orig_sz > 0 && orig_sz < disp_sz) write_sz = orig_sz;
     }
     if (!tt_probe_write_range(dm, write_sz, &pst)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
-    DEVMODEW tmp = {};
-    fill_devmode(&tmp, mon, w, h, bpp, orient);
     if (write_sz < disp_sz) tmp.dmSize = orig_sz;
     memcpy(dm, &tmp, write_sz);
     return TRUE;
@@ -465,9 +558,10 @@ static WINAPI BOOL tt_EnumDisplaySettingsW(LPCWSTR dev, DWORD idx, DEVMODEW *dm)
 static BOOL enum_display_settings_a(LPCSTR dev, DWORD idx, DEVMODEA *dm, DWORD flags, bool clamp_dm_size)
 {
     if (!dm) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    WCHAR *w = dev ? tt_acp2w(dev, -1) : NULL;
+    std::u16string dev_w;
+    if (!read_disp_dev_a(dev, dev_w)) return FALSE;
     DEVMODEW d = {}; d.dmSize = sizeof d;
-    BOOL ok = tt_one_monitor_list([&] { return enum_display_settings_w(w, idx, &d, flags, false); }); free(w);
+    BOOL ok = tt_one_monitor_list([&] { return enum_display_settings_w_core(dev ? (LPCWSTR)dev_w.c_str() : NULL, idx, &d, flags); });
     if (!ok) return FALSE;
     constexpr size_t disp_sz = offsetof(DEVMODEA, dmICMMethod);
     NTSTATUS pst = 0;
@@ -534,9 +628,8 @@ static void apply_emu_mode(int mon, int w, int hh, int bpp, DWORD orient = 0, bo
             send_notify(ch, WM_DISPLAYCHANGE, (WPARAM)eff_bpp, dc_lp);
     }
 }
-static WINAPI LONG tt_ChangeDisplaySettingsExW(LPCWSTR dev, DEVMODEW *dm, HWND h, DWORD flags, void *p)
+static LONG change_display_settings_ex_w_inner(LPCWSTR dev, const DEVMODEW *dm, DWORD flags)
 {
-    (void)h; (void)p;
     int mon = device_monitor(dev);
     if (mon < 0) return -5;   /* DISP_CHANGE_BADPARAM */
     constexpr DWORD CDS_UPDATEREGISTRY_ = 0x00000001u, CDS_TEST_ = 0x00000002u, CDS_FULLSCREEN_ = 0x00000004u, CDS_NORESET_ = 0x10000000u;
@@ -607,26 +700,60 @@ static WINAPI LONG tt_ChangeDisplaySettingsExW(LPCWSTR dev, DEVMODEW *dm, HWND h
     if (!(flags & CDS_NORESET_)) apply_emu_mode(mon, w, hh, bpp, orient, (flags & CDS_FULLSCREEN_) != 0 && dm != nullptr);
     return 0;   /* DISP_CHANGE_SUCCESSFUL */
 }
+static WINAPI LONG tt_ChangeDisplaySettingsExW(LPCWSTR dev, DEVMODEW *dm, HWND h, DWORD flags, void *p)
+{
+    (void)h; (void)p;
+    DEVMODEW snap = {};
+    if (dm) {
+        WORD dmsz = 0;
+        if (!tt_peek_copy(&dmsz, &dm->dmSize, sizeof dmsz)) { tt_set_last_error(ERROR_NOACCESS_); return -2; }
+        if (dmsz < offsetof(DEVMODEW, dmICMMethod)) return -2;
+        size_t copy_sz = std::min<size_t>(dmsz, sizeof snap);
+        if (!tt_peek_copy(&snap, dm, copy_sz)) { tt_set_last_error(ERROR_NOACCESS_); return -2; }
+        snap.dmSize = dmsz;
+    }
+    return change_display_settings_ex_w_inner(dev, dm ? &snap : NULL, flags);
+}
 /* the non-Ex forms reset dmDriverExtra to 0 (the Ex forms leave it; Wine's monitor tests) */
-static WINAPI LONG tt_ChangeDisplaySettingsW(DEVMODEW *dm, DWORD f) { if (dm) dm->dmDriverExtra = 0; return tt_ChangeDisplaySettingsExW(NULL, dm, NULL, f, NULL); }
+static WINAPI LONG tt_ChangeDisplaySettingsW(DEVMODEW *dm, DWORD f)
+{
+    if (dm) {
+        WORD zero = 0;
+        if (!tt_poke_copy(&dm->dmDriverExtra, &zero, sizeof zero)) { tt_set_last_error(ERROR_NOACCESS_); return -2; }
+    }
+    return tt_ChangeDisplaySettingsExW(NULL, dm, NULL, f, NULL);
+}
 static WINAPI LONG tt_ChangeDisplaySettingsExA(LPCSTR dev, DEVMODEA *dm, HWND h, DWORD f, void *p)
 {
-    WCHAR *w = dev ? tt_acp2w(dev, -1) : NULL; DEVMODEW d = { 0 };
+    (void)h; (void)p;
+    std::u16string dev_w;
+    if (!read_disp_dev_a(dev, dev_w)) return -5;
+    DEVMODEW d = {};
     d.dmSize = sizeof d;   /* the ANSI forms accept any dmSize, 0 included */
-    if (dm) { d.dmFields = dm->dmFields; d.dmPelsWidth = dm->dmPelsWidth; d.dmPelsHeight = dm->dmPelsHeight; d.dmBitsPerPel = dm->dmBitsPerPel; d.dmDisplayFrequency = dm->dmDisplayFrequency; d.dmDisplayOrientation = dm->dmDisplayOrientation; }
-    LONG r = tt_ChangeDisplaySettingsExW(w, dm ? &d : NULL, h, f, p); free(w); return r;
+    if (dm) {
+        DEVMODEA a = {};
+        if (!tt_peek_copy(&a, dm, offsetof(DEVMODEA, dmICMMethod))) { tt_set_last_error(ERROR_NOACCESS_); return -2; }
+        d.dmFields = a.dmFields; d.dmPelsWidth = a.dmPelsWidth; d.dmPelsHeight = a.dmPelsHeight;
+        d.dmBitsPerPel = a.dmBitsPerPel; d.dmDisplayFrequency = a.dmDisplayFrequency; d.dmDisplayOrientation = a.dmDisplayOrientation;
+    }
+    return change_display_settings_ex_w_inner(dev ? (LPCWSTR)dev_w.c_str() : NULL, dm ? &d : NULL, f);
 }
-static WINAPI LONG tt_ChangeDisplaySettingsA(DEVMODEA *dm, DWORD f) { if (dm) dm->dmDriverExtra = 0; return tt_ChangeDisplaySettingsExA(NULL, dm, NULL, f, NULL); }
+static WINAPI LONG tt_ChangeDisplaySettingsA(DEVMODEA *dm, DWORD f)
+{
+    if (dm) {
+        WORD zero = 0;
+        if (!tt_poke_copy(&dm->dmDriverExtra, &zero, sizeof zero)) { tt_set_last_error(ERROR_NOACCESS_); return -2; }
+    }
+    return tt_ChangeDisplaySettingsExA(NULL, dm, NULL, f, NULL);
+}
 
 /* Display devices and the display configuration. Adapter and monitor identity come from
  * src/display.cpp; the IDs and interface paths are the ones setupapi/cfgmgr32 report (src/devenum.cpp). */
 typedef struct { DWORD cb; WCHAR DeviceName[32]; WCHAR DeviceString[128]; DWORD StateFlags; WCHAR DeviceID[128]; WCHAR DeviceKey[128]; } DISPLAY_DEVICEW;
 static void put_w(WCHAR *dst, int cap, const char *s) { int n = tt_utf8_to_utf16(s, -1, dst, cap); if (n <= 0 || n > cap) dst[cap - 1] = 0; }
 static const char kMonitorClass[] = "{4d36e96e-e325-11ce-bfc1-08002be10318}";
-static WINAPI BOOL tt_EnumDisplayDevicesW(LPCWSTR dev, DWORD idx, DISPLAY_DEVICEW *dd, DWORD flags)
+static BOOL enum_display_devices_w_inner(LPCWSTR dev, DWORD idx, DISPLAY_DEVICEW *dd, bool full, DWORD flags)
 {
-    if (!dd || dd->cb < offsetof(DISPLAY_DEVICEW, DeviceID)) return FALSE;
-    bool full = dd->cb >= sizeof(DISPLAY_DEVICEW);
     char b[256];
     if (dev && *dev) {   /* the monitor attached to a display */
         int mon = device_monitor(dev);
@@ -663,19 +790,42 @@ static WINAPI BOOL tt_EnumDisplayDevicesW(LPCWSTR dev, DWORD idx, DISPLAY_DEVICE
     }
     return TRUE;
 }
+static WINAPI BOOL tt_EnumDisplayDevicesW(LPCWSTR dev, DWORD idx, DISPLAY_DEVICEW *dd, DWORD flags)
+{
+    DWORD cb = 0;
+    if (!dd) return FALSE;
+    if (!tt_peek_copy(&cb, &dd->cb, sizeof cb)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+    if (cb < offsetof(DISPLAY_DEVICEW, DeviceID)) return FALSE;
+    WCHAR first = 0;
+    if (dev && !tt_peek_copy(&first, dev, sizeof first)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+    bool full = cb >= sizeof(DISPLAY_DEVICEW);
+    size_t write_sz = full ? sizeof(DISPLAY_DEVICEW) : offsetof(DISPLAY_DEVICEW, DeviceID);
+    if (!tt_mem_writable(dd, write_sz)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+    DISPLAY_DEVICEW tmp = {}; tmp.cb = cb;
+    if (!enum_display_devices_w_inner(dev && first ? dev : NULL, idx, &tmp, full, flags)) return FALSE;
+    memcpy((BYTE *)dd + sizeof(DWORD), (const BYTE *)&tmp + sizeof(DWORD), write_sz - sizeof(DWORD));
+    return TRUE;
+}
 static WINAPI BOOL tt_EnumDisplayDevicesA(LPCSTR dev, DWORD idx, void *dd, DWORD f)
 {
-    struct A { DWORD cb; char DeviceName[32]; char DeviceString[128]; DWORD StateFlags; char DeviceID[128]; char DeviceKey[128]; } *a = (A *)dd;
-    if (!a || a->cb < offsetof(A, DeviceID)) return FALSE;
-    DISPLAY_DEVICEW w; memset(&w, 0, sizeof w); w.cb = sizeof w;
-    WCHAR *d = dev ? tt_acp2w(dev, -1) : NULL;
-    BOOL ok = tt_EnumDisplayDevicesW(d, idx, &w, f);
-    free(d);
-    if (!ok) return FALSE;
-    tt_utf16_to_acp(w.DeviceName, -1, a->DeviceName, 32);
-    tt_utf16_to_acp(w.DeviceString, -1, a->DeviceString, 128);
-    a->StateFlags = w.StateFlags;
-    if (a->cb >= sizeof *a) { tt_utf16_to_acp(w.DeviceID, -1, a->DeviceID, 128); tt_utf16_to_acp(w.DeviceKey, -1, a->DeviceKey, 128); }
+    struct A { DWORD cb; char DeviceName[32]; char DeviceString[128]; DWORD StateFlags; char DeviceID[128]; char DeviceKey[128]; };
+    if (!dd) return FALSE;
+    DWORD cb = 0;
+    if (!tt_peek_copy(&cb, dd, sizeof cb)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+    if (cb < offsetof(A, DeviceID)) return FALSE;
+    std::u16string dev_w;
+    if (!read_disp_dev_a(dev, dev_w)) return FALSE;
+    bool full = cb >= sizeof(A);
+    size_t write_sz = full ? sizeof(A) : offsetof(A, DeviceID);
+    if (!tt_mem_writable(dd, write_sz)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+    DISPLAY_DEVICEW w = {}; w.cb = sizeof w;
+    if (!enum_display_devices_w_inner(dev && !dev_w.empty() ? (LPCWSTR)dev_w.c_str() : NULL, idx, &w, full, f)) return FALSE;
+    A tmp = {}; tmp.cb = cb;
+    tt_utf16_to_acp(w.DeviceName, -1, tmp.DeviceName, 32);
+    tt_utf16_to_acp(w.DeviceString, -1, tmp.DeviceString, 128);
+    tmp.StateFlags = w.StateFlags;
+    if (full) { tt_utf16_to_acp(w.DeviceID, -1, tmp.DeviceID, 128); tt_utf16_to_acp(w.DeviceKey, -1, tmp.DeviceKey, 128); }
+    memcpy((BYTE *)dd + sizeof(DWORD), (const BYTE *)&tmp + sizeof(DWORD), write_sz - sizeof(DWORD));
     return TRUE;
 }
 
@@ -763,6 +913,10 @@ static LONG query_display_config(UINT f, UINT max_paths, UINT max_modes, UINT *n
     bool virt = (f & QDC_VIRTUAL_MODE_AWARE) != 0;
     UINT need_modes = virt ? 3u * n : 2u * n;
     if (max_paths < n || max_modes < need_modes) return ERROR_INSUFFICIENT_BUFFER;
+    if (!tt_probe_write_array(pi, n, sizeof(DC_PATH)) || !tt_probe_write_array(mi, need_modes, sizeof(DC_MODE))) {
+        tt_set_last_error(ERROR_NOACCESS_);
+        return ERROR_INVALID_PARAMETER;
+    }
     bool internal = false;
     const DC_LUID dc_luid = get_dc_luid();
     for (UINT i = 0; i < n; i++) {
@@ -817,7 +971,16 @@ static WINAPI LONG tt_QueryDisplayConfig(UINT f, UINT *np, DC_PATH *pi, UINT *nm
 {
     if (!np || !nm || !pi || !mi || !qdc_flags_ok(f)) return ERROR_INVALID_PARAMETER;
     if (!(f & QDC_DATABASE_CURRENT) != !topo) return ERROR_INVALID_PARAMETER;   /* the topology only with QDC_DATABASE_CURRENT */
-    const UINT max_paths = *np, max_modes = *nm;
+    if (!tt_mem_writable(np, sizeof *np) || !tt_mem_writable(nm, sizeof *nm) ||
+        (topo && !tt_mem_writable(topo, sizeof *topo))) {
+        tt_set_last_error(ERROR_NOACCESS_);
+        return ERROR_INVALID_PARAMETER;
+    }
+    UINT max_paths = 0, max_modes = 0;
+    if (!tt_peek_copy(&max_paths, np, sizeof max_paths) || !tt_peek_copy(&max_modes, nm, sizeof max_modes)) {
+        tt_set_last_error(ERROR_NOACCESS_);
+        return ERROR_INVALID_PARAMETER;
+    }
     if (!max_paths || !max_modes) return ERROR_INVALID_PARAMETER;
     return tt_one_monitor_list([&] { return query_display_config(f, max_paths, max_modes, np, pi, nm, mi, topo); });
 }
@@ -1430,7 +1593,8 @@ static void apply_dpi_change_call(void *arg)
 void tt_user_on_dpi_changed(tt_window *w, uint32_t new_dpi)
 {
     if (!w || !w->thread || !new_dpi) return;
-    dpi_change_call *c = new dpi_change_call{ w->hwnd, new_dpi };
+    dpi_change_call *c = new (std::nothrow) dpi_change_call{ w->hwnd, new_dpi };
+    if (!c) return;
     if (!tt_post_thread_call(w->thread, apply_dpi_change_call, c)) delete c;
 }
 static bool window_dpi_pair(const tt_window *w, int *mi_out, UINT *wdpi_out, UINT *cdpi_out)
@@ -1855,14 +2019,8 @@ static WINAPI UINT tt_GetDpiForSystem(void)
     return (c & 0xf) == 1 ? ctx_dpi(c) : (c & 0xf) ? system_dpi() : 96;
 }
 /* MDT_EFFECTIVE_DPI / MDT_ANGULAR_DPI / MDT_RAW_DPI, as the calling thread's context sees them */
-static WINAPI BOOL tt_GetDpiForMonitorInternal(HMONITOR h, UINT type, UINT *x, UINT *y)
+static BOOL get_dpi_for_monitor_inner(HMONITOR h, UINT type, UINT *x, UINT *y)
 {
-    NTSTATUS pst = 0;
-    if (type > 2) { tt_set_last_error(160 /* ERROR_BAD_ARGUMENTS */); return FALSE; }
-    if (!x || !y || !tt_probe_write_range(x, sizeof *x, &pst) || !tt_probe_write_range(y, sizeof *y, &pst)) {
-        tt_set_last_error(487 /* ERROR_INVALID_ADDRESS */);
-        return FALSE;
-    }
     int i = monitor_index(h);
     if (i < 0 || i >= tt_wl_monitor_count()) { tt_set_last_error(1461 /* ERROR_INVALID_MONITOR_HANDLE */); return FALSE; }
     uint32_t c = current_dpi_ctx();
@@ -1888,6 +2046,16 @@ static WINAPI BOOL tt_GetDpiForMonitorInternal(HMONITOR h, UINT type, UINT *x, U
     }
     *x = *y = cdpi;
     return TRUE;
+}
+static WINAPI BOOL tt_GetDpiForMonitorInternal(HMONITOR h, UINT type, UINT *x, UINT *y)
+{
+    NTSTATUS pst = 0;
+    if (type > 2) { tt_set_last_error(160 /* ERROR_BAD_ARGUMENTS */); return FALSE; }
+    if (!x || !y || !tt_probe_write_range(x, sizeof *x, &pst) || !tt_probe_write_range(y, sizeof *y, &pst)) {
+        tt_set_last_error(487 /* ERROR_INVALID_ADDRESS */);
+        return FALSE;
+    }
+    return get_dpi_for_monitor_inner(h, type, x, y);
 }
 static WINAPI LONG tt_GetDpiForMonitor(HMONITOR h, int t, UINT *x, UINT *y)
 {
@@ -2003,8 +2171,11 @@ static WINAPI LONG tt_GetScaleFactorForMonitor(HMONITOR h, int *scale)
     if (!scale) return (LONG)0x80070057u;   /* E_INVALIDARG */
     if (!tt_probe_write_range(scale, sizeof *scale, &pst)) return (LONG)0x80004003u;   /* E_POINTER */
     UINT x = 96, y = 96;
-    LONG hr = tt_GetDpiForMonitor(h, 0, &x, &y);
-    if (hr != 0) return hr;
+    if (!get_dpi_for_monitor_inner(h, 0, &x, &y)) {
+        DWORD e = tt_get_last_error();
+        if (e == 1461 /* ERROR_INVALID_MONITOR_HANDLE */) return (LONG)0x80070006u;   /* E_HANDLE */
+        return (LONG)(0x80070000u | (e & 0xffff));
+    }
     static const int steps[] = { 100, 120, 125, 140, 150, 160, 175, 180, 200, 225, 250, 300, 350, 400, 450, 500 };
     int want = MulDiv_((int)x, 100, 96), best = 100;
     for (int v : steps) if (abs(v - want) < abs(best - want)) best = v;
@@ -3095,15 +3266,22 @@ static WINAPI BOOL tt_SystemParametersInfoA(UINT a, UINT b, void *p, UINT f)
 /* only the three DPI-dependent queries; their sizes and font heights scale from 96 DPI */
 static WINAPI BOOL tt_SystemParametersInfoForDpi(UINT a, UINT b, void *p, UINT f, UINT d)
 {
+    (void)f;
     auto sc = [d](int *v) { *v = MulDiv_(*v, (int)d, 96); };
     switch (a) {
-    case 0x1F:   /* SPI_GETICONTITLELOGFONT */
-        if (!p || !tt_SystemParametersInfoW(a, b, p, f)) return FALSE;
-        sc((int *)p);
+    case 0x1F: {   /* SPI_GETICONTITLELOGFONT */
+        if (!p) return FALSE;
+        if (!tt_mem_writable(p, sizeof(LOGFONTW))) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+        LOGFONTW lf; icon_font(&lf);
+        sc(&lf.lfHeight);
+        memcpy(p, &lf, sizeof lf);
         return TRUE;
+    }
     case 0x29: {   /* SPI_GETNONCLIENTMETRICS */
-        if (!p || !tt_SystemParametersInfoW(a, b, p, f)) return FALSE;
-        BYTE *o = (BYTE *)p; UINT sz = *(UINT *)o;
+        UINT sz = 0;
+        if (!p || !spi_check_size(a, b, p, false, &sz)) return FALSE;
+        alignas(8) BYTE o[504];
+        fill_ncm_w(o);
         sc((int *)(o + 4));                                    /* iBorderWidth */
         *(int *)(o + 16) = caption_width_for_dpi(*(int *)(o + 16), d);
         sc((int *)(o + 408));                                  /* lfMessageFont.lfHeight */
@@ -3117,12 +3295,17 @@ static WINAPI BOOL tt_SystemParametersInfoForDpi(UINT a, UINT b, void *p, UINT f
             sc((int *)(o + 224)); sc((int *)(o + 316));
             if (sz >= 504) sc((int *)(o + 500));               /* iPaddedBorderWidth */
         }
+        memcpy((BYTE *)p + 4, o + 4, sz - 4);
         return TRUE;
     }
     case 0x2D: {   /* SPI_GETICONMETRICS */
-        if (!p || !tt_mem_readable(p, sizeof(UINT)) || *(UINT *)p != 108) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        if (!tt_SystemParametersInfoW(a, b, p, f)) return FALSE;
-        int *im = (int *)p; sc(im + 1); sc(im + 2); sc(im + 4);   /* spacing, lfFont.lfHeight (iTitleWrap is a flag) */
+        UINT sz = 0;
+        if (!p || !tt_peek_copy(&sz, p, sizeof sz) || sz != 108) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (!tt_mem_writable(p, 108)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+        alignas(8) BYTE im_buf[108] = {};
+        fill_iconmetrics_w(im_buf);
+        int *im = (int *)im_buf; sc(im + 1); sc(im + 2); sc(im + 4);   /* spacing, lfFont.lfHeight (iTitleWrap is a flag) */
+        memcpy((BYTE *)p + 4, im_buf + 4, 104);
         return TRUE;
     }
     }

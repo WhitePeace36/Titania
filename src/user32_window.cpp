@@ -1,6 +1,8 @@
 /* user32_window.cpp: WinEvent hooks, CreateWindow, update regions, DestroyWindow, ShowWindow, the window tree, FindWindow and EnumWindows (split from user32.cpp) */
 #include "user32_internal.h"
 #include "user_focus.h"
+#include "util/code_ptr.h"
+#include "util/guest_copy.h"
 #include "util/rwlock.h"
 #include "util/win_id.h"
 #include <unordered_map>
@@ -538,13 +540,6 @@ static HMENU load_class_menu(tt_class *c, HINSTANCE inst)
     HMENU m = tt_menu_load(inst, name);
     return m || c->inst == inst ? m : tt_menu_load(c->inst, name);   /* a DLL's class, a window made with the exe's instance */
 }
-static WCHAR *wcs_dup(const WCHAR *s)
-{
-    size_t n = tt_wcslen(s);
-    WCHAR *d = (WCHAR *)malloc((n + 1) * sizeof *d);
-    if (d) { memcpy(d, s, n * sizeof *d); d[n] = 0; }
-    return d;
-}
 static void insert_below_locked(tt_window *w, tt_window *a);
 static tt_window *lowest_topmost_locked(tt_window *skip);
 static HWND owner_root_locked(tt_window *c);
@@ -641,12 +636,34 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
         tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL;
     }
     if (!cls_name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    WCHAR cls_snap_w[256] = {};
+    bool has_cls_snap = false;
+    if ((uintptr_t)cls_name >= 0x10000) {
+        if (unicode) {
+            size_t clen = 0;
+            if (!tt_safe_cwcsnlen((const WCHAR *)cls_name, 4096, &clen)) { tt_set_last_error(ERROR_NOACCESS_); return NULL; }
+            if (clen >= 256) { tt_set_last_error(1407 /* ERROR_CANNOT_FIND_WND_CLASS */); return NULL; }
+            if (clen) memcpy(cls_snap_w, cls_name, clen * sizeof(WCHAR));
+            cls_snap_w[clen] = 0;
+        } else {
+            size_t clen = 0;
+            if (!tt_safe_cstrnlen((const char *)cls_name, 4096, &clen)) { tt_set_last_error(ERROR_NOACCESS_); return NULL; }
+            if (clen >= 512) { tt_set_last_error(1407 /* ERROR_CANNOT_FIND_WND_CLASS */); return NULL; }
+            std::string ca((const char *)cls_name, clen);
+            int wn = tt_acp_to_utf16(ca.c_str(), (int)ca.size(), cls_snap_w, 255);
+            if (wn < 0 || wn >= 256) { tt_set_last_error(1407 /* ERROR_CANNOT_FIND_WND_CLASS */); return NULL; }
+            cls_snap_w[wn] = 0;
+        }
+        has_cls_snap = true;
+    }
+    const void *cls_lookup = has_cls_snap ? (const void *)cls_snap_w : cls_name;
+    bool cls_lookup_uni = has_cls_snap ? true : unicode;
     /* cls_now: what the window takes from this registration of the class. Another thread may unregister it meanwhile,
      * and its struct then serves another class (bug: extra bytes of one, size and procedure of the other) */
     tt_class cls_now;
-    tt_class *cls = find_or_system_class(class_key(cls_name, unicode, inst), true, &cls_now);
+    tt_class *cls = find_or_system_class(class_key(cls_lookup, cls_lookup_uni, inst), true, &cls_now);
     if (!cls) {
-        if (tt_debug) { class_key k(cls_name, unicode); TT_TRACE("CreateWindow: no class %s\n", tt::U8(k.name).c_str()); }
+        if (tt_debug) { class_key k(cls_lookup, cls_lookup_uni); TT_TRACE("CreateWindow: no class %s\n", tt::U8(k.name).c_str()); }
         tt_set_last_error(1407 /* ERROR_CANNOT_FIND_WND_CLASS */); return NULL;
     }
     /* Windows loads uxtheme.dll on first window creation when visual styles are active (user32:class:2367) */
@@ -704,16 +721,32 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
         bool static_res_ord = !unicode && !wcscmp_ci(cls_now.name, (const WCHAR *)u"static") &&
                               ((style & 0x1Fu) == 0x03u /* SS_ICON */ || (style & 0x1Fu) == 0x0Eu /* SS_BITMAP */);
         if (unicode) {
-            if (!win_uni) {
-                char *a = tt_w2acp((const WCHAR *)title, -1);
-                text = a ? tt_acp2w(a, -1) : wcs_dup((const WCHAR *)title);
-                free(a);
-            } else text = wcs_dup((const WCHAR *)title);
-        } else if (static_res_ord) {
-            if (WCHAR *ord = (WCHAR *)xl_ansi_ordinal(title, true)) text = ord;
-            else text = tt_acp2w((const char *)title, -1);
+            size_t tlen = 0;
+            if (!tt_safe_cwcsnlen((const WCHAR *)title, 0x100000, &tlen)) { tt_set_last_error(ERROR_NOACCESS_); return NULL; }
+            WCHAR *tw = (WCHAR *)malloc((tlen + 1) * sizeof(WCHAR));
+            if (tw) {
+                if (tlen) memcpy(tw, title, tlen * sizeof(WCHAR));
+                tw[tlen] = 0;
+                if (!win_uni) {
+                    char *a = tt_w2acp(tw, -1);
+                    if (a) {
+                        text = tt_acp2w(a, -1);
+                        free(a);
+                        free(tw);
+                    } else text = tw;
+                } else text = tw;
+            }
+        } else {
+            WCHAR *ord = static_res_ord ? (WCHAR *)xl_ansi_ordinal(title, true) : nullptr;
+            if (ord) {
+                text = ord;
+            } else {
+                size_t alen = 0;
+                if (!tt_safe_cstrnlen((const char *)title, 0x100000, &alen)) { tt_set_last_error(ERROR_NOACCESS_); return NULL; }
+                std::string at((const char *)title, alen);
+                text = tt_acp2w(at.c_str(), -1);   /* the ANSI code page */
+            }
         }
-        else text = tt_acp2w((const char *)title, -1);   /* the ANSI code page */
     }
     uint8_t *extra = (uint8_t *)calloc(1, (size_t)cls_now.wnd_extra + 8);
     tt_window *w = (tt_window *)calloc(1, sizeof *w);
@@ -825,15 +858,64 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
     }
 
     if (!tt_is_child_style(style) && menu) tt_menu_window_attach(w->hwnd, menu);
+    struct create_teardown {
+        static void cancel(tt_window *cw, int cidx, HMENU cmenu)
+        {
+            cw->in_create = false;
+            if (!__atomic_exchange_n(&cw->destroyed, true, __ATOMIC_SEQ_CST))
+                __atomic_sub_fetch(&win_live_count, 1, __ATOMIC_RELEASE);
+            HWND ch = cw->hwnd;
+            tt_clear_real_class(ch);
+            tt_dialog_forget(ch);
+            tt_user32_purge_window_msgs(cw->thread, ch);
+            sent_drop_to(cw);
+            props_free(cw);
+            placement_forget(ch);
+            hotkeys_window_destroyed(ch);
+            ::tt_timers_window_destroyed(cw->thread, ch);
+            implicit_attach_detach(ch);
+            tt_window_glass_destroyed(ch);
+            { extern void tt_scroll_forget(HWND); tt_scroll_forget(ch); }
+            tt_menu_window_destroyed(ch, cmenu);
+            desktop_window_destroyed(ch);
+            win_actctx_release(cidx);
+            pthread_mutex_lock(&win_lock);
+            if (cidx >= 0 && cidx < MAX_WINDOWS && windows[cidx] == cw) {
+                __atomic_store_n(&windows[cidx], (tt_window *)NULL, __ATOMIC_RELEASE);
+                if (cidx > 0 && cidx != DESKTOP_INDEX) free_slot_hint = cidx;
+            }
+            zlist_detach_children_locked(cw);
+            zlist_unlink_locked(cw);
+            win_unlink(cw);
+            free(cw->title);
+            cw->title = NULL;
+            uint8_t *ex_ptr = cw->extra;
+            __atomic_store_n(&cw->extra, (uint8_t *)NULL, __ATOMIC_RELEASE);
+            pthread_mutex_unlock(&win_lock);
+            free(ex_ptr);
+            tt_xwin_free(ch);
+        }
+    };
+    tt::UnwindUndo on_create((void *)w->hwnd, [](void *p) {
+        HWND ch = (HWND)p;
+        tt_window *cw = tt_window_get(ch);
+        if (!cw) return;
+        cw->in_create = false;
+        if (__atomic_load_n(&cw->destroyed, __ATOMIC_ACQUIRE)) return;
+        bool linked = false;
+        pthread_mutex_lock(&win_lock);
+        linked = (cw == win_first || cw->lprev != NULL);
+        pthread_mutex_unlock(&win_lock);
+        if (linked) destroy_window(cw, DESTROY_QUIET);
+        else create_teardown::cancel(cw, hwnd_index(ch), NULL);
+    });
     w->in_create = true;
     { extern void tt_scroll_forget(HWND); tt_scroll_forget(w->hwnd); }   /* clear stale state; DefWindowProc(WM_NCCREATE) initializes WS_*SCROLL */
     const void *cs_cls = cls_name;
     if ((uintptr_t)cls_name < 0x10000) {
         cs_cls = (const void *)(uintptr_t)cls_now.atom;
     } else {
-        WCHAR passed_w[256];
-        class_name_from(cls_name, unicode, passed_w);
-        if (wcscmp_ci(passed_w, cls_now.name) != 0) cs_cls = (const void *)(uintptr_t)cls_now.atom;
+        if (wcscmp_ci(cls_snap_w, cls_now.name) != 0) cs_cls = (const void *)(uintptr_t)cls_now.atom;
     }
     CREATESTRUCTW cs = { param, inst, menu, parent, cy, cx, y, x, (LONG)style, title, cs_cls, cs_ex };
     /* an MDI child's lpCreateParams is a structure with what the program passed, not its parameter itself (Wine
@@ -844,31 +926,15 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
         struct { CREATESTRUCTW *lpcs; HWND insert_after; } cbt = { &cs, NULL };
         if (hooked(WH_CBT_) && call_hooks(WH_CBT_, HCBT_CREATEWND_, (WPARAM)w->hwnd, (LPARAM)&cbt, unicode)) {
             TT_TRACE("CreateWindow cancelled by a CBT hook\n");
-            if (!__atomic_exchange_n(&w->destroyed, true, __ATOMIC_SEQ_CST))
-                __atomic_sub_fetch(&win_live_count, 1, __ATOMIC_RELEASE);
-            sent_drop_to(w);
-            implicit_attach_detach(w->hwnd);
-            tt_window_glass_destroyed(w->hwnd);
-            { extern void tt_scroll_forget(HWND); tt_scroll_forget(w->hwnd); }   /* tt_scroll_created ran above */
-            tt_menu_window_destroyed(w->hwnd, class_menu);
-            win_actctx_release(idx);
-            pthread_mutex_lock(&win_lock);
-            if (windows[idx] == w) {
-                __atomic_store_n(&windows[idx], (tt_window *)NULL, __ATOMIC_RELEASE);
-                if (idx > 0 && idx != DESKTOP_INDEX) free_slot_hint = idx;
-            }
-            zlist_detach_children_locked(w);
-            zlist_unlink_locked(w);
-            win_unlink(w);
-            pthread_mutex_unlock(&win_lock);
-            tt_xwin_free(w->hwnd);
+            on_create.end();
+            create_teardown::cancel(w, idx, class_menu);
             return NULL;
         }
         pthread_mutex_lock(&win_lock);
         bool dead = __atomic_load_n(&w->destroyed, __ATOMIC_ACQUIRE);
         if (!dead) { win_link(w); zlist_insert_by_zorder_locked(w); }
         pthread_mutex_unlock(&win_lock);
-        if (dead) { implicit_attach_detach(w->hwnd); return NULL; }
+        if (dead) { w->in_create = false; on_create.end(); implicit_attach_detach(w->hwnd); return NULL; }
         if (w->style == (style & ~WS_VISIBLE)) w->style = norm_style & ~WS_VISIBLE;
         else w->style &= ~WS_VISIBLE;
         if (w->exstyle == (cs_ex & ~0x80000u)) w->exstyle = norm_ex;
@@ -922,14 +988,17 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
     auto create_msg = [&](UINT m) { tt::KernelCallback kernel; return call_wndproc_from(w, m, 0, (LPARAM)&cs, unicode, MAP_CALL); };
     if (!create_msg(WM_NCCREATE)) {
         TT_TRACE("WM_NCCREATE returned FALSE\n");
+        w->in_create = false;
+        on_create.end();
         destroy_window(w, DESTROY_NCCREATE_FAILED);
         return NULL;
     }
     tt_imm_window_created(w);
     update_client(w, true);
     if (!tt_is_child(w) && !w->message_only) tt_set_last_error(0);   /* as Windows (oracle): a top-level window past WM_NCCREATE clears the error, also when WM_CREATE fails */
-    if (create_msg(WM_CREATE) == -1) { destroy_window(w, DESTROY_CREATE_FAILED); return NULL; }
+    if (create_msg(WM_CREATE) == -1) { w->in_create = false; on_create.end(); destroy_window(w, DESTROY_CREATE_FAILED); return NULL; }
     w->in_create = false;
+    on_create.end();
     if (w->destroyed) return NULL;
     bool is_menu = !wcscmp_ci(cls->name, (const WCHAR *)u"#32768");
     bool is_tip  = !wcscmp_ci(cls->name, (const WCHAR *)u"tooltips_class32");
@@ -1190,7 +1259,11 @@ void tt_user32::upd_changed(tt_window *w)
 static void upd_add(tt_window *w, const pixman_region32_t *r, bool erase)
 {
     if (w->destroying || w->destroyed) return;
-    if (!w->update) { w->update = new pixman_region32_t; pixman_region32_init(w->update); }
+    if (!w->update) {
+        w->update = new (std::nothrow) pixman_region32_t;
+        if (!w->update) return;
+        pixman_region32_init(w->update);
+    }
     RECT vis = visible_client_bounds(w);
     pixman_region32_t c;
     if (vis.right > vis.left && vis.bottom > vis.top)
@@ -2036,7 +2109,10 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
         if (__atomic_compare_exchange_n(&active_hwnd, &expected, (HWND)NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
             clip_cursor_reset();
             pthread_mutex_lock(&input_state_lock);
-            lock_from_warp = false;
+            if (lock_from_warp) {
+                lock_from_warp = false;
+                pointer_mode_cache_invalidate_locked();
+            }
             pthread_mutex_unlock(&input_state_lock);
             tt_wnf_foreground(false);
             tt_dinput_foreground_lost();
@@ -2189,7 +2265,7 @@ static void apply_create_minmax(tt_window *w, int cmd)
     if (hooked(WH_CBT_) && (call_hooks(WH_CBT_, HCBT_MINMAX_, (WPARAM)h, cmd) || !tt_window_get(h) || w->destroyed))
         return;
     bool to_min = (cmd == SW_MINIMIZE);
-    if (!w->maximized && !w->minimized && !w->fullscreen) {
+    if (!w->maximized && !w->minimized) {
         w->normal_rect = w->rect;
         w->has_normal_rect = true;
     }
@@ -2450,7 +2526,7 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
         new_max = (cmd == 4 /* SW_SHOWNOACTIVATE */ || cmd == SW_NORMALNA) ? false : (was_max || placement_restore_to_max(h));
     }
     if ((new_min && !was_min) || (new_max && !was_max && !was_min)) {
-        if (!was_max && !was_min && !w->fullscreen) {
+        if (!was_max && !was_min) {
             w->normal_rect = w->rect;
             w->has_normal_rect = true;
         }
@@ -3622,18 +3698,43 @@ static HWND find_window_ex(HWND parent, HWND after, const void *cls, const void 
         if (unicode) {
             size_t tlen = 0;
             if (!tt_safe_cwcsnlen((const WCHAR *)title, 0x100000, &tlen)) { tt_set_last_error(ERROR_NOACCESS_); return NULL; }
-            want_title.assign((const WCHAR *)title, (const WCHAR *)title + tlen + 1);
+            want_title.resize(tlen + 1);
+            if (tlen) memcpy(want_title.data(), title, tlen * sizeof(WCHAR));
+            want_title[tlen] = 0;
         } else {
             size_t alen = 0;
             if (!tt_safe_cstrnlen((const char *)title, 0x100000, &alen)) { tt_set_last_error(ERROR_NOACCESS_); return NULL; }
-            WCHAR *t = tt_acp2w((const char *)title, -1);
+            std::string atitle((const char *)title, alen);
+            WCHAR *t = tt_acp2w(atitle.c_str(), -1);
             if (!t) return NULL;
             want_title.assign(t, t + tt_wcslen(t) + 1);
             free(t);
         }
         has_title = true;
     }
-    class_key k(cls, unicode);
+    WCHAR cls_snap_w[128] = {};
+    const void *safe_cls = cls;
+    bool safe_cls_uni = unicode;
+    if (cls && (uintptr_t)cls >= 0x10000) {
+        if (unicode) {
+            size_t clen = 0;
+            if (!tt_safe_cwcsnlen((const WCHAR *)cls, 4096, &clen)) { tt_set_last_error(ERROR_NOACCESS_); return NULL; }
+            if (clen >= 128) return NULL;
+            if (clen) memcpy(cls_snap_w, cls, clen * sizeof(WCHAR));
+            cls_snap_w[clen] = 0;
+        } else {
+            size_t clen = 0;
+            if (!tt_safe_cstrnlen((const char *)cls, 4096, &clen)) { tt_set_last_error(ERROR_NOACCESS_); return NULL; }
+            if (clen >= 256) return NULL;
+            std::string ca((const char *)cls, clen);
+            int wn = tt_acp_to_utf16(ca.c_str(), (int)ca.size(), cls_snap_w, 127);
+            if (wn < 0 || wn >= 128) return NULL;
+            cls_snap_w[wn] = 0;
+        }
+        safe_cls = cls_snap_w;
+        safe_cls_uni = true;
+    }
+    class_key k(safe_cls, safe_cls_uni);
     bool started = !after;
     /* NULL parent: search top-level windows first, then message-only windows, but not after a top-level one (Win11 26100, wave_1076) */
     for (int pass = 0; pass < (!parent && !(after && started) ? 2 : 1); pass++) {
@@ -3669,7 +3770,7 @@ static HWND find_window_ex(HWND parent, HWND after, const void *cls, const void 
         else foreign_children(parent, others);
         for (const xm_win &w : others) {
             if (!started) { started = w.hwnd == after; continue; }
-            if (foreign_match(w, cls, title, unicode)) return w.hwnd;
+            if (foreign_match(w, safe_cls, has_title ? want_title.data() : NULL, true)) return w.hwnd;
         }
         if (!msg && top && !after && (!cls || (!k.atom && wcscmp_ci(k.name, (const WCHAR *)u"Shell_TrayWnd") == 0)) &&
             (!has_title || !want_title[0])) {
@@ -3691,6 +3792,7 @@ static WINAPI BOOL tt_EnumWindows(wndenum_fn fn, LPARAM lp)
 {
     if (__builtin_expect(tt_debug >= 1, 0))
         tt_diag_record_enumwin_caller(__builtin_return_address(0));
+    if (!tt_code_callable((const void *)fn)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     std::vector<HWND> list;
     pthread_mutex_lock(&win_lock); sorted_children(NULL, list); pthread_mutex_unlock(&win_lock);
     size_t local = list.size();
@@ -3700,6 +3802,7 @@ static WINAPI BOOL tt_EnumWindows(wndenum_fn fn, LPARAM lp)
 }
 static WINAPI BOOL tt_EnumThreadWindows(DWORD tid, wndenum_fn fn, LPARAM lp)
 {
+    if (!tt_code_callable((const void *)fn)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     std::vector<HWND> all, list;
     tid = tt_linux_id(tid);
     pthread_mutex_lock(&win_lock);
@@ -3727,6 +3830,8 @@ static WINAPI BOOL tt_EnumThreadWindows(DWORD tid, wndenum_fn fn, LPARAM lp)
 static WINAPI BOOL tt_EnumChildWindows(HWND p, wndenum_fn fn, LPARAM lp)
 {
     if (!p || p == tt_GetDesktopWindow()) return tt_EnumWindows(fn, lp);
+    if (!tt_window_get(p) && !tt_xwin_owner(p, NULL)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    if (!tt_code_callable((const void *)fn)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     std::vector<HWND> list;
     if (tt_window_get(p)) {
         pthread_mutex_lock(&win_lock); descendants(p, list); pthread_mutex_unlock(&win_lock);

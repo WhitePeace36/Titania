@@ -5,6 +5,8 @@
 #include "user.h"
 #include "xwindow.h"
 #include "kbdlayout.h"
+#include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include <wctype.h>
 #include <string>
 #include <unordered_map>
@@ -59,9 +61,18 @@ static WINAPI int tt_LoadStringW(HINSTANCE inst, UINT id, LPWSTR buf, int n)
     int len = 0;
     const WCHAR *s = find_string(inst, id, &len);
     if (!buf || n < 0) return 0;
-    if (n == 0) { if (s) *(const WCHAR **)buf = s; return s ? len : 0; }   /* a read-only pointer into the resource */
-    if (!s || !len) { buf[0] = 0; if (s) tt_set_last_error(1814 /* ERROR_RESOURCE_NAME_NOT_FOUND */); return 0; }
+    if (n == 0) {
+        if (s && !tt_poke_copy(buf, &s, sizeof s)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+        return s ? len : 0;   /* a read-only pointer into the resource */
+    }
+    if (!s || !len) {
+        if (!tt_mem_writable(buf, sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+        buf[0] = 0;
+        if (s) tt_set_last_error(1814 /* ERROR_RESOURCE_NAME_NOT_FOUND */);
+        return 0;
+    }
     if (len > n - 1) len = n - 1;
+    if (!tt_mem_writable(buf, ((size_t)len + 1) * sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     memcpy(buf, s, (size_t)len * 2);
     buf[len] = 0;
     return len;
@@ -72,12 +83,20 @@ static WINAPI int tt_LoadStringA(HINSTANCE inst, UINT id, LPSTR buf, int n)
     const WCHAR *s = find_string(inst, id, &len);
     if (!buf || n < 0) return 0;
     if (n == 0) return -1;
-    if (!s || !len) { buf[0] = 0; return 0; }
+    if (!s || !len) {
+        if (!tt_mem_writable(buf, 1)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+        buf[0] = 0;
+        return 0;
+    }
     std::u16string w((const char16_t *)s, (size_t)len);
-    int r = tt_utf16_to_acp((const WCHAR *)w.c_str(), -1, buf, n);
-    if (r <= 0) buf[n - 1] = 0;
-    size_t out_len = 0;
-    tt_safe_strnlen(buf, 1, (size_t)n, &out_len);
+    size_t cap = std::min<size_t>((size_t)n, (size_t)len * 4 + 1);
+    std::vector<char> tmp(cap, 0);
+    int r = tt_utf16_to_acp((const WCHAR *)w.c_str(), -1, tmp.data(), (int)cap);
+    if (r <= 0) tmp[cap - 1] = 0;
+    size_t out_len = strnlen(tmp.data(), cap - 1);
+    if (!tt_mem_writable(buf, out_len + 1)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+    if (out_len) memcpy(buf, tmp.data(), out_len);
+    buf[out_len] = 0;
     return (int)out_len;
 }
 
@@ -105,20 +124,21 @@ accel_table *get_accel_locked(HANDLE h)
 }
 HANDLE new_accel(std::vector<ACCEL_> e)
 {
+    accel_table *a = new (std::nothrow) accel_table();
+    if (!a) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    a->e = std::move(e);
     tt::ScopedLock l(accel_lock);
     size_t idx = 0;
     if (!accel_free.empty()) {
         idx = accel_free.back();
         accel_free.pop_back();
     } else {
-        if (accel_slots.size() >= MAX_ACCEL_HANDLES) return nullptr;
+        if (accel_slots.size() >= MAX_ACCEL_HANDLES) { delete a; return nullptr; }
         idx = accel_slots.size();
         accel_slots.push_back({});
     }
     uint8_t gen = (uint8_t)((accel_slots[idx].gen + 1u) & 0x7Fu);
     if (!gen) gen = 1;
-    accel_table *a = new accel_table();
-    a->e = std::move(e);
     HANDLE h = (HANDLE)(uintptr_t)(ACCEL_HANDLE_TAG | ((uint32_t)gen << 24) | ((uint32_t)idx << 2));
     accel_slots[idx].a = a;
     accel_slots[idx].gen = gen;
@@ -142,7 +162,9 @@ static WINAPI HANDLE tt_LoadAcceleratorsW(HINSTANCE inst, LPCWSTR name)
 static WINAPI HANDLE tt_LoadAcceleratorsA(HINSTANCE inst, LPCSTR name)
 {
     if (IS_INTRESOURCE(name)) return tt_LoadAcceleratorsW(inst, (LPCWSTR)name);
-    tt::A16 w(name); return tt_LoadAcceleratorsW(inst, w.c_str());
+    std::string a;
+    if (!tt_read_guest_astr(name, a, 32768)) { tt_set_last_error(ERROR_NOACCESS); return nullptr; }
+    tt::A16 w(a.c_str()); return tt_LoadAcceleratorsW(inst, w.c_str());
 }
 static WINAPI HANDLE tt_CreateAcceleratorTableW(const ACCEL_ *a, int n)
 {
@@ -178,17 +200,22 @@ static WINAPI int tt_CopyAcceleratorTableW(HANDLE h, ACCEL_ *out, int n)
         if (!out) return (int)a->e.size();
         e.assign(a->e.begin(), a->e.begin() + (n < (int)a->e.size() ? (n > 0 ? n : 0) : (int)a->e.size()));
     }
-    for (size_t i = 0; i < e.size(); i++) out[i] = e[i];   /* (outside the lock: out is the caller's memory) */
+    if (!e.empty()) {
+        if (!tt_probe_write_array(out, e.size(), sizeof(ACCEL_))) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+        memcpy(out, e.data(), e.size() * sizeof(ACCEL_));   /* (outside the lock: out is the caller's memory) */
+    }
     return (int)e.size();
 }
 static WINAPI int tt_TranslateAcceleratorW(HWND h, HANDLE ha, MSG *m)
 {
     if (!m || !h) return 0;
-    UINT msg = m->message;
+    MSG mv = {};
+    if (!tt_peek_copy(&mv, m, sizeof mv)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+    UINT msg = mv.message;
     bool key = msg == WM_KEYDOWN_ || msg == WM_SYSKEYDOWN_;
     bool chr = msg == WM_CHAR_ || msg == WM_SYSCHAR_;
     if (!key && !chr) return 0;
-    WORD wp = (WORD)m->wParam;
+    WORD wp = (WORD)mv.wParam;
     typedef SHORT (WINAPI *gks_t)(int);
     static gks_t gks = u32<gks_t>("GetKeyState");
     BYTE mods = (BYTE)(((gks(0x10) & 0x8000) ? 0x04 : 0) | ((gks(0x11) & 0x8000) ? 0x08 : 0) | ((gks(0x12) & 0x8000) ? 0x10 : 0));   /* FSHIFT FCONTROL FALT */
@@ -214,10 +241,14 @@ static WINAPI int tt_TranslateAcceleratorW(HWND h, HANDLE ha, MSG *m)
 /* ------------------------------------------------------------------ smaller pieces */
 
 /* the active layout's KLID ("00000407" for German), from the xkb keymap */
-static WINAPI BOOL tt_GetKeyboardLayoutNameW(LPWSTR buf) { if (!buf) { tt_set_last_error(ERROR_NOACCESS); return FALSE; } return tt_kbd_name(tt_user_thread_hkl(), buf); }
+static WINAPI BOOL tt_GetKeyboardLayoutNameW(LPWSTR buf)
+{
+    if (!buf || !tt_mem_writable(buf, 9 * sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    return tt_kbd_name(tt_user_thread_hkl(), buf);
+}
 static WINAPI BOOL tt_GetKeyboardLayoutNameA(LPSTR buf)
 {
-    if (!buf) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (!buf || !tt_mem_writable(buf, 9)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     WCHAR w[9]; tt_kbd_name(tt_user_thread_hkl(), w);
     for (int i = 0; i < 9; i++) buf[i] = (char)w[i];
     return TRUE;
@@ -612,6 +643,11 @@ static WINAPI BOOL tt_GetLayeredWindowAttributes(HWND h, DWORD *key, BYTE *alpha
     if (!w) { tt_set_last_error(tt_xwin_owner(h, NULL) ? ERROR_INVALID_PARAMETER : ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     /* not layered, not set up, or set up by UpdateLayeredWindow: nothing to tell */
     if (!(w->exstyle & WS_EX_LAYERED_) || __atomic_load_n(&w->lw_state, __ATOMIC_ACQUIRE) != 1) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if ((key && !tt_mem_writable(key, sizeof *key)) ||
+        (alpha && !tt_mem_writable(alpha, sizeof *alpha)) ||
+        (flags && !tt_mem_writable(flags, sizeof *flags))) {
+        tt_set_last_error(ERROR_NOACCESS); return FALSE;
+    }
     if (key) *key = w->lw_key;
     if (alpha) *alpha = w->lw_alpha;
     if (flags) *flags = w->lw_flags & (LWA_ALPHA_ | LWA_COLORKEY_);
@@ -629,19 +665,30 @@ static BOOL update_layered(HWND h, POINT *pt, SIZE *sz, HDC src, POINT *spt, DWO
     if (!(w->exstyle & WS_EX_LAYERED_) || __atomic_load_n(&w->lw_state, __ATOMIC_ACQUIRE) == 1 || (flags & ~(DWORD)(ULW_COLORKEY_ | ULW_ALPHA_ | ULW_OPAQUE_ | ULW_EX_NORESIZE_)) ||
         ((flags & ULW_EX_NORESIZE_) && !indirect)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if ((flags & ULW_ALPHA_) && !bf) { tt_set_last_error(31 /* ERROR_GEN_FAILURE */); return FALSE; }
+    POINT pt_v = {}, spt_v = {};
+    SIZE sz_v = {};
+    BYTE bf_v[4] = {};
+    RECT dirty_v = {};
+    if ((pt && !tt_peek_copy(&pt_v, pt, sizeof pt_v)) ||
+        (sz && !tt_peek_copy(&sz_v, sz, sizeof sz_v)) ||
+        ((flags & ULW_ALPHA_) && !tt_peek_copy(bf_v, bf, sizeof bf_v)) ||
+        (src && spt && !tt_peek_copy(&spt_v, spt, sizeof spt_v)) ||
+        (src && dirty && !tt_peek_copy(&dirty_v, dirty, sizeof dirty_v))) {
+        tt_set_last_error(ERROR_NOACCESS); return FALSE;
+    }
     RECT wr = tt_rect_load(&w->rect);
     int cur_w = (int)(wr.right - wr.left), cur_h = (int)(wr.bottom - wr.top);
-    if (sz && (sz->cx <= 0 || sz->cy <= 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if ((flags & ULW_EX_NORESIZE_) && sz && (sz->cx != cur_w || sz->cy != cur_h)) { tt_set_last_error(1462 /* ERROR_INCORRECT_SIZE */); return FALSE; }
+    if (sz && (sz_v.cx <= 0 || sz_v.cy <= 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if ((flags & ULW_EX_NORESIZE_) && sz && (sz_v.cx != cur_w || sz_v.cy != cur_h)) { tt_set_last_error(1462 /* ERROR_INCORRECT_SIZE */); return FALSE; }
     typedef int (WINAPI *rdc_t)(HWND, HDC);
     typedef BOOL (WINAPI *blt_t)(HDC, int, int, int, int, HDC, int, int, DWORD);
     bool resize = sz && !(flags & ULW_EX_NORESIZE_);
     if (pt || resize) {
         /* UpdateLayeredWindow moves/resizes silently without WM_WINDOWPOSCHANGING/CHANGED or invalidation (Win11). */
-        int nx = pt ? pt->x : (int)wr.left;
-        int ny = pt ? pt->y : (int)wr.top;
-        int ncx = resize ? sz->cx : cur_w;
-        int ncy = resize ? sz->cy : cur_h;
+        int nx = pt ? pt_v.x : (int)wr.left;
+        int ny = pt ? pt_v.y : (int)wr.top;
+        int ncx = resize ? sz_v.cx : cur_w;
+        int ncy = resize ? sz_v.cy : cur_h;
         int dw = ncx - cur_w, dh = ncy - cur_h;
         tt_rect_store(&w->rect, RECT{ nx, ny, nx + ncx, ny + ncy });
         if (dw || dh) {
@@ -671,8 +718,8 @@ static BOOL update_layered(HWND h, POINT *pt, SIZE *sz, HDC src, POINT *spt, DWO
         __atomic_and_fetch(&w->ulw_flags, (uint8_t)(W_F_LATE | W_F_SHEET | W_F_BLUR | (drawn ? ULW_F_DRAWN : 0)), __ATOMIC_ACQ_REL);
         __atomic_or_fetch(&w->ulw_flags, (uint8_t)mode, __ATOMIC_RELEASE);
         w->ulw_key = key;
-        w->ulw_alpha = (flags & ULW_ALPHA_) && bf ? bf[2] : 255;               /* BLENDFUNCTION.SourceConstantAlpha */
-        w->ulw_pixel_alpha = (flags & ULW_ALPHA_) && bf && (bf[3] & 1);       /* AlphaFormat AC_SRC_ALPHA */
+        w->ulw_alpha = (flags & ULW_ALPHA_) ? bf_v[2] : 255;                   /* BLENDFUNCTION.SourceConstantAlpha */
+        w->ulw_pixel_alpha = (flags & ULW_ALPHA_) && (bf_v[3] & 1);            /* AlphaFormat AC_SRC_ALPHA */
     }
     __atomic_store_n(&w->lw_state, 2, __ATOMIC_RELEASE);
     if (!drawn) tt_xembed_relayout();
@@ -688,9 +735,9 @@ static BOOL update_layered(HWND h, POINT *pt, SIZE *sz, HDC src, POINT *spt, DWO
         if (has_drawn && compose_chg) layered_commit_compose(w, px_same);
         return TRUE;
     }
-    int cx = sz ? sz->cx : cur_w, cy = sz ? sz->cy : cur_h;
+    int cx = sz ? sz_v.cx : cur_w, cy = sz ? sz_v.cy : cur_h;
     RECT d = { 0, 0, cx, cy };
-    if (dirty) { d.left = std::max(0L, (long)dirty->left); d.top = std::max(0L, (long)dirty->top); d.right = std::min((long)cx, (long)dirty->right); d.bottom = std::min((long)cy, (long)dirty->bottom); }
+    if (dirty) { d.left = std::max(0L, (long)dirty_v.left); d.top = std::max(0L, (long)dirty_v.top); d.right = std::min((long)cx, (long)dirty_v.right); d.bottom = std::min((long)cy, (long)dirty_v.bottom); }
     if (d.right <= d.left || d.bottom <= d.top) {
         if (has_drawn && compose_chg) layered_commit_compose(w, px_same);
         return TRUE;
@@ -702,7 +749,7 @@ static BOOL update_layered(HWND h, POINT *pt, SIZE *sz, HDC src, POINT *spt, DWO
      * live in the parent's surface (bug: a black block over the parent) */
     if (!(__atomic_fetch_or(&w->ulw_flags, ULW_F_DRAWN, __ATOMIC_ACQ_REL) & ULW_F_DRAWN) && w->ulw_pixel_alpha && !tt_is_child(w)) ((BOOL (WINAPI *)(HDC, int, int, int, int, DWORD))tt_builtin_lookup("gdi32", "PatBlt"))(wdc, 0, 0, cx, cy, 0x42 /* BLACKNESS */);
     BOOL r = ((blt_t)tt_builtin_lookup("gdi32", "BitBlt"))(wdc, d.left, d.top, d.right - d.left, d.bottom - d.top, src,
-                                                          (spt ? spt->x : 0) + d.left, (spt ? spt->y : 0) + d.top, 0x00CC0020 /* SRCCOPY */);
+                                                          (spt ? spt_v.x : 0) + d.left, (spt ? spt_v.y : 0) + d.top, 0x00CC0020 /* SRCCOPY */);
     u32<rdc_t>("ReleaseDC")(h, wdc);   /* presents */
     return r;
 }
@@ -714,9 +761,12 @@ static WINAPI BOOL tt_UpdateLayeredWindow(HWND h, HDC dst, POINT *pt, SIZE *sz, 
 static WINAPI BOOL tt_UpdateLayeredWindowIndirect(HWND h, const void *info)
 {
     struct ulwi { DWORD cb; HDC dst; POINT *pt; SIZE *sz; HDC src; POINT *spt; DWORD key; void *blend; DWORD flags; RECT *dirty; };
-    const ulwi *u = (const ulwi *)info;
-    if (!u || u->cb != sizeof(ulwi)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    return update_layered(h, u->pt, u->sz, u->src, u->spt, u->key, (const BYTE *)u->blend, u->flags, u->dirty, true);
+    if (!info) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    ulwi u = {};
+    if (!tt_peek_copy(&u.cb, info, sizeof u.cb)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (u.cb != sizeof(ulwi)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_peek_copy(&u, info, sizeof u)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    return update_layered(h, u.pt, u.sz, u.src, u.spt, u.key, (const BYTE *)u.blend, u.flags, u.dirty, true);
 }
 /* SetWindowRgn: the window takes the region over (it is deleted), NULL removes it */
 static WINAPI int tt_SetWindowRgn(HWND h, HANDLE rgn, BOOL redraw)
@@ -769,7 +819,7 @@ static WINAPI int tt_GetWindowRgnBox(HWND h, RECT *r)
     RECT box;
     if (w->wrgn) { pixman_box32_t *e = pixman_region32_extents(w->wrgn); box = { e->x1, e->y1, e->x2, e->y2 }; k = region_kind(w->wrgn); }
     pthread_mutex_unlock(&tt_wrgn_lock);
-    if (k) *r = box;
+    if (k && !tt_poke_copy(r, &box, sizeof box)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     return k;
 }
 static WINAPI BOOL tt_GetWindowDisplayAffinity(HWND h, DWORD *a)

@@ -910,7 +910,7 @@ static BOOL set_window_pos_core(HWND h, HWND after, int x, int y, int cx, int cy
         if (!tt_window_get(h) || w->destroyed) return TRUE;
     }
     RECT fin_r = tt_rect_load(&w->rect), fin_c = tt_rect_load(&w->client);
-    if (!w->maximized && !w->minimized && !w->fullscreen &&
+    if (!w->maximized && !w->minimized &&
         (!(flags & SWP_NOSIZE) || (!w->cfg_maximized && !(flags & SWP_NOMOVE)))) {
         w->normal_rect = fin_r;
         w->has_normal_rect = true;
@@ -1021,6 +1021,8 @@ BOOL tt_user32::end_defer_window_pos_batch(dwp_entry *entries, size_t count)
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             ok = FALSE; st[i].skip = true; continue;
         }
+        if (__builtin_expect((w->dpi_ctx & 0x1ff0fu) != (current_dpi_ctx_fast() & 0x1ff0fu), 0))
+            window_dpi_swp_in(w, &e.x, &e.y, &e.cx, &e.cy, flags);
         if ((flags & 0x4000u /* SWP_ASYNCWINDOWPOS */) && w->thread && w->thread != tt_ensure_thread())
             continue;
         if (!(flags & SWP_NOZORDER)) {
