@@ -7073,6 +7073,37 @@ run "test_com_fast_1440 (tt_vm_code_executable vm_vq_cache fast path & VirtualPr
 run "test_h15_cln_f_1440 (Hunt-15 Sibling Cleanup F: SIB-H15P6-26 ws2_32_sock, SIB-H15P6-27 dnsapi, SIB-H15P6-13 p4_com_classes post-wait/post-AppCall tt_poke_copy)" "TEST_H15_CLN_F_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 prlimit --core=1 ../titania test_h15_cln_f_1440.exe
 run "test_h16a_vk_1440 (Hunt-16 P1A: H16A-1 non-LAA i386 VkQueue & vk32_arena spill, H16A-3 scan_adapters & vkSetHdrMetadataEXT <4KiB stack)" "TEST_H16A_VK_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h16a_vk_1440.exe
 run "test_h16a_vk_1440 icd (Hunt-16 P1A: H16A-1 arena spill, H16A-2 keyed-mutex timeout_ms & tt_vk_km_flush during shm->releasing)" "TEST_H16A_VK_ICD_1440 OK" ${NO_VK:+skip="TEST_H16A_VK_ICD_1440 SKIP"} env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server VK_DRIVER_FILES="$PWD/$T/env_gpu_icd.json" TITANIA_STRICT=1 prlimit --core=1 ../titania test_h16a_vk_1440.exe --icd
+run "test_h16d_inp_1440 (Hunt-16 P2B Gaming Input H16D-1..5, H16D-7..12: i386 WGI ABI, LoadKeyboardLayoutEx, LoadImage probes, GameInput callable, DirectInput SelfPin/FFB pause/probes, WGI/FF probes/rollbacks, cursor MT, HidP_GetExtendedAttributes len)" "TEST_H16D_INP_1440 OK" sh -c 'D=$(mktemp -d) || exit 1; trap "kill \$FP 2>/dev/null; command rm -rf \"\$D\"" EXIT; mkdir -p "$D/in" "$D/hid/dev" "$D/hid/sys/class/hidraw/hidraw0" "$D/hid/sys/devices/pci0000:00/0000:00:14.0/usb1/1-1/1-1:1.0/0003:1209:1441.0001" || exit 1; python3 -I -c "
+import os, select, socket, struct, sys, time
+d, is32 = sys.argv[1], bool(sys.argv[2])
+evf = \"iiHHi\" if is32 else \"llHHi\"
+def ev(t, c, v): return struct.pack(evf, 0, 0, t, c, v)
+def sync(): return ev(0, 0, 0)
+u = f\"{d}/hid/sys/devices/pci0000:00/0000:00:14.0/usb1/1-1\"
+for f, v in ((\"idVendor\", \"1209\"), (\"idProduct\", \"1441\"), (\"bNumInterfaces\", \"1\"), (\"bcdDevice\", \"0100\"), (\"manufacturer\", \"Test\"), (\"product\", \"H16Pad\"), (\"1-1:1.0/bInterfaceNumber\", \"00\"), (\"1-1:1.0/bInterfaceClass\", \"03\"), (\"1-1:1.0/bInterfaceSubClass\", \"00\"), (\"1-1:1.0/bInterfaceProtocol\", \"00\")):
+ open(f\"{u}/{f}\", \"w\").write(v + \"\\n\")
+hd = f\"{u}/1-1:1.0/0003:1209:1441.0001\"
+open(f\"{hd}/uevent\", \"w\").write(\"DRIVER=hid-generic\\nHID_ID=0003:00001209:00001441\\nHID_NAME=Test H16Pad\\nHID_PHYS=usb-1/input0\\nHID_UNIQ=\\n\")
+open(f\"{hd}/report_descriptor\", \"wb\").write(bytes.fromhex(\"05010904a1010930170000008027ffffff7f370000008047ffffff7f75209501c52ad53b8102c0\"))
+os.symlink(hd, f\"{d}/hid/sys/class/hidraw/hidraw0/device\")
+hs = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET); hs.bind(f\"{d}/hid/dev/hidraw0\"); hs.listen(4); hs.setblocking(False)
+def mkpad(node, hdr, init_evs):
+ s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.bind(f\"{d}/new-{node}\"); s.listen(8); s.setblocking(False); os.rename(f\"{d}/new-{node}\", f\"{d}/in/{node}\")
+ return [s, hdr.encode(), init_evs, []]
+p1 = mkpad(\"event1\", \"TITANIA-PAD 1\\nname Microsoft X-Box 360 pad\\nid 045e 028e\\nbus 3\\nkey 0x130 0x131 0x133 0x134 0x136 0x137 0x13a 0x13b 0x13c 0x13d 0x13e\\nabs 0 -32768 32767\\nabs 1 -32768 32767\\nabs 3 -32768 32767\\nabs 4 -32768 32767\\nabs 2 0 255\\nabs 5 0 255\\nabs 16 -1 1\\nabs 17 -1 1\\nff\\nend\\n\", ev(1, 0x130, 1) + ev(3, 2, 255) + ev(3, 5, 128) + ev(3, 0, 16384) + ev(3, 1, -16384) + ev(3, 3, 32767) + ev(3, 4, 0) + sync())
+p2 = mkpad(\"event2\", \"TITANIA-PAD 1\\nname Titania H16 Wheel\\nid 046d c24f\\nbus 3\\nkey 0x120 0x121 0x150 0x151\\nabs 0 0 1023\\nabs 2 0 255\\nabs 5 0 255\\nff\\nend\\n\", ev(3, 0, 512) + ev(3, 2, 0) + ev(3, 5, 0) + sync())
+p3 = mkpad(\"event3\", \"TITANIA-PAD 1\\nname Titania H16 Stick\\nid 046d c215\\nbus 3\\nkey 0x120 0x121 0x122\\nabs 0 -32768 32767\\nabs 1 -32768 32767\\nabs 5 0 255\\nabs 6 0 255\\nff nogain\\nend\\n\", ev(3, 0, 0) + ev(3, 1, 0) + sync())
+pads = [p1, p2, p3]; hconns = []
+open(f\"{d}/ready\", \"w\").write(\"ok\")
+end = time.time() + 25
+while time.time() < end and not os.path.exists(f\"{d}/done\"):
+ r, _, _ = select.select([hs] + [p[0] for p in pads], [], [], 0.01)
+ for s in r:
+  if s is hs: c, _ = hs.accept(); hconns.append(c)
+  else:
+   for p in pads:
+    if s is p[0]: c, _ = s.accept(); c.sendall(p[1] + p[2]); p[3].append(c)
+" "$D" "'$PAD32'" >/dev/null 2>&1 & FP=$!; i=0; until [ -f "$D/ready" ] || [ $i -ge 200 ]; do sleep 0.02; i=$((i+1)); done; env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_INPUT_DIR="$D/in" TITANIA_HID_ROOT="$D/hid" prlimit --core=1 ../titania test_h16d_inp_1440.exe "$D" && env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_INPUT_DIR="$D/in" TITANIA_TICK_START_MS=4294966946 prlimit --core=1 ../titania test_h16d_inp_1440.exe --wrap pause0 && env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_INPUT_DIR="$D/in" TITANIA_TICK_START_MS=4294966946 prlimit --core=1 ../titania test_h16d_inp_1440.exe --wrap start0; R=$?; touch "$D/done" 2>/dev/null; kill $FP 2>/dev/null; wait $FP 2>/dev/null; exit $R'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

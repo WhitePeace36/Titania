@@ -1149,10 +1149,14 @@ static WINAPI TT_NOSP NTSTATUS tt_HidP_GetExtendedAttributes(int type, USHORT in
     if (c == e) return HIDP_DATA_INDEX_NOT_FOUND;
     const ULONG head = offsetof(HIDP_EXTENDED_ATTRIBUTES, Data);
     if (!len || !hid_writable(len, sizeof *len)) return (NTSTATUS)0xC000000D;
-    ULONG cap = *len;
-    if (cap < head || !a || !hid_writable(a, cap)) return HIDP_BUFFER_TOO_SMALL;
     unsigned n = 0;
     while (n < 4 && c->unknown_tokens[n * 2]) n++;
+    const ULONG need = head + n * (ULONG)sizeof(HIDP_UNKNOWN_TOKEN);
+    ULONG cap = *len;
+    if (cap < head || !a || !hid_writable(a, cap)) {
+        *len = need;
+        return HIDP_BUFFER_TOO_SMALL;
+    }
     unsigned fit = std::min<unsigned>(n, (cap - head) / sizeof(HIDP_UNKNOWN_TOKEN));
     tt_block_fill(a, 0, head);
     a->NumGlobalUnknowns = (UCHAR)n;
@@ -1162,6 +1166,7 @@ static WINAPI TT_NOSP NTSTATUS tt_HidP_GetExtendedAttributes(int type, USHORT in
         HIDP_UNKNOWN_TOKEN t = { (UCHAR)c->unknown_tokens[i * 2], {}, c->unknown_tokens[i * 2 + 1] };
         memcpy(&tokens[i], &t, sizeof t);
     }
+    *len = need;
     return fit < n ? HIDP_BUFFER_TOO_SMALL : HIDP_SUCCESS;
 }
 

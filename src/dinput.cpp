@@ -493,7 +493,7 @@ struct Effect final : public tt::Com<Effect, IDirectInputEffect> {
     alignas(8) BYTE specific[sizeof(DICONDITION_) * 4] = {}; DWORD specific_size = 0;
     DWORD set_flags = 0;                      /* DIEP_* given so far */
     pthread_mutex_t ff_lock = PTHREAD_MUTEX_INITIALIZER;   /* serializes Download/Unload EVIOCSFF/EVIOCRMFF; before dev->lock */
-    int ff_id = -1; bool playing = false; DWORD started = 0, iterations = 0;
+    int ff_id = -1; bool playing = false, has_pause = false; DWORD started = 0, paused_at = 0, iterations = 0;
     uint32_t ff_joy = 0;                      /* the connection ff_id belongs to */
     DWORD parts = 1;                          /* what was built lasts 1/parts of the duration */
     explicit Effect(Device *d, const GUID &g, DWORD t);
@@ -850,6 +850,8 @@ ff_stops Device::stop_effects_locked()
     for (Effect *e : effects) {
         if (e->ff_id >= 0) s.ids.push_back(e->ff_id);
         e->playing = false;
+        e->has_pause = false;
+        e->paused_at = 0;
     }
     return s;
 }
@@ -888,7 +890,7 @@ bool Device::find_joy(tt_joy_info *out) const
 void Device::joy_returned_locked(uint32_t joy)
 {
     __atomic_store_n(&d.joy_id, joy, __ATOMIC_RELAXED);
-    for (Effect *e : effects) { e->ff_id = -1; e->playing = false; }
+    for (Effect *e : effects) { e->ff_id = -1; e->playing = false; e->has_pause = false; e->paused_at = 0; }
     paused = false; actuators = true;
 }
 /* the effects stop with it: only who has the device exclusively may play them */
@@ -1336,6 +1338,8 @@ public:
         if (!cb) return DIERR_INVALIDPARAM;
         tt::GuestScratch<DIDEVICEOBJECTINSTANCE_T<C>> o;
         if (!o) return DIERR_OUTOFMEMORY;
+        this->AddRef();
+        tt::UnwindUndo self_undo(this, [](void *p) { static_cast<DeviceT<C> *>(p)->Release(); });
         tt::UnwindUndo o_undo(o.heap ? (void *)o.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
         std::vector<dobj> snapshot;
         pthread_mutex_lock(&v_->lock); snapshot = v_->objs; pthread_mutex_unlock(&v_->lock);
@@ -1352,6 +1356,8 @@ public:
             if (cont == DIENUM_STOP) break;
         }
         o_undo.end();
+        self_undo.end();
+        this->Release();
         return DI_OK;
     }
     /* property header validation and object lookup; returns the object index, -1 for the device, or an error via hr */
@@ -1585,7 +1591,7 @@ public:
                 } else if (id == DIPROP_FFGAIN) {
                     if (i >= 0 || val > 10000) { hr = DIERR_INVALIDPARAM; break; }
                     dv->ff_gain = val;
-                    if (dv->d.ff) { ff_code = FF_GAIN; ff_value = (int)(val * 0xFFFFull / 10000); }
+                    if (dv->d.ff && !dv->paused && dv->actuators) { ff_code = FF_GAIN; ff_value = (int)(val * 0xFFFFull / 10000); }
                 } else if (id == DIPROP_AUTOCENTER) {
                     if (i >= 0 || val > 1) { hr = DIERR_INVALIDPARAM; break; }
                     if (!dv->d.ff) { hr = DIERR_UNSUPPORTED; break; }
@@ -2085,10 +2091,12 @@ public:
     {
         if (!inst) return DIERR_INVALIDPARAM;
         if (!ver) return DIERR_NOTINITIALIZED;
-        if (!g) return E_POINTER_;
-        if (*g == v_->d.instance || *g == v_->d.product) return DI_OK;
-        if (v_->d.kind == MOUSE && (*g == GUID_SysMouse || *g == GUID_SysMouseEm || *g == GUID_SysMouseEm2)) return DI_OK;
-        if (v_->d.kind == KBD && (*g == GUID_SysKeyboard || *g == GUID_SysKeyboardEm || *g == GUID_SysKeyboardEm2)) return DI_OK;
+        if (!g || !tt_mem_readable(g, sizeof(GUID))) return E_POINTER_;
+        GUID gid;
+        memcpy(&gid, g, sizeof(GUID));
+        if (gid == v_->d.instance || gid == v_->d.product) return DI_OK;
+        if (v_->d.kind == MOUSE && (gid == GUID_SysMouse || gid == GUID_SysMouseEm || gid == GUID_SysMouseEm2)) return DI_OK;
+        if (v_->d.kind == KBD && (gid == GUID_SysKeyboard || gid == GUID_SysKeyboardEm || gid == GUID_SysKeyboardEm2)) return DI_OK;
         return DIERR_DEVICENOTREG;
     }
     HRESULT WINAPI CreateEffect(const GUID *g, const DIEFFECT_ *e, IDirectInputEffect **out, tt::IUnknown *outer) override;
@@ -2692,6 +2700,8 @@ HRESULT Effect::Unload()
     uint32_t jid = ff_joy;
     ff_id = -1;
     playing = false;
+    has_pause = false;
+    paused_at = 0;
     pthread_mutex_unlock(&dev->lock);
     if (id < 0) return DI_OK;
     tt_joy_ff_play(jid, id, 0);
@@ -2708,7 +2718,14 @@ bool Effect::play(uint32_t joy, int id, DWORD n)
     if (tt_joy_ff_play(joy, id, (int)std::min<uint64_t>(count, 0x7FFFFFFF)) < 0) return false;
     pthread_mutex_lock(&dev->lock);
     bool still = exclusive_acquired(dev) && joy == dev->d.joy_id;
-    if (still && ff_id == id) { playing = true; started = now_ms(); iterations = n; }
+    if (still && ff_id == id) {
+        DWORD now = now_ms();
+        playing = true;
+        started = now;
+        has_pause = dev->paused;
+        paused_at = dev->paused ? now : 0;
+        iterations = n;
+    }
     pthread_mutex_unlock(&dev->lock);
     if (!still) tt_joy_ff_play(joy, id, 0);
     return true;
@@ -2746,6 +2763,8 @@ HRESULT Effect::Stop()
     int id = ff_id;
     uint32_t jid = ff_joy;
     playing = false;
+    has_pause = false;
+    paused_at = 0;
     pthread_mutex_unlock(&dev->lock);
     if (id >= 0) tt_joy_ff_play(jid, id, 0);
     return DI_OK;
@@ -2754,7 +2773,8 @@ bool Effect::still_playing_locked()
 {
     if (playing && p.dwDuration != INFINITE_ && iterations != INFINITE_) {
         uint64_t total = (uint64_t)p.dwDuration / 1000 * iterations + p.dwStartDelay / 1000;
-        if (now_ms() - started >= total) playing = false;
+        DWORD ref = has_pause ? paused_at : now_ms();
+        if ((uint64_t)(DWORD)(ref - started) >= total) { playing = false; has_pause = false; paused_at = 0; }
     }
     return playing;
 }
@@ -2802,6 +2822,8 @@ template <class C> HRESULT WINAPI DeviceT<C>::EnumEffects(enum_effects_cb<C> cb,
     if (!v_->d.ff) return DI_OK;
     tt::GuestScratch<DIEFFECTINFO_T<C>> info;
     if (!info) return DIERR_OUTOFMEMORY;
+    this->AddRef();
+    tt::UnwindUndo self_undo(this, [](void *p) { static_cast<DeviceT<C> *>(p)->Release(); });
     tt::UnwindUndo info_undo(info.heap ? (void *)info.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
     DWORD want = type & 0xFF;
     for (size_t k = 0; k < sizeof effect_kinds / sizeof *effect_kinds; k++) {
@@ -2813,17 +2835,24 @@ template <class C> HRESULT WINAPI DeviceT<C>::EnumEffects(enum_effects_cb<C> cb,
         if (cont == DIENUM_STOP) break;
     }
     info_undo.end();
+    self_undo.end();
+    this->Release();
     return DI_OK;
 }
 template <class C> HRESULT WINAPI DeviceT<C>::GetEffectInfo(DIEFFECTINFO_T<C> *info, const GUID *g)
 {
-    if (!info || !g) return E_POINTER_;
-    if (info->dwSize != sizeof(*info)) return DIERR_INVALIDPARAM;
-    int k = effect_kind(*g);
+    if (!info || !g || !tt_mem_readable(info, sizeof(DWORD)) || !tt_mem_readable(g, sizeof(GUID))) return E_POINTER_;
+    DWORD sz = 0;
+    memcpy(&sz, &info->dwSize, sizeof sz);
+    if (sz != sizeof(*info)) return DIERR_INVALIDPARAM;
+    if (!tt_mem_writable(info, sizeof(*info))) return E_POINTER_;
+    GUID gid;
+    memcpy(&gid, g, sizeof(GUID));
+    int k = effect_kind(gid);
     if (!v_->d.ff || k < 0 || !kind_supported(v_->d.info, k)) return DIERR_DEVICENOTREG;
     memset(info, 0, sizeof *info);
     info->dwSize = sizeof *info;
-    info->guid = *g;
+    info->guid = gid;
     info->dwEffType = effect_type_flags(k);
     DWORD params = DIEP_DURATION | DIEP_GAIN | DIEP_TRIGGERBUTTON | DIEP_AXES | DIEP_DIRECTION | DIEP_TYPESPECIFICPARAMS | DIEP_STARTDELAY;
     if (effect_kinds[k].type != DIEFT_CONDITION) params |= DIEP_ENVELOPE;
@@ -2861,23 +2890,49 @@ template <class C> HRESULT WINAPI DeviceT<C>::SendForceFeedbackCommand(DWORD cmd
     std::vector<Effect *> list;
     ff_stops stops;
     DWORD gain = v_->ff_gain;
+    bool want_gain = false;
     if (excl) {
         if (cmd == DISFFC_RESET) {
             list.reserve(v_->effects.size());
             for (Effect *e : v_->effects) if (e->try_addref()) list.push_back(e);
             v_->paused = false; v_->actuators = true;
         } else if (cmd == DISFFC_STOPALL) stops = v_->stop_effects_locked();
-        if (cmd == DISFFC_PAUSE) v_->paused = true;
-        if (cmd == DISFFC_CONTINUE) v_->paused = false;
+        if (cmd == DISFFC_PAUSE && !v_->paused) {
+            DWORD now = now_ms();
+            v_->paused = true;
+            for (Effect *e : v_->effects) {
+                if (!e->playing) continue;
+                if (e->p.dwDuration != INFINITE_ && e->iterations != INFINITE_) {
+                    uint64_t total = (uint64_t)e->p.dwDuration / 1000 * e->iterations + e->p.dwStartDelay / 1000;
+                    if ((uint64_t)(DWORD)(now - e->started) >= total) { e->playing = false; e->has_pause = false; e->paused_at = 0; continue; }
+                }
+                e->has_pause = true;
+                e->paused_at = now;
+            }
+        }
+        if (cmd == DISFFC_CONTINUE && v_->paused) {
+            DWORD now = now_ms();
+            v_->paused = false;
+            for (Effect *e : v_->effects) {
+                bool was_paused = e->has_pause;
+                DWORD pat = e->paused_at;
+                e->has_pause = false;
+                e->paused_at = 0;
+                if (!e->playing || !was_paused) continue;
+                e->started += (DWORD)(now - pat);
+            }
+        }
         if (cmd == DISFFC_SETACTUATORSON) v_->actuators = true;
         if (cmd == DISFFC_SETACTUATORSOFF) v_->actuators = false;
+        want_gain = !v_->paused && v_->actuators;
     }
     pthread_mutex_unlock(&v_->lock);
     if (excl) {
         for (Effect *e : list) e->Unload();                    /* DISFFC_RESET */
         if (cmd == DISFFC_STOPALL) stops.run();
-        else if (cmd == DISFFC_PAUSE || cmd == DISFFC_SETACTUATORSOFF) tt_joy_ff_set(id, FF_GAIN, 0);
-        else if (cmd == DISFFC_CONTINUE || cmd == DISFFC_SETACTUATORSON || cmd == DISFFC_RESET) tt_joy_ff_set(id, FF_GAIN, (int)(gain * 0xFFFFull / 10000));
+        else if (cmd == DISFFC_PAUSE || cmd == DISFFC_SETACTUATORSOFF ||
+                 cmd == DISFFC_CONTINUE || cmd == DISFFC_SETACTUATORSON || cmd == DISFFC_RESET)
+            tt_joy_ff_set(id, FF_GAIN, want_gain ? (int)(gain * 0xFFFFull / 10000) : 0);
     }
     for (Effect *e : list) e->Release();
     return excl ? DI_OK : DIERR_NOTEXCLUSIVEACQUIRED;
@@ -2951,15 +3006,17 @@ public:
     }
     HRESULT create_device(const GUID *g, IDirectInputDevice8T<C> **out, tt::IUnknown *outer, bool di8)
     {
-        if (!out) return E_POINTER_;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER_;
         *out = nullptr;
-        if (!g) return E_POINTER_;
+        if (!g || !tt_mem_readable(g, sizeof(GUID))) return E_POINTER_;
         if (outer) return DIERR_NOAGGREGATION;
         if (!s_->version) return DIERR_NOTINITIALIZED;
+        GUID gid;
+        memcpy(&gid, g, sizeof(GUID));
         ensure_joy_listener();
         std::vector<dev_desc> all = all_devices();
         dev_desc d;
-        if (!lookup_desc(all, *g, &d)) return DIERR_DEVICENOTREG;
+        if (!lookup_desc(all, gid, &d)) return DIERR_DEVICENOTREG;
         Device *v = make_device(d, di8 ? 0x800 : (s_->version >= 0x800 ? 0x700 : s_->version));
         if (!v) return DIERR_OUTOFMEMORY;
         DeviceT<C> *t = new (std::nothrow) DeviceT<C>(v);
@@ -2978,6 +3035,8 @@ public:
         ensure_joy_listener();
         tt::GuestScratch<DIDEVICEINSTANCE_T<C>> inst;
         if (!inst) return DIERR_OUTOFMEMORY;
+        this->AddRef();
+        tt::UnwindUndo self_undo(this, [](void *p) { static_cast<DInputBase *>(p)->Release(); });
         tt::UnwindUndo inst_undo(inst.heap ? (void *)inst.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
         for (const dev_desc &d : all_devices()) {
             if (di8 ? !type_matches8(d, type) : !type_matches7(d, type)) continue;
@@ -2989,14 +3048,18 @@ public:
             if (cont == DIENUM_STOP) break;
         }
         inst_undo.end();
+        self_undo.end();
+        this->Release();
         return DI_OK;
     }
     HRESULT device_status(const GUID *g)
     {
-        if (!g) return E_POINTER_;
+        if (!g || !tt_mem_readable(g, sizeof(GUID))) return E_POINTER_;
         if (!s_->version) return DIERR_NOTINITIALIZED;
+        GUID gid;
+        memcpy(&gid, g, sizeof(GUID));
         std::vector<dev_desc> all = all_devices();
-        if (lookup_desc(all, *g, nullptr)) return DI_OK;
+        if (lookup_desc(all, gid, nullptr)) return DI_OK;
         return DIERR_DEVICENOTREG;
     }
     HRESULT find_device(const GUID *cls, const C *name, GUID *out)
@@ -3130,13 +3193,15 @@ public:
     HRESULT WINAPI FindDevice(const GUID *cls, const C *name, GUID *out) override { return this->find_device(cls, name, out); }
     HRESULT WINAPI CreateDeviceEx(const GUID *g, const GUID *iid, void **out, tt::IUnknown *outer) override
     {
-        if (!out) return E_POINTER_;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER_;
         *out = nullptr;
-        if (!iid) return E_POINTER_;
+        if (!iid || !tt_mem_readable(iid, sizeof(GUID))) return E_POINTER_;
+        GUID riid;
+        memcpy(&riid, iid, sizeof(GUID));
         IDirectInputDevice8T<C> *dev = nullptr;
         HRESULT hr = this->create_device(g, &dev, outer, false);
         if (hr) return hr;
-        hr = dev->QueryInterface(*iid, out);
+        hr = dev->QueryInterface(riid, out);
         dev->Release();
         return hr;
     }
@@ -3506,15 +3571,24 @@ public:
     }
     HRESULT WINAPI GetTypeInfo(const WCHAR *type, DIJOYTYPEINFO_ *info, DWORD flags) override
     {
-        if (!type || !info) return E_POINTER_;
-        DWORD sz = info->dwSize, ok = DITC_REGHWSETTINGS | DITC_CLSIDCONFIG | DITC_DISPLAYNAME | DITC_CALLOUT;
+        if (!type || !info || !tt_mem_readable(info, sizeof(DWORD))) return E_POINTER_;
+        size_t tlen = 0;
+        if (!tt_safe_wcsnlen(type, 256, &tlen)) return E_POINTER_;
+        WCHAR tbuf[256];
+        size_t cpy = tlen < 255 ? tlen : 255;
+        memcpy(tbuf, type, cpy * sizeof(WCHAR));
+        tbuf[cpy] = 0;
+        DWORD sz = 0;
+        memcpy(&sz, &info->dwSize, sizeof sz);
+        DWORD ok = DITC_REGHWSETTINGS | DITC_CLSIDCONFIG | DITC_DISPLAYNAME | DITC_CALLOUT;
         if (sz == JOYTYPEINFO_DX6) ok |= DITC_HARDWAREID | DITC_FLAGS1;
         else if (sz == sizeof(DIJOYTYPEINFO_)) ok |= DITC_HARDWAREID | DITC_FLAGS1 | DITC_FLAGS2 | DITC_MAPFILE;
         else if (sz != JOYTYPEINFO_DX5) return DIERR_INVALIDPARAM;
         if (flags & ~ok) return DIERR_INVALIDPARAM;
+        if (!tt_mem_writable(info, sz)) return E_POINTER_;
         std::unique_ptr<tt_joy_info> jp(new (std::nothrow) tt_joy_info{});
         if (!jp) return DIERR_OUTOFMEMORY;
-        if (!joy_of_type(type, jp.get())) return DIERR_NOTFOUND;
+        if (tlen >= 256 || !joy_of_type(tbuf, jp.get())) return DIERR_NOTFOUND;
         const tt_joy_info &j = *jp;
         if (flags & DITC_REGHWSETTINGS) joy_hw_settings(j, &info->hws_flags, &info->hws_buttons);
         if (flags & DITC_CLSIDCONFIG) info->clsidConfig = GUID{};
@@ -3534,11 +3608,14 @@ public:
     HRESULT WINAPI DeleteType(const WCHAR *) override { return DIERR_NOTACQUIRED; }
     HRESULT WINAPI GetConfig(UINT id, DIJOYCONFIG_ *info, DWORD flags) override
     {
-        if (!info) return E_POINTER_;
+        if (!info || !tt_mem_readable(info, sizeof(DWORD))) return E_POINTER_;
+        DWORD sz = 0;
+        memcpy(&sz, &info->dwSize, sizeof sz);
         DWORD ok = DIJC_GUIDINSTANCE | DIJC_REGHWCONFIGTYPE | DIJC_GAIN | DIJC_CALLOUT;
-        if (info->dwSize == sizeof(DIJOYCONFIG_)) ok |= DIJC_WDMGAMEPORT;
-        else if (info->dwSize != JOYCONFIG_DX5) return DIERR_INVALIDPARAM;
+        if (sz == sizeof(DIJOYCONFIG_)) ok |= DIJC_WDMGAMEPORT;
+        else if (sz != JOYCONFIG_DX5) return DIERR_INVALIDPARAM;
         if (flags & ~ok) return DIERR_INVALIDPARAM;
+        if (!tt_mem_writable(info, sz)) return E_POINTER_;
         uint32_t jid = tt_joy_winmm_id(id);
         tt_joy_info j;
         if (!jid || !tt_joy_info_of(jid, &j)) return DIERR_NOMOREITEMS;
@@ -3559,8 +3636,11 @@ public:
     HRESULT WINAPI DeleteConfig(UINT) override { return DIERR_NOTACQUIRED; }
     HRESULT WINAPI GetUserValues(DIJOYUSERVALUES_ *uv, DWORD flags) override
     {
-        if (!uv) return E_POINTER_;
-        if (uv->dwSize != sizeof *uv || (flags & ~(DIJU_USERVALUES | DIJU_GLOBALDRIVER | DIJU_GAMEPORTEMULATOR))) return DIERR_INVALIDPARAM;
+        if (!uv || !tt_mem_readable(uv, sizeof(DWORD))) return E_POINTER_;
+        DWORD sz = 0;
+        memcpy(&sz, &uv->dwSize, sizeof sz);
+        if (sz != sizeof *uv || (flags & ~(DIJU_USERVALUES | DIJU_GLOBALDRIVER | DIJU_GAMEPORTEMULATOR))) return DIERR_INVALIDPARAM;
+        if (!tt_mem_writable(uv, sizeof *uv)) return E_POINTER_;
         if (flags & DIJU_USERVALUES) {   /* Windows' defaults: full 16-bit range, centred, no dead zone */
             uv->timeout = 0;
             uv->range.jmin = JOYPOS_{};
@@ -3577,16 +3657,17 @@ public:
     HRESULT WINAPI AddNewHardware(HWND, const GUID *cls) override { return cls ? DIERR_CANCELLED : E_POINTER_; }
     HRESULT WINAPI OpenTypeKey(const WCHAR *type, DWORD access, HKEY *key) override
     {
-        if (!type || !key) return E_POINTER_;
+        if (!type || !key || !tt_mem_writable(key, sizeof(*key))) return E_POINTER_;
         *key = nullptr;
+        size_t tl = 0;
+        if (!tt_safe_wcsnlen(type, 255, &tl)) return E_POINTER_;
         if (access & ~(DWORD)0x20019 /* KEY_READ */) return DIERR_NOTACQUIRED;
         WCHAR path[512];
         copy_name(path, media_props_key, 512);
-        size_t n = 0, tl = 0;
+        size_t n = 0;
         while (path[n]) n++;
         copy_name(path + n, "Joystick\\OEM\\", 512 - n);
         while (path[n]) n++;
-        while (type[tl] && tl < 255) tl++;
         memcpy(path + n, type, tl * sizeof(WCHAR));
         path[n + tl] = 0;
         LONG r = ((RegOpenKeyExW_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW"))((HKEY)(ULONG_PTR)0x80000002, path, 0, access, key);
@@ -3594,7 +3675,8 @@ public:
     }
     HRESULT WINAPI OpenAppStatusKey(HKEY *key) override
     {
-        if (!key) return E_POINTER_;
+        if (!key || !tt_mem_writable(key, sizeof(*key))) return E_POINTER_;
+        *key = nullptr;
         WCHAR path[256];
         copy_name(path, media_props_key, 256);
         size_t n = 0;

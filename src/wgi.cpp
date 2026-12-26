@@ -30,6 +30,7 @@
 #include "util/com_identity.h"
 #include "util/com_slots.h"
 #include "util/fnv1a.h"
+#include "util/guest_copy.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include "util/plain_lock.h"
@@ -45,11 +46,35 @@ typedef uint16_t UINT16;
 
 namespace tt_wgi {
 using tt::IInspectable;
-struct GamepadReading { ULONGLONG Timestamp; UINT32 Buttons; DOUBLE LeftTrigger, RightTrigger, LeftThumbstickX, LeftThumbstickY, RightThumbstickX, RightThumbstickY; };
-struct GamepadVibration { DOUBLE LeftMotor, RightMotor, LeftTrigger, RightTrigger; };
-struct RacingWheelReading { ULONGLONG Timestamp; UINT32 Buttons; INT32 PatternShifterGear; DOUBLE Wheel, Throttle, Brake, Clutch, Handbrake; };
-struct FlightStickReading { ULONGLONG Timestamp; UINT32 Buttons; INT32 HatSwitch; DOUBLE Roll, Pitch, Yaw, Throttle; };
-struct ArcadeStickReading { ULONGLONG Timestamp; UINT32 Buttons; };
+struct alignas(8) GamepadReading {
+    alignas(8) ULONGLONG Timestamp;
+    UINT32 Buttons;
+    alignas(8) DOUBLE LeftTrigger, RightTrigger, LeftThumbstickX, LeftThumbstickY, RightThumbstickX, RightThumbstickY;
+};
+struct alignas(8) GamepadVibration { alignas(8) DOUBLE LeftMotor, RightMotor, LeftTrigger, RightTrigger; };
+struct alignas(8) RacingWheelReading {
+    alignas(8) ULONGLONG Timestamp;
+    UINT32 Buttons;
+    INT32 PatternShifterGear;
+    alignas(8) DOUBLE Wheel, Throttle, Brake, Clutch, Handbrake;
+};
+struct alignas(8) FlightStickReading {
+    alignas(8) ULONGLONG Timestamp;
+    UINT32 Buttons;
+    INT32 HatSwitch;
+    alignas(8) DOUBLE Roll, Pitch, Yaw, Throttle;
+};
+struct alignas(8) ArcadeStickReading { alignas(8) ULONGLONG Timestamp; UINT32 Buttons; };
+static_assert(sizeof(GamepadReading) == 64 && alignof(GamepadReading) == 8 &&
+              offsetof(GamepadReading, Buttons) == 8 && offsetof(GamepadReading, LeftTrigger) == 16 &&
+              offsetof(GamepadReading, RightThumbstickY) == 56, "GamepadReading MSVC ABI");
+static_assert(sizeof(GamepadVibration) == 32 && alignof(GamepadVibration) == 8, "GamepadVibration MSVC ABI");
+static_assert(sizeof(RacingWheelReading) == 56 && alignof(RacingWheelReading) == 8 &&
+              offsetof(RacingWheelReading, Wheel) == 16, "RacingWheelReading MSVC ABI");
+static_assert(sizeof(FlightStickReading) == 48 && alignof(FlightStickReading) == 8 &&
+              offsetof(FlightStickReading, Roll) == 16, "FlightStickReading MSVC ABI");
+static_assert(sizeof(ArcadeStickReading) == 16 && alignof(ArcadeStickReading) == 8 &&
+              offsetof(ArcadeStickReading, Buttons) == 8, "ArcadeStickReading MSVC ABI");
 struct GameControllerVersionInfo { UINT16 Major, Minor, Build, Revision; };
 static_assert(sizeof(GameControllerVersionInfo) == 8);
 enum XusbDeviceType : INT32 { XusbDeviceType_Unknown = 0, XusbDeviceType_Gamepad = 1 };
@@ -258,7 +283,7 @@ template <class I, class O> struct Part : I {
     HRESULT WINAPI GetTrustLevel(int *t) override { return o_->GetTrustLevel(t); }
 };
 HRESULT class_name(const char16_t *n, HSTRING *out) { if (!out) return E_POINTER; return tt_hstring_create(n, out); }
-HRESULT trust(int *t) { if (!t) return E_POINTER; *t = 0; /* BaseTrust */ return S_OK; }
+HRESULT trust(int *t) { if (!t || !tt_mem_writable(t, sizeof(*t))) return E_POINTER; *t = 0; /* BaseTrust */ return S_OK; }
 
 /* ------------------------------------------------------------------ collections */
 
@@ -575,15 +600,23 @@ pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;   /* controller list, handle
 HRESULT add_handler(Handlers &h, tt::IUnknown *fn, EventRegistrationToken *t)
 {
     if (!fn || !t || !tt_probe_com_slots(fn, { 1, 2 }, false)) return E_INVALIDARG;
+    if (!tt_mem_writable(t, sizeof(*t))) return E_POINTER;
     WgiBox<tt::IUnknown> *box = WgiBox<tt::IUnknown>::make(fn);
     if (!box) return E_OUTOFMEMORY;
-    int64_t tok = 0;
+    bool poked = false;
     {
         tt::ScopedLock l(g_lock);
-        tok = next_token++;
-        h.list.push_back({ tok, box });
+        int64_t tok = next_token;
+        poked = tt_poke_copy(&t->value, &tok, sizeof tok);
+        if (poked) {
+            next_token = tok + 1;
+            h.list.push_back({ tok, box });
+        }
     }
-    t->value = tok;
+    if (!poked) {
+        box->release();
+        return E_POINTER;
+    }
     return S_OK;
 }
 HRESULT remove_handler(Handlers &h, EventRegistrationToken t)
@@ -780,7 +813,7 @@ public:
         using Part::Part;
         HRESULT WINAPI GetButtonLabel(UINT32 b, INT32 *label) override
         {
-            if (!label) return E_POINTER;
+            if (!label || !tt_mem_writable(label, sizeof(*label))) return E_POINTER;
             *label = 0;
             if (!b || (b & (b - 1)) || b > 0x20000) return E_INVALIDARG;
             uint16_t v = o_->dev->info.vendor;
@@ -803,10 +836,10 @@ public:
     HRESULT WINAPI GetTrustLevel(int *t) override { return trust(t); }
     HRESULT WINAPI get_Vibration(GamepadVibration *v) override
     {
-        if (!v) return E_POINTER;
+        if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
         GamepadVibration snap = {};
         { tt::ScopedLock l(dev->lock); snap = dev->vib; }
-        *v = snap;
+        memcpy(v, &snap, sizeof snap);
         return S_OK;
     }
     HRESULT WINAPI put_Vibration(GamepadVibration v) override
@@ -823,20 +856,22 @@ public:
     }
     HRESULT WINAPI GetCurrentReading(GamepadReading *r) override
     {
-        if (!r) return E_POINTER;
-        memset(r, 0, sizeof *r);
-        r->Timestamp = now_us();
+        if (!r || !tt_mem_writable(r, sizeof(*r))) return E_POINTER;
+        GamepadReading out = {};
+        out.Timestamp = now_us();
         tt_joy_pad p;
-        if (!dev->is_connected() || !tt_joy_gamepad(dev->id, &p)) return S_OK;   /* gone: a neutral reading */
-        static const struct { uint16_t xi; UINT32 wgi; } map[] = {
-            { 0x0010, 0x1 }, { 0x0020, 0x2 }, { 0x1000, 0x4 }, { 0x2000, 0x8 }, { 0x4000, 0x10 }, { 0x8000, 0x20 }, { 0x0001, 0x40 },
-            { 0x0002, 0x80 }, { 0x0004, 0x100 }, { 0x0008, 0x200 }, { 0x0100, 0x400 }, { 0x0200, 0x800 }, { 0x0040, 0x1000 }, { 0x0080, 0x2000 },
-        };
-        for (auto &m : map) if (p.buttons & m.xi) r->Buttons |= m.wgi;
-        auto stick = [](int16_t v) { double d = v / 32767.0; return d < -1 ? -1.0 : d; };
-        r->LeftTrigger = p.lt / 255.0; r->RightTrigger = p.rt / 255.0;
-        r->LeftThumbstickX = stick(p.lx); r->LeftThumbstickY = stick(p.ly);
-        r->RightThumbstickX = stick(p.rx); r->RightThumbstickY = stick(p.ry);
+        if (dev->is_connected() && tt_joy_gamepad(dev->id, &p)) {
+            static const struct { uint16_t xi; UINT32 wgi; } map[] = {
+                { 0x0010, 0x1 }, { 0x0020, 0x2 }, { 0x1000, 0x4 }, { 0x2000, 0x8 }, { 0x4000, 0x10 }, { 0x8000, 0x20 }, { 0x0001, 0x40 },
+                { 0x0002, 0x80 }, { 0x0004, 0x100 }, { 0x0008, 0x200 }, { 0x0100, 0x400 }, { 0x0200, 0x800 }, { 0x0040, 0x1000 }, { 0x0080, 0x2000 },
+            };
+            for (auto &m : map) if (p.buttons & m.xi) out.Buttons |= m.wgi;
+            auto stick = [](int16_t v) { double d = v / 32767.0; return d < -1 ? -1.0 : d; };
+            out.LeftTrigger = p.lt / 255.0; out.RightTrigger = p.rt / 255.0;
+            out.LeftThumbstickX = stick(p.lx); out.LeftThumbstickY = stick(p.ly);
+            out.RightThumbstickX = stick(p.rx); out.RightThumbstickY = stick(p.ry);
+        }
+        memcpy(r, &out, sizeof out);
         return S_OK;
     }
 };
@@ -925,7 +960,12 @@ public:
     HRESULT WINAPI GetCurrentReading(UINT32 nb, BYTE *buttons, UINT32 ns, INT32 *switches, UINT32 na, DOUBLE *axes, ULONGLONG *ts) override
     {
         const tt_joy_layout &l = dev->lay;
-        if (!ts || (nb && !buttons) || (ns && !switches) || (na && !axes)) return E_POINTER;
+        size_t sb = 0, ab = 0;
+        if (!ts || !tt_mem_writable(ts, sizeof(*ts)) ||
+            (nb && (!buttons || !tt_mem_writable(buttons, nb))) ||
+            (ns && (!switches || !tt::checked_mul((size_t)ns, sizeof(*switches), &sb) || !tt_mem_writable(switches, sb))) ||
+            (na && (!axes || !tt::checked_mul((size_t)na, sizeof(*axes), &ab) || !tt_mem_writable(axes, ab))))
+            return E_POINTER;
         if (nb < (UINT32)l.nbuttons || ns < (UINT32)l.nhats || na < (UINT32)l.naxes) return E_INVALIDARG;
         int abs[ABS_CNT] = {};
         uint8_t keys[KEY_CNT / 8 + 1];
@@ -936,8 +976,12 @@ public:
             if (on && (int)i < l.nhats) tt_joy_hat_state(&l, (int)i, abs, keys, &x, &y);
             switches[i] = switch_pos(x, y);
         }
-        for (UINT32 i = 0; i < na; i++) axes[i] = (int)i < l.naxes ? (on ? dev->unit(abs, l.axes[i]) : 0.5) : 0;
-        *ts = now_us();
+        for (UINT32 i = 0; i < na; i++) {
+            DOUBLE val = (int)i < l.naxes ? (on ? dev->unit(abs, l.axes[i]) : 0.5) : 0;
+            memcpy(&axes[i], &val, sizeof val);
+        }
+        ULONGLONG now = now_us();
+        memcpy(ts, &now, sizeof now);
         return S_OK;
     }
 };
@@ -970,34 +1014,36 @@ public:
     }
     HRESULT WINAPI GetCurrentReading(RacingWheelReading *r) override
     {
-        if (!r) return E_POINTER;
-        memset(r, 0, sizeof *r);
-        r->Timestamp = now_us();
+        if (!r || !tt_mem_writable(r, sizeof(*r))) return E_POINTER;
+        RacingWheelReading out = {};
+        out.Timestamp = now_us();
         int abs[ABS_CNT] = {};
         uint8_t keys[KEY_CNT / 8 + 1];
-        if (!dev->state(abs, keys)) return S_OK;
-        r->Wheel = dev->centered(abs, axis_wheel());
-        int t = axis_throttle(), b = axis_brake();
-        r->Throttle = t >= 0 ? dev->unit(abs, t) : 0;
-        r->Brake = b >= 0 ? dev->unit(abs, b) : 0;
-        if (tt_joy_bit(keys, BTN_GEAR_DOWN)) r->Buttons |= 0x1;   /* PreviousGear */
-        if (tt_joy_bit(keys, BTN_GEAR_UP)) r->Buttons |= 0x2;     /* NextGear */
-        const tt_joy_layout &l = dev->lay;
-        if (l.nhats) {
-            int x, y;
-            tt_joy_hat_state(&l, 0, abs, keys, &x, &y);
-            if (y < 0) r->Buttons |= 0x4;
-            if (y > 0) r->Buttons |= 0x8;
-            if (x < 0) r->Buttons |= 0x10;
-            if (x > 0) r->Buttons |= 0x20;
+        if (dev->state(abs, keys)) {
+            out.Wheel = dev->centered(abs, axis_wheel());
+            int t = axis_throttle(), b = axis_brake();
+            out.Throttle = t >= 0 ? dev->unit(abs, t) : 0;
+            out.Brake = b >= 0 ? dev->unit(abs, b) : 0;
+            if (tt_joy_bit(keys, BTN_GEAR_DOWN)) out.Buttons |= 0x1;   /* PreviousGear */
+            if (tt_joy_bit(keys, BTN_GEAR_UP)) out.Buttons |= 0x2;     /* NextGear */
+            const tt_joy_layout &l = dev->lay;
+            if (l.nhats) {
+                int x, y;
+                tt_joy_hat_state(&l, 0, abs, keys, &x, &y);
+                if (y < 0) out.Buttons |= 0x4;
+                if (y > 0) out.Buttons |= 0x8;
+                if (x < 0) out.Buttons |= 0x10;
+                if (x > 0) out.Buttons |= 0x20;
+            }
+            int n = 0;   /* Button1..Button16: the other buttons in order */
+            for (int i = 0; i < l.nbuttons && n < 16; i++) {
+                int k = l.buttons[i];
+                if (k == BTN_GEAR_DOWN || k == BTN_GEAR_UP) continue;
+                if (tt_joy_bit(keys, k)) out.Buttons |= 0x40u << n;
+                n++;
+            }
         }
-        int n = 0;   /* Button1..Button16: the other buttons in order */
-        for (int i = 0; i < l.nbuttons && n < 16; i++) {
-            int k = l.buttons[i];
-            if (k == BTN_GEAR_DOWN || k == BTN_GEAR_UP) continue;
-            if (tt_joy_bit(keys, k)) r->Buttons |= 0x40u << n;
-            n++;
-        }
+        memcpy(r, &out, sizeof out);
         return S_OK;
     }
 };
@@ -1022,21 +1068,23 @@ public:
     }
     HRESULT WINAPI GetCurrentReading(FlightStickReading *r) override
     {
-        if (!r) return E_POINTER;
-        memset(r, 0, sizeof *r);
-        r->Timestamp = now_us();
+        if (!r || !tt_mem_writable(r, sizeof(*r))) return E_POINTER;
+        FlightStickReading out = {};
+        out.Timestamp = now_us();
         int abs[ABS_CNT] = {};
         uint8_t keys[KEY_CNT / 8 + 1];
-        if (!dev->state(abs, keys)) return S_OK;
-        const tt_joy_layout &l = dev->lay;
-        if (l.nbuttons > 0 && tt_joy_bit(keys, l.buttons[0])) r->Buttons |= 1;   /* FirePrimary: the trigger */
-        if (l.nbuttons > 1 && tt_joy_bit(keys, l.buttons[1])) r->Buttons |= 2;   /* FireSecondary */
-        if (l.nhats) { int x, y; tt_joy_hat_state(&l, 0, abs, keys, &x, &y); r->HatSwitch = switch_pos(x, y); }
-        const tt_joy_axis *a = dev->info.abs;
-        r->Roll = dev->centered(abs, ABS_X);
-        r->Pitch = dev->centered(abs, ABS_Y);
-        r->Yaw = a[ABS_RZ].present ? dev->centered(abs, ABS_RZ) : dev->centered(abs, ABS_RUDDER);
-        r->Throttle = a[ABS_THROTTLE].present ? dev->unit(abs, ABS_THROTTLE) : 0;
+        if (dev->state(abs, keys)) {
+            const tt_joy_layout &l = dev->lay;
+            if (l.nbuttons > 0 && tt_joy_bit(keys, l.buttons[0])) out.Buttons |= 1;   /* FirePrimary: the trigger */
+            if (l.nbuttons > 1 && tt_joy_bit(keys, l.buttons[1])) out.Buttons |= 2;   /* FireSecondary */
+            if (l.nhats) { int x, y; tt_joy_hat_state(&l, 0, abs, keys, &x, &y); out.HatSwitch = switch_pos(x, y); }
+            const tt_joy_axis *a = dev->info.abs;
+            out.Roll = dev->centered(abs, ABS_X);
+            out.Pitch = dev->centered(abs, ABS_Y);
+            out.Yaw = a[ABS_RZ].present ? dev->centered(abs, ABS_RZ) : dev->centered(abs, ABS_RUDDER);
+            out.Throttle = a[ABS_THROTTLE].present ? dev->unit(abs, ABS_THROTTLE) : 0;
+        }
+        memcpy(r, &out, sizeof out);
         return S_OK;
     }
 };
@@ -1192,7 +1240,7 @@ public:
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid) return E_POINTER;
@@ -1205,7 +1253,7 @@ public:
     }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override
     {
-        if (!c || !g) return E_POINTER;
+        if (!c || !g || !tt_mem_writable(c, sizeof(*c)) || !tt_mem_writable(g, sizeof(*g))) return E_POINTER;
         *c = 0; *g = nullptr;
         ULONG nc = 0;
         GUID *ng = nullptr;
@@ -1229,13 +1277,18 @@ public:
         GUID *out = (GUID *)tt_CoTaskMemAlloc(sizeof(GUID) * list.size());
         if (!out) return E_OUTOFMEMORY;
         memcpy(out, list.data(), sizeof(GUID) * list.size());
-        *c = (ULONG)list.size();
-        *g = out;
+        ULONG cnt = (ULONG)list.size();
+        if (!tt_poke(c, cnt) || !tt_poke(g, out)) {
+            ULONG zero = 0;
+            tt_poke(c, zero);
+            tt_CoTaskMemFree(out);
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override
     {
-        if (!n) return E_POINTER;
+        if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER;
         *n = nullptr;
         if (!inner || !tt_probe_com_slots(inner, { 4 }, false)) return E_UNEXPECTED_;
         tt::AppCall app;
@@ -1243,7 +1296,7 @@ public:
     }
     HRESULT WINAPI GetTrustLevel(int *t) override
     {
-        if (!t) return E_POINTER;
+        if (!t || !tt_mem_writable(t, sizeof(*t))) return E_POINTER;
         if (!inner || !tt_probe_com_slots(inner, { 5 }, false)) return E_UNEXPECTED_;
         tt::AppCall app;
         return inner->GetTrustLevel(t);
@@ -1834,28 +1887,34 @@ Dev *dev_from_controller(IGameController *gc)
 /* the object of kind k for the controller behind gc (null if it is no such controller) */
 HRESULT from_controller(int k, IGameController *gc, IInspectable **out)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
     if (!gc) return E_INVALIDARG;
     Dev *d = dev_from_controller(gc);
     if (!d) return S_OK;
+    tt::UnwindUndo d_u(d, [](void *p) { if (p) static_cast<Dev *>(p)->release(); });
     WgiBox<IInspectable> *hit = nullptr;
     {
         tt::ScopedLock l(g_lock);
         for (auto &c : ctls) if (c.dev == d) { if (WgiBox<IInspectable> *b = c.box(k)) { b->retain(); hit = b; } break; }
     }
+    HRESULT hr = S_OK;
     if (hit) {
         hit->p->AddRef();
-        *out = hit->p;
+        if (!tt_poke(out, hit->p)) {
+            hit->p->Release();
+            hr = E_POINTER;
+        }
         hit->release();
     }
+    d_u.end();
     d->release();
-    return S_OK;
+    return hr;
 }
 
 HRESULT try_get_factory_controller(ICustomGameControllerFactory *factory, IGameController *gc, IGameController **out)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
     if (!factory || !gc) return E_INVALIDARG;
     Dev *d = dev_from_controller(gc);
@@ -1873,15 +1932,21 @@ HRESULT try_get_factory_controller(ICustomGameControllerFactory *factory, IGameC
             }
         }
     }
+    HRESULT hr = S_OK;
     if (hit) {
         tt::UnwindUndo h_u(hit, [](void *p) { if (p) static_cast<CustomCtl *>(p)->release(); });
-        if (tt::com_addref_safe(hit->gc)) *out = hit->gc;
+        if (tt::com_addref_safe(hit->gc)) {
+            if (!tt_poke(out, hit->gc)) {
+                tt::com_release_safe(hit->gc);
+                hr = E_POINTER;
+            }
+        }
         h_u.end();
         hit->release();
     }
     d_u.end();
     d->release();
-    return S_OK;
+    return hr;
 }
 
 /* ------------------------------------------------------------------ activation factories (statics) */

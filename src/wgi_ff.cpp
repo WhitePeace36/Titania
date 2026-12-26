@@ -41,7 +41,8 @@ struct IAsyncOpHandler : tt::IUnknown {
 };
 
 struct Vector3 { float X, Y, Z; };
-struct TimeSpan { int64_t Duration; };   /* 100 ns units */
+struct alignas(8) TimeSpan { alignas(8) int64_t Duration; };   /* 100 ns units */
+static_assert(sizeof(TimeSpan) == 8 && alignof(TimeSpan) == 8, "TimeSpan MSVC ABI");
 
 struct IAsyncInfo : IInspectable {
     virtual HRESULT WINAPI get_Id(UINT32 *v) = 0;
@@ -127,8 +128,8 @@ enum { LOAD_SUCCEEDED = 0, LOAD_STORAGE_FULL = 1, LOAD_NOT_SUPPORTED = 2 };   /*
 enum { FX_STOPPED = 0, FX_RUNNING = 1, FX_PAUSED = 2 };                    /* ForceFeedbackEffectState */
 enum Type { T_CONSTANT, T_RAMP, T_PERIODIC, T_CONDITION };
 
-HRESULT class_name(const char16_t *n, HSTRING *out) { if (!out) return E_POINTER; return tt_hstring_create(n, out); }
-HRESULT trust(int *t) { if (!t) return E_POINTER; *t = 0; return S_OK; }
+HRESULT class_name(const char16_t *n, HSTRING *out) { if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER; return tt_hstring_create(n, out); }
+HRESULT trust(int *t) { if (!t || !tt_mem_writable(t, sizeof(*t))) return E_POINTER; *t = 0; return S_OK; }
 double clamp(double v, double lo, double hi) { return v != v ? 0 : v < lo ? lo : v > hi ? hi : v; }   /* NaN: 0 */
 
 /* ------------------------------------------------------------------ completed async operations */
@@ -150,9 +151,9 @@ class AsyncOp final : public tt::Com<AsyncOp, IAsyncOp> {
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return o_->GetIids(c, g); }
         HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return o_->GetRuntimeClassName(n); }
         HRESULT WINAPI GetTrustLevel(int *t) override { return o_->GetTrustLevel(t); }
-        HRESULT WINAPI get_Id(UINT32 *v) override { if (!v) return E_POINTER; if (o_->closed()) return E_ILLEGAL_METHOD_CALL; *v = o_->id_; return S_OK; }
-        HRESULT WINAPI get_Status(int *v) override { if (!v) return E_POINTER; if (o_->closed()) return E_ILLEGAL_METHOD_CALL; *v = o_->status(); return S_OK; }
-        HRESULT WINAPI get_ErrorCode(HRESULT *v) override { if (!v) return E_POINTER; if (o_->closed()) return E_ILLEGAL_METHOD_CALL; *v = o_->error_; return S_OK; }
+        HRESULT WINAPI get_Id(UINT32 *v) override { if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER; if (o_->closed()) return E_ILLEGAL_METHOD_CALL; *v = o_->id_; return S_OK; }
+        HRESULT WINAPI get_Status(int *v) override { if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER; if (o_->closed()) return E_ILLEGAL_METHOD_CALL; *v = o_->status(); return S_OK; }
+        HRESULT WINAPI get_ErrorCode(HRESULT *v) override { if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER; if (o_->closed()) return E_ILLEGAL_METHOD_CALL; *v = o_->error_; return S_OK; }
         HRESULT WINAPI Cancel() override { return o_->closed() ? E_ILLEGAL_METHOD_CALL : S_OK; }   /* complete already: nothing to cancel */
         HRESULT WINAPI Close() override { __atomic_store_n(&o_->closed_, true, __ATOMIC_RELEASE); return S_OK; }
     } info_{ this };
@@ -283,7 +284,7 @@ public:
     {
         if (closed()) return E_ILLEGAL_METHOD_CALL;
         if (error_ < 0) return error_;
-        if (!v) return E_POINTER;
+        if (!v || !tt_mem_writable(v, is_bool_ ? sizeof(BYTE) : sizeof(INT32))) return E_POINTER;
         if (is_bool_) *(BYTE *)v = (BYTE)value_;
         else *(INT32 *)v = value_;
         return S_OK;
@@ -291,6 +292,7 @@ public:
 };
 HRESULT complete(IAsyncOp **op, bool is_bool, int32_t value, HRESULT error = S_OK)
 {
+    if (!op || !tt_mem_writable(op, sizeof(*op))) return E_POINTER;
     AsyncOp *o = new (std::nothrow) AsyncOp(is_bool, value, error);
     if (!o) { *op = nullptr; return E_OUTOFMEMORY; }
     *op = o;
@@ -394,7 +396,7 @@ public:
     } ramp{ this };
     struct Periodic final : Typed<IPeriodicForceEffect> {
         using Typed::Typed;
-        HRESULT WINAPI get_Kind(int *v) override { if (!v) return E_POINTER; *v = o_->kind; return S_OK; }
+        HRESULT WINAPI get_Kind(int *v) override { if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER; *v = o_->kind; return S_OK; }
         HRESULT WINAPI SetParameters(Vector3 v, FLOAT f, FLOAT ph, FLOAT b, TimeSpan d) override
         {
             Params n; n.v = v; n.frequency = f; n.phase = ph; n.bias = b; n.sustain = d.Duration;
@@ -410,7 +412,7 @@ public:
     } periodic{ this };
     struct Condition final : Typed<IConditionForceEffect> {
         using Typed::Typed;
-        HRESULT WINAPI get_Kind(int *v) override { if (!v) return E_POINTER; *v = o_->kind; return S_OK; }
+        HRESULT WINAPI get_Kind(int *v) override { if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER; *v = o_->kind; return S_OK; }
         HRESULT WINAPI SetParameters(Vector3 dir, FLOAT pc, FLOAT nc, FLOAT mp, FLOAT mn, FLOAT dz, FLOAT b) override
         {
             Params n; n.v = dir; n.pos_coeff = pc; n.neg_coeff = nc; n.max_pos = mp; n.max_neg = mn; n.deadzone = dz; n.bias = b;
@@ -679,7 +681,7 @@ public:
 
     HRESULT WINAPI LoadEffectAsync(IInspectable *fx, IAsyncOp **op) override
     {
-        if (!op) return E_POINTER;
+        if (!op || !tt_mem_writable(op, sizeof(*op))) return E_POINTER;
         *op = nullptr;
         Effect *e = acquire_own(fx);
         if (!e) return E_INVALIDARG;
@@ -783,7 +785,7 @@ public:
     /* stops and unloads every effect, back to full gain, enabled and not paused */
     HRESULT WINAPI TryResetAsync(IAsyncOp **op) override
     {
-        if (!op) return E_POINTER;
+        if (!op || !tt_mem_writable(op, sizeof(*op))) return E_POINTER;
         std::vector<Effect *> drop;
         bool ok;
         {
@@ -798,7 +800,7 @@ public:
     }
     HRESULT WINAPI TryUnloadEffectAsync(IInspectable *fx, IAsyncOp **op) override
     {
-        if (!op) return E_POINTER;
+        if (!op || !tt_mem_writable(op, sizeof(*op))) return E_POINTER;
         *op = nullptr;
         Effect *e = acquire_own(fx);
         if (!e) return E_INVALIDARG;
@@ -886,7 +888,7 @@ public:
         HRESULT WINAPI GetTrustLevel(int *t) override { return trust(t); }
         HRESULT WINAPI CreateInstance(int kind, IInspectable **v) override
         {
-            if (!v) return E_POINTER;
+            if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
             *v = nullptr;
             if (kind < 0 || kind > (o_->type == T_PERIODIC ? 4 : 3)) return E_INVALIDARG;
             *v = static_cast<IForceFeedbackEffect *>(new (std::nothrow) Effect(o_->type, kind));
@@ -897,7 +899,7 @@ public:
     const GUID *kind_iid() const { return type == T_PERIODIC ? &IID_IPeriodicForceEffectFactory : type == T_CONDITION ? &IID_IConditionForceEffectFactory : nullptr; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override   /* a static object: references do not matter */
     {
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid) { *out = nullptr; return E_POINTER; }
         if (*piid == IID_IUnknown || *piid == IID_IInspectable || (kind_iid() && *piid == IID_IAgileObject) || *piid == IID_IActivationFactory) *out = static_cast<tt::IActivationFactory *>(this);
@@ -916,7 +918,7 @@ public:
     /* constant and ramp effects have a default constructor; periodic and condition effects need their kind */
     HRESULT WINAPI ActivateInstance(IInspectable **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
         if (kind_iid()) return E_NOTIMPL;
         *out = static_cast<IForceFeedbackEffect *>(new (std::nothrow) Effect(type, 0));

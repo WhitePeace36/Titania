@@ -15221,3 +15221,11 @@ src/vulkan.cpp                       ^test_h16a_vk_1440\b
 src/d3dkmt.cpp                       ^test_h16a_vk_1440\b
 src/display.cpp                      ^test_h16a_vk_1440\b
 tests/test_h16a_vk_1440.c            ^test_h16a_vk_1440\b
+# test_h16d_inp_1440: Hunt-16 P2B Gaming Input (H16D-1..5, H16D-7..12)
+tests/test_h16d_inp_1440.c ^test_h16d_inp_1440\b
+src/wgi.cpp               ^(test_h16d_inp_1440|gameinput)\b
+src/wgi_ff.cpp            ^(test_h16d_inp_1440|gameinput)\b
+src/user32_input.cpp      ^(test_h16d_inp_1440|cursoricon|keyboard)\b
+src/gameinput.cpp         ^(test_h16d_inp_1440|gameinput_os)\b
+src/dinput.cpp            ^(test_h16d_inp_1440|dinput)\b
+src/hid.cpp               ^(test_h16d_inp_1440|hid)\b

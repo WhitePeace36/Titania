@@ -15,6 +15,7 @@
  */
 #include "titania.h"
 #include "com.h"
+#include "util/code_ptr.h"
 #include <atomic>
 #include <sys/stat.h>
 
@@ -79,6 +80,11 @@ static WINAPI HRESULT tt_GameInputCreate(void **out)
         }
         return hr_win32(err);
     }
+    if (!tt_code_callable((const void *)f)) {
+        if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr;
+        return E_FAIL;
+    }
+    tt::AppCall ac;
     return f(out);
 }
 
@@ -94,6 +100,11 @@ static WINAPI HRESULT tt_GameInputInitialize(const GUID *iid, void **out)
         }
         return hr_win32(err);
     }
+    if (!tt_code_callable((const void *)f)) {
+        if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr;
+        return E_FAIL;
+    }
+    tt::AppCall ac;
     return f(iid, out);
 }
 
