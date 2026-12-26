@@ -1035,7 +1035,7 @@ HRESULT WINAPI DWriteTextAnalyzer2::CheckTypographicFeature(IDWriteFontFace *fac
     for (UINT32 g = 0; g < glyph_count; g++) cfs->pending[g] = g;
     /* coverage searches and lookup references: a crafted font can repeat features, lookups and subtables; legitimate
      * fonts need far less, so the work stays linear in the input */
-    size_t budget = ((size_t)1 << 22) + 64 * (size_t)glyph_count;
+    uint64_t budget = ((uint64_t)1 << 22) + 64ull * (uint64_t)glyph_count;
     for (const char *name : { "GSUB", "GPOS" }) {
         Layout t(face, name);
         bool gsub = name[1] == 'S';

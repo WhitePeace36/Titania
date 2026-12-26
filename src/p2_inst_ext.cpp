@@ -278,7 +278,8 @@ bool probe_astr(const char *s, std::string &out)
     void *probe = malloc(len + 1);
     if (!probe) return false;
     free(probe);
-    out.assign(tmp.get(), len);
+    std::string fresh(tmp.get(), len);
+    out.swap(fresh);
     return true;
 }
 
@@ -296,7 +297,22 @@ bool probe_wstr(const WCHAR *s, u16str &out)
     void *probe = malloc(alloc_bytes);
     if (!probe) return false;
     free(probe);
-    out.assign(tmp.get(), len);
+    u16str fresh(tmp.get(), len);
+    out.swap(fresh);
+    return true;
+}
+
+bool try_copy_u16(const u16str &src, u16str &dst)
+{
+    if (src.empty()) { dst.clear(); return true; }
+    size_t alloc_bytes = 0;
+    if (src.size() == SIZE_MAX || !tt::checked_mul(src.size() + 1, sizeof(char16_t), &alloc_bytes))
+        return false;
+    void *probe = malloc(alloc_bytes);
+    if (!probe) return false;
+    free(probe);
+    u16str fresh(src.data(), src.size());
+    dst.swap(fresh);
     return true;
 }
 
@@ -719,7 +735,8 @@ struct WimHandleObj {
     DWORD compression = 0;
     WIM_HEADER_ hdr = {};
     std::vector<WimCallbackEntry> callbacks;
-    std::vector<uint8_t> custom_xml;
+    std::unique_ptr<uint8_t[]> custom_xml;
+    size_t custom_xml_sz = 0;
     std::vector<u16str> ref_files;
     ~WimHandleObj() { if (fd >= 0) close(fd); }
 };
@@ -1008,7 +1025,9 @@ static WINAPI BOOL tt_WIMGetImageInformation(HANDLE wim, void **pp_info, DWORD *
     }
     *pp_info = nullptr;
     *p_size = 0;
-    std::vector<uint8_t> xml;
+    std::unique_ptr<uint8_t[]> xml;
+    size_t xml_sz = 0;
+    bool oom = false;
     {
         tt::ScopedLock l(wim_lock);
         auto it = wim_handles.find((uintptr_t)wim);
@@ -1017,30 +1036,50 @@ static WINAPI BOOL tt_WIMGetImageInformation(HANDLE wim, void **pp_info, DWORD *
             return FALSE;
         }
         const WIM_HEADER_ &h = it->second->hdr;
-        if (!it->second->custom_xml.empty()) {
-            xml = it->second->custom_xml;
+        if (it->second->custom_xml && it->second->custom_xml_sz > 0) {
+            size_t sz = it->second->custom_xml_sz;
+            if (sz > (size_t)UINT32_MAX - 2u || sz > SIZE_MAX - 2u) {
+                oom = true;
+            } else {
+                xml.reset(new (std::nothrow) uint8_t[sz + 2u]);
+                if (!xml) oom = true;
+                else { memcpy(xml.get(), it->second->custom_xml.get(), sz); xml_sz = sz; }
+            }
         } else {
             uint64_t xsz = wim_reshdr_size(h.rhXmlData);
-            if (xsz > 0 && xsz <= 16u * 1024u * 1024u &&
-                h.rhXmlData.Offset >= sizeof(WIM_HEADER_) && h.rhXmlData.Offset <= (uint64_t)INT64_MAX - xsz) {
-                xml.resize((size_t)xsz);
-                if (!tt_pread_all(it->second->fd, xml.data(), xml.size(), h.rhXmlData.Offset)) xml.clear();
+            if (xsz > 0 && h.rhXmlData.Offset >= sizeof(WIM_HEADER_) && h.rhXmlData.Offset <= (uint64_t)INT64_MAX - xsz) {
+                if (xsz > (uint64_t)UINT32_MAX - 2u || xsz > (uint64_t)SIZE_MAX - 2u) {
+                    oom = true;
+                } else {
+                    xml.reset(new (std::nothrow) uint8_t[(size_t)xsz + 2u]);
+                    if (!xml) {
+                        oom = true;
+                    } else if (tt_pread_all(it->second->fd, xml.get(), (size_t)xsz, h.rhXmlData.Offset)) {
+                        xml_sz = (size_t)xsz;
+                    } else {
+                        xml.reset();
+                    }
+                }
             }
         }
     }
-    if (xml.empty()) {
-        /* Synthesize minimal UTF-16LE XML with BOM: <WIM></WIM> */
-        static const uint16_t kEmpty[] = { 0xFEFF, '<', 'W', 'I', 'M', '>', '<', '/', 'W', 'I', 'M', '>', 0 };
-        xml.assign((const uint8_t *)kEmpty, (const uint8_t *)kEmpty + sizeof(kEmpty));
-    } else if (xml.size() < 2 || xml[xml.size() - 2] != 0 || xml[xml.size() - 1] != 0) {
-        xml.push_back(0);
-        xml.push_back(0);
+    if (oom) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    static const uint16_t kEmpty[] = { 0xFEFF, '<', 'W', 'I', 'M', '>', '<', '/', 'W', 'I', 'M', '>', 0 };
+    const void *src_ptr = kEmpty;
+    size_t out_sz = sizeof(kEmpty);
+    if (xml && xml_sz > 0) {
+        if (xml_sz < 2 || xml[xml_sz - 2] != 0 || xml[xml_sz - 1] != 0) {
+            xml[xml_sz++] = 0;
+            xml[xml_sz++] = 0;
+        }
+        src_ptr = xml.get();
+        out_sz = xml_sz;
     }
-    void *buf = tt_LocalAlloc(0 /* LMEM_FIXED */, xml.size());
+    void *buf = tt_LocalAlloc(0 /* LMEM_FIXED */, out_sz);
     if (!buf) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    memcpy(buf, xml.data(), xml.size());
+    memcpy(buf, src_ptr, out_sz);
     *pp_info = buf;
-    *p_size = (DWORD)xml.size();
+    *p_size = (DWORD)out_sz;
     return TRUE;
 }
 
@@ -1106,11 +1145,23 @@ static WINAPI BOOL tt_WIMGetAttributes(HANDLE wim, WIM_INFO_ *info, DWORD cb_inf
 
 static WINAPI BOOL tt_WIMSetImageInformation(HANDLE wim, void *info, DWORD cb_info)
 {
-    if (!info || cb_info < 2 || (cb_info & 1u) != 0 || cb_info > 16u * 1024u * 1024u || !tt_mem_readable(info, cb_info)) {
+    if (!info || cb_info < 2 || (cb_info & 1u) != 0 || !tt_mem_readable(info, cb_info)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    std::vector<uint8_t> xml((const uint8_t *)info, (const uint8_t *)info + cb_info);
+    if ((uint64_t)cb_info > (uint64_t)UINT32_MAX - 2u || (uint64_t)cb_info > (uint64_t)SIZE_MAX - 2u) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    std::unique_ptr<uint8_t[]> xml(new (std::nothrow) uint8_t[cb_info]);
+    if (!xml) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    if (!tt_peek_copy(xml.get(), info, cb_info)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     tt::ScopedLock l(wim_lock);
     auto it = wim_handles.find((uintptr_t)wim);
     if (it == wim_handles.end()) {
@@ -1118,6 +1169,7 @@ static WINAPI BOOL tt_WIMSetImageInformation(HANDLE wim, void *info, DWORD cb_in
         return FALSE;
     }
     it->second->custom_xml = std::move(xml);
+    it->second->custom_xml_sz = cb_info;
     return TRUE;
 }
 
@@ -1557,12 +1609,13 @@ struct SxsNameImpl final : tt::Com<SxsNameImpl, IAssemblyName_> {
             if (!tmp) return E_OUTOFMEMORY;
             if (!tt_peek_copy(tmp.get(), pv, bytes)) return E_INVALIDARG;
             while (cnt > 0 && tmp[cnt - 1] == 0) cnt--;
-            /* Pre-probe fallible allocation of size+1 before touching std::u16string */
+            /* Pre-probe exact allocation (cnt + 1) and construct fresh u16str to avoid 2*C doubling */
             if (!tt::checked_mul(cnt + 1, sizeof(char16_t), &alloc_bytes)) return E_OUTOFMEMORY;
             void *probe = malloc(alloc_bytes);
             if (!probe) return E_OUTOFMEMORY;
             free(probe);
-            dst.assign(tmp.get(), cnt);
+            u16str fresh(tmp.get(), cnt);
+            dst.swap(fresh);
             return S_OK;
         };
         if (id == ASM_NAME_NAME && pv && cb >= 2) {
@@ -1625,51 +1678,62 @@ struct SxsNameImpl final : tt::Com<SxsNameImpl, IAssemblyName_> {
 
     HRESULT WINAPI Finalize() override { return S_OK; }
 
-    static u16str encode_xml_value(const u16str &s)
+    static bool append_u16_lit(tt::TryBuf &out, const char16_t *lit, size_t n)
     {
-        u16str out;
-        out.reserve(s.size());
+        return out.append(lit, n * sizeof(char16_t));
+    }
+
+    static bool encode_xml_value(const u16str &s, tt::TryBuf &out)
+    {
         for (char16_t c : s) {
             if ((c >= u'A' && c <= u'Z') || (c >= u'a' && c <= u'z') ||
                 (c >= u'0' && c <= u'9') || c == u'-' || c == u'.' || c == u'_') {
-                out.push_back(c);
+                if (!out.append(&c, sizeof(c))) return false;
             } else if (c == u'<') {
-                out += u"&lt;";
+                if (!append_u16_lit(out, u"&lt;", 4)) return false;
             } else if (c == u'>') {
-                out += u"&gt;";
+                if (!append_u16_lit(out, u"&gt;", 4)) return false;
             } else if (c == u'&') {
-                out += u"&amp;";
+                if (!append_u16_lit(out, u"&amp;", 5)) return false;
             } else if (c == u'"') {
-                out += u"&quot;";
+                if (!append_u16_lit(out, u"&quot;", 6)) return false;
             } else if (c == u'\'') {
-                out += u"&apos;";
+                if (!append_u16_lit(out, u"&apos;", 6)) return false;
             } else {
                 char buf[16];
-                snprintf(buf, sizeof buf, "&#x%x;", (unsigned)c);
-                for (const char *p = buf; *p; p++) out.push_back((char16_t)(unsigned char)*p);
+                int n = snprintf(buf, sizeof buf, "&#x%x;", (unsigned)c);
+                char16_t ubuf[16];
+                if (n < 0 || n >= (int)sizeof(buf)) continue;
+                for (int i = 0; i < n; i++) ubuf[i] = (char16_t)(unsigned char)buf[i];
+                if (!out.append(ubuf, (size_t)n * sizeof(char16_t))) return false;
             }
         }
-        return out;
+        return true;
     }
 
-    u16str build_display_name() const
+    bool build_display_name(tt::TryBuf &out) const
     {
-        u16str out = encode_xml_value(name_);
-        if (has_language_) out += u",language=\"" + encode_xml_value(language_) + u"\"";
-        if (has_arch_)     out += u",processorArchitecture=\"" + encode_xml_value(arch_) + u"\"";
-        if (has_token_)    out += u",publicKeyToken=\"" + encode_xml_value(token_) + u"\"";
-        if (has_type_)     out += u",type=\"" + encode_xml_value(type_) + u"\"";
-        if (has_version_)  out += u",version=\"" + encode_xml_value(version_) + u"\"";
-        return out;
+        auto add_attr = [&](const char16_t *k, size_t kn, const u16str &v) -> bool {
+            return append_u16_lit(out, k, kn) && encode_xml_value(v, out) && append_u16_lit(out, u"\"", 1);
+        };
+        if (!encode_xml_value(name_, out)) return false;
+        if (has_language_ && !add_attr(u",language=\"", 11, language_)) return false;
+        if (has_arch_     && !add_attr(u",processorArchitecture=\"", 24, arch_)) return false;
+        if (has_token_    && !add_attr(u",publicKeyToken=\"", 17, token_)) return false;
+        if (has_type_     && !add_attr(u",type=\"", 7, type_)) return false;
+        if (has_version_  && !add_attr(u",version=\"", 10, version_)) return false;
+        return true;
     }
 
     HRESULT WINAPI GetDisplayName(WCHAR *buf, DWORD *pcc, DWORD flags) override
     {
         (void)flags;
         if (!pcc || !tt_mem_writable(pcc, sizeof(DWORD))) return E_INVALIDARG;
-        u16str d = build_display_name();
-        if (d.size() >= UINT32_MAX) return E_OUTOFMEMORY;
-        DWORD need = (DWORD)(d.size() + 1);
+        tt::TryBuf d;
+        if (!build_display_name(d)) return E_OUTOFMEMORY;
+        size_t chars = d.size() / sizeof(WCHAR);
+        if (chars >= UINT32_MAX) return E_OUTOFMEMORY;
+        DWORD need = (DWORD)(chars + 1);
         size_t need_bytes = 0;
         if (!tt::checked_mul((size_t)need, sizeof(WCHAR), &need_bytes)) return E_OUTOFMEMORY;
         if (!buf || *pcc < need) {
@@ -1677,7 +1741,8 @@ struct SxsNameImpl final : tt::Com<SxsNameImpl, IAssemblyName_> {
             return (HRESULT)0x8007007Au;
         }
         if (!tt_mem_writable(buf, need_bytes)) return E_INVALIDARG;
-        memcpy(buf, d.c_str(), need_bytes);
+        if (d.size()) memcpy(buf, d.data(), d.size());
+        buf[chars] = 0;
         *pcc = need;
         return S_OK;
     }
@@ -1727,15 +1792,51 @@ struct SxsNameImpl final : tt::Com<SxsNameImpl, IAssemblyName_> {
         tt::UnwindUndo self_undo(static_cast<IAssemblyName_ *>(this), [](void *p) { static_cast<IAssemblyName_ *>(p)->Release(); });
         AddRef();
         sc->c2 = 1024;
+        WCHAR *got_buf = sc->b2;
+        size_t got_cap = 1024;
+        WCHAR *dyn_buf = nullptr;
+        tt::UnwindUndo dyn_undo(&dyn_buf, [](void *p) { WCHAR *b = *(WCHAR **)p; if (b) tt_heap_free(b); });
         HRESULT hr2;
         { tt::AppCall app; hr2 = other->GetDisplayName(sc->b2, &sc->c2, 0); }
         HRESULT ret = S_FALSE;
-        if (!failed_hr(hr2)) {
-            sc->b2[1023] = 0;
-            u16str d1 = build_display_name();
-            u16str d2((const char16_t *)sc->b2);
-            if (ieq_u16(d1, d2)) ret = S_OK;
+        if (hr2 == (HRESULT)0x8007007Au && sc->c2 > 1024) {
+            size_t dyn_bytes = 0;
+            if (!tt::checked_mul((size_t)sc->c2, sizeof(WCHAR), &dyn_bytes)) {
+                ret = E_OUTOFMEMORY;
+            } else {
+                dyn_buf = (WCHAR *)tt_heap_alloc(dyn_bytes, true);
+                if (!dyn_buf) {
+                    ret = E_OUTOFMEMORY;
+                } else {
+                    got_buf = dyn_buf;
+                    got_cap = sc->c2;
+                    { tt::AppCall app; hr2 = other->GetDisplayName(dyn_buf, &sc->c2, 0); }
+                }
+            }
         }
+        if (ret != E_OUTOFMEMORY && !failed_hr(hr2)) {
+            got_buf[got_cap - 1] = 0;
+            tt::TryBuf d1;
+            if (!build_display_name(d1)) {
+                ret = E_OUTOFMEMORY;
+            } else {
+                const char16_t *p1 = (const char16_t *)d1.data();
+                size_t n1 = d1.size() / sizeof(char16_t);
+                size_t n2 = 0;
+                while (n2 < got_cap && got_buf[n2]) n2++;
+                if (n1 == n2) {
+                    bool eq = true;
+                    for (size_t i = 0; i < n1; i++) {
+                        char16_t ca = (p1[i] >= u'A' && p1[i] <= u'Z') ? (char16_t)(p1[i] + 32) : p1[i];
+                        char16_t cb = (got_buf[i] >= u'A' && got_buf[i] <= u'Z') ? (char16_t)(got_buf[i] + 32) : (char16_t)got_buf[i];
+                        if (ca != cb) { eq = false; break; }
+                    }
+                    if (eq) ret = S_OK;
+                }
+            }
+        }
+        dyn_undo.end();
+        if (dyn_buf) tt_heap_free(dyn_buf);
         self_undo.end();
         Release();
         sc_undo.end();
@@ -1748,12 +1849,13 @@ struct SxsNameImpl final : tt::Com<SxsNameImpl, IAssemblyName_> {
         if (!pp_out || !tt_mem_writable(pp_out, sizeof(void *))) return E_POINTER;
         auto *c = new (std::nothrow) SxsNameImpl();
         if (!c) { *pp_out = nullptr; return E_OUTOFMEMORY; }
-        c->name_ = name_;
-        c->arch_ = arch_;
-        c->token_ = token_;
-        c->type_ = type_;
-        c->version_ = version_;
-        c->language_ = language_;
+        if (!try_copy_u16(name_, c->name_) || !try_copy_u16(arch_, c->arch_) ||
+            !try_copy_u16(token_, c->token_) || !try_copy_u16(type_, c->type_) ||
+            !try_copy_u16(version_, c->version_) || !try_copy_u16(language_, c->language_)) {
+            c->Release();
+            *pp_out = nullptr;
+            return E_OUTOFMEMORY;
+        }
         c->has_arch_ = has_arch_;
         c->has_token_ = has_token_;
         c->has_type_ = has_type_;
@@ -2193,10 +2295,24 @@ static WINAPI BOOL tt_SxsLookupClrGuid(DWORD flags, const GUID *clsid, HANDLE ac
 
     /* Extract type name / runtime version from section payload with explicit bounds checks */
     u16str type_name, runtime_ver, asm_ident;
-    auto copy_u16_bytes = [](u16str &dst, const uint8_t *src, uint32_t cb) {
+    bool copy_oom = false;
+    auto copy_u16_bytes = [&](u16str &dst, const uint8_t *src, uint32_t cb) {
         size_t cnt = cb / 2;
-        dst.resize(cnt);
-        if (cnt) memcpy(&dst[0], src, cnt * 2);
+        if (!cnt) { dst.clear(); return true; }
+        size_t bytes = cnt * 2, alloc_bytes = 0;
+        if (cnt == SIZE_MAX || !tt::checked_mul(cnt + 1, sizeof(char16_t), &alloc_bytes)) {
+            copy_oom = true;
+            return false;
+        }
+        std::unique_ptr<char16_t[]> tmp(new (std::nothrow) char16_t[cnt]);
+        if (!tmp) { copy_oom = true; return false; }
+        if (!tt_peek_copy(tmp.get(), src, bytes)) return false;
+        void *probe = malloc(alloc_bytes);
+        if (!probe) { copy_oom = true; return false; }
+        free(probe);
+        u16str fresh(tmp.get(), cnt);
+        dst.swap(fresh);
+        return true;
     };
     const uint8_t *base = (const uint8_t *)kd.lpData;
     bool valid_clr = false;
@@ -2212,7 +2328,7 @@ static WINAPI BOOL tt_SxsLookupClrGuid(DWORD flags, const GUID *clsid, HANDLE ac
             memcpy(&vlen, cd + 28, 4); memcpy(&voff, cd + 32, 4);
             if (noff <= clr_len && nlen <= clr_len - noff && nlen >= 2)
                 copy_u16_bytes(type_name, cd + noff, nlen);
-            if (voff <= clr_len && vlen <= clr_len - voff && vlen >= 2)
+            if (!copy_oom && voff <= clr_len && vlen <= clr_len - voff && vlen >= 2)
                 copy_u16_bytes(runtime_ver, cd + voff, vlen);
         }
     } else if (!is_class && kd.ulLength >= 40) {
@@ -2222,8 +2338,14 @@ static WINAPI BOOL tt_SxsLookupClrGuid(DWORD flags, const GUID *clsid, HANDLE ac
         memcpy(&noff, base + 32, 4); memcpy(&nlen, base + 36, 4);
         if (noff <= kd.ulLength && nlen <= kd.ulLength - noff && nlen >= 2)
             copy_u16_bytes(type_name, base + noff, nlen);
-        if (voff <= kd.ulLength && vlen <= kd.ulLength - voff && vlen >= 2)
+        if (!copy_oom && voff <= kd.ulLength && vlen <= kd.ulLength - voff && vlen >= 2)
             copy_u16_bytes(runtime_ver, base + voff, vlen);
+    }
+    if (copy_oom) {
+        if (kd.hActCtx && pRel) pRel(kd.hActCtx);
+        cleanup();
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
     }
     if (!valid_clr) {
         if (kd.hActCtx && pRel) pRel(kd.hActCtx);
@@ -2239,9 +2361,10 @@ static WINAPI BOOL tt_SxsLookupClrGuid(DWORD flags, const GUID *clsid, HANDLE ac
         DWORD qflags = kd.hActCtx ? 0u : 0x4u /* QUERY_ACTCTX_FLAG_USE_ACTIVE_ACTCTX */;
         pQuery(qflags, kd.hActCtx, &roster, 3 /* AssemblyDetailedInformationInActivationContext */, nullptr, 0, &qneed);
         if (qneed >= 64 + sizeof(const WCHAR *)) {
-            std::unique_ptr<uint8_t[]> qbuf(new (std::nothrow) uint8_t[qneed]);
+            std::unique_ptr<uint8_t[]> qbuf(new (std::nothrow) uint8_t[qneed]());
             SIZE_T qgot = 0;
-            if (qbuf && pQuery(qflags, kd.hActCtx, &roster, 3, qbuf.get(), qneed, &qgot)) {
+            if (qbuf && pQuery(qflags, kd.hActCtx, &roster, 3, qbuf.get(), qneed, &qgot) &&
+                qgot >= 64 + sizeof(const WCHAR *)) {
                 uint32_t id_len = 0;
                 const WCHAR *id_ptr = nullptr;
                 memcpy(&id_len, qbuf.get() + 4, 4);
@@ -2251,7 +2374,7 @@ static WINAPI BOOL tt_SxsLookupClrGuid(DWORD flags, const GUID *clsid, HANDLE ac
             }
         }
     }
-    if (asm_ident.empty() && kd.AssemblyMetadata.lpInformation && kd.AssemblyMetadata.lpSectionBase &&
+    if (!copy_oom && asm_ident.empty() && kd.AssemblyMetadata.lpInformation && kd.AssemblyMetadata.lpSectionBase &&
         kd.AssemblyMetadata.ulSectionLength >= 16 &&
         tt_mem_readable(kd.AssemblyMetadata.lpInformation, 16) &&
         tt_mem_readable(kd.AssemblyMetadata.lpSectionBase, kd.AssemblyMetadata.ulSectionLength)) {
@@ -2264,6 +2387,12 @@ static WINAPI BOOL tt_SxsLookupClrGuid(DWORD flags, const GUID *clsid, HANDLE ac
             id_len <= kd.AssemblyMetadata.ulSectionLength - id_off)
             copy_u16_bytes(asm_ident, sb + id_off, id_len);
     }
+    if (copy_oom) {
+        if (kd.hActCtx && pRel) pRel(kd.hActCtx);
+        cleanup();
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
 
     while (!type_name.empty() && type_name.back() == 0) type_name.pop_back();
     while (!runtime_ver.empty() && runtime_ver.back() == 0) runtime_ver.pop_back();
@@ -2272,11 +2401,12 @@ static WINAPI BOOL tt_SxsLookupClrGuid(DWORD flags, const GUID *clsid, HANDLE ac
     if (kd.hActCtx && pRel) pRel(kd.hActCtx);
     cleanup();
 
-    size_t len_id = (asm_ident.size() + 1) * sizeof(WCHAR);
-    size_t len_tn = (type_name.size() + 1) * sizeof(WCHAR);
-    size_t len_rv = runtime_ver.empty() ? 0 : (runtime_ver.size() + 1) * sizeof(WCHAR);
+    size_t len_id = 0, len_tn = 0, len_rv = 0;
     size_t need = sizeof(SXS_GUID_INFORMATION_CLR_);
-    if (!tt::checked_add(need, len_id, &need) || !tt::checked_add(need, len_tn, &need) || !tt::checked_add(need, len_rv, &need)) {
+    if (asm_ident.size() == SIZE_MAX || !tt::checked_mul(asm_ident.size() + 1, sizeof(WCHAR), &len_id) ||
+        type_name.size() == SIZE_MAX || !tt::checked_mul(type_name.size() + 1, sizeof(WCHAR), &len_tn) ||
+        (!runtime_ver.empty() && (runtime_ver.size() == SIZE_MAX || !tt::checked_mul(runtime_ver.size() + 1, sizeof(WCHAR), &len_rv))) ||
+        !tt::checked_add(need, len_id, &need) || !tt::checked_add(need, len_tn, &need) || !tt::checked_add(need, len_rv, &need)) {
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return FALSE;
     }

@@ -419,6 +419,9 @@ typedef struct MyAsmNameVtbl {
     HRESULT (STDMETHODCALLTYPE *GetDisplayName)(MyAsmName *, WCHAR *, DWORD *, DWORD);
     HRESULT (STDMETHODCALLTYPE *Reserved)(MyAsmName *, REFIID, IUnknown *, IUnknown *, const WCHAR *, LONGLONG, void *, DWORD, void **);
     HRESULT (STDMETHODCALLTYPE *GetName)(MyAsmName *, DWORD *, WCHAR *);
+    HRESULT (STDMETHODCALLTYPE *GetVersion)(MyAsmName *, DWORD *, DWORD *);
+    HRESULT (STDMETHODCALLTYPE *IsEqual)(MyAsmName *, MyAsmName *, DWORD);
+    HRESULT (STDMETHODCALLTYPE *Clone)(MyAsmName *, MyAsmName **);
 } MyAsmNameVtbl;
 struct MyAsmName { const MyAsmNameVtbl *lpVtbl; };
 
@@ -520,11 +523,84 @@ static void test_p2_inst_limits(void)
                     CHECKHR(an->lpVtbl->GetProperty(an, 8, got_w, &cb), S_OK);
                     CHECK(cb == (DWORD)((big_chars + 1) * sizeof(WCHAR)) && got_w[0] == L'Z');
 
+                    /* R1 #1: GetDisplayName, IsEqual (self & clone), and Clone on >65536-byte IAssemblyName */
+                    DWORD dcc = 0;
+                    CHECKHR(an->lpVtbl->GetDisplayName(an, NULL, &dcc, 0), 0x8007007Au);
+                    CHECK(dcc > big_chars * 2);
+                    WCHAR *disp_w = (WCHAR *)HeapAlloc(GetProcessHeap(), 0, (size_t)dcc * sizeof(WCHAR));
+                    CHECK(disp_w != NULL);
+                    if (disp_w) {
+                        DWORD dcc2 = dcc;
+                        CHECKHR(an->lpVtbl->GetDisplayName(an, disp_w, &dcc2, 0), S_OK);
+                        CHECK(dcc2 == dcc && disp_w[0] == L'Z');
+                        HeapFree(GetProcessHeap(), 0, disp_w);
+                    }
+                    CHECKHR(an->lpVtbl->IsEqual(an, an, 0), S_OK);
+                    MyAsmName *an2 = NULL;
+                    CHECKHR(an->lpVtbl->Clone(an, &an2), S_OK);
+                    if (an2) {
+                        CHECKHR(an->lpVtbl->IsEqual(an, an2, 0), S_OK);
+                        DWORD cc2 = (DWORD)(big_chars + 2);
+                        CHECKHR(an2->lpVtbl->GetName(an2, &cc2, got_w), S_OK);
+                        CHECK(cc2 == (DWORD)(big_chars + 1) && got_w[0] == L'Z');
+                        an2->lpVtbl->Release(an2);
+                    }
+
                     an->lpVtbl->Release(an);
                 }
             }
             if (got_w) HeapFree(GetProcessHeap(), 0, got_w);
             if (big_w) HeapFree(GetProcessHeap(), 0, big_w);
+        }
+    }
+
+    /* 3d (R1 #3): wimgapi WIMSetImageInformation / WIMGetImageInformation > 16 MiB */
+    HMODULE hwim = LoadLibraryA("wimgapi.dll");
+    CHECK(hwim != NULL);
+    if (hwim) {
+        HANDLE (WINAPI *pWimCreate)(const WCHAR *, DWORD, DWORD, DWORD, DWORD, DWORD *) =
+            (void *)GetProcAddress(hwim, "WIMCreateFile");
+        BOOL (WINAPI *pWimClose)(HANDLE) = (void *)GetProcAddress(hwim, "WIMCloseHandle");
+        BOOL (WINAPI *pWimSetInfo)(HANDLE, void *, DWORD) = (void *)GetProcAddress(hwim, "WIMSetImageInformation");
+        BOOL (WINAPI *pWimGetInfo)(HANDLE, void **, DWORD *) = (void *)GetProcAddress(hwim, "WIMGetImageInformation");
+        CHECK(pWimCreate && pWimClose && pWimSetInfo && pWimGetInfo);
+        if (pWimCreate && pWimClose && pWimSetInfo && pWimGetInfo) {
+            WCHAR tdir[MAX_PATH], tpath[MAX_PATH];
+            DWORD tlen = GetTempPathW(MAX_PATH, tdir);
+            CHECK(tlen > 0 && tlen < MAX_PATH - 40);
+            if (tlen > 0 && tlen < MAX_PATH - 40) {
+                wsprintfW(tpath, L"%sh18_wim_%lu.wim", tdir, (unsigned long)GetCurrentProcessId());
+                DWORD cres = 0;
+                HANDLE hw = pWimCreate(tpath, GENERIC_READ | GENERIC_WRITE, CREATE_ALWAYS, 0, 0, &cres);
+                CHECK(hw != NULL && hw != INVALID_HANDLE_VALUE);
+                if (hw && hw != INVALID_HANDLE_VALUE) {
+                    const DWORD big_xml_bytes = 17u * 1024u * 1024u; /* 17 MiB > old 16 MiB cap */
+                    const size_t nchars = big_xml_bytes / sizeof(WCHAR);
+                    WCHAR *xml_in = (WCHAR *)VirtualAlloc(NULL, big_xml_bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+                    CHECK(xml_in != NULL);
+                    if (xml_in) {
+                        xml_in[0] = 0xFEFF;
+                        memcpy(xml_in + 1, L"<WIM>", 5 * sizeof(WCHAR));
+                        for (size_t i = 6; i < nchars - 7; i++) xml_in[i] = L'A';
+                        memcpy(xml_in + nchars - 7, L"</WIM>", 6 * sizeof(WCHAR));
+                        xml_in[nchars - 1] = 0;
+
+                        CHECK(pWimSetInfo(hw, xml_in, big_xml_bytes) == TRUE);
+                        void *xml_out = NULL;
+                        DWORD out_sz = 0;
+                        CHECK(pWimGetInfo(hw, &xml_out, &out_sz) == TRUE);
+                        CHECK(xml_out != NULL && out_sz == big_xml_bytes);
+                        if (xml_out && out_sz == big_xml_bytes) {
+                            const WCHAR *ow = (const WCHAR *)xml_out;
+                            CHECK(ow[0] == 0xFEFF && ow[1] == L'<' && ow[nchars - 2] == L'>' && ow[nchars - 1] == 0);
+                        }
+                        if (xml_out) LocalFree(xml_out);
+                        VirtualFree(xml_in, 0, MEM_RELEASE);
+                    }
+                    CHECK(pWimClose(hw) == TRUE);
+                }
+                DeleteFileW(tpath);
+            }
         }
     }
 

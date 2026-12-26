@@ -518,7 +518,8 @@ static void test_h10g15_wic_meta(void)
                 CHECKHR(IWICMetadataBlockWriter_InitializeFromBlockReader(bw, (IWICMetadataBlockReader *)&amp_br.iface), S_OK);
                 UINT got_cnt = 0;
                 CHECKHR(IWICMetadataBlockWriter_GetCount(bw, &got_cnt), S_OK);
-                CHECK(got_cnt == 100u && big_blk.val_calls == 100000u && big_blk.refs == 1);
+                CHECK(got_cnt == 100u);
+                CHECK(big_blk.val_calls == 100000u && big_blk.refs == 1);
             }
             IWICMetadataBlockWriter_Release(bw);
         }
