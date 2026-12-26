@@ -1244,17 +1244,84 @@ public:
 };
 
 /* ---- EventTargetStore ---- */
+template <class T>
+struct EvPreallocAlloc {
+    using value_type = T;
+    void *mem;
+    explicit EvPreallocAlloc(void *m) noexcept : mem(m) {}
+    template <class U> EvPreallocAlloc(const EvPreallocAlloc<U> &o) noexcept : mem(o.mem) {}
+    T *allocate(size_t) noexcept
+    {
+        static_assert(sizeof(T) <= 64 && alignof(T) <= alignof(max_align_t), "control block exceeds 64B");
+        void *p = mem;
+        mem = nullptr;
+        return static_cast<T *>(p);
+    }
+    void deallocate(T *p, size_t) noexcept { free(p); }
+    template <class U> bool operator==(const EvPreallocAlloc<U> &) const noexcept { return true; }
+    template <class U> bool operator!=(const EvPreallocAlloc<U> &) const noexcept { return false; }
+};
+
+template <class T, class... Args>
+static std::shared_ptr<T> ev_make_shared_nothrow(Args &&...args)
+{
+    void *cb = malloc(64);
+    if (!cb) return {};
+    T *raw = new (std::nothrow) T(std::forward<Args>(args)...);
+    if (!raw) { free(cb); return {}; }
+    return std::shared_ptr<T>(raw, std::default_delete<T>(), EvPreallocAlloc<char>(cb));
+}
+
+struct EvRemovedFlag {
+    std::atomic<uint32_t> refs{1};
+    std::atomic<bool> flag{false};
+    void addref() { refs.fetch_add(1, std::memory_order_relaxed); }
+    void release() { if (refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete this; }
+};
+
+struct EvRemovedPtr {
+    EvRemovedFlag *p = nullptr;
+    EvRemovedPtr() = default;
+    explicit EvRemovedPtr(EvRemovedFlag *raw) noexcept : p(raw) {}
+    EvRemovedPtr(const EvRemovedPtr &o) noexcept : p(o.p) { if (p) p->addref(); }
+    EvRemovedPtr(EvRemovedPtr &&o) noexcept : p(o.p) { o.p = nullptr; }
+    EvRemovedPtr &operator=(const EvRemovedPtr &o) noexcept
+    {
+        if (p != o.p) {
+            EvRemovedFlag *old = p;
+            p = o.p;
+            if (p) p->addref();
+            if (old) old->release();
+        }
+        return *this;
+    }
+    EvRemovedPtr &operator=(EvRemovedPtr &&o) noexcept
+    {
+        if (this != &o) {
+            EvRemovedFlag *old = p;
+            p = o.p;
+            o.p = nullptr;
+            if (old) old->release();
+        }
+        return *this;
+    }
+    ~EvRemovedPtr() { if (p) p->release(); }
+    explicit operator bool() const { return p != nullptr; }
+    std::atomic<bool> *operator->() const { return &p->flag; }
+    static EvRemovedPtr create() { return EvRemovedPtr(new (std::nothrow) EvRemovedFlag()); }
+};
+
 struct AttachedHandler {
     std::u16string type;
     tt::ComBox<IDispatch> disp;
-    std::shared_ptr<std::atomic<bool>> removed;
+    EvRemovedPtr removed;
 };
 
 struct DomListenerEntry {
     std::u16string type;
     tt::ComBox<IDispatch> disp;
     bool capture = false;
-    std::shared_ptr<std::atomic<bool>> removed;
+    EvRemovedPtr removed;
 };
 
 struct CpSinkEntry {
@@ -1275,7 +1342,7 @@ struct EventTargetStore {
 
 std::shared_ptr<EventTargetStore> tt_mshtml_create_event_store()
 {
-    return std::shared_ptr<EventTargetStore>(new (std::nothrow) EventTargetStore());
+    return ev_make_shared_nothrow<EventTargetStore>();
 }
 
 /* Drop only script-engine handlers from an EventTargetStore, keeping all program-owned handlers intact. */
@@ -1417,7 +1484,9 @@ HRESULT tt_mshtml_ev_attach(const std::shared_ptr<EventTargetStore> &st, BSTR ev
     if (!disp || !tt_probe_com_iface(disp, 7)) return E_INVALIDARG;
     std::u16string key = normalize_ev_name(nm, true);
     auto box = tt::ComBox<IDispatch>::retain(disp);
-    auto rem = std::make_shared<std::atomic<bool>>(false);
+    if (!box) return E_OUTOFMEMORY;
+    auto rem = EvRemovedPtr::create();
+    if (!rem) return E_OUTOFMEMORY;
     pthread_mutex_lock(&st->mu_);
     st->attached_.push_back(AttachedHandler{ key, std::move(box), std::move(rem) });
     pthread_mutex_unlock(&st->mu_);
@@ -1458,7 +1527,9 @@ HRESULT tt_mshtml_ev_add_listener(const std::shared_ptr<EventTargetStore> &st, B
     std::u16string key = normalize_ev_name(nm, false);
     bool cap = (useCapture != VARIANT_FALSE);
     auto box = tt::ComBox<IDispatch>::retain(listener);
-    auto rem = std::make_shared<std::atomic<bool>>(false);
+    if (!box) return E_OUTOFMEMORY;
+    auto rem = EvRemovedPtr::create();
+    if (!rem) return E_OUTOFMEMORY;
     pthread_mutex_lock(&st->mu_);
     bool dup = false;
     for (const auto &e : st->listeners_) {
@@ -1608,7 +1679,7 @@ HRESULT tt_mshtml_create_dom_event(const std::u16string &iface_name, void **ppv)
     else
         return (HRESULT)0x80700009u /* DOM NOT_SUPPORTED_ERR */;
 
-    auto d = std::shared_ptr<EventData>(new (std::nothrow) EventData());
+    auto d = ev_make_shared_nothrow<EventData>();
     if (!d) return E_OUTOFMEMORY;
     d->kind = k;
     d->client_x = d->client_y = d->screen_x = d->screen_y = 0;
@@ -1626,7 +1697,7 @@ HRESULT tt_mshtml_create_event_object(VARIANT *pvarTemplate, void **ppv)
     if (pvarTemplate && tt_mem_readable(pvarTemplate, sizeof(VARIANT)) &&
         pvarTemplate->vt == VT_DISPATCH && pvarTemplate->pdispVal) {
         if (auto src = tt_mshtml_extract_event_data(pvarTemplate->pdispVal)) {
-            d = std::shared_ptr<EventData>(new (std::nothrow) EventData());
+            d = ev_make_shared_nothrow<EventData>();
             if (!d) return E_OUTOFMEMORY;
             pthread_mutex_lock(&src->mu_);
             d->kind = src->kind; d->type = src->type; d->has_type = src->has_type;
@@ -1641,7 +1712,7 @@ HRESULT tt_mshtml_create_event_object(VARIANT *pvarTemplate, void **ppv)
         }
     }
     if (!d) {
-        d = std::shared_ptr<EventData>(new (std::nothrow) EventData());
+        d = ev_make_shared_nothrow<EventData>();
         if (!d) return E_OUTOFMEMORY;
     }
     auto *obj = new (std::nothrow) HtmlEventObj(std::move(d));
@@ -1653,7 +1724,7 @@ HRESULT tt_mshtml_create_event_object(VARIANT *pvarTemplate, void **ppv)
 std::shared_ptr<EventData> tt_mshtml_make_event_data(const std::u16string &type, EventKind kind,
                                                      bool bubbles, bool cancelable, bool trusted)
 {
-    auto d = std::shared_ptr<EventData>(new (std::nothrow) EventData());
+    auto d = ev_make_shared_nothrow<EventData>();
     if (!d) return nullptr;
     d->kind = kind;
     d->type = normalize_ev_name(type, true);
@@ -1862,6 +1933,9 @@ static void invoke_event_handler(IDispatch *fn, IDispatch *this_disp, IDispatch 
         GUID iid_null{};
         { tt::AppCall app; fn->Invoke(0, iid_null, 0, 1 /* DISPATCH_METHOD */, &dp, &res, &ei, nullptr); }
     }
+    if (ei.bstrSource) tt_SysFreeString(ei.bstrSource);
+    if (ei.bstrDescription) tt_SysFreeString(ei.bstrDescription);
+    if (ei.bstrHelpFile) tt_SysFreeString(ei.bstrHelpFile);
 
     if (res.vt == VT_BOOL && res.boolVal == VARIANT_FALSE && ev) {
         auto box = VariantBox::copy_from(res);
@@ -1896,6 +1970,9 @@ static void invoke_cp_sinks(const std::vector<CpSinkEntry> &sinks, DISPID dispid
         EXCEPINFO ei{};
         UINT arg_err = 0;
         { tt::AppCall app; d->Invoke(dispid, iid_null, 0, 1 /* DISPATCH_METHOD */, &dp, &res, &ei, &arg_err); }
+        if (ei.bstrSource) tt_SysFreeString(ei.bstrSource);
+        if (ei.bstrDescription) tt_SysFreeString(ei.bstrDescription);
+        if (ei.bstrHelpFile) tt_SysFreeString(ei.bstrHelpFile);
         if (res.vt == VT_BOOL && res.boolVal == VARIANT_FALSE && ev) {
             pthread_mutex_lock(&ev->mu_);
             if (ev->cancelable) ev->default_prevented = true;
@@ -1916,7 +1993,7 @@ bool tt_mshtml_dispatch_event(const std::shared_ptr<EventData> &ev,
     if (!ev || chain.empty()) return true;
     struct SnapHandler {
         tt::ComBox<IDispatch> disp;
-        std::shared_ptr<std::atomic<bool>> removed;
+        EvRemovedPtr removed;
         bool is_removed() const { return removed && removed->load(std::memory_order_acquire); }
     };
     struct DispatchUndoState {

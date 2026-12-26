@@ -589,26 +589,27 @@ struct P2OleObjectTearOff final : public IOleObject_ {
         *c = 0;
         IOleAdviseHolder_p2 *h = ensure_adv_holder();
         if (!h) return E_OUTOFMEMORY;
-        HRESULT hr = h->Advise(pAdvSink, c);
-        h->Release();
-        return hr;
+        tt::CallRefs refs;
+        refs.hold(h);
+        return h->Advise(pAdvSink, c);
     }
     HRESULT WINAPI Unadvise(DWORD dwConnection) override
     {
         IOleAdviseHolder_p2 *h = ensure_adv_holder();
         if (!h) return (HRESULT)0x80040004 /* OLE_E_NOCONNECTION */;
-        HRESULT hr = h->Unadvise(dwConnection);
-        h->Release();
-        return hr;
+        tt::CallRefs refs;
+        refs.hold(h);
+        return h->Unadvise(dwConnection);
     }
     HRESULT WINAPI EnumAdvise(void **pp) override
     {
         if (!tt_probe_out_ptr(pp)) return E_POINTER;
+        *pp = nullptr;
         IOleAdviseHolder_p2 *h = ensure_adv_holder();
         if (!h) return E_OUTOFMEMORY;
-        HRESULT hr = h->EnumAdvise(pp);
-        h->Release();
-        return hr;
+        tt::CallRefs refs;
+        refs.hold(h);
+        return h->EnumAdvise(pp);
     }
     HRESULT WINAPI GetMiscStatus(DWORD, DWORD *st) override { if (!tt_probe_write_obj(st)) return E_POINTER; *st = 0; return S_OK; }
     HRESULT WINAPI SetColorScheme(void *) override { return S_OK; }
@@ -15042,7 +15043,7 @@ public:
         uint64_t ver = (uint64_t)(maj & 0xFFFFu);
         ver = (ver << 16) | (uint64_t)(min & 0xFFFFu);
         ver = (ver << 16) | (uint64_t)(build & 0xFFFFu);
-        ver = (ver << 16) | (uint64_t)revision;
+        ver = (ver << 16) | (uint64_t)(revision & 0xFFFFu);
         char buf[32];
         snprintf(buf, sizeof(buf), "%llu", (unsigned long long)ver);
         char16_t wbuf[32];

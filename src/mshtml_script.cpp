@@ -13,13 +13,43 @@
 #include "util/ascii.h"
 #include "util/com_box.h"
 
+#include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <new>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 namespace tt_mshtml {
+
+template <class T>
+struct ScrPreallocAlloc {
+    using value_type = T;
+    void *mem;
+    explicit ScrPreallocAlloc(void *m) noexcept : mem(m) {}
+    template <class U> ScrPreallocAlloc(const ScrPreallocAlloc<U> &o) noexcept : mem(o.mem) {}
+    T *allocate(size_t) noexcept
+    {
+        static_assert(sizeof(T) <= 64 && alignof(T) <= alignof(max_align_t), "control block exceeds 64B");
+        void *p = mem;
+        mem = nullptr;
+        return static_cast<T *>(p);
+    }
+    void deallocate(T *p, size_t) noexcept { free(p); }
+    template <class U> bool operator==(const ScrPreallocAlloc<U> &) const noexcept { return true; }
+    template <class U> bool operator!=(const ScrPreallocAlloc<U> &) const noexcept { return false; }
+};
+
+template <class T, class... Args>
+static std::shared_ptr<T> scr_make_shared_nothrow(Args &&...args)
+{
+    void *cb = malloc(64);
+    if (!cb) return {};
+    T *raw = new (std::nothrow) T(std::forward<Args>(args)...);
+    if (!raw) { free(cb); return {}; }
+    return std::shared_ptr<T>(raw, std::default_delete<T>(), ScrPreallocAlloc<char>(cb));
+}
 
 /* ================================================================== GUIDs & COM Interfaces */
 
@@ -632,7 +662,11 @@ class ScriptHostImpl final : public IScriptHost {
             return (hr < 0) ? hr : E_FAIL;
         }
 
-        auto entry = std::make_shared<EngineEntry>();
+        auto entry = scr_make_shared_nothrow<EngineEntry>();
+        if (!entry) {
+            safe_release_com(as);
+            return E_OUTOFMEMORY;
+        }
         entry->clsid = clsid;
         entry->as = as;
         entry->site = new (std::nothrow) MshtmlActiveScriptSite(host_);
@@ -790,19 +824,23 @@ class ScriptHostImpl final : public IScriptHost {
             if (as->GetScriptDispatch(nullptr, &sd) < 0) sd = nullptr;
         }
         if (sd && tt_probe_com_iface(sd, 7, true)) {
-            auto box = std::make_shared<ScriptDispBox>();
-            box->disp = sd;
-            IDispatchEx_s *sdx = nullptr;
-            {
-                tt::AppCall app;
-                if (sd->QueryInterface(IID_IDispatchEx_s, reinterpret_cast<void **>(&sdx)) >= 0 &&
-                    sdx && tt_probe_com_iface(sdx, 15, true)) {
-                    box->dispex = sdx;
-                } else {
-                    safe_release_com(sdx);
+            auto box = scr_make_shared_nothrow<ScriptDispBox>();
+            if (box) {
+                box->disp = sd;
+                IDispatchEx_s *sdx = nullptr;
+                {
+                    tt::AppCall app;
+                    if (sd->QueryInterface(IID_IDispatchEx_s, reinterpret_cast<void **>(&sdx)) >= 0 &&
+                        sdx && tt_probe_com_iface(sdx, 15, true)) {
+                        box->dispex = sdx;
+                    } else {
+                        safe_release_com(sdx);
+                    }
                 }
+                entry->disp_box = std::move(box);
+            } else {
+                safe_release_com(sd);
             }
-            entry->disp_box = std::move(box);
         } else {
             safe_release_com(sd);
         }
@@ -869,28 +907,32 @@ class ScriptHostImpl final : public IScriptHost {
             if (e->as->GetScriptDispatch(nullptr, &sd) < 0) sd = nullptr;
         }
         if (sd && tt_probe_com_iface(sd, 7, true)) {
-            auto box = std::make_shared<ScriptDispBox>();
-            box->disp = sd;
-            IDispatchEx_s *sdx = nullptr;
-            {
-                tt::AppCall app;
-                if (sd->QueryInterface(IID_IDispatchEx_s, reinterpret_cast<void **>(&sdx)) >= 0 &&
-                    sdx && tt_probe_com_iface(sdx, 15, true)) {
-                    box->dispex = sdx;
-                } else {
-                    safe_release_com(sdx);
+            auto box = scr_make_shared_nothrow<ScriptDispBox>();
+            if (box) {
+                box->disp = sd;
+                IDispatchEx_s *sdx = nullptr;
+                {
+                    tt::AppCall app;
+                    if (sd->QueryInterface(IID_IDispatchEx_s, reinterpret_cast<void **>(&sdx)) >= 0 &&
+                        sdx && tt_probe_com_iface(sdx, 15, true)) {
+                        box->dispex = sdx;
+                    } else {
+                        safe_release_com(sdx);
+                    }
                 }
-            }
-            std::shared_ptr<ScriptDispBox> discard;
-            {
-                tt::ScopedLock l(mu_);
-                if (!closed_ && !e->disp_box) {
-                    e->disp_box = std::move(box);
-                } else {
-                    discard = std::move(box);
+                std::shared_ptr<ScriptDispBox> discard;
+                {
+                    tt::ScopedLock l(mu_);
+                    if (!closed_ && !e->disp_box) {
+                        e->disp_box = std::move(box);
+                    } else {
+                        discard = std::move(box);
+                    }
                 }
+                /* discard destroyed off-lock */
+            } else {
+                safe_release_com(sd);
             }
-            /* discard destroyed off-lock */
         } else {
             safe_release_com(sd);
         }
@@ -1235,7 +1277,7 @@ public:
 std::shared_ptr<IScriptHost> tt_mshtml_create_script_host(IMshtmlDocumentHost *host)
 {
     if (!host) return nullptr;
-    return std::shared_ptr<IScriptHost>(new (std::nothrow) ScriptHostImpl(host));
+    return scr_make_shared_nothrow<ScriptHostImpl>(host);
 }
 
 } // namespace tt_mshtml

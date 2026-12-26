@@ -34,6 +34,8 @@
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
+#include "util/call_refs.h"
+#include "util/code_ptr.h"
 #include "util/unwind_undo.h"
 
 extern HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);
@@ -335,11 +337,34 @@ inline Fn lookup_api(const char *dll, const char *name)
 }
 
 template <class T>
+struct MshPreallocAlloc {
+    using value_type = T;
+    void *mem;
+    explicit MshPreallocAlloc(void *m) noexcept : mem(m) {}
+    template <class U> MshPreallocAlloc(const MshPreallocAlloc<U> &o) noexcept : mem(o.mem) {}
+    T *allocate(size_t) noexcept
+    {
+        static_assert(sizeof(T) <= 64 && alignof(T) <= alignof(max_align_t), "control block exceeds 64B");
+        void *p = mem;
+        mem = nullptr;
+        return static_cast<T *>(p);
+    }
+    void deallocate(T *p, size_t) noexcept { free(p); }
+    template <class U> bool operator==(const MshPreallocAlloc<U> &) const noexcept { return true; }
+    template <class U> bool operator!=(const MshPreallocAlloc<U> &) const noexcept { return false; }
+};
+
+template <class T>
 inline std::shared_ptr<T> make_com_ref(T *p, bool addref = true)
 {
     if (!p) return {};
+    void *cb = malloc(64);
+    if (!cb) {
+        if (!addref) { tt::AppCall app; p->Release(); }
+        return {};
+    }
     if (addref) { tt::AppCall app; p->AddRef(); }
-    return std::shared_ptr<T>(p, [](T *q) { if (q) { tt::AppCall app; q->Release(); } });
+    return std::shared_ptr<T>(p, [](T *q) { if (q) { tt::AppCall app; q->Release(); } }, MshPreallocAlloc<char>(cb));
 }
 
 inline bool probe_com_obj(const void *p, size_t min_slots = 3)
@@ -7486,7 +7511,13 @@ public:
             fire = true;
         }
         pthread_mutex_unlock(&mu_);
-        if (fire && cb) { tt::AppCall app; cb(static_cast<IImgCtx_m *>(this), priv); }
+        if (fire && cb && tt_code_callable((const void *)cb)) {
+            tt::CallRefs refs;
+            AddRef();
+            refs.hold(static_cast<IImgCtx_m *>(this));
+            tt::AppCall app;
+            cb(static_cast<IImgCtx_m *>(this), priv);
+        }
         return S_OK;
     }
     HRESULT WINAPI SelectChanges(ULONG ulChgOn, ULONG ulChgOff, BOOL fSignal) override
@@ -7502,11 +7533,18 @@ public:
             fire = true;
         }
         pthread_mutex_unlock(&mu_);
-        if (fire && cb) { tt::AppCall app; cb(static_cast<IImgCtx_m *>(this), priv); }
+        if (fire && cb && tt_code_callable((const void *)cb)) {
+            tt::CallRefs refs;
+            AddRef();
+            refs.hold(static_cast<IImgCtx_m *>(this));
+            tt::AppCall app;
+            cb(static_cast<IImgCtx_m *>(this), priv);
+        }
         return S_OK;
     }
     HRESULT WINAPI SetCallback(PFNIMGCTXCALLBACK_m pfn, void *pvPrivateData) override
     {
+        if (pfn && !tt_code_callable((const void *)pfn)) return E_INVALIDARG;
         pthread_mutex_lock(&mu_);
         cb_ = pfn;
         cb_priv_ = pvPrivateData;

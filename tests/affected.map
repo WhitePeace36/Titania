@@ -14473,3 +14473,14 @@ src/msi_patch.cpp                    ^test_h14_p6c_db_1440\b
 src/msi_remote.cpp                   ^test_h14_p6c_db_1440\b
 src/msi_rollback.cpp                 ^test_h14_p6c_db_1440\b
 tests/test_h14_p6c_db_1440.c         ^test_h14_p6c_db_1440\b
+# test_h14_p6a_webms_1440: Hunt-14 P6A web/MSHTML hardening (H14P6A-6/7/8/9/18/20/21/25/26)
+src/p2_web_mshtml_classes.cpp        ^test_h14_p6a_webms_1440\b
+src/p2_web_script_classes.cpp        ^test_h14_p6a_webms_1440\b
+src/p2_web_ifaces.cpp                ^test_h14_p6a_webms_1440\b
+src/p2_launcher_ui_classes.cpp       ^test_h14_p6a_webms_1440\b
+src/mshtml_doc.cpp                   ^test_h14_p6a_webms_1440\b
+src/mshtml_dom.cpp                   ^test_h14_p6a_webms_1440\b
+src/mshtml_events.cpp                ^test_h14_p6a_webms_1440\b
+src/mshtml_activex.cpp               ^test_h14_p6a_webms_1440\b
+src/mshtml_script.cpp                ^test_h14_p6a_webms_1440\b
+tests/test_h14_p6a_webms_1440.c      ^test_h14_p6a_webms_1440\b

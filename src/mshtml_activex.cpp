@@ -17,13 +17,44 @@
 #include "util/unwind_undo.h"
 
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <new>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 namespace tt_mshtml {
+
+/* Preallocated control-block allocator so std::shared_ptr never calls throwing operator new under -fno-exceptions. */
+template <class T>
+struct AxPreallocAlloc {
+    using value_type = T;
+    void *mem;
+    explicit AxPreallocAlloc(void *m) noexcept : mem(m) {}
+    template <class U> AxPreallocAlloc(const AxPreallocAlloc<U> &o) noexcept : mem(o.mem) {}
+    T *allocate(size_t) noexcept
+    {
+        static_assert(sizeof(T) <= 64 && alignof(T) <= alignof(max_align_t), "control block exceeds 64B");
+        void *p = mem;
+        mem = nullptr;
+        return static_cast<T *>(p);
+    }
+    void deallocate(T *p, size_t) noexcept { free(p); }
+    template <class U> bool operator==(const AxPreallocAlloc<U> &) const noexcept { return true; }
+    template <class U> bool operator!=(const AxPreallocAlloc<U> &) const noexcept { return false; }
+};
+
+template <class T, class... Args>
+static std::shared_ptr<T> ax_make_shared_nothrow(Args &&...args)
+{
+    void *cb = malloc(64);
+    if (!cb) return {};
+    T *raw = new (std::nothrow) T(std::forward<Args>(args)...);
+    if (!raw) { free(cb); return {}; }
+    return std::shared_ptr<T>(raw, std::default_delete<T>(), AxPreallocAlloc<char>(cb));
+}
 
 #define AX_GUID(name, l, w1, w2, b1,b2,b3,b4,b5,b6,b7,b8) \
     static constexpr GUID name = { l, w1, w2, { b1,b2,b3,b4,b5,b6,b7,b8 } }
@@ -1605,7 +1636,8 @@ public:
         if (is_attached && ole_obj_) activate_in_place();
 
         /* Publish immutable COM state bundle atomically under mu_ (re-checking closed_ and ip_obj_) */
-        auto c = std::make_shared<AxComState>();
+        auto c = ax_make_shared_nothrow<AxComState>();
+        if (!c) return false;
         bool published = false;
         {
             tt::ScopedLock l(mu_);
@@ -1911,7 +1943,8 @@ std::shared_ptr<IActiveXObjectHost> tt_mshtml_create_activex_host(
 {
     GUID clsid{};
     if (!parse_clsid_attr(classid_str, &clsid)) return nullptr;
-    auto ax = std::make_shared<ActiveXHostImpl>(doc_host, width_px, height_px);
+    auto ax = ax_make_shared_nothrow<ActiveXHostImpl>(doc_host, width_px, height_px);
+    if (!ax) return nullptr;
     if (!ax->init(clsid, params, has_params_section, is_attached)) {
         ax->close();
         return nullptr;

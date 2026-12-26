@@ -31,6 +31,8 @@
 #include "util/guest_probe.h"
 #include "util/com_slots.h"
 #include "util/com_box.h"
+#include "util/call_refs.h"
+#include "util/unwind_undo.h"
 #include "util/str_conv.h"
 #include "util/url_pct.h"
 #include "com.h"
@@ -175,22 +177,71 @@ static HRESULT out_bstr_optional(BSTR *out, const std::string &s, bool present)
 }
 
 template <class T>
-struct ComHolder {
-    T *ptr;
-    explicit ComHolder(T *p) : ptr(p) {}
-    ~ComHolder() { tt::com_release_safe(ptr); }
+struct WebPreallocAlloc {
+    using value_type = T;
+    void *mem;
+    explicit WebPreallocAlloc(void *m) noexcept : mem(m) {}
+    template <class U> WebPreallocAlloc(const WebPreallocAlloc<U> &o) noexcept : mem(o.mem) {}
+    T *allocate(size_t) noexcept
+    {
+        static_assert(sizeof(T) <= 64 && alignof(T) <= alignof(max_align_t), "control block exceeds 64B");
+        void *p = mem;
+        mem = nullptr;
+        return static_cast<T *>(p);
+    }
+    void deallocate(T *p, size_t) noexcept { free(p); }
+    template <class U> bool operator==(const WebPreallocAlloc<U> &) const noexcept { return true; }
+    template <class U> bool operator!=(const WebPreallocAlloc<U> &) const noexcept { return false; }
 };
 
-template <class T>
-using SharedCom = std::shared_ptr<ComHolder<T>>;
-
-template <class T>
-static SharedCom<T> make_shared_com(T *p, bool addref = false)
+template <class T, class... Args>
+static std::shared_ptr<T> web_make_shared_nothrow(Args &&...args)
 {
-    if (!p) return {};
-    if (addref) { tt::AppCall app; p->AddRef(); }
-    return std::make_shared<ComHolder<T>>(p);
+    void *cb = malloc(64);
+    if (!cb) return {};
+    T *raw = new (std::nothrow) T(std::forward<Args>(args)...);
+    if (!raw) { free(cb); return {}; }
+    return std::shared_ptr<T>(raw, std::default_delete<T>(), WebPreallocAlloc<char>(cb));
 }
+
+static void release_com_box_node(void *p)
+{
+    if (p) static_cast<tt::ComBoxNode<IUnknown> *>(p)->release();
+}
+
+/* Stack-only SEH-safe COM reference guard (stores raw COM pointer in UnwindUndo, never a stack address). */
+template <class T>
+class ScopedCom {
+    T *p_ = nullptr;
+    tt::UnwindUndo undo_;
+    static void drop(void *q) { tt::com_release_safe(static_cast<T *>(q)); }
+public:
+    __attribute__((always_inline)) explicit ScopedCom(T *ptr = nullptr) : p_(ptr), undo_(ptr, drop) {}
+    __attribute__((always_inline)) ~ScopedCom()
+    {
+        undo_.end();
+        tt::com_release_safe(p_);
+    }
+    void reset(T *np = nullptr)
+    {
+        T *old = p_;
+        p_ = np;
+        undo_.held(np);
+        if (old) tt::com_release_safe(old);
+    }
+    T *detach()
+    {
+        T *r = p_;
+        p_ = nullptr;
+        undo_.held(nullptr);
+        return r;
+    }
+    T *get() const { return p_; }
+    T *operator->() const { return p_; }
+    explicit operator bool() const { return p_ != nullptr; }
+    ScopedCom(const ScopedCom &) = delete;
+    ScopedCom &operator=(const ScopedCom &) = delete;
+};
 
 template <class T>
 struct ComRef {
@@ -660,11 +711,11 @@ public:
             tt_builtin_lookup("urlmon", "CreateIUriBuilder"));
         if (!fn) return E_NOTIMPL_;
         void *uri_ptr = iuri_;
-        ComRef<IUnknown> queried;
+        ScopedCom<IUnknown> queried;
         if (!uri_ptr && owner_) {
             IUnknown *u = nullptr;
             if (owner_->QueryInterface(IID_IUri_, (void **)&u) >= 0 && u) {
-                queried.reset(u, false);
+                queried.reset(u);
                 uri_ptr = u;
             }
         }
@@ -1091,10 +1142,11 @@ public:
         return fn(nullptr, reinterpret_cast<const WCHAR *>(name.c_str()), ppmk);
     }
 
-    static HRESULT prepare_bind_ctx(ttcom::IBindCtx *pBC, IUnknown *pBSC, ComRef<ttcom::IBindCtx> &bc)
+    static HRESULT prepare_bind_ctx(ttcom::IBindCtx *pBC, IUnknown *pBSC, ScopedCom<ttcom::IBindCtx> &bc)
     {
         if (pBC) {
-            bc.reset(pBC, true);
+            if (!tt::com_addref_safe(pBC)) return E_INVALIDARG_;
+            bc.reset(pBC);
             if (pBSC) {
                 auto reg = reinterpret_cast<HRESULT (WINAPI *)(ttcom::IBindCtx *, IUnknown *, IUnknown **, DWORD)>(
                     tt_builtin_lookup("urlmon", "RegisterBindStatusCallback"));
@@ -1112,7 +1164,7 @@ public:
                 tt_builtin_lookup("ole32", "CreateBindCtx"));
             if (!create_bc || create_bc(0, &nbc) < 0 || !nbc) return E_FAIL_;
         }
-        bc.reset(nbc, false);
+        bc.reset(nbc);
         return S_OK;
     }
 
@@ -1129,7 +1181,7 @@ public:
         if (pBC && !tt_probe_com_slots(pBC, {9, 10})) return E_INVALIDARG_;
         if (pBSC && !tt_probe_com_slots(pBSC, {})) return E_INVALIDARG_;
 
-        ComRef<ttcom::IBindCtx> bc;
+        ScopedCom<ttcom::IBindCtx> bc;
         HRESULT bhr = prepare_bind_ctx(pBC, pBSC, bc);
         if (bhr < 0) return bhr;
         HRESULT hr;
@@ -1150,7 +1202,7 @@ public:
         if (pBC && !tt_probe_com_slots(pBC, {9, 10})) return E_INVALIDARG_;
         if (pBSC && !tt_probe_com_slots(pBSC, {})) return E_INVALIDARG_;
 
-        ComRef<ttcom::IBindCtx> bc;
+        ScopedCom<ttcom::IBindCtx> bc;
         HRESULT bhr = prepare_bind_ctx(pBC, pBSC, bc);
         if (bhr < 0) return bhr;
         HRESULT hr;
@@ -2350,12 +2402,42 @@ class MXXMLFilterObj final : public IMXXMLFilter {
     ComRef<IUnknown> owner_;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     std::map<std::u16string, bool> feats_;
-    SharedCom<IUnknown> resolver_, content_, dtd_, error_;
+    tt::ComBoxNode<IUnknown> *resolver_ = nullptr, *content_ = nullptr, *dtd_ = nullptr, *error_ = nullptr;
     ~MXXMLFilterObj()
     {
-        SharedCom<IUnknown> r, c, d, e;
-        r.swap(resolver_); c.swap(content_); d.swap(dtd_); e.swap(error_);
+        tt::ComBoxNode<IUnknown> *r = resolver_, *c = content_, *d = dtd_, *e = error_;
+        resolver_ = content_ = dtd_ = error_ = nullptr;
         pthread_mutex_destroy(&mu_);
+        if (r) r->release();
+        if (c) c->release();
+        if (d) d->release();
+        if (e) e->release();
+    }
+
+    HRESULT get_handler_slot(tt::ComBoxNode<IUnknown> *&slot, IUnknown **o)
+    {
+        tt::ComBoxNode<IUnknown> *keep = nullptr;
+        pthread_mutex_lock(&mu_); keep = slot; if (keep) keep->pin(); pthread_mutex_unlock(&mu_);
+        tt::UnwindUndo keep_u(keep, release_com_box_node);
+        if (keep) {
+            if (!tt::com_addref_safe(keep->ptr)) { keep_u.end(); keep->release(); *o = nullptr; return E_FAIL_; }
+            *o = keep->ptr;
+        } else {
+            *o = nullptr;
+        }
+        keep_u.end();
+        if (keep) keep->release();
+        return S_OK;
+    }
+
+    HRESULT put_handler_slot(tt::ComBoxNode<IUnknown> *&slot, IUnknown *o)
+    {
+        tt::ComBoxNode<IUnknown> *next = o ? tt::ComBoxNode<IUnknown>::retain(o) : nullptr;
+        if (o && !next) return E_OUTOFMEMORY_;
+        tt::ComBoxNode<IUnknown> *old = nullptr;
+        pthread_mutex_lock(&mu_); old = slot; slot = next; pthread_mutex_unlock(&mu_);
+        if (old) old->release();
+        return S_OK;
     }
 
     ISAXXMLReader *owner_reader()
@@ -2387,7 +2469,7 @@ public:
         if (!fValue || !tt_mem_writable(fValue, sizeof(VARIANT_BOOL))) return E_POINTER_;
         std::u16string n;
         if (!safe_read_wstr(strName, &n, false) || n.empty()) return E_INVALIDARG_;
-        if (ComRef<ISAXXMLReader> r(owner_reader(), false); r) {
+        if (ScopedCom<ISAXXMLReader> r(owner_reader()); r) {
             return r->getFeature(reinterpret_cast<const WCHAR *>(n.c_str()), fValue);
         }
         pthread_mutex_lock(&mu_);
@@ -2401,7 +2483,7 @@ public:
     {
         std::u16string n;
         if (!safe_read_wstr(strName, &n, false) || n.empty()) return E_INVALIDARG_;
-        if (ComRef<ISAXXMLReader> r(owner_reader(), false); r) {
+        if (ScopedCom<ISAXXMLReader> r(owner_reader()); r) {
             return r->putFeature(reinterpret_cast<const WCHAR *>(n.c_str()), fValue);
         }
         pthread_mutex_lock(&mu_);
@@ -2414,7 +2496,7 @@ public:
         if (!varValue || !tt_mem_writable(varValue, sizeof(VARIANT))) return E_POINTER_;
         std::u16string n;
         if (!safe_read_wstr(strName, &n, false) || n.empty()) return E_INVALIDARG_;
-        if (ComRef<ISAXXMLReader> r(owner_reader(), false); r) {
+        if (ScopedCom<ISAXXMLReader> r(owner_reader()); r) {
             return r->getProperty(reinterpret_cast<const WCHAR *>(n.c_str()), varValue);
         }
         tt_VariantInit(varValue);
@@ -2424,7 +2506,7 @@ public:
     {
         std::u16string n;
         if (!safe_read_wstr(strName, &n, false) || n.empty()) return E_INVALIDARG_;
-        if (ComRef<ISAXXMLReader> r(owner_reader(), false); r) {
+        if (ScopedCom<ISAXXMLReader> r(owner_reader()); r) {
             return r->putProperty(reinterpret_cast<const WCHAR *>(n.c_str()), varValue);
         }
         return S_OK;
@@ -2432,22 +2514,18 @@ public:
     HRESULT WINAPI get_entityResolver(IUnknown **o) override
     {
         if (!o || !tt_mem_writable(o, sizeof(void *))) return E_POINTER_;
-        if (ComRef<ISAXXMLReader> r(owner_reader(), false); r) {
+        if (ScopedCom<ISAXXMLReader> r(owner_reader()); r) {
             ISAXEntityResolver *er = nullptr;
             HRESULT hr = r->getEntityResolver(&er);
             *o = er;
             return hr;
         }
-        SharedCom<IUnknown> keep;
-        pthread_mutex_lock(&mu_); keep = resolver_; pthread_mutex_unlock(&mu_);
-        if (keep) { tt::AppCall app; keep->ptr->AddRef(); }
-        *o = keep ? keep->ptr : nullptr;
-        return S_OK;
+        return get_handler_slot(resolver_, o);
     }
     HRESULT WINAPI putref_entityResolver(IUnknown *o) override
     {
         if (o && !probe_vtable(o, 3)) return E_INVALIDARG_;
-        if (ComRef<ISAXXMLReader> r(owner_reader(), false); r) {
+        if (ScopedCom<ISAXXMLReader> r(owner_reader()); r) {
             if (!o) {
                 r->putEntityResolver(nullptr);
                 VARIANT v; tt_VariantInit(&v);
@@ -2458,51 +2536,37 @@ public:
             HRESULT qhr = E_NOINTERFACE_;
             { tt::AppCall app; qhr = o->QueryInterface(IID_ISAXEntityResolver, reinterpret_cast<void **>(&ser)); }
             if (qhr >= 0 && ser) {
-                if (!probe_vtable(ser, 4)) {
-                    if (probe_vtable(ser, 3)) { tt::AppCall app; ser->Release(); }
-                    return E_INVALIDARG_;
-                }
-                HRESULT hr = r->putEntityResolver(ser);
-                { tt::AppCall app; ser->Release(); }
-                return hr;
+                ScopedCom<ISAXEntityResolver> ser_g(ser);
+                if (!probe_vtable(ser, 4)) return E_INVALIDARG_;
+                return r->putEntityResolver(ser);
             }
             IVBSAXEntityResolver *vber = nullptr;
             { tt::AppCall app; qhr = o->QueryInterface(IID_IVBSAXEntityResolver, reinterpret_cast<void **>(&vber)); }
             if (qhr >= 0 && vber) {
-                if (!probe_vtable(vber, 8)) {
-                    if (probe_vtable(vber, 3)) { tt::AppCall app; vber->Release(); }
-                    return E_INVALIDARG_;
-                }
+                ScopedCom<IVBSAXEntityResolver> vber_g(vber);
+                if (!probe_vtable(vber, 8)) return E_INVALIDARG_;
                 VARIANT v; tt_VariantInit(&v); v.vt = VT_UNKNOWN; v.punkVal = vber;
-                HRESULT hr = r->putProperty(reinterpret_cast<const WCHAR *>(u"__vb_entity_resolver"), v);
-                { tt::AppCall app; vber->Release(); }
-                return hr;
+                return r->putProperty(reinterpret_cast<const WCHAR *>(u"__vb_entity_resolver"), v);
             }
             return E_NOINTERFACE_;
         }
-        SharedCom<IUnknown> next = make_shared_com(o, true), old;
-        pthread_mutex_lock(&mu_); old.swap(resolver_); resolver_.swap(next); pthread_mutex_unlock(&mu_);
-        return S_OK;
+        return put_handler_slot(resolver_, o);
     }
     HRESULT WINAPI get_contentHandler(IUnknown **o) override
     {
         if (!o || !tt_mem_writable(o, sizeof(void *))) return E_POINTER_;
-        if (ComRef<ISAXXMLReader> r(owner_reader(), false); r) {
+        if (ScopedCom<ISAXXMLReader> r(owner_reader()); r) {
             ISAXContentHandler *ch = nullptr;
             HRESULT hr = r->getContentHandler(&ch);
             *o = ch;
             return hr;
         }
-        SharedCom<IUnknown> keep;
-        pthread_mutex_lock(&mu_); keep = content_; pthread_mutex_unlock(&mu_);
-        if (keep) { tt::AppCall app; keep->ptr->AddRef(); }
-        *o = keep ? keep->ptr : nullptr;
-        return S_OK;
+        return get_handler_slot(content_, o);
     }
     HRESULT WINAPI putref_contentHandler(IUnknown *o) override
     {
         if (o && !probe_vtable(o, 3)) return E_INVALIDARG_;
-        if (ComRef<ISAXXMLReader> r(owner_reader(), false); r) {
+        if (ScopedCom<ISAXXMLReader> r(owner_reader()); r) {
             if (!o) {
                 r->putContentHandler(nullptr);
                 VARIANT v; tt_VariantInit(&v);
@@ -2513,51 +2577,37 @@ public:
             HRESULT qhr = E_NOINTERFACE_;
             { tt::AppCall app; qhr = o->QueryInterface(IID_ISAXContentHandler, reinterpret_cast<void **>(&sch)); }
             if (qhr >= 0 && sch) {
-                if (!probe_vtable(sch, 14)) {
-                    if (probe_vtable(sch, 3)) { tt::AppCall app; sch->Release(); }
-                    return E_INVALIDARG_;
-                }
-                HRESULT hr = r->putContentHandler(sch);
-                { tt::AppCall app; sch->Release(); }
-                return hr;
+                ScopedCom<ISAXContentHandler> sch_g(sch);
+                if (!probe_vtable(sch, 14)) return E_INVALIDARG_;
+                return r->putContentHandler(sch);
             }
             IVBSAXContentHandler *vbch = nullptr;
             { tt::AppCall app; qhr = o->QueryInterface(IID_IVBSAXContentHandler, reinterpret_cast<void **>(&vbch)); }
             if (qhr >= 0 && vbch) {
-                if (!probe_vtable(vbch, 18)) {
-                    if (probe_vtable(vbch, 3)) { tt::AppCall app; vbch->Release(); }
-                    return E_INVALIDARG_;
-                }
+                ScopedCom<IVBSAXContentHandler> vbch_g(vbch);
+                if (!probe_vtable(vbch, 18)) return E_INVALIDARG_;
                 VARIANT v; tt_VariantInit(&v); v.vt = VT_UNKNOWN; v.punkVal = vbch;
-                HRESULT hr = r->putProperty(reinterpret_cast<const WCHAR *>(u"__vb_content_handler"), v);
-                { tt::AppCall app; vbch->Release(); }
-                return hr;
+                return r->putProperty(reinterpret_cast<const WCHAR *>(u"__vb_content_handler"), v);
             }
             return E_NOINTERFACE_;
         }
-        SharedCom<IUnknown> next = make_shared_com(o, true), old;
-        pthread_mutex_lock(&mu_); old.swap(content_); content_.swap(next); pthread_mutex_unlock(&mu_);
-        return S_OK;
+        return put_handler_slot(content_, o);
     }
     HRESULT WINAPI get_dtdHandler(IUnknown **o) override
     {
         if (!o || !tt_mem_writable(o, sizeof(void *))) return E_POINTER_;
-        if (ComRef<ISAXXMLReader> r(owner_reader(), false); r) {
+        if (ScopedCom<ISAXXMLReader> r(owner_reader()); r) {
             ISAXDTDHandler *dh = nullptr;
             HRESULT hr = r->getDTDHandler(&dh);
             *o = dh;
             return hr;
         }
-        SharedCom<IUnknown> keep;
-        pthread_mutex_lock(&mu_); keep = dtd_; pthread_mutex_unlock(&mu_);
-        if (keep) { tt::AppCall app; keep->ptr->AddRef(); }
-        *o = keep ? keep->ptr : nullptr;
-        return S_OK;
+        return get_handler_slot(dtd_, o);
     }
     HRESULT WINAPI putref_dtdHandler(IUnknown *o) override
     {
         if (o && !probe_vtable(o, 3)) return E_INVALIDARG_;
-        if (ComRef<ISAXXMLReader> r(owner_reader(), false); r) {
+        if (ScopedCom<ISAXXMLReader> r(owner_reader()); r) {
             if (!o) {
                 r->putDTDHandler(nullptr);
                 VARIANT v; tt_VariantInit(&v);
@@ -2568,51 +2618,37 @@ public:
             HRESULT qhr = E_NOINTERFACE_;
             { tt::AppCall app; qhr = o->QueryInterface(IID_ISAXDTDHandler, reinterpret_cast<void **>(&sdh)); }
             if (qhr >= 0 && sdh) {
-                if (!probe_vtable(sdh, 5)) {
-                    if (probe_vtable(sdh, 3)) { tt::AppCall app; sdh->Release(); }
-                    return E_INVALIDARG_;
-                }
-                HRESULT hr = r->putDTDHandler(sdh);
-                { tt::AppCall app; sdh->Release(); }
-                return hr;
+                ScopedCom<ISAXDTDHandler> sdh_g(sdh);
+                if (!probe_vtable(sdh, 5)) return E_INVALIDARG_;
+                return r->putDTDHandler(sdh);
             }
             IVBSAXDTDHandler *vbdh = nullptr;
             { tt::AppCall app; qhr = o->QueryInterface(IID_IVBSAXDTDHandler, reinterpret_cast<void **>(&vbdh)); }
             if (qhr >= 0 && vbdh) {
-                if (!probe_vtable(vbdh, 9)) {
-                    if (probe_vtable(vbdh, 3)) { tt::AppCall app; vbdh->Release(); }
-                    return E_INVALIDARG_;
-                }
+                ScopedCom<IVBSAXDTDHandler> vbdh_g(vbdh);
+                if (!probe_vtable(vbdh, 9)) return E_INVALIDARG_;
                 VARIANT v; tt_VariantInit(&v); v.vt = VT_UNKNOWN; v.punkVal = vbdh;
-                HRESULT hr = r->putProperty(reinterpret_cast<const WCHAR *>(u"__vb_dtd_handler"), v);
-                { tt::AppCall app; vbdh->Release(); }
-                return hr;
+                return r->putProperty(reinterpret_cast<const WCHAR *>(u"__vb_dtd_handler"), v);
             }
             return E_NOINTERFACE_;
         }
-        SharedCom<IUnknown> next = make_shared_com(o, true), old;
-        pthread_mutex_lock(&mu_); old.swap(dtd_); dtd_.swap(next); pthread_mutex_unlock(&mu_);
-        return S_OK;
+        return put_handler_slot(dtd_, o);
     }
     HRESULT WINAPI get_errorHandler(IUnknown **o) override
     {
         if (!o || !tt_mem_writable(o, sizeof(void *))) return E_POINTER_;
-        if (ComRef<ISAXXMLReader> r(owner_reader(), false); r) {
+        if (ScopedCom<ISAXXMLReader> r(owner_reader()); r) {
             ISAXErrorHandler *eh = nullptr;
             HRESULT hr = r->getErrorHandler(&eh);
             *o = eh;
             return hr;
         }
-        SharedCom<IUnknown> keep;
-        pthread_mutex_lock(&mu_); keep = error_; pthread_mutex_unlock(&mu_);
-        if (keep) { tt::AppCall app; keep->ptr->AddRef(); }
-        *o = keep ? keep->ptr : nullptr;
-        return S_OK;
+        return get_handler_slot(error_, o);
     }
     HRESULT WINAPI putref_errorHandler(IUnknown *o) override
     {
         if (o && !probe_vtable(o, 3)) return E_INVALIDARG_;
-        if (ComRef<ISAXXMLReader> r(owner_reader(), false); r) {
+        if (ScopedCom<ISAXXMLReader> r(owner_reader()); r) {
             if (!o) {
                 r->putErrorHandler(nullptr);
                 VARIANT v; tt_VariantInit(&v);
@@ -2623,31 +2659,21 @@ public:
             HRESULT qhr = E_NOINTERFACE_;
             { tt::AppCall app; qhr = o->QueryInterface(IID_ISAXErrorHandler, reinterpret_cast<void **>(&seh)); }
             if (qhr >= 0 && seh) {
-                if (!probe_vtable(seh, 6)) {
-                    if (probe_vtable(seh, 3)) { tt::AppCall app; seh->Release(); }
-                    return E_INVALIDARG_;
-                }
-                HRESULT hr = r->putErrorHandler(seh);
-                { tt::AppCall app; seh->Release(); }
-                return hr;
+                ScopedCom<ISAXErrorHandler> seh_g(seh);
+                if (!probe_vtable(seh, 6)) return E_INVALIDARG_;
+                return r->putErrorHandler(seh);
             }
             IVBSAXErrorHandler *vbeh = nullptr;
             { tt::AppCall app; qhr = o->QueryInterface(IID_IVBSAXErrorHandler, reinterpret_cast<void **>(&vbeh)); }
             if (qhr >= 0 && vbeh) {
-                if (!probe_vtable(vbeh, 10)) {
-                    if (probe_vtable(vbeh, 3)) { tt::AppCall app; vbeh->Release(); }
-                    return E_INVALIDARG_;
-                }
+                ScopedCom<IVBSAXErrorHandler> vbeh_g(vbeh);
+                if (!probe_vtable(vbeh, 10)) return E_INVALIDARG_;
                 VARIANT v; tt_VariantInit(&v); v.vt = VT_UNKNOWN; v.punkVal = vbeh;
-                HRESULT hr = r->putProperty(reinterpret_cast<const WCHAR *>(u"__vb_error_handler"), v);
-                { tt::AppCall app; vbeh->Release(); }
-                return hr;
+                return r->putProperty(reinterpret_cast<const WCHAR *>(u"__vb_error_handler"), v);
             }
             return E_NOINTERFACE_;
         }
-        SharedCom<IUnknown> next = make_shared_com(o, true), old;
-        pthread_mutex_lock(&mu_); old.swap(error_); error_.swap(next); pthread_mutex_unlock(&mu_);
-        return S_OK;
+        return put_handler_slot(error_, o);
     }
 };
 
@@ -3244,9 +3270,10 @@ public:
                 HRESULT qhr = E_NOINTERFACE_;
                 { tt::AppCall app; qhr = pValue->punkVal->QueryInterface(IID_IDispatch_, reinterpret_cast<void **>(&disp)); }
                 if (qhr >= 0 && disp) {
+                    ScopedCom<IDispatch> disp_g(disp);
                     tt::com_release_safe(pValue->punkVal);
                     pValue->vt = VT_DISPATCH;
-                    pValue->pdispVal = disp;
+                    pValue->pdispVal = disp_g.detach();
                 }
             }
         }
@@ -3470,8 +3497,16 @@ public:
 /* --- VBSAX / Lexical / Decl / DTD tree walker (called outside any mutex) --- */
 struct BstrGuard {
     BSTR b = nullptr;
-    explicit BstrGuard(const std::u16string &s) : b(alloc_bstr(s)) {}
-    ~BstrGuard() { if (b) tt_SysFreeString(b); }
+    tt::UnwindUndo undo_;
+    static void free_bstr(void *p) { if (p) tt_SysFreeString(static_cast<BSTR>(p)); }
+    __attribute__((always_inline)) explicit BstrGuard(const std::u16string &s) : b(alloc_bstr(s)), undo_(b, free_bstr) {}
+    __attribute__((always_inline)) ~BstrGuard()
+    {
+        undo_.end();
+        if (b) tt_SysFreeString(b);
+    }
+    BstrGuard(const BstrGuard &) = delete;
+    BstrGuard &operator=(const BstrGuard &) = delete;
 };
 
 static HRESULT walk_vb_sax_node(xmlNodePtr node,
@@ -3507,7 +3542,7 @@ static HRESULT walk_vb_sax_node(xmlNodePtr node,
             if (vb_ch) {
                 auto *bag_raw = new (std::nothrow) StandaloneSAXAttributes();
                 if (!bag_raw) return E_OUTOFMEMORY_;
-                ComRef<StandaloneSAXAttributes> bag(bag_raw, false);
+                ScopedCom<StandaloneSAXAttributes> bag(bag_raw);
                 if (ns_prefixes) {
                     for (xmlNsPtr ns = cur->nsDef; ns; ns = ns->next) {
                         std::u16string aq = ns->prefix ? (u"xmlns:" + utf8_to_u16(reinterpret_cast<const char *>(ns->prefix))) : u"xmlns";
@@ -3526,7 +3561,7 @@ static HRESULT walk_vb_sax_node(xmlNodePtr node,
                 }
                 IVBSAXAttributes *vb_atts = nullptr;
                 bag->QueryInterface(IID_IVBSAXAttributes, (void **)&vb_atts);
-                ComRef<IVBSAXAttributes> vb_atts_g(vb_atts, false);
+                ScopedCom<IVBSAXAttributes> vb_atts_g(vb_atts);
                 BstrGuard bu(uri), bl(local), bq(qname);
                 HRESULT hr = E_FAIL_;
                 { tt::AppCall app; hr = vb_ch->startElement(&bu.b, &bl.b, &bq.b, vb_atts); }
@@ -4670,7 +4705,8 @@ static std::shared_ptr<SomTypeData> get_or_make_builtin_type(SomModel &m, const 
 {
     auto it = m.builtin_types.find(local);
     if (it != m.builtin_types.end()) return it->second;
-    auto t = std::make_shared<SomTypeData>();
+    auto t = web_make_shared_nothrow<SomTypeData>();
+    if (!t) return nullptr;
     t->name = local;
     t->ns_uri = "http://www.w3.org/2001/XMLSchema";
     t->is_complex = false;
@@ -4694,14 +4730,15 @@ static std::shared_ptr<SomTypeData> resolve_type_ref(SomModel &m, const std::str
     if (qname.empty()) return get_or_make_builtin_type(m, "anyType");
     std::string local = strip_prefix(qname);
     for (auto &t : m.types) {
-        if (t->name == local) return t;
+        if (t && t->name == local) return t;
     }
     return get_or_make_builtin_type(m, local);
 }
 
 static std::shared_ptr<SomAnyData> parse_xsd_any(xmlNodePtr n, const std::string &ns, bool is_attr)
 {
-    auto a = std::make_shared<SomAnyData>();
+    auto a = web_make_shared_nothrow<SomAnyData>();
+    if (!a) return nullptr;
     a->ns_uri = ns;
     a->id = xsd_attr(n, "id");
     a->item_type = is_attr ? kSomAnyAttribute : kSomAny;
@@ -4729,7 +4766,8 @@ static std::shared_ptr<SomElementData> parse_xsd_element(SomModel &m, xmlNodePtr
 
 static std::shared_ptr<SomAttrData> parse_xsd_attr(SomModel &m, xmlNodePtr n, const std::string &ns, int depth)
 {
-    auto a = std::make_shared<SomAttrData>();
+    auto a = web_make_shared_nothrow<SomAttrData>();
+    if (!a) return nullptr;
     a->ns_uri = ns;
     a->id = xsd_attr(n, "id");
     a->item_type = kSomAttribute;
@@ -4758,7 +4796,8 @@ static std::shared_ptr<SomAttrData> parse_xsd_attr(SomModel &m, xmlNodePtr n, co
 
 static std::shared_ptr<SomIdConstraintData> parse_xsd_id_constraint(xmlNodePtr n, const std::string &ns, int32_t kind)
 {
-    auto ic = std::make_shared<SomIdConstraintData>();
+    auto ic = web_make_shared_nothrow<SomIdConstraintData>();
+    if (!ic) return nullptr;
     ic->name = xsd_attr(n, "name");
     ic->ns_uri = ns;
     ic->id = xsd_attr(n, "id");
@@ -4773,7 +4812,8 @@ static std::shared_ptr<SomIdConstraintData> parse_xsd_id_constraint(xmlNodePtr n
 
 static std::shared_ptr<SomModelGroupData> parse_xsd_model_group(SomModel &m, xmlNodePtr n, const std::string &ns, int depth)
 {
-    auto g = std::make_shared<SomModelGroupData>();
+    auto g = web_make_shared_nothrow<SomModelGroupData>();
+    if (!g) return nullptr;
     g->name = xsd_attr(n, "name");
     g->ns_uri = ns;
     g->id = xsd_attr(n, "id");
@@ -4786,11 +4826,14 @@ static std::shared_ptr<SomModelGroupData> parse_xsd_model_group(SomModel &m, xml
     if (depth < 16) {
         for (xmlNodePtr c = n->children; c; c = c->next) {
             if (is_xsd_elem(c, "element")) {
-                g->particles.push_back({ SomParticleRef::Elem, parse_xsd_element(m, c, ns, depth + 1), nullptr, nullptr });
+                if (auto el = parse_xsd_element(m, c, ns, depth + 1))
+                    g->particles.push_back({ SomParticleRef::Elem, std::move(el), nullptr, nullptr });
             } else if (is_xsd_elem(c, "sequence") || is_xsd_elem(c, "choice") || is_xsd_elem(c, "all")) {
-                g->particles.push_back({ SomParticleRef::Group, nullptr, parse_xsd_model_group(m, c, ns, depth + 1), nullptr });
+                if (auto mg = parse_xsd_model_group(m, c, ns, depth + 1))
+                    g->particles.push_back({ SomParticleRef::Group, nullptr, std::move(mg), nullptr });
             } else if (is_xsd_elem(c, "any")) {
-                g->particles.push_back({ SomParticleRef::Any, nullptr, nullptr, parse_xsd_any(c, ns, false) });
+                if (auto ay = parse_xsd_any(c, ns, false))
+                    g->particles.push_back({ SomParticleRef::Any, nullptr, nullptr, std::move(ay) });
             }
         }
     }
@@ -4799,7 +4842,8 @@ static std::shared_ptr<SomModelGroupData> parse_xsd_model_group(SomModel &m, xml
 
 static std::shared_ptr<SomTypeData> parse_xsd_type(SomModel &m, xmlNodePtr n, const std::string &ns, int depth)
 {
-    auto t = std::make_shared<SomTypeData>();
+    auto t = web_make_shared_nothrow<SomTypeData>();
+    if (!t) return nullptr;
     t->name = xsd_attr(n, "name");
     t->ns_uri = ns;
     t->id = xsd_attr(n, "id");
@@ -4848,7 +4892,7 @@ static std::shared_ptr<SomTypeData> parse_xsd_type(SomModel &m, xmlNodePtr n, co
                 t->content_model = parse_xsd_model_group(m, c, ns, depth + 1);
                 t->content_type = mixed ? 3 : 2; /* MIXED or ELEMENTONLY */
             } else if (is_xsd_elem(c, "attribute")) {
-                t->attrs.push_back(parse_xsd_attr(m, c, ns, depth + 1));
+                if (auto at = parse_xsd_attr(m, c, ns, depth + 1)) t->attrs.push_back(std::move(at));
             } else if (is_xsd_elem(c, "anyAttribute")) {
                 t->any_attr = parse_xsd_any(c, ns, true);
             } else if (is_xsd_elem(c, "simpleContent") || is_xsd_elem(c, "complexContent")) {
@@ -4859,8 +4903,9 @@ static std::shared_ptr<SomTypeData> parse_xsd_type(SomModel &m, xmlNodePtr n, co
                         t->base_type_name = xsd_attr(cc, "base");
                         t->derived_by = is_xsd_elem(cc, "extension") ? 2 : 4;
                         for (xmlNodePtr g = cc->children; g; g = g->next) {
-                            if (is_xsd_elem(g, "attribute")) t->attrs.push_back(parse_xsd_attr(m, g, ns, depth + 1));
-                            else if (is_xsd_elem(g, "anyAttribute")) t->any_attr = parse_xsd_any(g, ns, true);
+                            if (is_xsd_elem(g, "attribute")) {
+                                if (auto at = parse_xsd_attr(m, g, ns, depth + 1)) t->attrs.push_back(std::move(at));
+                            } else if (is_xsd_elem(g, "anyAttribute")) t->any_attr = parse_xsd_any(g, ns, true);
                             else if (is_xsd_elem(g, "sequence") || is_xsd_elem(g, "choice") || is_xsd_elem(g, "all")) {
                                 t->content_model = parse_xsd_model_group(m, g, ns, depth + 1);
                                 t->content_type = mixed ? 3 : 2;
@@ -4872,7 +4917,7 @@ static std::shared_ptr<SomTypeData> parse_xsd_type(SomModel &m, xmlNodePtr n, co
         }
     }
     if (!t->base_type_name.empty()) {
-        t->base_types.push_back(resolve_type_ref(m, t->base_type_name));
+        if (auto bt = resolve_type_ref(m, t->base_type_name)) t->base_types.push_back(std::move(bt));
     }
     if (t->is_complex) {
         for (auto &a : t->attrs) if (a) a->scope = t;
@@ -4890,7 +4935,8 @@ static std::shared_ptr<SomTypeData> parse_xsd_type(SomModel &m, xmlNodePtr n, co
 
 static std::shared_ptr<SomElementData> parse_xsd_element(SomModel &m, xmlNodePtr n, const std::string &ns, int depth)
 {
-    auto e = std::make_shared<SomElementData>();
+    auto e = web_make_shared_nothrow<SomElementData>();
+    if (!e) return nullptr;
     e->ns_uri = ns;
     e->id = xsd_attr(n, "id");
     e->item_type = kSomElement;
@@ -4911,19 +4957,19 @@ static std::shared_ptr<SomElementData> parse_xsd_element(SomModel &m, xmlNodePtr
             if (is_xsd_elem(c, "complexType") || is_xsd_elem(c, "simpleType")) {
                 e->type = parse_xsd_type(m, c, ns, depth + 1);
             } else if (is_xsd_elem(c, "key")) {
-                e->id_constraints.push_back(parse_xsd_id_constraint(c, ns, kSomKey));
+                if (auto ic = parse_xsd_id_constraint(c, ns, kSomKey)) e->id_constraints.push_back(std::move(ic));
             } else if (is_xsd_elem(c, "keyref")) {
-                e->id_constraints.push_back(parse_xsd_id_constraint(c, ns, kSomKeyref));
+                if (auto ic = parse_xsd_id_constraint(c, ns, kSomKeyref)) e->id_constraints.push_back(std::move(ic));
             } else if (is_xsd_elem(c, "unique")) {
-                e->id_constraints.push_back(parse_xsd_id_constraint(c, ns, kSomUnique));
+                if (auto ic = parse_xsd_id_constraint(c, ns, kSomUnique)) e->id_constraints.push_back(std::move(ic));
             }
         }
     }
     /* Resolve keyref -> key (weak_ptr prevents cyclic refcount leaks) */
     for (auto &ic : e->id_constraints) {
-        if (ic->item_type == kSomKeyref && !ic->refer_name.empty()) {
+        if (ic && ic->item_type == kSomKeyref && !ic->refer_name.empty()) {
             for (auto &k : e->id_constraints) {
-                if (k != ic && k->item_type != kSomKeyref && k->name == ic->refer_name) {
+                if (k && k != ic && k->item_type != kSomKeyref && k->name == ic->refer_name) {
                     ic->ref_key = k;
                     break;
                 }
@@ -4936,7 +4982,8 @@ static std::shared_ptr<SomElementData> parse_xsd_element(SomModel &m, xmlNodePtr
 
 static std::shared_ptr<SomModel> build_som_model(xmlDocPtr doc, const char *target_ns)
 {
-    auto m = std::make_shared<SomModel>();
+    auto m = web_make_shared_nothrow<SomModel>();
+    if (!m) return nullptr;
     xmlNodePtr root = doc ? xmlDocGetRootElement(doc) : nullptr;
     m->target_ns = target_ns ? target_ns : "";
     if (!root) return m;
@@ -4947,26 +4994,28 @@ static std::shared_ptr<SomModel> build_som_model(xmlDocPtr doc, const char *targ
     /* First pass: collect named types so element/attr refs resolve cleanly */
     for (xmlNodePtr c = root->children; c; c = c->next) {
         if (is_xsd_elem(c, "simpleType") || is_xsd_elem(c, "complexType")) {
-            m->types.push_back(parse_xsd_type(*m, c, m->target_ns, 0));
+            if (auto t = parse_xsd_type(*m, c, m->target_ns, 0)) m->types.push_back(std::move(t));
         }
     }
     /* Second pass: elements, attributes, attributeGroups, groups, notations, imports/includes */
     for (xmlNodePtr c = root->children; c; c = c->next) {
         if (is_xsd_elem(c, "element")) {
-            m->elements.push_back(parse_xsd_element(*m, c, m->target_ns, 0));
+            if (auto e = parse_xsd_element(*m, c, m->target_ns, 0)) m->elements.push_back(std::move(e));
         } else if (is_xsd_elem(c, "attribute")) {
-            m->attributes.push_back(parse_xsd_attr(*m, c, m->target_ns, 0));
+            if (auto a = parse_xsd_attr(*m, c, m->target_ns, 0)) m->attributes.push_back(std::move(a));
         } else if (is_xsd_elem(c, "attributeGroup")) {
-            auto ag = std::make_shared<SomAttrGroupData>();
+            auto ag = web_make_shared_nothrow<SomAttrGroupData>();
+            if (!ag) continue;
             ag->name = xsd_attr(c, "name");
             ag->ns_uri = m->target_ns;
             ag->id = xsd_attr(c, "id");
             ag->item_type = kSomAttributeGroup;
             for (xmlNodePtr gc = c->children; gc; gc = gc->next) {
-                if (is_xsd_elem(gc, "attribute")) ag->attrs.push_back(parse_xsd_attr(*m, gc, m->target_ns, 1));
-                else if (is_xsd_elem(gc, "anyAttribute")) ag->any_attr = parse_xsd_any(gc, m->target_ns, true);
+                if (is_xsd_elem(gc, "attribute")) {
+                    if (auto at = parse_xsd_attr(*m, gc, m->target_ns, 1)) ag->attrs.push_back(std::move(at));
+                } else if (is_xsd_elem(gc, "anyAttribute")) ag->any_attr = parse_xsd_any(gc, m->target_ns, true);
             }
-            m->attr_groups.push_back(ag);
+            m->attr_groups.push_back(std::move(ag));
         } else if (is_xsd_elem(c, "group")) {
             std::string gname = xsd_attr(c, "name");
             std::shared_ptr<SomModelGroupData> mg;
@@ -4976,18 +5025,24 @@ static std::shared_ptr<SomModel> build_som_model(xmlDocPtr doc, const char *targ
                     break;
                 }
             }
-            if (!mg) { mg = std::make_shared<SomModelGroupData>(); mg->item_type = kSomSequence; mg->ns_uri = m->target_ns; }
+            if (!mg) {
+                mg = web_make_shared_nothrow<SomModelGroupData>();
+                if (!mg) continue;
+                mg->item_type = kSomSequence;
+                mg->ns_uri = m->target_ns;
+            }
             mg->name = gname;
-            m->model_groups.push_back(mg);
+            m->model_groups.push_back(std::move(mg));
         } else if (is_xsd_elem(c, "notation")) {
-            auto nt = std::make_shared<SomNotationData>();
+            auto nt = web_make_shared_nothrow<SomNotationData>();
+            if (!nt) continue;
             nt->name = xsd_attr(c, "name");
             nt->ns_uri = m->target_ns;
             nt->id = xsd_attr(c, "id");
             nt->item_type = kSomNotation;
             nt->pub_id = xsd_attr(c, "public");
             nt->sys_id = xsd_attr(c, "system");
-            m->notations.push_back(nt);
+            m->notations.push_back(std::move(nt));
         } else if (is_xsd_elem(c, "import") || is_xsd_elem(c, "include")) {
             std::string loc = xsd_attr(c, "schemaLocation");
             if (!loc.empty()) m->schema_locations.push_back(loc);
@@ -5095,14 +5150,24 @@ public:
         pthread_mutex_lock(&mu_);
         for (auto &it : items_) raw.push_back(it.get());
         pthread_mutex_unlock(&mu_);
-        std::vector<ComRef<IDispatch>> disp;
+        std::vector<IDispatch *> raw_disp;
+        tt::CallRefs refs;
         for (auto *u : raw) {
             IDispatch *d = nullptr;
             if (u && probe_vtable(u, 3)) {
                 HRESULT qhr = E_NOINTERFACE_;
                 { tt::AppCall app; qhr = u->QueryInterface(IID_IDispatch_, (void **)&d); }
-                if (qhr >= 0 && d) disp.emplace_back(d, false);
+                if (qhr >= 0 && d) {
+                    refs.hold(d, [](void *p) { tt::com_release_safe(static_cast<IDispatch *>(p)); });
+                    raw_disp.push_back(d);
+                }
             }
+        }
+        std::vector<ComRef<IDispatch>> disp;
+        disp.reserve(raw_disp.size());
+        for (auto *d : raw_disp) {
+            refs.give(d);
+            disp.emplace_back(d, false);
         }
         auto *e = new (std::nothrow) DispatchVariantEnum(std::move(disp));
         if (!e) { *ppunk = nullptr; return E_OUTOFMEMORY_; }
@@ -5124,16 +5189,19 @@ class DSOControlObj final : public IDSOControl {
     LONG refs_ = 1;
     ComRef<IUnknown> owner_;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
-    SharedCom<IUnknown> doc_;
+    tt::ComBoxNode<IUnknown> *doc_ = nullptr;
     BOOL java_compat_ = FALSE;
     ~DSOControlObj()
     {
-        SharedCom<IUnknown> d; d.swap(doc_);
+        tt::ComBoxNode<IUnknown> *d = doc_;
+        doc_ = nullptr;
         pthread_mutex_destroy(&mu_);
+        if (d) d->release();
     }
 public:
     explicit DSOControlObj(IUnknown *doc_owner = nullptr)
-        : owner_(doc_owner, doc_owner != nullptr), doc_(make_shared_com(doc_owner, true)) {}
+        : owner_(doc_owner, doc_owner != nullptr),
+          doc_(doc_owner ? tt::ComBoxNode<IUnknown>::retain(doc_owner) : nullptr) {}
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -5156,11 +5224,15 @@ public:
     {
         if (!ppDoc || !tt_mem_writable(ppDoc, sizeof(void *))) return E_POINTER_;
         *ppDoc = nullptr;
-        SharedCom<IUnknown> keep;
-        pthread_mutex_lock(&mu_); keep = doc_; pthread_mutex_unlock(&mu_);
+        tt::ComBoxNode<IUnknown> *keep = nullptr;
+        pthread_mutex_lock(&mu_); keep = doc_; if (keep) keep->pin(); pthread_mutex_unlock(&mu_);
         if (keep) {
-            tt::AppCall app;
-            return keep->ptr->QueryInterface(IID_IXMLDOMDocument_, reinterpret_cast<void **>(ppDoc));
+            tt::UnwindUndo keep_u(keep, release_com_box_node);
+            HRESULT hr;
+            { tt::AppCall app; hr = keep->ptr->QueryInterface(IID_IXMLDOMDocument_, reinterpret_cast<void **>(ppDoc)); }
+            keep_u.end();
+            keep->release();
+            return hr;
         }
         auto cci = reinterpret_cast<HRESULT (WINAPI *)(const GUID *, IUnknown *, DWORD, const GUID *, void **)>(
             tt_builtin_lookup("ole32", "CoCreateInstance"));
@@ -5168,18 +5240,24 @@ public:
         IUnknown *created = nullptr;
         HRESULT hr = cci(&CLSID_DOMDocument60_, nullptr, 1, &IID_IXMLDOMDocument_, reinterpret_cast<void **>(&created));
         if (hr < 0 || !created) return hr < 0 ? hr : E_FAIL_;
-        SharedCom<IUnknown> next = make_shared_com(created, false), old;
+        tt::ComBoxNode<IUnknown> *next = tt::ComBoxNode<IUnknown>::adopt(created);
+        if (!next) return E_OUTOFMEMORY_;
+        tt::ComBoxNode<IUnknown> *old = nullptr;
         pthread_mutex_lock(&mu_);
-        if (!doc_) { doc_ = next; keep = doc_; }
-        else { old.swap(next); keep = doc_; }
+        if (!doc_) { doc_ = next; keep = doc_; keep->pin(); }
+        else { old = next; keep = doc_; keep->pin(); }
         pthread_mutex_unlock(&mu_);
-        tt::AppCall app;
-        return keep->ptr->QueryInterface(IID_IXMLDOMDocument_, reinterpret_cast<void **>(ppDoc));
+        tt::UnwindUndo keep_u(keep, release_com_box_node);
+        if (old) old->release();
+        { tt::AppCall app; hr = keep->ptr->QueryInterface(IID_IXMLDOMDocument_, reinterpret_cast<void **>(ppDoc)); }
+        keep_u.end();
+        keep->release();
+        return hr;
     }
     HRESULT WINAPI put_XMLDocument(IUnknown *ppDoc) override
     {
         if (ppDoc && !probe_vtable(ppDoc, 3)) return E_INVALIDARG_;
-        SharedCom<IUnknown> next, old;
+        tt::ComBoxNode<IUnknown> *next = nullptr, *old = nullptr;
         if (ppDoc) {
             IUnknown *dom = nullptr;
             HRESULT qhr = E_NOINTERFACE_;
@@ -5187,12 +5265,14 @@ public:
             if (qhr < 0 || !dom)
                 return E_INVALIDARG_;
             if (!probe_vtable(dom, 3)) return E_INVALIDARG_;
-            next = make_shared_com(dom, false);
+            next = tt::ComBoxNode<IUnknown>::adopt(dom);
+            if (!next) return E_OUTOFMEMORY_;
         }
         pthread_mutex_lock(&mu_);
-        old.swap(doc_);
-        doc_.swap(next);
+        old = doc_;
+        doc_ = next;
         pthread_mutex_unlock(&mu_);
+        if (old) old->release();
         return S_OK;
     }
     HRESULT WINAPI get_JavaDSOCompatible(BOOL *f) override
@@ -5444,12 +5524,13 @@ HRESULT tt_p2_web_sax_dispatch_vb(tt::IUnknown *vb_content_handler,
 
     auto *loc_raw = new (std::nothrow) SAXLocatorObj(nullptr, 0, 0, nullptr, sys_id, true);
     if (!loc_raw) return E_OUTOFMEMORY_;
-    ComRef<SAXLocatorObj> loc(loc_raw, false);
+    ScopedCom<SAXLocatorObj> loc(loc_raw);
     if (vb_ch) {
         IVBSAXLocator *vb_loc = nullptr;
         if (loc->QueryInterface(IID_IVBSAXLocator, reinterpret_cast<void **>(&vb_loc)) >= 0 && vb_loc) {
-            { tt::AppCall app; vb_ch->putref_documentLocator(vb_loc); }
-            vb_loc->Release();
+            ScopedCom<IVBSAXLocator> vb_loc_g(vb_loc);
+            tt::AppCall app;
+            vb_ch->putref_documentLocator(vb_loc);
         }
         HRESULT hr = E_FAIL_;
         { tt::AppCall app; hr = vb_ch->startDocument(); }
@@ -5603,14 +5684,14 @@ void tt_p2_web_sax_report_vb_error(tt::IUnknown *vb_err_handler, int32_t line, i
     auto *eh = reinterpret_cast<IVBSAXErrorHandler *>(vb_err_handler);
     auto *loc_raw = new (std::nothrow) SAXLocatorObj(nullptr, line, col, nullptr, sys_id, true);
     if (!loc_raw) return;
-    ComRef<SAXLocatorObj> loc(loc_raw, false);
+    ScopedCom<SAXLocatorObj> loc(loc_raw);
     IVBSAXLocator *vb_loc = nullptr;
     if (loc->QueryInterface(IID_IVBSAXLocator, reinterpret_cast<void **>(&vb_loc)) < 0 || !vb_loc) return;
+    ScopedCom<IVBSAXLocator> vb_loc_g(vb_loc);
     std::u16string m;
     safe_read_wstr(msg, &m, true);
     BstrGuard bm(m);
     { tt::AppCall app; eh->fatalError(vb_loc, &bm.b, (LONG)code); }
-    vb_loc->Release();
 }
 
 HRESULT tt_p2_web_mx_writer_qi(tt::IUnknown *owner, const GUID &iid, void **out)
@@ -5662,7 +5743,7 @@ HRESULT tt_p2_web_xhr_notify_callback(tt::IUnknown *guest_cb, tt::IUnknown *xhr,
         tt::com_release_safe(cb2);
         return S_OK;
     }
-    ComRef<IXMLHTTPRequest2Callback> guard(cb2, false);
+    ScopedCom<IXMLHTTPRequest2Callback> guard(cb2);
     if (err_hr < 0) {
         HRESULT hr;
         { tt::AppCall app; hr = cb2->OnError(xhr, err_hr); }
@@ -5682,6 +5763,7 @@ HRESULT tt_p2_web_build_schema_som(xmlDocPtr xsd_doc, const char *target_ns,
     *out = nullptr;
     if (!xsd_doc) return E_INVALIDARG_;
     auto model = build_som_model(xsd_doc, target_ns);
+    if (!model) return E_OUTOFMEMORY_;
     ISchema *sc = wrap_schema(model);
     if (!sc) return E_OUTOFMEMORY_;
     HRESULT hr = sc->QueryInterface(iid, out);

@@ -34,6 +34,34 @@ extern HRESULT tt_VariantChangeType(VARIANT *dst, const VARIANT *src, USHORT fla
 
 bool tt_is_script_dispatch(const void *p);
 
+template <class T>
+struct DomPreallocAlloc {
+    using value_type = T;
+    void *mem;
+    explicit DomPreallocAlloc(void *m) noexcept : mem(m) {}
+    template <class U> DomPreallocAlloc(const DomPreallocAlloc<U> &o) noexcept : mem(o.mem) {}
+    T *allocate(size_t) noexcept
+    {
+        static_assert(sizeof(T) <= 64 && alignof(T) <= alignof(max_align_t), "control block exceeds 64B");
+        void *p = mem;
+        mem = nullptr;
+        return static_cast<T *>(p);
+    }
+    void deallocate(T *p, size_t) noexcept { free(p); }
+    template <class U> bool operator==(const DomPreallocAlloc<U> &) const noexcept { return true; }
+    template <class U> bool operator!=(const DomPreallocAlloc<U> &) const noexcept { return false; }
+};
+
+template <class T, class... Args>
+static std::shared_ptr<T> dom_make_shared_nothrow(Args &&...args)
+{
+    void *cb = malloc(64);
+    if (!cb) return {};
+    T *raw = new (std::nothrow) T(std::forward<Args>(args)...);
+    if (!raw) { free(cb); return {}; }
+    return std::shared_ptr<T>(raw, std::default_delete<T>(), DomPreallocAlloc<char>(cb));
+}
+
 namespace tt_mshtml {
 
 void tt_mshtml_ev_drop_script_handlers(const std::shared_ptr<EventTargetStore> &st);
@@ -2298,11 +2326,16 @@ public:
                 void *sub = nullptr;
                 if (h->host_create_subdoc(&sub) >= 0 && sub) {
                     auto *u = static_cast<tt::IUnknown *>(sub);
-                    auto sp = std::shared_ptr<tt::IUnknown>(u, [](tt::IUnknown *q){ if (q) q->Release(); });
-                    DomTreeLock _tlk(n);
-                    if (!n->content_doc_) n->content_doc_ = sp;
-                    doc = n->content_doc_;
-                    _tlk.unlock();
+                    void *sp_cb = malloc(64);
+                    if (!sp_cb) {
+                        u->Release();
+                    } else {
+                        auto sp = std::shared_ptr<tt::IUnknown>(u, [](tt::IUnknown *q){ if (q) q->Release(); }, DomPreallocAlloc<char>(sp_cb));
+                        DomTreeLock _tlk(n);
+                        if (!n->content_doc_) n->content_doc_ = sp;
+                        doc = n->content_doc_;
+                        _tlk.unlock();
+                    }
                 }
                 h->host_release_inner();
             }
@@ -9987,24 +10020,35 @@ struct HtmlFrameSub final : ITypedElemSub {
             void *sub = nullptr;
             if (h->host_create_subdoc(&sub) >= 0 && sub) {
                 auto *u = static_cast<tt::IUnknown *>(sub);
-                auto sp = std::shared_ptr<tt::IUnknown>(u, [](tt::IUnknown *p){ if (p) p->Release(); });
+                void *sp_cb = malloc(64);
+                if (!sp_cb) { u->Release(); h->host_release_inner(); return E_OUTOFMEMORY; }
+                auto sp = std::shared_ptr<tt::IUnknown>(u, [](tt::IUnknown *p){ if (p) p->Release(); }, DomPreallocAlloc<char>(sp_cb));
                 std::shared_ptr<FrameNavHook> hook;
+                bool hook_oom = false;
                 DomTreeLock _tlk(n_);
                 if (!n_->content_doc_) {
-                    n_->content_doc_ = sp;
                     if (!n_->frame_nav_hook_) {
-                        n_->frame_nav_hook_ = std::make_shared<FrameNavHook>();
-                        n_->frame_nav_hook_->node = n_;
-                        n_->frame_nav_hook_->on_nav = &HtmlFrameSub::frame_nav_on_load;
-                        n_->frame_nav_hook_->lock_node = &HtmlFrameSub::frame_lock_node;
-                        n_->frame_nav_hook_->unlock_node = &HtmlFrameSub::frame_unlock_node;
-                        n_->frame_nav_hook_->qi_frame_elem = &HtmlFrameSub::frame_qi_elem;
-                        n_->frame_nav_hook_->get_parent_win = &HtmlFrameSub::frame_get_parent_win;
+                        auto nh = dom_make_shared_nothrow<FrameNavHook>();
+                        if (!nh) {
+                            hook_oom = true;
+                        } else {
+                            nh->node = n_;
+                            nh->on_nav = &HtmlFrameSub::frame_nav_on_load;
+                            nh->lock_node = &HtmlFrameSub::frame_lock_node;
+                            nh->unlock_node = &HtmlFrameSub::frame_unlock_node;
+                            nh->qi_frame_elem = &HtmlFrameSub::frame_qi_elem;
+                            nh->get_parent_win = &HtmlFrameSub::frame_get_parent_win;
+                            n_->frame_nav_hook_ = std::move(nh);
+                        }
                     }
-                    hook = n_->frame_nav_hook_;
+                    if (!hook_oom) {
+                        n_->content_doc_ = sp;
+                        hook = n_->frame_nav_hook_;
+                    }
                 }
                 keep = n_->content_doc_;
                 _tlk.unlock();
+                if (hook_oom) { h->host_release_inner(); return E_OUTOFMEMORY; }
                 if (hook && keep) tt_mshtml_doc_set_frame_hook(keep.get(), hook);
             }
             h->host_release_inner();
@@ -10805,7 +10849,8 @@ static void init_default_structure_locked(const std::shared_ptr<DomTree> &tree)
 
 std::shared_ptr<DomTree> tt_mshtml_create_dom_tree(IMshtmlDocumentHost *host, bool is_xmlview)
 {
-    auto tree = std::make_shared<DomTree>(host, is_xmlview);
+    auto tree = dom_make_shared_nothrow<DomTree>(host, is_xmlview);
+    if (!tree) return nullptr;
     pthread_mutex_lock(&tree->mu_);
     init_default_structure_locked(tree);
     pthread_mutex_unlock(&tree->mu_);
@@ -10814,7 +10859,8 @@ std::shared_ptr<DomTree> tt_mshtml_create_dom_tree(IMshtmlDocumentHost *host, bo
 
 std::shared_ptr<DomTree> tt_mshtml_create_dom_fragment_tree(IMshtmlDocumentHost *host, float doc_mode, bool std_mode)
 {
-    auto tree = std::make_shared<DomTree>(host, false);
+    auto tree = dom_make_shared_nothrow<DomTree>(host, false);
+    if (!tree) return nullptr;
     pthread_mutex_lock(&tree->mu_);
     tree->document_mode_ = doc_mode;
     tree->standards_mode_ = std_mode;
@@ -10977,6 +11023,7 @@ HtmlText tt_mshtml_dom_to_text(const std::shared_ptr<DomTree> &tree)
 HtmlText tt_mshtml_html_to_text(const std::u16string &html)
 {
     auto tree = tt_mshtml_create_dom_tree(nullptr, false);
+    if (!tree) return {};
     tree->max_nodes_ = 50000;   /* any page a program shows lands here; a node takes about 2 KB */
     tree->max_attrs_ = 0;       /* none is read here */
     tt_mshtml_dom_ingest_html(tree, html, false);

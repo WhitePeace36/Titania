@@ -11,9 +11,11 @@
 #include "util/str_conv.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
+#include "util/call_refs.h"
 #include "util/locked_copy.h"
 #include "util/unwind_undo.h"
 
+#include <cstdlib>
 #include <cstring>
 #include <new>
 #include <pthread.h>
@@ -602,13 +604,33 @@ struct UnwindHostPinDc {
     UnwindHostPinDc &operator=(const UnwindHostPinDc &) = delete;
 };
 
+template <class T>
+struct DocPreallocAlloc {
+    using value_type = T;
+    void *mem;
+    explicit DocPreallocAlloc(void *m) noexcept : mem(m) {}
+    template <class U> DocPreallocAlloc(const DocPreallocAlloc<U> &o) noexcept : mem(o.mem) {}
+    T *allocate(size_t) noexcept
+    {
+        static_assert(sizeof(T) <= 64 && alignof(T) <= alignof(max_align_t), "control block exceeds 64B");
+        void *p = mem;
+        mem = nullptr;
+        return static_cast<T *>(p);
+    }
+    void deallocate(T *p, size_t) noexcept { free(p); }
+    template <class U> bool operator==(const DocPreallocAlloc<U> &) const noexcept { return true; }
+    template <class U> bool operator!=(const DocPreallocAlloc<U> &) const noexcept { return false; }
+};
+
 static std::shared_ptr<tt::IUnknown> wrap_guest_unk(tt::IUnknown *u)
 {
     if (!u || !tt_probe_com_slots(u, {})) return {};
+    void *cb = malloc(64);
+    if (!cb) return {};
     { tt::AppCall app; u->AddRef(); }
     return std::shared_ptr<tt::IUnknown>(u, [](tt::IUnknown *p) {
         safe_guest_release_dc(p);
-    });
+    }, DocPreallocAlloc<char>(cb));
 }
 
 /* ================================================================== DocExtensionsImpl */
@@ -1231,10 +1253,11 @@ public:
             }
             IOleDocumentSite_dc *doc_site = nullptr;
             if (e_->host_->host_get_client_site(IID_IOleDocumentSite_dc, reinterpret_cast<void **>(&doc_site)) >= 0 && doc_site) {
+                tt::CallRefs refs;
+                refs.hold(doc_site, [](void *p) { safe_guest_release_dc(static_cast<IOleDocumentSite_dc *>(p)); });
                 if (tt_probe_com_iface(doc_site, 4, true)) {
                     tt::AppCall app; doc_site->ActivateMe(&e_->doc_view_);
                 }
-                safe_guest_release_dc(doc_site);
             }
             e_->host_->host_set_ready_state(u"complete");
             e_->host_->host_post_doc_ready();
@@ -1534,11 +1557,12 @@ public:
             UnwindHostPinDc pin(e_->host_);
             IServiceProvider_dc *csp = nullptr;
             if (e_->host_->host_get_client_site(IID_IServiceProvider_dc, reinterpret_cast<void **>(&csp)) >= 0 && csp) {
+                tt::CallRefs refs;
+                refs.hold(csp, [](void *p) { safe_guest_release_dc(static_cast<IServiceProvider_dc *>(p)); });
                 HRESULT hr = E_NOINTERFACE;
                 if (tt_probe_com_iface(csp, 4, true)) {
                     tt::AppCall app; hr = csp->QueryService(gsvc, giid, ppv);
                 }
-                safe_guest_release_dc(csp);
                 return hr;
             }
             return E_NOINTERFACE;
@@ -1925,11 +1949,12 @@ public:
         UnwindHostPinDc pin(host_);
         IOleDocumentSite_dc *doc_site = nullptr;
         if (host_->host_get_client_site(IID_IOleDocumentSite_dc, reinterpret_cast<void **>(&doc_site)) >= 0 && doc_site) {
+            tt::CallRefs refs;
+            refs.hold(doc_site, [](void *p) { safe_guest_release_dc(static_cast<IOleDocumentSite_dc *>(p)); });
             HRESULT hr = E_FAIL;
             if (tt_probe_com_iface(doc_site, 4, true)) {
                 tt::AppCall app; hr = doc_site->ActivateMe(&doc_view_);
             }
-            safe_guest_release_dc(doc_site);
             return hr;
         }
         return S_OK;
