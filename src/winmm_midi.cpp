@@ -73,7 +73,6 @@ constexpr UINT MOM_OPEN = 0x3C7, MOM_CLOSE = 0x3C8, MOM_DONE = 0x3C9, MOM_POSITI
 constexpr DWORD CALLBACK_NULL = 0, CALLBACK_TYPEMASK = 0x70000, CALLBACK_WINDOW = 0x10000, CALLBACK_THREAD = 0x20000, CALLBACK_FUNCTION = 0x30000,
     CALLBACK_EVENT = 0x50000;
 constexpr UINT MIDI_MAPPER = 0xFFFFFFFF;
-constexpr DWORD MAX_LONG_MSG = 16u << 20;
 constexpr DWORD MEVT_F_LONG = 0x80000000, MEVT_F_CALLBACK = 0x40000000;
 constexpr BYTE MEVT_SHORTMSG = 0x00, MEVT_TEMPO = 0x01, MEVT_LONGMSG = 0x80;
 constexpr DWORD MIDIPROP_SET = 0x80000000, MIDIPROP_GET = 0x40000000, MIDIPROP_TIMEDIV = 1, MIDIPROP_TEMPO = 2;
@@ -1677,7 +1676,6 @@ static WINAPI MMRESULT tt_midiOutPrepareHeader(HANDLE h, MIDIHDR_ *hdr, UINT siz
     DWORD buflen = hdr->dwBufferLength;
     const char *lp = hdr->lpData;
     if (o->strm && buflen > 0x10000) return MMSYSERR_INVALPARAM;   /* a stream buffer holds at most 64 KiB */
-    if (buflen > MAX_LONG_MSG) return MMSYSERR_INVALPARAM;
     if (buflen && (!lp || !tt_mem_readable(lp, buflen))) return MMSYSERR_INVALPARAM;
     if (!(hdr->dwFlags & MHDR_PREPARED)) hdr->dwFlags = (hdr->dwFlags & ~(MHDR_DONE | MHDR_INQUEUE)) | MHDR_PREPARED;
     return MMSYSERR_NOERROR;
@@ -1701,13 +1699,12 @@ static WINAPI MMRESULT tt_midiOutLongMsg(HANDLE h, MIDIHDR_ *hdr, UINT size)
     asm volatile("" : "+r"(flags), "+r"(buflen), "+r"(lp));
     if (!(flags & MHDR_PREPARED)) return MIDIERR_UNPREPARED;
     if (flags & MHDR_INQUEUE) return MIDIERR_STILLPLAYING;
-    if (buflen > MAX_LONG_MSG) return MMSYSERR_INVALPARAM;
     std::unique_ptr<uint8_t[]> copy;
     if (buflen) {
         if (!lp || !tt_mem_readable(lp, buflen)) return MMSYSERR_INVALPARAM;
         copy.reset(new (std::nothrow) uint8_t[buflen]);
         if (!copy) return MMSYSERR_NOMEM;
-        memcpy(copy.get(), lp, buflen);
+        if (!tt_peek_copy(copy.get(), lp, buflen)) return MMSYSERR_INVALPARAM;
     }
     CbInfo cb = {};
     bool is_virtual = false;
@@ -2043,7 +2040,6 @@ static WINAPI MMRESULT tt_midiInPrepareHeader(HANDLE h, MIDIHDR_ *hdr, UINT size
     if (!hdr || size < HDR_MIN || !tt_mem_writable(hdr, HDR_MIN)) return MMSYSERR_INVALPARAM;
     DWORD buflen = hdr->dwBufferLength;
     char *lp = hdr->lpData;
-    if (buflen > MAX_LONG_MSG) return MMSYSERR_INVALPARAM;
     if (buflen && (!lp || !tt_mem_writable(lp, buflen))) return MMSYSERR_INVALPARAM;
     MidiInUse u(h);
     MidiIn *m = u.get();
@@ -2069,7 +2065,6 @@ static WINAPI MMRESULT tt_midiInAddBuffer(HANDLE h, MIDIHDR_ *hdr, UINT size)
     if (!hdr || size < HDR_MIN || !tt_mem_writable(hdr, HDR_MIN) || !tt_peek_copy(&c, hdr, HDR_MIN)) return MMSYSERR_INVALPARAM;
     if (!(c.dwFlags & MHDR_PREPARED)) return MIDIERR_UNPREPARED;
     if (c.dwFlags & MHDR_INQUEUE) return MIDIERR_STILLPLAYING;
-    if (c.dwBufferLength > MAX_LONG_MSG) return MMSYSERR_INVALPARAM;
     if (c.dwBufferLength && (!c.lpData || !tt_mem_writable(c.lpData, c.dwBufferLength))) return MMSYSERR_INVALPARAM;
     MidiInUse u(h);
     MidiIn *m = u.get();

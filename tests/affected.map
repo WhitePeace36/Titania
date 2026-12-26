@@ -16167,3 +16167,10 @@ src/process_suspend.cpp     ^test_h18_vmac_1440\b
 src/loader_api.cpp          ^test_h18_vmac_1440\b
 src/crypt_msg.cpp           ^test_h18_vmac_1440\b
 tests/test_h18_vmac_1440.c  ^test_h18_vmac_1440\b
+# H18C-1/2/3/4/8 gaming-first P1 input & XAudio2 fixes (w1440-h18-inp-xaud)
+src/user32_rawinput.cpp       ^test_h18_inpxa_1440\b
+src/xaudio2_internal.h        ^test_h18_inpxa_1440\b
+src/xaudio2_voice.cpp         ^test_h18_inpxa_1440\b
+src/winmm_midi.cpp            ^test_h18_inpxa_1440\b
+src/user32_input.cpp          ^test_h18_inpxa_1440\b
+tests/test_h18_inpxa_1440.c   ^test_h18_inpxa_1440\b

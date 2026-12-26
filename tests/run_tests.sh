@@ -7456,6 +7456,75 @@ run "test_dxsetup_dlg_1440 (DXSETUP Wizard97 PSH_WATERMARK/DS_SETFONT DLU/header
 run "test_aion2_stubs_1440 (Aion2 WinSxS comctl32 v6 PE, SIB-DLL-3/4/6 unsecapp/image_dlls, H18B-2/5/6, H17E-9-DISPATCH-FRAMES)" "TEST_AION2_STUBS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_aion2_stubs_1440.exe
 run "test_h18_vkwsi_1440 (Bug Hunt 18 P1 Vulkan/Wayland WSI/D3DKMT/DComp: H18A-1..9)" "TEST_H18_VKWSI_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 prlimit --core=1 ../titania test_h18_vkwsi_1440.exe
 run "test_h18_vmac_1440 (Bug Hunt 18 P1 Anti-Cheat/VM/Suspend/Loader/Authenticode: H18B-1/2/3/4/7)" "TEST_H18_VMAC_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 prlimit --core=1 ../titania test_h18_vmac_1440.exe
+run "test_h18_inpxa_1440 (H18C-1 DualSense/SwitchPro GetRawInputBuffer starvation/padding/cap, H18C-2 OP_FX_PARAMS exit, H18C-3 XAudio2 wait_idle exit, H18C-4 set_sends TOCTOU, H18C-8 MIDI/BMP caps)" "TEST_H18_INPXA_1440 OK" sh -c 'D=$(mktemp -d) || exit 1; trap "kill \$P 2>/dev/null; rm -rf \"\$D\"" EXIT; : >"$D/log"; python3 -I - "$D" >"$D/log" 2>&1 <<'\''PY'\'' & P=$!; i=0; until grep -q "READY" "$D/log" || [ $i -ge 200 ]; do sleep 0.05; i=$((i+1)); done; env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_AUDIO=null TITANIA_INPUT_DIR="$D/input" TITANIA_HID_ROOT="$D/hid" prlimit --core=1 ../titania test_h18_inpxa_1440.exe hid "$D"; R=$?; kill $P 2>/dev/null; wait $P 2>/dev/null; exit $R
+import os, select, socket, sys, time
+d = sys.argv[1]
+def wr(p, v):
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    open(p, "wb" if isinstance(v, bytes) else "w").write(v)
+os.makedirs(f"{d}/hid/dev", exist_ok=True)
+os.makedirs(f"{d}/input", exist_ok=True)
+PADS = {
+    "1": ("054c", "0ce6", "05010905a10185310930150026ff007508954d8102c0", 78),
+    "2": ("057e", "2009", "05010905a10185300930150026ff00750895308102c0", 49),
+    "3": ("1209", "0005", "05010905a10185010930150026ff00750896ff018102c0", 512),
+}
+hsocks, hconns, esocks, ehdrs, econns = {}, {}, {}, {}, []
+for n, (vid, pid, desc, _) in PADS.items():
+    u = f"{d}/hid/sys/devices/pci0000:00/0000:00:14.0/usb1/1-{n}"
+    for f, v in (("idVendor", vid), ("idProduct", pid), ("bNumInterfaces", " 1"), ("bcdDevice", "0102"),
+                 ("manufacturer", "Test"), ("product", "Pad"), ("1-0:1.0/bInterfaceNumber", "00"),
+                 ("1-0:1.0/bInterfaceClass", "03"), ("1-0:1.0/bInterfaceSubClass", "00"), ("1-0:1.0/bInterfaceProtocol", "00")):
+        wr(f"{u}/{f}", v + "\n")
+    dev = f"{u}/1-0:1.0/0003:{vid}:{pid}.000{n}"
+    wr(f"{dev}/uevent", f"DRIVER=hid-generic\nHID_ID=0003:0000{vid}:0000{pid}\nHID_NAME=Test{n}\nHID_PHYS=usb-{n}/input0\nHID_UNIQ=\n")
+    wr(f"{dev}/report_descriptor", bytes.fromhex(desc))
+    cls = f"{d}/hid/sys/class/hidraw/hidraw{n}"
+    os.makedirs(cls, exist_ok=True)
+    os.symlink(dev, f"{cls}/device")
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    s.bind(f"{d}/hid/dev/hidraw{n}"); os.chmod(f"{d}/hid/dev/hidraw{n}", 0o600); s.listen(8); s.setblocking(False)
+    hsocks[n] = s; hconns[n] = []
+    sysdir = f"{dev}/input/input1"
+    os.makedirs(sysdir, exist_ok=True)
+    hdr = f"TITANIA-PAD 1\nname Test{n}\nid {vid} {pid}\nbus 3\nkey 0x130 0x131\nabs 0 0 65535\nsys {sysdir}\nend\n".encode()
+    es = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    es.bind(f"{d}/new-ev{n}"); es.listen(8); es.setblocking(False)
+    os.rename(f"{d}/new-ev{n}", f"{d}/input/event{n}")
+    esocks[n] = es; ehdrs[n] = hdr
+print("READY", flush=True)
+end = time.monotonic() + 25
+while time.monotonic() < end:
+    for s in select.select(list(hsocks.values()) + list(esocks.values()), [], [], 0.002)[0]:
+        if s in hsocks.values():
+            n = next(k for k, v in hsocks.items() if v is s)
+            c, _ = s.accept(); c.setblocking(False); hconns[n].append(c)
+        else:
+            n = next(k for k, v in esocks.items() if v is s)
+            c, _ = s.accept(); c.setblocking(True); c.sendall(ehdrs[n]); econns.append(c)
+    if not os.path.exists(f"{d}/cmd"): continue
+    txt = open(f"{d}/cmd").read().strip()
+    if not txt.endswith("."): continue
+    a = txt[:-1].split()
+    if a[0] == "conns":
+        wr(f"{d}/got", f"{len(hconns[a[1]])}\n")
+    elif a[0] == "send":
+        n, rid, fill = a[1], int(a[2], 16), int(a[3], 16)
+        pkt = bytes([rid]) + bytes([fill]) * (PADS[n][3] - 1)
+        for c in list(hconns[n]):
+            try: c.send(pkt)
+            except OSError: pass
+    elif a[0] == "burst":
+        n, cnt = a[1], int(a[2])
+        sz = PADS[n][3]
+        for i in range(cnt):
+            pkt = bytes([1, i & 0xFF]) + bytes(sz - 2)
+            for c in list(hconns[n]):
+                for _ in range(200):
+                    try: c.send(pkt); break
+                    except BlockingIOError: select.select([], [c], [], 0.01)
+    os.unlink(f"{d}/cmd")
+PY'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

@@ -5,6 +5,7 @@
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include <memory>
 #include <new>
 #define TT_NOSP __attribute__((no_stack_protector))
 
@@ -119,27 +120,49 @@ static HRESULT build_and_lock_fx(const XAUDIO2_EFFECT_CHAIN *chain, UINT32 in_ch
     return S_OK;
 }
 
-HRESULT set_sends(Engine *e, Voice *v, const XAUDIO2_VOICE_SENDS *sends, std::vector<Send> *old_sends = nullptr)
+struct SendSnapIn {
+    bool has = false;
+    UINT32 count = 0;
+    XAUDIO2_SEND_DESCRIPTOR sbo[8];
+    std::unique_ptr<XAUDIO2_SEND_DESCRIPTOR[]> heap;
+    const XAUDIO2_SEND_DESCRIPTOR *data() const { return heap ? heap.get() : sbo; }
+};
+
+/* Snapshot guest XAUDIO2_VOICE_SENDS off Engine::lock so concurrent VirtualFree/VirtualProtect cannot fault under lock. */
+static HRESULT snap_sends(const XAUDIO2_VOICE_SENDS *sends, SendSnapIn *out)
+{
+    if (!sends) return S_OK;
+    XAUDIO2_VOICE_SENDS vs = {};
+    if (!tt_peek_copy(&vs, sends, sizeof vs)) return XAUDIO2_E_INVALID_CALL;
+    out->has = true;
+    out->count = vs.SendCount;
+    if (!vs.SendCount) return S_OK;
+    size_t bytes = 0;
+    if (!vs.pSends || !tt::checked_mul((size_t)vs.SendCount, sizeof(XAUDIO2_SEND_DESCRIPTOR), &bytes))
+        return XAUDIO2_E_INVALID_CALL;
+    XAUDIO2_SEND_DESCRIPTOR *dst = out->sbo;
+    if (vs.SendCount > sizeof(out->sbo) / sizeof(out->sbo[0])) {
+        if (!tt_mem_readable(vs.pSends, bytes)) return XAUDIO2_E_INVALID_CALL;
+        out->heap.reset(new (std::nothrow) XAUDIO2_SEND_DESCRIPTOR[vs.SendCount]);
+        if (!out->heap) return E_OUTOFMEMORY;
+        dst = out->heap.get();
+    }
+    if (!tt_peek_copy(dst, vs.pSends, bytes)) return XAUDIO2_E_INVALID_CALL;
+    return S_OK;
+}
+
+HRESULT set_sends(Engine *e, Voice *v, const SendSnapIn &sends, std::vector<Send> *old_sends = nullptr)
 {
     std::vector<Send> ns;
-    if (!sends) {   /* default: the mastering voice */
+    if (!sends.has) {   /* default: the mastering voice */
         if (v->kind == MASTER) return S_OK;
         if (!e->master || e->master->dead) return XAUDIO2_E_INVALID_CALL;
         ns.push_back({ e->master, 0, {} });
     } else {
-        if (!tt_mem_readable(sends, sizeof *sends)) return XAUDIO2_E_INVALID_CALL;
-        XAUDIO2_VOICE_SENDS vs = {};
-        memcpy(&vs, sends, sizeof vs);
-        if (vs.SendCount) {
-            size_t bytes = 0;
-            if (!vs.pSends || !tt::checked_mul((size_t)vs.SendCount, sizeof(XAUDIO2_SEND_DESCRIPTOR), &bytes) ||
-                !tt_mem_readable(vs.pSends, bytes))
-                return XAUDIO2_E_INVALID_CALL;
-        }
-        if (v->kind == MASTER && vs.SendCount) return XAUDIO2_E_INVALID_CALL;
-        for (UINT32 i = 0; i < vs.SendCount; i++) {
-            XAUDIO2_SEND_DESCRIPTOR sd = {};
-            memcpy(&sd, &vs.pSends[i], sizeof sd);
+        if (v->kind == MASTER && sends.count) return XAUDIO2_E_INVALID_CALL;
+        const XAUDIO2_SEND_DESCRIPTOR *sd_arr = sends.data();
+        for (UINT32 i = 0; i < sends.count; i++) {
+            const XAUDIO2_SEND_DESCRIPTOR &sd = sd_arr[i];
             Voice *d = e->find(sd.pOutputVoice);
             if (!d || d->dead || d == v || d->kind == SOURCE) return XAUDIO2_E_INVALID_CALL;
             /* 2.8+: only to a later processing stage */
@@ -185,6 +208,8 @@ public:
     {
         Engine *en = e();
         Voice *v = v_;
+        SendSnapIn ssnap;
+        if (HRESULT sh = snap_sends(sends, &ssnap); sh != S_OK) return sh;
         std::vector<Send> old_sends;
         FxHold relock_fx;
         if (!relock_fx) return E_OUTOFMEMORY;
@@ -194,7 +219,7 @@ public:
             en->wait_idle(v, false, true, true);   /* wait unconditionally on fx_busy too: SetEffectChain may attach FX while waiting on dsp_busy (review 359 M1) */
             if (!en->alive(v)) return XAUDIO2_E_INVALID_CALL;
             old_rate = v->fx_rate;
-            HRESULT hr = set_sends(en, v, sends, &old_sends);
+            HRESULT hr = set_sends(en, v, ssnap, &old_sends);
             if (hr != S_OK) return hr;
             if (v->kind != SOURCE || v->fx_rate == en->out_rate(v) || v->fx.empty()) return S_OK;
             new_rate = en->out_rate(v);
@@ -943,7 +968,8 @@ public:
         if (flags & ~(XAUDIO2_VOICE_NOPITCH | XAUDIO2_VOICE_NOSRC | XAUDIO2_VOICE_USEFILTER | XAUDIO2_VOICE_MUSIC)) return XAUDIO2_E_INVALID_CALL;
         if (!(max_ratio >= XAUDIO2_MIN_FREQ_RATIO && max_ratio <= XAUDIO2_MAX_FREQ_RATIO)) return XAUDIO2_E_INVALID_CALL;
         if (chain && !tt_mem_readable(chain, sizeof *chain)) return XAUDIO2_E_INVALID_CALL;
-        if (sends && !tt_mem_readable(sends, sizeof *sends)) return XAUDIO2_E_INVALID_CALL;
+        SendSnapIn ssnap;
+        if (HRESULT sh = snap_sends(sends, &ssnap); sh != S_OK) return sh;
         if (cb && !tt_probe_com_slots(cb, { 0, 1, 2, 3, 4, 5, 6 }, false)) return XAUDIO2_E_INVALID_CALL;
         Voice *v = new (std::nothrow) Voice();
         if (!v) return E_OUTOFMEMORY;
@@ -961,12 +987,10 @@ public:
         if (!nfx) { v_undo.end(); tt_xa_codec_close(v->codec); delete v; return E_OUTOFMEMORY; }
         UINT32 fx_rate = v->in_rate, out_ch = v->in_ch;
         if (chain && chain->EffectCount) {
-            IXAudio2Voice *first_dst = nullptr;
-            if (sends && sends->SendCount && sends->pSends && tt_mem_readable(sends->pSends, sizeof(XAUDIO2_SEND_DESCRIPTOR)))
-                first_dst = sends->pSends[0].pOutputVoice;
+            IXAudio2Voice *first_dst = (ssnap.has && ssnap.count) ? ssnap.data()[0].pOutputVoice : nullptr;
             {
                 EngineHold l(e->lock);
-                if (!sends) {
+                if (!ssnap.has) {
                     if (e->master && !e->master->dead) fx_rate = e->master->in_rate;
                 } else if (first_dst) {
                     if (Voice *d = e->find(first_dst)) fx_rate = d->in_rate;
@@ -983,7 +1007,7 @@ public:
                 EngineHold l(e->lock);
                 if (e->master && e->master->dead) { hr = XAUDIO2_E_INVALID_CALL; break; }
                 v->out_ch = out_ch;
-                hr = set_sends(e, v, sends);
+                hr = set_sends(e, v, ssnap);
                 if (hr != S_OK) break;
                 UINT32 cur_rate = e->out_rate(v);
                 if (!nfx.vec().empty() && cur_rate != fx_rate) {
@@ -1024,6 +1048,8 @@ public:
             (flags & ~XAUDIO2_VOICE_USEFILTER))
             return XAUDIO2_E_INVALID_CALL;
         if (chain && !tt_mem_readable(chain, sizeof *chain)) return XAUDIO2_E_INVALID_CALL;
+        SendSnapIn ssnap;
+        if (HRESULT sh = snap_sends(sends, &ssnap); sh != S_OK) return sh;
         FxHold nfx;
         if (!nfx) return E_OUTOFMEMORY;
         UINT32 out_ch = ch;
@@ -1041,7 +1067,7 @@ public:
             } else {
                 v->kind = SUBMIX; v->e = e; v->flags = flags; v->stage = stage;
                 v->in_ch = ch; v->out_ch = out_ch; v->in_rate = rate; v->in_mask = default_mask(ch);
-                hr = set_sends(e, v, sends);
+                hr = set_sends(e, v, ssnap);
                 if (hr == S_OK) {
                     impl = new (std::nothrow) SubmixVoice(v);
                     if (!impl) {

@@ -1982,8 +1982,7 @@ static HANDLE load_bitmap(HINSTANCE inst, LPCWSTR name, int cx, int cy, UINT fla
             return NULL;
         }
         tt_set_last_error(0);
-        constexpr off_t MAX_BMP_BYTES = 128 * 1024 * 1024;
-        if (st.st_size > 14 && st.st_size <= MAX_BMP_BYTES) {
+        if (st.st_size > 14 && (uint64_t)st.st_size <= SIZE_MAX) {
             size_t n = (size_t)st.st_size;
             BYTE *buf = (BYTE *)malloc(n);
             if (buf) {
@@ -1996,7 +1995,7 @@ static HANDLE load_bitmap(HINSTANCE inst, LPCWSTR name, int cx, int cy, UINT fla
                 }
                 if (got == n && buf[0] == 'B' && buf[1] == 'M') {
                     DWORD bf_off = 0; memcpy(&bf_off, buf + 10, 4);
-                    b = dib_to_bitmap(buf + 14, n - 14, dib_section, bf_off > 14 && bf_off < (DWORD)n ? bf_off - 14 : 0);
+                    b = dib_to_bitmap(buf + 14, n - 14, dib_section, bf_off > 14 && (size_t)bf_off < n ? (size_t)(bf_off - 14) : 0);
                 }
                 free(buf);
             }

@@ -371,39 +371,49 @@ static WINAPI __attribute__((noinline)) UINT get_raw_input_buffer_slow(void *dat
     struct tt_msgq *q = my_queue();
     if (__atomic_load_n(&q->head, __ATOMIC_ACQUIRE) == __atomic_load_n(&q->tail, __ATOMIC_ACQUIRE)) { *size = 0; return 0; }
     NTSTATUS probe_st = 0;
-    UINT max = *size, room = max & ~7u, total = 0, next = 0, count = 0;
-    if (room > QINPUT_MAX * big) room = QINPUT_MAX * big;    /* more than a full queue never comes */
-    if (data && !tt_probe_write_range(data, room ? room : 1, &probe_st)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return (UINT)-1; }
-    if (data && room > rib_cap) {
-        UINT cap = room < 4096 ? 4096 : room;
-        uint8_t *nb = (uint8_t *)realloc(rib_buf, cap);
-        if (!nb) { tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */); return (UINT)-1; }
-        rib_buf = nb; rib_cap = cap;
-    }
+    UINT max = *size, total = 0, next = 0, count = 0;
+    if (data && !tt_probe_write_range(data, max ? (size_t)max : 1, &probe_st)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return (UINT)-1; }
     DWORD time = 0;
-    bool found = false;
+    bool found = false, oom = false;
     msgq_lock(q);
     pthread_mutex_lock(&raw_lock);                           /* the ring, once for the whole scan (lock order: queue, ring) */
     msgq_drop_if(q, [&](int r) {
         bool keep = true;
-        if (q->e[r].msg.message == WM_INPUT && (q->e[r].qs & QS_RAWINPUT_) && !next) {
+        if (q->e[r].msg.message == WM_INPUT && (q->e[r].qs & QS_RAWINPUT_) && !next && !oom) {
             int i = raw_index_locked((uintptr_t)q->e[r].msg.lParam);
             if (!data) {                                     /* the size of the first block only */
-                if (i >= 0) { next = ohdr + raw_data_size(raw_ring[i]); found = true; }
-            } else if (i < 0) keep = false;                  /* its data is gone: drop it */
+                if (i >= 0 && (raw_ring[i].dwType != 2 || raw_hid[i])) { next = ohdr + raw_data_size(raw_ring[i]); found = true; }
+            } else if (i < 0 || (raw_ring[i].dwType == 2 && !raw_hid[i])) keep = false;   /* its data is gone: drop it */
             else {
                 const RAWINPUT &ri = raw_ring[i];
                 UINT bsize = ohdr + raw_data_size(ri);
-                if (total + bsize > room) next = bsize;
+                uint64_t pos = ((uint64_t)total + 7u) & ~(uint64_t)7u;
+                uint64_t end = pos + bsize;
+                if (end > max) next = bsize;
                 else {
-                    uint8_t *o = rib_buf + total;
+                    if (end > rib_cap) {
+                        uint64_t ncap = rib_cap ? (uint64_t)rib_cap : 4096u;
+                        while (ncap < end) ncap = ncap <= (UINT_MAX / 2u) ? ncap * 2 : end;
+                        uint64_t lim = max > 4096u ? (uint64_t)max : 4096u;
+                        if (ncap > lim) ncap = lim;
+                        if (ncap < end) ncap = end;
+                        uint8_t *nb = (uint8_t *)realloc(rib_buf, (size_t)ncap);
+                        if (!nb) { oom = true; return false; }
+                        rib_buf = nb; rib_cap = (UINT)ncap;
+                    }
+                    if (pos > total) memset(rib_buf + total, 0, (size_t)(pos - total));
+                    uint8_t *o = rib_buf + pos;
                     DWORD hd[2] = { ri.dwType, bsize };
                     uint64_t dev = (uint64_t)(uintptr_t)ri.hDevice, wp = (uint64_t)ri.wParam;
                     memcpy(o, hd, 8); memcpy(o + 8, &dev, 8); memcpy(o + 16, &wp, 8);
                     if (ri.dwType != 2) memcpy(o + ohdr, &ri.d, bsize - ohdr);
-                    else { memcpy(o + ohdr, &ri.d, 8); memcpy(o + ohdr + 8, raw_hid[i], bsize - ohdr - 8); }
+                    else {
+                        UINT hlen = bsize - ohdr - 8;
+                        memcpy(o + ohdr, &ri.d, 8);
+                        if (hlen) memcpy(o + ohdr + 8, raw_hid[i], hlen);
+                    }
                     __atomic_store_n(&raw_tag[i], 0, __ATOMIC_RELEASE); /* taken: GetRawInputData no longer finds it */
-                    total += (bsize + 7) & ~7u;
+                    total = (UINT)end;
                     time = q->e[r].msg.time;
                     count++;
                     keep = false;
@@ -413,17 +423,19 @@ static WINAPI __attribute__((noinline)) UINT get_raw_input_buffer_slow(void *dat
         return !keep;
     });
     pthread_mutex_unlock(&raw_lock);
-    if (data && !next) __atomic_and_fetch(&q->changed, ~(uint32_t)QS_RAWINPUT_, __ATOMIC_ACQ_REL);   /* none left */
+    if (data && !next && !oom) __atomic_and_fetch(&q->changed, ~(uint32_t)QS_RAWINPUT_, __ATOMIC_ACQ_REL);   /* none left */
     msgq_unlock(q);
     if (!data) { *size = found ? next : 0; return 0; }
+    if (oom && !count) { tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */); return (UINT)-1; }
     if (total) memcpy(data, rib_buf, total);
     /* Win11 26100: GetRawInputBuffer does not advance GetMessageTime() (user32:input 2612/2673) */
     (void)time;
+    if (oom) return count;
     if (!next) {
         if (!count) { *size = 0; return 0; }
         next = big;
     }
-    if (max <= next) { *size = next; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return (UINT)-1; }
+    if (!count || max <= next) { *size = next; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return (UINT)-1; }
     return count;
 }
 static WINAPI TT_NOSP UINT tt_GetRawInputBuffer(void *data, UINT *size, UINT hdr)

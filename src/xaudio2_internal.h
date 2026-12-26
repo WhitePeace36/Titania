@@ -3,7 +3,9 @@
 
 #include "wasapi_com.h"
 #include "mmcss.h"
+#include "util/io_threads.h"
 #include "util/known_wait.h"
+#include "util/plain_lock.h"
 #include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
@@ -925,7 +927,7 @@ public:
                     void *gbuf = tt_heap_alloc(sz ? sz : 1u, sz == 0);
                     if (!gbuf) return;
                     if (sz) memcpy(gbuf, data, sz);
-                    tt::UnwindUndo gbuf_undo(gbuf, [](void *q) { tt_heap_free(q); }, true);
+                    tt::UnwindUndo gbuf_undo(gbuf, [](void *q) { tt_heap_free(q); }, false);
                     {
                         tt_program_call prog;
                         if (allow_appcall) {
@@ -938,7 +940,7 @@ public:
                     gbuf_undo.end();
                     tt_heap_free(gbuf);
                 };
-                if (lock.depth == 1) callout([&]() { invoke(true); });
+                if (lock.depth == 1) { EngineFree out(lock); invoke(true); }
                 else invoke(false);
             }
             break;
@@ -1061,21 +1063,42 @@ public:
         DWORD eid = __atomic_load_n(&thread_id, __ATOMIC_ACQUIRE);
         return eid != 0 && current_win_tid() == eid;
     }
+    static void clear_all_busy_unwind(void *p)
+    {
+        if (!p) return;
+        Engine *e = static_cast<Engine *>(p);
+        __atomic_store_n(&e->cb_busy, nullptr, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&e->fx_busy, nullptr, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&e->dsp_busy, nullptr, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&e->busy_waiters, __ATOMIC_SEQ_CST) > 0) {
+            tt::PlainLock pl(e->busy_mx);
+            pthread_cond_broadcast(&e->busy_cv);
+        }
+    }
     /* engine thread, lock held exactly once (run()): drops the lock around application code f */
     template <class F> void callout(F f)
     {
+        if (on_engine_thread() && (cb_busy || fx_busy || dsp_busy)) {
+            tt::UnwindUndo busy_undo(this, clear_all_busy_unwind, /*at_end=*/true);
+            EngineFree out(lock);
+            f();
+            return;
+        }
         EngineFree out(lock);
         f();
     }
     void set_busy(const void **slot, const void *obj) { __atomic_store_n(slot, obj, __ATOMIC_RELEASE); }
     void clear_busy(const void **slot)
     {
-        __atomic_store_n(slot, nullptr, __ATOMIC_RELEASE);
-        if (busy_waiters) {
-            pthread_mutex_lock(&busy_mx);
+        __atomic_store_n(slot, nullptr, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&busy_waiters, __ATOMIC_SEQ_CST) > 0) {
+            tt::ScopedLock bl(busy_mx);
             pthread_cond_broadcast(&busy_cv);
-            pthread_mutex_unlock(&busy_mx);
         }
+    }
+    bool engine_gone() const
+    {
+        return tt_process_only_exiter() || !thread || !k32_wait_single(thread, 0);
     }
     /* a voice callback (none for a destroyed voice; cb read under the lock) */
     template <class F> void voice_cb(Voice *v, F f)
@@ -1106,16 +1129,15 @@ public:
         }
         /* ExitProcess ended the engine thread before DLL_PROCESS_DETACH: it was waited for until the watchdog ended the process.
          * What it was busy with stays as it is (in_pass: a voice destroyed now is never freed, it may be half changed) */
-        if (tt_process_only_exiter() || !thread || !k32_wait_single(thread, 0)) return;
-        busy_waiters++;
-        tt_unwind_entry on_unwind(this, [](void *p) { Engine *e = (Engine *)p; EngineHold l(e->lock); e->busy_waiters--; });
-        while (busy()) {   /* the engine may have started another one meanwhile */
+        if (engine_gone()) return;
+        __atomic_fetch_add(&busy_waiters, 1, __ATOMIC_SEQ_CST);
+        tt_unwind_entry on_unwind(this, [](void *p) { __atomic_fetch_sub(&static_cast<Engine *>(p)->busy_waiters, 1, __ATOMIC_SEQ_CST); });
+        while (busy() && !engine_gone()) {   /* the engine may have started another one meanwhile */
             EngineFree out(lock);
-            pthread_mutex_lock(&busy_mx);
-            while (busy()) pthread_cond_wait(&busy_cv, &busy_mx);
-            pthread_mutex_unlock(&busy_mx);
+            tt::ScopedLock bl(busy_mx);
+            if (busy() && !tt_process_only_exiter()) tt_cond_wait_look(&busy_cv, &busy_mx);
         }
-        busy_waiters--;
+        __atomic_fetch_sub(&busy_waiters, 1, __ATOMIC_SEQ_CST);
     }
     void destroy(Voice *v, bool force);
     void destroy_locked(Voice *v, bool force, std::vector<Fx> &fx_out, std::vector<MasterClient> &clients_out);
