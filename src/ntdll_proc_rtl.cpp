@@ -1260,6 +1260,8 @@ static void rcu_sync_unlock(void *p)
 {
     RcuDomain *d = (RcuDomain *)p;
     if (!d) return;
+    __atomic_store_n(&d->waiting[0], 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&d->waiting[1], 0u, __ATOMIC_RELAXED);
     if (__atomic_exchange_n(&d->sync_lock, 0u, __ATOMIC_RELEASE) == 2u)
         tt_wake_syscall(SYS_futex, &d->sync_lock, FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
 }
@@ -1335,21 +1337,26 @@ static WINAPI void tt_RtlRcuSynchronize(void *domain)
             if (!locked)
                 tt_wait_syscall(SYS_futex, &d->sync_lock, FUTEX_WAIT_PRIVATE, 2u, nullptr, nullptr, 0);
         }
+        auto drain = [&](uint32_t i) {
+            for (;;) {
+                uint32_t cur = __atomic_load_n(&d->readers[i], __ATOMIC_SEQ_CST);
+                if (cur == 0u) break;
+                __atomic_store_n(&d->waiting[i], 1u, __ATOMIC_SEQ_CST);
+                cur = __atomic_load_n(&d->readers[i], __ATOMIC_SEQ_CST);
+                if (cur == 0u) {
+                    __atomic_store_n(&d->waiting[i], 0u, __ATOMIC_RELAXED);
+                    break;
+                }
+                tt_wait_syscall(SYS_futex, &d->readers[i], FUTEX_WAIT_PRIVATE, cur, nullptr, nullptr, 0);
+                __atomic_store_n(&d->waiting[i], 0u, __ATOMIC_RELAXED);
+            }
+        };
         uint64_t old_e = __atomic_load_n(&d->epoch, __ATOMIC_RELAXED);
         uint32_t idx = (uint32_t)(old_e & 1u);
+        /* Finish any prior grace period left unfinished by a terminated synchronizer before flipping epoch. */
+        drain(idx ^ 1u);
         __atomic_store_n(&d->epoch, old_e + 1u, __ATOMIC_SEQ_CST);
-        for (;;) {
-            uint32_t cur = __atomic_load_n(&d->readers[idx], __ATOMIC_SEQ_CST);
-            if (cur == 0u) break;
-            __atomic_store_n(&d->waiting[idx], 1u, __ATOMIC_SEQ_CST);
-            cur = __atomic_load_n(&d->readers[idx], __ATOMIC_SEQ_CST);
-            if (cur == 0u) {
-                __atomic_store_n(&d->waiting[idx], 0u, __ATOMIC_RELAXED);
-                break;
-            }
-            tt_wait_syscall(SYS_futex, &d->readers[idx], FUTEX_WAIT_PRIVATE, cur, nullptr, nullptr, 0);
-            __atomic_store_n(&d->waiting[idx], 0u, __ATOMIC_RELAXED);
-        }
+        drain(idx);
         tt_nosuspend_enter();
         if (u) u->end();
         rcu_sync_unlock(d);

@@ -426,6 +426,40 @@ static void test_h16e3_rcu(void)
         CloseHandle(g_rcu_reader_go);
         CloseHandle(g_rcu_sync_done);
     }
+
+    /* R1 review regression: terminating W1 while blocked in RtlRcuSynchronize must NOT allow
+     * W2 to flip past R1's unfinished epoch and return while R1 still holds the read lock. */
+    g_rcu_reader_in = CreateEventW(NULL, TRUE, FALSE, NULL);
+    g_rcu_reader_go = CreateEventW(NULL, TRUE, FALSE, NULL);
+    g_rcu_sync_done = CreateEventW(NULL, TRUE, FALSE, NULL);
+    g_rcu_synced = 0;
+
+    HANDLE r1 = CreateThread(NULL, 0, h16e3_reader, &g_rcu_domain_anchor, 0, NULL);
+    CHECK(WaitForSingleObject(g_rcu_reader_in, 5000) == WAIT_OBJECT_0, "H16E-3-term R1 in");
+
+    HANDLE w1 = CreateThread(NULL, 0, h16e3_syncer, &g_rcu_domain_anchor, 0, NULL);
+    CHECK(WaitForSingleObject(g_rcu_sync_done, 40) == WAIT_TIMEOUT && g_rcu_synced == 0,
+          "H16E-3-term W1 must block while R1 active");
+    CHECK(TerminateThread(w1, 0), "H16E-3-term TerminateThread(W1)");
+    CHECK(WaitForSingleObject(w1, 5000) == WAIT_OBJECT_0, "H16E-3-term join W1");
+    CloseHandle(w1);
+
+    HANDLE w2 = CreateThread(NULL, 0, h16e3_syncer, &g_rcu_domain_anchor, 0, NULL);
+    DWORD wr2 = WaitForSingleObject(g_rcu_sync_done, 60);
+    CHECK(wr2 == WAIT_TIMEOUT && g_rcu_synced == 0,
+          "H16E-3-term W2 bypassed unfinished epoch after W1 TerminateThread (wr=%lu synced=%ld)",
+          (unsigned long)wr2, (long)g_rcu_synced);
+
+    SetEvent(g_rcu_reader_go);
+    CHECK(WaitForSingleObject(g_rcu_sync_done, 5000) == WAIT_OBJECT_0 && g_rcu_synced == 1,
+          "H16E-3-term W2 must complete after R1 unlocks");
+    WaitForSingleObject(r1, 5000);
+    WaitForSingleObject(w2, 5000);
+    CloseHandle(r1);
+    CloseHandle(w2);
+    CloseHandle(g_rcu_reader_in);
+    CloseHandle(g_rcu_reader_go);
+    CloseHandle(g_rcu_sync_done);
 }
 
 /* ================================================================== H16E-4 */
