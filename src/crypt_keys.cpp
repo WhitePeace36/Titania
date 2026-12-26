@@ -27,6 +27,8 @@ typedef LONG (WINAPI *ncfree_t)(ULONG_PTR);
 typedef LONG (WINAPI *translate_t)(ULONG_PTR *, ULONG_PTR *, ULONG_PTR, ULONG_PTR, DWORD, DWORD);
 bool spki_matches(EVP_PKEY *k, const CERT_CONTEXT *c)
 {
+    if (!c || !tt_mem_readable(c, sizeof *c) || !c->pCertInfo || !tt_mem_readable(c->pCertInfo, sizeof *c->pCertInfo))
+        return false;
     EVP_PKEY *cp = pkey_from_spki(&c->pCertInfo->SubjectPublicKeyInfo);
     bool eq = cp && EVP_PKEY_eq(k, cp) == 1;
     if (cp) EVP_PKEY_free(cp);
@@ -521,7 +523,11 @@ static WINAPI void *tt_PFXImportCertStore(BLOB *b, const WCHAR *pw, DWORD flags)
                 !api<imp_t>("ncrypt", "NCryptImportKey")(prov, 0, t.data(), nullptr, &nk, der, (DWORD)l, 0x400 /* NCRYPT_DO_NOT_FINALIZE */) &&
                 !api<set_t>("ncrypt", "NCryptSetProperty")(nk, ep.data(), (BYTE *)&pol, 4, 0) &&
                 !api<LONG (WINAPI *)(ULONG_PTR, DWORD)>("ncrypt", "NCryptFinalizeKey")(nk, 0)) {
-                api<setprop_t>("crypt32", "CertSetCertificateContextProperty")(lc, 78 /* CERT_NCRYPT_KEY_HANDLE_PROP_ID */, 0, (const void *)nk);
+                if (!api<setprop_t>("crypt32", "CertSetCertificateContextProperty")(lc, 78 /* CERT_NCRYPT_KEY_HANDLE_PROP_ID */, 0, (const void *)nk)) {
+                    err = tt_get_last_error();
+                    api<ncfree_t>("ncrypt", "NCryptFreeObject")(nk);
+                    ok = FALSE;
+                }
             } else { if (nk) api<ncfree_t>("ncrypt", "NCryptFreeObject")(nk); ok = FALSE; }
             if (der) { OPENSSL_cleanse(der, (size_t)l); OPENSSL_free(der); }
             if (prov) api<ncfree_t>("ncrypt", "NCryptFreeObject")(prov);

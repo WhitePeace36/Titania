@@ -19,6 +19,7 @@
  * encryption RC2, RC4, DES, 3DES or AES in CBC mode. Signatures are RSA PKCS #1 v1.5 or ECDSA.
  */
 #include "crypt_cmsg_internal.h"
+#include "util/code_ptr.h"
 #include <new>
 #include <unordered_set>
 
@@ -518,6 +519,7 @@ void msg_close_handle(void *h)
 bool emit(msg_t *m, const BYTE *d, size_t n, bool final)
 {
     if (!m->si.pfnStreamOutput) return fail(STATUS_ACCESS_VIOLATION_);
+    if (!tt_code_callable((const void *)m->si.pfnStreamOutput)) { m->raised = true; return fail(STATUS_ACCESS_VIOLATION_); }
     struct call { const STREAM_INFO_ *si; const BYTE *d; DWORD n; BOOL final, ok; } c = { &m->si, d, (DWORD)n, final, FALSE };
     DWORD code = 0;
     if (tt_seh_guard([](void *p) { call *a = (call *)p; tt::AppCall app; a->ok = a->si->pfnStreamOutput(a->si->pvArg, (BYTE *)a->d, a->n, a->final); },

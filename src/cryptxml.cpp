@@ -859,8 +859,6 @@ bool pkey_to_bcrypt_handle(EVP_PKEY *pk, void *&out_alg, void *&out_key)
 EVP_PKEY *pkey_from_bcrypt_handle(BCRYPT_KEY_HANDLE_ hKey)
 {
     if (!hKey || ((uintptr_t)hKey < 0x10000u) || (((uintptr_t)hKey & 3u) != 0)) return nullptr;
-    NTSTATUS pst = 0;
-    if (!tt_probe_read_range(hKey, 16, &pst)) return nullptr;
     BcryptFns bc = get_bcrypt();
     if (!bc.export_key) return nullptr;
 

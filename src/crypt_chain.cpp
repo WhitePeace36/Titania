@@ -18,6 +18,7 @@
 #include "authroot_certs.h"
 #include "http.h"
 #include "util/file_url.h"
+#include "util/guest_copy.h"
 #include "util/host_clock.h"
 #include "util/reg_internal.h"
 #include "util/unwind_undo.h"
@@ -1258,6 +1259,22 @@ static WINAPI BOOL tt_CertCreateCertificateChainEngine(ENGINE_CONFIG *cfg, void 
     ENGINE_CONFIG snap = {};
     memcpy(&snap, cfg, cb);
     snap.cbSize = cb;
+    std::vector<void *> add_stores;
+    if (snap.cAdditionalStore) {
+        size_t sbytes = 0;
+        if (snap.cAdditionalStore > 65536u || !snap.rghAdditionalStore ||
+            !tt::checked_mul((size_t)snap.cAdditionalStore, sizeof(void *), &sbytes) ||
+            !tt_mem_readable(snap.rghAdditionalStore, sbytes)) {
+            *out = nullptr;
+            return fail(E_INVALIDARG_);
+        }
+        add_stores.resize(snap.cAdditionalStore);
+        if (!tt_peek_copy(add_stores.data(), snap.rghAdditionalStore, sbytes)) {
+            *out = nullptr;
+            return fail(E_INVALIDARG_);
+        }
+        snap.rghAdditionalStore = add_stores.data();
+    }
     if (snap.hRestrictedRoot && store_is(snap.hRestrictedRoot)) {
         void *sys_root = system_store_open_loc("Root", snap.dwFlags & 8);
         typedef const CERT_CONTEXT *(WINAPI *enum_t)(void *, const CERT_CONTEXT *);
@@ -1302,16 +1319,51 @@ static WINAPI BOOL tt_CertResyncCertificateChainEngine(void *h) { (void)h; retur
 
 static WINAPI BOOL tt_CertGetCertificateChain(void *eng, const CERT_CONTEXT *leaf, const FT *time, void *additional, const CHAIN_PARA *para, DWORD flags, void *res, const CHAIN **out)
 {
-    if (out) *out = nullptr;
+    if (out) {
+        if (!tt_mem_writable(out, sizeof *out)) return fail(E_INVALIDARG_);
+        *out = nullptr;
+    }
     if (!leaf || !out || !para || res) {
         if (__builtin_expect(tt_debug, 0)) TT_TRACE("CertGetCertificateChain: invalid arg (leaf=%p out=%p para=%p res=%p)\n",
                                (const void *)leaf, (void *)out, (const void *)para, res);
         return fail(E_INVALIDARG_);
     }
-    if (!leaf->pCertInfo || !leaf->pbCertEncoded || !leaf->cbCertEncoded) return fail(ERROR_INVALID_DATA);
+    CERT_CONTEXT leaf_snap{};
+    if (!tt_peek_copy(&leaf_snap, leaf, sizeof leaf_snap)) return fail(E_INVALIDARG_);
+    if (!leaf_snap.pCertInfo || !tt_mem_readable(leaf_snap.pCertInfo, sizeof *leaf_snap.pCertInfo) ||
+        !leaf_snap.pbCertEncoded || !leaf_snap.cbCertEncoded ||
+        !tt_mem_readable(leaf_snap.pbCertEncoded, leaf_snap.cbCertEncoded)) return fail(ERROR_INVALID_DATA);
+    DWORD para_cb = 0;
+    if (!tt_peek_copy(&para_cb, para, sizeof para_cb)) return fail(E_INVALIDARG_);
+    size_t para_copy = std::min<size_t>(para_cb, sizeof(CHAIN_PARA));
+    CHAIN_PARA para_snap{};
+    if (para_copy && !tt_peek_copy(&para_snap, para, para_copy)) return fail(E_INVALIDARG_);
+    para_snap.cbSize = para_cb;
+    std::vector<std::string> req_oids;
+    std::vector<char *> req_ptrs;
+    if (para_cb >= offsetof(CHAIN_PARA, RequestedIssuancePolicy) && para_snap.RequestedUsage.Usage.cUsageIdentifier) {
+        DWORD nu = para_snap.RequestedUsage.Usage.cUsageIdentifier;
+        size_t ub = 0;
+        if (nu > 1024u || !para_snap.RequestedUsage.Usage.rgpszUsageIdentifier ||
+            !tt::checked_mul((size_t)nu, sizeof(char *), &ub) ||
+            !tt_mem_readable(para_snap.RequestedUsage.Usage.rgpszUsageIdentifier, ub)) return fail(E_INVALIDARG_);
+        req_oids.reserve(nu);
+        for (DWORD i = 0; i < nu; i++) {
+            const char *op = nullptr;
+            size_t olen = 0;
+            if (!tt_peek_copy(&op, para_snap.RequestedUsage.Usage.rgpszUsageIdentifier + i, sizeof op) ||
+                !op || !tt_safe_cstrnlen(op, 256, &olen) || olen >= 256) return fail(E_INVALIDARG_);
+            req_oids.emplace_back(op, olen);
+        }
+        req_ptrs.reserve(nu);
+        for (auto &s : req_oids) req_ptrs.push_back((char *)s.c_str());
+        para_snap.RequestedUsage.Usage.rgpszUsageIdentifier = req_ptrs.data();
+    }
+    FT time_snap{};
+    if (time && !tt_peek_copy(&time_snap, time, sizeof time_snap)) return fail(E_INVALIDARG_);
     {
         DWORD derr = 0;
-        void *sc = decode_alloc(x509_type(1 /* X509_CERT */), leaf->pbCertEncoded, leaf->cbCertEncoded, &derr);
+        void *sc = decode_alloc(x509_type(1 /* X509_CERT */), leaf_snap.pbCertEncoded, leaf_snap.cbCertEncoded, &derr);
         if (!sc) return fail(ERROR_INVALID_DATA);
         tt_heap_free(sc);
     }
@@ -1319,7 +1371,7 @@ static WINAPI BOOL tt_CertGetCertificateChain(void *eng, const CERT_CONTEXT *lea
      * E_INVALIDARG, and the VC++ 2010 setup engine, which passes one, refused its own signed cabinet);
      * build_chain reads only the members cbSize covers */
     if (__builtin_expect(tt_debug >= 2, 0)) TT_TRACE("CertGetCertificateChain: enter eng=%p leaf=%p flags=%#x para.cbSize=%u\n",
-                                eng, (const void *)leaf, (unsigned)flags, (unsigned)para->cbSize);
+                                eng, (const void *)leaf, (unsigned)flags, (unsigned)para_snap.cbSize);
     DWORD err = 0;
     engine *e = get_engine(eng, flags & 8, &err);
     if (!e) {
@@ -1331,8 +1383,8 @@ static WINAPI BOOL tt_CertGetCertificateChain(void *eng, const CERT_CONTEXT *lea
         engine_release(e);
         return fail(err);
     }
-    uint64_t when = time ? ft64(*time) : now_ft();
-    chain_holder *h = build_chain(e, leaf, when, additional, para, flags);
+    uint64_t when = time ? ft64(time_snap) : now_ft();
+    chain_holder *h = build_chain(e, leaf, when, additional, &para_snap, flags);
     engine_release(e);
     if (!h) return fail(ERROR_NOT_ENOUGH_MEMORY);
     *out = &h->ctx;
@@ -1718,7 +1770,51 @@ static WINAPI const CHAIN *tt_CertFindChainInStore(void *s, DWORD enc, DWORD fla
     if (!tt_mem_readable(para, copy_n)) { if (start) cert_free(start); return (const CHAIN *)(intptr_t)fail(E_INVALIDARG_); }
     FIND_BY_ISSUER fbi = {};
     memcpy(&fbi, para, copy_n);
-    if (fbi.cIssuer && !fbi.rgIssuer) { if (start) cert_free(start); return (const CHAIN *)(intptr_t)fail(E_INVALIDARG_); }
+    std::string usage_s;
+    if (fbi.pszUsageIdentifier) {
+        size_t ulen = 0;
+        if (!tt_safe_cstrnlen(fbi.pszUsageIdentifier, 256, &ulen) || ulen >= 256) {
+            if (start) cert_free(start);
+            return (const CHAIN *)(intptr_t)fail(E_INVALIDARG_);
+        }
+        usage_s.assign(fbi.pszUsageIdentifier, ulen);
+    }
+    std::vector<std::vector<BYTE>> issuer_bufs;
+    std::vector<BLOB> issuer_blobs;
+    if (fbi.cIssuer) {
+        size_t ib = 0;
+        if (fbi.cIssuer > 65536u || !fbi.rgIssuer ||
+            !tt::checked_mul((size_t)fbi.cIssuer, sizeof(BLOB), &ib) ||
+            !tt_mem_readable(fbi.rgIssuer, ib)) {
+            if (start) cert_free(start);
+            return (const CHAIN *)(intptr_t)fail(E_INVALIDARG_);
+        }
+        issuer_bufs.resize(fbi.cIssuer);
+        issuer_blobs.resize(fbi.cIssuer);
+        for (DWORD k = 0; k < fbi.cIssuer; k++) {
+            BLOB b{};
+            if (!tt_peek_copy(&b, fbi.rgIssuer + k, sizeof b) ||
+                (b.cbData && (b.cbData > (1u << 20) || !b.pbData || !tt_mem_readable(b.pbData, b.cbData)))) {
+                if (start) cert_free(start);
+                return (const CHAIN *)(intptr_t)fail(E_INVALIDARG_);
+            }
+            if (b.cbData) {
+                issuer_bufs[k].resize(b.cbData);
+                if (!tt_peek_copy(issuer_bufs[k].data(), b.pbData, b.cbData)) {
+                    if (start) cert_free(start);
+                    return (const CHAIN *)(intptr_t)fail(E_INVALIDARG_);
+                }
+            }
+            issuer_blobs[k] = { (DWORD)issuer_bufs[k].size(), issuer_bufs[k].empty() ? nullptr : issuer_bufs[k].data() };
+        }
+    }
+    if (fbi.cbSize >= sizeof(FIND_BY_ISSUER)) {
+        if ((fbi.pdwIssuerChainIndex && !tt_mem_writable(fbi.pdwIssuerChainIndex, sizeof(DWORD))) ||
+            (fbi.pdwIssuerElementIndex && !tt_mem_writable(fbi.pdwIssuerElementIndex, sizeof(DWORD)))) {
+            if (start) cert_free(start);
+            return (const CHAIN *)(intptr_t)fail(E_INVALIDARG_);
+        }
+    }
     if (!store_is(s)) { if (start) cert_free(start); return (const CHAIN *)(intptr_t)fail(E_INVALIDARG_); }
     typedef const CERT_CONTEXT *(WINAPI *enum_t)(void *, const CERT_CONTEXT *);
     enum_t en = api<enum_t>("crypt32", "CertEnumCertificatesInStore");
@@ -1742,7 +1838,7 @@ static WINAPI const CHAIN *tt_CertFindChainInStore(void *s, DWORD enc, DWORD fla
             }
         }
         CHAIN_PARA cp; memset(&cp, 0, sizeof cp); cp.cbSize = offsetof(CHAIN_PARA, RequestedIssuancePolicy);
-        char *usage = (char *)fbi.pszUsageIdentifier;
+        char *usage = fbi.pszUsageIdentifier ? (char *)usage_s.c_str() : nullptr;
         if (usage) { cp.RequestedUsage.Usage.cUsageIdentifier = 1; cp.RequestedUsage.Usage.rgpszUsageIdentifier = &usage; }
         const CHAIN *ch = nullptr;
         DWORD cflags = flags & 0x8 ? 8 : 0;
@@ -1756,7 +1852,7 @@ static WINAPI const CHAIN *tt_CertFindChainInStore(void *s, DWORD enc, DWORD fla
                 for (DWORD j = 0; j < ch->rgpChain[i]->cElement && !ok; j++)
                     for (DWORD k = 0; k < fbi.cIssuer && !ok; k++) {
                         const CERT_CONTEXT *el = ch->rgpChain[i]->rgpElement[j]->pCertContext;
-                        if (name_eq(el->pCertInfo->Issuer, fbi.rgIssuer[k])) { ok = true; ci = i; ei = j; }
+                        if (el && el->pCertInfo && name_eq(el->pCertInfo->Issuer, issuer_blobs[k])) { ok = true; ci = i; ei = j; }
                     }
             if (!ok && (flags & 1 /* COMPARE_KEY_FLAG */)) ok = false;
         }
@@ -1767,8 +1863,8 @@ static WINAPI const CHAIN *tt_CertFindChainInStore(void *s, DWORD enc, DWORD fla
         if (ok && (flags & 0x8000 /* CERT_CHAIN_FIND_BY_ISSUER_CACHE_ONLY_FLAG (bug: was 0x2000) */) == 0 && (ch->TrustStatus.dwErrorStatus & (T_NOT_SIGNATURE_VALID))) ok = false;
         if (ok) {
             if (fbi.cbSize >= sizeof(FIND_BY_ISSUER)) {
-                if (fbi.pdwIssuerChainIndex) memcpy(fbi.pdwIssuerChainIndex, &ci, sizeof ci);
-                if (fbi.pdwIssuerElementIndex) memcpy(fbi.pdwIssuerElementIndex, &ei, sizeof ei);
+                if (fbi.pdwIssuerChainIndex) tt_poke(fbi.pdwIssuerChainIndex, ci);
+                if (fbi.pdwIssuerElementIndex) tt_poke(fbi.pdwIssuerElementIndex, ei);
             }
             ch_undo.end();
             c_undo.end();
@@ -1802,7 +1898,8 @@ static WINAPI BOOL tt_CertVerifyRevocation(DWORD enc, DWORD type, DWORD n, void 
     ctxs.reserve(std::min<DWORD>(n, 64));
     for (DWORD i = 0; i < n; i++) {
         const CERT_CONTEXT *c = (const CERT_CONTEXT *)contexts[i];
-        if (!c || !tt_mem_readable(c, sizeof *c)) return fail(E_INVALIDARG_);
+        if (!c || !tt_mem_readable(c, sizeof *c) || !c->pCertInfo || !tt_mem_readable(c->pCertInfo, sizeof *c->pCertInfo))
+            return fail(E_INVALIDARG_);
         ctxs.push_back(c);
     }
     REV_PARA psnap{};
@@ -1822,7 +1919,9 @@ static WINAPI BOOL tt_CertVerifyRevocation(DWORD enc, DWORD type, DWORD n, void 
     }
     const CERT_CONTEXT *para_issuer = nullptr;
     if (para_cb >= offsetof(REV_PARA, pIssuerCert) + sizeof(void *) && psnap.pIssuerCert) {
-        if (!tt_mem_readable(psnap.pIssuerCert, sizeof(CERT_CONTEXT))) return fail(E_INVALIDARG_);
+        if (!tt_mem_readable(psnap.pIssuerCert, sizeof(CERT_CONTEXT)) ||
+            !psnap.pIssuerCert->pCertInfo || !tt_mem_readable(psnap.pIssuerCert->pCertInfo, sizeof(CERT_INFO)))
+            return fail(E_INVALIDARG_);
         para_issuer = psnap.pIssuerCert;
     }
     std::vector<void *> stores;

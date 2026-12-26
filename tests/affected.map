@@ -14561,3 +14561,17 @@ src/opengl.cpp                       ^test_h14_sibs6g_1440\b
 src/mf_dxva_ifaces.cpp               ^test_h14_sibs6g_1440\b
 src/xinput.cpp                       ^test_h14_sibs6g_1440\b
 tests/test_h14_sibs6g_1440.c         ^test_h14_sibs6g_1440\b
+
+# test_h14_p6b_cry1_1440: Hunt-14 P6B Crypto1 (H14P6B-2/8/20/21/22/25/32/33/34)
+src/cryptnet.cpp                     ^test_h14_p6b_cry1_1440\b
+src/cryptxml.cpp                     ^test_h14_p6b_cry1_1440\b
+src/crypto.cpp                       ^test_h14_p6b_cry1_1440\b
+src/crypt_sip.cpp                    ^test_h14_p6b_cry1_1440\b
+src/crypt_cmsg.cpp                   ^test_h14_p6b_cry1_1440\b
+src/crypt_cmsg_param.cpp             ^test_h14_p6b_cry1_1440\b
+src/crypt_cert.cpp                   ^test_h14_p6b_cry1_1440\b
+src/crypt_keys.cpp                   ^test_h14_p6b_cry1_1440\b
+src/crypt_chain.cpp                  ^test_h14_p6b_cry1_1440\b
+src/crypt_message.cpp                ^test_h14_p6b_cry1_1440\b
+src/cryptdlg.cpp                     ^test_h14_p6b_cry1_1440\b
+tests/test_h14_p6b_cry1_1440.c       ^test_h14_p6b_cry1_1440\b

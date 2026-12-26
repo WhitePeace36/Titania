@@ -13,6 +13,7 @@
 #include "util/guest_copy.h"
 #include "util/reg_list.h"
 #include "util/reg_set.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include <cstring>
 #include <fcntl.h>
@@ -358,12 +359,17 @@ bool try_custom_is_my_file_type(const char *subkey, bool by_name, HANDLE hFile, 
     auto pfree = (freelib_t)tt_builtin_lookup("kernel32", "FreeLibrary");
     HANDLE k = nullptr;
     if (ropen((HANDLE)(ULONG_PTR)0x80000002, path.data(), 0, 0x20019, &k) != 0) return false;
+    tt::UnwindUndo k_undo(k, [](void *h) {
+        if (auto rc = (reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey")) rc((HANDLE)h);
+    });
     bool found = false;
-    std::vector<std::u16string> subs;
-    tt_reg_list_keys(k, subs);
-    for (size_t i = 0; !found && i < subs.size(); i++) {
+    auto *subs = new (std::nothrow) std::vector<std::u16string>();
+    if (!subs) { k_undo.end(); rclose(k); return false; }
+    tt::UnwindUndo subs_undo(subs, [](void *p) { delete (std::vector<std::u16string> *)p; }, true);
+    tt_reg_list_keys(k, *subs);
+    for (size_t i = 0; !found && i < subs->size(); i++) {
         HANDLE sk = nullptr;
-        if (ropen(k, (const WCHAR *)subs[i].c_str(), 0, 0x20019, &sk) != 0) continue;
+        if (ropen(k, (const WCHAR *)(*subs)[i].c_str(), 0, 0x20019, &sk) != 0) continue;
         WCHAR dll[MAX_PATH_] = {}, fn[MAX_PATH_] = {};
         bool ok1 = read_reg_wstr(sk, (const WCHAR *)u"Dll", dll, MAX_PATH_);
         bool ok2 = read_reg_wstr(sk, (const WCHAR *)u"FuncName", fn, MAX_PATH_);
@@ -371,19 +377,27 @@ bool try_custom_is_my_file_type(const char *subkey, bool by_name, HANDLE hFile, 
         if (!ok1 || !ok2) continue;
         HANDLE mod = pload(dll);
         if (!mod) continue;
+        /* FreeLibrary runs guest DllMain(DLL_PROCESS_DETACH), so at_end must stay false. */
+        tt::UnwindUndo mod_undo(mod, [](void *h) {
+            if (auto pf = (freelib_t)tt_builtin_lookup("kernel32", "FreeLibrary")) pf((HANDLE)h);
+        });
         std::string fn8 = w2u(fn);
         void *p = pget(mod, fn8.c_str());
-        if (p) {
+        if (p && tt_code_callable(p)) {
             if (by_name) {
                 typedef BOOL (WINAPI *fn2_t)(WCHAR *, GUID_ *);
-                if (fileName && ((fn2_t)p)((WCHAR *)fileName, pgSubject)) found = true;
+                if (fileName) { tt::AppCall app; if (((fn2_t)p)((WCHAR *)fileName, pgSubject)) found = true; }
             } else {
                 typedef BOOL (WINAPI *fn1_t)(HANDLE, GUID_ *);
-                if (hFile && hFile != (HANDLE)(intptr_t)-1 && ((fn1_t)p)(hFile, pgSubject)) found = true;
+                if (hFile && hFile != (HANDLE)(intptr_t)-1) { tt::AppCall app; if (((fn1_t)p)(hFile, pgSubject)) found = true; }
             }
         }
+        mod_undo.end();
         pfree(mod);
     }
+    subs_undo.end();
+    delete subs;
+    k_undo.end();
     rclose(k);
     return found;
 }
@@ -654,6 +668,7 @@ static WINAPI BOOL tt_CryptSIPGetSignedDataMsg(SIP_SUBJECTINFO_ *pSubjectInfo, D
     }
 
     std::vector<unsigned char> sig;
+    tt::TryBuf blob_sig;
     bool has_sig = false;
     bool is_pe = false;
     uint32_t pe_entry_len = 0;
@@ -668,7 +683,7 @@ static WINAPI BOOL tt_CryptSIPGetSignedDataMsg(SIP_SUBJECTINFO_ *pSubjectInfo, D
         } else if (dwIndex != 0) {
             return fail(E_NO_MATCH);
         } else if (f.size() <= MAX_CAT_FILE_BYTES && is_catalog_bytes(f)) {
-            sig.assign(f.begin(), f.end());
+            if (!blob_sig.append(f.data(), f.size())) return fail(ERROR_NOT_ENOUGH_MEMORY);
             has_sig = true;
         } else {
             has_sig = file_signature(f, &sig);
@@ -683,15 +698,18 @@ static WINAPI BOOL tt_CryptSIPGetSignedDataMsg(SIP_SUBJECTINFO_ *pSubjectInfo, D
             blob.pbMemSignedMsg && blob.cbMemSignedMsg &&
             blob.cbMemSignedMsg <= MAX_SIP_BLOB_BYTES &&
             tt_mem_readable(blob.pbMemSignedMsg, blob.cbMemSignedMsg)) {
-            sig.assign(blob.pbMemSignedMsg, blob.pbMemSignedMsg + blob.cbMemSignedMsg);
+            if (!blob_sig.append(blob.pbMemSignedMsg, blob.cbMemSignedMsg))
+                return fail(ERROR_NOT_ENOUGH_MEMORY);
             has_sig = true;
         }
     }
+    const BYTE *sig_ptr = blob_sig.size() ? (const BYTE *)blob_sig.data() : sig.data();
+    size_t sig_sz = blob_sig.size() ? blob_sig.size() : sig.size();
     if (!has_file && !has_sig) return fail(ERROR_FILE_NOT_FOUND_);
-    if (!has_sig || sig.empty()) return fail(TRUST_E_NOSIGNATURE_);
+    if (!has_sig || !sig_sz) return fail(TRUST_E_NOSIGNATURE_);
 
-    if (sig.size() > UINT32_MAX) return fail(ERROR_INVALID_DATA);
-    DWORD need = (DWORD)sig.size();
+    if (sig_sz > UINT32_MAX) return fail(ERROR_INVALID_DATA);
+    DWORD need = (DWORD)sig_sz;
     if (!pbSignedDataMsg) {
         /* Windows ImageGetCertificateData size query returns the aligned WIN_CERTIFICATE size and leaves *pdwEncodingType untouched. */
         *pcbSignedDataMsg = is_pe ? pe_entry_len : need;
@@ -703,7 +721,7 @@ static WINAPI BOOL tt_CryptSIPGetSignedDataMsg(SIP_SUBJECTINFO_ *pSubjectInfo, D
     }
     if (!tt_mem_writable(pbSignedDataMsg, need)) return fail(ERROR_INVALID_PARAMETER);
     *pdwEncodingType = 0x10001; /* X509_ASN_ENCODING | PKCS_7_ASN_ENCODING */
-    memcpy(pbSignedDataMsg, sig.data(), need);
+    memcpy(pbSignedDataMsg, sig_ptr, need);
     *pcbSignedDataMsg = need;
     return TRUE;
 }
@@ -947,6 +965,7 @@ static WINAPI BOOL tt_CryptSIPCreateIndirectData(SIP_SUBJECTINFO_ *pSubjectInfo,
     memset(pIndirectData, 0, need);
     packer pk{ (BYTE *)pIndirectData, *pcbIndirectData };
     build(pk);
+    *pcbIndirectData = need;
     return TRUE;
 }
 

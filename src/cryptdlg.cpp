@@ -5,6 +5,7 @@
  * and certificate policy extension formatting (FormatVerisignExtension).
  */
 #include "crypt_int.h"
+#include "util/guest_copy.h"
 #include <cstdio>
 #include <cstring>
 
@@ -75,7 +76,10 @@ static_assert(offsetof(CERT_VIEWPROPERTIES_STRUCT_W_, szHelpFileName) == (TT_64 
 static WINAPI DWORD tt_GetFriendlyNameOfCertW(const CERT_CONTEXT *pccert, WCHAR *pchBuffer, DWORD cchBuffer)
 {
     if (!pccert) {
-        if (pchBuffer && cchBuffer) pchBuffer[0] = 0;
+        if (pchBuffer && cchBuffer) {
+            if (!tt_mem_writable(pchBuffer, sizeof(WCHAR))) { tt_set_last_error(E_INVALIDARG_); return 0; }
+            pchBuffer[0] = 0;
+        }
         return 1;
     }
     typedef DWORD (WINAPI *getname_t)(const CERT_CONTEXT *, DWORD, DWORD, void *, WCHAR *, DWORD);
@@ -86,7 +90,10 @@ static WINAPI DWORD tt_GetFriendlyNameOfCertW(const CERT_CONTEXT *pccert, WCHAR 
 static WINAPI DWORD tt_GetFriendlyNameOfCertA(const CERT_CONTEXT *pccert, char *pchBuffer, DWORD cchBuffer)
 {
     if (!pccert) {
-        if (pchBuffer && cchBuffer) pchBuffer[0] = 0;
+        if (pchBuffer && cchBuffer) {
+            if (!tt_mem_writable(pchBuffer, 1)) { tt_set_last_error(E_INVALIDARG_); return 0; }
+            pchBuffer[0] = 0;
+        }
         return 1;
     }
     typedef DWORD (WINAPI *getname_t)(const CERT_CONTEXT *, DWORD, DWORD, void *, char *, DWORD);
@@ -114,25 +121,39 @@ static WINAPI BOOL tt_CertViewPropertiesA(CERT_VIEWPROPERTIES_STRUCT_A_ *pCertVi
 
 static WINAPI LONG tt_CertTrustInit(PROV_DATA *pProvData)
 {
-    if (!pProvData || !tt_mem_readable(pProvData, sizeof *pProvData)) return (LONG)E_INVALIDARG_;
+    PROV_DATA pd{};
+    if (!pProvData || !tt_peek_copy(&pd, pProvData, sizeof pd)) return (LONG)E_INVALIDARG_;
     constexpr DWORD TRUSTERROR_STEP_FINAL_WVTINIT = 30;
-    if (pProvData->padwTrustStepErrors && pProvData->cdwTrustStepErrors > TRUSTERROR_STEP_FINAL_WVTINIT &&
-        pProvData->padwTrustStepErrors[TRUSTERROR_STEP_FINAL_WVTINIT] != 0)
-        return 1; /* S_FALSE */
+    if (pd.padwTrustStepErrors && pd.cdwTrustStepErrors > TRUSTERROR_STEP_FINAL_WVTINIT) {
+        DWORD step_err = 0;
+        if (!tt_peek_copy(&step_err, pd.padwTrustStepErrors + TRUSTERROR_STEP_FINAL_WVTINIT, sizeof step_err))
+            return (LONG)E_INVALIDARG_;
+        if (step_err != 0) return 1; /* S_FALSE */
+    }
     return 0; /* S_OK */
 }
 
 static WINAPI BOOL tt_CertTrustCertPolicy(PROV_DATA *pProvData, DWORD idxSigner, BOOL fCounterSignerChain, DWORD idxCounterSigner)
 {
-    if (!pProvData || !tt_mem_readable(pProvData, sizeof *pProvData) ||
-        idxSigner >= pProvData->csSigners || !pProvData->pasSigners)
+    PROV_DATA pd{};
+    if (!pProvData || !tt_peek_copy(&pd, pProvData, sizeof pd) ||
+        idxSigner >= pd.csSigners || !pd.pasSigners)
+        return fail(ERROR_INVALID_PARAMETER);
+    size_t s_off = 0;
+    PROV_SGNR s{};
+    if (!tt::checked_mul((size_t)idxSigner, sizeof(PROV_SGNR), &s_off) ||
+        !tt_peek_copy(&s, (const BYTE *)pd.pasSigners + s_off, sizeof s))
         return fail(ERROR_INVALID_PARAMETER);
     if (fCounterSignerChain) {
-        const PROV_SGNR &s = pProvData->pasSigners[idxSigner];
         if (idxCounterSigner >= s.csCounterSigners || !s.pasCounterSigners) return fail(ERROR_INVALID_PARAMETER);
-        return s.pasCounterSigners[idxCounterSigner].dwError == 0;
+        size_t cs_off = 0;
+        PROV_SGNR cs{};
+        if (!tt::checked_mul((size_t)idxCounterSigner, sizeof(PROV_SGNR), &cs_off) ||
+            !tt_peek_copy(&cs, (const BYTE *)s.pasCounterSigners + cs_off, sizeof cs))
+            return fail(ERROR_INVALID_PARAMETER);
+        return cs.dwError == 0;
     }
-    return pProvData->pasSigners[idxSigner].dwError == 0;
+    return s.dwError == 0;
 }
 
 static WINAPI LONG tt_CertTrustFinalPolicy(PROV_DATA *pProvData)

@@ -456,7 +456,12 @@ static WINAPI BOOL tt_CryptDecryptMessage(DECRYPT_MESSAGE_PARA_ *para, const BYT
     if (!len) { OPENSSL_cleanse(c.data(), c.size()); return TRUE; }
     BOOL ok = put_bytes(c.data(), c.size(), out, len);
     OPENSSL_cleanse(c.data(), c.size());
-    if (!ok && xchg && *xchg) { cert_free(*xchg); *xchg = nullptr; tt_set_last_error(ERROR_MORE_DATA); }
+    if (!ok && xchg && *xchg) {
+        DWORD err = tt_get_last_error();
+        cert_free(*xchg);
+        *xchg = nullptr;
+        tt_set_last_error(err);
+    }
     return ok;
 }
 /* CryptSignAndEncryptMessage: a signed message enveloped for the recipients */
@@ -468,11 +473,20 @@ static WINAPI BOOL tt_CryptSignAndEncryptMessage(SIGN_MESSAGE_PARA_ *sp, ENCRYPT
     const BYTE *items[1] = { data }; DWORD sizes[1] = { dl };
     DWORD sl = 0;
     if (!tt_CryptSignMessage(sp, FALSE, 1, items, sizes, nullptr, &sl)) { *len = 0; return FALSE; }   /* an upper bound */
-    std::vector<BYTE> sig(sl);
+    BYTE *sig = (BYTE *)calloc(1, sl ? sl : 1);
+    if (!sig) { *len = 0; return fail(0x8007000Eu /* E_OUTOFMEMORY */); }
     /* the size query: an envelope of the longest signed message; otherwise signed once, then enveloped */
-    if (out && !tt_CryptSignMessage(sp, FALSE, 1, items, sizes, sig.data(), &sl)) { *len = 0; return FALSE; }
-    sig.resize(sl);
-    return encrypt_message(ep, n, certs, sig.data(), sl, out, len, "1.2.840.113549.1.7.2");
+    if (out && !tt_CryptSignMessage(sp, FALSE, 1, items, sizes, sig, &sl)) {
+        DWORD err = tt_get_last_error();
+        free(sig);
+        *len = 0;
+        return fail(err);
+    }
+    BOOL ok = encrypt_message(ep, n, certs, sig, sl, out, len, "1.2.840.113549.1.7.2");
+    DWORD err = ok ? 0 : tt_get_last_error();
+    free(sig);
+    if (!ok) tt_set_last_error(err);
+    return ok;
 }
 static WINAPI BOOL tt_CryptDecryptAndVerifyMessageSignature(DECRYPT_MESSAGE_PARA_ *dp, VERIFY_MESSAGE_PARA_ *vp, DWORD index, const BYTE *blob, DWORD n,
                                                             BYTE *out, DWORD *len, const CERT_CONTEXT **xchg, const CERT_CONTEXT **signer)
