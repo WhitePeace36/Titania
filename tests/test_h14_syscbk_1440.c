@@ -124,6 +124,8 @@ static void test_dpa(void *rw_page, void *gd_page)
     CHECK(hr == E_INVALIDARG, "DPA_SaveStream rejects GUARD pfn (hr=0x%08lx)", (unsigned long)hr);
     RUN_SAFE(hr = fnSave(d, (void *)fake_dpa_cb, &bad_stm, NULL), "DPA_SaveStream bad vtbl");
     CHECK(hr == E_INVALIDARG, "DPA_SaveStream rejects NX IStream vtbl (hr=0x%08lx)", (unsigned long)hr);
+    RUN_SAFE(hr = fnSave(d, (void *)fake_dpa_cb, &good_stm, NULL), "DPA_SaveStream valid");
+    CHECK(hr == S_OK, "DPA_SaveStream accepts valid cb + vtbl (hr=0x%08lx)", (unsigned long)hr);
 
     fnDestroy(d);
 }
@@ -230,6 +232,8 @@ static void test_setupapi(void *rw_page, void *gd_page)
         CHECK(!ok && GetLastError() == ERROR_INVALID_PARAMETER, "SetupCommitFileQueueA rejects GUARD");
         RUN_SAFE(ok = fnCommitW(NULL, q, (void *)dummy_file_cb, NULL), "SetupCommitFileQueueW valid");
         CHECK(ok, "SetupCommitFileQueueW accepts valid cb");
+        RUN_SAFE(ok = fnCommitA(NULL, q, (void *)dummy_file_cb, NULL), "SetupCommitFileQueueA valid");
+        CHECK(ok, "SetupCommitFileQueueA accepts valid cb");
         fnCloseQ(q);
     }
 
@@ -399,7 +403,11 @@ static void test_winbio(void *rw_page, void *gd_page)
         if (hr == S_OK && fh) {
             DWORD oldp = 0;
             CHECK(VirtualProtect(dyn_cb, 4096, PAGE_READWRITE, &oldp), "VirtualProtect dyn_cb -> RW");
-            RUN_SAFE(hr = fnEnumBsp(fh, 8), "WinBioAsyncEnumServiceProviders after RW flip");
+            for (int iter = 0; iter < 64; iter++) {
+                hr = E_FAIL;
+                RUN_SAFE(hr = fnEnumBsp(fh, 8), "WinBioAsyncEnumServiceProviders after RW flip");
+                CHECK(hr == S_OK, "WinBioAsyncEnumServiceProviders returns S_OK on RW-flipped cb (hr=0x%08lx)", (unsigned long)hr);
+            }
             fnCloseFw(fh);
         }
         VirtualFree(dyn_cb, 0, MEM_RELEASE);

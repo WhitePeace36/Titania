@@ -310,7 +310,11 @@ static WB_BSP_SCHEMA_ *alloc_default_bsp(ULONG factor, SIZE_T *cnt_out)
 static void invoke_async_cb(PFN_WB_ASYNC_COMPLETION cb, WB_ASYNC_RESULT_ *res)
 {
     if (!res || !tt_code_callable((const void *)cb)) {
-        if (res) wb_free(res);
+        if (res) {
+            if (res->Operation == WB_OP_ENUM_SERVICE_PROVIDERS && res->Parameters.EnumServiceProviders.BspSchemaArray)
+                wb_free(res->Parameters.EnumServiceProviders.BspSchemaArray);
+            wb_free(res);
+        }
         return;
     }
     tt::AppCall app;
