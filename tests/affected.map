@@ -16193,3 +16193,11 @@ src/kernelbase_appmodel_ext.cpp      ^test_p131_k32m_1440\b
 src/kernelbase_internal_ext.cpp      ^test_p131_k32m_1440\b
 src/kernelbase_nls_ext.cpp           ^test_p131_k32m_1440\b
 tests/test_p131_k32m_1440.c          ^test_p131_k32m_1440\b
+# Push-133 UIA / urlmon / msctf / mshtml_activex / services (w1440-p133-uia-web)
+src/urlmon.cpp              ^test_p133_uiaweb_1440\b
+src/msctf.cpp               ^test_p133_uiaweb_1440\b
+src/mshtml_activex.cpp      ^test_p133_uiaweb_1440\b
+src/uiautomation.cpp        ^test_p133_uiaweb_1440\b
+src/uia_patterns.inc        ^test_p133_uiaweb_1440\b
+src/services.cpp            ^services\b
+tests/test_p133_uiaweb_1440.c ^test_p133_uiaweb_1440\b

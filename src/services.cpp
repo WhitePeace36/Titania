@@ -2069,13 +2069,19 @@ static int spawn_host_exec(const char *host_cmd, const std::vector<std::string> 
     bool use_64 = TT_64;
     if (!TT_64) {
         extern bool tt_other_runtime_candidates(char cand[4][PATH_MAX]);
-        struct stat me;
+        extern std::string tt_runtime_dir();
+        struct stat me, own_rt;
         bool have_me = !stat("/proc/self/exe", &me);
+        std::string rt_dir = tt_runtime_dir();
+        bool have_own = !rt_dir.empty() && !stat((rt_dir + "/titania").c_str(), &own_rt);
         if (tt_other_runtime_candidates(paths->cand)) {
             for (const auto &c : paths->cand) {
                 if (!c[0] || access(c, X_OK)) continue;
                 struct stat st;
-                if (have_me && !stat(c, &st) && st.st_dev == me.st_dev && st.st_ino == me.st_ino) continue;
+                if (!stat(c, &st) &&
+                    ((have_me && st.st_dev == me.st_dev && st.st_ino == me.st_ino) ||
+                     (have_own && st.st_dev == own_rt.st_dev && st.st_ino == own_rt.st_ino)))
+                    continue;
                 snprintf(paths->runtime, sizeof paths->runtime, "%s", c);
                 use_64 = true;
                 break;
@@ -2096,7 +2102,17 @@ static int spawn_host_exec(const char *host_cmd, const std::vector<std::string> 
     std::vector<std::string> ev;
     bool has_tt32 = false;
     for (char **e = environ; *e; e++) if (keep_env(*e)) { if (!strncmp(*e, "TITANIA32=", 10)) has_tt32 = true; ev.push_back(*e); }
-    if (!TT_64 && use_64 && !has_tt32 && !strstr(paths->self_exe, "-preloader")) ev.push_back(std::string("TITANIA32=") + paths->self_exe);
+    if (!TT_64 && use_64 && !has_tt32) {
+        if (!strstr(paths->self_exe, "-preloader")) {
+            ev.push_back(std::string("TITANIA32=") + paths->self_exe);
+        } else {
+            extern std::string tt_runtime_dir();
+            std::string own = tt_runtime_dir() + "/titania";
+            char rp[PATH_MAX];
+            if (own.size() > 8 && !access(own.c_str(), X_OK) && realpath(own.c_str(), rp))
+                ev.push_back(std::string("TITANIA32=") + rp);
+        }
+    }
     ev.push_back(std::string("TITANIA_PREFIX=") + tt_prefix);
     ev.push_back("TITANIA_SERVICES_ENV=1");   /* its children's, too (proton.cpp) */
     ev.insert(ev.end(), extra_env.begin(), extra_env.end());

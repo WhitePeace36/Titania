@@ -31,6 +31,7 @@
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/peek_len.h"
 #include "util/sent_text.h"
 #include "util/unwind_undo.h"
 #include "util/win_id.h"
@@ -1958,13 +1959,30 @@ public:
         if (!pRetVal || !tt_mem_writable(pRetVal, sizeof *pRetVal)) return E_POINTER;
         *pRetVal = nullptr;
         if (!acc_ || child_id_ != 0 || !tt_probe_com_slots(acc_, {0})) return S_OK;
-        IOleWindow_uia_ *ow = nullptr;
+        struct HostStage { GUID iid; void *ow; };
+        auto *st = static_cast<HostStage *>(tt_heap_alloc(sizeof(HostStage), true));
+        if (!st) return E_OUTOFMEMORY;
+        tt::UnwindUndo st_u(st, tt_heap_free);
+        st->iid = IID_IOleWindow_;
         HRESULT qhr = E_NOINTERFACE;
-        { tt::AppCall app; qhr = acc_->QueryInterface(IID_IOleWindow_, (void **)&ow); }
+        { tt::AppCall app; qhr = acc_->QueryInterface(st->iid, &st->ow); }
+        auto *ow = static_cast<IOleWindow_uia_ *>(st->ow);
+        st_u.end();
+        tt_heap_free(st);
         if (qhr == S_OK && ow) {
+            tt::UnwindUndo ow_u(ow, [](void *p) { tt::com_release_safe(static_cast<IOleWindow_uia_ *>(p)); });
             HWND h = nullptr;
             HRESULT hr = E_FAIL;
-            if (tt_probe_com_slots(ow, {3})) { tt::AppCall app; hr = ow->GetWindow(&h); }
+            if (tt_probe_com_slots(ow, {3})) {
+                auto *gh = static_cast<HWND *>(tt_heap_alloc(sizeof(HWND), true));
+                if (!gh) { ow_u.end(); tt::com_release_safe(ow); return E_OUTOFMEMORY; }
+                tt::UnwindUndo gh_u(gh, tt_heap_free);
+                { tt::AppCall app; hr = ow->GetWindow(gh); }
+                h = *gh;
+                gh_u.end();
+                tt_heap_free(gh);
+            }
+            ow_u.end();
             tt::com_release_safe(ow);
             if (hr == S_OK && h && is_valid_hwnd(h))
                 return tt_UiaHostProviderFromHwnd(h, pRetVal);
@@ -1999,13 +2017,15 @@ HRESULT WINAPI LegacyAccTearOff::SetValue(const WCHAR *szValue)
     BSTR b = nullptr;
     if (szValue) {
         size_t len = 0;
-        if (!tt_safe_cwcsnlen(szValue, 1u << 20, &len)) return E_INVALIDARG;
+        if (!tt_peek_len(szValue, &len) || len > (size_t)UINT_MAX) return E_INVALIDARG;
         b = tt_SysAllocStringLen(szValue, (UINT)len);
         if (!b) return E_OUTOFMEMORY;
     }
+    tt::UnwindUndo b_undo(b, [](void *p) { if (p) tt_SysFreeString(static_cast<BSTR>(p)); });
     VARIANT cid = {}; cid.vt = VT_I4; cid.lVal = owner_->child_id_;
     HRESULT hr;
     { tt::AppCall app; hr = owner_->acc_->put_accValue(cid, b); }
+    b_undo.end();
     if (b) tt_SysFreeString(b);
     return hr;
 }

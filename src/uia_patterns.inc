@@ -32,13 +32,16 @@ static HRESULT uia_qi_safe(IUnknown *unk, const GUID &iid, void **out)
 {
     *out = nullptr;
     if (!tt_probe_com_slots(unk, { 0 })) return E_NOINTERFACE;
-    tt::GuestScratch<GUID> giid;
-    if (!giid) return E_OUTOFMEMORY;
-    tt::UnwindUndo giid_u(giid.heap ? (void *)giid.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
-    *giid.get() = iid;
+    struct QiStage { GUID iid; void *out; };
+    auto *st = static_cast<QiStage *>(tt_heap_alloc(sizeof(QiStage), true));
+    if (!st) return E_OUTOFMEMORY;
+    tt::UnwindUndo st_u(st, tt_heap_free);
+    st->iid = iid;
     HRESULT hr;
-    { tt::AppCall app; hr = unk->QueryInterface(*giid.get(), out); }
-    giid_u.end();
+    { tt::AppCall app; hr = unk->QueryInterface(st->iid, &st->out); }
+    *out = st->out;
+    st_u.end();
+    tt_heap_free(st);
     return hr;
 }
 

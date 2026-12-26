@@ -4674,6 +4674,9 @@ public:
     }
     HRESULT WINAPI SetSecuritySite(tt::IUnknown *pSite) override
     {
+        tt::CallRefs self_ref;
+        AddRef();
+        self_ref.hold(this);
         ComPin<tt::IUnknown> next;
         if (pSite && tt::com_addref_safe(pSite)) {
             next.hold(tt::ComBoxNode<tt::IUnknown>::adopt(pSite));
@@ -5243,11 +5246,6 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
     static constexpr DWORD BINDINFO_OPTIONS_DISABLEAUTOREDIRECTS_ = 0x40000000u;
     static constexpr int MAX_REDIRECTS_ = 10;
 
-    struct SwitchCopy {
-        PROTOCOLDATA_um pd{};
-        std::vector<uint8_t> data;
-    };
-
     /* Separate COM object handed to a MIME filter as both pfd.pProtocol and pOIProtSink.
      * Does NOT hold a permanent ref on BindProtocolObj (avoiding cycles); detached under mu_
      * on Terminate/redirect/destructor and pins owner briefly per call. */
@@ -5442,7 +5440,7 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
     ComSlot<IInternetProtocolSink_um> outer_sink_;
     ComSlot<IInternetBindInfo_um> outer_bi_;
     ComSlot<IBindCallbackRedirect_um> redirect_cb_;
-    std::vector<SwitchCopy *> switch_copies_;
+    std::vector<PROTOCOLDATA_um *> switch_copies_;
 
     bool reported_result_ = false;
     bool terminated_ = false;
@@ -5717,17 +5715,17 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
     void free_switch_copy(PROTOCOLDATA_um *pd)
     {
         if (!pd) return;
-        SwitchCopy *drop = nullptr;
+        PROTOCOLDATA_um *drop = nullptr;
         pthread_mutex_lock(&mu_);
         for (size_t i = 0; i < switch_copies_.size(); i++) {
-            if (&switch_copies_[i]->pd == pd) {
+            if (switch_copies_[i] == pd) {
                 drop = switch_copies_[i];
                 switch_copies_.erase(switch_copies_.begin() + (ptrdiff_t)i);
                 break;
             }
         }
         pthread_mutex_unlock(&mu_);
-        delete drop;
+        if (drop) tt_heap_free(drop);
     }
 
     static void unwind_continue(void *p)
@@ -5931,20 +5929,29 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
         if (!pd || !tt_mem_readable(pd, sizeof(PROTOCOLDATA_um))) {
             HRESULT hr; { tt::AppCall app; hr = s->Switch(pd); } return hr;
         }
-        auto *sc = new (std::nothrow) SwitchCopy();
-        if (!sc) return E_OUTOFMEMORY_;
-        memcpy(&sc->pd, pd, sizeof(PROTOCOLDATA_um));
-        if (sc->pd.pData && sc->pd.cbData > 0 && sc->pd.cbData <= 64u * 1024u * 1024u &&
-            tt_mem_readable(sc->pd.pData, sc->pd.cbData)) {
-            sc->data.resize(sc->pd.cbData);
-            memcpy(sc->data.data(), sc->pd.pData, sc->pd.cbData);
-            sc->pd.pData = sc->data.data();
+        PROTOCOLDATA_um snap{};
+        if (!tt_peek_copy(&snap, pd, sizeof(snap))) {
+            HRESULT hr; { tt::AppCall app; hr = s->Switch(pd); } return hr;
+        }
+        size_t payload_sz = 0;
+        if (snap.pData && snap.cbData > 0 && tt_mem_readable(snap.pData, snap.cbData))
+            payload_sz = snap.cbData;
+        size_t total_sz = 0;
+        if (!tt::checked_add(sizeof(PROTOCOLDATA_um), payload_sz, &total_sz))
+            return E_OUTOFMEMORY_;
+        auto *gpd = static_cast<PROTOCOLDATA_um *>(tt_heap_alloc(total_sz, true));
+        if (!gpd) return E_OUTOFMEMORY_;
+        *gpd = snap;
+        if (payload_sz > 0) {
+            BYTE *dst = reinterpret_cast<BYTE *>(gpd + 1);
+            if (tt_peek_copy(dst, snap.pData, payload_sz))
+                gpd->pData = dst;
         }
         pthread_mutex_lock(&mu_);
-        switch_copies_.push_back(sc);
+        switch_copies_.push_back(gpd);
         pthread_mutex_unlock(&mu_);
         HRESULT hr = E_FAIL_;
-        { tt::AppCall app; hr = s->Switch(&sc->pd); }
+        { tt::AppCall app; hr = s->Switch(gpd); }
         return hr;
     }
 
@@ -6281,7 +6288,7 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
             ComPin<IInternetProtocolSink_um> o_fs;
             ComPin<tt::IUnknown> o_unk;
             FilterProtocolShim *o_shim = nullptr;
-            std::vector<SwitchCopy *> o_copies;
+            std::vector<PROTOCOLDATA_um *> o_copies;
             pthread_mutex_lock(&mu_);
             while (has_other_cont_locked() && !tt_process_only_exiter()) {
                 drop_ended_cont_locked();
@@ -6302,8 +6309,8 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
             sniff_pos_ = 0;
             proposed_mime_.clear();
             pthread_mutex_unlock(&mu_);
-            for (SwitchCopy *sc : o_copies) delete sc;
-            std::vector<SwitchCopy *>().swap(o_copies);
+            for (PROTOCOLDATA_um *sc : o_copies) tt_heap_free(sc);
+            std::vector<PROTOCOLDATA_um *>().swap(o_copies);
             o_fp.reset(); o_fs.reset();
             if (o_shim) { o_shim->detach(); o_shim->Release(); }
             o_in.reset(); o_unk.reset();
@@ -6553,7 +6560,7 @@ public:
         outer_sink_.reset();
         outer_bi_.reset();
         redirect_cb_.reset();
-        for (SwitchCopy *c : switch_copies_) delete c;
+        for (PROTOCOLDATA_um *c : switch_copies_) tt_heap_free(c);
         switch_copies_.clear();
         pthread_cond_destroy(&cont_cv_);
         pthread_mutex_destroy(&mu_);
@@ -6637,7 +6644,7 @@ public:
         ComPin<IInternetBindInfo_um> old_bi;
         ComPin<IBindCallbackRedirect_um> old_rcb;
         FilterProtocolShim *old_shim = nullptr;
-        std::vector<SwitchCopy *> old_copies;
+        std::vector<PROTOCOLDATA_um *> old_copies;
         pthread_mutex_lock(&mu_);
         while (has_other_cont_locked() && !tt_process_only_exiter()) {
             drop_ended_cont_locked();
@@ -6655,7 +6662,7 @@ public:
         old_rcb.hold(redirect_cb_.take_node());
         old_copies.swap(switch_copies_);
         pthread_mutex_unlock(&mu_);
-        for (SwitchCopy *sc : old_copies) delete sc;
+        for (PROTOCOLDATA_um *sc : old_copies) tt_heap_free(sc);
         old_fp.reset(); old_fs.reset();
         if (old_shim) { old_shim->detach(); old_shim->Release(); }
         old_in.reset(); old_s.reset(); old_bi.reset(); old_rcb.reset();
@@ -9930,17 +9937,24 @@ public:
         if (!tt_mem_writable(ppmkComposite, sizeof(ttcom::IMoniker *))) return E_POINTER;
         *ppmkComposite = nullptr;
         if (!pmkRight || !tt_probe_com_iface(pmkRight, 23, true)) return E_INVALIDARG_;
-        DWORD sys = 0;
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
+        struct ComposeStage { DWORD sys; WCHAR *right_url; };
+        GuestBuf gbuf;
+        auto *st = static_cast<ComposeStage *>(gbuf.alloc(sizeof(ComposeStage)));
+        if (!st) return E_OUTOFMEMORY_;
+        st->sys = 0;
+        st->right_url = nullptr;
         HRESULT shr = E_FAIL;
-        { tt::AppCall app; shr = pmkRight->IsSystemMoniker(&sys); }
-        if (SUCCEEDED(shr) && sys == MKSYS_URLMONIKER_) {
-            WCHAR *right_url = nullptr;
+        { tt::AppCall app; shr = pmkRight->IsSystemMoniker(&st->sys); }
+        if (SUCCEEDED(shr) && st->sys == MKSYS_URLMONIKER_) {
             HRESULT dhr = E_FAIL;
-            { tt::AppCall app; dhr = pmkRight->GetDisplayName(nullptr, nullptr, &right_url); }
-            if (SUCCEEDED(dhr) && right_url) {
-                HRESULT hr = tt_CreateURLMonikerEx(this, right_url, ppmkComposite, URL_MK_UNIFORM_);
-                tt_CoTaskMemFree(right_url);
-                return hr;
+            { tt::AppCall app; dhr = pmkRight->GetDisplayName(nullptr, nullptr, &st->right_url); }
+            if (SUCCEEDED(dhr) && st->right_url) {
+                WCHAR *right_url = st->right_url;
+                refs.hold(right_url, [](void *p) { tt_CoTaskMemFree(p); });
+                return tt_CreateURLMonikerEx(this, right_url, ppmkComposite, URL_MK_UNIFORM_);
             }
         }
         if (fOnlyIfNotGeneric) return MK_E_NEEDGENERIC_;
@@ -9967,39 +9981,51 @@ static HRESULT enum_atomic_url_moniker(ttcom::IEnumMoniker **ppenumMoniker)
     {
         if (!pmkOther || !tt_probe_com_iface(pmkOther, 23, true)) return E_INVALIDARG_;
         if (pmkOther == static_cast<ttcom::IMoniker *>(this)) return S_OK;
-        DWORD sys = 0;
+        auto rel_unk = [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); };
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
+        struct IsEqStage { DWORD sys; GUID iid; void *uc; IUri_ *other_uri; BOOL eq; WCHAR *other_name; };
+        GuestBuf gbuf;
+        auto *st = static_cast<IsEqStage *>(gbuf.alloc(sizeof(IsEqStage)));
+        if (!st) return E_OUTOFMEMORY_;
+        memset(st, 0, sizeof(*st));
+        st->iid = IID_IUriContainer_;
         HRESULT shr = E_FAIL;
-        { tt::AppCall app; shr = pmkOther->IsSystemMoniker(&sys); }
-        if (FAILED(shr) || sys != MKSYS_URLMONIKER_) return S_FALSE;
-        IUriContainer_ *uc = nullptr;
+        { tt::AppCall app; shr = pmkOther->IsSystemMoniker(&st->sys); }
+        if (FAILED(shr) || st->sys != MKSYS_URLMONIKER_) return S_FALSE;
         HRESULT qhr = E_NOINTERFACE;
-        { tt::AppCall app; qhr = pmkOther->QueryInterface(IID_IUriContainer_, (void **)&uc); }
-        if (SUCCEEDED(qhr) && uc) {
-            if (!tt_probe_com_iface(uc, 4, true)) {
-                if (tt_probe_com_iface(uc, 3, true)) { tt::AppCall app; uc->Release(); }
-                return E_INVALIDARG_;
-            }
-            IUri_ *other_uri = nullptr;
+        { tt::AppCall app; qhr = pmkOther->QueryInterface(st->iid, &st->uc); }
+        if (SUCCEEDED(qhr) && st->uc) {
+            auto *uc = static_cast<IUriContainer_ *>(st->uc);
+            refs.hold(uc, rel_unk);
+            if (!tt_probe_com_iface(uc, 4, true)) return E_INVALIDARG_;
             HRESULT hr = E_FAIL;
-            { tt::AppCall app; hr = uc->GetIUri(&other_uri); uc->Release(); }
-            if (SUCCEEDED(hr) && other_uri) {
+            { tt::AppCall app; hr = uc->GetIUri(&st->other_uri); }
+            refs.undo(uc);
+            if (SUCCEEDED(hr) && st->other_uri) {
+                IUri_ *other_uri = st->other_uri;
                 if (!tt_probe_com_iface(other_uri, 3, true)) return E_INVALIDARG_;
+                refs.hold(other_uri, rel_unk);
                 IUri_ *my_uri = get_uri_ref();
-                BOOL eq = FALSE;
-                if (my_uri) { my_uri->IsEqual(other_uri, &eq); my_uri->Release(); }
-                { tt::AppCall app; other_uri->Release(); }
-                return eq ? S_OK : S_FALSE;
+                if (my_uri) {
+                    refs.hold(my_uri, rel_unk);
+                    if (tt_probe_com_slots(my_uri, { 27 }, false)) {
+                        tt::AppCall app;
+                        my_uri->IsEqual(other_uri, &st->eq);
+                    }
+                }
+                return st->eq ? S_OK : S_FALSE;
             }
         }
-        WCHAR *other_name = nullptr;
         HRESULT dhr = E_FAIL;
-        { tt::AppCall app; dhr = pmkOther->GetDisplayName(nullptr, nullptr, &other_name); }
-        if (SUCCEEDED(dhr) && other_name) {
+        { tt::AppCall app; dhr = pmkOther->GetDisplayName(nullptr, nullptr, &st->other_name); }
+        if (SUCCEEDED(dhr) && st->other_name) {
+            WCHAR *other_name = st->other_name;
+            refs.hold(other_name, [](void *p) { tt_CoTaskMemFree(p); });
             std::u16string mine = get_url_string();
             std::u16string other_s;
-            bool eq = read_guest_wstr(other_name, other_s) && mine == other_s;
-            tt_CoTaskMemFree(other_name);
-            return eq ? S_OK : S_FALSE;
+            return (read_guest_wstr(other_name, other_s) && mine == other_s) ? S_OK : S_FALSE;
         }
         return S_FALSE;
     }
@@ -10041,7 +10067,15 @@ static HRESULT enum_atomic_url_moniker(ttcom::IEnumMoniker **ppenumMoniker)
         if (!tt_mem_writable(ppmkPrefix, sizeof(ttcom::IMoniker *))) return E_POINTER;
         *ppmkPrefix = nullptr;
         if (!pmkOther) return E_INVALIDARG_;
-        if (IsEqual(pmkOther) == S_OK) { AddRef(); *ppmkPrefix = this; return MK_S_US_; }
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
+        if (IsEqual(pmkOther) == S_OK) {
+            AddRef();
+            ttcom::IMoniker *out = this;
+            if (!tt_poke(ppmkPrefix, out)) { Release(); return E_POINTER; }
+            return MK_S_US_;
+        }
         return MK_E_NOPREFIX_;
     }
 
@@ -10133,14 +10167,20 @@ HRESULT uri_from_moniker(ttcom::IMoniker *mk, IUri_ **out)
     if (!tt_probe_com_slots(mk, { 0, 20 }, false)) return E_INVALIDARG_;
     auto rel_unk = [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); };
     tt::CallRefs refs;
-    IUriContainer_ *uc = nullptr;
+    struct UfmStage { GUID iid; void *uc; IUri_ *u; WCHAR *disp; };
+    GuestBuf gbuf;
+    auto *st = static_cast<UfmStage *>(gbuf.alloc(sizeof(UfmStage)));
+    if (!st) return E_OUTOFMEMORY_;
+    memset(st, 0, sizeof(*st));
+    st->iid = IID_IUriContainer_;
     HRESULT qhr = E_NOINTERFACE;
-    { tt::AppCall app; qhr = mk->QueryInterface(IID_IUriContainer_, (void **)&uc); }
-    if (SUCCEEDED(qhr) && uc) {
+    { tt::AppCall app; qhr = mk->QueryInterface(st->iid, &st->uc); }
+    if (SUCCEEDED(qhr) && st->uc) {
+        auto *uc = static_cast<IUriContainer_ *>(st->uc);
         refs.hold(uc, rel_unk);
-        IUri_ *u = nullptr;
         HRESULT hr = E_FAIL_;
-        if (tt_probe_com_slots(uc, { 3 }, false)) { tt::AppCall app; hr = uc->GetIUri(&u); }
+        if (tt_probe_com_slots(uc, { 3 }, false)) { tt::AppCall app; hr = uc->GetIUri(&st->u); }
+        IUri_ *u = st->u;
         if (SUCCEEDED(hr) && u) refs.hold(u, rel_unk);
         refs.undo(uc);
         if (SUCCEEDED(hr) && u) {
@@ -10149,9 +10189,9 @@ HRESULT uri_from_moniker(ttcom::IMoniker *mk, IUri_ **out)
             return S_OK;
         }
     }
-    WCHAR *disp = nullptr;
     HRESULT hr = E_FAIL_;
-    { tt::AppCall app; hr = mk->GetDisplayName(nullptr, nullptr, &disp); }
+    { tt::AppCall app; hr = mk->GetDisplayName(nullptr, nullptr, &st->disp); }
+    WCHAR *disp = st->disp;
     if (FAILED(hr) || !disp) return FAILED(hr) ? hr : E_FAIL_;
     refs.hold(disp, [](void *p) { tt_CoTaskMemFree(p); });
     return tt_CreateUri(disp, Uri_CREATE_CANONICALIZE_ | Uri_CREATE_ALLOW_RELATIVE_ | Uri_CREATE_ALLOW_IMPLICIT_FILE_SCHEME_, 0, out);
@@ -12322,10 +12362,23 @@ static WINAPI HRESULT tt_CreateURLMonikerEx(ttcom::IMoniker *pMkCtx, const WCHAR
 
     std::u16string url_s;
     if (szURL && !read_guest_wstr(szURL, url_s)) return E_INVALIDARG_;
+    GuestBuf gurl;
+    WCHAR *url_w = nullptr;
+    bool has_url = szURL && !url_s.empty();
+    if (has_url) {
+        url_w = gurl.set_w(url_s);
+        if (!url_w) return E_OUTOFMEMORY_;
+    } else if (!pMkCtx) {
+        url_w = gurl.set_w_lit(u"");
+        if (!url_w) return E_OUTOFMEMORY_;
+    }
+    std::u16string().swap(url_s);
 
     DWORD uri_flags = (dwFlags == URL_MK_NO_CANONICALIZE_) ? Uri_CREATE_NO_CANONICALIZE_
                       : (dwFlags == URL_MK_LEGACY_ ? (Uri_CREATE_CANONICALIZE_ | Uri_CREATE_FILE_USE_DOS_PATH_)
                                                    : Uri_CREATE_CANONICALIZE_);
+    auto rel_unk = [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); };
+    tt::CallRefs refs;
     IUri_ *final_uri = nullptr;
     HRESULT hr = S_OK;
 
@@ -12333,20 +12386,24 @@ static WINAPI HRESULT tt_CreateURLMonikerEx(ttcom::IMoniker *pMkCtx, const WCHAR
         IUri_ *base = nullptr;
         hr = uri_from_moniker(pMkCtx, &base);
         if (FAILED(hr) || !base) return FAILED(hr) ? hr : MK_E_SYNTAX_;
-        if (!szURL || url_s.empty()) {
+        refs.hold(base, rel_unk);
+        if (!has_url) {
             final_uri = base;
         } else {
             DWORD combine_flags = (dwFlags == URL_MK_NO_CANONICALIZE_) ? URL_DONT_SIMPLIFY_
                                   : (dwFlags == URL_MK_LEGACY_ ? URL_FILE_USE_PATHURL_ : 0u);
-            hr = tt_CoInternetCombineUrlEx(base, (const WCHAR *)url_s.c_str(), combine_flags, &final_uri, 0);
-            base->Release();
+            hr = tt_CoInternetCombineUrlEx(base, url_w, combine_flags, &final_uri, 0);
+            if (SUCCEEDED(hr) && final_uri) refs.hold(final_uri, rel_unk);
+            refs.undo(base);
             if (FAILED(hr) || !final_uri) return FAILED(hr) ? hr : MK_E_SYNTAX_;
         }
     } else {
-        hr = tt_CreateUri((const WCHAR *)url_s.c_str(), uri_flags | Uri_CREATE_ALLOW_RELATIVE_ | Uri_CREATE_ALLOW_IMPLICIT_FILE_SCHEME_, 0, &final_uri);
+        hr = tt_CreateUri(url_w, uri_flags | Uri_CREATE_ALLOW_RELATIVE_ | Uri_CREATE_ALLOW_IMPLICIT_FILE_SCHEME_, 0, &final_uri);
         if (FAILED(hr) || !final_uri) return FAILED(hr) ? hr : MK_E_SYNTAX_;
+        refs.hold(final_uri, rel_unk);
     }
 
+    refs.give(final_uri);
     ComPin<IUri_> u_pin(tt::ComBoxNode<IUri_>::adopt(final_uri));
     if (!u_pin) return E_OUTOFMEMORY;
     UrlMoniker *mk = new (std::nothrow) UrlMoniker(ComSlot<IUri_>(u_pin.take()));
@@ -12778,17 +12835,22 @@ static WINAPI HRESULT tt_RegisterMediaTypeClass(ttcom::IBindCtx *pBC, UINT ctype
         auto *hitems = new (std::nothrow) std::vector<std::pair<std::string, GUID>>(std::move(items));
         if (!hitems) return E_OUTOFMEMORY_;
         tt::UnwindUndo items_undo(hitems, [](void *p) { delete static_cast<std::vector<std::pair<std::string, GUID>> *>(p); });
-        GuestBuf gkey, gtype;
+        GuestBuf gkey, gtype, gstage;
         WCHAR *key_w = gkey.set_w_lit(u"_TT_MEDIA_TYPE_CLASSES_");
-        if (!key_w) { items_undo.end(); delete hitems; return E_OUTOFMEMORY_; }
+        struct RegStage { GUID iid; tt::IUnknown *unk; void *bag; GUID g; };
+        auto *st = static_cast<RegStage *>(gstage.alloc(sizeof(RegStage)));
+        if (!key_w || !st) { items_undo.end(); delete hitems; return E_OUTOFMEMORY_; }
+        memset(st, 0, sizeof(*st));
+        st->iid = IID_IMediaTypeClassBag_;
         tt::CallRefs refs;
-        tt::IUnknown *unk = nullptr;
         IMediaTypeClassBag_ *bag = nullptr;
         HRESULT ghr;
-        { tt::AppCall app; ghr = pBC->GetObjectParam(key_w, &unk); }
-        if (SUCCEEDED(ghr) && unk) {
+        { tt::AppCall app; ghr = pBC->GetObjectParam(key_w, &st->unk); }
+        if (SUCCEEDED(ghr) && st->unk) {
+            tt::IUnknown *unk = st->unk;
             refs.hold(unk, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
-            if (tt_probe_com_slots(unk, { 0 }, false)) { tt::AppCall app; unk->QueryInterface(IID_IMediaTypeClassBag_, (void **)&bag); }
+            if (tt_probe_com_slots(unk, { 0 }, false)) { tt::AppCall app; unk->QueryInterface(st->iid, &st->bag); }
+            bag = static_cast<IMediaTypeClassBag_ *>(st->bag);
             if (bag) refs.hold(bag, [](void *p) { tt::com_release_safe(static_cast<IMediaTypeClassBag_ *>(p)); });
             refs.undo(unk);
         }
@@ -12808,8 +12870,8 @@ static WINAPI HRESULT tt_RegisterMediaTypeClass(ttcom::IBindCtx *pBC, UINT ctype
             for (const auto &it : *hitems) {
                 char *ta = gtype.set_a(it.first);
                 if (!ta) { items_undo.end(); delete hitems; return E_OUTOFMEMORY_; }
-                GUID g = it.second;
-                { tt::AppCall app; bag->SetClass(ta, &g); }
+                st->g = it.second;
+                { tt::AppCall app; bag->SetClass(ta, &st->g); }
             }
         }
         items_undo.end();
@@ -14245,7 +14307,7 @@ class BscMarshalProxy final : public IBindStatusCallbackEx_ {
         const bool has_extra = (copy_sz >= offsetof(BINDINFO_, szExtraInfo) + sizeof(WCHAR *));
         const bool has_verb  = (copy_sz >= offsetof(BINDINFO_, szCustomVerb) + sizeof(WCHAR *));
 
-        auto *stub_bi = new (std::nothrow) BINDINFO_{};
+        auto *stub_bi = static_cast<BINDINFO_ *>(tt_heap_alloc(sizeof(BINDINFO_), true));
         if (!stub_bi) return E_OUTOFMEMORY_;
         tt::CallRefs refs;
         refs.hold(stub_bi, [](void *p) {
@@ -14253,7 +14315,7 @@ class BscMarshalProxy final : public IBindStatusCallbackEx_ {
             STGMEDIUM_ med = b->stgmedData;
             if (b->szExtraInfo) tt_CoTaskMemFree(b->szExtraInfo);
             if (b->szCustomVerb) tt_CoTaskMemFree(b->szCustomVerb);
-            delete b;
+            tt_heap_free(b);
             if (med.tymed != TYMED_NULL_) {
                 if (auto rsm = api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium"))
                     rsm(&med);
@@ -14320,16 +14382,8 @@ class BscMarshalProxy final : public IBindStatusCallbackEx_ {
     }
 
 public:
-    explicit BscMarshalProxy(IBindStatusCallback_ *owned) : target_(owned)
-    {
-        if (target_) {
-            IBindStatusCallbackEx_ *ex = nullptr;
-            HRESULT qhr;
-            { tt::AppCall app; qhr = target_->QueryInterface(IID_IBindStatusCallbackEx_, (void **)&ex); }
-            if (SUCCEEDED(qhr) && ex)
-                target_ex_ = ex;
-        }
-    }
+    BscMarshalProxy(IBindStatusCallback_ *owned, IBindStatusCallbackEx_ *owned_ex)
+        : target_(owned), target_ex_(owned_ex) {}
     ~BscMarshalProxy()
     {
         release_held_unks();
@@ -14415,8 +14469,11 @@ public:
                 }
             }
         }
+        GuestBuf gm;
+        auto *gm_p = static_cast<STGMEDIUM_ *>(gm.copy(&m, sizeof(m)));
+        if (!gm_p) return E_OUTOFMEMORY_;
         tt::AppCall app;
-        return target_->OnDataAvailable(grfBSCF, dwSize, pformatetc, &m);
+        return target_->OnDataAvailable(grfBSCF, dwSize, pformatetc, gm_p);
     }
     HRESULT WINAPI OnObjectAvailable(const GUID *riid, tt::IUnknown *punk) override { tt::AppCall app; return target_->OnObjectAvailable(riid, punk); }
     HRESULT WINAPI GetBindInfoEx(DWORD *grfBINDF, BINDINFO_ *pbindinfo, DWORD *grfBINDF2, DWORD *pdwReserved) override
@@ -14431,12 +14488,34 @@ HRESULT tt_urlmon_wrap_bsc_proxy(tt::IUnknown *itf, const GUID &iid, void **out)
     if (!itf || !out) return E_INVALIDARG_;
     if (iid != IID_IBindStatusCallback_ && iid != IID_IBindStatusCallbackEx_) return E_NOINTERFACE;
     if (!tt_probe_com_slots(itf, { 0 }, false)) return E_INVALIDARG_;
-    IBindStatusCallback_ *got = nullptr;
+    auto rel_unk = [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); };
+    struct BscQiStage { GUID iid; void *out; };
+    GuestBuf gbuf;
+    auto *st = static_cast<BscQiStage *>(gbuf.alloc(sizeof(BscQiStage)));
+    if (!st) return E_OUTOFMEMORY_;
+    st->iid = IID_IBindStatusCallback_;
+    st->out = nullptr;
     HRESULT hr;
-    { tt::AppCall app; hr = itf->QueryInterface(IID_IBindStatusCallback_, (void **)&got); }
+    { tt::AppCall app; hr = itf->QueryInterface(st->iid, &st->out); }
+    auto *got = static_cast<IBindStatusCallback_ *>(st->out);
     if (FAILED(hr) || !got) return FAILED(hr) ? hr : E_NOINTERFACE;
-    auto *px = new (std::nothrow) BscMarshalProxy(got);
-    if (!px) { if (tt_probe_com_slots(got, { 2 }, false)) { tt::AppCall app; got->Release(); } return E_OUTOFMEMORY_; }
+    tt::CallRefs refs;
+    refs.hold(got, rel_unk);
+    IBindStatusCallbackEx_ *ex = nullptr;
+    if (tt_probe_com_slots(got, { 0 }, false)) {
+        st->iid = IID_IBindStatusCallbackEx_;
+        st->out = nullptr;
+        HRESULT qhr;
+        { tt::AppCall app; qhr = got->QueryInterface(st->iid, &st->out); }
+        if (SUCCEEDED(qhr) && st->out) {
+            ex = static_cast<IBindStatusCallbackEx_ *>(st->out);
+            refs.hold(ex, rel_unk);
+        }
+    }
+    auto *px = new (std::nothrow) BscMarshalProxy(got, ex);
+    if (!px) return E_OUTOFMEMORY_;
+    refs.give(got);
+    if (ex) refs.give(ex);
     hr = px->QueryInterface(iid, out);
     px->Release();
     return hr;

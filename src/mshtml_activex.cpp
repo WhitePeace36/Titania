@@ -14,6 +14,7 @@
 #include "util/ascii.h"
 #include "util/com_box.h"
 #include "util/call_refs.h"
+#include "util/guest_copy.h"
 #include "util/try_shared.h"
 #include "util/unwind_undo.h"
 
@@ -836,13 +837,24 @@ class AxPluginSite final : public IOleClientSite_ax {
         }
         HRESULT WINAPI GetWindowContext(void **ppFrame, void **ppDoc, RECT *lprcPosRect, RECT *lprcClipRect, OLEINPLACEFRAMEINFO_ax *lpFrameInfo) override
         {
+            tt::CallRefs self_ref;
+            s_->AddRef();
+            self_ref.hold(s_, [](void *p) { static_cast<AxPluginSite *>(p)->Release(); });
             HWND h = nullptr;
             if (auto *dh = s_->lock_doc()) {
                 tt::UnwindUndo dh_u(dh, [](void *p) { static_cast<IMshtmlDocumentHost *>(p)->host_release_inner(); });
                 IOleWindow_ax *cwin = nullptr;
                 if (dh->host_get_client_site(IID_IOleInPlaceSite_ax, reinterpret_cast<void **>(&cwin)) >= 0 && cwin) {
                     tt::UnwindUndo cw_u(cwin, [](void *p) { auto *u = static_cast<IOleWindow_ax *>(p); ax_safe_release(u); });
-                    if (tt_probe_com_iface(cwin, 5, true)) { tt::AppCall app; cwin->GetWindow(&h); }
+                    if (tt_probe_com_iface(cwin, 5, true)) {
+                        auto *gh = static_cast<HWND *>(tt_heap_alloc(sizeof(HWND), true));
+                        if (!gh) { cw_u.end(); ax_safe_release(cwin); dh_u.end(); dh->host_release_inner(); return E_OUTOFMEMORY; }
+                        tt::UnwindUndo gh_u(gh, tt_heap_free);
+                        { tt::AppCall app; cwin->GetWindow(gh); }
+                        h = *gh;
+                        gh_u.end();
+                        tt_heap_free(gh);
+                    }
                     cw_u.end();
                     ax_safe_release(cwin);
                 }
@@ -850,18 +862,35 @@ class AxPluginSite final : public IOleClientSite_ax {
                 dh_u.end();
                 dh->host_release_inner();
             }
-            if (ppFrame && tt_mem_writable(ppFrame, sizeof(void *)))
-                *ppFrame = new (std::nothrow) AxDummyInPlaceFrame(h);
-            if (ppDoc && tt_mem_writable(ppDoc, sizeof(void *)))
-                *ppDoc = new (std::nothrow) AxDummyInPlaceFrame(h);
+            AxDummyInPlaceFrame *frame = nullptr, *doc = nullptr;
+            if (ppFrame) {
+                frame = new (std::nothrow) AxDummyInPlaceFrame(h);
+                if (!frame) return E_OUTOFMEMORY;
+            }
+            if (ppDoc) {
+                doc = new (std::nothrow) AxDummyInPlaceFrame(h);
+                if (!doc) { if (frame) frame->Release(); return E_OUTOFMEMORY; }
+            }
             RECT r{};
             { tt::ScopedLock l(s_->mu_); r = s_->pos_rect_; }
-            if (lprcPosRect && tt_mem_writable(lprcPosRect, sizeof(RECT))) *lprcPosRect = r;
-            if (lprcClipRect && tt_mem_writable(lprcClipRect, sizeof(RECT))) *lprcClipRect = r;
-            if (lpFrameInfo && tt_mem_writable(lpFrameInfo, sizeof(OLEINPLACEFRAMEINFO_ax))) {
-                memset(lpFrameInfo, 0, sizeof(OLEINPLACEFRAMEINFO_ax));
-                lpFrameInfo->cb = sizeof(OLEINPLACEFRAMEINFO_ax);
-                lpFrameInfo->hwndFrame = h;
+            bool ok = true;
+            if (ppFrame) { void *fp = frame; if (!tt_poke(ppFrame, fp)) ok = false; }
+            if (ok && ppDoc) { void *dp = doc; if (!tt_poke(ppDoc, dp)) ok = false; }
+            if (ok && lprcPosRect && !tt_poke_copy(lprcPosRect, &r, sizeof r)) ok = false;
+            if (ok && lprcClipRect && !tt_poke_copy(lprcClipRect, &r, sizeof r)) ok = false;
+            if (ok && lpFrameInfo) {
+                OLEINPLACEFRAMEINFO_ax fi{};
+                fi.cb = sizeof(OLEINPLACEFRAMEINFO_ax);
+                fi.hwndFrame = h;
+                if (!tt_poke_copy(lpFrameInfo, &fi, sizeof fi)) ok = false;
+            }
+            if (!ok) {
+                void *z = nullptr;
+                if (ppFrame) (void)tt_poke(ppFrame, z);
+                if (ppDoc) (void)tt_poke(ppDoc, z);
+                if (frame) frame->Release();
+                if (doc) doc->Release();
+                return E_POINTER;
             }
             return S_OK;
         }
@@ -876,9 +905,10 @@ class AxPluginSite final : public IOleClientSite_ax {
         HRESULT WINAPI DeactivateAndUndo() override { return S_OK; }
         HRESULT WINAPI OnPosRectChange(const RECT *r) override
         {
-            if (r && tt_mem_readable(r, sizeof(RECT))) {
+            RECT tmp{};
+            if (r && tt_peek_copy(&tmp, r, sizeof(tmp))) {
                 tt::ScopedLock l(s_->mu_);
-                s_->pos_rect_ = *r;
+                s_->pos_rect_ = tmp;
             }
             return S_OK;
         }

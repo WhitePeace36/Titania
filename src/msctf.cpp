@@ -1998,19 +1998,26 @@ class ContextImpl final : public ITfContext_ {
             }
             ComBox<ITextStoreACP_> acp = o_->retain_text_store();
             LONG acp_start = 0, acp_end = 0;
-            TS_TEXTCHANGE_ tc{};
             HRESULT hr = S_OK;
             if (acp) {
+                struct InsStage { LONG acp_start; LONG acp_end; TS_TEXTCHANGE_ tc; };
+                auto *st = static_cast<InsStage *>(tt_heap_alloc(sizeof(InsStage), true));
+                if (!st) return E_OUTOFMEMORY;
+                tt::UnwindUndo st_guard(st, tt_heap_free);
                 auto *ah = acp.release_holder();
                 {
                     tt::UnwindUndo acp_guard(ah, ComBox<ITextStoreACP_>::unref_holder);
                     if (tt_probe_com_iface(ah->ptr, 17, true)) {
                         tt::AppCall app;
-                        hr = ah->ptr->InsertTextAtSelection(dwFlags, pchText, ucch, &acp_start, &acp_end, &tc);
+                        hr = ah->ptr->InsertTextAtSelection(dwFlags, pchText, ucch, &st->acp_start, &st->acp_end, &st->tc);
                     }
                     acp_guard.end();
                 }
                 ComBox<ITextStoreACP_>::unref_holder(ah);
+                acp_start = st->acp_start;
+                acp_end = st->acp_end;
+                st_guard.end();
+                tt_heap_free(st);
             }
             if (hr < 0) return hr;
             if (ppRange) {
@@ -2035,18 +2042,23 @@ class ContextImpl final : public ITfContext_ {
             ComBox<ITextStoreACP_> acp = o_->retain_text_store();
             if (!acp || !tt_probe_com_iface(acp->ptr, 18, true)) return E_FAIL;
             auto *ah = acp.release_holder();
-            LONG acp_start = 0, acp_end = 0;
-            TS_TEXTCHANGE_ tc{};
+            struct InsEmbStage { LONG acp_start; LONG acp_end; TS_TEXTCHANGE_ tc; };
+            auto *st = static_cast<InsEmbStage *>(tt_heap_alloc(sizeof(InsEmbStage), true));
+            if (!st) { ComBox<ITextStoreACP_>::unref_holder(ah); return E_OUTOFMEMORY; }
+            tt::UnwindUndo st_guard(st, tt_heap_free);
             HRESULT hr = E_FAIL;
             {
                 tt::UnwindUndo acp_guard(ah, ComBox<ITextStoreACP_>::unref_holder);
                 {
                     tt::AppCall app;
-                    hr = ah->ptr->InsertEmbeddedAtSelection(dwFlags, pDataObject, &acp_start, &acp_end, &tc);
+                    hr = ah->ptr->InsertEmbeddedAtSelection(dwFlags, pDataObject, &st->acp_start, &st->acp_end, &st->tc);
                 }
                 acp_guard.end();
             }
             ComBox<ITextStoreACP_>::unref_holder(ah);
+            LONG acp_start = st->acp_start, acp_end = st->acp_end;
+            st_guard.end();
+            tt_heap_free(st);
             if (hr < 0) return hr;
             if (ppRange) {
                 auto *r = new (std::nothrow) RangeImpl(o_, acp_start, acp_end);
@@ -2507,32 +2519,48 @@ public:
         ComBox<ITextStoreACP_> acp = retain_text_store();
         if (!acp) return S_OK;
         auto *ah = acp.release_holder();
-        ULONG cap = ulCount > 64 ? 64 : ulCount;
-        TS_SELECTION_ACP_ tmp[64];
-        ULONG fetched = 0;
+        size_t arr_bytes = 0, stage_bytes = 0;
+        if (__builtin_mul_overflow((size_t)ulCount, sizeof(TS_SELECTION_ACP_), &arr_bytes) ||
+            __builtin_add_overflow(sizeof(ULONG) + alignof(TS_SELECTION_ACP_), arr_bytes, &stage_bytes)) {
+            ComBox<ITextStoreACP_>::unref_holder(ah);
+            return E_OUTOFMEMORY;
+        }
+        auto *raw_st = static_cast<uint8_t *>(tt_heap_alloc(stage_bytes, true));
+        if (!raw_st) { ComBox<ITextStoreACP_>::unref_holder(ah); return E_OUTOFMEMORY; }
+        tt::UnwindUndo st_guard(raw_st, tt_heap_free);
+        auto *fetched_p = reinterpret_cast<ULONG *>(raw_st);
+        size_t arr_off = (sizeof(ULONG) + alignof(TS_SELECTION_ACP_) - 1u) & ~(alignof(TS_SELECTION_ACP_) - 1u);
+        auto *tmp = reinterpret_cast<TS_SELECTION_ACP_ *>(raw_st + arr_off);
         HRESULT hr = S_OK;
         {
             tt::UnwindUndo acp_guard(ah, ComBox<ITextStoreACP_>::unref_holder);
             if (tt_probe_com_iface(ah->ptr, 9, true)) {
                 tt::AppCall app;
-                hr = ah->ptr->GetSelection(ulIndex, cap, tmp, &fetched);
+                hr = ah->ptr->GetSelection(ulIndex, ulCount, tmp, fetched_p);
             }
             acp_guard.end();
         }
         ComBox<ITextStoreACP_>::unref_holder(ah);
-        if (hr < 0) return hr;
-        if (fetched > cap) fetched = cap;
-        TF_SELECTION_ sel_out[64] {};
+        if (hr < 0) { st_guard.end(); tt_heap_free(raw_st); return hr; }
+        ULONG fetched = *fetched_p;
+        if (fetched > ulCount) fetched = ulCount;
+        TF_SELECTION_ *sel_out = fetched ? static_cast<TF_SELECTION_ *>(calloc(fetched, sizeof(TF_SELECTION_))) : nullptr;
+        if (fetched && !sel_out) { st_guard.end(); tt_heap_free(raw_st); return E_OUTOFMEMORY; }
         for (ULONG i = 0; i < fetched; i++) {
             auto *r = new (std::nothrow) RangeImpl(this, tmp[i].acpStart, tmp[i].acpEnd);
             if (!r) {
                 for (ULONG j = 0; j < i; j++) sel_out[j].range->Release();
+                free(sel_out);
+                st_guard.end();
+                tt_heap_free(raw_st);
                 return E_OUTOFMEMORY;
             }
             sel_out[i].range = r;
             sel_out[i].style.ase = tmp[i].style.ase;
             sel_out[i].style.fInterimChar = tmp[i].style.fInterimChar;
         }
+        st_guard.end();
+        tt_heap_free(raw_st);
         if ((fetched > 0 && !tt_poke_copy(pSelection, sel_out, (size_t)fetched * sizeof(TF_SELECTION_))) ||
             !ctf_poke(pcFetched, fetched)) {
             TF_SELECTION_ zero_sel {};
@@ -2540,8 +2568,10 @@ public:
                 tt_poke_copy(&pSelection[j], &zero_sel, sizeof zero_sel);
                 sel_out[j].range->Release();
             }
+            free(sel_out);
             return E_POINTER;
         }
+        free(sel_out);
         return S_OK;
     }
     HRESULT WINAPI SetSelection(TfEditCookie ec, ULONG ulCount, const TF_SELECTION_ *pSelection) override
@@ -2552,37 +2582,57 @@ public:
         if (!pSelection || __builtin_mul_overflow((size_t)ulCount, sizeof(TF_SELECTION_), &bytes) ||
             !tt_mem_readable(pSelection, bytes))
             return E_INVALIDARG;
-        ULONG cap = ulCount > 64 ? 64 : ulCount;
-        TF_SELECTION_ sel_snap[64];
-        if (!tt_peek_copy(sel_snap, pSelection, (size_t)cap * sizeof(TF_SELECTION_)))
+        size_t snap_bytes = 0, arr_bytes = 0, stage_bytes = 0;
+        struct SetSelHdr { GUID iid; void *q; LONG start; LONG len; };
+        if (__builtin_mul_overflow((size_t)ulCount, sizeof(TF_SELECTION_), &snap_bytes) ||
+            __builtin_mul_overflow((size_t)ulCount, sizeof(TS_SELECTION_ACP_), &arr_bytes) ||
+            __builtin_add_overflow(sizeof(SetSelHdr) + alignof(TS_SELECTION_ACP_), arr_bytes, &stage_bytes))
+            return E_OUTOFMEMORY;
+        auto *sel_snap = static_cast<TF_SELECTION_ *>(malloc(snap_bytes));
+        if (!sel_snap) return E_OUTOFMEMORY;
+        tt::UnwindUndo snap_guard(sel_snap, free);
+        if (!tt_peek_copy(sel_snap, pSelection, snap_bytes)) {
+            snap_guard.end();
+            free(sel_snap);
             return E_INVALIDARG;
+        }
         CtfSelfPin<ContextImpl> self_pin(this);
         ComBox<ITextStoreACP_> acp = retain_text_store();
-        if (!acp) return S_OK;
+        if (!acp) { snap_guard.end(); free(sel_snap); return S_OK; }
+        auto *raw_st = static_cast<uint8_t *>(tt_heap_alloc(stage_bytes, true));
+        if (!raw_st) { snap_guard.end(); free(sel_snap); return E_OUTOFMEMORY; }
+        tt::UnwindUndo st_guard(raw_st, tt_heap_free);
+        auto *hdr = reinterpret_cast<SetSelHdr *>(raw_st);
+        size_t arr_off = (sizeof(SetSelHdr) + alignof(TS_SELECTION_ACP_) - 1u) & ~(alignof(TS_SELECTION_ACP_) - 1u);
+        auto *tmp = reinterpret_cast<TS_SELECTION_ACP_ *>(raw_st + arr_off);
+        hdr->iid = IID_ITfRangeACP_;
         auto *acp_h = acp.release_holder();
         tt::UnwindUndo acp_guard(acp_h, ComBox<ITextStoreACP_>::unref_holder);
-        TS_SELECTION_ACP_ tmp[64];
         HRESULT hr = S_OK;
-        for (ULONG i = 0; i < cap; i++) {
+        for (ULONG i = 0; i < ulCount; i++) {
             LONG start = 0, len = 0;
             if (sel_snap[i].range) {
                 if (!tt_probe_com_iface(sel_snap[i].range, 3, true)) { hr = E_INVALIDARG; goto done; }
-                void *q = nullptr;
+                hdr->q = nullptr;
                 HRESULT qhr = E_NOINTERFACE;
                 {
                     tt::AppCall app;
-                    qhr = sel_snap[i].range->QueryInterface(IID_ITfRangeACP_, &q);
+                    qhr = sel_snap[i].range->QueryInterface(hdr->iid, &hdr->q);
                 }
-                if (qhr == S_OK && q) {
-                    auto *ra = (ITfRangeACP_ *)q;
+                if (qhr == S_OK && hdr->q) {
+                    auto *ra = (ITfRangeACP_ *)hdr->q;
+                    hdr->start = 0;
+                    hdr->len = 0;
                     {
                         tt::UnwindUndo ra_guard(ra, [](void *p) { com_safe_release(static_cast<ITfRangeACP_ *>(p)); });
                         if (tt_probe_com_iface(ra, 26, true)) {
                             tt::AppCall app;
-                            ra->GetExtent(&start, &len);
+                            ra->GetExtent(&hdr->start, &hdr->len);
                         }
                         ra_guard.end();
                     }
+                    start = hdr->start;
+                    len = hdr->len;
                     com_safe_release(ra);
                 }
             }
@@ -2598,11 +2648,15 @@ public:
         }
         if (tt_probe_com_iface(acp_h->ptr, 10, true)) {
             tt::AppCall app;
-            hr = acp_h->ptr->SetSelection(cap, tmp);
+            hr = acp_h->ptr->SetSelection(ulCount, tmp);
         }
     done:
         acp_guard.end();
         ComBox<ITextStoreACP_>::unref_holder(acp_h);
+        st_guard.end();
+        tt_heap_free(raw_st);
+        snap_guard.end();
+        free(sel_snap);
         return hr;
     }
     HRESULT WINAPI GetStart(TfEditCookie ec, ITfRange_ **ppStart) override
@@ -2620,19 +2674,26 @@ public:
         if (!ppEnd || !tt_mem_writable(ppEnd, sizeof(void *))) return E_INVALIDARG;
         *ppEnd = nullptr;
         if (!is_valid_cookie(ec)) return TF_E_NOLOCK_;
+        CtfSelfPin<ContextImpl> self_pin(this);
         LONG end_pos = 0;
         ComBox<ITextStoreACP_> acp = retain_text_store();
         if (acp) {
+            auto *ep = static_cast<LONG *>(tt_heap_alloc(sizeof(LONG), true));
+            if (!ep) return E_OUTOFMEMORY;
+            tt::UnwindUndo ep_guard(ep, tt_heap_free);
             auto *ah = acp.release_holder();
             {
                 tt::UnwindUndo acp_guard(ah, ComBox<ITextStoreACP_>::unref_holder);
                 if (tt_probe_com_iface(ah->ptr, 24, true)) {
                     tt::AppCall app;
-                    ah->ptr->GetEndACP(&end_pos);
+                    ah->ptr->GetEndACP(ep);
                 }
                 acp_guard.end();
             }
             ComBox<ITextStoreACP_>::unref_holder(ah);
+            end_pos = *ep;
+            ep_guard.end();
+            tt_heap_free(ep);
         }
         auto *r = new (std::nothrow) RangeImpl(this, end_pos, end_pos);
         if (!r) return E_OUTOFMEMORY;
