@@ -1076,8 +1076,16 @@ static bool tls1_prf(const unsigned char *sec, size_t sec_len,
 {
     if (!out_len) return true;
     size_t half = (sec_len + 1) / 2;
+    size_t ls_len = 0, p_tot = 0;
+    if (!tt::checked_add(label_len, seed_len, &ls_len) || !tt::checked_mul(out_len, (size_t)2, &p_tot)) return false;
+    void *ls_probe = ls_len ? malloc(ls_len) : nullptr;
+    if (ls_len && !ls_probe) return false;
+    free(ls_probe);
+    void *p_probe = malloc(p_tot);
+    if (!p_probe) return false;
+    free(p_probe);
     std::vector<unsigned char> ls;
-    ls.reserve(label_len + seed_len);
+    ls.reserve(ls_len);
     if (label_len) ls.insert(ls.end(), label, label + label_len);
     if (seed_len) ls.insert(ls.end(), seed, seed + seed_len);
     std::vector<unsigned char> p1(out_len), p2(out_len);
@@ -1179,10 +1187,13 @@ static WINAPI BOOL tt_CryptSetHashParam(ULONG_PTR hh, DWORD param, const BYTE *d
         struct CRYPT_DATA_BLOB_ { DWORD cbData; const BYTE *pbData; };
         CRYPT_DATA_BLOB_ b{};
         if (!data || !tt_peek_copy(&b, data, sizeof b)) return fail(ERROR_INVALID_PARAMETER);
-        if (b.cbData > 65536u || (b.cbData && (!b.pbData || !tt_mem_readable(b.pbData, b.cbData))))
+        if (b.cbData && (!b.pbData || !tt_mem_readable(b.pbData, b.cbData)))
             return fail(ERROR_INVALID_PARAMETER);
         std::vector<unsigned char> staged;
         if (b.cbData) {
+            void *probe = malloc(b.cbData);
+            if (!probe) return fail(ERROR_NOT_ENOUGH_MEMORY);
+            free(probe);
             staged.resize(b.cbData);
             if (!tt_peek_copy(staged.data(), b.pbData, b.cbData)) return fail(ERROR_INVALID_PARAMETER);
         }
@@ -1197,15 +1208,20 @@ static WINAPI BOOL tt_CryptSetHashParam(ULONG_PTR hh, DWORD param, const BYTE *d
         HMAC_INFO_ hi{};
         if (!data || !tt_peek_copy(&hi, data, sizeof hi)) return fail(ERROR_INVALID_PARAMETER);
         if (hi.HashAlgid != 0x8001 && !md_by_algid(hi.HashAlgid, NULL)) return fail(NTE_BAD_ALGID);
-        if (hi.cbInnerString > 4096u || hi.cbOuterString > 4096u) return fail(ERROR_INVALID_PARAMETER);
         std::vector<unsigned char> inner, outer;
         if (hi.cbInnerString) {
-            if (!hi.pbInnerString) return fail(ERROR_INVALID_PARAMETER);
+            if (!hi.pbInnerString || !tt_mem_readable(hi.pbInnerString, hi.cbInnerString)) return fail(ERROR_INVALID_PARAMETER);
+            void *probe = malloc(hi.cbInnerString);
+            if (!probe) return fail(ERROR_NOT_ENOUGH_MEMORY);
+            free(probe);
             inner.resize(hi.cbInnerString);
             if (!tt_peek_copy(inner.data(), hi.pbInnerString, hi.cbInnerString)) return fail(ERROR_INVALID_PARAMETER);
         }
         if (hi.cbOuterString) {
-            if (!hi.pbOuterString) return fail(ERROR_INVALID_PARAMETER);
+            if (!hi.pbOuterString || !tt_mem_readable(hi.pbOuterString, hi.cbOuterString)) return fail(ERROR_INVALID_PARAMETER);
+            void *probe = malloc(hi.cbOuterString);
+            if (!probe) return fail(ERROR_NOT_ENOUGH_MEMORY);
+            free(probe);
             outer.resize(hi.cbOuterString);
             if (!tt_peek_copy(outer.data(), hi.pbOuterString, hi.cbOuterString)) return fail(ERROR_INVALID_PARAMETER);
         }
@@ -1285,7 +1301,6 @@ static WINAPI BOOL tt_CryptGetHashParam(ULONG_PTR hh, DWORD param, BYTE *out, DW
         if (h->algid == 0x800A /* CALG_TLS1PRF */) {
             if (!out) return TRUE;
             const DWORD cb = *(volatile DWORD *)len;
-            if (cb > 65536u) return fail(0x80090004 /* NTE_BAD_LEN */);
             if (cb && !tt_mem_writable(out, cb)) return fail(ERROR_INVALID_PARAMETER);
             if (!tls1_prf(h->tls_secret.data(), h->tls_secret.size(),
                           h->tls_label.data(), h->tls_label.size(),
@@ -2987,10 +3002,15 @@ static WINAPI NTSTATUS_ tt_BCryptCreateMultiHash(void *alg, void **out, ULONG nH
     if (!a) return ST_INVALID_HANDLE;
     ref<cng_alg> ag(a);
     if (a->d->cls != CLS_HASH) return ST_NOT_SUPPORTED;
-    if (nHashes == 0 || nHashes > 65536u || (dwFlags & ~0x20u /* BCRYPT_HASH_REUSABLE_FLAG */)) return ST_INVALID_PARAMETER;
+    if (nHashes == 0 || (dwFlags & ~0x20u /* BCRYPT_HASH_REUSABLE_FLAG */)) return ST_INVALID_PARAMETER;
     if (cbHashObject && (!pbHashObject || !tt_mem_writable(pbHashObject, cbHashObject))) return ST_INVALID_PARAMETER;
     if (cbSecret && (!pbSecret || !tt_mem_readable(pbSecret, cbSecret))) return ST_INVALID_PARAMETER;
 
+    size_t vec_bytes = 0;
+    if (!tt::checked_mul((size_t)nHashes, sizeof(void *), &vec_bytes)) return ST_NO_MEMORY;
+    void *vprobe = malloc(vec_bytes);
+    if (!vprobe) return ST_NO_MEMORY;
+    free(vprobe);
     auto mh = tt::try_make_shared<cng_multihash>();
     if (!mh) return ST_NO_MEMORY;
     mh->hash_len = a->d->hash_len;

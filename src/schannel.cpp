@@ -4723,7 +4723,7 @@ static WINAPI SECURITY_STATUS tt_SspiMarshalAuthIdentity(void *auth_id, ULONG *o
             !validate_ex2_slice(h, h.PackageListOffset, h.PackageListLength))
             return SEC_E_INVALID_PARAMETER;
         size_t total = 0;
-        if (!tt::checked_add((size_t)h.cbStructureLength, 2 * sizeof(DWORD), &total))
+        if (!tt::checked_add((size_t)h.cbStructureLength, 2 * sizeof(DWORD), &total) || total > UINT32_MAX)
             return SEC_E_INVALID_PARAMETER;
         uint8_t *m = (uint8_t *)tt_local_alloc(total, true);
         if (!m) return SEC_E_INSUFFICIENT_MEMORY;

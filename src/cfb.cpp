@@ -137,7 +137,7 @@ uint64_t filetime_now()
 /* ------------------------------------------------------------------ File: open, create */
 
 static HRESULT follow_chain(const std::vector<uint32_t> &fat, uint32_t s, std::vector<uint32_t> &out,
-                            uint64_t max, bool exact_end, uint64_t mem_max = UINT64_MAX)
+                            uint64_t max, bool exact_end)
 {
     out.clear();
     tt::TryBuf tmp;
@@ -147,7 +147,6 @@ static HRESULT follow_chain(const std::vector<uint32_t> &fat, uint32_t s, std::v
     while (s != ENDOFCHAIN) {
         if (count >= max) { if (exact_end) return STG_E_DOCFILECORRUPT; break; }
         if (s >= fat.size() || count >= lim) return STG_E_DOCFILECORRUPT;
-        if (count >= mem_max) return STG_E_INSUFFICIENTMEMORY;
         if (!tmp.append(&s, sizeof(s))) return STG_E_INSUFFICIENTMEMORY;
         count++;
         if (count >= max && !exact_end) break;
@@ -221,12 +220,12 @@ HRESULT File::open(Backing *b, bool wr)
     uint64_t ndifat = nfat > 109 ? ((uint64_t)(nfat - 109) + (per - 2)) / (per - 1) : 0;
     if (ndifat > file_secs) return STG_E_DOCFILECORRUPT;
     /* check FAT + metadata memory budget upfront (fallible OOM only; CFB v4 fat entries are 32-bit sector IDs,
-     * so nfat * per cannot exceed 0xFFFFFFF0u + 1u sectors or 16 GiB total FAT on 64-bit) */
+     * and the final FAT sector may round fat_entries up to 2^32 for file_secs near 0xFFFFFFF0) */
     uint64_t fat_entries = (uint64_t)nfat * (uint64_t)per;
     uint64_t fat_bytes = (uint64_t)nfat << shift;
     uint64_t fat_meta = (uint64_t)nfat * 8 + ndifat * 32;
     uint64_t fat_total = 0;
-    if (fat_entries > 0xFFFFFFF0ull || !tt::checked_add(fat_bytes, fat_meta, &fat_total) || !can_alloc(fat_total))
+    if (fat_entries > 0x100000000ull || !tt::checked_add(fat_bytes, fat_meta, &fat_total) || !can_alloc(fat_total))
         return STG_E_INSUFFICIENTMEMORY;
     std::vector<uint8_t> sec(ss);
     std::vector<uint32_t>().swap(fat);

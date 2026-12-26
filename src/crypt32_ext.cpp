@@ -235,9 +235,11 @@ static bool lru_extract_key(const BLOB *id, std::vector<BYTE> &key)
     if (!id || !tt_mem_readable(id, sizeof(BLOB))) return false;
     BLOB b;
     memcpy(&b, id, sizeof b);
-    if (b.cbData > 65536) return false;
     if (b.cbData > 0) {
         if (!b.pbData || !tt_mem_readable(b.pbData, b.cbData)) return false;
+        void *probe = malloc(b.cbData);
+        if (!probe) return false;
+        free(probe);
         key.assign(b.pbData, b.pbData + b.cbData);
     } else {
         key.clear();
@@ -390,11 +392,13 @@ static WINAPI BOOL tt_CertRegisterPhysicalStore(const void *sys_store, DWORD fla
     std::string sub;
     if (!extract_sys_store(sys_store, flags, root, sub)) return fail(ERROR_FILE_NOT_FOUND);
 
-    if (snap.OpenParameters.cbData > 65536 ||
-        (snap.OpenParameters.cbData > 0 && (!snap.OpenParameters.pbData || !tt_mem_readable(snap.OpenParameters.pbData, snap.OpenParameters.cbData))))
+    if (snap.OpenParameters.cbData > 0 && (!snap.OpenParameters.pbData || !tt_mem_readable(snap.OpenParameters.pbData, snap.OpenParameters.cbData)))
         return fail(E_INVALIDARG_);
     std::vector<BYTE> open_params;
     if (snap.OpenParameters.cbData > 0) {
+        void *probe = malloc(snap.OpenParameters.cbData);
+        if (!probe) return fail(ERROR_NOT_ENOUGH_MEMORY);
+        free(probe);
         open_params.resize(snap.OpenParameters.cbData);
         memcpy(open_params.data(), snap.OpenParameters.pbData, snap.OpenParameters.cbData);
     }
@@ -601,12 +605,18 @@ static WINAPI BOOL tt_CertVerifyCTLUsage(DWORD enc, DWORD subj_type, void *subj,
 
     USAGE su_snap;
     memcpy(&su_snap, subj_usage, sizeof su_snap);
-    if (su_snap.cUsageIdentifier > 1024) return fail(E_INVALIDARG_);
     std::vector<std::string> usage_oids;
     if (su_snap.cUsageIdentifier > 0) {
+        size_t u_bytes = 0, vec_bytes = 0;
         if (!su_snap.rgpszUsageIdentifier ||
-            !tt_mem_readable(su_snap.rgpszUsageIdentifier, su_snap.cUsageIdentifier * sizeof(char *)))
+            !tt::checked_mul((size_t)su_snap.cUsageIdentifier, sizeof(char *), &u_bytes) ||
+            !tt_mem_readable(su_snap.rgpszUsageIdentifier, u_bytes))
             return fail(E_INVALIDARG_);
+        if (!tt::checked_mul((size_t)su_snap.cUsageIdentifier, sizeof(std::string), &vec_bytes))
+            return fail(ERROR_NOT_ENOUGH_MEMORY);
+        void *probe = malloc(vec_bytes);
+        if (!probe) return fail(ERROR_NOT_ENOUGH_MEMORY);
+        free(probe);
         usage_oids.reserve(su_snap.cUsageIdentifier);
         for (DWORD u = 0; u < su_snap.cUsageIdentifier; u++) {
             const char *oid_p = su_snap.rgpszUsageIdentifier[u];
@@ -618,9 +628,12 @@ static WINAPI BOOL tt_CertVerifyCTLUsage(DWORD enc, DWORD subj_type, void *subj,
     }
     std::vector<BYTE> list_id;
     if (has_para && para_snap.ListIdentifier.cbData > 0) {
-        if (para_snap.ListIdentifier.cbData > 65536 || !para_snap.ListIdentifier.pbData ||
+        if (!para_snap.ListIdentifier.pbData ||
             !tt_mem_readable(para_snap.ListIdentifier.pbData, para_snap.ListIdentifier.cbData))
             return fail(E_INVALIDARG_);
+        void *probe = malloc(para_snap.ListIdentifier.cbData);
+        if (!probe) return fail(ERROR_NOT_ENOUGH_MEMORY);
+        free(probe);
         list_id.assign(para_snap.ListIdentifier.pbData, para_snap.ListIdentifier.pbData + para_snap.ListIdentifier.cbData);
     }
     std::vector<void *> signer_stores;
@@ -871,12 +884,12 @@ static WINAPI BOOL tt_CryptSetKeyIdentifierProperty(const BLOB *key_id, DWORD pr
         size_t clen = 0, plen = 0;
         if (kpi.pwszContainerName && !tt_safe_cwcsnlen(kpi.pwszContainerName, 1024, &clen)) return fail(E_INVALIDARG_);
         if (kpi.pwszProvName && !tt_safe_cwcsnlen(kpi.pwszProvName, 1024, &plen)) return fail(E_INVALIDARG_);
-        if (kpi.cProvParam > 256) return fail(E_INVALIDARG_);
-        if (kpi.cProvParam > 0 && (!kpi.rgProvParam || !tt_mem_readable(kpi.rgProvParam, kpi.cProvParam * sizeof(KEY_PROV_PARAM))))
+        size_t pp_bytes = 0;
+        if (kpi.cProvParam > 0 && (!kpi.rgProvParam || !tt::checked_mul((size_t)kpi.cProvParam, sizeof(KEY_PROV_PARAM), &pp_bytes) ||
+                                   !tt_mem_readable(kpi.rgProvParam, pp_bytes)))
             return fail(E_INVALIDARG_);
         for (DWORD i = 0; i < kpi.cProvParam; i++)
-            if (kpi.rgProvParam[i].cbData > 65536 ||
-                (kpi.rgProvParam[i].cbData && !tt_mem_readable(kpi.rgProvParam[i].pbData, kpi.rgProvParam[i].cbData)))
+            if (kpi.rgProvParam[i].cbData && (!kpi.rgProvParam[i].pbData || !tt_mem_readable(kpi.rgProvParam[i].pbData, kpi.rgProvParam[i].cbData)))
                 return fail(E_INVALIDARG_);
         /* the same stored form as the certificate property, so Get/Enum hand back a real CRYPT_KEY_PROV_INFO */
         if (!kpi_flatten(&kpi, payload)) return fail(E_INVALIDARG_);
@@ -903,9 +916,14 @@ static WINAPI BOOL tt_CryptSetKeyIdentifierProperty(const BLOB *key_id, DWORD pr
         if (!tt_mem_readable(data, sizeof(BLOB))) return fail(E_INVALIDARG_);
         BLOB b{};
         memcpy(&b, data, sizeof b);
-        if (b.cbData > 65536 || (b.cbData && (!b.pbData || !tt_mem_readable(b.pbData, b.cbData))))
+        if (b.cbData && (!b.pbData || !tt_mem_readable(b.pbData, b.cbData)))
             return fail(E_INVALIDARG_);
-        if (b.cbData) payload.assign(b.pbData, b.pbData + b.cbData);
+        if (b.cbData) {
+            void *probe = malloc(b.cbData);
+            if (!probe) return fail(ERROR_NOT_ENOUGH_MEMORY);
+            free(probe);
+            payload.assign(b.pbData, b.pbData + b.cbData);
+        }
     }
 
     {
@@ -2400,10 +2418,13 @@ static WINAPI BOOL tt_CryptGetKeyIdentifierProperty(const BLOB *key_id, DWORD pr
         return fail(ERROR_INVALID_PARAMETER);
     BLOB kid{};
     memcpy(&kid, key_id, sizeof kid);
-    if (kid.cbData > 65536u || (kid.cbData && (!kid.pbData || !tt_mem_readable(kid.pbData, kid.cbData))))
+    if (kid.cbData && (!kid.pbData || !tt_mem_readable(kid.pbData, kid.cbData)))
         return fail(ERROR_INVALID_PARAMETER);
     std::vector<BYTE> kid_bytes;
     if (kid.cbData) {
+        void *probe = malloc(kid.cbData);
+        if (!probe) return fail(ERROR_NOT_ENOUGH_MEMORY);
+        free(probe);
         kid_bytes.resize(kid.cbData);
         memcpy(kid_bytes.data(), kid.pbData, kid.cbData);
     }
@@ -2452,10 +2473,13 @@ static WINAPI BOOL tt_CryptEnumKeyIdentifierProperties(const BLOB *key_id, DWORD
         if (!tt_mem_readable(key_id, sizeof *key_id)) return fail(ERROR_INVALID_PARAMETER);
         BLOB kid{};
         memcpy(&kid, key_id, sizeof kid);
-        if (kid.cbData > 65536u || (kid.cbData && (!kid.pbData || !tt_mem_readable(kid.pbData, kid.cbData))))
+        if (kid.cbData && (!kid.pbData || !tt_mem_readable(kid.pbData, kid.cbData)))
             return fail(ERROR_INVALID_PARAMETER);
         std::vector<BYTE> kid_bytes;
         if (kid.cbData) {
+            void *probe = malloc(kid.cbData);
+            if (!probe) return fail(ERROR_NOT_ENOUGH_MEMORY);
+            free(probe);
             kid_bytes.resize(kid.cbData);
             memcpy(kid_bytes.data(), kid.pbData, kid.cbData);
         }

@@ -268,7 +268,9 @@ static WINAPI const CERT_CONTEXT *tt_CertCreateSelfSignCertificate(ULONG_PTR h, 
             return (const CERT_CONTEXT *)(intptr_t)fail(E_ACCESS_VIOLATION);
         if (kpi_snap.pwszProvName && !tt_safe_cwcsnlen(kpi_snap.pwszProvName, 32768, nullptr))
             return (const CERT_CONTEXT *)(intptr_t)fail(E_ACCESS_VIOLATION);
-        if (kpi_snap.cProvParam > 65536u || (kpi_snap.cProvParam && (!kpi_snap.rgProvParam || !tt_mem_readable(kpi_snap.rgProvParam, (size_t)kpi_snap.cProvParam * sizeof(*kpi_snap.rgProvParam)))))
+        size_t kpi_pp_bytes = 0;
+        if (kpi_snap.cProvParam && (!kpi_snap.rgProvParam || !tt::checked_mul((size_t)kpi_snap.cProvParam, sizeof(*kpi_snap.rgProvParam), &kpi_pp_bytes) ||
+                                    !tt_mem_readable(kpi_snap.rgProvParam, kpi_pp_bytes)))
             return (const CERT_CONTEXT *)(intptr_t)fail(E_ACCESS_VIOLATION);
         kpi = &kpi_snap;
     }
@@ -301,9 +303,13 @@ static WINAPI const CERT_CONTEXT *tt_CertCreateSelfSignCertificate(ULONG_PTR h, 
         EXTS exts_snap;
         memcpy(&exts_snap, exts, sizeof exts_snap);
         if (exts_snap.cExtension) {
-            if (exts_snap.cExtension > 1024u || !exts_snap.rgExtension ||
-                !tt_mem_readable(exts_snap.rgExtension, (size_t)exts_snap.cExtension * sizeof(EXT)))
+            size_t ext_bytes = 0;
+            if (!exts_snap.rgExtension || !tt::checked_mul((size_t)exts_snap.cExtension, sizeof(EXT), &ext_bytes) ||
+                !tt_mem_readable(exts_snap.rgExtension, ext_bytes))
                 return (const CERT_CONTEXT *)(intptr_t)fail(E_ACCESS_VIOLATION);
+            void *probe = malloc(ext_bytes);
+            if (!probe) return (const CERT_CONTEXT *)(intptr_t)fail(ERROR_NOT_ENOUGH_MEMORY);
+            free(probe);
             ext_vec.assign(exts_snap.rgExtension, exts_snap.rgExtension + exts_snap.cExtension);
             for (const EXT &e : ext_vec) {
                 if (!e.pszObjId || !tt_safe_cstrnlen(e.pszObjId, 256, nullptr))

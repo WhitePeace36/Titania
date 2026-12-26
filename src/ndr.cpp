@@ -406,13 +406,35 @@ size_t Eng::wire_memsize(const uint8_t *f)
     if (!peek_count(&count)) return 0;
     /* Only truly non-varying arrays require count*minwire <= left() on the wire;
      * varying arrays/strings (FC_C_CSTRING, FC_C_WSTRING, FC_CVARRAY, and varying FC_BOGUS_ARRAY)
-     * carry only actual_count elements on the wire while max_count sizes the allocation.
-     * Check wire-length before 32-bit/SIZE_MAX overflow so truncated hostile counts (e.g. -1)
-     * fail with RPC_X_BAD_STUB_DATA, while wire-backed oversized counts (e.g. 2^20 * 4KB in 1MB)
-     * report RPC_S_OUT_OF_MEMORY. */
+     * carry [max_count, offset, actual_count] + actual_count elements on the wire while max_count
+     * sizes the allocation. Validate the varying header BEFORE sizing so truncated/hostile counts
+     * fail with RPC_X_BAD_STUB_DATA instead of allocating 2 GiB on a 4-byte buffer. */
     bool is_varying = (arr[0] == FC_C_CSTRING || arr[0] == FC_C_WSTRING || arr[0] == FC_CVARRAY ||
                        (arr[0] == FC_BOGUS_ARRAY && !(arr[4 + corr_len()] == 0xFF && arr[5 + corr_len()] == 0xFF)));
-    if (!is_varying && (uint64_t)count * minwire > left()) { fail(RPC_X_BAD_STUB_DATA); return 0; }
+    if (is_varying) {
+        uintptr_t cur = (uintptr_t)m->Buffer;
+        uintptr_t a = (cur + 3) & ~(uintptr_t)3;
+        if (a < cur || a > (uintptr_t)m->BufferEnd) { fail(RPC_X_BAD_STUB_DATA); return 0; }
+        size_t avail = (uintptr_t)m->BufferEnd - a;
+        if (arr == f) {
+            if (avail < 12) { fail(RPC_X_BAD_STUB_DATA); return 0; }
+            uint32_t off = 0, act = 0;
+            memcpy(&off, (const void *)(a + 4), 4);
+            memcpy(&act, (const void *)(a + 8), 4);
+            bool is_str = arr[0] == FC_C_CSTRING || arr[0] == FC_C_WSTRING;
+            if (off != 0 || act > count || (is_str && !act) || (uint64_t)act * minwire > avail - 12) {
+                fail(RPC_X_BAD_STUB_DATA);
+                return 0;
+            }
+        } else {
+            size_t min_hdr = (fc == FC_CSTRUCT || fc == FC_CPSTRUCT || fc == FC_CVSTRUCT)
+                             ? (size_t)4 + (size_t)fixed + 8 : (size_t)12;
+            if (avail < min_hdr) { fail(RPC_X_BAD_STUB_DATA); return 0; }
+        }
+    } else if ((uint64_t)count * minwire > left()) {
+        fail(RPC_X_BAD_STUB_DATA);
+        return 0;
+    }
     /* in 64 bits (bug, review 153 H3: the size_t product wrapped on i386, a small block took count elements) */
     uint64_t arr_bytes = 0, total = 0;
     if (__builtin_mul_overflow((uint64_t)count, (uint64_t)esize, &arr_bytes) ||

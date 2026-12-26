@@ -218,6 +218,62 @@ static void test_crypto_hmac_key_over_1m(void)
         }
         VirtualFree(blob, 0, MEM_RELEASE);
     }
+    /* 2b. R1 #6: CryptSetHashParam(HP_HMAC_INFO) with > 4 KiB inner/outer pad (8 KiB) */
+    {
+        HCRYPTKEY hk = 0;
+        BYTE kblob[28];
+        memset(kblob, 0, sizeof(kblob));
+        kblob[0] = PLAINTEXTKEYBLOB; kblob[1] = CUR_BLOB_VERSION;
+        ALG_ID alg = CALG_RC2; DWORD kl = 16;
+        memcpy(kblob + 4, &alg, 4); memcpy(kblob + 8, &kl, 4);
+        memset(kblob + 12, 0x3C, 16);
+        if (CryptImportKey(prov, kblob, sizeof(kblob), 0, CRYPT_IPSEC_HMAC_KEY, &hk)) {
+            HCRYPTHASH hh = 0;
+            if (CryptCreateHash(prov, CALG_HMAC, hk, 0, &hh)) {
+                BYTE pad8k[8192];
+                memset(pad8k, 0x36, sizeof(pad8k));
+                HMAC_INFO hi;
+                memset(&hi, 0, sizeof(hi));
+                hi.HashAlgid = CALG_SHA_256;
+                hi.pbInnerString = pad8k;
+                hi.cbInnerString = sizeof(pad8k);
+                hi.pbOuterString = pad8k;
+                hi.cbOuterString = sizeof(pad8k);
+                SetLastError(0);
+                CHECK(CryptSetHashParam(hh, HP_HMAC_INFO, (const BYTE *)&hi, 0),
+                      "R1#6 CryptSetHashParam(HP_HMAC_INFO 8K) failed err=%lu", GetLastError());
+                CryptDestroyHash(hh);
+            }
+            CryptDestroyKey(hk);
+        }
+    }
+
+    /* 2c. R1 #6: CryptSetKeyIdentifierProperty / CryptGetKeyIdentifierProperty > 64 KiB (70 KiB) */
+    {
+        const DWORD sz70k = 70u * 1024u;
+        BYTE *val70 = (BYTE *)HeapAlloc(GetProcessHeap(), 0, sz70k);
+        CHECK(val70 != NULL, "HeapAlloc 70K failed");
+        if (val70) {
+            memset(val70, 0xAB, sz70k);
+            BYTE kid_raw[16] = { 0x14, 0x40, 0xAA, 0xBB, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+            CRYPT_HASH_BLOB kid = { sizeof(kid_raw), kid_raw };
+            CRYPT_DATA_BLOB val = { sz70k, val70 };
+            SetLastError(0);
+            BOOL sok = CryptSetKeyIdentifierProperty(&kid, CERT_FIRST_USER_PROP_ID,
+                                                     CRYPT_KEYID_MACHINE_FLAG, NULL, NULL, &val);
+            CHECK(sok, "R1#6 CryptSetKeyIdentifierProperty(70K) failed err=%lu", GetLastError());
+            DWORD got = 0;
+            BOOL gok = CryptGetKeyIdentifierProperty(&kid, CERT_FIRST_USER_PROP_ID,
+                                                     CRYPT_KEYID_MACHINE_FLAG, NULL, NULL, NULL, &got);
+            CHECK(gok && got == sz70k, "R1#6 CryptGetKeyIdentifierProperty(70K) gok=%d got=%lu err=%lu",
+                  gok, got, GetLastError());
+            /* clean up */
+            CryptSetKeyIdentifierProperty(&kid, CERT_FIRST_USER_PROP_ID,
+                                          CRYPT_KEYID_MACHINE_FLAG | CRYPT_KEYID_DELETE_FLAG, NULL, NULL, NULL);
+            HeapFree(GetProcessHeap(), 0, val70);
+        }
+    }
+
     CryptReleaseContext(prov, 0);
 }
 
@@ -576,6 +632,14 @@ static void test_schannel_over_64m(PCCERT_CONTEXT cert)
                     if (out_id) pFreeId(out_id);
                     pLocalFree(mbytes);
                 }
+                /* R1 #2: cbStructureLength >= 0xFFFFFFF8 must not wrap 32-bit *out_len */
+                hdr.cbStructureLength = 0xFFFFFFFCu;
+                memcpy(id_mem, &hdr, sizeof(hdr));
+                mlen = 0; mbytes = NULL;
+                SECURITY_STATUS wst = pMarshal(id_mem, &mlen, &mbytes);
+                CHECK(wst == SEC_E_INVALID_PARAMETER && mbytes == NULL,
+                      "SspiMarshalAuthIdentity(0xFFFFFFFC) st=0x%08lx bytes=%p", wst, mbytes);
+                if (mbytes) pLocalFree(mbytes);
                 VirtualFree(id_mem, 0, MEM_RELEASE);
             }
         }
@@ -985,6 +1049,26 @@ static void test_ndr_over_caps(void)
         CHECK(!raised && out_str != NULL && strcmp((char *)out_str, "hello") == 0,
               "NdrConformantStringUnmarshall(257M) raised=%d code=%lu str=%p", raised, sc.code, out_str);
         if (out_str) vfree_rpc(out_str);
+
+        /* R1 #3: truncated 4-byte varying string buffer { max_count = 0x7FFFFFFF } and { 0xFFFFFFFF }
+         * must fail with RPC_X_BAD_STUB_DATA before calling pfnAllocate (no 2 GiB alloc, no OOM code). */
+        const DWORD bad_max[2] = { 0x7FFFFFFFu, 0xFFFFFFFFu };
+        for (int bi = 0; bi < 2; bi++) {
+            BYTE trunc4[4];
+            wr32_le(trunc4, bad_max[bi]);
+            rmsg.Buffer = trunc4;
+            rmsg.BufferLength = sizeof(trunc4);
+            sm.Buffer = trunc4;
+            sm.BufferStart = trunc4;
+            sm.BufferEnd = trunc4 + sizeof(trunc4);
+            out_str = NULL;
+            sc.code = 0;
+            raised = seh_call(call_ndr_ptr_unm, &arg, &sc);
+            CHECK(raised && sc.code == RPC_X_BAD_STUB_DATA && out_str == NULL,
+                  "NdrConformantStringUnmarshall(4B trunc max=0x%08lx) raised=%d code=%lu out=%p",
+                  (unsigned long)bad_max[bi], raised, sc.code, out_str);
+            if (out_str) vfree_rpc(out_str);
+        }
     }
 
     /* 7b. NdrMesTypeDecode2 incremental pickle with payload_len = 257 MiB (> old 256 MiB cap in ndr_ext.cpp) */

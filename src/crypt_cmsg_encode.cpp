@@ -375,7 +375,6 @@ bool make_signer(const SIGNER_ENCODE_INFO_ &e_raw, signer_t &s, DWORD *err)
         if (!copy_guest_blob(ea->Parameters.pbData, ea->Parameters.cbData, s.enc.par, err)) return false;
     }
     auto copy_attrs = [&](DWORD n, const ATTR *a, std::vector<attr_t> &to) -> bool {
-        if (n > 65536u) { *err = ERROR_NOT_ENOUGH_MEMORY; return false; }
         size_t tot = 0;
         if (n && (!tt::checked_mul((size_t)n, sizeof(ATTR), &tot) || !tt_mem_readable(a, tot))) { *err = E_INVALIDARG_; return false; }
         for (DWORD k = 0; k < n; k++) {
@@ -385,7 +384,6 @@ bool make_signer(const SIGNER_ENCODE_INFO_ &e_raw, signer_t &s, DWORD *err)
             if (!ak.pszObjId || !tt_safe_cstrnlen(ak.pszObjId, 256, &alen) || alen >= 256 || (ak.cValue && !ak.rgValue)) { *err = E_INVALIDARG_; return false; }
             attr_t at; at.oid.assign(ak.pszObjId, alen);
             if (!oid_ok(at.oid.c_str())) { *err = E_INVALIDARG_; return false; }
-            if (ak.cValue > 65536u) { *err = ERROR_NOT_ENOUGH_MEMORY; return false; }
             size_t vtot = 0;
             if (ak.cValue && (!tt::checked_mul((size_t)ak.cValue, sizeof(BLOB), &vtot) || !tt_mem_readable(ak.rgValue, vtot))) { *err = E_INVALIDARG_; return false; }
             for (DWORD j = 0; j < ak.cValue; j++) {
@@ -483,7 +481,7 @@ void *tt_cmsg::open_encode(DWORD enc, DWORD flags, DWORD type, const void *info,
         auto arr_ok = [](const void *p, DWORD cnt, size_t esz) {
             if (!cnt) return true;
             size_t tot = 0;
-            return p && cnt <= 65536u && tt::checked_mul((size_t)cnt, esz, &tot) && tt_mem_readable(p, tot);
+            return p && tt::checked_mul((size_t)cnt, esz, &tot) && tt_mem_readable(p, tot);
         };
         if (!arr_ok(sis.rgSigners, sis.cSigners, sizeof(sis.rgSigners[0])) ||
             !arr_ok(sis.rgCertEncoded, sis.cCertEncoded, sizeof(BLOB)) ||
@@ -549,7 +547,7 @@ void *tt_cmsg::open_encode(DWORD enc, DWORD flags, DWORD type, const void *info,
         auto arr_ok = [](const void *p, DWORD cnt, size_t esz) {
             if (!cnt) return true;
             size_t tot = 0;
-            return p && cnt <= 65536u && tt::checked_mul((size_t)cnt, esz, &tot) && tt_mem_readable(p, tot);
+            return p && tt::checked_mul((size_t)cnt, esz, &tot) && tt_mem_readable(p, tot);
         };
         if ((cms_rec ? !arr_ok(eis.rgCmsRecipients, eis.cRecipients, sizeof(RECIPIENT_ENCODE_INFO_))
                      : !arr_ok(eis.rgpRecipients, eis.cRecipients, sizeof(CERT_INFO *))) ||

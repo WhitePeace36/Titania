@@ -450,12 +450,16 @@ void copy_missing_props(cprops *to, cprops *from)
     add_missing(to->list, src);
 }
 
+void prop_set_move(std::vector<prop> &list, DWORD id, std::vector<BYTE> &&v)
+{
+    for (auto &x : list) if (x.id == id) { x.v = std::move(v); return; }
+    list.push_back({ id, std::move(v) });
+}
 void prop_set(std::vector<prop> &list, DWORD id, const BYTE *d, size_t n)
 {
     std::vector<BYTE> v;
     if (n) v.assign(d, d + n);
-    for (auto &x : list) if (x.id == id) { x.v = std::move(v); return; }
-    list.push_back({ id, std::move(v) });
+    prop_set_move(list, id, std::move(v));
 }
 /* the savers: 0 or the error, and then what was stored before is still stored */
 [[nodiscard]] DWORD reg_write(store *s, cdata *d, std::vector<prop> &list);
@@ -1333,7 +1337,7 @@ bool read_unix(const std::string &path, tt::TryBuf &out, bool regular_only)
     if (!S_ISREG(st.st_mode)) { close(fd); errno = ENXIO; return false; }
     if (st.st_size < 0) { close(fd); errno = EINVAL; return false; }
     { int fl = fcntl(fd, F_GETFL); if (fl >= 0 && (fl & O_NONBLOCK)) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK); }
-    BYTE buf[65536];
+    BYTE buf[4096];
     for (;;) {
         ssize_t r = read(fd, buf, sizeof buf);
         if (r < 0) {
@@ -1362,7 +1366,7 @@ typedef BOOL (WINAPI *handle_t)(HANDLE);
 [[nodiscard]] DWORD read_handle(HANDLE h, tt::TryBuf &out)
 {
     out = tt::TryBuf{};
-    BYTE buf[65536];
+    BYTE buf[4096];
     DWORD got = 0;
     for (;;) {
         if (!api<rw_t>("kernel32", "ReadFile")(h, buf, sizeof buf, &got, nullptr)) {
@@ -2669,8 +2673,21 @@ BOOL set_prop(context *c, DWORD id, DWORD flags, const void *data)
             v.assign(b.pbData, b.pbData + b.cbData);
         }
     }
-    auto apply = [&](std::vector<prop> &list) {
-        if (data) return prop_set(list, id, v.data(), v.size());
+    auto apply_copy = [&](std::vector<prop> &list) -> bool {
+        if (data) {
+            if (!v.empty()) {
+                void *probe = malloc(v.size());
+                if (!probe) return false;
+                free(probe);
+            }
+            prop_set(list, id, v.data(), v.size());
+            return true;
+        }
+        for (auto it = list.begin(); it != list.end(); ++it) if (it->id == id) { list.erase(it); break; }
+        return true;
+    };
+    auto apply_move = [&](std::vector<prop> &list) {
+        if (data) return prop_set_move(list, id, std::move(v));
         for (auto it = list.begin(); it != list.end(); ++it) if (it->id == id) { list.erase(it); break; }
     };
     context *t = ctx_target(c);
@@ -2682,13 +2699,13 @@ BOOL set_prop(context *c, DWORD id, DWORD flags, const void *data)
         bool saved = false;
         if (s && s->kind == SK_REG && t->in_store) {
             std::vector<prop> list = props_of(p);
-            apply(list);
+            if (!apply_copy(list)) return fail(ERROR_NOT_ENOUGH_MEMORY);
             DWORD err = reg_write(s, t->d, list);
             if (err && !(flags & 0x80000000)) return fail(err);
             saved = !err;
         }
         tt::ScopedLock l(p->lock);
-        apply(p->list);
+        apply_move(p->list);
         for (auto &x : p->list) if (saved) x.local = false; else if (x.id == id) x.local = t->st && t->st->kind == SK_REG;
         if (saved) { prop_set(p->list, 3, data_sha1(t->d), 20); rehash = true; }   /* as reg_write saved it */
         if (id == 6 && data && p->has_key_ctx) p->key_spec = spec;

@@ -1798,7 +1798,8 @@ static WINAPI LONG tt_RpcBindingVectorFree(BindingVector **v)
     BindingVector *vec = *v;
     *v = nullptr;
     ULONG cnt = vec->Count;
-    if (cnt <= 65536u && tt_mem_readable(vec->BindingH, (size_t)cnt * sizeof(void *)))
+    size_t bbytes = 0;
+    if (cnt && tt::checked_mul((size_t)cnt, sizeof(void *), &bbytes) && tt_mem_readable(vec->BindingH, bbytes))
         for (ULONG i = 0; i < cnt; i++) binding_free_handle(vec->BindingH[i]);
     tt_heap_free(vec);
     return 0;
@@ -1957,7 +1958,8 @@ static LONG ep_register(const RPC_INTERFACE_ *spec, BindingVector *v, bool repla
         return RPC_S_INVALID_ARG;
     }
     RPC_INTERFACE_ sp = *spec;
-    if (sp.Length != sizeof(sp) || count > 65536u || !tt_mem_readable(v->BindingH, (size_t)count * sizeof(void *))) {
+    size_t bbytes = 0;
+    if (sp.Length != sizeof(sp) || !tt::checked_mul((size_t)count, sizeof(void *), &bbytes) || !tt_mem_readable(v->BindingH, bbytes)) {
         tt_set_last_error(0);
         return RPC_S_INVALID_ARG;
     }
@@ -2006,7 +2008,8 @@ static WINAPI LONG tt_RpcEpUnregister(const RPC_INTERFACE_ *spec, BindingVector 
     if (!count) { tt_set_last_error(0); return 0; }
     if (!spec || !tt_mem_readable(spec, sizeof(*spec))) return RPC_S_INVALID_ARG;
     RPC_INTERFACE_ sp = *spec;
-    if (sp.Length != sizeof(sp) || count > 65536u || !tt_mem_readable(v->BindingH, (size_t)count * sizeof(void *)))
+    size_t bbytes = 0;
+    if (sp.Length != sizeof(sp) || !tt::checked_mul((size_t)count, sizeof(void *), &bbytes) || !tt_mem_readable(v->BindingH, bbytes))
         return RPC_S_INVALID_ARG;
     std::string dir = rpc_dir();
     bool any = false;
