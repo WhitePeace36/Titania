@@ -727,7 +727,7 @@ static WINAPI BOOLEAN tt_RtlAddFunctionTable(RUNTIME_FUNCTION *t, DWORD n, DWORD
 static WINAPI BOOLEAN tt_RtlInstallFunctionTableCallback(DWORD64 id, DWORD64 base, DWORD len, void *cb, void *ctx, LPCWSTR dll)
 {
     (void)dll;
-    if ((id & 3) != 3 || !tt_code_callable(cb)) return FALSE;   /* both low bits must be set (they tell callback ids from tables) */
+    if ((id & 3) != 3 || !len || base + len < base || !cb || !tt_code_callable(cb)) return FALSE;   /* both low bits must be set (they tell callback ids from tables) */
     dyn_table *d = ((dyn_table*)calloc(1, sizeof *d));
     if (!d) return FALSE;
     d->table = (RUNTIME_FUNCTION *)id; d->base = base; d->start = base; d->end = base + len; d->callback = ((RUNTIME_FUNCTION* (WINAPI *)(DWORD64, void*))cb); d->ctx = ctx;
@@ -3286,36 +3286,42 @@ static void __attribute__((noinline, cold, noreturn)) raise_via_kued_avx512(cons
     pe_look();
     tt_jump_kued(kued, &ff->ctx, ff->ctx.R12);
 }
+static void __attribute__((noinline, cold, noreturn)) raise_via_kued_avx512_save(const EXCEPTION_RECORD *rec, const CONTEXT *ctx)
+{
+    alignas(64) uint8_t live_xs[2688];
+    uint64_t rfbm = tt_xstate_save_live_avx512(live_xs);
+    raise_via_kued_avx512(rec, ctx, live_xs, rfbm);
+}
+static void __attribute__((noinline, cold)) raise_via_kued_dbg(const EXCEPTION_RECORD *rec, const CONTEXT *ctx, const uint8_t *ymmh)
+{
+    nosuspend_region region = { tt_nosuspend, tt_ns_blocked };
+    tt_nosuspend = tt_ns_blocked = 0;
+    if (region.count && tt_suspend_pending) tt_nosuspend_leave_slow();
+    alignas(64) fault_frame dbg_ff = {};
+    dbg_ff.ctx = *ctx;
+    dbg_ff.ctx.ContextFlags &= ~(DWORD)0x40u;
+    dbg_ff.rec = *rec;
+    dbg_ff.all = { -(LONG)sizeof(CONTEXT), (DWORD)(sizeof(CONTEXT) + 24) };
+    dbg_ff.legacy = { -(LONG)sizeof(CONTEXT), (DWORD)sizeof(CONTEXT) };
+    dbg_ff.xstate = { 0, 25 };
+    tt_xstate_fault(&dbg_ff.ctx, dbg_ff.xs, ymmh);
+    { extern __thread bool tt_dbg_ctx_given; tt_dbg_ctx_given = ctx->ContextFlags & 0x10u; }   /* (NtRaiseException: the CONTEXT names its own) */
+    if (tt_dbg_exception(&dbg_ff.rec, &dbg_ff.ctx, true, false)) {
+        alignas(16) uint8_t dbg_ymmh_buf[256];
+        NTSTATUS xst = 0;
+        const uint8_t *dbg_ymmh = xstate_ymm_restore(&dbg_ff.ctx, dbg_ymmh_buf, &xst);
+        tt_nosuspend = region.count; tt_ns_blocked = region.blocked;
+        restore_context(&dbg_ff.ctx, NULL, false, dbg_ymmh);
+    }
+    tt_nosuspend = region.count; tt_ns_blocked = region.blocked;
+}
 static void __attribute__((noreturn)) raise_via_kued(const EXCEPTION_RECORD *rec, const CONTEXT *ctx, const uint8_t *ymmh)
 {
-    if (__builtin_expect(tt_xstate_flags() & TT_XS_AVX512, 0)) {
-        alignas(64) uint8_t live_xs[2688];
-        uint64_t rfbm = tt_xstate_save_live_avx512(live_xs);
-        raise_via_kued_avx512(rec, ctx, live_xs, rfbm);
-    }
+    if (__builtin_expect(tt_xstate_flags() & TT_XS_AVX512, 0))
+        raise_via_kued_avx512_save(rec, ctx);
     tt_step_raise();
-    if (tt_dbg_on) {
-        nosuspend_region region = { tt_nosuspend, tt_ns_blocked };
-        tt_nosuspend = tt_ns_blocked = 0;
-        if (region.count && tt_suspend_pending) tt_nosuspend_leave_slow();
-        alignas(64) fault_frame dbg_ff = {};
-        dbg_ff.ctx = *ctx;
-        dbg_ff.ctx.ContextFlags &= ~(DWORD)0x40u;
-        dbg_ff.rec = *rec;
-        dbg_ff.all = { -(LONG)sizeof(CONTEXT), (DWORD)(sizeof(CONTEXT) + 24) };
-        dbg_ff.legacy = { -(LONG)sizeof(CONTEXT), (DWORD)sizeof(CONTEXT) };
-        dbg_ff.xstate = { 0, 25 };
-        tt_xstate_fault(&dbg_ff.ctx, dbg_ff.xs, ymmh);
-        { extern __thread bool tt_dbg_ctx_given; tt_dbg_ctx_given = ctx->ContextFlags & 0x10u; }   /* (NtRaiseException: the CONTEXT names its own) */
-        if (tt_dbg_exception(&dbg_ff.rec, &dbg_ff.ctx, true, false)) {
-            alignas(16) uint8_t dbg_ymmh_buf[256];
-            NTSTATUS xst = 0;
-            const uint8_t *dbg_ymmh = xstate_ymm_restore(&dbg_ff.ctx, dbg_ymmh_buf, &xst);
-            tt_nosuspend = region.count; tt_ns_blocked = region.blocked;
-            restore_context(&dbg_ff.ctx, NULL, false, dbg_ymmh);
-        }
-        tt_nosuspend = region.count; tt_ns_blocked = region.blocked;
-    }
+    if (__builtin_expect(tt_dbg_on, 0))
+        raise_via_kued_dbg(rec, ctx, ymmh);
     alignas(64) fault_frame ff = {};
     ff.ctx = *ctx;
     ff.ctx.ContextFlags &= ~(DWORD)0x40u;
@@ -5618,39 +5624,65 @@ extern "C" WINAPI NTSTATUS tt_nt_continue_ex_c(CONTEXT *ctx, void *arg, const CO
     if (st) return st;
     return nt_continue_impl(ctx, test_alert, deliver_apc, caller, cur_sp);
 }
+static void __attribute__((noinline, cold)) nt_raise_dbg_avx512(const EXCEPTION_RECORD *rec, const CONTEXT *ctx, const uint8_t *xs512, uint64_t use_rfbm)
+{
+    alignas(64) uint8_t dbg_mem[offsetof(fault_frame, xs) + 2176] = {};
+    fault_frame *dbg_ff = (fault_frame *)dbg_mem;
+    dbg_ff->ctx = *ctx;
+    dbg_ff->rec = *rec;
+    dbg_ff->all = { -(LONG)sizeof(CONTEXT), (DWORD)(sizeof(CONTEXT) + 24) };
+    dbg_ff->legacy = { -(LONG)sizeof(CONTEXT), (DWORD)sizeof(CONTEXT) };
+    dbg_ff->xstate = { 0, 25 };
+    tt_xstate_fault_from_live(&dbg_ff->ctx, dbg_ff->xs, xs512, use_rfbm);
+    if (tt_dbg_exception(&dbg_ff->rec, &dbg_ff->ctx, false, false))
+        rtl_restore_avx512(&dbg_ff->ctx, NULL, nullptr);
+}
+static NTSTATUS __attribute__((noinline, cold)) nt_raise_exception_avx512_body(EXCEPTION_RECORD *rec, CONTEXT *ctx, BOOLEAN first_chance, uint8_t *xs512, uint64_t live_rfbm)
+{
+    NTSTATUS pst = 0;
+    if (!tt_probe_read_range(rec, sizeof(EXCEPTION_RECORD), &pst)) return pst;
+    if (!tt_probe_read_range(ctx, sizeof(CONTEXT), &pst)) return pst;
+    EXCEPTION_RECORD local_rec;
+    alignas(16) CONTEXT local_ctx;
+    memcpy(&local_rec, rec, sizeof local_rec);
+    if (local_rec.NumberParameters > EXCEPTION_MAXIMUM_PARAMETERS) return (NTSTATUS)0xC000000D;
+    memcpy(&local_ctx, ctx, sizeof local_ctx);
+    if ((pst = tt_xstate_check_ex(ctx, local_ctx.ContextFlags)) != 0) return pst;
+    uint64_t use_rfbm = tt_xstate_read_avx512(ctx, xs512, live_rfbm, &pst);
+    if (pst) return pst;
+    local_ctx.ContextFlags &= ~0x40u;
+    if (first_chance) raise_via_kued_avx512(&local_rec, &local_ctx, xs512, use_rfbm);
+    if (__builtin_expect(tt_dbg_on, 0))
+        nt_raise_dbg_avx512(&local_rec, &local_ctx, xs512, use_rfbm);
+    tt_log("unhandled NtRaiseException %#x at %p\n", (unsigned)local_rec.ExceptionCode, local_rec.ExceptionAddress);
+    tt_exit_process((int)local_rec.ExceptionCode);
+}
+static WINAPI NTSTATUS __attribute__((noinline, cold)) nt_raise_exception_avx512(EXCEPTION_RECORD *rec, CONTEXT *ctx, BOOLEAN first_chance)
+{
+    alignas(64) uint8_t xs512[2688];
+    uint64_t live_rfbm = tt_xstate_save_live_avx512(xs512);
+    return nt_raise_exception_avx512_body(rec, ctx, first_chance, xs512, live_rfbm);
+}
+static void __attribute__((noinline, cold)) nt_raise_dbg_ymmh(const EXCEPTION_RECORD *rec, const CONTEXT *ctx, const uint8_t *ymmh)
+{
+    alignas(64) fault_frame dbg_ff = {};
+    dbg_ff.ctx = *ctx;
+    dbg_ff.rec = *rec;
+    dbg_ff.all = { -(LONG)sizeof(CONTEXT), (DWORD)(sizeof(CONTEXT) + 24) };
+    dbg_ff.legacy = { -(LONG)sizeof(CONTEXT), (DWORD)sizeof(CONTEXT) };
+    dbg_ff.xstate = { 0, 25 };
+    tt_xstate_fault(&dbg_ff.ctx, dbg_ff.xs, ymmh);
+    if (tt_dbg_exception(&dbg_ff.rec, &dbg_ff.ctx, false, false)) {
+        alignas(16) uint8_t dbg_ymmh_buf[256];
+        NTSTATUS xst = 0;
+        const uint8_t *dbg_ymmh = xstate_ymm_restore(&dbg_ff.ctx, dbg_ymmh_buf, &xst);
+        restore_context(&dbg_ff.ctx, NULL, false, dbg_ymmh);
+    }
+}
 static WINAPI NTSTATUS tt_NtRaiseException(EXCEPTION_RECORD *rec, CONTEXT *ctx, BOOLEAN first_chance)
 {
-    if (__builtin_expect(tt_xstate_flags() & TT_XS_AVX512, 0)) {
-        alignas(64) uint8_t xs512[2688];
-        uint64_t live_rfbm = tt_xstate_save_live_avx512(xs512);
-        NTSTATUS pst = 0;
-        if (!tt_probe_read_range(rec, sizeof(EXCEPTION_RECORD), &pst)) return pst;
-        if (!tt_probe_read_range(ctx, sizeof(CONTEXT), &pst)) return pst;
-        EXCEPTION_RECORD local_rec;
-        alignas(16) CONTEXT local_ctx;
-        memcpy(&local_rec, rec, sizeof local_rec);
-        if (local_rec.NumberParameters > EXCEPTION_MAXIMUM_PARAMETERS) return (NTSTATUS)0xC000000D;
-        memcpy(&local_ctx, ctx, sizeof local_ctx);
-        if ((pst = tt_xstate_check_ex(ctx, local_ctx.ContextFlags)) != 0) return pst;
-        uint64_t use_rfbm = tt_xstate_read_avx512(ctx, xs512, live_rfbm, &pst);
-        if (pst) return pst;
-        local_ctx.ContextFlags &= ~0x40u;
-        if (first_chance) raise_via_kued_avx512(&local_rec, &local_ctx, xs512, use_rfbm);
-        if (tt_dbg_on) {
-            alignas(64) uint8_t dbg_mem[offsetof(fault_frame, xs) + 2176] = {};
-            fault_frame *dbg_ff = (fault_frame *)dbg_mem;
-            dbg_ff->ctx = local_ctx;
-            dbg_ff->rec = local_rec;
-            dbg_ff->all = { -(LONG)sizeof(CONTEXT), (DWORD)(sizeof(CONTEXT) + 24) };
-            dbg_ff->legacy = { -(LONG)sizeof(CONTEXT), (DWORD)sizeof(CONTEXT) };
-            dbg_ff->xstate = { 0, 25 };
-            tt_xstate_fault_from_live(&dbg_ff->ctx, dbg_ff->xs, xs512, use_rfbm);
-            if (tt_dbg_exception(&dbg_ff->rec, &dbg_ff->ctx, false, false))
-                rtl_restore_avx512(&dbg_ff->ctx, NULL, nullptr);
-        }
-        tt_log("unhandled NtRaiseException %#x at %p\n", (unsigned)local_rec.ExceptionCode, local_rec.ExceptionAddress);
-        tt_exit_process((int)local_rec.ExceptionCode);
-    }
+    if (__builtin_expect(tt_xstate_flags() & TT_XS_AVX512, 0))
+        return nt_raise_exception_avx512(rec, ctx, first_chance);
     alignas(16) uint8_t live_ymmh_buf[256];
     const uint8_t *live_ymmh = tt_xstate_raise_ymmh(live_ymmh_buf);
     NTSTATUS pst = 0;
@@ -5671,20 +5703,8 @@ static WINAPI NTSTATUS tt_NtRaiseException(EXCEPTION_RECORD *rec, CONTEXT *ctx, 
     if (first_chance) {
         raise_via_kued(&local_rec, &local_ctx, ymmh);
     } else {
-        if (tt_dbg_on) {
-            alignas(64) fault_frame dbg_ff = {};
-            dbg_ff.ctx = local_ctx;
-            dbg_ff.rec = local_rec;
-            dbg_ff.all = { -(LONG)sizeof(CONTEXT), (DWORD)(sizeof(CONTEXT) + 24) };
-            dbg_ff.legacy = { -(LONG)sizeof(CONTEXT), (DWORD)sizeof(CONTEXT) };
-            dbg_ff.xstate = { 0, 25 };
-            tt_xstate_fault(&dbg_ff.ctx, dbg_ff.xs, ymmh);
-            if (tt_dbg_exception(&dbg_ff.rec, &dbg_ff.ctx, false, false)) {
-                NTSTATUS xst = 0;
-                const uint8_t *dbg_ymmh = xstate_ymm_restore(&dbg_ff.ctx, ymmh_buf, &xst);
-                restore_context(&dbg_ff.ctx, NULL, false, dbg_ymmh);
-            }
-        }
+        if (__builtin_expect(tt_dbg_on, 0))
+            nt_raise_dbg_ymmh(&local_rec, &local_ctx, ymmh);
         tt_log("unhandled NtRaiseException %#x at %p\n", (unsigned)local_rec.ExceptionCode, local_rec.ExceptionAddress);
         tt_exit_process((int)local_rec.ExceptionCode);
     }

@@ -16037,3 +16037,9 @@ src/shdocvw.cpp                      ^test_h17_mapiui_1440\b
 src/ui_satellites.cpp                ^test_h17_mapiui_1440\b
 src/p3_nobuiltin_a.cpp               ^test_h17_mapiui_1440\b
 tests/test_h17_mapiui_1440.c         ^test_h17_mapiui_1440\b
+# test_h17_sehtail_1440: Hunt-17 SEH/at_end/Shell32 (H17E-9/11, SIB-H17AE-20 advapi32_ext/dplay, H17G-7 shell32_ui)
+src/seh.cpp                          ^test_h17_sehtail_1440\b
+src/advapi32_ext.cpp                 ^test_h17_sehtail_1440\b
+src/dplay.cpp                        ^test_h17_sehtail_1440\b
+src/shell32_ui.cpp                   ^test_h17_sehtail_1440\b
+tests/test_h17_sehtail_1440.c        ^test_h17_sehtail_1440\b

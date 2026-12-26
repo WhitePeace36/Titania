@@ -1339,7 +1339,7 @@ static HRESULT WINAPI dp8net_EnumHosts(DP8NetObj *s, void *pAppDesc, void *pHost
             DP8AddressObj *dev = dp8addr_create_obj();
             dp8net_AddRef(s);
             tt::UnwindUndo self_undo(s, [](void *p) { dp8net_Release((DP8NetObj *)p); });
-            tt::UnwindUndo desc_undo(gdesc_raw, [](void *p) { tt_heap_free(p); }, true);
+            tt::UnwindUndo desc_undo(gdesc_raw, [](void *p) { tt_heap_free(p); });
             tt::UnwindUndo snd_undo(sender, [](void *p) { if (p) dp8addr_Release((DP8AddressObj *)p); });
             tt::UnwindUndo dev_undo(dev, [](void *p) { if (p) dp8addr_Release((DP8AddressObj *)p); });
             if (sender && dev) {
@@ -2197,7 +2197,7 @@ static HRESULT dp4_enum_group_players_impl(DP4Obj *s, DWORD groupId, GUID *, voi
     tt::UnwindUndo self_undo(s, [](void *p) { dp4_Release((DP4Obj *)p); });
     dp4_AddRef(s);
     tt::UnwindUndo snap_undo(snap, [](void *p) { delete static_cast<std::vector<DPPlayer> *>(p); }, true);
-    tt::UnwindUndo gbuf_undo(gbuf, [](void *p) { if (p) tt_heap_free(p); }, true);
+    tt::UnwindUndo gbuf_undo(gbuf, [](void *p) { if (p) tt_heap_free(p); });
     using EnumPlayersCb = BOOL (WINAPI *)(DWORD, DWORD, const DPNAME_ *, DWORD, void *);
     auto cb = (EnumPlayersCb)cb_ptr;
     for (auto &p : *snap) {
@@ -2263,7 +2263,7 @@ static HRESULT dp4_enum_players_or_groups_impl(DP4Obj *s, GUID *, void *cb_ptr, 
     tt::UnwindUndo self_undo(s, [](void *p) { dp4_Release((DP4Obj *)p); });
     dp4_AddRef(s);
     tt::UnwindUndo snap_undo(snap, [](void *p) { delete static_cast<std::vector<DPPlayer> *>(p); }, true);
-    tt::UnwindUndo gbuf_undo(gbuf, [](void *p) { if (p) tt_heap_free(p); }, true);
+    tt::UnwindUndo gbuf_undo(gbuf, [](void *p) { if (p) tt_heap_free(p); });
     using EnumPlayersCb = BOOL (WINAPI *)(DWORD, DWORD, const DPNAME_ *, DWORD, void *);
     auto cb = (EnumPlayersCb)cb_ptr;
     for (auto &p : *snap) {
@@ -2756,7 +2756,7 @@ static HRESULT dp4_enum_sessions_impl(DP4Obj *s, void *dpsd_ptr, DWORD timeout, 
         tt::UnwindUndo self_undo(s, [](void *p) { dp4_Release((DP4Obj *)p); });
         dp4_AddRef(s);
         tt::UnwindUndo snap_undo(snap, [](void *p) { delete static_cast<std::vector<DP4Obj::CachedSession> *>(p); }, true);
-        tt::UnwindUndo gname_undo(gname, [](void *p) { if (p) tt_heap_free(p); }, true);
+        tt::UnwindUndo gname_undo(gname, [](void *p) { if (p) tt_heap_free(p); });
         bool stopped = false;
         for (auto &cs : *snap) {
             DPSESSIONDESC2_ sd = cs.sd;
@@ -2828,7 +2828,7 @@ static HRESULT dp4_enum_sessions_impl(DP4Obj *s, void *dpsd_ptr, DWORD timeout, 
     tt::UnwindUndo self_undo(s, [](void *p) { dp4_Release((DP4Obj *)p); });
     dp4_AddRef(s);
     tt::UnwindUndo found_undo(found, [](void *p) { delete static_cast<std::vector<DP4Obj::CachedSession> *>(p); }, true);
-    tt::UnwindUndo gname_undo(gname, [](void *p) { if (p) tt_heap_free(p); }, true);
+    tt::UnwindUndo gname_undo(gname, [](void *p) { if (p) tt_heap_free(p); });
     bool stopped = false;
     for (auto &cs : *found) {
         DPSESSIONDESC2_ sd = cs.sd;
@@ -4541,7 +4541,7 @@ static HRESULT WINAPI dpl_EnumAddress(DPLobbyObj *, void *cb, const void *addr, 
     if (sz == 0) return DP_OK_;
     BYTE *snap = (BYTE *)tt_heap_alloc(sz, false);
     if (!snap) return E_OUTOFMEMORY;
-    tt::UnwindUndo snap_undo(snap, [](void *p) { tt_heap_free(p); }, true);
+    tt::UnwindUndo snap_undo(snap, [](void *p) { tt_heap_free(p); });
     if (!tt_peek_copy(snap, addr, sz)) {
         snap_undo.end();
         tt_heap_free(snap);

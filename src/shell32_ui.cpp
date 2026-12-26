@@ -1567,16 +1567,18 @@ public:
             if (giid == IID_IContextMenu_u32 && psf_ && tt_probe_com_slots(psf_, { 0 }, false)) {
                 IShellFolder_u32 *sf = nullptr;
                 static const GUID IID_SF = { 0x000214e6, 0x0000, 0x0000, { 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+                GUID iid_sf = IID_SF;
                 HRESULT qhr;
-                { tt::AppCall app; qhr = psf_->QueryInterface(IID_SF, (void **)&sf); }
+                { tt::AppCall app; qhr = psf_->QueryInterface(iid_sf, (void **)&sf); }
                 if (qhr == S_OK && sf) {
                     HRESULT hr = E_FAIL;
                     {
                         tt::UnwindUndo undo_sf(sf, [](void *x) { tt::com_release_safe(static_cast<IShellFolder_u32 *>(x)); });
                         if (tt_probe_com_slots(sf, { 8 }, false)) {
                             HWND vh = tt::locked_copy(view_mtx_, view_hwnd_);
+                            GUID iid_cm = IID_IContextMenu_u32;
                             tt::AppCall app;
-                            hr = sf->CreateViewObject(vh, IID_IContextMenu_u32, ppv);
+                            hr = sf->CreateViewObject(vh, iid_cm, ppv);
                         }
                         undo_sf.end();
                     }
@@ -3172,8 +3174,9 @@ static bool init_prop_sheet_ext(IShellPropSheetExt_u32 *ext, tt::IUnknown *pdtob
 {
     if (!tt_probe_com_slots(ext, { 0 }, false)) return false;
     IShellExtInit_u32 *init = nullptr;
+    GUID iid_sei = IID_IShellExtInit_u32;
     HRESULT qhr;
-    { tt::AppCall app; qhr = ext->QueryInterface(IID_IShellExtInit_u32, (void **)&init); }
+    { tt::AppCall app; qhr = ext->QueryInterface(iid_sei, (void **)&init); }
     if (qhr != S_OK || !init) return false;
     if (!tt_probe_com_slots(init, { 3 }, false)) {
         tt::com_release_safe(init);
@@ -4165,6 +4168,7 @@ static WINAPI void tt_Control_RunDLLW(HWND hWnd, HINSTANCE hInst, const WCHAR *p
     if (!ll || !gpa || !fl) return;
 
     HMODULE mod = nullptr;
+    WCHAR *cpl_buf = nullptr;
     WCHAR *rest_buf = nullptr;
     {
         wstr cmd;
@@ -4189,23 +4193,33 @@ static WINAPI void tt_Control_RunDLLW(HWND hWnd, HINSTANCE hInst, const WCHAR *p
             }
         }
         if (cpl.empty()) return;
+        size_t cbytes = 0;
+        if (!tt::checked_mul(cpl.size() + 1, sizeof(WCHAR), &cbytes)) return;
+        cpl_buf = (WCHAR *)tt_heap_alloc(cbytes, false);
+        if (!cpl_buf) return;
+        memcpy(cpl_buf, cpl.c_str(), cbytes);
         if (!rest.empty()) {
             size_t rbytes = 0;
-            if (!tt::checked_mul(rest.size() + 1, sizeof(WCHAR), &rbytes)) return;
-            rest_buf = (WCHAR *)malloc(rbytes);
-            if (!rest_buf) return;
+            if (!tt::checked_mul(rest.size() + 1, sizeof(WCHAR), &rbytes)) { tt_heap_free(cpl_buf); return; }
+            rest_buf = (WCHAR *)tt_heap_alloc(rbytes, false);
+            if (!rest_buf) { tt_heap_free(cpl_buf); return; }
             memcpy(rest_buf, rest.c_str(), rbytes);
         }
-        tt::UnwindUndo undo_rest_ll(rest_buf, free);
-        mod = ll(cpl.c_str());
+    }
+    {
+        tt::UnwindUndo undo_rest_ll(rest_buf, [](void *p) { if (p) tt_heap_free(p); });
+        tt::UnwindUndo undo_cpl(cpl_buf, [](void *p) { if (p) tt_heap_free(p); });
+        mod = ll(cpl_buf);
+        undo_cpl.end();
         undo_rest_ll.end();
     }
-    if (!mod) { free(rest_buf); return; }
+    tt_heap_free(cpl_buf);
+    if (!mod) { if (rest_buf) tt_heap_free(rest_buf); return; }
     {
         tt::UnwindUndo undo_mod(mod, [](void *x) {
             if (auto f = TT_BUILTIN_FN("kernel32", FreeLibrary, BOOL, HMODULE)) f((HMODULE)x);
         });
-        tt::UnwindUndo undo_rest(rest_buf, free);
+        tt::UnwindUndo undo_rest(rest_buf, [](void *p) { if (p) tt_heap_free(p); });
         auto entry = (CPLAPPLET_u32)gpa(mod, "CPlApplet");
         if (entry && tt_code_callable((const void *)entry)) {
             LONG init_ok;
@@ -4223,7 +4237,7 @@ static WINAPI void tt_Control_RunDLLW(HWND hWnd, HINSTANCE hInst, const WCHAR *p
         undo_rest.end();
         undo_mod.end();
     }
-    free(rest_buf);
+    if (rest_buf) tt_heap_free(rest_buf);
     fl(mod);
 }
 
