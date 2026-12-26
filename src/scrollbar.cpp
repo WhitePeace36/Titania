@@ -623,8 +623,13 @@ static WINAPI int tt_SetScrollPos(HWND h, int bar, int pos, BOOL redraw_now)
 static int get_pos(HWND h, int bar)
 {
     tt_window *w = tt_window_get(h);
-    if (!w && !tt_xwin_owner(h, NULL)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
-    if (w) flush_deferred_scroll(h);
+    if (!w) {
+        if (!tt_xwin_owner(h, NULL)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
+        SCROLLINFO_ got = {};
+        if (!tt_xproc_scroll_query(h, 1, (uint32_t)bar, SIF_POS, &got, sizeof got)) return 0;
+        return got.nPos;
+    }
+    flush_deferred_scroll(h);
     tt::ScopedLock l(sb_lock);
     sb_info *s = info_of(h, bar, false);
     return s ? s->pos : 0;
@@ -646,7 +651,19 @@ static BOOL get_range(HWND h, int bar, int *lo, int *hi)
     if ((lo && !tt_mem_writable(lo, sizeof *lo)) || (hi && !tt_mem_writable(hi, sizeof *hi))) {
         tt_set_last_error(ERROR_NOACCESS); return FALSE;
     }
-    if (w) flush_deferred_scroll(h);
+    if (!w) {
+        SCROLLINFO_ got = {};
+        int min = 0, max = 0;
+        if (tt_xproc_scroll_query(h, 1, (uint32_t)bar, SIF_RANGE, &got, sizeof got)) {
+            min = got.nMin; max = got.nMax;
+        } else if (tt_get_last_error() != 1447 /* ERROR_NO_SCROLLBARS */) {
+            return FALSE;
+        }
+        if (lo) *lo = min;
+        if (hi) *hi = max;
+        return TRUE;
+    }
+    flush_deferred_scroll(h);
     int min = 0, max = 0;   /* no state yet: ERROR_NO_SCROLLBARS */
     {
         tt::ScopedLock l(sb_lock);
@@ -722,9 +739,13 @@ static_assert(sizeof(SCROLLBARINFO_) == 60, "SCROLLBARINFO");
 static WINAPI BOOL tt_GetScrollBarInfo(HWND h, LONG obj, SCROLLBARINFO_ *o)
 {
     tt_window *w = tt_window_get(h);
+    if (!w && !tt_xwin_owner(h, NULL)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    if (!o) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_mem_readable(o, sizeof(DWORD)) || !tt_mem_writable(o, sizeof *o)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    DWORD cb = 0;
+    memcpy(&cb, o, sizeof cb);
+    if (cb != sizeof *o) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!w) {
-        if (!tt_xwin_owner(h, NULL)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
-        if (!o || o->cbSize != sizeof *o) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         SCROLLBARINFO_ got = {};
         if (!tt_xproc_scroll_query(h, 2, (uint32_t)obj, 0, &got, sizeof got)) return FALSE;
         *o = got;
@@ -732,7 +753,7 @@ static WINAPI BOOL tt_GetScrollBarInfo(HWND h, LONG obj, SCROLLBARINFO_ *o)
     }
     flush_deferred_scroll(h);
     int bar = obj == (LONG)0xFFFFFFFB /* OBJID_VSCROLL */ ? SB_VERT : obj == (LONG)0xFFFFFFFA /* OBJID_HSCROLL */ ? SB_HORZ : obj == (LONG)0xFFFFFFFC /* OBJID_CLIENT */ ? SB_CTL : -1;
-    if (bar < 0 || !o || o->cbSize != sizeof *o) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (bar < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (bar == SB_CTL) { tt::ScopedLock l(sb_lock); if (!info_of(h, SB_CTL, false)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } }
     memset((char *)o + 4, 0, sizeof *o - 4);
     RECT r; bool vert;

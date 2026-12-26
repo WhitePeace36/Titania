@@ -170,7 +170,7 @@ LRESULT WINAPI progress_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     case 0x0400 + 6: return set_range(h, p, (int)wp, (int)lp);   /* PBM_SETRANGE32 */
     case 0x0400 + 7: {   /* PBM_GETRANGE: wParam TRUE asks for the low limit */
-        if (lp) { ((int *)lp)[0] = p->lo; ((int *)lp)[1] = p->hi; }
+        if (lp && tt_mem_writable((void *)lp, 2 * sizeof(int))) { ((int *)lp)[0] = p->lo; ((int *)lp)[1] = p->hi; }
         return wp ? p->lo : p->hi;
     }
     case 0x0400 + 8: return p->pos;   /* PBM_GETPOS */

@@ -21,6 +21,8 @@
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/reg_list.h"
+#include "util/unwind_lock.h"
+#include "util/unwind_undo.h"
 #include "com.h"
 #include <pthread.h>
 #include <algorithm>
@@ -421,10 +423,21 @@ static WINAPI HRESULT tt_MoFreeMediaType(DMO_MEDIA_TYPE_ *pmt)
     return S_OK;
 }
 
+static void unwind_cotask_free(void *p) { if (p && !tt_unwind_ending) tt_CoTaskMemFree(p); }
+static void unwind_free_dup_mt(void *p)
+{
+    if (!p || tt_unwind_ending) return;
+    auto *mt = (DMO_MEDIA_TYPE_ *)p;
+    if (mt->pbFormat) { tt_CoTaskMemFree(mt->pbFormat); mt->pbFormat = nullptr; }
+    tt_CoTaskMemFree(mt);
+}
+
 static WINAPI HRESULT tt_MoDeleteMediaType(DMO_MEDIA_TYPE_ *pmt)
 {
     if (!pmt || !tt_mem_writable(pmt, sizeof(*pmt))) return E_POINTER;
+    tt::UnwindUndo mt_undo(pmt, unwind_cotask_free);
     tt_MoFreeMediaType(pmt);
+    mt_undo.end();
     tt_CoTaskMemFree(pmt);
     return S_OK;
 }
@@ -467,7 +480,9 @@ static WINAPI HRESULT tt_MoDuplicateMediaType(DMO_MEDIA_TYPE_ **ppmtDest, const 
     DMO_MEDIA_TYPE_ *mt = (DMO_MEDIA_TYPE_ *)tt_CoTaskMemAlloc(sizeof(DMO_MEDIA_TYPE_));
     if (!mt) return E_OUTOFMEMORY;
     memset(mt, 0, sizeof(DMO_MEDIA_TYPE_));
+    tt::UnwindUndo mt_undo(mt, unwind_free_dup_mt);
     HRESULT hr = tt_MoCopyMediaType(mt, pmtSrc);
+    mt_undo.end();
     if (hr < 0) {
         tt_CoTaskMemFree(mt);
         return hr;

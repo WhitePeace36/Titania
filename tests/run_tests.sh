@@ -7058,6 +7058,7 @@ run "test_t3_mfds_1440 (Tier 3 MF/DShow/RTWorkQ + Hunt-15 media siblings: SIB-H1
 run "test_h15_defp4_1440 (Hunt-15 Deferred P4/P5 + Tier 3 Tokens: T3-13, SIB-H15P4-20/21/22, H15J-8/9/13/14/20, H15M-20/30, H15I-6/18, H15G-23..26, SIB-H15P5-6/14)" "TEST_H15_DEFP4_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h15_defp4_1440.exe
 run "test_h15_iocp_hdr_1440 (Hunt-15 IOCP Atomic Binding, Shared Headers & Sibling Tail: H15E-3, SIB-H15-1/17, SIB-H15P6-1/3/9/15, SIB-H15P4-11, H15O-28, H15N-13)" "TEST_H15_IOCP_HDR_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 prlimit --core=1 ../titania test_h15_iocp_hdr_1440.exe
 run "test_h15g_com_1440 (Hunt-15 P4A COM/Marshal/ActCtx/CoreMessaging/PropSys: H15G-1/3/4/5/6/7/8/11/12/13/16/17/18/20/22)" "TEST_H15G_COM_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h15g_com_1440.exe
+run "test_h15n_b_1440 (Hunt-15 P6A sat B: H15N-4/14/15/16/17/18/19/20/21/22 updown, progress, scrollbar, mf_ext_asf, treeview, msdmo, usrmarshal, opcservices, ndr_ext)" "TEST_H15N_B_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h15n_b_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

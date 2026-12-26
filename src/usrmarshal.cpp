@@ -16,6 +16,8 @@
 #include "util/guest_probe.h"
 #include "util/k32_alloc.h"
 #include "util/oleaut_decl.h"
+#include "util/unwind_lock.h"
+#include "util/unwind_undo.h"
 #include <pthread.h>
 #include <unordered_set>
 #include <vector>
@@ -198,6 +200,8 @@ extern "C" WINAPI ULONG tt_WdtpInterfacePointer_UserSize(ULONG *flags, ULONG rea
     if (err) raise(err);
     return sz;
 }
+static void unwind_release_stream(void *p) { if (p && !tt_unwind_ending) ((IStream_ *)p)->Release(); }
+
 static void wdtp_marshal_w(ULONG *flags, ULONG real_flags, WireWrite &ww, tt::IUnknown *unk, const GUID &iid)
 {
     (void)flags;
@@ -205,7 +209,12 @@ static void wdtp_marshal_w(ULONG *flags, ULONG real_flags, WireWrite &ww, tt::IU
     if (!unk) return;   /* Windows writes nothing and raises nothing for a null interface (ole32:usrmarshal.c:705-708) */
     IStream_ *st = tt_create_memory_stream();
     if (!st) { ww.fail(RPC_X_NO_MEMORY); return; }
-    HRESULT hr = api<marshal_t>("ole32", "CoMarshalInterface")(st, iid, unk, real_flags & 0xFFFF, nullptr, 0 /* MSHLFLAGS_NORMAL */);
+    HRESULT hr;
+    {
+        tt::UnwindUndo st_undo(st, unwind_release_stream);
+        hr = api<marshal_t>("ole32", "CoMarshalInterface")(st, iid, unk, real_flags & 0xFFFF, nullptr, 0 /* MSHLFLAGS_NORMAL */);
+        st_undo.end();
+    }
     if (hr < 0) { st->Release(); ww.fail((DWORD)hr); return; }
     uint64_t size = 0;
     if (st->Seek(0, 1, &size) < 0 || st->Seek(0, 0, nullptr) < 0) { st->Release(); ww.fail(RPC_X_BAD_STUB_DATA); return; }
@@ -241,7 +250,12 @@ static void wdtp_unmarshal_w(ULONG *flags, Wire &w, tt::IUnknown **unk, const GU
     if (size && (st->Write(w.p, size, &put_n) < 0 || put_n != size)) { st->Release(); w.fail(RPC_X_BAD_STUB_DATA); return; }
     st->Seek(0, 0, nullptr);
     tt::IUnknown *old = *unk, *got = nullptr;
-    HRESULT hr = api<unmarshal_t>("ole32", "CoUnmarshalInterface")(st, iid, (void **)&got);
+    HRESULT hr;
+    {
+        tt::UnwindUndo st_undo(st, unwind_release_stream);
+        hr = api<unmarshal_t>("ole32", "CoUnmarshalInterface")(st, iid, (void **)&got);
+        st_undo.end();
+    }
     st->Release();
     w.p += size;
     if (hr < 0) { w.fail((DWORD)hr); return; }

@@ -337,7 +337,8 @@ LRESULT WINAPI updown_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x031A: invalidate(h); return 0;   /* WM_THEMECHANGED */
     case 0x000F: case 0x0318: paint_with(h, wp, [&](HDC dc) { paint(u, dc); }); return 0;
     case 0x0113: {   /* WM_TIMER */
-        if (wp == TIMER_AUTOPRESS) { kill_timer(h, TIMER_AUTOPRESS); u->flags &= ~(FLAG_PRESSED | FLAG_INCR | FLAG_DECR); invalidate(h); }
+        if (wp == TIMER_AUTOPRESS) { kill_timer(h, TIMER_AUTOPRESS); u->flags &= ~(FLAG_PRESSED | FLAG_INCR | FLAG_DECR); invalidate(h); return 0; }
+        if (wp != TIMER_AUTOREPEAT && wp != TIMER_ACCEL) return 0;
         auto accel_delay_ms = [](UINT nsec) -> UINT {
             uint64_t ms = (uint64_t)nsec * 1000ull + 1ull;
             return ms > 0x7FFFFFFFull ? 0x7FFFFFFFu : (UINT)ms;
@@ -350,10 +351,10 @@ LRESULT WINAPI updown_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             set_timer(h, TIMER_ACCEL, delay);
         }
         if (u->flags & FLAG_MOUSEIN) {
-            int step = u->accel_index == -1 ? 1 : (int)u->accel[(size_t)u->accel_index].nInc;
+            int step = (u->accel_index >= 0 && (size_t)u->accel_index < u->accel.size()) ? (int)u->accel[(size_t)u->accel_index].nInc : 1;
             do_action(u, step, u->flags & (FLAG_INCR | FLAG_DECR));
             if (!ref.alive()) return 0;
-            if (u->accel_index != -1 && u->accel_index < (int)u->accel.size() - 1) {
+            if (u->accel_index >= 0 && (size_t)u->accel_index + 1 < u->accel.size()) {
                 kill_timer(h, TIMER_ACCEL);
                 u->accel_index++;
                 set_timer(h, TIMER_ACCEL, accel_delay_ms(u->accel[(size_t)u->accel_index].nSec));
@@ -381,7 +382,7 @@ LRESULT WINAPI updown_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         int arrow = m == 0x02A3 ? 0 : arrow_at(u, pt);
         u->flags &= ~(FLAG_MOUSEIN | FLAG_INCR | FLAG_DECR);
         if (arrow) u->flags |= FLAG_MOUSEIN | arrow;
-        else if (u->accel_index != -1) u->accel_index = 0;
+        else if (u->accel_index != -1) u->accel_index = u->accel.empty() ? -1 : 0;
         if (m == 0x0201) {
             if (u->buddy_type == BUDDY_EDIT) {
                 set_focus(u->buddy);
@@ -412,12 +413,13 @@ LRESULT WINAPI updown_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return (LRESULT)u->accel.size();
     }
     case 0x0400 + 107: {   /* UDM_SETACCEL */
-        if (!wp) { u->accel.clear(); return TRUE; }
+        if (!wp) { u->accel.clear(); u->accel_index = -1; return TRUE; }
         size_t bytes = 0;
         if (!lp || wp > 4096 || !tt::checked_mul((size_t)wp, sizeof(UDACCEL_), &bytes) ||
             !tt_mem_readable((const void *)lp, bytes))
             return FALSE;
         u->accel.assign((const UDACCEL_ *)lp, (const UDACCEL_ *)lp + wp);
+        if (u->accel_index >= (int)u->accel.size()) u->accel_index = (int)u->accel.size() - 1;
         return TRUE;
     }
     case 0x0400 + 110: return u->base;   /* UDM_GETBASE */

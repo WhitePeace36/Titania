@@ -15,6 +15,7 @@
 #include "orpc.h"
 #include "util/code_ptr.h"
 #include "util/com_slots.h"
+#include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include <algorithm>
 #include <new>
@@ -1536,6 +1537,24 @@ static void init_mes_stub_msg(MIDL_STUB_MESSAGE_ &sm, RPC_MESSAGE_ &rm, const MI
     sm.IsClient = is_client ? 1 : 0;
 }
 
+struct MesDynUndo {
+    char *buf;
+    void (WINAPI *pfnFree)(void *);
+};
+static void free_mes_dyn(char *buf, void (WINAPI *pfnFree)(void *))
+{
+    if (!buf) return;
+    if (pfnFree && tt_code_callable((const void *)pfnFree)) { tt::AppCall app; pfnFree(buf); }
+    else if (!pfnFree) tt_heap_free(buf);
+}
+static void unwind_free_mes_dyn(void *p)
+{
+    auto *u = (MesDynUndo *)p;
+    if (!u) return;
+    if (!tt_unwind_ending && u->buf) free_mes_dyn(u->buf, u->pfnFree);
+    delete u;
+}
+
 static DWORD mes_encode_one(MesHandle *h, const MIDL_STUB_DESC_ *desc, const uint8_t *fmt, const void *obj)
 {
     MIDL_STUB_MESSAGE_ sm;
@@ -1592,12 +1611,19 @@ static DWORD mes_encode_one(MesHandle *h, const MIDL_STUB_DESC_ *desc, const uin
     p += 8;
     sm.Buffer = sm.BufferStart = p;
     sm.BufferEnd = p + payload_len;
-    err = eng_marshal_err(&sm, (unsigned char *)obj, fmt, false, false);
+    MesDynUndo *dyn_ctx = nullptr;
+    if (new_dyn) {
+        dyn_ctx = new (std::nothrow) MesDynUndo{ new_dyn, desc->pfnFree };
+        if (!dyn_ctx) { free_mes_dyn(new_dyn, desc->pfnFree); return RPC_S_OUT_OF_MEMORY; }
+    }
+    {
+        tt::UnwindUndo dyn_undo(dyn_ctx, unwind_free_mes_dyn);
+        err = eng_marshal_err(&sm, (unsigned char *)obj, fmt, false, false);
+        dyn_undo.end();
+    }
+    delete dyn_ctx;
     if (err) {
-        if (new_dyn) {
-            if (desc->pfnFree && tt_code_callable((const void *)desc->pfnFree)) { tt::AppCall app; desc->pfnFree(new_dyn); }
-            else if (!desc->pfnFree) tt_heap_free(new_dyn);
-        }
+        free_mes_dyn(new_dyn, desc->pfnFree);
         return err;
     }
     /* Commit state only after marshal succeeded; publish new_dyn before freeing old_dyn */
@@ -1606,10 +1632,7 @@ static DWORD mes_encode_one(MesHandle *h, const MIDL_STUB_DESC_ *desc, const uin
         char *old_dyn = (h->encoded_size && *h->encoded_size) ? *h->dyn_buf : nullptr;
         *h->dyn_buf = new_dyn;
         if (h->encoded_size) *h->encoded_size += total;
-        if (old_dyn) {
-            if (desc->pfnFree && tt_code_callable((const void *)desc->pfnFree)) { tt::AppCall app; desc->pfnFree(old_dyn); }
-            else if (!desc->pfnFree) tt_heap_free(old_dyn);
-        }
+        free_mes_dyn(old_dyn, desc->pfnFree);
     } else if (h->style == MES_INCREMENTAL_HANDLE_) {
         if (!h->write_fn || !tt_code_callable((const void *)h->write_fn)) return RPC_S_INVALID_ARG;
         tt::AppCall app;
@@ -1864,7 +1887,11 @@ static DWORD mes_proc_encode_decode(void *handle, const MIDL_STUB_DESC_ *desc, c
         /* In MIDL proc pickling, handle is arg 0 (at offset 0), caller params start at stack_off - sizeof(void*) in frame */
         uint16_t rel_off = stack_off >= sizeof(void *) ? (uint16_t)(stack_off - sizeof(void *)) : stack_off;
         uint8_t *slot = frame + rel_off;
-        void *target = is_sref ? *(void **)slot : (void *)slot;
+        void *target = (void *)slot;
+        if (is_sref) {
+            if (!tt_mem_readable(slot, sizeof(void *))) return RPC_S_INVALID_ARG;
+            memcpy(&target, slot, sizeof(target));
+        }
         if (!target) continue;
         uint8_t base_fmt[2] = { (uint8_t)(type_off & 0xFFu), FC_END };
         const uint8_t *tf = is_base ? base_fmt : (types ? types + type_off : nullptr);

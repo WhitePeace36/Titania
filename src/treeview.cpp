@@ -379,17 +379,20 @@ RECT text_rect(treeview *t, node *n, int row)
     int h = item_height(t), x = item_x(t, n) + state_w(t) + image_w(t), y = (row - t->top) * h;
     int w = (!n->cb && n->cached_w >= 0) ? n->cached_w : -1;
     if (w < 0) {
+        std::u16string txt = text_of(t, n);   /* TVN_GETDISPINFO runs before acquiring HDC/HFONT (SEH unwind safe) */
         w = 0;
-        window_dc d(t->hwnd, false);
-        if (d.dc) {
-            gdi g(d.dc);
-            HANDLE base = t->font ? t->font : default_font();
-            HANDLE bold = (n->state & TVIS_BOLD) ? make_bold_font(base) : nullptr;
-            HANDLE o = g.select(bold ? bold : base);
-            w = g.width(text_of(t, n)) + 4;
-            g.select(o);
-            if (bold) { UI("gdi32", DeleteObject, BOOL (WINAPI *)(HANDLE)); DeleteObject_(bold); }
-            if (!t->dead && item_of(t, n) && !n->cb) set_cached_w(n, w);
+        if (!t->dead && item_of(t, n)) {
+            window_dc d(t->hwnd, false);
+            if (d.dc) {
+                gdi g(d.dc);
+                HANDLE base = t->font ? t->font : default_font();
+                HANDLE bold = (n->state & TVIS_BOLD) ? make_bold_font(base) : nullptr;
+                HANDLE o = g.select(bold ? bold : base);
+                w = g.width(txt) + 4;
+                g.select(o);
+                if (bold) { UI("gdi32", DeleteObject, BOOL (WINAPI *)(HANDLE)); DeleteObject_(bold); }
+                if (!n->cb) set_cached_w(n, w);
+            }
         }
     }
     return { x, y, x + w, y + h };

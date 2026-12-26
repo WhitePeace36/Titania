@@ -1238,12 +1238,14 @@ public:
     HRESULT WINAPI GetRelationshipsContentStream(IStream_ **stream) override
     {
         if (!probe_out(stream)) return E_POINTER;
+        tt::CallRefs refs;
         std::vector<OpcRelationshipObj *> snap;
         {
             tt::ScopedLock l(lock_);
             snap = rels_;
             for (auto *r : snap) r->retain();
         }
+        for (auto *r : snap) refs.hold(r);
         std::string xml = "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
                           "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">";
         for (auto *r : snap) {
@@ -1257,7 +1259,6 @@ public:
             append_xml_escaped(xml, tt_u16_to_utf8(tgt));
             if (r->mode() == OPC_URI_TARGET_MODE_EXTERNAL_) xml.append("\" TargetMode=\"External\"/>");
             else xml.append("\"/>");
-            r->Release();
         }
         xml.append("</Relationships>");
         auto *sb = new (std::nothrow) SharedBuf();
