@@ -22,11 +22,15 @@
 #include "util/code_ptr.h"
 #include "util/copy_over.h"
 #include "util/fnv1a.h"
+#include "util/guest_copy.h"
+#include "util/peek_len.h"
 #include "util/reg_list.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <sys/stat.h>
@@ -56,8 +60,6 @@ namespace {
 /* ------------------------------------------------------------------ constants & structs */
 
 constexpr unsigned MAX_PATH_ = 260;
-constexpr size_t MAX_ADV_STR = 65536;
-constexpr size_t MAX_LIST_CHARS = 1u << 20;
 
 constexpr LONG HR_S_OK = 0;
 constexpr LONG HR_S_FALSE = 1;
@@ -279,22 +281,44 @@ template <class F> F adv(const char *n) { return api<F>("advapi32", n); }
 template <class F> F sp(const char *n) { return api<F>("setupapi", n); }
 DWORD last_err() { return k32<DWORD (WINAPI *)(void)>("GetLastError")(); }
 
-bool probe_wstr(const WCHAR *s, ustr &out, size_t max_chars = MAX_ADV_STR)
+bool probe_wstr(const WCHAR *s, ustr &out)
 {
     if (!s) { out.clear(); return true; }
     size_t n = 0;
-    if (!tt_safe_wcsnlen(s, max_chars, &n) || n >= max_chars) return false;
-    out.assign((const char16_t *)s, n);
+    if (!tt_peek_len(s, &n)) return false;
+    size_t bytes = 0;
+    if (!tt::checked_mul(n, sizeof(WCHAR), &bytes)) return false;
+    tt::TryBuf tmp;
+    if (bytes) {
+        WCHAR chunk[512];
+        for (size_t off = 0; off < n; ) {
+            size_t take = std::min<size_t>(512, n - off);
+            if (!tt_peek_copy(chunk, s + off, take * sizeof(WCHAR))) return false;
+            if (!tmp.append(chunk, take * sizeof(WCHAR))) return false;
+            off += take;
+        }
+    }
+    out.assign(reinterpret_cast<const char16_t *>(tmp.data()), n);
     return true;
 }
 
-bool probe_astr(const char *s, ustr &out, size_t max_chars = MAX_ADV_STR)
+bool probe_astr(const char *s, ustr &out)
 {
     if (!s) { out.clear(); return true; }
     size_t n = 0;
-    if (!tt_safe_strnlen(s, 1, max_chars, &n) || n >= max_chars) return false;
-    std::string a(s, n);
-    out = ansi_to_u16(a.c_str());
+    if (!tt_peek_len(s, &n)) return false;
+    tt::TryBuf tmp;
+    if (n) {
+        char chunk[1024];
+        for (size_t off = 0; off < n; ) {
+            size_t take = std::min<size_t>(sizeof chunk, n - off);
+            if (!tt_peek_copy(chunk, s + off, take)) return false;
+            if (!tmp.append(chunk, take)) return false;
+            off += take;
+        }
+    }
+    if (!tmp.append("", 1)) return false;
+    out = ansi_to_u16(tmp.data());
     return true;
 }
 
@@ -303,16 +327,15 @@ bool probe_wmultisz(const WCHAR *s, std::vector<ustr> &out)
     out.clear();
     if (!s) return true;
     const WCHAR *p = s;
-    size_t total = 0;
-    while (total < MAX_LIST_CHARS) {
-        size_t len = 0, rem = MAX_LIST_CHARS - total;
-        if (!tt_safe_wcsnlen(p, rem, &len) || len >= rem) return false;
+    for (;;) {
+        size_t len = 0;
+        if (!tt_peek_len(p, &len)) return false;
         if (len == 0) return true;
-        out.emplace_back((const char16_t *)p, len);
+        ustr elem;
+        if (!probe_wstr(p, elem)) return false;
+        out.push_back(std::move(elem));
         p += len + 1;
-        total += len + 1;
     }
-    return false;
 }
 
 bool probe_amultisz(const char *s, std::vector<ustr> &out)
@@ -320,17 +343,15 @@ bool probe_amultisz(const char *s, std::vector<ustr> &out)
     out.clear();
     if (!s) return true;
     const char *p = s;
-    size_t total = 0;
-    while (total < MAX_LIST_CHARS) {
-        size_t len = 0, rem = MAX_LIST_CHARS - total;
-        if (!tt_safe_strnlen(p, 1, rem, &len) || len >= rem) return false;
+    for (;;) {
+        size_t len = 0;
+        if (!tt_peek_len(p, &len)) return false;
         if (len == 0) return true;
-        std::string a(p, len);
-        out.push_back(ansi_to_u16(a.c_str()));
+        ustr elem;
+        if (!probe_astr(p, elem)) return false;
+        out.push_back(std::move(elem));
         p += len + 1;
-        total += len + 1;
     }
-    return false;
 }
 
 ustr fold(const ustr &s)
@@ -605,11 +626,12 @@ ustr get_custom_dest_dir(void *hinf, const ustr &sec_name)
         auto reg_close = adv<LONG (WINAPI *)(HKEY)>("RegCloseKey");
         if (reg_open(root, wc(key), 0, 0x20019 /* KEY_READ */, &hk) == 0 && hk) {
             DWORD type = 0, sz = 0;
-            if (reg_query(hk, wc(val), nullptr, &type, nullptr, &sz) == 0 && sz >= sizeof(WCHAR) && sz <= 65536) {
-                std::vector<WCHAR> buf(sz / sizeof(WCHAR) + 1, 0);
-                if (reg_query(hk, wc(val), nullptr, &type, (BYTE *)buf.data(), &sz) == 0) {
+            if (reg_query(hk, wc(val), nullptr, &type, nullptr, &sz) == 0 && sz >= sizeof(WCHAR)) {
+                size_t nch = (size_t)sz / sizeof(WCHAR) + 2;
+                std::unique_ptr<WCHAR[]> buf(new (std::nothrow) WCHAR[nch]());
+                if (buf && reg_query(hk, wc(val), nullptr, &type, (BYTE *)buf.get(), &sz) == 0) {
                     reg_close(hk);
-                    return wz(buf.data());
+                    return wz(buf.get());
                 }
             }
             reg_close(hk);
@@ -834,11 +856,14 @@ bool canonicalize_del_path(const ustr &raw, ustr &full_out)
 {
     auto get_full = k32<DWORD (WINAPI *)(const WCHAR *, DWORD, WCHAR *, WCHAR **)>("GetFullPathNameW");
     DWORD need = get_full(wc(raw), 0, nullptr, nullptr);
-    if (!need || need > MAX_ADV_STR) return false;
-    std::vector<WCHAR> buf(need + 1, 0);
-    DWORD got = get_full(wc(raw), need + 1, buf.data(), nullptr);
-    if (!got || got > need) return false;
-    full_out.assign((const char16_t *)buf.data(), got);
+    if (!need) return false;
+    size_t cap = (size_t)need + 1;
+    if (cap > UINT32_MAX) return false;
+    std::unique_ptr<WCHAR[]> buf(new (std::nothrow) WCHAR[cap]());
+    if (!buf) return false;
+    DWORD got = get_full(wc(raw), (DWORD)cap, buf.get(), nullptr);
+    if (!got || got >= cap) return false;
+    full_out.assign((const char16_t *)buf.get(), got);
     return true;
 }
 
@@ -1305,11 +1330,19 @@ LONG file_save_restore_impl(const std::vector<ustr> *files, const ustr *dir, con
     if (files && !files->empty()) {
         targets = *files;
     } else {
-        std::vector<WCHAR> keys(32768, 0);
-        DWORD n = get_ini((const WCHAR *)sec, nullptr, (const WCHAR *)u"", keys.data(), (DWORD)keys.size(), wc(ini));
+        size_t cap = 4096;
+        std::unique_ptr<WCHAR[]> keys;
+        DWORD n = 0;
+        for (;;) {
+            keys.reset(new (std::nothrow) WCHAR[cap]());
+            if (!keys) return HR_E_OUTOFMEMORY;
+            n = get_ini((const WCHAR *)sec, nullptr, (const WCHAR *)u"", keys.get(), (DWORD)cap, wc(ini));
+            if (n < cap - 2 || cap >= 0x40000000u) break;
+            cap *= 2;
+        }
         size_t i = 0;
         while (i < n && keys[i]) {
-            ustr k = wz(keys.data() + i);
+            ustr k = wz(keys.get() + i);
             if (!k.empty()) targets.push_back(k);
             i += k.size() + 1;
         }
@@ -1687,18 +1720,19 @@ WINAPI LONG tt_advpack_user_inst_wrapper_w(HANDLE hwnd, HANDLE hinst, WCHAR *par
     DWORD type = 0, sz = 0;
     LONG hr = HR_S_OK;
     if (reg_query(gkey, (const WCHAR *)u"RealStubPath", nullptr, &type, nullptr, &sz) == 0 &&
-        (type == 1 /* REG_SZ */ || type == 2 /* REG_EXPAND_SZ */) && sz >= sizeof(WCHAR) && sz <= 65536) {
-        std::vector<WCHAR> buf(sz / sizeof(WCHAR) + 2, 0);
-        if (reg_query(gkey, (const WCHAR *)u"RealStubPath", nullptr, &type, (BYTE *)buf.data(), &sz) == 0 &&
+        (type == 1 /* REG_SZ */ || type == 2 /* REG_EXPAND_SZ */) && sz >= sizeof(WCHAR)) {
+        size_t nch = (size_t)sz / sizeof(WCHAR) + 2;
+        std::unique_ptr<WCHAR[]> buf(new (std::nothrow) WCHAR[nch]());
+        if (buf && reg_query(gkey, (const WCHAR *)u"RealStubPath", nullptr, &type, (BYTE *)buf.get(), &sz) == 0 &&
             (type == 1 || type == 2) && sz >= sizeof(WCHAR) && buf[0]) {
-            buf[std::min<size_t>(sz / sizeof(WCHAR), buf.size() - 1)] = 0;
-            ustr cmd = wz(buf.data());
+            buf[std::min<size_t>(sz / sizeof(WCHAR), nch - 1)] = 0;
+            ustr cmd = wz(buf.get());
             if (type == 2 /* REG_EXPAND_SZ */) {
                 auto exp = k32<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD)>("ExpandEnvironmentStringsW");
                 DWORD need = exp(wc(cmd), nullptr, 0);
-                if (need > 0 && need <= 32768) {
-                    std::vector<WCHAR> eb(need, 0);
-                    if (exp(wc(cmd), eb.data(), need)) cmd = wz(eb.data());
+                if (need > 0) {
+                    std::unique_ptr<WCHAR[]> eb(new (std::nothrow) WCHAR[need]());
+                    if (eb && exp(wc(cmd), eb.get(), need)) cmd = wz(eb.get());
                 }
             }
             hr = launch_exe_w(cmd, nullptr, nullptr);
@@ -1736,18 +1770,19 @@ WINAPI LONG tt_advpack_user_uninst_wrapper_w(HANDLE hwnd, HANDLE hinst, WCHAR *p
     DWORD type = 0, sz = 0;
     LONG hr = HR_S_OK;
     if (reg_query(gkey, (const WCHAR *)u"RealStubPath", nullptr, &type, nullptr, &sz) == 0 &&
-        (type == 1 /* REG_SZ */ || type == 2 /* REG_EXPAND_SZ */) && sz >= sizeof(WCHAR) && sz <= 65536) {
-        std::vector<WCHAR> buf(sz / sizeof(WCHAR) + 2, 0);
-        if (reg_query(gkey, (const WCHAR *)u"RealStubPath", nullptr, &type, (BYTE *)buf.data(), &sz) == 0 &&
+        (type == 1 /* REG_SZ */ || type == 2 /* REG_EXPAND_SZ */) && sz >= sizeof(WCHAR)) {
+        size_t nch = (size_t)sz / sizeof(WCHAR) + 2;
+        std::unique_ptr<WCHAR[]> buf(new (std::nothrow) WCHAR[nch]());
+        if (buf && reg_query(gkey, (const WCHAR *)u"RealStubPath", nullptr, &type, (BYTE *)buf.get(), &sz) == 0 &&
             (type == 1 || type == 2) && sz >= sizeof(WCHAR) && buf[0]) {
-            buf[std::min<size_t>(sz / sizeof(WCHAR), buf.size() - 1)] = 0;
-            ustr cmd = wz(buf.data());
+            buf[std::min<size_t>(sz / sizeof(WCHAR), nch - 1)] = 0;
+            ustr cmd = wz(buf.get());
             if (type == 2 /* REG_EXPAND_SZ */) {
                 auto exp = k32<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD)>("ExpandEnvironmentStringsW");
                 DWORD need = exp(wc(cmd), nullptr, 0);
-                if (need > 0 && need <= 32768) {
-                    std::vector<WCHAR> eb(need, 0);
-                    if (exp(wc(cmd), eb.data(), need)) cmd = wz(eb.data());
+                if (need > 0) {
+                    std::unique_ptr<WCHAR[]> eb(new (std::nothrow) WCHAR[need]());
+                    if (eb && exp(wc(cmd), eb.get(), need)) cmd = wz(eb.get());
                 }
             }
             hr = launch_exe_w(cmd, nullptr, nullptr);
@@ -2244,7 +2279,7 @@ WINAPI LONG tt_RegInstallW(HANDLE hmod, const WCHAR *section, const STRTABLEW_ *
     }
 
     if (table && tbl.cEntries > 0) {
-        if (tbl.cEntries > 65536 || !tbl.pse) { drop_ini(); return HR_E_INVALIDARG; }
+        if (!tbl.pse) { drop_ini(); return HR_E_INVALIDARG; }
         size_t bytes = 0;
         if (!tt::checked_mul((size_t)tbl.cEntries, sizeof(STRENTRYW_), &bytes) || !tt_mem_readable(tbl.pse, bytes)) {
             drop_ini();
@@ -2281,25 +2316,25 @@ WINAPI LONG tt_RegInstallA(HANDLE hmod, const char *section, const STRTABLEA_ *t
     if (!tt_mem_readable(table, sizeof(*table))) return HR_E_INVALIDARG;
     STRTABLEA_ tbl{};
     memcpy(&tbl, table, sizeof(tbl));
-    if (tbl.cEntries > 65536) return HR_E_INVALIDARG;
-    std::vector<ustr> names, vals;
-    std::vector<STRENTRYW_> entries;
+    std::unique_ptr<ustr[]> names, vals;
+    std::unique_ptr<STRENTRYW_[]> entries;
     if (tbl.cEntries > 0) {
         size_t bytes = 0;
         if (!tbl.pse || !tt::checked_mul((size_t)tbl.cEntries, sizeof(STRENTRYA_), &bytes) || !tt_mem_readable(tbl.pse, bytes))
             return HR_E_INVALIDARG;
-        names.resize(tbl.cEntries);
-        vals.resize(tbl.cEntries);
-        entries.resize(tbl.cEntries);
+        names.reset(new (std::nothrow) ustr[tbl.cEntries]);
+        vals.reset(new (std::nothrow) ustr[tbl.cEntries]);
+        entries.reset(new (std::nothrow) STRENTRYW_[tbl.cEntries]);
+        if (!names || !vals || !entries) return HR_E_OUTOFMEMORY;
         for (DWORD i = 0; i < tbl.cEntries; i++) {
             STRENTRYA_ ent = tbl.pse[i];
             if (!probe_astr(ent.pszName, names[i]) || !probe_astr(ent.pszValue, vals[i]))
                 return HR_E_INVALIDARG;
-            entries[i].pszName = (WCHAR *)wc(names[i]);
-            entries[i].pszValue = (WCHAR *)wc(vals[i]);
+            entries[i].pszName = ent.pszName ? (WCHAR *)wc(names[i]) : nullptr;
+            entries[i].pszValue = ent.pszValue ? (WCHAR *)wc(vals[i]) : nullptr;
         }
     }
-    STRTABLEW_ wt = { tbl.cEntries, entries.empty() ? nullptr : entries.data() };
+    STRTABLEW_ wt = { tbl.cEntries, entries ? entries.get() : nullptr };
     return tt_RegInstallW(hmod, section ? wc(sec) : nullptr, &wt);
 }
 
@@ -2338,10 +2373,12 @@ bool reg_read_sz(HKEY hk, const char16_t *vname, ustr &out)
 {
     auto reg_query = adv<LONG (WINAPI *)(HKEY, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *)>("RegQueryValueExW");
     DWORD type = 0, sz = 0;
-    if (reg_query(hk, (const WCHAR *)vname, nullptr, &type, nullptr, &sz) != 0 || sz > 65536) return false;
-    std::vector<WCHAR> buf(sz / sizeof(WCHAR) + 2, 0);
-    if (reg_query(hk, (const WCHAR *)vname, nullptr, &type, (BYTE *)buf.data(), &sz) != 0) return false;
-    out = wz(buf.data());
+    if (reg_query(hk, (const WCHAR *)vname, nullptr, &type, nullptr, &sz) != 0) return false;
+    size_t nch = (size_t)sz / sizeof(WCHAR) + 2;
+    std::unique_ptr<WCHAR[]> buf(new (std::nothrow) WCHAR[nch]());
+    if (!buf) return false;
+    if (reg_query(hk, (const WCHAR *)vname, nullptr, &type, (BYTE *)buf.get(), &sz) != 0) return false;
+    out = wz(buf.get());
     return true;
 }
 

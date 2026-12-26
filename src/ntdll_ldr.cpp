@@ -22,6 +22,7 @@
 #include "util/fd_io.h"
 #include "util/guest_array.h"
 #include "util/guest_copy.h"
+#include "util/peek_len.h"
 #include "util/host_name.h"
 #include "util/pe_view.h"
 #include "util/pe_res.h"
@@ -31,6 +32,7 @@
 #include "module_lookup.h"
 #include "nls.h"
 #include <algorithm>
+#include <memory>
 #include <stdio.h>
 #include <string>
 #include <sys/mman.h>
@@ -364,9 +366,9 @@ static WINAPI NTSTATUS tt_LdrGetDllPath(const WCHAR *module, ULONG flags, WCHAR 
     if (module) {
         size_t mlen = 0;
         tt_peek_fault_vm = 0;
-        if (!tt_safe_wcsnlen(module, 32768, &mlen))
+        if (!tt_peek_len(module, &mlen))
             return tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001 /* STATUS_GUARD_PAGE_VIOLATION */ : ST_ACCESS_VIOLATION;
-        tt::guest_array<WCHAR, 260> mbuf(mlen + 1);
+        tt::guest_array<WCHAR, 128> mbuf(mlen + 1);
         if (!mbuf.p) return ST_NO_MEMORY;
         tt_peek_fault_vm = 0;
         if (!mbuf.read(module, mlen))
@@ -395,11 +397,19 @@ static WINAPI NTSTATUS tt_LdrGetDllPath(const WCHAR *module, ULONG flags, WCHAR 
     API(gph, "kernel32", GetProcessHeap, HANDLE (WINAPI *GetProcessHeap_t)(void));
     API(halloc, "ntdll", RtlAllocateHeap, void *(WINAPI *RtlAllocateHeap_t)(HANDLE, ULONG, SIZE_T));
 
-    WCHAR sys[512] = {}, win[512] = {}, dlldir[1024] = {};
-    UINT sys_n = gsys ? gsys(sys, 512) : 0;
-    UINT win_n = gwin ? gwin(win, 512) : 0;
-    DWORD dll_n = gdll ? gdll(1024, dlldir) : 0;
-    if (dll_n >= 1024) dll_n = 0;
+    auto query_dir = [](auto call) -> std::u16string {
+        WCHAR tmp[260] = {};
+        DWORD n = call(tmp, 260);
+        if (!n) return {};
+        if (n < 260) return std::u16string((const char16_t *)tmp, n);
+        std::unique_ptr<WCHAR[]> dyn(new (std::nothrow) WCHAR[(size_t)n + 1]);
+        if (!dyn) return {};
+        DWORD n2 = call(dyn.get(), n + 1);
+        return (n2 && n2 <= n) ? std::u16string((const char16_t *)dyn.get(), n2) : std::u16string();
+    };
+    std::u16string sys = gsys ? query_dir([&](WCHAR *p, DWORD c) -> DWORD { return gsys(p, c); }) : std::u16string();
+    std::u16string win = gwin ? query_dir([&](WCHAR *p, DWORD c) -> DWORD { return gwin(p, c); }) : std::u16string();
+    std::u16string dlldir = gdll ? query_dir([&](WCHAR *p, DWORD c) -> DWORD { return gdll(c, p); }) : std::u16string();
 
     std::u16string app_dir;
     {
@@ -429,25 +439,23 @@ static WINAPI NTSTATUS tt_LdrGetDllPath(const WCHAR *module, ULONG flags, WCHAR 
                     }
                 }
             }
-            if (dll_n) {
-                std::u16string dd((const char16_t *)dlldir, dll_n);
+            if (!dlldir.empty()) {
                 bool dup = false;
-                for (const auto &s : seen_user) if (same_wdir(s, dd)) { dup = true; break; }
-                if (!dup) append_search_dir(result, dd);
+                for (const auto &s : seen_user) if (same_wdir(s, dlldir)) { dup = true; break; }
+                if (!dup) append_search_dir(result, dlldir);
             }
         }
-        if ((eff & kSysDir) && sys_n) append_search_dir(result, std::u16string((const char16_t *)sys, sys_n));
+        if ((eff & kSysDir) && !sys.empty()) append_search_dir(result, sys);
     } else {
         if ((flags & kAltered) && !mod_dir.empty()) append_search_dir(result, mod_dir);
         else append_search_dir(result, app_dir);
-        if (dll_n) append_search_dir(result, std::u16string((const char16_t *)dlldir, dll_n));
-        if (sys_n) append_search_dir(result, std::u16string((const char16_t *)sys, sys_n));
-        if (win_n) {
-            std::u16string wdir((const char16_t *)win, win_n);
-            append_search_dir(result, wdir + u"\\system");
-            append_search_dir(result, wdir);
+        if (!dlldir.empty()) append_search_dir(result, dlldir);
+        if (!sys.empty()) append_search_dir(result, sys);
+        if (!win.empty()) {
+            append_search_dir(result, win + u"\\system");
+            append_search_dir(result, win);
         }
-        if (!dll_n) append_search_dir(result, u".");
+        if (dlldir.empty()) append_search_dir(result, u".");
         if (genv) {
             static const WCHAR kPathVar[] = { 'P', 'A', 'T', 'H', 0 };
             DWORD pn = genv(kPathVar, nullptr, 0);
@@ -873,7 +881,7 @@ NTSTATUS walk_pe_imports_fd(int fd, const FdPeHdr &pe, void (WINAPI *cb)(void *,
     if (!pe.imp_rva || !pe.imp_sz) return ST_SUCCESS;
     uint64_t imp_off = pe_fd_rva_to_off(pe, pe.imp_rva, 0u);
     if (imp_off == (uint64_t)-1) return ST_SUCCESS;
-    uint8_t dbuf[4080]; /* 204 * 20-byte IMAGE_IMPORT_DESCRIPTOR batch */
+    uint8_t dbuf[1020]; /* 51 * 20-byte IMAGE_IMPORT_DESCRIPTOR batch */
     uint64_t d_cur = imp_off;
     bool imp_done = false;
     while (!imp_done && d_cur <= pe.file_size && pe.file_size - d_cur >= 20u) {
@@ -919,7 +927,7 @@ NTSTATUS walk_pe_imports_fd(int fd, const FdPeHdr &pe, void (WINAPI *cb)(void *,
                     size_t stride = pe.is_pe64 ? 8u : 4u;
                     std::string dll_low(dll_buf.data(), dll_buf.size() - 1u);
                     for (char &c : dll_low) if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
-                    uint8_t tbuf[4096];
+                    uint8_t tbuf[1024];
                     uint64_t cur = t_off;
                     bool done = false;
                     while (!done && cur <= pe.file_size && pe.file_size - cur >= stride) {
@@ -1925,9 +1933,10 @@ static WINAPI NTSTATUS tt_RtlDosApplyFileIsolationRedirection_Ustr(
         static_assert(sizeof(ACTCTX_SECTION_KEYED_DATA_) == (TT_64 ? 112 : 64), "ACTCTX_SECTION_KEYED_DATA ABI");
         {
             char *q8 = tt_w2u((const WCHAR *)query.c_str(), -1);
-            char unix_out[4096];
-            if (q8 && tt_sxs_find_dll(nullptr, q8, unix_out, sizeof unix_out, nullptr)) {
-                std::string wp = tt_host_to_dos_path(unix_out);
+            constexpr size_t kUnixOut = 4096;
+            std::unique_ptr<char[]> unix_out(new (std::nothrow) char[kUnixOut]);
+            if (q8 && unix_out && tt_sxs_find_dll(nullptr, q8, unix_out.get(), kUnixOut, nullptr)) {
+                std::string wp = tt_host_to_dos_path(unix_out.get());
                 if (!wp.empty()) {
                     if (WCHAR *ww = tt_u2w(wp.c_str(), -1)) {
                         redirected.assign((const char16_t *)ww);

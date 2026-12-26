@@ -22,6 +22,7 @@
 #include "util/known_wait.h"
 #include "util/k32_alloc.h"
 #include <climits>
+#include <memory>
 #include <linux/futex.h>
 #include <sys/syscall.h>
 
@@ -943,7 +944,9 @@ route_info route_get(int fam, const uint8_t *dst, const uint8_t *src, unsigned o
     int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
     if (fd < 0) { ri.err = errno; return ri; }
     sockaddr_nl sa = {}; sa.nl_family = AF_NETLINK;
-    alignas(nlmsghdr) char buf[4096];
+    constexpr size_t kRouteBuf = 4096;
+    std::unique_ptr<char[]> buf(new (std::nothrow) char[kRouteBuf]);
+    if (!buf) { ri.err = ENOMEM; close(fd); return ri; }
     ssize_t sr;
     do { sr = sendto(fd, &req, req.h.nlmsg_len, 0, (sockaddr *)&sa, sizeof sa); } while (sr < 0 && errno == EINTR);
     ssize_t n = -1;
@@ -952,7 +955,7 @@ route_info route_get(int fam, const uint8_t *dst, const uint8_t *src, unsigned o
         clock_gettime(CLOCK_MONOTONIC, &ts);
         uint64_t dl = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec + 2000000000ull;
         for (;;) {
-            n = recv(fd, buf, sizeof buf, MSG_DONTWAIT);
+            n = recv(fd, buf.get(), kRouteBuf, MSG_DONTWAIT);
             if (n >= 0) break;
             if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) break;
             clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -966,7 +969,7 @@ route_info route_get(int fam, const uint8_t *dst, const uint8_t *src, unsigned o
     }
     if (n < 0) ri.err = errno;
     close(fd);
-    for (nlmsghdr *h = (nlmsghdr *)buf; n > 0 && NLMSG_OK(h, (unsigned)n); h = NLMSG_NEXT(h, n)) {
+    for (nlmsghdr *h = (nlmsghdr *)buf.get(); n > 0 && NLMSG_OK(h, (unsigned)n); h = NLMSG_NEXT(h, n)) {
         if (h->nlmsg_type == NLMSG_ERROR) { ri.err = -((nlmsgerr *)NLMSG_DATA(h))->error; break; }
         if (h->nlmsg_type != RTM_NEWROUTE) continue;
         rtmsg *r = (rtmsg *)NLMSG_DATA(h);
@@ -1310,6 +1313,7 @@ struct monitor_start {   /* start_monitor hands it to the thread, and one that t
     int fd; std::vector<ifc> list;
     std::map<unsigned, unsigned> state;     /* ifindex -> IFF_UP | IFF_RUNNING */
     std::set<std::string> known;            /* addr_key of every address */
+    alignas(nlmsghdr) char recv_buf[16384]; /* kept off the 64 KiB monitor thread stack */
 };
 WINAPI DWORD monitor(void *arg);
 /* the program ended the monitor, by ExitThread in a callback or TerminateThread (bug: no notification came any more) */
@@ -1334,9 +1338,9 @@ WINAPI DWORD monitor(void *arg)
     std::map<unsigned, unsigned> &state = ms->state;
     std::set<std::string> &known = ms->known;
     const unsigned mask = IFF_UP | IFF_RUNNING;
-    char buf[16384];
+    char *buf = ms->recv_buf;
     for (;;) {
-        ssize_t n = recv(fd, buf, sizeof buf, 0);
+        ssize_t n = recv(fd, buf, sizeof ms->recv_buf, 0);
         if (n < 0) {
             if (errno == EINTR) continue;
             if (errno != ENOBUFS) break;
@@ -2535,8 +2539,9 @@ snmp_vals tt_net::read_snmp()
     out.m.reserve(256);
     FILE *f = fopen("/proc/net/snmp", "re");
     if (f) {
-        char names[4096], vals[4096];
-        while (fgets(names, sizeof names, f) && fgets(vals, sizeof vals, f)) {
+        char *names = nullptr, *vals = nullptr;
+        size_t ncap = 0, vcap = 0;
+        while (getline(&names, &ncap, f) > 0 && getline(&vals, &vcap, f) > 0) {
             char *sn, *sv;
             char *n = strtok_r(names, " \n", &sn), *v = strtok_r(vals, " \n", &sv);   /* "Ip:" on both lines */
             if (!n || !v) continue;
@@ -2547,6 +2552,8 @@ snmp_vals tt_net::read_snmp()
             while ((n = strtok_r(nullptr, " \n", &sn)) && (v = strtok_r(nullptr, " \n", &sv)))
                 out.m.emplace(prefix + n, (uint64_t)strtoll(v, nullptr, 10));
         }
+        free(names);
+        free(vals);
         fclose(f);
     }
     if ((f = fopen("/proc/net/snmp6", "re"))) {

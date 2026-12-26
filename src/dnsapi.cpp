@@ -30,6 +30,7 @@
 #include <netdb.h>
 #include <deque>
 #include <errno.h>
+#include <memory>
 #include <new>
 #include <poll.h>
 #include <string>
@@ -67,10 +68,10 @@ struct DNS_ADDR_ARRAY_ {
 };
 static_assert(sizeof(DNS_ADDR_) == 64 && offsetof(DNS_ADDR_ARRAY_, AddrArray) == 32, "DNS_ADDR_ARRAY layout");
 
-/* Copy guest memory into a fallible TryBuf in 4 KiB chunks (0 = ok, ERROR_INVALID_PARAMETER = fault, ERROR_NOT_ENOUGH_MEMORY = OOM). */
+/* Copy guest memory into a fallible TryBuf in 2 KiB chunks (0 = ok, ERROR_INVALID_PARAMETER = fault, ERROR_NOT_ENOUGH_MEMORY = OOM). */
 DWORD peek_try_buf(const void *src, size_t bytes, tt::TryBuf &out)
 {
-    BYTE chunk[4096];
+    BYTE chunk[2048];
     for (size_t off = 0; off < bytes; ) {
         size_t take = std::min(sizeof chunk, bytes - off);
         if (!tt_peek_copy(chunk, (const BYTE *)src + off, take)) return ERROR_INVALID_PARAMETER;
@@ -3324,7 +3325,12 @@ bool mdns_resolve_local_name(const char *name, bool want_v4, bool want_v6, bool 
     }
 
     int64_t deadline = sd_now_ms() + 150;
-    BYTE buf[4096];
+    constexpr size_t kMdnsRxBuf = 4096;
+    std::unique_ptr<BYTE[]> buf(new (std::nothrow) BYTE[kMdnsRxBuf]);
+    if (!buf) {
+        close(fd);
+        return false;
+    }
     while (v4_out.empty() && v6_out.empty()) {
         int64_t rem = deadline - sd_now_ms();
         if (rem <= 0) break;
@@ -3332,10 +3338,10 @@ bool mdns_resolve_local_name(const char *name, bool want_v4, bool want_v6, bool 
         int pr = tt_poll_eintr(&pfd, 1, (int)rem);
         if (pr <= 0 || !(pfd.revents & POLLIN)) break;
         for (int iter = 0; iter < 16; iter++) {
-            ssize_t n = recvfrom(fd, buf, sizeof buf, MSG_DONTWAIT, nullptr, nullptr);
+            ssize_t n = recvfrom(fd, buf.get(), kMdnsRxBuf, MSG_DONTWAIT, nullptr, nullptr);
             if (n <= 0) break;
             parsed_mdns_pkt pkt;
-            if (!parse_mdns_packet(buf, (size_t)n, pkt) || !pkt.is_response) continue;
+            if (!parse_mdns_packet(buf.get(), (size_t)n, pkt) || !pkt.is_response) continue;
             int64_t rx_now = sd_now_ms();
             for (const mdns_rr &rr : pkt.rrs) {
                 if (rr.canon_owner != canon || rr.ttl == 0) continue;
@@ -3991,6 +3997,15 @@ void mdns_drain_if_idle()
 
 WINAPI DWORD mdns_pump_thread(void *)
 {
+    constexpr size_t kMdnsPumpBuf = 9000;
+    BYTE *buf = (BYTE *)malloc(kMdnsPumpBuf);
+    if (!buf) {
+        tt::ScopedLock l(sd_lock);
+        sd_pump_state = 0;
+        pthread_cond_broadcast(&sd_cond);
+        return 0;
+    }
+    tt::UnwindUndo buf_undo(buf, free, true);
     for (;;) {
         int s4 = -1, s6 = -1, wfd = -1;
         bool active_net = false;
@@ -4041,7 +4056,6 @@ WINAPI DWORD mdns_pump_thread(void *)
         }
 
         /* Drain incoming mDNS datagrams and clear any asynchronous UDP SO_ERROR (POLLERR). */
-        BYTE buf[9000];
         for (nfds_t k = 0; k < nfds; k++) {
             if (pfds[k].fd == wfd) continue;
             if (pfds[k].revents & POLLNVAL) {
@@ -4058,7 +4072,7 @@ WINAPI DWORD mdns_pump_thread(void *)
             for (int iter = 0; iter < 64; iter++) {
                 sockaddr_storage from = {};
                 socklen_t flen = sizeof from;
-                ssize_t n = recvfrom(pfds[k].fd, buf, sizeof buf, MSG_DONTWAIT, (sockaddr *)&from, &flen);
+                ssize_t n = recvfrom(pfds[k].fd, buf, kMdnsPumpBuf, MSG_DONTWAIT, (sockaddr *)&from, &flen);
                 if (n <= 0) break;
                 mdns_handle_incoming(buf, (size_t)n, from, flen, pfds[k].fd);
             }
@@ -4116,6 +4130,8 @@ WINAPI DWORD mdns_pump_thread(void *)
         for (const auto &q : to_send) mdns_send_multicast(q);
         for (resolve_delivery *d : fallback_resolves) dispatch_resolve_delivery(d);
     }
+    buf_undo.end();
+    free(buf);
     {
         tt::ScopedLock l(sd_lock);
         sd_pump_state = 0;

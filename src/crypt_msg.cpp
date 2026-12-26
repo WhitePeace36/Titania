@@ -10,6 +10,7 @@
 #include "util/fd_sync.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/peek_len.h"
 #include "util/guid.h"
 #include "util/base64.h"
 #include "util/random.h"
@@ -73,12 +74,12 @@ bool to_base64_try(const BYTE *d, DWORD n, bool wrap, bool cr, bool eol_end, boo
         return c;
     };
     int col = 0;
-    for (DWORD i = 0; i < n; i += 3) {
-        uint32_t v = (uint32_t)d[i] << 16 | (i + 1 < n ? (uint32_t)d[i + 1] << 8 : 0) | (i + 2 < n ? d[i + 2] : 0);
+    for (size_t i = 0; i < (size_t)n; i += 3) {
+        uint32_t v = (uint32_t)d[i] << 16 | (i + 1 < (size_t)n ? (uint32_t)d[i + 1] << 8 : 0) | (i + 2 < (size_t)n ? d[i + 2] : 0);
         if (!putc_ch(b64_ch(v >> 18)) || !putc_ch(b64_ch((v >> 12) & 63))) return false;
-        if (i + 1 < n) { if (!putc_ch(b64_ch((v >> 6) & 63))) return false; }
+        if (i + 1 < (size_t)n) { if (!putc_ch(b64_ch((v >> 6) & 63))) return false; }
         else if (!uri && !putc_ch('=')) return false;
-        if (i + 2 < n) { if (!putc_ch(b64_ch(v & 63))) return false; }
+        if (i + 2 < (size_t)n) { if (!putc_ch(b64_ch(v & 63))) return false; }
         else if (!uri && !putc_ch('=')) return false;
         if (wrap && (col += 4) == 64) {
             if (cr && !putc_ch('\r')) return false;
@@ -141,9 +142,7 @@ bool find_pem(const std::string &s, size_t *body_off, size_t *body_len, DWORD *s
 }
 BOOL encode_string(const BYTE *d, DWORD n, DWORD flags, tt::TryBuf &o)
 {
-    constexpr DWORD kMaxBinToStrBytes = 64u * 1024u * 1024u;
     DWORD type = flags & 0xffff;
-    if (n > kMaxBinToStrBytes) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     bool nocrlf = (flags & 0x40000000) != 0, nocr = (flags & 0x80000000) != 0;
     const char *eol = nocrlf ? "" : (nocr ? "\n" : "\r\n");
     size_t eol_len = strlen(eol);
@@ -154,30 +153,36 @@ BOOL encode_string(const BYTE *d, DWORD n, DWORD flags, tt::TryBuf &o)
     auto oom = [&]() -> BOOL { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; };
     switch (type) {
     case 0:
+        if ((((uint64_t)n + 2u) / 3u) * 4u >= (uint64_t)UINT32_MAX) return oom();
         if (!apps("-----BEGIN CERTIFICATE-----") || !app(eol, eol_len) ||
             !to_base64_try(d, n, wrap, !nocr, eol_end, false, o) ||
             !apps("-----END CERTIFICATE-----") || !app(eol, eol_len)) return oom();
         break;
     case 1:
+        if ((((uint64_t)n + 2u) / 3u) * 4u >= (uint64_t)UINT32_MAX) return oom();
         if (!to_base64_try(d, n, wrap, !nocr, eol_end, false, o)) return oom();
         break;
     case 0xd:   /* CRYPT_STRING_BASE64URI: RFC 4648 base64url, without padding */
+        if ((((uint64_t)n + 2u) / 3u) * 4u >= (uint64_t)UINT32_MAX) return oom();
         if (!to_base64_try(d, n, wrap, !nocr, eol_end, true, o)) return oom();
         break;
     case 3:
+        if ((((uint64_t)n + 2u) / 3u) * 4u >= (uint64_t)UINT32_MAX) return oom();
         if (!apps("-----BEGIN NEW CERTIFICATE REQUEST-----") || !app(eol, eol_len) ||
             !to_base64_try(d, n, wrap, !nocr, eol_end, false, o) ||
             !apps("-----END NEW CERTIFICATE REQUEST-----") || !app(eol, eol_len)) return oom();
         break;
     case 9:
+        if ((((uint64_t)n + 2u) / 3u) * 4u >= (uint64_t)UINT32_MAX) return oom();
         if (!apps("-----BEGIN X509 CRL-----") || !app(eol, eol_len) ||
             !to_base64_try(d, n, wrap, !nocr, eol_end, false, o) ||
             !apps("-----END X509 CRL-----") || !app(eol, eol_len)) return oom();
         break;
     case 0xc: {
+        if ((uint64_t)n * 2u + eol_len >= (uint64_t)UINT32_MAX) return oom();
         static const char hx[] = "0123456789abcdef";
         char chunk[1024]; size_t pos = 0;
-        for (DWORD i = 0; i < n; i++) {
+        for (size_t i = 0; i < (size_t)n; i++) {
             if (pos + 2 > sizeof(chunk)) { if (!app(chunk, pos)) return oom(); pos = 0; }
             chunk[pos++] = hx[d[i] >> 4]; chunk[pos++] = hx[d[i] & 15];
         }
@@ -185,12 +190,13 @@ BOOL encode_string(const BYTE *d, DWORD n, DWORD flags, tt::TryBuf &o)
         break;
     }
     case 4: {
+        if ((uint64_t)n * 2u >= (uint64_t)UINT32_MAX) return oom();
         static const char hx[] = "0123456789abcdef";
         char chunk[1024]; size_t pos = 0;
-        for (DWORD i = 0; i < n; i++) {
+        for (size_t i = 0; i < (size_t)n; i++) {
             if (pos + 6 > sizeof(chunk)) { if (!app(chunk, pos)) return oom(); pos = 0; }
             chunk[pos++] = hx[d[i] >> 4]; chunk[pos++] = hx[d[i] & 15];
-            if (i + 1 < n) {
+            if (i + 1 < (size_t)n) {
                 if (!nocrlf && (i + 1) % 16 == 0) { if (!nocr) chunk[pos++] = '\r'; chunk[pos++] = '\n'; }
                 else if (!nocrlf && (i + 1) % 8 == 0) { chunk[pos++] = ' '; chunk[pos++] = ' '; }
                 else chunk[pos++] = ' ';
@@ -2328,7 +2334,7 @@ static WINAPI BOOL tt_CryptQueryObject(DWORD t, const void *o, DWORD ect, DWORD 
     bool stream_pe = false;
     if (t == 1 /* CERT_QUERY_OBJECT_FILE */) {
         size_t olen = 0;
-        if (!o || !tt_safe_cwcsnlen((const WCHAR *)o, 32768, &olen)) {
+        if (!o || !tt_peek_len((const WCHAR *)o, &olen)) {
             tt_set_last_error(E_INVALIDARG_);
             return FALSE;
         }
@@ -3022,7 +3028,8 @@ static LONG win_verify_trust(HWND hwnd, const GUID *action, void *data)
                 got_cat = true;
             }
         }
-        if (!got_cat && cis.pcwszCatalogFilePath && tt_safe_cwcsnlen(cis.pcwszCatalogFilePath, 32768, nullptr) &&
+        size_t clen = 0;
+        if (!got_cat && cis.pcwszCatalogFilePath && tt_peek_len(cis.pcwszCatalogFilePath, &clen) &&
             map_file_w(cis.pcwszCatalogFilePath, cat)) {
             got_cat = true;
         }
@@ -3041,14 +3048,16 @@ static LONG win_verify_trust(HWND hwnd, const GUID *action, void *data)
             calc_hash = calc_hash_buf.data();
             calc_hash_len = (DWORD)calc_hash_buf.size();
         } else {
+            size_t mlen = 0;
             bool ok = (cis.hMemberFile && cis.hMemberFile != (HANDLE)(intptr_t)-1)
                           ? map_handle(cis.hMemberFile, member_bytes)
-                          : (cis.pcwszMemberFilePath && tt_safe_cwcsnlen(cis.pcwszMemberFilePath, 32768, nullptr) &&
+                          : (cis.pcwszMemberFilePath && tt_peek_len(cis.pcwszMemberFilePath, &mlen) &&
                              map_file_w(cis.pcwszMemberFilePath, member_bytes));
             if (!ok) return finish((LONG)0x800B0003, kEmptyBytes, true, nullptr); /* TRUST_E_SUBJECT_FORM_UNKNOWN */
             member_ptr = &member_bytes;
         }
-        const WCHAR *member_tag = (cis.pcwszMemberTag && tt_safe_cwcsnlen(cis.pcwszMemberTag, 32768, nullptr)) ? cis.pcwszMemberTag : nullptr;
+        size_t tlen = 0;
+        const WCHAR *member_tag = (cis.pcwszMemberTag && tt_peek_len(cis.pcwszMemberTag, &tlen)) ? cis.pcwszMemberTag : nullptr;
 
         LONG r = 0;
         std::vector<unsigned char> verified_signer_der;
@@ -3184,7 +3193,8 @@ static LONG win_verify_trust(HWND hwnd, const GUID *action, void *data)
         return finish((LONG)0x80070057, kEmptyBytes, false, nullptr);
     WINTRUST_FILE_INFO_ fis = {};
     memcpy(&fis, fi, MIN_FI_SZ);
-    const WCHAR *fi_path = (fis.pcwszFilePath && tt_safe_cwcsnlen(fis.pcwszFilePath, 32768, nullptr)) ? fis.pcwszFilePath : nullptr;
+    size_t flen = 0;
+    const WCHAR *fi_path = (fis.pcwszFilePath && tt_peek_len(fis.pcwszFilePath, &flen)) ? fis.pcwszFilePath : nullptr;
     SubjectFd sf;
     bool ok = fis.hFile && fis.hFile != (HANDLE)(intptr_t)-1 ? sf.open_handle(fis.hFile) : fi_path && sf.open_w(fi_path);
     if (!ok) return finish((LONG)0x80092003, kEmptyBytes, false, nullptr);   /* CRYPT_E_FILE_ERROR */

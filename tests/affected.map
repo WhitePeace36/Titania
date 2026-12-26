@@ -16384,3 +16384,13 @@ src/dplay.cpp                        ^test_stk64k_p2c_1440\b
 src/mssign32.cpp                     ^test_stk64k_p2c_1440\b
 src/util/proc_numbers.h              ^test_stk64k_p2c_1440\b
 tests/test_stk64k_p2c_1440.c         ^test_stk64k_p2c_1440\b
+
+# Push-136 Setup/Crypto/Net H18E-12 artificial-cap removals + SIB-STK64K 64 KiB stacks
+src/setupapi_inf.cpp        ^test_p136_supnet_1440\b
+src/advpack.cpp             ^test_p136_supnet_1440\b
+src/winrt_net.cpp           ^test_p136_supnet_1440\b
+src/crypt_msg.cpp           ^test_p136_supnet_1440\b
+src/iphlpapi.cpp            ^test_p136_supnet_1440\b
+src/dnsapi.cpp              ^test_p136_supnet_1440\b
+src/ntdll_ldr.cpp           ^test_p136_supnet_1440\b
+tests/test_p136_supnet_1440.c ^test_p136_supnet_1440\b
