@@ -24,9 +24,38 @@
 #include <algorithm>
 #include <new>
 #include <set>
+#include <stdlib.h>
 #include <sys/stat.h>
 
 namespace msi {
+
+template <class T>
+struct MsiPatchCtrlAlloc {
+    using value_type = T;
+    void *buf = nullptr;
+    MsiPatchCtrlAlloc() noexcept = default;
+    explicit MsiPatchCtrlAlloc(void *p) noexcept : buf(p) {}
+    template <class U>
+    MsiPatchCtrlAlloc(const MsiPatchCtrlAlloc<U> &o) noexcept : buf(o.buf) {}
+    T *allocate(size_t n) noexcept {
+        static_assert(sizeof(T) <= 64 && alignof(T) <= 8, "shared_ptr control block exceeds 64B");
+        (void)n;
+        return static_cast<T *>(buf);
+    }
+    void deallocate(T *p, size_t) noexcept { free(p); }
+    template <class U> bool operator==(const MsiPatchCtrlAlloc<U> &o) const noexcept { return buf == o.buf; }
+    template <class U> bool operator!=(const MsiPatchCtrlAlloc<U> &o) const noexcept { return buf != o.buf; }
+};
+
+template <class T, class... Args>
+static std::shared_ptr<T> patch_make_shared(Args &&...args)
+{
+    T *raw = new (std::nothrow) T(std::forward<Args>(args)...);
+    if (!raw) return {};
+    void *cb = malloc(64);
+    if (!cb) { delete raw; return {}; }
+    return std::shared_ptr<T>(raw, std::default_delete<T>{}, MsiPatchCtrlAlloc<T>(cb));
+}
 
 static inline uint16_t rd16(const uint8_t *p) { return tt_rd16_le(p); }
 static inline uint32_t rd32(const uint8_t *p) { return tt_rd32_le(p); }
@@ -219,8 +248,11 @@ static UINT transform_apply(Database *db, const Storage &stg, uint32_t sidx, int
                     ustr sn = name;
                     for (size_t k = 0; k < cols.size(); k++) if (cols[k].type & T_KEY) { sn += u'.'; sn += rec[k].str(); }
                     auto it = ss.streams.find(sn);
-                    auto b = std::make_shared<Blob>();
-                    if (it != ss.streams.end() && stg.read_stream(it->second, b->data)) { rec[i] = Field::of(sn); blobs.push_back({ sn, b }); }
+                    if (it != ss.streams.end()) {
+                        auto b = patch_make_shared<Blob>();
+                        if (!b) return ERROR_NOT_ENOUGH_MEMORY;
+                        if (stg.read_stream(it->second, b->data)) { rec[i] = Field::of(sn); blobs.push_back({ sn, b }); }
+                    }
                 } else if (is_string(type)) {
                     uint32_t v = p[0] | p[1] << 8 | (ref == 3 ? p[2] << 16 : 0);
                     if (v >= pool.size()) return malformed(why, "a string id outside the string pool in " + u8(name));
@@ -244,7 +276,8 @@ static UINT transform_apply(Database *db, const Storage &stg, uint32_t sidx, int
                     db->table_order.erase(std::remove(db->table_order.begin(), db->table_order.end(), tn), db->table_order.end());
                 } else if (exists) met |= XE_ADDEXISTINGTABLE;
                 else if (!tn.empty()) {
-                    auto nt = std::make_unique<Table>();
+                    std::unique_ptr<Table> nt(new (std::nothrow) Table());
+                    if (!nt) return ERROR_NOT_ENOUGH_MEMORY;
                     nt->name = tn;
                     db->columns[tn] = {};
                     db->tables[tn] = std::move(nt);
@@ -331,7 +364,8 @@ static UINT transform_apply(Database *db, const Storage &stg, uint32_t sidx, int
                 else for (size_t c = 0; c < cols.size(); c++) if (present[c] && !(cols[c].type & T_KEY)) row->v[at[c]] = rec[c];
             } else {
                 if (!(mask & 1)) met |= XE_UPDATEMISSINGROW;
-                auto r = std::make_shared<Row>();
+                auto r = patch_make_shared<Row>();
+                if (!r) return ERROR_NOT_ENOUGH_MEMORY;
                 r->v.resize(t->cols.size());
                 for (size_t c = 0; c < cols.size(); c++) r->v[at[c]] = rec[c];
                 t->add_row(r);
@@ -371,8 +405,10 @@ static UINT transform_view_apply(Database *db, const Storage &stg, uint32_t sidx
     }
     size_t ref = long_refs ? 3 : 2;
     std::vector<std::shared_ptr<Row>> emitted;
+    bool emit_oom = false;
     auto emit = [&](const ustr &tab, const ustr &col, const ustr &row, const ustr &data, const ustr &cur) {
-        auto r = std::make_shared<Row>();
+        auto r = patch_make_shared<Row>();
+        if (!r) { emit_oom = true; return; }
         r->temporary = true;
         r->v = { Field::of(tab), Field::of(col), Field::of(row), Field::of(data), Field::of(cur) };
         emitted.push_back(std::move(r));
@@ -490,10 +526,12 @@ static UINT transform_view_apply(Database *db, const Storage &stg, uint32_t sidx
             }
         }
         if (n != d.size()) return malformed(why, "truncated stream");
+        if (emit_oom) return ERROR_NOT_ENOUGH_MEMORY;
     }
     Table *tv = db->table(u"_TransformView");
     if (!tv) {
-        auto nt = std::make_unique<Table>();
+        std::unique_ptr<Table> nt(new (std::nothrow) Table());
+        if (!nt) return ERROR_NOT_ENOUGH_MEMORY;
         nt->name = u"_TransformView";
         nt->temporary = true;
         nt->hold = 1;
@@ -957,7 +995,8 @@ UINT package_apply_customizations(Package *p, std::vector<std::pair<ustr, ustr>>
                 std::vector<Field> keys;
                 for (size_t c = 0; c < t->cols.size(); c++) if (t->cols[c].type & T_KEY) keys.push_back(a.second[c]);
                 if (keys.empty() || t->find(keys)) continue;
-                auto row = std::make_shared<Row>();
+                auto row = patch_make_shared<Row>();
+                if (!row) return ERROR_NOT_ENOUGH_MEMORY;
                 row->v = a.second;
                 t->add_row(row);
                 if (pass == 0) p->patch_gone_comps.insert(keys[0].str());

@@ -6954,6 +6954,7 @@ if fd>=0:
 " "$D" & FP=$!; env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_AUDIO=null TITANIA_STRICT=1 TITANIA_INPUT_DIR="$D" prlimit --core=1 ../titania test_h14_siba4a_1440.exe; R=$?; touch "$D/unplug" 2>/dev/null; wait $FP 2>/dev/null; exit $R'
 run "test_h14_p6d_sys_1440 (Hunt-14 P6D system/services/CLI/satellites: H14P6D-1/2/4/5/7..16)" "TEST_H14_P6D_SYS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h14_p6d_sys_1440.exe
 run "test_h14_p6a_shurl_1440 (Hunt-14 P6A shcore/explorer/shlwapi/shreg/urlmon/shdocvw/qmgr/ieframe/jsproxy hardening)" "TEST_H14_P6A_SHURL_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h14_p6a_shurl_1440.exe
+run "test_h14_p6c_db_1440 (Hunt-14 P6C DB/MSI/TaskSchd/Spooler: H14P6C-10/15/16 ODBC unwind & scratch, EINTR, nothrow/intrusive refs)" "TEST_H14_P6C_DB_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h14_p6c_db_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

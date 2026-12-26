@@ -22,6 +22,7 @@
 #include "ndr.h"
 #include "proclist.h"
 #include "util/fd_io.h"
+#include "util/flock_ns.h"
 #include "util/poll_eintr.h"
 #include "util/random.h"
 #include "util/sid.h"
@@ -33,6 +34,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <time.h>
+#include <new>
 #include <sys/eventfd.h>
 #include <sys/file.h>
 #include <sys/mman.h>
@@ -504,7 +506,8 @@ HRESULT start_task(const std::string &path, const std::vector<std::string> &args
         }
         if (policy == "StopExisting") for (Inst *i : mine) terminate(i, SCHED_S_TASK_TERMINATED);
     }
-    Inst *in = new Inst;
+    Inst *in = new (std::nothrow) Inst;
+    if (!in) { node_unref(t); return E_OUTOFMEMORY; }
     in->guid = new_guid(); in->path = path; in->args = args; in->task = t; in->start = time(nullptr); in->mono_start = mono_ms();
     int64_t lim = 72 * 3600;
     if (has(t, "Settings/ExecutionTimeLimit") && !parse_duration(text(t, "Settings/ExecutionTimeLimit"), &lim)) lim = 72 * 3600;
@@ -722,7 +725,8 @@ bool session_alive(void) { return tt_services_session_alive(); }   /* ... or sta
 std::string boot_id(void)
 {
     char b[64] = "";
-    int fd = open("/proc/sys/kernel/random/boot_id", O_RDONLY | O_CLOEXEC);
+    int fd;
+    do { fd = open("/proc/sys/kernel/random/boot_id", O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
     ssize_t n = -1;
     if (fd >= 0) {
         do { n = read(fd, b, sizeof b - 1); } while (n < 0 && errno == EINTR);
@@ -737,7 +741,8 @@ bool first_in(const std::string &path, const std::string &id)
 {
     if (id.empty()) return false;
     char b[128] = "";
-    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    int fd;
+    do { fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW); } while (fd < 0 && errno == EINTR);
     ssize_t n = -1;
     if (fd >= 0) {
         do { n = read(fd, b, sizeof b - 1); } while (n < 0 && errno == EINTR);
@@ -755,7 +760,8 @@ bool first_logon(void)
     std::string idf = state_dir(nullptr) + "/instance", id;
     {
         char b[64] = "";
-        int fd = open(idf.c_str(), O_RDONLY | O_CLOEXEC);
+        int fd;
+        do { fd = open(idf.c_str(), O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
         size_t n = 0;
         if (fd >= 0) {
             if (!tt_read_all_fd(fd, b, sizeof b - 1, &n)) n = 0;
@@ -765,7 +771,8 @@ bool first_logon(void)
     }
     if (id.empty()) {
         id = new_guid();
-        int fd = open(idf.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+        int fd;
+        do { fd = open(idf.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644); } while (fd < 0 && errno == EINTR);
         if (fd >= 0) { if (!tt_write_all_fd(fd, id.data(), id.size())) id.clear(); close(fd); }
     }
     return first_in(std::string(a.sun_path) + ".logon", id);
@@ -942,7 +949,7 @@ pthread_mutex_t g_at_lock = PTHREAD_MUTEX_INITIALIZER;
 std::map<DWORD, AtJob> *g_at_jobs;
 DWORD g_at_next_id = 1;
 
-void ensure_at_jobs_locked() { if (!g_at_jobs) g_at_jobs = new std::map<DWORD, AtJob>; }
+bool ensure_at_jobs_locked() { if (!g_at_jobs) g_at_jobs = new (std::nothrow) std::map<DWORD, AtJob>; return g_at_jobs != nullptr; }
 
 WINAPI void rpc_NetrJobAdd(RPC_MESSAGE_ *msg)
 {
@@ -961,8 +968,7 @@ WINAPI void rpc_NetrJobAdd(RPC_MESSAGE_ *msg)
         err = 87 /* ERROR_INVALID_PARAMETER */;
     } else {
         tt::ScopedLock lk(g_at_lock);
-        ensure_at_jobs_locked();
-        if (g_at_jobs->size() >= 4096) {
+        if (!ensure_at_jobs_locked() || g_at_jobs->size() >= 4096) {
             err = 8 /* ERROR_NOT_ENOUGH_MEMORY */;
         } else {
             if (!g_at_next_id) g_at_next_id = 1;
@@ -988,13 +994,14 @@ WINAPI void rpc_NetrJobDel(RPC_MESSAGE_ *msg)
     DWORD err = APE_AT_ID_NOT_FOUND_;
     if (min_id <= max_id) {
         tt::ScopedLock lk(g_at_lock);
-        ensure_at_jobs_locked();
-        bool deleted = false;
-        for (auto it = g_at_jobs->lower_bound(min_id); it != g_at_jobs->end() && it->first <= max_id; ) {
-            it = g_at_jobs->erase(it);
-            deleted = true;
+        if (ensure_at_jobs_locked()) {
+            bool deleted = false;
+            for (auto it = g_at_jobs->lower_bound(min_id); it != g_at_jobs->end() && it->first <= max_id; ) {
+                it = g_at_jobs->erase(it);
+                deleted = true;
+            }
+            if (deleted) err = 0;
         }
-        if (deleted) err = 0;
     }
     NdrWriter w;
     w.u32(err);
@@ -1027,8 +1034,7 @@ WINAPI void rpc_NetrJobEnum(RPC_MESSAGE_ *msg)
     std::vector<AtJob> all;
     {
         tt::ScopedLock lk(g_at_lock);
-        ensure_at_jobs_locked();
-        for (const auto &kv : *g_at_jobs) all.push_back(kv.second);
+        if (ensure_at_jobs_locked()) for (const auto &kv : *g_at_jobs) all.push_back(kv.second);
     }
     uint32_t total = (uint32_t)all.size();
     std::vector<AtJob> out;
@@ -1079,9 +1085,10 @@ WINAPI void rpc_NetrJobGetInfo(RPC_MESSAGE_ *msg)
     bool found = false;
     {
         tt::ScopedLock lk(g_at_lock);
-        ensure_at_jobs_locked();
-        auto it = g_at_jobs->find(job_id);
-        if (it != g_at_jobs->end()) { job = it->second; found = true; }
+        if (ensure_at_jobs_locked()) {
+            auto it = g_at_jobs->find(job_id);
+            if (it != g_at_jobs->end()) { job = it->second; found = true; }
+        }
     }
     NdrWriter w;
     if (!found) {
@@ -1240,7 +1247,8 @@ WINAPI void rpc_SchRpcCreateFolder(RPC_MESSAGE_ *msg)
                     hr = TS_HR_WIN32(183 /* ERROR_ALREADY_EXISTS */);
                 } else {
                     std::string at = tasks_dir();
-                    int dirfd = at.empty() ? -1 : open(at.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+                    int dirfd = -1;
+                    if (!at.empty()) do { dirfd = open(at.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC); } while (dirfd < 0 && errno == EINTR);
                     if (dirfd < 0) hr = at.empty() ? TS_HR_WIN32(206) : TS_HR_WIN32(5);
                     std::vector<std::string> created;
                     for (size_t i = 0; hr == S_OK && i < parts.size(); i++) {
@@ -1255,7 +1263,7 @@ WINAPI void rpc_SchRpcCreateFolder(RPC_MESSAGE_ *msg)
                                 break;
                             }
                             x = at + "/" + parts[i];
-                            next_fd = openat(dirfd, parts[i].c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+                            do { next_fd = openat(dirfd, parts[i].c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC); } while (next_fd < 0 && errno == EINTR);
                             if (next_fd < 0) {
                                 unlinkat(dirfd, parts[i].c_str(), AT_REMOVEDIR);
                                 hr = TS_HR_WIN32(5);
@@ -1264,7 +1272,7 @@ WINAPI void rpc_SchRpcCreateFolder(RPC_MESSAGE_ *msg)
                             created.push_back(x);
                         } else {
                             parts[i] = sub[i];
-                            next_fd = openat(dirfd, parts[i].c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+                            do { next_fd = openat(dirfd, parts[i].c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC); } while (next_fd < 0 && errno == EINTR);
                             if (next_fd < 0) { hr = TS_HR_WIN32(5); break; }
                         }
                         close(dirfd);
@@ -1643,8 +1651,9 @@ WINAPI void rpc_SchRpcRename(RPC_MESSAGE_ *msg)
                         std::string old_tp = join_path(src_p), new_tp = join_path(dst_p);
                         if (!sdir && (hr = may_change(old_tp)) != S_OK) {}
                         else {
-                            int sdfd = open(sph.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-                            int ddfd = open(dph.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+                            int sdfd, ddfd;
+                            do { sdfd = open(sph.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC); } while (sdfd < 0 && errno == EINTR);
+                            do { ddfd = open(dph.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC); } while (ddfd < 0 && errno == EINTR);
                             if (sdfd < 0 || ddfd < 0) {
                                 hr = TS_HR_WIN32(5);
                             } else if (renameat2(sdfd, src_p.back().c_str(), ddfd, dst_p.back().c_str(), RENAME_NOREPLACE) != 0) {
@@ -2084,7 +2093,8 @@ int tt_svchost_main(void)
     if (svc.empty() && tt_service_name && start_lock >= 0) {
         fcntl(4, F_SETFD, FD_CLOEXEC);
         extern void tt_kuser_stop(void); tt_kuser_stop();   /* kuser.cpp: no program here, no clock to keep */
-        int nul = open("/dev/null", O_RDWR | O_CLOEXEC);
+        int nul;
+        do { nul = open("/dev/null", O_RDWR | O_CLOEXEC); } while (nul < 0 && errno == EINTR);
         if (nul >= 0 && !getenv("TITANIA_SCHED_STDERR")) { dup2(nul, 0); dup2(nul, 1); dup2(nul, 2); }
         if (nul > 2) close(nul);
         /* the boot's auto-start services (services.cpp), once per host boot as Windows' SCM (not at every session: a
@@ -2112,11 +2122,12 @@ int tt_svchost_main(void)
     extern void tt_kuser_stop(void); tt_kuser_stop();   /* kuser.cpp: Schedule runs no guest PE code, no 1 kHz clock needed */
     tt_token_elevate_process();   /* M2: the service's own token, whoever started it */
     /* one scheduler per prefix: the engine lock, then the socket (a crashed scheduler's file is replaced) */
-    int lk = open(engine_lock_path().c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    int lk;
+    do { lk = open(engine_lock_path().c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600); } while (lk < 0 && errno == EINTR);
     if (lk < 0) return 1;
     /* (again for 2 s: tt_sched_process_there holds it for a moment, an earlier scheduler until it has ended; bug: no start) */
-    for (int64_t end = mono_ms() + 2000; flock(lk, LOCK_EX | LOCK_NB);) {
-        if ((errno != EWOULDBLOCK && errno != EINTR) || mono_ms() >= end) return 1;
+    for (int64_t end = mono_ms() + 2000; tt_flock_eintr_blocked(lk, LOCK_EX | LOCK_NB);) {
+        if (errno != EWOULDBLOCK || mono_ms() >= end) return 1;
         usleep(2000);
     }
     sockaddr_un a; socklen_t l;
@@ -2132,7 +2143,8 @@ int tt_svchost_main(void)
     }
     start_lock_fd = start_lock;   /* closed in service_main once RPC endpoints + listen_fd are serving */
     /* a service has no console: its tasks do not write into the terminal of whoever started it */
-    int nul = open("/dev/null", O_RDWR | O_CLOEXEC);
+    int nul;
+    do { nul = open("/dev/null", O_RDWR | O_CLOEXEC); } while (nul < 0 && errno == EINTR);
     if (nul >= 0 && !getenv("TITANIA_SCHED_STDERR")) { dup2(nul, 0); dup2(nul, 1); dup2(nul, 2); }
     if (nul > 2) close(nul);
     struct { const WCHAR *name; void *proc; } table[2] = { { (const WCHAR *)u"Schedule", (void *)service_main }, { nullptr, nullptr } };
@@ -2408,6 +2420,7 @@ bool make_trigger(Node *t, std::map<std::string, std::string> &o, std::string *e
     else if (s == "ONSTART") n = node_new("BootTrigger");
     else if (s == "ONIDLE") n = node_new("IdleTrigger");
     else { *err = "Invalid value for /SC option."; return false; }
+    if (!n || !tr) { node_unref(n); *err = "Out of memory."; return false; }
     if (n->name == "TimeTrigger" || n->name == "CalendarTrigger") set_text(n, "StartBoundary", start);
     if (o.count("/ed")) {
         if (!parse_mdy(o["/ed"], &Y, &M, &D)) { node_unref(n); *err = "Invalid End Date (Date should be in \"mm/dd/yyyy\" format)."; return false; }
@@ -2449,7 +2462,8 @@ int sch_create(std::map<std::string, std::string> &o)
     Node *t = nullptr;
     if (o.count("/xml")) {
         char *u = tt_win_to_unix(o["/xml"].c_str());
-        int fd = u ? open(u, O_RDONLY | O_CLOEXEC | O_NONBLOCK) : -1;
+        int fd = -1;
+        if (u) do { fd = open(u, O_RDONLY | O_CLOEXEC | O_NONBLOCK); } while (fd < 0 && errno == EINTR);
         free(u);
         struct stat st;
         if (fd < 0) return fail("The system cannot find the file specified.", TS_HR_WIN32(2));
@@ -2470,6 +2484,7 @@ int sch_create(std::map<std::string, std::string> &o)
         if (!o.count("/tr")) { fail("Invalid syntax. Mandatory option '/tr' is missing."); return (int)0x80004005u /* E_FAIL */; }
         if (!o.count("/sc")) { fail("Invalid syntax. Mandatory option '/sc' is missing."); return (int)0x80004005u /* E_FAIL */; }
         t = node_new("Task");
+        if (!t) return fail("Out of memory.", E_OUTOFMEMORY);
         set_attr(t, "version", "1.2"); set_attr(t, "xmlns", TASK_NS);
         set_text(t, "RegistrationInfo/Author", std::string(tt_user_name()));
         std::string err;

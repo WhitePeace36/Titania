@@ -21,6 +21,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <algorithm>
+#include <new>
 
 namespace ts {
 
@@ -28,7 +29,7 @@ pthread_mutex_t tree_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* ------------------------------------------------------------------ the tree */
 
-Node *node_new(const std::string &name) { Node *n = new Node; n->name = name; return n; }
+Node *node_new(const std::string &name) { Node *n = new (std::nothrow) Node; if (!n) return nullptr; n->name = name; return n; }
 void node_ref(Node *n) { if (n) __atomic_add_fetch(&n->refs, 1, __ATOMIC_ACQ_REL); }
 void node_unref(Node *n)
 {
@@ -38,9 +39,16 @@ void node_unref(Node *n)
 }
 Node *node_clone(const Node *n)
 {
+    if (!n) return nullptr;
     Node *c = node_new(n->name);
+    if (!c) return nullptr;
     c->text = n->text; c->attrs = n->attrs;
-    for (const Node *k : n->kids) { Node *kc = node_clone(k); kc->parent = c; c->kids.push_back(kc); }
+    for (const Node *k : n->kids) {
+        Node *kc = node_clone(k);
+        if (!kc) { node_unref(c); return nullptr; }
+        kc->parent = c;
+        c->kids.push_back(kc);
+    }
     return c;
 }
 
@@ -89,6 +97,7 @@ static int rank(const std::string &parent, const std::string &kid)
 }
 void insert(Node *parent, Node *kid)
 {
+    if (!parent || !kid) return;
     int r = rank(parent->name, kid->name);
     size_t at = parent->kids.size();
     if (r < 1000)
@@ -107,9 +116,11 @@ void detach(Node *n)
 }
 static Node *kid(Node *n, const std::string &name, bool create)
 {
+    if (!n) return nullptr;
     for (Node *k : n->kids) if (k->name == name) return k;
     if (!create) return nullptr;
     Node *k = node_new(name);
+    if (!k) return nullptr;
     insert(n, k);
     return k;
 }
@@ -126,15 +137,17 @@ Node *find(Node *n, const std::string &path, bool create)
 }
 std::string text(Node *n, const std::string &path, const char *def) { Node *k = find(n, path); return k ? k->text : def; }
 bool has(Node *n, const std::string &path) { return find(n, path) != nullptr; }
-void set_text(Node *n, const std::string &path, const std::string &v) { Node *k = find(n, path, true); k->text = v; }
+void set_text(Node *n, const std::string &path, const std::string &v) { Node *k = find(n, path, true); if (k) k->text = v; }
 void remove(Node *n, const std::string &path) { if (Node *k = find(n, path)) detach(k); }
 const std::string *attr(const Node *n, const char *name)
 {
+    if (!n) return nullptr;
     for (auto &a : n->attrs) if (a.first == name) return &a.second;
     return nullptr;
 }
 void set_attr(Node *n, const char *name, const std::string &v)
 {
+    if (!n) return;
     for (auto &a : n->attrs) if (a.first == name) { a.second = v; return; }
     n->attrs.emplace_back(name, v);
 }
@@ -205,6 +218,7 @@ struct Parser {
         std::string n = name();
         if (n.empty() || depth >= MAX_DEPTH || ++nodes > MAX_NODES) return nullptr;
         Node *e = node_new(n);
+        if (!e) return nullptr;
         for (;;) {
             ws();
             if (eof()) { node_unref(e); return nullptr; }
@@ -831,8 +845,8 @@ HRESULT load_task(const std::string &host, Node **out)
         static pthread_mutex_t l = PTHREAD_MUTEX_INITIALIZER;
         static std::vector<std::string> *logged;
         tt::ScopedLock g(l);
-        if (!logged) logged = new std::vector<std::string>;
-        if (std::find(logged->begin(), logged->end(), host) == logged->end() && logged->size() < 256) {
+        if (!logged) logged = new (std::nothrow) std::vector<std::string>;
+        if (logged && std::find(logged->begin(), logged->end(), host) == logged->end() && logged->size() < 256) {
             logged->push_back(host);
             tt_log("Task Scheduler: %s is not a valid task (%#x), skipped\n", host.c_str(), (unsigned)hr);
         }

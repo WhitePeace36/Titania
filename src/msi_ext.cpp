@@ -40,6 +40,34 @@ const ustr SUMINFO_STREAM = u"\005SummaryInformation";
 constexpr size_t MAX_IDT_BYTES = 64u * 1024u * 1024u;
 constexpr DWORD ERR_NO_DATA = 232;
 
+template <class T>
+struct MsiCtrlAlloc {
+    using value_type = T;
+    void *buf = nullptr;
+    MsiCtrlAlloc() noexcept = default;
+    explicit MsiCtrlAlloc(void *p) noexcept : buf(p) {}
+    template <class U>
+    MsiCtrlAlloc(const MsiCtrlAlloc<U> &o) noexcept : buf(o.buf) {}
+    T *allocate(size_t n) noexcept {
+        static_assert(sizeof(T) <= 64 && alignof(T) <= 8, "shared_ptr control block exceeds 64B");
+        (void)n;
+        return static_cast<T *>(buf);
+    }
+    void deallocate(T *p, size_t) noexcept { free(p); }
+    template <class U> bool operator==(const MsiCtrlAlloc<U> &o) const noexcept { return buf == o.buf; }
+    template <class U> bool operator!=(const MsiCtrlAlloc<U> &o) const noexcept { return buf != o.buf; }
+};
+
+template <class T, class... Args>
+static std::shared_ptr<T> msi_make_shared(Args &&...args)
+{
+    T *raw = new (std::nothrow) T(std::forward<Args>(args)...);
+    if (!raw) return {};
+    void *cb = malloc(64);
+    if (!cb) { delete raw; return {}; }
+    return std::shared_ptr<T>(raw, std::default_delete<T>{}, MsiCtrlAlloc<T>(cb));
+}
+
 template <class T> Ptr<T> get_obj(DWORD h, ObjType t)
 {
     return Ptr<T>(static_cast<T *>(handle_get(h, t)));
@@ -380,7 +408,10 @@ UINT db_import_impl(DWORD hdb, const ustr &folder, const ustr &filename)
             }
             parsed[(UINT)pid] = std::move(sp);
         }
-        if (!db->suminfo) db->suminfo = std::make_shared<SummaryInfo>();
+        if (!db->suminfo) {
+            db->suminfo = msi_make_shared<SummaryInfo>();
+            if (!db->suminfo) return ERROR_NOT_ENOUGH_MEMORY;
+        }
         db->suminfo->props.swap(parsed);
         db->dirty = true;
         return ERROR_SUCCESS;
@@ -398,7 +429,8 @@ UINT db_import_impl(DWORD hdb, const ustr &folder, const ustr &filename)
     if (col_names.empty() || col_names.size() != col_types.size() || col_names.size() > 32)
         return E_FUNCTION_FAILED;
 
-    auto nt = std::make_unique<Table>();
+    std::unique_ptr<Table> nt(new (std::nothrow) Table());
+    if (!nt) return ERROR_NOT_ENOUGH_MEMORY;
     nt->name = table_name;
     std::set<ustr> seen_cols;
     for (size_t i = 0; i < col_names.size(); i++) {
@@ -420,7 +452,8 @@ UINT db_import_impl(DWORD hdb, const ustr &folder, const ustr &filename)
         if (lines[li].empty()) continue;
         auto fields = split_tabs(lines[li]);
         if (fields.size() != nt->cols.size()) return E_FUNCTION_FAILED;
-        auto row = std::make_shared<Row>();
+        auto row = msi_make_shared<Row>();
+        if (!row) return ERROR_NOT_ENOUGH_MEMORY;
         row->v.resize(nt->cols.size());
         for (size_t c = 0; c < nt->cols.size(); c++) {
             int type = nt->cols[c].type;
@@ -441,7 +474,8 @@ UINT db_import_impl(DWORD hdb, const ustr &folder, const ustr &filename)
                     !read_unix_file_safe(p2, sbytes, budget))
                     return E_FUNCTION_FAILED;
                 total_stream_bytes += sbytes.size();
-                auto b = std::make_shared<Blob>();
+                auto b = msi_make_shared<Blob>();
+                if (!b) return ERROR_NOT_ENOUGH_MEMORY;
                 b->data = std::move(sbytes);
                 /* Store placeholder; stream name uses primary keys (resolved right after loop) */
                 row->v[c] = Field::of(fname);
@@ -548,12 +582,14 @@ UINT db_merge_impl(DWORD hdb, DWORD hmerge, const ustr *err_table)
         Table *dt = dst->table(tname);
         if (!dt) {
             /* New table: copy schema and all persistent rows */
-            auto nt = std::make_unique<Table>();
+            std::unique_ptr<Table> nt(new (std::nothrow) Table());
+            if (!nt) return ERROR_NOT_ENOUGH_MEMORY;
             nt->name = tname;
             for (size_t c : scols) nt->cols.push_back(st->cols[c]);
             for (const auto &sr : st->rows) {
                 if (sr->temporary) continue;
-                auto nr = std::make_shared<Row>();
+                auto nr = msi_make_shared<Row>();
+                if (!nr) return ERROR_NOT_ENOUGH_MEMORY;
                 nr->v.resize(scols.size());
                 for (size_t i = 0; i < scols.size(); i++) nr->v[i] = sr->v[scols[i]];
                 for (size_t i = 0; i < scols.size(); i++) {
@@ -561,7 +597,8 @@ UINT db_merge_impl(DWORD hdb, DWORD hmerge, const ustr *err_table)
                         ustr sn = src->binary_stream_name(*st, *sr);
                         auto blob = src->stream(sn);
                         if (blob) {
-                            auto nb = std::make_shared<Blob>(*blob);
+                            auto nb = msi_make_shared<Blob>(*blob);
+                            if (!nb) return ERROR_NOT_ENOUGH_MEMORY;
                             dst->set_stream(sn, nb);
                         }
                     }
@@ -600,14 +637,19 @@ UINT db_merge_impl(DWORD hdb, DWORD hmerge, const ustr *err_table)
             for (size_t c : scols) if (st->cols[c].type & T_KEY) keys.push_back(sr->v[c]);
             auto existing = dt->find(keys);
             if (!existing) {
-                auto nr = std::make_shared<Row>();
+                auto nr = msi_make_shared<Row>();
+                if (!nr) return ERROR_NOT_ENOUGH_MEMORY;
                 nr->v.resize(dt->cols.size());
                 for (size_t i = 0; i < common; i++) nr->v[dcols[i]] = sr->v[scols[i]];
                 for (size_t i = 0; i < common; i++) {
                     if (is_binary(dt->cols[dcols[i]].type) && !nr->v[dcols[i]].null()) {
                         ustr sn = src->binary_stream_name(*st, *sr);
                         auto blob = src->stream(sn);
-                        if (blob) dst->set_stream(sn, std::make_shared<Blob>(*blob));
+                        if (blob) {
+                            auto nb = msi_make_shared<Blob>(*blob);
+                            if (!nb) return ERROR_NOT_ENOUGH_MEMORY;
+                            dst->set_stream(sn, nb);
+                        }
                     }
                 }
                 dt->add_row(nr);
@@ -631,7 +673,8 @@ UINT db_merge_impl(DWORD hdb, DWORD hmerge, const ustr *err_table)
         if (err_table && !err_table->empty()) {
             Table *et = dst->table(*err_table);
             if (!et) {
-                auto nt = std::make_unique<Table>();
+                std::unique_ptr<Table> nt(new (std::nothrow) Table());
+                if (!nt) return ERROR_NOT_ENOUGH_MEMORY;
                 nt->name = *err_table;
                 nt->temporary = true;
                 nt->hold = 1;
@@ -648,7 +691,8 @@ UINT db_merge_impl(DWORD hdb, DWORD hmerge, const ustr *err_table)
                 if (ex && ex->v.size() >= 2) {
                     ex->v[1] = Field::of(cf.second);
                 } else {
-                    auto r = std::make_shared<Row>();
+                    auto r = msi_make_shared<Row>();
+                    if (!r) return ERROR_NOT_ENOUGH_MEMORY;
                     r->temporary = true;
                     r->v = { Field::of(cf.first), Field::of(cf.second) };
                     et->add_row(r);

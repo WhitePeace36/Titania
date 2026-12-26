@@ -716,9 +716,11 @@ template <class Self, class Base = IDispatch> struct Part : Disp<Self, Base> {
         tt::ScopedLock l(tree_lock);
         remove(p.root, path(leaf));
         Node *x = find(p.root, path(leaf), true);
+        if (!x) return E_OUTOFMEMORY;
         for (int i = 0; i < n; i++)
             if (m & (1 << i)) {
                 Node *k = node_new(names[i][0] == '#' ? "Day" : names[i]);
+                if (!k) return E_OUTOFMEMORY;
                 if (names[i][0] == '#') k->text = names[i] + 1;
                 x->kids.push_back(k); k->parent = x;
             }
@@ -792,9 +794,11 @@ HRESULT copy_part(tt::IUnknown *src, Node *dst_root, const char *elem)
         Node *from = spath.empty() ? sp->root : find(sp->root, spath);
         if (from == find(dst_root, elem)) return S_OK;   /* already this definition's */
         Node *copy = from ? node_clone(from) : node_new(strrchr(elem, '/') ? strrchr(elem, '/') + 1 : elem);
+        if (!copy) return E_OUTOFMEMORY;
         remove(dst_root, elem);
         std::string pp = elem; size_t sl = pp.rfind('/');
         Node *parent = sl == std::string::npos ? dst_root : find(dst_root, pp.substr(0, sl), true);
+        if (!parent) { node_unref(copy); return E_OUTOFMEMORY; }
         insert(parent, copy);
     }
     return S_OK;
@@ -1145,8 +1149,9 @@ struct MonthlyTrigger final : TriggerT<MonthlyTrigger, IMonthlyTrigger_> {
     {
         tt::ScopedLock l(tree_lock);
         Node *x = find(p.root, "ScheduleByMonth/DaysOfMonth", true);
+        if (!x) return E_OUTOFMEMORY;
         for (size_t i = 0; i < x->kids.size(); i++) if (x->kids[i]->text == "Last") { detach(x->kids[i]); break; }
-        if (v) { Node *k = node_new("Day"); k->text = "Last"; x->kids.push_back(k); k->parent = x; }
+        if (v) { Node *k = node_new("Day"); if (!k) return E_OUTOFMEMORY; k->text = "Last"; x->kids.push_back(k); k->parent = x; }
         return S_OK;
     }
     RANDOM_PROPS
@@ -1173,8 +1178,9 @@ struct MonthlyDOWTrigger final : TriggerT<MonthlyDOWTrigger, IMonthlyDOWTrigger_
     {
         tt::ScopedLock l(tree_lock);
         Node *x = find(p.root, "ScheduleByMonthDayOfWeek/Weeks", true);
+        if (!x) return E_OUTOFMEMORY;
         for (size_t i = x->kids.size(); i-- > 0;) if (x->kids[i]->text != "Last") detach(x->kids[i]);
-        for (int w = 0; w < 4; w++) if (v & (1 << w)) { Node *k = node_new("Week"); k->text = std::to_string(w + 1); x->kids.insert(x->kids.begin() + w, k); k->parent = x; }
+        for (int w = 0; w < 4; w++) if (v & (1 << w)) { Node *k = node_new("Week"); if (!k) return E_OUTOFMEMORY; k->text = std::to_string(w + 1); x->kids.insert(x->kids.begin() + w, k); k->parent = x; }
         return S_OK;
     }
     HRESULT WINAPI get_MonthsOfYear(short *v) override { return gmask("ScheduleByMonthDayOfWeek/Months", MONTH_NAMES, 12, v); }
@@ -1194,8 +1200,9 @@ struct MonthlyDOWTrigger final : TriggerT<MonthlyDOWTrigger, IMonthlyDOWTrigger_
     {
         tt::ScopedLock l(tree_lock);
         Node *x = find(p.root, "ScheduleByMonthDayOfWeek/Weeks", true);
+        if (!x) return E_OUTOFMEMORY;
         for (size_t i = 0; i < x->kids.size(); i++) if (x->kids[i]->text == "Last") { detach(x->kids[i]); break; }
-        if (v) { Node *k = node_new("Week"); k->text = "Last"; x->kids.push_back(k); k->parent = x; }
+        if (v) { Node *k = node_new("Week"); if (!k) return E_OUTOFMEMORY; k->text = "Last"; x->kids.push_back(k); k->parent = x; }
         return S_OK;
     }
     RANDOM_PROPS
@@ -1306,14 +1313,18 @@ struct TriggerCollection final : Part<TriggerCollection, ITriggerCollection_> {
         {
             tt::ScopedLock l(tree_lock);
             Node *n = node_new(name);
+            if (!n) { *out = nullptr; return E_OUTOFMEMORY; }
             if (sched) {
                 Node *s = find(n, sched, true);
                 if (type == TT_DAILY) set_text(s, "DaysInterval", "1");
                 if (type == TT_WEEKLY) set_text(s, "WeeksInterval", "1");
             }
-            insert(find(p.root, "Triggers", true), n);
+            Node *trigs = find(p.root, "Triggers", true);
+            if (!trigs) { node_unref(n); *out = nullptr; return E_OUTOFMEMORY; }
+            insert(trigs, n);
             item = wrap_trigger(n);
         }
+        if (!item) { *out = nullptr; return E_OUTOFMEMORY; }
         *out = item;
         return S_OK;
     }
@@ -1429,15 +1440,18 @@ struct ActionCollection final : Part<ActionCollection, IActionCollection_> {
         {
             tt::ScopedLock l(tree_lock);
             Node *list = find(p.root, "Actions", true);
+            if (!list) { *out = nullptr; return E_OUTOFMEMORY; }
             if (list->kids.size() >= 32) {
                 too_many = true;
             } else {
                 Node *n = node_new(name);
+                if (!n) { *out = nullptr; return E_OUTOFMEMORY; }
                 list->kids.push_back(n); n->parent = list;
                 item = wrap_action(n);
             }
         }
         if (too_many) { *out = nullptr; return (HRESULT)0x8004131D; }   /* SCHED_E_TOO_MANY_NODES */
+        if (!item) { *out = nullptr; return E_OUTOFMEMORY; }
         *out = item;
         return S_OK;
     }
@@ -1482,6 +1496,7 @@ struct ActionCollection final : Part<ActionCollection, IActionCollection_> {
 Node *new_task_tree(void)
 {
     Node *t = node_new("Task");
+    if (!t) return nullptr;
     set_attr(t, "version", "1.2");
     set_attr(t, "xmlns", TASK_NS);
     find(t, "RegistrationInfo", true);
@@ -1522,8 +1537,10 @@ struct TaskDefinition final : Part<TaskDefinition, ITaskDefinition_> {
         {
             tt::ScopedLock l(tree_lock);
             Node *from = find(sp->root, "Triggers");
+            Node *copy = from ? node_clone(from) : node_new("Triggers");
+            if (!copy) return E_OUTOFMEMORY;
             remove(p.root, "Triggers");
-            insert(p.root, from ? node_clone(from) : node_new("Triggers"));
+            insert(p.root, copy);
         }
         return S_OK;
     }
@@ -1550,8 +1567,10 @@ struct TaskDefinition final : Part<TaskDefinition, ITaskDefinition_> {
         {
             tt::ScopedLock l(tree_lock);
             Node *from = find(sp->root, "Actions");
+            Node *copy = from ? node_clone(from) : node_new("Actions");
+            if (!copy) return E_OUTOFMEMORY;
             remove(p.root, "Actions");
-            insert(p.root, from ? node_clone(from) : node_new("Actions"));
+            insert(p.root, copy);
         }
         return S_OK;
     }
@@ -1902,14 +1921,16 @@ struct TaskDirWalk {
     HRESULT walk(const std::string &root, std::vector<std::string> &p, size_t count, HRESULT reg_err)
     {
         if (count > 64) return TS_HR_WIN32(206);
-        int cur = open(root.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        int cur;
+        do { cur = open(root.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC); } while (cur < 0 && errno == EINTR);
         if (cur < 0) return TS_HR_WIN32(5);
         fds.push_back(cur);
         std::string cur_path = root;
         for (size_t i = 0; i < count; i++) {
             std::string match = find_ci_entry_fd(cur, p[i]);
             if (!match.empty()) {
-                int nxt = openat(cur, match.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+                int nxt;
+                do { nxt = openat(cur, match.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC); } while (nxt < 0 && errno == EINTR);
                 if (nxt < 0) {
                     struct stat st = {};
                     bool is_reg = (fstatat(cur, match.c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISREG(st.st_mode));
@@ -1929,7 +1950,8 @@ struct TaskDirWalk {
                 }
                 made.emplace_back(cur, p[i]);
                 created_any = true;
-                int nxt = openat(cur, p[i].c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+                int nxt;
+                do { nxt = openat(cur, p[i].c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC); } while (nxt < 0 && errno == EINTR);
                 if (nxt < 0) {
                     rollback();
                     close_all();
@@ -2080,6 +2102,7 @@ struct TaskFolder final : Disp<TaskFolder, ITaskFolder_> {
             tt::ScopedLock l(tree_lock);
             t = node_clone(sp->root);
         }
+        if (!t) return E_OUTOFMEMORY;
         HRESULT hr = check_task(t);
         if (!hr) hr = register_tree(name, t, flags, user, password, logon, sddl, out);
         node_unref(t);
@@ -2414,6 +2437,7 @@ struct TaskService final : Disp<TaskService, ITaskService_> {
         *out = nullptr;
         if (flags) return E_INVALIDARG;   /* reserved */
         Node *t = new_task_tree();
+        if (!t) return E_OUTOFMEMORY;
         TaskDefinition *td = make_part<TaskDefinition>(t);
         if (!td) { node_unref(t); return E_OUTOFMEMORY; }
         *out = td;

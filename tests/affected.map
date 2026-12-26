@@ -14460,3 +14460,16 @@ src/qmgr.cpp                         ^test_h14_p6a_shurl_1440\b
 src/ieframe_webbrowser.cpp           ^test_h14_p6a_shurl_1440\b
 src/jsproxy.cpp                      ^test_h14_p6a_shurl_1440\b
 tests/test_h14_p6a_shurl_1440.c      ^test_h14_p6a_shurl_1440\b
+# test_h14_p6c_db_1440: Hunt-14 P6C DB/MSI/TaskSchd/Spooler (H14P6C-10/15/16)
+src/odbc32.cpp                       ^test_h14_p6c_db_1440\b
+src/taskschd.cpp                     ^test_h14_p6c_db_1440\b
+src/taskschd_engine.cpp              ^test_h14_p6c_db_1440\b
+src/taskschd_model.cpp               ^test_h14_p6c_db_1440\b
+src/winspool.cpp                     ^test_h14_p6c_db_1440\b
+src/esent.cpp                        ^test_h14_p6c_db_1440\b
+src/winsqlite3.cpp                   ^test_h14_p6c_db_1440\b
+src/msi_ext.cpp                      ^test_h14_p6c_db_1440\b
+src/msi_patch.cpp                    ^test_h14_p6c_db_1440\b
+src/msi_remote.cpp                   ^test_h14_p6c_db_1440\b
+src/msi_rollback.cpp                 ^test_h14_p6c_db_1440\b
+tests/test_h14_p6c_db_1440.c         ^test_h14_p6c_db_1440\b

@@ -24,8 +24,10 @@
 #include <unistd.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <deque>
 #include <memory>
+#include <new>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -580,7 +582,10 @@ void sq_reg(const void *p, uint8_t kind)
 {
     if (!p) return;
     tt::ScopedLock lk(g_sq_live_lock);
-    if (!g_sq_live) g_sq_live = new std::unordered_map<const void *, SqLiveEntry>();
+    if (!g_sq_live) {
+        g_sq_live = new (std::nothrow) std::unordered_map<const void *, SqLiveEntry>();
+        if (!g_sq_live) return;
+    }
     (*g_sq_live)[p] = { kind, false, ++g_sq_gen };
 }
 bool sq_unreg(const void *p, uint8_t kind)
@@ -767,7 +772,42 @@ struct RtreeGeomCtx {
     void *ctx;
 };
 
+template <class T>
+class SqRef {
+    T *p_ = nullptr;
+public:
+    SqRef() = default;
+    SqRef(std::nullptr_t) noexcept {}
+    explicit SqRef(T *p) noexcept : p_(p) {}
+    SqRef(const SqRef &o) noexcept : p_(o.p_) { if (p_) p_->refs.fetch_add(1, std::memory_order_relaxed); }
+    SqRef(SqRef &&o) noexcept : p_(o.p_) { o.p_ = nullptr; }
+    ~SqRef() { reset(); }
+    SqRef &operator=(const SqRef &o) noexcept {
+        if (this != &o) {
+            if (o.p_) o.p_->refs.fetch_add(1, std::memory_order_relaxed);
+            reset();
+            p_ = o.p_;
+        }
+        return *this;
+    }
+    SqRef &operator=(SqRef &&o) noexcept {
+        if (this != &o) { reset(); p_ = o.p_; o.p_ = nullptr; }
+        return *this;
+    }
+    SqRef &operator=(std::nullptr_t) noexcept { reset(); return *this; }
+    void reset(T *p = nullptr) noexcept {
+        T *old = p_;
+        p_ = p;
+        if (old && old->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete old;
+    }
+    T *get() const noexcept { return p_; }
+    T *operator->() const noexcept { return p_; }
+    T &operator*() const noexcept { return *p_; }
+    explicit operator bool() const noexcept { return p_ != nullptr; }
+};
+
 struct DbHooks {
+    std::atomic<uint32_t> refs{1};
     bool zombie_sentinel_attached = false;
 
     GuestBusyCb busy_cb = nullptr;
@@ -810,11 +850,11 @@ struct DbHooks {
 };
 
 pthread_mutex_t g_hooks_mutex = PTHREAD_MUTEX_INITIALIZER;
-std::unordered_map<sqlite3 *, std::shared_ptr<DbHooks>> g_db_hooks;
+std::unordered_map<sqlite3 *, SqRef<DbHooks>> g_db_hooks;
 
 static void erase_db_hooks(sqlite3 *db)
 {
-    std::shared_ptr<DbHooks> doomed;
+    SqRef<DbHooks> doomed;
     {
         tt::ScopedLock lk(g_hooks_mutex);
         auto it = g_db_hooks.find(db);
@@ -835,12 +875,15 @@ static int sysv_zombie_dummy_coll(void *, int, const void *, int, const void *)
     return 0;
 }
 
-static std::shared_ptr<DbHooks> get_or_create_db_hooks(sqlite3 *db)
+static SqRef<DbHooks> get_or_create_db_hooks(sqlite3 *db)
 {
     tt::ScopedLock lk(g_hooks_mutex);
-    auto &slot = g_db_hooks[db];
-    if (!slot) slot = std::make_shared<DbHooks>();
-    return slot;
+    auto it = g_db_hooks.find(db);
+    if (it != g_db_hooks.end()) return it->second;
+    SqRef<DbHooks> h(new (std::nothrow) DbHooks());
+    if (!h) return nullptr;
+    g_db_hooks[db] = h;
+    return h;
 }
 
 static int sysv_busy_tramp(void *p, int count)
@@ -1220,11 +1263,16 @@ static int sysv_rtree_geom_tramp(sqlite3_rtree_geometry *g, int nCoord, sqlite3_
     return r;
 }
 
+struct RtreeQueryFlag {
+    std::atomic<uint32_t> refs{1};
+    bool ran = false;
+};
+
 struct RtreeQueryCtx {
     GuestRtreeQueryCb fn;
     GuestDestructor dtor;
     void *ctx;
-    std::shared_ptr<bool> dtor_ran;
+    SqRef<RtreeQueryFlag> dtor_ran;
 };
 
 static int sysv_rtree_query_tramp(sqlite3_rtree_query_info *info)
@@ -1251,7 +1299,7 @@ static void sysv_rtree_query_dtor(void *p)
 {
     auto *rc = static_cast<RtreeQueryCtx *>(p);
     if (!rc) return;
-    if (rc->dtor_ran) *rc->dtor_ran = true;
+    if (rc->dtor_ran) rc->dtor_ran->ran = true;
     GuestDestructor d = rc->dtor;
     void *c = rc->ctx;
     delete rc;
@@ -2200,6 +2248,7 @@ static WINAPI int tt_sqlite3_busy_handler(sqlite3 *db, GuestBusyCb cb, void *arg
     auto *h = sq();
     if (!h->busy_handler || !sq_valid(db, SQ_KIND_DB)) return SQLITE_MISUSE_;
     auto hk = get_or_create_db_hooks(db);
+    if (!hk) return SQLITE_NOMEM_;
     {
         tt::ScopedLock lk(g_hooks_mutex);
         hk->busy_cb = cb;
@@ -2284,7 +2333,7 @@ static WINAPI int tt_sqlite3_close_v2(sqlite3 *db)
     bool sentinel_ok = false;
     bool has_hooks = false;
     if (db) {
-        std::shared_ptr<DbHooks> hk;
+        SqRef<DbHooks> hk;
         bool need_attach = false;
         {
             tt::ScopedLock lk(g_hooks_mutex);
@@ -2328,6 +2377,7 @@ static WINAPI int tt_sqlite3_collation_needed(sqlite3 *db, void *arg, GuestCollN
     auto *h = sq();
     if (!h->collation_needed || !sq_valid(db, SQ_KIND_DB)) return SQLITE_MISUSE_;
     auto hk = get_or_create_db_hooks(db);
+    if (!hk) return SQLITE_NOMEM_;
     {
         tt::ScopedLock lk(g_hooks_mutex);
         hk->coll_needed_cb = cb;
@@ -2341,6 +2391,7 @@ static WINAPI int tt_sqlite3_collation_needed16(sqlite3 *db, void *arg, GuestCol
     auto *h = sq();
     if (!h->collation_needed16 || !sq_valid(db, SQ_KIND_DB)) return SQLITE_MISUSE_;
     auto hk = get_or_create_db_hooks(db);
+    if (!hk) return SQLITE_NOMEM_;
     {
         tt::ScopedLock lk(g_hooks_mutex);
         hk->coll_needed16_cb = cb;
@@ -2376,6 +2427,7 @@ static WINAPI void *tt_sqlite3_commit_hook(sqlite3 *db, GuestCommitCb cb, void *
     auto *h = sq();
     if (!h->commit_hook || !sq_valid(db, SQ_KIND_DB)) return nullptr;
     auto hk = get_or_create_db_hooks(db);
+    if (!hk) return nullptr;
     void *prev = nullptr;
     {
         tt::ScopedLock lk(g_hooks_mutex);
@@ -3131,6 +3183,7 @@ static WINAPI void *tt_sqlite3_profile(sqlite3 *db, GuestProfileCb cb, void *arg
     auto *h = sq();
     if (!h->profile || !sq_valid(db, SQ_KIND_DB)) return nullptr;
     auto hk = get_or_create_db_hooks(db);
+    if (!hk) return nullptr;
     void *prev = nullptr;
     {
         tt::ScopedLock lk(g_hooks_mutex);
@@ -3147,6 +3200,7 @@ static WINAPI void tt_sqlite3_progress_handler(sqlite3 *db, int nOps, GuestProgr
     auto *h = sq();
     if (!h->progress_handler || !sq_valid(db, SQ_KIND_DB)) return;
     auto hk = get_or_create_db_hooks(db);
+    if (!hk) return;
     {
         tt::ScopedLock lk(g_hooks_mutex);
         hk->progress_cb = cb;
@@ -3316,6 +3370,7 @@ static WINAPI void *tt_sqlite3_rollback_hook(sqlite3 *db, GuestRollbackCb cb, vo
     auto *h = sq();
     if (!h->rollback_hook || !sq_valid(db, SQ_KIND_DB)) return nullptr;
     auto hk = get_or_create_db_hooks(db);
+    if (!hk) return nullptr;
     void *prev = nullptr;
     {
         tt::ScopedLock lk(g_hooks_mutex);
@@ -3333,7 +3388,9 @@ static WINAPI int tt_sqlite3_rtree_geometry_callback(sqlite3 *db, const char *zG
     if (!h->rtree_geometry_callback || !sq_valid(db, SQ_KIND_DB) || !zGeom || !probe_cstr_opt(zGeom)) return SQLITE_MISUSE_;
     if (!xGeom) return h->rtree_geometry_callback(db, zGeom, nullptr, nullptr);
     auto hk = get_or_create_db_hooks(db);
-    auto rc = std::make_unique<RtreeGeomCtx>(RtreeGeomCtx{ xGeom, pContext });
+    if (!hk) return SQLITE_NOMEM_;
+    std::unique_ptr<RtreeGeomCtx> rc(new (std::nothrow) RtreeGeomCtx{ xGeom, pContext });
+    if (!rc) return SQLITE_NOMEM_;
     RtreeGeomCtx *raw = rc.get();
     int r = h->rtree_geometry_callback(db, zGeom, sysv_rtree_geom_tramp, raw);
     if (r == SQLITE_OK_) {
@@ -3348,11 +3405,12 @@ static WINAPI int tt_sqlite3_rtree_query_callback(sqlite3 *db, const char *zQuer
     auto *h = sq();
     if (!h->rtree_query_callback || !sq_valid(db, SQ_KIND_DB) || !zQuery || !probe_cstr_opt(zQuery)) return SQLITE_MISUSE_;
     if (!xQuery) return h->rtree_query_callback(db, zQuery, nullptr, nullptr, nullptr);
-    auto ran = std::make_shared<bool>(false);
+    SqRef<RtreeQueryFlag> ran(new (std::nothrow) RtreeQueryFlag());
+    if (!ran) return SQLITE_NOMEM_;
     auto *rc = new (std::nothrow) RtreeQueryCtx{ xQuery, xDestructor, pContext, ran };
     if (!rc) return SQLITE_NOMEM_;
     int r = h->rtree_query_callback(db, zQuery, sysv_rtree_query_tramp, rc, sysv_rtree_query_dtor);
-    if (r != SQLITE_OK_ && !*ran) delete rc;
+    if (r != SQLITE_OK_ && !ran->ran) delete rc;
     return r;
 }
 
@@ -3370,6 +3428,7 @@ static WINAPI int tt_sqlite3_set_authorizer(sqlite3 *db, GuestAuthCb cb, void *a
     auto *h = sq();
     if (!h->set_authorizer || !sq_valid(db, SQ_KIND_DB)) return SQLITE_MISUSE_;
     auto hk = get_or_create_db_hooks(db);
+    if (!hk) return SQLITE_NOMEM_;
     {
         tt::ScopedLock lk(g_hooks_mutex);
         hk->auth_cb = cb;
@@ -3646,6 +3705,7 @@ static WINAPI void *tt_sqlite3_trace(sqlite3 *db, GuestTraceCb cb, void *arg)
     auto *h = sq();
     if (!h->trace || !sq_valid(db, SQ_KIND_DB)) return nullptr;
     auto hk = get_or_create_db_hooks(db);
+    if (!hk) return nullptr;
     void *prev = nullptr;
     {
         tt::ScopedLock lk(g_hooks_mutex);
@@ -3662,6 +3722,7 @@ static WINAPI int tt_sqlite3_trace_v2(sqlite3 *db, unsigned uMask, GuestTraceV2C
     auto *h = sq();
     if (!h->trace_v2 || !sq_valid(db, SQ_KIND_DB)) return SQLITE_MISUSE_;
     auto hk = get_or_create_db_hooks(db);
+    if (!hk) return SQLITE_NOMEM_;
     {
         tt::ScopedLock lk(g_hooks_mutex);
         hk->trace_v2_cb = cb;
@@ -3687,6 +3748,7 @@ static WINAPI void *tt_sqlite3_update_hook(sqlite3 *db, GuestUpdateCb cb, void *
     auto *h = sq();
     if (!h->update_hook || !sq_valid(db, SQ_KIND_DB)) return nullptr;
     auto hk = get_or_create_db_hooks(db);
+    if (!hk) return nullptr;
     void *prev = nullptr;
     {
         tt::ScopedLock lk(g_hooks_mutex);
@@ -3892,6 +3954,7 @@ static WINAPI void *tt_sqlite3_wal_hook(sqlite3 *db, GuestWalCb cb, void *arg)
     auto *h = sq();
     if (!h->wal_hook || !sq_valid(db, SQ_KIND_DB)) return nullptr;
     auto hk = get_or_create_db_hooks(db);
+    if (!hk) return nullptr;
     void *prev = nullptr;
     {
         tt::ScopedLock lk(g_hooks_mutex);

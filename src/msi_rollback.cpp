@@ -28,6 +28,8 @@
 #include <stdarg.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <atomic>
+#include <new>
 #include <unordered_map>
 
 
@@ -75,6 +77,36 @@ static void close_key(HKEY_ h) { api<close_t>("advapi32", "RegCloseKey")(h); }
 
 typedef tt_reg_item RegValue;
 struct RegTree { std::vector<RegValue> values; std::vector<std::pair<ustr, RegTree>> subkeys; bool link = false; };
+struct SharedRegTree { std::atomic<uint32_t> refs{1}; RegTree tree; };
+
+class SharedRegTreeRef {
+    SharedRegTree *p_ = nullptr;
+public:
+    SharedRegTreeRef() = default;
+    explicit SharedRegTreeRef(SharedRegTree *p) noexcept : p_(p) {}
+    SharedRegTreeRef(const SharedRegTreeRef &o) noexcept : p_(o.p_) { if (p_) p_->refs.fetch_add(1, std::memory_order_relaxed); }
+    SharedRegTreeRef(SharedRegTreeRef &&o) noexcept : p_(o.p_) { o.p_ = nullptr; }
+    ~SharedRegTreeRef() { reset(); }
+    SharedRegTreeRef &operator=(const SharedRegTreeRef &o) noexcept {
+        if (this != &o) {
+            if (o.p_) o.p_->refs.fetch_add(1, std::memory_order_relaxed);
+            reset();
+            p_ = o.p_;
+        }
+        return *this;
+    }
+    SharedRegTreeRef &operator=(SharedRegTreeRef &&o) noexcept {
+        if (this != &o) { reset(); p_ = o.p_; o.p_ = nullptr; }
+        return *this;
+    }
+    void reset(SharedRegTree *p = nullptr) noexcept {
+        SharedRegTree *old = p_;
+        p_ = p;
+        if (old && old->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete old;
+    }
+    SharedRegTree *operator->() const noexcept { return p_; }
+    explicit operator bool() const noexcept { return p_ != nullptr; }
+};
 
 /* 0, or why the key or one in it cannot be read (a subkey that others delete meanwhile is no error). Two names led here again and
  * again: one that starts with a NUL (a C string for it is "", the key itself), and a link; the delete does not follow links in the
@@ -243,16 +275,17 @@ bool rb_reg_tree(HKEY_ root, const ustr &key, DWORD view)
 {
     Journal *j = journal;
     if (!j) return true;
-    auto t = std::make_shared<RegTree>();
-    if (LONG e = read_tree(root, key, view, *t)) return tt_reg_gone(e);
+    SharedRegTreeRef t(new (std::nothrow) SharedRegTree());
+    if (!t) return false;
+    if (LONG e = read_tree(root, key, view, t->tree)) return tt_reg_gone(e);
     int mw = machine_writes;
     if (uint32_t rcode = predef_root_code(root)) {
         std::vector<uint8_t> pl;
         mu_u32(pl, rcode); mu_u32(pl, view); mu_u32(pl, (uint32_t)mw); mu_ustr(pl, key);
-        mu_tree(pl, *t);
+        mu_tree(pl, t->tree);
         meta_record(j, MU_REG_TREE, pl);
     }
-    j->undo.push_back([root, key, view, t, mw]() { MachineWrites w(mw); reg_delete_tree(root, key, view); write_tree(root, key, *t, view); });
+    j->undo.push_back([root, key, view, t, mw]() { MachineWrites w(mw); reg_delete_tree(root, key, view); write_tree(root, key, t->tree, view); });
     return true;
 }
 

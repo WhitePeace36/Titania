@@ -33,6 +33,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <new>
 #include <atomic>
 #include <set>
 #include <stdio.h>
@@ -188,9 +189,10 @@ bool cups_server_reachable(const cups_api *c)
     memcpy(sa.sun_path, srv, len + 1);
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd < 0) return false;
-    int rc = connect(fd, (struct sockaddr *)&sa, (socklen_t)(offsetof(struct sockaddr_un, sun_path) + len + 1));
-    bool ok = (rc == 0);
-    if (rc < 0 && (errno == EINPROGRESS || errno == EAGAIN || errno == EINTR)) {
+    int rc;
+    do { rc = connect(fd, (struct sockaddr *)&sa, (socklen_t)(offsetof(struct sockaddr_un, sun_path) + len + 1)); } while (rc < 0 && errno == EINTR);
+    bool ok = (rc == 0 || (rc < 0 && errno == EISCONN));
+    if (rc < 0 && (errno == EINPROGRESS || errno == EAGAIN || errno == EALREADY)) {
         if (tt_poll_fd_eintr(fd, POLLOUT, 150) > 0) {
             int err = 0; socklen_t el = sizeof(err);
             ok = getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &el) == 0 && err == 0;
@@ -274,9 +276,8 @@ std::vector<cups_queue> cups_queues()
     }
     {
         tt::ScopedLock g(cups_mu);
-        if (!cache_p) cache_p = new std::vector<cups_queue>();
-        *cache_p = fresh;
-        when = tt_monotonic_100ns();
+        if (!cache_p) cache_p = new (std::nothrow) std::vector<cups_queue>();
+        if (cache_p) { *cache_p = fresh; when = tt_monotonic_100ns(); }
     }
     return fresh;
 }
@@ -672,7 +673,8 @@ tt_print_job *tt_print_job_start(const WCHAR *printer, const tt_devmodew *dm, co
 {
     tt_printer_desc p;
     if (!tt_printer_find(printer, &p)) return nullptr;
-    tt_print_job *j = new tt_print_job();
+    tt_print_job *j = new (std::nothrow) tt_print_job();
+    if (!j) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     j->raw = raw; j->title = title ? title : tt_wstr();
     if (dm) j->dm = *dm; else default_devmode(p, &j->dm);
     tt_wstr out = output && *output ? output : tt_wstr();
@@ -993,7 +995,8 @@ static BOOL open_printer(const WCHAR *name, HANDLE *out, const printer_defaults_
         if (GetComputerNameW_ && GetComputerNameW_(cn, &n) && k == n && same_name(tt_wstr(cn, n), tt_wstr(name + 2, k).c_str()))
             name = name[2 + k] ? name + 3 + k : nullptr;
     }
-    prn_handle *h = new prn_handle();
+    prn_handle *h = new (std::nothrow) prn_handle();
+    if (!h) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     if (!name || is_xcv_name(name)) h->server = true;   /* the local print server or XcvMonitor/XcvPort */
     else {
         tt_devmodew raw_dm = {};
@@ -1680,7 +1683,8 @@ static int spool_dir_fd(const char *dir, bool create)
     if (!*tt_prefix_path(root, sizeof root, nullptr, "drive_c")) { errno = ENOENT; return -1; }
     size_t rlen = strlen(root);
     if (!dir || strncmp(dir, root, rlen) != 0 || dir[rlen] != '/') { errno = ENOENT; return -1; }
-    int fd = open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int fd;
+    do { fd = open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
     if (fd < 0) return -1;
     const char *p = dir + rlen + 1;
     while (*p) {
@@ -1690,7 +1694,8 @@ static int spool_dir_fd(const char *dir, bool create)
         std::string comp = slash ? std::string(p, (size_t)(slash - p)) : std::string(p);
         if (comp.empty() || comp == "." || comp == "..") { close(fd); errno = EINVAL; return -1; }
         if (create) mkdirat(fd, comp.c_str(), 0755);   /* may already exist */
-        int sub = openat(fd, comp.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        int sub;
+        do { sub = openat(fd, comp.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC); } while (sub < 0 && errno == EINTR);
         int e = errno; close(fd); errno = e;
         fd = sub;
         if (fd < 0) return -1;
@@ -1770,7 +1775,8 @@ static WINAPI BOOL tt_ScheduleJob(HANDLE hp, DWORD id)
         std::string base = slash != std::string::npos ? spl.substr(slash + 1) : std::string();
         int dfd = spool_dir_fd(sdir.c_str(), false);
         if (dfd < 0 || base.empty()) { if (dfd >= 0) close(dfd); tt_set_last_error(ERROR_FILE_NOT_FOUND_); return FALSE; }
-        int in = openat(dfd, base.c_str(), O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+        int in;
+        do { in = openat(dfd, base.c_str(), O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC); } while (in < 0 && errno == EINTR);
         if (in < 0) { close(dfd); tt_set_last_error(ERROR_FILE_NOT_FOUND_); return FALSE; }
         struct stat st;
         if (fstat(in, &st) || !S_ISREG(st.st_mode) || st.st_size > ((off_t)1 << 31)) {
@@ -1808,7 +1814,8 @@ bool tt_ws_is_valid_handle(HANDLE hp, bool *is_server, tt_printer_desc *out_desc
 bool tt_ws_open_printer_handle(const tt_printer_desc &desc, const tt_devmodew *dm, HANDLE *out)
 {
     if (!out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
-    prn_handle *h = new prn_handle();
+    prn_handle *h = new (std::nothrow) prn_handle();
+    if (!h) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
     h->server = false;
     h->p = desc;
     if (dm) h->dm = *dm; else default_devmode(desc, &h->dm);
