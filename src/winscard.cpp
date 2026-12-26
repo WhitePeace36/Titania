@@ -11,7 +11,9 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/str_conv.h"
+#include "util/try_alloc.h"
 #include "com.h"
+#include <memory>
 
 #include <errno.h>
 #include <pthread.h>
@@ -578,8 +580,9 @@ static LONG introduce_card_type_impl(SCARDCONTEXT_ hContext, const std::string &
     if (name.empty() || cbAtrLen > MAX_ATR_LEN_) return SCARD_E_INVALID_PARAMETER_;
     if (pguidPrimaryProvider && !tt_mem_readable(pguidPrimaryProvider, sizeof(GUID)))
         return SCARD_E_INVALID_PARAMETER_;
+    constexpr DWORD kMaxInterfaces = 1024u;
     if (dwInterfaceCount > 0) {
-        if (!rgguidInterfaces) return SCARD_E_INVALID_PARAMETER_;
+        if (dwInterfaceCount > kMaxInterfaces || !rgguidInterfaces) return SCARD_E_INVALID_PARAMETER_;
         size_t bytes = 0;
         if (__builtin_mul_overflow((size_t)dwInterfaceCount, sizeof(GUID), &bytes) ||
             !tt_mem_readable(rgguidInterfaces, bytes))
@@ -629,22 +632,25 @@ static LONG get_status_change_impl(SCARDCONTEXT_ hContext, DWORD dwTimeout,
     if (!ctx_ok) return ctx_err;
     if (cReaders == 0) return SCARD_S_SUCCESS_;
     if (!rgReaderStates) return SCARD_E_INVALID_PARAMETER_;
+    constexpr DWORD kMaxReaders = 4096u;
+    if (cReaders > kMaxReaders) return SCARD_E_INVALID_PARAMETER_;
     size_t total_bytes = 0;
     if (__builtin_mul_overflow((size_t)cReaders, sizeof(ReaderStateT), &total_bytes) ||
         !tt_mem_writable(rgReaderStates, total_bytes))
         return SCARD_E_INVALID_PARAMETER_;
 
-    /* Snapshot reader names and current states outside the lock. */
-    std::vector<std::string> names(cReaders);
-    std::vector<DWORD> cur_states(cReaders, 0);
-    std::vector<DWORD> ev_states(cReaders, 0);
-    std::vector<bool> ignored(cReaders, false);
+    /* Snapshot reader names and current states outside the lock (fallible allocations). */
+    std::unique_ptr<std::string[]> names(new (std::nothrow) std::string[cReaders]);
+    std::unique_ptr<DWORD, decltype(&free)> cur_states((DWORD *)calloc(cReaders, sizeof(DWORD)), free);
+    std::unique_ptr<DWORD, decltype(&free)> ev_states((DWORD *)calloc(cReaders, sizeof(DWORD)), free);
+    std::unique_ptr<uint8_t, decltype(&free)> ignored((uint8_t *)calloc(cReaders, 1), free);
+    if (!names || !cur_states || !ev_states || !ignored) return SCARD_E_NO_MEMORY_;
     for (DWORD i = 0; i < cReaders; i++) {
         ReaderStateT rs {};
         if (!tt_peek_copy(&rs, &rgReaderStates[i], sizeof(rs))) return SCARD_E_INVALID_PARAMETER_;
-        cur_states[i] = rs.dwCurrentState;
+        cur_states.get()[i] = rs.dwCurrentState;
         if (rs.dwCurrentState & SCARD_STATE_IGNORE_) {
-            ignored[i] = true;
+            ignored.get()[i] = 1;
             continue;
         }
         if (!rs.szReader) return SCARD_E_INVALID_PARAMETER_;
@@ -685,11 +691,11 @@ static LONG get_status_change_impl(SCARDCONTEXT_ hContext, DWORD dwTimeout,
         bool any_changed = false;
         DWORD rdr_count = (DWORD)std::min(g_readers.size(), (size_t)0xFFFFu);
         for (DWORD i = 0; i < cReaders; i++) {
-            if (ignored[i]) {
-                ev_states[i] = SCARD_STATE_IGNORE_;
+            if (ignored.get()[i]) {
+                ev_states.get()[i] = SCARD_STATE_IGNORE_;
                 continue;
             }
-            DWORD cur = cur_states[i];
+            DWORD cur = cur_states.get()[i];
             DWORD ev = 0;
             bool changed = false;
             if (is_pnp_notification(names[i])) {
@@ -712,7 +718,7 @@ static LONG get_status_change_impl(SCARDCONTEXT_ hContext, DWORD dwTimeout,
                     changed = true;
                 }
             }
-            ev_states[i] = ev;
+            ev_states.get()[i] = ev;
             if (changed) any_changed = true;
         }
         return any_changed;
@@ -720,8 +726,8 @@ static LONG get_status_change_impl(SCARDCONTEXT_ hContext, DWORD dwTimeout,
 
     auto flush_states = [&]() -> bool {
         for (DWORD i = 0; i < cReaders; i++) {
-            if (!tt_poke(&rgReaderStates[i].dwEventState, ev_states[i])) return false;
-            if (!ignored[i] && !tt_poke(&rgReaderStates[i].cbAtr, (DWORD)0)) return false;
+            if (!tt_poke(&rgReaderStates[i].dwEventState, ev_states.get()[i])) return false;
+            if (!ignored.get()[i] && !tt_poke(&rgReaderStates[i].cbAtr, (DWORD)0)) return false;
         }
         return true;
     };
@@ -1745,19 +1751,22 @@ static LONG locate_cards_impl(SCARDCONTEXT_ hContext, ReaderStateT *rgReaderStat
         return err;
     }
     if (!rgReaderStates) return SCARD_E_INVALID_PARAMETER_;
+    constexpr DWORD kMaxReaders = 4096u;
+    if (cReaders > kMaxReaders) return SCARD_E_INVALID_PARAMETER_;
     size_t total = 0;
     if (__builtin_mul_overflow((size_t)cReaders, sizeof(ReaderStateT), &total) ||
         !tt_mem_writable(rgReaderStates, total))
         return SCARD_E_INVALID_PARAMETER_;
 
-    std::vector<std::string> names(cReaders);
-    std::vector<DWORD> ev_states(cReaders, 0);
-    std::vector<bool> ignored(cReaders, false);
+    std::unique_ptr<std::string[]> names(new (std::nothrow) std::string[cReaders]);
+    std::unique_ptr<DWORD, decltype(&free)> ev_states((DWORD *)calloc(cReaders, sizeof(DWORD)), free);
+    std::unique_ptr<uint8_t, decltype(&free)> ignored((uint8_t *)calloc(cReaders, 1), free);
+    if (!names || !ev_states || !ignored) return SCARD_E_NO_MEMORY_;
     for (DWORD i = 0; i < cReaders; i++) {
         ReaderStateT rs {};
         if (!tt_peek_copy(&rs, &rgReaderStates[i], sizeof(rs))) return SCARD_E_INVALID_PARAMETER_;
         if (rs.dwCurrentState & SCARD_STATE_IGNORE_) {
-            ignored[i] = true;
+            ignored.get()[i] = 1;
             continue;
         }
         bool ok = is_wide
@@ -1774,16 +1783,16 @@ static LONG locate_cards_impl(SCARDCONTEXT_ hContext, ReaderStateT *rgReaderStat
         return err;
     }
     for (DWORD i = 0; i < cReaders; i++) {
-        if (ignored[i]) {
-            ev_states[i] = SCARD_STATE_IGNORE_;
+        if (ignored.get()[i]) {
+            ev_states.get()[i] = SCARD_STATE_IGNORE_;
             continue;
         }
-        ev_states[i] = g_readers.count(names[i]) ? SCARD_STATE_EMPTY_ : SCARD_STATE_UNKNOWN_;
+        ev_states.get()[i] = g_readers.count(names[i]) ? SCARD_STATE_EMPTY_ : SCARD_STATE_UNKNOWN_;
     }
     pthread_mutex_unlock(&g_scard_lock);
     for (DWORD i = 0; i < cReaders; i++) {
-        if (!tt_poke(&rgReaderStates[i].dwEventState, ev_states[i])) return SCARD_E_INVALID_PARAMETER_;
-        if (!ignored[i] && !tt_poke(&rgReaderStates[i].cbAtr, (DWORD)0)) return SCARD_E_INVALID_PARAMETER_;
+        if (!tt_poke(&rgReaderStates[i].dwEventState, ev_states.get()[i])) return SCARD_E_INVALID_PARAMETER_;
+        if (!ignored.get()[i] && !tt_poke(&rgReaderStates[i].cbAtr, (DWORD)0)) return SCARD_E_INVALID_PARAMETER_;
     }
     return SCARD_S_SUCCESS_;
 }
@@ -2020,6 +2029,7 @@ static LONG WINAPI tt_SCardConnectW(SCARDCONTEXT_ hContext, LPCWSTR szReader, DW
 static LONG WINAPI tt_SCardReconnect(SCARDHANDLE_ hCard, DWORD dwShareMode, DWORD dwPreferredProtocols,
                                      DWORD dwInitialization, LPDWORD pdwActiveProtocol)
 {
+    bool prot_ok = !pdwActiveProtocol || tt_mem_writable(pdwActiveProtocol, sizeof(DWORD));
     pthread_mutex_lock(&g_scard_lock);
     auto it = g_cards.find(hCard);
     if (it == g_cards.end()) {
@@ -2035,7 +2045,7 @@ static LONG WINAPI tt_SCardReconnect(SCARDHANDLE_ hCard, DWORD dwShareMode, DWOR
         pthread_mutex_unlock(&g_scard_lock);
         return SCARD_E_INVALID_VALUE_;
     }
-    if (pdwActiveProtocol && !tt_mem_writable(pdwActiveProtocol, sizeof(DWORD))) {
+    if (!prot_ok) {
         pthread_mutex_unlock(&g_scard_lock);
         return SCARD_E_INVALID_PARAMETER_;
     }
@@ -2046,8 +2056,9 @@ static LONG WINAPI tt_SCardReconnect(SCARDHANDLE_ hCard, DWORD dwShareMode, DWOR
     it->second->share_mode = dwShareMode;
     it->second->active_protocol = SCARD_PROTOCOL_UNDEFINED_;
     (void)dwPreferredProtocols;
-    if (pdwActiveProtocol) *pdwActiveProtocol = SCARD_PROTOCOL_UNDEFINED_;
     pthread_mutex_unlock(&g_scard_lock);
+    if (pdwActiveProtocol && !tt_poke(pdwActiveProtocol, (DWORD)SCARD_PROTOCOL_UNDEFINED_))
+        return SCARD_E_INVALID_PARAMETER_;
     return SCARD_S_SUCCESS_;
 }
 
@@ -2269,6 +2280,7 @@ static LONG WINAPI tt_SCardControl(SCARDHANDLE_ hCard, DWORD dwControlCode,
 
 static LONG WINAPI tt_SCardGetAttrib(SCARDHANDLE_ hCard, DWORD dwAttrId, BYTE *pbAttr, LPDWORD pcbAttrLen)
 {
+    bool len_ok = pcbAttrLen && tt_mem_writable(pcbAttrLen, sizeof(DWORD));
     std::vector<BYTE> val;
     SCARDCONTEXT_ ctx = 0;
     pthread_mutex_lock(&g_scard_lock);
@@ -2277,7 +2289,7 @@ static LONG WINAPI tt_SCardGetAttrib(SCARDHANDLE_ hCard, DWORD dwAttrId, BYTE *p
         pthread_mutex_unlock(&g_scard_lock);
         return ERROR_INVALID_HANDLE;
     }
-    if (!pcbAttrLen || !tt_mem_writable(pcbAttrLen, sizeof(DWORD))) {
+    if (!len_ok) {
         pthread_mutex_unlock(&g_scard_lock);
         return SCARD_E_INVALID_PARAMETER_;
     }

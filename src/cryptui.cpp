@@ -7,8 +7,10 @@
  */
 #include "titania.h"
 #include "util/k32_alloc.h"
+#include "util/code_ptr.h"
 #include "util/fd_io.h"
 #include "util/file_save.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "crypt_int.h"
 #include <new>
@@ -373,6 +375,31 @@ static bool read_host_file(const WCHAR *win_path, std::vector<BYTE> &out)
     return ok;
 }
 
+static bool read_host_file_try(const WCHAR *win_path, tt::TryBuf &out)
+{
+    std::string u8;
+    if (!read_wstr_utf8(win_path, u8)) return false;
+    char *up = tt_win_to_unix(u8.c_str());
+    if (!up) return false;
+    struct stat st{};
+    int fd = tt_open_regular_ro(up, &st, false);
+    free(up);
+    if (fd < 0) return false;
+    if (st.st_size < 0 || (uint64_t)st.st_size > (64u << 20)) { close(fd); return false; }
+    BYTE chunk[16384];
+    size_t total = 0;
+    bool ok = true;
+    for (;;) {
+        ssize_t r = tt_read_some_fd(fd, chunk, sizeof(chunk));
+        if (r < 0) { ok = false; break; }
+        if (r == 0) break;
+        if (total + (size_t)r > (64u << 20) || !out.append(chunk, (size_t)r)) { ok = false; break; }
+        total += (size_t)r;
+    }
+    close(fd);
+    return ok;
+}
+
 static bool write_host_file(const WCHAR *win_path, const BYTE *data, size_t len)
 {
     std::string u8;
@@ -595,6 +622,10 @@ static WINAPI const cr::CERT_CONTEXT *tt_CryptUIDlgSelectCertificateW(const CRYP
     }
     /* Snapshot display store handles onto the stack before invoking guest filter callback */
     if (s.pFilterCallback && s.cDisplayStores) {
+        if (!tt_code_callable((const void *)s.pFilterCallback)) {
+            tt_set_last_error(E_INVALIDARG_U32_);
+            return nullptr;
+        }
         void *stores[256];
         memcpy(stores, s.rghDisplayStores, s.cDisplayStores * sizeof(void *));
         using enum_cert_t = const cr::CERT_CONTEXT *(WINAPI *)(void *, const cr::CERT_CONTEXT *);
@@ -1185,7 +1216,7 @@ static WINAPI BOOL tt_CryptUIWizDigitalSign(DWORD dwFlags, HWND hwndParent, cons
     }
 
     /* Resolve subject bytes (file or blob) */
-    std::vector<BYTE> subject_data;
+    tt::TryBuf subject_data;
     if (info.dwSubjectChoice == CRYPTUI_WIZ_DS_BLOB_) {
         if (!info.pSignBlobInfo || !tt_mem_readable(info.pSignBlobInfo, sizeof(*info.pSignBlobInfo))) {
             tt_set_last_error(E_INVALIDARG_U32_);
@@ -1199,9 +1230,12 @@ static WINAPI BOOL tt_CryptUIWizDigitalSign(DWORD dwFlags, HWND hwndParent, cons
             tt_set_last_error(E_INVALIDARG_U32_);
             return FALSE;
         }
-        subject_data.assign(bi.pbBlob, bi.pbBlob + bi.cbBlob);
+        if (!subject_data.append(bi.pbBlob, bi.cbBlob)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
     } else if (info.dwSubjectChoice == CRYPTUI_WIZ_DS_FILE_) {
-        if (!info.pwszFileName || !read_host_file(info.pwszFileName, subject_data)) {
+        if (!info.pwszFileName || !read_host_file_try(info.pwszFileName, subject_data)) {
             tt_set_last_error(ERROR_FILE_NOT_FOUND);
             return FALSE;
         }
@@ -1235,18 +1269,22 @@ static WINAPI BOOL tt_CryptUIWizDigitalSign(DWORD dwFlags, HWND hwndParent, cons
             tt_set_last_error(E_INVALIDARG_U32_);
             return FALSE;
         }
+        if (si.pFilterCallback && !tt_code_callable((const void *)si.pFilterCallback)) {
+            tt_set_last_error(E_INVALIDARG_U32_);
+            return FALSE;
+        }
         auto pEnum = c32_fn<enum_cert_t>("CertEnumCertificatesInStore");
         auto pDup  = c32_fn<dup_cert_t>("CertDuplicateCertificateContext");
         auto pFree = c32_fn<free_cert_t>("CertFreeCertificateContext");
         if (pEnum && pDup) {
             void *stores[256];
             memcpy(stores, si.rghCertStore, si.cCertStore * sizeof(void *));
-            std::vector<BYTE> *saved_subj = nullptr;
+            tt::TryBuf *saved_subj = nullptr;
             if (si.pFilterCallback) {
-                saved_subj = new (std::nothrow) std::vector<BYTE>(std::move(subject_data));
+                saved_subj = new (std::nothrow) tt::TryBuf(std::move(subject_data));
                 if (!saved_subj) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
             }
-            tt::UnwindUndo subj_undo(saved_subj, [](void *p) { delete (std::vector<BYTE> *)p; }, true);
+            tt::UnwindUndo subj_undo(saved_subj, [](void *p) { delete (tt::TryBuf *)p; }, true);
             for (DWORD i = 0; i < si.cCertStore; i++) {
                 if (signer) break;
                 void *st = stores[i];
@@ -1311,7 +1349,7 @@ static WINAPI BOOL tt_CryptUIWizDigitalSign(DWORD dwFlags, HWND hwndParent, cons
         para.cMsgCert = 1;
         para.rgpMsgCert = &signer;
 
-        const BYTE *arr[1] = { subject_data.empty() ? (const BYTE *)"" : subject_data.data() };
+        const BYTE *arr[1] = { subject_data.size() == 0 ? (const BYTE *)"" : (const BYTE *)subject_data.data() };
         DWORD lens[1] = { (DWORD)subject_data.size() };
         DWORD sig_len = 0;
         if (pSignMsg(&para, TRUE, 1, arr, lens, nullptr, &sig_len) && sig_len > 0) {

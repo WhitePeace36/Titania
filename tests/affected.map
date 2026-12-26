@@ -14592,3 +14592,18 @@ src/mscms.cpp                        ^test_h14_p6b_med_1440\b
 src/mlang.cpp                        ^test_h14_p6b_med_1440\b
 src/icu.cpp                          ^test_h14_p6b_med_1440\b
 tests/test_h14_p6b_med_1440.c        ^test_h14_p6b_med_1440\b
+
+# test_h14_p6b_sec2_1440: Hunt-14 P6B Security/Crypto 2 (H14P6B-1/21/22/23/24/26/27/28/29/30/40/41/42)
+src/samlib.cpp                       ^test_h14_p6b_sec2_1440\b
+src/crypt32.cpp                      ^test_h14_p6b_sec2_1440\b
+src/crypt32_ext.cpp                  ^test_h14_p6b_sec2_1440\b
+src/crypt_asn1.cpp                   ^test_h14_p6b_sec2_1440\b
+src/crypt_msg.cpp                    ^test_h14_p6b_sec2_1440\b
+src/cryptui.cpp                      ^test_h14_p6b_sec2_1440\b
+src/msasn1.cpp                       ^test_h14_p6b_sec2_1440\b
+src/mssign32.cpp                     ^test_h14_p6b_sec2_1440\b
+src/wintrust_cat.cpp                 ^test_h14_p6b_sec2_1440\b
+src/winscard.cpp                     ^test_h14_p6b_sec2_1440\b
+src/p2_security_ext.cpp              ^test_h14_p6b_sec2_1440\b
+src/credman.cpp                      ^test_h14_p6b_sec2_1440\b
+tests/test_h14_p6b_sec2_1440.c       ^test_h14_p6b_sec2_1440\b

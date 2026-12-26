@@ -159,10 +159,10 @@ struct reader {
     bool need(size_t k) { if (!ok || n < k) { ok = false; return false; } return true; }
     uint32_t u32() { uint32_t v = 0; if (need(4)) { memcpy(&v, p, 4); p += 4; n -= 4; } return v; }
     uint64_t u64() { uint64_t v = 0; if (need(8)) { memcpy(&v, p, 8); p += 8; n -= 8; } return v; }
-    bool w(wstr *s, uint32_t len) { if (len > (1u << 20) || !need((size_t)len * 2)) return false; s->resize(len); memcpy(s->data(), p, (size_t)len * 2); p += len * 2; n -= (size_t)len * 2; return true; }
+    bool w(wstr *s, uint32_t len) { if (len > (1u << 20)) { ok = false; return false; } if (!need((size_t)len * 2)) return false; s->resize(len); memcpy(s->data(), p, (size_t)len * 2); p += (size_t)len * 2; n -= (size_t)len * 2; return true; }
     wstr ws() { wstr s; w(&s, u32()); return s; }
     ostr os() { ostr o; uint32_t len = u32(); if (len != 0xFFFFFFFFu) { o.set = true; w(&o.s, len); } return o; }
-    std::string b() { uint32_t len = u32(); std::string s; if (len <= (1u << 20) && need(len)) { s.assign(p, len); p += len; n -= len; } return s; }
+    std::string b() { uint32_t len = u32(); std::string s; if (len > (1u << 20)) { ok = false; return s; } if (need(len)) { s.assign(p, len); p += len; n -= len; } return s; }
 };
 bool deserialize(const char *p, size_t n, cred_rec *r)
 {

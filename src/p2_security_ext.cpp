@@ -9,8 +9,10 @@
  */
 #include "titania.h"
 #include "security_internal.h"
+#include "util/code_ptr.h"
 #include "util/guid.h"
 #include "util/str_conv.h"
+#include "util/unwind_undo.h"
 #include <arpa/inet.h>
 #include <atomic>
 #include <cstdio>
@@ -221,10 +223,10 @@ static void add_well_known_groups(std::vector<AuthzSidEntry> &groups)
     groups.push_back({ std::vector<BYTE>(auth_users_sid, auth_users_sid + sizeof(auth_users_sid)), SE_GROUP_ENABLED_ });
 }
 
-static bool populate_dynamic_groups(HANDLE hctx, AuthzClientCtx &ctx, PFN_AUTHZ_COMPUTE_DYNAMIC_GROUPS_ cb, void *dyn_arg)
+static bool populate_dynamic_groups(HANDLE hctx, PFN_AUTHZ_COMPUTE_DYNAMIC_GROUPS_ cb, void *dyn_arg)
 {
     if (!cb) return true;
-    if (!tt_mem_readable((const void *)cb, 1)) {
+    if (!tt_code_callable((const void *)cb)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return false;
     }
@@ -233,16 +235,37 @@ static bool populate_dynamic_groups(HANDLE hctx, AuthzClientCtx &ctx, PFN_AUTHZ_
     BOOL ok = FALSE;
     { tt::AppCall app; ok = cb(hctx, dyn_arg, &sa, &cnt, &rsa, &rcnt); }
     if (!ok) return false;
+    std::vector<AuthzSidEntry> added_groups, added_restricted;
     if (sa && cnt > 0 && cnt <= 256 && tt_mem_readable(sa, cnt * sizeof(SID_AND_ATTRIBUTES_A_))) {
         for (DWORD i = 0; i < cnt; i++) {
+            SID_AND_ATTRIBUTES_A_ entry{};
+            memcpy(&entry, &sa[i], sizeof(entry));
             std::vector<BYTE> b;
-            if (copy_sid_bytes(sa[i].Sid, b)) {
-                ctx.groups.push_back({ std::move(b), sa[i].Attributes ? sa[i].Attributes : SE_GROUP_ENABLED_ });
+            if (copy_sid_bytes(entry.Sid, b)) {
+                added_groups.push_back({ std::move(b), entry.Attributes ? entry.Attributes : SE_GROUP_ENABLED_ });
             }
         }
     }
-    ctx.dyn_groups_ptr = sa;
-    ctx.dyn_restricted_ptr = rsa;
+    if (rsa && rcnt > 0 && rcnt <= 256 && tt_mem_readable(rsa, rcnt * sizeof(SID_AND_ATTRIBUTES_A_))) {
+        for (DWORD i = 0; i < rcnt; i++) {
+            SID_AND_ATTRIBUTES_A_ entry{};
+            memcpy(&entry, &rsa[i], sizeof(entry));
+            std::vector<BYTE> b;
+            if (copy_sid_bytes(entry.Sid, b)) {
+                added_restricted.push_back({ std::move(b), entry.Attributes ? entry.Attributes : SE_GROUP_ENABLED_ });
+            }
+        }
+    }
+    {
+        auto &st = authz_state();
+        tt::ScopedLock lk(st.mu);
+        auto it = st.ctxs.find(hctx);
+        if (it == st.ctxs.end()) return false;
+        for (auto &g : added_groups) it->second.groups.push_back(std::move(g));
+        for (auto &r : added_restricted) it->second.restricted_sids.push_back(std::move(r));
+        it->second.dyn_groups_ptr = sa;
+        it->second.dyn_restricted_ptr = rsa;
+    }
     return true;
 }
 
@@ -385,14 +408,26 @@ static WINAPI BOOL tt_AuthzInitializeContextFromSid(DWORD flags, void *sid, HAND
         ctx.free_groups_cb = it->second.free_groups_cb;
         compute_cb = it->second.compute_groups_cb;
         h = (HANDLE)(st.next_id++);
-    }
-    /* Run dynamic group callback outside lock */
-    if (!populate_dynamic_groups(h, ctx, compute_cb, dynamic_group)) return FALSE;
-    {
-        auto &st = authz_state();
-        tt::ScopedLock lk(st.mu);
         st.ctxs.emplace(h, std::move(ctx));
     }
+    tt::UnwindUndo ctx_undo((void *)h, [](void *p) {
+        auto &st = authz_state();
+        tt::ScopedLock lk(st.mu);
+        st.ctxs.erase((HANDLE)p);
+    }, true);
+    /* Run dynamic group callback outside lock with h already registered */
+    if (!populate_dynamic_groups(h, compute_cb, dynamic_group)) {
+        DWORD err = tt_get_last_error();
+        ctx_undo.end();
+        {
+            auto &st = authz_state();
+            tt::ScopedLock lk(st.mu);
+            st.ctxs.erase(h);
+        }
+        tt_set_last_error(err);
+        return FALSE;
+    }
+    ctx_undo.end();
     *client_context = h;
     return TRUE;
 }
@@ -481,13 +516,25 @@ static WINAPI BOOL tt_AuthzInitializeContextFromToken(DWORD flags, HANDLE token_
         ctx.free_groups_cb = it->second.free_groups_cb;
         compute_cb = it->second.compute_groups_cb;
         h = (HANDLE)(st.next_id++);
-    }
-    if (!populate_dynamic_groups(h, ctx, compute_cb, dynamic_group)) return FALSE;
-    {
-        auto &st = authz_state();
-        tt::ScopedLock lk(st.mu);
         st.ctxs.emplace(h, std::move(ctx));
     }
+    tt::UnwindUndo ctx_undo((void *)h, [](void *p) {
+        auto &st = authz_state();
+        tt::ScopedLock lk(st.mu);
+        st.ctxs.erase((HANDLE)p);
+    }, true);
+    if (!populate_dynamic_groups(h, compute_cb, dynamic_group)) {
+        DWORD err = tt_get_last_error();
+        ctx_undo.end();
+        {
+            auto &st = authz_state();
+            tt::ScopedLock lk(st.mu);
+            st.ctxs.erase(h);
+        }
+        tt_set_last_error(err);
+        return FALSE;
+    }
+    ctx_undo.end();
     *client_context = h;
     return TRUE;
 }
@@ -557,12 +604,27 @@ static WINAPI BOOL tt_AuthzAccessCheck(DWORD flags, HANDLE client_context, AUTHZ
         return FALSE;
     }
 
-    AuthzClientCtx ctx_copy;
+    struct AccessCheckState {
+        AuthzClientCtx ctx_copy;
+        sd_snap sd;
+    };
+    auto *acs = new (std::nothrow) AccessCheckState();
+    if (!acs) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    tt::UnwindUndo acs_undo(acs, [](void *p) { delete (AccessCheckState *)p; }, true);
+    auto finish_acs = [&]() {
+        acs_undo.end();
+        delete acs;
+    };
+
+    AuthzClientCtx &ctx_copy = acs->ctx_copy;
     {
         auto &st = authz_state();
         tt::ScopedLock lk(st.mu);
         auto it = st.ctxs.find(client_context);
-        if (it == st.ctxs.end()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (it == st.ctxs.end()) { finish_acs(); tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         ctx_copy = it->second;
     }
 
@@ -571,9 +633,10 @@ static WINAPI BOOL tt_AuthzAccessCheck(DWORD flags, HANDLE client_context, AUTHZ
     auto pGetAclI  = (get_acli_t)tt_builtin_lookup("advapi32", "GetAclInformation");
     auto pGetAce   = (get_ace_t)tt_builtin_lookup("advapi32", "GetAce");
     /* the program's callbacks and other threads can change the descriptor: the rights come from this copy */
-    sd_snap sd;
+    sd_snap &sd = acs->sd;
     NTSTATUS pst = 0;
     if (!tt_sec::sd_copy(sd, (const SD_ *)security, &pst)) {
+        finish_acs();
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -618,14 +681,15 @@ static WINAPI BOOL tt_AuthzAccessCheck(DWORD flags, HANDLE client_context, AUTHZ
                 if (ace.Header.AceType == ACCESS_ALLOWED_CALLBACK_ACE_TYPE_ ||
                     ace.Header.AceType == ACCESS_DENIED_CALLBACK_ACE_TYPE_) {
                     if (!ctx_copy.access_check_cb) continue;
-                    if (!tt_mem_readable((const void *)ctx_copy.access_check_cb, 1)) {
+                    if (!tt_code_callable((const void *)ctx_copy.access_check_cb)) {
+                        finish_acs();
                         tt_set_last_error(ERROR_INVALID_PARAMETER);
                         return FALSE;
                     }
                     BOOL applicable = FALSE;
                     BOOL cb_ok = FALSE;
                     { tt::AppCall app; cb_ok = ctx_copy.access_check_cb(client_context, ace_ptr, req.OptionalArguments, &applicable); }
-                    if (!cb_ok) return FALSE;
+                    if (!cb_ok) { finish_acs(); return FALSE; }
                     if (!applicable) continue;
                 }
 
@@ -649,6 +713,7 @@ static WINAPI BOOL tt_AuthzAccessCheck(DWORD flags, HANDLE client_context, AUTHZ
         }
     }
 
+    finish_acs();
     for (DWORD i = 0; i < rep.ResultListLength; i++) {
         rep.GrantedAccessMask[i] = granted;
         rep.Error[i] = err;
@@ -2399,6 +2464,7 @@ static WINAPI DWORD tt_DsMakePasswordCredentialsA(const char *User, const char *
 {
     if (!pAuthIdentity || !tt_mem_writable(pAuthIdentity, sizeof(*pAuthIdentity)))
         return ERROR_INVALID_PARAMETER;
+    *pAuthIdentity = nullptr;
     std::string ua, da, pa;
     if (!read_astr_std(User, ua, 1024) || !read_astr_std(Domain, da, 1024) || !read_astr_std(Password, pa, 1024))
         return ERROR_INVALID_PARAMETER;

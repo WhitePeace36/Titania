@@ -19,6 +19,7 @@
 #include "util/k32_alloc.h"
 #include "util/reg_set.h"
 #include "util/rwlock.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include <wctype.h>
 #include <time.h>
@@ -803,9 +804,15 @@ DEC(dec_ecc_priv)
 DEC(dec_attr) { return d_attr(c, t, c.pk.alloc<ATTR>()); }
 DEC(dec_attrs) { if (t.tag != T_SET) return c.fail(E_ASN1_BADTAG); return d_attrs(c, t, c.pk.alloc<ATTRS>()); }
 /* the content of an OCTET STRING, BER constructed form (segments, possibly nested) concatenated */
-static bool gather_octets(const tlv &t, std::vector<BYTE> &out, DWORD *err, int depth)
+static bool gather_octets(const tlv &t, tt::TryBuf &out, DWORD *err, int depth)
 {
-    if (t.tag == T_OCTETS) { out.insert(out.end(), t.v, t.v + t.len); return true; }
+    constexpr size_t kMaxOctets = 16u * 1024u * 1024u;
+    if (t.tag == T_OCTETS) {
+        size_t next = 0;
+        if (!tt::checked_add(out.size(), t.len, &next) || next > kMaxOctets) { *err = E_ASN1_LARGE; return false; }
+        if (!out.append(t.v, t.len)) { *err = ERROR_NOT_ENOUGH_MEMORY; return false; }
+        return true;
+    }
     if (t.tag != (T_OCTETS | 0x20) || depth > 32) { *err = E_ASN1_BADTAG; return false; }
     der_reader r(t.v, t.len); tlv seg;
     while (r.more()) {
@@ -818,9 +825,9 @@ DEC(dec_octets)
 {
     BLOB *b = c.pk.alloc<BLOB>();
     if (t.tag == T_OCTETS) { d_octets(c, t, b); return true; }
-    std::vector<BYTE> v; DWORD err = 0;
+    tt::TryBuf v; DWORD err = 0;
     if (!gather_octets(t, v, &err, 0)) return c.fail(err);
-    c.pk.blob(b, v.data(), v.size());
+    c.pk.blob(b, (const BYTE *)v.data(), v.size());
     return true;
 }
 DEC(dec_int)
@@ -1529,8 +1536,16 @@ ENC(enc_cert, SIGNED_CONTENT)
 {
     if (!blob_ok(c, s.ToBeSigned) || !bitblob_ok(c, s.Signature)) return false;
     bytes v; e_blob_raw(s.ToBeSigned, v);
-    if (!e_algid(c, s.SignatureAlgorithm, v, s.SignatureAlgorithm.pszObjId && *s.SignatureAlgorithm.pszObjId)) return false;
-    BITBLOB sig = s.Signature; bytes rev(sig.pbData, sig.pbData + sig.cbData); std::reverse(rev.begin(), rev.end()); sig.pbData = rev.data();
+    size_t oid_len = 0;
+    bool has_oid = s.SignatureAlgorithm.pszObjId &&
+                   tt_safe_cstrnlen(s.SignatureAlgorithm.pszObjId, 256, &oid_len) && oid_len > 0;
+    if (!e_algid(c, s.SignatureAlgorithm, v, has_oid)) return false;
+    BITBLOB sig = s.Signature;
+    if (sig.cbData > (16u << 20)) return c.fail(E_ASN1_LARGE);
+    std::unique_ptr<BYTE, decltype(&free)> rev(sig.cbData ? (BYTE *)malloc(sig.cbData) : nullptr, free);
+    if (sig.cbData && !rev) return c.fail(ERROR_NOT_ENOUGH_MEMORY);
+    for (DWORD i = 0; i < sig.cbData; i++) rev.get()[i] = sig.pbData[sig.cbData - 1 - i];
+    sig.pbData = rev.get();
     append(v, e_bits(sig));
     der_put(o, T_SEQ, v);
     return true;
@@ -1689,11 +1704,13 @@ ENC(enc_rsa_pub, BYTE)
     if (b[0] != 6 /* PUBLICKEYBLOB */) return c.fail(E_INVALIDARG_);
     if (magic != 0x31415352) return c.fail(E_ASN1_BADARGS);
     size_t ml = bits / 8, total = 0;
+    if (ml > (1u << 20)) return c.fail(E_ASN1_LARGE);
     if (!tt::checked_add((size_t)20, ml, &total) || !tt_mem_readable(b, total)) return c.fail(E_ACCESS_VIOLATION);
-    bytes mbe(ml);
-    for (size_t i = 0; i < ml; i++) mbe[i] = b[20 + ml - 1 - i];
+    std::unique_ptr<BYTE, decltype(&free)> mbe(ml ? (BYTE *)malloc(ml) : nullptr, free);
+    if (ml && !mbe) return c.fail(ERROR_NOT_ENOUGH_MEMORY);
+    for (size_t i = 0; i < ml; i++) mbe.get()[i] = b[20 + ml - 1 - i];
     BYTE ebe[4] = { (BYTE)(exp >> 24), (BYTE)(exp >> 16), (BYTE)(exp >> 8), (BYTE)exp };
-    bytes v = der_uint_be(mbe.data(), ml); append(v, der_uint_be(ebe, 4));
+    bytes v = der_uint_be(mbe.get(), ml); append(v, der_uint_be(ebe, 4));
     der_put(o, T_SEQ, v);
     return true;
 }
@@ -1930,17 +1947,27 @@ ENC(enc_rsa_priv, BYTE)
     DWORD magic, bits, exp; memcpy(&magic, b + 8, 4); memcpy(&bits, b + 12, 4); memcpy(&exp, b + 16, 4);
     if (b[0] != 7 || magic != 0x32415352) return c.fail(E_ASN1_BADARGS);
     size_t ml = bits / 8, hl = (ml + 1) / 2, total = 0, five_hl = 0, two_ml = 0;
+    if (ml > (1u << 20)) return c.fail(E_ASN1_LARGE);
     if (!tt::checked_mul(ml, (size_t)2, &two_ml) || !tt::checked_mul(hl, (size_t)5, &five_hl) ||
         !tt::checked_add((size_t)20, two_ml, &total) || !tt::checked_add(total, five_hl, &total) ||
         !tt_mem_readable(b, total))
         return c.fail(E_ACCESS_VIOLATION);
-    auto be = [&](const BYTE *p, size_t n) { bytes x(n); for (size_t i = 0; i < n; i++) x[i] = p[n - 1 - i]; return der_uint_be(x.data(), n); };
+    auto be = [&](const BYTE *p, size_t n, bytes &out_b) -> bool {
+        std::unique_ptr<BYTE, decltype(&free)> x(n ? (BYTE *)malloc(n) : nullptr, free);
+        if (n && !x) return c.fail(ERROR_NOT_ENOUGH_MEMORY);
+        for (size_t i = 0; i < n; i++) x.get()[i] = p[n - 1 - i];
+        append(out_b, der_uint_be(x.get(), n));
+        return true;
+    };
     const BYTE *p = b + 20;
     BYTE ebe[4] = { (BYTE)(exp >> 24), (BYTE)(exp >> 16), (BYTE)(exp >> 8), (BYTE)exp };
     bytes v = der_int(0);
-    append(v, be(p, ml)); append(v, der_uint_be(ebe, 4));
-    append(v, be(p + ml + 5 * hl, ml));
-    append(v, be(p + ml, hl)); append(v, be(p + ml + hl, hl)); append(v, be(p + ml + 2 * hl, hl)); append(v, be(p + ml + 3 * hl, hl)); append(v, be(p + ml + 4 * hl, hl));
+    if (!be(p, ml, v)) return false;
+    append(v, der_uint_be(ebe, 4));
+    if (!be(p + ml + 5 * hl, ml, v) ||
+        !be(p + ml, hl, v) || !be(p + ml + hl, hl, v) || !be(p + ml + 2 * hl, hl, v) ||
+        !be(p + ml + 3 * hl, hl, v) || !be(p + ml + 4 * hl, hl, v))
+        return false;
     der_put(o, T_SEQ, v);
     return true;
 }
@@ -2987,7 +3014,12 @@ static WINAPI const WCHAR *tt_CryptFindLocalizedName(const WCHAR *name)
     return nullptr;
 }
 static WINAPI const char *tt_CertAlgIdToOID(DWORD a) { return oid_from_algid(a); }
-static WINAPI DWORD tt_CertOIDToAlgId(const char *oid) { return algid_from_oid(oid); }
+static WINAPI DWORD tt_CertOIDToAlgId(const char *oid)
+{
+    std::string s;
+    if (!oid || !tt_read_guest_astr(oid, s, 512)) return 0;
+    return algid_from_oid(s.c_str());
+}
 
 /* ================================================================== X.500 name strings */
 namespace {
@@ -3061,7 +3093,13 @@ static DWORD out_wstr(const std::vector<WCHAR> &s, WCHAR *out, DWORD cch)
     DWORD n = (DWORD)s.size();
     if (!out || !cch) return n + 1;
     if (n >= cch) n = cch - 1;
-    memcpy(out, s.data(), n * 2); out[n] = 0;
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)n + 1u, sizeof(WCHAR), &bytes) || !tt_mem_writable(out, bytes)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if (n) memcpy(out, s.data(), (size_t)n * 2);
+    out[n] = 0;
     return n + 1;
 }
 static DWORD out_astr(const std::vector<WCHAR> &s, char *out, DWORD cch)
@@ -3071,9 +3109,21 @@ static DWORD out_astr(const std::vector<WCHAR> &s, char *out, DWORD cch)
     DWORD n = (DWORD)a.size();
     if (!out || !cch) return n + 1;
     /* too small: Windows' conversion fills the buffer, then the call returns an empty string (1) */
-    if (n >= cch) { memcpy(out, a.data(), cch); out[0] = 0; return 1; }
+    if (n >= cch) {
+        if (!tt_mem_writable(out, cch)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+        memcpy(out, a.data(), cch); out[0] = 0; return 1;
+    }
+    if (!tt_mem_writable(out, (size_t)n + 1u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     memcpy(out, a.data(), n); out[n] = 0;
     return n + 1;
+}
+static bool probe_guest_blob(const BLOB *in, BLOB &out)
+{
+    if (!in) return false;
+    if (!tt_peek_copy(&out, in, sizeof out)) return false;
+    if (out.cbData > (16u << 20)) return false;
+    if (out.cbData && (!out.pbData || !tt_mem_readable(out.pbData, out.cbData))) return false;
+    return true;
 }
 /* the name as text (cut to fit cap characters, see name_to_str); an unknown encoding type: no decoder
  * (ERROR_FILE_NOT_FOUND), a name that does not decode: the decoder's error (CRYPT_E_ASN1_EOD), the empty string */
@@ -3081,7 +3131,9 @@ static std::vector<WCHAR> name_text(DWORD enc, const BLOB *name, DWORD type, siz
 {
     if ((enc & 0xFFFF) != 1 /* X509_ASN_ENCODING */) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return {}; }
     DWORD err = 0;
-    std::vector<WCHAR> s = name ? name_to_str(*name, type, cap, &err) : std::vector<WCHAR>();
+    BLOB b{};
+    if (name && !probe_guest_blob(name, b)) { tt_set_last_error(E_ACCESS_VIOLATION); return {}; }
+    std::vector<WCHAR> s = name ? name_to_str(b, type, cap, &err) : std::vector<WCHAR>();
     tt_set_last_error(err);
     return s;
 }
@@ -3095,13 +3147,20 @@ static WINAPI DWORD tt_CertNameToStrA(DWORD enc, const BLOB *name, DWORD type, c
 }
 static WINAPI DWORD tt_CertRDNValueToStrW(DWORD type, const BLOB *v, WCHAR *out, DWORD cch)
 {
-    std::vector<WCHAR> s = v && type != 1 && type != 2 ? value_text(type, *v) : std::vector<WCHAR>();
-    if (out && cch && s.size() >= cch) { out[0] = 0; return 1; }   /* too small: an empty string, unlike CertNameToStrW */
+    BLOB b{};
+    if (v && !probe_guest_blob(v, b)) { tt_set_last_error(E_ACCESS_VIOLATION); return 0; }
+    std::vector<WCHAR> s = v && type != 1 && type != 2 ? value_text(type, b) : std::vector<WCHAR>();
+    if (out && cch && s.size() >= cch) {
+        if (!tt_mem_writable(out, sizeof(WCHAR))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+        out[0] = 0; return 1;
+    }   /* too small: an empty string, unlike CertNameToStrW */
     return out_wstr(s, out, cch);
 }
 static WINAPI DWORD tt_CertRDNValueToStrA(DWORD type, const BLOB *v, char *out, DWORD cch)
 {
-    std::vector<WCHAR> s = v && type != 1 && type != 2 ? value_text(type, *v) : std::vector<WCHAR>();
+    BLOB b{};
+    if (v && !probe_guest_blob(v, b)) { tt_set_last_error(E_ACCESS_VIOLATION); return 0; }
+    std::vector<WCHAR> s = v && type != 1 && type != 2 ? value_text(type, b) : std::vector<WCHAR>();
     return out_astr(s, out, cch);
 }
 
@@ -3138,14 +3197,22 @@ static bool hex_value(const std::vector<WCHAR> &val, std::vector<BYTE> &out)
 static BOOL str_to_name(DWORD enc, const WCHAR *x500, DWORD type, BYTE *out, DWORD *len, const WCHAR **err_at)
 {
     (void)enc;
+    if (err_at && !tt_mem_writable(err_at, sizeof(*err_at))) return fail(ERROR_INVALID_PARAMETER);
     if (err_at) *err_at = nullptr;
-    if (!len) return fail(ERROR_INVALID_PARAMETER);
-    if (!x500) x500 = (const WCHAR *)u"";   /* Win11 26100: a NULL string is the empty name */
+    if (!len || !tt_mem_writable(len, sizeof(*len))) return fail(ERROR_INVALID_PARAMETER);
+    std::u16string x500_snap;
+    if (x500) {
+        if (!tt_read_guest_wstr(x500, x500_snap, 65536)) return fail(E_ACCESS_VIOLATION);
+    } else {
+        x500 = (const WCHAR *)u"";   /* Win11 26100: a NULL string is the empty name */
+    }
+    const WCHAR *base = (const WCHAR *)x500_snap.c_str();
+    auto map_err = [&](const WCHAR *pos) { return x500 + (pos - base); };
     DWORD fmt = type & 0xFFFF;
-    if (fmt == STR_SIMPLE && *x500) return fail(E_INVALIDARG_);   /* Win11 26100: CERT_SIMPLE_NAME_STR cannot be parsed back (but "" is an empty name) */
+    if (fmt == STR_SIMPLE && *base) return fail(E_INVALIDARG_);   /* Win11 26100: CERT_SIMPLE_NAME_STR cannot be parsed back (but "" is an empty name) */
     struct item { std::string oid; std::vector<WCHAR> val; bool plus; bool quoted; };
     std::vector<item> items;
-    const WCHAR *p = x500;
+    const WCHAR *p = base;
     auto is_sep = [&](WCHAR c) {
         if (type & STR_SEMICOLON) return c == ';';
         if (type & STR_COMMA) return c == ',';
@@ -3162,7 +3229,7 @@ static BOOL str_to_name(DWORD enc, const WCHAR *x500, DWORD type, BYTE *out, DWO
         while (!key.empty() && key.back() == ' ') key.pop_back();
         std::string oid;
         if (*p != '=') {
-            if (err_at) *err_at = ks;
+            if (err_at) *err_at = map_err(ks);
             return fail(E_INVALID_X500);
         } else {
             p++;
@@ -3171,7 +3238,7 @@ static BOOL str_to_name(DWORD enc, const WCHAR *x500, DWORD type, BYTE *out, DWO
             if (!strncasecmp(k.c_str(), "OID.", 4)) k = k.substr(4);
             if (!k.empty() && isdigit((unsigned char)k[0])) oid = k;
             else if (const char *o = oid_of_short_name(key)) oid = o;
-            else { if (err_at) *err_at = ks; return fail(E_INVALID_X500); }
+            else { if (err_at) *err_at = map_err(ks); return fail(E_INVALID_X500); }
         }
         while (*p == ' ') p++;
         std::vector<WCHAR> val;
@@ -3179,7 +3246,7 @@ static BOOL str_to_name(DWORD enc, const WCHAR *x500, DWORD type, BYTE *out, DWO
         if (quoted) {
             const WCHAR *open = p++;
             for (;;) {
-                if (!*p) { if (err_at) *err_at = open; return fail(E_INVALID_X500); }   /* at the opening quote (Win11 26100) */
+                if (!*p) { if (err_at) *err_at = map_err(open); return fail(E_INVALID_X500); }   /* at the opening quote (Win11 26100) */
                 if (*p == '"') { if (p[1] == '"') { val.push_back('"'); p += 2; continue; } p++; break; }
                 val.push_back(*p++);
             }
@@ -3192,7 +3259,7 @@ static BOOL str_to_name(DWORD enc, const WCHAR *x500, DWORD type, BYTE *out, DWO
         plus_next = false;
         if (*p == '+' && !(type & STR_NO_PLUS)) { plus_next = true; p++; }
         else if (*p && is_sep(*p)) p++;
-        else if (*p) { if (err_at) *err_at = p; return fail(E_INVALID_X500); }
+        else if (*p) { if (err_at) *err_at = map_err(p); return fail(E_INVALID_X500); }
     }
     if ((enc & 0xFFFF) != 1 /* X509_ASN_ENCODING */) return fail(ERROR_FILE_NOT_FOUND);   /* no encoder (checked after parsing) */
     /* encode: one RDN per item unless joined with '+'; the value type: printable when it fits */
@@ -3236,9 +3303,12 @@ static WINAPI BOOL tt_CertStrToNameW(DWORD enc, const WCHAR *x500, DWORD type, v
 static WINAPI BOOL tt_CertStrToNameA(DWORD enc, const char *x500, DWORD type, void *res, BYTE *out, DWORD *len, const char **err)
 {
     (void)res;
+    if (err && !tt_mem_writable(err, sizeof(*err))) return fail(ERROR_INVALID_PARAMETER);
     if (err) *err = nullptr;
     if (!x500) return fail(ERROR_INVALID_PARAMETER);
-    tt::A16 w(x500);   /* the ANSI code page (bug: UTF-8) */
+    std::string x500_a;
+    if (!tt_read_guest_astr(x500, x500_a, 65536)) return fail(E_ACCESS_VIOLATION);
+    tt::A16 w(x500_a.c_str());   /* the ANSI code page (bug: UTF-8) */
     const WCHAR *e = nullptr;
     BOOL r = str_to_name(enc, w.c_str(), type, out, len, &e);
     if (!r && err && e) {   /* map the error position back to the narrow string */
@@ -3252,13 +3322,25 @@ static WINAPI BOOL tt_CertStrToNameA(DWORD enc, const char *x500, DWORD type, vo
 static WINAPI BOOL tt_CryptFormatObject(DWORD enc, DWORD ftype, DWORD fstr, void *fstruct, const char *type, const BYTE *d, DWORD n, void *out, DWORD *len)
 {
     (void)ftype; (void)fstruct;
-    if (!len) return fail(ERROR_INVALID_PARAMETER);
+    if (!len || !tt_mem_writable(len, sizeof(*len))) return fail(ERROR_INVALID_PARAMETER);
+    if (n && (!d || !tt_mem_readable(d, n))) return fail(E_ACCESS_VIOLATION);
+    std::string type_s;
+    const char *safe_type = type;
+    if ((uintptr_t)type >> 16) {
+        if (!tt_read_guest_astr(type, type_s, 512)) return fail(E_ACCESS_VIOLATION);
+        safe_type = type_s.c_str();
+    }
     std::vector<WCHAR> s;
     bool multi = fstr & 1;
-    auto hex = [&]() { static const char hx[] = "0123456789abcdef"; for (DWORD i = 0; i < n; i++) { if (i) s.push_back(' '); s.push_back(hx[d[i] >> 4]); s.push_back(hx[d[i] & 15]); } };
+    auto hex = [&]() -> bool {
+        if (n > (4u << 20)) return false;
+        static const char hx[] = "0123456789abcdef";
+        for (DWORD i = 0; i < n; i++) { if (i) s.push_back(' '); s.push_back(hx[d[i] >> 4]); s.push_back(hx[d[i] & 15]); }
+        return true;
+    };
     DWORD err = 0;
     if ((enc & 0xFFFF) != 1) return fail(ERROR_FILE_NOT_FOUND);   /* no formatter for any other encoding */
-    const coder *cd = type ? find_coder(type) : nullptr;
+    const coder *cd = safe_type ? find_coder(safe_type) : nullptr;
     auto is = [&](std::initializer_list<int> ids) { for (int id : ids) if (cd && cd == find_coder(x509_type(id))) return true; return false; };
     /* Windows' structured formatters (key usage, AKI2, AIA, CRL dist points too) reject empty input */
     if (!n && is({12, 14, 15, 31, 32, 35, 36})) return fail(E_INVALIDARG_);
@@ -3296,7 +3378,7 @@ static WINAPI BOOL tt_CryptFormatObject(DWORD enc, DWORD ftype, DWORD fstr, void
         char x[48]; if (b->fPathLenConstraint) snprintf(x, sizeof x, "Path Length Constraint=%u", (unsigned)b->dwPathLenConstraint); else snprintf(x, sizeof x, "Path Length Constraint=None");
         append_str(s, x);
         tt_heap_free(b);
-    } else hex();   /* anything else: hex bytes, as Windows does for unknown types */
+    } else if (!hex()) return fail(ERROR_NOT_ENOUGH_MEMORY);   /* anything else: hex bytes, as Windows does for unknown types */
     if (multi && !s.empty()) append_str(s, "\r\n");
     s.push_back(0);
     return put_bytes(s.data(), s.size() * 2, out, len);

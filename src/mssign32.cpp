@@ -19,6 +19,7 @@
 #include "util/guest_probe.h"
 #include "util/k32_alloc.h"
 #include "util/str_conv.h"
+#include "util/try_alloc.h"
 #include <atomic>
 
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
@@ -298,20 +299,57 @@ bool read_win_handle(HANDLE hFile, std::vector<uint8_t> &out, size_t max_bytes)
     return true;
 }
 
-/* Read entire Windows file handle from offset 0 (restoring file pointer) with explicit size cap */
-bool read_win_handle_all_bounded(HANDLE hFile, std::vector<uint8_t> &out, size_t max_bytes)
+bool read_win_file_nofollow_try(const WCHAR *win_path, tt::TryBuf &out, size_t max_bytes)
 {
-    out.clear();
+    if (!win_path) return false;
+    std::vector<WCHAR> wcopy;
+    if (!read_safe_wstr(win_path, wcopy) || wcopy.size() <= 1) return false;
+    std::string u8 = w2u(wcopy.data());
+    char *unix_path = tt_win_to_unix(u8.c_str());
+    if (!unix_path) return false;
+    struct stat st{};
+    int fd = tt_open_regular_ro(unix_path, &st, true);
+    free(unix_path);
+    if (fd < 0) return false;
+    if (st.st_size < 0 || (uint64_t)st.st_size > max_bytes) { close(fd); return false; }
+    uint8_t chunk[16384];
+    bool ok = true;
+    for (;;) {
+        ssize_t r = tt_read_some_fd(fd, chunk, sizeof chunk);
+        if (r < 0) { ok = false; break; }
+        if (r == 0) break;
+        size_t next_sz = 0;
+        if (!tt::checked_add(out.size(), (size_t)r, &next_sz) || next_sz > max_bytes ||
+            !out.append(chunk, (size_t)r)) { ok = false; break; }
+    }
+    close(fd);
+    return ok;
+}
+
+bool read_win_handle_all_bounded_try(HANDLE hFile, tt::TryBuf &out, size_t max_bytes)
+{
     if (!hFile || hFile == (HANDLE)(intptr_t)-1) return false;
     typedef DWORD (WINAPI *seek_t)(HANDLE, LONG, LONG *, DWORD);
+    typedef BOOL (WINAPI *readfile_t)(HANDLE, void *, DWORD, DWORD *, void *);
     auto pseek = (seek_t)tt_builtin_lookup("kernel32", "SetFilePointer");
-    if (!pseek) return false;
+    auto rf = (readfile_t)tt_builtin_lookup("kernel32", "ReadFile");
+    if (!pseek || !rf) return false;
     LONG hi = 0;
     DWORD old_lo = pseek(hFile, 0, &hi, 1 /* FILE_CURRENT */);
     bool have_pos = !(old_lo == 0xFFFFFFFFu && tt_get_last_error() != 0);
     if (pseek(hFile, 0, nullptr, 0 /* FILE_BEGIN */) == 0xFFFFFFFFu && tt_get_last_error() != 0)
         return false;
-    bool ok = read_win_handle(hFile, out, max_bytes);
+    uint8_t chunk[8192];
+    bool ok = true;
+    for (;;) {
+        DWORD got = 0;
+        if (!rf(hFile, chunk, sizeof chunk, &got, nullptr)) { ok = false; break; }
+        if (got == 0) break;
+        size_t next_sz = 0;
+        if (!tt::checked_add(out.size(), (size_t)got, &next_sz) || next_sz > max_bytes ||
+            !out.append(chunk, got)) { ok = false; break; }
+    }
+    explicit_bzero(chunk, sizeof chunk);
     if (have_pos) pseek(hFile, (LONG)old_lo, &hi, 0 /* FILE_BEGIN */);
     return ok;
 }
@@ -648,7 +686,7 @@ std::vector<uint8_t> build_spc_indirect_data_content(const char *hash_oid, const
 
 struct SafeAttrSet {
     std::vector<std::string> oids;
-    std::vector<std::vector<std::vector<uint8_t>>> vals;
+    std::vector<std::vector<tt::TryBuf>> vals;
     std::vector<std::vector<BLOB>> val_blobs;
     std::vector<ATTR> attrs;
 };
@@ -661,11 +699,13 @@ bool probe_and_copy_attrs(const ATTRS *src, SafeAttrSet &dst)
     constexpr DWORD MAX_ATTRS = 64u;
     constexpr DWORD MAX_VALS  = 64u;
     constexpr DWORD MAX_BLOB  = 1024u * 1024u;
+    constexpr size_t MAX_TOTAL_BYTES = 16u * 1024u * 1024u;
     if (src->cAttr > MAX_ATTRS || !src->rgAttr) return false;
     size_t attr_bytes = 0;
     if (!tt::checked_mul<size_t>(src->cAttr, sizeof(ATTR), &attr_bytes) ||
         !tt_mem_readable(src->rgAttr, attr_bytes))
         return false;
+    size_t total_bytes = 0;
     for (DWORD i = 0; i < src->cAttr; i++) {
         const ATTR &a = src->rgAttr[i];
         std::string oid;
@@ -679,10 +719,16 @@ bool probe_and_copy_attrs(const ATTRS *src, SafeAttrSet &dst)
         dst.vals.emplace_back();
         for (DWORD j = 0; j < a.cValue; j++) {
             const BLOB &b = a.rgValue[j];
-            if (b.cbData > MAX_BLOB || (b.cbData && (!b.pbData || !tt_mem_readable(b.pbData, b.cbData))))
+            size_t next_total = 0;
+            if (b.cbData > MAX_BLOB ||
+                !tt::checked_add(total_bytes, (size_t)b.cbData, &next_total) ||
+                next_total > MAX_TOTAL_BYTES ||
+                (b.cbData && (!b.pbData || !tt_mem_readable(b.pbData, b.cbData))))
                 return false;
-            if (b.cbData) dst.vals.back().emplace_back(b.pbData, b.pbData + b.cbData);
-            else dst.vals.back().emplace_back();
+            tt::TryBuf tb;
+            if (b.cbData && !tb.append(b.pbData, b.cbData)) return false;
+            total_bytes = next_total;
+            dst.vals.back().push_back(std::move(tb));
         }
     }
     return true;
@@ -699,7 +745,7 @@ void finalize_safe_attrs(SafeAttrSet &s)
         bl.resize(s.vals[i].size());
         for (size_t j = 0; j < s.vals[i].size(); j++) {
             bl[j].cbData = (DWORD)s.vals[i][j].size();
-            bl[j].pbData = s.vals[i][j].empty() ? nullptr : s.vals[i][j].data();
+            bl[j].pbData = s.vals[i][j].size() ? (BYTE *)const_cast<char *>(s.vals[i][j].data()) : nullptr;
         }
         s.attrs[i].pszObjId = s.oids[i].data();
         s.attrs[i].cValue = (DWORD)bl.size();
@@ -787,8 +833,13 @@ bool sign_authenticode_pkcs7(const std::vector<uint8_t> &spc_der,
         if (o == "1.3.6.1.4.1.311.2.1.12") { has_opus = true; break; }
     }
     if (!has_opus) {
+        std::vector<uint8_t> opus = build_spc_opus_info(sig_info);
+        tt::TryBuf tb;
+        if (!opus.empty() && !tb.append(opus.data(), opus.size()))
+            return fail(ERROR_NOT_ENOUGH_MEMORY), false;
         auth_set.oids.emplace_back("1.3.6.1.4.1.311.2.1.12");
-        auth_set.vals.push_back({ build_spc_opus_info(sig_info) });
+        auth_set.vals.emplace_back();
+        auth_set.vals.back().push_back(std::move(tb));
     }
     finalize_safe_attrs(auth_set);
     finalize_safe_attrs(unauth_set);
@@ -1563,7 +1614,7 @@ static WINAPI HRESULT tt_SignerSignEx(
     const EVP_MD *md = md_of_oid(hash_oid);
     if (!md) { cleanup_prov(); cleanup_certs(); return (HRESULT)NTE_BAD_ALGID_; }
 
-    std::vector<uint8_t> subj_bytes;
+    tt::TryBuf subj_bytes;
     bool is_pe = false;
     HANDLE target_file_handle = nullptr;
     bool close_target_handle = false;
@@ -1577,7 +1628,7 @@ static WINAPI HRESULT tt_SignerSignEx(
         SIGNER_FILE_INFO_ *fi = pSubjectInfo->pSignerFileInfo;
         if (fi->hFile && fi->hFile != (HANDLE)(intptr_t)-1) {
             target_file_handle = fi->hFile;
-            if (!read_win_handle_all_bounded(target_file_handle, subj_bytes, MAX_PE_SIGN_BYTES_)) {
+            if (!read_win_handle_all_bounded_try(target_file_handle, subj_bytes, MAX_PE_SIGN_BYTES_)) {
                 cleanup_prov();
                 cleanup_certs();
                 return hresult_from_err(ERROR_READ_FAULT_);
@@ -1606,7 +1657,7 @@ static WINAPI HRESULT tt_SignerSignEx(
                 return hr;
             }
             close_target_handle = true;
-            if (!read_win_handle_all_bounded(target_file_handle, subj_bytes, MAX_PE_SIGN_BYTES_)) {
+            if (!read_win_handle_all_bounded_try(target_file_handle, subj_bytes, MAX_PE_SIGN_BYTES_)) {
                 typedef BOOL (WINAPI *ch_t)(HANDLE);
                 auto ch = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle");
                 if (ch) ch(target_file_handle);
@@ -1619,7 +1670,7 @@ static WINAPI HRESULT tt_SignerSignEx(
             cleanup_certs();
             return (HRESULT)E_INVALIDARG_;
         }
-        is_pe = is_pe_file(subj_bytes);
+        is_pe = is_pe_file(Bytes{ (const BYTE *)subj_bytes.data(), subj_bytes.size() });
     } else if (pSubjectInfo->dwSubjectChoice == SIGNER_SUBJECT_BLOB_) {
         SIGNER_BLOB_INFO_ *pbi = pSubjectInfo->pSignerBlobInfo;
         if (!pbi || !tt_mem_readable(pbi, sizeof(SIGNER_BLOB_INFO_))) {
@@ -1634,8 +1685,12 @@ static WINAPI HRESULT tt_SignerSignEx(
             cleanup_certs();
             return (HRESULT)E_INVALIDARG_;
         }
-        if (bi.cbBlob) subj_bytes.assign(bi.pbBlob, bi.pbBlob + bi.cbBlob);
-        is_pe = is_pe_file(subj_bytes);
+        if (bi.cbBlob && !subj_bytes.append(bi.pbBlob, bi.cbBlob)) {
+            cleanup_prov();
+            cleanup_certs();
+            return E_OUTOFMEMORY_;
+        }
+        is_pe = is_pe_file(Bytes{ (const BYTE *)subj_bytes.data(), subj_bytes.size() });
     } else {
         cleanup_prov();
         cleanup_certs();
@@ -1654,7 +1709,7 @@ static WINAPI HRESULT tt_SignerSignEx(
 
     std::vector<uint8_t> digest;
     if (is_pe) {
-        if (!pe_image_hash_any(subj_bytes, md, digest, false)) {
+        if (!pe_image_hash_any(Bytes{ (const BYTE *)subj_bytes.data(), subj_bytes.size() }, md, digest, false)) {
             cleanup_handle(); cleanup_prov(); cleanup_certs();
             return (HRESULT)E_BAD_ENCODE;
         }
@@ -1685,16 +1740,18 @@ static WINAPI HRESULT tt_SignerSignEx(
             cleanup_handle(); cleanup_prov(); cleanup_certs();
             return E_OUTOFMEMORY_;
         }
-        std::vector<uint8_t> win_cert(cert_total, 0);
-        wr32_le(win_cert.data(), (uint32_t)cert_total);
-        win_cert[4] = 0x00u; win_cert[5] = 0x02u; /* WIN_CERT_REVISION_2_0 */
-        win_cert[6] = 0x02u; win_cert[7] = 0x00u; /* WIN_CERT_TYPE_PKCS_SIGNED_DATA */
-        memcpy(win_cert.data() + 8, pkcs7.data(), pkcs7.size());
+        uint8_t hdr[8] = { 0, 0, 0, 0, 0x00u, 0x02u, 0x02u, 0x00u };
+        wr32_le(hdr, (uint32_t)cert_total);
+        tt::TryBuf win_cert;
+        if (!win_cert.append(hdr, sizeof hdr) || !win_cert.append(pkcs7.data(), pkcs7.size())) {
+            cleanup_handle(); cleanup_prov(); cleanup_certs();
+            return E_OUTOFMEMORY_;
+        }
 
         typedef BOOL (WINAPI *addcert_t)(HANDLE, void *, DWORD *);
         auto addcert = (addcert_t)tt_builtin_lookup("imagehlp", "ImageAddCertificate");
         DWORD idx = 0;
-        if (!addcert || !addcert(target_file_handle, win_cert.data(), &idx)) {
+        if (!addcert || !addcert(target_file_handle, const_cast<char *>(win_cert.data()), &idx)) {
             HRESULT hr = tt_SignError();
             cleanup_handle(); cleanup_prov(); cleanup_certs();
             return hr;
@@ -1751,14 +1808,14 @@ static WINAPI HRESULT tt_SignerCreateTimeStampRequest(
     if (pbTimeStampRequest && *pcbTimeStampRequest && !tt_mem_writable(pbTimeStampRequest, *pcbTimeStampRequest))
         return (HRESULT)E_INVALIDARG_;
 
-    std::vector<uint8_t> subj_bytes;
+    tt::TryBuf subj_bytes;
     if (pSubjectInfo->dwSubjectChoice == SIGNER_SUBJECT_FILE_ &&
         pSubjectInfo->pSignerFileInfo && tt_mem_readable(pSubjectInfo->pSignerFileInfo, sizeof(SIGNER_FILE_INFO_))) {
         SIGNER_FILE_INFO_ *fi = pSubjectInfo->pSignerFileInfo;
         if (fi->hFile && fi->hFile != (HANDLE)(intptr_t)-1) {
-            if (!read_win_handle_all_bounded(fi->hFile, subj_bytes, MAX_PE_SIGN_BYTES_)) return hresult_from_err(ERROR_READ_FAULT_);
+            if (!read_win_handle_all_bounded_try(fi->hFile, subj_bytes, MAX_PE_SIGN_BYTES_)) return hresult_from_err(ERROR_READ_FAULT_);
         } else if (fi->pwszFileName) {
-            if (!read_win_file_nofollow(fi->pwszFileName, subj_bytes, MAX_PE_SIGN_BYTES_))
+            if (!read_win_file_nofollow_try(fi->pwszFileName, subj_bytes, MAX_PE_SIGN_BYTES_))
                 return hresult_from_err(ERROR_FILE_NOT_FOUND_);
         } else {
             return (HRESULT)E_INVALIDARG_;
@@ -1771,13 +1828,14 @@ static WINAPI HRESULT tt_SignerCreateTimeStampRequest(
         memcpy(&bi, pbi, sizeof bi);
         if (bi.cbBlob > MAX_PE_SIGN_BYTES_ || (bi.cbBlob && (!bi.pbBlob || !tt_mem_readable(bi.pbBlob, bi.cbBlob))))
             return (HRESULT)E_INVALIDARG_;
-        if (bi.cbBlob) subj_bytes.assign(bi.pbBlob, bi.pbBlob + bi.cbBlob);
+        if (bi.cbBlob && !subj_bytes.append(bi.pbBlob, bi.cbBlob))
+            return E_OUTOFMEMORY_;
     } else {
         return (HRESULT)E_INVALIDARG_;
     }
 
     std::vector<uint8_t> sig_der;
-    if (!file_signature(subj_bytes, &sig_der) || sig_der.empty())
+    if (!file_signature(Bytes{ (const BYTE *)subj_bytes.data(), subj_bytes.size() }, &sig_der) || sig_der.empty())
         return TRUST_E_NOSIGNATURE_HR;
 
     const unsigned char *p = sig_der.data();

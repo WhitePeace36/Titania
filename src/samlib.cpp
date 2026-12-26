@@ -11,6 +11,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/str_conv.h"
+#include "util/try_alloc.h"
 #include "fingerprint.h"
 #include "security_internal.h"
 #include <algorithm>
@@ -622,19 +623,32 @@ struct SamBufBuilder {
     void add_oem(size_t os_offset, const std::string &s) { oem_fields.push_back({ os_offset, s }); }
     void add_raw(size_t ptr_offset, const std::vector<BYTE> &b) { raw_fields.push_back({ ptr_offset, b }); }
 
+    static constexpr size_t kSamMaxBuildBytes_ = 64u * 1024u * 1024u;
+
+    static bool add_aligned(size_t cur, size_t nb, size_t *out) {
+        size_t s = 0;
+        if (!tt::checked_add(cur, nb, &s) || !tt::checked_add(s, (size_t)7u, &s)) return false;
+        s &= ~size_t(7u);
+        if (s > kSamMaxBuildBytes_) return false;
+        *out = s;
+        return true;
+    }
+
     BYTE *build() const {
-        size_t total = (header_sz + 7u) & ~size_t(7u);
+        size_t total = 0;
+        if (!add_aligned(header_sz, 0, &total)) return nullptr;
         for (const auto &f : u16_fields) {
-            size_t nb = (f.second.size() + 1u) * sizeof(WCHAR);
-            total = (total + nb + 7u) & ~size_t(7u);
+            size_t bytes = 0;
+            if (!tt::checked_mul(f.second.size(), sizeof(WCHAR), &bytes)) return nullptr;
+            if (bytes > 0xFFFCu) bytes = 0xFFFCu;
+            if (!add_aligned(total, bytes + sizeof(WCHAR), &total)) return nullptr;
         }
         for (const auto &f : oem_fields) {
-            size_t nb = f.second.size() + 1u;
-            total = (total + nb + 7u) & ~size_t(7u);
+            size_t bytes = std::min<size_t>(f.second.size(), 0xFFFEu);
+            if (!add_aligned(total, bytes + 1u, &total)) return nullptr;
         }
         for (const auto &f : raw_fields) {
-            size_t nb = f.second.size();
-            total = (total + nb + 7u) & ~size_t(7u);
+            if (!f.second.empty() && !add_aligned(total, f.second.size(), &total)) return nullptr;
         }
         BYTE *base = (BYTE *)sam_alloc(total);
         if (!base) return nullptr;
@@ -1086,13 +1100,20 @@ static WINAPI NTSTATUS tt_SamLookupIdsInDomain(HANDLE DomainHandle, ULONG Count,
         return ST_INVALID_PARAMETER;
     if (Count > kSamMaxBatch_) return ST_NO_MEMORY;
 
+    size_t arr_sz = 0, total_out = 0;
+    if (!tt::checked_mul((size_t)Count, sizeof(UNICODE_STRING), &arr_sz) ||
+        !SamBufBuilder::add_aligned(arr_sz, 0, &total_out))
+        return ST_NO_MEMORY;
+
+    struct NameSpan { size_t off; USHORT bytes; };
     std::unique_ptr<ULONG, decltype(&free)> rids((ULONG *)malloc(rid_bytes), free);
     std::unique_ptr<ULONG, decltype(&free)> found_uses((ULONG *)malloc(rid_bytes), free);
-    std::unique_ptr<std::u16string[]> found_names(new (std::nothrow) std::u16string[Count]);
-    if (!rids || !found_uses || !found_names) return ST_NO_MEMORY;
+    std::unique_ptr<NameSpan, decltype(&free)> spans((NameSpan *)calloc(Count, sizeof(NameSpan)), free);
+    if (!rids || !found_uses || !spans) return ST_NO_MEMORY;
     if (!tt_peek_copy(rids.get(), RelativeIds, rid_bytes)) return ST_INVALID_PARAMETER;
     for (ULONG i = 0; i < Count; i++) found_uses.get()[i] = SID_TYPE_UNKNOWN;
     ULONG mapped = 0;
+    tt::TryBuf str_pool;
 
     {
         auto &st = sam_state();
@@ -1103,32 +1124,50 @@ static WINAPI NTSTATUS tt_SamLookupIdsInDomain(HANDLE DomainHandle, ULONG Count,
         const auto &d = st.domains[e.domain_idx];
         for (ULONG i = 0; i < Count; i++) {
             ULONG r = rids.get()[i];
+            const std::u16string *src = nullptr;
             if (auto it = d.users.find(r); it != d.users.end()) {
-                found_names[i] = it->second.name;
+                src = &it->second.name;
                 found_uses.get()[i] = SID_TYPE_USER;
                 mapped++;
             } else if (auto it2 = d.groups.find(r); it2 != d.groups.end()) {
-                found_names[i] = it2->second.name;
+                src = &it2->second.name;
                 found_uses.get()[i] = SID_TYPE_GROUP;
                 mapped++;
             } else if (auto it3 = d.aliases.find(r); it3 != d.aliases.end()) {
-                found_names[i] = it3->second.name;
+                src = &it3->second.name;
                 found_uses.get()[i] = SID_TYPE_ALIAS;
                 mapped++;
             }
+            size_t bytes = 0;
+            if (src) {
+                if (!tt::checked_mul(src->size(), sizeof(WCHAR), &bytes)) return ST_NO_MEMORY;
+                if (bytes > 0xFFFCu) bytes = 0xFFFCu;
+            }
+            if (!SamBufBuilder::add_aligned(total_out, bytes + sizeof(WCHAR), &total_out))
+                return ST_NO_MEMORY;
+            spans.get()[i] = { str_pool.size(), (USHORT)bytes };
+            if (bytes && !str_pool.append(src->data(), bytes)) return ST_NO_MEMORY;
         }
     }
 
-    size_t arr_sz = 0;
-    if (!tt::checked_mul((size_t)Count, sizeof(UNICODE_STRING), &arr_sz)) return ST_NO_MEMORY;
-    SamBufBuilder bb(arr_sz);
-    for (ULONG i = 0; i < Count; i++) bb.add_u16(i * sizeof(UNICODE_STRING), found_names[i]);
-    BYTE *nb = bb.build();
+    BYTE *nb = (BYTE *)sam_alloc(total_out);
     ULONG *ub = (ULONG *)sam_alloc(rid_bytes);
     if (!nb || !ub) {
         sam_free_internal(nb);
         sam_free_internal(ub);
         return ST_NO_MEMORY;
+    }
+    size_t cur = (arr_sz + 7u) & ~size_t(7u);
+    for (ULONG i = 0; i < Count; i++) {
+        UNICODE_STRING us{};
+        size_t bytes = spans.get()[i].bytes;
+        us.Length = (USHORT)bytes;
+        us.MaximumLength = (USHORT)(bytes + sizeof(WCHAR));
+        us.Buffer = (WCHAR *)(nb + cur);
+        if (bytes) memcpy(us.Buffer, str_pool.data() + spans.get()[i].off, bytes);
+        us.Buffer[bytes / sizeof(WCHAR)] = 0;
+        memcpy(nb + (size_t)i * sizeof(UNICODE_STRING), &us, sizeof(us));
+        cur = (cur + bytes + sizeof(WCHAR) + 7u) & ~size_t(7u);
     }
     memcpy(ub, found_uses.get(), rid_bytes);
     *Names = (UNICODE_STRING *)nb;

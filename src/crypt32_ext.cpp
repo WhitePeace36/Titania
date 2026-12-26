@@ -282,11 +282,16 @@ constexpr DWORD kOssFirstHandle = 9;
 
 struct asn1_mod_slot {
     bool active = false;
+    bool removing = false;
+    uint64_t gen = 0;
+    uint32_t pins = 0;
     void *module = nullptr;
     void *encoder = nullptr;
     void *decoder = nullptr;
 };
 pthread_mutex_t asn1_mod_lock = PTHREAD_MUTEX_INITIALIZER;
+pthread_cond_t asn1_mod_cv = PTHREAD_COND_INITIALIZER;
+uint64_t g_asn1_mod_gen = 1;
 std::vector<asn1_mod_slot> g_asn1_mods;
 std::vector<size_t> g_asn1_mod_free_slots;
 
@@ -475,7 +480,10 @@ static WINAPI BOOL tt_CertEnumPhysicalStore(const void *sys_store, DWORD flags, 
         std::vector<BYTE> open_params;
         CERT_PHYS_STORE_INFO_ info;
     };
-    std::vector<phys_rec> recs;
+    auto *recs_p = new (std::nothrow) std::vector<phys_rec>();
+    if (!recs_p) return fail(ERROR_NOT_ENOUGH_MEMORY);
+    tt::UnwindUndo recs_undo(recs_p, [](void *p) { delete (std::vector<phys_rec> *)p; }, true);
+    auto &recs = *recs_p;
 
     /* Always include the .Default registry physical store */
     {
@@ -553,8 +561,14 @@ static WINAPI BOOL tt_CertEnumPhysicalStore(const void *sys_store, DWORD flags, 
         }
         BOOL cont;
         { tt::AppCall app; cont = cb(sys_store, flags, r.name.data(), &r.info, nullptr, arg); }
-        if (!cont) return FALSE;
+        if (!cont) {
+            recs_undo.end();
+            delete recs_p;
+            return FALSE;
+        }
     }
+    recs_undo.end();
+    delete recs_p;
     return TRUE;
 }
 
@@ -1287,23 +1301,37 @@ static WINAPI DWORD tt_I_CryptFlushLruCache(void *hCache, DWORD dwFlags, void *p
 {
     if (!hCache) return 0;
     const bool suppress = (dwFlags & LRU_SUPPRESS_REMOVAL_NOTIFICATION_) != 0;
-    std::vector<lru_entry *> to_destroy;
+    struct LruDrain { std::vector<lru_entry *> list; size_t next = 0; };
+    auto *drain = new (std::nothrow) LruDrain();
+    if (!drain) return 0;
     {
         tt::ScopedLock lk(lru_table_lock);
         auto *c = (lru_cache *)hCache;
-        if (!g_lru_caches.count(c)) return 0;
+        if (!g_lru_caches.count(c)) { delete drain; return 0; }
         for (auto *e : c->entries) {
             e->in_cache = false;
             e->suppress_removal = suppress;
             e->removal_ctx = pvRemovalContext;
             if (--e->refs <= 0) {
                 g_lru_entries.erase(e);
-                to_destroy.push_back(e);
+                drain->list.push_back(e);
             }
         }
         c->entries.clear();
     }
-    for (auto *e : to_destroy) lru_destroy_entry(e);
+    tt::UnwindUndo drain_undo(drain, [](void *p) {
+        auto *d = (LruDrain *)p;
+        for (size_t i = d->next; i < d->list.size(); i++) {
+            if (d->list[i]) { d->list[i]->magic = 0; delete d->list[i]; }
+        }
+        delete d;
+    }, true);
+    while (drain->next < drain->list.size()) {
+        lru_entry *e = drain->list[drain->next++];
+        lru_destroy_entry(e);
+    }
+    drain_undo.end();
+    delete drain;
     return 0;
 }
 
@@ -1311,11 +1339,13 @@ static WINAPI void *tt_I_CryptFreeLruCache(void *hCache, DWORD dwFlags, void *pv
 {
     if (!hCache) return nullptr;
     const bool suppress = (dwFlags & LRU_SUPPRESS_REMOVAL_NOTIFICATION_) != 0;
-    std::vector<lru_entry *> to_destroy;
+    struct LruDrain { std::vector<lru_entry *> list; size_t next = 0; };
+    auto *drain = new (std::nothrow) LruDrain();
+    if (!drain) return nullptr;
     {
         tt::ScopedLock lk(lru_table_lock);
         auto *c = (lru_cache *)hCache;
-        if (g_lru_caches.erase(c) == 0) return nullptr;
+        if (g_lru_caches.erase(c) == 0) { delete drain; return nullptr; }
         for (auto *e : c->entries) {
             e->in_cache = false;
             e->cache = nullptr;
@@ -1323,7 +1353,7 @@ static WINAPI void *tt_I_CryptFreeLruCache(void *hCache, DWORD dwFlags, void *pv
             e->removal_ctx = pvRemovalContext;
             if (--e->refs <= 0) {
                 g_lru_entries.erase(e);
-                to_destroy.push_back(e);
+                drain->list.push_back(e);
             }
         }
         c->entries.clear();
@@ -1333,7 +1363,19 @@ static WINAPI void *tt_I_CryptFreeLruCache(void *hCache, DWORD dwFlags, void *pv
         c->magic = 0;
         delete c;
     }
-    for (auto *e : to_destroy) lru_destroy_entry(e);
+    tt::UnwindUndo drain_undo(drain, [](void *p) {
+        auto *d = (LruDrain *)p;
+        for (size_t i = d->next; i < d->list.size(); i++) {
+            if (d->list[i]) { d->list[i]->magic = 0; delete d->list[i]; }
+        }
+        delete d;
+    }, true);
+    while (drain->next < drain->list.size()) {
+        lru_entry *e = drain->list[drain->next++];
+        lru_destroy_entry(e);
+    }
+    drain_undo.end();
+    delete drain;
     return nullptr;
 }
 
@@ -1438,13 +1480,14 @@ static WINAPI DWORD tt_I_CryptInstallAsn1Module(void *pModule, DWORD flags, void
     (void)flags; (void)reserved;
     if (!pModule) return 0;
     tt::ScopedLock lk(asn1_mod_lock);
+    uint64_t gen = g_asn1_mod_gen++;
     if (!g_asn1_mod_free_slots.empty()) {
         size_t i = g_asn1_mod_free_slots.back();
         g_asn1_mod_free_slots.pop_back();
-        g_asn1_mods[i] = { true, pModule, nullptr, nullptr };
+        g_asn1_mods[i] = { true, false, gen, 0, pModule, nullptr, nullptr };
         return (DWORD)(i + 1);
     }
-    g_asn1_mods.push_back({ true, pModule, nullptr, nullptr });
+    g_asn1_mods.push_back({ true, false, gen, 0, pModule, nullptr, nullptr });
     return (DWORD)g_asn1_mods.size();
 }
 
@@ -1453,10 +1496,21 @@ static WINAPI BOOL tt_I_CryptUninstallAsn1Module(DWORD h)
     void *enc = nullptr, *dec = nullptr;
     {
         tt::ScopedLock lk(asn1_mod_lock);
-        if (h == 0 || h > g_asn1_mods.size() || !g_asn1_mods[h - 1].active) return fail(E_INVALIDARG_);
+        if (h == 0 || h > g_asn1_mods.size() || !g_asn1_mods[h - 1].active || g_asn1_mods[h - 1].removing)
+            return fail(E_INVALIDARG_);
+        g_asn1_mods[h - 1].removing = true;
+        while (g_asn1_mods[h - 1].pins > 0) {
+            tt_nosuspend_enter();
+            tt_ns_blocked++;
+            pthread_cond_wait(&asn1_mod_cv, &asn1_mod_lock);
+            tt_ns_blocked--;
+            tt_nosuspend_leave();
+        }
         enc = g_asn1_mods[h - 1].encoder;
         dec = g_asn1_mods[h - 1].decoder;
+        uint64_t keep_gen = g_asn1_mods[h - 1].gen;
         g_asn1_mods[h - 1] = {};
+        g_asn1_mods[h - 1].gen = keep_gen;
         g_asn1_mod_free_slots.push_back((size_t)(h - 1));
     }
     if (enc) {
@@ -1473,30 +1527,40 @@ static WINAPI BOOL tt_I_CryptUninstallAsn1Module(DWORD h)
 static WINAPI void *tt_I_CryptGetAsn1Encoder(DWORD h)
 {
     void *mod = nullptr;
+    uint64_t gen = 0;
     {
         tt::ScopedLock lk(asn1_mod_lock);
-        if (h == 0 || h > g_asn1_mods.size() || !g_asn1_mods[h - 1].active) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
+        if (h == 0 || h > g_asn1_mods.size() || !g_asn1_mods[h - 1].active || g_asn1_mods[h - 1].removing) {
+            tt_set_last_error(E_INVALIDARG_); return nullptr;
+        }
         if (g_asn1_mods[h - 1].encoder) return g_asn1_mods[h - 1].encoder;
         mod = g_asn1_mods[h - 1].module;
+        gen = g_asn1_mods[h - 1].gen;
+        g_asn1_mods[h - 1].pins++;
     }
     typedef int (WINAPI *ce_t)(void *, void **, BYTE *, ULONG, void *);
     auto ce = api<ce_t>("msasn1", "ASN1_CreateEncoder");
-    if (!ce) return nullptr;
     void *enc = nullptr;
-    if (ce(mod, &enc, nullptr, 0, nullptr) != 0 || !enc) return nullptr;
+    bool created = ce && ce(mod, &enc, nullptr, 0, nullptr) == 0 && enc;
     void *existing = nullptr;
     bool discard = false;
     {
         tt::ScopedLock lk(asn1_mod_lock);
-        if (h <= g_asn1_mods.size() && g_asn1_mods[h - 1].active) {
-            if (!g_asn1_mods[h - 1].encoder) {
-                g_asn1_mods[h - 1].encoder = enc;
-                return enc;
+        auto &slot = g_asn1_mods[h - 1];
+        if (slot.pins > 0) slot.pins--;
+        if (slot.pins == 0 && slot.removing) pthread_cond_broadcast(&asn1_mod_cv);
+        if (created) {
+            if (slot.active && !slot.removing && slot.gen == gen) {
+                if (!slot.encoder) {
+                    slot.encoder = enc;
+                    return enc;
+                }
+                existing = slot.encoder;
+                discard = (existing != enc);
+            } else {
+                discard = true;
+                tt_set_last_error(E_INVALIDARG_);
             }
-            existing = g_asn1_mods[h - 1].encoder;
-            discard = (existing != enc);
-        } else {
-            discard = true;
         }
     }
     if (discard) {
@@ -1509,30 +1573,40 @@ static WINAPI void *tt_I_CryptGetAsn1Encoder(DWORD h)
 static WINAPI void *tt_I_CryptGetAsn1Decoder(DWORD h)
 {
     void *mod = nullptr;
+    uint64_t gen = 0;
     {
         tt::ScopedLock lk(asn1_mod_lock);
-        if (h == 0 || h > g_asn1_mods.size() || !g_asn1_mods[h - 1].active) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
+        if (h == 0 || h > g_asn1_mods.size() || !g_asn1_mods[h - 1].active || g_asn1_mods[h - 1].removing) {
+            tt_set_last_error(E_INVALIDARG_); return nullptr;
+        }
         if (g_asn1_mods[h - 1].decoder) return g_asn1_mods[h - 1].decoder;
         mod = g_asn1_mods[h - 1].module;
+        gen = g_asn1_mods[h - 1].gen;
+        g_asn1_mods[h - 1].pins++;
     }
     typedef int (WINAPI *cd_t)(void *, void **, BYTE *, ULONG, void *);
     auto cd = api<cd_t>("msasn1", "ASN1_CreateDecoder");
-    if (!cd) return nullptr;
     void *dec = nullptr;
-    if (cd(mod, &dec, nullptr, 0, nullptr) != 0 || !dec) return nullptr;
+    bool created = cd && cd(mod, &dec, nullptr, 0, nullptr) == 0 && dec;
     void *existing = nullptr;
     bool discard = false;
     {
         tt::ScopedLock lk(asn1_mod_lock);
-        if (h <= g_asn1_mods.size() && g_asn1_mods[h - 1].active) {
-            if (!g_asn1_mods[h - 1].decoder) {
-                g_asn1_mods[h - 1].decoder = dec;
-                return dec;
+        auto &slot = g_asn1_mods[h - 1];
+        if (slot.pins > 0) slot.pins--;
+        if (slot.pins == 0 && slot.removing) pthread_cond_broadcast(&asn1_mod_cv);
+        if (created) {
+            if (slot.active && !slot.removing && slot.gen == gen) {
+                if (!slot.decoder) {
+                    slot.decoder = dec;
+                    return dec;
+                }
+                existing = slot.decoder;
+                discard = (existing != dec);
+            } else {
+                discard = true;
+                tt_set_last_error(E_INVALIDARG_);
             }
-            existing = g_asn1_mods[h - 1].decoder;
-            discard = (existing != dec);
-        } else {
-            discard = true;
         }
     }
     if (discard) {
@@ -2328,8 +2402,16 @@ static WINAPI BOOL tt_CryptEnumKeyIdentifierProperties(const BLOB *key_id, DWORD
         BLOB local_kid{ (DWORD)kid_bytes.size(), kid_bytes.empty() ? nullptr : kid_bytes.data() };
         one.second = hex_blob(&local_kid);
     }
-    /* one call per identifier with all its properties, or with only prop_id (identifiers without it are skipped) */
-    std::vector<std::pair<std::string, std::vector<keyid_prop>>> snap;
+    struct KeyIdEnumState {
+        std::vector<std::pair<std::string, std::vector<keyid_prop>>> snap;
+        std::vector<BYTE> raw;
+        std::vector<DWORD> ids, lens;
+        std::vector<void *> datas;
+    };
+    auto *ks = new (std::nothrow) KeyIdEnumState();
+    if (!ks) return fail(ERROR_NOT_ENOUGH_MEMORY);
+    tt::UnwindUndo ks_undo(ks, [](void *p) { delete (KeyIdEnumState *)p; }, true);
+    auto &snap = ks->snap;
     pthread_mutex_lock(&keyid_lock);
     auto take = [&](const std::string &hex, const std::vector<keyid_prop> &props) {
         std::vector<keyid_prop> sel;
@@ -2340,7 +2422,7 @@ static WINAPI BOOL tt_CryptEnumKeyIdentifierProperties(const BLOB *key_id, DWORD
         keyid_load_one_locked(one);
         auto it = g_keyids.find(one);
         DWORD err = it == g_keyids.end() ? ERROR_FILE_NOT_FOUND : keyid_corrupt(it->second) ? E_FILE_ERROR : 0;
-        if (err) { pthread_mutex_unlock(&keyid_lock); return fail(err); }
+        if (err) { pthread_mutex_unlock(&keyid_lock); ks_undo.end(); delete ks; return fail(err); }
         take(it->first.second, it->second);
     } else {
         keyid_load_all_locked(one.first);
@@ -2349,16 +2431,15 @@ static WINAPI BOOL tt_CryptEnumKeyIdentifierProperties(const BLOB *key_id, DWORD
     }
     pthread_mutex_unlock(&keyid_lock);
     for (auto &e : snap) {
-        std::vector<BYTE> raw;
-        raw.reserve(e.first.size() / 2);
+        ks->raw.clear();
+        ks->raw.reserve(e.first.size() / 2);
         for (size_t i = 0; i + 1 < e.first.size(); i += 2) {
             unsigned v = 0;
             sscanf(e.first.c_str() + i, "%2x", &v);
-            raw.push_back((BYTE)v);
+            ks->raw.push_back((BYTE)v);
         }
-        BLOB kb{ (DWORD)raw.size(), raw.data() };
-        std::vector<DWORD> ids, lens;
-        std::vector<void *> datas;
+        BLOB kb{ (DWORD)ks->raw.size(), ks->raw.data() };
+        ks->ids.clear(); ks->lens.clear(); ks->datas.clear();
         for (auto &p : e.second) {
             if (p.id == 2) {   /* the callback sees a CRYPT_KEY_PROV_INFO, not the stored form; it stays in p.data */
                 std::vector<BYTE> kpi;
@@ -2368,16 +2449,18 @@ static WINAPI BOOL tt_CryptEnumKeyIdentifierProperties(const BLOB *key_id, DWORD
                 if (!kpi_out(p.data, kpi.data(), &n)) continue;
                 p.data.swap(kpi);
             }
-            ids.push_back(p.id);
-            datas.push_back(p.data.empty() ? nullptr : p.data.data());
-            lens.push_back((DWORD)p.data.size());
+            ks->ids.push_back(p.id);
+            ks->datas.push_back(p.data.empty() ? nullptr : p.data.data());
+            ks->lens.push_back((DWORD)p.data.size());
         }
-        if (ids.empty() && !e.second.empty()) continue;   /* only an unreadable prop 2 was selected */
+        if (ks->ids.empty() && !e.second.empty()) continue;   /* only an unreadable prop 2 was selected */
         /* PFN_CRYPT_ENUM_KEYID_PROP: (id, flags, pvReserved, pvArg, ...) (bug: arg went in pvReserved, the computer name in pvArg) */
         BOOL cont;
-        { tt::AppCall app; cont = cb(&kb, flags, nullptr, arg, (DWORD)ids.size(), ids.data(), datas.data(), lens.data()); }
+        { tt::AppCall app; cont = cb(&kb, flags, nullptr, arg, (DWORD)ks->ids.size(), ks->ids.data(), ks->datas.data(), ks->lens.data()); }
         if (!cont) break;
     }
+    ks_undo.end();
+    delete ks;
     return TRUE;
 }
 static WINAPI BOOL tt_CryptCreateKeyIdentifierFromCSP(DWORD enc, const char *type, const void *pv, DWORD cb_pv,
@@ -2675,22 +2758,52 @@ static WINAPI void tt_I_CryptEnableLruOfEntries(void *cache, void *unused)
 static WINAPI void tt_I_CryptWalkAllLruCacheEntries(void *cache, BOOL (WINAPI *cb)(void *, void *), void *arg)
 {
     if (!cb || !tt_code_callable((const void *)cb)) return;
-    std::vector<lru_entry *> snap;
-    pthread_mutex_lock(&lru_table_lock);
-    auto *c = (lru_cache *)cache;
-    if (c && g_lru_caches.count(c) && c->magic == 0x4355524Cu) {
-        snap.reserve(c->entries.size());
-        for (lru_entry *e : c->entries) { e->refs++; snap.push_back(e); }
+    struct LruWalk { std::vector<lru_entry *> snap; size_t next = 0; };
+    auto *walk = new (std::nothrow) LruWalk();
+    if (!walk) return;
+    {
+        tt::ScopedLock lk(lru_table_lock);
+        auto *c = (lru_cache *)cache;
+        if (c && g_lru_caches.count(c) && c->magic == 0x4355524Cu) {
+            walk->snap.reserve(c->entries.size());
+            for (lru_entry *e : c->entries) { e->refs++; walk->snap.push_back(e); }
+        }
     }
-    pthread_mutex_unlock(&lru_table_lock);
+    tt::UnwindUndo walk_undo(walk, [](void *p) {
+        auto *w = (LruWalk *)p;
+        std::vector<lru_entry *> dead;
+        {
+            tt::ScopedLock lk(lru_table_lock);
+            for (size_t i = w->next; i < w->snap.size(); i++) {
+                lru_entry *e = w->snap[i];
+                if (!g_lru_entries.count(e)) continue;
+                if (--e->refs <= 0) {
+                    if (e->in_cache && e->cache && g_lru_caches.count(e->cache)) {
+                        auto &vec = e->cache->entries;
+                        auto it = std::find(vec.begin(), vec.end(), e);
+                        if (it != vec.end()) vec.erase(it);
+                        e->in_cache = false;
+                    }
+                    g_lru_entries.erase(e);
+                    dead.push_back(e);
+                }
+            }
+        }
+        for (lru_entry *e : dead) { e->magic = 0; delete e; }
+        delete w;
+    }, true);
     bool cont = true;
-    for (lru_entry *e : snap) {
+    while (walk->next < walk->snap.size()) {
+        lru_entry *e = walk->snap[walk->next];
         if (cont) {
             tt::AppCall app;
             if (!cb(e->data, arg)) cont = false;
         }
+        walk->next++;
         tt_I_CryptReleaseLruEntry(e);
     }
+    walk_undo.end();
+    delete walk;
 }
 static WINAPI BOOL tt_I_CryptGetFileVersion(const WCHAR *file, DWORD *hi, DWORD *lo)
 {

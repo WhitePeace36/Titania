@@ -12,6 +12,7 @@
 #include "util/filetime.h"
 #include "util/guest_copy.h"
 #include "util/str_conv.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include <algorithm>
 #include <cmath>
@@ -19,6 +20,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <pthread.h>
 #include <string>
 #include <unordered_set>
@@ -384,6 +386,9 @@ struct EncoderImpl {
     ASN1encoding_t parent;
     bool owns_buf;
     bool fixed_buf;
+    uint32_t pins;
+    bool closing;
+    bool close_free_buf;
 };
 static_assert(offsetof(EncoderImpl, pub) == 0, "EncoderImpl::pub must be at offset 0");
 
@@ -403,7 +408,7 @@ static_assert(offsetof(DecoderImpl, pub) == 0, "DecoderImpl::pub must be at offs
 struct CerBlock {
     ASN1encoding_t parent;
     ASN1blocktype_e type;
-    std::vector<std::vector<uint8_t>> elements;
+    std::vector<tt::TryBuf> elements;
     EncoderImpl *cur;
 };
 
@@ -795,7 +800,7 @@ bool skip_tlv(ASN1decoding_t dec, size_t depth)
 
 /* Collect primitive or constructed octet/string content into `out` */
 bool read_string_content(ASN1decoding_t dec, ASN1uint32_t expected_tag, ASN1uint32_t default_tag,
-                         std::vector<uint8_t> &out, size_t depth)
+                         tt::TryBuf &out, size_t depth)
 {
     if (depth >= MAX_ASN1_DEPTH) { dec_set_err(dec, ASN1_ERR_CORRUPT_); return false; }
     ASN1uint32_t tag = expected_tag ? expected_tag : default_tag;
@@ -812,7 +817,10 @@ bool read_string_content(ASN1decoding_t dec, ASN1uint32_t expected_tag, ASN1uint
             dec_set_err(dec, ASN1_ERR_LARGE_);
             return false;
         }
-        out.insert(out.end(), dec->pos, dec->pos + len);
+        if (len && !out.append(dec->pos, len)) {
+            dec_set_err(dec, ASN1_ERR_MEMORY_);
+            return false;
+        }
         dec->pos += len;
         return true;
     }
@@ -839,7 +847,7 @@ bool read_string_content(ASN1decoding_t dec, ASN1uint32_t expected_tag, ASN1uint
 
 /* Collect primitive or constructed BIT STRING content into `out` and `unused_bits` */
 bool read_bitstring_content(ASN1decoding_t dec, ASN1uint32_t expected_tag,
-                            std::vector<uint8_t> &out, uint8_t &unused_bits, size_t depth)
+                            tt::TryBuf &out, uint8_t &unused_bits, size_t depth)
 {
     if (depth >= MAX_ASN1_DEPTH) { dec_set_err(dec, ASN1_ERR_CORRUPT_); return false; }
     ASN1uint32_t tag = expected_tag ? expected_tag : 0x03u;
@@ -859,7 +867,10 @@ bool read_bitstring_content(ASN1decoding_t dec, ASN1uint32_t expected_tag,
             dec_set_err(dec, ASN1_ERR_LARGE_);
             return false;
         }
-        if (bytes) out.insert(out.end(), dec->pos + 1, dec->pos + len);
+        if (bytes && !out.append(dec->pos + 1, bytes)) {
+            dec_set_err(dec, ASN1_ERR_MEMORY_);
+            return false;
+        }
         dec->pos += len;
         unused_bits = ub;
         return true;
@@ -937,35 +948,37 @@ bool decode_unsigned_range(const ASN1octet_t *p, ASN1uint32_t len, uint64_t hi, 
 }
 
 /* ---- Arbitrary-precision two's-complement ASN1intx_t helpers ---- */
-void intx_normalize(std::vector<uint8_t> &v)
+bool intx_normalize(tt::TryBuf &v)
 {
-    if (v.empty()) { v.push_back(0); return; }
+    if (v.size() == 0) { uint8_t z = 0; return v.append(&z, 1); }
+    const uint8_t *p = (const uint8_t *)v.data();
     size_t i = 0;
     while (i + 1 < v.size() &&
-           ((v[i] == 0x00u && !(v[i + 1] & 0x80u)) ||
-            (v[i] == 0xFFu && (v[i + 1] & 0x80u)))) {
+           ((p[i] == 0x00u && !(p[i + 1] & 0x80u)) ||
+            (p[i] == 0xFFu && (p[i + 1] & 0x80u)))) {
         i++;
     }
-    if (i > 0) v.erase(v.begin(), v.begin() + (ptrdiff_t)i);
-}
-
-bool intx_read(const ASN1intx_t *x, std::vector<uint8_t> &out)
-{
-    if (!x || !tt_mem_readable(x, sizeof *x)) return false;
-    ASN1intx_t snap;
-    memcpy(&snap, x, sizeof snap);
-    if (snap.length == 0) { out.assign(1, 0); return true; }
-    if (snap.length > MAX_ASN1_BUF || !snap.value || !tt_mem_readable(snap.value, snap.length)) return false;
-    out.assign(snap.value, snap.value + snap.length);
-    intx_normalize(out);
+    if (i > 0) v.drop_front(i);
     return true;
 }
 
-bool intx_store(ASN1intx_t *dst, const std::vector<uint8_t> &v)
+bool intx_read(const ASN1intx_t *x, tt::TryBuf &out)
+{
+    out.drop_front(out.size());
+    ASN1intx_t snap{};
+    if (!x || !tt_peek_copy(&snap, x, sizeof snap)) return false;
+    if (snap.length == 0) { uint8_t z = 0; return out.append(&z, 1); }
+    if (snap.length > MAX_ASN1_BUF || !snap.value || !tt_mem_readable(snap.value, snap.length)) return false;
+    if (!out.append(snap.value, snap.length)) return false;
+    return intx_normalize(out);
+}
+
+bool intx_store_bytes(ASN1intx_t *dst, const uint8_t *src, size_t n)
 {
     if (!dst || !tt_mem_writable(dst, sizeof *dst)) return false;
-    std::vector<uint8_t> norm = v;
-    intx_normalize(norm);
+    tt::TryBuf norm;
+    if (n && !norm.append(src, n)) return false;
+    if (!intx_normalize(norm)) return false;
     ASN1octet_t *buf = (ASN1octet_t *)tracked_alloc(norm.size());
     if (!buf) return false;
     memcpy(buf, norm.data(), norm.size());
@@ -974,40 +987,50 @@ bool intx_store(ASN1intx_t *dst, const std::vector<uint8_t> &v)
     return true;
 }
 
-int intx_cmp_vec(const std::vector<uint8_t> &a, const std::vector<uint8_t> &b)
+bool intx_store(ASN1intx_t *dst, const tt::TryBuf &v)
 {
-    bool neg_a = !a.empty() && (a[0] & 0x80u);
-    bool neg_b = !b.empty() && (b[0] & 0x80u);
+    return intx_store_bytes(dst, (const uint8_t *)v.data(), v.size());
+}
+
+int intx_cmp_vec(const tt::TryBuf &a, const tt::TryBuf &b)
+{
+    const uint8_t *pa = (const uint8_t *)a.data(), *pb = (const uint8_t *)b.data();
+    bool neg_a = a.size() && (pa[0] & 0x80u);
+    bool neg_b = b.size() && (pb[0] & 0x80u);
     if (neg_a != neg_b) return neg_a ? -1 : 1;
     size_t n = a.size() > b.size() ? a.size() : b.size();
     uint8_t ext_a = neg_a ? 0xFFu : 0x00u;
     uint8_t ext_b = neg_b ? 0xFFu : 0x00u;
     for (size_t i = 0; i < n; i++) {
-        uint8_t ba = (i < n - a.size()) ? ext_a : a[i - (n - a.size())];
-        uint8_t bb = (i < n - b.size()) ? ext_b : b[i - (n - b.size())];
+        uint8_t ba = (i < n - a.size()) ? ext_a : pa[i - (n - a.size())];
+        uint8_t bb = (i < n - b.size()) ? ext_b : pb[i - (n - b.size())];
         if (ba != bb) return (ba < bb) ? -1 : 1;
     }
     return 0;
 }
 
-std::vector<uint8_t> intx_add_vec(const std::vector<uint8_t> &a, const std::vector<uint8_t> &b, bool sub)
+bool intx_add_vec(const tt::TryBuf &a, const tt::TryBuf &b, bool sub, tt::TryBuf &res)
 {
+    res.drop_front(res.size());
     size_t n = (a.size() > b.size() ? a.size() : b.size()) + 1u;
-    uint8_t ext_a = (!a.empty() && (a[0] & 0x80u)) ? 0xFFu : 0x00u;
-    uint8_t ext_b = (!b.empty() && (b[0] & 0x80u)) ? 0xFFu : 0x00u;
-    std::vector<uint8_t> res(n, 0);
+    if (n > MAX_ASN1_BUF + 1u) return false;
+    const uint8_t *pa = (const uint8_t *)a.data(), *pb = (const uint8_t *)b.data();
+    uint8_t ext_a = (a.size() && (pa[0] & 0x80u)) ? 0xFFu : 0x00u;
+    uint8_t ext_b = (b.size() && (pb[0] & 0x80u)) ? 0xFFu : 0x00u;
+    std::unique_ptr<uint8_t, decltype(&free)> tmp((uint8_t *)malloc(n), free);
+    if (!tmp) return false;
     uint32_t carry = sub ? 1u : 0u;
     for (size_t i = 0; i < n; i++) {
         size_t idx = n - 1u - i;
-        uint8_t ba = (i < a.size()) ? a[a.size() - 1u - i] : ext_a;
-        uint8_t bb = (i < b.size()) ? b[b.size() - 1u - i] : ext_b;
+        uint8_t ba = (i < a.size()) ? pa[a.size() - 1u - i] : ext_a;
+        uint8_t bb = (i < b.size()) ? pb[b.size() - 1u - i] : ext_b;
         if (sub) bb = (uint8_t)~bb;
         uint32_t sum = (uint32_t)ba + (uint32_t)bb + carry;
-        res[idx] = (uint8_t)(sum & 0xFFu);
+        tmp.get()[idx] = (uint8_t)(sum & 0xFFu);
         carry = sum >> 8;
     }
-    intx_normalize(res);
-    return res;
+    if (!res.append(tmp.get(), n)) return false;
+    return intx_normalize(res);
 }
 
 /* ---- OID wire codecs ---- */
@@ -1288,6 +1311,26 @@ static WINAPI ASN1error_e tt_ASN1_CreateEncoder(
     return ASN1_SUCCESS_;
 }
 
+static void enc_unpin_and_maybe_free(EncoderImpl *impl)
+{
+    ASN1octet_t *buf_to_free = nullptr;
+    bool do_free = false;
+    {
+        tt::ScopedLock l(g_asn1_lock);
+        if (impl->pins > 0) impl->pins--;
+        if (impl->pins == 0 && impl->closing) {
+            do_free = true;
+            if (impl->close_free_buf && impl->owns_buf && impl->pub.buf)
+                buf_to_free = impl->pub.buf;
+        }
+    }
+    if (buf_to_free) tracked_free(buf_to_free);
+    if (do_free) {
+        impl->pub.magic = 0;
+        free(impl);
+    }
+}
+
 static WINAPI void tt_ASN1_CloseEncoder(ASN1encoding_t pEncoderInfo)
 {
     if (!pEncoderInfo) return;
@@ -1298,6 +1341,10 @@ static WINAPI void tt_ASN1_CloseEncoder(ASN1encoding_t pEncoderInfo)
         auto it = g_encoders.find(impl);
         if (it != g_encoders.end()) {
             g_encoders.erase(it);
+            if (impl->pins > 0) {
+                impl->closing = true;
+                return;
+            }
             owned = true;
         }
     }
@@ -1318,6 +1365,11 @@ static WINAPI void tt_ASN1_CloseEncoder2(ASN1encoding_t pEncoderInfo)
         auto it = g_encoders.find(impl);
         if (it != g_encoders.end()) {
             g_encoders.erase(it);
+            if (impl->pins > 0) {
+                impl->closing = true;
+                impl->close_free_buf = true;
+                return;
+            }
             owned = true;
             if (impl->owns_buf && impl->pub.buf) buf_to_free = impl->pub.buf;
         }
@@ -1435,27 +1487,60 @@ static WINAPI ASN1error_e tt_ASN1_Encode(
         }
     }
 
+    /* Pin encoder across guest PDU callback and clean up newly allocated buffer on SEH unwind */
+    struct EncPinGuard { EncoderImpl *impl; bool allocated_here; };
+    auto *eg = new (std::nothrow) EncPinGuard{ impl, allocated_here };
+    if (!eg) return enc_set_err(pEncoderInfo, ASN1_ERR_MEMORY_);
+    {
+        tt::ScopedLock l(g_asn1_lock);
+        if (g_encoders.find(impl) == g_encoders.end()) {
+            delete eg;
+            return ASN1_ERR_BADARGS_;
+        }
+        impl->pins++;
+    }
+    tt::UnwindUndo eg_undo(eg, [](void *p) {
+        auto *g = (EncPinGuard *)p;
+        EncoderImpl *e = g->impl;
+        if (g->allocated_here && e->owns_buf && e->pub.buf) {
+            tracked_free(e->pub.buf);
+            e->pub.buf = nullptr;
+            e->pub.pos = nullptr;
+            e->pub.size = 0;
+            e->pub.len = 0;
+            e->owns_buf = false;
+        }
+        delete g;
+        enc_unpin_and_maybe_free(e);
+    }, true);
+
     /* Invoke guest encoder callback OUTSIDE any locks */
     ASN1int32_t ok;
     {
         tt::AppCall ac;
         ok = ber_fn ? ber_fn(pEncoderInfo, 0, pDataStruct) : per_fn(pEncoderInfo, pDataStruct);
     }
+    ASN1error_e ret_err = ASN1_SUCCESS_;
     if (ok && pEncoderInfo->err >= 0) {
         if (pEncoderInfo->buf && pEncoderInfo->pos && pEncoderInfo->pos >= pEncoderInfo->buf)
             pEncoderInfo->len = (ASN1uint32_t)(pEncoderInfo->pos - pEncoderInfo->buf);
-        return pEncoderInfo->err;
+        ret_err = pEncoderInfo->err;
+    } else {
+        if (allocated_here && impl->owns_buf && pEncoderInfo->buf) {
+            tracked_free(pEncoderInfo->buf);
+            pEncoderInfo->buf = nullptr;
+            pEncoderInfo->pos = nullptr;
+            pEncoderInfo->size = 0;
+            pEncoderInfo->len = 0;
+            impl->owns_buf = false;
+        }
+        if (pEncoderInfo->err >= 0) pEncoderInfo->err = ASN1_ERR_INTERNAL_;
+        ret_err = pEncoderInfo->err;
     }
-    if (allocated_here && impl->owns_buf && pEncoderInfo->buf) {
-        tracked_free(pEncoderInfo->buf);
-        pEncoderInfo->buf = nullptr;
-        pEncoderInfo->pos = nullptr;
-        pEncoderInfo->size = 0;
-        pEncoderInfo->len = 0;
-        impl->owns_buf = false;
-    }
-    if (pEncoderInfo->err >= 0) pEncoderInfo->err = ASN1_ERR_INTERNAL_;
-    return pEncoderInfo->err;
+    eg_undo.end();
+    delete eg;
+    enc_unpin_and_maybe_free(impl);
+    return ret_err;
 }
 
 static WINAPI ASN1error_e tt_ASN1_CreateDecoderEx(
@@ -2004,11 +2089,11 @@ static WINAPI int tt_ASN1BEREncU32(ASN1encoding_t enc, ASN1uint32_t tag, ASN1uin
 static WINAPI int tt_ASN1BEREncSX(ASN1encoding_t enc, ASN1uint32_t tag, ASN1intx_t *val)
 {
     if (!valid_enc(enc)) return 0;
-    std::vector<uint8_t> norm;
+    tt::TryBuf norm;
     if (!intx_read(val, norm)) return enc_fail(enc, ASN1_ERR_BADARGS_);
     if (!encode_tag_raw(enc, tag ? tag : 0x02u, false)) return 0;
     if (!encode_length_raw(enc, (ASN1uint32_t)norm.size())) return 0;
-    return enc_put_bytes(enc, norm.data(), norm.size()) ? 1 : 0;
+    return enc_put_bytes(enc, (const uint8_t *)norm.data(), norm.size()) ? 1 : 0;
 }
 
 static WINAPI int tt_ASN1BEREncDouble(ASN1encoding_t enc, ASN1uint32_t tag, double val)
@@ -2183,12 +2268,13 @@ static WINAPI int tt_ASN1BEREncChar16String(ASN1encoding_t enc, ASN1uint32_t tag
     if (!tt::checked_mul<size_t>(len, 2u, &bytes) || bytes > MAX_ASN1_BUF)
         return enc_fail(enc, ASN1_ERR_LARGE_);
     if (len && (!val || !tt_mem_readable(val, bytes))) return enc_fail(enc, ASN1_ERR_BADARGS_);
-    std::vector<uint8_t> be(bytes);
+    std::unique_ptr<uint8_t, decltype(&free)> be(bytes ? (uint8_t *)malloc(bytes) : nullptr, free);
+    if (bytes && !be) return enc_fail(enc, ASN1_ERR_MEMORY_);
     for (ASN1uint32_t i = 0; i < len; i++) {
-        be[2u * i]     = (uint8_t)(val[i] >> 8);
-        be[2u * i + 1] = (uint8_t)(val[i] & 0xFFu);
+        be.get()[2u * i]     = (uint8_t)(val[i] >> 8);
+        be.get()[2u * i + 1] = (uint8_t)(val[i] & 0xFFu);
     }
-    return encode_string_ber_or_cer(enc, tag, 0x1Eu, be.data(), be.size(), false);
+    return encode_string_ber_or_cer(enc, tag, 0x1Eu, be.get(), bytes, false);
 }
 
 static WINAPI int tt_ASN1CEREncChar16String(ASN1encoding_t enc, ASN1uint32_t tag, ASN1uint32_t len, ASN1char16_t *val)
@@ -2198,12 +2284,13 @@ static WINAPI int tt_ASN1CEREncChar16String(ASN1encoding_t enc, ASN1uint32_t tag
     if (!tt::checked_mul<size_t>(len, 2u, &bytes) || bytes > MAX_ASN1_BUF)
         return enc_fail(enc, ASN1_ERR_LARGE_);
     if (len && (!val || !tt_mem_readable(val, bytes))) return enc_fail(enc, ASN1_ERR_BADARGS_);
-    std::vector<uint8_t> be(bytes);
+    std::unique_ptr<uint8_t, decltype(&free)> be(bytes ? (uint8_t *)malloc(bytes) : nullptr, free);
+    if (bytes && !be) return enc_fail(enc, ASN1_ERR_MEMORY_);
     for (ASN1uint32_t i = 0; i < len; i++) {
-        be[2u * i]     = (uint8_t)(val[i] >> 8);
-        be[2u * i + 1] = (uint8_t)(val[i] & 0xFFu);
+        be.get()[2u * i]     = (uint8_t)(val[i] >> 8);
+        be.get()[2u * i + 1] = (uint8_t)(val[i] & 0xFFu);
     }
-    return encode_string_ber_or_cer(enc, tag, 0x1Eu, be.data(), be.size(), true);
+    return encode_string_ber_or_cer(enc, tag, 0x1Eu, be.get(), bytes, true);
 }
 
 static WINAPI int tt_ASN1BEREncChar32String(ASN1encoding_t enc, ASN1uint32_t tag, ASN1uint32_t len, ASN1char32_t *val)
@@ -2213,14 +2300,15 @@ static WINAPI int tt_ASN1BEREncChar32String(ASN1encoding_t enc, ASN1uint32_t tag
     if (!tt::checked_mul<size_t>(len, 4u, &bytes) || bytes > MAX_ASN1_BUF)
         return enc_fail(enc, ASN1_ERR_LARGE_);
     if (len && (!val || !tt_mem_readable(val, bytes))) return enc_fail(enc, ASN1_ERR_BADARGS_);
-    std::vector<uint8_t> be(bytes);
+    std::unique_ptr<uint8_t, decltype(&free)> be(bytes ? (uint8_t *)malloc(bytes) : nullptr, free);
+    if (bytes && !be) return enc_fail(enc, ASN1_ERR_MEMORY_);
     for (ASN1uint32_t i = 0; i < len; i++) {
-        be[4u * i]     = (uint8_t)(val[i] >> 24);
-        be[4u * i + 1] = (uint8_t)(val[i] >> 16);
-        be[4u * i + 2] = (uint8_t)(val[i] >> 8);
-        be[4u * i + 3] = (uint8_t)(val[i] & 0xFFu);
+        be.get()[4u * i]     = (uint8_t)(val[i] >> 24);
+        be.get()[4u * i + 1] = (uint8_t)(val[i] >> 16);
+        be.get()[4u * i + 2] = (uint8_t)(val[i] >> 8);
+        be.get()[4u * i + 3] = (uint8_t)(val[i] & 0xFFu);
     }
-    return encode_string_ber_or_cer(enc, tag, 0x1Cu, be.data(), be.size(), false);
+    return encode_string_ber_or_cer(enc, tag, 0x1Cu, be.get(), bytes, false);
 }
 
 static WINAPI int tt_ASN1CEREncChar32String(ASN1encoding_t enc, ASN1uint32_t tag, ASN1uint32_t len, ASN1char32_t *val)
@@ -2230,28 +2318,31 @@ static WINAPI int tt_ASN1CEREncChar32String(ASN1encoding_t enc, ASN1uint32_t tag
     if (!tt::checked_mul<size_t>(len, 4u, &bytes) || bytes > MAX_ASN1_BUF)
         return enc_fail(enc, ASN1_ERR_LARGE_);
     if (len && (!val || !tt_mem_readable(val, bytes))) return enc_fail(enc, ASN1_ERR_BADARGS_);
-    std::vector<uint8_t> be(bytes);
+    std::unique_ptr<uint8_t, decltype(&free)> be(bytes ? (uint8_t *)malloc(bytes) : nullptr, free);
+    if (bytes && !be) return enc_fail(enc, ASN1_ERR_MEMORY_);
     for (ASN1uint32_t i = 0; i < len; i++) {
-        be[4u * i]     = (uint8_t)(val[i] >> 24);
-        be[4u * i + 1] = (uint8_t)(val[i] >> 16);
-        be[4u * i + 2] = (uint8_t)(val[i] >> 8);
-        be[4u * i + 3] = (uint8_t)(val[i] & 0xFFu);
+        be.get()[4u * i]     = (uint8_t)(val[i] >> 24);
+        be.get()[4u * i + 1] = (uint8_t)(val[i] >> 16);
+        be.get()[4u * i + 2] = (uint8_t)(val[i] >> 8);
+        be.get()[4u * i + 3] = (uint8_t)(val[i] & 0xFFu);
     }
-    return encode_string_ber_or_cer(enc, tag, 0x1Cu, be.data(), be.size(), true);
+    return encode_string_ber_or_cer(enc, tag, 0x1Cu, be.get(), bytes, true);
 }
 
 static WINAPI int tt_ASN1BEREncMultibyteString(ASN1encoding_t enc, ASN1uint32_t tag, ASN1charstring_t *val)
 {
-    if (!valid_enc(enc) || !val || !tt_mem_readable(val, sizeof *val))
+    ASN1charstring_t s{};
+    if (!valid_enc(enc) || !val || !tt_peek_copy(&s, val, sizeof s))
         return enc_fail(enc, ASN1_ERR_BADARGS_);
-    return encode_string_ber_or_cer(enc, tag, 0x1Bu, (const uint8_t *)val->value, val->length, false);
+    return encode_string_ber_or_cer(enc, tag, 0x1Bu, (const uint8_t *)s.value, s.length, false);
 }
 
 static WINAPI int tt_ASN1CEREncMultibyteString(ASN1encoding_t enc, ASN1uint32_t tag, ASN1charstring_t *val)
 {
-    if (!valid_enc(enc) || !val || !tt_mem_readable(val, sizeof *val))
+    ASN1charstring_t s{};
+    if (!valid_enc(enc) || !val || !tt_peek_copy(&s, val, sizeof s))
         return enc_fail(enc, ASN1_ERR_BADARGS_);
-    return encode_string_ber_or_cer(enc, tag, 0x1Bu, (const uint8_t *)val->value, val->length, true);
+    return encode_string_ber_or_cer(enc, tag, 0x1Bu, (const uint8_t *)s.value, s.length, true);
 }
 
 static WINAPI int tt_ASN1BEREncZeroMultibyteString(ASN1encoding_t enc, ASN1uint32_t tag, ASN1ztcharstring_t val)
@@ -2508,20 +2599,24 @@ static WINAPI int tt_ASN1BEREncOpenType(ASN1encoding_t enc, ASN1open_t *val)
 }
 
 /* ---- DER/CER SET OF canonical sorting block ---- */
-static void flush_cer_blk_cur(CerBlock *blk, bool push_empty)
+static bool flush_cer_blk_cur(CerBlock *blk, bool push_empty)
 {
-    if (!blk->cur) return;
+    if (!blk->cur) return true;
+    bool ok = true;
     if (valid_enc(&blk->cur->pub)) {
         ASN1encoding_t cur = &blk->cur->pub;
         if (cur->buf && cur->pos && cur->pos >= cur->buf && (size_t)(cur->pos - cur->buf) <= cur->size) {
             size_t n = (size_t)(cur->pos - cur->buf);
-            blk->elements.emplace_back(cur->buf, cur->buf + n);
+            tt::TryBuf tb;
+            if (n && !tb.append(cur->buf, n)) ok = false;
+            else blk->elements.push_back(std::move(tb));
         } else if (push_empty) {
             blk->elements.emplace_back();
         }
         tt_ASN1_CloseEncoder2(cur);
     }
     blk->cur = nullptr;
+    return ok;
 }
 
 static WINAPI int tt_ASN1CEREncBeginBlk(ASN1encoding_t enc, ASN1blocktype_e eBlkType, void **ppBlk)
@@ -2551,7 +2646,7 @@ static WINAPI int tt_ASN1CEREncNewBlkElement(void *pBlk, ASN1encoding_t *enc2)
         if (g_blocks.find(blk) == g_blocks.end()) return 0;
     }
     if (!valid_enc(blk->parent)) return 0;
-    flush_cer_blk_cur(blk, false);
+    if (!flush_cer_blk_cur(blk, false)) return 0;
     ASN1encoding_t sub = nullptr;
     if (tt_ASN1_CreateEncoder(blk->parent->module, &sub, nullptr, 0, blk->parent) != ASN1_SUCCESS_)
         return 0;
@@ -2569,8 +2664,7 @@ static WINAPI int tt_ASN1CEREncFlushBlkElement(void *pBlk)
         tt::ScopedLock l(g_asn1_lock);
         if (g_blocks.find(blk) == g_blocks.end()) return 0;
     }
-    flush_cer_blk_cur(blk, true);
-    return 1;
+    return flush_cer_blk_cur(blk, true) ? 1 : 0;
 }
 
 static WINAPI int tt_ASN1CEREncEndBlk(void *pBlk)
@@ -2587,12 +2681,15 @@ static WINAPI int tt_ASN1CEREncEndBlk(void *pBlk)
         }
     }
     if (!owned) return 0;
-    flush_cer_blk_cur(blk, false);
-    int ok = 1;
-    if (valid_enc(blk->parent)) {
-        std::sort(blk->elements.begin(), blk->elements.end());
+    int ok = flush_cer_blk_cur(blk, false) ? 1 : 0;
+    if (ok && valid_enc(blk->parent)) {
+        std::sort(blk->elements.begin(), blk->elements.end(), [](const tt::TryBuf &a, const tt::TryBuf &b) {
+            size_t m = a.size() < b.size() ? a.size() : b.size();
+            int r = m ? memcmp(a.data(), b.data(), m) : 0;
+            return r ? r < 0 : a.size() < b.size();
+        });
         for (const auto &el : blk->elements) {
-            if (!el.empty() && !enc_put_bytes(blk->parent, el.data(), el.size())) {
+            if (el.size() && !enc_put_bytes(blk->parent, (const uint8_t *)el.data(), el.size())) {
                 ok = 0;
                 break;
             }
@@ -2946,13 +3043,13 @@ static int dec_bitstring_impl(ASN1decoding_t dec, ASN1uint32_t tag, ASN1bitstrin
         dec->pos = (ASN1octet_t *)saved;
     }
 
-    std::vector<uint8_t> bytes;
+    tt::TryBuf bytes;
     uint8_t ub = 0;
     if (!read_bitstring_content(dec, tag, bytes, ub, 0)) return 0;
     size_t bits = 0;
     if (!tt::checked_mul<size_t>(bytes.size(), 8u, &bits) || bits < ub || bits - ub > UINT32_MAX)
         return dec_fail(dec, ASN1_ERR_LARGE_);
-    if (!bytes.empty()) {
+    if (bytes.size()) {
         auto *buf = (ASN1octet_t *)dec_alloc_impl(dec, bytes.size());
         if (!buf) return 0;
         memcpy(buf, bytes.data(), bytes.size());
@@ -2997,9 +3094,9 @@ static int dec_octetstring_impl(ASN1decoding_t dec, ASN1uint32_t tag, ASN1octets
         dec->pos = (ASN1octet_t *)saved;
     }
 
-    std::vector<uint8_t> bytes;
+    tt::TryBuf bytes;
     if (!read_string_content(dec, tag, 0x04u, bytes, 0)) return 0;
-    if (!bytes.empty()) {
+    if (bytes.size()) {
         auto *buf = (ASN1octet_t *)dec_alloc_impl(dec, bytes.size());
         if (!buf) return 0;
         memcpy(buf, bytes.data(), bytes.size());
@@ -3025,9 +3122,9 @@ static WINAPI int tt_ASN1BERDecCharString(ASN1decoding_t dec, ASN1uint32_t tag, 
         return dec_fail(dec, ASN1_ERR_BADARGS_);
     val->length = 0;
     val->value = nullptr;
-    std::vector<uint8_t> bytes;
+    tt::TryBuf bytes;
     if (!read_string_content(dec, tag, 0x1Bu, bytes, 0)) return 0;
-    if (!bytes.empty()) {
+    if (bytes.size()) {
         auto *buf = (ASN1char_t *)dec_alloc_impl(dec, bytes.size());
         if (!buf) return 0;
         memcpy(buf, bytes.data(), bytes.size());
@@ -3043,15 +3140,16 @@ static WINAPI int tt_ASN1BERDecChar16String(ASN1decoding_t dec, ASN1uint32_t tag
         return dec_fail(dec, ASN1_ERR_BADARGS_);
     val->length = 0;
     val->value = nullptr;
-    std::vector<uint8_t> bytes;
+    tt::TryBuf bytes;
     if (!read_string_content(dec, tag, 0x1Eu, bytes, 0)) return 0;
     if (bytes.size() & 1u) return dec_fail(dec, ASN1_ERR_CORRUPT_);
     size_t n = bytes.size() / 2u;
+    const uint8_t *bp = (const uint8_t *)bytes.data();
     if (n) {
         auto *buf = (ASN1char16_t *)dec_alloc_impl(dec, bytes.size());
         if (!buf) return 0;
         for (size_t i = 0; i < n; i++)
-            buf[i] = (ASN1char16_t)(((uint16_t)bytes[2u * i] << 8) | bytes[2u * i + 1u]);
+            buf[i] = (ASN1char16_t)(((uint16_t)bp[2u * i] << 8) | bp[2u * i + 1u]);
         val->value = buf;
     }
     val->length = (ASN1uint32_t)n;
@@ -3064,16 +3162,17 @@ static WINAPI int tt_ASN1BERDecChar32String(ASN1decoding_t dec, ASN1uint32_t tag
         return dec_fail(dec, ASN1_ERR_BADARGS_);
     val->length = 0;
     val->value = nullptr;
-    std::vector<uint8_t> bytes;
+    tt::TryBuf bytes;
     if (!read_string_content(dec, tag, 0x1Cu, bytes, 0)) return 0;
     if (bytes.size() & 3u) return dec_fail(dec, ASN1_ERR_CORRUPT_);
     size_t n = bytes.size() / 4u;
+    const uint8_t *bp = (const uint8_t *)bytes.data();
     if (n) {
         auto *buf = (ASN1char32_t *)dec_alloc_impl(dec, bytes.size());
         if (!buf) return 0;
         for (size_t i = 0; i < n; i++)
-            buf[i] = ((uint32_t)bytes[4u * i] << 24) | ((uint32_t)bytes[4u * i + 1u] << 16) |
-                     ((uint32_t)bytes[4u * i + 2u] << 8) | (uint32_t)bytes[4u * i + 3u];
+            buf[i] = ((uint32_t)bp[4u * i] << 24) | ((uint32_t)bp[4u * i + 1u] << 16) |
+                     ((uint32_t)bp[4u * i + 2u] << 8) | (uint32_t)bp[4u * i + 3u];
         val->value = buf;
     }
     val->length = (ASN1uint32_t)n;
@@ -3090,13 +3189,13 @@ static WINAPI int tt_ASN1BERDecZeroCharString(ASN1decoding_t dec, ASN1uint32_t t
     if (!valid_dec(dec) || !val || !tt_mem_writable(val, sizeof *val))
         return dec_fail(dec, ASN1_ERR_BADARGS_);
     *val = nullptr;
-    std::vector<uint8_t> bytes;
+    tt::TryBuf bytes;
     if (!read_string_content(dec, tag, 0x1Bu, bytes, 0)) return 0;
     size_t alloc_sz = 0;
     if (!tt::checked_add<size_t>(bytes.size(), 1u, &alloc_sz)) return dec_fail(dec, ASN1_ERR_LARGE_);
     auto *buf = (ASN1char_t *)dec_alloc_impl(dec, alloc_sz);
     if (!buf) return 0;
-    if (!bytes.empty()) memcpy(buf, bytes.data(), bytes.size());
+    if (bytes.size()) memcpy(buf, bytes.data(), bytes.size());
     buf[bytes.size()] = '\0';
     *val = buf;
     return 1;
@@ -3107,7 +3206,7 @@ static WINAPI int tt_ASN1BERDecZeroChar16String(ASN1decoding_t dec, ASN1uint32_t
     if (!valid_dec(dec) || !val || !tt_mem_writable(val, sizeof *val))
         return dec_fail(dec, ASN1_ERR_BADARGS_);
     *val = nullptr;
-    std::vector<uint8_t> bytes;
+    tt::TryBuf bytes;
     if (!read_string_content(dec, tag, 0x1Eu, bytes, 0)) return 0;
     if (bytes.size() & 1u) return dec_fail(dec, ASN1_ERR_CORRUPT_);
     size_t n = bytes.size() / 2u;
@@ -3115,8 +3214,9 @@ static WINAPI int tt_ASN1BERDecZeroChar16String(ASN1decoding_t dec, ASN1uint32_t
     if (!tt::checked_add<size_t>(bytes.size(), 2u, &alloc_sz)) return dec_fail(dec, ASN1_ERR_LARGE_);
     auto *buf = (ASN1char16_t *)dec_alloc_impl(dec, alloc_sz);
     if (!buf) return 0;
+    const uint8_t *bp = (const uint8_t *)bytes.data();
     for (size_t i = 0; i < n; i++)
-        buf[i] = (ASN1char16_t)(((uint16_t)bytes[2u * i] << 8) | bytes[2u * i + 1u]);
+        buf[i] = (ASN1char16_t)(((uint16_t)bp[2u * i] << 8) | bp[2u * i + 1u]);
     buf[n] = 0;
     *val = buf;
     return 1;
@@ -3127,7 +3227,7 @@ static WINAPI int tt_ASN1BERDecZeroChar32String(ASN1decoding_t dec, ASN1uint32_t
     if (!valid_dec(dec) || !val || !tt_mem_writable(val, sizeof *val))
         return dec_fail(dec, ASN1_ERR_BADARGS_);
     *val = nullptr;
-    std::vector<uint8_t> bytes;
+    tt::TryBuf bytes;
     if (!read_string_content(dec, tag, 0x1Cu, bytes, 0)) return 0;
     if (bytes.size() & 3u) return dec_fail(dec, ASN1_ERR_CORRUPT_);
     size_t n = bytes.size() / 4u;
@@ -3135,9 +3235,10 @@ static WINAPI int tt_ASN1BERDecZeroChar32String(ASN1decoding_t dec, ASN1uint32_t
     if (!tt::checked_add<size_t>(bytes.size(), 4u, &alloc_sz)) return dec_fail(dec, ASN1_ERR_LARGE_);
     auto *buf = (ASN1char32_t *)dec_alloc_impl(dec, alloc_sz);
     if (!buf) return 0;
+    const uint8_t *bp = (const uint8_t *)bytes.data();
     for (size_t i = 0; i < n; i++)
-        buf[i] = ((uint32_t)bytes[4u * i] << 24) | ((uint32_t)bytes[4u * i + 1u] << 16) |
-                 ((uint32_t)bytes[4u * i + 2u] << 8) | (uint32_t)bytes[4u * i + 3u];
+        buf[i] = ((uint32_t)bp[4u * i] << 24) | ((uint32_t)bp[4u * i + 1u] << 16) |
+                 ((uint32_t)bp[4u * i + 2u] << 8) | (uint32_t)bp[4u * i + 3u];
     buf[n] = 0;
     *val = buf;
     return 1;
@@ -3154,10 +3255,10 @@ static WINAPI int tt_ASN1BERDecUTF8String(ASN1decoding_t dec, ASN1uint32_t tag, 
         return dec_fail(dec, ASN1_ERR_BADARGS_);
     val->length = 0;
     val->value = nullptr;
-    std::vector<uint8_t> u8;
+    tt::TryBuf u8;
     if (!read_string_content(dec, tag, 0x0Cu, u8, 0)) return 0;
     std::u16string u16;
-    if (!tt_utf8_to_u16_strict(u8.data(), u8.size(), u16)) return dec_fail(dec, ASN1_ERR_UTF8_);
+    if (!tt_utf8_to_u16_strict((const uint8_t *)u8.data(), u8.size(), u16)) return dec_fail(dec, ASN1_ERR_UTF8_);
     size_t wbytes = 0;
     if (!tt::checked_mul<size_t>(u16.size() + 1u, sizeof(WCHAR), &wbytes))
         return dec_fail(dec, ASN1_ERR_LARGE_);
@@ -3257,29 +3358,31 @@ static WINAPI int tt_ASN1BERDecGeneralizedTime(ASN1decoding_t dec, ASN1uint32_t 
     if (!valid_dec(dec) || !val || !tt_mem_writable(val, sizeof *val))
         return dec_fail(dec, ASN1_ERR_BADARGS_);
     memset(val, 0, sizeof *val);
-    std::vector<uint8_t> s;
-    if (!read_string_content(dec, tag, 0x18u, s, 0)) return 0;
-    if (s.size() < 10 || s.size() > 64) return dec_fail(dec, ASN1_ERR_CORRUPT_);
+    tt::TryBuf sbuf;
+    if (!read_string_content(dec, tag, 0x18u, sbuf, 0)) return 0;
+    if (sbuf.size() < 10 || sbuf.size() > 64) return dec_fail(dec, ASN1_ERR_CORRUPT_);
+    const uint8_t *s = (const uint8_t *)sbuf.data();
+    size_t slen = sbuf.size();
 
     uint32_t yr = 0, mo = 0, dy = 0, hr = 0, mn = 0, sc = 0;
-    if (!parse_digits(s.data(), 4, &yr) || !parse_digits(s.data() + 4, 2, &mo) ||
-        !parse_digits(s.data() + 6, 2, &dy) || !parse_digits(s.data() + 8, 2, &hr))
+    if (!parse_digits(s, 4, &yr) || !parse_digits(s + 4, 2, &mo) ||
+        !parse_digits(s + 6, 2, &dy) || !parse_digits(s + 8, 2, &hr))
         return dec_fail(dec, ASN1_ERR_CORRUPT_);
     size_t pos = 10;
-    if (pos + 2 <= s.size() && s[pos] >= '0' && s[pos] <= '9') {
-        if (!parse_digits(s.data() + pos, 2, &mn)) return dec_fail(dec, ASN1_ERR_CORRUPT_);
+    if (pos + 2 <= slen && s[pos] >= '0' && s[pos] <= '9') {
+        if (!parse_digits(s + pos, 2, &mn)) return dec_fail(dec, ASN1_ERR_CORRUPT_);
         pos += 2;
-        if (pos + 2 <= s.size() && s[pos] >= '0' && s[pos] <= '9') {
-            if (!parse_digits(s.data() + pos, 2, &sc)) return dec_fail(dec, ASN1_ERR_CORRUPT_);
+        if (pos + 2 <= slen && s[pos] >= '0' && s[pos] <= '9') {
+            if (!parse_digits(s + pos, 2, &sc)) return dec_fail(dec, ASN1_ERR_CORRUPT_);
             pos += 2;
         }
     }
     uint32_t ms = 0;
-    if (pos < s.size() && (s[pos] == '.' || s[pos] == ',')) {
+    if (pos < slen && (s[pos] == '.' || s[pos] == ',')) {
         pos++;
         size_t fstart = pos;
         uint32_t scale = 100;
-        while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9') {
+        while (pos < slen && s[pos] >= '0' && s[pos] <= '9') {
             if (scale > 0) {
                 ms += (uint32_t)(s[pos] - '0') * scale;
                 scale /= 10;
@@ -3290,7 +3393,7 @@ static WINAPI int tt_ASN1BERDecGeneralizedTime(ASN1decoding_t dec, ASN1uint32_t 
     }
     uint8_t univ = 0;
     int16_t diff = 0;
-    if (pos < s.size()) {
+    if (pos < slen) {
         if (s[pos] == 'Z') {
             univ = 1;
             pos++;
@@ -3298,11 +3401,11 @@ static WINAPI int tt_ASN1BERDecGeneralizedTime(ASN1decoding_t dec, ASN1uint32_t 
             bool neg = (s[pos] == '-');
             pos++;
             uint32_t th = 0, tm = 0;
-            if (pos + 2 > s.size() || !parse_digits(s.data() + pos, 2, &th))
+            if (pos + 2 > slen || !parse_digits(s + pos, 2, &th))
                 return dec_fail(dec, ASN1_ERR_CORRUPT_);
             pos += 2;
-            if (pos + 2 <= s.size() && s[pos] >= '0' && s[pos] <= '9') {
-                if (!parse_digits(s.data() + pos, 2, &tm)) return dec_fail(dec, ASN1_ERR_CORRUPT_);
+            if (pos + 2 <= slen && s[pos] >= '0' && s[pos] <= '9') {
+                if (!parse_digits(s + pos, 2, &tm)) return dec_fail(dec, ASN1_ERR_CORRUPT_);
                 pos += 2;
             }
             if (th > 23 || tm > 59) return dec_fail(dec, ASN1_ERR_CORRUPT_);
@@ -3311,7 +3414,7 @@ static WINAPI int tt_ASN1BERDecGeneralizedTime(ASN1decoding_t dec, ASN1uint32_t 
             return dec_fail(dec, ASN1_ERR_CORRUPT_);
         }
     }
-    if (pos != s.size()) return dec_fail(dec, ASN1_ERR_CORRUPT_);
+    if (pos != slen) return dec_fail(dec, ASN1_ERR_CORRUPT_);
     if (mo < 1 || mo > 12 || dy < 1 || dy > 31 || hr > 23 || mn > 59 || sc > 59)
         return dec_fail(dec, ASN1_ERR_CORRUPT_);
 
@@ -3332,21 +3435,23 @@ static WINAPI int tt_ASN1BERDecUTCTime(ASN1decoding_t dec, ASN1uint32_t tag, ASN
     if (!valid_dec(dec) || !val || !tt_mem_writable(val, sizeof *val))
         return dec_fail(dec, ASN1_ERR_BADARGS_);
     memset(val, 0, sizeof *val);
-    std::vector<uint8_t> s;
-    if (!read_string_content(dec, tag, 0x17u, s, 0)) return 0;
-    if (s.size() < 11 || s.size() > 32) return dec_fail(dec, ASN1_ERR_CORRUPT_);
+    tt::TryBuf sbuf;
+    if (!read_string_content(dec, tag, 0x17u, sbuf, 0)) return 0;
+    if (sbuf.size() < 11 || sbuf.size() > 32) return dec_fail(dec, ASN1_ERR_CORRUPT_);
+    const uint8_t *s = (const uint8_t *)sbuf.data();
+    size_t slen = sbuf.size();
 
     uint32_t yr = 0, mo = 0, dy = 0, hr = 0, mn = 0, sc = 0;
-    if (!parse_digits(s.data(), 2, &yr) || !parse_digits(s.data() + 2, 2, &mo) ||
-        !parse_digits(s.data() + 4, 2, &dy) || !parse_digits(s.data() + 6, 2, &hr) ||
-        !parse_digits(s.data() + 8, 2, &mn))
+    if (!parse_digits(s, 2, &yr) || !parse_digits(s + 2, 2, &mo) ||
+        !parse_digits(s + 4, 2, &dy) || !parse_digits(s + 6, 2, &hr) ||
+        !parse_digits(s + 8, 2, &mn))
         return dec_fail(dec, ASN1_ERR_CORRUPT_);
     size_t pos = 10;
-    if (pos + 2 <= s.size() && s[pos] >= '0' && s[pos] <= '9') {
-        if (!parse_digits(s.data() + pos, 2, &sc)) return dec_fail(dec, ASN1_ERR_CORRUPT_);
+    if (pos + 2 <= slen && s[pos] >= '0' && s[pos] <= '9') {
+        if (!parse_digits(s + pos, 2, &sc)) return dec_fail(dec, ASN1_ERR_CORRUPT_);
         pos += 2;
     }
-    if (pos >= s.size()) return dec_fail(dec, ASN1_ERR_CORRUPT_);
+    if (pos >= slen) return dec_fail(dec, ASN1_ERR_CORRUPT_);
     uint8_t univ = 0;
     int16_t diff = 0;
     if (s[pos] == 'Z') {
@@ -3356,7 +3461,7 @@ static WINAPI int tt_ASN1BERDecUTCTime(ASN1decoding_t dec, ASN1uint32_t tag, ASN
         bool neg = (s[pos] == '-');
         pos++;
         uint32_t th = 0, tm = 0;
-        if (pos + 4 != s.size() || !parse_digits(s.data() + pos, 2, &th) || !parse_digits(s.data() + pos + 2, 2, &tm))
+        if (pos + 4 != slen || !parse_digits(s + pos, 2, &th) || !parse_digits(s + pos + 2, 2, &tm))
             return dec_fail(dec, ASN1_ERR_CORRUPT_);
         if (th > 23 || tm > 59) return dec_fail(dec, ASN1_ERR_CORRUPT_);
         diff = (int16_t)((int)(th * 60u + tm) * (neg ? -1 : 1));
@@ -3364,7 +3469,7 @@ static WINAPI int tt_ASN1BERDecUTCTime(ASN1decoding_t dec, ASN1uint32_t tag, ASN
     } else {
         return dec_fail(dec, ASN1_ERR_CORRUPT_);
     }
-    if (pos != s.size()) return dec_fail(dec, ASN1_ERR_CORRUPT_);
+    if (pos != slen) return dec_fail(dec, ASN1_ERR_CORRUPT_);
     if (mo < 1 || mo > 12 || dy < 1 || dy > 31 || hr > 23 || mn > 59 || sc > 59)
         return dec_fail(dec, ASN1_ERR_CORRUPT_);
 
@@ -3421,23 +3526,24 @@ static WINAPI int tt_ASN1BERDecOpenType2(ASN1decoding_t dec, ASN1open_t *val)
 static WINAPI int tt_ASN1bitstring_cmp(ASN1bitstring_t *v1, ASN1bitstring_t *v2, int fIgnoreZeroTrailingBits)
 {
     if (v1 == v2) return 0;
-    if (!v1 || !v2 || !tt_mem_readable(v1, sizeof *v1) || !tt_mem_readable(v2, sizeof *v2))
+    ASN1bitstring_t s1{}, s2{};
+    if (!v1 || !v2 || !tt_peek_copy(&s1, v1, sizeof s1) || !tt_peek_copy(&s2, v2, sizeof s2))
         return v1 ? 1 : -1;
-    uint32_t len1 = v1->length, len2 = v2->length;
+    uint32_t len1 = s1.length, len2 = s2.length;
     uint64_t b1_64 = ((uint64_t)len1 + 7ull) / 8ull, b2_64 = ((uint64_t)len2 + 7ull) / 8ull;
     if (b1_64 > MAX_ASN1_BUF || b2_64 > MAX_ASN1_BUF) return -1;
     size_t b1 = (size_t)b1_64, b2 = (size_t)b2_64;
-    if ((b1 && (!v1->value || !tt_mem_readable(v1->value, b1))) ||
-        (b2 && (!v2->value || !tt_mem_readable(v2->value, b2))))
+    if ((b1 && (!s1.value || !tt_mem_readable(s1.value, b1))) ||
+        (b2 && (!s2.value || !tt_mem_readable(s2.value, b2))))
         return -1;
     if (fIgnoreZeroTrailingBits) {
-        while (len1 > 0 && !(v1->value[(len1 - 1u) >> 3] & (0x80u >> ((len1 - 1u) & 7u)))) len1--;
-        while (len2 > 0 && !(v2->value[(len2 - 1u) >> 3] & (0x80u >> ((len2 - 1u) & 7u)))) len2--;
+        while (len1 > 0 && !(s1.value[(len1 - 1u) >> 3] & (0x80u >> ((len1 - 1u) & 7u)))) len1--;
+        while (len2 > 0 && !(s2.value[(len2 - 1u) >> 3] & (0x80u >> ((len2 - 1u) & 7u)))) len2--;
     }
     uint32_t minlen = len1 < len2 ? len1 : len2;
     for (uint32_t i = 0; i < minlen; i++) {
-        int bit1 = (v1->value[i >> 3] & (0x80u >> (i & 7u))) ? 1 : 0;
-        int bit2 = (v2->value[i >> 3] & (0x80u >> (i & 7u))) ? 1 : 0;
+        int bit1 = (s1.value[i >> 3] & (0x80u >> (i & 7u))) ? 1 : 0;
+        int bit2 = (s2.value[i >> 3] & (0x80u >> (i & 7u))) ? 1 : 0;
         if (bit1 != bit2) return bit1 - bit2;
     }
     return (len1 < len2) ? -1 : (len1 > len2 ? 1 : 0);
@@ -3479,13 +3585,14 @@ static WINAPI int tt_ASN1objectidentifier_cmp(ASN1objectidentifier_t *v1, ASN1ob
 static WINAPI int tt_ASN1objectidentifier2_cmp(ASN1objectidentifier2_t *v1, ASN1objectidentifier2_t *v2)
 {
     if (v1 == v2) return 0;
-    if (!v1 || !v2 || !tt_mem_readable(v1, sizeof *v1) || !tt_mem_readable(v2, sizeof *v2))
+    ASN1objectidentifier2_t s1{}, s2{};
+    if (!v1 || !v2 || !tt_peek_copy(&s1, v1, sizeof s1) || !tt_peek_copy(&s2, v2, sizeof s2))
         return v1 ? 1 : -1;
-    uint16_t c1 = v1->count <= 16 ? v1->count : 16;
-    uint16_t c2 = v2->count <= 16 ? v2->count : 16;
+    uint16_t c1 = s1.count <= 16 ? s1.count : 16;
+    uint16_t c2 = s2.count <= 16 ? s2.count : 16;
     uint16_t m = c1 < c2 ? c1 : c2;
     for (uint16_t i = 0; i < m; i++) {
-        if (v1->value[i] != v2->value[i]) return (v1->value[i] < v2->value[i]) ? -1 : 1;
+        if (s1.value[i] != s2.value[i]) return (s1.value[i] < s2.value[i]) ? -1 : 1;
     }
     return (c1 < c2) ? -1 : (c1 > c2 ? 1 : 0);
 }
@@ -3498,37 +3605,39 @@ static WINAPI int tt_ASN1charstring_cmp(ASN1charstring_t *v1, ASN1charstring_t *
 static WINAPI int tt_ASN1char16string_cmp(ASN1char16string_t *v1, ASN1char16string_t *v2)
 {
     if (v1 == v2) return 0;
-    if (!v1 || !v2 || !tt_mem_readable(v1, sizeof *v1) || !tt_mem_readable(v2, sizeof *v2))
+    ASN1char16string_t s1{}, s2{};
+    if (!v1 || !v2 || !tt_peek_copy(&s1, v1, sizeof s1) || !tt_peek_copy(&s2, v2, sizeof s2))
         return v1 ? 1 : -1;
     size_t b1 = 0, b2 = 0;
-    if (!tt::checked_mul<size_t>(v1->length, 2u, &b1) || !tt::checked_mul<size_t>(v2->length, 2u, &b2))
+    if (!tt::checked_mul<size_t>(s1.length, 2u, &b1) || !tt::checked_mul<size_t>(s2.length, 2u, &b2))
         return -1;
-    if ((b1 && (!v1->value || !tt_mem_readable(v1->value, b1))) ||
-        (b2 && (!v2->value || !tt_mem_readable(v2->value, b2))))
+    if ((b1 && (!s1.value || !tt_mem_readable(s1.value, b1))) ||
+        (b2 && (!s2.value || !tt_mem_readable(s2.value, b2))))
         return -1;
-    uint32_t m = v1->length < v2->length ? v1->length : v2->length;
+    uint32_t m = s1.length < s2.length ? s1.length : s2.length;
     for (uint32_t i = 0; i < m; i++) {
-        if (v1->value[i] != v2->value[i]) return (v1->value[i] < v2->value[i]) ? -1 : 1;
+        if (s1.value[i] != s2.value[i]) return (s1.value[i] < s2.value[i]) ? -1 : 1;
     }
-    return (v1->length < v2->length) ? -1 : (v1->length > v2->length ? 1 : 0);
+    return (s1.length < s2.length) ? -1 : (s1.length > s2.length ? 1 : 0);
 }
 
 static WINAPI int tt_ASN1char32string_cmp(ASN1char32string_t *v1, ASN1char32string_t *v2)
 {
     if (v1 == v2) return 0;
-    if (!v1 || !v2 || !tt_mem_readable(v1, sizeof *v1) || !tt_mem_readable(v2, sizeof *v2))
+    ASN1char32string_t s1{}, s2{};
+    if (!v1 || !v2 || !tt_peek_copy(&s1, v1, sizeof s1) || !tt_peek_copy(&s2, v2, sizeof s2))
         return v1 ? 1 : -1;
     size_t b1 = 0, b2 = 0;
-    if (!tt::checked_mul<size_t>(v1->length, 4u, &b1) || !tt::checked_mul<size_t>(v2->length, 4u, &b2))
+    if (!tt::checked_mul<size_t>(s1.length, 4u, &b1) || !tt::checked_mul<size_t>(s2.length, 4u, &b2))
         return -1;
-    if ((b1 && (!v1->value || !tt_mem_readable(v1->value, b1))) ||
-        (b2 && (!v2->value || !tt_mem_readable(v2->value, b2))))
+    if ((b1 && (!s1.value || !tt_mem_readable(s1.value, b1))) ||
+        (b2 && (!s2.value || !tt_mem_readable(s2.value, b2))))
         return -1;
-    uint32_t m = v1->length < v2->length ? v1->length : v2->length;
+    uint32_t m = s1.length < s2.length ? s1.length : s2.length;
     for (uint32_t i = 0; i < m; i++) {
-        if (v1->value[i] != v2->value[i]) return (v1->value[i] < v2->value[i]) ? -1 : 1;
+        if (s1.value[i] != s2.value[i]) return (s1.value[i] < s2.value[i]) ? -1 : 1;
     }
-    return (v1->length < v2->length) ? -1 : (v1->length > v2->length ? 1 : 0);
+    return (s1.length < s2.length) ? -1 : (s1.length > s2.length ? 1 : 0);
 }
 
 static WINAPI int tt_ASN1ztcharstring_cmp(ASN1ztcharstring_t v1, ASN1ztcharstring_t v2)
@@ -3639,7 +3748,7 @@ static WINAPI int tt_ASN1utctime_cmp(ASN1utctime_t *v1, ASN1utctime_t *v2)
 static WINAPI int tt_ASN1intx_cmp(ASN1intx_t *v1, ASN1intx_t *v2)
 {
     if (v1 == v2) return 0;
-    std::vector<uint8_t> a, b;
+    tt::TryBuf a, b;
     if (!intx_read(v1, a) || !intx_read(v2, b)) return v1 ? 1 : -1;
     return intx_cmp_vec(a, b);
 }
@@ -3656,16 +3765,16 @@ static WINAPI void tt_ASN1intx_setuint32(ASN1intx_t *dst, ASN1uint32_t val)
     };
     size_t i = 0;
     while (i < 4 && bytes[i] == 0x00u && !(bytes[i + 1] & 0x80u)) i++;
-    std::vector<uint8_t> v(bytes + i, bytes + 5);
-    intx_store(dst, v);
+    intx_store_bytes(dst, bytes + i, 5u - i);
 }
 
 static WINAPI ASN1uint32_t tt_ASN1intx_uoctets(ASN1intx_t *val)
 {
-    std::vector<uint8_t> v;
+    tt::TryBuf v;
     if (!intx_read(val, v)) return 0;
+    const uint8_t *p = (const uint8_t *)v.data();
     size_t i = 0;
-    while (i + 1 < v.size() && v[i] == 0x00u) i++;
+    while (i + 1 < v.size() && p[i] == 0x00u) i++;
     return (ASN1uint32_t)(v.size() - i);
 }
 
@@ -3679,58 +3788,58 @@ static WINAPI void tt_ASN1intx_free(ASN1intx_t *val)
 
 static WINAPI void tt_ASN1intx_add(ASN1intx_t *dst, ASN1intx_t *v1, ASN1intx_t *v2)
 {
-    std::vector<uint8_t> a, b;
+    tt::TryBuf a, b, res;
     if (!dst || !intx_read(v1, a) || !intx_read(v2, b)) return;
-    intx_store(dst, intx_add_vec(a, b, false));
+    if (intx_add_vec(a, b, false, res)) intx_store(dst, res);
 }
 
 static WINAPI void tt_ASN1intx_sub(ASN1intx_t *dst, ASN1intx_t *v1, ASN1intx_t *v2)
 {
-    std::vector<uint8_t> a, b;
+    tt::TryBuf a, b, res;
     if (!dst || !intx_read(v1, a) || !intx_read(v2, b)) return;
-    intx_store(dst, intx_add_vec(a, b, true));
+    if (intx_add_vec(a, b, true, res)) intx_store(dst, res);
 }
 
 static WINAPI int tt_ASN1intx_dup(ASN1intx_t *dst, ASN1intx_t *src)
 {
-    std::vector<uint8_t> v;
+    tt::TryBuf v;
     if (!dst || !intx_read(src, v)) return 0;
     return intx_store(dst, v) ? 1 : 0;
 }
 
 static WINAPI uint64_t tt_ASN1intx2uint64(ASN1intx_t *val)
 {
-    std::vector<uint8_t> v;
+    tt::TryBuf v;
     if (!intx_read(val, v)) return 0;
     uint64_t out = 0;
-    if (!decode_unsigned_range(v.data(), (ASN1uint32_t)v.size(), UINT64_MAX, &out)) return 0;
+    if (!decode_unsigned_range((const ASN1octet_t *)v.data(), (ASN1uint32_t)v.size(), UINT64_MAX, &out)) return 0;
     return out;
 }
 
 static WINAPI ASN1int32_t tt_ASN1intx2int32(ASN1intx_t *val)
 {
-    std::vector<uint8_t> v;
+    tt::TryBuf v;
     if (!intx_read(val, v)) return 0;
     int64_t out = 0;
-    if (!decode_signed_range(v.data(), (ASN1uint32_t)v.size(), INT32_MIN, INT32_MAX, &out)) return 0;
+    if (!decode_signed_range((const ASN1octet_t *)v.data(), (ASN1uint32_t)v.size(), INT32_MIN, INT32_MAX, &out)) return 0;
     return (ASN1int32_t)out;
 }
 
 static WINAPI ASN1uint32_t tt_ASN1intx2uint32(ASN1intx_t *val)
 {
-    std::vector<uint8_t> v;
+    tt::TryBuf v;
     if (!intx_read(val, v)) return 0;
     uint64_t out = 0;
-    if (!decode_unsigned_range(v.data(), (ASN1uint32_t)v.size(), UINT32_MAX, &out)) return 0;
+    if (!decode_unsigned_range((const ASN1octet_t *)v.data(), (ASN1uint32_t)v.size(), UINT32_MAX, &out)) return 0;
     return (ASN1uint32_t)out;
 }
 
 static WINAPI int tt_ASN1intxisuint32(ASN1intx_t *val)
 {
-    std::vector<uint8_t> v;
+    tt::TryBuf v;
     if (!intx_read(val, v)) return 0;
     uint64_t out = 0;
-    return decode_unsigned_range(v.data(), (ASN1uint32_t)v.size(), UINT32_MAX, &out) ? 1 : 0;
+    return decode_unsigned_range((const ASN1octet_t *)v.data(), (ASN1uint32_t)v.size(), UINT32_MAX, &out) ? 1 : 0;
 }
 
 static WINAPI ASN1uint32_t tt_ASN1uint32_uoctets(ASN1uint32_t val)
@@ -4249,9 +4358,10 @@ static WINAPI int tt_ASN1PEREncFragmented(ASN1encoding_t enc, ASN1uint32_t nbits
 }
 static WINAPI int tt_ASN1PEREncFragmentedIntx(ASN1encoding_t enc, const ASN1intx_t *val)
 {
-    if (!valid_enc(enc) || !val || !tt_mem_readable(val, sizeof(ASN1intx_t))) return 0;
-    if (!per_enc_length(enc, val->length)) return 0;
-    return per_enc_put_octets(enc, val->value, val->length) ? 1 : 0;
+    ASN1intx_t s{};
+    if (!valid_enc(enc) || !val || !tt_peek_copy(&s, val, sizeof s)) return 0;
+    if (!per_enc_length(enc, s.length)) return 0;
+    return per_enc_put_octets(enc, s.value, s.length) ? 1 : 0;
 }
 static WINAPI int tt_ASN1PEREncFragmentedUIntx(ASN1encoding_t enc, const ASN1intx_t *val)
 {
@@ -4337,8 +4447,9 @@ static WINAPI int tt_ASN1PEREncFragmentedTableChar32String(ASN1encoding_t enc, A
 }
 static WINAPI int tt_ASN1PEREncMultibyteString(ASN1encoding_t enc, const ASN1charstring_t *val)
 {
-    if (!valid_enc(enc) || !val || !tt_mem_readable(val, sizeof(ASN1charstring_t))) return 0;
-    return tt_ASN1PEREncCharString(enc, val->length, val->value, 8u);
+    ASN1charstring_t s{};
+    if (!valid_enc(enc) || !val || !tt_peek_copy(&s, val, sizeof s)) return 0;
+    return tt_ASN1PEREncCharString(enc, s.length, s.value, 8u);
 }
 static WINAPI int tt_ASN1PEREncObjectIdentifier(ASN1encoding_t enc, const ASN1objectidentifier_t *val)
 {
@@ -4358,10 +4469,11 @@ static WINAPI int tt_ASN1PEREncObjectIdentifier(ASN1encoding_t enc, const ASN1ob
 }
 static WINAPI int tt_ASN1PEREncObjectIdentifier2(ASN1encoding_t enc, const ASN1objectidentifier2_t *val)
 {
-    if (!valid_enc(enc) || !val || !tt_mem_readable(val, sizeof(ASN1objectidentifier2_t))) return 0;
-    ASN1uint32_t n = val->count <= 16u ? val->count : 16u;
+    ASN1objectidentifier2_t s{};
+    if (!valid_enc(enc) || !val || !tt_peek_copy(&s, val, sizeof s)) return 0;
+    ASN1uint32_t n = s.count <= 16u ? s.count : 16u;
     if (!per_enc_length(enc, n)) return 0;
-    for (ASN1uint32_t i = 0; i < n; i++) if (!per_enc_put_bits(enc, 32u, val->value[i])) return 0;
+    for (ASN1uint32_t i = 0; i < n; i++) if (!per_enc_put_bits(enc, 32u, s.value[i])) return 0;
     return 1;
 }
 static WINAPI int tt_ASN1PEREncGeneralizedTime(ASN1encoding_t enc, const ASN1generalizedtime_t *val, ASN1uint32_t nbits)
@@ -4389,9 +4501,10 @@ static WINAPI int tt_ASN1PEREncOctetString_FixedSizeEx(ASN1encoding_t enc, const
 }
 static WINAPI int tt_ASN1PEREncOctetString_NoSize(ASN1encoding_t enc, const ASN1octetstring_t *val)
 {
-    if (!valid_enc(enc) || !val || !tt_mem_readable(val, sizeof(ASN1octetstring_t))) return 0;
-    if (!per_enc_length(enc, val->length)) return 0;
-    return per_enc_put_octets(enc, val->value, val->length) ? 1 : 0;
+    ASN1octetstring_t s{};
+    if (!valid_enc(enc) || !val || !tt_peek_copy(&s, val, sizeof s)) return 0;
+    if (!per_enc_length(enc, s.length)) return 0;
+    return per_enc_put_octets(enc, s.value, s.length) ? 1 : 0;
 }
 static WINAPI int tt_ASN1PEREncOctetString_VarSize(ASN1encoding_t enc, const ASN1octetstring_t *val, ASN1uint32_t lb, ASN1uint32_t ub)
 {

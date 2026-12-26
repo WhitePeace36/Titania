@@ -25,6 +25,7 @@
 #include "util/close_error.h"
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/reg_list.h"
 #include "util/rwlock.h"
 #include "util/try_alloc.h"
@@ -1670,8 +1671,10 @@ static store *open_store(const char *provider, DWORD enc, ULONG_PTR prov, DWORD 
         static const struct { const char *n; uintptr_t id; } names[] = {
             { "Msg", 1 }, { "Memory", 2 }, { "File", 8 }, { "Reg", 4 }, { "PKCS7", 5 }, { "Serialized", 6 }, { "Collection", 11 },
             { "System", 10 }, { "SystemRegistry", 13 }, { "Physical", 14 }, { "SmartCard", 15 }, { "Ldap", 16 }, { "PKCS12", 17 } };
+        std::string pstr;
+        if (!tt_read_guest_astr(provider, pstr, 64)) { *err = E_INVALIDARG_; return nullptr; }
         uintptr_t m = 0;
-        for (auto &n : names) if (!tt_ascii_strcasecmp(n.n, provider)) m = n.id;
+        for (auto &n : names) if (!tt_ascii_strcasecmp(n.n, pstr.c_str())) m = n.id;
         if (!m) { *err = ERROR_FILE_NOT_FOUND; return nullptr; }
         id = m;
     }
@@ -1696,7 +1699,16 @@ static store *open_store(const char *provider, DWORD enc, ULONG_PTR prov, DWORD 
         if (!para) { *err = is_sys_reg || (flags & OPEN_DELETE) ? E_INVALIDARG_ : (DWORD)ERROR_FILE_NOT_FOUND; return nullptr; }
         /* CERT_SYSTEM_STORE_RELOCATE_FLAG: para is a CERT_SYSTEM_STORE_RELOCATE_PARA, not a name (unsupported) */
         if (flags & 0x80000000u) { *err = is_sys_reg ? E_INVALIDARG_ : (DWORD)ERROR_FILE_NOT_FOUND; return nullptr; }
-        std::string name = id == 9 || id == 12 ? std::string(tt::AU((const char *)para).c_str()) : w2u((const WCHAR *)para);   /* A: the ANSI code page */
+        std::string name;
+        if (id == 9 || id == 12) {
+            std::string ap;
+            if (!tt_read_guest_astr((const char *)para, ap, 4096)) { *err = E_INVALIDARG_; return nullptr; }
+            name = tt::AU(ap.c_str()).c_str();   /* A: the ANSI code page */
+        } else {
+            std::u16string wp;
+            if (!tt_read_guest_wstr((const WCHAR *)para, wp, 4096)) { *err = E_INVALIDARG_; return nullptr; }
+            name = w2u((const WCHAR *)wp.c_str());
+        }
         if (!loc || loc > LOC_LM_ENT || loc == 3) { *err = is_sys_reg ? E_INVALIDARG_ : (DWORD)ERROR_FILE_NOT_FOUND; return nullptr; }
         if (flags & OPEN_CREATE_NEW) {
             HANDLE k = nullptr;
@@ -1715,7 +1727,9 @@ static store *open_store(const char *provider, DWORD enc, ULONG_PTR prov, DWORD 
     }
     case 14: {   /* CERT_STORE_PROV_PHYSICAL_W: "Name\\Physical" */
         if (!para || (flags & 0x80000000u /* RELOCATE */)) { *err = E_INVALIDARG_; return nullptr; }
-        std::string full = w2u((const WCHAR *)para);
+        std::u16string wp;
+        if (!tt_read_guest_wstr((const WCHAR *)para, wp, 4096)) { *err = E_INVALIDARG_; return nullptr; }
+        std::string full = w2u((const WCHAR *)wp.c_str());
         if (flags & OPEN_DELETE) {   /* that one key (Win11 26100) */
             size_t at = full.rfind('\\');
             if (!loc || loc > LOC_LM_ENT || loc == 3 || at == full.npos || at + 1 == full.size()) *err = E_INVALIDARG_;
@@ -1789,7 +1803,16 @@ static store *open_store(const char *provider, DWORD enc, ULONG_PTR prov, DWORD 
             s->hfile = dup;
             if (DWORD e = read_handle(dup, f)) { store_release(s); *err = e; return nullptr; }   /* (bug: opened empty, a save then lost the content) */
         } else {
-            std::string win = id == 7 ? std::string(tt::AU((const char *)para, tt_file_cp()).c_str()) : w2u((const WCHAR *)para);
+            std::string win;
+            if (id == 7) {
+                std::string ap;
+                if (!tt_read_guest_astr((const char *)para, ap, 32768)) { store_release(s); *err = ERROR_INVALID_PARAMETER; return nullptr; }
+                win = tt::AU(ap.c_str(), tt_file_cp()).c_str();
+            } else {
+                std::u16string wp;
+                if (!tt_read_guest_wstr((const WCHAR *)para, wp, 32768)) { store_release(s); *err = ERROR_INVALID_PARAMETER; return nullptr; }
+                win = w2u((const WCHAR *)wp.c_str());
+            }
             s->path = unix_of(win);
             if (flags & OPEN_DELETE) {
                 extern DWORD tt_path_error(const char *unix_path, int e);
@@ -2269,7 +2292,7 @@ bool kpi_flatten(const KEY_PROV_INFO *k, std::vector<BYTE> &o)
 {
     if (!k || !tt_mem_readable(k, sizeof(*k))) return false;
     KEY_PROV_INFO kv{}; memcpy(&kv, k, sizeof kv);
-    if (kv.cProvParam && !kv.rgProvParam) return false;
+    if (kv.cProvParam > 1024u || (kv.cProvParam && !kv.rgProvParam)) return false;
     auto wl = [](const WCHAR *w, size_t *out) -> bool {
         if (!w) { *out = 0; return true; }
         size_t n = 0;
@@ -2277,24 +2300,29 @@ bool kpi_flatten(const KEY_PROV_INFO *k, std::vector<BYTE> &o)
         *out = (n + 1) * 2;
         return true;
     };
+    constexpr size_t kMaxKpiBytes = 4u * 1024u * 1024u;
     size_t cn_len = 0, pn_len = 0, pp_bytes = 0, rpp_bytes = 0, size = sizeof(store_kpi);
     if (!wl(kv.pwszContainerName, &cn_len) || !wl(kv.pwszProvName, &pn_len) ||
         !tt::checked_mul((size_t)kv.cProvParam, sizeof(store_kpp), &pp_bytes) ||
         !tt::checked_mul((size_t)kv.cProvParam, sizeof(KEY_PROV_PARAM), &rpp_bytes) ||
         !tt::checked_add(size, cn_len, &size) || !tt::checked_add(size, pn_len, &size) ||
-        !tt::checked_add(size, pp_bytes, &size))
+        !tt::checked_add(size, pp_bytes, &size) || size > kMaxKpiBytes)
         return false;
     if (kv.cProvParam && !tt_mem_readable(kv.rgProvParam, rpp_bytes)) return false;
-    std::vector<KEY_PROV_PARAM> params;
+    KEY_PROV_PARAM *params = nullptr;
     if (kv.cProvParam) {
-        params.resize(kv.cProvParam);
-        memcpy(params.data(), kv.rgProvParam, rpp_bytes);
+        params = (KEY_PROV_PARAM *)malloc(rpp_bytes);
+        if (!params) return false;
+        memcpy(params, kv.rgProvParam, rpp_bytes);
     }
     for (DWORD i = 0; i < kv.cProvParam; i++) {
-        if (params[i].cbData && (!params[i].pbData || !tt_mem_readable(params[i].pbData, params[i].cbData))) return false;
-        if (!tt::checked_add(size, (size_t)params[i].cbData, &size)) return false;
+        if (params[i].cbData > kMaxKpiBytes ||
+            (params[i].cbData && (!params[i].pbData || !tt_mem_readable(params[i].pbData, params[i].cbData))) ||
+            !tt::checked_add(size, (size_t)params[i].cbData, &size) || size > kMaxKpiBytes) {
+            free(params);
+            return false;
+        }
     }
-    if (size > UINT32_MAX) return false;
     o.assign(size, 0);
     store_kpi *h = (store_kpi *)o.data();
     store_kpp *pp = (store_kpp *)(h + 1);
@@ -2307,6 +2335,7 @@ bool kpi_flatten(const KEY_PROV_INFO *k, std::vector<BYTE> &o)
         if (params[i].cbData) memcpy(o.data() + at, params[i].pbData, params[i].cbData);
         at += params[i].cbData;
     }
+    free(params);
     return true;
 }
 /* the stored (offset) form -> a CRYPT_KEY_PROV_INFO with pointers, in the caller's buffer */
@@ -2701,9 +2730,12 @@ static WINAPI BOOL tt_CertSerializeCTLStoreElement(const CTL_CONTEXT *c, DWORD f
 static WINAPI BOOL tt_CertAddSerializedElementToStore(void *h, const BYTE *d, DWORD n, DWORD disp, DWORD flags, DWORD types, DWORD *type_out, const void **out)
 {
     (void)flags;
+    if (out && !tt_mem_writable(out, sizeof(*out))) return fail(E_INVALIDARG_);
+    if (type_out && !tt_mem_writable(type_out, sizeof(*type_out))) return fail(E_INVALIDARG_);
     if (out) *out = nullptr;
     if (type_out) *type_out = 0;
     if (!d || !n) return fail(1100 /* ERROR_END_OF_MEDIA */);
+    if (!tt_mem_readable(d, n)) return fail(E_ACCESS_VIOLATION);
     store_ref s = h ? as_store(h) : store_ref{};
     if (h && !s) return fail(E_INVALIDARG_);
     ctype t; cdata *cd; std::vector<prop> props; DWORD err = 0;
