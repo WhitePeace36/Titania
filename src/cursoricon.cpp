@@ -1357,12 +1357,20 @@ HBITMAP make_dib(int w, int h, const uint32_t *px, void **bits_out)
 /* a monochrome bitmap from 0/1 rows (1 = white) */
 HBITMAP make_mono(int w, int h, const uint8_t *a, const uint8_t *b /* second half or null */, const uint8_t *extra = nullptr)
 {
-    int rows = (b ? 2 * h : h) + (extra ? 1 : 0);
-    size_t stride = (((size_t)w + 15) / 16) * 2;
-    std::vector<BYTE> bits(stride * rows, 0);
+    if (w <= 0 || h <= 0) return nullptr;
+    if (b && h > INT_MAX / 2) return nullptr;
+    int rows = b ? 2 * h : h;
+    if (extra) {
+        if (rows > INT_MAX - 1) return nullptr;
+        rows += 1;
+    }
+    size_t stride = (((size_t)w + 15) / 16) * 2, nbytes = 0;
+    if (!tt::checked_mul(stride, (size_t)rows, &nbytes)) return nullptr;
+    px_buf<BYTE> bits;
+    if (!bits.assign_zero(nbytes)) return nullptr;
     for (int y = 0; y < rows; y++) {
-        const uint8_t *src = y < h ? a + (size_t)y * w : (b && y < 2 * h) ? b + (size_t)(y - h) * w : extra;
-        for (int x = 0; x < w; x++) if (src[x]) bits[stride * y + x / 8] |= (BYTE)(0x80 >> (x % 8));
+        const uint8_t *src = y < h ? a + (size_t)y * (size_t)w : (b && y < 2 * h) ? b + (size_t)(y - h) * (size_t)w : extra;
+        for (int x = 0; x < w; x++) if (src[x]) bits[stride * (size_t)y + (size_t)x / 8] |= (BYTE)(0x80 >> (x % 8));
     }
     return api<HBITMAP (WINAPI *)(int, int, UINT, UINT, const void *)>("gdi32", "CreateBitmap")(w, rows, 1, 1, bits.data());
 }
@@ -1383,15 +1391,29 @@ static WINAPI BOOL tt_GetIconInfo(HICON h, ICONINFO_ *ii)
                 if (!snap->has_color) {
                     ii->hbmMask = make_mono(snap->w, snap->h, snap->and_mask, snap->xor_mono);
                     ii->hbmColor = nullptr;
+                    free(snap);
+                    if (!ii->hbmMask) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+                    return TRUE;
                 } else {
-                    ii->hbmMask = make_mono(snap->w, snap->h, snap->and_mask, nullptr);
-                    size_t px = (size_t)snap->w * (size_t)snap->h;
-                    std::vector<uint32_t> c(snap->argb, snap->argb + px);
+                    size_t px = 0;
+                    px_buf<uint32_t> c;
+                    if (!tt::checked_mul((size_t)snap->w, (size_t)snap->h, &px) || !c.assign_zero(px)) {
+                        free(snap); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE;
+                    }
+                    memcpy(c.data(), snap->argb, px * sizeof(uint32_t));
                     if (!snap->alpha) for (uint32_t &p : c) p &= 0xFFFFFF;
+                    ii->hbmMask = make_mono(snap->w, snap->h, snap->and_mask, nullptr);
+                    if (!ii->hbmMask) { free(snap); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
                     ii->hbmColor = api<HBITMAP (WINAPI *)(int, int, UINT, UINT, const void *)>("gdi32", "CreateBitmap")(snap->w, snap->h, 1, 32, c.data());
+                    free(snap);
+                    if (!ii->hbmColor) {
+                        api<BOOL (WINAPI *)(HGDIOBJ)>("gdi32", "DeleteObject")(ii->hbmMask);
+                        ii->hbmMask = nullptr;
+                        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                        return FALSE;
+                    }
+                    return TRUE;
                 }
-                free(snap);
-                return TRUE;
             }
             free(snap);
             tt_set_last_error(ERROR_INVALID_CURSOR_HANDLE_);
@@ -1399,12 +1421,18 @@ static WINAPI BOOL tt_GetIconInfo(HICON h, ICONINFO_ *ii)
         }
         /* system cursors and icons are drawn by the compositor/theme: an empty 32x32 image. IDI_APPLICATION
          * and IDC_ARROW share their value, so a system handle reports a cursor. */
-        std::vector<uint8_t> ones(32 * 32, 1), zero(32 * 32, 0);
+        static const uint8_t stock_zero[32 * 32] = {};
+        static const auto stock_ones = [] {
+            struct { uint8_t d[32 * 32]; } a{};
+            for (uint8_t &v : a.d) v = 1;
+            return a;
+        }();
         uintptr_t id = (uintptr_t)h;
         ii->fIcon = FALSE;
         ii->xHotspot = ii->yHotspot = (id == 32513 /* IBEAM */ || id == 32515 /* CROSS */ || (id >= 32640 && id <= 32646) /* sizes */) ? 16 : 0;
-        ii->hbmMask = make_mono(32, 32, ones.data(), zero.data());
+        ii->hbmMask = make_mono(32, 32, stock_ones.d, stock_zero);
         ii->hbmColor = nullptr;
+        if (!ii->hbmMask) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         return TRUE;
     }
     ii->fIcon = o->is_icon; ii->xHotspot = (DWORD)o->hx; ii->yHotspot = (DWORD)o->hy;
@@ -1414,18 +1442,27 @@ static WINAPI BOOL tt_GetIconInfo(HICON h, ICONINFO_ *ii)
         if (!z.assign_zero((size_t)mw)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         ii->hbmMask = make_mono(mw, 1, z.data(), nullptr);
         ii->hbmColor = nullptr;
+        if (!ii->hbmMask) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     } else if (!o->xor_mono.empty()) {
         const uint8_t *extra = (o->mask_h > 2 * o->h && (int)o->extra_mask.size() == o->w) ? o->extra_mask.data() : nullptr;
         ii->hbmMask = make_mono(o->w, o->h, o->and_mask.data(), o->xor_mono.data(), extra);
         ii->hbmColor = nullptr;
+        if (!ii->hbmMask) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     }
     else {
         px_buf<uint32_t> c;
         if (!c.copy_from(o->argb)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         ii->hbmMask = make_mono(o->w, o->h, o->and_mask.data(), nullptr);
+        if (!ii->hbmMask) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         if (!o->alpha) for (uint32_t &p : c) p &= 0xFFFFFF;
         /* Windows GetIconInfo always returns a 32-bpp DDB for hbmColor, never a DIB section. */
         ii->hbmColor = api<HBITMAP (WINAPI *)(int, int, UINT, UINT, const void *)>("gdi32", "CreateBitmap")(o->w, o->h, 1, 32, c.data());
+        if (!ii->hbmColor) {
+            api<BOOL (WINAPI *)(HGDIOBJ)>("gdi32", "DeleteObject")(ii->hbmMask);
+            ii->hbmMask = nullptr;
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
     }
     return TRUE;
 }

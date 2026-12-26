@@ -566,7 +566,8 @@ struct Device {
     DWORD data_size = 0;
     std::unique_ptr<BYTE[]> state;
     size_t state_size = 0;
-    std::vector<DWORD> unmatched_povs;        /* optional DIDFT_POV offsets not backed by a device POV */
+    std::unique_ptr<DWORD[]> unmatched_povs;  /* optional DIDFT_POV offsets not backed by a device POV */
+    size_t unmatched_pov_count = 0;
     bool relative = false;                    /* DIPROP_AXISMODE */
     bool raw_cal = false;                     /* DIPROP_CALIBRATIONMODE */
     DWORD buffer_size = 0;
@@ -767,8 +768,10 @@ void Device::publish_snap_locked()
     __atomic_store_n(&snap_size, ok ? data_size : 0u, __ATOMIC_RELAXED);
     if (ok) {
         memcpy(snap_data, state.get(), data_size);
-        for (DWORD ofs : unmatched_povs)
+        for (size_t i = 0; i < unmatched_pov_count; i++) {
+            DWORD ofs = unmatched_povs[i];
             if ((size_t)ofs + 4 <= data_size) { uint32_t c = 0xFFFFFFFFu; memcpy(snap_data + ofs, &c, 4); }
+        }
     }
     __atomic_store_n(&snap_seq, q + 2, __ATOMIC_RELEASE);
 }
@@ -843,8 +846,10 @@ void Device::fill_neutral_state(void *data, DWORD size) const
             }
         }
     }
-    for (DWORD ofs : unmatched_povs)
+    for (size_t i = 0; i < unmatched_pov_count; i++) {
+        DWORD ofs = unmatched_povs[i];
         if ((size_t)ofs + 4 <= size) { uint32_t c = 0xFFFFFFFFu; memcpy(b + ofs, &c, 4); }
+    }
 }
 /* state when acquiring: neutral POVs, currently held mouse buttons, and keys held at wl_keyboard.enter
  * (di_lock and lock held; normal key events reset on Unacquire/Acquire to match Windows 11, while
@@ -1832,8 +1837,10 @@ public:
                 dv->fill_neutral_state(tmp, size);
             } else {
                 memcpy(tmp, dv->state.get(), size);
-                for (DWORD ofs : dv->unmatched_povs)
+                for (size_t i = 0; i < dv->unmatched_pov_count; i++) {
+                    DWORD ofs = dv->unmatched_povs[i];
                     if ((size_t)ofs + 4 <= size) { uint32_t c = 0xFFFFFFFFu; memcpy(tmp + ofs, &c, 4); }
+                }
                 if (dv->relative)                                 /* relative axes report the motion since the last call */
                     for (dobj &o : dv->objs) if ((o.type & DIDFT_AXIS) && o.ofs >= 0) *(LONG *)&dv->state[(size_t)o.ofs] = 0;
             }
@@ -1997,10 +2004,21 @@ public:
                 odfs[k].dwFlags = src.dwFlags;
             }
         }
+        size_t max_povs = 0;
+        for (DWORD k = 0; k < df.dwNumObjs; k++)
+            if ((odfs[k].dwType & (DIDFT_POV | DIDFT_OPTIONAL)) == (DIDFT_POV | DIDFT_OPTIONAL))
+                max_povs++;
+        std::unique_ptr<DWORD[]> new_unmatched_povs;
+        if (max_povs) {
+            size_t pov_bytes = 0;
+            if (!tt::checked_mul(max_povs, sizeof(DWORD), &pov_bytes)) return DIERR_OUTOFMEMORY;
+            new_unmatched_povs.reset(new (std::nothrow) DWORD[max_povs]);
+            if (!new_unmatched_povs) return DIERR_OUTOFMEMORY;
+        }
         pthread_mutex_lock(&dv->lock);
         if (dv->is_acquired) { pthread_mutex_unlock(&dv->lock); return DIERR_ACQUIRED; }
         std::vector<int> map(dv->objs.size(), -1);
-        std::vector<DWORD> new_unmatched_povs;
+        size_t new_pov_count = 0;
         int new_kbd0_ofs = -1;
         HRESULT hr = DI_OK;
         for (DWORD k = 0; k < df.dwNumObjs && !hr; k++) {
@@ -2026,7 +2044,7 @@ public:
                 if ((uint64_t)e.dwOfs + oneed > df.dwDataSize || (oneed == 4 && (e.dwOfs & 3))) { hr = DIERR_INVALIDPARAM; break; }
                 map[(size_t)found] = (int)e.dwOfs;
             } else if (!(e.dwType & DIDFT_OPTIONAL)) hr = DIERR_INVALIDPARAM;
-            else if (e.dwType & DIDFT_POV) new_unmatched_povs.push_back(e.dwOfs);
+            else if (e.dwType & DIDFT_POV) new_unmatched_povs[new_pov_count++] = e.dwOfs;
             else if (dv->d.kind == KBD && new_kbd0_ofs < 0 && (!e.has_guid || e.guid == GUID_Key) &&
                      (!(e.dwType & 0x1F) || (e.dwType & DIDFT_BUTTON)) && instance_of(e.dwType) == 0)
                 new_kbd0_ofs = (int)e.dwOfs;
@@ -2048,6 +2066,7 @@ public:
                     memcpy(&dv->state[(size_t)o.ofs], &c, 4);
                 }
             dv->unmatched_povs = std::move(new_unmatched_povs);
+            dv->unmatched_pov_count = new_pov_count;
             dv->have_format = true;
             if (df.dwFlags & DIDF_RELAXIS) dv->relative = true;
             else if (df.dwFlags & DIDF_ABSAXIS) dv->relative = false;

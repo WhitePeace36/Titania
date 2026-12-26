@@ -1171,17 +1171,21 @@ static void reg_global(void *d, struct wl_registry *r, uint32_t name, const char
     else if (!strcmp(iface, zwp_idle_inhibit_manager_v1_interface.name)) { wl.idle_mgr = BIND(zwp_idle_inhibit_manager_v1_interface, 1); sync_idle_inhibit_locked(); }
     else if (!strcmp(iface, zxdg_output_manager_v1_interface.name)) {
         wl.xdg_output_mgr = BIND(zxdg_output_manager_v1_interface, 3);
-        for (int i = 0; i < wl.nmonitors; i++) if (!wl.xdg_outputs[i] && wl.monitors[i] && wl.monitors[i]->output) {
-            wl.xdg_outputs[i] = zxdg_output_manager_v1_get_xdg_output(wl.xdg_output_mgr, (struct wl_output *)wl.monitors[i]->output);
-            if (wl.xdg_outputs[i]) zxdg_output_v1_add_listener(wl.xdg_outputs[i], &xdg_output_listener, wl.monitors[i]);
+        if (wl.xdg_output_mgr) {
+            for (int i = 0; i < wl.nmonitors; i++) if (!wl.xdg_outputs[i] && wl.monitors[i] && wl.monitors[i]->output) {
+                wl.xdg_outputs[i] = zxdg_output_manager_v1_get_xdg_output(wl.xdg_output_mgr, (struct wl_output *)wl.monitors[i]->output);
+                if (wl.xdg_outputs[i]) zxdg_output_v1_add_listener(wl.xdg_outputs[i], &xdg_output_listener, wl.monitors[i]);
+            }
         }
     }
     else if (!strcmp(iface, wp_tearing_control_manager_v1_interface.name)) wl.tearing_mgr = BIND(wp_tearing_control_manager_v1_interface, 1);
     else if (!strcmp(iface, wp_color_manager_v1_interface.name)) {
         wl.color_mgr = BIND(wp_color_manager_v1_interface, 2);
-        for (int i = 0; i < wl.nmonitors; i++)
-            if (!wl.cm_outputs[i] && wl.monitors[i] && wl.monitors[i]->output)
-                wl.cm_outputs[i] = cm_output_attach_locked(wl.monitors[i], (struct wl_output *)wl.monitors[i]->output);
+        if (wl.color_mgr) {
+            for (int i = 0; i < wl.nmonitors; i++)
+                if (!wl.cm_outputs[i] && wl.monitors[i] && wl.monitors[i]->output)
+                    wl.cm_outputs[i] = cm_output_attach_locked(wl.monitors[i], (struct wl_output *)wl.monitors[i]->output);
+        }
     }
     else if (!strcmp(iface, wp_alpha_modifier_v1_interface.name)) {
         const char *h = getenv("TITANIA_TEST_HOOKS"), *n = getenv("TITANIA_TEST_NO_ALPHA_MODIFIER");   /* tests: a compositor without it */

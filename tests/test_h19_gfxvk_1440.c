@@ -133,6 +133,11 @@ static void test_cursoricon_h19b4(void)
     HICON ok_ico = CreateIcon(NULL, 16, 16, 1, 32, and16, xor32);
     CHECK(ok_ico != NULL, "valid 16x16 32bpp CreateIcon failed");
     if (ok_ico) {
+        ICONINFO ii;
+        memset(&ii, 0, sizeof ii);
+        CHECK(GetIconInfo(ok_ico, &ii) && ii.fIcon && ii.hbmMask && ii.hbmColor, "GetIconInfo(color) failed");
+        if (ii.hbmMask) DeleteObject(ii.hbmMask);
+        if (ii.hbmColor) DeleteObject(ii.hbmColor);
         HICON cp = CopyIcon(ok_ico);
         CHECK(cp != NULL, "CopyIcon failed");
         if (cp) DestroyIcon(cp);
@@ -140,7 +145,14 @@ static void test_cursoricon_h19b4(void)
     }
     HCURSOR ok_cur = CreateCursor(NULL, 2, 3, 16, 16, and16, and16);
     CHECK(ok_cur != NULL, "valid 16x16 CreateCursor failed");
-    if (ok_cur) DestroyCursor(ok_cur);
+    if (ok_cur) {
+        ICONINFO ii;
+        memset(&ii, 0, sizeof ii);
+        CHECK(GetIconInfo(ok_cur, &ii) && !ii.fIcon && ii.hbmMask && !ii.hbmColor && ii.xHotspot == 2 && ii.yHotspot == 3,
+              "GetIconInfo(mono) failed");
+        if (ii.hbmMask) DeleteObject(ii.hbmMask);
+        DestroyCursor(ok_cur);
+    }
 
     VirtualFree(and_big, 0, MEM_RELEASE);
     VirtualFree(mem, 0, MEM_RELEASE);
@@ -352,22 +364,32 @@ static void test_dinput_h19b12(void)
     }
     IDirectInputDevice8_Unacquire(dev);
 
-    /* 3b. dwNumObjs = 65537 (> old 65536 artificial cap) must succeed */
+    /* 3b. dwNumObjs = 65537 (> old 65536 artificial cap) with optional DIDFT_POV entries:
+     * exercises fallible unmatched_povs allocation AND verifies GetDeviceState fills 0xFFFFFFFF at POV offsets */
     const DWORD many = 65537u;
     DIOBJECTDATAFORMAT *odfs = (DIOBJECTDATAFORMAT *)calloc(many, sizeof(DIOBJECTDATAFORMAT));
     CHECK(odfs != NULL, "calloc 65537 odfs failed");
     if (odfs) {
         for (DWORD i = 0; i < many; i++) {
             odfs[i].pguid = NULL;
-            odfs[i].dwOfs = i & 255u;
-            odfs[i].dwType = DIDFT_BUTTON | DIDFT_ANYINSTANCE | DIDFT_OPTIONAL;
+            odfs[i].dwOfs = (i & 63u) * 4u;
+            odfs[i].dwType = DIDFT_POV | DIDFT_ANYINSTANCE | DIDFT_OPTIONAL;
             odfs[i].dwFlags = 0;
         }
         df.dwDataSize = 256u;
         df.dwNumObjs = many;
         df.rgodf = odfs;
         hr = IDirectInputDevice8_SetDataFormat(dev, &df);
-        CHECK(hr == DI_OK, "H19B-12 SetDataFormat(dwNumObjs=65537) failed hr=%#lx", (unsigned long)hr);
+        CHECK(hr == DI_OK, "H19B-12 SetDataFormat(dwNumObjs=65537 optional POVs) failed hr=%#lx", (unsigned long)hr);
+        if (hr == DI_OK && IDirectInputDevice8_Acquire(dev) == DI_OK) {
+            DWORD pstate[64];
+            memset(pstate, 0, sizeof pstate);
+            hr = IDirectInputDevice8_GetDeviceState(dev, sizeof pstate, pstate);
+            CHECK(hr == DI_OK && pstate[0] == 0xFFFFFFFFu && pstate[63] == 0xFFFFFFFFu,
+                  "H19B-12 GetDeviceState unmatched POVs failed hr=%#lx p[0]=%#lx p[63]=%#lx",
+                  (unsigned long)hr, (unsigned long)pstate[0], (unsigned long)pstate[63]);
+            IDirectInputDevice8_Unacquire(dev);
+        }
         free(odfs);
     }
 
@@ -673,10 +695,13 @@ static void test_vulkan32_h19b7_vk32out(void)
                 chain[i].sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES;
                 chain[i].pNext = (i + 1 < NCHAIN) ? &chain[i + 1] : NULL;
             }
-            /* Sanity non-raced call first */
+            /* Sanity non-raced call first (both arches) */
             vkGetPhysicalDeviceProperties2(pd, p2);
             CHECK(p2->properties.apiVersion != 0, "vkGetPhysicalDeviceProperties2 apiVersion==0");
 
+#if !defined(_WIN64)
+            /* On i386, vulkan32.h converts into vk32_arena before calling host ICD, so RO/NOACCESS flips
+             * on the guest pages only hit vk32_in_out / vk32_conv_out (SIB-H16A-VK32OUT), never host ICD. */
             struct prot_racer_arg arg = { pg, 8192, PAGE_READONLY, 0 };
             HANDLE th = CreateThread(NULL, 0, prot_racer_thread, &arg, 0, NULL);
             CHECK(th != NULL, "CreateThread vk32out racer failed");
@@ -694,6 +719,36 @@ static void test_vulkan32_h19b7_vk32out(void)
             InterlockedExchange(&arg.stop, 1);
             if (th) { WaitForSingleObject(th, 5000); CloseHandle(th); }
             CHECK(avs == 0, "SIB-H16A-VK32OUT vkGetPhysicalDeviceProperties2 RO-flip racer hit %d AVs", avs);
+
+            /* Also race PAGE_NOACCESS on the pNext chain page (R1 #2: vk32_conv_out VK32_PNEXT walk) */
+            struct prot_racer_arg arg_na = { pg + 4096, 4096, PAGE_NOACCESS, 0 };
+            VkPhysicalDeviceMaintenance3Properties *chain2 =
+                (VkPhysicalDeviceMaintenance3Properties *)(pg + 4096);
+            p2->pNext = &chain[0];
+            for (int i = 0; i < 16; i++) {
+                chain[i].sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES;
+                chain[i].pNext = (i + 1 < 16) ? &chain[i + 1] : &chain2[0];
+            }
+            for (int i = 0; i < 16; i++) {
+                chain2[i].sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES;
+                chain2[i].pNext = (i + 1 < 16) ? &chain2[i + 1] : NULL;
+            }
+            th = CreateThread(NULL, 0, prot_racer_thread, &arg_na, 0, NULL);
+            CHECK(th != NULL, "CreateThread vk32out NOACCESS racer failed");
+            avs = 0;
+            for (int i = 0; i < 600; i++) {
+                if (!setjmp(g_jb)) {
+                    g_veh_armed = 1;
+                    vkGetPhysicalDeviceProperties2(pd, p2);
+                    g_veh_armed = 0;
+                } else {
+                    avs++;
+                }
+            }
+            InterlockedExchange(&arg_na.stop, 1);
+            if (th) { WaitForSingleObject(th, 5000); CloseHandle(th); }
+            CHECK(avs == 0, "SIB-H16A-VK32OUT vkGetPhysicalDeviceProperties2 pNext NOACCESS racer hit %d AVs", avs);
+#endif
             VirtualFree(pg, 0, MEM_RELEASE);
         }
     }
