@@ -2749,8 +2749,12 @@ void *io_thread_main(void *)
         int poll_ms = has_more_refills ? 0 : -1;
         if (g_accept_resume_ms) {
             int64_t left = g_accept_resume_ms - mono_ms();
-            if (left > 0) poll_ms = left > INT_MAX ? INT_MAX : (int)left;
-            else g_accept_resume_ms = 0;
+            if (left > 0) {
+                int lim = left > INT_MAX ? INT_MAX : (int)left;
+                if (poll_ms < 0 || lim < poll_ms) poll_ms = lim;
+            } else {
+                g_accept_resume_ms = 0;
+            }
         }
         if (!g_draining_fds.empty()) {
             int64_t now = mono_ms();
@@ -3148,12 +3152,13 @@ ULONG prepare_tx_chunks(USHORT count, const void *chunks_raw, std::deque<TxSegme
                 return ERR_NOT_ENOUGH_MEMORY;
             if (len) {
                 size_t first = (size_t)std::min<uint64_t>(len, FILE_STREAM_CHUNK);
-                char chunk[FILE_STREAM_CHUNK];
-                ssize_t got = tt_pread_some(fd, chunk, first, off);
+                std::unique_ptr<char[]> chunk(new (std::nothrow) char[first]);
+                if (!chunk) return ERR_NOT_ENOUGH_MEMORY;
+                ssize_t got = tt_pread_some(fd, chunk.get(), first, off);
                 if (got < 0) return tt_errno_to_win(errno);
                 if ((size_t)got < first) return ERR_HANDLE_EOF;
                 TxSegment seg;
-                if (!seg.mem.append(chunk, (size_t)got))
+                if (!seg.mem.append(chunk.get(), (size_t)got))
                     return ERR_NOT_ENOUGH_MEMORY;
                 if (len > (uint64_t)got) {
                     int dfd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
@@ -3208,16 +3213,20 @@ ULONG gather_data_chunks(USHORT count, const void *chunks_raw, tt::TryBuf &out_b
             } else if (len > fsize - off) {
                 return ERR_INVALID_PARAMETER;
             }
-            char chunk[FILE_STREAM_CHUNK];
-            uint64_t rem = len, cur = off;
-            while (rem > 0) {
-                size_t want = (size_t)std::min<uint64_t>(rem, sizeof chunk);
-                ssize_t got = tt_pread_some(fd, chunk, want, cur);
-                if (got < 0) return tt_errno_to_win(errno);
-                if (got == 0) return ERR_HANDLE_EOF;
-                if (!out_body.append(chunk, (size_t)got)) return ERR_NOT_ENOUGH_MEMORY;
-                cur += (uint64_t)got;
-                rem -= (uint64_t)got;
+            if (len) {
+                size_t buf_sz = (size_t)std::min<uint64_t>(len, FILE_STREAM_CHUNK);
+                std::unique_ptr<char[]> chunk(new (std::nothrow) char[buf_sz]);
+                if (!chunk) return ERR_NOT_ENOUGH_MEMORY;
+                uint64_t rem = len, cur = off;
+                while (rem > 0) {
+                    size_t want = (size_t)std::min<uint64_t>(rem, buf_sz);
+                    ssize_t got = tt_pread_some(fd, chunk.get(), want, cur);
+                    if (got < 0) return tt_errno_to_win(errno);
+                    if (got == 0) return ERR_HANDLE_EOF;
+                    if (!out_body.append(chunk.get(), (size_t)got)) return ERR_NOT_ENOUGH_MEMORY;
+                    cur += (uint64_t)got;
+                    rem -= (uint64_t)got;
+                }
             }
         } else {
             return ERR_NOT_SUPPORTED;

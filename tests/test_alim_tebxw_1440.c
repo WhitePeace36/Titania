@@ -111,13 +111,14 @@ static void test_alim3_hwnd_cap(void)
     free(ws);
 }
 
-#define MSG_CHILD_READY (WM_APP + 1)
-#define MSG_DDE_EXEC_OK (WM_APP + 2)
-#define MSG_DDE_DATA_OK (WM_APP + 3)
-#define MSG_CHILD_QUIT  (WM_APP + 99)
+#define MSG_CHILD_READY  (WM_APP + 1)
+#define MSG_DDE_EXEC_OK  (WM_APP + 2)
+#define MSG_DDE_DATA_OK  (WM_APP + 3)
+#define MSG_CHILD_EXTRA  (WM_APP + 4)
+#define MSG_CHILD_QUIT   (WM_APP + 99)
 
 static HWND g_parent_hwnd;
-static HWND g_child_msg_hwnd, g_child_5k_hwnd;
+static HWND g_child_msg_hwnd, g_child_5k_hwnd, g_child_lb_hwnd, g_child_nolen_hwnd;
 static int g_dde_exec_ok, g_dde_data_ok;
 
 static LRESULT CALLBACK xproc_child_msg_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
@@ -169,6 +170,15 @@ static LRESULT CALLBACK xproc_child_msg_proc(HWND h, UINT m, WPARAM wp, LPARAM l
         PostMessageW((HWND)wp, MSG_DDE_DATA_OK, (WPARAM)ok, (LPARAM)sz);
         return 0;
     }
+    if (m == WM_GETTEXTLENGTH) return 70000;
+    if (m == WM_GETTEXT && wp > 0 && lp) {
+        size_t n = 70000;
+        if (n >= (size_t)wp) n = (size_t)wp - 1;
+        WCHAR *out = (WCHAR *)lp;
+        for (size_t i = 0; i < n; i++) out[i] = L'Z';
+        out[n] = 0;
+        return (LRESULT)n;
+    }
     if (m == MSG_CHILD_QUIT) {
         PostQuitMessage(0);
         return 0;
@@ -189,6 +199,33 @@ static LRESULT CALLBACK xproc_child_5k_proc(HWND h, UINT m, WPARAM wp, LPARAM lp
     return DefWindowProcW(h, m, wp, lp);
 }
 
+static LRESULT CALLBACK xproc_child_lb_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    if (m == LB_GETSELCOUNT) return 2;
+    if (m == LB_GETSELITEMS && wp > 0 && lp) {
+        int *arr = (int *)lp;
+        int n = wp >= 2 ? 2 : (int)wp;
+        if (n >= 1) arr[0] = 0;
+        if (n >= 2) arr[1] = 2;
+        return n;
+    }
+    return DefWindowProcW(h, m, wp, lp);
+}
+
+static LRESULT CALLBACK xproc_child_nolen_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    if (m == WM_GETTEXT && wp > 0 && lp) {
+        size_t n = 70000;
+        if (n >= (size_t)wp) n = (size_t)wp - 1;
+        WCHAR *out = (WCHAR *)lp;
+        for (size_t i = 0; i < n; i++) out[i] = L'Q';
+        out[n] = 0;
+        return (LRESULT)n;
+    }
+    /* Deliberately do NOT override WM_GETTEXTLENGTH (returns 0 via DefWindowProc) */
+    return DefWindowProcW(h, m, wp, lp);
+}
+
 static int run_xproc_child(HWND parent)
 {
     WNDCLASSW wc = { 0 };
@@ -203,9 +240,25 @@ static int run_xproc_child(HWND parent)
     wc5.lpszClassName = L"Alim14405kCls";
     RegisterClassW(&wc5);
 
+    WNDCLASSW wclb = { 0 };
+    wclb.lpfnWndProc = xproc_child_lb_proc;
+    wclb.hInstance = GetModuleHandleW(NULL);
+    wclb.lpszClassName = L"Alim1440LbCls";
+    RegisterClassW(&wclb);
+
+    WNDCLASSW wcn = { 0 };
+    wcn.lpfnWndProc = xproc_child_nolen_proc;
+    wcn.hInstance = GetModuleHandleW(NULL);
+    wcn.lpszClassName = L"Alim1440NoLenCls";
+    RegisterClassW(&wcn);
+
     HWND hMsg = CreateWindowExW(0, L"Alim1440MsgCls", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, wc.hInstance, NULL);
     HWND h5k = CreateWindowExW(0, L"Alim14405kCls", L"", WS_POPUP | WS_VISIBLE, 0, 0, 5120, 2880, NULL, NULL, wc5.hInstance, NULL);
-    if (!hMsg || !h5k) return 2;
+    HWND hLb = CreateWindowExW(0, L"Alim1440LbCls", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, wclb.hInstance, NULL);
+    HWND hNoLen = CreateWindowExW(0, L"Alim1440NoLenCls", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, wcn.hInstance, NULL);
+    if (!hMsg || !h5k || !hLb || !hNoLen) return 2;
+
+    PostMessageW(parent, MSG_CHILD_EXTRA, (WPARAM)hLb, (LPARAM)hNoLen);
     PostMessageW(parent, MSG_CHILD_READY, (WPARAM)hMsg, (LPARAM)h5k);
 
     MSG msg;
@@ -213,6 +266,8 @@ static int run_xproc_child(HWND parent)
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+    DestroyWindow(hNoLen);
+    DestroyWindow(hLb);
     DestroyWindow(h5k);
     DestroyWindow(hMsg);
     return 0;
@@ -220,6 +275,11 @@ static int run_xproc_child(HWND parent)
 
 static LRESULT CALLBACK xproc_parent_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
+    if (m == MSG_CHILD_EXTRA) {
+        g_child_lb_hwnd = (HWND)wp;
+        g_child_nolen_hwnd = (HWND)lp;
+        return 0;
+    }
     if (m == MSG_CHILD_READY) {
         g_child_msg_hwnd = (HWND)wp;
         g_child_5k_hwnd = (HWND)lp;
@@ -251,6 +311,32 @@ static int pump_until_flag(const volatile int *flag, DWORD timeout_ms)
         MsgWaitForMultipleObjects(0, NULL, FALSE, timeout_ms - el < 50 ? timeout_ms - el : 50, QS_ALLINPUT);
     }
     return 1;
+}
+
+typedef struct {
+    HWND hMsg, hLb, hNoLen;
+    int ok;
+} small_stack_xproc_arg;
+
+static DWORD WINAPI small_stack_xproc_thread(LPVOID arg)
+{
+    small_stack_xproc_arg *a = (small_stack_xproc_arg *)arg;
+    /* Exercises tt_xm_read memfd reply + LB_GETSELITEMS(0x7FFFFFFF) + WM_GETTEXT > 65536 on a 64 KiB guest stack */
+    WCHAR *tbuf = (WCHAR *)malloc(70006 * sizeof(WCHAR));
+    if (!tbuf) return 1;
+    LRESULT r1 = SendMessageW(a->hMsg, WM_GETTEXT, 0x7FFFFFFFu, (LPARAM)tbuf);
+    int ok1 = (r1 == 70000 && tbuf[0] == L'Z' && tbuf[69999] == L'Z');
+    memset(tbuf, 0, 70006 * sizeof(WCHAR));
+    LRESULT r2 = SendMessageW(a->hNoLen, WM_GETTEXT, 70005u, (LPARAM)tbuf);
+    int ok2 = (r2 == 70000 && tbuf[0] == L'Q' && tbuf[69999] == L'Q');
+    free(tbuf);
+    int sel[8] = { -1, -1, -1 };
+    LRESULT r3 = SendMessageW(a->hLb, LB_GETSELITEMS, 0x7FFFFFFFu, (LPARAM)sel);
+    int ok3 = (r3 == 2 && sel[0] == 0 && sel[1] == 2 && sel[2] == -1);
+    if (ok1 && ok2 && ok3) a->ok = 1;
+    else printf("FAIL small_stack_xproc: ok1=%d(r=%ld) ok2=%d(r=%ld) ok3=%d(r=%ld)\n",
+                ok1, (long)r1, ok2, (long)r2, ok3, (long)r3);
+    return 0;
 }
 
 static void test_alim3_xproc_payloads(void)
@@ -351,6 +437,20 @@ static void test_alim3_xproc_payloads(void)
         }
         if (hbmp) DeleteObject(hbmp);
         if (mdc) DeleteDC(mdc);
+
+        /* 5. Review R1 pins: small 64 KiB stack thread doing memfd-backed WM_GETTEXT > 65536 (both
+         *    normal WM_GETTEXTLENGTH and custom no-WM_GETTEXTLENGTH) + LB_GETSELITEMS(0x7FFFFFFF) */
+        CHECK(g_child_lb_hwnd != NULL && g_child_nolen_hwnd != NULL);
+        if (g_child_lb_hwnd && g_child_nolen_hwnd) {
+            small_stack_xproc_arg ssa = { g_child_msg_hwnd, g_child_lb_hwnd, g_child_nolen_hwnd, 0 };
+            HANDLE sth = CreateThread(NULL, 65536, small_stack_xproc_thread, &ssa, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+            CHECK(sth != NULL);
+            if (sth) {
+                CHECK(WaitForSingleObject(sth, 5000) == WAIT_OBJECT_0);
+                CloseHandle(sth);
+            }
+            CHECK(ssa.ok == 1);
+        }
 
         PostMessageW(g_child_msg_hwnd, MSG_CHILD_QUIT, 0, 0);
     }
@@ -517,6 +617,29 @@ static DWORD WINAPI ping_server_thread(LPVOID arg)
     return 0;
 }
 
+typedef struct {
+    HANDLE queue;
+    HANDLE hfile;
+    unsigned short port;
+    int ok;
+} small_stack_frag_arg;
+
+static DWORD WINAPI small_stack_frag_thread(LPVOID arg)
+{
+    small_stack_frag_arg *a = (small_stack_frag_arg *)arg;
+    WCHAR url[160];
+    swprintf(url, 160, L"http://127.0.0.1:%u/alim6/ssfile", a->port);
+    HTTP_DATA_CHUNK ch;
+    memset(&ch, 0, sizeof ch);
+    ch.DataChunkType = HttpDataChunkFromFileHandle;
+    ch.FromFileHandle.ByteRange.StartingOffset.QuadPart = 0;
+    ch.FromFileHandle.ByteRange.Length.QuadPart = 8192;
+    ch.FromFileHandle.FileHandle = a->hfile;
+    HTTP_CACHE_POLICY cp = { HttpCachePolicyUserInvalidates, 0 };
+    if (HttpAddFragmentToCache(a->queue, url, &ch, &cp, NULL) == NO_ERROR) a->ok = 1;
+    return 0;
+}
+
 static void test_alim6_httpapi(void)
 {
     WSADATA wsa;
@@ -608,6 +731,17 @@ static void test_alim6_httpapi(void)
         CHECK(SetFilePointerEx(hf, pos, NULL, FILE_BEGIN));
         CHECK(WriteFile(hf, &tail_c, 8, &wr, NULL) && wr == 8);
         CHECK(SetEndOfFile(hf));
+
+        /* Review R1 pin: 64 KiB guest stack calling HttpAddFragmentToCache(FromFileHandle) */
+        small_stack_frag_arg ssfa = { q, hf, port, 0 };
+        HANDLE fth = CreateThread(NULL, 65536, small_stack_frag_thread, &ssfa, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+        CHECK(fth != NULL);
+        if (fth) {
+            CHECK(WaitForSingleObject(fth, 5000) == WAIT_OBJECT_0);
+            CloseHandle(fth);
+        }
+        CHECK(ssfa.ok == 1);
+        HttpFlushResponseCache(q, url_base, HTTP_FLUSH_RESPONSE_FLAG_RECURSIVE, NULL);
 
         stream_client_arg sca = { port, fsz, head_c, tail_c, 0 };
         HANDLE cth = CreateThread(NULL, 0, stream_client_thread, &sca, 0, NULL);

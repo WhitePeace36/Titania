@@ -2317,13 +2317,15 @@ static WINAPI NTSTATUS tt_NtFreeUserPhysicalPages(HANDLE process, ULONG_PTR *num
     }
     if (NTSTATUS st = process_status(process)) return st;
     if (count == 0) return ST_SUCCESS;
+    bool too_many = false;
     {
         tt::ScopedLock lk(g_awe_lock);
-        if ((size_t)count > awe_pfn_to_slot().size()) {
-            ULONG_PTR z = 0;
-            if (!tt_poke_copy(num_pages, &z, sizeof z)) return ST_ACCESS_VIOLATION;
-            return ST_INVALID_PARAMETER;
-        }
+        too_many = (size_t)count > awe_pfn_to_slot().size();
+    }
+    if (too_many) {
+        ULONG_PTR z = 0;
+        if (!tt_poke_copy(num_pages, &z, sizeof z)) return ST_ACCESS_VIOLATION;
+        return ST_INVALID_PARAMETER;
     }
 
     awe_buf<ULONG_PTR> pfns;

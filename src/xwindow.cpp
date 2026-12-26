@@ -633,16 +633,17 @@ bool tt_xm_read(int fd, tt_xm_hdr *h, tt::TryBuf *out)
              * read in chunks via fallible TryBuf so OOM fails cleanly instead of aborting or SIGBUSing on shrink. */
             struct stat st;
             bool hdr_ok = !(h->op == XM_SEND && h->msg == 0x004Au /* WM_COPYDATA */ && h->arg[1] != ((1ull << 32) | (uint64_t)h->len));
+            uint64_t min_blocks = ((uint64_t)h->len + 511ull) / 512ull;
             if (hdr_ok && mfd >= 0 && (size_t)r == sizeof *h && h->len > TT_XM_INLINE &&
-                !fstat(mfd, &st) && S_ISREG(st.st_mode) && (uint64_t)st.st_size == h->len && st.st_blocks > 0) {
-                uint8_t chunk[65536];
+                !fstat(mfd, &st) && S_ISREG(st.st_mode) && (uint64_t)st.st_size == h->len &&
+                st.st_blocks > 0 && (uint64_t)st.st_blocks >= min_blocks) {
                 size_t done = 0;
                 ok = true;
                 while (done < h->len) {
-                    size_t want = h->len - done < sizeof chunk ? h->len - done : sizeof chunk;
-                    ssize_t k = pread(mfd, chunk, want, (off_t)done);
+                    size_t want = h->len - done < cap ? h->len - done : cap;
+                    ssize_t k = pread(mfd, buf, want, (off_t)done);
                     if (k < 0 && errno == EINTR) continue;
-                    if (k <= 0 || !out->append(chunk, (size_t)k)) { ok = false; break; }
+                    if (k <= 0 || !out->append(buf, (size_t)k)) { ok = false; break; }
                     done += (size_t)k;
                 }
                 if (ok) h->flags &= ~XMF_MEMFD;
