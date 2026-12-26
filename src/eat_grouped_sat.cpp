@@ -4313,7 +4313,7 @@ static CDECL ULONG tt_MergeFontPackage(const unsigned char *merge_buf, const ULO
                                        const unsigned short mode, void *alloc_fn, void *realloc_fn,
                                        void *free_fn, void *reserved)
 {
-    (void)mode; (void)realloc_fn; (void)free_fn; (void)reserved;
+    (void)mode; (void)realloc_fn; (void)reserved;
     constexpr ULONG FS_ERR_GENERIC_ = 1000;
     constexpr ULONG FS_ERR_MEM_     = 1005;
     if (!dest_buf || !dest_sz || !written || !alloc_fn || !realloc_fn || !free_fn ||
@@ -4335,10 +4335,18 @@ static CDECL ULONG tt_MergeFontPackage(const unsigned char *merge_buf, const ULO
         out = (unsigned char *)((cfp_alloc_t)alloc_fn)(src_len);
     }
     if (!out || !tt_mem_writable(out, src_len)) return FS_ERR_MEM_;
-    memcpy(out, src, src_len);
-    *dest_buf = out;
-    *dest_sz = src_len;
-    *written = src_len;
+    if (!tt_mem_readable(src, src_len) ||
+        !tt_poke_copy(out, src, src_len) ||
+        !tt_poke(dest_sz, src_len) ||
+        !tt_poke(written, src_len) ||
+        !tt_poke(dest_buf, out)) {
+        if (free_fn && tt_code_callable(free_fn)) {
+            typedef void (CDECL *cfp_free_t)(void *);
+            tt::AppCall ac;
+            ((cfp_free_t)free_fn)(out);
+        }
+        return FS_ERR_GENERIC_;
+    }
     return 0;
 }
 

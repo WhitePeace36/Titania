@@ -14,6 +14,7 @@
 #include "nt_internal.h"
 #include "com.h"
 #include "util/code_ptr.h"
+#include "util/guest_copy.h"
 #include "util/unwind_undo.h"
 #include <pthread.h>
 #include <stdint.h>
@@ -523,6 +524,10 @@ static WINAPI HRESULT tt_RtlCopyMemoryStreamTo(RtlIStream_ *This, RtlIStream_ *T
         total_read += chunk;
         total_written += got_written;
         remaining -= chunk;
+        if (!tt_probe_write_range(This, sizeof(RTL_MEMORY_STREAM_), &pst)) {
+            if (hr >= 0) hr = hresult_from_nt(pst);
+            break;
+        }
         if (!stream_bounds_ok(s)) {
             if (hr >= 0) hr = HR_INVALIDARG;
             break;
@@ -538,8 +543,8 @@ static WINAPI HRESULT tt_RtlCopyMemoryStreamTo(RtlIStream_ *This, RtlIStream_ *T
         if (hr < 0) break;
     }
 
-    if (BytesRead) memcpy(BytesRead, &total_read, sizeof(total_read));
-    if (BytesWritten) memcpy(BytesWritten, &total_written, sizeof(total_written));
+    if (BytesRead && !tt_poke_copy(BytesRead, &total_read, sizeof(total_read))) return HR_POINTER;
+    if (BytesWritten && !tt_poke_copy(BytesWritten, &total_written, sizeof(total_written))) return HR_POINTER;
     return hr;
 }
 
@@ -609,8 +614,8 @@ static WINAPI HRESULT tt_RtlCopyOutOfProcessMemoryStreamTo(RtlIStream_ *This, Rt
     free_sc.end();
     tt_heap_free(sc);
 
-    if (BytesRead) memcpy(BytesRead, &total_read, sizeof(total_read));
-    if (BytesWritten) memcpy(BytesWritten, &total_written, sizeof(total_written));
+    if (BytesRead && !tt_poke_copy(BytesRead, &total_read, sizeof(total_read))) return HR_POINTER;
+    if (BytesWritten && !tt_poke_copy(BytesWritten, &total_written, sizeof(total_written))) return HR_POINTER;
     return hr;
 }
 

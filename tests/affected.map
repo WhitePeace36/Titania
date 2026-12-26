@@ -15608,3 +15608,13 @@ src/ieframe_webbrowser.cpp           ^test_h16_rodata_1440\b
 src/shell32_folder.cpp               ^test_h16_rodata_1440\b
 src/shlwapi_ext.cpp                  ^test_h16_rodata_1440\b
 tests/test_h16_rodata_1440.c         ^test_h16_rodata_1440\b
+# test_h16_hdlcb_1440: Hunt-16 Handle-CB UAF (SIB-H16HC-1/4/6) & P6A Satellites (H16N-11/12/13/14, SIB-H16IO-18/22)
+src/ndr_ext.cpp                      ^test_h16_hdlcb_1440\b
+src/ntdll_rtl_range.cpp              ^test_h16_hdlcb_1440\b
+src/dpa.cpp                          ^test_h16_hdlcb_1440\b
+src/ntdll_memstream.cpp              ^test_h16_hdlcb_1440\b
+src/eat_grouped_sat.cpp              ^test_h16_hdlcb_1440\b
+src/msdmo.cpp                        ^test_h16_hdlcb_1440\b
+src/ordinals_win26100.cpp            ^test_h16_hdlcb_1440\b
+src/avicap32.cpp                     ^test_h16_hdlcb_1440\b
+tests/test_h16_hdlcb_1440.c          ^test_h16_hdlcb_1440\b

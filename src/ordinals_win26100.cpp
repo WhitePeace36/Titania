@@ -23,6 +23,7 @@
 #include "util/stdcall_takes.h"
 #include "util/k32_alloc.h"
 #include "util/code_ptr.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/unwind_undo.h"
 #include <limits.h>
@@ -708,11 +709,15 @@ static WINAPI BOOL printer_add_page_cb(HANDLE hpage, LPARAM lp)
     if ((ctx->hdr.dwFlags & 0x00000008u /* PSH_PROPSHEETPAGE */) || !ctx->hdr.phpage) return FALSE;
     if (ctx->hdr.nPages >= 100u /* MAXPROPPAGES */) return FALSE;
     void **slot = ctx->hdr.phpage + ctx->hdr.nPages;
-    if (!tt_mem_writable(slot, sizeof *slot)) return FALSE;
-    memcpy(slot, &hpage, sizeof hpage);
-    ctx->hdr.nPages++;
+    UINT next_pages = ctx->hdr.nPages + 1;
+    if (!tt_mem_writable(slot, sizeof *slot) || !tt_poke(slot, (void *)hpage)) return FALSE;
+    if (!tt_poke_copy((BYTE *)ctx->lpsh + offsetof(psh_hdr_w, nPages), &next_pages, sizeof(UINT))) {
+        void *nul = nullptr;
+        tt_poke(slot, nul);
+        return FALSE;
+    }
+    ctx->hdr.nPages = next_pages;
     ctx->added++;
-    memcpy((BYTE *)ctx->lpsh + offsetof(psh_hdr_w, nPages), &ctx->hdr.nPages, sizeof(UINT));
     return TRUE;
 }
 
@@ -722,6 +727,8 @@ static WINAPI LONG ord_s32_Printers_AddPrinterPropPages(const void *pPrinter, vo
     DWORD dwSize = 0;
     memcpy(&dwSize, lpsh, sizeof dwSize);
     if (dwSize < sizeof(psh_hdr_w) || dwSize > 1024u || !tt_mem_writable(lpsh, dwSize)) return 0;
+    psh_hdr_w hdr_snap = {};
+    memcpy(&hdr_snap, lpsh, sizeof hdr_snap);
     if (pPrinter && !tt_safe_cwcsnlen((const WCHAR *)pPrinter, 4096, nullptr)) return 0;
     auto create_psxa = TT_BUILTIN_FN("shell32", SHCreatePropSheetExtArray, HANDLE, HANDLE, const WCHAR *, UINT);
     auto add_psxa = TT_BUILTIN_FN("shell32", SHAddFromPropSheetExtArray, UINT, HANDLE, void *, LPARAM);
@@ -744,8 +751,7 @@ static WINAPI LONG ord_s32_Printers_AddPrinterPropPages(const void *pPrinter, vo
         fn(hh);
     };
     tt::UnwindUndo undo(pg, cleanup_psxa);
-    printer_psh_ctx ctx = { lpsh, {}, 0 };
-    memcpy(&ctx.hdr, lpsh, sizeof ctx.hdr);
+    printer_psh_ctx ctx = { lpsh, hdr_snap, 0 };
     add_psxa(h, (void *)printer_add_page_cb, (LPARAM)&ctx);
     undo.end();
     cleanup_psxa(pg);

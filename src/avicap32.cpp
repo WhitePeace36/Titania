@@ -13,6 +13,7 @@
 #include "util/code_ptr.h"
 #include "util/str_conv.h"
 #include "util/unwind_lock.h"
+#include "util/unwind_undo.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -753,19 +754,22 @@ static LRESULT WINAPI avicap_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (frame_cb) {
             if (!tt_code_callable((const void *)frame_cb)) return FALSE;
             DWORD buf_sz = std::min(img_size ? img_size : 320u * 240u * 3u, 16u * 1024u * 1024u);
-            BYTE *frame = (BYTE *)calloc(1, buf_sz);
+            BYTE *frame = (BYTE *)tt_heap_alloc(buf_sz, true);
             if (!frame) return FALSE;
-            VIDEOHDR_ hdr {};
-            hdr.lpData = frame;
-            hdr.dwBufferLength = buf_sz;
-            hdr.dwBytesUsed = buf_sz;
-            hdr.dwFlags = 1; /* VHDR_DONE */
+            tt::GuestScratch<VIDEOHDR_> hdr;
+            if (!hdr) { tt_heap_free(frame); return FALSE; }
+            hdr->lpData = frame;
+            hdr->dwBufferLength = buf_sz;
+            hdr->dwBytesUsed = buf_sz;
+            hdr->dwFlags = 1; /* VHDR_DONE */
             {
-                tt_unwind_entry u(frame, free);
+                tt::UnwindUndo u_frame(frame, [](void *p) { if (p && !tt_unwind_ending) tt_heap_free(p); });
+                tt::UnwindUndo u_hdr(hdr.heap ? (void *)hdr.get() : nullptr,
+                                     [](void *p) { if (p && !tt_unwind_ending) tt_heap_free(p); });
                 tt::AppCall app;
-                frame_cb(hwnd, &hdr);
+                frame_cb(hwnd, hdr.get());
             }
-            free(frame);
+            tt_heap_free(frame);
         }
         return TRUE;
     }

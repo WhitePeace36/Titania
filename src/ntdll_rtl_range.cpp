@@ -8,8 +8,11 @@
 #include "titania.h"
 #include "util/code_ptr.h"
 #include "util/crc32.h"
+#include "util/guest_copy.h"
 #include "util/guid.h"
 #include "util/base64.h"
+#include "util/unwind_lock.h"
+#include "util/unwind_undo.h"
 #include <algorithm>
 #include <atomic>
 #include <memory>
@@ -166,24 +169,49 @@ static void free_all_entries(RTL_RANGE_LIST_ *list)
     list->Count = 0;
 }
 
-static bool entry_conflicts(RTL_RANGE_ENTRY_ *e, ULONG flags, UCHAR attr_mask,
-    void *ctx, conflict_cb_t cb, NTSTATUS *cb_status)
+static bool entry_exempt(const RTL_RANGE_ &r, ULONG flags, UCHAR attr_mask)
 {
-    if ((flags & RTL_RANGE_LIST_SHARED_OK_) && (e->Range.Flags & RTL_RANGE_SHARED_))
-        return false;
-    if ((flags & RTL_RANGE_LIST_NULL_CONFLICT_OK_) && e->Range.Owner == nullptr)
-        return false;
-    if ((e->Range.Attributes & attr_mask) != 0)
-        return false;
-    if (cb) {
-        if (!tt_code_callable((const void *)cb)) {
-            *cb_status = (NTSTATUS)0xC0000005u /* STATUS_ACCESS_VIOLATION */;
-            return false;
-        }
-        BOOLEAN ok;
-        { tt::AppCall app; ok = cb(ctx, &e->Range); }
-        if (ok != FALSE) return false;
+    if ((flags & RTL_RANGE_LIST_SHARED_OK_) && (r.Flags & RTL_RANGE_SHARED_))
+        return true;
+    if ((flags & RTL_RANGE_LIST_NULL_CONFLICT_OK_) && r.Owner == nullptr)
+        return true;
+    if ((r.Attributes & attr_mask) != 0)
+        return true;
+    return false;
+}
+
+static bool collect_overlapping_ranges(RTL_RANGE_LIST_ *list, ULONGLONG start, ULONGLONG end,
+    ULONG flags, UCHAR attr_mask, RTL_RANGE_ *local, size_t local_cap,
+    RTL_RANGE_ **heap_out, size_t *count_out)
+{
+    *heap_out = nullptr;
+    size_t count = 0;
+    for (LIST_ENTRY_ *cur = list->ListHead.Flink; cur && cur != &list->ListHead; cur = cur->Flink) {
+        RTL_RANGE_ENTRY_ *ce = entry_from_link(cur);
+        if (ce->Range.Start > end) break;
+        if (ranges_overlap(start, end, ce->Range.Start, ce->Range.End) &&
+            !entry_exempt(ce->Range, flags, attr_mask))
+            count++;
     }
+    *count_out = count;
+    if (count == 0) return true;
+    RTL_RANGE_ *dst = local;
+    if (count > local_cap) {
+        size_t bytes = 0;
+        if (!tt::checked_mul(count, sizeof(RTL_RANGE_), &bytes)) return false;
+        dst = (RTL_RANGE_ *)malloc(bytes);
+        if (!dst) return false;
+        *heap_out = dst;
+    }
+    size_t idx = 0;
+    for (LIST_ENTRY_ *cur = list->ListHead.Flink; cur && cur != &list->ListHead && idx < count; cur = cur->Flink) {
+        RTL_RANGE_ENTRY_ *ce = entry_from_link(cur);
+        if (ce->Range.Start > end) break;
+        if (ranges_overlap(start, end, ce->Range.Start, ce->Range.End) &&
+            !entry_exempt(ce->Range, flags, attr_mask))
+            dst[idx++] = ce->Range;
+    }
+    *count_out = idx;
     return true;
 }
 
@@ -419,21 +447,47 @@ static WINAPI NTSTATUS tt_RtlIsRangeAvailable(RTL_RANGE_LIST_ *list, ULONGLONG s
         !tt_probe_write_val(available, (BOOLEAN)FALSE, &st)) return st;
     if (start > end) return ST_INVALID_PARAMETER;
 
-    for (LIST_ENTRY_ *cur = list->ListHead.Flink; cur != &list->ListHead; cur = cur->Flink) {
-        RTL_RANGE_ENTRY_ *ce = entry_from_link(cur);
-        if (ce->Range.Start > end) break;
-        if (ranges_overlap(start, end, ce->Range.Start, ce->Range.End)) {
-            NTSTATUS cb_st = ST_SUCCESS;
-            bool conf = entry_conflicts(ce, flags, attr_mask, ctx, cb, &cb_st);
-            if (cb_st != ST_SUCCESS) return cb_st;
-            if (conf) {
-                if (!tt_probe_write_val(available, (BOOLEAN)FALSE, &st)) return st;
-                return ST_SUCCESS;
+    if (!cb) {
+        for (LIST_ENTRY_ *cur = list->ListHead.Flink; cur && cur != &list->ListHead; cur = cur->Flink) {
+            RTL_RANGE_ENTRY_ *ce = entry_from_link(cur);
+            if (ce->Range.Start > end) break;
+            if (ranges_overlap(start, end, ce->Range.Start, ce->Range.End) &&
+                !entry_exempt(ce->Range, flags, attr_mask)) {
+                BOOLEAN no = FALSE;
+                return tt_poke_copy(available, &no, sizeof(no)) ? ST_SUCCESS : (NTSTATUS)0xC0000005u;
+            }
+        }
+        BOOLEAN yes = TRUE;
+        return tt_poke_copy(available, &yes, sizeof(yes)) ? ST_SUCCESS : (NTSTATUS)0xC0000005u;
+    }
+
+    RTL_RANGE_ local_snap[16];
+    RTL_RANGE_ *heap_snap = nullptr;
+    size_t count = 0;
+    if (!collect_overlapping_ranges(list, start, end, flags, attr_mask, local_snap, 16, &heap_snap, &count))
+        return ST_INSUFFICIENT_RESOURCES;
+    struct FreeGuard { void *p; ~FreeGuard() { free(p); } } snap_guard{ heap_snap };
+    tt::UnwindUndo snap_undo(heap_snap, free, /*at_end=*/true);
+
+    if (count > 0) {
+        if (!tt_code_callable((const void *)cb)) return (NTSTATUS)0xC0000005u;
+        tt::GuestScratch<RTL_RANGE_> range_sc;
+        if (!range_sc) return ST_INSUFFICIENT_RESOURCES;
+        tt::UnwindUndo sc_undo(range_sc.heap ? (void *)range_sc.get() : nullptr,
+                               [](void *p) { if (p && !tt_unwind_ending) tt_heap_free(p); });
+        const RTL_RANGE_ *snap = heap_snap ? heap_snap : local_snap;
+        for (size_t i = 0; i < count; i++) {
+            *range_sc.get() = snap[i];
+            BOOLEAN ok;
+            { tt::AppCall app; ok = cb(ctx, range_sc.get()); }
+            if (ok == FALSE) {
+                BOOLEAN no = FALSE;
+                return tt_poke_copy(available, &no, sizeof(no)) ? ST_SUCCESS : (NTSTATUS)0xC0000005u;
             }
         }
     }
-    if (!tt_probe_write_val(available, (BOOLEAN)TRUE, &st)) return st;
-    return ST_SUCCESS;
+    BOOLEAN yes = TRUE;
+    return tt_poke_copy(available, &yes, sizeof(yes)) ? ST_SUCCESS : (NTSTATUS)0xC0000005u;
 }
 
 static WINAPI NTSTATUS tt_RtlFindRange(RTL_RANGE_LIST_ *list, ULONGLONG minimum, ULONGLONG maximum,
@@ -450,28 +504,51 @@ static WINAPI NTSTATUS tt_RtlFindRange(RTL_RANGE_LIST_ *list, ULONGLONG minimum,
     ULONGLONG cand = 0;
     if (!align_up_u64(minimum, alignment, &cand)) return ST_UNSUCCESSFUL;
 
-    for (;;) {
+    for (bool first_iter = true;; first_iter = false) {
         if (cand > maximum || maximum - cand < (ULONGLONG)(length - 1))
             return ST_UNSUCCESSFUL;
         ULONGLONG cand_end = cand + (ULONGLONG)(length - 1);
         ULONGLONG blocker_end = 0;
         bool blocked = false;
-        for (LIST_ENTRY_ *cur = list->ListHead.Flink; cur != &list->ListHead; cur = cur->Flink) {
-            RTL_RANGE_ENTRY_ *ce = entry_from_link(cur);
-            if (ce->Range.Start > cand_end) break;
-            if (ranges_overlap(cand, cand_end, ce->Range.Start, ce->Range.End)) {
-                NTSTATUS cb_st = ST_SUCCESS;
-                bool conf = entry_conflicts(ce, flags, attr_mask, ctx, cb, &cb_st);
-                if (cb_st != ST_SUCCESS) return cb_st;
-                if (conf) {
+        if (!cb) {
+            for (LIST_ENTRY_ *cur = list->ListHead.Flink; cur && cur != &list->ListHead; cur = cur->Flink) {
+                RTL_RANGE_ENTRY_ *ce = entry_from_link(cur);
+                if (ce->Range.Start > cand_end) break;
+                if (ranges_overlap(cand, cand_end, ce->Range.Start, ce->Range.End) &&
+                    !entry_exempt(ce->Range, flags, attr_mask)) {
                     if (!blocked || ce->Range.End > blocker_end) blocker_end = ce->Range.End;
                     blocked = true;
                 }
             }
+        } else {
+            if (!first_iter && !tt_probe_read_range(list, sizeof(*list), &st)) return st;
+            RTL_RANGE_ local_snap[16];
+            RTL_RANGE_ *heap_snap = nullptr;
+            size_t count = 0;
+            if (!collect_overlapping_ranges(list, cand, cand_end, flags, attr_mask, local_snap, 16, &heap_snap, &count))
+                return ST_INSUFFICIENT_RESOURCES;
+            struct FreeGuard { void *p; ~FreeGuard() { free(p); } } snap_guard{ heap_snap };
+            tt::UnwindUndo snap_undo(heap_snap, free, /*at_end=*/true);
+            if (count > 0) {
+                if (!tt_code_callable((const void *)cb)) return (NTSTATUS)0xC0000005u;
+                tt::GuestScratch<RTL_RANGE_> range_sc;
+                if (!range_sc) return ST_INSUFFICIENT_RESOURCES;
+                tt::UnwindUndo sc_undo(range_sc.heap ? (void *)range_sc.get() : nullptr,
+                                       [](void *p) { if (p && !tt_unwind_ending) tt_heap_free(p); });
+                const RTL_RANGE_ *snap = heap_snap ? heap_snap : local_snap;
+                for (size_t i = 0; i < count; i++) {
+                    *range_sc.get() = snap[i];
+                    BOOLEAN ok;
+                    { tt::AppCall app; ok = cb(ctx, range_sc.get()); }
+                    if (ok == FALSE) {
+                        if (!blocked || snap[i].End > blocker_end) blocker_end = snap[i].End;
+                        blocked = true;
+                    }
+                }
+            }
         }
         if (!blocked) {
-            if (!tt_probe_write_val(start_out, cand, &st)) return st;
-            return ST_SUCCESS;
+            return tt_poke_copy(start_out, &cand, sizeof(cand)) ? ST_SUCCESS : (NTSTATUS)0xC0000005u;
         }
         if (blocker_end == UINT64_MAX) return ST_UNSUCCESSFUL;
         if (!align_up_u64(blocker_end + 1, alignment, &cand)) return ST_UNSUCCESSFUL;

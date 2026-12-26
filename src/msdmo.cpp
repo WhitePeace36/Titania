@@ -18,6 +18,7 @@
  */
 #include "titania.h"
 #include "util/com_alloc.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/reg_list.h"
@@ -487,7 +488,10 @@ static WINAPI HRESULT tt_MoDuplicateMediaType(DMO_MEDIA_TYPE_ **ppmtDest, const 
         tt_CoTaskMemFree(mt);
         return hr;
     }
-    *ppmtDest = mt;
+    if (!tt_poke(ppmtDest, mt)) {
+        tt_MoDeleteMediaType(mt);
+        return E_POINTER;
+    }
     return S_OK;
 }
 
