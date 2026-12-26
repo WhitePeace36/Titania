@@ -449,9 +449,13 @@ post_t post_message;   /* looked up once (hot path, review 103 F13) */
  * that exported something leaked both); on the apartment's thread */
 void apt_free(Apt *a)
 {
+    bool abandoned = false;
     pthread_mutex_lock(&a->lock);
-    while (__atomic_load_n(&a->users, __ATOMIC_ACQUIRE)) pthread_cond_wait(&a->cond, &a->lock);
+    while (__atomic_load_n(&a->users, __ATOMIC_ACQUIRE) && !tt_process_only_exiter())
+        tt_cond_wait_look(&a->cond, &a->lock);
+    abandoned = __atomic_load_n(&a->users, __ATOMIC_ACQUIRE) != 0;
     pthread_mutex_unlock(&a->lock);
+    if (abandoned) return;
     tt_thread *me = tt_current();
     for (unsigned spin = 0; me && __atomic_load_n(&me->msg_wake_busy, __ATOMIC_SEQ_CST); spin++) {
         if (spin < 64) __builtin_ia32_pause();
@@ -1257,23 +1261,33 @@ HRESULT mgr_qi(ProxyMgr *m, const GUID &iid, void **out)
     const Iface *d = lookup(g);
     if (d && d->ps) return ndr_proxy(m, d, g, out);
     if (!d || !d->proxyable) return E_NOINTERFACE;   /* i386: a method's argument size is unknown */
+    mgr_addref(m);
+    tt::UnwindUndo mgr_u(m, [](void *p) { mgr_release(static_cast<ProxyMgr *>(p)); });
     Wr w; msg_start(w);
     Hdr h; Rd r;
     HRESULT hr = rpc(m->pid, w, M_QI, m->oid, g, 0, 0, &h, &r, nullptr);
-    if (hr < 0) return hr == RPC_S_SERVER_UNAVAILABLE_ ? hr : hr;
+    if (hr < 0) { mgr_u.end(); mgr_release(m); return hr; }
     ProxyItf *p = nullptr;
     {
         tt::ScopedLock l(m->lock);
         for (ProxyItf *x : m->itfs) if (x->iid == g) p = x;
         if (!p) {
-            p = new ProxyItf{ vtbl_for(d), m, d, g };
-            m->itfs.push_back(p);
-            tt::ScopedLock pl(proxy_ptr_lock);
-            live_proxy_ptrs[p] = m;
+            p = new (std::nothrow) ProxyItf{ vtbl_for(d), m, d, g };
+            if (p) {
+                m->itfs.push_back(p);
+                tt::ScopedLock pl(proxy_ptr_lock);
+                live_proxy_ptrs[p] = m;
+            }
         }
     }
-    *out = p;
-    mgr_addref(m);
+    if (!p) { mgr_u.end(); mgr_release(m); return E_OUTOFMEMORY; }
+    void *res = p;
+    if (!tt_poke_copy(out, &res, sizeof res)) {
+        mgr_u.end();
+        mgr_release(m);
+        return E_POINTER;
+    }
+    mgr_u.end();   /* pin ref becomes the caller's returned reference */
     return S_OK;
 }
 }
@@ -1631,22 +1645,35 @@ struct ChannelBase : IRpcChannelBuffer_ {
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     HRESULT WINAPI GetBuffer(RPCOLEMESSAGE_ *msg, const GUID &) override
     {
-        if (!msg) return E_INVALIDARG;
-        msg->Buffer = ndr_buffer(msg->BufferLength);
-        msg->DataRepresentation = 0x10;
-        return msg->Buffer ? S_OK : E_OUTOFMEMORY;
+        ULONG blen = 0;
+        if (!msg || !tt_mem_writable(msg, sizeof(*msg)) || !tt_peek_copy(&blen, &msg->BufferLength, sizeof blen))
+            return E_INVALIDARG;
+        void *b = ndr_buffer(blen);
+        ULONG drep = 0x10;
+        if (!tt_poke_copy(&msg->Buffer, &b, sizeof b) || !tt_poke_copy(&msg->DataRepresentation, &drep, sizeof drep)) {
+            if (b) tt_heap_free(b);
+            return E_POINTER;
+        }
+        return b ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI FreeBuffer(RPCOLEMESSAGE_ *msg) override
     {
-        if (!msg) return E_INVALIDARG;
-        if (msg->Buffer) tt_heap_free(msg->Buffer);
-        msg->Buffer = nullptr;
+        void *b = nullptr;
+        if (!msg || !tt_mem_writable(msg, sizeof(*msg)) || !tt_peek_copy(&b, &msg->Buffer, sizeof b))
+            return E_INVALIDARG;
+        void *z = nullptr;
+        if (!tt_poke_copy(&msg->Buffer, &z, sizeof z)) return E_POINTER;
+        if (b) tt_heap_free(b);
         return S_OK;
     }
     HRESULT WINAPI GetDestCtx(DWORD *ctx, void **pv) override
     {
-        if (ctx) *ctx = 0;   /* MSHCTX_LOCAL: another process */
-        if (pv) *pv = nullptr;
+        if ((ctx && !tt_mem_writable(ctx, sizeof(*ctx))) || (pv && !tt_mem_writable(pv, sizeof(*pv))))
+            return E_POINTER;
+        DWORD c = 0;   /* MSHCTX_LOCAL: another process */
+        void *z = nullptr;
+        if (ctx && !tt_poke_copy(ctx, &c, sizeof c)) return E_POINTER;
+        if (pv && !tt_poke_copy(pv, &z, sizeof z)) return E_POINTER;
         return S_OK;
     }
 };
@@ -1742,21 +1769,25 @@ struct ServerChannel final : ChannelBase {
 
 HRESULT ndr_proxy(ProxyMgr *m, const Iface *d, const GUID &iid, void **out)
 {
+    mgr_addref(m);
+    tt::UnwindUndo mgr_u(m, [](void *p) { mgr_release(static_cast<ProxyMgr *>(p)); });
     Wr w; msg_start(w);
     Hdr h; Rd r;
     HRESULT hr = rpc(m->pid, w, M_QI, m->oid, iid, 0, 0, &h, &r, nullptr);
-    if (hr < 0) return hr;
+    if (hr < 0) { mgr_u.end(); mgr_release(m); return hr; }
+    if (!tt_probe_com_slots(d->ps, { 3 }, false)) { mgr_u.end(); mgr_release(m); return E_NOINTERFACE; }
     typedef HRESULT (WINAPI *create_proxy_t)(tt::IUnknown *, tt::IUnknown *, const GUID &, tt::IUnknown **, void **);
     tt::IUnknown *buf = nullptr;
     void *itf = nullptr;
     { tt::AppCall app; hr = ((create_proxy_t)(*(void ***)d->ps)[3])(d->ps, (tt::IUnknown *)m, iid, &buf, &itf); }
     if (hr < 0 || !buf || !itf || !tt_probe_com_iface(buf, 5, true)) {
         if (hr >= 0 && buf) tt::com_release_safe(buf);
+        mgr_u.end(); mgr_release(m);
         return hr < 0 ? hr : E_NOINTERFACE;
     }
     mgr_release(m);   /* the proxy's reference on its outer unknown: the manager owns the proxy (no cycle) */
     ClientChannel *ch = new (std::nothrow) ClientChannel;
-    if (!ch) { { tt::AppCall app; buf->Release(); } return E_OUTOFMEMORY; }
+    if (!ch) { safe_release(buf); mgr_u.end(); mgr_release(m); return E_OUTOFMEMORY; }
     ch->pid = m->pid; ch->oid = m->oid; ch->iid = iid;
     if (__atomic_load_n(&m->disconnected, __ATOMIC_ACQUIRE)) ch->disconnected = true;
     tt::UnwindUndo ch_undo(ch, [](void *p) { static_cast<ClientChannel *>(p)->Release(); });
@@ -1768,12 +1799,15 @@ HRESULT ndr_proxy(ProxyMgr *m, const Iface *d, const GUID &iid, void **out)
     { tt::AppCall app; hr = ((HRESULT (WINAPI *)(tt::IUnknown *, tt::IUnknown *))(*(void ***)buf)[3])(buf, ch); }   /* IRpcProxyBuffer::Connect */
     if (hr < 0) {
         buf_undo.end();
-        { tt::AppCall app; buf->Release(); }
+        safe_release(buf);
         ch_undo.end();
         ch->Release();
+        mgr_u.end();
+        mgr_release(m);
         return hr;
     }
     void *existing_itf = nullptr;
+    bool oom = false;
     {
         tt::ScopedLock l(m->lock);
         for (ProxyItf *x : m->itfs)
@@ -1782,34 +1816,47 @@ HRESULT ndr_proxy(ProxyMgr *m, const Iface *d, const GUID &iid, void **out)
                 break;
             }
         if (!existing_itf) {
-            if (__atomic_load_n(&m->disconnected, __ATOMIC_ACQUIRE))
-                __atomic_store_n(&ch->disconnected, true, __ATOMIC_RELEASE);
-            ProxyItf *p = new ProxyItf{ nullptr, m, d, iid, itf, buf, ch };
-            m->itfs.push_back(p);
-            {
-                tt::ScopedLock pl(proxy_ptr_lock);
-                live_proxy_ptrs[itf] = m;
+            ProxyItf *p = new (std::nothrow) ProxyItf{ nullptr, m, d, iid, itf, buf, ch };
+            if (!p) {
+                oom = true;
+            } else {
+                if (__atomic_load_n(&m->disconnected, __ATOMIC_ACQUIRE))
+                    __atomic_store_n(&ch->disconnected, true, __ATOMIC_RELEASE);
+                m->itfs.push_back(p);
+                {
+                    tt::ScopedLock pl(proxy_ptr_lock);
+                    live_proxy_ptrs[itf] = m;
+                }
+                buf_undo.end();
+                ch_undo.end();
             }
-            buf_undo.end();
-            ch_undo.end();
         }
     }
-    if (!existing_itf) {
-        *out = itf;
-        mgr_addref(m);
+    if (!existing_itf && !oom) {
+        if (!tt_poke_copy(out, &itf, sizeof itf)) {
+            mgr_u.end();
+            mgr_release(m);
+            return E_POINTER;
+        }
+        mgr_u.end();   /* pin ref becomes the caller's returned reference */
         return S_OK;
     }
     buf_undo.end();
     {
         tt::UnwindUndo rel_undo(buf, [](void *p) { safe_release(static_cast<tt::IUnknown *>(p)); });
-        { tt::AppCall app; ((void (WINAPI *)(tt::IUnknown *))(*(void ***)buf)[4])(buf); }
+        safe_disconnect(buf);
         rel_undo.end();
-        { tt::AppCall app; buf->Release(); }
+        safe_release(buf);
     }
     ch_undo.end();
     ch->Release();
-    *out = existing_itf;
-    mgr_addref(m);
+    if (oom) { mgr_u.end(); mgr_release(m); return E_OUTOFMEMORY; }
+    if (!tt_poke_copy(out, &existing_itf, sizeof existing_itf)) {
+        mgr_u.end();
+        mgr_release(m);
+        return E_POINTER;
+    }
+    mgr_u.end();   /* pin ref becomes the caller's returned reference */
     return S_OK;
 }
 
@@ -2154,6 +2201,7 @@ HRESULT orpc::export_itf(tt::IUnknown *itf, const GUID &iid, DWORD dest, ObjRef 
         return S_OK;
     }
     if (!ensure_server()) return E_OUTOFMEMORY;
+    if (!itf || !tt_probe_com_slots(itf, { 0 }, false)) return E_NOINTERFACE;
     tt::IUnknown *id = nullptr;
     HRESULT qhr;
     { tt::AppCall app; qhr = itf->QueryInterface(IID_IUnknown, (void **)&id); }
@@ -2181,7 +2229,7 @@ HRESULT orpc::export_itf(tt::IUnknown *itf, const GUID &iid, DWORD dest, ObjRef 
     hold_locked(e);
     pthread_mutex_unlock(&exp_lock);
     tt::UnwindUndo hold_undo(e, export_unhold_cb);
-    if (drop_id) { tt::AppCall app; drop_id->Release(); }
+    if (drop_id) safe_release(drop_id);
     HRESULT hr = S_OK;
     bool ok = export_itf_add(e, iid, &hr, extconn);
     pthread_mutex_lock(&exp_lock);
@@ -2211,6 +2259,7 @@ void own_qi(void *a) { OwnQi &q = *(OwnQi *)a; tt::AppCall app; q.hr = q.u->Quer
 }
 HRESULT orpc::import_itf(const ObjRef &ref, const GUID &iid, void **out, DWORD from)
 {
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
     long cur_apt = tt_com_apartment();
     if (ref.pid == (DWORD)getpid()) {   /* our own object came back */

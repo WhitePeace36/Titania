@@ -711,9 +711,19 @@ static WINAPI BOOL tt_AuthzAccessCheck(DWORD flags, HANDLE client_context, AUTHZ
                         tt_set_last_error(ERROR_INVALID_PARAMETER);
                         return FALSE;
                     }
+                    void *guest_ace = tt_heap_alloc(ace.Header.AceSize, false);
+                    if (!guest_ace) {
+                        finish_acs();
+                        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                        return FALSE;
+                    }
+                    memcpy(guest_ace, ace_ptr, ace.Header.AceSize);
+                    tt::UnwindUndo ace_undo(guest_ace, tt_heap_free);
                     BOOL applicable = FALSE;
                     BOOL cb_ok = FALSE;
-                    { tt::AppCall app; cb_ok = ctx_copy.access_check_cb(client_context, ace_ptr, req.OptionalArguments, &applicable); }
+                    { tt::AppCall app; cb_ok = ctx_copy.access_check_cb(client_context, guest_ace, req.OptionalArguments, &applicable); }
+                    ace_undo.end();
+                    tt_heap_free(guest_ace);
                     if (!cb_ok) { finish_acs(); return FALSE; }
                     if (!applicable) continue;
                 }

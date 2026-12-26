@@ -957,6 +957,8 @@ public:
         FilterBox *box = new (std::nothrow) FilterBox(filter);
         if (!box) return E_OUTOFMEMORY;
         tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
         if (!tt::com_addref_safe(filter)) { delete box; return E_POINTER; }
         refs.hold(box, unpin_filter_box_undo);
         HRESULT ret = S_OK;
@@ -3042,6 +3044,8 @@ HRESULT GraphMediaFilter::GetState(DWORD ms, FILTER_STATE *state) { return g->ge
 HRESULT GraphMediaFilter::SetSyncSource(IReferenceClock_ *clock)
 {
     tt::CallRefs refs;
+    g->AddRef();
+    refs.hold(g);
     ComBoxQ *nb = nullptr;
     if (clock) {
         nb = new (std::nothrow) ComBoxQ(clock);
@@ -3798,17 +3802,22 @@ HRESULT VideoWindow::put_FullScreenMode(LONG v)
 
 HRESULT GraphObjectWithSite::SetSite(tt::IUnknown *pUnkSite)
 {
+    tt::CallRefs refs;
+    g->AddRef();
+    refs.hold(g);
     ComBoxQ *nb = nullptr;
     if (pUnkSite) {
         nb = new (std::nothrow) ComBoxQ(pUnkSite);
         if (!nb) return E_OUTOFMEMORY;
-        pUnkSite->AddRef();
+        if (!tt::com_addref_safe(pUnkSite)) { delete nb; return E_POINTER; }
+        refs.hold(nb, unpin_com_box_q_undo);
     }
     ComBoxQ *old = nullptr;
     {
         tt::CallLock l(&g->lock_);
         old = g->site_;
         g->site_ = nb;
+        if (nb) refs.give(nb);
     }
     if (old) old->unpin();
     return S_OK;
@@ -3911,8 +3920,13 @@ public:
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
-        if (!f_ || !tt::com_addref_safe(f_)) return E_FAIL;
-        if (!tt_poke(out, static_cast<tt::IUnknown *>(f_))) { tt::com_release_safe(f_); return E_POINTER; }
+        IBaseFilter_ *f = f_;
+        if (!f) return E_FAIL;
+        tt::CallRefs self;
+        AddRef();
+        self.hold(this);
+        if (!tt::com_addref_safe(f)) return E_FAIL;
+        if (!tt_poke(out, static_cast<tt::IUnknown *>(f))) { tt::com_release_safe(f); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI get_Pins(IDispatch **out) override
@@ -4108,6 +4122,8 @@ HRESULT GraphConfigImpl::Reconnect(IPin_ *pOut, IPin_ *pIn, const AM_MEDIA_TYPE 
     if (pmt && !tt_mem_readable(pmt, sizeof(*pmt))) return E_POINTER;
     if (hAbort && w32.WaitForSingleObject && w32.WaitForSingleObject(hAbort, 0) == 0) return E_ABORT;
     tt::CallRefs refs;
+    g->AddRef();
+    refs.hold(g);
     IPin_ *out = nullptr, *in = nullptr;
     if (pOut) {
         if (!tt::com_addref_safe(pOut)) return E_POINTER;
@@ -4192,6 +4208,9 @@ HRESULT GraphConfigImpl::Reconfigure(void *pCb, void *pvCtx, DWORD flags, HANDLE
 HRESULT GraphConfigImpl::AddFilterToCache(IBaseFilter_ *pFilter)
 {
     if (!pFilter || !tt_probe_com_iface(pFilter)) return E_POINTER;
+    tt::CallRefs grefs;
+    g->AddRef();
+    grefs.hold(g);
     bool any_conn = false;
     {
         tt::CallRefs refs;
@@ -4207,15 +4226,15 @@ HRESULT GraphConfigImpl::AddFilterToCache(IBaseFilter_ *pFilter)
     auto *box = new (std::nothrow) FilterBox(pFilter);
     if (!box) return E_OUTOFMEMORY;
     if (!tt::com_addref_safe(pFilter)) { delete box; return E_POINTER; }
+    grefs.hold(box, unpin_filter_box_undo);
     bool dup = false;
     {
         tt::CallLock l(&g->lock_);
         for (auto *b : g->cached_filters_) {
             if (b && b->f == pFilter) { dup = true; break; }
         }
-        if (!dup) g->cached_filters_.push_back(box);
+        if (!dup) { g->cached_filters_.push_back(box); grefs.give(box); }
     }
-    if (dup) box->unpin();
     return S_OK;
 }
 HRESULT GraphConfigImpl::EnumCacheFilter(void **ppEnum)

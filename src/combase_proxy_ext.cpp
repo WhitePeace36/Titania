@@ -15,6 +15,7 @@
 #include "titania.h"
 #include "util/code_ptr.h"
 #include "util/com_alloc.h"
+#include "util/guest_copy.h"
 #include "winrt.h"
 #include "com.h"
 #include "ndr.h"
@@ -438,8 +439,10 @@ static WINAPI BOOL tt_combase_ndr_find_iface(const ProxyFileInfo_ **list, const 
             int hit = 0;
             { tt::AppCall app; hit = info.pIIDLookupRtn(riid, &idx); }
             if (hit) {
-                if (ppInfo) *ppInfo = f;
-                if (pIndex) *pIndex = (LONG)idx;
+                LONG lidx = (LONG)idx;
+                if ((ppInfo && !tt_poke_copy((void *)ppInfo, &f, sizeof f)) ||
+                    (pIndex && !tt_poke_copy(pIndex, &lidx, sizeof lidx)))
+                    return FALSE;
                 return TRUE;
             }
             continue;
@@ -455,8 +458,10 @@ static WINAPI BOOL tt_combase_ndr_find_iface(const ProxyFileInfo_ **list, const 
             GUID cand;
             if (!tt_probe_read_val(hdr.piid, &cand, &st)) continue;
             if (cand == target_iid) {
-                if (ppInfo) *ppInfo = f;
-                if (pIndex) *pIndex = (LONG)i;
+                LONG li = (LONG)i;
+                if ((ppInfo && !tt_poke_copy((void *)ppInfo, &f, sizeof f)) ||
+                    (pIndex && !tt_poke_copy(pIndex, &li, sizeof li)))
+                    return FALSE;
                 return TRUE;
             }
         }

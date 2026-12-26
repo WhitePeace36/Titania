@@ -7,6 +7,7 @@
  *   - D3DReflectLibrary (ID3D11LibraryReflection, ID3D11FunctionReflection, ID3D11FunctionParameterReflection).
  */
 #include "d3dcompiler_int.h"
+#include "util/call_refs.h"
 #include "util/com_box.h"
 #include "util/endian.h"
 #include "util/guest_array.h"
@@ -2934,20 +2935,29 @@ struct FunctionLinkingGraph final : tt::Com<FunctionLinkingGraph, ID3D11Function
     {
         if (!out_node || !tt_mem_writable(out_node, sizeof(*out_node))) return fail(E_INVALIDARG, "error: output call node pointer is NULL\n");
         *out_node = nullptr;
+        size_t fn_len = 0, ns_len = 0;
+        if (!mod || !fn_name || !tt_safe_cstrnlen(fn_name, 4096, &fn_len) || !fn_len)
+            return fail(E_INVALIDARG, "error: invalid module or function name\n");
+        if (ns && !tt_safe_cstrnlen(ns, 4096, &ns_len))
+            return fail(E_INVALIDARG, "error: invalid namespace\n");
+        tt::CallRefs self_refs;
+        AddRef();
+        self_refs.hold(this);
+        auto mod_box = tt::ComBox<ID3D11Module_>::retain(mod);
+        if (!mod_box) return fail(E_INVALIDARG, "error: invalid module interface\n");
+
         std::string ns_copy, fn_copy;
-        if (!mod || !fn_name || !tt_read_guest_astr(fn_name, fn_copy, 4096) || fn_copy.empty())
+        if (!tt_read_guest_astr(fn_name, fn_copy, 4096) || fn_copy.empty())
             return fail(E_INVALIDARG, "error: invalid module or function name\n");
         if (ns && !tt_read_guest_astr(ns, ns_copy, 4096))
             return fail(E_INVALIDARG, "error: invalid namespace\n");
-        auto mod_box = tt::ComBox<ID3D11Module_>::retain(mod);
-        if (!mod_box) return fail(E_INVALIDARG, "error: invalid module interface\n");
 
         auto nd = tt::try_make_shared<FlgNodeData>();
         if (!nd) return fail(E_OUTOFMEMORY, "error: out of memory\n");
         nd->graph_id = id;
         nd->kind = FlgNodeKind::Call;
         nd->ns = std::move(ns_copy);
-        nd->func_name = fn_copy;
+        nd->func_name = std::move(fn_copy);
         nd->module = std::move(mod_box);
 
         /* If the module is one of ours with library reflection data, inspect the function signature */
@@ -2956,7 +2966,7 @@ struct FunctionLinkingGraph final : tt::Com<FunctionLinkingGraph, ID3D11Function
             bool found_fn = false;
             if (is_lib) {
                 for (const auto &f : m->data->lib_funcs) {
-                    if (f.name == fn_copy) {
+                    if (f.name == nd->func_name) {
                         found_fn = true;
                         nd->has_sig = true;
                         nd->has_return = f.has_return;
@@ -2996,7 +3006,17 @@ struct FunctionLinkingGraph final : tt::Com<FunctionLinkingGraph, ID3D11Function
             last_error.clear();
         }
         node->publish();
-        *out_node = static_cast<ID3D11LinkingNode_ *>(node);
+        ID3D11LinkingNode_ *out_iface = static_cast<ID3D11LinkingNode_ *>(node);
+        if (!tt_poke(out_node, out_iface)) {
+            {
+                tt::ScopedLock lk(lock);
+                auto it = std::find(call_nodes.begin(), call_nodes.end(), nd);
+                if (it != call_nodes.end()) call_nodes.erase(it);
+            }
+            nd.reset();
+            node->Release();
+            return E_POINTER;
+        }
         return S_OK;
     }
 

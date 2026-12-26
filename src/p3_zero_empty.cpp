@@ -17,6 +17,7 @@
 #include "util/crc32.h"
 #include "util/guest_probe.h"
 #include "util/code_ptr.h"
+#include "util/call_refs.h"
 #include "util/unwind_undo.h"
 #include "util/str_conv.h"
 #include "com.h"
@@ -3603,6 +3604,9 @@ public:
         memcpy(&fn_ar, (const uint8_t *)vt + sizeof(void *), sizeof(fn_ar));
         memcpy(&fn_rel, (const uint8_t *)vt + 2 * sizeof(void *), sizeof(fn_rel));
         if (!tt_code_callable(fn_ar) || !tt_code_callable(fn_rel)) return E_INVALIDARG_;
+        tt::CallRefs self;
+        AddRef();
+        self.hold(this);
         {
             tt::AppCall app;
             ((ULONG (WINAPI *)(void *))fn_ar)(cb);

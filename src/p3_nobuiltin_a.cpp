@@ -12,6 +12,7 @@
 #include "util/code_ptr.h"
 #include "util/file_save.h"
 #include "util/fnv1a.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/read_once.h"
 #include "util/str_conv.h"
@@ -1844,7 +1845,7 @@ static void *wds_guest_owned_ptr(const WdsDataGuest &g)
 struct WdsDispatchState {
     std::vector<WdsSubscriber> subs;
     WdsDataStored data;
-    WdsDataGuest gd{};
+    WdsDataGuest *gd = nullptr;
     void *owned_ptr = nullptr;
 };
 
@@ -1853,13 +1854,16 @@ static void wds_dispatch_cleanup(void *p)
     auto *st = static_cast<WdsDispatchState *>(p);
     if (!st) return;
     wds_free_owned_ptr(st->owned_ptr);
+    tt_heap_free(st->gd);
     delete st;
 }
 
-static DWORD wds_dispatch_event(DWORD dwGroup, const std::u16string &ev_lower, WdsDataStored &&data)
+static DWORD wds_dispatch_event(DWORD dwGroup, std::u16string ev_lower, WdsDataStored &&data)
 {
     auto *st = new (std::nothrow) WdsDispatchState();
     if (!st) return 0;
+    st->gd = static_cast<WdsDataGuest *>(tt_heap_alloc(sizeof(WdsDataGuest), true));
+    if (!st->gd) { delete st; return 0; }
     st->data = std::move(data);
     {
         tt::ScopedLock lk(g_wds_lock);
@@ -1868,27 +1872,30 @@ static DWORD wds_dispatch_event(DWORD dwGroup, const std::u16string &ev_lower, W
                 st->subs.push_back(s);
         }
     }
+    ev_lower.clear();
+    ev_lower.shrink_to_fit();
     std::stable_sort(st->subs.begin(), st->subs.end(), [](const WdsSubscriber &a, const WdsSubscriber &b) {
         return a.priority < b.priority;
     });
     DWORD last_rc = 0;
     tt::UnwindUndo undo(st, wds_dispatch_cleanup);
     for (const auto &s : st->subs) {
-        st->gd = WdsDataGuest{};
-        if (wds_write_guest_data(st->data, &st->gd)) {
-            st->owned_ptr = wds_guest_owned_ptr(st->gd);
+        memset(st->gd, 0, sizeof(*st->gd));
+        if (wds_write_guest_data(st->data, st->gd)) {
+            st->owned_ptr = wds_guest_owned_ptr(*st->gd);
             auto fn = reinterpret_cast<wds_cb_t>(s.callback);
             {
                 tt::AppCall ac;
-                last_rc = fn(dwGroup, &st->gd, s.ctx);
+                last_rc = fn(dwGroup, st->gd, s.ctx);
             }
             void *p = st->owned_ptr;
             st->owned_ptr = nullptr;
             wds_free_owned_ptr(p);
-            memset(&st->gd, 0, sizeof(st->gd));
+            memset(st->gd, 0, sizeof(*st->gd));
         }
     }
     undo.end();
+    tt_heap_free(st->gd);
     delete st;
     return last_rc;
 }
@@ -1896,14 +1903,18 @@ static DWORD wds_dispatch_event(DWORD dwGroup, const std::u16string &ev_lower, W
 static WINAPI BOOL tt_WdsPublishImmediateEx(DWORD dwGroup, const WCHAR *pwszEvent, const void *pData,
                                             DWORD dwFlags, DWORD *pdwResult)
 {
-    std::u16string ev;
-    if (!read_wstr(pwszEvent, 512, &ev) || ev.empty()) {
-        tt_set_last_error(kErrInvalidParameter);
-        return FALSE;
-    }
-    if (pdwResult && !tt_mem_writable(pdwResult, sizeof(DWORD))) {
-        tt_set_last_error(kErrInvalidParameter);
-        return FALSE;
+    std::u16string ev_lower;
+    {
+        std::u16string ev;
+        if (!read_wstr(pwszEvent, 512, &ev) || ev.empty()) {
+            tt_set_last_error(kErrInvalidParameter);
+            return FALSE;
+        }
+        if (pdwResult && !tt_mem_writable(pdwResult, sizeof(DWORD))) {
+            tt_set_last_error(kErrInvalidParameter);
+            return FALSE;
+        }
+        ev_lower = to_lower_w(ev);
     }
     WdsDataStored data;
     if (pData && !wds_read_guest_data(pData, &data)) {
@@ -1911,8 +1922,11 @@ static WINAPI BOOL tt_WdsPublishImmediateEx(DWORD dwGroup, const WCHAR *pwszEven
         return FALSE;
     }
     (void)dwFlags;
-    DWORD rc = wds_dispatch_event(dwGroup, to_lower_w(ev), std::move(data));
-    if (pdwResult) *pdwResult = rc;
+    DWORD rc = wds_dispatch_event(dwGroup, std::move(ev_lower), std::move(data));
+    if (pdwResult && !tt_poke_copy(pdwResult, &rc, sizeof rc)) {
+        tt_set_last_error(998u /* ERROR_NOACCESS */);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -1946,7 +1960,7 @@ static WINAPI BOOL tt_WdsExecuteWorkQueueEx(DWORD dwStartGroup, DWORD dwEndGroup
             found = true;
         }
         if (!found) break;
-        wds_dispatch_event(next.group, next.event_name, std::move(next.data));
+        wds_dispatch_event(next.group, std::move(next.event_name), std::move(next.data));
     }
     return TRUE;
 }
@@ -1967,7 +1981,8 @@ typedef BOOL (WINAPI *wds_iter_cb_t)(const WCHAR *pwszEvent, void *pData, void *
 
 struct WdsIterState {
     std::vector<WdsQueuedEvent> snap;
-    WdsDataGuest gd{};
+    WdsDataGuest *gd = nullptr;
+    WCHAR *ev_buf = nullptr;
     void *owned_ptr = nullptr;
 };
 
@@ -1976,6 +1991,8 @@ static void wds_iter_cleanup(void *p)
     auto *st = static_cast<WdsIterState *>(p);
     if (!st) return;
     wds_free_owned_ptr(st->owned_ptr);
+    tt_heap_free(st->ev_buf);
+    tt_heap_free(st->gd);
     delete st;
 }
 
@@ -1991,11 +2008,18 @@ static BOOL wds_iterate_queue_common(bool offline, DWORD dwGroup, const WCHAR *p
         tt_set_last_error(kErrNotEnoughMemory);
         return FALSE;
     }
+    st->gd = static_cast<WdsDataGuest *>(tt_heap_alloc(sizeof(WdsDataGuest), true));
+    if (!st->gd) {
+        delete st;
+        tt_set_last_error(kErrNotEnoughMemory);
+        return FALSE;
+    }
     {
         std::u16string flt;
         bool has_flt = false;
         if (pwszFilter) {
             if (!read_wstr(pwszFilter, 512, &flt)) {
+                tt_heap_free(st->gd);
                 delete st;
                 tt_set_last_error(kErrInvalidParameter);
                 return FALSE;
@@ -2014,23 +2038,39 @@ static BOOL wds_iterate_queue_common(bool offline, DWORD dwGroup, const WCHAR *p
     auto fn = reinterpret_cast<wds_iter_cb_t>(pfnIter);
     tt::UnwindUndo undo(st, wds_iter_cleanup);
     for (const auto &q : st->snap) {
-        st->gd = WdsDataGuest{};
-        if (wds_write_guest_data(q.data, &st->gd)) {
-            st->owned_ptr = wds_guest_owned_ptr(st->gd);
+        size_t ev_bytes = (q.event_name.size() + 1) * sizeof(WCHAR);
+        st->ev_buf = static_cast<WCHAR *>(tt_heap_alloc(ev_bytes, false));
+        if (!st->ev_buf) {
+            undo.end();
+            wds_iter_cleanup(st);
+            tt_set_last_error(kErrNotEnoughMemory);
+            return FALSE;
+        }
+        memcpy(st->ev_buf, q.event_name.c_str(), ev_bytes);
+        memset(st->gd, 0, sizeof(*st->gd));
+        if (wds_write_guest_data(q.data, st->gd)) {
+            st->owned_ptr = wds_guest_owned_ptr(*st->gd);
             BOOL cont = FALSE;
             {
                 tt::AppCall ac;
-                cont = fn(reinterpret_cast<const WCHAR *>(q.event_name.c_str()), &st->gd, pvCtx);
+                cont = fn(st->ev_buf, st->gd, pvCtx);
             }
             void *p = st->owned_ptr;
             st->owned_ptr = nullptr;
             wds_free_owned_ptr(p);
-            memset(&st->gd, 0, sizeof(st->gd));
+            WCHAR *eb = st->ev_buf;
+            st->ev_buf = nullptr;
+            tt_heap_free(eb);
+            memset(st->gd, 0, sizeof(*st->gd));
             if (!cont) break;
+        } else {
+            WCHAR *eb = st->ev_buf;
+            st->ev_buf = nullptr;
+            tt_heap_free(eb);
         }
     }
     undo.end();
-    delete st;
+    wds_iter_cleanup(st);
     return TRUE;
 }
 

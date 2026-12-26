@@ -220,6 +220,12 @@ static HRESULT enum_atomic_moniker_m(IEnumMoniker **out, HRESULT null_hr)
     *out = nullptr;
     return S_OK;
 }
+static HRESULT return_him(IMoniker *other, IMoniker **out)
+{
+    { tt::AppCall app; other->AddRef(); }
+    if (!tt_poke(out, other)) { tt::com_release_safe(other); return E_POINTER; }
+    return MK_S_HIM;
+}
 
 /* the shared parts of our monikers (IMoniker = IPersistStream) */
 static __thread int moniker_cp_depth = 0;
@@ -369,11 +375,10 @@ public:
     HRESULT WINAPI RelativePathTo(IMoniker *other, IMoniker **out) override
     {
         if (!out) return E_INVALIDARG;
+        if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
         if (!other || !tt_probe_com_iface(other, 3, true)) return E_INVALIDARG;
-        { tt::AppCall app; other->AddRef(); }
-        *out = other;
-        return MK_S_HIM;
+        return return_him(other, out);
     }
     HRESULT WINAPI GetTimeOfLastChange(IBindCtx *bc, IMoniker *left, void *t) override
     {
@@ -520,7 +525,10 @@ public:
         if (!pf || !tt_probe_com_iface(pf, 6, true)) return E_UNEXPECTED_;
         { tt::AppCall app; hr = pf->Load((const WCHAR *)path.c_str(), o.grfMode); }
         if (hr >= 0) { tt::AppCall app; hr = pf->QueryInterface(iid, out); }
-        if (hr >= 0) { tt::AppCall app; bc->RegisterObjectBound((tt::IUnknown *)*out); }
+        if (hr >= 0) {
+            tt::IUnknown *bound = nullptr;
+            if (tt_peek_copy(&bound, out, sizeof bound) && bound) { tt::AppCall app; bc->RegisterObjectBound(bound); }
+        }
         return hr;
     }
     HRESULT WINAPI BindToStorage(IBindCtx *bc, IMoniker *left, const GUID &iid, void **out) override
@@ -583,7 +591,7 @@ public:
         while (k < a.size() && k < b.size() && ieq(a[k], b[k])) k++;
         if (!k) return MK_E_NOPREFIX;
         if (k == a.size()) { AddRef(); *out = static_cast<IMoniker *>(this); return MK_S_ME; }
-        if (k == b.size()) { { tt::AppCall app; other->AddRef(); } *out = other; return MK_S_HIM; }
+        if (k == b.size()) return return_him(other, out);
         ustr common;
         for (size_t i = 0; i < k; i++) common += a[i];
         bool all_bs = !common.empty();
@@ -595,10 +603,11 @@ public:
     HRESULT WINAPI RelativePathTo(IMoniker *other, IMoniker **out) override
     {
         if (!out) return E_INVALIDARG;
+        if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
         if (!other || !tt_probe_com_iface(other, 3, true)) return E_INVALIDARG;
         auto o = ours<FileMoniker>(other);
-        if (!o) { { tt::AppCall app; other->AddRef(); } *out = other; return MK_S_HIM; }
+        if (!o) return return_him(other, out);
         auto split_segs = [](const ustr &p, bool &is_unc, bool &rooted) {
             std::vector<ustr> v;
             size_t i = 0;
@@ -615,14 +624,14 @@ public:
             return v;
         };
         /* shortcut: only equal ".." counts are related (Windows: "..\x" to itself is S_OK, empty); upgrade with oracle data */
-        if (anti != o->anti) { { tt::AppCall app; other->AddRef(); } *out = other; return MK_S_HIM; }
+        if (anti != o->anti) return return_him(other, out);
         bool unc_a = false, unc_b = false, rooted_a = false, rooted_b = false;
         std::vector<ustr> a = split_segs(path, unc_a, rooted_a), b = split_segs(o->path, unc_b, rooted_b);
-        if (unc_a != unc_b || rooted_a != rooted_b) { { tt::AppCall app; other->AddRef(); } *out = other; return MK_S_HIM; }
+        if (unc_a != unc_b || rooted_a != rooted_b) return return_him(other, out);
         size_t k = 0;
         while (k < a.size() && k < b.size() && ieq(a[k], b[k])) k++;
         size_t min_prefix = anti ? 0 : unc_a ? 2 : 1;   /* the shared leading ".." are a common prefix */
-        if (k < min_prefix) { { tt::AppCall app; other->AddRef(); } *out = other; return MK_S_HIM; }
+        if (k < min_prefix) return return_him(other, out);
         FileMoniker *m = new (std::nothrow) FileMoniker();
         if (!m) return E_OUTOFMEMORY;
         m->anti = (WORD)(a.size() - k);
@@ -973,16 +982,15 @@ public:
         if (!o) return MK_E_NOPREFIX;
         if (count == o->count) { AddRef(); *out = static_cast<IMoniker *>(this); return MK_S_US; }
         if (count < o->count) { AddRef(); *out = static_cast<IMoniker *>(this); return MK_S_ME; }
-        { tt::AppCall app; other->AddRef(); } *out = other; return MK_S_HIM;
+        return return_him(other, out);
     }
     HRESULT WINAPI RelativePathTo(IMoniker *other, IMoniker **out) override
     {
         if (!out) return E_INVALIDARG;
+        if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
         if (!other || !tt_probe_com_iface(other, 3, true)) return E_INVALIDARG;
-        { tt::AppCall app; other->AddRef(); }
-        *out = other;
-        return MK_S_HIM;
+        return return_him(other, out);
     }
     HRESULT WINAPI GetTimeOfLastChange(IBindCtx *, IMoniker *, void *) override { return E_NOTIMPL; }
     HRESULT WINAPI IsEqual(IMoniker *other) override
@@ -1000,7 +1008,10 @@ public:
         if (!bc) return E_INVALIDARG;
         ustr d;
         for (DWORD i = 0; i < count && d.size() < 3000; i++) d += u"\\..";
-        return (*out = co_wstr(d)) ? S_OK : E_OUTOFMEMORY;
+        WCHAR *res = co_wstr(d);
+        if (!res) return E_OUTOFMEMORY;
+        if (!tt_poke(out, res)) { tt_CoTaskMemFree(res); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI ParseDisplayName(IBindCtx *, IMoniker *, WCHAR *, ULONG *eaten, IMoniker **out) override
     {
@@ -1051,12 +1062,20 @@ public:
             return S_OK;
         }
         if (!tt_probe_write_array(out, n, sizeof(IMoniker *))) return E_POINTER;
+        tt::CallRefs self;
+        AddRef();
+        self.hold(this);
         ULONG k = 0;
         for (; k < n && at < list.size(); k++, at++) {
-            out[k] = list[at];
-            if (tt_probe_com_iface(out[k], 3, true)) { tt::AppCall app; out[k]->AddRef(); }
+            IMoniker *item = list[at];
+            if (tt_probe_com_iface(item, 3, true)) { tt::AppCall app; item->AddRef(); }
+            if (!tt_poke(out + k, item)) {
+                tt::com_release_safe(item);
+                if (fetched) tt_poke(fetched, k);
+                return E_POINTER;
+            }
         }
-        if (fetched) *fetched = k;
+        if (fetched && !tt_poke(fetched, k)) return E_POINTER;
         return k == n ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Skip(ULONG n) override { size_t left = list.size() - at; if (n > left) { at = list.size(); return S_FALSE; } at += n; return S_OK; }
@@ -1125,7 +1144,7 @@ public:
     }
     HRESULT WINAPI GetSizeMax(ULONGLONG *n) override
     {
-        if (!n) return E_POINTER;
+        if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER;
         if (parts.size() < 2) return E_OUTOFMEMORY;
         ULONGLONG total = sizeof(GUID) + sizeof(DWORD);
         for (IMoniker *m : parts) {
@@ -1136,12 +1155,12 @@ public:
             if (hr < 0) return hr;
             total += sizeof(GUID) + s;
         }
-        *n = total;
-        return S_OK;
+        return tt_poke_copy(n, &total, sizeof total) ? S_OK : E_POINTER;
     }
     HRESULT marshal_size_max(DWORD ctx, void *pvctx, DWORD flags, DWORD *sz)
     {
         if (!sz) return E_INVALIDARG;
+        if (!tt_mem_writable(sz, sizeof(*sz))) return E_POINTER;
         if (parts.size() < 2) return E_OUTOFMEMORY;
         typedef HRESULT (WINAPI *cgmsm_t)(ULONG *, const GUID *, tt::IUnknown *, DWORD, void *, DWORD);
         cgmsm_t cgmsm = api<cgmsm_t>("ole32", "CoGetMarshalSizeMax");
@@ -1156,7 +1175,7 @@ public:
         if (hr >= 0) {
             uint64_t total = (uint64_t)s1 + (uint64_t)s2 + 16ull;
             if (total > 0xFFFFFFFFull) return E_OUTOFMEMORY;
-            *sz = (DWORD)total;
+            if (!tt_poke(sz, (DWORD)total)) return E_POINTER;
         }
         return hr;
     }
@@ -1305,6 +1324,7 @@ public:
     HRESULT WINAPI Enum(BOOL forward, IEnumMoniker **out) override
     {
         if (!out) return E_INVALIDARG;
+        if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
         tt::CallRefs refs;
         std::vector<IMoniker *> kept;
@@ -1321,7 +1341,7 @@ public:
         if (!e) return E_OUTOFMEMORY;
         for (IMoniker *m : kept) refs.give(m);
         e->list = std::move(kept);
-        *out = e;
+        if (!tt_poke(out, static_cast<IEnumMoniker *>(e))) { e->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI IsEqual(IMoniker *other) override
@@ -1339,7 +1359,7 @@ public:
     }
     HRESULT WINAPI Hash(DWORD *h) override
     {
-        if (!h) return E_POINTER;
+        if (!h || !tt_mem_writable(h, sizeof(*h))) return E_POINTER;
         if (parts.size() < 2) return E_UNEXPECTED_;
         DWORD v = 0;
         for (IMoniker *m : parts) {
@@ -1348,8 +1368,7 @@ public:
             { tt::AppCall app; m->Hash(&x); }
             v ^= x;
         }
-        *h = v;
-        return S_OK;
+        return tt_poke_copy(h, &v, sizeof v) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI ComposeWith(IMoniker *right, BOOL only_not_generic, IMoniker **out) override
     {
@@ -1426,15 +1445,15 @@ public:
         }
         if (prefix.empty()) return MK_E_NOPREFIX;
         if (prefix.size() == 1) {
+            if (!tt_poke(out, prefix[0])) return E_POINTER;
             cp_refs.give(prefix[0]);
-            *out = prefix[0];
         } else {
             CompositeMoniker *cm = new (std::nothrow) CompositeMoniker();
             if (!cm) return E_OUTOFMEMORY;
             for (IMoniker *m : prefix) cp_refs.give(m);
             cm->parts = std::move(prefix);
             cm->publish();
-            *out = cm;
+            if (!tt_poke(out, static_cast<IMoniker *>(cm))) { cm->Release(); return E_POINTER; }
         }
         if (all_a && all_b) return MK_S_US;
         if (all_a) return MK_S_ME;
@@ -1530,8 +1549,8 @@ public:
                 acc = n;
             }
         }
+        if (!tt_poke(out, acc)) return E_POINTER;
         if (acc) refs.give(acc);
-        *out = acc;
         return S_OK;
     }
     HRESULT WINAPI RelativePathTo(IMoniker *other, IMoniker **out) override
@@ -1568,7 +1587,10 @@ public:
                 tt_CoTaskMemFree(n);
             }
         }
-        return (*out = co_wstr(d)) ? S_OK : E_OUTOFMEMORY;
+        WCHAR *res = co_wstr(d);
+        if (!res) return E_OUTOFMEMORY;
+        if (!tt_poke(out, res)) { tt_CoTaskMemFree(res); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI ParseDisplayName(IBindCtx *bc, IMoniker *left, WCHAR *name, ULONG *eaten, IMoniker **out) override
     {
@@ -1606,23 +1628,22 @@ public:
         ULONG pos = sizeof(GUID);
         tt::CallRefs refs;
         for (IMoniker *m : parts) {
-            if (!tt_probe_com_iface(m, 3, true)) { *got = 0; return E_INVALIDARG; }
+            if (!tt_probe_com_iface(m, 3, true)) { tt_poke(got, (ULONG)0); return E_INVALIDARG; }
             IROTData *rd = nullptr;
             HRESULT qhr = E_NOINTERFACE;
             { tt::AppCall app; qhr = m->QueryInterface(IID_IROTData, (void **)&rd); }
-            if (qhr < 0 || !rd) { *got = 0; return E_NOTIMPL; }
+            if (qhr < 0 || !rd) { tt_poke(got, (ULONG)0); return E_NOTIMPL; }
             refs.hold(rd, rel_moniker_safe);
-            if (!tt_probe_com_iface(rd, 4, true)) { *got = 0; return E_INVALIDARG; }
+            if (!tt_probe_com_iface(rd, 4, true)) { tt_poke(got, (ULONG)0); return E_INVALIDARG; }
             ULONG n = 0;
             HRESULT hr = E_FAIL;
             { tt::AppCall app; hr = rd->GetComparisonData(data + pos, max - pos, &n); }
             refs.undo(rd);
-            if (hr < 0) { *got = hr == E_OUTOFMEMORY ? pos + n : 0; return hr; }
-            if (n > max - pos) { *got = 0; return E_OUTOFMEMORY; }
+            if (hr < 0) { tt_poke(got, hr == E_OUTOFMEMORY ? pos + n : (ULONG)0); return hr; }
+            if (n > max - pos) { tt_poke(got, (ULONG)0); return E_OUTOFMEMORY; }
             pos += n;
         }
-        *got = pos;
-        return S_OK;
+        return tt_poke(got, pos) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI IsSystemMoniker(DWORD *k) override { if (!k) return E_POINTER; *k = MKSYS_GENERICCOMPOSITE; return S_OK; }
 };
@@ -1654,7 +1675,7 @@ HRESULT make_composite(IMoniker *a, IMoniker *b, IMoniker **out)
         if (tt_probe_com_iface(l.back(), 12, true)) { tt::AppCall app; hr = l.back()->ComposeWith(r.front(), TRUE, &c); }
         if (hr == MK_E_NEEDGENERIC) break;
         if (hr < 0) {   /* Windows fails the whole composition (file + absolute file: MK_E_SYNTAX) */
-            *out = nullptr;
+            tt_poke(out, (IMoniker *)nullptr);
             return hr;
         }
         if (c) refs.hold(c, rel_moniker_safe);
@@ -1668,14 +1689,18 @@ HRESULT make_composite(IMoniker *a, IMoniker *b, IMoniker **out)
         }
     }
     l.insert(l.end(), r.begin(), r.end());
-    if (l.empty()) { *out = nullptr; return S_OK; }
-    if (l.size() == 1) { refs.give(l[0]); *out = l[0]; return S_OK; }
+    if (l.empty()) return tt_poke(out, (IMoniker *)nullptr) ? S_OK : E_POINTER;
+    if (l.size() == 1) {
+        if (!tt_poke(out, l[0])) return E_POINTER;
+        refs.give(l[0]);
+        return S_OK;
+    }
     CompositeMoniker *m = new (std::nothrow) CompositeMoniker();
     if (!m) return E_OUTOFMEMORY;
     for (IMoniker *p : l) refs.give(p);
     m->parts = std::move(l);
     m->publish();
-    *out = m;
+    if (!tt_poke(out, static_cast<IMoniker *>(m))) { m->Release(); return E_POINTER; }
     return S_OK;
 }
 
@@ -2196,7 +2221,12 @@ static WINAPI HRESULT tt_MkParseDisplayName(IBindCtx *bc, const WCHAR *name, ULO
     }
     if (!exists) return path.find(u'\\') != ustr::npos ? (HRESULT)0x800401EA /* MK_E_CANTOPENFILE */ : MK_E_SYNTAX;
     size_t at = path.size();
-    if (at == s.size()) { mk_refs.give(m); *eaten = (ULONG)at; *out = m; return S_OK; }
+    if (at == s.size()) {
+        ULONG ue = (ULONG)at;
+        if (!tt_poke(eaten, ue) || !tt_poke(out, m)) return E_POINTER;
+        mk_refs.give(m);
+        return S_OK;
+    }
     /* each "!item" is an item moniker; one composite of all parts (linear in the string) */
     CompositeMoniker *comp = new (std::nothrow) CompositeMoniker();
     if (!comp) return E_OUTOFMEMORY;
@@ -2213,8 +2243,11 @@ static WINAPI HRESULT tt_MkParseDisplayName(IBindCtx *bc, const WCHAR *name, ULO
         at = e;
     }
     comp->publish();
-    *eaten = (ULONG)at;
-    *out = comp;
+    ULONG ue = (ULONG)at;
+    if (!tt_poke(eaten, ue) || !tt_poke(out, static_cast<IMoniker *>(comp))) {
+        comp->Release();
+        return E_POINTER;
+    }
     return S_OK;
 }
 

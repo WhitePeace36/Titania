@@ -386,7 +386,8 @@ static WINAPI HRESULT tt_ReadClassStg(IStorage_ *stg, GUID *clsid)
     STATSTG_ st = {};
     HRESULT hr = E_FAIL;
     { tt::AppCall app; hr = stg->Stat(&st, 1 /* STATFLAG_NONAME */); }
-    *clsid = hr >= 0 ? st.clsid : CLSID_NULL_;
+    GUID res = hr >= 0 ? st.clsid : CLSID_NULL_;
+    if (!tt_poke_copy(clsid, &res, sizeof res)) return E_POINTER_;
     return hr;
 }
 static WINAPI HRESULT tt_WriteClassStg(IStorage_ *stg, const GUID *clsid)
@@ -526,6 +527,8 @@ static WINAPI HRESULT tt_WriteFmtUserTypeStg(IStorage_ *stg, WORD cf, const WCHA
 static WINAPI HRESULT tt_ReadFmtUserTypeStg(IStorage_ *stg, WORD *cf, WCHAR **user_type)
 {
     if (!stg) return E_INVALIDARG_;
+    if (cf && !tt_mem_writable(cf, sizeof(*cf))) return E_INVALIDARG_;
+    if (user_type && !tt_mem_writable(user_type, sizeof(*user_type))) return E_INVALIDARG_;
     if (user_type) *user_type = nullptr;
     reader r;
     HRESULT hr = read_stream(stg, compobj_name, &r.d);
@@ -540,8 +543,17 @@ static WINAPI HRESULT tt_ReadFmtUserTypeStg(IStorage_ *stg, WORD *cf, WCHAR **us
         if (!r.bad) { if (!w.empty()) ut = w; if (wf) fmt = wf; }
     }
     if (r.d.size() < 28) return (HRESULT)0x8003001E;           /* STG_E_READFAULT: not even the header */
-    if (cf) *cf = (WORD)fmt;
-    if (user_type) { *user_type = co_strdup((const WCHAR *)ut.c_str()); if (!*user_type) return E_OUTOFMEMORY_; }
+    WORD wfmt = (WORD)fmt;
+    WCHAR *ut_copy = nullptr;
+    if (user_type) {
+        ut_copy = co_strdup((const WCHAR *)ut.c_str());
+        if (!ut_copy) return E_OUTOFMEMORY_;
+    }
+    if ((cf && !tt_poke_copy(cf, &wfmt, sizeof wfmt)) ||
+        (user_type && !tt_poke_copy(user_type, &ut_copy, sizeof ut_copy))) {
+        if (ut_copy) tt_CoTaskMemFree(ut_copy);
+        return E_POINTER_;
+    }
     return S_OK;
 }
 /* "\1Ole": version 0x02000001, flags (bit 2: convert), link update option, reserved, moniker size */
@@ -586,13 +598,15 @@ static WINAPI HRESULT tt_OleLoadFromStream(IStream_ *stm, const GUID *iid, void 
     if (!stm || !iid || !out || !tt_mem_readable(iid, sizeof(GUID)) || !tt_mem_writable(out, sizeof(void *))) return E_INVALIDARG_;
     *out = nullptr;
     if (!tt_probe_com_iface(stm, 5, true)) return E_INVALIDARG_;
+    GUID want_iid;
+    memcpy(&want_iid, iid, sizeof want_iid);
     GUID clsid;
     FN("ole32", ReadClassStm, HRESULT (WINAPI *)(IStream_ *, GUID *));
     HRESULT hr = ReadClassStm_(stm, &clsid);
     if (hr < 0) return hr;
     tt::IUnknown *obj = nullptr;
     FN("ole32", CoCreateInstance, HRESULT (WINAPI *)(const GUID *, void *, DWORD, const GUID *, void **));
-    hr = CoCreateInstance_(&clsid, nullptr, 0x17 /* CLSCTX_ALL */, iid, (void **)&obj);
+    hr = CoCreateInstance_(&clsid, nullptr, 0x17 /* CLSCTX_ALL */, &want_iid, (void **)&obj);
     if (hr < 0) return hr;
     if (!obj || !tt_probe_com_iface(obj, 3, true)) return (HRESULT)0x8000FFFF;
     tt::CallRefs refs;
@@ -606,8 +620,8 @@ static WINAPI HRESULT tt_OleLoadFromStream(IStream_ *stm, const GUID *iid, void 
         refs.undo(ps);
     }
     if (hr < 0) return hr;
+    if (!tt_poke_copy(out, &obj, sizeof obj)) return E_POINTER_;
     refs.give(obj);
-    *out = obj;
     return S_OK;
 }
 

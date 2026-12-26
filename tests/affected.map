@@ -15662,3 +15662,14 @@ src/wmvcore.cpp                      ^test_h16_mf2_1440\b
 src/mfsource.cpp                     ^test_h16_mf2_1440\b
 src/dshow_classes.cpp                ^test_h16_mf2_1440\b
 tests/test_h16_mf2_1440.c            ^test_h16_mf2_1440\b
+# test_h16_orpc_1440: Hunt-16 ORPC/COM/Post-AppCall/SelfPin/Guest-Heap (H16O-5/8/11, H16N-10, SIB-H16CB-5/19, SIB-H16IO-15/18/19)
+tests/test_h16_orpc_1440.c           ^test_h16_orpc_1440\b
+src/orpc.cpp                         ^test_h16_orpc_1440\b
+src/combase_proxy_ext.cpp            ^test_h16_orpc_1440\b
+src/ole32_ole.cpp                    ^test_h16_orpc_1440\b
+src/ole32_moniker.cpp                ^test_h16_orpc_1440\b
+src/d3dcompiler_link.cpp             ^test_h16_orpc_1440\b
+src/quartz.cpp                       ^test_h16_orpc_1440\b
+src/p3_zero_empty.cpp                ^test_h16_orpc_1440\b
+src/p3_nobuiltin_a.cpp               ^test_h16_orpc_1440\b
+src/p2_security_ext.cpp              ^test_h16_orpc_1440\b
