@@ -13,6 +13,7 @@
 #include "util/guest_copy.h"
 #include "util/code_ptr.h"
 #include "util/guest_probe.h"
+#include "util/peek_len.h"
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
 #include <stdint.h>
@@ -59,8 +60,48 @@ namespace tt_p4_sat {
  * Shared constants & helpers
  * ============================================================================ */
 
-constexpr size_t kMaxDrmStr  = 65536u;
-constexpr size_t kMaxRasStr  = 4096u;
+struct UnboundedStr {};
+constexpr UnboundedStr kUnboundedStr{};
+
+using ::tt_read_guest_wstr;
+using ::tt_read_guest_astr;
+
+static bool tt_read_guest_wstr(const WCHAR *ws, std::u16string &out, UnboundedStr, bool allow_null = true)
+{
+    out.clear();
+    if (!ws) return allow_null;
+    size_t len = 0;
+    if (!tt_peek_len(ws, &len)) return false;
+    size_t bytes = 0, probe = 0;
+    if (!tt::checked_mul(len, sizeof(WCHAR), &bytes)) return false;
+    if (bytes) {
+        if (!tt::checked_add(bytes, sizeof(WCHAR) + 64u, &probe)) return false;
+        void *volatile p = malloc(probe);
+        if (!p) return false;
+        free(p);
+    }
+    out.resize(len);
+    if (bytes && !tt_peek_copy(out.data(), ws, bytes)) { out.clear(); return false; }
+    return true;
+}
+
+static bool tt_read_guest_astr(const char *s, std::string &out, UnboundedStr, bool allow_null = true)
+{
+    out.clear();
+    if (!s) return allow_null;
+    size_t len = 0;
+    if (!tt_peek_len(s, &len)) return false;
+    if (len) {
+        size_t probe = 0;
+        if (!tt::checked_add(len, 65u, &probe)) return false;
+        void *volatile p = malloc(probe);
+        if (!p) return false;
+        free(p);
+    }
+    out.resize(len);
+    if (len && !tt_peek_copy(out.data(), s, len)) { out.clear(); return false; }
+    return true;
+}
 
 /* AD RMS HRESULTs (msdrmerror.h) */
 constexpr HRESULT E_DRM_INVALID_LICENSE_                = (HRESULT)0x8004CF00u;
@@ -380,7 +421,6 @@ static std::shared_ptr<DrmXmlNode> drm_parse_xml(const std::u16string &xml)
             stack.back()->children.push_back(node);
         }
         if (!self_close) {
-            if (stack.size() >= 128u) return nullptr;
             stack.push_back(node);
         }
     }
@@ -866,9 +906,9 @@ static WINAPI HRESULT tt_DRMInitEnvironment(UINT eSecurityProviderType, UINT eSp
         return E_INVALIDARG;
     if (eSecurityProviderType != 0u || eSpecification > 1u) return E_INVALIDARG;
     std::u16string sp, mf, mc;
-    if (!tt_read_guest_wstr(wszSecurityProvider, sp, kMaxDrmStr, true) ||
-        !tt_read_guest_wstr(wszManifestCredentials, mf, kMaxDrmStr, true) ||
-        !tt_read_guest_wstr(wszMachineCredentials, mc, kMaxDrmStr, true))
+    if (!tt_read_guest_wstr(wszSecurityProvider, sp, kUnboundedStr, true) ||
+        !tt_read_guest_wstr(wszManifestCredentials, mf, kUnboundedStr, true) ||
+        !tt_read_guest_wstr(wszMachineCredentials, mc, kUnboundedStr, true))
         return E_INVALIDARG;
 
     auto env = try_shared<DrmEnvObj>();
@@ -942,7 +982,7 @@ static WINAPI HRESULT tt_DRMDuplicateEnvironmentHandle(DRMENVHANDLE_ hToCopy, DR
 
 static WINAPI HRESULT tt_DRMCheckSecurity(DRMENVHANDLE_ hEnv, UINT cLevel)
 {
-    if (cLevel > 1000u) return E_INVALIDARG;
+    (void)cLevel;
     tt::ScopedLock g(g_msdrm_lock);
     auto it = g_msdrm_handles.find(hEnv);
     if (it == g_msdrm_handles.end() || it->second.kind != DrmHandleKind::Env)
@@ -953,7 +993,7 @@ static WINAPI HRESULT tt_DRMCheckSecurity(DRMENVHANDLE_ hEnv, UINT cLevel)
 static WINAPI HRESULT tt_DRMRegisterRevocationList(DRMENVHANDLE_ hEnv, WCHAR *wszRevocationList)
 {
     std::u16string rl;
-    if (!tt_read_guest_wstr(wszRevocationList, rl, kMaxDrmStr, true)) return E_INVALIDARG;
+    if (!tt_read_guest_wstr(wszRevocationList, rl, kUnboundedStr, true)) return E_INVALIDARG;
     tt::ScopedLock g(g_msdrm_lock);
     auto it = g_msdrm_handles.find(hEnv);
     if (it == g_msdrm_handles.end() || it->second.kind != DrmHandleKind::Env)
@@ -966,7 +1006,7 @@ static WINAPI HRESULT tt_DRMGetEnvironmentInfo(DRMENVHANDLE_ handle, WCHAR *wszA
                                                UINT *peEncoding, UINT *pcBuffer, BYTE *pbBuffer)
 {
     std::u16string attr;
-    if (!tt_read_guest_wstr(wszAttribute, attr, kMaxDrmStr, false) || attr.empty()) return E_INVALIDARG;
+    if (!tt_read_guest_wstr(wszAttribute, attr, kUnboundedStr, false) || attr.empty()) return E_INVALIDARG;
     if (!peEncoding || !tt_mem_writable(peEncoding, sizeof(UINT)) || !pcBuffer) return E_INVALIDARG;
     std::shared_ptr<DrmEnvObj> env;
     {
@@ -1043,8 +1083,8 @@ static WINAPI HRESULT tt_DRMLoadLibrary(DRMENVHANDLE_ hEnv, UINT eSpecification,
     if (!phLibrary || !tt_mem_writable(phLibrary, sizeof(DRMHANDLE_)) || eSpecification > 1u)
         return E_INVALIDARG;
     std::u16string prov, creds;
-    if (!tt_read_guest_wstr(wszLibraryProvider, prov, kMaxDrmStr, false) || prov.empty() ||
-        !tt_read_guest_wstr(wszCredentials, creds, kMaxDrmStr, true))
+    if (!tt_read_guest_wstr(wszLibraryProvider, prov, kUnboundedStr, false) || prov.empty() ||
+        !tt_read_guest_wstr(wszCredentials, creds, kUnboundedStr, true))
         return E_INVALIDARG;
     DRMHANDLE_ out = 0;
     {
@@ -1072,7 +1112,7 @@ static WINAPI HRESULT tt_DRMGetProcAddress(DRMHANDLE_ hLibrary, WCHAR *wszProcNa
     void *nullp = nullptr;
     memcpy(ppfnProcAddress, &nullp, sizeof(nullp));
     std::u16string proc;
-    if (!tt_read_guest_wstr(wszProcName, proc, kMaxDrmStr, false) || proc.empty()) return E_INVALIDARG;
+    if (!tt_read_guest_wstr(wszProcName, proc, kUnboundedStr, false) || proc.empty()) return E_INVALIDARG;
     {
         tt::ScopedLock g(g_msdrm_lock);
         auto it = g_msdrm_handles.find(hLibrary);
@@ -1117,15 +1157,15 @@ static WINAPI HRESULT tt_DRMCreateEnablingPrincipal(DRMENVHANDLE_ hEnv, DRMHANDL
 {
     if (!pHEnablingPrincipal || !tt_mem_writable(pHEnablingPrincipal, sizeof(DRMHANDLE_))) return E_INVALIDARG;
     std::u16string obj, creds, id_type, id_val;
-    if (!tt_read_guest_wstr(wszObject, obj, kMaxDrmStr, false) || obj.empty() ||
-        !tt_read_guest_wstr(wszCredentials, creds, kMaxDrmStr, false) || creds.empty())
+    if (!tt_read_guest_wstr(wszObject, obj, kUnboundedStr, false) || obj.empty() ||
+        !tt_read_guest_wstr(wszCredentials, creds, kUnboundedStr, false) || creds.empty())
         return E_INVALIDARG;
     if (!pidPrincipal || !tt_mem_readable(pidPrincipal, sizeof(DRMID_))) return E_INVALIDARG;
     DRMID_ pid{};
     memcpy(&pid, pidPrincipal, sizeof(pid));
     if (pid.uVersion != 0u) return E_DRM_INVALID_VERSION_;
-    if (!tt_read_guest_wstr(pid.wszIDType, id_type, kMaxDrmStr, true) ||
-        !tt_read_guest_wstr(pid.wszID, id_val, kMaxDrmStr, true))
+    if (!tt_read_guest_wstr(pid.wszIDType, id_type, kUnboundedStr, true) ||
+        !tt_read_guest_wstr(pid.wszID, id_val, kUnboundedStr, true))
         return E_INVALIDARG;
 
     DRMHANDLE_ out = 0;
@@ -1155,7 +1195,7 @@ static WINAPI HRESULT tt_DRMAttest(DRMHANDLE_ hEnablingPrincipal, WCHAR *wszData
                                    UINT *pcStrLen, WCHAR *wszAttestedBlob)
 {
     std::u16string data;
-    if (!tt_read_guest_wstr(wszData, data, kMaxDrmStr, false) || data.empty()) return E_INVALIDARG;
+    if (!tt_read_guest_wstr(wszData, data, kUnboundedStr, false) || data.empty()) return E_INVALIDARG;
     if (eType > 1u || !pcStrLen) return E_INVALIDARG;
     std::shared_ptr<DrmPrincipalObj> pr;
     {
@@ -1180,7 +1220,7 @@ static WINAPI HRESULT tt_DRMVerify(WCHAR *wszData, UINT *pcStrLenAttestedData, W
                                    UINT *pcManifestChain, WCHAR *wszManifestChain)
 {
     std::u16string blob;
-    if (!tt_read_guest_wstr(wszData, blob, kMaxDrmStr, false) || blob.empty()) return E_INVALIDARG;
+    if (!tt_read_guest_wstr(wszData, blob, kUnboundedStr, false) || blob.empty()) return E_INVALIDARG;
     auto root = drm_parse_xml(blob);
     if (!root || !tt_u16_ieq(root->tag, u"ATTESTATION")) return E_DRM_INVALID_LICENSE_;
 
@@ -1221,12 +1261,12 @@ static WINAPI HRESULT tt_DRMCreateBoundLicense(DRMENVHANDLE_ hEnv, DRMBOUNDLICEN
     if (params.uVersion > 1u) return E_DRM_INVALID_VERSION_;
 
     std::u16string chain, req_rights, req_group, res_type, res_id, def_creds;
-    if (!tt_read_guest_wstr(wszLicenseChain, chain, kMaxDrmStr, false) || chain.empty() ||
-        !tt_read_guest_wstr(params.wszRightsRequested, req_rights, kMaxDrmStr, true) ||
-        !tt_read_guest_wstr(params.wszRightsGroup, req_group, kMaxDrmStr, true) ||
-        !tt_read_guest_wstr(params.idResource.wszIDType, res_type, kMaxDrmStr, true) ||
-        !tt_read_guest_wstr(params.idResource.wszID, res_id, kMaxDrmStr, true) ||
-        !tt_read_guest_wstr(params.wszDefaultEnablingPrincipalCredentials, def_creds, kMaxDrmStr, true))
+    if (!tt_read_guest_wstr(wszLicenseChain, chain, kUnboundedStr, false) || chain.empty() ||
+        !tt_read_guest_wstr(params.wszRightsRequested, req_rights, kUnboundedStr, true) ||
+        !tt_read_guest_wstr(params.wszRightsGroup, req_group, kUnboundedStr, true) ||
+        !tt_read_guest_wstr(params.idResource.wszIDType, res_type, kUnboundedStr, true) ||
+        !tt_read_guest_wstr(params.idResource.wszID, res_id, kUnboundedStr, true) ||
+        !tt_read_guest_wstr(params.wszDefaultEnablingPrincipalCredentials, def_creds, kUnboundedStr, true))
         return E_INVALIDARG;
 
     auto parsed = drm_parse_xml(chain);
@@ -1312,7 +1352,7 @@ static WINAPI HRESULT tt_DRMGetBoundLicenseAttributeCount(DRMHANDLE_ hQueryRoot,
                                                           UINT *pcAttributes)
 {
     std::u16string attr;
-    if (!tt_read_guest_wstr(wszAttribute, attr, kMaxDrmStr, false) || attr.empty() ||
+    if (!tt_read_guest_wstr(wszAttribute, attr, kUnboundedStr, false) || attr.empty() ||
         !pcAttributes || !tt_mem_writable(pcAttributes, sizeof(UINT)))
         return E_INVALIDARG;
     std::shared_ptr<DrmBoundNode> node;
@@ -1336,7 +1376,7 @@ static WINAPI HRESULT tt_DRMGetBoundLicenseAttribute(DRMHANDLE_ hQueryRoot, WCHA
                                                      BYTE *pbBuffer)
 {
     std::u16string attr;
-    if (!tt_read_guest_wstr(wszAttribute, attr, kMaxDrmStr, false) || attr.empty() ||
+    if (!tt_read_guest_wstr(wszAttribute, attr, kUnboundedStr, false) || attr.empty() ||
         !peEncoding || !tt_mem_writable(peEncoding, sizeof(UINT)) || !pcBuffer)
         return E_INVALIDARG;
     std::shared_ptr<DrmBoundNode> node;
@@ -1354,7 +1394,7 @@ static WINAPI HRESULT tt_DRMGetBoundLicenseObjectCount(DRMHANDLE_ hQueryRoot, WC
                                                        UINT *pcSubObject)
 {
     std::u16string sub;
-    if (!tt_read_guest_wstr(wszSubObjectType, sub, kMaxDrmStr, false) || sub.empty() ||
+    if (!tt_read_guest_wstr(wszSubObjectType, sub, kUnboundedStr, false) || sub.empty() ||
         !pcSubObject || !tt_mem_writable(pcSubObject, sizeof(UINT)))
         return E_INVALIDARG;
     std::shared_ptr<DrmBoundNode> node;
@@ -1377,7 +1417,7 @@ static WINAPI HRESULT tt_DRMGetBoundLicenseObject(DRMHANDLE_ hQueryRoot, WCHAR *
                                                   UINT iWhich, DRMHANDLE_ *phSubObject)
 {
     std::u16string sub;
-    if (!tt_read_guest_wstr(wszSubObjectType, sub, kMaxDrmStr, false) || sub.empty() ||
+    if (!tt_read_guest_wstr(wszSubObjectType, sub, kUnboundedStr, false) || sub.empty() ||
         !phSubObject || !tt_mem_writable(phSubObject, sizeof(DRMHANDLE_)))
         return E_INVALIDARG;
     DRMHANDLE_ out = 0;
@@ -1409,8 +1449,8 @@ static HRESULT drm_create_crypto(DRMHANDLE_ hBoundLicense, WCHAR *wszRight, DRMH
 {
     if (!phCrypto || !tt_mem_writable(phCrypto, sizeof(DRMHANDLE_))) return E_INVALIDARG;
     std::u16string right, plug;
-    if (!tt_read_guest_wstr(wszRight, right, kMaxDrmStr, false) || right.empty() ||
-        !tt_read_guest_wstr(wszAuxPlug, plug, kMaxDrmStr, true))
+    if (!tt_read_guest_wstr(wszRight, right, kUnboundedStr, false) || right.empty() ||
+        !tt_read_guest_wstr(wszAuxPlug, plug, kUnboundedStr, true))
         return E_INVALIDARG;
     DRMHANDLE_ out = 0;
     {
@@ -1527,7 +1567,7 @@ static WINAPI HRESULT tt_DRMGetInfo(DRMHANDLE_ handle, WCHAR *wszAttribute, UINT
                                     UINT *pcBuffer, BYTE *pbBuffer)
 {
     std::u16string attr;
-    if (!tt_read_guest_wstr(wszAttribute, attr, kMaxDrmStr, false) || attr.empty() ||
+    if (!tt_read_guest_wstr(wszAttribute, attr, kUnboundedStr, false) || attr.empty() ||
         !peEncoding || !tt_mem_writable(peEncoding, sizeof(UINT)) || !pcBuffer)
         return E_INVALIDARG;
     DrmHandleRec rec{};
@@ -1569,8 +1609,8 @@ static WINAPI HRESULT tt_DRMCreateClientSession(DRMCALLBACK_ pfnCallback, UINT u
     if (uCallbackVersion != 0u) return E_DRM_INVALID_VERSION_;
     if (pfnCallback && !tt_code_callable((const void *)pfnCallback)) return E_INVALIDARG;
     std::u16string gpt, gid;
-    if (!tt_read_guest_wstr(wszGroupIDProviderType, gpt, kMaxDrmStr, false) || gpt.empty() ||
-        !tt_read_guest_wstr(wszGroupID, gid, kMaxDrmStr, true))
+    if (!tt_read_guest_wstr(wszGroupIDProviderType, gpt, kUnboundedStr, false) || gpt.empty() ||
+        !tt_read_guest_wstr(wszGroupID, gid, kUnboundedStr, true))
         return E_INVALIDARG;
 
     auto sess = try_shared<DrmSessionObj>();
@@ -1601,7 +1641,7 @@ static WINAPI HRESULT tt_DRMCreateLicenseStorageSession(DRMENVHANDLE_ hEnv, DRMH
     if (!phLicenseStorage || !tt_mem_writable(phLicenseStorage, sizeof(DRMHSESSION_))) return E_INVALIDARG;
     if (uFlags != 0u) return E_INVALIDARG;
     std::u16string il;
-    if (!tt_read_guest_wstr(wszIssuanceLicense, il, kMaxDrmStr, false) || il.empty()) return E_INVALIDARG;
+    if (!tt_read_guest_wstr(wszIssuanceLicense, il, kUnboundedStr, false) || il.empty()) return E_INVALIDARG;
 
     DRMHSESSION_ out = 0;
     {
@@ -1667,8 +1707,8 @@ static WINAPI HRESULT tt_DRMActivate(DRMHSESSION_ hClient, UINT uFlags, UINT uLa
         memcpy(&asi, pActServInfo, sizeof(asi));
         if (asi.uVersion != 0u) return E_DRM_INVALID_VERSION_;
         std::u16string pk, url;
-        if (!tt_read_guest_wstr(asi.wszPubKey, pk, kMaxDrmStr, true) ||
-            !tt_read_guest_wstr(asi.wszURL, url, kMaxDrmStr, true))
+        if (!tt_read_guest_wstr(asi.wszPubKey, pk, kUnboundedStr, true) ||
+            !tt_read_guest_wstr(asi.wszURL, url, kUnboundedStr, true))
             return E_INVALIDARG;
     }
     DRMCALLBACK_ cb = nullptr;
@@ -1714,7 +1754,7 @@ static WINAPI HRESULT tt_DRMGetServiceLocation(DRMHSESSION_ hClient, UINT uServi
 {
     if (!puServiceURLLength || uServiceType > 4u || uServiceLocation > 2u) return E_INVALIDARG;
     std::u16string il;
-    if (!tt_read_guest_wstr(wszIssuanceLicense, il, kMaxDrmStr, true)) return E_INVALIDARG;
+    if (!tt_read_guest_wstr(wszIssuanceLicense, il, kUnboundedStr, true)) return E_INVALIDARG;
     {
         tt::ScopedLock g(g_msdrm_lock);
         auto it = g_msdrm_handles.find(hClient);
@@ -1742,7 +1782,7 @@ static WINAPI HRESULT tt_DRMAddLicense(DRMHSESSION_ hLicenseStorage, UINT uFlags
 {
     if (uFlags > 1u) return E_INVALIDARG;
     std::u16string lic;
-    if (!tt_read_guest_wstr(wszLicense, lic, kMaxDrmStr, false) || lic.empty()) return E_INVALIDARG;
+    if (!tt_read_guest_wstr(wszLicense, lic, kUnboundedStr, false) || lic.empty()) return E_INVALIDARG;
     tt::ScopedLock g(g_msdrm_lock);
     auto it = g_msdrm_handles.find(hLicenseStorage);
     if (it == g_msdrm_handles.end() || !drm_is_session_handle(it->second.kind))
@@ -1762,7 +1802,7 @@ static WINAPI HRESULT tt_DRMAddLicense(DRMHSESSION_ hLicenseStorage, UINT uFlags
 static WINAPI HRESULT tt_DRMDeleteLicense(DRMHSESSION_ hSession, WCHAR *wszLicenseId)
 {
     std::u16string lid;
-    if (!tt_read_guest_wstr(wszLicenseId, lid, kMaxDrmStr, false) || lid.empty()) return E_INVALIDARG;
+    if (!tt_read_guest_wstr(wszLicenseId, lid, kUnboundedStr, false) || lid.empty()) return E_INVALIDARG;
     tt::ScopedLock g(g_msdrm_lock);
     auto it = g_msdrm_handles.find(hSession);
     if (it == g_msdrm_handles.end() || !drm_is_session_handle(it->second.kind))
@@ -1807,10 +1847,10 @@ static WINAPI HRESULT tt_DRMAcquireLicense(DRMHSESSION_ hSession, UINT uFlags, W
 {
     (void)uFlags;
     std::u16string gic, rr, cd, url;
-    if (!tt_read_guest_wstr(wszGroupIdentityCredential, gic, kMaxDrmStr, true) ||
-        !tt_read_guest_wstr(wszRequestedRights, rr, kMaxDrmStr, true) ||
-        !tt_read_guest_wstr(wszCustomData, cd, kMaxDrmStr, true) ||
-        !tt_read_guest_wstr(wszURL, url, kMaxDrmStr, true))
+    if (!tt_read_guest_wstr(wszGroupIdentityCredential, gic, kUnboundedStr, true) ||
+        !tt_read_guest_wstr(wszRequestedRights, rr, kUnboundedStr, true) ||
+        !tt_read_guest_wstr(wszCustomData, cd, kUnboundedStr, true) ||
+        !tt_read_guest_wstr(wszURL, url, kUnboundedStr, true))
         return E_INVALIDARG;
     DRMCALLBACK_ cb = nullptr;
     {
@@ -1828,8 +1868,8 @@ static WINAPI HRESULT tt_DRMAcquireAdvisories(DRMHSESSION_ hLicenseStorage, WCHA
                                               WCHAR *wszURL, void *pvContext)
 {
     std::u16string lic, url;
-    if (!tt_read_guest_wstr(wszLicense, lic, kMaxDrmStr, false) || lic.empty() ||
-        !tt_read_guest_wstr(wszURL, url, kMaxDrmStr, true))
+    if (!tt_read_guest_wstr(wszLicense, lic, kUnboundedStr, false) || lic.empty() ||
+        !tt_read_guest_wstr(wszURL, url, kUnboundedStr, true))
         return E_INVALIDARG;
     DRMCALLBACK_ cb = nullptr;
     {
@@ -1850,7 +1890,7 @@ static WINAPI HRESULT tt_DRMAcquireIssuanceLicenseTemplate(DRMHSESSION_ hClient,
     if (pvReserved != nullptr || cReserved != 0u || pwszReserved != nullptr) return E_INVALIDARG;
     (void)uFlags;
     std::u16string url;
-    if (!tt_read_guest_wstr(wszURL, url, kMaxDrmStr, true)) return E_INVALIDARG;
+    if (!tt_read_guest_wstr(wszURL, url, kUnboundedStr, true)) return E_INVALIDARG;
     DRMCALLBACK_ cb = nullptr;
     {
         tt::ScopedLock g(g_msdrm_lock);
@@ -1866,7 +1906,7 @@ static WINAPI HRESULT tt_DRMAcquireIssuanceLicenseTemplate(DRMHSESSION_ hClient,
 static WINAPI HRESULT tt___AddMachineCertToLicenseStore(DRMHSESSION_ hSession, WCHAR *wszCert, UINT uFlags)
 {
     std::u16string cert;
-    if (!tt_read_guest_wstr(wszCert, cert, kMaxDrmStr, false) || cert.empty()) return E_INVALIDARG;
+    if (!tt_read_guest_wstr(wszCert, cert, kUnboundedStr, false) || cert.empty()) return E_INVALIDARG;
     tt::ScopedLock g(g_msdrm_lock);
     if (hSession != 0) {
         auto it = g_msdrm_handles.find(hSession);
@@ -1915,9 +1955,9 @@ static WINAPI HRESULT tt_DRMCreateUser(WCHAR *wszUserName, WCHAR *wszUserId, WCH
 {
     if (!phUser || !tt_mem_writable(phUser, sizeof(DRMPUBHANDLE_))) return E_INVALIDARG;
     std::u16string name, id, idt;
-    if (!tt_read_guest_wstr(wszUserName, name, kMaxDrmStr, false) || name.empty() ||
-        !tt_read_guest_wstr(wszUserId, id, kMaxDrmStr, true) ||
-        !tt_read_guest_wstr(wszUserIdType, idt, kMaxDrmStr, true))
+    if (!tt_read_guest_wstr(wszUserName, name, kUnboundedStr, false) || name.empty() ||
+        !tt_read_guest_wstr(wszUserId, id, kUnboundedStr, true) ||
+        !tt_read_guest_wstr(wszUserIdType, idt, kUnboundedStr, true))
         return E_INVALIDARG;
     auto u = try_shared<DrmUserObj>();
     if (!u) return E_OUTOFMEMORY;
@@ -1963,8 +2003,7 @@ static WINAPI HRESULT tt_DRMCreateRight(WCHAR *wszRightName, SYSTEMTIME_ *pstFro
 {
     if (!phRight || !tt_mem_writable(phRight, sizeof(DRMPUBHANDLE_))) return E_INVALIDARG;
     std::u16string name;
-    if (!tt_read_guest_wstr(wszRightName, name, kMaxDrmStr, false) || name.empty()) return E_INVALIDARG;
-    if (cExtendedInfo > 256u) return E_INVALIDARG;
+    if (!tt_read_guest_wstr(wszRightName, name, kUnboundedStr, false) || name.empty()) return E_INVALIDARG;
 
     auto r = try_shared<DrmRightObj>();
     if (!r) return E_OUTOFMEMORY;
@@ -1985,8 +2024,8 @@ static WINAPI HRESULT tt_DRMCreateRight(WCHAR *wszRightName, SYSTEMTIME_ *pstFro
             memcpy(&kn, pwszExtendedInfoName + i, sizeof(kn));
             memcpy(&kv, pwszExtendedInfoValue + i, sizeof(kv));
             std::u16string sk, sv;
-            if (!tt_read_guest_wstr(kn, sk, kMaxDrmStr, false) || sk.empty() ||
-                !tt_read_guest_wstr(kv, sv, kMaxDrmStr, true))
+            if (!tt_read_guest_wstr(kn, sk, kUnboundedStr, false) || sk.empty() ||
+                !tt_read_guest_wstr(kv, sv, kUnboundedStr, true))
                 return E_INVALIDARG;
             r->ext_info.emplace_back(std::move(sk), std::move(sv));
         }
@@ -2056,9 +2095,9 @@ static WINAPI HRESULT tt_DRMCreateIssuanceLicense(SYSTEMTIME_ *pstTimeFrom, SYST
         !drm_read_opt_systime(pstTimeUntil, &il->until, &il->has_until))
         return E_DRM_INVALID_TIMEINFO_;
     std::u16string tmpl;
-    if (!tt_read_guest_wstr(wszReferralInfoName, il->referral_name, kMaxDrmStr, true) ||
-        !tt_read_guest_wstr(wszReferralInfoURL, il->referral_url, kMaxDrmStr, true) ||
-        !tt_read_guest_wstr(wszIssuanceLicense, tmpl, kMaxDrmStr, true))
+    if (!tt_read_guest_wstr(wszReferralInfoName, il->referral_name, kUnboundedStr, true) ||
+        !tt_read_guest_wstr(wszReferralInfoURL, il->referral_url, kUnboundedStr, true) ||
+        !tt_read_guest_wstr(wszIssuanceLicense, tmpl, kUnboundedStr, true))
         return E_INVALIDARG;
 
     DRMPUBHANDLE_ out = 0;
@@ -2170,12 +2209,12 @@ static WINAPI HRESULT tt_DRMSetMetaData(DRMPUBHANDLE_ hIssuanceLicense, WCHAR *w
                                         WCHAR *wszContentType, WCHAR *wszContentName)
 {
     std::u16string cid, cidt, sku, skut, ct, cn;
-    if (!tt_read_guest_wstr(wszContentId, cid, kMaxDrmStr, false) || cid.empty() ||
-        !tt_read_guest_wstr(wszContentIdType, cidt, kMaxDrmStr, false) || cidt.empty() ||
-        !tt_read_guest_wstr(wszSKUId, sku, kMaxDrmStr, true) ||
-        !tt_read_guest_wstr(wszSKUIdType, skut, kMaxDrmStr, true) ||
-        !tt_read_guest_wstr(wszContentType, ct, kMaxDrmStr, true) ||
-        !tt_read_guest_wstr(wszContentName, cn, kMaxDrmStr, true))
+    if (!tt_read_guest_wstr(wszContentId, cid, kUnboundedStr, false) || cid.empty() ||
+        !tt_read_guest_wstr(wszContentIdType, cidt, kUnboundedStr, false) || cidt.empty() ||
+        !tt_read_guest_wstr(wszSKUId, sku, kUnboundedStr, true) ||
+        !tt_read_guest_wstr(wszSKUIdType, skut, kUnboundedStr, true) ||
+        !tt_read_guest_wstr(wszContentType, ct, kUnboundedStr, true) ||
+        !tt_read_guest_wstr(wszContentName, cn, kUnboundedStr, true))
         return E_INVALIDARG;
     tt::ScopedLock g(g_msdrm_lock);
     auto it = g_msdrm_handles.find(hIssuanceLicense);
@@ -2225,8 +2264,8 @@ static WINAPI HRESULT tt_DRMSetApplicationSpecificData(DRMPUBHANDLE_ hIssuanceLi
                                                        WCHAR *wszName, WCHAR *wszValue)
 {
     std::u16string name, val;
-    if (!tt_read_guest_wstr(wszName, name, kMaxDrmStr, false) || name.empty() ||
-        (!fDelete && (!tt_read_guest_wstr(wszValue, val, kMaxDrmStr, true))))
+    if (!tt_read_guest_wstr(wszName, name, kUnboundedStr, false) || name.empty() ||
+        (!fDelete && (!tt_read_guest_wstr(wszValue, val, kUnboundedStr, true))))
         return E_INVALIDARG;
     tt::ScopedLock g(g_msdrm_lock);
     auto it = g_msdrm_handles.find(hIssuanceLicense);
@@ -2267,8 +2306,8 @@ static WINAPI HRESULT tt_DRMSetNameAndDescription(DRMPUBHANDLE_ hIssuanceLicense
                                                   WCHAR *wszName, WCHAR *wszDescription)
 {
     std::u16string name, desc;
-    if (!fDelete && (!tt_read_guest_wstr(wszName, name, kMaxDrmStr, false) || name.empty() ||
-                     !tt_read_guest_wstr(wszDescription, desc, kMaxDrmStr, false)))
+    if (!fDelete && (!tt_read_guest_wstr(wszName, name, kUnboundedStr, false) || name.empty() ||
+                     !tt_read_guest_wstr(wszDescription, desc, kUnboundedStr, false)))
         return E_INVALIDARG;
     tt::ScopedLock g(g_msdrm_lock);
     auto it = g_msdrm_handles.find(hIssuanceLicense);
@@ -2317,11 +2356,11 @@ static WINAPI HRESULT tt_DRMSetRevocationPoint(DRMPUBHANDLE_ hIssuanceLicense, B
     SYSTEMTIME_ freq{};
     bool has_freq = false;
     if (!fDelete) {
-        if (!tt_read_guest_wstr(wszId, id, kMaxDrmStr, false) || id.empty() ||
-            !tt_read_guest_wstr(wszIdType, idt, kMaxDrmStr, false) || idt.empty() ||
-            !tt_read_guest_wstr(wszURL, url, kMaxDrmStr, false) || url.empty() ||
-            !tt_read_guest_wstr(wszName, name, kMaxDrmStr, true) ||
-            !tt_read_guest_wstr(wszPublicKey, pk, kMaxDrmStr, false) || pk.empty())
+        if (!tt_read_guest_wstr(wszId, id, kUnboundedStr, false) || id.empty() ||
+            !tt_read_guest_wstr(wszIdType, idt, kUnboundedStr, false) || idt.empty() ||
+            !tt_read_guest_wstr(wszURL, url, kUnboundedStr, false) || url.empty() ||
+            !tt_read_guest_wstr(wszName, name, kUnboundedStr, true) ||
+            !tt_read_guest_wstr(wszPublicKey, pk, kUnboundedStr, false) || pk.empty())
             return E_INVALIDARG;
         if (!drm_read_opt_duration(pstFrequency, &freq, &has_freq)) return E_DRM_INVALID_TIMEINFO_;
     }
@@ -2386,16 +2425,21 @@ static WINAPI HRESULT tt_DRMSetUsagePolicy(DRMPUBHANDLE_ hIssuanceLicense, UINT 
     DrmUsagePolicyEntry e{};
     e.type = eUsagePolicyType;
     e.exclusion = fExclusion ? TRUE : FALSE;
-    if (!tt_read_guest_wstr(wszName, e.name, kMaxDrmStr, true) ||
-        !tt_read_guest_wstr(wszMinVersion, e.min_ver, kMaxDrmStr, true) ||
-        !tt_read_guest_wstr(wszMaxVersion, e.max_ver, kMaxDrmStr, true) ||
-        !tt_read_guest_wstr(wszPublicKey, e.pub_key, kMaxDrmStr, true) ||
-        !tt_read_guest_wstr(wszDigestAlgorithm, e.digest_alg, kMaxDrmStr, true))
+    if (!tt_read_guest_wstr(wszName, e.name, kUnboundedStr, true) ||
+        !tt_read_guest_wstr(wszMinVersion, e.min_ver, kUnboundedStr, true) ||
+        !tt_read_guest_wstr(wszMaxVersion, e.max_ver, kUnboundedStr, true) ||
+        !tt_read_guest_wstr(wszPublicKey, e.pub_key, kUnboundedStr, true) ||
+        !tt_read_guest_wstr(wszDigestAlgorithm, e.digest_alg, kUnboundedStr, true))
         return E_INVALIDARG;
     if (cbDigest > 0) {
-        if (!pbDigest || cbDigest > 4096u || !tt_mem_readable(pbDigest, cbDigest)) return E_INVALIDARG;
+        if (!pbDigest) return E_INVALIDARG;
+        size_t probe = 0;
+        if (!tt::checked_add((size_t)cbDigest, 64u, &probe)) return E_OUTOFMEMORY;
+        void *volatile p = malloc(probe);
+        if (!p) return E_OUTOFMEMORY;
+        free(p);
         e.digest.resize(cbDigest);
-        memcpy(e.digest.data(), pbDigest, cbDigest);
+        if (!tt_peek_copy(e.digest.data(), pbDigest, cbDigest)) return E_INVALIDARG;
     }
     tt::ScopedLock g(g_msdrm_lock);
     auto it = g_msdrm_handles.find(hIssuanceLicense);
@@ -2564,9 +2608,9 @@ static WINAPI HRESULT tt_DRMGetSignedIssuanceLicense(DRMENVHANDLE_ hEnv, DRMPUBH
     if (!pfnCallback || !tt_code_callable((const void *)pfnCallback)) return E_INVALIDARG;
     if (cbSymKey > 0 && (!pbSymKey || !tt_mem_readable(pbSymKey, cbSymKey))) return E_INVALIDARG;
     std::u16string skt, clc, url;
-    if (!tt_read_guest_wstr(wszSymKeyType, skt, kMaxDrmStr, true) ||
-        !tt_read_guest_wstr(wszClientLicensorCertificate, clc, kMaxDrmStr, true) ||
-        !tt_read_guest_wstr(wszURL, url, kMaxDrmStr, true))
+    if (!tt_read_guest_wstr(wszSymKeyType, skt, kUnboundedStr, true) ||
+        !tt_read_guest_wstr(wszClientLicensorCertificate, clc, kUnboundedStr, true) ||
+        !tt_read_guest_wstr(wszURL, url, kUnboundedStr, true))
         return E_INVALIDARG;
     (void)uFlags;
 
@@ -2618,7 +2662,7 @@ static WINAPI HRESULT tt_DRMParseUnboundLicense(WCHAR *wszCertificate, DRMQUERYH
 {
     if (!phQueryRoot || !tt_mem_writable(phQueryRoot, sizeof(DRMQUERYHANDLE_))) return E_INVALIDARG;
     std::u16string cert;
-    if (!tt_read_guest_wstr(wszCertificate, cert, kMaxDrmStr, false) || cert.empty()) return E_INVALIDARG;
+    if (!tt_read_guest_wstr(wszCertificate, cert, kUnboundedStr, false) || cert.empty()) return E_INVALIDARG;
     auto root = drm_parse_xml(cert);
     if (!root) return E_DRM_INVALID_LICENSE_;
 
@@ -2648,7 +2692,7 @@ static WINAPI HRESULT tt_DRMGetUnboundLicenseObjectCount(DRMQUERYHANDLE_ hQueryR
                                                          UINT *pcSubObjects)
 {
     std::u16string sub;
-    if (!tt_read_guest_wstr(wszSubObjectType, sub, kMaxDrmStr, false) || sub.empty() ||
+    if (!tt_read_guest_wstr(wszSubObjectType, sub, kUnboundedStr, false) || sub.empty() ||
         !pcSubObjects || !tt_mem_writable(pcSubObjects, sizeof(UINT)))
         return E_INVALIDARG;
     std::shared_ptr<DrmXmlNode> node;
@@ -2671,7 +2715,7 @@ static WINAPI HRESULT tt_DRMGetUnboundLicenseObject(DRMQUERYHANDLE_ hQueryRoot, 
                                                     UINT iIndex, DRMQUERYHANDLE_ *phSubQuery)
 {
     std::u16string sub;
-    if (!tt_read_guest_wstr(wszSubObjectType, sub, kMaxDrmStr, false) || sub.empty() ||
+    if (!tt_read_guest_wstr(wszSubObjectType, sub, kUnboundedStr, false) || sub.empty() ||
         !phSubQuery || !tt_mem_writable(phSubQuery, sizeof(DRMQUERYHANDLE_)))
         return E_INVALIDARG;
     DRMQUERYHANDLE_ out = 0;
@@ -2702,7 +2746,7 @@ static WINAPI HRESULT tt_DRMGetUnboundLicenseAttributeCount(DRMQUERYHANDLE_ hQue
                                                             UINT *pcAttributes)
 {
     std::u16string attr;
-    if (!tt_read_guest_wstr(wszAttributeType, attr, kMaxDrmStr, false) || attr.empty() ||
+    if (!tt_read_guest_wstr(wszAttributeType, attr, kUnboundedStr, false) || attr.empty() ||
         !pcAttributes || !tt_mem_writable(pcAttributes, sizeof(UINT)))
         return E_INVALIDARG;
     std::shared_ptr<DrmXmlNode> node;
@@ -2729,7 +2773,7 @@ static WINAPI HRESULT tt_DRMGetUnboundLicenseAttribute(DRMQUERYHANDLE_ hQueryRoo
                                                        BYTE *pbBuffer)
 {
     std::u16string attr;
-    if (!tt_read_guest_wstr(wszAttributeType, attr, kMaxDrmStr, false) || attr.empty() ||
+    if (!tt_read_guest_wstr(wszAttributeType, attr, kUnboundedStr, false) || attr.empty() ||
         !peEncoding || !tt_mem_writable(peEncoding, sizeof(UINT)) || !pcBuffer)
         return E_INVALIDARG;
     std::shared_ptr<DrmXmlNode> node;
@@ -2762,7 +2806,7 @@ static WINAPI HRESULT tt_DRMConstructCertificateChain(UINT cCertificates, WCHAR 
         WCHAR *p = nullptr;
         memcpy(&p, rgwszCertificates + i, sizeof(p));
         std::u16string cert;
-        if (!tt_read_guest_wstr(p, cert, kMaxDrmStr, false) || cert.empty()) return E_INVALIDARG;
+        if (!tt_read_guest_wstr(p, cert, kUnboundedStr, false) || cert.empty()) return E_INVALIDARG;
         std::string u8 = tt_u16_to_utf8(cert);
         chain += u"<CERTIFICATE>";
         chain += tt_base64_encode_u16((const uint8_t *)u8.data(), u8.size());
@@ -2776,7 +2820,7 @@ static WINAPI HRESULT tt_DRMGetCertificateChainCount(WCHAR *wszChain, UINT *pcCe
 {
     if (!pcCertCount || !tt_mem_writable(pcCertCount, sizeof(UINT))) return E_INVALIDARG;
     std::u16string chain;
-    if (!tt_read_guest_wstr(wszChain, chain, kMaxDrmStr, false) || chain.empty()) return E_INVALIDARG;
+    if (!tt_read_guest_wstr(wszChain, chain, kUnboundedStr, false) || chain.empty()) return E_INVALIDARG;
     auto root = drm_parse_xml(chain);
     if (!root || !tt_u16_ieq(root->tag, u"CERTIFICATECHAIN")) return E_DRM_INVALID_LICENSE_;
     UINT cnt = 0;
@@ -2791,7 +2835,7 @@ static WINAPI HRESULT tt_DRMDeconstructCertificateChain(WCHAR *wszChain, UINT iW
 {
     if (!pcCert) return E_INVALIDARG;
     std::u16string chain;
-    if (!tt_read_guest_wstr(wszChain, chain, kMaxDrmStr, false) || chain.empty()) return E_INVALIDARG;
+    if (!tt_read_guest_wstr(wszChain, chain, kUnboundedStr, false) || chain.empty()) return E_INVALIDARG;
     auto root = drm_parse_xml(chain);
     if (!root || !tt_u16_ieq(root->tag, u"CERTIFICATECHAIN")) return E_DRM_INVALID_LICENSE_;
     UINT seen = 0;
@@ -2814,11 +2858,11 @@ static WINAPI HRESULT tt_DRMEncode(WCHAR *wszAlgID, UINT uDataLen, BYTE *pbDecod
                                    UINT *puEncodedStringLen, WCHAR *wszEncodedString)
 {
     std::u16string alg;
-    if (!tt_read_guest_wstr(wszAlgID, alg, 128, false) || alg.empty() ||
+    if (!tt_read_guest_wstr(wszAlgID, alg, kUnboundedStr, false) || alg.empty() ||
         !puEncodedStringLen || !tt_mem_writable(puEncodedStringLen, sizeof(UINT)))
         return E_INVALIDARG;
     if (!tt_u16_ieq(alg, u"base64")) return E_DRM_INVALID_ALGORITHM_TYPE_;
-    if (uDataLen > 16u * 1024u * 1024u) return E_INVALIDARG;
+    if (uDataLen > ((UINT32_MAX - 1u) / 4u) * 3u) return E_INVALIDARG;
     if (uDataLen > 0 && (!pbDecodedData || !tt_mem_readable(pbDecodedData, uDataLen)))
         return E_INVALIDARG;
     const UINT enc_chars = uDataLen ? (((uDataLen + 2u) / 3u) * 4u) : 0u;
@@ -2899,8 +2943,8 @@ static WINAPI HRESULT tt_DRMDecode(WCHAR *wszAlgID, WCHAR *wszEncodedString,
                                    UINT *puDecodedDataLen, BYTE *pbDecodedData)
 {
     std::u16string alg, enc;
-    if (!tt_read_guest_wstr(wszAlgID, alg, 128, false) || alg.empty() ||
-        !tt_read_guest_wstr(wszEncodedString, enc, kMaxDrmStr, false) || !puDecodedDataLen)
+    if (!tt_read_guest_wstr(wszAlgID, alg, kUnboundedStr, false) || alg.empty() ||
+        !tt_read_guest_wstr(wszEncodedString, enc, kUnboundedStr, false) || !puDecodedDataLen)
         return E_INVALIDARG;
     if (!tt_u16_ieq(alg, u"base64")) return E_DRM_INVALID_ALGORITHM_TYPE_;
     std::vector<uint8_t> dec;
@@ -2970,7 +3014,7 @@ static WINAPI BOOL tt_RasEntryDlgW(WCHAR *lpszPhonebook, WCHAR *lpszEntry, RASEN
     memcpy(&info, lpInfo, sizeof(info));
     if (lpszPhonebook) {
         size_t pblen = 0;
-        if (!tt_safe_cwcsnlen(lpszPhonebook, kMaxRasStr, &pblen)) {
+        if (!tt_peek_len(lpszPhonebook, &pblen)) {
             info.dwError = ERROR_INVALID_PARAMETER;
             memcpy(lpInfo, &info, sizeof(info));
             tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -3014,7 +3058,7 @@ static WINAPI BOOL tt_RasEntryDlgA(char *lpszPhonebook, char *lpszEntry, RASENTR
     memcpy(&info, lpInfo, sizeof(info));
     if (lpszPhonebook) {
         size_t pblen = 0;
-        if (!tt_safe_cstrnlen(lpszPhonebook, kMaxRasStr, &pblen)) {
+        if (!tt_peek_len(lpszPhonebook, &pblen)) {
             info.dwError = ERROR_INVALID_PARAMETER;
             memcpy(lpInfo, &info, sizeof(info));
             tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -3058,9 +3102,9 @@ static WINAPI BOOL tt_RasDialDlgW(WCHAR *lpszPhonebook, WCHAR *lpszEntry, WCHAR 
     RASDIALDLG_ info = {};
     memcpy(&info, lpInfo, sizeof(info));
     std::u16string pbk_s, ent_s, ph_s;
-    if (!tt_read_guest_wstr(lpszPhonebook, pbk_s, kMaxRasStr, true) ||
+    if (!tt_read_guest_wstr(lpszPhonebook, pbk_s, kUnboundedStr, true) ||
         !tt_read_guest_wstr(lpszEntry, ent_s, RAS_MAX_ENTRY_NAME_ + 1, true) ||
-        !tt_read_guest_wstr(lpszPhoneNumber, ph_s, kMaxRasStr, true)) {
+        !tt_read_guest_wstr(lpszPhoneNumber, ph_s, kUnboundedStr, true)) {
         info.dwError = ERROR_INVALID_PARAMETER;
         memcpy(lpInfo, &info, sizeof(info));
         tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -3094,9 +3138,9 @@ static WINAPI BOOL tt_RasDialDlgA(char *lpszPhonebook, char *lpszEntry, char *lp
     RASDIALDLG_ info = {};
     memcpy(&info, lpInfo, sizeof(info));
     std::string pbk_a, ent_a, ph_a;
-    if (!tt_read_guest_astr(lpszPhonebook, pbk_a, kMaxRasStr, true) ||
+    if (!tt_read_guest_astr(lpszPhonebook, pbk_a, kUnboundedStr, true) ||
         !tt_read_guest_astr(lpszEntry, ent_a, RAS_MAX_ENTRY_NAME_ + 1, true) ||
-        !tt_read_guest_astr(lpszPhoneNumber, ph_a, kMaxRasStr, true)) {
+        !tt_read_guest_astr(lpszPhoneNumber, ph_a, kUnboundedStr, true)) {
         info.dwError = ERROR_INVALID_PARAMETER;
         memcpy(lpInfo, &info, sizeof(info));
         tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -3130,7 +3174,7 @@ static WINAPI BOOL tt_RasPhonebookDlgW(WCHAR *lpszPhonebook, WCHAR *lpszEntry, R
     RASPBDLGW_ info = {};
     memcpy(&info, lpInfo, sizeof(info));
     std::u16string pbk_s, ent_s;
-    if (!tt_read_guest_wstr(lpszPhonebook, pbk_s, kMaxRasStr, true) ||
+    if (!tt_read_guest_wstr(lpszPhonebook, pbk_s, kUnboundedStr, true) ||
         !tt_read_guest_wstr(lpszEntry, ent_s, RAS_MAX_ENTRY_NAME_ + 1, true)) {
         info.dwError = ERROR_INVALID_PARAMETER;
         memcpy(lpInfo, &info, sizeof(info));
@@ -3162,7 +3206,7 @@ static WINAPI BOOL tt_RasPhonebookDlgA(char *lpszPhonebook, char *lpszEntry, RAS
     RASPBDLGA_ info = {};
     memcpy(&info, lpInfo, sizeof(info));
     std::string pbk_a, ent_a;
-    if (!tt_read_guest_astr(lpszPhonebook, pbk_a, kMaxRasStr, true) ||
+    if (!tt_read_guest_astr(lpszPhonebook, pbk_a, kUnboundedStr, true) ||
         !tt_read_guest_astr(lpszEntry, ent_a, RAS_MAX_ENTRY_NAME_ + 1, true)) {
         info.dwError = ERROR_INVALID_PARAMETER;
         memcpy(lpInfo, &info, sizeof(info));
@@ -3177,7 +3221,7 @@ static WINAPI BOOL tt_RasPhonebookDlgA(char *lpszPhonebook, char *lpszEntry, RAS
 static WINAPI BOOL tt_RasMonitorDlgW(WCHAR *lpszDeviceName, void *lpInfo)
 {
     std::u16string dev;
-    if (!tt_read_guest_wstr(lpszDeviceName, dev, kMaxRasStr, true)) {
+    if (!tt_read_guest_wstr(lpszDeviceName, dev, kUnboundedStr, true)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -3197,7 +3241,7 @@ static WINAPI BOOL tt_RasMonitorDlgW(WCHAR *lpszDeviceName, void *lpInfo)
 static WINAPI BOOL tt_RasMonitorDlgA(char *lpszDeviceName, void *lpInfo)
 {
     std::string dev;
-    if (!tt_read_guest_astr(lpszDeviceName, dev, kMaxRasStr, true)) {
+    if (!tt_read_guest_astr(lpszDeviceName, dev, kUnboundedStr, true)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -3218,7 +3262,7 @@ static WINAPI BOOL tt_RouterEntryDlgW(WCHAR *lpszRouter, WCHAR *lpszPhonebook, W
                                       RASENTRYDLGW_ *lpInfo)
 {
     std::u16string r;
-    if (!tt_read_guest_wstr(lpszRouter, r, kMaxRasStr, true)) {
+    if (!tt_read_guest_wstr(lpszRouter, r, kUnboundedStr, true)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -3229,7 +3273,7 @@ static WINAPI BOOL tt_RouterEntryDlgA(char *lpszRouter, char *lpszPhonebook, cha
                                       RASENTRYDLGA_ *lpInfo)
 {
     std::string r;
-    if (!tt_read_guest_astr(lpszRouter, r, kMaxRasStr, true)) {
+    if (!tt_read_guest_astr(lpszRouter, r, kUnboundedStr, true)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -3241,7 +3285,7 @@ static WINAPI BOOL tt_RasAutodialQueryDlgW(HWND hwndParent, const WCHAR *lpszAdd
 {
     (void)hwndParent;
     std::u16string addr;
-    if (!tt_read_guest_wstr(lpszAddress, addr, kMaxRasStr, true)) {
+    if (!tt_read_guest_wstr(lpszAddress, addr, kUnboundedStr, true)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -3265,7 +3309,7 @@ static WINAPI BOOL tt_RasAutodialQueryDlgA(HWND hwndParent, const char *lpszAddr
 {
     (void)hwndParent;
     std::string addr;
-    if (!tt_read_guest_astr(lpszAddress, addr, kMaxRasStr, true)) {
+    if (!tt_read_guest_astr(lpszAddress, addr, kUnboundedStr, true)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -3287,7 +3331,7 @@ static WINAPI BOOL tt_RasAutodialDisableDlgW(HWND hwndParent, const WCHAR *lpszL
 {
     (void)hwndParent;
     std::u16string loc;
-    if (!tt_read_guest_wstr(lpszLocation, loc, kMaxRasStr, true)) {
+    if (!tt_read_guest_wstr(lpszLocation, loc, kUnboundedStr, true)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -3298,7 +3342,7 @@ static WINAPI BOOL tt_RasAutodialDisableDlgA(HWND hwndParent, const char *lpszLo
 {
     (void)hwndParent;
     std::string loc;
-    if (!tt_read_guest_astr(lpszLocation, loc, kMaxRasStr, true)) {
+    if (!tt_read_guest_astr(lpszLocation, loc, kUnboundedStr, true)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -3444,7 +3488,7 @@ static WINAPI DWORD tt_RasWizCreateNewEntry(DWORD dwFlags, void *pvData, WCHAR *
 {
     (void)dwFlags; (void)pvData;
     std::u16string pbk_s, ent_s;
-    if (!tt_read_guest_wstr(pszPbk, pbk_s, kMaxRasStr, true) ||
+    if (!tt_read_guest_wstr(pszPbk, pbk_s, kUnboundedStr, true) ||
         !tt_read_guest_wstr(pszEntry, ent_s, RAS_MAX_ENTRY_NAME_ + 1, true))
         return ERROR_INVALID_PARAMETER;
     if (pdwFlags) {

@@ -31,6 +31,7 @@
 #include "util/lru_map.h"
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
+#include "util/peek_len.h"
 #include "util/fnv1a.h"
 #include "util/guid.h"
 #include "util/oleaut_decl.h"
@@ -111,10 +112,6 @@ static constexpr WORD DISPATCH_METHOD_         = 0x1;
 static constexpr WORD DISPATCH_PROPERTYGET_    = 0x2;
 static constexpr WORD DISPATCH_PROPERTYPUT_    = 0x4;
 static constexpr WORD DISPATCH_PROPERTYPUTREF_ = 0x8;
-
-static constexpr size_t kMaxGuestStr   = 1u << 20;  /* 1M WCHARs */
-static constexpr size_t kMaxXmlBytes   = 64u << 20; /* 64 MiB XML cap */
-static constexpr size_t kMaxReplaceOut = 32u << 20; /* 32 MiB regex replace cap */
 
 /* ================================================================== IIDs */
 
@@ -754,7 +751,6 @@ struct OwnedVarVec {
     }
 };
 static const std::vector<VARIANT> kScriptEmptyArgs;
-static constexpr UINT kScriptMaxInvokeArgs = 4096;
 
 static inline bool probe_qi_args(const GUID *p, void **out, HRESULT *fail_hr)
 {
@@ -772,14 +768,40 @@ static inline bool probe_qi_args(const GUID *p, void **out, HRESULT *fail_hr)
 
 static bool safe_read_wstr(const WCHAR *s, std::u16string *out, bool allow_null = true)
 {
-    return out && tt_read_guest_wstr(s, *out, kMaxGuestStr, allow_null);
+    if (!out) return false;
+    out->clear();
+    if (!s) return allow_null;
+    size_t len = 0;
+    if (!tt_peek_len(s, &len)) return false;
+    size_t bytes = 0, probe = 0;
+    if (!tt::checked_mul(len, sizeof(WCHAR), &bytes)) return false;
+    if (bytes) {
+        if (!tt::checked_add(bytes, sizeof(WCHAR) + 64u, &probe)) return false;
+        void *volatile p = malloc(probe);
+        if (!p) return false;
+        free(p);
+    }
+    out->resize(len);
+    if (bytes && !tt_peek_copy(out->data(), s, bytes)) { out->clear(); return false; }
+    return true;
 }
 
 static bool safe_read_wstr_len(const WCHAR *s, int n, std::u16string *out)
 {
     if (n == -1) return safe_read_wstr(s, out, false);
     if (n < 0 || !out) return false;
-    return tt_read_guest_wstr_n(s, (size_t)n, *out, kMaxGuestStr);
+    out->clear();
+    if (n == 0) return true;
+    if (!s) return false;
+    size_t bytes = 0, probe = 0;
+    if (!tt::checked_mul((size_t)n, sizeof(WCHAR), &bytes)) return false;
+    if (!tt::checked_add(bytes, sizeof(WCHAR) + 64u, &probe)) return false;
+    void *volatile p = malloc(probe);
+    if (!p) return false;
+    free(p);
+    out->resize((size_t)n);
+    if (!tt_peek_copy(out->data(), s, bytes)) { out->clear(); return false; }
+    return true;
 }
 
 static BSTR alloc_bstr(const std::u16string &w)
@@ -2657,7 +2679,6 @@ public:
         if (!Text || !tt_mem_writable(Text, sizeof(BSTR))) return E_POINTER;
         *Text = nullptr;
         if (Characters < 0) return E_INVALIDARG;
-        static constexpr size_t kMaxTextBytes = 64u * 1024u * 1024u;
         pthread_mutex_lock(&mu_);
         if (mode_ != 1) { pthread_mutex_unlock(&mu_); return CTL_E_BADFILEMODE_; }
         if (closed_) { pthread_mutex_unlock(&mu_); return CTL_E_VAR_NOT_SET_; }
@@ -2674,20 +2695,21 @@ public:
                 if (c < 0) break;
                 chunk[cn++] = (char16_t)c;
                 if (cn == 2048) {
-                    if (out.size() + cn * sizeof(char16_t) > kMaxTextBytes || !out.append(chunk, cn * sizeof(char16_t))) {
+                    if (!out.append(chunk, cn * sizeof(char16_t))) {
                         pthread_mutex_unlock(&mu_);
                         return E_OUTOFMEMORY;
                     }
                     cn = 0;
                 }
             }
-            if (cn > 0 && (out.size() + cn * sizeof(char16_t) > kMaxTextBytes || !out.append(chunk, cn * sizeof(char16_t)))) {
+            if (cn > 0 && !out.append(chunk, cn * sizeof(char16_t))) {
                 pthread_mutex_unlock(&mu_);
                 return E_OUTOFMEMORY;
             }
             pthread_mutex_unlock(&mu_);
             size_t chars = out.size() / sizeof(char16_t);
             if (chars == 0) return CTL_E_ENDOFFILE_;
+            if (chars > UINT32_MAX) return E_OUTOFMEMORY;
             *Text = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(out.data()), (UINT)chars);
             if (!*Text) return E_OUTOFMEMORY;
             return ((LONG)chars < Characters) ? S_FALSE : S_OK;
@@ -2699,14 +2721,14 @@ public:
                 if (c < 0) break;
                 chunk[cn++] = (char)c;
                 if (cn == 4096) {
-                    if (out.size() + cn > kMaxTextBytes || !out.append(chunk, cn)) {
+                    if (!out.append(chunk, cn)) {
                         pthread_mutex_unlock(&mu_);
                         return E_OUTOFMEMORY;
                     }
                     cn = 0;
                 }
             }
-            if (cn > 0 && (out.size() + cn > kMaxTextBytes || !out.append(chunk, cn))) {
+            if (cn > 0 && !out.append(chunk, cn)) {
                 pthread_mutex_unlock(&mu_);
                 return E_OUTOFMEMORY;
             }
@@ -2721,7 +2743,6 @@ public:
     {
         if (!Text || !tt_mem_writable(Text, sizeof(BSTR))) return E_POINTER;
         *Text = nullptr;
-        static constexpr size_t kMaxTextBytes = 64u * 1024u * 1024u;
         pthread_mutex_lock(&mu_);
         if (mode_ != 1) { pthread_mutex_unlock(&mu_); return CTL_E_BADFILEMODE_; }
         if (closed_) { pthread_mutex_unlock(&mu_); return CTL_E_VAR_NOT_SET_; }
@@ -2736,19 +2757,21 @@ public:
                 if (c == '\r' && peek_char_locked() == '\n') { next_char_locked(); break; }
                 chunk[cn++] = (char16_t)c;
                 if (cn == 2048) {
-                    if (out.size() + cn * sizeof(char16_t) > kMaxTextBytes || !out.append(chunk, cn * sizeof(char16_t))) {
+                    if (!out.append(chunk, cn * sizeof(char16_t))) {
                         pthread_mutex_unlock(&mu_);
                         return E_OUTOFMEMORY;
                     }
                     cn = 0;
                 }
             }
-            if (cn > 0 && (out.size() + cn * sizeof(char16_t) > kMaxTextBytes || !out.append(chunk, cn * sizeof(char16_t)))) {
+            if (cn > 0 && !out.append(chunk, cn * sizeof(char16_t))) {
                 pthread_mutex_unlock(&mu_);
                 return E_OUTOFMEMORY;
             }
             pthread_mutex_unlock(&mu_);
-            *Text = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(out.data()), (UINT)(out.size() / sizeof(char16_t)));
+            size_t chars = out.size() / sizeof(char16_t);
+            if (chars > UINT32_MAX) return E_OUTOFMEMORY;
+            *Text = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(out.data()), (UINT)chars);
             return *Text ? S_OK : E_OUTOFMEMORY;
         } else {
             char chunk[4096];
@@ -2759,14 +2782,14 @@ public:
                 if (c == '\r' && peek_char_locked() == '\n') { next_char_locked(); break; }
                 chunk[cn++] = (char)c;
                 if (cn == 4096) {
-                    if (out.size() + cn > kMaxTextBytes || !out.append(chunk, cn)) {
+                    if (!out.append(chunk, cn)) {
                         pthread_mutex_unlock(&mu_);
                         return E_OUTOFMEMORY;
                     }
                     cn = 0;
                 }
             }
-            if (cn > 0 && (out.size() + cn > kMaxTextBytes || !out.append(chunk, cn))) {
+            if (cn > 0 && !out.append(chunk, cn)) {
                 pthread_mutex_unlock(&mu_);
                 return E_OUTOFMEMORY;
             }
@@ -2779,7 +2802,6 @@ public:
     {
         if (!Text || !tt_mem_writable(Text, sizeof(BSTR))) return E_POINTER;
         *Text = nullptr;
-        static constexpr size_t kMaxTextBytes = 64u * 1024u * 1024u;
         pthread_mutex_lock(&mu_);
         if (mode_ != 1) { pthread_mutex_unlock(&mu_); return CTL_E_BADFILEMODE_; }
         if (closed_) { pthread_mutex_unlock(&mu_); return CTL_E_VAR_NOT_SET_; }
@@ -2791,20 +2813,22 @@ public:
             while ((c = next_char_locked()) >= 0) {
                 chunk[cn++] = (char16_t)c;
                 if (cn == 2048) {
-                    if (out.size() + cn * sizeof(char16_t) > kMaxTextBytes || !out.append(chunk, cn * sizeof(char16_t))) {
+                    if (!out.append(chunk, cn * sizeof(char16_t))) {
                         pthread_mutex_unlock(&mu_);
                         return E_OUTOFMEMORY;
                     }
                     cn = 0;
                 }
             }
-            if (cn > 0 && (out.size() + cn * sizeof(char16_t) > kMaxTextBytes || !out.append(chunk, cn * sizeof(char16_t)))) {
+            if (cn > 0 && !out.append(chunk, cn * sizeof(char16_t))) {
                 pthread_mutex_unlock(&mu_);
                 return E_OUTOFMEMORY;
             }
             pthread_mutex_unlock(&mu_);
             if (out.size() == 0) return CTL_E_ENDOFFILE_;
-            *Text = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(out.data()), (UINT)(out.size() / sizeof(char16_t)));
+            size_t chars = out.size() / sizeof(char16_t);
+            if (chars > UINT32_MAX) return E_OUTOFMEMORY;
+            *Text = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(out.data()), (UINT)chars);
             return *Text ? S_FALSE : E_OUTOFMEMORY;
         } else {
             char chunk[4096];
@@ -2813,14 +2837,14 @@ public:
             while ((c = next_char_locked()) >= 0) {
                 chunk[cn++] = (char)c;
                 if (cn == 4096) {
-                    if (out.size() + cn > kMaxTextBytes || !out.append(chunk, cn)) {
+                    if (!out.append(chunk, cn)) {
                         pthread_mutex_unlock(&mu_);
                         return E_OUTOFMEMORY;
                     }
                     cn = 0;
                 }
             }
-            if (cn > 0 && (out.size() + cn > kMaxTextBytes || !out.append(chunk, cn))) {
+            if (cn > 0 && !out.append(chunk, cn)) {
                 pthread_mutex_unlock(&mu_);
                 return E_OUTOFMEMORY;
             }
@@ -2853,12 +2877,24 @@ public:
     HRESULT WINAPI WriteBlankLines(LONG Lines) override
     {
         if (Lines < 0) return E_INVALIDARG;
-        if (Lines > 65536) return E_OUTOFMEMORY;
+        if (Lines == 0) {
+            pthread_mutex_lock(&mu_);
+            HRESULT hr = write_u16_locked(std::u16string());
+            pthread_mutex_unlock(&mu_);
+            return hr;
+        }
+        LONG chunk_lines = Lines < 2048 ? Lines : 2048;
         std::u16string w;
-        w.reserve((size_t)Lines * 2);
-        for (LONG i = 0; i < Lines; i++) { w.push_back('\r'); w.push_back('\n'); }
+        w.reserve((size_t)chunk_lines * 2);
+        for (LONG i = 0; i < chunk_lines; i++) { w.push_back('\r'); w.push_back('\n'); }
         pthread_mutex_lock(&mu_);
-        HRESULT hr = write_u16_locked(w);
+        HRESULT hr = S_OK;
+        LONG rem = Lines;
+        while (rem > 0 && hr >= 0) {
+            if (rem < chunk_lines) w.resize((size_t)rem * 2);
+            hr = write_u16_locked(w);
+            rem -= (rem < chunk_lines) ? rem : chunk_lines;
+        }
         pthread_mutex_unlock(&mu_);
         return hr;
     }
@@ -5398,12 +5434,12 @@ public:
         DWORD need = gev(reinterpret_cast<const WCHAR *>(nm.c_str()), nullptr, 0);
         if (need == 0) { *out_Value = tt_SysAllocStringLen(nullptr, 0); return *out_Value ? S_OK : E_OUTOFMEMORY; }
         for (int attempt = 0; attempt < 4; attempt++) {
-            if (need > kMaxGuestStr) return E_OUTOFMEMORY;
-            std::vector<WCHAR> buf(need);
-            DWORD got = gev(reinterpret_cast<const WCHAR *>(nm.c_str()), buf.data(), need);
+            std::unique_ptr<WCHAR[]> buf(new (std::nothrow) WCHAR[need]);
+            if (!buf) return E_OUTOFMEMORY;
+            DWORD got = gev(reinterpret_cast<const WCHAR *>(nm.c_str()), buf.get(), need);
             if (got == 0) { *out_Value = tt_SysAllocStringLen(nullptr, 0); return *out_Value ? S_OK : E_OUTOFMEMORY; }
-            if (got < buf.size()) {
-                *out_Value = tt_SysAllocStringLen(buf.data(), (UINT)got);
+            if (got < need) {
+                *out_Value = tt_SysAllocStringLen(buf.get(), (UINT)got);
                 return *out_Value ? S_OK : E_OUTOFMEMORY;
             }
             need = got;
@@ -6128,11 +6164,12 @@ public:
         auto ees = lookup_fn<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD)>("kernel32", "ExpandEnvironmentStringsW");
         if (!ees) return src;
         DWORD need = ees(reinterpret_cast<const WCHAR *>(src.c_str()), nullptr, 0);
-        if (need == 0 || need > kMaxGuestStr) return src;
-        std::vector<WCHAR> buf(need);
-        DWORD got = ees(reinterpret_cast<const WCHAR *>(src.c_str()), buf.data(), need);
+        if (need == 0) return src;
+        std::unique_ptr<WCHAR[]> buf(new (std::nothrow) WCHAR[need]);
+        if (!buf) return src;
+        DWORD got = ees(reinterpret_cast<const WCHAR *>(src.c_str()), buf.get(), need);
         size_t len = (got > 0 && got <= need) ? (size_t)(got - 1) : 0;
-        return std::u16string(reinterpret_cast<const char16_t *>(buf.data()), len);
+        return std::u16string(reinterpret_cast<const char16_t *>(buf.get()), len);
     }
 
     static bool launch_wsh_process(const std::u16string &raw_cmd, WORD show_cmd, bool use_show,
@@ -6570,12 +6607,12 @@ public:
         DWORD need = gcd(0, nullptr);
         if (need == 0) { *out_Directory = tt_SysAllocStringLen(nullptr, 0); return *out_Directory ? S_OK : E_OUTOFMEMORY; }
         for (int attempt = 0; attempt < 4; attempt++) {
-            if (need > kMaxGuestStr) return E_OUTOFMEMORY;
-            std::vector<WCHAR> buf(need);
-            DWORD got = gcd(need, buf.data());
+            std::unique_ptr<WCHAR[]> buf(new (std::nothrow) WCHAR[need]);
+            if (!buf) return E_OUTOFMEMORY;
+            DWORD got = gcd(need, buf.get());
             if (got == 0) { *out_Directory = tt_SysAllocStringLen(nullptr, 0); return *out_Directory ? S_OK : E_OUTOFMEMORY; }
-            if (got < buf.size()) {
-                *out_Directory = tt_SysAllocStringLen(buf.data(), (UINT)got);
+            if (got < need) {
+                *out_Directory = tt_SysAllocStringLen(buf.get(), (UINT)got);
                 return *out_Directory ? S_OK : E_OUTOFMEMORY;
             }
             need = got;
@@ -7397,8 +7434,6 @@ class RegExpObj final : public IRegExp2_ {
         pat_u16 = pattern_; ic = ignore_case_; gl = global_; ml = multiline_;
         pthread_mutex_unlock(&mu_);
 
-        if (pat_u16.size() > 4096 || src_u16.size() > (1u << 20)) return E_INVALIDARG;
-
         std::string src = tt_u16_to_utf8(src_u16);
         std::string ere = js_regex_to_posix_ere(tt_u16_to_utf8(pat_u16));
 
@@ -7694,49 +7729,46 @@ public:
             return *pDestString ? S_OK : E_OUTOFMEMORY;
         }
         std::string repl_utf8 = tt_u16_to_utf8(repl);
-        std::string out;
-        auto append_capped = [&](const char *data, size_t n) -> bool {
-            if (n > kMaxReplaceOut - out.size()) return false;
-            out.append(data, n);
-            return true;
+        tt::TryBuf out;
+        auto append_buf = [&](const char *data, size_t n) -> bool {
+            return n == 0 || out.append(data, n);
         };
-        auto push_capped = [&](char ch) -> bool {
-            if (out.size() >= kMaxReplaceOut) return false;
-            out.push_back(ch);
-            return true;
+        auto push_buf = [&](char ch) -> bool {
+            return out.append(&ch, 1);
         };
         size_t last = 0;
         for (size_t i = 0; i < matches.size(); i++) {
             size_t ms = spans[i].first, me = spans[i].second;
-            if (!append_capped(src_utf8.data() + last, ms - last)) return E_OUTOFMEMORY;
+            if (!append_buf(src_utf8.data() + last, ms - last)) return E_OUTOFMEMORY;
             for (size_t j = 0; j < repl_utf8.size(); j++) {
                 if (repl_utf8[j] == '$' && j + 1 < repl_utf8.size()) {
                     char n = repl_utf8[++j];
-                    if (n == '$') { if (!push_capped('$')) return E_OUTOFMEMORY; }
-                    else if (n == '&') { if (!append_capped(src_utf8.data() + ms, me - ms)) return E_OUTOFMEMORY; }
-                    else if (n == '`') { if (!append_capped(src_utf8.data(), ms)) return E_OUTOFMEMORY; }
-                    else if (n == '\'') { if (!append_capped(src_utf8.data() + me, src_utf8.size() - me)) return E_OUTOFMEMORY; }
+                    if (n == '$') { if (!push_buf('$')) return E_OUTOFMEMORY; }
+                    else if (n == '&') { if (!append_buf(src_utf8.data() + ms, me - ms)) return E_OUTOFMEMORY; }
+                    else if (n == '`') { if (!append_buf(src_utf8.data(), ms)) return E_OUTOFMEMORY; }
+                    else if (n == '\'') { if (!append_buf(src_utf8.data() + me, src_utf8.size() - me)) return E_OUTOFMEMORY; }
                     else if (n >= '1' && n <= '9') {
                         size_t gi = (size_t)(n - '1');
                         if (gi < matches[i].submatches.size()) {
                             if (matches[i].submatches[gi].matched) {
                                 std::string gv = tt_u16_to_utf8(matches[i].submatches[gi].value);
-                                if (!append_capped(gv.data(), gv.size())) return E_OUTOFMEMORY;
+                                if (!append_buf(gv.data(), gv.size())) return E_OUTOFMEMORY;
                             }
                         } else {
-                            if (!push_capped('$') || !push_capped(n)) return E_OUTOFMEMORY;
+                            if (!push_buf('$') || !push_buf(n)) return E_OUTOFMEMORY;
                         }
                     } else {
-                        if (!push_capped('$') || !push_capped(n)) return E_OUTOFMEMORY;
+                        if (!push_buf('$') || !push_buf(n)) return E_OUTOFMEMORY;
                     }
                 } else {
-                    if (!push_capped(repl_utf8[j])) return E_OUTOFMEMORY;
+                    if (!push_buf(repl_utf8[j])) return E_OUTOFMEMORY;
                 }
             }
             last = me;
         }
-        if (!append_capped(src_utf8.data() + last, src_utf8.size() - last)) return E_OUTOFMEMORY;
-        *pDestString = alloc_bstr_utf8(out);
+        if (!append_buf(src_utf8.data() + last, src_utf8.size() - last)) return E_OUTOFMEMORY;
+        std::u16string out_u16 = tt_utf8_to_u16(reinterpret_cast<const char *>(out.data()), out.size());
+        *pDestString = alloc_bstr(out_u16);
         return *pDestString ? S_OK : E_OUTOFMEMORY;
     }
 };
@@ -10717,7 +10749,6 @@ public:
                 if (!get_prop_accessor(vdef, is_set, &acc) && (wFlags & DISPATCH_PROPERTYPUTREF_) && (wFlags & DISPATCH_PROPERTYPUT_))
                     get_prop_accessor(vdef, true, &acc);
                 if (!acc) return DISP_E_MEMBERNOTFOUND;
-                if (pdp->cArgs > kScriptMaxInvokeArgs) return DISP_E_BADPARAMCOUNT_;
                 ScriptDispatchObj *acc_raw = acc->ptr;
                 acc_raw->AddRef();
                 tt::UnwindUndo acc_u(acc_raw, [](void *p) { static_cast<ScriptDispatchObj *>(p)->Release(); });
@@ -10727,6 +10758,9 @@ public:
                 tt::UnwindUndo fwd_u(fwd, OwnedVarVec::destroy);
                 size_t abytes = 0;
                 if (tt::checked_mul((size_t)pdp->cArgs, sizeof(VARIANT), &abytes) && tt_mem_readable(pdp->rgvarg, abytes)) {
+                    void *volatile pr = malloc(abytes);
+                    if (!pr) { fwd_u.end(); OwnedVarVec::destroy(fwd); acc_u.end(); acc_raw->Release(); return E_OUTOFMEMORY; }
+                    free(pr);
                     fwd->v.reserve(pdp->cArgs);
                     for (UINT k = pdp->cArgs; k > 1; k--) {
                         VARIANT v; tt_VariantInit(&v); tt_VariantCopy(&v, &pdp->rgvarg[k - 1]); fwd->v.push_back(v);
@@ -10753,13 +10787,15 @@ public:
                         OwnedVarVec *dargs = nullptr;
                         tt::UnwindUndo dargs_u(nullptr, OwnedVarVec::destroy);
                         if (pdp && tt_mem_readable(pdp, sizeof(DISPPARAMS)) && pdp->cArgs > 0) {
-                            if (pdp->cArgs > kScriptMaxInvokeArgs) { dsd_u.end(); dsd->Release(); return DISP_E_BADPARAMCOUNT_; }
                             size_t abytes = 0;
                             if (!pdp->rgvarg || !tt::checked_mul((size_t)pdp->cArgs, sizeof(VARIANT), &abytes) ||
                                 !tt_mem_readable(pdp->rgvarg, abytes)) {
                                 dsd_u.end(); dsd->Release();
                                 return E_INVALIDARG;
                             }
+                            void *volatile pr = malloc(abytes);
+                            if (!pr) { dsd_u.end(); dsd->Release(); return E_OUTOFMEMORY; }
+                            free(pr);
                             dargs = new (std::nothrow) OwnedVarVec();
                             if (!dargs) { dsd_u.end(); dsd->Release(); return E_OUTOFMEMORY; }
                             dargs_u.held(dargs);
@@ -10787,7 +10823,6 @@ public:
                 tt::UnwindUndo this_u(nullptr, [](void *p) { if (p) { auto *v = static_cast<VARIANT *>(p); tt_VariantClear(v); delete v; } });
                 const VARIANT *this_val = nullptr;
                 if (pdp && tt_mem_readable(pdp, sizeof(DISPPARAMS)) && pdp->cArgs > 0 && pdp->rgvarg) {
-                    if (pdp->cArgs > kScriptMaxInvokeArgs) return DISP_E_BADPARAMCOUNT_;
                     size_t abytes = 0;
                     if (tt::checked_mul((size_t)pdp->cArgs, sizeof(VARIANT), &abytes) &&
                         tt_mem_readable(pdp->rgvarg, abytes)) {
@@ -10805,6 +10840,13 @@ public:
                             end_rev = 1;
                         }
                         if (start_rev > end_rev) {
+                            void *volatile pr = malloc((size_t)(start_rev - end_rev) * sizeof(VARIANT));
+                            if (!pr) {
+                                this_u.end();
+                                if (this_copy) { tt_VariantClear(this_copy); delete this_copy; }
+                                return E_OUTOFMEMORY;
+                            }
+                            free(pr);
                             args = new (std::nothrow) OwnedVarVec();
                             if (!args) {
                                 this_u.end();
@@ -10884,7 +10926,6 @@ public:
                     acc = (is_obj && set_fn) ? set_fn : (let_fn ? let_fn : set_fn);
                 }
                 if (acc) {
-                    if (pdp->cArgs > kScriptMaxInvokeArgs) return DISP_E_BADPARAMCOUNT_;
                     ScriptDispatchObj *acc_raw = acc->ptr;
                     acc_raw->AddRef();
                     tt::UnwindUndo acc_u(acc_raw, [](void *p) { static_cast<ScriptDispatchObj *>(p)->Release(); });
@@ -10897,6 +10938,9 @@ public:
                     tt::UnwindUndo fwd_u(fwd, OwnedVarVec::destroy);
                     size_t abytes = 0;
                     if (tt::checked_mul((size_t)pdp->cArgs, sizeof(VARIANT), &abytes) && tt_mem_readable(pdp->rgvarg, abytes)) {
+                        void *volatile pr = malloc(abytes);
+                        if (!pr) { fwd_u.end(); OwnedVarVec::destroy(fwd); acc_u.end(); acc_raw->Release(); return E_OUTOFMEMORY; }
+                        free(pr);
                         fwd->v.reserve(pdp->cArgs);
                         for (UINT k = pdp->cArgs; k > 1; k--) {
                             VARIANT v; tt_VariantInit(&v); tt_VariantCopy(&v, &pdp->rgvarg[k - 1]); fwd->v.push_back(v);
@@ -11061,13 +11105,15 @@ public:
                     vb.reset();
                     HRESULT hr = S_OK;
                     if (is_vbs() && !custom_type_name().empty()) {
-                        if (use_dp->cArgs > kScriptMaxInvokeArgs) { sd_u.end(); sd->Release(); return DISP_E_BADPARAMCOUNT_; }
                         OwnedVarVec *fwd = nullptr;
                         tt::UnwindUndo fwd_u(nullptr, OwnedVarVec::destroy);
                         if (use_dp->cArgs > 0 && use_dp->rgvarg) {
                             size_t abytes = 0;
                             if (tt::checked_mul((size_t)use_dp->cArgs, sizeof(VARIANT), &abytes) &&
                                 tt_mem_readable(use_dp->rgvarg, abytes)) {
+                                void *volatile pr = malloc(abytes);
+                                if (!pr) { sd_u.end(); sd->Release(); return E_OUTOFMEMORY; }
+                                free(pr);
                                 fwd = new (std::nothrow) OwnedVarVec();
                                 if (!fwd) { sd_u.end(); sd->Release(); return E_OUTOFMEMORY; }
                                 fwd_u.held(fwd);
@@ -11093,13 +11139,15 @@ public:
                                                tt_mem_readable(use_dp->rgdispidNamedArgs, sizeof(DISPID)) &&
                                                use_dp->rgdispidNamedArgs[0] == -613 /* DISPID_THIS */);
                         if (!is_vbs() && !has_named_this && !(wFlags & 0x4000u) && kind_ != u"Global") {
-                            if (use_dp->cArgs > kScriptMaxInvokeArgs) { sd_u.end(); sd->Release(); return DISP_E_BADPARAMCOUNT_; }
                             OwnedVarVec *fwd = nullptr;
                             tt::UnwindUndo fwd_u(nullptr, OwnedVarVec::destroy);
                             if (use_dp->cArgs > 0 && use_dp->rgvarg) {
                                 size_t abytes = 0;
                                 if (tt::checked_mul((size_t)use_dp->cArgs, sizeof(VARIANT), &abytes) &&
                                     tt_mem_readable(use_dp->rgvarg, abytes)) {
+                                    void *volatile pr = malloc(abytes);
+                                    if (!pr) { sd_u.end(); sd->Release(); return E_OUTOFMEMORY; }
+                                    free(pr);
                                     fwd = new (std::nothrow) OwnedVarVec();
                                     if (!fwd) { sd_u.end(); sd->Release(); return E_OUTOFMEMORY; }
                                     fwd_u.held(fwd);
@@ -11127,7 +11175,6 @@ public:
                     sd->Release();
                     return hr;
                 }
-                if (use_dp->cArgs > kScriptMaxInvokeArgs) return DISP_E_BADPARAMCOUNT_;
                 VarHolder *vh = vb.detach();
                 tt::UnwindUndo vh_u(vh, [](void *p) { if (p) static_cast<VarHolder *>(p)->release(); });
                 std::vector<VARIANT> fwd_args;
@@ -11139,6 +11186,10 @@ public:
                     size_t abytes = 0;
                     if (tt::checked_mul((size_t)use_dp->cArgs, sizeof(VARIANT), &abytes) &&
                         tt_mem_readable(use_dp->rgvarg, abytes)) {
+                        void *volatile pr = malloc(abytes);
+                        if (!pr) { vh_u.end(); vh->release(); return E_OUTOFMEMORY; }
+                        free(pr);
+                        fwd_args.reserve(use_dp->cArgs);
                         UINT end_rev = 0;
                         if (use_dp->cNamedArgs > 0 && use_dp->rgdispidNamedArgs &&
                             tt_mem_readable(use_dp->rgdispidNamedArgs, sizeof(DISPID)) &&
@@ -13604,7 +13655,6 @@ static ScriptDispatchObj *script_make_js_regexp(const std::shared_ptr<ScriptRunt
         else if (c == 'm' && !ml) ml = true;
         else { if (out_hr) *out_hr = (HRESULT)0x800A1399u; return nullptr; }
     }
-    if (pat.size() > 4096) { if (out_hr) *out_hr = (HRESULT)0x800A1399u; return nullptr; }
     std::string ere = js_regex_to_posix_ere(tt_u16_to_utf8(pat));
     regex_t re;
     if (regcomp(&re, ere.c_str(), REG_EXTENDED | (ic ? REG_ICASE : 0) | (ml ? REG_NEWLINE : 0)) != 0) {
@@ -33300,7 +33350,12 @@ public:
         int32_t cnt = 0;
         { tt::AppCall app; hr = sa->getLength(&cnt); }
         std::vector<RawAttr> next_raw;
-        if (hr >= 0 && cnt > 0 && cnt <= 65536) {
+        if (hr >= 0 && cnt > 0) {
+            size_t need = 0;
+            if (!tt::checked_mul((size_t)cnt, sizeof(RawAttr), &need)) { refs.undo(sa); return E_OUTOFMEMORY; }
+            void *volatile pr = malloc(need);
+            if (!pr) { refs.undo(sa); return E_OUTOFMEMORY; }
+            free(pr);
             next_raw.reserve((size_t)cnt);
             for (int32_t i = 0; i < cnt && hr >= 0; i++) {
                 const WCHAR *u = nullptr, *l = nullptr, *q = nullptr, *t = nullptr, *val = nullptr;
@@ -34423,7 +34478,6 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
 
     HRESULT parse_bytes(const std::string &bytes)
     {
-        if (bytes.size() > kMaxXmlBytes) return E_OUTOFMEMORY;
         SelfPinS<SAXXMLReaderObj> self_pin(this);
         __atomic_store_n(&aborted_, 0, __ATOMIC_RELEASE);
         ComBox<ISAXContentHandler_> ch;
@@ -35221,29 +35275,40 @@ public:
             tt::CallRefs refs;
             refs.hold(stm, release_com_safe);
             if (!probe_com_vtable(stm, 4)) return E_INVALIDARG;
+            tt::TryBuf raw;
             char buf[4096];
             for (;;) {
                 ULONG got = 0;
                 HRESULT rhr;
                 { tt::AppCall app; rhr = stm->Read(buf, sizeof(buf), &got); }
                 if (got > sizeof(buf)) got = (ULONG)sizeof(buf);
-                if (got > 0) {
-                    if (got > kMaxXmlBytes - bytes.size()) return E_OUTOFMEMORY;
-                    bytes.append(buf, got);
-                }
+                if (got > 0 && !raw.append(buf, got)) return E_OUTOFMEMORY;
                 if (FAILED(rhr)) return rhr;
                 if (rhr == S_FALSE || got == 0) break;
             }
             refs.undo(stm);
+            if (raw.size()) {
+                size_t probe = 0;
+                if (!tt::checked_add(raw.size(), 65u, &probe)) return E_OUTOFMEMORY;
+                void *volatile pr = malloc(probe);
+                if (!pr) return E_OUTOFMEMORY;
+                free(pr);
+                bytes.assign(reinterpret_cast<const char *>(raw.data()), raw.size());
+            }
             if (from_domdoc && !is_msxml6_) format_domdoc_xml(bytes);
         } else if (v.vt == (VT_ARRAY | VT_UI1) && v.parray && tt_mem_readable(v.parray, sizeof(SAFEARRAY))) {
             SAFEARRAY *sa = v.parray;
             if (sa->cDims != 1 || sa->cbElements != 1) return E_INVALIDARG;
             ULONG n = sa->rgsabound[0].cElements;
-            if (n > kMaxXmlBytes) return E_OUTOFMEMORY;
             if (n > 0) {
-                if (!sa->pvData || !tt_mem_readable(sa->pvData, n)) return E_INVALIDARG;
-                bytes.assign(static_cast<const char *>(sa->pvData), n);
+                if (!sa->pvData) return E_INVALIDARG;
+                size_t probe = 0;
+                if (!tt::checked_add((size_t)n, 65u, &probe)) return E_OUTOFMEMORY;
+                void *volatile pr = malloc(probe);
+                if (!pr) return E_OUTOFMEMORY;
+                free(pr);
+                bytes.resize(n);
+                if (!tt_peek_copy(bytes.data(), sa->pvData, n)) return E_INVALIDARG;
             }
         } else {
             return E_INVALIDARG;
@@ -35280,14 +35345,22 @@ public:
         if (!rf || !ch) return E_FAIL;
         HANDLE h = tt_open_local_url_file(u, false);
         if (h == (HANDLE)(LONG_PTR)-1 || !h) return E_FAIL;
-        std::string bytes;
+        tt::TryBuf raw;
         char buf[4096];
         DWORD got = 0;
         while (rf(h, buf, sizeof buf, &got, nullptr) && got > 0) {
-            if (got > kMaxXmlBytes - bytes.size()) { ch(h); return E_OUTOFMEMORY; }
-            bytes.append(buf, got);
+            if (!raw.append(buf, got)) { ch(h); return E_OUTOFMEMORY; }
         }
         ch(h);
+        std::string bytes;
+        if (raw.size()) {
+            size_t probe = 0;
+            if (!tt::checked_add(raw.size(), 65u, &probe)) return E_OUTOFMEMORY;
+            void *volatile pr = malloc(probe);
+            if (!pr) return E_OUTOFMEMORY;
+            free(pr);
+            bytes.assign(reinterpret_cast<const char *>(raw.data()), raw.size());
+        }
         return parse_document(bytes, false);
     }
 };
@@ -35480,14 +35553,13 @@ class MXWriterObj final : public IMXWriter_ {
         if (use_syslen) {
             if ((uintptr_t)b < 4 || !tt_mem_readable((const uint8_t *)b - 4, 4)) return false;
             UINT len = tt_SysStringLen(b);
-            if (len > kMaxGuestStr) return false;
+            if (len > (UINT)INT32_MAX) return false;
             size_t bytes = 0;
             if (!tt::checked_mul((size_t)len, sizeof(WCHAR), &bytes) || (bytes && !tt_mem_readable(b, bytes))) return false;
             *out_len = (int32_t)len;
         } else {
-            if (!tt_mem_readable(b, sizeof(WCHAR))) return false;
             size_t l = 0;
-            while (l < kMaxGuestStr && tt_mem_readable(b + l, sizeof(WCHAR)) && b[l] != 0) l++;
+            if (!tt_peek_len(b, &l) || l > (size_t)INT32_MAX) return false;
             *out_len = (int32_t)l;
         }
         return true;
@@ -35813,7 +35885,7 @@ class MXWriterObj final : public IMXWriter_ {
             out->clear();
             return true;
         }
-        return tt_read_guest_wstr_n(s, (size_t)n, *out, kMaxGuestStr);
+        return safe_read_wstr_len(s, n, out);
     }
 
     static void append_escaped(std::u16string &dst, const std::u16string &src, bool for_attr, bool is_v6)
@@ -36026,7 +36098,7 @@ class MXWriterObj final : public IMXWriter_ {
             int32_t count = 0;
             HRESULT lhr;
             { tt::AppCall app; lhr = pAttr->getLength(&count); }
-            if (lhr >= 0 && count > 0 && count < 4096) {
+            if (lhr >= 0 && count > 0) {
                 for (int32_t i = 0; i < count; i++) {
                     const WCHAR *aq = nullptr, *av = nullptr;
                     int32_t aql = 0, avl = 0;
@@ -37013,19 +37085,31 @@ public:
         std::string bytes;
         HRESULT hr = tt_msxml_read_stream(pStm, &bytes);
         if (hr < 0) return hr;
-        if (bytes.size() > kMaxXmlBytes) return E_OUTOFMEMORY;
         pthread_mutex_lock(&mu_); data_ = std::move(bytes); pthread_mutex_unlock(&mu_);
         return S_OK;
     }
     HRESULT WINAPI PushData(const char *pData, ULONG ulChars, BOOL) override
     {
         if (ulChars > 0) {
-            if (ulChars > kMaxXmlBytes || !pData || !tt_mem_readable(pData, ulChars)) return E_INVALIDARG;
-            std::string chunk(pData, ulChars);
+            if (!pData) return E_INVALIDARG;
+            size_t probe = 0;
+            if (!tt::checked_add((size_t)ulChars, 65u, &probe)) return E_OUTOFMEMORY;
+            void *volatile pr = malloc(probe);
+            if (!pr) return E_OUTOFMEMORY;
+            free(pr);
+            std::string chunk((size_t)ulChars, '\0');
+            if (!tt_peek_copy(chunk.data(), pData, ulChars)) return E_INVALIDARG;
             pthread_mutex_lock(&mu_);
-            if (chunk.size() > kMaxXmlBytes - data_.size()) {
+            size_t new_sz = 0;
+            if (!tt::checked_add(data_.size(), chunk.size(), &new_sz) ||
+                !tt::checked_add(new_sz, 65u, &probe)) {
                 pthread_mutex_unlock(&mu_);
                 return E_OUTOFMEMORY;
+            }
+            if (new_sz > data_.capacity()) {
+                void *volatile pr2 = malloc(probe);
+                if (!pr2) { pthread_mutex_unlock(&mu_); return E_OUTOFMEMORY; }
+                free(pr2);
             }
             data_.append(chunk);
             pthread_mutex_unlock(&mu_);
@@ -37452,15 +37536,14 @@ static bool chm_read_object(const std::u16string &chm_path, const std::string &n
     HANDLE hf = cf(reinterpret_cast<const WCHAR *>(chm_path.c_str()), 0x80000000u /* GENERIC_READ */,
                    1 | 2 | 4 /* FILE_SHARE_READ|WRITE|DELETE */, nullptr, 3 /* OPEN_EXISTING */, 0, nullptr);
     if (hf == (HANDLE)(LONG_PTR)-1) return false;
-    std::vector<uint8_t> file;
+    tt::TryBuf file;
     {
         /* Heap-allocate I/O scratch buffer so chm_read_object stays far under SCRIPT_STACK_KEEP (RSL2-9). */
         std::unique_ptr<uint8_t[]> tmp(new (std::nothrow) uint8_t[16384]);
         if (!tmp) { ch(hf); return false; }
         DWORD got = 0;
         while (rf(hf, tmp.get(), 16384, &got, nullptr) && got > 0) {
-            if (file.size() + got > kMaxXmlBytes) { ch(hf); return false; }
-            file.insert(file.end(), tmp.get(), tmp.get() + got);
+            if (!file.append(tmp.get(), got)) { ch(hf); return false; }
         }
     }
     ch(hf);
@@ -37482,7 +37565,7 @@ static bool chm_read_object(const std::u16string &chm_path, const std::string &n
     if (memcmp(file.data() + sec1_off, "ITSP", 4) != 0) return false;
     uint32_t dir_hdr_len = u32((size_t)sec1_off + 8);
     uint32_t chunk_sz = u32((size_t)sec1_off + 16);
-    if (dir_hdr_len < 84 || dir_hdr_len > sec1_len || chunk_sz < 64 || chunk_sz > 65536) return false;
+    if (dir_hdr_len < 84 || dir_hdr_len > sec1_len || chunk_sz < 64 || chunk_sz > sec1_len - dir_hdr_len) return false;
 
     struct ChmEntry { bool found = false; uint64_t sec = 0, off = 0, sz = 0; };
     ChmEntry ent, cd_e, ct_e, rt_e;
@@ -37512,7 +37595,7 @@ static bool chm_read_object(const std::u16string &chm_path, const std::string &n
     for (uint64_t ci = 0; ci < chunks_avail; ci++) {
         size_t co = (size_t)(sec1_off + dir_hdr_len + ci * chunk_sz);
         if (co + chunk_sz > file.size()) break;
-        const uint8_t *cb = file.data() + co;
+        const uint8_t *cb = reinterpret_cast<const uint8_t *>(file.data()) + co;
         if (memcmp(cb, "PMGL", 4) != 0) continue;
         uint32_t free_sp = 0; memcpy(&free_sp, cb + 4, 4);
         if (free_sp > chunk_sz || chunk_sz - free_sp < 20) continue;
@@ -37537,10 +37620,15 @@ static bool chm_read_object(const std::u16string &chm_path, const std::string &n
         }
     }
 
-    if (!ent.found || ent.sz > kMaxXmlBytes) return false;
+    if (!ent.found || ent.sz > SIZE_MAX) return false;
     if (ent.sec == 0) {
         if (ent.off > file.size() - content_off || ent.sz > file.size() - content_off - ent.off) return false;
-        const uint8_t *src = file.data() + content_off + ent.off;
+        if (ent.sz) {
+            void *volatile pr = malloc((size_t)ent.sz);
+            if (!pr) return false;
+            free(pr);
+        }
+        const uint8_t *src = reinterpret_cast<const uint8_t *>(file.data()) + content_off + ent.off;
         out->assign(src, src + ent.sz);
         return true;
     }
@@ -37549,7 +37637,7 @@ static bool chm_read_object(const std::u16string &chm_path, const std::string &n
     if (!cd_e.found || !ct_e.found || !rt_e.found || cd_e.sec != 0 || ct_e.sec != 0 || rt_e.sec != 0) return false;
     auto sec0_slice = [&](const ChmEntry &e, const uint8_t **ptr, size_t *len) -> bool {
         if (e.off > file.size() - content_off || e.sz > file.size() - content_off - e.off) return false;
-        *ptr = file.data() + content_off + e.off;
+        *ptr = reinterpret_cast<const uint8_t *>(file.data()) + content_off + e.off;
         *len = (size_t)e.sz;
         return true;
     };
@@ -37586,7 +37674,9 @@ static bool chm_read_object(const std::u16string &chm_path, const std::string &n
     uint64_t end_frame = (ent.off + ent.sz - 1) / frame_len;
     uint64_t aligned_start = start_frame - (start_frame % reset_frames);
     if (rt_cnt == 0 || end_frame >= rt_cnt || rt_off + (uint64_t)rt_cnt * 8 > rt_n) return false;
-    if (end_frame - aligned_start >= 4096) return false;
+    void *volatile pr_out = malloc((size_t)ent.sz);
+    if (!pr_out) return false;
+    free(pr_out);
     out->clear();
     out->reserve((size_t)ent.sz);
     std::unique_ptr<uint8_t[]> fbuf(new (std::nothrow) uint8_t[32768]);
@@ -37907,11 +37997,29 @@ public:
         ULONG chars = 0, got = 0;
         HRESULT hr;
         { tt::AppCall app; hr = stm->Read(&chars, sizeof chars, &got); }
-        if (hr < 0 || got != sizeof chars || chars > 32768u) return E_FAIL;
+        if (hr < 0 || got != sizeof chars) return E_FAIL;
+        size_t bytes = 0, probe = 0;
+        if (!tt::checked_mul((size_t)chars, sizeof(WCHAR), &bytes)) return E_OUTOFMEMORY;
+        if (bytes) {
+            if (!tt::checked_add(bytes, sizeof(WCHAR) + 64u, &probe)) return E_OUTOFMEMORY;
+            void *volatile pr = malloc(probe);
+            if (!pr) return E_OUTOFMEMORY;
+            free(pr);
+        }
         std::u16string disp(chars, 0);
         if (chars > 0) {
-            { tt::AppCall app; hr = stm->Read(&disp[0], chars * 2u, &got); }
-            if (hr < 0 || got != chars * 2u) return E_FAIL;
+            WCHAR tmp[1024];
+            ULONG rem = chars, off = 0;
+            while (rem > 0) {
+                ULONG step = rem < 1024u ? rem : 1024u;
+                ULONG need_b = step * 2u;
+                got = 0;
+                { tt::AppCall app; hr = stm->Read(tmp, need_b, &got); }
+                if (hr < 0 || got != need_b) return E_FAIL;
+                memcpy(&disp[off], tmp, need_b);
+                off += step;
+                rem -= step;
+            }
         }
         std::u16string new_chm;
         std::string new_obj;
@@ -38592,15 +38700,22 @@ static bool wsc_read_file(const std::u16string &url, std::string *out)
     if (!read_f || !close_h) return false;
     HANDLE hf = tt_open_local_url_file(url, false);
     if (!hf || hf == (HANDLE)(intptr_t)-1) return false;
+    tt::TryBuf raw;
     char buf[4096];
-    constexpr size_t kMaxWsc = 4u << 20;
     for (;;) {
         DWORD got = 0;
         if (!read_f(hf, buf, (DWORD)sizeof(buf), &got, nullptr) || got == 0) break;
-        if (got > kMaxWsc - out->size()) { close_h(hf); out->clear(); return false; }
-        out->append(buf, got);
+        if (!raw.append(buf, got)) { close_h(hf); out->clear(); return false; }
     }
     close_h(hf);
+    if (raw.size()) {
+        size_t probe = 0;
+        if (!tt::checked_add(raw.size(), 65u, &probe)) return false;
+        void *volatile pr = malloc(probe);
+        if (!pr) return false;
+        free(pr);
+        out->assign(reinterpret_cast<const char *>(raw.data()), raw.size());
+    }
     return !out->empty();
 }
 
@@ -39621,7 +39736,6 @@ public:
     {
         if (!pfLicense || !tt_mem_writable(pfLicense, sizeof(BOOL))) return E_POINTER;
         ULONG tok = ulMaxTokenSize ? ulMaxTokenSize : 128;
-        if (tok > kMaxGuestStr) tok = (ULONG)kMaxGuestStr;
         __atomic_store_n(&max_tok_, tok, __ATOMIC_RELEASE);
         *pfLicense = FALSE;
         return S_OK;
@@ -39635,7 +39749,7 @@ public:
         if (max_tok == 0) max_tok = 128;
         TEXT_SOURCE_ snap{};
         if (!tt_peek_copy(&snap, ts, sizeof(snap))) return E_INVALIDARG;
-        for (int refills = 0; refills < 65536; refills++) {
+        for (;;) {
             while (snap.iCur < snap.iEnd) {
                 if (!snap.awcBuffer) return S_OK;
                 size_t cur_off = 0;
@@ -39644,7 +39758,6 @@ public:
                     !tt::checked_add((uintptr_t)snap.awcBuffer, cur_off, &start_addr))
                     return E_INVALIDARG;
                 size_t avail = (size_t)(snap.iEnd - snap.iCur);
-                if (avail > kMaxGuestStr) avail = kMaxGuestStr;
                 size_t bytes = 0;
                 if (!tt::checked_mul(avail, sizeof(WCHAR), &bytes) ||
                     !tt_mem_readable(reinterpret_cast<const void *>(start_addr), bytes))

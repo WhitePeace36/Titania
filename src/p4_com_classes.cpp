@@ -37,7 +37,9 @@
 #include "util/locked_copy.h"
 #include "util/guid.h"
 #include "util/live_com.h"
+#include "util/peek_len.h"
 #include "util/str_conv.h"
+#include "util/try_alloc.h"
 #include "util/disp_table.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
@@ -57,7 +59,9 @@ extern bool tt_process_only_exiter(void);
 #include "oleauto.h"
 #include "oaidl.h"
 #include "util/sized_read.h"
+#include <fcntl.h>
 #include <pthread.h>
+#include <sys/stat.h>
 #include <sys/sysinfo.h>
 #include <time.h>
 #include <unistd.h>
@@ -134,9 +138,6 @@ static constexpr WORD DISPATCH_METHOD_         = 0x1;
 static constexpr WORD DISPATCH_PROPERTYGET_    = 0x2;
 static constexpr WORD DISPATCH_PROPERTYPUT_    = 0x4;
 static constexpr WORD DISPATCH_PROPERTYPUTREF_ = 0x8;
-
-static constexpr size_t kMaxGuestStr   = 1u << 20;  /* 1M WCHARs */
-static constexpr size_t kMaxStreamBytes = 64u << 20; /* 64 MiB cap */
 
 /* ================================================================== Standard & Interface IIDs */
 
@@ -695,7 +696,62 @@ static inline bool probe_qi_args(const GUID *p, void **out, HRESULT *fail_hr)
     return true;
 }
 
-static bool safe_read_wstr(const WCHAR *s, std::u16string *out, bool allow_null = true) { return out && tt_read_guest_wstr(s, *out, kMaxGuestStr, allow_null); }
+static bool safe_read_wstr(const WCHAR *s, std::u16string *out, bool allow_null = true)
+{
+    if (!out) return false;
+    out->clear();
+    if (!s) return allow_null;
+    size_t len = 0;
+    if (!tt_peek_len(s, &len)) return false;
+    size_t bytes = 0, probe = 0;
+    if (!tt::checked_mul(len, sizeof(WCHAR), &bytes)) return false;
+    if (bytes) {
+        if (!tt::checked_add(bytes, sizeof(WCHAR) + 64u, &probe)) return false;
+        void *volatile p = malloc(probe);
+        if (!p) return false;
+        free(p);
+    }
+    out->resize(len);
+    if (bytes && !tt_peek_copy(out->data(), s, bytes)) { out->clear(); return false; }
+    return true;
+}
+
+static bool safe_read_astr(const char *s, std::string *out, bool allow_null = true)
+{
+    if (!out) return false;
+    out->clear();
+    if (!s) return allow_null;
+    size_t len = 0;
+    if (!tt_peek_len(s, &len)) return false;
+    if (len) {
+        size_t probe = 0;
+        if (!tt::checked_add(len, 65u, &probe)) return false;
+        void *volatile p = malloc(probe);
+        if (!p) return false;
+        free(p);
+    }
+    out->resize(len);
+    if (len && !tt_peek_copy(out->data(), s, len)) { out->clear(); return false; }
+    return true;
+}
+
+static bool read_regular_file_try(const char *upath, tt::TryBuf *out)
+{
+    if (!upath || !out) return false;
+    int fd = open(upath, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    struct stat st{};
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return false; }
+    uint8_t chunk[2048];
+    for (;;) {
+        ssize_t n = tt_read_some_fd(fd, chunk, sizeof(chunk));
+        if (n < 0) { close(fd); return false; }
+        if (n == 0) break;
+        if (!out->append(chunk, (size_t)n)) { close(fd); return false; }
+    }
+    close(fd);
+    return true;
+}
 
 static bool ascii_ieq(const std::u16string &a, const std::u16string &b) { return tt_u16_ieq(a, b); }
 static bool ascii_ieq_cstr(const std::u16string &a, const char *b) { return b && tt_u16_ascii_ieq(a, b); }
@@ -828,8 +884,7 @@ static HRESULT safe_copy_variant_ind(const VARIANT *src, VARIANT *dst)
         memcpy(&sa, val.parray, sizeof(sa));
         if (sa.cDims != 1 || sa.cbElements == 0) return E_INVALIDARG;
         size_t bytes = 0;
-        if (!tt::checked_mul((size_t)sa.rgsabound[0].cElements, (size_t)sa.cbElements, &bytes) ||
-            bytes > kMaxStreamBytes) return E_INVALIDARG;
+        if (!tt::checked_mul((size_t)sa.rgsabound[0].cElements, (size_t)sa.cbElements, &bytes)) return E_INVALIDARG;
         if (bytes > 0 && (!sa.pvData || !tt_mem_readable(sa.pvData, bytes))) return E_INVALIDARG;
         using fn_create_vec = SAFEARRAY *(WINAPI *)(VARTYPE, LONG, ULONG);
         using fn_destroy = HRESULT (WINAPI *)(SAFEARRAY *);
@@ -1773,7 +1828,11 @@ static std::u16string gameux_extract_gdf_guid(const std::u16string &gdf_path)
         DWORD sz = pSize(hm, hr);
         HANDLE hg = pLRes(hm, hr);
         const BYTE *p = hg ? (const BYTE *)pLock(hg) : nullptr;
-        if (p && sz >= 38 && sz <= (4u << 20)) {
+        if (p && sz >= 38) {
+            size_t probe = 0;
+            void *volatile pr = tt::checked_add((size_t)sz, 65u, &probe) ? malloc(probe) : nullptr;
+            if (!pr) { pFree(hm); return {}; }
+            free(pr);
             std::string ascii;
             bool utf16 = (sz >= 2 && ((p[0] == 0xFF && p[1] == 0xFE) || (p[0] == '<' && p[1] == 0)));
             if (utf16) {
@@ -2778,11 +2837,7 @@ public:
     HRESULT WINAPI put_Item(LONG index, BSTR value) override
     {
         std::u16string s;
-        if (value) {
-            size_t len = 0;
-            if (!tt_safe_cwcsnlen(value, kMaxGuestStr, &len)) return E_POINTER;
-            s.assign((const char16_t *)value, len);
-        }
+        if (!safe_read_wstr(value, &s, true)) return E_POINTER;
         tt::ScopedLock l(lock_);
         if (index < 0 || (size_t)index >= items_.size()) return E_INVALIDARG;
         items_[(size_t)index] = std::move(s);
@@ -2829,11 +2884,7 @@ public:
     {
         if (!retval || !tt_mem_writable(retval, sizeof(*retval))) return E_POINTER;
         std::u16string s;
-        if (value) {
-            size_t len = 0;
-            if (!tt_safe_cwcsnlen(value, kMaxGuestStr, &len)) return E_POINTER;
-            s.assign((const char16_t *)value, len);
-        }
+        if (!safe_read_wstr(value, &s, true)) return E_POINTER;
         LONG idx = 0;
         {
             tt::ScopedLock l(lock_);
@@ -2865,11 +2916,7 @@ public:
     HRESULT WINAPI Insert(LONG index, BSTR value) override
     {
         std::u16string s;
-        if (value) {
-            size_t len = 0;
-            if (!tt_safe_cwcsnlen(value, kMaxGuestStr, &len)) return E_POINTER;
-            s.assign((const char16_t *)value, len);
-        }
+        if (!safe_read_wstr(value, &s, true)) return E_POINTER;
         tt::ScopedLock l(lock_);
         if (index < 0 || (size_t)index > items_.size()) return E_INVALIDARG;
         items_.insert(items_.begin() + index, std::move(s));
@@ -6213,8 +6260,7 @@ class ADORecordsetObj final : public _Recordset_ {
             { tt::AppCall app; chr = ci->GetColumnInfo(&ncols, &cinfo, &sbuf); }
             if (chr == S_OK && cinfo) {
                 size_t cbytes = 0;
-                bool valid_ci = (ncols <= 65536u &&
-                                 tt::checked_mul((size_t)ncols, sizeof(DBCOLUMNINFO_), &cbytes) &&
+                bool valid_ci = (tt::checked_mul((size_t)ncols, sizeof(DBCOLUMNINFO_), &cbytes) &&
                                  (cbytes == 0 || tt_mem_readable(cinfo, cbytes)));
                 if (valid_ci) {
                     if (ADOFieldsObj *f = ensure_fields()) {
@@ -6440,13 +6486,17 @@ class ADORecordsetObj final : public _Recordset_ {
                 { tt::AppCall app; phr = ri->GetProperties(2, pq->idsets, &pq->nsets, &pq->sets); }
                 ULONG nsets = pq->nsets;
                 DBPROPSET_ *sets = pq->sets;
-                if (phr >= 0 && sets && nsets <= 1024 &&
-                    (nsets == 0 || tt_mem_readable(sets, (size_t)nsets * sizeof(DBPROPSET_)))) {
+                size_t sbytes = 0;
+                if (phr >= 0 && sets &&
+                    tt::checked_mul((size_t)nsets, sizeof(DBPROPSET_), &sbytes) &&
+                    (sbytes == 0 || tt_mem_readable(sets, sbytes))) {
                     for (ULONG i = 0; i < nsets; i++) {
                         DBPROPSET_ ps{};
                         memcpy(&ps, &sets[i], sizeof(ps));
-                        if (!ps.rgProperties || ps.cProperties > 4096 ||
-                            (ps.cProperties > 0 && !tt_mem_writable(ps.rgProperties, (size_t)ps.cProperties * sizeof(DBPROP_))))
+                        size_t pbytes = 0;
+                        if (!ps.rgProperties ||
+                            !tt::checked_mul((size_t)ps.cProperties, sizeof(DBPROP_), &pbytes) ||
+                            (pbytes > 0 && !tt_mem_writable(ps.rgProperties, pbytes)))
                             continue;
                         if (ps.guidPropertySet == DBPROPSET_ROWSET_) {
                             for (ULONG j = 0; j < ps.cProperties; j++) {
@@ -7992,8 +8042,7 @@ public:
         ULONG_PTR ord = 1;
         if (hr >= 0 && descs) {
             size_t dbytes = 0;
-            bool valid_descs = (nkeys <= 1024u &&
-                                tt::checked_mul((size_t)nkeys, sizeof(DBINDEXCOLUMNDESC_), &dbytes) &&
+            bool valid_descs = (tt::checked_mul((size_t)nkeys, sizeof(DBINDEXCOLUMNDESC_), &dbytes) &&
                                 (dbytes == 0 || tt_mem_readable(descs, dbytes)));
             if (valid_descs) {
                 for (ULONG_PTR i = 0; i < nkeys; i++) {
@@ -8015,12 +8064,16 @@ public:
                 tt_CoTaskMemFree(descs);
             }
         }
-        if (ps && nps <= 1024u && (nps == 0 || tt_mem_readable(ps, (size_t)nps * sizeof(DBPROPSET_)))) {
+        size_t ps_bytes = 0;
+        if (ps && tt::checked_mul((size_t)nps, sizeof(DBPROPSET_), &ps_bytes) &&
+            (ps_bytes == 0 || tt_mem_readable(ps, ps_bytes))) {
             for (ULONG i = 0; i < nps; i++) {
                 DBPROPSET_ pset{};
                 memcpy(&pset, &ps[i], sizeof(pset));
-                if (pset.rgProperties && pset.cProperties <= 4096u &&
-                    (pset.cProperties == 0 || tt_mem_writable(pset.rgProperties, (size_t)pset.cProperties * sizeof(DBPROP_)))) {
+                size_t pr_bytes = 0;
+                if (pset.rgProperties &&
+                    tt::checked_mul((size_t)pset.cProperties, sizeof(DBPROP_), &pr_bytes) &&
+                    (pr_bytes == 0 || tt_mem_writable(pset.rgProperties, pr_bytes))) {
                     for (ULONG j = 0; j < pset.cProperties; j++) tt_VariantClear(&pset.rgProperties[j].vValue);
                     tt_CoTaskMemFree(pset.rgProperties);
                 }
@@ -8467,12 +8520,17 @@ class ADOConnectionObj final : public tt::Com<ADOConnectionObj, _Connection_> {
                         { tt::AppCall app; ghr = dbp->GetProperties(1, &psg->idset, &psg->nsets, &psg->sets); }
                         ULONG nsets = psg->nsets;
                         DBPROPSET_ *sets = static_cast<DBPROPSET_ *>(psg->sets);
-                        if (ghr >= 0 && sets && nsets <= 1024 && tt_mem_readable(sets, nsets * sizeof(DBPROPSET_))) {
+                        size_t sbytes = 0;
+                        if (ghr >= 0 && sets &&
+                            tt::checked_mul((size_t)nsets, sizeof(DBPROPSET_), &sbytes) &&
+                            (sbytes == 0 || tt_mem_readable(sets, sbytes))) {
                             for (ULONG i = 0; i < nsets; i++) {
                                 DBPROPSET_ ps{};
                                 memcpy(&ps, &sets[i], sizeof(ps));
-                                if (ps.rgProperties && ps.cProperties <= 4096 &&
-                                    (ps.cProperties == 0 || tt_mem_writable(ps.rgProperties, ps.cProperties * sizeof(DBPROP_)))) {
+                                size_t pbytes = 0;
+                                if (ps.rgProperties &&
+                                    tt::checked_mul((size_t)ps.cProperties, sizeof(DBPROP_), &pbytes) &&
+                                    (pbytes == 0 || tt_mem_writable(ps.rgProperties, pbytes))) {
                                     for (ULONG j = 0; j < ps.cProperties; j++)
                                         tt_VariantClear(&ps.rgProperties[j].vValue);
                                     tt_CoTaskMemFree(ps.rgProperties);
@@ -9249,7 +9307,7 @@ public:
     }
     HRESULT WINAPI put_Position(ADO_LONGPTR_ position) override
     {
-        if (position < 0 || (size_t)position > kMaxStreamBytes) return AD_ERR_INVALIDARG_;
+        if (position < 0) return AD_ERR_INVALIDARG_;
         pthread_mutex_lock(&mu_);
         if (state_ == 0) { pthread_mutex_unlock(&mu_); return AD_ERR_OBJECTCLOSED_; }
         if ((size_t)position > buf_.size()) {
@@ -9409,21 +9467,29 @@ public:
         memcpy(&sa, psa, sizeof(sa));
         if (sa.cDims != 1 || sa.cbElements != 1) return E_INVALIDARG;
         size_t len = sa.rgsabound[0].cElements;
-        if (len > kMaxStreamBytes) return E_OUTOFMEMORY;
-        if (len > 0 && (!sa.pvData || !tt_mem_readable(sa.pvData, len))) return E_INVALIDARG;
-        std::vector<uint8_t> tmp(len);
-        if (len > 0) memcpy(tmp.data(), sa.pvData, len);
+        if (len > 0 && !sa.pvData) return E_INVALIDARG;
+        std::unique_ptr<uint8_t[]> tmp;
+        if (len > 0) {
+            tmp.reset(new (std::nothrow) uint8_t[len]);
+            if (!tmp) return E_OUTOFMEMORY;
+            if (!tt_peek_copy(tmp.get(), sa.pvData, len)) return E_INVALIDARG;
+        }
 
         pthread_mutex_lock(&mu_);
         if (state_ == 0) { pthread_mutex_unlock(&mu_); return AD_ERR_OBJECTCLOSED_; }
         if (type_ != 1) { pthread_mutex_unlock(&mu_); return AD_ERR_ILLEGALOPERATION_; }
         size_t end_pos = 0;
-        if (!tt::checked_add(pos_, len, &end_pos) || end_pos > kMaxStreamBytes) {
+        if (!tt::checked_add(pos_, len, &end_pos)) {
             pthread_mutex_unlock(&mu_);
             return E_OUTOFMEMORY;
         }
+        if (end_pos > buf_.capacity()) {
+            void *volatile pr = malloc(end_pos);
+            if (!pr) { pthread_mutex_unlock(&mu_); return E_OUTOFMEMORY; }
+            free(pr);
+        }
         if (end_pos > buf_.size()) buf_.resize(end_pos, 0);
-        if (len > 0) memcpy(buf_.data() + pos_, tmp.data(), len);
+        if (len > 0) memcpy(buf_.data() + pos_, tmp.get(), len);
         pos_ = end_pos;
         pthread_mutex_unlock(&mu_);
         return S_OK;
@@ -9583,16 +9649,23 @@ public:
         HANDLE h = create_f(reinterpret_cast<const WCHAR *>(path.c_str()), 0x80000000u /* GENERIC_READ */,
                             1u /* FILE_SHARE_READ */, nullptr, 3u /* OPEN_EXISTING */, 0x80u, nullptr);
         if (h == (HANDLE)(intptr_t)-1) return AD_ERR_READFILE_;
-        std::vector<uint8_t> data;
+        tt::TryBuf raw;
         uint8_t tmp[4096];
         for (;;) {
             DWORD rd = 0;
             if (!read_f(h, tmp, sizeof(tmp), &rd, nullptr) || rd > sizeof(tmp)) { close_f(h); return AD_ERR_READFILE_; }
             if (rd == 0) break;
-            if (data.size() + rd > kMaxStreamBytes) { close_f(h); return E_OUTOFMEMORY; }
-            data.insert(data.end(), tmp, tmp + rd);
+            if (!raw.append(tmp, rd)) { close_f(h); return E_OUTOFMEMORY; }
         }
         close_f(h);
+        std::vector<uint8_t> data;
+        if (raw.size()) {
+            void *volatile pr = malloc(raw.size());
+            if (!pr) return E_OUTOFMEMORY;
+            free(pr);
+            const uint8_t *rp = reinterpret_cast<const uint8_t *>(raw.data());
+            data.assign(rp, rp + raw.size());
+        }
         pthread_mutex_lock(&mu_);
         if (state_ == 0) { pthread_mutex_unlock(&mu_); return AD_ERR_OBJECTCLOSED_; }
         buf_ = std::move(data);
@@ -9721,9 +9794,14 @@ public:
             }
         }
         size_t end_pos = 0;
-        if (!tt::checked_add(pos_, bytes.size(), &end_pos) || end_pos > kMaxStreamBytes) {
+        if (!tt::checked_add(pos_, bytes.size(), &end_pos)) {
             pthread_mutex_unlock(&mu_);
             return E_OUTOFMEMORY;
+        }
+        if (end_pos > buf_.capacity()) {
+            void *volatile pr = malloc(end_pos);
+            if (!pr) { pthread_mutex_unlock(&mu_); return E_OUTOFMEMORY; }
+            free(pr);
         }
         if (end_pos > buf_.size()) buf_.resize(end_pos, 0);
         if (!bytes.empty()) memcpy(buf_.data() + pos_, bytes.data(), bytes.size());
@@ -10114,15 +10192,18 @@ static HRESULT datainit_get_init_string(IUnknown *pDataSource, BYTE fIncludePass
         }
         ULONG cSets = po ? po->cSets : 0;
         void *rawSets = po ? po->rawSets : nullptr;
-        if (ghr >= 0 && rawSets &&
-            cSets > 0 && cSets <= 1024 && tt_mem_readable(rawSets, cSets * sizeof(DBPROPSET_))) {
+        size_t sbytes = 0;
+        if (ghr >= 0 && rawSets && cSets > 0 &&
+            tt::checked_mul((size_t)cSets, sizeof(DBPROPSET_), &sbytes) &&
+            tt_mem_readable(rawSets, sbytes)) {
             DBPROPSET_ *sets = (DBPROPSET_ *)rawSets;
             for (ULONG s = 0; s < cSets; s++) {
                 DBPROPSET_ ps{};
                 memcpy(&ps, &sets[s], sizeof(ps));
-                bool valid_props = ps.rgProperties && ps.cProperties <= 4096 &&
-                                   (ps.cProperties == 0 ||
-                                    tt_mem_writable(ps.rgProperties, ps.cProperties * sizeof(DBPROP_)));
+                size_t pbytes = 0;
+                bool valid_props = ps.rgProperties &&
+                                   tt::checked_mul((size_t)ps.cProperties, sizeof(DBPROP_), &pbytes) &&
+                                   (pbytes == 0 || tt_mem_writable(ps.rgProperties, pbytes));
                 if (ps.guidPropertySet == DBPROPSET_DBINIT_ && valid_props) {
                     for (ULONG i = 0; i < ps.cProperties; i++) {
                         DBPROP_ dp{};
@@ -10209,7 +10290,6 @@ static HRESULT datainit_create_db_instance_ex(const GUID &clsidProvider, IUnknow
     if (cmq == 0 || !rgmq || !tt::checked_mul((size_t)cmq, sizeof(MULTI_QI_), &bytes) || !tt_mem_writable(rgmq, bytes))
         return E_INVALIDARG;
     auto *mq = static_cast<MULTI_QI_ *>(rgmq);
-    if (cmq > 4096u) return E_INVALIDARG;
     struct MqCtx {
         struct IidSlot { bool ok; GUID g; };
         IidSlot *iids = nullptr;
@@ -10686,20 +10766,30 @@ class DataConvertObj final : public tt::Com<DataConvertObj, IDataConvert_> {
             if (!pSrc) return E_INVALIDARG;
             size_t wlen = 0;
             if (nts || cbSrcLength == 0) {
-                if (!tt_safe_strnlen((const WCHAR *)pSrc, 2, 65536, &wlen)) return E_INVALIDARG;
+                if (!tt_peek_len((const WCHAR *)pSrc, &wlen)) return E_INVALIDARG;
             } else {
                 wlen = cbSrcLength / sizeof(WCHAR);
                 if (wlen > (size_t)(UINT_MAX / sizeof(WCHAR))) return E_INVALIDARG;
                 if (wlen && !tt_mem_readable(pSrc, wlen * sizeof(WCHAR))) return E_INVALIDARG;
             }
-            out->assign((const char16_t *)pSrc, wlen);
+            size_t wb = 0, probe = 0;
+            if (!tt::checked_mul(wlen, sizeof(WCHAR), &wb)) return E_OUTOFMEMORY;
+            if (wb) {
+                if (!tt::checked_add(wb, sizeof(WCHAR) + 64u, &probe)) return E_OUTOFMEMORY;
+                void *volatile pr = malloc(probe);
+                if (!pr) return E_OUTOFMEMORY;
+                free(pr);
+            }
+            out->resize(wlen);
+            if (wb && !tt_peek_copy(out->data(), pSrc, wb)) { out->clear(); return E_INVALIDARG; }
             return S_OK;
         }
         if (wSrcType == 129 /* STR */) {
             if (!pSrc) return E_INVALIDARG;
             size_t len = 0;
             if (nts || cbSrcLength == 0) {
-                if (!tt_safe_strnlen((const char *)pSrc, 1, 65536, &len)) return E_INVALIDARG;
+                if (!tt_peek_len((const char *)pSrc, &len)) return E_INVALIDARG;
+                if (len > (size_t)INT_MAX) return E_OUTOFMEMORY;
             } else {
                 len = cbSrcLength;
                 if (len > (size_t)INT_MAX || !tt_mem_readable(pSrc, len)) return E_INVALIDARG;
@@ -11085,9 +11175,9 @@ public:
             if (!pSrc) return E_INVALIDARG;
             size_t len = cbSrcLength;
             if ((dwFlags & 2u) /* DBDATACONVERT_LENGTHFROMNTS */ || len == 0) {
-                if (!tt_safe_strnlen((const char *)pSrc, 1, 65536, &len)) return E_INVALIDARG;
+                if (!tt_peek_len((const char *)pSrc, &len)) return E_INVALIDARG;
             } else {
-                if (len > (size_t)INT_MAX || !tt_mem_readable(pSrc, len)) return E_INVALIDARG;
+                if (!tt_mem_readable(pSrc, len)) return E_INVALIDARG;
             }
             size_t alloc_sz = 0;
             if (!tt::checked_add(len, (size_t)1, &alloc_sz)) return E_OUTOFMEMORY;
@@ -11404,12 +11494,20 @@ public:
                 if (!pSrc) return E_INVALIDARG;
                 size_t len = 0;
                 if ((dwFlags & 2u) /* DBDATACONVERT_LENGTHFROMNTS */ || cbSrcLength == 0) {
-                    if (!tt_safe_strnlen((const char *)pSrc, 1, 65536, &len)) return E_INVALIDARG;
+                    if (!tt_peek_len((const char *)pSrc, &len)) return E_INVALIDARG;
                 } else {
                     len = cbSrcLength;
-                    if (len > (size_t)INT_MAX || !tt_mem_readable(pSrc, len)) return E_INVALIDARG;
+                    if (!tt_mem_readable(pSrc, len)) return E_INVALIDARG;
                 }
-                a.assign((const char *)pSrc, len);
+                if (len) {
+                    size_t probe = 0;
+                    if (!tt::checked_add(len, 65u, &probe)) return E_OUTOFMEMORY;
+                    void *volatile pr = malloc(probe);
+                    if (!pr) return E_OUTOFMEMORY;
+                    free(pr);
+                }
+                a.resize(len);
+                if (len && !tt_peek_copy(a.data(), pSrc, len)) return E_INVALIDARG;
             } else {
                 std::u16string w;
                 HRESULT hr = format_src_wstr(wSrcType, cbSrcLength, pSrc, dwFlags, &w);
@@ -11752,7 +11850,7 @@ public:
         if (sb == 130 /* WSTR */) {
             size_t chars = 0, c1 = 0, bytes = 0;
             if (has_slen) chars = (size_t)(slen / sizeof(WCHAR));
-            else if (pSrc && tt_safe_strnlen((const WCHAR *)pSrc, 2, 65536, &chars)) {}
+            else if (pSrc && tt_peek_len((const WCHAR *)pSrc, &chars)) {}
             else { *pcbDstLength = 110; return S_OK; }
             if (wDstType == 130) {
                 if (!tt::checked_add(chars, (size_t)1, &c1) ||
@@ -11769,7 +11867,7 @@ public:
         if (sb == 129 /* STR */) {
             size_t chars = 0, c1 = 0, bytes = 0;
             if (has_slen) chars = (size_t)slen;
-            else if (pSrc && tt_safe_strnlen((const char *)pSrc, 1, 65536, &chars)) {}
+            else if (pSrc && tt_peek_len((const char *)pSrc, &chars)) {}
             else { *pcbDstLength = 110; return S_OK; }
             if (wDstType == 130) {
                 if (!tt::checked_add(chars, (size_t)1, &c1) ||
@@ -11933,11 +12031,19 @@ public:
             if (!tt_mem_readable(pdispparams, sizeof(DISPPARAMS))) { args_undo.end(); delete copied_args; return E_INVALIDARG; }
             DISPPARAMS dp;
             memcpy(&dp, pdispparams, sizeof dp);
-            if (dp.cArgs > 65536 || dp.cNamedArgs > 65536) { args_undo.end(); delete copied_args; return E_INVALIDARG; }
             if (dp.cArgs > 0) {
-                if (!dp.rgvarg || !tt_mem_readable(dp.rgvarg, (size_t)dp.cArgs * sizeof(VARIANT))) {
+                size_t abytes = 0;
+                if (!dp.rgvarg || !tt::checked_mul((size_t)dp.cArgs, sizeof(VARIANT), &abytes) ||
+                    !tt_mem_readable(dp.rgvarg, abytes)) {
                     args_undo.end(); delete copied_args; return E_INVALIDARG;
                 }
+                size_t vbytes = 0;
+                if (!tt::checked_mul((size_t)dp.cArgs, sizeof(VarBox), &vbytes)) {
+                    args_undo.end(); delete copied_args; return E_OUTOFMEMORY;
+                }
+                void *volatile pr = malloc(vbytes);
+                if (!pr) { args_undo.end(); delete copied_args; return E_OUTOFMEMORY; }
+                free(pr);
                 copied_args->reserve(dp.cArgs);
                 for (UINT i = 0; i < dp.cArgs; i++) {
                     VARIANT cp;
@@ -12272,10 +12378,17 @@ class MsdasqlObj final : public tt::Com<MsdasqlObj, IDBInitialize_> {
                 return S_OK;
             }
 
-            if (!rgPropIDSets || cPropIDSets > 1024 ||
-                !tt_mem_readable(rgPropIDSets, cPropIDSets * sizeof(DBPROPIDSET_)))
+            size_t is_bytes = 0;
+            if (!rgPropIDSets ||
+                !tt::checked_mul((size_t)cPropIDSets, sizeof(DBPROPIDSET_), &is_bytes) ||
+                !tt_mem_readable(rgPropIDSets, is_bytes))
                 return E_INVALIDARG;
             struct PropIdSetSnap { GUID guid; std::vector<DWORD> ids; };
+            size_t snap_bytes = 0;
+            if (!tt::checked_mul((size_t)cPropIDSets, sizeof(PropIdSetSnap), &snap_bytes)) return E_OUTOFMEMORY;
+            void *volatile pr_snap = malloc(snap_bytes);
+            if (!pr_snap) return E_OUTOFMEMORY;
+            free(pr_snap);
             auto *snap = new (std::nothrow) std::vector<PropIdSetSnap>();
             if (!snap) return E_OUTOFMEMORY;
             tt::UnwindUndo snap_undo(snap, [](void *q) { delete static_cast<std::vector<PropIdSetSnap> *>(q); });
@@ -12286,18 +12399,33 @@ class MsdasqlObj final : public tt::Com<MsdasqlObj, IDBInitialize_> {
                 memcpy(&in, &in_sets[s], sizeof(in));
                 PropIdSetSnap item{ in.guidPropertySet, {} };
                 if (in.cPropertyIDs > 0) {
-                    if (!in.rgPropertyIDs || in.cPropertyIDs > 4096 ||
-                        !tt_mem_readable(in.rgPropertyIDs, in.cPropertyIDs * sizeof(DWORD))) {
+                    size_t id_bytes = 0;
+                    if (!in.rgPropertyIDs ||
+                        !tt::checked_mul((size_t)in.cPropertyIDs, sizeof(DWORD), &id_bytes) ||
+                        !tt_mem_readable(in.rgPropertyIDs, id_bytes)) {
                         snap_undo.end();
                         delete snap;
                         return E_INVALIDARG;
                     }
-                    item.ids.assign(in.rgPropertyIDs, in.rgPropertyIDs + in.cPropertyIDs);
+                    void *volatile pr_ids = malloc(id_bytes);
+                    if (!pr_ids) { snap_undo.end(); delete snap; return E_OUTOFMEMORY; }
+                    free(pr_ids);
+                    item.ids.resize(in.cPropertyIDs);
+                    if (!tt_peek_copy(item.ids.data(), in.rgPropertyIDs, id_bytes)) {
+                        snap_undo.end();
+                        delete snap;
+                        return E_INVALIDARG;
+                    }
                 }
                 snap->push_back(std::move(item));
             }
 
-            size_t out_sets_sz = sizeof(DBPROPSET_) * cPropIDSets;
+            size_t out_sets_sz = 0;
+            if (!tt::checked_mul(sizeof(DBPROPSET_), (size_t)cPropIDSets, &out_sets_sz)) {
+                snap_undo.end();
+                delete snap;
+                return E_OUTOFMEMORY;
+            }
             DBPROPSET_ *out_sets = (DBPROPSET_ *)tt_CoTaskMemAlloc(out_sets_sz);
             auto *guard = new (std::nothrow) PropSetsGuard{ out_sets, cPropIDSets };
             if (!out_sets || !guard) {
@@ -12431,7 +12559,10 @@ class MsdasqlObj final : public tt::Com<MsdasqlObj, IDBInitialize_> {
         {
             SelfPin pin(p_);
             if (cPropSets == 0) return S_OK;
-            if (!rgPropSets || cPropSets > 1024 || !tt_mem_readable(rgPropSets, cPropSets * sizeof(DBPROPSET_)))
+            size_t sbytes = 0;
+            if (!rgPropSets ||
+                !tt::checked_mul((size_t)cPropSets, sizeof(DBPROPSET_), &sbytes) ||
+                !tt_mem_readable(rgPropSets, sbytes))
                 return E_INVALIDARG;
             struct SetItem { DWORD pid; VARIANT val; DWORD *status_ptr; };
             auto *items = new (std::nothrow) std::vector<SetItem>();
@@ -12442,8 +12573,10 @@ class MsdasqlObj final : public tt::Com<MsdasqlObj, IDBInitialize_> {
                 DBPROPSET_ ps{};
                 memcpy(&ps, &sets[s], sizeof(ps));
                 if (ps.cProperties == 0) continue;
-                if (!ps.rgProperties || ps.cProperties > 4096 ||
-                    !tt_mem_writable(ps.rgProperties, ps.cProperties * sizeof(DBPROP_))) {
+                size_t pbytes = 0;
+                if (!ps.rgProperties ||
+                    !tt::checked_mul((size_t)ps.cProperties, sizeof(DBPROP_), &pbytes) ||
+                    !tt_mem_writable(ps.rgProperties, pbytes)) {
                     items_undo.end();
                     delete items;
                     return E_INVALIDARG;
@@ -13659,9 +13792,12 @@ public:
         st.set = true;
         memcpy(&st.mt, pmt, sizeof(st.mt));
         if (st.mt.cbFormat > 0) {
-            if (st.mt.cbFormat > kMaxStreamBytes || !st.mt.pbFormat || !tt_mem_readable(st.mt.pbFormat, st.mt.cbFormat))
-                return E_INVALIDARG;
-            st.fmt.assign(st.mt.pbFormat, st.mt.pbFormat + st.mt.cbFormat);
+            if (!st.mt.pbFormat) return E_INVALIDARG;
+            void *volatile pr = malloc(st.mt.cbFormat);
+            if (!pr) return E_OUTOFMEMORY;
+            free(pr);
+            st.fmt.resize(st.mt.cbFormat);
+            if (!tt_peek_copy(st.fmt.data(), st.mt.pbFormat, st.mt.cbFormat)) return E_INVALIDARG;
         }
         if (!(flags & 0x1u /* DMO_SET_TYPEF_TEST_ONLY */)) {
             pthread_mutex_lock(&mu_); in_types_[idx] = std::move(st); pthread_mutex_unlock(&mu_);
@@ -13683,9 +13819,12 @@ public:
         if (has_prop_store_ && !valid_aec_dmo_mt(&st.mt, &w))
             return (flags & 0x1u) ? S_FALSE : (HRESULT)0x80040205; /* DMO_E_TYPE_NOT_ACCEPTED */
         if (st.mt.cbFormat > 0) {
-            if (st.mt.cbFormat > kMaxStreamBytes || !st.mt.pbFormat || !tt_mem_readable(st.mt.pbFormat, st.mt.cbFormat))
-                return E_INVALIDARG;
-            st.fmt.assign(st.mt.pbFormat, st.mt.pbFormat + st.mt.cbFormat);
+            if (!st.mt.pbFormat) return E_INVALIDARG;
+            void *volatile pr = malloc(st.mt.cbFormat);
+            if (!pr) return E_OUTOFMEMORY;
+            free(pr);
+            st.fmt.resize(st.mt.cbFormat);
+            if (!tt_peek_copy(st.fmt.data(), st.mt.pbFormat, st.mt.cbFormat)) return E_INVALIDARG;
         }
         if (!(flags & 0x1u)) {
             pthread_mutex_lock(&mu_);
@@ -13797,10 +13936,15 @@ public:
         HRESULT hr;
         { tt::AppCall app; hr = buf->GetBufferAndLength(&ptr, &cb); }
         if (hr < 0) return hr;
-        if (cb > kMaxStreamBytes) return E_OUTOFMEMORY;
-        if (cb > 0 && (!ptr || !tt_mem_readable(ptr, cb))) return E_INVALIDARG;
+        if (cb > 0 && !ptr) return E_INVALIDARG;
         std::vector<uint8_t> tmp;
-        if (cb > 0) tmp.assign(ptr, ptr + cb);
+        if (cb > 0) {
+            void *volatile pr = malloc(cb);
+            if (!pr) return E_OUTOFMEMORY;
+            free(pr);
+            tmp.resize(cb);
+            if (!tt_peek_copy(tmp.data(), ptr, cb)) return E_INVALIDARG;
+        }
         pthread_mutex_lock(&mu_);
         if (has_queued_) { pthread_mutex_unlock(&mu_); return DMO_E_NOTACCEPTING_; }
         queued_ = std::move(tmp);
@@ -13870,11 +14014,13 @@ public:
                 DWORD sample_sz = (ch && bits >= 8) ? (DWORD)ch * (DWORD)(bits / 8u) : 2u;
                 DWORD fsamp = (feat_mode && feat_frame > 0) ? (DWORD)feat_frame :
                               (rate == 8000 ? 80u : rate == 11025 ? 128u : rate == 16000 ? 160u : rate == 22050 ? 256u : (rate ? rate / 100u : 160u));
-                if (fsamp > 0 && fsamp <= 65536u && sample_sz > 0 && sample_sz <= 64u) {
+                size_t fbytes = 0;
+                if (fsamp > 0 && sample_sz > 0 && sample_sz <= 64u &&
+                    tt::checked_mul((size_t)fsamp, (size_t)sample_sz, &fbytes) && fbytes <= UINT32_MAX) {
                     synth_aec = true;
                     aec_rate = rate ? rate : 16000u;
                     aec_samples = fsamp;
-                    aec_frame_bytes = fsamp * sample_sz;
+                    aec_frame_bytes = (DWORD)fbytes;
                 }
             }
             pthread_mutex_unlock(&mu_);
@@ -15532,7 +15678,6 @@ public:
     HRESULT WINAPI SetData(const WCHAR *nm, ULONG cb, const BYTE *p) override
     {
         std::u16string k; if (!safe_read_wstr(nm, &k, true)) return E_INVALIDARG;
-        if (cb > kMaxStreamBytes) return E_OUTOFMEMORY;
         if (cb > 0 && (!p || !tt_mem_readable(p, cb))) return E_INVALIDARG;
         HANDLE hk = nullptr; bool ro = false; SharedBox<SpDataKeyNode> nd;
         if (!get_backing(&hk, &ro, &nd)) return E_HANDLE_;
@@ -15541,7 +15686,13 @@ public:
             return sp_reg_err_to_hr(sp_reg_set(hk, vn, SP_REG_BINARY_, p, cb));
         }
         std::vector<uint8_t> data;
-        if (cb > 0) data.assign(p, p + cb);
+        if (cb > 0) {
+            void *volatile pr = malloc(cb);
+            if (!pr) return E_OUTOFMEMORY;
+            free(pr);
+            data.resize(cb);
+            if (!tt_peek_copy(data.data(), p, cb)) return E_INVALIDARG;
+        }
         pthread_mutex_lock(&nd->mu);
         for (auto &v : nd->vals) {
             if (ascii_ieq(v.name, k)) { v.kind = 0; v.bin = std::move(data); pthread_mutex_unlock(&nd->mu); return S_OK; }
@@ -15619,12 +15770,18 @@ public:
             LONG err = sp_reg_query(hk, vn, &type, nullptr, &cb);
             if (err != 0) return sp_reg_err_to_hr(err);
             if (type != SP_REG_SZ_ && type != SP_REG_EXPAND_SZ_) return SPERR_NOT_FOUND_;
-            if (cb > kMaxStreamBytes) return E_OUTOFMEMORY;
-            std::vector<BYTE> buf;
-            err = tt_sized_read(cb, ERROR_MORE_DATA, [&](DWORD &size) { buf.assign((size_t)size + 4, 0); return sp_reg_query(hk, vn, &type, buf.data(), &size); });
+            std::unique_ptr<BYTE[]> buf;
+            err = tt_sized_read(cb, ERROR_MORE_DATA, [&](DWORD &size) -> LONG {
+                size_t alloc_n = 0;
+                if (!tt::checked_add((size_t)size, 4u, &alloc_n)) return 8 /* ERROR_NOT_ENOUGH_MEMORY */;
+                buf.reset(new (std::nothrow) BYTE[alloc_n]);
+                if (!buf) return 8 /* ERROR_NOT_ENOUGH_MEMORY */;
+                memset(buf.get(), 0, alloc_n);
+                return sp_reg_query(hk, vn, &type, buf.get(), &size);
+            });
             if (err != 0) return sp_reg_err_to_hr(err);
             size_t chars = cb / 2;
-            const char16_t *ws = reinterpret_cast<const char16_t *>(buf.data());
+            const char16_t *ws = reinterpret_cast<const char16_t *>(buf.get());
             while (chars > 0 && ws[chars - 1] == 0) chars--;
             std::u16string res(ws, chars);
             WCHAR *p = alloc_cotask_wstr(res);
@@ -16204,11 +16361,9 @@ public:
     {
         SelfPin pin(this);
         if (cTokens == 0) return S_OK;
-        constexpr ULONG kMaxTokens = 65536u;
         size_t bytes = 0;
         if (!tt::checked_mul((size_t)cTokens, sizeof(ISpObjectToken_ *), &bytes)) return E_INVALIDARG;
         if (!pToken || !tt_mem_readable(pToken, bytes)) return E_INVALIDARG;
-        if (cTokens > kMaxTokens) return E_OUTOFMEMORY;
         GuestBuf req_g;
         struct ReqStage { BOOL match; WCHAR str[1]; };
         ReqStage *req_st = nullptr;
@@ -16217,10 +16372,6 @@ public:
             std::u16string req;
             pthread_mutex_lock(&mu_);
             if (!initialized_) { pthread_mutex_unlock(&mu_); return SPERR_UNINITIALIZED_; }
-            if (tokens_.size() >= kMaxTokens || cTokens > kMaxTokens - tokens_.size()) {
-                pthread_mutex_unlock(&mu_);
-                return E_OUTOFMEMORY;
-            }
             req = req_attribs_;
             pthread_mutex_unlock(&mu_);
             if (!req.empty()) {
@@ -16244,8 +16395,11 @@ public:
         auto *ctx = new (std::nothrow) AddCtx();
         if (!ctx) return E_OUTOFMEMORY;
         tt::UnwindUndo ctx_undo(ctx, [](void *p) { delete static_cast<AddCtx *>(p); });
+        void *volatile pr_raw = malloc(bytes);
+        if (!pr_raw) { ctx_undo.end(); delete ctx; return E_OUTOFMEMORY; }
+        free(pr_raw);
         ctx->raw_ptrs.resize(cTokens);
-        memcpy(ctx->raw_ptrs.data(), pToken, bytes);
+        if (!tt_peek_copy(ctx->raw_ptrs.data(), pToken, bytes)) { ctx_undo.end(); delete ctx; return E_INVALIDARG; }
         ctx->add.reserve(std::min<size_t>(cTokens, 256u));
         for (ULONG i = 0; i < cTokens; i++) {
             ISpObjectToken_ *tok = ctx->raw_ptrs[i];
@@ -16266,12 +16420,6 @@ public:
             ctx->add.push_back(std::move(box));
         }
         pthread_mutex_lock(&mu_);
-        if (tokens_.size() > kMaxTokens || ctx->add.size() > kMaxTokens - tokens_.size()) {
-            pthread_mutex_unlock(&mu_);
-            ctx_undo.end();
-            delete ctx;
-            return E_OUTOFMEMORY;
-        }
         for (auto &b : ctx->add) tokens_.push_back(std::move(b));
         pthread_mutex_unlock(&mu_);
         ctx_undo.end();
@@ -16292,7 +16440,7 @@ public:
         { tt::AppCall app; ghr = e->GetCount(&count); }
         if (ghr < 0) return S_OK;
         tt::CallRefs refs;
-        for (ULONG i = 0; i < count && i < 1024; i++) {
+        for (ULONG i = 0; i < count; i++) {
             ISpObjectToken_ *tok = nullptr;
             HRESULT ihr;
             { tt::AppCall app; ihr = e->Item(i, &tok); }
@@ -16462,7 +16610,7 @@ public:
             }
             if (ub >= lb) {
                 uint64_t cnt64 = (uint64_t)((int64_t)ub - (int64_t)lb) + 1u;
-                if (cnt64 > (64u << 20)) { tt_VariantClear(&v); return E_OUTOFMEMORY; }
+                if (cnt64 > UINT32_MAX) { tt_VariantClear(&v); return E_OUTOFMEMORY; }
                 size_t cnt = (size_t)cnt64;
                 void *raw = nullptr;
                 if (ac_fn(v.parray, &raw) >= 0 && raw) {
@@ -16495,7 +16643,6 @@ public:
         HRESULT hr;
         { tt::AppCall app; hr = ipin.ptr()->GetData(name, &cb, nullptr); }
         if (hr < 0) return hr;
-        if (cb > (64u << 20)) return E_OUTOFMEMORY;
         GuestBuf buf_g;
         ULONG cb2 = cb;
         if (cb > 0) {
@@ -17519,8 +17666,6 @@ public:
     }
 };
 
-static constexpr size_t kMaxWfxCbSize = 65536;
-
 static WAVEFORMATEX_ default_pcm_wfx()
 {
     WAVEFORMATEX_ w{};
@@ -17545,7 +17690,6 @@ static std::vector<uint8_t> default_pcm_wfx_blob()
 static bool read_wfx_blob(const WAVEFORMATEX_ *w, std::vector<uint8_t> *out)
 {
     if (!w || !tt_mem_readable(w, sizeof(WAVEFORMATEX_))) return false;
-    if (w->cbSize > kMaxWfxCbSize) return false;
     size_t total = 0;
     if (!tt::checked_add(sizeof(WAVEFORMATEX_), (size_t)w->cbSize, &total)) return false;
     if (!tt_mem_readable(w, total)) return false;
@@ -17729,18 +17873,26 @@ public:
             tt::AppCall app;
             return bs_pin.ptr()->Write(pv, cb, pcbWritten);
         }
-        if (cb > kMaxStreamBytes) return E_OUTOFMEMORY;
-        std::vector<uint8_t> tmp;
-        if (cb > 0) tmp.assign((const uint8_t *)pv, (const uint8_t *)pv + cb);
+        std::unique_ptr<uint8_t[]> tmp;
+        if (cb > 0) {
+            tmp.reset(new (std::nothrow) uint8_t[cb]);
+            if (!tmp) return E_OUTOFMEMORY;
+            if (!tt_peek_copy(tmp.get(), pv, cb)) return STG_E_INVALIDPOINTER_;
+        }
         pthread_mutex_lock(&mu_);
         if (state_ != State::Open) { State s = state_; pthread_mutex_unlock(&mu_); return s == State::Closed ? SPERR_STREAM_CLOSED_ : SPERR_UNINITIALIZED_; }
         size_t end_pos = 0;
-        if (!tt::checked_add(pos_, (size_t)cb, &end_pos) || end_pos > kMaxStreamBytes) {
+        if (!tt::checked_add(pos_, (size_t)cb, &end_pos)) {
             pthread_mutex_unlock(&mu_);
             return E_OUTOFMEMORY;
         }
+        if (end_pos > data_.capacity()) {
+            void *volatile pr = malloc(end_pos);
+            if (!pr) { pthread_mutex_unlock(&mu_); return E_OUTOFMEMORY; }
+            free(pr);
+        }
         if (end_pos > data_.size()) data_.resize(end_pos, 0);
-        if (cb > 0) memcpy(data_.data() + pos_, tmp.data(), cb);
+        if (cb > 0) memcpy(data_.data() + pos_, tmp.get(), cb);
         pos_ = end_pos;
         pthread_mutex_unlock(&mu_);
         if (pcbWritten && !tt_poke(pcbWritten, cb)) return STG_E_INVALIDPOINTER_;
@@ -17767,7 +17919,7 @@ public:
         else if (origin == 2) base = (int64_t)data_.size();
         else { pthread_mutex_unlock(&mu_); return STG_E_INVALIDFUNCTION_; }
         int64_t target = 0;
-        if (__builtin_add_overflow(base, (int64_t)move, &target) || target < 0 || (uint64_t)target > kMaxStreamBytes) {
+        if (__builtin_add_overflow(base, (int64_t)move, &target) || target < 0 || (uint64_t)target > SIZE_MAX) {
             pthread_mutex_unlock(&mu_);
             return STG_E_SEEKERROR_;
         }
@@ -17789,9 +17941,14 @@ public:
             tt::AppCall app;
             return bs_pin.ptr()->SetSize(sz);
         }
-        if (sz > kMaxStreamBytes) return E_OUTOFMEMORY;
+        if (sz > SIZE_MAX) return E_OUTOFMEMORY;
         pthread_mutex_lock(&mu_);
         if (state_ != State::Open) { State s = state_; pthread_mutex_unlock(&mu_); return s == State::Closed ? SPERR_STREAM_CLOSED_ : SPERR_UNINITIALIZED_; }
+        if ((size_t)sz > data_.capacity()) {
+            void *volatile pr = malloc((size_t)sz);
+            if (!pr) { pthread_mutex_unlock(&mu_); return E_OUTOFMEMORY; }
+            free(pr);
+        }
         data_.resize((size_t)sz, 0);
         pthread_mutex_unlock(&mu_);
         return S_OK;
@@ -18508,10 +18665,13 @@ public:
                 const int16_t *in = (const int16_t *)buf;
                 int64_t n_in = (int64_t)(cb / 2);
                 double step = (double)in_rate_ / (double)out_rate_;
-                size_t est = (size_t)((double)n_in / step) + 4;
-                if (est > 16u * 1024u * 1024u) return E_OUTOFMEMORY;
+                double est_d = (double)n_in / step + 4.0;
+                size_t pcm_bytes = 0;
+                if (!(est_d >= 0.0 && est_d < (double)SIZE_MAX)) return E_OUTOFMEMORY;
+                size_t est = (size_t)est_d;
+                if (!tt::checked_mul(est, sizeof(int16_t), &pcm_bytes)) return E_OUTOFMEMORY;
                 GuestBuf pcm_g;
-                int16_t *out_pcm = static_cast<int16_t *>(pcm_g.alloc(est * sizeof(int16_t), false));
+                int16_t *out_pcm = static_cast<int16_t *>(pcm_g.alloc(pcm_bytes, false));
                 if (!out_pcm) return E_OUTOFMEMORY;
                 size_t out_n = 0;
                 int64_t base = total_in_samples_;
@@ -20913,12 +21073,14 @@ public:
     explicit Dx8MeshObj(LONG fvf = 0x12) : fvf_(fvf) {}
     bool init(LONG nfaces, LONG nverts)
     {
-        if (nverts > 0 && nverts <= 65536) {
+        if (nverts > 0) {
             if (!verts_.assign_fill((size_t)nverts, { 0, 0, 0 }) ||
                 !norms_.assign_fill((size_t)nverts, { 0, 1, 0 })) return false;
         }
-        if (nfaces > 0 && nfaces <= 65536) {
-            if (!indices_.assign_fill((size_t)nfaces * 3, 0)) return false;
+        if (nfaces > 0) {
+            size_t idx_cnt = 0;
+            if (!tt::checked_mul((size_t)nfaces, 3u, &idx_cnt) ||
+                !indices_.assign_fill(idx_cnt, 0)) return false;
         }
         return true;
     }
@@ -21080,11 +21242,11 @@ public:
         std::string u8 = tt_u16_to_utf8(fp);
         char *up = tt_win_to_unix(u8.c_str());
         if (!up) return (HRESULT)0x80070002u;
-        std::vector<uint8_t> raw;
-        bool ok = tt_read_regular_file(up, raw, 1u << 20);
+        tt::TryBuf raw;
+        bool ok = read_regular_file_try(up, &raw);
         free(up);
         if (!ok) return (HRESULT)0x80070002u;
-        BSTR src = alloc_bstr(tt_utf8_to_u16(std::string((const char *)raw.data(), raw.size())));
+        BSTR src = alloc_bstr(tt_utf8_to_u16(reinterpret_cast<const char *>(raw.data()), raw.size()));
         if (!src) return E_OUTOFMEMORY;
         HRESULT hr = AssembleShader(src, flags, errs, consts, r);
         tt_SysFreeString(src);
@@ -21233,7 +21395,7 @@ public:
     {
         if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER;
         *r = nullptr;
-        if (nfaces < 0 || nverts < 0 || nfaces > 65536 || nverts > 65536) return E_INVALIDARG;
+        if (nfaces < 0 || nverts < 0) return E_INVALIDARG;
         auto *m = new (std::nothrow) Dx8MeshObj(0x12);
         if (!m || !m->init(nfaces, nverts)) { if (m) m->Release(); return E_OUTOFMEMORY; }
         m->publish();
@@ -21244,7 +21406,7 @@ public:
     {
         if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER;
         *r = nullptr;
-        if (nfaces < 0 || nverts < 0 || nfaces > 65536 || nverts > 65536) return E_INVALIDARG;
+        if (nfaces < 0 || nverts < 0) return E_INVALIDARG;
         auto *m = new (std::nothrow) Dx8MeshObj(fvf);
         if (!m || !m->init(nfaces, nverts)) { if (m) m->Release(); return E_OUTOFMEMORY; }
         m->publish();
@@ -21371,7 +21533,7 @@ public:
     {
         if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER;
         *r = nullptr;
-        if (sz < 0 || sz > 64 * 1024 * 1024) return E_INVALIDARG;
+        if (sz < 0) return E_INVALIDARG;
         auto *b = new (std::nothrow) Dx8BufferObj();
         if (!b || !b->init((size_t)sz)) { if (b) b->Release(); return E_OUTOFMEMORY; }
         b->publish();
@@ -21390,8 +21552,8 @@ public:
         std::string u8 = tt_u16_to_utf8(fp);
         char *up = tt_win_to_unix(u8.c_str());
         if (!up) return (HRESULT)0x80070002u;
-        std::vector<uint8_t> raw;
-        bool ok = tt_read_regular_file(up, raw, 16u * 1024u * 1024u);
+        tt::TryBuf raw;
+        bool ok = read_regular_file_try(up, &raw);
         free(up);
         if (!ok) return (HRESULT)0x80070002u;
         auto *m = new (std::nothrow) Dx8MeshObj(0x12);
@@ -22248,8 +22410,8 @@ static WINAPI int tt_DsBrowseForContainerA(DSBROWSEINFOA_ *pInfo)
         return -1;
     std::string atmp;
     std::u16string wtmp;
-    if (!tt_read_guest_astr(info.pszCaption, atmp, kMaxGuestStr, true) ||
-        !tt_read_guest_astr(info.pszTitle, atmp, kMaxGuestStr, true) ||
+    if (!safe_read_astr(info.pszCaption, &atmp, true) ||
+        !safe_read_astr(info.pszTitle, &atmp, true) ||
         !safe_read_wstr(info.pszRoot, &wtmp, true) || !safe_read_wstr(info.pUserName, &wtmp, true) ||
         !safe_read_wstr(info.pPassword, &wtmp, true))
         return -1;

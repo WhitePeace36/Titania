@@ -12,8 +12,11 @@
  */
 #include "titania.h"
 #include "util/guest_copy.h"
+#include "util/peek_len.h"
 #include "util/proxy_list.h"
 #include "util/read_once.h"
+#include "util/stack_room.h"
+#include "util/try_alloc.h"
 #include <algorithm>
 #include <arpa/inet.h>
 #include <cmath>
@@ -24,11 +27,13 @@
 #include <map>
 #include <net/if.h>
 #include <netdb.h>
+#include <new>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <string>
+#include <string_view>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -38,12 +43,6 @@
 namespace {
 
 constexpr DWORD ERR_CAN_NOT_COMPLETE = 1003;
-constexpr size_t MAX_PAC_SIZE = 1024 * 1024;
-constexpr size_t MAX_JS_STR_LEN = 65536;
-constexpr size_t MAX_REGEX_PAT_LEN = 2048;
-constexpr int MAX_REGEX_STEPS = 50000;
-constexpr int MAX_EVAL_DEPTH = 128;
-constexpr int MAX_EVAL_STEPS = 50000;
 
 long long to_safe_ll(double d, long long lo, long long hi)
 {
@@ -60,9 +59,16 @@ struct AutoProxyScriptBuffer {
 };
 static_assert(sizeof(AutoProxyScriptBuffer) == (TT_64 ? 24 : 12), "AUTO_PROXY_SCRIPT_BUFFER");
 
+struct PacScriptBuf {
+    LONG refs = 1;
+    tt::TryBuf data;
+    void add_ref() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+    void release() { if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) delete this; }
+};
+
 pthread_mutex_t g_pac_mu = PTHREAD_MUTEX_INITIALIZER;
 bool g_pac_loaded = false;
-std::string g_pac_script;
+PacScriptBuf *g_pac_script = nullptr;
 
 std::string to_lower_ascii(const std::string &s)
 {
@@ -275,7 +281,7 @@ struct Tok {
     std::string flags;
 };
 
-std::vector<Tok> tokenize_pac(const std::string &src)
+std::vector<Tok> tokenize_pac(std::string_view src)
 {
     std::vector<Tok> out;
     size_t i = 0, n = src.size();
@@ -357,13 +363,13 @@ std::vector<Tok> tokenize_pac(const std::string &src)
                     }
                 }
             }
-            out.push_back({ TokKind::Num, src.substr(s, i - s), "" });
+            out.push_back({ TokKind::Num, std::string(src.substr(s, i - s)), "" });
             continue;
         }
         if (isalpha((unsigned char)c) || c == '_' || c == '$') {
             size_t s = i;
             while (i < n && (isalnum((unsigned char)src[i]) || src[i] == '_' || src[i] == '$')) i++;
-            out.push_back({ TokKind::Ident, src.substr(s, i - s), "" });
+            out.push_back({ TokKind::Ident, std::string(src.substr(s, i - s)), "" });
             continue;
         }
         auto match2 = [&](char a, char b) { return c == a && i + 1 < n && src[i + 1] == b; };
@@ -405,20 +411,16 @@ std::vector<Tok> tokenize_pac(const std::string &src)
     return out;
 }
 
-/* Simple exception-free regex matcher for common PAC patterns (^, $, ., .*, \., literal, |)
- * with a strict backtracking step budget to prevent exponential ReDoS. */
+/* Simple exception-free regex matcher for common PAC patterns (^, $, ., .*, \., literal, |). */
 bool simple_regex_match_here(const std::string &pat, size_t pi, const std::string &text, size_t ti,
-                             bool icase, int depth, int &budget)
+                             bool icase)
 {
-    if (depth > 64 || budget <= 0) return false;
-    budget--;
+    if (tt_stack_ends(65536)) return false;
     auto ceq = [&](char a, char b) {
         if (!icase) return a == b;
         return tolower((unsigned char)a) == tolower((unsigned char)b);
     };
     while (pi < pat.size()) {
-        if (budget <= 0) return false;
-        budget--;
         if (pat[pi] == '$' && pi + 1 == pat.size()) return ti == text.size();
         bool escaped = false;
         char pc = pat[pi];
@@ -461,17 +463,16 @@ bool simple_regex_match_here(const std::string &pat, size_t pi, const std::strin
             size_t k = 0;
             while (ti + k < text.size() && char_match(text[ti + k])) k++;
             for (size_t r = k + 1; r-- > min_rep;) {
-                if (budget <= 0) return false;
-                if (simple_regex_match_here(pat, after, text, ti + r, icase, depth + 1, budget)) return true;
+                if (simple_regex_match_here(pat, after, text, ti + r, icase)) return true;
             }
             return false;
         }
         if (qmark) {
             size_t after = next_pi + 1;
             if (ti < text.size() && char_match(text[ti]) &&
-                simple_regex_match_here(pat, after, text, ti + 1, icase, depth + 1, budget))
+                simple_regex_match_here(pat, after, text, ti + 1, icase))
                 return true;
-            return simple_regex_match_here(pat, after, text, ti, icase, depth + 1, budget);
+            return simple_regex_match_here(pat, after, text, ti, icase);
         }
         if (ti >= text.size() || !char_match(text[ti])) return false;
         pi = next_pi;
@@ -482,12 +483,10 @@ bool simple_regex_match_here(const std::string &pat, size_t pi, const std::strin
 
 bool simple_regex_test(const std::string &pat, const std::string &flags, const std::string &text)
 {
-    if (pat.size() > MAX_REGEX_PAT_LEN) return false;
     bool icase = flags.find('i') != std::string::npos;
-    int budget = MAX_REGEX_STEPS;
     /* Split top-level '|' alternatives */
     size_t pos = 0;
-    while (pos <= pat.size() && budget > 0) {
+    while (pos <= pat.size()) {
         size_t bar = std::string::npos;
         for (size_t i = pos; i < pat.size(); i++) {
             if (pat[i] == '\\' && i + 1 < pat.size()) { i++; continue; }
@@ -495,10 +494,10 @@ bool simple_regex_test(const std::string &pat, const std::string &flags, const s
         }
         std::string sub = (bar == std::string::npos) ? pat.substr(pos) : pat.substr(pos, bar - pos);
         if (!sub.empty() && sub[0] == '^') {
-            if (simple_regex_match_here(sub, 1, text, 0, icase, 0, budget)) return true;
+            if (simple_regex_match_here(sub, 1, text, 0, icase)) return true;
         } else {
-            for (size_t ti = 0; ti <= text.size() && budget > 0; ti++) {
-                if (simple_regex_match_here(sub, 0, text, ti, icase, 0, budget)) return true;
+            for (size_t ti = 0; ti <= text.size(); ti++) {
+                if (simple_regex_match_here(sub, 0, text, ti, icase)) return true;
             }
         }
         if (bar == std::string::npos) break;
@@ -516,8 +515,6 @@ struct PacEval {
     const std::vector<Tok> &toks;
     std::map<std::string, PacFuncDef> funcs;
     std::map<std::string, JsVal> globals;
-    int steps = 0;
-    int depth = 0;
     bool aborted = false;
 
     explicit PacEval(const std::vector<Tok> &t) : toks(t) {}
@@ -526,21 +523,29 @@ struct PacEval {
         PacEval &ev;
         bool ok;
         explicit DepthGuard(PacEval &e)
-            : ev(e), ok(!e.aborted && e.depth < MAX_EVAL_DEPTH && ++e.steps <= MAX_EVAL_STEPS)
+            : ev(e), ok(!e.aborted && !tt_stack_ends(65536))
         {
-            if (ok) ev.depth++;
-            else ev.aborted = true;
+            if (!ok) ev.aborted = true;
         }
-        ~DepthGuard() { if (ok) ev.depth--; }
     };
 
     JsVal concat_strings(const std::string &a, const std::string &b)
     {
-        if (a.size() > MAX_JS_STR_LEN || b.size() > MAX_JS_STR_LEN - a.size()) {
+        size_t need = 0;
+        if (!tt::checked_add(a.size(), b.size(), &need) || need > SIZE_MAX - 64u) {
             aborted = true;
             return JsVal::undef();
         }
-        return JsVal::string(a + b);
+        if (need >= 65536u) {
+            void *volatile probe = malloc(need + 64u);
+            if (!probe) { aborted = true; return JsVal::undef(); }
+            free(probe);
+        }
+        std::string r;
+        r.reserve(need);
+        r.append(a);
+        r.append(b);
+        return JsVal::string(std::move(r));
     }
 
     const Tok &at(size_t i) const { return i < toks.size() ? toks[i] : toks.back(); }
@@ -1072,7 +1077,6 @@ struct PacEval {
         }
         int par = 0;
         while (at(i).kind != TokKind::Eof && !aborted) {
-            if (++steps > MAX_EVAL_STEPS) { aborted = true; return; }
             TokKind k = at(i).kind;
             if (k == TokKind::LParen) par++;
             else if (k == TokKind::RParen && par > 0) par--;
@@ -1153,7 +1157,7 @@ struct PacEval {
             size_t body_tok = i;
             skip_stmt(i);
             size_t end_tok = i;
-            while (!returned && !aborted && ++steps <= MAX_EVAL_STEPS) {
+            while (!returned && !aborted) {
                 size_t ci = cond_tok;
                 if (at(ci).kind == TokKind::LParen) ci++;
                 JsVal cond = eval_expr(ci, locals);
@@ -1233,7 +1237,7 @@ std::string extract_host_from_url(const std::string &url)
     return col == std::string::npos ? auth : auth.substr(0, col);
 }
 
-bool evaluate_pac_script(const std::string &script, const std::string &url, const std::string &host, std::string &result_out)
+bool evaluate_pac_script(std::string_view script, const std::string &url, const std::string &host, std::string &result_out)
 {
     std::vector<Tok> toks = tokenize_pac(script);
     PacEval ev(toks);
@@ -1248,12 +1252,48 @@ bool evaluate_pac_script(const std::string &script, const std::string &url, cons
     return true;
 }
 
-bool read_pac_file(const char *win_path, std::string &out)
+bool read_guest_cstr_buf(const char *p, DWORD max_len, bool has_len, tt::TryBuf &out, DWORD *err_out)
 {
+    out.drop_front(out.size());
+    size_t scan = 0;
+    if (has_len) {
+        if (!tt_mem_readable(p, max_len)) { *err_out = ERROR_INVALID_PARAMETER; return false; }
+        scan = max_len;
+    } else {
+        if (!tt_peek_len(p, &scan)) { *err_out = ERROR_INVALID_PARAMETER; return false; }
+    }
+    char chunk[2048];
+    size_t off = 0;
+    while (off < scan) {
+        size_t take = std::min(sizeof(chunk), scan - off);
+        if (!tt_peek_copy(chunk, p + off, take)) { *err_out = ERROR_INVALID_PARAMETER; return false; }
+        const void *nul = memchr(chunk, '\0', take);
+        size_t keep = nul ? (size_t)((const char *)nul - chunk) : take;
+        if (keep && !out.append(chunk, keep)) { *err_out = ERROR_NOT_ENOUGH_MEMORY; return false; }
+        if (nul) break;
+        off += take;
+    }
+    return true;
+}
+
+bool read_pac_file(const char *win_path, tt::TryBuf &out, DWORD *err_out)
+{
+    *err_out = ERROR_FILE_NOT_FOUND;
+    if (!win_path) return false;
     size_t plen = 0;
-    if (!win_path || !tt_safe_strnlen(win_path, 1, 4096, &plen) || plen == 0) return false;
-    std::string p(win_path, plen);
-    char *u = tt_win_to_unix(tt::AU(p.c_str()));
+    if (!tt_peek_len(win_path, &plen) || plen == 0) return false;
+    tt::TryBuf pbuf;
+    char chunk[2048];
+    size_t poff = 0;
+    while (poff < plen) {
+        size_t take = std::min(sizeof(chunk), plen - poff);
+        if (!tt_peek_copy(chunk, win_path + poff, take)) return false;
+        if (!pbuf.append(chunk, take)) { *err_out = ERROR_NOT_ENOUGH_MEMORY; return false; }
+        poff += take;
+    }
+    char z = '\0';
+    if (!pbuf.append(&z, 1)) { *err_out = ERROR_NOT_ENOUGH_MEMORY; return false; }
+    char *u = tt_win_to_unix(tt::AU(pbuf.data()));
     if (!u) return false;
     int fd;
     do {
@@ -1262,23 +1302,24 @@ bool read_pac_file(const char *win_path, std::string &out)
     free(u);
     if (fd < 0) return false;
     struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || (size_t)st.st_size > MAX_PAC_SIZE) {
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
         close(fd);
         return false;
     }
-    out.resize((size_t)st.st_size);
-    size_t off = 0;
-    while (off < out.size()) {
-        ssize_t r = read(fd, out.data() + off, out.size() - off);
+    for (;;) {
+        ssize_t r = read(fd, chunk, sizeof(chunk));
         if (r < 0) {
             if (errno == EINTR) continue;
             close(fd);
             return false;
         }
         if (r == 0) break;
-        off += (size_t)r;
+        if (!out.append(chunk, (size_t)r)) {
+            close(fd);
+            *err_out = ERROR_NOT_ENOUGH_MEMORY;
+            return false;
+        }
     }
-    out.resize(off);
     close(fd);
     return true;
 }
@@ -1286,49 +1327,62 @@ bool read_pac_file(const char *win_path, std::string &out)
 BOOL init_autoproxy_impl(DWORD version, char *tmpfile, char *mime, void *callbacks, AutoProxyScriptBuffer *buf)
 {
     (void)version; (void)mime; (void)callbacks;
-    std::string script;
+    auto *script = new (std::nothrow) PacScriptBuf();
+    if (!script) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     if (buf) {
         if (!tt_mem_readable(buf, sizeof *buf)) {
+            script->release();
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
         AutoProxyScriptBuffer snap{};
         tt_read_once(snap, buf);
         if (snap.dwStructSize != sizeof snap ||
-            !snap.lpszScriptBuffer || snap.dwScriptBufferSize == 0 || snap.dwScriptBufferSize > MAX_PAC_SIZE ||
-            !tt_mem_readable(snap.lpszScriptBuffer, snap.dwScriptBufferSize)) {
+            !snap.lpszScriptBuffer || snap.dwScriptBufferSize == 0) {
+            script->release();
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
-        script.resize(snap.dwScriptBufferSize);
-        if (!tt_peek_copy(script.data(), snap.lpszScriptBuffer, snap.dwScriptBufferSize)) {
-            tt_set_last_error(ERROR_INVALID_PARAMETER);
+        DWORD err = ERROR_INVALID_PARAMETER;
+        if (!read_guest_cstr_buf(snap.lpszScriptBuffer, snap.dwScriptBufferSize, true, script->data, &err)) {
+            script->release();
+            tt_set_last_error(err);
             return FALSE;
         }
-        if (const void *nul = memchr(script.data(), '\0', script.size()))
-            script.resize((size_t)((const char *)nul - script.data()));
     } else if (tmpfile) {
-        if (!read_pac_file(tmpfile, script)) {
-            tt_set_last_error(ERROR_FILE_NOT_FOUND);
+        DWORD err = ERROR_FILE_NOT_FOUND;
+        if (!read_pac_file(tmpfile, script->data, &err)) {
+            script->release();
+            tt_set_last_error(err);
             return FALSE;
         }
     } else {
+        script->release();
         return FALSE;
     }
+    PacScriptBuf *old = nullptr;
     pthread_mutex_lock(&g_pac_mu);
-    g_pac_script = std::move(script);
+    old = g_pac_script;
+    g_pac_script = script;
     g_pac_loaded = true;
     pthread_mutex_unlock(&g_pac_mu);
+    if (old) old->release();
     return TRUE;
 }
 
 BOOL deinit_autoproxy_impl(char *mime, DWORD reserved)
 {
     (void)mime; (void)reserved;
+    PacScriptBuf *old = nullptr;
     pthread_mutex_lock(&g_pac_mu);
-    g_pac_script.clear();
+    old = g_pac_script;
+    g_pac_script = nullptr;
     g_pac_loaded = false;
     pthread_mutex_unlock(&g_pac_mu);
+    if (old) old->release();
     return TRUE;
 }
 
@@ -1340,42 +1394,57 @@ BOOL get_proxy_info_impl(const char *url, DWORD url_len, char *host, DWORD host_
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    size_t ulen = 0;
-    if (url_len > 0) {
-        if (url_len > 65536 || !tt_mem_readable(url, url_len)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        ulen = strnlen(url, url_len);
-    } else {
-        if (!tt_safe_strnlen(url, 1, 65536, &ulen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    tt::TryBuf url_buf;
+    DWORD err = ERROR_INVALID_PARAMETER;
+    if (!read_guest_cstr_buf(url, url_len, url_len > 0, url_buf, &err)) {
+        tt_set_last_error(err);
+        return FALSE;
     }
-    std::string url_s(url, ulen);
+    if (url_buf.size() >= 65536u) {
+        void *volatile probe = malloc(url_buf.size() + 64u);
+        if (!probe) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        free(probe);
+    }
+    std::string url_s(url_buf.data() ? url_buf.data() : "", url_buf.size());
     std::string host_s;
     if (host) {
-        size_t hlen = 0;
-        if (host_len > 0) {
-            if (host_len > 4096 || !tt_mem_readable(host, host_len)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-            hlen = strnlen(host, host_len);
-        } else {
-            if (!tt_safe_strnlen(host, 1, 4096, &hlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        tt::TryBuf host_buf;
+        if (!read_guest_cstr_buf(host, host_len, host_len > 0, host_buf, &err)) {
+            tt_set_last_error(err);
+            return FALSE;
         }
-        host_s.assign(host, hlen);
+        if (host_buf.size() >= 65536u) {
+            void *volatile probe = malloc(host_buf.size() + 64u);
+            if (!probe) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            free(probe);
+        }
+        host_s.assign(host_buf.data() ? host_buf.data() : "", host_buf.size());
     } else {
         host_s = extract_host_from_url(url_s);
     }
 
-    std::string script;
+    PacScriptBuf *script = nullptr;
     bool loaded = false;
     pthread_mutex_lock(&g_pac_mu);
     loaded = g_pac_loaded;
-    if (loaded) script = g_pac_script;
+    if (loaded && g_pac_script) {
+        script = g_pac_script;
+        script->add_ref();
+    }
     pthread_mutex_unlock(&g_pac_mu);
 
     std::string result;
     if (loaded) {
-        if (!evaluate_pac_script(script, url_s, host_s, result)) {
+        std::string_view sv(script && script->data.data() ? script->data.data() : "",
+                            script ? script->data.size() : 0);
+        bool ok = evaluate_pac_script(sv, url_s, host_s, result);
+        if (script) script->release();
+        if (!ok) {
             if (allow_env_fallback) result = proxy_from_env(url_s, host_s);
             else { tt_set_last_error(ERR_CAN_NOT_COMPLETE); return FALSE; }
         }
     } else {
+        if (script) script->release();
         if (!allow_env_fallback) {
             tt_set_last_error(ERR_CAN_NOT_COMPLETE);
             return FALSE;
@@ -1383,7 +1452,11 @@ BOOL get_proxy_info_impl(const char *url, DWORD url_len, char *host, DWORD host_
         result = proxy_from_env(url_s, host_s);
     }
 
-    size_t alloc_len = result.size() + 1;
+    size_t alloc_len = 0;
+    if (!tt::checked_add(result.size(), (size_t)1, &alloc_len) || alloc_len > 0xFFFFFFFFu) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     char *mem = (char *)tt_global_alloc(0x0040 /* GPTR = GMEM_FIXED | GMEM_ZEROINIT */, alloc_len);
     if (!mem) {
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);

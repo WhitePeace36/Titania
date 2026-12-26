@@ -16,8 +16,11 @@
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/file_save.h"
+#include "util/peek_len.h"
+#include "util/stack_room.h"
 #include "util/str_conv.h"
 #include "util/reg_list.h"
+#include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include "nls.h"
@@ -56,13 +59,57 @@ using tt::IUnknown;
 
 /* ================================================================== Common Helpers */
 
-static constexpr size_t kMaxGuestStr   = 1u << 20;  /* 1 Mi chars max for script / strings */
-static constexpr size_t kMaxBlobBytes  = 16u << 20; /* 16 MiB cap on serialized blobs / buffers */
-static constexpr size_t kMaxJsBufBytes = 64u << 20; /* 64 MiB cap on ArrayBuffer / TypedArray */
+static bool read_guest_wstr(const WCHAR *ws, std::u16string *out, size_t /*max_chars*/ = 0)
+{
+    if (!out || !ws) return false;
+    size_t len = 0;
+    if (!tt_peek_len(ws, &len)) return false;
+    size_t bytes = 0, probe = 0;
+    if (!tt::checked_mul(len, sizeof(WCHAR), &bytes)) return false;
+    if (bytes) {
+        if (!tt::checked_add(bytes, sizeof(WCHAR) + 64u, &probe)) return false;
+        void *volatile p = malloc(probe);
+        if (!p) return false;
+        free(p);
+    }
+    out->resize(len);
+    if (bytes && !tt_peek_copy(out->data(), ws, bytes)) { out->clear(); return false; }
+    return true;
+}
 
-static bool read_guest_wstr(const WCHAR *ws, std::u16string *out, size_t max_chars = kMaxGuestStr) { return out && tt_read_guest_wstr(ws, *out, max_chars); }
-static bool read_guest_wstr_len(const WCHAR *ws, size_t len, std::u16string *out, size_t max_chars = kMaxGuestStr) { return out && tt_read_guest_wstr_n(ws, len, *out, max_chars); }
-static bool read_guest_astr(const char *s, std::string *out, size_t max_chars = 65536u) { return out && tt_read_guest_astr(s, *out, max_chars); }
+static bool read_guest_wstr_len(const WCHAR *ws, size_t len, std::u16string *out, size_t /*max_chars*/ = 0)
+{
+    if (!out) return false;
+    out->clear();
+    if (len == 0) return true;
+    if (!ws) return false;
+    size_t bytes = 0, probe = 0;
+    if (!tt::checked_mul(len, sizeof(WCHAR), &bytes)) return false;
+    if (!tt::checked_add(bytes, sizeof(WCHAR) + 64u, &probe)) return false;
+    void *volatile p = malloc(probe);
+    if (!p) return false;
+    free(p);
+    out->resize(len);
+    if (!tt_peek_copy(out->data(), ws, bytes)) { out->clear(); return false; }
+    return true;
+}
+
+static bool read_guest_astr(const char *s, std::string *out, size_t /*max_chars*/ = 0)
+{
+    if (!out || !s) return false;
+    size_t len = 0;
+    if (!tt_peek_len(s, &len)) return false;
+    if (len) {
+        size_t probe = 0;
+        if (!tt::checked_add(len, 65u, &probe)) return false;
+        void *volatile p = malloc(probe);
+        if (!p) return false;
+        free(p);
+    }
+    out->resize(len);
+    if (len && !tt_peek_copy(out->data(), s, len)) { out->clear(); return false; }
+    return true;
+}
 
 static std::string ascii_lower(const std::string &s) { return tt_ascii_lower_str(s); }
 
@@ -230,7 +277,8 @@ struct JsValueObj {
     bool extensible = true;
     std::vector<JsPropIdObj *> prop_order;
     std::unordered_map<JsPropIdObj *, JsPropSlot> props;
-    std::vector<JsValueObj *> array_elems;
+    uint32_t array_len = 0;
+    std::map<uint32_t, JsValueObj *> array_elems;
 
     /* Native / script function */
     JsNativeFunction native_fn = nullptr;
@@ -737,8 +785,9 @@ static double js_to_number_internal(JsValueObj *v)
 
 static std::u16string js_to_string_rec(JsValueObj *v, std::vector<JsValueObj *> &visiting, int depth)
 {
+    (void)depth;
     if (!v) return u"undefined";
-    if (depth > 64) return u"";
+    if (tt_stack_ends(65536)) return u"";
     switch (v->type) {
     case JsUndefined: return u"undefined";
     case JsNull:      return u"null";
@@ -764,10 +813,11 @@ static std::u16string js_to_string_rec(JsValueObj *v, std::vector<JsValueObj *> 
             if (p == v) return u"";
         visiting.push_back(v);
         std::u16string r;
-        for (size_t i = 0; i < v->array_elems.size(); i++) {
+        for (uint32_t i = 0; i < v->array_len; i++) {
             if (i) r.push_back(u',');
-            if (v->array_elems[i] && v->array_elems[i]->type != JsUndefined && v->array_elems[i]->type != JsNull)
-                r += js_to_string_rec(v->array_elems[i], visiting, depth + 1);
+            auto it = v->array_elems.find(i);
+            if (it != v->array_elems.end() && it->second && it->second->type != JsUndefined && it->second->type != JsNull)
+                r += js_to_string_rec(it->second, visiting, depth + 1);
         }
         visiting.pop_back();
         return r;
@@ -816,14 +866,17 @@ static bool js_obj_set_prop(JsValueObj *obj, JsPropIdObj *pid, JsValueObj *val)
     if (obj->type == JsArray && pid->id_type == JsPropertyIdTypeString) {
         if (pid->name == u"length") {
             double d = js_to_number_internal(val);
-            if (!std::isnan(d) && d >= 0.0 && d <= 1048576.0)
-                obj->array_elems.resize((size_t)d, nullptr);
+            if (!std::isnan(d) && d >= 0.0 && d <= (double)UINT32_MAX && floor(d) == d) {
+                uint32_t new_len = (uint32_t)d;
+                if (new_len < obj->array_len)
+                    obj->array_elems.erase(obj->array_elems.lower_bound(new_len), obj->array_elems.end());
+                obj->array_len = new_len;
+            }
             return true;
         }
         uint32_t idx = 0;
-        if (js_parse_array_index(pid->name, &idx) && idx < 1048576u) {
-            if (idx >= obj->array_elems.size())
-                obj->array_elems.resize((size_t)idx + 1u, nullptr);
+        if (js_parse_array_index(pid->name, &idx)) {
+            if (idx >= obj->array_len) obj->array_len = idx + 1u;
             obj->array_elems[idx] = val;
             return true;
         }
@@ -848,10 +901,11 @@ static JsValueObj *js_obj_get_prop(JsContextObj *ctx, JsValueObj *obj, JsPropIdO
     if (obj->type == JsString && pid->id_type == JsPropertyIdTypeString && pid->name == u"length")
         return js_make_number(ctx, (double)obj->str_val.size());
     if (obj->type == JsArray && pid->id_type == JsPropertyIdTypeString) {
-        if (pid->name == u"length") return js_make_number(ctx, (double)obj->array_elems.size());
+        if (pid->name == u"length") return js_make_number(ctx, (double)obj->array_len);
         uint32_t idx = 0;
         if (js_parse_array_index(pid->name, &idx)) {
-            if (idx < obj->array_elems.size() && obj->array_elems[idx]) return obj->array_elems[idx];
+            auto it = obj->array_elems.find(idx);
+            if (it != obj->array_elems.end() && it->second) return it->second;
             return ctx->val_undef;
         }
     }
@@ -865,12 +919,15 @@ static JsValueObj *js_obj_get_prop(JsContextObj *ctx, JsValueObj *obj, JsPropIdO
         if (pid->name == u"byteLength") return js_make_number(ctx, (double)obj->view_byte_length);
         if (pid->name == u"byteOffset") return js_make_number(ctx, (double)obj->view_byte_offset);
     }
-    JsValueObj *cur = obj;
-    int depth = 0;
-    while (cur && depth++ < 64) {
+    JsValueObj *cur = obj, *tort = obj;
+    bool step = false;
+    while (cur) {
         auto it = cur->props.find(pid);
         if (it != cur->props.end() && it->second.value) return it->second.value;
         cur = cur->prototype;
+        if (step && tort) tort = tort->prototype;
+        step = !step;
+        if (cur && cur == tort) break;
     }
     return ctx->val_undef;
 }
@@ -881,14 +938,19 @@ static bool js_obj_has_prop(JsValueObj *obj, JsPropIdObj *pid)
     if (obj->type == JsArray && pid->id_type == JsPropertyIdTypeString) {
         if (pid->name == u"length") return true;
         uint32_t idx = 0;
-        if (js_parse_array_index(pid->name, &idx))
-            return idx < obj->array_elems.size() && obj->array_elems[idx] != nullptr;
+        if (js_parse_array_index(pid->name, &idx)) {
+            auto it = obj->array_elems.find(idx);
+            return it != obj->array_elems.end() && it->second != nullptr;
+        }
     }
-    JsValueObj *cur = obj;
-    int depth = 0;
-    while (cur && depth++ < 64) {
+    JsValueObj *cur = obj, *tort = obj;
+    bool step = false;
+    while (cur) {
         if (cur->props.find(pid) != cur->props.end()) return true;
         cur = cur->prototype;
+        if (step && tort) tort = tort->prototype;
+        step = !step;
+        if (cur && cur == tort) break;
     }
     return false;
 }
@@ -946,7 +1008,6 @@ static JsErrorCode js_invoke_fn(JsContextObj *ctx, JsValueObj *fn, bool is_const
 
 /* ---- Compact Recursive-Descent JS Evaluator ---- */
 struct JsEval {
-    static constexpr int kMaxDepth = 128;
     JsContextObj *ctx = nullptr;
     std::u16string src;
     size_t pos = 0;
@@ -1114,7 +1175,8 @@ struct JsEval {
     }
 
     JsValueObj *eval_stmt() {
-        if (++depth > 128) { err = JsErrorScriptException; return ctx->val_undef; }
+        if (tt_stack_ends(65536)) { err = JsErrorScriptException; return ctx->val_undef; }
+        ++depth;
         struct Guard { int &d; ~Guard() { d--; } } g{depth};
         if (ctx->rt->exec_disabled) { err = JsErrorScriptTerminated; return ctx->val_undef; }
         skip_ws();
@@ -1259,7 +1321,8 @@ struct JsEval {
     JsValueObj *eval_expr() { return eval_assign(); }
 
     JsValueObj *eval_assign() {
-        if (++depth > kMaxDepth) { err = JsErrorScriptException; return ctx->val_undef; }
+        if (tt_stack_ends(65536)) { err = JsErrorScriptException; return ctx->val_undef; }
+        ++depth;
         struct Guard { int &d; ~Guard() { d--; } } g{depth};
         size_t save = pos;
         std::u16string_view nm;
@@ -1390,7 +1453,8 @@ struct JsEval {
     }
 
     JsValueObj *eval_unary() {
-        if (++depth > kMaxDepth) { err = JsErrorScriptException; return ctx->val_undef; }
+        if (tt_stack_ends(65536)) { err = JsErrorScriptException; return ctx->val_undef; }
+        ++depth;
         struct Guard { int &d; ~Guard() { d--; } } g{depth};
         if (match_kw(u"typeof")) {
             JsValueObj *v = eval_unary();
@@ -1507,7 +1571,8 @@ struct JsEval {
     }
 
     JsValueObj *eval_primary() {
-        if (++depth > kMaxDepth) { err = JsErrorScriptException; return ctx->val_undef; }
+        if (tt_stack_ends(65536)) { err = JsErrorScriptException; return ctx->val_undef; }
+        ++depth;
         struct Guard { int &d; ~Guard() { d--; } } g{depth};
         skip_ws();
         if (pos >= src.size()) { err = JsErrorScriptCompile; return ctx->val_undef; }
@@ -1529,7 +1594,8 @@ struct JsEval {
             skip_ws();
             if (pos < src.size() && src[pos] != u']') {
                 do {
-                    arr->array_elems.push_back(eval_expr());
+                    JsValueObj *el = eval_expr();
+                    arr->array_elems[arr->array_len++] = el;
                 } while (err == JsNoError && match(u","));
             }
             if (err == JsNoError && !match(u"]")) err = JsErrorScriptCompile;
@@ -1613,7 +1679,7 @@ static JsErrorCode js_invoke_fn(JsContextObj *ctx, JsValueObj *fn, bool is_const
     if (!ctx || !fn || fn->type != JsFunction) return JsErrorInvalidArgument;
     if (ctx->rt->exec_disabled) return JsErrorInDisabledState;
     if (ctx->has_exception) return JsErrorInExceptionState;
-    if (call_depth > JsEval::kMaxDepth) return JsErrorScriptException;
+    if (tt_stack_ends(65536)) return JsErrorScriptException;
 
     if (fn->native_fn) {
         if (!tt_code_callable((const void *)fn->native_fn)) return JsErrorInvalidArgument;
@@ -2776,7 +2842,7 @@ static WINAPI JsErrorCode tt_JsGetOwnPropertyNames(JsValueRef object, JsValueRef
     for (const auto &nm : *snap) {
         JsValueObj *sv = js_make_string(ctx, nm);
         if (!sv) return JsErrorOutOfMemory;
-        arr->array_elems.push_back(sv);
+        arr->array_elems[arr->array_len++] = sv;
     }
     if (!tt_poke(propertyNames, (JsValueRef)arr)) return JsErrorNullArgument;
     return JsNoError;
@@ -2802,7 +2868,7 @@ static WINAPI JsErrorCode tt_JsGetOwnPropertySymbols(JsValueRef object, JsValueR
     }
     JsValueObj *arr = js_alloc_value(ctx, JsArray);
     if (!arr) return JsErrorOutOfMemory;
-    arr->array_elems.insert(arr->array_elems.end(), snap->begin(), snap->end());
+    for (JsValueObj *sym : *snap) arr->array_elems[arr->array_len++] = sym;
     if (!tt_poke(propertySymbols, (JsValueRef)arr)) return JsErrorNullArgument;
     return JsNoError;
 }
@@ -2880,14 +2946,17 @@ static WINAPI JsErrorCode tt_JsInstanceOf(JsValueRef object, JsValueRef construc
         bool v = false;
         return tt_poke_copy(result, &v, sizeof(v)) ? JsNoError : JsErrorNullArgument;
     }
-    JsValueObj *cur = obj->prototype;
-    int depth = 0;
-    while (cur && cur->type != JsNull && depth++ < 64) {
+    JsValueObj *cur = obj->prototype, *tort = cur;
+    bool step = false;
+    while (cur && cur->type != JsNull) {
         if (cur == cproto) {
             bool v = true;
             return tt_poke_copy(result, &v, sizeof(v)) ? JsNoError : JsErrorNullArgument;
         }
         cur = cur->prototype;
+        if (step && tort && tort->type != JsNull) tort = tort->prototype;
+        step = !step;
+        if (cur && cur == tort) break;
     }
     return JsNoError;
 }
@@ -2900,10 +2969,9 @@ static WINAPI JsErrorCode tt_JsCreateArray(uint32_t length, JsValueRef *result)
     JsContextObj *ctx = nullptr;
     JsErrorCode e = require_current_ctx(&ctx, false, &rt_pin);
     if (e != JsNoError) return e;
-    if (length > 1048576u) return JsErrorOutOfMemory;
     JsValueObj *arr = js_alloc_value(ctx, JsArray);
     if (!arr) return JsErrorOutOfMemory;
-    arr->array_elems.assign(length, nullptr);
+    arr->array_len = length;
     if (!tt_poke(result, (JsValueRef)arr)) return JsErrorNullArgument;
     return JsNoError;
 }
@@ -2970,8 +3038,8 @@ static WINAPI JsErrorCode tt_JsDeleteIndexedProperty(JsValueRef object, JsValueR
     if (!is_object_type(obj->type)) return JsErrorArgumentNotObject;
     if (obj->type == JsArray) {
         uint32_t i = 0;
-        if (js_parse_array_index(js_to_string_internal(idx), &i) && i < obj->array_elems.size()) {
-            obj->array_elems[i] = nullptr;
+        if (js_parse_array_index(js_to_string_internal(idx), &i) && i < obj->array_len) {
+            obj->array_elems.erase(i);
             return JsNoError;
         }
     }
@@ -3039,7 +3107,6 @@ static WINAPI JsErrorCode tt_JsCreateArrayBuffer(uint32_t byteLength, JsValueRef
     JsContextObj *ctx = nullptr;
     JsErrorCode e = require_current_ctx(&ctx, false, &rt_pin);
     if (e != JsNoError) return e;
-    if (byteLength > kMaxJsBufBytes) return JsErrorOutOfMemory;
     if (byteLength && !js_account_alloc(ctx->rt, byteLength)) return JsErrorOutOfMemory;
     uint8_t *buf = (uint8_t *)tt_heap_alloc(byteLength ? byteLength : 1u, true);
     if (!buf) { js_account_free(ctx->rt, byteLength); return JsErrorOutOfMemory; }
@@ -3114,7 +3181,7 @@ static WINAPI JsErrorCode tt_JsCreateTypedArray(JsTypedArrayType arrayType, JsVa
     int esz = typed_array_elem_size(arrayType);
     if (esz == 0) return JsErrorInvalidArgument;
     size_t byte_len = 0;
-    if (!tt::checked_mul((size_t)elementLength, (size_t)esz, &byte_len) || byte_len > kMaxJsBufBytes)
+    if (!tt::checked_mul((size_t)elementLength, (size_t)esz, &byte_len) || byte_len > UINT32_MAX)
         return JsErrorOutOfMemory;
     JsValueObj *ab = nullptr;
     if (baseArray == nullptr) {
@@ -3494,7 +3561,8 @@ static WINAPI JsErrorCode tt_JsSerializeScript(const WCHAR *script, uint8_t *buf
     if (!read_guest_wstr(script, &code)) return JsErrorInvalidArgument;
     if (!js_syntax_check(code)) return JsErrorScriptCompile;
     size_t payload = 0;
-    if (!tt::checked_mul(code.size(), sizeof(WCHAR), &payload) || payload > kMaxBlobBytes) return JsErrorOutOfMemory;
+    if (!tt::checked_mul(code.size(), sizeof(WCHAR), &payload) ||
+        payload > UINT32_MAX - sizeof(JsSerializedHeader)) return JsErrorOutOfMemory;
     uint32_t needed = (uint32_t)(sizeof(JsSerializedHeader) + payload);
     if (!buffer || *bufferSize < needed) {
         bool had_buf = (buffer != nullptr);
@@ -3518,14 +3586,23 @@ static bool js_decode_serialized(const uint8_t *buffer, std::u16string *out_code
     if (!buffer || !tt_mem_readable(buffer, sizeof(JsSerializedHeader))) return false;
     JsSerializedHeader hdr;
     memcpy(&hdr, buffer, sizeof(hdr));
-    if (hdr.magic != kJsSerMagic || hdr.version != 1 || hdr.char_count > kMaxGuestStr) return false;
+    if (hdr.magic != kJsSerMagic || hdr.version != 1) return false;
     size_t payload = 0;
-    if (!tt::checked_mul((size_t)hdr.char_count, sizeof(WCHAR), &payload) || payload > kMaxBlobBytes) return false;
-    if (payload && !tt_mem_readable(buffer + sizeof(hdr), payload)) return false;
-    uint32_t crc = payload ? tt_crc32(buffer + sizeof(hdr), payload) : 0u;
-    if (crc != hdr.crc32) return false;
+    if (!tt::checked_mul((size_t)hdr.char_count, sizeof(WCHAR), &payload)) return false;
+    if (payload) {
+        size_t probe = 0;
+        if (!tt::checked_add(payload, sizeof(WCHAR) + 64u, &probe)) return false;
+        void *volatile p = malloc(probe);
+        if (!p) return false;
+        free(p);
+    }
     out_code->resize(hdr.char_count);
-    if (payload) memcpy(out_code->data(), buffer + sizeof(hdr), payload);
+    if (payload && !tt_peek_copy(out_code->data(), buffer + sizeof(hdr), payload)) {
+        out_code->clear();
+        return false;
+    }
+    uint32_t crc = payload ? tt_crc32(out_code->data(), payload) : 0u;
+    if (crc != hdr.crc32) { out_code->clear(); return false; }
     return true;
 }
 
@@ -4153,7 +4230,7 @@ static WINAPI BOOL tt_MemProtectHeapDestroy(HANDLE hHeap)
 static void *mph_alloc_common(HANDLE hHeap, size_t size)
 {
     auto h = get_mph(hHeap);
-    if (!h || size > kMaxJsBufBytes) return nullptr;
+    if (!h) return nullptr;
     void *p = tt_heap_alloc(size ? size : 1u, true);
     if (!p) return nullptr;
     bool dead = false;
@@ -4173,7 +4250,7 @@ static void *mph_alloc_common(HANDLE hHeap, size_t size)
 static void *mph_realloc_common(HANDLE hHeap, void *ptr, size_t size)
 {
     auto h = get_mph(hHeap);
-    if (!h || size > kMaxJsBufBytes) return nullptr;
+    if (!h) return nullptr;
     if (!ptr) return mph_alloc_common(hHeap, size);
     size_t old_sz = 0;
     {
@@ -4365,7 +4442,6 @@ static RecyclerNativeState &rnh_state()
 static void *rnh_alloc_impl(void *heap, size_t size, void (WINAPI *finalizer)(void *))
 {
     (void)heap;
-    if (size > kMaxJsBufBytes) return nullptr;
     if (finalizer && !tt_code_callable((const void *)finalizer)) return nullptr;
     void *p = tt_heap_alloc(size ? size : 1u, true);
     if (!p) return nullptr;
@@ -4699,7 +4775,7 @@ struct NppToolsState {
     std::unordered_set<NppBlobObj *> blobs;
 
     /* NmHeap state */
-    size_t heap_max_size = 256u << 20;
+    size_t heap_max_size = SIZE_MAX;
     size_t heap_cur_size = 0;
     std::unordered_map<void *, size_t> heap_allocs;
     std::unordered_set<void *> used_entries;
@@ -5406,7 +5482,14 @@ static bool wire_get_u32(const uint8_t *buf, size_t len, size_t &off, uint32_t *
 static bool wire_get_str(const uint8_t *buf, size_t len, size_t &off, std::string *out)
 {
     uint32_t n = 0;
-    if (!wire_get_u32(buf, len, off, &n) || n > 65536u || off + n > len) return false;
+    if (!wire_get_u32(buf, len, off, &n) || (size_t)n > len - off) return false;
+    if (n) {
+        size_t probe = 0;
+        if (!tt::checked_add((size_t)n, 65u, &probe)) return false;
+        void *volatile p = malloc(probe);
+        if (!p) return false;
+        free(p);
+    }
     out->assign((const char *)buf + off, n);
     off += n;
     return true;
@@ -5461,7 +5544,7 @@ static bool npp_serialize_blob_locked(const NppBlobObj *b, std::vector<uint8_t> 
         const uint8_t *p = (const uint8_t *)&b->trigger;
         body.insert(body.end(), p, p + sizeof(b->trigger));
     }
-    if (body.size() > kMaxBlobBytes) return false;
+    if (body.size() > UINT32_MAX - 16u) return false;
     out->clear();
     wire_put_u32(*out, kNppWireMagic);
     wire_put_u32(*out, 1u);
@@ -5473,23 +5556,23 @@ static bool npp_serialize_blob_locked(const NppBlobObj *b, std::vector<uint8_t> 
 
 static bool npp_deserialize_blob(const uint8_t *buf, size_t len, NppBlobObj *dst)
 {
-    if (!buf || len < 16u || len > kMaxBlobBytes) return false;
+    if (!buf || len < 16u) return false;
     size_t off = 0;
     uint32_t magic = 0, ver = 0, body_sz = 0, crc = 0;
     if (!wire_get_u32(buf, len, off, &magic) || magic != kNppWireMagic) return false;
     if (!wire_get_u32(buf, len, off, &ver) || ver != 1u) return false;
-    if (!wire_get_u32(buf, len, off, &body_sz) || body_sz != len - 16u) return false;
+    if (!wire_get_u32(buf, len, off, &body_sz) || (size_t)body_sz != len - 16u) return false;
     if (!wire_get_u32(buf, len, off, &crc)) return false;
     uint32_t actual = body_sz ? tt_crc32(buf + 16u, body_sz) : 0u;
     if (actual != crc) return false;
 
     uint32_t entry_count = 0;
-    if (!wire_get_u32(buf, len, off, &entry_count) || entry_count > 65536u) return false;
+    if (!wire_get_u32(buf, len, off, &entry_count)) return false;
     for (uint32_t i = 0; i < entry_count; i++) {
         std::string own, cat, tag;
         uint32_t vc = 0;
         if (!wire_get_str(buf, len, off, &own) || !wire_get_str(buf, len, off, &cat) ||
-            !wire_get_str(buf, len, off, &tag) || !wire_get_u32(buf, len, off, &vc) || vc > 4096u)
+            !wire_get_str(buf, len, off, &tag) || !wire_get_u32(buf, len, off, &vc))
             return false;
         auto &e = dst->data[ascii_lower(own)][ascii_lower(cat)][ascii_lower(tag)];
         e.owner = own; e.category = cat; e.tag = tag;
@@ -5503,26 +5586,28 @@ static bool npp_deserialize_blob(const uint8_t *buf, size_t len, NppBlobObj *dst
     uint32_t flags = 0;
     if (!wire_get_u32(buf, len, off, &flags)) return false;
     if (flags & 1u) {
-        if (off + sizeof(dst->netinfo) > len) return false;
+        if (sizeof(dst->netinfo) > len - off) return false;
         memcpy(&dst->netinfo, buf + off, sizeof(dst->netinfo));
         off += sizeof(dst->netinfo);
         dst->has_netinfo = true;
     }
     if (flags & 2u) {
-        if (off + sizeof(dst->addr_filter) > len) return false;
+        if (sizeof(dst->addr_filter) > len - off) return false;
         memcpy(&dst->addr_filter, buf + off, sizeof(dst->addr_filter));
         off += sizeof(dst->addr_filter);
         dst->has_addr_filter = true;
     }
     if (flags & 4u) {
         uint32_t fl = 0, ns = 0, ne = 0;
-        if (!wire_get_u32(buf, len, off, &fl) || !wire_get_u32(buf, len, off, &ns) || ns > 65536u || off + ns > len)
+        if (!wire_get_u32(buf, len, off, &fl) || !wire_get_u32(buf, len, off, &ns) || (size_t)ns > len - off)
             return false;
+        if (ns) { void *volatile p = malloc(ns); if (!p) return false; free(p); }
         dst->sap_table.assign(buf + off, buf + off + ns);
         off += ns;
         size_t eb = 0;
-        if (!wire_get_u32(buf, len, off, &ne) || ne > 65536u || !tt::checked_mul((size_t)ne, sizeof(uint16_t), &eb) || off + eb > len)
+        if (!wire_get_u32(buf, len, off, &ne) || !tt::checked_mul((size_t)ne, sizeof(uint16_t), &eb) || eb > len - off)
             return false;
+        if (eb) { void *volatile p = malloc(eb); if (!p) return false; free(p); }
         dst->etype_table.resize(ne);
         if (eb) memcpy(dst->etype_table.data(), buf + off, eb);
         off += eb;
@@ -5531,13 +5616,14 @@ static bool npp_deserialize_blob(const uint8_t *buf, size_t len, NppBlobObj *dst
     }
     if (flags & 8u) {
         uint32_t ps = 0;
-        if (!wire_get_u32(buf, len, off, &ps) || ps > 65536u || off + ps > len) return false;
+        if (!wire_get_u32(buf, len, off, &ps) || (size_t)ps > len - off) return false;
+        if (ps) { void *volatile p = malloc(ps); if (!p) return false; free(p); }
         dst->pattern_expr.assign(buf + off, buf + off + ps);
         off += ps;
         dst->has_pattern_filter = true;
     }
     if (flags & 16u) {
-        if (off + sizeof(dst->trigger) > len) return false;
+        if (sizeof(dst->trigger) > len - off) return false;
         memcpy(&dst->trigger, buf + off, sizeof(dst->trigger));
         off += sizeof(dst->trigger);
         dst->has_trigger = true;
@@ -5571,13 +5657,14 @@ static WINAPI DWORD tt_UnMarshalBlob(HBLOB *phBlob, DWORD dwSize, const BYTE *pB
 {
     if (!phBlob || !tt_mem_writable(phBlob, sizeof(*phBlob))) return NMERR_INVALID_PARAMETER_;
     *phBlob = nullptr;
-    if (!pBuffer || dwSize < 16u || dwSize > kMaxBlobBytes || !tt_mem_readable(pBuffer, dwSize))
+    if (!pBuffer || dwSize < 16u)
         return NMERR_INVALID_PARAMETER_;
-    std::vector<uint8_t> copy(dwSize);
-    memcpy(copy.data(), pBuffer, dwSize);
+    std::unique_ptr<uint8_t[]> copy(new (std::nothrow) uint8_t[dwSize]);
+    if (!copy) return NMERR_OUT_OF_MEMORY_;
+    if (!tt_peek_copy(copy.get(), pBuffer, dwSize)) return NMERR_INVALID_PARAMETER_;
     auto *b = new (std::nothrow) NppBlobObj();
     if (!b) return NMERR_OUT_OF_MEMORY_;
-    if (!npp_deserialize_blob(copy.data(), copy.size(), b)) {
+    if (!npp_deserialize_blob(copy.get(), dwSize, b)) {
         delete b;
         return NMERR_INVALID_BLOB_;
     }
@@ -5616,17 +5703,27 @@ static WINAPI DWORD tt_ReadBlobFromFile(HBLOB *phBlob, const char *pFileName)
     if (!read_guest_astr(pFileName, &fname) || fname.empty()) return NMERR_INVALID_PARAMETER_;
     char *upath = tt_win_to_unix(tt::AU(fname.c_str()));
     if (!upath) return NMERR_FILE_NOT_FOUND_;
-    std::vector<uint8_t> wire;
-    bool ok = tt_read_regular_file(upath, wire, kMaxBlobBytes);
+    int fd = open(upath, O_RDONLY | O_CLOEXEC);
     int err = errno;
     free(upath);
-    if (!ok) {
+    if (fd < 0) {
         if (err == ENOENT || err == ENOTDIR || err == EACCES) return NMERR_FILE_NOT_FOUND_;
         return NMERR_INVALID_BLOB_;
     }
+    struct stat st{};
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return NMERR_INVALID_BLOB_; }
+    tt::TryBuf wire;
+    uint8_t chunk[2048];
+    for (;;) {
+        ssize_t n = tt_read_some_fd(fd, chunk, sizeof(chunk));
+        if (n < 0) { close(fd); return NMERR_INVALID_BLOB_; }
+        if (n == 0) break;
+        if (!wire.append(chunk, (size_t)n)) { close(fd); return NMERR_OUT_OF_MEMORY_; }
+    }
+    close(fd);
     auto *b = new (std::nothrow) NppBlobObj();
     if (!b) return NMERR_OUT_OF_MEMORY_;
-    if (!npp_deserialize_blob(wire.data(), wire.size(), b)) {
+    if (!npp_deserialize_blob(reinterpret_cast<const uint8_t *>(wire.data()), wire.size(), b)) {
         delete b;
         return NMERR_INVALID_BLOB_;
     }
@@ -5717,14 +5814,15 @@ static WINAPI DWORD tt_RegOpenBlobKey(HKEY hKey, const char *szBlobName, HBLOB *
     if (fn_open(hKey, sub.c_str(), 0, 0x20019u /* KEY_READ */, &hSub) != 0) return NMERR_BLOB_ENTRY_DOES_NOT_EXIST_;
     DWORD type = 0, sz = 0;
     LONG rc = fn_query(hSub, "Blob", nullptr, &type, nullptr, &sz);
-    if (rc != 0 || sz < 16u || sz > kMaxBlobBytes) { fn_close(hSub); return NMERR_INVALID_BLOB_; }
-    std::vector<uint8_t> wire(sz);
-    rc = fn_query(hSub, "Blob", nullptr, &type, wire.data(), &sz);
+    if (rc != 0 || sz < 16u) { fn_close(hSub); return NMERR_INVALID_BLOB_; }
+    std::unique_ptr<uint8_t[]> wire(new (std::nothrow) uint8_t[sz]);
+    if (!wire) { fn_close(hSub); return NMERR_OUT_OF_MEMORY_; }
+    rc = fn_query(hSub, "Blob", nullptr, &type, wire.get(), &sz);
     fn_close(hSub);
     if (rc != 0) return NMERR_INVALID_BLOB_;
     auto *b = new (std::nothrow) NppBlobObj();
     if (!b) return NMERR_OUT_OF_MEMORY_;
-    if (!npp_deserialize_blob(wire.data(), sz, b)) { delete b; return NMERR_INVALID_BLOB_; }
+    if (!npp_deserialize_blob(wire.get(), sz, b)) { delete b; return NMERR_INVALID_BLOB_; }
     {
         NppToolsState &s = npp_state();
         tt::ScopedLock lk(s.mu);
@@ -5896,9 +5994,10 @@ static WINAPI DWORD tt_DestroyNPPBlobTable(NppBlobTable *pBlobTable)
 {
     if (!pBlobTable || !tt_mem_readable(pBlobTable, sizeof(DWORD))) return NMERR_INVALID_PARAMETER_;
     DWORD count = pBlobTable->dwNumBlobs;
-    if (count > 4096u) return NMERR_INVALID_PARAMETER_;
-    size_t sz = sizeof(DWORD) + (size_t)count * sizeof(HBLOB);
-    if (!tt_mem_readable(pBlobTable, sz)) return NMERR_INVALID_PARAMETER_;
+    size_t arr_bytes = 0, sz = 0;
+    if (!tt::checked_mul((size_t)count, sizeof(HBLOB), &arr_bytes) ||
+        !tt::checked_add(sizeof(DWORD), arr_bytes, &sz) ||
+        !tt_mem_readable(pBlobTable, sz)) return NMERR_INVALID_PARAMETER_;
     for (DWORD i = 0; i < count; i++) {
         if (pBlobTable->hBlobs[i]) tt_DestroyBlob(pBlobTable->hBlobs[i]);
     }
@@ -6106,8 +6205,7 @@ static WINAPI BOOL tt_NmRemoveUsedEntry(void *pEntry)
 
 static CDECL BOOL tt_RaiseNMEvent(HMODULE hInstance, WORD EventType, DWORD EventID, WORD nStrings, const char **aInsertStrs, void *lpvData, DWORD dwDataSize)
 {
-    if (dwDataSize > kMaxBlobBytes) return FALSE;
-    if (dwDataSize > 0 && (!lpvData || !tt_mem_readable(lpvData, dwDataSize))) return FALSE;
+    if (dwDataSize > 0 && !lpvData) return FALSE;
     NppEventRecord rec;
     rec.hinst = hInstance;
     rec.type = EventType;
@@ -6122,12 +6220,16 @@ static CDECL BOOL tt_RaiseNMEvent(HMODULE hInstance, WORD EventType, DWORD Event
         }
     }
     if (dwDataSize > 0) {
+        size_t probe = 0;
+        if (!tt::checked_add((size_t)dwDataSize, 64u, &probe)) return FALSE;
+        void *volatile p = malloc(probe);
+        if (!p) return FALSE;
+        free(p);
         rec.payload.resize(dwDataSize);
-        memcpy(rec.payload.data(), lpvData, dwDataSize);
+        if (!tt_peek_copy(rec.payload.data(), lpvData, dwDataSize)) return FALSE;
     }
     NppToolsState &s = npp_state();
     tt::ScopedLock lk(s.mu);
-    if (s.events.size() >= 1024u) s.events.erase(s.events.begin());
     s.events.push_back(std::move(rec));
     return TRUE;
 }
@@ -6141,7 +6243,6 @@ static WINAPI BOOL tt_SendEvent(void *pEventData)
     rec.id = ev_id;
     NppToolsState &s = npp_state();
     tt::ScopedLock lk(s.mu);
-    if (s.events.size() >= 1024u) s.events.erase(s.events.begin());
     s.events.push_back(std::move(rec));
     return TRUE;
 }
@@ -6171,12 +6272,23 @@ static WINAPI const char *tt_FindOneOf(const char *pSrc, const char *pMatch)
 {
     if (!pSrc || !pMatch) return nullptr;
     size_t src_len = 0, m_len = 0;
-    if (!tt_safe_cstrnlen(pSrc, 65536u, &src_len) || !tt_safe_cstrnlen(pMatch, 4096u, &m_len))
+    if (!tt_peek_len(pSrc, &src_len) || !tt_peek_len(pMatch, &m_len))
         return nullptr;
-    for (size_t i = 0; i < src_len; i++) {
-        for (size_t j = 0; j < m_len; j++) {
-            if (pSrc[i] == pMatch[j]) return pSrc + i;
+    bool lut[256]{};
+    unsigned char buf[4096];
+    for (size_t off = 0; off < m_len; ) {
+        size_t n = std::min(sizeof(buf), m_len - off);
+        if (!tt_peek_copy(buf, pMatch + off, n)) return nullptr;
+        for (size_t j = 0; j < n; j++) lut[buf[j]] = true;
+        off += n;
+    }
+    for (size_t off = 0; off < src_len; ) {
+        size_t n = std::min(sizeof(buf), src_len - off);
+        if (!tt_peek_copy(buf, pSrc + off, n)) return nullptr;
+        for (size_t i = 0; i < n; i++) {
+            if (lut[buf[i]]) return pSrc + off + i;
         }
+        off += n;
     }
     return nullptr;
 }

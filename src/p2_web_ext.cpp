@@ -18,6 +18,7 @@
 #include "util/fnv1a.h"
 #include "util/guest_copy.h"
 #include "util/io_threads.h"
+#include "util/peek_len.h"
 #include "util/try_alloc.h"
 #include "util/call_refs.h"
 #include <cstdlib>
@@ -123,8 +124,6 @@ constexpr int16_t NPERR_INVALID_INSTANCE_     = 2;
 constexpr int16_t NPERR_INVALID_FUNCTABLE_    = 3;
 constexpr int16_t NPERR_INVALID_PARAM_        = 9;
 
-constexpr size_t MAX_WEB_STR = 0x20000;
-
 template <class Fn>
 Fn api_web(const char *dll, const char *name)
 {
@@ -133,19 +132,37 @@ Fn api_web(const char *dll, const char *name)
 
 bool read_guest_wstr_web(const WCHAR *p, std::u16string &out)
 {
+    out.clear();
     if (!p) return false;
     size_t len = 0;
-    if (!tt_safe_wcsnlen(p, MAX_WEB_STR + 1, &len) || len > MAX_WEB_STR) return false;
-    out.assign((const char16_t *)p, len);
+    if (!tt_peek_len(p, &len)) return false;
+    if (!len) return true;
+    size_t bytes = 0;
+    if (!tt::checked_mul(len, sizeof(WCHAR), &bytes)) return false;
+    if (bytes >= 65536u) {
+        void *volatile probe = malloc(bytes + sizeof(WCHAR) + 32u);
+        if (!probe) return false;
+        free(probe);
+    }
+    out.resize(len);
+    if (!tt_peek_copy(&out[0], p, bytes)) { out.clear(); return false; }
     return true;
 }
 
 bool read_guest_astr_web(const char *p, std::string &out)
 {
+    out.clear();
     if (!p) return false;
     size_t len = 0;
-    if (!tt_safe_strnlen(p, 1, MAX_WEB_STR + 1, &len) || len > MAX_WEB_STR) return false;
-    out.assign(p, len);
+    if (!tt_peek_len(p, &len)) return false;
+    if (!len) return true;
+    if (len >= 65536u) {
+        void *volatile probe = malloc(len + 64u);
+        if (!probe) return false;
+        free(probe);
+    }
+    out.resize(len);
+    if (!tt_peek_copy(&out[0], p, len)) { out.clear(); return false; }
     return true;
 }
 
@@ -153,11 +170,18 @@ bool acp_to_u16_web(const std::string &a, std::u16string &out)
 {
     out.clear();
     if (a.empty()) return true;
-    if (a.size() > MAX_WEB_STR * 4) return false;
+    if (a.size() > (size_t)INT_MAX) return false;
     auto mb2wc = api_web<int (WINAPI *)(UINT, DWORD, const char *, int, WCHAR *, int)>("kernel32", "MultiByteToWideChar");
     if (!mb2wc) return false;
     int need = mb2wc(0, 0, a.c_str(), (int)a.size(), nullptr, 0);
-    if (need <= 0 || (size_t)need > MAX_WEB_STR * 4) return false;
+    if (need <= 0) return false;
+    size_t wbytes = 0;
+    if (!tt::checked_mul((size_t)need, sizeof(WCHAR), &wbytes)) return false;
+    if (wbytes >= 65536u) {
+        void *volatile probe = malloc(wbytes + sizeof(WCHAR) + 32u);
+        if (!probe) return false;
+        free(probe);
+    }
     out.resize((size_t)need);
     return mb2wc(0, 0, a.c_str(), (int)a.size(), (WCHAR *)out.data(), need) > 0;
 }
@@ -245,11 +269,18 @@ static int32_t CDECL npp_write(NPP_t_ *instance, NPStream_ *stream, int32_t offs
     if (len == 0) return 0;
     if (!buffer || !tt_mem_readable(buffer, (size_t)len)) return -1;
     auto *st = (NpInstanceState *)instance->pdata;
-    if (st && (size_t)len <= 0x1000000) {
+    if (st) {
         tt::TryBuf tmp;
-        if (!tmp.append(buffer, (size_t)len)) return -1;
+        char chunk[2048];
+        size_t off = 0, total = (size_t)len;
+        while (off < total) {
+            size_t take = std::min(sizeof(chunk), total - off);
+            if (!tt_peek_copy(chunk, (const char *)buffer + off, take)) return -1;
+            if (!tmp.append(chunk, take)) return -1;
+            off += take;
+        }
         tt::ScopedLock l(g_npp_lock);
-        if (g_npp_states.count(st) && st->stream_buf.size() + tmp.size() <= 0x1000000) {
+        if (g_npp_states.count(st)) {
             if (!st->stream_buf.append(tmp.data(), tmp.size())) return -1;
         }
     }
@@ -486,25 +517,36 @@ public:
         memcpy(&byte_len, (const uint8_t *)Text - sizeof(UINT), sizeof(UINT));
         UINT len = byte_len / sizeof(WCHAR);
         if (len == 0) return S_OK;
-        constexpr UINT MAX_PIPE_BSTR = 0x400000u; /* 4M WCHARs = 8 MiB */
-        if (len > MAX_PIPE_BSTR) return E_OUTOFMEMORY_;
-        size_t wbytes = (size_t)len * sizeof(WCHAR);
         if (!tt_probe_read_array(Text, len, sizeof(WCHAR))) return E_INVALIDARG_;
-        WCHAR *wsnap = (WCHAR *)malloc(wbytes);
-        if (!wsnap) return E_OUTOFMEMORY_;
-        if (!tt_peek_copy(wsnap, Text, wbytes)) { free(wsnap); return E_INVALIDARG_; }
         auto wc2mb = api_web<int (WINAPI *)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *)>("kernel32", "WideCharToMultiByte");
-        if (!wc2mb) { free(wsnap); return E_FAIL_; }
-        int need = wc2mb(0, 0, wsnap, (int)len, nullptr, 0, nullptr, nullptr);
-        if (need <= 0) { free(wsnap); return E_FAIL_; }
-        char *mb = (char *)malloc((size_t)need);
-        if (!mb) { free(wsnap); return E_OUTOFMEMORY_; }
-        int got = wc2mb(0, 0, wsnap, (int)len, mb, need, nullptr, nullptr);
+        if (!wc2mb) return E_FAIL_;
+        constexpr size_t CHUNK_W = 32768u;
+        WCHAR *wsnap = (WCHAR *)malloc((CHUNK_W + 1u) * sizeof(WCHAR));
+        if (!wsnap) return E_OUTOFMEMORY_;
+        size_t off = 0;
+        while (off < len) {
+            size_t take = std::min(CHUNK_W, (size_t)len - off);
+            if (!tt_peek_copy(wsnap, Text + off, take * sizeof(WCHAR))) { free(wsnap); return E_INVALIDARG_; }
+            /* Keep UTF-16 surrogate pair together across chunk boundary */
+            if (off + take < len && wsnap[take - 1] >= 0xD800u && wsnap[take - 1] <= 0xDBFFu) {
+                WCHAR lo = 0;
+                if (tt_peek_copy(&lo, Text + off + take, sizeof(WCHAR)) && lo >= 0xDC00u && lo <= 0xDFFFu) {
+                    wsnap[take++] = lo;
+                }
+            }
+            int need = wc2mb(0, 0, wsnap, (int)take, nullptr, 0, nullptr, nullptr);
+            if (need <= 0) { free(wsnap); return E_FAIL_; }
+            char *mb = (char *)malloc((size_t)need);
+            if (!mb) { free(wsnap); return E_OUTOFMEMORY_; }
+            int got = wc2mb(0, 0, wsnap, (int)take, mb, need, nullptr, nullptr);
+            if (got <= 0) { free(mb); free(wsnap); return E_FAIL_; }
+            bool ok = out.append(mb, (size_t)got);
+            free(mb);
+            if (!ok) { free(wsnap); return E_OUTOFMEMORY_; }
+            off += take;
+        }
         free(wsnap);
-        if (got <= 0) { free(mb); return E_FAIL_; }
-        bool ok = out.append(mb, (size_t)got);
-        free(mb);
-        return ok ? S_OK : E_OUTOFMEMORY_;
+        return S_OK;
     }
 
     HRESULT WINAPI get_AtEndOfStream(int16_t *EOS) override
@@ -550,10 +592,9 @@ public:
             return CTL_E_ENDOFFILE_;
         }
         tt::TryBuf acc;
-        char chunk[4096];
+        char chunk[2048];
         size_t cn = 0;
-        LONG cap = Characters > 0x1000000 ? 0x1000000 : Characters;
-        for (LONG i = 0; i < cap; i++) {
+        for (LONG i = 0; i < Characters; i++) {
             int c = next_byte_locked();
             if (c < 0) break;
             chunk[cn++] = (char)c;
@@ -580,7 +621,7 @@ public:
             return CTL_E_ENDOFFILE_;
         }
         tt::TryBuf line;
-        char chunk[4096];
+        char chunk[2048];
         size_t cn = 0;
         for (;;) {
             int c = next_byte_locked();
@@ -591,10 +632,9 @@ public:
                 break;
             }
             chunk[cn++] = (char)c;
-            if (cn == sizeof(chunk) || line.size() + cn >= 0x1000000) {
+            if (cn == sizeof(chunk)) {
                 if (!line.append(chunk, cn)) { pthread_mutex_unlock(&lock_); return E_OUTOFMEMORY_; }
                 cn = 0;
-                if (line.size() >= 0x1000000) break;
             }
         }
         if (cn && !line.append(chunk, cn)) { pthread_mutex_unlock(&lock_); return E_OUTOFMEMORY_; }
@@ -615,16 +655,15 @@ public:
             return CTL_E_ENDOFFILE_;
         }
         tt::TryBuf all;
-        char chunk[4096];
+        char chunk[2048];
         size_t cn = 0;
         for (;;) {
             int c = next_byte_locked();
             if (c < 0) break;
             chunk[cn++] = (char)c;
-            if (cn == sizeof(chunk) || all.size() + cn >= 0x4000000) {
+            if (cn == sizeof(chunk)) {
                 if (!all.append(chunk, cn)) { pthread_mutex_unlock(&lock_); return E_OUTOFMEMORY_; }
                 cn = 0;
-                if (all.size() >= 0x4000000) break;
             }
         }
         if (cn && !all.append(chunk, cn)) { pthread_mutex_unlock(&lock_); return E_OUTOFMEMORY_; }
@@ -659,12 +698,18 @@ public:
     HRESULT WINAPI WriteBlankLines(LONG Lines) override
     {
         if (Lines < 0) return E_INVALIDARG_;
-        if (Lines > 0x100000) return E_OUTOFMEMORY_;
-        std::string buf;
-        buf.reserve((size_t)Lines * 2);
-        for (LONG i = 0; i < Lines; i++) buf.append("\r\n");
+        if (Lines == 0) return S_OK;
+        char chunk[2048];
+        for (size_t i = 0; i < sizeof(chunk); i += 2) { chunk[i] = '\r'; chunk[i + 1] = '\n'; }
         pthread_mutex_lock(&lock_);
-        HRESULT hr = write_bytes_locked(buf.data(), buf.size());
+        HRESULT hr = S_OK;
+        LONG rem = Lines;
+        while (rem > 0) {
+            LONG take = std::min<LONG>(rem, (LONG)(sizeof(chunk) / 2));
+            hr = write_bytes_locked(chunk, (size_t)take * 2u);
+            if (FAILED(hr)) break;
+            rem -= take;
+        }
         pthread_mutex_unlock(&lock_);
         return hr;
     }
@@ -1359,14 +1404,14 @@ static WINAPI HRESULT tt_GetUserLanguages(WCHAR delim, void **langs)
     auto gupul = api_web<BOOL (WINAPI *)(DWORD, ULONG *, WCHAR *, ULONG *)>("kernel32", "GetUserPreferredUILanguages");
     if (gupul) {
         ULONG num = 0, cch = 0;
-        if (gupul(0x00000008 /* MUI_LANGUAGE_NAME */, &num, nullptr, &cch) && cch > 1 && cch < 65536) {
-            std::vector<WCHAR> buf(cch, 0);
-            if (gupul(0x00000008, &num, buf.data(), &cch)) {
+        if (gupul(0x00000008 /* MUI_LANGUAGE_NAME */, &num, nullptr, &cch) && cch > 1) {
+            WCHAR *buf = (WCHAR *)calloc(cch, sizeof(WCHAR));
+            if (buf && gupul(0x00000008, &num, buf, &cch)) {
                 size_t i = 0;
-                while (i < buf.size() && buf[i] != 0) {
+                while (i < cch && buf[i] != 0) {
                     size_t start = i;
-                    while (i < buf.size() && buf[i] != 0) i++;
-                    std::u16string raw((const char16_t *)(buf.data() + start), i - start);
+                    while (i < cch && buf[i] != 0) i++;
+                    std::u16string raw((const char16_t *)(buf + start), i - start);
                     std::u16string norm;
                     if (normalize_and_validate_bcp47(raw, norm)) {
                         if (!joined.empty()) joined.push_back((char16_t)sep);
@@ -1375,6 +1420,7 @@ static WINAPI HRESULT tt_GetUserLanguages(WCHAR delim, void **langs)
                     i++;
                 }
             }
+            free(buf);
         }
     }
 
@@ -1427,10 +1473,16 @@ bool bcp47_read_hstr(void *h, std::u16string &out)
     uint32_t len = 0;
     const WCHAR *p = raw(h, &len);
     if (!len) return true;
-    if (len > 65536u || !p) return false;
+    if (!p) return false;
     size_t bytes = 0;
     if (!tt::checked_mul((size_t)len, sizeof(WCHAR), &bytes) || !tt_mem_readable(p, bytes)) return false;
-    out.assign((const char16_t *)p, len);
+    if (bytes >= 65536u) {
+        void *volatile probe = malloc(bytes + sizeof(WCHAR) + 32u);
+        if (!probe) return false;
+        free(probe);
+    }
+    out.resize(len);
+    if (!tt_peek_copy(&out[0], p, bytes)) { out.clear(); return false; }
     return true;
 }
 

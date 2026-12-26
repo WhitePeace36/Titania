@@ -15,8 +15,11 @@
  */
 #include "titania.h"
 #include "util/com_alloc.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/peek_len.h"
 #include "util/str_conv.h"
+#include "util/try_alloc.h"
 #include "nls.h"
 #include "com.h"
 #include "com_server.h"
@@ -99,10 +102,40 @@ static constexpr DWORD   ERROR_OUTOFMEMORY_         = 14u;
 static constexpr DWORD   ERROR_FILE_NOT_FOUND_      = 2u;
 static constexpr DWORD   ERROR_DI_DO_DEFAULT_       = 0xE000020Eu;
 
-static constexpr size_t kMaxGuestStr = 32768u;
+static bool read_guest_wstr(const WCHAR *ws, std::u16string *out, size_t /*max_chars*/ = 0)
+{
+    if (!out || !ws) return false;
+    size_t len = 0;
+    if (!tt_peek_len(ws, &len)) return false;
+    size_t bytes = 0, probe = 0;
+    if (!tt::checked_mul(len, sizeof(WCHAR), &bytes)) return false;
+    if (bytes) {
+        if (!tt::checked_add(bytes, sizeof(WCHAR) + 64u, &probe)) return false;
+        void *volatile p = malloc(probe);
+        if (!p) return false;
+        free(p);
+    }
+    out->resize(len);
+    if (bytes && !tt_peek_copy(out->data(), ws, bytes)) { out->clear(); return false; }
+    return true;
+}
 
-static bool read_guest_wstr(const WCHAR *ws, std::u16string *out, size_t max_chars = kMaxGuestStr) { return out && tt_read_guest_wstr(ws, *out, max_chars); }
-static bool read_guest_astr(const char *s, std::string *out, size_t max_chars = kMaxGuestStr) { return out && tt_read_guest_astr(s, *out, max_chars); }
+static bool read_guest_astr(const char *s, std::string *out, size_t /*max_chars*/ = 0)
+{
+    if (!out || !s) return false;
+    size_t len = 0;
+    if (!tt_peek_len(s, &len)) return false;
+    if (len) {
+        size_t probe = 0;
+        if (!tt::checked_add(len, 65u, &probe)) return false;
+        void *volatile p = malloc(probe);
+        if (!p) return false;
+        free(p);
+    }
+    out->resize(len);
+    if (len && !tt_peek_copy(out->data(), s, len)) { out->clear(); return false; }
+    return true;
+}
 
 static WCHAR *alloc_co_u16(const std::u16string &s)
 {
@@ -416,7 +449,7 @@ struct ScHashObj {
     DWORD algid = 0;
     DWORD hmac_algid = SC_CALG_SHA1;
     std::vector<BYTE> hmac_key;
-    std::vector<BYTE> hmac_data;
+    tt::TryBuf hmac_data;
     EVP_MD_CTX *ctx = nullptr;
     bool finalized = false;
     std::vector<BYTE> digest;
@@ -426,7 +459,7 @@ struct ScHashObj {
     {
         if (ctx) EVP_MD_CTX_free(ctx);
         if (!hmac_key.empty()) explicit_bzero(hmac_key.data(), hmac_key.size());
-        if (!hmac_data.empty()) explicit_bzero(hmac_data.data(), hmac_data.size());
+        if (hmac_data.data() && hmac_data.size()) explicit_bzero(const_cast<char *>(hmac_data.data()), hmac_data.size());
     }
     ScHashObj(const ScHashObj &) = delete;
     ScHashObj &operator=(const ScHashObj &) = delete;
@@ -598,10 +631,6 @@ static bool sc_bn_to_le(const BIGNUM *bn, BYTE *out, size_t len)
     return BN_bn2lebinpad(bn, out, (int)len) == (int)len;
 }
 
-static constexpr DWORD kScMaxDataBytes = 64u << 20;
-static constexpr DWORD kScMaxBlobBytes = 1u << 20;
-static constexpr DWORD kScMaxSigBytes  = 65536u;
-
 static bool sc_finalize_hash_locked(ScHashObj &h)
 {
     if (h.finalized) return true;
@@ -611,7 +640,7 @@ static bool sc_finalize_hash_locked(ScHashObj &h)
         unsigned int out_len = 0;
         BYTE buf[EVP_MAX_MD_SIZE];
         if (!HMAC(md, h.hmac_key.data(), (int)h.hmac_key.size(),
-                  h.hmac_data.data(), h.hmac_data.size(), buf, &out_len))
+                  reinterpret_cast<const unsigned char *>(h.hmac_data.data()), h.hmac_data.size(), buf, &out_len))
             return false;
         h.digest.assign(buf, buf + out_len);
         h.finalized = true;
@@ -1275,19 +1304,29 @@ static WINAPI BOOL tt_sc_CPSetKeyParam(ULONG_PTR hProv, ULONG_PTR hKey, DWORD dw
         return TRUE;
     }
     case SC_KP_CERTIFICATE: {
-        /* DER ASN.1 SEQUENCE: read tag + length */
-        if (!tt_mem_readable(pbData, 4u)) return sc_fail(ERROR_INVALID_PARAM_);
-        BYTE hdr[4];
-        memcpy(hdr, pbData, 4u);
+        /* DER ASN.1 SEQUENCE: read tag + length (supports 1..4-byte long-form lengths) */
+        BYTE hdr[6]{};
+        if (!tt_peek_copy(hdr, pbData, 2u)) return sc_fail(ERROR_INVALID_PARAM_);
         if (hdr[0] != 0x30u) return sc_fail(SC_NTE_BAD_DATA);
         size_t clen = 0;
-        if (hdr[1] < 0x80u) clen = 2u + hdr[1];
-        else if (hdr[1] == 0x81u) clen = 3u + hdr[2];
-        else if (hdr[1] == 0x82u) clen = 4u + (((size_t)hdr[2] << 8) | hdr[3]);
-        else return sc_fail(SC_NTE_BAD_DATA);
-        if (clen > 65536u || !tt_mem_readable(pbData, clen)) return sc_fail(ERROR_INVALID_PARAM_);
+        if (hdr[1] < 0x80u) {
+            clen = 2u + hdr[1];
+        } else if (hdr[1] >= 0x81u && hdr[1] <= 0x84u) {
+            size_t nlen = (size_t)(hdr[1] - 0x80u);
+            if (!tt_peek_copy(hdr + 2u, pbData + 2u, nlen)) return sc_fail(ERROR_INVALID_PARAM_);
+            size_t body = 0;
+            for (size_t i = 0; i < nlen; i++) body = (body << 8) | hdr[2u + i];
+            if (!tt::checked_add(2u + nlen, body, &clen)) return sc_fail(SC_NTE_BAD_DATA);
+        } else {
+            return sc_fail(SC_NTE_BAD_DATA);
+        }
+        size_t probe = 0;
+        if (!tt::checked_add(clen, 64u, &probe)) return sc_fail(ERROR_OUTOFMEMORY_);
+        void *volatile p = malloc(probe);
+        if (!p) return sc_fail(ERROR_OUTOFMEMORY_);
+        free(p);
         std::vector<BYTE> c_in(clen);
-        memcpy(c_in.data(), pbData, clen);
+        if (!tt_peek_copy(c_in.data(), pbData, clen)) return sc_fail(ERROR_INVALID_PARAM_);
         tt::ScopedLock lk(g_sc_lock);
         k->cert = std::move(c_in);
         return TRUE;
@@ -1414,7 +1453,7 @@ static WINAPI BOOL tt_sc_CPImportKey(ULONG_PTR hProv, const BYTE *pbData, DWORD 
     if (!p) return sc_fail(SC_NTE_BAD_UID);
     if (!phKey || !tt_mem_writable(phKey, sizeof(ULONG_PTR)))
         return sc_fail(ERROR_INVALID_PARAM_);
-    if (!pbData || dwDataLen < sizeof(ScPublicKeyStruc) || dwDataLen > kScMaxBlobBytes ||
+    if (!pbData || dwDataLen < sizeof(ScPublicKeyStruc) ||
         !tt_mem_readable(pbData, dwDataLen))
         return sc_fail(SC_NTE_BAD_DATA);
 
@@ -1542,7 +1581,7 @@ static BOOL sc_hash_data_locked(ScHashObj &h, const BYTE *data, DWORD len)
     if (h.finalized) return sc_fail(SC_NTE_BAD_HASH_STATE);
     if (!len) return TRUE;
     if (h.algid == SC_CALG_HMAC) {
-        h.hmac_data.insert(h.hmac_data.end(), data, data + len);
+        if (!h.hmac_data.append(data, len)) return sc_fail(ERROR_OUTOFMEMORY_);
         return TRUE;
     }
     if (h.algid == SC_CALG_SSL3_SHAMD5) {
@@ -1576,7 +1615,6 @@ static WINAPI BOOL tt_sc_CPEncrypt(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR hH
 
     DWORD in_len = 0;
     memcpy(&in_len, pdwDataLen, sizeof(DWORD));
-    if (in_len > (64u << 20)) return sc_fail(ERROR_INVALID_PARAM_);
 
     if (k->is_rsa()) {
         if (!k->pkey) return sc_fail(SC_NTE_BAD_KEY);
@@ -1633,6 +1671,7 @@ static WINAPI BOOL tt_sc_CPEncrypt(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR hH
     DWORD bl = sc_block_bytes(k->algid);
     if (!bl) return sc_fail(SC_NTE_BAD_ALGID);
     if (!sc_sym_key_len_valid(k->algid, k->key_bytes.size())) return sc_fail(SC_NTE_BAD_KEY);
+    if (Final && in_len > UINT32_MAX - bl) return sc_fail(SC_NTE_BAD_LEN);
     DWORD req = Final ? ((in_len / bl) + 1u) * bl : in_len;
     if (!Final && (in_len % bl) != 0) return sc_fail(SC_NTE_BAD_LEN);
     if (!pbData) {
@@ -1665,19 +1704,29 @@ static WINAPI BOOL tt_sc_CPEncrypt(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR hH
     EVP_CIPHER_CTX *cctx = EVP_CIPHER_CTX_new();
     if (!cctx) { EVP_CIPHER_free(ciph); return sc_fail(SC_NTE_FAIL); }
 
-    int out1 = 0, out2 = 0;
+    size_t out_total = 0;
+    int out2 = 0;
     bool ok = EVP_EncryptInit_ex(cctx, ciph, nullptr, nullptr, nullptr) == 1;
     if (ok && k->algid == SC_CALG_RC2)
         ok = EVP_CIPHER_CTX_set_key_length(cctx, (int)k->key_bytes.size()) == 1;
     if (ok) ok = EVP_EncryptInit_ex(cctx, nullptr, nullptr, k->key_bytes.data(), iv_local.data()) == 1;
     if (ok) ok = EVP_CIPHER_CTX_set_padding(cctx, Final ? 1 : 0) == 1;
-    if (ok && in_len) ok = EVP_EncryptUpdate(cctx, out.p, &out1, plain.p, (int)in_len) == 1;
-    if (ok && Final) ok = EVP_EncryptFinal_ex(cctx, out.p + out1, &out2) == 1;
+    for (DWORD off = 0; ok && off < in_len; ) {
+        DWORD step = std::min<DWORD>(in_len - off, 0x40000000u);
+        int out1 = 0;
+        ok = EVP_EncryptUpdate(cctx, out.p + out_total, &out1, plain.p + off, (int)step) == 1;
+        if (ok) out_total += (size_t)out1;
+        off += step;
+    }
+    if (ok && Final) {
+        ok = EVP_EncryptFinal_ex(cctx, out.p + out_total, &out2) == 1;
+        if (ok) out_total += (size_t)out2;
+    }
     EVP_CIPHER_CTX_free(cctx);
     EVP_CIPHER_free(ciph);
     if (!ok) return sc_fail(SC_NTE_FAIL);
 
-    DWORD total = (DWORD)(out1 + out2);
+    DWORD total = (DWORD)out_total;
     if (total > dwBufLen) {
         memcpy(pdwDataLen, &total, sizeof(DWORD));
         return sc_fail(ERROR_MORE_DATA_);
@@ -1714,7 +1763,6 @@ static WINAPI BOOL tt_sc_CPDecrypt(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR hH
 
     DWORD in_len = 0;
     memcpy(&in_len, pdwDataLen, sizeof(DWORD));
-    if (in_len > (64u << 20)) return sc_fail(ERROR_INVALID_PARAM_);
     if (in_len && (!pbData || !tt_mem_readable(pbData, in_len) || !tt_mem_writable(pbData, in_len)))
         return sc_fail(ERROR_INVALID_PARAM_);
 
@@ -1778,14 +1826,24 @@ static WINAPI BOOL tt_sc_CPDecrypt(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR hH
     EVP_CIPHER_CTX *cctx = EVP_CIPHER_CTX_new();
     if (!cctx) { EVP_CIPHER_free(ciph); return sc_fail(SC_NTE_FAIL); }
 
-    int out1 = 0, out2 = 0;
+    size_t out_total = 0;
+    int out2 = 0;
     bool ok = EVP_DecryptInit_ex(cctx, ciph, nullptr, nullptr, nullptr) == 1;
     if (ok && k->algid == SC_CALG_RC2)
         ok = EVP_CIPHER_CTX_set_key_length(cctx, (int)k->key_bytes.size()) == 1;
     if (ok) ok = EVP_DecryptInit_ex(cctx, nullptr, nullptr, k->key_bytes.data(), iv_local.data()) == 1;
     if (ok) ok = EVP_CIPHER_CTX_set_padding(cctx, Final ? 1 : 0) == 1;
-    if (ok) ok = EVP_DecryptUpdate(cctx, out.p, &out1, enc.p, (int)in_len) == 1;
-    if (ok && Final) ok = EVP_DecryptFinal_ex(cctx, out.p + out1, &out2) == 1;
+    for (DWORD off = 0; ok && off < in_len; ) {
+        DWORD step = std::min<DWORD>(in_len - off, 0x40000000u);
+        int out1 = 0;
+        ok = EVP_DecryptUpdate(cctx, out.p + out_total, &out1, enc.p + off, (int)step) == 1;
+        if (ok) out_total += (size_t)out1;
+        off += step;
+    }
+    if (ok && Final) {
+        ok = EVP_DecryptFinal_ex(cctx, out.p + out_total, &out2) == 1;
+        if (ok) out_total += (size_t)out2;
+    }
     EVP_CIPHER_CTX_free(cctx);
     EVP_CIPHER_free(ciph);
     if (!ok) return sc_fail(SC_NTE_BAD_DATA);
@@ -1802,7 +1860,7 @@ static WINAPI BOOL tt_sc_CPDecrypt(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR hH
         }
     }
 
-    DWORD total = (DWORD)(out1 + out2);
+    DWORD total = (DWORD)out_total;
     if (total) memcpy(pbData, out.p, total);
     memcpy(pdwDataLen, &total, sizeof(DWORD));
     if (h && !sc_hash_data_sync(*h, out.p, total)) return FALSE;
@@ -1851,7 +1909,6 @@ static WINAPI BOOL tt_sc_CPHashData(ULONG_PTR hProv, ULONG_PTR hHash, const BYTE
     if (dwFlags) return sc_fail(SC_NTE_BAD_FLAGS);
     auto h = sc_get_hash(hProv, hHash);
     if (!h) return sc_fail(SC_NTE_BAD_HASH);
-    if (dwDataLen > kScMaxDataBytes) return sc_fail(ERROR_INVALID_PARAM_);
     if (dwDataLen == 0) return sc_hash_data_sync(*h, nullptr, 0);
     if (!pbData || !tt_mem_readable(pbData, dwDataLen))
         return sc_fail(ERROR_INVALID_PARAM_);
@@ -1967,7 +2024,8 @@ static WINAPI BOOL tt_sc_CPDuplicateHash(ULONG_PTR hProv, ULONG_PTR hHash, DWORD
         dup->algid = h->algid;
         dup->hmac_algid = h->hmac_algid;
         dup->hmac_key = h->hmac_key;
-        dup->hmac_data = h->hmac_data;
+        if (h->hmac_data.size() && !dup->hmac_data.append(h->hmac_data.data(), h->hmac_data.size()))
+            return sc_fail(ERROR_OUTOFMEMORY_);
         dup->finalized = h->finalized;
         dup->digest = h->digest;
         if (h->ctx) {
@@ -2057,7 +2115,6 @@ static WINAPI BOOL tt_sc_CPVerifySignature(ULONG_PTR hProv, ULONG_PTR hHash, con
     if (!h) return sc_fail(SC_NTE_BAD_HASH);
     auto k = sc_get_key(hProv, hPubKey);
     if (!k || !k->is_rsa() || !k->pkey) return sc_fail(SC_NTE_BAD_KEY);
-    if (dwSigLen > kScMaxSigBytes) return sc_fail(SC_NTE_BAD_LEN);
     if (!pbSignature || !dwSigLen || !tt_mem_readable(pbSignature, dwSigLen))
         return sc_fail(ERROR_INVALID_PARAM_);
     std::vector<BYTE> digest_copy;
@@ -2071,16 +2128,17 @@ static WINAPI BOOL tt_sc_CPVerifySignature(ULONG_PTR hProv, ULONG_PTR hHash, con
     const EVP_MD *md = sc_evp_md(hash_algid);
     if (!md) return sc_fail(SC_NTE_BAD_ALGID);
 
-    std::vector<BYTE> sig(dwSigLen);
-    memcpy(sig.data(), pbSignature, dwSigLen);
-    std::reverse(sig.begin(), sig.end());
+    ScWipedBuf sig;
+    if (!sig.alloc(dwSigLen)) return sc_fail(ERROR_OUTOFMEMORY_);
+    memcpy(sig.p, pbSignature, dwSigLen);
+    std::reverse(sig.p, sig.p + dwSigLen);
 
     EVP_PKEY_CTX *vctx = EVP_PKEY_CTX_new(k->pkey, nullptr);
     if (!vctx) return sc_fail(SC_NTE_FAIL);
     bool ok = EVP_PKEY_verify_init(vctx) > 0 &&
               EVP_PKEY_CTX_set_rsa_padding(vctx, RSA_PKCS1_PADDING) > 0 &&
               EVP_PKEY_CTX_set_signature_md(vctx, md) > 0 &&
-              EVP_PKEY_verify(vctx, sig.data(), sig.size(), digest_copy.data(), digest_copy.size()) == 1;
+              EVP_PKEY_verify(vctx, sig.p, dwSigLen, digest_copy.data(), digest_copy.size()) == 1;
     EVP_PKEY_CTX_free(vctx);
     return ok ? TRUE : sc_fail(SC_NTE_BAD_SIGNATURE);
 }
@@ -3313,7 +3371,7 @@ static WINAPI void tt_DXDitherArray(const DXDitherDesc *pDesc)
 
 static WINAPI void tt_DXLinearInterpolateArray(const DXSample *pSrc, DXLiMapInfo *pInfo, DXSample *pDest, ULONG nCount)
 {
-    if (!pSrc || !pInfo || !pDest || !nCount || nCount > (16u << 20)) return;
+    if (!pSrc || !pInfo || !pDest || !nCount) return;
     size_t dst_bytes = 0, info_bytes = 0;
     if (!tt::checked_mul((size_t)nCount, sizeof(DXSample), &dst_bytes) ||
         !tt::checked_mul((size_t)nCount, sizeof(DXLiMapInfo), &info_bytes) ||
@@ -3321,14 +3379,18 @@ static WINAPI void tt_DXLinearInterpolateArray(const DXSample *pSrc, DXLiMapInfo
         return;
 
     /* Snapshot pInfo once to eliminate TOCTOU between bounds check and interpolation */
-    std::vector<DXLiMapInfo> info_copy(nCount);
-    memcpy(info_copy.data(), pInfo, info_bytes);
+    std::unique_ptr<DXLiMapInfo[]> info_copy(new (std::nothrow) DXLiMapInfo[nCount]);
+    if (!info_copy) return;
+    memcpy(info_copy.get(), pInfo, info_bytes);
 
     ULONG max_idx = 0;
     for (ULONG i = 0; i < nCount; i++) {
-        ULONG idx = (ULONG)info_copy[i].Index + (i + 1u < nCount ? 1u : 0u);
+        ULONG base_idx = (ULONG)info_copy[i].Index;
+        if (i + 1u < nCount && base_idx == UINT32_MAX) return;
+        ULONG idx = base_idx + (i + 1u < nCount ? 1u : 0u);
         if (idx > max_idx) max_idx = idx;
     }
+    if (max_idx == UINT32_MAX) return;
     size_t src_bytes = 0;
     if (!tt::checked_mul((size_t)max_idx + 1u, sizeof(DXSample), &src_bytes) ||
         !tt_mem_readable(pSrc, src_bytes))

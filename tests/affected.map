@@ -16500,3 +16500,16 @@ src/gdi_draw.cpp                     ^test_h18_gfxcap_1440\b
 src/gdi_font_emf_ext.cpp             ^test_h18_gfxcap_1440\b
 src/opengl.cpp                       ^test_h18_gfxcap_1440\b
 tests/test_h18_gfxcap_1440.c         ^test_h18_gfxcap_1440\b
+# test_h18_webws2_1440: Bug Hunt 18 H18D-10 & H18F-14 artificial cap removals
+src/ws2_32_ext.cpp                   ^test_h18_webws2_1440\b
+src/ws2_32_afd.cpp                   ^test_h18_webws2_1440\b
+src/jsproxy.cpp                      ^test_h18_webws2_1440\b
+src/p2_web_ext.cpp                   ^test_h18_webws2_1440\b
+src/p2_web_ifaces.cpp                ^test_h18_webws2_1440\b
+src/p2_web_script_classes.cpp        ^test_h18_webws2_1440\b
+src/p3_nobuiltin_b.cpp               ^test_h18_webws2_1440\b
+src/p3_nobuiltin_c.cpp               ^test_h18_webws2_1440\b
+src/p4_com_classes.cpp               ^test_h18_webws2_1440\b
+src/p4_doc_satellites.cpp            ^test_h18_webws2_1440\b
+src/p4_tail_w2.cpp                   ^test_h18_webws2_1440\b
+tests/test_h18_webws2_1440.c         ^test_h18_webws2_1440\b

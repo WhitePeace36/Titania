@@ -30,6 +30,7 @@
 #include "titania.h"
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
+#include "util/peek_len.h"
 #include "util/com_slots.h"
 #include "util/com_box.h"
 #include "util/call_refs.h"
@@ -79,8 +80,6 @@ static constexpr HRESULT E_NOT_FOUND_      = (HRESULT)0x80070490;
 static constexpr HRESULT DISP_E_UNKNOWN_   = (HRESULT)0x80020006;
 static constexpr HRESULT DISP_E_MEMBER_    = (HRESULT)0x80020003;
 
-static constexpr size_t kMaxWstrChars = 1u << 20;
-
 static const GUID IID_IUnknown_  = { 0x00000000, 0x0000, 0x0000, { 0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46 } };
 static const GUID IID_IDispatch_ = { 0x00020400, 0x0000, 0x0000, { 0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46 } };
 static const GUID IID_IEnumVARIANT_ = { 0x00020404, 0x0000, 0x0000, { 0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46 } };
@@ -107,14 +106,40 @@ static bool probe_vtable(const void *obj, size_t min_slots)
 
 static bool safe_read_wstr(const WCHAR *p, std::u16string *out, bool allow_null = true)
 {
-    return out && tt_read_guest_wstr(p, *out, kMaxWstrChars, allow_null);
+    if (!out) return false;
+    out->clear();
+    if (!p) return allow_null;
+    size_t len = 0;
+    if (!tt_peek_len(p, &len)) return false;
+    if (!len) return true;
+    size_t bytes = 0;
+    if (!tt::checked_mul(len, sizeof(WCHAR), &bytes)) return false;
+    if (bytes >= 65536u) {
+        void *volatile probe = malloc(bytes + sizeof(WCHAR) + 32u);
+        if (!probe) return false;
+        free(probe);
+    }
+    out->resize(len);
+    if (!tt_peek_copy(&(*out)[0], p, bytes)) { out->clear(); return false; }
+    return true;
 }
 
 static bool safe_read_wstr_len(const WCHAR *p, int32_t n, std::u16string *out)
 {
     if (n == -1) return safe_read_wstr(p, out, true);
     if (n < 0 || !out) return false;
-    return tt_read_guest_wstr_n(p, (size_t)n, *out, kMaxWstrChars);
+    out->clear();
+    if (!n) return true;
+    size_t bytes = 0;
+    if (!p || !tt::checked_mul((size_t)n, sizeof(WCHAR), &bytes) || !tt_mem_readable(p, bytes)) return false;
+    if (bytes >= 65536u) {
+        void *volatile probe = malloc(bytes + sizeof(WCHAR) + 32u);
+        if (!probe) return false;
+        free(probe);
+    }
+    out->resize((size_t)n);
+    if (!tt_peek_copy(&(*out)[0], p, bytes)) { out->clear(); return false; }
+    return true;
 }
 
 static bool safe_read_bstr_ptr(BSTR *pb, std::u16string *out)

@@ -1539,12 +1539,12 @@ static void test_rev486_regressions(void)
         VariantClear(&dtd_xml);
     }
 
-    /* H4: RegExp::Replace output cap returns E_OUTOFMEMORY instead of host OOM */
+    /* H18F-14: RegExp::Replace is uncapped (no artificial 32 MiB kMaxReplaceOut cap) */
     {
         IRegExp2_c *re = NULL;
         CHECK(CoCreateInstance(&kAll59[21].clsid, NULL, CLSCTX_INPROC_SERVER, &IID_IRegExp2_, (void **)&re) == S_OK && re != NULL);
         if (re) {
-            /* 10000 'a's, match 'a' globally, replace each with "$'$" (avg ~5000 chars * 10000 = ~50 MiB > 32 MiB cap) */
+            /* 10000 'a's, match 'a' globally, replace each with "$'$`" (9999 * 10000 = 99,990,000 chars > old 32 MiB cap) */
             WCHAR *big = (WCHAR *)HeapAlloc(GetProcessHeap(), 0, 10001 * sizeof(WCHAR));
             CHECK(big != NULL);
             if (big) {
@@ -1556,7 +1556,8 @@ static void test_rev486_regressions(void)
                 CHECK(re->lpVtbl->put_Pattern(re, pat) == S_OK);
                 CHECK(re->lpVtbl->put_Global(re, VARIANT_TRUE) == S_OK);
                 BSTR out = (BSTR)(uintptr_t)0x1;
-                CHECK(re->lpVtbl->Replace(re, src, rep, &out) == E_OUTOFMEMORY && out == NULL);
+                CHECK(re->lpVtbl->Replace(re, src, rep, &out) == S_OK && out != NULL && SysStringLen(out) == 99990000u);
+                if (out) SysFreeString(out);
                 SysFreeString(pat); SysFreeString(src); VariantClear(&rep);
                 HeapFree(GetProcessHeap(), 0, big);
             }

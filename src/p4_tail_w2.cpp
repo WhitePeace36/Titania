@@ -12,10 +12,14 @@
 #include "util/ascii.h"
 #include "util/code_ptr.h"
 #include "util/fd_io.h"
+#include "util/guest_copy.h"
 #include "util/guid.h"
+#include "util/peek_len.h"
 #include "util/str_conv.h"
 #include "util/sized_read.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
+#include <fcntl.h>
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <pthread.h>
@@ -24,7 +28,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #include <algorithm>
+#include <memory>
+#include <new>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -49,12 +56,21 @@ static constexpr HRESULT HR_CANCELLED_         = (HRESULT)0x800704C7u;
 static constexpr HRESULT HR_INSUFFICIENT_BUF_  = (HRESULT)0x8007007Au;
 static constexpr HRESULT HR_FILE_NOT_FOUND_    = (HRESULT)0x80070002u;
 
-static bool probe_read_wstr(LPCWSTR s, size_t max_ch, std::u16string &out)
+static bool probe_read_wstr(LPCWSTR s, size_t /*max_ch*/, std::u16string &out)
 {
     if (!s) return false;
     size_t len = 0;
-    if (!tt_safe_cwcsnlen(s, max_ch, &len)) return false;
-    out.assign((const char16_t *)s, len);
+    if (!tt_peek_len(s, &len)) return false;
+    size_t bytes = 0, probe = 0;
+    if (!tt::checked_mul(len, sizeof(WCHAR), &bytes)) return false;
+    if (bytes) {
+        if (!tt::checked_add(bytes, sizeof(WCHAR) + 64u, &probe)) return false;
+        void *volatile p = malloc(probe);
+        if (!p) return false;
+        free(p);
+    }
+    out.resize(len);
+    if (bytes && !tt_peek_copy(out.data(), s, bytes)) { out.clear(); return false; }
     return true;
 }
 
@@ -65,12 +81,20 @@ static bool probe_read_opt_wstr(LPCWSTR s, size_t max_ch, std::u16string &out)
     return probe_read_wstr(s, max_ch, out);
 }
 
-static bool probe_read_astr(LPCSTR s, size_t max_ch, std::string &out)
+static bool probe_read_astr(LPCSTR s, size_t /*max_ch*/, std::string &out)
 {
     if (!s) return false;
     size_t len = 0;
-    if (!tt_safe_cstrnlen(s, max_ch, &len)) return false;
-    out.assign(s, len);
+    if (!tt_peek_len(s, &len)) return false;
+    if (len) {
+        size_t probe = 0;
+        if (!tt::checked_add(len, 65u, &probe)) return false;
+        void *volatile p = malloc(probe);
+        if (!p) return false;
+        free(p);
+    }
+    out.resize(len);
+    if (len && !tt_peek_copy(out.data(), s, len)) { out.clear(); return false; }
     return true;
 }
 
@@ -147,7 +171,6 @@ static void destroy_real_propsheet_page(HANDLE hPage)
 
 static constexpr DWORD NTPRINT_PLATFORM_X86   = 1;
 static constexpr DWORD NTPRINT_PLATFORM_AMD64 = 6;
-static constexpr size_t NTPRINT_MAX_ENTRIES   = 256;
 
 struct NtPrintDriverEntry {
     std::u16string model;
@@ -261,11 +284,15 @@ static void ntprint_populate_defaults(std::vector<NtPrintDriverEntry> &out)
     if (fn) {
         DWORD needed = 0, returned = 0;
         fn(nullptr, nullptr, 2, nullptr, 0, &needed, &returned);
-        if (needed > 0 && needed < 4u * 1024u * 1024u) {
-            std::vector<BYTE> buf;
-            if (!tt_sized_read(needed, ERROR_INSUFFICIENT_BUFFER, [&](DWORD &n) -> DWORD { buf.resize(n); return fn(nullptr, nullptr, 2, buf.data(), n, &n, &returned) ? 0 : tt_get_last_error(); })) {
-                auto *arr = (const WinSpoolDriverInfo2W *)buf.data();
-                for (DWORD i = 0; i < returned && out.size() < NTPRINT_MAX_ENTRIES; i++) {
+        if (needed > 0) {
+            std::unique_ptr<BYTE[]> buf;
+            if (!tt_sized_read(needed, ERROR_INSUFFICIENT_BUFFER, [&](DWORD &n) -> DWORD {
+                    buf.reset(new (std::nothrow) BYTE[n]);
+                    if (!buf) return ERR_NOT_ENOUGH_MEMORY_;
+                    return fn(nullptr, nullptr, 2, buf.get(), n, &n, &returned) ? 0 : tt_get_last_error();
+                })) {
+                auto *arr = (const WinSpoolDriverInfo2W *)buf.get();
+                for (DWORD i = 0; i < returned; i++) {
                     if (!arr[i].pName) continue;
                     NtPrintDriverEntry e;
                     e.model.assign((const char16_t *)arr[i].pName, tt_wcslen(arr[i].pName));
@@ -353,10 +380,14 @@ static bool ntprint_has_spooler_driver(const std::u16string &name)
     if (fn) {
         DWORD needed = 0, returned = 0;
         fn(nullptr, nullptr, 2, nullptr, 0, &needed, &returned);
-        if (needed > 0 && needed < 4u * 1024u * 1024u) {
-            std::vector<BYTE> buf;
-            if (!tt_sized_read(needed, ERROR_INSUFFICIENT_BUFFER, [&](DWORD &n) -> DWORD { buf.resize(n); return fn(nullptr, nullptr, 2, buf.data(), n, &n, &returned) ? 0 : tt_get_last_error(); })) {
-                auto *arr = (const WinSpoolDriverInfo2W *)buf.data();
+        if (needed > 0) {
+            std::unique_ptr<BYTE[]> buf;
+            if (!tt_sized_read(needed, ERROR_INSUFFICIENT_BUFFER, [&](DWORD &n) -> DWORD {
+                    buf.reset(new (std::nothrow) BYTE[n]);
+                    if (!buf) return ERR_NOT_ENOUGH_MEMORY_;
+                    return fn(nullptr, nullptr, 2, buf.get(), n, &n, &returned) ? 0 : tt_get_last_error();
+                })) {
+                auto *arr = (const WinSpoolDriverInfo2W *)buf.get();
                 for (DWORD i = 0; i < returned; i++) {
                     if (arr[i].pName && tt_u16_ieq((const char16_t *)arr[i].pName, name.c_str()))
                         return true;
@@ -378,10 +409,14 @@ static bool ntprint_has_spooler_monitor(const std::u16string &name)
     if (fn) {
         DWORD needed = 0, returned = 0;
         fn(nullptr, 2, nullptr, 0, &needed, &returned);
-        if (needed > 0 && needed < 4u * 1024u * 1024u) {
-            std::vector<BYTE> buf;
-            if (!tt_sized_read(needed, ERROR_INSUFFICIENT_BUFFER, [&](DWORD &n) -> DWORD { buf.resize(n); return fn(nullptr, 2, buf.data(), n, &n, &returned) ? 0 : tt_get_last_error(); })) {
-                auto *arr = (const WinSpoolMonitorInfo2W *)buf.data();
+        if (needed > 0) {
+            std::unique_ptr<BYTE[]> buf;
+            if (!tt_sized_read(needed, ERROR_INSUFFICIENT_BUFFER, [&](DWORD &n) -> DWORD {
+                    buf.reset(new (std::nothrow) BYTE[n]);
+                    if (!buf) return ERR_NOT_ENOUGH_MEMORY_;
+                    return fn(nullptr, 2, buf.get(), n, &n, &returned) ? 0 : tt_get_last_error();
+                })) {
+                auto *arr = (const WinSpoolMonitorInfo2W *)buf.get();
                 for (DWORD i = 0; i < returned; i++) {
                     if (arr[i].pName && tt_u16_ieq((const char16_t *)arr[i].pName, name.c_str()))
                         return true;
@@ -402,21 +437,33 @@ static void ntprint_parse_inf_drivers(const std::u16string &inf_w, std::vector<N
     std::string u8 = tt_u16_to_utf8(inf_w);
     char *upath = tt_win_to_unix(u8.c_str());
     if (!upath) return;
-    std::string content;
-    bool ok = tt_read_regular_file(upath, content, 4u * 1024u * 1024u);
+    int fd = open(upath, O_RDONLY | O_CLOEXEC);
     free(upath);
-    if (!ok) return;
-    bool is_utf8 = content.size() >= 3 &&
-                   (unsigned char)content[0] == 0xEF &&
-                   (unsigned char)content[1] == 0xBB &&
-                   (unsigned char)content[2] == 0xBF;
+    if (fd < 0) return;
+    struct stat st{};
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return; }
+    tt::TryBuf raw;
+    uint8_t chunk[2048];
+    for (;;) {
+        ssize_t n = tt_read_some_fd(fd, chunk, sizeof(chunk));
+        if (n < 0) { close(fd); return; }
+        if (n == 0) break;
+        if (!raw.append(chunk, (size_t)n)) { close(fd); return; }
+    }
+    close(fd);
+    const char *cdata = (const char *)raw.data();
+    size_t len = raw.size();
+    bool is_utf8 = len >= 3 &&
+                   (unsigned char)cdata[0] == 0xEF &&
+                   (unsigned char)cdata[1] == 0xBB &&
+                   (unsigned char)cdata[2] == 0xBF;
     std::string section;
-    size_t pos = is_utf8 ? 3 : 0, len = content.size();
-    while (pos < len && dst.size() < NTPRINT_MAX_ENTRIES) {
-        size_t nl = content.find('\n', pos);
-        size_t end = (nl == std::string::npos) ? len : nl;
-        std::string line = content.substr(pos, end - pos);
-        pos = (nl == std::string::npos) ? len : nl + 1;
+    size_t pos = is_utf8 ? 3 : 0;
+    while (pos < len) {
+        const char *nl_p = (const char *)memchr(cdata + pos, '\n', len - pos);
+        size_t end = nl_p ? (size_t)(nl_p - cdata) : len;
+        std::string line(cdata + pos, end - pos);
+        pos = nl_p ? (end + 1u) : len;
         const char *p = line.c_str();
         while (*p == ' ' || *p == '\t') p++;
         if (*p == ';' || *p == '\r' || *p == '\n' || *p == '\0') continue;
@@ -464,7 +511,6 @@ struct ConnectPageLink {
 
 static pthread_mutex_t g_connect_mu = PTHREAD_MUTEX_INITIALIZER;
 static std::vector<ConnectPageLink> g_connect_pages;
-static constexpr size_t CONNECT_MAX_PAGES = 256;
 
 static bool host_has_live_iface(bool require_non_loopback, bool require_p2p)
 {
@@ -620,20 +666,38 @@ static void inetcpl_clear_url_cache(void)
         DWORD dwStructSize;
         LPWSTR lpszSourceUrlName;
     };
-    std::vector<BYTE> buf(8192);
-    DWORD sz = (DWORD)buf.size();
-    HANDLE h = fn_first(nullptr, buf.data(), &sz);
+    size_t buf_cap = 8192;
+    std::unique_ptr<BYTE[]> buf(new (std::nothrow) BYTE[buf_cap]);
+    if (!buf) return;
+    DWORD sz = (DWORD)buf_cap;
+    HANDLE h = fn_first(nullptr, buf.get(), &sz);
+    if (!h && tt_get_last_error() == ERR_INSUFFICIENT_BUF_ && sz > buf_cap) {
+        buf.reset(new (std::nothrow) BYTE[sz]);
+        if (!buf) return;
+        buf_cap = sz;
+        h = fn_first(nullptr, buf.get(), &sz);
+    }
     if (!h) return;
     std::vector<std::u16string> urls;
-    for (int iter = 0; iter < 512; iter++) {
-        auto *ce = (const CacheEntryHdr *)buf.data();
+    for (;;) {
+        auto *ce = (const CacheEntryHdr *)buf.get();
         if (ce->lpszSourceUrlName) {
             std::u16string u;
             if (probe_read_wstr(ce->lpszSourceUrlName, 2048, u) && !u.empty())
                 urls.push_back(std::move(u));
         }
-        sz = (DWORD)buf.size();
-        if (!fn_next || !fn_next(h, buf.data(), &sz)) break;
+        if (!fn_next) break;
+        sz = (DWORD)buf_cap;
+        if (!fn_next(h, buf.get(), &sz)) {
+            if (tt_get_last_error() == ERR_INSUFFICIENT_BUF_ && sz > buf_cap) {
+                buf.reset(new (std::nothrow) BYTE[sz]);
+                if (!buf) break;
+                buf_cap = sz;
+                if (!fn_next(h, buf.get(), &sz)) break;
+            } else {
+                break;
+            }
+        }
     }
     if (fn_close) fn_close(h);
     for (const auto &u : urls) fn_del((LPCWSTR)u.c_str());
@@ -657,7 +721,7 @@ static WINAPI DWORD tt_ClassInstall32(DWORD InstallFunction, HANDLE DeviceInfoSe
             return ERR_INVALID_PARAMETER_;
         DWORD cb = 0;
         memcpy(&cb, DeviceInfoData, sizeof(DWORD));
-        if (cb < sizeof(DWORD) || cb > 4096 || !tt_mem_readable(DeviceInfoData, cb))
+        if (cb < sizeof(DWORD) || !tt_mem_readable(DeviceInfoData, cb))
             return ERR_INVALID_PARAMETER_;
     }
     return ERR_DI_DO_DEFAULT_;
@@ -1089,7 +1153,7 @@ static WINAPI DWORD tt_PSetupInstallPrinterDriver(HANDLE hDevInfo, void *pSelect
         bool dup = false;
         for (const auto &d : g_ntprint_installed_drivers)
             if (tt_u16_ieq(d.c_str(), model.c_str())) { dup = true; break; }
-        if (!dup && g_ntprint_installed_drivers.size() < NTPRINT_MAX_ENTRIES)
+        if (!dup)
             g_ntprint_installed_drivers.push_back(model);
     }
     return ERR_SUCCESS_;
@@ -1173,8 +1237,7 @@ static WINAPI BOOL tt_PSetupInstallMonitor(HWND hwnd, LPCWSTR pszServerName, LPC
     tt::ScopedLock lk(g_ntprint_mu);
     for (const auto &m : g_ntprint_installed_monitors)
         if (tt_u16_ieq(m.c_str(), mon.c_str())) return TRUE;
-    if (g_ntprint_installed_monitors.size() < NTPRINT_MAX_ENTRIES)
-        g_ntprint_installed_monitors.push_back(std::move(mon));
+    g_ntprint_installed_monitors.push_back(std::move(mon));
     return TRUE;
 }
 
@@ -1203,10 +1266,8 @@ static WINAPI BOOL tt_PSetupAssociateICMProfiles(void *pProfiles, LPCWSTR pszPri
         }
     }
     tt::ScopedLock lk(g_ntprint_mu);
-    if (g_ntprint_icm_map.size() < NTPRINT_MAX_ENTRIES || g_ntprint_icm_map.count(pname)) {
-        auto &v = g_ntprint_icm_map[pname];
-        if (!prof.empty() && v.size() < 32) v.push_back(std::move(prof));
-    }
+    auto &v = g_ntprint_icm_map[pname];
+    if (!prof.empty()) v.push_back(std::move(prof));
     return TRUE;
 }
 
@@ -1233,8 +1294,7 @@ static WINAPI BOOL tt_PSetupProcessPrinterAdded(HANDLE hDevInfo, void *pSelected
     tt::ScopedLock lk(g_ntprint_mu);
     if (list && !g_ntprint_devlists.count(list)) { tt_set_last_error(ERR_INVALID_HANDLE_); return FALSE; }
     if (si && !g_ntprint_selinfos.count(si)) { tt_set_last_error(ERR_INVALID_PARAMETER_); return FALSE; }
-    if (g_ntprint_added_printers.size() < NTPRINT_MAX_ENTRIES)
-        g_ntprint_added_printers.push_back(std::move(pname));
+    g_ntprint_added_printers.push_back(std::move(pname));
     return TRUE;
 }
 
@@ -1662,8 +1722,6 @@ static WINAPI HRESULT tt_RegisterPageWithPage(
             return S_OK;
         }
     }
-    if (g_connect_pages.size() >= CONNECT_MAX_PAGES)
-        return E_OUTOFMEMORY;
     g_connect_pages.push_back({ parent, child, std::move(mod), std::move(friendly), dwBehaviorFlags, dwUserFlags });
     return S_OK;
 }

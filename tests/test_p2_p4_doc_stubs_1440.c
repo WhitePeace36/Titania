@@ -312,13 +312,15 @@ static void test_msdrm(void)
     CHECK(p_DRMParseUnboundLicense((PWSTR)L"<a /x>", &hBadQ) == (HRESULT)0x8004CF00u, "XML stray slash no hang");
     CHECK(p_DRMParseUnboundLicense((PWSTR)L"<a / >", &hBadQ) == (HRESULT)0x8004CF00u, "XML stray slash space no hang");
     {
-        /* 160 nested <a>...</a> exceeds 128 depth cap cleanly without host stack overflow */
+        /* H18F-14: 160 nested <a>...</a> parses cleanly via iterative heap stack without host stack overflow */
         static WCHAR deepXml[160 * 7 + 1];
         size_t p = 0;
         for (int i = 0; i < 160; ++i) { deepXml[p++] = L'<'; deepXml[p++] = L'a'; deepXml[p++] = L'>'; }
         for (int i = 0; i < 160; ++i) { deepXml[p++] = L'<'; deepXml[p++] = L'/'; deepXml[p++] = L'a'; deepXml[p++] = L'>'; }
         deepXml[p] = 0;
-        CHECK(p_DRMParseUnboundLicense(deepXml, &hBadQ) == (HRESULT)0x8004CF00u, "XML deep nesting rejected");
+        hBadQ = 0;
+        CHECK(p_DRMParseUnboundLicense(deepXml, &hBadQ) == S_OK && hBadQ != 0, "XML 160-level iterative nesting succeeds");
+        if (hBadQ) CHECK(p_DRMCloseQueryHandle(hBadQ) == S_OK, "CloseQueryHandle(deepXml)");
     }
     CHECK(p_DRMParseUnboundLicense(g_drm_signed_xml, &hQ) == S_OK && hQ != 0, "DRMParseUnboundLicense");
     UINT bcnt = 0;

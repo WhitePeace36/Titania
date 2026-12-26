@@ -25,7 +25,6 @@ struct poll_params { int64_t timeout; ULONG count; BYTE exclusive, pad[3]; };
 #pragma pack(pop)
 static_assert(sizeof(poll_params) == 16 && sizeof(poll_sock) == sizeof(ULONG_PTR) + 8);
 constexpr NTSTATUS STATUS_INVALID_PARAMETER = (NTSTATUS)0xC000000D;
-enum { MAX_POLL_SOCKS = 65536 };
 }
 struct tt_ws2::afd_ent { tt_ws2::afd_poll *p; tt_object *o; ULONG_PTR h; int mask, flags, status; afd_ent *next; };
 struct tt_ws2::afd_poll {
@@ -374,11 +373,13 @@ static NTSTATUS afd_poll_ioctl(tt_object *o, tt_nt_req *r, const void *in, ULONG
     poll_params h;
     if (inl < sizeof h + sizeof(poll_sock) || outl < inl) return STATUS_INVALID_PARAMETER;
     memcpy(&h, in, sizeof h);
-    if (!h.count || h.count > MAX_POLL_SOCKS || (inl - sizeof h) / sizeof(poll_sock) < h.count) return STATUS_INVALID_PARAMETER;
+    if (!h.count || (inl - sizeof h) / sizeof(poll_sock) < h.count) return STATUS_INVALID_PARAMETER;
     struct probe_item { tt_object *o; ULONG_PTR h; int mask, flags, status, init_f; };
     constexpr ULONG SBO_N = 16;
     probe_item sbo[SBO_N];
-    probe_item *items = h.count <= SBO_N ? sbo : (probe_item *)malloc(h.count * sizeof *items);
+    size_t ibytes = 0;
+    if (h.count > SBO_N && !tt::checked_mul((size_t)h.count, sizeof(probe_item), &ibytes)) return (NTSTATUS)0xC000009A;
+    probe_item *items = h.count <= SBO_N ? sbo : (probe_item *)malloc(ibytes);
     if (!items) return (NTSTATUS)0xC000009A;   /* STATUS_INSUFFICIENT_RESOURCES */
     struct probe_guard {
         probe_item *items, *sbo; ULONG probed = 0;
@@ -671,9 +672,9 @@ bool tt_afd_ioctl(HANDLE h, tt_object *o, tt_object *ev, void *apc, void *ctx, v
             if (fn == A_RECV) if (int e = recv_refused(r.s, r.fd, 0)) { st = (NTSTATUS)(e == WSAECONNABORTED ? 0xC000013B : 0xC00000B0); break; }   /* STATUS_LOCAL_DISCONNECT, _PIPE_DISCONNECTED */
             if (inl < sizeof x) break;
             memcpy(&x, in, sizeof x);
-            if (x.n > 65536) break;
+            size_t bbytes = 0;
             NTSTATUS pst = 0;
-            if (x.n && !tt_probe_read_range(x.bufs, x.n * sizeof(WSABUF), &pst)) { st = pst; break; }
+            if (x.n && (!tt::checked_mul((size_t)x.n, sizeof(WSABUF), &bbytes) || !tt_probe_read_range(x.bufs, bbytes, &pst))) { st = pst ? pst : (NTSTATUS)0xC0000005; break; }
             int fl = 0;
             if (fn == A_RECV) {
                 if (!(x.tdi & 0x60) || (x.tdi & 0x60) == 0x60) break;   /* TDI_RECEIVE_NORMAL or _EXPEDITED */

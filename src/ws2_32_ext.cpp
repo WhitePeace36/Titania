@@ -104,7 +104,7 @@ static WINAPI BOOL tt_ConnectEx(SOCKET h, const void *name, int namelen, void *s
     if (sendlen && (!sendbuf || !user_readable(sendbuf, sendlen))) { set_wsa(WSAEFAULT); return FALSE; }
     char *sbuf = nullptr;
     if (sendbuf && sendlen) {
-        if (sendlen > (64u << 20) || !(sbuf = (char *)malloc(sendlen))) { set_wsa(WSAENOBUFS); return FALSE; }
+        if (!(sbuf = (char *)malloc(sendlen))) { set_wsa(WSAENOBUFS); return FALSE; }
         if (!tt_poke_copy(sbuf, sendbuf, sendlen)) { free(sbuf); set_wsa(WSAEFAULT); return FALSE; }
     }
     sockaddr_storage ss; socklen_t n = addr_in(name, namelen, &ss);
@@ -312,11 +312,6 @@ static WINAPI BOOL tt_TransmitPackets(SOCKET h, WS_TP_ELEMENT *els, DWORD count,
     if (count) {
         size_t bytes = 0;
         if (!els || __builtin_mul_overflow((size_t)count, sizeof *els, &bytes)) { set_wsa(WSAEFAULT); return FALSE; }
-        constexpr DWORD MAX_TP_ELS = 65536;
-        if (count > MAX_TP_ELS) {
-            if (!user_readable(els, (size_t)MAX_TP_ELS * sizeof *els)) { set_wsa(WSAEFAULT); return FALSE; }
-            set_wsa(WSAENOBUFS); return FALSE;
-        }
         if (!user_readable(els, bytes)) { set_wsa(WSAEFAULT); return FALSE; }
     }
     if (!xmit_connected(r)) return FALSE;
