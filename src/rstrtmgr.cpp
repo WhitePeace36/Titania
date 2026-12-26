@@ -7,6 +7,7 @@
  * RmRemoveFilter / RmGetFilterList), and safe shutdown/restart/cancel lifecycle.
  */
 #include "titania.h"
+#include "util/code_ptr.h"
 #include "util/filetime.h"
 #include "util/clock_sync.h"
 #include "util/guest_probe.h"
@@ -968,7 +969,7 @@ static WINAPI DWORD tt_RmShutdown(DWORD dwSessionHandle, ULONG lActionFlags, RM_
 {
     if (lActionFlags & ~(RM_FORCE_SHUTDOWN | RM_SHUTDOWN_ONLY_REGISTERED))
         return RM_ERR_BAD_ARGUMENTS;
-    if (fnStatus && !tt_mem_readable((const void *)fnStatus, 1))
+    if (fnStatus && !tt_code_callable((const void *)fnStatus))
         return RM_ERR_NOACCESS;
 
     std::shared_ptr<RmSession> sess;
@@ -1054,7 +1055,7 @@ static WINAPI DWORD tt_RmShutdown(DWORD dwSessionHandle, ULONG lActionFlags, RM_
 static WINAPI DWORD tt_RmRestart(DWORD dwSessionHandle, DWORD dwRestartFlags, RM_WRITE_STATUS_CALLBACK_ fnStatus)
 {
     if (dwRestartFlags != 0) return RM_ERR_BAD_ARGUMENTS;
-    if (fnStatus && !tt_mem_readable((const void *)fnStatus, 1))
+    if (fnStatus && !tt_code_callable((const void *)fnStatus))
         return RM_ERR_NOACCESS;
 
     std::shared_ptr<RmSession> sess;

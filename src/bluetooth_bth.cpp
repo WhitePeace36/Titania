@@ -6,6 +6,7 @@
  */
 #include "titania.h"
 #include "util/bluez_dbus.h"
+#include "util/code_ptr.h"
 #include "util/endian.h"
 #include "util/str_conv.h"
 extern DWORD tt_set_last_nt_error(NTSTATUS s);
@@ -555,6 +556,10 @@ static WINAPI BOOL tt_BluetoothSdpEnumAttributes(const BYTE *pSDPStream, ULONG c
         cur += c1; rem -= c1;
         if (rem == 0 || parse_sdp_element(cur, rem, &val_el, &c2) != ERROR_SUCCESS) {
             tt_set_last_error(ERROR_INVALID_DATA);
+            return FALSE;
+        }
+        if (!tt_code_callable((const void *)pfnCallback)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
         BOOL cont;

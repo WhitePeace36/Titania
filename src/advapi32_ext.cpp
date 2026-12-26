@@ -6,6 +6,7 @@
 #include "file_internal.h"
 #include "util/actrl.h"
 #include "util/ascii.h"
+#include "util/code_ptr.h"
 #include "util/filetime.h"
 #include "util/guest_copy.h"
 #include "util/guid.h"
@@ -1522,6 +1523,8 @@ static DWORD tree_apply_security(WCHAR *root_name, int obj_type, DWORD info,
     if (!root_name || !tt_safe_wcsnlen(root_name, 32768, &nlen) || nlen == 0 || nlen >= 32768)
         return ERR_INVALID_PARAMETER_;
     if (obj_type != 1 /* SE_FILE_OBJECT */ && obj_type != 4 /* SE_REGISTRY_KEY */)
+        return ERR_INVALID_PARAMETER_;
+    if (progress && !tt_code_callable((const void *)progress))
         return ERR_INVALID_PARAMETER_;
     typedef DWORD (WINAPI *snsi_t)(WCHAR *, int, DWORD, void *, void *, ACL_ *, ACL_ *);
     typedef DWORD (WINAPI *gnsi_t)(const WCHAR *, int, DWORD, void **, void **, void **, void **, void **);
@@ -3545,7 +3548,7 @@ typedef DWORD (WINAPI *fe_import_cb)(BYTE *pbData, void *pvCallbackContext, ULON
 
 static WINAPI DWORD tt_ReadEncryptedFileRaw(fe_export_cb cb, void *cb_ctx, void *ctx)
 {
-    if (!cb || !ctx) return ERR_INVALID_PARAMETER_;
+    if (!tt_code_callable((const void *)cb) || !ctx) return ERR_INVALID_PARAMETER_;
     int fd = -1;
     bool wrong_mode = false;
     {
@@ -3585,7 +3588,7 @@ static WINAPI DWORD tt_ReadEncryptedFileRaw(fe_export_cb cb, void *cb_ctx, void 
 
 static WINAPI DWORD tt_WriteEncryptedFileRaw(fe_import_cb cb, void *cb_ctx, void *ctx)
 {
-    if (!cb || !ctx) return ERR_INVALID_PARAMETER_;
+    if (!tt_code_callable((const void *)cb) || !ctx) return ERR_INVALID_PARAMETER_;
     int fd = -1;
     bool wrong_mode = false;
     {
@@ -3661,7 +3664,7 @@ static WINAPI void tt_RegisterWaitChainCOMCallback(void *call_state_cb, void *ac
 static WINAPI void *tt_OpenThreadWaitChainSession(DWORD flags, void *callback)
 {
     if ((flags & ~1u /* WCT_ASYNC_OPEN_FLAG */) ||
-        ((flags & 1u) && (!callback || !tt_mem_readable(callback, 1)))) {
+        ((flags & 1u) && !tt_code_callable(callback))) {
         tt_set_last_error(ERR_INVALID_PARAMETER_);
         return nullptr;
     }
@@ -3742,7 +3745,7 @@ static WINAPI BOOL tt_GetThreadWaitChain(void *handle, ULONG_PTR ctx, DWORD flag
     *node_count = 1;
     *is_cycle = FALSE;
     if ((sflags & 1u /* WCT_ASYNC_OPEN_FLAG */) && scb) {
-        if (!tt_mem_readable(scb, 1)) {
+        if (!tt_code_callable(scb)) {
             tt_set_last_error(ERR_INVALID_PARAMETER_);
             return FALSE;
         }

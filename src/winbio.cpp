@@ -7,6 +7,7 @@
  * in-memory biometric credential store, event & service monitors, and strict WBF error codes.
  */
 #include "titania.h"
+#include "util/code_ptr.h"
 #include "security_internal.h"
 #include <map>
 #include <string>
@@ -308,7 +309,7 @@ static WB_BSP_SCHEMA_ *alloc_default_bsp(ULONG factor, SIZE_T *cnt_out)
 
 static void invoke_async_cb(PFN_WB_ASYNC_COMPLETION cb, WB_ASYNC_RESULT_ *res)
 {
-    if (!cb || !res || !tt_mem_readable((const void *)cb, 1)) {
+    if (!res || !tt_code_callable((const void *)cb)) {
         if (res) wb_free(res);
         return;
     }
@@ -427,7 +428,7 @@ static WINAPI HRESULT tt_WinBioAsyncOpenFramework(ULONG NotificationMethod, HWND
     if (NotificationMethod != WB_ASYNC_NOTIFY_CALLBACK && NotificationMethod != WB_ASYNC_NOTIFY_MESSAGE)
         return E_INVALIDARG;
     if (NotificationMethod == WB_ASYNC_NOTIFY_CALLBACK) {
-        if (!CallbackRoutine || !tt_mem_readable((const void *)CallbackRoutine, 1))
+        if (!tt_code_callable((const void *)CallbackRoutine))
             return E_INVALIDARG;
     } else {
         if (!TargetWindow || MessageCode == 0) return E_INVALIDARG;
@@ -626,7 +627,7 @@ static WINAPI HRESULT tt_WinBioAsyncOpenSession(ULONG Factor, ULONG PoolType, UL
     if (NotificationMethod != WB_ASYNC_NOTIFY_CALLBACK && NotificationMethod != WB_ASYNC_NOTIFY_MESSAGE)
         return E_INVALIDARG;
     if (NotificationMethod == WB_ASYNC_NOTIFY_CALLBACK) {
-        if (!CallbackRoutine || !tt_mem_readable((const void *)CallbackRoutine, 1))
+        if (!tt_code_callable((const void *)CallbackRoutine))
             return E_INVALIDARG;
     } else {
         if (!TargetWindow || MessageCode == 0) return E_INVALIDARG;
@@ -864,7 +865,7 @@ static WINAPI HRESULT tt_WinBioEnrollCapture(ULONG SessionHandle, ULONG *RejectD
 static WINAPI HRESULT tt_WinBioEnrollCaptureWithCallback(ULONG SessionHandle, void *EnrollCallback, void *EnrollCallbackContext)
 {
     (void)EnrollCallbackContext;
-    if (!EnrollCallback || !tt_mem_readable(EnrollCallback, 1)) return E_INVALIDARG;
+    if (!tt_code_callable(EnrollCallback)) return E_INVALIDARG;
     auto &st = wb_state();
     tt::ScopedLock lk(st.mu);
     return st.sessions.count(SessionHandle) ? WB_E_SENSOR_UNAVAILABLE : WB_E_HANDLE;
@@ -909,7 +910,7 @@ static WINAPI HRESULT tt_WinBioCaptureSampleWithCallback(ULONG SessionHandle, BY
                                                          void *CaptureCallback, void *CaptureCallbackContext)
 {
     (void)Purpose; (void)Flags; (void)CaptureCallbackContext;
-    if (!CaptureCallback || !tt_mem_readable(CaptureCallback, 1)) return E_INVALIDARG;
+    if (!tt_code_callable(CaptureCallback)) return E_INVALIDARG;
     auto &st = wb_state();
     tt::ScopedLock lk(st.mu);
     return st.sessions.count(SessionHandle) ? WB_E_SENSOR_UNAVAILABLE : WB_E_HANDLE;
@@ -934,7 +935,7 @@ static WINAPI HRESULT tt_WinBioIdentify(ULONG SessionHandle, ULONG *UnitId, WB_I
 static WINAPI HRESULT tt_WinBioIdentifyWithCallback(ULONG SessionHandle, void *IdentifyCallback, void *IdentifyCallbackContext)
 {
     (void)IdentifyCallbackContext;
-    if (!IdentifyCallback || !tt_mem_readable(IdentifyCallback, 1)) return E_INVALIDARG;
+    if (!tt_code_callable(IdentifyCallback)) return E_INVALIDARG;
     auto &st = wb_state();
     tt::ScopedLock lk(st.mu);
     return st.sessions.count(SessionHandle) ? WB_E_SENSOR_UNAVAILABLE : WB_E_HANDLE;
@@ -963,7 +964,7 @@ static WINAPI HRESULT tt_WinBioVerifyWithCallback(ULONG SessionHandle, WB_IDENTI
     (void)SubFactor; (void)VerifyCallbackContext;
     WB_IDENTITY_ id{};
     if (!probe_identity(Identity, id)) return E_INVALIDARG;
-    if (!VerifyCallback || !tt_mem_readable(VerifyCallback, 1)) return E_INVALIDARG;
+    if (!tt_code_callable(VerifyCallback)) return E_INVALIDARG;
     auto &st = wb_state();
     tt::ScopedLock lk(st.mu);
     return st.sessions.count(SessionHandle) ? WB_E_SENSOR_UNAVAILABLE : WB_E_HANDLE;
@@ -981,7 +982,7 @@ static WINAPI HRESULT tt_WinBioLocateSensor(ULONG SessionHandle, ULONG *UnitId)
 static WINAPI HRESULT tt_WinBioLocateSensorWithCallback(ULONG SessionHandle, void *LocateCallback, void *LocateCallbackContext)
 {
     (void)LocateCallbackContext;
-    if (!LocateCallback || !tt_mem_readable(LocateCallback, 1)) return E_INVALIDARG;
+    if (!tt_code_callable(LocateCallback)) return E_INVALIDARG;
     auto &st = wb_state();
     tt::ScopedLock lk(st.mu);
     return st.sessions.count(SessionHandle) ? WB_E_SENSOR_UNAVAILABLE : WB_E_HANDLE;
@@ -1014,7 +1015,7 @@ static WINAPI HRESULT tt_WinBioMonitorPresence(ULONG SessionHandle, ULONG UnitId
 static WINAPI HRESULT tt_WinBioRegisterEventMonitor(ULONG SessionHandle, ULONG EventMask,
                                                     PFN_WB_EVENT_CALLBACK EventCallback, void *EventCallbackContext)
 {
-    if (EventMask == 0 || !EventCallback || !tt_mem_readable((const void *)EventCallback, 1))
+    if (EventMask == 0 || !tt_code_callable((const void *)EventCallback))
         return E_INVALIDARG;
     auto &st = wb_state();
     tt::ScopedLock lk(st.mu);
@@ -1337,7 +1338,7 @@ static WINAPI HRESULT tt_WinBioRegisterServiceMonitor(void *Callback, void *Cont
     (void)Context;
     if (!MonitorHandle || !tt_mem_writable(MonitorHandle, sizeof(*MonitorHandle))) return E_POINTER;
     *MonitorHandle = nullptr;
-    if (!Callback || !tt_mem_readable(Callback, 1)) return E_INVALIDARG;
+    if (!tt_code_callable(Callback)) return E_INVALIDARG;
     uintptr_t tok = 0;
     {
         auto &st = wb_state();

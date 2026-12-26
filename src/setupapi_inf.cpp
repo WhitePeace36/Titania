@@ -21,6 +21,7 @@
 #include "titania.h"
 #include "util/acp_cut.h"
 #include "util/ascii.h"
+#include "util/code_ptr.h"
 #include "util/dir_rm.h"
 #include "util/fd_io.h"
 #include "util/fnv1a.h"
@@ -1930,7 +1931,7 @@ WINAPI UINT wtoa_cb(void *arg, UINT n, UINT_PTR p1, UINT_PTR p2);
 static inline bool file_cb_readable(file_cb cb, void *ctx)
 {
     file_cb real_cb = (cb == wtoa_cb && ctx) ? ((WtoA *)ctx)->cb : cb;
-    return real_cb && tt_mem_readable((const void *)real_cb, 1);
+    return tt_code_callable((const void *)real_cb);
 }
 static inline UINT call_file_cb(file_cb cb, void *ctx, UINT n, UINT_PTR p1, UINT_PTR p2)
 {
@@ -2155,7 +2156,7 @@ WINAPI BOOL tt_SetupCommitFileQueueW(HANDLE owner, void *q, file_cb cb, void *ct
 WINAPI BOOL tt_SetupCommitFileQueueA(HANDLE owner, void *q, file_cb cb, void *ctx)
 {
     if (!queue_of(q)) { set_error(ERR_INVALID_HANDLE); return FALSE; }
-    if (!cb || !tt_mem_readable((const void *)cb, 1)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_code_callable((const void *)cb)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     WtoA w = { cb, ctx };
     return commit(q, wtoa_cb, &w, owner);
 }
@@ -7474,7 +7475,7 @@ static std::vector<ustr> collect_driver_store_infs()
 
 WINAPI LONG tt_DriverStoreEnumDriverPackageW(BOOL (WINAPI *callback)(const WCHAR *, void *), void *ctx)
 {
-    if (!callback || !tt_mem_readable((const void *)callback, 1)) return HR_E_INVALIDARG;
+    if (!tt_code_callable((const void *)callback)) return HR_E_INVALIDARG;
     std::vector<ustr> infs_found = collect_driver_store_infs();
     for (const ustr &p : infs_found) {
         BOOL cont = FALSE;
@@ -7486,7 +7487,7 @@ WINAPI LONG tt_DriverStoreEnumDriverPackageW(BOOL (WINAPI *callback)(const WCHAR
 
 WINAPI LONG tt_DriverStoreEnumDriverPackageA(BOOL (WINAPI *callback)(const char *, void *), void *ctx)
 {
-    if (!callback || !tt_mem_readable((const void *)callback, 1)) return HR_E_INVALIDARG;
+    if (!tt_code_callable((const void *)callback)) return HR_E_INVALIDARG;
     std::vector<ustr> infs_found = collect_driver_store_infs();
     for (const ustr &p : infs_found) {
         std::string a = u16_to_ansi(p);
@@ -7838,7 +7839,7 @@ WINAPI BOOL tt_StringTableEnum(void *h, void *extra_buf, DWORD extra_buf_size,
                                LPARAM lparam)
 {
     SetupStringTable *t = (SetupStringTable *)h;
-    if (!t || !cb || !tt_mem_readable((const void *)cb, 1)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    if (!t || !tt_code_callable((const void *)cb)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     if (extra_buf_size > 0 && (!extra_buf || !tt_mem_writable(extra_buf, extra_buf_size))) {
         set_error(ERR_INVALID_USER_BUFFER);
         return FALSE;
@@ -8993,7 +8994,7 @@ static WINAPI BOOL tt_SetupVerifyInfFileA(const char *inf, void *alt, void *sign
 static WINAPI DWORD tt_PnpEnumDrpFile(void *cb, void *ctx)
 {
     (void)ctx;
-    if (!cb || !tt_mem_readable(cb, 1)) { tt_raise_av(false, cb); return ERR_INVALID_PARAMETER; }
+    if (!tt_code_callable(cb)) { tt_raise_av(false, cb); return ERR_INVALID_PARAMETER; }
     return 0;
 }
 static BOOL pnp_drp_query_false(const WCHAR *path, BOOL *out)

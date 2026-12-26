@@ -14114,3 +14114,12 @@ src/msacm_choose.cpp                 ^test_h14_dplaymm_1440\b
 src/msvfw32.cpp                      ^test_h14_dplaymm_1440\b
 src/amd_adl.cpp                      ^test_h14_dplaymm_1440\b
 tests/test_h14_dplaymm_1440.c        ^test_h14_dplaymm_1440\b
+# test_h14_syscbk_1440: Hunt-14 LT-C2-04/07/03 tt_code_callable on guest callbacks
+src/dpa.cpp                          ^test_h14_syscbk_1440\b
+src/dbghelp.cpp                      ^test_h14_syscbk_1440\b
+src/setupapi_inf.cpp                 ^test_h14_syscbk_1440\b
+src/rstrtmgr.cpp                     ^test_h14_syscbk_1440\b
+src/winbio.cpp                       ^test_h14_syscbk_1440\b
+src/advapi32_ext.cpp                 ^test_h14_syscbk_1440\b
+src/bluetooth_bth.cpp                ^test_h14_syscbk_1440\b
+tests/test_h14_syscbk_1440.c         ^test_h14_syscbk_1440\b

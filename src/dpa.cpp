@@ -7,6 +7,7 @@
  * Memory comes from LocalAlloc, as comctl32's own heap functions do on Windows.
  */
 #include "titania.h"
+#include "util/code_ptr.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/k32_alloc.h"
@@ -275,7 +276,7 @@ static bool snapshot_dpa_stream_vtbl(void *pstream, dpa_IStreamVtbl *out)
         (const void *)v.Read, (const void *)v.Write, (const void *)v.Seek
     };
     for (const void *s : slots) {
-        if (!s || !tt_mem_readable(s, 1)) return false;
+        if (!tt_code_callable(s)) return false;
     }
     *out = v;
     return true;
@@ -284,7 +285,7 @@ static bool snapshot_dpa_stream_vtbl(void *pstream, dpa_IStreamVtbl *out)
 static WINAPI HRESULT tt_DPA_LoadStream(DPA **phdpa, dpa_stream_t pfn, void *pstream, void *inst)
 {
     if (!phdpa || !pfn || !pstream) return E_INVALIDARG;
-    if (!tt_mem_writable(phdpa, sizeof *phdpa) || !tt_mem_readable((const void *)pfn, 1)) return E_INVALIDARG;
+    if (!tt_mem_writable(phdpa, sizeof *phdpa) || !tt_code_callable((const void *)pfn)) return E_INVALIDARG;
     *phdpa = nullptr;
     dpa_IStreamVtbl vtbl{};
     if (!snapshot_dpa_stream_vtbl(pstream, &vtbl)) return E_INVALIDARG;
@@ -342,7 +343,7 @@ static WINAPI HRESULT tt_DPA_LoadStream(DPA **phdpa, dpa_stream_t pfn, void *pst
 static WINAPI HRESULT tt_DPA_SaveStream(DPA *d, dpa_stream_t pfn, void *pstream, void *inst)
 {
     if (!d || !pfn || !pstream) return E_INVALIDARG;
-    if (!tt_mem_readable(d, sizeof *d) || !tt_mem_readable((const void *)pfn, 1)) return E_INVALIDARG;
+    if (!tt_mem_readable(d, sizeof *d) || !tt_code_callable((const void *)pfn)) return E_INVALIDARG;
     DPA dsnap{};
     memcpy(&dsnap, d, sizeof dsnap);
     int cnt = dsnap.count;

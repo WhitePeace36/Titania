@@ -14,6 +14,7 @@
  * Line numbers need PDB/DWARF parsing and are not available (SymGetLineFromAddr fails).
  */
 #include "titania.h"
+#include "util/code_ptr.h"
 #include "util/filetime.h"
 #include "util/fd_io.h"
 #include "util/pe_view.h"
@@ -8429,7 +8430,7 @@ static void wdbg_emit(const char *text)
         tt::ScopedLock l(sym_lock);
         out_fn = windbg_ext_hdr.lpOutputRoutine;
     }
-    if (out_fn && tt_mem_readable((const void *)out_fn, 1)) {
+    if (tt_code_callable((const void *)out_fn)) {
         tt::AppCall app;
         out_fn("%s", text);
     }
@@ -8471,7 +8472,7 @@ static ULONG64 wdbg_eval_addr(const std::string &arg, ULONG64 fallback_pc)
             tt::ScopedLock l(sym_lock);
             eval_fn = windbg_ext_hdr.lpGetExpressionRoutine;
         }
-        if (eval_fn && tt_mem_readable((const void *)eval_fn, 1)) {
+        if (tt_code_callable((const void *)eval_fn)) {
             tt::AppCall app;
             v = eval_fn(arg.c_str());
             if (v) return v;

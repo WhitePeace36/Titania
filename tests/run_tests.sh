@@ -6916,6 +6916,7 @@ run "test_h14e_tpiocp_1440 (Hunt-14E core threadpool/IOCP/sync/comm: H14E-1/2/5/
 run "test_h14_oomgfx_1440 (SIB-OOM-7/8 & guest-probe/NX hardening in WIC & Direct2D)" "TEST_H14_OOMGFX_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h14_oomgfx_1440.exe
 run "test_h14_oomcry_1440 (Hunt-14 crypto/cert OOM, callback NX, TOCTOU & probe fixes: SIB-OOM-6/8, LT-C1-05..08, LT-C2-03, SIB-IO-9)" "TEST_H14_OOMCRY_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h14_oomcry_1440.exe
 run "test_h14_dplaymm_1440 (Hunt-14 LT-C2-05/07: enforce tt_code_callable + AppCall in opencl, d3drm, mm_drivers, mmio, msacm, msacm_choose, msvfw32, amd_adl)" "TEST_H14_DPLAYMM_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_AUDIO=null TITANIA_MIDI_SYNTH=builtin TITANIA_DLLOVERRIDES=ddraw=b TITANIA_STRICT=1 prlimit --core=1 ../titania test_h14_dplaymm_1440.exe
+run "test_h14_syscbk_1440 (Hunt-14 LT-C2-04/07/03: enforce tt_code_callable on guest callbacks in dpa, dbghelp, setupapi, rstrtmgr, winbio, advapi32, bluetoothapis)" "TEST_H14_SYSCBK_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h14_syscbk_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
