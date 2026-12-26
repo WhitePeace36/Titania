@@ -1728,12 +1728,21 @@ void tt_wl::attach_extra(struct tt_wl_window *ww, struct tt_wl_window::vk_extra 
 }
 static struct wl_surface *create_extra(struct tt_wl_window *ww, bool wsi)
 {
-    if (!wl.compositor) return NULL;
+    if (!wl.compositor || (ww->surface && !wl.subcompositor)) return NULL;
     struct wl_surface *s = wl_compositor_create_surface(wl.compositor);
     if (!s) return NULL;
+    struct wl_subsurface *sub = NULL;
+    if (ww->surface) {
+        sub = wl_subcompositor_get_subsurface(wl.subcompositor, s, ww->surface);
+        if (!sub) { wl_surface_destroy(s); return NULL; }
+    }
     struct wl_surface *below = top_content(ww);
-    auto *x = new (std::nothrow) tt_wl_window::vk_extra{ s, NULL, NULL, NULL, ++ww->vk_z_next, -1, wsi, ww->vk_extras };
-    if (!x) { wl_surface_destroy(s); return NULL; }
+    auto *x = new (std::nothrow) tt_wl_window::vk_extra{ s, sub, NULL, NULL, ++ww->vk_z_next, -1, wsi, ww->vk_extras };
+    if (!x) {
+        if (sub) wl_subsurface_destroy(sub);
+        wl_surface_destroy(s);
+        return NULL;
+    }
     ww->vk_extras = x;
     wl_surface_set_user_data(x->s, ww);
     if (struct wl_region *none = wl_compositor_create_region(wl.compositor)) {
@@ -1741,9 +1750,12 @@ static struct wl_surface *create_extra(struct tt_wl_window *ww, bool wsi)
         wl_region_destroy(none);
     }
     apply_content_type(x->s, &x->ctype);
-    attach_extra(ww, x);
-    if (x->sub && below) wl_subsurface_place_above(x->sub, below);   /* under frames of other processes' child windows */
-    for (auto *c = ww->gl_children; c; c = c->next) if (c->sub) wl_subsurface_place_above(c->sub, x->s);
+    if (x->sub) {
+        wl_subsurface_set_desync(x->sub);
+        wl_subsurface_set_position(x->sub, ww->vk_x, ww->vk_y);
+        if (below) wl_subsurface_place_above(x->sub, below);   /* under frames of other processes' child windows */
+        for (auto *c = ww->gl_children; c; c = c->next) if (c->sub) wl_subsurface_place_above(c->sub, x->s);
+    }
     update_vk_viewport(ww);
     ww->fb_content = NULL;   /* x is on top: the vblank feedback goes with it (see tt_wl_vulkan_presented) */
     pres_request(ww, true);
@@ -2506,6 +2518,19 @@ int tt_wl_h15a_popup_test(HWND h)
     if (ww->vk_surface != NULL) ok = 0;
     ww->vk_surface = saved_vk;
     if (create_extra(ww, false) != NULL) ok = 0;
+    /* H15A-7 review #2: live wl.compositor + NULL wl.subcompositor with ww->surface != NULL must fail create_extra cleanly */
+    wl.compositor = saved_comp;
+    if (wl.compositor && ww->surface) {
+        auto *ex_before = ww->vk_extras;
+        int lp_before = ww->local_presenters;
+        int tot_before = __atomic_load_n(&tt_wl_wsi_extras, __ATOMIC_ACQUIRE);
+        if (create_extra(ww, false) != NULL ||
+            ww->vk_extras != ex_before ||
+            ww->local_presenters != lp_before ||
+            __atomic_load_n(&tt_wl_wsi_extras, __ATOMIC_ACQUIRE) != tot_before)
+            ok = 0;
+    }
+    wl.compositor = NULL;
     /* deco_send sync guard: must not wedge deco_sync when sync_listen fails */
     {
         struct zxdg_toplevel_decoration_v1 *saved_deco = ww->deco;

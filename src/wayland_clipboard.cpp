@@ -704,8 +704,13 @@ bool tt_wl_clip_set(const std::vector<std::string> &mimes)
         wl_mark_flush();
     }
     if (!mimes.empty()) {
-        clip_source = wl_data_device_manager_create_data_source(wl.data_device_mgr);
-        if (!clip_source) { tt_wl_unlock(); return false; }
+        clip_source = (__builtin_expect(tt_wl_h15a_fail_proxy, 0) || !wl.data_device_mgr) ? NULL : wl_data_device_manager_create_data_source(wl.data_device_mgr);
+        if (!clip_source) {
+            clip_pending = clip_awaiting = false;
+            clip_over = NULL;
+            tt_wl_unlock();
+            return false;
+        }
         wl_data_source_add_listener(clip_source, &source_listener, NULL);
         for (const std::string &m : mimes) wl_data_source_offer(clip_source, m.c_str());
         char mark[96];
@@ -772,12 +777,23 @@ int tt_wl_h15a_clip_test(void)
     tt_wl_h15a_fail_proxy = true;
     /* clip_set_pending: must not wedge clip_awaiting when wl_display_sync returns NULL */
     bool saved_pend = clip_pending, saved_aw = clip_awaiting, saved_dec = clip_deciding;
+    struct wl_data_source *saved_over = clip_over;
+    struct wl_data_device *saved_dd = wl.data_device;
     clip_pending = true; clip_awaiting = false; clip_deciding = false;
     tt_wl_unlock();
     clip_set_pending(1);
     tt_wl_lock();
     if (clip_awaiting) ok = 0;
-    clip_pending = saved_pend; clip_awaiting = saved_aw; clip_deciding = saved_dec;
+    /* H15A-7 review #1: tt_wl_clip_set failing create_data_source must clear stale clip_pending/awaiting/over */
+    if (!wl.data_device) wl.data_device = (struct wl_data_device *)(uintptr_t)0x1;
+    clip_pending = true; clip_awaiting = true; clip_over = (struct wl_data_source *)(uintptr_t)0x1;
+    tt_wl_unlock();
+    std::vector<std::string> test_mimes = { "text/plain" };
+    if (tt_wl_clip_set(test_mimes)) ok = 0;
+    tt_wl_lock();
+    if (clip_pending || clip_awaiting || clip_over != NULL) ok = 0;
+    wl.data_device = saved_dd;
+    clip_pending = saved_pend; clip_awaiting = saved_aw; clip_deciding = saved_dec; clip_over = saved_over;
     /* tt_wl_embed_create with NULL compositor must return NULL */
     struct wl_compositor *saved_comp = wl.compositor;
     wl.compositor = NULL;
