@@ -23,6 +23,7 @@
 #include "util/call_refs.h"
 #include "util/com_box.h"
 #include "util/endian.h"
+#include "util/guest_copy.h"
 #include "util/unwind_undo.h"
 #include <climits>
 #include <cmath>
@@ -1041,8 +1042,8 @@ public:
     MediaPlayer(DWORD opts, IMFPMediaPlayerCallback_ *cb, HWND hwnd, bool mf_started)
         : options_(opts), hwnd_(hwnd), mf_started_(mf_started)
     {
-        ComRef<IMFPMediaPlayerCallback_>::retain(cb, callback_);
-        if (cb && !(opts & MFP_OPTION_FREE_THREADED_CALLBACK_)) event_wnd_ = thread_event_window();
+        ComRef<IMFPMediaPlayerCallback_>::adopt(cb, callback_);
+        if (callback_ && !(opts & MFP_OPTION_FREE_THREADED_CALLBACK_)) event_wnd_ = thread_event_window();
         tt::ScopedLock l(live_players_lock);
         live_players.insert(this);
     }
@@ -3373,29 +3374,33 @@ static WINAPI HRESULT tt_MFPCreateMediaPlayer(const WCHAR *pwszURL, BOOL fStartP
     if (fStartPlayback && !pwszURL) return E_INVALIDARG;
     if (pCallback && !tt_probe_com_iface(pCallback, 4, true)) return E_INVALIDARG;
 
+    tt::CallRefs refs;
+    if (pCallback) {
+        { tt::AppCall app; pCallback->AddRef(); }
+        refs.hold(pCallback, [](void *p) { tt::com_release_safe(static_cast<IMFPMediaPlayerCallback_ *>(p)); });
+    }
+
     auto startup = mfapi<HRESULT (WINAPI *)(ULONG, DWORD)>("mfplat", "MFStartup");
     HRESULT hr = startup ? startup(0x00020070u /* MF_VERSION */, 0) : S_OK;
     if (hr < 0) return hr;
 
     MediaPlayer *player = new (std::nothrow) MediaPlayer(creationOptions, pCallback, hWnd, startup != nullptr);
+    if (player && pCallback) refs.give(pCallback);
     if (!player) {
         if (startup) {
             if (auto sh = mfapi<HRESULT (WINAPI *)(void)>("mfplat", "MFShutdown")) sh();
         }
         return E_OUTOFMEMORY;
     }
-    if (!player->start_worker()) {
-        player->Release();
+    refs.hold(player, [](void *p) { static_cast<MediaPlayer *>(p)->Release(); });
+    if ((pCallback && !player->callback_) || !player->start_worker())
         return E_OUTOFMEMORY;
-    }
 
     if (pwszURL) {
         MediaItem *item = nullptr;
         hr = player->create_item_sync(pwszURL, nullptr, 0, &item);
-        if (hr < 0 || !item) {
-            player->Release();
+        if (hr < 0 || !item)
             return hr < 0 ? hr : E_FAIL;
-        }
         {
             tt::ScopedLock l(player->lock_);
             player->pending_set_count_++;
@@ -3408,7 +3413,8 @@ static WINAPI HRESULT tt_MFPCreateMediaPlayer(const WCHAR *pwszURL, BOOL fStartP
         }
     }
 
-    *ppMediaPlayer = player;
+    if (!tt_poke(ppMediaPlayer, static_cast<IMFPMediaPlayer_ *>(player))) return E_POINTER;
+    refs.give(player);
     return S_OK;
 }
 

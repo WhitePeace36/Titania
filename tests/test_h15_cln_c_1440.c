@@ -620,6 +620,33 @@ static void init_fake_mf_vtbls(void)
     g_fsrc_vtbl.Shutdown = fsrc_shutdown;
 }
 
+typedef struct ThrowMfpCb {
+    IMFPMediaPlayerCallback iface;
+    LONG refs;
+    int throw_on_addref;
+} ThrowMfpCb;
+
+static HRESULT WINAPI tmfp_qi(IMFPMediaPlayerCallback *T, REFIID r, void **o)
+{
+    if (!o) return E_POINTER;
+    if (IsEqualIID(r, &IID_IUnknown) || IsEqualIID(r, &IID_IMFPMediaPlayerCallback)) {
+        InterlockedIncrement(&((ThrowMfpCb *)T)->refs);
+        *o = T;
+        return S_OK;
+    }
+    *o = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI tmfp_addref(IMFPMediaPlayerCallback *T)
+{
+    ThrowMfpCb *c = (ThrowMfpCb *)T;
+    if (c->throw_on_addref) RaiseException(TEST_SEH_CODE, 0, 0, NULL);
+    return (ULONG)InterlockedIncrement(&c->refs);
+}
+static ULONG WINAPI tmfp_release(IMFPMediaPlayerCallback *T) { return (ULONG)InterlockedDecrement(&((ThrowMfpCb *)T)->refs); }
+static void WINAPI tmfp_event(IMFPMediaPlayerCallback *T, MFP_EVENT_HEADER *hdr) { (void)T; (void)hdr; }
+static IMFPMediaPlayerCallbackVtbl g_tmfp_vtbl = { tmfp_qi, tmfp_addref, tmfp_release, tmfp_event };
+
 static void test_sib_h15p5_15_mfplay_ctor_seh(void)
 {
     init_fake_mf_vtbls();
@@ -630,6 +657,32 @@ static void test_sib_h15p5_15_mfplay_ctor_seh(void)
     pfn_create_player pCreate = (pfn_create_player)(void *)GetProcAddress(hmfp, "MFPCreateMediaPlayer");
     CHECK(pCreate != NULL, "SIB-H15P5-15 GetProcAddress(MFPCreateMediaPlayer)");
     if (!pCreate) return;
+
+    /* Sub-case D (R1 review): guest pCallback->AddRef() SEH unwind in MFPCreateMediaPlayer */
+    {
+        ThrowMfpCb cb = { { &g_tmfp_vtbl }, 1, 1 };
+        IMFPMediaPlayer *p2 = NULL;
+        g_seh_tid = GetCurrentThreadId();
+        g_seh_caught = 0;
+        if (setjmp(g_seh_jmp) == 0) {
+            pCreate(NULL, FALSE, 0, &cb.iface, NULL, &p2);
+        }
+        g_seh_tid = 0;
+        CHECK(g_seh_caught == 1 && p2 == NULL && cb.refs == 1,
+              "SIB-H15P5-15 D pCallback->AddRef SEH: caught=%ld p2=%p refs=%ld",
+              (long)g_seh_caught, (void *)p2, (long)cb.refs);
+
+        /* Normal callback creation + shutdown releases callback cleanly */
+        cb.throw_on_addref = 0;
+        HRESULT hr2 = pCreate(NULL, FALSE, 0, &cb.iface, NULL, &p2);
+        CHECK(SUCCEEDED(hr2) && p2 != NULL && cb.refs == 2,
+              "SIB-H15P5-15 D normal create hr=0x%08lx refs=%ld", (unsigned long)hr2, (long)cb.refs);
+        if (p2) {
+            IMFPMediaPlayer_Shutdown(p2);
+            IMFPMediaPlayer_Release(p2);
+        }
+        CHECK(cb.refs == 1, "SIB-H15P5-15 D post-Release cb.refs=%ld", (long)cb.refs);
+    }
 
     IMFPMediaPlayer *player = NULL;
     HRESULT hr = pCreate(NULL, FALSE, 0, NULL, NULL, &player);
