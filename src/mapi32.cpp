@@ -1791,6 +1791,8 @@ struct MapiMemoryStream final : IStream_ {
     struct RtfFlushCtx {
         std::vector<uint8_t> copy;
         tt::ComBox<IStream_> back;
+        uint8_t *gbuf = nullptr;
+        ~RtfFlushCtx() { if (gbuf) tt_heap_free(gbuf); }
     };
 
     static HRESULT flush_rtf_ctx(RtfFlushCtx *ctx) {
@@ -1804,12 +1806,22 @@ struct MapiMemoryStream final : IStream_ {
                 return E_POINTER;
             }
             uint32_t raw_sz = (uint32_t)ctx->copy.size();
+            if (raw_sz) {
+                ctx->gbuf = static_cast<uint8_t *>(tt_heap_alloc(raw_sz, false));
+                if (!ctx->gbuf) {
+                    undo.end();
+                    delete ctx;
+                    return E_OUTOFMEMORY;
+                }
+                memcpy(ctx->gbuf, ctx->copy.data(), raw_sz);
+            }
+            std::vector<uint8_t>().swap(ctx->copy);
             uint32_t hdr[4] = { raw_sz + 12u, raw_sz, 0x414C454Du /* 'MELA' */, 0u };
             ULONGLONG newp = 0;
             { tt::AppCall app; hr = raw->Seek(0, 0, &newp); }
             ULONG wr = 0;
             if (SUCCEEDED(hr)) { tt::AppCall app; hr = raw->Write(hdr, sizeof(hdr), &wr); }
-            if (SUCCEEDED(hr) && raw_sz) { tt::AppCall app; hr = raw->Write(ctx->copy.data(), raw_sz, &wr); }
+            if (SUCCEEDED(hr) && raw_sz) { tt::AppCall app; hr = raw->Write(ctx->gbuf, raw_sz, &wr); }
             if (SUCCEEDED(hr) && tt_probe_com_slots(raw, {6}, false)) {
                 tt::AppCall app;
                 (void)raw->SetSize((ULONGLONG)sizeof(hdr) + raw_sz);
@@ -3698,13 +3710,32 @@ struct MapiTableViewImpl final : IMAPITable_ {
         if (!lpCxn || !tt_mem_writable(lpCxn, sizeof(ULONG_PTR))) return MAPI_E_INVALID_PARAMETER;
         *lpCxn = 0;
         if (!tt_probe_com_iface(lpSink, 4, true)) return MAPI_E_INVALID_PARAMETER;
+        AddRef();
+        tt::UnwindUndo self_undo(static_cast<tt::IUnknown *>(this),
+                                 [](void *p) { static_cast<tt::IUnknown *>(p)->Release(); });
         auto box = tt::ComBox<IMAPIAdviseSink_>::retain((IMAPIAdviseSink_ *)lpSink);
-        if (!box) return MAPI_E_INVALID_PARAMETER;
+        if (!box) {
+            self_undo.end();
+            Release();
+            return MAPI_E_INVALID_PARAMETER;
+        }
         pthread_mutex_lock(&mu_);
         ULONG_PTR id = next_cxn_++;
         sinks_.emplace(id, std::move(box));
         pthread_mutex_unlock(&mu_);
-        *lpCxn = id;
+        if (!tt_poke(lpCxn, id)) {
+            tt::ComBox<IMAPIAdviseSink_> drop;
+            pthread_mutex_lock(&mu_);
+            auto it = sinks_.find(id);
+            if (it != sinks_.end()) { drop = std::move(it->second); sinks_.erase(it); }
+            pthread_mutex_unlock(&mu_);
+            drop.reset();
+            self_undo.end();
+            Release();
+            return MAPI_E_INVALID_PARAMETER;
+        }
+        self_undo.end();
+        Release();
         return S_OK;
     }
     HRESULT WINAPI Unadvise(ULONG_PTR cxn) override {
@@ -5765,7 +5796,8 @@ static WINAPI HRESULT tt_RTFSync(void *lpMessage, ULONG ulFlags, BOOL *lpfMessag
             hr = probs->aProblem[0].scode;
         mapi_free_buffer(probs);
     }
-    if (SUCCEEDED(hr)) *lpfMessageUpdated = TRUE;
+    if (SUCCEEDED(hr) && !tt_poke(lpfMessageUpdated, (BOOL)TRUE))
+        return MAPI_E_INVALID_PARAMETER;
     return hr;
 }
 
@@ -5777,16 +5809,23 @@ static WINAPI HRESULT tt_OpenTnefStreamEx(LPVOID lpvSupport, void *lpStream, LPS
     *lppTNEF = nullptr;
     if (!tt_probe_com_iface(lpStream, 6, true)) return MAPI_E_INVALID_PARAMETER;
     if (lpMessage && !tt_probe_com_iface(lpMessage, 14, true)) return MAPI_E_INVALID_PARAMETER;
-    auto sbox = tt::ComBox<IStream_>::retain((IStream_ *)lpStream);
-    if (!sbox) return MAPI_E_INVALID_PARAMETER;
+    auto *sbox_p = new (std::nothrow) tt::ComBox<IStream_>(tt::ComBox<IStream_>::retain((IStream_ *)lpStream));
+    if (!sbox_p || !*sbox_p) { delete sbox_p; return MAPI_E_INVALID_PARAMETER; }
+    tt::UnwindUndo sbox_undo(sbox_p, [](void *p) { delete static_cast<tt::ComBox<IStream_> *>(p); });
     tt::ComBox<IMAPIProp_> mbox;
     if (lpMessage) {
         mbox = tt::ComBox<IMAPIProp_>::retain((IMAPIProp_ *)lpMessage);
-        if (!mbox) return MAPI_E_INVALID_PARAMETER;
+        if (!mbox) { sbox_undo.end(); delete sbox_p; return MAPI_E_INVALID_PARAMETER; }
     }
+    sbox_undo.end();
+    tt::ComBox<IStream_> sbox = std::move(*sbox_p);
+    delete sbox_p;
     MapiTnefImpl *t = new (std::nothrow) MapiTnefImpl(std::move(sbox), std::move(mbox), ulFlags, wKeyVal);
     if (!t) return MAPI_E_NOT_ENOUGH_MEMORY;
-    *lppTNEF = static_cast<ITnef_ *>(t);
+    if (!tt_poke(lppTNEF, static_cast<void *>(static_cast<ITnef_ *>(t)))) {
+        t->Release();
+        return MAPI_E_INVALID_PARAMETER;
+    }
     return S_OK;
 }
 
@@ -5836,8 +5875,8 @@ static WINAPI HRESULT tt_GetTnefStreamCodepage(void *lpStream, ULONG *lpulCodepa
         { tt::AppCall app; hr = s->Seek((LONGLONG)att_len + 2, 1 /* STREAM_SEEK_CUR */, nullptr); }
         if (FAILED(hr)) break;
     }
-    *lpulCodepage = cp;
-    if (lpulSubCodepage) *lpulSubCodepage = sub;
+    if (!tt_poke(lpulCodepage, cp)) return MAPI_E_INVALID_PARAMETER;
+    if (lpulSubCodepage && !tt_poke(lpulSubCodepage, sub)) return MAPI_E_INVALID_PARAMETER;
     return S_OK;
 }
 

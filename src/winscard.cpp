@@ -10,8 +10,10 @@
 #include "titania.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/plain_lock.h"
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
+#include "util/unwind_undo.h"
 #include "com.h"
 #include <memory>
 
@@ -243,6 +245,8 @@ struct ContextObj {
     uint32_t waiting = 0;
     pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
 };
+
+static void undo_scard_wait(void *p);
 
 struct CardHandleObj {
     SCARDHANDLE_ handle = 0;
@@ -677,6 +681,7 @@ static LONG get_status_change_impl(SCARDCONTEXT_ hContext, DWORD dwTimeout,
         }
     }
 
+    tt::UnwindUndo wait_undo(nullptr, undo_scard_wait, /*at_end=*/true);
     pthread_mutex_lock(&g_scard_lock);
     ensure_db_locked();
     auto cit = g_contexts.find(hContext);
@@ -742,6 +747,7 @@ static LONG get_status_change_impl(SCARDCONTEXT_ hContext, DWORD dwTimeout,
     }
 
     ctx->waiting++;
+    wait_undo.held(ctx);
     LONG result = SCARD_S_SUCCESS_;
     for (;;) {
         if (!ctx->alive || ctx->cancelled) {
@@ -775,6 +781,7 @@ static LONG get_status_change_impl(SCARDCONTEXT_ hContext, DWORD dwTimeout,
         }
     }
     ctx->waiting--;
+    wait_undo.end();
     if (ctx->waiting == 0) ctx->cancelled = false;
     bool should_free = (!ctx->alive && ctx->waiting == 0);
     pthread_mutex_unlock(&g_scard_lock);
@@ -785,6 +792,23 @@ static LONG get_status_change_impl(SCARDCONTEXT_ hContext, DWORD dwTimeout,
     if (!flush_states() && result != SCARD_E_CANCELLED_)
         return SCARD_E_INVALID_PARAMETER_;
     return result;
+}
+
+static void undo_scard_wait(void *p)
+{
+    if (!p) return;
+    auto *ctx = static_cast<ContextObj *>(p);
+    bool should_free = false;
+    {
+        tt::PlainLock lk(g_scard_lock);
+        if (ctx->waiting > 0) ctx->waiting--;
+        if (ctx->waiting == 0) ctx->cancelled = false;
+        should_free = (!ctx->alive && ctx->waiting == 0);
+    }
+    if (should_free) {
+        pthread_cond_destroy(&ctx->cv);
+        delete ctx;
+    }
 }
 
 static LONG connect_impl(SCARDCONTEXT_ hContext, const std::string &reader, DWORD dwShareMode,

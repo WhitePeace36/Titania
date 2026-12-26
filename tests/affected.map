@@ -15474,3 +15474,11 @@ src/winspool_ext.cpp                 ^test_h16k_wic_1440\b
 src/t2embed.cpp                      ^test_h16k_wic_1440\b
 src/usp10.cpp                        ^test_h16k_wic_1440\b
 tests/test_h16k_wic_1440.c           ^test_h16k_wic_1440\b
+# test_h16m_ado_1440: Hunt-16 P5C ADO/OLEDB/Speech/COM/UI/MAPI/SCard/ODBC (H16M-3/4/5/6/7/10/12/13/14/15/16)
+tests/test_h16m_ado_1440.c      ^test_h16m_ado_1440\b
+src/p4_com_classes.cpp          ^test_h16m_ado_1440\b
+src/p123_com_classes.cpp        ^test_h16m_ado_1440\b
+src/p2_launcher_ui_classes.cpp  ^test_h16m_ado_1440\b
+src/mapi32.cpp                  ^test_h16m_ado_1440\b
+src/winscard.cpp                ^test_h16m_ado_1440\b
+src/odbc32.cpp                  ^test_h16m_ado_1440\b

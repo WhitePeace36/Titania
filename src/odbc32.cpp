@@ -694,6 +694,15 @@ static char *odbc_dup_cstr(const std::string &s)
     return p;
 }
 
+static char *odbc_dup_guest_cstr(const std::string &s)
+{
+    char *p = static_cast<char *>(tt_heap_alloc(s.size() + 1, false));
+    if (!p) return nullptr;
+    if (!s.empty()) memcpy(p, s.data(), s.size());
+    p[s.size()] = '\0';
+    return p;
+}
+
 class OdbcDriverRef {
     OdbcDriver *p_ = nullptr;
 public:
@@ -1445,7 +1454,7 @@ static WINAPI SQLRETURN tt_SQLFreeHandle(SQLSMALLINT HandleType, SQLHANDLE Handl
     for (auto &d : drop_drvs) {
         if (OdbcDriver *raw = d.detach()) refs.hold(raw, odbc_drv_release_raw);
     }
-    drop_drvs.clear();
+    std::vector<OdbcDriverRef>().swap(drop_drvs);
     OdbcDriver *sdrv = stmt_drv.detach();
     if (sdrv) refs.hold(sdrv, odbc_drv_release_raw);
     if (HandleType == SQL_HANDLE_STMT_ && sdrv && drv_h && sdrv->pSQLFreeHandle) {
@@ -1557,12 +1566,14 @@ static WINAPI SQLRETURN tt_SQLGetEnvAttr(SQLHENV EnvironmentHandle, SQLINTEGER A
             }
         }
     }
-    if (Value) {
-        if (!tt_probe_write(Value, sizeof(SQLUINTEGER))) {
-            return no_handle ? SQL_ERROR_ : push_diag_handle(SQL_HANDLE_ENV_, EnvironmentHandle, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
-        }
-        memcpy(Value, &out, sizeof(out));
+    if (Value && !tt_probe_write(Value, sizeof(SQLUINTEGER))) {
+        return no_handle ? SQL_ERROR_ : push_diag_handle(SQL_HANDLE_ENV_, EnvironmentHandle, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
     }
+    if (StringLength && !tt_probe_write(StringLength, sizeof(SQLINTEGER))) {
+        return no_handle ? SQL_ERROR_ : push_diag_handle(SQL_HANDLE_ENV_, EnvironmentHandle, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
+    }
+    if (Value) memcpy(Value, &out, sizeof(out));
+    if (StringLength) *StringLength = static_cast<SQLINTEGER>(sizeof(SQLUINTEGER));
     return SQL_SUCCESS_;
 }
 
@@ -2702,8 +2713,8 @@ static void finalize_dbc_connected(SQLHDBC hdbc, const OdbcDriverRef &drv)
     delete pending;
 }
 
-static SQLRETURN sql_connect_impl(SQLHDBC ConnectionHandle, const std::string &dsn_a, const std::string &user_a,
-                                  SQLSMALLINT user_len, const std::string &auth_a, SQLSMALLINT auth_len)
+static SQLRETURN sql_connect_impl(SQLHDBC ConnectionHandle, char *g_dsn, SQLSMALLINT dsn_len,
+                                  char *g_user, SQLSMALLINT user_len, char *g_auth, SQLSMALLINT auth_len)
 {
     {
         tt::ScopedLock lk(g_odbc_mutex);
@@ -2715,16 +2726,13 @@ static SQLRETURN sql_connect_impl(SQLHDBC ConnectionHandle, const std::string &d
         }
     }
     OdbcDriverRef drv;
-    if (ensure_dbc_driver(ConnectionHandle, a_to_u16(dsn_a), u"", drv) && drv->pSQLConnect) {
+    if (ensure_dbc_driver(ConnectionHandle, a_to_u16(std::string(g_dsn)), u"", drv) && drv->pSQLConnect) {
         tt::UnwindUndo drv_undo(drv.get(), odbc_drv_release_raw);
-        SQLSMALLINT eff_dsn = static_cast<SQLSMALLINT>(std::min<size_t>(dsn_a.size(), 32767));
-        SQLSMALLINT eff_user = (user_len == SQL_NTS_) ? SQL_NTS_ : static_cast<SQLSMALLINT>(std::min<size_t>(user_a.size(), 32767));
-        SQLSMALLINT eff_auth = (auth_len == SQL_NTS_) ? SQL_NTS_ : static_cast<SQLSMALLINT>(std::min<size_t>(auth_a.size(), 32767));
         SQLRETURN rc = odbc_call_drv(drv->pSQLConnect,
             drv->drv_dbc,
-            reinterpret_cast<SQLCHAR *>(const_cast<char *>(dsn_a.c_str())), eff_dsn,
-            reinterpret_cast<SQLCHAR *>(const_cast<char *>(user_a.c_str())), eff_user,
-            reinterpret_cast<SQLCHAR *>(const_cast<char *>(auth_a.c_str())), eff_auth);
+            reinterpret_cast<SQLCHAR *>(g_dsn), dsn_len,
+            reinterpret_cast<SQLCHAR *>(g_user), user_len,
+            reinterpret_cast<SQLCHAR *>(g_auth), auth_len);
         if (rc == SQL_SUCCESS_ || rc == SQL_SUCCESS_WITH_INFO_) finalize_dbc_connected(ConnectionHandle, drv);
         drv_undo.end();
         return rc;
@@ -2739,29 +2747,71 @@ static WINAPI SQLRETURN tt_SQLConnectW(
     SQLHDBC ConnectionHandle, SQLWCHAR *ServerName, SQLSMALLINT NameLength1,
     SQLWCHAR *UserName, SQLSMALLINT NameLength2, SQLWCHAR *Authentication, SQLSMALLINT NameLength3)
 {
-    std::u16string dsn, user, auth;
-    if (!read_guest_wstr(ServerName, NameLength1, dsn) ||
-        !read_guest_wstr(UserName, NameLength2, user) ||
-        !read_guest_wstr(Authentication, NameLength3, auth)) {
+    char *g_dsn = nullptr, *g_user = nullptr, *g_auth = nullptr;
+    SQLSMALLINT dlen = 0, ulen = 0, alen = 0;
+    {
+        std::u16string dsn, user, auth;
+        if (!read_guest_wstr(ServerName, NameLength1, dsn) ||
+            !read_guest_wstr(UserName, NameLength2, user) ||
+            !read_guest_wstr(Authentication, NameLength3, auth)) {
+            return SQL_ERROR_;
+        }
+        std::string dsn_a = u16_to_a(dsn), user_a = u16_to_a(user), auth_a = u16_to_a(auth);
+        dlen = static_cast<SQLSMALLINT>(std::min<size_t>(dsn_a.size(), 32767));
+        ulen = (NameLength2 == SQL_NTS_) ? SQL_NTS_ : static_cast<SQLSMALLINT>(std::min<size_t>(user_a.size(), 32767));
+        alen = (NameLength3 == SQL_NTS_) ? SQL_NTS_ : static_cast<SQLSMALLINT>(std::min<size_t>(auth_a.size(), 32767));
+        g_dsn = odbc_dup_guest_cstr(dsn_a);
+        g_user = odbc_dup_guest_cstr(user_a);
+        g_auth = odbc_dup_guest_cstr(auth_a);
+    }
+    if (!g_dsn || !g_user || !g_auth) {
+        if (g_dsn) tt_heap_free(g_dsn);
+        if (g_user) tt_heap_free(g_user);
+        if (g_auth) tt_heap_free(g_auth);
         return SQL_ERROR_;
     }
-    std::string dsn_a = u16_to_a(dsn), user_a = u16_to_a(user), auth_a = u16_to_a(auth);
-    SQLSMALLINT ulen = (NameLength2 == SQL_NTS_) ? SQL_NTS_ : static_cast<SQLSMALLINT>(std::min<size_t>(user_a.size(), 32767));
-    SQLSMALLINT alen = (NameLength3 == SQL_NTS_) ? SQL_NTS_ : static_cast<SQLSMALLINT>(std::min<size_t>(auth_a.size(), 32767));
-    return sql_connect_impl(ConnectionHandle, dsn_a, user_a, ulen, auth_a, alen);
+    tt::UnwindUndo u1(g_dsn, tt_heap_free);
+    tt::UnwindUndo u2(g_user, tt_heap_free);
+    tt::UnwindUndo u3(g_auth, tt_heap_free);
+    SQLRETURN rc = sql_connect_impl(ConnectionHandle, g_dsn, dlen, g_user, ulen, g_auth, alen);
+    u3.end(); u2.end(); u1.end();
+    tt_heap_free(g_auth); tt_heap_free(g_user); tt_heap_free(g_dsn);
+    return rc;
 }
 
 static WINAPI SQLRETURN tt_SQLConnect(
     SQLHDBC ConnectionHandle, SQLCHAR *ServerName, SQLSMALLINT NameLength1,
     SQLCHAR *UserName, SQLSMALLINT NameLength2, SQLCHAR *Authentication, SQLSMALLINT NameLength3)
 {
-    std::string s1, s2, s3;
-    if (!read_guest_astr(reinterpret_cast<const char *>(ServerName), NameLength1, s1) ||
-        !read_guest_astr(reinterpret_cast<const char *>(UserName), NameLength2, s2) ||
-        !read_guest_astr(reinterpret_cast<const char *>(Authentication), NameLength3, s3)) {
+    char *g_dsn = nullptr, *g_user = nullptr, *g_auth = nullptr;
+    SQLSMALLINT dlen = 0, ulen = 0, alen = 0;
+    {
+        std::string s1, s2, s3;
+        if (!read_guest_astr(reinterpret_cast<const char *>(ServerName), NameLength1, s1) ||
+            !read_guest_astr(reinterpret_cast<const char *>(UserName), NameLength2, s2) ||
+            !read_guest_astr(reinterpret_cast<const char *>(Authentication), NameLength3, s3)) {
+            return SQL_ERROR_;
+        }
+        dlen = static_cast<SQLSMALLINT>(std::min<size_t>(s1.size(), 32767));
+        ulen = (NameLength2 == SQL_NTS_) ? SQL_NTS_ : static_cast<SQLSMALLINT>(std::min<size_t>(s2.size(), 32767));
+        alen = (NameLength3 == SQL_NTS_) ? SQL_NTS_ : static_cast<SQLSMALLINT>(std::min<size_t>(s3.size(), 32767));
+        g_dsn = odbc_dup_guest_cstr(s1);
+        g_user = odbc_dup_guest_cstr(s2);
+        g_auth = odbc_dup_guest_cstr(s3);
+    }
+    if (!g_dsn || !g_user || !g_auth) {
+        if (g_dsn) tt_heap_free(g_dsn);
+        if (g_user) tt_heap_free(g_user);
+        if (g_auth) tt_heap_free(g_auth);
         return SQL_ERROR_;
     }
-    return sql_connect_impl(ConnectionHandle, s1, s2, NameLength2, s3, NameLength3);
+    tt::UnwindUndo u1(g_dsn, tt_heap_free);
+    tt::UnwindUndo u2(g_user, tt_heap_free);
+    tt::UnwindUndo u3(g_auth, tt_heap_free);
+    SQLRETURN rc = sql_connect_impl(ConnectionHandle, g_dsn, dlen, g_user, ulen, g_auth, alen);
+    u3.end(); u2.end(); u1.end();
+    tt_heap_free(g_auth); tt_heap_free(g_user); tt_heap_free(g_dsn);
+    return rc;
 }
 
 static bool conn_str_has_filedsn(const std::string &s)
@@ -2780,10 +2830,14 @@ static bool conn_str_has_filedsn(const std::string &s)
 }
 
 static SQLRETURN sql_driver_connect_impl(
-    SQLHDBC ConnectionHandle, SQLHWND hwnd, const std::string &in_a, SQLSMALLINT in_len,
+    SQLHDBC ConnectionHandle, SQLHWND hwnd, const char *in_cstr, SQLSMALLINT in_len,
     SQLCHAR *out_a, SQLSMALLINT out_max, SQLSMALLINT *out_len, SQLUSMALLINT completion)
 {
-    bool has_filedsn = conn_str_has_filedsn(in_a);
+    bool has_filedsn = false;
+    {
+        std::string in_a(in_cstr);
+        has_filedsn = conn_str_has_filedsn(in_a);
+    }
     {
         tt::ScopedLock lk(g_odbc_mutex);
         OdbcHandle *dbc = find_handle_locked(SQL_HANDLE_DBC_, ConnectionHandle);
@@ -2796,12 +2850,26 @@ static SQLRETURN sql_driver_connect_impl(
             return push_diag(dbc, SQL_ERROR_, "HY000", 556, u"[Microsoft][ODBC Driver Manager] Invalid file dsn");
         }
     }
-    std::string dsn_a, drv_a;
-    parse_conn_str_dsn_drv(in_a, dsn_a, drv_a);
-    std::string norm_a = normalize_conn_str(in_a);
+    char *g_norm = nullptr;
     OdbcDriverRef drv;
-    if (ensure_dbc_driver(ConnectionHandle, a_to_u16(dsn_a), a_to_u16(drv_a), drv) && drv->pSQLDriverConnect) {
+    bool got_drv = false;
+    {
+        std::string in_a(in_cstr), dsn_a, drv_a;
+        parse_conn_str_dsn_drv(in_a, dsn_a, drv_a);
+        std::string norm_a = normalize_conn_str(in_a);
+        g_norm = odbc_dup_guest_cstr(norm_a);
+        std::string().swap(norm_a);
+        std::string().swap(in_a);
+        if (g_norm) {
+            tt::UnwindUndo norm_pre_undo(g_norm, tt_heap_free);
+            got_drv = ensure_dbc_driver(ConnectionHandle, a_to_u16(dsn_a), a_to_u16(drv_a), drv) && drv->pSQLDriverConnect;
+            norm_pre_undo.end();
+        }
+    }
+    if (!g_norm) return SQL_ERROR_;
+    if (got_drv) {
         tt::UnwindUndo drv_undo(drv.get(), odbc_drv_release_raw);
+        tt::UnwindUndo norm_undo(g_norm, tt_heap_free);
         char local_out[1024] = {};
         SQLSMALLINT local_len = 0;
         SQLCHAR *dst = out_a ? out_a : reinterpret_cast<SQLCHAR *>(local_out);
@@ -2809,12 +2877,15 @@ static SQLRETURN sql_driver_connect_impl(
         SQLSMALLINT *dst_len = out_len ? out_len : &local_len;
         SQLRETURN rc = odbc_call_drv(drv->pSQLDriverConnect,
             drv->drv_dbc, hwnd,
-            reinterpret_cast<SQLCHAR *>(const_cast<char *>(norm_a.c_str())), in_len,
+            reinterpret_cast<SQLCHAR *>(g_norm), in_len,
             dst, dst_max, dst_len, completion);
         if (rc == SQL_SUCCESS_ || rc == SQL_SUCCESS_WITH_INFO_) finalize_dbc_connected(ConnectionHandle, drv);
+        norm_undo.end();
         drv_undo.end();
+        tt_heap_free(g_norm);
         return rc;
     }
+    tt_heap_free(g_norm);
     tt::ScopedLock lk(g_odbc_mutex);
     OdbcHandle *dbc = find_handle_locked(SQL_HANDLE_DBC_, ConnectionHandle);
     if (!dbc) return SQL_INVALID_HANDLE_;
@@ -2825,21 +2896,28 @@ static WINAPI SQLRETURN tt_SQLDriverConnectW(
     SQLHDBC hdbc, SQLHWND hwnd, SQLWCHAR *szConnStrIn, SQLSMALLINT cbConnStrIn,
     SQLWCHAR *szConnStrOut, SQLSMALLINT cbConnStrOutMax, SQLSMALLINT *pcbConnStrOut, SQLUSMALLINT fDriverCompletion)
 {
-    std::u16string in_str;
-    if (!read_guest_wstr(szConnStrIn, cbConnStrIn, in_str)) return SQL_ERROR_;
-    std::string in_a = u16_to_a(in_str);
-    std::u16string().swap(in_str);
+    char *g_in = nullptr;
+    {
+        std::u16string in_str;
+        if (!read_guest_wstr(szConnStrIn, cbConnStrIn, in_str)) return SQL_ERROR_;
+        std::string in_a = u16_to_a(in_str);
+        g_in = odbc_dup_guest_cstr(in_a);
+    }
+    if (!g_in) return SQL_ERROR_;
+    tt::UnwindUndo in_undo(g_in, tt_heap_free);
     size_t ocap = (szConnStrOut && cbConnStrOutMax > 0) ? std::min<size_t>(static_cast<size_t>(cbConnStrOutMax), 32767) : 0;
-    char *out_buf = ocap ? static_cast<char *>(calloc(ocap, 1)) : nullptr;
-    if (ocap && !out_buf) return SQL_ERROR_;
-    tt::UnwindUndo out_undo(out_buf, free);
+    char *out_buf = ocap ? static_cast<char *>(tt_heap_alloc(ocap, true)) : nullptr;
+    if (ocap && !out_buf) { in_undo.end(); tt_heap_free(g_in); return SQL_ERROR_; }
+    tt::UnwindUndo out_undo(out_buf, tt_heap_free);
     SQLSMALLINT out_a_len = 0;
     SQLRETURN rc = sql_driver_connect_impl(
-        hdbc, hwnd, in_a, SQL_NTS_,
+        hdbc, hwnd, g_in, SQL_NTS_,
         ocap ? reinterpret_cast<SQLCHAR *>(out_buf) : nullptr,
         static_cast<SQLSMALLINT>(ocap),
         &out_a_len, fDriverCompletion);
     out_undo.end();
+    in_undo.end();
+    tt_heap_free(g_in);
     if (rc == SQL_SUCCESS_ || rc == SQL_SUCCESS_WITH_INFO_) {
         if (szConnStrOut && ocap > 0) {
             size_t bound = (out_a_len > 0) ? std::min<size_t>(static_cast<size_t>(out_a_len), ocap) : 0;
@@ -2853,7 +2931,7 @@ static WINAPI SQLRETURN tt_SQLDriverConnectW(
             *pcbConnStrOut = out_a_len;
         }
     }
-    free(out_buf);
+    if (out_buf) tt_heap_free(out_buf);
     return rc;
 }
 
@@ -2861,9 +2939,18 @@ static WINAPI SQLRETURN tt_SQLDriverConnect(
     SQLHDBC hdbc, SQLHWND hwnd, SQLCHAR *szConnStrIn, SQLSMALLINT cbConnStrIn,
     SQLCHAR *szConnStrOut, SQLSMALLINT cbConnStrOutMax, SQLSMALLINT *pcbConnStrOut, SQLUSMALLINT fDriverCompletion)
 {
-    std::string a;
-    if (!read_guest_astr(reinterpret_cast<const char *>(szConnStrIn), cbConnStrIn, a)) return SQL_ERROR_;
-    return sql_driver_connect_impl(hdbc, hwnd, a, SQL_NTS_, szConnStrOut, cbConnStrOutMax, pcbConnStrOut, fDriverCompletion);
+    char *g_in = nullptr;
+    {
+        std::string a;
+        if (!read_guest_astr(reinterpret_cast<const char *>(szConnStrIn), cbConnStrIn, a)) return SQL_ERROR_;
+        g_in = odbc_dup_guest_cstr(a);
+    }
+    if (!g_in) return SQL_ERROR_;
+    tt::UnwindUndo in_undo(g_in, tt_heap_free);
+    SQLRETURN rc = sql_driver_connect_impl(hdbc, hwnd, g_in, SQL_NTS_, szConnStrOut, cbConnStrOutMax, pcbConnStrOut, fDriverCompletion);
+    in_undo.end();
+    tt_heap_free(g_in);
+    return rc;
 }
 
 static WINAPI SQLRETURN tt_SQLDriverConnectA(
@@ -2874,7 +2961,7 @@ static WINAPI SQLRETURN tt_SQLDriverConnectA(
 }
 
 static SQLRETURN sql_browse_connect_impl(
-    SQLHDBC hdbc, const std::string &in_a, SQLSMALLINT in_len,
+    SQLHDBC hdbc, const char *in_cstr, SQLSMALLINT in_len,
     SQLCHAR *out_a, SQLSMALLINT out_max, SQLSMALLINT *out_len)
 {
     {
@@ -2883,26 +2970,44 @@ static SQLRETURN sql_browse_connect_impl(
         if (!dbc) return SQL_INVALID_HANDLE_;
         clear_diags(dbc);
     }
-    std::string dsn_a, drv_a;
-    parse_conn_str_dsn_drv(in_a, dsn_a, drv_a);
-    std::string norm_a = normalize_conn_str(in_a);
     (void)in_len;
+    char *g_norm = nullptr;
+    SQLSMALLINT eff_len = 0;
     OdbcDriverRef drv;
-    if (ensure_dbc_driver(hdbc, a_to_u16(dsn_a), a_to_u16(drv_a), drv) && drv->pSQLBrowseConnect) {
+    bool got_drv = false;
+    {
+        std::string in_a(in_cstr), dsn_a, drv_a;
+        parse_conn_str_dsn_drv(in_a, dsn_a, drv_a);
+        std::string norm_a = normalize_conn_str(in_a);
+        eff_len = static_cast<SQLSMALLINT>(std::min<size_t>(norm_a.size(), 32767));
+        g_norm = odbc_dup_guest_cstr(norm_a);
+        std::string().swap(norm_a);
+        std::string().swap(in_a);
+        if (g_norm) {
+            tt::UnwindUndo norm_pre_undo(g_norm, tt_heap_free);
+            got_drv = ensure_dbc_driver(hdbc, a_to_u16(dsn_a), a_to_u16(drv_a), drv) && drv->pSQLBrowseConnect;
+            norm_pre_undo.end();
+        }
+    }
+    if (!g_norm) return SQL_ERROR_;
+    if (got_drv) {
         tt::UnwindUndo drv_undo(drv.get(), odbc_drv_release_raw);
+        tt::UnwindUndo norm_undo(g_norm, tt_heap_free);
         char local_out[1024] = {};
         SQLSMALLINT local_len = 0;
         SQLCHAR *dst = out_a ? out_a : reinterpret_cast<SQLCHAR *>(local_out);
         SQLSMALLINT dst_max = out_a ? out_max : static_cast<SQLSMALLINT>(sizeof(local_out));
         SQLSMALLINT *dst_len = out_len ? out_len : &local_len;
-        SQLSMALLINT eff_len = static_cast<SQLSMALLINT>(std::min<size_t>(norm_a.size(), 32767));
         SQLRETURN rc = odbc_call_drv(drv->pSQLBrowseConnect,
-            drv->drv_dbc, reinterpret_cast<SQLCHAR *>(const_cast<char *>(norm_a.c_str())), eff_len,
+            drv->drv_dbc, reinterpret_cast<SQLCHAR *>(g_norm), eff_len,
             dst, dst_max, dst_len);
         if (rc == SQL_SUCCESS_ || rc == SQL_SUCCESS_WITH_INFO_) finalize_dbc_connected(hdbc, drv);
+        norm_undo.end();
         drv_undo.end();
+        tt_heap_free(g_norm);
         return rc;
     }
+    tt_heap_free(g_norm);
     tt::ScopedLock lk(g_odbc_mutex);
     OdbcHandle *dbc = find_handle_locked(SQL_HANDLE_DBC_, hdbc);
     if (!dbc) return SQL_INVALID_HANDLE_;
@@ -2913,21 +3018,30 @@ static WINAPI SQLRETURN tt_SQLBrowseConnectW(
     SQLHDBC hdbc, SQLWCHAR *szConnStrIn, SQLSMALLINT cbConnStrIn,
     SQLWCHAR *szConnStrOut, SQLSMALLINT cbConnStrOutMax, SQLSMALLINT *pcbConnStrOut)
 {
-    std::u16string in_str;
-    if (!read_guest_wstr(szConnStrIn, cbConnStrIn, in_str)) return SQL_ERROR_;
-    std::string in_a = u16_to_a(in_str);
-    std::u16string().swap(in_str);
+    char *g_in = nullptr;
+    SQLSMALLINT in_len = 0;
+    {
+        std::u16string in_str;
+        if (!read_guest_wstr(szConnStrIn, cbConnStrIn, in_str)) return SQL_ERROR_;
+        std::string in_a = u16_to_a(in_str);
+        in_len = static_cast<SQLSMALLINT>(std::min<size_t>(in_a.size(), 32767));
+        g_in = odbc_dup_guest_cstr(in_a);
+    }
+    if (!g_in) return SQL_ERROR_;
+    tt::UnwindUndo in_undo(g_in, tt_heap_free);
     size_t ocap = (szConnStrOut && cbConnStrOutMax > 0) ? std::min<size_t>(static_cast<size_t>(cbConnStrOutMax), 32767) : 0;
-    char *out_buf = ocap ? static_cast<char *>(calloc(ocap, 1)) : nullptr;
-    if (ocap && !out_buf) return SQL_ERROR_;
-    tt::UnwindUndo out_undo(out_buf, free);
+    char *out_buf = ocap ? static_cast<char *>(tt_heap_alloc(ocap, true)) : nullptr;
+    if (ocap && !out_buf) { in_undo.end(); tt_heap_free(g_in); return SQL_ERROR_; }
+    tt::UnwindUndo out_undo(out_buf, tt_heap_free);
     SQLSMALLINT out_a_len = 0;
     SQLRETURN rc = sql_browse_connect_impl(
-        hdbc, in_a, static_cast<SQLSMALLINT>(std::min<size_t>(in_a.size(), 32767)),
+        hdbc, g_in, in_len,
         ocap ? reinterpret_cast<SQLCHAR *>(out_buf) : nullptr,
         static_cast<SQLSMALLINT>(ocap),
         &out_a_len);
     out_undo.end();
+    in_undo.end();
+    tt_heap_free(g_in);
     if (rc == SQL_SUCCESS_ || rc == SQL_SUCCESS_WITH_INFO_ || rc == 99 /* SQL_NEED_DATA */) {
         if (szConnStrOut && ocap > 0) {
             size_t bound = (out_a_len > 0) ? std::min<size_t>(static_cast<size_t>(out_a_len), ocap) : 0;
@@ -2941,7 +3055,7 @@ static WINAPI SQLRETURN tt_SQLBrowseConnectW(
             *pcbConnStrOut = out_a_len;
         }
     }
-    free(out_buf);
+    if (out_buf) tt_heap_free(out_buf);
     return rc;
 }
 
@@ -2949,9 +3063,18 @@ static WINAPI SQLRETURN tt_SQLBrowseConnect(
     SQLHDBC hdbc, SQLCHAR *szConnStrIn, SQLSMALLINT cbConnStrIn,
     SQLCHAR *szConnStrOut, SQLSMALLINT cbConnStrOutMax, SQLSMALLINT *pcbConnStrOut)
 {
-    std::string a;
-    if (!read_guest_astr(reinterpret_cast<const char *>(szConnStrIn), cbConnStrIn, a)) return SQL_ERROR_;
-    return sql_browse_connect_impl(hdbc, a, cbConnStrIn, szConnStrOut, cbConnStrOutMax, pcbConnStrOut);
+    char *g_in = nullptr;
+    {
+        std::string a;
+        if (!read_guest_astr(reinterpret_cast<const char *>(szConnStrIn), cbConnStrIn, a)) return SQL_ERROR_;
+        g_in = odbc_dup_guest_cstr(a);
+    }
+    if (!g_in) return SQL_ERROR_;
+    tt::UnwindUndo in_undo(g_in, tt_heap_free);
+    SQLRETURN rc = sql_browse_connect_impl(hdbc, g_in, cbConnStrIn, szConnStrOut, cbConnStrOutMax, pcbConnStrOut);
+    in_undo.end();
+    tt_heap_free(g_in);
+    return rc;
 }
 
 static WINAPI SQLRETURN tt_SQLDisconnect(SQLHDBC ConnectionHandle)

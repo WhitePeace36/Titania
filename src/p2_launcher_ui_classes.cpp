@@ -231,6 +231,29 @@ struct SelfPin {
     SelfPin &operator=(const SelfPin &) = delete;
 };
 
+template <class T>
+struct UnwindBox {
+    T *p_;
+    tt::UnwindUndo undo_;
+    __attribute__((always_inline)) explicit UnwindBox(T *p)
+        : p_(p), undo_(static_cast<void *>(p), [](void *q) { delete static_cast<T *>(q); }) {}
+    __attribute__((always_inline)) ~UnwindBox() { undo_.end(); delete p_; }
+    T *operator->() const noexcept { return p_; }
+    T &operator*() const noexcept { return *p_; }
+    explicit operator bool() const noexcept { return p_ != nullptr; }
+    UnwindBox(const UnwindBox &) = delete;
+    UnwindBox &operator=(const UnwindBox &) = delete;
+};
+
+struct GuestBufPin {
+    void *p_;
+    tt::UnwindUndo undo_;
+    __attribute__((always_inline)) explicit GuestBufPin(void *p) : p_(p), undo_(p, tt_heap_free) {}
+    __attribute__((always_inline)) ~GuestBufPin() { undo_.end(); if (p_) tt_heap_free(p_); }
+    GuestBufPin(const GuestBufPin &) = delete;
+    GuestBufPin &operator=(const GuestBufPin &) = delete;
+};
+
 static inline HRESULT replace_com_slot(tt::IUnknown *owner, pthread_mutex_t *mu, tt::IUnknown **slot, tt::IUnknown *val, size_t min_slots = 3)
 {
     SelfPin self_pin(owner);
@@ -9011,63 +9034,63 @@ class AutoCompleteImpl final : public IAutoComplete2_ {
         }
     }
 
-    void enumerate_items(const std::u16string &text)
+    void enumerate_items(const WCHAR *text_buf, size_t text_len)
     {
         ComBox *es_box = nullptr;
         ComBox *al_box = nullptr;
-        std::u16string expand_arg;
+        WCHAR *garg = nullptr;
         bool do_expand = false;
         bool do_enum = false;
+        {
+            std::u16string text(reinterpret_cast<const char16_t *>(text_buf), text_len);
+            size_t bs = text.rfind(u'\\');
+            bool cur_has_bs = (bs != std::u16string::npos);
+            std::u16string cur_prefix = cur_has_bs ? text.substr(0, bs + 1) : std::u16string();
+            std::u16string expand_arg;
 
-        size_t bs = text.rfind(u'\\');
-        bool cur_has_bs = (bs != std::u16string::npos);
-        std::u16string cur_prefix = cur_has_bs ? text.substr(0, bs + 1) : std::u16string();
-
-        pthread_mutex_lock(&mu_);
-        if (cur_has_bs) {
-            if (!has_expand_ || to_lower_u16(cur_prefix) != to_lower_u16(last_expand_) || needs_reset_) {
-                last_expand_ = cur_prefix;
-                has_expand_ = true;
-                expand_arg = cur_prefix;
-                do_expand = true;
-                do_enum = true;
+            pthread_mutex_lock(&mu_);
+            if (cur_has_bs) {
+                if (!has_expand_ || to_lower_u16(cur_prefix) != to_lower_u16(last_expand_) || needs_reset_) {
+                    last_expand_ = cur_prefix;
+                    has_expand_ = true;
+                    expand_arg = cur_prefix;
+                    do_expand = true;
+                    do_enum = true;
+                }
+            } else {
+                if (has_expand_ || !enumerated_ || needs_reset_) {
+                    last_expand_.clear();
+                    has_expand_ = false;
+                    do_enum = true;
+                }
             }
-        } else {
-            if (has_expand_ || !enumerated_ || needs_reset_) {
-                last_expand_.clear();
-                has_expand_ = false;
-                do_enum = true;
+            if (do_enum) {
+                needs_reset_ = false;
+                enumerated_ = true;
+                es_box = enum_box_;
+                if (es_box) es_box->pin();
+                if (do_expand && ac_box_) { al_box = ac_box_; al_box->pin(); }
+            }
+            pthread_mutex_unlock(&mu_);
+            if (do_enum && al_box && al_box->ptr) {
+                size_t bytes = (expand_arg.size() + 1) * sizeof(WCHAR);
+                garg = static_cast<WCHAR *>(tt_heap_alloc(bytes, false));
+                if (garg) memcpy(garg, expand_arg.c_str(), bytes);
             }
         }
-        if (do_enum) {
-            needs_reset_ = false;
-            enumerated_ = true;
-            es_box = enum_box_;
-            if (es_box) es_box->pin();
-            if (do_expand && ac_box_) { al_box = ac_box_; al_box->pin(); }
-        }
-        pthread_mutex_unlock(&mu_);
 
         if (!do_enum) return;
         ComBoxPin es_pin(es_box);
         {
+            GuestBufPin garg_pin(garg);
             ComBoxPin al_pin(al_box);
-            if (al_box && al_box->ptr && guest_com_ok(al_box->ptr, 4)) {
-                size_t bytes = (expand_arg.size() + 1) * sizeof(WCHAR);
-                WCHAR *garg = static_cast<WCHAR *>(tt_heap_alloc(bytes, false));
-                if (garg) {
-                    memcpy(garg, expand_arg.c_str(), bytes);
-                    tt::UnwindUndo garg_undo(garg, tt_heap_free);
-                    {
-                        tt::AppCall app;
-                        static_cast<IACList_ac *>(al_box->ptr)->Expand(garg);
-                    }
-                    garg_undo.end();
-                    tt_heap_free(garg);
-                }
+            if (al_box && al_box->ptr && garg && guest_com_ok(al_box->ptr, 4)) {
+                tt::AppCall app;
+                static_cast<IACList_ac *>(al_box->ptr)->Expand(garg);
             }
         }
-        std::vector<std::u16string> fetched_items;
+        UnwindBox<std::vector<std::u16string>> fetched_items(new (std::nothrow) std::vector<std::u16string>());
+        if (!fetched_items) return;
         if (es_box) {
             auto *es = static_cast<IEnumString_ac *>(es_box->ptr);
             if (es && guest_com_ok(es, 6)) {
@@ -9083,7 +9106,7 @@ class AutoCompleteImpl final : public IAutoComplete2_ {
                     }
                     if (s) {
                         std::u16string u;
-                        if (tt_read_guest_wstr(s, u)) fetched_items.push_back(std::move(u));
+                        if (tt_read_guest_wstr(s, u)) fetched_items->push_back(std::move(u));
                         tt_CoTaskMemFree(s);
                     } else {
                         break;
@@ -9092,7 +9115,7 @@ class AutoCompleteImpl final : public IAutoComplete2_ {
             }
         }
         pthread_mutex_lock(&mu_);
-        items_ = std::move(fetched_items);
+        items_ = std::move(*fetched_items);
         pthread_mutex_unlock(&mu_);
     }
 
@@ -9209,8 +9232,8 @@ class AutoCompleteImpl final : public IAutoComplete2_ {
         }
         WCHAR buf[1024] = {};
         LRESULT len = smw(hwnd, 0x000D /* WM_GETTEXT */, 1024, (LPARAM)buf);
-        std::u16string text((const char16_t *)buf, len > 0 ? (size_t)(len < 1023 ? len : 1023) : 0);   /* (an ANSI window gives its whole length) */
-        if (text.empty()) {
+        size_t text_len = len > 0 ? (size_t)(len < 1023 ? len : 1023) : 0;   /* (an ANSI window gives its whole length) */
+        if (text_len == 0) {
             pthread_mutex_lock(&mu_);
             dd_visible_ = false;
             dd_sel_ = -1;
@@ -9219,7 +9242,8 @@ class AutoCompleteImpl final : public IAutoComplete2_ {
             pthread_mutex_unlock(&mu_);
             return;
         }
-        enumerate_items(text);
+        enumerate_items(buf, text_len);
+        std::u16string text((const char16_t *)buf, text_len);
         std::u16string t_low = to_lower_u16(text);
         bool filter_pfx = (opts & 0x8u /* ACO_FILTERPREFIXES */) != 0;
 
@@ -10441,32 +10465,43 @@ public:
             target_pidl = copy_pidl_bytes(pidl);
         }
 
-        auto sinks = snap_sinks();
+        bool same_loc = browsed && !cur_pidl.empty() && pidl_bytes_equal(cur_pidl, target_pidl);
+        std::vector<uint8_t>().swap(cur_pidl);
+        size_t pidl_len = target_pidl.size();
+        size_t alloc_len = pidl_len >= 2 ? pidl_len : 2;
+        uint8_t *g_pidl = static_cast<uint8_t *>(tt_heap_alloc(alloc_len, true));
+        if (!g_pidl) return E_OUTOFMEMORY;
+        if (pidl_len > 0) memcpy(g_pidl, target_pidl.data(), pidl_len);
+        std::vector<uint8_t>().swap(target_pidl);
+        GuestBufPin g_pidl_pin(g_pidl);
+
+        UnwindBox<std::vector<ComBox *>> sinks(new (std::nothrow) std::vector<ComBox *>());
+        if (!sinks) return E_OUTOFMEMORY;
+        *sinks = snap_sinks();
         tt::CallRefs refs;
-        for (auto *b : sinks) refs.hold(b, combox_unpin_cb);
-        for (auto *b : sinks) {
+        for (auto *b : *sinks) refs.hold(b, combox_unpin_cb);
+        for (auto *b : *sinks) {
             if (b->ptr && guest_com_ok(b->ptr, 7)) {
                 HRESULT phr;
-                { tt::AppCall app; phr = static_cast<IExplorerBrowserEvents_p2 *>(b->ptr)->OnNavigationPending(target_pidl.data()); }
+                { tt::AppCall app; phr = static_cast<IExplorerBrowserEvents_p2 *>(b->ptr)->OnNavigationPending(g_pidl); }
                 if (phr < 0) return (HRESULT)0x800704C7u; /* HRESULT_FROM_WIN32(ERROR_CANCELLED) */
             }
         }
 
-        bool same_loc = browsed && !cur_pidl.empty() && pidl_bytes_equal(cur_pidl, target_pidl);
         IShellView_p2 *new_sv = nullptr;
         IShellFolder_p2 *sf = nullptr;
         GuestRef sf_g, sv_g;
         if (!same_loc) {
             auto sgdf = (HRESULT (WINAPI *)(void **))tt_builtin_lookup("shell32", "SHGetDesktopFolder");
             if (!sgdf || sgdf((void **)&sf) < 0 || !sf) {
-                for (auto *b : sinks) if (b->ptr && guest_com_ok(b->ptr, 7)) { tt::AppCall app; static_cast<IExplorerBrowserEvents_p2 *>(b->ptr)->OnNavigationFailed(target_pidl.data()); }
+                for (auto *b : *sinks) if (b->ptr && guest_com_ok(b->ptr, 7)) { tt::AppCall app; static_cast<IExplorerBrowserEvents_p2 *>(b->ptr)->OnNavigationFailed(g_pidl); }
                 return E_FAIL;
             }
             sf_g.reset(sf);
-            if (target_pidl.size() > 2) {
+            if (pidl_len > 2) {
                 auto sbo = (HRESULT (WINAPI *)(void *, const void *, void *, const GUID *, void **))tt_builtin_lookup("shell32", "SHBindToObject");
                 IShellFolder_p2 *target_sf = nullptr;
-                if (sbo && sbo(sf, target_pidl.data(), nullptr, &IID_IShellFolder_p2, (void **)&target_sf) == S_OK && target_sf) {
+                if (sbo && sbo(sf, g_pidl, nullptr, &IID_IShellFolder_p2, (void **)&target_sf) == S_OK && target_sf) {
                     sf = target_sf;
                     sf_g.reset(sf);
                 }
@@ -10475,7 +10510,7 @@ public:
             if (new_sv) sv_g.reset(new_sv);
             if (hr < 0) {
                 sf_g.reset(nullptr);
-                for (auto *b : sinks) if (b->ptr && guest_com_ok(b->ptr, 7)) { tt::AppCall app; static_cast<IExplorerBrowserEvents_p2 *>(b->ptr)->OnNavigationFailed(target_pidl.data()); }
+                for (auto *b : *sinks) if (b->ptr && guest_com_ok(b->ptr, 7)) { tt::AppCall app; static_cast<IExplorerBrowserEvents_p2 *>(b->ptr)->OnNavigationFailed(g_pidl); }
                 return hr;
             }
         }
@@ -10486,22 +10521,23 @@ public:
             hist_idx_ = new_hist_idx;
         } else if (!same_loc) {
             if (hist_idx_ + 1 < (int)history_.size()) history_.resize((size_t)(hist_idx_ + 1));
-            history_.push_back(target_pidl);
+            history_.emplace_back(g_pidl, g_pidl + pidl_len);
             hist_idx_ = (int)history_.size() - 1;
         }
         pthread_mutex_unlock(&mu_);
 
         if (new_sv) {
-            for (auto *b : sinks) if (b->ptr && guest_com_ok(b->ptr, 7)) { tt::AppCall app; static_cast<IExplorerBrowserEvents_p2 *>(b->ptr)->OnViewCreated(new_sv); }
+            for (auto *b : *sinks) if (b->ptr && guest_com_ok(b->ptr, 7)) { tt::AppCall app; static_cast<IExplorerBrowserEvents_p2 *>(b->ptr)->OnViewCreated(new_sv); }
             notify_site_on_browse(new_sv, sf);
             sv_g.reset(nullptr);
         }
         sf_g.reset(nullptr);
-        for (auto *b : sinks) if (b->ptr && guest_com_ok(b->ptr, 7)) { tt::AppCall app; static_cast<IExplorerBrowserEvents_p2 *>(b->ptr)->OnNavigationComplete(target_pidl.data()); }
+        for (auto *b : *sinks) if (b->ptr && guest_com_ok(b->ptr, 7)) { tt::AppCall app; static_cast<IExplorerBrowserEvents_p2 *>(b->ptr)->OnNavigationComplete(g_pidl); }
         return S_OK;
     }
     HRESULT WINAPI BrowseToObject(tt::IUnknown *punk, UINT uFlags) override
     {
+        SelfPin pin(this);
         if (!punk) return BrowseToIDList(nullptr, uFlags);
         if (!guest_com_ok(punk, 3)) return E_POINTER;
         static const GUID kIID_PF2 = { 0x1ac3d9f0, 0x175c, 0x11d1, { 0x95, 0xbe, 0x00, 0x60, 0x97, 0x97, 0xea, 0x4f } };
@@ -11558,12 +11594,16 @@ public:
     {
         if (!tt_probe_write_obj(processid)) return E_POINTER;
         *processid = 0;
-        std::u16string aumid, v;
-        if (!appusermodelid || !tt_read_guest_wstr(appusermodelid, aumid) || aumid.empty()) return E_INVALIDARG;
+        struct ActArgs { std::u16string aumid, arg; };
+        UnwindBox<ActArgs> aa(new (std::nothrow) ActArgs());
+        if (!aa) return E_OUTOFMEMORY;
+        if (!appusermodelid || !tt_read_guest_wstr(appusermodelid, aa->aumid) || aa->aumid.empty()) return E_INVALIDARG;
         if (!itemarray) return E_INVALIDARG;
         if (!guest_com_ok(itemarray, 9)) return E_POINTER;
-        if (verb && !tt_read_guest_wstr(verb, v)) return E_INVALIDARG;
-        std::u16string arg;
+        if (verb) {
+            std::u16string v;
+            if (!tt_read_guest_wstr(verb, v)) return E_INVALIDARG;
+        }
         DWORD cnt = 0;
         HRESULT gchr;
         { tt::AppCall app; gchr = itemarray->GetCount(&cnt); }
@@ -11579,23 +11619,24 @@ public:
                     { tt::AppCall app; dhr = it->GetDisplayName(0x80058000u /* SIGDN_FILESYSPATH */, &p); }
                     if (dhr == S_OK && p) {
                         std::u16string fp;
-                        if (tt_read_guest_wstr(p, fp)) arg = u"\"" + fp + u"\"";
+                        if (tt_read_guest_wstr(p, fp)) aa->arg = u"\"" + fp + u"\"";
                         tt_CoTaskMemFree(p);
                     }
                 }
             }
         }
-        return launch_target(aumid, arg, processid);
+        return launch_target(aa->aumid, aa->arg, processid);
     }
     HRESULT WINAPI ActivateForProtocol(const WCHAR *appusermodelid, IShellItemArray_ *itemarray, DWORD *processid) override
     {
         if (!tt_probe_write_obj(processid)) return E_POINTER;
         *processid = 0;
-        std::u16string aumid;
-        if (!appusermodelid || !tt_read_guest_wstr(appusermodelid, aumid) || aumid.empty()) return E_INVALIDARG;
+        struct ActArgs { std::u16string aumid, arg; };
+        UnwindBox<ActArgs> aa(new (std::nothrow) ActArgs());
+        if (!aa) return E_OUTOFMEMORY;
+        if (!appusermodelid || !tt_read_guest_wstr(appusermodelid, aa->aumid) || aa->aumid.empty()) return E_INVALIDARG;
         if (!itemarray) return E_INVALIDARG;
         if (!guest_com_ok(itemarray, 9)) return E_POINTER;
-        std::u16string arg;
         DWORD cnt = 0;
         HRESULT gchr;
         { tt::AppCall app; gchr = itemarray->GetCount(&cnt); }
@@ -11610,13 +11651,13 @@ public:
                     HRESULT dhr;
                     { tt::AppCall app; dhr = it->GetDisplayName(0x80068000u /* SIGDN_URL */, &p); }
                     if (dhr == S_OK && p) {
-                        tt_read_guest_wstr(p, arg);
+                        tt_read_guest_wstr(p, aa->arg);
                         tt_CoTaskMemFree(p);
                     }
                 }
             }
         }
-        return launch_target(aumid, arg, processid);
+        return launch_target(aa->aumid, aa->arg, processid);
     }
 };
 

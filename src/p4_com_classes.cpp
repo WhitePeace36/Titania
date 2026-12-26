@@ -624,6 +624,41 @@ public:
     bool operator==(std::nullptr_t) const noexcept { return !h_; }
     bool operator!=(std::nullptr_t) const noexcept { return h_ != nullptr; }
     VarBoxNode *operator->() const noexcept { return h_; }
+    VarBoxNode *node() const noexcept { return h_; }
+    VarBoxNode *detach() noexcept { auto *r = h_; h_ = nullptr; return r; }
+};
+
+struct VarBoxPin {
+    VarBoxNode *h_ = nullptr;
+    tt::UnwindUndo undo_;
+    __attribute__((always_inline)) VarBoxPin()
+        : undo_(nullptr, [](void *p) { if (p) static_cast<VarBoxNode *>(p)->release(); }) {}
+    __attribute__((always_inline)) explicit VarBoxPin(VarBox &&box)
+        : h_(box.detach()),
+          undo_(static_cast<void *>(h_), [](void *p) { if (p) static_cast<VarBoxNode *>(p)->release(); }) {}
+    __attribute__((always_inline)) ~VarBoxPin()
+    {
+        undo_.end();
+        if (h_) h_->release();
+    }
+    void set(VarBox &&box)
+    {
+        VarBoxNode *old = h_;
+        h_ = box.detach();
+        undo_.held(h_);
+        if (old) old->release();
+    }
+    VarBox take() noexcept
+    {
+        VarBoxNode *r = h_;
+        h_ = nullptr;
+        undo_.held(nullptr);
+        return VarBox(r);
+    }
+    explicit operator bool() const noexcept { return h_ != nullptr; }
+    VarBoxNode *operator->() const noexcept { return h_; }
+    VarBoxPin(const VarBoxPin &) = delete;
+    VarBoxPin &operator=(const VarBoxPin &) = delete;
 };
 
 static VarBox adopt_var(VARIANT v)
@@ -5123,6 +5158,7 @@ public:
     }
     HRESULT WINAPI Append(BSTR name, LONG type, ADO_LONGPTR_ size, LONG attr, VARIANT value) override
     {
+        SelfPin pin(this);
         std::u16string nm;
         if (!safe_read_wstr(name, &nm, true)) return E_INVALIDARG;
         LONG eff_attr = (attr == -1 /* adFldUnspecified */) ? 0 : attr;
@@ -5132,8 +5168,12 @@ public:
         pthread_mutex_unlock(&mu_);
         auto *f = new (std::nothrow) ADOFieldObj(std::move(nm), type, size, eff_attr, 0, 0, owner, idx + 1, idx);
         if (!f) return E_OUTOFMEMORY;
+        std::u16string().swap(nm);
+        tt::UnwindUndo f_undo(f, [](void *q) { static_cast<ADOFieldObj *>(q)->Release(); });
         if (value.vt != VT_EMPTY && value.vt != VT_ERROR) f->put_Value(value);
+        f_undo.end();
         ComBox<ADOFieldObj> box = adopt_com(f);
+        if (!box) return E_OUTOFMEMORY;
         pthread_mutex_lock(&mu_);
         f->set_owner(rs_, items_.size() + 1, items_.size());
         items_.push_back(std::move(box));
@@ -6503,11 +6543,12 @@ public:
         if (!has_raw && st != 0 && pos >= 0 && (size_t)pos < mem_rows_.size() && fidx < mem_rows_[(size_t)pos].size())
             cell = mem_rows_[(size_t)pos][fidx];
         pthread_mutex_unlock(&mu_);
+        VarBoxPin cell_pin(std::move(cell));
 
         if (!has_raw) {
             if (st == 0) return AD_ERR_OBJECTCLOSED_;
             if (pos < 0 || (size_t)pos >= mem_rows_.size()) return AD_ERR_NOCURRENTREC_;
-            return cell ? tt_VariantCopy(v, &cell->v) : S_OK;
+            return cell_pin ? tt_VariantCopy(v, &cell_pin->v) : S_OK;
         }
 
         ComBox<IUnknown> raw;
@@ -6552,21 +6593,24 @@ public:
             VARIANT cp;
             HRESULT hr = safe_copy_variant_ind(&v, &cp);
             if (hr < 0) return hr;
+            VarBoxPin cp_pin(adopt_var(cp));
+            if (!cp_pin) return E_OUTOFMEMORY;
             LONG ft = f->ado_type();
-            if (ft == 3 /* adInteger */ && cp.vt != VT_I4 && cp.vt != VT_EMPTY && cp.vt != VT_NULL) {
+            if (ft == 3 /* adInteger */ && cp_pin->v.vt != VT_I4 && cp_pin->v.vt != VT_EMPTY && cp_pin->v.vt != VT_NULL) {
                 VARIANT coerced; tt_VariantInit(&coerced);
-                hr = tt_VariantChangeType(&coerced, &cp, 0, VT_I4);
-                tt_VariantClear(&cp);
+                hr = tt_VariantChangeType(&coerced, &cp_pin->v, 0, VT_I4);
                 if (hr < 0) return DB_E_ERRORSOCCURRED_;
-                cp = coerced;
+                cp_pin.set(adopt_var(coerced));
+                if (!cp_pin) return E_OUTOFMEMORY;
             }
-            VarBox nb = adopt_var(cp);
+            VarBox nb = cp_pin.take(), old;
             pthread_mutex_lock(&mu_);
             if (pos < 0 || (size_t)pos >= mem_rows_.size()) {
                 pthread_mutex_unlock(&mu_);
                 return AD_ERR_NOCURRENTREC_;
             }
             if (fidx >= mem_rows_[(size_t)pos].size()) mem_rows_[(size_t)pos].resize(fidx + 1);
+            old = std::move(mem_rows_[(size_t)pos][fidx]);
             mem_rows_[(size_t)pos][fidx] = std::move(nb);
             pthread_mutex_unlock(&mu_);
             return S_OK;
@@ -6650,7 +6694,8 @@ public:
         if (!c || !tt_mem_writable(c, sizeof(VARIANT))) return E_POINTER;
         tt_VariantInit(c);
         pthread_mutex_lock(&mu_); VarBox b = active_conn_; pthread_mutex_unlock(&mu_);
-        if (b && b->v.vt != VT_EMPTY) return tt_VariantCopy(c, &b->v);
+        VarBoxPin bp(std::move(b));
+        if (bp && bp->v.vt != VT_EMPTY) return tt_VariantCopy(c, &bp->v);
         c->vt = VT_DISPATCH;
         c->pdispVal = nullptr;
         return S_OK;
@@ -6842,7 +6887,8 @@ public:
         if (!s || !tt_mem_writable(s, sizeof(VARIANT))) return E_POINTER;
         tt_VariantInit(s);
         pthread_mutex_lock(&mu_); VarBox b = source_; pthread_mutex_unlock(&mu_);
-        return b ? tt_VariantCopy(s, &b->v) : S_OK;
+        VarBoxPin bp(std::move(b));
+        return bp ? tt_VariantCopy(s, &bp->v) : S_OK;
     }
     HRESULT WINAPI AddNew(VARIANT, VARIANT) override
     {
@@ -7422,7 +7468,8 @@ public:
         if (!c || !tt_mem_writable(c, sizeof(VARIANT))) return E_POINTER;
         tt_VariantInit(c);
         pthread_mutex_lock(&mu_); VarBox b = filter_; pthread_mutex_unlock(&mu_);
-        return b ? tt_VariantCopy(c, &b->v) : S_OK;
+        VarBoxPin bp(std::move(b));
+        return bp ? tt_VariantCopy(c, &bp->v) : S_OK;
     }
     HRESULT WINAPI put_Filter(VARIANT c) override
     {
@@ -7778,13 +7825,17 @@ public:
     HRESULT WINAPI get_ActiveCommand(IDispatch **cmd) override
     {
         if (!cmd || !tt_mem_writable(cmd, sizeof(void *))) return E_POINTER;
+        *cmd = nullptr;
         pthread_mutex_lock(&mu_); VarBox b = source_; pthread_mutex_unlock(&mu_);
-        if (b && b->v.vt == VT_DISPATCH && b->v.pdispVal) {
-            tt::com_addref_safe(b->v.pdispVal);
-            *cmd = b->v.pdispVal;
+        VarBoxPin bp(std::move(b));
+        if (bp && bp->v.vt == VT_DISPATCH && bp->v.pdispVal) {
+            if (!tt::com_addref_safe(bp->v.pdispVal)) return E_FAIL;
+            if (!tt_poke(cmd, bp->v.pdispVal)) {
+                tt::com_release_safe(bp->v.pdispVal);
+                return E_POINTER;
+            }
             return S_OK;
         }
-        *cmd = nullptr;
         return S_OK;
     }
     HRESULT WINAPI put_StayInSync(VARIANT_BOOL v) override { pthread_mutex_lock(&mu_); stay_in_sync_ = v ? VARIANT_TRUE : VARIANT_FALSE; pthread_mutex_unlock(&mu_); return S_OK; }
@@ -8045,30 +8096,37 @@ public:
 
 HRESULT WINAPI ADOFieldObj::get_Value(VARIANT *v)
 {
+    SelfPin pin(this);
     if (!v || !tt_mem_writable(v, sizeof(VARIANT))) return E_POINTER;
     pthread_mutex_lock(&mu_);
     ADORecordsetObj *rs = (rs_ && rs_->try_addref()) ? rs_ : nullptr;
     bool det = detached_;
     VarBox b = value_;
     pthread_mutex_unlock(&mu_);
+    VarBoxPin bp(std::move(b));
     if (det) { if (rs) rs->Release(); tt_VariantInit(v); return AD_ERR_OBJECTNOTSET_; }
     if (rs) {
+        tt::UnwindUndo rs_undo(rs, [](void *p) { static_cast<ADORecordsetObj *>(p)->Release(); });
         HRESULT hr = rs->field_get_value(this, v);
+        rs_undo.end();
         rs->Release();
         return hr;
     }
     tt_VariantInit(v);
-    return b ? tt_VariantCopy(v, &b->v) : S_OK;
+    return bp ? tt_VariantCopy(v, &bp->v) : S_OK;
 }
 HRESULT WINAPI ADOFieldObj::put_Value(VARIANT v)
 {
+    SelfPin pin(this);
     pthread_mutex_lock(&mu_);
     ADORecordsetObj *rs = (rs_ && rs_->try_addref()) ? rs_ : nullptr;
     bool det = detached_;
     pthread_mutex_unlock(&mu_);
     if (det) { if (rs) rs->Release(); return AD_ERR_OBJECTNOTSET_; }
     if (rs) {
+        tt::UnwindUndo rs_undo(rs, [](void *p) { static_cast<ADORecordsetObj *>(p)->Release(); });
         HRESULT hr = rs->field_put_value(this, v);
+        rs_undo.end();
         rs->Release();
         return hr;
     }
@@ -8076,6 +8134,7 @@ HRESULT WINAPI ADOFieldObj::put_Value(VARIANT v)
     HRESULT hr = safe_copy_variant_ind(&v, &cp);
     if (hr < 0) return hr;
     VarBox nb = adopt_var(cp), old;
+    if (!nb) return E_OUTOFMEMORY;
     pthread_mutex_lock(&mu_); old = std::move(value_); value_ = std::move(nb); pthread_mutex_unlock(&mu_);
     return S_OK;
 }
@@ -8132,14 +8191,17 @@ public:
         if (!v || !tt_mem_writable(v, sizeof(VARIANT))) return E_POINTER;
         tt_VariantInit(v);
         pthread_mutex_lock(&mu_); VarBox b = value_; pthread_mutex_unlock(&mu_);
-        return b ? tt_VariantCopy(v, &b->v) : S_OK;
+        VarBoxPin bp(std::move(b));
+        return bp ? tt_VariantCopy(v, &bp->v) : S_OK;
     }
     HRESULT WINAPI put_Value(VARIANT v) override
     {
+        SelfPin pin(this);
         VARIANT cp;
         HRESULT hr = safe_copy_variant_ind(&v, &cp);
         if (hr < 0) return hr;
         VarBox nb = adopt_var(cp), old;
+        if (!nb) return E_OUTOFMEMORY;
         pthread_mutex_lock(&mu_); old = std::move(value_); value_ = std::move(nb); pthread_mutex_unlock(&mu_);
         return S_OK;
     }
@@ -8736,19 +8798,25 @@ public:
         *param = nullptr;
         auto *p = new (std::nothrow) ADOParameterObj();
         if (!p) return E_OUTOFMEMORY;
+        tt::UnwindUndo p_undo(p, [](void *q) { static_cast<ADOParameterObj *>(q)->Release(); });
         HRESULT hr = S_OK;
         if (name) {
             hr = p->put_Name(name);
-            if (hr < 0) { p->Release(); return hr; }
+            if (hr < 0) { p_undo.end(); p->Release(); return hr; }
         }
         p->put_Type(type);
         p->put_Direction(dir);
         p->put_Size(size);
         if (value.vt != VT_EMPTY && value.vt != VT_ERROR) {
             hr = p->put_Value(value);
-            if (hr < 0) { p->Release(); return hr; }
+            if (hr < 0) { p_undo.end(); p->Release(); return hr; }
         }
-        *param = p;
+        if (!tt_poke(param, static_cast<_Parameter_ *>(p))) {
+            p_undo.end();
+            p->Release();
+            return E_POINTER;
+        }
+        p_undo.end();
         return S_OK;
     }
     HRESULT WINAPI get_Parameters(IUnknown **o) override
@@ -8851,7 +8919,8 @@ public:
         if (!c || !tt_mem_writable(c, sizeof(VARIANT))) return E_POINTER;
         tt_VariantInit(c);
         pthread_mutex_lock(&mu_); VarBox b = active_conn_; pthread_mutex_unlock(&mu_);
-        return b ? tt_VariantCopy(c, &b->v) : S_OK;
+        VarBoxPin bp(std::move(b));
+        return bp ? tt_VariantCopy(c, &bp->v) : S_OK;
     }
     HRESULT WINAPI put_ActiveConnection(BSTR s) override
     {
@@ -8879,7 +8948,8 @@ public:
         if (!s || !tt_mem_writable(s, sizeof(VARIANT))) return E_POINTER;
         tt_VariantInit(s);
         pthread_mutex_lock(&mu_); VarBox b = source_; pthread_mutex_unlock(&mu_);
-        return b ? tt_VariantCopy(s, &b->v) : S_OK;
+        VarBoxPin bp(std::move(b));
+        return bp ? tt_VariantCopy(s, &bp->v) : S_OK;
     }
     HRESULT WINAPI put_Source(BSTR s) override
     {
@@ -11975,13 +12045,34 @@ class MsdasqlObj final : public tt::Com<MsdasqlObj, IDBInitialize_> {
             pthread_mutex_lock(&p_->mu_);
             VarBox b = p_->prop_vals_[idx];
             pthread_mutex_unlock(&p_->mu_);
-            if (b) {
+            VarBoxPin bp(std::move(b));
+            if (bp) {
                 tt_VariantInit(out);
-                return tt_VariantCopy(out, &b->v);
+                return tt_VariantCopy(out, &bp->v);
             }
             init_default_prop_value(tbl[idx].id, out);
             return S_OK;
         }
+        struct PropSetsGuard {
+            DBPROPSET_ *sets = nullptr;
+            ULONG count = 0;
+            static void undo(void *p)
+            {
+                auto *g = static_cast<PropSetsGuard *>(p);
+                if (!g) return;
+                if (g->sets) {
+                    for (ULONG k = 0; k < g->count; k++) {
+                        if (g->sets[k].rgProperties) {
+                            for (ULONG j = 0; j < g->sets[k].cProperties; j++)
+                                tt_VariantClear(&g->sets[k].rgProperties[j].vValue);
+                            tt_CoTaskMemFree(g->sets[k].rgProperties);
+                        }
+                    }
+                    tt_CoTaskMemFree(g->sets);
+                }
+                delete g;
+            }
+        };
     public:
         explicit PropsTearOff(MsdasqlObj *p) : p_(p) {}
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
@@ -11989,6 +12080,7 @@ class MsdasqlObj final : public tt::Com<MsdasqlObj, IDBInitialize_> {
         ULONG WINAPI Release() override { return p_->Release(); }
         HRESULT WINAPI GetProperties(ULONG cPropIDSets, const void *rgPropIDSets, ULONG *pc, void **prg) override
         {
+            SelfPin pin(p_);
             if (!pc || !prg) return E_INVALIDARG;
             if (!tt_mem_writable(pc, sizeof(ULONG)) || !tt_mem_writable(prg, sizeof(void *))) return E_POINTER;
             *pc = 0;
@@ -11999,86 +12091,113 @@ class MsdasqlObj final : public tt::Com<MsdasqlObj, IDBInitialize_> {
                 DBPROPSET_ *set = (DBPROPSET_ *)tt_CoTaskMemAlloc(sizeof(DBPROPSET_));
                 size_t props_sz = sizeof(DBPROP_) * kDbInitCount;
                 DBPROP_ *props = (DBPROP_ *)tt_CoTaskMemAlloc(props_sz);
-                if (!set || !props) {
+                auto *guard = new (std::nothrow) PropSetsGuard{ set, 1 };
+                if (!set || !props || !guard) {
+                    delete guard;
                     if (set) tt_CoTaskMemFree(set);
                     if (props) tt_CoTaskMemFree(props);
                     return E_OUTOFMEMORY;
                 }
                 memset(set, 0, sizeof(DBPROPSET_));
                 memset(props, 0, props_sz);
+                set->rgProperties = props;
+                set->cProperties = kDbInitCount;
+                set->guidPropertySet = DBPROPSET_DBINIT_;
+                tt::UnwindUndo g_undo(guard, PropSetsGuard::undo);
                 for (ULONG i = 0; i < kDbInitCount; i++) {
                     props[i].dwPropertyID = tbl[i].id;
                     props[i].dwOptions = 0;
                     props[i].dwStatus = 0;
                     fill_prop_value((int)i, &props[i].vValue);
                 }
-                set->rgProperties = props;
-                set->cProperties = kDbInitCount;
-                set->guidPropertySet = DBPROPSET_DBINIT_;
-                *pc = 1;
-                *prg = set;
+                if (!tt_poke(pc, (ULONG)1) || !tt_poke(prg, (void *)set)) {
+                    tt_poke(pc, (ULONG)0);
+                    g_undo.end();
+                    PropSetsGuard::undo(guard);
+                    return E_POINTER;
+                }
+                g_undo.end();
+                delete guard;
                 return S_OK;
             }
 
             if (!rgPropIDSets || cPropIDSets > 1024 ||
                 !tt_mem_readable(rgPropIDSets, cPropIDSets * sizeof(DBPROPIDSET_)))
                 return E_INVALIDARG;
+            struct PropIdSetSnap { GUID guid; std::vector<DWORD> ids; };
+            auto *snap = new (std::nothrow) std::vector<PropIdSetSnap>();
+            if (!snap) return E_OUTOFMEMORY;
+            tt::UnwindUndo snap_undo(snap, [](void *q) { delete static_cast<std::vector<PropIdSetSnap> *>(q); });
             const DBPROPIDSET_ *in_sets = (const DBPROPIDSET_ *)rgPropIDSets;
-            size_t out_sets_sz = sizeof(DBPROPSET_) * cPropIDSets;
-            DBPROPSET_ *out_sets = (DBPROPSET_ *)tt_CoTaskMemAlloc(out_sets_sz);
-            if (!out_sets) return E_OUTOFMEMORY;
-            memset(out_sets, 0, out_sets_sz);
-
-            auto free_all = [&](ULONG up_to) {
-                for (ULONG k = 0; k < up_to; k++) {
-                    if (out_sets[k].rgProperties) {
-                        for (ULONG j = 0; j < out_sets[k].cProperties; j++)
-                            tt_VariantClear(&out_sets[k].rgProperties[j].vValue);
-                        tt_CoTaskMemFree(out_sets[k].rgProperties);
-                    }
-                }
-                tt_CoTaskMemFree(out_sets);
-            };
-
-            bool any_ok = false, any_err = false;
+            snap->reserve(cPropIDSets);
             for (ULONG s = 0; s < cPropIDSets; s++) {
                 DBPROPIDSET_ in{};
                 memcpy(&in, &in_sets[s], sizeof(in));
-                out_sets[s].guidPropertySet = in.guidPropertySet;
-                bool is_dbinit = (in.guidPropertySet == DBPROPSET_DBINIT_);
-                if (in.cPropertyIDs == 0) {
+                PropIdSetSnap item{ in.guidPropertySet, {} };
+                if (in.cPropertyIDs > 0) {
+                    if (!in.rgPropertyIDs || in.cPropertyIDs > 4096 ||
+                        !tt_mem_readable(in.rgPropertyIDs, in.cPropertyIDs * sizeof(DWORD))) {
+                        snap_undo.end();
+                        delete snap;
+                        return E_INVALIDARG;
+                    }
+                    item.ids.assign(in.rgPropertyIDs, in.rgPropertyIDs + in.cPropertyIDs);
+                }
+                snap->push_back(std::move(item));
+            }
+
+            size_t out_sets_sz = sizeof(DBPROPSET_) * cPropIDSets;
+            DBPROPSET_ *out_sets = (DBPROPSET_ *)tt_CoTaskMemAlloc(out_sets_sz);
+            auto *guard = new (std::nothrow) PropSetsGuard{ out_sets, cPropIDSets };
+            if (!out_sets || !guard) {
+                delete guard;
+                if (out_sets) tt_CoTaskMemFree(out_sets);
+                snap_undo.end();
+                delete snap;
+                return E_OUTOFMEMORY;
+            }
+            memset(out_sets, 0, out_sets_sz);
+            tt::UnwindUndo g_undo(guard, PropSetsGuard::undo);
+
+            bool any_ok = false, any_err = false;
+            for (ULONG s = 0; s < cPropIDSets; s++) {
+                const auto &in = (*snap)[s];
+                out_sets[s].guidPropertySet = in.guid;
+                bool is_dbinit = (in.guid == DBPROPSET_DBINIT_);
+                if (in.ids.empty()) {
                     if (is_dbinit) {
                         size_t props_sz = sizeof(DBPROP_) * kDbInitCount;
                         DBPROP_ *props = (DBPROP_ *)tt_CoTaskMemAlloc(props_sz);
-                        if (!props) { free_all(s); return E_OUTOFMEMORY; }
+                        if (!props) {
+                            g_undo.end(); PropSetsGuard::undo(guard);
+                            snap_undo.end(); delete snap;
+                            return E_OUTOFMEMORY;
+                        }
                         memset(props, 0, props_sz);
+                        out_sets[s].rgProperties = props;
+                        out_sets[s].cProperties = kDbInitCount;
                         for (ULONG i = 0; i < kDbInitCount; i++) {
                             props[i].dwPropertyID = tbl[i].id;
                             props[i].dwStatus = 0;
                             fill_prop_value((int)i, &props[i].vValue);
                         }
-                        out_sets[s].rgProperties = props;
-                        out_sets[s].cProperties = kDbInitCount;
                         any_ok = true;
-                    } else {
-                        out_sets[s].rgProperties = nullptr;
-                        out_sets[s].cProperties = 0;
                     }
                     continue;
                 }
-                if (!in.rgPropertyIDs || in.cPropertyIDs > 4096 ||
-                    !tt_mem_readable(in.rgPropertyIDs, in.cPropertyIDs * sizeof(DWORD))) {
-                    free_all(s);
-                    return E_INVALIDARG;
-                }
-                size_t props_sz = sizeof(DBPROP_) * in.cPropertyIDs;
+                ULONG cnt = (ULONG)in.ids.size();
+                size_t props_sz = sizeof(DBPROP_) * cnt;
                 DBPROP_ *props = (DBPROP_ *)tt_CoTaskMemAlloc(props_sz);
-                if (!props) { free_all(s); return E_OUTOFMEMORY; }
+                if (!props) {
+                    g_undo.end(); PropSetsGuard::undo(guard);
+                    snap_undo.end(); delete snap;
+                    return E_OUTOFMEMORY;
+                }
                 memset(props, 0, props_sz);
                 out_sets[s].rgProperties = props;
-                out_sets[s].cProperties = in.cPropertyIDs;
-                for (ULONG i = 0; i < in.cPropertyIDs; i++) {
-                    DWORD pid = in.rgPropertyIDs[i];
+                out_sets[s].cProperties = cnt;
+                for (ULONG i = 0; i < cnt; i++) {
+                    DWORD pid = in.ids[i];
                     props[i].dwPropertyID = pid;
                     tt_VariantInit(&props[i].vValue);
                     int idx = is_dbinit ? find_prop_idx(pid) : -1;
@@ -12092,8 +12211,16 @@ class MsdasqlObj final : public tt::Com<MsdasqlObj, IDBInitialize_> {
                     }
                 }
             }
-            *pc = cPropIDSets;
-            *prg = out_sets;
+            snap_undo.end();
+            delete snap;
+            if (!tt_poke(pc, cPropIDSets) || !tt_poke(prg, (void *)out_sets)) {
+                tt_poke(pc, (ULONG)0);
+                g_undo.end();
+                PropSetsGuard::undo(guard);
+                return E_POINTER;
+            }
+            g_undo.end();
+            delete guard;
             if (!any_err) return S_OK;
             return any_ok ? DB_S_ERRORSOCCURRED_ : DB_E_ERRORSOCCURRED_;
         }
@@ -12151,34 +12278,63 @@ class MsdasqlObj final : public tt::Com<MsdasqlObj, IDBInitialize_> {
         }
         HRESULT WINAPI SetProperties(ULONG cPropSets, void *rgPropSets) override
         {
+            SelfPin pin(p_);
             if (cPropSets == 0) return S_OK;
             if (!rgPropSets || cPropSets > 1024 || !tt_mem_readable(rgPropSets, cPropSets * sizeof(DBPROPSET_)))
                 return E_INVALIDARG;
+            struct SetItem { DWORD pid; VARIANT val; DWORD *status_ptr; };
+            auto *items = new (std::nothrow) std::vector<SetItem>();
+            if (!items) return E_OUTOFMEMORY;
+            tt::UnwindUndo items_undo(items, [](void *q) { delete static_cast<std::vector<SetItem> *>(q); });
             DBPROPSET_ *sets = (DBPROPSET_ *)rgPropSets;
             for (ULONG s = 0; s < cPropSets; s++) {
                 DBPROPSET_ ps{};
                 memcpy(&ps, &sets[s], sizeof(ps));
                 if (ps.cProperties == 0) continue;
                 if (!ps.rgProperties || ps.cProperties > 4096 ||
-                    !tt_mem_writable(ps.rgProperties, ps.cProperties * sizeof(DBPROP_)))
+                    !tt_mem_writable(ps.rgProperties, ps.cProperties * sizeof(DBPROP_))) {
+                    items_undo.end();
+                    delete items;
                     return E_INVALIDARG;
+                }
                 if (!(ps.guidPropertySet == DBPROPSET_DBINIT_)) continue;
                 for (ULONG i = 0; i < ps.cProperties; i++) {
-                    DWORD pid = ps.rgProperties[i].dwPropertyID;
-                    int idx = find_prop_idx(pid);
-                    if (idx < 0) { ps.rgProperties[i].dwStatus = 1; continue; }
-                    VARIANT cp;
-                    if (safe_copy_variant_ind(&ps.rgProperties[i].vValue, &cp) >= 0) {
-                        VarBox nb = adopt_var(cp), old;
-                        if (!nb) return E_OUTOFMEMORY;
-                        pthread_mutex_lock(&p_->mu_);
-                        old = std::move(p_->prop_vals_[idx]);
-                        p_->prop_vals_[idx] = std::move(nb);
-                        pthread_mutex_unlock(&p_->mu_);
-                        ps.rgProperties[i].dwStatus = 0;
+                    DBPROP_ pr{};
+                    memcpy(&pr, &ps.rgProperties[i], sizeof(pr));
+                    items->push_back({ pr.dwPropertyID, pr.vValue, &ps.rgProperties[i].dwStatus });
+                }
+            }
+            for (const auto &it : *items) {
+                int idx = find_prop_idx(it.pid);
+                if (idx < 0) {
+                    if (!tt_poke(it.status_ptr, (DWORD)1)) {
+                        items_undo.end();
+                        delete items;
+                        return E_POINTER;
+                    }
+                    continue;
+                }
+                VARIANT cp;
+                if (safe_copy_variant_ind(&it.val, &cp) >= 0) {
+                    VarBox nb = adopt_var(cp), old;
+                    if (!nb) {
+                        items_undo.end();
+                        delete items;
+                        return E_OUTOFMEMORY;
+                    }
+                    pthread_mutex_lock(&p_->mu_);
+                    old = std::move(p_->prop_vals_[idx]);
+                    p_->prop_vals_[idx] = std::move(nb);
+                    pthread_mutex_unlock(&p_->mu_);
+                    if (!tt_poke(it.status_ptr, (DWORD)0)) {
+                        items_undo.end();
+                        delete items;
+                        return E_POINTER;
                     }
                 }
             }
+            items_undo.end();
+            delete items;
             return S_OK;
         }
     };
@@ -15640,6 +15796,7 @@ class SpObjectTokenEnumObj final : public tt::Com<SpObjectTokenEnumObj, ISpObjec
         }
         HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *, UINT *) override
         {
+            SelfPin pin(p_);
             if (res && !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
             if (res) tt_VariantInit(res);
             if (id == 1 && (flags & DISPATCH_PROPERTYGET_)) {
@@ -16682,6 +16839,7 @@ class SpObjectTokenObj final : public tt::Com<SpObjectTokenObj, ISpObjectToken_>
         }
         HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *, UINT *) override
         {
+            SelfPin pin(p_);
             if (res && !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
             if (res) tt_VariantInit(res);
             if (id == 1 && (flags & DISPATCH_PROPERTYGET_)) {
@@ -18935,6 +19093,7 @@ class SpVoiceObj final : public ISpVoice_ {
         }
         HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *, UINT *) override
         {
+            SelfPin pin(p_);
             if (res && !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
             if (res) tt_VariantInit(res);
             DISPPARAMS dpc{};
@@ -18979,7 +19138,6 @@ class SpVoiceObj final : public ISpVoice_ {
                 }
             }
             if (id == 2 && (flags & 0x2u)) { /* Voice (get) */
-                SelfPin pin(p_);
                 IUnknown *v = nullptr;
                 HRESULT hr = get_Voice(&v);
                 if (hr < 0 || !v) return hr;
@@ -19008,30 +19166,32 @@ class SpVoiceObj final : public ISpVoice_ {
                 VARIANT v;
                 HRESULT hr = safe_copy_variant_ind(&dpc.rgvarg[0], &v);
                 if (hr < 0) return hr;
-                if (v.vt != VT_DISPATCH && v.vt != VT_UNKNOWN) { tt_VariantClear(&v); return DISP_E_TYPEMISMATCH; }
-                hr = putref_Voice(v.punkVal);
-                tt_VariantClear(&v);
-                return hr;
+                VarBoxPin vp(adopt_var(v));
+                if (!vp) return E_OUTOFMEMORY;
+                if (vp->v.vt != VT_DISPATCH && vp->v.vt != VT_UNKNOWN) return DISP_E_TYPEMISMATCH;
+                return putref_Voice(vp->v.punkVal);
             }
             if (id == 12 && (flags & 0x1u)) { /* Speak(Text, [Flags]) -- rgvarg is reversed */
                 if (!has_dp || dpc.cArgs < 1 || dpc.cArgs > 2 || !dpc.rgvarg ||
                     !tt_mem_readable(dpc.rgvarg, dpc.cArgs * sizeof(VARIANT))) return DISP_E_BADPARAMCOUNT_;
-                VARIANT vt, vf;
+                VARIANT vt;
                 HRESULT hr = safe_copy_variant_ind(&dpc.rgvarg[dpc.cArgs - 1], &vt);
                 if (hr < 0) return hr;
+                VarBoxPin vtp(adopt_var(vt));
+                if (!vtp) return E_OUTOFMEMORY;
                 DWORD fl = 0;
                 if (dpc.cArgs == 2) {
+                    VARIANT vf;
                     hr = safe_copy_variant_ind(&dpc.rgvarg[0], &vf);
-                    if (hr < 0) { tt_VariantClear(&vt); return hr; }
+                    if (hr < 0) return hr;
                     if (vf.vt == VT_I4 || vf.vt == VT_UI4) fl = (DWORD)vf.lVal;
                     else if (vf.vt == VT_I2) fl = (DWORD)(LONG)vf.iVal;
                     else hr = DISP_E_TYPEMISMATCH;
                     tt_VariantClear(&vf);
                 }
-                if (hr >= 0 && vt.vt != VT_BSTR) hr = DISP_E_TYPEMISMATCH;
+                if (hr >= 0 && vtp->v.vt != VT_BSTR) hr = DISP_E_TYPEMISMATCH;
                 LONG num = 0;
-                if (hr >= 0) hr = Speak(vt.bstrVal, fl, &num);
-                tt_VariantClear(&vt);
+                if (hr >= 0) hr = Speak(vtp->v.bstrVal, fl, &num);
                 if (hr >= 0 && res) {
                     VARIANT tv; tt_VariantInit(&tv);
                     tv.vt = VT_I4; tv.lVal = num;
@@ -19043,25 +19203,34 @@ class SpVoiceObj final : public ISpVoice_ {
             if (id == 15 && (flags & 0x1u)) return Resume();
             if (id == 17 && (flags & 0x1u)) {
                 BSTR req = nullptr, opt = nullptr;
-                VARIANT vreq, vopt;
-                tt_VariantInit(&vreq); tt_VariantInit(&vopt);
+                VarBoxPin vreq_pin, vopt_pin;
                 if (has_dp && dpc.cArgs > 0) {
                     size_t bytes = 0;
                     if (!tt::checked_mul((size_t)dpc.cArgs, sizeof(VARIANT), &bytes) || !dpc.rgvarg ||
                         !tt_mem_readable(dpc.rgvarg, bytes)) return E_POINTER;
                     if (dpc.cArgs >= 2) {
-                        if (safe_copy_variant_ind(&dpc.rgvarg[1], &vreq) >= 0 && vreq.vt == VT_BSTR) req = vreq.bstrVal;
-                        if (safe_copy_variant_ind(&dpc.rgvarg[0], &vopt) >= 0 && vopt.vt == VT_BSTR) opt = vopt.bstrVal;
+                        VARIANT vr, vo;
+                        if (safe_copy_variant_ind(&dpc.rgvarg[1], &vr) >= 0) {
+                            vreq_pin.set(adopt_var(vr));
+                            if (vreq_pin && vreq_pin->v.vt == VT_BSTR) req = vreq_pin->v.bstrVal;
+                        }
+                        if (safe_copy_variant_ind(&dpc.rgvarg[0], &vo) >= 0) {
+                            vopt_pin.set(adopt_var(vo));
+                            if (vopt_pin && vopt_pin->v.vt == VT_BSTR) opt = vopt_pin->v.bstrVal;
+                        }
                     } else {
-                        if (safe_copy_variant_ind(&dpc.rgvarg[0], &vreq) >= 0 && vreq.vt == VT_BSTR) req = vreq.bstrVal;
+                        VARIANT vr;
+                        if (safe_copy_variant_ind(&dpc.rgvarg[0], &vr) >= 0) {
+                            vreq_pin.set(adopt_var(vr));
+                            if (vreq_pin && vreq_pin->v.vt == VT_BSTR) req = vreq_pin->v.bstrVal;
+                        }
                     }
                 }
                 IUnknown *toks = nullptr;
                 HRESULT hr = GetVoices(req, opt, &toks);
-                tt_VariantClear(&vreq);
-                tt_VariantClear(&vopt);
+                vreq_pin.set(VarBox{});
+                vopt_pin.set(VarBox{});
                 if (hr >= 0 && toks) {
-                    SelfPin pin(p_);
                     if (!tt_probe_com_slots(toks, {})) return E_FAIL;
                     tt::CallRefs refs;
                     hold_com_safe(refs, toks);

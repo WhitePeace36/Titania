@@ -398,6 +398,20 @@ struct SelfPin {
 };
 
 template <class T>
+struct UnwindBox {
+    T *p_;
+    tt::UnwindUndo undo_;
+    __attribute__((always_inline)) explicit UnwindBox(T *p)
+        : p_(p), undo_(static_cast<void *>(p), [](void *q) { delete static_cast<T *>(q); }) {}
+    __attribute__((always_inline)) ~UnwindBox() { undo_.end(); delete p_; }
+    T *operator->() const noexcept { return p_; }
+    T &operator*() const noexcept { return *p_; }
+    explicit operator bool() const noexcept { return p_ != nullptr; }
+    UnwindBox(const UnwindBox &) = delete;
+    UnwindBox &operator=(const UnwindBox &) = delete;
+};
+
+template <class T>
 struct GuestRefPin {
     GuestRef<T> *ref_;
     tt::UnwindUndo undo_;
@@ -2535,7 +2549,8 @@ public:
     {
         if (dwFlags != 0) return DPNERR_INVALIDFLAGS_;
         auto &st = dp8_tp_state();
-        std::vector<std::pair<DWORD, DWORD>> to_destroy;
+        UnwindBox<std::vector<std::pair<DWORD, DWORD>>> to_destroy(new (std::nothrow) std::vector<std::pair<DWORD, DWORD>>());
+        if (!to_destroy) return E_OUTOFMEMORY;
         void *uctx = nullptr;
         HRESULT (WINAPI *h)(void *, DWORD, void *) = nullptr;
         {
@@ -2543,9 +2558,9 @@ public:
             if (!st.initialized) return DPNERR_UNINITIALIZED_;
             auto it0 = st.proc_threads.find(0u);
             DWORD p0 = (it0 != st.proc_threads.end()) ? it0->second : st.default_threads;
-            if (p0 > 0) to_destroy.push_back({ 0u, p0 });
+            if (p0 > 0) to_destroy->push_back({ 0u, p0 });
             for (const auto &kv : st.proc_threads) {
-                if (kv.first != 0u && kv.second > 0) to_destroy.push_back({ kv.first, kv.second });
+                if (kv.first != 0u && kv.second > 0) to_destroy->push_back({ kv.first, kv.second });
             }
             uctx = st.user_ctx;
             h = st.handler;
@@ -2557,7 +2572,7 @@ public:
         }
         if (h && tt_code_callable((const void *)h)) {
             tt::AppCall app;
-            for (const auto &kv : to_destroy) {
+            for (const auto &kv : *to_destroy) {
                 for (DWORD i = 0; i < kv.second; i++) {
                     DPNMSG_DESTROY_THREAD_ msg = { sizeof(msg), kv.first, uctx };
                     h(uctx, 0xFFFF0018u /* DPN_MSGID_DESTROY_THREAD */, &msg);
@@ -2595,7 +2610,8 @@ public:
         if (dwNumThreads > kMaxThreadsPerProc) return DPNERR_INVALIDPARAM_;
         auto &st = dp8_tp_state();
         struct Delta { DWORD proc_id; DWORD old_n; DWORD new_n; };
-        std::vector<Delta> deltas;
+        UnwindBox<std::vector<Delta>> deltas(new (std::nothrow) std::vector<Delta>());
+        if (!deltas) return E_OUTOFMEMORY;
         void *uctx = nullptr;
         HRESULT (WINAPI *h)(void *, DWORD, void *) = nullptr;
         {
@@ -2604,9 +2620,9 @@ public:
             if (dwProcessorNum == kAllProcs) {
                 auto it0 = st.proc_threads.find(0u);
                 DWORD p0 = (it0 != st.proc_threads.end()) ? it0->second : st.default_threads;
-                deltas.push_back({ 0u, p0, dwNumThreads });
+                deltas->push_back({ 0u, p0, dwNumThreads });
                 for (const auto &kv : st.proc_threads) {
-                    if (kv.first != 0u) deltas.push_back({ kv.first, kv.second, dwNumThreads });
+                    if (kv.first != 0u) deltas->push_back({ kv.first, kv.second, dwNumThreads });
                 }
                 st.default_threads = dwNumThreads;
                 st.proc_threads.clear();
@@ -2614,14 +2630,14 @@ public:
                 auto it = st.proc_threads.find(dwProcessorNum);
                 DWORD old_n = (it != st.proc_threads.end()) ? it->second : st.default_threads;
                 st.proc_threads[dwProcessorNum] = dwNumThreads;
-                deltas.push_back({ dwProcessorNum, old_n, dwNumThreads });
+                deltas->push_back({ dwProcessorNum, old_n, dwNumThreads });
             }
             uctx = st.user_ctx;
             h = st.handler;
         }
         if (h && tt_code_callable((const void *)h)) {
             tt::AppCall app;
-            for (const auto &d : deltas) {
+            for (const auto &d : *deltas) {
                 if (d.new_n > d.old_n) {
                     for (DWORD i = d.old_n; i < d.new_n; i++) {
                         DPNMSG_CREATE_THREAD_ msg = { sizeof(msg), 0, d.proc_id, uctx };
@@ -7791,20 +7807,21 @@ public:
         *resid = 0;
         SelfPin pin(this);
         GuestRef<IDispenserDriver_> *drv = nullptr;
-        std::vector<DWORD_PTR> cands;
+        UnwindBox<std::vector<DWORD_PTR>> cands(new (std::nothrow) std::vector<DWORD_PTR>());
+        if (!cands) return E_OUTOFMEMORY;
         {
             tt::ScopedLock lk(mu_);
             if (closed_) return (HRESULT)0x8000FFFFu /* E_UNEXPECTED */;
             drv = driver_;
             if (!drv) return E_FAIL;
             drv->grab();
-            cands.assign(res_pool_.rbegin(), res_pool_.rend());
+            cands->assign(res_pool_.rbegin(), res_pool_.rend());
         }
         GuestRefPin drv_pin(drv);
         /* Rate pooled resources LIFO; stop early on a perfect rating (100) */
         DWORD best_rating = 0;
         DWORD_PTR best_res = 0;
-        for (DWORD_PTR cand : cands) {
+        for (DWORD_PTR cand : *cands) {
             DWORD rating = 0;
             HRESULT rhr = E_FAIL;
             { tt::AppCall app; rhr = drv->ptr_->RateResource(typeid_, cand, FALSE, &rating); }
@@ -7938,17 +7955,19 @@ public:
             if (it != tracked_s_.end()) tracked_s_.erase(it);
             if (value && driver_) { drv = driver_; drv->grab(); }
         }
+        std::u16string().swap(s);
         if (drv) { GuestRefPin drv_pin(drv); tt::AppCall app; drv->ptr_->DestroyResourceS(resid); }
         return S_OK;
     }
     HRESULT WINAPI Close() override
     {
-        std::vector<DWORD_PTR> pool;
+        UnwindBox<std::vector<DWORD_PTR>> pool(new (std::nothrow) std::vector<DWORD_PTR>());
+        if (!pool) return E_OUTOFMEMORY;
         GuestRef<IDispenserDriver_> *drv = nullptr;
         {
             tt::ScopedLock lk(mu_);
             closed_ = true;
-            pool.swap(res_pool_);
+            pool->swap(res_pool_);
             active_.clear();
             tracked_.clear();
             tracked_s_.clear();
@@ -7957,7 +7976,7 @@ public:
         }
         if (drv) {
             GuestRefPin drv_pin(drv);
-            for (DWORD_PTR r : pool) { tt::AppCall app; drv->ptr_->DestroyResource(r); }
+            for (DWORD_PTR r : *pool) { tt::AppCall app; drv->ptr_->DestroyResource(r); }
         }
         return S_OK;
     }
@@ -8292,6 +8311,7 @@ public:
     {
         if (!pmkOther) return S_FALSE;
         if (!tt_probe_com_iface(pmkOther, 4, true)) return E_INVALIDARG;
+        SelfPin pin(this);
         GUID g = {};
         HRESULT hr = E_FAIL;
         { tt::AppCall app; hr = pmkOther->GetClassID(&g); }

@@ -7215,6 +7215,7 @@ run "test_h16_abi_str_1440 (Hunt-16 Sibling ABI/Stream/SharedPtr: SIB-H16STR-1 m
 run "test_h16i_shl_1440 (Hunt-16 P4C Shell/Explorer/ShCore/MSI: H16I-1/2/3/6/7/8/9/10/13, SIB-H16STR-2/3)" "TEST_H16I_SHL_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h16i_shl_1440.exe
 run "test_h16_urlmon_sh_1440 (Hunt-16 urlmon/msi/shdocvw/d3dkmt: H16I-5 UriObj tear-off SelfPin, SIB-H16SP-1 SEH stack-pin leaks, H16I-9 <4KiB stack guards, SIB-H16SA-2 D3DKMTShareObjects SD TOCTOU)" "TEST_H16_URLMON_SH_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h16_urlmon_sh_1440.exe
 run "test_h16k_wic_1440 (Hunt-16 P5A WIC/Print/t2embed/usp10: H16K-1/2/9/12/13)" "TEST_H16K_WIC_1440 OK" env TITANIA_PRINT_CUPS=0 WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h16k_wic_1440.exe
+run "test_h16m_ado_1440 (Hunt-16 P5C ADO/OLEDB/Speech/COM/UI/MAPI/SCard/ODBC: H16M-3/4/5/6/7/10/12/13/14/15/16)" "TEST_H16M_ADO_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h16m_ado_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
