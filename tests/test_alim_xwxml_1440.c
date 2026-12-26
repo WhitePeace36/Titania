@@ -27,8 +27,11 @@
 #include <oleauto.h>
 #include <initguid.h>
 #include <mshtml.h>
+#include <dispex.h>
+#include <exdisp.h>
 #include <msxml6.h>
 #include <webservices.h>
+#include <psapi.h>
 #include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -151,6 +154,32 @@ static void test_gdi_beginpaint(void)
         hdc = BeginPaint(hw_own, &ps);
         CHECK(hdc != NULL, "CS_OWNDC post-unwind BeginPaint failed");
         if (hdc) EndPaint(hw_own, &ps);
+
+        /* 1d (R1 #1): Invalid-ps BeginPaint unwind must NOT clobber active CS_OWNDC in_paint/clip */
+        RECT part = { 0, 0, 16, 16 };
+        g_bp_mode = 1;
+        InvalidateRect(hw_own, &part, FALSE);
+        hdc = BeginPaint(hw_own, &ps);
+        CHECK(hdc != NULL, "CS_OWNDC active BeginPaint failed");
+        if (hdc) {
+            RECT cb1 = { 0, 0, 0, 0 }, cb2 = { 0, 0, 0, 0 };
+            GetClipBox(hdc, &cb1);
+            CHECK(cb1.right == 16 && cb1.bottom == 16,
+                  "CS_OWNDC active clip expected 16x16, got (%ld,%ld,%ld,%ld)",
+                  cb1.left, cb1.top, cb1.right, cb1.bottom);
+            InvalidateRect(hw_own, &part, TRUE);
+            g_bp_mode = 2;
+            if (setjmp(g_bp_jmp) == 0) {
+                BeginPaint(hw_own, NULL);
+                CHECK(0, "nested BeginPaint(NULL) should have unwound");
+            }
+            g_bp_mode = 0;
+            GetClipBox(hdc, &cb2);
+            CHECK(cb2.right == 16 && cb2.bottom == 16,
+                  "R1 #1 nested BeginPaint(NULL) unwind clobbered active CS_OWNDC clip: (%ld,%ld,%ld,%ld)",
+                  cb2.left, cb2.top, cb2.right, cb2.bottom);
+            EndPaint(hw_own, &ps);
+        }
         DestroyWindow(hw_own);
     }
 
@@ -457,6 +486,57 @@ static void test_mshtml_dom(void)
                       "SIB-ALIM-17 attr #299 missing/wrong hr=0x%08lx vt=%u val=%ls",
                       (unsigned long)hr, (unsigned)v.vt, (v.vt == VT_BSTR && v.bstrVal) ? v.bstrVal : L"(null)");
                 VariantClear(&v);
+
+                /* 3a2 (R1 #4): >4096-WCHAR attribute name set/get/remove */
+                {
+                    const UINT nlen = 5000;
+                    BSTR lname = SysAllocStringLen(NULL, nlen);
+                    BSTR lval  = SysAllocString(L"long_attr_ok");
+                    if (lname && lval) {
+                        for (UINT i = 0; i < nlen; i++) lname[i] = L'k';
+                        lname[nlen] = 0;
+                        VARIANT sv; VariantInit(&sv); sv.vt = VT_BSTR; sv.bstrVal = lval;
+                        hr = IHTMLElement_setAttribute(el, lname, sv, 0);
+                        CHECK(hr == S_OK, "R1 #4 setAttribute 5000-WCHAR hr=0x%08lx", (unsigned long)hr);
+                        VARIANT gv; VariantInit(&gv);
+                        hr = IHTMLElement_getAttribute(el, lname, 0, &gv);
+                        CHECK(hr == S_OK && gv.vt == VT_BSTR && gv.bstrVal && wcscmp(gv.bstrVal, L"long_attr_ok") == 0,
+                              "R1 #4 getAttribute 5000-WCHAR hr=0x%08lx vt=%u", (unsigned long)hr, (unsigned)gv.vt);
+                        VariantClear(&gv);
+                        VARIANT_BOOL rem = VARIANT_FALSE;
+                        hr = IHTMLElement_removeAttribute(el, lname, 0, &rem);
+                        CHECK(hr == S_OK && rem == VARIANT_TRUE,
+                              "R1 #4 removeAttribute 5000-WCHAR hr=0x%08lx rem=%d", (unsigned long)hr, (int)rem);
+                    }
+                    if (lname) SysFreeString(lname);
+                    if (lval) SysFreeString(lval);
+                }
+
+                /* 3a3 (R1 #4): >512-WCHAR expando name via IDispatchEx + GetIDsOfNames + DeleteMemberByName */
+                {
+                    IDispatchEx *dex = NULL;
+                    hr = IHTMLElement_QueryInterface(el, &IID_IDispatchEx, (void **)&dex);
+                    CHECK(hr == S_OK && dex != NULL, "R1 #4 QI IDispatchEx hr=0x%08lx", (unsigned long)hr);
+                    if (dex) {
+                        const UINT elen = 1000;
+                        BSTR ename = SysAllocStringLen(NULL, elen);
+                        if (ename) {
+                            for (UINT i = 0; i < elen; i++) ename[i] = L'e';
+                            ename[elen] = 0;
+                            DISPID id1 = -1, id2 = -1;
+                            hr = IDispatchEx_GetDispID(dex, ename, fdexNameEnsure, &id1);
+                            CHECK(hr == S_OK && id1 != -1, "R1 #4 GetDispID 1000-WCHAR hr=0x%08lx id=%ld", (unsigned long)hr, id1);
+                            LPOLESTR arr[1] = { ename };
+                            hr = IDispatchEx_GetIDsOfNames(dex, &IID_NULL, arr, 1, 0, &id2);
+                            CHECK(hr == S_OK && id2 == id1, "R1 #4 GetIDsOfNames 1000-WCHAR hr=0x%08lx id2=%ld id1=%ld",
+                                  (unsigned long)hr, id2, id1);
+                            hr = IDispatchEx_DeleteMemberByName(dex, ename, 0);
+                            CHECK(hr == S_OK, "R1 #4 DeleteMemberByName 1000-WCHAR hr=0x%08lx", (unsigned long)hr);
+                            SysFreeString(ename);
+                        }
+                        IDispatchEx_Release(dex);
+                    }
+                }
                 IHTMLElement_Release(el);
             }
 
@@ -491,6 +571,62 @@ static void test_mshtml_dom(void)
     }
 
     IHTMLDocument2_Release(doc);
+
+    /* 3c (R1 #5): kMaxHtml > 2 MiB HTML text via WebBrowser document.write + IPersistStreamInit::Save */
+    {
+        IWebBrowser2 *wb = NULL;
+        hr = CoCreateInstance(&CLSID_WebBrowser, NULL, CLSCTX_INPROC_SERVER, &IID_IWebBrowser2, (void **)&wb);
+        CHECK(hr == S_OK && wb != NULL, "CoCreateInstance CLSID_WebBrowser hr=0x%08lx", (unsigned long)hr);
+        if (wb) {
+            BSTR blank = SysAllocString(L"about:blank");
+            VARIANT ve; VariantInit(&ve);
+            IWebBrowser2_Navigate(wb, blank, &ve, &ve, &ve, &ve);
+            SysFreeString(blank);
+            IDispatch *dd = NULL;
+            hr = IWebBrowser2_get_Document(wb, &dd);
+            CHECK(hr == S_OK && dd != NULL, "WebBrowser::get_Document hr=0x%08lx", (unsigned long)hr);
+            if (dd) {
+                IHTMLDocument2 *wdoc = NULL;
+                if (IDispatch_QueryInterface(dd, &IID_IHTMLDocument2, (void **)&wdoc) == S_OK && wdoc) {
+                    IPersistStreamInit *psi = NULL;
+                    if (IHTMLDocument2_QueryInterface(wdoc, &IID_IPersistStreamInit, (void **)&psi) == S_OK && psi) {
+                        const ULONG plen = 2500000u; /* > 2 MiB old kMaxHtml */
+                        const ULONG total = plen + 7;
+                        HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE, total);
+                        if (hg) {
+                            char *p = (char *)GlobalLock(hg);
+                            memcpy(p, "<p>", 3);
+                            memset(p + 3, 'H', plen);
+                            memcpy(p + 3 + plen, "</p>", 4);
+                            GlobalUnlock(hg);
+                            IStream *inStm = NULL;
+                            if (CreateStreamOnHGlobal(hg, TRUE, &inStm) == S_OK && inStm) {
+                                hr = IPersistStreamInit_Load(psi, inStm);
+                                CHECK(hr == S_OK, "WebBrowser Load 2.5MiB hr=0x%08lx", (unsigned long)hr);
+                                IStream_Release(inStm);
+                            } else {
+                                GlobalFree(hg);
+                            }
+                        }
+                        IStream *outStm = NULL;
+                        if (CreateStreamOnHGlobal(NULL, TRUE, &outStm) == S_OK && outStm) {
+                            hr = IPersistStreamInit_Save(psi, outStm, FALSE);
+                            STATSTG st; memset(&st, 0, sizeof(st));
+                            IStream_Stat(outStm, &st, STATFLAG_NONAME);
+                            CHECK(hr == S_OK && st.cbSize.QuadPart >= (ULONGLONG)2500000u,
+                                  "R1 #5 kMaxHtml 2.5MiB WebBrowser save hr=0x%08lx size=%llu",
+                                  (unsigned long)hr, (unsigned long long)st.cbSize.QuadPart);
+                            IStream_Release(outStm);
+                        }
+                        IPersistStreamInit_Release(psi);
+                    }
+                    IHTMLDocument2_Release(wdoc);
+                }
+                IDispatch_Release(dd);
+            }
+            IWebBrowser2_Release(wb);
+        }
+    }
 }
 
 /* =========================================================================
@@ -712,6 +848,60 @@ static void test_msxml_caps(void)
             DeleteFileW(path);
         }
     }
+
+    /* 4e (R1 #3): SchemaCache::add + getSchema with >65536-WCHAR namespace URI */
+    {
+        IXMLDOMSchemaCollection2 *sc = NULL;
+        HRESULT hr = CoCreateInstance(&CLSID_XMLSchemaCache60, NULL, CLSCTX_INPROC_SERVER,
+                                      &IID_IXMLDOMSchemaCollection2, (void **)&sc);
+        CHECK(hr == S_OK && sc != NULL, "CoCreateInstance XMLSchemaCache60 hr=0x%08lx", (unsigned long)hr);
+        if (sc) {
+            const UINT nlen = 70000u;
+            BSTR bigNs = SysAllocStringLen(NULL, nlen);
+            CHECK(bigNs != NULL, "SysAllocStringLen 70k ns failed");
+            if (bigNs) {
+                memcpy(bigNs, L"urn:x:", 6 * sizeof(WCHAR));
+                for (UINT i = 6; i < nlen; i++) bigNs[i] = L'n';
+                bigNs[nlen] = 0;
+
+                /* Build a tiny XSD doc whose targetNamespace matches bigNs */
+                const size_t xsd_cap = nlen + 256;
+                WCHAR *xsd = (WCHAR *)malloc(xsd_cap * sizeof(WCHAR));
+                if (xsd) {
+                    const WCHAR *p1 = L"<xs:schema xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" targetNamespace=\"";
+                    const WCHAR *p2 = L"\"><xs:element name=\"root\" type=\"xs:string\"/></xs:schema>";
+                    size_t l1 = wcslen(p1), l2 = wcslen(p2);
+                    memcpy(xsd, p1, l1 * sizeof(WCHAR));
+                    memcpy(xsd + l1, bigNs, nlen * sizeof(WCHAR));
+                    memcpy(xsd + l1 + nlen, p2, (l2 + 1) * sizeof(WCHAR));
+
+                    IXMLDOMDocument2 *sdoc = NULL;
+                    if (CoCreateInstance(&CLSID_DOMDocument60, NULL, CLSCTX_INPROC_SERVER,
+                                         &IID_IXMLDOMDocument2, (void **)&sdoc) == S_OK && sdoc) {
+                        BSTR bxsd = SysAllocString(xsd);
+                        VARIANT_BOOL ok = VARIANT_FALSE;
+                        hr = IXMLDOMDocument2_loadXML(sdoc, bxsd, &ok);
+                        SysFreeString(bxsd);
+                        CHECK(hr == S_OK && ok == VARIANT_TRUE, "loadXML 70k-ns XSD hr=0x%08lx ok=%d", (unsigned long)hr, (int)ok);
+                        if (hr == S_OK && ok == VARIANT_TRUE) {
+                            VARIANT vdoc; VariantInit(&vdoc); vdoc.vt = VT_UNKNOWN; vdoc.punkVal = (IUnknown *)sdoc;
+                            hr = IXMLDOMSchemaCollection2_add(sc, bigNs, vdoc);
+                            CHECK(hr == S_OK, "R1 #3 SchemaCache::add 70k-ns hr=0x%08lx", (unsigned long)hr);
+                            ISchema *som = NULL;
+                            hr = IXMLDOMSchemaCollection2_getSchema(sc, bigNs, &som);
+                            CHECK(hr == S_OK && som != NULL, "R1 #3 SchemaCache::getSchema 70k-ns hr=0x%08lx som=%p",
+                                  (unsigned long)hr, (void *)som);
+                            if (som) ISchema_Release(som);
+                        }
+                        IXMLDOMDocument2_Release(sdoc);
+                    }
+                    free(xsd);
+                }
+                SysFreeString(bigNs);
+            }
+            IXMLDOMSchemaCollection2_Release(sc);
+        }
+    }
 }
 
 /* =========================================================================
@@ -790,6 +980,33 @@ typedef struct {
     ULONG count;
     void *items;
 } WsRepStruct;
+
+static jmp_buf g_ws_rep_jmp;
+static volatile int g_ws_rep_calls = 0;
+
+typedef HRESULT (WINAPI *WS_READ_TYPE_CALLBACK_)(WS_XML_READER *, WS_TYPE_MAPPING, const void *, WS_HEAP *, void *, ULONG, WS_ERROR *);
+typedef struct {
+    ULONG size;
+    ULONG alignment;
+    WS_READ_TYPE_CALLBACK_ readCallback;
+    void *writeCallback;
+    void *descriptionData;
+    void *isDefaultValueCallback;
+} WS_CUSTOM_TYPE_DESCRIPTION_;
+
+static HRESULT WINAPI ws_rep_unwind_read_cb(WS_XML_READER *reader, WS_TYPE_MAPPING tm,
+                                            const void *desc, WS_HEAP *heap, void *value,
+                                            ULONG valueSize, WS_ERROR *err)
+{
+    (void)tm; (void)desc; (void)heap; (void)err;
+    int c = ++g_ws_rep_calls;
+    if (c == 1) {
+        memset(value, 0x55, valueSize);
+        return S_OK;
+    }
+    longjmp(g_ws_rep_jmp, 1);
+    return S_OK;
+}
 
 static HRESULT run_ws_repeat(SIZE_T heapSz, ULONG itemSz, ULONG *outCnt)
 {
@@ -1032,9 +1249,88 @@ static void test_webservices_caps(void)
         CHECK(hr == WS_E_QUOTA_EXCEEDED,
               "repeating elem 72MiB on 1MiB heap expected WS_E_QUOTA_EXCEEDED, got 0x%08lx",
               (unsigned long)hr);
+
+        /* 5f2 (R1 #2): Repeating element unwind via WS_CUSTOM_TYPE longjmp must NOT leak items/tmp */
+        {
+            const ULONG itemSz = 4u * 1024u * 1024u;
+            WS_HEAP *heap = NULL;
+            WS_XML_READER *reader = NULL;
+            if (WsCreateHeap(64u * 1024u * 1024u, 0, NULL, 0, &heap, NULL) == S_OK &&
+                WsCreateReader(NULL, 0, &reader, NULL) == S_OK) {
+                const char *xml = "<root><item/><item/></root>";
+                WS_XML_READER_TEXT_ENCODING enc;
+                memset(&enc, 0, sizeof(enc));
+                enc.encoding.encodingType = WS_XML_READER_ENCODING_TYPE_TEXT;
+                enc.charSet = WS_CHARSET_UTF8;
+                WS_XML_READER_BUFFER_INPUT inp;
+                memset(&inp, 0, sizeof(inp));
+                inp.input.inputType = WS_XML_READER_INPUT_TYPE_BUFFER;
+                inp.encodedData = (void *)xml;
+                inp.encodedDataSize = (ULONG)strlen(xml);
+
+                WS_XML_STRING rootLoc = WS_XML_STRING_VALUE("root");
+                WS_XML_STRING itemLoc = WS_XML_STRING_VALUE("item");
+                WS_XML_STRING emptyNs = WS_XML_STRING_VALUE("");
+                WS_CUSTOM_TYPE_DESCRIPTION_ ctd;
+                memset(&ctd, 0, sizeof(ctd));
+                ctd.size = itemSz;
+                ctd.alignment = 1;
+                ctd.readCallback = ws_rep_unwind_read_cb;
+
+                WS_FIELD_DESCRIPTION f;
+                memset(&f, 0, sizeof(f));
+                f.mapping = WS_REPEATING_ELEMENT_FIELD_MAPPING;
+                f.type = WS_CUSTOM_TYPE;
+                f.typeDescription = &ctd;
+                f.offset = (ULONG)offsetof(WsRepStruct, items);
+                f.itemLocalName = &itemLoc;
+                f.itemNs = &emptyNs;
+                f.countOffset = (ULONG)offsetof(WsRepStruct, count);
+                WS_FIELD_DESCRIPTION *fields[1] = { &f };
+                WS_STRUCT_DESCRIPTION rootDesc;
+                memset(&rootDesc, 0, sizeof(rootDesc));
+                rootDesc.size = sizeof(WsRepStruct);
+                rootDesc.alignment = sizeof(void *);
+                rootDesc.fields = fields;
+                rootDesc.fieldCount = 1;
+                WS_ELEMENT_DESCRIPTION ed;
+                memset(&ed, 0, sizeof(ed));
+                ed.elementLocalName = &rootLoc;
+                ed.elementNs = &emptyNs;
+                ed.type = WS_STRUCT_TYPE;
+                ed.typeDescription = &rootDesc;
+
+                PROCESS_MEMORY_COUNTERS pmc0, pmc1;
+                memset(&pmc0, 0, sizeof(pmc0));
+                memset(&pmc1, 0, sizeof(pmc1));
+                GetProcessMemoryInfo(GetCurrentProcess(), &pmc0, sizeof(pmc0));
+                volatile int unwound = 0;
+                for (volatile int it = 0; it < 25; it++) {
+                    WsSetInput(reader, &enc.encoding, &inp.input, NULL, 0, NULL);
+                    g_ws_rep_calls = 0;
+                    WsRepStruct out;
+                    memset(&out, 0, sizeof(out));
+                    if (setjmp(g_ws_rep_jmp) == 0) {
+                        WsReadElement(reader, &ed, WS_READ_REQUIRED_VALUE, heap, &out, sizeof(out), NULL);
+                        CHECK(0, "R1 #2 repeating WS_CUSTOM_TYPE should have unwound");
+                    } else {
+                        unwound++;
+                    }
+                    WsResetHeap(heap, NULL);
+                }
+                GetProcessMemoryInfo(GetCurrentProcess(), &pmc1, sizeof(pmc1));
+                SIZE_T delta = pmc1.WorkingSetSize > pmc0.WorkingSetSize ? pmc1.WorkingSetSize - pmc0.WorkingSetSize : 0;
+                CHECK(unwound == 25, "R1 #2 expected 25 unwinds, got %d", unwound);
+                CHECK(delta < 64u * 1024u * 1024u,
+                      "R1 #2 repeating element unwind leaked RSS delta=%lu MiB (25 x 8 MiB would be ~200 MiB)",
+                      (unsigned long)(delta >> 20));
+            }
+            if (reader) WsFreeReader(reader);
+            if (heap) WsFreeHeap(heap);
+        }
     }
 
-    /* 5g: Binary XML resolve_dict_id >64 MiB valid string succeeds, NUL element name still rejected */
+    /* 5g: Binary XML resolve_dict_id >64 MiB valid string succeeds, embedded-NUL element/attr rejected */
     {
         static const BYTE bin_id0[] = { 0x42, 0x00, 0x01 };
         BYTE *validName = (BYTE *)malloc(big65);
@@ -1063,6 +1359,40 @@ static void test_webservices_caps(void)
                 WsFreeReader(r);
             }
             free(validName);
+        }
+
+        /* R1 #5: Embedded-NUL dict element name & attribute name rejected with WS_E_INVALID_FORMAT */
+        {
+            static const BYTE nulElemName[] = { 'a', 0x00, 'b' };
+            WS_XML_STRING ns = { sizeof(nulElemName), (BYTE *)nulElemName, NULL, 0 };
+            WS_XML_DICTIONARY dict;
+            memset(&dict, 0, sizeof(dict));
+            dict.strings = &ns;
+            dict.stringCount = 1;
+            WS_XML_READER *r = NULL;
+            if (WsCreateReader(NULL, 0, &r, NULL) == S_OK) {
+                WS_XML_READER_BINARY_ENCODING enc;
+                memset(&enc, 0, sizeof(enc));
+                enc.encoding.encodingType = WS_XML_READER_ENCODING_TYPE_BINARY;
+                enc.staticDictionary = &dict;
+                WS_XML_READER_BUFFER_INPUT inp;
+                memset(&inp, 0, sizeof(inp));
+                inp.input.inputType = WS_XML_READER_INPUT_TYPE_BUFFER;
+                inp.encodedData = (void *)bin_id0;
+                inp.encodedDataSize = sizeof(bin_id0);
+                HRESULT hr = WsSetInput(r, &enc.encoding, &inp.input, NULL, 0, NULL);
+                if (SUCCEEDED(hr)) hr = WsReadNode(r, NULL);
+                CHECK(hr == WS_E_INVALID_FORMAT, "R1 #5 embedded-NUL dict element expected WS_E_INVALID_FORMAT, got 0x%08lx", (unsigned long)hr);
+
+                /* ShortElement "r" (0x40,1,'r') + ShortDictionaryAttribute id=0 (0x06,0x00) + EmptyText (0xA8) + EndElement (0x01) */
+                static const BYTE bin_attr_nul[] = { 0x40, 0x01, 'r', 0x06, 0x00, 0xA8, 0x01 };
+                inp.encodedData = (void *)bin_attr_nul;
+                inp.encodedDataSize = sizeof(bin_attr_nul);
+                hr = WsSetInput(r, &enc.encoding, &inp.input, NULL, 0, NULL);
+                if (SUCCEEDED(hr)) hr = WsReadNode(r, NULL);
+                CHECK(hr == WS_E_INVALID_FORMAT, "R1 #5 embedded-NUL dict attr expected WS_E_INVALID_FORMAT, got 0x%08lx", (unsigned long)hr);
+                WsFreeReader(r);
+            }
         }
     }
 

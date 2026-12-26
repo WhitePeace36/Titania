@@ -4242,7 +4242,7 @@ public:
     {
         DomSelfPin<DomNode> self_pin(this);
         std::u16string nm;
-        if (!name || !tt_read_guest_wstr(reinterpret_cast<const WCHAR *>(name), nm, 4096) || nm.empty())
+        if (!name || !read_bstr_d(name, nm) || nm.empty())
             return E_INVALIDARG;
         bool case_sens = (flags & 1) != 0;
         std::u16string v;
@@ -4265,7 +4265,7 @@ public:
         if (!out || !tt_mem_writable(out, sizeof(VARIANT))) return E_POINTER;
         tt_VariantInit(out);
         std::u16string nm;
-        if (!name || !tt_read_guest_wstr(reinterpret_cast<const WCHAR *>(name), nm, 4096) || nm.empty()) {
+        if (!name || !read_bstr_d(name, nm) || nm.empty()) {
             out->vt = VT_NULL;
             return S_OK;
         }
@@ -4322,7 +4322,7 @@ public:
     {
         if (pfSuccess && !tt_mem_writable(pfSuccess, sizeof(VARIANT_BOOL))) return E_POINTER;
         std::u16string nm;
-        if (!name || !tt_read_guest_wstr(reinterpret_cast<const WCHAR *>(name), nm, 4096) || nm.empty()) {
+        if (!name || !read_bstr_d(name, nm) || nm.empty()) {
             if (pfSuccess) *pfSuccess = VARIANT_FALSE;
             return S_OK;
         }
@@ -5554,7 +5554,7 @@ HRESULT WINAPI DomNode::GetIDsOfNames(const GUID &, WCHAR **names, UINT cNames, 
     if (!tt_mem_readable(names, (size_t)cNames * sizeof(WCHAR *)) ||
         !tt_mem_writable(ids, (size_t)cNames * sizeof(DISPID))) return E_POINTER;
     std::u16string nm;
-    if (!names[0] || !tt_read_guest_wstr(names[0], nm, 512)) { ids[0] = -1; return kDispEUnknown; }
+    if (!names[0] || !read_bstr_d(reinterpret_cast<BSTR>(names[0]), nm)) { ids[0] = -1; return kDispEUnknown; }
     struct Entry { const char16_t *n; DISPID id; };
     static const Entry kBuiltins[] = {
         { u"innerHTML", 1 }, { u"innerText", 2 }, { u"outerHTML", 3 }, { u"outerText", 4 },
@@ -6285,7 +6285,7 @@ HRESULT WINAPI DomNode::DispExSub::GetDispID(BSTR bstrName, DWORD grfdex, DISPID
     if (!pid || !tt_mem_writable(pid, sizeof(DISPID))) return E_POINTER;
     *pid = -1;
     std::u16string nm;
-    if (!bstrName || !tt_read_guest_wstr(reinterpret_cast<const WCHAR *>(bstrName), nm, 512))
+    if (!bstrName || !read_bstr_d(bstrName, nm))
         return kDispEUnknown;
     WCHAR *w = bstrName;
     static const GUID kNull = {};
@@ -6337,7 +6337,7 @@ HRESULT WINAPI DomNode::DispExSub::InvokeEx(DISPID id, LCID lcid, WORD wFlags, D
 HRESULT WINAPI DomNode::DispExSub::DeleteMemberByName(BSTR bstrName, DWORD)
 {
     std::u16string nm;
-    if (!bstrName || !tt_read_guest_wstr(reinterpret_cast<const WCHAR *>(bstrName), nm, 512))
+    if (!bstrName || !read_bstr_d(bstrName, nm))
         return S_OK;
     std::shared_ptr<VariantBox> old;
     DomTreeLock _tlk(n_);

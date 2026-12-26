@@ -1353,7 +1353,7 @@ static WINAPI HDC tt_BeginPaint(HWND h, PAINTSTRUCT_ *ps)
         pixman_region32_fini(&upd);
         if (erase) {
             if (HDC tmp = window_dc(h, false)) {
-                tt::UnwindUndo tmp_u((void *)tmp, begin_paint_undo);
+                tt::UnwindUndo tmp_u((void *)tmp, [](void *p) { if (p) release_dc_impl(nullptr, (HDC)p); });
                 sm(h, 0x0014 /* WM_ERASEBKGND */, (WPARAM)tmp, 0);
                 tmp_u.end();
                 tt_ReleaseDC(h, tmp);

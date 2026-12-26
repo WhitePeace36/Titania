@@ -9709,9 +9709,8 @@ struct SchemaCache final : IXMLDOMSchemaCollection2 {
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
         *out = NULL;
-        size_t nlen = 0;
-        if (ns && !tt_safe_cwcsnlen(ns, 65536, &nlen)) return E_INVALIDARG;
-        std::string u = utf8(ns);
+        std::string u;
+        if (!safe_utf8(ns, &u)) return E_INVALIDARG;
         LOCK;
         Entry *e = find(u);
         if (!e || !e->doc) return E_FAIL;

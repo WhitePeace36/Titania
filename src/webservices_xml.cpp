@@ -6332,8 +6332,21 @@ static HRESULT read_struct_content(WS_XML_READER *reader, const WS_STRUCT_DESCRI
             if (!slotSz) return E_INVALIDARG;
             WS_ITEM_RANGE range{};
             bool hasRange = ws_take(f->itemRange, &range);
-            tt::TryBuf itemsBuf;
-            uint8_t *itemTmp = nullptr;
+            struct RepeatItemsBox {
+                tt::TryBuf items;
+                uint8_t *tmp = nullptr;
+                ~RepeatItemsBox() { free(tmp); }
+            };
+            auto heap_avail = [](WS_HEAP *h) -> size_t {
+                if (!h) return SIZE_MAX;
+                pthread_mutex_lock(&h->lock);
+                size_t avail = h->maxSize >= h->requestedSize ? (size_t)(h->maxSize - h->requestedSize) : 0;
+                pthread_mutex_unlock(&h->lock);
+                return avail;
+            };
+            auto *box = new (std::nothrow) RepeatItemsBox();
+            if (!box) return E_OUTOFMEMORY;
+            tt::UnwindUndo box_u(box, [](void *p) { delete static_cast<RepeatItemsBox *>(p); });
             ULONG count = 0;
             HRESULT repHr = S_OK;
             while (true) {
@@ -6346,41 +6359,44 @@ static HRESULT read_struct_content(WS_XML_READER *reader, const WS_STRUCT_DESCRI
                     break;
                 }
                 size_t nextSz = 0;
-                size_t heapAvail = heap ? (heap->maxSize >= heap->requestedSize ? (size_t)(heap->maxSize - heap->requestedSize) : 0) : SIZE_MAX;
-                if (!tt::checked_add(itemsBuf.size(), (size_t)slotSz, &nextSz) ||
-                    nextSz > (size_t)ULONG_MAX || nextSz > heapAvail) {
+                if (count == ULONG_MAX || !tt::checked_add(box->items.size(), (size_t)slotSz, &nextSz) ||
+                    nextSz > heap_avail(heap)) {
                     repHr = WS_E_QUOTA_EXCEEDED;
                     break;
                 }
-                if (!itemTmp) {
-                    itemTmp = (uint8_t *)malloc(slotSz);
-                    if (!itemTmp) { repHr = E_OUTOFMEMORY; break; }
+                if (!box->tmp) {
+                    box->tmp = (uint8_t *)malloc(slotSz);
+                    if (!box->tmp) { repHr = E_OUTOFMEMORY; break; }
                 }
-                memset(itemTmp, 0, slotSz);
+                memset(box->tmp, 0, slotSz);
                 WS_ELEMENT_DESCRIPTION ed{ (WS_XML_STRING *)itemLoc, (WS_XML_STRING *)itemNs, f->type, f->typeDescription };
                 WS_READ_OPTION ropt = (f->options & WS_FIELD_NILLABLE_ITEM) ? WS_READ_NILLABLE_POINTER
                     : ((f->options & WS_FIELD_POINTER) ? WS_READ_REQUIRED_POINTER : WS_READ_REQUIRED_VALUE);
-                hr = read_element_internal(reader, &ed, ropt, heap, itemTmp, slotSz, error, recDepth + 1);
+                hr = read_element_internal(reader, &ed, ropt, heap, box->tmp, slotSz, error, recDepth + 1);
                 if (FAILED(hr)) { repHr = hr; break; }
-                if (!itemsBuf.append(itemTmp, slotSz)) { repHr = E_OUTOFMEMORY; break; }
+                if (!box->items.append(box->tmp, slotSz)) { repHr = E_OUTOFMEMORY; break; }
                 ++count;
             }
-            free(itemTmp);
-            if (FAILED(repHr)) return repHr;
+            if (FAILED(repHr)) { box_u.end(); delete box; return repHr; }
             if (wrapped) {
                 HRESULT hr = WsReadEndElement(reader, error);
-                if (FAILED(hr)) return hr;
+                if (FAILED(hr)) { box_u.end(); delete box; return hr; }
             }
-            if (hasRange && (count < range.minItemCount || (range.maxItemCount && count > range.maxItemCount)))
+            if (hasRange && (count < range.minItemCount || (range.maxItemCount && count > range.maxItemCount))) {
+                box_u.end(); delete box;
                 return WS_E_INVALID_FORMAT;
-            if (!tt_poke_copy((BYTE *)dst + f->countOffset, &count, sizeof(ULONG))) return E_INVALIDARG;
+            }
+            if (!tt_poke_copy((BYTE *)dst + f->countOffset, &count, sizeof(ULONG))) { box_u.end(); delete box; return E_INVALIDARG; }
             void *arrPtr = nullptr;
             if (count > 0) {
-                arrPtr = heap_dup_bytes(heap, itemsBuf.data(), (ULONG)itemsBuf.size());
-                if (!arrPtr) return WS_E_QUOTA_EXCEEDED;
+                arrPtr = heap_alloc(heap, box->items.size());
+                if (!arrPtr) { box_u.end(); delete box; return WS_E_QUOTA_EXCEEDED; }
+                memcpy(arrPtr, box->items.data(), box->items.size());
             } else {
                 arrPtr = heap_alloc(heap, 0);
             }
+            box_u.end();
+            delete box;
             if (!tt_poke_copy((BYTE *)dst + f->offset, &arrPtr, sizeof(void *))) return E_INVALIDARG;
         } else if (f->mapping == WS_ANY_ELEMENT_FIELD_MAPPING) {
             HRESULT hr = reader_skip_trivia(reader, error);
@@ -6430,46 +6446,63 @@ static HRESULT read_struct_content(WS_XML_READER *reader, const WS_STRUCT_DESCRI
                 hr = WsReadStartElement(reader, error);
                 if (FAILED(hr)) return hr;
             }
-            tt::TryBuf itemsBuf;
-            uint8_t *itemTmp = (uint8_t *)malloc(ud->size);
-            if (!itemTmp) return E_OUTOFMEMORY;
+            struct ChoiceItemsBox {
+                tt::TryBuf items;
+                uint8_t *tmp = nullptr;
+                ~ChoiceItemsBox() { free(tmp); }
+            };
+            auto heap_avail = [](WS_HEAP *h) -> size_t {
+                if (!h) return SIZE_MAX;
+                pthread_mutex_lock(&h->lock);
+                size_t avail = h->maxSize >= h->requestedSize ? (size_t)(h->maxSize - h->requestedSize) : 0;
+                pthread_mutex_unlock(&h->lock);
+                return avail;
+            };
+            auto *box = new (std::nothrow) ChoiceItemsBox();
+            if (!box) return E_OUTOFMEMORY;
+            box->tmp = (uint8_t *)malloc(ud->size);
+            if (!box->tmp) { delete box; return E_OUTOFMEMORY; }
+            tt::UnwindUndo box_u(box, [](void *p) { delete static_cast<ChoiceItemsBox *>(p); });
             ULONG count = 0;
             HRESULT choiceHr = S_OK;
             while (true) {
-                memset(itemTmp, 0, ud->size);
-                HRESULT hr = read_union_content(reader, ud, true, heap, itemTmp, error, recDepth + 1);
+                memset(box->tmp, 0, ud->size);
+                HRESULT hr = read_union_content(reader, ud, true, heap, box->tmp, error, recDepth + 1);
                 if (FAILED(hr)) { choiceHr = hr; break; }
                 int chosen = 0;
-                memcpy(&chosen, itemTmp + ud->enumOffset, sizeof(int));
+                memcpy(&chosen, box->tmp + ud->enumOffset, sizeof(int));
                 if (chosen == ud->noneEnumValue) break;
                 size_t nextSz = 0;
-                size_t heapAvail = heap ? (heap->maxSize >= heap->requestedSize ? (size_t)(heap->maxSize - heap->requestedSize) : 0) : SIZE_MAX;
-                if (!tt::checked_add(itemsBuf.size(), (size_t)ud->size, &nextSz) ||
-                    nextSz > (size_t)ULONG_MAX || nextSz > heapAvail) {
+                if (count == ULONG_MAX || !tt::checked_add(box->items.size(), (size_t)ud->size, &nextSz) ||
+                    nextSz > heap_avail(heap)) {
                     choiceHr = WS_E_QUOTA_EXCEEDED;
                     break;
                 }
-                if (!itemsBuf.append(itemTmp, ud->size)) { choiceHr = E_OUTOFMEMORY; break; }
+                if (!box->items.append(box->tmp, ud->size)) { choiceHr = E_OUTOFMEMORY; break; }
                 ++count;
             }
-            free(itemTmp);
-            if (FAILED(choiceHr)) return choiceHr;
+            if (FAILED(choiceHr)) { box_u.end(); delete box; return choiceHr; }
             if (wrapped) {
                 HRESULT hr = WsReadEndElement(reader, error);
-                if (FAILED(hr)) return hr;
+                if (FAILED(hr)) { box_u.end(); delete box; return hr; }
             }
             if (WS_ITEM_RANGE range; ws_take(f->itemRange, &range)) {
-                if (count < range.minItemCount || (range.maxItemCount && count > range.maxItemCount))
+                if (count < range.minItemCount || (range.maxItemCount && count > range.maxItemCount)) {
+                    box_u.end(); delete box;
                     return WS_E_INVALID_FORMAT;
+                }
             }
-            if (!tt_poke_copy((BYTE *)dst + f->countOffset, &count, sizeof(ULONG))) return E_INVALIDARG;
+            if (!tt_poke_copy((BYTE *)dst + f->countOffset, &count, sizeof(ULONG))) { box_u.end(); delete box; return E_INVALIDARG; }
             void *arrPtr = nullptr;
             if (count > 0) {
-                arrPtr = heap_dup_bytes(heap, itemsBuf.data(), (ULONG)itemsBuf.size());
-                if (!arrPtr) return WS_E_QUOTA_EXCEEDED;
+                arrPtr = heap_alloc(heap, box->items.size());
+                if (!arrPtr) { box_u.end(); delete box; return WS_E_QUOTA_EXCEEDED; }
+                memcpy(arrPtr, box->items.data(), box->items.size());
             } else {
                 arrPtr = heap_alloc(heap, 0);
             }
+            box_u.end();
+            delete box;
             if (!tt_poke_copy((BYTE *)dst + f->offset, &arrPtr, sizeof(void *))) return E_INVALIDARG;
         }
     }
