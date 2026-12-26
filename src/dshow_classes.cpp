@@ -1746,7 +1746,7 @@ static std::vector<BYTE> make_filter_data_for_entry(const FilterRegEntry &e)
     return blob;
 }
 
-static SAFEARRAY *make_byte_safearray(const std::vector<BYTE> &bytes)
+static SAFEARRAY *make_byte_safearray(const std::shared_ptr<tt::TryBuf> &bytes)
 {
     typedef SAFEARRAY *(WINAPI *sacv_t)(VARTYPE, LONG, ULONG);
     typedef HRESULT (WINAPI *saad_t)(SAFEARRAY *, void **);
@@ -1757,18 +1757,28 @@ static SAFEARRAY *make_byte_safearray(const std::vector<BYTE> &bytes)
     auto fn_unaccess = (sauad_t)tt_builtin_lookup("oleaut32", "SafeArrayUnaccessData");
     auto fn_destroy = (sad_t)tt_builtin_lookup("oleaut32", "SafeArrayDestroy");
     if (!fn_create || !fn_access || !fn_unaccess || !fn_destroy) return nullptr;
-    SAFEARRAY *psa = fn_create(VT_UI1, 0, (ULONG)bytes.size());
+    size_t sz = bytes ? bytes->size() : 0u;
+    if (sz > UINT32_MAX) return nullptr;
+    SAFEARRAY *psa = fn_create(VT_UI1, 0, (ULONG)sz);
     if (!psa) return nullptr;
-    if (!bytes.empty()) {
+    if (sz > 0) {
         void *dst = nullptr;
         if (fn_access(psa, &dst) < 0 || !dst) { fn_destroy(psa); return nullptr; }
-        memcpy(dst, bytes.data(), bytes.size());
+        memcpy(dst, bytes->data(), sz);
         fn_unaccess(psa);
     }
     return psa;
 }
 
-static HRESULT read_byte_safearray(SAFEARRAY *psa, std::vector<BYTE> *out)
+static std::shared_ptr<tt::TryBuf> try_buf_from(const void *src, size_t n)
+{
+    if (!n) return {};
+    std::shared_ptr<tt::TryBuf> buf(new (std::nothrow) tt::TryBuf());
+    if (!buf || !buf->append(src, n)) return {};
+    return buf;
+}
+
+static HRESULT read_byte_safearray(SAFEARRAY *psa, std::shared_ptr<tt::TryBuf> *out)
 {
     if (!psa || !tt_mem_readable(psa, sizeof(SAFEARRAY))) return E_INVALIDARG;
     typedef UINT (WINAPI *sagdim_t)(SAFEARRAY *);
@@ -1789,17 +1799,15 @@ static HRESULT read_byte_safearray(SAFEARRAY *psa, std::vector<BYTE> *out)
     int64_t diff = (int64_t)ub - (int64_t)lb + 1;
     if (diff < 0 || (uint64_t)diff > SIZE_MAX) return E_INVALIDARG;
     size_t count = (size_t)diff;
-    out->clear();
+    out->reset();
     if (count > 0) {
         void *src = nullptr;
         if (fn_access(psa, &src) < 0) return E_INVALIDARG;
         if (!src || !tt_mem_readable(src, count)) { fn_unaccess(psa); return E_INVALIDARG; }   /* M1: still locked */
-        void *chk = malloc(count);
-        if (!chk) { fn_unaccess(psa); return E_OUTOFMEMORY; }
-        free(chk);
-        out->resize(count);
-        memcpy(out->data(), src, count);
+        std::shared_ptr<tt::TryBuf> buf = try_buf_from(src, count);
         fn_unaccess(psa);
+        if (!buf) return E_OUTOFMEMORY;
+        *out = std::move(buf);
     }
     return S_OK;
 }
@@ -1811,7 +1819,7 @@ struct PropEntry {
     VARTYPE vt;
     std::u16string sval;
     LONG lval;
-    std::vector<BYTE> bval = {};
+    std::shared_ptr<tt::TryBuf> bval = {};
 };
 
 struct IEnumDMO_devenum : tt::IUnknown {
@@ -1882,8 +1890,9 @@ static void reg_write_prop_hkcr(const std::u16string &subkey, const PropEntry &e
         DWORD v = (DWORD)e.lval;
         fn_set(hk, (const WCHAR *)e.key.c_str(), 0, 4 /* REG_DWORD */, (const BYTE *)&v, sizeof(v));
     } else if (e.vt == (VT_ARRAY | VT_UI1)) {
+        size_t sz = e.bval ? e.bval->size() : 0u;
         fn_set(hk, (const WCHAR *)e.key.c_str(), 0, 3 /* REG_BINARY */,
-               e.bval.empty() ? (const BYTE *)"" : e.bval.data(), (DWORD)e.bval.size());
+               sz ? (const BYTE *)e.bval->data() : (const BYTE *)"", (DWORD)(sz > UINT32_MAX ? UINT32_MAX : sz));
     }
     fn_close(hk);
 }
@@ -1933,7 +1942,12 @@ static bool reg_read_prop_hkcr(const std::u16string &subkey, const std::u16strin
     }
     if (type == 3 /* REG_BINARY */) {
         out->vt = (VARTYPE)(VT_ARRAY | VT_UI1);
-        out->bval.assign(raw.begin(), raw.begin() + cb);
+        out->bval.reset();
+        if (cb > 0) {
+            std::shared_ptr<tt::TryBuf> buf(new (std::nothrow) tt::TryBuf());
+            if (!buf || !buf->append(raw.data(), cb)) return false;
+            out->bval = std::move(buf);
+        }
         return true;
     }
     return false;
@@ -2280,7 +2294,7 @@ public:
                     props.push_back({ u"Description", VT_BSTR, hit.name, 0 });
                     std::vector<BYTE> fdata = make_filter_data_for_entry(hit);
                     if (!fdata.empty())
-                        props.push_back({ u"FilterData", (VARTYPE)(VT_ARRAY | VT_UI1), {}, 0, std::move(fdata) });
+                        props.push_back({ u"FilterData", (VARTYPE)(VT_ARRAY | VT_UI1), {}, 0, try_buf_from(fdata.data(), fdata.size()) });
                 }
             } else if (cat == CLSID_AudioRendererCategory) {
                 /* @device:cm:{E0F158E1-...}\DirectSound: {GUID} or \<FriendlyName> */
@@ -3085,7 +3099,7 @@ public:
                 std::vector<PropEntry> extra;
                 std::vector<BYTE> fdata = make_filter_data_for_entry(e);
                 if (!fdata.empty())
-                    extra.push_back({ u"FilterData", (VARTYPE)(VT_ARRAY | VT_UI1), {}, 0, std::move(fdata) });
+                    extra.push_back({ u"FilterData", (VARTYPE)(VT_ARRAY | VT_UI1), {}, 0, try_buf_from(fdata.data(), fdata.size()) });
                 if (auto *m = make_filter_moniker(cat, e.clsid, e.name, std::move(extra), false)) list.push_back(m);
             }
             collect_reg_sw_instances(cat, list);
@@ -3150,7 +3164,7 @@ public:
                 std::vector<PropEntry> extra;
                 std::vector<BYTE> fdata = make_filter_data_for_entry(e);
                 if (!fdata.empty()) {
-                    extra.push_back({ u"FilterData", (VARTYPE)(VT_ARRAY | VT_UI1), {}, 0, std::move(fdata) });
+                    extra.push_back({ u"FilterData", (VARTYPE)(VT_ARRAY | VT_UI1), {}, 0, try_buf_from(fdata.data(), fdata.size()) });
                 }
                 std::u16string friendly = e.legacy ? guid_to_u16(e.clsid) : e.name;
                 if (auto *m = make_filter_moniker(cat, e.clsid, friendly, std::move(extra), e.legacy)) list.push_back(m);
@@ -3265,10 +3279,17 @@ static inline bool has_nontrivial_rects(const VIDEOINFOHEADER_ &v)
             v.rcTarget.left || v.rcTarget.top || v.rcTarget.right || v.rcTarget.bottom);
 }
 
+struct VfwBuf {
+    std::unique_ptr<BYTE, decltype(&free)> p{ nullptr, &free };
+    size_t n = 0;
+    BYTE *data() const { return p.get(); }
+    size_t size() const { return n; }
+};
+
 /* The BITMAPINFOHEADER of a VideoInfo format block plus what a VfW codec reads behind it: biSize bytes (codec
  * extradata) from the block, palette/bitfield masks zero-padded if the block lacks them (dib_header_bytes in
  * msvfw32). False when biSize does not fit in cbFormat (malformed strf), so codecs never read past the block. */
-static bool vfw_format_copy(const AM_MEDIA_TYPE *mt, std::vector<BYTE> &out)
+static bool vfw_format_copy(const AM_MEDIA_TYPE *mt, VfwBuf &out)
 {
     constexpr size_t off = offsetof(VIDEOINFOHEADER_, bmiHeader);
     if (!mt || !tt_mem_readable(mt, sizeof(*mt))) return false;
@@ -3279,11 +3300,8 @@ static bool vfw_format_copy(const AM_MEDIA_TYPE *mt, std::vector<BYTE> &out)
         !tt_mem_readable(snap.pbFormat, snap.cbFormat))
         return false;
     size_t avail = (size_t)snap.cbFormat - off;
-    std::unique_ptr<BYTE, decltype(&free)> fmt((BYTE *)malloc(avail), &free);
-    if (!fmt) return false;
-    memcpy(fmt.get(), snap.pbFormat + off, avail);
     BITMAPINFOHEADER_ bi;
-    memcpy(&bi, fmt.get(), sizeof(bi));
+    if (!tt_peek_copy(&bi, snap.pbFormat + off, sizeof(bi))) return false;
     if (bi.biSize < sizeof(bi) || bi.biSize > avail) return false;
     size_t extra = 0;
     if (bi.biBitCount && bi.biBitCount <= 8)
@@ -3295,8 +3313,12 @@ static bool vfw_format_copy(const AM_MEDIA_TYPE *mt, std::vector<BYTE> &out)
     size_t need = 0;
     if (!tt::checked_add((size_t)bi.biSize, extra, &need)) return false;
     size_t take = need < avail ? need : avail;
-    out.assign(fmt.get(), fmt.get() + take);
-    out.resize(need);
+    BYTE *buf = (BYTE *)calloc(1, need);
+    if (!buf) return false;
+    if (!tt_peek_copy(buf, snap.pbFormat + off, take)) { free(buf); return false; }
+    memcpy(buf, &bi, sizeof(bi));   /* pin validated header against guest TOCTOU */
+    out.p.reset(buf);
+    out.n = need;
     return true;
 }
 
@@ -3533,7 +3555,7 @@ public:
                 !tt_mem_readable(mt->pbFormat, sizeof(VIDEOINFOHEADER_)))
                 return S_FALSE;
             if (!is_fourcc_guid(mt->subtype)) return S_FALSE;
-            std::vector<BYTE> bih;
+            VfwBuf bih;
             if (!vfw_format_copy(mt, bih)) return S_FALSE;
             const auto *bi = (const BITMAPINFOHEADER_ *)bih.data();
             DWORD fcc = bi->biCompression ? bi->biCompression : mt->subtype.d1;
@@ -3554,7 +3576,7 @@ public:
                     auto fn_send = (icsend_t)tt_builtin_lookup("msvfw32", "ICSendMessage");
                     auto fn_close = (icclose_t)tt_builtin_lookup("msvfw32", "ICClose");
                     if (fn_open && fn_send && fn_close) {
-                        std::vector<BYTE> bih;
+                        VfwBuf bih;
                         if (!vfw_format_copy(mt, bih)) return S_FALSE;
                         void *hic = fn_open(0x63646976u /* 'vidc' */, fcc, 1 /* ICMODE_COMPRESS */);
                         if (!hic) return S_FALSE;
@@ -4105,7 +4127,7 @@ public:
                 return S_FALSE;
             AM_MEDIA_TYPE in_mt{};
             if (in_pin_->ConnectionMediaType(&in_mt) < 0) return S_FALSE;
-            std::vector<BYTE> bih;
+            VfwBuf bih;
             bool ok = false;
             if (vfw_format_copy(&in_mt, bih)) {
                 const auto *ib = (const BITMAPINFOHEADER_ *)bih.data();
@@ -4848,7 +4870,7 @@ public:
     vfw_send_t vfw_send_ = nullptr;
     vfw_close_t vfw_close_ = nullptr;
     bool vfw_ex_ = false;               /* ICM_DECOMPRESSEX_* (source/target rects) instead of ICM_DECOMPRESS_* */
-    std::vector<BYTE> vfw_in_;          /* input header + extradata/palette; biSizeImage set per frame */
+    VfwBuf vfw_in_;                     /* input header + extradata/palette; biSizeImage set per frame */
     VIDEOINFOHEADER_ vfw_out_{};
     ICDECOMPRESSEX_DS vfw_ex_desc(DWORD flags, const void *src, void *dst) const
     {
@@ -5104,11 +5126,11 @@ public:
     void mpeg_close() {}
 #endif
     /* stream start: validated copy of the input format, ICOpen + DECOMPRESS(EX)_BEGIN once */
-    bool vfw_open_locked(const VIDEOINFOHEADER_ &out, const std::vector<BYTE> &in_bih, DWORD in_sub_d1)
+    bool vfw_open_locked(const VIDEOINFOHEADER_ &out, VfwBuf &&in_bih, DWORD in_sub_d1)
     {
         typedef void *(WINAPI *icopen_t)(DWORD, DWORD, UINT);
         if (state_ == State_Stopped || in_bih.size() < sizeof(BITMAPINFOHEADER_)) return false;
-        vfw_in_ = in_bih;
+        vfw_in_ = std::move(in_bih);
         auto fn_open = (icopen_t)tt_builtin_lookup("msvfw32", "ICOpen");
         vfw_send_ = (vfw_send_t)tt_builtin_lookup("msvfw32", "ICSendMessage");
         vfw_close_ = (vfw_close_t)tt_builtin_lookup("msvfw32", "ICClose");
@@ -5656,7 +5678,7 @@ public:
             { tt::AppCall app; src_len = s->GetActualDataLength(); dst_cap = out_s->GetSize(); }
             VIDEOINFOHEADER_ out_vh{};
             ULONG out_sample_sz = 0;
-            std::vector<BYTE> in_bih;
+            VfwBuf in_bih;
             DWORD in_sub_d1 = 0;
             bool have_in = false;
             {
@@ -5691,7 +5713,7 @@ public:
                 tt::UnwindLock vl(vfw_mu_);
                 /* a dynamic output format change restarts the codec with the new target */
                 if (vfw_hic_ && memcmp(&vfw_out_, &out_vh, sizeof(out_vh))) vfw_close_locked();
-                if (vfw_hic_ || (have_in && vfw_open_locked(out_vh, in_bih, in_sub_d1))) {
+                if (vfw_hic_ || (have_in && vfw_open_locked(out_vh, std::move(in_bih), in_sub_d1))) {
                     ((BITMAPINFOHEADER_ *)vfw_in_.data())->biSizeImage = (DWORD)(src_len > 0 ? src_len : 0);
                     if (vfw_ex_) {
                         ICDECOMPRESSEX_DS ex = vfw_ex_desc(flags, src_p, dst_p);
@@ -7021,6 +7043,7 @@ public:
         LONGLONG pos = 0;
         while (pos < total) {
             LONG want = (LONG)((total - pos) < (LONGLONG)piece ? (total - pos) : (LONGLONG)piece);
+            memset(chunk, 0, (size_t)want);
             { tt::AppCall app; hr = rdr->SyncRead(pos, want, chunk); }
             if (hr < 0) return VFW_E_TYPE_NOT_ACCEPTED;
             if (!raw->append(chunk, (size_t)want)) return E_OUTOFMEMORY;
@@ -8252,7 +8275,7 @@ public:
             std::vector<PropEntry> extra;
             std::vector<BYTE> fdata = make_filter_data_for_entry(e);
             if (!fdata.empty()) {
-                extra.push_back({ u"FilterData", (VARTYPE)(VT_ARRAY | VT_UI1), {}, 0, std::move(fdata) });
+                extra.push_back({ u"FilterData", (VARTYPE)(VT_ARRAY | VT_UI1), {}, 0, try_buf_from(fdata.data(), fdata.size()) });
             }
             std::u16string friendly = e.name.empty() ? guid_to_u16(e.clsid) : e.name;
             if (auto *m = make_filter_moniker(e.category, e.clsid, friendly, std::move(extra), e.legacy))

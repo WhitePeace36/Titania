@@ -442,9 +442,43 @@ static ULONG WINAPI gms_ar(GuestMS *s) { return (ULONG)InterlockedIncrement(&s->
 static ULONG WINAPI gms_rl(GuestMS *s) { return (ULONG)InterlockedDecrement(&s->refs); }
 static void *g_gms_vt[16];
 
+static const GUID T_IID_IMFTimer = { 0xe56e4cbd, 0x8f70, 0x49d8, { 0xa0, 0xf8, 0xed, 0xb3, 0xd6, 0xab, 0x9b, 0xf2 } };
+static const GUID T_IID_IMFClockStateSink = { 0xf6696e82, 0x74f7, 0x4f3d, { 0xa1, 0x78, 0x8a, 0x5e, 0x09, 0xc3, 0x65, 0x9f } };
+typedef struct { void **vt; LONG refs; DWORD main_tid; LONG released_on_main; } DummyClockSink;
+static HRESULT WINAPI dcs_qi(DummyClockSink *s, REFIID iid, void **o)
+{
+    if (!o) return E_POINTER;
+    if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &T_IID_IMFClockStateSink)) {
+        InterlockedIncrement(&s->refs); *o = s; return S_OK;
+    }
+    *o = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI dcs_ar(DummyClockSink *s) { return (ULONG)InterlockedIncrement(&s->refs); }
+static ULONG WINAPI dcs_rl(DummyClockSink *s)
+{
+    if (GetCurrentThreadId() == s->main_tid) InterlockedIncrement(&s->released_on_main);
+    return (ULONG)InterlockedDecrement(&s->refs);
+}
+static HRESULT WINAPI dcs_st(DummyClockSink *s, LONGLONG a, LONGLONG b) { (void)s; (void)a; (void)b; return S_OK; }
+static HRESULT WINAPI dcs_1(DummyClockSink *s, LONGLONG a) { (void)s; (void)a; return S_OK; }
+static HRESULT WINAPI dcs_rt(DummyClockSink *s, LONGLONG a, float r) { (void)s; (void)a; (void)r; return S_OK; }
+static void *g_dcs_vt[] = { dcs_qi, dcs_ar, dcs_rl, dcs_st, dcs_1, dcs_1, dcs_1, dcs_rt };
+typedef struct { void **vt; LONG refs; } DummyAsyncCb;
+static HRESULT WINAPI dac_qi(DummyAsyncCb *s, REFIID iid, void **o) { (void)iid; InterlockedIncrement(&s->refs); *o = s; return S_OK; }
+static ULONG WINAPI dac_ar(DummyAsyncCb *s) { return (ULONG)InterlockedIncrement(&s->refs); }
+static ULONG WINAPI dac_rl(DummyAsyncCb *s) { return (ULONG)InterlockedDecrement(&s->refs); }
+static HRESULT WINAPI dac_getp(DummyAsyncCb *s, DWORD *f, DWORD *q) { (void)s; if (f) *f = 0; if (q) *q = 0; return S_OK; }
+static HRESULT WINAPI dac_inv(DummyAsyncCb *s, void *r) { (void)s; (void)r; return S_OK; }
+static void *g_dac_vt[] = { dac_qi, dac_ar, dac_rl, dac_getp, dac_inv };
+
 typedef struct {
     void **vt;
     LONG refs;
+    DWORD main_tid;
+    int exit_on_poll;
+    HANDLE entered_ev;
+    LONG poll_exited;
+    LONG released_on_main;
 } GuestTimeSource;
 static HRESULT WINAPI gts_qi(GuestTimeSource *s, REFIID iid, void **o)
 {
@@ -455,15 +489,30 @@ static HRESULT WINAPI gts_qi(GuestTimeSource *s, REFIID iid, void **o)
     *o = NULL; return E_NOINTERFACE;
 }
 static ULONG WINAPI gts_ar(GuestTimeSource *s) { return (ULONG)InterlockedIncrement(&s->refs); }
-static ULONG WINAPI gts_rl(GuestTimeSource *s) { return (ULONG)InterlockedDecrement(&s->refs); }
-static HRESULT WINAPI gts_chars(GuestTimeSource *s, DWORD *c) { (void)s; *c = 0; return S_OK; }
-static HRESULT WINAPI gts_key(GuestTimeSource *s, DWORD *k) { (void)s; *k = 0; return S_OK; }
-static HRESULT WINAPI gts_corr(GuestTimeSource *s, DWORD r, LONGLONG *ct, LONGLONG *st) { (void)s; (void)r; *ct = 1000; *st = 1000; return S_OK; }
-static HRESULT WINAPI gts_cont(GuestTimeSource *s, DWORD r, LONGLONG *t) { (void)s; (void)r; *t = 1000; return S_OK; }
-static HRESULT WINAPI gts_state(GuestTimeSource *s, DWORD r, DWORD *st) { (void)s; (void)r; *st = 1; return S_OK; }
-static HRESULT WINAPI gts_props(GuestTimeSource *s, void *p) { (void)s; memset(p, 0, 48); return S_OK; }
-static HRESULT WINAPI gts_underlying(GuestTimeSource *s, void **u) { (void)s; *u = NULL; return E_NOTIMPL; }
-static void *g_gts_vt[] = { gts_qi, gts_ar, gts_rl, gts_chars, gts_key, gts_corr, gts_cont, gts_state, gts_props, gts_underlying };
+static ULONG WINAPI gts_rl(GuestTimeSource *s)
+{
+    if (GetCurrentThreadId() == s->main_tid) InterlockedIncrement(&s->released_on_main);
+    return (ULONG)InterlockedDecrement(&s->refs);
+}
+static HRESULT WINAPI gts_chars(GuestTimeSource *s, DWORD *c) { (void)s; if (c) *c = 0; return S_OK; }
+static HRESULT WINAPI gts_corr(GuestTimeSource *s, DWORD r, LONGLONG *ct, LONGLONG *st)
+{
+    (void)r;
+    if (s->exit_on_poll && GetCurrentThreadId() != s->main_tid) {
+        if (s->entered_ev) SetEvent(s->entered_ev);
+        Sleep(20);
+        InterlockedExchange(&s->poll_exited, 1);
+        ExitThread(0);
+    }
+    if (ct) *ct = 1000;
+    if (st) *st = 1000;
+    return S_OK;
+}
+static HRESULT WINAPI gts_key(GuestTimeSource *s, DWORD *k) { (void)s; if (k) *k = 0; return S_OK; }
+static HRESULT WINAPI gts_state(GuestTimeSource *s, DWORD r, DWORD *st) { (void)s; (void)r; if (st) *st = 1; return S_OK; }
+static HRESULT WINAPI gts_props(GuestTimeSource *s, void *p) { (void)s; if (p) memset(p, 0, 48); return S_OK; }
+static HRESULT WINAPI gts_underlying(GuestTimeSource *s, void **u) { (void)s; if (u) *u = NULL; return E_NOTIMPL; }
+static void *g_gts_vt[] = { gts_qi, gts_ar, gts_rl, gts_chars, gts_corr, gts_key, gts_state, gts_props, gts_underlying };
 
 static void test_mfsession(HMODULE mf)
 {
@@ -548,22 +597,46 @@ static void test_mfsession(HMODULE mf)
         IUnknown_Release(sess);
     }
 
-    /* SIB-H17AE-16 smoke: PresentationClock with custom time source start/stop/release */
+    /* SIB-H17AE-16: PresentationClock poll thread unwinds while caller Release() waits in stop_poll() ->
+     * poll_unwound_end must drop poll ref before waking stop_poll() so source_->Release() completes before clock->Release() returns. */
     IUnknown *clk = NULL;
     hr = pClk((void **)&clk);
     CHECK(hr == S_OK && clk != NULL, "MFCreatePresentationClock hr=%#lx", (unsigned long)hr);
     if (clk) {
-        GuestTimeSource gts = { g_gts_vt, 1 };
+        HANDLE ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+        GuestTimeSource gts = { g_gts_vt, 1, GetCurrentThreadId(), 1, ev, 0, 0 };
+        DummyClockSink dcs = { g_dcs_vt, 1, GetCurrentThreadId(), 0 };
+        DummyAsyncCb dac = { g_dac_vt, 1 };
         /* IMFPresentationClock: 0..2 IUnk, 3..7 IMFClock, 8 SetTimeSource, 9 GetTimeSource, 10 GetTime, 11 AddClockStateSink, 12 RemoveClockStateSink, 13 Start, 14 Stop */
         typedef HRESULT (WINAPI *setts_fn)(void *, void *);
+        typedef HRESULT (WINAPI *addsink_fn)(void *, void *);
         typedef HRESULT (WINAPI *start_fn)(void *, LONGLONG);
-        typedef HRESULT (WINAPI *stop_fn)(void *);
+        typedef HRESULT (WINAPI *settimer_fn)(void *, DWORD, LONGLONG, void *, void *, IUnknown **);
         void **cvt = *(void ***)clk;
         CHECK(((setts_fn)cvt[8])(clk, &gts) == S_OK, "PresentationClock::SetTimeSource");
+        CHECK(((addsink_fn)cvt[11])(clk, &dcs) == S_OK, "PresentationClock::AddClockStateSink");
         CHECK(((start_fn)cvt[13])(clk, 0) == S_OK, "PresentationClock::Start");
-        CHECK(((stop_fn)cvt[14])(clk) == S_OK, "PresentationClock::Stop");
+        IUnknown *tmr = NULL, *key = NULL;
+        hr = IUnknown_QueryInterface(clk, &T_IID_IMFTimer, (void **)&tmr);
+        CHECK(hr == S_OK && tmr != NULL, "QI IMFTimer hr=%#lx", (unsigned long)hr);
+        if (tmr) {
+            hr = ((settimer_fn)(*(void ***)tmr)[3])(tmr, 0, 100000000LL /* 10s */, &dac, NULL, &key);
+            CHECK(hr == S_OK, "IMFTimer::SetTimer hr=%#lx", (unsigned long)hr);
+            IUnknown_Release(tmr);
+        }
+        if (ev) {
+            DWORD w = WaitForSingleObject(ev, 5000);
+            CHECK(w == WAIT_OBJECT_0, "PresentationClock poll thread entered gts_corr w=%lu", (unsigned long)w);
+        }
+        if (key) IUnknown_Release(key);
+        /* Release clock while poll thread unwinds via ExitThread(0): clock MUST destroy & release sink synchronously on main before Release returns */
+        InterlockedExchange(&dcs.released_on_main, 0);
         IUnknown_Release(clk);
-        CHECK(gts.refs == 1, "PresentationClock released time source refs=%ld", (long)gts.refs);
+        CHECK(gts.poll_exited == 1, "PresentationClock poll thread exited=%ld", (long)gts.poll_exited);
+        CHECK(dcs.refs == 1 && dcs.released_on_main >= 1,
+              "SIB-H17AE-16 PresentationClock destroyed synchronously on Release: sink refs=%ld rel_main=%ld",
+              (long)dcs.refs, (long)dcs.released_on_main);
+        if (ev) CloseHandle(ev);
     }
 }
 

@@ -2260,14 +2260,22 @@ class PresentationClock final : public tt::Com<PresentationClock, IClock> {
     void untrack_timer(ClockTimerKey *k);
     void start_poll();
     void stop_poll();
+    struct PollUnwind {
+        PresentationClock *c;
+        bool dropped;
+    };
     static void poll_unwound_end(void *arg)
     {
         if (!arg) return;
-        PresentationClock *c = static_cast<PresentationClock *>(arg);
+        PollUnwind *u = static_cast<PollUnwind *>(arg);
+        PresentationClock *c = u->c;
         tt_mutex_lock_plain(&c->lock_);
-        if (tt_unwind_ending) {
-            LONG cur = __atomic_load_n(&c->int_refs_, __ATOMIC_ACQUIRE);
-            while (cur > 1 && !__atomic_compare_exchange_n(&c->int_refs_, &cur, cur - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+        LONG cur = __atomic_load_n(&c->int_refs_, __ATOMIC_ACQUIRE);
+        while (cur > 1) {
+            if (__atomic_compare_exchange_n(&c->int_refs_, &cur, cur - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                u->dropped = true;
+                break;
+            }
         }
         c->has_poll_tid_ = false;
         c->poll_running_ = false;
@@ -2277,8 +2285,11 @@ class PresentationClock final : public tt::Com<PresentationClock, IClock> {
     static void poll_unwound_ref(void *arg)
     {
         if (!arg) return;
-        PresentationClock *c = static_cast<PresentationClock *>(arg);
-        if (!__atomic_sub_fetch(&c->int_refs_, 1, __ATOMIC_ACQ_REL)) {
+        PollUnwind *u = static_cast<PollUnwind *>(arg);
+        PresentationClock *c = u->c;
+        bool dropped = u->dropped;
+        delete u;
+        if (!dropped && !__atomic_sub_fetch(&c->int_refs_, 1, __ATOMIC_ACQ_REL)) {
             tt_program_call prog;
             delete c;
         }
@@ -2756,9 +2767,12 @@ void PresentationClock::start_poll()
     poll_stop_ = false;
     poll_gen_++;
     if (poll_running_) { pthread_cond_broadcast(&poll_cond_); return; }
+    PollUnwind *u = new (std::nothrow) PollUnwind{ this, false };
+    if (!u) return;
     poll_running_ = true;
     ref();
-    if (!tt_mf_thread(poll_proc, this)) {
+    if (!tt_mf_thread(poll_proc, u)) {
+        delete u;
         poll_running_ = false;
         unref();
     }
@@ -2773,9 +2787,10 @@ void PresentationClock::stop_poll()
 }
 void PresentationClock::poll_proc(void *arg)
 {
-    PresentationClock *c = static_cast<PresentationClock *>(arg);
-    tt::UnwindUndo ref_undo(c, poll_unwound_ref, /*at_end=*/false);
-    tt::UnwindUndo poll_undo(c, poll_unwound_end, /*at_end=*/true);
+    PollUnwind *u = static_cast<PollUnwind *>(arg);
+    PresentationClock *c = u->c;
+    tt::UnwindUndo ref_undo(u, poll_unwound_ref, /*at_end=*/false);
+    tt::UnwindUndo poll_undo(u, poll_unwound_end, /*at_end=*/true);
     tt_own_thread own;
     constexpr int64_t MIN_WAIT_NS = 1000000LL;        /* 1 ms floor against stalled custom clocks / huge rates */
     constexpr int64_t MAX_WAIT_NS = 3600000000000LL;  /* 1 h cap so tv_sec never overflows 32-bit time_t on i386 */
@@ -2922,6 +2937,7 @@ void PresentationClock::poll_proc(void *arg)
      * of the clock and of what it holds of the program (the time source can be on the program's stack) */
     poll_undo.end();
     ref_undo.end();
+    delete u;
     bool last = !__atomic_sub_fetch(&c->int_refs_, 1, __ATOMIC_ACQ_REL);
     c->has_poll_tid_ = false;
     c->poll_running_ = false;
