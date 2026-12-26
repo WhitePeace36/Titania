@@ -215,13 +215,25 @@ static bool session_exists(int dir) { return dir <= 1; }
  * tt_pns_translate). Inside either directory "Global\" links to \BaseNamedObjects and "Local\" to the directory
  * itself. Bug (review 265 H1): every directory was the session's one, so NtOpenMutant("\BaseNamedObjects\x") opened
  * the session's "x" where Windows fails with STATUS_OBJECT_NAME_NOT_FOUND. */
-NTSTATUS object_name(const OA *oa, std::u16string &out, bool need_name, OA *oa_out = nullptr, int *parent = nullptr)
+static inline bool oa_probe_read(const void *p, size_t n, NTSTATUS *pst, bool allow_host)
+{
+    if (!allow_host) return tt_probe_read_range(p, n, pst);
+    if (!n) return true;
+    uintptr_t a = (uintptr_t)p;
+    uintptr_t last = a + n - 1;
+    if (!a || last < a) { *pst = ST_ACCESS_VIOLATION; return false; }
+    if (a <= tt_probe_user_max()) return tt_probe_read_range(p, n, pst);
+    if (tt_mem_readable(p, n)) return true;
+    *pst = ST_ACCESS_VIOLATION;
+    return false;
+}
+NTSTATUS object_name(const OA *oa, std::u16string &out, bool need_name, OA *oa_out = nullptr, int *parent = nullptr, bool allow_host = false)
 {
     out.clear();
     if (oa_out) memset(oa_out, 0, sizeof *oa_out);
     if (!oa) return need_name ? ST_INVALID_PARAMETER : ST_SUCCESS;
     NTSTATUS pst = 0;
-    if (!tt_probe_read_range(oa, sizeof(OA), &pst)) return pst;
+    if (!oa_probe_read(oa, sizeof(OA), &pst, allow_host)) return pst;
     OA oa_copy;
     memcpy(&oa_copy, oa, sizeof oa_copy);
     if (oa_out) *oa_out = oa_copy;
@@ -231,7 +243,7 @@ NTSTATUS object_name(const OA *oa, std::u16string &out, bool need_name, OA *oa_o
         if (oa_copy.RootDirectory) return ST_OBJECT_NAME_INVALID;
         return need_name ? ST_OBJECT_PATH_SYNTAX_BAD : ST_SUCCESS;
     }
-    if (!tt_probe_read_range(oa_copy.ObjectName, sizeof(UNICODE_STRING), &pst)) return pst;
+    if (!oa_probe_read(oa_copy.ObjectName, sizeof(UNICODE_STRING), &pst, allow_host)) return pst;
     UNICODE_STRING us;
     memcpy(&us, oa_copy.ObjectName, sizeof us);
     if (us.Length && ((uintptr_t)us.Buffer & 1)) return (NTSTATUS)0x80000002; /* STATUS_DATATYPE_MISALIGNMENT */
@@ -242,7 +254,7 @@ NTSTATUS object_name(const OA *oa, std::u16string &out, bool need_name, OA *oa_o
     }
     std::u16string raw;
     if (us.Length) {
-        if (!tt_probe_read_range(us.Buffer, us.Length, &pst)) return pst;
+        if (!oa_probe_read(us.Buffer, us.Length, &pst, allow_host)) return pst;
         raw.resize(us.Length / 2);
         if (!raw.empty()) memcpy(raw.data(), us.Buffer, raw.size() * 2);
     }
@@ -535,8 +547,8 @@ struct KeepLastError { DWORD e; KeepLastError() : e(tt_get_last_error()) {} ~Kee
 
 } // namespace
 
-/* for the other Nt object files (ntdll_vm.cpp): the kernel32 name of an OBJECT_ATTRIBUTES */
-NTSTATUS tt_nt_object_name(const void *oa, std::u16string &out, bool need_name) { return object_name((const OA *)oa, out, need_name); }
+/* for the other Nt object files (ntdll_vm.cpp, spawn.cpp): the kernel32 name of an OBJECT_ATTRIBUTES (may be pre-probed host copy) */
+NTSTATUS tt_nt_object_name(const void *oa, std::u16string &out, bool need_name) { return object_name((const OA *)oa, out, need_name, nullptr, nullptr, true); }
 
 /* Resolve an OBJECT_ATTRIBUTES targeting \KnownDlls or \KnownDlls32 (directly or via RootDirectory).
  * Returns true if handled (with *status_out set; on ST_SUCCESS, dll_out holds the canonical lowercase DLL
@@ -958,19 +970,19 @@ static bool dir_refuses_all(int id)
 /* object_name() for a call that makes the object if there is none of that name. A descriptor, OBJ_PERMANENT and
  * ACCESS_SYSTEM_SECURITY have errors of their own, which come first: such a call is not refused here (with a descriptor or a
  * privilege that is good Windows is not recorded) */
-static NTSTATUS new_object_name(const OA *oa, ACCESS_MASK access, std::u16string &out, OA *oa_out)
+static NTSTATUS new_object_name(const OA *oa, ACCESS_MASK access, std::u16string &out, OA *oa_out, bool allow_host = false)
 {
     if (!oa) return ST_SUCCESS;
     if (tt_oa_misaligned(oa)) return (NTSTATUS)0x80000002;
     int parent = -1;
-    if (NTSTATUS st = object_name(oa, out, false, oa_out, &parent)) return st;
+    if (NTSTATUS st = object_name(oa, out, false, oa_out, &parent, allow_host)) return st;
     if (oa_out->SecurityDescriptor || (oa_out->Attributes & 0x10 /* OBJ_PERMANENT */) || (access & 0x01000000u)) return ST_SUCCESS;
     return dir_refuses_all(parent) && !oa_out->RootDirectory && !named_exists(out) ? ST_ACCESS_DENIED : ST_SUCCESS;
 }
 NTSTATUS tt_nt_new_object_name(const void *oa, ACCESS_MASK access, std::u16string &out)
 {
     OA oa_copy;
-    return new_object_name((const OA *)oa, access, out, &oa_copy);
+    return new_object_name((const OA *)oa, access, out, &oa_copy, true);
 }
 static int dir_of(const tt_object *o) { return ((const dir_obj *)o->u.custom.data)->id; }
 static void dir_destroy(void *p)

@@ -2655,7 +2655,7 @@ BOOL tt_hid_ioctl(tt_object *o, DWORD code, void *in, DWORD in_len, void *out, D
 {
     DWORD n = 0;
     NTSTATUS pst = 0;
-    if ((ret && !tt_probe_write_range(ret, sizeof *ret, &pst)) ||
+    if ((ret && !tt_mem_writable(ret, sizeof *ret)) ||
         (ov && !tt_is_nt_req(ov) && !tt_probe_write_range(ov, sizeof(OVL), &pst))) {
         tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE;
     }

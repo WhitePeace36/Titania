@@ -7221,6 +7221,7 @@ run "test_h16l_xml_1440 (Hunt-16 P5B XML/WebSocket/MSXML/WWS: H16L-1..11, H16L-1
 run "test_h16k_dw_1440 (Hunt-16 P5A DirectWrite/UIA/RichEdit/GDI+: H16K-3..7, H16K-10..11, H16K-17..18)" "TEST_H16K_DW_1440 OK" sh -c 'env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h16k_dw_1440.exe'
 run "test_h16l_dom_1440 (Hunt-16 P5B MSHTML DOM/Doc/Events/Location/XHR: H16L-18/23)" "TEST_H16L_DOM_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h16l_dom_1440.exe
 run "test_h16l_web_1440 (Hunt-16 P5B Web/MSHTML/Script H16L-16,17,19,20,21,22,23: SelfPin, post-AppCall poke, guest-heap staging, xmlHashScan SEH, ProtocolObj exit, SAFEARRAY multi-dim probe, FUNCDESC/TYPEATTR probes, SAXAttributes UAF)" "TEST_H16L_WEB_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h16l_web_1440.exe
+run "test_h16_sib_p126_1440 (Hunt-16 Siblings P126: SIB-H16P-1/3/5/6/7/10, SIB-H16SA-3/4/18, SIB-H16IO-18/27, rtl_sync TT_LEAF)" "TEST_H16_SIB_P126_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h16_sib_p126_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

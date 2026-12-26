@@ -88,8 +88,11 @@ HRESULT marshal_apt_invoke(long target_apt, Fn &&fn)
         auto *b = static_cast<CallBox *>(p);
         tt::IUnknown *saved = tt_com_ei_take();
         DWORD code = 0;
-        bool ok = tt_seh_guard([](void *q) { auto *x = static_cast<CallBox *>(q); x->hr = (*x->fn)(); },
-                               b, tt_com_seh_filter, nullptr, &code);
+        bool ok = tt_seh_guard([](void *q) {
+            auto *x = static_cast<CallBox *>(q);
+            tt::AppCall app;
+            x->hr = (*x->fn)();
+        }, b, tt_com_seh_filter, nullptr, &code);
         b->ei = tt_com_ei_take();
         tt_com_ei_set(saved);
         if (saved) safe_release(saved);
@@ -115,11 +118,18 @@ HRESULT marshal_apt_invoke(long target_apt, Fn &&fn)
 HRESULT wrap_iface_proxy(tt::IUnknown *raw, long src_apt, const GUID &iid, void **out);
 HRESULT marshal_proxy_qi(tt::IUnknown *target, long src_apt, const GUID &g, void **out)
 {
+    if (!tt_probe_com_slots(target, { 0 }, false)) return E_FAIL;
     tt::IUnknown *raw = nullptr;
-    HRESULT hr = marshal_apt_invoke(src_apt, [&]() { return target->QueryInterface(g, (void **)&raw); });
+    HRESULT hr = marshal_apt_invoke(src_apt, [&]() {
+        if (!tt_probe_com_slots(target, { 0 }, false)) return E_FAIL;
+        return target->QueryInterface(g, (void **)&raw);
+    });
     if (hr < 0 || !raw) return hr < 0 ? hr : E_NOINTERFACE;
     if (src_apt != tt_com_apartment()) return wrap_iface_proxy(raw, src_apt, g, out);
-    *out = raw;
+    if (!tt_poke(out, static_cast<void *>(raw))) {
+        marshal_release_on_apt(raw, src_apt);
+        return E_POINTER;
+    }
     return S_OK;
 }
 }
@@ -781,17 +791,23 @@ static StubMgr *stub_get_or_create(tt::IUnknown *id, long apt)
         }
     }
     /* Probe IExternalConnection and take stub's identity reference outside table_lock. */
-    id->AddRef();
+    if (!tt_probe_com_slots(id, { 1 }, false)) return nullptr;
+    { tt::AppCall app; id->AddRef(); }
+    tt::UnwindUndo id_undo(id, [](void *p) { safe_release(static_cast<tt::IUnknown *>(p)); });
     bool has_ec = false;
     IExternalConnection_m *ec = nullptr;
-    if (id->QueryInterface(IID_IExternalConnection_m, (void **)&ec) >= 0 && ec) {
-        has_ec = true;
-        ec->Release();
+    if (tt_probe_com_slots(id, { 0 }, false)) {
+        HRESULT ehr = E_NOINTERFACE;
+        { tt::AppCall app; ehr = id->QueryInterface(IID_IExternalConnection_m, (void **)&ec); }
+        if (ehr >= 0 && ec) {
+            has_ec = true;
+            safe_release(ec);
+        }
     }
     void *vtbl = nullptr;
     (void)tt_peek_ptr(id, &vtbl);
     StubMgr *fresh = new (std::nothrow) StubMgr();
-    if (!fresh) { safe_release(id); return nullptr; }
+    if (!fresh) { id_undo.end(); safe_release(id); return nullptr; }
     fresh->identity = id;
     fresh->orig_vtbl = vtbl;
     fresh->apt = apt;
@@ -809,6 +825,7 @@ static StubMgr *stub_get_or_create(tt::IUnknown *id, long apt)
             winner = fresh;
         }
     }
+    id_undo.end();
     if (winner != fresh) {
         delete fresh;
         safe_release(id);
@@ -2090,13 +2107,22 @@ struct InprocProxyManager {
         if (local_iid == IID_IMarshal_ || local_iid == IID_IMarshal2_m) { *out = &marshal; addref(); return S_OK; }
         if (local_iid == IID_IClientSecurity_m) { *out = &clisec; addref(); return S_OK; }
         if (local_iid == IID_IMultiQI_m) { *out = &mqi; addref(); return S_OK; }
-        if (handler_inner) {
-            HRESULT hhr = handler_inner->QueryInterface(local_iid, out);
-            if (hhr >= 0 && *out) return S_OK;
-            *out = nullptr;
+        if (handler_inner && tt_probe_com_slots(handler_inner, { 0 }, false)) {
+            void *hout = nullptr;
+            HRESULT hhr = E_NOINTERFACE;
+            { tt::AppCall app; hhr = handler_inner->QueryInterface(local_iid, &hout); }
+            if (hhr >= 0 && hout) {
+                if (!tt_poke(out, hout)) { safe_release(static_cast<tt::IUnknown *>(hout)); return E_POINTER; }
+                return S_OK;
+            }
+            (void)tt_poke(out, (void *)nullptr);
         }
         if (rpc_disconnected) {
-            if (local_iid == IID_IClassFactory_m) { addref(); *out = &cf; return S_OK; }
+            if (local_iid == IID_IClassFactory_m) {
+                addref();
+                if (!tt_poke(out, static_cast<void *>(&cf))) { release(); return E_POINTER; }
+                return S_OK;
+            }
             return RPC_E_DISCONNECTED_M;
         }
         if (__atomic_load_n(&disconnected, __ATOMIC_ACQUIRE)) return CO_E_OBJNOTCONNECTED;
@@ -2106,7 +2132,7 @@ struct InprocProxyManager {
             if (hr < 0 || !raw) return hr < 0 ? hr : E_NOINTERFACE;
             safe_release(raw);
             addref();
-            *out = &cf;
+            if (!tt_poke(out, static_cast<void *>(&cf))) { release(); return E_POINTER; }
             return S_OK;
         }
         /* Check cached or registered custom IPSFactoryBuffer proxy/stub pair */
@@ -2122,7 +2148,7 @@ struct InprocProxyManager {
             pthread_mutex_unlock(&lock);
             if (found) {
                 addref();
-                *out = found;
+                if (!tt_poke(out, found)) { release(); return E_POINTER; }
                 return S_OK;
             }
             GUID ps_clsid{};
@@ -2190,14 +2216,18 @@ struct InprocProxyManager {
                             ch->mark_disconnected();
                             { tt::AppCall app; pb->Disconnect(); }
                             { tt::AppCall app; sb->Disconnect(); }
-                            if (existing_iface) { addref(); *out = existing_iface; return S_OK; }
+                            if (existing_iface) {
+                                addref();
+                                if (!tt_poke(out, existing_iface)) { release(); return E_POINTER; }
+                                return S_OK;
+                            }
                             return CO_E_OBJNOTCONNECTED;
                         }
                         refs.give(ch);
                         refs.give(pb);
-                        refs.give(this);
                         refs.give(sb);
-                        *out = iface_ptr; /* CreateProxy already called outer->AddRef() */
+                        if (!tt_poke(out, iface_ptr)) return E_POINTER; /* refs drops caller's outer ref */
+                        refs.give(this);
                         return S_OK;
                     }
                 }
@@ -2208,7 +2238,10 @@ struct InprocProxyManager {
         if (hr < 0 || !owned) return hr < 0 ? hr : E_NOINTERFACE;
         if (src_apt != dst_apt)
             return wrap_iface_proxy(owned, (long)src_apt, local_iid, out);
-        *out = owned;
+        if (!tt_poke(out, static_cast<void *>(owned))) {
+            safe_release(owned);
+            return E_POINTER;
+        }
         return S_OK;
     }
 };
@@ -2238,19 +2271,19 @@ HRESULT wrap_iface_proxy(tt::IUnknown *raw, long src_apt, const GUID &iid, void 
     if (iid == tt_marshal_ps::IID_IDataObject_m) {
         auto *px = new (std::nothrow) tt_marshal_ps::DataObjectProxy(static_cast<tt_marshal_ps::IDataObject_m *>(raw), src_apt);
         if (!px) { safe_release(raw); return E_OUTOFMEMORY; }
-        *out = static_cast<tt_marshal_ps::IDataObject_m *>(px);
+        if (!tt_poke(out, static_cast<void *>(static_cast<tt_marshal_ps::IDataObject_m *>(px)))) { px->Release(); return E_POINTER; }
         return S_OK;
     }
     if (iid == IID_IDBProperties_m) {
         auto *px = new (std::nothrow) tt_marshal_ps::DBPropertiesProxy(static_cast<IDBProperties_m *>(raw), src_apt);
         if (!px) { safe_release(raw); return E_OUTOFMEMORY; }
-        *out = static_cast<IDBProperties_m *>(px);
+        if (!tt_poke(out, static_cast<void *>(static_cast<IDBProperties_m *>(px)))) { px->Release(); return E_POINTER; }
         return S_OK;
     }
     if (iid == IID_IDispatchEx_m) {
         auto *px = new (std::nothrow) tt_marshal_ps::DispatchExProxy(static_cast<IDispatchEx_m *>(raw), src_apt);
         if (!px) { safe_release(raw); return E_OUTOFMEMORY; }
-        *out = static_cast<IDispatchEx_m *>(px);
+        if (!tt_poke(out, static_cast<void *>(static_cast<IDispatchEx_m *>(px)))) { px->Release(); return E_POINTER; }
         return S_OK;
     }
     {
@@ -2270,7 +2303,7 @@ HRESULT wrap_iface_proxy(tt::IUnknown *raw, long src_apt, const GUID &iid, void 
             return phr;
         }
     }
-    *out = raw;
+    if (!tt_poke(out, static_cast<void *>(raw))) { safe_release(raw); return E_POINTER; }
     return S_OK;
 }
 
@@ -2841,13 +2874,19 @@ HRESULT tt_com_qi_ftm(tt::IUnknown *outer, const GUID &iid, void **out, bool wit
             if (tt::com_outer_slot_ok(outer, 2)) { tt::AppCall app; outer->Release(); }
             return E_OUTOFMEMORY;
         }
-        *out = static_cast<IMarshal_ *>(t);
+        if (!tt_poke(out, static_cast<void *>(static_cast<IMarshal_ *>(t)))) {
+            t->Release();
+            return E_POINTER;
+        }
         return S_OK;
     }
     if (with_agile && *piid == IID_IAgileObject_m) {
         if (!tt::com_outer_slot_ok(outer, 1)) return E_FAIL;
         { tt::AppCall app; outer->AddRef(); }
-        *out = outer;
+        if (!tt_poke(out, static_cast<void *>(outer))) {
+            if (tt::com_outer_slot_ok(outer, 2)) { tt::AppCall app; outer->Release(); }
+            return E_POINTER;
+        }
         return S_OK;
     }
     return E_NOINTERFACE;
@@ -2860,22 +2899,33 @@ HRESULT tt_marshal_wrap_sta_proxy(tt::IUnknown *obj, const GUID &iid, void **out
     const GUID *piid = tt_refiid_ptr(iid);
     if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
     if (!obj) return E_INVALIDARG;
+    if (!tt_probe_com_slots(obj, { 0 }, false)) return E_FAIL;
     GUID local_iid = *piid;
+    auto safe_qi = [&](const GUID &g, void **dst) -> HRESULT {
+        if (!tt_probe_com_slots(obj, { 0 }, false)) return E_FAIL;
+        tt::AppCall app;
+        return obj->QueryInterface(g, dst);
+    };
     bool proxy_iid = (local_iid == IID_IUnknown || local_iid == IID_IMarshal_ || local_iid == IID_IMarshal2_m ||
                       local_iid == IID_IClientSecurity_m || local_iid == IID_IMultiQI_m || local_iid == IID_IClassFactory_m);
-    if (!proxy_iid) return obj->QueryInterface(local_iid, out);
+    if (!proxy_iid) return safe_qi(local_iid, out);
     /* Objects that already implement IMarshal handle their own cross-apartment marshaling. */
     IMarshal_ *own_m = nullptr;
-    if (obj->QueryInterface(IID_IMarshal_, (void **)&own_m) >= 0 && own_m) {
-        own_m->Release();
-        return obj->QueryInterface(local_iid, out);
+    if (safe_qi(IID_IMarshal_, (void **)&own_m) >= 0 && own_m) {
+        safe_release(own_m);
+        return safe_qi(local_iid, out);
     }
     tt::IUnknown *canon = nullptr;
-    HRESULT hr = obj->QueryInterface(IID_IUnknown, (void **)&canon);
+    HRESULT hr = safe_qi(IID_IUnknown, (void **)&canon);
     if (hr < 0 || !canon) return hr < 0 ? hr : E_NOINTERFACE;
     /* Synthetic host-STA apartment ID (kSyntheticHostStaApt != 0 MTA) so re-marshaling carries STA origin. */
-    StubMgr *sm = stub_get_or_create(canon, kSyntheticHostStaApt);
-    canon->Release();
+    StubMgr *sm = nullptr;
+    {
+        tt::UnwindUndo canon_undo(canon, [](void *p) { safe_release(static_cast<tt::IUnknown *>(p)); });
+        sm = stub_get_or_create(canon, kSyntheticHostStaApt);
+        canon_undo.end();
+    }
+    safe_release(canon);
     if (!sm) return E_OUTOFMEMORY;
     if (!stub_add_strong(sm)) { sm->release_cpp(); return CO_E_OBJNOTCONNECTED; }
     auto *pm = new (std::nothrow) InprocProxyManager(sm, kSyntheticHostStaApt, tt_com_apartment(), true, false);

@@ -1663,11 +1663,32 @@ static ULONG xs_max_len(void)
  * when its XState is out of range, NULL with success when no CONTEXT_EX follows the CONTEXT (its XSTATE part is left
  * out). shortcut: Windows' kernel likely fails that plain CONTEXT too (STATUS_INVALID_PARAMETER); programs that set the
  * flag on one keep working (wave_810), upgrade if one depends on the error. */
+/* Host-stack-safe range/val reader for internal SEH/debug CONTEXTs that may sit > tt_probe_user_max() on non-LAA i386,
+ * while preserving exact clamped tt_probe_read_range (incl. PAGE_GUARD status) for user-space pointers. */
+static inline bool xs_read_range(const void *p, size_t n, NTSTATUS *st)
+{
+    if (!n) return true;
+    uintptr_t a = (uintptr_t)p;
+    uintptr_t last = a + n - 1;
+    if (!a || last < a) { *st = STATUS_ACCESS_VIOLATION; return false; }
+    if (a <= tt_probe_user_max()) return tt_probe_read_range(p, n, st);
+    if (tt_mem_readable(p, n)) return true;
+    *st = STATUS_ACCESS_VIOLATION;
+    return false;
+}
+template <typename T>
+static inline bool xs_read_val(const T *p, T *out, NTSTATUS *st)
+{
+    if (!xs_read_range(p, sizeof(T), st)) return false;
+    memcpy(out, p, sizeof(T));
+    return true;
+}
+
 static XSAVE_AREA_HEADER_ *ctx_xstate_hdr(const CONTEXT *c, XSAVE_AREA_HEADER_ *h, ULONG *len, NTSTATUS *st)
 {
     const CONTEXT_EX_ *exp = (const CONTEXT_EX_ *)(c + 1);
     CONTEXT_EX_ ex;
-    if (!tt_probe_read_val(exp, &ex, st)) return nullptr;
+    if (!xs_read_val(exp, &ex, st)) return nullptr;
     if (ex.Legacy.Offset != -(LONG)sizeof(CONTEXT) || ex.All.Offset != -(LONG)sizeof(CONTEXT)) return nullptr;
     if (ex.XState.Offset < (LONG)sizeof(CONTEXT_EX_) || ex.XState.Length < kXsMin || ex.XState.Length > xs_max_len()) {
         *st = ST_INVALID_PARAMETER;
@@ -1675,7 +1696,7 @@ static XSAVE_AREA_HEADER_ *ctx_xstate_hdr(const CONTEXT *c, XSAVE_AREA_HEADER_ *
     }
     XSAVE_AREA_HEADER_ *xs = (XSAVE_AREA_HEADER_ *)((BYTE *)exp + ex.XState.Offset);
     if ((uintptr_t)xs < (uintptr_t)exp) { *st = ST_INVALID_PARAMETER; return nullptr; }
-    if (!tt_probe_read_val(xs, h, st)) return nullptr;
+    if (!xs_read_val(xs, h, st)) return nullptr;
     *len = ex.XState.Length;
     return xs;
 }
@@ -1701,18 +1722,18 @@ extern "C" NTSTATUS tt_xstate_check_ex(const CONTEXT *c, DWORD flags)
     if (!tt_probe_read_val(xs, &h, &st)) return st;
     return ST_SUCCESS;
 }
-static XSAVE_AREA_HEADER_ *ctx_xstate(const CONTEXT *c, ULONG *len, NTSTATUS *st)
+static XSAVE_AREA_HEADER_ *ctx_xstate(const CONTEXT *c, ULONG *len, NTSTATUS *st, bool allow_host = false)
 {
     const CONTEXT_EX_ *exp = (const CONTEXT_EX_ *)(c + 1);
     CONTEXT_EX_ ex;
-    if (!tt_probe_read_val(exp, &ex, st)) return nullptr;
+    if (!(allow_host ? xs_read_val(exp, &ex, st) : tt_probe_read_val(exp, &ex, st))) return nullptr;
     if (ex.Legacy.Offset != -(LONG)sizeof(CONTEXT) || ex.All.Offset != -(LONG)sizeof(CONTEXT)) return nullptr;
     if (ex.XState.Offset < (LONG)sizeof(CONTEXT_EX_) || ex.XState.Length < kXsMin || ex.XState.Length > xs_max_len()) {
         *st = ST_INVALID_PARAMETER;
         return nullptr;
     }
     XSAVE_AREA_HEADER_ *xs = (XSAVE_AREA_HEADER_ *)((BYTE *)exp + ex.XState.Offset);
-    if (!tt_probe_read_range(xs, ex.XState.Length, st)) return nullptr;
+    if (!(allow_host ? xs_read_range(xs, ex.XState.Length, st) : tt_probe_read_range(xs, ex.XState.Length, st))) return nullptr;
     *len = ex.XState.Length;
     return xs;
 }
@@ -1750,7 +1771,7 @@ extern "C" int tt_xstate_ymm_read(const CONTEXT *c, uint8_t *out, NTSTATUS *st)
 {
     *st = ST_SUCCESS;
     DWORD f;
-    if (!tt_probe_read_val(&c->ContextFlags, &f, st) || (f & kXState) != kXState || !(tt_xstate_flags() & TT_XS_AVX)) return 0;
+    if (!xs_read_val(&c->ContextFlags, &f, st) || (f & kXState) != kXState || !(tt_xstate_flags() & TT_XS_AVX)) return 0;
     ULONG len = 0;
     XSAVE_AREA_HEADER_ h;
     const XSAVE_AREA_HEADER_ *xs = ctx_xstate_hdr(c, &h, &len, st);
@@ -1758,7 +1779,7 @@ extern "C" int tt_xstate_ymm_read(const CONTEXT *c, uint8_t *out, NTSTATUS *st)
     if ((h.CompactionMask & kCompacted) && !(h.CompactionMask & 4)) return 0;
     if (!(h.Mask & 4)) return 1;
     if (len < kXsFull) { *st = ST_BUFFER_OVERFLOW; return 0; }
-    if (!tt_probe_read_range((const BYTE *)xs + kXsAvx, 256, st)) return 0;
+    if (!xs_read_range((const BYTE *)xs + kXsAvx, 256, st)) return 0;
     memcpy(out, (const BYTE *)xs + kXsAvx, 256);
     return 2;
 }
@@ -1772,10 +1793,10 @@ void tt_xstate_ymm_set(CONTEXT *c, const uint8_t *ymmh)
     if (!(tt_xstate_flags() & TT_XS_AVX) || !c || !ymmh) return;
     NTSTATUS st = ST_SUCCESS;
     DWORD f = 0;
-    if (!tt_probe_read_val(&c->ContextFlags, &f, &st) || (f & kXState) != kXState) return;
+    if (!xs_read_val(&c->ContextFlags, &f, &st) || (f & kXState) != kXState) return;
     ULONG len = 0;
-    XSAVE_AREA_HEADER_ *xs = ctx_xstate(c, &len, &st);
-    if (!xs || len < kXsFull) return;
+    XSAVE_AREA_HEADER_ *xs = ctx_xstate(c, &len, &st, true);
+    if (!xs || len < kXsFull || !tt_mem_writable(xs, kXsFull)) return;
     XSAVE_AREA_HEADER_ h;
     memcpy(&h, xs, sizeof h);
     h.Mask |= 4;
@@ -1930,7 +1951,7 @@ extern "C" uint64_t tt_xstate_read_avx512(const CONTEXT *c, uint8_t *xsave_buf, 
     *st = ST_SUCCESS;
     if (!(tt_xstate_flags() & TT_XS_AVX512)) return 0;
     DWORD f = 0;
-    if (!tt_probe_read_val(&c->ContextFlags, &f, st) || (f & kXState) != kXState) return live_rfbm;
+    if (!xs_read_val(&c->ContextFlags, &f, st) || (f & kXState) != kXState) return live_rfbm;
     ULONG len = 0;
     XSAVE_AREA_HEADER_ h;
     const XSAVE_AREA_HEADER_ *xs = ctx_xstate_hdr(c, &h, &len, st);
@@ -1950,7 +1971,7 @@ extern "C" uint64_t tt_xstate_read_avx512(const CONTEXT *c, uint8_t *xsave_buf, 
             *st = ST_BUFFER_OVERFLOW;
             return 0;
         }
-        if (!tt_probe_read_range((const uint8_t *)xs + off, g_xs_host.sz[i], st)) return 0;
+        if (!xs_read_range((const uint8_t *)xs + off, g_xs_host.sz[i], st)) return 0;
         memcpy(xsave_buf + g_xs_host.off[i], (const uint8_t *)xs + off, g_xs_host.sz[i]);
     }
     uint64_t bv = (live_bv & ~covered) | overlay;
@@ -1967,7 +1988,7 @@ extern "C" uint64_t tt_xstate_prepare_avx512(const CONTEXT *c, uint8_t *xsave_bu
     uint8_t fl = tt_xstate_flags();
     if (!(fl & TT_XS_AVX512)) return 0;
     DWORD f = 0;
-    if (!tt_probe_read_val(&c->ContextFlags, &f, st)) return 0;
+    if (!xs_read_val(&c->ContextFlags, &f, st)) return 0;
     ULONG len = 0;
     XSAVE_AREA_HEADER_ h = {};
     const XSAVE_AREA_HEADER_ *xs = nullptr;
@@ -2005,7 +2026,7 @@ extern "C" uint64_t tt_xstate_prepare_avx512(const CONTEXT *c, uint8_t *xsave_bu
                 *st = ST_BUFFER_OVERFLOW;
                 return 0;
             }
-            if (!tt_probe_read_range((const uint8_t *)xs + off, g_xs_host.sz[i], st)) return 0;
+            if (!xs_read_range((const uint8_t *)xs + off, g_xs_host.sz[i], st)) return 0;
             memcpy(xsave_buf + g_xs_host.off[i], (const uint8_t *)xs + off, g_xs_host.sz[i]);
         }
     }

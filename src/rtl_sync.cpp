@@ -18,6 +18,8 @@
 #include "frame_trace.h"
 #include "util/filetime.h"
 #include "util/clock_sync.h"
+#include "util/leaf.h"
+#include "util/unwind_undo.h"
 #include "nt_due.h"
 #include <errno.h>
 #include <sys/syscall.h>
@@ -67,10 +69,15 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS rtl_run_once_begin_slow(v
     KeepLastError keep;
     if (!once) return ST_INVALID_PARAMETER;
     if ((flags & ~3u) || (flags & 3u) == 3u) return ST_INVALID_PARAMETER_2;
-    BOOL pending = FALSE;
-    if (!tt_sync_init_once_begin(once, flags, &pending, ctx))
+    tt::GuestScratch<BOOL> pending;
+    if (!pending) return ST_NO_MEMORY;
+    *pending.get() = FALSE;
+    tt::UnwindUndo pending_undo(pending.heap ? (void *)pending.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
+    BOOL ok = tt_sync_init_once_begin(once, flags, pending.get(), ctx);
+    pending_undo.end();
+    if (!ok)
         return tt_get_last_error() == ERROR_INVALID_PARAMETER ? ST_INVALID_PARAMETER_2 : ST_UNSUCCESSFUL;
-    return pending ? ST_PENDING : ST_SUCCESS;
+    return *pending.get() ? ST_PENDING : ST_SUCCESS;
 }
 static WINAPI TT_NOSP NTSTATUS tt_RtlRunOnceBeginInitialize(void *once, ULONG flags, void **ctx)
 {
@@ -380,6 +387,7 @@ done:
  * barrier no thread completes. */
 static WINAPI NTSTATUS tt_RtlInitBarrier(BARRIER *b, LONG count, LONG spin)
 {
+    TT_LEAF();
     if (!b) return ST_INVALID_PARAMETER;
     b->state = (uint64_t)(uint32_t)count << 32;
     b->inside = 0; b->total = (DWORD)count;
@@ -403,6 +411,7 @@ static WINAPI TT_NOSP void tt_RtlDeleteBarrier(BARRIER *b)
 }
 static WINAPI BOOL tt_InitializeSynchronizationBarrier(BARRIER *b, LONG count, LONG spin)
 {
+    TT_LEAF();
     if (count <= 0 || spin < -1 || tt_RtlInitBarrier(b, count, spin)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     return TRUE;
 }

@@ -350,23 +350,18 @@ static DWORD user_obj_merge_sd_blob(std::vector<BYTE> &stored, bool desktop, DWO
     stored = build_sd(v, 0xF);
     return 0;
 }
-static DWORD user_obj_init_sd(const SD_ *in_sd, bool desktop, std::vector<BYTE> *out)
+static DWORD user_obj_init_sd(const std::vector<BYTE> &in_blob, bool desktop, std::vector<BYTE> *out)
 {
     out->clear();
-    if (!in_sd) return 0;
-    NTSTATUS pst = 0;
-    sd_snap in;
-    bool bad_acl = false;
-    if (!sd_copy(in, in_sd, &pst, &bad_acl)) return pst ? ERROR_NOACCESS : bad_acl ? ERROR_INVALID_ACL : ERROR_INVALID_SECURITY_DESCR;
+    if (in_blob.empty()) return 0;
+    sd_view in = {};
+    if (!view_sd((const SD_ *)in_blob.data(), in_blob.size(), in)) return ERROR_INVALID_SECURITY_DESCR;
     DWORD what = 0;
     if (in.part[0]) what |= 1;
     if (in.part[1]) what |= 2;
     if (in.ctrl & 0x10) what |= 0x18;
     if (in.ctrl & 0x04) what |= 4;
     if (!what) return 0;
-    std::vector<BYTE> in_blob = build_sd(in, 0xF);
-    const SA_ own = { sizeof own, (SD_ *)in_blob.data(), FALSE };   /* the owner and SACL of this copy, not of the one checked before */
-    if (DWORD e = tt_sa_check(&own)) return e;
     return user_obj_merge_sd_blob(*out, desktop, what, in_blob);
 }
 static DWORD user_obj_check_access(const std::vector<BYTE> &stored, bool desktop, DWORD desired, DWORD default_mapped, DWORD *granted_out)
@@ -387,16 +382,13 @@ static DWORD user_obj_check_access(const std::vector<BYTE> &stored, bool desktop
 HANDLE user_obj_open(const WCHAR *wname, bool desktop, bool create, BOOL inherit, DWORD access, const void *sa = nullptr)
 {
     ensure_user_objects_init();
-    const SD_ *sa_sd = nullptr;
+    tt_sa_copy sa_own = {};
+    const void *sa_p = sa;
     DWORD refused = 0;
-    if (sa) {
-        refused = tt_sa_check(sa);
-        if (refused && !tt_sa_refuses_new(refused, sa)) { tt_set_last_error(refused); return NULL; }
-        NTSTATUS pst = 0;
-        SA_ sa_v = {};
-        if (!tt_probe_read_val((const SA_ *)sa, &sa_v, &pst)) { tt_set_last_error(ERROR_NOACCESS); return NULL; }
-        if (sa_v.inherit) inherit = TRUE;
-        sa_sd = (const SD_ *)sa_v.sd;
+    if (sa_p) {
+        refused = sa_own.check(sa_p);
+        if (refused && !tt_sa_refuses_new(refused, sa_p)) { tt_set_last_error(refused); return NULL; }
+        if (sa_own.own.inherit) inherit = TRUE;
     }
     if (desktop) {
         if (!wname || !*wname) { tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
@@ -433,8 +425,8 @@ HANDLE user_obj_open(const WCHAR *wname, bool desktop, bool create, BOOL inherit
     }
     if (!n) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     std::vector<BYTE> init_sd;
-    if (create && sa_sd && !refused) {
-        if (DWORD e = user_obj_init_sd(sa_sd, desktop, &init_sd)) {
+    if (create && !sa_own.sd.empty() && !refused) {
+        if (DWORD e = user_obj_init_sd(sa_own.sd, desktop, &init_sd)) {
             free(n);
             tt_set_last_error(e);
             return NULL;

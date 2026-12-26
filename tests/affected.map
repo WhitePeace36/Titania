@@ -15519,3 +15519,13 @@ tests/test_h16l_web_1440.c      ^test_h16l_web_1440\b
 src/p2_web_ifaces.cpp           ^test_h16l_web_1440\b
 src/p2_web_mshtml_classes.cpp   ^test_h16l_web_1440\b
 src/p2_web_script_classes.cpp   ^test_h16l_web_1440\b
+# test_h16_sib_p126_1440: Hunt-16 Siblings P126 (com_identity, marshal, hid, ntdll_obj, rtl_sync, ntdll_rtl_ext, dcomp, user32_misc)
+src/util/com_identity.h              ^test_h16_sib_p126_1440\b
+src/marshal.cpp                      ^test_h16_sib_p126_1440\b
+src/hid.cpp                          ^test_h16_sib_p126_1440\b
+src/ntdll_obj.cpp                    ^test_h16_sib_p126_1440\b
+src/rtl_sync.cpp                     ^test_h16_sib_p126_1440\b
+src/ntdll_rtl_ext.cpp                ^test_h16_sib_p126_1440\b
+src/dcomp.cpp                        ^test_h16_sib_p126_1440\b
+src/user32_misc.cpp                  ^test_h16_sib_p126_1440\b
+tests/test_h16_sib_p126_1440.c       ^test_h16_sib_p126_1440\b
