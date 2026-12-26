@@ -636,7 +636,8 @@ static UINT record_set_stream(DWORD h, UINT i, const char *upath, bool reset)
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return ERROR_INVALID_DATA; }
     if (st.st_size < 0 || (uint64_t)st.st_size > MAX_STREAM_BYTES) { close(fd); return 14 /* ERROR_OUTOFMEMORY */; }
     { int fl = fcntl(fd, F_GETFL); if (fl >= 0 && (fl & O_NONBLOCK)) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK); }
-    auto b = std::make_shared<Blob>();
+    std::shared_ptr<Blob> b(new (std::nothrow) Blob());
+    if (!b) { close(fd); return 14 /* ERROR_OUTOFMEMORY */; }
     std::vector<char> buf(65536);
     ssize_t n;
     for (;;) {
@@ -761,7 +762,10 @@ static UINT get_suminfo(DWORD hdb, const ustr &path, UINT updates, DWORD *ph)
         if (!db) return ERROR_INVALID_HANDLE;
         tt::ScopedLock l(db->lock);
         if (db->suminfo_unreadable) return E_INSTALL_PACKAGE_INVALID;
-        if (!db->suminfo) db->suminfo = std::make_shared<SummaryInfo>();
+        if (!db->suminfo) {
+            db->suminfo.reset(new (std::nothrow) SummaryInfo());
+            if (!db->suminfo) return 14 /* ERROR_OUTOFMEMORY */;
+        }
         if (updates && !db->read_only) s->db = db;   /* (else it does not hold the file: win26100 sweep175 q1440.left.*.summary_*) */
         s->of_package = db->pkg_props_cb != nullptr;
         s->si = updates ? make_tracked_suminfo(*db->suminfo) : db->suminfo;
@@ -778,7 +782,8 @@ static UINT get_suminfo(DWORD hdb, const ustr &path, UINT updates, DWORD *ph)
                 db->unix_path = up;
                 db->read_only = (updates == 0);
                 memcpy(db->clsid, db->stg.root_clsid(), 16);
-                db->suminfo = std::make_shared<SummaryInfo>();
+                db->suminfo.reset(new (std::nothrow) SummaryInfo());
+                if (!db->suminfo) return 14 /* ERROR_OUTOFMEMORY */;
                 for (uint32_t ci : db->stg.root_children()) {
                     if (db->stg.dir[ci].type == 2 && db->stg.dir[ci].name == u"\x0005SummaryInformation") {
                         std::vector<uint8_t> sd;

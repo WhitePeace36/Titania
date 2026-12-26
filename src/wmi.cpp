@@ -75,7 +75,8 @@ struct VarBox {
     static std::shared_ptr<const VarBox> take(VARIANT &own)
     {
         VarBox *vb = new (std::nothrow) VarBox(std::move(own));
-        return vb ? std::shared_ptr<const VarBox>(vb) : nullptr;
+        if (!vb) { tt_VariantClear(&own); return {}; }
+        return std::shared_ptr<const VarBox>(vb);
     }
 };
 struct qual_item {
@@ -2977,6 +2978,7 @@ public:
         HRESULT hr = variant_copy_ind(&copy, val);
         if (FAILED(hr)) return hr;
         auto box = VarBox::take(copy);
+        if (!box) return WBEM_E_OUT_OF_MEMORY;
         std::u16string key((const char16_t *)name);
         std::shared_ptr<const VarBox> old;
         pthread_mutex_lock(&lock_);
@@ -3873,6 +3875,7 @@ HRESULT WINAPI QualifierSet::Put(LPCWSTR name, VARIANT *val, LONG flavor)
     HRESULT hr = variant_copy_ind(&copy, val);
     if (FAILED(hr)) return hr;
     auto box = VarBox::take(copy);
+    if (!box) return WBEM_E_OUT_OF_MEMORY;
     std::string n = u8(name);
     std::shared_ptr<const VarBox> old;
     lock();
