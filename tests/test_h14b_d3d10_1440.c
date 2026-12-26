@@ -655,6 +655,24 @@ static void test_h14b12_include_and_probes(HMODULE d47)
               "H14B-12: D3DPreprocess ID3DInclude AppCall hr=%#lx open=%d close=%d w32=%d",
               (unsigned long)hr, inc2.open_cnt, inc2.close_cnt, inc2.nested_win32_ok);
         if (pp) pp->lpVtbl->Release(pp);
+
+        /* SEH unwind out of nested ID3DInclude::Open in D3DCompile2 & D3DPreprocess must close outer include */
+        IncObj inc_u1 = { &g_inc_vtbl, 0, 0, 0, 1 /* throw_on_b */, NULL, NULL };
+        struct seh_node sn_u = {0, 0};
+        struct comp_probe_args au = { pC2, pPre, hlsl, sizeof(hlsl) - 1, NULL, (ID3DInclude *)&inc_u1, "main", NULL, 0, 0, S_OK };
+        int cu = seh_call(call_comp_probe, &au, &sn_u);
+        CHECK(cu == 1 && sn_u.code == 0xE0004321u && inc_u1.open_cnt == 2 && inc_u1.close_cnt == 1,
+              "H14B-12: D3DCompile2 SEH unwind must close outer include (caught=%d code=%#lx open=%d close=%d)",
+              cu, (unsigned long)sn_u.code, inc_u1.open_cnt, inc_u1.close_cnt);
+
+        IncObj inc_u2 = { &g_inc_vtbl, 0, 0, 0, 1 /* throw_on_b */, NULL, NULL };
+        memset(&sn_u, 0, sizeof sn_u);
+        au.inc = (ID3DInclude *)&inc_u2;
+        au.is_pre = 1;
+        cu = seh_call(call_comp_probe, &au, &sn_u);
+        CHECK(cu == 1 && sn_u.code == 0xE0004321u && inc_u2.open_cnt == 2 && inc_u2.close_cnt == 1,
+              "H14B-12: D3DPreprocess SEH unwind must close outer include (caught=%d code=%#lx open=%d close=%d)",
+              cu, (unsigned long)sn_u.code, inc_u2.open_cnt, inc_u2.close_cnt);
     }
 
     /* 2. Bad defs, entry, sdata, and inc pointers must return E_INVALIDARG without faulting */

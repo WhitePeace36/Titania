@@ -472,6 +472,18 @@ bool eval_pp_cond(const std::string &raw, const std::unordered_map<std::string, 
 }
 
 /* Lightweight preprocessor for SM1-3 assembly (handles comments, continuations, #define/#undef, #if/#ifdef/#ifndef/#elif/#else/#endif, #line, #include) */
+static void asm_close_inc(ID3DInclude_ *h, const void *d, bool guest)
+{
+    if (guest) {
+        if (tt_probe_com_iface(h, 2, true)) {
+            tt::AppCall app;
+            h->Close(d);
+        }
+    } else {
+        h->Close(d);
+    }
+}
+
 bool preprocess_asm_impl(const char *src, size_t len, const char *filename,
                          std::unordered_map<std::string, std::string> &macros, ID3DInclude_ *inc, bool is_guest_inc,
                          std::string &out, std::string &errors, size_t &steps, int depth)
@@ -650,36 +662,19 @@ bool preprocess_asm_impl(const char *src, size_t len, const char *filename,
                     errors += "error: failed to open include '" + inc_name + "'\n";
                     return false;
                 }
-                auto close_inc = [](ID3DInclude_ *h, const void *d, bool guest) {
-                    if (guest) {
-                        if (tt_probe_com_iface(h, 2, true)) {
-                            tt::AppCall app;
-                            h->Close(d);
-                        }
-                    } else {
-                        h->Close(d);
-                    }
-                };
                 struct AsmIncUndo { ID3DInclude_ *inc; const void *data; bool guest; };
                 auto *ug = new (std::nothrow) AsmIncUndo{ inc, idata, is_guest_inc };
                 if (!ug) {
-                    close_inc(inc, idata, is_guest_inc);
+                    asm_close_inc(inc, idata, is_guest_inc);
                     errors += "error: out of memory\n";
                     return false;
                 }
                 bool ok = false;
                 {
                     tt::UnwindUndo inc_undo(ug, [](void *p) {
-                        auto *g = (AsmIncUndo *)p;
-                        if (g->guest) {
-                            if (tt_probe_com_iface(g->inc, 2, true)) {
-                                tt::AppCall app;
-                                g->inc->Close(g->data);
-                            }
-                        } else {
-                            g->inc->Close(g->data);
-                        }
-                        delete g;
+                        AsmIncUndo g = *(AsmIncUndo *)p;
+                        delete (AsmIncUndo *)p;
+                        asm_close_inc(g.inc, g.data, g.guest);
                     });
                     if (ibytes > MAX_PP_OUTPUT) {
                         errors += "error: include file size limit exceeded\n";
@@ -691,7 +686,7 @@ bool preprocess_asm_impl(const char *src, size_t len, const char *filename,
                     inc_undo.end();
                 }
                 delete ug;
-                close_inc(inc, idata, is_guest_inc);
+                asm_close_inc(inc, idata, is_guest_inc);
                 if (!ok || !append_nl()) return false;
             } else if (dir == "error") {
                 errors += "error: #error " + line.substr(a) + "\n";

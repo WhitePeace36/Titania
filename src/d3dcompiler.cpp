@@ -28,6 +28,7 @@
 #include "util/guest_probe.h"
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
+#include "util/unwind_undo.h"
 #include "com.h"
 #include <algorithm>
 #include <cstdio>
@@ -1020,63 +1021,93 @@ HRESULT no_compiler(ID3DBlob_ **errors)
 constexpr size_t MAX_D3DC_BYTES = 128u * 1024u * 1024u;
 constexpr size_t MAX_INCLUDE_BYTES = 64u * 1024u * 1024u;
 
-struct guest_include_proxy final : ID3DInclude_ {
-    ID3DInclude_ *inner;
-    struct opened { std::vector<char> copy; const void *guest_ptr; };
+struct guest_include_state {
+    ID3DInclude_ *inner = nullptr;
+    struct opened {
+        char *copy = nullptr;
+        const void *guest_ptr = nullptr;
+        ~opened() { free(copy); }
+    };
     std::vector<opened *> files;
-    explicit guest_include_proxy(ID3DInclude_ *g) : inner(g) {}
-    ~guest_include_proxy() { for (auto *f : files) delete f; }
+    void drain(bool call_close)
+    {
+        while (!files.empty()) {
+            opened *f = files.back();
+            files.pop_back();
+            const void *gp = f->guest_ptr;
+            delete f;
+            if (call_close && tt_probe_com_iface(inner, 2, true)) {
+                tt::AppCall app;
+                inner->Close(gp);
+            }
+        }
+    }
+    ~guest_include_state() { drain(false); }
+};
+
+void guest_inc_unwind(void *p)
+{
+    auto *st = (guest_include_state *)p;
+    if (!st) return;
+    st->drain(true);
+    delete st;
+}
+
+struct guest_include_proxy final : ID3DInclude_ {
+    guest_include_state *st;
+    explicit guest_include_proxy(guest_include_state *s) : st(s) {}
     HRESULT WINAPI Open(int type, const char *name, const void *parent, const void **data, UINT *bytes) override
     {
         if (!data || !bytes) return E_INVALIDARG_;
         *data = nullptr; *bytes = 0;
-        if (!tt_probe_com_iface(inner, 2, true)) return E_FAIL_;
+        if (!st || !tt_probe_com_iface(st->inner, 2, true)) return E_FAIL_;
         const void *gparent = parent;
-        for (auto *f : files) if (parent && f->copy.data() == parent) { gparent = f->guest_ptr; break; }
+        for (auto *f : st->files) if (parent && f->copy == parent) { gparent = f->guest_ptr; break; }
         const void *gdata = nullptr;
         UINT gbytes = 0;
         HRESULT hr = E_FAIL_;
-        { tt::AppCall app; hr = inner->Open(type, name, gparent, &gdata, &gbytes); }
+        { tt::AppCall app; hr = st->inner->Open(type, name, gparent, &gdata, &gbytes); }
         if (hr < 0) return hr;
         if (gbytes > MAX_INCLUDE_BYTES || (gbytes && !gdata)) {
-            if (gdata && tt_probe_com_iface(inner, 2, true)) { tt::AppCall app; inner->Close(gdata); }
+            if (gdata && tt_probe_com_iface(st->inner, 2, true)) { tt::AppCall app; st->inner->Close(gdata); }
             return E_FAIL_;
         }
-        auto *o = new (std::nothrow) opened();
-        if (!o) {
-            if (gdata && tt_probe_com_iface(inner, 2, true)) { tt::AppCall app; inner->Close(gdata); }
+        auto *o = new (std::nothrow) guest_include_state::opened();
+        if (!o || !(o->copy = (char *)malloc(gbytes ? gbytes : 1))) {
+            delete o;
+            if (gdata && tt_probe_com_iface(st->inner, 2, true)) { tt::AppCall app; st->inner->Close(gdata); }
             return E_OUTOFMEMORY_;
         }
         o->guest_ptr = gdata;
         if (gbytes) {
-            o->copy.resize(gbytes);
-            if (!tt_peek_copy(o->copy.data(), gdata, gbytes)) {
+            if (!tt_peek_copy(o->copy, gdata, gbytes)) {
                 delete o;
-                if (tt_probe_com_iface(inner, 2, true)) { tt::AppCall app; inner->Close(gdata); }
+                if (tt_probe_com_iface(st->inner, 2, true)) { tt::AppCall app; st->inner->Close(gdata); }
                 return E_FAIL_;
             }
         } else {
-            o->copy.push_back(0);
+            o->copy[0] = 0;
         }
-        files.push_back(o);
-        *data = o->copy.data();
+        st->files.push_back(o);
+        *data = o->copy;
         *bytes = gbytes;
         return S_OK;
     }
     HRESULT WINAPI Close(const void *data) override
     {
+        if (!st) return E_FAIL_;
         const void *gptr = data;
-        for (size_t i = 0; i < files.size(); i++) {
-            if (files[i]->copy.data() == data) {
-                gptr = files[i]->guest_ptr;
-                delete files[i];
-                files.erase(files.begin() + (long)i);
+        for (size_t i = 0; i < st->files.size(); i++) {
+            if (st->files[i]->copy == data) {
+                gptr = st->files[i]->guest_ptr;
+                delete st->files[i];
+                st->files.erase(st->files.begin() + (long)i);
                 break;
             }
         }
-        if (!tt_probe_com_iface(inner, 2, true)) return E_FAIL_;
+        if (!tt_probe_com_iface(st->inner, 2, true)) return E_FAIL_;
         tt::AppCall app;
-        return inner->Close(gptr);
+        return st->inner->Close(gptr);
     }
 };
 
@@ -1153,7 +1184,12 @@ template <unsigned V> HRESULT compile2_impl(const void *data, SIZE_T size, const
     if (ssize > 0 && !snapshot_guest_bytes(sdata, ssize, sdata_snap, &snap_hr)) return snap_hr;
     if (!load()) return no_compiler(errors);
     std_include si;
-    guest_include_proxy ginc(inc);
+    guest_include_state *gst = nullptr;
+    if (inc && inc != STANDARD_INCLUDE) {
+        gst = new (std::nothrow) guest_include_state{ inc, {} };
+        if (!gst) return E_OUTOFMEMORY_;
+    }
+    guest_include_proxy ginc(gst);
     ID3DInclude_ *use_inc = inc;
     if (inc == STANDARD_INCLUDE) {
         si.base = dir_of(wide_file ? std::u16string((const char16_t *)wide_file) : tt_acp_to_u16(file ? file_copy.c_str() : nullptr));
@@ -1165,10 +1201,16 @@ template <unsigned V> HRESULT compile2_impl(const void *data, SIZE_T size, const
     ID3DBlob_ **out_shader = shader ? shader : &discard;
     const void *use_data = size ? (const void *)data_snap.data() : (const void *)"";
     const void *use_sdata = ssize ? (const void *)sdata_snap.data() : nullptr;
-    HRESULT hr = vk.compile2(use_data, size, file ? file_copy.c_str() : nullptr,
-                             defs ? def_copy.data() : nullptr, use_inc,
-                             entry ? entry_copy.c_str() : nullptr, target_copy.c_str(),
-                             flags, eff, sflags, use_sdata, ssize, out_shader, errors, V);
+    HRESULT hr = E_FAIL_;
+    {
+        tt::UnwindUndo ginc_undo(gst, guest_inc_unwind);
+        hr = vk.compile2(use_data, size, file ? file_copy.c_str() : nullptr,
+                         defs ? def_copy.data() : nullptr, use_inc,
+                         entry ? entry_copy.c_str() : nullptr, target_copy.c_str(),
+                         flags, eff, sflags, use_sdata, ssize, out_shader, errors, V);
+        ginc_undo.end();
+    }
+    delete gst;
     if (discard) discard->Release();
     if (hr == E_NOTIMPL) hr = D3DERR_INVALIDCALL_;
     if (hr >= 0 && shader && *shader) { fix_dxbc_uint_neg(shader); fix_dxbc_sig_masks(*shader); }
@@ -1203,7 +1245,12 @@ template <unsigned V> HRESULT preprocess_impl(const void *d, SIZE_T n, const cha
     if (!snapshot_guest_bytes(d, n, data_snap, &snap_hr)) return snap_hr;
     if (!load() || (!vk.preprocess && !vk.preprocess47)) return no_compiler(err);
     std_include si;
-    guest_include_proxy ginc(inc);
+    guest_include_state *gst = nullptr;
+    if (inc && inc != STANDARD_INCLUDE) {
+        gst = new (std::nothrow) guest_include_state{ inc, {} };
+        if (!gst) return E_OUTOFMEMORY_;
+    }
+    guest_include_proxy ginc(gst);
     ID3DInclude_ *use_inc = inc;
     if (inc == STANDARD_INCLUDE) { si.base = dir_of(tt_acp_to_u16(file ? file_copy.c_str() : nullptr)); use_inc = &si; }
     else if (inc) { use_inc = &ginc; }
@@ -1211,8 +1258,15 @@ template <unsigned V> HRESULT preprocess_impl(const void *d, SIZE_T n, const cha
     const char *use_f = file ? file_copy.c_str() : nullptr;
     const SHADER_MACRO *use_defs = defs ? def_copy.data() : nullptr;
     /* vkd3d before 2.1 preprocesses like 47 only; the preprocessor is the same for 46 */
-    return vk.preprocess ? vk.preprocess(use_d, n, use_f, use_defs, use_inc, out, err, V)
-                         : vk.preprocess47(use_d, n, use_f, use_defs, use_inc, out, err);
+    HRESULT hr = E_FAIL_;
+    {
+        tt::UnwindUndo ginc_undo(gst, guest_inc_unwind);
+        hr = vk.preprocess ? vk.preprocess(use_d, n, use_f, use_defs, use_inc, out, err, V)
+                           : vk.preprocess47(use_d, n, use_f, use_defs, use_inc, out, err);
+        ginc_undo.end();
+    }
+    delete gst;
+    return hr;
 }
 void append_comments(std::string &out, const char *comments);
 HRESULT disassemble_dxbc_impl(const void *data, SIZE_T size, UINT flags, const char *comments, ID3DBlob_ **out)

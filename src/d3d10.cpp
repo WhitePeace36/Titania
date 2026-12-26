@@ -3613,18 +3613,21 @@ static void restore_empty_fx10_cbuffers(const char *src, SIZE_T src_len, UINT fx
     size_t tail_len = struct_len - cbs_end;
     if (new_unstruct.size() > 0x4000000u || new_cbs.size() > 0x4000000u || tail_len > 0x4000000u) return;
     UINT new_fx_sz = 76u + (UINT)new_unstruct.size() + (UINT)new_cbs.size() + (UINT)tail_len;
-    std::vector<BYTE> new_fx(new_fx_sz);
+    BYTE *new_fx = (BYTE *)malloc(new_fx_sz);
+    if (!new_fx) return;
     hdr[1] = new_buf_count;
     hdr[8] = (UINT)new_unstruct.size();
-    BYTE *dst = new_fx.data();
+    BYTE *dst = new_fx;
     memcpy(dst, hdr, 76); dst += 76;
     memcpy(dst, new_unstruct.data(), new_unstruct.size()); dst += new_unstruct.size();
     memcpy(dst, new_cbs.data(), new_cbs.size()); dst += new_cbs.size();
     if (tail_len) memcpy(dst, struct_base + cbs_end, tail_len);
-    chunks[fx_idx].data = new_fx.data();
+    chunks[fx_idx].data = new_fx;
     chunks[fx_idx].size = new_fx_sz;
     tt_d3dc::ID3DBlob_ *nb = nullptr;
-    if (tt_d3dc::build_dxbc(chunks, &nb) != S_OK || !nb) return;
+    HRESULT bhr = tt_d3dc::build_dxbc(chunks, &nb);
+    free(new_fx);
+    if (bhr != S_OK || !nb) return;
     orig->Release();
     *effect = static_cast<void *>(nb);
 }
@@ -3644,17 +3647,19 @@ static WINAPI HRESULT tt_D3D10CompileEffectFromMemory(void *src, SIZE_T n, const
     if (!d3d10_compile_inputs_ok(src, n, file, defs, inc, nullptr, nullptr)) return (HRESULT)0x8876086cu;
     auto fn = d3dc<HRESULT (WINAPI *)(const void *, SIZE_T, const char *, const void *, void *, const char *, const char *, UINT, UINT, void **, void **)>("D3DCompile");
     if (!fn) return E_FAIL;
-    std::string src_snap;
+    tt_d3dc::DxbcBuf src_snap;
     const void *compile_src = src;
     if (src && n) {
         if (n > 128u * 1024u * 1024u) return E_OUTOFMEMORY;
-        src_snap.resize(n);
-        if (!tt_peek_copy(&src_snap[0], src, n)) return (HRESULT)0x8876086cu;
+        src_snap.p = (unsigned char *)malloc(n);
+        if (!src_snap.p) return E_OUTOFMEMORY;
+        src_snap.n = n;
+        if (!tt_peek_copy(src_snap.p, src, n)) return (HRESULT)0x8876086cu;
         compile_src = src_snap.data();
     }
     HRESULT hr = fn(compile_src, n, file, defs, inc, nullptr, "fx_4_0", hlsl_flags, fx_flags, effect, errors);
-    if (SUCCEEDED(hr) && effect && *effect && !src_snap.empty())
-        restore_empty_fx10_cbuffers(src_snap.data(), src_snap.size(), fx_flags, effect);
+    if (SUCCEEDED(hr) && effect && *effect && src_snap.size())
+        restore_empty_fx10_cbuffers((const char *)src_snap.data(), src_snap.size(), fx_flags, effect);
     return hr;
 }
 static WINAPI HRESULT tt_D3D10PreprocessShader(const char *src, SIZE_T n, const char *file, const void *defs, void *inc, void **text, void **errors)
