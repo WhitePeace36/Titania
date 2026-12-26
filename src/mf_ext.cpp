@@ -100,7 +100,7 @@ HRESULT stm_contents(IStream_ *s, tt::TryBuf &out)
     hr = s->Seek(0, 0 /* STREAM_SEEK_SET */, nullptr);
     if (hr < 0) return hr;
     out = tt::TryBuf();
-    uint8_t chunk[16384];
+    uint8_t chunk[4096];
     size_t rem = (size_t)size;
     while (rem) {
         size_t take = rem < sizeof(chunk) ? rem : sizeof(chunk);

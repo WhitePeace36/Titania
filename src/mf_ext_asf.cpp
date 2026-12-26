@@ -2433,7 +2433,7 @@ public:
         if (pos > len || len - pos > (64u << 20)) return MF_E_ASF_INVALIDDATA_;
         size_t total = (size_t)(len - pos);
         tt::TryBuf data;
-        uint8_t chunk[65536];
+        uint8_t chunk[4096];
         size_t got = 0;
         while (hr >= 0 && got < total) {   /* the index objects, read unlocked */
             ULONG n_read = 0;
@@ -3521,7 +3521,11 @@ public:
     void mark_broadcast() { ci_->set_stats(0, 0, 0, ci_->packet_size(), true); }
 };
 
-AsfStreamSink::AsfStreamSink(AsfSink *sink, DWORD id, IMFMediaType_ *type) : sink_(sink), id_(id), handler_(new (std::nothrow) AsfTypeHandler(type)) {}
+AsfStreamSink::AsfStreamSink(AsfSink *sink, DWORD id, IMFMediaType_ *type)
+    : sink_(sink), id_(id), handler_(new (std::nothrow) AsfTypeHandler(type))
+{
+    if (!handler_ && type) type->Release();
+}
 AsfStreamSink::~AsfStreamSink() { if (handler_) handler_->Release(); }
 ULONG WINAPI AsfStreamSink::AddRef() { return sink_->AddRef(); }
 ULONG WINAPI AsfStreamSink::Release() { return sink_->Release(); }

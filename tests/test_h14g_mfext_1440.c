@@ -151,6 +151,7 @@ typedef HRESULT (WINAPI *pfn_MFAppendCollection)(void *, void *);
 typedef HRESULT (WINAPI *pfn_MFSerializePresentationDescriptor)(void *, DWORD *, BYTE **);
 typedef HRESULT (WINAPI *pfn_MFSplitSample)(void *, void *, DWORD, void *);
 typedef HRESULT (WINAPI *pfn_MFCreatePMPServer)(DWORD, void **);
+typedef HRESULT (WINAPI *pfn_MFCreateASFIndexer)(void **);
 typedef HRESULT (WINAPI *pfn_MFCreateASFIndexerByteStream)(void *, UINT64, void **);
 typedef HRESULT (WINAPI *pfn_MFCreateASFProfileFromPresentationDescriptor)(void *, void **);
 typedef HRESULT (WINAPI *pfn_MFCreateASFMediaSink)(void *, void **);
@@ -1075,6 +1076,104 @@ static void test_h14g50_splitter_wrap(void)
     IUnknown_Release(sp);
 }
 
+/* ============================================================================
+ * 11. Review R1 #3: Small-commit fiber stack guard-page safety for
+ *     MFSerializePresentationDescriptor (stm_contents) &
+ *     IMFASFIndexer::SetIndexByteStreams (4 KiB stack chunks, no 16/64 KiB jump)
+ * ============================================================================ */
+struct fiber_ctx {
+    void *main_fiber;
+    HRESULT hr_pd;
+    HRESULT hr_idx;
+};
+static VOID WINAPI small_stack_fiber_proc(LPVOID param)
+{
+    struct fiber_ctx *ctx = (struct fiber_ctx *)param;
+    ctx->hr_pd = E_FAIL;
+    ctx->hr_idx = E_FAIL;
+
+    /* 11a: MFSerializePresentationDescriptor -> stm_contents */
+    pfn_MFSerializePresentationDescriptor fn_spd =
+        (pfn_MFSerializePresentationDescriptor)GetProcAddress(g_mfplat, "MFSerializePresentationDescriptor");
+    IMFPresentationDescriptor *pd = NULL;
+    if (fn_spd && MFCreatePresentationDescriptor(0, NULL, &pd) == S_OK && pd) {
+        DWORD cb = 0; BYTE *data = NULL;
+        ctx->hr_pd = fn_spd(pd, &cb, &data);
+        if (data) CoTaskMemFree(data);
+        IMFPresentationDescriptor_Release(pd);
+    }
+
+    /* 11b: IMFASFIndexer::SetIndexByteStreams */
+    pfn_MFCreateASFIndexer fn_ix = (pfn_MFCreateASFIndexer)GetProcAddress(g_mf, "MFCreateASFIndexer");
+    pfn_MFCreateASFContentInfo fn_ci = (pfn_MFCreateASFContentInfo)GetProcAddress(g_mf, "MFCreateASFContentInfo");
+    pfn_MFCreateASFProfile fn_pr = (pfn_MFCreateASFProfile)GetProcAddress(g_mf, "MFCreateASFProfile");
+    typedef HRESULT (WINAPI *pfn_BSOnStm)(IStream *, IMFByteStream **);
+    pfn_BSOnStm fn_bs = (pfn_BSOnStm)GetProcAddress(g_mfplat, "MFCreateMFByteStreamOnStream");
+    IUnknown *ix = NULL, *ci = NULL, *pr = NULL;
+    IMFMediaType *mt = NULL;
+    IStream *stm = NULL;
+    IMFByteStream *bs = NULL;
+    if (fn_ix && fn_ci && fn_pr && fn_bs &&
+        fn_ix((void **)&ix) == S_OK && fn_ci((void **)&ci) == S_OK && fn_pr((void **)&pr) == S_OK &&
+        MFCreateMediaType(&mt) == S_OK && CreateStreamOnHGlobal(NULL, TRUE, &stm) == S_OK &&
+        fn_bs(stm, &bs) == S_OK) {
+        IMFMediaType_SetGUID(mt, &MF_MT_MAJOR_TYPE, &MFMediaType_Audio);
+        IMFMediaType_SetGUID(mt, &MF_MT_SUBTYPE, &MFAudioFormat_PCM);
+        IMFMediaType_SetUINT32(mt, &MF_MT_AUDIO_NUM_CHANNELS, 1);
+        IMFMediaType_SetUINT32(mt, &MF_MT_AUDIO_SAMPLES_PER_SECOND, 8000);
+        IMFMediaType_SetUINT32(mt, &MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
+        IMFMediaType_SetUINT32(mt, &MF_MT_AUDIO_BLOCK_ALIGNMENT, 2);
+        IMFMediaType_SetUINT32(mt, &MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 16000);
+        typedef HRESULT (WINAPI *pfn_CS)(void *, IMFMediaType *, void **);
+        typedef HRESULT (WINAPI *pfn_SN)(void *, WORD);
+        typedef HRESULT (WINAPI *pfn_SS)(void *, void *);
+        typedef HRESULT (WINAPI *pfn_SP)(void *, void *);
+        typedef HRESULT (WINAPI *pfn_Init)(void *, void *);
+        typedef HRESULT (WINAPI *pfn_SetIdxBs)(void *, IMFByteStream **, DWORD);
+        IUnknown *sc = NULL;
+        void **pvt = *(void ***)pr;
+        if (((pfn_CS)pvt[38])(pr, mt, (void **)&sc) == S_OK && sc) {
+            ((pfn_SN)(*(void ***)sc)[35])(sc, 1);
+            ((pfn_SS)pvt[36])(pr, sc);
+            IUnknown_Release(sc);
+        }
+        ((pfn_SP)(*(void ***)ci)[7])(ci, pr);
+        /* IMFASFIndexer: slot 3=SetFlags, 4=GetFlags, 5=Initialize, 6=GetIndexPosition, 7=SetIndexByteStreams */
+        if (((pfn_Init)(*(void ***)ix)[5])(ix, ci) == S_OK) {
+            IMFByteStream *arr[1] = { bs };
+            ctx->hr_idx = ((pfn_SetIdxBs)(*(void ***)ix)[7])(ix, arr, 1);
+        }
+    }
+    if (bs) IMFByteStream_Release(bs);
+    if (stm) IStream_Release(stm);
+    if (mt) IMFMediaType_Release(mt);
+    if (pr) IUnknown_Release(pr);
+    if (ci) IUnknown_Release(ci);
+    if (ix) IUnknown_Release(ix);
+
+    SwitchToFiber(ctx->main_fiber);
+}
+
+static void test_r1_small_stack_fiber(void)
+{
+    g_step = "R1-stack-guard";
+    void *main_fib = ConvertThreadToFiber(NULL);
+    CHECK(main_fib != NULL, "ConvertThreadToFiber failed");
+    if (!main_fib) return;
+    struct fiber_ctx ctx = { main_fib, E_FAIL, E_FAIL };
+    void *fib = CreateFiberEx(4096, 65536, 0, small_stack_fiber_proc, &ctx);
+    CHECK(fib != NULL, "CreateFiberEx(4096, 65536) failed");
+    if (fib) {
+        SwitchToFiber(fib);
+        DeleteFiber(fib);
+        CHECK(ctx.hr_pd == S_OK, "MFSerializePresentationDescriptor on 4KiB-commit fiber failed hr=0x%08lx",
+              (unsigned long)ctx.hr_pd);
+        CHECK(ctx.hr_idx == S_OK, "Indexer::SetIndexByteStreams on 4KiB-commit fiber failed hr=0x%08lx",
+              (unsigned long)ctx.hr_idx);
+    }
+    ConvertFiberToThread();
+}
+
 int main(void)
 {
     HANDLE done_ev = CreateEventA(NULL, TRUE, FALSE, NULL);
@@ -1098,6 +1197,7 @@ int main(void)
         test_h14g3_asf_sink();
         test_h14g16_17_mfformat_probes();
         test_h14g50_splitter_wrap();
+        test_r1_small_stack_fiber();
     }
 
     MFShutdown();

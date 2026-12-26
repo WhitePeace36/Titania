@@ -3482,6 +3482,13 @@ public:
         UINT token = 0;
         IDirect3DDeviceManager9_evr *raw = nullptr;
         if (create_dm(&token, (void **)&raw) < 0 || !raw) return nullptr;
+        tt::UnwindUndo mod_undo((void *)nullptr, [](void *p) {
+            if (p && !tt_unwind_ending) {
+                static void *fls;
+                auto fl = (BOOL (WINAPI *)(HMODULE))tt_cached_builtin(&fls, "kernel32", "FreeLibrary");
+                if (fl) { tt::AppCall app; fl((HMODULE)p); }
+            }
+        });
         tt::UnwindUndo raw_undo(raw, [](void *p) { if (p && !tt_unwind_ending) ((IDirect3DDeviceManager9_evr *)p)->Release(); });
         /* Initialize default D3D9 device on the desktop window (matching Windows EVR default presenter) */
         typedef HMODULE (WINAPI *ll_t)(const char *);
@@ -3495,13 +3502,7 @@ public:
         auto pGetDesk = (gdw_t)tt_cached_builtin(&gdw_slot, "user32", "GetDesktopWindow");
         HMODULE d3d9_mod = nullptr;
         if (pLoadLib) { tt::AppCall app; d3d9_mod = pLoadLib("d3d9.dll"); }
-        tt::UnwindUndo mod_undo((void *)d3d9_mod, [](void *p) {
-            if (p && !tt_unwind_ending) {
-                static void *fls;
-                auto fl = (BOOL (WINAPI *)(HMODULE))tt_cached_builtin(&fls, "kernel32", "FreeLibrary");
-                if (fl) { tt::AppCall app; fl((HMODULE)p); }
-            }
-        });
+        if (d3d9_mod) mod_undo.held((void *)d3d9_mod);
         typedef tt::IUnknown *(WINAPI *d3d9_create_t)(UINT);
         auto pD3D9 = (d3d9_mod && pGetProc) ? (d3d9_create_t)pGetProc(d3d9_mod, "Direct3DCreate9") : nullptr;
         if (pD3D9 && tt_code_callable((const void *)pD3D9)) {
@@ -3556,10 +3557,10 @@ public:
         }
         EvrComBox<IDirect3DDeviceManager9_evr> *box = new (std::nothrow) EvrComBox<IDirect3DDeviceManager9_evr>(raw);
         if (!box) {
-            mod_undo.end();
-            if (d3d9_mod && pFreeLib) { tt::AppCall app; pFreeLib(d3d9_mod); }
             raw_undo.end();
             raw->Release();
+            mod_undo.end();
+            if (d3d9_mod && pFreeLib) { tt::AppCall app; pFreeLib(d3d9_mod); }
             return nullptr;
         }
         raw_undo.end();
@@ -3579,9 +3580,12 @@ public:
             ret = inner_dm_;
             ret->pin();
         }
-        mod_undo.end();
+        if (!drop_mod) mod_undo.end();
         if (box) box->unpin();
-        if (drop_mod && pFreeLib) { tt::AppCall app; pFreeLib(drop_mod); }
+        if (drop_mod) {
+            mod_undo.end();
+            if (pFreeLib) { tt::AppCall app; pFreeLib(drop_mod); }
+        }
         return ret;
     }
     HRESULT inner_qi(const GUID &iid, void **out)
