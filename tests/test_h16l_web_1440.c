@@ -349,6 +349,8 @@ typedef struct HostileSaxHandler {
     void *protect_page;
     int protect_on_addref;
     int protect_on_qi;
+    int throw_on_release_after_qi;
+    int saw_qi_disp;
 } HostileSaxHandler;
 
 static HRESULT WINAPI hsh_qi(void *iface, REFIID riid, void **ppv)
@@ -366,6 +368,7 @@ static HRESULT WINAPI hsh_qi(void *iface, REFIID riid, void **ppv)
     }
     if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &IID_IDispatch) ||
         IsEqualIID(riid, &kIID_ISAXContentHandler) || IsEqualIID(riid, &kIID_ISAXLexicalHandler)) {
+        if (IsEqualIID(riid, &IID_IDispatch)) h->saw_qi_disp = 1;
         InterlockedIncrement(&h->refs);
         *ppv = h;
         return S_OK;
@@ -386,7 +389,19 @@ static ULONG WINAPI hsh_addref(void *iface)
 static ULONG WINAPI hsh_release(void *iface)
 {
     HostileSaxHandler *h = (HostileSaxHandler *)iface;
-    return (ULONG)InterlockedDecrement(&h->refs);
+    ULONG r = (ULONG)InterlockedDecrement(&h->refs);
+    if (h->throw_on_release_after_qi && h->saw_qi_disp) {
+        h->throw_on_release_after_qi = 0;
+        RaiseException(H16_EXC, 0, 0, NULL);
+    }
+    return r;
+}
+
+struct vb_getprop_arg { IVBSAXXMLReaderC *vbr; BSTR prop; VARIANT *out; HRESULT hr; };
+static void call_vb_getprop(void *p)
+{
+    struct vb_getprop_arg *a = (struct vb_getprop_arg *)p;
+    a->hr = a->vbr->lpVtbl->getProperty(a->vbr, a->prop, a->out);
 }
 static HRESULT WINAPI hsh_stub(void *iface) { (void)iface; return S_OK; }
 
@@ -433,11 +448,17 @@ static void test_h16l_16(void)
                 CHECK(hr == E_POINTER, "H16L-16 MXXMLFilter::get_contentHandler post-AppCall poke hr=0x%lx", (unsigned long)hr);
                 flt->lpVtbl->Release(flt);
             }
+            /* Direct ISAXXMLReader::getContentHandler post-AppCall poke (R1 #2) */
+            h.protect_page = page;
+            h.protect_on_addref = 1;
+            hr = rdr->lpVtbl->getContentHandler(rdr, (IUnknown **)page);
+            VirtualProtect(page, 4096, PAGE_READWRITE, &oldp);
+            CHECK(hr == E_POINTER, "H16L-16 ISAXXMLReader::getContentHandler post-AppCall poke hr=0x%lx", (unsigned long)hr);
             rdr->lpVtbl->putContentHandler(rdr, NULL);
             CHECK(h.refs == 1, "H16L-16 handler refcount balanced (%ld)", (long)h.refs);
         }
 
-        /* 1b. VBSAXXMLReaderObj::getProperty SelfPin + post-AppCall poke */
+        /* 1b. VBSAXXMLReaderObj::getProperty SelfPin + post-AppCall poke + SEH Release no-leak (R1 #1) */
         IVBSAXXMLReaderC *vbr = NULL;
         hr = rdr->lpVtbl->QueryInterface(rdr, &kIID_IVBSAXXMLReader, (void **)&vbr);
         CHECK(SUCCEEDED(hr) && vbr, "H16L-16 QI IVBSAXXMLReader hr=0x%lx", (unsigned long)hr);
@@ -453,6 +474,17 @@ static void test_h16l_16(void)
             vset.punkVal = (IUnknown *)&lex;
             hr = rdr->lpVtbl->putProperty(rdr, prop, vset);
             CHECK(SUCCEEDED(hr), "H16L-16 putProperty lexical-handler hr=0x%lx", (unsigned long)hr);
+
+            /* SEH throw inside orig_g Release() after QI(IDispatch) succeeds must NOT leak disp */
+            VARIANT vout;
+            VariantInit(&vout);
+            lex.saw_qi_disp = 0;
+            lex.throw_on_release_after_qi = 1;
+            struct vb_getprop_arg vga = { vbr, prop, &vout, S_OK };
+            struct seh_node sn = { 0 };
+            int caught = seh_call(call_vb_getprop, &vga, &sn);
+            CHECK(caught == 1 && sn.code == H16_EXC, "H16L-16 VBSAXXMLReader::getProperty SEH on orig Release caught=%d", caught);
+            CHECK(lex.refs == 2, "H16L-16 VBSAXXMLReader::getProperty SEH disp ref released (refs=%ld, expect 2)", (long)lex.refs);
 
             lex.release_target = (IUnknown *)vbr; /* releases caller's only ref to vbr during QI(IDispatch)! */
             lex.protect_page = page;
@@ -1618,7 +1650,23 @@ static void test_h16l_22(void)
             VirtualProtect(outpg, 4096, PAGE_READWRITE, &oldp);
             CHECK(hr == E_POINTER, "H16L-22 get_Item post-AppCall poke hr=0x%lx", (unsigned long)hr);
 
+            /* ScriptProcedureCollectionObj::Invoke (DISPID 0 Item & DISPID 1 Count) post-AppCall poke (R1 #3) */
+            DISPPARAMS dp_item = { &idxv, NULL, 1, 0 };
+            ti.protect_in_getnames = 1;
+            hr = procs->lpVtbl->Invoke(procs, 0, &kIID_NULL, 0, DISPATCH_PROPERTYGET | DISPATCH_METHOD, &dp_item, (VARIANT *)outpg, NULL, NULL);
+            VirtualProtect(outpg, 4096, PAGE_READWRITE, &oldp);
+            CHECK(hr == E_POINTER, "H16L-22 Procedures::Invoke(Item) post-AppCall poke hr=0x%lx", (unsigned long)hr);
+
             procs->lpVtbl->Release(procs);
+            procs = NULL;
+            if (SUCCEEDED(sc->lpVtbl->get_Procedures(sc, &procs)) && procs) {
+                DISPPARAMS dp_empty = { NULL, NULL, 0, 0 };
+                ti.protect_in_gettypeattr = 1;
+                hr = procs->lpVtbl->Invoke(procs, 1, &kIID_NULL, 0, DISPATCH_PROPERTYGET, &dp_empty, (VARIANT *)outpg, NULL, NULL);
+                VirtualProtect(outpg, 4096, PAGE_READWRITE, &oldp);
+                CHECK(hr == E_POINTER, "H16L-22 Procedures::Invoke(Count) post-AppCall poke hr=0x%lx", (unsigned long)hr);
+                procs->lpVtbl->Release(procs);
+            }
         }
         sc->lpVtbl->Release(sc);
     }

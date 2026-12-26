@@ -3415,8 +3415,10 @@ public:
                 HRESULT qhr = E_NOINTERFACE_;
                 { tt::AppCall app; qhr = orig_g->QueryInterface(IID_IDispatch_, reinterpret_cast<void **>(&disp)); }
                 if (qhr >= 0 && disp) {
+                    ScopedCom<IDispatch> disp_g(disp);
+                    orig_g.reset();
                     v.vt = VT_DISPATCH;
-                    v.pdispVal = disp;
+                    v.pdispVal = disp_g.detach();
                 } else {
                     v.vt = VT_UNKNOWN;
                     v.punkVal = orig_g.detach();

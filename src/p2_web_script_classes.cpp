@@ -502,22 +502,23 @@ static inline HRESULT guest_disp_get_id(IDispatch *disp, const WCHAR *name, LCID
     tt::CallRefs refs;
     WCHAR *gn = stage_guest_wstr_s(refs, name);
     if (!gn) return E_OUTOFMEMORY;
-    tt::GuestScratch<GUID> gnull;
-    if (!gnull) return E_OUTOFMEMORY;
-    tt::GuestScratch<WCHAR *> gwn;
-    if (!gwn) return E_OUTOFMEMORY;
-    *gwn.get() = gn;
+    struct GetIdArgs { GUID iid; WCHAR *wn; } args{ {}, gn };
+    auto *gargs = static_cast<GetIdArgs *>(stage_guest_bytes_s(refs, &args, sizeof(args)));
+    if (!gargs) return E_OUTOFMEMORY;
     tt::AppCall app;
-    return disp->GetIDsOfNames(*gnull.get(), gwn.get(), 1, lcid, pid);
+    return disp->GetIDsOfNames(gargs->iid, &gargs->wn, 1, lcid, pid);
 }
 
 static inline HRESULT guest_disp_invoke(IDispatch *disp, DISPID id, LCID lcid, WORD flags,
                                         DISPPARAMS *dp, VARIANT *res, EXCEPINFO *ei, UINT *ae)
 {
     if (!disp || !probe_com_vtable(disp, 7)) return E_FAIL;
-    static constexpr GUID kNull{};
+    tt::CallRefs refs;
+    GUID kNull{};
+    auto *giid = static_cast<GUID *>(stage_guest_bytes_s(refs, &kNull, sizeof(kNull)));
+    if (!giid) return E_OUTOFMEMORY;
     tt::AppCall app;
-    return disp->Invoke(id, kNull, lcid, flags, dp, res, ei, ae);
+    return disp->Invoke(id, *giid, lcid, flags, dp, res, ei, ae);
 }
 
 static inline void guest_deferred_fill_in(EXCEPINFO *ei)
@@ -29267,19 +29268,35 @@ public:
                 return DISP_E_BADPARAMCOUNT_;
             IScriptProcedure_ *proc = nullptr;
             HRESULT hr = get_Item(p->rgvarg[0], &proc);
-            if (hr >= 0 && res) { tt_VariantInit(res); res->vt = VT_DISPATCH; res->pdispVal = proc; }
-            else if (proc) proc->Release();
+            if (hr >= 0 && res) {
+                VARIANT outv; tt_VariantInit(&outv);
+                outv.vt = VT_DISPATCH; outv.pdispVal = proc;
+                if (!tt_poke_copy(res, &outv, sizeof(outv))) {
+                    if (proc) proc->Release();
+                    return E_POINTER;
+                }
+            } else if (proc) proc->Release();
             return hr;
         }
         if (id == 1) {
             LONG cnt = 0; HRESULT hr = get_Count(&cnt);
-            if (hr >= 0 && res) { tt_VariantInit(res); res->vt = VT_I4; res->lVal = cnt; }
+            if (hr >= 0 && res) {
+                VARIANT outv; tt_VariantInit(&outv);
+                outv.vt = VT_I4; outv.lVal = cnt;
+                if (!tt_poke_copy(res, &outv, sizeof(outv))) return E_POINTER;
+            }
             return hr;
         }
         if (id == -4) {
             IUnknown *en = nullptr; HRESULT hr = get__NewEnum(&en);
-            if (hr >= 0 && res) { tt_VariantInit(res); res->vt = VT_UNKNOWN; res->punkVal = en; }
-            else if (en) en->Release();
+            if (hr >= 0 && res) {
+                VARIANT outv; tt_VariantInit(&outv);
+                outv.vt = VT_UNKNOWN; outv.punkVal = en;
+                if (!tt_poke_copy(res, &outv, sizeof(outv))) {
+                    if (en) en->Release();
+                    return E_POINTER;
+                }
+            } else if (en) en->Release();
             return hr;
         }
         return DISP_E_MEMBERNOTFOUND;
@@ -29443,7 +29460,10 @@ public:
         if (!found) return CTL_E_SUBSCRIPT_RANGE_;
         auto *po = get_or_create_proc(hit.name, hit.num_args, hit.has_ret);
         if (!po) return E_OUTOFMEMORY;
-        *pp = po;
+        if (!tt_poke(pp, static_cast<IScriptProcedure_ *>(po))) {
+            po->Release();
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI get_Count(LONG *plCount) override;
@@ -34703,35 +34723,25 @@ public:
             if (has_bstr && !pValue->bstrVal) return E_OUTOFMEMORY;
             return S_OK;
         }
-        if (is_unk_prop) {
+        if (is_unk_prop || got) {
+            tt::CallRefs out_refs;
             VARIANT outv; tt_VariantInit(&outv);
             outv.vt = VT_UNKNOWN;
             outv.punkVal = nullptr;
             if (got) {
-                tt::CallRefs refs;
-                IUnknown *raw = pin_box(refs, got);
-                if (!raw) return E_OUTOFMEMORY;
-                guest_addref(raw);
+                IUnknown *raw = nullptr;
+                {
+                    tt::CallRefs pin_refs;
+                    raw = pin_box(pin_refs, got);
+                    if (!raw) return E_OUTOFMEMORY;
+                    guest_addref(raw);
+                    out_refs.hold(raw, release_com_safe);
+                }
                 outv.punkVal = raw;
             }
-            if (!tt_poke_copy(pValue, &outv, sizeof(outv))) {
-                if (outv.punkVal) guest_release(outv.punkVal);
+            if (!tt_poke_copy(pValue, &outv, sizeof(outv)))
                 return E_POINTER;
-            }
-            return S_OK;
-        }
-        if (got) {
-            tt::CallRefs refs;
-            IUnknown *raw = pin_box(refs, got);
-            if (!raw) return E_OUTOFMEMORY;
-            guest_addref(raw);
-            VARIANT outv; tt_VariantInit(&outv);
-            outv.vt = VT_UNKNOWN;
-            outv.punkVal = raw;
-            if (!tt_poke_copy(pValue, &outv, sizeof(outv))) {
-                guest_release(raw);
-                return E_POINTER;
-            }
+            if (outv.punkVal) out_refs.give(outv.punkVal);
         }
         return S_OK;
     }
@@ -34833,6 +34843,23 @@ public:
         }
         return E_INVALIDARG;
     }
+    template <class T>
+    static HRESULT get_com_slot(ComBox<T> &box, T **pp)
+    {
+        if (!box) return S_OK;
+        tt::CallRefs out_refs;
+        T *raw = nullptr;
+        {
+            tt::CallRefs pin_refs;
+            raw = pin_box(pin_refs, box);
+            if (!raw) return E_OUTOFMEMORY;
+            guest_addref(raw);
+            out_refs.hold(raw, release_com_safe);
+        }
+        if (!tt_poke(pp, raw)) return E_POINTER;
+        out_refs.give(raw);
+        return S_OK;
+    }
     HRESULT WINAPI getEntityResolver(IUnknown **pp) override
     {
         if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
@@ -34840,14 +34867,7 @@ public:
         SelfPinS<SAXXMLReaderObj> self_pin(this);
         ComBox<IUnknown> r;
         pthread_mutex_lock(&mu_); r = resolver_; pthread_mutex_unlock(&mu_);
-        if (r) {
-            tt::CallRefs refs;
-            IUnknown *raw = pin_box(refs, r);
-            if (!raw) return E_OUTOFMEMORY;
-            guest_addref(raw);
-            *pp = raw;
-        }
-        return S_OK;
+        return get_com_slot(r, pp);
     }
     HRESULT WINAPI putEntityResolver(IUnknown *r) override
     {
@@ -34864,14 +34884,7 @@ public:
         SelfPinS<SAXXMLReaderObj> self_pin(this);
         ComBox<ISAXContentHandler_> c;
         pthread_mutex_lock(&mu_); c = content_; pthread_mutex_unlock(&mu_);
-        if (c) {
-            tt::CallRefs refs;
-            ISAXContentHandler_ *raw = pin_box(refs, c);
-            if (!raw) return E_OUTOFMEMORY;
-            guest_addref(raw);
-            *pp = raw;
-        }
-        return S_OK;
+        return get_com_slot(c, pp);
     }
     HRESULT WINAPI putContentHandler(ISAXContentHandler_ *c) override
     {
@@ -34888,14 +34901,7 @@ public:
         SelfPinS<SAXXMLReaderObj> self_pin(this);
         ComBox<IUnknown> d;
         pthread_mutex_lock(&mu_); d = dtd_; pthread_mutex_unlock(&mu_);
-        if (d) {
-            tt::CallRefs refs;
-            IUnknown *raw = pin_box(refs, d);
-            if (!raw) return E_OUTOFMEMORY;
-            guest_addref(raw);
-            *pp = raw;
-        }
-        return S_OK;
+        return get_com_slot(d, pp);
     }
     HRESULT WINAPI putDTDHandler(IUnknown *d) override
     {
@@ -34912,14 +34918,7 @@ public:
         SelfPinS<SAXXMLReaderObj> self_pin(this);
         ComBox<ISAXErrorHandler_> e;
         pthread_mutex_lock(&mu_); e = error_; pthread_mutex_unlock(&mu_);
-        if (e) {
-            tt::CallRefs refs;
-            ISAXErrorHandler_ *raw = pin_box(refs, e);
-            if (!raw) return E_OUTOFMEMORY;
-            guest_addref(raw);
-            *pp = raw;
-        }
-        return S_OK;
+        return get_com_slot(e, pp);
     }
     HRESULT WINAPI putErrorHandler(ISAXErrorHandler_ *e) override
     {
