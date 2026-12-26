@@ -17,6 +17,8 @@
 #include "util/com_box.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/peek_len.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include <pthread.h>
 #include <string.h>
@@ -132,7 +134,7 @@ HRESULT put(IStream *s, const void *d, ULONG n)
 {
     if (!tt_probe_com_iface(s, 5, true)) return E_INVALIDARG;
     const uint8_t *src = static_cast<const uint8_t *>(d);
-    uint8_t chunk[4096];
+    uint8_t chunk[2048];
     ULONG off = 0;
     do {
         ULONG step = n - off < sizeof(chunk) ? n - off : (ULONG)sizeof(chunk);
@@ -150,7 +152,7 @@ HRESULT get(IStream *s, void *d, ULONG n)
 {
     if (!tt_probe_com_iface(s, 5, true)) return E_INVALIDARG;
     uint8_t *dst = static_cast<uint8_t *>(d);
-    uint8_t chunk[4096];
+    uint8_t chunk[2048];
     ULONG off = 0;
     while (off < n) {
         ULONG step = n - off < sizeof(chunk) ? n - off : (ULONG)sizeof(chunk);
@@ -165,18 +167,53 @@ HRESULT get(IStream *s, void *d, ULONG n)
     }
     return S_OK;
 }
+/* Stream-read n bytes into a fallible TryBuf in 2 KiB stack chunks (never pre-allocates n bytes before reading). */
+HRESULT read_stream_buf(IStream *s, ULONG n, tt::TryBuf &out)
+{
+    if (!tt_probe_com_iface(s, 5, true)) return E_INVALIDARG;
+    uint8_t chunk[2048];
+    ULONG off = 0;
+    while (off < n) {
+        ULONG step = n - off < sizeof(chunk) ? n - off : (ULONG)sizeof(chunk);
+        ULONG r = 0;
+        HRESULT hr = E_FAIL;
+        { tt::AppCall app; hr = s->Read(chunk, step, &r); }
+        if (hr < 0) return hr;
+        if (r > step) r = step;
+        if (r && !out.append(chunk, r)) return E_OUTOFMEMORY;
+        off += r;
+        if (r < step) return STG_E_READFAULT_;
+    }
+    return S_OK;
+}
 HRESULT put32(IStream *s, DWORD v) { return put(s, &v, 4); }
 HRESULT get32(IStream *s, DWORD *v) { return get(s, v, 4); }
-/* a counted ANSI string (count includes the NUL) */
-HRESULT get_astr(IStream *s, std::string &out)
+/* a counted ANSI string (count includes the NUL); streams into fallible TryBuf */
+HRESULT get_astr(IStream *s, tt::TryBuf &out, size_t *out_len)
 {
-    DWORD n;
+    DWORD n = 0;
     HRESULT hr = get32(s, &n);
     if (hr < 0) return hr;
-    if (n > 0x8000) return E_OUTOFMEMORY;
-    out.assign(n, 0);
-    if (n && (hr = get(s, out.data(), n)) < 0) return hr;
-    while (!out.empty() && !out.back()) out.pop_back();
+    if (n && (hr = read_stream_buf(s, n, out)) < 0) return hr;
+    size_t len = out.size();
+    while (len > 0 && out.data()[len - 1] == 0) len--;
+    *out_len = len;
+    return S_OK;
+}
+/* Read an unbounded guest UTF-16 string fault-safely without artificial cap or TOCTOU. */
+HRESULT peek_guest_ustr(const WCHAR *s, ustr &out)
+{
+    out.clear();
+    if (!s) return S_OK;
+    size_t len = 0, bytes = 0;
+    if (!tt_peek_len(s, &len)) return E_POINTER;
+    if (!len) return S_OK;
+    if (!tt::checked_mul(len, sizeof(WCHAR), &bytes)) return E_OUTOFMEMORY;
+    WCHAR *tmp = (WCHAR *)malloc(bytes);
+    if (!tmp) return E_OUTOFMEMORY;
+    if (!tt_peek_copy(tmp, s, bytes)) { free(tmp); return E_POINTER; }
+    out.assign((const char16_t *)tmp, len);
+    free(tmp);
     return S_OK;
 }
 
@@ -470,10 +507,15 @@ public:
         tt::CallRefs refs;
         AddRef();
         refs.hold(static_cast<IMoniker *>(this));
-        WORD cAnti; std::string a;
+        struct LoadState { tt::TryBuf ansi, uni; };
+        LoadState *ls = new (std::nothrow) LoadState();
+        if (!ls) return E_OUTOFMEMORY;
+        refs.hold(ls, [](void *p) { delete static_cast<LoadState *>(p); });
+        WORD cAnti = 0;
+        size_t alen = 0;
         HRESULT hr = get(s, &cAnti, 2);
-        if (hr >= 0) hr = get_astr(s, a);
-        WORD end_server, version;
+        if (hr >= 0) hr = get_astr(s, ls->ansi, &alen);
+        WORD end_server = 0, version = 0;
         if (hr >= 0) hr = get(s, &end_server, 2);
         if (hr >= 0) hr = get(s, &version, 2);
         uint8_t reserved[20];
@@ -481,16 +523,20 @@ public:
         DWORD ext = 0;
         if (hr >= 0) hr = get32(s, &ext);
         if (hr < 0) return hr;
-        ustr p = from_ansi(a.data(), a.size());
+        bool has_uni = false;
         if (ext) {
             /* the Unicode path: its byte count, a key (3), the characters */
-            DWORD cb; WORD key;
+            DWORD cb = 0; WORD key = 0;
             if ((hr = get32(s, &cb)) < 0 || (hr = get(s, &key, 2)) < 0) return hr;
-            if (cb > 0x10000 || (cb & 1) || cb + 6 != ext) return E_FAIL;
-            p.assign(cb / 2, 0);
-            if (cb && (hr = get(s, p.data(), cb)) < 0) return hr;
+            if ((cb & 1) || ext < 6 || cb != ext - 6) return E_FAIL;
+            if (cb && (hr = read_stream_buf(s, cb, ls->uni)) < 0) return hr;
+            has_uni = true;
         }
-        path = p; anti = cAnti; ansi_len = (DWORD)a.size() + 1;
+        /* All guest IStream AppCalls finished; safe to assign C++ members */
+        ustr p = has_uni
+            ? ustr((const char16_t *)ls->uni.data(), ls->uni.size() / 2)
+            : from_ansi(ls->ansi.data(), alen);
+        path = std::move(p); anti = cAnti; ansi_len = (DWORD)alen + 1;
         return S_OK;
     }
     HRESULT WINAPI Save(void *stm, BOOL) override
@@ -501,13 +547,15 @@ public:
         AddRef();
         refs.hold(static_cast<IMoniker *>(this));
         bool lossy = false;
-        std::string a = to_ansi(path, &lossy);
-        ansi_len = (DWORD)a.size() + 1;
+        std::string *a = new (std::nothrow) std::string(to_ansi(path, &lossy));
+        if (!a) return E_OUTOFMEMORY;
+        refs.hold(a, [](void *p) { delete static_cast<std::string *>(p); });
+        ansi_len = (DWORD)a->size() + 1;
         WORD end_server = 0xFFFF, version = 0xDEAD;
         uint8_t reserved[20] = {};
         HRESULT hr = put(s, &anti, 2);
-        if (hr >= 0) hr = put32(s, (DWORD)a.size() + 1);
-        if (hr >= 0) hr = put(s, a.c_str(), (ULONG)a.size() + 1);
+        if (hr >= 0) hr = put32(s, (DWORD)a->size() + 1);
+        if (hr >= 0) hr = put(s, a->c_str(), (ULONG)a->size() + 1);
         if (hr >= 0) hr = put(s, &end_server, 2);
         if (hr >= 0) hr = put(s, &version, 2);
         if (hr >= 0) hr = put(s, reserved, 20);
@@ -783,27 +831,36 @@ public:
         tt::CallRefs refs;
         AddRef();
         refs.hold(static_cast<IMoniker *>(this));
+        struct LoadState { tt::TryBuf raw[2]; };
+        LoadState *ls = new (std::nothrow) LoadState();
+        if (!ls) return E_OUTOFMEMORY;
+        refs.hold(ls, [](void *p) { delete static_cast<LoadState *>(p); });
         /* the delimiter: ANSI, then Unicode if the count says there is more; the item likewise */
-        ustr parts[2];
         bool present[2] = { false, false };
         for (int k = 0; k < 2; k++) {
-            DWORD n;
+            DWORD n = 0;
             HRESULT hr = get32(s, &n);
             if (hr < 0) return hr;
-            if (n > 0x10000) return E_OUTOFMEMORY;
             present[k] = (n != 0);
-            std::vector<char> b(n);
-            if (n && (hr = get(s, b.data(), n)) < 0) return hr;
-            size_t alen = strnlen(b.data(), n);
-            parts[k] = from_ansi(b.data(), alen);
+            if (n && (hr = read_stream_buf(s, n, ls->raw[k])) < 0) return hr;
+        }
+        /* All guest IStream AppCalls finished; decode into C++ strings safely */
+        ustr parts[2];
+        for (int k = 0; k < 2; k++) {
+            const char *bd = ls->raw[k].data();
+            size_t n = ls->raw[k].size();
+            if (!n) continue;
+            size_t alen = strnlen(bd, n);
             if (alen + 1 < n) {
                 /* Unicode follows the ANSI string inside the counted bytes */
                 size_t w = (n - alen - 1) / 2;
-                parts[k].assign((const char16_t *)(b.data() + alen + 1), w);
+                parts[k].assign((const char16_t *)(bd + alen + 1), w);
                 while (!parts[k].empty() && !parts[k].back()) parts[k].pop_back();
+            } else {
+                parts[k] = from_ansi(bd, alen);
             }
         }
-        delim = parts[0]; item = parts[1];
+        delim = std::move(parts[0]); item = std::move(parts[1]);
         has_delim = present[0]; has_item = present[1];
         return S_OK;
     }
@@ -814,6 +871,9 @@ public:
         tt::CallRefs refs;
         AddRef();
         refs.hold(static_cast<IMoniker *>(this));
+        tt::TryBuf *b = new (std::nothrow) tt::TryBuf();
+        if (!b) return E_OUTOFMEMORY;
+        refs.hold(b, [](void *p) { delete static_cast<tt::TryBuf *>(p); });
         const ustr *ps[2] = { &delim, &item };
         bool pres[2] = { has_delim || !delim.empty(), has_item || !item.empty() };
         for (int k = 0; k < 2; k++) {
@@ -824,11 +884,13 @@ public:
             }
             bool lossy = false;
             std::string a = to_ansi(*ps[k], &lossy);
-            std::vector<char> b(a.begin(), a.end());
-            b.push_back(0);
-            if (lossy) { const char *w = (const char *)ps[k]->data(); b.insert(b.end(), w, w + ps[k]->size() * 2); }
-            HRESULT hr = put32(s, (DWORD)b.size());
-            if (hr >= 0) hr = put(s, b.data(), (ULONG)b.size());
+            *b = tt::TryBuf();
+            char nul = 0;
+            if (!b->append(a.data(), a.size()) || !b->append(&nul, 1)) return E_OUTOFMEMORY;
+            if (lossy && !b->append(ps[k]->data(), ps[k]->size() * 2)) return E_OUTOFMEMORY;
+            a.clear(); a.shrink_to_fit();
+            HRESULT hr = put32(s, (DWORD)b->size());
+            if (hr >= 0) hr = put(s, b->data(), (ULONG)b->size());
             if (hr < 0) return hr;
         }
         return S_OK;
@@ -1196,33 +1258,40 @@ public:
     HRESULT WINAPI Load(void *stm) override
     {
         IStream *s = (IStream *)stm;
-        DWORD n;
+        if (!s) return E_POINTER;
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(static_cast<IMoniker *>(this));
+        DWORD n = 0;
         HRESULT hr = get32(s, &n);
         if (hr < 0) return hr;
-        if (n < 2 || n > 1024) return E_INVALIDARG;   /* a composite has two parts or more */
+        if (n < 2) return E_INVALIDARG;   /* a composite has two parts or more */
         typedef HRESULT (WINAPI *lfs_t)(IStream *, const GUID *, void **);
         static const lfs_t lfs = api<lfs_t>("ole32", "OleLoadFromStream");
         std::vector<IMoniker *> old_parts;
         old_parts.swap(parts);
         for (IMoniker *m : old_parts) tt::com_release_safe(m);
+        old_parts.clear(); old_parts.shrink_to_fit();
         /* nested composites in a hostile stream: bounded depth */
         if (comp_load_depth >= 32) return E_INVALIDARG;
         comp_load_depth++;
         tt::UnwindUndo depth_u(nullptr, [](void *) { comp_load_depth--; }, false);
-        tt::CallRefs refs;
-        std::vector<IMoniker *> loaded;
+        auto *loaded = new (std::nothrow) std::vector<IMoniker *>();
+        if (!loaded) { depth_u.end(); comp_load_depth--; return E_OUTOFMEMORY; }
+        refs.hold(loaded, [](void *p) {
+            auto *v = static_cast<std::vector<IMoniker *> *>(p);
+            for (IMoniker *m : *v) rel_moniker_safe(m);
+            delete v;
+        });
         for (DWORD i = 0; i < n && hr >= 0; i++) {
             IMoniker *m = nullptr;
-            if ((hr = lfs(s, &IID_IMoniker, (void **)&m)) >= 0 && m) {
-                refs.hold(m, rel_moniker_safe);
-                loaded.push_back(m);
-            }
+            if ((hr = lfs(s, &IID_IMoniker, (void **)&m)) >= 0 && m)
+                loaded->push_back(m);
         }
         depth_u.end();
         comp_load_depth--;
         if (hr < 0) return hr;
-        for (IMoniker *m : loaded) refs.give(m);
-        parts = std::move(loaded);
+        parts.swap(*loaded);
         return S_OK;
     }
     HRESULT WINAPI Save(void *stm, BOOL clear) override
@@ -1904,11 +1973,11 @@ static WINAPI HRESULT tt_CreateFileMoniker(const WCHAR *path, IMoniker **out)
     if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
     if (!path) return MK_E_SYNTAX;
-    size_t plen = 0;
-    if (!tt_safe_cwcsnlen(path, 32768, &plen)) return E_POINTER;
+    ustr p;
+    HRESULT phr = peek_guest_ustr(path, p);
+    if (phr < 0) return phr;
     FileMoniker *m = new (std::nothrow) FileMoniker();
     if (!m) return E_OUTOFMEMORY;
-    ustr p = wz(path);
     /* leading "..\" become the anti count */
     while (p.size() >= 3 && p[0] == u'.' && p[1] == u'.' && (p[2] == u'\\' || p[2] == u'/')) { m->anti++; p.erase(0, 3); }
     m->path = collapse_dotdot(p);
@@ -1923,12 +1992,13 @@ static WINAPI HRESULT tt_CreateItemMoniker(const WCHAR *delim, const WCHAR *item
     if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
     if (!item) return E_INVALIDARG;
-    size_t ilen = 0, dlen = 0;
-    if (!tt_safe_cwcsnlen(item, 32768, &ilen)) return E_POINTER;
-    if (delim && !tt_safe_cwcsnlen(delim, 32768, &dlen)) return E_POINTER;
+    ustr it, dl;
+    HRESULT phr = peek_guest_ustr(item, it);
+    if (phr < 0) return phr;
+    if (delim && (phr = peek_guest_ustr(delim, dl)) < 0) return phr;
     ItemMoniker *m = new (std::nothrow) ItemMoniker();
     if (!m) return E_OUTOFMEMORY;
-    m->delim = wz(delim); m->item = wz(item);
+    m->delim = std::move(dl); m->item = std::move(it);
     m->has_delim = (delim != nullptr); m->has_item = (item != nullptr);
     m->publish();
     *out = m;
@@ -2288,11 +2358,11 @@ static WINAPI HRESULT tt_MkParseDisplayName(IBindCtx *bc, const WCHAR *name, ULO
     if (!bc || !name || !eaten || !out) return E_INVALIDARG;   /* the outputs stay as they are */
     if (!tt_mem_readable(bc, sizeof(void *)) || !tt_mem_writable(eaten, sizeof(*eaten)) || !tt_mem_writable(out, sizeof(*out)))
         return E_POINTER;
-    size_t nlen = 0;
-    if (!tt_safe_cwcsnlen(name, 1u << 22, &nlen)) return E_POINTER;
-    if (!nlen) return E_INVALIDARG;
+    ustr s;
+    HRESULT phr = peek_guest_ustr(name, s);
+    if (phr < 0) return phr;
+    if (s.empty()) return E_INVALIDARG;
     *out = nullptr; *eaten = 0;
-    ustr s = wz(name);
     if (s.size() > 6 && s[5] == u':' && (s[0] | 32) == u'c' && (s[1] | 32) == u'l' && (s[2] | 32) == u's' && (s[3] | 32) == u'i' && (s[4] | 32) == u'd')
         return tt_class_moniker_parse(s, eaten, out);
     /* ProgID prefix: "@ProgID[:...]" or "ProgID:..." (ProgID >= 2 chars of [A-Za-z0-9._-], excludes drive letters like "C:\...") */

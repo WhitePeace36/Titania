@@ -23,6 +23,7 @@
 #include "orpc.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
+#include "util/fd_io.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
@@ -248,7 +249,7 @@ static SA *get_sa(Rd &r, const Ctx &c, USHORT want)
         b[d].lLbound = r.v<int32_t>();
         if (__builtin_mul_overflow(n, (uint64_t)b[d].cElements, &n)) { r.err = BAD_STUB_DATA; return nullptr; }
     }
-    if (r.err || n > (uint64_t)(r.e - r.p) * 8 + 1 || n > (1u << 28)) { r.err = BAD_STUB_DATA; return nullptr; }
+    if (r.err || n > (uint64_t)(r.e - r.p) * 8 + 1) { r.err = BAD_STUB_DATA; return nullptr; }
     SA *sa = (SA *)A().sacreate(vt, dims, b);
     if (!sa) { r.err = E_OUTOFMEMORY; return nullptr; }
     uint8_t *p = (uint8_t *)sa->pvData;
@@ -458,10 +459,11 @@ void orpc::get(Rd &r, const Type *t, void *mem, const Ctx &c)
         if (!r.v<uint8_t>() || r.err) break;
         uint32_t n = r.v<uint32_t>();
         const Type *e = t->sub;
-        if (r.err || (uint64_t)n * e->mem > (256u << 20) || (e->kind != K_SKIP && n > (size_t)(r.e - r.p))) { r.err = BAD_STUB_DATA; break; }
-        uint8_t *p = (uint8_t *)zalloc((size_t)n * e->mem);
+        size_t bytes = 0;
+        if (r.err || !tt::checked_mul((size_t)n, (size_t)e->mem, &bytes) || (e->kind != K_SKIP && n > (size_t)(r.e - r.p))) { r.err = BAD_STUB_DATA; break; }
+        uint8_t *p = (uint8_t *)zalloc(bytes);
         if (!p) { r.err = E_OUTOFMEMORY; break; }
-        if (e->kind == K_FLAT || (e->kind >= K_I1 && e->kind <= K_R8)) r.get(p, (size_t)n * e->mem);
+        if (e->kind == K_FLAT || (e->kind >= K_I1 && e->kind <= K_R8)) r.get(p, bytes);
         else for (uint32_t i = 0; i < n && !r.err; i++) get(r, e, p + (size_t)i * e->mem, c);
         *(void **)mem = p;
         break;
@@ -472,23 +474,27 @@ void orpc::get(Rd &r, const Type *t, void *mem, const Ctx &c)
         *(void **)mem = nullptr;
         if (!r.v<uint8_t>() || r.err) break;
         uint32_t na = r.v<uint32_t>(), nn = r.v<uint32_t>();
-        if (r.err || na > 65536 || nn > na) { r.err = BAD_STUB_DATA; break; }
+        size_t vbytes = 0, nbytes = 0;
+        if (r.err || nn > na ||
+            (uint64_t)na * 2u + (uint64_t)nn * 4u > (uint64_t)(r.e - r.p) ||
+            !tt::checked_mul((size_t)na, sizeof(VAR), &vbytes) ||
+            !tt::checked_mul((size_t)nn, sizeof(LONG), &nbytes)) { r.err = BAD_STUB_DATA; break; }
         DISPPARAMS_ *d = (DISPPARAMS_ *)zalloc(sizeof *d);
         if (!d) { r.err = E_OUTOFMEMORY; break; }
         d->cArgs = na; d->cNamedArgs = nn;
         if (na) {
-            d->rgvarg = (VAR *)zalloc(na * sizeof(VAR));
+            d->rgvarg = (VAR *)zalloc(vbytes);
             if (!d->rgvarg) { tt_CoTaskMemFree(d); r.err = E_OUTOFMEMORY; break; }
         }
         for (uint32_t i = 0; i < na && !r.err; i++) get_variant(r, &d->rgvarg[i], c);
         if (nn && !r.err) {
-            d->rgdispidNamedArgs = (LONG *)zalloc(nn * 4);
+            d->rgdispidNamedArgs = (LONG *)zalloc(nbytes);
             if (!d->rgdispidNamedArgs) {
                 for (uint32_t i = 0; i < na; i++) release(&T_VARIANT, &d->rgvarg[i]);
                 tt_CoTaskMemFree(d->rgvarg); tt_CoTaskMemFree(d);
                 r.err = E_OUTOFMEMORY; break;
             }
-            r.get(d->rgdispidNamedArgs, nn * 4);
+            r.get(d->rgdispidNamedArgs, nbytes);
         }
         *(void **)mem = d;
         break;
@@ -922,18 +928,18 @@ Iface *from_proxy_dll(const GUID &iid, const GUID &psclsid)
 
 namespace {
 struct Tlb {
-    std::vector<uint8_t> d;
+    tt::TryBuf d;
     int32_t ntypes = 0, ti_off = 0, ref_off = 0, ref_len = 0, guid_off = 0, td_off = 0, td_len = 0, ad_off = 0, ad_len = 0, imp_off = 0, impfile_off = 0;
     int syskind = 1;
     std::unordered_map<int32_t, const Type *> memo;
     bool ok(size_t off, size_t n) const { return off <= d.size() && n <= d.size() - off; }
-    int32_t i32(size_t off) const { int32_t v = 0; if (ok(off, 4)) memcpy(&v, &d[off], 4); return v; }
-    uint16_t u16(size_t off) const { uint16_t v = 0; if (ok(off, 2)) memcpy(&v, &d[off], 2); return v; }
+    int32_t i32(size_t off) const { int32_t v = 0; if (ok(off, 4)) memcpy(&v, d.data() + off, 4); return v; }
+    uint16_t u16(size_t off) const { uint16_t v = 0; if (ok(off, 2)) memcpy(&v, d.data() + off, 2); return v; }
     bool guid(int32_t off, GUID *g) const
     {
         size_t pos = 0;
         if (guid_off < 0 || off < 0 || !tt::checked_add((size_t)guid_off, (size_t)off, &pos) || !ok(pos, 16)) return false;
-        memcpy(g, &d[pos], 16);
+        memcpy(g, d.data() + pos, 16);
         return true;
     }
 };
@@ -943,8 +949,10 @@ bool tlb_parse(Tlb &t)
     int32_t varflags = t.i32(0x14);
     t.syskind = varflags & 0xF;
     t.ntypes = t.i32(0x20);
-    if (t.ntypes < 0 || t.ntypes > 100000) return false;
-    size_t seg = 0x54 + ((varflags & 0x100) ? 4 : 0) + (size_t)t.ntypes * 4;
+    size_t tdir_bytes = 0, ti_bytes = 0, seg = 0;
+    if (t.ntypes < 0 || !tt::checked_mul((size_t)t.ntypes, (size_t)4, &tdir_bytes) ||
+        !tt::checked_add((size_t)0x54 + ((varflags & 0x100) ? 4u : 0u), tdir_bytes, &seg) ||
+        !tt::checked_mul((size_t)t.ntypes, (size_t)0x64, &ti_bytes)) return false;
     t.ti_off = t.i32(seg);              /* pTypeInfoTab */
     t.imp_off = t.i32(seg + 16);        /* pImpInfo */
     int32_t imp_len = t.i32(seg + 16 + 4);
@@ -963,7 +971,7 @@ bool tlb_parse(Tlb &t)
     if ((t.guid_off < 0 && guid_len > 0) || (t.imp_off < 0 && imp_len > 0) ||
         (t.impfile_off < 0 && impfile_len > 0) || (t.ref_off < 0 && t.ref_len > 0) ||
         (t.td_off < 0 && t.td_len > 0) || (t.ad_off < 0 && t.ad_len > 0)) return false;
-    return t.ok((size_t)t.ti_off, (size_t)t.ntypes * 0x64);
+    return t.ok((size_t)t.ti_off, ti_bytes);
 }
 int tlb_find(const Tlb &t, const GUID &g)
 {
@@ -977,6 +985,7 @@ bool tlb_iface(Tlb &t, int idx, Iface *f, int depth);
 const Type *tlb_type(Tlb &t, int32_t td, bool byptr, int depth, bool is_param = false);
 bool tlb_load(const WCHAR *spec, Tlb &t);
 bool reg_sz(const char *key, const WCHAR *value, WCHAR *out, DWORD bytes);
+bool reg_sz_str(const char *key, const WCHAR *value, std::u16string &out);
 void guid_str(const GUID &g, char *b);
 const Type T_BUSY = mk(K_SKIP, 0);   /* a record being described: met again, it is a cycle */
 constexpr int TLB_DEPTH = 16;        /* aliases, imports and nested records */
@@ -995,14 +1004,14 @@ bool tlb_import(const Tlb &t, int32_t href, Tlb &lib, int *idx)
     uint32_t ver = (uint32_t)t.i32(fi + 8);
     char gs[40], key[200];
     guid_str(libid, gs);
-    WCHAR path[1024];
+    std::u16string path;
     bool found = false;
     const char *arch[2] = { TT_64 ? "win64" : "win32", TT_64 ? "win32" : "win64" };
     for (const char *a : arch) {
         snprintf(key, sizeof key, "TypeLib\\%s\\%x.%x\\0\\%s", gs, ver & 0xFFFF, ver >> 16, a);
-        if ((found = reg_sz(key, nullptr, path, sizeof path))) break;
+        if ((found = reg_sz_str(key, nullptr, path))) break;
     }
-    if (!found || !tlb_load(path, lib)) return false;
+    if (!found || !tlb_load((const WCHAR *)path.c_str(), lib)) return false;
     if (flags & 0x10000) {   /* oGuid: the type's GUID */
         GUID g;
         if (!t.guid(oguid, &g)) return false;
@@ -1091,8 +1100,11 @@ const Type *tlb_href(Tlb &t, int32_t href, bool byptr, int depth, bool is_param 
         int nvars = (int)((uint32_t)t.i32(ti + 0x18) >> 16);
         int32_t rec_off = t.i32(ti + 4);
         uint32_t size = (uint32_t)t.i32(ti + 0x50);
-        if (size > (1u << 20) || nvars > 4096 || (nvars > 0 && rec_off < 0)) { t.memo[href | 0x40000000] = nullptr; return nullptr; }
-        size_t rec = (size_t)rec_off + 4;
+        size_t rec = 0, min_bytes = 0;
+        if (nvars > 0 && (rec_off < 0 || !tt::checked_add((size_t)rec_off, (size_t)4, &rec) ||
+            !tt::checked_mul((size_t)nvars, (size_t)20, &min_bytes) || !t.ok(rec, min_bytes))) {
+            t.memo[href | 0x40000000] = nullptr; return nullptr;
+        }
         Type rt; rt.kind = K_STRUCT; rt.mem = size; rt.align = PTR;
         Field *ff = new (std::nothrow) Field[nvars ? nvars : 1];
         if (!ff) { t.memo[href | 0x40000000] = nullptr; return nullptr; }
@@ -1181,24 +1193,26 @@ const Type *tlb_type(Tlb &t, int32_t td, bool byptr, int depth, bool is_param)
         uint64_t total = 1;
         for (uint16_t k = 0; k < dims; k++) {
             uint32_t ce = (uint32_t)t.i32(a + 8 + (size_t)k * 8);
-            if (!ce || total > 65536u / ce) return nullptr;
-            total *= ce;
+            if (!ce || !tt::checked_mul(total, (uint64_t)ce, &total) || total > UINT32_MAX) return nullptr;
         }
         const Type *el = tlb_type(t, t.i32(a), false, depth + 1, false);
-        if (!el || !el->mem || total > (1u << 20) / el->mem) return nullptr;
+        uint64_t bytes = 0;
+        if (!el || !el->mem || !tt::checked_mul(total, (uint64_t)el->mem, &bytes) || bytes > UINT32_MAX) return nullptr;
         bool plain = (el->kind >= K_I1 && el->kind <= K_R8) || el->kind == K_FLAT;
         const Type *arr = nullptr;
         if (plain) {
-            Type ft = mk(K_FLAT, (uint32_t)(total * el->mem));
+            Type ft = mk(K_FLAT, (uint32_t)bytes);
             ft.align = el->align;
             arr = newtype(ft);
         } else {
+            size_t fbytes = 0;
+            if (!tt::checked_mul((size_t)total, sizeof(Field), &fbytes)) return nullptr;
             Type st{};
             st.kind = K_STRUCT;
-            st.mem = (uint32_t)(total * el->mem);
+            st.mem = (uint32_t)bytes;
             st.align = el->align;
             st.count = (uint32_t)total;
-            Field *ff = new (std::nothrow) Field[total];
+            Field *ff = new (std::nothrow) Field[(size_t)total];
             if (!ff) return nullptr;
             for (uint64_t k = 0; k < total; k++) ff[k] = { el, (uint32_t)(k * el->mem) };
             st.fields = ff;
@@ -1336,53 +1350,70 @@ bool tlb_iface(Tlb &t, int idx, Iface *f, int depth)
     }
     return true;
 }
-bool read_file(const WCHAR *path, std::vector<uint8_t> &out)
+std::u16string full_win_path(const WCHAR *path)
 {
-    WCHAR full[1024];   /* "dir\..\x.tlb" as LoadTypeLib takes it */
-    if (fn<DWORD (WINAPI *)(const WCHAR *, DWORD, WCHAR *, WCHAR **)>("kernel32", "GetFullPathNameW")(path, 1024, full, nullptr) - 1u < 1023u) path = full;
+    auto gfp = fn<DWORD (WINAPI *)(const WCHAR *, DWORD, WCHAR *, WCHAR **)>("kernel32", "GetFullPathNameW");
+    DWORD need = gfp ? gfp(path, 0, nullptr, nullptr) : 0;
+    if (!need) return std::u16string();
+    std::u16string out(need, 0);
+    DWORD got = gfp(path, need, (WCHAR *)out.data(), nullptr);
+    if (!got || got >= need) return std::u16string();
+    out.resize(got);
+    return out;
+}
+bool read_file(const WCHAR *path, tt::TryBuf &out)
+{
+    std::u16string full = full_win_path(path);
+    if (!full.empty()) path = (const WCHAR *)full.c_str();
     char *u = tt_w2u(path, -1);
     if (!u) return false;
     char *unix_path = tt_win_to_unix(u);
     free(u);
     if (!unix_path) return false;
-    FILE *fp = fopen(unix_path, "rbe");
+    int fd = tt_open_regular_ro(unix_path);
     free(unix_path);
-    if (!fp) return false;
-    std::vector<uint8_t> buf(65536); size_t n;
-    while ((n = fread(buf.data(), 1, buf.size(), fp)) > 0 && out.size() < (64u << 20)) out.insert(out.end(), buf.data(), buf.data() + n);
-    fclose(fp);
-    return !out.empty();
+    if (fd < 0) return false;
+    uint8_t buf[2048];
+    ssize_t n;
+    bool ok = true;
+    while ((n = tt_read_some_fd(fd, buf, sizeof buf)) > 0) {
+        if (!out.append(buf, (size_t)n)) { ok = false; break; }
+    }
+    if (n < 0) ok = false;
+    close(fd);
+    return ok && out.size() > 0;
 }
 /* a type library: a .tlb file or the TYPELIB resource of a PE file ("file.dll\2" picks resource 2) */
 bool tlb_load(const WCHAR *spec, Tlb &t)
 {
-    WCHAR path[1024]; size_t n = tt_wcslen(spec);
-    if (n >= 1024) return false;
-    memcpy(path, spec, (n + 1) * 2);
+    size_t n = tt_wcslen(spec);
+    std::u16string path((const char16_t *)spec, n);
     int res = 1;
-    for (size_t i = n; i > 0; i--) if (path[i - 1] == '\\') {
+    for (size_t i = n; i > 0; i--) if (path[i - 1] == u'\\') {
         bool digits = i < n;
-        for (size_t j = i; j < n; j++) digits &= path[j] >= '0' && path[j] <= '9';
-        if (digits) { res = 0; for (size_t j = i; j < n; j++) res = res * 10 + (path[j] - '0'); path[i - 1] = 0; }
+        for (size_t j = i; j < n; j++) digits &= path[j] >= u'0' && path[j] <= u'9';
+        if (digits) { res = 0; for (size_t j = i; j < n; j++) res = res * 10 + (int)(path[j] - u'0'); path.resize(i - 1); }
         break;
     }
-    if (!read_file(path, t.d)) return false;
-    if (t.d.size() > 2 && t.d[0] == 'M' && t.d[1] == 'Z') {
+    if (!read_file((const WCHAR *)path.c_str(), t.d)) return false;
+    if (t.d.size() > 2 && t.d.data()[0] == 'M' && t.d.data()[1] == 'Z') {
         typedef HMODULE (WINAPI *ll_t)(const WCHAR *, HANDLE, DWORD);
-        WCHAR full[1024];
-        if (fn<DWORD (WINAPI *)(const WCHAR *, DWORD, WCHAR *, WCHAR **)>("kernel32", "GetFullPathNameW")(path, 1024, full, nullptr) - 1u >= 1023u) return false;
-        HMODULE m = fn<ll_t>("kernel32", "LoadLibraryExW")(full, nullptr, 0x22 /* AS_DATAFILE | AS_IMAGE_RESOURCE */);
-        t.d.clear();
+        std::u16string full = full_win_path((const WCHAR *)path.c_str());
+        if (full.empty()) return false;
+        HMODULE m = fn<ll_t>("kernel32", "LoadLibraryExW")((const WCHAR *)full.c_str(), nullptr, 0x22 /* AS_DATAFILE | AS_IMAGE_RESOURCE */);
+        t.d = tt::TryBuf();
         if (!m) return false;
         WCHAR type[] = { 'T', 'Y', 'P', 'E', 'L', 'I', 'B', 0 };
         void *r = fn<void *(WINAPI *)(HMODULE, const WCHAR *, const WCHAR *)>("kernel32", "FindResourceW")(m, (const WCHAR *)(uintptr_t)res, type);
+        bool ok = true;
         if (r) {
             DWORD sz = fn<DWORD (WINAPI *)(HMODULE, void *)>("kernel32", "SizeofResource")(m, r);
             void *h = fn<void *(WINAPI *)(HMODULE, void *)>("kernel32", "LoadResource")(m, r);
             const uint8_t *p = (const uint8_t *)fn<void *(WINAPI *)(void *)>("kernel32", "LockResource")(h);
-            if (p && sz) t.d.assign(p, p + sz);
+            if (p && sz) ok = t.d.append(p, sz);
         }
         fn<BOOL (WINAPI *)(HMODULE)>("kernel32", "FreeLibrary")(m);
+        if (!ok) return false;
     }
     return tlb_parse(t);
 }
@@ -1399,6 +1430,25 @@ bool reg_sz(const char *key, const WCHAR *value, WCHAR *out, DWORD bytes)
     n = bytes;
     return !rgv(hkcr, k, value, 0x2u | (TT_64 ? 0x00020000u /* RRF_SUBKEY_WOW6432KEY */ : 0x00010000u /* RRF_SUBKEY_WOW6464KEY */), nullptr, out, &n) && out[0];
 }
+bool reg_sz_str(const char *key, const WCHAR *value, std::u16string &out)
+{
+    tt_reg_system reg_sys_;
+    reggetvalue_t rgv = fn<reggetvalue_t>("advapi32", "RegGetValueW");
+    WCHAR k[300]; tt_utf8_to_utf16(key, -1, k, 300);
+    HANDLE hkcr = (HANDLE)(ULONG_PTR)0x80000000;
+    const DWORD flags[2] = { 0x2u, 0x2u | (TT_64 ? 0x00020000u : 0x00010000u) };
+    for (DWORD f : flags) {
+        DWORD n = 0;
+        if (rgv(hkcr, k, value, f, nullptr, nullptr, &n) || n <= sizeof(WCHAR)) continue;
+        std::u16string tmp((n + 1) / 2, 0);
+        if (!rgv(hkcr, k, value, f, nullptr, (void *)tmp.data(), &n) && tmp[0]) {
+            tmp.resize(tt_wcslen((const WCHAR *)tmp.c_str()));
+            out = std::move(tmp);
+            return true;
+        }
+    }
+    return false;
+}
 void guid_str(const GUID &g, char *b) { tt_guid_format_a(g, b, 40, true, true); }
 bool parse_guid(const WCHAR *s, GUID *g) { return !fn<HRESULT (WINAPI *)(const WCHAR *, GUID *)>("ole32", "CLSIDFromString")(s, g); }
 
@@ -1413,16 +1463,16 @@ Iface *from_typelib(const GUID &iid)
     reg_sz(key, vv, ver, sizeof ver);
     char libs[64], vers[32];
     tt_utf16_to_utf8(lib, -1, libs, sizeof libs); tt_utf16_to_utf8(ver, -1, vers, sizeof vers);
-    WCHAR path[1024];
+    std::u16string path;
     const char *arch[2] = { TT_64 ? "win64" : "win32", TT_64 ? "win32" : "win64" };
     bool found = false;
     for (const char *a : arch) {
         snprintf(key, sizeof key, "TypeLib\\%s\\%s\\0\\%s", libs, vers, a);
-        if ((found = reg_sz(key, nullptr, path, sizeof path))) break;
+        if ((found = reg_sz_str(key, nullptr, path))) break;
     }
     if (!found) return nullptr;
     Tlb t;
-    if (!tlb_load(path, t)) { TT_TRACE("orpc: type library of {%08x-...} not readable\n", iid.d1); return nullptr; }
+    if (!tlb_load((const WCHAR *)path.c_str(), t)) { TT_TRACE("orpc: type library of {%08x-...} not readable\n", iid.d1); return nullptr; }
     int idx = tlb_find(t, iid);
     if (idx < 0) return nullptr;
     size_t ti = t.ti_off + (size_t)idx * 0x64;
@@ -1431,7 +1481,7 @@ Iface *from_typelib(const GUID &iid)
     uint32_t vsize = t.syskind == 3 ? 8 : 4;
     uint32_t n = (uint32_t)t.u16(ti + 0x4e) / vsize;   /* cbSizeVft */
     if ((t.i32(ti + 0x30) & 0x40) == 0 && kind == 4) n = 7;
-    if (n < 3 || n > 1024) n = n < 3 ? 7 : 1024;
+    if (n < 3) n = 7;
     Iface *f = iface_new(iid, n);
     if (!f) return nullptr;
     if (!tlb_iface(t, idx, f, 0)) {

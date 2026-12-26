@@ -2,6 +2,7 @@
 #include "crypt_cmsg_internal.h"
 #include "util/guest_copy.h"
 #include "util/read_once.h"
+#include <memory>
 
 /* ================================================================== CryptMsgGetParam */
 namespace tt_cmsg {
@@ -184,10 +185,10 @@ struct FallibleBytes {
         n = len;
         return true;
     }
-    bool copy_guest(const BYTE *src, DWORD len, DWORD max_bytes = 64u << 20)
+    bool copy_guest(const BYTE *src, DWORD len)
     {
         free(p); p = nullptr; n = 0;
-        if (!src || !len || len > max_bytes) return false;
+        if (!src || !len || !tt_mem_readable(src, len)) return false;
         p = (BYTE *)malloc(len);
         if (!p) return false;
         if (!tt_peek_copy(p, src, len)) { free(p); p = nullptr; return false; }
@@ -530,9 +531,9 @@ struct OwnedSpki {
         SPKI tmp{};
         if (!raw || !tt_peek_copy(&tmp, raw, sizeof tmp)) return false;
         if (tmp.Algorithm.pszObjId && !peek_cstr(tmp.Algorithm.pszObjId, 256, oid)) return false;
-        if (tmp.Algorithm.Parameters.cbData && !par.copy_guest(tmp.Algorithm.Parameters.pbData, tmp.Algorithm.Parameters.cbData, 1u << 20))
+        if (tmp.Algorithm.Parameters.cbData && !par.copy_guest(tmp.Algorithm.Parameters.pbData, tmp.Algorithm.Parameters.cbData))
             return false;
-        if (tmp.PublicKey.cbData && !pub.copy_guest(tmp.PublicKey.pbData, tmp.PublicKey.cbData, 1u << 20))
+        if (tmp.PublicKey.cbData && !pub.copy_guest(tmp.PublicKey.pbData, tmp.PublicKey.cbData))
             return false;
         s.Algorithm.pszObjId = tmp.Algorithm.pszObjId ? (char *)oid.c_str() : nullptr;
         s.Algorithm.Parameters = { (DWORD)par.size(), par.size() ? par.p : nullptr };
@@ -573,11 +574,11 @@ struct OwnedCertInfo {
     {
         CERT_INFO cis{};
         if (!raw || !tt_peek_copy(&cis, raw, sizeof cis)) return false;
-        if (cis.Issuer.cbData && !issuer.copy_guest(cis.Issuer.pbData, cis.Issuer.cbData, 1u << 20))
+        if (cis.Issuer.cbData && !issuer.copy_guest(cis.Issuer.pbData, cis.Issuer.cbData))
             has_issuer = false;
-        if (cis.SerialNumber.cbData && !serial.copy_guest(cis.SerialNumber.pbData, cis.SerialNumber.cbData, 1u << 20))
+        if (cis.SerialNumber.cbData && !serial.copy_guest(cis.SerialNumber.pbData, cis.SerialNumber.cbData))
             has_serial = false;
-        if (cis.cExtension && cis.rgExtension && cis.cExtension <= 4096u) {
+        if (cis.cExtension && cis.rgExtension) {
             size_t ext_bytes = 0;
             if (tt::checked_mul((size_t)cis.cExtension, sizeof(EXT), &ext_bytes) &&
                 tt_mem_readable(cis.rgExtension, ext_bytes)) {
@@ -587,7 +588,7 @@ struct OwnedCertInfo {
                     std::string eoid;
                     if (!peek_cstr(ext.pszObjId, 64, eoid) || eoid != "2.5.29.14") continue;
                     FallibleBytes val;
-                    if (!val.copy_guest(ext.Value.pbData, ext.Value.cbData, 65536u)) continue;
+                    if (!val.copy_guest(ext.Value.pbData, ext.Value.cbData)) continue;
                     tlv t; DWORD err;
                     if (der_read(val.data(), val.size(), t, &err) && t.tag == 0x04)
                         ski_vals.emplace_back(t.v, t.v + t.len);
@@ -798,14 +799,14 @@ static WINAPI BOOL tt_CryptMsgControl(void *h, DWORD flags, DWORD ctrl, const vo
         const BLOB &kp = kt.KeyEncryptionAlgorithm.Parameters;   /* the OAEP parameters */
         if (kp.cbData) {
             FallibleBytes fb;
-            if (!fb.copy_guest(kp.pbData, kp.cbData, 1u << 20)) return fail(E_INVALIDARG_);
+            if (!fb.copy_guest(kp.pbData, kp.cbData)) return fail(E_INVALIDARG_);
             ka.par.assign(fb.data(), fb.data() + fb.size());
         }
         const BLOB &ekb = kt.EncryptedKey;
         bytes ek;
         if (ekb.cbData) {
             FallibleBytes fb;
-            if (!fb.copy_guest(ekb.pbData, ekb.cbData, 1u << 20)) return fail(E_INVALIDARG_);
+            if (!fb.copy_guest(ekb.pbData, ekb.cbData)) return fail(E_INVALIDARG_);
             ek.assign(fb.data(), fb.data() + fb.size());
         }
         tt::UnwindLock l(m->lock);
@@ -823,7 +824,7 @@ static WINAPI BOOL tt_CryptMsgControl(void *h, DWORD flags, DWORD ctrl, const vo
         BLOB b{};
         FallibleBytes raw;
         tlv t; DWORD err;
-        if (!para || !tt_peek_copy(&b, para, sizeof b) || !raw.copy_guest(b.pbData, b.cbData, 16u << 20) ||
+        if (!para || !tt_peek_copy(&b, para, sizeof b) || !raw.copy_guest(b.pbData, b.cbData) ||
             !der_read(raw.data(), raw.size(), t, &err) || t.tag != 0x30) return fail(E_ASN1_BADTAG);
         bytes elem(t.start, t.start + t.total);
         tt::UnwindLock l(m->lock);
@@ -865,7 +866,7 @@ static WINAPI BOOL tt_CryptMsgControl(void *h, DWORD flags, DWORD ctrl, const vo
         if (own.dwSignerIndex >= nsigners) return fail(E_INVALID_INDEX);
         FallibleBytes ablob;
         tlv t; DWORD err = 0;
-        if (!ablob.copy_guest(own.blob.pbData, own.blob.cbData, 16u << 20) ||
+        if (!ablob.copy_guest(own.blob.pbData, own.blob.cbData) ||
             !der_read(ablob.data(), ablob.size(), t, &err)) return fail(err ? err : E_ASN1_EOD);
         bytes wrap = der_wrap(0x31, bytes(t.start, t.start + t.total));
         tlv w; der_read(wrap.data(), wrap.size(), w, &err);
@@ -960,13 +961,14 @@ static WINAPI BOOL tt_CryptMsgGetAndVerifySigner(void *h, DWORD nstores, void **
     msg_ref mh(msg_get(h));
     msg_t *m = mh.get();
     if (!m || (nstores && !stores) || ((flags & 4) && !index)) return fail(E_INVALIDARG_);
-    std::vector<void *> store_snap;
+    std::unique_ptr<void *, decltype(&free)> store_snap(nullptr, free);
     if (nstores) {
         size_t sbytes = 0;
-        if (nstores > 65536u || !tt::checked_mul((size_t)nstores, sizeof(void *), &sbytes) ||
+        if (!tt::checked_mul((size_t)nstores, sizeof(void *), &sbytes) ||
             !tt_mem_readable(stores, sbytes)) return fail(E_INVALIDARG_);
-        store_snap.resize(nstores);
-        if (!tt_peek_copy(store_snap.data(), stores, sbytes)) return fail(E_INVALIDARG_);
+        store_snap.reset((void **)malloc(sbytes));
+        if (!store_snap) return fail(ERROR_NOT_ENOUGH_MEMORY);
+        if (!tt_peek_copy(store_snap.get(), stores, sbytes)) return fail(E_INVALIDARG_);
     }
     if (index && !(flags & 4)) *index = 0;
     const CERT_CONTEXT *found = nullptr;
@@ -980,7 +982,7 @@ static WINAPI BOOL tt_CryptMsgGetAndVerifySigner(void *h, DWORD nstores, void **
             first = want_idx; last = first + 1;
         }
         void *coll = store_collection();
-        for (DWORD i = 0; i < nstores; i++) store_coll_add(coll, store_snap[i]);
+        for (DWORD i = 0; i < nstores; i++) store_coll_add(coll, store_snap.get()[i]);
         void *own = nullptr;
         if (!(flags & 1 /* CMSG_TRUSTED_SIGNER_FLAG */)) { own = msg_store(h); if (own) store_coll_add(coll, own); }
         for (DWORD i = first; i < last && !found; i++) {
@@ -1102,7 +1104,7 @@ static WINAPI BOOL tt_CryptMsgVerifyCountersignatureEncodedEx(ULONG_PTR prov, DW
     (void)prov; (void)flags; (void)reserved;
     if (!(enc & 0x10000) || !si || !csi || !signer) return fail(E_INVALIDARG_);
     FallibleBytes si_buf, csi_buf;
-    if (!si_buf.copy_guest(si, sil, 16u << 20) || !csi_buf.copy_guest(csi, csil, 16u << 20))
+    if (!si_buf.copy_guest(si, sil) || !csi_buf.copy_guest(csi, csil))
         return fail(E_INVALIDARG_);
     tlv t; DWORD err = 0;
     signer_t s, cs;
@@ -1137,15 +1139,15 @@ static WINAPI BOOL tt_CryptMsgVerifyCountersignatureEncoded(ULONG_PTR prov, DWOR
     if (!(enc & 0x10000) || !si || !csi || !ci) return fail(E_INVALIDARG_);
     CERT_INFO cis{};
     FallibleBytes csi_buf;
-    if (!tt_peek_copy(&cis, ci, sizeof cis) || !csi_buf.copy_guest(csi, csil, 16u << 20))
+    if (!tt_peek_copy(&cis, ci, sizeof cis) || !csi_buf.copy_guest(csi, csil))
         return fail(E_INVALIDARG_);
     /* the countersigner named by the certificate info */
     tlv t; DWORD err = 0; signer_t cs;
     if (!der_read(csi_buf.data(), csi_buf.size(), t, &err) || !read_signer(t, cs, &err)) return fail(err ? err : E_INVALIDARG_);
     if (cs.id_choice == 1) {
         FallibleBytes iss, ser;
-        if ((cis.Issuer.cbData && !iss.copy_guest(cis.Issuer.pbData, cis.Issuer.cbData, 1u << 20)) ||
-            (cis.SerialNumber.cbData && !ser.copy_guest(cis.SerialNumber.pbData, cis.SerialNumber.cbData, 1u << 20)) ||
+        if ((cis.Issuer.cbData && !iss.copy_guest(cis.Issuer.pbData, cis.Issuer.cbData)) ||
+            (cis.SerialNumber.cbData && !ser.copy_guest(cis.SerialNumber.pbData, cis.SerialNumber.cbData)) ||
             cs.issuer.size() != iss.size() ||
             (iss.size() && memcmp(cs.issuer.data(), iss.data(), iss.size())) ||
             !same_serial(cs.serial.data(), (DWORD)cs.serial.size(), ser.data(), (DWORD)ser.size()))
@@ -1158,7 +1160,7 @@ namespace tt_cmsg {
 bool countersigners(const signer_t &target, DWORD n, const SIGNER_ENCODE_INFO_ *infos, std::vector<bytes> &out, DWORD *err)
 {
     size_t ibytes = 0;
-    if (!n || !infos || n > 1024u || !tt::checked_mul((size_t)n, sizeof(SIGNER_ENCODE_INFO_), &ibytes) ||
+    if (!n || !infos || !tt::checked_mul((size_t)n, sizeof(SIGNER_ENCODE_INFO_), &ibytes) ||
         !tt_mem_readable(infos, ibytes)) { *err = E_INVALIDARG_; return false; }
     msg_t dummy;
     for (DWORD i = 0; i < n; i++) {
@@ -1178,7 +1180,7 @@ static WINAPI BOOL tt_CryptMsgCountersignEncoded(DWORD enc, const BYTE *si, DWOR
 {
     if (!(enc & 0x10000) || !si || !len || !tt_mem_writable(len, sizeof *len)) return fail(E_INVALIDARG_);
     FallibleBytes si_buf;
-    if (!si_buf.copy_guest(si, sil, 16u << 20)) return fail(E_INVALIDARG_);
+    if (!si_buf.copy_guest(si, sil)) return fail(E_INVALIDARG_);
     tlv t; DWORD err = 0; signer_t target;
     if (!der_read(si_buf.data(), si_buf.size(), t, &err) || !read_signer(t, target, &err)) return fail(err);
     std::vector<bytes> cs;

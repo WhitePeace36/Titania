@@ -16550,3 +16550,12 @@ src/msi_product.cpp                      ^test_h19_post138b_1440\b
 src/msi_rollback.cpp                     ^test_h19_post138b_1440\b
 src/wmi.cpp                              ^test_h19_post138b_1440\b
 tests/test_h19_post138b_1440.c           ^test_h19_post138b_1440\b
+
+# Hunt-19 post-139 tail A: H19A-8 kernel32_ext, H19C-8 crypt_cmsg_param, H19C-9 com_runtime/ole32_moniker/orpc_types, SIB-FIFO-OPEN-4/27
+src/kernel32_ext.cpp             ^test_h19_post139a_1440\b
+src/services.cpp                 ^test_h19_post139a_1440\b
+src/crypt_cmsg_param.cpp         ^test_h19_post139a_1440\b
+src/com_runtime.cpp              ^test_h19_post139a_1440\b
+src/ole32_moniker.cpp            ^test_h19_post139a_1440\b
+src/orpc_types.cpp               ^test_h19_post139a_1440\b
+tests/test_h19_post139a_1440.c   ^test_h19_post139a_1440\b

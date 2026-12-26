@@ -21,6 +21,7 @@
 #include "util/acp_cut.h"
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "util/dos_device.h"
 #include "util/ldr_walk.h"
@@ -352,7 +353,7 @@ static WINAPI DWORD tt_GetConsoleProcessList(DWORD *list, DWORD n)
 {
     if (!n || !list) return set_error_ret(ERROR_INVALID_PARAMETER, 0);
     size_t bytes = 0;
-    if (n > 0x10000000u || !tt::checked_mul((size_t)n, sizeof(DWORD), &bytes) || !tt_mem_writable(list, bytes))
+    if (!tt::checked_mul((size_t)n, sizeof(DWORD), &bytes) || !tt_mem_writable(list, bytes))
         return set_error_ret(ERROR_NOACCESS, 0);
     const DWORD count = tt_console_sess_get_pids(list, n);
     if (count <= n) for (DWORD i = 0; i < count; i++) list[i] = tt_win_id(list[i]);   /* (else none was written) */
@@ -1273,17 +1274,22 @@ static WINAPI DWORD tt_PssCaptureSnapshot(HANDLE hp, DWORD flags, DWORD ctx_flag
             extern int tt_handle_enum(HANDLE *out, int max, bool inheritable_only);
             int est = tt_handle_enum(NULL, 0, false);
             size_t cap = (size_t)(est > 0 ? est : 0) + 64;
-            if (cap > 65536) cap = 65536;
-            std::vector<HANDLE> raw(cap);
-            int n = tt_handle_enum(raw.data(), (int)raw.size(), false);
-            for (int tries = 0; tries < 4 && n >= (int)raw.size() && raw.size() < 65536; tries++) {
-                size_t next_cap = raw.size() * 2;
-                if (next_cap > 65536) next_cap = 65536;
-                raw.resize(next_cap);
-                n = tt_handle_enum(raw.data(), (int)raw.size(), false);
+            size_t rbytes = 0;
+            if (!tt::checked_mul(cap, sizeof(HANDLE), &rbytes)) { pss_snapshot_destroy(s); return ERROR_NOT_ENOUGH_MEMORY; }
+            std::unique_ptr<HANDLE, decltype(&free)> raw((HANDLE *)malloc(rbytes), free);
+            if (!raw) { pss_snapshot_destroy(s); return ERROR_NOT_ENOUGH_MEMORY; }
+            int n = tt_handle_enum(raw.get(), (int)std::min<size_t>(cap, (size_t)INT_MAX), false);
+            for (int tries = 0; tries < 8 && n >= (int)cap && cap < (size_t)INT_MAX; tries++) {
+                size_t next_cap = cap <= (size_t)INT_MAX / 2 ? cap * 2 : (size_t)INT_MAX;
+                if (!tt::checked_mul(next_cap, sizeof(HANDLE), &rbytes)) break;
+                HANDLE *grown = (HANDLE *)malloc(rbytes);
+                if (!grown) break;
+                raw.reset(grown);
+                cap = next_cap;
+                n = tt_handle_enum(raw.get(), (int)cap, false);
             }
             for (int i = 0; i < n; i++) {
-                HANDLE h = raw[i];
+                HANDLE h = raw.get()[i];
                 DWORD granted; tt::Ref o = tt_ref_rights(h, 0, &granted);
                 if (!o) continue;
                 PSS_HANDLE_ENTRY_ e = {};
@@ -1408,7 +1414,7 @@ static WINAPI DWORD tt_PssCaptureSnapshot(HANDLE hp, DWORD flags, DWORD ctx_flag
         uint64_t vt0 = tt_monotonic_100ns(), vc0 = pss_tsc();
         uintptr_t addr = 0;
         const uintptr_t limit = TT_64 ? (uintptr_t)0x00007FFFFFFF0000ull : (uintptr_t)0xFFFF0000u;
-        for (int iter = 0; iter < 65536 && addr < limit; iter++) {
+        while (addr < limit) {
             PSS_MBI_ m = {};
             SIZE_T mret = 0;
             if (tt_nt_query_virtual_memory_internal(hp, (void *)addr, 0 /* MemoryBasicInformation */, &m, sizeof m, &mret) != 0 ||
@@ -2646,15 +2652,20 @@ static __attribute__((noinline)) DWORD get_proc_image_filename_via_nt(void *fn, 
     ULONG cap = (ULONG)sizeof(UNICODE_STRING) + 1024u;
     uint8_t *qbuf = (uint8_t *)tt_heap_alloc(cap, true);
     if (!qbuf) return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, 0);
+    tt::UnwindUndo qbuf_undo(qbuf, tt_heap_free);
     *ret_len.get() = 0;
     NTSTATUS st = tt_hooked_nt(fn, p, 27 /* ProcessImageFileName */, qbuf, cap, ret_len.get());
-    if (st == (NTSTATUS)0xC0000004 && *ret_len.get() > cap && *ret_len.get() <= 0x10000u) {
+    for (int tries = 0; tries < 4 && st == (NTSTATUS)0xC0000004 && *ret_len.get() > cap; tries++) {
+        ULONG next_cap = *ret_len.get();
+        uint8_t *nbuf = (uint8_t *)tt_heap_alloc(next_cap, true);
+        if (!nbuf) { qbuf_undo.end(); tt_heap_free(qbuf); return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, 0); }
+        qbuf_undo.held(nbuf);
         tt_heap_free(qbuf);
-        cap = *ret_len.get();
-        qbuf = (uint8_t *)tt_heap_alloc(cap, true);
-        if (!qbuf) return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, 0);
+        qbuf = nbuf;
+        cap = next_cap;
         st = tt_hooked_nt(fn, p, 27 /* ProcessImageFileName */, qbuf, cap, ret_len.get());
     }
+    qbuf_undo.end();
     if (st < 0) { tt_heap_free(qbuf); tt_set_last_nt_error(st); return 0; }
     UNICODE_STRING us = {};
     memcpy(&us, qbuf, sizeof us);
@@ -2674,8 +2685,18 @@ static WINAPI DWORD tt_K32GetProcessImageFileNameW(HANDLE p, WCHAR *buf, DWORD l
         return get_proc_image_filename_via_nt(fn, p, buf, len);
     if (!psapi_check_proc(p, 0x1400, 0)) return 0;
     DWORD saved = tt_get_last_error();
-    WCHAR w[1024];
-    DWORD n = psapi_module_filename_w(p, NULL, w, 1024);
+    WCHAR w_sbo[512];
+    std::unique_ptr<WCHAR[]> w_dyn;
+    WCHAR *w = w_sbo;
+    DWORD cap = 512;
+    DWORD n = psapi_module_filename_w(p, NULL, w, cap);
+    while (n >= cap - 1 && cap <= 0x40000000u && (size_t)cap <= SIZE_MAX / (2 * sizeof(WCHAR))) {
+        cap *= 2;
+        w_dyn.reset(new (std::nothrow) WCHAR[cap]);
+        if (!w_dyn) return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, 0);
+        w = w_dyn.get();
+        n = psapi_module_filename_w(p, NULL, w, cap);
+    }
     if (!n) return 0;
     std::u16string nt = tt_fp::nt_path(std::u16string((const char16_t *)w, n));
     if (!buf || nt.size() >= len) return set_error_ret(ERROR_INSUFFICIENT_BUFFER, 0);
@@ -2685,10 +2706,22 @@ static WINAPI DWORD tt_K32GetProcessImageFileNameW(HANDLE p, WCHAR *buf, DWORD l
 }
 static WINAPI DWORD tt_K32GetProcessImageFileNameA(HANDLE p, char *buf, DWORD len)
 {
-    WCHAR w[1100];
-    DWORD n = tt_K32GetProcessImageFileNameW(p, w, 1100);
+    WCHAR w_sbo[512];
+    std::unique_ptr<WCHAR[]> w_dyn;
+    WCHAR *w = w_sbo;
+    DWORD cap = 512;
+    DWORD n = tt_K32GetProcessImageFileNameW(p, w, cap);
+    while (!n && tt_get_last_error() == ERROR_INSUFFICIENT_BUFFER && cap <= 0x40000000u && (size_t)cap <= SIZE_MAX / (2 * sizeof(WCHAR))) {
+        cap *= 2;
+        w_dyn.reset(new (std::nothrow) WCHAR[cap]);
+        if (!w_dyn) return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, 0);
+        w = w_dyn.get();
+        n = tt_K32GetProcessImageFileNameW(p, w, cap);
+    }
     if (!n) return 0;
-    char *u = tt_w2acp(w, -1); size_t l = strlen(u);
+    char *u = tt_w2acp(w, -1);
+    if (!u) return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, 0);
+    size_t l = strlen(u);
     if (!buf || l >= len) { free(u); return set_error_ret(ERROR_INSUFFICIENT_BUFFER, 0); }
     memcpy(buf, u, l + 1); free(u);
     return (DWORD)l;
@@ -3006,49 +3039,67 @@ struct RTL_PROCESS_MODULES_PSAPI_ {
 };
 static_assert(sizeof(RTL_PROCESS_MODULE_INFO_PSAPI_) == (TT_64 ? 296 : 284), "RTL_PROCESS_MODULE_INFO");
 
-static bool query_sys_drivers(std::vector<RTL_PROCESS_MODULE_INFO_PSAPI_> &out)
+static bool query_sys_drivers(std::unique_ptr<uint8_t, decltype(&free)> &out_buf, ULONG &out_count)
 {
-    out.clear();
+    out_buf.reset();
+    out_count = 0;
     ULONG need = 0;
     NTSTATUS st = tt_nt_query_system_info_internal(11 /* SystemModuleInformation */, nullptr, 0, &need);
     if (st != (NTSTATUS)0xC0000004u && st != 0) return false;
-    if (need < offsetof(RTL_PROCESS_MODULES_PSAPI_, Modules) || need > 16u * 1024u * 1024u) return false;
-    std::vector<uint8_t> buf(need);
-    ULONG got = 0;
-    st = tt_nt_query_system_info_internal(11, buf.data(), need, &got);
-    if (st != 0) return false;
-    ULONG count = 0;
-    memcpy(&count, buf.data(), sizeof count);
-    size_t hdr = offsetof(RTL_PROCESS_MODULES_PSAPI_, Modules);
-    size_t max_n = (buf.size() - hdr) / sizeof(RTL_PROCESS_MODULE_INFO_PSAPI_);
-    if (count > max_n) count = (ULONG)max_n;
-    out.resize(count);
-    for (ULONG i = 0; i < count; i++)
-        memcpy(&out[i], buf.data() + hdr + (size_t)i * sizeof(RTL_PROCESS_MODULE_INFO_PSAPI_), sizeof(RTL_PROCESS_MODULE_INFO_PSAPI_));
-    return true;
+    const size_t hdr = offsetof(RTL_PROCESS_MODULES_PSAPI_, Modules);
+    if (need < hdr) return false;
+    for (int tries = 0; tries < 6; tries++) {
+        uint8_t *raw = (uint8_t *)malloc(need);
+        if (!raw) return false;
+        ULONG got = 0;
+        st = tt_nt_query_system_info_internal(11, raw, need, &got);
+        if (st == 0) {
+            ULONG count = 0;
+            memcpy(&count, raw, sizeof count);
+            size_t max_n = ((size_t)need - hdr) / sizeof(RTL_PROCESS_MODULE_INFO_PSAPI_);
+            if (count > max_n) count = (ULONG)max_n;
+            out_buf.reset(raw);
+            out_count = count;
+            return true;
+        }
+        free(raw);
+        if (st != (NTSTATUS)0xC0000004u || got <= need) return false;
+        need = got;
+    }
+    return false;
 }
 static WINAPI BOOL tt_K32EnumDeviceDrivers(void **bases, DWORD cb, DWORD *needed)
 {
     if (!needed || !tt_mem_writable(needed, sizeof *needed)) { tt_set_last_nt_error((NTSTATUS)0xC0000005u); return FALSE; }
-    std::vector<RTL_PROCESS_MODULE_INFO_PSAPI_> mods;
-    if (!query_sys_drivers(mods)) { *needed = 0; return TRUE; }
-    DWORD fill = std::min<DWORD>(cb / (DWORD)sizeof(void *), (DWORD)mods.size());
+    std::unique_ptr<uint8_t, decltype(&free)> buf(nullptr, free);
+    ULONG count = 0;
+    if (!query_sys_drivers(buf, count)) { *needed = 0; return TRUE; }
+    DWORD fill = std::min<DWORD>(cb / (DWORD)sizeof(void *), count);
+    const size_t hdr = offsetof(RTL_PROCESS_MODULES_PSAPI_, Modules);
     if (fill) {
         if (!bases || !tt_mem_writable(bases, (size_t)fill * sizeof(void *))) {
             tt_set_last_nt_error((NTSTATUS)0xC0000005u);
             return FALSE;
         }
-        for (DWORD i = 0; i < fill; i++) bases[i] = mods[i].ImageBase;
+        for (DWORD i = 0; i < fill; i++) {
+            RTL_PROCESS_MODULE_INFO_PSAPI_ m{};
+            memcpy(&m, buf.get() + hdr + (size_t)i * sizeof m, sizeof m);
+            bases[i] = m.ImageBase;
+        }
     }
-    *needed = (DWORD)(mods.size() * sizeof(void *));
+    *needed = (DWORD)((size_t)count * sizeof(void *));
     return TRUE;
 }
 static bool find_sys_driver_name(void *base, bool base_only, std::string &out)
 {
     if (!base) return false;
-    std::vector<RTL_PROCESS_MODULE_INFO_PSAPI_> mods;
-    if (!query_sys_drivers(mods)) return false;
-    for (const auto &m : mods) {
+    std::unique_ptr<uint8_t, decltype(&free)> buf(nullptr, free);
+    ULONG count = 0;
+    if (!query_sys_drivers(buf, count)) return false;
+    const size_t hdr = offsetof(RTL_PROCESS_MODULES_PSAPI_, Modules);
+    for (ULONG i = 0; i < count; i++) {
+        RTL_PROCESS_MODULE_INFO_PSAPI_ m{};
+        memcpy(&m, buf.get() + hdr + (size_t)i * sizeof m, sizeof m);
         if (m.ImageBase == base) {
             size_t plen = strnlen(m.FullPathName, sizeof m.FullPathName);
             size_t off = (base_only && m.OffsetToFileName < plen) ? m.OffsetToFileName : 0;
@@ -4037,24 +4088,32 @@ static WINAPI BOOL tt_WriteProcessMemory(HANDLE p, void *addr, const void *buf, 
 
 struct wbuf {
     WCHAR s[512];
-    std::vector<WCHAR> dyn;
+    tt::TryBuf dyn;
     size_t n = 0;
-    const WCHAR *data() const { return dyn.empty() ? s : dyn.data(); }
+    bool using_dyn = false;
+    bool oom = false;
+    const WCHAR *data() const { return using_dyn ? (const WCHAR *)dyn.data() : s; }
     void addw(WCHAR c)
     {
-        if (dyn.empty()) {
+        if (oom) return;
+        if (!using_dyn) {
             if (n < 511) { s[n++] = c; return; }
-            dyn.assign(s, s + n);
+            if (!dyn.append(s, n * sizeof(WCHAR))) { oom = true; return; }
+            using_dyn = true;
         }
-        if (dyn.size() < 65536) { dyn.push_back(c); n = dyn.size(); }
+        if (!dyn.append(&c, sizeof(WCHAR))) { oom = true; return; }
+        n = dyn.size() / sizeof(WCHAR);
     }
     void add(const char *a) { while (*a) addw((WCHAR)(unsigned char)*a++); }
     void adds(const WCHAR *a, size_t max = 512) { for (size_t i = 0; a[i] && i < max; i++) addw(a[i]); }
     void num(int v, int width) { char b[16]; snprintf(b, sizeof b, "%0*d", width, v); add(b); }
     void finish()
     {
-        if (dyn.empty()) { s[n++] = 0; }
-        else { dyn.push_back(0); n = dyn.size(); }
+        if (oom) return;
+        WCHAR z = 0;
+        if (!using_dyn) { s[n++] = 0; }
+        else if (!dyn.append(&z, sizeof(WCHAR))) { oom = true; }
+        else { n = dyn.size() / sizeof(WCHAR); }
     }
 };
 static bool valid_date(const SYSTEMTIME_ &st)
@@ -4152,6 +4211,7 @@ static bool date_format_buf(const tt_nls_locale *loc, DWORD flags, const SYSTEMT
         fmt = tt_nls_info(loc, lt | (flags & 0x80000000u), ov_fmt, 256) > 0 ? ov_fmt : tt_nls_str(loc, lt);
     }
     format_picture(loc, fmt, st, true, out, flags & 0x80000000u);
+    if (out.oom) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
     return true;
 }
 static int date_format(const tt_nls_locale *loc, DWORD flags, const SYSTEMTIME_ *date, const WCHAR *fmt, WCHAR *buf, int len)
@@ -4217,6 +4277,7 @@ static bool time_format_buf(const tt_nls_locale *loc, DWORD flags, const SYSTEMT
         trimmed[o] = 0; fmt = trimmed;
     }
     format_picture(loc, fmt, st, false, out, flags & 0x80000000u);
+    if (out.oom) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
     return true;
 }
 static int time_format(const tt_nls_locale *loc, DWORD flags, const SYSTEMTIME_ *time, const WCHAR *fmt, WCHAR *buf, int len)

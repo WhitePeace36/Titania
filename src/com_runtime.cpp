@@ -34,6 +34,8 @@
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/peek_len.h"
+#include <memory>
 #include "util/memory_fault.h"
 #include "util/unwind_undo.h"
 #include "util/ascii.h"
@@ -2427,17 +2429,32 @@ public:
         return S_OK;
     }
     HRESULT WINAPI GetRunningObjectTable(IRunningObjectTable **out) override { return tt_GetRunningObjectTable(0, out); }
+    static HRESULT peek_dup_wstr(const WCHAR *key, bool guest_heap, WCHAR **out)
+    {
+        *out = nullptr;
+        size_t klen = 0, n1 = 0, bytes = 0;
+        if (!tt_peek_len(key, &klen)) return E_INVALIDARG;
+        if (!tt::checked_add(klen, (size_t)1, &n1) || !tt::checked_mul(n1, sizeof(WCHAR), &bytes))
+            return E_OUTOFMEMORY;
+        WCHAR *buf = guest_heap ? (WCHAR *)tt_heap_alloc(bytes, false) : (WCHAR *)malloc(bytes);
+        if (!buf) return E_OUTOFMEMORY;
+        if (klen && !tt_peek_copy(buf, key, klen * sizeof(WCHAR))) {
+            if (guest_heap) tt_heap_free(buf);
+            else free(buf);
+            return E_INVALIDARG;
+        }
+        buf[klen] = 0;
+        *out = buf;
+        return S_OK;
+    }
     HRESULT WINAPI RegisterObjectParam(WCHAR *key, tt::IUnknown *obj) override
     {
         if (!key || !obj) return E_INVALIDARG;
         if (!tt_probe_com_iface(obj, 3, true)) return E_INVALIDARG;
-        size_t klen = 0;
-        if (!tt_safe_wcsnlen(key, 65536, &klen) || klen >= 65536) return E_INVALIDARG;
         SelfPin pin(this);
-        WCHAR *dup = (WCHAR *)tt_heap_alloc((klen + 1) * sizeof(WCHAR), false);
-        if (!dup) return E_OUTOFMEMORY;
-        if (klen) memcpy(dup, key, klen * sizeof(WCHAR));
-        dup[klen] = 0;
+        WCHAR *dup = nullptr;
+        HRESULT phr = peek_dup_wstr(key, true, &dup);
+        if (phr < 0) return phr;
         tt::UnwindUndo dup_undo(dup, [](void *p) { if (p) tt_heap_free(p); });
         { tt::AppCall app; obj->AddRef(); }
         pthread_mutex_lock(&lock_);
@@ -2485,19 +2502,21 @@ public:
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
         if (!key) return E_INVALIDARG;
-        size_t klen = 0;
-        if (!tt_safe_wcsnlen(key, 65536, &klen) || klen >= 65536) return E_INVALIDARG;
-        std::basic_string<WCHAR> kcopy(key, klen);
+        WCHAR *kraw = nullptr;
+        HRESULT phr = peek_dup_wstr(key, false, &kraw);
+        if (phr < 0) return phr;
+        std::unique_ptr<WCHAR, decltype(&free)> kcopy(kraw, free);
         struct ParamPin { BindCtx *self; uint64_t id; };
         ParamPin *pin = new (std::nothrow) ParamPin{ this, 0 };
         if (!pin) return E_OUTOFMEMORY;
         pthread_mutex_lock(&lock_);
-        long i = find_param(kcopy.c_str());
+        long i = find_param(kcopy.get());
         if (i < 0) { pthread_mutex_unlock(&lock_); delete pin; return E_FAIL; }
         tt::IUnknown *obj = params_[(size_t)i].obj;
         uint64_t id = params_[(size_t)i].id;
         params_[(size_t)i].in_use++;
         pthread_mutex_unlock(&lock_);
+        kcopy.reset();   /* free before guest AppCall so SEH unwind cannot leak it */
         pin->id = id;
         AddRef();
         tt::CallRefs refs;
@@ -2523,11 +2542,12 @@ public:
     HRESULT WINAPI RevokeObjectParam(WCHAR *key) override
     {
         if (!key) return E_INVALIDARG;
-        size_t klen = 0;
-        if (!tt_safe_wcsnlen(key, 65536, &klen) || klen >= 65536) return E_INVALIDARG;
-        std::basic_string<WCHAR> kcopy(key, klen);
+        WCHAR *kraw = nullptr;
+        HRESULT phr = peek_dup_wstr(key, false, &kraw);
+        if (phr < 0) return phr;
+        std::unique_ptr<WCHAR, decltype(&free)> kcopy(kraw, free);
         pthread_mutex_lock(&lock_);
-        long i = find_param(kcopy.c_str());
+        long i = find_param(kcopy.get());
         if (i < 0) { pthread_mutex_unlock(&lock_); return E_FAIL; }
         WCHAR *drop_key = nullptr;
         tt::IUnknown *drop_obj = nullptr;
@@ -2538,6 +2558,7 @@ public:
             params_.erase(params_.begin() + i);
         }
         pthread_mutex_unlock(&lock_);
+        kcopy.reset();
         if (drop_key) tt_heap_free(drop_key);
         if (drop_obj) tt::com_release_safe(drop_obj);
         return S_OK;

@@ -113,6 +113,14 @@ static int open_eintr(const char *path, int flags, mode_t mode = 0)
     return fd;
 }
 namespace {
+FILE *fopen_regular_ro(const char *path)
+{
+    int fd = tt_open_regular_ro(path);
+    if (fd < 0) return nullptr;
+    FILE *f = fdopen(fd, "r");
+    if (!f) close(fd);
+    return f;
+}
 std::string w8(const WCHAR *w, int n = -1) { if (!w) return ""; char *s = tt_w2u(w, n); std::string r = s ? s : ""; free(s); return r; }
 /* the A functions: their strings are in the ANSI code page, Titania keeps UTF-8 */
 std::string a8(const char *a) { if (!a) return ""; tt::AU u(a); return u.c_str(); }
@@ -622,7 +630,7 @@ bool load_config(const std::string &name, config &c)
 {
     std::string p = conf_path(name);
     if (p.empty()) return false;
-    FILE *f = fopen(p.c_str(), "re");
+    FILE *f = fopen_regular_ro(p.c_str());
     if (!f) return false;
     for (std::string l; read_line(f, l);) {   /* (bug: lines cut at 8 KB, a long descriptor or command line came back short) */
         size_t eq = l.find('=');
@@ -673,7 +681,7 @@ status raw_status(const std::string &name)   /* the file as it is */
 {
     status s;
     std::string p = state_path(name);
-    FILE *f = p.empty() ? nullptr : fopen(p.c_str(), "re");
+    FILE *f = p.empty() ? nullptr : fopen_regular_ro(p.c_str());
     if (f) {
         unsigned v[9] = { 0x10, SVC_STOPPED, 0, 0, 0, 0, 0, 0, 0 };
         unsigned long long start = 0;
@@ -1282,7 +1290,7 @@ std::vector<BYTE> sddl_bytes(const char *sddl)
 std::string read_text(const std::string &path)
 {
     std::string h;
-    if (FILE *f = fopen(path.c_str(), "re")) { char b[1024]; size_t n; while ((n = fread(b, 1, sizeof b, f)) > 0) h.append(b, n); fclose(f); }
+    if (FILE *f = fopen_regular_ro(path.c_str())) { char b[1024]; size_t n; while ((n = fread(b, 1, sizeof b, f)) > 0) h.append(b, n); fclose(f); }
     while (!h.empty() && (h.back() == '\n' || h.back() == ' ')) h.pop_back();
     return h;
 }
@@ -2260,7 +2268,7 @@ static DWORD listed(const std::string &name)
 {
     char b[64];
     unsigned long pid = 0; unsigned long long start = 0;
-    FILE *f = fopen((dir() + "/" + name + ".pid").c_str(), "re");
+    FILE *f = fopen_regular_ro((dir() + "/" + name + ".pid").c_str());
     if (!f) return 0;
     const bool whole = fgets(b, sizeof b, f) && strchr(b, '\n') && sscanf(b, "%lu %llu", &pid, &start) == 2;
     fclose(f);
@@ -2572,7 +2580,7 @@ static bool shutdown_installed_services(bool (*session_alive)(void))
     const uint64_t my_cookie = tt_ns_cookie();
     bool had_started = false;
     if (my_cookie) {
-        if (FILE *sf = fopen(started_path().c_str(), "re")) {
+        if (FILE *sf = fopen_regular_ro(started_path().c_str())) {
             had_started = true;
             for (std::string l; read_line(sf, l);) {   /* line-by-line (SVQ-4) */
                 unsigned long long c = 0, st_t = 0; unsigned pid = 0;
@@ -2587,7 +2595,7 @@ static bool shutdown_installed_services(bool (*session_alive)(void))
         if (!had_started || !my_cookie) return;
         db_lock lk;
         if (!lk.ok) return;
-        FILE *sf = fopen(started_path().c_str(), "re");
+        FILE *sf = fopen_regular_ro(started_path().c_str());
         if (!sf) return;
         std::string keep;
         for (std::string l; read_line(sf, l);) {
@@ -3897,7 +3905,7 @@ DWORD disp_start_service(disp_state *d, const std::string &svc_name, DWORD svc_t
     r->st.pid = (DWORD)getpid();
     r->st.connected = 1;
     std::vector<std::string> args = { svc_name };
-    if (FILE *f = fopen(args_path(svc_name).c_str(), "re")) {
+    if (FILE *f = fopen_regular_ro(args_path(svc_name).c_str())) {
         for (std::string l; read_line(f, l);) args.push_back(unescape(l));
         fclose(f);
     }
