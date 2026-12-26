@@ -311,11 +311,19 @@ bool send_all(int fd, const uint8_t *p, size_t n)
 }
 bool send_msg(int fd, Wr &w, uint32_t type, uint64_t oid, const GUID &iid, uint32_t method, uint32_t aux, int32_t status)
 {
-    Hdr *h = (Hdr *)w.b.data();
-    *h = Hdr{ (uint32_t)w.b.size(), type, oid, iid, method, aux, status, 0 };
-    return send_all(fd, w.b.data(), w.b.size());
+    if (w.err < 0 || w.b.size() < sizeof(Hdr) || w.b.size() > 0x7FFFFFFFu) return false;
+    Hdr h{ (uint32_t)w.b.size(), type, oid, iid, method, aux, status, 0 };
+    memcpy(const_cast<char *>(w.b.data()), &h, sizeof h);
+    return send_all(fd, (const uint8_t *)w.b.data(), w.b.size());
 }
-void msg_start(Wr &w) { w.b.clear(); w.b.resize(sizeof(Hdr)); }
+void msg_start(Wr &w)
+{
+    if (w.b.size() > (1u << 20)) w.b = tt::TryBuf();
+    else w.b.drop_front(w.b.size());
+    w.err = S_OK;
+    Hdr z = {};
+    if (!w.b.append(&z, sizeof z)) w.err = E_OUTOFMEMORY;
+}
 /* the next message: its header and payload (valid until the next read) */
 bool read_msg(Conn &c, Hdr *h, Rd *r)
 {
@@ -332,7 +340,7 @@ bool read_msg(Conn &c, Hdr *h, Rd *r)
     for (;;) {
         if (c.buf.size() >= sizeof(Hdr)) {
             memcpy(h, c.buf.data(), sizeof *h);
-            if (h->len < sizeof(Hdr) || h->len > (512u << 20)) return false;
+            if (h->len < sizeof(Hdr) || h->len > 0x7FFFFFFFu) return false;
             if (c.buf.size() >= h->len) break;
         }
         ssize_t k = recv(c.fd, tmp, sizeof tmp, 0);
@@ -885,7 +893,7 @@ bool ensure_server(void)
 /* ------------------------------------------------------------------ the client side: connections */
 
 struct TConn { DWORD pid; Conn c; bool busy = false; };
-struct TConns { std::vector<TConn *> v; std::vector<uint8_t> buf; bool buf_busy = false; };
+struct TConns { std::vector<TConn *> v; tt::TryBuf buf; bool buf_busy = false; };
 pthread_key_t tconn_key;
 pthread_once_t tconn_once = PTHREAD_ONCE_INIT;
 void tconns_free(void *p)
@@ -1047,6 +1055,7 @@ Apt *sta_for_wait(void) { return my_apt || tt_nosuspend || !tt::can_get_sent_mes
 /* a request and its reply; an STA thread runs calls into its apartment while it waits */
 HRESULT rpc(DWORD pid, Wr &w, uint32_t type, uint64_t oid, const GUID &iid, uint32_t method, uint32_t aux, Hdr *rh, Rd *rr, TConn **used)
 {
+    if (w.err < 0) return w.err;
     if ((type == M_CALL || type == M_GETCLASS || type == M_QI) && tt_com_in_input_sync_call())
         return (HRESULT)0x8001010Du; /* RPC_E_CANTCALLOUT_ININPUTSYNCCALL */
     TConn *c = conn_to(pid);
@@ -1342,7 +1351,7 @@ uintptr_t proxy_call(uint32_t idx, uint8_t *args, const uint64_t *fregs, uint32_
     w.peer = mgr->pid;
     std::vector<ObjRef> exported;
     w.exported = &exported;
-    HRESULT err = S_OK;
+    HRESULT err = w.err;
     for (uint16_t i = 0; i < m.n && err >= 0; i++) {
         const Param &p = m.p[i];
         uint8_t *slot = args + p.off;
@@ -1360,7 +1369,7 @@ uintptr_t proxy_call(uint32_t idx, uint8_t *args, const uint64_t *fregs, uint32_
         for (const ObjRef &ref : exported) unexport_ref(ref, mgr->pid);
     else st = rpc(mgr->pid, w, M_CALL, mgr->oid, self->iid, idx, 0, &h, &r, &used_conn.c);
     buf_undo.end();
-    if (own_buf) { if (w.b.capacity() <= (1u << 20)) w.b.swap(tc->buf); tc->buf_busy = false; }
+    if (own_buf) { if (w.err >= 0 && w.b.size() <= (1u << 20)) w.b.swap(tc->buf); tc->buf_busy = false; }
     if (st < 0) {
         tt_com_ei_set(nullptr);
         for (uint16_t i = 0; i < m.n; i++) {   /* out-only pointers come back cleared */
@@ -1709,6 +1718,7 @@ struct ClientChannel final : ChannelBase {
         if (!tt_poke_copy(&msg->Buffer, &snap.Buffer, sizeof(snap.Buffer)) ||
             !tt_poke_copy(&msg->BufferLength, &snap.BufferLength, sizeof(snap.BufferLength)))
             return E_POINTER;
+        if (w.err < 0) { tt_com_ei_set(nullptr); return w.err; }
         Hdr h; Rd r;
         ConnGuard used_conn;
         HRESULT hr = rpc(pid, w, M_CALL, oid, iid, snap.ProcNum & ~0x8000u /* RPC_FLAGS_VALID_BIT of /Os proxies */, AUX_NDR, &h, &r, &used_conn.c);
@@ -2015,12 +2025,17 @@ void exec_ndr(CallJob &j)
     } else {
         w.v<int32_t>(hr == RPC_E_FAULT_ ? (int32_t)0x800706F7 : (int32_t)hr); w.v<uint32_t>(0);
     }
-    ei_write_wire(w, call_ei);
+    if (w.err >= 0) ei_write_wire(w, call_ei);
     if (call_ei) safe_release(call_ei);
     if (msg.Buffer && msg.Buffer != req) tt_heap_free(msg.Buffer);
     tt_heap_free(req);
-    j.reply_aux = 1;
-    j.st = S_OK;
+    if (w.err < 0) {
+        j.reply_aux = 0;
+        j.st = w.err;
+    } else {
+        j.reply_aux = 1;
+        j.st = S_OK;
+    }
 }
 }
 

@@ -7,6 +7,7 @@
  */
 #pragma once
 #include "com.h"
+#include "../src/util/try_alloc.h"
 #include <vector>
 
 namespace orpc {
@@ -75,12 +76,15 @@ static_assert(sizeof(ObjRef) == 32 && offsetof(ObjRef, oid) == 4 && offsetof(Obj
 /* ---- the wire ---- */
 constexpr unsigned MAX_DEPTH = 64;   /* nested VARIANTs / SAFEARRAYs in one value */
 struct Wr {
-    std::vector<uint8_t> b;
+    tt::TryBuf b;
     DWORD peer = 0;            /* the process the stream goes to (object references count for it) */
     HRESULT err = S_OK;
     unsigned depth = 0;
     std::vector<ObjRef> *exported = nullptr;   /* when set: references put in the stream that this process holds (its objects, REF_SENDER) */
-    void put(const void *p, size_t n) { const uint8_t *c = (const uint8_t *)p; b.insert(b.end(), c, c + n); }
+    void put(const void *p, size_t n) {
+        if (err < 0 || !n) return;
+        if (!b.append(p, n)) err = E_OUTOFMEMORY;
+    }
     template <class T> void v(T x) { put(&x, sizeof x); }
 };
 struct Rd {

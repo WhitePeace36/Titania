@@ -165,6 +165,14 @@ def fuzz():
                 elif k < 0.8: b[rnd.randrange(len(b) + 1):0] = bytes(rnd.randrange(256) for _ in range(rnd.randint(1, 8)))
                 else: b[rnd.randrange(len(b) + 1):0] = u32(rnd.choice([0, 1, 0x7fffffff, 0xffffffff, 0x100000]))
             if rnd.random() < 0.05: method = rnd.choice([0, 1, 2, 15, 16, 19, 40, 0xffffffff])
+            if oid == custom and method in (5, 11, 14, 15, 16) and len(b) == 4:
+                # Valid 4-byte [out, size_is(n)] calls (Fill/Deref/Plus/Minus/Expr) with n in (1 MiB, 2 GiB):
+                # without an artificial 256 MiB NDR cap these validly allocate/fill/transfer ~12.5 GiB across
+                # the 3000 iterations; remap valid >1 MiB counts to 0x7fffffff (wire-limit OOM path) while
+                # keeping negative, truncated, trailing-garbage, and <=1 MiB cases intact.
+                v, = struct.unpack('<i', b)
+                if 0x100000 < v <= 0x7fffffec:
+                    b[:] = i32(0x7fffffff)
             last = (n, 'custom' if oid == custom else 'auto', method, bytes(b).hex())
             p.call(oid, iid, method, bytes(b), 1 if oid == custom else 0)
             answered += 1

@@ -1207,6 +1207,110 @@ static void test_rpc_msg_over_128m(void)
     RpcServerUnregisterIf(&srv_if, NULL, TRUE);
 }
 
+/* ================================================================== 9. NDR alloc_out: >256 MiB passthrough + 2 GiB wire-limit pre-check */
+static volatile size_t g_oom_probe_seen = 0;
+static volatile int g_ndr_out_srv_called = 0;
+
+static void *__RPC_USER oom_probe_alloc(size_t n)
+{
+    g_oom_probe_seen = n;
+    return NULL;
+}
+static void __RPC_USER oom_probe_free(void *p) { (void)p; }
+static void WINAPI dummy_out_srv_fn(LONG n, BYTE *buf) { (void)n; (void)buf; g_ndr_out_srv_called++; }
+
+static void call_ndr_srv2(void *arg)
+{
+    NdrServerCall2((PRPC_MESSAGE)arg);
+}
+
+static void test_ndr_alloc_out_bounds(void)
+{
+    /* /Oicf proc 0: void f([in] LONG n, [out, size_is(n)] BYTE *buf) */
+    const unsigned short psize = (unsigned short)sizeof(void *);
+    unsigned char proc_fmt[24];
+    memset(proc_fmt, 0, sizeof(proc_fmt));
+    proc_fmt[0] = 0x33; /* FC_AUTO_HANDLE */
+    proc_fmt[1] = 0x00;
+    proc_fmt[4] = (unsigned char)(psize * 2u);
+    proc_fmt[5] = 0;
+    proc_fmt[10] = 0x00; /* oi2 = 0 (4-byte corr desc) */
+    proc_fmt[11] = 2;    /* nparams = 2 */
+    /* param 0: [in] LONG n at offset 0 (P_IN=0x08 | P_BASE=0x40) */
+    proc_fmt[12] = 0x48; proc_fmt[13] = 0x00;
+    proc_fmt[14] = 0x00; proc_fmt[15] = 0x00;
+    proc_fmt[16] = 0x08; proc_fmt[17] = 0x00; /* FC_LONG */
+    /* param 1: [out, size_is(n)] BYTE *buf at offset psize (P_OUT=0x10 | P_SIMPLEREF=0x100) */
+    proc_fmt[18] = 0x10; proc_fmt[19] = 0x01;
+    proc_fmt[20] = (unsigned char)psize; proc_fmt[21] = 0x00;
+    proc_fmt[22] = 0x00; proc_fmt[23] = 0x00; /* type offset 0 */
+
+    /* type 0: FC_CARRAY (0x1b), align 0, elem_size 1, corr(0x28, 0, off=0), FC_CHAR (0x02), FC_END (0x5b) */
+    static const unsigned char type_fmt[] = { 0x1b, 0x00, 0x01, 0x00, 0x28, 0x00, 0x00, 0x00, 0x02, 0x5b };
+    static const unsigned short fmt_offs[1] = { 0 };
+    SERVER_ROUTINE srv_routines[1] = { (SERVER_ROUTINE)dummy_out_srv_fn };
+
+    MIDL_STUB_DESC desc;
+    memset(&desc, 0, sizeof(desc));
+    desc.pfnAllocate = oom_probe_alloc;
+    desc.pfnFree = oom_probe_free;
+    desc.Version = 0x50002;
+    desc.pFormatTypes = type_fmt;
+
+    MIDL_SERVER_INFO sinfo;
+    memset(&sinfo, 0, sizeof(sinfo));
+    sinfo.pStubDesc = &desc;
+    sinfo.DispatchTable = srv_routines;
+    sinfo.ProcString = proc_fmt;
+    sinfo.FmtStringOffset = fmt_offs;
+
+    RPC_DISPATCH_FUNCTION disp_fns[1] = { NdrServerCall2 };
+    RPC_DISPATCH_TABLE disp_tbl = { 1, disp_fns, 0 };
+    RPC_SERVER_INTERFACE srv_if;
+    memset(&srv_if, 0, sizeof(srv_if));
+    srv_if.Length = sizeof(srv_if);
+    srv_if.DispatchTable = &disp_tbl;
+    srv_if.InterpreterInfo = &sinfo;
+
+    /* 9a. n = 257 MiB (> old 256 MiB cap): alloc_out must reach pfnAllocate(257 MiB) and raise RPC_S_OUT_OF_MEMORY cleanly */
+    {
+        uint64_t wire_aligned = 0;
+        wr32_le((BYTE *)&wire_aligned, 257u * 1024u * 1024u);
+        RPC_MESSAGE msg;
+        memset(&msg, 0, sizeof(msg));
+        msg.Buffer = &wire_aligned;
+        msg.BufferLength = 4;
+        msg.DataRepresentation = 0x10;
+        msg.RpcInterfaceInformation = &srv_if;
+        g_oom_probe_seen = 0;
+        g_ndr_out_srv_called = 0;
+        struct seh_ctx sc = {0};
+        int raised = seh_call(call_ndr_srv2, &msg, &sc);
+        CHECK(raised && sc.code == RPC_S_OUT_OF_MEMORY && g_oom_probe_seen == (257u * 1024u * 1024u) && g_ndr_out_srv_called == 0,
+              "NdrServerCall2(out 257M) raised=%d code=%lu seen=%lu called=%d",
+              raised, sc.code, (unsigned long)g_oom_probe_seen, g_ndr_out_srv_called);
+    }
+
+    /* 9b. n = 0x7FFFFFFF (exceeds 0x7FFFFFF0 - 4 wire limit): rejected BEFORE pfnAllocate and server routine */
+    {
+        uint64_t wire_aligned = 0;
+        wr32_le((BYTE *)&wire_aligned, 0x7FFFFFFFu);
+        RPC_MESSAGE msg;
+        memset(&msg, 0, sizeof(msg));
+        msg.Buffer = &wire_aligned;
+        msg.BufferLength = 4;
+        msg.DataRepresentation = 0x10;
+        msg.RpcInterfaceInformation = &srv_if;
+        g_oom_probe_seen = 0;
+        g_ndr_out_srv_called = 0;
+        struct seh_ctx sc = {0};
+        int raised = seh_call(call_ndr_srv2, &msg, &sc);
+        CHECK(raised && sc.code == RPC_S_OUT_OF_MEMORY && g_oom_probe_seen == 0 && g_ndr_out_srv_called == 0,
+              "NdrServerCall2(out 2G-1) raised=%d code=%lu seen=%lu called=%d",
+              raised, sc.code, (unsigned long)g_oom_probe_seen, g_ndr_out_srv_called);
+    }
+}
+
 int main(void)
 {
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
@@ -1224,6 +1328,7 @@ int main(void)
     test_cfb_fat_over_cap();
     test_ndr_over_caps();
     test_rpc_msg_over_128m();
+    test_ndr_alloc_out_bounds();
 
     CoUninitialize();
     if (g_fails) {
