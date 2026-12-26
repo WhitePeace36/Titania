@@ -2,6 +2,7 @@
 #include "wayland_internal.h"
 #include "util/poll_eintr.h"
 #include "util/try_alloc.h"
+#include <new>
 
 /* ------------------------------------------------------------------ clipboard: wl_data_device
  *
@@ -34,6 +35,13 @@ static struct wl_data_source *clip_over;                 /* the one that was the
 static bool clip_seen_foreign; static std::vector<std::string> clip_seen_mimes;   /* else the foreign one we saw then */
 static bool clip_deciding;                               /* queued set waiting on user32 to compare same-MIME foreign text */
 static clip_src *src_find(struct wl_data_source *s) { for (clip_src &r : clip_srcs) if (r.s == s) return &r; return NULL; }
+static bool has_confirmed_src(void) { for (const clip_src &x : clip_srcs) if (x.confirmed) return true; return false; }
+typedef bool (*tt_wl_clip_test_read_fn)(const char *mime, tt::TryBuf &out, int timeout_ms, size_t cap);
+static tt_wl_clip_test_read_fn clip_test_read_fn;
+static bool clip_test_fail_alloc;
+static uint32_t clip_test_last_set_serial;
+static int clip_test_drop_fds[2] = { -1, -1 };
+void tt_wl_clip_set_test_reader(tt_wl_clip_test_read_fn fn) { __atomic_store_n(&clip_test_read_fn, fn, __ATOMIC_RELEASE); }
 static void src_drop(struct wl_data_source *s)
 {
     for (size_t i = 0; i < clip_srcs.size(); i++) if (clip_srcs[i].s == s) { clip_srcs.erase(clip_srcs.begin() + (long)i); break; }
@@ -86,7 +94,12 @@ static const struct wl_data_offer_listener offer_listener = { offer_offer, offer
 static void dd_data_offer(void *d, struct wl_data_device *dev, struct wl_data_offer *o)
 {
     tt_wl_lock();
-    clip_offer *c = new clip_offer{ o, {} };
+    clip_offer *c = __builtin_expect(clip_test_fail_alloc, 0) ? NULL : new (std::nothrow) clip_offer{ o, {} };
+    if (!c) {
+        if (o) { wl_data_offer_destroy(o); wl_mark_flush(); }
+        tt_wl_unlock();
+        return;
+    }
     clip_offers.push_back(c);
     wl_data_offer_add_listener(o, &offer_listener, NULL);
     tt_wl_unlock();
@@ -275,7 +288,17 @@ static void dd_drop(void *d, struct wl_data_device *dev)
     }
     set_nonblock(p[0]);
     RECT sr; tt_window_surface_rect(dnd.ww->win, &sr);
-    drop_job *j = new drop_job{ dnd.offer, p[0], dnd.target, { sr.left + (LONG)dnd.x, sr.top + (LONG)dnd.y }, find_offer(dnd.offer) };
+    drop_job *j = __builtin_expect(clip_test_fail_alloc, 0) ? NULL : new (std::nothrow) drop_job{ dnd.offer, p[0], dnd.target, { sr.left + (LONG)dnd.x, sr.top + (LONG)dnd.y }, find_offer(dnd.offer) };
+    if (!j) {
+        if (__builtin_expect(clip_test_fail_alloc, 0)) { clip_test_drop_fds[0] = p[0]; clip_test_drop_fds[1] = p[1]; }
+        close(p[0]); close(p[1]);
+        pending_ole po = {};
+        dnd_forget(po);
+        tt_wl_unlock();
+        flush();
+        dispatch_ole(po);
+        return;
+    }
     if (j->rec) for (size_t i = 0; i < clip_offers.size(); i++) if (clip_offers[i] == j->rec) { clip_offers.erase(clip_offers.begin() + (long)i); clip_offers.push_back(j->rec); break; }
     wl_data_offer_receive(dnd.offer, "text/uri-list", p[1]);
     close(p[1]);
@@ -408,14 +431,15 @@ static void drag_icon_free_locked(void)
 static void drag_icon_make_locked(const tt_drag_icon *icon)
 {
     drag_icon.last = 0;
-    if (!icon || !icon->px || icon->w <= 0 || icon->h <= 0 || icon->w > 1024 || icon->h > 1024 || !wl.shm || !wl.compositor) return;
-    size_t size = (size_t)icon->w * icon->h * 4;
+    if (!icon || !icon->px || icon->w <= 0 || icon->h <= 0 || icon->w > INT32_MAX / 4 || !wl.shm || !wl.compositor) return;
+    size_t npix = 0, size = 0;
+    if (!tt::checked_mul((size_t)icon->w, (size_t)icon->h, &npix) || !tt::checked_mul(npix, (size_t)4, &size) || size > (size_t)INT32_MAX) return;
     int fd = memfd_create("titania-drag-icon", MFD_CLOEXEC);
     if (fd < 0) return;
     void *map = tt_fd_fill(fd, size) ? mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
     if (map == MAP_FAILED) { close(fd); return; }
     uint32_t *out = (uint32_t *)map;
-    for (size_t i = 0; i < (size_t)icon->w * icon->h; i++) {   /* wl_shm ARGB8888 is premultiplied */
+    for (size_t i = 0; i < npix; i++) {   /* wl_shm ARGB8888 is premultiplied */
         uint32_t p = icon->px[i], a = p >> 24;
         out[i] = a << 24 | (((p >> 16) & 0xFF) * a / 255) << 16 | (((p >> 8) & 0xFF) * a / 255) << 8 | ((p & 0xFF) * a / 255);
     }
@@ -431,7 +455,7 @@ static void drag_icon_make_locked(const tt_drag_icon *icon)
     if (wl_surface_get_version(drag_icon.surface) >= 5) { wl_surface_attach(drag_icon.surface, drag_icon.buf->b, 0, 0); wl_surface_offset(drag_icon.surface, -icon->hx, -icon->hy); }
     else wl_surface_attach(drag_icon.surface, drag_icon.buf->b, -icon->hx, -icon->hy);
     wl_surface_damage(drag_icon.surface, 0, 0, icon->w, icon->h);   /* committed after start_drag gave it its role */
-    drag_icon.last = icon->w << 16 | icon->h;
+    drag_icon.last = (int)(((uint32_t)icon->w << 16) | ((uint32_t)icon->h & 0xFFFFu));
 }
 int tt_wl_test_drag_icon(void) { tt_wl_lock(); int r = drag_icon.last; tt_wl_unlock(); return r; }
 bool tt_wl_drag_start(const std::vector<std::string> &mimes, uint32_t actions, void (*cb)(int, const char *, int, uint32_t), const tt_drag_icon *icon)
@@ -507,13 +531,13 @@ static void dd_selection(void *d, struct wl_data_device *dev, struct wl_data_off
         if (c && !ours) {
             src_drop(clip_source); clip_source = NULL; clip_pending = false;
             TT_TRACE("clipboard: queued selection dropped, another program set a newer one\n");
-        } else if (wl.keyboard_focus) { clip_set_locked(clip_await_serial); tell = false; set = true; }
+        } else if (wl.keyboard_focus) { clip_set_locked(wl.last_serial); tell = false; set = true; }
         else tell = false;
     } else if (clip_source && !ours) {
         clip_src *r = src_find(clip_source);
-        if (clip_conf_lost && !clip_pending && r && r->done && !r->confirmed) {
-            /* our confirmed source was cancelled and the newer set, answered while we had no focus, is not the
-             * selection either: this one is theirs */
+        if (!clip_pending && r && r->done && !r->confirmed && (clip_conf_lost || !has_confirmed_src())) {
+            /* no confirmed source of ours is alive and clip_source's set was answered without becoming the
+             * selection (refused or lost before confirmation): this foreign offer is theirs */
             src_drop(clip_source); clip_source = NULL; clip_conf_lost = false;
         } else tell = false;   /* stale (sent with the focus): only our source's cancel means we lost it */
     }
@@ -565,10 +589,24 @@ static void clip_settled(void *d, struct wl_callback *cb, uint32_t t)
     for (clip_src &x : clip_srcs) if (x.gen == gen) r = &x;
     bool lost = false;
     if (r) r->done = true;
-    if (r && !r->confirmed && wl.keyboard_focus) {
-        r->refused = true;
-        if (r->s != clip_source) src_drop(r->s);
-        else if (clip_conf_lost) { src_drop(clip_source); clip_source = NULL; clip_conf_lost = false; lost = true; }
+    if (r && !r->confirmed) {
+        if (wl.keyboard_focus) {
+            r->refused = true;
+            if (r->s != clip_source) {
+                if (r->s == clip_over) clip_over = NULL;
+                src_drop(r->s);
+            } else if (clip_conf_lost) {
+                src_drop(clip_source); clip_source = NULL; clip_conf_lost = false; lost = true;
+            } else if (!has_confirmed_src()) {
+                src_drop(clip_source); clip_source = NULL;
+            }
+        } else if (r->s == clip_source && !clip_pending && !has_confirmed_src()) {
+            src_drop(clip_source); clip_source = NULL;
+            if (clip_conf_lost) { clip_conf_lost = false; lost = true; }
+        } else if (r->s != clip_source && !has_confirmed_src()) {
+            if (r->s == clip_over) clip_over = NULL;
+            src_drop(r->s);
+        }
     }
     /* cb_dispatch holds tt_wl_lock around us: user32 hears of the loss from clip_cb_after, with no lock held */
     if (lost) __atomic_store_n(&clip_lost_due, true, __ATOMIC_RELEASE);
@@ -627,6 +665,7 @@ bool tt_wl_clip_available(void) { return tt_wl_available() && wl.data_device; }
  * queued: a NULL selection at the focus would wipe another program's newer one. */
 void tt_wl::clip_set_locked(uint32_t serial)
 {
+    clip_test_last_set_serial = serial;
     wl_data_device_set_selection(wl.data_device, clip_source, serial);
     if (clip_src *r = clip_source ? src_find(clip_source) : NULL)
         if (struct wl_callback *cb = wl_display_sync(wl_cb_display()))
@@ -672,7 +711,7 @@ bool tt_wl_clip_decide_pending(uint32_t gen, bool take_foreign)
             src_drop(clip_source); clip_source = NULL; clip_pending = false;
             TT_TRACE("clipboard: queued selection dropped, another program set a newer one\n");
         } else if (wl.keyboard_focus) {
-            clip_set_locked(clip_await_serial);
+            clip_set_locked(wl.last_serial);
             set = true;
         }
     }
@@ -690,7 +729,7 @@ bool tt_wl_clip_set(const std::vector<std::string> &mimes)
     if (clip_source && !clip_pending) {
         clip_src *r = src_find(clip_source);
         struct wl_data_source *sel = clip_source;
-        if (r && r->refused) {   /* never the selection: the confirmed one is */
+        if (r && (r->refused || (r->done && !r->confirmed && !has_confirmed_src()))) {   /* never the selection: the confirmed one is */
             src_drop(clip_source); sel = NULL;
             for (clip_src &x : clip_srcs) if (x.gen == clip_conf_gen) sel = x.s;
         }
@@ -736,6 +775,8 @@ bool tt_wl_clip_set(const std::vector<std::string> &mimes)
 bool tt_wl_clip_read(const char *mime, tt::TryBuf &out, int timeout_ms, size_t cap)
 {
     out = tt::TryBuf();
+    if (auto fn = __atomic_load_n(&clip_test_read_fn, __ATOMIC_ACQUIRE); __builtin_expect(fn != NULL, 0))
+        return fn(mime, out, timeout_ms, cap);
     if (!tt_wl_clip_available()) return false;
     int p[2];
     tt_wl_lock();
@@ -752,7 +793,8 @@ bool tt_wl_clip_read(const char *mime, tt::TryBuf &out, int timeout_ms, size_t c
 int tt_wl_h14a_clip_test(void)
 {
     auto *fake_offer = (struct wl_data_offer *)(uintptr_t)0x12340;
-    clip_offer *rec = new clip_offer{ fake_offer, {}, 3, 1 };
+    clip_offer *rec = __builtin_expect(clip_test_fail_alloc, 0) ? NULL : new (std::nothrow) clip_offer{ fake_offer, {}, 3, 1 };
+    if (!rec) return 0;
     tt_wl_lock();
     dnd_dropped.push_back({ 999999ull, fake_offer, rec });
     tt_wl_unlock();
@@ -803,6 +845,279 @@ int tt_wl_h15a_clip_test(void)
     tt_wl_h15a_fail_proxy = false;
     tt_wl_unlock();
     return ok;
+}
+
+/* Test hook (TITANIA_TEST_HOOKS=1): CLIP-PASTE-1, CLIP-PASTE-5c, H19B-5 regression checks. */
+int tt_wl_clip_paste_test(int which)
+{
+    if (which == 1) {
+        if (!tt_wl_clip_available() || !wl.data_device_mgr) return 0;
+        int mask = 0;
+        tt_wl_lock();
+        auto saved_srcs = std::move(clip_srcs);
+        clip_srcs.clear();
+        auto *saved_src = clip_source;
+        auto *saved_over = clip_over;
+        uint32_t saved_gen = clip_gen, saved_cgen = clip_conf_gen, saved_last_ser = wl.last_serial, saved_aw_ser = clip_await_serial;
+        bool saved_clost = clip_conf_lost, saved_pend = clip_pending, saved_aw = clip_awaiting, saved_dec = clip_deciding;
+        auto *saved_kf = wl.keyboard_focus;
+        struct tt_wl_window fake_kf{};
+        struct tt_wl_window *kf_nonnull = saved_kf ? saved_kf : &fake_kf;
+        clip_source = NULL; clip_over = NULL; clip_conf_lost = false;
+        clip_pending = false; clip_awaiting = false; clip_deciding = false;
+
+        /* bit 0 (CLIP-PASTE-1a): focused refused clip_source with no confirmed source -> dropped */
+        struct wl_data_source *s1 = wl_data_device_manager_create_data_source(wl.data_device_mgr);
+        struct wl_callback *cb1 = wl_display_sync(wl_cb_display());
+        if (s1 && cb1) {
+            uint32_t g1 = ++clip_gen;
+            clip_source = s1;
+            clip_srcs.push_back({ s1, g1, false, false, false });
+            wl.keyboard_focus = kf_nonnull;
+            tt_wl_unlock();
+            clip_settled((void *)(uintptr_t)g1, cb1, 0);
+            tt_wl_lock();
+            if (clip_source == NULL && clip_srcs.empty()) mask |= 1 << 0;
+            else { if (src_find(s1)) src_drop(s1); clip_source = NULL; }
+        } else {
+            if (cb1) wl_callback_destroy(cb1);
+            if (s1) wl_data_source_destroy(s1);
+        }
+
+        /* bit 1 (CLIP-PASTE-1b): unfocused settled clip_source with no confirmed source -> dropped */
+        struct wl_data_source *s2 = wl_data_device_manager_create_data_source(wl.data_device_mgr);
+        struct wl_callback *cb2 = wl_display_sync(wl_cb_display());
+        if (s2 && cb2) {
+            uint32_t g2 = ++clip_gen;
+            clip_source = s2;
+            clip_srcs.push_back({ s2, g2, false, false, false });
+            wl.keyboard_focus = NULL;
+            tt_wl_unlock();
+            clip_settled((void *)(uintptr_t)g2, cb2, 0);
+            tt_wl_lock();
+            if (clip_source == NULL && clip_srcs.empty()) mask |= 1 << 1;
+            else { if (src_find(s2)) src_drop(s2); clip_source = NULL; }
+        } else {
+            if (cb2) wl_callback_destroy(cb2);
+            if (s2) wl_data_source_destroy(s2);
+        }
+
+        /* bit 2 (CLIP-PASTE-1c): dd_selection with r->done && !r->confirmed && !has_confirmed_src() -> dropped */
+        struct wl_data_source *s3 = wl_data_device_manager_create_data_source(wl.data_device_mgr);
+        if (s3) {
+            uint32_t g3 = ++clip_gen;
+            clip_source = s3;
+            clip_conf_lost = false;
+            clip_srcs.push_back({ s3, g3, true, false, false });
+            wl.keyboard_focus = kf_nonnull;
+            tt_wl_unlock();
+            dd_selection(NULL, wl.data_device, NULL);
+            tt_wl_lock();
+            if (clip_source == NULL && clip_srcs.empty()) mask |= 1 << 2;
+            else { if (src_find(s3)) src_drop(s3); clip_source = NULL; }
+        }
+
+        /* bit 3 (CLIP-PASTE-1d): live confirmed source + refused newer source preserves clip_source until cancel */
+        struct wl_data_source *sc = wl_data_device_manager_create_data_source(wl.data_device_mgr);
+        struct wl_data_source *sr = wl_data_device_manager_create_data_source(wl.data_device_mgr);
+        struct wl_callback *cb4 = wl_display_sync(wl_cb_display());
+        if (sc && sr && cb4) {
+            uint32_t gc = ++clip_gen, gr = ++clip_gen;
+            clip_conf_gen = gc;
+            clip_source = sr;
+            clip_srcs.push_back({ sc, gc, true, false, true });
+            clip_srcs.push_back({ sr, gr, false, false, false });
+            wl.keyboard_focus = kf_nonnull;
+            tt_wl_unlock();
+            clip_settled((void *)(uintptr_t)gr, cb4, 0);
+            tt_wl_lock();
+            bool kept = (clip_source == sr && src_find(sr) && src_find(sr)->refused && has_confirmed_src());
+            tt_wl_unlock();
+            source_cancelled(NULL, sc);
+            tt_wl_lock();
+            if (kept && clip_source == NULL && clip_srcs.empty()) mask |= 1 << 3;
+            else {
+                for (clip_src &x : clip_srcs) wl_data_source_destroy(x.s);
+                clip_srcs.clear(); clip_source = NULL;
+            }
+        } else {
+            if (cb4) wl_callback_destroy(cb4);
+            if (sc) wl_data_source_destroy(sc);
+            if (sr) wl_data_source_destroy(sr);
+        }
+
+        /* bit 4 (CLIP-PASTE-1e): unfocused tt_wl_clip_set after done-unconfirmed source drops dead source (clip_over == NULL) */
+        struct wl_data_source *s4 = wl_data_device_manager_create_data_source(wl.data_device_mgr);
+        if (s4) {
+            uint32_t g4 = ++clip_gen;
+            clip_source = s4;
+            clip_over = NULL;
+            clip_srcs.push_back({ s4, g4, true, false, false });
+            wl.keyboard_focus = NULL;
+            tt_wl_unlock();
+            bool set_ok = tt_wl_clip_set({ "text/plain" });
+            tt_wl_lock();
+            if (set_ok && clip_over == NULL && clip_pending && clip_source != NULL && clip_srcs.size() == 1 && clip_srcs[0].gen == g4 + 1)
+                mask |= 1 << 4;
+            for (clip_src &x : clip_srcs) wl_data_source_destroy(x.s);
+            clip_srcs.clear(); clip_source = NULL; clip_pending = false; clip_over = NULL;
+        }
+
+        /* bit 5 (CLIP-PASTE-5c): tt_wl_clip_decide_pending uses fresh wl.last_serial when clip_await_serial is stale */
+        struct wl_data_source *s5 = wl_data_device_manager_create_data_source(wl.data_device_mgr);
+        if (s5) {
+            uint32_t g5 = ++clip_gen;
+            clip_source = s5;
+            clip_srcs.push_back({ s5, g5, false, false, false });
+            clip_pending = true; clip_deciding = true;
+            wl.keyboard_focus = kf_nonnull;
+            wl.last_serial = 0x12345678u;
+            clip_await_serial = 0;
+            clip_test_last_set_serial = 0;
+            tt_wl_unlock();
+            bool acted = tt_wl_clip_decide_pending(g5, false);
+            tt_wl_lock();
+            if (acted && !clip_pending && !clip_deciding && clip_test_last_set_serial == 0x12345678u)
+                mask |= 1 << 5;
+            for (clip_src &x : clip_srcs) wl_data_source_destroy(x.s);
+            clip_srcs.clear(); clip_source = NULL; clip_pending = false; clip_deciding = false;
+        }
+
+        clip_srcs = std::move(saved_srcs);
+        clip_source = saved_src; clip_over = saved_over;
+        clip_gen = saved_gen; clip_conf_gen = saved_cgen;
+        clip_conf_lost = saved_clost; clip_pending = saved_pend; clip_awaiting = saved_aw; clip_deciding = saved_dec;
+        wl.keyboard_focus = saved_kf; wl.last_serial = saved_last_ser; clip_await_serial = saved_aw_ser;
+        __atomic_store_n(&clip_lost_due, false, __ATOMIC_RELAXED);
+        tt_wl_unlock();
+        flush();
+        return 0x14400000 | mask;
+    }
+
+    if (which == 2 || which == 3) {
+        int mask = 0;
+        std::vector<uint32_t> px(1025u * 2u, 0xFF112233u);
+        if (which == 2) {
+            if (!wl.shm || !wl.compositor) return 0;
+            /* bit 0: >1024px drag icon (1025x2) succeeds on real Weston wl.shm */
+            tt_drag_icon big = { 1025, 2, 0, 0, px.data() };
+            tt_wl_lock();
+            drag_icon_make_locked(&big);
+            bool ok_big = (drag_icon.last == (int)((1025u << 16) | 2u) && drag_icon.surface != NULL && drag_icon.buf != NULL);
+            drag_icon_free_locked();
+            tt_wl_unlock();
+            if (ok_big) mask |= 1 << 0;
+
+            /* bit 1: w > INT32_MAX / 4 rejected cleanly */
+            tt_drag_icon ov1 = { (INT32_MAX / 4) + 1, 2, 0, 0, px.data() };
+            tt_wl_lock();
+            drag_icon_make_locked(&ov1);
+            bool ok_ov1 = (drag_icon.last == 0 && drag_icon.surface == NULL);
+            tt_wl_unlock();
+            if (ok_ov1) mask |= 1 << 1;
+
+            /* bit 2: w * h * 4 > INT32_MAX rejected cleanly */
+            tt_drag_icon ov2 = { 65536, 65536, 0, 0, px.data() };
+            tt_wl_lock();
+            drag_icon_make_locked(&ov2);
+            bool ok_ov2 = (drag_icon.last == 0 && drag_icon.surface == NULL);
+            tt_wl_unlock();
+            if (ok_ov2) mask |= 1 << 2;
+
+            /* bit 3: dd_data_offer & tt_wl_h14a_clip_test new(std::nothrow) OOM rollback (no leaked entry, no abort) */
+            tt_wl_lock();
+            size_t offers0 = clip_offers.size();
+            tt_wl_unlock();
+            clip_test_fail_alloc = true;
+            dd_data_offer(NULL, NULL, NULL);
+            int h14 = tt_wl_h14a_clip_test();
+            clip_test_fail_alloc = false;
+            tt_wl_lock();
+            size_t offers1 = clip_offers.size();
+            tt_wl_unlock();
+            if (h14 == 0 && offers1 == offers0) mask |= 1 << 3;
+
+            /* bit 4: dd_drop new(std::nothrow) OOM closes both exact pipe FDs & clears dnd.offer */
+            auto run_drop_oom = [&]() -> bool {
+                tt_wl_lock();
+                if (!clip_sel || !clip_sel->offer) { tt_wl_unlock(); return false; }
+                auto saved_dnd = dnd;
+                struct tt_wl_window dummy_ww{};
+                tt_window dummy_win{};
+                dummy_ww.win = &dummy_win;
+                clip_offer *stolen = clip_sel;
+                clip_sel = NULL;
+                clip_offers.push_back(stolen);
+                dnd = {};
+                dnd.offer = stolen->offer;
+                dnd.target = (HWND)(uintptr_t)0x1;
+                dnd.ww = &dummy_ww;
+                clip_test_drop_fds[0] = clip_test_drop_fds[1] = -1;
+                clip_test_fail_alloc = true;
+                tt_wl_unlock();
+                dd_drop(NULL, NULL);
+                tt_wl_lock();
+                clip_test_fail_alloc = false;
+                bool ok_drop = (dnd.offer == NULL && dnd.target == nullptr);
+                int f0 = clip_test_drop_fds[0], f1 = clip_test_drop_fds[1];
+                dnd = saved_dnd;
+                tt_wl_unlock();
+                bool closed0 = (f0 >= 0 && fcntl(f0, F_GETFD) < 0 && errno == EBADF);
+                bool closed1 = (f1 >= 0 && fcntl(f1, F_GETFD) < 0 && errno == EBADF);
+                return ok_drop && closed0 && closed1;
+            };
+            bool drop_ok = run_drop_oom();
+            if (!drop_ok) {
+                /* Obtain a real wl_data_offer via Weston selection roundtrip on event_thread (never roundtrip under tt_wl_lock) */
+                if (tt_wl_clip_set({ "text/plain" })) {
+                    for (int i = 0; i < 100; i++) {
+                        tt_wl_lock();
+                        bool ready = (clip_sel && clip_sel->offer);
+                        tt_wl_unlock();
+                        if (ready) break;
+                        struct timespec ts = { 0, 2000000 };
+                        nanosleep(&ts, NULL);
+                    }
+                    drop_ok = run_drop_oom();
+                    /* Clean up our temporary selection and let Weston settle before returning */
+                    tt_wl_clip_set({});
+                    struct timespec ts = { 0, 20000000 };
+                    nanosleep(&ts, NULL);
+                }
+            }
+            if (drop_ok) mask |= 1 << 4;
+            return 0x14400000 | mask;
+        }
+        /* which == 3: headless-safe H19B-5 checks */
+        tt_drag_icon ov1 = { (INT32_MAX / 4) + 1, 2, 0, 0, px.data() };
+        tt_drag_icon ov2 = { 65536, 65536, 0, 0, px.data() };
+        tt_wl_lock();
+        drag_icon_make_locked(&ov1);
+        bool ok_ov1 = (drag_icon.last == 0 && drag_icon.surface == NULL);
+        drag_icon_make_locked(&ov2);
+        bool ok_ov2 = (drag_icon.last == 0 && drag_icon.surface == NULL);
+        size_t offers0 = clip_offers.size();
+        tt_wl_unlock();
+        if (ok_ov1 && ok_ov2) mask |= 1 << 0;
+
+        clip_test_fail_alloc = true;
+        dd_data_offer(NULL, NULL, NULL);
+        int h14 = tt_wl_h14a_clip_test();
+        clip_test_fail_alloc = false;
+        tt_wl_lock();
+        size_t offers1 = clip_offers.size();
+        tt_wl_unlock();
+        if (h14 == 0 && offers1 == offers0) mask |= 1 << 1;
+
+        /* Verify dd_drop handles missing-offer cleanly without modifying dnd state */
+        dd_drop(NULL, NULL);
+        tt_wl_lock();
+        bool ok_idle = (dnd.offer == NULL);
+        tt_wl_unlock();
+        if (ok_idle) mask |= 1 << 2;
+        return 0x14400000 | mask;
+    }
+    return 0;
 }
 
 

@@ -2330,6 +2330,8 @@ if [ -n "$TITANIA_TEST_WESTON" ] && command -v weston >/dev/null && want clipsea
             sh -c "WAYLAND_DISPLAY=titania-clip-$$ WAYLAND_DEBUG=1 OLEDRAG_SEAT=1 TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania oledrag.exe 2>&1 | awk -f ../../tests/dragicon.awk"
         run "test_activation_1440 seat (WND-1: one set of messages for the first show, no WM_ACTIVATEAPP between two windows of a program; WND-5: Enter and a button held while their window ends)" "ACTIVATION seat OK" \
             env WAYLAND_DISPLAY=titania-clip-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_activation_1440.exe seat
+        run "test_clip_paste_1440 on Wayland (CLIP-PASTE-1..5 & H19B-5: refused/unfocused clip_source, 1025px drag icon, OOM nothrow, GMEM_FIXED & RFC 2046 MIME)" "TEST_CLIP_PASTE_WESTON_1440 OK" \
+            env WAYLAND_DISPLAY=titania-clip-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 prlimit --core=1 ../titania test_clip_paste_1440.exe --weston
         kill $CPID 2>/dev/null; wait $CPID 2>/dev/null
     else cannot_run "clipboard with a native Wayland client" "weston --fake-seat failed to start"; fi
 fi
@@ -7554,6 +7556,7 @@ run "test_p137_stk64k_1440 (H19C-1 + SIB-STK64K-4/6: 4 KiB-commit thread stack g
 run "test_p136_k32file_1440 (Push-136 SIB-STK64K-23 file/sync/services/dstorage/heap/kernelbase <4 KiB frames + uncapped limits)" "TEST_P136_K32FILE_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_p136_k32file_1440.exe
 run "test_stk64k_p2c_1440 (SIB-STK64K-23/24: <4KiB guest-callable stack frames on 4KiB-commit threads across core/path/net/rasapi)" "TEST_STK64K_P2C_1440 OK" sh -c 'D=$(mktemp -d) || exit 1; trap "command rm -rf \"\$D\"" EXIT; printf "MemTotal:       1048576 kB\nOverlong: %02037d\nMemAvailable:    524288 kB\n%02030d\nSwapTotal:            0 kB\nSwapFree:             0 kB\nCommitted_AS:    262144 kB\n" 0 0 >"$D/meminfo"; env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_TEST_MEMINFO="$D/meminfo" prlimit --core=1 ../titania test_stk64k_p2c_1440.exe'
 run "test_p136_supnet_1440 (Push-136 Setup/Crypto/Net H18E-12 artificial-cap removals + SIB-STK64K 64 KiB stacks)" "TEST_P136_SUPNET_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_p136_supnet_1440.exe
+run "test_clip_paste_1440 (CLIP-PASTE-1..6 & H19B-5: dedup/one-shot/5MiB uncapped paste, RFC 2046 MIME rank+fallback, GMEM_FIXED, apply_foreign & pending_gen races, wait_resend suspend, nothrow OOM)" "TEST_CLIP_PASTE_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 prlimit --core=1 ../titania test_clip_paste_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

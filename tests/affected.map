@@ -16394,3 +16394,7 @@ src/iphlpapi.cpp            ^test_p136_supnet_1440\b
 src/dnsapi.cpp              ^test_p136_supnet_1440\b
 src/ntdll_ldr.cpp           ^test_p136_supnet_1440\b
 tests/test_p136_supnet_1440.c ^test_p136_supnet_1440\b
+# test_clip_paste_1440: Linux->Windows clipboard paste bugs (CLIP-PASTE-1..6) & H19B-5
+src/wayland_clipboard.cpp            ^test_clip_paste_1440\b
+src/clipboard.cpp                    ^test_clip_paste_1440\b
+tests/test_clip_paste_1440.c         ^test_clip_paste_1440\b

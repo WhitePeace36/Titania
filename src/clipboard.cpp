@@ -31,11 +31,13 @@
 #include "xwindow.h"
 #include "util/dib.h"
 #include "util/acp_cut.h"
+#include "util/ascii.h"
 #include "util/guest_raise.h"
 #include "util/guest_copy.h"
 #include "util/host_name.h"
 #include "util/fd_io.h"
 #include "util/file_url.h"
+#include "util/io_threads.h"
 #include "util/k32_alloc.h"
 #include "util/owned_calls.h"
 #include "util/poll_eintr.h"
@@ -50,6 +52,10 @@
 #include <time.h>
 #include <vector>
 bool tt_global_is_handle_table(const void *p); /* kernel32_heap.cpp */
+extern bool tt_process_only_exiter(void);      /* process_thread.cpp */
+typedef bool (*tt_wl_clip_test_read_fn)(const char *mime, tt::TryBuf &out, int timeout_ms, size_t cap);
+void tt_wl_clip_set_test_reader(tt_wl_clip_test_read_fn fn);   /* wayland_clipboard.cpp */
+int tt_wl_clip_paste_test(int which);                          /* wayland_clipboard.cpp */
 #include <strings.h>
 #include <sys/file.h>
 #include <sys/mman.h>
@@ -109,10 +115,14 @@ bool tid_is_rendering(DWORD tid)
     return false;
 }
 bool foreign_pending; std::vector<std::string> foreign_mimes;   /* from the event thread, applied by the next call */
+uint64_t foreign_offer_id, applied_foreign_id;   /* monotonic foreign offer IDs (immune to SHM clip_seq overwrites) */
+std::vector<std::string> applied_foreign_mimes;
+void clear_foreign_cache_locked();
 int64_t foreign_ns;   /* when the last of them came (CLOCK_MONOTONIC: one clock for every process) */
 
 /* ---- memory ---- */
 HANDLE global_alloc(size_t n) { return tt_GlobalAlloc(2 /* GMEM_MOVEABLE */, n ? n : 1); }
+HANDLE global_alloc_as(size_t n, bool fixed) { return tt_GlobalAlloc(fixed ? 0 /* GMEM_FIXED */ : 2 /* GMEM_MOVEABLE */, n ? n : 1); }
 void global_free(HANDLE h) { if (h) tt_GlobalFree(h); }
 void *global_lock(HANDLE h) { return tt_GlobalLock(h); }
 void global_unlock(HANDLE h) { tt_GlobalUnlock(h); }
@@ -135,6 +145,7 @@ HANDLE global_from_fixed(const void *p, size_t n)
     if (n) memcpy(g, p, n);
     return g;
 }
+HANDLE global_from_as(const void *p, size_t n, bool fixed) { return fixed ? global_from_fixed(p, n) : global_from(p, n); }
 bool safe_read_guest(void *dst, const void *src, size_t n)
 {
     if (!n) return true;
@@ -261,7 +272,41 @@ std::u16string format_name(UINT f)
     int n = tt_user_atom_lookup(f, b, 256);
     return n > 0 ? std::u16string((const char16_t *)b, (size_t)n) : std::u16string();
 }
-bool is_text_mime(const std::string &m) { return m == MIME_UTF8 || m == "UTF8_STRING" || m == "text/plain" || m == "STRING" || m == "TEXT" || m == "text/plain;charset=UTF-8"; }
+/* RFC 2046 text MIME ranking: exact utf-8 (5) > other UTF-8 text/plain (4) > UTF8_STRING (3) > plain/ASCII text/plain (2) > STRING/TEXT (1) > non-UTF-8/other (0) */
+int text_mime_rank(std::string_view m)
+{
+    if (m == MIME_UTF8) return 5;
+    if (m == "UTF8_STRING") return 3;
+    if (m == "STRING" || m == "TEXT") return 1;
+    auto trim = [](std::string_view s) {
+        while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.remove_prefix(1);
+        while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.remove_suffix(1);
+        return s;
+    };
+    size_t semi = m.find(';');
+    std::string_view type = trim(semi == std::string_view::npos ? m : m.substr(0, semi));
+    if (!tt_ascii_ieq(type, "text/plain")) return 0;
+    if (semi == std::string_view::npos) return 2;
+    int rank = 2;
+    std::string_view rest = m.substr(semi + 1);
+    while (!rest.empty()) {
+        size_t next = rest.find(';');
+        std::string_view tok = trim(next == std::string_view::npos ? rest : rest.substr(0, next));
+        rest = next == std::string_view::npos ? std::string_view() : rest.substr(next + 1);
+        size_t eq = tok.find('=');
+        if (eq == std::string_view::npos) continue;
+        std::string_view k = trim(tok.substr(0, eq));
+        std::string_view v = trim(tok.substr(eq + 1));
+        if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
+        if (tt_ascii_ieq(k, "charset")) {
+            if (tt_ascii_ieq(v, "utf-8") || tt_ascii_ieq(v, "utf8")) rank = 4;
+            else if (tt_ascii_ieq(v, "us-ascii") || tt_ascii_ieq(v, "ascii")) rank = 2;
+            else return 0;
+        }
+    }
+    return rank;
+}
+bool is_text_mime(const std::string &m) { return text_mime_rank(m) > 0; }
 bool is_text(UINT f) { return f == CF_TEXT || f == CF_OEMTEXT || f == CF_UNICODETEXT; }
 bool is_image(UINT f) { return f == CF_DIB || f == CF_DIBV5 || f == CF_BITMAP; }
 /* registered formats with a native MIME type: "HTML Format" (text/html), "Rich Text Format" (text/rtf),
@@ -273,7 +318,22 @@ constexpr const char *MIME_GNOME_FILES = "x-special/gnome-copied-files", *MIME_K
 /* of several text types the one to read: UTF-8 */
 bool better_text(const std::string &cur, const std::string &m)
 {
-    return is_text_mime(m) && (cur.empty() || m == MIME_UTF8 || (m == "UTF8_STRING" && cur != MIME_UTF8));
+    int r = text_mime_rank(m);
+    return r > 0 && r > text_mime_rank(cur);
+}
+std::vector<std::string> ranked_text_mimes(const std::vector<std::string> &mimes, const std::string &primary = std::string())
+{
+    std::vector<std::string> out, rest;
+    if (!primary.empty() && text_mime_rank(primary) > 0) out.push_back(primary);
+    for (const std::string &m : mimes) {
+        if (text_mime_rank(m) <= 0 || m == primary) continue;
+        if (std::find(rest.begin(), rest.end(), m) == rest.end()) rest.push_back(m);
+    }
+    std::stable_sort(rest.begin(), rest.end(), [](const std::string &a, const std::string &b) {
+        return text_mime_rank(a) > text_mime_rank(b);
+    });
+    for (std::string &m : rest) out.push_back(std::move(m));
+    return out;
 }
 bool is_rtf_mime(const std::string &m) { return m == "text/rtf" || m == "application/rtf" || m == "text/richtext"; }
 bool is_html_mime(const std::string &m) { return m == "text/html" || (!m.compare(0, 10, "text/html;")); }
@@ -1340,6 +1400,9 @@ void sync_shm_clip(bool allow_open = false, bool force_reload = false)
     clip_synth_ready = (hdr.flags & CLIP_SHM_F_SYNTH) != 0;
     local_shm_seq = hdr.seq;
     clip_seq = hdr.seq;
+    applied_foreign_id = 0;
+    applied_foreign_mimes.clear();
+    clear_foreign_cache_locked();
     if (clip_synth_ready && !had_synth_slot) add_synth_slots();
 }
 
@@ -1351,6 +1414,138 @@ void sync_shm_clip(bool allow_open = false, bool force_reload = false)
  * one. Text only: images and other formats stay lazy. */
 bool bridge_want, bridge_running;
 DWORD bridged_clip_seq, foreign_clip_seq;   /* last mirrored generation; last foreign offer generation */
+/* Cached raw foreign selection bytes + in-flight dedup per (foreign_offer_id, mime) to eliminate
+ * duplicate/concurrent wl_data_offer_receive between bridge_worker / check_resend and GetClipboardData. */
+struct foreign_cache_entry {
+    uint64_t offer_id = 0;
+    std::string mime;
+    SharedBytes data;   /* fallible refcounted buffer; valid even when size == 0 */
+    bool valid = false;
+};
+foreign_cache_entry foreign_cache;
+pthread_mutex_t foreign_read_lock = PTHREAD_MUTEX_INITIALIZER;
+pthread_cond_t foreign_read_cv = PTHREAD_COND_INITIALIZER;
+bool foreign_read_active;
+uint64_t foreign_read_id, foreign_read_token, foreign_read_next_tok;
+std::string foreign_read_mime;
+pid_t foreign_read_tid;
+void (*clip_test_apply_gap_fn)(void);
+bool (*clip_test_decide_fn)(uint32_t gen, bool take_foreign);
+int64_t clip_mono_ns()
+{
+    struct timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+}
+void clear_foreign_cache_locked()
+{
+    foreign_cache.valid = false;
+    foreign_cache.offer_id = 0;
+    foreign_cache.mime.clear();
+    foreign_cache.data.reset();
+}
+/* clip_lock held; lock order: clip_lock -> foreign_read_lock (leaf lock) */
+uint64_t begin_foreign_read_locked(uint64_t offer_id, const std::string &mime, pid_t tid = 0)
+{
+    tt::ScopedLock fl(foreign_read_lock);
+    uint64_t tok = ++foreign_read_next_tok;
+    foreign_read_active = true;
+    foreign_read_id = offer_id;
+    foreign_read_token = tok;
+    foreign_read_mime = mime;
+    foreign_read_tid = tid;
+    return tok;
+}
+void end_foreign_read_locked(uint64_t tok)
+{
+    tt::ScopedLock fl(foreign_read_lock);
+    if (foreign_read_active && foreign_read_token == tok) {
+        foreign_read_active = false;
+        foreign_read_id = 0;
+        foreign_read_token = 0;
+        foreign_read_mime.clear();
+        foreign_read_tid = 0;
+        pthread_cond_broadcast(&foreign_read_cv);
+    }
+}
+void wait_foreign_read_locked(uint64_t offer_id, const std::string &mime, int max_ms)
+{
+    int64_t deadline = clip_mono_ns() + (int64_t)max_ms * 1000000LL;
+    for (;;) {
+        bool busy = false;
+        {
+            tt::ScopedLock fl(foreign_read_lock);
+            busy = foreign_read_active && foreign_read_id == offer_id &&
+                   (mime.empty() || foreign_read_mime == mime);
+        }
+        if (!busy || tt_process_only_exiter()) return;
+        pthread_mutex_unlock(&clip_lock);
+        bool keep = true;
+        {
+            tt::ScopedLock fl(foreign_read_lock);
+            while (foreign_read_active && foreign_read_id == offer_id &&
+                   (mime.empty() || foreign_read_mime == mime) && !tt_process_only_exiter()) {
+                if (foreign_read_tid && tt_thread_tid_stopped(foreign_read_tid, false)) {
+                    foreign_read_active = false;
+                    foreign_read_id = 0;
+                    foreign_read_mime.clear();
+                    foreign_read_tid = 0;
+                    pthread_cond_broadcast(&foreign_read_cv);
+                    break;
+                }
+                if (!tt_cond_wait_look(&foreign_read_cv, &foreign_read_lock, deadline)) {
+                    keep = false;
+                    break;
+                }
+            }
+        }
+        pthread_mutex_lock(&clip_lock);
+        if (!keep) return;
+    }
+}
+bool read_ranked_text(const std::vector<std::string> &tries, tt::TryBuf &out, std::string &used_mime, int total_ms, size_t cap)
+{
+    out = tt::TryBuf();
+    used_mime.clear();
+    if (tries.empty()) return false;
+    if (tries.size() == 1) {
+        if (!tt_wl_clip_read(tries[0].c_str(), out, total_ms, cap)) return false;
+        used_mime = tries[0];
+        return true;
+    }
+    int64_t end = clip_mono_ns() + (int64_t)total_ms * 1000000LL;
+    bool have_empty = false;
+    std::string empty_mime;
+    for (size_t i = 0; i < tries.size(); i++) {
+        int64_t rem = (end - clip_mono_ns() + 999999LL) / 1000000LL;
+        if (rem <= 0) break;
+        int step = (int)std::max<int64_t>(1, rem / (int64_t)(tries.size() - i));
+        tt::TryBuf b;
+        if (!tt_wl_clip_read(tries[i].c_str(), b, step, cap)) continue;
+        if (b.size() > 0) {
+            out = std::move(b);
+            used_mime = tries[i];
+            return true;
+        }
+        if (!have_empty) { have_empty = true; empty_mime = tries[i]; }
+    }
+    if (have_empty) {
+        out = tt::TryBuf();
+        used_mime = std::move(empty_mime);
+        return true;
+    }
+    return false;
+}
+bool decide_pending_call(uint32_t gen, bool take_foreign)
+{
+    if (__builtin_expect(clip_test_decide_fn != nullptr, 0)) return clip_test_decide_fn(gen, take_foreign);
+    return tt_wl_clip_decide_pending(gen, take_foreign);
+}
+bool has_password_hint(const std::vector<std::string> &mimes)
+{
+    for (const std::string &m : mimes) if (m == "x-kde-passwordManagerHint") return true;
+    return false;
+}
 uint32_t bridged_shm_seq;         /* its SHM seq while it may still be current, else 0 */
 DWORD bridge_s0_for; uint32_t bridge_s0;           /* the SHM seq when the bridge first saw that generation */
 std::string bridge_text; DWORD bridge_text_seq;   /* CF_UNICODETEXT GetClipboardData already read */
@@ -1383,11 +1578,12 @@ void set_resend_locked(bool on)
  * never see stale cached data while a same-MIME offer (e.g. a new copy or a slow peer) is being checked */
 void wait_resend_locked()
 {
-    while (resend_pending) {
+    while (resend_pending && !tt_process_only_exiter()) {
         pthread_mutex_unlock(&clip_lock);
         {
             tt::ScopedLock rl(resend_wait_lock);
-            while (resend_active) pthread_cond_wait(&resend_cv, &resend_wait_lock);
+            while (resend_active && !tt_process_only_exiter())
+                tt_cond_wait_look(&resend_cv, &resend_wait_lock);
         }
         pthread_mutex_lock(&clip_lock);
     }
@@ -1399,7 +1595,8 @@ void offer_told(HWND old);
 void check_resend()
 {
     std::vector<std::string> mimes;
-    std::string mime;
+    std::vector<std::string> tries;
+    std::string got_mime;
     tt::TryBuf b;
     unsigned gen;
     uint32_t pgen;
@@ -1409,12 +1606,13 @@ void check_resend()
         if (!resend_pending) return;
         mimes = resend_mimes; gen = resend_gen; pgen = resend_pending_gen; want = resend_want_hash;
     }
-    for (const std::string &m : mimes) if (better_text(mime, m)) mime = m;
-    bool read_ok = !mime.empty() && tt_wl_clip_read(mime.c_str(), b, 1000, (size_t)4 << 20);
+    tries = ranked_text_mimes(mimes);
+    bool read_ok = read_ranked_text(tries, b, got_mime, 1000, (size_t)4 << 20);
     size_t got_hash = read_ok ? text_hash(b.data(), b.size()) : 0;
     bool same = read_ok && got_hash == want;
     std::string imported_u16 = (read_ok && !same) ? import_u16_text(b.data(), b.size()) : std::string();
-    bool acted = pgen ? tt_wl_clip_decide_pending(pgen, !same) : true;
+    SharedBytes cache_sb = (read_ok && !same && !has_password_hint(mimes)) ? SharedBytes::copy_of(b.data(), b.size()) : SharedBytes();
+    bool acted = pgen ? decide_pending_call(pgen, !same) : true;
     HWND old = nullptr;
     bool tell = false;
     {
@@ -1427,6 +1625,7 @@ void check_resend()
                 foreign_text_hash = got_hash;
                 bridge_text = std::move(imported_u16);
                 bridge_text_seq = clip_seq;
+                if (cache_sb.r) foreign_cache = { foreign_offer_id, got_mime, std::move(cache_sb), true };
             } else {
                 resend_failed_seq = clip_seq;
             }
@@ -1459,10 +1658,15 @@ void *bridge_worker(void *)
     for (;;) {
         check_resend();
         DWORD seq;
+        uint64_t offer_id = 0;
         int64_t ns;
         uint32_t mine, s0 = 0;
         bool have_s0, skip_read = false;
-        std::string mime, text;
+        uint64_t read_tok = 0;
+        std::vector<std::string> tries;
+        std::string text;
+        SharedBytes cached_raw;
+        bool have_cached = false;
         {
             tt::ScopedLock l(clip_lock);
             if (resend_pending) continue;
@@ -1471,30 +1675,58 @@ void *bridge_worker(void *)
             std::string given = std::move(bridge_text);
             bridge_text.clear();
             if (bridged_clip_seq == clip_seq || foreign_clip_seq != clip_seq) continue;
-            seq = clip_seq; ns = foreign_ns; mine = bridged_shm_seq;
+            seq = clip_seq; offer_id = foreign_offer_id; ns = foreign_ns; mine = bridged_shm_seq;
             have_s0 = bridge_s0_for == seq; s0 = bridge_s0;
             static const char src[] = "application/x-titania-source;";   /* clip_marker (wayland.cpp) */
             bool skip = false;
-            for (const std::string &m : foreign_mimes) {
+            for (const std::string &m : foreign_mimes)
                 skip |= !m.compare(0, sizeof src - 1, src) || m == "x-kde-passwordManagerHint";
-                if (better_text(mime, m)) mime = m;
+            if (!skip) tries = ranked_text_mimes(foreign_mimes);
+            if (!tries.empty() && bridge_text_seq == seq) text = std::move(given);
+            if (!tries.empty() && text.empty()) {
+                wait_foreign_read_locked(offer_id, std::string(), 5500);
+                if (clip_seq != seq || foreign_offer_id != offer_id) continue;
+                if (bridge_text_seq == seq && !bridge_text.empty()) {
+                    text = std::move(bridge_text);
+                    bridge_text.clear();
+                } else if (foreign_cache.valid && foreign_cache.offer_id == offer_id &&
+                           std::find(tries.begin(), tries.end(), foreign_cache.mime) != tries.end()) {
+                    cached_raw = foreign_cache.data;
+                    have_cached = true;
+                }
             }
-            if (skip) mime.clear();
-            if (!mime.empty() && bridge_text_seq == seq) text = std::move(given);
-            skip_read = text.empty() && resend_failed_seq == seq;
+            skip_read = text.empty() && !have_cached && resend_failed_seq == seq;
+            if (!tries.empty() && text.empty() && !have_cached && !skip_read)
+                read_tok = begin_foreign_read_locked(offer_id, tries[0], 0);
         }
         bool retry = false;   /* the read failed: GetClipboardData's may still bring the text */
         size_t read_hash = 0;
-        if (!mime.empty()) {
+        std::string got_mime;
+        SharedBytes cache_sb;
+        bool cache_ok = false;
+        if (!tries.empty()) {
             if (!have_s0) s0 = peek_shm_seq();   /* before the read: a copy anyone makes meanwhile is newer */
-            tt::TryBuf b;
-            if (text.empty()) {
+            if (have_cached) {
+                read_hash = text_hash(cached_raw.data(), cached_raw.size());
+                text = import_u16_text(cached_raw.data(), cached_raw.size());
+            } else if (text.empty()) {
+                tt::TryBuf b;
                 if (skip_read) retry = true;
-                /* 4 MiB of UTF-8 (at most 16 MiB as CRLF UTF-16): no huge allocation for a copy nobody may paste */
-                else if (tt_wl_clip_read(mime.c_str(), b, 1000, (size_t)4 << 20)) { read_hash = text_hash(b.data(), b.size()); text = import_u16_text(b.data(), b.size()); }
-                else retry = true;
+                /* 4 MiB of UTF-8 (at most 16 MiB as CRLF UTF-16): speculative background SHM mirror only (pastes stay uncapped) */
+                else if (read_ranked_text(tries, b, got_mime, 1000, (size_t)4 << 20)) {
+                    read_hash = text_hash(b.data(), b.size());
+                    text = import_u16_text(b.data(), b.size());
+                    cache_sb = SharedBytes::copy_of(b.data(), b.size());
+                    cache_ok = (cache_sb.r != nullptr);
+                } else retry = true;
             }
             if (text.size() <= 2) text.clear();
+        }
+        if (read_tok) {
+            tt::ScopedLock l(clip_lock);
+            if (cache_ok && foreign_offer_id == offer_id)
+                foreign_cache = { offer_id, got_mime, std::move(cache_sb), true };
+            end_foreign_read_locked(read_tok);
         }
         uint32_t pub = 0;
         if (!text.empty() || mine) {
@@ -1513,7 +1745,7 @@ void *bridge_worker(void *)
         if (clip_seq != seq) continue;
         if (read_hash) foreign_text_hash = read_hash;
         if (!retry) bridged_clip_seq = seq;
-        if (!mime.empty()) { bridge_s0_for = seq; bridge_s0 = pub ? pub : s0; }   /* our withdrawal is no newer copy */
+        if (!tries.empty()) { bridge_s0_for = seq; bridge_s0 = pub ? pub : s0; }   /* our withdrawal is no newer copy */
     }
 }
 /* clip_lock held: (re)run the bridge for the current selection */
@@ -1533,20 +1765,26 @@ void apply_foreign()
     wait_resend_locked();
     if (clip_open_tid) return;
     if (!foreign_pending) { sync_shm_clip(); return; }
-    foreign_pending = false;
-    for (clip_entry &e : clip) free_entry(e);
-    clip.clear();
-    clip_owner = nullptr; clip_owner_thread = nullptr;
-    for (auto &f : foreign_formats(foreign_mimes, false)) clip.push_back({ f.first, nullptr, false, false, f.second });
-    add_synth_slots();
-    pthread_mutex_unlock(&clip_lock);
-    uint32_t shm_seq = peek_shm_seq();
-    pthread_mutex_lock(&clip_lock);
-    advance_local_shm_seq(shm_seq);
+    while (foreign_pending && !clip_open_tid) {
+        foreign_pending = false;
+        applied_foreign_id = foreign_offer_id;
+        applied_foreign_mimes = foreign_mimes;
+        for (clip_entry &e : clip) free_entry(e);
+        clip.clear();
+        clip_owner = nullptr; clip_owner_thread = nullptr;
+        for (auto &f : foreign_formats(applied_foreign_mimes, false)) clip.push_back({ f.first, nullptr, false, false, f.second });
+        add_synth_slots();
+        pthread_mutex_unlock(&clip_lock);
+        if (__builtin_expect(clip_test_apply_gap_fn != nullptr, 0)) clip_test_apply_gap_fn();
+        uint32_t shm_seq = peek_shm_seq();
+        pthread_mutex_lock(&clip_lock);
+        advance_local_shm_seq(shm_seq);
+        if (!clip_open_tid) wait_resend_locked();
+    }
 }
 
-/* convert UTF-8 host text (LF -> CRLF) directly into a moveable HGLOBAL without throwing STL copies */
-HANDLE import_text_to_hglobal(UINT fmt, const char *data, size_t len, bool *oom)
+/* convert UTF-8 host text (LF -> CRLF) directly into an HGLOBAL without throwing STL copies */
+HANDLE import_text_to_hglobal(UINT fmt, const char *data, size_t len, bool *oom, bool fixed = false)
 {
     if (oom) *oom = false;
     if (!data) len = 0;
@@ -1585,7 +1823,7 @@ HANDLE import_text_to_hglobal(UINT fmt, const char *data, size_t len, bool *oom)
     if (fmt == CF_UNICODETEXT) {
         size_t bytes = 0;
         if (__builtin_mul_overflow(u16_len + 1, sizeof(WCHAR), &bytes)) { if (oom) *oom = true; return nullptr; }
-        HANDLE g = global_alloc(bytes);
+        HANDLE g = global_alloc_as(bytes, fixed);
         void *d = g ? global_lock(g) : nullptr;
         if (!d || global_size(g) < bytes) {
             if (d) global_unlock(g);
@@ -1605,7 +1843,7 @@ HANDLE import_text_to_hglobal(UINT fmt, const char *data, size_t len, bool *oom)
     auto w2m = k32<int (WINAPI *)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *)>("WideCharToMultiByte");
     int abody = wout ? w2m(text_cp(fmt), 0, wtmp, (int)wout, nullptr, 0, nullptr, nullptr) : 0;
     if (wout && abody <= 0) { free(wtmp); return nullptr; }
-    HANDLE g = global_alloc((size_t)abody + 1);
+    HANDLE g = global_alloc_as((size_t)abody + 1, fixed);
     void *d = g ? global_lock(g) : nullptr;
     if (!d || global_size(g) < (size_t)abody + 1) {
         if (d) global_unlock(g);
@@ -1621,21 +1859,21 @@ HANDLE import_text_to_hglobal(UINT fmt, const char *data, size_t len, bool *oom)
     return g;
 }
 
-/* convert raw MIME bytes directly into a moveable HGLOBAL without throwing STL copies on large payloads */
-HANDLE import_to_hglobal(UINT fmt, const std::string &mime, const char *data, size_t len, bool *oom, bool allow_empty)
+/* convert raw MIME bytes directly into an HGLOBAL without throwing STL copies on large payloads */
+HANDLE import_to_hglobal(UINT fmt, const std::string &mime, const char *data, size_t len, bool *oom, bool allow_empty, bool fixed = false)
 {
     if (oom) *oom = false;
     if (!data) len = 0;
-    if (is_text(fmt)) return import_text_to_hglobal(fmt, data, len, oom);
+    if (is_text(fmt)) return import_text_to_hglobal(fmt, data, len, oom, fixed);
     if (fmt == CF_DIB) {
         if (mime == "image/png") {
             SharedBytes sb = dib_from_png_try(data, len);
-            HANDLE g = sb.empty() ? nullptr : global_from(sb.data(), sb.size());
+            HANDLE g = sb.empty() ? nullptr : global_from_as(sb.data(), sb.size(), fixed);
             if (!sb.empty() && !g && oom) *oom = true;
             return g;
         }
         if (len <= 14 || data[0] != 'B' || data[1] != 'M') return nullptr;
-        HANDLE g = global_from(data + 14, len - 14);
+        HANDLE g = global_from_as(data + 14, len - 14, fixed);
         if (!g && oom) *oom = true;
         return g;
     }
@@ -1648,14 +1886,14 @@ HANDLE import_to_hglobal(UINT fmt, const std::string &mime, const char *data, si
         }
         std::string d = hdrop_from_urilist(sv);
         if (d.empty()) return nullptr;
-        HANDLE g = global_from(d.data(), d.size());
+        HANDLE g = global_from_as(d.data(), d.size(), fixed);
         if (!g && oom) *oom = true;
         return g;
     }
     if (fmt == cf_html()) {
         std::string d = html_import(std::string_view(data ? data : "", len));
         if (d.empty() && !allow_empty) return nullptr;
-        HANDLE g = global_from(d.data(), d.size());
+        HANDLE g = global_from_as(d.data(), d.size(), fixed);
         if (!g && oom) *oom = true;
         return g;
     }
@@ -1664,7 +1902,7 @@ HANDLE import_to_hglobal(UINT fmt, const std::string &mime, const char *data, si
         size_t n = nul ? (size_t)(nul - data) : len;
         size_t bytes = 0;
         if (__builtin_add_overflow(n, (size_t)1, &bytes)) { if (oom) *oom = true; return nullptr; }
-        HANDLE g = global_alloc(bytes);
+        HANDLE g = global_alloc_as(bytes, fixed);
         void *dst = g ? global_lock(g) : nullptr;
         if (!dst || global_size(g) < bytes) {
             if (dst) global_unlock(g);
@@ -1680,12 +1918,12 @@ HANDLE import_to_hglobal(UINT fmt, const std::string &mime, const char *data, si
     if (fmt == cf_pde() && (mime == MIME_GNOME_FILES || mime == MIME_KDE_CUT)) {
         bool cut = mime == MIME_KDE_CUT ? (len >= 1 && data[0] == '1') : (len >= 3 && !memcmp(data, "cut", 3));
         DWORD v = cut ? 2 /* DROPEFFECT_MOVE */ : 5 /* DROPEFFECT_COPY | DROPEFFECT_LINK, as Explorer */;
-        HANDLE g = global_from(&v, 4);
+        HANDLE g = global_from_as(&v, 4, fixed);
         if (!g && oom) *oom = true;
         return g;
     }
     if (!len && (!allow_empty || is_image(fmt))) return nullptr;
-    HANDLE g = global_from(data ? data : "", len);
+    HANDLE g = global_from_as(data ? data : "", len, fixed);
     if (!g && oom) *oom = true;
     return g;
 }
@@ -1694,20 +1932,55 @@ HANDLE import_to_hglobal(UINT fmt, const std::string &mime, const char *data, si
 HANDLE render_foreign(UINT fmt, const std::string &mime)
 {
     DWORD seq = clip_seq;
+    uint64_t offer_id = applied_foreign_id;
+    std::vector<std::string> tries = (fmt == CF_UNICODETEXT) ? ranked_text_mimes(applied_foreign_mimes, mime) : std::vector<std::string>{ mime };
+    bool pwd_hint = has_password_hint(applied_foreign_mimes);
+    SharedBytes cached;
+    std::string used_mime;
+    bool hit_cache = false;
+    uint64_t read_tok = 0;
+    if (fmt == CF_UNICODETEXT && offer_id && offer_id == foreign_offer_id) {
+        wait_foreign_read_locked(offer_id, std::string(), 1500);
+        clip_entry *e0 = clip_open_tid ? find(fmt) : nullptr;
+        if (!e0 || e0->mime != mime) return nullptr;
+        if (e0->data) return e0->data;
+        if (foreign_cache.valid && foreign_cache.offer_id == offer_id &&
+            std::find(tries.begin(), tries.end(), foreign_cache.mime) != tries.end()) {
+            cached = foreign_cache.data;
+            used_mime = foreign_cache.mime;
+            hit_cache = true;
+        } else if (offer_id == foreign_offer_id) {
+            read_tok = begin_foreign_read_locked(offer_id, tries.empty() ? mime : tries[0], tt_current() ? tt_current()->tid : 0);
+        }
+    }
     pthread_mutex_unlock(&clip_lock);
     tt::TryBuf b;
-    bool ok = tt_wl_clip_read(mime.c_str(), b, 5000);   /* Windows programs wait on a slow source too */
+    bool ok = hit_cache;
+    if (!hit_cache) {
+        if (fmt == CF_UNICODETEXT) ok = read_ranked_text(tries, b, used_mime, 5000, 0);
+        else { ok = tt_wl_clip_read(mime.c_str(), b, 5000); used_mime = mime; }
+    }
+    const char *raw_p = hit_cache ? cached.data() : b.data();
+    size_t raw_n = hit_cache ? cached.size() : b.size();
     std::string d;
+    SharedBytes cache_sb;
     HANDLE h = nullptr;
     bool oom = false;
+    size_t got_hash = 0;
     if (ok) {
-        h = import_to_hglobal(fmt, mime, b.data(), b.size(), &oom, true);
-        if (h && fmt == CF_UNICODETEXT && b.size() <= (4u << 20)) {
+        h = import_to_hglobal(fmt, used_mime, raw_p, raw_n, &oom, true, /*fixed=*/true);
+        if (fmt == CF_UNICODETEXT) got_hash = text_hash(raw_p, raw_n);
+        if (h && fmt == CF_UNICODETEXT && raw_n <= (4u << 20)) {
             SharedBytes sb = global_bytes_try(h);
             if (!sb.empty()) d.assign(sb.data(), sb.size());
         }
+        if (fmt == CF_UNICODETEXT && !hit_cache && read_tok && !pwd_hint && raw_n <= (4u << 20))
+            cache_sb = SharedBytes::copy_of(raw_p, raw_n);
     }
     pthread_mutex_lock(&clip_lock);
+    if (ok && cache_sb.r && foreign_offer_id == offer_id)
+        foreign_cache = { offer_id, used_mime, std::move(cache_sb), true };
+    if (read_tok) end_foreign_read_locked(read_tok);
     if (oom) clip_get_oom = true;
     if (!ok || !h) return nullptr;
     /* Keep the open transaction's entries intact even if a newer foreign offer arrived concurrently;
@@ -1717,7 +1990,7 @@ HANDLE render_foreign(UINT fmt, const std::string &mime)
         global_free(h);
         return nullptr;
     }
-    if (fmt == CF_UNICODETEXT && foreign_clip_seq == seq) foreign_text_hash = text_hash(b.data(), b.size());
+    if (fmt == CF_UNICODETEXT && foreign_offer_id == offer_id) foreign_text_hash = got_hash;
     if (e->data) {
         global_free(h);
         return e->data;
@@ -2289,7 +2562,9 @@ HWND offer_locked(const std::vector<std::string> &mimes)
     foreign_mimes = mimes;
     clip_seq++;
     foreign_clip_seq = clip_seq;
+    foreign_offer_id++;
     foreign_text_hash = 0;   /* until its text is read */
+    clear_foreign_cache_locked();
     struct timespec ts{};
     clock_gettime(CLOCK_MONOTONIC, &ts);
     foreign_ns = (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
@@ -2312,10 +2587,11 @@ void offer_told(HWND old)
 void tt_user_on_clip_offer(const std::vector<std::string> &mimes, uint32_t pending_gen)
 {
     HWND old = nullptr;
-    bool commit_pending = false;
+    bool commit_pending = false, drop_pending = false;
+    unsigned my_gen = 0;
     {
         tt::ScopedLock l(clip_lock);
-        resend_gen++;
+        my_gen = ++resend_gen;
         if (pending_gen) {
             bool has_text = false;
             for (const std::string &m : mimes) has_text |= is_text_mime(m);
@@ -2328,7 +2604,8 @@ void tt_user_on_clip_offer(const std::vector<std::string> &mimes, uint32_t pendi
                 if (bridge_running) return;
             }
             set_resend_locked(false);
-            commit_pending = true;   /* no text hash (or no worker): fall back to MIME-only queued-set rule */
+            if (has_text) drop_pending = true;   /* cannot prove text unchanged: drop stale queued set */
+            else commit_pending = true;          /* non-text same-MIME: MIME-only queued-set rule */
         } else {
             queued_foreign_hash = 0;
             if (foreign_text_hash && !mimes.empty() && mimes == foreign_mimes) {
@@ -2344,7 +2621,18 @@ void tt_user_on_clip_offer(const std::vector<std::string> &mimes, uint32_t pendi
         }
     }
     if (commit_pending) {
-        tt_wl_clip_decide_pending(pending_gen, false);
+        decide_pending_call(pending_gen, false);
+        return;
+    }
+    if (drop_pending) {
+        if (!decide_pending_call(pending_gen, true)) return;
+        {
+            tt::ScopedLock l(clip_lock);
+            if (resend_gen != my_gen) return;
+            queued_foreign_hash = 0;
+            old = offer_locked(mimes);
+        }
+        offer_told(old);
         return;
     }
     offer_told(old);
@@ -2596,6 +2884,7 @@ static WINAPI BOOL tt_CloseClipboard(void)
                 for (export_item &x : exports) mimes.push_back(x.mime);
                 if (foreign_text_hash) queued_foreign_hash = foreign_text_hash;
                 foreign_text_hash = 0; resend_gen++; set_resend_locked(false);   /* ours is newer than any repeated selection */
+                applied_foreign_id = 0; applied_foreign_mimes.clear(); clear_foreign_cache_locked();
             }
             pub_gen = __atomic_add_fetch(&local_pub_gen, 1, __ATOMIC_ACQ_REL);
             shm_blob = serialize_clip_shm();
@@ -2632,6 +2921,16 @@ void tt_clip_thread_exit(tt_thread *t)
     tt_ole_thread_exit(t);
     /* (what is this thread's changes on this thread only; the lock may be held while a clipboard is read) */
     if (t->tid && __atomic_load_n(&clip_open_tid, __ATOMIC_ACQUIRE) == tt_win_id(t->tid)) tt_CloseClipboard();
+    if (t->tid) {
+        tt::ScopedLock fl(foreign_read_lock);
+        if (foreign_read_active && foreign_read_tid == t->tid) {
+            foreign_read_active = false;
+            foreign_read_id = 0;
+            foreign_read_mime.clear();
+            foreign_read_tid = 0;
+            pthread_cond_broadcast(&foreign_read_cv);
+        }
+    }
     if (!__atomic_load_n(&clip_owner, __ATOMIC_ACQUIRE) && __atomic_load_n(&clip_owner_thread, __ATOMIC_ACQUIRE) != t && delayed_jobs.empty()) return;
     tt::ScopedLock l(clip_lock);
     if (clip_owner_thread == t) clip_owner_thread = nullptr;
@@ -2667,6 +2966,7 @@ static WINAPI BOOL tt_EmptyClipboard(void)
         tt_window *ow = clip_owner ? tt_window_get(clip_owner) : nullptr;
         clip_owner_thread = ow ? ow->thread : nullptr;
         clip_seq++; clip_changed = true; clip_synth_ready = false;
+        applied_foreign_id = 0; applied_foreign_mimes.clear(); clear_foreign_cache_locked();
         pub_gen = __atomic_add_fetch(&local_pub_gen, 1, __ATOMIC_ACQ_REL);
         shm_blob = serialize_clip_shm();
     }
@@ -3115,6 +3415,41 @@ static WINAPI LONG tt_TitaniaClipTest(int op, void *p)
     static int lock_fd = -1, read_fd = -1;
     const char *e = getenv("TITANIA_TEST_HOOKS");
     if (!e || e[0] != '1') return -2;
+    struct MockEntryHost {
+        std::string mime, data;
+        uint32_t len = 0, delay_ms = 0, flags = 0, reads = 0;
+    };
+    struct MockStateHost {
+        pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+        uint32_t total_reads = 0;
+        std::vector<MockEntryHost> entries;
+    };
+    static MockStateHost mock;
+    struct ClipMockEntryGuest {
+        const char *mime;
+        const char *data;
+        uint32_t len, delay_ms, flags, reads;
+    };
+    struct ClipMockCfgGuest {
+        uint32_t count, total_reads;
+        ClipMockEntryGuest entries[8];
+    };
+    struct ClipOfferArgGuest {
+        const char *mimes;
+        uint32_t pending_gen, out_decided, out_take_foreign, clear_queued_hash;
+    };
+    auto split_mimes = [](const char *s) {
+        std::vector<std::string> v;
+        if (!s || !*s) return v;
+        const char *cur = s;
+        for (;;) {
+            const char *bar = strchr(cur, '|');
+            if (!bar) { v.emplace_back(cur); break; }
+            v.emplace_back(cur, (size_t)(bar - cur));
+            cur = bar + 1;
+        }
+        return v;
+    };
     if (op == 0) clip_test_gaps = (volatile LONG *)p;
     else if (op == 1) {
         std::string t((const char *)u"mirror", 14);
@@ -3137,6 +3472,141 @@ static WINAPI LONG tt_TitaniaClipTest(int op, void *p)
             if (k <= 0) return n;
             n += (LONG)k;
         }
+    } else if (op == 10) {
+        if (!p) {
+            tt_wl_clip_set_test_reader(nullptr);
+            tt::ScopedLock ml(mock.mu);
+            mock.entries.clear();
+            mock.total_reads = 0;
+            return 0x14400010;
+        }
+        ClipMockCfgGuest g{};
+        if (!tt_peek_copy(&g, p, sizeof g) || g.count > 8) return -3;
+        {
+            tt::ScopedLock ml(mock.mu);
+            mock.entries.clear();
+            mock.total_reads = 0;
+            for (uint32_t i = 0; i < g.count; i++) {
+                MockEntryHost me;
+                if (g.entries[i].mime) me.mime = g.entries[i].mime;
+                me.len = g.entries[i].len;
+                me.delay_ms = g.entries[i].delay_ms;
+                me.flags = g.entries[i].flags;
+                if (!(me.flags & 4u) && g.entries[i].data && me.len)
+                    me.data.assign(g.entries[i].data, me.len);
+                mock.entries.push_back(std::move(me));
+            }
+        }
+        tt_wl_clip_set_test_reader([](const char *mime, tt::TryBuf &out, int timeout_ms, size_t cap) -> bool {
+            uint32_t delay_ms = 0, flags = 0, len = 0, call_num = 0;
+            std::string data;
+            bool found = false;
+            {
+                tt::ScopedLock ml(mock.mu);
+                mock.total_reads++;
+                for (MockEntryHost &me : mock.entries) {
+                    if (mime && me.mime == mime) {
+                        call_num = ++me.reads;
+                        delay_ms = me.delay_ms;
+                        flags = me.flags;
+                        len = me.len;
+                        data = me.data;
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            if (!found) return false;
+            if (delay_ms) {
+                uint32_t wait_ms = ((flags & 1u) && timeout_ms > 0 && delay_ms > (uint32_t)timeout_ms) ? (uint32_t)timeout_ms : delay_ms;
+                struct timespec req = { (time_t)(wait_ms / 1000), (long)((wait_ms % 1000) * 1000000L) };
+                while (nanosleep(&req, &req) < 0 && errno == EINTR) {}
+            }
+            if (flags & 1u /* MOCK_FAIL */) return false;
+            if ((flags & 2u /* MOCK_ONE_SHOT */) && call_num > 1) return false;
+            if (flags & 4u /* MOCK_LARGE_5M */) {
+                if (cap && len > cap) return false;
+                char chunk[4096];
+                memset(chunk, 'A', sizeof chunk);
+                uint32_t done = 0;
+                while (done < len) {
+                    uint32_t step = (len - done) < sizeof chunk ? (len - done) : (uint32_t)sizeof chunk;
+                    if (done == 0) chunk[0] = 'B';
+                    if (done + step == len) chunk[step - 1] = 'Z';
+                    if (!out.append(chunk, step)) return false;
+                    if (done == 0) chunk[0] = 'A';
+                    if (done + step == len) chunk[step - 1] = 'A';
+                    done += step;
+                }
+                return true;
+            }
+            if (cap && data.size() > cap) return false;
+            return out.append(data.data(), data.size());
+        });
+        return 0x14400010;
+    } else if (op == 11) {
+        ClipOfferArgGuest a{};
+        if (!p || !tt_peek_copy(&a, p, sizeof a)) return -3;
+        tt_user_on_clip_offer(split_mimes(a.mimes), a.pending_gen);
+        return 0x14400011;
+    } else if (op == 12) {
+        int ms = (int)(intptr_t)p;
+        int64_t end = clip_mono_ns() + (int64_t)(ms > 0 ? ms : 1000) * 1000000LL;
+        for (;;) {
+            {
+                tt::ScopedLock l(clip_lock);
+                if (!bridge_running && !resend_pending) return 0x14400012;
+            }
+            if (clip_mono_ns() >= end) return 0;
+            struct timespec ts = { 0, 2000000 };
+            nanosleep(&ts, nullptr);
+        }
+    } else if (op == 13) {
+        static std::vector<std::string> gap_mimes;
+        if (!p) {
+            clip_test_apply_gap_fn = nullptr;
+            gap_mimes.clear();
+            return 0x14400013;
+        }
+        gap_mimes = split_mimes((const char *)p);
+        clip_test_apply_gap_fn = []() {
+            clip_test_apply_gap_fn = nullptr;
+            tt_user_on_clip_offer(gap_mimes, 0);
+        };
+        return 0x14400013;
+    } else if (op == 14) {
+        ClipOfferArgGuest a{};
+        if (!p || !tt_peek_copy(&a, p, sizeof a)) return -3;
+        static uint32_t dec_seen = 0, dec_take = 0;
+        dec_seen = 0; dec_take = 0;
+        if (a.clear_queued_hash) {
+            tt::ScopedLock l(clip_lock);
+            queued_foreign_hash = 0;
+        }
+        clip_test_decide_fn = [](uint32_t /*gen*/, bool take_foreign) -> bool {
+            dec_seen = 1;
+            dec_take = take_foreign ? 1u : 0u;
+            return true;
+        };
+        tt_user_on_clip_offer(split_mimes(a.mimes), a.pending_gen);
+        clip_test_decide_fn = nullptr;
+        a.out_decided = dec_seen;
+        a.out_take_foreign = dec_take;
+        if (!tt_poke_copy(p, &a, sizeof a)) return -3;
+        return 0x14400014;
+    } else if (op == 15) {
+        return tt_wl_clip_paste_test((int)(intptr_t)p);
+    } else if (op == 16) {
+        ClipMockCfgGuest g{};
+        if (!p || !tt_peek_copy(&g, p, sizeof g)) return -3;
+        {
+            tt::ScopedLock ml(mock.mu);
+            g.total_reads = mock.total_reads;
+            for (uint32_t i = 0; i < g.count && i < mock.entries.size() && i < 8; i++)
+                g.entries[i].reads = mock.entries[i].reads;
+        }
+        if (!tt_poke_copy(p, &g, sizeof g)) return -3;
+        return 0x14400016;
     }
     return 1;
 }
