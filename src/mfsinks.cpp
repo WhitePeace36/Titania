@@ -19,6 +19,8 @@
 #include "util/call_refs.h"
 #include "util/com_box.h"
 #include "util/guest_probe.h"
+#include "util/guest_copy.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "mf_ffmpeg.h"
 #include "mf_dxva_ifaces.h"
@@ -380,7 +382,9 @@ public:
     ComRef<IMFTimer_> timer_;
     ComRef<tt::IUnknown> timer_key_;
     bool timer_active_ = false;
+    bool timer_scheduling_ = false;
     uint64_t timer_gen_ = 0;
+    uint64_t timer_sched_gen_ = 0;
     ComRef<IMFMediaType_> current_;
     std::deque<Item> items_;
     enum State { STOPPED, PREROLLING, PREROLLED, RUNNING, PAUSED } state_ = STOPPED;
@@ -519,13 +523,24 @@ public:
         }
         dropped.clear();
     }
+    static void timer_sched_unwound(void *p)
+    {
+        if (!p) return;
+        Sink *s = static_cast<Sink *>(p);
+        tt_mutex_lock_plain(&s->lock_);
+        if (s->timer_scheduling_ && s->timer_gen_ == s->timer_sched_gen_) s->timer_active_ = false;
+        s->timer_scheduling_ = false;
+        tt_mutex_unlock_plain(&s->lock_);
+    }
     void schedule_timer()
     {
         ComRef<IMFTimer_> t;
-        LONGLONG due_t = 0;
+        IMFSample_ *smp = nullptr;
         uint64_t gen = 0;
+        tt::UnwindUndo pin_undo(nullptr, [](void *p) { if (p) static_cast<Sink *>(p)->Release(); });
+        tt::UnwindUndo timer_undo(nullptr, timer_sched_unwound, /*at_end=*/true);
         {
-            tt::UnwindLock l(lock_);
+            tt::ScopedLock l(lock_);
             if (shutdown_ || (state_ != RUNNING && state_ != PAUSED) || !r_->use_clock_timer() || !timer_ || timer_active_) return;
             while (!items_.empty() && !items_.front().sample) {
                 Item m = items_.front();
@@ -534,16 +549,38 @@ public:
             }
             if (items_.empty()) return;
             t = timer_;
-            due_t = r_->sample_due_time(items_.front().sample);
+            smp = items_.front().sample;
             timer_active_ = true;
+            timer_scheduling_ = true;
             gen = ++timer_gen_;
+            timer_sched_gen_ = gen;
+            grab_ref();
+            pin_undo.held(this);
+            timer_undo.held(this);
+        }
+        tt::CallRefs refs;
+        LONGLONG due_t = 0;
+        if (smp) {
+            if (tt_probe_com_iface(smp, 3, true)) {
+                { tt::AppCall app; smp->AddRef(); }
+                refs.hold(smp, [](void *p) { tt::com_release_safe(static_cast<IMFSample_ *>(p)); });
+                due_t = r_->sample_due_time(smp);
+                refs.undo(smp);
+            }
         }
         SinkTimerState *st = new (std::nothrow) SinkTimerState(gen);
         if (!st) {
-            tt::ScopedLock l(lock_);
-            if (gen == timer_gen_) timer_active_ = false;
+            {
+                tt::ScopedLock l(lock_);
+                if (gen == timer_gen_) timer_active_ = false;
+                timer_scheduling_ = false;
+                timer_undo.end();
+                pin_undo.end();
+            }
+            Release();
             return;
         }
+        refs.hold(st);
         tt::IUnknown *key = nullptr;
         HRESULT hr;
         { tt::AppCall app; hr = t.get()->SetTimer(0, due_t, &timer_cb_, st, &key); }
@@ -552,6 +589,8 @@ public:
         bool need_cancel = false;
         {
             tt::ScopedLock l(lock_);
+            timer_scheduling_ = false;
+            timer_undo.end();
             if (hr < 0) {
                 if (gen == timer_gen_) timer_active_ = false;
             } else if (shutdown_ || gen != timer_gen_ || !timer_active_) {
@@ -559,9 +598,13 @@ public:
             } else {
                 timer_key_.swap(adopted);
             }
+            pin_undo.end();
         }
-        st->Release();
+        refs.undo(st);
         if (need_cancel && adopted) { tt::AppCall app; t.get()->CancelTimer(adopted.get()); }
+        adopted.reset();
+        t.reset();
+        Release();
     }
     void wait_cond_ms(DWORD wait_ms)
     {
@@ -796,8 +839,8 @@ public:
             IMFPresentationTimeSource_ *ts = nullptr;
             HRESULT thr;
             { tt::AppCall app; thr = clock->GetTimeSource(&ts); }
-            tt::com_release_safe(ts);
             if (thr < 0 || !ts) return MF_E_CLOCK_NO_TIME_SOURCE;
+            tt::com_release_safe(ts);
         }
         tt::CallRefs refs;
         IMFTimer_ *raw_t = nullptr;
@@ -944,8 +987,8 @@ HRESULT WINAPI TypeHandler::GetMediaTypeByIndex(DWORD i, IMFMediaType_ **type)
         if (sink->shutdown_) return MF_E_SHUTDOWN;
         t = sink->r_->type_at_ref(i);
         if (!t) {
-            tt_mf_create_media_type(&t);
-            if (t) sink->r_->type_at(i, t);
+            if (tt_mf_create_media_type(&t) < 0 || !t) return E_OUTOFMEMORY;
+            sink->r_->type_at(i, t);
         }
     }
     *type = t;
@@ -1001,8 +1044,7 @@ HRESULT WINAPI TypeHandler::GetMajorType(GUID *major)
         } else if (sink->current_) {
             cur = sink->current_;
         } else {
-            tt_mf_create_media_type(&t);
-            sink->r_->type_at(0, t);
+            if (tt_mf_create_media_type(&t) >= 0 && t) sink->r_->type_at(0, t);
         }
     }
     if (!fixed) {
@@ -1191,7 +1233,9 @@ HRESULT WINAPI StreamSink::ProcessSample(IMFSample_ *sample)
 {
     if (!sample) return E_POINTER;
     if (!tt_probe_com_iface(sample, 46, true)) return E_INVALIDARG;
+    tt::CallRefs refs;
     { tt::AppCall app; sample->AddRef(); }
+    refs.hold(sample, [](void *p) { tt::com_release_safe(static_cast<IMFSample_ *>(p)); });
     LONGLONG sample_dur = 0;
     HRESULT dhr;
     { tt::AppCall app; dhr = sample->GetSampleDuration(&sample_dur); }
@@ -1209,6 +1253,7 @@ HRESULT WINAPI StreamSink::ProcessSample(IMFSample_ *sample)
         }
         else if (sink->state_ == Sink::PREROLLING || sink->state_ == Sink::PREROLLED) {
             if (sink->outstanding_) sink->outstanding_--;
+            refs.give(sample);
             sink->items_.push_back({ sample, {} });
             if (sink->state_ == Sink::PREROLLING) {
                 if (sample_has_dur) {
@@ -1244,6 +1289,7 @@ HRESULT WINAPI StreamSink::ProcessSample(IMFSample_ *sample)
             render_sync = true;
         } else {
             if (sink->outstanding_) sink->outstanding_--;
+            refs.give(sample);
             sink->items_.push_back({ sample, {}, 0 });
             if (sink->r_->time_source() && sink->clock_rate_ == 0.0f) {
                 sink->scrub_samples_++;
@@ -1255,10 +1301,10 @@ HRESULT WINAPI StreamSink::ProcessSample(IMFSample_ *sample)
             sink->wake();
         }
     }
-    if (hr < 0 || drop_stopped) tt::com_release_safe(sample);
+    if (hr < 0 || drop_stopped) refs.undo(sample);
     else if (render_sync) {
         { tt_unwind_entry u(sink, Sink::render_unwound); sink->r_->render(sample); }
-        tt::com_release_safe(sample);
+        refs.undo(sample);
         tt::UnwindLock l(sink->lock_);
         sink->render_over_locked();
         if (!sink->shutdown_ && (sink->state_ == Sink::RUNNING || (sink->r_->is_grabber() && sink->state_ == Sink::PAUSED))) {
@@ -1276,17 +1322,16 @@ HRESULT WINAPI StreamSink::PlaceMarker(DWORD type, const PROPVARIANT *value, con
 {
     (void)value;
     if (type > MFSTREAMSINK_MARKER_EVENT) return E_INVALIDARG;
-    IMFMediaEvent_ *e = nullptr;
+    Item i = { nullptr, {}, type };
+    if (context) {   /* copy off-lock so bad pointers never fault under lock_ */
+        if (!tt_mem_readable(context, sizeof(*context))) return E_POINTER;
+        HRESULT chr = prop_copy(&i.context, context);
+        if (chr < 0) return chr;
+    }
     bool need_sched = false;
     {
-        tt::UnwindLock l(sink->lock_);
-        if (sink->shutdown_) return MF_E_STREAMSINK_REMOVED;
-        Item i = { nullptr, {}, type };
-        if (context) {   /* a copy for the event */
-            static const GUID null = {};
-            tt_mf_create_media_event(0, null, S_OK, context, &e);
-            e->GetValue(&i.context);
-        }
+        tt::ScopedLock l(sink->lock_);
+        if (sink->shutdown_) { prop_clear(&i.context); return MF_E_STREAMSINK_REMOVED; }
         if (type == 1 /* MFSTREAMSINK_MARKER_ENDOFSEGMENT */) {
             sink->eos_pending_ = true;
             if (sink->state_ == Sink::PREROLLING) {
@@ -1299,7 +1344,6 @@ HRESULT WINAPI StreamSink::PlaceMarker(DWORD type, const PROPVARIANT *value, con
             sink->marker_done(i, S_OK);   /* nothing to wait for */
         } else { sink->items_.push_back(i); sink->wake(); need_sched = true; }
     }
-    if (e) e->Release();
     if (need_sched) sink->schedule_timer();
     return S_OK;
 }
@@ -1381,7 +1425,7 @@ HRESULT WINAPI ClockSink::OnClockStart(LONGLONG system, LONGLONG offset)
         }
         sink->wake();
     }
-    if (t && k) t.get()->CancelTimer(k.get());
+    if (t && k) { tt::AppCall app; t.get()->CancelTimer(k.get()); }
     k.reset();
     t.reset();
     if (!dropped.empty()) sink->drop_items(dropped, E_ABORT_, false);
@@ -1415,7 +1459,7 @@ HRESULT WINAPI ClockSink::OnClockStop(LONGLONG)
         }
         sink->wake();
     }
-    if (t && k) t.get()->CancelTimer(k.get());
+    if (t && k) { tt::AppCall app; t.get()->CancelTimer(k.get()); }
     k.reset();
     t.reset();
     sink->drop_items(dropped, E_ABORT_);
@@ -1748,7 +1792,7 @@ public:
             { tt::AppCall app; qhr = cb->QueryInterface(IID_IMFSampleGrabberSinkCallback2, (void **)&c2); }
             if (qhr >= 0 && c2 && tt_probe_com_iface(c2, 12, true))
                 ComRef<IMFSampleGrabberSinkCallback2_>::adopt(c2, cb2_);
-            else if (c2 && tt_probe_com_iface(c2, 3, true)) { tt::AppCall app; c2->Release(); }
+            else if (qhr >= 0 && c2 && tt_probe_com_iface(c2, 3, true)) { tt::AppCall app; c2->Release(); }
         }
         UINT v = 0;
         if (attrs && attrs->GetUINT32(MF_SAMPLEGRABBERSINK_IGNORE_CLOCK, &v) >= 0) ignore_clock_ = v != 0;
@@ -1785,7 +1829,7 @@ public:
     bool has_default_type() override { return true; }
     bool use_clock_timer() override { return !ignore_clock_; }
     bool fixed_major_type(GUID *g) override { *g = major_; return true; }
-    LONGLONG sample_due_time(IMFSample_ *s) override { LONGLONG t = 0; s->GetSampleTime(&t); return t + offset_; }
+    LONGLONG sample_due_time(IMFSample_ *s) override { LONGLONG t = 0; { tt::AppCall app; s->GetSampleTime(&t); } return t + offset_; }
     Due due(IMFSample_ *s, LONGLONG now, DWORD *wait) override
     {
         LONGLONG t = 0;
@@ -1797,13 +1841,21 @@ public:
     }
     void render(IMFSample_ *s) override
     {
+        if (!tt_probe_com_iface(s, 42, true)) return;
+        tt::CallRefs refs;
         IMFMediaBuffer_ *b = nullptr;
-        if (s->ConvertToContiguousBuffer(&b) < 0 || !b) return;
+        HRESULT hr;
+        { tt::AppCall app; hr = s->ConvertToContiguousBuffer(&b); }
+        if (hr < 0 || !b) return;
+        refs.hold(b, [](void *p) { tt::com_release_safe(static_cast<IMFMediaBuffer_ *>(p)); });
+        if (!tt_probe_com_iface(b, 5, true)) return;
         BYTE *p = nullptr; DWORD len = 0;
-        if (b->Lock(&p, nullptr, &len) < 0) { b->Release(); return; }
+        { tt::AppCall app; hr = b->Lock(&p, nullptr, &len); }
+        if (hr < 0) return;
+        refs.hold(b, [](void *o) { tt::AppCall app; static_cast<IMFMediaBuffer_ *>(o)->Unlock(); });
         LONGLONG t = 0, d = 0;
         DWORD flags = 0;
-        s->GetSampleTime(&t); s->GetSampleDuration(&d); s->GetSampleFlags(&flags);
+        { tt::AppCall app; s->GetSampleTime(&t); s->GetSampleDuration(&d); s->GetSampleFlags(&flags); }
         ComRef<IMFSampleGrabberSinkCallback2_> c2;
         ComRef<IMFSampleGrabberSinkCallback_> c1;
         {
@@ -1811,10 +1863,15 @@ public:
             if (cb2_) c2 = cb2_;
             else if (cb_) c1 = cb_;
         }
-        if (c2 && tt_probe_com_iface(c2.get(), 12, true)) { tt::AppCall app; c2.get()->OnProcessSampleEx(major_, flags, t, d, p, len, s); }
-        else if (c1 && tt_probe_com_iface(c1.get(), 11, true)) { tt::AppCall app; c1.get()->OnProcessSample(major_, flags, t, d, p, len); }
-        b->Unlock();
-        b->Release();
+        if (c2) {
+            auto *b2 = c2.take_box();
+            refs.hold(b2, [](void *o) { static_cast<ComBox<IMFSampleGrabberSinkCallback2_> *>(o)->drop(); });
+            if (tt_probe_com_iface(b2->ptr, 12, true)) { tt::AppCall app; b2->ptr->OnProcessSampleEx(major_, flags, t, d, p, len, s); }
+        } else if (c1) {
+            auto *b1 = c1.take_box();
+            refs.hold(b1, [](void *o) { static_cast<ComBox<IMFSampleGrabberSinkCallback_> *>(o)->drop(); });
+            if (tt_probe_com_iface(b1->ptr, 11, true)) { tt::AppCall app; b1->ptr->OnProcessSample(major_, flags, t, d, p, len); }
+        }
     }
     void clock_start(LONGLONG sys, LONGLONG off) override { if (auto c = acquire_cb()) if (tt_probe_com_iface(c.get(), 11, true)) { tt::AppCall app; c.get()->OnClockStart(sys, off); } }
     void clock_stop() override { if (auto c = acquire_cb()) if (tt_probe_com_iface(c.get(), 11, true)) { tt::AppCall app; c.get()->OnClockStop(0); } }
@@ -2196,12 +2253,21 @@ public:
     }
     void render(IMFSample_ *s) override
     {
+        if (!tt_probe_com_iface(s, 42, true)) return;
+        tt::CallRefs refs;
         IMFMediaBuffer_ *b = nullptr;
-        if (s->ConvertToContiguousBuffer(&b) < 0 || !b) return;
+        HRESULT bhr;
+        { tt::AppCall app; bhr = s->ConvertToContiguousBuffer(&b); }
+        if (bhr < 0 || !b) return;
+        refs.hold(b, [](void *p) { tt::com_release_safe(static_cast<IMFMediaBuffer_ *>(p)); });
+        if (!tt_probe_com_iface(b, 5, true)) return;
         BYTE *p = nullptr; DWORD len = 0;
-        if (b->Lock(&p, nullptr, &len) < 0) { b->Release(); return; }
+        { tt::AppCall app; bhr = b->Lock(&p, nullptr, &len); }
+        if (bhr < 0) return;
+        refs.hold(b, [](void *o) { tt::AppCall app; static_cast<IMFMediaBuffer_ *>(o)->Unlock(); });
         LONGLONG t = 0;
-        s->GetSampleTime(&t);
+        { tt::AppCall app; s->GetSampleTime(&t); }
+        if (len && (!p || !tt_mem_readable(p, len))) return;
         /* in pieces of the buffer's free room: a sample longer than the buffer (over a second) never fits at once;
          * lock_ is dropped while the queued audio plays so the clock calls are not held up. A pause is waited out; a
          * stop or a new start drops the rest, Shutdown ends the loop through abort(), a device error at once */
@@ -2226,15 +2292,19 @@ public:
                 UINT n = std::min(frames - done, bufsize_ > pad ? bufsize_ - pad : 0u);
                 if (n && render_->GetBuffer(n, &dst) < 0) break;
                 if (n) {
+                    tt::UnwindUndo rel_undo(render_, [](void *r) { static_cast<tt_wasapi::IAudioRenderClient *>(r)->ReleaseBuffer(0, 0); });
                     float *o = (float *)dst;
                     float g = mute_ ? 0.0f : master_;
-                    tt::AppCall app;   /* reads the program's buffer */
-                    for (UINT i = 0; i < n; i++)
-                        for (UINT c = 0; c < channels_; c++) {
-                            size_t k = (size_t)(done + i) * channels_ + c;
-                            float v = in_float_ ? ((float *)p)[k] : ((int16_t *)p)[k] / 32768.0f;
-                            o[(size_t)i * channels_ + c] = v * g * chan_[c];
-                        }
+                    {
+                        tt::AppCall app;   /* reads the program's buffer */
+                        for (UINT i = 0; i < n; i++)
+                            for (UINT c = 0; c < channels_; c++) {
+                                size_t k = (size_t)(done + i) * channels_ + c;
+                                float v = in_float_ ? ((float *)p)[k] : ((int16_t *)p)[k] / 32768.0f;
+                                o[(size_t)i * channels_ + c] = v * g * chan_[c];
+                            }
+                    }
+                    rel_undo.end();
                     render_->ReleaseBuffer(n, 0);
                     aud_written_ += n;
                     if (!playing_) { client_->Start(); playing_ = true; }
@@ -2257,8 +2327,6 @@ public:
                 pthread_cond_clockwait(&cond_, &lock_, CLOCK_MONOTONIC, &ts);
             }
         }
-        b->Unlock();
-        b->Release();
     }
     bool marker_ready(LONGLONG now, DWORD *wait_ms) override
     {
@@ -2562,7 +2630,7 @@ public:
     Gdi gdi_;
     HWND hwnd_ = nullptr;
     UINT w_ = 0, h_ = 0, par_n_ = 1, par_d_ = 1;
-    std::vector<uint8_t> frame_;   /* the last frame, top-down 32 bpp */
+    tt::TryBuf frame_;   /* the last frame, top-down 32 bpp */
     LONGLONG frame_time_ = -1;
     MFVideoNormalizedRect_ src_ = { 0, 0, 1, 1 };
     RECT dst_ = {};
@@ -2600,7 +2668,7 @@ public:
         tt::ScopedLock l(lock_);
         if (!valid_size(w, h)) { w = 0; h = 0; }
         w_ = w; h_ = h;
-        frame_.clear();
+        frame_.drop_front(frame_.size());
         frame_time_ = -1;
         if (has_par) { par_n_ = (UINT)(par >> 32); par_d_ = (UINT)par; }
     }
@@ -2616,22 +2684,37 @@ public:
     }
     void render(IMFSample_ *s) override
     {
+        if (!tt_probe_com_iface(s, 42, true)) return;
+        tt::CallRefs refs;
         IMFMediaBuffer_ *b = nullptr;
-        if (s->ConvertToContiguousBuffer(&b) < 0 || !b) return;
+        HRESULT bhr;
+        { tt::AppCall app; bhr = s->ConvertToContiguousBuffer(&b); }
+        if (bhr < 0 || !b) return;
+        refs.hold(b, [](void *p) { tt::com_release_safe(static_cast<IMFMediaBuffer_ *>(p)); });
+        if (!tt_probe_com_iface(b, 5, true)) return;
         BYTE *p = nullptr; DWORD len = 0;
-        if (b->Lock(&p, nullptr, &len) < 0) { b->Release(); return; }
+        { tt::AppCall app; bhr = b->Lock(&p, nullptr, &len); }
+        if (bhr < 0) return;
+        refs.hold(b, [](void *o) { tt::AppCall app; static_cast<IMFMediaBuffer_ *>(o)->Unlock(); });
         LONGLONG t = -1;
-        s->GetSampleTime(&t);
+        { tt::AppCall app; s->GetSampleTime(&t); }
+        UINT w = 0, h = 0;
         {
-            tt::UnwindLock l(lock_);
-            if (valid_size(w_, h_)) {
-                size_t need = (size_t)w_ * h_ * 4;
-                tt::AppCall app;   /* reads the program's buffer */
-                if (p && len >= need) { frame_.assign(p, p + need); frame_time_ = t; }
+            tt::ScopedLock l(lock_);
+            if (valid_size(w_, h_)) { w = w_; h = h_; }
+        }
+        if (w && h) {
+            size_t need = (size_t)w * h * 4;
+            if (p && len >= need && tt_mem_readable(p, need)) {
+                tt::TryBuf tmp;
+                if (tmp.append(p, need)) {
+                    tt::ScopedLock l(lock_);
+                    if (w_ == w && h_ == h) { frame_.swap(tmp); frame_time_ = t; }
+                }
             }
         }
-        b->Unlock();
-        b->Release();
+        refs.undo(b);
+        refs.undo(b);
         paint();
     }
     void paint()
@@ -2828,12 +2911,13 @@ static WINAPI HRESULT tt_MFCreateVideoRendererActivate(HWND hwnd, IMFActivate_ *
 static WINAPI HRESULT tt_MFCreateVideoRenderer(const GUID *iid, void **out)
 {
     tt_set_last_error(0);
-    if (!out) return E_POINTER;
-    *out = nullptr;
-    if (!iid) return E_INVALIDARG;
-    IMFMediaSink_ *s;
-    create_video_renderer(nullptr, &s);
-    HRESULT hr = s->QueryInterface(*iid, out);
+    if (!tt_probe_out_ptr(out)) return E_POINTER;
+    GUID g;
+    if (!iid || !tt_probe_read_guid(iid, &g)) return E_INVALIDARG;
+    IMFMediaSink_ *s = nullptr;
+    HRESULT hr = create_video_renderer(nullptr, &s);
+    if (hr < 0 || !s) return hr < 0 ? hr : E_OUTOFMEMORY;
+    hr = s->QueryInterface(g, out);
     s->Release();
     return hr;
 }
@@ -3084,7 +3168,7 @@ void archive_free_ffmpeg(AVFormatContext *fmt, AVIOContext *io)
 #endif
 
 struct ArchiveSampleData {
-    std::vector<uint8_t> bytes;
+    tt::TryBuf bytes;
     LONGLONG time = 0;
     LONGLONG duration = 0;
     bool clean = false;
@@ -3225,7 +3309,7 @@ public:
     /* what the I/O works on: members, so that they are dropped when the byte stream raises (io_unwound) */
     ComRef<IMFByteStream_> io_bs_;
     std::vector<ComRef<IMFMediaType_>> io_types_;
-    std::vector<uint8_t> io_data_;
+    tt::TryBuf io_data_;
     bool close_pending_ = false;
     /* Pure RIFF/WAVE writer state (no external codec / FFmpeg dependency) */
     bool wav_header_written_ = false;
@@ -3445,7 +3529,7 @@ public:
             if (tt_unwind_ending) {   /* this thread runs none of the program's code any more: what the I/O held stays, with its references */
                 new (&s->io_bs_) ComRef<IMFByteStream_>;
                 new (&s->io_types_) std::vector<ComRef<IMFMediaType_>>;
-                new (&s->io_data_) std::vector<uint8_t>;
+                new (&s->io_data_) tt::TryBuf;
                 s->io_busy_ = false;
                 pthread_cond_broadcast(&s->io_cond_);
                 return;
@@ -3457,7 +3541,7 @@ public:
     {
         ComRef<IMFByteStream_> deferred_bs, bs;
         std::vector<ComRef<IMFMediaType_>> types;
-        std::vector<uint8_t> data;
+        tt::TryBuf data;
 #ifdef TT_HAVE_FFMPEG
         AVFormatContext *fmt = nullptr;
         AVIOContext *io = nullptr;
@@ -3639,7 +3723,7 @@ public:
 
         tt_unwind_entry u(this, io_unwound);
         HRESULT hr = S_OK;
-        const BYTE *p = io_data_.empty() ? nullptr : io_data_.data();
+        const BYTE *p = io_data_.size() ? (const BYTE *)io_data_.data() : nullptr;
         DWORD len = (DWORD)io_data_.size();
 
         if (kind_ == ARCHIVE_WAVE) {
@@ -3685,7 +3769,8 @@ public:
                 }
             } else if (mhr == MF_E_TOPO_CODEC_NOT_FOUND && archive_is_elementary(kind_)) {
                 ULONG written = 0;
-                hr = len ? io_bs_.get()->Write(p, len, &written) : S_OK;
+                if (len) { tt::AppCall app; hr = io_bs_.get()->Write(p, len, &written); }
+                else hr = S_OK;
                 if (hr >= 0 && written != len) hr = E_FAIL;
             } else {
                 hr = mhr < 0 ? mhr : MF_E_TOPO_CODEC_NOT_FOUND;
@@ -3694,7 +3779,8 @@ public:
             (void)s;
             if (archive_is_elementary(kind_)) {
                 ULONG written = 0;
-                hr = len ? io_bs_.get()->Write(p, len, &written) : S_OK;
+                if (len) { tt::AppCall app; hr = io_bs_.get()->Write(p, len, &written); }
+                else hr = S_OK;
                 if (hr >= 0 && written != len) hr = E_FAIL;
             } else {
                 hr = MF_E_TOPO_CODEC_NOT_FOUND;
@@ -3967,7 +4053,7 @@ public:
             }
 #endif
         }
-        if (io_bs_) io_bs_.get()->Flush();
+        if (io_bs_) { tt::AppCall app; io_bs_.get()->Flush(); }
         release_io_and_cleanup();
 
         IMFAsyncResult_ *res = nullptr;
@@ -4202,28 +4288,27 @@ HRESULT WINAPI ArchiveStreamSink::ProcessSample(IMFSample_ *sample)
     if (!tt_probe_com_iface(sample, 42, true)) return E_INVALIDARG;
     /* Extract sample payload & metadata unlocked before acquiring I/O serialization */
     ArchiveSampleData data;
+    tt::CallRefs refs;
     IMFMediaBuffer_ *buf = nullptr;
     HRESULT hr;
     { tt::AppCall app; hr = sample->ConvertToContiguousBuffer(&buf); }
     if (hr < 0 || !buf) return hr < 0 ? hr : E_FAIL;
-    if (!tt_probe_com_iface(buf, 5, true)) { tt::com_release_safe(buf); return E_INVALIDARG; }
+    refs.hold(buf, [](void *p) { tt::com_release_safe(static_cast<IMFMediaBuffer_ *>(p)); });
+    if (!tt_probe_com_iface(buf, 5, true)) return E_INVALIDARG;
     BYTE *p = nullptr;
     DWORD len = 0;
     { tt::AppCall app; hr = buf->Lock(&p, nullptr, &len); }
-    if (hr < 0) { tt::com_release_safe(buf); return hr; }
+    if (hr < 0) return hr;
+    refs.hold(buf, [](void *o) { tt::AppCall app; static_cast<IMFMediaBuffer_ *>(o)->Unlock(); });
 #ifdef TT_HAVE_FFMPEG
     constexpr DWORD MAX_PKT = (DWORD)(INT_MAX - AV_INPUT_BUFFER_PADDING_SIZE);
 #else
     constexpr DWORD MAX_PKT = (DWORD)INT_MAX;
 #endif
-    if ((len && (!p || !tt_mem_readable(p, len))) || len > MAX_PKT) {
-        { tt::AppCall app; buf->Unlock(); }
-        tt::com_release_safe(buf);
-        return E_INVALIDARG;
-    }
-    if (len) data.bytes.assign(p, p + len);
-    { tt::AppCall app; buf->Unlock(); }
-    tt::com_release_safe(buf);
+    if ((len && (!p || !tt_mem_readable(p, len))) || len > MAX_PKT) return E_INVALIDARG;
+    if (len && !data.bytes.append(p, len)) return E_OUTOFMEMORY;
+    refs.undo(buf);
+    refs.undo(buf);
 
     {
         tt::AppCall app;

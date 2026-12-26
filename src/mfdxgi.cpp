@@ -25,6 +25,8 @@ using namespace tt_mfattr;
 
 /* ================================================================== the DXGI device manager */
 
+static void unwind_d3d_release(void *p);
+
 namespace {
 class DeviceManager final : public tt::Com<DeviceManager, IMFDXGIDeviceManager_> {
     VideoDeviceHandles h_{false};   /* locked per thread */
@@ -47,7 +49,9 @@ public:
         tt::IUnknown *d = nullptr;
         HRESULT hr = h_.device(h, &d);
         if (hr < 0) return hr;
+        tt::UnwindUndo d_undo(d, unwind_d3d_release);
         { tt::AppCall app; hr = d->QueryInterface(g, out); }   /* ID3D11Device, ID3D11VideoDevice (DXVK), IDXGIDevice, ... */
+        d_undo.end();
         { tt::AppCall app; d->Release(); }
         return hr;
     }
@@ -68,10 +72,13 @@ public:
         if (!device || t != token) return E_INVALIDARG;
         if (!tt_probe_com_iface(device, 3, true)) return E_INVALIDARG;
         tt::IUnknown *d = nullptr;
-        HRESULT hr1, hr2 = E_NOINTERFACE;
-        { tt::AppCall app; hr1 = device->QueryInterface(IID_ID3D11Device, (void **)&d); }
-        if (hr1 < 0 || !d) { tt::AppCall app; hr2 = device->QueryInterface(IID_ID3D12Device, (void **)&d); }
-        if ((hr1 < 0 && hr2 < 0) || !d) return E_INVALIDARG;
+        HRESULT hr = E_NOINTERFACE;
+        { tt::AppCall app; hr = device->QueryInterface(IID_ID3D11Device, (void **)&d); }
+        if (hr < 0 || !d) {
+            d = nullptr;
+            { tt::AppCall app; hr = device->QueryInterface(IID_ID3D12Device, (void **)&d); }
+        }
+        if (hr < 0 || !d) return E_INVALIDARG;
         h_.reset(d);
         return S_OK;
     }
@@ -276,17 +283,25 @@ struct TtTexturePool {
      * manager's device) or description is dropped */
     void give_back(void *t)
     {
+        tt::UnwindUndo pool_undo(this, [](void *p) { static_cast<TtTexturePool *>(p)->unref(); });
+        tt::UnwindUndo tex_undo(t, unwind_d3d_release);
         void *dev = tt_d3d::device_of(t);
         tt::UnwindUndo dev_undo(dev, unwind_d3d_release);
         D3D11_TEXTURE2D_DESC_ d = {};
         tt_d3d::tex_desc(t, &d);
         {
             tt::ScopedLock l(lock);
-            if (!owner_gone && idle.size() < 8 && dev == device && !memcmp(&d, &desc, sizeof d)) { idle.push_back(t); t = nullptr; }
+            if (!owner_gone && idle.size() < 8 && dev == device && !memcmp(&d, &desc, sizeof d)) {
+                idle.push_back(t);
+                tex_undo.end();
+                t = nullptr;
+            }
         }
         dev_undo.end();
         tt_d3d::release(dev);
+        tex_undo.end();
         tt_d3d::release(t);
+        pool_undo.end();
         unref();
     }
 };
@@ -364,16 +379,17 @@ public:
     bool direct_tex_ = false;        /* true while tex_ itself (already D3D11_USAGE_STAGING) is mapped directly */
     unsigned locks_ = 0;             /* Lock() or Lock2D*() count */
     DWORD lock_flags_ = 0;
-    std::vector<std::pair<GUID, std::shared_ptr<tt::IUnknown>>> private_;
+    std::vector<std::pair<GUID, tt::ComBox<tt::IUnknown>>> private_;
 
     static void finish_map_host_unwind(void *p)
     {
         DxgiBuffer *self = (DxgiBuffer *)p;
         if (!self) return;
-        tt::ScopedLock l(self->lock_);
+        tt_mutex_lock_plain(&self->lock_);
         self->mapping_ = false;
         self->map_owner_ = 0;
         pthread_cond_broadcast(&self->map_cv_);
+        tt_mutex_unlock_plain(&self->lock_);
     }
     static void release_map_unwind(void *p)
     {
@@ -411,8 +427,10 @@ public:
             d.Width = mip_dim(d.Width, mip); d.Height = mip_dim(d.Height, mip);
             d.MipLevels = 1; d.ArraySize = 1; d.Usage = D3D11_USAGE_STAGING_; d.BindFlags = 0; d.MiscFlags = 0;
             d.CPUAccessFlags = D3D11_CPU_ACCESS_READ_ | D3D11_CPU_ACCESS_WRITE_;
-            hr = tt_d3d::create_tex2d(dev, &d, &staging_);
-            if (hr >= 0 && !staging_) hr = E_FAIL;
+            void *stg = nullptr;
+            hr = tt_d3d::create_tex2d(dev, &d, &stg);
+            if (hr >= 0 && stg) staging_ = stg;
+            else if (hr >= 0) hr = E_FAIL;
         }
         if (hr >= 0) {
             void *ctx = tt_d3d::immediate_context(dev);
@@ -462,11 +480,8 @@ public:
     /* Lock2D/Lock2DSize: the mapped staging copy itself */
     HRESULT lock2d(DWORD flags, BYTE **scan0, LONG *pitch, BYTE **start, DWORD *len)
     {
-        NTSTATUS pst = 0;
-        if (!tt_probe_write_range(scan0, sizeof *scan0, &pst) ||
-            !tt_probe_write_range(pitch, sizeof *pitch, &pst) ||
-            (start && !tt_probe_write_range(start, sizeof *start, &pst)) ||
-            (len && !tt_probe_write_range(len, sizeof *len, &pst)))
+        if (!tt_probe_write_obj(scan0) || !tt_probe_write_obj(pitch) ||
+            (start && !tt_probe_write_obj(start)) || (len && !tt_probe_write_obj(len)))
             return E_POINTER;
         pthread_t self_tid = pthread_self();
         BYTE *out_scan0 = nullptr;
@@ -579,11 +594,7 @@ public:
     }
     HRESULT WINAPI Lock(BYTE **data, DWORD *max, DWORD *cur) override
     {
-        if (!data) return E_POINTER;
-        NTSTATUS pst = 0;
-        if (!tt_probe_write_range(data, sizeof *data, &pst) ||
-            (max && !tt_probe_write_range(max, sizeof *max, &pst)) ||
-            (cur && !tt_probe_write_range(cur, sizeof *cur, &pst)))
+        if (!tt_probe_write_obj(data) || (max && !tt_probe_write_obj(max)) || (cur && !tt_probe_write_obj(cur)))
             return E_POINTER;
         pthread_t self_tid = pthread_self();
         BYTE *out_ptr = nullptr;
@@ -730,11 +741,7 @@ HRESULT WINAPI TwoD::Lock2D(BYTE **scan0, LONG *pitch)
 HRESULT WINAPI TwoD::Unlock2D() { return b->unlock2d(); }
 HRESULT WINAPI TwoD::GetScanline0AndPitch(BYTE **scan0, LONG *pitch)
 {
-    if (!scan0 || !pitch) return E_POINTER;
-    NTSTATUS pst = 0;
-    if (!tt_probe_write_range(scan0, sizeof *scan0, &pst) ||
-        !tt_probe_write_range(pitch, sizeof *pitch, &pst))
-        return E_POINTER;
+    if (!tt_probe_write_obj(scan0) || !tt_probe_write_obj(pitch)) return E_POINTER;
     BYTE *out_scan0 = nullptr;
     LONG out_pitch = 0;
     bool locked = false;
@@ -855,9 +862,7 @@ ULONG WINAPI DxgiIface::AddRef() { return b->AddRef(); }
 ULONG WINAPI DxgiIface::Release() { return b->Release(); }
 HRESULT WINAPI DxgiIface::GetResource(const GUID &iid, void **out)
 {
-    NTSTATUS pst = 0;
-    if (!out || !tt_probe_write_range(out, sizeof(*out), &pst)) return E_POINTER;
-    *out = nullptr;
+    if (!tt_probe_out_ptr(out)) return E_POINTER;
     const GUID *piid = tt_refiid_ptr(iid);
     if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
     GUID g = *piid;
@@ -871,7 +876,7 @@ HRESULT WINAPI DxgiIface::GetUnknown(const GUID &key, const GUID &iid, void **ou
     if (!tt_probe_out_ptr(out)) return E_POINTER;
     GUID k, g;
     if (!tt_probe_guid_ref(key, &k) || !tt_probe_guid_ref(iid, &g)) return E_POINTER;
-    std::shared_ptr<tt::IUnknown> sp;
+    tt::ComBox<tt::IUnknown> sp;
     {
         tt::ScopedLock l(b->lock_);
         for (auto &p : b->private_) if (p.first == k) { sp = p.second; break; }
@@ -885,13 +890,13 @@ HRESULT WINAPI DxgiIface::SetUnknown(const GUID &key, tt::IUnknown *unk)
 {
     GUID k;
     if (!tt_probe_guid_ref(key, &k)) return E_POINTER;
-    std::shared_ptr<tt::IUnknown> incoming;
+    tt::ComBox<tt::IUnknown> incoming;
     if (unk) {
         if (!tt_probe_com_iface(unk, 3, true)) return E_INVALIDARG;
-        { tt::AppCall app; unk->AddRef(); }
-        incoming = std::shared_ptr<tt::IUnknown>(unk, [](tt::IUnknown *p) { tt::com_release_safe(p); });
+        incoming = tt::ComBox<tt::IUnknown>::retain(unk);
+        if (!incoming) return E_OUTOFMEMORY;
     }
-    std::shared_ptr<tt::IUnknown> old;
+    tt::ComBox<tt::IUnknown> old;
     HRESULT res = S_OK;
     {
         tt::ScopedLock l(b->lock_);
@@ -902,8 +907,12 @@ HRESULT WINAPI DxgiIface::SetUnknown(const GUID &key, tt::IUnknown *unk)
                 b->private_.erase(b->private_.begin() + i);
                 break;
             }
-        if (res == S_OK && !old && incoming) b->private_.push_back({ k, std::move(incoming) });
+        if (res == S_OK && !old && incoming) {
+            if (b->private_.size() >= 1024) { old = std::move(incoming); res = E_OUTOFMEMORY; }
+            else b->private_.push_back({ k, std::move(incoming) });
+        }
     }
+    old.reset();
     return res;
 }
 }   /* namespace */
@@ -911,25 +920,28 @@ HRESULT WINAPI DxgiIface::SetUnknown(const GUID &key, tt::IUnknown *unk)
 HRESULT tt_mf_create_dxgi_buffer(tt::IUnknown *surface, UINT sub, bool bottom_up, IMFMediaBuffer_ **out)
 {
     (void)bottom_up;   /* Lock2D returns the top row first either way, as Windows */
+    if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
     if (!surface || !tt_probe_com_iface(surface, 3, true)) return E_INVALIDARG;
     void *tex = nullptr;
     HRESULT hr;
     { tt::AppCall app; hr = surface->QueryInterface(IID_ID3D11Texture2D, &tex); }
     if (hr < 0 || !tex) return hr < 0 ? hr : E_NOINTERFACE;
-    if (!tt_probe_com_iface(tex, 11, false) || !tt_probe_com_iface(tex, 3, true)) { tt::com_release_safe(tt_d3d::unk(tex)); return E_INVALIDARG; }
+    tt::UnwindUndo tex_undo(tex, unwind_d3d_release);
+    if (!tt_probe_com_iface(tex, 11, false) || !tt_probe_com_iface(tex, 3, true)) { tex_undo.end(); tt::com_release_safe(tt_d3d::unk(tex)); return E_INVALIDARG; }
     const void *vtbl = nullptr, *getdesc = nullptr;
     memcpy(&vtbl, tex, sizeof(void *));
     memcpy(&getdesc, static_cast<const uint8_t *>(vtbl) + 10 * sizeof(void *), sizeof(void *));
-    if (!getdesc || !tt_mem_readable(getdesc, 1)) { tt::com_release_safe(tt_d3d::unk(tex)); return E_INVALIDARG; }
+    if (!getdesc || !tt_mem_readable(getdesc, 1)) { tex_undo.end(); tt::com_release_safe(tt_d3d::unk(tex)); return E_INVALIDARG; }
     D3D11_TEXTURE2D_DESC_ d;
     { tt::AppCall app; tt_d3d::tex_desc(tex, &d); }
-    if (!d.Width || !d.Height) { tt::com_release_safe(tt_d3d::unk(tex)); return MF_E_INVALIDMEDIATYPE; }
+    if (!d.Width || !d.Height) { tex_undo.end(); tt::com_release_safe(tt_d3d::unk(tex)); return MF_E_INVALIDMEDIATYPE; }
     UINT levels = d.MipLevels ? d.MipLevels : 1, mip = sub % levels;
     UINT w = mip_dim(d.Width, mip), h = mip_dim(d.Height, mip);
     UINT row_bytes = 0, rows = 0;
-    if (!tt_mf_dxgi_layout(d.Format, w, h, &row_bytes, &rows)) { tt::com_release_safe(tt_d3d::unk(tex)); return MF_E_INVALIDMEDIATYPE; }
+    if (!tt_mf_dxgi_layout(d.Format, w, h, &row_bytes, &rows)) { tex_undo.end(); tt::com_release_safe(tt_d3d::unk(tex)); return MF_E_INVALIDMEDIATYPE; }
     DxgiBuffer *b = new (std::nothrow) DxgiBuffer(tex, sub);
-    if (!b) { tt::com_release_safe(tt_d3d::unk(tex)); return E_OUTOFMEMORY; }
+    if (!b) { tex_undo.end(); tt::com_release_safe(tt_d3d::unk(tex)); return E_OUTOFMEMORY; }
+    tex_undo.end();
     b->row_bytes_ = row_bytes;
     b->rows_ = rows;
     b->planar_ = (d.Format == DXGI_NV12_ || d.Format == DXGI_P010_);
@@ -939,8 +951,7 @@ HRESULT tt_mf_create_dxgi_buffer(tt::IUnknown *surface, UINT sub, bool bottom_up
 
 HRESULT tt_mf_create_d3d12_buffer(tt::IUnknown *resource, UINT sub, UINT w, UINT h, UINT format, IMFMediaBuffer_ **out)
 {
-    if (!out) return E_POINTER;
-    *out = nullptr;
+    if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
     if (!resource) return E_POINTER;
     if (!tt_probe_com_iface(resource, 3, true)) return E_INVALIDARG;
     UINT row_bytes = 0, rows = 0;
@@ -981,10 +992,12 @@ HRESULT tt_mf_texture_pool_buffer(TtTexturePool *p, void *device, UINT w, UINT h
     }
     for (void *t : stale) tt_d3d::release(t);
     if (!tex) { HRESULT hr = tt_d3d::create_tex2d(device, &d, &tex); if (hr < 0 || !tex) return hr < 0 ? hr : E_FAIL; }
+    tt::UnwindUndo tex_undo(tex, unwind_d3d_release);
     HRESULT hr = tt_mf_d3d11_write(tex, 0, data, pitch);
-    if (hr < 0) { tt_d3d::release(tex); return hr; }
+    if (hr < 0) { tex_undo.end(); tt_d3d::release(tex); return hr; }
     DxgiBuffer *b = new (std::nothrow) DxgiBuffer(tex, 0);
-    if (!b) { tt_d3d::release(tex); return E_OUTOFMEMORY; }
+    if (!b) { tex_undo.end(); tt_d3d::release(tex); return E_OUTOFMEMORY; }
+    tex_undo.end();
     b->row_bytes_ = row_bytes;
     b->rows_ = rows;
     b->planar_ = (format == DXGI_NV12_ || format == DXGI_P010_);

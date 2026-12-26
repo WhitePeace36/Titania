@@ -14311,3 +14311,13 @@ src/crt_c99.cpp                      ^test_h14i_crt_1440\b
 src/vcruntime.cpp                    ^test_h14i_crt_1440\b
 src/cxx_eh64.cpp                     ^test_h14i_crt_1440\b
 tests/test_h14i_crt_1440.c           ^test_h14i_crt_1440\b
+# test_h14g_mfcore_1440: Hunt-14 P4A MF-core H14G-9/10/11/12/13/14/30/31/32/33/34/48/49
+src/mfplat.cpp                       ^test_h14g_mfcore_1440\b
+src/mfbuffer.cpp                     ^test_h14g_mfcore_1440\b
+src/mfdxgi.cpp                       ^test_h14g_mfcore_1440\b
+src/mfengine.cpp                     ^test_h14g_mfcore_1440\b
+src/mfsession.cpp                    ^test_h14g_mfcore_1440\b
+src/mfsinks.cpp                      ^test_h14g_mfcore_1440\b
+src/mfplay.cpp                       ^test_h14g_mfcore_1440\b
+src/mfav.cpp                         ^test_h14g_mfcore_1440\b
+tests/test_h14g_mfcore_1440.c        ^test_h14g_mfcore_1440\b

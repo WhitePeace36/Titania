@@ -27,6 +27,7 @@
 #include "mf_attr.h"
 #include "mf_dxva_ifaces.h"
 #include "util/call_refs.h"
+#include "util/guest_copy.h"
 #include "util/unwind_undo.h"
 #include "util/com_box.h"
 #include "util/guest_probe.h"
@@ -821,25 +822,26 @@ public:
             vw_ = w; vh_ = h; par_n_ = pn; par_d_ = pdn; prefer_nv12_ = use_nv12; frame_dur_ = fdur ? fdur : 333333;
         }
         if (video && want_frame && w && h) {
-            IMFMediaType_ *t;
-            tt_mf_create_media_type(&t);
-            t->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-            r->SetStreamSelection(0xFFFFFFFE, FALSE);
-            r->SetStreamSelection(0xFFFFFFFC, TRUE);
-            bool got_nv12 = use_nv12;
-            t->SetGUID(MF_MT_SUBTYPE, got_nv12 ? MFVideoFormat_NV12 : MFVideoFormat_RGB32);
-            HRESULT thr = r->SetCurrentMediaType(0xFFFFFFFC, nullptr, t);
-            if (thr < 0 && got_nv12) {
-                got_nv12 = false;
-                { tt::ScopedLock l(lock_); prefer_nv12_ = false; }
-                t->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
-                thr = r->SetCurrentMediaType(0xFFFFFFFC, nullptr, t);
+            IMFMediaType_ *t = nullptr;
+            if (tt_mf_create_media_type(&t) >= 0 && t) {
+                t->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+                r->SetStreamSelection(0xFFFFFFFE, FALSE);
+                r->SetStreamSelection(0xFFFFFFFC, TRUE);
+                bool got_nv12 = use_nv12;
+                t->SetGUID(MF_MT_SUBTYPE, got_nv12 ? MFVideoFormat_NV12 : MFVideoFormat_RGB32);
+                HRESULT thr = r->SetCurrentMediaType(0xFFFFFFFC, nullptr, t);
+                if (thr < 0 && got_nv12) {
+                    got_nv12 = false;
+                    { tt::ScopedLock l(lock_); prefer_nv12_ = false; }
+                    t->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
+                    thr = r->SetCurrentMediaType(0xFFFFFFFC, nullptr, t);
+                }
+                if (thr >= 0) {
+                    DWORD actual = 0, sflags = 0; LONGLONG ts = 0; IMFSample_ *s = nullptr;
+                    if (r->ReadSample(0xFFFFFFFC, 0, &actual, &sflags, &ts, &s) >= 0 && s) { take_frame(s, ts, got_nv12); s->Release(); }
+                }
+                t->Release();
             }
-            if (thr >= 0) {
-                DWORD actual = 0, sflags = 0; LONGLONG ts = 0; IMFSample_ *s = nullptr;
-                if (r->ReadSample(0xFFFFFFFC, 0, &actual, &sflags, &ts, &s) >= 0 && s) { take_frame(s, ts, got_nv12); s->Release(); }
-            }
-            t->Release();
         }
         r->Release();
         return S_OK;
@@ -1059,17 +1061,24 @@ public:
             } else if (sel && major == MFMediaType_Video && !got_video && vid_ok && mode == MODE_FRAME_SERVER) {
                 bool use_nv12;
                 { tt::ScopedLock l(lock_); use_nv12 = prefer_nv12_; }
-                IMFMediaType_ *t;
-                tt_mf_create_media_type(&t);
-                t->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-                t->SetGUID(MF_MT_SUBTYPE, use_nv12 ? MFVideoFormat_NV12 : MFVideoFormat_RGB32);
-                FrameSink *fs = new FrameSink(this, gen, use_nv12);
-                if (mfapi<HRESULT (WINAPI *)(IMFMediaType_ *, IMFSampleGrabberSinkCallback_ *, IMFActivate_ **)>("mf", "MFCreateSampleGrabberSinkActivate")(t, fs, &act) >= 0) {
-                    got_video = true;
-                    fx = &vid_fx;
+                IMFMediaType_ *t = nullptr;
+                if (tt_mf_create_media_type(&t) >= 0 && t) {
+                    t->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+                    t->SetGUID(MF_MT_SUBTYPE, use_nv12 ? MFVideoFormat_NV12 : MFVideoFormat_RGB32);
+                    FrameSink *fs = new (std::nothrow) FrameSink(this, gen, use_nv12);
+                    if (fs) {
+                        if (mfapi<HRESULT (WINAPI *)(IMFMediaType_ *, IMFSampleGrabberSinkCallback_ *, IMFActivate_ **)>("mf", "MFCreateSampleGrabberSinkActivate")(t, fs, &act) >= 0) {
+                            got_video = true;
+                            fx = &vid_fx;
+                        }
+                        fs->Release();
+                    } else {
+                        hr = E_OUTOFMEMORY;
+                    }
+                    t->Release();
+                } else {
+                    hr = E_OUTOFMEMORY;
                 }
-                fs->Release();
-                t->Release();
             } else if (sel && major == MFMediaType_Video && !got_video && vid_ok && mode == MODE_RENDERING) {
                 if (mfapi<HRESULT (WINAPI *)(HWND, IMFActivate_ **)>("mf", "MFCreateVideoRendererActivate")(hwnd, &act) >= 0) {
                     got_video = true;
@@ -1079,8 +1088,14 @@ public:
             if (!act) { pd->DeselectStream(i); sd->Release(); continue; }
             IMFTopologyNode_ *sn = nullptr, *on = nullptr;
             auto node = mfapi<HRESULT (WINAPI *)(DWORD, IMFTopologyNode_ **)>("mf", "MFCreateTopologyNode");
-            node(MF_TOPOLOGY_SOURCESTREAM_NODE, &sn);
-            node(MF_TOPOLOGY_OUTPUT_NODE, &on);
+            if (node(MF_TOPOLOGY_SOURCESTREAM_NODE, &sn) < 0 || !sn ||
+                node(MF_TOPOLOGY_OUTPUT_NODE, &on) < 0 || !on) {
+                if (sn) sn->Release();
+                if (on) on->Release();
+                act->Release(); sd->Release();
+                hr = E_OUTOFMEMORY;
+                break;
+            }
             sn->SetUnknown(MF_TOPONODE_SOURCE, src);
             sn->SetUnknown(MF_TOPONODE_PRESENTATION_DESCRIPTOR, pd);
             sn->SetUnknown(MF_TOPONODE_STREAM_DESCRIPTOR, sd);
@@ -1111,9 +1126,9 @@ public:
         if (hr >= 0 && !got_audio && !got_video) hr = MF_E_TOPO_UNSUPPORTED;
         if (hr >= 0) hr = mfapi<HRESULT (WINAPI *)(IMFAttributes_ *, IMFMediaSession_ **)>("mf", "MFCreateMediaSession")(nullptr, &s);
         if (hr >= 0) {
-            SessionEvents *ev = new SessionEvents(this, s, gen);
-            hr = s->BeginGetEvent(ev, nullptr);
-            ev->Release();
+            SessionEvents *ev = new (std::nothrow) SessionEvents(this, s, gen);
+            if (!ev) hr = E_OUTOFMEMORY;
+            else { hr = s->BeginGetEvent(ev, nullptr); ev->Release(); }
         }
         if (hr >= 0) hr = s->SetTopology(0, topo);
         IMFClock_ *clk = nullptr; IMFPresentationClock_ *pc = nullptr;
@@ -1492,20 +1507,31 @@ public:
         { tt::ScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; }
         if (!elements) return E_POINTER;
         if (!tt_probe_com_iface(elements, 6, true)) return E_INVALIDARG;
-        DWORD n;
+        DWORD n = 0;
         { tt::AppCall app; n = elements->GetLength(); }
+        if (n > 1024) n = 1024;
+        tt::CallRefs refs;
         for (DWORD i = 0; i < n; i++) {
             BSTR url = nullptr, type = nullptr;
             HRESULT uhr;
             { tt::AppCall app; uhr = elements->GetURL(i, &url); }
             if (uhr < 0 || !url) continue;
+            refs.hold(url, [](void *p) { tt_SysFreeString(static_cast<BSTR>(p)); });
             DWORD can = 1;
             HRESULT thr;
             { tt::AppCall app; thr = elements->GetType(i, &type); }
-            if (thr >= 0 && type && *type) CanPlayType(type, &can);
-            if (type) tt_SysFreeString(type);
-            if (can) { HRESULT hr = SetSource(url); tt_SysFreeString(url); return hr; }
-            tt_SysFreeString(url);
+            if (thr >= 0 && type) {
+                refs.hold(type, [](void *p) { tt_SysFreeString(static_cast<BSTR>(p)); });
+                WCHAR ch = 0;
+                if (tt_peek_copy(&ch, type, sizeof ch) && ch) CanPlayType(type, &can);
+                refs.undo(type);
+            }
+            if (can) {
+                HRESULT hr = SetSource(url);
+                refs.undo(url);
+                return hr;
+            }
+            refs.undo(url);
         }
         tt::ScopedLock l(lock_);   /* nothing playable: the "no source" error */
         net_ = NET_NO_SOURCE; err_code_ = ERR_SRC_NOT_SUPPORTED; err_ext_ = MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
@@ -1523,7 +1549,9 @@ public:
             next = new (std::nothrow) tt_mf_ifaces::ComRef<IMFByteStream_>(bs, false);
             if (!next) { tt::com_release_safe(bs); return E_OUTOFMEMORY; }
         }
-        std::u16string url_copy = url ? std::u16string((const char16_t *)url) : std::u16string();
+        size_t ulen = 0;
+        if (url && !tt_safe_cwcsnlen(url, 32768, &ulen)) return E_POINTER;
+        std::u16string url_copy = url ? std::u16string((const char16_t *)url, ulen) : std::u16string();
         tt_mf_ifaces::ComRef<IMFByteStream_> *drop = nullptr;
         HRESULT res = S_OK;
         {
@@ -1568,7 +1596,8 @@ public:
         {
             tt::ScopedLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
-            r = new TimeRange;
+            r = new (std::nothrow) TimeRange;
+            if (!r) return E_OUTOFMEMORY;
             if (loaded_ && !isnan(duration_)) {
                 if (which == 0 || (which == 2 && seekable_)) r->AddRange(0, duration_);
                 else if (which == 1) { double end = fmax((double)played_end_ / 1e7, current_time_locked()); if (end > 0) r->AddRange(0, end); }
@@ -1645,21 +1674,23 @@ public:
         *answer = 0;
         static thread_local bool in_ext = false;
         if (ext_ref) {
+            tt::CallRefs refs;
+            refs.hold(ext_ref, [](void *p) { static_cast<tt_mf_ifaces::ComRef<tt_mf_ifaces::IMFMediaEngineExtension_> *>(p)->drop(); });
             if (!in_ext) {
-                if (!tt_probe_com_iface(ext_ref->ptr, 4, true)) {
-                    ext_ref->drop();
-                    return E_INVALIDARG;
-                }
+                if (!tt_probe_com_iface(ext_ref->ptr, 4, true)) return E_INVALIDARG;
+                tt::UnwindUndo ext_undo(nullptr, [](void *) { in_ext = false; });
                 in_ext = true;
                 HRESULT ehr;
                 { tt::AppCall app; ehr = ext_ref->ptr->CanPlayType(audio_only, type, answer); }
                 in_ext = false;
-                ext_ref->drop();
+                ext_undo.end();
                 return ehr;
             }
-            ext_ref->drop();
         }
-        if (!type || !*type) return S_OK;
+        if (!type) return S_OK;
+        size_t tlen = 0;
+        if (!tt_safe_cwcsnlen(type, 32768, &tlen)) return E_POINTER;
+        if (!tlen) return S_OK;
         tt::U8 m(type);
         *answer = can_play(m);
         return S_OK;
@@ -2149,10 +2180,16 @@ public:
                     return valid;
                 }
                 if (direct) {
-                    HRESULT hr = tt_mf_d3d11_write(tex, 0, f->px, d.Width);
-                    tt::ScopedLock fl(frame_lock_);
-                    put_frame_locked(f);
-                    return hr;
+                    struct FrameHold { Engine *e; FrameBuf *f; };
+                    FrameHold *fh = new (std::nothrow) FrameHold{ this, f };
+                    if (!fh) { tt::ScopedLock fl(frame_lock_); put_frame_locked(f); return E_OUTOFMEMORY; }
+                    tt::CallRefs frefs;
+                    frefs.hold(fh, [](void *p) {
+                        auto *x = static_cast<FrameHold *>(p);
+                        { tt::ScopedLock fl(x->e->frame_lock_); x->e->put_frame_locked(x->f); }
+                        delete x;
+                    });
+                    return tt_mf_d3d11_write(tex, 0, f->px, d.Width);
                 }
 #ifdef TT_HAVE_FFMPEG
                 if (nv12_scale && tt_av_load()) {
@@ -2270,13 +2307,15 @@ public:
         IWICBitmapLock_ *lk = nullptr;
         { tt::AppCall app; hr = bmp->Lock(&rc, WICBitmapLockWrite, &lk); }
         if (hr < 0 || !lk) { give_back(img_, pic); return hr < 0 ? hr : E_FAIL; }
-        if (!tt_probe_com_iface(lk, 6, true)) { tt::com_release_safe(lk); give_back(img_, pic); return E_INVALIDARG; }
+        tt::CallRefs refs;
+        refs.hold(lk, [](void *p) { tt::com_release_safe(static_cast<IWICBitmapLock_ *>(p)); });
+        if (!tt_probe_com_iface(lk, 6, true)) { give_back(img_, pic); return E_INVALIDARG; }
         UINT stride = 0, size = 0; BYTE *p = nullptr;
         { tt::AppCall app; hr = lk->GetStride(&stride); }
         if (hr >= 0) { tt::AppCall app; hr = lk->GetDataPointer(&size, &p); }
         if (hr >= 0 && (!p || stride < w * 4 || (h > 0 && ((size_t)size < (size_t)stride * (h - 1) + w * 4 || !tt_mem_writable(p, (size_t)stride * (h - 1) + w * 4))))) hr = E_FAIL;
         if (hr >= 0) for (UINT y = 0; y < h; y++) memcpy(p + (size_t)y * stride, pic.data() + (size_t)y * w * 4, (size_t)w * 4);
-        tt::com_release_safe(lk);
+        refs.undo(lk);
         give_back(img_, pic);
         return hr;
     }
@@ -2295,24 +2334,23 @@ public:
         MFVideoNormalizedRect_ src_c;
         RECT dst_c;
         MFARGB_ border_c;
-        if (src) { src_c = *src; src = &src_c; }
-        if (dst) { dst_c = *dst; dst = &dst_c; }
-        if (border) { border_c = *border; border = &border_c; }
+        if (src) { if (!tt_peek_copy(&src_c, src, sizeof src_c)) return E_POINTER; src = &src_c; }
+        if (dst) { if (!tt_peek_copy(&dst_c, dst, sizeof dst_c)) return E_POINTER; dst = &dst_c; }
+        if (border) { if (!tt_peek_copy(&border_c, border, sizeof border_c)) return E_POINTER; border = &border_c; }
+        tt::CallRefs refs;
         void *tex = nullptr;
         HRESULT qhr;
         { tt::AppCall app; qhr = surface->QueryInterface(IID_ID3D11Texture2D, &tex); }
         if (qhr >= 0 && tex) {
-            HRESULT hr = to_texture(tex, src, dst, border);
-            tt::com_release_safe(tt_d3d::unk(tex));
-            return hr;
+            refs.hold(tex, [](void *p) { tt::com_release_safe(tt_d3d::unk(p)); });
+            return to_texture(tex, src, dst, border);
         }
         IWICBitmap_ *bmp = nullptr;
         if (dxgi) return E_NOINTERFACE;   /* no WIC with a DXGI manager, as Windows */
         { tt::AppCall app; qhr = surface->QueryInterface(IID_IWICBitmap, (void **)&bmp); }
         if (qhr < 0 || !bmp) return E_NOINTERFACE;
-        HRESULT hr = to_wic(bmp, src, dst, border);
-        tt::com_release_safe(bmp);
-        return hr;
+        refs.hold(bmp, [](void *p) { tt::com_release_safe(static_cast<IWICBitmap_ *>(p)); });
+        return to_wic(bmp, src, dst, border);
     }
 
     /* ---- IMFMediaEngineEx ---- */
@@ -2657,8 +2695,7 @@ public:
     }
     HRESULT WINAPI CreateInstance(DWORD flags, IMFAttributes_ *attrs, IMFMediaEngine_ **out) override
     {
-        if (!attrs || !out) return E_POINTER;
-        *out = nullptr;
+        if (!attrs || !tt_probe_out_ptr((void **)out)) return E_POINTER;
         if (!tt_probe_com_iface(attrs, 18, true)) return E_INVALIDARG;
         IMFMediaEngineNotify_ *cb = nullptr;
         HRESULT hr;
@@ -2667,7 +2704,15 @@ public:
         if (!cb || !tt_probe_com_iface(cb, 4, true)) { tt::com_release_safe(cb); return E_INVALIDARG; }
         Engine *e = new (std::nothrow) Engine;
         if (!e) { tt::com_release_safe(cb); return E_OUTOFMEMORY; }
+        tt::CallRefs refs;
+        refs.hold(e, [](void *p) {
+            auto *x = static_cast<Engine *>(p);
+            x->shutdown_ = x->worker_done_ = true;
+            x->app_refs_ = 1;
+            x->Release();
+        });
         e->notify_ = Engine::hold_notify(cb);
+        if (!e->notify_) return E_OUTOFMEMORY;
         e->flags_ = flags;
         e->real_time_ = flags & CREATE_REAL_TIME;
         e->muted_ = flags & CREATE_FORCEMUTE;
@@ -2679,7 +2724,10 @@ public:
             tt::AppCall app;
             dhr = attrs->GetUnknown(MF_MEDIA_ENGINE_DXGI_MANAGER, IID_IMFDXGIDeviceManager, (void **)&dxgi);
         }
-        if (dhr >= 0 && dxgi && tt_probe_com_iface(dxgi, 3, true)) e->dxgi_ = dxgi;
+        if (dhr >= 0 && dxgi) {
+            if (tt_probe_com_iface(dxgi, 3, true)) e->dxgi_ = dxgi;
+            else tt::com_release_safe(dxgi);
+        }
         tt_mf_ifaces::IMFMediaEngineExtension_ *ext_raw = nullptr;
         HRESULT ehr;
         { tt::AppCall app; ehr = attrs->GetUnknown(tt_mf_ifaces::MF_MEDIA_ENGINE_EXTENSION_, tt_mf_ifaces::IID_IMFMediaEngineExtension, (void **)&ext_raw); }
@@ -2688,6 +2736,8 @@ public:
                 auto *er = new (std::nothrow) tt_mf_ifaces::ComRef<tt_mf_ifaces::IMFMediaEngineExtension_>(ext_raw, false);
                 if (er) e->ext_ = er;
                 else { tt::AppCall app; ext_raw->Release(); }
+            } else {
+                tt::com_release_safe(ext_raw);
             }
         }
         {
@@ -2733,11 +2783,9 @@ public:
         e->ref();   /* the worker's */
         if (!tt_mf_thread(Engine::worker_main, e)) {
             e->unref();
-            e->shutdown_ = e->worker_done_ = true;
-            e->app_refs_ = 1;
-            e->Release();
             return E_OUTOFMEMORY;
         }
+        refs.give(e);
         *out = e;
         return S_OK;
     }
@@ -2778,7 +2826,8 @@ ULONG WINAPI ClassFactory2Iface::Release() { return cf_->Release(); }
 
 HRESULT create_factory(const GUID &iid, void **out)
 {
-    ClassFactory *f = new ClassFactory;
+    ClassFactory *f = new (std::nothrow) ClassFactory;
+    if (!f) { if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr; return E_OUTOFMEMORY; }
     HRESULT hr = f->QueryInterface(iid, out);
     f->Release();
     return hr;

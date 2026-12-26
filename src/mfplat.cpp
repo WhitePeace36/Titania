@@ -18,6 +18,10 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
+#include "util/try_alloc.h"
+#include "util/unwind_undo.h"
+#include <errno.h>
+#include <limits.h>
 #include <pthread.h>
 #include <deque>
 #include <math.h>
@@ -134,10 +138,14 @@ public:
         if (ua == ub) {
             bool same = !ua;
             if (ua && la == lb) {
-                std::vector<BYTE> x(la ? la : 1), y(lb ? lb : 1);
-                GetBlob(MF_MT_USER_DATA, x.data(), la, nullptr);
-                { tt::AppCall app; other->GetBlob(MF_MT_USER_DATA, y.data(), lb, nullptr); }
-                same = !memcmp(x.data(), y.data(), la);
+                BYTE *x = (BYTE *)malloc(la ? la : 1), *y = (BYTE *)malloc(lb ? lb : 1);
+                if (!x || !y) { free(x); free(y); return E_OUTOFMEMORY; }
+                tt::CallRefs refs;
+                refs.hold(x, free);
+                refs.hold(y, free);
+                GetBlob(MF_MT_USER_DATA, x, la, nullptr);
+                { tt::AppCall app; other->GetBlob(MF_MT_USER_DATA, y, lb, nullptr); }
+                same = !memcmp(x, y, la);
             }
             if (same) *flags |= 8;   /* FORMAT_USER_DATA */
         }
@@ -826,14 +834,16 @@ static WINAPI HRESULT tt_MFCreatePathFromURL(const WCHAR *url, WCHAR **ret_path)
     HRESULT hr = pcfu(url, stack_buf, &len, 0);
     if (hr == E_POINTER && len > 0) {
         if (len > 0x7FFFFFFEu / sizeof(WCHAR)) return E_OUTOFMEMORY;
-        std::vector<WCHAR> big(len);
+        WCHAR *big = (WCHAR *)malloc((size_t)len * sizeof(WCHAR));
+        if (!big) return E_OUTOFMEMORY;
         DWORD cap = len;
-        hr = pcfu(url, big.data(), &cap, 0);
-        if (hr < 0) return hr;
-        if (cap >= len) return E_FAIL;
+        hr = pcfu(url, big, &cap, 0);
+        if (hr < 0) { free(big); return hr; }
+        if (cap >= len) { free(big); return E_FAIL; }
         WCHAR *out = (WCHAR *)tt_CoTaskMemAlloc(((size_t)cap + 1) * sizeof(WCHAR));
-        if (!out) return E_OUTOFMEMORY;
-        memcpy(out, big.data(), ((size_t)cap + 1) * sizeof(WCHAR));
+        if (!out) { free(big); return E_OUTOFMEMORY; }
+        memcpy(out, big, ((size_t)cap + 1) * sizeof(WCHAR));
+        free(big);
         *ret_path = out;
         return S_OK;
     }
@@ -1330,7 +1340,11 @@ static WINAPI HRESULT tt_MFCreateWaveFormatExFromMFMediaType(IMFMediaType_ *type
     } else {
         w->wFormatTag = (WORD)sub.d1;
         w->cbSize = (WORD)user;
-        if (user) { tt::AppCall app; type->GetBlob(MF_MT_USER_DATA, (BYTE *)(w + 1), user, nullptr); }
+        if (user) {
+            tt::UnwindUndo w_undo(w, [](void *p) { tt_CoTaskMemFree(p); });
+            { tt::AppCall app; type->GetBlob(MF_MT_USER_DATA, (BYTE *)(w + 1), user, nullptr); }
+            w_undo.end();
+        }
     }
     *out = w;
     if (size) *size = n;
@@ -1378,6 +1392,16 @@ static WINAPI HRESULT tt_MFTRegister(GUID clsid, GUID category, const WCHAR *nam
                                      UINT nout, const MFT_REGISTER_TYPE_INFO_ *out, IMFAttributes_ *attrs)
 {
     (void)attrs;
+    size_t name_len = 0, in_bytes = 0, out_bytes = 0;
+    if (name && !tt_safe_cwcsnlen(name, 32768, &name_len)) return E_POINTER;
+    if (nin && in) {
+        if (!tt::checked_mul((size_t)nin, sizeof(*in), &in_bytes) || in_bytes > UINT32_MAX) return E_INVALIDARG;
+        if (!tt_mem_readable(in, in_bytes)) return E_POINTER;
+    }
+    if (nout && out) {
+        if (!tt::checked_mul((size_t)nout, sizeof(*out), &out_bytes) || out_bytes > UINT32_MAX) return E_INVALIDARG;
+        if (!tt_mem_readable(out, out_bytes)) return E_POINTER;
+    }
     typedef LONG (WINAPI *create_t)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *);
     typedef LONG (WINAPI *set_t)(HANDLE, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD);
     typedef LONG (WINAPI *close_t)(HANDLE);
@@ -1391,9 +1415,9 @@ static WINAPI HRESULT tt_MFTRegister(GUID clsid, GUID category, const WCHAR *nam
     if (cr) return (cr == 5 || cr == 19) ? (HRESULT)0x80070005 : (HRESULT)(0x80070000 | (cr & 0xFFFF));   /* E_ACCESSDENIED on ro/denied HKLM */
     static const WCHAR in_types[] = { 'I', 'n', 'p', 'u', 't', 'T', 'y', 'p', 'e', 's', 0 }, out_types[] = { 'O', 'u', 't', 'p', 'u', 't', 'T', 'y', 'p', 'e', 's', 0 },
                        flagsv[] = { 'M', 'F', 'T', 'F', 'l', 'a', 'g', 's', 0 };
-    if (name) setv(k, nullptr, 0, 1 /* REG_SZ */, (const BYTE *)name, (DWORD)(tt_wcslen(name) + 1) * 2);
-    if (nin && in) setv(k, in_types, 0, 3 /* REG_BINARY */, (const BYTE *)in, nin * (DWORD)sizeof *in);
-    if (nout && out) setv(k, out_types, 0, 3, (const BYTE *)out, nout * (DWORD)sizeof *out);
+    if (name) setv(k, nullptr, 0, 1 /* REG_SZ */, (const BYTE *)name, (DWORD)((name_len + 1) * sizeof(WCHAR)));
+    if (nin && in) setv(k, in_types, 0, 3 /* REG_BINARY */, (const BYTE *)in, (DWORD)in_bytes);
+    if (nout && out) setv(k, out_types, 0, 3, (const BYTE *)out, (DWORD)out_bytes);
     setv(k, flagsv, 0, 4 /* REG_DWORD */, (const BYTE *)&flags, 4);
     closek(k);
     reg_path(clsid, path, 512, "Software\\Classes\\MediaFoundation\\Transforms\\Categories", &category);
@@ -1414,6 +1438,7 @@ static WINAPI HRESULT tt_MFTUnregister(GUID clsid)
 
 namespace {
 class LegacyBuffer final : public tt::Com<LegacyBuffer, IMediaBuffer_> {
+    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     IMFMediaBuffer_ *buf_; DWORD offset_;
     BYTE *locked_ = nullptr;
     bool is_locked_ = false;
@@ -1423,6 +1448,7 @@ public:
     {
         if (is_locked_ && tt_probe_com_iface(buf_, 5, true)) { tt::AppCall app; buf_->Unlock(); }
         tt::com_release_safe(buf_);
+        pthread_mutex_destroy(&lock_);
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -1456,13 +1482,33 @@ public:
         if (!data && !len) return E_POINTER;
         if (data) *data = nullptr;
         if (len) *len = 0;
-        if (data && !is_locked_) {
-            BYTE *p = nullptr;
-            HRESULT hr;
-            { tt::AppCall app; hr = buf_->Lock(&p, nullptr, nullptr); }
-            if (hr < 0) return hr;
-            locked_ = p;
-            is_locked_ = true;
+        BYTE *base = nullptr;
+        if (data) {
+            bool already = false;
+            {
+                tt::ScopedLock l(lock_);
+                already = is_locked_;
+                base = locked_;
+            }
+            if (!already) {
+                BYTE *p = nullptr;
+                HRESULT hr;
+                { tt::AppCall app; hr = buf_->Lock(&p, nullptr, nullptr); }
+                if (hr < 0) return hr;
+                bool extra = false;
+                {
+                    tt::ScopedLock l(lock_);
+                    if (!is_locked_) {
+                        locked_ = p;
+                        is_locked_ = true;
+                        base = p;
+                    } else {
+                        base = locked_;
+                        extra = true;
+                    }
+                }
+                if (extra && tt_probe_com_iface(buf_, 5, true)) { tt::AppCall app; buf_->Unlock(); }
+            }
         }
         DWORD cur = 0;
         if (len) {
@@ -1471,8 +1517,8 @@ public:
             if (hr < 0) return hr;
         }
         if (data) {
-            if (!locked_ && offset_) return E_INVALIDARG;
-            *data = locked_ + offset_;
+            if (!base && offset_) return E_INVALIDARG;
+            *data = base + offset_;
         }
         if (len) *len = cur > offset_ ? cur - offset_ : 0;
         return S_OK;
@@ -1483,12 +1529,15 @@ static WINAPI HRESULT tt_MFCreateLegacyMediaBufferOnMFMediaBuffer(IMFSample_ *sa
 {
     (void)sample;
     if (!buf || !out) return E_INVALIDARG;
+    if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
     if (!tt_probe_com_iface(buf, 8, true)) return E_INVALIDARG;
     DWORD max = 0;
-    { tt::AppCall app; buf->GetMaxLength(&max); }
+    HRESULT hr;
+    { tt::AppCall app; hr = buf->GetMaxLength(&max); }
+    if (hr < 0) return hr;
     if (offset > max) return E_INVALIDARG;
     LegacyBuffer *lb = new (std::nothrow) LegacyBuffer(buf, offset);
-    if (!lb) { *out = nullptr; return E_OUTOFMEMORY; }
+    if (!lb) return E_OUTOFMEMORY;
     *out = lb;
     return S_OK;
 }
@@ -1599,7 +1648,9 @@ static WINAPI HRESULT tt_MFSerializeAttributesToStream(IMFAttributes_ *attr, DWO
     if (options & ~MF_ATTR_SER_UNKNOWN_BYREF) return E_INVALIDARG;
     if (!tt_probe_com_iface(attr, 32, true) || !tt_probe_com_iface(stm, 5, true)) return E_INVALIDARG;
 
-    struct SerItem { GUID key; uint32_t vt; std::vector<BYTE> data; tt::ComPtr<tt::IUnknown> unk; };
+    struct SerItem {
+        GUID key; uint32_t vt; tt::TryBuf data; tt::ComPtr<tt::IUnknown> unk;
+    };
     struct SerState {
         std::vector<SerItem> items;
         std::vector<tt::ComPtr<tt::IUnknown>> deferred_release;
@@ -1607,7 +1658,10 @@ static WINAPI HRESULT tt_MFSerializeAttributesToStream(IMFAttributes_ *attr, DWO
         ~SerState()
         {
             if (marshaled_live)
-                for (const auto &it : items) if (it.vt == VT_UNKNOWN && !it.data.empty()) release_marshaled_unk(it.data);
+                for (const auto &it : items) if (it.vt == VT_UNKNOWN && it.data.size() >= 4) {
+                    std::vector<BYTE> tmp((const BYTE *)it.data.data(), (const BYTE *)it.data.data() + it.data.size());
+                    release_marshaled_unk(tmp);
+                }
         }
     };
     tt::CallRefs refs;
@@ -1625,7 +1679,6 @@ static WINAPI HRESULT tt_MFSerializeAttributesToStream(IMFAttributes_ *attr, DWO
     if (hr < 0) return hr;
     if (total > MF_ATTR_SER_MAX_ITEMS) return E_FAIL;
 
-    st->items.reserve(total);
     for (UINT i = 0; i < total && hr >= 0; i++) {
         GUID key = {};
         PROPVARIANT pv = {};
@@ -1638,23 +1691,19 @@ static WINAPI HRESULT tt_MFSerializeAttributesToStream(IMFAttributes_ *attr, DWO
         bool clear_pv = true;
         switch (pv.vt) {
         case VT_UI4:
-            it.data.resize(4);
-            memcpy(it.data.data(), &pv.ulVal, 4);
+            if (!it.data.append(&pv.ulVal, 4)) { hr = E_OUTOFMEMORY; keep = false; }
             break;
         case VT_UI8:
-            it.data.resize(8);
-            memcpy(it.data.data(), &pv.uhVal, 8);
+            if (!it.data.append(&pv.uhVal, 8)) { hr = E_OUTOFMEMORY; keep = false; }
             break;
         case VT_R8:
-            it.data.resize(8);
-            memcpy(it.data.data(), &pv.dblVal, 8);
+            if (!it.data.append(&pv.dblVal, 8)) { hr = E_OUTOFMEMORY; keep = false; }
             break;
         case VT_CLSID: {
             if (!pv.puuid) { keep = false; break; }
             GUID g = {};
             if (!tt_peek_copy(&g, pv.puuid, 16)) { hr = E_INVALIDARG; keep = false; clear_pv = false; break; }
-            it.data.resize(16);
-            memcpy(it.data.data(), &g, 16);
+            if (!it.data.append(&g, 16)) { hr = E_OUTOFMEMORY; keep = false; }
             break;
         }
         case VT_LPWSTR: {
@@ -1670,13 +1719,16 @@ static WINAPI HRESULT tt_MFSerializeAttributesToStream(IMFAttributes_ *attr, DWO
             }
             size_t cb = (wlen + 1) * sizeof(WCHAR);
             uint32_t cb32 = (uint32_t)cb;
-            it.data.resize(size_t(4) + cb);
-            memcpy(it.data.data(), &cb32, 4);
-            if (wlen && !tt_peek_copy(it.data.data() + 4, pv.pwszVal, wlen * sizeof(WCHAR))) {
-                hr = E_INVALIDARG; keep = false; clear_pv = false; break;
+            BYTE *tmp = (BYTE *)malloc(size_t(4) + cb);
+            if (!tmp) { hr = E_OUTOFMEMORY; keep = false; break; }
+            memcpy(tmp, &cb32, 4);
+            if (wlen && !tt_peek_copy(tmp + 4, pv.pwszVal, wlen * sizeof(WCHAR))) {
+                free(tmp); hr = E_INVALIDARG; keep = false; clear_pv = false; break;
             }
             WCHAR nul = 0;
-            memcpy(it.data.data() + 4 + wlen * sizeof(WCHAR), &nul, sizeof(WCHAR));
+            memcpy(tmp + 4 + wlen * sizeof(WCHAR), &nul, sizeof(WCHAR));
+            if (!it.data.append(tmp, size_t(4) + cb)) { hr = E_OUTOFMEMORY; keep = false; }
+            free(tmp);
             break;
         }
         case VT_VECTOR | VT_UI1: {
@@ -1691,11 +1743,14 @@ static WINAPI HRESULT tt_MFSerializeAttributesToStream(IMFAttributes_ *attr, DWO
                 hr = E_INVALIDARG; keep = false; clear_pv = false; break;
             }
             size_t cb = cb32;
-            it.data.resize(size_t(4) + cb);
-            memcpy(it.data.data(), &cb32, 4);
-            if (cb && !tt_peek_copy(it.data.data() + 4, pv.blob.pBlobData, cb)) {
-                hr = E_INVALIDARG; keep = false; clear_pv = false; break;
+            BYTE *tmp = (BYTE *)malloc(size_t(4) + cb);
+            if (!tmp) { hr = E_OUTOFMEMORY; keep = false; break; }
+            memcpy(tmp, &cb32, 4);
+            if (cb && !tt_peek_copy(tmp + 4, pv.blob.pBlobData, cb)) {
+                free(tmp); hr = E_INVALIDARG; keep = false; clear_pv = false; break;
             }
+            if (!it.data.append(tmp, size_t(4) + cb)) { hr = E_OUTOFMEMORY; keep = false; }
+            free(tmp);
             break;
         }
         case VT_UNKNOWN:
@@ -1737,15 +1792,20 @@ static WINAPI HRESULT tt_MFSerializeAttributesToStream(IMFAttributes_ *attr, DWO
             if (hr >= 0 && (end == 0 || end > MF_ATTR_SER_MAX_BYTES)) hr = E_FAIL;
             if (hr >= 0) {
                 uint32_t cb32 = (uint32_t)end;
-                it.data.resize(size_t(4) + (size_t)cb32);
-                memcpy(it.data.data(), &cb32, 4);
-                hr = ms->Seek(0, 0 /* STREAM_SEEK_SET */, nullptr);
-                if (hr >= 0) hr = stm_read_all(ms, it.data.data() + 4, cb32);
+                BYTE *tmp = (BYTE *)malloc(size_t(4) + (size_t)cb32);
+                if (!tmp) { hr = E_OUTOFMEMORY; }
+                else {
+                    memcpy(tmp, &cb32, 4);
+                    hr = ms->Seek(0, 0 /* STREAM_SEEK_SET */, nullptr);
+                    if (hr >= 0) hr = stm_read_all(ms, tmp + 4, cb32);
+                    if (hr >= 0 && !it.data.append(tmp, size_t(4) + (size_t)cb32)) hr = E_OUTOFMEMORY;
+                    free(tmp);
+                }
                 if (hr < 0) {
                     ms->Seek(0, 0, nullptr);
                     static const co_release_marshal_t co_rel = (co_release_marshal_t)tt_builtin_lookup("ole32", "CoReleaseMarshalData");
                     if (co_rel) co_rel(ms);
-                    it.data.clear();
+                    it.data.drop_front(it.data.size());
                 }
             }
         }
@@ -1760,7 +1820,7 @@ static WINAPI HRESULT tt_MFSerializeAttributesToStream(IMFAttributes_ *attr, DWO
             const auto &it = st->items[i];
             hr = stm_write_all(stm, &it.key, sizeof(GUID));
             if (hr >= 0) hr = stm_write_all(stm, &it.vt, sizeof(it.vt));
-            if (hr >= 0 && !it.data.empty()) hr = stm_write_all(stm, it.data.data(), (ULONG)it.data.size());
+            if (hr >= 0 && it.data.size()) hr = stm_write_all(stm, it.data.data(), (ULONG)it.data.size());
         }
         if (hr >= 0) st->marshaled_live = false;
     }
@@ -1787,15 +1847,21 @@ static WINAPI HRESULT tt_MFDeserializeAttributesFromStream(IMFAttributes_ *attr,
         ULONGLONG u64 = 0;
         double dbl = 0;
         GUID guid = {};
-        std::vector<WCHAR> wstr;
-        std::vector<BYTE> blob;
+        WCHAR *wstr = nullptr;
+        BYTE *blob = nullptr;
+        uint32_t blob_len = 0;
         tt::ComPtr<tt::IUnknown> unk;
+        DeserItem() = default;
+        DeserItem(DeserItem &&o) noexcept
+            : key(o.key), vt(o.vt), u32(o.u32), u64(o.u64), dbl(o.dbl), guid(o.guid),
+              wstr(o.wstr), blob(o.blob), blob_len(o.blob_len), unk(std::move(o.unk))
+        { o.wstr = nullptr; o.blob = nullptr; o.blob_len = 0; }
+        ~DeserItem() { free(wstr); free(blob); }
     };
     tt::CallRefs refs;
     auto *items = new (std::nothrow) std::vector<DeserItem>();
     if (!items) return E_OUTOFMEMORY;
     refs.hold(items, [](void *p) { delete static_cast<std::vector<DeserItem> *>(p); });
-    items->reserve(hdr[1]);
     for (uint32_t i = 0; i < hdr[1] && hr >= 0; i++) {
         DeserItem it;
         hr = stm_read_all(stm, &it.key, sizeof it.key);
@@ -1820,9 +1886,10 @@ static WINAPI HRESULT tt_MFDeserializeAttributesFromStream(IMFAttributes_ *attr,
             hr = stm_read_all(stm, &cb, 4);
             if (hr < 0) break;
             if (cb < 2 || (cb & 1) || cb > MF_ATTR_SER_MAX_BYTES) { hr = E_FAIL; break; }
-            it.wstr.resize(cb / 2);
-            hr = stm_read_all(stm, it.wstr.data(), cb);
-            if (hr >= 0) it.wstr.back() = 0;
+            it.wstr = (WCHAR *)malloc(cb);
+            if (!it.wstr) { hr = E_OUTOFMEMORY; break; }
+            hr = stm_read_all(stm, it.wstr, cb);
+            if (hr >= 0) it.wstr[cb / 2 - 1] = 0;
             break;
         }
         case VT_VECTOR | VT_UI1: {
@@ -1830,8 +1897,12 @@ static WINAPI HRESULT tt_MFDeserializeAttributesFromStream(IMFAttributes_ *attr,
             hr = stm_read_all(stm, &cb, 4);
             if (hr < 0) break;
             if (cb > MF_ATTR_SER_MAX_BYTES) { hr = E_FAIL; break; }
-            it.blob.resize(cb);
-            if (cb) hr = stm_read_all(stm, it.blob.data(), cb);
+            if (cb) {
+                it.blob = (BYTE *)malloc(cb);
+                if (!it.blob) { hr = E_OUTOFMEMORY; break; }
+                it.blob_len = cb;
+                hr = stm_read_all(stm, it.blob, cb);
+            }
             break;
         }
         case VT_UNKNOWN: {
@@ -1840,22 +1911,30 @@ static WINAPI HRESULT tt_MFDeserializeAttributesFromStream(IMFAttributes_ *attr,
             hr = stm_read_all(stm, &cb, 4);
             if (hr < 0) break;
             if (cb == 0 || cb > MF_ATTR_SER_MAX_BYTES) { hr = E_FAIL; break; }
-            std::vector<BYTE> mb(cb);
-            hr = stm_read_all(stm, mb.data(), cb);
-            if (hr < 0) break;
-            static const co_unmarshal_t co_unmarshal = (co_unmarshal_t)tt_builtin_lookup("ole32", "CoUnmarshalInterface");
-            if (!co_unmarshal) { hr = E_FAIL; break; }
-            IStream_ *ms = tt_create_memory_stream();
-            if (!ms) { hr = E_OUTOFMEMORY; break; }
-            refs.hold(ms);
-            hr = stm_write_all(ms, mb.data(), cb);
-            tt::IUnknown *u = nullptr;
+            BYTE *mb = (BYTE *)malloc(cb);
+            if (!mb) { hr = E_OUTOFMEMORY; break; }
+            refs.hold(mb, free);
+            hr = stm_read_all(stm, mb, cb);
             if (hr >= 0) {
-                ms->Seek(0, 0 /* STREAM_SEEK_SET */, nullptr);
-                hr = co_unmarshal(ms, IID_IUnknown, (void **)&u);
+                static const co_unmarshal_t co_unmarshal = (co_unmarshal_t)tt_builtin_lookup("ole32", "CoUnmarshalInterface");
+                if (!co_unmarshal) { hr = E_FAIL; }
+                else {
+                    IStream_ *ms = tt_create_memory_stream();
+                    if (!ms) { hr = E_OUTOFMEMORY; }
+                    else {
+                        refs.hold(ms);
+                        hr = stm_write_all(ms, mb, cb);
+                        tt::IUnknown *u = nullptr;
+                        if (hr >= 0) {
+                            ms->Seek(0, 0 /* STREAM_SEEK_SET */, nullptr);
+                            hr = co_unmarshal(ms, IID_IUnknown, (void **)&u);
+                        }
+                        refs.undo(ms);
+                        if (hr >= 0) it.unk = tt::ComPtr<tt::IUnknown>(u);
+                    }
+                }
             }
-            refs.undo(ms);
-            if (hr >= 0) it.unk = tt::ComPtr<tt::IUnknown>(u);
+            refs.undo(mb);
             break;
         }
         default:
@@ -1878,8 +1957,8 @@ static WINAPI HRESULT tt_MFDeserializeAttributesFromStream(IMFAttributes_ *attr,
             case VT_UI8: hr = attr->SetUINT64(it.key, it.u64); break;
             case VT_R8: hr = attr->SetDouble(it.key, it.dbl); break;
             case VT_CLSID: hr = attr->SetGUID(it.key, it.guid); break;
-            case VT_LPWSTR: hr = attr->SetString(it.key, it.wstr.data()); break;
-            case VT_VECTOR | VT_UI1: hr = attr->SetBlob(it.key, it.blob.empty() ? (const BYTE *)"" : it.blob.data(), (UINT)it.blob.size()); break;
+            case VT_LPWSTR: hr = attr->SetString(it.key, it.wstr); break;
+            case VT_VECTOR | VT_UI1: hr = attr->SetBlob(it.key, it.blob_len ? it.blob : (const BYTE *)"", it.blob_len); break;
             case VT_UNKNOWN: hr = attr->SetUnknown(it.key, it.unk.get()); break;
             }
             if (hr < 0) break;
@@ -1920,16 +1999,35 @@ static HRESULT pv_to_i64(const PROPVARIANT *p, LONGLONG *out, bool *unsigned_big
     case VT_BOOL: *out = p->boolVal; return S_OK;
     case VT_R4: case VT_R8: {
         double d = p->vt == VT_R4 ? p->fltVal : p->dblVal;
-        if (d >= 9.2233720368547758e18 || d < -9.2233720368547758e18) return (HRESULT)0x80070216;   /* HRESULT_FROM_WIN32(ERROR_ARITHMETIC_OVERFLOW) */
+        if (isnan(d) || d >= 9.2233720368547758e18 || d < -9.2233720368547758e18) return (HRESULT)0x80070216;   /* HRESULT_FROM_WIN32(ERROR_ARITHMETIC_OVERFLOW) */
         *out = (LONGLONG)llround(d);
         return S_OK;
     }
     case VT_LPWSTR:
     case VT_BSTR: {
-        if (!p->pwszVal) return (HRESULT)0x80028ca0;   /* TYPE_E_TYPEMISMATCH */
-        char *s = tt_w2u(p->pwszVal, -1), *end = nullptr;
+        size_t wlen = 0;
+        if (!p->pwszVal || !tt_safe_cwcsnlen(p->pwszVal, 512, &wlen)) return (HRESULT)0x80028ca0;   /* TYPE_E_TYPEMISMATCH */
+        char *s = tt_w2u(p->pwszVal, (int)wlen), *end = nullptr;
+        if (!s) return E_OUTOFMEMORY;
+        errno = 0;
         long long v = strtoll(s, &end, 10);
+        int er = errno;
         bool ok = end && end != s && !*end;
+        if (ok && er == ERANGE) {
+            if (v == LLONG_MAX) {
+                char *end2 = nullptr;
+                errno = 0;
+                unsigned long long uv = strtoull(s, &end2, 10);
+                if (errno == 0 && end2 && end2 != s && !*end2) {
+                    free(s);
+                    *out = (LONGLONG)uv;
+                    *unsigned_big = true;
+                    return S_OK;
+                }
+            }
+            free(s);
+            return (HRESULT)0x80070216;
+        }
         free(s);
         if (!ok) return (HRESULT)0x80028ca0;   /* TYPE_E_TYPEMISMATCH */
         *out = v;
@@ -1940,7 +2038,7 @@ static HRESULT pv_to_i64(const PROPVARIANT *p, LONGLONG *out, bool *unsigned_big
 }
 static WINAPI HRESULT tt_PropVariantToInt64(const PROPVARIANT *p, LONGLONG *out)
 {
-    if (!p || !out) return E_INVALIDARG;
+    if (!p || !out || !tt_mem_readable(p, sizeof(*p)) || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     *out = 0;
     bool big; LONGLONG v;
     HRESULT hr = pv_to_i64(p, &v, &big);
@@ -1951,19 +2049,19 @@ static WINAPI HRESULT tt_PropVariantToInt64(const PROPVARIANT *p, LONGLONG *out)
 }
 static WINAPI HRESULT tt_PropVariantToUInt64(const PROPVARIANT *p, ULONGLONG *out)
 {
-    if (!p || !out) return E_INVALIDARG;
+    if (!p || !out || !tt_mem_readable(p, sizeof(*p)) || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     *out = 0;
     if (p->vt == VT_UI8) { *out = p->uhVal; return S_OK; }
     bool big; LONGLONG v;
     HRESULT hr = pv_to_i64(p, &v, &big);
     if (hr < 0) return hr;
-    if (v < 0) return (HRESULT)0x80070216;
+    if (!big && v < 0) return (HRESULT)0x80070216;
     *out = (ULONGLONG)v;
     return S_OK;
 }
 static WINAPI HRESULT tt_PropVariantToInt32(const PROPVARIANT *p, LONG *out)
 {
-    if (!p || !out) return E_INVALIDARG;
+    if (!p || !out || !tt_mem_readable(p, sizeof(*p)) || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     *out = 0;
     LONGLONG v;
     HRESULT hr = tt_PropVariantToInt64(p, &v);
@@ -1974,7 +2072,7 @@ static WINAPI HRESULT tt_PropVariantToInt32(const PROPVARIANT *p, LONG *out)
 }
 static WINAPI HRESULT tt_PropVariantToUInt32(const PROPVARIANT *p, ULONG *out)
 {
-    if (!p || !out) return E_INVALIDARG;
+    if (!p || !out || !tt_mem_readable(p, sizeof(*p)) || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     *out = 0;
     ULONGLONG v;
     HRESULT hr = tt_PropVariantToUInt64(p, &v);
@@ -1985,14 +2083,16 @@ static WINAPI HRESULT tt_PropVariantToUInt32(const PROPVARIANT *p, ULONG *out)
 }
 static WINAPI HRESULT tt_PropVariantToDouble(const PROPVARIANT *p, double *out)
 {
-    if (!p || !out) return E_INVALIDARG;
+    if (!p || !out || !tt_mem_readable(p, sizeof(*p)) || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     *out = 0;
     if (p->vt == VT_R8) { *out = p->dblVal; return S_OK; }
     if (p->vt == VT_R4) { *out = p->fltVal; return S_OK; }
     if (p->vt == VT_UI8) { *out = (double)p->uhVal; return S_OK; }
     if (p->vt == VT_LPWSTR || p->vt == VT_BSTR) {
-        if (!p->pwszVal) return (HRESULT)0x80028ca0;
-        char *s = tt_w2u(p->pwszVal, -1), *end = nullptr;
+        size_t wlen = 0;
+        if (!p->pwszVal || !tt_safe_cwcsnlen(p->pwszVal, 512, &wlen)) return (HRESULT)0x80028ca0;
+        char *s = tt_w2u(p->pwszVal, (int)wlen), *end = nullptr;
+        if (!s) return E_OUTOFMEMORY;
         double d = strtod(s, &end);
         bool ok = end && end != s && !*end;
         free(s);
@@ -2003,7 +2103,7 @@ static WINAPI HRESULT tt_PropVariantToDouble(const PROPVARIANT *p, double *out)
     bool big; LONGLONG v;
     HRESULT hr = pv_to_i64(p, &v, &big);
     if (hr < 0) return hr;
-    *out = (double)v;
+    *out = big ? (double)(ULONGLONG)v : (double)v;
     return S_OK;
 }
 static HRESULT parse_bool_ascii(const char *s, BOOL *out)
@@ -2031,15 +2131,18 @@ static WINAPI HRESULT tt_PropVariantToBoolean(const PROPVARIANT *p, BOOL *out)
         return S_OK;
     }
     if (p->vt == VT_LPWSTR || p->vt == VT_BSTR) {
-        if (!p->pwszVal) return (HRESULT)0x80020005;
-        char *s = tt_w2u(p->pwszVal, -1);
+        size_t wlen = 0;
+        if (!p->pwszVal || !tt_safe_cwcsnlen(p->pwszVal, 512, &wlen)) return (HRESULT)0x80020005;
+        char *s = tt_w2u(p->pwszVal, (int)wlen);
+        if (!s) return E_OUTOFMEMORY;
         HRESULT hr = parse_bool_ascii(s, out);
         free(s);
         return hr;
     }
     if (p->vt == VT_LPSTR) {
         const char *psz = (const char *)p->punkVal;
-        if (!psz) return (HRESULT)0x80020005;
+        size_t alen = 0;
+        if (!psz || !tt_safe_cstrnlen(psz, 512, &alen)) return (HRESULT)0x80020005;
         return parse_bool_ascii(psz, out);
     }
     bool big; LONGLONG v;
@@ -2063,17 +2166,20 @@ static HRESULT copy_pv(PROPVARIANT *dst, const PROPVARIANT *src) { return tt_Pro
 
 class MFPropertyStore final : public tt::Com<MFPropertyStore, IPropertyStore_> {
     struct Holder {
+        LONG refs = 1;
         PROPVARIANT val{};
         ~Holder() { clear_pv(&val); }
+        void grab() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+        void drop() { if (!__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL)) delete this; }
     };
     struct Entry {
         PROPERTYKEY key{};
-        std::shared_ptr<Holder> val;
+        Holder *val = nullptr;
     };
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     std::vector<Entry> items_;
 public:
-    ~MFPropertyStore() { items_.clear(); pthread_mutex_destroy(&mu_); }
+    ~MFPropertyStore() { for (auto &e : items_) if (e.val) e.val->drop(); items_.clear(); pthread_mutex_destroy(&mu_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
@@ -2113,37 +2219,47 @@ public:
         if (!tt_poke_zero(pv, sizeof(*pv))) return E_POINTER;
         PROPERTYKEY k{};
         if (!key || !tt_peek_copy(&k, key, sizeof(k))) return S_FALSE;
-        std::shared_ptr<Holder> snap;
+        Holder *snap = nullptr;
         {
             tt::ScopedLock l(mu_);
             for (const auto &e : items_) {
-                if (e.key == k) { snap = e.val; break; }
+                if (e.key == k) { snap = e.val; if (snap) snap->grab(); break; }
             }
         }
-        return snap ? copy_pv(pv, &snap->val) : S_FALSE;
+        if (!snap) return S_FALSE;
+        HRESULT hr = copy_pv(pv, &snap->val);
+        snap->drop();
+        return hr;
     }
     HRESULT WINAPI SetValue(const PROPERTYKEY *key, const PROPVARIANT *pv) override
     {
         PROPERTYKEY k{};
         if (!key || !tt_peek_copy(&k, key, sizeof(k)) || !pv || !tt_mem_readable(pv, sizeof(PROPVARIANT)))
             return E_INVALIDARG;
-        auto holder = std::make_shared<Holder>();
+        Holder *holder = new (std::nothrow) Holder;
+        if (!holder) return E_OUTOFMEMORY;
         HRESULT hr = copy_pv(&holder->val, pv);
-        if (hr < 0) return hr;
-        std::shared_ptr<Holder> old;
+        if (hr < 0) { holder->drop(); return hr; }
+        Holder *old = nullptr;
+        bool full = false;
         {
             tt::ScopedLock l(mu_);
             for (auto &e : items_) {
                 if (e.key == k) {
-                    old = std::move(e.val);
-                    e.val = std::move(holder);
-                    return S_OK;
+                    old = e.val;
+                    e.val = holder;
+                    holder = nullptr;
+                    break;
                 }
             }
-            if (items_.size() >= 4096) return E_OUTOFMEMORY;
-            items_.push_back({ k, std::move(holder) });
+            if (holder) {
+                if (items_.size() >= 4096) full = true;
+                else { items_.push_back({ k, holder }); holder = nullptr; }
+            }
         }
-        return S_OK;
+        if (old) old->drop();
+        if (holder) holder->drop();
+        return full ? E_OUTOFMEMORY : S_OK;
     }
     HRESULT WINAPI Commit() override { return E_NOTIMPL; }
 };
@@ -2175,12 +2291,14 @@ size_t disabled_plugin_count = 0;
 
 std::vector<PreferredPlugin> &preferred_plugins()
 {
-    static auto *v = new std::vector<PreferredPlugin>;
+    alignas(std::vector<PreferredPlugin>) static unsigned char buf[sizeof(std::vector<PreferredPlugin>)];
+    static auto *v = new (buf) std::vector<PreferredPlugin>;
     return *v;
 }
 std::vector<DisabledPlugin> &disabled_plugins()
 {
-    static auto *v = new std::vector<DisabledPlugin>;
+    alignas(std::vector<DisabledPlugin>) static unsigned char buf[sizeof(std::vector<DisabledPlugin>)];
+    static auto *v = new (buf) std::vector<DisabledPlugin>;
     return *v;
 }
 

@@ -450,8 +450,8 @@ HRESULT tt_av_open(const char *url, IMFByteStream_ *bs, AVFormatContext **fmt, A
         (*fmt)->pb = *io;
     }
     int r = av.avformat_open_input(fmt, bs ? nullptr : url, nullptr, nullptr);   /* frees *fmt on failure */
-    if (r < 0) { *fmt = nullptr; return r == AVERROR(ENOENT) ? (HRESULT)0x80070002 : MF_E_UNSUPPORTED_BYTESTREAM_TYPE; }
-    if (av.avformat_find_stream_info(*fmt, nullptr) < 0) return MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
+    if (r < 0) { *fmt = nullptr; tt_av_close(fmt, io); return r == AVERROR(ENOENT) ? (HRESULT)0x80070002 : MF_E_UNSUPPORTED_BYTESTREAM_TYPE; }
+    if (av.avformat_find_stream_info(*fmt, nullptr) < 0) { tt_av_close(fmt, io); return MF_E_UNSUPPORTED_BYTESTREAM_TYPE; }
     return S_OK;
 }
 void tt_av_close(AVFormatContext **fmt, AVIOContext **io)
@@ -640,6 +640,7 @@ void TtAvAnnexB::init(AVCodecID id, const uint8_t *e, int size)
 void TtAvAnnexB::convert(const uint8_t *p, int n, std::vector<uint8_t> *out, bool key) const
 {
     out->clear();
+    if (!p || n <= 0) return;
     if (!nal_len) { out->assign(p, p + n); return; }
     if (key) out->insert(out->end(), header.begin(), header.end());   /* parameter sets before each IDR frame */
     int i = 0;
@@ -719,52 +720,53 @@ void TtAvOut::reset()
     next_ts = -1;
 }
 
-static void pix_stride_and_size(AVPixelFormat pix, UINT w, UINT h, UINT *stride_out, UINT *size_out)
+static bool pix_stride_and_size(AVPixelFormat pix, UINT w, UINT h, UINT *stride_out, UINT *size_out)
 {
+    *stride_out = 0; *size_out = 0;
+    if (!w || !h || w > (UINT)INT_MAX || h > (UINT)INT_MAX) return false;
     if (tt_av_load()) {
         int lines[4] = {};
-        av.av_image_fill_linesizes(lines, pix, (int)w);
+        if (av.av_image_fill_linesizes(lines, pix, (int)w) < 0 || lines[0] <= 0) return false;
         int sz = av.av_image_get_buffer_size(pix, (int)w, (int)h, 1);
-        *stride_out = lines[0] > 0 ? (UINT)lines[0] : 0;
-        *size_out = sz > 0 ? (UINT)sz : 0;
-        return;
+        if (sz <= 0) return false;
+        *stride_out = (UINT)lines[0];
+        *size_out = (UINT)sz;
+        return true;
     }
+    uint64_t stride = 0, size = 0;
+    uint64_t wh = (uint64_t)w * h;
     switch (pix) {
     case AV_PIX_FMT_NV12:
     case AV_PIX_FMT_YUV420P:
-        *stride_out = w;
-        *size_out = w * h + ((w + 1) / 2) * ((h + 1) / 2) * 2;
-        return;
+        stride = w;
+        size = wh + (((uint64_t)w + 1) / 2) * (((uint64_t)h + 1) / 2) * 2;
+        break;
     case AV_PIX_FMT_NV16:
-        *stride_out = w;
-        *size_out = w * h + ((w + 1) / 2) * h * 2;
-        return;
+        stride = w;
+        size = wh + (((uint64_t)w + 1) / 2) * h * 2;
+        break;
     case AV_PIX_FMT_YUV410P:
-        *stride_out = w;
-        *size_out = w * h + ((w + 3) / 4) * ((h + 3) / 4) * 2;
-        return;
+        stride = w;
+        size = wh + (((uint64_t)w + 3) / 4) * (((uint64_t)h + 3) / 4) * 2;
+        break;
     case AV_PIX_FMT_GRAY8:
-        *stride_out = w;
-        *size_out = w * h;
-        return;
+        stride = w; size = wh; break;
     case AV_PIX_FMT_YUYV422:
     case AV_PIX_FMT_UYVY422:
     case AV_PIX_FMT_YVYU422:
     case AV_PIX_FMT_RGB565LE:
     case AV_PIX_FMT_RGB555LE:
-        *stride_out = w * 2;
-        *size_out = w * 2 * h;
-        return;
+        stride = (uint64_t)w * 2; size = wh * 2; break;
     case AV_PIX_FMT_BGR24:
     case AV_PIX_FMT_RGB24:
-        *stride_out = w * 3;
-        *size_out = w * 3 * h;
-        return;
+        stride = (uint64_t)w * 3; size = wh * 3; break;
     default:
-        *stride_out = w * 4;
-        *size_out = w * 4 * h;
-        return;
+        stride = (uint64_t)w * 4; size = wh * 4; break;
     }
+    if (!stride || !size || stride > UINT32_MAX || size > UINT32_MAX) return false;
+    *stride_out = (UINT)stride;
+    *size_out = (UINT)size;
+    return true;
 }
 
 HRESULT tt_av_output_type(IMFMediaType_ *want, IMFMediaType_ *native, TtAvOut *o, IMFMediaType_ **full)
@@ -803,7 +805,7 @@ HRESULT tt_av_output_type(IMFMediaType_ *want, IMFMediaType_ *native, TtAvOut *o
         }
         if (t->GetUINT64(MF_MT_PIXEL_ASPECT_RATIO, &v) < 0) t->SetUINT64(MF_MT_PIXEL_ASPECT_RATIO, (ULONGLONG)1 << 32 | 1);
         UINT stride = 0, size = 0;
-        pix_stride_and_size(pix, w, h, &stride, &size);
+        if (!pix_stride_and_size(pix, w, h, &stride, &size)) { t_unwind.end(); t->Release(); return MF_E_INVALIDMEDIATYPE; }
         UINT existing_stride = 0;
         bool have_stride = t->GetUINT32(MF_MT_DEFAULT_STRIDE, &existing_stride) >= 0 && existing_stride != 0;
         if (!have_stride) t->SetUINT32(MF_MT_DEFAULT_STRIDE, stride);
@@ -826,11 +828,14 @@ HRESULT tt_av_output_type(IMFMediaType_ *want, IMFMediaType_ *native, TtAvOut *o
         if (t->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &ch) < 0 || !ch) { tt::AppCall app; native->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &ch); }
         if (t->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &rate) < 0 || !rate) { tt::AppCall app; native->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &rate); }
         if (!ch || !rate || ch > 64) { t_unwind.end(); t->Release(); return MF_E_INVALIDMEDIATYPE; }
+        uint64_t ba = (uint64_t)(bits / 8) * ch;
+        uint64_t avg = ba * rate;
+        if (!ba || ba > UINT32_MAX || avg > UINT32_MAX) { t_unwind.end(); t->Release(); return MF_E_INVALIDMEDIATYPE; }
         t->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, bits);
         t->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, ch);
         t->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, rate);
-        t->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, bits / 8 * ch);
-        t->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, bits / 8 * ch * rate);
+        t->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, (UINT)ba);
+        t->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, (UINT)avg);
         t->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
         o->video = false; o->sfmt = sfmt; o->rate = (int)rate; o->channels = (int)ch;
     } else { t_unwind.end(); t->Release(); return MF_E_INVALIDMEDIATYPE; }
@@ -876,36 +881,52 @@ void tt_av_scale(SwsContext *c, const uint8_t *const src[4], const int src_lines
         av.sws_scale(c, src, src_lines, 0, src_h, dst, dst_lines);
         return;
     }
+    if (dw <= 0 || dh <= 0) return;
     int row[4] = {}, lines[4] = {}, rows[4] = {};
-    av.av_image_fill_linesizes(row, pix, dw);
+    if (av.av_image_fill_linesizes(row, pix, dw) < 0) return;
     int vs = pix == AV_PIX_FMT_NV12 || pix == AV_PIX_FMT_YUV420P ? 2 : pix == AV_PIX_FMT_YUV410P ? 4 : 1;
     size_t off[4] = {}, size = 0;
     for (int i = 0; i < 4 && dst[i]; i++) {
+        if (row[i] < 0 || row[i] > INT_MAX - 79) return;
         lines[i] = (row[i] + 16 + 63) & ~63;
-        rows[i] = i ? (dh + vs - 1) / vs : dh;
+        rows[i] = i ? (int)(((int64_t)dh + vs - 1) / vs) : dh;
         off[i] = size;
-        size += (size_t)lines[i] * (size_t)rows[i];
+        size_t plane_sz = 0;
+        if (!tt::checked_mul((size_t)lines[i], (size_t)rows[i], &plane_sz) || !tt::checked_add(size, plane_sz, &size)) return;
     }
-    std::vector<uint8_t> img(size);
+    uint8_t *img = (uint8_t *)malloc(size ? size : 1);
+    if (!img) return;
     uint8_t *tmp[4] = {};
-    for (int i = 0; i < 4 && dst[i]; i++) tmp[i] = img.data() + off[i];
+    for (int i = 0; i < 4 && dst[i]; i++) tmp[i] = img + off[i];
     av.sws_scale(c, src, src_lines, 0, src_h, tmp, lines);
     for (int i = 0; i < 4 && dst[i]; i++)
         for (int y = 0; y < rows[i]; y++)
             memcpy(dst[i] + (ptrdiff_t)y * dst_lines[i], tmp[i] + (size_t)y * (size_t)lines[i], (size_t)row[i]);
+    free(img);
 }
 BYTE *tt_av_guard_2d(AVPixelFormat pix, int w, int h, BYTE *scan0, LONG pitch, std::vector<uint8_t> &keep)
 {
+    if (!scan0 || w <= 0 || h <= 0 || pitch == 0 || pitch == (LONG)INT32_MIN) return nullptr;
     int row[4] = {};
-    av.av_image_fill_linesizes(row, pix, w);
-    size_t line = (size_t)(pitch < 0 ? -(ptrdiff_t)pitch : (ptrdiff_t)pitch), ch = (size_t)(h + 1) / 2;
+    if (av.av_image_fill_linesizes(row, pix, w) < 0 || row[0] < 0 || row[1] < 0) return nullptr;
+    uint64_t line = pitch < 0 ? (uint64_t)(-(int64_t)pitch) : (uint64_t)pitch;
+    uint64_t ch = ((uint64_t)h + 1) / 2;
+    uint64_t n = 0, tmp1 = 0, tmp2 = 0;
     /* up to the last row's last pixel: the rest of that line need not exist */
-    size_t n = pix == AV_PIX_FMT_NV12 ? line * ((size_t)h + ch - 1) + (size_t)row[1]
-             : pix == AV_PIX_FMT_YUV420P ? line * (size_t)h + line / 2 * (2 * ch - 1) + (size_t)row[1]
-             : line * (size_t)(h - 1) + (size_t)row[0];
-    ptrdiff_t top = pitch < 0 ? (ptrdiff_t)line * (h - 1) : 0;   /* bottom-up: scan0 is the last row in memory */
-    if (!tt_mem_readable(scan0 - top, n)) return nullptr;
-    return (BYTE *)tt_overread_guard(scan0 - top, n, keep) + top;
+    if (pix == AV_PIX_FMT_NV12) {
+        if (!tt::checked_mul(line, (uint64_t)h + ch - 1, &tmp1) || !tt::checked_add(tmp1, (uint64_t)row[1], &n)) return nullptr;
+    } else if (pix == AV_PIX_FMT_YUV420P) {
+        if (!tt::checked_mul(line, (uint64_t)h, &tmp1) || !tt::checked_mul(line / 2, 2 * ch - 1, &tmp2) ||
+            !tt::checked_add(tmp1, tmp2, &tmp1) || !tt::checked_add(tmp1, (uint64_t)row[1], &n)) return nullptr;
+    } else {
+        if (!tt::checked_mul(line, (uint64_t)(h - 1), &tmp1) || !tt::checked_add(tmp1, (uint64_t)row[0], &n)) return nullptr;
+    }
+    uint64_t top64 = 0;
+    if (pitch < 0 && !tt::checked_mul(line, (uint64_t)(h - 1), &top64)) return nullptr;
+    if (n > (uint64_t)SIZE_MAX || top64 > (uint64_t)PTRDIFF_MAX || (uintptr_t)scan0 < (uintptr_t)top64) return nullptr;
+    ptrdiff_t top = (ptrdiff_t)top64;   /* bottom-up: scan0 is the last row in memory */
+    if (!tt_mem_readable(scan0 - top, (size_t)n)) return nullptr;
+    return (BYTE *)tt_overread_guard(scan0 - top, (size_t)n, keep) + top;
 }
 HRESULT tt_av_convert(TtAvOut &o, AVFrame *f, AVRational tb, AVRational fps, IMFSample_ **out, bool flip)
 {
