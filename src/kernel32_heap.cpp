@@ -3637,19 +3637,27 @@ static TT_AI bool lfh_valid_slot(const void *p, lfh_slab **out_slab)
     if (((uintptr_t)p & 15) != 0) return false;
     lfh_slab *s = lfh_slab_of(p);
     if (!peek_is(&s->sig, lfh_slab_sig(s))) return false;   /* (nothing can be read at 0 either) */
-    uint32_t off = (uint32_t)((uintptr_t)p - (uintptr_t)s) - (uint32_t)(LFH_SLAB_HDR + LFH_SLOT_HDR);   /* (below the first slot: far beyond the last) */
-    uint32_t ci = s->cls, stride = s->stride;
-    if (__builtin_expect(ci >= LFH_NCLASSES || stride != lfh_recip_tbl.e[ci].stride, 0)) return false;
-    /* recip is 2^32 / stride rounded up: the upper half of the product is the slot, the lower half is below recip just when nothing
-     * is left over (same answer as slot * stride == off for all classes and offsets below 64 KiB) */
+    uint32_t ci = s->cls;
+    if (__builtin_expect(ci >= LFH_NCLASSES, 0)) return false;
 #ifdef __x86_64__
-    uint64_t q = (uint64_t)off * lfh_recip_tbl.e[ci].recip;
-    uint32_t slot = (uint32_t)(q >> 32), left = (uint32_t)q;
+    /* Single 64-bit load of {recip, stride} frees ci immediately so 4-arg callers (tt_HeapReAlloc) need 0 callee-saved regs. */
+    uint64_t pair;
+    memcpy(&pair, &lfh_recip_tbl.e[ci], sizeof pair);
+    if (__builtin_expect(s->stride != (uint32_t)(pair >> 32), 0)) return false;
+    uint64_t recip = (uint32_t)pair;
+    __asm__("" : "+r"(recip));   /* zero-extend in-place so 4-arg tt_HeapReAlloc needs 0 callee-saved regs */
+    uint32_t off = (uint32_t)((uintptr_t)p - (uintptr_t)s) - (uint32_t)(LFH_SLAB_HDR + LFH_SLOT_HDR);   /* (below the first slot: far beyond the last) */
+    uint64_t q = (uint64_t)off * recip;
+    if ((uint32_t)q >= (uint32_t)recip) return false;
+    if ((uint32_t)(q >> 32) >= s->capacity) return false;
 #else   /* (a 64-bit variable makes GCC align the stack in every function this is part of) */
+    const auto &re = lfh_recip_tbl.e[ci];
+    if (__builtin_expect(s->stride != re.stride, 0)) return false;
+    uint32_t off = (uint32_t)((uintptr_t)p - (uintptr_t)s) - (uint32_t)(LFH_SLAB_HDR + LFH_SLOT_HDR);
     uint32_t slot, left;
-    __asm__("mull %3" : "=a"(left), "=d"(slot) : "0"(off), "m"(lfh_recip_tbl.e[ci].recip) : "cc");
+    __asm__("mull %3" : "=a"(left), "=d"(slot) : "0"(off), "m"(re.recip) : "cc");
+    if (left >= re.recip || slot >= s->capacity) return false;
 #endif
-    if (left >= lfh_recip_tbl.e[ci].recip || slot >= s->capacity) return false;
     if (out_slab) *out_slab = s;
     return true;
 }
@@ -3951,15 +3959,15 @@ WINAPI TT_NOSP void *tt_heap_realloc_ms(void *p, size_t n, bool zero_new)
     size_t w;
     lfh_slab *s = NULL;
     if (__builtin_expect((uintptr_t)p >= 2 * sizeof(size_t) && peek_inline((const size_t *)p - 1, &w) &&
-                         w == heap_magic(p) && lfh_valid_slot(p, &s) && !word_set(&s->heap->owner), 1)) {
+                         w == heap_magic(p) && lfh_valid_slot(p, &s) && !word_set(&s->heap->owner) &&
+                         !word_set(&g_heap_user_info_count), 1)) {
         size_t cap = s->cap;
         if (__builtin_expect(n <= cap && !(cap > 256 && n * 4 < cap), 1)) {
-            heap_user_info_detach_inline(p);
             size_t old = ((size_t *)p)[-2];
-            ((size_t *)p)[-2] = n;
-            if (__builtin_expect((zero_new || tt_proton_heap_zero) && n > old, 0))
-                ms_heap_zero((uint8_t *)p + old, n - old);
-            return p;
+            if (__builtin_expect(!((zero_new || tt_proton_heap_zero) && n > old), 1)) {
+                ((size_t *)p)[-2] = n;
+                return p;
+            }
         }
     }
     return ms_heap_realloc_ms_slow(p, n, zero_new);
@@ -4184,6 +4192,8 @@ static WINAPI __attribute__((no_stack_protector)) SIZE_T tt_HeapSize(HANDLE h, D
 }
 static WINAPI __attribute__((noinline, cold)) void *ms_heap_realloc_slow(HANDLE h, DWORD flags, void *p, SIZE_T n)
 {
+    if (__builtin_expect(flags & 1 /* HEAP_NO_SERIALIZE */, 0) && __builtin_expect(heap_noser_needed(h), 0))
+        return heap_noser_call(h, flags, p, n, 2);
     if (!p) { tt_set_last_error(0); return NULL; }   /* Windows: NULL, no allocation, last error 0 (not realloc()) */
     bool zero = (flags & HEAP_ZERO_MEMORY) || tt_proton_heap_zero;
     if (flags & HEAP_REALLOC_IN_PLACE_ONLY) {
@@ -4215,20 +4225,19 @@ static WINAPI __attribute__((noinline, cold)) void *ms_heap_realloc_slow(HANDLE 
 }
 static WINAPI TT_NOSP void *tt_HeapReAlloc(HANDLE h, DWORD flags, void *p, SIZE_T n)
 {
-    if (__builtin_expect(flags & 1 /* HEAP_NO_SERIALIZE */, 0) && __builtin_expect(heap_noser_needed(h), 0))
-        return heap_noser_call(h, flags, p, n, 2);
     size_t w;
     lfh_slab *s = NULL;
-    if (__builtin_expect((uintptr_t)p >= 2 * sizeof(size_t) && peek_inline((const size_t *)p - 1, &w) &&
-                         w == heap_magic(p) && lfh_valid_slot(p, &s) && !word_set(&s->heap->owner), 1)) {
+    if (__builtin_expect(!((flags & 1 /* HEAP_NO_SERIALIZE */) && heap_noser_needed(h)) &&
+                         (uintptr_t)p >= 2 * sizeof(size_t) && peek_inline((const size_t *)p - 1, &w) &&
+                         w == heap_magic(p) && lfh_valid_slot(p, &s) && !word_set(&s->heap->owner) &&
+                         !word_set(&g_heap_user_info_count), 1)) {
         size_t cap = s->cap;
         if (__builtin_expect(n <= cap && ((flags & HEAP_REALLOC_IN_PLACE_ONLY) || !(cap > 256 && n * 4 < cap)), 1)) {
-            heap_user_info_detach_inline(p);
             size_t old = ((size_t *)p)[-2];
-            ((size_t *)p)[-2] = n;
-            if (__builtin_expect(((flags & HEAP_ZERO_MEMORY) || tt_proton_heap_zero) && n > old, 0))
-                ms_heap_zero((uint8_t *)p + old, n - old);
-            return p;
+            if (__builtin_expect(!(((flags & HEAP_ZERO_MEMORY) || tt_proton_heap_zero) && n > old), 1)) {
+                ((size_t *)p)[-2] = n;
+                return p;
+            }
         }
     }
     return ms_heap_realloc_slow(h, flags, p, n);

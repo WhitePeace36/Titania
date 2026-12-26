@@ -37,9 +37,9 @@
 #include <sys/stat.h>
 /* ------------------------------------------------------------------ last error */
 
-static WINAPI DWORD tt_GetLastError(void) { return tt_get_last_error(); }
-static WINAPI void tt_SetLastError(DWORD e) { tt_set_last_error(e); }
-static WINAPI void tt_RestoreLastError(DWORD e) { tt_set_last_error(e); }
+static WINAPI DWORD tt_GetLastError(void) { TT_LEAF(); return tt_get_last_error(); }
+static WINAPI void tt_SetLastError(DWORD e) { TT_LEAF(); tt_set_last_error(e); }
+static WINAPI void tt_RestoreLastError(DWORD e) { TT_LEAF(); tt_set_last_error(e); }
 /* error modes only control which dialogs Windows shows; Titania shows none, but the values round-trip */
 static UINT process_error_mode;
 UINT tt_error_mode_get(void) { return __atomic_load_n(&process_error_mode, __ATOMIC_RELAXED); }
@@ -126,6 +126,7 @@ static WINAPI BOOL tt_SetThreadErrorMode(DWORD m, DWORD *old)
 #include "ntstatus_map.inc"
 extern "C" WINAPI __attribute__((no_stack_protector)) DWORD tt_ntstatus_to_dos_error_ms(NTSTATUS s)
 {
+    TT_LEAF();
     uint32_t u = (uint32_t)s;
     if (!u || (u & 0x20000000)) return u;                     /* customer codes pass through */
     if (u == 0x000000FFu) return 0;                           /* Win11 26100 RtlNtStatusToDosError(0xFF) -> 0 */
@@ -201,16 +202,41 @@ static TT_K32_AI uint64_t tsc_field(const uint64_t *p)
     return __atomic_load_n(p, __ATOMIC_RELAXED);
 #endif
 }
-/* Lock-free ms_abi leaf invariant-TSC QPC (10 MHz, 100 ns ticks), synced every 1 ms by kuser.cpp.
- * Zero XMM6-15 spills, zero SysV calls, zero vDSO calls on the fast path; falls back to CLOCK_BOOTTIME
- * on non-invariant/non-tsc clocksource, before calibration, during suspend tests, or out-of-window dtsc.
- * awake: without the time the PC slept (CLOCK_MONOTONIC), from the same TSC reading. */
-template <bool awake> static TT_K32_AI uint64_t clock_fast_100ns(void)
+template <bool awake> static TT_K32_AI uint64_t clock_clamp_100ns(uint64_t v)
+{
+    uint64_t prev = __atomic_load_n(&clock_thread_floor[awake], __ATOMIC_RELAXED);
+    if (__builtin_expect(v < prev, 0)) return prev;
+    __atomic_store_n(&clock_thread_floor[awake], v, __ATOMIC_RELAXED);
+    return v;
+}
+/* Lock-free ms_abi single-attempt invariant-TSC QPC (10 MHz, 100 ns ticks), synced every 1 ms by kuser.cpp.
+ * Zero XMM6-15 spills, zero SysV calls, zero vDSO calls, zero callee-saved regs / stack-realign on the fast path;
+ * retries, suspend tests, calibration, and non-tsc fallbacks live out-of-line in clock_slow_100ns. */
+template <bool awake> static TT_K32_AI bool clock_try_fast_100ns(uint64_t *out)
+{
+    if (__builtin_expect(!__atomic_load_n(&tt_qpc_tsc_state.ready, __ATOMIC_ACQUIRE) ||
+                         __atomic_load_n(&tt_suspend_test_ms, __ATOMIC_RELAXED), 0))
+        return false;
+    uint32_t s1 = __atomic_load_n(&tt_qpc_tsc_state.seq, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(s1 & 1, 0)) return false;
+    uint32_t lo, hi;
+    __asm__ volatile("lfence\n\trdtsc" : "=a"(lo), "=d"(hi) : : "memory");
+    uint64_t dtsc = (((uint64_t)hi << 32) | lo) - tsc_field(&tt_qpc_tsc_state.tsc0);
+    if (__builtin_expect(dtsc > tsc_field(&tt_qpc_tsc_state.max_dtsc), 0)) return false;
+    uint64_t t0_ns = tsc_field(awake ? &tt_qpc_tsc_mono0_ns : &tt_qpc_tsc_state.boot0_ns);
+    uint64_t mul_ns = tsc_field(&tt_qpc_tsc_state.mul_ns);
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (__builtin_expect(__atomic_load_n(&tt_qpc_tsc_state.seq, __ATOMIC_RELAXED) != s1, 0))
+        return false;
+    uint32_t frac = 0, rem;
+    *out = clock_clamp_100ns<awake>(tt_div64_32(t0_ns + tt_mul_q32((uint32_t)dtsc, mul_ns, &frac), 100, &rem));
+    return true;
+}
+template <bool awake> static WINAPI TT_K32_NOSP __attribute__((noinline)) uint64_t clock_slow_100ns(void)
 {
     uint64_t v = 0;
-    uint32_t rem;
-    if (__builtin_expect(__atomic_load_n(&tt_qpc_tsc_state.ready, __ATOMIC_ACQUIRE) &&
-                         !__atomic_load_n(&tt_suspend_test_ms, __ATOMIC_RELAXED), 1)) {
+    if (__atomic_load_n(&tt_qpc_tsc_state.ready, __ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&tt_suspend_test_ms, __ATOMIC_RELAXED)) {
         /* an update under way (odd seq: ~100 cycles) is waited out: the slow path's CLOCK_BOOTTIME differs from the disciplined
          * TSC value by up to 1 ms, so another thread could read less there */
         for (int tries = 0; tries < 4; tries++) {
@@ -230,39 +256,72 @@ template <bool awake> static TT_K32_AI uint64_t clock_fast_100ns(void)
             if (__builtin_expect(__atomic_load_n(&tt_qpc_tsc_state.seq, __ATOMIC_RELAXED) == s1, 1)) {
                 uint64_t dtsc = tsc - tsc0;
                 if (__builtin_expect(dtsc <= max_dtsc, 1)) {   /* (max_dtsc: 0.1 s, less than 2^32) */
-                    uint32_t frac = 0;
+                    uint32_t frac = 0, rem;
                     v = tt_div64_32(t0_ns + tt_mul_q32((uint32_t)dtsc, mul_ns, &frac), 100, &rem);
-                    goto clamp;
+                    return clock_clamp_100ns<awake>(v);
                 }
                 break;
             }
         }
     }
     v = awake ? ms_awake_100ns_slow() : ms_qpc_100ns_slow();
-clamp:
-    uint64_t prev = __atomic_load_n(&clock_thread_floor[awake], __ATOMIC_RELAXED);
-    if (__builtin_expect(v < prev, 0)) v = prev;
-    else __atomic_store_n(&clock_thread_floor[awake], v, __ATOMIC_RELAXED);
-    return v;
+    return clock_clamp_100ns<awake>(v);
 }
-static TT_K32_AI uint64_t qpc_fast_100ns(void) { return clock_fast_100ns<false>(); }
-static TT_K32_AI uint64_t tick_fast_ms(void) { uint32_t rem; return tt_div64_32(qpc_fast_100ns() + tt_tick_offset_100ns, 10000, &rem); }
+static TT_K32_AI uint64_t tick_from_100ns(uint64_t q) { uint32_t rem; return tt_div64_32(q + tt_tick_offset_100ns, 10000, &rem); }
+static WINAPI TT_K32_NOSP __attribute__((noinline)) BOOL qpc_slow_ms(LONGLONG *c) { *c = (LONGLONG)clock_slow_100ns<false>(); return TRUE; }
+static WINAPI TT_K32_NOSP __attribute__((noinline)) uint64_t tick_slow_ms(void) { return tick_from_100ns(clock_slow_100ns<false>()); }
+static WINAPI TT_K32_NOSP __attribute__((noinline)) NTSTATUS nt_qpc_slow_ms(LONGLONG *c, LONGLONG *f)
+{
+    LONGLONG v = (LONGLONG)clock_slow_100ns<false>();
+    memcpy(c, &v, sizeof v);
+    if (f) { LONGLONG freq = 10000000; memcpy(f, &freq, sizeof freq); }
+    return 0;
+}
 /* Direct leaf WINAPI entry point for the other files, so that they and QueryPerformanceCounter enforce one per-thread
  * monotonic floor. */
-extern "C" WINAPI TT_K32_NOSP uint64_t tt_qpc_fast_100ns(void) { return qpc_fast_100ns(); }
-extern "C" WINAPI TT_K32_NOSP uint64_t tt_awake_fast_100ns(void) { return clock_fast_100ns<true>(); }   /* user32's timers and time limits */
+extern "C" WINAPI TT_K32_NOSP uint64_t tt_qpc_fast_100ns(void)
+{
+    uint64_t v;
+    return __builtin_expect(clock_try_fast_100ns<false>(&v), 1) ? v : clock_slow_100ns<false>();
+}
+extern "C" WINAPI TT_K32_NOSP uint64_t tt_awake_fast_100ns(void)   /* user32's timers and time limits */
+{
+    uint64_t v;
+    return __builtin_expect(clock_try_fast_100ns<true>(&v), 1) ? v : clock_slow_100ns<true>();
+}
 /* QueryPerformanceCounter: CLOCK_BOOTTIME in 100 ns ticks (10 MHz, QueryPerformanceFrequency).
  * Like Windows' it keeps counting while the machine sleeps or hibernates, so it stays in step with GetTickCount
  * and the interrupt time across a suspend. Only the unbiased interrupt time leaves the suspended time out.
  * A bad pointer raises an access violation, NULL too (recorded on Windows 26100 for kernel32, kernelbase and ntdll). */
-static WINAPI TT_K32_NOSP BOOL tt_QueryPerformanceCounter(LONGLONG *c) { *c = (LONGLONG)qpc_fast_100ns(); return TRUE; }
-static WINAPI TT_K32_NOSP BOOL tt_QueryPerformanceFrequency(LONGLONG *f) { *f = 10000000; return TRUE; }
+static WINAPI TT_K32_NOSP BOOL tt_QueryPerformanceCounter(LONGLONG *c)
+{
+    uint64_t v;
+    if (__builtin_expect(clock_try_fast_100ns<false>(&v), 1)) { *c = (LONGLONG)v; return TRUE; }
+    return qpc_slow_ms(c);
+}
+static WINAPI TT_K32_NOSP BOOL tt_QueryPerformanceFrequency(LONGLONG *f) { TT_LEAF(); *f = 10000000; return TRUE; }
 /* GetTickCount, GetTickCount64 and timeGetTime derive milliseconds from the same CLOCK_BOOTTIME /
  * invariant-TSC clock plus tt_tick_offset_100ns: 1 ms resolution, zero XMM spills, zero vDSO calls. */
-static WINAPI TT_K32_NOSP DWORD tt_GetTickCount(void) { return (DWORD)tick_fast_ms(); }
-static WINAPI __attribute__((noinline)) TT_K32_NOSP ULONGLONG tt_GetTickCount64(void) { return tick_fast_ms(); }
-extern "C" WINAPI TT_K32_NOSP uint64_t tt_tick_fast_ms(void) { return tt_GetTickCount64(); }
-static WINAPI TT_K32_NOSP DWORD tt_timeGetTime(void) { return (DWORD)tick_fast_ms(); }
+static WINAPI TT_K32_NOSP __attribute__((no_icf)) DWORD tt_GetTickCount(void)
+{
+    uint64_t v;
+    return __builtin_expect(clock_try_fast_100ns<false>(&v), 1) ? (DWORD)tick_from_100ns(v) : (DWORD)tick_slow_ms();
+}
+static WINAPI __attribute__((noinline, no_icf)) TT_K32_NOSP ULONGLONG tt_GetTickCount64(void)
+{
+    uint64_t v;
+    return __builtin_expect(clock_try_fast_100ns<false>(&v), 1) ? tick_from_100ns(v) : tick_slow_ms();
+}
+extern "C" WINAPI TT_K32_NOSP __attribute__((no_icf)) uint64_t tt_tick_fast_ms(void)
+{
+    uint64_t v;
+    return __builtin_expect(clock_try_fast_100ns<false>(&v), 1) ? tick_from_100ns(v) : tick_slow_ms();
+}
+static WINAPI TT_K32_NOSP __attribute__((no_icf)) DWORD tt_timeGetTime(void)
+{
+    uint64_t v;
+    return __builtin_expect(clock_try_fast_100ns<false>(&v), 1) ? (DWORD)tick_from_100ns(v) : (DWORD)tick_slow_ms();
+}
 static WINAPI TT_K32_NOSP void tt_GetSystemTimeAsFileTime(FILETIME *ft)
 {
     if (__builtin_expect(!ft, 0)) return;
@@ -299,10 +358,14 @@ static WINAPI TT_K32_NOSP NTSTATUS tt_NtQueryPerformanceCounter(LONGLONG *c, LON
     NTSTATUS pst = STATUS_ACCESS_VIOLATION;
     if (__builtin_expect(!tt_probe_write_range(c, sizeof(LONGLONG), &pst), 0)) return pst;
     if (f && __builtin_expect(!tt_probe_write_range(f, sizeof(LONGLONG), &pst), 0)) return pst;
-    LONGLONG v = (LONGLONG)qpc_fast_100ns();
-    memcpy(c, &v, sizeof v);
-    if (f) { LONGLONG freq = 10000000; memcpy(f, &freq, sizeof freq); }
-    return 0;
+    uint64_t v;
+    if (__builtin_expect(clock_try_fast_100ns<false>(&v), 1)) {
+        LONGLONG lv = (LONGLONG)v;
+        memcpy(c, &lv, sizeof lv);
+        if (f) { LONGLONG freq = 10000000; memcpy(f, &freq, sizeof freq); }
+        return 0;
+    }
+    return nt_qpc_slow_ms(c, f);
 }
 
 static TT_K32_AI bool ticks_to_systemtime_inline(int64_t t, WORD *f)
@@ -405,6 +468,7 @@ static WINAPI TT_K32_NOSP BOOL tt_FileTimeToLocalFileTime(const FILETIME *in, FI
 }
 static WINAPI TT_K32_NOSP LONG tt_CompareFileTime(const FILETIME *a, const FILETIME *b)
 {
+    TT_LEAF();
     if (!a || !b) return a ? 1 : (b ? -1 : 0);
     uint64_t x = ((uint64_t)a->dwHighDateTime << 32) | a->dwLowDateTime, y = ((uint64_t)b->dwHighDateTime << 32) | b->dwLowDateTime;
     return x < y ? -1 : x > y;
@@ -1299,7 +1363,7 @@ template <typename C> static inline __attribute__((always_inline)) C *lstr_cat(C
     return lstr_put(d, d + dl, s, lstr_len(s));
 }
 static WINAPI TT_K32_NOSP int tt_lstrlenA(LPCSTR s) { intptr_t n = s ? lstr_len(s) : 0; return n < 0 ? 0 : (int)n; }
-static WINAPI TT_K32_NOSP int tt_lstrlenW(LPCWSTR s) { intptr_t n = s ? lstr_len(s) : 0; return n < 0 ? 0 : (int)n; }
+static WINAPI TT_K32_NOSP int tt_lstrlenW(LPCWSTR s) { TT_LEAF(); intptr_t n = s ? lstr_len(s) : 0; return n < 0 ? 0 : (int)n; }
 static WINAPI TT_K32_NOSP __attribute__((optimize("no-tree-loop-distribute-patterns"))) LPSTR tt_lstrcpyA(LPSTR d, LPCSTR s) { return lstr_put(d, d, s, lstr_len(s)); }
 static WINAPI TT_K32_NOSP __attribute__((optimize("no-tree-loop-distribute-patterns"))) LPWSTR tt_lstrcpyW(LPWSTR d, LPCWSTR s) { return lstr_put(d, d, s, lstr_len(s)); }
 static WINAPI TT_K32_NOSP __attribute__((optimize("no-tree-loop-distribute-patterns"))) LPSTR tt_lstrcpynA(LPSTR d, LPCSTR s, int n) { return n <= 0 ? d : lstr_put(d, d, s, lstr_len(s, (size_t)n - 1)); }
@@ -1781,6 +1845,7 @@ static WINAPI BOOL tt_AttachConsole(DWORD dwProcessId)
 /* terminals select text themselves: the console never has a selection (CONSOLE_SELECTION_INFO) */
 static WINAPI BOOL tt_GetConsoleSelectionInfo(void *info)
 {
+    TT_LEAF();
     if (!info) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     memset(info, 0, 16);                  /* dwFlags = CONSOLE_NO_SELECTION, anchor and rectangle 0 */
     return TRUE;
@@ -1846,12 +1911,42 @@ static TT_K32_AI void maybe_query_hooked_cookie(void)
     if (__builtin_expect(__atomic_load_n(&tt_ntdll_patched, __ATOMIC_RELAXED), 0))
         maybe_query_hooked_cookie_slow();
 }
-static WINAPI TT_K32_NOSP void *tt_EncodePointer(void *p) { maybe_query_hooked_cookie(); return encode_ptr_inline(p, proc_cookie_fast()); }
-static WINAPI TT_K32_NOSP void *tt_DecodePointer(void *p) { maybe_query_hooked_cookie(); return decode_ptr_inline(p, proc_cookie_fast()); }
+static WINAPI __attribute__((noinline, cold)) void *encode_ptr_slow_ms(void *p)
+{
+    maybe_query_hooked_cookie();
+    return encode_ptr_inline(p, proc_cookie_fast());
+}
+static WINAPI __attribute__((noinline, cold)) void *decode_ptr_slow_ms(void *p)
+{
+    maybe_query_hooked_cookie();
+    return decode_ptr_inline(p, proc_cookie_fast());
+}
+static WINAPI TT_K32_NOSP __attribute__((no_icf)) void *tt_EncodePointer(void *p)
+{
+    uint32_t c = __atomic_load_n(&g_proc_cookie, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(__atomic_load_n(&tt_ntdll_patched, __ATOMIC_RELAXED) || !c, 0)) return encode_ptr_slow_ms(p);
+    return encode_ptr_inline(p, c);
+}
+static WINAPI TT_K32_NOSP __attribute__((no_icf)) void *tt_DecodePointer(void *p)
+{
+    uint32_t c = __atomic_load_n(&g_proc_cookie, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(__atomic_load_n(&tt_ntdll_patched, __ATOMIC_RELAXED) || !c, 0)) return decode_ptr_slow_ms(p);
+    return decode_ptr_inline(p, c);
+}
 static WINAPI TT_K32_NOSP void *tt_EncodeSystemPointer(void *p) { return encode_ptr_inline(p, tt_system_cookie_ms()); }
 static WINAPI TT_K32_NOSP void *tt_DecodeSystemPointer(void *p) { return decode_ptr_inline(p, tt_system_cookie_ms()); }
-static WINAPI TT_K32_NOSP void *tt_RtlEncodePointer(void *p) { maybe_query_hooked_cookie(); return encode_ptr_inline(p, proc_cookie_fast()); }
-static WINAPI TT_K32_NOSP void *tt_RtlDecodePointer(void *p) { maybe_query_hooked_cookie(); return decode_ptr_inline(p, proc_cookie_fast()); }
+static WINAPI TT_K32_NOSP __attribute__((no_icf)) void *tt_RtlEncodePointer(void *p)
+{
+    uint32_t c = __atomic_load_n(&g_proc_cookie, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(__atomic_load_n(&tt_ntdll_patched, __ATOMIC_RELAXED) || !c, 0)) return encode_ptr_slow_ms(p);
+    return encode_ptr_inline(p, c);
+}
+static WINAPI TT_K32_NOSP __attribute__((no_icf)) void *tt_RtlDecodePointer(void *p)
+{
+    uint32_t c = __atomic_load_n(&g_proc_cookie, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(__atomic_load_n(&tt_ntdll_patched, __ATOMIC_RELAXED) || !c, 0)) return decode_ptr_slow_ms(p);
+    return decode_ptr_inline(p, c);
+}
 __thread tt_exc_bt_stack tt_exc_bt = {};
 
 /* RtlCaptureStackBackTrace: seh_asm.S captures the caller's registers and calls this. x86-64 unwinds
@@ -1983,6 +2078,7 @@ static WINAPI TT_SCAN_FN SIZE_T tt_RtlCompareMemory(const void *a, const void *b
  * fails with STATUS_NAME_TOO_LONG instead). */
 static WINAPI TT_K32_NOSP void tt_RtlInitUnicodeString(UNICODE_STRING *u, LPCWSTR s)
 {
+    TT_LEAF();
     if (__builtin_expect(!u, 0)) return;
     size_t n = 0;
     if (s) {
@@ -2017,6 +2113,7 @@ static WINAPI BOOL tt_GetPhysicallyInstalledSystemMemory(ULONGLONG *kb)
 /* not booted from a VHD; Wine's version reports failure instead */
 static WINAPI BOOL tt_IsNativeVhdBoot(BOOL *native)
 {
+    TT_LEAF();
     if (!native) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     *native = FALSE;
     return TRUE;
@@ -2029,6 +2126,7 @@ extern bool tt_program_nx;   /* process.cpp */
 static DWORD dep_flags;   /* atomic; what the program turned on */
 static WINAPI BOOL tt_SetProcessDEPPolicy(DWORD f)
 {
+    TT_LEAF();
     if (TT_64) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
     if (f & ~3u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     DWORD none = 0;
@@ -2069,7 +2167,7 @@ static WINAPI BOOL tt_GetProcessDEPPolicy(HANDLE h, DWORD *flags, BOOL *permanen
     *permanent = TRUE;
     return TRUE;
 }
-static WINAPI int tt_GetSystemDEPPolicy(void) { return 1; }       /* AlwaysOn */
+static WINAPI int tt_GetSystemDEPPolicy(void) { TT_LEAF(); return 1; }       /* AlwaysOn */
 
 /* bcrypt / advapi32 RNG used by CRTs and DXVK's hashing seeds. A bad buffer: FALSE */
 static WINAPI BOOLEAN tt_SystemFunction036(void *buf, ULONG n) { return tt_getrandom_full(buf, n) ? TRUE : FALSE; }

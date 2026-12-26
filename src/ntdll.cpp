@@ -55,6 +55,8 @@
 #include "hid.h"
 #include "nls.h"
 #include "util/volume.h"
+#include "util/leaf.h"
+#include "util/try_shared.h"
 #include <dirent.h>
 #include <signal.h>
 #include <poll.h>
@@ -2138,7 +2140,7 @@ static NTSTATUS_ nt_set_info_file_impl(HANDLE h, IOSB *io, const void *buf, ULON
             const DWORD e = ::tt_vm_file_is_mapped(st.st_dev, st.st_ino) ? 1224 : tt_share_cut(o->u.file.fd, st, v);
             if (e) return io->Status = e == 1224 ? (NTSTATUS_)0xC0000243 /* STATUS_USER_MAPPED_FILE */ : win32_to_status(e);
         }
-        else if (cls == 20) { if (ftruncate(o->u.file.fd, v)) return io->Status = win32_to_status(tt_errno_to_win(errno)); }
+        else if (cls == 20) { if (TEMP_FAILURE_RETRY(ftruncate(o->u.file.fd, v))) return io->Status = win32_to_status(tt_errno_to_win(errno)); }
         else if (v > st.st_size) {   /* (bug: success on a full disk). What cannot reserve at all (NUL, a pipe, some file systems) is no error */
             int e;
             do e = fallocate(o->u.file.fd, FALLOC_FL_KEEP_SIZE, 0, v) ? errno : 0; while (e == EINTR);
@@ -2516,9 +2518,8 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
             }
             auto it = dirs->find(o.get());
             if (it == dirs->end()) {
-                dir_cursor *raw = new (std::nothrow) dir_cursor();
-                if (!raw) { res_st = ST_NO_MEMORY; return; }
-                cur.reset(raw);
+                cur = tt::try_make_shared<dir_cursor>();
+                if (!cur) { res_st = ST_NO_MEMORY; return; }
                 dirs->emplace(o.get(), cur);
                 __atomic_add_fetch(&dir_cursor_count, 1, __ATOMIC_RELEASE);
             } else {
@@ -8274,6 +8275,7 @@ static WINAPI NTSTATUS_ tt_NtQueryLicenseValue(UNICODE_STRING *name, ULONG *type
  * which Titania does not keep: nothing to do for a valid block */
 static WINAPI NTSTATUS_ tt_RtlDisownModuleHeapAllocation(HANDLE heap, void *p)
 {
+    TT_LEAF();
     if (!heap || !p) return ST_INVALID_PARAMETER;
     return ST_SUCCESS;
 }
@@ -8710,6 +8712,7 @@ static WINAPI TT_NOSP void tt_RtlFreeUnicodeString(UNICODE_STRING *s) { if (s &&
 static WINAPI TT_NOSP void tt_RtlFreeAnsiString(ANSI_STRING_ *s) { if (s && s->Buffer) { tt_heap_free_ms(s->Buffer); s->Buffer = NULL; s->Length = s->MaximumLength = 0; } }
 static WINAPI TT_NOSP void tt_RtlInitAnsiString(ANSI_STRING_ *s, const char *src)
 {
+    TT_LEAF();
     if (__builtin_expect(!s, 0)) return;
     size_t n = 0;
     if (src) {
@@ -8861,6 +8864,7 @@ static WINAPI BOOLEAN tt_RtlEqualUnicodeString(const UNICODE_STRING *a, const UN
 static WINAPI TT_NOSP __attribute__((optimize("no-tree-loop-distribute-patterns")))
 void tt_RtlCopyUnicodeString(UNICODE_STRING *dst, const UNICODE_STRING *src)
 {
+    TT_LEAF();
     if (!dst) return;
     if (!src) { dst->Length = 0; return; }
     USHORT n = src->Length < dst->MaximumLength ? src->Length : dst->MaximumLength;
@@ -9687,6 +9691,7 @@ static void pp_denorm_ptr(const void *base, WCHAR **p)
 
 static WINAPI TT_RTL_USER_PROCESS_PARAMETERS *tt_RtlNormalizeProcessParams(TT_RTL_USER_PROCESS_PARAMETERS *params)
 {
+    TT_LEAF();
     if (params && !(params->Flags & PP_FLAG_NORMALIZED)) {
         pp_norm_ptr(params, &params->CurrentDirectory.DosPath.Buffer);
         pp_norm_ptr(params, &params->DllPath.Buffer);
@@ -9703,6 +9708,7 @@ static WINAPI TT_RTL_USER_PROCESS_PARAMETERS *tt_RtlNormalizeProcessParams(TT_RT
 
 static WINAPI TT_RTL_USER_PROCESS_PARAMETERS *tt_RtlDeNormalizeProcessParams(TT_RTL_USER_PROCESS_PARAMETERS *params)
 {
+    TT_LEAF();
     if (params && (params->Flags & PP_FLAG_NORMALIZED)) {
         pp_denorm_ptr(params, &params->CurrentDirectory.DosPath.Buffer);
         pp_denorm_ptr(params, &params->DllPath.Buffer);
@@ -10161,10 +10167,12 @@ NTSTATUS tt_rtl_set_thread_error_mode(DWORD mode, DWORD *old_out)
 }
 static WINAPI __attribute__((no_stack_protector)) DWORD tt_RtlGetThreadErrorMode(void)
 {
+    TT_LEAF();
     return tt_process::bound_thread ? *(volatile DWORD *)(tt_teb() + (TT_64 ? 0x16B0 : 0x0F28)) : 0u;
 }
 static WINAPI NTSTATUS_ tt_RtlSetThreadErrorMode(DWORD mode, DWORD *old)
 {
+    TT_LEAF();
     if (mode & ~0x70u) return (NTSTATUS_)0xC00000EF; /* STATUS_INVALID_PARAMETER_1 */
     NTSTATUS pst = 0;
     if (old && !tt_probe_write_range(old, sizeof(DWORD), &pst)) return (NTSTATUS_)pst;
@@ -10717,11 +10725,13 @@ static WINAPI void tt_LdrShutdownProcess(void)
 /* CsrGetProcessId: synthetic Windows CSRSS system process ID (non-zero, consistent across calls). */
 static WINAPI HANDLE tt_CsrGetProcessId(void)
 {
+    TT_LEAF();
     return (HANDLE)(ULONG_PTR)400u;
 }
 /* RtlAreLongPathsEnabled (Win10 1607+): live PEB.BitField bit 7 (IsLongPathAwareProcess), 0-XMM leaf */
 static WINAPI __attribute__((no_stack_protector)) BOOLEAN tt_RtlAreLongPathsEnabled(void)
 {
+    TT_LEAF();
     uint8_t v = 0;
     if (__builtin_expect(tt_process::bound_thread != nullptr, 1)) {
         void *p = nullptr;
