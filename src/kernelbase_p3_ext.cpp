@@ -16,6 +16,7 @@
  *   - Process / Thread / StdHandle / Timers / Strings / RtlIsEcCode / BaseThreadInitThunk
  */
 #include "titania.h"
+#include "util/code_ptr.h"
 #include "util/endian.h"
 #include "util/file_save.h"
 #include "util/guest_probe.h"
@@ -263,17 +264,18 @@ static WINAPI BOOL tt_HeapSummary(HANDLE heap, DWORD flags, HEAP_SUMMARY_ *summa
 
     if (!pWalk) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
 
+    tt::GuestScratch<PROCESS_HEAP_ENTRY_K32> e;
+    if (!e) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     SIZE_T allocated = 0, committed = 0, reserved = 0;
     BOOL locked = pLock ? pLock(heap) : FALSE;
-    PROCESS_HEAP_ENTRY_K32 e{};
     bool walked_any = false;
-    while (pWalk(heap, &e)) {
+    while (pWalk(heap, e.get())) {
         walked_any = true;
-        if (e.wFlags & 0x0001u /* PROCESS_HEAP_REGION */) {
-            committed += e.Region.dwCommittedSize;
-            reserved += (SIZE_T)e.Region.dwCommittedSize + (SIZE_T)e.Region.dwUnCommittedSize;
-        } else if (e.wFlags & 0x0004u /* PROCESS_HEAP_ENTRY_BUSY */) {
-            allocated += e.cbData;
+        if (e->wFlags & 0x0001u /* PROCESS_HEAP_REGION */) {
+            committed += e->Region.dwCommittedSize;
+            reserved += (SIZE_T)e->Region.dwCommittedSize + (SIZE_T)e->Region.dwUnCommittedSize;
+        } else if (e->wFlags & 0x0004u /* PROCESS_HEAP_ENTRY_BUSY */) {
+            allocated += e->cbData;
         }
     }
     DWORD walk_err = tt_get_last_error();
@@ -430,42 +432,43 @@ static WINAPI BOOL tt_QueryVirtualMemoryInformation(HANDLE process, const void *
 
     static void *s_vq;
     auto pVQ = k32_fn<SIZE_T (WINAPI *)(HANDLE, const void *, MEMORY_BASIC_INFORMATION_K32 *, SIZE_T)>(&s_vq, "VirtualQueryEx");
-    MEMORY_BASIC_INFORMATION_K32 mbi{};
     if (!pVQ) { tt_set_last_error(ERROR_INVALID_ADDRESS); return FALSE; }
-    if (!pVQ(process, addr, &mbi, sizeof(mbi))) {
+    tt::GuestScratch<MEMORY_BASIC_INFORMATION_K32> mbi, sub;
+    if (!mbi || !sub) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    if (!pVQ(process, addr, mbi.get(), sizeof(*mbi.get()))) {
         /* Preserve VirtualQueryEx's real error (e.g. ERROR_ACCESS_DENIED, M5). */
         if (!tt_get_last_error()) tt_set_last_error(ERROR_INVALID_ADDRESS);
         return FALSE;
     }
-    if (mbi.State == 0x10000u /* MEM_FREE */) {
+    if (mbi->State == 0x10000u /* MEM_FREE */) {
         tt_set_last_error(ERROR_INVALID_ADDRESS);
         return FALSE;
     }
 
     SIZE_T total_size = 0, commit_size = 0;
-    uintptr_t cur = (uintptr_t)mbi.AllocationBase;
+    uintptr_t cur = (uintptr_t)mbi->AllocationBase;
     for (int guard = 0; guard < 4096; guard++) {
-        MEMORY_BASIC_INFORMATION_K32 sub{};
-        if (!pVQ(process, (const void *)cur, &sub, sizeof(sub))) break;
-        if (sub.State == 0x10000u || sub.AllocationBase != mbi.AllocationBase || !sub.RegionSize) break;
-        if (total_size > SIZE_MAX - sub.RegionSize) break;
-        total_size += sub.RegionSize;
-        if (sub.State == 0x1000u /* MEM_COMMIT */ && commit_size <= SIZE_MAX - sub.RegionSize)
-            commit_size += sub.RegionSize;
-        if (cur > UINTPTR_MAX - sub.RegionSize) break;
-        cur += sub.RegionSize;
+        memset(sub.get(), 0, sizeof(*sub.get()));
+        if (!pVQ(process, (const void *)cur, sub.get(), sizeof(*sub.get()))) break;
+        if (sub->State == 0x10000u || sub->AllocationBase != mbi->AllocationBase || !sub->RegionSize) break;
+        if (total_size > SIZE_MAX - sub->RegionSize) break;
+        total_size += sub->RegionSize;
+        if (sub->State == 0x1000u /* MEM_COMMIT */ && commit_size <= SIZE_MAX - sub->RegionSize)
+            commit_size += sub->RegionSize;
+        if (cur > UINTPTR_MAX - sub->RegionSize) break;
+        cur += sub->RegionSize;
     }
     if (!total_size) {
-        total_size = mbi.RegionSize;
-        commit_size = (mbi.State == 0x1000u) ? mbi.RegionSize : 0;
+        total_size = mbi->RegionSize;
+        commit_size = (mbi->State == 0x1000u) ? mbi->RegionSize : 0;
     }
 
     WIN32_MEMORY_REGION_INFORMATION_ out{};
-    out.AllocationBase = mbi.AllocationBase;
-    out.AllocationProtect = mbi.AllocationProtect;
-    out.Flags = (mbi.Type == 0x20000u /* MEM_PRIVATE */) ? 0x1u /* Private */
-              : (mbi.Type == 0x40000u /* MEM_MAPPED */)  ? 0x2u /* MappedDataFile */
-              : (mbi.Type == 0x1000000u /* MEM_IMAGE */) ? 0x4u /* MappedImage */ : 0u;
+    out.AllocationBase = mbi->AllocationBase;
+    out.AllocationProtect = mbi->AllocationProtect;
+    out.Flags = (mbi->Type == 0x20000u /* MEM_PRIVATE */) ? 0x1u /* Private */
+              : (mbi->Type == 0x40000u /* MEM_MAPPED */)  ? 0x2u /* MappedDataFile */
+              : (mbi->Type == 0x1000000u /* MEM_IMAGE */) ? 0x4u /* MappedImage */ : 0u;
     out.RegionSize = total_size;
     out.CommitSize = commit_size;
     memcpy(info, &out, sizeof(out));
@@ -2254,7 +2257,7 @@ typedef BOOL (WINAPI *UILANGUAGE_ENUMPROCA_)(LPSTR, LONG_PTR);
 
 static WINAPI BOOL tt_Internal_EnumLanguageGroupLocales(void *proc, DWORD lgrpid, DWORD flags, LPARAM lp, BOOL unicode)
 {
-    if (!proc || lgrpid < 1 || lgrpid > 17) {
+    if (!proc || !tt_code_callable(proc) || lgrpid < 1 || lgrpid > 17) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -2275,13 +2278,15 @@ static WINAPI BOOL tt_Internal_EnumLanguageGroupLocales(void *proc, DWORD lgrpid
         if (e.lgrp != lgrpid) continue;
         char abuf[16];
         snprintf(abuf, sizeof(abuf), "%08x", (unsigned)e.lcid);
+        BOOL cont = FALSE;
         if (unicode) {
             WCHAR wbuf[16];
             for (int i = 0; i < 9; i++) wbuf[i] = (WCHAR)abuf[i];
-            if (!((LANGGROUPLOCALE_ENUMPROCW_)proc)(lgrpid, e.lcid, wbuf, (LONG_PTR)lp)) break;
+            { tt::AppCall ac; cont = ((LANGGROUPLOCALE_ENUMPROCW_)proc)(lgrpid, e.lcid, wbuf, (LONG_PTR)lp); }
         } else {
-            if (!((LANGGROUPLOCALE_ENUMPROCA_)proc)(lgrpid, e.lcid, abuf, (LONG_PTR)lp)) break;
+            { tt::AppCall ac; cont = ((LANGGROUPLOCALE_ENUMPROCA_)proc)(lgrpid, e.lcid, abuf, (LONG_PTR)lp); }
         }
+        if (!cont) break;
     }
     return TRUE;
 }
@@ -2298,7 +2303,7 @@ static WINAPI BOOL tt_EnumLanguageGroupLocalesA(LANGGROUPLOCALE_ENUMPROCA_ proc,
 
 static WINAPI BOOL tt_Internal_EnumSystemCodePages(void *proc, DWORD flags, BOOL unicode)
 {
-    if (!proc) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!proc || !tt_code_callable(proc)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (flags != 1u /* CP_INSTALLED */ && flags != 2u /* CP_SUPPORTED */) {
         tt_set_last_error(ERROR_INVALID_FLAGS);
         return FALSE;
@@ -2311,14 +2316,16 @@ static WINAPI BOOL tt_Internal_EnumSystemCodePages(void *proc, DWORD flags, BOOL
     for (DWORD cp : cps) {
         char abuf[16];
         snprintf(abuf, sizeof(abuf), "%u", (unsigned)cp);
+        BOOL cont = FALSE;
         if (unicode) {
             WCHAR wbuf[16];
             size_t l = strlen(abuf);
             for (size_t i = 0; i <= l; i++) wbuf[i] = (WCHAR)abuf[i];
-            if (!((CODEPAGE_ENUMPROCW_)proc)(wbuf)) break;
+            { tt::AppCall ac; cont = ((CODEPAGE_ENUMPROCW_)proc)(wbuf); }
         } else {
-            if (!((CODEPAGE_ENUMPROCA_)proc)(abuf)) break;
+            { tt::AppCall ac; cont = ((CODEPAGE_ENUMPROCA_)proc)(abuf); }
         }
+        if (!cont) break;
     }
     return TRUE;
 }
@@ -2335,7 +2342,7 @@ static WINAPI BOOL tt_EnumSystemCodePagesA(CODEPAGE_ENUMPROCA_ proc, DWORD flags
 
 static WINAPI BOOL tt_Internal_EnumUILanguages(void *proc, DWORD flags, LPARAM lp, BOOL unicode)
 {
-    if (!proc) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!proc || !tt_code_callable(proc)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if ((flags & ~0xCu) || (flags == 0xCu)) {
         tt_set_last_error(ERROR_INVALID_FLAGS);
         return FALSE;
@@ -2358,6 +2365,7 @@ static WINAPI BOOL tt_Internal_EnumUILanguages(void *proc, DWORD flags, LPARAM l
     }
 
     if (unicode) {
+        tt::AppCall ac;
         ((UILANGUAGE_ENUMPROCW_)proc)(wbuf, (LONG_PTR)lp);
     } else {
         /* L2: convert resolved locale name via tt_w2acp instead of hardcoding "en-US". */
@@ -2365,6 +2373,7 @@ static WINAPI BOOL tt_Internal_EnumUILanguages(void *proc, DWORD flags, LPARAM l
         char abuf[64]{};
         if (acp) { snprintf(abuf, sizeof(abuf), "%s", acp); free(acp); }
         else snprintf(abuf, sizeof(abuf), "%04x", (unsigned)lang);
+        tt::AppCall ac;
         ((UILANGUAGE_ENUMPROCA_)proc)(abuf, (LONG_PTR)lp);
     }
     return TRUE;

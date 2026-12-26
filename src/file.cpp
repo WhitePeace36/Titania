@@ -14,6 +14,7 @@
 #include "util/file_stamp.h"
 #include "util/filetime.h"
 #include "util/fnv1a.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/host_clock.h"
 #include "util/host_move.h"
@@ -2792,7 +2793,11 @@ static WINAPI NTSTATUS tt_NtWriteFile(HANDLE h, HANDLE ev, void *apc, void *apc_
     NTSTATUS st = file_write(h, buf, len, &done, pov, key_val) ? STATUS_SUCCESS : nt_failed(pov, &done);
     tt_set_last_error(saved_err);
     IO_STATUS_BLOCK_ out = { st, done };
-    if (st != (NTSTATUS)0xC000007F /* STATUS_DISK_FULL */) memcpy(io, &out, sizeof out);   /* (untouched: RUN2-ANSWERS.md, a full disk; for the other errors OVL-6) */
+    if (st != (NTSTATUS)0xC000007F /* STATUS_DISK_FULL */) {   /* (untouched: RUN2-ANSWERS.md, a full disk; for the other errors OVL-6) */
+        if (!tt_poke_copy(&io->Status, &st, sizeof st) ||
+            !tt_poke_copy(&io->Information, &out.Information, sizeof out.Information))
+            st = (NTSTATUS)0xC0000005; /* STATUS_ACCESS_VIOLATION */
+    }
     nt_sync_done(st, eobj.get());
     if (apc && !fobj->port && ((ULONG)st >> 30) != 3) {
         extern void tt_nt_queue_apc(tt_thread *t, void *fn, void *ctx, void *iosb);
@@ -2873,7 +2878,9 @@ static WINAPI NTSTATUS tt_NtReadFile(HANDLE h, HANDLE ev, void *apc, void *apc_c
     if (st == STATUS_SUCCESS && !done && len) st = (NTSTATUS)0xC0000011;   /* STATUS_END_OF_FILE */
     if (st == (NTSTATUS)0xC00000B1 && !fobj->u.file.pipe) st = (NTSTATUS)0xC00000D9;   /* 232 of a read: STATUS_PIPE_EMPTY (PIPE_NOWAIT) */
     IO_STATUS_BLOCK_ out = { st, done };
-    memcpy(io, &out, sizeof out);
+    if (!tt_poke_copy(&io->Status, &st, sizeof st) ||
+        !tt_poke_copy(&io->Information, &out.Information, sizeof out.Information))
+        st = (NTSTATUS)0xC0000005; /* STATUS_ACCESS_VIOLATION */
     nt_sync_done(st, eobj.get());
     if (apc && !fobj->port && ((ULONG)st >> 30) != 3 &&
         (fobj->u.file.pipe || fobj->u.file.sock || fobj->u.file.comm)) {
@@ -3285,7 +3292,8 @@ static WINAPI DWORD tt_GetFileType(HANDLE h)
     if (o && o->u.file.pipe) return 3;   /* FILE_TYPE_PIPE, also a server instance without a client */
     if (o && o->u.file.disk) return 1;   /* FILE_TYPE_DISK */
     if (fd < 0) { if (o) tt_set_last_error(0); return 0; }
-    struct stat st; fstat(fd, &st);
+    struct stat st = {};
+    if (fstat(fd, &st) != 0) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
     if (S_ISCHR(st.st_mode)) return 2;   /* FILE_TYPE_CHAR */
     if (S_ISFIFO(st.st_mode) || (S_ISSOCK(st.st_mode) && !o->u.file.path)) return 3;
     return 1;

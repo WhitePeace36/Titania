@@ -499,11 +499,20 @@ static WINAPI DWORD tt_GetShortPathNameA(LPCSTR s, LPSTR d, DWORD n)
     std::string src;
     if (!s || !tt_read_guest_astr(s, src, 32768)) { tt_set_last_error(87 /* ERROR_INVALID_PARAMETER */); return 0; }
     tt::A16 w(src.c_str());
-    DWORD need = api<DWORD (WINAPI *)(LPCWSTR, LPWSTR, DWORD)>("kernel32", "GetShortPathNameW")(w.c_str(), nullptr, 0);
+    auto pW = api<DWORD (WINAPI *)(LPCWSTR, LPWSTR, DWORD)>("kernel32", "GetShortPathNameW");
+    DWORD need = pW(w.c_str(), nullptr, 0);
     if (!need) return 0;
-    std::vector<WCHAR> b(need + 1);
-    DWORD k = api<DWORD (WINAPI *)(LPCWSTR, LPWSTR, DWORD)>("kernel32", "GetShortPathNameW")(w.c_str(), b.data(), need + 1);
-    if (!k) return 0;
+    std::vector<WCHAR> b;
+    DWORD k = 0;
+    for (int attempt = 0; attempt < 4; attempt++) {
+        if (need > 0x100000u) return 0;
+        b.resize((size_t)need + 1);
+        k = pW(w.c_str(), b.data(), need + 1);
+        if (!k) return 0;
+        if (k < b.size()) break;
+        need = k;
+    }
+    if (k >= b.size()) return 0;
     int al = tt_utf16_to_acp(b.data(), (int)k, nullptr, 0);
     if (al < 0) return 0;
     if (!d || (DWORD)al >= n) return (DWORD)al + 1;

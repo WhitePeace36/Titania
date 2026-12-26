@@ -2090,8 +2090,10 @@ static WINAPI HRESULT tt_SLpIsCurrentInstalledProductKeyDefaultKey(HSLC hSLC, co
         return SL_E_VALUE_NOT_FOUND;
     }
     pthread_mutex_lock(&sl_lock);
-    auto it = sl_current_pkey.find(app_id);
-    BOOL is_def = (it == sl_current_pkey.end() && !sl_default_pkey_uninstalled) ? TRUE : FALSE;
+    auto it = sl_current_pkey.find(WINDOWS_PRO_SKU_ID);
+    BOOL is_def = (it == sl_current_pkey.end())
+        ? (!sl_default_pkey_uninstalled ? TRUE : FALSE)
+        : ((it->second == WINDOWS_PRO_PKEY_ID) ? TRUE : FALSE);
     pthread_mutex_unlock(&sl_lock);
     store_u32(pfIsDefault, is_def);
     return S_OK;

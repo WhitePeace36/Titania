@@ -14,6 +14,7 @@
 #include "titania.h"
 #include "nt_internal.h"
 #include "nt_hook_call.h"
+#include "util/guest_copy.h"
 #include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -169,27 +170,29 @@ static WINAPI void tt_CsrFreeCaptureBuffer(CSR_CAPTURE_BUFFER_ *CaptureBuffer)
     if (owned) tt_heap_free(CaptureBuffer);
 }
 
-static WINAPI ULONG tt_CsrAllocateMessagePointer(CSR_CAPTURE_BUFFER_ *CaptureBuffer, ULONG MessageLength, void **CapturedData)
+static ULONG csr_alloc_message_ptr_out(CSR_CAPTURE_BUFFER_ *CaptureBuffer, ULONG MessageLength,
+                                       void **CapturedData, void **out_ptr)
 {
+    if (out_ptr) *out_ptr = nullptr;
     NTSTATUS pst = 0;
     if (!CaptureBuffer || !CapturedData) return 0;
     if (!tt_probe_write_range(CapturedData, sizeof(void *), &pst)) return 0;
     if (!tt_probe_write_range(CaptureBuffer, offsetof(CSR_CAPTURE_BUFFER_, PointerOffsetsArray), &pst)) {
         void *nil = nullptr;
-        memcpy(CapturedData, &nil, sizeof(nil));
+        tt_poke_copy(CapturedData, &nil, sizeof(nil));
         return 0;
     }
 
     if (MessageLength == 0) {
         void *nil = nullptr;
-        memcpy(CapturedData, &nil, sizeof(nil));
+        tt_poke_copy(CapturedData, &nil, sizeof(nil));
         return 0;
     }
 
     ULONG aligned = 0;
     if (!align4_checked(MessageLength, &aligned)) {
         void *nil = nullptr;
-        memcpy(CapturedData, &nil, sizeof(nil));
+        tt_poke_copy(CapturedData, &nil, sizeof(nil));
         return 0;
     }
 
@@ -212,7 +215,7 @@ static WINAPI ULONG tt_CsrAllocateMessagePointer(CSR_CAPTURE_BUFFER_ *CaptureBuf
     if (total_size < offsetof(CSR_CAPTURE_BUFFER_, PointerOffsetsArray) ||
         (uintptr_t)base + (size_t)total_size < (uintptr_t)base) {
         void *nil = nullptr;
-        memcpy(CapturedData, &nil, sizeof(nil));
+        tt_poke_copy(CapturedData, &nil, sizeof(nil));
         return 0;
     }
 
@@ -223,12 +226,12 @@ static WINAPI ULONG tt_CsrAllocateMessagePointer(CSR_CAPTURE_BUFFER_ *CaptureBuf
     if (known) {
         if (ptr_idx >= max_ptrs) {
             void *nil = nullptr;
-            memcpy(CapturedData, &nil, sizeof(nil));
+            tt_poke_copy(CapturedData, &nil, sizeof(nil));
             return 0;
         }
         if (free_ptr < data_start || free_ptr > buf_limit || (size_t)(buf_limit - free_ptr) < (size_t)aligned) {
             void *nil = nullptr;
-            memcpy(CapturedData, &nil, sizeof(nil));
+            tt_poke_copy(CapturedData, &nil, sizeof(nil));
             return 0;
         }
     } else {
@@ -240,12 +243,12 @@ static WINAPI ULONG tt_CsrAllocateMessagePointer(CSR_CAPTURE_BUFFER_ *CaptureBuf
             __builtin_add_overflow(offsetof(CSR_CAPTURE_BUFFER_, PointerOffsetsArray), slot_off, &slot_end) ||
             slot_end > (size_t)total_size) {
             void *nil = nullptr;
-            memcpy(CapturedData, &nil, sizeof(nil));
+            tt_poke_copy(CapturedData, &nil, sizeof(nil));
             return 0;
         }
         if (free_ptr < base + slot_end || free_ptr > buf_limit || (size_t)(buf_limit - free_ptr) < (size_t)aligned) {
             void *nil = nullptr;
-            memcpy(CapturedData, &nil, sizeof(nil));
+            tt_poke_copy(CapturedData, &nil, sizeof(nil));
             return 0;
         }
     }
@@ -253,35 +256,41 @@ static WINAPI ULONG tt_CsrAllocateMessagePointer(CSR_CAPTURE_BUFFER_ *CaptureBuf
     if (!tt_probe_write_range(&CaptureBuffer->PointerOffsetsArray[ptr_idx], sizeof(ULONG_PTR), &pst) ||
         !tt_probe_write_range(free_ptr, aligned, &pst)) {
         void *nil = nullptr;
-        memcpy(CapturedData, &nil, sizeof(nil));
+        tt_poke_copy(CapturedData, &nil, sizeof(nil));
         return 0;
     }
 
     void *assigned = free_ptr;
-    memcpy(CapturedData, &assigned, sizeof(assigned));
+    if (!tt_poke_copy(CapturedData, &assigned, sizeof(assigned)))
+        return 0;
     CaptureBuffer->BufferEnd = free_ptr + aligned;
     CaptureBuffer->PointerOffsetsArray[ptr_idx] = (ULONG_PTR)CapturedData;
     CaptureBuffer->PointerCount = ptr_idx + 1u;
+    if (out_ptr) *out_ptr = assigned;
     return aligned;
+}
+
+static WINAPI ULONG tt_CsrAllocateMessagePointer(CSR_CAPTURE_BUFFER_ *CaptureBuffer, ULONG MessageLength, void **CapturedData)
+{
+    return csr_alloc_message_ptr_out(CaptureBuffer, MessageLength, CapturedData, nullptr);
 }
 
 static WINAPI ULONG tt_CsrAllocateCapturePointer(CSR_CAPTURE_BUFFER_ *CaptureBuffer, ULONG Length, void **CaptureData)
 {
-    return tt_CsrAllocateMessagePointer(CaptureBuffer, Length, CaptureData);
+    return csr_alloc_message_ptr_out(CaptureBuffer, Length, CaptureData, nullptr);
 }
 
 static WINAPI void tt_CsrCaptureMessageBuffer(CSR_CAPTURE_BUFFER_ *CaptureBuffer, const void *MessageString,
                                               ULONG StringLength, void **CapturedData)
 {
     if (!CapturedData) return;
-    ULONG cap = tt_CsrAllocateMessagePointer(CaptureBuffer, StringLength, CapturedData);
-    if (!MessageString || !StringLength || !cap) return;
-
     void *dst = nullptr;
+    ULONG cap = csr_alloc_message_ptr_out(CaptureBuffer, StringLength, CapturedData, &dst);
+    if (!MessageString || !StringLength || !cap || !dst) return;
+
     NTSTATUS pst = 0;
-    if (!tt_probe_read_val(CapturedData, &dst, &pst) || !dst) return;
     if (!tt_probe_read_range(MessageString, StringLength, &pst)) return;
-    memcpy(dst, MessageString, StringLength);
+    tt_poke_copy(dst, MessageString, StringLength);
 }
 
 static WINAPI void tt_CsrCaptureMessageString(CSR_CAPTURE_BUFFER_ *CaptureBuffer, const char *String,
@@ -291,47 +300,55 @@ static WINAPI void tt_CsrCaptureMessageString(CSR_CAPTURE_BUFFER_ *CaptureBuffer
     if (!CapturedString || !tt_probe_write_range(CapturedString, sizeof(*CapturedString), &pst)) return;
 
     if (!String) {
-        CapturedString->Length = 0;
-        CapturedString->MaximumLength = (USHORT)(MaximumLength > 0xFFFFu ? 0xFFFFu : MaximumLength);
+        USHORT zlen = 0;
+        USHORT mlen = (USHORT)(MaximumLength > 0xFFFFu ? 0xFFFFu : MaximumLength);
+        tt_poke_copy(&CapturedString->Length, &zlen, sizeof(zlen));
+        tt_poke_copy(&CapturedString->MaximumLength, &mlen, sizeof(mlen));
         if (MaximumLength > 0) {
-            ULONG cap = tt_CsrAllocateMessagePointer(CaptureBuffer, MaximumLength,
-                                                     reinterpret_cast<void **>(&CapturedString->Buffer));
-            char *buf = CapturedString->Buffer;
-            if (buf && cap > 0) memset(buf, 0, cap);
-            if (!buf) CapturedString->MaximumLength = 0;
+            void *raw = nullptr;
+            ULONG cap = csr_alloc_message_ptr_out(CaptureBuffer, MaximumLength,
+                                                  reinterpret_cast<void **>(&CapturedString->Buffer), &raw);
+            if (raw && cap > 0) tt_poke_zero(raw, cap);
+            if (!raw) tt_poke_copy(&CapturedString->MaximumLength, &zlen, sizeof(zlen));
         } else {
-            CapturedString->Buffer = nullptr;
+            char *nil = nullptr;
+            tt_poke_copy(&CapturedString->Buffer, &nil, sizeof(nil));
         }
         return;
     }
 
     ULONG alloc_len = (MaximumLength > StringLength) ? MaximumLength : StringLength;
-    CapturedString->Length = (USHORT)(StringLength > 0xFFFFu ? 0xFFFFu : StringLength);
+    USHORT slen = (USHORT)(StringLength > 0xFFFFu ? 0xFFFFu : StringLength);
+    USHORT zlen = 0;
+    tt_poke_copy(&CapturedString->Length, &slen, sizeof(slen));
     if (alloc_len == 0) {
-        CapturedString->MaximumLength = 0;
-        CapturedString->Buffer = nullptr;
+        char *nil = nullptr;
+        tt_poke_copy(&CapturedString->MaximumLength, &zlen, sizeof(zlen));
+        tt_poke_copy(&CapturedString->Buffer, &nil, sizeof(nil));
         return;
     }
 
-    ULONG cap = tt_CsrAllocateMessagePointer(CaptureBuffer, alloc_len,
-                                             reinterpret_cast<void **>(&CapturedString->Buffer));
-    char *buf = CapturedString->Buffer;
-    CapturedString->MaximumLength = (USHORT)(cap > 0xFFFFu ? 0xFFFFu : cap);
+    void *raw = nullptr;
+    ULONG cap = csr_alloc_message_ptr_out(CaptureBuffer, alloc_len,
+                                          reinterpret_cast<void **>(&CapturedString->Buffer), &raw);
+    char *buf = static_cast<char *>(raw);
+    USHORT max_len = (USHORT)(cap > 0xFFFFu ? 0xFFFFu : cap);
+    tt_poke_copy(&CapturedString->MaximumLength, &max_len, sizeof(max_len));
     if (!buf) {
-        CapturedString->Length = 0;
-        CapturedString->MaximumLength = 0;
+        tt_poke_copy(&CapturedString->Length, &zlen, sizeof(zlen));
+        tt_poke_copy(&CapturedString->MaximumLength, &zlen, sizeof(zlen));
         return;
     }
 
     if (StringLength > 0) {
-        if (tt_probe_read_range(String, StringLength, &pst)) {
-            memcpy(buf, String, StringLength);
-        } else {
-            CapturedString->Length = 0;
+        if (!tt_probe_read_range(String, StringLength, &pst) || !tt_poke_copy(buf, String, StringLength)) {
+            tt_poke_copy(&CapturedString->Length, &zlen, sizeof(zlen));
         }
     }
-    if (StringLength < cap)
-        buf[StringLength] = '\0';
+    if (StringLength < cap) {
+        char nul = '\0';
+        tt_poke_copy(buf + StringLength, &nul, 1);
+    }
 }
 
 static WINAPI NTSTATUS tt_CsrCaptureMessageMultiUnicodeStringsInPlace(
@@ -376,7 +393,7 @@ static WINAPI NTSTATUS tt_CsrCaptureMessageMultiUnicodeStringsInPlace(
     }
 
     CSR_CAPTURE_BUFFER_ *buf = nullptr;
-    memcpy(&buf, InOutCaptureBuffer, sizeof(buf));
+    if (!tt_peek_copy(&buf, InOutCaptureBuffer, sizeof(buf))) return ST_ACCESS_VIOLATION;
 
     bool allocated_here = false;
     if (!buf) {
@@ -399,30 +416,36 @@ static WINAPI NTSTATUS tt_CsrCaptureMessageMultiUnicodeStringsInPlace(
         if (orig.Length == 0) continue;
 
         ULONG need = (ULONG)orig.Length + (ULONG)sizeof(WCHAR);
-        ULONG cap = tt_CsrAllocateMessagePointer(buf, need, reinterpret_cast<void **>(&us->Buffer));
-        WCHAR *dst = us->Buffer;
-        if (!dst || cap < orig.Length) {
+        void *raw = nullptr;
+        ULONG cap = csr_alloc_message_ptr_out(buf, need, reinterpret_cast<void **>(&us->Buffer), &raw);
+        WCHAR *dst = static_cast<WCHAR *>(raw);
+        bool copy_ok = dst && cap >= orig.Length && tt_poke_copy(dst, orig.Buffer, orig.Length);
+        if (copy_ok && cap >= (ULONG)orig.Length + (ULONG)sizeof(WCHAR)) {
+            WCHAR nul = 0;
+            copy_ok = tt_poke_copy(reinterpret_cast<BYTE *>(dst) + orig.Length, &nul, sizeof(nul));
+        }
+        USHORT max_len = (USHORT)(cap > 0xFFFFu ? 0xFFFFu : cap);
+        if (copy_ok) copy_ok = tt_poke_copy(&us->MaximumLength, &max_len, sizeof(max_len));
+        if (!copy_ok) {
             /* Restore all previously mutated entries so no caller pointer dangles on failure. */
-            *us = orig;
-            for (size_t j = 0; j < mutated; j++) *saved[j].us = saved[j].orig;
+            tt_poke_copy(us, &orig, sizeof(orig));
+            for (size_t j = 0; j < mutated; j++) tt_poke_copy(saved[j].us, &saved[j].orig, sizeof(saved[j].orig));
             if (allocated_here) {
                 tt_CsrFreeCaptureBuffer(buf);
             } else if (tt_probe_write_range(buf, offsetof(CSR_CAPTURE_BUFFER_, PointerOffsetsArray), &pst)) {
                 buf->PointerCount = saved_ptr_count;
                 buf->BufferEnd = saved_buf_end;
             }
-            return ST_NO_MEMORY;
+            return (!dst || cap < orig.Length) ? ST_NO_MEMORY : ST_ACCESS_VIOLATION;
         }
-        memcpy(dst, orig.Buffer, orig.Length);
-        if (cap >= (ULONG)orig.Length + (ULONG)sizeof(WCHAR)) {
-            WCHAR nul = 0;
-            memcpy(reinterpret_cast<BYTE *>(dst) + orig.Length, &nul, sizeof(nul));
-        }
-        us->MaximumLength = (USHORT)(cap > 0xFFFFu ? 0xFFFFu : cap);
         mutated = i + 1;
     }
 
-    memcpy(InOutCaptureBuffer, &buf, sizeof(buf));
+    if (!tt_poke_copy(InOutCaptureBuffer, &buf, sizeof(buf))) {
+        for (size_t j = 0; j < mutated; j++) tt_poke_copy(saved[j].us, &saved[j].orig, sizeof(saved[j].orig));
+        if (allocated_here) tt_CsrFreeCaptureBuffer(buf);
+        return ST_ACCESS_VIOLATION;
+    }
     return ST_SUCCESS;
 }
 
@@ -555,29 +578,30 @@ static WINAPI NTSTATUS tt_CsrSetPriorityClass(HANDLE Process, ULONG *PriorityCla
     if (!tt_probe_read_val(PriorityClass, &req, &pst)) return pst;
     if (!tt_probe_write_range(PriorityClass, sizeof(ULONG), &pst)) return pst;
 
-    PROCESS_PRIORITY_CLASS_ ppc = {};
+    tt::GuestScratch<PROCESS_PRIORITY_CLASS_> ppc;
+    if (!ppc) return ST_NO_MEMORY;
     if (req == 0) {
         NTSTATUS st = 0;
-        if (!::tt_ntdll_hooked_qip(Process, 18 /* ProcessPriorityClass */, &ppc, sizeof(ppc), nullptr, &st))
-            st = tt_nt_query_info_process_internal(Process, 18 /* ProcessPriorityClass */, &ppc, sizeof(ppc), nullptr);
+        if (!::tt_ntdll_hooked_qip(Process, 18 /* ProcessPriorityClass */, ppc.get(), sizeof(*ppc.get()), nullptr, &st))
+            st = tt_nt_query_info_process_internal(Process, 18 /* ProcessPriorityClass */, ppc.get(), sizeof(*ppc.get()), nullptr);
         if (st < 0) return st;
-        ULONG cur = ppc.PriorityClass;
+        ULONG cur = ppc->PriorityClass;
         memcpy(PriorityClass, &cur, sizeof(cur));
         return ST_SUCCESS;
     }
 
     if (req > 0xFFu) return ST_INVALID_PARAMETER;
     NTSTATUS qst = 0;
-    if (!::tt_ntdll_hooked_qip(Process, 18 /* ProcessPriorityClass */, &ppc, sizeof(ppc), nullptr, &qst))
-        qst = tt_nt_query_info_process_internal(Process, 18 /* ProcessPriorityClass */, &ppc, sizeof(ppc), nullptr);
+    if (!::tt_ntdll_hooked_qip(Process, 18 /* ProcessPriorityClass */, ppc.get(), sizeof(*ppc.get()), nullptr, &qst))
+        qst = tt_nt_query_info_process_internal(Process, 18 /* ProcessPriorityClass */, ppc.get(), sizeof(*ppc.get()), nullptr);
     if (qst < 0) {
         /* A handle granted only PROCESS_SET_INFORMATION fails query with STATUS_ACCESS_DENIED;
          * default Foreground = 0 and still apply the requested priority class. */
         if (qst != ST_ACCESS_DENIED) return qst;
-        ppc.Foreground = 0;
+        ppc->Foreground = 0;
     }
-    ppc.PriorityClass = (BYTE)req;
-    return tt_nt_set_info_process_internal(Process, 18 /* ProcessPriorityClass */, &ppc, sizeof(ppc));
+    ppc->PriorityClass = (BYTE)req;
+    return tt_nt_set_info_process_internal(Process, 18 /* ProcessPriorityClass */, ppc.get(), sizeof(*ppc.get()));
 }
 
 static WINAPI NTSTATUS tt_CsrpProcessCallbackRequest(void *ApiMessage)

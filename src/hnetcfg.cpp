@@ -3557,9 +3557,14 @@ class NATEventManager final : public tt::Com<NATEventManager, INATEventManager> 
 public:
     ~NATEventManager()
     {
-        if (ext_ip_cb_) { tt::AppCall app; ext_ip_cb_->Release(); }
-        if (num_entries_cb_) { tt::AppCall app; num_entries_cb_->Release(); }
+        IUnknown *c1 = ext_ip_cb_;
+        IUnknown *c2 = num_entries_cb_;
+        ext_ip_cb_ = nullptr;
+        num_entries_cb_ = nullptr;
         pthread_mutex_destroy(&lock_);
+        tt::CallRefs refs;
+        if (c2) refs.hold(c2, [](void *p) { tt::AppCall app; static_cast<IUnknown *>(p)->Release(); });
+        if (c1) { tt::AppCall app; c1->Release(); }
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDispatch_fw, &IID_INATEventManager }); }
     FW_DISPATCH_IMPL(INATEventManager)
@@ -3624,7 +3629,11 @@ public:
 /* ---- COM class factories ---- */
 template <class T> HRESULT create_obj(const GUID &iid, void **out)
 {
-    T *o = new T();
+    T *o = new (std::nothrow) T();
+    if (!o) {
+        if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr;
+        return E_OUTOFMEMORY;
+    }
     HRESULT hr = o->QueryInterface(iid, out);
     o->Release();
     return hr;

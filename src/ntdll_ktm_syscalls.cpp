@@ -2058,8 +2058,14 @@ static WINAPI NTSTATUS tt_NtOpenTransaction(HANDLE *tx_handle, DWORD desired_acc
         found = lookup_named_object(canon_name, tt_ktm::KIND_TX, &lst);
         if (!found) return lst;
         if (tm_ref) {
-            auto *t = (tt_ktm::tx_state *)found->u.custom.data;
-            if (!t || (t->has_tm && !tt_ktm::guid_eq(t->tm_id, tm_ref->id))) {
+            bool mismatch = false;
+            {
+                auto &reg = tt_ktm::ktm_reg();
+                tt::ScopedLock lk(reg.mu);
+                auto *t = (tt_ktm::tx_state *)found->u.custom.data;
+                mismatch = !t || (t->has_tm && !tt_ktm::guid_eq(t->tm_id, tm_ref->id));
+            }
+            if (mismatch) {
                 tt_object_handle_unpin(found);
                 return ST_TRANSACTION_NOT_FOUND;
             }

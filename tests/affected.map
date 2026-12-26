@@ -14909,3 +14909,15 @@ src/wic_codecs.cpp                   ^test_h15k_gpwic_1440\b
 src/wic_meta.cpp                     ^test_h15k_gpwic_1440\b
 src/wic_convert.cpp                  ^test_h15k_gpwic_1440\b
 tests/test_h15k_gpwic_1440.c         ^test_h15k_gpwic_1440\b
+src/p3_adsldpc.cpp                   ^test_h15n_a_1440\b
+src/ntdll_csr.cpp                    ^test_h15n_a_1440\b
+src/kernelbase_p3_ext.cpp            ^test_h15n_a_1440\b
+src/snmp_net_ext.cpp                 ^test_h15n_a_1440\b
+src/winsqlite3.cpp                   ^test_h15n_a_1440\b
+src/licensing.cpp                    ^test_h15n_a_1440\b
+src/file.cpp                         ^test_h15n_a_1440\b
+src/ansi_compat.cpp                  ^test_h15n_a_1440\b
+src/ntdll_ktm_syscalls.cpp           ^test_h15n_a_1440\b
+src/resutils.cpp                     ^test_h15n_a_1440\b
+src/hnetcfg.cpp                      ^test_h15n_a_1440\b
+tests/test_h15n_a_1440.c             ^test_h15n_a_1440\b

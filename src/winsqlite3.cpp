@@ -1747,18 +1747,27 @@ struct WinVaReader {
     }
 };
 
-static void append_quoted_sql(std::string &out, const char *s, int max_chars, char quote_ch, bool wrap)
+static void append_quoted_sql(std::string &out, const char *s, size_t len, char quote_ch, bool wrap)
 {
     if (!s) {
         out += wrap ? "NULL" : "(NULL)";
         return;
     }
     if (wrap) out.push_back(quote_ch);
-    for (int i = 0; s[i] && (max_chars < 0 || i < max_chars); ++i) {
+    for (size_t i = 0; i < len; ++i) {
         if (s[i] == quote_ch) out.push_back(quote_ch);
         out.push_back(s[i]);
     }
     if (wrap) out.push_back(quote_ch);
+}
+
+static inline bool probe_fmt_str(const char *s, int64_t prec, size_t &out_len)
+{
+    out_len = 0;
+    if (!s) return false;
+    if (prec == 0) return true;
+    if (prec > 0) return tt_safe_strnlen(s, 1, static_cast<size_t>(prec), &out_len);
+    return tt_safe_cstrnlen(s, 1u << 20, &out_len);
 }
 
 static std::string format_sqlite_va(const char *fmt, void *va_ptr)
@@ -1928,10 +1937,9 @@ static std::string format_sqlite_va(const char *fmt, void *va_ptr)
         case 's':
         case 'z': {
             char *s = va.next_slot<char *>();
-            bool valid_s = (s != nullptr) && probe_cstr_opt(s);
+            size_t slen = 0;
+            bool valid_s = probe_fmt_str(s, prec, slen);
             const char *src = valid_s ? s : "";
-            size_t slen = strlen(src);
-            if (prec >= 0 && static_cast<size_t>(prec) < slen) slen = static_cast<size_t>(prec);
             size_t pad = (has_width && static_cast<size_t>(width) > slen) ? (static_cast<size_t>(width) - slen) : 0u;
             if (!flag_minus && pad > 0) append_chars(pad, ' ');
             append_bounded(src, slen);
@@ -1946,11 +1954,12 @@ static std::string format_sqlite_va(const char *fmt, void *va_ptr)
         case 'Q':
         case 'w': {
             const char *s = va.next_slot<const char *>();
-            if (s && !probe_cstr_opt(s)) s = nullptr;
+            size_t slen = 0;
+            if (s && !probe_fmt_str(s, prec, slen)) s = nullptr;
             char qch = (spec == 'w') ? '"' : '\'';
             bool wrap = (spec == 'Q');
             std::string piece;
-            append_quoted_sql(piece, s, prec >= 0 ? static_cast<int>(prec) : -1, qch, wrap);
+            append_quoted_sql(piece, s, slen, qch, wrap);
             size_t pad = (has_width && static_cast<size_t>(width) > piece.size()) ? (static_cast<size_t>(width) - piece.size()) : 0u;
             if (!flag_minus && pad > 0) append_chars(pad, ' ');
             append_bounded(piece.data(), piece.size());

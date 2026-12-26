@@ -32,6 +32,7 @@
 #include <net/if.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 #include <algorithm>
 #include <atomic>
@@ -647,7 +648,7 @@ class WsdUdpMsgParamsImpl final : public IWSDUdpMessageParametersObj {
     std::shared_ptr<IWSDUdpAddressObj> local_;
     std::shared_ptr<IWSDUdpAddressObj> remote_;
     WSDUdpRetransmitParams_T retransmit_{ 0, 1, 50, 250, 450 };
-    static void release_addr(IWSDUdpAddressObj *p) { if (p) p->Release(); }
+    static void release_addr(IWSDUdpAddressObj *p) { if (p) { tt::AppCall ac; p->Release(); } }
 public:
     WsdUdpMsgParamsImpl() = default;
     ~WsdUdpMsgParamsImpl() {
@@ -682,14 +683,14 @@ public:
             cur = local_;
         }
         *ppAddr = cur.get();
-        if (cur) cur->AddRef();
+        if (cur) { tt::AppCall ac; cur->AddRef(); }
         return cur ? HR_OK_ : (HRESULT)0x80004004u /* E_ABORT */;
     }
     HRESULT WINAPI SetLocalAddress(IWSDUdpAddressObj *pAddr) override {
         std::shared_ptr<IWSDUdpAddressObj> next;
         if (pAddr) {
             if (!com_ptr_readable(pAddr)) return HR_E_INVALIDARG_;
-            pAddr->AddRef();
+            { tt::AppCall ac; pAddr->AddRef(); }
             next.reset(pAddr, release_addr);
         }
         std::shared_ptr<IWSDUdpAddressObj> old;
@@ -708,14 +709,14 @@ public:
             cur = remote_;
         }
         *ppAddr = cur.get();
-        if (cur) cur->AddRef();
+        if (cur) { tt::AppCall ac; cur->AddRef(); }
         return cur ? HR_OK_ : (HRESULT)0x80004004u /* E_ABORT */;
     }
     HRESULT WINAPI SetRemoteAddress(IWSDUdpAddressObj *pAddr) override {
         std::shared_ptr<IWSDUdpAddressObj> next;
         if (pAddr) {
             if (!com_ptr_readable(pAddr)) return HR_E_INVALIDARG_;
-            pAddr->AddRef();
+            { tt::AppCall ac; pAddr->AddRef(); }
             next.reset(pAddr, release_addr);
         }
         std::shared_ptr<IWSDUdpAddressObj> old;
@@ -1013,10 +1014,12 @@ class WsdDiscoveryProviderImpl final : public IWSDiscoveryProviderObj {
     DWORD af_ = 1; /* WSDAPI_ADDRESSFAMILY_IPV4 */
 public:
     explicit WsdDiscoveryProviderImpl(IWSDXMLContextObj *ctx) : ctx_(ctx) {
-        if (ctx_) ctx_->AddRef();
-        else ctx_ = new WsdXmlContextImpl();
+        if (ctx_) { tt::AppCall ac; ctx_->AddRef(); }
     }
-    ~WsdDiscoveryProviderImpl() { if (ctx_) ctx_->Release(); }
+    ~WsdDiscoveryProviderImpl() {
+        if (ctx_) { tt::AppCall ac; ctx_->Release(); }
+        pthread_mutex_destroy(&mu_);
+    }
     HRESULT WINAPI QueryInterface(const GUID_WSD *riid, void **ppv) override {
         if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return HR_E_POINTER_;
         *ppv = nullptr;
@@ -1060,7 +1063,7 @@ public:
     HRESULT WINAPI GetXMLContext(IWSDXMLContextObj **ppCtx) override {
         if (!ppCtx || !tt_mem_writable(ppCtx, sizeof(*ppCtx))) return HR_E_POINTER_;
         *ppCtx = ctx_;
-        if (ctx_) ctx_->AddRef();
+        if (ctx_) { tt::AppCall ac; ctx_->AddRef(); }
         return HR_OK_;
     }
 };
@@ -1529,6 +1532,7 @@ class WsdDiscoveryPublisherImpl final : public IWSDiscoveryPublisherObj {
     int wake_pipe_[2] = { -1, -1 };
     int listen_fd_ = -1;
     HANDLE listen_thread_ = nullptr;
+    std::atomic<pid_t> listen_tid_{0};
     bool listen_starting_ = false;
     std::atomic<bool> stop_{false};
 
@@ -1746,6 +1750,7 @@ class WsdDiscoveryPublisherImpl final : public IWSDiscoveryPublisherObj {
         int wake_fd = a->wake_fd;
         int fd = a->listen_fd;
         delete a;
+        self->listen_tid_.store((pid_t)syscall(SYS_gettid), std::memory_order_release);
         std::vector<char> buf(65536);
         while (!self->stop_.load(std::memory_order_acquire)) {
             struct pollfd pfds[2];
@@ -1776,11 +1781,17 @@ class WsdDiscoveryPublisherImpl final : public IWSDiscoveryPublisherObj {
                     std::string pkt(buf.data(), (size_t)n);
                     if (pkt.find("discovery/Probe") != std::string::npos &&
                         pkt.find("discovery/ProbeMatches") == std::string::npos) {
-                        self->dispatch_incoming_probe(pkt, src);
+                        if (!self->try_addref()) goto done;
+                        {
+                            tt::UnwindUndo self_undo(self, undo_release_self);
+                            self->dispatch_incoming_probe(pkt, src);
+                        }
+                        if (self->Release() == 0) goto done;
                     }
                 }
             }
         }
+    done:
         if (fd >= 0) close(fd);
         return 0;
     }
@@ -1860,8 +1871,7 @@ class WsdDiscoveryPublisherImpl final : public IWSDiscoveryPublisherObj {
 
 public:
     explicit WsdDiscoveryPublisherImpl(IWSDXMLContextObj *ctx) : ctx_(ctx) {
-        if (ctx_) ctx_->AddRef();
-        else ctx_ = new WsdXmlContextImpl();
+        if (ctx_) { tt::AppCall ac; ctx_->AddRef(); }
     }
     ~WsdDiscoveryPublisherImpl() {
         HANDLE th = nullptr;
@@ -1884,11 +1894,13 @@ public:
             (void)r;
         }
         if (th) {
+            pid_t cur_tid = (pid_t)syscall(SYS_gettid);
+            bool on_listener = (listen_tid_.load(std::memory_order_acquire) == cur_tid);
             typedef DWORD (WINAPI *wfso_t)(HANDLE, DWORD);
             typedef BOOL (WINAPI *ch_t)(HANDLE);
             static const wfso_t wfso = (wfso_t)tt_builtin_lookup("kernel32", "WaitForSingleObject");
             static const ch_t ch = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle");
-            if (wfso) wfso(th, 0xFFFFFFFFu);
+            if (!on_listener && wfso) wfso(th, 0xFFFFFFFFu);
             if (ch) ch(th);
         }
         wake_pipe_[0] = -1;
@@ -1896,7 +1908,7 @@ public:
         if (wfd >= 0) close(wfd);
         if (rfd >= 0) close(rfd);
         old_sinks.clear();
-        if (ctx_) ctx_->Release();
+        if (ctx_) { tt::AppCall ac; ctx_->Release(); }
         pthread_mutex_destroy(&mu_);
     }
     HRESULT WINAPI QueryInterface(const GUID_WSD *riid, void **ppv) override {
@@ -2052,7 +2064,7 @@ public:
         if (!ppCtx) return HR_E_INVALIDARG_;
         if (!tt_mem_writable(ppCtx, sizeof(*ppCtx))) return HR_E_POINTER_;
         *ppCtx = ctx_;
-        if (ctx_) ctx_->AddRef();
+        if (ctx_) { tt::AppCall ac; ctx_->AddRef(); }
         return HR_OK_;
     }
 };
@@ -5208,7 +5220,14 @@ static WINAPI HRESULT tt_WSDCreateDiscoveryProvider(void *pContext, void **ppPro
     if (!ppProvider || !tt_mem_writable(ppProvider, sizeof(*ppProvider))) return HR_E_POINTER_;
     *ppProvider = nullptr;
     if (pContext && !tt_wsd::com_ptr_readable(pContext)) return HR_E_INVALIDARG_;
-    auto *obj = new (std::nothrow) tt_wsd::WsdDiscoveryProviderImpl((tt_wsd::IWSDXMLContextObj *)pContext);
+    tt_wsd::WsdXmlContextImpl *owned_ctx = nullptr;
+    if (!pContext) {
+        owned_ctx = new (std::nothrow) tt_wsd::WsdXmlContextImpl();
+        if (!owned_ctx) return HR_E_OUTOFMEM_;
+    }
+    auto *ctx = pContext ? (tt_wsd::IWSDXMLContextObj *)pContext : static_cast<tt_wsd::IWSDXMLContextObj *>(owned_ctx);
+    auto *obj = new (std::nothrow) tt_wsd::WsdDiscoveryProviderImpl(ctx);
+    if (owned_ctx) owned_ctx->Release();
     if (!obj) return HR_E_OUTOFMEM_;
     *ppProvider = static_cast<tt_wsd::IWSDiscoveryProviderObj *>(obj);
     return 0;
@@ -5222,7 +5241,14 @@ static WINAPI HRESULT tt_WSDCreateDiscoveryPublisher(void *pContext, void **ppPu
     if (!ppPublisher || !tt_mem_writable(ppPublisher, sizeof(*ppPublisher))) return HR_E_POINTER_;
     *ppPublisher = nullptr;
     if (pContext && !tt_wsd::com_ptr_readable(pContext)) return HR_E_INVALIDARG_;
-    auto *obj = new (std::nothrow) tt_wsd::WsdDiscoveryPublisherImpl((tt_wsd::IWSDXMLContextObj *)pContext);
+    tt_wsd::WsdXmlContextImpl *owned_ctx = nullptr;
+    if (!pContext) {
+        owned_ctx = new (std::nothrow) tt_wsd::WsdXmlContextImpl();
+        if (!owned_ctx) return HR_E_OUTOFMEM_;
+    }
+    auto *ctx = pContext ? (tt_wsd::IWSDXMLContextObj *)pContext : static_cast<tt_wsd::IWSDXMLContextObj *>(owned_ctx);
+    auto *obj = new (std::nothrow) tt_wsd::WsdDiscoveryPublisherImpl(ctx);
+    if (owned_ctx) owned_ctx->Release();
     if (!obj) return HR_E_OUTOFMEM_;
     *ppPublisher = static_cast<tt_wsd::IWSDiscoveryPublisherObj *>(obj);
     return 0;

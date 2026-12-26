@@ -581,18 +581,16 @@ static ADS_THISCALL void tt_CLexer_SetFSlashDisabler(CLexerObj_ *self, BOOL bFla
     pthread_mutex_unlock(&g_lexer_mu);
 }
 
-static ADS_THISCALL HRESULT tt_CLexer_GetNextToken(CLexerObj_ *self, WCHAR *szToken, DWORD *pdwToken)
+static HRESULT lexer_get_next_token(CLexerObj_ *self, std::u16string &tok, DWORD *pdwToken)
 {
-    if (!self || !szToken || !pdwToken) return E_POINTER_;
-    if (!tt_mem_writable(szToken, sizeof(WCHAR)) || !tt_mem_writable(pdwToken, sizeof(DWORD)))
-        return E_POINTER_;
+    tok.clear();
+    if (!self || !pdwToken) return E_POINTER_;
 
     pthread_mutex_lock(&g_lexer_mu);
     auto it = g_lexers.find(self);
     if (it == g_lexers.end()) {
         pthread_mutex_unlock(&g_lexer_mu);
         *pdwToken = TOKEN_END_;
-        szToken[0] = 0;
         return E_ADS_BAD_PATHNAME_;
     }
     auto &st = it->second;
@@ -601,7 +599,6 @@ static ADS_THISCALL HRESULT tt_CLexer_GetNextToken(CLexerObj_ *self, WCHAR *szTo
     if (st.pos >= p.size()) {
         pthread_mutex_unlock(&g_lexer_mu);
         *pdwToken = TOKEN_END_;
-        szToken[0] = 0;
         return S_OK_;
     }
 
@@ -622,16 +619,12 @@ static ADS_THISCALL HRESULT tt_CLexer_GetNextToken(CLexerObj_ *self, WCHAR *szTo
 
     DWORD d = is_delim(p[st.pos]);
     if (d) {
-        char16_t c = p[st.pos++];
+        tok.push_back(p[st.pos++]);
         pthread_mutex_unlock(&g_lexer_mu);
-        if (!tt_mem_writable(szToken, 2 * sizeof(WCHAR))) return E_POINTER_;
-        szToken[0] = (WCHAR)c;
-        szToken[1] = 0;
         *pdwToken = d;
         return S_OK_;
     }
 
-    std::u16string tok;
     while (st.pos < p.size()) {
         char16_t c = p[st.pos];
         if (c == '\\' && st.pos + 1 < p.size()) {
@@ -647,10 +640,28 @@ static ADS_THISCALL HRESULT tt_CLexer_GetNextToken(CLexerObj_ *self, WCHAR *szTo
     pthread_mutex_unlock(&g_lexer_mu);
 
     while (!tok.empty() && (tok.back() == ' ' || tok.back() == '\t')) tok.pop_back();
+    *pdwToken = TOKEN_IDENTIFIER_;
+    return S_OK_;
+}
+
+static ADS_THISCALL HRESULT tt_CLexer_GetNextToken(CLexerObj_ *self, WCHAR *szToken, DWORD *pdwToken)
+{
+    if (!self || !szToken || !pdwToken) return E_POINTER_;
+    if (!tt_mem_writable(szToken, sizeof(WCHAR)) || !tt_mem_writable(pdwToken, sizeof(DWORD)))
+        return E_POINTER_;
+
+    std::u16string tok;
+    DWORD ttype = TOKEN_END_;
+    HRESULT hr = lexer_get_next_token(self, tok, &ttype);
+    if (hr != S_OK_) {
+        *pdwToken = ttype;
+        szToken[0] = 0;
+        return hr;
+    }
     if (!tt_mem_writable(szToken, (tok.size() + 1) * sizeof(WCHAR))) return E_POINTER_;
     if (!tok.empty()) memcpy(szToken, tok.data(), tok.size() * sizeof(WCHAR));
     szToken[tok.size()] = 0;
-    *pdwToken = TOKEN_IDENTIFIER_;
+    *pdwToken = ttype;
     return S_OK_;
 }
 
@@ -825,16 +836,14 @@ static WINAPI HRESULT tt_Component(CLexerObj_ *pLexer, ADS_OBJECTINFO_ *pObjectI
 {
     if (!pLexer || !pObjectInfo || !tt_mem_writable(pObjectInfo, sizeof(ADS_OBJECTINFO_)))
         return E_POINTER_;
-    WCHAR tok[512] = {};
+    std::u16string key, sep, val;
     DWORD ttype = 0;
-    HRESULT hr = tt_CLexer_GetNextToken(pLexer, tok, &ttype);
+    HRESULT hr = lexer_get_next_token(pLexer, key, &ttype);
     if (hr != S_OK_ || ttype != TOKEN_IDENTIFIER_) return E_ADS_BAD_PATHNAME_;
-    std::u16string key, val;
-    read_wstr(tok, key, 512);
-    hr = tt_CLexer_GetNextToken(pLexer, tok, &ttype);
+    hr = lexer_get_next_token(pLexer, sep, &ttype);
     if (hr == S_OK_ && ttype == TOKEN_EQUAL_) {
-        if (tt_CLexer_GetNextToken(pLexer, tok, &ttype) == S_OK_ && ttype == TOKEN_IDENTIFIER_)
-            read_wstr(tok, val, 512);
+        if (lexer_get_next_token(pLexer, val, &ttype) != S_OK_ || ttype != TOKEN_IDENTIFIER_)
+            val.clear();
     }
     DWORD idx = pObjectInfo->NumComponents;
     if (idx >= 4096u) return E_OUTOFMEMORY_;
@@ -1735,9 +1744,12 @@ static WINAPI HRESULT tt_LdapTypeToAdsTypeCopyConstruct(const LDAPOBJECTARRAY_ *
     *ppAdsDest = nullptr;
     *pdwNumValues = 0;
     DWORD ads_type = tt_MapLDAPTypeToADSType(dwSyntaxId);
-    *pdwAdsType = ads_type;
     DWORD count = pLdapSrc->dwCount;
     BOOL is_str = pLdapSrc->fIsString;
+    bool is_oct_type = (ads_type == ADSTYPE_OCTET_STRING_ || ads_type == ADSTYPE_PROV_SPECIFIC_ ||
+                        ads_type == ADSTYPE_NT_SECURITY_DESCRIPTOR_);
+    DWORD out_type = (!is_str && !is_oct_type) ? (DWORD)ADSTYPE_OCTET_STRING_ : ads_type;
+    *pdwAdsType = out_type;
     const LDAPOBJECT_ *src_objs = pLdapSrc->pLdapObjects;
     if (count == 0 || !src_objs) return S_OK_;
     if (count > 65536u) return E_OUTOFMEMORY_;
@@ -1748,8 +1760,8 @@ static WINAPI HRESULT tt_LdapTypeToAdsTypeCopyConstruct(const LDAPOBJECTARRAY_ *
     for (DWORD i = 0; i < count; i++) {
         const LDAPOBJECT_ &src = src_objs[i];
         ADSVALUE_ &dst = arr[i];
-        dst.dwType = ads_type;
-        if (!is_str || ads_type == ADSTYPE_OCTET_STRING_ || ads_type == ADSTYPE_NT_SECURITY_DESCRIPTOR_) {
+        dst.dwType = out_type;
+        if (!is_str) {
             DWORD len = src.bvVal.bv_len;
             if (len > 16u * 1024u * 1024u) { tt_AdsTypeFreeAdsObjects(arr, i); return E_OUTOFMEMORY_; }
             dst.OctetString.dwLength = len;
@@ -1757,6 +1769,15 @@ static WINAPI HRESULT tt_LdapTypeToAdsTypeCopyConstruct(const LDAPOBJECTARRAY_ *
             if (!dst.OctetString.lpValue) { tt_AdsTypeFreeAdsObjects(arr, i); return E_OUTOFMEMORY_; }
             if (len && src.bvVal.bv_val && tt_mem_readable(src.bvVal.bv_val, len))
                 memcpy(dst.OctetString.lpValue, src.bvVal.bv_val, len);
+        } else if (is_oct_type) {
+            std::u16string s;
+            if (src.strVal) read_wstr(src.strVal, s, 65536);
+            std::string bytes = tt_u16_to_utf8(s);
+            DWORD len = (DWORD)bytes.size();
+            dst.OctetString.dwLength = len;
+            dst.OctetString.lpValue = (BYTE *)tt_AllocADsMem(len ? len : 1);
+            if (!dst.OctetString.lpValue) { tt_AdsTypeFreeAdsObjects(arr, i); return E_OUTOFMEMORY_; }
+            if (len) memcpy(dst.OctetString.lpValue, bytes.data(), len);
         } else {
             std::u16string s;
             if (src.strVal) read_wstr(src.strVal, s, 65536);
