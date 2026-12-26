@@ -384,14 +384,16 @@ void Engine::destroy_locked(Voice *v, bool force, std::vector<Fx> &fx_out, std::
 
 void Engine::destroy(Voice *v, bool force)
 {
-    std::vector<Fx> fx;
+    FxHold fx_hold;
+    std::vector<Fx> fx_fallback;
+    std::vector<Fx> &fx = fx_hold ? fx_hold.vec() : fx_fallback;
     std::vector<MasterClient> clients;
     {
         EngineHold l(lock);
         destroy_locked(v, force, fx, clients);
     }
     for (MasterClient &mc : clients) release_master_client(mc);
-    release_fx_list(fx);
+    if (!fx_hold) release_fx_list(fx_fallback);
 }
 
 void Engine::free_voice_mem(Voice *v)
@@ -415,8 +417,10 @@ void Engine::drain_doomed()
         }
         if (!clients.empty() || !fx.empty()) {
             callout([&]() {
+                FxHold fx_hold;
+                if (fx_hold) fx_hold.vec().swap(fx);
                 for (MasterClient &mc : clients) release_master_client(mc);
-                release_fx_list(fx);
+                if (!fx_hold) release_fx_list(fx);
             });
         }
     }

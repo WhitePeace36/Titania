@@ -54,7 +54,7 @@ typedef struct TestXapo {
     volatile LONG max_frame_overflows;
     UINT32 locked_rate;
     UINT32 locked_max_frames;
-    UINT32 fail_lock_rate;       /* return E_FAIL from LockForProcess at this rate */
+    UINT32 fail_lock_rate;       /* return E_FAIL from LockForProcess at this rate (0xFFFFFFFF = always) */
     UINT32 fault_lock_rate;      /* raise AV in LockForProcess at this rate (0xFFFFFFFF = always) */
     int fault_props;             /* raise AV in GetRegistrationProperties */
     int fault_qi_params;         /* raise AV in QI(IXAPOParameters) */
@@ -116,7 +116,7 @@ static HRESULT WINAPI tx_lock(IXAPO *t, UINT32 nin, const XAPO_LOCKFORPROCESS_BU
     UINT32 rate = in && in->pFormat ? in->pFormat->nSamplesPerSec : 0;
     if (tx->fault_lock_rate == 0xFFFFFFFFu || (tx->fault_lock_rate && rate == tx->fault_lock_rate))
         trigger_av();
-    if (tx->fail_lock_rate && rate == tx->fail_lock_rate)
+    if (tx->fail_lock_rate == 0xFFFFFFFFu || (tx->fail_lock_rate && rate == tx->fail_lock_rate))
         return E_FAIL;
     InterlockedIncrement(&tx->lock_calls);
     InterlockedIncrement(&tx->locked);
@@ -250,9 +250,25 @@ static void test_h14c_3(IXAudio2 *xa, IXAudio2MasteringVoice *master)
     CHECK(vd.InputSampleRate == 96000, "H14C-3: rate reverted to 96000 (got %u)", vd.InputSampleRate);
     CHECK(fx.locked == 1 && fx.locked_rate == 96000, "H14C-3: FX restored at 96000 Hz (rate=%u locked=%ld)", fx.locked_rate, (long)fx.locked);
 
-    IXAudio2SourceVoice_DestroyVoice(v);
+    /* Double-failure rollback check (review #1): when BOTH new rate AND old rollback rate fail LockForProcess,
+     * unlocked XAPOs must NOT be installed back into v->fx; fx must be released and never passed to Process(). */
+    fx.fail_lock_rate = 0xFFFFFFFFu;
+    LONG proc_before = fx.process_calls;
+    hr = IXAudio2SourceVoice_SetSourceSampleRate(v, 44100);
+    CHECK(hr == XAUDIO2_E_INVALID_CALL, "H14C-3: double-fail relock -> 0x%08lx", (unsigned long)hr);
     CHECK(fx.locked == 0 && fx.x_refs == 0 && fx.p_refs == 0,
-          "H14C-3: cleanup locked=%ld x_refs=%ld p_refs=%ld", (long)fx.locked, (long)fx.x_refs, (long)fx.p_refs);
+          "H14C-3: double-fail released unlocked FX (lk=%ld x=%ld p=%ld)", (long)fx.locked, (long)fx.x_refs, (long)fx.p_refs);
+    IXAudio2SourceVoice_GetVoiceDetails(v, &vd);
+    CHECK(vd.InputSampleRate == 96000, "H14C-3: double-fail rate reverted to 96000 (got %u)", vd.InputSampleRate);
+    CHECK(IXAudio2SourceVoice_SubmitSourceBuffer(v, &buf, NULL) == S_OK, "H14C-3: post-double-fail submit");
+    CHECK(IXAudio2SourceVoice_Start(v, 0, 0) == S_OK, "H14C-3: post-double-fail start");
+    step_pass();
+    CHECK(fx.process_calls == proc_before, "H14C-3: unlocked FX never called in Process (before=%ld after=%ld)",
+          (long)proc_before, (long)fx.process_calls);
+    CHECK(IXAudio2SourceVoice_Stop(v, 0, 0) == S_OK, "H14C-3: post-double-fail stop");
+    CHECK(IXAudio2SourceVoice_FlushSourceBuffers(v) == S_OK, "H14C-3: post-double-fail flush");
+
+    IXAudio2SourceVoice_DestroyVoice(v);
 }
 
 /* ---- H14C-6: SEH unwind ref/lock safety in build_and_lock_fx, SetOutputVoices, SetEffectChain ---- */
@@ -329,6 +345,23 @@ static void test_h14c_6(IXAudio2 *xa)
           "H14C-6d: fx0 unlocked+released (x=%ld p=%ld lk=%ld)", (long)fx0.x_refs, (long)fx0.p_refs, (long)fx0.locked);
     CHECK(fx1.x_refs == 0 && fx1.p_refs == 0 && fx1.locked == 0,
           "H14C-6d: fx1 released (x=%ld p=%ld lk=%ld)", (long)fx1.x_refs, (long)fx1.p_refs, (long)fx1.locked);
+
+    /* 6e: SEH unwind during DestroyVoice when fx0::UnlockForProcess faults (review #2) -> both fx0 & fx1 unlocked & released */
+    {
+        IXAudio2SourceVoice *v2 = NULL;
+        tx_init_obj(&fx0);
+        tx_init_obj(&fx1);
+        NEED(IXAudio2_CreateSourceVoice(xa, &v2, &wf48, 0, 2.0f, NULL, NULL, &ch2) == S_OK && v2, "H14C-6e: create 2-FX voice");
+        fx0.fault_unlock = 1;
+        av = CATCH_AV(IXAudio2SourceVoice_DestroyVoice(v2));
+        CHECK(av == 1, "H14C-6e: DestroyVoice UnlockForProcess AV caught");
+        CHECK(fx0.unlock_calls == 1 && fx0.locked == 0 && fx0.x_refs == 0 && fx0.p_refs == 0,
+              "H14C-6e: fx0 single unlock & released (unlk=%ld lk=%ld x=%ld p=%ld)",
+              (long)fx0.unlock_calls, (long)fx0.locked, (long)fx0.x_refs, (long)fx0.p_refs);
+        CHECK(fx1.unlock_calls == 1 && fx1.locked == 0 && fx1.x_refs == 0 && fx1.p_refs == 0,
+              "H14C-6e: fx1 unlocked & released (unlk=%ld lk=%ld x=%ld p=%ld)",
+              (long)fx1.unlock_calls, (long)fx1.locked, (long)fx1.x_refs, (long)fx1.p_refs);
+    }
 
     IXAudio2SourceVoice_DestroyVoice(v);
     IXAudio2SubmixVoice_DestroyVoice(sub44);

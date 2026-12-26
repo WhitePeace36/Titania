@@ -191,7 +191,7 @@ public:
         HRESULT hr = S_OK;
         for (;;) {
             hr = lock_fx_list(relock_fx.vec(), in_ch, new_rate);
-            if (hr != S_OK && old_rate) lock_fx_list(relock_fx.vec(), in_ch, old_rate);
+            bool restored_ok = (hr != S_OK && old_rate && lock_fx_list(relock_fx.vec(), in_ch, old_rate) == S_OK);
             UINT32 next_rate = 0;
             {
                 EngineHold l(en->lock);
@@ -199,19 +199,21 @@ public:
                 en->wait_idle(v, false, true, true);   /* wait for unlocked mix_to_sends before mutating sends/fx */
                 if (!en->alive(v)) break;
                 if (hr != S_OK) {
+                    std::vector<Send> restored;
+                    for (Send &s : old_sends) if (en->alive(s.dst)) restored.push_back(std::move(s));
+                    UINT32 target_rate = restored.empty() ? v->in_rate : restored[0].dst->in_rate;
+                    bool keep_fx = restored_ok && v->fx.empty() && target_rate == old_rate;
+                    if (!keep_fx && v->fx.empty()) v->out_ch = v->in_ch;
                     UINT32 och = v->out_ch ? v->out_ch : v->in_ch;
                     DWORD smask = och == v->in_ch && v->in_mask ? v->in_mask : default_mask(och);
-                    std::vector<Send> restored;
-                    for (Send &s : old_sends) {
-                        if (!en->alive(s.dst)) continue;
+                    for (Send &s : restored) {
                         if (s.m.size() != (size_t)och * s.dst->in_ch) {
                             s.m.resize((size_t)och * s.dst->in_ch);
                             default_matrix(och, smask, s.dst->in_ch, s.dst->in_mask, s.m.data());
                         }
-                        restored.push_back(std::move(s));
                     }
                     v->sends.swap(restored);
-                    if (v->fx.empty()) {
+                    if (keep_fx) {
                         v->fx.swap(relock_fx.vec());
                         v->fx_rate = old_rate;
                     }
@@ -479,7 +481,9 @@ public:
     void WINAPI DestroyVoice() override
     {
         Engine *en = e();
-        std::vector<Fx> old_fx;
+        FxHold fx_hold;
+        std::vector<Fx> fx_fallback;
+        std::vector<Fx> &old_fx = fx_hold ? fx_hold.vec() : fx_fallback;
         std::vector<MasterClient> old_clients;
         {
             EngineHold l(en->lock);
@@ -499,7 +503,7 @@ public:
             en->destroy_locked(v, false, old_fx, old_clients);   /* frees this object too, unless in_pass defers to doomed */
         }
         for (MasterClient &mc : old_clients) release_master_client(mc);
-        release_fx_list(old_fx);
+        if (!fx_hold) release_fx_list(fx_fallback);
     }
 protected:
     WINAPI __attribute__((noinline, cold)) HRESULT push_vol_pending(float vol, UINT32 opset)
@@ -825,7 +829,7 @@ public:
         HRESULT hr = S_OK;
         for (;;) {
             hr = lock_fx_list(relock_fx.vec(), in_ch, new_rate);
-            if (hr != S_OK && old_fx_rate) lock_fx_list(relock_fx.vec(), in_ch, old_fx_rate);
+            bool restored_ok = (hr != S_OK && old_fx_rate && lock_fx_list(relock_fx.vec(), in_ch, old_fx_rate) == S_OK);
             UINT32 next_rate = 0;
             {
                 EngineHold l(en->lock);
@@ -834,9 +838,11 @@ public:
                 if (!en->alive(v)) break;
                 if (hr != S_OK) {
                     if (v->in_rate == rate) v->in_rate = v->fmt.rate = old_in_rate;
-                    if (v->fx.empty()) {
+                    if (restored_ok && v->fx.empty() && en->out_rate(v) == old_fx_rate) {
                         v->fx.swap(relock_fx.vec());
                         v->fx_rate = old_fx_rate;
+                    } else if (v->fx.empty()) {
+                        v->out_ch = v->in_ch;
                     }
                     break;
                 }

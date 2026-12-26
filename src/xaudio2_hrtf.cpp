@@ -63,11 +63,12 @@ private:
     unsigned comb_len_[COMBS] = {}, comb_pos_[COMBS] = {};
     float comb_lp_[COMBS] = {};
 
-    static bool mono_float(const WAVEFORMATEX *f, WORD ch, UINT32 *out_rate = nullptr)
+    static bool mono_float(const WAVEFORMATEX *f, WORD ch, UINT32 *out_rate = nullptr, UINT32 *raw_rate = nullptr)
     {
         if (!f || !tt_mem_readable(f, sizeof(WAVEFORMATEX))) return false;
         WAVEFORMATEX w = {};
         memcpy(&w, f, sizeof(w));
+        if (raw_rate) *raw_rate = w.nSamplesPerSec;
         if (w.wBitsPerSample != 32 || w.nChannels != ch || w.nSamplesPerSec < XAUDIO2_MIN_SAMPLE_RATE || w.nSamplesPerSec > XAUDIO2_MAX_SAMPLE_RATE) return false;
         if (w.wFormatTag == 3) { if (out_rate) *out_rate = w.nSamplesPerSec; return true; }
         if (w.wFormatTag != 0xFFFE || w.cbSize < 22 || !tt_mem_readable(f, sizeof(WAVEFORMATEXTENSIBLE))) return false;
@@ -172,19 +173,18 @@ public:
         if (supported && !tt_mem_writable(supported, sizeof(*supported))) return E_POINTER;
         if (supported) *supported = nullptr;
         if (!f || !tt_mem_readable(f, sizeof(WAVEFORMATEX))) return E_POINTER;
-        WAVEFORMATEX wf = {}, wo = {};
-        memcpy(&wf, f, sizeof(wf));
+        WAVEFORMATEX wo = {};
         if (other) {
             if (!tt_mem_readable(other, sizeof(WAVEFORMATEX))) return E_POINTER;
             memcpy(&wo, other, sizeof(wo));
         }
-        bool rate_ok = !other || wo.nSamplesPerSec == wf.nSamplesPerSec;
-        if (mono_float(f, ch) && rate_ok) return S_OK;
+        UINT32 f_rate = 0, raw_f_rate = 0;
+        if (mono_float(f, ch, &f_rate, &raw_f_rate) && (!other || wo.nSamplesPerSec == f_rate)) return S_OK;
         if (supported) {
             auto *n = (WAVEFORMATEX *)tt_CoTaskMemAlloc(sizeof(WAVEFORMATEX));
             if (!n) return E_OUTOFMEMORY;
             memset(n, 0, sizeof(WAVEFORMATEX));
-            UINT32 rate = other ? wo.nSamplesPerSec : wf.nSamplesPerSec;
+            UINT32 rate = other ? wo.nSamplesPerSec : raw_f_rate;
             if (rate < XAUDIO2_MIN_SAMPLE_RATE || rate > XAUDIO2_MAX_SAMPLE_RATE) rate = 48000;
             n->wFormatTag = 3; n->nChannels = ch; n->nSamplesPerSec = rate; n->wBitsPerSample = 32;
             n->nBlockAlign = (WORD)(4 * ch); n->nAvgBytesPerSec = rate * 4 * ch;
