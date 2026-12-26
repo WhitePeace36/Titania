@@ -225,22 +225,25 @@ static void test_h8p8_opc(void)
     CHECK(p2 && p2->lpVtbl->GetContentStream(p2, &s2) == S_OK && s2, "H8P-8: GetContentStream 2");
 
     if (s1 && s2) {
-        /* 136 MiB + 136 MiB = 272 MiB > 256 MiB package-wide cap */
-        ULARGE_INTEGER sz136, sz0;
+        /* SIB-ALIM-13: 136 MiB + 136 MiB = 272 MiB succeeds without artificial 256 MiB package cap */
+        ULARGE_INTEGER sz136, sz0, szmax;
         sz136.QuadPart = 136ULL * 1024ULL * 1024ULL;
         sz0.QuadPart = 0;
+        szmax.QuadPart = ~0ULL;
 
         hr = IStream_SetSize(s1, sz136);
         CHECK(hr == S_OK, "H8P-8: SetSize(136 MiB) on part1 hr=0x%08lx", (unsigned long)hr);
 
         hr = IStream_SetSize(s2, sz136);
-        CHECK(hr == E_OUTOFMEMORY, "H8P-8: live 2nd SetSize(136 MiB) must fail E_OUTOFMEMORY, got hr=0x%08lx", (unsigned long)hr);
+        CHECK(hr == S_OK, "H8P-8: live 2nd SetSize(136 MiB) succeeds uncapped, got hr=0x%08lx", (unsigned long)hr);
 
-        /* Reclaiming part1's bytes lets part2 grow to 136 MiB */
+        /* Genuine overflow / unallocatable size still fails cleanly with E_OUTOFMEMORY */
+        hr = IStream_SetSize(s2, szmax);
+        CHECK(hr == E_OUTOFMEMORY, "H8P-8: SetSize(UINT64_MAX) must fail E_OUTOFMEMORY, got hr=0x%08lx", (unsigned long)hr);
+
+        /* Reclaiming part1's and part2's bytes */
         hr = IStream_SetSize(s1, sz0);
         CHECK(hr == S_OK, "H8P-8: shrink part1 to 0 hr=0x%08lx", (unsigned long)hr);
-        hr = IStream_SetSize(s2, sz136);
-        CHECK(hr == S_OK, "H8P-8: part2 SetSize(136 MiB) after reclaim hr=0x%08lx", (unsigned long)hr);
         hr = IStream_SetSize(s2, sz0);
         CHECK(hr == S_OK, "H8P-8: shrink part2 to 0 hr=0x%08lx", (unsigned long)hr);
 

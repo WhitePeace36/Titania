@@ -566,41 +566,17 @@ public:
 
 /* ================================================================== Streams (shared memory & file) */
 
-struct PackageBudget {
-    LONG refs = 1;
-    std::atomic<uint64_t> bytes{0};
-    static constexpr uint64_t LIMIT = 256u * 1024u * 1024u;
-    void addref() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    void release() { if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) delete this; }
-    bool reserve(uint64_t delta)
-    {
-        uint64_t cur = bytes.load(std::memory_order_relaxed);
-        for (;;) {
-            if (delta > LIMIT || cur > LIMIT - delta) return false;
-            if (bytes.compare_exchange_weak(cur, cur + delta, std::memory_order_acq_rel, std::memory_order_relaxed))
-                return true;
-        }
-    }
-    void release_bytes(uint64_t delta)
-    {
-        if (delta) bytes.fetch_sub(delta, std::memory_order_acq_rel);
-    }
-};
-
 struct SharedBuf {
     LONG refs = 1;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-    PackageBudget *budget = nullptr;
     uint8_t *ptr = nullptr;
     size_t sz = 0;
     size_t cap = 0;
 
-    explicit SharedBuf(PackageBudget *b = nullptr) : budget(b) { if (budget) budget->addref(); }
+    SharedBuf() = default;
     ~SharedBuf()
     {
-        if (budget && sz) budget->release_bytes(sz);
         free(ptr);
-        if (budget) budget->release();
         pthread_mutex_destroy(&lock);
     }
     void addref() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
@@ -612,7 +588,6 @@ struct SharedBuf {
     {
         if (nsz == sz) return true;
         if (nsz < sz) {
-            if (budget) budget->release_bytes(sz - nsz);
             sz = nsz;
             if (nsz == 0) {
                 free(ptr); ptr = nullptr; cap = 0;
@@ -622,22 +597,24 @@ struct SharedBuf {
             }
             return true;
         }
-        uint64_t delta = nsz - sz;
-        if (budget && !budget->reserve(delta)) return false;
+        bool zeroed = false;
         if (nsz > cap) {
             size_t ncap = nsz;
-            if (cap && nsz < cap + cap / 2) ncap = cap + cap / 2;
-            if (ncap > PackageBudget::LIMIT) ncap = nsz;
-            uint8_t *q = (uint8_t *)realloc(ptr, ncap);
-            if (!q && ncap > nsz) q = (uint8_t *)realloc(ptr, ncap = nsz);
-            if (!q) {
-                if (budget) budget->release_bytes(delta);
-                return false;
+            if (cap && cap <= SIZE_MAX - cap / 2u && nsz < cap + cap / 2u) ncap = cap + cap / 2u;
+            uint8_t *q = nullptr;
+            if (!ptr) {
+                q = (uint8_t *)calloc(1, ncap);
+                if (!q && ncap > nsz) q = (uint8_t *)calloc(1, ncap = nsz);
+                zeroed = (q != nullptr);
+            } else {
+                q = (uint8_t *)realloc(ptr, ncap);
+                if (!q && ncap > nsz) q = (uint8_t *)realloc(ptr, ncap = nsz);
             }
+            if (!q) return false;
             ptr = q;
             cap = ncap;
         }
-        memset(ptr + sz, 0, nsz - sz);
+        if (!zeroed) memset(ptr + sz, 0, nsz - sz);
         sz = nsz;
         return true;
     }
@@ -652,8 +629,6 @@ public:
     ~PartContentStream() { buf_->release(); }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IStream_ }); }
-
-    static constexpr uint64_t MAX_PART_BYTES = PackageBudget::LIMIT;
 
     HRESULT WINAPI Read(void *pv, ULONG cb, ULONG *pcbRead) override
     {
@@ -687,7 +662,6 @@ public:
         if (pcbWritten && !tt_mem_writable(pcbWritten, sizeof *pcbWritten)) return E_POINTER;
         if (cb && (!pv || !tt_mem_readable(pv, cb))) return E_POINTER;
         if (cb) {
-            if ((uint64_t)cb > MAX_PART_BYTES) return E_OUTOFMEMORY;
             uint8_t sbuf[4096];
             tt::TryBuf bounce;
             const uint8_t *src = sbuf;
@@ -699,7 +673,7 @@ public:
             }
             tt::ScopedLock l(buf_->lock);
             uint64_t end = 0;
-            if (!tt::checked_add(pos_, (uint64_t)cb, &end) || end > MAX_PART_BYTES) return E_OUTOFMEMORY;
+            if (!tt::checked_add(pos_, (uint64_t)cb, &end) || end > (uint64_t)SIZE_MAX) return E_OUTOFMEMORY;
             if (end > buf_->sz && !buf_->resize_locked((size_t)end)) return E_OUTOFMEMORY;
             memcpy(buf_->ptr + pos_, src, cb);
             pos_ = end;
@@ -735,7 +709,7 @@ public:
 
     HRESULT WINAPI SetSize(uint64_t sz) override
     {
-        if (sz > MAX_PART_BYTES) return E_OUTOFMEMORY;
+        if (sz > (uint64_t)SIZE_MAX) return E_OUTOFMEMORY;
         tt::ScopedLock l(buf_->lock);
         if (!buf_->resize_locked((size_t)sz)) return E_OUTOFMEMORY;
         return S_OK;
@@ -1473,7 +1447,6 @@ public:
 
 class OpcPartSetObj final : public tt::Com<OpcPartSetObj, IOpcPartSet> {
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
-    PackageBudget *budget_ = new (std::nothrow) PackageBudget();
     std::vector<OpcPartObj *> parts_;
     uint64_t gen_ = 0;
 
@@ -1489,11 +1462,8 @@ public:
     ~OpcPartSetObj()
     {
         for (auto *p : parts_) p->Release();
-        if (budget_) budget_->release();
         pthread_mutex_destroy(&lock_);
     }
-
-    bool budget_ok() const { return budget_ != nullptr; }
 
     uint64_t generation()
     {
@@ -1528,7 +1498,7 @@ public:
         std::u16string key, ctype;
         if (!uri_lower(name, key) || !tt_read_guest_wstr(content_type, ctype)) return E_INVALIDARG;
 
-        auto *buf = new (std::nothrow) SharedBuf(budget_);
+        auto *buf = new (std::nothrow) SharedBuf();
         auto *rels = new (std::nothrow) OpcRelationshipSetObj(name);
         if (!buf || !rels) {
             if (buf) buf->release();
@@ -1692,7 +1662,7 @@ public:
         auto *parts = new (std::nothrow) OpcPartSetObj();
         auto *rels = new (std::nothrow) OpcRelationshipSetObj(root);
         root->Release();
-        if (!parts || !parts->budget_ok() || !rels) {
+        if (!parts || !rels) {
             if (parts) parts->Release();
             if (rels) rels->Release();
             return E_OUTOFMEMORY;
@@ -1730,7 +1700,7 @@ struct ZipEntry {
     int32_t compression = OPC_COMPRESSION_NORMAL_;
 };
 
-static HRESULT read_stream_all(IStream_ *st, tt::TryBuf &out, size_t limit = 128u * 1024u * 1024u)
+static HRESULT read_stream_all(IStream_ *st, tt::TryBuf &out, size_t limit = SIZE_MAX)
 {
     if (!tt_probe_com_iface(st, 4, true)) return E_INVALIDARG;
     out = tt::TryBuf();
@@ -1774,7 +1744,7 @@ static bool deflate_raw(const uint8_t *in, size_t in_len, int level, tt::TryBuf 
 static bool inflate_raw(const uint8_t *in, size_t in_len, size_t expected_out, tt::TryBuf &out)
 {
     out = tt::TryBuf();
-    if (in_len > 0xFFFFFFFFu || expected_out > 128u * 1024u * 1024u) return false;
+    if (in_len > 0xFFFFFFFFu) return false;
     z_stream zs = {};
     if (inflateInit2(&zs, -MAX_WBITS) != Z_OK) return false;
     uint8_t dummy = 0;
@@ -2099,7 +2069,6 @@ public:
         std::string ct_xml = "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
                              "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">";
         bool has_rels = false;
-        uint64_t total_uncomp = 0;
 
         auto collect_rels = [&](IOpcRelationshipSet *rs, const std::string &zip_path) -> HRESULT {
             if (!tt_probe_com_iface(rs, 10, true)) return E_FAIL;
@@ -2120,11 +2089,9 @@ public:
             ZipEntry ze;
             ze.name = zip_path;
             ze.compression = OPC_COMPRESSION_NORMAL_;
-            size_t rem = total_uncomp < PackageBudget::LIMIT ? (size_t)(PackageBudget::LIMIT - total_uncomp) : 0;
-            rhr = read_stream_all(rst, ze.raw, rem < (128u << 20) ? rem : (128u << 20));
+            rhr = read_stream_all(rst, ze.raw);
             if (rst) refs.undo(rst);
             if (rhr < 0) return rhr;
-            total_uncomp += ze.raw.size();
             has_rels = true;
             entries.push_back(std::move(ze));
             return S_OK;
@@ -2173,10 +2140,8 @@ public:
                     ZipEntry ze;
                     ze.name = zname;
                     ze.compression = comp;
-                    size_t rem = total_uncomp < PackageBudget::LIMIT ? (size_t)(PackageBudget::LIMIT - total_uncomp) : 0;
-                    hr = read_stream_all(cst, ze.raw, rem < (128u << 20) ? rem : (128u << 20));
+                    hr = read_stream_all(cst, ze.raw);
                     if (hr >= 0) {
-                        total_uncomp += ze.raw.size();
                         std::u16string ctype_u16;
                         if (ctype_w) tt_read_guest_wstr(ctype_w, ctype_u16);
                         entries.push_back(std::move(ze));
@@ -2258,9 +2223,6 @@ public:
         if ((uint64_t)cd_off + cd_size > eocd) return OPC_E_ZIP_CORRUPTED_ARCHIVE_;
         if ((uint64_t)cd_count * 46u > cd_size) return OPC_E_ZIP_CORRUPTED_ARCHIVE_;
 
-        static constexpr uint64_t MAX_ARCHIVE_UNCOMP = PackageBudget::LIMIT;
-        uint64_t total_uncomp = 0;
-
         std::vector<ZipEntry> entries;
         entries.reserve(cd_count);
         size_t off = cd_off;
@@ -2288,9 +2250,6 @@ public:
             uint16_t lelen = tt_rd16_le(lh + 28);
             uint64_t pay_off = (uint64_t)lfh_off + 30 + lnlen + lelen;
             if (pay_off + comp_sz > data.size()) return OPC_E_ZIP_CORRUPTED_ARCHIVE_;
-            if (!tt::checked_add(total_uncomp, (uint64_t)uncomp_sz, &total_uncomp) ||
-                total_uncomp > MAX_ARCHIVE_UNCOMP)
-                return OPC_E_ZIP_CORRUPTED_ARCHIVE_;
 
             ZipEntry ze;
             ze.name = std::move(name);

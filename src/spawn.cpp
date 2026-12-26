@@ -25,6 +25,7 @@
 #include "util/wow64_mirror.h"
 #include "util/runtime_exe.h"
 #include "util/ascii.h"
+#include "util/try_alloc.h"
 #include "nls.h"
 #include "nt_io.h"
 #include "console_session.h"
@@ -1018,11 +1019,13 @@ tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
         if (!img_str.empty()) o->u.process.image = strdup(img_str.c_str());
         if (shfd >= 0) {
             struct stat sst;
-            if (!fstat(shfd, &sst) && sst.st_size >= (off_t)sizeof(tt_spawn_shared) && (size_t)sst.st_size <= (64u << 20)) {
+            if (!fstat(shfd, &sst) && sst.st_size >= (off_t)sizeof(tt_spawn_shared) &&
+                (uint64_t)sst.st_size <= (uint64_t)SIZE_MAX) {
                 void *sm = mmap(NULL, (size_t)sst.st_size, PROT_READ | PROT_WRITE, MAP_SHARED, shfd, 0);
                 if (sm != MAP_FAILED) {
                     auto *sh = (tt_spawn_shared *)sm;
-                    if (sh->magic == SPAWN_MAGIC && sh->size <= (uint32_t)sst.st_size) {
+                    if (sh->magic == SPAWN_MAGIC && sh->size >= sizeof(tt_spawn_shared) &&
+                        (uint64_t)sh->size <= (uint64_t)sst.st_size) {
                         o->u.process.shared = sh;
                         proc_shared_fd_put(o, shfd);
                         shfd = -1;
@@ -2151,28 +2154,37 @@ ws env_block_of_parent()
         void *pp = nullptr, *env_ptr = nullptr;
         if (tt_peek_ptr(peb + PEB_ProcessParameters, &pp) && pp &&
             tt_peek_ptr((const uint8_t *)pp + offsetof(RTL_USER_PROCESS_PARAMETERS, Environment), &env_ptr) && env_ptr) {
-            constexpr size_t MAX_ENV_CHARS = 1024u * 1024u;
-            ws b;
+            tt::TryBuf tb;
             const uint8_t *cur = (const uint8_t *)env_ptr;
             uint16_t ch = 0;
             bool ok = false;
             if (tt_peek_u16(cur, &ch)) {
                 if (ch == 0) {
-                    b.assign(2, u'\0');
-                    ok = true;
+                    const char16_t z[2] = { 0, 0 };
+                    ok = tb.append(z, sizeof z);
                 } else {
-                    b.push_back((char16_t)ch);
+                    char16_t chunk[512];
+                    size_t cn = 0;
+                    chunk[cn++] = (char16_t)ch;
                     uint16_t prev = ch;
-                    cur += 2;
-                    for (size_t i = 1; i < MAX_ENV_CHARS; i++, cur += 2) {
+                    for (;;) {
+                        if ((uintptr_t)cur > UINTPTR_MAX - 2u) break;
+                        cur += 2;
                         if (!tt_peek_u16(cur, &ch)) break;
-                        b.push_back((char16_t)ch);
-                        if (prev == 0 && ch == 0) { ok = true; break; }
+                        chunk[cn++] = (char16_t)ch;
+                        if (cn == 512) {
+                            if (!tb.append(chunk, cn * sizeof(char16_t))) break;
+                            cn = 0;
+                        }
+                        if (prev == 0 && ch == 0) {
+                            ok = !cn || tb.append(chunk, cn * sizeof(char16_t));
+                            break;
+                        }
                         prev = ch;
                     }
                 }
             }
-            if (ok) return b;
+            if (ok) return ws((const char16_t *)tb.data(), tb.size() / sizeof(char16_t));
         }
     }
     ws b;
@@ -2734,13 +2746,13 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
     if (opt.pcon_in_fd >= 0 && !fd_at_least(opt.pcon_in_fd, fd_floor)) { abort_inh(); return ERROR_TOO_MANY_OPEN_FILES; }
     if (opt.pcon_out_fd >= 0 && !fd_at_least(opt.pcon_out_fd, fd_floor)) { abort_inh(); return ERROR_TOO_MANY_OPEN_FILES; }
 
-    /* the shared page */
-    uint32_t hdr = (sizeof(tt_spawn_shared) + sizeof(tt_spawn_times) + sizeof(tt_spawn_creator) + sizeof(tt_spawn_mitigation) + 15) & ~15u;
-    uint32_t inh_off = (hdr + (uint32_t)(opt.cmd.size() + 1) * 2 + (uint32_t)opt.envb.size() * 2 + 7) & ~7u;
+    /* the shared page (uint32_t wire offsets in tt_spawn_shared) */
+    uint64_t hdr64 = (sizeof(tt_spawn_shared) + sizeof(tt_spawn_times) + sizeof(tt_spawn_creator) + sizeof(tt_spawn_mitigation) + 15u) & ~15ull;
+    uint64_t inh_off64 = (hdr64 + ((uint64_t)opt.cmd.size() + 1u) * 2u + (uint64_t)opt.envb.size() * 2u + 7u) & ~7ull;
     uint32_t r2_size = opt.reserved2 && opt.reserved2_size ? opt.reserved2_size : 0;
-    uint32_t size = inh_off + (uint32_t)(inh.size() * sizeof(tt_inherit_entry)) + (uint32_t)inh_paths.size() + 1;
-    uint32_t r2_off = (size + 7) & ~7u;
-    if (r2_size) size = r2_off + r2_size;
+    uint64_t size64 = inh_off64 + (uint64_t)inh.size() * sizeof(tt_inherit_entry) + (uint64_t)inh_paths.size() + 1u;
+    uint64_t r2_off64 = (size64 + 7u) & ~7ull;
+    if (r2_size) size64 = r2_off64 + r2_size;
     /* the child's primary token (CreateProcessAsUser's / PS_ATTRIBUTE_TOKEN, or ours when it is restricted), and room for
      * its primary thread's impersonation token when it starts suspended (SetThreadToken before ResumeThread) */
     /* taken once (review 145 L4: sized and written in two steps, a token changed in between gave the child the default,
@@ -2756,20 +2768,26 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
         if (!n || tt_spawn_token_blob(tok_blob.data(), n) == n) break;
         if (tries == 8) { abort_inh(); return ERROR_NOT_ENOUGH_MEMORY; }   /* (changing all the time) */
     }
-    uint32_t tok_size = (uint32_t)tok_blob.size(), tok_off = (size + 7) & ~7u;
-    if (tok_size) size = tok_off + tok_size;
-    uint32_t imp_cap = (opt.suspended || opt.proc_suspended) ? TT_TOKEN_BLOB_MAX : 0, imp_off = (size + 7) & ~7u;
-    if (imp_cap) size = imp_off + imp_cap;
+    uint32_t tok_size = (uint32_t)tok_blob.size();
+    uint64_t tok_off64 = (size64 + 7u) & ~7ull;
+    if (tok_size) size64 = tok_off64 + tok_size;
+    uint32_t imp_cap = (opt.suspended || opt.proc_suspended) ? TT_TOKEN_BLOB_MAX : 0;
+    uint64_t imp_off64 = (size64 + 7u) & ~7ull;
+    if (imp_cap) size64 = imp_off64 + imp_cap;
     std::vector<BYTE> proc_sd_blob, thr_sd_blob;
     if (opt.proc_sa) tt_sa_build_sd_for_type(TT_OBJ_PROCESS, 0, opt.proc_sa, &proc_sd_blob);
     if (opt.thread_sa) tt_sa_build_sd_for_type(TT_OBJ_THREAD, 0, opt.thread_sa, &thr_sd_blob);
     uint32_t proc_sd_size = (uint32_t)proc_sd_blob.size();
-    uint32_t proc_sd_off = (size + 7) & ~7u;
-    if (proc_sd_size) size = proc_sd_off + proc_sd_size;
+    uint64_t proc_sd_off64 = (size64 + 7u) & ~7ull;
+    if (proc_sd_size) size64 = proc_sd_off64 + proc_sd_size;
     uint32_t thr_sd_size = (uint32_t)thr_sd_blob.size();
-    uint32_t thr_sd_off = (size + 7) & ~7u;
-    if (thr_sd_size) size = thr_sd_off + thr_sd_size;
-    if (size > 0x70000000u) { abort_inh(); return ERROR_NOT_ENOUGH_MEMORY; }
+    uint64_t thr_sd_off64 = (size64 + 7u) & ~7ull;
+    if (thr_sd_size) size64 = thr_sd_off64 + thr_sd_size;
+    if (size64 > (uint64_t)UINT32_MAX - 0x40000u || size64 > (uint64_t)SIZE_MAX) { abort_inh(); return ERROR_NOT_ENOUGH_MEMORY; }
+    uint32_t hdr = (uint32_t)hdr64, inh_off = (uint32_t)inh_off64, r2_off = (uint32_t)r2_off64;
+    uint32_t tok_off = (uint32_t)tok_off64, imp_off = (uint32_t)imp_off64;
+    uint32_t proc_sd_off = (uint32_t)proc_sd_off64, thr_sd_off = (uint32_t)thr_sd_off64;
+    uint32_t size = (uint32_t)size64;
     extern bool tt_console_attached(void);
     bool is_cui_child = opt.batch || (opt.subsys == 3 /* IMAGE_SUBSYSTEM_WINDOWS_CUI */);
     bool parent_has_con = tt_console_attached();

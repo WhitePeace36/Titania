@@ -1,6 +1,7 @@
 /* wayland_clipboard.cpp: the clipboard and drag and drop (wl_data_device) (split from wayland.cpp) */
 #include "wayland_internal.h"
 #include "util/poll_eintr.h"
+#include "util/try_alloc.h"
 
 /* ------------------------------------------------------------------ clipboard: wl_data_device
  *
@@ -209,10 +210,9 @@ static void set_nonblock(int fd)
 }
 static bool read_answer(int fd, std::string &out, int timeout_ms, size_t cap = 0)
 {
-    const size_t step = (size_t)16 << 20;
-    if (!cap) cap = sizeof(void *) == 8 ? (size_t)512 << 20 : (size_t)128 << 20;
     const int64_t end = mono_ns() + (int64_t)timeout_ms * 1000000;
     std::vector<char> buf(65536);
+    tt::TryBuf tb;
     out.clear();
     for (;;) {
         int64_t left_ns = end - mono_ns();
@@ -223,11 +223,14 @@ static bool read_answer(int fd, std::string &out, int timeout_ms, size_t cap = 0
         if (r <= 0) break;   /* the owner does not answer in time */
         ssize_t n = read(fd, buf.data(), buf.size());
         if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
-        if (n == 0) { close(fd); return true; }
-        if (n < 0 || out.size() + (size_t)n > cap) break;
-        /* past 16 MiB grow in steps, not by doubling: no allocation far past the cap (bad_alloc aborts, 32-bit) */
-        if (out.size() + (size_t)n > out.capacity() && out.size() >= step) out.reserve(out.size() + step);
-        out.append(buf.data(), (size_t)n);
+        if (n == 0) {
+            close(fd);
+            buf.clear(); buf.shrink_to_fit();
+            if (tb.size()) out.assign(tb.data(), tb.size());
+            return true;
+        }
+        if (n < 0 || (cap && (size_t)n > cap - tb.size())) break;
+        if (!tb.append(buf.data(), (size_t)n)) break;
     }
     close(fd);
     out.clear();
@@ -238,7 +241,7 @@ static void *drop_reader(void *p)
 {
     drop_job *j = (drop_job *)p;
     std::string data;
-    (void)read_answer(j->fd, data, 5000, 16u << 20);
+    (void)read_answer(j->fd, data, 5000);
     tt_wl_lock();
     if (!data.empty() && wl_data_offer_get_version(j->offer) >= 3 && j->rec && j->rec->action)
         wl_data_offer_finish(j->offer);

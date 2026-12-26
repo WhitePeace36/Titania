@@ -26,6 +26,7 @@
 #include "util/win_id.h"
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
+#include "util/unwind_undo.h"
 #include <sys/uio.h>
 #include <dlfcn.h>
 #include <elf.h>
@@ -1682,7 +1683,8 @@ static bool dir_before(const dir_item &a, const dir_item &b)
  * The 5 base DLLs keep full fixed spans; non-base builtins use tight page-rounded spans proportional to export count. */
 enum : uint32_t { LAZY_TEXT_AT = 0x1000, LAZY_THUNK = 32, LAZY_THUNK_SPAN = 0x100000, LAZY_DIR_SPAN = 0x100000,
                   LAZY_PDATA_SPAN = TT_64 ? 0x20000 : 0, LAZY_TABLE = TT_64 ? 0x80000 : 0x40000,
-                  LAZY_RELOC = TT_64 ? 0 : 0x20000, LAZY_DIR_MAX = 512 };
+                  LAZY_RELOC = TT_64 ? 0 : 0x20000 };
+struct builtin_eat_plan;
 struct builtin_layout {
     size_t size;
     bool dir, stubs, raise, body, nt_body, w32_data, u32_data;
@@ -1703,9 +1705,33 @@ struct lazy_dir {
     builtin_layout layout;
     int state;   /* state: 0 reserved, 1 building, 2 built */
     bool file_back_tried;
-    char lname[96];
+    char *lname;
+    builtin_eat_plan *plan;
 };
-static lazy_dir lazy_dirs[LAZY_DIR_MAX];
+/* Lock-free exponential slab (64 << b slots/bucket): immutable slot addresses for async-signal-safe readers. */
+static constexpr int LAZY_DIR_SHIFT = 6;
+static lazy_dir *lazy_dir_buckets[24];
+static bool lazy_dir_oom;
+static inline lazy_dir &lazy_dir_at(int i)
+{
+    uint32_t u = (uint32_t)i + (1u << LAZY_DIR_SHIFT);
+    int b = 31 - __builtin_clz(u) - LAZY_DIR_SHIFT;
+    return lazy_dir_buckets[b][u - (1u << (b + LAZY_DIR_SHIFT))];
+}
+static lazy_dir *lazy_dir_reserve(int i)
+{
+    uint32_t u = (uint32_t)i + (1u << LAZY_DIR_SHIFT);
+    int b = 31 - __builtin_clz(u) - LAZY_DIR_SHIFT;
+    if (b < 0 || b >= (int)(sizeof(lazy_dir_buckets) / sizeof(lazy_dir_buckets[0]))) return nullptr;
+    lazy_dir *blk = __atomic_load_n(&lazy_dir_buckets[b], __ATOMIC_ACQUIRE);
+    if (!blk) {
+        size_t cnt = (size_t)1u << (b + LAZY_DIR_SHIFT);
+        blk = (lazy_dir *)calloc(cnt, sizeof(lazy_dir));
+        if (!blk) return nullptr;
+        __atomic_store_n(&lazy_dir_buckets[b], blk, __ATOMIC_RELEASE);
+    }
+    return &blk[u - (1u << (b + LAZY_DIR_SHIFT))];
+}
 extern "C" void *tt_instr_kued;       /* src/seh.cpp / src/seh32.cpp */
 extern "C" void tt_KiUserExceptionDispatcher(void);
 #ifdef __x86_64__
@@ -2298,6 +2324,7 @@ constexpr uint32_t KB_NTCALL_LEN = sizeof kb_ntcall_code;
 void *tt_kb_nt_call_pc = nullptr;   /* src/nt_hook_call.h: kernelbase's mapped kb_ntcall_code, once placed */
 void *tt_ntdll_call5_pc = nullptr;  /* src/nt_hook_call.h: ntdll's mapped NT_BODY_CALL5_OFF trampoline, once placed */
 static __thread int tl_in_ntdll_qip;
+static void qip_dec_undo(void *) { if (tl_in_ntdll_qip > 0) tl_in_ntdll_qip--; }
 NTSTATUS tt_ntdll_call5(void *fn, uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3, uintptr_t a4)
 {
     const uintptr_t args[5] = { a0, a1, a2, a3, a4 };
@@ -2309,12 +2336,15 @@ bool tt_ntdll_hooked_qip_slow(HANDLE h, int cls, void *buf, ULONG len, ULONG *re
 {
     static void *s_qip;
     void *fn = tt_ntdll_hooked(&s_qip, "NtQueryInformationProcess");
+    tt_undo_left();
     if (!fn || tl_in_ntdll_qip || !__atomic_load_n(&tt_ntdll_call5_pc, __ATOMIC_ACQUIRE)) return false;
 #ifdef __x86_64__
     if (tt_ntb_on_stack((uintptr_t)__builtin_frame_address(0))) return false;
 #endif
+    tt::UnwindUndo qip_undo((void *)nullptr, qip_dec_undo);
     tl_in_ntdll_qip++;
     NTSTATUS st = tt_ntdll_call5(fn, (uintptr_t)h, (uintptr_t)(ULONG)cls, (uintptr_t)buf, (uintptr_t)len, (uintptr_t)ret);
+    qip_undo.back();
     tl_in_ntdll_qip--;
     if (out_st) *out_st = st;
     return true;
@@ -3022,9 +3052,8 @@ static bool collect_builtin_exports(const char *lname, builtin_eat_plan &plan)
     while (plan.by_fn_size < 2 * n) plan.by_fn_size *= 2;
     return true;
 }
-/* A base DLL's plan from builtin_module (sizes and CheckSum) for lazy_dir_build, by the index in lazy_dirs: a program's start
+/* A base DLL's plan from builtin_module (sizes and CheckSum) for lazy_dir_build (stored in d.plan): a program's start
  * needs both. Only until the program runs: it sees the same memory as without them. */
-static builtin_eat_plan lazy_dir_plans[LAZY_DIR_MAX];
 static bool lazy_dir_plans_on = true;
 /* test hook TITANIA_TEST_DIR_RACE=<a base DLL>, in a process that CreateProcess started: the directory is built by another
  * thread than the one that loaded the DLL (the broker, for another process), which has the plan when tt_lazy_dir_plans_end
@@ -3042,10 +3071,11 @@ void tt_lazy_dir_plans_end(void)   /* the main thread, its program loaded and no
     lazy_dir_plans_on = false;
     if (__builtin_expect(dir_race[0], 0))
         for (int i = 0; i < lazy_dir_count; i++)
-            if (!strcmp(lazy_dirs[i].lname, dir_race) && __atomic_load_n(&lazy_dirs[i].state, __ATOMIC_ACQUIRE) != 2) dir_race_wait(1, 3000);
+            if (!strcmp(lazy_dir_at(i).lname, dir_race) && __atomic_load_n(&lazy_dir_at(i).state, __ATOMIC_ACQUIRE) != 2) dir_race_wait(1, 3000);
     for (int i = 0; i < lazy_dir_count; i++) {
-        builtin_eat_plan &p = lazy_dir_plans[i];
-        if (uint8_t *mem = __atomic_exchange_n(&p.mem, nullptr, __ATOMIC_ACQ_REL)) munmap(mem, p.scratch);   /* else its builder's */
+        builtin_eat_plan *p = __atomic_load_n(&lazy_dir_at(i).plan, __ATOMIC_ACQUIRE);
+        if (p)
+            if (uint8_t *mem = __atomic_exchange_n(&p->mem, nullptr, __ATOMIC_ACQ_REL)) munmap(mem, p->scratch);   /* else its builder's */
     }
     if (__builtin_expect(dir_race[0], 0)) __atomic_store_n(&dir_race_step, 2, __ATOMIC_RELEASE);
 }
@@ -3275,7 +3305,7 @@ static const void *slot_host_fn(const void *p, bool relay)
         const void *next = nullptr;
         const uintptr_t addr = (uintptr_t)p;
         for (int i = 0, ldc = __atomic_load_n(&lazy_dir_count, __ATOMIC_ACQUIRE); i < ldc; i++) {
-            lazy_dir &d = lazy_dirs[i];
+            lazy_dir &d = lazy_dir_at(i);
             const uintptr_t base = (uintptr_t)d.base;
             if (addr < base + d.layout.thunk_rva || addr >= base + d.layout.thunk_end) continue;
             const uintptr_t off = addr - (base + d.layout.thunk_rva);
@@ -3298,7 +3328,7 @@ static void *base_in_image_thunk(const char *lname, const char *nt_name, bool re
 {
     lazy_dir *nt = nullptr;
     for (int i = 0, ldc = __atomic_load_n(&lazy_dir_count, __ATOMIC_ACQUIRE); i < ldc; i++)
-        if (!strcmp(lazy_dirs[i].lname, lname)) { nt = &lazy_dirs[i]; break; }
+        if (!strcmp(lazy_dir_at(i).lname, lname)) { nt = &lazy_dir_at(i); break; }
     if (!nt) return nullptr;
     auto thunk_ok = [&](uint32_t f) {
         return !want || (f >= nt->layout.thunk_rva && f < nt->layout.thunk_end && (f - nt->layout.thunk_rva) % LAZY_THUNK == 0 &&
@@ -4118,7 +4148,7 @@ static uint32_t *eat_slot(uint8_t *dir, uint32_t dir_rva, const char *name)
 static void user32_unforward(lazy_dir &d, uint8_t *dir, bool relay)
 {
     for (int i = 0; i < lazy_dir_count; i++) {
-        lazy_dir &nt = lazy_dirs[i];
+        lazy_dir &nt = lazy_dir_at(i);
         if (strcmp(nt.lname, "ntdll")) continue;
         lazy_dir_ensure(nt, relay);
         for (const auto &e : user32_fwds) {
@@ -4134,8 +4164,11 @@ static void lazy_dir_build(lazy_dir &d, bool relay = false)
 {
     const builtin_layout &L = d.layout;
     /* the plan is its taker's alone: tt_lazy_dir_plans_end may come meanwhile. Without one lazy_dir_fill collects anew */
-    builtin_eat_plan &slot = lazy_dir_plans[&d - lazy_dirs], kept = slot;
-    kept.mem = __atomic_exchange_n(&slot.mem, nullptr, __ATOMIC_ACQ_REL);
+    builtin_eat_plan kept = {};
+    if (builtin_eat_plan *slot = __atomic_load_n(&d.plan, __ATOMIC_ACQUIRE)) {
+        kept = *slot;
+        kept.mem = __atomic_exchange_n(&slot->mem, nullptr, __ATOMIC_ACQ_REL);
+    }
     size_t span = L.dir_end - L.dir_rva, tspan = L.thunk_end - L.thunk_rva;
     uint8_t *dir = scratch_map(span), *thunks = scratch_map(tspan), *table = scratch_map(L.table_span);
     uint8_t *pdata = L.pdata_span != 0 ? scratch_map(L.pdata_span) : NULL;
@@ -4253,14 +4286,14 @@ extern "C" bool tt_lazy_export_dir(const void *addr, size_t len)
      * builtins: one look tells which image is there, however many are loaded (bug: each was compared, 45 instructions a DLL).
      * Whoever comes first after a load enters it here; two at once enter the same. An entry stays for good: another thread
      * may be reading that image while a second one with the same bits comes in. */
-    static uint16_t image_at[0x10000];   /* by bits 16 to 31 of the address: the image's place in lazy_dirs + 1 */
+    static uint32_t image_at[0x10000];   /* by bits 16 to 31 of the address: the image's place in lazy_dirs + 1 */
     static int entered;
     static bool ambiguous;   /* (x64) two images with the same bits: all are compared */
     for (int i = __atomic_load_n(&entered, __ATOMIC_ACQUIRE); i < n; i++) {
-        uintptr_t base = (uintptr_t)lazy_dirs[i].base, last = (base + lazy_dirs[i].layout.size - 1) >> 16;
+        uintptr_t base = (uintptr_t)lazy_dir_at(i).base, last = (base + lazy_dir_at(i).layout.size - 1) >> 16;
         for (uintptr_t g = base >> 16; g <= last; g++) {
-            uint16_t was = 0;
-            if (!__atomic_compare_exchange_n(&image_at[g & 0xFFFF], &was, (uint16_t)(i + 1), false, __ATOMIC_RELAXED, __ATOMIC_RELAXED) && was != i + 1) {
+            uint32_t was = 0;
+            if (!__atomic_compare_exchange_n(&image_at[g & 0xFFFF], &was, (uint32_t)(i + 1), false, __ATOMIC_RELAXED, __ATOMIC_RELAXED) && was != (uint32_t)(i + 1)) {
                 image_gate_wait();
                 __atomic_store_n(&ambiguous, true, __ATOMIC_RELAXED);
             }
@@ -4283,11 +4316,11 @@ extern "C" bool tt_lazy_export_dir(const void *addr, size_t len)
     uintptr_t g = a >> 16, last = (e - 1) >> 16;
     /* a large range: comparing every image costs less than a look at each 64 KB */
     if (__builtin_expect(last - g > 10u * n || __atomic_load_n(&ambiguous, __ATOMIC_RELAXED), 0)) {
-        for (int i = 0; i < n; i++) hit |= build(lazy_dirs[i]);
+        for (int i = 0; i < n; i++) hit |= build(lazy_dir_at(i));
         return hit;
     }
     for (; g <= last; g++)
-        if (int i = __atomic_load_n(&image_at[g & 0xFFFF], __ATOMIC_RELAXED)) hit |= build(lazy_dirs[i - 1]);
+        if (uint32_t i = __atomic_load_n(&image_at[g & 0xFFFF], __ATOMIC_RELAXED)) hit |= build(lazy_dir_at((int)(i - 1)));
     return hit;
 }
 
@@ -5044,7 +5077,7 @@ bool tt_addr_in_builtin_stub32(const void *p)
     uintptr_t a = (uintptr_t)p;
     int n = __atomic_load_n(&lazy_dir_count, __ATOMIC_ACQUIRE);
     for (int i = 0; i < n; i++) {
-        const lazy_dir &d = lazy_dirs[i];
+        const lazy_dir &d = lazy_dir_at(i);
         if (a >= (uintptr_t)d.base + d.layout.thunk_rva && a < (uintptr_t)d.base + d.layout.thunk_end)
             return true;
     }
@@ -5062,7 +5095,7 @@ static const void *thunk_target_once(const void *p)
     int n = __atomic_load_n(&lazy_dir_count, __ATOMIC_ACQUIRE);
     uintptr_t a = (uintptr_t)p;
     for (int i = 0; i < n; i++) {
-        lazy_dir &d = lazy_dirs[i];
+        lazy_dir &d = lazy_dir_at(i);
         uintptr_t lo = (uintptr_t)d.base + d.layout.thunk_rva;
         uintptr_t hi = (uintptr_t)d.base + d.layout.thunk_end;
         if (a < lo || a >= hi) continue;
@@ -5191,7 +5224,7 @@ extern "C" const void *tt_image_proc(const void *fn)
         const char *want = !strcmp(t->dll, "comctl32") && comctl32_v6_active() ? "comctl32_v6" : t->dll;
         const lazy_dir *fallback = nullptr;
         for (int j = 0; j < nd; j++) {
-            const lazy_dir &d = lazy_dirs[j];
+            const lazy_dir &d = lazy_dir_at(j);
             if (!k || k > d.layout.n_procs || strcmp(eat_dll_stem(d.lname), t->dll)) continue;
             if (!strcmp(d.lname, want))
                 return d.base + d.layout.thunk_end - (TT_64 ? 2u * LAZY_THUNK : LAZY_THUNK) - (d.layout.n_procs - (k - 1)) * LAZY_THUNK;
@@ -5208,7 +5241,7 @@ extern "C" const void *tt_image_proc_host(const void *p)
     uintptr_t a = (uintptr_t)p;
     int nd = __atomic_load_n(&lazy_dir_count, __ATOMIC_ACQUIRE);
     for (int j = 0; j < nd; j++) {
-        const lazy_dir &d = lazy_dirs[j];
+        const lazy_dir &d = lazy_dir_at(j);
         uintptr_t hi = (uintptr_t)d.base + d.layout.thunk_end - (TT_64 ? 2u * LAZY_THUNK : LAZY_THUNK);
         if (a < hi && a >= hi - (uintptr_t)d.layout.n_procs * LAZY_THUNK) return tt_builtin_thunk_target(p);
     }
@@ -5679,7 +5712,7 @@ void tt_builtin_file_back_base_dlls(void)
         /* the layout the module was built with, never re-read from its header page (the program's to change) */
         lazy_dir *ld = nullptr;
         for (int i = 0, ldc = __atomic_load_n(&lazy_dir_count, __ATOMIC_ACQUIRE); i < ldc && !ld; i++)
-            if (lazy_dirs[i].base == loc.base) ld = &lazy_dirs[i];
+            if (lazy_dir_at(i).base == loc.base) ld = &lazy_dir_at(i);
         if (ld) file_back_one_dll(*ld, loc.name, loc.size, /*published=*/true);
     }
 }
@@ -6201,7 +6234,7 @@ static void chain_built(uint32_t todo, uint32_t active)
     }
 #endif
     for (int i = 0, ldc = __atomic_load_n(&lazy_dir_count, __ATOMIC_ACQUIRE); i < ldc; i++) {
-        lazy_dir &d = lazy_dirs[i];
+        lazy_dir &d = lazy_dir_at(i);
         if (!dll_has_chain(d.lname, todo)) continue;
         int st = __atomic_load_n(&d.state, __ATOMIC_SEQ_CST);
         if (st == 1) { lazy_dir_ensure(d, relay); st = 2; }   /* its builder may have passed emit_thunk already */
@@ -6223,7 +6256,10 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
     tt_module *m = module_alloc(mod_name);
     m->builtin = true;
     m->builtin_group = builtin_group(mod_stem);
-    bool dir_slot = lazy_dir_count < (int)LAZY_DIR_MAX && strlen(lname_noext) < sizeof(lazy_dir::lname);
+    lazy_dir *ld_slot = lazy_dir_reserve(lazy_dir_count);
+    char *ld_lname = ld_slot ? strdup(lname_noext) : nullptr;
+    if (!ld_slot || !ld_lname) __atomic_store_n(&lazy_dir_oom, true, __ATOMIC_RELEASE);
+    bool dir_slot = (ld_slot != nullptr && ld_lname != nullptr);
     std::vector<uint8_t> rsrc;
     builtin_eat_plan kept = {};   /* only with L.dir */
     builtin_layout L = layout_with_rsrc(lname_noext, dir_slot, rsrc, &kept);
@@ -6465,11 +6501,11 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
             }
         }
 #endif
-        lazy_dir &d = lazy_dirs[lazy_dir_count];
+        lazy_dir &d = *ld_slot;
         d.base = m->base;
         d.table = m->base + L.table_rva;
         d.layout = L;
-        snprintf(d.lname, sizeof d.lname, "%s", lname_noext);
+        d.lname = ld_lname;
         /* Measure exact .pdata (x64) / .reloc (i386) size and fold the on-disk bytes of the lazy sections into
          * disk_sum so page 0 carries exact DataDirectory sizes and exact Windows PE CheckSum matching disk. */
         uint32_t pdata_bytes = 0, reloc_bytes = 0, lazy_sum = 0;
@@ -6487,8 +6523,11 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
                                (uint32_t)preferred_base, nullptr, &reloc_bytes, /*sentinel_table=*/true, &lazy_sum, kept.mem ? &kept : nullptr)) {
                 pdata_bytes = 0; reloc_bytes = 0; lazy_sum = 0;
             }
-            if (keep) lazy_dir_plans[lazy_dir_count] = kept;
-            else if (kept.mem) munmap(kept.mem, kept.scratch);
+            if (keep && kept.mem) {
+                builtin_eat_plan *p = new (std::nothrow) builtin_eat_plan(kept);
+                if (p) __atomic_store_n(&d.plan, p, __ATOMIC_RELEASE);
+                else munmap(kept.mem, kept.scratch);
+            } else if (kept.mem) munmap(kept.mem, kept.scratch);
         }
 #ifdef __x86_64__
         (void)reloc_bytes;
@@ -6545,6 +6584,7 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
         }
         if (relay_enabled()) chain_late(d);
     } else {
+        free(ld_lname);
         uint8_t hdr_disk[0x1000];
         memcpy(hdr_disk, m->base, sizeof hdr_disk);
         builtin_nt(hdr_disk)->OptionalHeader.ImageBase = (PE_ULONG_PTR)preferred_base;
@@ -6557,7 +6597,7 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
     /* File-back core base DLLs before module_link() publishes them in PEB->Ldr so early-injected native threads
      * see file-backed images immediately and later file-backing never clobbers early inline hooks. */
     if (dir && (!strcmp(lname_noext, "ntdll") || !strcmp(lname_noext, "kernelbase") || !strcmp(lname_noext, "kernel32")))
-        file_back_one_dll(lazy_dirs[lazy_dir_count - 1], m->name, m->size, /*published=*/false);
+        file_back_one_dll(lazy_dir_at(lazy_dir_count - 1), m->name, m->size, /*published=*/false);
 #endif
     char wp[MAX_PATH];
     /* Win11 26100 reports C:\windows\system32\... for system DLLs even in WoW64 processes (kernel32:module/loader/toolhelp). */
@@ -7453,7 +7493,7 @@ static void scan_closure(tt_module *exe, std::vector<std::pair<std::string, int>
             free(rp);
             bool seen = false;
             for (const scan_file &f : files) if (f.path == key) { seen = true; break; }
-            if (seen || files.size() >= 256) continue;
+            if (seen) continue;
             std::vector<std::string> imps;
             std::string man;
             file_scan(found, imps, man);
@@ -7960,14 +8000,27 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
             if (wn) {
                 typedef DWORD (WINAPI *gfpn_t)(LPCWSTR, DWORD, LPWSTR, LPWSTR *);
                 auto gfpn = (gfpn_t)tt_builtin_lookup("kernel32", "GetFullPathNameW");
-                WCHAR full[1024];
-                DWORD fn = gfpn ? gfpn(wn, 1024, full, nullptr) : 0;
-                if (fn > 0 && fn < 1024) {
-                    WCHAR *nw = (WCHAR *)tt_heap_alloc((fn + 1) * sizeof(WCHAR), false);
-                    if (nw) {
-                        memcpy(nw, full, (fn + 1) * sizeof(WCHAR));
-                        tt_heap_free(m->win_path);
-                        m->win_path = nw;
+                if (gfpn) {
+                    WCHAR full[1024];
+                    DWORD fn = gfpn(wn, 1024, full, nullptr);
+                    if (fn > 0 && fn < 1024) {
+                        WCHAR *nw = (WCHAR *)tt_heap_alloc((fn + 1) * sizeof(WCHAR), false);
+                        if (nw) {
+                            memcpy(nw, full, (fn + 1) * sizeof(WCHAR));
+                            tt_heap_free(m->win_path);
+                            m->win_path = nw;
+                        }
+                    } else if (fn >= 1024) {
+                        WCHAR *nw = (WCHAR *)tt_heap_alloc((size_t)fn * sizeof(WCHAR), false);
+                        if (nw) {
+                            DWORD fn2 = gfpn(wn, fn, nw, nullptr);
+                            if (fn2 > 0 && fn2 < fn) {
+                                tt_heap_free(m->win_path);
+                                m->win_path = nw;
+                            } else {
+                                tt_heap_free(nw);
+                            }
+                        }
                     }
                 }
                 free(wn);
@@ -8226,18 +8279,15 @@ static void *resolve_forwarder_target(tt_module *m, const char *dll, const char 
 }
 static void *resolve_forwarder(tt_module *m, const char *fwd, int depth)
 {
-    char dll[260]; const char *dot = strrchr(fwd, '.');
+    const char *dot = strrchr(fwd, '.');
     if (!dot || dot == fwd) return NULL;
     if (depth >= 32) { tt_fwd_loop_err = true; return NULL; }
     size_t dlen = (size_t)(dot - fwd);
-    if (dlen >= sizeof dll - 5) return NULL;
-    memcpy(dll, fwd, dlen);
-    dll[dlen] = '\0';
+    std::string dll(fwd, dlen);
     /* Dotted forwarder DLL names (e.g. foo.bar.Export) omit ".dll", while search_dll only appends
      * ".dll" when the base name contains no dot. Append ".dll" unless it already ends in ".dll". */
-    if (strchr(dll, '.') && (dlen < 4 || strcasecmp(dll + dlen - 4, ".dll") != 0)) {
-        memcpy(dll + dlen, ".dll", 5);
-    }
+    if (dll.find('.') != std::string::npos && (dlen < 4 || strcasecmp(dll.c_str() + dlen - 4, ".dll") != 0))
+        dll += ".dll";
     if (dot[1] == '#') {
         const char *p = dot + 2;
         if (*p < '0' || *p > '9') return NULL;
@@ -8248,9 +8298,9 @@ static void *resolve_forwarder(tt_module *m, const char *fwd, int depth)
             if (ord > 0xFFFFu) return NULL;
         }
         if (!ord) return NULL;
-        return resolve_forwarder_target(m, dll, NULL, (WORD)ord, depth);
+        return resolve_forwarder_target(m, dll.c_str(), NULL, (WORD)ord, depth);
     }
-    return resolve_forwarder_target(m, dll, dot + 1, 0, depth);
+    return resolve_forwarder_target(m, dll.c_str(), dot + 1, 0, depth);
 }
 
 /* TITANIA_RELAY=1: builtin functions handed to PE code go through a trampoline that records
@@ -9776,7 +9826,7 @@ static void *find_export(tt_module *m, const char *name, WORD ordinal, int depth
          * TITANIA_RELAY=1 the .data table slots hold relay_wrap(...) so relay tracing keeps working. */
         lazy_dir *ld = nullptr;
         int ldc = __atomic_load_n(&lazy_dir_count, __ATOMIC_ACQUIRE);
-        for (int i = 0; i < ldc; i++) if (lazy_dirs[i].base == m->base) { ld = &lazy_dirs[i]; break; }
+        for (int i = 0; i < ldc; i++) if (lazy_dir_at(i).base == m->base) { ld = &lazy_dir_at(i); break; }
         char mlname_buf[96];
         const char *mlname = ld ? ld->lname : nullptr;
         if (!mlname) { base_name_lower(m->name, mlname_buf, sizeof mlname_buf, true); mlname = mlname_buf; }
@@ -9896,7 +9946,7 @@ after_eat_name_lookup:
                 }
             }
         }
-        if (program && (ld || __atomic_load_n(&lazy_dir_count, __ATOMIC_ACQUIRE) < (int)LAZY_DIR_MAX) &&
+        if (program && (ld || !__atomic_load_n(&lazy_dir_oom, __ATOMIC_ACQUIRE)) &&
             !(name && (!strncmp(name, "Titania", 7) || wine_internal_name(name))))
             return NULL;
         if (lookup && !strcmp(mlname, "shlwapi")) {

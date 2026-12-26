@@ -7,8 +7,10 @@
  * not supported. */
 #include "file_internal.h"
 #include "util/endian.h"
+#include "util/fd_io.h"
 #include "util/guest_copy.h"
 #include "util/volume.h"
+#include <sys/mman.h>
 #include <atomic>
 #include <map>
 #include <string>
@@ -34,24 +36,54 @@ struct InodeKey {
     bool operator<(const InodeKey &o) const { return dev < o.dev || (dev == o.dev && ino < o.ino); }
 };
 struct ReparseData {
+    static constexpr uint64_t INLINE_MAX = 65536u;
     uint8_t *p = nullptr;
     size_t n = 0;
+    int fd = -1;
+    uint64_t fsz = 0;
     ReparseData() = default;
     ReparseData(const ReparseData &) = delete;
     ReparseData &operator=(const ReparseData &) = delete;
-    ReparseData(ReparseData &&o) noexcept : p(o.p), n(o.n) { o.p = nullptr; o.n = 0; }
+    ReparseData(ReparseData &&o) noexcept : p(o.p), n(o.n), fd(o.fd), fsz(o.fsz) { o.p = nullptr; o.n = 0; o.fd = -1; o.fsz = 0; }
     ReparseData &operator=(ReparseData &&o) noexcept {
-        if (this != &o) { free(p); p = o.p; n = o.n; o.p = nullptr; o.n = 0; }
+        if (this != &o) {
+            free(p); if (fd >= 0) close(fd);
+            p = o.p; n = o.n; fd = o.fd; fsz = o.fsz;
+            o.p = nullptr; o.n = 0; o.fd = -1; o.fsz = 0;
+        }
         return *this;
     }
-    ~ReparseData() { free(p); }
-    bool resize(size_t want) {
-        if (want == n) return true;
+    ~ReparseData() { free(p); if (fd >= 0) close(fd); }
+    uint64_t size() const { return fd >= 0 ? fsz : (uint64_t)n; }
+    bool promote_to_fd() {
+        if (fd >= 0) return true;
+        int mfd = memfd_create("titania-reparse", MFD_CLOEXEC);
+        if (mfd < 0) return false;
+        if (n && !tt_pwrite_all(mfd, p, n, 0)) { close(mfd); return false; }
+        free(p); p = nullptr;
+        fd = mfd; fsz = n; n = 0;
+        return true;
+    }
+    bool resize(uint64_t want) {
+        if (want > (uint64_t)INT64_MAX) return false;
+        if (want == size()) return true;
+        if (fd < 0 && want > INLINE_MAX) {
+            if (!promote_to_fd()) {
+                if (want > SIZE_MAX) return false;
+            }
+        }
+        if (fd >= 0) {
+            int r;
+            do { r = ftruncate(fd, (off_t)want); } while (r < 0 && errno == EINTR);
+            if (r < 0) return false;
+            fsz = want;
+            return true;
+        }
         if (!want) { free(p); p = nullptr; n = 0; return true; }
-        uint8_t *q = (uint8_t *)realloc(p, want);
+        uint8_t *q = (uint8_t *)realloc(p, (size_t)want);
         if (!q) return false;
-        if (want > n) memset(q + n, 0, want - n);
-        p = q; n = want;
+        if ((size_t)want > n) memset(q + n, 0, (size_t)want - n);
+        p = q; n = (size_t)want;
         return true;
     }
 };
@@ -532,27 +564,49 @@ NTSTATUS delete_reparse(tt_object *o, DWORD access, const void *in, ULONG inl)
     int fd = (int)TEMP_FAILURE_RETRY(open(tmp.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0644));
     if (fd < 0) return errno_status(errno);
     uint8_t *saved_raw = nullptr;
-    size_t saved_len = 0;
+    int saved_fd = -1;
+    uint64_t saved_len = 0;
     if (reparse_data_cnt.load(std::memory_order_acquire)) {
         tt::ScopedLock l(raw_reparse_lock);
         auto it = reparse_data_map.find({ ls.st_dev, ls.st_ino });
-        if (it != reparse_data_map.end() && it->second.n) {
-            saved_raw = (uint8_t *)malloc(it->second.n);
-            if (!saved_raw) { close(fd); unlink(tmp.c_str()); return (NTSTATUS)0xC0000017; /* STATUS_NO_MEMORY */ }
-            memcpy(saved_raw, it->second.p, it->second.n);
-            saved_len = it->second.n;
+        if (it != reparse_data_map.end() && it->second.size()) {
+            saved_len = it->second.size();
+            if (it->second.fd >= 0) {
+                saved_fd = fcntl(it->second.fd, F_DUPFD_CLOEXEC, 0);
+                if (saved_fd < 0) { int e = errno; close(fd); unlink(tmp.c_str()); return errno_status(e); }
+            } else {
+                saved_raw = (uint8_t *)malloc(it->second.n);
+                if (!saved_raw) { close(fd); unlink(tmp.c_str()); return (NTSTATUS)0xC0000017; /* STATUS_NO_MEMORY */ }
+                memcpy(saved_raw, it->second.p, it->second.n);
+            }
         }
     }
     tt::Malloc<uint8_t> saved_data(saved_raw);
-    if (saved_len) {
-        size_t off = 0;
+    if (saved_fd >= 0) {
+        size_t csz = saved_len < 65536u ? (size_t)saved_len : 65536u;
+        tt::Malloc<uint8_t> cbuf((uint8_t *)malloc(csz));
+        if (!cbuf.get()) { close(saved_fd); close(fd); unlink(tmp.c_str()); return (NTSTATUS)0xC0000017; }
+        uint64_t off = 0;
         while (off < saved_len) {
-            ssize_t w = write(fd, saved_data.get() + off, saved_len - off);
-            if (w < 0 && errno == EINTR) continue;
-            if (w <= 0) { int e = w < 0 ? errno : EIO; close(fd); unlink(tmp.c_str()); return errno_status(e); }
-            off += (size_t)w;
+            size_t step = (saved_len - off) < csz ? (size_t)(saved_len - off) : csz;
+            ssize_t r = tt_pread_some(saved_fd, cbuf.get(), step, off);
+            if (r < 0) { int e = errno; close(saved_fd); close(fd); unlink(tmp.c_str()); return errno_status(e); }
+            if (r == 0) break;
+            bool nonzero = false;
+            for (ssize_t k = 0; k < r; k++) if (cbuf.get()[k]) { nonzero = true; break; }
+            if (nonzero && !tt_pwrite_all(fd, cbuf.get(), (size_t)r, off)) {
+                int e = errno; close(saved_fd); close(fd); unlink(tmp.c_str()); return errno_status(e);
+            }
+            off += (uint64_t)r;
         }
-        if (lseek(fd, 0, SEEK_SET) < 0) {
+        close(saved_fd);
+        int tr;
+        do { tr = ftruncate(fd, (off_t)saved_len); } while (tr < 0 && errno == EINTR);
+        if (tr < 0 || lseek(fd, 0, SEEK_SET) < 0) {
+            int e = errno; close(fd); unlink(tmp.c_str()); return errno_status(e);
+        }
+    } else if (saved_len) {
+        if (!tt_write_all_fd(fd, saved_data.get(), (size_t)saved_len) || lseek(fd, 0, SEEK_SET) < 0) {
             int e = errno; close(fd); unlink(tmp.c_str()); return errno_status(e);
         }
     }
@@ -574,27 +628,50 @@ bool tt_reparse_link_read(tt_object *o, void *buf, DWORD n, int64_t off, bool ha
     struct stat ls{};
     if (!o || o->u.file.fd < 0 || fstat(o->u.file.fd, &ls)) return false;
     if (n && (!buf || !tt_mem_writable(buf, n))) return false;
-    uint8_t *local_raw = nullptr;
-    DWORD got = 0;
-    uint64_t next_pos = 0;
+    uint64_t pos = 0;
+    DWORD want = 0;
+    int dup_fd = -1;
+    uint8_t *inline_raw = nullptr;
     {
         tt::ScopedLock l(raw_reparse_lock);
-        uint64_t pos = has_off ? (uint64_t)(off < 0 ? 0 : off) : reparse_pos_get_locked(o);
+        pos = has_off ? (uint64_t)(off < 0 ? 0 : off) : reparse_pos_get_locked(o);
         auto it = reparse_data_map.find({ ls.st_dev, ls.st_ino });
-        if (it != reparse_data_map.end() && pos < it->second.n && n) {
-            size_t avail = it->second.n - (size_t)pos;
-            got = (DWORD)(avail < n ? avail : n);
-            local_raw = (uint8_t *)malloc(got);
-            if (!local_raw) return false;
-            memcpy(local_raw, it->second.p + pos, got);
-            next_pos = pos + got;
+        if (it != reparse_data_map.end() && pos < it->second.size() && n) {
+            uint64_t avail = it->second.size() - pos;
+            want = (DWORD)(avail < n ? avail : n);
+            if (it->second.fd >= 0) {
+                dup_fd = fcntl(it->second.fd, F_DUPFD_CLOEXEC, 0);
+                if (dup_fd < 0) return false;
+            } else {
+                inline_raw = (uint8_t *)malloc(want);
+                if (!inline_raw) return false;
+                memcpy(inline_raw, it->second.p + pos, want);
+            }
         }
     }
-    tt::Malloc<uint8_t> local(local_raw);
-    if (got && !tt_poke_copy(buf, local.get(), got)) return false;
+    tt::Malloc<uint8_t> local(inline_raw);
+    DWORD got = 0;
+    if (dup_fd >= 0) {
+        size_t csz = want < 65536u ? want : 65536u;
+        tt::Malloc<uint8_t> cbuf((uint8_t *)malloc(csz));
+        bool ok = cbuf.get() != nullptr;
+        while (ok && got < want) {
+            size_t step = want - got;
+            if (step > csz) step = csz;
+            ssize_t r = tt_pread_some(dup_fd, cbuf.get(), step, pos + got);
+            if (r <= 0) { ok = (r == 0); break; }
+            if (!tt_poke_copy((uint8_t *)buf + got, cbuf.get(), (size_t)r)) { ok = false; break; }
+            got += (DWORD)r;
+        }
+        close(dup_fd);
+        if (!ok) return false;
+    } else if (want) {
+        if (!tt_poke_copy(buf, local.get(), want)) return false;
+        got = want;
+    }
     if (!has_off && got) {
         tt::ScopedLock l(raw_reparse_lock);
-        reparse_pos_set_locked(o, next_pos);
+        reparse_pos_set_locked(o, pos + got);
     }
     if (done) *done = got;
     return true;
@@ -604,34 +681,72 @@ bool tt_reparse_link_write(tt_object *o, const void *buf, DWORD n, int64_t off, 
 {
     struct stat ls{};
     if (!o || o->u.file.fd < 0 || fstat(o->u.file.fd, &ls)) return false;
-    if (n > 64u * 1024u * 1024u) return false;
-    uint8_t *local_raw = nullptr;
-    if (n) {
-        if (!buf || !tt_mem_readable(buf, n)) return false;
-        local_raw = (uint8_t *)malloc(n);
-        if (!local_raw) return false;
-    }
-    tt::Malloc<uint8_t> local(local_raw);
-    if (n && !tt_peek_copy(local.get(), buf, n)) return false;
+    if (n && (!buf || !tt_mem_readable(buf, n))) return false;
+    uint64_t pos = 0, end = 0;
+    int dup_fd = -1;
+    bool use_inline = false;
     {
         tt::ScopedLock l(raw_reparse_lock);
-        uint64_t pos = has_off ? (uint64_t)(off < 0 ? 0 : off) : reparse_pos_get_locked(o);
-        uint64_t end = pos + n;
-        if (end < pos || end > 64u * 1024u * 1024u) return false;
+        pos = has_off ? (uint64_t)(off < 0 ? 0 : off) : reparse_pos_get_locked(o);
+        end = pos + n;
+        if (end < pos || end > (uint64_t)INT64_MAX) return false;
         if (n) {
             auto it = reparse_data_map.find({ ls.st_dev, ls.st_ino });
             if (it == reparse_data_map.end()) {
                 ReparseData d;
-                if (!d.resize((size_t)end)) return false;
-                memcpy(d.p + pos, local.get(), n);
-                reparse_data_map.emplace(InodeKey{ ls.st_dev, ls.st_ino }, std::move(d));
+                if (!d.resize(end)) return false;
+                auto res = reparse_data_map.emplace(InodeKey{ ls.st_dev, ls.st_ino }, std::move(d));
+                it = res.first;
                 reparse_data_cnt.fetch_add(1, std::memory_order_release);
+            } else if (it->second.size() < end) {
+                if (!it->second.resize(end)) return false;
+            }
+            if (it->second.fd >= 0) {
+                dup_fd = fcntl(it->second.fd, F_DUPFD_CLOEXEC, 0);
+                if (dup_fd < 0) return false;
             } else {
-                if (it->second.n < (size_t)end && !it->second.resize((size_t)end)) return false;
+                use_inline = true;
+            }
+        }
+    }
+    if (dup_fd >= 0) {
+        size_t csz = n < 65536u ? n : 65536u;
+        tt::Malloc<uint8_t> cbuf((uint8_t *)malloc(csz));
+        bool ok = cbuf.get() != nullptr;
+        DWORD put = 0;
+        while (ok && put < n) {
+            size_t step = n - put;
+            if (step > csz) step = csz;
+            if (!tt_peek_copy(cbuf.get(), (const uint8_t *)buf + put, step) ||
+                !tt_pwrite_all(dup_fd, cbuf.get(), step, pos + put)) {
+                ok = false;
+                break;
+            }
+            put += (DWORD)step;
+        }
+        close(dup_fd);
+        if (!ok) return false;
+    } else if (use_inline) {
+        tt::Malloc<uint8_t> local((uint8_t *)malloc(n));
+        if (!local.get() || !tt_peek_copy(local.get(), buf, n)) return false;
+        tt::ScopedLock l(raw_reparse_lock);
+        auto it = reparse_data_map.find({ ls.st_dev, ls.st_ino });
+        if (it == reparse_data_map.end()) return false;
+        if (it->second.fd >= 0) {
+            if (!tt_pwrite_all(it->second.fd, local.get(), n, pos)) return false;
+            if (end > it->second.fsz) it->second.fsz = end;
+        } else {
+            if (it->second.n < (size_t)end && !it->second.resize(end)) return false;
+            if (it->second.fd >= 0) {
+                if (!tt_pwrite_all(it->second.fd, local.get(), n, pos)) return false;
+            } else {
                 memcpy(it->second.p + pos, local.get(), n);
             }
         }
-        if (!has_off && n) reparse_pos_set_locked(o, pos + n);
+    }
+    if (!has_off && n) {
+        tt::ScopedLock l(raw_reparse_lock);
+        reparse_pos_set_locked(o, pos + n);
     }
     if (done) *done = n;
     return true;
@@ -644,7 +759,7 @@ LONGLONG tt_reparse_link_size(tt_object *o)
     if (fstat(o->u.file.fd, &ls)) return 0;
     tt::ScopedLock l(raw_reparse_lock);
     auto it = reparse_data_map.find({ ls.st_dev, ls.st_ino });
-    return it == reparse_data_map.end() ? 0 : (LONGLONG)it->second.n;
+    return it == reparse_data_map.end() ? 0 : (LONGLONG)it->second.size();
 }
 
 bool tt_reparse_link_seek(tt_object *o, LONGLONG dist, DWORD method, LONGLONG *newpos)
@@ -656,7 +771,7 @@ bool tt_reparse_link_seek(tt_object *o, LONGLONG dist, DWORD method, LONGLONG *n
         tt::ScopedLock l(raw_reparse_lock);
         auto it = reparse_data_map.find({ ls.st_dev, ls.st_ino });
         LONGLONG cur = (LONGLONG)reparse_pos_get_locked(o);
-        LONGLONG sz = it == reparse_data_map.end() ? 0 : (LONGLONG)it->second.n;
+        LONGLONG sz = it == reparse_data_map.end() ? 0 : (LONGLONG)it->second.size();
         LONGLONG base = method == 0 ? 0 : method == 1 ? cur : sz;
         if ((dist > 0 && base > INT64_MAX - dist) || (dist < 0 && base < INT64_MIN - dist)) return false;
         target = base + dist;
@@ -673,18 +788,18 @@ bool tt_reparse_link_truncate(tt_object *o)
     if (!o || o->u.file.fd < 0 || fstat(o->u.file.fd, &ls)) return false;
     tt::ScopedLock l(raw_reparse_lock);
     uint64_t pos = reparse_pos_get_locked(o);
-    if (pos > 64u * 1024u * 1024u) return false;
+    if (pos > (uint64_t)INT64_MAX) return false;
     auto it = reparse_data_map.find({ ls.st_dev, ls.st_ino });
     if (it != reparse_data_map.end()) {
         if (pos == 0) {
             reparse_data_map.erase(it);
             reparse_data_cnt.fetch_sub(1, std::memory_order_release);
-        } else if (!it->second.resize((size_t)pos)) {
+        } else if (!it->second.resize(pos)) {
             return false;
         }
     } else if (pos > 0) {
         ReparseData d;
-        if (!d.resize((size_t)pos)) return false;
+        if (!d.resize(pos)) return false;
         reparse_data_map.emplace(InodeKey{ ls.st_dev, ls.st_ino }, std::move(d));
         reparse_data_cnt.fetch_add(1, std::memory_order_release);
     }

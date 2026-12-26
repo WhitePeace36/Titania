@@ -33,7 +33,7 @@ extern "C" void tt_crt_invalid_parameter(void);                                /
 
 namespace {
 constexpr int ENOMEM_ = 12, EINVAL_ = 22, ERANGE_ = 34;
-constexpr size_t MAX_OUT = 64u << 20;   /* cap formatted output/padding to avoid std::bad_alloc abort (-fno-exceptions) */
+constexpr size_t MAX_FMT_INT = (size_t)0x7FFFFFFFu;   /* printf family returns int (INT_MAX chars max) */
 int *crt_errno() { static void *slot; return tt::builtin_fn<int *(CDECL *)(void)>(slot, "msvcrt", "_errno")(); }
 void set_errno(int e) { *crt_errno() = e; }
 
@@ -208,13 +208,25 @@ template <class C> struct out_buf {
     const C *data() const { return heap ? heap : inline_buf; }
     size_t size() const { return len; }
     C *buf_ptr() { return heap ? heap : inline_buf; }
-    bool can_add(size_t n) { if (oom || n > MAX_OUT || len > MAX_OUT - n) { oom = true; return false; } return true; }
+    bool can_add(size_t n)
+    {
+        size_t sum = 0;
+        if (oom || __builtin_add_overflow(len, n, &sum) || sum > MAX_FMT_INT) { oom = true; return false; }
+        return true;
+    }
     [[gnu::noinline, gnu::cold]] bool grow(size_t need)
     {
+        if (need > SIZE_MAX / sizeof(C) || need > MAX_FMT_INT) { oom = true; return false; }
         size_t ncap = cap;
-        while (ncap < need) ncap = ncap < (MAX_OUT / 2) ? ncap * 2 : MAX_OUT;
-        if (ncap < need) { oom = true; return false; }
+        while (ncap < need) {
+            if (ncap > SIZE_MAX / (2u * sizeof(C)) || ncap > MAX_FMT_INT / 2u) { ncap = need; break; }
+            ncap *= 2u;
+        }
         C *p = heap ? (C *)realloc(heap, ncap * sizeof(C)) : (C *)malloc(ncap * sizeof(C));
+        if (!p && ncap > need) {
+            ncap = need;
+            p = heap ? (C *)realloc(heap, ncap * sizeof(C)) : (C *)malloc(ncap * sizeof(C));
+        }
         if (!p) { oom = true; return false; }
         if (!heap && len) memcpy(p, inline_buf, len * sizeof(C));
         heap = p;
@@ -258,20 +270,20 @@ template <class C> struct out_buf {
 /* pad 'body' (with an optional sign/prefix kept left of zero padding) to the width */
 template <class C> void emit_padded_raw(out_buf<C> &o, const spec &s, const C *prefix, size_t plen, const C *body, size_t blen, bool zero_pad)
 {
-    if (plen > MAX_OUT || blen > MAX_OUT - plen) { o.oom = true; return; }
-    size_t len = plen + blen;
+    size_t len = 0, total = 0;
+    if (__builtin_add_overflow(plen, blen, &len) || len > MAX_FMT_INT) { o.oom = true; return; }
     size_t pad = s.width > 0 && (size_t)s.width > len ? (size_t)s.width - len : 0;
-    if (pad > MAX_OUT || len > MAX_OUT - pad || !o.ensure(len + pad)) { o.oom = true; return; }
+    if (__builtin_add_overflow(len, pad, &total) || !o.ensure(total)) { o.oom = true; return; }
     if (s.minus) { o.append(prefix, plen); o.append(body, blen); o.put(' ', pad); }
     else if (zero_pad) { o.append(prefix, plen); o.put('0', pad); o.append(body, blen); }
     else { o.put(' ', pad); o.append(prefix, plen); o.append(body, blen); }
 }
 template <class C> void emit_padded_ascii(out_buf<C> &o, const spec &s, const char *prefix, size_t plen, const char *body, size_t blen, bool zero_pad)
 {
-    if (plen > MAX_OUT || blen > MAX_OUT - plen) { o.oom = true; return; }
-    size_t len = plen + blen;
+    size_t len = 0, total = 0;
+    if (__builtin_add_overflow(plen, blen, &len) || len > MAX_FMT_INT) { o.oom = true; return; }
     size_t pad = s.width > 0 && (size_t)s.width > len ? (size_t)s.width - len : 0;
-    if (pad > MAX_OUT || len > MAX_OUT - pad || !o.ensure(len + pad)) { o.oom = true; return; }
+    if (__builtin_add_overflow(len, pad, &total) || !o.ensure(total)) { o.oom = true; return; }
     if (s.minus) { o.put_ascii(prefix, plen); o.put_ascii(body, blen); o.put(' ', pad); }
     else if (zero_pad) { o.put_ascii(prefix, plen); o.put('0', pad); o.put_ascii(body, blen); }
     else { o.put(' ', pad); o.put_ascii(prefix, plen); o.put_ascii(body, blen); }
@@ -308,7 +320,6 @@ template <class C> void fmt_int(out_buf<C> &o, const spec &s, uint64_t raw, uint
     }
     size_t ndig = (size_t)((digits + sizeof(digits)) - dp);
     int prec = s.prec >= 0 ? s.prec : 1;
-    if ((size_t)prec > MAX_OUT) { o.oom = true; return; }
     size_t prec_zeros = (size_t)prec > ndig ? (size_t)prec - ndig : 0;
     if (s.conv == 'o' && s.hash && prec_zeros == 0) prec_zeros = 1;
     char prefix[4];
@@ -318,10 +329,10 @@ template <class C> void fmt_int(out_buf<C> &o, const spec &s, uint64_t raw, uint
     else if (is_signed && s.space) prefix[plen++] = ' ';
     if ((s.conv == 'x' || s.conv == 'X') && s.hash && v) { prefix[plen++] = '0'; prefix[plen++] = s.conv; }
     (void)opt;
-    if (prec_zeros > MAX_OUT || ndig > MAX_OUT - prec_zeros || plen > MAX_OUT - prec_zeros - ndig) { o.oom = true; return; }
-    size_t len = plen + prec_zeros + ndig;
+    size_t len = 0, total = 0;
+    if (__builtin_add_overflow(prec_zeros, ndig, &len) || __builtin_add_overflow(len, plen, &len) || len > MAX_FMT_INT) { o.oom = true; return; }
     size_t pad = s.width > 0 && (size_t)s.width > len ? (size_t)s.width - len : 0;
-    if (pad > MAX_OUT || len > MAX_OUT - pad || !o.ensure(len + pad)) { o.oom = true; return; }
+    if (__builtin_add_overflow(len, pad, &total) || !o.ensure(total)) { o.oom = true; return; }
     bool zero_pad = s.zero && !s.minus && s.prec < 0;
     if (s.minus) { o.put_ascii(prefix, plen); o.put('0', prec_zeros); o.put_ascii(dp, ndig); o.put(' ', pad); }
     else if (zero_pad) { o.put_ascii(prefix, plen); o.put('0', pad + prec_zeros); o.put_ascii(dp, ndig); }
@@ -396,11 +407,16 @@ template <class C> void emit_float_parts(out_buf<C> &o, const spec &s,
     size_t frac_lead_zeros, const char *frac_str, size_t frac_len, size_t frac_trail_zeros,
     const char *exp_str, size_t elen, bool zero_pad)
 {
-    size_t body_len = int_len + int_zeros + dplen + frac_lead_zeros + frac_len + frac_trail_zeros + elen;
-    if (body_len > MAX_OUT || plen > MAX_OUT - body_len) { o.oom = true; return; }
-    size_t len = plen + body_len;
+    size_t body_len = 0, len = 0, total = 0;
+    if (__builtin_add_overflow(int_len, int_zeros, &body_len) ||
+        __builtin_add_overflow(body_len, dplen, &body_len) ||
+        __builtin_add_overflow(body_len, frac_lead_zeros, &body_len) ||
+        __builtin_add_overflow(body_len, frac_len, &body_len) ||
+        __builtin_add_overflow(body_len, frac_trail_zeros, &body_len) ||
+        __builtin_add_overflow(body_len, elen, &body_len) ||
+        __builtin_add_overflow(plen, body_len, &len) || len > MAX_FMT_INT) { o.oom = true; return; }
     size_t pad = s.width > 0 && (size_t)s.width > len ? (size_t)s.width - len : 0;
-    if (pad > MAX_OUT || len > MAX_OUT - pad || !o.ensure(len + pad)) { o.oom = true; return; }
+    if (__builtin_add_overflow(len, pad, &total) || !o.ensure(total)) { o.oom = true; return; }
     if (!s.minus && !zero_pad) o.put(' ', pad);
     o.put_ascii(prefix, plen);
     if (!s.minus && zero_pad) o.put('0', pad);
@@ -417,7 +433,6 @@ template <class C> void emit_float_parts(out_buf<C> &o, const spec &s,
 template <class C> [[gnu::noinline]] void fmt_float(out_buf<C> &o, const spec &sp, double v, uint64_t opt, void *loc)
 {
     spec s = sp;
-    if (s.prec > (int)MAX_OUT) { o.oom = true; return; }
     char conv = s.conv;
     bool upper = conv == 'E' || conv == 'F' || conv == 'G' || conv == 'A';
     char lc = (char)(conv | 0x20);
@@ -497,13 +512,17 @@ template <class C> [[gnu::noinline]] void fmt_float(out_buf<C> &o, const spec &s
     int prec = s.prec >= 0 ? s.prec : 6;
     int P = prec ? prec : 1;   /* %g's significant digits */
     tt_decimal x;
-    /* msvcrt.dll keeps 17 significant digits */
-    tt_decimal_digits(x, v, opt & O_MSVCRT_DLL ? 18 : lc == 'f' ? 0 : lc == 'e' ? prec + 2 : P + 1, lc == 'f' ? prec + 1 : 2000);
+    /* msvcrt.dll keeps 17 significant digits; a binary64 has <= 1077 exact decimal digits so clamping
+     * tt_decimal_digits's limit at 2000 avoids int overflow on huge prec while trailing zeros fill the rest. */
+    int dec_prec = prec > 2000 ? 2000 : prec;
+    int dec_P = P > 2000 ? 2000 : P;
+    tt_decimal_digits(x, v, opt & O_MSVCRT_DLL ? 18 : lc == 'f' ? 0 : lc == 'e' ? dec_prec + 2 : dec_P + 1, lc == 'f' ? dec_prec + 1 : 2000);
     digits_worked += (unsigned)x.worked;
     if (opt & O_MSVCRT_DLL) round_digits(x, 17, HALF_AWAY, neg);
     unsigned how = rounding_of(standard);
     auto emit_fixed = [&](tt_decimal &y, int p, bool strip) {
-        round_digits(y, y.e10 + 1 + p, how, neg);
+        int64_t keep64 = (int64_t)y.e10 + 1 + p;
+        if (keep64 < y.n) round_digits(y, (int)keep64, how, neg);
         size_t int_len, int_zeros;
         if (is_zero(y) || y.e10 < 0) { int_len = 0; int_zeros = 1; }
         else {
@@ -537,13 +556,14 @@ template <class C> [[gnu::noinline]] void fmt_float(out_buf<C> &o, const spec &s
         emit_float_parts(o, s, prefix, plen, y.d, int_len, int_zeros, dp, dplen, flz, fstr, flen, ftz, nullptr, 0, s.zero && !s.minus);
     };
     auto emit_expo = [&](tt_decimal &y, int p, bool strip) {
-        round_digits(y, p + 1, how, neg);
+        if (p < y.n - 1) round_digits(y, p + 1, how, neg);
         int e = is_zero(y) ? 0 : y.e10;
-        int sig_end = p + 1 < y.n ? p + 1 : y.n;
+        int64_t p1 = (int64_t)p + 1;
+        int sig_end = p1 < y.n ? (int)p1 : y.n;
         if (sig_end < 1) sig_end = 1;
         if (strip) while (sig_end > 1 && y.d[sig_end - 1] == '0') sig_end--;
         size_t flen = (size_t)(sig_end - 1);
-        size_t ftz = (strip || p + 1 <= sig_end) ? 0 : (size_t)(p + 1 - sig_end);
+        size_t ftz = (strip || p1 <= sig_end) ? 0 : (size_t)(p1 - sig_end);
         const C *dp = nullptr; size_t dplen = 0;
         if (flen + ftz > 0 || s.hash) get_dp(dp, dplen);
         char eb[16];
@@ -672,8 +692,8 @@ template <class C> bool fmt_string(out_buf<C> &o, const spec &s, const void *ptr
 {
     bool wide = wants_wide<C>(s, opt);
     bool narrow_to_wide_prec = !wide && sizeof(C) == 2 && s.prec > 0;
-    size_t limit = (s.prec == 0) ? 0 : (s.prec < 0 || narrow_to_wide_prec) ? (MAX_OUT + 1) : (size_t)s.prec;
-    if (limit > MAX_OUT + 1) limit = MAX_OUT + 1;
+    size_t limit = (s.prec == 0) ? 0 : (s.prec < 0 || narrow_to_wide_prec) ? (MAX_FMT_INT + 1u) : (size_t)s.prec;
+    if (limit > MAX_FMT_INT + 1u) limit = MAX_FMT_INT + 1u;
     size_t probed_n = 0;
     bool have_probed_n = false;
     USHORT zlen = 0;
@@ -708,24 +728,24 @@ template <class C> bool fmt_string(out_buf<C> &o, const spec &s, const void *ptr
     } else if (s.conv != 'Z') {
         if constexpr (sizeof(C) == 2) {
             if (narrow_to_wide_prec) {
-                size_t mw = (size_t)s.prec > MAX_OUT + 1 ? MAX_OUT + 1 : (size_t)s.prec;
+                size_t mw = (size_t)s.prec > MAX_FMT_INT + 1u ? MAX_FMT_INT + 1u : (size_t)s.prec;
                 tmp = from_narrow_bounded_wide((const char *)ptr, mw, (opt & O_SAFE_PTRS) != 0, o.fault, loc, ucrt);
                 if (o.fault) return false;
-                if (tmp.size() > MAX_OUT) { o.oom = true; return false; }
+                if (tmp.size() > MAX_FMT_INT) { o.oom = true; return false; }
                 raw = tmp.data(); rlen = tmp.size();
             } else if (wide) {
                 const WCHAR *w = (const WCHAR *)ptr;
                 size_t n = 0;
                 if (have_probed_n) n = probed_n;
                 else while (n < limit && w[n]) n++;
-                if (n > MAX_OUT) { o.oom = true; return false; }
+                if (n > MAX_FMT_INT) { o.oom = true; return false; }
                 raw = (const C *)w; rlen = n;
             } else {
                 const char *a = (const char *)ptr;
                 size_t n = 0;
                 if (have_probed_n) n = probed_n;
                 else while (n < limit && a[n]) n++;
-                if (n > MAX_OUT) { o.oom = true; return false; }
+                if (n > MAX_FMT_INT) { o.oom = true; return false; }
                 tmp = from_narrow<C>(a, n, loc, ucrt);
                 raw = tmp.data(); rlen = tmp.size();
             }
@@ -735,7 +755,7 @@ template <class C> bool fmt_string(out_buf<C> &o, const spec &s, const void *ptr
                 size_t n = 0;
                 if (have_probed_n) n = probed_n;
                 else while (n < limit && w[n]) n++;
-                if (n > MAX_OUT) { o.oom = true; return false; }
+                if (n > MAX_FMT_INT) { o.oom = true; return false; }
                 if (crt_ctype_cp(loc, ucrt) == 0) {   /* the "C" locale's wctomb: U+0000-U+00FF are their byte, beyond: EILSEQ */
                     for (size_t i = 0; i < n; i++) {
                         if (w[i] > 0xff) { o.encoding_err = true; return false; }
@@ -748,7 +768,7 @@ template <class C> bool fmt_string(out_buf<C> &o, const spec &s, const void *ptr
                 size_t n = 0;
                 if (have_probed_n) n = probed_n;
                 else while (n < limit && a[n]) n++;
-                if (n > MAX_OUT) { o.oom = true; return false; }
+                if (n > MAX_FMT_INT) { o.oom = true; return false; }
                 raw = (const C *)a; rlen = n;
             }
         }
@@ -788,7 +808,6 @@ template <class C> bool emit_spec(out_buf<C> &o, spec &s, uint64_t opt, void *lo
         s.width = (int)(w > 0x7fffffff ? 0x7fffffff : w);
     }
     if (s.prec_arg >= 0) { int64_t pr = after_star((int32_t)s.pval.u, s.prec_digits, s.prec_ndig); s.prec = pr < 0 ? -1 : (int)(pr > 0x7fffffff ? 0x7fffffff : pr); }
-    if (s.width > (int)MAX_OUT) { o.oom = true; return false; }
     if ((opt & O_MSVCRT_S) && (s.conv == 'a' || s.conv == 'A')) return false;
     switch (s.conv) {
     case 'd': case 'i': case 'o': case 'u': case 'x': case 'X': fmt_int(o, s, s.val.u, opt); break;

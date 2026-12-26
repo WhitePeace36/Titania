@@ -46,16 +46,19 @@ bool entries(const WCHAR *env, std::vector<ustring> &out)
     if (!env) { KeepLastError keep; snap = ges(); p = snap; }
     else p = env;
     if (!p) return !env;
-    constexpr size_t MAX_ENV_CHARS = 4u * 1024u * 1024u;
-    size_t total = 0;
     bool ok = true;
+    constexpr size_t CHUNK = 65536u;
     for (;;) {
-        size_t n = 0;
-        if (total >= MAX_ENV_CHARS || !tt_safe_cwcsnlen(p, MAX_ENV_CHARS - total, &n)) { ok = false; break; }
-        if (n == 0) break;
-        out.emplace_back((const char16_t *)p, n);
-        total += n + 1;
-        p += n + 1;
+        ustring item;
+        for (;;) {
+            size_t n = 0;
+            if (!tt_safe_wcsnlen(p, CHUNK, &n)) { ok = false; break; }
+            if (n > 0) item.append((const char16_t *)p, n);
+            p += n;
+            if (n < CHUNK) { p++; break; }
+        }
+        if (!ok || item.empty()) break;
+        out.push_back(std::move(item));
     }
     if (snap) { KeepLastError keep; fes(snap); }
     return ok;

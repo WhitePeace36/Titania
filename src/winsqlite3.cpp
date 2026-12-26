@@ -13,8 +13,10 @@
 #include "util/guest_probe.h"
 #include "util/file_url.h"
 #include "util/read_once.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "util/url_pct.h"
+#include <sys/mman.h>
 #include <ctype.h>
 #include <dlfcn.h>
 #include <inttypes.h>
@@ -542,8 +544,22 @@ static inline HostSqlite *sq()
     return &g_sq;
 }
 
-/* ---- Guest string/buffer probing helpers ---- */
-static inline bool probe_cstr_opt(const char *s, size_t max_len = 1u << 20) { return !s || tt_safe_cstrnlen(s, max_len, nullptr); }
+/* ---- Guest string/buffer probing helpers (chunked, no artificial string length cap) ---- */
+static inline bool probe_cstr_len(const char *s, size_t *out_len)
+{
+    size_t total = 0;
+    constexpr size_t CHUNK = 65536u;
+    const char *p = s;
+    for (;;) {
+        size_t n = 0;
+        if (!tt_safe_strnlen(p, 1, CHUNK, &n)) return false;
+        total += n;
+        if (n < CHUNK) { if (out_len) *out_len = total; return true; }
+        if ((uintptr_t)p > UINTPTR_MAX - CHUNK) return false;
+        p += CHUNK;
+    }
+}
+static inline bool probe_cstr_opt(const char *s) { return !s || probe_cstr_len(s, nullptr); }
 
 static inline bool probe_cstr_n(const char *s, int n)
 {
@@ -554,7 +570,19 @@ static inline bool probe_cstr_n(const char *s, int n)
     return tt_safe_strnlen(s, 1, static_cast<size_t>(n), &len);
 }
 
-static inline bool probe_wstr_opt(const void *s, size_t max_chars = 1u << 19) { return !s || tt_safe_cwcsnlen(static_cast<const WCHAR *>(s), max_chars, nullptr); }
+static inline bool probe_wstr_opt(const void *s)
+{
+    if (!s) return true;
+    constexpr size_t CHUNK = 65536u;
+    const WCHAR *p = static_cast<const WCHAR *>(s);
+    for (;;) {
+        size_t n = 0;
+        if (!tt_safe_wcsnlen(p, CHUNK, &n)) return false;
+        if (n < CHUNK) return true;
+        if ((uintptr_t)p > UINTPTR_MAX - CHUNK * sizeof(WCHAR)) return false;
+        p += CHUNK;
+    }
+}
 
 static inline bool probe_wstr_n(const void *s, int n_bytes)
 {
@@ -716,31 +744,78 @@ static std::string translate_sqlite_path_utf8(const char *in)
     return std::string(in);
 }
 
-/* ---- Static SysV->WINAPI destructor trampoline pool (keyed by GuestDestructor) ---- */
-constexpr size_t MAX_DTOR_SLOTS = 256;
-pthread_mutex_t g_dtor_mutex = PTHREAD_MUTEX_INITIALIZER;
-GuestDestructor g_dtor_slots[MAX_DTOR_SLOTS] = {};
+/* ---- Dynamic W^X SysV->WINAPI trampoline allocator (RX code page + adjacent RW data page, 128 slots/pair) ---- */
+struct SqliteTrampSlot { void *dispatch; void *ctx; };
+struct SqliteTrampPool {
+    uint8_t *code = nullptr;
+    SqliteTrampSlot *data = nullptr;
+    size_t used = 128;
+    void *alloc(void *dispatch, void *ctx, int nargs)
+    {
+        if (used >= 128) {
+            uint8_t *base = (uint8_t *)mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (base == MAP_FAILED) return nullptr;
+            tt_vm_hide_range(base, 8192);
+            memset(base, 0xCC, 4096);
+            for (size_t i = 0; i < 128; ++i) {
+                uint8_t *s = base + i * 32u;
+#ifdef __x86_64__
+                int32_t disp_ctx  = (int32_t)((0x1000 + i * sizeof(SqliteTrampSlot) + offsetof(SqliteTrampSlot, ctx)) - (i * 32u + 7u));
+                int32_t disp_fn   = (int32_t)((0x1000 + i * sizeof(SqliteTrampSlot)) - (i * 32u + 13u));
+                s[0] = 0x48; s[1] = 0x8B; s[2] = (nargs == 3) ? 0x0D : 0x35; /* mov rcx/rsi, [rip+disp] */
+                memcpy(s + 3, &disp_ctx, 4);
+                s[7] = 0xFF; s[8] = 0x25; /* jmp [rip+disp] */
+                memcpy(s + 9, &disp_fn, 4);
+#else
+                uint32_t addr_fn  = (uint32_t)(uintptr_t)(base + 0x1000 + i * sizeof(SqliteTrampSlot));
+                uint32_t addr_ctx = addr_fn + (uint32_t)offsetof(SqliteTrampSlot, ctx);
+                if (nargs == 3) {
+                    s[0] = 0x83; s[1] = 0xEC; s[2] = 0x0C;             /* sub esp, 12 */
+                    s[3] = 0xFF; s[4] = 0x35; memcpy(s + 5, &addr_ctx, 4); /* push [addr_ctx] */
+                    s[9]  = 0xFF; s[10] = 0x74; s[11] = 0x24; s[12] = 0x1C; /* push [esp+28] (a2) */
+                    s[13] = 0xFF; s[14] = 0x74; s[15] = 0x24; s[16] = 0x1C; /* push [esp+28] (a1) */
+                    s[17] = 0xFF; s[18] = 0x74; s[19] = 0x24; s[20] = 0x1C; /* push [esp+28] (a0) */
+                    s[21] = 0xFF; s[22] = 0x15; memcpy(s + 23, &addr_fn, 4); /* call [addr_fn] */
+                    s[27] = 0x83; s[28] = 0xC4; s[29] = 0x1C;           /* add esp, 28 */
+                    s[30] = 0xC3;                                       /* ret */
+                } else {
+                    s[0] = 0x83; s[1] = 0xEC; s[2] = 0x04;             /* sub esp, 4 */
+                    s[3] = 0xFF; s[4] = 0x35; memcpy(s + 5, &addr_ctx, 4); /* push [addr_ctx] */
+                    s[9] = 0xFF; s[10] = 0x74; s[11] = 0x24; s[12] = 0x0C; /* push [esp+12] (a0) */
+                    s[13] = 0xFF; s[14] = 0x15; memcpy(s + 15, &addr_fn, 4); /* call [addr_fn] */
+                    s[19] = 0x83; s[20] = 0xC4; s[21] = 0x0C;           /* add esp, 12 */
+                    s[22] = 0xC3;                                       /* ret */
+                }
+#endif
+            }
+            if (mprotect(base, 4096, PROT_READ | PROT_EXEC) != 0) { munmap(base, 8192); return nullptr; }
+            code = base;
+            data = reinterpret_cast<SqliteTrampSlot *>(base + 4096);
+            used = 0;
+        }
+        size_t idx = used++;
+        __atomic_store_n(&data[idx].ctx, ctx, __ATOMIC_RELEASE);
+        __atomic_store_n(&data[idx].dispatch, dispatch, __ATOMIC_RELEASE);
+        return code + idx * 32u;
+    }
+};
 
-template <size_t I>
-static void sysv_dtor_slot(void *p)
+/* ---- Dynamic SysV->WINAPI destructor trampoline pool (keyed by GuestDestructor) ---- */
+pthread_mutex_t g_dtor_mutex = PTHREAD_MUTEX_INITIALIZER;
+SqliteTrampPool g_dtor_pool;
+std::unordered_map<GuestDestructor, HostDestructor> g_dtor_map;
+std::unordered_set<HostDestructor> g_dtor_tramp_set;
+
+static void sysv_dtor_dispatch(void *p, void *ctx)
 {
-    GuestDestructor fn = __atomic_load_n(&g_dtor_slots[I], __ATOMIC_ACQUIRE);
+    auto fn = reinterpret_cast<GuestDestructor>(ctx);
     if (fn) { tt::AppCall app; fn(p); }
 }
 
-template <size_t... Is>
-static constexpr std::array<HostDestructor, sizeof...(Is)> make_dtor_table(std::index_sequence<Is...>)
-{
-    return { &sysv_dtor_slot<Is>... };
-}
-static const auto g_dtor_tramps = make_dtor_table(std::make_index_sequence<MAX_DTOR_SLOTS>{});
-
 static bool is_dtor_trampoline(HostDestructor fn)
 {
-    for (HostDestructor t : g_dtor_tramps) {
-        if (t == fn) return true;
-    }
-    return false;
+    tt::ScopedLock lk(g_dtor_mutex);
+    return g_dtor_tramp_set.count(fn) != 0;
 }
 
 template <class Fn>
@@ -762,17 +837,17 @@ static int resolve_destructor(GuestDestructor xDel, HostDestructor &out_hd)
     }
     if (!tt_code_callable(reinterpret_cast<const void *>(xDel))) return SQLITE_MISUSE_;
     tt::ScopedLock lk(g_dtor_mutex);
-    size_t free_idx = MAX_DTOR_SLOTS;
-    for (size_t i = 0; i < MAX_DTOR_SLOTS; ++i) {
-        if (g_dtor_slots[i] == xDel) {
-            out_hd = g_dtor_tramps[i];
-            return SQLITE_OK_;
-        }
-        if (free_idx == MAX_DTOR_SLOTS && !g_dtor_slots[i]) free_idx = i;
+    auto it = g_dtor_map.find(xDel);
+    if (it != g_dtor_map.end()) {
+        out_hd = it->second;
+        return SQLITE_OK_;
     }
-    if (free_idx == MAX_DTOR_SLOTS) return SQLITE_NOMEM_;
-    __atomic_store_n(&g_dtor_slots[free_idx], xDel, __ATOMIC_RELEASE);
-    out_hd = g_dtor_tramps[free_idx];
+    void *tramp = g_dtor_pool.alloc(reinterpret_cast<void *>(&sysv_dtor_dispatch), reinterpret_cast<void *>(xDel), 1);
+    if (!tramp) return SQLITE_NOMEM_;
+    auto hd = reinterpret_cast<HostDestructor>(tramp);
+    g_dtor_map.emplace(xDel, hd);
+    g_dtor_tramp_set.insert(hd);
+    out_hd = hd;
     return SQLITE_OK_;
 }
 
@@ -1317,40 +1392,31 @@ static void sysv_rtree_query_dtor(void *p)
 }
 
 /* ---- Virtual table module wrapper ---- */
-constexpr size_t MAX_SHADOW_SLOTS = 32;
 using GuestShadowNameCb = int (WINAPI *)(const char *);
 using HostShadowNameCb = int (*)(const char *);
 pthread_mutex_t g_shadow_mutex = PTHREAD_MUTEX_INITIALIZER;
-GuestShadowNameCb g_shadow_slots[MAX_SHADOW_SLOTS] = {};
+SqliteTrampPool g_shadow_pool;
+std::unordered_map<GuestShadowNameCb, HostShadowNameCb> g_shadow_map;
 
-template <size_t I>
-static int sysv_shadow_slot(const char *zName)
+static int sysv_shadow_dispatch(const char *zName, void *ctx)
 {
-    GuestShadowNameCb fn = __atomic_load_n(&g_shadow_slots[I], __ATOMIC_ACQUIRE);
+    auto fn = reinterpret_cast<GuestShadowNameCb>(ctx);
     if (!fn) return 0;
     tt::AppCall app;
     return fn(zName);
 }
 
-template <size_t... Is>
-static constexpr std::array<HostShadowNameCb, sizeof...(Is)> make_shadow_table(std::index_sequence<Is...>)
-{
-    return { &sysv_shadow_slot<Is>... };
-}
-static const auto g_shadow_tramps = make_shadow_table(std::make_index_sequence<MAX_SHADOW_SLOTS>{});
-
 static HostShadowNameCb alloc_shadow_tramp(GuestShadowNameCb fn)
 {
     if (!fn) return nullptr;
     tt::ScopedLock lk(g_shadow_mutex);
-    size_t free_idx = MAX_SHADOW_SLOTS;
-    for (size_t i = 0; i < MAX_SHADOW_SLOTS; ++i) {
-        if (g_shadow_slots[i] == fn) return g_shadow_tramps[i];
-        if (free_idx == MAX_SHADOW_SLOTS && !g_shadow_slots[i]) free_idx = i;
-    }
-    if (free_idx == MAX_SHADOW_SLOTS) return nullptr;
-    __atomic_store_n(&g_shadow_slots[free_idx], fn, __ATOMIC_RELEASE);
-    return g_shadow_tramps[free_idx];
+    auto it = g_shadow_map.find(fn);
+    if (it != g_shadow_map.end()) return it->second;
+    void *tramp = g_shadow_pool.alloc(reinterpret_cast<void *>(&sysv_shadow_dispatch), reinterpret_cast<void *>(fn), 1);
+    if (!tramp) return nullptr;
+    auto hs = reinterpret_cast<HostShadowNameCb>(tramp);
+    g_shadow_map.emplace(fn, hs);
+    return hs;
 }
 
 struct ModWrap {
@@ -1653,31 +1719,25 @@ pthread_mutex_t g_vfs_mutex = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_set<sqlite3_vfs *> g_host_vfs_set;
 
 /* ---- Global auto_extension / memory_alarm / config_log trampolines ---- */
-constexpr size_t MAX_AUTO_EXT = 32;
+using HostAutoExtEntry = void (*)(void);
+struct AutoExtSlot { GuestAutoExtCb fn; HostAutoExtEntry tramp; };
 pthread_mutex_t g_global_cb_mutex = PTHREAD_MUTEX_INITIALIZER;
 pthread_mutex_t g_auto_ext_op_mutex = PTHREAD_MUTEX_INITIALIZER;
-GuestAutoExtCb g_auto_ext_slots[MAX_AUTO_EXT] = {};
+SqliteTrampPool g_auto_ext_pool;
+std::vector<AutoExtSlot *> g_auto_ext_slots;
 
-template <size_t I>
-static int sysv_auto_ext_tramp(sqlite3 *db, char **pzErr, const sqlite3_api_routines *pApi)
+static int sysv_auto_ext_dispatch(sqlite3 *db, char **pzErr, const sqlite3_api_routines *pApi, void *ctx)
 {
+    auto *slot = static_cast<AutoExtSlot *>(ctx);
     GuestAutoExtCb fn = nullptr;
     {
         tt::ScopedLock lk(g_global_cb_mutex);
-        fn = g_auto_ext_slots[I];
+        fn = slot ? slot->fn : nullptr;
     }
     if (!fn) return SQLITE_OK_;
     tt::AppCall app;
     return fn(db, pzErr, pApi);
 }
-
-using HostAutoExtEntry = void (*)(void);
-template <size_t... Is>
-static constexpr std::array<HostAutoExtEntry, sizeof...(Is)> make_auto_ext_table(std::index_sequence<Is...>)
-{
-    return { reinterpret_cast<HostAutoExtEntry>(&sysv_auto_ext_tramp<Is>)... };
-}
-static const auto g_auto_ext_tramps = make_auto_ext_table(std::make_index_sequence<MAX_AUTO_EXT>{});
 
 GuestMemAlarmCb g_mem_alarm_cb = nullptr;
 void *g_mem_alarm_arg = nullptr;
@@ -1777,34 +1837,37 @@ static inline bool probe_fmt_str(const char *s, int64_t prec, size_t &out_len)
     if (!s) return false;
     if (prec == 0) return true;
     if (prec > 0) return tt_safe_strnlen(s, 1, static_cast<size_t>(prec), &out_len);
-    return tt_safe_cstrnlen(s, 1u << 20, &out_len);
+    return probe_cstr_len(s, &out_len);
 }
 
-static std::string format_sqlite_va(const char *fmt, void *va_ptr)
+static bool format_sqlite_va(const char *fmt, void *va_ptr, tt::TryBuf &out)
 {
-    constexpr int64_t MAX_FIELD_LEN = 1 << 20;   /* 1 MiB per field */
-    constexpr size_t MAX_TOTAL_LEN = 8u << 20;   /* 8 MiB total cap */
-
-    std::string out;
-    if (!fmt || !probe_cstr_opt(fmt)) return out;
+    out = tt::TryBuf();
+    if (!fmt || !probe_cstr_opt(fmt)) return true;
     WinVaReader va(va_ptr);
+    bool oom = false;
 
-    auto append_bounded = [&](const char *data, size_t n) {
-        if (out.size() >= MAX_TOTAL_LEN || n == 0) return;
-        size_t take = std::min(n, MAX_TOTAL_LEN - out.size());
-        out.append(data, take);
+    auto append_data = [&](const char *data, size_t n) {
+        if (oom || n == 0) return;
+        if (!out.append(data, n)) oom = true;
     };
     auto append_chars = [&](size_t n, char ch) {
-        if (out.size() >= MAX_TOTAL_LEN || n == 0) return;
-        size_t take = std::min(n, MAX_TOTAL_LEN - out.size());
-        out.append(take, ch);
+        if (oom || n == 0) return;
+        char blk[1024];
+        size_t fill = n < sizeof(blk) ? n : sizeof(blk);
+        memset(blk, ch, fill);
+        while (n > 0 && !oom) {
+            size_t step = n < sizeof(blk) ? n : sizeof(blk);
+            if (!out.append(blk, step)) { oom = true; return; }
+            n -= step;
+        }
     };
 
-    for (const char *p = fmt; *p; ) {
+    for (const char *p = fmt; *p && !oom; ) {
         if (*p != '%') {
             const char *start = p;
             while (*p && *p != '%') ++p;
-            append_bounded(start, static_cast<size_t>(p - start));
+            append_data(start, static_cast<size_t>(p - start));
             continue;
         }
         ++p; /* skip '%' */
@@ -1825,40 +1888,40 @@ static std::string format_sqlite_va(const char *fmt, void *va_ptr)
         }
         (void)flag_alt;
 
-        /* Width (64-bit accumulation, no INT_MIN/overflow UB) */
+        /* Width (64-bit accumulation, INT_MAX clamp for snprintf int width) */
         int64_t width = 0;
         bool has_width = false;
         if (*p == '*') {
             int64_t w = static_cast<int64_t>(va.next_slot<int32_t>());
             if (w < 0) { flag_minus = true; w = -w; }
-            width = std::min<int64_t>(w, MAX_FIELD_LEN);
+            width = std::min<int64_t>(w, INT_MAX);
             has_width = true;
             ++p;
         } else {
             while (*p >= '0' && *p <= '9') {
                 has_width = true;
-                if (width < MAX_FIELD_LEN) {
+                if (width < INT_MAX) {
                     width = width * 10 + (*p - '0');
-                    if (width > MAX_FIELD_LEN) width = MAX_FIELD_LEN;
+                    if (width > INT_MAX) width = INT_MAX;
                 }
                 ++p;
             }
         }
 
-        /* Precision (64-bit accumulation, clamped) */
+        /* Precision (64-bit accumulation, INT_MAX clamp for snprintf int prec) */
         int64_t prec = -1;
         if (*p == '.') {
             ++p;
             prec = 0;
             if (*p == '*') {
                 int64_t pr = static_cast<int64_t>(va.next_slot<int32_t>());
-                prec = pr < 0 ? -1 : std::min<int64_t>(pr, MAX_FIELD_LEN);
+                prec = pr < 0 ? -1 : std::min<int64_t>(pr, INT_MAX);
                 ++p;
             } else {
                 while (*p >= '0' && *p <= '9') {
-                    if (prec < MAX_FIELD_LEN) {
+                    if (prec < INT_MAX) {
                         prec = prec * 10 + (*p - '0');
-                        if (prec > MAX_FIELD_LEN) prec = MAX_FIELD_LEN;
+                        if (prec > INT_MAX) prec = INT_MAX;
                     }
                     ++p;
                 }
@@ -1896,13 +1959,14 @@ static std::string format_sqlite_va(const char *fmt, void *va_ptr)
             int n = snprintf(tmp, sizeof(tmp), f.c_str(), val);
             if (n <= 0) return;
             if (static_cast<size_t>(n) < sizeof(tmp)) {
-                append_bounded(tmp, static_cast<size_t>(n));
+                append_data(tmp, static_cast<size_t>(n));
                 return;
             }
-            size_t need = std::min<size_t>(static_cast<size_t>(n), static_cast<size_t>(MAX_FIELD_LEN));
-            std::string dyn(need + 1, '\0');
-            int n2 = snprintf(&dyn[0], dyn.size(), f.c_str(), val);
-            if (n2 > 0) append_bounded(dyn.data(), std::min<size_t>(static_cast<size_t>(n2), need));
+            size_t need = static_cast<size_t>(n);
+            tt::Malloc<char> dyn(static_cast<char *>(malloc(need + 1)));
+            if (!dyn.get()) { oom = true; return; }
+            int n2 = snprintf(dyn.get(), need + 1, f.c_str(), val);
+            if (n2 > 0) append_data(dyn.get(), std::min<size_t>(static_cast<size_t>(n2), need));
         };
 
         switch (spec) {
@@ -1952,7 +2016,7 @@ static std::string format_sqlite_va(const char *fmt, void *va_ptr)
             const char *src = valid_s ? s : "";
             size_t pad = (has_width && static_cast<size_t>(width) > slen) ? (static_cast<size_t>(width) - slen) : 0u;
             if (!flag_minus && pad > 0) append_chars(pad, ' ');
-            append_bounded(src, slen);
+            append_data(src, slen);
             if (flag_minus && pad > 0) append_chars(pad, ' ');
             if (spec == 'z' && valid_s && sq_unreg(s, SQ_KIND_ALLOC)) {
                 if (sq()->free_fn) sq()->free_fn(s);
@@ -1972,7 +2036,7 @@ static std::string format_sqlite_va(const char *fmt, void *va_ptr)
             append_quoted_sql(piece, s, slen, qch, wrap);
             size_t pad = (has_width && static_cast<size_t>(width) > piece.size()) ? (static_cast<size_t>(width) - piece.size()) : 0u;
             if (!flag_minus && pad > 0) append_chars(pad, ' ');
-            append_bounded(piece.data(), piece.size());
+            append_data(piece.data(), piece.size());
             if (flag_minus && pad > 0) append_chars(pad, ' ');
             break;
         }
@@ -1989,16 +2053,16 @@ static std::string format_sqlite_va(const char *fmt, void *va_ptr)
             break;
         }
     }
-    return out;
+    return !oom;
 }
 
-static char *alloc_sqlite_str(const std::string &s)
+static char *alloc_sqlite_str(const tt::TryBuf &s)
 {
     auto *h = sq();
     if (!h->malloc64) return nullptr;
     char *p = static_cast<char *>(h->malloc64(static_cast<sqlite3_uint64>(s.size() + 1)));
     if (!p) return nullptr;
-    memcpy(p, s.data(), s.size());
+    if (s.size()) memcpy(p, s.data(), s.size());
     p[s.size()] = '\0';
     sq_reg(p, SQ_KIND_ALLOC);
     return p;
@@ -2023,21 +2087,29 @@ static WINAPI int tt_sqlite3_auto_extension(void (WINAPI *xEntryPoint)(void))
     if (!xEntryPoint || !cb_fn_ok(xEntryPoint)) return SQLITE_MISUSE_;
     auto fn = reinterpret_cast<GuestAutoExtCb>(xEntryPoint);
     tt::ScopedLock op_lk(g_auto_ext_op_mutex);
-    size_t idx = MAX_AUTO_EXT;
+    AutoExtSlot *slot = nullptr;
     {
         tt::ScopedLock lk(g_global_cb_mutex);
-        for (size_t i = 0; i < MAX_AUTO_EXT; ++i) {
-            if (g_auto_ext_slots[i] == fn) return SQLITE_OK_;
+        for (AutoExtSlot *s : g_auto_ext_slots) {
+            if (s->fn == fn) return SQLITE_OK_;
         }
-        for (size_t i = 0; i < MAX_AUTO_EXT; ++i) {
-            if (!g_auto_ext_slots[i]) { g_auto_ext_slots[i] = fn; idx = i; break; }
+        for (AutoExtSlot *s : g_auto_ext_slots) {
+            if (!s->fn) { s->fn = fn; slot = s; break; }
+        }
+        if (!slot) {
+            auto *ns = new (std::nothrow) AutoExtSlot{ fn, nullptr };
+            if (!ns) return SQLITE_NOMEM_;
+            void *tramp = g_auto_ext_pool.alloc(reinterpret_cast<void *>(&sysv_auto_ext_dispatch), ns, 3);
+            if (!tramp) { delete ns; return SQLITE_NOMEM_; }
+            ns->tramp = reinterpret_cast<HostAutoExtEntry>(tramp);
+            g_auto_ext_slots.push_back(ns);
+            slot = ns;
         }
     }
-    if (idx == MAX_AUTO_EXT) return SQLITE_NOMEM_;
-    int r = h->auto_extension(g_auto_ext_tramps[idx]);
+    int r = h->auto_extension(slot->tramp);
     if (r != SQLITE_OK_) {
         tt::ScopedLock lk(g_global_cb_mutex);
-        g_auto_ext_slots[idx] = nullptr;
+        slot->fn = nullptr;
     }
     return r;
 }
@@ -2294,18 +2366,18 @@ static WINAPI int tt_sqlite3_cancel_auto_extension(void (WINAPI *xEntryPoint)(vo
     if (!h->cancel_auto_extension || !xEntryPoint) return 0;
     auto fn = reinterpret_cast<GuestAutoExtCb>(xEntryPoint);
     tt::ScopedLock op_lk(g_auto_ext_op_mutex);
-    size_t idx = MAX_AUTO_EXT;
+    AutoExtSlot *slot = nullptr;
     {
         tt::ScopedLock lk(g_global_cb_mutex);
-        for (size_t i = 0; i < MAX_AUTO_EXT; ++i) {
-            if (g_auto_ext_slots[i] == fn) { idx = i; break; }
+        for (AutoExtSlot *s : g_auto_ext_slots) {
+            if (s->fn == fn) { slot = s; break; }
         }
     }
-    if (idx == MAX_AUTO_EXT) return 0;
-    int r = h->cancel_auto_extension(g_auto_ext_tramps[idx]);
+    if (!slot) return 0;
+    int r = h->cancel_auto_extension(slot->tramp);
     {
         tt::ScopedLock lk(g_global_cb_mutex);
-        g_auto_ext_slots[idx] = nullptr;
+        slot->fn = nullptr;
     }
     return r;
 }
@@ -3045,14 +3117,15 @@ static CDECL void tt_sqlite3_log(int iErrCode, const char *zFormat, ...)
     if (!h->log || !zFormat) return;
     tt_va_list ap;
     tt_va_start(ap, zFormat);
-    std::string msg = format_sqlite_va(zFormat, reinterpret_cast<void *>(ap));
+    tt::TryBuf msg;
+    bool ok = format_sqlite_va(zFormat, reinterpret_cast<void *>(ap), msg);
     tt_va_end(ap);
-    h->log(iErrCode, "%s", msg.c_str());
+    if (ok && msg.append("", 1)) h->log(iErrCode, "%s", msg.data());
 }
 
 static WINAPI void *tt_sqlite3_malloc(int n)
 {
-    if (n <= 0 || (uint64_t)n > (256u << 20)) return nullptr;
+    if (n <= 0) return nullptr;
     auto *h = sq();
     void *p = h->malloc_fn ? h->malloc_fn(n) : nullptr;
     if (p) sq_reg(p, SQ_KIND_ALLOC);
@@ -3060,7 +3133,7 @@ static WINAPI void *tt_sqlite3_malloc(int n)
 }
 static WINAPI void *tt_sqlite3_malloc64(sqlite3_uint64 n)
 {
-    if (n == 0 || n > (256u << 20)) return nullptr;
+    if (n == 0) return nullptr;
     auto *h = sq();
     void *p = h->malloc64 ? h->malloc64(n) : nullptr;
     if (p) sq_reg(p, SQ_KIND_ALLOC);
@@ -3088,9 +3161,10 @@ static CDECL char *tt_sqlite3_mprintf(const char *zFormat, ...)
     if (!zFormat || !probe_cstr_opt(zFormat)) return nullptr;
     tt_va_list ap;
     tt_va_start(ap, zFormat);
-    std::string out = format_sqlite_va(zFormat, reinterpret_cast<void *>(ap));
+    tt::TryBuf out;
+    bool ok = format_sqlite_va(zFormat, reinterpret_cast<void *>(ap), out);
     tt_va_end(ap);
-    return alloc_sqlite_str(out);
+    return ok ? alloc_sqlite_str(out) : nullptr;
 }
 
 static WINAPI sqlite3_uint64 tt_sqlite3_msize(void *p) { auto *h = sq(); return (h->msize && sq_valid(p, SQ_KIND_ALLOC)) ? h->msize(p) : 0; }
@@ -3277,7 +3351,6 @@ static WINAPI void *tt_sqlite3_realloc(void *p, int n)
         if (p && sq_unreg(p, SQ_KIND_ALLOC)) h->realloc_fn(p, 0);
         return nullptr;
     }
-    if ((uint64_t)n > (256u << 20)) return nullptr;
     if (p && !sq_unreg(p, SQ_KIND_ALLOC)) return nullptr;
     void *r = h->realloc_fn(p, n);
     if (r) sq_reg(r, SQ_KIND_ALLOC);
@@ -3292,7 +3365,6 @@ static WINAPI void *tt_sqlite3_realloc64(void *p, sqlite3_uint64 n)
         if (p && sq_unreg(p, SQ_KIND_ALLOC)) h->realloc64(p, 0);
         return nullptr;
     }
-    if (n > (256u << 20)) return nullptr;
     if (p && !sq_unreg(p, SQ_KIND_ALLOC)) return nullptr;
     void *r = h->realloc64(p, n);
     if (r) sq_reg(r, SQ_KIND_ALLOC);
@@ -3314,7 +3386,7 @@ static WINAPI void tt_sqlite3_reset_auto_extension(void)
     if (h->reset_auto_extension) h->reset_auto_extension();
     {
         tt::ScopedLock lk(g_global_cb_mutex);
-        memset(g_auto_ext_slots, 0, sizeof(g_auto_ext_slots));
+        for (AutoExtSlot *s : g_auto_ext_slots) s->fn = nullptr;
     }
 }
 
@@ -3567,7 +3639,8 @@ static CDECL char *tt_sqlite3_snprintf(int n, char *zBuf, const char *zFormat, .
     if (!probe_out_ptr(zBuf, static_cast<size_t>(n)) || !zFormat || !probe_cstr_opt(zFormat)) return zBuf;
     tt_va_list ap;
     tt_va_start(ap, zFormat);
-    std::string out = format_sqlite_va(zFormat, reinterpret_cast<void *>(ap));
+    tt::TryBuf out;
+    (void)format_sqlite_va(zFormat, reinterpret_cast<void *>(ap), out);
     tt_va_end(ap);
     size_t copy = std::min<size_t>(out.size(), static_cast<size_t>(n - 1));
     if (copy) memcpy(zBuf, out.data(), copy);
@@ -3622,9 +3695,10 @@ static CDECL void tt_sqlite3_str_appendf(sqlite3_str *p, const char *zFormat, ..
     if (!h->str_append || !sq_valid(p, SQ_KIND_STR) || !zFormat || !probe_cstr_opt(zFormat)) return;
     tt_va_list ap;
     tt_va_start(ap, zFormat);
-    std::string out = format_sqlite_va(zFormat, reinterpret_cast<void *>(ap));
+    tt::TryBuf out;
+    bool ok = format_sqlite_va(zFormat, reinterpret_cast<void *>(ap), out);
     tt_va_end(ap);
-    h->str_append(p, out.data(), static_cast<int>(out.size()));
+    if (ok && out.size() <= (size_t)INT_MAX) h->str_append(p, out.data(), static_cast<int>(out.size()));
 }
 static WINAPI int tt_sqlite3_str_errcode(sqlite3_str *p) { auto *h = sq(); return (h->str_errcode && sq_valid(p, SQ_KIND_STR)) ? h->str_errcode(p) : SQLITE_NOMEM_; }
 static WINAPI char *tt_sqlite3_str_finish(sqlite3_str *p)
@@ -3650,8 +3724,9 @@ static WINAPI void tt_sqlite3_str_vappendf(sqlite3_str *p, const char *zFormat, 
 {
     auto *h = sq();
     if (!h->str_append || !sq_valid(p, SQ_KIND_STR) || !zFormat || !probe_cstr_opt(zFormat)) return;
-    std::string out = format_sqlite_va(zFormat, ap);
-    h->str_append(p, out.data(), static_cast<int>(out.size()));
+    tt::TryBuf out;
+    if (format_sqlite_va(zFormat, ap, out) && out.size() <= (size_t)INT_MAX)
+        h->str_append(p, out.data(), static_cast<int>(out.size()));
 }
 static WINAPI int tt_sqlite3_strglob(const char *zGlob, const char *zStr)
 {
@@ -3962,15 +4037,16 @@ static WINAPI int tt_sqlite3_vfs_unregister(sqlite3_vfs *vfs)
 static WINAPI char *tt_sqlite3_vmprintf(const char *zFormat, void *ap)
 {
     if (!zFormat || !probe_cstr_opt(zFormat)) return nullptr;
-    std::string out = format_sqlite_va(zFormat, ap);
-    return alloc_sqlite_str(out);
+    tt::TryBuf out;
+    return format_sqlite_va(zFormat, ap, out) ? alloc_sqlite_str(out) : nullptr;
 }
 
 static WINAPI char *tt_sqlite3_vsnprintf(int n, char *zBuf, const char *zFormat, void *ap)
 {
     if (n <= 0 || !zBuf) return zBuf;
     if (!probe_out_ptr(zBuf, static_cast<size_t>(n)) || !zFormat || !probe_cstr_opt(zFormat)) return zBuf;
-    std::string out = format_sqlite_va(zFormat, ap);
+    tt::TryBuf out;
+    (void)format_sqlite_va(zFormat, ap, out);
     size_t copy = std::min<size_t>(out.size(), static_cast<size_t>(n - 1));
     if (copy) memcpy(zBuf, out.data(), copy);
     zBuf[copy] = '\0';

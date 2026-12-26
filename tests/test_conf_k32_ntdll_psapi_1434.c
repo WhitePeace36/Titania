@@ -345,11 +345,13 @@ static void test_file_reparse_and_short_eof(void)
             CHECK(ReadFile(hl, rbuf, sizeof(rbuf), &rd, NULL) && rd == sizeof(msg) - 1 && memcmp(rbuf, msg, rd) == 0,
                   "ReadFile on symlink failed rd=%lu data='%s'", (unsigned long)rd, rbuf);
 
-            /* Review #3: SetEndOfFile > 64 MiB cap must fail cleanly */
-            LARGE_INTEGER huge, outpos = {};
+            /* SIB-ALIM-15: SetEndOfFile > 64 MiB succeeds sparsely (memfd-backed, no 64 MiB cap) */
+            LARGE_INTEGER huge, origlen, outpos = {};
             huge.QuadPart = 65LL * 1024LL * 1024LL;
+            origlen.QuadPart = (LONGLONG)(sizeof(msg) - 1);
             CHECK(SetFilePointerEx(hl, huge, &outpos, FILE_BEGIN) && outpos.QuadPart == huge.QuadPart, "seek >64MiB failed");
-            CHECK(!SetEndOfFile(hl), "SetEndOfFile >64MiB should fail");
+            CHECK(SetEndOfFile(hl), "SetEndOfFile >64MiB should succeed");
+            CHECK(SetFilePointerEx(hl, origlen, &outpos, FILE_BEGIN) && SetEndOfFile(hl), "restore original size failed");
 
             /* Delete reparse point preserves written file data */
             struct { DWORD tag; WORD len; WORD res; } del_rp = { IO_REPARSE_TAG_SYMLINK, 0, 0 };

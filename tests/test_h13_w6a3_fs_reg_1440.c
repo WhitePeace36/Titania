@@ -245,10 +245,10 @@ static void test_h13k14_reparse_link_race(void)
     char back[64] = { 0 };
     CHECK(ReadFile(h, back, (DWORD)sizeof(payload), &nr, NULL) && nr == sizeof(payload) && !memcmp(back, payload, sizeof(payload)), "ReadFile link");
 
-    /* Truncate grow (zero-filled) and >64 MiB rejection */
+    /* SIB-ALIM-15: >64 MiB sparse truncate succeeds via memfd-backed ReparseData */
     LARGE_INTEGER big = { .QuadPart = 65LL * 1024 * 1024 };
     CHECK(SetFilePointerEx(h, big, NULL, FILE_BEGIN), "seek 65M");
-    CHECK(!SetEndOfFile(h), "SetEndOfFile >64M must fail");
+    CHECK(SetEndOfFile(h), "SetEndOfFile >64M must succeed");
 
     LARGE_INTEGER grow = { .QuadPart = 16384 };
     CHECK(SetFilePointerEx(h, grow, NULL, FILE_BEGIN) && SetEndOfFile(h), "SetEndOfFile 16K");
@@ -545,15 +545,19 @@ static void test_h13k15_and_oom(void)
         if (SetFilePointerEx(hpad, pos40, NULL, FILE_BEGIN)) (void)SetEndOfFile(hpad);
     }
 
-    /* H13K-14: tt_reparse_link_truncate & tt_reparse_link_write 60 MiB OOM must fail cleanly, no SIGABRT */
+    /* SIB-ALIM-15 / H13K-14: memfd-backed reparse_link handles 60 MiB sparsely under tight RLIMIT_AS without SIGABRT */
     if (hl != INVALID_HANDLE_VALUE) {
         LARGE_INTEGER pos60 = { .QuadPart = 60LL * 1024 * 1024 };
         CHECK(SetFilePointerEx(hl, pos60, NULL, FILE_BEGIN), "seek 60M");
-        CHECK(!SetEndOfFile(hl), "SetEndOfFile 60M OOM must fail cleanly");
+        CHECK(SetEndOfFile(hl), "SetEndOfFile 60M sparse must succeed without VA exhaustion");
         DWORD nw = 0;
         const char small_msg[16] = "OOM_WRITE_TEST!";
         CHECK(SetFilePointerEx(hl, pos60, NULL, FILE_BEGIN), "seek 60M for write");
-        CHECK(!WriteFile(hl, small_msg, sizeof(small_msg), &nw, NULL), "WriteFile at 60M OOM must fail cleanly");
+        CHECK(WriteFile(hl, small_msg, sizeof(small_msg), &nw, NULL) && nw == sizeof(small_msg),
+              "WriteFile at 60M sparse must succeed cleanly");
+        LARGE_INTEGER z0 = { 0 };
+        SetFilePointerEx(hl, z0, NULL, FILE_BEGIN);
+        SetEndOfFile(hl);
     }
 
     if (hpad != INVALID_HANDLE_VALUE) {

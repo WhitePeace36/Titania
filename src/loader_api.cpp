@@ -527,6 +527,7 @@ HMODULE tt_load_library_ex_w_internal(LPCWSTR name, HANDLE f, DWORD flags, const
     free(s);
     return h;
 }
+static void heap_free_if_nonnull(void *p) { if (p) tt_heap_free(p); }
 static WCHAR *a2w_guest(LPCSTR name, size_t alen, size_t *out_wlen = nullptr)
 {
     WCHAR *tmp = tt_a2w(name, (int)alen, tt_acp);
@@ -596,6 +597,7 @@ static TT_COLD_FN HMODULE load_library_a_chained(LPCSTR name, HANDLE f, DWORD fl
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return NULL;
     }
+    tt::UnwindUndo uw(w, heap_free_if_nonnull);
     HMODULE h = nullptr;
     if (kb_fn) {
         *handled = true;
@@ -603,6 +605,7 @@ static TT_COLD_FN HMODULE load_library_a_chained(LPCSTR name, HANDLE f, DWORD fl
     } else {
         h = ldr_load_dll_via_hook(w, f, flags, handled);
     }
+    uw.end();
     tt_heap_free(w);
     return h;
 }
@@ -1504,7 +1507,7 @@ BOOL tt_gmh_ex_w_internal(DWORD flags, LPCWSTR name, HMODULE *out)
 static TT_COLD_FN BOOL module_handle_ex_chained(DWORD flags, const void *name, bool wide, HMODULE *out, const void *caller)
 {
     if (!out || (flags & ~7u) || (flags & 3) == 3 || ((flags & 4) && !name)) {
-        if (out && tt_mem_writable(out, sizeof *out)) *out = NULL;
+        if (out) (void)tt_poke(out, (HMODULE)NULL);
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -1519,13 +1522,15 @@ static TT_COLD_FN BOOL module_handle_ex_chained(DWORD flags, const void *name, b
             if ((flags & 4) || !name) return ((gmhexw_t)kb_fn)(flags, (LPCWSTR)name, out);
             size_t alen = 0;
             if (!tt_safe_cstrnlen((const char *)name, 32768u, &alen)) {
-                *out = NULL;
+                (void)tt_poke(out, (HMODULE)NULL);
                 tt_set_last_error(998 /* ERROR_NOACCESS */);
                 return FALSE;
             }
             WCHAR *w = a2w_guest((const char *)name, alen);
-            if (!w) { *out = NULL; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            if (!w) { (void)tt_poke(out, (HMODULE)NULL); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            tt::UnwindUndo uw(w, heap_free_if_nonnull);
             BOOL ok = ((gmhexw_t)kb_fn)(flags, w, out);
+            uw.end();
             tt_heap_free(w);
             return ok;
         }
@@ -1534,7 +1539,7 @@ static TT_COLD_FN BOOL module_handle_ex_chained(DWORD flags, const void *name, b
         if (!(flags & 4) && name) {
             static void *s_ldhe = nullptr;
             if (void *fn = tt_ntdll_hooked(&s_ldhe, "LdrGetDllHandleEx")) {
-                *out = NULL;
+                if (!tt_poke(out, (HMODULE)NULL)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
                 WCHAR *w_alloc = nullptr;
                 const WCHAR *wname = nullptr;
                 size_t wlen = 0;
@@ -1555,23 +1560,28 @@ static TT_COLD_FN BOOL module_handle_ex_chained(DWORD flags, const void *name, b
                     if (wlen > 0x7FFEu) { tt_heap_free(w_alloc); tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
                     wname = w_alloc;
                 }
+                tt::UnwindUndo uw(w_alloc, heap_free_if_nonnull);
                 tt::GuestScratch<UNICODE_STRING> us;
-                if (!us) { if (w_alloc) tt_heap_free(w_alloc); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+                if (!us) { uw.end(); if (w_alloc) tt_heap_free(w_alloc); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
                 us->Length = (USHORT)(wlen * 2u);
                 us->MaximumLength = (USHORT)((wlen + 1u) * 2u);
                 us->Buffer = (WCHAR *)wname;
                 ULONG ldr_flags = ((flags & 1u) ? 2u : 0u) | ((flags & 2u) ? 1u : 0u);
                 NTSTATUS st = tt_hooked_nt(fn, ldr_flags, (const WCHAR *)nullptr, (ULONG *)nullptr, us.get(), out);
+                uw.end();
                 if (w_alloc) tt_heap_free(w_alloc);
                 if (st >= 0) return TRUE;
-                *out = NULL;
+                if (!tt_poke(out, (HMODULE)NULL)) {
+                    tt_set_last_error(998 /* ERROR_NOACCESS */);
+                    return FALSE;
+                }
                 tt_set_last_nt_error(st);
                 return FALSE;
             }
         } else if ((flags & 4) && name) {
             static void *s_pcfh = nullptr;
             if (void *fn = tt_ntdll_hooked(&s_pcfh, "RtlPcToFileHeader")) {
-                *out = NULL;
+                if (!tt_poke(out, (HMODULE)NULL)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
                 tt::GuestScratch<PVOID> base;
                 if (!base) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
                 *base.get() = nullptr;
@@ -1581,6 +1591,10 @@ static TT_COLD_FN BOOL module_handle_ex_chained(DWORD flags, const void *name, b
                     return FALSE;
                 }
                 HMODULE h = (HMODULE)*base.get();
+                if (!tt_mem_writable(out, sizeof *out)) {
+                    tt_set_last_error(998 /* ERROR_NOACCESS */);
+                    return FALSE;
+                }
                 if ((flags & 3) == 2 /* UNCHANGED_REFCOUNT */) {
                     tt::ModListRead rd;
                     tt_module *m = tt::find_module_by_addr_locked(h);
@@ -1600,7 +1614,10 @@ static TT_COLD_FN BOOL module_handle_ex_chained(DWORD flags, const void *name, b
                         return FALSE;
                     }
                 }
-                *out = h;
+                if (!tt_poke(out, h)) {
+                    tt_set_last_error(998 /* ERROR_NOACCESS */);
+                    return FALSE;
+                }
                 return TRUE;
             }
         }
@@ -1687,12 +1704,14 @@ static TT_COLD_FN HMODULE gmh_a_slow_or_chained(LPCSTR name, const void *ra)
                 handled = true;
                 tt_set_last_error(998 /* ERROR_NOACCESS */);
             } else if (WCHAR *w = a2w_guest(name, alen)) {
+                tt::UnwindUndo uw(w, heap_free_if_nonnull);
                 if (kb_fn) {
                     handled = true;
                     h = ((HMODULE (WINAPI *)(LPCWSTR))kb_fn)(w);
                 } else {
                     h = gmh_w_via_hooked_ldr(w, &handled);
                 }
+                uw.end();
                 tt_heap_free(w);
             } else {
                 handled = true;
@@ -1892,24 +1911,19 @@ static __attribute__((noinline)) FARPROC manual_pe_get_proc_address(HMODULE h, L
     if (!tt_peek_u32(base + ed.AddressOfFunctions + (size_t)idx * 4u, &f_rva) || !f_rva) return NULL;
     if (f_rva >= exp_rva && (uint64_t)(f_rva - exp_rva) < (uint64_t)exp_sz) {
         if (f_rva >= img_size) return NULL;
-        char fwd[256];
-        size_t flen = 0, lim = img_size - f_rva;
-        for (;;) {
-            if (flen >= sizeof fwd || flen >= lim) return NULL;
+        std::string fwd;
+        size_t lim = img_size - f_rva;
+        for (size_t flen = 0;; flen++) {
+            if (flen >= lim) return NULL;
             uint8_t ch = 0;
             if (!tt_peek_u8(base + f_rva + flen, &ch)) return NULL;
-            fwd[flen] = (char)ch;
             if (!ch) break;
-            flen++;
+            fwd.push_back((char)ch);
         }
-        char *dot = strrchr(fwd, '.');
-        if (!dot || dot == fwd || !dot[1]) return NULL;
-        char dll[260];
-        size_t dlen = (size_t)(dot - fwd);
-        if (dlen + 5 > sizeof dll) return NULL;
-        memcpy(dll, fwd, dlen);
-        memcpy(dll + dlen, ".dll", 5);
-        const char *sym = dot + 1;
+        size_t dot_pos = fwd.rfind('.');
+        if (dot_pos == std::string::npos || dot_pos == 0 || dot_pos + 1 >= fwd.size()) return NULL;
+        std::string dll = fwd.substr(0, dot_pos) + ".dll";
+        const char *sym = fwd.c_str() + dot_pos + 1;
         WORD ord = 0;
         if (sym[0] == '#') {
             if (sym[1] < '0' || sym[1] > '9') return NULL;
@@ -1924,8 +1938,8 @@ static __attribute__((noinline)) FARPROC manual_pe_get_proc_address(HMODULE h, L
          * concurrent FreeLibrary, as gpa_slow */
         tt::ScopedLock l(tt_loader_lock);
         DWORD le = tt_get_last_error();
-        HMODULE th = u8_GetModuleHandle(dll);
-        if (!th) { tt_set_last_error(le); th = u8_LoadLibrary(dll); }
+        HMODULE th = u8_GetModuleHandle(dll.c_str());
+        if (!th) { tt_set_last_error(le); th = u8_LoadLibrary(dll.c_str()); }
         if (!th) return NULL;
         tt_module *tm = tt::find_module_by_addr_locked(th);
         if (!tm) return NULL;
@@ -2721,13 +2735,20 @@ static __attribute__((noinline)) bool query_process_image_via_nt(void *fn, HANDL
     if (!qbuf) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
     int cls = (flags & 1u) ? 27 /* ProcessImageFileName */ : 43 /* ProcessImageFileNameWin32 */;
     *ret_len.get() = 0;
-    NTSTATUS st = tt_hooked_nt(fn, process, cls, qbuf, cap, ret_len.get());
-    if (st == (NTSTATUS)0xC0000004 /* STATUS_INFO_LENGTH_MISMATCH */ && *ret_len.get() > cap && *ret_len.get() <= 0x10000u) {
+    NTSTATUS st = 0;
+    {
+        tt::UnwindUndo uq(qbuf, heap_free_if_nonnull);
+        st = tt_hooked_nt(fn, process, cls, qbuf, cap, ret_len.get());
+        uq.end();
+    }
+    if (st == (NTSTATUS)0xC0000004 /* STATUS_INFO_LENGTH_MISMATCH */ && *ret_len.get() > cap && *ret_len.get() <= (ULONG)(sizeof(UNICODE_STRING) + 65536u)) {
         tt_heap_free(qbuf);
         cap = *ret_len.get();
         qbuf = (uint8_t *)tt_heap_alloc(cap, true);
         if (!qbuf) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
+        tt::UnwindUndo uq2(qbuf, heap_free_if_nonnull);
         st = tt_hooked_nt(fn, process, cls, qbuf, cap, ret_len.get());
+        uq2.end();
     }
     if (st < 0) { tt_heap_free(qbuf); tt_set_last_nt_error(st); return false; }
     UNICODE_STRING us = {};
@@ -2754,8 +2775,10 @@ static WINAPI BOOL tt_QueryFullProcessImageNameW(HANDLE process, DWORD flags, LP
     }
     size_t n = img.size();
     if (!buf || n + 1 > cap) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-    memcpy(buf, img.c_str(), (n + 1) * 2);
-    *size = (DWORD)n;
+    if (!tt_poke_copy(buf, img.c_str(), (n + 1) * 2) || !tt_poke(size, (DWORD)n)) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return FALSE;
+    }
     return TRUE;
 }
 WCHAR *tt_image_of_handle(HANDLE process, bool native, DWORD *err) { return image_of(process, err, native); }
@@ -2775,15 +2798,29 @@ static WINAPI BOOL tt_QueryFullProcessImageNameA(HANDLE process, DWORD flags, LP
     if (!s) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     size_t n = strlen(s);
     BOOL ok = buf && n + 1 <= cap;
-    if (ok) { memcpy(buf, s, n + 1); *size = (DWORD)n; } else tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+    if (ok) {
+        if (!tt_poke_copy(buf, s, n + 1) || !tt_poke(size, (DWORD)n)) {
+            tt_set_last_error(998 /* ERROR_NOACCESS */);
+            ok = FALSE;
+        }
+    } else tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
     free(s);
     return ok;
 }
 static WINAPI DWORD tt_GetModuleFileNameA(HMODULE h, LPSTR buf, DWORD size)
 {
     if (!size) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
-    WCHAR w[MAX_PATH * 4];
-    DWORD n = tt_GetModuleFileNameW(h, w, MAX_PATH * 4);
+    WCHAR ws[1024];
+    std::vector<WCHAR> wdyn;
+    WCHAR *w = ws;
+    DWORD wcap = 1024;
+    DWORD n = tt_GetModuleFileNameW(h, w, wcap);
+    while (n >= wcap && wcap < 65536u) {
+        wcap *= 2u;
+        wdyn.resize(wcap);
+        w = wdyn.data();
+        n = tt_GetModuleFileNameW(h, w, wcap);
+    }
     if (!n) return 0;
     char *s = tt_w2acp(w, -1);
     if (!s) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
@@ -3307,16 +3344,20 @@ static WINAPI BOOL tt_EnumResourceNamesW(HMODULE h, LPCWSTR type, enum_names_w f
         return TRUE;
     });
 }
-/* the ANSI variants pass UTF-8 strings; active temp allocations are tracked on enum_a_ctx so SEH unwinds in enum_guarded cannot leak them */
-namespace { struct enum_a_ctx { void *fn; LONG_PTR p; char *a1; char *a2; bool bad_cb; }; }
+/* ANSI variants pass guest-heap ANSI strings guarded by UnwindUndo so callbacks never see host malloc and SEH unwinds never leak. */
+namespace { struct enum_a_ctx { void *fn; LONG_PTR p; bool bad_cb; bool oom; }; }
 static char *res_id_a(LPCWSTR id, char **owned)
 {
     if (!((uintptr_t)id >> 16)) return (char *)id;
-    char *s = tt_w2acp(id, -1);
+    char *tmp = tt_w2acp(id, -1);
+    if (!tmp) return nullptr;
+    size_t len = strlen(tmp) + 1u;
+    char *s = (char *)tt_heap_alloc(len, false);
+    if (s) memcpy(s, tmp, len);
+    free(tmp);
     *owned = s;
     return s;
 }
-static void res_id_a_drop(char **owned) { free(*owned); *owned = nullptr; }
 static BOOL enum_langs_impl(HMODULE h, LPCWSTR type, LPCWSTR name, bool filter_lang, WORD lang, void *fn, LONG_PTR p, bool ansi)
 {
     res_ctx c;
@@ -3342,13 +3383,13 @@ static BOOL enum_langs_impl(HMODULE h, LPCWSTR type, LPCWSTR name, bool filter_l
             char *ta = res_id_a(type, &a1);
             char *na = res_id_a(name, &a2);
             if ((((uintptr_t)type >> 16) && !ta) || (((uintptr_t)name >> 16) && !na)) {
-                free(a2); free(a1); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE;
+                heap_free_if_nonnull(a2); heap_free_if_nonnull(a1); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE;
             }
-            tt::UnwindUndo u1(a1, free_if_nonnull);
-            tt::UnwindUndo u2(a2, free_if_nonnull);
+            tt::UnwindUndo u1(a1, heap_free_if_nonnull);
+            tt::UnwindUndo u2(a2, heap_free_if_nonnull);
             { tt::AppCall app; cont = ((BOOL (WINAPI *)(HMODULE, LPCSTR, LPCSTR, WORD, LONG_PTR))fn)(h, ta, na, l, p); }
             u2.end(); u1.end();
-            free(a2); free(a1);
+            heap_free_if_nonnull(a2); heap_free_if_nonnull(a1);
         } else {
             { tt::AppCall app; cont = ((enum_langs_w)fn)(h, type, name, l, p); }
         }
@@ -3363,18 +3404,29 @@ static WINAPI BOOL types_a_thunk(HMODULE h, LPWSTR t, LONG_PTR p)
 {
     enum_a_ctx *c = (enum_a_ctx *)p;
     if (!tt_code_callable(c->fn)) { c->bad_cb = true; return FALSE; }
-    char *a = res_id_a(t, &c->a1);
+    char *a1 = nullptr;
+    char *a = res_id_a(t, &a1);
+    if (((uintptr_t)t >> 16) && !a) { c->oom = true; return FALSE; }
+    tt::UnwindUndo u1(a1, heap_free_if_nonnull);
     BOOL r = ((BOOL (WINAPI *)(HMODULE, LPSTR, LONG_PTR))c->fn)(h, a, c->p);
-    res_id_a_drop(&c->a1);
+    u1.end();
+    heap_free_if_nonnull(a1);
     return r;
 }
 static WINAPI BOOL names_a_thunk(HMODULE h, LPCWSTR t, LPWSTR n, LONG_PTR p)
 {
     enum_a_ctx *c = (enum_a_ctx *)p;
     if (!tt_code_callable(c->fn)) { c->bad_cb = true; return FALSE; }
-    char *ta = res_id_a(t, &c->a1), *na = res_id_a(n, &c->a2);
+    char *a1 = nullptr, *a2 = nullptr;
+    char *ta = res_id_a(t, &a1), *na = res_id_a(n, &a2);
+    if ((((uintptr_t)t >> 16) && !ta) || (((uintptr_t)n >> 16) && !na)) {
+        heap_free_if_nonnull(a2); heap_free_if_nonnull(a1); c->oom = true; return FALSE;
+    }
+    tt::UnwindUndo u1(a1, heap_free_if_nonnull);
+    tt::UnwindUndo u2(a2, heap_free_if_nonnull);
     BOOL r = ((BOOL (WINAPI *)(HMODULE, LPCSTR, LPSTR, LONG_PTR))c->fn)(h, ta, na, c->p);
-    res_id_a_drop(&c->a1); res_id_a_drop(&c->a2);
+    u2.end(); u1.end();
+    heap_free_if_nonnull(a2); heap_free_if_nonnull(a1);
     return r;
 }
 static WCHAR *res_id_w(LPCSTR id, bool *faulted)
@@ -3386,22 +3438,29 @@ static WCHAR *res_id_w(LPCSTR id, bool *faulted)
 static void res_id_w_free(LPCSTR id, WCHAR *s) { if ((uintptr_t)id >> 16) free(s); }
 static WINAPI BOOL tt_EnumResourceTypesA(HMODULE h, void *fn, LONG_PTR p)
 {
-    enum_a_ctx c = { fn, p, nullptr, nullptr, false };
+    enum_a_ctx c = { fn, p, false, false };
     BOOL r = tt_EnumResourceTypesW(h, fn ? types_a_thunk : nullptr, (LONG_PTR)&c);
-    res_id_a_drop(&c.a1);
     if (c.bad_cb) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    if (c.oom) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     return r;
 }
 static WINAPI BOOL tt_EnumResourceNamesA(HMODULE h, LPCSTR type, void *fn, LONG_PTR p)
 {
     bool faulted = false;
-    enum_a_ctx c = { fn, p, nullptr, nullptr, false }; WCHAR *t = res_id_w(type, &faulted);
+    enum_a_ctx c = { fn, p, false, false }; WCHAR *t = res_id_w(type, &faulted);
     if (faulted) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     if (((uintptr_t)type >> 16) && !t) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    BOOL r = tt_EnumResourceNamesW(h, t, fn ? names_a_thunk : nullptr, (LONG_PTR)&c);
-    res_id_a_drop(&c.a1); res_id_a_drop(&c.a2);
+    BOOL r = FALSE;
+    {
+        tt::UnwindUndo ut(((uintptr_t)type >> 16) ? (void *)t : nullptr, free_if_nonnull);
+        r = tt_EnumResourceNamesW(h, t, fn ? names_a_thunk : nullptr, (LONG_PTR)&c);
+        ut.end();
+    }
+    DWORD e = tt_get_last_error();
     res_id_w_free(type, t);
+    tt_set_last_error(e);
     if (c.bad_cb) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    if (c.oom) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     return r;
 }
 /* the Ex variants: flags RESOURCE_ENUM_LN (1) / RESOURCE_ENUM_MUI (2) / RESOURCE_ENUM_VALIDATE (8),
