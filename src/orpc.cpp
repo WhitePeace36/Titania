@@ -43,6 +43,7 @@
 #include "util/random.h"
 #include "util/run_dir.h"
 #include "util/sent_messages.h"
+#include <memory>
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include <dirent.h>
@@ -336,7 +337,7 @@ bool read_msg(Conn &c, Hdr *h, Rd *r)
             if (small.append(c.buf.data(), c.buf.size())) c.buf = std::move(small);
         }
     }
-    uint8_t tmp[16384];
+    uint8_t tmp[2048];
     for (;;) {
         if (c.buf.size() >= sizeof(Hdr)) {
             memcpy(h, c.buf.data(), sizeof *h);
@@ -2509,15 +2510,16 @@ int local_server_pe_bits(const WCHAR *cmd)
     if (tt_utf16_to_utf8(start, (int)n, exe8.data(), need) <= 0) return 0;
     char *unix_path = tt_win_to_unix(exe8.c_str());
     if (!unix_path) return 0;
-    uint8_t hdr[4096];
+    std::unique_ptr<uint8_t[]> hdr(new (std::nothrow) uint8_t[4096]);
+    if (!hdr) return 0;
     int fd = tt_open_regular_ro(unix_path, nullptr);
     free(unix_path);
     if (fd < 0) return 0;
-    ssize_t r = tt_read_some_fd(fd, hdr, sizeof hdr);
+    ssize_t r = tt_read_some_fd(fd, hdr.get(), 4096);
     close(fd);
     if (r < 64) return 0;
     tt_pe_view pv{};
-    if (!tt_pe_parse(hdr, (size_t)r, &pv, false)) return 0;
+    if (!tt_pe_parse(hdr.get(), (size_t)r, &pv, false)) return 0;
     return pv.is_pe64 ? 64 : 32;
 }
 bool pick_local_server_cmd(const GUID &clsid, DWORD ctx, WCHAR *cmd, DWORD bytes)
@@ -2591,12 +2593,13 @@ HRESULT tt_orpc_local_class_object_ctx(const GUID &clsid, DWORD ctx, const GUID 
     WCHAR svc[256];
     if (local_service(clsid, svc, sizeof svc)) return service_class_object(clsid, svc, iid, out);
     /* the server's command line: LocalServer32 (checking both 64/32 views & ACTIVATE_32/64_BIT_SERVER), else Explorer */
-    WCHAR cmd[2048];
+    std::unique_ptr<WCHAR[]> cmd(new (std::nothrow) WCHAR[2048]);
+    if (!cmd) return E_OUTOFMEMORY;
     bool explorer = false;
-    if (!pick_local_server_cmd(clsid, ctx, cmd, sizeof cmd - 40)) {
+    if (!pick_local_server_cmd(clsid, ctx, cmd.get(), 2048 * sizeof(WCHAR) - 40)) {
         if (!(clsid == CLSID_ShellWindows_)) return REGDB_E_CLASSNOTREG;
         const char *e = "C:\\windows\\explorer.exe";
-        tt_utf8_to_utf16(e, -1, cmd, 64);
+        tt_utf8_to_utf16(e, -1, cmd.get(), 64);
         explorer = true;
     }
     /* Windows waits two minutes for CoRegisterClassObject: here for another client's launch, and then as long for a server of
@@ -2611,7 +2614,7 @@ HRESULT tt_orpc_local_class_object_ctx(const GUID &clsid, DWORD ctx, const GUID 
     if (ask_running(clsid, iid, out, &hr)) return hr;   /* another client started it meanwhile */
     if (busy) { TT_TRACE("COM: another client still starts the server of {%08x-...}\n", clsid.d1); return CO_E_SERVER_EXEC_FAILURE_; }
     const uint64_t end = tt_monotonic_100ns() + (uint64_t)limit_ms * 10000u;
-    size_t n = tt_wcslen(cmd);
+    size_t n = tt_wcslen(cmd.get());
     const char *arg = " -Embedding";
     for (int i = 0; arg[i]; i++) cmd[n++] = (WCHAR)arg[i];
     cmd[n] = 0;
@@ -2626,14 +2629,14 @@ HRESULT tt_orpc_local_class_object_ctx(const GUID &clsid, DWORD ctx, const GUID 
             if (!explorer || TT_64) break;
             /* 32-bit process without a runnable 64-bit companion: fall back to the 32-bit SysWOW64 explorer stub */
             const char *e32 = "C:\\windows\\SysWOW64\\explorer.exe -Embedding";
-            tt_utf8_to_utf16(e32, -1, cmd, sizeof cmd / sizeof *cmd);
+            tt_utf8_to_utf16(e32, -1, cmd.get(), 2048);
         }
         struct STARTUPINFOW_ { DWORD cb; void *r, *desk, *title; DWORD x, y, w, h, cx, cy, fill, flags; WORD show, cb2; void *r2; HANDLE in, out, err; } si = {};
         si.cb = sizeof si;
         struct { HANDLE process, thread; DWORD pid, tid; } pi = {};
         tt_spawn_deelevate = explorer;   /* Explorer runs with the user's filtered token, whoever starts it */
         tt_spawn_no_job = true;      /* RPCSS starts it on Windows */
-        BOOL ok = create_proc(nullptr, cmd, nullptr, nullptr, FALSE, 0, nullptr,
+        BOOL ok = create_proc(nullptr, cmd.get(), nullptr, nullptr, FALSE, 0, nullptr,
                               (const WCHAR *)u"C:\\windows\\system32" /* as RPCSS, not the client's directory */, &si, &pi);
         tt_spawn_deelevate = tt_spawn_no_job = false;
         if (!ok) {
