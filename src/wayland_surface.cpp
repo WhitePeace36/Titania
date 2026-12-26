@@ -2545,6 +2545,9 @@ int tt_wl_h14a_surf_test(HWND h)
     struct tt_wl_window *ww = w ? __atomic_load_n(&w->wl, __ATOMIC_ACQUIRE) : NULL;
     if (!ww) return 0;
     int bits = 0;
+    uint32_t *heap_pend = pend_alloc(16);
+    if (!heap_pend) return 0;
+    memset(heap_pend, 0, 16);
     tt_wl_lock();
     if (ww->probe_x == -1 && ww->opaque_state == -1 && ww->vk_opaque_state == -1) bits |= 1;
     /* H14A-8a: stale seq <= ww->pend_seq must not overwrite or advance gdi_committed_seq */
@@ -2552,8 +2555,7 @@ int tt_wl_h14a_surf_test(HWND h)
     uint32_t *saved_pend = ww->pend;
     uint64_t saved_pseq = ww->pend_seq;
     int saved_pw = ww->pend_w, saved_ph = ww->pend_h;
-    uint32_t dummy_pend[4] = { 0, 0, 0, 0 };
-    ww->pend = dummy_pend;
+    ww->pend = heap_pend;
     ww->pend_seq = saved_commit + 50;
     ww->pend_w = 2; ww->pend_h = 2;
     tt_wl_unlock();
@@ -2561,20 +2563,29 @@ int tt_wl_h14a_surf_test(HWND h)
     uint32_t px[16] = { 0xFF112233u, 0xFF112233u, 0xFF112233u, 0xFF112233u };
     tt_wl_present_surface(ww, px, 2, 2, 2, NULL, saved_commit + 10);
 
+    bool still_heap = false;
     tt_wl_lock();
-    if (ww->gdi_committed_seq == saved_commit && ww->pend == dummy_pend) bits |= 2;
+    if (ww->gdi_committed_seq == saved_commit && ww->pend == heap_pend) bits |= 2;
+    still_heap = (ww->pend == heap_pend);
     ww->pend = saved_pend;
     ww->pend_seq = saved_pseq;
     ww->pend_w = saved_pw; ww->pend_h = saved_ph;
-    /* H14A-8b: present with alpha=true produces g->alpha==true buffer */
+    /* H14A-8b: present across opaque -> alpha -> opaque transitions matches ww->alpha */
     bool saved_alpha = ww->alpha;
     ww->alpha = true;
     tt_wl_unlock();
+    if (still_heap) pend_free(heap_pend, 16);
 
     tt_wl_present_surface(ww, px, 4, 4, 4, NULL, 0);
-
+    bool alpha_ok = false;
     tt_wl_lock();
-    if (ww->gdi_last >= 0 && ww->gdi[ww->gdi_last].alpha) bits |= 4;
+    alpha_ok = (ww->gdi_last >= 0 && ww->gdi[ww->gdi_last].alpha);
+    ww->alpha = false;
+    tt_wl_unlock();
+
+    tt_wl_present_surface(ww, px, 4, 4, 4, NULL, 0);
+    tt_wl_lock();
+    if (alpha_ok && ww->gdi_last >= 0 && !ww->gdi[ww->gdi_last].alpha) bits |= 4;
     ww->alpha = saved_alpha;
     tt_wl_unlock();
     return bits;

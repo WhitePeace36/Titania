@@ -848,7 +848,7 @@ int main(int argc, char **argv)
     xp_test_fn xp = u32 ? (xp_test_fn)(void *)GetProcAddress(u32, "TitaniaXpTest") : NULL;
     if (xp) {
         int r12 = xp(NULL, 12);
-        CHECK(r12 == 0x3F, "H14A-3/4/6/12 hook check failed: 0x%x (want 0x3F)", r12);
+        CHECK(r12 == 0x7F, "H14A-3/4/6/12 + R1 rswap rollback hook check failed: 0x%x (want 0x7F)", r12);
     }
 
     printf(g_fails ? "TEST_H14A_VKWL_1440 FAIL (%d)\n" : "TEST_H14A_VKWL_1440 OK\n", g_fails);

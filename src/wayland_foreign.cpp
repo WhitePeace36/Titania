@@ -604,8 +604,6 @@ bool tt_wl_embed_present(struct tt_wl_embed *e, struct wl_buffer *b, int bw, int
         e->syncobj = wp_linux_drm_syncobj_manager_v1_get_surface(wl.syncobj_mgr, e->surface);
         if (!e->syncobj) on = false;
     }
-    struct wl_callback *cb = (on && frame_done) ? wl_surface_frame(wl_cb_wrap(e->surface)) : NULL;
-    if (on && frame_done && !cb) on = false;
     if (!on) {   /* not on screen (the frame goes back): nothing stays attached */
         bool detached = was || e->kept;
         if (detached) { wl_surface_attach(e->surface, NULL, 0, 0); wl_surface_commit(e->surface); }
@@ -616,6 +614,16 @@ bool tt_wl_embed_present(struct tt_wl_embed *e, struct wl_buffer *b, int bw, int
     }
     before_attach(e->surface, &e->opaque, b);   /* (first: the viewport embed_view sets is the new buffer's) */
     embed_view(e, true);
+    /* Create wl_surface_frame AFTER before_attach so any opaque->alpha intermediate commit does not consume it. */
+    struct wl_callback *cb = frame_done ? wl_surface_frame(wl_cb_wrap(e->surface)) : NULL;
+    if (frame_done && !cb) {
+        bool detached = was || e->kept;
+        if (detached) { wl_surface_attach(e->surface, NULL, 0, 0); wl_surface_commit(e->surface); }
+        e->mapped = false; e->buf = NULL; e->kept = false;
+        tt_wl_unlock();
+        if (detached) flush();
+        return false;
+    }
     if (sync) {
         wp_linux_drm_syncobj_surface_v1_set_acquire_point(e->syncobj, f->acquire, (uint32_t)(f->point >> 32), (uint32_t)f->point);
         wp_linux_drm_syncobj_surface_v1_set_release_point(e->syncobj, f->release, (uint32_t)(f->point >> 32), (uint32_t)f->point);
@@ -684,10 +692,9 @@ struct wl_buffer *tt_wl_shm_create(int fd, int w, int h, int stride, uint32_t fo
     return b;
 }
 
-/* Test hook (TITANIA_TEST_HOOKS=1): H14A-9 tt_wl_embed_present before_attach & dmabuf invalid-fd guards. */
+/* Test hook (TITANIA_TEST_HOOKS=1): H14A-9 tt_wl_embed_present before_attach, opaque->alpha frame callback, & dmabuf guards. */
 int tt_wl_h14a_foreign_test(HWND h)
 {
-    (void)h;
     int bits = 0;
     struct tt_wl_embed e = {};
     e.surface = (struct wl_surface *)(uintptr_t)0x12340;
@@ -704,8 +711,34 @@ int tt_wl_h14a_foreign_test(HWND h)
         if (!tt_wl_embed_present(&e, fake_b, 64, 64, NULL, NULL, NULL, &f) && e.opaque)
             bits |= 1;
     }
-    if (tt_wl_dmabuf_create(-1, 64, 64, 256, 0, 0x34325258u, 0, NULL, NULL) == NULL)
-        bits |= 2;
+    if (tt_wl_dmabuf_create(-1, 64, 64, 0x34325258u, 0, 0, 256, NULL, NULL) == NULL) {
+        /* R1 #2 regression: live opaque -> alpha embed_present with frame_done after before_attach */
+        tt_window *w = tt_window_get(h);
+        struct tt_wl_window *ww = w ? __atomic_load_n(&w->wl, __ATOMIC_ACQUIRE) : NULL;
+        struct tt_wl_embed *live = ww ? tt_wl_embed_create() : NULL;
+        int mfd = live ? memfd_create("h14a-emb", MFD_CLOEXEC) : -1;
+        if (mfd >= 0 && tt_fd_fill(mfd, 4096)) {
+            struct wl_buffer *b_op = tt_wl_shm_create(mfd, 16, 16, 64, WL_SHM_FORMAT_XRGB8888, NULL, NULL);
+            struct wl_buffer *b_al = tt_wl_shm_create(mfd, 16, 16, 64, WL_SHM_FORMAT_ARGB8888, NULL, NULL);
+            if (b_op && b_al) {
+                tt_wl_lock();
+                live->placed = true;
+                live->pos = { 0, 0, 16, 16 }; live->vis = { 0, 0, 16, 16 };
+                live->sx = 1.0; live->sy = 1.0;
+                tt_wl_unlock();
+                auto noop_done = +[](void *) {};
+                bool ok1 = tt_wl_embed_present(live, b_op, 16, 16, NULL, noop_done, NULL, NULL);
+                bool op1 = live->opaque;
+                bool ok2 = tt_wl_embed_present(live, b_al, 16, 16, NULL, noop_done, NULL, NULL);
+                bool op2 = live->opaque;
+                if (ok1 && op1 && ok2 && !op2) bits |= 2;
+            }
+            if (b_op) tt_wl_buffer_destroy(b_op);
+            if (b_al) tt_wl_buffer_destroy(b_al);
+        }
+        if (mfd >= 0) close(mfd);
+        if (live) tt_wl_embed_destroy(live);
+    }
     return bits;
 }
 

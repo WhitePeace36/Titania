@@ -6402,6 +6402,22 @@ bool sync_wait(rswap *r, int timeout_ms)
 }
 }
 
+static void rswap_rollback_poke_fail(rswap *r, VkDevice dev, VkSwapchainKHR shadow)
+{
+    bool removed = false;
+    {
+        tt::ScopedLock l(vk_lock);
+        for (auto it = rswaps.begin(); it != rswaps.end(); ++it) {
+            if (*it == r) { rswaps.erase(it); __atomic_store_n(&nremote, (int)rswaps.size(), __ATOMIC_RELEASE); removed = true; break; }
+        }
+    }
+    if (!removed) return;
+    rswap_retire(r);
+    if (shadow && (!r->d || !r->d->destroyed.load(std::memory_order_acquire))) {
+        if (auto fn = __atomic_load_n(&tt_real_vkDestroySwapchainKHR, __ATOMIC_ACQUIRE)) { vk_nosuspend ns; fn(dev, shadow, NULL); }
+    }
+    rswap_free(r, dev);
+}
 static VKT_WINAPI VkResult tt_vk_special_vkCreateSwapchainKHR(VkDevice dev, const VkSwapchainCreateInfoKHR *ci, const VkAllocationCallbacks *a, VkSwapchainKHR *out)
 {
     (void)a;
@@ -6511,15 +6527,10 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateSwapchainKHR(VkDevice dev, cons
     if (rswap_ref old = rswap_of(ci->oldSwapchain, dev)) sc.oldSwapchain = old->shadow;
     if (ok) ok = __atomic_load_n(&tt_real_vkCreateSwapchainKHR, __ATOMIC_ACQUIRE)(dev, &sc, NULL, &r->shadow) == VK_SUCCESS;
     if (!ok) { bool gone = r->lost; rswap_free(r, dev); return gone ? VK_ERROR_SURFACE_LOST_KHR : VK_ERROR_OUT_OF_DEVICE_MEMORY; }   /* the owner went away meanwhile, or no images */
+    VkSwapchainKHR shadow = r->shadow;
     { tt::ScopedLock l(vk_lock); rswaps.push_back(r); __atomic_store_n(&nremote, (int)rswaps.size(), __ATOMIC_RELEASE); }
-    if (!tt_poke_copy(out, &r->shadow, sizeof r->shadow)) {
-        {
-            tt::ScopedLock l(vk_lock);
-            for (auto it = rswaps.begin(); it != rswaps.end(); ++it) {
-                if (*it == r) { rswaps.erase(it); __atomic_store_n(&nremote, (int)rswaps.size(), __ATOMIC_RELEASE); break; }
-            }
-        }
-        rswap_free(r, dev);
+    if (!tt_poke_copy(out, &shadow, sizeof shadow)) {
+        rswap_rollback_poke_fail(r, dev, shadow);
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     }
     TT_TRACE("vkCreateSwapchainKHR: %ux%u, %u images into window %p of another process, %s\n", r->w, r->h, count, hwnd,
@@ -8436,6 +8447,32 @@ int tt_xp_test(HWND hwnd, int what)
         }
         if (tt_kmt_h14a_test()) bits |= 0x10;
         if (tt_wl_h14a_clip_test()) bits |= 0x20;
+        /* R1 #1 regression: rswap_rollback_poke_fail destroys shadow swapchain when removed and skips when already removed */
+        {
+            static int mock_dsc_calls = 0;
+            static VkSwapchainKHR mock_dsc_sc = VK_NULL_HANDLE;
+            mock_dsc_calls = 0; mock_dsc_sc = VK_NULL_HANDLE;
+            auto mock_dsc = +[](VkDevice, VkSwapchainKHR s, const VkAllocationCallbacks *) { mock_dsc_calls++; mock_dsc_sc = s; };
+            auto saved_dsc = __atomic_exchange_n(&tt_real_vkDestroySwapchainKHR, mock_dsc, __ATOMIC_ACQ_REL);
+            rswap *r1 = new (std::nothrow) rswap();
+            rswap *r2 = new (std::nothrow) rswap();
+            if (r1 && r2) {
+                VkSwapchainKHR sh1 = (VkSwapchainKHR)(uintptr_t)0x14A111;
+                VkSwapchainKHR sh2 = (VkSwapchainKHR)(uintptr_t)0x14A222;
+                r1->dev = fake_dev; r1->shadow = sh1; r1->sock = -1;
+                r2->dev = fake_dev; r2->shadow = sh2; r2->sock = -1;
+                { tt::ScopedLock l(vk_lock); rswaps.push_back(r1); __atomic_store_n(&nremote, (int)rswaps.size(), __ATOMIC_RELEASE); }
+                rswap_rollback_poke_fail(r1, fake_dev, sh1);   /* in rswaps: must destroy sh1 and free r1 */
+                bool ok1 = (mock_dsc_calls == 1 && mock_dsc_sc == sh1);
+                rswap_rollback_poke_fail(r2, fake_dev, sh2);   /* not in rswaps: must NOT destroy sh2 or free r2 */
+                bool ok2 = (mock_dsc_calls == 1);
+                delete r2;
+                if (ok1 && ok2) bits |= 0x40;
+            } else {
+                delete r1; delete r2;
+            }
+            __atomic_store_n(&tt_real_vkDestroySwapchainKHR, saved_dsc, __ATOMIC_RELEASE);
+        }
         return bits;
     }
     if (what == 13) {
