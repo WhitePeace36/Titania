@@ -710,7 +710,7 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
         }
         runs_undo.end();
         delete runs;
-        return hr;
+        return FAILED(hr) ? hr : S_OK;
     }
 
     HRESULT WINAPI AnalyzeBidi(IDWriteTextAnalysisSource *src, UINT32 pos, UINT32 len, IDWriteTextAnalysisSink *sink) override
@@ -786,7 +786,7 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
         }
         lv_undo.end();
         free(lv_buf);
-        return hr;
+        return FAILED(hr) ? hr : S_OK;
     }
 
     HRESULT WINAPI AnalyzeNumberSubstitution(IDWriteTextAnalysisSource *src, UINT32 pos, UINT32 len, IDWriteTextAnalysisSink *sink) override
@@ -829,7 +829,7 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
         delete runs;
         tb_undo.end();
         delete tb;
-        return hr;
+        return FAILED(hr) ? hr : S_OK;
     }
 
     HRESULT WINAPI AnalyzeLineBreakpoints(IDWriteTextAnalysisSource *src, UINT32 pos, UINT32 len, IDWriteTextAnalysisSink *sink) override

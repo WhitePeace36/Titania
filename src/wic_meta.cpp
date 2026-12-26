@@ -1929,7 +1929,13 @@ public:
             UINT n = 0;
             HRESULT chr;
             { tt::AppCall app; chr = r->GetCount(&n); }
-            if (SUCCEEDED(chr) && wic_meta_count_fits_ram(n, sizeof(ItemRef))) {
+            if (SUCCEEDED(chr)) {
+                if (!wic_meta_count_fits_ram(n, sizeof(ItemRef))) {
+                    en_undo.end();
+                    en->Release();
+                    (void)tt_poke(e, (IEnumString_ *)nullptr);
+                    return E_OUTOFMEMORY;
+                }
                 for (UINT i = 0; i < n; i++) {
                     PROPVARIANT id, v; memset(&id, 0, sizeof id); memset(&v, 0, sizeof v);
                     HRESULT vhr;

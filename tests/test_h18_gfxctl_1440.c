@@ -654,6 +654,7 @@ typedef struct MockTaSrc {
     int raise_in_para;
     int raise_in_loc;
     int raise_in_ns;
+    HRESULT ns_hr;
     const WCHAR *text;
     UINT32 text_len;
 } MockTaSrc;
@@ -693,7 +694,7 @@ static HRESULT WINAPI mtas_ns(void *s, UINT32 pos, UINT32 *n, void **ns)
     if (m->raise_in_ns) RaiseException(TEST_SEH_CODE, 0, 0, NULL);
     *n = m->text_len;
     *ns = NULL;
-    return S_OK;
+    return m->ns_hr;
 }
 static void *g_mtas_vtbl[8] = {
     (void *)mtas_qi, (void *)mtas_ar, (void *)mtas_rel,
@@ -704,19 +705,20 @@ typedef struct MockTaSink {
     void **vtbl;
     LONG refs;
     int raise_mode; /* 1=script, 2=bp, 3=bidi, 4=ns */
+    HRESULT ok_hr;
 } MockTaSink;
 
 static HRESULT WINAPI mtak_qi(void *s, const GUID *r, void **o) { (void)s; (void)r; if (o) *o = NULL; return E_NOINTERFACE; }
 static ULONG WINAPI mtak_ar(void *s) { return (ULONG)InterlockedIncrement(&((MockTaSink *)s)->refs); }
 static ULONG WINAPI mtak_rel(void *s) { return (ULONG)InterlockedDecrement(&((MockTaSink *)s)->refs); }
 static HRESULT WINAPI mtak_script(void *s, UINT32 p, UINT32 n, const void *sa)
-{ (void)p; (void)n; (void)sa; if (((MockTaSink *)s)->raise_mode == 1) RaiseException(TEST_SEH_CODE, 0, 0, NULL); return S_OK; }
+{ (void)p; (void)n; (void)sa; if (((MockTaSink *)s)->raise_mode == 1) RaiseException(TEST_SEH_CODE, 0, 0, NULL); return ((MockTaSink *)s)->ok_hr; }
 static HRESULT WINAPI mtak_bp(void *s, UINT32 p, UINT32 n, const void *bp)
-{ (void)p; (void)n; (void)bp; if (((MockTaSink *)s)->raise_mode == 2) RaiseException(TEST_SEH_CODE, 0, 0, NULL); return S_OK; }
+{ (void)p; (void)n; (void)bp; if (((MockTaSink *)s)->raise_mode == 2) RaiseException(TEST_SEH_CODE, 0, 0, NULL); return ((MockTaSink *)s)->ok_hr; }
 static HRESULT WINAPI mtak_bidi(void *s, UINT32 p, UINT32 n, UINT8 ex, UINT8 res)
-{ (void)p; (void)n; (void)ex; (void)res; if (((MockTaSink *)s)->raise_mode == 3) RaiseException(TEST_SEH_CODE, 0, 0, NULL); return S_OK; }
+{ (void)p; (void)n; (void)ex; (void)res; if (((MockTaSink *)s)->raise_mode == 3) RaiseException(TEST_SEH_CODE, 0, 0, NULL); return ((MockTaSink *)s)->ok_hr; }
 static HRESULT WINAPI mtak_ns(void *s, UINT32 p, UINT32 n, void *ns)
-{ (void)p; (void)n; (void)ns; if (((MockTaSink *)s)->raise_mode == 4) RaiseException(TEST_SEH_CODE, 0, 0, NULL); return S_OK; }
+{ (void)p; (void)n; (void)ns; if (((MockTaSink *)s)->raise_mode == 4) RaiseException(TEST_SEH_CODE, 0, 0, NULL); return ((MockTaSink *)s)->ok_hr; }
 static void *g_mtak_vtbl[7] = {
     (void *)mtak_qi, (void *)mtak_ar, (void *)mtak_rel,
     (void *)mtak_script, (void *)mtak_bp, (void *)mtak_bidi, (void *)mtak_ns
@@ -851,9 +853,19 @@ static void test_h18f2_h18f10_dwrite(void)
     if (ta) {
         static const WCHAR sample[] = L"Hello 12345 world!";
         UINT32 slen = (UINT32)(sizeof(sample) / sizeof(WCHAR) - 1);
-        MockTaSrc src = { g_mtas_vtbl, 1, 0, 0, 0, sample, slen };
-        MockTaSink sink = { g_mtak_vtbl, 1, 0 };
+        MockTaSrc src = { g_mtas_vtbl, 1, 0, 0, 0, S_OK, sample, slen };
+        MockTaSink sink = { g_mtak_vtbl, 1, 0, S_OK };
         struct seh_node sn = { seh_filter_custom, 0 };
+
+        /* S_FALSE callback parity: Analyze{Script,Bidi,NumberSubstitution} must return S_OK */
+        typedef HRESULT (WINAPI *pAnalyze)(void *, void *, UINT32, UINT32, void *);
+        sink.ok_hr = S_FALSE;
+        src.ns_hr = S_FALSE;
+        CHECK(((pAnalyze)SLOT(ta, 3))(ta, &src, 0, slen, &sink) == S_OK, "R1 AnalyzeScript S_FALSE callback -> S_OK");
+        CHECK(((pAnalyze)SLOT(ta, 4))(ta, &src, 0, slen, &sink) == S_OK, "R1 AnalyzeBidi S_FALSE callback -> S_OK");
+        CHECK(((pAnalyze)SLOT(ta, 5))(ta, &src, 0, slen, &sink) == S_OK, "R1 AnalyzeNumberSubstitution S_FALSE callback -> S_OK");
+        sink.ok_hr = S_OK;
+        src.ns_hr = S_OK;
 
         /* AnalyzeScript (slot 3) */
         sink.raise_mode = 1;
@@ -1029,6 +1041,54 @@ static void *g_mwst_vtbl[14] = {
     (void *)mwst_revert, (void *)mwst_lock, (void *)mwst_unlock, (void *)mwst_stat, (void *)mwst_clone
 };
 
+/* Mock IWICMetadataReader + IWICMetadataBlockReader for nested QueryReader::GetEnumerator OOM check */
+static const GUID L_GUID_MetaFmtIfd = { 0x537396c6, 0x2d8a, 0x4bb6, { 0x9b, 0xf8, 0x2f, 0x0a, 0x8e, 0x2a, 0x3a, 0xdf } };
+typedef struct MockHugeMetaReader {
+    void **vtbl;
+    LONG refs;
+    int getval_calls;
+} MockHugeMetaReader;
+static HRESULT WINAPI mhmr_qi(void *s, const GUID *r, void **o) { (void)s; (void)r; if (o) *o = NULL; return E_NOINTERFACE; }
+static ULONG WINAPI mhmr_ar(void *s) { return (ULONG)InterlockedIncrement(&((MockHugeMetaReader *)s)->refs); }
+static ULONG WINAPI mhmr_rel(void *s) { return (ULONG)InterlockedDecrement(&((MockHugeMetaReader *)s)->refs); }
+static HRESULT WINAPI mhmr_fmt(void *s, GUID *g) { (void)s; *g = L_GUID_MetaFmtIfd; return S_OK; }
+static HRESULT WINAPI mhmr_info(void *s, void **o) { (void)s; if (o) *o = NULL; return E_NOTIMPL; }
+static HRESULT WINAPI mhmr_cnt(void *s, UINT *n) { (void)s; *n = 0xFFFFFFFFu; return S_OK; }
+static HRESULT WINAPI mhmr_val_idx(void *s, UINT i, void *sc, void *id, void *v)
+{ (void)i; (void)sc; (void)id; (void)v; ((MockHugeMetaReader *)s)->getval_calls++; return E_FAIL; }
+static HRESULT WINAPI mhmr_val(void *s, const void *sc, const void *id, void *v)
+{ (void)s; (void)sc; (void)id; (void)v; return E_FAIL; }
+static HRESULT WINAPI mhmr_enum(void *s, void **o) { (void)s; if (o) *o = NULL; return E_NOTIMPL; }
+static void *g_mhmr_vtbl[9] = {
+    (void *)mhmr_qi, (void *)mhmr_ar, (void *)mhmr_rel,
+    (void *)mhmr_fmt, (void *)mhmr_info, (void *)mhmr_cnt,
+    (void *)mhmr_val_idx, (void *)mhmr_val, (void *)mhmr_enum
+};
+
+typedef struct MockSingleBlockReader {
+    void **vtbl;
+    LONG refs;
+    MockHugeMetaReader *child;
+} MockSingleBlockReader;
+static HRESULT WINAPI msbr_qi(void *s, const GUID *r, void **o) { (void)s; (void)r; if (o) *o = NULL; return E_NOINTERFACE; }
+static ULONG WINAPI msbr_ar(void *s) { return (ULONG)InterlockedIncrement(&((MockSingleBlockReader *)s)->refs); }
+static ULONG WINAPI msbr_rel(void *s) { return (ULONG)InterlockedDecrement(&((MockSingleBlockReader *)s)->refs); }
+static HRESULT WINAPI msbr_fmt(void *s, GUID *g) { (void)s; *g = L_GUID_ContainerFormatPng; return S_OK; }
+static HRESULT WINAPI msbr_cnt(void *s, UINT *n) { (void)s; *n = 1; return S_OK; }
+static HRESULT WINAPI msbr_get(void *s, UINT i, void **o)
+{
+    MockSingleBlockReader *b = (MockSingleBlockReader *)s;
+    if (i != 0) { *o = NULL; return E_INVALIDARG; }
+    InterlockedIncrement(&b->child->refs);
+    *o = b->child;
+    return S_OK;
+}
+static HRESULT WINAPI msbr_enum(void *s, void **o) { (void)s; if (o) *o = NULL; return E_NOTIMPL; }
+static void *g_msbr_vtbl[7] = {
+    (void *)msbr_qi, (void *)msbr_ar, (void *)msbr_rel,
+    (void *)msbr_fmt, (void *)msbr_cnt, (void *)msbr_get, (void *)msbr_enum
+};
+
 struct meta_seh_ctx { void *cf; void *stm; };
 static void meta_seh_call(void *arg)
 {
@@ -1135,6 +1195,34 @@ static void test_h18f5_wic(void)
         struct seh_node sn = { seh_filter_custom, 0 };
         CHECK(seh_call(meta_seh_call, &mctx, &sn) == 1 && sn.code == TEST_SEH_CODE,
               "H18F-5d CreateMetadataReaderFromContainer SEH caught");
+
+        /* R1: nested QueryReader::GetEnumerator on 0xFFFFFFFF GetCount must return E_OUTOFMEMORY + *e == NULL */
+        {
+            MockHugeMetaReader hmr = { g_mhmr_vtbl, 1, 0 };
+            MockSingleBlockReader sbr = { g_msbr_vtbl, 1, &hmr };
+            void *root_qr = NULL;
+            /* IWICComponentFactory slot 32 = CreateQueryReaderFromBlockReader */
+            hr = ((HRESULT (WINAPI *)(void *, void *, void **))SLOT(cf, 32))(cf, &sbr, &root_qr);
+            CHECK(hr == S_OK && root_qr != NULL, "R1 CreateQueryReaderFromBlockReader hr=0x%08lx", (unsigned long)hr);
+            if (root_qr) {
+                PROPVARIANT nv; PropVariantInit(&nv);
+                /* IWICMetadataQueryReader slot 5 = GetMetadataByName */
+                hr = ((HRESULT (WINAPI *)(void *, LPCWSTR, PROPVARIANT *))SLOT(root_qr, 5))(root_qr, L"/ifd", &nv);
+                CHECK(hr == S_OK && nv.vt == VT_UNKNOWN && nv.punkVal != NULL,
+                      "R1 nested QueryReader via /ifd hr=0x%08lx vt=%u", (unsigned long)hr, nv.vt);
+                if (hr == S_OK && nv.vt == VT_UNKNOWN && nv.punkVal) {
+                    void *en = (void *)(uintptr_t)0x1234;
+                    /* IWICMetadataQueryReader slot 6 = GetEnumerator */
+                    hr = ((HRESULT (WINAPI *)(void *, void **))SLOT(nv.punkVal, 6))(nv.punkVal, &en);
+                    CHECK(hr == E_OUTOFMEMORY && en == NULL && hmr.getval_calls == 0,
+                          "R1 nested QueryReader::GetEnumerator(0xFFFFFFFF) hr=0x%08lx en=%p calls=%d",
+                          (unsigned long)hr, en, hmr.getval_calls);
+                    if (en) ((ULONG (WINAPI *)(void *))SLOT(en, 2))(en);
+                    ((ULONG (WINAPI *)(void *))SLOT(nv.punkVal, 2))(nv.punkVal);
+                }
+                ((ULONG (WINAPI *)(void *))SLOT(root_qr, 2))(root_qr);
+            }
+        }
         ((ULONG (WINAPI *)(void *))SLOT(cf, 2))(cf);
     }
 }
