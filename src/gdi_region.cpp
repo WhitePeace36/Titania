@@ -1,6 +1,7 @@
 /* gdi_region.cpp: the scanline rasteriser, regions, clipping, window surfaces and window DCs (split from gdi.cpp) */
 #include "gdi_internal.h"
 #include "util/guest_array.h"
+#include "util/try_shared.h"
 #include "xwindow.h"
 #include <memory>
 #include <new>
@@ -756,9 +757,11 @@ static gdi_bitmap *window_surface(tt_window *top, bool create, bool exact)
             int stride; size_t n;
             uint8_t *m = bitmap_size(cw, ch, 32, &stride, &n) ? (uint8_t *)calloc(1, n) : nullptr;
             if (!m) return b;   /* too big: keep the old surface (drawing is clipped to it) */
+            auto nb = tt::try_wrap_shared<uint8_t>(m, free);
+            if (!nb) return b;
             gdi_surface_wait_idle(b);
             for (int y = 0; y < std::min(ch, b->h); y++) memcpy(m + (long)y * stride, b->top + (long)y * b->pitch, (size_t)std::min(cw, b->w) * 4);
-            e.backing.reset(m, free);
+            e.backing = std::move(nb);
             b->mem = b->top = m; b->w = cw; b->h = ch; b->stride = b->pitch = stride;
             e.seq++;
             if (top->wl) tt_wl_set_gdi_min_seq(top->wl, e.seq);
@@ -768,8 +771,10 @@ static gdi_bitmap *window_surface(tt_window *top, bool create, bool exact)
     if (!create) return nullptr;
     gdi_bitmap *b = new_bitmap(cw, ch, 32);
     if (!b) b = new_bitmap(1, 1, 32);   /* a window too big for a surface: drawing is clipped away */
+    if (!b) return nullptr;
+    auto bk = tt::try_wrap_shared<uint8_t>(b->mem, free);
+    if (!bk) { b->mem = nullptr; b->owned = false; delete b; return nullptr; }
     b->window_surface = true; b->stock = true; b->owned = false;
-    std::shared_ptr<uint8_t> bk(b->mem, free);
     uint32_t *px = (uint32_t *)b->top, fresh = tt_window_glass(top) == 1 ? 0 : 0xFFFFFF;
     for (long i = 0; i < (long)b->w * b->h; i++) px[i] = fresh;   /* a new window is white until painted (the 1x1 fallback too: review 87 R1), one of glass is empty */
     auto [it, ins] = surfaces.emplace(top->hwnd, gdi_surface_entry{ top->hwnd, b, std::move(bk), {}, false, 0, 0, false });
@@ -892,7 +897,9 @@ static bool place_window_dc(gdi_dc *dc, DWORD flags)
     tt_window *w = tt_window_get(dc->hwnd);
     if (!w) return false;
     tt_window *top = toplevel_of(w);
-    dc->surface = window_surface(top, true, (flags & DCX_ULW_SIZE_) && w == top);
+    gdi_bitmap *surf = window_surface(top, true, (flags & DCX_ULW_SIZE_) && w == top);
+    if (!surf) { if (!dc->surface) dc->surface = default_bitmap; return false; }
+    dc->surface = surf;
     gdi_surface_wait_idle(dc->surface);
     RECT sr; tt_window_surface_rect(top, &sr);
     LONG cx, cy; tt_window_client_origin(w, &cx, &cy);   /* screen coordinates, through every ancestor */
@@ -1177,7 +1184,7 @@ static WINAPI __attribute__((noinline)) HDC window_dc(HWND hwnd, bool whole, DWO
             dc->owner_kind = is_own ? 1 : is_cls ? 2 : 0;
             dc->dcex_flags = flags & DCX_ULW_;
             if (rtl) dc->s.layout |= 1 /* LAYOUT_RTL */;
-            place_window_dc(dc, flags);
+            if (!place_window_dc(dc, flags)) { dc_free(dc); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
             HDC h = (HDC)gdi_add(dc);
             if (h) {
                 if (is_own) own_dcs[hwnd] = h;

@@ -8,6 +8,7 @@
  * One recursive lock serialises GDI.
  */
 #include "gdi_internal.h"
+#include "util/code_ptr.h"
 #include "util/dib.h"
 #include "util/win_id.h"
 #include <unistd.h>
@@ -440,6 +441,7 @@ void tt_gdi::gdi_return_cached_slot_locked(uint32_t i, int stripe)
 /* the object gets a handle; with the table full it is freed (every caller would leak it) and NULL comes back */
 HGDIOBJ gdi_add(gdi_obj *o)
 {
+    if (!o) return nullptr;
     HANDLE fh = (HANDLE)(intptr_t)-1;
     gdi_late_bits late;
     {
@@ -599,11 +601,23 @@ HGDIOBJ tt_gdi::stock[22];
 gdi_bitmap *tt_gdi::default_bitmap;
 static pthread_once_t stock_once = PTHREAD_ONCE_INIT;
 static int stock_ready = 0;
-static gdi_brush *new_brush(int style, COLORREF c, int hatch) { gdi_brush *b = new gdi_brush(); b->type = G_BRUSH; b->style = style; b->color = c; b->hatch = hatch; return b; }
-static gdi_pen *new_pen(int style, int width, COLORREF c) { gdi_pen *p = new gdi_pen(); p->type = G_PEN; p->style = style; p->width = width; p->color = c; return p; }
+static gdi_brush *new_brush(int style, COLORREF c, int hatch)
+{
+    gdi_brush *b = new (std::nothrow) gdi_brush();
+    if (!b) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    b->type = G_BRUSH; b->style = style; b->color = c; b->hatch = hatch;
+    return b;
+}
+static gdi_pen *new_pen(int style, int width, COLORREF c)
+{
+    gdi_pen *p = new (std::nothrow) gdi_pen();
+    if (!p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    p->type = G_PEN; p->style = style; p->width = width; p->color = c;
+    return p;
+}
 static void init_stock()
 {
-    auto add_stock = [](gdi_obj *o) { o->stock = true; return gdi_add(o); };
+    auto add_stock = [](gdi_obj *o) -> HGDIOBJ { if (!o) return nullptr; o->stock = true; return gdi_add(o); };
     static const COLORREF brushes[5] = { 0xFFFFFF, 0xC0C0C0, 0x808080, 0x404040, 0 };
     for (int i = 0; i < 5; i++) stock[i] = add_stock(new_brush(0, brushes[i], 0));
     stock[5] = add_stock(new_brush(1 /* BS_NULL */, 0, 0));
@@ -612,7 +626,9 @@ static void init_stock()
     stock[8] = add_stock(new_pen(5 /* PS_NULL */, 1, 0));
     for (int i = 10; i <= 17; i++) {
         if (i == 15) continue;
-        gdi_font *f = new gdi_font(); f->type = G_FONT;
+        gdi_font *f = new (std::nothrow) gdi_font();
+        if (!f) continue;
+        f->type = G_FONT;
         bool fixed = i == 10 || i == 11 || i == 16;
         f->lf.lfHeight = i == 17 ? -11 : (i == 11 || i == 12) ? 12 : 16; f->lf.lfWeight = i == 13 || i == 14 || i == 16 ? 700 : 400;
         f->lf.lfCharSet = i == 10 ? 255 /* OEM */ : 0; f->lf.lfPitchAndFamily = fixed ? 0x31 : 0x22;
@@ -620,16 +636,20 @@ static void init_stock()
         for (int k = 0; face[k] && k < 31; k++) f->lf.lfFaceName[k] = face[k];
         stock[i] = add_stock(f);
     }
-    gdi_palette *p = new gdi_palette(); p->type = G_PAL;
-    static const uint32_t sys20[20] = { 0x000000, 0x000080, 0x008000, 0x008080, 0x800000, 0x800080, 0x808000, 0xC0C0C0, 0xC0DCC0, 0xF0CAA6,
-                                         0xF0FBFF, 0xA4A0A0, 0x808080, 0x0000FF, 0x00FF00, 0x00FFFF, 0xFF0000, 0xFF00FF, 0xFFFF00, 0xFFFFFF };
-    p->entries.assign(sys20, sys20 + 20);
-    stock[15] = add_stock(p);
+    if (gdi_palette *p = new (std::nothrow) gdi_palette()) {
+        p->type = G_PAL;
+        static const uint32_t sys20[20] = { 0x000000, 0x000080, 0x008000, 0x008080, 0x800000, 0x800080, 0x808000, 0xC0C0C0, 0xC0DCC0, 0xF0CAA6,
+                                             0xF0FBFF, 0xA4A0A0, 0x808080, 0x0000FF, 0x00FF00, 0x00FFFF, 0xFF0000, 0xFF00FF, 0xFFFF00, 0xFFFFFF };
+        p->entries.assign(sys20, sys20 + 20);
+        stock[15] = add_stock(p);
+    }
     stock[18] = add_stock(new_brush(0, 0xFFFFFF, 0));   /* DC_BRUSH: the DC's colour */
     stock[19] = add_stock(new_pen(0, 0, 0));             /* DC_PEN */
     default_bitmap = new_bitmap(1, 1, 1);
-    gdi_obj *cs = new gdi_obj(); cs->type = G_COLORSPACE;
-    stock[20] = add_stock(cs);                           /* STOCK_LAST + 1: the sRGB colour space */
+    if (gdi_obj *cs = new (std::nothrow) gdi_obj()) {
+        cs->type = G_COLORSPACE;
+        stock[20] = add_stock(cs);                       /* STOCK_LAST + 1: the sRGB colour space */
+    }
     stock[21] = add_stock(default_bitmap);               /* the 1x1 monochrome bitmap of a new memory DC */
     __atomic_store_n(&stock_ready, 1, __ATOMIC_RELEASE);
 }
@@ -651,7 +671,8 @@ static WINAPI HGDIOBJ tt_CreatePen(int style, int width, COLORREF c)
     ensure_stock();
     if (style < 0 || style > 6 /* PS_INSIDEFRAME */) style = 0;   /* gdi32 turns unknown styles into PS_SOLID */
     if (style == 5 /* PS_NULL */) return stock[8];
-    return gdi_add(new_pen(style, width < 0 ? (int)(0u - (unsigned)width) : width, c));   /* the width's magnitude */
+    gdi_pen *p = new_pen(style, width < 0 ? (int)(0u - (unsigned)width) : width, c);   /* the width's magnitude */
+    return p ? gdi_add(p) : nullptr;
 }
 static WINAPI HGDIOBJ tt_CreatePenIndirect(const LOGPEN_ *lp)
 {
@@ -690,18 +711,20 @@ static WINAPI HGDIOBJ tt_ExtCreatePen(DWORD style, DWORD width, const LOGBRUSH_ 
     } else if (width != 1 || lb->lbStyle != 0 /* BS_SOLID */) return invalid();
     bool pat = lb->lbStyle == 3 || lb->lbStyle == 5 || lb->lbStyle == 6;
     gdi_pen *p = new_pen((int)style, (int)width < 0 ? (int)(0u - width) : (int)width, pat ? 0 : lb->lbColor);
+    if (!p) return nullptr;
     p->type = G_EXTPEN; p->ext = true;
     p->brush_style = lb->lbStyle == 5 ? 6 /* BS_DIBPATTERNPT */ : (int)lb->lbStyle;
     p->hatch = lb->lbHatch;
     if ((style & 0xF) == 7) p->user_style.assign(ustyle, ustyle + nstyle);
     return gdi_add(p);
 }
-WINAPI HGDIOBJ tt_gdi::tt_CreateSolidBrush(COLORREF c) { ensure_stock(); return gdi_add(new_brush(0, c, 0)); }
+WINAPI HGDIOBJ tt_gdi::tt_CreateSolidBrush(COLORREF c) { ensure_stock(); gdi_brush *b = new_brush(0, c, 0); return b ? gdi_add(b) : nullptr; }
 static WINAPI HGDIOBJ tt_CreateHatchBrush(int hatch, COLORREF c)
 {
     ensure_stock();
     if (hatch < 0 || hatch >= 12 /* HS_API_MAX */) return nullptr;
-    return gdi_add(hatch <= 5 ? new_brush(2, c, hatch) : new_brush(0, c, 0));
+    gdi_brush *b = hatch <= 5 ? new_brush(2, c, hatch) : new_brush(0, c, 0);
+    return b ? gdi_add(b) : nullptr;
 }
 static WINAPI HGDIOBJ tt_CreatePatternBrush(HGDIOBJ hb)
 {
@@ -911,15 +934,16 @@ typedef void (WINAPI *LINEDDAPROC_)(int, int, LPARAM);
 static WINAPI BOOL tt_LineDDA(int x1, int y1, int x2, int y2, LINEDDAPROC_ cb, LPARAM lp)
 {
     if (!cb) return FALSE;
+    if (!tt_code_callable((const void *)cb)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     long long dx = x2 >= x1 ? (long long)x2 - x1 : (long long)x1 - x2;
     long long dy = y2 >= y1 ? (long long)y2 - y1 : (long long)y1 - y2;
     int sx = x1 < x2 ? 1 : -1, sy = y1 < y2 ? 1 : -1;
     if (dx >= dy) {
         long long err = (dx - 1) / 2;
-        for (long long i = 0; i < dx; i++) { cb(x1, y1, lp); err += dy; if (err >= dx) { y1 += sy; err -= dx; } x1 += sx; }
+        for (long long i = 0; i < dx; i++) { { tt::AppCall app; cb(x1, y1, lp); } err += dy; if (err >= dx) { y1 += sy; err -= dx; } x1 += sx; }
     } else {
         long long err = (dy - 1) / 2;
-        for (long long i = 0; i < dy; i++) { cb(x1, y1, lp); err += dx; if (err >= dy) { x1 += sx; err -= dy; } y1 += sy; }
+        for (long long i = 0; i < dy; i++) { { tt::AppCall app; cb(x1, y1, lp); } err += dx; if (err >= dy) { x1 += sx; err -= dy; } y1 += sy; }
     }
     return TRUE;
 }
@@ -961,7 +985,9 @@ gdi_bitmap *tt_gdi::new_bitmap(int w, int h, int bpp)
     if (!bitmap_size(w, h, bpp, &stride, &n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     uint8_t *mem = (uint8_t *)calloc(1, n);
     if (!mem) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
-    gdi_bitmap *b = new gdi_bitmap(); b->type = G_BITMAP;
+    gdi_bitmap *b = new (std::nothrow) gdi_bitmap();
+    if (!b) { free(mem); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    b->type = G_BITMAP;
     b->w = w; b->h = h; b->bpp = bpp;
     b->stride = stride;
     b->mem = mem;

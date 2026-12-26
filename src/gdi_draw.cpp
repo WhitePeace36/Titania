@@ -194,7 +194,8 @@ void add_poly(std::vector<double> &X, std::vector<double> &Y, std::vector<int> &
 }
 void add_circle(std::vector<double> &X, std::vector<double> &Y, std::vector<int> &counts, double cx, double cy, double r)
 {
-    int n = std::max(8, std::min(64, (int)(r * 2)));
+    double raw = r * 2.0;
+    int n = !(raw > 8.0) ? 8 : (raw >= 64.0 ? 64 : (int)raw);
     std::vector<double> x(n), y(n);
     for (int i = 0; i < n; i++) { double a = 2 * M_PI * i / n; x[i] = cx + r * cos(a); y[i] = cy + r * sin(a); }
     add_poly(X, Y, counts, x.data(), y.data(), n);
@@ -381,7 +382,8 @@ void ellipse_points(gdi_dc *dc, double l, double t, double r, double b, double a
 {
     double cx = (l + r) / 2, cy = (t + b) / 2, rx = (r - l) / 2, ry = (b - t) / 2;
     double dr = std::max(fabs(rx * gdi_scale_x(dc)), fabs(ry * gdi_scale_y(dc)));
-    int n = std::max(8, std::min(720, (int)(fabs(sweep) * std::max(dr, 1.0) / 2)));
+    double raw = fabs(sweep) * std::max(dr, 1.0) / 2.0;
+    int n = !(raw > 8.0) ? 8 : (raw >= 720.0 ? 720 : (int)raw);
     for (int i = 0; i <= n; i++) {
         double a = a0 + sweep * i / n, x, y;
         dev(dc, cx + rx * cos(a), cy - ry * sin(a), &x, &y);
@@ -1130,6 +1132,7 @@ static WINAPI BOOL tt_AngleArc(HDC h, int x, int y, DWORD radius, float start, f
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (dc->type == G_METADC) return FALSE;
+    if (!isfinite(start) || !isfinite(sweep)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     double rr = radius, a0 = start * M_PI / 180.0, sw = sweep * M_PI / 180.0;
     if (dc->mf && dc->type == G_ENHMETADC) {
         tt_mf_anglearc(dc, x, y, radius, start, sweep);

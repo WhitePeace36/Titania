@@ -15,10 +15,12 @@
 #include "user32_internal.h"
 #include "util/rwlock.h"
 #include "util/futex_two.h"
+#include "util/guest_copy.h"
 #include "util/unwind_undo.h"
 #include "util/win_id.h"
 #include "proclist.h"
 #include <deque>
+#include <new>
 #include <optional>
 
 typedef LRESULT (WINAPI *HOOKPROC_)(int, WPARAM, LPARAM);
@@ -387,7 +389,8 @@ __attribute__((noinline)) bool tt_user32::ll_defer(const ll_event &e, uint32_t m
     tt::ScopedLock l(hook_lock);
     if (!(hook_mask & mask) && !remote) return false;
     if (!ll_queue) {
-        std::deque<ll_event> *q = new std::deque<ll_event>;
+        std::deque<ll_event> *q = new (std::nothrow) std::deque<ll_event>;
+        if (!q) return false;
         pthread_t t;
         ll_queue = q;
         if (pthread_create(&t, nullptr, ll_thread, nullptr)) { ll_queue = nullptr; delete q; return false; }
@@ -691,12 +694,12 @@ static __attribute__((noinline)) bool cwp_marshal_call(tt_window *w, UINT m, WPA
     LRESULT r = call_wndproc_from_nohook(w, m, eff_wp, eff_lp, !ansi, slot);
 
     if (is_getsel) {
-        if (wp && tt_mem_writable((void *)wp, sizeof(DWORD))) memcpy((void *)wp, &wp_tmp, sizeof(DWORD));
-        if (lp && tt_mem_writable((void *)lp, sizeof(DWORD))) memcpy((void *)lp, buf, sizeof(DWORD));
+        if (wp) tt_poke_copy((void *)wp, &wp_tmp, sizeof(DWORD));
+        if (lp) tt_poke_copy((void *)lp, buf, sizeof(DWORD));
         memcpy(clean, buf, sz);
     } else if (is_lbtext) {
         if (lb_ownerdraw_bin) {
-            if (r >= 0 && tt_mem_writable((void *)lp, sizeof(ULONG_PTR))) memcpy((void *)lp, buf, sizeof(ULONG_PTR));
+            if (r >= 0) tt_poke_copy((void *)lp, buf, sizeof(ULONG_PTR));
             memcpy(clean, buf, sz);
         } else {
             if (r >= 0) {
@@ -704,7 +707,7 @@ static __attribute__((noinline)) bool cwp_marshal_call(tt_window *w, UINT m, WPA
                 if (ansi) { while (n < lb_max_chars && buf[n]) n++; }
                 else { const WCHAR *wb = (const WCHAR *)buf; while (n < lb_max_chars && wb[n]) n++; }
                 size_t copy_chars = n < lb_max_chars ? n + 1u : lb_max_chars;
-                if (tt_mem_writable((void *)lp, copy_chars * text_csz)) memcpy((void *)lp, buf, copy_chars * text_csz);
+                tt_poke_copy((void *)lp, buf, copy_chars * text_csz);
                 if (r > (LRESULT)copy_chars) r = (LRESULT)copy_chars;
             }
             /* Win11 WH_CALLWNDPROCRET for CB_GETLBTEXT/LB_GETTEXT sees a zeroed 2048-byte buffer (win32u.c:2191). */
@@ -712,13 +715,14 @@ static __attribute__((noinline)) bool cwp_marshal_call(tt_window *w, UINT m, WPA
         }
     } else if (is_gettext) {
         if (m == 0x000Du && r <= 0) {
-            memset((void *)lp, 0, text_csz);
+            WCHAR z = 0;
+            tt_poke_copy((void *)lp, &z, text_csz);
         } else {
             size_t n = 0;
             if (ansi) { while (n < text_cap && buf[n]) n++; }
             else { const WCHAR *wb = (const WCHAR *)buf; while (n < text_cap && wb[n]) n++; }
             size_t copy_chars = n < text_cap ? n + 1u : text_cap;
-            memcpy((void *)lp, buf, copy_chars * text_csz);
+            tt_poke_copy((void *)lp, buf, copy_chars * text_csz);
         }
         memcpy(clean, buf, sz);
     } else if (is_emline) {
@@ -726,17 +730,17 @@ static __attribute__((noinline)) bool cwp_marshal_call(tt_window *w, UINT m, WPA
         if (ansi) { while (n < text_cap && buf[n]) n++; }
         else { const WCHAR *wb = (const WCHAR *)buf; while (n < text_cap && wb[n]) n++; }
         size_t copy_chars = n < text_cap ? n + 1u : text_cap;
-        memcpy((void *)lp, buf, copy_chars * text_csz);
+        tt_poke_copy((void *)lp, buf, copy_chars * text_csz);
         memcpy(clean, buf, sz);
     } else if (is_selitems) {
         if (r > 0) {
             size_t cnt = (size_t)r < (size_t)wp ? (size_t)r : (size_t)wp;
-            memcpy((void *)lp, buf, cnt * sizeof(UINT32));
+            tt_poke_copy((void *)lp, buf, cnt * sizeof(UINT32));
         }
         memcpy(clean, buf, sz);
     } else if (copy_out) {
         if (is_cbi && sizeof(void *) == 4) { DWORD cbs = (DWORD)sz; memcpy(buf, &cbs, sizeof cbs); }
-        memcpy((void *)lp, buf, sz);
+        tt_poke_copy((void *)lp, buf, sz);
         memcpy(clean, buf, sz);
     } else {
         /* In-only messages (WM_GETDLGCODE, WM_MDICREATE, etc.): WH_CALLWNDPROCRET sees clean input even if wndproc poisoned buf. */
@@ -843,11 +847,11 @@ static WINAPI __attribute__((noinline, cold)) BOOL call_msg_filter_slow(MSG *msg
         return FALSE;
     }
     MSG copy;
-    memcpy(&copy, msg, sizeof copy);
+    if (!tt_peek_copy(&copy, msg, sizeof copy)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     if (copy.message & ~0x1FFFFu /* WM_MAXIMUM */) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     code = (WORD)code;   /* Win11 26100: the hooks get the code's low word (CallMsgFilter(m, -1): 0xFFFF) */
     BOOL r = call_hooks(WH_SYSMSGFILTER_, code, 0, (LPARAM)&copy) != 0 || call_hooks(WH_MSGFILTER_, code, 0, (LPARAM)&copy) != 0;
-    if (write_back) memcpy(msg, &copy, sizeof copy);
+    if (write_back && !tt_poke_copy(msg, &copy, sizeof copy)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     return r;
 }
 static inline BOOL call_msg_filter_fast(MSG *msg, int code, bool write_back)
