@@ -2273,7 +2273,8 @@ static WINAPI BOOL tt_GetGestureConfig(HWND h, DWORD reserved, DWORD flags, UINT
     pthread_mutex_lock(&gesture_lock);
     for (GestureConfig_ &g : list) {
         g.dwWant = 0; g.dwBlock = 0;
-        for (HWND cur = h; cur; ) {
+        HWND cur = h;
+        for (int depth = 0; cur && depth < 100; depth++) {   /* bounded: a racing SetParent could show a cycle */
             bool found = false;
             for (const auto &e : gesture_cfgs) {
                 if (e.hwnd == cur) {

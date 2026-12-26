@@ -1211,12 +1211,13 @@ static void inject_mouse(const MOUSEINPUT_ &m)
         tt_dinput_mouse_move(ddx, ddy);
         if (ddx || ddy) {
             bool local_fg_consumed = raw_foreground_active() && raw_on(raw_mouse_rt);
+            USHORT rflags = (f & 0x8000u) ? (USHORT)(1u /* MOUSE_MOVE_ABSOLUTE */ | ((f & 0x4000u) ? 2u /* MOUSE_VIRTUAL_DESKTOP */ : 0u)) : 0u;
             bool remote_fg_consumed = xproc_broadcast_raw_mouse((f & 0x8000) ? m.dx : ddx, (f & 0x8000) ? m.dy : ddy,
-                                                                (f & 0x8000) ? 1 : 0, in_send_input, (ULONG)injected_extra,
+                                                                rflags, in_send_input, (ULONG)injected_extra,
                                                                 local_fg_consumed, raw_desk_hash(w));
             if (raw_on(raw_mouse_rt)) {
                 RAWINPUT ri = { 0, sizeof(RAWINPUT), NULL, 0, { 0 } };
-                ri.d.mouse.usFlags = (f & 0x8000) ? 1 /* MOUSE_MOVE_ABSOLUTE */ : 0;
+                ri.d.mouse.usFlags = rflags;
                 ri.d.mouse.lLastX = (f & 0x8000) ? m.dx : ddx; ri.d.mouse.lLastY = (f & 0x8000) ? m.dy : ddy;
                 post_raw(&ri, remote_fg_consumed);
             }

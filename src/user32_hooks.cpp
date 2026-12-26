@@ -16,6 +16,7 @@
 #include "util/rwlock.h"
 #include "util/futex_two.h"
 #include "util/unwind_undo.h"
+#include "util/unwind_lock.h"
 #include "util/win_id.h"
 #include "proclist.h"
 #include <deque>
@@ -96,12 +97,12 @@ static void hooks_reap(void)
         free(h);
     }
 }
-static void hook_put(tt_hook *h)
+static void hook_put(tt_hook *h, bool reap = true)
 {
     pthread_mutex_lock(&hook_lock);
     bool last = !--h->users && h->dead;
     pthread_mutex_unlock(&hook_lock);
-    if (last) hooks_reap();
+    if (last && reap) hooks_reap();
 }
 
 /* The hooks running on this thread, the innermost last. A hook may leave by an exception or a longjmp, past hook_invoke:
@@ -270,7 +271,11 @@ static LRESULT ll_invoke_body(tt_hook *h, tt_thread *me, int code, WPARAM wp, co
     if (!queue_sent(h->owner, &s->s)) { __atomic_sub_fetch(&h->ll_pending, 1, __ATOMIC_RELAXED); free(s); hook_put(h); return 0; }
     int d;
     uint64_t end = awake_ms() + LL_TIMEOUT_MS;
-    if (me) d = ll_wait_answering(me, &s->s, end);
+    if (me) {
+        tt::UnwindUndo on_hook(h, [](void *p) { hook_put((tt_hook *)p, !tt_unwind_ending); }, true);
+        tt::UnwindUndo on_sent(s, [](void *p) { ll_sent *ls = (ll_sent *)p; if (!sent_abandon(&ls->s)) free(ls); }, true);
+        d = ll_wait_answering(me, &s->s, end);
+    }
     else while (!(d = __atomic_load_n(&s->s.done, __ATOMIC_ACQUIRE))) {
         uint64_t now = awake_ms();
         if (now >= end) break;

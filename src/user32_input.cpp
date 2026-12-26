@@ -15,7 +15,7 @@
 /* ------------------------------------------------------------------ input state APIs */
 
 static bool dinput_exclusive_mouse;
-static tt_window *cursor_root(POINT pt);
+static tt_window *cursor_root(POINT pt, bool geom_only = false);
 static bool cursor_blank;   /* the custom cursor shown has no visible pixel */
 struct pointer_mode_cache {
     bool valid;
@@ -31,6 +31,7 @@ struct pointer_mode_cache {
 };
 static pointer_mode_cache pm_cache;
 static uint64_t pm_gen;
+static pthread_mutex_t pointer_mode_apply_lock = PTHREAD_MUTEX_INITIALIZER;
 void tt_user32::pointer_mode_cache_invalidate_locked(void) { pm_cache.valid = false; pm_gen++; }
 static inline RECT clip_rect_relative(tt_window *cw, const RECT &cr)
 {
@@ -70,86 +71,102 @@ void tt_user32::update_pointer_mode(void)
     /* mouse-look heuristic: hidden cursor + (clip or warp) => lock the pointer, run a virtual cursor; so is a clip to one
      * pixel (SDL's relative mouse mode), the cursor cannot move. Warp-initiated locks stay separate from clip locks so
      * ClipCursor(NULL) always releases a clip-initiated lock even while the cursor remains hidden (e.g. in-engine cursor). */
-    bool hidden = cursor_hidden();
-    HWND act = __atomic_load_n(&active_hwnd, __ATOMIC_RELAXED);
-    RECT cr;
-    bool ca, di, warp_lock, pinned, lock, prev_lock;
-    pthread_mutex_lock(&input_state_lock);
-    if (!hidden || !act) lock_from_warp = false;
-    warp_lock = lock_from_warp;
-    cr = clip_rect; ca = clip_active; di = dinput_exclusive_mouse;
-    int64_t clip_w = (int64_t)cr.right - (int64_t)cr.left;
-    int64_t clip_h = (int64_t)cr.bottom - (int64_t)cr.top;
-    pinned = ca && clip_w >= 0 && clip_w <= 1 && clip_h >= 0 && clip_h <= 1;
-    lock = ((hidden && (ca || warp_lock)) || pinned) && act;
-    lock = lock || (di && act);              /* DISCL_EXCLUSIVE | DISCL_FOREGROUND mouse */
-    prev_lock = pointer_locked;
-    /* a new lock first: told the clip before it, the Wayland side made a confinement for one flush, which the
-     * compositor may engage (and warp the pointer into) before the lock replaces it */
-    if (lock && !prev_lock) set_pointer_locked(true);
-    uint64_t gen = ++pm_gen;
-    pm_cache.valid = false;
-    pthread_mutex_unlock(&input_state_lock);
-    if (lock && !prev_lock) tt_wl_pointer_lock(true);
-    /* the clip confines the pointer to the active window's surface; while locked the Wayland side keeps only the lock.
-     * Always told (bug: a ClipCursor(NULL) with the cursor hidden left the confinement in place) */
-    tt_window *cw = ca ? tt_window_get(act) : NULL;
-    bool confine = false;
-    tt_window *confine_win = NULL;
-    struct tt_wl_window *confine_wl = NULL;
-    RECT confine_rel = {};
-    if (cw && cw->wl && __atomic_load_n(&active_hwnd, __ATOMIC_RELAXED) == act) {
-        confine = !lock;
-        confine_win = cw;
-        confine_wl = cw->wl;
-        confine_rel = clip_rect_relative(cw, cr);
-        tt_wl_pointer_confine(cw, &confine_rel);
-    } else tt_wl_pointer_confine(NULL, NULL);
-    if (__builtin_expect(tt_debug, 0)) {
-        static bool last_confine;
-        bool confine_changed = __atomic_exchange_n(&last_confine, confine, __ATOMIC_RELAXED) != confine;
-        if (lock != prev_lock || confine_changed)
-            log_pointer_mode("update_pointer_mode", prev_lock, lock, confine, hidden, ca, pinned, warp_lock, di, act);
-    }
-    bool need_unlock = false, moved = false;
-    POINT cur = {};
-    if (!lock) {
+    tt::ScopedLock apply_lock(pointer_mode_apply_lock);
+    bool wl_locked = false;
+    for (int pass = 0; pass < 8; pass++) {
+        RECT cr;
+        bool hidden, ca, di, warp_lock, pinned, lock, prev_lock;
+        HWND act;
         pthread_mutex_lock(&input_state_lock);
-        need_unlock = pointer_locked;
-        moved = locked_moved;
-        cur = cursor_pos_get();
+        hidden = cursor_hidden();
+        act = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
+        if (!hidden || !act) lock_from_warp = false;
+        warp_lock = lock_from_warp;
+        cr = clip_rect; ca = clip_active; di = dinput_exclusive_mouse;
+        int64_t clip_w = (int64_t)cr.right - (int64_t)cr.left;
+        int64_t clip_h = (int64_t)cr.bottom - (int64_t)cr.top;
+        pinned = ca && clip_w >= 0 && clip_w <= 1 && clip_h >= 0 && clip_h <= 1;
+        lock = ((hidden && (ca || warp_lock)) || pinned) && act;
+        lock = lock || (di && act);              /* DISCL_EXCLUSIVE | DISCL_FOREGROUND mouse */
+        prev_lock = pointer_locked;
+        /* a new lock first: told the clip before it, the Wayland side made a confinement for one flush, which the
+         * compositor may engage (and warp the pointer into) before the lock replaces it */
+        if (lock && !prev_lock) set_pointer_locked(true);
+        uint64_t gen = ++pm_gen;
+        pm_cache.valid = false;
         pthread_mutex_unlock(&input_state_lock);
-    }
-    if (need_unlock) {
-        if (act && __atomic_load_n(&active_hwnd, __ATOMIC_RELAXED) == act) {
-            /* Only warp on unlock when the virtual cursor actually moved while locked (or a
-             * SetCursorPos hint was already sent on the Wayland side); avoids spurious
-             * wp_pointer_warp_v1 + wl_display_sync + warp_swallow round-trips on SetCursor(NULL) -> SetCursor(h) swaps. */
-            if (moved) {
-                tt_window *t = cursor_root(cur);
-                if (t && t->wl) { LONG ox, oy; surface_origin(t, &ox, &oy); tt_wl_warp_pointer(t->wl, (double)cur.x - ox, (double)cur.y - oy); }
-            }
-            bool late_move = false;
-            pthread_mutex_lock(&input_state_lock);
-            if (!moved && locked_moved) { late_move = true; cur = cursor_pos_get(); }
-            set_pointer_locked(false);
-            pthread_mutex_unlock(&input_state_lock);
-            if (late_move) {
-                tt_window *t = cursor_root(cur);
-                if (t && t->wl) { LONG ox, oy; surface_origin(t, &ox, &oy); tt_wl_warp_pointer(t->wl, (double)cur.x - ox, (double)cur.y - oy); }
-            }
-            tt_wl_pointer_lock(false);
-        } else {
-            pthread_mutex_lock(&input_state_lock);
-            set_pointer_locked(false);
-            pthread_mutex_unlock(&input_state_lock);
-            tt_wl_pointer_unlock_nowarp();
+        if (lock && !prev_lock) { tt_wl_pointer_lock(true); wl_locked = true; }
+        /* the clip confines the pointer to the active window's surface; while locked the Wayland side keeps only the lock.
+         * Always told (bug: a ClipCursor(NULL) with the cursor hidden left the confinement in place) */
+        tt_window *cw = ca ? tt_window_get(act) : NULL;
+        bool confine = false;
+        tt_window *confine_win = NULL;
+        struct tt_wl_window *confine_wl = NULL;
+        RECT confine_rel = {};
+        if (cw && cw->wl && __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) == act) {
+            confine = !lock;
+            confine_win = cw;
+            confine_wl = cw->wl;
+            confine_rel = clip_rect_relative(cw, cr);
+            tt_wl_pointer_confine(cw, &confine_rel);
+        } else tt_wl_pointer_confine(NULL, NULL);
+        if (__builtin_expect(tt_debug, 0)) {
+            static bool last_confine;
+            bool confine_changed = __atomic_exchange_n(&last_confine, confine, __ATOMIC_RELAXED) != confine;
+            if (lock != prev_lock || confine_changed)
+                log_pointer_mode("update_pointer_mode", prev_lock, lock, confine, hidden, ca, pinned, warp_lock, di, act);
         }
-    }
-    if (__atomic_load_n(&active_hwnd, __ATOMIC_RELAXED) == act) {
+        bool need_unlock = false, moved = false, stale = false;
+        POINT cur = {};
+        if (!lock) {
+            pthread_mutex_lock(&input_state_lock);
+            if (pm_gen != gen) stale = true;
+            else {
+                need_unlock = pointer_locked || wl_locked;
+                moved = pointer_locked && locked_moved;
+                cur = cursor_pos_get();
+            }
+            pthread_mutex_unlock(&input_state_lock);
+            if (stale) continue;
+        }
+        if (need_unlock) {
+            if (act && __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) == act) {
+                /* Only warp on unlock when the virtual cursor actually moved while locked (or a
+                 * SetCursorPos hint was already sent on the Wayland side); avoids spurious
+                 * wp_pointer_warp_v1 + wl_display_sync + warp_swallow round-trips on SetCursor(NULL) -> SetCursor(h) swaps. */
+                if (moved) {
+                    tt_window *t = cursor_root(cur, true);
+                    if (t && t->wl) { LONG ox, oy; surface_origin(t, &ox, &oy); tt_wl_warp_pointer(t->wl, (double)cur.x - ox, (double)cur.y - oy); }
+                }
+                bool late_move = false;
+                pthread_mutex_lock(&input_state_lock);
+                if (pm_gen != gen) stale = true;
+                else {
+                    if (!moved && pointer_locked && locked_moved) { late_move = true; cur = cursor_pos_get(); }
+                    set_pointer_locked(false);
+                }
+                pthread_mutex_unlock(&input_state_lock);
+                if (stale) continue;
+                if (late_move) {
+                    tt_window *t = cursor_root(cur, true);
+                    if (t && t->wl) { LONG ox, oy; surface_origin(t, &ox, &oy); tt_wl_warp_pointer(t->wl, (double)cur.x - ox, (double)cur.y - oy); }
+                }
+                tt_wl_pointer_lock(false);
+                wl_locked = false;
+            } else {
+                pthread_mutex_lock(&input_state_lock);
+                if (pm_gen != gen) stale = true;
+                else set_pointer_locked(false);
+                pthread_mutex_unlock(&input_state_lock);
+                if (stale) continue;
+                tt_wl_pointer_unlock_nowarp();
+                wl_locked = false;
+            }
+        }
+        bool converged = false;
         pthread_mutex_lock(&input_state_lock);
         if (pm_gen == gen &&
-            __atomic_load_n(&active_hwnd, __ATOMIC_RELAXED) == act &&
+            __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) == act &&
             cursor_hidden() == hidden &&
             clip_active == ca &&
             (!ca || memcmp(&clip_rect, &cr, sizeof cr) == 0) &&
@@ -166,8 +183,16 @@ void tt_user32::update_pointer_mode(void)
             pm_cache.confine_win = confine_win;
             pm_cache.confine_wl = confine_wl;
             pm_cache.confine_rect = confine_rel;
+            converged = true;
         }
         pthread_mutex_unlock(&input_state_lock);
+        if (converged) return;
+    }
+    if (wl_locked) {
+        pthread_mutex_lock(&input_state_lock);
+        bool still_locked = pointer_locked;
+        pthread_mutex_unlock(&input_state_lock);
+        if (!still_locked) tt_wl_pointer_unlock_nowarp();
     }
 }
 
@@ -1240,7 +1265,7 @@ void tt_user_set_cursor_pos_hint(int x, int y)
 /* the top-level window under the cursor, cheaply: the locked pointer's window, the one the pointer is
  * on, the capture's, when the cursor is inside it; only else the full lookup (window_from_point
  * scans and sorts the window table twice: ~20 us, SetCursorPos runs per mouse report in mouse-look) */
-static tt_window *cursor_root(POINT pt)
+static tt_window *cursor_root(POINT pt, bool geom_only)
 {
     bool locked;
     tt_window *pw;
@@ -1255,7 +1280,7 @@ static tt_window *cursor_root(POINT pt)
     if (locked) t = holds(pw ? pw : tt_window_get(__atomic_load_n(&active_hwnd, __ATOMIC_RELAXED)));
     if (!t) t = holds(pw);
     if (!t && capture_hwnd) t = holds(tt_window_get(tt_GetAncestor(capture_hwnd, 2 /* GA_ROOT */)));
-    if (!t) if (HWND under = window_from_point(pt)) t = tt_window_get(tt_GetAncestor(under, 2 /* GA_ROOT */));   /* (GetAncestor(NULL) sets LastError) */
+    if (!t) if (HWND under = geom_only ? window_from_point_geom(pt) : window_from_point(pt)) t = tt_window_get(tt_GetAncestor(under, 2 /* GA_ROOT */));   /* (GetAncestor(NULL) sets LastError) */
     return t;
 }
 /* the cursor was moved by the application (SetCursorPos) or for it (ClipCursor) from `old`: the
@@ -1302,25 +1327,20 @@ WINAPI BOOL tt_user32::tt_SetCursorPos(int x, int y)
      * virtual cursor (a warp each frame would race the user's motion). Skip the second lock when
      * already locked or when no lock transition is eligible. */
     if (__builtin_expect(!was_locked, 0)) {
-        HWND act = __atomic_load_n(&active_hwnd, __ATOMIC_RELAXED);
+        HWND act = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
         bool hidden = cursor_hidden();
         if (hidden && act) {
-            bool do_lock = false, ca = false, di = false;
+            bool engage = false;
             pthread_mutex_lock(&input_state_lock);
-            if (!pointer_locked) {
+            act = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
+            hidden = cursor_hidden();
+            if (!pointer_locked && hidden && act) {
                 lock_from_warp = true;
-                set_pointer_locked(true);
                 pointer_mode_cache_invalidate_locked();
-                do_lock = true;
-                ca = clip_active;
-                di = dinput_exclusive_mouse;
+                engage = true;
             }
             pthread_mutex_unlock(&input_state_lock);
-            if (do_lock) {
-                tt_wl_pointer_lock(true);
-                if (__builtin_expect(tt_debug, 0))
-                    log_pointer_mode("SetCursorPos", false, true, false, true, ca, false, true, di, act);
-            }
+            if (engage) update_pointer_mode();
         }
     }
     return TRUE;
@@ -1707,48 +1727,36 @@ static WINAPI HCURSOR tt_SetCursor(HCURSOR c)
     (void)my_queue();
     DWORD tid = (DWORD)tt_ensure_thread()->tid;
     tid_list_sbo tids(tid);
-    HCURSOR prev = DEFAULT_THREAD_CURSOR;
-    uint64_t prev_gen = 0;
     uintptr_t v = (uintptr_t)c;
     bool is_sys = !v || (v >= 32512 && v < 32700);
-    uint64_t new_gen = 0;
-    uint32_t ep = 0;
+    uint64_t live_gen = is_sys ? 0 : tt_cursoricon_gen(c);
+    HCURSOR prev = DEFAULT_THREAD_CURSOR;
+    uint64_t prev_gen = 0;
     pthread_mutex_lock(&cursor_state_lock);
     if (thread_cursor_state *s = find_tcs_locked(tid, false)) { prev = s->cursor; prev_gen = s->gen; }
-    if (is_sys || c == prev) {
-        new_gen = (v && c == prev) ? prev_gen : 0;
-        for (DWORD x : tids) {
-            thread_cursor_state *s = find_tcs_locked(x, true);
-            s->cursor = c;
-            s->gen = new_gen;
-            s->cursor_set = true;
-        }
-        ep = tids.count > 1 ? __atomic_add_fetch(&g_cursor_shared_epoch, 1u, __ATOMIC_RELEASE)
-                            : __atomic_load_n(&g_cursor_shared_epoch, __ATOMIC_RELAXED);
-        pthread_mutex_unlock(&cursor_state_lock);
-    } else {
+    if (!is_sys && !live_gen && c != prev) {
         pthread_mutex_unlock(&cursor_state_lock);
         /* not a cursor (neither a system one nor one of ours): NULL with ERROR_INVALID_CURSOR_HANDLE, the cursor stays
-         * (Windows, Wine cursoricon.c tests; bug: taken). The current one was checked when it was set. */
-        new_gen = tt_cursoricon_gen(c);
-        if (!new_gen) { tt_set_last_error(1402 /* ERROR_INVALID_CURSOR_HANDLE */); return NULL; }
-        pthread_mutex_lock(&cursor_state_lock);
-        for (DWORD x : tids) {
-            thread_cursor_state *s = find_tcs_locked(x, true);
-            s->cursor = c;
-            s->gen = new_gen;
-            s->cursor_set = true;
-        }
-        ep = tids.count > 1 ? __atomic_add_fetch(&g_cursor_shared_epoch, 1u, __ATOMIC_RELEASE)
-                            : __atomic_load_n(&g_cursor_shared_epoch, __ATOMIC_RELAXED);
-        pthread_mutex_unlock(&cursor_state_lock);
+         * (Windows, Wine cursoricon.c tests; dead c == prev keeps prev without error and returns NULL below). */
+        tt_set_last_error(1402 /* ERROR_INVALID_CURSOR_HANDLE */);
+        return NULL;
     }
+    uint64_t new_gen = is_sys ? 0 : (live_gen ? live_gen : prev_gen);
+    for (DWORD x : tids) {
+        thread_cursor_state *s = find_tcs_locked(x, true);
+        s->cursor = c;
+        s->gen = new_gen;
+        s->cursor_set = true;
+    }
+    uint32_t ep = tids.count > 1 ? __atomic_add_fetch(&g_cursor_shared_epoch, 1u, __ATOMIC_RELEASE)
+                                 : __atomic_load_n(&g_cursor_shared_epoch, __ATOMIC_RELAXED);
+    pthread_mutex_unlock(&cursor_state_lock);
     tls_cursor = c;
     tls_cursor_tid = tid;
     tls_cursor_epoch = ep;
     if (queue_owns_cursor(tid)) tt_set_cursor_internal(c, false, false);
     /* a destroyed previous cursor (DestroyCursor of the active one; its slot maybe reused since) is no cursor any more: NULL */
-    return (uintptr_t)prev >= 0x10000 && (!prev_gen || tt_cursoricon_gen(prev) != prev_gen) ? NULL : prev;
+    return (uintptr_t)prev >= 0x10000 && (!prev_gen || (c == prev ? live_gen : tt_cursoricon_gen(prev)) != prev_gen) ? NULL : prev;
 }
 static WINAPI __attribute__((noinline, cold)) HCURSOR get_cursor_slow(void)
 {

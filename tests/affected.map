@@ -14053,3 +14053,9 @@ src/dsound_internal.h                ^test_h14c_dsound_1440\b
 src/audio_pw.cpp                     ^test_h14c_dsound_1440\b
 src/mmdevapi.cpp                     ^test_h14c_dsound_1440\b
 tests/test_h14c_dsound_1440.c        ^test_h14c_dsound_1440\b
+# test_h14d_u32in_1440: Hunt-14 P2B user32 input/hooks/pointer/rawinput fixes
+src/user32_input.cpp                 ^test_h14d_u32in_1440\b
+src/user32_hooks.cpp                 ^test_h14d_u32in_1440\b
+src/user32_pointer.cpp               ^test_h14d_u32in_1440\b
+src/user32_rawinput.cpp              ^test_h14d_u32in_1440\b
+tests/test_h14d_u32in_1440.c         ^test_h14d_u32in_1440\b
