@@ -330,6 +330,67 @@ static void test_h14f10_submit_recv_ov_oob(void)
         closesocket(c);
         closesocket(s);
     }
+
+    /* 10c (review #1): attempt() MSG_WAITALL (n=17 > 16) with ghost OOB at op->done==0 must NOT truncate
+     * op->iov_data() in place, AND ghosts created via WSAEventSelect(FD_OOB) without recv(MSG_OOB)
+     * must also be skipped cleanly. */
+    for (int via_fd_oob = 0; via_fd_oob < 2; via_fd_oob++) {
+        SOCKET c, s;
+        tcp_pair(&c, &s);
+        int nodelay = 1;
+        setsockopt(c, IPPROTO_TCP, TCP_NODELAY, (const char *)&nodelay, sizeof(nodelay));
+
+        HANDLE ev = NULL;
+        if (via_fd_oob) {
+            ev = WSACreateEvent();
+            CHECK(WSAEventSelect(s, ev, FD_OOB) == 0, "H14F-10c WSAEventSelect FD_OOB");
+        }
+
+        CHECK(send(c, "aa", 2, 0) == 2, "H14F-10c send aa");
+        CHECK(send(c, "X", 1, MSG_OOB) == 1, "H14F-10c send OOB X");
+        if (via_fd_oob) {
+            CHECK(WaitForSingleObject(ev, 2000) == WAIT_OBJECT_0, "H14F-10c wait FD_OOB X");
+            WSANETWORKEVENTS ne;
+            WSAEnumNetworkEvents(s, ev, &ne);
+        } else {
+            char ob = 0;
+            CHECK(recv(s, &ob, 1, MSG_OOB) == 1 && ob == 'X', "H14F-10c recv OOB X");
+        }
+
+        CHECK(send(c, "bb", 2, 0) == 2, "H14F-10c send bb");
+        CHECK(send(c, "Y", 1, MSG_OOB) == 1, "H14F-10c send OOB Y");
+        if (via_fd_oob) {
+            CHECK(WaitForSingleObject(ev, 2000) == WAIT_OBJECT_0, "H14F-10c wait FD_OOB Y");
+            WSANETWORKEVENTS ne;
+            WSAEnumNetworkEvents(s, ev, &ne);
+            WSAEventSelect(s, NULL, 0);
+            WSACloseEvent(ev);
+        } else {
+            char ob = 0;
+            CHECK(recv(s, &ob, 1, MSG_OOB) == 1 && ob == 'Y', "H14F-10c recv OOB Y");
+        }
+
+        /* 17 WSABUFs (buf[0] len=4, buf[1..16] len=0) forces submit() -> attempt() MSG_WAITALL with op->done==0 */
+        char got_all[8] = {0};
+        WSABUF wbs[17];
+        wbs[0].len = 4; wbs[0].buf = got_all;
+        for (int i = 1; i < 17; i++) { wbs[i].len = 0; wbs[i].buf = got_all; }
+        WSAOVERLAPPED ov;
+        memset(&ov, 0, sizeof(ov));
+        ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+        DWORD recvd = 0, fl = MSG_WAITALL;
+        int rc = WSARecv(s, wbs, 17, &recvd, &fl, &ov, NULL);
+        if (rc == SOCKET_ERROR) {
+            CHECK(WSAGetLastError() == WSA_IO_PENDING, "H14F-10c via_fd_oob=%d pending", via_fd_oob);
+            CHECK(WSAGetOverlappedResult(s, &ov, &recvd, TRUE, &fl), "H14F-10c via_fd_oob=%d result", via_fd_oob);
+        }
+        CloseHandle(ov.hEvent);
+        CHECK(recvd == 4 && memcmp(got_all, "aabb", 4) == 0,
+              "H14F-10c via_fd_oob=%d attempt MSG_WAITALL ghost: expected 'aabb' len=4, got '%.*s' len=%lu",
+              via_fd_oob, (int)recvd, got_all, (unsigned long)recvd);
+        closesocket(c);
+        closesocket(s);
+    }
 }
 
 /* --- H14F-11: ws2_32_ws1 unprobed outputs + GetNameInfoW hl == 0 --- */

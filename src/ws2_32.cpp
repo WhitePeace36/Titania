@@ -2077,17 +2077,19 @@ static int attempt(tt_sock *s, sock_op *op, DWORD *st, bool at_once = false)
         }
         if (s->type == SOCK_STREAM && (op->flags & MSG_WAITALL) && !(op->flags & (MSG_PEEK | MSG_OOB)) && op->total > 0) {
             stash_oob_locked(s, fd);
+            bool oob_track = __atomic_load_n(&s->oob_used, __ATOMIC_RELAXED) || !s->oob_ghost_offsets.empty() || s->oob_urg_in_skb;
             for (;;) {
-                size_t ghost_cap = __atomic_load_n(&s->oob_used, __ATOMIC_RELAXED) ? oob_skip_leading_ghosts_locked(s, fd) : 0;
+                size_t ghost_cap = oob_track ? oob_skip_leading_ghosts_locked(s, fd) : 0;
                 iovec v[64]; std::vector<iovec> vheap; iovec *vp = nullptr; size_t vn = 0;
                 slice_iov(op->iov_data(), op->iov_size(), op->done, v, 64, vheap, &vp, &vn);
                 size_t si = 0, sl = 0, sn = vn;
-                cap_iov_for_ghost(vp, vn, ghost_cap, si, sl, sn);
+                bool restore_iov = cap_iov_for_ghost(vp, vn, ghost_cap, si, sl, sn);
                 msghdr m = {}; m.msg_iov = vp; m.msg_iovlen = iov_cap(vn);
                 ssize_t r;
                 r = recv_user(s, fd, &m, (op->flags & ~MSG_WAITALL) | MSG_DONTWAIT, false, true);
+                if (restore_iov) vp[si].iov_len = sl;
                 if (r > 0) {
-                    if (__atomic_load_n(&s->oob_used, __ATOMIC_RELAXED)) oob_advance_after_recv_locked(s, fd, (size_t)r);
+                    if (oob_track) oob_advance_after_recv_locked(s, fd, (size_t)r);
                     complete_connecting_locked(s);
                     op->done += (size_t)r;
                     if (op->done >= op->total) {
@@ -2459,7 +2461,8 @@ void tt_ws2::complete_sync_ov(tt_object *o, WSAOV *ov, void *cb, DWORD st, DWORD
         }
     }
 }
-static bool ov_init_pending_locked(WSAOV *ov, bool has_cb, bool zero_high)
+namespace tt_ws2 {
+bool ov_init_pending_locked(WSAOV *ov, bool has_cb, bool zero_high)
 {
     void *hevp = nullptr;
     if (!has_cb && !tt_peek_ptr(&ov->hEvent, &hevp)) return false;
@@ -2473,6 +2476,7 @@ static bool ov_init_pending_locked(WSAOV *ov, bool has_cb, bool zero_high)
         }
     }
     return true;
+}
 }
 void tt_ws2::op_mark_busy(sock_op *op)
 {
@@ -3032,7 +3036,7 @@ int tt_ws2::submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
                     bool restore_iov = cap_iov_for_ghost(vp, vn, ghost_cap, si, sl, sn);
                     msghdr m = {}; m.msg_iov = vp; m.msg_iovlen = vn;
                     r = recv_user(s, fd, &m, (flags & ~MSG_WAITALL) | MSG_DONTWAIT, false, true);
-                    if (restore_iov) vp[si].iov_len = sl;
+                    if (restore_iov) { vp[si].iov_len = sl; m.msg_iovlen = sn; }
                     if (r > 0) {
                         if (oob_track) oob_advance_after_recv_locked(s, fd, (size_t)r);
                         complete_connecting_locked(s, &afd_done);
@@ -3125,7 +3129,7 @@ int tt_ws2::submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
                 if (u == 1) errno = ECONNRESET;
                 if (u) break;
             }
-            if (restore_iov) iov_stk[si].iov_len = sl;
+            if (restore_iov) { iov_stk[si].iov_len = sl; m.msg_iovlen = sn; }
             if (r > 0 && oob_track) oob_advance_after_recv_locked(s, fd, (size_t)r);
             if (r < 0 && errno == EAGAIN && !may_wait(&m)) errno = EFAULT;
             if (int pe = stream_eof_err_locked(s, r, errno)) { r = -1; errno = pe; }

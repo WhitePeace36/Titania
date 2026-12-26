@@ -2,7 +2,6 @@
 #include "ws2_32_internal.h"
 #include "util/code_ptr.h"
 #include "util/guest_array.h"
-#include "util/guest_copy.h"
 #include "util/unwind_undo.h"
 #include "util/win_id.h"
 #include "netlist.h"
@@ -183,21 +182,7 @@ static WINAPI BOOL tt_ConnectEx(SOCKET h, const void *name, int namelen, void *s
     (void)sent;   /* only for a ConnectEx that finishes at once, and it never does on Windows */
     return submit_pending(r.s, op) == 0;   /* also a refusal the host knows already arrives as the completion (bug: FALSE with WSAECONNREFUSED, no completion) */
 }
-static bool ov_init_pending_locked(WSAOV *ov, bool has_cb, bool zero_high)
-{
-    void *hevp = nullptr;
-    if (!has_cb && !tt_peek_ptr(&ov->hEvent, &hevp)) return false;
-    if (zero_high && !tt_poke(&ov->InternalHigh, (ULONG_PTR)0)) return false;
-    if (!tt_poke(&ov->Internal, (ULONG_PTR)S_PENDING)) return false;
-    if (!has_cb) {
-        HANDLE ev = (HANDLE)((uintptr_t)hevp & ~(uintptr_t)1);
-        if (ev) {
-            tt::Ref e = tt::handle(ev, TT_OBJ_EVENT);
-            if (e) tt_event_reset(e.get());
-        }
-    }
-    return true;
-}
+namespace tt_ws2 { bool ov_init_pending_locked(WSAOV *ov, bool has_cb, bool zero_high); }
 /* queue an operation that completes later even when it could finish now (TransmitFile, TransmitPackets
  * report ERROR_IO_PENDING on Windows) */
 static int submit_pending(tt_sock *s, sock_op *op)
