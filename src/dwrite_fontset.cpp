@@ -308,6 +308,23 @@ struct FontFaceReference final : tt::LiveCom<FontFaceReference, IDWriteFontFaceR
         }
         return S_OK;
     }
+    static HRESULT create_stream_from_key_guest(IDWriteFontFileLoader *loader, const void *key, UINT32 key_size, IDWriteFontFileStream **s)
+    {
+        if (key && key_size > 65536) return E_INVALIDARG;
+        void *gkey = nullptr;
+        if (key && key_size) {
+            if (!tt_mem_readable(key, key_size)) return E_INVALIDARG;
+            gkey = tt_heap_alloc(key_size, false);
+            if (!gkey) return E_OUTOFMEMORY;
+            memcpy(gkey, key, key_size);
+        }
+        tt::UnwindUndo gkey_undo(gkey, [](void *p) { if (p) tt_heap_free(p); });
+        HRESULT hr;
+        { tt::AppCall app; hr = loader->CreateStreamFromKey(gkey, key_size, s); }
+        gkey_undo.end();
+        if (gkey) tt_heap_free(gkey);
+        return hr;
+    }
     UINT64 WINAPI GetFileSize() override
     {
         if (have_size.load(std::memory_order_acquire)) return cached_size.load(std::memory_order_relaxed);
@@ -330,7 +347,7 @@ struct FontFaceReference final : tt::LiveCom<FontFaceReference, IDWriteFontFaceR
                         if (tt_probe_com_slots(loader, { 3 })) {
                             refs.hold(loader, com_release_app);
                             IDWriteFontFileStream *s = NULL;
-                            { tt::AppCall app; hr = loader->CreateStreamFromKey(key, key_size, &s); }
+                            hr = create_stream_from_key_guest(loader, key, key_size, &s);
                             refs.undo(loader);
                             if (!FAILED(hr) && s) {
                                 if (tt_probe_com_slots(s, { 5 })) {
@@ -383,7 +400,7 @@ struct FontFaceReference final : tt::LiveCom<FontFaceReference, IDWriteFontFaceR
         }
         refs.hold(loader, com_release_app);
         IDWriteFontFileStream *s = NULL;
-        { tt::AppCall app; hr = loader->CreateStreamFromKey(key, key_size, &s); }
+        hr = create_stream_from_key_guest(loader, key, key_size, &s);
         refs.undo(loader);
         if (FAILED(hr) || !s) return hr ? hr : E_FAIL;
         if (!tt_probe_com_slots(s, { 6 })) {

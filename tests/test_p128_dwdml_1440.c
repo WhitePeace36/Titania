@@ -304,7 +304,7 @@ static ULONG WINAPI mfl_rel(MockFileLoader *t) { return (ULONG)InterlockedDecrem
 static HRESULT WINAPI mfl_create_stream(MockFileLoader *t, const void *key, UINT32 sz, void **stm)
 {
     t->called++;
-    t->key_guest_ok = (key != NULL && sz == 4 && is_guest_vm_ptr(key));
+    if (!(key != NULL && sz == 4 && is_guest_vm_ptr(key))) t->key_guest_ok = 0;
     if (stm) *stm = NULL;
     return E_FAIL;
 }
@@ -380,7 +380,7 @@ static void test_dwrite_core_staging(IUnknown *fac0)
     typedef HRESULT (WINAPI *fn_reg_ldr)(void *, void *);
     typedef HRESULT (WINAPI *fn_create_cff)(void *, const void *, UINT32, void *, void **);
     typedef HRESULT (WINAPI *fn_analyze)(void *, BOOL *, int *, int *, UINT32 *);
-    MockFileLoader ldr = { mfl_vtbl, 1, 0, 0 };
+    MockFileLoader ldr = { mfl_vtbl, 1, 0, 1 };
     if (((fn_reg_ldr)vslot(fac0, 13))(fac0, &ldr) == S_OK) {
         UINT32 k = 0x11223344u;
         IUnknown *ff = NULL;
@@ -698,6 +698,33 @@ static void test_dwrite_fontset_staging(IUnknown *fac0)
           "SIB-H16CB2-18 read_localized_strings lb/sb not on guest heap (lc=%d lo=%d sc=%d so=%d)",
           mls.loc_calls, mls.loc_guest_ok, mls.str_calls, mls.str_guest_ok);
     if (coll) IUnknown_Release(coll);
+
+    /* 4c. FontFaceReference::GetFileSize & GetFileTime -> CreateStreamFromKey(key) on guest heap */
+    {
+        typedef HRESULT (WINAPI *fn_reg_ldr)(void *, void *);
+        typedef HRESULT (WINAPI *fn_create_cff)(void *, const void *, UINT32, void *, void **);
+        typedef HRESULT (WINAPI *fn_create_ref_ff)(void *, void *, UINT32, int, void **);
+        typedef UINT64 (WINAPI *fn_get_fsize)(void *);
+        typedef HRESULT (WINAPI *fn_get_ftime)(void *, FILETIME *);
+        MockFileLoader ldr = { mfl_vtbl, 1, 0, 1 };
+        if (((fn_reg_ldr)vslot(fac0, 13))(fac0, &ldr) == S_OK) {
+            UINT32 k = 0x55667788u;
+            IUnknown *ff = NULL, *fref = NULL;
+            if (((fn_create_cff)vslot(fac0, 8))(fac0, &k, sizeof(k), &ldr, (void **)&ff) == S_OK && ff) {
+                if (((fn_create_ref_ff)vslot(f3, 33))(f3, ff, 0, 0, (void **)&fref) == S_OK && fref) {
+                    (void)((fn_get_fsize)vslot(fref, 10))(fref);
+                    FILETIME ft = {};
+                    (void)((fn_get_ftime)vslot(fref, 11))(fref, &ft);
+                    CHECK(ldr.called == 2 && ldr.key_guest_ok,
+                          "SIB-H16CB2-18 FontFaceReference::GetFileSize/GetFileTime key not on guest heap (called=%d ok=%d)",
+                          ldr.called, ldr.key_guest_ok);
+                    IUnknown_Release(fref);
+                }
+                IUnknown_Release(ff);
+            }
+            ((fn_reg_ldr)vslot(fac0, 14))(fac0, &ldr);
+        }
+    }
 
     IUnknown_Release(f6);
     IUnknown_Release(f3);
@@ -1234,11 +1261,31 @@ typedef struct {
     int dispose_rc2;
     int dispose_called;
     int throw_on_write;
+    int throw_on_release;
+    int (WINAPI *reent_save_fn)(void *, void *, const GUID *, const void *);
+    void *reent_bmp;
+    void *reent_stm;
+    const void *reent_params;
 } HostileGpStream;
 
 static HRESULT WINAPI hgs_qi(HostileGpStream *t, REFIID r, void **o) { (void)t; (void)r; *o = NULL; return E_NOINTERFACE; }
 static ULONG WINAPI hgs_ar(HostileGpStream *t) { return (ULONG)InterlockedIncrement(&t->refs); }
-static ULONG WINAPI hgs_rel(HostileGpStream *t) { return (ULONG)InterlockedDecrement(&t->refs); }
+static ULONG WINAPI hgs_rel(HostileGpStream *t)
+{
+    ULONG r = (ULONG)InterlockedDecrement(&t->refs);
+    if (t->reent_save_fn && t->reent_bmp && t->reent_stm) {
+        int (WINAPI *fn)(void *, void *, const GUID *, const void *) = t->reent_save_fn;
+        void *bmp = t->reent_bmp, *stm = t->reent_stm;
+        const void *p = t->reent_params;
+        t->reent_save_fn = NULL;
+        fn(bmp, stm, &GP_CLSID_TIFF, p);
+    }
+    if (t->throw_on_release) {
+        t->throw_on_release = 0;
+        RaiseException(CUSTOM_SEH_CODE, 0, 0, NULL);
+    }
+    return r;
+}
 static HRESULT WINAPI hgs_read(HostileGpStream *t, void *pv, ULONG cb, ULONG *rd)
 {
     ULONG avail = t->pos < t->size ? t->size - t->pos : 0;
@@ -1300,6 +1347,16 @@ static void call_gp_save_seh(void *p)
     c->save_fn(c->bmp, c->stm, &GP_CLSID_PNG, NULL);
 }
 
+typedef struct {
+    fn_gp_dispose dispose_fn;
+    void *bmp;
+} GpDisposeSehCtx;
+static void call_gp_dispose_seh(void *p)
+{
+    GpDisposeSehCtx *c = (GpDisposeSehCtx *)p;
+    c->dispose_fn(c->bmp);
+}
+
 static void test_gdiplus_busy_uaf(void)
 {
     HMODULE gp = LoadLibraryW(L"gdiplus.dll");
@@ -1309,12 +1366,14 @@ static void test_gdiplus_busy_uaf(void)
     typedef int (WINAPI *fn_startup)(ULONG_PTR *, const GP_IN *, void *);
     typedef void (WINAPI *fn_shutdown)(ULONG_PTR);
     typedef int (WINAPI *fn_create_bm)(int, int, int, int, void *, void **);
+    typedef int (WINAPI *fn_create_bm_stm)(void *, void **);
     typedef int (WINAPI *fn_save_stream)(void *, void *, const GUID *, const void *);
     typedef int (WINAPI *fn_save_add_img)(void *, void *, const void *);
 
     fn_startup GdiplusStartup = (fn_startup)(void *)GetProcAddress(gp, "GdiplusStartup");
     fn_shutdown GdiplusShutdown = (fn_shutdown)(void *)GetProcAddress(gp, "GdiplusShutdown");
     fn_create_bm GdipCreateBitmapFromScan0 = (fn_create_bm)(void *)GetProcAddress(gp, "GdipCreateBitmapFromScan0");
+    fn_create_bm_stm GdipCreateBitmapFromStream = (fn_create_bm_stm)(void *)GetProcAddress(gp, "GdipCreateBitmapFromStream");
     fn_save_stream GdipSaveImageToStream = (fn_save_stream)(void *)GetProcAddress(gp, "GdipSaveImageToStream");
     fn_save_add_img GdipSaveAddImage = (fn_save_add_img)(void *)GetProcAddress(gp, "GdipSaveAddImage");
     fn_gp_save_add GdipSaveAdd = (fn_gp_save_add)(void *)GetProcAddress(gp, "GdipSaveAdd");
@@ -1328,7 +1387,7 @@ static void test_gdiplus_busy_uaf(void)
     void *bmp = NULL;
     CHECK(GdipCreateBitmapFromScan0(4, 4, 0, 0x26200A, NULL, &bmp) == 0 && bmp, "CreateBitmap 1");
     if (bmp) {
-        HostileGpStream hs = { hgs_vtbl, 1, NULL, 0, 0, 0, GdipDisposeImage, bmp, NULL, -1, -1, 0, 0 };
+        HostileGpStream hs = { hgs_vtbl, 1, NULL, 0, 0, 0, GdipDisposeImage, bmp, NULL, -1, -1, 0, 0, 0, NULL, NULL, NULL, NULL };
         int st = GdipSaveImageToStream(bmp, &hs, &GP_CLSID_PNG, NULL);
         CHECK(st == 0 && hs.dispose_called && hs.dispose_rc1 == 4 /* ObjectBusy */,
               "SIB-H16HC-2 PNG save re-entrant Dispose st=%d called=%d rc=%d (want 0,1,4)",
@@ -1339,6 +1398,8 @@ static void test_gdiplus_busy_uaf(void)
     }
 
     /* 4b. Multi-frame TIFF: GdipSaveImageToStream + GdipSaveAddImage + GdipSaveAdd(Flush) */
+    BYTE *mf_tiff_bytes = NULL;
+    ULONG mf_tiff_len = 0;
     void *bmp1 = NULL, *bmp2 = NULL;
     CHECK(GdipCreateBitmapFromScan0(4, 4, 0, 0x26200A, NULL, &bmp1) == 0 && bmp1, "CreateBitmap mf1");
     CHECK(GdipCreateBitmapFromScan0(4, 4, 0, 0x26200A, NULL, &bmp2) == 0 && bmp2, "CreateBitmap mf2");
@@ -1348,7 +1409,7 @@ static void test_gdiplus_busy_uaf(void)
         GP_ENC_PARAMS p_pg = { 1, { { GP_ENC_SAVEFLAG, 1, 4, &val_pg } } };
         GP_ENC_PARAMS p_fl = { 1, { { GP_ENC_SAVEFLAG, 1, 4, &val_fl } } };
 
-        HostileGpStream hs = { hgs_vtbl, 1, NULL, 0, 0, 0, GdipDisposeImage, bmp1, NULL, -1, -1, 0, 0 };
+        HostileGpStream hs = { hgs_vtbl, 1, NULL, 0, 0, 0, GdipDisposeImage, bmp1, NULL, -1, -1, 0, 0, 0, NULL, NULL, NULL, NULL };
         int st = GdipSaveImageToStream(bmp1, &hs, &GP_CLSID_TIFF, &p_mf);
         CHECK(st == 0, "TIFF MultiFrame start st=%d", st);
 
@@ -1374,14 +1435,15 @@ static void test_gdiplus_busy_uaf(void)
 
         CHECK(GdipDisposeImage(bmp1) == 0, "post-flush Dispose bmp1");
         CHECK(GdipDisposeImage(bmp2) == 0, "post-flush Dispose bmp2");
-        free(hs.buf);
+        mf_tiff_bytes = hs.buf;
+        mf_tiff_len = hs.size;
     }
 
     /* 4c. SEH unwind inside IStream::Write must unpin busy so Dispose succeeds afterwards */
     void *bmp3 = NULL;
     CHECK(GdipCreateBitmapFromScan0(4, 4, 0, 0x26200A, NULL, &bmp3) == 0 && bmp3, "CreateBitmap seh");
     if (bmp3) {
-        HostileGpStream hs = { hgs_vtbl, 1, NULL, 0, 0, 0, NULL, NULL, NULL, -1, -1, 0, 1 /* throw */ };
+        HostileGpStream hs = { hgs_vtbl, 1, NULL, 0, 0, 0, NULL, NULL, NULL, -1, -1, 0, 1 /* throw */, 0, NULL, NULL, NULL, NULL };
         GpSehCtx ctx = { GdipSaveImageToStream, bmp3, &hs };
         struct seh_node sn = { seh_take_custom, 0 };
         int caught = seh_call(call_gp_save_seh, &ctx, &sn);
@@ -1389,6 +1451,54 @@ static void test_gdiplus_busy_uaf(void)
         CHECK(GdipDisposeImage(bmp3) == 0, "SIB-H16HC-2 post-SEH DisposeImage expected Ok (busy unpinned)");
         free(hs.buf);
     }
+
+    /* 4d. Multi-frame encode() re-entrant replacement inside s0->Release() must not leak inner session */
+    void *bmp4 = NULL;
+    CHECK(GdipCreateBitmapFromScan0(4, 4, 0, 0x26200A, NULL, &bmp4) == 0 && bmp4, "CreateBitmap mf-reent");
+    if (bmp4) {
+        ULONG val_mf = 18, val_fl = 20;
+        GP_ENC_PARAMS p_mf = { 1, { { GP_ENC_SAVEFLAG, 1, 4, &val_mf } } };
+        GP_ENC_PARAMS p_fl = { 1, { { GP_ENC_SAVEFLAG, 1, 4, &val_fl } } };
+        HostileGpStream s0 = { hgs_vtbl, 1, NULL, 0, 0, 0, NULL, NULL, NULL, -1, -1, 0, 0, 0, NULL, NULL, NULL, NULL };
+        HostileGpStream s_inner = { hgs_vtbl, 1, NULL, 0, 0, 0, NULL, NULL, NULL, -1, -1, 0, 0, 0, NULL, NULL, NULL, NULL };
+        HostileGpStream s_outer = { hgs_vtbl, 1, NULL, 0, 0, 0, NULL, NULL, NULL, -1, -1, 0, 0, 0, NULL, NULL, NULL, NULL };
+        CHECK(GdipSaveImageToStream(bmp4, &s0, &GP_CLSID_TIFF, &p_mf) == 0, "mf-reent start s0");
+        /* When s0 is released during s_outer's encode(), re-entrantly start multi-frame save on s_inner */
+        s0.reent_save_fn = GdipSaveImageToStream;
+        s0.reent_bmp = bmp4;
+        s0.reent_stm = &s_inner;
+        s0.reent_params = &p_mf;
+        CHECK(GdipSaveImageToStream(bmp4, &s_outer, &GP_CLSID_TIFF, &p_mf) == 0, "mf-reent start s_outer");
+        CHECK(GdipSaveAdd(bmp4, &p_fl) == 0, "mf-reent flush");
+        CHECK(GdipDisposeImage(bmp4) == 0, "mf-reent dispose");
+        CHECK(s0.refs == 1 && s_inner.refs == 1 && s_outer.refs == 1,
+              "SIB-H16HC-2 re-entrant multi-frame swap leaked stream (s0=%ld inner=%ld outer=%ld)",
+              (long)s0.refs, (long)s_inner.refs, (long)s_outer.refs);
+        free(s0.buf); free(s_inner.buf); free(s_outer.buf);
+    }
+
+    /* 4e. ~GpBitmap() SEH unwind inside dec->Release() must still release enc & enc_stream */
+    if (mf_tiff_bytes && mf_tiff_len > 0) {
+        HostileGpStream src_stm = { hgs_vtbl, 1, mf_tiff_bytes, mf_tiff_len, 0, mf_tiff_len,
+                                    NULL, NULL, NULL, -1, -1, 0, 0, 0, NULL, NULL, NULL, NULL };
+        void *bmp5 = NULL;
+        CHECK(GdipCreateBitmapFromStream(&src_stm, &bmp5) == 0 && bmp5, "CreateBitmapFromStream(mf tiff)");
+        if (bmp5) {
+            ULONG val_mf = 18;
+            GP_ENC_PARAMS p_mf = { 1, { { GP_ENC_SAVEFLAG, 1, 4, &val_mf } } };
+            HostileGpStream enc_stm = { hgs_vtbl, 1, NULL, 0, 0, 0, NULL, NULL, NULL, -1, -1, 0, 0, 0, NULL, NULL, NULL, NULL };
+            CHECK(GdipSaveImageToStream(bmp5, &enc_stm, &GP_CLSID_TIFF, &p_mf) == 0, "bmp5 start mf");
+            src_stm.throw_on_release = 1;
+            GpDisposeSehCtx dctx = { GdipDisposeImage, bmp5 };
+            struct seh_node sn = { seh_take_custom, 0 };
+            int caught = seh_call(call_gp_dispose_seh, &dctx, &sn);
+            CHECK(caught && sn.code == CUSTOM_SEH_CODE && enc_stm.refs == 1,
+                  "SIB-H16HC-2 ~GpBitmap dec->Release SEH leaked enc_stm (caught=%d enc_stm.refs=%ld want 1)",
+                  caught, (long)enc_stm.refs);
+            free(enc_stm.buf);
+        }
+    }
+    free(mf_tiff_bytes);
 
     GdiplusShutdown(tok);
 }

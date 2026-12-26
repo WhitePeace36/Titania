@@ -166,7 +166,7 @@ GpBitmap::~GpBitmap()
     if (own_buf) own_buf->release();
     free(lock_tmp);
     if (pbgra_buf) pbgra_buf->release();
-    if (dec) dec->Release();
+    IWICBitmapDecoder_ *d = dec; dec = nullptr;
     IStream_ *ss = src_stream; src_stream = nullptr;
     IWICBitmapEncoder_ *e = enc; enc = nullptr;
     IStream_ *es = enc_stream; enc_stream = nullptr;
@@ -175,6 +175,9 @@ GpBitmap::~GpBitmap()
     pthread_mutex_destroy(&pbgra_mu);
     tt::UnwindUndo es_undo(es, [](void *p) { if (p) tt::com_release_safe((IStream_ *)p); });
     tt::UnwindUndo e_undo(e, [](void *p) { if (p) static_cast<IWICBitmapEncoder_ *>(p)->Release(); });
+    tt::UnwindUndo ss_undo(ss, [](void *p) { if (p) tt::com_release_safe((IStream_ *)p); });
+    if (d) d->Release();
+    ss_undo.end();
     if (ss) tt::com_release_safe(ss);
     e_undo.end();
     if (e) e->Release();
@@ -1515,12 +1518,21 @@ GpStatus encode(GpBitmap *b, IStream_ *s, const GUID *clsid, const EncoderParame
                  (*codec->container == GUID_ContainerFormatTiff || *codec->container == GUID_ContainerFormatGif);
     if (SUCCEEDED(hr) && multi) {
         if (!tt::com_addref_safe(s)) return InvalidParameter;
-        refs.hold(s, [](void *p) { tt::com_release_safe((IStream_ *)p); });
-        close_enc(b);
-        refs.give(s);
+        IWICBitmapEncoder_ *old_e = nullptr;
+        IStream_ *old_es = nullptr;
+        {
+            tt::ScopedLock l(g_live_img_mu);
+            old_e = b->enc;
+            old_es = b->enc_stream;
+            b->enc = e;
+            b->enc_stream = s;
+            b->enc_container = *codec->container;
+        }
         refs.give(e);
-        tt::ScopedLock l(g_live_img_mu);
-        b->enc = e; b->enc_stream = s; b->enc_container = *codec->container;
+        tt::UnwindUndo old_es_undo(old_es, [](void *p) { if (p) tt::com_release_safe((IStream_ *)p); });
+        if (old_e) old_e->Release();
+        old_es_undo.end();
+        if (old_es) tt::com_release_safe(old_es);
         return Ok;
     }
     if (SUCCEEDED(hr)) hr = e->Commit();
