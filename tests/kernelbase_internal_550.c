@@ -636,8 +636,10 @@ static void test_base_misc(HMODULE kb, HMODULE k32)
         HANDLE tx = NULL;
         CHECK(pNtCrTx(&tx, 0x12003F, NULL, NULL, NULL, 0, 0, 0, NULL, NULL) == ST_SUCCESS_ && tx != NULL);
         CHECK(pMoveTx(f_cp1, f_mv, NULL, NULL, MOVEFILE_REPLACE_EXISTING, tx) == TRUE);
-        CHECK(GetFileAttributesW(f_mv) != INVALID_FILE_ATTRIBUTES);
+        /* Win11 26100 (run16/p12_sweep193_win26100_x64.tsv:391): isolated until commit */
+        CHECK(GetFileAttributesW(f_mv) == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_FILE_NOT_FOUND);
         CHECK(pNtCmTx(tx, TRUE) == ST_SUCCESS_);
+        CHECK(GetFileAttributesW(f_mv) != INVALID_FILE_ATTRIBUTES);
         CHECK(pMoveTx(f_mv, f_cp1, NULL, NULL, MOVEFILE_REPLACE_EXISTING, tx) == FALSE && GetLastError() == ERR_TX_NOT_ACTIVE_);
         CloseHandle(tx);
     }

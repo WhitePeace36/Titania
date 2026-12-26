@@ -25,6 +25,7 @@
 #include "util/rwlock.h"
 #include "util/byte_lock.h"
 #include "util/nosuspend.h"
+#include "util/handle_rights.h"
 #include "util/time64.h"
 #include "util/walk_module.h"
 #include "util/win_id.h"
@@ -539,7 +540,7 @@ static void scan_year(int year, year_offsets *y)
     y->bi = bi; y->bj = bj;
 }
 /* TIME_ZONE_ID_STANDARD (1) / DAYLIGHT (2) at time now of that year, TIME_ZONE_ID_UNKNOWN (0) without DST */
-static DWORD year_zone_id(const year_offsets &y, time_t now)
+static DWORD year_zone_id(const year_offsets &y, int64_t now)
 {
     if (y.bi == y.bj) return 0;
     long dst = y.off[y.bi];   /* a single change (a new offset): the old one is the daylight time, whatever its sign */
@@ -554,7 +555,7 @@ static DWORD zone_for_year_uncached(int year, TIME_ZONE_INFORMATION *tz, WCHAR *
     memset(tz, 0, sizeof *tz);
     year_offsets y; scan_year(year, &y);
     const long *off = y.off; const int64_t *beg = y.beg; const int bi = y.bi, bj = y.bj;
-    const DWORD id = year_zone_id(y, time(NULL));
+    const DWORD id = year_zone_id(y, tt_host_clock(CLOCK_REALTIME).sec);
     long first = off[bi], std_off = first, dst_off = first;
     int std_first = 0, std_last = 0, dst_first = 0, dst_last = 0;   /* the changes to each offset (0: none) */
     for (int k = bi + 1; k <= bj; k++) {
@@ -604,7 +605,7 @@ static DWORD zone_for_year_uncached(int year, TIME_ZONE_INFORMATION *tz, WCHAR *
 }
 /* the year's rules take a scan of the year (~370 localtime calls + ICU): programs that ask per log line
  * get the answer of the last minute for the same year and TZ; whether DST is on now is worked out each time */
-struct zone_cache { int year; time_t at; DWORD id; TIME_ZONE_INFORMATION tz; WCHAR key[128]; char tzenv[128]; };
+struct zone_cache { int year; int64_t at; DWORD id; TIME_ZONE_INFORMATION tz; WCHAR key[128]; char tzenv[128]; };
 static zone_cache zcache[2];
 static pthread_rwlock_t zcache_lock = PTHREAD_RWLOCK_INITIALIZER;
 /* the zone changed: every cache of it, together (bug: each was renewed at its own time, or never) */
@@ -705,7 +706,7 @@ static DWORD host_zone_id(void)
 {
     static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     static uint32_t gen; static int year = -1; static long off; static DWORD id;
-    time_t now = time(NULL); struct tm tm; localtime_r(&now, &tm);
+    int64_t now = tt_host_clock(CLOCK_REALTIME).sec; struct tm tm = {}; tt_localtime64(now, &tm);
     uint32_t g = __atomic_load_n(&tt_zone_changes, __ATOMIC_ACQUIRE);
     tt::ScopedLock l(lock);
     if (gen != g || year != tm.tm_year || off != tm.tm_gmtoff) {
@@ -719,7 +720,7 @@ static DWORD host_zone_id(void)
 static DWORD set_zone_id(const TIME_ZONE_INFORMATION &tz)
 {
     if (tz.StandardDate.wMonth == 0 || tz.DaylightDate.wMonth == 0) return 0 /* TIME_ZONE_ID_UNKNOWN */;
-    bool daylight; set_zone_offset(tz, time(NULL), &daylight);   /* (bug: whether the PC's zone has it now) */
+    bool daylight; set_zone_offset(tz, tt_host_clock(CLOCK_REALTIME).sec, &daylight);   /* (bug: whether the PC's zone has it now) */
     return daylight ? 2u /* TIME_ZONE_ID_DAYLIGHT */ : 1u /* TIME_ZONE_ID_STANDARD */;
 }
 /* What GetTimeZoneInformation returns, for the page (kuser.cpp) and NtQuerySystemInformation: without the zone's names, for
@@ -731,10 +732,10 @@ DWORD tt_tz_id_now(void)
     return zone_in_use(&tz) ? set_zone_id(tz) : host_zone_id();
 }
 static DWORD zone_for_year(int year, TIME_ZONE_INFORMATION *tz, WCHAR *key,
-                           const time_t *now_in = nullptr, const long *gmtoff_in = nullptr, const char *tz_env_in = nullptr)
+                           const int64_t *now_in = nullptr, const long *gmtoff_in = nullptr, const char *tz_env_in = nullptr)
 {
     const char *e = tz_env_in ? tz_env_in : host_zone_look();
-    time_t now = now_in ? *now_in : time(NULL);
+    int64_t now = now_in ? *now_in : tt_host_clock(CLOCK_REALTIME).sec;
     zone_cache hit = {};
     bool found = false;
     {
@@ -775,7 +776,7 @@ static void pack_tzi(const TIME_ZONE_INFORMATION &tz, uint8_t tzi[44])
  * Time Zones key, from the tzdata of now), the key, standard and daylight names */
 bool tt_tz_host_registry(uint8_t tzi[44], uint8_t years[][44], WCHAR key[128], WCHAR std_name[32], WCHAR dlt_name[32])
 {
-    time_t now = time(NULL); struct tm tm; localtime_r(&now, &tm);
+    int64_t now = tt_host_clock(CLOCK_REALTIME).sec; struct tm tm = {}; tt_localtime64(now, &tm);
     TIME_ZONE_INFORMATION tz;
     for (int y = TT_TZ_FIRST; y <= TT_TZ_LAST; y++) { zone_for_year_uncached(y, &tz, nullptr); pack_tzi(tz, years[y - TT_TZ_FIRST]); }
     zone_for_year(tm.tm_year + 1900, &tz, key, &now, &tm.tm_gmtoff);
@@ -813,7 +814,7 @@ void tt_zone_set(uint32_t kind, const void *zone)
     d.tz.StandardName[31] = d.tz.DaylightName[31] = d.TimeZoneKeyName[127] = 0;
     static_assert(sizeof d == sizeof z.zone, "DYNAMIC_TIME_ZONE_INFORMATION");
     memcpy(z.zone, &d, sizeof d);
-    time_t now = time(NULL); struct tm tm; localtime_r(&now, &tm);
+    int64_t now = tt_host_clock(CLOCK_REALTIME).sec; struct tm tm = {}; tt_localtime64(now, &tm);
     zone_for_year(tm.tm_year + 1900, &host, key, &now, &tm.tm_gmtoff);
     const bool own = same_zone(d.tz, host) && (kind == 1 || (!d.DynamicDaylightTimeDisabled && wcs_eq(d.TimeZoneKeyName, key)));
     z.kind = own ? 0 : kind; z.boot = tt_system_cookie();
@@ -843,7 +844,7 @@ static WINAPI DWORD tt_GetTimeZoneInformation(TIME_ZONE_INFORMATION *tz)
     tt_zone_look();
     if (tt_get_tz_override(tz)) return tt_tz_id_now();
     const char *tz_env = host_zone_look();
-    time_t now = time(NULL); struct tm tm; localtime_r(&now, &tm);
+    int64_t now = tt_host_clock(CLOCK_REALTIME).sec; struct tm tm = {}; tt_localtime64(now, &tm);
     return zone_for_year(tm.tm_year + 1900, tz, nullptr, &now, &tm.tm_gmtoff, tz_env);
 }
 static WINAPI DWORD tt_GetDynamicTimeZoneInformation(DYNAMIC_TIME_ZONE_INFORMATION *dtz)
@@ -855,7 +856,7 @@ static WINAPI DWORD tt_GetDynamicTimeZoneInformation(DYNAMIC_TIME_ZONE_INFORMATI
     if (tt_get_dtz_override(dtz)) return dtz->DynamicDaylightTimeDisabled ? 0 /* TIME_ZONE_ID_UNKNOWN */ : set_zone_id(dtz->tz);
     if (tt_get_tz_override(&dtz->tz)) return set_zone_id(dtz->tz);
     const char *tz_env = host_zone_look();
-    time_t now = time(NULL); struct tm tm; localtime_r(&now, &tm);
+    int64_t now = tt_host_clock(CLOCK_REALTIME).sec; struct tm tm = {}; tt_localtime64(now, &tm);
     return zone_for_year(tm.tm_year + 1900, &dtz->tz, dtz->TimeZoneKeyName, &now, &tm.tm_gmtoff, tz_env);
 }
 /* the rules for one year: the host zone's (dtz NULL, or its key name) from the host's tz database; another
@@ -1177,25 +1178,33 @@ static inline int wcsncmp_ci(const WCHAR *a, int la, const WCHAR *b, int lb, boo
     }
     return la < lb ? -1 : la > lb;
 }
-static inline bool peek_wchars(const WCHAR *s, int len)
+static WINAPI __attribute__((noinline)) bool peek_wchars_len_ms(const WCHAR *s, int len, int *out)
 {
+    if (len < 0) {
+        size_t n = 0;
+        if (!tt_safe_cwcsnlen(s, (size_t)INT_MAX, &n)) return false;
+        *out = (int)n;
+        return true;
+    }
     uint16_t u;
     if (!tt_peek_u16(s, &u)) return false;
-    if (len <= 1) return true;
-    size_t bytes = (size_t)len * sizeof(WCHAR);
-    for (size_t off = 4096; off < bytes; off += 4096) {
-        if (!tt_peek_u16((const char *)s + off, &u)) return false;
+    if (len > 1) {
+        size_t bytes = (size_t)len * sizeof(WCHAR);
+        for (size_t off = 4096; off < bytes; off += 4096) {
+            if (!tt_peek_u16((const char *)s + off, &u)) return false;
+        }
+        if (!tt_peek_u16(s + len - 1, &u)) return false;
     }
-    return tt_peek_u16(s + len - 1, &u);
+    *out = len;
+    return true;
 }
 static WINAPI TT_K32_NOSP int tt_CompareStringOrdinal(LPCWSTR a, int la, LPCWSTR b, int lb, BOOL ci)
 {
-    if (__builtin_expect(!a || !b || la < -1 || lb < -1 || !peek_wchars(a, la) || !peek_wchars(b, lb), 0)) {
+    if (__builtin_expect(!a || !b || la < -1 || lb < -1 ||
+                         !peek_wchars_len_ms(a, la, &la) || !peek_wchars_len_ms(b, lb, &lb), 0)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    if (la < 0) { int n = 0; while (a[n]) n++; la = n; }
-    if (lb < 0) { int n = 0; while (b[n]) n++; lb = n; }
     return wcsncmp_ci(a, la, b, lb, ci) + 2;
 }
 /* ntdll's single-character case mapping (CompareStringOrdinal's ignore-case is RtlUpcaseUnicodeChar) */
@@ -2034,8 +2043,13 @@ static WINAPI BOOL tt_GetProcessDEPPolicy(HANDLE h, DWORD *flags, BOOL *permanen
 {
     bool own = h == (HANDLE)(LONG_PTR)-1;
     if (!own) {
-        const auto o = tt::handle(h, TT_OBJ_PROCESS);
+        DWORD rights = 0;
+        const auto o = tt_ref_rights(h, TT_OBJ_PROCESS, &rights);
         if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+        if (!tt_rights_any(rights, 0x0400 /* PROCESS_QUERY_INFORMATION */)) {
+            tt_set_last_error(ERROR_ACCESS_DENIED);
+            return FALSE;
+        }
         own = tt_process_is_self(o.get());
     }
     /* Windows writes both outputs directly without a NULL guard, faulting with STATUS_ACCESS_VIOLATION (Win11 26100) */

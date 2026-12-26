@@ -22,6 +22,7 @@
 #include "util/reg_root.h"
 #include "util/sd_probe.h"
 #include "util/sid.h"
+#include "util/str_conv.h"
 #include "fingerprint.h"
 
 #include <algorithm>
@@ -3171,7 +3172,7 @@ static bool am_parse_pkg_id_a(const void *pkgId, PACKAGE_ID_A_KB2 &out_id,
             *err_out = (LONG)perr;
             return false;
         }
-        std::u16string pub_u16 = am_ascii_to_u16(pub_a);
+        std::u16string pub_u16 = tt_acp_to_u16(pub_a);
         if (pub_u16.size() < PKG_PUB_MIN_KB2 || pub_u16.size() > PKG_PUB_MAX_KB2) {
             *err_out = ERROR_INVALID_PARAMETER;
             return false;

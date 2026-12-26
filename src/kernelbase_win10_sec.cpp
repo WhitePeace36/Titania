@@ -337,12 +337,9 @@ struct MBI_KB1_ {
 
 static bool vquery_region(const void *addr, MBI_KB1_ *out)
 {
-    typedef SIZE_T (WINAPI *vq_t)(const void *, void *, SIZE_T);
-    static void *slot = nullptr;
-    auto fn = (vq_t)tt_cached_builtin(&slot, "kernel32", "VirtualQuery");
-    if (!fn) return false;
-    SaveLastError guard;
-    return fn(addr, out, sizeof *out) != 0;
+    SIZE_T ret = 0;
+    return tt_nt_query_virtual_memory_internal((HANDLE)(LONG_PTR)-1, (void *)addr, 0 /* MemoryBasicInformation */,
+                                               out, sizeof *out, &ret) >= 0 && ret >= sizeof *out;
 }
 
 static BOOL set_valid_call_targets_impl(HANDLE hProcess, void *VirtualAddress, SIZE_T RegionSize,
@@ -2100,14 +2097,19 @@ static WINAPI HANDLE tt_OpenDedicatedMemoryPartition(HANDLE hPartition, ULONG64 
 
 static WINAPI BOOL tt_QueryPartitionInformation(HANDLE hPartition, int infoClass, void *info, ULONG infoLen)
 {
-    (void)infoClass;
+    ULONG nt_cls;
+    if (infoClass == 0 /* MemoryPartitionInfo */) nt_cls = 0;
+    else if (infoClass == 1 /* MemoryPartitionDedicatedMemoryInfo */) nt_cls = 10;
+    else { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!hPartition) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (!info || !infoLen || !tt_mem_writable(info, infoLen)) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    tt_set_last_error(ERROR_INVALID_HANDLE);
-    return FALSE;
+    if (!info || !infoLen) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    typedef NTSTATUS (WINAPI *mp_t)(HANDLE, HANDLE, ULONG, void *, ULONG);
+    static void *s_mp = nullptr;
+    auto fn = (mp_t)tt_cached_builtin(&s_mp, "ntdll", "NtManagePartition");
+    if (!fn) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
+    NTSTATUS st = fn(hPartition, nullptr, nt_cls, info, infoLen);
+    if (st < 0) { tt_set_last_nt_error(st); return FALSE; }
+    return TRUE;
 }
 
 static WINAPI BOOL tt_CreateAppSiloToken(HANDLE hBaseToken, const void *appSiloSid, HANDLE *phNewToken)

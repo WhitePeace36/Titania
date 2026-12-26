@@ -13,6 +13,7 @@
 #include "titania.h"
 #include "console_session.h"
 #include "util/guest_probe.h"
+#include "util/guest_copy.h"
 #include "util/handle_rights.h"
 #include "util/host_move.h"
 #include "util/wow64_mirror.h"
@@ -71,7 +72,9 @@ bool copy_w(const std::string &s, WCHAR *out, DWORD n, DWORD *err_out = nullptr)
 {
     if (!out || n <= s.size()) { if (err_out) *err_out = ERROR_FILENAME_EXCED_RANGE_; return false; }
     if (!tt_mem_writable(out, (s.size() + 1) * sizeof(WCHAR))) { if (err_out) *err_out = ERROR_NOACCESS; return false; }
-    for (size_t i = 0; i <= s.size(); i++) out[i] = (WCHAR)(unsigned char)s[i];
+    std::vector<WCHAR> tmp(s.size() + 1);
+    for (size_t i = 0; i <= s.size(); i++) tmp[i] = (WCHAR)(unsigned char)s[i];
+    if (!tt_poke_copy(out, tmp.data(), tmp.size() * sizeof(WCHAR))) { if (err_out) *err_out = ERROR_NOACCESS; return false; }
     return true;
 }
 std::vector<std::string> all_volume_names()
@@ -99,17 +102,32 @@ static WINAPI HANDLE tt_FindFirstVolumeW(WCHAR *out, DWORD n)
     { tt::ScopedLock l(g_vol_lock); g_vol_iters.insert(it); }
     return (HANDLE)it;
 }
-static WINAPI BOOL tt_FindNextVolumeW(HANDLE h, WCHAR *out, DWORD n)
+static bool vol_peek_next(HANDLE h, int *out_idx, std::string *out_vol)
 {
-    if (!h || h == INVALID_HANDLE_VALUE) { tt_set_last_error(ERROR_INVALID_HANDLE_); return FALSE; }
+    if (!h || h == INVALID_HANDLE_VALUE) { tt_set_last_error(ERROR_INVALID_HANDLE_); return false; }
     std::vector<std::string> vols = all_volume_names();   /* gather outside g_vol_lock (may query registry) */
     vol_iter *it = (vol_iter *)h;
     tt::ScopedLock l(g_vol_lock);
-    if (!g_vol_iters.count(it) || it->magic != 0x564F4C49) { tt_set_last_error(ERROR_INVALID_HANDLE_); return FALSE; }
-    if (it->next >= (int)vols.size()) { tt_set_last_error(ERROR_NO_MORE_FILES_); return FALSE; }
+    if (!g_vol_iters.count(it) || it->magic != 0x564F4C49) { tt_set_last_error(ERROR_INVALID_HANDLE_); return false; }
+    if (it->next >= (int)vols.size()) { tt_set_last_error(ERROR_NO_MORE_FILES_); return false; }
+    *out_idx = it->next;
+    *out_vol = std::move(vols[(size_t)it->next]);
+    return true;
+}
+static void vol_advance(HANDLE h, int expected_idx)
+{
+    vol_iter *it = (vol_iter *)h;
+    tt::ScopedLock l(g_vol_lock);
+    if (g_vol_iters.count(it) && it->magic == 0x564F4C49 && it->next == expected_idx) it->next++;
+}
+static WINAPI BOOL tt_FindNextVolumeW(HANDLE h, WCHAR *out, DWORD n)
+{
+    int idx = 0;
+    std::string vol;
+    if (!vol_peek_next(h, &idx, &vol)) return FALSE;
     DWORD err = ERROR_FILENAME_EXCED_RANGE_;
-    if (!copy_w(vols[(size_t)it->next], out, n, &err)) { tt_set_last_error(err); return FALSE; }
-    it->next++;
+    if (!copy_w(vol, out, n, &err)) { tt_set_last_error(err); return FALSE; }
+    vol_advance(h, idx);
     return TRUE;
 }
 static WINAPI BOOL tt_FindVolumeClose(HANDLE h)
@@ -131,18 +149,24 @@ static WINAPI HANDLE tt_FindFirstVolumeA(char *out, DWORD n)
     if (h == INVALID_HANDLE_VALUE) return h;
     char *u = tt_w2acp(w, -1);
     size_t ulen = u ? strlen(u) : 0;
-    if (!u || !out || n <= ulen || !tt_mem_writable(out, ulen + 1)) { free(u); tt_FindVolumeClose(h); tt_set_last_error(ERROR_FILENAME_EXCED_RANGE_); return INVALID_HANDLE_VALUE; }
-    memcpy(out, u, ulen + 1); free(u);
+    if (!u || !out || n <= ulen) { free(u); tt_FindVolumeClose(h); tt_set_last_error(ERROR_FILENAME_EXCED_RANGE_); return INVALID_HANDLE_VALUE; }
+    if (!tt_mem_writable(out, ulen + 1) || !tt_poke_copy(out, u, ulen + 1)) { free(u); tt_FindVolumeClose(h); tt_set_last_error(ERROR_NOACCESS_); return INVALID_HANDLE_VALUE; }
+    free(u);
     return h;
 }
 static WINAPI BOOL tt_FindNextVolumeA(HANDLE h, char *out, DWORD n)
 {
-    WCHAR w[64];
-    if (!tt_FindNextVolumeW(h, w, 64)) return FALSE;
-    char *u = tt_w2acp(w, -1);
+    int idx = 0;
+    std::string vol;
+    if (!vol_peek_next(h, &idx, &vol)) return FALSE;
+    WCHAR *w = tt_u2w(vol.c_str(), -1);
+    char *u = w ? tt_w2acp(w, -1) : nullptr;
+    free(w);
     size_t ulen = u ? strlen(u) : 0;
-    if (!u || !out || n <= ulen || !tt_mem_writable(out, ulen + 1)) { free(u); tt_set_last_error(ERROR_FILENAME_EXCED_RANGE_); return FALSE; }
-    memcpy(out, u, ulen + 1); free(u);
+    if (!u || !out || n <= ulen) { free(u); tt_set_last_error(ERROR_FILENAME_EXCED_RANGE_); return FALSE; }
+    if (!tt_mem_writable(out, ulen + 1) || !tt_poke_copy(out, u, ulen + 1)) { free(u); tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+    free(u);
+    vol_advance(h, idx);
     return TRUE;
 }
 /* the mount points of a volume: one drive letter each, as a double-NUL-terminated list */
@@ -339,7 +363,8 @@ static WINAPI int tt__lclose(int f)
 static WINAPI DWORD tt_GetProcessIdOfThread(HANDLE h)
 {
     struct TBI { LONG ExitStatus; void *Teb; ULONG_PTR pid, tid, aff; LONG pr, bpr; } tbi = {};
-    if (tt_nt_query_info_thread_internal(h, 0, &tbi, sizeof tbi, nullptr) < 0) { tt_set_last_error(ERROR_INVALID_HANDLE_); return 0; }
+    NTSTATUS st = tt_nt_query_info_thread_internal(h, 0, &tbi, sizeof tbi, nullptr);
+    if (st < 0) { tt_set_last_nt_error(st); return 0; }
     return (DWORD)tbi.pid;
 }
 /* the system directory of a guest machine, named also when this system has none of its programs (Windows):
@@ -411,11 +436,29 @@ static WINAPI TT_NOSP ULONG tt_RtlSetLastWin32ErrorAndNtStatusFromNtStatus(NTSTA
 static WINAPI DWORD tt_RtlGetLastWin32Error(void) { return tt_get_last_error(); }
 /* the NTSTATUS behind the last error: RtlNtStatusToDosError records it in the TEB (LastStatusValue) */
 static WINAPI LONG tt_RtlGetLastNtStatus(void) { return TEB_FIELD(LONG, TT_64 ? 0x1250 : 0xBF4); }
+namespace {
+struct KeepLastError_ {
+    DWORD saved;
+    KeepLastError_() : saved(tt_get_last_error()) {}
+    ~KeepLastError_() { tt_set_last_error(saved); }
+};
+}
 static WINAPI LONG tt_RtlUnicodeToMultiByteSize(ULONG *bytes, const WCHAR *src, ULONG len)
 {
     if (!bytes) return (LONG)0xC000000D;                              /* STATUS_INVALID_PARAMETER */
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(bytes, sizeof *bytes, &pst)) return pst;
+    ULONG chars = len / 2;
+    if (!chars) {
+        if (!tt_poke(bytes, (ULONG)0)) return (LONG)0xC0000005u;
+        return 0;
+    }
+    if (!src || !tt_probe_read_range(src, (size_t)chars * sizeof(WCHAR), &pst))
+        return src ? pst : (LONG)0xC0000005u;
+    KeepLastError_ keep;
     typedef int (WINAPI *w2m_t)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *);
-    *bytes = len ? (ULONG)api<w2m_t>("kernel32", "WideCharToMultiByte")(0, 0, src, (int)(len / 2), nullptr, 0, nullptr, nullptr) : 0;
+    ULONG out = (ULONG)api<w2m_t>("kernel32", "WideCharToMultiByte")(0, 0, src, (int)chars, nullptr, 0, nullptr, nullptr);
+    if (!tt_poke(bytes, out)) return (LONG)0xC0000005u;
     return 0;
 }
 static WINAPI LONG tt_LdrDisableThreadCalloutsForDll(HMODULE m)
@@ -423,12 +466,17 @@ static WINAPI LONG tt_LdrDisableThreadCalloutsForDll(HMODULE m)
     /* a loaded module's exact base only, as DisableThreadLibraryCalls */
     if (!tt::with_module_by_addr(m, [m](tt_module *mod) { return mod && mod->base == (uint8_t *)m && (mod->refcount > 0 || mod->pinned); }))
         return (LONG)0xC0000135;          /* STATUS_DLL_NOT_FOUND */
+    KeepLastError_ keep;
     api<BOOL (WINAPI *)(HMODULE)>("kernel32", "DisableThreadLibraryCalls")(m);
     return 0;
 }
 static WINAPI LONG tt_LdrGetDllFullName(HMODULE m, USTRING_ *out)
 {
     if (!out) return (LONG)0xC000000D;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(out, sizeof *out, &pst)) return pst;
+    USTRING_ u{};
+    if (!tt_peek_copy(&u, out, sizeof u)) return (LONG)0xC0000005u;
     std::u16string path;
     bool found = false;
     if (m) {
@@ -443,14 +491,20 @@ static WINAPI LONG tt_LdrGetDllFullName(HMODULE m, USTRING_ *out)
     }
     if (!found) return (LONG)0xC0000135;
     size_t n = path.size() * 2;
-    if (out->MaximumLength < n + 2 || !out->Buffer) {
-        USHORT copy = out->Buffer ? (out->MaximumLength < n ? out->MaximumLength : (USHORT)n) : 0;
-        if (copy) memcpy(out->Buffer, path.c_str(), copy);
-        out->Length = copy;
+    if (u.MaximumLength < n + 2 || !u.Buffer) {
+        USHORT avail = u.Buffer ? (u.MaximumLength < n ? u.MaximumLength : (USHORT)n) : 0;
+        USHORT copy = (USHORT)(avail & ~1u);
+        if (copy) {
+            if (!tt_probe_write_range(u.Buffer, copy, &pst)) return pst;
+            if (!tt_poke_copy(u.Buffer, path.c_str(), copy)) return (LONG)0xC0000005u;
+        }
+        if (!tt_poke_copy(&out->Length, &copy, sizeof copy)) return (LONG)0xC0000005u;
         return (LONG)0xC0000023;   /* STATUS_BUFFER_TOO_SMALL */
     }
-    out->Length = (USHORT)n;
-    memcpy(out->Buffer, path.c_str(), n + 2);
+    if (!tt_probe_write_range(u.Buffer, n + 2, &pst)) return pst;
+    USHORT out_len = (USHORT)n;
+    if (!tt_poke_copy(u.Buffer, path.c_str(), n + 2) || !tt_poke_copy(&out->Length, &out_len, sizeof out_len))
+        return (LONG)0xC0000005u;
     return 0;
 }
 /* ---- DbgPrint: debug output, as ntdll's vDbgPrintExWithPrefixInternal does it ----
@@ -693,13 +747,15 @@ static WINAPI HANDLE tt_ReOpenFile(HANDLE h, DWORD acc, DWORD share, DWORD flags
     bool is_reg = !fstat(o->u.file.fd, &os) && S_ISREG(os.st_mode);
     int of = O_CLOEXEC | O_NOCTTY | (rd && wr ? O_RDWR : wr ? O_WRONLY : O_RDONLY) | (append ? O_APPEND : 0);
     if ((flags & 0x80000000u /* FILE_FLAG_WRITE_THROUGH */) && is_reg) of |= O_DSYNC;
-    int fd = open(p, of);
+    int fd;
+    do { fd = open(p, of); } while (fd < 0 && errno == EINTR);
     bool dsync_fallback = false;
     if (__builtin_expect(fd < 0 && errno == EINVAL && (of & O_DSYNC), 0)) {
-        fd = open(p, of & ~O_DSYNC);
+        do { fd = open(p, of & ~O_DSYNC); } while (fd < 0 && errno == EINTR);
         dsync_fallback = fd >= 0;
     }
-    if (fd < 0 && errno == EACCES && !rd && !wr) fd = open(p, O_CLOEXEC | O_PATH);   /* attributes only */
+    if (fd < 0 && errno == EACCES && !rd && !wr)
+        do { fd = open(p, O_CLOEXEC | O_PATH); } while (fd < 0 && errno == EINTR);   /* attributes only */
     if (fd < 0) { tt_set_last_error(tt_errno_to_win(errno)); return INVALID_HANDLE_VALUE; }
     tt_object *n = tt_object_new(TT_OBJ_FILE);
     if (!n) { close(fd); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY_); return INVALID_HANDLE_VALUE; }
@@ -886,7 +942,8 @@ void find_inode(const std::string &start_dir, const std::string &limit_root, dev
             q.pop_front();
 
             /* Allow symlinked roots at depth 0 (e.g. dosdevices/d:); never follow symlinks below. */
-            int fd = open(d.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | (depth ? O_NOFOLLOW : 0));
+            int fd;
+            do { fd = open(d.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | (depth ? O_NOFOLLOW : 0)); } while (fd < 0 && errno == EINTR);
             if (fd < 0) continue;
             struct stat dst;
             if (fstat(fd, &dst) || dst.st_dev != dev) { close(fd); continue; }
@@ -1072,12 +1129,42 @@ static WINAPI BOOL tt_FindNextFileNameW(HANDLE h, DWORD *len, WCHAR *name)
     if (!o || o->u.find.dirpath || !o->u.find.pattern) { tt_set_last_error(ERROR_INVALID_HANDLE_); return FALSE; }
     if (!len) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     if (!tt_mem_writable(len, sizeof *len)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+    DWORD avail = 0;
+    if (!tt_peek_copy(&avail, len, sizeof avail)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+
+    std::string cur;
     tt_obj_lock(o.get());
-    BOOL r = FALSE;
-    if (!o->u.find.pattern[0]) tt_set_last_error(ERROR_HANDLE_EOF_);
-    else r = take_link_name(o->u.find.pattern, len, name) ? TRUE : FALSE;
+    if (o->u.find.pattern[0]) cur.assign(o->u.find.pattern);
     tt_obj_unlock(o.get());
-    return r;
+    if (cur.empty()) { tt_set_last_error(ERROR_HANDLE_EOF_); return FALSE; }
+
+    WCHAR *w = tt_u2w(cur.c_str(), -1);
+    if (!w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY_); return FALSE; }
+    DWORD need = (DWORD)tt_wcslen(w) + 1;
+    if (avail < need || !name) {
+        free(w);
+        if (!tt_poke_copy(len, &need, sizeof need)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+        tt_set_last_error(ERROR_MORE_DATA_);
+        return FALSE;
+    }
+    if (!tt_mem_writable(name, (size_t)need * sizeof(WCHAR)) ||
+        !tt_poke_copy(name, w, (size_t)need * sizeof(WCHAR)) ||
+        !tt_poke_copy(len, &need, sizeof need)) {
+        free(w);
+        tt_set_last_error(ERROR_NOACCESS_);
+        return FALSE;
+    }
+    free(w);
+
+    tt_obj_lock(o.get());
+    char *list = o->u.find.pattern;
+    if (list && !strcmp(list, cur.c_str())) {
+        size_t l = strlen(list) + 1, rest = l;
+        while (list[rest]) rest += strlen(list + rest) + 1;
+        memmove(list, list + l, rest + 1 - l);
+    }
+    tt_obj_unlock(o.get());
+    return TRUE;
 }
 /* WinExec: CreateProcess with the show command; 33 on success, else the error (below 32), as Windows */
 static WINAPI UINT tt_WinExec(const char *cmd, UINT show)

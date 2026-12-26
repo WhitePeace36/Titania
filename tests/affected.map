@@ -14228,3 +14228,15 @@ src/cfgmgr32_ext.cpp                 ^test_h14l_nethw_1440\b
 src/dirwatch.cpp                     ^test_h14l_nethw_1440\b
 src/wnf.cpp                          ^test_h14l_nethw_1440\b
 tests/test_h14l_nethw_1440.c         ^test_h14l_nethw_1440\b
+# test_h14h_k32_1440: Hunt-14 P4B kernel32/kernelbase batch (H14H-4/7..10/13/14/23..29/31..34/37/39..42)
+src/kernel32.cpp                     ^test_h14h_k32_1440\b
+src/kernel32_ext.cpp                 ^test_h14h_k32_1440\b
+src/kernel32_more.cpp                ^test_h14h_k32_1440\b
+src/kernel32_sysinfo.cpp             ^test_h14h_k32_1440\b
+src/kernel32_p3_ext.cpp              ^test_h14h_k32_1440\b
+src/kernel32_win10_txf.cpp           ^test_h14h_k32_1440\b
+src/kernelbase_internal_ext.cpp      ^test_h14h_k32_1440\b
+src/kernelbase_appmodel_ext.cpp      ^test_h14h_k32_1440\b
+src/kernelbase_state_ext.cpp         ^test_h14h_k32_1440\b
+src/kernelbase_win10_sec.cpp         ^test_h14h_k32_1440\b
+tests/test_h14h_k32_1440.c           ^test_h14h_k32_1440\b

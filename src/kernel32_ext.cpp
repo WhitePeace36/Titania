@@ -20,6 +20,8 @@
 #include "util/service_profile.h"
 #include "util/acp_cut.h"
 #include "util/code_ptr.h"
+#include "util/guest_copy.h"
+#include "util/unwind_undo.h"
 #include "util/dos_device.h"
 #include "util/ldr_walk.h"
 #include "util/locked_copy.h"
@@ -773,17 +775,20 @@ static WINAPI DWORD tt_GetDllDirectoryA(DWORD len, char *buf)
 {
     const dll_dir_text text = tt::locked_copy(set_dll_dir_lock, set_dll_dir);
     char *a = tt_w2acp(text.s, -1);
-    size_t n = a ? strlen(a) : 0;
-    DWORD r;
-    if (len < n + 1) { if (buf && len) buf[0] = 0; r = (DWORD)n + 1; }
-    else {
-        memcpy(buf, a ? a : "", n + 1);
-        /* the whole path is copied, but a trailing backslash is not counted (Win8 and later, Win11 26100; Wine's
-         * kernel32 module.c 965 marks it broken). shortcut: seen for the exact-size buffer only, larger ones assumed alike */
-        r = (DWORD)(n && a[n - 1] == '\\' ? n - 1 : n);
+    char abuf[4096];
+    size_t n = 0;
+    if (a) {
+        n = strlen(a);
+        if (n >= sizeof abuf) n = sizeof abuf - 1;
+        memcpy(abuf, a, n);
+        free(a);
     }
-    free(a);
-    return r;
+    abuf[n] = 0;
+    if (len < n + 1) { if (buf && len) buf[0] = 0; return (DWORD)n + 1; }
+    memcpy(buf, abuf, n + 1);
+    /* the whole path is copied, but a trailing backslash is not counted (Win8 and later, Win11 26100; Wine's
+     * kernel32 module.c 965 marks it broken). shortcut: seen for the exact-size buffer only, larger ones assumed alike */
+    return (DWORD)(n && abuf[n - 1] == '\\' ? n - 1 : n);
 }
 
 /* ------------------------------------------------------------------ PSS walk markers
@@ -813,7 +818,7 @@ static WINAPI DWORD tt_PssWalkMarkerCreate(const pss_allocator *a, pss_marker **
         tt::AppCall app;
         m = (pss_marker *)a_copy.alloc(a_copy.ctx, sizeof *m);
     } else {
-        m = (pss_marker *)malloc(sizeof *m);
+        m = (pss_marker *)tt_heap_alloc(sizeof *m, true);
     }
     if (!m) return ERROR_NOT_ENOUGH_MEMORY;
     m->pos = 0; m->own = !a;
@@ -843,7 +848,7 @@ static WINAPI DWORD tt_PssWalkMarkerFree(pss_marker *m)
         }
     }
     if (own) {
-        free(m);
+        tt_heap_free(m);
     } else if (tt_code_callable((const void *)a.free)) {
         tt::AppCall app;
         a.free(a.ctx, m);
@@ -984,6 +989,44 @@ static_assert(offsetof(PSS_HANDLE_ENTRY_, TypeSpecificInformation.Section.Maximu
 static_assert(sizeof(PSS_THREAD_ENTRY_) == (TT_64 ? 120 : 92), "PSS_THREAD_ENTRY");
 static_assert(offsetof(PSS_THREAD_ENTRY_, ContextRecord) == (TT_64 ? 112 : 88), "PSS_THREAD_ENTRY.ContextRecord");
 
+struct PssGuestArena {
+    std::vector<uint8_t *> chunks;
+    uint8_t *cur = nullptr;
+    size_t rem = 0;
+    void *alloc(size_t n, size_t align = 16) {
+        if (!n) n = 1;
+        uintptr_t p = cur ? ((uintptr_t)cur + align - 1) & ~(align - 1) : 0;
+        size_t pad = cur ? (size_t)(p - (uintptr_t)cur) : 0;
+        if (!cur || rem < pad + n) {
+            size_t csz = std::max<size_t>(16384, n + align);
+            uint8_t *buf = (uint8_t *)tt_heap_alloc(csz, false);
+            if (!buf) return nullptr;
+            chunks.push_back(buf);
+            cur = buf; rem = csz;
+            p = ((uintptr_t)cur + align - 1) & ~(align - 1);
+            pad = (size_t)(p - (uintptr_t)cur);
+        }
+        cur += pad + n; rem -= pad + n;
+        return (void *)p;
+    }
+    CONTEXT *copy_context(const CONTEXT &c) {
+        CONTEXT *out = (CONTEXT *)alloc(sizeof(CONTEXT), alignof(CONTEXT));
+        if (out) memcpy(out, &c, sizeof c);
+        return out;
+    }
+    const WCHAR *copy_wstr(const WCHAR *s, WORD *byte_len) {
+        size_t n = s ? tt_wcslen(s) : 0;
+        if (n > 0x7FFEu) n = 0x7FFEu;
+        WCHAR *out = (WCHAR *)alloc((n + 1) * sizeof(WCHAR), sizeof(WCHAR));
+        if (!out) { *byte_len = 0; return nullptr; }
+        if (n) memcpy(out, s, n * sizeof(WCHAR));
+        out[n] = 0;
+        *byte_len = (WORD)(n * sizeof(WCHAR));
+        return out;
+    }
+    ~PssGuestArena() { for (uint8_t *b : chunks) tt_heap_free(b); }
+};
+
 struct pss_snapshot {
     DWORD flags = 0;
     DWORD pid = 0;
@@ -992,10 +1035,9 @@ struct pss_snapshot {
     PSS_PROCESS_INFORMATION_ proc = {};
     PSS_PERFORMANCE_COUNTERS_ perf = {};
     std::vector<PSS_THREAD_ENTRY_> threads;
-    std::deque<CONTEXT> contexts;
     std::vector<PSS_HANDLE_ENTRY_> handles;
     std::vector<PSS_VA_SPACE_ENTRY_> va_regions;
-    std::deque<std::u16string> strings;
+    PssGuestArena arena;
 };
 
 static void pss_snapshot_destroy(void *p)
@@ -1191,10 +1233,11 @@ static WINAPI DWORD tt_PssCaptureSnapshot(HANDLE hp, DWORD flags, DWORD ctx_flag
                         }
                     }
                     if (ctx_ok) {
-                        s->contexts.push_back(c);
-                        e.SizeOfContextRecord = (WORD)sizeof(CONTEXT);
-                        e.ContextRecord = &s->contexts.back();
-                        s->has_thread_ctx = true;
+                        if (CONTEXT *gc = s->arena.copy_context(c)) {
+                            e.SizeOfContextRecord = (WORD)sizeof(CONTEXT);
+                            e.ContextRecord = gc;
+                            s->has_thread_ctx = true;
+                        }
                     }
                 }
                 s->threads.push_back(e);
@@ -1263,17 +1306,13 @@ static WINAPI DWORD tt_PssCaptureSnapshot(HANDLE hp, DWORD flags, DWORD ctx_flag
                 case TT_OBJ_IOCP:      e.ObjectType = 0; tname = u"IoCompletion"; break;
                 default:               e.ObjectType = 0; tname = u"Unknown"; break;
                 }
-                s->strings.emplace_back(tname);
-                e.TypeName = (const WCHAR *)s->strings.back().c_str();
-                e.TypeNameLength = (WORD)(s->strings.back().size() * 2);
+                e.TypeName = s->arena.copy_wstr((const WCHAR *)tname, &e.TypeNameLength);
                 if ((flags & PSS_CAPTURE_HANDLE_NAME_) && o->name && o->name[0]) {
                     WCHAR *wn = tt_u2w(o->name, -1);
                     if (wn) {
-                        s->strings.emplace_back((const char16_t *)wn);
+                        e.ObjectName = s->arena.copy_wstr(wn, &e.ObjectNameLength);
                         free(wn);
-                        e.ObjectName = (const WCHAR *)s->strings.back().c_str();
-                        e.ObjectNameLength = (WORD)(s->strings.back().size() * 2);
-                        e.Flags |= 0x02 /* PSS_HANDLE_HAVE_NAME */;
+                        if (e.ObjectName) e.Flags |= 0x02 /* PSS_HANDLE_HAVE_NAME */;
                     }
                 }
                 if (flags & PSS_CAPTURE_HANDLE_TYPE_) {
@@ -1380,16 +1419,15 @@ static WINAPI DWORD tt_PssCaptureSnapshot(HANDLE hp, DWORD flags, DWORD ctx_flag
                 e.Protect = m.Protect;
                 e.Type = m.Type;
                 if ((flags & PSS_CAPTURE_VA_SPACE_SEC_) && is_self && m.Type == 0x1000000 /* MEM_IMAGE */) {
+                    std::u16string mpath;
                     tt::with_module_by_addr(m.BaseAddress, [&](tt_module *mod) {
                         if (!mod) return;
                         e.ImageBase = mod->base;
                         e.SizeOfImage = (DWORD)mod->size;
-                        if (mod->win_path) {
-                            s->strings.emplace_back((const char16_t *)mod->win_path);
-                            e.MappedFileName = (const WCHAR *)s->strings.back().c_str();
-                            e.MappedFileNameLength = (WORD)(s->strings.back().size() * 2);
-                        }
+                        if (mod->win_path) mpath.assign((const char16_t *)mod->win_path);
                     });
+                    if (!mpath.empty())
+                        e.MappedFileName = s->arena.copy_wstr((const WCHAR *)mpath.c_str(), &e.MappedFileNameLength);
                 }
                 s->va_regions.push_back(e);
             }
@@ -1801,13 +1839,16 @@ static WINAPI HANDLE tt_CreateToolhelp32Snapshot(DWORD flags, DWORD pid)
         K32(gph, gph_t, "GetProcessHeaps");
         DWORD n = gph ? gph(0, NULL) : 0;
         if (n) {
-            std::vector<HANDLE> hs((size_t)n + 16);
-            DWORD got = gph((DWORD)hs.size(), hs.data());
-            for (int tries = 0; tries < 8 && got > hs.size(); tries++) {
-                hs.resize((size_t)got + 16);
-                got = gph((DWORD)hs.size(), hs.data());
+            size_t cap = (size_t)n + 16;
+            HANDLE *hs = (HANDLE *)tt_heap_alloc(cap * sizeof(HANDLE), false);
+            DWORD got = hs ? gph((DWORD)cap, hs) : 0;
+            for (int tries = 0; tries < 8 && hs && got > cap; tries++) {
+                tt_heap_free(hs);
+                cap = (size_t)got + 16;
+                hs = (HANDLE *)tt_heap_alloc(cap * sizeof(HANDLE), false);
+                got = hs ? gph((DWORD)cap, hs) : 0;
             }
-            if (got > hs.size()) got = 0;
+            if (!hs || got > cap) got = 0;
             if (got) {
                 s->heaps = (HEAPLIST32_ *)calloc(got, sizeof *s->heaps);
                 if (s->heaps) {
@@ -1820,6 +1861,7 @@ static WINAPI HANDLE tt_CreateToolhelp32Snapshot(DWORD flags, DWORD pid)
                     }
                 }
             }
+            if (hs) tt_heap_free(hs);
         }
     }
     extern LONG tt_proclist_base_priority(const tt_procinfo &p);
@@ -3013,32 +3055,57 @@ static WINAPI DWORD tt_K32GetDeviceDriverBaseNameW(void *base, WCHAR *buf, DWORD
 static WINAPI DWORD tt_K32GetDeviceDriverBaseNameA(void *base, char *buf, DWORD len) { return device_driver_name_a(base, buf, len, true); }
 static WINAPI DWORD tt_K32GetDeviceDriverFileNameW(void *base, WCHAR *buf, DWORD len) { return device_driver_name_w(base, buf, len, false); }
 static WINAPI DWORD tt_K32GetDeviceDriverFileNameA(void *base, char *buf, DWORD len) { return device_driver_name_a(base, buf, len, false); }
+static void undo_k32_guest_heap(void *p) { if (p) tt_heap_free(p); }
 static WINAPI BOOL tt_K32EnumPageFilesW(BOOL (WINAPI *cb)(void *, ENUM_PAGE_FILE_INFORMATION_ *, const WCHAR *), void *ctx)
 {
     if (!cb) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (!tt_code_callable((const void *)cb)) return set_error_ret(ERROR_NOACCESS, FALSE);
     struct sysinfo si;
     if (!sysinfo(&si) && si.totalswap > 0) {
         uint64_t unit = si.mem_unit ? si.mem_unit : 1;
         uint64_t total_pg = (uint64_t)si.totalswap * unit / 4096;
         uint64_t used_swap = si.totalswap > si.freeswap ? (uint64_t)(si.totalswap - si.freeswap) : 0;
         uint64_t used_pg = used_swap * unit / 4096;
-        ENUM_PAGE_FILE_INFORMATION_ info = { sizeof info, 0, (SIZE_T)total_pg, (SIZE_T)used_pg, (SIZE_T)used_pg };
-        static const WCHAR pf[] = { 'C', ':', '\\', 'p', 'a', 'g', 'e', 'f', 'i', 'l', 'e', '.', 's', 'y', 's', 0 };
-        cb(ctx, &info, pf);
+        struct EpfScratchW { ENUM_PAGE_FILE_INFORMATION_ info; WCHAR pf[16]; };
+        tt::GuestScratch<EpfScratchW> sc;
+        if (!sc) return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, FALSE);
+        sc->info = { sizeof(ENUM_PAGE_FILE_INFORMATION_), 0, (SIZE_T)total_pg, (SIZE_T)used_pg, (SIZE_T)used_pg };
+        static const WCHAR pf[16] = { 'C', ':', '\\', 'p', 'a', 'g', 'e', 'f', 'i', 'l', 'e', '.', 's', 'y', 's', 0 };
+        memcpy(sc->pf, pf, sizeof pf);
+        tt::UnwindUndo undo(sc.heap ? (void *)sc.get() : nullptr, undo_k32_guest_heap, true);
+        BOOL ok;
+        {
+            tt::AppCall app;
+            ok = cb(ctx, &sc->info, sc->pf) ? TRUE : FALSE;
+        }
+        undo.end();
+        return ok;
     }
     return TRUE;
 }
 static WINAPI BOOL tt_K32EnumPageFilesA(BOOL (WINAPI *cb)(void *, ENUM_PAGE_FILE_INFORMATION_ *, const char *), void *ctx)
 {
     if (!cb) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (!tt_code_callable((const void *)cb)) return set_error_ret(ERROR_NOACCESS, FALSE);
     struct sysinfo si;
     if (!sysinfo(&si) && si.totalswap > 0) {
         uint64_t unit = si.mem_unit ? si.mem_unit : 1;
         uint64_t total_pg = (uint64_t)si.totalswap * unit / 4096;
         uint64_t used_swap = si.totalswap > si.freeswap ? (uint64_t)(si.totalswap - si.freeswap) : 0;
         uint64_t used_pg = used_swap * unit / 4096;
-        ENUM_PAGE_FILE_INFORMATION_ info = { sizeof info, 0, (SIZE_T)total_pg, (SIZE_T)used_pg, (SIZE_T)used_pg };
-        cb(ctx, &info, "C:\\pagefile.sys");
+        struct EpfScratchA { ENUM_PAGE_FILE_INFORMATION_ info; char pf[16]; };
+        tt::GuestScratch<EpfScratchA> sc;
+        if (!sc) return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, FALSE);
+        sc->info = { sizeof(ENUM_PAGE_FILE_INFORMATION_), 0, (SIZE_T)total_pg, (SIZE_T)used_pg, (SIZE_T)used_pg };
+        memcpy(sc->pf, "C:\\pagefile.sys", 16);
+        tt::UnwindUndo undo(sc.heap ? (void *)sc.get() : nullptr, undo_k32_guest_heap, true);
+        BOOL ok;
+        {
+            tt::AppCall app;
+            ok = cb(ctx, &sc->info, sc->pf) ? TRUE : FALSE;
+        }
+        undo.end();
+        return ok;
     }
     return TRUE;
 }
@@ -3098,19 +3165,24 @@ static WINAPI BOOL tt_K32GetWsChangesEx(HANDLE p, PSAPI_WS_WATCH_INFORMATION_EX_
     if (!tt_mem_writable(info, buf_sz)) return set_error_ret(ERROR_NOACCESS, FALSE);
     if (!is_self) return set_error_ret(ERROR_NO_MORE_ITEMS, FALSE);
     std::vector<WsWatchEntry_> drained;
+    DWORD need_cb = 0;
     {
         tt::ScopedLock l(g_ws_watch_lk);
         if (g_ws_watch_count) {
             size_t cap = buf_sz / sizeof *info;
             size_t take = std::min<size_t>(g_ws_watch_count, cap > 1 ? cap - 1 : 0);
             if (!take) {
-                *cb = (DWORD)((g_ws_watch_count + 1) * sizeof *info);
-                return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE);
+                need_cb = (DWORD)((g_ws_watch_count + 1) * sizeof *info);
+            } else {
+                drained.assign(g_ws_watch_ring, g_ws_watch_ring + take);
+                memmove(g_ws_watch_ring, g_ws_watch_ring + take, (g_ws_watch_count - take) * sizeof(WsWatchEntry_));
+                g_ws_watch_count -= take;
             }
-            drained.assign(g_ws_watch_ring, g_ws_watch_ring + take);
-            memmove(g_ws_watch_ring, g_ws_watch_ring + take, (g_ws_watch_count - take) * sizeof(WsWatchEntry_));
-            g_ws_watch_count -= take;
         }
+    }
+    if (need_cb) {
+        if (!tt_poke(cb, need_cb)) return set_error_ret(ERROR_NOACCESS, FALSE);
+        return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE);
     }
     if (drained.empty()) return set_error_ret(ERROR_NO_MORE_ITEMS, FALSE);
     for (size_t i = 0; i < drained.size(); i++) {
@@ -5164,6 +5236,11 @@ static WINAPI BOOL tt_GetProcessInformation(HANDLE p, int cls, void *info, DWORD
     if (cls == 11 /* ProcessMaxOverridePrefetchParameter */) {
         if (size != 4u) return set_error_ret(ERROR_BAD_LENGTH, FALSE);
         if (!TT_64 || !info) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+        if (p != (HANDLE)(LONG_PTR)-1) {
+            DWORD rights = 0;
+            if (!tt_ref_rights(p, TT_OBJ_PROCESS, &rights)) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
+            if (!tt_rights_any(rights, 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION */)) return set_error_ret(ERROR_ACCESS_DENIED, FALSE);
+        }
         if (!tt_mem_writable(info, size)) return set_error_ret(ERROR_NOACCESS, FALSE);
         *(DWORD *)info = 1u;
         return TRUE;
@@ -5626,10 +5703,22 @@ TT_EXPORTS("psapi", psapi_more, { "GetMappedFileNameW", (void *)tt_K32GetMappedF
 /* FIND_STARTSWITH 0x100000, FIND_ENDSWITH 0x200000, FIND_FROMSTART 0x400000, FIND_FROMEND 0x800000 */
 static WINAPI int tt_FindStringOrdinal(DWORD flags, const WCHAR *src, int ns, const WCHAR *val, int nv, BOOL ci)
 {
-    if (!src || !val || ns < -1 || nv < -1 || !tt_mem_readable(src, sizeof(WCHAR)) || !tt_mem_readable(val, sizeof(WCHAR)))
+    if (!src || !val || ns < -1 || nv < -1)
         return set_error_ret(ERROR_INVALID_PARAMETER, -1);
-    if (ns < 0) ns = (int)tt_wcslen(src);
-    if (nv < 0) nv = (int)tt_wcslen(val);
+    if (ns < 0) {
+        size_t n = 0;
+        if (!tt_safe_cwcsnlen(src, (size_t)INT_MAX, &n)) return set_error_ret(ERROR_INVALID_PARAMETER, -1);
+        ns = (int)n;
+    } else if (!tt_mem_readable(src, ns ? (size_t)ns * sizeof(WCHAR) : sizeof(WCHAR))) {
+        return set_error_ret(ERROR_INVALID_PARAMETER, -1);
+    }
+    if (nv < 0) {
+        size_t n = 0;
+        if (!tt_safe_cwcsnlen(val, (size_t)INT_MAX, &n)) return set_error_ret(ERROR_INVALID_PARAMETER, -1);
+        nv = (int)n;
+    } else if (!tt_mem_readable(val, nv ? (size_t)nv * sizeof(WCHAR) : sizeof(WCHAR))) {
+        return set_error_ret(ERROR_INVALID_PARAMETER, -1);
+    }
     DWORD mode = flags & 0xF00000;
     if (flags & ~0xF00000u || (mode & (mode - 1))) return set_error_ret(ERROR_INVALID_FLAGS, -1);
     if (!mode) mode = 0x400000;
@@ -6314,8 +6403,9 @@ static WINAPI BOOL tt_GetSystemPowerStatus(BYTE *st)
  * in the registration's slot, which stays allocated */
 namespace {
 struct pguid { DWORD a; WORD b, c; BYTE d[8]; };
-struct power_reg { bool used, ending, suspend; uint32_t listener; tt_power_setting setting; };
+struct power_reg { bool used, ending, suspend; uint32_t listener; };
 power_reg power_regs[256];
+tt_power_setting *power_settings;
 pthread_mutex_t power_lock = PTHREAD_MUTEX_INITIALIZER;
 constexpr uintptr_t power_base = 0x5D000;
 const pguid balanced_scheme = { 0x381b4222, 0xf694, 0x41f0, { 0x96, 0x85, 0xff, 0x5b, 0xb2, 0x60, 0xdf, 0x2e } };
@@ -6354,6 +6444,19 @@ namespace {
 /* `sub`: a callback instead of the window */
 HANDLE power_register(const pguid *setting, HANDLE recipient, const tt_power_subscribe *sub, tt_power_setting **slot)
 {
+    tt_power_setting *arr = __atomic_load_n(&power_settings, __ATOMIC_ACQUIRE);
+    if (!arr) {
+        tt_power_setting *fresh = (tt_power_setting *)tt_heap_alloc(256 * sizeof(tt_power_setting), true);
+        if (!fresh) return nullptr;
+        tt_power_setting *discard = nullptr;
+        {
+            tt::ScopedLock l(power_lock);
+            if (!power_settings) __atomic_store_n(&power_settings, fresh, __ATOMIC_RELEASE);
+            else discard = fresh;
+            arr = power_settings;
+        }
+        if (discard) tt_heap_free(discard);
+    }
     int i = 0;
     uint32_t id;
     {
@@ -6363,7 +6466,7 @@ HANDLE power_register(const pguid *setting, HANDLE recipient, const tt_power_sub
         power_regs[i].used = true; power_regs[i].suspend = !setting;
         id = power_regs[i].listener = recipient ? tt_power_new_id() : 0;
     }
-    *slot = &power_regs[i].setting;
+    *slot = &arr[i];
     if (id) tt_power_listen(id, setting, sub ? nullptr : (HWND)recipient, sub ? nullptr : *slot, sub);
     return (HANDLE)(power_base + (uintptr_t)i * 4);
 }

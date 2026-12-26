@@ -888,8 +888,12 @@ static WINAPI NTSTATUS tt_PcwIsNotifierAlive(HANDLE h_notifier, BOOLEAN *p_is_al
     NTSTATUS st = ST_SUCCESS_;
     if (!tt_probe_write_range(p_is_alive, sizeof(*p_is_alive), &st)) return st;
 
-    tt::ScopedLock lk(g_pcw_mu);
-    *p_is_alive = n->alive ? 1 : 0;
+    BOOLEAN alive = 0;
+    {
+        tt::ScopedLock lk(g_pcw_mu);
+        alive = n->alive ? 1 : 0;
+    }
+    if (!tt_poke_copy(p_is_alive, &alive, sizeof alive)) return ST_ACCESS_VIOLATION_;
     return ST_SUCCESS_;
 }
 
@@ -987,28 +991,34 @@ static WINAPI NTSTATUS tt_PcwReadNotificationData(HANDLE h_notifier, void *buffe
 
     PcwNotifPacket pkt;
     size_t need = 0u;
+    NTSTATUS res = ST_SUCCESS_;
     {
         tt::ScopedLock lk(g_pcw_mu);
         if (n->pending.empty()) {
-            if (bytes_returned) *bytes_returned = 0u;
-            return ST_NO_MORE_ENTRIES_;
+            res = ST_NO_MORE_ENTRIES_;
+        } else {
+            const PcwNotifPacket &front = n->pending.front();
+            need = sizeof(ULONG) + front.payload.size();
+            if (buffer_size < need || !buffer) {
+                res = ST_BUFFER_TOO_SMALL_;
+            } else {
+                pkt = std::move(n->pending.front());
+                n->pending.pop_front();
+                if (n->in_flight.size() < MAX_PCW_NOTIF_QUEUE_) n->in_flight.insert(pkt.id);
+            }
         }
-        const PcwNotifPacket &front = n->pending.front();
-        need = sizeof(ULONG) + front.payload.size();
-        if (buffer_size < need || !buffer) {
-            if (bytes_returned) *bytes_returned = (ULONG)need;
-            return ST_BUFFER_TOO_SMALL_;
-        }
-        pkt = std::move(n->pending.front());
-        n->pending.pop_front();
-        if (n->in_flight.size() < MAX_PCW_NOTIF_QUEUE_) n->in_flight.insert(pkt.id);
+    }
+    if (res != ST_SUCCESS_) {
+        ULONG out_sz = (res == ST_BUFFER_TOO_SMALL_) ? (ULONG)need : 0u;
+        if (bytes_returned && !tt_poke(bytes_returned, out_sz)) return ST_ACCESS_VIOLATION_;
+        return res;
     }
 
-    memcpy(buffer, &pkt.id, sizeof(ULONG));
-    if (!pkt.payload.empty()) {
-        memcpy((uint8_t *)buffer + sizeof(ULONG), pkt.payload.data(), pkt.payload.size());
+    if (!tt_poke_copy(buffer, &pkt.id, sizeof(ULONG)) ||
+        (!pkt.payload.empty() && !tt_poke_copy((uint8_t *)buffer + sizeof(ULONG), pkt.payload.data(), pkt.payload.size())) ||
+        (bytes_returned && !tt_poke(bytes_returned, (ULONG)need))) {
+        return ST_ACCESS_VIOLATION_;
     }
-    if (bytes_returned) *bytes_returned = (ULONG)need;
     return ST_SUCCESS_;
 }
 
@@ -1514,16 +1524,23 @@ static BOOL check_appcompat_cache_impl(LPCWSTR app_name, HANDLE file_handle,
         return FALSE;
     }
     std::u16string key = to_upper_u16(name);
-    tt::ScopedLock lk(g_ac_mu);
-    auto it = g_ac_cache.find(key);
-    if (it != g_ac_cache.end()) {
-        if (pdw_reason) *pdw_reason = it->second;
-        auto o = std::find(g_ac_order.begin(), g_ac_order.end(), key);   /* LRU: most recent last */
-        if (o != g_ac_order.end()) std::rotate(o, o + 1, g_ac_order.end());
-        return TRUE;
+    BOOL found = FALSE;
+    ULONG reason = 0u;
+    {
+        tt::ScopedLock lk(g_ac_mu);
+        auto it = g_ac_cache.find(key);
+        if (it != g_ac_cache.end()) {
+            reason = it->second;
+            auto o = std::find(g_ac_order.begin(), g_ac_order.end(), key);   /* LRU: most recent last */
+            if (o != g_ac_order.end()) std::rotate(o, o + 1, g_ac_order.end());
+            found = TRUE;
+        }
     }
-    if (pdw_reason) *pdw_reason = 0u;
-    return FALSE;
+    if (pdw_reason && !tt_poke(pdw_reason, reason)) {
+        tt_set_last_error(ERR_NOACCESS_);
+        return FALSE;
+    }
+    return found;
 }
 
 static WINAPI BOOL tt_BaseCheckAppcompatCache(LPCWSTR app_name, HANDLE file_handle,
@@ -2052,14 +2069,14 @@ static WINAPI BOOL tt_MoveFileWithProgressTransactedW(LPCWSTR existing_name, LPC
         tt_set_last_error(ERR_NOACCESS_);
         return FALSE;
     }
-    static void *s_mfp = nullptr;
-    auto fn = cached_fn<BOOL (WINAPI *)(LPCWSTR, LPCWSTR, void *, void *, DWORD)>(
-        &s_mfp, "kernel32", "MoveFileWithProgressW");
+    static void *s_mft = nullptr;
+    auto fn = cached_fn<BOOL (WINAPI *)(LPCWSTR, LPCWSTR, void *, void *, DWORD, HANDLE)>(
+        &s_mft, "kernel32", "MoveFileTransactedW");
     if (!fn) {
         tt_set_last_error(ERR_NOT_SUPPORTED_);
         return FALSE;
     }
-    return fn(existing_name, new_name, progress_routine, data, flags);
+    return fn(existing_name, new_name, progress_routine, data, flags, tx);
 }
 
 static WINAPI BOOL tt_ReplaceFileExInternal(LPCWSTR replaced, LPCWSTR replacement,

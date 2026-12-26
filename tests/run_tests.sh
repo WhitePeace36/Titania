@@ -6927,6 +6927,7 @@ run "test_h14i_secreg_1440 (Hunt-14 P4C Security & Registry: H14I-4/11/25/26/27/
 run "test_h14j_oleaut_1440 (Hunt-14 P5A OLEAUT32/PropSys: H14J-1 VarBstrCat underflow, H14J-3/6/8/10/13/15/32/33/34/37)" "TEST_H14J_OLEAUT_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h14j_oleaut_1440.exe
 run "test_h14k_shell_1440 (Hunt-14K Shell32 + Shlwapi: H14K-1/12/23/24/25/26/27/55/56/57/58/62 PIDL/InvokeCommand/SHAnsi TOCTOU, NX COM/IStream, SEH unwind ref/HDC leaks, short-write, unprobed QI/GUID/STRRET)" "TEST_H14K_SHELL_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h14k_shell_1440.exe
 run "test_h14l_nethw_1440 (Hunt-14 P5C Net/HW/Sys: H14L-1/15/17/19/20/21/25/30/32/43/47/48/51/53/54/56/61/62)" "TEST_H14L_NETHW_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h14l_nethw_1440.exe
+run "test_h14h_k32_1440 (Hunt-14 P4B kernel32/kernelbase: H14H-4/7..10/13/14/23..29/31..34/37/39..42)" "TEST_H14H_K32_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h14h_k32_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

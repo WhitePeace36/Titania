@@ -2188,9 +2188,16 @@ static WINAPI BOOL tt_UnsubscribeStateChangeNotification(HANDLE subscription)
     return TRUE;
 }
 
+using StateCbSnap = std::vector<std::pair<STATE_CHANGE_CALLBACK_KB3, void *>>;
+static void undo_state_cb_snap(void *p) { delete static_cast<StateCbSnap *>(p); }
+
 static WINAPI BOOL tt_PublishStateChangeNotification(HANDLE notify)
 {
-    std::vector<std::pair<STATE_CHANGE_CALLBACK_KB3, void *>> callbacks;
+    std::unique_ptr<StateCbSnap> callbacks(new (std::nothrow) StateCbSnap());
+    if (!callbacks) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     {
         tt::ScopedLock lk(g_state_mu);
         auto *nslot = lookup_slot_locked(g_notify_handles, notify, TAG_NOTIFY_KB3);
@@ -2202,14 +2209,18 @@ static WINAPI BOOL tt_PublishStateChangeNotification(HANDLE notify)
         if (nit != nslot->repo->notifications.end()) nit->second++;
         for (const auto &sub : g_sub_handles) {
             if (sub.active && sub.repo == nslot->repo && sub.name_key == nslot->name_key && sub.callback) {
-                callbacks.emplace_back(sub.callback, sub.context);
+                callbacks->emplace_back(sub.callback, sub.context);
             }
         }
     }
-    /* Invoke guest callbacks outside the mutex to prevent re-entrancy deadlocks */
-    for (const auto &cb : callbacks) {
-        tt::AppCall app;
-        cb.first(cb.second);
+    /* Invoke guest callbacks outside the mutex with UnwindUndo to prevent SEH unwind leaks */
+    if (!callbacks->empty()) {
+        tt::UnwindUndo undo(callbacks.get(), undo_state_cb_snap, true);
+        for (const auto &cb : *callbacks) {
+            if (!tt_code_callable((const void *)cb.first)) continue;
+            tt::AppCall app;
+            cb.first(cb.second);
+        }
     }
     return TRUE;
 }

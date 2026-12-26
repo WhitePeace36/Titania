@@ -23,6 +23,7 @@
 #include "titania.h"
 #include "util/handle_rights.h"
 #include "util/guest_probe.h"
+#include "util/guest_copy.h"
 #include "util/win_id.h"
 #include "codepage.h"
 
@@ -569,7 +570,10 @@ static DWORD accept_vol_mount_w(const std::string &item, void *vctx)
         free(wf);
         return ERR_MORE_DATA;
     }
-    memcpy(c->buf, wf, (wlen + 1) * sizeof(WCHAR));
+    if (!tt_poke_copy(c->buf, wf, (wlen + 1) * sizeof(WCHAR))) {
+        free(wf);
+        return ERR_NOACCESS;
+    }
     free(wf);
     return ERR_SUCCESS;
 }
@@ -616,7 +620,10 @@ static DWORD accept_vol_mount_a(const std::string &item, void *vctx)
         free(a);
         return ERR_MORE_DATA;
     }
-    memcpy(c->buf, a, need);
+    if (!tt_poke_copy(c->buf, a, need)) {
+        free(a);
+        return ERR_NOACCESS;
+    }
     free(a);
     return ERR_SUCCESS;
 }

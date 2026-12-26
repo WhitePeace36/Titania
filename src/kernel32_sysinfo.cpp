@@ -503,7 +503,8 @@ ULONGLONG tt_numa_avail(ULONG node)
     const std::string key[4] = { pre + "MemFree:", pre + "Active(file):", pre + "Inactive(file):", pre + "SReclaimable:" };
     const std::string_view names[4] = { key[0], key[1], key[2], key[3] };
     long long kb[4], sum = 0;
-    int fd = open(tt_fp::host_path(("/sys/devices/system/node/node" + n + "/meminfo").c_str()).c_str(), O_RDONLY | O_CLOEXEC);
+    int fd;
+    do { fd = open(tt_fp::host_path(("/sys/devices/system/node/node" + n + "/meminfo").c_str()).c_str(), O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
     tt_proc_numbers(fd, names, 4, kb);
     if (fd >= 0) close(fd);
     for (long long v : kb) if (v > 0) sum += v;
@@ -696,13 +697,18 @@ static WINAPI BOOL tt_GetSystemTimes(FILETIME *idle, FILETIME *kern, FILETIME *u
  * user time in 100 ns units (getrusage for the calling process/thread, /proc ticks for others). They
  * reported creation time 0 (1601) and all CPU time as user time: 4Classic logs "login screen up
  * 13440522713044 ms after process start". */
-static void put_ft(FILETIME *f, uint64_t v) { f->dwLowDateTime = (DWORD)v; f->dwHighDateTime = (DWORD)(v >> 32); }
+static bool put_ft(FILETIME *f, uint64_t v)
+{
+    FILETIME tmp = { (DWORD)v, (DWORD)(v >> 32) };
+    return tt_poke_copy(f, &tmp, sizeof tmp);
+}
 static uint64_t tv_100ns(const struct timeval &t) { return (uint64_t)t.tv_sec * 10000000ull + (uint64_t)t.tv_usec * 10; }
 /* fields 14 (utime), 15 (stime), 22 (starttime) of a /proc stat file; false when the task is gone */
 static bool proc_stat_times(const char *path, uint64_t *utime, uint64_t *stime, uint64_t *start)
 {
     char buf[1024];
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    int fd;
+    do { fd = open(path, O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
     if (fd < 0) return false;
     ssize_t n;
     do { n = read(fd, buf, sizeof buf - 1); } while (n < 0 && errno == EINTR);
@@ -747,13 +753,21 @@ static WINAPI BOOL tt_GetProcessTimes(HANDLE h, FILETIME *c, FILETIME *e, FILETI
         is_self = tt_process_is_self(proc_ref.get());
         pid = is_self ? tt_self_pid() : (DWORD)proc_ref->u.process.pid;
     }
-    if (!c || !e || !k || !u) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (!c || !e || !k || !u ||
+        !tt_mem_writable(c, sizeof *c) || !tt_mem_writable(e, sizeof *e) ||
+        !tt_mem_writable(k, sizeof *k) || !tt_mem_writable(u, sizeof *u)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
     uint64_t cft = 0, eft = 0, ut = 0, kt = 0, start = 0;
     if (!is_self && proc_ref) {
         extern bool tt_spawn_get_times(tt_object *o, uint64_t *create_ft, uint64_t *exit_ft, uint64_t *kernel_100ns, uint64_t *user_100ns);
         extern void tt_spawn_note_times(const tt_object *o, uint64_t create_ft, uint64_t kernel_100ns, uint64_t user_100ns);
         if (tt_spawn_get_times(proc_ref.get(), &cft, &eft, &kt, &ut)) {
-            put_ft(c, cft); put_ft(e, eft); put_ft(k, kt); put_ft(u, ut);
+            if (!put_ft(c, cft) || !put_ft(e, eft) || !put_ft(k, kt) || !put_ft(u, ut)) {
+                tt_set_last_error(ERROR_NOACCESS);
+                return FALSE;
+            }
             return TRUE;
         }
         char path[64]; snprintf(path, sizeof path, "/proc/%u/stat", pid);
@@ -765,27 +779,41 @@ static WINAPI BOOL tt_GetProcessTimes(HANDLE h, FILETIME *c, FILETIME *e, FILETI
             cft = live_cft;
             tt_spawn_note_times(proc_ref.get(), cft, kt, ut);
         }
-        put_ft(c, cft); put_ft(e, 0); put_ft(k, kt); put_ft(u, ut);
+        if (!put_ft(c, cft) || !put_ft(e, 0) || !put_ft(k, kt) || !put_ft(u, ut)) {
+            tt_set_last_error(ERROR_NOACCESS);
+            return FALSE;
+        }
         return TRUE;
     }
     struct rusage r; if (!getrusage(RUSAGE_SELF, &r)) { ut = tv_100ns(r.ru_utime); kt = tv_100ns(r.ru_stime); }
     extern uint64_t tt_proclist_create_time_ft(DWORD pid);
-    put_ft(c, tt_proclist_create_time_ft(pid)); put_ft(e, 0); put_ft(k, kt); put_ft(u, ut);
+    if (!put_ft(c, tt_proclist_create_time_ft(pid)) || !put_ft(e, 0) || !put_ft(k, kt) || !put_ft(u, ut)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
     return TRUE;
 }
-/* taken as it ended (bug: its CPU times were 0, or those of a new thread with its id); false: it runs */
-static bool ended_thread_times(tt_thread *t, FILETIME *c, FILETIME *e, FILETIME *k, FILETIME *u)
+/* taken as it ended (bug: its CPU times were 0, or those of a new thread with its id); 0: it runs, 1: ok, -1: fault */
+static int ended_thread_times(tt_thread *t, FILETIME *c, FILETIME *e, FILETIME *k, FILETIME *u)
 {
-    if (!__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) return false;
+    if (!__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) return 0;
     const tt_thread_end *end = tt_thread_end_of(t);
     uint64_t ut = end->user, kt = end->kernel, start;
     if (!end->cpu) { char path[80]; snprintf(path, sizeof path, "/proc/self/task/%d/stat", (int)t->tid); proc_stat_times(path, &ut, &kt, &start); }
-    put_ft(c, t->create_time); put_ft(e, end->exit_ft); put_ft(k, kt); put_ft(u, ut);
-    return true;
+    if (!put_ft(c, t->create_time) || !put_ft(e, end->exit_ft) || !put_ft(k, kt) || !put_ft(u, ut)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return -1;
+    }
+    return 1;
 }
 static WINAPI BOOL tt_GetThreadTimes(HANDLE h, FILETIME *c, FILETIME *e, FILETIME *k, FILETIME *u)
 {
-    if (!c || !e || !k || !u) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (!c || !e || !k || !u ||
+        !tt_mem_writable(c, sizeof *c) || !tt_mem_writable(e, sizeof *e) ||
+        !tt_mem_writable(k, sizeof *k) || !tt_mem_writable(u, sizeof *u)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
     DWORD tid;
     bool self = h == (HANDLE)(LONG_PTR)-2;
     tt_thread *thr = self ? tt_current() : nullptr;
@@ -798,25 +826,31 @@ static WINAPI BOOL tt_GetThreadTimes(HANDLE h, FILETIME *c, FILETIME *e, FILETIM
             extern void tt_rthread_times(tt_object *t, uint64_t ft[4]);   /* spawn.cpp */
             uint64_t ft[4];
             tt_rthread_times(o.get(), ft);
-            put_ft(c, ft[0]); put_ft(e, ft[1]); put_ft(k, ft[2]); put_ft(u, ft[3]);
+            if (!put_ft(c, ft[0]) || !put_ft(e, ft[1]) || !put_ft(k, ft[2]) || !put_ft(u, ft[3])) {
+                tt_set_last_error(ERROR_NOACCESS);
+                return FALSE;
+            }
             return TRUE;
         }
         thr = o->u.thread.t;
-        if (ended_thread_times(thr, c, e, k, u)) return TRUE;
+        if (int er = ended_thread_times(thr, c, e, k, u)) return er > 0;
         tid = (DWORD)__atomic_load_n(&thr->tid, __ATOMIC_ACQUIRE);
         self = thr == tt_current();
     }
     uint64_t ut = 0, kt = 0, start = 0;
     bool alive = false;
     if (tid && !(self && thr && thr->create_time)) { char path[80]; snprintf(path, sizeof path, "/proc/self/task/%u/stat", tid); alive = proc_stat_times(path, &ut, &kt, &start); }
-    if (tid && !alive && !self && ended_thread_times(thr, c, e, k, u)) return TRUE;   /* (it ended just now) */
+    if (tid && !alive && !self) { if (int er = ended_thread_times(thr, c, e, k, u)) return er > 0; }   /* (it ended just now) */
     if (!tid) {   /* created, not running yet: created now */
         struct timespec b; clock_gettime(CLOCK_BOOTTIME, &b);
         start = (uint64_t)b.tv_sec * 10000000ull + (uint64_t)b.tv_nsec / 100; alive = true;
     }
     if (self) { struct rusage r; if (!getrusage(RUSAGE_THREAD, &r)) { ut = tv_100ns(r.ru_utime); kt = tv_100ns(r.ru_stime); } }
     uint64_t cft = (thr && thr->create_time) ? thr->create_time : (alive ? boot_to_filetime(start) : 0);
-    put_ft(c, cft); put_ft(e, 0); put_ft(k, kt); put_ft(u, ut);
+    if (!put_ft(c, cft) || !put_ft(e, 0) || !put_ft(k, kt) || !put_ft(u, ut)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
     return TRUE;
 }
 typedef struct { ULONGLONG ReadOperationCount, WriteOperationCount, OtherOperationCount, ReadTransferCount, WriteTransferCount, OtherTransferCount; } IO_COUNTERS;
@@ -889,19 +923,34 @@ static WINAPI BOOL tt_GetFirmwareType(DWORD *type)
 static BOOL idle_cycles(ULONG *len, ULONG64 *times)
 {
     if (!len) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_mem_writable(len, sizeof *len)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    ULONG cur_len = 0;
+    if (!tt_peek_copy(&cur_len, len, sizeof cur_len)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     int n = tt_ncpus();
     ULONG need = (ULONG)n * 8;
-    if (!*len) { *len = need; return TRUE; }
+    if (!cur_len) {
+        if (!tt_poke(len, need)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+        return TRUE;
+    }
     if (!times) return TRUE;
-    if (*len < need) { *len = need; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (cur_len < need) {
+        if (!tt_poke(len, need)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    if (!tt_mem_writable(times, need)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     std::vector<tt_cpu_time> c((size_t)n);
     tt_cpu_times(c.data(), n);
     uint64_t mhz = tt_fp::cpu_mhz(); if (!mhz) mhz = 1000;
+    std::vector<uint64_t> out((size_t)n);
     for (int i = 0; i < n; i++) {
         uint64_t idle = c[(size_t)i].idle;   /* 100 ns units: cycles = idle * MHz / 10 */
-        times[i] = idle / 10 * mhz + idle % 10 * mhz / 10;
+        out[(size_t)i] = idle / 10 * mhz + idle % 10 * mhz / 10;
     }
-    *len = need;
+    if (!tt_poke_copy(times, out.data(), need) || !tt_poke(len, need)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
     return TRUE;
 }
 static WINAPI BOOL tt_QueryIdleProcessorCycleTime(ULONG *len, ULONG64 *times) { return idle_cycles(len, times); }
@@ -915,9 +964,11 @@ static WINAPI DWORD tt_SetThreadExecutionState(DWORD s)
 {
     typedef LONG (WINAPI *set_t)(ULONG, ULONG *);
     static void *slot;
-    ULONG prev = 0;
-    if (((set_t)tt_cached_builtin(&slot, "ntdll", "NtSetThreadExecutionState"))(s, &prev)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    return prev;
+    tt::GuestScratch<ULONG> prev;
+    if (!prev) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+    *prev.get() = 0;
+    if (((set_t)tt_cached_builtin(&slot, "ntdll", "NtSetThreadExecutionState"))(s, prev.get())) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    return *prev.get();
 }
 
 TT_NT_BRIDGE(GetProcessIoCounters)
