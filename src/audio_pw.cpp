@@ -585,7 +585,7 @@ public:
     unsigned block_, rate_;
     uint32_t period_;
     /* the ring: frames; w_ is advanced by the producer, r_ by the consumer only */
-    std::vector<BYTE> ring_;
+    BYTE *ring_ = nullptr;
     uint32_t cap_;
     uint64_t w_ = 0, r_ = 0;
     uint64_t drop_to_ = 0;        /* render flush: the consumer skips to this write position */
@@ -614,23 +614,33 @@ public:
         if (maxq > cap_q) cap_q = maxq;
         cap_ = 16384;
         while (cap_ < 262144u && ((uint64_t)cap_ < 8ULL * period || (uint64_t)cap_ < 4ULL * cap_q)) cap_ *= 2;
-        ring_.assign((size_t)cap_ * block_, silence_);
+    }
+    bool init_ring()
+    {
+        size_t n = (size_t)cap_ * block_;
+        ring_ = (BYTE *)malloc(n);
+        if (!ring_) return false;
+        memset(ring_, silence_, n);
+        return true;
     }
     ~PwStream()
     {
-        if (!loop || !registered_) return;
-        LoopLock l;
-        for (size_t i = 0; i < active_streams.size(); i++)
-            if (active_streams[i] == this) { active_streams.erase(active_streams.begin() + i); break; }
-        if (!s_) return;
-        destroying_ = true;
-        pw_stream *ps = s_;
-        /* Do not remove listener_ before pw_stream_destroy(): with PW_STREAM_FLAG_RT_PROCESS,
-         * PipeWire's RT data thread walks the listener list without holding the thread-loop lock.
-         * pw_stream_destroy() disconnects, synchronizes with the RT loop, and cleans listeners.
-         * Clear s_ only after pw_stream_destroy() returns so a draining process() never sees null. */
-        pw.p_pw_stream_destroy(ps);
-        __atomic_store_n(&s_, nullptr, __ATOMIC_RELEASE);
+        if (loop && registered_) {
+            LoopLock l;
+            for (size_t i = 0; i < active_streams.size(); i++)
+                if (active_streams[i] == this) { active_streams.erase(active_streams.begin() + i); break; }
+            if (s_) {
+                destroying_ = true;
+                pw_stream *ps = s_;
+                /* Do not remove listener_ before pw_stream_destroy(): with PW_STREAM_FLAG_RT_PROCESS,
+                 * PipeWire's RT data thread walks the listener list without holding the thread-loop lock.
+                 * pw_stream_destroy() disconnects, synchronizes with the RT loop, and cleans listeners.
+                 * Clear s_ only after pw_stream_destroy() returns so a draining process() never sees null. */
+                pw.p_pw_stream_destroy(ps);
+                __atomic_store_n(&s_, nullptr, __ATOMIC_RELEASE);
+            }
+        }
+        free(ring_);
     }
     static uint64_t ld(const uint64_t *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
     static void st(uint64_t *p, uint64_t v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
@@ -727,7 +737,7 @@ public:
             uint32_t mask = cap_ - 1;
             for (uint32_t done = 0; done < k;) {
                 uint32_t at = (uint32_t)(r + done) & mask, run = cap_ - at < k - done ? cap_ - at : k - done;
-                memcpy(dst + (size_t)done * block_, ring_.data() + (size_t)at * block_, (size_t)run * block_);
+                memcpy(dst + (size_t)done * block_, ring_ + (size_t)at * block_, (size_t)run * block_);
                 done += run;
             }
             if (k < n) memset(dst + (size_t)k * block_, silence_, (size_t)(n - k) * block_);   /* underrun: silence */
@@ -747,9 +757,10 @@ public:
             uint32_t mask = cap_ - 1;
             for (uint32_t done = 0; done < n;) {
                 uint32_t at = (uint32_t)(w + done) & mask, run = cap_ - at < n - done ? cap_ - at : n - done;
-                memcpy(ring_.data() + (size_t)at * block_, src + (size_t)done * block_, (size_t)run * block_);
+                memcpy(ring_ + (size_t)at * block_, src + (size_t)done * block_, (size_t)run * block_);
                 done += run;
             }
+            clock_.got(w + n, tt_host_boottime_100ns());   /* publish timestamp before w_ so read_time() never sees t == 0 */
             st(&w_, w + n);
         }
         pw.p_pw_stream_queue_buffer(ps, b);
@@ -757,7 +768,7 @@ public:
             pw_time t = {};
             if (pw.p_pw_stream_get_time_n(ps, &t, sizeof t) >= 0) delay_ = delay_frames(t) + t.queued / block_ + t.buffered;
             clock_.gave(index, k, n, delay_, tt_host_boottime_100ns());
-        } else clock_.got(w_, tt_host_boottime_100ns());
+        }
         notify_waiter(true);
     }
 
@@ -818,7 +829,7 @@ public:
         uint32_t mask = cap_ - 1;
         for (uint32_t done = 0; done < frames;) {
             uint32_t at = (uint32_t)(w + done) & mask, run = cap_ - at < frames - done ? cap_ - at : frames - done;
-            memcpy(ring_.data() + (size_t)at * block_, (const BYTE *)data + (size_t)done * block_, (size_t)run * block_);
+            memcpy(ring_ + (size_t)at * block_, (const BYTE *)data + (size_t)done * block_, (size_t)run * block_);
             done += run;
         }
         st(&w_, w + frames);
@@ -830,7 +841,7 @@ public:
         uint32_t mask = cap_ - 1;
         for (uint32_t done = 0; done < k;) {
             uint32_t at = (uint32_t)(r + done) & mask, run = cap_ - at < k - done ? cap_ - at : k - done;
-            memcpy((BYTE *)data + (size_t)done * block_, ring_.data() + (size_t)at * block_, (size_t)run * block_);
+            memcpy((BYTE *)data + (size_t)done * block_, ring_ + (size_t)at * block_, (size_t)run * block_);
             done += run;
         }
         st(&r_, r + k);
@@ -994,6 +1005,7 @@ public:
         pw_properties *props = pw.p_pw_properties_new(PW_KEY_MEDIA_TYPE, "Audio", PW_KEY_MEDIA_CATEGORY, capture ? "Capture" : "Playback",
                                                       PW_KEY_MEDIA_ROLE, "Game", PW_KEY_APP_NAME, app, PW_KEY_NODE_NAME, app,
                                                       PW_KEY_APP_ICON_NAME, "applications-games", nullptr);
+        if (!props) return nullptr;
         /* Request period/rate only when the app explicitly asks for low latency (exclusive or IAudioClient3 < 10 ms).
          * For standard 10 ms shared streams, request the graph's existing clock.quantum (scaled to f.rate) so we
          * never lower/re-clock desktop audio, while also preventing PipeWire from floating up to clock.max-quantum
@@ -1019,7 +1031,8 @@ public:
         pw_stream *ps = pw.p_pw_stream_new(core, "WASAPI", props);
         if (!ps) return nullptr;
         PwStream *s = new (std::nothrow) PwStream(capture, f, period, low_latency);
-        if (!s) {
+        if (!s || !s->init_ring()) {
+            delete s;
             pw.p_pw_stream_destroy(ps);
             return nullptr;
         }

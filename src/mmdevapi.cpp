@@ -20,6 +20,7 @@
 #include "util/stdcall_takes.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
+#include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/unwind_undo.h"
 #include "winrt.h"
@@ -129,28 +130,54 @@ HRESULT resolve(const WCHAR *path, IMMDevice_ **out)
 
 /* ------------------------------------------------------------------ ActivateAudioInterfaceAsync */
 
-class AsyncOp final : public tt::Com<AsyncOp, IActivateAudioInterfaceAsyncOperation> {
+class AsyncOp final : public IActivateAudioInterfaceAsyncOperation {
+    LONG refs_ = 1;
 public:
     std::u16string path;
     GUID iid;
     PROPVARIANT params{}, *params_p = nullptr;
-    IActivateAudioInterfaceCompletionHandler *handler;
+    tt::ComBox<IActivateAudioInterfaceCompletionHandler> handler;
     HRESULT result = E_FAIL;
     tt::IUnknown *iface = nullptr;
     int done = 0;   /* set (release) once result and iface are final */
 
-    AsyncOp(std::u16string p, const GUID &i, IActivateAudioInterfaceCompletionHandler *h) : path(std::move(p)), iid(i), handler(h) { h->AddRef(); }
+    AsyncOp(std::u16string p, const GUID &i, tt::ComBox<IActivateAudioInterfaceCompletionHandler> h)
+        : path(std::move(p)), iid(i), handler(std::move(h)) {}
     ~AsyncOp()
     {
         if (iface) iface->Release();
-        handler->Release();   /* held until the program releases the operation, as on Windows */
         if (params.vt == VT_BLOB) free(params.blob.pBlobData);
     }
-    HRESULT WINAPI QueryInterface(const GUID &i, void **out) override { return qi(i, out, { &IID_IActivateAudioInterfaceAsyncOperation, &IID_IAgileObject }); }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) {
+            /* Move guest handler out before deleting this so SEH unwind in handler->Release() never leaks AsyncOp */
+            auto h = std::move(handler);
+            delete this;
+            h.reset();
+        }
+        return (ULONG)r;
+    }
+    HRESULT WINAPI QueryInterface(const GUID &i, void **out) override
+    {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(i);
+        if (!piid) return E_POINTER;
+        if (*piid == IID_IUnknown || *piid == IID_IActivateAudioInterfaceAsyncOperation || *piid == IID_IAgileObject) {
+            AddRef();
+            *out = this;
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
     HRESULT WINAPI GetActivateResult(HRESULT *hr, tt::IUnknown **out) override
     {
         if (!hr || !out) return E_POINTER;
         if (!__atomic_load_n(&done, __ATOMIC_ACQUIRE)) return E_ILLEGAL_METHOD_CALL;   /* before the completion */
+        if (!tt_mem_writable(hr, sizeof(*hr)) || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *hr = result;
         *out = iface;
         if (iface) iface->AddRef();
@@ -167,7 +194,10 @@ public:
             dev->Release();
         }
         __atomic_store_n(&done, 1, __ATOMIC_RELEASE);
-        { tt::AppCall app; handler->ActivateCompleted(this); }
+        if (IActivateAudioInterfaceCompletionHandler *h = handler.get(); h && tt_probe_com_slots(h, { 3 }, false)) {
+            tt::AppCall app;
+            h->ActivateCompleted(this);
+        }
     }
 };
 
@@ -180,10 +210,30 @@ DWORD WINAPI activate_work(void *ctx)
     typedef void (WINAPI *couninit_fn)(void);
     static coinit_fn coinit = api<coinit_fn>("ole32", "CoInitializeEx");
     static couninit_fn couninit = api<couninit_fn>("ole32", "CoUninitialize");
+    struct WorkState { AsyncOp *op; couninit_fn couninit; bool inited; };
+    WorkState *st = new (std::nothrow) WorkState{ op, couninit, false };
+    if (!st) {
+        HRESULT ci = coinit ? coinit(nullptr, 0 /* COINIT_MULTITHREADED */) : E_FAIL;
+        op->run();
+        if (ci >= 0 && couninit) couninit();
+        op->Release();
+        return 0;
+    }
+    auto finish = [](void *p) {
+        WorkState *s = (WorkState *)p;
+        AsyncOp *o = s->op;
+        couninit_fn cu = s->couninit;
+        bool inited = s->inited;
+        delete s;
+        if (inited && cu) cu();
+        o->Release();   /* the work item's reference */
+    };
+    tt::UnwindUndo undo(st, finish);
     HRESULT ci = coinit ? coinit(nullptr, 0 /* COINIT_MULTITHREADED */) : E_FAIL;
+    st->inited = (ci >= 0);
     op->run();
-    if (ci >= 0 && couninit) couninit();
-    op->Release();   /* the work item's reference */
+    undo.end();
+    finish(st);
     return 0;
 }
 
@@ -223,11 +273,13 @@ static WINAPI HRESULT tt_ActivateAudioInterfaceAsync(const WCHAR *path, const GU
         plen++;
     }
     if (plen == 4096) return E_INVALIDARG;
-    void *vtbl = nullptr;
-    memcpy(&vtbl, handler, sizeof(vtbl));
-    if (!vtbl || !tt_mem_readable(vtbl, sizeof(void *) * 4)) return E_POINTER;
+    if (!tt_probe_com_slots(handler, { 1, 2, 3 }, false)) return E_POINTER;
     if (params && !tt_mem_readable(params, sizeof(PROPVARIANT))) return E_POINTER;
-    AsyncOp *op = new (std::nothrow) AsyncOp(std::move(path_copy), *iid, handler);
+    auto hbox = tt::ComBox<IActivateAudioInterfaceCompletionHandler>::retain(handler);
+    if (!hbox) return E_OUTOFMEMORY;
+    GUID iid_copy;
+    memcpy(&iid_copy, iid, sizeof(iid_copy));
+    AsyncOp *op = new (std::nothrow) AsyncOp(std::move(path_copy), iid_copy, std::move(hbox));
     if (!op) return E_OUTOFMEMORY;
     if (params) {
         /* the activation runs later: keep a copy of the parameters (a blob, such as
@@ -269,11 +321,14 @@ static WINAPI HRESULT tt_ActivateAudioInterfaceAsync(const WCHAR *path, const GU
 HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
 static WINAPI HRESULT tt_mmdevapi_DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
-    if (!clsid || !iid) return E_POINTER;
-    if (!(*clsid == CLSID_MMDeviceEnumerator_)) return CLASS_E_CLASSNOTAVAILABLE;
-    HRESULT hr = tt_com_builtin_class_object(*clsid, *iid, out);
+    if (!clsid || !iid || !tt_mem_readable(clsid, sizeof(*clsid)) || !tt_mem_readable(iid, sizeof(*iid))) return E_POINTER;
+    GUID cg, ig;
+    memcpy(&cg, clsid, sizeof(cg));
+    memcpy(&ig, iid, sizeof(ig));
+    if (!(cg == CLSID_MMDeviceEnumerator_)) return CLASS_E_CLASSNOTAVAILABLE;
+    HRESULT hr = tt_com_builtin_class_object(cg, ig, out);
     return hr == REGDB_E_CLASSNOTREG ? CLASS_E_CLASSNOTAVAILABLE : hr;
 }
 static WINAPI HRESULT tt_mmdevapi_DllCanUnloadNow(void) { return S_FALSE; }
@@ -332,13 +387,16 @@ bool audioses_clsid_ok(const GUID &g)
 } // namespace
 static WINAPI HRESULT tt_audioses_DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
-    if (!clsid || !iid) return E_POINTER;
-    if (!audioses_clsid_ok(*clsid)) return CLASS_E_CLASSNOTAVAILABLE;
+    if (!clsid || !iid || !tt_mem_readable(clsid, sizeof(*clsid)) || !tt_mem_readable(iid, sizeof(*iid))) return E_POINTER;
+    GUID cg, ig;
+    memcpy(&cg, clsid, sizeof(cg));
+    memcpy(&ig, iid, sizeof(ig));
+    if (!audioses_clsid_ok(cg)) return CLASS_E_CLASSNOTAVAILABLE;
     auto *f = new (std::nothrow) AudioSesFactory();
     if (!f) return E_OUTOFMEMORY;
-    HRESULT hr = f->QueryInterface(*iid, out);
+    HRESULT hr = f->QueryInterface(ig, out);
     f->Release();
     return hr;
 }
@@ -370,6 +428,7 @@ struct MidiOpenDesc { HANDLE hMidi; DWORD_PTR callback, instance, devnode; };
 
 struct DrvMidi {
     static constexpr DWORD MAGIC = 0x6D6F6464;
+    static constexpr DWORD CLOSING = 0x6D6F6463;
     DWORD magic = MAGIC;
     HANDLE out = nullptr;   /* winmm's midiOut handle */
     MidiOpenDesc desc;
@@ -382,7 +441,7 @@ void WINAPI drv_midi_cb(HANDLE, UINT msg, DWORD_PTR inst, DWORD_PTR p1, DWORD_PT
     DrvMidi *m = (DrvMidi *)inst;
     switch (m->flags & CALLBACK_TYPEMASK_) {
     case CALLBACK_FUNCTION_:
-        if (m->desc.callback && tt_mem_readable((void *)m->desc.callback, 1)) {
+        if (m->desc.callback && tt_code_callable((void *)m->desc.callback)) {
             tt::AppCall app;
             ((void (WINAPI *)(HANDLE, UINT, DWORD_PTR, DWORD_PTR, DWORD_PTR))m->desc.callback)(m->desc.hMidi, msg, m->desc.instance, p1, p2);
         }
@@ -404,7 +463,7 @@ DrvMidi *drv_midi(DWORD_PTR user)
 {
     if (!user || !tt_mem_readable((const void *)user, sizeof(DrvMidi))) return nullptr;
     DrvMidi *m = (DrvMidi *)user;
-    return m->magic == DrvMidi::MAGIC ? m : nullptr;
+    return __atomic_load_n(&m->magic, __ATOMIC_ACQUIRE) == DrvMidi::MAGIC ? m : nullptr;
 }
 
 } // namespace
@@ -454,8 +513,12 @@ static WINAPI DWORD tt_midMessage(UINT dev, UINT msg, DWORD_PTR user, DWORD_PTR 
     if (!m) return msg >= MIDM_CLOSE && msg <= MIDM_RESET ? MMSYSERR_INVALHANDLE_ : MMSYSERR_NOTSUPPORTED_;
     switch (msg) {
     case MIDM_CLOSE: {
+        DWORD expected = DrvMidi::MAGIC;
+        if (!__atomic_compare_exchange_n(&m->magic, &expected, DrvMidi::CLOSING, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return MMSYSERR_INVALHANDLE_;
         DWORD r = api<UINT (WINAPI *)(HANDLE)>("winmm", "midiInClose")(m->out);
-        if (!r) { m->magic = 0; delete m; }
+        if (!r) { __atomic_store_n(&m->magic, 0u, __ATOMIC_RELEASE); delete m; }
+        else __atomic_store_n(&m->magic, DrvMidi::MAGIC, __ATOMIC_RELEASE);
         return r;
     }
     case MIDM_ADDBUFFER: return api<UINT (WINAPI *)(HANDLE, void *, UINT)>("winmm", "midiInAddBuffer")(m->out, (void *)p1, (UINT)p2);
@@ -496,8 +559,12 @@ static WINAPI DWORD tt_modMessage(UINT dev, UINT msg, DWORD_PTR user, DWORD_PTR 
     if (!m) return msg >= MODM_CLOSE && msg <= MODM_SETVOLUME ? MMSYSERR_INVALHANDLE_ : MMSYSERR_NOTSUPPORTED_;
     switch (msg) {
     case MODM_CLOSE: {
+        DWORD expected = DrvMidi::MAGIC;
+        if (!__atomic_compare_exchange_n(&m->magic, &expected, DrvMidi::CLOSING, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return MMSYSERR_INVALHANDLE_;
         DWORD r = api<UINT (WINAPI *)(HANDLE)>("winmm", "midiOutClose")(m->out);   /* MOM_CLOSE goes out from here */
-        if (!r) { m->magic = 0; delete m; }
+        if (!r) { __atomic_store_n(&m->magic, 0u, __ATOMIC_RELEASE); delete m; }
+        else __atomic_store_n(&m->magic, DrvMidi::MAGIC, __ATOMIC_RELEASE);
         return r;
     }
     case MODM_DATA: return api<UINT (WINAPI *)(HANDLE, DWORD)>("winmm", "midiOutShortMsg")(m->out, (DWORD)p1);
@@ -657,7 +724,7 @@ public:
         tt::UnwindUndo undo(d, [](void *p) { delete static_cast<Dispatch *>(p); });
         while (d->next < d->hs.size()) {
             EvBox *b = d->hs[d->next];
-            { tt::AppCall app; b->p->Invoke(nullptr, d->args); }
+            if (tt_probe_com_slots(b->p, { 3 }, false)) { tt::AppCall app; b->p->Invoke(nullptr, d->args); }
             d->next++;
             b->unpin();
         }
@@ -682,10 +749,12 @@ void listen_once()
 HRESULT add_handler(int flow, ITypedEventHandler *h, EventRegistrationToken *t)
 {
     if (!h || !t) return E_INVALIDARG;
+    if (!tt_mem_writable(t, sizeof(*t))) return E_POINTER;
+    if (!tt_probe_com_slots(h, { 1, 2, 3 }, false)) return E_POINTER;
     listen_once();
+    if (!tt::com_addref_safe(h)) return E_POINTER;
     EvBox *box = new (std::nothrow) EvBox(h);
-    if (!box) return E_OUTOFMEMORY;
-    h->AddRef();
+    if (!box) { tt::com_release_safe(h); return E_OUTOFMEMORY; }
     int64_t token;
     {
         tt::ScopedLock l(ev_lock);

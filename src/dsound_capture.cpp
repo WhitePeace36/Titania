@@ -1,7 +1,10 @@
 /* dsound_capture.cpp: capture, full duplex, the COM classes, DirectSoundPrivate, the exports (split from dsound.cpp) */
 #include "dsound_internal.h"
 #include "com_server.h"
+#include "util/code_ptr.h"
 #include "util/com_alloc.h"
+#include "util/guest_probe.h"
+#include "util/unwind_undo.h"
 #include <new>
 
 namespace tt_ds {
@@ -191,12 +194,7 @@ public:
     }
     HRESULT WINAPI GetFormat(WAVEFORMATEX *f, DWORD size, DWORD *written) override
     {
-        DWORD need = (DWORD)wfx.size();
-        if (size > need) size = need;
-        if (f) { memcpy(f, wfx.data(), size); if (written) *written = size; return DS_OK_; }
-        if (!written) return DSERR_INVALIDPARAM;
-        *written = need;
-        return DS_OK_;
+        return get_format(wfx, f, size, written);
     }
     HRESULT WINAPI GetStatus(DWORD *s) override
     {
@@ -353,32 +351,45 @@ public:
     HRESULT WINAPI CreateCaptureBuffer(const DSCBUFFERDESC *desc, IDirectSoundCaptureBuffer **out, tt::IUnknown *outer) override
     {
         if (outer) return DSERR_NOAGGREGATION;
-        if (!desc || !out) return DSERR_INVALIDPARAM;
+        if (!desc || !out || !tt_mem_writable(out, sizeof(*out))) return DSERR_INVALIDPARAM;
         *out = nullptr;
         if (!mm) return DSERR_UNINITIALIZED;
-        if ((desc->dwSize != sizeof(DSCBUFFERDESC) && desc->dwSize != sizeof(DSCBUFFERDESC1)) || !desc->dwBufferBytes || !desc->lpwfxFormat)
-            return DSERR_INVALIDPARAM;
-        const WAVEFORMATEX *w = desc->lpwfxFormat;
+        if (!tt_mem_readable(desc, sizeof(DWORD))) return DSERR_INVALIDPARAM;
+        DWORD dsz = 0;
+        memcpy(&dsz, &desc->dwSize, sizeof(dsz));
+        if (dsz != sizeof(DSCBUFFERDESC) && dsz != sizeof(DSCBUFFERDESC1)) return DSERR_INVALIDPARAM;
+        if (!tt_mem_readable(desc, dsz)) return DSERR_INVALIDPARAM;
+        DSCBUFFERDESC d = {};
+        memcpy(&d, desc, dsz);
+        asm volatile("" : "+m"(d));
+        d.dwSize = dsz;
+        if (!d.dwBufferBytes || !d.lpwfxFormat) return DSERR_INVALIDPARAM;
+        std::vector<BYTE> wf_copy;
+        HRESULT sh = snapshot_format(d.lpwfxFormat, wf_copy, false);
+        if (sh != DS_OK_) return sh;
+        const WAVEFORMATEX *w = (const WAVEFORMATEX *)wf_copy.data();
         Fmt f;
         if (parse_format(w, &f) != DS_OK_) return DSERR_BADFORMAT;
-        if (desc->dwSize == sizeof(DSCBUFFERDESC) && desc->dwFXCount) return DSERR_FXUNAVAILABLE;   /* no AEC/noise suppression */
-        if (desc->dwBufferBytes > UINT32_MAX - (f.block - 1)) return DSERR_INVALIDPARAM;
+        normalize_format(wf_copy);
+        if (d.dwSize == sizeof(DSCBUFFERDESC) && d.dwFXCount) return DSERR_FXUNAVAILABLE;   /* no AEC/noise suppression */
+        if (d.dwBufferBytes > UINT32_MAX - (f.block - 1)) return DSERR_INVALIDPARAM;
         CaptureBuffer *b = new (std::nothrow) CaptureBuffer();
         if (!b) return DSERR_OUTOFMEMORY;
         b->block = f.block;
-        b->len = (desc->dwBufferBytes + f.block - 1) / f.block * f.block;
+        b->len = (d.dwBufferBytes + f.block - 1) / f.block * f.block;
         b->mem = (BYTE *)calloc(1, b->len);
         if (!b->mem) { delete b; return DSERR_OUTOFMEMORY; }
         b->silence = f.kind == K_U8 ? 0x80 : 0;
         if (b->silence) memset(b->mem, 0x80, b->len);
-        b->flags = desc->dwFlags & ~DSCBCAPS_CTRLFX;
-        b->wfx = copy_format(w);
+        b->flags = d.dwFlags & ~DSCBCAPS_CTRLFX;
+        b->wfx = wf_copy;
         b->event = new_event();
         b->quit = new_event();
         /* WASAPI rejects a header whose nAvgBytesPerSec does not match the layout (E_INVALIDARG, like
          * Windows' engine); DirectSound capture accepts it and so do we: hand WASAPI a completed copy */
-        std::vector<BYTE> wf = copy_format(w);
-        ((WAVEFORMATEX *)wf.data())->nAvgBytesPerSec = (DWORD)w->nBlockAlign * w->nSamplesPerSec;
+        std::vector<BYTE> wf = std::move(wf_copy);
+        auto *wfp = (WAVEFORMATEX *)wf.data();
+        wfp->nAvgBytesPerSec = (DWORD)wfp->nBlockAlign * wfp->nSamplesPerSec;
         tt::AudioSpec &spec = b->keep.spec;
         spec.flow = 1;
         spec.flags = 0x80040000u /* AUTOCONVERTPCM | EVENTCALLBACK */;
@@ -483,15 +494,16 @@ HRESULT duplex_qi(FullDuplex *f, const GUID &iid, void **out)
 /* dsound's class factories answer a NULL result pointer with DSERR_INVALIDPARAM (Wine's propset.c) */
 template <class T> HRESULT make(T *o, const GUID &iid, void **out)
 {
-    if (!out) { o->Release(); return E_INVALIDARG; }
+    if (!out) { if (o) o->Release(); return E_INVALIDARG; }
+    if (!o) { *out = nullptr; return E_OUTOFMEMORY; }
     HRESULT hr = o->QueryInterface(iid, out);
     o->Release();
     return hr;
 }
-HRESULT create_ds(const GUID &iid, void **out) { return make(new DSound(false), iid, out); }
-HRESULT create_ds8(const GUID &iid, void **out) { return make(new DSound(true), iid, out); }
-HRESULT create_dsc(const GUID &iid, void **out) { return make(new DSoundCapture(), iid, out); }
-HRESULT create_fd(const GUID &iid, void **out) { return make(new FullDuplex(), iid, out); }
+HRESULT create_ds(const GUID &iid, void **out) { return make(new (std::nothrow) DSound(false), iid, out); }
+HRESULT create_ds8(const GUID &iid, void **out) { return make(new (std::nothrow) DSound(true), iid, out); }
+HRESULT create_dsc(const GUID &iid, void **out) { return make(new (std::nothrow) DSoundCapture(), iid, out); }
+HRESULT create_fd(const GUID &iid, void **out) { return make(new (std::nothrow) FullDuplex(), iid, out); }
 
 /* ------------------------------------------------------------------ DirectSoundPrivate */
 
@@ -627,8 +639,10 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IKsPropertySet }); }
     HRESULT WINAPI QuerySupport(const GUID &set, ULONG id, ULONG *support) override
     {
-        if (!support) return E_POINTER;
-        if (set != DSPROPSETID_DirectSoundDevice || id < 1 || id > 8) return E_PROP_ID_UNSUPPORTED_;
+        if (!support || !tt_mem_writable(support, sizeof(*support))) return E_POINTER;
+        const GUID *pset = tt_refiid_ptr(set);
+        if (!pset) return E_POINTER;
+        if (*pset != DSPROPSETID_DirectSoundDevice || id < 1 || id > 8) return E_PROP_ID_UNSUPPORTED_;
         *support = 1;   /* KSPROPERTY_SUPPORT_GET: read only */
         return S_OK;
     }
@@ -640,25 +654,39 @@ public:
     HRESULT WINAPI Get(const GUID &set, ULONG id, void *inst, ULONG ninst, void *data, ULONG ndata, ULONG *ret) override
     {
         (void)inst; (void)ninst;
-        if (set != DSPROPSETID_DirectSoundDevice || id < 1 || id > 8) return E_PROP_ID_UNSUPPORTED_;
+        const GUID *pset = tt_refiid_ptr(set);
+        if (!pset) return E_POINTER;
+        if (*pset != DSPROPSETID_DirectSoundDevice || id < 1 || id > 8) return E_PROP_ID_UNSUPPORTED_;
         static const ULONG sizes[9] = { 0, sizeof(WaveMapA), sizeof(Desc1), sizeof(EnumData), sizeof(WaveMapW), sizeof(DescA), sizeof(DescW),
                                         sizeof(EnumData), sizeof(EnumData) };
-        if (ret) *ret = sizes[id];
+        if (ret) {
+            if (!tt_mem_writable(ret, sizeof(*ret))) return E_POINTER;
+            *ret = sizes[id];
+        }
         if (!data || ndata < sizes[id]) return E_INVALIDARG;
+        bool writes_data = (id == 1 || id == 2 || id == 4 || id == 5 || id == 6);
+        if (writes_data ? !tt_mem_writable(data, sizes[id]) : !tt_mem_readable(data, sizes[id])) return E_INVALIDARG;
         switch (id) {
         case 1: case 4: {   /* WAVEDEVICEMAPPING_A/W: a wave device's name -> its DirectSound GUID */
-            int flow = id == 1 ? ((WaveMapA *)data)->DataFlow : ((WaveMapW *)data)->DataFlow;
+            int flow;
             std::vector<WCHAR> name;
             if (id == 1) {
-                const char *a = ((WaveMapA *)data)->DeviceName;
-                if (!a) return DSERR_INVALIDPARAM;
-                int n = k32().MultiByteToWideChar(0, 0, a, -1, nullptr, 0);
+                WaveMapA wm;
+                memcpy(&wm, data, sizeof(wm));
+                flow = wm.DataFlow;
+                std::string a;
+                if (!wm.DeviceName || !tt_probe_copy_astr(wm.DeviceName, a, 4096)) return DSERR_INVALIDPARAM;
+                int n = k32().MultiByteToWideChar(0, 0, a.c_str(), -1, nullptr, 0);
                 name.resize(n > 0 ? n : 1);
-                if (n > 0) k32().MultiByteToWideChar(0, 0, a, -1, name.data(), n);
+                if (n > 0) k32().MultiByteToWideChar(0, 0, a.c_str(), -1, name.data(), n);
             } else {
-                const WCHAR *w = ((WaveMapW *)data)->DeviceName;
-                if (!w) return DSERR_INVALIDPARAM;
-                name.assign(w, w + tt_wcslen(w) + 1);
+                WaveMapW wm;
+                memcpy(&wm, data, sizeof(wm));
+                flow = wm.DataFlow;
+                std::u16string w;
+                if (!wm.DeviceName || !tt_probe_copy_wstr(wm.DeviceName, w, 4096)) return DSERR_INVALIDPARAM;
+                name.assign(w.begin(), w.end());
+                name.push_back(0);
             }
             if (flow != 0 && flow != 1) return DSERR_INVALIDPARAM;
             for (DsDevInfo &e : ds_devices()) {
@@ -667,44 +695,66 @@ public:
                 /* the full name, or the 31 characters waveOutGetDevCaps reports */
                 bool same = (len == full || (len == 31 && full > 31)) && !memcmp(name.data(), e.name.data(), len * sizeof(WCHAR));
                 if (!same) continue;
-                if (id == 1) ((WaveMapA *)data)->DeviceId = e.guid; else ((WaveMapW *)data)->DeviceId = e.guid;
+                size_t off = id == 1 ? offsetof(WaveMapA, DeviceId) : offsetof(WaveMapW, DeviceId);
+                memcpy((BYTE *)data + off, &e.guid, sizeof(GUID));
                 return S_OK;
             }
             return DSERR_INVALIDPARAM;
         }
         case 2: case 5: case 6: {   /* DESCRIPTION_1/A/W */
+            GUID want;
+            memcpy(&want, id == 2 ? (const BYTE *)data : (const BYTE *)data + offsetof(DescA, DeviceId), sizeof(want));
             DsDevInfo d;
-            if (!lookup(*(const GUID *)(id == 2 ? (BYTE *)data : (BYTE *)data + 8), &d)) return E_PROP_ID_UNSUPPORTED_;
-            if (id == 2) fill_1(d, (Desc1 *)data);
-            else if (id == 5) fill_a(d, (DescA *)data);
-            else fill_w(d, (DescW *)data, true);
+            if (!lookup(want, &d)) return E_PROP_ID_UNSUPPORTED_;
+            if (id == 2) { Desc1 o; fill_1(d, &o); memcpy(data, &o, sizeof(o)); }
+            else if (id == 5) { DescA o; fill_a(d, &o); memcpy(data, &o, sizeof(o)); }
+            else { DescW o; fill_w(d, &o, true); memcpy(data, &o, sizeof(o)); }
             return S_OK;
         }
         default: {   /* ENUMERATE_1/A/W: render devices, then capture devices, until the callback says stop */
-            EnumData *e = (EnumData *)data;
-            if (!e->Callback) return E_INVALIDARG;
-            for (DsDevInfo &d : ds_devices()) {
+            EnumData e;
+            memcpy(&e, data, sizeof(e));
+            if (!e.Callback || !tt_code_callable(e.Callback)) return E_INVALIDARG;
+            struct EnumCtx {
+                std::vector<DsDevInfo> devs;
+                std::vector<char> nm, md, ifc_a;
+                std::vector<WCHAR> ifc_w;
+            };
+            EnumCtx *ec = new (std::nothrow) EnumCtx();
+            if (!ec) return E_OUTOFMEMORY;
+            ec->devs = ds_devices();
+            tt::UnwindUndo undo(ec, [](void *p) { delete (EnumCtx *)p; });
+            for (DsDevInfo &d : ec->devs) {
                 BOOL go;
-                if (id == 3) { Desc1 o; fill_1(d, &o); go = ((BOOL (WINAPI *)(Desc1 *, void *))e->Callback)(&o, e->Context); }
-                else if (id == 7) {
-                    DescA o; std::vector<char> nm = narrow(d.name), md = narrow(d.id), ifc = narrow(interface_path(d));
+                if (id == 3) {
+                    Desc1 o; fill_1(d, &o);
+                    tt::AppCall app;
+                    go = ((BOOL (WINAPI *)(Desc1 *, void *))e.Callback)(&o, e.Context);
+                } else if (id == 7) {
+                    DescA o;
+                    ec->nm = narrow(d.name); ec->md = narrow(d.id); ec->ifc_a = narrow(interface_path(d));
                     o.Type = DSDEV_TYPE_WDM; o.DataFlow = d.flow; o.DeviceId = d.guid; o.WaveDeviceId = d.wave_id;
-                    o.Description = nm.data(); o.Module = md.data(); o.Interface = ifc.data();
-                    go = ((BOOL (WINAPI *)(DescA *, void *))e->Callback)(&o, e->Context);
+                    o.Description = ec->nm.data(); o.Module = ec->md.data(); o.Interface = ec->ifc_a.data();
+                    tt::AppCall app;
+                    go = ((BOOL (WINAPI *)(DescA *, void *))e.Callback)(&o, e.Context);
                 } else {
-                    DescW o; std::vector<WCHAR> ifc = interface_path(d);
+                    DescW o;
+                    ec->ifc_w = interface_path(d);
                     fill_w(d, &o, false);
-                    o.Description = d.name.data(); o.Module = d.id.data(); o.Interface = ifc.data();
-                    go = ((BOOL (WINAPI *)(DescW *, void *))e->Callback)(&o, e->Context);
+                    o.Description = d.name.data(); o.Module = d.id.data(); o.Interface = ec->ifc_w.data();
+                    tt::AppCall app;
+                    go = ((BOOL (WINAPI *)(DescW *, void *))e.Callback)(&o, e.Context);
                 }
                 if (!go) break;
             }
+            undo.end();
+            delete ec;
             return S_OK;
         }
         }
     }
 };
-HRESULT create_priv(const GUID &iid, void **out) { return make(new PrivateProps(), iid, out); }
+HRESULT create_priv(const GUID &iid, void **out) { return make(new (std::nothrow) PrivateProps(), iid, out); }
 
 /* CLSID_DirectSoundPrivate is not registered: only dsound's DllGetClassObject hands out its factory,
  * CoCreateInstance says REGDB_E_CLASSNOTREG (Wine's Windows-verified dsound.c/dsound8.c) */
@@ -721,7 +771,8 @@ public:
 };
 HRESULT priv_class_object(const GUID &iid, void **out)
 {
-    PrivFactory *f = new PrivFactory();
+    PrivFactory *f = new (std::nothrow) PrivFactory();
+    if (!f) { if (out) *out = nullptr; return E_OUTOFMEMORY; }
     HRESULT hr = f->QueryInterface(iid, out);
     f->Release();
     return hr;
@@ -742,7 +793,8 @@ static HRESULT ds_create(const GUID *guid, IDirectSound **out, tt::IUnknown *out
     if (!out) return DSERR_INVALIDPARAM;
     *out = nullptr;
     if (outer) return DSERR_NOAGGREGATION;
-    DSound *d = new DSound(v8);
+    DSound *d = new (std::nothrow) DSound(v8);
+    if (!d) return DSERR_OUTOFMEMORY;
     HRESULT hr = d->Initialize(guid);
     if (hr != DS_OK_) { d->Release(); return hr; }
     *out = d;
@@ -754,13 +806,13 @@ static WINAPI HRESULT tt_DirectSoundEnumerateW(DSENUMCALLBACKW cb, void *ctx) { 
 static WINAPI HRESULT tt_DirectSoundCaptureEnumerateW(DSENUMCALLBACKW cb, void *ctx) { return enumerate(1, cb, ctx); }
 static WINAPI HRESULT tt_DirectSoundEnumerateA(DSENUMCALLBACKA cb, void *ctx)
 {
-    if (!cb) return DSERR_INVALIDPARAM;
+    if (!cb || !tt_code_callable((void *)cb)) return DSERR_INVALIDPARAM;
     EnumA e = { cb, ctx };
     return enumerate(0, enum_a, &e);
 }
 static WINAPI HRESULT tt_DirectSoundCaptureEnumerateA(DSENUMCALLBACKA cb, void *ctx)
 {
-    if (!cb) return DSERR_INVALIDPARAM;
+    if (!cb || !tt_code_callable((void *)cb)) return DSERR_INVALIDPARAM;
     EnumA e = { cb, ctx };
     return enumerate(1, enum_a, &e);
 }
@@ -771,7 +823,8 @@ static HRESULT dsc_create(const GUID *guid, IDirectSoundCapture **out, tt::IUnkn
      * bug: the pointer was cleared) */
     if (outer) return DSERR_NOAGGREGATION;
     *out = nullptr;
-    DSoundCapture *c = new DSoundCapture();
+    DSoundCapture *c = new (std::nothrow) DSoundCapture();
+    if (!c) return DSERR_OUTOFMEMORY;
     HRESULT hr = c->Initialize(guid);
     if (hr != DS_OK_) { c->Release(); return hr; }
     *out = c;

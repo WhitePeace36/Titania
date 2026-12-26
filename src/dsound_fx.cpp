@@ -597,7 +597,6 @@ struct DmoState {
     DWORD held_pos = 0;
     uint64_t held_gen = 0, next_held_gen = 0;
     std::vector<HeldPin> held_pins;
-    std::vector<float> scratch;
     ~DmoState()
     {
         if (held && tt_probe_com_slots(held, { 2 }, false)) { tt::AppCall a; held->Release(); }
@@ -671,26 +670,31 @@ struct DmoState {
         const WAVEFORMATEX &f = in;
         bool is_float = in_float;
         if (!(f.wBitsPerSample == 8 || f.wBitsPerSample == 16 || (f.wBitsPerSample == 32 && is_float))) return;   /* a buffer format the DSP does not read */
-        UINT32 bps = f.wBitsPerSample / 8, ch = f.nChannels ? f.nChannels : 1, frames = bytes / (bps * ch);
+        UINT32 bps = f.wBitsPerSample / 8, ch = f.nChannels ? f.nChannels : 1;
+        if (ch > MAX_CH) return;
+        UINT32 frames = bytes / (bps * ch);
         if (!frames) return;
-        if (zero) memset(data, bps == 1 ? 0x80 : 0, (size_t)frames * bps * ch);
-        scratch.resize((size_t)frames * ch);
-        float *x = scratch.data();
-        size_t n = (size_t)frames * ch;
-        if (bps == 1) for (size_t i = 0; i < n; i++) x[i] = (data[i] - 128) / 128.0f;
-        else if (bps == 2) for (size_t i = 0; i < n; i++) { int16_t v; memcpy(&v, data + 2 * i, 2); x[i] = v / 32768.0f; }
-        else memcpy(x, data, n * 4);
+        float x[256 * MAX_CH];
         pthread_mutex_t *l = core->dev_lock();   /* attached to a buffer: the mixer shares the state */
         for (UINT32 done = 0; done < frames; ) {   /* in slices: the mixer never waits long behind an application's Process */
             UINT32 k = frames - done < 256 ? frames - done : 256;
-            if (l) pthread_mutex_lock(l);
-            core->process(x + (size_t)done * ch, k);
-            if (l) pthread_mutex_unlock(l);
+            size_t n = (size_t)k * ch;
+            BYTE *p = data + (size_t)done * ch * bps;
+            if (zero) memset(x, 0, n * sizeof(float));
+            else if (bps == 1) for (size_t i = 0; i < n; i++) x[i] = (p[i] - 128) / 128.0f;
+            else if (bps == 2) for (size_t i = 0; i < n; i++) { int16_t v; memcpy(&v, p + 2 * i, 2); x[i] = v / 32768.0f; }
+            else memcpy(x, p, n * 4);
+            if (l) {
+                tt::ScopedLock lg(*l);
+                core->process(x, k);
+            } else {
+                core->process(x, k);
+            }
+            if (bps == 1) for (size_t i = 0; i < n; i++) { float v = x[i] * 128.0f + 128.0f; p[i] = (BYTE)(v < 0 ? 0 : v > 255 ? 255 : lrintf(v)); }
+            else if (bps == 2) for (size_t i = 0; i < n; i++) { float v = x[i] * 32768.0f; int16_t o = (int16_t)(v < -32768 ? -32768 : v > 32767 ? 32767 : lrintf(v)); memcpy(p + 2 * i, &o, 2); }
+            else memcpy(p, x, n * 4);
             done += k;
         }
-        if (bps == 1) for (size_t i = 0; i < n; i++) { float v = x[i] * 128.0f + 128.0f; data[i] = (BYTE)(v < 0 ? 0 : v > 255 ? 255 : lrintf(v)); }
-        else if (bps == 2) for (size_t i = 0; i < n; i++) { float v = x[i] * 32768.0f; int16_t o = (int16_t)(v < -32768 ? -32768 : v > 32767 ? 32767 : lrintf(v)); memcpy(data + 2 * i, &o, 2); }
-        else memcpy(data, x, n * 4);
     }
 };
 

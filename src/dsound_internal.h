@@ -314,6 +314,9 @@ struct EnumA { DSENUMCALLBACKA cb; void *ctx; };
 /* defined in one dsound*.cpp file and used by the others */
 const K32 &k32();
 std::vector<BYTE> copy_format(const WAVEFORMATEX *w);
+HRESULT snapshot_format(const WAVEFORMATEX *w, std::vector<BYTE> &out, bool allow_extra);
+void normalize_format(std::vector<BYTE> &v);
+HRESULT get_format(const std::vector<BYTE> &f, WAVEFORMATEX *out, DWORD size, DWORD *written);
 bool endpoint_guid(IMMDevice_ *dev, GUID *g, WCHAR **name);
 IMMDeviceEnumerator_ *enumerator();
 int default_role(int flow, const GUID *want);
@@ -687,7 +690,7 @@ public:
     bool stale3d = false;           /* the listener changed: recalc before the next pass */
     std::vector<DSBPOSITIONNOTIFY> notifies;   /* sorted, DSBPN_OFFSETSTOP first */
     std::vector<FxSlot> fx;
-    std::vector<BYTE> fxdata;          /* application effects: the processed copy of the data the mixer reads */
+    BYTE *fxdata = nullptr;            /* application effects: the processed copy of the data the mixer reads */
     uint64_t fx_start = 0, fx_count = 0;   /* frames of fxdata processed from fx_start on (wrapping) */
     uint64_t fx_pending = 0;               /* frames after those the mixer is processing unlocked */
     uint32_t fx_gen = 0;                   /* bumped when fxdata's processed frames go stale (Play, Unlock): drops pending ones */
@@ -706,6 +709,7 @@ public:
             for (FxSlot &s : fx) if (s.core()) s.core()->set_lock(nullptr);
         }
         fx.clear();
+        free(fxdata);
         if (data && !__atomic_sub_fetch(&data->refs, 1, __ATOMIC_ACQ_REL)) delete data;
         dev->release();
     }
@@ -745,7 +749,10 @@ public:
         if (!data || !data->mem) {
             BYTE *mem = (BYTE *)malloc(n);
             if (!mem) return DSERR_OUTOFMEMORY;
-            if (!data) data = new Shared();
+            if (!data) {
+                data = new (std::nothrow) Shared();
+                if (!data) { free(mem); return DSERR_OUTOFMEMORY; }
+            }
             data->mem = mem; data->len = n;
         }
         /* reused, never reallocated: a DSSCL_WRITEPRIMARY app may still hold a Lock() pointer (bug: freed under it) */

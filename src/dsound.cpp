@@ -56,6 +56,7 @@
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/muldiv64.h"
+#include "util/unwind_undo.h"
 #include <sched.h>
 #include <new>
 HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);
@@ -219,23 +220,78 @@ HRESULT parse_format(const WAVEFORMATEX *w, Fmt *f)
     return DS_OK_;
 }
 
-/* a copy of a WAVEFORMATEX(+cbSize) for GetFormat; EXTENSIBLE with 0 valid bits reads back filled in (Vista+) */
+/* a copy of a WAVEFORMATEX(+cbSize) for internal/already-validated callers; EXTENSIBLE with 0 valid bits reads back filled in (Vista+) */
 std::vector<BYTE> copy_format(const WAVEFORMATEX *w)
 {
-    size_t n = sizeof(WAVEFORMATEX) + (w->wFormatTag == 1 ? 0 : w->cbSize);
+    bool no_extra = (w->wFormatTag == 1 || w->wFormatTag == 3);
+    size_t n = sizeof(WAVEFORMATEX) + (no_extra ? 0 : w->cbSize);
     std::vector<BYTE> v((const BYTE *)w, (const BYTE *)w + n);
     auto *c = (WAVEFORMATEX *)v.data();
-    if (w->wFormatTag == 1) c->cbSize = 0;
+    if (no_extra) c->cbSize = 0;
     if (c->wFormatTag == 0xFFFE && n >= sizeof(WAVEFORMATEXTENSIBLE) && !((WAVEFORMATEXTENSIBLE *)c)->wValidBitsPerSample)
         ((WAVEFORMATEXTENSIBLE *)c)->wValidBitsPerSample = c->wBitsPerSample;
     return v;
 }
 
+/* Probe and snapshot a guest WAVEFORMATEX(+extra) once (no TOCTOU, no unbounded cbSize OOB read).
+ * PCM (1) and IEEE float (3) ignore/zero cbSize (18 bytes); WAVE_FORMAT_EXTENSIBLE (0xFFFE) reads at most
+ * 40 bytes (leaving cbSize intact for parse_format); other tags read 18 + cbSize only when allow_extra is true. */
+HRESULT snapshot_format(const WAVEFORMATEX *w, std::vector<BYTE> &out, bool allow_extra)
+{
+    if (!w || !tt_mem_readable(w, sizeof(WAVEFORMATEX))) return DSERR_INVALIDPARAM;
+    WAVEFORMATEX hdr = {};
+    memcpy(&hdr, w, sizeof(hdr));
+    asm volatile("" : "+m"(hdr));
+    if (hdr.wFormatTag == 1 || hdr.wFormatTag == 3) {
+        hdr.cbSize = 0;
+        out.assign((const BYTE *)&hdr, (const BYTE *)&hdr + sizeof(hdr));
+        return DS_OK_;
+    }
+    if (hdr.wFormatTag == 0xFFFE) {
+        if (hdr.cbSize < 22) {
+            out.assign((const BYTE *)&hdr, (const BYTE *)&hdr + sizeof(hdr));
+            return DS_OK_;
+        }
+        const BYTE *extra = (const BYTE *)w + sizeof(WAVEFORMATEX);
+        if (!tt_mem_readable(extra, 22)) return DSERR_INVALIDPARAM;
+        WAVEFORMATEXTENSIBLE ext = {};
+        ext.Format = hdr;
+        memcpy((BYTE *)&ext + sizeof(WAVEFORMATEX), extra, 22);
+        asm volatile("" : "+m"(ext));
+        out.assign((const BYTE *)&ext, (const BYTE *)&ext + sizeof(ext));
+        return DS_OK_;
+    }
+    if (!allow_extra || !hdr.cbSize) {
+        out.assign((const BYTE *)&hdr, (const BYTE *)&hdr + sizeof(hdr));
+        return DS_OK_;
+    }
+    if (hdr.cbSize > 4096) return DSERR_INVALIDPARAM;
+    const BYTE *extra = (const BYTE *)w + sizeof(WAVEFORMATEX);
+    if (!tt_mem_readable(extra, hdr.cbSize)) return DSERR_INVALIDPARAM;
+    out.resize(sizeof(WAVEFORMATEX) + hdr.cbSize);
+    memcpy(out.data(), &hdr, sizeof(hdr));
+    memcpy(out.data() + sizeof(WAVEFORMATEX), extra, hdr.cbSize);
+    return DS_OK_;
+}
+
+void normalize_format(std::vector<BYTE> &v)
+{
+    if (v.size() < sizeof(WAVEFORMATEXTENSIBLE)) return;
+    auto *c = (WAVEFORMATEX *)v.data();
+    if (c->wFormatTag == 0xFFFE) {
+        if (c->cbSize > 22) c->cbSize = 22;
+        if (!((WAVEFORMATEXTENSIBLE *)c)->wValidBitsPerSample)
+            ((WAVEFORMATEXTENSIBLE *)c)->wValidBitsPerSample = c->wBitsPerSample;
+    }
+}
+
 HRESULT get_format(const std::vector<BYTE> &f, WAVEFORMATEX *out, DWORD size, DWORD *written)
 {
+    if (written && !tt_mem_writable(written, sizeof(*written))) return DSERR_INVALIDPARAM;
     DWORD need = (DWORD)f.size();
     if (out) {
         if (size < need) { if (written) *written = 0; return DSERR_INVALIDPARAM; }
+        if (!tt_mem_writable(out, need)) return DSERR_INVALIDPARAM;
         memcpy(out, f.data(), need);
         if (written) *written = need;
         return DS_OK_;
@@ -704,7 +760,7 @@ bool Buffer::app_fx_queue(uint64_t need, FxJob &j)
     for (int k = 0; k < 2 && fx_count + j.frames < want; k++) {
         const uint64_t at = (fx_start + fx_count + j.frames) % n, rest = want - fx_count - j.frames;
         const uint64_t len = n - at < rest ? n - at : rest;
-        j.p[k] = fxdata.data() + (size_t)at * fmt.block;
+        j.p[k] = fxdata + (size_t)at * fmt.block;
         j.bytes[k] = (ULONG)(len * fmt.block);
         memcpy(j.p[k], data->mem + (size_t)at * fmt.block, j.bytes[k]);
         j.frames += len;
@@ -732,7 +788,7 @@ void Device::run_app_fx(UINT32 frames)
 {
     if (level == DSSCL_WRITEPRIMARY) return;
     for (Buffer *b : buffers) {
-        if (!b->playing || b->fxdata.empty() || fx_jobs.size() == fx_jobs.capacity()) continue;
+        if (!b->playing || !b->fxdata || fx_jobs.size() == fx_jobs.capacity()) continue;
         FxJob j;
         if (!b->app_fx_queue(b->fx_need(frames), j) || !b->iface_try_up()) continue;
         b->pins++;
@@ -773,9 +829,9 @@ bool Buffer::mix_begin(UINT32 frames)
     if (!nframes()) { playing = false; return false; }
     if (stale3d) recalc();
     mx.mem = data->mem;
-    if (!fxdata.empty()) {
+    if (fxdata) {
         if (fx_count < app_fx_want(fx_need(frames))) return false;   /* not processed yet (started or moved while the effects ran) */
-        mx.mem = fxdata.data();
+        mx.mem = fxdata;
     }
     mx.start = pos;
     mx.step = step;
@@ -1230,7 +1286,7 @@ HRESULT WINAPI TT_NOSP Buffer::Unlock(void *p1, DWORD n1, void *p2, DWORD n2)
                 !region_unlock_extra_ms(data, (const BYTE *)p, &off, &bytes))
                 return DSERR_INVALIDPARAM;   /* starts no locked piece */
         }
-        if (__builtin_expect(!fxdata.empty(), 0)) app_fx_trim(off, bytes);
+        if (__builtin_expect(fxdata != nullptr, 0)) app_fx_trim(off, bytes);
         data->locked -= (LONG)bytes;
     }
     if (data->locked < 0) data->locked = 0;
@@ -1296,15 +1352,17 @@ HRESULT WINAPI Buffer::SetFormat(const WAVEFORMATEX *f)
         DsGuard l(dev->lock);
         if (dev->level == DSSCL_NORMAL) return DSERR_PRIOLEVELNEEDED;
     }
-    if (!f || !basic_format_ok(f)) return DSERR_INVALIDPARAM;
-    if (f->wFormatTag == 0xFFFE && (f->cbSize < 22 || ((const WAVEFORMATEXTENSIBLE *)f)->wValidBitsPerSample > f->wBitsPerSample))
-        return DSERR_INVALIDPARAM;
-    if (f->nChannels > 2 && f->wFormatTag != 0xFFFE) return DSERR_ALLOCATED;
-    /* Copy guest format off-lock so bad pointers fault cleanly without holding dev->lock. */
-    std::vector<BYTE> wf_copy = copy_format(f);
+    std::vector<BYTE> wf_copy;
+    HRESULT sh = snapshot_format(f, wf_copy, true);
+    if (sh != DS_OK_) return sh;
     const WAVEFORMATEX *lf = (const WAVEFORMATEX *)wf_copy.data();
+    if (!basic_format_ok(lf)) return DSERR_INVALIDPARAM;
+    if (lf->wFormatTag == 0xFFFE && (lf->cbSize < 22 || ((const WAVEFORMATEXTENSIBLE *)lf)->wValidBitsPerSample > lf->wBitsPerSample))
+        return DSERR_INVALIDPARAM;
+    if (lf->nChannels > 2 && lf->wFormatTag != 0xFFFE) return DSERR_ALLOCATED;
     Fmt nf;
     bool mixable = parse_format(lf, &nf) == DS_OK_;
+    normalize_format(wf_copy);
     DsGuard l(dev->lock);
     if (dev->level == DSSCL_NORMAL) return DSERR_PRIOLEVELNEEDED;
     /* the primary buffer (written by DSSCL_WRITEPRIMARY applications) is re-created in the format;
@@ -1364,17 +1422,49 @@ HRESULT WINAPI Buffer::SetFX(DWORD count, DSEFFECTDESC *desc, DWORD *results)
     if (primary) return DSERR_CONTROLUNAVAIL;
     if ((count && !desc) || (!count && (desc || results))) return DSERR_INVALIDPARAM;
     if (!(flags & DSBCAPS_CTRLFX)) return DSERR_CONTROLUNAVAIL;
+    size_t desc_bytes = 0, res_bytes = 0;
+    if (__builtin_mul_overflow((size_t)count, sizeof(DSEFFECTDESC), &desc_bytes) ||
+        __builtin_mul_overflow((size_t)count, sizeof(DWORD), &res_bytes))
+        return DSERR_INVALIDPARAM;
+    if (count) {
+        if (!tt_mem_readable(desc, desc_bytes)) return DSERR_INVALIDPARAM;
+        if (results && !tt_mem_writable(results, res_bytes)) return DSERR_INVALIDPARAM;
+    }
+    struct FxBuild {
+        DSEFFECTDESC *descs = nullptr;
+        DWORD *res_buf = nullptr;
+        std::vector<FxSlot> slots;
+        ~FxBuild() { free(descs); free(res_buf); }
+    };
+    auto *st = new (std::nothrow) FxBuild();
+    if (!st) return DSERR_OUTOFMEMORY;
+    if (count) {
+        st->descs = (DSEFFECTDESC *)malloc(desc_bytes);
+        st->res_buf = (DWORD *)calloc(count, sizeof(DWORD));
+        if (!st->descs || !st->res_buf) { delete st; return DSERR_OUTOFMEMORY; }
+        memcpy(st->descs, desc, desc_bytes);
+        asm volatile("" : : "r"(st->descs) : "memory");
+        for (DWORD i = 0; i < count; i++)
+            if (st->descs[i].dwSize != sizeof(DSEFFECTDESC)) { delete st; return DSERR_INVALIDPARAM; }
+    }
     {
         DsGuard l(dev->lock);
-        if (playing || data->locked > 0) return DSERR_INVALIDCALL;
+        if (playing || data->locked > 0) { delete st; return DSERR_INVALIDCALL; }
     }
-    std::vector<FxSlot> slots;
+    auto drop_build = [](void *p) {
+        auto *b = (FxBuild *)p;
+        std::vector<FxSlot> local;
+        local.swap(b->slots);
+        delete b;
+        release_fx_slots(local);
+    };
+    tt::UnwindUndo undo(st, drop_build);
     HRESULT hr = DS_OK_;
     for (DWORD i = 0; i < count; i++) {
         tt::IUnknown *obj = nullptr, *inplace = nullptr;
         FxCore *core = nullptr;
-        HRESULT r = create_fx(desc[i].guidDSFXClass, &obj, &core);
-        if (r == REGDB_E_CLASSNOTREG) r = app_dmo_create(desc[i].guidDSFXClass, wfx.data(), wfx.size(), &obj, &inplace);
+        HRESULT r = create_fx(st->descs[i].guidDSFXClass, &obj, &core);
+        if (r == REGDB_E_CLASSNOTREG) r = app_dmo_create(st->descs[i].guidDSFXClass, wfx.data(), wfx.size(), &obj, &inplace);
         FxRef box(r == S_OK && obj ? new (std::nothrow) FxBox(obj, core, inplace) : nullptr);
         if (r == S_OK && !box) {
             if (core && core->dmo) dmo_detach(core->dmo);
@@ -1387,28 +1477,40 @@ HRESULT WINAPI Buffer::SetFX(DWORD count, DSEFFECTDESC *desc, DWORD *results)
             }
             r = DSERR_OUTOFMEMORY;
         }
-        if (r == S_OK && (desc[i].dwFlags & 0x1 /* DSFX_LOCHARDWARE */)) { release_fx_ref(box); r = DSERR_FXUNAVAILABLE; }
+        if (r == S_OK && (st->descs[i].dwFlags & 0x1 /* DSFX_LOCHARDWARE */)) { release_fx_ref(box); r = DSERR_FXUNAVAILABLE; }
         if (r != S_OK) {
             if (hr == DS_OK_) hr = r;
-            if (results) results[i] = (r == REGDB_E_CLASSNOTREG || r == (HRESULT)0x80040205 /* DMO_E_TYPE_NOT_ACCEPTED */) ? DSFXR_UNKNOWN : DSFXR_FAILED;
+            st->res_buf[i] = (r == REGDB_E_CLASSNOTREG || r == (HRESULT)0x80040205 /* DMO_E_TYPE_NOT_ACCEPTED */) ? DSFXR_UNKNOWN : DSFXR_FAILED;
             continue;
         }
         if (core) core->configure(dev->rate, fmt.ch);
-        if (results) results[i] = DSFXR_LOCSOFTWARE;
-        slots.push_back(FxSlot{ desc[i].guidDSFXClass, std::move(box) });
+        st->res_buf[i] = DSFXR_LOCSOFTWARE;
+        st->slots.push_back(FxSlot{ st->descs[i].guidDSFXClass, std::move(box) });
     }
+    undo.end();
+    std::vector<FxSlot> slots;
+    slots.swap(st->slots);
     if (hr != DS_OK_) {
         /* none are created: the effects that would have worked report DSFXR_PRESENT, the failed ones keep their
          * reason; the buffer is left without effects, its previous ones are gone too (Windows; bug: they stayed) */
-        for (DWORD i = 0; results && i < count; i++) if (results[i] == DSFXR_LOCSOFTWARE) results[i] = DSFXR_PRESENT;
+        for (DWORD i = 0; i < count; i++) if (st->res_buf[i] == DSFXR_LOCSOFTWARE) st->res_buf[i] = DSFXR_PRESENT;
         release_fx_slots(slots);
     }
+    if (results && count) memcpy(results, st->res_buf, res_bytes);
+    delete st;
     std::vector<FxSlot> old;
-    std::vector<BYTE> copy;
+    BYTE *copy = nullptr;
     for (FxSlot &s : slots) {
-        if (s.core() && s.core()->dmo) dmo_attach(s.core()->dmo, wfx.data(), wfx.size(), dev->rate);   /* outside the device lock (lock order) */
-        if (s.inplace() && copy.empty()) copy.resize(data->len);
+        if (s.inplace() && !copy) {
+            copy = (BYTE *)calloc(1, data->len);
+            if (!copy) {
+                release_fx_slots(slots);
+                return DSERR_OUTOFMEMORY;
+            }
+        }
     }
+    for (FxSlot &s : slots)
+        if (s.core() && s.core()->dmo) dmo_attach(s.core()->dmo, wfx.data(), wfx.size(), dev->rate);   /* outside the device lock (lock order) */
     /* fx, fxdata and fx_jobs change only while the mixer runs no effects unlocked. fx_lock keeps Play out until the
      * effects are set (it would start the buffer with them half set); not held while waiting: an effect's Process
      * may call Play. */
@@ -1419,6 +1521,7 @@ HRESULT WINAPI Buffer::SetFX(DWORD count, DSEFFECTDESC *desc, DWORD *results)
         dev->lock.unlock();
         fx_lock.unlock();
         if (t_mixer_dev == dev) {   /* from an effect's own code on the mixer thread: waiting would never end */
+            free(copy);
             release_fx_slots(slots);
             return DSERR_INVALIDCALL;
         }
@@ -1429,6 +1532,7 @@ HRESULT WINAPI Buffer::SetFX(DWORD count, DSEFFECTDESC *desc, DWORD *results)
     if (playing || data->locked > 0) {   /* played or locked since the check above */
         dev->lock.unlock();
         fx_lock.unlock();
+        free(copy);
         release_fx_slots(slots);
         return DSERR_INVALIDCALL;
     }
@@ -1440,18 +1544,19 @@ HRESULT WINAPI Buffer::SetFX(DWORD count, DSEFFECTDESC *desc, DWORD *results)
         }
         old.swap(fx);
         fx.swap(slots);
-        fxdata.swap(copy);
+        std::swap(fxdata, copy);
         fx_count = 0;
         {   /* a parameter change in progress on another thread ends first */
             tt::ScopedLock dl(dev->dsp_lock);
             for (FxSlot &s : old) if (s.core()) s.core()->set_lock(nullptr);
         }
         size_t k = 0;   /* a job per buffer with application effects */
-        for (Buffer *b : dev->buffers) k += !b->fxdata.empty();
+        for (Buffer *b : dev->buffers) k += (b->fxdata != nullptr);
         if (dev->fx_jobs.capacity() < k) dev->fx_jobs.reserve(k);
         dev->lock.unlock();
     }
     fx_lock.unlock();
+    free(copy);
     release_fx_slots(old);   /* unpins outside all locks; concurrent GetObjectInPath/Play keep their own FxRef */
     return hr;
 }
@@ -1460,9 +1565,10 @@ HRESULT WINAPI Buffer::AcquireResources(DWORD aflags, DWORD count, DWORD *result
 {
     (void)aflags;
     if (primary || !(flags & DSBCAPS_LOCDEFER)) return DSERR_INVALIDCALL;
+    if (count && (!results || !tt_mem_writable(results, (size_t)count * sizeof(DWORD)))) return DSERR_INVALIDPARAM;
     {
         DsGuard l(dev->lock);
-        if (count != fx.size() || (count && !results)) return DSERR_INVALIDPARAM;
+        if (count != fx.size()) return DSERR_INVALIDPARAM;
         acquired = true;
     }
     for (DWORD i = 0; i < count; i++) results[i] = DSFXR_LOCSOFTWARE;

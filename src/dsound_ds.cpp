@@ -1,6 +1,8 @@
 /* dsound_ds.cpp: IDirectSoundNotify, IDirectSound3DBuffer/3DListener, IDirectSound8, enumeration (split from dsound.cpp) */
 #include "dsound_internal.h"
+#include "util/code_ptr.h"
 #include "util/com_alloc.h"
+#include "util/unwind_undo.h"
 #include <algorithm>
 #include <new>
 
@@ -325,10 +327,12 @@ HRESULT WINAPI DSound::CreateSoundBuffer(const DSBUFFERDESC *desc, IDirectSoundB
         return DS_OK_;
     }
     if (fl & DSBCAPS_LOCHARDWARE) return DSERR_UNSUPPORTED;   /* no hardware mixing since Vista */
-    const WAVEFORMATEX *w = d.lpwfxFormat;
-    if (!w) return DSERR_INVALIDPARAM;
+    std::vector<BYTE> wf_copy;
+    HRESULT hr = snapshot_format(d.lpwfxFormat, wf_copy, false);
+    if (hr != DS_OK_) return hr;
+    const WAVEFORMATEX *w = (const WAVEFORMATEX *)wf_copy.data();
     Fmt f;
-    HRESULT hr = parse_format(w, &f);
+    hr = parse_format(w, &f);
     if (hr != DS_OK_) return hr;
     if (d.dwBufferBytes < DSBSIZE_MIN || d.dwBufferBytes > DSBSIZE_MAX) return DSERR_INVALIDPARAM;
     if (ds8 && (fl & DSBCAPS_CTRL3D) && f.ch != 1) return DSERR_INVALIDPARAM;
@@ -337,6 +341,7 @@ HRESULT WINAPI DSound::CreateSoundBuffer(const DSBUFFERDESC *desc, IDirectSoundB
         if (!ds8) return DSERR_DS8_REQUIRED;
         if ((uint64_t)d.dwBufferBytes * 1000 < (uint64_t)w->nAvgBytesPerSec * 150 /* DSBSIZE_FX_MIN ms */) return DSERR_BUFFERTOOSMALL;
     }
+    normalize_format(wf_copy);
     HRESULT ok = DS_OK_;
     if ((fl & DSBCAPS_CTRL3D) && d.dwSize == sizeof(DSBUFFERDESC) &&
         (d.guid3DAlgorithm == DS3DALG_HRTF_FULL || d.guid3DAlgorithm == DS3DALG_HRTF_LIGHT))
@@ -353,7 +358,7 @@ HRESULT WINAPI DSound::CreateSoundBuffer(const DSBUFFERDESC *desc, IDirectSoundB
     b->data->mem = mem;
     b->data->len = len;
     b->flags = fl;
-    b->wfx = copy_format(w);
+    b->wfx = std::move(wf_copy);
     b->fmt = f;
     b->freq = f.rate;
     {
@@ -427,7 +432,7 @@ HRESULT WINAPI DSound::SetCooperativeLevel(HWND hwnd, DWORD level)
 
 HRESULT enumerate(int flow, DSENUMCALLBACKW cb, void *ctx)
 {
-    if (!cb) return DSERR_INVALIDPARAM;
+    if (!cb || !tt_code_callable((void *)cb)) return DSERR_INVALIDPARAM;
     IMMDeviceEnumerator_ *en = enumerator();
     if (!en) return DS_OK_;
     IMMDeviceCollection_ *c = nullptr;
@@ -438,7 +443,13 @@ HRESULT enumerate(int flow, DSENUMCALLBACKW cb, void *ctx)
         return DS_OK_;
     }
     struct Dev { GUID guid; WCHAR *name, *id; };
-    std::vector<Dev> list;
+    auto *list = new (std::nothrow) std::vector<Dev>();
+    if (!list) { c->Release(); en->Release(); return DSERR_OUTOFMEMORY; }
+    auto free_list = [](void *p) {
+        auto *v = (std::vector<Dev> *)p;
+        for (Dev &e : *v) { tt_CoTaskMemFree(e.name); tt_CoTaskMemFree(e.id); }
+        delete v;
+    };
     IMMDevice_ *def = nullptr;
     GUID defguid = {};
     bool have_def = en->GetDefaultAudioEndpoint(flow, 1 /* eMultimedia */, &def) == S_OK && endpoint_guid(def, &defguid, nullptr);
@@ -447,35 +458,44 @@ HRESULT enumerate(int flow, DSENUMCALLBACKW cb, void *ctx)
         Dev e = {};
         if (c->Item(i, &d) != S_OK) continue;
         if (endpoint_guid(d, &e.guid, &e.name) && d->GetId(&e.id) == S_OK) {
-            if (have_def && e.guid == defguid) list.insert(list.begin(), e);   /* the default device comes first */
-            else list.push_back(e);
+            if (have_def && e.guid == defguid) list->insert(list->begin(), e);   /* the default device comes first */
+            else list->push_back(e);
         } else tt_CoTaskMemFree(e.name);
         d->Release();
     }
     if (def) def->Release();
     c->Release();
     en->Release();
+    tt::UnwindUndo undo(list, free_list);
     const WCHAR *primary_w = (const WCHAR *)u"Primary Sound Driver", *capture_w = (const WCHAR *)u"Primary Sound Capture Driver", *empty = (const WCHAR *)u"";
-    bool go = cb(nullptr, flow ? capture_w : primary_w, empty, ctx);
-    for (Dev &e : list) {
-        if (go) go = cb(&e.guid, e.name ? e.name : empty, e.id, ctx);
-        tt_CoTaskMemFree(e.name);
-        tt_CoTaskMemFree(e.id);
+    bool is_internal = (cb == enum_a);
+    BOOL go;
+    if (is_internal) go = cb(nullptr, flow ? capture_w : primary_w, empty, ctx);
+    else { tt::AppCall app; go = cb(nullptr, flow ? capture_w : primary_w, empty, ctx); }
+    for (size_t i = 0; go && i < list->size(); i++) {
+        Dev &e = (*list)[i];
+        if (is_internal) go = cb(&e.guid, e.name ? e.name : empty, e.id, ctx);
+        else { tt::AppCall app; go = cb(&e.guid, e.name ? e.name : empty, e.id, ctx); }
     }
+    undo.end();
+    free_list(list);
     return DS_OK_;
 }
 
 BOOL WINAPI enum_a(GUID *guid, const WCHAR *desc, const WCHAR *module, void *ctx)
 {
     EnumA *e = (EnumA *)ctx;
-    auto conv = [](const WCHAR *w) {
-        int n = k32().WideCharToMultiByte(0 /* CP_ACP */, 0, w, -1, nullptr, 0, nullptr, nullptr);
-        std::vector<char> s(n > 0 ? n : 1, 0);
-        if (n > 0) k32().WideCharToMultiByte(0, 0, w, -1, s.data(), n, nullptr, nullptr);
-        return s;
-    };
-    std::vector<char> d = conv(desc), m = conv(module);
-    return e->cb(guid, d.data(), m.data(), e->ctx);
+    char d[512] = {}, m[512] = {};
+    if (desc) {
+        int n = k32().WideCharToMultiByte(0 /* CP_ACP */, 0, desc, -1, d, (int)sizeof(d) - 1, nullptr, nullptr);
+        if (n <= 0) d[sizeof(d) - 1] = 0;
+    }
+    if (module) {
+        int n = k32().WideCharToMultiByte(0 /* CP_ACP */, 0, module, -1, m, (int)sizeof(m) - 1, nullptr, nullptr);
+        if (n <= 0) m[sizeof(m) - 1] = 0;
+    }
+    tt::AppCall app;
+    return e->cb(guid, d, m, e->ctx);
 }
 
 } // namespace tt_ds

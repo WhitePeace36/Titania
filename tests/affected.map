@@ -14044,3 +14044,12 @@ src/xaudio2_voice.cpp                ^test_h14c_xaudio2_1440\b
 src/xaudio2_fx.cpp                   ^test_h14c_xaudio2_1440\b
 src/xaudio2_hrtf.cpp                 ^test_h14c_xaudio2_1440\b
 tests/test_h14c_xaudio2_1440.c       ^test_h14c_xaudio2_1440\b
+# test_h14c_dsound_1440: Hunt-14 2A dsound / audio_pw / mmdevapi
+src/dsound.cpp                       ^test_h14c_dsound_1440\b
+src/dsound_ds.cpp                    ^test_h14c_dsound_1440\b
+src/dsound_capture.cpp               ^test_h14c_dsound_1440\b
+src/dsound_fx.cpp                    ^test_h14c_dsound_1440\b
+src/dsound_internal.h                ^test_h14c_dsound_1440\b
+src/audio_pw.cpp                     ^test_h14c_dsound_1440\b
+src/mmdevapi.cpp                     ^test_h14c_dsound_1440\b
+tests/test_h14c_dsound_1440.c        ^test_h14c_dsound_1440\b
