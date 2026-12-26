@@ -466,7 +466,17 @@ public:
     /* evdev's form of the effect at a motor's master gain */
     void build(struct ff_effect *fe, double master) const;
     /* the playing time of one repetition in 100 ns (attack, sustain, release) */
-    int64_t play_len() const { int64_t l = p.envelope ? p.attack + p.sustain + p.release : p.sustain; return l > 0 ? l : 0; }
+    int64_t play_len() const
+    {
+        if (!p.envelope) return p.sustain > 0 ? p.sustain : 0;
+        uint64_t a = p.attack > 0 ? (uint64_t)p.attack : 0;
+        uint64_t s = p.sustain > 0 ? (uint64_t)p.sustain : 0;
+        uint64_t r = p.release > 0 ? (uint64_t)p.release : 0;
+        uint64_t lim = (uint64_t)INT64_MAX;
+        uint64_t sum = a > lim - s ? lim : a + s;
+        sum = sum > lim - r ? lim : sum + r;
+        return (int64_t)sum;
+    }
     /* evdev's start delay: at most its 32.767 s */
     uint16_t delay_ms() const { bool l = false; uint16_t d = ms(p.delay, &l); return l ? 0x7FFF : d; }
     /* total playing time of one start in 100 ns, as evdev plays it; 0: until stopped */

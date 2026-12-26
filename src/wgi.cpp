@@ -389,9 +389,9 @@ template <class T> struct WgiBox {
     LONG refs;
     static WgiBox *make(T *obj)
     {
-        if (!obj) return nullptr;
+        if (!obj || !tt::com_addref_safe(obj)) return nullptr;
         WgiBox *b = new (std::nothrow) WgiBox{ obj, 1 };
-        if (b) obj->AddRef();
+        if (!b) tt::com_release_safe(obj);
         return b;
     }
     static WgiBox *adopt(T *obj)
@@ -407,7 +407,7 @@ template <class T> struct WgiBox {
         if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
             T *old = p;
             delete this;
-            if (old) { tt::AppCall app; old->Release(); }
+            if (old && !tt_unwind_ending) tt::com_release_safe(old);
         }
     }
     void release_native()
@@ -522,7 +522,7 @@ struct Dev {
     {
         const tt_joy_axis &a = info.abs[code];
         if (!a.present || a.max <= a.min) return 0;
-        double v = (double)(abs[code] - a.min) / (a.max - a.min);
+        double v = ((double)abs[code] - a.min) / ((double)a.max - a.min);
         return v < 0 ? 0 : v > 1 ? 1 : v;
     }
     double centered(const int *abs, int code) const { return info.abs[code].present ? unit(abs, code) * 2 - 1 : 0; }
@@ -556,7 +556,7 @@ int64_t next_token = 1;
 pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;   /* controller list, handler lists */
 HRESULT add_handler(Handlers &h, tt::IUnknown *fn, EventRegistrationToken *t)
 {
-    if (!fn || !t) return E_INVALIDARG;
+    if (!fn || !t || !tt_probe_com_slots(fn, { 1, 2 }, false)) return E_INVALIDARG;
     WgiBox<tt::IUnknown> *box = WgiBox<tt::IUnknown>::make(fn);
     if (!box) return E_OUTOFMEMORY;
     int64_t tok = 0;
@@ -684,14 +684,17 @@ public:
 };
 
 /* the controller's battery (cached async snapshot from src/xinput.cpp's battery_thread) */
-BatteryReport *controller_battery(uint32_t id)
+HRESULT controller_battery(uint32_t id, IInspectable **out)
 {
+    *out = nullptr;
     tt_joy_battery_info b;
-    if (!::tt_joy_battery_cached(id, &b)) return nullptr;
-    BatteryReport *r = new BatteryReport;
+    if (!::tt_joy_battery_cached(id, &b)) return S_OK;
+    BatteryReport *r = new (std::nothrow) BatteryReport;
+    if (!r) return E_OUTOFMEMORY;
     r->status = b.status; r->remaining = b.remaining; r->full = b.full; r->design = b.design;
     if (b.has_rate) r->rate = b.rate;
-    return r;
+    *out = r;
+    return S_OK;
 }
 
 template <class O> struct BatteryPart final : Part<IGameControllerBatteryInfo, O> {
@@ -700,8 +703,7 @@ template <class O> struct BatteryPart final : Part<IGameControllerBatteryInfo, O
     HRESULT WINAPI TryGetBatteryReport(IInspectable **v) override
     {
         if (!v) return E_POINTER;
-        *v = controller_battery(this->o_->dev->info.id);
-        return S_OK;
+        return controller_battery(this->o_->dev->info.id, v);
     }
 };
 
@@ -824,6 +826,7 @@ public:
 std::u16string utf16(const char *s)
 {
     WCHAR *w = tt_u2w(s, -1);
+    if (!w) return {};
     std::u16string r((const char16_t *)w);
     free(w);
     return r;
@@ -1178,23 +1181,32 @@ public:
         if (*piid == IID_IUnknown || *piid == IID_IInspectable || *piid == IID_IAgileObject) { AddRef(); *out = static_cast<IInspectable *>(this); return S_OK; }
         if (*piid == IID_IGameController) { AddRef(); *out = static_cast<IGameController *>(&ctl); return S_OK; }
         if (*piid == IID_IGameControllerBatteryInfo) { AddRef(); *out = static_cast<IGameControllerBatteryInfo *>(&battery); return S_OK; }
-        return inner ? inner->QueryInterface(*piid, out) : E_NOINTERFACE;
+        if (!inner || !tt_probe_com_slots(inner, { 0 }, false)) return E_NOINTERFACE;
+        tt::AppCall app;
+        return inner->QueryInterface(*piid, out);
     }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override
     {
         if (!c || !g) return E_POINTER;
         *c = 0; *g = nullptr;
-        std::vector<GUID> list = { IID_IGameController, IID_IGameControllerBatteryInfo };
         ULONG nc = 0;
         GUID *ng = nullptr;
-        if (inner && inner->GetIids(&nc, &ng) == S_OK && ng) {
+        HRESULT ihr = E_FAIL;
+        if (inner && tt_probe_com_slots(inner, { 3 }, false)) {
+            tt::AppCall app;
+            ihr = inner->GetIids(&nc, &ng);
+        }
+        std::vector<GUID> list = { IID_IGameController, IID_IGameControllerBatteryInfo };
+        if (ihr == S_OK && ng) {
             ULONG lim = nc > 4096 ? 4096 : nc;
-            for (ULONG i = 0; i < lim; i++) {
-                bool dup = false;
-                for (const GUID &e : list) if (e == ng[i]) { dup = true; break; }
-                if (!dup) list.push_back(ng[i]);
+            if (tt_mem_readable(ng, lim ? (size_t)lim * sizeof(GUID) : 1)) {
+                for (ULONG i = 0; i < lim; i++) {
+                    bool dup = false;
+                    for (const GUID &e : list) if (e == ng[i]) { dup = true; break; }
+                    if (!dup) list.push_back(ng[i]);
+                }
+                tt_CoTaskMemFree(ng);
             }
-            tt_CoTaskMemFree(ng);
         }
         GUID *out = (GUID *)tt_CoTaskMemAlloc(sizeof(GUID) * list.size());
         if (!out) return E_OUTOFMEMORY;
@@ -1207,12 +1219,16 @@ public:
     {
         if (!n) return E_POINTER;
         *n = nullptr;
-        return inner ? inner->GetRuntimeClassName(n) : E_UNEXPECTED_;
+        if (!inner || !tt_probe_com_slots(inner, { 4 }, false)) return E_UNEXPECTED_;
+        tt::AppCall app;
+        return inner->GetRuntimeClassName(n);
     }
     HRESULT WINAPI GetTrustLevel(int *t) override
     {
         if (!t) return E_POINTER;
-        return inner ? inner->GetTrustLevel(t) : E_UNEXPECTED_;
+        if (!inner || !tt_probe_com_slots(inner, { 5 }, false)) return E_UNEXPECTED_;
+        tt::AppCall app;
+        return inner->GetTrustLevel(t);
     }
 };
 
@@ -1331,7 +1347,7 @@ void erase_creating_locked(void *fid, Dev *d)
 }
 void finish_remove_custom(CustomCtl *cc)
 {
-    tt::UnwindUndo cc_u(cc, [](void *p) { static_cast<CustomCtl *>(p)->release(); });
+    tt::UnwindUndo cc_u(cc, [](void *p) { static_cast<CustomCtl *>(p)->release(); }, true);
     if (cc->sink && tt_probe_com_slots(cc->sink, { 7 }, false)) {
         tt::AppCall app;
         cc->sink->OnInputSuspended(now_us());
@@ -1578,34 +1594,53 @@ HRESULT register_custom_factory(FactoryRegKind kind, ICustomGameControllerFactor
 
 Ctl make_ctl(const tt_joy_info &j)
 {
-    Ctl c;
-    c.dev = new Dev();
+    Ctl c{};
+    c.dev = new (std::nothrow) Dev();
+    if (!c.dev) return c;
     c.dev->id = j.id;
     c.dev->info = j;
     tt_joy_layout_of(&j, &c.dev->lay);
     classify(c.dev);
-    c.items[K_RAW] = WgiBox<IInspectable>::adopt(static_cast<IRawGameController *>(new RawObj(c.dev)));
-    if (c.dev->gamepad) c.items[K_GAMEPAD] = WgiBox<IInspectable>::adopt(static_cast<IGamepad *>(new GamepadObj(c.dev)));
-    if (c.dev->wheel) c.items[K_WHEEL] = WgiBox<IInspectable>::adopt(static_cast<IRacingWheel *>(new WheelObj(c.dev)));
-    if (c.dev->stick) c.items[K_STICK] = WgiBox<IInspectable>::adopt(static_cast<IFlightStick *>(new StickObj(c.dev)));
+    c.items[K_RAW] = WgiBox<IInspectable>::adopt(static_cast<IRawGameController *>(new (std::nothrow) RawObj(c.dev)));
+    if (c.dev->gamepad) c.items[K_GAMEPAD] = WgiBox<IInspectable>::adopt(static_cast<IGamepad *>(new (std::nothrow) GamepadObj(c.dev)));
+    if (c.dev->wheel) c.items[K_WHEEL] = WgiBox<IInspectable>::adopt(static_cast<IRacingWheel *>(new (std::nothrow) WheelObj(c.dev)));
+    if (c.dev->stick) c.items[K_STICK] = WgiBox<IInspectable>::adopt(static_cast<IFlightStick *>(new (std::nothrow) StickObj(c.dev)));
     return c;
 }
 void free_ctl(Ctl &c)
 {
     c.dev->disconnect();
-    for (int k = 0; k < K_COUNT; k++) if (c.items[k]) c.items[k]->release();
+    for (int k = 0; k < K_COUNT; k++) if (c.items[k]) c.items[k]->release_native();
     c.dev->release();
 }
 
 /* calls the handlers of one event with the object (dispatcher thread, no lock held) */
 void fire(Handlers &h, IInspectable *obj)
 {
-    std::vector<WgiBox<tt::IUnknown> *> fns;
+    struct FireList { std::vector<WgiBox<tt::IUnknown> *> fns; size_t next = 0; };
+    FireList *fl = new (std::nothrow) FireList();
+    if (!fl) return;
     {
         tt::ScopedLock l(g_lock);
-        for (auto &e : h.list) { e.second->retain(); fns.push_back(e.second); }
+        fl->fns.reserve(h.list.size());
+        for (auto &e : h.list) { e.second->retain(); fl->fns.push_back(e.second); }
     }
-    for (auto *f : fns) { static_cast<IEventHandler *>(f->p)->Invoke(nullptr, obj); f->release(); }
+    tt::UnwindUndo fl_u(fl, [](void *p) {
+        auto *l = static_cast<FireList *>(p);
+        for (size_t i = l->next; i < l->fns.size(); i++) l->fns[i]->release();
+        delete l;
+    }, true);
+    while (fl->next < fl->fns.size()) {
+        WgiBox<tt::IUnknown> *f = fl->fns[fl->next];
+        if (tt_probe_com_slots(f->p, { 3 }, false)) {
+            tt::AppCall app;
+            static_cast<IEventHandler *>(f->p)->Invoke(nullptr, obj);
+        }
+        fl->next++;
+        f->release();
+    }
+    fl_u.end();
+    delete fl;
 }
 
 /* brings the list in line with the input layer and raises Added/Removed (single-threaded:
@@ -1613,13 +1648,18 @@ void fire(Handlers &h, IInspectable *obj)
 void reconcile()
 {
     struct PendingAttach { ICustomGameControllerFactory *factory; void *fid; Dev *dev; bool as_xusb; };
+    struct ReconcileWork {
+        std::vector<Ctl> gone;
+        std::vector<std::pair<int, WgiBox<IInspectable> *>> fresh_events;
+        std::vector<CustomCtl *> gone_custom;
+        std::vector<PendingAttach> to_attach;
+        size_t i_custom = 0, i_gone = 0, i_attach = 0, i_fresh = 0;
+    };
     std::vector<tt_joy_info> now(64);
     int n = tt_joy_list(now.data(), (int)now.size());
     now.resize((size_t)(n < 64 ? n : 64));
-    std::vector<Ctl> gone;
-    std::vector<std::pair<int, WgiBox<IInspectable> *>> fresh_events;
-    std::vector<CustomCtl *> gone_custom;
-    std::vector<PendingAttach> to_attach;
+    ReconcileWork *rw = new (std::nothrow) ReconcileWork();
+    if (!rw) return;
     {
         tt::ScopedLock l(g_lock);
         for (size_t i = 0; i < ctls.size(); i++) {
@@ -1628,13 +1668,13 @@ void reconcile()
             if (!still) {
                 Dev *gd = ctls[i].dev;
                 gd->disconnect();
-                gone.push_back(ctls[i]);
+                rw->gone.push_back(ctls[i]);
                 ctls.erase(ctls.begin() + (long)i);
                 i--;
                 for (size_t j = 0; j < custom_ctls.size(); j++) {
                     if (custom_ctls[j]->dev != gd) continue;
                     if (!custom_ctls[j]->added_sent) { custom_ctls[j]->pending_remove = true; continue; }
-                    gone_custom.push_back(custom_ctls[j]);
+                    rw->gone_custom.push_back(custom_ctls[j]);
                     custom_ctls.erase(custom_ctls.begin() + (long)j);
                     j--;
                 }
@@ -1645,27 +1685,47 @@ void reconcile()
             for (auto &c : ctls) known = known || c.dev->id == j.id;
             if (!known) {
                 Ctl c = make_ctl(j);
+                if (!c.dev) continue;
                 ctls.push_back(c);
                 for (int k = 0; k < K_COUNT; k++)
-                    if (WgiBox<IInspectable> *b = c.box(k)) { b->retain(); fresh_events.push_back({ k, b }); }
+                    if (WgiBox<IInspectable> *b = c.box(k)) { b->retain(); rw->fresh_events.push_back({ k, b }); }
                 for (auto &r : custom_regs)
-                    if (matches_reg(r, c.dev)) { c.dev->addref(); to_attach.push_back({ r.factory, r.factory_id, c.dev, r.kind == REG_XUSB }); }
+                    if (matches_reg(r, c.dev)) { c.dev->addref(); rw->to_attach.push_back({ r.factory, r.factory_id, c.dev, r.kind == REG_XUSB }); }
             }
         }
     }
-    for (CustomCtl *cc : gone_custom) finish_remove_custom(cc);
-    for (Ctl &c : gone) {
+    tt::UnwindUndo rw_u(rw, [](void *p) {
+        auto *w = static_cast<ReconcileWork *>(p);
+        for (size_t i = w->i_custom; i < w->gone_custom.size(); i++) w->gone_custom[i]->release();
+        for (size_t i = w->i_gone; i < w->gone.size(); i++) free_ctl(w->gone[i]);
+        for (size_t i = w->i_attach; i < w->to_attach.size(); i++) w->to_attach[i].dev->release();
+        for (size_t i = w->i_fresh; i < w->fresh_events.size(); i++) w->fresh_events[i].second->release_native();
+        delete w;
+    }, true);
+    while (rw->i_custom < rw->gone_custom.size()) {
+        CustomCtl *cc = rw->gone_custom[rw->i_custom++];
+        finish_remove_custom(cc);
+    }
+    while (rw->i_gone < rw->gone.size()) {
+        Ctl &c = rw->gone[rw->i_gone];
         for (int k = 0; k < K_COUNT; k++) if (IInspectable *o = c.item(k)) fire(removed[k], o);
+        rw->i_gone++;
         free_ctl(c);
     }
-    for (auto &a : to_attach) {
+    while (rw->i_attach < rw->to_attach.size()) {
+        PendingAttach &a = rw->to_attach[rw->i_attach];
         attach_custom_controller(a.factory, a.fid, a.dev, a.as_xusb);
+        rw->i_attach++;
         a.dev->release();
     }
-    for (auto &fe : fresh_events) {
+    while (rw->i_fresh < rw->fresh_events.size()) {
+        auto &fe = rw->fresh_events[rw->i_fresh];
         fire(added[fe.first], fe.second->p);
-        fe.second->release();
+        rw->i_fresh++;
+        fe.second->release_native();
     }
+    rw_u.end();
+    delete rw;
 }
 
 /* the input thread's listener (native thread): only wakes the dispatcher */
@@ -1698,7 +1758,8 @@ void init()
 View *list_view(int k)
 {
     static const ViewIids *const ids[K_COUNT] = { &vv_gamepad, &vv_raw, &vv_wheel, &vv_stick, &vv_arcade };
-    View *v = new View(ids[k]);
+    View *v = new (std::nothrow) View(ids[k]);
+    if (!v) return nullptr;
     std::vector<WgiBox<IInspectable> *> snap;
     {
         tt::ScopedLock l(g_lock);
@@ -1803,7 +1864,15 @@ public:
         HRESULT WINAPI remove_Added(EventRegistrationToken t) override { return remove_handler(added[o_->k], t); }
         HRESULT WINAPI add_Removed(IEventHandler *h, EventRegistrationToken *t) override { return add_handler(removed[o_->k], h, t); }
         HRESULT WINAPI remove_Removed(EventRegistrationToken t) override { return remove_handler(removed[o_->k], t); }
-        HRESULT WINAPI get_List(IInspectable **v) override { if (!v) return E_POINTER; *v = static_cast<IVectorView *>(list_view(o_->k)); return S_OK; }
+        HRESULT WINAPI get_List(IInspectable **v) override
+        {
+            if (!v) return E_POINTER;
+            *v = nullptr;
+            View *lv = list_view(o_->k);
+            if (!lv) return E_OUTOFMEMORY;
+            *v = static_cast<IVectorView *>(lv);
+            return S_OK;
+        }
         HRESULT WINAPI FromGameController(IGameController *gc, IInspectable **v) override { return from_controller(o_->k, gc, v); }
     } statics{ this };
     struct S2 final : Part<IStatics2, Factory> {

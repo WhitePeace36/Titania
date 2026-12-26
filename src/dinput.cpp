@@ -324,7 +324,8 @@ DWORD instance_of(DWORD type) { return (type >> 8) & 0xFFFF; }
 
 struct Effect;
 struct Device;
-/* lock order: the joystick lock (xi.lock, src/xinput.cpp) -> di_lock -> Device::lock.
+/* lock order: the joystick lock (xi.lock, src/xinput.cpp) -> di_lock -> Device::lock;
+ * excl_mouse_lock -> di_lock -> Device::lock (and -> user32 input_state_lock).
  * The input thread calls on_joy_event with xi.lock held and takes di_lock -> dv->lock, so:
  *  - no tt_joy_* call (takes xi.lock) may be made with di_lock or dv->lock held (audit 10.9);
  *  - di_lock may never be acquired while dv->lock is held (strictly di_lock -> dv->lock). */
@@ -491,6 +492,7 @@ struct Effect final : public tt::Com<Effect, IDirectInputEffect> {
     DIENVELOPE_ env = {}; bool has_env = false;
     alignas(8) BYTE specific[sizeof(DICONDITION_) * 4] = {}; DWORD specific_size = 0;
     DWORD set_flags = 0;                      /* DIEP_* given so far */
+    pthread_mutex_t ff_lock = PTHREAD_MUTEX_INITIALIZER;   /* serializes Download/Unload EVIOCSFF/EVIOCRMFF; before dev->lock */
     int ff_id = -1; bool playing = false; DWORD started = 0, iterations = 0;
     uint32_t ff_joy = 0;                      /* the connection ff_id belongs to */
     DWORD parts = 1;                          /* what was built lasts 1/parts of the duration */
@@ -711,7 +713,7 @@ int Device::find_obj(DWORD how, DWORD id) const
 LONG Device::scale_axis(const dobj &o, int raw) const
 {
     if (raw_cal || o.raw_max <= o.raw_min) return raw;
-    double half = (o.raw_max - o.raw_min) / 2.0, center = o.raw_min + half;
+    double half = ((double)o.raw_max - o.raw_min) / 2.0, center = o.raw_min + half;
     double x = (raw - center) / half;
     double dz = o.dead / 10000.0, st = o.sat / 10000.0, ax = fabs(x);
     if (ax <= dz) x = 0;
@@ -937,6 +939,28 @@ void update_raw_input_for(dev_kind kind, bool allow_create)
         return;
     }
 }
+pthread_mutex_t excl_mouse_lock = PTHREAD_MUTEX_INITIALIZER;
+bool has_excl_mouse_locked()
+{
+    for (Device *o : acquired)
+        if (o->d.kind == MOUSE && (__atomic_load_n(&o->coop, __ATOMIC_ACQUIRE) & (DISCL_EXCLUSIVE | DISCL_FOREGROUND)) == (DISCL_EXCLUSIVE | DISCL_FOREGROUND))
+            return true;
+    return false;
+}
+void sync_excl_mouse(HWND lost_hwnd = nullptr)
+{
+    tt::ScopedLock el(excl_mouse_lock);
+    bool want;
+    {
+        tt::ScopedLock dl(di_lock);
+        want = has_excl_mouse_locked();
+    }
+    if (lost_hwnd) {
+        if (!want) tt_user_dinput_exclusive_mouse_lost(lost_hwnd);
+    } else {
+        tt_user_dinput_exclusive_mouse(want);
+    }
+}
 HRESULT WINAPI Device::handle_input_lost()
 {
     bool drop_excl_mouse = false, update_raw = false;
@@ -959,7 +983,7 @@ HRESULT WINAPI Device::handle_input_lost()
     }
     pthread_mutex_unlock(&lock);
     pthread_mutex_unlock(&di_lock);
-    if (drop_excl_mouse) tt_user_dinput_exclusive_mouse(false);
+    if (drop_excl_mouse) sync_excl_mouse();
     stops.run();
     if (update_raw) update_raw_input_for(d.kind);
     return hr;
@@ -1158,7 +1182,7 @@ void tt_dinput_foreground_lost(void)
         pthread_mutex_unlock(&dv->lock);
     }
     pthread_mutex_unlock(&di_lock);
-    if (excl_mouse) tt_user_dinput_exclusive_mouse_lost(excl_mouse);
+    if (excl_mouse) sync_excl_mouse(excl_mouse);
     for (const ff_stops &s : stops) s.run();
     if (lost_mouse) update_raw_input_for(MOUSE, false);
     if (lost_kbd) update_raw_input_for(KBD, false);
@@ -1428,7 +1452,7 @@ public:
             case DIPROP_CALIBRATION: {
                 if (i < 0 || !(dv->objs[(size_t)i].type & DIDFT_AXIS) || dv->d.kind != JOY) { hr = i < 0 ? DIERR_INVALIDPARAM : DIERR_UNSUPPORTED; break; }
                 const dobj &o = dv->objs[(size_t)i];
-                out_min = o.raw_min; out_max = o.raw_max; out_center = o.raw_min + (o.raw_max - o.raw_min) / 2;
+                out_min = o.raw_min; out_max = o.raw_max; out_center = (LONG)((int64_t)o.raw_min + ((int64_t)o.raw_max - o.raw_min) / 2);
                 has_cal = true;
                 break;
             }
@@ -1708,10 +1732,7 @@ public:
                 pthread_mutex_unlock(&dv->lock);
             }
         }
-        if (excl_mouse) {
-            tt_user_dinput_exclusive_mouse(true);
-            if (!__atomic_load_n(&dv->is_acquired, __ATOMIC_ACQUIRE)) tt_user_dinput_exclusive_mouse(false);   /* lost meanwhile */
-        }
+        if (excl_mouse) sync_excl_mouse();
         if (!hr && dv->version >= 0x800) update_raw_input_for(dv->d.kind);
         return hr;
     }
@@ -1728,7 +1749,7 @@ public:
         DWORD ver = dv->version;
         pthread_mutex_unlock(&dv->lock);
         pthread_mutex_unlock(&di_lock);
-        if (excl_mouse) tt_user_dinput_exclusive_mouse(false);
+        if (excl_mouse) sync_excl_mouse();
         stops.run();
         if ((was || was_lost) && ver >= 0x800) update_raw_input_for(kind);
         return was ? DI_OK : DI_NOEFFECT;
@@ -1827,6 +1848,7 @@ public:
         }
         HRESULT hr = DI_OK;
         size_t n = 0;
+        bool cleared_overflow = false;
         DIDEVICEOBJECTDATA_ sbuf[32];
         std::vector<DIDEVICEOBJECTDATA_> hbuf;
         DIDEVICEOBJECTDATA_ *snap = sbuf;
@@ -1847,13 +1869,31 @@ public:
             }
             if (dv->overflow) {
                 if (dv->version >= 0x800) hr = DI_BUFFEROVERFLOW;
-                if (!(flags & DIGDD_PEEK)) __atomic_store_n(&dv->overflow, false, __ATOMIC_RELEASE);
+                if (!(flags & DIGDD_PEEK)) {
+                    cleared_overflow = true;
+                    __atomic_store_n(&dv->overflow, false, __ATOMIC_RELEASE);
+                }
             }
         }
         pthread_mutex_unlock(&dv->lock);
         if (!FAILED(hr)) {
             if (out && n) {
-                if (!tt_probe_write_range(out, n * objsize, &pst)) return E_POINTER_;
+                if (!tt_probe_write_range(out, n * (size_t)objsize, &pst)) {
+                    if (!(flags & DIGDD_PEEK)) {
+                        pthread_mutex_lock(&dv->lock);
+                        if (dv->buffer_size) {
+                            size_t cur = dv->queue.size();
+                            size_t keep = cur < dv->buffer_size ? dv->buffer_size - cur : 0;
+                            if (keep > n) keep = n;
+                            if (keep) dv->queue.insert(dv->queue.begin(), snap + (n - keep), snap + n);
+                            if (keep < n) cleared_overflow = true;
+                            __atomic_store_n(&dv->queue_len, (uint32_t)dv->queue.size(), __ATOMIC_RELEASE);
+                        }
+                        if (cleared_overflow) __atomic_store_n(&dv->overflow, true, __ATOMIC_RELEASE);
+                        pthread_mutex_unlock(&dv->lock);
+                    }
+                    return E_POINTER_;
+                }
                 for (size_t i = 0; i < n; i++) memcpy((BYTE *)out + i * objsize, &snap[i], objsize);
             }
             *inout = (DWORD)n;
@@ -2265,7 +2305,7 @@ void Device::release()
     pthread_mutex_unlock(&lock);
     pthread_mutex_unlock(&di_lock);
     if (full_gain) tt_joy_ff_set(d.joy_id, FF_GAIN, 0xFFFF);
-    if (excl_mouse) tt_user_dinput_exclusive_mouse(false);
+    if (excl_mouse) sync_excl_mouse();
     if ((was || was_lost) && version >= 0x800) update_raw_input_for(d.kind, false);
     if (notify) tt_object_release(notify);
     delete w; delete a;
@@ -2274,7 +2314,8 @@ void Device::release()
 
 Device *make_device(const dev_desc &d, DWORD version)
 {
-    Device *v = new Device();
+    Device *v = new (std::nothrow) Device();
+    if (!v) return nullptr;
     v->d = d;
     v->version = version;
     v->build_objects();
@@ -2356,6 +2397,7 @@ ULONG WINAPI Effect::Release()
 Effect::~Effect()
 {
     if (ff_id >= 0) { tt_joy_ff_play(ff_joy, ff_id, 0); tt_joy_ff_erase(ff_joy, ff_id); }
+    pthread_mutex_destroy(&ff_lock);
     dev->release();
 }
 /* DirectInput direction -> evdev. DirectInput's angle is where the force comes from (0 = north, 90 = east), linux/input.h's where
@@ -2613,7 +2655,7 @@ HRESULT Effect::SetParameters(const DIEFFECT_ *e, DWORD flags)
         pthread_mutex_lock(&dev->lock);
         int id = ff_id;
         DWORD iters = iterations;
-        uint32_t jid = dev->d.joy_id;
+        uint32_t jid = ff_joy;
         pthread_mutex_unlock(&dev->lock);
         if (id >= 0) play(jid, id, iters);
         return DI_EFFECTRESTARTED;
@@ -2622,6 +2664,7 @@ HRESULT Effect::SetParameters(const DIEFFECT_ *e, DWORD flags)
 }
 HRESULT Effect::Download()
 {
+    tt::ScopedLock fl(ff_lock);
     struct ff_effect fe;
     uint32_t jid;
     pthread_mutex_lock(&dev->lock);
@@ -2640,9 +2683,10 @@ HRESULT Effect::Download()
 }
 HRESULT Effect::Unload()
 {
+    tt::ScopedLock fl(ff_lock);
     pthread_mutex_lock(&dev->lock);
     int id = ff_id;
-    uint32_t jid = dev->d.joy_id;
+    uint32_t jid = ff_joy;
     ff_id = -1;
     playing = false;
     pthread_mutex_unlock(&dev->lock);
@@ -2676,7 +2720,7 @@ HRESULT Effect::Start(DWORD n, DWORD flags)
     if (excl && (flags & DIES_SOLO))
         for (Effect *o : dev->effects) if (o != this && o->playing && o->try_addref()) others.push_back(o);
     int id = ff_id;
-    uint32_t jid = dev->d.joy_id;
+    uint32_t jid = id >= 0 ? ff_joy : dev->d.joy_id;
     pthread_mutex_unlock(&dev->lock);
     if (!excl) return DIERR_NOTEXCLUSIVEACQUIRED;
     for (Effect *o : others) { o->Stop(); o->Release(); }
@@ -2686,6 +2730,7 @@ HRESULT Effect::Start(DWORD n, DWORD flags)
         if (hr) return hr;
         pthread_mutex_lock(&dev->lock);
         id = ff_id;
+        jid = ff_joy;
         pthread_mutex_unlock(&dev->lock);
         if (id < 0) return DIERR_NOTDOWNLOADED;
     }
@@ -2696,7 +2741,7 @@ HRESULT Effect::Stop()
     pthread_mutex_lock(&dev->lock);
     if (!exclusive_acquired(dev)) { pthread_mutex_unlock(&dev->lock); return DIERR_NOTEXCLUSIVEACQUIRED; }
     int id = ff_id;
-    uint32_t jid = dev->d.joy_id;
+    uint32_t jid = ff_joy;
     playing = false;
     pthread_mutex_unlock(&dev->lock);
     if (id >= 0) tt_joy_ff_play(jid, id, 0);
@@ -2726,17 +2771,23 @@ HRESULT Effect::GetEffectStatus(DWORD *s)
 
 template <class C> HRESULT WINAPI DeviceT<C>::CreateEffect(const GUID *g, const DIEFFECT_ *e, IDirectInputEffect **out, tt::IUnknown *outer)
 {
-    if (!out) return E_POINTER_;
+    NTSTATUS pst = 0;
+    if (!out || !tt_probe_write_range(out, sizeof *out, &pst)) return E_POINTER_;
     *out = nullptr;
     if (outer) return DIERR_NOAGGREGATION;
     if (!g) return DIERR_INVALIDPARAM;
+    GUID gid;
+    if (!tt_probe_read_val(g, &gid, &pst)) return E_POINTER_;
+    DWORD esz = 0;
+    if (e && !tt_probe_read_val(&e->dwSize, &esz, &pst)) return E_POINTER_;
     if (!v_->d.ff) return DIERR_UNSUPPORTED;
-    int k = effect_kind(*g);
+    int k = effect_kind(gid);
     if (k < 0 || !kind_supported(v_->d.info, k)) return DIERR_DEVICENOTREG;
-    Effect *ef = new Effect(v_, *g, effect_kinds[k].type);
+    Effect *ef = new (std::nothrow) Effect(v_, gid, effect_kinds[k].type);
+    if (!ef) return DIERR_OUTOFMEMORY;
     HRESULT hr = DI_OK;
     if (e) {
-        hr = ef->SetParameters(e, DIEP_ALLPARAMS & (e->dwSize == EFFECT_DX5 ? DIEP_ALLPARAMS_DX5 : DIEP_ALLPARAMS));
+        hr = ef->SetParameters(e, esz == EFFECT_DX5 ? DIEP_ALLPARAMS_DX5 : DIEP_ALLPARAMS);
         if (FAILED(hr)) { ef->Release(); return hr; }
     }
     *out = ef;
@@ -2904,7 +2955,9 @@ public:
         dev_desc d;
         if (!lookup_desc(all, *g, &d)) return DIERR_DEVICENOTREG;
         Device *v = make_device(d, di8 ? 0x800 : (s_->version >= 0x800 ? 0x700 : s_->version));
-        DeviceT<C> *t = new DeviceT<C>(v);
+        if (!v) return DIERR_OUTOFMEMORY;
+        DeviceT<C> *t = new (std::nothrow) DeviceT<C>(v);
+        if (!t) { v->release(); return DIERR_OUTOFMEMORY; }
         if (sizeof(C) == 2) v->w = (DeviceT<WCHAR> *)(void *)t; else v->a = (DeviceT<char> *)(void *)t;
         *out = t;
         return DI_OK;
@@ -3008,8 +3061,9 @@ public:
             DIDEVICEINSTANCE_T<C> inst;
             DeviceT<C>::fill_instance(&inst, (DWORD)sizeof inst, d, 0x800);
             Device *v = make_device(d, 0x800);
+            if (!v) return DIERR_OUTOFMEMORY;
             DeviceT<C> *t = new (std::nothrow) DeviceT<C>(v);
-            if (!t) { delete v; return (HRESULT)0x8007000E; }
+            if (!t) { v->release(); return DIERR_OUTOFMEMORY; }
             if (sizeof(C) == 2) v->w = (DeviceT<WCHAR> *)(void *)t; else v->a = (DeviceT<char> *)(void *)t;
             DWORD rem = (DWORD)(matched.size() - 1 - i);
             tt::UnwindUndo undo(t, [](void *p) { static_cast<DeviceT<C> *>(p)->Release(); });
@@ -3088,6 +3142,7 @@ HRESULT WINAPI DInput::InnerUnk::QueryInterface(const GUID &iid, void **out)
     else if (riid == IID_IDirectInputJoyConfig8) {
         if (!s_->di8) return E_NOINTERFACE;
         void *jc = lazy_slot(&s_->jc, [&]() { return new_joyconfig(s_); }, delete_joyconfig);
+        if (!jc) return E_OUTOFMEMORY;
         ((tt::IUnknown *)jc)->AddRef();
         *out = jc;
         return S_OK;
@@ -3115,7 +3170,8 @@ HRESULT WINAPI DInput::InnerUnk::QueryInterface(const GUID &iid, void **out)
 HRESULT new_dinput(const GUID &iid, void **out, bool di8)
 {
     if (!out) return E_POINTER_;
-    DInput *s = new DInput(di8);
+    DInput *s = new (std::nothrow) DInput(di8);
+    if (!s) return E_OUTOFMEMORY;
     HRESULT hr = s->inner.QueryInterface(iid, out);
     s->inner.Release();
     return hr;
@@ -3206,7 +3262,8 @@ public:
         u->Release();
         if (hr) return hr;
         void *da = nullptr;
-        dw->QueryInterface(s_->di8 ? IID_IDirectInputDevice8A : IID_IDirectInputDevice7A, &da);
+        hr = dw->QueryInterface(s_->di8 ? IID_IDirectInputDevice8A : IID_IDirectInputDevice7A, &da);
+        if (FAILED(hr) || !da) { dw->Release(); return FAILED(hr) ? hr : DIERR_OUTOFMEMORY; }
         bool discard = false;
         {
             tt::ScopedLock l(s_->lock);
@@ -3262,8 +3319,11 @@ public:
 };
 HRESULT new_devshell(const GUID &iid, void **out, bool di8)
 {
-    DevShell *s = new DevShell(di8);
-    auto *w = new DevShellT<WCHAR>(s);
+    if (!out) return E_POINTER_;
+    DevShell *s = new (std::nothrow) DevShell(di8);
+    if (!s) return E_OUTOFMEMORY;
+    auto *w = new (std::nothrow) DevShellT<WCHAR>(s);
+    if (!w) { delete s; return E_OUTOFMEMORY; }
     s->face[1] = w;
     HRESULT hr = w->QueryInterface(iid, out);
     w->Release();
@@ -3354,6 +3414,7 @@ bool joy_of_type(const WCHAR *type, tt_joy_info *out)
 void joy_hw_settings(const tt_joy_info &j, DWORD *flags, DWORD *buttons)
 {
     Device *v = make_device(desc_joy(j), 0x800);
+    if (!v) { *flags = 0; *buttons = 0; return; }
     DWORD f = 0, t = (BYTE)v->d.type8;
     if (t == DI8DEVTYPE_GAMEPAD) f |= JOY_HWS_ISGAMEPAD;
     if (t == DI8DEVTYPE_DRIVING) f |= JOY_HWS_ISCARCTRL;
@@ -3512,7 +3573,7 @@ public:
         return r ? (HRESULT)(0x80070000u | (DWORD)r) : DI_OK;
     }
 };
-void *new_joyconfig(DInput *s) { return new JoyConfig8(s); }
+void *new_joyconfig(DInput *s) { return new (std::nothrow) JoyConfig8(s); }
 void delete_joyconfig(void *p) { delete (JoyConfig8 *)p; }
 } // namespace
 TT_COM_CLASS(DirectInput8, CLSID_DirectInput8, com_dinput8)
@@ -3550,7 +3611,8 @@ static WINAPI HRESULT tt_DirectInput8Create(HINSTANCE inst, DWORD ver, const GUI
     HRESULT hr = new_dinput(*iid, (void **)&u, true);
     if (hr) return hr;
     IDirectInput8T<WCHAR> *w = nullptr;
-    u->QueryInterface(IID_IDirectInput8W, (void **)&w);
+    hr = u->QueryInterface(IID_IDirectInput8W, (void **)&w);
+    if (FAILED(hr) || !w) { u->Release(); return FAILED(hr) ? hr : E_OUTOFMEMORY; }
     hr = w->Initialize(inst, ver);
     w->Release();
     if (hr) { u->Release(); return hr; }
@@ -3568,9 +3630,10 @@ static HRESULT dinput_create7(HINSTANCE inst, DWORD ver, const GUID &iid, void *
     }
     tt::IUnknown *u = nullptr;
     HRESULT hr = new_dinput(iid, (void **)&u, false);
-    if (hr) return DIERR_NOINTERFACE;
+    if (hr) return hr == E_OUTOFMEMORY ? DIERR_OUTOFMEMORY : DIERR_NOINTERFACE;
     IDirectInput7T<WCHAR> *w = nullptr;
-    u->QueryInterface(IID_IDirectInput7W, (void **)&w);
+    hr = u->QueryInterface(IID_IDirectInput7W, (void **)&w);
+    if (FAILED(hr) || !w) { u->Release(); return FAILED(hr) ? hr : DIERR_OUTOFMEMORY; }
     hr = w->Initialize(inst, ver);
     w->Release();
     if (hr) { u->Release(); return hr; }

@@ -14059,3 +14059,10 @@ src/user32_hooks.cpp                 ^test_h14d_u32in_1440\b
 src/user32_pointer.cpp               ^test_h14d_u32in_1440\b
 src/user32_rawinput.cpp              ^test_h14d_u32in_1440\b
 tests/test_h14d_u32in_1440.c         ^test_h14d_u32in_1440\b
+# test_h14d_dinput_1440: Hunt-14 P2B DirectInput/WGI/WGI-FF/XInput/HID fixes (H14D-3/4/5/6/8/9/10/11/14)
+src/dinput.cpp                       ^test_h14d_dinput_1440\b
+src/wgi.cpp                          ^test_h14d_dinput_1440\b
+src/wgi_ff.cpp                       ^test_h14d_dinput_1440\b
+src/xinput.cpp                       ^test_h14d_dinput_1440\b
+src/hid.cpp                          ^test_h14d_dinput_1440\b
+tests/test_h14d_dinput_1440.c        ^test_h14d_dinput_1440\b

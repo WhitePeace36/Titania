@@ -6869,6 +6869,49 @@ run "test_h14b_d3d10_1440 (Hunt-14 P1B d3d10/d3dcompiler/link: H14B-5/11/12/13/3
 run "test_h14c_xaudio2_1440 (Hunt-14 P2A XAudio2: H14C-3 NOSRC+FX relock, H14C-6 SEH unwind ref/lock leaks, H14C-11 silent-NULL tails+probes+X3D zero speed, H14C-15 off-lock Start/Stop, H14C-18 nothrow)" "TEST_H14C_XAUDIO2_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_TEST_AUDIO_MOCK=480 prlimit --core=1 ../titania test_h14c_xaudio2_1440.exe
 run "test_h14c_dsound_1440 (Hunt-14 2A: H14C-4/5/8/9/10/12/13/16/17/18/19 dsound, audio_pw, mmdevapi)" "TEST_H14C_DSOUND_1440 OK" sh -c 'PW_DIR=; PW_PIDS=; cleanup() { [ -n "$PW_PIDS" ] && kill $PW_PIDS 2>/dev/null; [ -n "$PW_PIDS" ] && wait $PW_PIDS 2>/dev/null; [ -n "$PW_DIR" ] && command rm -rf "$PW_DIR"; }; trap cleanup EXIT; env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_TEST_AUDIO_MOCK=512 TITANIA_TEST_AUDIO_MOCK_MIC=1 TITANIA_MIDI_SYNTH=builtin prlimit --core=1 ../titania test_h14c_dsound_1440.exe || exit 1; if command -v pipewire >/dev/null && command -v wireplumber >/dev/null && command -v pw-cli >/dev/null && command -v pw-metadata >/dev/null; then PW_DIR=$(mktemp -d) || exit 1; chmod 700 "$PW_DIR"; CONF=$(cd ../.. && pwd)/tests/pipewire/server.conf; export PIPEWIRE_RUNTIME_DIR="$PW_DIR"; unset PIPEWIRE_REMOTE; DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent DBUS_SYSTEM_BUS_ADDRESS=unix:path=/nonexistent pipewire -c "$CONF" >"$PW_DIR/pw.log" 2>&1 & PW_PIDS=$!; i=0; until pw-cli info 0 >/dev/null 2>&1 || [ $i -ge 50 ]; do sleep 0.05; i=$((i+1)); done; XDG_STATE_HOME="$PW_DIR" XDG_CONFIG_HOME="$PW_DIR" DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent DBUS_SYSTEM_BUS_ADDRESS=unix:path=/nonexistent wireplumber -p policy >"$PW_DIR/wp.log" 2>&1 & PW_PIDS="$PW_PIDS $!"; i=0; until pw-metadata -n default 0 default.audio.sink 2>/dev/null | grep -q titania_null || [ $i -ge 50 ]; do sleep 0.05; i=$((i+1)); done; env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 prlimit --core=1 ../titania test_h14c_dsound_1440.exe pw_capture || exit 1; fi'
 run "test_h14d_u32in_1440 (H14D-1/2/7/12/13: user32 input/hooks/pointer/rawinput fixes)" "TEST_H14D_U32IN_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h14d_u32in_1440.exe
+run "test_h14d_dinput_1440 (Hunt-14 P2B: H14D-3/4/5/6/8/9/10/11/14 dinput CreateEffect/Download/GetDeviceData/excl-mouse, wgi unwind/AppCall/GetIids, wgi_ff play_len, xinput/hid 32-bit overflow & SYN_DROPPED)" "TEST_H14D_DINPUT_1440 OK" sh -c 'D=$(mktemp -d) || exit 1; trap "kill \$FP 2>/dev/null; command rm -rf \"\$D\"" EXIT; mkdir -p "$D/in" "$D/hid/dev" "$D/hid/sys/class/hidraw/hidraw0" "$D/hid/sys/devices/pci0000:00/0000:00:14.0/usb1/1-1/1-1:1.0/0003:1209:1440.0001" || exit 1; python3 -I -c "
+import os, select, socket, struct, sys, time
+d, is32 = sys.argv[1], bool(sys.argv[2])
+evf = \"iiHHi\" if is32 else \"llHHi\"
+def ev(t, c, v): return struct.pack(evf, 0, 0, t, c, v)
+def sync(): return ev(0, 0, 0)
+u = f\"{d}/hid/sys/devices/pci0000:00/0000:00:14.0/usb1/1-1\"
+for f, v in ((\"idVendor\", \"1209\"), (\"idProduct\", \"1440\"), (\"bNumInterfaces\", \"1\"), (\"bcdDevice\", \"0100\"), (\"manufacturer\", \"Test\"), (\"product\", \"Axis32\"), (\"1-1:1.0/bInterfaceNumber\", \"00\"), (\"1-1:1.0/bInterfaceClass\", \"03\"), (\"1-1:1.0/bInterfaceSubClass\", \"00\"), (\"1-1:1.0/bInterfaceProtocol\", \"00\")):
+ open(f\"{u}/{f}\", \"w\").write(v + \"\\n\")
+hd = f\"{u}/1-1:1.0/0003:1209:1440.0001\"
+open(f\"{hd}/uevent\", \"w\").write(\"DRIVER=hid-generic\\nHID_ID=0003:00001209:00001440\\nHID_NAME=Test Axis32\\nHID_PHYS=usb-1/input0\\nHID_UNIQ=\\n\")
+open(f\"{hd}/report_descriptor\", \"wb\").write(bytes.fromhex(\"05010904a1010930170000008027ffffff7f370000008047ffffff7f752095018102c0\"))
+os.symlink(hd, f\"{d}/hid/sys/class/hidraw/hidraw0/device\")
+hs = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET); hs.bind(f\"{d}/hid/dev/hidraw0\"); hs.listen(4); hs.setblocking(False)
+def mkpad(node, hdr, init_evs):
+ s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.bind(f\"{d}/new-{node}\"); s.listen(8); s.setblocking(False); os.rename(f\"{d}/new-{node}\", f\"{d}/in/{node}\")
+ return [s, hdr.encode(), init_evs, []]
+p1 = mkpad(\"event1\", \"TITANIA-PAD 1\\nname Test FF Stick\\nid 046d c215\\nbus 3\\nkey 0x120 0x121 0x122 0x123\\nabs 0 -2147483648 2147483647\\nabs 1 -2147483648 2147483647\\nff\\nend\\n\", ev(3, 0, 0) + ev(3, 1, 0) + sync())
+p2 = mkpad(\"event2\", \"TITANIA-PAD 1\\nname Microsoft X-Box 360 pad\\nid 045e 028e\\nbus 3\\nkey 0x130 0x131 0x133 0x134 0x136 0x137 0x13a 0x13b 0x13c 0x13d 0x13e\\nabs 0 -2147483648 2147483647\\nabs 1 -2147483648 2147483647\\nabs 2 -2147483648 2147483647\\nabs 3 -2147483648 2147483647\\nabs 4 -2147483648 2147483647\\nabs 5 -2147483648 2147483647\\nend\\n\", ev(3, 0, 0) + ev(3, 2, 0) + sync())
+pads = [p1, p2]; hconns = []
+open(f\"{d}/ready\", \"w\").write(\"ok\")
+end = time.time() + 25
+while time.time() < end and not os.path.exists(f\"{d}/done\"):
+ r, _, _ = select.select([hs] + [p[0] for p in pads], [], [], 0.01)
+ for s in r:
+  if s is hs: c, _ = hs.accept(); hconns.append(c)
+  else:
+   for p in pads:
+    if s is p[0]: c, _ = s.accept(); c.sendall(p[1] + p[2]); p[3].append(c)
+ if os.path.exists(f\"{d}/cmd_burst\"):
+  os.unlink(f\"{d}/cmd_burst\")
+  msg = b\"\".join(ev(3, 0, v) + sync() for v in (100000, 200000, 300000, 400000, 0))
+  for c in p1[3]: c.sendall(msg)
+ if os.path.exists(f\"{d}/cmd_syndrop\"):
+  os.unlink(f\"{d}/cmd_syndrop\")
+  for c in p2[3]: c.sendall(ev(0, 3, 0))
+  time.sleep(0.05)
+  msg = ev(3, 0, 2147483647) + ev(3, 2, 2147483647) + ev(1, 0x130, 1) + sync()
+  for c in p2[3]: c.sendall(msg)
+ if os.path.exists(f\"{d}/cmd_plug3\"):
+  os.unlink(f\"{d}/cmd_plug3\")
+  pads.append(mkpad(\"event3\", \"TITANIA-PAD 1\\nname Plugged Stick\\nid 1209 1441\\nbus 3\\nkey 0x120\\nabs 0 0 255\\nend\\n\", ev(3, 0, 128) + sync()))
+" "$D" "'$PAD32'" >/dev/null 2>&1 & FP=$!; i=0; until [ -f "$D/ready" ] || [ $i -ge 200 ]; do sleep 0.02; i=$((i+1)); done; env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_INPUT_DIR="$D/in" TITANIA_HID_ROOT="$D/hid" prlimit --core=1 ../titania test_h14d_dinput_1440.exe "$D"; R=$?; touch "$D/done" 2>/dev/null; kill $FP 2>/dev/null; wait $FP 2>/dev/null; exit $R'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

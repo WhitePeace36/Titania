@@ -241,7 +241,7 @@ SHORT stick(const Pad &p, int code, int v, bool invert)
 {
     int lo = p.abs[code].min, hi = p.abs[code].max;
     if (hi <= lo) return 0;
-    long long n = ((long long)(v - lo) * 65535) / (hi - lo) - 32768;
+    long long n = (((long long)v - lo) * 65535) / ((long long)hi - lo) - 32768;
     if (invert) n = -n;   /* evdev: down is positive; XInput: up is positive */
     if (n < -32768) n = -32768;
     if (n > 32767) n = 32767;
@@ -251,7 +251,7 @@ BYTE trigger(const Pad &p, int code, int v)
 {
     int lo = p.abs[code].min, hi = p.abs[code].max;
     if (hi <= lo) return 0;
-    long long n = ((long long)(v - lo) * 255) / (hi - lo);
+    long long n = (((long long)v - lo) * 255) / ((long long)hi - lo);
     return (BYTE)(n < 0 ? 0 : n > 255 ? 255 : n);
 }
 
@@ -960,7 +960,8 @@ void open_device(const std::string &path)
     for (Pad *q : xi.pads) if (q->path == path) return;
     struct stat st;
     if (stat(path.c_str(), &st) < 0) return;
-    Pad *p = new Pad();
+    Pad *p = new (std::nothrow) Pad();
+    if (!p) return;
     p->path = path;
     p->rdev = st.st_rdev; p->ino = st.st_ino;
     p->synthetic = S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode);
@@ -1214,7 +1215,11 @@ void *input_thread(void *)
                 else if (e.type == EV_SYN && e.code == SYN_DROPPED) {
                     /* the rest of the queue is older than the state read now, and EVIOCGKEY takes the newer key events out of
                      * it: applied afterwards it left a button pressed */
-                    while (read(p->fd, evs, sizeof evs) > 0) {}
+                    for (;;) {
+                        ssize_t dr = read(p->fd, evs, sizeof evs);
+                        if (dr > 0 || (dr < 0 && errno == EINTR)) continue;
+                        break;
+                    }
                     sync_evdev(*p, &ev_batch);
                     commit(*p, true, &ev_batch);
                     break;

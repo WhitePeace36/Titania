@@ -771,7 +771,7 @@ static WINAPI TT_NOSP NTSTATUS tt_HidP_GetScaledUsageValue(int type, USAGE page,
         if (v < c->logical_min || v > c->logical_max) return HIDP_VALUE_OUT_OF_RANGE;
         if (!c->physical_min && !c->physical_max) *value = v;
         else if (c->logical_max == c->logical_min) *value = c->physical_min;
-        else *value = (LONG)(c->physical_min + (int64_t)(v - c->logical_min) * (c->physical_max - c->physical_min) / (c->logical_max - c->logical_min));
+        else *value = (LONG)((int64_t)c->physical_min + (int64_t)(((uint64_t)((int64_t)v - c->logical_min) * (uint64_t)((int64_t)c->physical_max - c->physical_min)) / (uint64_t)((int64_t)c->logical_max - c->logical_min)));
         return HIDP_NULL;
     });
 }
@@ -815,8 +815,8 @@ static WINAPI TT_NOSP NTSTATUS tt_HidP_SetScaledUsageValue(int type, USAGE page,
         LONG v = value;
         if (c->physical_min || c->physical_max) {
             if (value < c->physical_min || value > c->physical_max) return HIDP_VALUE_OUT_OF_RANGE;
-            int64_t pr = (int64_t)c->physical_max - c->physical_min;
-            v = pr ? (LONG)(c->logical_min + ((int64_t)value - c->physical_min) * ((int64_t)c->logical_max - c->logical_min) / pr) : c->logical_min;
+            uint64_t pr = (uint64_t)((int64_t)c->physical_max - c->physical_min);
+            v = pr ? (LONG)((int64_t)c->logical_min + (int64_t)(((uint64_t)((int64_t)value - c->physical_min) * (uint64_t)((int64_t)c->logical_max - c->logical_min)) / pr)) : c->logical_min;
         }
         return write_value(c, usage, (uint8_t *)report, len, (uint32_t)v);
     });
@@ -2076,14 +2076,21 @@ HANDLE tt_hid_open(const char *path, DWORD access, DWORD flags)
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return INVALID_HANDLE_VALUE;
     }
-    tt_object *o = tt_object_new(TT_OBJ_FILE);
-    if (!o) {
+    tt_hidh *h = new (std::nothrow) tt_hidh();
+    if (!h) {
         free(ring);
         if (fd >= 0) close(fd);
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return INVALID_HANDLE_VALUE;
     }
-    tt_hidh *h = new tt_hidh();
+    tt_object *o = tt_object_new(TT_OBJ_FILE);
+    if (!o) {
+        delete h;
+        free(ring);
+        if (fd >= 0) close(fd);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return INVALID_HANDLE_VALUE;
+    }
     h->dev = di; h->coll = ci; h->fd = fd; h->numbered = d->numbered;
     memcpy(h->len, c->len, sizeof h->len);
     memcpy(h->ids, c->ids, sizeof h->ids);
@@ -2113,7 +2120,12 @@ HANDLE tt_hid_open(const char *path, DWORD access, DWORD flags)
         h->ev_write = wr;
         if (rd && h->len[0]) {
             ensure_evdev_listener();
-            h->ev = new tt_hidh::evdev_state();
+            h->ev = new (std::nothrow) tt_hidh::evdev_state();
+            if (!h->ev) {
+                tt_object_release(o);
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return INVALID_HANDLE_VALUE;
+            }
             h->ev->joy_id = ev_joy_id;
             if (ev_ji) {
                 h->ev->info = *ev_ji;
