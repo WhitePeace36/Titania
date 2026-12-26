@@ -1043,7 +1043,12 @@ public:
     {
         if (!out) return E_INVALIDARG;
         if (fetched && !tt_probe_write_obj(fetched)) return E_POINTER;
-        if (n == 0) { if (fetched) *fetched = 0; return S_OK; }
+        if (n == 0) {
+            if (!tt_probe_write_obj(out)) return E_POINTER;
+            *out = nullptr;
+            if (fetched) *fetched = 0;
+            return S_OK;
+        }
         if (!tt_probe_write_array(out, n, sizeof(IMoniker *))) return E_POINTER;
         ULONG k = 0;
         for (; k < n && at < list.size(); k++, at++) {

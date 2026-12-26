@@ -2957,8 +2957,8 @@ static WINAPI BOOL tt_QueryActCtxW(DWORD flags, HANDLE h, void *sub, ULONG cls, 
         bool ok = false;
         with_sxs_sets(c, allow_proc, [&](const sxs_set *cs, const sxs_set *ps) {
             const sxs_set *set = cs ? cs : ps;
-            if (set && q.asm_idx >= 1 && q.asm_idx <= set->asm_infos.size() && q.file_idx < set->asm_infos[q.asm_idx - 1].files.size()) {
-                fname = set->asm_infos[q.asm_idx - 1].files[q.file_idx];
+            if (set && q.asm_idx < set->asm_infos.size() && q.file_idx < set->asm_infos[q.asm_idx].files.size()) {
+                fname = set->asm_infos[q.asm_idx].files[q.file_idx];
                 ok = true;
             }
             return ok;

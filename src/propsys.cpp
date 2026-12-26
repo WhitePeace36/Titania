@@ -1591,7 +1591,6 @@ public:
         }
         MemoryPropertyStore *copy = new (std::nothrow) MemoryPropertyStore();
         if (!copy) { self_undo.end(); Release(); return E_OUTOFMEMORY_; }
-        if (!(flags & 2u /* GPS_READWRITE */)) copy->set_persist_flags(1u /* FPSPS_READONLY */);
         /* Snapshot matching values into host memory under lock_ (never call pv_copy/guest HeapLock under lock_). */
         std::vector<std::pair<PROPERTYKEY, std::vector<BYTE>>> encoded;
         {
@@ -1616,6 +1615,7 @@ public:
                 pv_clear(&tmp);
             }
         }
+        if (!(flags & 2u /* GPS_READWRITE */)) copy->set_persist_flags(1u /* FPSPS_READONLY */);
         HRESULT hr = copy->QueryInterface(*riid, ppv);
         copy->Release();
         self_undo.end();

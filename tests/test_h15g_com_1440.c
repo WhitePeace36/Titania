@@ -1,5 +1,5 @@
 /* Hunt-15 P4A COM/Marshal/ActCtx/CoreMessaging/PropSys regression suite
- * Pins all 15 findings: H15G-1, 3, 4, 5, 6, 7, 8, 11, 12, 13, 16, 17, 18, 20, 22. */
+ * Pins H15G-1, 3, 4, 5, 6, 7, 8, 11, 12, 13, 17, 18, 20, 22 (H15G-16 reverted: Win11 class 4 asm_idx is 0-based). */
 #define COBJMACROS
 #define CINTERFACE
 #define WIN32_LEAN_AND_MEAN
@@ -729,15 +729,22 @@ static void test_h15g_11(void)
     IEnumMoniker *enm = NULL;
     CHECK(IMoniker_Enum(comp, TRUE, &enm) == S_OK && enm != NULL, "H15G-11: Enum");
     if (enm) {
-        /* Read-only page with sentinel: Next(0, ro_out, &fetched) MUST NOT write *ro_out */
+        /* Win11 parity: Next(0, &z, &fetched) clears *out to NULL and sets *fetched = 0 */
+        IMoniker *z = (IMoniker *)(uintptr_t)0x12345678;
+        ULONG fetched = 99;
+        HRESULT hr = IEnumMoniker_Next(enm, 0, &z, &fetched);
+        CHECK(hr == S_OK && fetched == 0 && z == NULL,
+              "H15G-11: Next(0) Win11 parity hr=0x%08lx fetched=%lu z=%p", (unsigned long)hr, (unsigned long)fetched, (void *)z);
+
+        /* Read-only page with sentinel: Next(0, ro_out, &fetched) must probe & return E_POINTER instead of faulting */
         IMoniker **ro = (IMoniker **)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
         ro[0] = (IMoniker *)(uintptr_t)0x12345678;
         DWORD oldp = 0;
         VirtualProtect(ro, 4096, PAGE_READONLY, &oldp);
-        ULONG fetched = 99;
-        HRESULT hr = IEnumMoniker_Next(enm, 0, ro, &fetched);
-        CHECK(hr == S_OK && fetched == 0 && ro[0] == (IMoniker *)(uintptr_t)0x12345678,
-              "H15G-11: Next(0) failed or wrote *out hr=0x%08lx fetched=%lu", (unsigned long)hr, (unsigned long)fetched);
+        fetched = 99;
+        hr = IEnumMoniker_Next(enm, 0, ro, &fetched);
+        CHECK(hr == E_POINTER && ro[0] == (IMoniker *)(uintptr_t)0x12345678,
+              "H15G-11: Next(0) RO out must fail with E_POINTER hr=0x%08lx", (unsigned long)hr);
         VirtualFree(ro, 0, MEM_RELEASE);
 
         /* Bad out / fetched pointers must return error HRESULT instead of SIGSEGV */
@@ -841,21 +848,21 @@ static void test_h15g_12_16_17(void)
         }
     }
 
-    /* H15G-16: QueryActCtxW class 4 uses 1-based ulAssemblyIndex and 0-based ulFileIndexInAssembly */
+    /* Win11 26100 parity (H15G-16 reverted as Win11 FP): QueryActCtxW class 4 uses 0-based ulAssemblyIndex & ulFileIndexInAssembly */
     unsigned char qbuf[512];
     SIZE_T written = 0;
     struct ACTCTX_QUERY_INDEX_T qi0 = { 0, 0 };
-    SetLastError(0);
+    memset(qbuf, 0, sizeof(qbuf));
     BOOL ok0 = QueryActCtxW(0, hctx, &qi0, 4, qbuf, sizeof(qbuf), &written);
-    CHECK(!ok0 && GetLastError() == ERROR_INVALID_PARAMETER,
-          "H15G-16: class 4 asm_idx=0 must fail with ERROR_INVALID_PARAMETER (ok=%d err=%lu)", ok0, (unsigned long)GetLastError());
+    struct ACTCTX_FILE_INFO_T *fi = (struct ACTCTX_FILE_INFO_T *)qbuf;
+    CHECK(ok0 && written == 0 && fi->lpFileName != NULL && wcscmp(fi->lpFileName, L"h15g_test_file.dll") == 0,
+          "H15G-16(Win11 0-based): class 4 asm_idx=0 failed (ok=%d wr=%lu err=%lu)", ok0, (unsigned long)written, (unsigned long)GetLastError());
 
     struct ACTCTX_QUERY_INDEX_T qi1 = { 1, 0 };
-    memset(qbuf, 0, sizeof(qbuf));
+    SetLastError(0);
     BOOL ok1 = QueryActCtxW(0, hctx, &qi1, 4, qbuf, sizeof(qbuf), &written);
-    struct ACTCTX_FILE_INFO_T *fi = (struct ACTCTX_FILE_INFO_T *)qbuf;
-    CHECK(ok1 && fi->lpFileName != NULL && wcscmp(fi->lpFileName, L"h15g_test_file.dll") == 0,
-          "H15G-16: class 4 asm_idx=1 failed (ok=%d err=%lu)", ok1, (unsigned long)GetLastError());
+    CHECK(!ok1 && GetLastError() == ERROR_INVALID_PARAMETER,
+          "H15G-16(Win11 0-based): class 4 out-of-range asm_idx=1 must fail (ok=%d err=%lu)", ok1, (unsigned long)GetLastError());
 
     /* H15G-17: RtlFindActivationContextSectionString with data==NULL + RETURN_HACTCTX must not leak actctx ref */
     if (rtl_find) {
@@ -1110,11 +1117,37 @@ static void test_h15g_22(void)
         IPropertyStore_QueryInterface(ps, &IID_NPS, (void **)&nps);
         CHECK(psps && psc && nps, "H15G-22a: QI tearoffs");
         if (psps && psc && nps) {
-            CHECK(psps->lpVtbl->SetFlags(psps, 1 /* FPSPS_READONLY */) == S_OK, "H15G-22a: SetFlags");
             PROPERTYKEY pk = { CLSID_TestA, 2 };
             PROPVARIANT pv;
             PropVariantInit(&pv);
             pv.vt = VT_UI4; pv.ulVal = 42;
+            CHECK(IPropertyStore_SetValue(ps, &pk, &pv) == S_OK, "H15G-22a: initial SetValue");
+
+            /* Factory copy with GPS_DEFAULT must preserve populated entries AND become read-only */
+            static const GUID IID_PSF = { 0xBC110B6D, 0x57E8, 0x4148, { 0xA9, 0xC6, 0x91, 0x01, 0x5A, 0xB2, 0xF3, 0xA5 } };
+            struct {
+                HRESULT (WINAPI *QueryInterface)(void *, REFIID, void **);
+                ULONG (WINAPI *AddRef)(void *);
+                ULONG (WINAPI *Release)(void *);
+                HRESULT (WINAPI *GetPropertyStore)(void *, DWORD, IUnknown *, REFIID, void **);
+                HRESULT (WINAPI *GetPropertyStoreForKeys)(void *, const PROPERTYKEY *, UINT, DWORD, REFIID, void **);
+            } **psf = NULL;
+            if (IPropertyStore_QueryInterface(ps, &IID_PSF, (void **)&psf) == S_OK && psf) {
+                IPropertyStore *ro_copy = NULL;
+                CHECK((*psf)->GetPropertyStore(psf, 0 /* GPS_DEFAULT */, NULL, &IID_PS, (void **)&ro_copy) == S_OK && ro_copy != NULL,
+                      "H15G-22a: GetPropertyStore(GPS_DEFAULT)");
+                if (ro_copy) {
+                    DWORD cnt = 0;
+                    CHECK(IPropertyStore_GetCount(ro_copy, &cnt) == S_OK && cnt == 1,
+                          "H15G-22a: GetPropertyStore copied count=%lu expected=1", (unsigned long)cnt);
+                    CHECK(IPropertyStore_SetValue(ro_copy, &pk, &pv) == STG_E_ACCESSDENIED,
+                          "H15G-22a: GetPropertyStore(GPS_DEFAULT) copy must reject SetValue with STG_E_ACCESSDENIED");
+                    IPropertyStore_Release(ro_copy);
+                }
+                (*psf)->Release(psf);
+            }
+
+            CHECK(psps->lpVtbl->SetFlags(psps, 1 /* FPSPS_READONLY */) == S_OK, "H15G-22a: SetFlags");
             CHECK(IPropertyStore_SetValue(ps, &pk, &pv) == STG_E_ACCESSDENIED, "H15G-22a: SetValue on readonly must return STG_E_ACCESSDENIED");
             CHECK(IPropertyStoreCache_SetValueAndState(psc, &pk, &pv, 0) == STG_E_ACCESSDENIED, "H15G-22a: SetValueAndState on readonly must return STG_E_ACCESSDENIED");
             CHECK(INamedPropertyStore_SetNamedValue(nps, L"k", &pv) == STG_E_ACCESSDENIED, "H15G-22a: SetNamedValue on readonly must return STG_E_ACCESSDENIED");
