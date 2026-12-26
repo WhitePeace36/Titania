@@ -20,6 +20,8 @@
 #include "util/sa_copy.h"
 #include "util/sd_probe.h"
 #include "util/token_serial.h"
+#include "util/try_alloc.h"
+#include <limits.h>
 #include <unordered_map>
 #include <time.h>
 #include <new>
@@ -686,23 +688,27 @@ void token_apply_lua(token *n, bool pure_lua)
 }
 /* WRITE_RESTRICTED in flags and the restricting SIDs of CreateRestrictedToken and NtFilterToken. A token that has some keeps those
  * that both lists have; false (ERROR_INVALID_PARAMETER): none is left, or it is write-restricted already and there are none (sweep306) */
-bool token_restrict(token *t, ULONG flags, const std::vector<sid_buf> &sids)
+static bool token_restrict_slice(token *t, ULONG flags, const sid_buf *sids, size_t n)
 {
-    if (!(flags & 8u) && sids.empty()) return true;
-    if (sids.empty() && (t->nrestrict || t->write_restricted)) return false;
+    if (!(flags & 8u) && !n) return true;
+    if (!n && (t->nrestrict || t->write_restricted)) return false;
     if (t->nrestrict) {
-        auto has = [](const std::vector<sid_buf> &v, const sid_buf &s) { for (const sid_buf &x : v) if (sid_eq(x.b, s.b)) return true; return false; };
+        auto has = [](const sid_buf *v, size_t vn, const sid_buf &s) { for (size_t i = 0; i < vn; i++) if (sid_eq(v[i].b, s.b)) return true; return false; };
         std::vector<sid_buf> both;
-        for (const sid_buf &s : t->restrict_sids) if (has(sids, s) && !has(both, s)) both.push_back(s);
+        for (const sid_buf &s : t->restrict_sids) if (has(sids, n, s) && !has(both.data(), both.size(), s)) both.push_back(s);
         if (both.empty()) return false;
         if (!(flags & 8u)) t->write_restricted = false;   /* these SIDs count for reading too; the flag takes no such restriction away */
         t->restrict_sids.swap(both);
     } else {
         t->write_restricted = (flags & 8u) != 0;
-        t->restrict_sids = sids;
+        t->restrict_sids.assign(sids, sids + n);
     }
     t->nrestrict = (int)t->restrict_sids.size();
     return true;
+}
+bool token_restrict(token *t, ULONG flags, const std::vector<sid_buf> &sids)
+{
+    return token_restrict_slice(t, flags, sids.data(), sids.size());
 }
 sid_buf token_owner_sid(const token *t) { return t->owner_admins ? make_sid(5, { 32, 544 }) : token_user_sid(t); }
 
@@ -1066,7 +1072,7 @@ extern "C++" std::vector<uint8_t> tt_sec_pipe_token_blob(void *tok)
 }
 extern "C++" void *tt_sec_pipe_token_from_blob(const uint8_t *buf, size_t size, int level)
 {
-    if (!buf || size < 12 || size > (1u << 20)) return nullptr;
+    if (!buf || size < 12 || size > UINT32_MAX) return nullptr;
     uint32_t raw_kind = 0;
     memcpy(&raw_kind, buf + 8, 4);   /* offsetof(tok_blob, kind) == 8 */
     DWORD kind = imp_kind(level) | (raw_kind & IMP_ANONYMOUS);
@@ -2390,7 +2396,7 @@ static WINAPI NTSTATUS_S tt_NtAllocateUuids(uint64_t *time_out, ULONG *range_out
     return 0;
 }
 
-static NTSTATUS_S probe_token_groups(const void *tg, std::vector<sid_buf> &out)
+static NTSTATUS_S probe_token_groups(const void *tg, tt::TryBuf &out)
 {
     if (!tg) return 0;
     struct sid_attr_ { void *sid; DWORD attrs; };
@@ -2401,16 +2407,17 @@ static NTSTATUS_S probe_token_groups(const void *tg, std::vector<sid_buf> &out)
     DWORD count = 0;
     if (!tt_probe_read_val((const DWORD *)tg, &count, &pst)) return (NTSTATUS_S)pst;
     if (!count) return 0;
-    if (count > 65536u) return (NTSTATUS_S)0xC000000D;
-    size_t arr_bytes = offsetof(tok_groups_, groups) + (size_t)count * sizeof(sid_attr_);
+    size_t arr_mul = 0, arr_bytes = 0;
+    if (__builtin_mul_overflow((size_t)count, sizeof(sid_attr_), &arr_mul) ||
+        __builtin_add_overflow(offsetof(tok_groups_, groups), arr_mul, &arr_bytes))
+        return (NTSTATUS_S)0xC0000005;   /* STATUS_ACCESS_VIOLATION */
     if (!tt_probe_read_range(tg, arr_bytes, &pst)) return (NTSTATUS_S)pst;
-    out.reserve(count);
     for (DWORD i = 0; i < count; i++) {
         sid_attr_ sa = {};
         tt_read_once(sa, (const BYTE *)tg + offsetof(tok_groups_, groups) + (size_t)i * sizeof(sid_attr_));
         sid_buf b;
         if (!sid_copy(b, sa.sid, &pst)) return pst ? (NTSTATUS_S)pst : (NTSTATUS_S)0xC0000078;   /* STATUS_INVALID_SID */
-        out.push_back(b);
+        if (!out.append(&b, sizeof b)) return (NTSTATUS_S)0xC000009A;   /* STATUS_INSUFFICIENT_RESOURCES */
     }
     return 0;
 }
@@ -2421,25 +2428,33 @@ static WINAPI NTSTATUS_S tt_NtFilterToken(HANDLE existing, ULONG flags, const vo
     if (flags & ~0xFu) return (NTSTATUS_S)0xC000000D;
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return (NTSTATUS_S)pst;
-    std::vector<sid_buf> dis_sids, res_sids;
-    if (NTSTATUS_S st = probe_token_groups(sids_disable, dis_sids)) return st;
-    if (NTSTATUS_S st = probe_token_groups(sids_restrict, res_sids)) return st;
-    std::vector<DWORD> del_luids;
+    tt::TryBuf dis_buf, res_buf;
+    if (NTSTATUS_S st = probe_token_groups(sids_disable, dis_buf)) return st;
+    if (NTSTATUS_S st = probe_token_groups(sids_restrict, res_buf)) return st;
+    const sid_buf *dis_sids = (const sid_buf *)dis_buf.data();
+    const size_t dis_n = dis_buf.size() / sizeof(sid_buf);
+    const sid_buf *res_sids = (const sid_buf *)res_buf.data();
+    const size_t res_n = res_buf.size() / sizeof(sid_buf);
+    if (res_n > (size_t)INT_MAX) return (NTSTATUS_S)0xC000009A;
+    tt::TryBuf del_buf;
     if (privs_delete) {
         DWORD pcount = 0;
         if (!tt_probe_read_val((const DWORD *)privs_delete, &pcount, &pst)) return (NTSTATUS_S)pst;
-        if (pcount > 65536u) return (NTSTATUS_S)0xC000000D;
         if (pcount) {
-            size_t pbytes = 4u + (size_t)pcount * 12u;
+            size_t pmul = 0, pbytes = 0;
+            if (__builtin_mul_overflow((size_t)pcount, 12u, &pmul) ||
+                __builtin_add_overflow(4u, pmul, &pbytes))
+                return (NTSTATUS_S)0xC0000005;   /* STATUS_ACCESS_VIOLATION */
             if (!tt_probe_read_range(privs_delete, pbytes, &pst)) return (NTSTATUS_S)pst;
-            del_luids.reserve(pcount);
             for (DWORD i = 0; i < pcount; i++) {
                 DWORD e[3];
                 memcpy(e, (const BYTE *)privs_delete + 4u + (size_t)i * 12u, 12);
-                if (!e[1]) del_luids.push_back(e[0]);
+                if (!e[1] && !del_buf.append(&e[0], sizeof(DWORD))) return (NTSTATUS_S)0xC000009A;
             }
         }
     }
+    const DWORD *del_luids = (const DWORD *)del_buf.data();
+    const size_t del_n = del_buf.size() / sizeof(DWORD);
     DWORD err = 0, have = 0;
     token *src = token_of(existing, 0x2 /* TOKEN_DUPLICATE */, &err, &have);
     if (!src) return sec_token_err_to_nt(existing, err);
@@ -2448,8 +2463,8 @@ static WINAPI NTSTATUS_S tt_NtFilterToken(HANDLE existing, ULONG flags, const vo
     if (!n) return (NTSTATUS_S)0xC000009A;
     Unref u_new = { n };
     const bool was_plain = !n->filtered || n->lua;
-    if ((flags & ~2u /* SANDBOX_INERT: sweep434 */) || !dis_sids.empty() || !del_luids.empty() || !res_sids.empty()) n->filtered = true;   /* (sweep168: restricted.no_SID) */
-    if (!token_restrict(n, flags, res_sids)) return (NTSTATUS_S)0xC000000D;
+    if ((flags & ~2u /* SANDBOX_INERT: sweep434 */) || dis_n || del_n || res_n) n->filtered = true;   /* (sweep168: restricted.no_SID) */
+    if (!token_restrict_slice(n, flags, res_sids, res_n)) return (NTSTATUS_S)0xC000000D;
     auto drop_priv = [&](DWORD luid) {
         int k = priv_index(n, luid);
         if (k >= 0) {
@@ -2457,15 +2472,15 @@ static WINAPI NTSTATUS_S tt_NtFilterToken(HANDLE existing, ULONG flags, const vo
             n->nprivs--;
         }
     };
-    const bool other_res = (flags & (1u | 8u)) || !dis_sids.empty() || !del_luids.empty() || !res_sids.empty();
+    const bool other_res = (flags & (1u | 8u)) || dis_n || del_n || res_n;
     if (other_res) n->lua = false;
     if (flags & 4u /* LUA_TOKEN */) token_apply_lua(n, !other_res && was_plain);
-    for (const sid_buf &b : dis_sids) token_deny_sid(n, b.b);
+    for (size_t i = 0; i < dis_n; i++) token_deny_sid(n, dis_sids[i].b);
     if (flags & 1u /* DISABLE_MAX_PRIVILEGE */) {
         for (int k = n->nprivs; k-- > 0; )
             if (n->p[k].luid != 23 /* SeChangeNotifyPrivilege */) drop_priv(n->p[k].luid);
     } else {
-        for (DWORD luid : del_luids) drop_priv(luid);
+        for (size_t i = 0; i < del_n; i++) drop_priv(del_luids[i]);
     }
     DWORD out_acc = (have & 0x00FFFFFFu) ? have : 0xF01FFu;
     HANDLE h_out = token_handle(n, out_acc);

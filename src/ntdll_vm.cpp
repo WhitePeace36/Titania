@@ -1131,7 +1131,7 @@ static USHORT section_image_machine(HANDLE sec)
     if (!o || !(o->u.mapping.prot & SEC_IMAGE) || o->u.mapping.fd < 0) return 0;
     uint32_t pe = 0;
     USHORT m = 0;
-    if (!tt_pread_all(o->u.mapping.fd, &pe, 4, 0x3C) || pe > 0x10000000u || !tt_pread_all(o->u.mapping.fd, &m, 2, (uint64_t)pe + 4)) return 0;
+    if (!tt_pread_all(o->u.mapping.fd, &pe, 4, 0x3C) || !tt_pread_all(o->u.mapping.fd, &m, 2, (uint64_t)pe + 4)) return 0;
     return m;
 }
 static NTSTATUS nt_map_view_of_section_ex_impl(HANDLE sec, HANDLE process, void **base, const LARGE_INTEGER *offset, SIZE_T *size,

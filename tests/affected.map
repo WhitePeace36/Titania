@@ -16273,3 +16273,9 @@ src/winrt.cpp                        ^test_h18_oleiid_1440\b
 src/combase_proxy_ext.cpp            ^test_h18_oleiid_1440\b
 src/util/com_identity.h              ^test_h18_oleiid_1440\b
 tests/test_h18_oleiid_1440.c         ^test_h18_oleiid_1440\b
+
+# test_h18_secvmp1_1440: Wave 1440 security/ntdll_vm/kernel32_p3_ext artificial cap removals
+src/security.cpp                     ^test_h18_secvmp1_1440\b
+src/ntdll_vm.cpp                     ^test_h18_secvmp1_1440\b
+src/kernel32_p3_ext.cpp              ^test_h18_secvmp1_1440\b
+tests/test_h18_secvmp1_1440.c        ^test_h18_secvmp1_1440\b
