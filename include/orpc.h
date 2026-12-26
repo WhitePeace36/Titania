@@ -83,7 +83,7 @@ struct Wr {
     std::vector<ObjRef> *exported = nullptr;   /* when set: references put in the stream that this process holds (its objects, REF_SENDER) */
     void put(const void *p, size_t n) {
         if (err < 0 || !n) return;
-        if (!b.append(p, n)) err = E_OUTOFMEMORY;
+        if (b.size() > 0x7FFFFFFFu || n > 0x7FFFFFFFu - b.size() || !b.append(p, n)) err = E_OUTOFMEMORY;
     }
     template <class T> void v(T x) { put(&x, sizeof x); }
 };

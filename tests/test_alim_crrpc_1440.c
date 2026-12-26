@@ -1311,8 +1311,133 @@ static void test_ndr_alloc_out_bounds(void)
     }
 }
 
-int main(void)
+#ifdef _WIN64
+/* ================================================================== 10. ORPC Wr::put 2 GiB wire bound (x64) */
+static int run_orpc_stream_server(const char *obj_path, const char *ready_ev, const char *done_ev)
 {
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    IStream *mem_stm = NULL, *marshal_stm = NULL;
+    HRESULT hr = CreateStreamOnHGlobal(NULL, TRUE, &mem_stm);
+    if (SUCCEEDED(hr) && mem_stm)
+        hr = CreateStreamOnHGlobal(NULL, TRUE, &marshal_stm);
+    if (SUCCEEDED(hr) && marshal_stm) {
+        hr = CoMarshalInterface(marshal_stm, &IID_IStream, (IUnknown *)mem_stm, MSHCTX_LOCAL, NULL, MSHLFLAGS_NORMAL);
+        if (SUCCEEDED(hr)) {
+            HGLOBAL hg = NULL;
+            if (SUCCEEDED(GetHGlobalFromStream(marshal_stm, &hg)) && hg) {
+                SIZE_T sz = GlobalSize(hg);
+                void *p = GlobalLock(hg);
+                if (p && sz) {
+                    HANDLE hf = CreateFileA(obj_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+                    if (hf != INVALID_HANDLE_VALUE) {
+                        DWORD wr = 0;
+                        WriteFile(hf, p, (DWORD)sz, &wr, NULL);
+                        CloseHandle(hf);
+                    }
+                    GlobalUnlock(hg);
+                }
+            }
+        }
+        IStream_Release(marshal_stm);
+    }
+    HANDLE hready = OpenEventA(EVENT_MODIFY_STATE, FALSE, ready_ev);
+    HANDLE hdone = OpenEventA(SYNCHRONIZE, FALSE, done_ev);
+    if (hready) { SetEvent(hready); CloseHandle(hready); }
+    if (hdone) { WaitForSingleObject(hdone, 15000); CloseHandle(hdone); }
+    if (mem_stm) IStream_Release(mem_stm);
+    CoUninitialize();
+    return 0;
+}
+
+static void test_orpc_wr_wire_limit_x64(void)
+{
+    char tmp_dir[MAX_PATH], obj_path[MAX_PATH], exe_path[MAX_PATH], cmd[MAX_PATH * 3];
+    char ready_ev[64], done_ev[64];
+    DWORD pid = GetCurrentProcessId();
+    GetTempPathA(sizeof(tmp_dir), tmp_dir);
+    wsprintfA(obj_path, "%salim_orpc_%lu.bin", tmp_dir, pid);
+    wsprintfA(ready_ev, "Local\\alim_orpc_r_%lu", pid);
+    wsprintfA(done_ev, "Local\\alim_orpc_d_%lu", pid);
+    HANDLE hready = CreateEventA(NULL, TRUE, FALSE, ready_ev);
+    HANDLE hdone = CreateEventA(NULL, TRUE, FALSE, done_ev);
+    CHECK(hready != NULL && hdone != NULL, "CreateEventA failed");
+    if (!hready || !hdone) {
+        if (hready) CloseHandle(hready);
+        if (hdone) CloseHandle(hdone);
+        return;
+    }
+
+    GetModuleFileNameA(NULL, exe_path, sizeof(exe_path));
+    wsprintfA(cmd, "\"%s\" --orpc-stm \"%s\" %s %s", exe_path, obj_path, ready_ev, done_ev);
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si));
+    memset(&pi, 0, sizeof(pi));
+    si.cb = sizeof(si);
+    BOOL ok = CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+    CHECK(ok, "CreateProcessA(--orpc-stm) failed err=%lu", GetLastError());
+    if (ok) {
+        DWORD w = WaitForSingleObject(hready, 10000);
+        CHECK(w == WAIT_OBJECT_0, "orpc child ready wait=%lu", w);
+        if (w == WAIT_OBJECT_0) {
+            HANDLE hf = CreateFileA(obj_path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (hf != INVALID_HANDLE_VALUE) {
+                DWORD fsz = GetFileSize(hf, NULL);
+                HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE, fsz);
+                if (hg) {
+                    void *p = GlobalLock(hg);
+                    DWORD rd = 0;
+                    ReadFile(hf, p, fsz, &rd, NULL);
+                    GlobalUnlock(hg);
+                    IStream *mstm = NULL;
+                    if (SUCCEEDED(CreateStreamOnHGlobal(hg, TRUE, &mstm)) && mstm) {
+                        IStream *remote = NULL;
+                        HRESULT hr = CoUnmarshalInterface(mstm, &IID_IStream, (void **)&remote);
+                        CHECK(SUCCEEDED(hr) && remote != NULL, "CoUnmarshalInterface(IStream) hr=0x%08lx", hr);
+                        if (SUCCEEDED(hr) && remote) {
+                            ULONG written = 0;
+                            hr = IStream_Write(remote, "hi", 2, &written);
+                            CHECK(hr == S_OK && written == 2, "remote IStream::Write(2B) hr=0x%08lx wr=%lu", hr, written);
+                            /* 0x7FFFFFE0 + 48B Hdr + 5B carray framing > 0x7FFFFFFF: Wr::put must reject with
+                             * E_OUTOFMEMORY before allocating 2 GiB or dropping the connection. */
+                            void *big = VirtualAlloc(NULL, 0x7FFFFFE0u, MEM_RESERVE | MEM_COMMIT, PAGE_READONLY);
+                            CHECK(big != NULL, "VirtualAlloc(2G RO) failed err=%lu", GetLastError());
+                            if (big) {
+                                written = 99;
+                                hr = IStream_Write(remote, big, 0x7FFFFFE0u, &written);
+                                CHECK(hr == E_OUTOFMEMORY, "remote IStream::Write(2G-32) hr=0x%08lx want E_OUTOFMEMORY", hr);
+                                VirtualFree(big, 0, MEM_RELEASE);
+                            }
+                            written = 0;
+                            hr = IStream_Write(remote, "ok", 2, &written);
+                            CHECK(hr == S_OK && written == 2, "remote IStream::Write(after 2G OOM) hr=0x%08lx wr=%lu", hr, written);
+                            IStream_Release(remote);
+                        }
+                        IStream_Release(mstm);
+                    } else GlobalFree(hg);
+                }
+                CloseHandle(hf);
+            }
+        }
+        SetEvent(hdone);
+        WaitForSingleObject(pi.hProcess, 10000);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+    DeleteFileA(obj_path);
+    CloseHandle(hready);
+    CloseHandle(hdone);
+}
+#endif
+
+int main(int argc, char **argv)
+{
+#ifdef _WIN64
+    if (argc == 5 && strcmp(argv[1], "--orpc-stm") == 0)
+        return run_orpc_stream_server(argv[2], argv[3], argv[4]);
+#else
+    (void)argc; (void)argv;
+#endif
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
 
     PCCERT_CONTEXT cert = make_self_signed_cert(L"CN=localhost");
@@ -1329,6 +1454,9 @@ int main(void)
     test_ndr_over_caps();
     test_rpc_msg_over_128m();
     test_ndr_alloc_out_bounds();
+#ifdef _WIN64
+    test_orpc_wr_wire_limit_x64();
+#endif
 
     CoUninitialize();
     if (g_fails) {

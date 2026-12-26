@@ -1451,7 +1451,7 @@ __attribute__((cdecl, used)) uint32_t tt_orpc_proxy_call32(uint32_t idx, uint8_t
 /* ------------------------------------------------------------------ calls: the server half */
 
 namespace {
-struct CallJob { Export *e; const ExportItf *x; uint32_t idx; Rd *in; Wr *out; DWORD client; HRESULT st; int fd; uint64_t oid; GUID iid; bool replied; uint32_t reply_aux; };
+struct CallJob { Export *e; const ExportItf *x; uint32_t idx; Rd *in; Wr *out; DWORD client; HRESULT st; int fd; uint64_t oid; GUID iid; bool replied; uint32_t reply_aux; bool send_ok; };
 void exec_ndr(CallJob &j);
 void exec_call(void *arg)
 {
@@ -2048,7 +2048,7 @@ void call_and_reply(void *arg)
     CallJob &j = *(CallJob *)arg;
     exec_call(arg);
     if (j.st < 0) { msg_start(*j.out); j.reply_aux = 0; }
-    send_msg(j.fd, *j.out, M_REPLY, j.oid, j.iid, j.idx, j.reply_aux, j.st);
+    j.send_ok = send_msg(j.fd, *j.out, M_REPLY, j.oid, j.iid, j.idx, j.reply_aux, j.st);
     j.replied = true;
 }
 /* a queued call whose apartment ended: never run, answered by the apartment's thread */
@@ -2057,7 +2057,7 @@ void disconnect_and_reply(void *arg)
     CallJob &j = *(CallJob *)arg;
     j.st = RPC_E_DISCONNECTED_;
     msg_start(*j.out);
-    send_msg(j.fd, *j.out, M_REPLY, j.oid, j.iid, j.idx, 0, j.st);
+    j.send_ok = send_msg(j.fd, *j.out, M_REPLY, j.oid, j.iid, j.idx, 0, j.st);
     j.replied = true;
 }
 }
@@ -2094,11 +2094,14 @@ void serve(Conn &c, DWORD client)
                 ObjRef ref;
                 hr = tt_orpc_export_class(obj, iid, client, apt, &ref);
                 { tt::AppCall app; obj->Release(); }
-                if (hr >= 0) w.v(ref);
+                if (hr >= 0) {
+                    w.v(ref);
+                    if (w.err < 0) { unexport_ref(ref, client); hr = w.err; }
+                }
             }
             st = hr;
             if (st < 0) msg_start(w);
-            send_msg(c.fd, w, M_REPLY, 0, h.iid, 0, 0, st);
+            if (!send_msg(c.fd, w, M_REPLY, 0, h.iid, 0, 0, st)) return;
             break;
         }
         case M_CALL: {
@@ -2112,18 +2115,21 @@ void serve(Conn &c, DWORD client)
             pthread_mutex_unlock(&exp_lock);
             tt::UnwindUndo hold_undo(e, export_unhold_cb);
             bool replied = false;
+            bool send_ok = true;
             if (x && (x->desc->ps != nullptr) != (h.aux == 1 /* AUX_NDR */)) st = (HRESULT)0x8001000F;   /* RPC_E_INVALID_DATA: the peer marshals otherwise */
             else if (x) {
-                CallJob j{ e, x, h.method, &r, &w, client, S_OK, c.fd, h.oid, h.iid, false, 0 };
+                CallJob j{ e, x, h.method, &r, &w, client, S_OK, c.fd, h.oid, h.iid, false, 0, true };
                 HRESULT hr = run_in(apt, call_and_reply, &j, disconnect_and_reply);
                 st = hr < 0 ? hr : j.st;
                 replied = j.replied;
+                send_ok = j.send_ok;
             } else st = was_disc ? RPC_E_DISCONNECTED_ : CO_E_OBJNOTCONNECTED_;
             if (!replied) {
                 if (st < 0) msg_start(w);
-                send_msg(c.fd, w, M_REPLY, h.oid, h.iid, h.method, 0, st);
+                send_ok = send_msg(c.fd, w, M_REPLY, h.oid, h.iid, h.method, 0, st);
             }
             if (e) { pthread_mutex_lock(&exp_lock); hold_undo.end(); unhold_locked(e); }
+            if (!send_ok) return;
             break;
         }
         case M_RELEASE: case M_RELEASE_SYNC: {   /* method: the process whose references go (0: marshal data), aux: how many */
@@ -2134,7 +2140,7 @@ void serve(Conn &c, DWORD client)
                 Export *e = find_export_locked(h.oid);
                 if (e) adjust_locked(e, h.method, -(int32_t)h.aux, h.type == M_RELEASE_SYNC); else pthread_mutex_unlock(&exp_lock);
             }
-            if (h.type == M_RELEASE_SYNC) send_msg(c.fd, w, M_REPLY, h.oid, h.iid, 0, 0, S_OK);
+            if (h.type == M_RELEASE_SYNC && !send_msg(c.fd, w, M_REPLY, h.oid, h.iid, 0, 0, S_OK)) return;
             break;
         }
         case M_ADDREF: case M_CLAIM: {
@@ -2147,7 +2153,7 @@ void serve(Conn &c, DWORD client)
                 else { u--; refs_of(e, client)++; pthread_mutex_unlock(&exp_lock); watch_client(client); }
             } else if (!h.aux || h.aux > 65535 || e->total > INT32_MAX - 65536) { pthread_mutex_unlock(&exp_lock); st = E_INVALIDARG; }
             else adjust_locked(e, h.method, (int32_t)h.aux);
-            send_msg(c.fd, w, M_REPLY, h.oid, h.iid, 0, 0, st);
+            if (!send_msg(c.fd, w, M_REPLY, h.oid, h.iid, 0, 0, st)) return;
             break;
         }
         case M_QI: {
@@ -2176,7 +2182,7 @@ void serve(Conn &c, DWORD client)
                     unhold_locked(e);
                 }
             }
-            send_msg(c.fd, w, M_REPLY, h.oid, h.iid, 0, 0, st < 0 ? st : S_OK);
+            if (!send_msg(c.fd, w, M_REPLY, h.oid, h.iid, 0, 0, st < 0 ? st : S_OK)) return;
             break;
         }
         default: return;
