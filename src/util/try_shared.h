@@ -4,7 +4,6 @@
  * and return an empty smart pointer on OOM without leaking the object. */
 #pragma once
 #include <cstddef>
-#include <cstdlib>
 #include <memory>
 #include <new>
 #include <type_traits>

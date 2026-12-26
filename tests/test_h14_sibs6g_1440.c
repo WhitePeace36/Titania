@@ -385,6 +385,11 @@ static void test_gdiplus(void)
     typedef int (WINAPI *pfn_get_gfx)(void *, void **);
     typedef int (WINAPI *pfn_fill_rc)(void *, void *, float, float, float, float);
     typedef int (WINAPI *pfn_eq_rgn)(void *, void *, void *, BOOL *);
+    typedef int (WINAPI *pfn_rgn_bounds)(void *, void *, GpRcF *);
+    typedef int (WINAPI *pfn_is_inf)(void *, void *, BOOL *);
+    typedef int (WINAPI *pfn_rgn_data_sz)(void *, UINT *);
+    typedef int (WINAPI *pfn_rgn_data)(void *, BYTE *, UINT, UINT *);
+    typedef int (WINAPI *pfn_rgn_hrgn)(void *, void *, HRGN *);
 
     pfn_startup Startup = (pfn_startup)GetProcAddress(gp, "GdiplusStartup");
     pfn_shutdown Shutdown = (pfn_shutdown)GetProcAddress(gp, "GdiplusShutdown");
@@ -414,11 +419,17 @@ static void test_gdiplus(void)
     pfn_del_obj DelGfx = (pfn_del_obj)GetProcAddress(gp, "GdipDeleteGraphics");
     pfn_fill_rc FillRc = (pfn_fill_rc)GetProcAddress(gp, "GdipFillRectangle");
     pfn_eq_rgn EqRgn = (pfn_eq_rgn)GetProcAddress(gp, "GdipIsEqualRegion");
+    pfn_rgn_bounds RgnBounds = (pfn_rgn_bounds)GetProcAddress(gp, "GdipGetRegionBounds");
+    pfn_is_inf IsInfRgn = (pfn_is_inf)GetProcAddress(gp, "GdipIsInfiniteRegion");
+    pfn_rgn_data_sz RgnDataSz = (pfn_rgn_data_sz)GetProcAddress(gp, "GdipGetRegionDataSize");
+    pfn_rgn_data RgnData = (pfn_rgn_data)GetProcAddress(gp, "GdipGetRegionData");
+    pfn_rgn_hrgn RgnHrgn = (pfn_rgn_hrgn)GetProcAddress(gp, "GdipGetRegionHRgn");
 
     CHECK(Startup && Shutdown && CreateRgn && CreateRgnRc && CombRc && SetInf && SetEmp && DelRgn &&
           CreatePath && AddLine && DelPath && CreateCap && DelCap && CreatePen && DelPen &&
           SetStartCap && SetEndCap && GetStartCap && CreateLineBrush && CreatePg && DelBrush &&
-          CreateBmp && DisposeImg && GetGfx && DelGfx && FillRc && EqRgn);
+          CreateBmp && DisposeImg && GetGfx && DelGfx && FillRc && EqRgn &&
+          RgnBounds && IsInfRgn && RgnDataSz && RgnData && RgnHrgn);
     if (!Startup || !Shutdown) { FreeLibrary(gp); return; }
 
     ULONG_PTR tok = 0;
@@ -438,8 +449,21 @@ static void test_gdiplus(void)
     CHECK(CreateBmp(32, 32, 0, 0x26200A /* PixelFormat32bppARGB */, NULL, &bmp) == 0 && bmp != NULL);
     if (bmp) CHECK(GetGfx(bmp, &gfx) == 0 && gfx != NULL);
     if (r1 && r2 && gfx) {
-        BOOL eq = TRUE;
+        BOOL eq = TRUE, inf1 = FALSE, inf2 = TRUE;
         CHECK(EqRgn(r1, r2, gfx, &eq) == 0 && eq == FALSE);
+        CHECK(IsInfRgn(r1, gfx, &inf1) == 0 && inf1 == TRUE);
+        CHECK(IsInfRgn(r2, gfx, &inf2) == 0 && inf2 == FALSE);
+        GpRcF bnd = { 0, 0, 0, 0 };
+        CHECK(RgnBounds(r2, gfx, &bnd) == 0 && bnd.Width == 24.0f && bnd.Height == 24.0f);
+        UINT dsz = 0, filled = 0;
+        CHECK(RgnDataSz(r2, &dsz) == 0 && dsz > 0 && dsz <= 256);
+        if (dsz > 0 && dsz <= 256) {
+            BYTE dbuf[256];
+            CHECK(RgnData(r2, dbuf, dsz, &filled) == 0 && filled == dsz);
+        }
+        HRGN hrgn = NULL;
+        CHECK(RgnHrgn(r2, gfx, &hrgn) == 0 && hrgn != NULL);
+        if (hrgn) DeleteObject(hrgn);
     }
 
     /* CustomLineCap + Pen custom caps */

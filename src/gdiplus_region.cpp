@@ -674,6 +674,7 @@ static WINAPI GpStatus tt_GdipCombineRegionRegion(GpRegion *r, GpRegion *r2, INT
 /* Win11: a single rect or path reports its own float bounds, a combined region the bounds of its pixels */
 static bool region_bounds(const RTree &t, GpRectF *r)
 {
+    if (!t) return false;
     if (t->kind != RN_COMBINE) return rn_bounds(t, r);
     Bands b;
     rasterise(t, GpMatrix(), inf_win, b);
@@ -711,7 +712,7 @@ static WINAPI GpStatus tt_GdipIsEmptyRegion(GpRegion *r, GpGraphics *g, BOOL *re
 static WINAPI GpStatus tt_GdipIsInfiniteRegion(GpRegion *r, GpGraphics *g, BOOL *res)
 {
     if (!r || !g || !res) return InvalidParameter; GP_LOCK(g);
-    *res = r->t->kind == RN_INFINITE;
+    *res = r->t && r->t->kind == RN_INFINITE;
     return Ok;
 }
 static WINAPI GpStatus tt_GdipIsEqualRegion(GpRegion *r, GpRegion *r2, GpGraphics *g, BOOL *res)
@@ -809,6 +810,7 @@ uint64_t path_data_size(const GpPath &p)
 /* the nodes of t in prefix order, iteratively; false: more than RGNDATA_NODES */
 template<class F> bool prefix_walk(const RTree &t, F f)
 {
+    if (!t) return false;
     std::vector<const RNode *> st{ t.get() };
     size_t budget = RGNDATA_NODES;
     while (!st.empty()) {
@@ -974,6 +976,7 @@ static WINAPI GpStatus tt_GdipCreateRegionRgnData(const BYTE *d, INT size, GpReg
 static WINAPI GpStatus tt_GdipGetRegionHRgn(GpRegion *r, GpGraphics *g, HANDLE *out)
 {
     if (!r || !out) return InvalidParameter; GP_LOCK(g);
+    if (!r->t) return OutOfMemory;
     if (r->t->kind == RN_INFINITE) { *out = nullptr; return Ok; }   /* Windows: an infinite region has no HRGN */
     Bands b;
     rasterise(r->t, graphics_matrix(g), inf_win, b);
