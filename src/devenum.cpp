@@ -8182,7 +8182,9 @@ void deliver(const Node &n, bool arrival)
                     uintptr_t p = (uintptr_t)msg_buf, umax = tt_probe_user_max();
                     if (p > umax || umax - p < data.size() - 1u) {
                         guest_buf = tt_heap_alloc(data.size(), false);
-                        if (guest_buf) { memcpy(guest_buf, data.data(), data.size()); msg_buf = guest_buf; }
+                        if (!guest_buf) continue;
+                        memcpy(guest_buf, data.data(), data.size());
+                        msg_buf = guest_buf;
                     }
                     tt::UnwindUndo gb_undo(guest_buf, [](void *gp) { if (gp) tt_heap_free(gp); });
                     fn(hwnd, 0x0219 /* WM_DEVICECHANGE */, arrival ? 0x8000 /* DBT_DEVICEARRIVAL */ : 0x8004 /* DBT_DEVICEREMOVECOMPLETE */,
