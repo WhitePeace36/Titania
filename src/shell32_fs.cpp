@@ -290,20 +290,42 @@ public:
     {
         return enum_atomic_moniker(pp);
     }
+    struct SelfPin {
+        static ClassMonikerImpl *pin_add(ClassMonikerImpl *p) { p->AddRef(); return p; }
+        ClassMonikerImpl *s;
+        tt::UnwindUndo undo;
+        __attribute__((always_inline)) explicit SelfPin(ClassMonikerImpl *p)
+            : s(pin_add(p)), undo(s, [](void *x) { static_cast<ClassMonikerImpl *>(x)->Release(); }) {}
+        __attribute__((always_inline)) ~SelfPin() { undo.end(); s->Release(); }
+    };
     HRESULT WINAPI IsEqual(IMoniker_fs *other) override
     {
         if (!other) return E_INVALIDARG;
+        if (!tt_probe_com_slots(other, { 3, 20 }, false)) return E_INVALIDARG;
+        SelfPin pin(this);
         GUID g = {};
-        if (other->GetClassID(&g) != S_OK || !(g == CLSID_ClassMoniker_s32)) return S_FALSE;
+        HRESULT hr;
+        { tt::AppCall app; hr = other->GetClassID(&g); }
+        if (hr != S_OK || !(g == CLSID_ClassMoniker_s32)) return S_FALSE;
         WCHAR *a = nullptr, *b = nullptr;
-        if (GetDisplayName(nullptr, nullptr, &a) != S_OK || other->GetDisplayName(nullptr, nullptr, &b) != S_OK) {
+        if (GetDisplayName(nullptr, nullptr, &a) != S_OK || !a) {
             if (a) tt_CoTaskMemFree(a);
-            if (b) tt_CoTaskMemFree(b);
             return S_FALSE;
         }
-        bool eq = (wstr(a) == wstr(b));
+        {
+            tt::UnwindUndo undo_a(a, [](void *x) { tt_CoTaskMemFree(x); });
+            { tt::AppCall app; hr = other->GetDisplayName(nullptr, nullptr, &b); }
+            undo_a.end();
+        }
+        if (hr != S_OK || !b) {
+            tt_CoTaskMemFree(a);
+            return S_FALSE;
+        }
+        size_t blen = 0;
+        bool b_ok = tt_safe_cwcsnlen(b, 4096, &blen);
+        bool eq = b_ok && (wstr(a) == wstr(b, blen));
         tt_CoTaskMemFree(a);
-        tt_CoTaskMemFree(b);
+        if (b_ok) tt_CoTaskMemFree(b);
         return eq ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Hash(DWORD *pdwHash) override
@@ -323,6 +345,7 @@ public:
     {
         if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER;
         *pp = nullptr;
+        SelfPin pin(this);
         if (IsEqual(other) == S_OK) { AddRef(); *pp = this; return (HRESULT)0x000401E6 /* MK_S_US */; }
         return (HRESULT)0x800401EE /* MK_E_NOPREFIX */;
     }
@@ -1360,6 +1383,7 @@ static WINAPI HRESULT tt_SHPropStgCreate(IPropertySetStorage_s32 *psstg, const G
             tt::com_release_safe(stg);
             return (HRESULT)0x80030050 /* STG_E_FILEALREADYEXISTS */;
         }
+        stg = nullptr;
         { tt::AppCall app; hr = psstg->Create(fid, pclsid, grfFlags, grfMode, &stg); }
         break;
     case 2 /* CREATE_ALWAYS */:
@@ -1372,13 +1396,18 @@ static WINAPI HRESULT tt_SHPropStgCreate(IPropertySetStorage_s32 *psstg, const G
         }
         /* fallthrough */
     case 4 /* OPEN_ALWAYS */:
-        if (hr < 0) { tt::AppCall app; hr = psstg->Create(fid, pclsid, grfFlags, grfMode, &stg); }
+        if (hr < 0) {
+            stg = nullptr;
+            tt::AppCall app;
+            hr = psstg->Create(fid, pclsid, grfFlags, grfMode, &stg);
+        }
         break;
     case 3 /* OPEN_EXISTING */:
         break;
     }
 
-    if (hr >= 0 && stg && puCodePage) {
+    if (hr < 0) return hr;
+    if (stg && puCodePage) {
         if (!tt_probe_com_slots(stg, { 3 })) {
             tt::com_release_safe(stg);
             return E_INVALIDARG;
@@ -1389,13 +1418,13 @@ static WINAPI HRESULT tt_SHPropStgCreate(IPropertySetStorage_s32 *psstg, const G
         {
             tt::UnwindUndo undo_stg(stg, [](void *x) { tt::com_release_safe(static_cast<IPropertyStorage_s32 *>(x)); });
             { tt::AppCall app; rhr = stg->ReadMultiple(1, &spec, &pv); }
+            if (rhr == S_OK && pv.vt == VT_I2)
+                *puCodePage = (UINT)(USHORT)pv.boolVal;
+            else
+                *puCodePage = 1200; /* CP_WINUNICODE */
+            clear_propvar_fs(&pv);
             undo_stg.end();
         }
-        if (rhr == S_OK && pv.vt == VT_I2)
-            *puCodePage = (UINT)(USHORT)pv.boolVal;
-        else
-            *puCodePage = 1200; /* CP_WINUNICODE */
-        clear_propvar_fs(&pv);
     }
     *ppstg = stg;
     return hr;
@@ -1490,7 +1519,7 @@ static WINAPI HRESULT tt_SHLoadInProc(const GUID *rclsid)
     if (!fn) return (HRESULT)0x80020003 /* DISP_E_MEMBERNOTFOUND */;
     HRESULT hr = fn(rclsid, nullptr, 1 /* CLSCTX_INPROC_SERVER */, &IID_IUnknown, (void **)&unk);
     if (hr >= 0 && unk) {
-        unk->Release();
+        tt::com_release_safe(unk);
         return S_OK;
     }
     return (HRESULT)0x80020003 /* DISP_E_MEMBERNOTFOUND */;

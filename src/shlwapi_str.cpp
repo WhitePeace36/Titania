@@ -561,12 +561,19 @@ static WINAPI int tt_SHAnsiToUnicodeCP(UINT cp, const char *s, WCHAR *d, int n)
     int r = mb2wc(cp, 0, s, -1, d, n);
     if (r) return r;
     int need = mb2wc(cp, 0, s, -1, nullptr, 0);
-    if (need <= 0) return 0;
-    std::vector<WCHAR> t((size_t)need);
-    mb2wc(cp, 0, s, -1, t.data(), need);
+    if (need <= 0) { *d = 0; return 0; }
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)need, sizeof(WCHAR), &bytes)) { *d = 0; return 0; }
+    WCHAR *t = (WCHAR *)malloc(bytes);
+    if (!t) { *d = 0; return 0; }
+    int got = mb2wc(cp, 0, s, -1, t, need);
+    if (got <= 0) { free(t); *d = 0; return 0; }
+    if (got > need) got = need;
     int k = n - 1;
-    if (k > 0 && t[(size_t)k - 1] >= 0xD800 && t[(size_t)k - 1] <= 0xDBFF) k--;   /* keep surrogate pairs whole */
-    put(d, t.data(), (size_t)k, (size_t)n);
+    if (got - 1 < k) k = got - 1;
+    if (k > 0 && k < got - 1 && t[(size_t)k - 1] >= 0xD800 && t[(size_t)k - 1] <= 0xDBFF) k--;   /* keep surrogate pairs whole */
+    put(d, t, (size_t)k, (size_t)n);
+    free(t);
     return k + 1;
 }
 static WINAPI int tt_SHAnsiToUnicode(const char *s, WCHAR *d, int n) { return tt_SHAnsiToUnicodeCP(0 /* CP_ACP */, s, d, n); }

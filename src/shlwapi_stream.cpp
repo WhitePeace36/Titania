@@ -11,6 +11,7 @@
 #include "util/k32_alloc.h"
 #include "util/com_alloc.h"
 #include "util/guest_probe.h"
+#include "util/code_ptr.h"
 #include "util/call_refs.h"
 #include "util/try_alloc.h"
 #include <new>
@@ -108,14 +109,18 @@ struct FileStream final : IStream_ {
         if (wr && !tt_mem_writable(wr, sizeof(*wr))) return STG_E_INVALIDPOINTER_;
         if (dst && !tt_probe_com_iface(dst, 5, true)) return STG_E_INVALIDPOINTER_;
         uint64_t in = 0, out = 0;
-        std::vector<BYTE> buf(65536);   /* (seen by a stream copied onto itself: it reads what it has written, Win11 26100) */
+        constexpr size_t CHUNK = 65536;
+        BYTE *buf = (BYTE *)malloc(CHUNK);   /* (seen by a stream copied onto itself: it reads what it has written, Win11 26100) */
+        if (!buf) return E_OUTOFMEMORY;
         HRESULT hr = S_OK;
-        tt::CallRefs refs; AddRef(); refs.hold(this);   /* the target can drop the last reference */
+        tt::CallRefs refs;
+        refs.hold(buf, free);
+        AddRef(); refs.hold(this);   /* the target can drop the last reference */
         while (in < n && dst) {
-            ULONG want = (ULONG)(n - in < buf.size() ? n - in : buf.size()), got = 0, put_ = 0;
-            if (FAILED(hr = Read(buf.data(), want, &got)) || !got) break;
+            ULONG want = (ULONG)(n - in < CHUNK ? n - in : CHUNK), got = 0, put_ = 0;
+            if (FAILED(hr = Read(buf, want, &got)) || !got) break;
             in += got;
-            { tt::AppCall app; hr = dst->Write(buf.data(), got, &put_); }
+            { tt::AppCall app; hr = dst->Write(buf, got, &put_); }
             if (FAILED(hr)) break;
             out += put_;
             if (put_ < got) break;
@@ -263,11 +268,10 @@ static inline bool shl_probe_pages(const void *p, size_t n, bool write)
 static inline bool istream_slot_ok(const IStream_ *s, size_t slot)
 {
     void *vt = nullptr, *fn = nullptr;
-    uint8_t b = 0;
     if (!s || !tt_peek_ptr(s, &vt) || !vt) return false;
     size_t off = slot * sizeof(void *);
     if ((uintptr_t)vt > UINTPTR_MAX - (off + sizeof(void *))) return false;
-    return tt_peek_ptr((const char *)vt + off, &fn) && fn && tt_peek_u8(fn, &b);
+    return tt_peek_ptr((const char *)vt + off, &fn) && tt_code_callable(fn);
 }
 static WINAPI HRESULT tt_IStream_Read(IStream_ *s, void *buf, ULONG n)
 {

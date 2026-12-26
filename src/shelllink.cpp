@@ -333,8 +333,8 @@ public:
         else if (id == IID_IPropertyStore_) r = static_cast<IPropertyStore_sl *>(&props);
         else if (id == IID_IResolveShellLink) r = static_cast<IResolveShellLink *>(&rsl);
         if (!r) return tt_com_qi_ftm(static_cast<IShellLinkW_ *>(this), id, out);
-        *out = r;
         AddRef();
+        *out = r;
         return S_OK;
     }
 
@@ -536,12 +536,13 @@ public:
         return tt_lnk_build(l);
     }
     /* Windows reads the header straight into the link: a load that fails keeps what it read of it */
-    void keep_header(const std::vector<uint8_t> &h)
+    void keep_header(const uint8_t *h, size_t n)
     {
+        if (!h || n < 0x3C) return;
         tt::ScopedLock g(lock);
-        if (h.size() >= 0x3C) memcpy(&l.icon_index, h.data() + 0x38, 4);
-        if (h.size() >= 0x40) memcpy(&l.show, h.data() + 0x3C, 4);
-        if (h.size() >= 0x42) memcpy(&l.hotkey, h.data() + 0x40, 2);
+        if (n >= 0x3C) memcpy(&l.icon_index, h + 0x38, 4);
+        if (n >= 0x40) memcpy(&l.show, h + 0x3C, 4);
+        if (n >= 0x42) memcpy(&l.hotkey, h + 0x40, 2);
     }
     bool parse(const uint8_t *data, size_t n)
     {
@@ -743,7 +744,7 @@ HRESULT WINAPI PersistFile::Save(const WCHAR *name, BOOL remember)
 }
 HRESULT WINAPI PersistFile::GetCurFile(WCHAR **name)
 {
-    if (!name) return E_POINTER;
+    if (!name || !tt_mem_writable(name, sizeof(*name))) return E_POINTER;
     std::basic_string<WCHAR> cur;
     {
         tt::ScopedLock g(o->lock);
@@ -751,12 +752,21 @@ HRESULT WINAPI PersistFile::GetCurFile(WCHAR **name)
     }
     if (cur.empty()) { *name = nullptr; return S_FALSE; }
     *name = tt_co_wcsdup(cur.c_str());
-    return S_OK;
+    return *name ? S_OK : E_OUTOFMEMORY;
 }
 
 /* ---- IPersistStream ---- */
-HRESULT WINAPI PersistStream::GetClassID(GUID *c) { if (!c) return E_POINTER; *c = CLSID_ShellLink_; return S_OK; }
-HRESULT WINAPI PersistStream::IsDirty() { return o->dirty ? S_OK : S_FALSE; }
+HRESULT WINAPI PersistStream::GetClassID(GUID *c)
+{
+    if (!c || !tt_mem_writable(c, sizeof(*c))) return E_POINTER;
+    *c = CLSID_ShellLink_;
+    return S_OK;
+}
+HRESULT WINAPI PersistStream::IsDirty()
+{
+    tt::ScopedLock g(o->lock);
+    return o->dirty ? S_OK : S_FALSE;
+}
 /* Windows reads exactly the link's structure ([MS-SHLLINK]: header, IDList, LinkInfo, strings, extra data up to the
  * terminal block) and leaves the stream right after it: a link can be one object of several in a stream (OLE
  * serialisation, compound documents). Bug: Titania read 4 KiB parts to the end of the stream, consuming what followed
@@ -764,9 +774,28 @@ HRESULT WINAPI PersistStream::IsDirty() { return o->dirty ? S_OK : S_FALSE; }
  * say what to read; the size from Stat only tells whether the optional extra data (and its terminal block) is there,
  * so a link at the very end of a stream without a terminal block does not read at the end either. */
 namespace {
+struct LinkSelfPin {
+    static ShellLink *pin_add(ShellLink *p) { p->AddRef(); return p; }
+    ShellLink *s;
+    tt::UnwindUndo undo;
+    __attribute__((always_inline)) explicit LinkSelfPin(ShellLink *p)
+        : s(pin_add(p)), undo(s, [](void *x) { static_cast<ShellLink *>(x)->Release(); }) {}
+    __attribute__((always_inline)) ~LinkSelfPin() { undo.end(); s->Release(); }
+};
+struct LinkBuf {
+    uint8_t *data = nullptr;
+    size_t size = 0;
+    size_t cap = 0;
+    static void drop(void *x)
+    {
+        auto *b = static_cast<LinkBuf *>(x);
+        free(b->data);
+        delete b;
+    }
+};
 struct LinkReader {
     IStream_ *s;
-    std::vector<uint8_t> buf;
+    LinkBuf *lb;
     uint64_t left = ~0ull;   /* bytes up to the end of the stream (~0: unknown) */
     HRESULT hr = S_OK;
     bool at_end = false;     /* the last take found nothing at all (no error) */
@@ -774,72 +803,119 @@ struct LinkReader {
     {
         if (!n) return true;
         constexpr size_t LIMIT = 64u << 20;
-        if (buf.size() > LIMIT || n > LIMIT - buf.size()) { hr = E_FAIL; return false; }
+        if (lb->size > LIMIT || n > LIMIT - lb->size) { hr = E_FAIL; return false; }
         if (n > left) left = ~0ull;   /* the structure goes on past the claimed size: Stat is wrong, Windows ignores it */
-        size_t at = buf.size();
-        buf.resize(at + n);
+        size_t at = lb->size, need = at + n;
+        if (need > lb->cap) {
+            size_t ncap = lb->cap ? lb->cap : 512;
+            while (ncap < need) ncap = ncap > LIMIT / 2 ? LIMIT : ncap * 2;
+            uint8_t *p = (uint8_t *)realloc(lb->data, ncap);
+            if (!p) { hr = E_OUTOFMEMORY; return false; }
+            lb->data = p;
+            lb->cap = ncap;
+        }
         ULONG got = 0;
-        HRESULT r = s->Read(buf.data() + at, (ULONG)n, &got);
+        HRESULT r;
+        { tt::AppCall app; r = s->Read(lb->data + at, (ULONG)n, &got); }
         if (got > n) got = (ULONG)n;
+        lb->size = at + got;
         if (left != ~0ull) left -= got;
         if (r < 0) { hr = r; return false; }
-        if (got != n) { hr = E_FAIL; at_end = !got; buf.resize(at + got); return false; }
+        if (got != n) { hr = E_FAIL; at_end = !got; return false; }
         return true;
     }
-    uint32_t at32(size_t o) const { uint32_t v; memcpy(&v, buf.data() + o, 4); return v; }
-    uint16_t at16(size_t o) const { uint16_t v; memcpy(&v, buf.data() + o, 2); return v; }
+    uint32_t at32(size_t o) const { uint32_t v; memcpy(&v, lb->data + o, 4); return v; }
+    uint16_t at16(size_t o) const { uint16_t v; memcpy(&v, lb->data + o, 2); return v; }
 };
 }
 HRESULT WINAPI PersistStream::Load(IStream_ *s)
 {
     if (!s) return E_POINTER;
-    LinkReader r{ s };
+    if (!tt_probe_com_slots(s, { 3, 5, 12 }, false)) return E_INVALIDARG;
+    LinkSelfPin pin(o);
+    LinkBuf *lb = new (std::nothrow) LinkBuf();
+    if (!lb) return E_OUTOFMEMORY;
+    tt::UnwindUndo undo_lb(lb, LinkBuf::drop);
+    LinkReader r{ s, lb };
     STATSTG_ st = {};
     uint64_t pos = 0;
-    if (s->Stat(&st, 1 /* STATFLAG_NONAME */) >= 0 && s->Seek(0, 1 /* STREAM_SEEK_CUR */, &pos) >= 0)
-        r.left = st.cbSize > pos ? st.cbSize - pos : 0;
-    if (!r.left) return E_FAIL;   /* an empty stream (or one at its end) is no link: nothing to read */
-    if (!r.take(0x4C)) { o->keep_header(r.buf); return r.hr; }
-    if (r.at32(0) != 0x4C) { o->keep_header(r.buf); return E_FAIL; }
+    HRESULT shr, qhr;
+    { tt::AppCall app; shr = s->Stat(&st, 1 /* STATFLAG_NONAME */); }
+    if (shr >= 0) {
+        { tt::AppCall app; qhr = s->Seek(0, 1 /* STREAM_SEEK_CUR */, &pos); }
+        if (qhr >= 0) r.left = st.cbSize > pos ? st.cbSize - pos : 0;
+    }
+    auto finish = [&](HRESULT res) -> HRESULT {
+        undo_lb.end();
+        LinkBuf::drop(lb);
+        return res;
+    };
+    if (!r.left) return finish(E_FAIL);   /* an empty stream (or one at its end) is no link: nothing to read */
+    if (!r.take(0x4C)) { o->keep_header(lb->data, lb->size); return finish(r.hr); }
+    if (r.at32(0) != 0x4C) { o->keep_header(lb->data, lb->size); return finish(E_FAIL); }
     DWORD flags = r.at32(20);
     if (flags & LNK_HAS_IDLIST) {
-        if (!r.take(2) || !r.take(r.at16(r.buf.size() - 2))) return r.hr;
+        if (!r.take(2) || !r.take(r.at16(lb->size - 2))) return finish(r.hr);
     }
     if (flags & LNK_HAS_LINKINFO) {
-        if (!r.take(4)) return r.hr;
-        uint32_t sz = r.at32(r.buf.size() - 4);
-        if (sz < 4 || !r.take(sz - 4)) return r.hr != S_OK ? r.hr : E_FAIL;
+        if (!r.take(4)) return finish(r.hr);
+        uint32_t sz = r.at32(lb->size - 4);
+        if (sz < 4 || !r.take(sz - 4)) return finish(r.hr != S_OK ? r.hr : E_FAIL);
     }
     static const DWORD sflags[] = { LNK_HAS_NAME, LNK_HAS_RELPATH, LNK_HAS_WORKDIR, LNK_HAS_ARGS, LNK_HAS_ICON };
     for (DWORD f : sflags) {
         if (!(flags & f)) continue;
-        if (!r.take(2)) return r.hr;
-        size_t cnt = r.at16(r.buf.size() - 2);
-        if (!r.take((flags & LNK_UNICODE) ? cnt * 2 : cnt)) return r.hr;
+        if (!r.take(2)) return finish(r.hr);
+        size_t cnt = r.at16(lb->size - 2);
+        if (!r.take((flags & LNK_UNICODE) ? cnt * 2 : cnt)) return finish(r.hr);
     }
     /* extra data blocks up to the terminal block (size < 4); a link that ends without one (older writers) ends there */
     for (;;) {
         if (!r.left) break;
-        if (!r.take(4)) { if (r.at_end) break; return r.hr; }
-        uint32_t bs = r.at32(r.buf.size() - 4);
+        if (!r.take(4)) { if (r.at_end) break; return finish(r.hr); }
+        uint32_t bs = r.at32(lb->size - 4);
         if (bs < 4) break;
-        if (!r.take(bs - 4)) return r.hr;
+        if (!r.take(bs - 4)) return finish(r.hr);
     }
-    return o->parse(r.buf.data(), r.buf.size()) ? S_OK : E_FAIL;
+    bool ok = o->parse(lb->data, lb->size);
+    return finish(ok ? S_OK : E_FAIL);
 }
 HRESULT WINAPI PersistStream::Save(IStream_ *s, BOOL clear_dirty)
 {
     if (!s) return E_POINTER;
-    std::vector<uint8_t> img = o->image();
+    if (!tt_probe_com_slots(s, { 4 }, false)) return E_INVALIDARG;
+    LinkSelfPin pin(o);
+    size_t sz = 0;
+    uint8_t *buf = nullptr;
+    {
+        std::vector<uint8_t> img = o->image();
+        sz = img.size();
+        if (sz > UINT32_MAX) return E_FAIL;
+        if (sz) {
+            buf = (uint8_t *)malloc(sz);
+            if (!buf) return E_OUTOFMEMORY;
+            memcpy(buf, img.data(), sz);
+        }
+    }
     ULONG put = 0;
-    HRESULT hr = s->Write(img.data(), (ULONG)img.size(), &put);
+    HRESULT hr;
+    {
+        tt::UnwindUndo undo_buf(buf, free);
+        { tt::AppCall app; hr = s->Write(buf, (ULONG)sz, &put); }
+        undo_buf.end();
+    }
+    free(buf);
     if (hr < 0) return hr;
-    if (clear_dirty) o->dirty = false;
+    if (put != (ULONG)sz) return (HRESULT)0x8003001D /* STG_E_WRITEFAULT */;
+    if (clear_dirty) {
+        tt::ScopedLock g(o->lock);
+        o->dirty = false;
+    }
     return S_OK;
 }
 HRESULT WINAPI PersistStream::GetSizeMax(uint64_t *size)
 {
-    if (!size) return E_POINTER;
+    if (!size || !tt_mem_writable(size, sizeof(*size))) return E_POINTER;
     *size = o->image().size();
     return S_OK;
 }
@@ -889,7 +965,11 @@ HRESULT WINAPI PropStore::Commit()
 
 HRESULT create_shelllink(const GUID &iid, void **out)
 {
-    ShellLink *l = new ShellLink();
+    ShellLink *l = new (std::nothrow) ShellLink();
+    if (!l) {
+        if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr;
+        return E_OUTOFMEMORY;
+    }
     HRESULT hr = l->QueryInterface(iid, out);
     l->Release();
     return hr;

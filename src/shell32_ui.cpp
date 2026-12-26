@@ -13,7 +13,9 @@
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/code_ptr.h"
 #include "util/locked_copy.h"
+#include "util/unwind_undo.h"
 #include "util/win_path.h"
 #include "util/file_save.h"
 
@@ -870,9 +872,12 @@ public:
     }
     HRESULT WINAPI SetOriginalSize(int, int, int) override { return S_OK; }
     struct SelfPin {
+        static ImageListComImpl *pin_add(ImageListComImpl *p) { p->AddRef(); return p; }
         ImageListComImpl *s;
-        explicit SelfPin(ImageListComImpl *p) : s(p) { s->AddRef(); }
-        ~SelfPin() { s->Release(); }
+        tt::UnwindUndo undo;
+        __attribute__((always_inline)) explicit SelfPin(ImageListComImpl *p)
+            : s(pin_add(p)), undo(s, [](void *x) { static_cast<ImageListComImpl *>(x)->Release(); }) {}
+        __attribute__((always_inline)) ~SelfPin() { undo.end(); s->Release(); }
     };
     HRESULT WINAPI SetCallback(tt::IUnknown *punk) override
     {
@@ -904,7 +909,11 @@ public:
         }
         if (!cur) return E_NOINTERFACE;
         HRESULT hr = E_NOINTERFACE;
-        if (tt_probe_com_iface(cur->ptr, 3, true)) { tt::AppCall app; hr = cur->ptr->QueryInterface(giid, ppv); }
+        {
+            tt::UnwindUndo undo_cur(cur, [](void *x) { static_cast<CbBox *>(x)->unpin(); });
+            if (tt_probe_com_iface(cur->ptr, 3, true)) { tt::AppCall app; hr = cur->ptr->QueryInterface(giid, ppv); }
+            undo_cur.end();
+        }
         cur->unpin();
         return hr;
     }
@@ -942,9 +951,11 @@ public:
     }
     HRESULT WINAPI ReplaceFromImageList(int i, IImageList_u32 *pil, int iSrc, tt::IUnknown *, DWORD) override
     {
-        if (!pil || !tt_mem_readable(pil, sizeof(void *))) return E_INVALIDARG;
+        if (!pil || !tt_probe_com_slots(pil, { 10 }, false)) return E_INVALIDARG;
+        SelfPin pin(this);
         HANDLE hicon = nullptr;
-        HRESULT hr = pil->GetIcon(iSrc, 0, &hicon);
+        HRESULT hr;
+        { tt::AppCall app; hr = pil->GetIcon(iSrc, 0, &hicon); }
         if (hr < 0 || !hicon) return hr < 0 ? hr : E_FAIL;
         int idx = -1;
         hr = ReplaceIcon(i, hicon, &idx);
@@ -1084,9 +1095,12 @@ class ShellFolderViewImpl final : public IShellView3, public IDropTarget_u32,
         }
     };
     struct SelfPin {
+        static ShellFolderViewImpl *pin_add(ShellFolderViewImpl *p) { p->AddRef(); return p; }
         ShellFolderViewImpl *s;
-        explicit SelfPin(ShellFolderViewImpl *p) : s(p) { s->AddRef(); }
-        ~SelfPin() { s->Release(); }
+        tt::UnwindUndo undo;
+        __attribute__((always_inline)) explicit SelfPin(ShellFolderViewImpl *p)
+            : s(pin_add(p)), undo(s, [](void *x) { static_cast<ShellFolderViewImpl *>(x)->Release(); }) {}
+        __attribute__((always_inline)) ~SelfPin() { undo.end(); s->Release(); }
     };
     struct ViewPropEntry {
         std::vector<uint8_t> pidl;
@@ -1184,7 +1198,7 @@ public:
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
         const GUID *p = tt_refiid_ptr(iid);
-        if (!p) return E_INVALIDARG;
+        if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_INVALIDARG;
         if (*p == IID_IUnknown_u32 || *p == IID_IShellView_u32 || *p == IID_IShellView2_u32 || *p == IID_IShellView3 || *p == IID_CDefView_u32) {
             AddRef(); *out = static_cast<IShellView3 *>(this); return S_OK;
         }
@@ -1445,10 +1459,14 @@ public:
                 { tt::AppCall app; qhr = psf_->QueryInterface(IID_SF, (void **)&sf); }
                 if (qhr == S_OK && sf) {
                     HRESULT hr = E_FAIL;
-                    if (tt_probe_com_slots(sf, { 8 }, false)) {
-                        HWND vh = tt::locked_copy(view_mtx_, view_hwnd_);
-                        tt::AppCall app;
-                        hr = sf->CreateViewObject(vh, IID_IContextMenu_u32, ppv);
+                    {
+                        tt::UnwindUndo undo_sf(sf, [](void *x) { tt::com_release_safe(static_cast<IShellFolder_u32 *>(x)); });
+                        if (tt_probe_com_slots(sf, { 8 }, false)) {
+                            HWND vh = tt::locked_copy(view_mtx_, view_hwnd_);
+                            tt::AppCall app;
+                            hr = sf->CreateViewObject(vh, IID_IContextMenu_u32, ppv);
+                        }
+                        undo_sf.end();
                     }
                     tt::com_release_safe(sf);
                     return hr;
@@ -1477,21 +1495,21 @@ public:
                 struct ViewPersistHistory final : public IPersistHistory_u32 {
                     LONG refs = 1;
                     HRESULT WINAPI QueryInterface(const GUID &riid, void **out) override {
-                        if (!out) return E_POINTER;
+                        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
                         *out = nullptr;
                         const GUID *q = tt_refiid_ptr(riid);
-                        if (!q) return E_POINTER;
+                        if (!q || !tt_mem_readable(q, sizeof(GUID))) return E_POINTER;
                         static const GUID IID_IPersist_u32 = { 0x0000010c, 0x0000, 0x0000, { 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
                         if (*q == IID_IUnknown_u32 || *q == IID_IPersist_u32 || *q == IID_IPersistHistory_u32) { AddRef(); *out = this; return S_OK; }
                         return E_NOINTERFACE;
                     }
                     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
                     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
-                    HRESULT WINAPI GetClassID(GUID *g) override { if (!g) return E_POINTER; memset(g, 0, sizeof *g); return S_OK; }
+                    HRESULT WINAPI GetClassID(GUID *g) override { if (!g || !tt_mem_writable(g, sizeof(*g))) return E_POINTER; memset(g, 0, sizeof *g); return S_OK; }
                     HRESULT WINAPI LoadHistory(void *, void *) override { return S_OK; }
                     HRESULT WINAPI SaveHistory(void *) override { return S_OK; }
                     HRESULT WINAPI SetPositionCookie(DWORD) override { return S_OK; }
-                    HRESULT WINAPI GetPositionCookie(DWORD *c) override { if (!c) return E_POINTER; *c = 0; return S_OK; }
+                    HRESULT WINAPI GetPositionCookie(DWORD *c) override { if (!c || !tt_mem_writable(c, sizeof(*c))) return E_POINTER; *c = 0; return S_OK; }
                 };
                 ViewPersistHistory *ph = new (std::nothrow) ViewPersistHistory();
                 if (!ph) return E_OUTOFMEMORY;
@@ -1856,7 +1874,12 @@ public:
         }
         if (!hit) return (HRESULT)0x8002802B /* TYPE_E_ELEMENTNOTFOUND */;
         PROPVARIANT found{};
-        HRESULT hr = pvcopy(&found, &hit->val);
+        HRESULT hr;
+        {
+            tt::UnwindUndo undo_hit(hit, [](void *x) { static_cast<PropBox *>(x)->unpin(); });
+            hr = pvcopy(&found, &hit->val);
+            undo_hit.end();
+        }
         hit->unpin();
         if (hr < 0) return hr;
         memcpy(ppropvar, &found, sizeof(found));
@@ -2341,9 +2364,9 @@ public:
         }
         ULONG got = 0;
         while (got < celt && idx_ < handlers_.size()) {
-            rgelt[got] = handlers_[idx_++];
-            if (rgelt[got]) rgelt[got]->AddRef();
-            got++;
+            IAssocHandler_u32 *h = handlers_[idx_++];
+            if (h) h->AddRef();
+            rgelt[got++] = h;
         }
         if (pceltFetched) *pceltFetched = got;
         return got == celt ? S_OK : S_FALSE;
@@ -2355,12 +2378,27 @@ struct PropSheetExtArrayImpl {
     LONG refs = 1;
     std::vector<IShellPropSheetExt_u32 *> handlers;
     void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_RELAXED); }
+    static void drop_arr(void *x)
+    {
+        auto *a = static_cast<PropSheetExtArrayImpl *>(x);
+        while (!a->handlers.empty()) {
+            auto *ext = a->handlers.back();
+            a->handlers.pop_back();
+            tt::com_release_safe(ext);
+        }
+        delete a;
+    }
     void unpin()
     {
         if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-            std::vector<IShellPropSheetExt_u32 *> tmp = std::move(handlers);
+            tt::UnwindUndo undo(this, drop_arr);
+            while (!handlers.empty()) {
+                auto *ext = handlers.back();
+                handlers.pop_back();
+                tt::com_release_safe(ext);
+            }
+            undo.end();
             delete this;
-            for (auto *ext : tmp) if (ext) { tt::AppCall app; ext->Release(); }
         }
     }
 };
@@ -2821,7 +2859,12 @@ static WINAPI HRESULT tt_SHDoDragDrop(HWND hwnd, tt::IUnknown *dtobj, IDropSourc
         dsrc = owned;
     }
     auto ddd = TT_BUILTIN_FN("ole32", DoDragDrop, HRESULT, tt::IUnknown *, IDropSource_u32 *, DWORD, DWORD *);
-    HRESULT hr = ddd ? ddd(dtobj, dsrc, dwEffect, pdwEffect) : E_NOTIMPL;
+    HRESULT hr;
+    {
+        tt::UnwindUndo undo_owned(owned, [](void *x) { if (x) static_cast<IDropSource_u32 *>(x)->Release(); });
+        hr = ddd ? ddd(dtobj, dsrc, dwEffect, pdwEffect) : E_NOTIMPL;
+        undo_owned.end();
+    }
     if (owned) owned->Release();
     return hr;
 }
@@ -2944,12 +2987,30 @@ static WINAPI HRESULT tt_SHLimitInputEdit(HWND hwndEdit, tt::IUnknown *psf)
 
 /* SHCreatePropSheetExtArrayEx: a handler is given the data object through IShellExtInit::Initialize with the type's
  * key, as Windows; one that does not take it is dropped */
+static void close_hkey_undo(void *x)
+{
+    if (!x) return;
+    if (auto rc = TT_BUILTIN_FN("advapi32", RegCloseKey, LONG, HKEY)) rc((HKEY)x);
+}
+
 static bool init_prop_sheet_ext(IShellPropSheetExt_u32 *ext, tt::IUnknown *pdtobj, HKEY progid)
 {
+    if (!tt_probe_com_slots(ext, { 0 }, false)) return false;
     IShellExtInit_u32 *init = nullptr;
-    if (ext->QueryInterface(IID_IShellExtInit_u32, (void **)&init) != S_OK || !init) return false;
-    HRESULT hr = init->Initialize(nullptr, pdtobj, progid);
-    init->Release();
+    HRESULT qhr;
+    { tt::AppCall app; qhr = ext->QueryInterface(IID_IShellExtInit_u32, (void **)&init); }
+    if (qhr != S_OK || !init) return false;
+    if (!tt_probe_com_slots(init, { 3 }, false)) {
+        tt::com_release_safe(init);
+        return false;
+    }
+    HRESULT hr;
+    {
+        tt::UnwindUndo undo_init(init, [](void *x) { tt::com_release_safe(static_cast<IShellExtInit_u32 *>(x)); });
+        { tt::AppCall app; hr = init->Initialize(nullptr, pdtobj, progid); }
+        undo_init.end();
+    }
+    tt::com_release_safe(init);
     return hr >= 0;
 }
 
@@ -2957,8 +3018,6 @@ static WINAPI HANDLE tt_SHCreatePropSheetExtArrayEx(HKEY hKey, const WCHAR *pszS
 {
     if (!hKey || !pszSubKey || !max_iface) return nullptr;
     if (pdtobj && !tt_mem_readable(pdtobj, sizeof(void *))) return nullptr;
-    wstr sub;
-    if (!safe_read_w(pszSubKey, sub)) return nullptr;
     auto reg_open  = TT_BUILTIN_FN("advapi32", RegOpenKeyExW, LONG, HKEY, const WCHAR *, DWORD, DWORD, HKEY *);
     auto reg_enum  = TT_BUILTIN_FN("advapi32", RegEnumKeyExW, LONG, HKEY, DWORD, WCHAR *, DWORD *, DWORD *, WCHAR *, DWORD *, void *);
     auto reg_qval  = TT_BUILTIN_FN("advapi32", RegQueryValueExW, LONG, HKEY, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
@@ -2966,47 +3025,70 @@ static WINAPI HANDLE tt_SHCreatePropSheetExtArrayEx(HKEY hKey, const WCHAR *pszS
     auto clsid_str = TT_BUILTIN_FN("ole32", CLSIDFromString, HRESULT, const WCHAR *, GUID *);
     auto co_create = TT_BUILTIN_FN("ole32", CoCreateInstance, HRESULT, const GUID *, tt::IUnknown *, DWORD, const GUID *, void **);
     if (!reg_open || !reg_enum || !reg_qval || !reg_close) return nullptr;
-    HKEY probe = nullptr;
-    if (reg_open(hKey, (const WCHAR *)u"", 0, 0x20019 /* KEY_READ */, &probe) != 0 || !probe)
-        return nullptr;
-    reg_close(probe);
+    HKEY hk = nullptr;
+    HKEY progid = nullptr;
+    {
+        wstr sub;
+        if (!safe_read_w(pszSubKey, sub)) return nullptr;
+        HKEY probe = nullptr;
+        if (reg_open(hKey, (const WCHAR *)u"", 0, 0x20019 /* KEY_READ */, &probe) != 0 || !probe)
+            return nullptr;
+        reg_close(probe);
+        if (clsid_str && co_create) {
+            wstr handlers_key = sub + W(u"\\shellex\\PropertySheetHandlers");
+            if (reg_open(hKey, handlers_key.c_str(), 0, 0x20019 /* KEY_READ */, &hk) != 0) hk = nullptr;
+            if (hk && pdtobj && reg_open(hKey, sub.c_str(), 0, 0x20019 /* KEY_READ */, &progid) != 0) progid = nullptr;
+        }
+    }
     auto *arr = new (std::nothrow) PropSheetExtArrayImpl();
-    if (!arr) return nullptr;
+    if (!arr) {
+        if (progid) reg_close(progid);
+        if (hk) reg_close(hk);
+        return nullptr;
+    }
     auto register_arr = [&](PropSheetExtArrayImpl *a) -> HANDLE {
         tt::ScopedLock l(psxa_lock);
         psxa_live.insert(a);
         return (HANDLE)a;
     };
-    if (!clsid_str || !co_create) return register_arr(arr);
-    wstr handlers_key = sub + W(u"\\shellex\\PropertySheetHandlers");
-
-    HKEY hk = nullptr;
-    if (reg_open(hKey, handlers_key.c_str(), 0, 0x20019 /* KEY_READ */, &hk) != 0 || !hk) return register_arr(arr);
-    HKEY progid = nullptr;
-    if (pdtobj && (reg_open(hKey, sub.c_str(), 0, 0x20019 /* KEY_READ */, &progid) != 0 || !progid)) progid = nullptr;
-    for (DWORD i = 0; arr->handlers.size() < max_iface; i++) {
-        WCHAR name[256] = { 0 };
-        DWORD nlen = 256;
-        if (reg_enum(hk, i, name, &nlen, nullptr, nullptr, nullptr, nullptr) != 0) break;
-        GUID clsid = {};
-        bool got_guid = (clsid_str(name, &clsid) == S_OK);
-        if (!got_guid) {
-            HKEY subk = nullptr;
-            if (reg_open(hk, name, 0, 0x20019, &subk) == 0 && subk) {
-                WCHAR val[128] = { 0 };
-                DWORD vbytes = sizeof(val) - sizeof(WCHAR), type = 0;
-                if (reg_qval(subk, nullptr, nullptr, &type, (BYTE *)val, &vbytes) == 0 && (type == 1 || type == 2))
-                    got_guid = (clsid_str(val, &clsid) == S_OK);
-                reg_close(subk);
+    if (!hk) return register_arr(arr);
+    {
+        tt::UnwindUndo undo_arr(arr, [](void *x) { static_cast<PropSheetExtArrayImpl *>(x)->unpin(); });
+        tt::UnwindUndo undo_hk(hk, close_hkey_undo);
+        tt::UnwindUndo undo_progid(progid, close_hkey_undo);
+        for (DWORD i = 0; arr->handlers.size() < max_iface; i++) {
+            WCHAR name[256] = { 0 };
+            DWORD nlen = 256;
+            if (reg_enum(hk, i, name, &nlen, nullptr, nullptr, nullptr, nullptr) != 0) break;
+            GUID clsid = {};
+            bool got_guid = (clsid_str(name, &clsid) == S_OK);
+            if (!got_guid) {
+                HKEY subk = nullptr;
+                if (reg_open(hk, name, 0, 0x20019, &subk) == 0 && subk) {
+                    WCHAR val[128] = { 0 };
+                    DWORD vbytes = sizeof(val) - sizeof(WCHAR), type = 0;
+                    if (reg_qval(subk, nullptr, nullptr, &type, (BYTE *)val, &vbytes) == 0 && (type == 1 || type == 2))
+                        got_guid = (clsid_str(val, &clsid) == S_OK);
+                    reg_close(subk);
+                }
+            }
+            if (got_guid) {
+                IShellPropSheetExt_u32 *ext = nullptr;
+                if (co_create(&clsid, nullptr, 1 /* CLSCTX_INPROC_SERVER */, &IID_IShellPropSheetExt_u32, (void **)&ext) == S_OK && ext) {
+                    bool keep = true;
+                    if (pdtobj) {
+                        tt::UnwindUndo undo_ext(ext, [](void *x) { tt::com_release_safe(static_cast<IShellPropSheetExt_u32 *>(x)); });
+                        keep = init_prop_sheet_ext(ext, pdtobj, progid);
+                        undo_ext.end();
+                    }
+                    if (!keep) tt::com_release_safe(ext);
+                    else arr->handlers.push_back(ext);
+                }
             }
         }
-        if (got_guid) {
-            IShellPropSheetExt_u32 *ext = nullptr;
-            if (co_create(&clsid, nullptr, 1 /* CLSCTX_INPROC_SERVER */, &IID_IShellPropSheetExt_u32, (void **)&ext) == S_OK && ext) {
-                if (pdtobj && !init_prop_sheet_ext(ext, pdtobj, progid)) ext->Release();
-                else arr->handlers.push_back(ext);
-            }
-        }
+        undo_progid.end();
+        undo_hk.end();
+        undo_arr.end();
     }
     if (progid) reg_close(progid);
     reg_close(hk);
@@ -3030,8 +3112,16 @@ static WINAPI UINT tt_SHAddFromPropSheetExtArray(HANDLE hpsxa, void *lpfnAddPage
         arr->pin();
     }
     UINT added = 0;
-    for (auto *ext : arr->handlers) {
-        if (ext && ext->AddPages(lpfnAddPage, lParam) >= 0) added++;
+    {
+        tt::UnwindUndo undo_arr(arr, [](void *x) { static_cast<PropSheetExtArrayImpl *>(x)->unpin(); });
+        for (auto *ext : arr->handlers) {
+            if (ext && tt_probe_com_slots(ext, { 3 }, false)) {
+                HRESULT hr;
+                { tt::AppCall app; hr = ext->AddPages(lpfnAddPage, lParam); }
+                if (hr >= 0) added++;
+            }
+        }
+        undo_arr.end();
     }
     arr->unpin();
     return added;
@@ -3049,8 +3139,16 @@ static WINAPI UINT tt_SHReplaceFromPropSheetExtArray(HANDLE hpsxa, UINT uPageID,
         arr->pin();
     }
     UINT count = 0;
-    for (auto *ext : arr->handlers) {
-        if (ext && ext->ReplacePage(uPageID, lpfnReplaceWith, lParam) >= 0) count++;
+    {
+        tt::UnwindUndo undo_arr(arr, [](void *x) { static_cast<PropSheetExtArrayImpl *>(x)->unpin(); });
+        for (auto *ext : arr->handlers) {
+            if (ext && tt_probe_com_slots(ext, { 4 }, false)) {
+                HRESULT hr;
+                { tt::AppCall app; hr = ext->ReplacePage(uPageID, lpfnReplaceWith, lParam); }
+                if (hr >= 0) count++;
+            }
+        }
+        undo_arr.end();
     }
     arr->unpin();
     return count;
@@ -3885,48 +3983,72 @@ static WINAPI void tt_Control_RunDLLW(HWND hWnd, HINSTANCE hInst, const WCHAR *p
 {
     (void)hInst; (void)nCmdShow;
     if (!pszCmdLine) return;
-    wstr cmd;
-    if (!safe_read_w(pszCmdLine, cmd) || cmd.empty()) return;
-
-    /* Parse "<cpl_file>[,<applet>[,<params>]]" */
-    size_t pos = 0;
-    while (pos < cmd.size() && cmd[pos] == u' ') pos++;
-    wstr cpl, rest;
-    if (pos < cmd.size() && cmd[pos] == u'"') {
-        size_t cl = cmd.find(u'"', pos + 1);
-        if (cl == wstr::npos) return;
-        cpl = cmd.substr(pos + 1, cl - pos - 1);
-        size_t comma = cmd.find(u',', cl + 1);
-        if (comma != wstr::npos) rest = cmd.substr(comma + 1);
-    } else {
-        size_t comma = cmd.find(u',', pos);
-        if (comma == wstr::npos) {
-            cpl = cmd.substr(pos);
-        } else {
-            cpl = cmd.substr(pos, comma - pos);
-            rest = cmd.substr(comma + 1);
-        }
-    }
-    if (cpl.empty()) return;
 
     auto ll  = TT_BUILTIN_FN("kernel32", LoadLibraryW, HMODULE, const WCHAR *);
     auto gpa = TT_BUILTIN_FN("kernel32", GetProcAddress, void *, HMODULE, const char *);
     auto fl  = TT_BUILTIN_FN("kernel32", FreeLibrary, BOOL, HMODULE);
     if (!ll || !gpa || !fl) return;
 
-    HMODULE mod = ll(cpl.c_str());
-    if (!mod) return;
-    auto entry = (CPLAPPLET_u32)gpa(mod, "CPlApplet");
-    if (entry && entry(hWnd, 1 /* CPL_INIT */, 0, 0)) {
-        LONG count = entry(hWnd, 2 /* CPL_GETCOUNT */, 0, 0);
-        if (count > 0) {
-            if (!rest.empty())
-                entry(hWnd, 10 /* CPL_STARTWPARMSW */, 0, (LPARAM)rest.c_str());
-            else
-                entry(hWnd, 5 /* CPL_DBLCLK */, 0, 0);
+    HMODULE mod = nullptr;
+    WCHAR *rest_buf = nullptr;
+    {
+        wstr cmd;
+        if (!safe_read_w(pszCmdLine, cmd) || cmd.empty()) return;
+        /* Parse "<cpl_file>[,<applet>[,<params>]]" */
+        size_t pos = 0;
+        while (pos < cmd.size() && cmd[pos] == u' ') pos++;
+        wstr cpl, rest;
+        if (pos < cmd.size() && cmd[pos] == u'"') {
+            size_t cl = cmd.find(u'"', pos + 1);
+            if (cl == wstr::npos) return;
+            cpl = cmd.substr(pos + 1, cl - pos - 1);
+            size_t comma = cmd.find(u',', cl + 1);
+            if (comma != wstr::npos) rest = cmd.substr(comma + 1);
+        } else {
+            size_t comma = cmd.find(u',', pos);
+            if (comma == wstr::npos) {
+                cpl = cmd.substr(pos);
+            } else {
+                cpl = cmd.substr(pos, comma - pos);
+                rest = cmd.substr(comma + 1);
+            }
         }
-        entry(hWnd, 7 /* CPL_EXIT */, 0, 0);
+        if (cpl.empty()) return;
+        if (!rest.empty()) {
+            size_t rbytes = 0;
+            if (!tt::checked_mul(rest.size() + 1, sizeof(WCHAR), &rbytes)) return;
+            rest_buf = (WCHAR *)malloc(rbytes);
+            if (!rest_buf) return;
+            memcpy(rest_buf, rest.c_str(), rbytes);
+        }
+        tt::UnwindUndo undo_rest_ll(rest_buf, free);
+        mod = ll(cpl.c_str());
+        undo_rest_ll.end();
     }
+    if (!mod) { free(rest_buf); return; }
+    {
+        tt::UnwindUndo undo_rest(rest_buf, free);
+        tt::UnwindUndo undo_mod(mod, [](void *x) {
+            if (auto f = TT_BUILTIN_FN("kernel32", FreeLibrary, BOOL, HMODULE)) f((HMODULE)x);
+        });
+        auto entry = (CPLAPPLET_u32)gpa(mod, "CPlApplet");
+        if (entry && tt_code_callable((const void *)entry)) {
+            LONG init_ok;
+            { tt::AppCall app; init_ok = entry(hWnd, 1 /* CPL_INIT */, 0, 0); }
+            if (init_ok) {
+                LONG count;
+                { tt::AppCall app; count = entry(hWnd, 2 /* CPL_GETCOUNT */, 0, 0); }
+                if (count > 0) {
+                    if (rest_buf) { tt::AppCall app; entry(hWnd, 10 /* CPL_STARTWPARMSW */, 0, (LPARAM)rest_buf); }
+                    else { tt::AppCall app; entry(hWnd, 5 /* CPL_DBLCLK */, 0, 0); }
+                }
+                { tt::AppCall app; entry(hWnd, 7 /* CPL_EXIT */, 0, 0); }
+            }
+        }
+        undo_mod.end();
+        undo_rest.end();
+    }
+    free(rest_buf);
     fl(mod);
 }
 
@@ -4250,8 +4372,13 @@ static WINAPI HRESULT tt_SHOpenOrGetFolderView(const void *pidl, DWORD flags, co
         if (gdf) hr = gdf((void **)&sf);
     }
     if (hr < 0 || !sf) return hr < 0 ? hr : E_FAIL;
-    auto *view = new (std::nothrow) ShellFolderViewImpl(sf);
-    sf->Release();
+    ShellFolderViewImpl *view = nullptr;
+    {
+        tt::UnwindUndo undo_sf(sf, [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); });
+        view = new (std::nothrow) ShellFolderViewImpl(sf);
+        undo_sf.end();
+    }
+    tt::com_release_safe(sf);
     if (!view) return E_OUTOFMEMORY;
     hr = view->QueryInterface(iid, ppv);
     view->Release();
@@ -5072,6 +5199,9 @@ void tt_progman_dde_ensure(void)
     if (__atomic_load_n(&g_progman_dde_init, __ATOMIC_ACQUIRE) ||
         !__atomic_compare_exchange_n(&g_progman_dde_init, &none, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
         return;
+    tt::UnwindUndo undo_init(&g_progman_dde_init, [](void *p) {
+        __atomic_store_n(static_cast<int *>(p), 0, __ATOMIC_RELEASE);
+    }, true);
     typedef UINT (WINAPI *di_t)(DWORD *, void *, DWORD, DWORD);
     typedef BOOL (WINAPI *du_t)(DWORD);
     typedef HANDLE (WINAPI *dcs_t)(DWORD, const char *, int);
@@ -5083,6 +5213,7 @@ void tt_progman_dde_ensure(void)
     auto dfs = (dfs_t)tt_builtin_lookup("user32", "DdeFreeStringHandle");
     auto dns = (dns_t)tt_builtin_lookup("user32", "DdeNameService");
     if (!di || !dcs || !dfs || !dns) {
+        undo_init.end();
         __atomic_store_n(&g_progman_dde_init, 0, __ATOMIC_RELEASE);
         return;
     }
@@ -5090,23 +5221,40 @@ void tt_progman_dde_ensure(void)
     DWORD flags = 0x00000020u /* APPCMD_FILTERINITS */ | 0x00004000u /* CBF_FAIL_ADVISES */ |
                   0x00010000u /* CBF_FAIL_POKES */ | 0x003C0000u /* CBF_SKIP_ALLNOTIFICATIONS */;
     if (di(&inst, (void *)progman_dde_callback, flags, 0) != 0 || !inst) {
+        undo_init.end();
         __atomic_store_n(&g_progman_dde_init, 0, __ATOMIC_RELEASE);
         return;
     }
     __atomic_store_n(&g_progman_dde_inst, inst, __ATOMIC_RELEASE);
-    HANDLE hsz = dcs(inst, "PROGMAN", 1004 /* CP_WINANSI */);
     bool ok = false;
-    if (hsz) {
-        ok = (dns(inst, hsz, nullptr, 1 /* DNS_REGISTER */) != nullptr);
-        dfs(inst, hsz);
+    {
+        tt::UnwindUndo undo_inst(&g_progman_dde_inst, [](void *p) {
+            DWORD id = __atomic_exchange_n(static_cast<DWORD *>(p), 0u, __ATOMIC_ACQ_REL);
+            if (id) if (auto f = (BOOL (WINAPI *)(DWORD))tt_builtin_lookup("user32", "DdeUninitialize")) f(id);
+        });
+        HANDLE hsz = dcs(inst, "PROGMAN", 1004 /* CP_WINANSI */);
+        if (hsz) {
+            {
+                tt::UnwindUndo undo_hsz(hsz, [](void *x) {
+                    DWORD id = __atomic_load_n(&g_progman_dde_inst, __ATOMIC_ACQUIRE);
+                    if (id) if (auto f = (BOOL (WINAPI *)(DWORD, HANDLE))tt_builtin_lookup("user32", "DdeFreeStringHandle")) f(id, (HANDLE)x);
+                });
+                ok = (dns(inst, hsz, nullptr, 1 /* DNS_REGISTER */) != nullptr);
+                undo_hsz.end();
+            }
+            dfs(inst, hsz);
+        }
+        undo_inst.end();
     }
     if (!ok) {
         __atomic_store_n(&g_progman_dde_inst, 0u, __ATOMIC_RELEASE);
         if (du) du(inst);
+        undo_init.end();
         __atomic_store_n(&g_progman_dde_init, 0, __ATOMIC_RELEASE);
         return;
     }
     __atomic_store_n(&g_progman_dde_init, 2, __ATOMIC_RELEASE);
+    undo_init.end();
 }
 }
 

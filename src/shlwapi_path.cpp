@@ -803,12 +803,15 @@ static void set_dlg_item_path(HWND dlg, int id, const WCHAR *p)
     put(buf, p ? p : (const WCHAR *)u"", p ? slen(p) : 0, MAXP);
     RECT rc;
     SHL_API("user32", GetClientRect, BOOL, HWND, RECT *)(h, &rc);
-    HDC dc = SHL_API("user32", GetDC, HDC, HWND)(h);
+    /* Query font before GetDC so SEH unwind from WM_GETFONT cannot leak an HDC. */
     HANDLE font = (HANDLE)SHL_API("user32", SendMessageW, LRESULT, HWND, UINT, WPARAM, LPARAM)(h, 0x31 /* WM_GETFONT */, 0, 0);
-    HANDLE old = font ? SHL_API("gdi32", SelectObject, HANDLE, HDC, HANDLE)(dc, font) : nullptr;
-    compact_path(dc, buf, (UINT)(rc.right - rc.left));
-    if (old) SHL_API("gdi32", SelectObject, HANDLE, HDC, HANDLE)(dc, old);
-    SHL_API("user32", ReleaseDC, int, HWND, HDC)(h, dc);
+    HDC dc = SHL_API("user32", GetDC, HDC, HWND)(h);
+    if (dc) {
+        HANDLE old = font ? SHL_API("gdi32", SelectObject, HANDLE, HDC, HANDLE)(dc, font) : nullptr;
+        compact_path(dc, buf, (UINT)(rc.right - rc.left));
+        if (old) SHL_API("gdi32", SelectObject, HANDLE, HDC, HANDLE)(dc, old);
+        SHL_API("user32", ReleaseDC, int, HWND, HDC)(h, dc);
+    }
     SHL_API("user32", SetWindowTextW, BOOL, HWND, const WCHAR *)(h, buf);
 }
 

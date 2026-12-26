@@ -11,6 +11,7 @@
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/k32_alloc.h"
 #include "util/unwind_undo.h"
@@ -235,9 +236,9 @@ public:
         *out = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        if (*piid == IID_IShellExtInit_) { *out = &ext_init_; AddRef(); return S_OK; }
-        if (*piid == IID_IObjectWithSite_) { *out = &object_site_; AddRef(); return S_OK; }
-        if (*piid == IID_IContextMenuCB && cb_obj_) { *out = &cb_tearoff_; AddRef(); return S_OK; }
+        if (*piid == IID_IShellExtInit_) { AddRef(); *out = &ext_init_; return S_OK; }
+        if (*piid == IID_IObjectWithSite_) { AddRef(); *out = &object_site_; return S_OK; }
+        if (*piid == IID_IContextMenuCB && cb_obj_) { AddRef(); *out = &cb_tearoff_; return S_OK; }
         return qi(*piid, out, { &IID_IContextMenu_, &IID_IContextMenu2_, &IID_IContextMenu3_ });
     }
 
@@ -285,29 +286,33 @@ public:
     HRESULT WINAPI InvokeCommand(CMINVOKECOMMANDINFO_ *ci) override
     {
         SelfPin pin(this);
-        if (!ci || !tt_shell::can_read(ci, sizeof *ci) || ci->cbSize < sizeof *ci) return E_INVALIDARG;
+        CMINVOKECOMMANDINFO_ snap = {};
+        if (!ci || !tt_peek_copy(&snap, ci, sizeof snap) || snap.cbSize < sizeof snap) return E_INVALIDARG;
         UINT id = ID_NONE;
-        if ((uintptr_t)ci->lpVerb < 0x10000) id = (UINT)(uintptr_t)ci->lpVerb;
+        if ((uintptr_t)snap.lpVerb < 0x10000) id = (UINT)(uintptr_t)snap.lpVerb;
         else {
-            size_t n;
-            if (!tt_safe_cstrnlen(ci->lpVerb, 256, &n)) return E_INVALIDARG;
-            for (const Verb &v : verbs) if (!strcasecmp(v.name, ci->lpVerb)) id = v.id;
+            size_t n = 0;
+            if (!tt_safe_cstrnlen(snap.lpVerb, 256, &n)) return E_INVALIDARG;
+            char vbuf[257];
+            if (n && !tt_peek_copy(vbuf, snap.lpVerb, n)) return E_INVALIDARG;
+            vbuf[n] = 0;
+            for (const Verb &v : verbs) if (!strcasecmp(v.name, vbuf)) id = v.id;
         }
         if (cb() && id >= ID_CALLBACK && id - ID_CALLBACK < cb_count_)
-            return ask(2 /* DFM_INVOKECOMMAND */, id - ID_CALLBACK, (LPARAM)ci->lpParameters);
+            return ask(2 /* DFM_INVOKECOMMAND */, id - ID_CALLBACK, (LPARAM)snap.lpParameters);
         const Verb *v = id == ID_NONE ? nullptr : verb_of(id);
         if (!v || (items_.empty() && id != ID_PASTE && id != ID_PROPERTIES)) return E_INVALIDARG;
         if (cb() && v->dfm) {
-            HRESULT hr = ask(2 /* DFM_INVOKECOMMAND */, v->dfm, (LPARAM)ci->lpParameters);
+            HRESULT hr = ask(2 /* DFM_INVOKECOMMAND */, v->dfm, (LPARAM)snap.lpParameters);
             if (hr != S_FALSE && hr != E_NOTIMPL) return hr;   /* else: the default */
         }
-        HWND hwnd = ci->hwnd ? ci->hwnd : hwnd_;
+        HWND hwnd = snap.hwnd ? snap.hwnd : hwnd_;
         switch (id) {
-        case ID_OPEN: return open(hwnd, *ci);
+        case ID_OPEN: return open(hwnd, snap);
         case ID_CUT: return attributes() & CAN_MOVE ? to_clipboard(hwnd, EFFECT_MOVE) : E_FAIL;
         case ID_COPY: return attributes() & CAN_COPY ? to_clipboard(hwnd, EFFECT_COPY | EFFECT_LINK) : E_FAIL;
-        case ID_PASTE: return paste(hwnd, ci->fMask);
-        case ID_DELETE: return remove(hwnd, ci->fMask);
+        case ID_PASTE: return paste(hwnd, snap.fMask);
+        case ID_DELETE: return remove(hwnd, snap.fMask);
         case ID_PROPERTIES: return properties(hwnd);
         }
         return E_INVALIDARG;
@@ -446,9 +451,11 @@ private:
     static WORD quiet(DWORD mask) { return mask & 0x400 /* CMIC_MASK_FLAG_NO_UI */ ? 0x404 /* FOF_NOERRORUI | FOF_SILENT */ : 0; }
     static wstr ansi(const char *s)
     {
-        size_t n;
+        size_t n = 0;
         if (!s || !tt_safe_cstrnlen(s, 32768, &n)) return wstr();
-        WCHAR *w = tt_acp2w(s, -1);
+        std::string tmp(n, '\0');
+        if (n && !tt_peek_copy(&tmp[0], s, n)) return wstr();
+        WCHAR *w = tt_acp2w(tmp.c_str(), -1);
         wstr r = w ? wstr(w) : wstr();
         free(w);
         return r;

@@ -14202,3 +14202,14 @@ src/oleaut32_record.cpp              ^test_h14j_oleaut_1440\b
 src/oleaut32_ext.cpp                 ^test_h14j_oleaut_1440\b
 src/propsys.cpp                      ^test_h14j_oleaut_1440\b
 tests/test_h14j_oleaut_1440.c        ^test_h14j_oleaut_1440\b
+# test_h14k_shell_1440: Hunt-14K Shell32 + Shlwapi (H14K-1/12/23/24/25/26/27/55/56/57/58/62)
+src/shell32_pidl.cpp                 ^test_h14k_shell_1440\b
+src/shell32_fs.cpp                   ^test_h14k_shell_1440\b
+src/shell32_menu.cpp                 ^test_h14k_shell_1440\b
+src/shell32_ui.cpp                   ^test_h14k_shell_1440\b
+src/shelllink.cpp                    ^test_h14k_shell_1440\b
+src/shlwapi.cpp                      ^test_h14k_shell_1440\b
+src/shlwapi_path.cpp                 ^test_h14k_shell_1440\b
+src/shlwapi_str.cpp                  ^test_h14k_shell_1440\b
+src/shlwapi_stream.cpp               ^test_h14k_shell_1440\b
+tests/test_h14k_shell_1440.c         ^test_h14k_shell_1440\b

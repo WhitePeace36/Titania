@@ -886,14 +886,19 @@ struct Stream final : IStream_ {
             { tt::AppCall app; in->Release(); }
             if (same) return tt_copy_in_stream<IStream_>(this, dst, n, rd, wr);
         }
-        uint64_t total = 0, written = 0; std::vector<BYTE> buf(65536);
+        uint64_t total = 0, written = 0;
+        constexpr size_t CHUNK = 65536;
+        BYTE *buf = (BYTE *)malloc(CHUNK);
+        if (!buf) return E_OUTOFMEMORY;
         HRESULT hr = S_OK;
-        tt::CallRefs refs; AddRef(); refs.hold(this);   /* the target can drop the last reference */
+        tt::CallRefs refs;
+        refs.hold(buf, free);
+        AddRef(); refs.hold(this);   /* the target can drop the last reference */
         while (total < n) {
-            ULONG want = (ULONG)(n - total < buf.size() ? n - total : buf.size()), got = 0, put_ = 0;
-            Read(buf.data(), want, &got);
+            ULONG want = (ULONG)(n - total < CHUNK ? n - total : CHUNK), got = 0, put_ = 0;
+            Read(buf, want, &got);
             if (!got) break;
-            { tt::AppCall app; hr = dst->Write(buf.data(), got, &put_); }
+            { tt::AppCall app; hr = dst->Write(buf, got, &put_); }
             total += got;
             written += put_;
             if (hr < 0 || got < want) break;
