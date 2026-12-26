@@ -160,7 +160,7 @@ static void test_crypt_enum_callbacks(void)
     CHECK(CertEnumSystemStoreLocation(0, NULL, loc_cb) && g_loc_count >= 2,
           "CertEnumSystemStoreLocation valid cb enumerates");
     g_loc_count = 0; g_loc_stop = TRUE;
-    CHECK(CertEnumSystemStoreLocation(0, NULL, loc_cb) && g_loc_count == 1,
+    CHECK(!CertEnumSystemStoreLocation(0, NULL, loc_cb) && g_loc_count == 1,
           "CertEnumSystemStoreLocation stops when cb returns FALSE");
 
     /* 3. CertEnumPhysicalStore */

@@ -1915,10 +1915,10 @@ static WINAPI BOOL tt_CryptLoadSip(const void *pgSubject, DWORD dwFlags, void *p
 static WINAPI BOOL tt_CryptDecodeMessage(DWORD dwMsgTypeFlags, void *pDecryptPara, void *pVerifyPara,
                                          DWORD dwSignerIndex, const BYTE *pbEncodedBlob, DWORD cbEncodedBlob,
                                          DWORD dwPrevInnerContentType, DWORD *pdwMsgType, DWORD *pdwInnerContentType,
-                                         BYTE *pbDecoded, DWORD *pcbDecoded, void **phMsgCertStore,
+                                         BYTE *pbDecoded, DWORD *pcbDecoded, const CERT_CONTEXT **ppXchgCert,
                                          const CERT_CONTEXT **ppSignerCert)
 {
-    (void)pDecryptPara; (void)dwPrevInnerContentType;
+    (void)dwPrevInnerContentType;
     if (pdwMsgType) {
         if (!tt_mem_writable(pdwMsgType, sizeof(DWORD))) return fail(E_INVALIDARG_);
         *pdwMsgType = 0;
@@ -1927,9 +1927,9 @@ static WINAPI BOOL tt_CryptDecodeMessage(DWORD dwMsgTypeFlags, void *pDecryptPar
         if (!tt_mem_writable(pdwInnerContentType, sizeof(DWORD))) return fail(E_INVALIDARG_);
         *pdwInnerContentType = 0;
     }
-    if (phMsgCertStore) {
-        if (!tt_mem_writable(phMsgCertStore, sizeof(void *))) return fail(E_INVALIDARG_);
-        *phMsgCertStore = nullptr;
+    if (ppXchgCert) {
+        if (!tt_mem_writable(ppXchgCert, sizeof(void *))) return fail(E_INVALIDARG_);
+        *ppXchgCert = nullptr;
     }
     if (ppSignerCert) {
         if (!tt_mem_writable(ppSignerCert, sizeof(void *))) return fail(E_INVALIDARG_);
@@ -1959,20 +1959,49 @@ static WINAPI BOOL tt_CryptDecodeMessage(DWORD dwMsgTypeFlags, void *pDecryptPar
         close_msg(hmsg);
         return fail(E_ASN1_CORRUPT);
     }
-    DWORD flag_bit = (mtype >= 1 && mtype <= 6) ? (1u << (mtype - 1)) : 0;
+    /* CMSG_DATA_FLAG = 1<<1, CMSG_SIGNED_FLAG = 1<<2, ..., CMSG_ENCRYPTED_FLAG = 1<<6 */
+    DWORD flag_bit = (mtype >= 1 && mtype <= 6) ? (1u << mtype) : 0;
     if (pdwMsgType) *pdwMsgType = mtype;
     if (flag_bit && !(dwMsgTypeFlags & flag_bit)) {
         close_msg(hmsg);
         return fail(E_UNEXPECTED_ENCODING);
     }
 
+    auto query_inner_type = [&]() -> DWORD {
+        char oid[64] = {};
+        DWORD cb = sizeof(oid);
+        if (!get_param(hmsg, 4 /* CMSG_INNER_CONTENT_TYPE_PARAM */, 0, oid, &cb) || cb == 0)
+            return 0;
+        oid[sizeof(oid) - 1] = 0;
+        if (!strcmp(oid, "1.2.840.113549.1.7.1")) return 1; /* CMSG_DATA */
+        if (!strcmp(oid, "1.2.840.113549.1.7.2")) return 2; /* CMSG_SIGNED */
+        if (!strcmp(oid, "1.2.840.113549.1.7.3")) return 3; /* CMSG_ENVELOPED */
+        if (!strcmp(oid, "1.2.840.113549.1.7.4")) return 4; /* CMSG_SIGNED_AND_ENVELOPED */
+        if (!strcmp(oid, "1.2.840.113549.1.7.5")) return 5; /* CMSG_HASHED */
+        if (!strcmp(oid, "1.2.840.113549.1.7.6")) return 6; /* CMSG_ENCRYPTED */
+        return 0;
+    };
+
     if (mtype == 2 /* CMSG_SIGNED */ && pVerifyPara) {
         auto ver_sig = api<BOOL (WINAPI *)(void *, DWORD, const BYTE *, DWORD, BYTE *, DWORD *, const CERT_CONTEXT **)>("crypt32", "CryptVerifyMessageSignature");
         if (ver_sig) {
             BOOL ok = ver_sig(pVerifyPara, dwSignerIndex, pbEncodedBlob, cbEncodedBlob, pbDecoded, pcbDecoded, ppSignerCert);
             DWORD e = tt_get_last_error();
+            if (ok && pdwInnerContentType) *pdwInnerContentType = query_inner_type();
             close_msg(hmsg);
-            if (!ok) tt_set_last_error(e);
+            tt_set_last_error(ok ? 0 : e);
+            return ok;
+        }
+    }
+
+    if (mtype == 3 /* CMSG_ENVELOPED */ && pDecryptPara) {
+        auto dec_env = api<BOOL (WINAPI *)(void *, const BYTE *, DWORD, BYTE *, DWORD *, const CERT_CONTEXT **)>("crypt32", "CryptDecryptMessage");
+        if (dec_env) {
+            BOOL ok = dec_env(pDecryptPara, pbEncodedBlob, cbEncodedBlob, pbDecoded, pcbDecoded, ppXchgCert);
+            DWORD e = tt_get_last_error();
+            if (ok && pdwInnerContentType) *pdwInnerContentType = query_inner_type();
+            close_msg(hmsg);
+            tt_set_last_error(ok ? 0 : e);
             return ok;
         }
     }
@@ -1997,8 +2026,9 @@ static WINAPI BOOL tt_CryptDecodeMessage(DWORD dwMsgTypeFlags, void *pDecryptPar
             *pcbDecoded = need;
         }
     }
-    if (pdwInnerContentType) *pdwInnerContentType = 1 /* CMSG_DATA */;
+    if (pdwInnerContentType) *pdwInnerContentType = query_inner_type();
     close_msg(hmsg);
+    tt_set_last_error(0);
     return TRUE;
 }
 
@@ -2472,7 +2502,11 @@ static WINAPI BOOL tt_CryptEnumKeyIdentifierProperties(const BLOB *key_id, DWORD
         /* PFN_CRYPT_ENUM_KEYID_PROP: (id, flags, pvReserved, pvArg, ...) (bug: arg went in pvReserved, the computer name in pvArg) */
         BOOL cont;
         { tt::AppCall app; cont = cb(&kb, flags, nullptr, arg, (DWORD)ks->ids.size(), ks->ids.data(), ks->datas.data(), ks->lens.data()); }
-        if (!cont) break;
+        if (!cont) {
+            ks_undo.end();
+            delete ks;
+            return FALSE;
+        }
     }
     ks_undo.end();
     delete ks;
@@ -2510,7 +2544,7 @@ static WINAPI BOOL tt_CertEnumSystemStoreLocation(DWORD flags, void *arg,
     for (const auto &l : locs) {
         BOOL cont;
         { tt::AppCall app; cont = cb((const WCHAR *)l.name, flags | l.loc, nullptr, arg); }
-        if (!cont) break;
+        if (!cont) return FALSE;
     }
     return TRUE;
 }

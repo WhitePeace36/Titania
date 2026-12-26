@@ -3387,6 +3387,7 @@ static WINAPI LONG tt_SslExpandTrafficKeys(ULONG_PTR hProv, ULONG_PTR hBaseKey, 
                                            DWORD dwFlags)
 {
     (void)dwFlags;
+    if (!phClientKey && !phServerKey) return NTE_INVALID_PARAMETER__;
     if (phClientKey) {
         if (!tt_mem_writable(phClientKey, sizeof(ULONG_PTR))) return NTE_INVALID_PARAMETER__;
         *phClientKey = 0;
@@ -3397,8 +3398,10 @@ static WINAPI LONG tt_SslExpandTrafficKeys(ULONG_PTR hProv, ULONG_PTR hBaseKey, 
     }
     static const BYTE c_lbl[] = "c hs traffic", s_lbl[] = "s hs traffic";
     ULONG_PTR client_key = 0, server_key = 0;
-    LONG rc = ssl13_expand_key_impl(hProv, hBaseKey, pszHashAlg, hTranscriptHash, c_lbl, sizeof(c_lbl) - 1u,
-                                    phClientKey ? &client_key : nullptr);
+    LONG rc = 0;
+    if (phClientKey) {
+        rc = ssl13_expand_key_impl(hProv, hBaseKey, pszHashAlg, hTranscriptHash, c_lbl, sizeof(c_lbl) - 1u, &client_key);
+    }
     if (rc == 0 && phServerKey) {
         rc = ssl13_expand_key_impl(hProv, hBaseKey, pszHashAlg, hTranscriptHash, s_lbl, sizeof(s_lbl) - 1u, &server_key);
         if (rc != 0) {

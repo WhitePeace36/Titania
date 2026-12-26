@@ -19,6 +19,7 @@
 #include "http.h"
 #include "util/file_url.h"
 #include "util/guest_copy.h"
+#include "util/guest_raise.h"
 #include "util/host_clock.h"
 #include "util/reg_internal.h"
 #include "util/unwind_undo.h"
@@ -1441,19 +1442,26 @@ constexpr DWORD F_IGNORE_TIME = 0x7, F_ALLOW_UNKNOWN_CA = 0x10, F_IGNORE_WRONG_U
                 F_IGNORE_EXPLICIT_DISTRUST = 0x10000, F_IGNORE_WEAK_SIGNATURE = 0x08000000;
 bool find_err(const CHAIN *c, DWORD bit, LONG *ci, LONG *ei)
 {
-    for (DWORD i = 0; i < c->cChain; i++)
-        for (DWORD j = 0; j < c->rgpChain[i]->cElement; j++)
+    for (DWORD i = 0; i < c->cChain; i++) {
+        if (!c->rgpChain || !c->rgpChain[i]) continue;
+        for (DWORD j = 0; j < c->rgpChain[i]->cElement; j++) {
+            if (!c->rgpChain[i]->rgpElement || !c->rgpChain[i]->rgpElement[j]) continue;
             if (c->rgpChain[i]->rgpElement[j]->TrustStatus.dwErrorStatus & bit) { *ci = (LONG)i; *ei = (LONG)j; return true; }
+        }
+    }
     return false;
 }
 /* every element with a bad signature has it only for its weak hash (CERT_CHAIN_POLICY_IGNORE_WEAK_SIGNATURE_FLAG) */
 bool only_weak(const CHAIN *c)
 {
-    for (DWORD i = 0; i < c->cChain; i++)
+    for (DWORD i = 0; i < c->cChain; i++) {
+        if (!c->rgpChain || !c->rgpChain[i]) continue;
         for (DWORD j = 0; j < c->rgpChain[i]->cElement; j++) {
+            if (!c->rgpChain[i]->rgpElement || !c->rgpChain[i]->rgpElement[j]) continue;
             DWORD e = c->rgpChain[i]->rgpElement[j]->TrustStatus.dwErrorStatus;
             if ((e & T_NOT_SIGNATURE_VALID) && !(e & T_HAS_WEAK_SIGNATURE)) return false;
         }
+    }
     return true;
 }
 void set_err(const CHAIN *c, POLICY_STATUS *st, DWORD bit, DWORD code) { st->dwError = code; find_err(c, bit, &st->lChainIndex, &st->lElementIndex); }
@@ -1461,8 +1469,10 @@ void set_err(const CHAIN *c, POLICY_STATUS *st, DWORD bit, DWORD code) { st->dwE
 bool rev_unknown(const CHAIN *c, DWORD flags, LONG *ci, LONG *ei)
 {
     for (DWORD i = 0; i < c->cChain; i++) {
+        if (!c->rgpChain || !c->rgpChain[i]) continue;
         DWORD n = c->rgpChain[i]->cElement;
         for (DWORD j = 0; j < n; j++) {
+            if (!c->rgpChain[i]->rgpElement || !c->rgpChain[i]->rgpElement[j]) continue;
             if (!(c->rgpChain[i]->rgpElement[j]->TrustStatus.dwErrorStatus & T_REV_UNKNOWN)) continue;
             DWORD ign = j == 0 ? F_IGNORE_END_REV : j == n - 1 ? F_IGNORE_ROOT_REV : F_IGNORE_CA_REV;
             if (flags & ign) continue;
@@ -1472,6 +1482,54 @@ bool rev_unknown(const CHAIN *c, DWORD flags, LONG *ci, LONG *ei)
     }
     return false;
 }
+bool probe_chain_context(const CHAIN *c)
+{
+    CHAIN ch{};
+    if (!tt_peek_copy(&ch, c, sizeof ch)) return false;
+    if (ch.cChain == 0) return true;
+    if (ch.cChain > 256u || !ch.rgpChain) return false;
+    for (DWORD i = 0; i < ch.cChain; i++) {
+        SIMPLE *sp = nullptr;
+        if (!tt_peek_copy(&sp, ch.rgpChain + i, sizeof sp) || !sp) return false;
+        SIMPLE s{};
+        if (!tt_peek_copy(&s, sp, sizeof s)) return false;
+        if (s.cElement == 0) continue;
+        if (s.cElement > 256u || !s.rgpElement) return false;
+        for (DWORD j = 0; j < s.cElement; j++) {
+            ELEMENT *ep = nullptr;
+            if (!tt_peek_copy(&ep, s.rgpElement + j, sizeof ep) || !ep) return false;
+            ELEMENT e{};
+            if (!tt_peek_copy(&e, ep, sizeof e)) return false;
+            if (e.pCertContext) {
+                CERT_CONTEXT cc{};
+                if (!tt_peek_copy(&cc, e.pCertContext, sizeof cc)) return false;
+                if (cc.cbCertEncoded && (!cc.pbCertEncoded || !tt_mem_readable(cc.pbCertEncoded, cc.cbCertEncoded)))
+                    return false;
+                if (cc.pCertInfo) {
+                    CERT_INFO ci{};
+                    if (!tt_peek_copy(&ci, cc.pCertInfo, sizeof ci)) return false;
+                    if (ci.Subject.cbData && (!ci.Subject.pbData || !tt_mem_readable(ci.Subject.pbData, ci.Subject.cbData)))
+                        return false;
+                    if (ci.cExtension) {
+                        size_t eb = 0;
+                        if (ci.cExtension > 4096u || !ci.rgExtension ||
+                            !tt::checked_mul((size_t)ci.cExtension, sizeof(EXT), &eb) ||
+                            !tt_mem_readable(ci.rgExtension, eb))
+                            return false;
+                        for (DWORD k = 0; k < ci.cExtension; k++) {
+                            EXT ex{};
+                            if (!tt_peek_copy(&ex, ci.rgExtension + k, sizeof ex)) return false;
+                            if (ex.pszObjId && !tt_safe_cstrnlen(ex.pszObjId, 256, nullptr)) return false;
+                            if (ex.Value.cbData && (!ex.Value.pbData || !tt_mem_readable(ex.Value.pbData, ex.Value.cbData)))
+                                return false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
 void base_policy(const CHAIN *c, DWORD flags, POLICY_STATUS *st)
 {
     DWORD e = c->TrustStatus.dwErrorStatus;
@@ -1480,7 +1538,7 @@ void base_policy(const CHAIN *c, DWORD flags, POLICY_STATUS *st)
     else if ((e & T_NOT_SIGNATURE_VALID) && !((flags & F_IGNORE_WEAK_SIGNATURE) && only_weak(c))) set_err(c, st, T_NOT_SIGNATURE_VALID, TRUST_E_CERT_SIGNATURE_);
     else if (e & T_CYCLIC) { set_err(c, st, T_CYCLIC, CERT_E_CHAINING_); st->lElementIndex = -1; }
     else if ((e & T_UNTRUSTED_ROOT) && !(flags & F_ALLOW_UNKNOWN_CA)) set_err(c, st, T_UNTRUSTED_ROOT, CERT_E_UNTRUSTEDROOT_);
-    else if (e & T_PARTIAL) { st->dwError = CERT_E_CHAINING_; st->lChainIndex = 0; st->lElementIndex = c->cChain && c->rgpChain[0]->cElement ? (LONG)c->rgpChain[0]->cElement - 1 : -1; }
+    else if (e & T_PARTIAL) { st->dwError = CERT_E_CHAINING_; st->lChainIndex = 0; st->lElementIndex = (c->cChain && c->rgpChain && c->rgpChain[0] && c->rgpChain[0]->cElement) ? (LONG)c->rgpChain[0]->cElement - 1 : -1; }
     else if ((e & T_NOT_TIME_VALID) && !(flags & F_IGNORE_TIME)) set_err(c, st, T_NOT_TIME_VALID, CERT_E_EXPIRED_);
     else if ((e & T_NOT_VALID_FOR_USAGE) && !(flags & F_IGNORE_WRONG_USAGE)) set_err(c, st, T_NOT_VALID_FOR_USAGE, CERT_E_WRONG_USAGE_);
     else if ((e & T_INVALID_BASIC_CONSTRAINTS) && !(flags & F_IGNORE_BASIC_CONSTRAINTS)) set_err(c, st, T_INVALID_BASIC_CONSTRAINTS, TRUST_E_BASIC_CONSTRAINTS_);
@@ -1526,6 +1584,7 @@ bool ip_of(const std::string &s, BYTE *out, size_t *n)
 }
 bool name_matches(const CERT_CONTEXT *c, const std::string &host0)
 {
+    if (!c || !c->pCertInfo) return false;
     BYTE ip[16]; size_t ipn = 0;
     bool is_ip = ip_of(host0, ip, &ipn);
     std::string host;
@@ -1578,7 +1637,7 @@ bool is_ms_policy_root(const CERT_CONTEXT *c, bool app_root_only)
         "3b1efd3a66ea28b16697394703a72ca340a05bd5", "245c97df7514e7cf2df8be72ae957b9e04741e85", "df3c24f9bfd666761b268073fe06d1cc8d4f82a4" };
     static const char *const ms_app[] = { "8f43288ad272f3103b6fb1428485ea3014c0bcfe" };
     BYTE h[20]; unsigned l = 0;
-    if (!c || !EVP_Digest(c->pbCertEncoded, c->cbCertEncoded, h, &l, EVP_sha1(), NULL) || l != 20) return false;
+    if (!c || !c->pbCertEncoded || !c->cbCertEncoded || !EVP_Digest(c->pbCertEncoded, c->cbCertEncoded, h, &l, EVP_sha1(), NULL) || l != 20) return false;
     char hex[41]; for (int i = 0; i < 20; i++) snprintf(hex + 2 * i, 3, "%02x", h[i]);
     if (app_root_only) { for (const char *r : ms_app) if (!strcmp(r, hex)) return true; return false; }
     for (const char *r : ms_std) if (!strcmp(r, hex)) return true;
@@ -1624,7 +1683,10 @@ static WINAPI BOOL tt_CertVerifyCertificateChainPolicy(const char *policy, const
         return fail(ERROR_FILE_NOT_FOUND);
     }
     if (id < 1 || id > 9) { TT_TRACE("CertVerifyCertificateChainPolicy: unknown policy %lu\n", (unsigned long)id); return fail(ERROR_FILE_NOT_FOUND); }
-    if (!c || !st || !tt_mem_readable(c, sizeof *c) || !tt_mem_writable(st, sizeof *st)) return fail(E_INVALIDARG_);
+    if (!c || !st || !tt_mem_writable(st, sizeof *st)) return fail(E_INVALIDARG_);
+    chain_holder *holder = holder_of_safe(c);
+    struct ChainPin { const CHAIN *p; ~ChainPin() { if (p) tt_CertFreeCertificateChain(p); } } chain_pin{ holder ? c : nullptr };
+    if (!holder && !probe_chain_context(c)) return fail(E_INVALIDARG_);
     POLICY_PARA para_snap{};
     const POLICY_PARA *para_use = nullptr;
     if (para) {
@@ -1632,6 +1694,11 @@ static WINAPI BOOL tt_CertVerifyCertificateChainPolicy(const char *policy, const
         para_snap = *para;
         para_use = &para_snap;
     }
+    auto first_cert = [&]() -> const CERT_CONTEXT * {
+        if (!c->cChain || !c->rgpChain || !c->rgpChain[0] || !c->rgpChain[0]->cElement ||
+            !c->rgpChain[0]->rgpElement || !c->rgpChain[0]->rgpElement[0]) return nullptr;
+        return c->rgpChain[0]->rgpElement[0]->pCertContext;
+    };
     DWORD flags = para_use ? para_use->dwFlags : 0;
     SSL_EXTRA ssl_x = {};
     bool have_ssl_x = false;
@@ -1639,11 +1706,18 @@ static WINAPI BOOL tt_CertVerifyCertificateChainPolicy(const char *policy, const
     case 1: /* BASE */ base_policy(c, flags, st); break;
     case 2: case 3: {   /* AUTHENTICODE, AUTHENTICODE_TS */
         base_policy(c, flags, st);
-        if (st->dwError == CERT_E_UNTRUSTEDROOT_) {
+        if (st->dwError == CERT_E_UNTRUSTEDROOT_ &&
+            st->lChainIndex >= 0 && st->lElementIndex >= 0 &&
+            (DWORD)st->lChainIndex < c->cChain && c->rgpChain && c->rgpChain[st->lChainIndex] &&
+            (DWORD)st->lElementIndex < c->rgpChain[st->lChainIndex]->cElement &&
+            c->rgpChain[st->lChainIndex]->rgpElement &&
+            c->rgpChain[st->lChainIndex]->rgpElement[st->lElementIndex]) {
             const CERT_CONTEXT *root = c->rgpChain[st->lChainIndex]->rgpElement[st->lElementIndex]->pCertContext;
-            std::vector<BYTE> h; cert_get_prop(root, 3, h);
-            static const BYTE test_root[20] = { 0x2b, 0xd6, 0x3d, 0x28, 0xd7, 0xbc, 0xd0, 0xe2, 0x51, 0x19, 0x5a, 0xeb, 0x51, 0x92, 0x43, 0xc1, 0x31, 0x42, 0xeb, 0xc3 };
-            if (h.size() == 20 && !memcmp(h.data(), test_root, 20)) st->dwError = CERT_E_UNTRUSTEDTESTROOT_;
+            if (root) {
+                std::vector<BYTE> h; cert_get_prop(root, 3, h);
+                static const BYTE test_root[20] = { 0x2b, 0xd6, 0x3d, 0x28, 0xd7, 0xbc, 0xd0, 0xe2, 0x51, 0x19, 0x5a, 0xeb, 0x51, 0x92, 0x43, 0xc1, 0x31, 0x42, 0xeb, 0xc3 };
+                if (h.size() == 20 && !memcmp(h.data(), test_root, 20)) st->dwError = CERT_E_UNTRUSTEDTESTROOT_;
+            }
         }
         /* no EKU check of its own: Windows passes a server-auth-only chain (the usage is the chain's RequestedUsage) */
         break;
@@ -1663,10 +1737,12 @@ static WINAPI BOOL tt_CertVerifyCertificateChainPolicy(const char *policy, const
         if ((checks & 0x80) && (st->dwError == E_REVOKED || st->dwError == E_REVOCATION_OFFLINE)) { st->dwError = 0; st->lChainIndex = st->lElementIndex = -1; }
         if (st->dwError == E_REVOKED) st->dwError = E_REVOKED;
         if (!st->dwError && have_ssl_x && ssl_x.dwAuthType == 2 /* AUTHTYPE_SERVER */ && ssl_x.pwszServerName &&
-            !(checks & 0x1000 /* IGNORE_CERT_CN_INVALID */) && c->cChain && c->rgpChain[0]->cElement) {
-            size_t sn = 0;
-            if (!tt_safe_cwcsnlen(ssl_x.pwszServerName, 4096, &sn)) return fail(E_INVALIDARG_);
-            if (!name_matches(c->rgpChain[0]->rgpElement[0]->pCertContext, w2u(ssl_x.pwszServerName))) { st->dwError = CERT_E_CN_NO_MATCH_; st->lChainIndex = 0; st->lElementIndex = 0; }
+            !(checks & 0x1000 /* IGNORE_CERT_CN_INVALID */)) {
+            if (const CERT_CONTEXT *leaf = first_cert()) {
+                size_t sn = 0;
+                if (!tt_safe_cwcsnlen(ssl_x.pwszServerName, 4096, &sn)) return fail(E_INVALIDARG_);
+                if (!name_matches(leaf, w2u(ssl_x.pwszServerName))) { st->dwError = CERT_E_CN_NO_MATCH_; st->lChainIndex = 0; st->lElementIndex = 0; }
+            }
         }
         break;
     }
@@ -1677,7 +1753,7 @@ static WINAPI BOOL tt_CertVerifyCertificateChainPolicy(const char *policy, const
     }
     case 6: {   /* NT_AUTH: base, then the CA must be in NTAuth (none here) */
         base_policy(c, flags, st);
-        if (!st->dwError) { st->dwError = CERT_E_UNTRUSTEDCA_; st->lChainIndex = 0; st->lElementIndex = c->cChain ? (LONG)c->rgpChain[0]->cElement - 1 : -1; }
+        if (!st->dwError) { st->dwError = CERT_E_UNTRUSTEDCA_; st->lChainIndex = 0; st->lElementIndex = (c->cChain && c->rgpChain && c->rgpChain[0] && c->rgpChain[0]->cElement) ? (LONG)c->rgpChain[0]->cElement - 1 : -1; }
         break;
     }
     case 7: {   /* MICROSOFT_ROOT: base checks without honoring MICROSOFT_ROOT_* bits as BASE ignore flags; Windows
@@ -1685,9 +1761,12 @@ static WINAPI BOOL tt_CertVerifyCertificateChainPolicy(const char *policy, const
         base_policy(c, F_IGNORE_TIME, st);
         bool app_root = (flags & 0x20000 /* MICROSOFT_ROOT_CERT_CHAIN_POLICY_CHECK_APPLICATION_ROOT_FLAG */) != 0;
         if (!st->dwError) {
-            if (!c->cChain || !c->rgpChain[0]->cElement ||
-                !is_ms_policy_root(c->rgpChain[0]->rgpElement[c->rgpChain[0]->cElement - 1]->pCertContext, app_root)) {
-                st->dwError = CERT_E_UNTRUSTEDROOT_; st->lChainIndex = 0; st->lElementIndex = c->cChain ? (LONG)c->rgpChain[0]->cElement - 1 : -1;
+            const CERT_CONTEXT *root = (c->cChain && c->rgpChain && c->rgpChain[0] && c->rgpChain[0]->cElement &&
+                                        c->rgpChain[0]->rgpElement && c->rgpChain[0]->rgpElement[c->rgpChain[0]->cElement - 1])
+                                           ? c->rgpChain[0]->rgpElement[c->rgpChain[0]->cElement - 1]->pCertContext
+                                           : nullptr;
+            if (!root || !is_ms_policy_root(root, app_root)) {
+                st->dwError = CERT_E_UNTRUSTEDROOT_; st->lChainIndex = 0; st->lElementIndex = (c->cChain && c->rgpChain && c->rgpChain[0] && c->rgpChain[0]->cElement) ? (LONG)c->rgpChain[0]->cElement - 1 : -1;
             } else {
                 st->lChainIndex = 0; st->lElementIndex = 0;
             }
@@ -1713,9 +1792,12 @@ static WINAPI BOOL tt_CertVerifyCertificateChainPolicy(const char *policy, const
         base_policy(c, flags, st);
         if (!st->dwError) {
             bool ev = false;
-            if (POLICIES *p = decode_ext<POLICIES>(find_ext(c->rgpChain[0]->rgpElement[0]->pCertContext->pCertInfo, "2.5.29.32"), 16)) {
-                for (DWORD i = 0; i < p->cPolicyInfo; i++) if (!strcmp(p->rgPolicyInfo[i].pszPolicyIdentifier, "2.23.140.1.1")) ev = true;
-                tt_heap_free(p);
+            const CERT_CONTEXT *leaf = first_cert();
+            if (leaf && leaf->pCertInfo) {
+                if (POLICIES *p = decode_ext<POLICIES>(find_ext(leaf->pCertInfo, "2.5.29.32"), 16)) {
+                    for (DWORD i = 0; i < p->cPolicyInfo; i++) if (!strcmp(p->rgPolicyInfo[i].pszPolicyIdentifier, "2.23.140.1.1")) ev = true;
+                    tt_heap_free(p);
+                }
             }
             if (!ev) { st->dwError = CERT_E_CHAINING_; st->lChainIndex = 0; st->lElementIndex = 0; }
             else if (have_es) es.dwQualifiers = 0x80 /* CERT_ROOT_PROGRAM_FLAG_ORG */;
@@ -1824,13 +1906,6 @@ static WINAPI const CHAIN *tt_CertFindChainInStore(void *s, DWORD enc, DWORD fla
                                       snap->issuer_bufs[k].empty() ? nullptr : snap->issuer_bufs[k].data() };
         }
     }
-    if (fbi.cbSize >= sizeof(FIND_BY_ISSUER)) {
-        if ((fbi.pdwIssuerChainIndex && !tt_mem_writable(fbi.pdwIssuerChainIndex, sizeof(DWORD))) ||
-            (fbi.pdwIssuerElementIndex && !tt_mem_writable(fbi.pdwIssuerElementIndex, sizeof(DWORD)))) {
-            free_snap(); if (start) cert_free(start);
-            return (const CHAIN *)(intptr_t)fail(E_INVALIDARG_);
-        }
-    }
     if (!store_is(s)) { free_snap(); if (start) cert_free(start); return (const CHAIN *)(intptr_t)fail(E_INVALIDARG_); }
     typedef const CERT_CONTEXT *(WINAPI *enum_t)(void *, const CERT_CONTEXT *);
     enum_t en = api<enum_t>("crypt32", "CertEnumCertificatesInStore");
@@ -1879,8 +1954,9 @@ static WINAPI const CHAIN *tt_CertFindChainInStore(void *s, DWORD enc, DWORD fla
         if (ok && (flags & 0x8000 /* CERT_CHAIN_FIND_BY_ISSUER_CACHE_ONLY_FLAG (bug: was 0x2000) */) == 0 && (ch->TrustStatus.dwErrorStatus & (T_NOT_SIGNATURE_VALID))) ok = false;
         if (ok) {
             if (fbi.cbSize >= sizeof(FIND_BY_ISSUER)) {
-                if (fbi.pdwIssuerChainIndex) tt_poke(fbi.pdwIssuerChainIndex, ci);
-                if (fbi.pdwIssuerElementIndex) tt_poke(fbi.pdwIssuerElementIndex, ei);
+                /* Win11 raises STATUS_ACCESS_VIOLATION on unwritable index out-pointers; UnwindUndo cleans up ch/c/snap */
+                if (fbi.pdwIssuerChainIndex) tt_guest_write(fbi.pdwIssuerChainIndex, &ci, sizeof ci);
+                if (fbi.pdwIssuerElementIndex) tt_guest_write(fbi.pdwIssuerElementIndex, &ei, sizeof ei);
             }
             ch_undo.end();
             c_undo.end();

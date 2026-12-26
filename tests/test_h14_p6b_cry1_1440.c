@@ -659,9 +659,14 @@ static void test_h14p6b_22_probes(PCCERT_CONTEXT cert, PCCERT_CONTEXT cdp_cert)
             memset(&fp, 0, sizeof(fp));
             fp.cbSize = sizeof(fp);
             fp.pdwIssuerChainIndex = (DWORD *)g_ro_page;
-            CHECK(CertFindChainInStore(ms, X509_ASN_ENCODING, CERT_CHAIN_FIND_BY_ISSUER_NO_KEY_FLAG,
-                                       CERT_CHAIN_FIND_BY_ISSUER, &fp, NULL) == NULL,
-                  "CertFindChainInStore ro pdwIssuerChainIndex");
+            {
+                struct find_chain_seh_arg ro_arg = { ms, &fp };
+                struct seh_ctx ro_ctx = { 0 };
+                int ro_unwound = seh_call(call_find_chain_seh, &ro_arg, &ro_ctx);
+                CHECK(ro_unwound && ro_ctx.code == STATUS_ACCESS_VIOLATION,
+                      "CertFindChainInStore ro pdwIssuerChainIndex AV unwound=%d code=0x%lx",
+                      ro_unwound, (unsigned long)ro_ctx.code);
+            }
 
             /* Oversized total issuer bytes (> 4 MiB cap) rejected cleanly without OOM abort */
             BYTE *big_iss = (BYTE *)VirtualAlloc(NULL, 1u << 20, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);

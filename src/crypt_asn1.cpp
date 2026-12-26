@@ -1375,7 +1375,7 @@ bool e_unicode_value(ectx &c, DWORD type, const BLOB &val, bytes &o)
     case 9: return narrow(T_VISIBLE, nullptr, 0);
     case 10: return narrow(T_GENERAL, nullptr, 0);
     case 11: for (size_t i = 0; i < n; i++) { uint32_t cp = s[i];
-                 if (cp >= 0xD800 && cp < 0xDC00 && i + 1 < n) { cp = 0x10000 + ((cp - 0xD800) << 10) + (s[i + 1] - 0xDC00); i++; }
+                 if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < n && s[i + 1] >= 0xDC00 && s[i + 1] <= 0xDFFF) { cp = 0x10000 + ((cp - 0xD800) << 10) + (s[++i] - 0xDC00); }
                  v.push_back((BYTE)(cp >> 24)); v.push_back((BYTE)(cp >> 16)); v.push_back((BYTE)(cp >> 8)); v.push_back((BYTE)cp); }
              der_put(o, T_UNIVERSAL, v); return true;
     case 12: for (size_t i = 0; i < n; i++) { v.push_back((BYTE)(s[i] >> 8)); v.push_back((BYTE)s[i]); } der_put(o, T_BMP, v); return true;

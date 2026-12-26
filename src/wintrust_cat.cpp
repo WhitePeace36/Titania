@@ -3917,14 +3917,74 @@ static CRYPTCATATTRIBUTE_ *cat_put_attr_checked(HANDLE hCatalog, uint64_t expect
     return ret;
 }
 
+static bool cdf_parse_attr_line(const CdfRawAttr &raw_entry, std::vector<WCHAR> &tag_w,
+                                DWORD &attr_type, std::vector<BYTE> &val_bytes, DWORD &err_code)
+{
+    err_code = 0;
+    const std::string &s = raw_entry.value;
+    size_t c1 = s.find(':');
+    size_t c2 = (c1 == std::string::npos) ? std::string::npos : s.find(':', c1 + 1);
+    if (c1 == std::string::npos || c2 == std::string::npos) {
+        err_code = CRYPTCAT_E_CDF_ATTR_TOOFEWVALUES_;
+        return false;
+    }
+    std::string type_str = cdf_trim(s.substr(0, c1));
+    std::string tag_str = cdf_trim(s.substr(c1 + 1, c2 - c1 - 1));
+    std::string val_str = s.substr(c2 + 1);
+    if (type_str.empty() || tag_str.empty()) {
+        err_code = CRYPTCAT_E_CDF_ATTR_TOOFEWVALUES_;
+        return false;
+    }
+    attr_type = 0;
+    bool type_ok = cdf_parse_u32(type_str, attr_type) && (attr_type & ~CRYPTCAT_ATTR_KNOWN_MASK_) == 0;
+    if (type_ok) {
+        DWORD auth = attr_type & (CRYPTCAT_ATTR_AUTHENTICATED_ | CRYPTCAT_ATTR_UNAUTHENTICATED_);
+        DWORD nm = attr_type & (CRYPTCAT_ATTR_NAMEASCII_ | CRYPTCAT_ATTR_NAMEOBJID_);
+        DWORD dt = attr_type & (CRYPTCAT_ATTR_DATAASCII_ | CRYPTCAT_ATTR_DATAOBJID_);
+        if ((auth != CRYPTCAT_ATTR_AUTHENTICATED_ && auth != CRYPTCAT_ATTR_UNAUTHENTICATED_) ||
+            (nm != CRYPTCAT_ATTR_NAMEASCII_ && nm != CRYPTCAT_ATTR_NAMEOBJID_) ||
+            (dt != CRYPTCAT_ATTR_DATAASCII_ && dt != CRYPTCAT_ATTR_DATAOBJID_))
+            type_ok = false;
+    }
+    if (!type_ok) {
+        err_code = CRYPTCAT_E_CDF_ATTR_TYPECOMBO_;
+        return false;
+    }
+    tag_w = u2w(tag_str);
+    val_bytes.clear();
+    if (attr_type & CRYPTCAT_ATTR_DATAOBJID_) {
+        val_bytes.assign(val_str.begin(), val_str.end());
+        val_bytes.push_back(0);
+    } else {
+        std::vector<WCHAR> val_w = u2w(val_str);
+        val_bytes.resize(val_w.size() * sizeof(WCHAR));
+        memcpy(val_bytes.data(), val_w.data(), val_bytes.size());
+    }
+    return true;
+}
+
+struct CdfAttrEnumScratch {
+    std::vector<WCHAR> mtag_copy;
+    CdfRawAttr raw_entry;
+    std::vector<WCHAR> tag_w;
+    std::vector<BYTE> val_bytes;
+};
+
 static WINAPI CRYPTCATATTRIBUTE_ *tt_CryptCATCDFEnumCatAttributes(CRYPTCATCDF_ *pCDF, CRYPTCATATTRIBUTE_ *pPrevAttr,
                                                                   PFN_CDF_PARSE_ERROR_CALLBACK_ pfnParseError)
 {
     if (!pCDF) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    auto *sc = new (std::nothrow) CdfAttrEnumScratch();
+    if (!sc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    tt::UnwindUndo sc_undo(sc, [](void *p) { delete (CdfAttrEnumScratch *)p; }, false);
+    auto finish = [&](CRYPTCATATTRIBUTE_ *ret) { sc_undo.end(); delete sc; return ret; };
 
     uint64_t cdf_id = 0;
     for (;;) {
-        CdfRawAttr raw_entry;
+        sc->raw_entry.value.clear();
+        sc->raw_entry.full_line.clear();
+        sc->tag_w.clear();
+        sc->val_bytes.clear();
         HANDLE hcat = nullptr;
         uint64_t hcat_id = 0;
         {
@@ -3932,82 +3992,47 @@ static WINAPI CRYPTCATATTRIBUTE_ *tt_CryptCATCDFEnumCatAttributes(CRYPTCATCDF_ *
             CatCdf *cdf = find_cat_cdf_locked(pCDF);
             if (!cdf || (cdf_id && cdf->id != cdf_id)) {
                 tt_set_last_error(ERROR_INVALID_PARAMETER);
-                return nullptr;
+                return finish(nullptr);
             }
             if (!cdf_id) cdf_id = cdf->id;
             if (!pPrevAttr) {
-                if (!cdf->emitted_attrs.empty()) return cdf->emitted_attrs[0];
+                if (!cdf->emitted_attrs.empty()) return finish(cdf->emitted_attrs[0]);
             } else {
                 bool found = false;
                 for (size_t i = 0; i < cdf->emitted_attrs.size(); i++) {
                     if (cdf->emitted_attrs[i] == pPrevAttr) {
                         found = true;
-                        if (i + 1 < cdf->emitted_attrs.size()) return cdf->emitted_attrs[i + 1];
+                        if (i + 1 < cdf->emitted_attrs.size()) return finish(cdf->emitted_attrs[i + 1]);
                         break;
                     }
                 }
-                if (!found) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+                if (!found) { tt_set_last_error(ERROR_INVALID_PARAMETER); return finish(nullptr); }
             }
-            if (cdf->next_raw_attr >= cdf->raw_cat_attrs.size()) return nullptr;
-            raw_entry = cdf->raw_cat_attrs[cdf->next_raw_attr++];
+            if (cdf->next_raw_attr >= cdf->raw_cat_attrs.size()) return finish(nullptr);
+            sc->raw_entry = cdf->raw_cat_attrs[cdf->next_raw_attr++];
             hcat = cdf->owned_hcat;
             hcat_id = cdf->owned_hcat_id;
         }
 
-        const std::string &s = raw_entry.value;
-        size_t c1 = s.find(':');
-        size_t c2 = (c1 == std::string::npos) ? std::string::npos : s.find(':', c1 + 1);
-        if (c1 == std::string::npos || c2 == std::string::npos) {
-            invoke_cdf_error(pfnParseError, CRYPTCAT_E_AREA_ATTRIBUTE_, CRYPTCAT_E_CDF_ATTR_TOOFEWVALUES_, raw_entry.full_line);
+        DWORD attr_type = 0, err_code = 0;
+        if (!cdf_parse_attr_line(sc->raw_entry, sc->tag_w, attr_type, sc->val_bytes, err_code)) {
+            invoke_cdf_error(pfnParseError, CRYPTCAT_E_AREA_ATTRIBUTE_, err_code, sc->raw_entry.full_line);
             continue;
-        }
-        std::string type_str = cdf_trim(s.substr(0, c1));
-        std::string tag_str = cdf_trim(s.substr(c1 + 1, c2 - c1 - 1));
-        std::string val_str = s.substr(c2 + 1);
-        if (type_str.empty() || tag_str.empty()) {
-            invoke_cdf_error(pfnParseError, CRYPTCAT_E_AREA_ATTRIBUTE_, CRYPTCAT_E_CDF_ATTR_TOOFEWVALUES_, raw_entry.full_line);
-            continue;
-        }
-
-        DWORD attr_type = 0;
-        bool type_ok = cdf_parse_u32(type_str, attr_type) && (attr_type & ~CRYPTCAT_ATTR_KNOWN_MASK_) == 0;
-        if (type_ok) {
-            DWORD auth = attr_type & (CRYPTCAT_ATTR_AUTHENTICATED_ | CRYPTCAT_ATTR_UNAUTHENTICATED_);
-            DWORD nm = attr_type & (CRYPTCAT_ATTR_NAMEASCII_ | CRYPTCAT_ATTR_NAMEOBJID_);
-            DWORD dt = attr_type & (CRYPTCAT_ATTR_DATAASCII_ | CRYPTCAT_ATTR_DATAOBJID_);
-            if ((auth != CRYPTCAT_ATTR_AUTHENTICATED_ && auth != CRYPTCAT_ATTR_UNAUTHENTICATED_) ||
-                (nm != CRYPTCAT_ATTR_NAMEASCII_ && nm != CRYPTCAT_ATTR_NAMEOBJID_) ||
-                (dt != CRYPTCAT_ATTR_DATAASCII_ && dt != CRYPTCAT_ATTR_DATAOBJID_))
-                type_ok = false;
-        }
-        if (!type_ok) {
-            invoke_cdf_error(pfnParseError, CRYPTCAT_E_AREA_ATTRIBUTE_, CRYPTCAT_E_CDF_ATTR_TYPECOMBO_, raw_entry.full_line);
-            continue;
-        }
-
-        std::vector<WCHAR> tag_w = u2w(tag_str);
-        std::vector<BYTE> val_bytes;
-        if (attr_type & CRYPTCAT_ATTR_DATAOBJID_) {
-            val_bytes.assign(val_str.begin(), val_str.end());
-            val_bytes.push_back(0);
-        } else {
-            std::vector<WCHAR> val_w = u2w(val_str);
-            val_bytes.resize(val_w.size() * sizeof(WCHAR));
-            memcpy(val_bytes.data(), val_w.data(), val_bytes.size());
         }
 
         CRYPTCATATTRIBUTE_ *attr = cat_put_attr_checked(
-            hcat, hcat_id, tag_w.data(), attr_type, (DWORD)val_bytes.size(), val_bytes.empty() ? nullptr : val_bytes.data());
-        if (!attr) return nullptr;
+            hcat, hcat_id, sc->tag_w.data(), attr_type, (DWORD)sc->val_bytes.size(),
+            sc->val_bytes.empty() ? nullptr : sc->val_bytes.data());
+        if (!attr) return finish(nullptr);
 
         tt::ScopedLock l(catcdf_lock);
         CatCdf *cdf = find_cat_cdf_locked(pCDF);
         if (!cdf || cdf->id != cdf_id) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
-            return nullptr;
+            return finish(nullptr);
         }
         cdf->emitted_attrs.push_back(attr);
-        return attr;
+        return finish(attr);
     }
 }
 
@@ -4066,51 +4091,6 @@ static CRYPTCATATTRIBUTE_ *cat_put_member_attr_checked(HANDLE hCatalog, uint64_t
     CRYPTCATATTRIBUTE_ *ret = &ae->pub;
     m->attrs.push_back(std::move(ae));
     return ret;
-}
-
-static bool cdf_parse_attr_line(const CdfRawAttr &raw_entry, PFN_CDF_PARSE_ERROR_CALLBACK_ pfnParseError,
-                                std::vector<WCHAR> &tag_w, DWORD &attr_type, std::vector<BYTE> &val_bytes)
-{
-    const std::string &s = raw_entry.value;
-    size_t c1 = s.find(':');
-    size_t c2 = (c1 == std::string::npos) ? std::string::npos : s.find(':', c1 + 1);
-    if (c1 == std::string::npos || c2 == std::string::npos) {
-        invoke_cdf_error(pfnParseError, CRYPTCAT_E_AREA_ATTRIBUTE_, CRYPTCAT_E_CDF_ATTR_TOOFEWVALUES_, raw_entry.full_line);
-        return false;
-    }
-    std::string type_str = cdf_trim(s.substr(0, c1));
-    std::string tag_str = cdf_trim(s.substr(c1 + 1, c2 - c1 - 1));
-    std::string val_str = s.substr(c2 + 1);
-    if (type_str.empty() || tag_str.empty()) {
-        invoke_cdf_error(pfnParseError, CRYPTCAT_E_AREA_ATTRIBUTE_, CRYPTCAT_E_CDF_ATTR_TOOFEWVALUES_, raw_entry.full_line);
-        return false;
-    }
-    attr_type = 0;
-    bool type_ok = cdf_parse_u32(type_str, attr_type) && (attr_type & ~CRYPTCAT_ATTR_KNOWN_MASK_) == 0;
-    if (type_ok) {
-        DWORD auth = attr_type & (CRYPTCAT_ATTR_AUTHENTICATED_ | CRYPTCAT_ATTR_UNAUTHENTICATED_);
-        DWORD nm = attr_type & (CRYPTCAT_ATTR_NAMEASCII_ | CRYPTCAT_ATTR_NAMEOBJID_);
-        DWORD dt = attr_type & (CRYPTCAT_ATTR_DATAASCII_ | CRYPTCAT_ATTR_DATAOBJID_);
-        if ((auth != CRYPTCAT_ATTR_AUTHENTICATED_ && auth != CRYPTCAT_ATTR_UNAUTHENTICATED_) ||
-            (nm != CRYPTCAT_ATTR_NAMEASCII_ && nm != CRYPTCAT_ATTR_NAMEOBJID_) ||
-            (dt != CRYPTCAT_ATTR_DATAASCII_ && dt != CRYPTCAT_ATTR_DATAOBJID_))
-            type_ok = false;
-    }
-    if (!type_ok) {
-        invoke_cdf_error(pfnParseError, CRYPTCAT_E_AREA_ATTRIBUTE_, CRYPTCAT_E_CDF_ATTR_TYPECOMBO_, raw_entry.full_line);
-        return false;
-    }
-    tag_w = u2w(tag_str);
-    val_bytes.clear();
-    if (attr_type & CRYPTCAT_ATTR_DATAOBJID_) {
-        val_bytes.assign(val_str.begin(), val_str.end());
-        val_bytes.push_back(0);
-    } else {
-        std::vector<WCHAR> val_w = u2w(val_str);
-        val_bytes.resize(val_w.size() * sizeof(WCHAR));
-        memcpy(val_bytes.data(), val_w.data(), val_bytes.size());
-    }
-    return true;
 }
 
 static bool cdf_enum_member_core(CRYPTCATCDF_ *pCDF, const CRYPTCATMEMBER_ *pPrevMember,
@@ -4394,21 +4374,28 @@ static CRYPTCATATTRIBUTE_ *cdf_enum_member_attrs_core(CRYPTCATCDF_ *pCDF, const 
                                                       PFN_CDF_PARSE_ERROR_CALLBACK_ pfnParseError)
 {
     if (!pCDF || !pMember) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-    std::vector<WCHAR> mtag_copy;
+    auto *sc = new (std::nothrow) CdfAttrEnumScratch();
+    if (!sc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    tt::UnwindUndo sc_undo(sc, [](void *p) { delete (CdfAttrEnumScratch *)p; }, false);
+    auto finish = [&](CRYPTCATATTRIBUTE_ *ret) { sc_undo.end(); delete sc; return ret; };
+
     if (pwszMemberTag) {
         size_t tl = 0;
         if (!tt_safe_wcsnlen(pwszMemberTag, 4096, &tl) || tl == 0 || tl >= 4096) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
-            return nullptr;
+            return finish(nullptr);
         }
-        mtag_copy.assign(pwszMemberTag, pwszMemberTag + tl);
-        mtag_copy.push_back(0);
+        sc->mtag_copy.assign(pwszMemberTag, pwszMemberTag + tl);
+        sc->mtag_copy.push_back(0);
     }
 
     uint64_t cdf_id = 0;
     size_t midx = (size_t)-1;
     for (;;) {
-        CdfRawAttr raw_entry;
+        sc->raw_entry.value.clear();
+        sc->raw_entry.full_line.clear();
+        sc->tag_w.clear();
+        sc->val_bytes.clear();
         HANDLE hcat = nullptr;
         uint64_t hcat_id = 0;
         {
@@ -4416,13 +4403,13 @@ static CRYPTCATATTRIBUTE_ *cdf_enum_member_attrs_core(CRYPTCATCDF_ *pCDF, const 
             CatCdf *cdf = find_cat_cdf_locked(pCDF);
             if (!cdf || (cdf_id && cdf->id != cdf_id)) {
                 tt_set_last_error(ERROR_INVALID_PARAMETER);
-                return nullptr;
+                return finish(nullptr);
             }
             if (!cdf_id) cdf_id = cdf->id;
             if (midx == (size_t)-1) {
                 for (size_t i = 0; i < cdf->members.size(); i++) {
-                    if (!mtag_copy.empty()) {
-                        if (!cdf->members[i].tag_w.empty() && wicmp(cdf->members[i].tag_w.data(), mtag_copy.data()) == 0) {
+                    if (!sc->mtag_copy.empty()) {
+                        if (!cdf->members[i].tag_w.empty() && wicmp(cdf->members[i].tag_w.data(), sc->mtag_copy.data()) == 0) {
                             midx = i;
                             break;
                         }
@@ -4433,52 +4420,52 @@ static CRYPTCATATTRIBUTE_ *cdf_enum_member_attrs_core(CRYPTCATCDF_ *pCDF, const 
                 }
                 if (midx == (size_t)-1) {
                     tt_set_last_error(ERROR_INVALID_PARAMETER);
-                    return nullptr;
+                    return finish(nullptr);
                 }
             }
             if (midx >= cdf->members.size()) {
                 tt_set_last_error(ERROR_INVALID_PARAMETER);
-                return nullptr;
+                return finish(nullptr);
             }
             CdfMemberEntry &me = cdf->members[midx];
             if (!pPrevAttr) {
-                if (!me.emitted_attrs.empty()) return me.emitted_attrs[0];
+                if (!me.emitted_attrs.empty()) return finish(me.emitted_attrs[0]);
             } else {
                 bool found = false;
                 for (size_t i = 0; i < me.emitted_attrs.size(); i++) {
                     if (me.emitted_attrs[i] == pPrevAttr) {
                         found = true;
-                        if (i + 1 < me.emitted_attrs.size()) return me.emitted_attrs[i + 1];
+                        if (i + 1 < me.emitted_attrs.size()) return finish(me.emitted_attrs[i + 1]);
                         break;
                     }
                 }
-                if (!found) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+                if (!found) { tt_set_last_error(ERROR_INVALID_PARAMETER); return finish(nullptr); }
             }
-            if (me.next_raw_attr >= me.raw_attrs.size()) return nullptr;
-            raw_entry = me.raw_attrs[me.next_raw_attr++];
+            if (me.next_raw_attr >= me.raw_attrs.size()) return finish(nullptr);
+            sc->raw_entry = me.raw_attrs[me.next_raw_attr++];
             hcat = cdf->owned_hcat;
             hcat_id = cdf->owned_hcat_id;
         }
 
-        std::vector<WCHAR> tag_w;
-        DWORD attr_type = 0;
-        std::vector<BYTE> val_bytes;
-        if (!cdf_parse_attr_line(raw_entry, pfnParseError, tag_w, attr_type, val_bytes))
+        DWORD attr_type = 0, err_code = 0;
+        if (!cdf_parse_attr_line(sc->raw_entry, sc->tag_w, attr_type, sc->val_bytes, err_code)) {
+            invoke_cdf_error(pfnParseError, CRYPTCAT_E_AREA_ATTRIBUTE_, err_code, sc->raw_entry.full_line);
             continue;
+        }
 
         CRYPTCATATTRIBUTE_ *attr = cat_put_member_attr_checked(
-            hcat, hcat_id, pMember, tag_w.data(), attr_type,
-            (DWORD)val_bytes.size(), val_bytes.empty() ? nullptr : val_bytes.data());
-        if (!attr) return nullptr;
+            hcat, hcat_id, pMember, sc->tag_w.data(), attr_type,
+            (DWORD)sc->val_bytes.size(), sc->val_bytes.empty() ? nullptr : sc->val_bytes.data());
+        if (!attr) return finish(nullptr);
 
         tt::ScopedLock l(catcdf_lock);
         CatCdf *cdf = find_cat_cdf_locked(pCDF);
         if (!cdf || cdf->id != cdf_id || midx >= cdf->members.size()) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
-            return nullptr;
+            return finish(nullptr);
         }
         cdf->members[midx].emitted_attrs.push_back(attr);
-        return attr;
+        return finish(attr);
     }
 }
 
@@ -5446,12 +5433,22 @@ struct SPC_SIGINFO_ {
     DWORD          dwReserved5;
 };
 
-struct SPC_SP_AGENCY_INFO_ {
-    void  *pPolicyInformation;
-    WCHAR *pwszPolicyDisplayText;
-    void  *pLogoImage;
-    void  *pLogoLink;
+struct SPC_IMAGE_ {
+    SPC_LINK_ *pImageLink;
+    BLOB       Bitmap;
+    BLOB       Metafile;
+    BLOB       EnhancedMetafile;
+    BLOB       GifFile;
 };
+
+struct SPC_SP_AGENCY_INFO_ {
+    SPC_LINK_  *pPolicyInformation;
+    WCHAR      *pwszPolicyDisplayText;
+    SPC_IMAGE_ *pLogoImage;
+    SPC_LINK_  *pLogoLink;
+};
+static_assert(sizeof(SPC_IMAGE_) == (TT_64 ? 72 : 36), "SPC_IMAGE size");
+static_assert(sizeof(SPC_SP_AGENCY_INFO_) == (TT_64 ? 32 : 16), "SPC_SP_AGENCY_INFO size");
 
 struct SPC_STATEMENT_TYPE_ {
     DWORD  cKeyPurposeId;
@@ -5612,10 +5609,54 @@ static WINAPI BOOL tt_WVTAsn1SpcSpAgencyInfoEncode(DWORD enc, const char *type, 
     memcpy(&v, pvStructInfo, sizeof v);
     std::vector<BYTE> body;
     DWORD err = 0;
+    bool has_err_sz = false;
+    DWORD err_sz = 0;
+    if (v.pPolicyInformation) {
+        std::vector<BYTE> link_der;
+        if (!wvt_encode_spc_link(v.pPolicyInformation, link_der, err, has_err_sz, err_sz)) {
+            if (has_err_sz) *pcbEncoded = err_sz;
+            return fail(err);
+        }
+        der_put(body, 0xA0, link_der);
+    }
     if (v.pwszPolicyDisplayText) {
         std::vector<BYTE> txt;
         if (!wvt_encode_bmp_tagged(0x80, v.pwszPolicyDisplayText, txt, err)) return fail(err);
-        append(body, der_wrap(0xA1, txt));
+        der_put(body, 0xA1, txt);
+    }
+    if (v.pLogoImage) {
+        if (!tt_mem_readable(v.pLogoImage, sizeof(SPC_IMAGE_))) return fail(E_ACCESS_VIOLATION);
+        SPC_IMAGE_ img{};
+        memcpy(&img, v.pLogoImage, sizeof img);
+        std::vector<BYTE> img_body;
+        if (img.pImageLink) {
+            std::vector<BYTE> il_der;
+            if (!wvt_encode_spc_link(img.pImageLink, il_der, err, has_err_sz, err_sz)) {
+                if (has_err_sz) *pcbEncoded = err_sz;
+                return fail(err);
+            }
+            der_put(img_body, 0xA0, il_der);
+        }
+        const struct { BYTE tag; BLOB blob; } img_blobs[4] = {
+            { 0x81, img.Bitmap }, { 0x82, img.Metafile },
+            { 0x83, img.EnhancedMetafile }, { 0x84, img.GifFile }
+        };
+        for (const auto &ib : img_blobs) {
+            if (ib.blob.cbData > 0) {
+                if (ib.blob.cbData > 0x10000000u) return fail(E_ASN1_LARGE);
+                if (!ib.blob.pbData || !tt_mem_readable(ib.blob.pbData, ib.blob.cbData)) return fail(E_ACCESS_VIOLATION);
+                der_put(img_body, ib.tag, ib.blob.pbData, ib.blob.cbData);
+            }
+        }
+        der_put(body, 0xA2, img_body);
+    }
+    if (v.pLogoLink) {
+        std::vector<BYTE> link_der;
+        if (!wvt_encode_spc_link(v.pLogoLink, link_der, err, has_err_sz, err_sz)) {
+            if (has_err_sz) *pcbEncoded = err_sz;
+            return fail(err);
+        }
+        der_put(body, 0xA3, link_der);
     }
     return wvt_put_encoded(der_wrap(0x30, body), pbEncoded, pcbEncoded);
 }
@@ -5627,27 +5668,102 @@ static WINAPI BOOL tt_WVTAsn1SpcSpAgencyInfoDecode(DWORD enc, const char *type, 
     tt::TryBuf snap;
     const BYTE *src = nullptr;
     if (!wvt_prepare_decode_input(enc, pbEncoded, cbEncoded, dwFlags, pcbStructInfo, snap, src)) return FALSE;
-    tlv seq;
+    tlv seq, t_pol, t_disp, t_img, t_logo;
     DWORD err = 0;
     if (src[0] != 0x30) return fail(E_ASN1_BADTAG);
     if (!wvt_der_read(src, cbEncoded, seq, &err)) return fail(err);
-    tt::TryBuf disp_w;
-    bool has_disp = false;
     WvtDerReader r(seq.v, seq.len);
-    while (r.more()) {
-        tlv item;
-        if (!r.next(item)) return fail(r.err);
-        if (item.tag == 0xA1) {
-            tlv inner;
-            if (!wvt_der_read(item.v, item.len, inner, &err)) return fail(err);
-            if (!wvt_decode_bmp_body(inner.v, inner.len, disp_w, err)) return fail(err);
-            has_disp = true;
-        }
+
+    bool has_pol = false, has_disp = false, has_img = false, has_img_link = false, has_logo = false;
+    DecodedSpcLink pol_dl, img_link_dl, logo_dl;
+    tt::TryBuf disp_w;
+    struct ImgSlice { const BYTE *ptr = nullptr; size_t len = 0; } img_slices[4];
+
+    if (r.opt(0xA0, t_pol)) {
+        if (!wvt_decode_spc_link(t_pol.v, t_pol.len, true, pol_dl, err)) return fail(err);
+        has_pol = true;
+    } else if (r.err) {
+        return fail(r.err);
     }
+    if (r.opt(0xA1, t_disp)) {
+        if (!wvt_decode_spc_string(t_disp.v, t_disp.len, disp_w, err)) return fail(err);
+        has_disp = true;
+    } else if (r.err) {
+        return fail(r.err);
+    }
+    if (r.opt(0xA2, t_img)) {
+        has_img = true;
+        WvtDerReader ir(t_img.v, t_img.len);
+        tlv ti;
+        if (ir.opt(0xA0, ti)) {
+            if (!wvt_decode_spc_link(ti.v, ti.len, true, img_link_dl, err)) return fail(err);
+            has_img_link = true;
+        } else if (ir.err) {
+            return fail(ir.err);
+        }
+        static const BYTE img_tags[4] = { 0x81, 0x82, 0x83, 0x84 };
+        for (int k = 0; k < 4; k++) {
+            if (ir.opt(img_tags[k], ti)) {
+                img_slices[k].ptr = ti.v;
+                img_slices[k].len = ti.len;
+            } else if (ir.err) {
+                return fail(ir.err);
+            }
+        }
+        if (ir.more()) return fail(E_ASN1_CORRUPT);
+    } else if (r.err) {
+        return fail(r.err);
+    }
+    if (r.opt(0xA3, t_logo)) {
+        if (!wvt_decode_spc_link(t_logo.v, t_logo.len, true, logo_dl, err)) return fail(err);
+        has_logo = true;
+    } else if (r.err) {
+        return fail(r.err);
+    }
+    if (r.more()) return fail(E_ASN1_CORRUPT);
+
     return wvt_fill_decoded(pvStructInfo, pcbStructInfo, [&](WvtPacker &pk) {
         SPC_SP_AGENCY_INFO_ *dst = pk.alloc<SPC_SP_AGENCY_INFO_>();
-        WCHAR *dw = has_disp ? pk.wstr(disp_w) : nullptr;
-        if (dst) { memset(dst, 0, sizeof *dst); dst->pwszPolicyDisplayText = dw; }
+        SPC_LINK_ *p_pol = nullptr, *p_logo = nullptr;
+        SPC_IMAGE_ *p_img = nullptr;
+        if (has_pol) {
+            p_pol = pk.alloc<SPC_LINK_>();
+            wvt_pack_spc_link(pk, p_pol, pol_dl, dwFlags);
+        }
+        WCHAR *p_disp = has_disp ? pk.wstr(disp_w) : nullptr;
+        if (has_img) {
+            p_img = pk.alloc<SPC_IMAGE_>();
+            SPC_LINK_ *p_il = nullptr;
+            if (has_img_link) {
+                p_il = pk.alloc<SPC_LINK_>();
+                wvt_pack_spc_link(pk, p_il, img_link_dl, dwFlags);
+            }
+            BYTE *bs[4] = {};
+            for (int k = 0; k < 4; k++) {
+                if (img_slices[k].len > 0)
+                    bs[k] = (dwFlags & 1u /* CRYPT_DECODE_NOCOPY_FLAG */)
+                                ? (BYTE *)img_slices[k].ptr
+                                : pk.bytes(img_slices[k].ptr, img_slices[k].len);
+            }
+            if (p_img) {
+                memset(p_img, 0, sizeof *p_img);
+                p_img->pImageLink = p_il;
+                p_img->Bitmap = { (DWORD)img_slices[0].len, bs[0] };
+                p_img->Metafile = { (DWORD)img_slices[1].len, bs[1] };
+                p_img->EnhancedMetafile = { (DWORD)img_slices[2].len, bs[2] };
+                p_img->GifFile = { (DWORD)img_slices[3].len, bs[3] };
+            }
+        }
+        if (has_logo) {
+            p_logo = pk.alloc<SPC_LINK_>();
+            wvt_pack_spc_link(pk, p_logo, logo_dl, dwFlags);
+        }
+        if (dst) {
+            dst->pPolicyInformation = p_pol;
+            dst->pwszPolicyDisplayText = p_disp;
+            dst->pLogoImage = p_img;
+            dst->pLogoLink = p_logo;
+        }
     });
 }
 

@@ -14814,3 +14814,13 @@ src/mfengine.cpp                     ^test_h15c_mf_1440\b
 src/mfplay.cpp                       ^test_h15c_mf_1440\b
 src/mfplat.cpp                       ^test_h15c_mf_1440\b
 tests/test_h15c_mf_1440.c            ^test_h15c_mf_1440\b
+# test_h15h_cry_1440: Hunt-15 P4B Crypto/Cert/ASN1/WinTrust (H15H-2/4/12/13/14/15/16/18/19/23/24/25)
+src/msasn1.cpp                       ^test_h15h_cry_1440\b
+src/crypt_chain.cpp                  ^test_h15h_cry_1440\b
+src/crypto.cpp                       ^test_h15h_cry_1440\b
+src/crypt32_ext.cpp                  ^test_h15h_cry_1440\b
+src/crypt_cert.cpp                   ^test_h15h_cry_1440\b
+src/wintrust_cat.cpp                 ^test_h15h_cry_1440\b
+src/crypt_asn1.cpp                   ^test_h15h_cry_1440\b
+src/cryptui.cpp                      ^test_h15h_cry_1440\b
+tests/test_h15h_cry_1440.c           ^test_h15h_cry_1440\b

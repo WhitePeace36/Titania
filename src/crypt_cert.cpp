@@ -275,9 +275,18 @@ static WINAPI BOOL tt_CertIsRDNAttrsInCertificateName(DWORD enc, DWORD flags, co
                 if (want.dwValueType && want.dwValueType != have.dwValueType) continue;
                 if (wn != have.Value.cbData) continue;
                 bool eq = true;
-                for (size_t b = 0; b < wn && eq; b++) {
-                    BYTE x = want.Value.pbData[b], y = have.Value.pbData[b];
-                    eq = nocase ? tt_ascii_tolower(x) == tt_ascii_tolower(y) : x == y;
+                if (unicode && nocase && (wn & 1u) == 0) {
+                    for (size_t u = 0; u < wn / 2 && eq; u++) {
+                        WCHAR x = 0, y = 0;
+                        memcpy(&x, want.Value.pbData + u * 2, sizeof x);
+                        memcpy(&y, have.Value.pbData + u * 2, sizeof y);
+                        eq = tt_upcase16(x) == tt_upcase16(y);
+                    }
+                } else {
+                    for (size_t b = 0; b < wn && eq; b++) {
+                        BYTE x = want.Value.pbData[b], y = have.Value.pbData[b];
+                        eq = nocase ? tt_ascii_tolower(x) == tt_ascii_tolower(y) : x == y;
+                    }
                 }
                 found = eq;
             }
@@ -409,9 +418,9 @@ static WINAPI BOOL tt_CertGetValidUsages(DWORD n, const CERT_CONTEXT **certs, in
     for (DWORD i = 0; i < n; i++) {
         const CERT_CONTEXT *ci = certs[i];
         DWORD sz = 0;
-        if (!tt_CertGetEnhancedKeyUsage(ci, 0, nullptr, &sz)) continue;
+        if (!tt_CertGetEnhancedKeyUsage(ci, 0, nullptr, &sz)) return FALSE;
         std::vector<BYTE> buf(sz);
-        if (!tt_CertGetEnhancedKeyUsage(ci, 0, buf.data(), &sz)) continue;
+        if (!tt_CertGetEnhancedKeyUsage(ci, 0, buf.data(), &sz)) return FALSE;
         USAGE *u = (USAGE *)buf.data();
         if (!u->cUsageIdentifier && tt_get_last_error() == E_NOT_FOUND) continue;   /* all usages */
         std::vector<std::string> mine(u->rgpszUsageIdentifier, u->rgpszUsageIdentifier + u->cUsageIdentifier);

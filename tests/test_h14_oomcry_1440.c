@@ -532,7 +532,7 @@ static void test_nx_callbacks(void)
     CHECK(!seh_call(call_enum_loc, &r, &sctx), "CertEnumSystemStoreLocation(RW cb) faulted code=%#lx", (unsigned long)sctx.code);
     CHECK(!r.ok && r.err == ERROR_INVALID_PARAMETER, "CertEnumSystemStoreLocation(RW cb) ok=%d err=%lu", r.ok, (unsigned long)r.err);
     g_valid_cb_hits = 0;
-    CHECK(CertEnumSystemStoreLocation(0, NULL, valid_enum_loc_cb), "CertEnumSystemStoreLocation valid cb");
+    CHECK(!CertEnumSystemStoreLocation(0, NULL, valid_enum_loc_cb), "CertEnumSystemStoreLocation valid cb stop returns FALSE");
     CHECK(g_valid_cb_hits == 1, "CertEnumSystemStoreLocation valid cb hits=%ld", (long)g_valid_cb_hits);
 
     /* 4. CryptEnumKeyIdentifierProperties */
