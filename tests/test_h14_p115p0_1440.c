@@ -407,6 +407,8 @@ static const GUID CLSID_ADORecordset_ = { 0x00000535, 0x0000, 0x0010, { 0x80, 0x
 static const GUID IID_ADORecordsetConstruction_ = { 0x00000283, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xAA, 0x00, 0x6D, 0x2E, 0xA4 } };
 static const GUID IID_IAccessor_ = { 0x0c733a8c, 0x2a1c, 0x11ce, { 0xad, 0xe5, 0x00, 0xaa, 0x00, 0x44, 0x77, 0x3d } };
 static const GUID IID_IRowset_ = { 0x0c733a7c, 0x2a1c, 0x11ce, { 0xad, 0xe5, 0x00, 0xaa, 0x00, 0x44, 0x77, 0x3d } };
+static const GUID IID_IRowsetLocate_ = { 0x0c733a7d, 0x2a1c, 0x11ce, { 0xad, 0xe5, 0x00, 0xaa, 0x00, 0x44, 0x77, 0x3d } };
+static const GUID IID_IRowsetExactScroll_ = { 0x0c733a7f, 0x2a1c, 0x11ce, { 0xad, 0xe5, 0x00, 0xaa, 0x00, 0x44, 0x77, 0x3d } };
 static const GUID IID_IRowsetFind_ = { 0x0c733a9d, 0x2a1c, 0x11ce, { 0xad, 0xe5, 0x00, 0xaa, 0x00, 0x44, 0x77, 0x3d } };
 static const GUID CLSID_SpObjectTokenEnum_ = { 0x3918D75F, 0x0ACB, 0x41F2, { 0xB7, 0x33, 0x92, 0xAA, 0x15, 0xBC, 0xEC, 0xF6 } };
 static const GUID IID_ISpObjectTokenEnumBuilder_ = { 0x06B64F9F, 0x7FDA, 0x11D2, { 0xB4, 0xF2, 0x00, 0xC0, 0x4F, 0x79, 0x73, 0x96 } };
@@ -441,6 +443,13 @@ typedef struct MockRsVtbl {
     HRESULT (WINAPI *GetNextRows)(void *, ULONG_PTR, intptr_t, intptr_t, ULONG_PTR *, ULONG_PTR **);
     HRESULT (WINAPI *ReleaseRows)(void *, ULONG_PTR, const ULONG_PTR *, void *, DWORD *, DWORD *);
     HRESULT (WINAPI *RestartPosition)(void *, ULONG_PTR);
+    HRESULT (WINAPI *Compare)(void *, ULONG_PTR, ULONG_PTR, const BYTE *, ULONG_PTR, const BYTE *, DWORD *);
+    HRESULT (WINAPI *GetRowsAt)(void *, ULONG_PTR, ULONG_PTR, ULONG_PTR, const BYTE *, intptr_t, intptr_t, ULONG_PTR *, ULONG_PTR **);
+    HRESULT (WINAPI *GetRowsByBookmark)(void *, ULONG_PTR, ULONG_PTR, const ULONG_PTR *, const BYTE **, ULONG_PTR *, DWORD *);
+    HRESULT (WINAPI *Hash)(void *, ULONG_PTR, ULONG_PTR, const ULONG_PTR *, const BYTE **, ULONG_PTR *, DWORD *);
+    HRESULT (WINAPI *GetApproximatePosition)(void *, ULONG_PTR, ULONG_PTR, const BYTE *, ULONG_PTR *, ULONG_PTR *);
+    HRESULT (WINAPI *GetRowsAtRatio)(void *, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, intptr_t, ULONG_PTR *, ULONG_PTR **);
+    HRESULT (WINAPI *GetExactPosition)(void *, ULONG_PTR, ULONG_PTR, const BYTE *, ULONG_PTR *, ULONG_PTR *);
 } MockRsVtbl;
 
 typedef struct {
@@ -451,10 +460,15 @@ typedef struct {
 struct MockRowset {
     const MockRsVtbl *lpVtbl;
     MockTearOff acc;
+    MockTearOff find;
     LONG refs;
     LONG active_hrows;
     IUnknown *drop_target; /* if non-NULL, Release() this during CreateAccessor/ReleaseAccessor */
+    IUnknown *drop_on_qi_find; /* if non-NULL, Release() this during QI(IID_IRowsetFind_) */
+    IUnknown *drop_on_getrowsat; /* if non-NULL, Release() this during GetRowsAt */
     int jump_on_getdata;
+    int expose_native_find;
+    int jump_on_native_find;
 };
 
 static jmp_buf g_ado_jmp;
@@ -462,11 +476,21 @@ static jmp_buf g_ado_jmp;
 static HRESULT WINAPI mrs_QI(void *self, REFIID riid, void **out)
 {
     MockRowset *m = (MockRowset *)self;
-    if (IsEqualGUID(riid, &IID_IUnknown) || IsEqualGUID(riid, &IID_IRowset_)) {
+    if (IsEqualGUID(riid, &IID_IUnknown) || IsEqualGUID(riid, &IID_IRowset_) || IsEqualGUID(riid, &IID_IRowsetLocate_)) {
         m->refs++; *out = m; return S_OK;
     }
     if (IsEqualGUID(riid, &IID_IAccessor_)) {
         m->refs++; *out = &m->acc; return S_OK;
+    }
+    if (IsEqualGUID(riid, &IID_IRowsetFind_)) {
+        if (m->drop_on_qi_find) {
+            IUnknown *t = m->drop_on_qi_find;
+            m->drop_on_qi_find = NULL;
+            IUnknown_Release(t);
+        }
+        if (m->expose_native_find) {
+            m->refs++; *out = &m->find; return S_OK;
+        }
     }
     *out = NULL;
     return E_NOINTERFACE;
@@ -497,6 +521,46 @@ static HRESULT WINAPI mrs_GetNextRows(void *self, ULONG_PTR ch, intptr_t off, in
 static HRESULT WINAPI mrs_ReleaseRows(void *self, ULONG_PTR c, const ULONG_PTR *r, void *o, DWORD *rc, DWORD *st)
 { (void)r; (void)o; (void)rc; (void)st; ((MockRowset *)self)->active_hrows -= (LONG)c; return S_OK; }
 static HRESULT WINAPI mrs_RestartPosition(void *self, ULONG_PTR ch) { (void)self; (void)ch; return S_OK; }
+static HRESULT WINAPI mrs_Compare(void *self, ULONG_PTR ch, ULONG_PTR cb1, const BYTE *b1, ULONG_PTR cb2, const BYTE *b2, DWORD *cmp)
+{ (void)self; (void)ch; (void)cb1; (void)b1; (void)cb2; (void)b2; if (cmp) *cmp = 0; return S_OK; }
+static HRESULT WINAPI mrs_GetRowsAt(void *self, ULONG_PTR h1, ULONG_PTR h2, ULONG_PTR cb, const BYTE *bm, intptr_t off, intptr_t c, ULONG_PTR *got, ULONG_PTR **rows)
+{
+    MockRowset *m = (MockRowset *)self;
+    (void)h1; (void)h2; (void)cb; (void)bm; (void)off; (void)c;
+    if (m->drop_on_getrowsat) {
+        IUnknown *t = m->drop_on_getrowsat;
+        m->drop_on_getrowsat = NULL;
+        IUnknown_Release(t);
+        *got = 0;
+        return 0x00040EC6; /* DB_S_ENDOFROWSET */
+    }
+    m->active_hrows++;
+    *got = 1;
+    (*rows)[0] = 77;
+    return S_OK;
+}
+static HRESULT WINAPI mrs_GetRowsByBookmark(void *s, ULONG_PTR h, ULONG_PTR c, const ULONG_PTR *cb, const BYTE **bm, ULONG_PTR *hr_out, DWORD *st)
+{ (void)s; (void)h; (void)c; (void)cb; (void)bm; (void)hr_out; (void)st; return E_NOTIMPL; }
+static HRESULT WINAPI mrs_Hash(void *s, ULONG_PTR h, ULONG_PTR c, const ULONG_PTR *cb, const BYTE **bm, ULONG_PTR *hv, DWORD *st)
+{ (void)s; (void)h; (void)c; (void)cb; (void)bm; (void)hv; (void)st; return E_NOTIMPL; }
+static HRESULT WINAPI mrs_GetApproximatePosition(void *s, ULONG_PTR h, ULONG_PTR cb, const BYTE *bm, ULONG_PTR *p, ULONG_PTR *r)
+{ (void)s; (void)h; (void)cb; (void)bm; if (p) *p = 0; if (r) *r = 0; return S_OK; }
+static HRESULT WINAPI mrs_GetRowsAtRatio(void *s, ULONG_PTR h1, ULONG_PTR h2, ULONG_PTR n, ULONG_PTR d, intptr_t c, ULONG_PTR *o, ULONG_PTR **hr_out)
+{ (void)s; (void)h1; (void)h2; (void)n; (void)d; (void)c; (void)o; (void)hr_out; return E_NOTIMPL; }
+static HRESULT WINAPI mrs_GetExactPosition(void *s, ULONG_PTR h, ULONG_PTR cb, const BYTE *bm, ULONG_PTR *p, ULONG_PTR *r)
+{ (void)s; (void)h; (void)cb; (void)bm; if (p) *p = 0; if (r) *r = 0; return S_OK; }
+
+static HRESULT WINAPI mfind_FindNextRow(void *s, ULONG_PTR ch, ULONG_PTR hacc, void *v, DWORD op, ULONG_PTR cbBm,
+                                        const BYTE *bm, intptr_t off, intptr_t cRows, ULONG_PTR *obt, ULONG_PTR **hrows)
+{
+    MockRowset *m = ((MockTearOff *)s)->parent;
+    (void)ch; (void)hacc; (void)v; (void)op; (void)cbBm; (void)bm; (void)off; (void)cRows; (void)obt; (void)hrows;
+    if (m->jump_on_native_find) {
+        m->jump_on_native_find = 0;
+        longjmp(g_ado_jmp, 2);
+    }
+    return S_OK;
+}
 
 static HRESULT WINAPI macc_QI(void *s, REFIID r, void **o) { return mrs_QI(((MockTearOff *)s)->parent, r, o); }
 static ULONG WINAPI macc_AddRef(void *s) { return mrs_AddRef(((MockTearOff *)s)->parent); }
@@ -529,10 +593,24 @@ static HRESULT WINAPI macc_ReleaseAccessor(void *s, ULONG_PTR h, DWORD *rc)
 }
 
 static const MockRsVtbl g_mrs_vtbl = {
-    mrs_QI, mrs_AddRef, mrs_Release, mrs_AddRefRows, mrs_GetData, mrs_GetNextRows, mrs_ReleaseRows, mrs_RestartPosition
+    mrs_QI, mrs_AddRef, mrs_Release, mrs_AddRefRows, mrs_GetData, mrs_GetNextRows, mrs_ReleaseRows, mrs_RestartPosition,
+    mrs_Compare, mrs_GetRowsAt, mrs_GetRowsByBookmark, mrs_Hash, mrs_GetApproximatePosition, mrs_GetRowsAtRatio, mrs_GetExactPosition
 };
 static const MockAccVtbl g_macc_vtbl = {
     macc_QI, macc_AddRef, macc_Release, macc_AddRefAccessor, macc_CreateAccessor, macc_GetBindings, macc_ReleaseAccessor
+};
+
+typedef struct {
+    HRESULT (WINAPI *QueryInterface)(void *, REFIID, void **);
+    ULONG   (WINAPI *AddRef)(void *);
+    ULONG   (WINAPI *Release)(void *);
+    HRESULT (WINAPI *FindNextRow)(void *, ULONG_PTR, ULONG_PTR, void *, DWORD, ULONG_PTR, const BYTE *, intptr_t, intptr_t, ULONG_PTR *, ULONG_PTR **);
+} IRowsetFindVtbl_;
+typedef struct { const IRowsetFindVtbl_ *lpVtbl; } IRowsetFind_;
+typedef struct { const MockRsVtbl *lpVtbl; } IRowsetExactScroll_;
+
+static const IRowsetFindVtbl_ g_mfind_vtbl = {
+    macc_QI, macc_AddRef, macc_Release, mfind_FindNextRow
 };
 
 typedef struct {
@@ -547,14 +625,6 @@ typedef struct {
     HRESULT (WINAPI *put_Rowset)(void *, IUnknown *);
 } ADORsConstrVtbl_;
 typedef struct { const ADORsConstrVtbl_ *lpVtbl; } ADORsConstr_;
-
-typedef struct {
-    HRESULT (WINAPI *QueryInterface)(void *, REFIID, void **);
-    ULONG   (WINAPI *AddRef)(void *);
-    ULONG   (WINAPI *Release)(void *);
-    HRESULT (WINAPI *FindNextRow)(void *, ULONG_PTR, ULONG_PTR, void *, DWORD, ULONG_PTR, const BYTE *, intptr_t, intptr_t, ULONG_PTR *, ULONG_PTR **);
-} IRowsetFindVtbl_;
-typedef struct { const IRowsetFindVtbl_ *lpVtbl; } IRowsetFind_;
 
 typedef struct { const MockAccVtbl *lpVtbl; } IAccessor_;
 
@@ -650,6 +720,8 @@ static void test_p4_com_h14p6d_3_6(void)
             mrs.lpVtbl = &g_mrs_vtbl;
             mrs.acc.lpVtbl = &g_macc_vtbl;
             mrs.acc.parent = &mrs;
+            mrs.find.lpVtbl = &g_mfind_vtbl;
+            mrs.find.parent = &mrs;
             mrs.refs = 1;
 
             hr = rc->lpVtbl->put_Rowset(rc, (IUnknown *)&mrs);
@@ -694,6 +766,40 @@ static void test_p4_com_h14p6d_3_6(void)
                     CHECK(mrs.refs == refs_before, "FindNextRow COM ref leak: before=%ld after=%ld", (long)refs_before, (long)mrs.refs);
                     CHECK(mrs.active_hrows == 0, "FindNextRow HROW leak: active_hrows=%ld", (long)mrs.active_hrows);
 
+                    /* Native IRowsetFind fast-path throw -> verify rf COM ref is released */
+                    refs_before = mrs.refs;
+                    mrs.expose_native_find = 1;
+                    mrs.jump_on_native_find = 1;
+                    jumped = 0;
+                    if (setjmp(g_ado_jmp) == 0) {
+                        (void)rf->lpVtbl->FindNextRow(rf, 0, hacc, &find_v, 3, 0, NULL, 0, 1, &obt, &hrows);
+                    } else {
+                        jumped = 1;
+                    }
+                    mrs.expose_native_find = 0;
+                    CHECK(jumped == 1, "FindNextRow(native) jumped=%d", jumped);
+                    CHECK(mrs.refs == refs_before, "FindNextRow(native) rf leak: before=%ld after=%ld", (long)refs_before, (long)mrs.refs);
+
+                    /* GetExactPosition throw inside GetData -> verify loc COM ref & HROW are released */
+                    IRowsetExactScroll_ *es = NULL;
+                    hr = IUnknown_QueryInterface(wrap, &IID_IRowsetExactScroll_, (void **)&es);
+                    CHECK(hr == S_OK && es != NULL, "QI IRowsetExactScroll hr=%lx", (unsigned long)hr);
+                    if (es) {
+                        ULONG_PTR pos = 0, total_rows = 0;
+                        refs_before = mrs.refs;
+                        mrs.jump_on_getdata = 1;
+                        jumped = 0;
+                        if (setjmp(g_ado_jmp) == 0) {
+                            (void)es->lpVtbl->GetExactPosition(es, 0, 0, NULL, &pos, &total_rows);
+                        } else {
+                            jumped = 1;
+                        }
+                        CHECK(jumped == 1, "GetExactPosition jumped=%d", jumped);
+                        CHECK(mrs.refs == refs_before, "GetExactPosition loc leak: before=%ld after=%ld", (long)refs_before, (long)mrs.refs);
+                        CHECK(mrs.active_hrows == 0, "GetExactPosition HROW leak: active_hrows=%ld", (long)mrs.active_hrows);
+                        es->lpVtbl->Release(es);
+                    }
+
                     /* Re-entrant self-release during AccTearOff::ReleaseAccessor */
                     rf->lpVtbl->Release(rf);
                     rf = NULL;
@@ -710,6 +816,43 @@ static void test_p4_com_h14p6d_3_6(void)
                 if (rf) rf->lpVtbl->Release(rf);
                 if (acc) acc->lpVtbl->Release(acc);
                 if (wrap) IUnknown_Release(wrap);
+            }
+            /* Re-entrant self-release during FindNextRow QI(IID_IRowsetFind_) & GetExactPosition GetRowsAt */
+            hr = rc->lpVtbl->put_Rowset(rc, (IUnknown *)&mrs);
+            CHECK(hr == S_OK, "put_Rowset #2 hr=%lx", (unsigned long)hr);
+            IUnknown *wrap2 = NULL;
+            hr = rc->lpVtbl->get_Rowset(rc, &wrap2);
+            if (hr == S_OK && wrap2) {
+                IRowsetFind_ *rf2 = NULL;
+                if (IUnknown_QueryInterface(wrap2, &IID_IRowsetFind_, (void **)&rf2) == S_OK && rf2) {
+                    rc->lpVtbl->put_Rowset(rc, NULL);
+                    IUnknown_Release(wrap2);
+                    wrap2 = NULL;
+                    mrs.drop_on_qi_find = (IUnknown *)rf2;
+                    ULONG_PTR obt2 = 0, *hrows2 = NULL;
+                    hr = rf2->lpVtbl->FindNextRow(rf2, 0, 0x9999, NULL, 3, 0, NULL, 0, 1, &obt2, &hrows2);
+                    CHECK(hr == (HRESULT)0x80040E00L /* DB_E_BADACCESSORHANDLE */,
+                          "FindNextRow QI self-release hr=%lx", (unsigned long)hr);
+                }
+                if (wrap2) IUnknown_Release(wrap2);
+            }
+            hr = rc->lpVtbl->put_Rowset(rc, (IUnknown *)&mrs);
+            CHECK(hr == S_OK, "put_Rowset #3 hr=%lx", (unsigned long)hr);
+            IUnknown *wrap3 = NULL;
+            hr = rc->lpVtbl->get_Rowset(rc, &wrap3);
+            if (hr == S_OK && wrap3) {
+                IRowsetExactScroll_ *es3 = NULL;
+                if (IUnknown_QueryInterface(wrap3, &IID_IRowsetExactScroll_, (void **)&es3) == S_OK && es3) {
+                    rc->lpVtbl->put_Rowset(rc, NULL);
+                    IUnknown_Release(wrap3);
+                    wrap3 = NULL;
+                    mrs.drop_on_getrowsat = (IUnknown *)es3;
+                    ULONG_PTR pos3 = 99, rows3 = 99;
+                    hr = es3->lpVtbl->GetExactPosition(es3, 0, 0, NULL, &pos3, &rows3);
+                    CHECK(hr == S_OK && rows3 == 0, "GetExactPosition self-release hr=%lx rows=%lu",
+                          (unsigned long)hr, (unsigned long)rows3);
+                }
+                if (wrap3) IUnknown_Release(wrap3);
             }
             rc->lpVtbl->put_Rowset(rc, NULL);
             rc->lpVtbl->Release(rc);

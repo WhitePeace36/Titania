@@ -213,17 +213,28 @@ template <class T> struct ImmRef {
     ImmRef(ImmRef &&o) noexcept : b(o.b) { o.b = nullptr; }
     ~ImmRef() { reset(); }
     ImmRef &operator=(const ImmRef &o) noexcept {
-        if (this != &o) { reset(); b = o.b; if (b) b->refs.fetch_add(1, std::memory_order_relaxed); }
+        if (this != &o) {
+            Box *nb = o.b;
+            if (nb) nb->refs.fetch_add(1, std::memory_order_relaxed);
+            reset();
+            b = nb;
+        }
         return *this;
     }
     ImmRef &operator=(ImmRef &&o) noexcept {
-        if (this != &o) { reset(); b = o.b; o.b = nullptr; }
+        if (this != &o) {
+            Box *nb = o.b;
+            o.b = nullptr;
+            reset();
+            b = nb;
+        }
         return *this;
     }
     ImmRef &operator=(std::nullptr_t) noexcept { reset(); return *this; }
     void reset() noexcept {
-        if (b && b->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete b;
+        Box *old = b;
         b = nullptr;
+        if (old && old->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete old;
     }
     const T *operator->() const noexcept { return &b->val; }
     const T &operator*() const noexcept { return b->val; }

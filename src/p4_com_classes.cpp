@@ -5001,8 +5001,10 @@ struct BmRowBuf_ {
 };
 static ULONG_PTR oledb_create_bm_accessor(IUnknown *raw)
 {
+    tt::CallRefs refs;
     IAccessor_ *acc = qi_guest<IAccessor_>(raw, IID_IAccessor_, {4});
     if (!acc) return 0;
+    hold_com_safe(refs, acc);
     DBBINDING_ b{};
     b.iOrdinal = 0;
     b.obValue = offsetof(BmRowBuf_, val);
@@ -5014,7 +5016,6 @@ static ULONG_PTR oledb_create_bm_accessor(IUnknown *raw)
     b.wType = 3 /* DBTYPE_I4 */;
     ULONG_PTR hacc = 0;
     { tt::AppCall app; acc->CreateAccessor(2 /* DBACCESSOR_ROWDATA */, 1, &b, 0, &hacc, nullptr); }
-    tt::com_release_safe(acc);
     return hacc;
 }
 
@@ -5087,9 +5088,10 @@ class ADORowsetWrapperObj final : public tt::Com<ADORowsetWrapperObj, IRowsetExa
         else { drop = a; a = bm_acc_; }
         pthread_mutex_unlock(&mu_);
         if (drop && in && in->ptr) {
+            tt::CallRefs refs;
             if (IAccessor_ *ia = qi_guest<IAccessor_>(in->ptr, IID_IAccessor_, {6})) {
+                hold_com_safe(refs, ia);
                 { tt::AppCall app; ia->ReleaseAccessor(drop, nullptr); }
-                tt::com_release_safe(ia);
             }
         }
         return a;
@@ -5108,11 +5110,14 @@ class ADORowsetWrapperObj final : public tt::Com<ADORowsetWrapperObj, IRowsetExa
             if (hacc == 0) return DB_E_BADACCESSORHANDLE_;
             if (!obt || !tt_mem_writable(obt, sizeof(ULONG_PTR)) || !hrows || !tt_mem_writable(hrows, sizeof(ULONG_PTR *)))
                 return E_INVALIDARG;
+            tt::CallRefs refs;
+            w_->AddRef();
+            refs.hold(w_);
             if (w_->inner_ && w_->inner_->ptr) {
                 if (IRowsetFind_ *rf = qi_guest<IRowsetFind_>(w_->inner_->ptr, IID_IRowsetFind_, {3})) {
+                    hold_com_safe(refs, rf);
                     HRESULT hr;
                     { tt::AppCall app; hr = rf->FindNextRow(ch, hacc, val, op, cbBm, bm, off, cRows, obt, hrows); }
-                    tt::com_release_safe(rf);
                     return hr;
                 }
             }
@@ -5126,10 +5131,6 @@ class ADORowsetWrapperObj final : public tt::Com<ADORowsetWrapperObj, IRowsetExa
             if (!val || !tt_mem_readable(val, sizeof(VARIANT))) return E_INVALIDARG;
             VARIANT find_v{};
             memcpy(&find_v, val, sizeof(VARIANT));
-
-            tt::CallRefs refs;
-            w_->AddRef();
-            refs.hold(w_);
 
             IRowset_ *rs = w_->qi_rowset({3, 4, 5, 6});
             if (!rs) { *obt = 0; return DB_S_ENDOFROWSET_; }
@@ -5348,9 +5349,10 @@ public:
     ~ADORowsetWrapperObj()
     {
         if (bm_acc_ && inner_ && inner_->ptr) {
+            tt::CallRefs refs;
             if (IAccessor_ *ia = qi_guest<IAccessor_>(inner_->ptr, IID_IAccessor_, {6})) {
+                hold_com_safe(refs, ia);
                 { tt::AppCall app; ia->ReleaseAccessor(bm_acc_, nullptr); }
-                tt::com_release_safe(ia);
             }
             bm_acc_ = 0;
         }
@@ -5375,50 +5377,68 @@ public:
     }
     HRESULT WINAPI AddRefRows(ULONG_PTR c, const ULONG_PTR r[], DWORD rc[], DWORD st[]) override
     {
+        tt::CallRefs refs;
         IRowset_ *p = qi_rowset({3}); if (!p) return E_NOINTERFACE;
-        HRESULT hr; { tt::AppCall app; hr = p->AddRefRows(c, r, rc, st); } tt::com_release_safe(p); return hr;
+        hold_com_safe(refs, p);
+        HRESULT hr; { tt::AppCall app; hr = p->AddRefRows(c, r, rc, st); } return hr;
     }
     HRESULT WINAPI GetData(ULONG_PTR hRow, ULONG_PTR hAcc, void *d) override
     {
+        tt::CallRefs refs;
         IRowset_ *p = qi_rowset({4}); if (!p) return E_NOINTERFACE;
-        HRESULT hr; { tt::AppCall app; hr = p->GetData(hRow, hAcc, d); } tt::com_release_safe(p); return hr;
+        hold_com_safe(refs, p);
+        HRESULT hr; { tt::AppCall app; hr = p->GetData(hRow, hAcc, d); } return hr;
     }
     HRESULT WINAPI GetNextRows(ULONG_PTR h, intptr_t off, intptr_t c, ULONG_PTR *obt, ULONG_PTR **hr_out) override
     {
+        tt::CallRefs refs;
         IRowset_ *p = qi_rowset({5}); if (!p) return E_NOINTERFACE;
-        HRESULT hr; { tt::AppCall app; hr = p->GetNextRows(h, off, c, obt, hr_out); } tt::com_release_safe(p); return hr;
+        hold_com_safe(refs, p);
+        HRESULT hr; { tt::AppCall app; hr = p->GetNextRows(h, off, c, obt, hr_out); } return hr;
     }
     HRESULT WINAPI ReleaseRows(ULONG_PTR c, const ULONG_PTR r[], DWORD opt[], DWORD rc[], DWORD st[]) override
     {
+        tt::CallRefs refs;
         IRowset_ *p = qi_rowset({6}); if (!p) return E_NOINTERFACE;
-        HRESULT hr; { tt::AppCall app; hr = p->ReleaseRows(c, r, opt, rc, st); } tt::com_release_safe(p); return hr;
+        hold_com_safe(refs, p);
+        HRESULT hr; { tt::AppCall app; hr = p->ReleaseRows(c, r, opt, rc, st); } return hr;
     }
     HRESULT WINAPI RestartPosition(ULONG_PTR h) override
     {
+        tt::CallRefs refs;
         IRowset_ *p = qi_rowset({7}); if (!p) return E_NOINTERFACE;
-        HRESULT hr; { tt::AppCall app; hr = p->RestartPosition(h); } tt::com_release_safe(p); return hr;
+        hold_com_safe(refs, p);
+        HRESULT hr; { tt::AppCall app; hr = p->RestartPosition(h); } return hr;
     }
     HRESULT WINAPI Compare(ULONG_PTR h, ULONG_PTR cb1, const BYTE *b1, ULONG_PTR cb2, const BYTE *b2, DWORD *cmp) override
     {
+        tt::CallRefs refs;
         IRowsetLocate_ *p = qi_locate({8}); if (!p) return E_NOINTERFACE;
-        HRESULT hr; { tt::AppCall app; hr = p->Compare(h, cb1, b1, cb2, b2, cmp); } tt::com_release_safe(p); return hr;
+        hold_com_safe(refs, p);
+        HRESULT hr; { tt::AppCall app; hr = p->Compare(h, cb1, b1, cb2, b2, cmp); } return hr;
     }
     HRESULT WINAPI GetRowsAt(ULONG_PTR h1, ULONG_PTR h2, ULONG_PTR cb, const BYTE *bm, intptr_t off, intptr_t c,
                              ULONG_PTR *obt, ULONG_PTR **hr_out) override
     {
+        tt::CallRefs refs;
         IRowsetLocate_ *p = qi_locate({9}); if (!p) return E_NOINTERFACE;
-        HRESULT hr; { tt::AppCall app; hr = p->GetRowsAt(h1, h2, cb, bm, off, c, obt, hr_out); } tt::com_release_safe(p); return hr;
+        hold_com_safe(refs, p);
+        HRESULT hr; { tt::AppCall app; hr = p->GetRowsAt(h1, h2, cb, bm, off, c, obt, hr_out); } return hr;
     }
     HRESULT WINAPI GetRowsByBookmark(ULONG_PTR h, ULONG_PTR c, const ULONG_PTR cb[], const BYTE *bm[],
                                      ULONG_PTR hr_out[], DWORD st[]) override
     {
+        tt::CallRefs refs;
         IRowsetLocate_ *p = qi_locate({10}); if (!p) return E_NOINTERFACE;
-        HRESULT hr; { tt::AppCall app; hr = p->GetRowsByBookmark(h, c, cb, bm, hr_out, st); } tt::com_release_safe(p); return hr;
+        hold_com_safe(refs, p);
+        HRESULT hr; { tt::AppCall app; hr = p->GetRowsByBookmark(h, c, cb, bm, hr_out, st); } return hr;
     }
     HRESULT WINAPI Hash(ULONG_PTR h, ULONG_PTR c, const ULONG_PTR cb[], const BYTE *bm[], ULONG_PTR hv[], DWORD st[]) override
     {
+        tt::CallRefs refs;
         IRowsetLocate_ *p = qi_locate({11}); if (!p) return E_NOINTERFACE;
-        HRESULT hr; { tt::AppCall app; hr = p->Hash(h, c, cb, bm, hv, st); } tt::com_release_safe(p); return hr;
+        hold_com_safe(refs, p);
+        HRESULT hr; { tt::AppCall app; hr = p->Hash(h, c, cb, bm, hv, st); } return hr;
     }
     HRESULT WINAPI GetApproximatePosition(ULONG_PTR h, ULONG_PTR cb, const BYTE *bm, ULONG_PTR *pos, ULONG_PTR *rows) override
     {
@@ -5428,8 +5448,10 @@ public:
                                   ULONG_PTR *obt, ULONG_PTR **hr_out) override
     {
         if (inner_ && inner_->ptr) {
+            tt::CallRefs refs;
             if (IRowsetScroll_ *p = qi_guest<IRowsetScroll_>(inner_->ptr, IID_IRowsetScroll_, {13})) {
-                HRESULT hr; { tt::AppCall app; hr = p->GetRowsAtRatio(h1, h2, num, den, c, obt, hr_out); } tt::com_release_safe(p); return hr;
+                hold_com_safe(refs, p);
+                HRESULT hr; { tt::AppCall app; hr = p->GetRowsAtRatio(h1, h2, num, den, c, obt, hr_out); } return hr;
             }
         }
         return E_NOINTERFACE;
@@ -5448,12 +5470,30 @@ public:
             if (rows) *rows = cached;
             return S_OK;
         }
+        struct PosRowGuard {
+            IRowsetLocate_ *loc;
+            ULONG_PTR hrow;
+        } pg{ nullptr, 0 };
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
         IRowsetLocate_ *loc = qi_locate({4, 6, 9});
         if (!loc) {
             if (pos) *pos = 0;
             if (rows) *rows = 0;
             return S_OK;
         }
+        hold_com_safe(refs, loc);
+        pg.loc = loc;
+        refs.hold(&pg, [](void *p) {
+            auto *g = static_cast<PosRowGuard *>(p);
+            if (g->hrow) {
+                ULONG_PTR hr_v = g->hrow;
+                g->hrow = 0;
+                tt::AppCall app;
+                g->loc->ReleaseRows(1, &hr_v, nullptr, nullptr, nullptr);
+            }
+        });
         ULONG_PTR bm_acc = ensure_bm_acc();
         BYTE first_bm = 1 /* DBBMK_FIRST */;
         int32_t cur_bm = 0;
@@ -5470,16 +5510,19 @@ public:
                     : loc->GetRowsAt(0, ch, sizeof(cur_bm), (const BYTE *)&cur_bm, 1, 1, &got, &rgh);
             }
             if (hr < 0 || got == 0) break;
+            if (!rgh || !tt_mem_readable(rgh, sizeof(ULONG_PTR))) break;
+            ULONG_PTR cur_hrow = rgh[0];
+            pg.hrow = cur_hrow;
             total += got;
             if (bm_acc) {
                 BmRowBuf_ bbuf{};
-                { tt::AppCall app; loc->GetData(rgh[0], bm_acc, &bbuf); }
+                { tt::AppCall app; loc->GetData(cur_hrow, bm_acc, &bbuf); }
                 cur_bm = bbuf.val;
             }
+            pg.hrow = 0;
             { tt::AppCall app; loc->ReleaseRows(got, rgh, nullptr, nullptr, nullptr); }
             if (!bm_acc) break;
         }
-        tt::com_release_safe(loc);
         pthread_mutex_lock(&mu_);
         cached_rows_valid_ = true;
         cached_rows_ = total;
@@ -6501,8 +6544,10 @@ public:
             if (ah) ah->refs_to_drop = 2;
             ULONG_PTR new_hrow = 0;
             { tt::AppCall app; hr = upd->InsertRow(ch, hacc, nullptr, &new_hrow); }
+            if (ah) ah->refs_to_drop = 1;
+            { tt::AppCall app; ia->ReleaseAccessor(hacc, &rc); }
             if (ah) ah->refs_to_drop = 0;
-            { tt::AppCall app; ia->ReleaseAccessor(hacc, &rc); ia->ReleaseAccessor(hacc, &rc); }
+            { tt::AppCall app; ia->ReleaseAccessor(hacc, &rc); }
             if (hr >= 0) {
                 RawHrowHold *hh = hold_raw_hrow(refs, raw->ptr, new_hrow);
                 if (had_hr && old_hr) {
@@ -7002,8 +7047,10 @@ public:
             { tt::AppCall app; ia->AddRefAccessor(hacc, &rc); }
             if (ah) ah->refs_to_drop = 2;
             { tt::AppCall app; hr = upd->SetData(hrow, hacc, &val_arg); }
+            if (ah) ah->refs_to_drop = 1;
+            { tt::AppCall app; ia->ReleaseAccessor(hacc, &rc); }
             if (ah) ah->refs_to_drop = 0;
-            { tt::AppCall app; ia->ReleaseAccessor(hacc, &rc); ia->ReleaseAccessor(hacc, &rc); }
+            { tt::AppCall app; ia->ReleaseAccessor(hacc, &rc); }
         }
         return hr;
     }
