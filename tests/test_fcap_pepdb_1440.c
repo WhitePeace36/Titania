@@ -586,6 +586,70 @@ static void test_s2_msi(const WCHAR *tmp_dir)
         }
         DeleteFileW(strm_path);
     }
+
+    /* 2d: Review R1 Finding #2 regression: commit a >64 MiB fd-backed stream into _Streams and read it back */
+    typedef UINT (WINAPI *pOpenViewW)(DWORD, LPCWSTR, DWORD *);
+    typedef UINT (WINAPI *pViewExec)(DWORD, DWORD);
+    typedef UINT (WINAPI *pViewFetch)(DWORD, DWORD *);
+    typedef UINT (WINAPI *pRecSetStrW)(DWORD, UINT, LPCWSTR);
+    pOpenViewW fnOpenView = (pOpenViewW)(void *)GetProcAddress(hMsi, "MsiDatabaseOpenViewW");
+    pViewExec fnExec = (pViewExec)(void *)GetProcAddress(hMsi, "MsiViewExecute");
+    pViewFetch fnFetch = (pViewFetch)(void *)GetProcAddress(hMsi, "MsiViewFetch");
+    pRecSetStrW fnSetStr = (pRecSetStrW)(void *)GetProcAddress(hMsi, "MsiRecordSetStringW");
+    CHECK(fnOpenView && fnExec && fnFetch && fnSetStr && fnCommit, "msi view exports for R1 #2");
+    if (fnOpenView && fnExec && fnFetch && fnSetStr && fnCommit) {
+        WCHAR s65_path[MAX_PATH], cdb_path[MAX_PATH];
+        swprintf(s65_path, MAX_PATH, L"%sfcap_s65.bin", tmp_dir);
+        swprintf(cdb_path, MAX_PATH, L"%sfcap_s65_commit.msi", tmp_dir);
+        const uint64_t sz65 = 65ULL * 1024ULL * 1024ULL;
+        HANDLE hf = create_temp_file(s65_path);
+        CHECK(hf != INVALID_HANDLE_VALUE, "create 65m stream file");
+        if (hf != INVALID_HANDLE_VALUE) {
+            CHECK(write_at(hf, 0, "STHEAD65", 8), "write 65m head");
+            CHECK(write_at(hf, sz65 - 8, "STTAIL65", 8), "write 65m tail");
+            CloseHandle(hf);
+            DWORD hDb = 0, hView = 0, hRec = fnCreateRec(2);
+            CHECK(fnOpenDb(cdb_path, (LPCWSTR)(uintptr_t)3 /* CREATE */, &hDb) == ERROR_SUCCESS && hDb && hRec,
+                  "R1#2 create db");
+            if (hDb && hRec) {
+                CHECK(fnSetStr(hRec, 1, L"Big65") == ERROR_SUCCESS, "R1#2 set name");
+                CHECK(fnSetStream(hRec, 2, s65_path) == ERROR_SUCCESS, "R1#2 set 65m stream");
+                CHECK(fnOpenView(hDb, L"INSERT INTO `_Streams` (`Name`, `Data`) VALUES (?, ?)", &hView) == ERROR_SUCCESS,
+                      "R1#2 open insert view");
+                if (hView) {
+                    CHECK(fnExec(hView, hRec) == ERROR_SUCCESS, "R1#2 exec insert");
+                    fnClose(hView);
+                }
+                CHECK(fnCommit(hDb) == ERROR_SUCCESS, "R1#2 commit 65m fd-backed stream");
+                fnClose(hDb);
+                fnClose(hRec);
+
+                /* Reopen read-only and verify committed stream size + head */
+                DWORD hDb2 = 0, hView2 = 0, hOut = 0;
+                CHECK(fnOpenDb(cdb_path, (LPCWSTR)(uintptr_t)0 /* READONLY */, &hDb2) == ERROR_SUCCESS && hDb2,
+                      "R1#2 reopen committed db");
+                if (hDb2) {
+                    if (fnOpenView(hDb2, L"SELECT `Data` FROM `_Streams` WHERE `Name`='Big65'", &hView2) == ERROR_SUCCESS) {
+                        if (fnExec(hView2, 0) == ERROR_SUCCESS && fnFetch(hView2, &hOut) == ERROR_SUCCESS && hOut) {
+                            UINT got_sz = fnDataSize(hOut, 1);
+                            CHECK(got_sz == (UINT)sz65, "R1#2 committed stream size=%u (expected %u)", got_sz, (UINT)sz65);
+                            char hb[16] = { 0 };
+                            DWORD hr = 8;
+                            CHECK(fnReadStream(hOut, 1, hb, &hr) == ERROR_SUCCESS && hr == 8 && memcmp(hb, "STHEAD65", 8) == 0,
+                                  "R1#2 committed stream head");
+                            fnClose(hOut);
+                        } else {
+                            CHECK(0, "R1#2 fetch Big65 failed");
+                        }
+                        fnClose(hView2);
+                    }
+                    fnClose(hDb2);
+                }
+            }
+            DeleteFileW(cdb_path);
+            DeleteFileW(s65_path);
+        }
+    }
 }
 
 /* ---------------- 3. SIB-FCAP-7: cryptui.cpp ---------------- */

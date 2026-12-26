@@ -245,14 +245,16 @@ struct MsiFdBacking final : cfb::Backing {
 
 Storage::~Storage()
 {
-    if (bk && bk != mem.get()) { delete bk; bk = nullptr; }
+    if (bk && bk != mem.get()) delete bk;
+    bk = nullptr;
     if (map) munmap((void *)map, map_size);
     if (fd >= 0) close(fd);
 }
 
 bool Storage::open(const char *path)
 {
-    if (bk && bk != mem.get()) { delete bk; bk = nullptr; }
+    if (bk && bk != mem.get()) delete bk;
+    bk = nullptr;
     mem.reset();
     if (map) { munmap((void *)map, map_size); map = nullptr; map_size = 0; }
     if (fd >= 0) { close(fd); fd = -1; }
@@ -276,7 +278,8 @@ bool Storage::open(const char *path)
 }
 bool Storage::open_mem(const uint8_t *data, size_t size)
 {
-    if (bk && bk != mem.get()) { delete bk; bk = nullptr; }
+    if (bk && bk != mem.get()) delete bk;
+    bk = nullptr;
     mem.reset();
     if (map) { munmap((void *)map, map_size); map = nullptr; map_size = 0; }
     if (fd >= 0) { close(fd); fd = -1; }
@@ -284,6 +287,29 @@ bool Storage::open_mem(const uint8_t *data, size_t size)
     mem.reset(new (std::nothrow) cfb::MemBacking(data, size));
     if (!mem) return false;
     return cfb::File::open(mem.get(), false) >= 0;
+}
+
+static bool storage_open_blob(Storage &s, const Blob *b)
+{
+    if (!b) return false;
+    int bfd = -1;
+    uint64_t bsz = 0;
+    if (b->data.empty() && blob_fd_info(b, &bfd, &bsz)) {
+        if (s.bk && s.bk != s.mem.get()) delete s.bk;
+        s.bk = nullptr;
+        s.mem.reset();
+        if (s.map) { munmap((void *)s.map, s.map_size); s.map = nullptr; s.map_size = 0; }
+        if (s.fd >= 0) { close(s.fd); s.fd = -1; }
+        if (bsz < 512) return false;
+        uint8_t hdr[32];
+        static const uint8_t cfb_magic[8] = { 0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1 };
+        if (!tt_pread_all(bfd, hdr, sizeof hdr, 0) || memcmp(hdr, cfb_magic, sizeof cfb_magic) != 0) return false;
+        if (rd16(hdr + 0x1A) == 3u && bsz > (2ULL << 30)) return false;
+        auto *fb = new (std::nothrow) MsiFdBacking(bfd, bsz);
+        if (!fb || s.cfb::File::open(fb, false) < 0) { delete fb; s.bk = nullptr; return false; }
+        return true;
+    }
+    return s.open_mem(b->data.data(), b->data.size());
 }
 
 bool Storage::detach()
@@ -334,8 +360,11 @@ static bool copy_cfb_children(cfb::File &dst, uint32_t dst_parent, const Storage
     return true;
 }
 
-bool storage_image(cfb::VecBacking &img, const std::vector<std::pair<ustr, const std::vector<uint8_t> *>> &streams, const uint8_t clsid[16],
-                   const std::vector<SubStorageSpec> *substorages)
+struct FdStreamSpec { ustr name; int fd; uint64_t size; };
+
+static bool storage_image_ex(cfb::VecBacking &img, const std::vector<std::pair<ustr, const std::vector<uint8_t> *>> &streams,
+                             const uint8_t clsid[16], const std::vector<SubStorageSpec> *substorages,
+                             const std::vector<FdStreamSpec> *fd_streams)
 {
     cfb::File f;
     if (f.create(&img, 3) < 0) return false;
@@ -343,6 +372,20 @@ bool storage_image(cfb::VecBacking &img, const std::vector<std::pair<ustr, const
         uint32_t i;
         if (f.create(0, s.first, cfb::T_STREAM, &i) < 0) return false;
         if (!s.second->empty() && f.write(i, 0, s.second->data(), s.second->size()) < 0) return false;
+    }
+    if (fd_streams) {
+        uint8_t chunk[65536];
+        for (const auto &fs : *fd_streams) {
+            uint32_t i;
+            if (f.create(0, fs.name, cfb::T_STREAM, &i) < 0) return false;
+            uint64_t off = 0;
+            while (off < fs.size) {
+                size_t want = (size_t)std::min<uint64_t>(sizeof chunk, fs.size - off);
+                if (!tt_pread_all(fs.fd, chunk, want, off)) return false;
+                if (f.write(i, off, chunk, want) < 0) return false;
+                off += want;
+            }
+        }
     }
     if (substorages) {
         for (const auto &sub : *substorages) {
@@ -358,6 +401,12 @@ bool storage_image(cfb::VecBacking &img, const std::vector<std::pair<ustr, const
     is.clsid = clsid;
     if (clsid && f.set_info(0, is) < 0) return false;
     return f.flush() >= 0;
+}
+
+bool storage_image(cfb::VecBacking &img, const std::vector<std::pair<ustr, const std::vector<uint8_t> *>> &streams, const uint8_t clsid[16],
+                   const std::vector<SubStorageSpec> *substorages)
+{
+    return storage_image_ex(img, streams, clsid, substorages, nullptr);
 }
 bool storage_write(const ustr &win_path, const std::vector<std::pair<ustr, const std::vector<uint8_t> *>> &streams, const uint8_t clsid[16])
 {
@@ -1413,11 +1462,18 @@ UINT Database::commit()
     }
     /* user streams, summary information */
     std::vector<std::shared_ptr<Blob>> keep;
+    std::vector<FdStreamSpec> fd_streams;
     for (auto &n : stream_names()) {
         auto b = stream(n);
         if (!b) continue;
         keep.push_back(b);
-        out.push_back({ stream_encode(n, false), b->data });
+        int bfd = -1;
+        uint64_t bsz = 0;
+        if (b->data.empty() && blob_fd_info(b.get(), &bfd, &bsz)) {
+            fd_streams.push_back({ stream_encode(n, false), bfd, bsz });
+        } else {
+            out.push_back({ stream_encode(n, false), b->data });
+        }
     }
     if (suminfo && !suminfo->props.empty()) out.push_back({ SUMINFO_NAME, suminfo->save() });
     std::vector<std::pair<ustr, const std::vector<uint8_t> *>> list;
@@ -1429,7 +1485,7 @@ UINT Database::commit()
         if (it != new_storages.end()) {
             std::unique_ptr<Storage> s(new (std::nothrow) Storage());
             if (!s) return 14 /* ERROR_OUTOFMEMORY */;
-            if (!it->second || !s->open_mem(it->second->data.data(), it->second->data.size())) return E_FUNCTION_FAILED;
+            if (!storage_open_blob(*s, it->second.get())) return E_FUNCTION_FAILED;
             subs.push_back({ n, s.get(), 0 });
             opened_subs.push_back(std::move(s));
         } else {
@@ -1438,7 +1494,8 @@ UINT Database::commit()
         }
     }
     cfb::VecBacking img;
-    if (!storage_image(img, list, clsid, subs.empty() ? nullptr : &subs)) return E_FUNCTION_FAILED;
+    if (!storage_image_ex(img, list, clsid, subs.empty() ? nullptr : &subs, fd_streams.empty() ? nullptr : &fd_streams))
+        return E_FUNCTION_FAILED;
     out.clear(); keep.clear();   /* (memory: the old file is read next) */
     if (!save(img)) return E_FUNCTION_FAILED;
     dirty = false;
@@ -2343,7 +2400,7 @@ UINT sql_execute_locked(Database *db, Query &q, const Record *params, std::vecto
             for (const auto &kv : db->ext_streams)
                 if (ieq(kv.first, name) || ieq(stream_encode(kv.first, false), name)) return E_FUNCTION_FAILED;
             Storage sub;
-            if (!sub.open_mem(b->data.data(), b->data.size())) return E_FUNCTION_FAILED;
+            if (!storage_open_blob(sub, b.get())) return E_FUNCTION_FAILED;
             db->set_storage(name, b);
             return ERROR_SUCCESS;
         }
@@ -2696,7 +2753,7 @@ UINT view_modify(View *v, int mode, Record *rec)
             for (const auto &kv : db->ext_streams)
                 if (ieq(kv.first, name) || ieq(stream_encode(kv.first, false), name)) return E_FUNCTION_FAILED;
             Storage sub;
-            if (!sub.open_mem(b->data.data(), b->data.size())) return E_FUNCTION_FAILED;
+            if (!storage_open_blob(sub, b.get())) return E_FUNCTION_FAILED;
             db->set_storage(name, b);
             return ERROR_SUCCESS;
         }

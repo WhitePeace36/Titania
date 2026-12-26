@@ -4931,17 +4931,22 @@ static bool copy_host_file_atomic(const std::string &src_path, const std::string
     out_err = write_file_atomic_fn(dst_path, [&](int dst_fd) -> int {
         BYTE buf[65536];
         uint64_t off = 0;
+        auto trunc_eof = [&]() -> int {
+            int r;
+            do { r = ftruncate(dst_fd, (off_t)fsz); } while (r < 0 && errno == EINTR);
+            return r == 0 ? 0 : errno;
+        };
         while (off < fsz) {
             uint64_t data_end = fsz;
             if (try_sparse) {
                 off_t d = lseek(src_fd, (off_t)off, SEEK_DATA);
                 if (d < 0) {
                     if (errno == ENXIO) {
-                        return ftruncate(dst_fd, (off_t)fsz) == 0 ? 0 : errno;
+                        return trunc_eof();
                     }
                     try_sparse = false;
                 } else if ((uint64_t)d >= fsz) {
-                    return ftruncate(dst_fd, (off_t)fsz) == 0 ? 0 : errno;
+                    return trunc_eof();
                 } else {
                     if ((uint64_t)d > off) {
                         if (lseek(dst_fd, d, SEEK_SET) < 0) return errno;

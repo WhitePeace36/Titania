@@ -1393,13 +1393,14 @@ static WINAPI BOOL tt_CryptUIWizDigitalSign(DWORD dwFlags, HWND hwndParent, cons
     DWORD sig_len = 0;
     if (subj_fd_guard.fd >= 0) {
         /* Stream-sign arbitrarily large files in 64 KiB chunks via detached CryptMsg encoding */
-        struct SIGNER_ENC_V1_ {
+        struct SIGNER_ENC_ {
             DWORD cbSize; cr::CERT_INFO *pCertInfo; ULONG_PTR hCryptProv; DWORD dwKeySpec;
             cr::ALGID HashAlgorithm; void *pvHashAuxInfo;
             DWORD cAuthAttr; cr::ATTR *rgAuthAttr; DWORD cUnauthAttr; cr::ATTR *rgUnauthAttr;
+            cr::CERT_ID SignerId; cr::ALGID HashEncryptionAlgorithm; void *pvHashEncryptionAuxInfo;
         };
         struct SIGNED_ENC_V1_ {
-            DWORD cbSize, cSigners; SIGNER_ENC_V1_ *rgSigners;
+            DWORD cbSize, cSigners; SIGNER_ENC_ *rgSigners;
             DWORD cCertEncoded; cr::BLOB *rgCertEncoded;
             DWORD cCrlEncoded; cr::BLOB *rgCrlEncoded;
         };
@@ -1420,8 +1421,8 @@ static WINAPI BOOL tt_CryptUIWizDigitalSign(DWORD dwFlags, HWND hwndParent, cons
             DWORD spec = 0;
             BOOL free_prov = FALSE;
             if (pAcq(signer, 1u /* CRYPT_ACQUIRE_CACHE_FLAG */ | 0x10000u /* ALLOW_NCRYPT */, nullptr, &prov, &spec, &free_prov)) {
-                SIGNER_ENC_V1_ se{};
-                se.cbSize = sizeof(se);
+                SIGNER_ENC_ se{};
+                se.cbSize = (DWORD)offsetof(SIGNER_ENC_, SignerId);
                 se.pCertInfo = signer->pCertInfo;
                 se.hCryptProv = prov;
                 se.dwKeySpec = spec;
