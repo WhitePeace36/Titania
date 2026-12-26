@@ -1106,10 +1106,10 @@ static WINAPI NTSTATUS tt_LdrCreateOutOfProcessImage(ULONG flags, HANDLE process
     size_t hdr_sz = pe.size_of_headers ? (size_t)pe.size_of_headers : (pe.sections_off + (size_t)pe.num_sections * 40);
     if (hdr_sz > img_size) hdr_sz = img_size;
     if (hdr_sz > 1024u * 1024u) hdr_sz = 1024u * 1024u;
-    if (!tt_probe_read_range(base, hdr_sz, &pst)) return ST_INVALID_IMAGE_FORMAT;
-    uint8_t *copy = (uint8_t *)malloc(hdr_sz);
+    if (!hdr_sz || !tt_probe_read_range(base, hdr_sz, &pst)) return ST_INVALID_IMAGE_FORMAT;
+    uint8_t *copy = (uint8_t *)tt_heap_alloc(hdr_sz, false);
     if (!copy) return ST_NO_MEMORY;
-    if (!tt_peek_copy(copy, base, hdr_sz)) { free(copy); return ST_INVALID_IMAGE_FORMAT; }
+    if (!tt_peek_copy(copy, base, hdr_sz)) { tt_heap_free(copy); return ST_INVALID_IMAGE_FORMAT; }
     { tt::ScopedLock l(g_oop_img_lock); g_oop_img_bufs.insert(copy); }
 
     memset(image, 0, sizeof(*image));
@@ -1130,7 +1130,7 @@ static WINAPI void tt_LdrDestroyOutOfProcessImage(LDR_OUT_OF_PROCESS_IMAGE_ *ima
     if (buf && buf != image->HeadersBuffer.StaticBuffer) {
         bool owned = false;
         { tt::ScopedLock l(g_oop_img_lock); owned = (g_oop_img_bufs.erase(buf) != 0); }
-        if (owned) free(buf);
+        if (owned) tt_heap_free(buf);
     }
     memset(image, 0, sizeof(*image));
 }

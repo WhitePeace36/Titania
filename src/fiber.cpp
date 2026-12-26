@@ -257,8 +257,6 @@ static __attribute__((noinline, cold)) void fiber_park_sys32_after(
             tt_syscall_fiber_park(-1);
             if (park->prev_sys_cur) tt_syscall_stack_restore(park->prev_sys_cur, park->lowered_sys_cur);
             tt_syscall_stack_unwind(park->cur_sp);
-            if (__builtin_expect(fiber_park_pending(), 0))
-                tt_fiber_reclaim_parked(resumed);
         } else {
             pthread_mutex_lock(&conv_fiber_lock);
             held_parks.push_back({ park->owner_serial, resumed->serial, from,
@@ -266,9 +264,9 @@ static __attribute__((noinline, cold)) void fiber_park_sys32_after(
             __atomic_store_n(&held_park_pending, (uint32_t)held_parks.size(), __ATOMIC_RELEASE);
             pthread_mutex_unlock(&conv_fiber_lock);
         }
-    } else if (__builtin_expect(fiber_park_pending(), 0)) {
-        tt_fiber_reclaim_parked(resumed);
     }
+    if (__builtin_expect(fiber_park_pending(), 0))
+        tt_fiber_reclaim_parked(resumed);
 }
 #endif
 

@@ -2150,12 +2150,12 @@ static void wow64_twin_merge(const char *prefix)
     for (const std::string &e : m.left) tt_log("prefix:   kept in %s: %s\n", where, e.c_str());
     if (err) {
         tt_log("prefix: %s and %s are both there (%s); not tried again (remove %s to retry)\n", tdir.c_str(), kdir.c_str(), strerror(err), lock.c_str());
-        if (ftruncate(lfd, 0) == 0) {
+        if (TEMP_FAILURE_RETRY(ftruncate(lfd, 0)) == 0) {
             ssize_t pw;
             do { pw = pwrite(lfd, id, strlen(id), 0); } while (pw < 0 && errno == EINTR);
             (void)pw;
         }
-    } else if (hl > 0 && ftruncate(lfd, 0)) {}
+    } else if (hl > 0 && TEMP_FAILURE_RETRY(ftruncate(lfd, 0))) {}
 }
 
 /* the prefix's path as given: TITANIA_PREFIX, unset or empty the default (review 117 L7: one lookup for prefix_init,

@@ -13,6 +13,7 @@
  *   securemem  RtlRegisterSecureMemoryCacheCallback, RtlFlushSecureMemoryCache
  */
 #include "titania.h"
+#include "frame_trace.h"
 #include "util/wow64_mirror.h"
 #include "util/win_id.h"
 #include "util/guest_copy.h"
@@ -23,6 +24,7 @@
 #include "nt_hook_call.h"
 #include <algorithm>
 #include <deque>
+#include <linux/futex.h>
 #include <memory>
 #include <pthread.h>
 #include <sched.h>
@@ -30,6 +32,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <string>
+#include <sys/syscall.h>
 #include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
@@ -390,7 +393,7 @@ static_assert(offsetof(RTL_HEAP_TAG_INFO_, BytesAllocated) == 8, "RTL_HEAP_TAG_I
 static_assert(sizeof(RTL_HEAP_TAG_INFO_) == (TT_64 ? 16 : 12), "RTL_HEAP_TAG_INFO size");
 
 struct HeapTagRecord {
-    WCHAR name[25]; /* Windows MAX_PATH_TAG_NAME = 24 chars + NUL */
+    WCHAR *guest_name; /* guest heap buffer (25 WCHARs: 24 chars + NUL) */
     ULONG allocs;
     ULONG frees;
     SIZE_T bytes;
@@ -553,16 +556,37 @@ static WINAPI ULONG tt_RtlCreateTagHeap(HANDLE heap, ULONG flags, const WCHAR *t
         names.push_back(prefix.empty() ? u"Tag" : prefix);
     }
 
-    tt::ScopedLock l(g_heap_extra_lock);
-    HeapTagTable &tbl = g_heap_tags[heap];
-    if (tbl.tags.size() + names.size() > 0x0FFFu) return 0;
-    ULONG first_index = (ULONG)(tbl.tags.size() + 1);
+    /* Pre-allocate guest tag strings outside g_heap_extra_lock (avoids lock-order inversion with process heap). */
+    std::vector<HeapTagRecord> added;
+    added.reserve(names.size());
     for (const auto &nm : names) {
+        WCHAR *gstr = (WCHAR *)tt_heap_alloc(25u * sizeof(WCHAR), true);
+        if (!gstr) {
+            for (auto &a : added) tt_heap_free(a.guest_name);
+            return 0;
+        }
+        size_t copy_n = nm.size() > 24u ? 24u : nm.size();
+        if (copy_n) memcpy(gstr, nm.data(), copy_n * sizeof(WCHAR));
+        gstr[copy_n] = 0;
         HeapTagRecord rec = {};
-        size_t copy_n = nm.size() > 24 ? 24 : nm.size();
-        if (copy_n) memcpy(rec.name, nm.data(), copy_n * sizeof(WCHAR));
-        rec.name[copy_n] = 0;
-        tbl.tags.push_back(rec);
+        rec.guest_name = gstr;
+        added.push_back(rec);
+    }
+
+    ULONG first_index = 0;
+    bool ok = false;
+    {
+        tt::ScopedLock l(g_heap_extra_lock);
+        HeapTagTable &tbl = g_heap_tags[heap];
+        if (tbl.tags.size() + added.size() <= 0x0FFFu) {
+            first_index = (ULONG)(tbl.tags.size() + 1);
+            for (auto &rec : added) tbl.tags.push_back(rec);
+            ok = true;
+        }
+    }
+    if (!ok) {
+        for (auto &a : added) tt_heap_free(a.guest_name);
+        return 0;
     }
     return first_index << 18; /* HEAP_TAG_SHIFT = 18 */
 }
@@ -591,7 +615,7 @@ static WINAPI WCHAR *tt_RtlQueryTagHeap(HANDLE heap, ULONG flags, USHORT tag_ind
             rec.frees = 0;
             rec.bytes = 0;
         }
-        name = rec.name;
+        name = rec.guest_name;
     }
     if (tag_info) {
         tag_info->NumberOfAllocations = out_info.NumberOfAllocations;
@@ -605,11 +629,20 @@ extern void tt_k32_heap_destroy_hook(HANDLE h, std::vector<void *> *to_free);
 void tt_ntdll_heap_destroy_hook(HANDLE h, std::vector<void *> *to_free)
 {
     if (!h) return;
+    std::vector<void *> local_free;
     {
         tt::ScopedLock l(g_heap_extra_lock);
-        g_heap_tags.erase(h);
+        auto it = g_heap_tags.find(h);
+        if (it != g_heap_tags.end()) {
+            std::vector<void *> *dst = to_free ? to_free : &local_free;
+            dst->reserve(dst->size() + it->second.tags.size());
+            for (auto &rec : it->second.tags)
+                if (rec.guest_name) dst->push_back(rec.guest_name);
+            g_heap_tags.erase(it);
+        }
         g_heap_protected.erase(h);
     }
+    for (void *p : local_free) tt_heap_free(p);
     tt_k32_heap_destroy_hook(h, to_free);
 }
 
@@ -1092,8 +1125,11 @@ static WINAPI TT_NOSP BOOLEAN tt_RtlTryConvertSRWLockSharedToExclusiveOrRelease(
 
 static WINAPI void tt_RtlUpdateClonedSRWLock(void *srw, ULONG shared)
 {
-    (void)shared;
-    if (srw) memset(srw, 0, sizeof(void *));
+    NTSTATUS pst = 0;
+    if (!srw || !tt_probe_write_range(srw, sizeof(void *), &pst)) return;
+    uintptr_t v = shared ? (uintptr_t)(1u << 16) /* SRW_SHARED_ONE */ : (uintptr_t)1u /* SRW_EXCL */;
+    memcpy(srw, &v, sizeof v);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
 }
 
 static WINAPI void tt_RtlWakeAddressAllNoFence(const void *addr)
@@ -1164,18 +1200,73 @@ static WINAPI LONG tt_RtlGetCriticalSectionRecursionCount(const void *cs)
     return rc;
 }
 
-static WINAPI void tt_RtlUpdateClonedCriticalSection(void *cs)
+struct RTL_CS_ {
+    void *DebugInfo;
+    LONG LockCount;
+    LONG RecursionCount;
+    HANDLE OwningThread;
+    HANDLE LockSemaphore;
+    ULONG_PTR SpinCount;
+};
+static_assert(sizeof(RTL_CS_) == (TT_64 ? 40 : 24), "RTL_CRITICAL_SECTION size");
+static_assert(offsetof(RTL_CS_, OwningThread) == (TT_64 ? 16 : 12), "RTL_CRITICAL_SECTION.OwningThread");
+static_assert(offsetof(RTL_CS_, LockSemaphore) == (TT_64 ? 24 : 16), "RTL_CRITICAL_SECTION.LockSemaphore");
+
+static WINAPI void tt_RtlUpdateClonedCriticalSection(void *cs_ptr)
 {
-    if (!cs) return;
-    PAPI(fn, "ntdll", RtlInitializeCriticalSection, WINAPI NTSTATUS (*RtlInitializeCriticalSection_t)(void *));
-    if (fn) fn(cs);
+    NTSTATUS pst = 0;
+    if (!cs_ptr || !tt_probe_write_range(cs_ptr, sizeof(RTL_CS_), &pst)) return;
+    RTL_CS_ snap = {};
+    memcpy(&snap, cs_ptr, sizeof snap);
+    uint8_t *teb = tt_thread_has_teb() ? tt_teb() : nullptr;
+    DWORD tid = teb ? (DWORD)*(const ULONG_PTR *)(teb + TEB_ClientId + sizeof(ULONG_PTR)) : 0;
+    RTL_CS_ upd = {};
+    upd.DebugInfo = (void *)(LONG_PTR)-1;
+    upd.LockCount = -2;
+    upd.RecursionCount = 1;
+    upd.OwningThread = (HANDLE)(uintptr_t)tid;
+    /* LockSemaphore low 32 bits is Titania's CS_FUTEX word (1 = locked, no waiters). */
+    uint32_t futex_locked = 1u;
+    memcpy(&upd.LockSemaphore, &futex_locked, sizeof futex_locked);
+    upd.SpinCount = snap.SpinCount;
+    memcpy(cs_ptr, &upd, sizeof upd);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    if (teb) *(ULONG *)(teb + (TT_64 ? 0x6C : 0x38)) += 1u;
 }
 
+struct RcuDomain {
+    uint64_t epoch = 0;
+    uint32_t readers[2] = { 0, 0 };
+    uint32_t waiting[2] = { 0, 0 };
+    uint32_t sync_lock = 0; /* 0 = free, 1 = held, 2 = held with waiters */
+};
 static pthread_mutex_t g_rtl_rcu_mu = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_set<void *> g_rtl_rcu_allocs;
+static std::unordered_map<void *, RcuDomain *> g_rtl_rcu_domains;
+
+static RcuDomain *rcu_domain_get(void *domain, bool create)
+{
+    tt::ScopedLock l(g_rtl_rcu_mu);
+    auto it = g_rtl_rcu_domains.find(domain);
+    if (it != g_rtl_rcu_domains.end()) return it->second;
+    if (!create) return nullptr;
+    RcuDomain *d = new (std::nothrow) RcuDomain();
+    if (!d) return nullptr;
+    g_rtl_rcu_domains[domain] = d;
+    return d;
+}
+
+static void rcu_sync_unlock(void *p)
+{
+    RcuDomain *d = (RcuDomain *)p;
+    if (!d) return;
+    if (__atomic_exchange_n(&d->sync_lock, 0u, __ATOMIC_RELEASE) == 2u)
+        tt_wake_syscall(SYS_futex, &d->sync_lock, FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
+}
+
 static WINAPI void *tt_RtlRcuAllocate(SIZE_T size)
 {
-    void *p = calloc(1, size ? size : 1);
+    void *p = tt_heap_alloc(size ? size : 1, true);
     if (p) { tt::ScopedLock l(g_rtl_rcu_mu); g_rtl_rcu_allocs.insert(p); }
     return p;
 }
@@ -1184,11 +1275,94 @@ static WINAPI void tt_RtlRcuFree(void *p)
     if (!p) return;
     bool owned = false;
     { tt::ScopedLock l(g_rtl_rcu_mu); owned = (g_rtl_rcu_allocs.erase(p) != 0); }
-    if (owned) free(p);
+    if (owned) tt_heap_free(p);
 }
-static WINAPI void *tt_RtlRcuReadLock(void *domain) { return domain; }
-static WINAPI void tt_RtlRcuReadUnlock(void *domain, void *token) { (void)domain; (void)token; }
-static WINAPI void tt_RtlRcuSynchronize(void *domain) { (void)domain; __atomic_thread_fence(__ATOMIC_SEQ_CST); }
+static WINAPI void *tt_RtlRcuReadLock(void *domain)
+{
+    RcuDomain *d = rcu_domain_get(domain, true);
+    if (!d) return nullptr;
+    uint64_t e;
+    for (;;) {
+        e = __atomic_load_n(&d->epoch, __ATOMIC_ACQUIRE);
+        uint32_t idx = (uint32_t)(e & 1u);
+        __atomic_add_fetch(&d->readers[idx], 1u, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&d->epoch, __ATOMIC_SEQ_CST) == e)
+            return (void *)(uintptr_t)(idx + 1u);
+        if (__atomic_sub_fetch(&d->readers[idx], 1u, __ATOMIC_SEQ_CST) == 0u &&
+            __atomic_load_n(&d->waiting[idx], __ATOMIC_SEQ_CST)) {
+            tt_wake_syscall(SYS_futex, &d->readers[idx], FUTEX_WAKE_PRIVATE, INT32_MAX, nullptr, nullptr, 0);
+        }
+    }
+}
+static WINAPI void tt_RtlRcuReadUnlock(void *domain, void *token)
+{
+    uintptr_t tval = (uintptr_t)token;
+    if (tval != 1u && tval != 2u) return;
+    RcuDomain *d = rcu_domain_get(domain, false);
+    if (!d) return;
+    uint32_t idx = (uint32_t)(tval - 1u);
+    uint32_t cur = __atomic_load_n(&d->readers[idx], __ATOMIC_RELAXED);
+    for (;;) {
+        if (cur == 0u) return;
+        if (__atomic_compare_exchange_n(&d->readers[idx], &cur, cur - 1u, true, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+            if (cur == 1u && __atomic_load_n(&d->waiting[idx], __ATOMIC_SEQ_CST))
+                tt_wake_syscall(SYS_futex, &d->readers[idx], FUTEX_WAKE_PRIVATE, INT32_MAX, nullptr, nullptr, 0);
+            return;
+        }
+    }
+}
+static WINAPI void tt_RtlRcuSynchronize(void *domain)
+{
+    RcuDomain *d = rcu_domain_get(domain, false);
+    if (!d) {
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        return;
+    }
+    auto do_sync = [&](tt::UnwindUndo *u) {
+        uint32_t c = 0;
+        tt_nosuspend_enter();
+        bool locked = __atomic_compare_exchange_n(&d->sync_lock, &c, 1u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
+        if (locked && u) u->held(d);
+        tt_nosuspend_leave();
+        while (!locked) {
+            tt_nosuspend_enter();
+            c = __atomic_exchange_n(&d->sync_lock, 2u, __ATOMIC_ACQUIRE);
+            if (c == 0u) {
+                locked = true;
+                if (u) u->held(d);
+            }
+            tt_nosuspend_leave();
+            if (!locked)
+                tt_wait_syscall(SYS_futex, &d->sync_lock, FUTEX_WAIT_PRIVATE, 2u, nullptr, nullptr, 0);
+        }
+        uint64_t old_e = __atomic_load_n(&d->epoch, __ATOMIC_RELAXED);
+        uint32_t idx = (uint32_t)(old_e & 1u);
+        __atomic_store_n(&d->epoch, old_e + 1u, __ATOMIC_SEQ_CST);
+        for (;;) {
+            uint32_t cur = __atomic_load_n(&d->readers[idx], __ATOMIC_SEQ_CST);
+            if (cur == 0u) break;
+            __atomic_store_n(&d->waiting[idx], 1u, __ATOMIC_SEQ_CST);
+            cur = __atomic_load_n(&d->readers[idx], __ATOMIC_SEQ_CST);
+            if (cur == 0u) {
+                __atomic_store_n(&d->waiting[idx], 0u, __ATOMIC_RELAXED);
+                break;
+            }
+            tt_wait_syscall(SYS_futex, &d->readers[idx], FUTEX_WAIT_PRIVATE, cur, nullptr, nullptr, 0);
+            __atomic_store_n(&d->waiting[idx], 0u, __ATOMIC_RELAXED);
+        }
+        tt_nosuspend_enter();
+        if (u) u->end();
+        rcu_sync_unlock(d);
+        tt_nosuspend_leave();
+    };
+    if (tt_thread_has_teb()) {
+        tt_undo_left();
+        tt::UnwindUndo undo(nullptr, rcu_sync_unlock, /*at_end=*/true);
+        do_sync(&undo);
+    } else {
+        do_sync(nullptr);
+    }
+}
 
 static WINAPI NTSTATUS tt_RtlFlsAllocEx(void *cb, ULONG flags, ULONG *idx)
 {
@@ -1711,12 +1885,24 @@ static WINAPI NTSTATUS tt_RtlGetPersistedStateLocation(const WCHAR *src_id, cons
 {
     (void)src_id; (void)custom_val; (void)type;
     if (!def_path) return ST_INVALID_PARAMETER;
+    NTSTATUS pst = 0;
     size_t n = 0;
-    while (n < 4096 && def_path[n]) n++;
+    if (!tt_safe_wcsnlen(def_path, 4096, &n)) return ST_ACCESS_VIOLATION;
+    std::u16string snap;
+    if (n) {
+        snap.resize(n);
+        if (!tt_peek_copy(snap.data(), def_path, n * sizeof(WCHAR))) return ST_ACCESS_VIOLATION;
+    }
     ULONG need = (ULONG)((n + 1) * sizeof(WCHAR));
-    if (req_bytes) *req_bytes = need;
+    if (req_bytes) {
+        if (!tt_probe_write_range(req_bytes, sizeof *req_bytes, &pst)) return pst;
+        memcpy(req_bytes, &need, sizeof need);
+    }
     if (!out_buf || out_bytes < need) return ST_BUFFER_TOO_SMALL_P;
-    memcpy(out_buf, def_path, need);
+    if (!tt_probe_write_range(out_buf, need, &pst)) return pst;
+    if (n && !tt_poke_copy(out_buf, snap.data(), n * sizeof(WCHAR))) return ST_ACCESS_VIOLATION;
+    WCHAR z = 0;
+    if (!tt_poke_copy(out_buf + n, &z, sizeof z)) return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 
@@ -1858,9 +2044,13 @@ static WINAPI NTSTATUS tt_RtlDelayExecution(BOOLEAN alertable, const int64_t *de
 
 static WINAPI NTSTATUS tt_RtlAllocateActivationContextStack(void **stack)
 {
+    NTSTATUS pst = 0;
     if (!stack) return ST_INVALID_PARAMETER;
-    *stack = calloc(1, 64);
-    return *stack ? ST_SUCCESS : ST_NO_MEMORY;
+    if (!tt_probe_write_range(stack, sizeof *stack, &pst)) return pst;
+    void *p = tt_heap_alloc(64, true);
+    if (!p) return ST_NO_MEMORY;
+    memcpy(stack, &p, sizeof p);
+    return ST_SUCCESS;
 }
 
 static WINAPI NTSTATUS tt_RtlPrepareForProcessCloning(void) { return ST_SUCCESS; }
@@ -2007,7 +2197,7 @@ static std::unordered_set<void *> g_rtl_dbg_allocs;
 static WINAPI void *tt_RtlCommitDebugInfo(void *buf, SIZE_T size)
 {
     (void)buf;
-    void *p = calloc(1, size ? size : 1);
+    void *p = tt_heap_alloc(size ? size : 1, true);
     if (p) { tt::ScopedLock l(g_rtl_dbg_mu); g_rtl_dbg_allocs.insert(p); }
     return p;
 }
@@ -2017,7 +2207,7 @@ static WINAPI void tt_RtlDeCommitDebugInfo(void *buf, void *p, SIZE_T size)
     if (!p) return;
     bool owned = false;
     { tt::ScopedLock l(g_rtl_dbg_mu); owned = (g_rtl_dbg_allocs.erase(p) != 0); }
-    if (owned) free(p);
+    if (owned) tt_heap_free(p);
 }
 static WINAPI NTSTATUS tt_RtlSetProcessDebugInformation(HANDLE pid, ULONG flags, void *buf)
 { (void)pid; (void)flags; (void)buf; return ST_SUCCESS; }

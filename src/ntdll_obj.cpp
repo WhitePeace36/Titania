@@ -32,6 +32,7 @@
 #include "util/apc_due.h"
 #include "util/win_id.h"
 #include "util/named_object.h"
+#include "util/unwind_undo.h"
 #include "nt_internal.h"
 #include <cstddef>
 #include <cstdlib>
@@ -1532,11 +1533,13 @@ static NTSTATUS nt_NtCreateDirectoryObject(HANDLE *out, ACCESS_MASK access, cons
         return (NTSTATUS)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
     std::vector<BYTE> init_sd;
     DWORD refused = 0;
+    tt_sa_copy own;
     if (oa_copy.SecurityDescriptor) {
         struct { DWORD len; void *sd; BOOL inh; } sa_ = { sizeof sa_, oa_copy.SecurityDescriptor, FALSE };
-        refused = tt_sa_check(&sa_);
-        if (refused && !(named && tt_sa_refuses_new(refused, &sa_))) return ntobj_sec_err_to_nt(refused);
-        tt_sa_build_sd_for_type(TT_OBJ_CUSTOM, DIR_KIND, &sa_, &init_sd);
+        const void *sa_p = &sa_;
+        refused = own.check(sa_p);
+        if (refused && !(named && tt_sa_refuses_new(refused, sa_p))) return ntobj_sec_err_to_nt(refused);
+        if (!refused) tt_sa_build_sd_for_type(TT_OBJ_CUSTOM, DIR_KIND, sa_p, &init_sd);
     }
     if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
         return (NTSTATUS)0xC0000061;
@@ -1685,11 +1688,13 @@ static NTSTATUS nt_NtCreateSymbolicLinkObject(HANDLE *out, ACCESS_MASK access, c
         return (NTSTATUS)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
     std::vector<BYTE> init_sd;
     DWORD refused = 0;
+    tt_sa_copy own;
     if (oa_copy.SecurityDescriptor) {
         struct { DWORD len; void *sd; BOOL inh; } sa_ = { sizeof sa_, oa_copy.SecurityDescriptor, FALSE };
-        refused = tt_sa_check(&sa_);
-        if (refused && !(named && tt_sa_refuses_new(refused, &sa_))) return ntobj_sec_err_to_nt(refused);
-        tt_sa_build_sd_for_type(TT_OBJ_CUSTOM, SYMLINK_KIND, &sa_, &init_sd);
+        const void *sa_p = &sa_;
+        refused = own.check(sa_p);
+        if (refused && !(named && tt_sa_refuses_new(refused, sa_p))) return ntobj_sec_err_to_nt(refused);
+        if (!refused) tt_sa_build_sd_for_type(TT_OBJ_CUSTOM, SYMLINK_KIND, sa_p, &init_sd);
     }
     if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
         return (NTSTATUS)0xC0000061;
@@ -2637,7 +2642,8 @@ namespace {
  * bucket lock via ref-pinned tt_thread::wake_seq/wake_sleeping (no lock convoy, no use-after-return,
  * and no FUTEX_WAKE syscall when the peer is awake). */
 constexpr size_t KEYED_SHARDS = 64;
-struct keyed_entry { keyed_entry *next; const void *key; tt_thread *t; bool releaser; uint32_t done; uint64_t serial; };
+struct keyed_bucket;
+struct keyed_entry { keyed_entry *next; keyed_bucket *b; tt_object *o; const void *key; tt_thread *t; bool releaser; uint32_t done; uint64_t serial; };
 struct alignas(64) keyed_bucket {
     uint32_t lock = 0;   /* bit 0: held, bits 1..31: waiter count (+2 each; count_lock.h) */
     keyed_entry *head = nullptr, *tail = nullptr;
@@ -2711,6 +2717,35 @@ ACCESS_MASK keyed_rights(ACCESS_MASK a)
     a &= 0x1F0003;
     return a ? a : 0x00800000 /* TT_ACCESS_NONE */;
 }
+/* UnwindUndo callback (at_end=true): unlinks a heap-allocated keyed_entry if unmatched,
+ * clears wake_sleeping, drops the keyed_event object ref, and frees the node. */
+static void keyed_undo(void *p)
+{
+    keyed_entry *me = (keyed_entry *)p;
+    if (!me) return;
+    keyed_bucket *b = me->b;
+    tt_object *o = me->o;
+    tt_thread *t = me->t;
+    if (b) {
+        keyed_bucket_lock(b);
+        if (!__atomic_load_n(&me->done, __ATOMIC_ACQUIRE)) {
+            keyed_entry *p2 = nullptr;
+            for (keyed_entry **pp = &b->head; *pp; ) {
+                if (*pp == me) {
+                    *pp = me->next;
+                    if (b->tail == me) b->tail = p2;
+                    break;
+                }
+                p2 = *pp;
+                pp = &(*pp)->next;
+            }
+        }
+        keyed_bucket_unlock(b);
+    }
+    if (t) __atomic_store_n(&t->wake_sleeping, 0, __ATOMIC_RELAXED);
+    if (o) keyed_oref_drop(o);
+    delete me;
+}
 /* Blocking wait / alertable slow path of keyed_op (entered with b locked and caller owning ref o if non-NULL). */
 static WINAPI __attribute__((noinline, cold)) NTSTATUS keyed_wait_slow(keyed_bucket *b, tt_object *o, const void *key,
                                                                        BOOLEAN alertable, bool has_timeout, int64_t tv,
@@ -2730,19 +2765,119 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS keyed_wait_slow(keyed_buc
             return ST_USER_APC;
         }
     }
-    keyed_entry me = { nullptr, key, me_t, release, 0, me_t ? me_t->serial : 0 };
-    if (b->tail) b->tail->next = &me; else b->head = &me;
-    b->tail = &me;   /* O(1) FIFO append */
+    /* Release b before heap allocation and UnwindUndo registration (avoids lock/re-entry issues). */
+    keyed_bucket_unlock(b);
+    auto match_peer_locked = [&](tt::UnwindUndo *u, keyed_entry *me) -> bool {
+        keyed_entry *prev = nullptr;
+        for (keyed_entry **pp = &b->head; *pp; ) {
+            keyed_entry *e = *pp;
+            if (__builtin_expect(e->t && (__atomic_load_n(&e->t->finished, __ATOMIC_ACQUIRE) || e->t->serial != e->serial), 0)) {
+                *pp = e->next;
+                if (b->tail == e) b->tail = prev;
+                continue;
+            }
+            if (e->key == key && e->releaser != release) {
+                *pp = e->next;
+                if (b->tail == e) b->tail = prev;
+                tt_thread *peer = e->t;
+                if (peer) {
+                    __atomic_add_fetch(&peer->refs, 1, __ATOMIC_RELAXED);
+                    tt_nosuspend_enter();
+                }
+                __atomic_store_n(&e->done, 1, __ATOMIC_SEQ_CST);
+                if (!peer) keyed_wake_non_teb_slow(&e->done);
+                if (u) u->end();
+                delete me;
+                keyed_bucket_unlock(b);
+                if (peer) {
+                    wake_keyed_thread(peer);
+                    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                    if (__builtin_expect(--tt_nosuspend == 0 && tt_suspend_pending, 0)) keyed_nosuspend_slow();
+                }
+                if (o) keyed_oref_drop(o);
+                return true;
+            }
+            prev = e;
+            pp = &e->next;
+        }
+        return false;
+    };
+    obj_deadline deadline = has_timeout ? obj_deadline_make(tv) : obj_deadline{ -1, 0, false, 0 };
+    if (!me_t) {
+        keyed_entry *me = new (std::nothrow) keyed_entry{ nullptr, b, o, key, nullptr, release, 0, 0 };
+        if (!me) { if (o) keyed_oref_drop(o); return ST_NO_MEMORY; }
+        keyed_bucket_lock(b);
+        if (match_peer_locked(nullptr, me)) return ST_SUCCESS;
+        if (has_timeout && tv == 0) { keyed_bucket_unlock(b); delete me; if (o) keyed_oref_drop(o); return ST_TIMEOUT; }
+        if (b->tail) b->tail->next = me; else b->head = me;
+        b->tail = me;
+        keyed_bucket_unlock(b);
+        NTSTATUS res = ST_SUCCESS;
+        while (!__atomic_load_n(&me->done, __ATOMIC_ACQUIRE)) {
+            if (!futex_wait_until(&me->done, 0, deadline)) {
+                keyed_bucket_lock(b);
+                bool matched = __atomic_load_n(&me->done, __ATOMIC_ACQUIRE);
+                if (!matched) {
+                    keyed_entry *p2 = nullptr;
+                    for (keyed_entry **pp = &b->head; *pp; ) {
+                        if (*pp == me) { *pp = me->next; if (b->tail == me) b->tail = p2; break; }
+                        p2 = *pp; pp = &(*pp)->next;
+                    }
+                }
+                keyed_bucket_unlock(b);
+                res = matched ? ST_SUCCESS : ST_TIMEOUT;
+                break;
+            }
+        }
+        /* Synchronize with peer's keyed_wake_non_teb_slow(&me->done) under b before deleting me. */
+        if (res == ST_SUCCESS) { keyed_bucket_lock(b); keyed_bucket_unlock(b); }
+        delete me;
+        if (o) keyed_oref_drop(o);
+        return res;
+    }
+    tt_undo_left();
+    tt::UnwindUndo undo(nullptr, keyed_undo, /*at_end=*/true);
+    keyed_entry *me = new (std::nothrow) keyed_entry{ nullptr, nullptr, o, key, me_t, release, 0, me_t->serial };
+    if (!me) { if (o) keyed_oref_drop(o); return ST_NO_MEMORY; }
+    keyed_bucket_lock(b);
+    undo.held(me);
+    if (alertable) {
+        bool got_alert = __atomic_load_n(&me_t->user_alerted, __ATOMIC_ACQUIRE) != 0;
+        bool got_apc = !got_alert && tt_apc_due(me_t);
+        if (got_alert || got_apc) {
+            undo.end();
+            delete me;
+            keyed_bucket_unlock(b);
+            if (o) keyed_oref_drop(o);
+            if (got_alert) {
+                __atomic_exchange_n(&me_t->user_alerted, 0, __ATOMIC_ACQ_REL);
+                return ST_ALERTED;
+            }
+            tt_run_apcs();
+            return ST_USER_APC;
+        }
+    }
+    if (match_peer_locked(&undo, me)) return ST_SUCCESS;
+    if (has_timeout && tv == 0) {
+        undo.end();
+        delete me;
+        keyed_bucket_unlock(b);
+        if (o) keyed_oref_drop(o);
+        return ST_TIMEOUT;
+    }
+    me->b = b;
+    if (b->tail) b->tail->next = me; else b->head = me;
+    b->tail = me;   /* O(1) FIFO append */
     keyed_bucket_unlock(b);
     auto unlink_if_unmatched = [&]() -> bool {
         keyed_bucket_lock(b);
-        bool matched = __atomic_load_n(&me.done, __ATOMIC_ACQUIRE);
+        bool matched = __atomic_load_n(&me->done, __ATOMIC_ACQUIRE);
         if (!matched) {
             keyed_entry *p2 = nullptr;
             for (keyed_entry **pp = &b->head; *pp; ) {
-                if (*pp == &me) {
-                    *pp = me.next;
-                    if (b->tail == &me) b->tail = p2;
+                if (*pp == me) {
+                    *pp = me->next;
+                    if (b->tail == me) b->tail = p2;
                     break;
                 }
                 p2 = *pp;
@@ -2752,42 +2887,43 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS keyed_wait_slow(keyed_buc
         keyed_bucket_unlock(b);
         return matched;
     };
-    obj_deadline deadline = has_timeout ? obj_deadline_make(tv) : obj_deadline{ -1, 0, false, 0 };
     NTSTATUS res = ST_SUCCESS;
-    while (!__atomic_load_n(&me.done, __ATOMIC_ACQUIRE)) {
-        bool ok;
-        if (me_t) {
-            uint32_t seq = __atomic_load_n(&me_t->wake_seq, __ATOMIC_ACQUIRE);
-            if (alertable) {
-                bool got_alert = __atomic_load_n(&me_t->user_alerted, __ATOMIC_ACQUIRE) != 0;
-                bool got_apc = !got_alert && tt_apc_due(me_t);
-                if (got_alert || got_apc) {
-                    if (unlink_if_unmatched()) break;
-                    if (o) keyed_oref_drop(o);
-                    if (got_alert) {
-                        __atomic_exchange_n(&me_t->user_alerted, 0, __ATOMIC_ACQ_REL);
-                        return ST_ALERTED;
-                    }
-                    tt_run_apcs();
-                    return ST_USER_APC;
+    bool do_apc = false;
+    while (!__atomic_load_n(&me->done, __ATOMIC_ACQUIRE)) {
+        uint32_t seq = __atomic_load_n(&me_t->wake_seq, __ATOMIC_ACQUIRE);
+        if (alertable) {
+            bool got_alert = __atomic_load_n(&me_t->user_alerted, __ATOMIC_ACQUIRE) != 0;
+            bool got_apc = !got_alert && tt_apc_due(me_t);
+            if (got_alert || got_apc) {
+                if (unlink_if_unmatched()) break;
+                if (got_alert) {
+                    __atomic_exchange_n(&me_t->user_alerted, 0, __ATOMIC_ACQ_REL);
+                    res = ST_ALERTED;
+                } else {
+                    do_apc = true;
+                    res = ST_USER_APC;
                 }
+                break;
             }
-            __atomic_exchange_n(&me_t->wake_sleeping, 1, __ATOMIC_SEQ_CST);
-            if (__atomic_load_n(&me.done, __ATOMIC_ACQUIRE) ||
-                __atomic_load_n(&me_t->wake_seq, __ATOMIC_ACQUIRE) != seq ||
-                (alertable && (__atomic_load_n(&me_t->user_alerted, __ATOMIC_ACQUIRE) ||
-                               tt_apc_due(me_t)))) {
-                __atomic_store_n(&me_t->wake_sleeping, 0, __ATOMIC_RELAXED);
-                continue;
-            }
-            ok = futex_wait_until(&me_t->wake_seq, seq, deadline);
-            __atomic_store_n(&me_t->wake_sleeping, 0, __ATOMIC_RELAXED);
-        } else {
-            ok = futex_wait_until(&me.done, 0, deadline);
         }
+        __atomic_exchange_n(&me_t->wake_sleeping, 1, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&me->done, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&me_t->wake_seq, __ATOMIC_ACQUIRE) != seq ||
+            (alertable && (__atomic_load_n(&me_t->user_alerted, __ATOMIC_ACQUIRE) ||
+                           tt_apc_due(me_t)))) {
+            __atomic_store_n(&me_t->wake_sleeping, 0, __ATOMIC_RELAXED);
+            continue;
+        }
+        bool ok = futex_wait_until(&me_t->wake_seq, seq, deadline);
+        __atomic_store_n(&me_t->wake_sleeping, 0, __ATOMIC_RELAXED);
         if (!ok) { res = unlink_if_unmatched() ? ST_SUCCESS : ST_TIMEOUT; break; }
     }
+    tt_nosuspend_enter();
+    undo.end();
+    delete me;
     if (o) keyed_oref_drop(o);
+    tt_nosuspend_leave();
+    if (do_apc) tt_run_apcs();
     return res;
 }
 /* meet a thread of the other kind waiting on key, or wait for one (0-spill ms_abi fast path) */
@@ -2822,14 +2958,14 @@ static WINAPI TT_NOSP NTSTATUS keyed_op(HANDLE h, const void *key, BOOLEAN alert
     }
     keyed_bucket *b = keyed_shard(k, key);
     tt_thread *me_t = __builtin_expect(tt_thread_has_teb_ms(), 1) ? tt_current() : nullptr;
+    if (__builtin_expect(me_t != nullptr, 1)) tt_undo_left();
     keyed_bucket_lock(b);
     keyed_entry *prev = nullptr;
     for (keyed_entry **pp = &b->head; *pp; ) {
         keyed_entry *e = *pp;
         if (__builtin_expect(e->t && (__atomic_load_n(&e->t->finished, __ATOMIC_ACQUIRE) || e->t->serial != e->serial), 0)) {
-            /* a terminated waiter (TerminateThread; its tt_thread may be recycled already, process.cpp thread_pool): its
-             * entry is never matched (bug: it took the partner of a live thread, which then waited for good); its
-             * parked stack stays mapped and tt_threads are never freed, so both are safe to read */
+            /* terminated waiter whose UnwindUndo did not run (e.g., OOM on tt_undo_grow): unlink only;
+             * keyed_entry is heap-allocated and owned by its waiter/UnwindUndo (never freed here). */
             *pp = e->next;
             if (b->tail == e) b->tail = prev;
             continue;
@@ -2886,11 +3022,14 @@ static NTSTATUS nt_NtCreateKeyedEvent(HANDLE *out, ACCESS_MASK access, const OA 
     if (oa && (oa_copy.Attributes & 0x10 /* OBJ_PERMANENT */) && !tt_privilege_enabled(16 /* SeCreatePermanentPrivilege */))
         return (NTSTATUS)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
     DWORD refused = 0;
+    tt_sa_copy own;
+    const void *sa_p = nullptr;
     if (oa && oa_copy.SecurityDescriptor) {
         if (!obj_probe_sd(oa_copy.SecurityDescriptor, &pst)) return pst;
         struct { DWORD len; void *sd; BOOL inh; } sa_ = { sizeof sa_, oa_copy.SecurityDescriptor, FALSE };
-        refused = tt_sa_check(&sa_);
-        if (refused && !(!n.empty() && tt_sa_refuses_new(refused, &sa_))) return ntobj_sec_err_to_nt(refused);
+        sa_p = &sa_;
+        refused = own.check(sa_p);
+        if (refused && !(!n.empty() && tt_sa_refuses_new(refused, sa_p))) return ntobj_sec_err_to_nt(refused);
     }
     if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
         return (NTSTATUS)0xC0000061;
@@ -2906,10 +3045,7 @@ static NTSTATUS nt_NtCreateKeyedEvent(HANDLE *out, ACCESS_MASK access, const OA 
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
     if (!o) { delete k; free(cn); return ST_NO_MEMORY; }
     o->u.custom.kind = KEYED_KIND; o->u.custom.data = k; o->u.custom.destroy = keyed_destroy;
-    if (oa && oa_copy.SecurityDescriptor) {
-        struct { DWORD len; void *sd; BOOL inh; } sa_ = { sizeof(sa_), oa_copy.SecurityDescriptor, FALSE };
-        tt_object_created(o, &sa_);
-    }
+    if (sa_p && !refused) tt_object_created(o, sa_p);
     DWORD rights = keyed_rights(access) | (access & 0x01000000u);
     if (name) {
         o->name = cn ? cn : strdup(name);
