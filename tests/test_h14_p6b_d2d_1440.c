@@ -232,6 +232,7 @@ typedef struct SelfRelStream {
     const BYTE *data;
     ULONG len;
     ULONG pos;
+    int raise_on_addref;
 } SelfRelStream;
 
 static HRESULT STDMETHODCALLTYPE srm_qi(IStream *s, REFIID iid, void **out)
@@ -245,6 +246,7 @@ static HRESULT STDMETHODCALLTYPE srm_qi(IStream *s, REFIID iid, void **out)
 static ULONG STDMETHODCALLTYPE srm_ar(IStream *s)
 {
     SelfRelStream *x = (SelfRelStream *)s;
+    if (x->raise_on_addref) RaiseException(TEST_SEH_CODE, 0, 0, NULL);
     if (!x->released_once && x->target) {
         x->released_once = 1;
         x->rem_after_release = IUnknown_Release(x->target);
@@ -597,6 +599,36 @@ static IWICMetadataWriterVtbl g_srmw_vtbl = {
     srmw_setval, srmw_setbyidx, srmw_remval, srmw_rembyidx
 };
 
+/* R2 #2: custom IUnknown whose Release() re-entrantly calls QueryWriter::RemoveMetadataByName */
+typedef struct ReentQwUnk {
+    IUnknown iface;
+    LONG refs;
+    IWICMetadataQueryWriter *qw;
+    int armed;
+    HRESULT inner_hr;
+    int rel_calls;
+} ReentQwUnk;
+
+static HRESULT STDMETHODCALLTYPE rqu_qi(IUnknown *u, REFIID iid, void **out)
+{
+    if (!out) return E_POINTER;
+    if (IsEqualIID(iid, &IID_IUnknown)) { InterlockedIncrement(&((ReentQwUnk *)u)->refs); *out = u; return S_OK; }
+    *out = NULL; return E_NOINTERFACE;
+}
+static ULONG STDMETHODCALLTYPE rqu_ar(IUnknown *u) { return (ULONG)InterlockedIncrement(&((ReentQwUnk *)u)->refs); }
+static ULONG STDMETHODCALLTYPE rqu_rel(IUnknown *u)
+{
+    ReentQwUnk *x = (ReentQwUnk *)u;
+    x->rel_calls++;
+    ULONG n = (ULONG)InterlockedDecrement(&x->refs);
+    if (x->armed && x->qw) {
+        x->armed = 0;
+        x->inner_hr = IWICMetadataQueryWriter_RemoveMetadataByName(x->qw, L"/custom/item");
+    }
+    return n;
+}
+static IUnknownVtbl g_rqu_vtbl = { rqu_qi, rqu_ar, rqu_rel };
+
 static void test_h14p6b_4_meta(IWICComponentFactory *cf)
 {
     IWICMetadataWriter *mw = NULL;
@@ -653,10 +685,29 @@ static void test_h14p6b_4_meta(IWICComponentFactory *cf)
         IPersistStream *ps = NULL;
         if (SUCCEEDED(IUnknown_QueryInterface((IUnknown *)mw, &IID_IPersistStream, (void **)&ps)) && ps) {
             static const BYTE txt[12] = { 'k', 'e', 'y', 0, 'v', 'a', 'l', 0, 0, 0, 0, 0 };
-            SelfRelStream st = { { &g_srm_vtbl }, 1, (IUnknown *)ps, 0, 0, 0, txt, 8, 0 };
+            SelfRelStream st = { { &g_srm_vtbl }, 1, (IUnknown *)ps, 0, 0, 0, txt, 8, 0, 0 };
             hr = IPersistStream_Load(ps, &st.iface);
             CHECK(hr == S_OK, "R1-6 MetaReader::load_stream hr=%#lx", (unsigned long)hr);
             CHECK(st.rem_after_release >= 2, "R1-6 MetaReader::load_stream self-pin held: rem=%lu", (unsigned long)st.rem_after_release);
+
+            /* R2 #1: MetaReader::load_stream SEH unwind in new stream's AddRef must NOT double-Release old_stream */
+            IPersistStream *ps2 = NULL;
+            if (SUCCEEDED(IUnknown_QueryInterface((IUnknown *)mw, &IID_IPersistStream, (void **)&ps2)) && ps2) {
+                CHECK(st.refs == 2, "R2-1 old_stream refs before throwing Load: %ld", (long)st.refs);
+                SelfRelStream st_throw = { { &g_srm_vtbl }, 1, NULL, 0, 1, 0, txt, 8, 0, 1 };
+                g_veh_code = 0;
+                if (setjmp(g_veh_jmp) == 0) {
+                    g_veh_armed = 1;
+                    IPersistStream_Load(ps2, &st_throw.iface);
+                    g_veh_armed = 0;
+                }
+                CHECK(g_veh_code == TEST_SEH_CODE, "R2-1 load_stream AddRef SEH caught");
+                CHECK(st.refs == 1, "R2-1 old_stream released once on SEH unwind: refs=%ld", (long)st.refs);
+                REL(ps2);
+                /* Destroying mw must NOT release old_stream a second time! */
+                REL(mw);
+                CHECK(st.refs == 1, "R2-1 old_stream not double-released in ~MetaReader: refs=%ld", (long)st.refs);
+            }
         }
         REL(mw);
     }
@@ -1008,6 +1059,23 @@ static void test_h14p6b_12_png_text_and_seh(IWICImagingFactory *wf)
                     }
                 }
                 REL(bw);
+            }
+
+            /* R2 #2: QueryWriter::RemoveMetadataByName erases item BEFORE wic_pv_clear (re-entrant Release safety) */
+            IWICMetadataQueryWriter *qw2 = NULL;
+            if (SUCCEEDED(IWICBitmapFrameEncode_GetMetadataQueryWriter(fe, &qw2)) && qw2) {
+                ReentQwUnk rqu = { { &g_rqu_vtbl }, 1, qw2, 0, S_OK, 0 };
+                PROPVARIANT pv = {};
+                pv.vt = VT_UNKNOWN;
+                pv.punkVal = &rqu.iface;
+                hr = IWICMetadataQueryWriter_SetMetadataByName(qw2, L"/custom/item", &pv);
+                CHECK(hr == S_OK && rqu.refs == 2, "R2-2 SetMetadataByName VT_UNKNOWN hr=%#lx refs=%ld", (unsigned long)hr, (long)rqu.refs);
+                rqu.armed = 1;
+                hr = IWICMetadataQueryWriter_RemoveMetadataByName(qw2, L"/custom/item");
+                CHECK(hr == S_OK, "R2-2 RemoveMetadataByName outer hr=%#lx", (unsigned long)hr);
+                CHECK(rqu.inner_hr == WINCODEC_ERR_PROPERTYNOTFOUND, "R2-2 re-entrant RemoveMetadataByName saw item erased: hr=%#lx", (unsigned long)rqu.inner_hr);
+                CHECK(rqu.rel_calls == 1 && rqu.refs == 1, "R2-2 no double-Release in RemoveMetadataByName: calls=%d refs=%ld", rqu.rel_calls, (long)rqu.refs);
+                REL(qw2);
             }
             REL(fe);
         }

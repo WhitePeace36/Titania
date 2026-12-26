@@ -452,13 +452,14 @@ public:
             return S_OK;
         }
         IStream_ *old_stream = stream;
+        stream = nullptr;
         tt::UnwindUndo old_undo(old_stream, [](void *p) { if (p) tt::com_release_safe((IStream_ *)p); });
         struct StreamDrop { IStream_ *p; tt::UnwindUndo &u; ~StreamDrop() { u.end(); if (p) tt::com_release_safe(p); } } drop_old{ old_stream, old_undo };
-        if (opts & 0x00000004u /* WICPersistOptionNoCacheStream */) {
-            stream = nullptr;
-        } else {
+        if (!(opts & 0x00000004u /* WICPersistOptionNoCacheStream */)) {
             { tt::AppCall app; s->AddRef(); }
+            IStream_ *raced = stream;
             stream = s;
+            if (raced) tt::com_release_safe(raced);
         }
         load_pos = 0;
         { tt::AppCall app; (void)s->Seek(0, 1, &load_pos); }
@@ -2011,7 +2012,12 @@ public:
             return walk_writer_path(cur, p, nullptr);
         }
         for (size_t k = 0; k < items.size(); k++)
-            if (!wcsicmp_((const WCHAR *)items[k].first.c_str(), name)) { wic_pv_clear(&items[k].second); items.erase(items.begin() + k); return S_OK; }
+            if (!wcsicmp_((const WCHAR *)items[k].first.c_str(), name)) {
+                PROPVARIANT old = items[k].second;
+                items.erase(items.begin() + k);
+                wic_pv_clear(&old);
+                return S_OK;
+            }
         return WINCODEC_ERR_PROPERTYNOTFOUND;
     }
 };
