@@ -22,6 +22,7 @@
 #include "util/acp_cut.h"
 #include "util/ascii.h"
 #include "util/code_ptr.h"
+#include "util/call_refs.h"
 #include "util/dir_rm.h"
 #include "util/fd_io.h"
 #include "util/fnv1a.h"
@@ -758,7 +759,7 @@ BOOL out_a(const ustr &s, char *buf, DWORD size, DWORD *req)
 
 /* ------------------------------------------------------------------ the INF API */
 
-void *open_inf(const ustr &name, UINT style, UINT *err_line, bool reverse_search = false)
+void *open_inf(const ustr &name, UINT style, UINT *err_line, bool reverse_search = false, const ustr *want_class = nullptr)
 {
     ustr path;
     DWORD err = 0;
@@ -777,6 +778,29 @@ void *open_inf(const ustr &name, UINT style, UINT *err_line, bool reverse_search
         }
     }
     if (!f) { set_error(err); return (void *)-1; }
+    if (want_class && !want_class->empty()) {
+        ustr actual_cls;
+        bool has_cls = false;
+        auto find_key = [&](const char16_t *sec, const char16_t *key) -> bool {
+            int si = f->find(sec);
+            if (si < 0) return false;
+            for (const Line &l : f->sections[si].lines) {
+                if (l.has_key && ieq(l.key, key) && !l.fields.empty()) {
+                    actual_cls = subst(f, l.fields[0]);
+                    return true;
+                }
+            }
+            return false;
+        };
+        if (f->style == INF_STYLE_WIN4) has_cls = find_key(u"Version", u"Class");
+        else has_cls = find_key(u"Identification", u"OptionType") || find_key(u"Version", u"Class");
+        if (!has_cls || !ieq(actual_cls, *want_class)) {
+            if (err_line) *err_line = 0;
+            delete f;
+            set_error(0xE0000201u /* ERROR_CLASS_MISMATCH */);
+            return (void *)-1;
+        }
+    }
     SetupRefPtr<Inf> sp(f);
     {
         tt::ScopedLock l(infs_lock);
@@ -793,7 +817,7 @@ WINAPI void *tt_SetupOpenInfFileW(const WCHAR *name, const WCHAR *cls, UINT styl
         set_error(ERR_INVALID_PARAMETER);
         return (void *)-1;
     }
-    return open_inf(n, style, err_line);
+    return open_inf(n, style, err_line, false, cls ? &c : nullptr);
 }
 WINAPI void *tt_SetupOpenInfFileA(const char *name, const char *cls, UINT style, UINT *err_line)
 {
@@ -803,7 +827,7 @@ WINAPI void *tt_SetupOpenInfFileA(const char *name, const char *cls, UINT style,
         set_error(ERR_INVALID_PARAMETER);
         return (void *)-1;
     }
-    return open_inf(n, style, err_line);
+    return open_inf(n, style, err_line, false, cls ? &c : nullptr);
 }
 WINAPI void tt_SetupCloseInfFile(void *h)
 {
@@ -1237,23 +1261,39 @@ BOOL set_dirid(void *h, DWORD id, const ustr *dir)
     auto f = inf_of(h);
     if (!f) { set_error(ERR_INVALID_HANDLE); return FALSE; }
     if (!id) {
+        std::vector<std::pair<int, ustr>> removed;
         {
             tt::ScopedLock fl(f->mu);
+            removed.reserve(f->dirids.size());
+            for (const auto &kv : f->dirids) removed.push_back(kv);
             f->dirids.clear();
         }
-        tt::ScopedLock l(g_user_dirids_lock);
-        g_user_dirids.clear();
+        if (!removed.empty()) {
+            tt::ScopedLock l(g_user_dirids_lock);
+            for (const auto &kv : removed) {
+                auto it = g_user_dirids.find(kv.first);
+                if (it != g_user_dirids.end() && it->second == kv.second) g_user_dirids.erase(it);
+            }
+        }
         return TRUE;
     }
     if (id < DIRID_USER) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    ustr prev;
+    bool had_prev = false;
     {
         tt::ScopedLock fl(f->mu);
+        auto it = f->dirids.find((int)id);
+        if (it != f->dirids.end()) { prev = it->second; had_prev = true; }
         if (!dir) f->dirids.erase((int)id);
         else f->dirids[(int)id] = *dir;
     }
     tt::ScopedLock l(g_user_dirids_lock);
-    if (!dir) g_user_dirids.erase((int)id);
-    else g_user_dirids[(int)id] = *dir;
+    if (!dir) {
+        auto git = g_user_dirids.find((int)id);
+        if (git != g_user_dirids.end() && (!had_prev || git->second == prev)) g_user_dirids.erase(git);
+    } else {
+        g_user_dirids[(int)id] = *dir;
+    }
     return TRUE;
 }
 WINAPI BOOL tt_SetupSetDirectoryIdW(void *h, DWORD id, const WCHAR *dir)
@@ -2506,20 +2546,36 @@ BOOL reg_line(INFCONTEXT *c, HKEY def_root, bool del)
             if (need) tt_SetupGetMultiSzFieldW(c, 5, m.data(), need, nullptr);
             if (flags & FLG_ADDREG_APPEND) {   /* strings not yet in the value are added */
                 if (present && ty != 7 /* REG_MULTI_SZ */) { set_error(ERR_INVALID_DATA); ok = FALSE; goto out; }
-                std::vector<WCHAR> cur(sz / 2 + 2, 0);
-                DWORD csz = (DWORD)cur.size() * 2;
-                if (present && ty == 7 && !adv<qv_t>("RegQueryValueExW")(k, vn, nullptr, nullptr, (BYTE *)cur.data(), &csz)) {
-                    ustr all;
-                    std::vector<ustr> have;
-                    for (const WCHAR *p = cur.data(); *p; p += tt_wcslen(p) + 1) { have.push_back(wz(p)); all += wz(p); all += u'\0'; }
-                    for (const WCHAR *p = m.data(); *p; p += tt_wcslen(p) + 1) {
-                        bool dup = false;
-                        for (const ustr &x : have) dup |= ieq(x, wz(p));
-                        if (!dup) { all += wz(p); all += u'\0'; }
+                if (present && ty == 7) {
+                    DWORD cap_bytes = sz;
+                    std::vector<WCHAR> cur;
+                    LONG qr = -1;
+                    for (int attempt = 0; attempt < 4; attempt++) {
+                        size_t nchars = (size_t)cap_bytes / 2 + (cap_bytes & 1u);
+                        cur.assign(nchars + 2, 0);
+                        DWORD csz = (DWORD)(nchars * sizeof(WCHAR));
+                        qr = adv<qv_t>("RegQueryValueExW")(k, vn, nullptr, nullptr, (BYTE *)cur.data(), &csz);
+                        if (qr == 234 /* ERROR_MORE_DATA */) { cap_bytes = csz; continue; }
+                        if (qr == 0) {
+                            size_t got_chars = std::min<size_t>(csz / 2, nchars);
+                            cur[got_chars] = 0;
+                            cur[got_chars + 1] = 0;
+                        }
+                        break;
                     }
-                    all += u'\0';
-                    check_reg(adv<setv_t>("RegSetValueExW")(k, vn, 0, 7, (const BYTE *)all.data(), (DWORD)all.size() * 2));
-                    goto out;
+                    if (qr == 0) {
+                        ustr all;
+                        std::vector<ustr> have;
+                        for (const WCHAR *p = cur.data(); *p; p += tt_wcslen(p) + 1) { have.push_back(wz(p)); all += wz(p); all += u'\0'; }
+                        for (const WCHAR *p = m.data(); *p; p += tt_wcslen(p) + 1) {
+                            bool dup = false;
+                            for (const ustr &x : have) dup |= ieq(x, wz(p));
+                            if (!dup) { all += wz(p); all += u'\0'; }
+                        }
+                        all += u'\0';
+                        check_reg(adv<setv_t>("RegSetValueExW")(k, vn, 0, 7, (const BYTE *)all.data(), (DWORD)all.size() * 2));
+                        goto out;
+                    }
                 }
             }
             check_reg(adv<setv_t>("RegSetValueExW")(k, vn, 0, 7, (const BYTE *)m.data(), (DWORD)m.size() * 2));
@@ -2554,7 +2610,12 @@ BOOL register_section(Inf *h, const ustr &section, bool unreg, file_cb cb, void 
     if (cb && !file_cb_readable(cb, ctx)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     INFCONTEXT c;
     if (!find_first(h, section, nullptr, &c)) return TRUE;
-    tt_ole_scope ole;
+    tt::CallRefs refs;
+    if (auto ole_init = (LONG (WINAPI *)(void *))tt_builtin_lookup("ole32", "OleInitialize"); ole_init && ole_init(nullptr) >= 0) {
+        refs.hold((void *)1, [](void *) {
+            if (auto f = (void (WINAPI *)(void))tt_builtin_lookup("ole32", "OleUninitialize")) f();
+        });
+    }
     typedef HANDLE (WINAPI *ll_t)(const WCHAR *, HANDLE, DWORD);
     typedef void *(WINAPI *gpa_t)(HANDLE, const char *);
     typedef BOOL (WINAPI *fl_t)(HANDLE);
@@ -2573,6 +2634,7 @@ BOOL register_section(Inf *h, const ustr &section, bool unreg, file_cb cb, void 
         HANDLE m = k32<ll_t>("LoadLibraryExW")(wc(file), nullptr, 0x8 /* LOAD_WITH_ALTERED_SEARCH_PATH */);
         if (!m) { st.Win32Error = last_error(); st.FailureCode = 1 /* SPREG_LOADLIBRARY */; }
         else {
+            refs.hold(m, [](void *p) { k32<fl_t>("FreeLibrary")((HANDLE)p); });
             if (flags & 1) {
                 typedef LONG (WINAPI *reg_t)(void);
                 reg_t fn = (reg_t)k32<gpa_t>("GetProcAddress")(m, unreg ? "DllUnregisterServer" : "DllRegisterServer");
@@ -2593,7 +2655,7 @@ BOOL register_section(Inf *h, const ustr &section, bool unreg, file_cb cb, void 
                     if (hr) { st.FailureCode = 4 /* SPREG_DLLINSTALL */; st.Win32Error = (DWORD)hr; }
                 }
             }
-            k32<fl_t>("FreeLibrary")(m);
+            refs.undo(m);
         }
         if (st.FailureCode) tt_log("setupapi: %sregistering %s failed (code %u, error 0x%x)\n", unreg ? "un" : "", u8(file).c_str(), st.FailureCode, st.Win32Error);
         if (cb && call_file_cb(cb, ctx, SPFILENOTIFY_ENDREGISTRATION, (UINT_PTR)&st, unreg) == FILEOP_ABORT) { set_error(ERR_CANCELLED); return FALSE; }
@@ -2782,9 +2844,11 @@ BOOL install_section(HANDLE owner, void *hinf, const ustr &section, UINT flags, 
     }
     if (flags & SPINST_FILES) {
         void *q = tt_SetupOpenFileQueue();
+        tt::CallRefs qrefs;
+        if (q && q != (void *)-1) qrefs.hold(q, [](void *p) { tt_SetupCloseFileQueue(p); });
         BOOL ok = install_files(h, nullptr, q, section, src_root, copy_flags) && commit(q, cb, ctx, owner);
         DWORD e = last_error();
-        tt_SetupCloseFileQueue(q);
+        if (q && q != (void *)-1) qrefs.undo(q);
         if (!ok) { set_error(e); return FALSE; }
     }
     /* one of these lines that fails does not keep the rest of the section from being done; the first error is the answer */
@@ -8901,35 +8965,97 @@ static WINAPI BOOL tt_SetupConfigureWmiFromInfSectionA(void *hinf, const char *s
 }
 static WINAPI BOOL tt_SetupDiApplyPowerScheme(void)
 { set_error(0); return TRUE; }
+static bool resolve_models_section(void *ctx_p, const void *alt, ustr &actual_out)
+{
+    if (!ctx_p || !tt_mem_readable(ctx_p, sizeof(INFCONTEXT))) { set_error(ERR_INVALID_PARAMETER); return false; }
+    INFCONTEXT ctx{};
+    memcpy(&ctx, ctx_p, sizeof(ctx));
+    DWORD plat = 2 /* VER_PLATFORM_WIN32_NT */, maj = 10, min = 0;
+    WORD arch = TT_64 ? 9 /* PROCESSOR_ARCHITECTURE_AMD64 */ : 0 /* PROCESSOR_ARCHITECTURE_INTEL */;
+    if (alt) {
+        if (!tt_mem_readable(alt, sizeof(SP_ALTPLATFORM_INFO_V1_))) { set_error(ERR_INVALID_USER_BUFFER); return false; }
+        DWORD cb = 0;
+        memcpy(&cb, alt, 4);
+        if (cb != sizeof(SP_ALTPLATFORM_INFO_V1_) && cb != sizeof(SP_ALTPLATFORM_INFO_V2_)) {
+            set_error(ERR_INVALID_USER_BUFFER);
+            return false;
+        }
+        SP_ALTPLATFORM_INFO_V1_ v1{};
+        memcpy(&v1, alt, sizeof(v1));
+        if (v1.Platform != 1 && v1.Platform != 2) { set_error(ERR_INVALID_PARAMETER); return false; }
+        plat = v1.Platform; maj = v1.MajorVersion; min = v1.MinorVersion; arch = v1.ProcessorArchitecture;
+    }
+    WCHAR fbuf[256] = {};
+    if (!tt_SetupGetStringFieldW(&ctx, 1, fbuf, 256, nullptr) || !fbuf[0]) return false;
+    ustr base = wz(fbuf);
+    DWORD nfields = tt_SetupGetFieldCount(&ctx);
+    bool has_decs = false;
+    ustr best_dec;
+    int best_arch = -1, best_has_ver = -1;
+    DWORD best_maj = 0, best_min = 0;
+    for (DWORD fi = 2; fi <= nfields; fi++) {
+        WCHAR dbuf[128] = {};
+        if (!tt_SetupGetStringFieldW(&ctx, fi, dbuf, 128, nullptr) || !dbuf[0]) continue;
+        ustr dec = wz(dbuf);
+        while (!dec.empty() && (dec.front() == u' ' || dec.front() == u'\t')) dec.erase(dec.begin());
+        while (!dec.empty() && (dec.back() == u' ' || dec.back() == u'\t')) dec.pop_back();
+        if (dec.empty()) continue;
+        has_decs = true;
+        if (plat != 2) continue;
+        if (dec.size() < 2 || !ieq(dec.substr(0, 2), u"NT")) continue;
+        size_t dot = dec.find(u'.', 2);
+        ustr a_part = (dot == ustr::npos) ? dec.substr(2) : dec.substr(2, dot - 2);
+        int am = 0;
+        if (a_part.empty()) am = 1;
+        else if (ieq(a_part, u"amd64")) am = (arch == 9) ? 2 : 0;
+        else if (ieq(a_part, u"x86"))   am = (arch == 0) ? 2 : 0;
+        else if (ieq(a_part, u"ia64"))  am = (arch == 6) ? 2 : 0;
+        else if (ieq(a_part, u"arm64")) am = (arch == 12) ? 2 : 0;
+        if (!am) continue;
+        int hv = 0;
+        DWORD dm = 0, dn = 0;
+        if (dot != ustr::npos) {
+            size_t p = dot + 1;
+            if (p < dec.size() && dec[p] >= u'0' && dec[p] <= u'9') {
+                hv = 1;
+                while (p < dec.size() && dec[p] >= u'0' && dec[p] <= u'9') { dm = dm * 10u + (DWORD)(dec[p++] - u'0'); }
+                if (p < dec.size() && dec[p] == u'.') {
+                    p++;
+                    while (p < dec.size() && dec[p] >= u'0' && dec[p] <= u'9') { dn = dn * 10u + (DWORD)(dec[p++] - u'0'); }
+                }
+                if (dm > maj || (dm == maj && dn > min)) continue;
+            }
+        }
+        bool better = (am > best_arch) ||
+            (am == best_arch && (hv > best_has_ver ||
+             (hv == best_has_ver && (dm > best_maj || (dm == best_maj && dn > best_min)))));
+        if (better) {
+            best_arch = am; best_has_ver = hv; best_maj = dm; best_min = dn;
+            best_dec = dec;
+        }
+    }
+    if (!has_decs) { actual_out = base; return true; }
+    if (best_arch > 0) { actual_out = base + u"." + best_dec; return true; }
+    auto fsp = inf_of(ctx.Inf);
+    if (fsp && inf_has_section(fsp.get(), base)) { actual_out = base; return true; }
+    set_error(E_SECTION_NOT_FOUND);
+    return false;
+}
 static WINAPI BOOL tt_SetupDiGetActualModelsSectionW(void *ctx, void *alt, WCHAR *out, DWORD out_sz, DWORD *req, void *reserved)
 {
-    (void)alt; (void)reserved;
-    if (!ctx || !tt_mem_readable(ctx, sizeof(void *))) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
-    WCHAR model[256] = {};
-    DWORD got = 0;
-    if (!tt_SetupGetStringFieldW((INFCONTEXT *)ctx, 1, model, 256, &got) || !model[0]) return FALSE;
-    DWORD need = (DWORD)(tt_wcslen(model) + 1u);
-    if (req && tt_mem_writable(req, sizeof(DWORD))) *req = need;
-    if (!out) { set_error(0); return TRUE; }
-    if (out_sz < need) { set_error(122u /* ERROR_INSUFFICIENT_BUFFER */); return FALSE; }
-    if (!tt_mem_writable(out, need * sizeof(WCHAR))) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
-    memcpy(out, model, need * sizeof(WCHAR));
+    if (reserved || (req && !tt_mem_writable(req, sizeof(DWORD)))) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    ustr actual;
+    if (!resolve_models_section(ctx, alt, actual)) return FALSE;
+    if (!out_w(actual, out, out_sz, req)) return FALSE;
     set_error(0);
     return TRUE;
 }
 static WINAPI BOOL tt_SetupDiGetActualModelsSectionA(void *ctx, void *alt, char *out, DWORD out_sz, DWORD *req, void *reserved)
 {
-    (void)alt; (void)reserved;
-    if (!ctx || !tt_mem_readable(ctx, sizeof(void *))) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
-    char model[256] = {};
-    DWORD got = 0;
-    if (!tt_SetupGetStringFieldA((INFCONTEXT *)ctx, 1, model, 256, &got) || !model[0]) return FALSE;
-    DWORD need = (DWORD)(strlen(model) + 1u);
-    if (req && tt_mem_writable(req, sizeof(DWORD))) *req = need;
-    if (!out) { set_error(0); return TRUE; }
-    if (out_sz < need) { set_error(122u); return FALSE; }
-    if (!tt_mem_writable(out, need)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
-    memcpy(out, model, need);
+    if (reserved || (req && !tt_mem_writable(req, sizeof(DWORD)))) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    ustr actual;
+    if (!resolve_models_section(ctx, alt, actual)) return FALSE;
+    if (!out_a(actual, out, out_sz, req)) return FALSE;
     set_error(0);
     return TRUE;
 }
@@ -8962,20 +9088,41 @@ static WINAPI BOOL tt_SetupDiRestartDevices(void *devinfo, void *devdata)
 static WINAPI BOOL tt_SetupDiSetClassPropertyExW(const GUID *cls, const void *prop_key, DWORD prop_type,
                                                 const BYTE *buf, DWORD sz, DWORD flags, const WCHAR *machine, void *reserved)
 {
-    (void)reserved;
-    if (!cls || !prop_key || !tt_mem_readable(cls, sizeof(GUID))) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    if (reserved || !cls || !prop_key || !tt_mem_readable(cls, sizeof(GUID)) || !tt_mem_readable(prop_key, 20)) {
+        set_error(ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
     if (flags != 1u /* DICLASSPROP_INSTALLER */ && flags != 2u /* DICLASSPROP_INTERFACE */) {
         set_error(1004u /* ERROR_INVALID_FLAGS */);
         return FALSE;
     }
-    static void *s_fn;
+    if (machine) {
+        ustr m;
+        if (!probe_wstr_in(machine, m)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+        if (!m.empty()) {
+            ustr bare = (m.size() >= 2 && m[0] == u'\\' && m[1] == u'\\') ? m.substr(2) : m;
+            WCHAR comp[256] = {};
+            DWORD clen = 256;
+            bool local = ieq(bare, u".") || ieq(bare, u"localhost");
+            if (!local && k32<BOOL (WINAPI *)(WCHAR *, DWORD *)>("GetComputerNameW")(comp, &clen) && ieq(bare, wz(comp)))
+                local = true;
+            if (!local) {
+                set_error(0xE0000220u /* ERROR_INVALID_MACHINENAME */);
+                return FALSE;
+            }
+        }
+    }
+    static void *s_fn, *s_map;
     auto fn = (DWORD (WINAPI *)(const GUID *, const void *, DWORD, const BYTE *, DWORD, DWORD, HANDLE))
         tt_cached_builtin(&s_fn, "cfgmgr32", "CM_Set_Class_Property_ExW");
-    (void)machine;
     if (!fn) { set_error(ERROR_NOT_SUPPORTED); return FALSE; }
     DWORD cm_flags = (flags == 2u) ? 1u /* CM_CLASS_PROPERTY_INTERFACE */ : 0u /* CM_CLASS_PROPERTY_INSTALLER */;
     DWORD cr = fn(cls, prop_key, prop_type, buf, sz, cm_flags, nullptr);
-    if (cr != 0) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    if (cr != 0) {
+        auto map_cr = (DWORD (WINAPI *)(DWORD, DWORD))tt_cached_builtin(&s_map, "cfgmgr32", "CM_MapCrToWin32Err");
+        set_error(map_cr ? map_cr(cr, ERR_INVALID_PARAMETER) : ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
     set_error(0);
     return TRUE;
 }

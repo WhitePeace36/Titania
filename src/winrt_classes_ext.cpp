@@ -4915,10 +4915,8 @@ class ToastNotificationImpl final : public IToastNotification_ {
         if (content_) { tt::AppCall app; content_->Release(); }
     }
 public:
-    explicit ToastNotificationImpl(tt::IInspectable *content) : content_(content)
-    {
-        if (content_) { tt::AppCall app; content_->AddRef(); }
-    }
+    /* Takes pre-retained ownership of content (no guest AddRef inside new ctor). */
+    explicit ToastNotificationImpl(tt::IInspectable *content) : content_(content) {}
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
@@ -4974,8 +4972,12 @@ class ToastNotificationFactory final : public tt::IActivationFactory {
         {
             if (!tt_probe_out_ptr((void **)value)) return E_POINTER;
             if (!tt_probe_com_iface(content, 3, true)) return E_INVALIDARG;
+            tt::CallRefs refs;
+            { tt::AppCall app; content->AddRef(); }
+            refs.hold(content, [](void *p) { tt::com_release_safe(static_cast<tt::IInspectable *>(p)); });
             auto *obj = new (std::nothrow) ToastNotificationImpl(content);
             if (!obj) return E_OUTOFMEMORY;
+            refs.give(content);
             *value = obj;
             return S_OK;
         }
@@ -10667,6 +10669,7 @@ class DeploymentAsyncOpImpl final : public IAsyncOpProg_Deploy_ {
     HRESULT ext_hr_;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     CbBox<IAsyncOpProgCompleted_Deploy_> *completed_ = nullptr;
+    bool completed_assigned_ = false;
     CbBox<tt::IUnknown> *progress_ = nullptr;
     struct InfoTearOff final : IAsyncInfo_ {
         DeploymentAsyncOpImpl *outer = nullptr;
@@ -10748,18 +10751,29 @@ public:
     HRESULT WINAPI put_Completed(IAsyncOpProgCompleted_Deploy_ *h) override
     {
         if (h && !tt_probe_com_iface(h, 4, true)) return E_INVALIDARG;
-        CbBox<IAsyncOpProgCompleted_Deploy_> *nb = h ? CbBox<IAsyncOpProgCompleted_Deploy_>::make(h) : nullptr;
-        if (h && !nb) return E_OUTOFMEMORY;
-        CbBox<IAsyncOpProgCompleted_Deploy_> *old = nullptr;
-        if (nb) nb->retain(); /* extra ref for Invoke outside mu_ */
         {
             tt::ScopedLock l(mu_);
-            old = completed_;
-            completed_ = nb;
+            if (completed_assigned_) return E_ILLEGAL_DELEGATE_ASSIGNMENT_;
+        }
+        CbBox<IAsyncOpProgCompleted_Deploy_> *nb = h ? CbBox<IAsyncOpProgCompleted_Deploy_>::make(h) : nullptr;
+        if (h && !nb) return E_OUTOFMEMORY;
+        bool already = false;
+        {
+            tt::ScopedLock l(mu_);
+            if (completed_assigned_) {
+                already = true;
+            } else {
+                completed_assigned_ = true;
+                completed_ = nb;
+                if (nb) nb->retain(); /* extra ref for Invoke outside mu_ */
+            }
+        }
+        if (already) {
+            if (nb) nb->release();
+            return E_ILLEGAL_DELEGATE_ASSIGNMENT_;
         }
         if (nb) {
             tt::UnwindUndo nb_undo(nb, [](void *p) { static_cast<CbBox<IAsyncOpProgCompleted_Deploy_> *>(p)->release(); });
-            if (old) old->release();
             AddRef();
             tt::UnwindUndo self_undo(static_cast<void *>(this), [](void *p) { static_cast<DeploymentAsyncOpImpl *>(p)->Release(); });
             { tt::AppCall app; nb->p->Invoke(this, 1 /* Completed */); }
@@ -10767,8 +10781,6 @@ public:
             Release();
             nb_undo.end();
             nb->release();
-        } else if (old) {
-            old->release();
         }
         return S_OK;
     }
@@ -10918,10 +10930,25 @@ class InspectableVectorIteratorImpl final : public IIterator_<tt::IInspectable *
         for (auto *p : items_) if (p) { tt::AppCall app; p->Release(); }
         pthread_mutex_destroy(&mu_);
     }
+    InspectableVectorIteratorImpl(const GUID &iid, std::vector<tt::IInspectable *> items)
+        : iid_(iid), items_(std::move(items)) {}
 public:
-    InspectableVectorIteratorImpl(const GUID &iid, const std::vector<tt::IInspectable *> &src) : iid_(iid), items_(src)
+    static InspectableVectorIteratorImpl *make(const GUID &iid, const std::vector<tt::IInspectable *> &src)
     {
-        for (auto *p : items_) if (p) { tt::AppCall app; p->AddRef(); }
+        tt::CallRefs refs;
+        std::vector<tt::IInspectable *> retained;
+        retained.reserve(src.size());
+        for (auto *p : src) {
+            if (p) {
+                { tt::AppCall app; p->AddRef(); }
+                refs.hold(p, [](void *q) { tt::com_release_safe(static_cast<tt::IInspectable *>(q)); });
+            }
+            retained.push_back(p);
+        }
+        auto *obj = new (std::nothrow) InspectableVectorIteratorImpl(iid, std::move(retained));
+        if (!obj) return nullptr;
+        for (auto *p : obj->items_) if (p) refs.give(p);
+        return obj;
     }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
@@ -10988,7 +11015,7 @@ class InspectableVectorViewImpl final : public IVectorView_<tt::IInspectable *> 
         HRESULT WINAPI First(IIterator_<tt::IInspectable *> **first) override
         {
             if (!tt_probe_out_ptr((void **)first)) return E_POINTER;
-            *first = new (std::nothrow) InspectableVectorIteratorImpl(outer->itor_iid_, outer->items_);
+            *first = InspectableVectorIteratorImpl::make(outer->itor_iid_, outer->items_);
             return *first ? S_OK : E_OUTOFMEMORY;
         }
     } iter_;
@@ -11233,6 +11260,9 @@ class StorageFileItemImpl final : public IStorageFile_pm_ {
     {
         if (!tt_probe_out_ptr((void **)op)) return E_POINTER;
         if (!dst || !tt_probe_com_iface(dst, 3, true) || option < 0 || option > 2) return E_INVALIDARG;
+        tt::CallRefs self_pin;
+        AddRef();
+        self_pin.hold(this);
         IStorageItem_pm_ *dst_item = nullptr;
         HRESULT qhr = E_NOINTERFACE;
         { tt::AppCall app; qhr = dst->QueryInterface(IID_IStorageItem_pm_, (void **)&dst_item); }
@@ -11351,6 +11381,9 @@ public:
     {
         if (!tt_probe_out_ptr((void **)op)) return E_POINTER;
         if (!dst || !tt_probe_com_iface(dst, 3, true)) return E_INVALIDARG;
+        tt::CallRefs self_pin;
+        AddRef();
+        self_pin.hold(this);
         IStorageItem_pm_ *di = nullptr;
         HRESULT hr = E_NOINTERFACE;
         { tt::AppCall app; hr = dst->QueryInterface(IID_IStorageItem_pm_, (void **)&di); }
@@ -11381,6 +11414,9 @@ public:
     {
         if (!tt_probe_out_ptr((void **)op)) return E_POINTER;
         if (!dst || !tt_probe_com_iface(dst, 3, true)) return E_INVALIDARG;
+        tt::CallRefs self_pin;
+        AddRef();
+        self_pin.hold(this);
         IStorageItem_pm_ *di = nullptr;
         HRESULT hr = E_NOINTERFACE;
         { tt::AppCall app; hr = dst->QueryInterface(IID_IStorageItem_pm_, (void **)&di); }
@@ -14019,7 +14055,9 @@ public:
     {
         std::vector<tt::IInspectable *> old;
         { tt::ScopedLock l(mu_); old.swap(items_); for (auto *&p : old) if (retire_locked(p)) p = nullptr; }
-        for (auto *p : old) if (p) { tt::AppCall app; p->Release(); }
+        tt::CallRefs refs;
+        for (auto *p : old) if (p) refs.hold(p, [](void *q) { tt::com_release_safe(static_cast<tt::IInspectable *>(q)); });
+        for (auto *p : old) if (p) refs.undo(p);
         return S_OK;
     }
     HRESULT WINAPI GetMany(uint32_t start, uint32_t cap, tt::IInspectable **items, uint32_t *actual) override
@@ -14064,7 +14102,8 @@ public:
         }
         std::vector<tt::IInspectable *> old;
         { tt::ScopedLock l(mu_); old.swap(items_); items_.swap(fresh); for (auto *&p : old) if (retire_locked(p)) p = nullptr; }
-        for (auto *p : old) if (p) tt::com_release_safe(p);
+        for (auto *p : old) if (p) refs.hold(p, [](void *q) { tt::com_release_safe(static_cast<tt::IInspectable *>(q)); });
+        for (auto *p : old) if (p) refs.undo(p);
         return S_OK;
     }
 };
@@ -16814,12 +16853,12 @@ class MemoryBufferReferenceImpl final : public IMemoryBufferReference_ {
                     fire.swap(outer->handlers_);
                 }
             }
-            if (drop) drop->release();
             for (auto &kv : fire) {
                 if (kv.second) {
-                    refs.hold(kv.second, [](void *p) { tt::AppCall app; static_cast<tt::IUnknown *>(p)->Release(); });
+                    refs.hold(kv.second, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
                 }
             }
+            if (drop) drop->release();
             for (auto &kv : fire) {
                 if (kv.second) {
                     { tt::AppCall app; reinterpret_cast<ITypedEventHandler_MemRef_ *>(kv.second)->Invoke(outer, nullptr); }
@@ -17712,7 +17751,17 @@ public:
             items_.clear();
             __atomic_add_fetch(&version_, 1, __ATOMIC_ACQ_REL);
         }
-        for (auto &d : drops) Traits::drop_stored(d);
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
+        if constexpr (Traits::is_property_set) {
+            for (auto *d : drops) {
+                if (d) refs.hold(d, [](void *p) { static_cast<ComRefBox<tt::IInspectable> *>(p)->drop(); });
+            }
+            for (auto *d : drops) if (d) refs.undo(d);
+        } else {
+            for (auto &d : drops) Traits::drop_stored(d);
+        }
         fire_changed(0 /* Reset */, std::u16string());
         return S_OK;
     }
@@ -18039,12 +18088,14 @@ public:
     HRESULT WINAPI LoadAsync(uint32_t count, IAsyncOperation_<uint32_t> **operation) override
     {
         if (!tt_probe_out_ptr((void **)operation)) return E_POINTER;
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
         tt::IInspectable *stm = stream_.get();
         if (!stm) {
             tt::ScopedLock l(mu_);
             return closed_ ? RO_E_CLOSED_ : (HRESULT)0x800710DD;
         }
-        tt::CallRefs refs;
         refs.hold(stm, [](void *p) { tt::com_release_safe(static_cast<tt::IInspectable *>(p)); });
         int32_t opts = 0;
         bool is_closed = false;
@@ -18771,7 +18822,7 @@ class XmlDomNodeListImpl final : public IXmlNodeList_dom_ {
             std::vector<tt::IInspectable *> raw;
             raw.reserve(outer->nodes_.size());
             for (auto *n : outer->nodes_) raw.push_back(n);
-            *first = new (std::nothrow) InspectableVectorIteratorImpl(IID_IIterator_IXmlNode_dom_, raw);
+            *first = InspectableVectorIteratorImpl::make(IID_IIterator_IXmlNode_dom_, raw);
             return *first ? S_OK : E_OUTOFMEMORY;
         }
     } iter_;

@@ -4823,21 +4823,58 @@ static WINAPI int tt_ASN1PERDecS32Val(ASN1decoding_t dec, ASN1int32_t *out, ASN1
     *out = per_sign_extend(v, bits);
     return 1;
 }
-static WINAPI int tt_ASN1PERDecSXVal(ASN1decoding_t dec, ASN1intx_t *out, ASN1uint32_t nbits)
+static int per_dec_intx_val(ASN1decoding_t dec, ASN1intx_t *out, ASN1uint32_t nbits, bool is_signed)
 {
     if (!valid_dec(dec)) return 0;
     if (!out || !tt_mem_writable(out, sizeof(ASN1intx_t))) { dec->err = ASN1_ERR_BADARGS_; return 0; }
+    if (nbits == 0) {
+        ASN1octet_t *buf = (ASN1octet_t *)dec_alloc_impl(dec, 1u);
+        if (!buf) return 0;
+        buf[0] = 0;
+        out->length = 1u;
+        out->value = buf;
+        return 1;
+    }
     size_t bytes = 0;
     if (!per_bits_to_bytes(nbits, &bytes)) { dec->err = ASN1_ERR_OVERFLOW_; return 0; }
-    if (!bytes) bytes = 1u;
-    if (!per_dec_has_bits(dec, (uint64_t)bytes * 8ULL)) return 0;
-    ASN1octet_t *buf = (ASN1octet_t *)dec_alloc_impl(dec, bytes);
+    if (!per_dec_has_bits(dec, (uint64_t)nbits)) return 0;
+    ASN1uint32_t rem = nbits & 7u;
+    ASN1uint32_t full = nbits >> 3u;
+    ASN1uint32_t top = 0;
+    if (!per_dec_get_bits(dec, rem ? rem : 8u, &top)) return 0;
+    if (rem) {
+        if (is_signed && (top & (1u << (rem - 1u))))
+            top |= (~((1u << rem) - 1u)) & 0xFFu;
+        ASN1octet_t *buf = (ASN1octet_t *)dec_alloc_impl(dec, bytes);
+        if (!buf) return 0;
+        buf[0] = (ASN1octet_t)top;
+        if (full && !per_dec_get_octets(dec, buf + 1, full)) { per_dec_free_on_err(dec, buf); return 0; }
+        out->length = (ASN1uint32_t)bytes;
+        out->value = buf;
+        return 1;
+    }
+    /* Byte-aligned width: unsigned values with MSB set need a leading 0x00 octet in signed two's-complement ASN1intx_t. */
+    bool need_pad = !is_signed && ((top & 0x80u) != 0);
+    size_t total = bytes + (need_pad ? 1u : 0u);
+    if (total < bytes || total > (size_t)UINT32_MAX) { dec->err = ASN1_ERR_OVERFLOW_; return 0; }
+    ASN1octet_t *buf = (ASN1octet_t *)dec_alloc_impl(dec, total);
     if (!buf) return 0;
-    if (!per_dec_get_octets(dec, buf, (ASN1uint32_t)bytes)) { per_dec_free_on_err(dec, buf); return 0; }
-    out->length = (ASN1uint32_t)bytes; out->value = buf;
+    size_t pos = 0;
+    if (need_pad) buf[pos++] = 0;
+    buf[pos++] = (ASN1octet_t)top;
+    if (full > 1u && !per_dec_get_octets(dec, buf + pos, full - 1u)) { per_dec_free_on_err(dec, buf); return 0; }
+    out->length = (ASN1uint32_t)total;
+    out->value = buf;
     return 1;
 }
-static WINAPI int tt_ASN1PERDecUXVal(ASN1decoding_t dec, ASN1intx_t *out, ASN1uint32_t nbits) { return tt_ASN1PERDecSXVal(dec, out, nbits); }
+static WINAPI int tt_ASN1PERDecSXVal(ASN1decoding_t dec, ASN1intx_t *out, ASN1uint32_t nbits)
+{
+    return per_dec_intx_val(dec, out, nbits, true);
+}
+static WINAPI int tt_ASN1PERDecUXVal(ASN1decoding_t dec, ASN1intx_t *out, ASN1uint32_t nbits)
+{
+    return per_dec_intx_val(dec, out, nbits, false);
+}
 static WINAPI int tt_ASN1PERDecInteger(ASN1decoding_t dec, ASN1int32_t *out)
 {
     if (!valid_dec(dec)) return 0;

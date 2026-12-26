@@ -422,7 +422,8 @@ static void test_advapi32_ext(void *noaccess)
     CHECK(hAdv != NULL, "advapi32.dll missing");
     if (!hAdv) return;
 
-    /* H14I-29: IsTokenRestricted must return TRUE for WRITE_RESTRICTED token with 0 restricting SIDs */
+    /* Win11 26100 (p8_sweep168_win26100_{x64,x86}.tsv:245-249, p34_sweep306_win26100_x64.tsv:334-335):
+     * WRITE_RESTRICTED token with 0 restricting SIDs has TokenIsRestricted(40) == 1 and IsTokenRestricted() == FALSE */
     HANDLE hTok = NULL, hRestr = NULL;
     CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY, &hTok), "OpenProcessToken failed");
     if (hTok) {
@@ -440,7 +441,7 @@ static void test_advapi32_ext(void *noaccess)
                 CHECK(qok && info_restr == 1, "TokenIsRestricted(40) expected 1, got qok=%d val=%lu", qok, (unsigned long)info_restr);
 #endif
                 BOOL is_r = fnITR(hRestr);
-                CHECK(is_r == TRUE, "H14I-29 IsTokenRestricted returned FALSE for WRITE_RESTRICTED token");
+                CHECK(is_r == FALSE, "Win11 26100: IsTokenRestricted must return FALSE for WRITE_RESTRICTED token with 0 restricting SIDs");
                 CloseHandle(hRestr);
             }
         }

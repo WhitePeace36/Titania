@@ -1842,7 +1842,10 @@ static bool protected_dir(Package *p, const ustr &dir)
     static const char *const props[] = { "ProgramFilesFolder", "ProgramFiles64Folder", "CommonFilesFolder", "CommonFiles64Folder", "WindowsFolder",
         "SystemFolder", "System64Folder", "System16Folder", "AppDataFolder", "LocalAppDataFolder", "CommonAppDataFolder", "DesktopFolder", "ProgramMenuFolder",
         "StartMenuFolder", "StartupFolder", "PersonalFolder", "FontsFolder", "TempFolder", "WindowsVolume", "FavoritesFolder", "TemplateFolder", "SendToFolder" };
-    for (const char *n : props) if (upper(with_bs(p->props[S(n)])) == d) return true;
+    for (const char *n : props) {
+        ustr pv = p->prop(S(n));
+        if (!pv.empty() && upper(with_bs(pv)) == d) return true;
+    }
     return false;
 }
 static void remove_empty_dirs(Package *p, ustr dir, const std::set<std::string> &wanted = {})
@@ -4257,7 +4260,7 @@ static UINT run_custom(Package *p, const ustr &action, int type, const ustr &sou
         ustr dll;
         bool temp = base == 1;
         if (base == 1) dll = binary_to_temp(p, source, "dll");
-        else { auto fi = p->file_index.find(source); if (fi != p->file_index.end()) dll = p->files[fi->second].target; }
+        else { tt::ScopedLock l(p->lock); auto fi = p->file_index.find(source); if (fi != p->file_index.end()) dll = p->files[fi->second].target; }
         if (dll.empty()) return ignore ? ERROR_SUCCESS : fail(p, u"Custom action " + action + u": the DLL is missing");
         if (async) {
             struct AsyncDllArg { Ptr<Package> pkg; ustr dll, target; bool ignore, temp; };
@@ -4298,9 +4301,14 @@ static UINT run_custom(Package *p, const ustr &action, int type, const ustr &sou
         return r;
     }
     case 18: {   /* EXE: installed file */
-        auto fi = p->file_index.find(source);
-        if (fi == p->file_index.end()) return ignore ? ERROR_SUCCESS : E_INSTALL_FAILURE;
-        return run_exe(p, u"\"" + p->files[fi->second].target + u"\" " + F(target), ustr(), async, ignore);
+        ustr exe;
+        {
+            tt::ScopedLock l(p->lock);
+            auto fi = p->file_index.find(source);
+            if (fi == p->file_index.end()) return ignore ? ERROR_SUCCESS : E_INSTALL_FAILURE;
+            exe = p->files[fi->second].target;
+        }
+        return run_exe(p, u"\"" + exe + u"\" " + F(target), ustr(), async, ignore);
     }
     case 34: {   /* EXE with a working directory: Target is the command line */
         ustr dir = resolved ? source : p->target_path(source);
@@ -4315,26 +4323,32 @@ static UINT run_custom(Package *p, const ustr &action, int type, const ustr &sou
         return fail(p, F(target));
     case 35: {   /* set a directory */
         ustr v = p->format(target);
-        p->set_prop(source, v);
-        p->dir_set[source] = !v.empty();
-        for (auto &d : p->dirs) {
-            d.second.resolved = false;
-            ustr cur = d.second.parent;
-            for (int hop = 0; hop < 64 && !cur.empty(); hop++) {
-                if (cur == source) { p->dir_set[d.first] = false; break; }
-                auto pit = p->dirs.find(cur);
-                if (pit == p->dirs.end() || pit->second.parent == cur) break;
-                cur = pit->second.parent;
+        {
+            tt::ScopedLock l(p->lock);
+            if (!p->in_deferred) {
+                if (v.empty()) p->props.erase(source);
+                else p->props[source] = v;
             }
-        }
-        p->resolve_dirs();
-        for (auto &f : p->files) {
-            auto it = p->comps.find(f.comp);
-            if (it != p->comps.end() && safe_component(f.name)) {
-                ustr dir = p->target_path(it->second.dir);
-                ustr t = dir.empty() ? ustr() : dir + f.name;
-                f.target = under_drive_c(t) ? t : ustr();
-            } else f.target.clear();
+            p->dir_set[source] = !v.empty();
+            for (auto &d : p->dirs) {
+                d.second.resolved = false;
+                ustr cur = d.second.parent;
+                for (int hop = 0; hop < 64 && !cur.empty(); hop++) {
+                    if (cur == source) { p->dir_set[d.first] = false; break; }
+                    auto pit = p->dirs.find(cur);
+                    if (pit == p->dirs.end() || pit->second.parent == cur) break;
+                    cur = pit->second.parent;
+                }
+            }
+            p->resolve_dirs_locked();
+            for (auto &f : p->files) {
+                auto it = p->comps.find(f.comp);
+                if (it != p->comps.end() && safe_component(f.name)) {
+                    ustr dir = p->target_path_locked(it->second.dir);
+                    ustr t = dir.empty() ? ustr() : dir + f.name;
+                    f.target = under_drive_c(t) ? t : ustr();
+                } else f.target.clear();
+            }
         }
         return ERROR_SUCCESS;
     }
@@ -6046,22 +6060,20 @@ static UINT get_target(DWORD h, const ustr &dir, ustr &v, bool source)
     if (DWORD rh = remote_of(h, O_PACKAGE)) return r_get_target(rh, dir, v, source);
     Ptr<Package> p = pkg(h);
     if (!p) return ERROR_INVALID_HANDLE;
+    bool compressed = p->db && p->db->suminfo && (p->db->suminfo->integer(15, 0) & 2) && !(p->db->suminfo->integer(15, 0) & 4);
+    tt::ScopedLock l(p->lock);
     if (!p->cost_initialized) return E_DIRECTORY;
     if (source && (dir == u"SourceDir" || dir == u"SOURCEDIR") && !p->dirs.count(dir)) {
-        if (p->dirs.count(u"TARGETDIR")) v = p->source_path(u"TARGETDIR");
-        else v = with_bs(p->prop(u"SourceDir"));
+        if (p->dirs.count(u"TARGETDIR")) v = p->source_path_locked(u"TARGETDIR");
+        else v = with_bs(p->prop_locked(u"SourceDir"));
         if (v.empty()) return E_DIRECTORY;
-        bool compressed = p->db && p->db->suminfo && (p->db->suminfo->integer(15, 0) & 2) && !(p->db->suminfo->integer(15, 0) & 4);
-        {
-            tt::ScopedLock l(p->lock);
-            if (dir == u"SourceDir" && p->props[u"SourceDir"].empty()) p->props[u"SourceDir"] = v;
-            if (p->props[u"SOURCEDIR"].empty()) p->props[u"SOURCEDIR"] = v;
-        }
+        if (dir == u"SourceDir" && p->props[u"SourceDir"].empty()) p->props[u"SourceDir"] = v;
+        if (p->props[u"SOURCEDIR"].empty()) p->props[u"SOURCEDIR"] = v;
         if (dir == u"SOURCEDIR" && !compressed) return E_DIRECTORY;
         return ERROR_SUCCESS;
     }
     if (!p->dirs.count(dir)) return E_DIRECTORY;
-    v = source ? p->source_path(dir) : p->target_path(dir);
+    v = source ? p->source_path_locked(dir) : p->target_path_locked(dir);
     return ERROR_SUCCESS;
 }
 static WINAPI UINT tt_MsiGetTargetPathW(DWORD h, const WCHAR *d, WCHAR *buf, DWORD *len)
@@ -6107,8 +6119,8 @@ static UINT set_target(DWORD h, const ustr &dir, const ustr &path)
     Ptr<Package> p = pkg(h);
     if (!p) return ERROR_INVALID_HANDLE;
     if (dir.empty() || path.empty()) return ERROR_INVALID_PARAMETER;
-    if (!p->dirs.count(dir)) return E_DIRECTORY;
     tt::ScopedLock l(p->lock);
+    if (!p->dirs.count(dir)) return E_DIRECTORY;
     /* Trim leading/trailing spaces on each path component and collapse duplicate separators (Win11). */
     ustr clean;
     ustr norm = full_path(path);
@@ -6171,18 +6183,24 @@ static UINT comp_state(DWORD h, const ustr &c, int *inst, int *act, bool feature
     if (DWORD rh = remote_of(h, O_PACKAGE)) return r_comp_state(rh, c, inst, act, feature);
     Ptr<Package> p = pkg(h);
     if (!p) return ERROR_INVALID_HANDLE;
-    if (!p->cost_initialized) return feature ? E_UNKNOWN_FEATURE : E_UNKNOWN_COMPONENT;
-    if (feature) {
-        auto it = p->features.find(c);
-        if (it == p->features.end()) return E_UNKNOWN_FEATURE;
-        if (inst) *inst = it->second.installed;
-        if (act) *act = it->second.action;
-    } else {
-        auto it = p->comps.find(c);
-        if (it == p->comps.end()) return E_UNKNOWN_COMPONENT;
-        if (inst) *inst = it->second.installed;
-        if (act) *act = it->second.action;
+    int iv = 0, av = 0;
+    {
+        tt::ScopedLock l(p->lock);
+        if (!p->cost_initialized) return feature ? E_UNKNOWN_FEATURE : E_UNKNOWN_COMPONENT;
+        if (feature) {
+            auto it = p->features.find(c);
+            if (it == p->features.end()) return E_UNKNOWN_FEATURE;
+            iv = it->second.installed;
+            av = it->second.action;
+        } else {
+            auto it = p->comps.find(c);
+            if (it == p->comps.end()) return E_UNKNOWN_COMPONENT;
+            iv = it->second.installed;
+            av = it->second.action;
+        }
     }
+    if (inst) *inst = iv;
+    if (act) *act = av;
     return ERROR_SUCCESS;
 }
 static WINAPI UINT tt_MsiGetComponentStateW(DWORD h, const WCHAR *c, int *i, int *a)

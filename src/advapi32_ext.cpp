@@ -908,7 +908,9 @@ static WINAPI BOOL tt_IsTokenRestricted(HANDLE tok)
     TokRef t(tok, 8 /* TOKEN_QUERY */);
     if (t.fail()) return FALSE;
     tt::ScopedLock l(t->lock);
-    return (t->nrestrict > 0 || !t->restrict_sids.empty() || t->write_restricted) ? TRUE : FALSE;
+    /* Win11 26100 (sweep168/sweep306): IsTokenRestricted checks restricting SIDs only;
+     * WRITE_RESTRICTED with 0 restricting SIDs returns FALSE here (TokenIsRestricted/40 returns 1). */
+    return (t->nrestrict > 0 || !t->restrict_sids.empty()) ? TRUE : FALSE;
 }
 
 static WINAPI BOOL tt_EqualDomainSid(void *sid1, void *sid2, BOOL *equal)
@@ -2716,6 +2718,17 @@ LONG tt_lsa_delete_impl(HANDLE obj_h)
         auto *so = (lsa_secret_obj *)data;
         if (!so->rec) return ST_INVALID_HANDLE_;
         if (!(so->access & 0x00010000u /* DELETE */)) return ST_ACCESS_DENIED_;
+    } else if (kind == LSA_KIND_TRUSTED_DOMAIN) {
+        tt::ScopedLock lk(lsa_ext_lock);
+        auto *tdo = (lsa_td_handle_obj *)data;
+        if (!tdo->rec) return ST_INVALID_HANDLE_;
+        if (!(tdo->access & 0x00010000u /* DELETE */)) return ST_ACCESS_DENIED_;
+    } else if (kind == LSA_KIND_ACCOUNT) {
+        /* Mirrors lsa_account_handle_obj in advapi32_lsa_efs_safer.cpp ({ lsa_acct_ref rec; DWORD granted; }). */
+        struct { void *rec; DWORD granted; } av{};
+        memcpy(&av, data, sizeof(av));
+        if (!av.rec) return ST_INVALID_HANDLE_;
+        if (!(av.granted & 0x00010000u /* DELETE */)) return ST_ACCESS_DENIED_;
     }
     NTSTATUS cst = tt_handle_close_if_nt(obj_h, o.get());
     if (cst != 0) return (LONG)cst;

@@ -15092,3 +15092,13 @@ src/dshow_source.cpp                ^test_t3_mfds_1440\b
 src/quartz.cpp                      ^test_t3_mfds_1440\b
 src/wmvcore.cpp                     ^test_t3_mfds_1440\b
 tests/test_t3_mfds_1440.c           ^test_t3_mfds_1440\b
+# test_h15_defp4_1440: Hunt-15 Deferred P4/P5 + Tier 3 Tokens
+src/advapi32_ext.cpp                 ^test_h15_defp4_1440\b
+src/samlib.cpp                       ^test_h15_defp4_1440\b
+src/msasn1.cpp                       ^test_h15_defp4_1440\b
+src/setupapi_inf.cpp                 ^test_h15_defp4_1440\b
+src/odbc32.cpp                       ^test_h15_defp4_1440\b
+src/msi_package.cpp                  ^test_h15_defp4_1440\b
+src/shdocvw.cpp                      ^test_h15_defp4_1440\b
+src/winrt_classes_ext.cpp            ^test_h15_defp4_1440\b
+tests/test_h15_defp4_1440.c          ^test_h15_defp4_1440\b

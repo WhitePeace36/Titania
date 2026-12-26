@@ -2246,20 +2246,20 @@ public:
         ttcom::IMoniker *mk = nullptr;
         HRESULT hr = fn_cum(nullptr, (LPCWSTR)url_copy.c_str(), &mk);
         if (hr < 0 || !mk) return hr < 0 ? hr : E_FAIL;
+        tt::CallRefs refs;
+        refs.hold(mk, [](void *p) { tt::AppCall app; static_cast<ttcom::IMoniker *>(p)->Release(); });
         static const GUID kIID_IMoniker = { 0x0000000f, 0x0000, 0x0000, { 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
         if (g == IID_IUnknown || g == kIID_IMoniker) {
+            refs.give(mk);
             *ppvOut = mk;
             return S_OK;
         }
         ttcom::IBindCtx *bc = nullptr;
         if (auto fn_cbc = (cbc_t)tt_builtin_lookup("ole32", "CreateBindCtx")) fn_cbc(0, &bc);
         if (bc) {
-            tt::AppCall app;
-            hr = mk->BindToObject(bc, nullptr, g, ppvOut);
-            bc->Release();
-            mk->Release();
+            refs.hold(bc, [](void *p) { tt::AppCall app; static_cast<ttcom::IBindCtx *>(p)->Release(); });
+            { tt::AppCall app; hr = mk->BindToObject(bc, nullptr, g, ppvOut); }
         } else {
-            { tt::AppCall app; mk->Release(); }
             hr = E_FAIL;
         }
         return hr;

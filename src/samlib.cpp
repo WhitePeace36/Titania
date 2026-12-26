@@ -723,18 +723,30 @@ static WINAPI NTSTATUS tt_SamFreeMemory(void *Buffer)
     return ST_SUCCESS;
 }
 
-static NTSTATUS sam_resolve_access(ACCESS_MASK desired, ACCESS_MASK all_access, ACCESS_MASK &out)
+struct SamGenericMap { ACCESS_MASK read, write, exec, all; };
+static constexpr SamGenericMap kSamServerMap = { 0x00020010u, 0x0002000Eu, 0x00020021u, 0x000F003Fu };
+static constexpr SamGenericMap kSamDomainMap = { 0x00020084u, 0x0002047Au, 0x00020301u, 0x000F07FFu };
+static constexpr SamGenericMap kSamUserMap   = { 0x0002031Au, 0x00020044u, 0x00020041u, 0x000F07FFu };
+static constexpr SamGenericMap kSamGroupMap  = { 0x00020010u, 0x0002000Eu, 0x00020001u, 0x000F001Fu };
+static constexpr SamGenericMap kSamAliasMap  = { 0x00020004u, 0x00020013u, 0x00020008u, 0x000F001Fu };
+
+static NTSTATUS sam_resolve_access(ACCESS_MASK desired, const SamGenericMap &gm, ACCESS_MASK &out)
 {
     if ((desired & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_sec::priv_enabled(8 /* SeSecurityPrivilege */))
         return (NTSTATUS)0xC0000061u; /* STATUS_PRIVILEGE_NOT_HELD */
-    ACCESS_MASK g = desired ? (desired & (all_access | 0x01000000u)) : all_access;
-    if (desired & 0x80000000u) g |= 0x00020000u | (all_access & 0x0000FFFFu);
-    if (desired & 0x40000000u) g |= 0x00020000u | (all_access & 0x0000FFFFu);
-    if (desired & 0x20000000u) g |= 0x00020000u;
-    if (desired & 0x10000000u) g |= all_access;
-    if (desired & 0x02000000u) g |= all_access;
+    ACCESS_MASK g = desired ? (desired & (gm.all | 0x01000000u)) : gm.all;
+    if (desired & 0x80000000u) g |= gm.read;
+    if (desired & 0x40000000u) g |= gm.write;
+    if (desired & 0x20000000u) g |= gm.exec;
+    if (desired & 0x10000000u) g |= gm.all;
+    if (desired & 0x02000000u) g |= gm.all;
     out = g;
     return ST_SUCCESS;
+}
+
+static inline bool sam_has_access(const SamHandleEntry &e, ACCESS_MASK need)
+{
+    return (e.access & need) == need;
 }
 
 static WINAPI NTSTATUS tt_SamConnect(UNICODE_STRING *ServerName, HANDLE *ServerHandle,
@@ -750,7 +762,7 @@ static WINAPI NTSTATUS tt_SamConnect(UNICODE_STRING *ServerName, HANDLE *ServerH
     if (!is_local_server_name(sname)) return ST_RPC_SERVER_UNAVAILABLE;
 
     ACCESS_MASK granted = 0;
-    if (NTSTATUS ast = sam_resolve_access(DesiredAccess, 0x000F003Fu, granted)) return ast;
+    if (NTSTATUS ast = sam_resolve_access(DesiredAccess, kSamServerMap, granted)) return ast;
     HANDLE h = nullptr;
     {
         auto &st = sam_state();
@@ -826,6 +838,8 @@ static WINAPI NTSTATUS tt_SamEnumerateDomainsInSamServer(HANDLE ServerHandle, UL
         SamHandleEntry e;
         if (!lookup_handle_locked(st, ServerHandle, e) || e.kind != SAM_OBJ_SERVER)
             return ST_INVALID_HANDLE;
+        if (!sam_has_access(e, 0x0010u /* SAM_SERVER_ENUMERATE_DOMAINS */))
+            return ST_ACCESS_DENIED;
         for (const auto &d : st.domains) doms.push_back({ d.index, d.name });
     }
     void *out_buf = nullptr;
@@ -852,6 +866,8 @@ static WINAPI NTSTATUS tt_SamLookupDomainInSamServer(HANDLE ServerHandle, UNICOD
         SamHandleEntry e;
         if (!lookup_handle_locked(st, ServerHandle, e) || e.kind != SAM_OBJ_SERVER)
             return ST_INVALID_HANDLE;
+        if (!sam_has_access(e, 0x0020u /* SAM_SERVER_LOOKUP_DOMAIN */))
+            return ST_ACCESS_DENIED;
         for (const auto &d : st.domains) {
             if (u16_ieq(d.name, dname)) { found_sid = d.sid; break; }
         }
@@ -873,7 +889,7 @@ static WINAPI NTSTATUS tt_SamOpenDomain(HANDLE ServerHandle, ACCESS_MASK Desired
     std::vector<BYTE> sid;
     if (!sid_bytes_from_guest(DomainId, sid)) return ST_INVALID_SID;
     ACCESS_MASK granted = 0;
-    if (NTSTATUS ast = sam_resolve_access(DesiredAccess, 0x000F07FFu, granted)) return ast;
+    if (NTSTATUS ast = sam_resolve_access(DesiredAccess, kSamDomainMap, granted)) return ast;
 
     HANDLE h = nullptr;
     {
@@ -883,6 +899,8 @@ static WINAPI NTSTATUS tt_SamOpenDomain(HANDLE ServerHandle, ACCESS_MASK Desired
         SamHandleEntry e;
         if (!lookup_handle_locked(st, ServerHandle, e) || e.kind != SAM_OBJ_SERVER)
             return ST_INVALID_HANDLE;
+        if (!sam_has_access(e, 0x0020u /* SAM_SERVER_LOOKUP_DOMAIN */))
+            return ST_ACCESS_DENIED;
         for (const auto &d : st.domains) {
             if (d.sid == sid) {
                 SamHandleEntry de;
@@ -908,6 +926,14 @@ static WINAPI NTSTATUS tt_SamQueryInformationDomain(HANDLE DomainHandle, ULONG D
     if (!Buffer || !tt_mem_writable(Buffer, sizeof(*Buffer))) return ST_INVALID_PARAMETER;
     *Buffer = nullptr;
 
+    ACCESS_MASK qdom_need = 0;
+    switch (DomainInformationClass) {
+    case 1: case 12: qdom_need = 0x0001u /* DOMAIN_READ_PASSWORD_PARAMETERS */; break;
+    case 2: case 3: case 4: case 5: case 6: case 7: case 8: case 9: case 11: case 13:
+        qdom_need = 0x0004u /* DOMAIN_READ_OTHER_PARAMETERS */; break;
+    default: break;
+    }
+
     SamDomain snap;
     {
         auto &st = sam_state();
@@ -915,6 +941,7 @@ static WINAPI NTSTATUS tt_SamQueryInformationDomain(HANDLE DomainHandle, ULONG D
         SamHandleEntry e;
         if (!lookup_handle_locked(st, DomainHandle, e) || e.kind != SAM_OBJ_DOMAIN || e.domain_idx >= st.domains.size())
             return ST_INVALID_HANDLE;
+        if (qdom_need && !sam_has_access(e, qdom_need)) return ST_ACCESS_DENIED;
         snap = st.domains[e.domain_idx];
     }
 
@@ -1077,6 +1104,9 @@ static WINAPI NTSTATUS tt_SamSetInformationDomain(HANDLE DomainHandle, ULONG Dom
     SamHandleEntry e;
     if (!lookup_handle_locked(st, DomainHandle, e) || e.kind != SAM_OBJ_DOMAIN || e.domain_idx >= st.domains.size())
         return ST_INVALID_HANDLE;
+    ACCESS_MASK sdom_need = (DomainInformationClass == 1 || DomainInformationClass == 12)
+        ? 0x0002u /* DOMAIN_WRITE_PASSWORD_PARAMS */ : 0x0008u /* DOMAIN_WRITE_OTHER_PARAMETERS */;
+    if (!sam_has_access(e, sdom_need)) return ST_ACCESS_DENIED;
     auto &d = st.domains[e.domain_idx];
     switch (DomainInformationClass) {
     case 1:
@@ -1139,6 +1169,7 @@ static WINAPI NTSTATUS tt_SamLookupIdsInDomain(HANDLE DomainHandle, ULONG Count,
         SamHandleEntry e;
         if (!lookup_handle_locked(st, DomainHandle, e) || e.kind != SAM_OBJ_DOMAIN || e.domain_idx >= st.domains.size())
             return ST_INVALID_HANDLE;
+        if (!sam_has_access(e, 0x0200u /* DOMAIN_LOOKUP */)) return ST_ACCESS_DENIED;
         const auto &d = st.domains[e.domain_idx];
         for (ULONG i = 0; i < Count; i++) {
             ULONG r = rids.get()[i];
@@ -1227,6 +1258,7 @@ static WINAPI NTSTATUS tt_SamLookupNamesInDomain(HANDLE DomainHandle, ULONG Coun
         SamHandleEntry e;
         if (!lookup_handle_locked(st, DomainHandle, e) || e.kind != SAM_OBJ_DOMAIN || e.domain_idx >= st.domains.size())
             return ST_INVALID_HANDLE;
+        if (!sam_has_access(e, 0x0200u /* DOMAIN_LOOKUP */)) return ST_ACCESS_DENIED;
         const auto &d = st.domains[e.domain_idx];
         for (ULONG i = 0; i < Count; i++) {
             bool hit = false;
@@ -1316,6 +1348,7 @@ static WINAPI NTSTATUS tt_SamQueryDisplayInformation(HANDLE DomainHandle, ULONG 
         SamHandleEntry e;
         if (!lookup_handle_locked(st, DomainHandle, e) || e.kind != SAM_OBJ_DOMAIN || e.domain_idx >= st.domains.size())
             return ST_INVALID_HANDLE;
+        if (!sam_has_access(e, 0x0100u /* DOMAIN_LIST_ACCOUNTS */)) return ST_ACCESS_DENIED;
         const auto &d = st.domains[e.domain_idx];
         for (const auto &kv : d.users) {
             if (DisplayInformation == 2 && !(kv.second.account_control & 0x80u)) continue; /* WORKSTATION_TRUST_ACCOUNT */
@@ -1444,6 +1477,7 @@ static WINAPI NTSTATUS tt_SamGetDisplayEnumerationIndex(HANDLE DomainHandle, ULO
         SamHandleEntry e;
         if (!lookup_handle_locked(st, DomainHandle, e) || e.kind != SAM_OBJ_DOMAIN || e.domain_idx >= st.domains.size())
             return ST_INVALID_HANDLE;
+        if (!sam_has_access(e, 0x0100u /* DOMAIN_LIST_ACCOUNTS */)) return ST_ACCESS_DENIED;
         const auto &d = st.domains[e.domain_idx];
         if (DisplayInformation == 1 || DisplayInformation == 2 || DisplayInformation == 4) {
             for (const auto &kv : d.users) {
@@ -1485,7 +1519,7 @@ static WINAPI NTSTATUS tt_SamCreateUser2InDomain(HANDLE DomainHandle, UNICODE_ST
     if (!probe_ustr(AccountName, name, false) || name.empty()) return ST_INVALID_PARAMETER;
     if (AccountType == 0) AccountType = 0x00000010u; /* USER_NORMAL_ACCOUNT */
     ACCESS_MASK ug = 0;
-    if (NTSTATUS ast = sam_resolve_access(DesiredAccess, 0x000F07FFu, ug)) return ast;
+    if (NTSTATUS ast = sam_resolve_access(DesiredAccess, kSamUserMap, ug)) return ast;
 
     HANDLE uh = nullptr;
     ACCESS_MASK granted = 0;
@@ -1496,6 +1530,7 @@ static WINAPI NTSTATUS tt_SamCreateUser2InDomain(HANDLE DomainHandle, UNICODE_ST
         SamHandleEntry e;
         if (!lookup_handle_locked(st, DomainHandle, e) || e.kind != SAM_OBJ_DOMAIN || e.domain_idx >= st.domains.size())
             return ST_INVALID_HANDLE;
+        if (!sam_has_access(e, 0x0010u /* DOMAIN_CREATE_USER */)) return ST_ACCESS_DENIED;
         auto &d = st.domains[e.domain_idx];
         for (const auto &kv : d.users) {
             if (u16_ieq(kv.second.name, name)) return ST_USER_EXISTS;
@@ -1537,7 +1572,7 @@ static WINAPI NTSTATUS tt_SamOpenUser(HANDLE DomainHandle, ACCESS_MASK DesiredAc
     if (!UserHandle || !tt_mem_writable(UserHandle, sizeof(*UserHandle))) return ST_INVALID_PARAMETER;
     *UserHandle = nullptr;
     ACCESS_MASK ug = 0;
-    if (NTSTATUS ast = sam_resolve_access(DesiredAccess, 0x000F07FFu, ug)) return ast;
+    if (NTSTATUS ast = sam_resolve_access(DesiredAccess, kSamUserMap, ug)) return ast;
     HANDLE uh = nullptr;
     {
         auto &st = sam_state();
@@ -1565,6 +1600,7 @@ static WINAPI NTSTATUS tt_SamDeleteUser(HANDLE UserHandle)
     SamHandleEntry e;
     if (!lookup_handle_locked(st, UserHandle, e) || e.kind != SAM_OBJ_USER || e.domain_idx >= st.domains.size())
         return ST_INVALID_HANDLE;
+    if (!sam_has_access(e, 0x00010000u /* DELETE */)) return ST_ACCESS_DENIED;
     auto &d = st.domains[e.domain_idx];
     auto it = d.users.find(e.rid);
     if (it == d.users.end()) return ST_NO_SUCH_USER;
@@ -1596,6 +1632,7 @@ static WINAPI NTSTATUS tt_SamEnumerateUsersInDomain(HANDLE DomainHandle, ULONG *
         SamHandleEntry e;
         if (!lookup_handle_locked(st, DomainHandle, e) || e.kind != SAM_OBJ_DOMAIN || e.domain_idx >= st.domains.size())
             return ST_INVALID_HANDLE;
+        if (!sam_has_access(e, 0x0100u /* DOMAIN_LIST_ACCOUNTS */)) return ST_ACCESS_DENIED;
         for (const auto &kv : st.domains[e.domain_idx].users) {
             if (UserAccountControl != 0 && (kv.second.account_control & UserAccountControl) == 0) continue;
             items.push_back({ kv.first, kv.second.name });
@@ -1615,6 +1652,16 @@ static WINAPI NTSTATUS tt_SamQueryInformationUser(HANDLE UserHandle, ULONG UserI
     if (!Buffer || !tt_mem_writable(Buffer, sizeof(*Buffer))) return ST_INVALID_PARAMETER;
     *Buffer = nullptr;
 
+    ACCESS_MASK qu_need = 0;
+    switch (UserInformationClass) {
+    case 1: case 6: case 7: case 8: case 13: qu_need = 0x0001u /* USER_READ_GENERAL */; break;
+    case 2: qu_need = 0x0002u /* USER_READ_PREFERENCES */; break;
+    case 3: case 4: case 10: case 11: case 12: case 14: case 15: qu_need = 0x0008u /* USER_READ_LOGON */; break;
+    case 5: case 16: case 17: case 20: qu_need = 0x0010u /* USER_READ_ACCOUNT */; break;
+    case 9: qu_need = 0x0200u /* USER_READ_GROUP_INFORMATION */; break;
+    default: break;
+    }
+
     SamUser u;
     {
         auto &st = sam_state();
@@ -1622,6 +1669,8 @@ static WINAPI NTSTATUS tt_SamQueryInformationUser(HANDLE UserHandle, ULONG UserI
         SamHandleEntry e;
         if (!lookup_handle_locked(st, UserHandle, e) || e.kind != SAM_OBJ_USER || e.domain_idx >= st.domains.size())
             return ST_INVALID_HANDLE;
+        if (qu_need && !sam_has_access(e, qu_need)) return ST_ACCESS_DENIED;
+        if (UserInformationClass == 21 && !(e.access & 0x001Bu)) return ST_ACCESS_DENIED;
         const auto &d = st.domains[e.domain_idx];
         auto it = d.users.find(e.rid);
         if (it == d.users.end()) return ST_NO_SUCH_USER;
@@ -1813,6 +1862,11 @@ static WINAPI NTSTATUS tt_SamSetInformationUser(HANDLE UserHandle, ULONG UserInf
     SamHandleEntry e;
     if (!lookup_handle_locked(st, UserHandle, e) || e.kind != SAM_OBJ_USER || e.domain_idx >= st.domains.size())
         return ST_INVALID_HANDLE;
+    ACCESS_MASK su_need = 0x0020u /* USER_WRITE_ACCOUNT */;
+    if (UserInformationClass == 2) su_need = 0x0004u /* USER_WRITE_PREFERENCES */;
+    else if (UserInformationClass == 9) su_need = 0x0400u /* USER_WRITE_GROUP_INFORMATION */;
+    else if (UserInformationClass == 24) su_need = 0x0080u /* USER_FORCE_PASSWORD_CHANGE */;
+    if (!sam_has_access(e, su_need)) return ST_ACCESS_DENIED;
     auto &d = st.domains[e.domain_idx];
     auto it = d.users.find(e.rid);
     if (it == d.users.end()) return ST_NO_SUCH_USER;
@@ -1851,7 +1905,7 @@ static WINAPI NTSTATUS tt_SamCreateGroupInDomain(HANDLE DomainHandle, UNICODE_ST
     std::u16string gname;
     if (!probe_ustr(Name, gname, false) || gname.empty()) return ST_INVALID_PARAMETER;
     ACCESS_MASK gg = 0;
-    if (NTSTATUS ast = sam_resolve_access(DesiredAccess, 0x000F001Fu, gg)) return ast;
+    if (NTSTATUS ast = sam_resolve_access(DesiredAccess, kSamGroupMap, gg)) return ast;
 
     HANDLE gh = nullptr;
     ULONG rid = 0;
@@ -1861,6 +1915,7 @@ static WINAPI NTSTATUS tt_SamCreateGroupInDomain(HANDLE DomainHandle, UNICODE_ST
         SamHandleEntry e;
         if (!lookup_handle_locked(st, DomainHandle, e) || e.kind != SAM_OBJ_DOMAIN || e.domain_idx >= st.domains.size())
             return ST_INVALID_HANDLE;
+        if (!sam_has_access(e, 0x0020u /* DOMAIN_CREATE_GROUP */)) return ST_ACCESS_DENIED;
         auto &d = st.domains[e.domain_idx];
         for (const auto &kv : d.groups) {
             if (u16_ieq(kv.second.name, gname)) return ST_GROUP_EXISTS;
@@ -1891,7 +1946,7 @@ static WINAPI NTSTATUS tt_SamOpenGroup(HANDLE DomainHandle, ACCESS_MASK DesiredA
     if (!GroupHandle || !tt_mem_writable(GroupHandle, sizeof(*GroupHandle))) return ST_INVALID_PARAMETER;
     *GroupHandle = nullptr;
     ACCESS_MASK gg = 0;
-    if (NTSTATUS ast = sam_resolve_access(DesiredAccess, 0x000F001Fu, gg)) return ast;
+    if (NTSTATUS ast = sam_resolve_access(DesiredAccess, kSamGroupMap, gg)) return ast;
     HANDLE gh = nullptr;
     {
         auto &st = sam_state();
@@ -1918,6 +1973,7 @@ static WINAPI NTSTATUS tt_SamDeleteGroup(HANDLE GroupHandle)
     SamHandleEntry e;
     if (!lookup_handle_locked(st, GroupHandle, e) || e.kind != SAM_OBJ_GROUP || e.domain_idx >= st.domains.size())
         return ST_INVALID_HANDLE;
+    if (!sam_has_access(e, 0x00010000u /* DELETE */)) return ST_ACCESS_DENIED;
     auto &d = st.domains[e.domain_idx];
     auto it = d.groups.find(e.rid);
     if (it == d.groups.end()) return ST_NO_SUCH_GROUP;
@@ -1947,6 +2003,7 @@ static WINAPI NTSTATUS tt_SamEnumerateGroupsInDomain(HANDLE DomainHandle, ULONG 
         SamHandleEntry e;
         if (!lookup_handle_locked(st, DomainHandle, e) || e.kind != SAM_OBJ_DOMAIN || e.domain_idx >= st.domains.size())
             return ST_INVALID_HANDLE;
+        if (!sam_has_access(e, 0x0100u /* DOMAIN_LIST_ACCOUNTS */)) return ST_ACCESS_DENIED;
         for (const auto &kv : st.domains[e.domain_idx].groups) items.push_back({ kv.first, kv.second.name });
     }
     void *out_buf = nullptr;
@@ -1969,6 +2026,7 @@ static WINAPI NTSTATUS tt_SamQueryInformationGroup(HANDLE GroupHandle, ULONG Gro
         SamHandleEntry e;
         if (!lookup_handle_locked(st, GroupHandle, e) || e.kind != SAM_OBJ_GROUP || e.domain_idx >= st.domains.size())
             return ST_INVALID_HANDLE;
+        if (!sam_has_access(e, 0x0001u /* GROUP_READ_INFORMATION */)) return ST_ACCESS_DENIED;
         auto it = st.domains[e.domain_idx].groups.find(e.rid);
         if (it == st.domains[e.domain_idx].groups.end()) return ST_NO_SUCH_GROUP;
         g = it->second;
@@ -2027,6 +2085,7 @@ static WINAPI NTSTATUS tt_SamSetInformationGroup(HANDLE GroupHandle, ULONG Group
     SamHandleEntry e;
     if (!lookup_handle_locked(st, GroupHandle, e) || e.kind != SAM_OBJ_GROUP || e.domain_idx >= st.domains.size())
         return ST_INVALID_HANDLE;
+    if (!sam_has_access(e, 0x0002u /* GROUP_WRITE_ACCOUNT */)) return ST_ACCESS_DENIED;
     auto &d = st.domains[e.domain_idx];
     auto it = d.groups.find(e.rid);
     if (it == d.groups.end()) return ST_NO_SUCH_GROUP;
@@ -2044,6 +2103,7 @@ static WINAPI NTSTATUS tt_SamAddMemberToGroup(HANDLE GroupHandle, ULONG MemberId
     SamHandleEntry e;
     if (!lookup_handle_locked(st, GroupHandle, e) || e.kind != SAM_OBJ_GROUP || e.domain_idx >= st.domains.size())
         return ST_INVALID_HANDLE;
+    if (!sam_has_access(e, 0x0004u /* GROUP_ADD_MEMBER */)) return ST_ACCESS_DENIED;
     auto &d = st.domains[e.domain_idx];
     auto it = d.groups.find(e.rid);
     if (it == d.groups.end()) return ST_NO_SUCH_GROUP;
@@ -2061,6 +2121,7 @@ static WINAPI NTSTATUS tt_SamRemoveMemberFromGroup(HANDLE GroupHandle, ULONG Mem
     SamHandleEntry e;
     if (!lookup_handle_locked(st, GroupHandle, e) || e.kind != SAM_OBJ_GROUP || e.domain_idx >= st.domains.size())
         return ST_INVALID_HANDLE;
+    if (!sam_has_access(e, 0x0008u /* GROUP_REMOVE_MEMBER */)) return ST_ACCESS_DENIED;
     auto &d = st.domains[e.domain_idx];
     auto it = d.groups.find(e.rid);
     if (it == d.groups.end()) return ST_NO_SUCH_GROUP;
@@ -2076,6 +2137,7 @@ static WINAPI NTSTATUS tt_SamSetMemberAttributesOfGroup(HANDLE GroupHandle, ULON
     SamHandleEntry e;
     if (!lookup_handle_locked(st, GroupHandle, e) || e.kind != SAM_OBJ_GROUP || e.domain_idx >= st.domains.size())
         return ST_INVALID_HANDLE;
+    if (!sam_has_access(e, 0x0002u /* GROUP_WRITE_ACCOUNT */)) return ST_ACCESS_DENIED;
     auto &d = st.domains[e.domain_idx];
     auto it = d.groups.find(e.rid);
     if (it == d.groups.end()) return ST_NO_SUCH_GROUP;
@@ -2104,6 +2166,7 @@ static WINAPI NTSTATUS tt_SamGetMembersInGroup(HANDLE GroupHandle, ULONG **Membe
         SamHandleEntry e;
         if (!lookup_handle_locked(st, GroupHandle, e) || e.kind != SAM_OBJ_GROUP || e.domain_idx >= st.domains.size())
             return ST_INVALID_HANDLE;
+        if (!sam_has_access(e, 0x0010u /* GROUP_LIST_MEMBERS */)) return ST_ACCESS_DENIED;
         const auto &d = st.domains[e.domain_idx];
         auto it = d.groups.find(e.rid);
         if (it == d.groups.end()) return ST_NO_SUCH_GROUP;
@@ -2143,6 +2206,7 @@ static WINAPI NTSTATUS tt_SamGetGroupsForUser(HANDLE UserHandle, GROUP_MEMBERSHI
         SamHandleEntry e;
         if (!lookup_handle_locked(st, UserHandle, e) || e.kind != SAM_OBJ_USER || e.domain_idx >= st.domains.size())
             return ST_INVALID_HANDLE;
+        if (!sam_has_access(e, 0x0100u /* USER_LIST_GROUPS */)) return ST_ACCESS_DENIED;
         const auto &d = st.domains[e.domain_idx];
         if (!d.users.count(e.rid)) return ST_NO_SUCH_USER;
         for (const auto &kv : d.groups) {
@@ -2175,7 +2239,7 @@ static WINAPI NTSTATUS tt_SamCreateAliasInDomain(HANDLE DomainHandle, UNICODE_ST
     std::u16string aname;
     if (!probe_ustr(AccountName, aname, false) || aname.empty()) return ST_INVALID_PARAMETER;
     ACCESS_MASK ag = 0;
-    if (NTSTATUS ast = sam_resolve_access(DesiredAccess, 0x000F001Fu, ag)) return ast;
+    if (NTSTATUS ast = sam_resolve_access(DesiredAccess, kSamAliasMap, ag)) return ast;
 
     HANDLE ah = nullptr;
     ULONG rid = 0;
@@ -2185,6 +2249,7 @@ static WINAPI NTSTATUS tt_SamCreateAliasInDomain(HANDLE DomainHandle, UNICODE_ST
         SamHandleEntry e;
         if (!lookup_handle_locked(st, DomainHandle, e) || e.kind != SAM_OBJ_DOMAIN || e.domain_idx >= st.domains.size())
             return ST_INVALID_HANDLE;
+        if (!sam_has_access(e, 0x0040u /* DOMAIN_CREATE_ALIAS */)) return ST_ACCESS_DENIED;
         auto &d = st.domains[e.domain_idx];
         for (const auto &kv : d.aliases) {
             if (u16_ieq(kv.second.name, aname)) return ST_ALIAS_EXISTS;
@@ -2215,7 +2280,7 @@ static WINAPI NTSTATUS tt_SamOpenAlias(HANDLE DomainHandle, ACCESS_MASK DesiredA
     if (!AliasHandle || !tt_mem_writable(AliasHandle, sizeof(*AliasHandle))) return ST_INVALID_PARAMETER;
     *AliasHandle = nullptr;
     ACCESS_MASK ag = 0;
-    if (NTSTATUS ast = sam_resolve_access(DesiredAccess, 0x000F001Fu, ag)) return ast;
+    if (NTSTATUS ast = sam_resolve_access(DesiredAccess, kSamAliasMap, ag)) return ast;
     HANDLE ah = nullptr;
     {
         auto &st = sam_state();
@@ -2242,6 +2307,7 @@ static WINAPI NTSTATUS tt_SamDeleteAlias(HANDLE AliasHandle)
     SamHandleEntry e;
     if (!lookup_handle_locked(st, AliasHandle, e) || e.kind != SAM_OBJ_ALIAS || e.domain_idx >= st.domains.size())
         return ST_INVALID_HANDLE;
+    if (!sam_has_access(e, 0x00010000u /* DELETE */)) return ST_ACCESS_DENIED;
     auto &d = st.domains[e.domain_idx];
     auto it = d.aliases.find(e.rid);
     if (it == d.aliases.end()) return ST_NO_SUCH_ALIAS;
@@ -2271,6 +2337,7 @@ static WINAPI NTSTATUS tt_SamEnumerateAliasesInDomain(HANDLE DomainHandle, ULONG
         SamHandleEntry e;
         if (!lookup_handle_locked(st, DomainHandle, e) || e.kind != SAM_OBJ_DOMAIN || e.domain_idx >= st.domains.size())
             return ST_INVALID_HANDLE;
+        if (!sam_has_access(e, 0x0100u /* DOMAIN_LIST_ACCOUNTS */)) return ST_ACCESS_DENIED;
         for (const auto &kv : st.domains[e.domain_idx].aliases) items.push_back({ kv.first, kv.second.name });
     }
     void *out_buf = nullptr;
@@ -2293,6 +2360,7 @@ static WINAPI NTSTATUS tt_SamQueryInformationAlias(HANDLE AliasHandle, ULONG Ali
         SamHandleEntry e;
         if (!lookup_handle_locked(st, AliasHandle, e) || e.kind != SAM_OBJ_ALIAS || e.domain_idx >= st.domains.size())
             return ST_INVALID_HANDLE;
+        if (!sam_has_access(e, 0x0008u /* ALIAS_READ_INFORMATION */)) return ST_ACCESS_DENIED;
         auto it = st.domains[e.domain_idx].aliases.find(e.rid);
         if (it == st.domains[e.domain_idx].aliases.end()) return ST_NO_SUCH_ALIAS;
         a = it->second;
@@ -2334,6 +2402,7 @@ static WINAPI NTSTATUS tt_SamSetInformationAlias(HANDLE AliasHandle, ULONG Alias
     SamHandleEntry e;
     if (!lookup_handle_locked(st, AliasHandle, e) || e.kind != SAM_OBJ_ALIAS || e.domain_idx >= st.domains.size())
         return ST_INVALID_HANDLE;
+    if (!sam_has_access(e, 0x0010u /* ALIAS_WRITE_ACCOUNT */)) return ST_ACCESS_DENIED;
     auto &d = st.domains[e.domain_idx];
     auto it = d.aliases.find(e.rid);
     if (it == d.aliases.end()) return ST_NO_SUCH_ALIAS;
@@ -2352,6 +2421,7 @@ static WINAPI NTSTATUS tt_SamAddMemberToAlias(HANDLE AliasHandle, void *MemberId
     SamHandleEntry e;
     if (!lookup_handle_locked(st, AliasHandle, e) || e.kind != SAM_OBJ_ALIAS || e.domain_idx >= st.domains.size())
         return ST_INVALID_HANDLE;
+    if (!sam_has_access(e, 0x0001u /* ALIAS_ADD_MEMBER */)) return ST_ACCESS_DENIED;
     auto &d = st.domains[e.domain_idx];
     auto it = d.aliases.find(e.rid);
     if (it == d.aliases.end()) return ST_NO_SUCH_ALIAS;
@@ -2370,6 +2440,7 @@ static WINAPI NTSTATUS tt_SamAddMultipleMembersToAlias(HANDLE AliasHandle, void 
         tt::ScopedLock lk(st.mu);
         SamHandleEntry e;
         if (!lookup_handle_locked(st, AliasHandle, e) || e.kind != SAM_OBJ_ALIAS) return ST_INVALID_HANDLE;
+        if (!sam_has_access(e, 0x0001u /* ALIAS_ADD_MEMBER */)) return ST_ACCESS_DENIED;
         return ST_SUCCESS;
     }
     size_t ptr_bytes = 0;
@@ -2388,6 +2459,7 @@ static WINAPI NTSTATUS tt_SamAddMultipleMembersToAlias(HANDLE AliasHandle, void 
     SamHandleEntry e;
     if (!lookup_handle_locked(st, AliasHandle, e) || e.kind != SAM_OBJ_ALIAS || e.domain_idx >= st.domains.size())
         return ST_INVALID_HANDLE;
+    if (!sam_has_access(e, 0x0001u /* ALIAS_ADD_MEMBER */)) return ST_ACCESS_DENIED;
     auto &d = st.domains[e.domain_idx];
     auto it = d.aliases.find(e.rid);
     if (it == d.aliases.end()) return ST_NO_SUCH_ALIAS;
@@ -2409,6 +2481,7 @@ static WINAPI NTSTATUS tt_SamRemoveMemberFromAlias(HANDLE AliasHandle, void *Mem
     SamHandleEntry e;
     if (!lookup_handle_locked(st, AliasHandle, e) || e.kind != SAM_OBJ_ALIAS || e.domain_idx >= st.domains.size())
         return ST_INVALID_HANDLE;
+    if (!sam_has_access(e, 0x0002u /* ALIAS_REMOVE_MEMBER */)) return ST_ACCESS_DENIED;
     auto &d = st.domains[e.domain_idx];
     auto it = d.aliases.find(e.rid);
     if (it == d.aliases.end()) return ST_NO_SUCH_ALIAS;
@@ -2429,6 +2502,7 @@ static WINAPI NTSTATUS tt_SamRemoveMultipleMembersFromAlias(HANDLE AliasHandle, 
         tt::ScopedLock lk(st.mu);
         SamHandleEntry e;
         if (!lookup_handle_locked(st, AliasHandle, e) || e.kind != SAM_OBJ_ALIAS) return ST_INVALID_HANDLE;
+        if (!sam_has_access(e, 0x0002u /* ALIAS_REMOVE_MEMBER */)) return ST_ACCESS_DENIED;
         return ST_SUCCESS;
     }
     size_t ptr_bytes = 0;
@@ -2447,6 +2521,7 @@ static WINAPI NTSTATUS tt_SamRemoveMultipleMembersFromAlias(HANDLE AliasHandle, 
     SamHandleEntry e;
     if (!lookup_handle_locked(st, AliasHandle, e) || e.kind != SAM_OBJ_ALIAS || e.domain_idx >= st.domains.size())
         return ST_INVALID_HANDLE;
+    if (!sam_has_access(e, 0x0002u /* ALIAS_REMOVE_MEMBER */)) return ST_ACCESS_DENIED;
     auto &d = st.domains[e.domain_idx];
     auto it = d.aliases.find(e.rid);
     if (it == d.aliases.end()) return ST_NO_SUCH_ALIAS;
@@ -2474,6 +2549,7 @@ static WINAPI NTSTATUS tt_SamGetMembersInAlias(HANDLE AliasHandle, void ***Membe
         SamHandleEntry e;
         if (!lookup_handle_locked(st, AliasHandle, e) || e.kind != SAM_OBJ_ALIAS || e.domain_idx >= st.domains.size())
             return ST_INVALID_HANDLE;
+        if (!sam_has_access(e, 0x0004u /* ALIAS_LIST_MEMBERS */)) return ST_ACCESS_DENIED;
         auto it = st.domains[e.domain_idx].aliases.find(e.rid);
         if (it == st.domains[e.domain_idx].aliases.end()) return ST_NO_SUCH_ALIAS;
         mems = it->second.members;
@@ -2520,6 +2596,7 @@ static WINAPI NTSTATUS tt_SamGetAliasMembership(HANDLE DomainHandle, ULONG Passe
         SamHandleEntry e;
         if (!lookup_handle_locked(st, DomainHandle, e) || e.kind != SAM_OBJ_DOMAIN || e.domain_idx >= st.domains.size())
             return ST_INVALID_HANDLE;
+        if (!sam_has_access(e, 0x0080u /* DOMAIN_GET_ALIAS_MEMBERSHIP */)) return ST_ACCESS_DENIED;
         const auto &d = st.domains[e.domain_idx];
         for (const auto &kv : d.aliases) {
             bool matched = false;
@@ -2551,6 +2628,7 @@ static WINAPI NTSTATUS tt_SamRemoveMemberFromForeignDomain(HANDLE DomainHandle, 
     SamHandleEntry e;
     if (!lookup_handle_locked(st, DomainHandle, e) || e.kind != SAM_OBJ_DOMAIN || e.domain_idx >= st.domains.size())
         return ST_INVALID_HANDLE;
+    if (!sam_has_access(e, 0x0400u /* DOMAIN_ADMINISTER_SERVER */)) return ST_ACCESS_DENIED;
     auto &d = st.domains[e.domain_idx];
     for (auto &kv : d.aliases) {
         kv.second.members.erase(
@@ -2731,6 +2809,7 @@ static WINAPI NTSTATUS tt_SamChangePasswordUser(HANDLE UserHandle, UNICODE_STRIN
     SamHandleEntry e;
     if (!lookup_handle_locked(st, UserHandle, e) || e.kind != SAM_OBJ_USER || e.domain_idx >= st.domains.size())
         return ST_INVALID_HANDLE;
+    if (!sam_has_access(e, 0x0040u /* USER_CHANGE_PASSWORD */)) return ST_ACCESS_DENIED;
     auto &d = st.domains[e.domain_idx];
     auto it = d.users.find(e.rid);
     if (it == d.users.end()) return ST_NO_SUCH_USER;
@@ -2822,6 +2901,7 @@ static WINAPI NTSTATUS tt_SamiChangePasswordUser(HANDLE UserHandle, BOOLEAN LmPr
     SamHandleEntry e;
     if (!lookup_handle_locked(st, UserHandle, e) || e.kind != SAM_OBJ_USER || e.domain_idx >= st.domains.size())
         return ST_INVALID_HANDLE;
+    if (!sam_has_access(e, 0x0040u /* USER_CHANGE_PASSWORD */)) return ST_ACCESS_DENIED;
     st.domains[e.domain_idx].modified_count++;
     return ST_SUCCESS;
 }
@@ -2957,6 +3037,7 @@ static WINAPI NTSTATUS tt_SamiSetBootKeyInformation(HANDLE ServerHandle, ULONG B
     SamHandleEntry e;
     if (!lookup_handle_locked(st, ServerHandle, e) || e.kind != SAM_OBJ_SERVER)
         return ST_INVALID_HANDLE;
+    if (!sam_has_access(e, 0x0004u /* SAM_SERVER_INITIALIZE */)) return ST_ACCESS_DENIED;
     st.boot_key_type = BootKeyType;
     return ST_SUCCESS;
 }
