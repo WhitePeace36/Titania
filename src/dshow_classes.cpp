@@ -2165,16 +2165,17 @@ public:
         if (!other) return E_INVALIDARG;
         if (other == this) return S_OK;
         if (!tt_probe_com_iface(other, 21, true)) return E_POINTER;
-        WCHAR *dn = nullptr;
+        tt::CallRefs refs;
         AddRef();
+        refs.hold(this, [](void *p) { static_cast<DeviceMonikerImpl *>(p)->Release(); });
+        WCHAR *dn = nullptr;
         HRESULT hr = E_FAIL;
         { tt::AppCall app; hr = other->GetDisplayName(nullptr, nullptr, &dn); }
-        if (hr < 0 || !dn) { Release(); return S_FALSE; }
+        if (hr < 0 || !dn) return S_FALSE;
+        refs.hold(dn, [](void *p) { tt_CoTaskMemFree(p); });
         std::u16string s;
         bool ok = safe_read_wstr(dn, 4096, &s);
-        tt_CoTaskMemFree(dn);
         bool eq = ok && u16_ieq(s, display_name_.c_str());
-        Release();
         return eq ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Hash(DWORD *h) override
@@ -2209,8 +2210,11 @@ public:
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
         if (!other || !tt_probe_com_iface(other, 23, true)) return E_INVALIDARG;
+        tt::CallRefs refs;
         AddRef();
+        refs.hold(this, [](void *p) { static_cast<DeviceMonikerImpl *>(p)->Release(); });
         if (IsEqual(other) == S_OK) {
+            refs.give(this);
             *out = this;
             return (HRESULT)0x000401E5u; /* MK_S_HIM */
         }
@@ -2218,7 +2222,6 @@ public:
         auto fn = (mrp_t)tt_builtin_lookup("ole32", "MonikerRelativePathTo");
         HRESULT hr = (HRESULT)0x800401E8u /* MK_E_NOTBINDABLE */;
         if (fn) { tt::AppCall app; hr = fn(this, other, out, TRUE); }
-        Release();
         return hr;
     }
     HRESULT WINAPI GetDisplayName(ttcom::IBindCtx *, ttcom::IMoniker *, WCHAR **out) override
@@ -2509,11 +2512,12 @@ HRESULT WINAPI DeviceMonikerImpl::Save(void *pStm, BOOL)
 {
     ISeqStream_ds *stm = nullptr;
     if (HRESULT hr = seq_stream_of(pStm, &stm); hr < 0) return hr;
+    tt::CallRefs refs;
+    refs.hold(stm, [](void *p) { tt::com_release_safe(static_cast<ISeqStream_ds *>(p)); });
     const ULONG bytes = (ULONG)((display_name_.size() + 1) * sizeof(char16_t));
     ULONG wr = 0;
     HRESULT hr;
     { tt::AppCall ac; hr = stm->Write(display_name_.c_str(), bytes, &wr); }
-    tt::com_release_safe(stm);
     return hr < 0 ? hr : wr == bytes ? S_OK : E_FAIL;
 }
 HRESULT WINAPI DeviceMonikerImpl::Load(void *pStm)
@@ -2521,6 +2525,8 @@ HRESULT WINAPI DeviceMonikerImpl::Load(void *pStm)
     if (pStm && !display_name_.empty()) return S_OK;   /* a moniker does not change: others may be reading it */
     ISeqStream_ds *stm = nullptr;
     if (HRESULT hr = seq_stream_of(pStm, &stm); hr < 0) return hr;
+    tt::CallRefs refs;
+    refs.hold(stm, [](void *p) { tt::com_release_safe(static_cast<ISeqStream_ds *>(p)); });
     HRESULT hr = S_OK;
     std::u16string name;
     while (hr >= 0) {
@@ -2531,7 +2537,7 @@ HRESULT WINAPI DeviceMonikerImpl::Load(void *pStm)
         if (got != sizeof c || name.size() >= 2047) hr = E_FAIL;
         else name += c;
     }
-    tt::com_release_safe(stm);
+    refs.undo(stm);
     if (hr < 0) return hr;
     ttcom::IMoniker *mk = nullptr;
     hr = ParseDisplayName(nullptr, nullptr, (WCHAR *)name.data(), nullptr, &mk);
@@ -3767,8 +3773,10 @@ public:
     }
     void sync_conn_refs()
     {
-        std::shared_ptr<IMemAllocator_> ra = make_com_shared(alloc_);
-        std::shared_ptr<IMemInputPin_> ri = make_com_shared(input_);
+        IMemAllocator_ *pa = pin_alloc();
+        IMemInputPin_ *pi = pin_input();
+        std::shared_ptr<IMemAllocator_> ra = make_com_shared(pa, false);
+        std::shared_ptr<IMemInputPin_> ri = make_com_shared(pi, false);
         std::shared_ptr<IMemAllocator_> old_a;
         std::shared_ptr<IMemInputPin_> old_i;
         {
@@ -3802,10 +3810,9 @@ public:
                 HRESULT nhr = E_FAIL;
                 if (a->SetProperties(&req, &act) >= 0) { tt::AppCall app; nhr = in->NotifyAllocator(a, TRUE); }
                 if (nhr >= 0) {
+                    if (!adopt_conn(in, a)) return VFW_E_NOT_CONNECTED;
                     refs.give(a);
                     refs.give(in);
-                    input_ = in;
-                    alloc_ = a;
                     sync_conn_refs();
                     return S_OK;
                 }
@@ -3828,10 +3835,9 @@ public:
                 HRESULT nhr;
                 { tt::AppCall app; nhr = in->NotifyAllocator(a, FALSE); }
                 if (nhr >= 0) {
+                    if (!adopt_conn(in, a)) return VFW_E_NOT_CONNECTED;
                     refs.give(a);
                     refs.give(in);
-                    input_ = in;
-                    alloc_ = a;
                     sync_conn_refs();
                     return S_OK;
                 }
@@ -3857,10 +3863,9 @@ public:
                 HRESULT nhr = E_FAIL;
                 if (a->SetProperties(&req, &act) >= 0) { tt::AppCall app; nhr = in->NotifyAllocator(a, FALSE); }
                 if (nhr >= 0) {
+                    if (!adopt_conn(in, a)) return VFW_E_NOT_CONNECTED;
                     refs.give(a);
                     refs.give(in);
-                    input_ = in;
-                    alloc_ = a;
                     sync_conn_refs();
                     return S_OK;
                 }
@@ -3986,6 +3991,7 @@ public:
                 bool eq = (mt->majortype == in_mt.majortype && mt->subtype == in_mt.subtype &&
                            mt->formattype == in_mt.formattype && mt->cbFormat == in_mt.cbFormat &&
                            (!mt->cbFormat || (mt->pbFormat && in_mt.pbFormat &&
+                                              tt_mem_readable(mt->pbFormat, mt->cbFormat) &&
                                               memcmp(mt->pbFormat, in_mt.pbFormat, mt->cbFormat) == 0)));
                 ds::mt_free(&in_mt);
                 if (eq) return S_OK;
@@ -5389,12 +5395,14 @@ public:
         if (!s || !tt_probe_com_slots(s, { 3, 11 })) return E_POINTER;
         if (clsid_ == CLSID_SmartTee) {
             HRESULT hr = S_OK;
-            if (outs_.size() >= 1 && outs_[0]->connected())
+            if (outs_.size() >= 1 && outs_[0]->connected_locked())
                 hr = outs_[0]->deliver(s);
-            if (outs_.size() >= 2 && outs_[1]->connected()) {
+            if (outs_.size() >= 2 && outs_[1]->connected_locked()) {
                 IMediaSample_ *copy = nullptr;
                 /* AM_GBF_NOWAIT (4): SmartTee shares input's allocator; never self-deadlock on a 1-buffer allocator. */
-                if (outs_[1]->alloc_ && outs_[1]->alloc_->GetBuffer(&copy, nullptr, nullptr, 4 /* AM_GBF_NOWAIT */) >= 0 && copy) {
+                if (outs_[1]->get_buffer(&copy, 4 /* AM_GBF_NOWAIT */) >= 0 && copy) {
+                    tt::CallRefs crefs;
+                    crefs.hold(copy, [](void *x) { tt::com_release_safe(static_cast<IMediaSample_ *>(x)); });
                     BYTE *src_p = nullptr, *dst_p = nullptr;
                     LONG act = 0;
                     HRESULT ghr;
@@ -5413,14 +5421,13 @@ public:
                     copy->SetPreroll(preroll);
                     copy->SetSyncPoint(syncp);
                     outs_[1]->deliver(copy);
-                    copy->Release();
                 } else {
                     outs_[1]->deliver(s);
                 }
             }
             return hr;
         }
-        if (clsid_ == CLSID_Colour && !outs_.empty() && outs_[0]->connected() && outs_[0]->alloc_) {
+        if (clsid_ == CLSID_Colour && !outs_.empty() && outs_[0]->connected_locked()) {
             if (!tt_probe_com_slots(s, { 3, 5, 7, 11, 13, 15, 17 })) return E_POINTER;
             GenericOutPin *op = outs_[0];
             AM_MEDIA_TYPE *in_dyn = nullptr;
@@ -5467,7 +5474,7 @@ public:
                 ds::mt_delete(pre_dyn);
             }
             if (!out_s) {
-                HRESULT hr = op->alloc_->GetBuffer(&out_s, nullptr, nullptr, 0);
+                HRESULT hr = op->get_buffer(&out_s);
                 if (hr < 0 || !out_s) return hr < 0 ? hr : E_FAIL;
             }
             AM_MEDIA_TYPE *dyn = nullptr;
@@ -5528,11 +5535,11 @@ public:
             out_s->Release();
             return hr;
         }
-        if (clsid_ == CLSID_AVIDec && !outs_.empty() && outs_[0]->connected() && outs_[0]->alloc_) {
+        if (clsid_ == CLSID_AVIDec && !outs_.empty() && outs_[0]->connected_locked()) {
             if (!tt_probe_com_slots(s, { 3, 5, 7, 9, 11, 15 })) return E_POINTER;
             GenericOutPin *op = outs_[0];
             IMediaSample_ *out_s = nullptr;
-            HRESULT hr = op->alloc_->GetBuffer(&out_s, nullptr, nullptr, 0);
+            HRESULT hr = op->get_buffer(&out_s);
             if (hr < 0 || !out_s) return hr < 0 ? hr : E_FAIL;
             AM_MEDIA_TYPE *dyn = nullptr;
             if (out_s->GetMediaType(&dyn) == S_OK && dyn) {
@@ -5615,7 +5622,7 @@ public:
             out_s->Release();
             return hr;
         }
-        if (clsid_ == CLSID_ACMWrapper && !outs_.empty() && outs_[0]->connected() && outs_[0]->alloc_) {
+        if (clsid_ == CLSID_ACMWrapper && !outs_.empty() && outs_[0]->connected_locked()) {
             if (!tt_probe_com_slots(s, { 3, 5, 11, 15 })) return E_POINTER;
             GenericOutPin *op = outs_[0];
             if (in_ && in_->mt_.pbFormat && in_->mt_.cbFormat >= 16 && op->mt_.pbFormat && op->mt_.cbFormat >= 16) {
@@ -5634,7 +5641,7 @@ public:
                 HRESULT last_hr = S_OK;
                 while (src_off < (DWORD)src_len) {
                     IMediaSample_ *out_s = nullptr;
-                    HRESULT hr = op->alloc_->GetBuffer(&out_s, nullptr, nullptr, 0);
+                    HRESULT hr = op->get_buffer(&out_s);
                     if (hr < 0 || !out_s) return hr < 0 ? hr : E_FAIL;
                     BYTE *dst_p = nullptr;
                     LONG dst_cap = out_s->GetSize();
@@ -5690,7 +5697,7 @@ public:
             }
         }
         if ((clsid_ == CLSID_CMpegAudioCodec || clsid_ == CLSID_MPEGLayer3Decoder) &&
-            !outs_.empty() && outs_[0]->connected() && outs_[0]->alloc_) {
+            !outs_.empty() && outs_[0]->connected_locked()) {
 #ifndef TT_HAVE_FFMPEG
             return E_FAIL;
 #else
@@ -5812,7 +5819,7 @@ public:
             HRESULT last_hr = S_OK;
             while (off < pcm_out.size()) {
                 IMediaSample_ *out_s = nullptr;
-                HRESULT hr = op->alloc_->GetBuffer(&out_s, nullptr, nullptr, 0);
+                HRESULT hr = op->get_buffer(&out_s);
                 if (hr < 0 || !out_s) return hr < 0 ? hr : E_FAIL;
                 BYTE *dst_p = nullptr;
                 LONG dst_cap = out_s->GetSize();
@@ -5843,7 +5850,7 @@ public:
             return last_hr;
 #endif
         }
-        if (clsid_ == CLSID_CMpegVideoCodec && !outs_.empty() && outs_[0]->connected() && outs_[0]->alloc_) {
+        if (clsid_ == CLSID_CMpegVideoCodec && !outs_.empty() && outs_[0]->connected_locked()) {
 #ifndef TT_HAVE_FFMPEG
             return E_FAIL;
 #else
@@ -5899,7 +5906,7 @@ public:
             HRESULT last_hr = S_OK;
             for (size_t fi = 0; fi < frames.size(); ++fi) {
                 IMediaSample_ *out_s = nullptr;
-                HRESULT hr = op->alloc_->GetBuffer(&out_s, nullptr, nullptr, 0);
+                HRESULT hr = op->get_buffer(&out_s);
                 if (hr < 0 || !out_s) return hr < 0 ? hr : E_FAIL;
                 AM_MEDIA_TYPE *dyn = nullptr;
                 LONG dyn_len = 0;
@@ -5934,7 +5941,7 @@ public:
         }
         HRESULT hr = S_OK;
         for (auto *op : outs_) {
-            if (op->connected()) hr = op->deliver(s);
+            if (op->connected_locked()) hr = op->deliver(s);
         }
         return hr;
     }
@@ -5943,7 +5950,7 @@ public:
         if (state_ == State_Stopped) return S_OK;
         if (flushing_) return (clsid_ == CLSID_SmartTee) ? S_OK : S_FALSE;
 #ifdef TT_HAVE_FFMPEG
-        if (clsid_ == CLSID_CMpegVideoCodec && !outs_.empty() && outs_[0]->connected() && outs_[0]->alloc_) {
+        if (clsid_ == CLSID_CMpegVideoCodec && !outs_.empty() && outs_[0]->connected_locked()) {
             GenericOutPin *op = outs_[0];
             bool draining = false;
             {
@@ -5970,7 +5977,9 @@ public:
                 if (!have_frame) break;
                 if (!converted) continue;
                 IMediaSample_ *out_s = nullptr;
-                if (op->alloc_->GetBuffer(&out_s, nullptr, nullptr, 0) < 0 || !out_s) break;
+                if (op->get_buffer(&out_s) < 0 || !out_s) break;
+                tt::CallRefs orefs;
+                orefs.hold(out_s, [](void *x) { tt::com_release_safe(static_cast<IMediaSample_ *>(x)); });
                 BYTE *dst_p = nullptr;
                 LONG dst_cap = out_s->GetSize();
                 LONG out_len = op->mt_.lSampleSize > 0 ? (LONG)op->mt_.lSampleSize : dst_cap;
@@ -5987,7 +5996,6 @@ public:
                 out_s->SetSyncPoint(TRUE);
                 out_s->SetDiscontinuity(FALSE);
                 op->deliver(out_s);
-                out_s->Release();
             }
             if (draining) {
                 pthread_mutex_lock(&mpeg_mu_);
@@ -5996,13 +6004,13 @@ public:
             }
         }
 #endif
-        for (auto *op : outs_) if (op->connected()) op->deliver_eos();
+        for (auto *op : outs_) if (op->connected_locked()) op->deliver_eos();
         return S_OK;
     }
     HRESULT begin_flush(ds::InputPin *) override
     {
         flushing_ = true;
-        for (auto *op : outs_) if (op->connected()) op->deliver_begin_flush();
+        for (auto *op : outs_) if (op->connected_locked()) op->deliver_begin_flush();
         return S_OK;
     }
     HRESULT end_flush(ds::InputPin *) override
@@ -6017,12 +6025,12 @@ public:
             pthread_mutex_unlock(&acm_mu_);
         }
         mpeg_flush();
-        for (auto *op : outs_) if (op->connected()) op->deliver_end_flush();
+        for (auto *op : outs_) if (op->connected_locked()) op->deliver_end_flush();
         return S_OK;
     }
     HRESULT new_segment(ds::InputPin *, REFERENCE_TIME a, REFERENCE_TIME b, double r) override
     {
-        for (auto *op : outs_) if (op->connected()) op->deliver_new_segment(a, b, r);
+        for (auto *op : outs_) if (op->connected_locked()) op->deliver_new_segment(a, b, r);
         return S_OK;
     }
 };
@@ -6312,7 +6320,9 @@ public:
         for (const auto &t : types_) {
             if (mt->majortype == t.majortype && mt->subtype == t.subtype &&
                 mt->formattype == t.formattype && mt->cbFormat == t.cbFormat &&
-                (!mt->cbFormat || (mt->pbFormat && t.pbFormat && memcmp(mt->pbFormat, t.pbFormat, mt->cbFormat) == 0)))
+                (!mt->cbFormat || (mt->pbFormat && t.pbFormat &&
+                                   tt_mem_readable(mt->pbFormat, mt->cbFormat) &&
+                                   memcmp(mt->pbFormat, t.pbFormat, mt->cbFormat) == 0)))
                 return S_OK;
         }
         return S_FALSE;
@@ -6908,9 +6918,11 @@ public:
             }
             for (const auto &pkt : op->packets_) {
                 if (__atomic_load_n(&self->stop_worker_, __ATOMIC_ACQUIRE)) break;
-                if (!op->alloc_) break;
                 IMediaSample_ *s = nullptr;
-                if (op->alloc_->GetBuffer(&s, nullptr, nullptr, 0) < 0 || !s) break;
+                if (op->get_buffer(&s) < 0 || !s) break;
+                tt::CallRefs srefs;
+                srefs.hold(s, [](void *x) { tt::com_release_safe(static_cast<IMediaSample_ *>(x)); });
+                if (!tt_probe_com_slots(s, { 3, 4, 6, 8, 12, 13 })) break;
                 /* Downstream allocators (e.g. DirectDrawMediaStream's direct-surface allocator) attach
                  * a top-down / pitched VIDEOINFO via GetMediaType on the first sample of a surface. */
                 if (has_rgb_src) {
@@ -6918,6 +6930,7 @@ public:
                     HRESULT ghr = S_FALSE;
                     { tt::AppCall ac; ghr = s->GetMediaType(&dmt); }
                     if (ghr == S_OK && dmt && tt_mem_readable(dmt, sizeof(*dmt))) {
+                        srefs.hold(dmt, [](void *x) { if (tt_mem_writable(x, sizeof(AM_MEDIA_TYPE))) ds::mt_delete(static_cast<AM_MEDIA_TYPE *>(x)); });
                         const BITMAPINFOHEADER_ *dbih = ds::mt_bih(dmt);
                         uint64_t dstride = 0;
                         if (dmt->majortype == MEDIATYPE_Video && dmt->subtype == op->mt_.subtype &&
@@ -6945,18 +6958,20 @@ public:
                             }
                             op->has_dyn_fmt_ = true;
                         }
-                        if (tt_mem_writable(dmt, sizeof(*dmt))) ds::mt_delete(dmt);
+                        srefs.undo(dmt);
                     }
                 }
                 BYTE *dst = nullptr;
-                LONG cap = s->GetSize();
+                LONG cap = 0;
+                HRESULT phr = E_FAIL;
+                { tt::AppCall ac; cap = s->GetSize(); phr = s->GetPointer(&dst); }
                 LONG len = (LONG)pkt.data.size();
                 if (len > cap) len = cap;
                 if (has_rgb_src && op->has_dyn_fmt_ &&
                     (op->dst_top_down_ != src_top_down || op->dst_stride_ != src_stride ||
                      op->dst_h_ != src_h || op->dst_rc_.left > 0 || op->dst_rc_.top > 0 ||
                      op->dst_rc_.right < src_w || op->dst_rc_.bottom < src_h) &&
-                    cap > 0 && s->GetPointer(&dst) >= 0 && dst) {
+                    cap > 0 && phr >= 0 && dst && tt_mem_writable(dst, (size_t)cap)) {
                     LONG off_x = op->dst_rc_.left > 0 ? op->dst_rc_.left : 0;
                     LONG off_y = op->dst_rc_.top > 0 ? op->dst_rc_.top : 0;
                     LONG rc_w = (op->dst_rc_.right > off_x) ? (op->dst_rc_.right - off_x) : op->dst_w_;
@@ -6982,18 +6997,22 @@ public:
                                 memcpy(dst + (size_t)doff, pkt.data.data() + (size_t)soff, (size_t)row_bytes);
                         }
                     }
-                    s->SetActualDataLength(cap);
+                    { tt::AppCall ac; s->SetActualDataLength(cap); }
                 } else {
-                    if (len > 0 && s->GetPointer(&dst) >= 0 && dst) memcpy(dst, pkt.data.data(), (size_t)len);
-                    s->SetActualDataLength(len);
+                    if (len > 0 && phr >= 0 && dst && tt_mem_writable(dst, (size_t)len))
+                        memcpy(dst, pkt.data.data(), (size_t)len);
+                    { tt::AppCall ac; s->SetActualDataLength(len); }
                 }
-                if (pkt.has_time) {
-                    REFERENCE_TIME st = pkt.start, en = pkt.stop;
-                    s->SetTime(&st, &en);
+                {
+                    tt::AppCall ac;
+                    if (pkt.has_time) {
+                        REFERENCE_TIME st = pkt.start, en = pkt.stop;
+                        s->SetTime(&st, &en);
+                    }
+                    s->SetSyncPoint(pkt.sync ? TRUE : FALSE);
                 }
-                s->SetSyncPoint(pkt.sync ? TRUE : FALSE);
                 HRESULT hr = op->deliver(s);
-                s->Release();
+                srefs.undo(s);
                 if (hr != S_OK) break;
             }
             if (!__atomic_load_n(&self->stop_worker_, __ATOMIC_ACQUIRE)) op->deliver_eos();
@@ -7236,9 +7255,9 @@ HRESULT WINAPI PullSplitSeeking::SetPositions(LONGLONG *cur, DWORD cf, LONGLONG 
             }
         }
         if (active) {
-            for (auto *o : snap) if (o->connected()) o->deliver_begin_flush();
+            for (auto *o : snap) if (o->connected_locked()) o->deliver_begin_flush();
             pin_->sf_->stop_streaming();
-            for (auto *o : snap) if (o->connected()) o->deliver_end_flush();
+            for (auto *o : snap) if (o->connected_locked()) o->deliver_end_flush();
             {
                 tt::ScopedLock l(pin_->sf_->lock_);
                 if (pin_->sf_->state_ != State_Stopped && !pin_->sf_->stopping_ && !pin_->sf_->worker_) {
@@ -7941,60 +7960,50 @@ public:
         e.merit = 0x600000;
         e.legacy = legacy;
         if (prf2) {
-            if (!tt_mem_readable(prf2, sizeof(*prf2))) return E_POINTER;
-            e.merit = prf2->dwMerit;
-            if (prf2->dwVersion == 1 && prf2->cPins > 0) {
+            REGFILTER2_ rf2{};
+            if (!tt_peek_copy(&rf2, prf2, sizeof(rf2))) return E_POINTER;
+            e.merit = rf2.dwMerit;
+            auto copy_pin_mt = [](const REGPINTYPES_ *lp, ULONG nmt, GUID &maj, GUID &sub) {
+                if (!nmt || !lp) return;
+                REGPINTYPES_ rpt{};
+                if (!tt_peek_copy(&rpt, lp, sizeof(rpt))) return;
+                if (rpt.clsMajorType) tt_peek_copy(&maj, rpt.clsMajorType, sizeof(GUID));
+                if (rpt.clsMinorType) tt_peek_copy(&sub, rpt.clsMinorType, sizeof(GUID));
+            };
+            if (rf2.dwVersion == 1 && rf2.cPins > 0) {
                 size_t pb = 0;
-                if (prf2->cPins > 64) return E_INVALIDARG;
-                if (!prf2->rgPins || !tt::checked_mul((size_t)prf2->cPins, sizeof(REGFILTERPINS_), &pb) ||
-                    !tt_mem_readable(prf2->rgPins, pb))
+                if (rf2.cPins > 64) return E_INVALIDARG;
+                if (!rf2.rgPins || !tt::checked_mul((size_t)rf2.cPins, sizeof(REGFILTERPINS_), &pb))
                     return E_POINTER;
-                for (ULONG i = 0; i < prf2->cPins; ++i) {
-                    const auto &p = prf2->rgPins[i];
+                REGFILTERPINS_ pins_snap[64];
+                if (!tt_peek_copy(pins_snap, rf2.rgPins, pb)) return E_POINTER;
+                for (ULONG i = 0; i < rf2.cPins; ++i) {
+                    const auto &p = pins_snap[i];
                     if (p.bOutput) {
                         e.has_output = true;
-                        if (p.nMediaTypes > 0 && p.lpMediaType && tt_mem_readable(p.lpMediaType, sizeof(REGPINTYPES_))) {
-                            if (p.lpMediaType[0].clsMajorType && tt_mem_readable(p.lpMediaType[0].clsMajorType, sizeof(GUID)))
-                                e.out_major = *p.lpMediaType[0].clsMajorType;
-                            if (p.lpMediaType[0].clsMinorType && tt_mem_readable(p.lpMediaType[0].clsMinorType, sizeof(GUID)))
-                                e.out_sub = *p.lpMediaType[0].clsMinorType;
-                        }
+                        copy_pin_mt(p.lpMediaType, p.nMediaTypes, e.out_major, e.out_sub);
                     } else {
                         e.has_input = true;
                         if (p.bRendered) e.is_renderer = true;
-                        if (p.nMediaTypes > 0 && p.lpMediaType && tt_mem_readable(p.lpMediaType, sizeof(REGPINTYPES_))) {
-                            if (p.lpMediaType[0].clsMajorType && tt_mem_readable(p.lpMediaType[0].clsMajorType, sizeof(GUID)))
-                                e.in_major = *p.lpMediaType[0].clsMajorType;
-                            if (p.lpMediaType[0].clsMinorType && tt_mem_readable(p.lpMediaType[0].clsMinorType, sizeof(GUID)))
-                                e.in_sub = *p.lpMediaType[0].clsMinorType;
-                        }
+                        copy_pin_mt(p.lpMediaType, p.nMediaTypes, e.in_major, e.in_sub);
                     }
                 }
-            } else if (prf2->dwVersion == 2 && prf2->cPins2 > 0) {
+            } else if (rf2.dwVersion == 2 && rf2.cPins2 > 0) {
                 size_t pb = 0;
-                if (prf2->cPins2 > 64) return E_INVALIDARG;
-                if (!prf2->rgPins2 || !tt::checked_mul((size_t)prf2->cPins2, sizeof(REGFILTERPINS2_), &pb) ||
-                    !tt_mem_readable(prf2->rgPins2, pb))
+                if (rf2.cPins2 > 64) return E_INVALIDARG;
+                if (!rf2.rgPins2 || !tt::checked_mul((size_t)rf2.cPins2, sizeof(REGFILTERPINS2_), &pb))
                     return E_POINTER;
-                for (ULONG i = 0; i < prf2->cPins2; ++i) {
-                    const auto &p = prf2->rgPins2[i];
+                REGFILTERPINS2_ pins_snap[64];
+                if (!tt_peek_copy(pins_snap, rf2.rgPins2, pb)) return E_POINTER;
+                for (ULONG i = 0; i < rf2.cPins2; ++i) {
+                    const auto &p = pins_snap[i];
                     if (p.dwFlags & 0x8 /* REG_PINFLAG_B_OUTPUT */) {
                         e.has_output = true;
-                        if (p.nMediaTypes > 0 && p.lpMediaType && tt_mem_readable(p.lpMediaType, sizeof(REGPINTYPES_))) {
-                            if (p.lpMediaType[0].clsMajorType && tt_mem_readable(p.lpMediaType[0].clsMajorType, sizeof(GUID)))
-                                e.out_major = *p.lpMediaType[0].clsMajorType;
-                            if (p.lpMediaType[0].clsMinorType && tt_mem_readable(p.lpMediaType[0].clsMinorType, sizeof(GUID)))
-                                e.out_sub = *p.lpMediaType[0].clsMinorType;
-                        }
+                        copy_pin_mt(p.lpMediaType, p.nMediaTypes, e.out_major, e.out_sub);
                     } else {
                         e.has_input = true;
                         if (p.dwFlags & 0x2 /* REG_PINFLAG_B_RENDERER */) e.is_renderer = true;
-                        if (p.nMediaTypes > 0 && p.lpMediaType && tt_mem_readable(p.lpMediaType, sizeof(REGPINTYPES_))) {
-                            if (p.lpMediaType[0].clsMajorType && tt_mem_readable(p.lpMediaType[0].clsMajorType, sizeof(GUID)))
-                                e.in_major = *p.lpMediaType[0].clsMajorType;
-                            if (p.lpMediaType[0].clsMinorType && tt_mem_readable(p.lpMediaType[0].clsMinorType, sizeof(GUID)))
-                                e.in_sub = *p.lpMediaType[0].clsMinorType;
-                        }
+                        copy_pin_mt(p.lpMediaType, p.nMediaTypes, e.in_major, e.in_sub);
                     }
                 }
             }
@@ -8442,9 +8451,9 @@ IMediaSeeking_ *SeekingPassThruSeeking::upstream()
     HRESULT hr = p->ConnectedTo(&peer);
     if (hr < 0 || !peer) return nullptr;
     IMediaSeeking_ *ms = nullptr;
-    peer->QueryInterface(IID_IMediaSeeking, (void **)&ms);
+    HRESULT qhr = peer->QueryInterface(IID_IMediaSeeking, (void **)&ms);
     peer->Release();
-    return ms;
+    return (qhr >= 0 && ms) ? ms : nullptr;
 }
 #define SPT_FWD(call, fallback) { IMediaSeeking_ *u = upstream(); if (u) { HRESULT hr_ = u->call; u->Release(); return hr_; } return fallback; }
 HRESULT WINAPI SeekingPassThruSeeking::GetCapabilities(DWORD *c)
@@ -8981,11 +8990,28 @@ public:
     /* lock_ held: copies received audio into the queued samples; `rel` gets the used-up media samples */
     void process_audio_locked(std::vector<IMediaSample_ *> &rel)
     {
+        BYTE bounce[4096];
         while (!updates_.empty() && !recvs_.empty()) {
             AMQueuedSample *s = updates_.front();
             Recv &r = recvs_.front();
             DWORD n = std::min(r.len - r.pos, s->len_ - s->pos_);
-            memcpy(s->buf_ + s->pos_, r.p + r.pos, n);
+            bool src_ok = true, dst_ok = true;
+            DWORD done = 0;
+            while (done < n) {
+                DWORD k = std::min<DWORD>(n - done, (DWORD)sizeof(bounce));
+                if (!tt_peek_copy(bounce, r.p + r.pos + done, k)) { src_ok = false; break; }
+                if (!tt_poke_copy(s->buf_ + s->pos_ + done, bounce, k)) { dst_ok = false; break; }
+                done += k;
+            }
+            if (!src_ok) {
+                rel.push_back(r.s);
+                recvs_.pop_front();
+                continue;
+            }
+            if (!dst_ok) {
+                complete_locked(s, E_POINTER);
+                continue;
+            }
             if (!s->pos_) s->start_ = audio_time_locked(r);
             r.pos += n;
             s->pos_ += n;
@@ -9253,7 +9279,7 @@ public:
                 HRESULT ghr;
                 { tt::AppCall app; ghr = mip->GetAllocator(&a); }
                 if (ghr < 0 || !a || !tt_probe_com_slots(a, { 3 })) {
-                    tt::com_release_safe(a);
+                    if (ghr >= 0 && a) tt::com_release_safe(a);
                     a = nullptr;
                     ds::create_mem_allocator(&a);
                 }
@@ -9336,6 +9362,12 @@ public:
             new_ft = vih->AvgTimePerFrame;
             has_new_ft = true;
         }
+        if (bottom_up_video) {
+            if (!tt_probe_com_slots(conn, { 11 })) return E_POINTER;
+            HRESULT qhr = S_FALSE;
+            { tt::AppCall ac; qhr = conn->QueryAccept(next_mt.get()); }
+            if (qhr != S_OK) return VFW_E_TYPE_NOT_ACCEPTED;
+        }
         std::shared_ptr<IPin_> next_peer = make_com_shared(conn);
         std::shared_ptr<AM_MEDIA_TYPE> old_mt;
         pthread_mutex_lock(lock_);
@@ -9352,10 +9384,6 @@ public:
         if (new_w > 0 && new_h > 0) { pref_w_ = new_w; pref_h_ = new_h; }
         if (has_new_ft && frame_time_) *frame_time_ = new_ft;
         pthread_mutex_unlock(lock_);
-        if (bottom_up_video) {
-            HRESULT qhr = conn->QueryAccept(mt);
-            if (qhr != S_OK) return VFW_E_TYPE_NOT_ACCEPTED;
-        }
         return S_OK;
     }
     HRESULT WINAPI Disconnect() override
@@ -9500,26 +9528,34 @@ public:
 
 HRESULT AMStreamPin::receive_audio(IMediaSample_ *ms)
 {
+    if (!ms || !tt_probe_com_slots(ms, { 3, 4, 5, 11 })) return E_POINTER;
     BYTE *p = nullptr;
-    HRESULT hr = ms->GetPointer(&p);
-    if (hr < 0) return hr;
+    HRESULT hr = E_FAIL;
     REFERENCE_TIME st = 0, en = 0;
-    ms->GetTime(&st, &en);
-    LONG len = ms->GetActualDataLength();
-    LONG size = ms->GetSize();
-    if (len > size) len = size;
-    bool queue = len > 0 && p;
-    if (queue) ms->AddRef();
-    std::vector<IMediaSample_ *> rel;
-    pthread_mutex_lock(lock_);
-    if (state_ == State_Stopped) hr = VFW_E_WRONG_STATE;
-    else if (flushing_) hr = S_FALSE;
-    if (hr == S_OK && queue) {
-        recvs_.push_back({ ms, p, (DWORD)len, 0, st + seg_start_ });
-        queue = false;
-        process_audio_locked(rel);
+    LONG len = 0, size = 0;
+    {
+        tt::AppCall ac;
+        hr = ms->GetPointer(&p);
+        if (hr < 0) return hr;
+        ms->GetTime(&st, &en);
+        len = ms->GetActualDataLength();
+        size = ms->GetSize();
     }
-    pthread_mutex_unlock(lock_);
+    if (len > size) len = size;
+    if (len > 0 && (!p || !tt_mem_readable(p, (size_t)len))) return E_POINTER;
+    bool queue = len > 0 && p;
+    if (queue && !tt::com_addref_safe(ms)) return E_POINTER;
+    std::vector<IMediaSample_ *> rel;
+    {
+        tt::ScopedLock l(*lock_);
+        if (state_ == State_Stopped) hr = VFW_E_WRONG_STATE;
+        else if (flushing_) hr = S_FALSE;
+        if (hr == S_OK && queue) {
+            recvs_.push_back({ ms, p, (DWORD)len, 0, st + seg_start_ });
+            queue = false;
+            process_audio_locked(rel);
+        }
+    }
     if (queue) rel.push_back(ms);
     release_all(rel);
     return hr;
@@ -9543,6 +9579,8 @@ HRESULT AMStreamPin::receive_video(IMediaSample_ *ms)
         if (stopped) { ddas_release(ddas); return S_OK; }
         if (flushing) { ddas_release(ddas); return S_FALSE; }
         IMediaStreamFilter_ *f = filter();
+        tt::CallRefs vrefs;
+        if (f) vrefs.hold(f, [](void *x) { tt::com_release_safe(static_cast<IMediaStreamFilter_ *>(x)); });
         if (f && thr >= 0) {
             REFERENCE_TIME now = 0;
             if (f->GetCurrentStreamTime(&now) == S_OK && st - now >= 10000)
@@ -9558,18 +9596,22 @@ HRESULT AMStreamPin::receive_video(IMediaSample_ *ms)
             REFERENCE_TIME now = 0;
             if (peer_snap && f->GetCurrentStreamTime(&now) == S_OK) {
                 IQualityControl_ *qc = nullptr;
-                if (peer_snap->QueryInterface(IID_IQualityControl, (void **)&qc) >= 0 && qc) {
-                    Quality_ q{};
-                    q.Type = 0;
-                    q.Proportion = 1000;
-                    q.Late = now - st;
-                    q.TimeStamp = st;
-                    { tt::AppCall ac; qc->Notify(static_cast<IBaseFilter_ *>(f), q); }
-                    qc->Release();
+                HRESULT qhr = E_NOINTERFACE;
+                { tt::AppCall ac; qhr = peer_snap->QueryInterface(IID_IQualityControl, (void **)&qc); }
+                if (qhr >= 0 && qc) {
+                    vrefs.hold(qc, [](void *x) { tt::com_release_safe(static_cast<IQualityControl_ *>(x)); });
+                    if (tt_probe_com_slots(qc, { 3 })) {
+                        Quality_ q{};
+                        q.Type = 0;
+                        q.Proportion = 1000;
+                        q.Late = now - st;
+                        q.TimeStamp = st;
+                        { tt::AppCall ac; qc->Notify(static_cast<IBaseFilter_ *>(f), q); }
+                    }
+                    vrefs.undo(qc);
                 }
             }
         }
-        if (f) f->Release();
         return S_OK;
     }
     BYTE *p = nullptr;
@@ -11530,7 +11572,7 @@ public:
         HRESULT WINAPI Skip(ULONG n) override
         {
             size_t rem = pins_.size() - pos_;
-            if ((size_t)n < rem) {
+            if ((size_t)n <= rem) {
                 pos_ += (size_t)n;
                 return S_OK;
             }
@@ -11752,8 +11794,12 @@ public:
         bool running = state_ == State_Running;
         pthread_mutex_unlock(&lock_);
         if (!c || !running) { *pCurrentStreamTime = 0; return S_FALSE; }
-        { tt::AppCall ac; c->GetTime(pCurrentStreamTime); }
-        *pCurrentStreamTime -= st;
+        if (!tt_probe_com_slots(c.get(), { 3 })) return E_POINTER;
+        REFERENCE_TIME now = 0;
+        HRESULT hr = E_FAIL;
+        { tt::AppCall ac; hr = c->GetTime(&now); }
+        if (hr < 0) return hr;
+        *pCurrentStreamTime = now - st;
         return S_OK;
     }
     HRESULT WINAPI WaitUntil(REFERENCE_TIME wait_time) override
@@ -12296,8 +12342,9 @@ public:
                     PIN_DIRECTION dir = PINDIR_OUTPUT;
                     if (p->QueryDirection(&dir) >= 0 && dir == PINDIR_INPUT) {
                         IPin_ *peer = nullptr;
-                        if (p->ConnectedTo(&peer) < 0 || !peer) found = true;
-                        if (peer) peer->Release();
+                        HRESULT chr = p->ConnectedTo(&peer);
+                        if (chr < 0 || !peer) found = true;
+                        if (chr >= 0 && peer) peer->Release();
                     }
                     p->Release();
                 }
@@ -13458,97 +13505,96 @@ public:
         HRESULT hr = ensure_graph(&g);
         if (hr < 0) return hr;
 
+        auto rel_com = [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); };
+        tt::CallRefs refs;
         IBaseFilter_ *mux = nullptr;
         hr = co_create_helper(CLSID_AviDest, IID_IBaseFilter, (void **)&mux);
-        if (hr < 0) return hr;
+        if (hr < 0 || !mux) return hr < 0 ? hr : E_FAIL;
+        refs.hold(mux, rel_com);
 
         IBaseFilter_ *fw = nullptr;
         hr = co_create_helper(CLSID_FileWriter, IID_IBaseFilter, (void **)&fw);
-        if (hr < 0) { mux->Release(); return hr; }
+        if (hr < 0 || !fw) return hr < 0 ? hr : E_FAIL;
+        refs.hold(fw, rel_com);
 
         IFileSinkFilter_ *sink = nullptr;
         hr = fw->QueryInterface(IID_IFileSinkFilter_, (void **)&sink);
-        if (hr >= 0 && sink) hr = sink->SetFileName((const WCHAR *)path.c_str(), nullptr);
+        if (hr >= 0 && sink) {
+            refs.hold(sink, rel_com);
+            hr = sink->SetFileName((const WCHAR *)path.c_str(), nullptr);
+        }
         if (hr >= 0) {
             g->AddFilter(mux, DSW("Mux"));
             g->AddFilter(fw, DSW("File Writer"));
             IPin_ *pout = nullptr, *pin = nullptr;
-            if (FindPin(mux, PINDIR_OUTPUT, nullptr, nullptr, TRUE, 0, &pout) >= 0 &&
-                FindPin(fw, PINDIR_INPUT, nullptr, nullptr, TRUE, 0, &pin) >= 0) {
-                g->ConnectDirect(pout, pin, nullptr);
+            if (FindPin(mux, PINDIR_OUTPUT, nullptr, nullptr, TRUE, 0, &pout) >= 0 && pout) {
+                refs.hold(pout, rel_com);
+                if (FindPin(fw, PINDIR_INPUT, nullptr, nullptr, TRUE, 0, &pin) >= 0 && pin) {
+                    refs.hold(pin, rel_com);
+                    g->ConnectDirect(pout, pin, nullptr);
+                    refs.undo(pin);
+                }
+                refs.undo(pout);
             }
-            if (pout) pout->Release();
-            if (pin) pin->Release();
             if (ppf) { mux->AddRef(); *ppf = mux; }
             if (ppSink && sink) { sink->AddRef(); *ppSink = sink; }
         }
-        if (sink) sink->Release();
-        fw->Release();
-        mux->Release();
         return hr;
     }
 
     static HRESULT find_iface_dir(IBaseFilter_ *flt, PIN_DIRECTION dir, const GUID &g, void **ppint, int depth = 0)
     {
         if (!flt || depth > 32 || !tt_probe_com_slots(flt, { 10 })) return E_FAIL;
+        auto rel_com = [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); };
+        tt::CallRefs refs;
         IEnumPins_ *ep = nullptr;
         HRESULT ehr;
         { tt::AppCall app; ehr = flt->EnumPins(&ep); }
-        if (ehr < 0 || !ep || !tt_probe_com_slots(ep, { 3 })) { if (ehr >= 0 && ep) tt::com_release_safe(ep); return E_FAIL; }
-        IPin_ *p = nullptr;
+        if (ehr < 0 || !ep) return E_FAIL;
+        refs.hold(ep, rel_com);
+        if (!tt_probe_com_slots(ep, { 3 })) return E_FAIL;
         for (;;) {
+            IPin_ *p = nullptr;
             HRESULT nhr;
             { tt::AppCall app; nhr = ep->Next(1, &p, nullptr); }
             if (nhr != S_OK || !p) break;
-            if (!tt_probe_com_slots(p, { 6, 9 })) { tt::com_release_safe(p); continue; }
+            refs.hold(p, rel_com);
+            if (!tt_probe_com_slots(p, { 6, 9 })) { refs.undo(p); continue; }
             PIN_DIRECTION d = PINDIR_INPUT;
             HRESULT dhr;
             { tt::AppCall app; dhr = p->QueryDirection(&d); }
             if (dhr >= 0 && d == dir) {
                 HRESULT qhr;
                 { tt::AppCall app; qhr = p->QueryInterface(g, ppint); }
-                if (qhr >= 0) {
-                    tt::com_release_safe(p);
-                    tt::com_release_safe(ep);
-                    return S_OK;
-                }
+                if (qhr >= 0) return S_OK;
                 IPin_ *peer = nullptr;
                 HRESULT chr;
                 { tt::AppCall app; chr = p->ConnectedTo(&peer); }
                 if (chr >= 0 && peer) {
+                    refs.hold(peer, rel_com);
                     if (tt_probe_com_slots(peer, { 8 })) {
                         HRESULT pqhr;
                         { tt::AppCall app; pqhr = peer->QueryInterface(g, ppint); }
-                        if (pqhr >= 0) {
-                            tt::com_release_safe(peer);
-                            tt::com_release_safe(p);
-                            tt::com_release_safe(ep);
-                            return S_OK;
-                        }
+                        if (pqhr >= 0) return S_OK;
                         PIN_INFO pi{};
                         HRESULT pihr;
                         { tt::AppCall app; pihr = peer->QueryPinInfo(&pi); }
                         if (pihr >= 0 && pi.pFilter) {
+                            refs.hold(pi.pFilter, rel_com);
                             HRESULT hr = E_FAIL;
                             if (tt_probe_com_iface(pi.pFilter, 3, true)) {
                                 { tt::AppCall app; hr = pi.pFilter->QueryInterface(g, ppint); }
                                 if (hr < 0) hr = find_iface_dir(pi.pFilter, dir, g, ppint, depth + 1);
                             }
-                            tt::com_release_safe(pi.pFilter);
-                            if (hr >= 0) {
-                                tt::com_release_safe(peer);
-                                tt::com_release_safe(p);
-                                tt::com_release_safe(ep);
-                                return S_OK;
-                            }
+                            refs.undo(pi.pFilter);
+                            if (hr >= 0) return S_OK;
                         }
                     }
-                    tt::com_release_safe(peer);
+                    refs.undo(peer);
                 }
             }
-            tt::com_release_safe(p);
+            refs.undo(p);
         }
-        tt::com_release_safe(ep);
         return E_FAIL;
     }
 
@@ -13577,9 +13623,12 @@ public:
             if (find_iface_dir(pf, PINDIR_OUTPUT, g, ppint) >= 0) return S_OK;
             return find_iface_dir(pf, PINDIR_INPUT, g, ppint);
         }
+        auto rel_com = [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); };
+        tt::CallRefs refs;
         IPin_ *pin = nullptr;
         if (FindPin(pf, PINDIR_OUTPUT, pCategory, pType, FALSE, 0, &pin) < 0 || !pin)
             return E_NOINTERFACE;
+        refs.hold(pin, rel_com);
         HRESULT hr = E_NOINTERFACE;
         if (tt_probe_com_slots(pin, { 6 })) {
             { tt::AppCall app; hr = pin->QueryInterface(g, ppint); }
@@ -13588,6 +13637,7 @@ public:
                 HRESULT chr;
                 { tt::AppCall app; chr = pin->ConnectedTo(&peer); }
                 if (chr >= 0 && peer) {
+                    refs.hold(peer, rel_com);
                     if (tt_probe_com_slots(peer, { 8 })) {
                         { tt::AppCall app; hr = peer->QueryInterface(g, ppint); }
                         if (hr < 0) {
@@ -13595,19 +13645,20 @@ public:
                             HRESULT pihr;
                             { tt::AppCall app; pihr = peer->QueryPinInfo(&pi); }
                             if (pihr >= 0 && pi.pFilter) {
+                                refs.hold(pi.pFilter, rel_com);
                                 if (tt_probe_com_iface(pi.pFilter, 3, true)) {
                                     { tt::AppCall app; hr = pi.pFilter->QueryInterface(g, ppint); }
                                     if (hr < 0) hr = find_iface_dir(pi.pFilter, PINDIR_OUTPUT, g, ppint);
                                 }
-                                tt::com_release_safe(pi.pFilter);
+                                refs.undo(pi.pFilter);
                             }
                         }
                     }
-                    tt::com_release_safe(peer);
+                    refs.undo(peer);
                 }
             }
         }
-        tt::com_release_safe(pin);
+        refs.undo(pin);
         if (hr >= 0) return S_OK;
         return find_iface_dir(pf, PINDIR_INPUT, g, ppint);
     }
@@ -13615,10 +13666,12 @@ public:
     static bool pin_matches_category(IPin_ *p, const GUID &want_cat)
     {
         if (!p || !tt_probe_com_iface(p, 3, true)) return false;
+        tt::CallRefs refs;
         IKsPropertySet_ *ks = nullptr;
         HRESULT qhr;
         { tt::AppCall app; qhr = p->QueryInterface(IID_IKsPropertySet_, (void **)&ks); }
         if (qhr < 0 || !ks) return false;
+        refs.hold(ks, [](void *x) { tt::com_release_safe(static_cast<IKsPropertySet_ *>(x)); });
         GUID got{};
         DWORD cb = sizeof(GUID);
         HRESULT hr = E_FAIL;
@@ -13626,29 +13679,36 @@ public:
             tt::AppCall app;
             hr = ks->Get(AMPROPSETID_Pin_, 0 /* AMPROPERTY_PIN_CATEGORY */, nullptr, 0, &got, sizeof(got), &cb);
         }
-        tt::com_release_safe(ks);
         return hr >= 0 && got == want_cat;
     }
 
     static bool pin_matches_type(IPin_ *p, const GUID &want_type)
     {
         if (!p || !tt_probe_com_slots(p, { 12 })) return false;
+        tt::CallRefs refs;
         IEnumMediaTypes_ *em = nullptr;
         HRESULT ehr;
         { tt::AppCall app; ehr = p->EnumMediaTypes(&em); }
-        if (ehr < 0 || !em || !tt_probe_com_slots(em, { 3 })) { if (ehr >= 0 && em) tt::com_release_safe(em); return false; }
-        AM_MEDIA_TYPE *mt = nullptr;
+        if (ehr < 0 || !em) return false;
+        refs.hold(em, [](void *x) { tt::com_release_safe(static_cast<IEnumMediaTypes_ *>(x)); });
+        if (!tt_probe_com_slots(em, { 3 })) return false;
         bool matched = false;
         for (;;) {
+            AM_MEDIA_TYPE *mt = nullptr;
             HRESULT nhr;
             { tt::AppCall app; nhr = em->Next(1, &mt, nullptr); }
             if (nhr != S_OK || !mt) break;
-            if (mt->majortype == want_type) matched = true;
-            safe_mt_free(mt);
-            tt_CoTaskMemFree(mt);
+            if (tt_mem_readable(mt, sizeof(*mt))) {
+                refs.hold(mt, [](void *x) {
+                    auto *m = static_cast<AM_MEDIA_TYPE *>(x);
+                    safe_mt_free(m);
+                    tt_CoTaskMemFree(m);
+                });
+                if (mt->majortype == want_type) matched = true;
+                refs.undo(mt);
+            }
             if (matched) break;
         }
-        tt::com_release_safe(em);
         return matched;
     }
 
@@ -13656,15 +13716,20 @@ public:
     {
         if (!flt || depth > 32 || !tt_probe_com_slots(flt, { 10 })) return E_FAIL;
         if (FindPin(flt, PINDIR_OUTPUT, nullptr, pType, TRUE, 0, ppPin) >= 0) return S_OK;
+        auto rel_com = [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); };
+        tt::CallRefs refs;
         IEnumPins_ *ep = nullptr;
         HRESULT ehr;
         { tt::AppCall app; ehr = flt->EnumPins(&ep); }
-        if (ehr < 0 || !ep || !tt_probe_com_slots(ep, { 3 })) { if (ehr >= 0 && ep) tt::com_release_safe(ep); return E_FAIL; }
-        IPin_ *p = nullptr;
+        if (ehr < 0 || !ep) return E_FAIL;
+        refs.hold(ep, rel_com);
+        if (!tt_probe_com_slots(ep, { 3 })) return E_FAIL;
         for (;;) {
+            IPin_ *p = nullptr;
             HRESULT nhr;
             { tt::AppCall app; nhr = ep->Next(1, &p, nullptr); }
             if (nhr != S_OK || !p) break;
+            refs.hold(p, rel_com);
             if (tt_probe_com_slots(p, { 6, 9 })) {
                 PIN_DIRECTION d = PINDIR_INPUT;
                 HRESULT qhr;
@@ -13674,29 +13739,24 @@ public:
                     HRESULT chr;
                     { tt::AppCall app; chr = p->ConnectedTo(&peer); }
                     if (chr >= 0 && peer) {
+                        refs.hold(peer, rel_com);
                         if (tt_probe_com_slots(peer, { 8 })) {
                             PIN_INFO pi{};
                             HRESULT phr;
                             { tt::AppCall app; phr = peer->QueryPinInfo(&pi); }
                             if (phr >= 0 && pi.pFilter) {
+                                refs.hold(pi.pFilter, rel_com);
                                 HRESULT hr = find_unconnected_downstream(pi.pFilter, pType, ppPin, depth + 1);
-                                tt::com_release_safe(pi.pFilter);
-                                if (hr >= 0) {
-                                    tt::com_release_safe(peer);
-                                    tt::com_release_safe(p);
-                                    tt::com_release_safe(ep);
-                                    return S_OK;
-                                }
+                                refs.undo(pi.pFilter);
+                                if (hr >= 0) return S_OK;
                             }
                         }
-                        tt::com_release_safe(peer);
+                        refs.undo(peer);
                     }
                 }
             }
-            tt::com_release_safe(p);
-            p = nullptr;
+            refs.undo(p);
         }
-        tt::com_release_safe(ep);
         return E_FAIL;
     }
 
@@ -13718,41 +13778,42 @@ public:
         bool used_smart_tee_preview = false;
         bool source_is_pin = false;
 
+        auto rel_com = [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); };
+        tt::CallRefs refs;
         IPin_ *out_pin = nullptr;
         HRESULT pqhr;
         { tt::AppCall app; pqhr = pSource->QueryInterface(IID_IPin, (void **)&out_pin); }
         if (pqhr >= 0 && out_pin) {
+            refs.hold(out_pin, rel_com);
             source_is_pin = true;
-            if (!tt_probe_com_slots(out_pin, { 6 })) { tt::com_release_safe(out_pin); return E_NOINTERFACE; }
+            if (!tt_probe_com_slots(out_pin, { 6 })) return E_NOINTERFACE;
             IPin_ *peer = nullptr;
             HRESULT chr;
             { tt::AppCall app; chr = out_pin->ConnectedTo(&peer); }
             if (chr >= 0 && peer) {
-                if (has_cat) {
-                    tt::com_release_safe(peer);
-                    tt::com_release_safe(out_pin);
-                    return E_INVALIDARG;
-                }
+                refs.hold(peer, rel_com);
+                if (has_cat) return E_INVALIDARG;
                 IPin_ *next_out = nullptr;
                 PIN_INFO pi{};
                 HRESULT phr = E_FAIL;
                 if (tt_probe_com_slots(peer, { 8 })) { tt::AppCall app; phr = peer->QueryPinInfo(&pi); }
                 if (phr >= 0 && pi.pFilter) {
+                    refs.hold(pi.pFilter, rel_com);
                     hr = find_unconnected_downstream(pi.pFilter, pType, &next_out);
-                    tt::com_release_safe(pi.pFilter);
+                    refs.undo(pi.pFilter);
                 } else {
                     hr = E_FAIL;
                 }
-                tt::com_release_safe(peer);
-                tt::com_release_safe(out_pin);
+                refs.undo(peer);
+                refs.undo(out_pin);
                 out_pin = next_out;
                 if (!out_pin) return pType ? S_OK : E_FAIL;
+                refs.hold(out_pin, rel_com);
             } else if (has_cat) {
                 if (!pin_matches_category(out_pin, cat)) {
                     if (cat == PIN_CATEGORY_PREVIEW_ && pin_matches_category(out_pin, PIN_CATEGORY_CAPTURE_)) {
                         used_smart_tee_preview = true;
                     } else {
-                        tt::com_release_safe(out_pin);
                         return E_INVALIDARG;
                     }
                 }
@@ -13762,11 +13823,14 @@ public:
             HRESULT fqhr;
             { tt::AppCall app; fqhr = pSource->QueryInterface(IID_IBaseFilter, (void **)&src_flt); }
             if (fqhr < 0 || !src_flt) return E_NOINTERFACE;
+            refs.hold(src_flt, rel_com);
             hr = find_unconnected_downstream(src_flt, pType, &out_pin);
-            tt::com_release_safe(src_flt);
+            refs.undo(src_flt);
             if (!out_pin) return pType ? S_OK : E_FAIL;
+            refs.hold(out_pin, rel_com);
         } else {
             hr = FindPin(pSource, PINDIR_OUTPUT, pCategory, pType, TRUE, 0, &out_pin);
+            if (hr >= 0 && out_pin) refs.hold(out_pin, rel_com);
             if (hr < 0 && cat == PIN_CATEGORY_PREVIEW_) {
                 IPin_ *prev_pin = nullptr;
                 if (FindPin(pSource, PINDIR_OUTPUT, &PIN_CATEGORY_PREVIEW_, pType, FALSE, 0, &prev_pin) >= 0 && prev_pin) {
@@ -13779,14 +13843,17 @@ public:
                  * (either unconnected for preview fallback, or already connected to a SmartTee). */
                 IPin_ *cap_pin = nullptr;
                 if (FindPin(pSource, PINDIR_OUTPUT, &PIN_CATEGORY_CAPTURE_, pType, FALSE, 0, &cap_pin) >= 0 && cap_pin) {
+                    refs.hold(cap_pin, rel_com);
                     IPin_ *peer = nullptr;
                     HRESULT chr = E_FAIL;
                     if (tt_probe_com_slots(cap_pin, { 6 })) { tt::AppCall app; chr = cap_pin->ConnectedTo(&peer); }
                     if (chr >= 0 && peer) {
+                        refs.hold(peer, rel_com);
                         PIN_INFO pi{};
                         HRESULT phr = E_FAIL;
                         if (tt_probe_com_slots(peer, { 8 })) { tt::AppCall app; phr = peer->QueryPinInfo(&pi); }
                         if (phr >= 0 && pi.pFilter) {
+                            refs.hold(pi.pFilter, rel_com);
                             GUID peer_clsid{};
                             HRESULT ghr = E_FAIL;
                             if (tt_probe_com_slots(pi.pFilter, { 3 })) { tt::AppCall app; ghr = pi.pFilter->GetClassID(&peer_clsid); }
@@ -13796,30 +13863,27 @@ public:
                                 HRESULT fhr;
                                 { tt::AppCall app; fhr = pi.pFilter->FindPin(want_pin, &st_out); }
                                 if (fhr >= 0 && st_out) {
+                                    refs.hold(st_out, rel_com);
                                     IPin_ *st_peer = nullptr;
                                     HRESULT schr = E_FAIL;
                                     if (tt_probe_com_slots(st_out, { 6 })) { tt::AppCall app; schr = st_out->ConnectedTo(&st_peer); }
                                     if (schr >= 0 && st_peer) {
                                         tt::com_release_safe(st_peer);
-                                        tt::com_release_safe(st_out);
-                                        tt::com_release_safe(pi.pFilter);
-                                        tt::com_release_safe(peer);
-                                        tt::com_release_safe(cap_pin);
                                         return E_INVALIDARG;
                                     }
                                     out_pin = st_out;
                                     if (cat == PIN_CATEGORY_PREVIEW_) used_smart_tee_preview = true;
                                 }
                             }
-                            tt::com_release_safe(pi.pFilter);
+                            refs.undo(pi.pFilter);
                         }
-                        tt::com_release_safe(peer);
+                        refs.undo(peer);
                     } else if (cat == PIN_CATEGORY_PREVIEW_) {
                         out_pin = cap_pin;
                         cap_pin = nullptr;
                         used_smart_tee_preview = true;
                     }
-                    tt::com_release_safe(cap_pin);
+                    if (cap_pin) refs.undo(cap_pin);
                 }
             }
             if (!out_pin) return E_INVALIDARG;
@@ -13839,58 +13903,67 @@ public:
             HRESULT phr = E_FAIL;
             if (tt_probe_com_slots(out_pin, { 8 })) { tt::AppCall app; phr = out_pin->QueryPinInfo(&pi); }
             if (phr >= 0 && pi.pFilter) {
+                refs.hold(pi.pFilter, rel_com);
                 GUID fc{};
                 HRESULT ghr = E_FAIL;
                 if (tt_probe_com_slots(pi.pFilter, { 3 })) { tt::AppCall app; ghr = pi.pFilter->GetClassID(&fc); }
                 if (ghr >= 0 && fc == CLSID_SmartTee) already_tee = true;
-                tt::com_release_safe(pi.pFilter);
+                refs.undo(pi.pFilter);
             }
             if (!already_tee && !has_dedicated_preview && pin_matches_category(out_pin, PIN_CATEGORY_CAPTURE_)) {
                 IBaseFilter_ *tee = nullptr;
                 if (co_create_helper(CLSID_SmartTee, IID_IBaseFilter, (void **)&tee) >= 0 && tee) {
+                    refs.hold(tee, rel_com);
                     if (g->AddFilter(tee, DSW("Smart Tee")) >= 0) {
                         IPin_ *tee_in = nullptr;
                         IPin_ *tee_out = nullptr;
                         const WCHAR *want_pin = used_smart_tee_preview ? DSW("Preview") : DSW("Capture");
-                        if (tee->FindPin(DSW("Input"), &tee_in) >= 0 && tee_in &&
-                            tee->FindPin(want_pin, &tee_out) >= 0 && tee_out &&
-                            g->Connect(out_pin, tee_in) >= 0) {
-                            tt::com_release_safe(out_pin);
-                            out_pin = tee_out;
-                            tee_out = nullptr;
-                        } else {
-                            g->RemoveFilter(tee);
+                        bool ok_tee = false;
+                        if (tee->FindPin(DSW("Input"), &tee_in) >= 0 && tee_in) {
+                            refs.hold(tee_in, rel_com);
+                            if (tee->FindPin(want_pin, &tee_out) >= 0 && tee_out) {
+                                refs.hold(tee_out, rel_com);
+                                if (g->Connect(out_pin, tee_in) >= 0) {
+                                    refs.undo(out_pin);
+                                    out_pin = tee_out;
+                                    ok_tee = true;
+                                } else {
+                                    refs.undo(tee_out);
+                                }
+                            }
+                            refs.undo(tee_in);
                         }
-                        if (tee_in) tee_in->Release();
-                        if (tee_out) tee_out->Release();
+                        if (!ok_tee) g->RemoveFilter(tee);
                     }
-                    tee->Release();
+                    refs.undo(tee);
                 }
             }
         }
         if (pfCompressor) {
             IPin_ *comp_in = nullptr;
             if (FindPin(pfCompressor, PINDIR_INPUT, nullptr, nullptr, TRUE, 0, &comp_in) >= 0 && comp_in) {
+                refs.hold(comp_in, rel_com);
                 hr = g->Connect(out_pin, comp_in);
-                tt::com_release_safe(comp_in);
-                if (hr < 0) { tt::com_release_safe(out_pin); return E_FAIL; }
-                tt::com_release_safe(out_pin);
+                refs.undo(comp_in);
+                if (hr < 0) return E_FAIL;
+                refs.undo(out_pin);
                 out_pin = nullptr;
                 hr = FindPin(pfCompressor, PINDIR_OUTPUT, nullptr, nullptr, TRUE, 0, &out_pin);
-                if (hr < 0) return hr;
+                if (hr < 0 || !out_pin) return hr < 0 ? hr : E_FAIL;
+                refs.hold(out_pin, rel_com);
             }
         }
         if (pfRenderer) {
             IPin_ *rend_in = nullptr;
             hr = FindPin(pfRenderer, PINDIR_INPUT, nullptr, nullptr, TRUE, 0, &rend_in);
             if (hr >= 0 && rend_in) {
+                refs.hold(rend_in, rel_com);
                 hr = g->Connect(out_pin, rend_in);
-                tt::com_release_safe(rend_in);
+                refs.undo(rend_in);
             }
         } else {
             hr = g->Render(out_pin);
         }
-        tt::com_release_safe(out_pin);
         if (hr >= 0 && used_smart_tee_preview) return (HRESULT)0x0004027E; /* VFW_S_NOPREVIEWPIN */
         if (hr == (HRESULT)0x00040242 /* VFW_S_PARTIAL_RENDER */ && pfRenderer) return S_OK;
         return hr;
@@ -13934,14 +14007,20 @@ public:
             DWORD err = gle ? gle() : 2u;
             return (HRESULT)(0x80070000u | (err & 0xFFFFu));
         }
+        auto close_h = [](void *h) {
+            auto fn = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "CloseHandle");
+            if (fn && h && h != INVALID_HANDLE_VALUE) fn((HANDLE)h);
+        };
+        tt::CallRefs hrefs;
+        hrefs.hold(hsrc, close_h);
         LONGLONG total = 0;
         if (gfs) gfs(hsrc, &total);
         HANDLE hdst = cf((const WCHAR *)b.c_str(), 0x40000000u /* GENERIC_WRITE */, 0u, nullptr, 2u /* CREATE_ALWAYS */, 0x80u, nullptr);
         if (hdst == INVALID_HANDLE_VALUE) {
             DWORD err = gle ? gle() : 5u;
-            ch(hsrc);
             return (HRESULT)(0x80070000u | (err & 0xFFFFu));
         }
+        hrefs.hold(hdst, close_h);
         IAMCopyCapProg_ds *cb = nullptr;
         if (pCallback && tt_probe_com_iface(pCallback, 4, true))
             cb = static_cast<IAMCopyCapProg_ds *>(pCallback);
@@ -13968,8 +14047,6 @@ public:
             { tt::AppCall ac; chr = cb->Progress(100); }
             if (chr < 0) hr = chr;
         }
-        ch(hdst);
-        ch(hsrc);
         return hr;
     }
 
@@ -13984,22 +14061,28 @@ public:
         GUID want_cat{}, want_type{};
         if (pCategory) memcpy(&want_cat, pCategory, sizeof(GUID));
         if (pType) memcpy(&want_type, pType, sizeof(GUID));
+        auto rel_com = [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); };
+        tt::CallRefs refs;
         IBaseFilter_ *flt = nullptr;
         HRESULT fqhr;
         { tt::AppCall app; fqhr = pSource->QueryInterface(IID_IBaseFilter, (void **)&flt); }
         if (fqhr < 0 || !flt) return E_NOINTERFACE;
-        if (!tt_probe_com_slots(flt, { 10 })) { tt::com_release_safe(flt); return E_NOINTERFACE; }
+        refs.hold(flt, rel_com);
+        if (!tt_probe_com_slots(flt, { 10 })) return E_NOINTERFACE;
         IEnumPins_ *ep = nullptr;
         HRESULT hr;
         { tt::AppCall app; hr = flt->EnumPins(&ep); }
-        tt::com_release_safe(flt);
-        if (hr < 0 || !ep || !tt_probe_com_slots(ep, { 3 })) { if (hr >= 0 && ep) tt::com_release_safe(ep); return E_FAIL; }
-        IPin_ *p = nullptr;
+        refs.undo(flt);
+        if (hr < 0 || !ep) return E_FAIL;
+        refs.hold(ep, rel_com);
+        if (!tt_probe_com_slots(ep, { 3 })) return E_FAIL;
         int idx = 0;
         for (;;) {
+            IPin_ *p = nullptr;
             HRESULT nhr;
             { tt::AppCall app; nhr = ep->Next(1, &p, nullptr); }
             if (nhr != S_OK || !p) break;
+            refs.hold(p, rel_com);
             if (tt_probe_com_slots(p, { 9 })) {
                 PIN_DIRECTION d = PINDIR_INPUT;
                 HRESULT qhr;
@@ -14015,16 +14098,14 @@ public:
                     if (ok && pCategory && !pin_matches_category(p, want_cat)) ok = false;
                     if (ok && pType && !pin_matches_type(p, want_type)) ok = false;
                     if (ok && idx++ == num) {
+                        refs.give(p);
                         *ppPin = p;
-                        tt::com_release_safe(ep);
                         return S_OK;
                     }
                 }
             }
-            tt::com_release_safe(p);
-            p = nullptr;
+            refs.undo(p);
         }
-        tt::com_release_safe(ep);
         return E_FAIL;
     }
 };
@@ -16852,8 +16933,9 @@ public:
         IEnumPins_ *ep = nullptr;
         HRESULT ehr;
         { tt::AppCall app; ehr = flt->EnumPins(&ep); }
-        if (ep) refs.hold(ep, rel_com);
-        if (ehr < 0 || !ep || !tt_probe_com_slots(ep, { 3 })) return;
+        if (ehr < 0 || !ep) return;
+        refs.hold(ep, rel_com);
+        if (!tt_probe_com_slots(ep, { 3 })) return;
         for (;;) {
             IPin_ *pin = nullptr;
             HRESULT nhr;
@@ -19100,22 +19182,30 @@ public:
             return S_OK;
         }
         if (!tt_probe_com_iface(p, 3, true)) return E_POINTER;
+        tt::CallRefs refs;
         IWMPMedia_ *m = nullptr;
         HRESULT mqhr;
         { tt::AppCall app; mqhr = p->QueryInterface(IID_IWMPMedia_, (void **)&m); }
         if (mqhr < 0 || !m) return E_INVALIDARG;
-        if (!tt_probe_com_slots(m, { 8, 9, 18, 19, 20 })) { tt::com_release_safe(m); return E_INVALIDARG; }
+        refs.hold(m, [](void *x) { tt::com_release_safe(static_cast<IWMPMedia_ *>(x)); });
+        if (!tt_probe_com_slots(m, { 8, 9, 18, 19, 20 })) return E_INVALIDARG;
+        auto free_bstr = [](void *x) { tt_SysFreeString(static_cast<BSTR>(x)); };
         BSTR bu = nullptr, bn = nullptr;
         std::u16string u, n;
         {
-            tt::AppCall app;
-            if (m->get_sourceURL(&bu) == S_OK && bu) { safe_read_wstr(bu, 4096, &u); tt_SysFreeString(bu); }
-            if (m->get_name(&bn) == S_OK && bn) { safe_read_wstr(bn, 4096, &n); tt_SysFreeString(bn); }
+            HRESULT uhr = E_FAIL;
+            { tt::AppCall app; uhr = m->get_sourceURL(&bu); }
+            if (uhr == S_OK && bu) { refs.hold(bu, free_bstr); safe_read_wstr(bu, 4096, &u); refs.undo(bu); }
+            HRESULT nhr = E_FAIL;
+            { tt::AppCall app; nhr = m->get_name(&bn); }
+            if (nhr == S_OK && bn) { refs.hold(bn, free_bstr); safe_read_wstr(bn, 4096, &n); refs.undo(bn); }
         }
         /* Real Windows (Wine wmp/tests/media.c:540) returns a distinct IWMPMedia wrapper after
          * put_currentMedia(m), while repeated get_currentMedia calls share that cached object (M6). */
         auto *copy = new (std::nothrow) WmpMediaImpl(u, n);
-        if (copy) {
+        if (!copy) return E_OUTOFMEMORY;
+        refs.hold(copy, [](void *x) { static_cast<WmpMediaImpl *>(x)->Release(); });
+        {
             LONG ac = 0;
             HRESULT ahr;
             { tt::AppCall app; ahr = m->get_attributeCount(&ac); }
@@ -19125,19 +19215,21 @@ public:
                     HRESULT nhr;
                     { tt::AppCall app; nhr = m->getAttributeName(i, &k); }
                     if (nhr == S_OK && k) {
+                        refs.hold(k, free_bstr);
                         HRESULT ihr;
                         { tt::AppCall app; ihr = m->getItemInfo(k, &v); }
                         if (ihr == S_OK && v) {
+                            refs.hold(v, free_bstr);
                             (void)copy->setItemInfo(k, v);
-                            tt_SysFreeString(v);
+                            refs.undo(v);
                         }
-                        tt_SysFreeString(k);
+                        refs.undo(k);
                     }
                 }
             }
         }
-        tt::com_release_safe(m);
-        if (!copy) return E_OUTOFMEMORY;
+        refs.undo(m);
+        refs.give(copy);
         std::shared_ptr<IWMPMedia_> next = make_com_shared(static_cast<IWMPMedia_ *>(copy), false);
         std::shared_ptr<tt::IUnknown> site;
         pthread_mutex_lock(&lock_);
@@ -20243,22 +20335,27 @@ public:
         if (celt > 1 && !pceltFetched) return E_INVALIDARG;
         if (celt == 0) return S_OK;
         if (!rgelt || celt > SIZE_MAX / sizeof(*rgelt) || !tt_mem_writable(rgelt, (size_t)celt * sizeof(*rgelt))) return E_POINTER;
+        tt::CallRefs refs;
         AddRef();
+        refs.hold(this, [](void *x) { static_cast<WmpEnumStatData *>(x)->Release(); });
         ULONG got = 0;
         while (got < celt && idx_ < items_.size()) {
             auto entry = items_[idx_];
             STATDATA_wmp sd{};
             sd.dwConnection = entry.cookie;
             sd.pAdvSink = entry.sink.get();
-            if (sd.pAdvSink) { tt::AppCall ac; sd.pAdvSink->AddRef(); }
+            if (sd.pAdvSink) {
+                if (tt::com_addref_safe(sd.pAdvSink))
+                    refs.hold(sd.pAdvSink, [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); });
+                else sd.pAdvSink = nullptr;
+            }
             memcpy(rgelt + got, &sd, sizeof(sd));
             ++idx_;
             ++got;
         }
+        for (ULONG i = 0; i < got; ++i) if (rgelt[i].pAdvSink) refs.give(rgelt[i].pAdvSink);
         if (pceltFetched) *pceltFetched = got;
-        HRESULT hr = got == celt ? S_OK : S_FALSE;
-        Release();
-        return hr;
+        return got == celt ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Skip(ULONG celt) override
     {
@@ -20279,7 +20376,9 @@ public:
 HRESULT WINAPI WmpOleObjectTearOff::SetMoniker(DWORD, void *pmk)
 {
     if (pmk && !tt_probe_com_iface(pmk, 3, true)) return E_POINTER;
+    tt::CallRefs refs;
     owner_->AddRef();
+    refs.hold(owner_, [](void *x) { static_cast<WindowsMediaPlayerImpl *>(x)->Release(); });
     std::shared_ptr<tt::IUnknown> next = make_com_shared(static_cast<tt::IUnknown *>(pmk));
     std::shared_ptr<tt::IUnknown> old;
     pthread_mutex_lock(&owner_->lock_);
@@ -20287,23 +20386,24 @@ HRESULT WINAPI WmpOleObjectTearOff::SetMoniker(DWORD, void *pmk)
     owner_->moniker_ = next;
     pthread_mutex_unlock(&owner_->lock_);
     old.reset();
-    owner_->Release();
     return S_OK;
 }
 HRESULT WINAPI WmpOleObjectTearOff::GetMoniker(DWORD, DWORD, void **o)
 {
     if (!o || !tt_mem_writable(o, sizeof(*o))) return E_POINTER;
     *o = nullptr;
+    tt::CallRefs refs;
     owner_->AddRef();
+    refs.hold(owner_, [](void *x) { static_cast<WindowsMediaPlayerImpl *>(x)->Release(); });
     std::shared_ptr<tt::IUnknown> cur;
     pthread_mutex_lock(&owner_->lock_);
     cur = owner_->moniker_;
     pthread_mutex_unlock(&owner_->lock_);
-    if (!cur) { owner_->Release(); return (HRESULT)0x800401E3u /* MK_E_UNAVAILABLE */; }
-    { tt::AppCall ac; cur->AddRef(); }
-    *o = cur.get();
+    if (!cur) return (HRESULT)0x800401E3u /* MK_E_UNAVAILABLE */;
+    tt::IUnknown *raw = cur.get();
+    if (!tt::com_addref_safe(raw)) return E_POINTER;
+    *o = raw;
     cur.reset();
-    owner_->Release();
     return S_OK;
 }
 HRESULT WINAPI WmpOleObjectTearOff::EnumVerbs(void **o)
@@ -20317,7 +20417,9 @@ HRESULT WINAPI WmpOleObjectTearOff::Advise(void *pAdvSink, DWORD *c)
     if (!c || !tt_mem_writable(c, sizeof(*c))) return E_POINTER;
     *c = 0;
     if (!pAdvSink || !tt_probe_com_iface(pAdvSink, 3, true)) return E_INVALIDARG;
+    tt::CallRefs refs;
     owner_->AddRef();
+    refs.hold(owner_, [](void *x) { static_cast<WindowsMediaPlayerImpl *>(x)->Release(); });
     std::shared_ptr<tt::IUnknown> sp = make_com_shared(static_cast<tt::IUnknown *>(pAdvSink));
     pthread_mutex_lock(&owner_->lock_);
     DWORD cookie = owner_->next_advise_cookie_++;
@@ -20325,7 +20427,6 @@ HRESULT WINAPI WmpOleObjectTearOff::Advise(void *pAdvSink, DWORD *c)
     owner_->advises_.push_back({ cookie, std::move(sp) });
     pthread_mutex_unlock(&owner_->lock_);
     *c = cookie;
-    owner_->Release();
     return S_OK;
 }
 HRESULT WINAPI WmpOleObjectTearOff::Unadvise(DWORD dwConnection)

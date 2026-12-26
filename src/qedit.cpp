@@ -159,13 +159,29 @@ public:
     {
         if (state_ == State_Stopped) {
             done_ = false;
-            if (in_->alloc_ && in_->alloc_ != out_->alloc_) in_->alloc_->Commit();
+            IMemAllocator_ *a = (in_->alloc_ && in_->alloc_ != out_->alloc_) ? in_->alloc_ : nullptr;
+            if (a && tt::com_addref_safe(a)) {
+                tt::CallRefs refs;
+                refs.hold(a, [](void *p) { tt::com_release_safe(static_cast<IMemAllocator_ *>(p)); });
+                if (tt_probe_com_slots(a, { 5 })) {
+                    tt::AppCall app;
+                    a->Commit();
+                }
+            }
         }
         return S_OK;
     }
     HRESULT on_stop() override
     {
-        if (in_->alloc_ && in_->alloc_ != out_->alloc_) in_->alloc_->Decommit();
+        IMemAllocator_ *a = (in_->alloc_ && in_->alloc_ != out_->alloc_) ? in_->alloc_ : nullptr;
+        if (a && tt::com_addref_safe(a)) {
+            tt::CallRefs refs;
+            refs.hold(a, [](void *p) { tt::com_release_safe(static_cast<IMemAllocator_ *>(p)); });
+            if (tt_probe_com_slots(a, { 6 })) {
+                tt::AppCall app;
+                a->Decommit();
+            }
+        }
         return S_OK;
     }
     HRESULT receive(InputPin *, IMediaSample_ *s) override
@@ -180,14 +196,17 @@ public:
         }
         BYTE *p = nullptr;
         LONG n = 0;
-        REFERENCE_TIME st = 0, en = 0;
+        REFERENCE_TIME st = 0;
+        HRESULT phr = E_FAIL;
         {
             tt::AppCall app;
-            s->GetPointer(&p);
+            phr = s->GetPointer(&p);
+            if (phr < 0) p = nullptr;
             n = s->GetActualDataLength();
-            s->GetTime(&st, &en);
+            REFERENCE_TIME s0 = 0, e0 = 0;
+            if (s->GetTime(&s0, &e0) >= 0) st = s0;
         }
-        if (do_buf && p && n >= 0) {
+        if (do_buf && phr >= 0 && p && n >= 0) {
             size_t sz = (size_t)n;
             if (sz > MAX_GRAB_BYTES) return E_OUTOFMEMORY;
             BYTE *staged = nullptr;
@@ -226,7 +245,7 @@ public:
             cbb->unpin();
         }
         HRESULT hr = S_OK;
-        if (out_->connected()) {
+        if (out_->connected_locked()) {
             /* CTransInPlaceFilter: pass the upstream sample directly downstream without re-allocating. */
             hr = out_->deliver(s);
         }
@@ -237,25 +256,25 @@ public:
             if (do_one_shot) done_ = true;
         }
         if (do_one_shot) {
-            if (out_->connected()) out_->deliver_eos();
+            if (out_->connected_locked()) out_->deliver_eos();
             else notify(EC_COMPLETE, S_OK, (LONG_PTR)static_cast<IBaseFilter_ *>(this));
             return S_FALSE;
         }
         return hr;
     }
-    HRESULT end_of_stream(InputPin *) override { return out_->connected() ? out_->deliver_eos() : S_OK; }
+    HRESULT end_of_stream(InputPin *) override { return out_->connected_locked() ? out_->deliver_eos() : S_OK; }
     HRESULT begin_flush(InputPin *) override
     {
-        return out_->connected() ? out_->deliver_begin_flush() : S_OK;
+        return out_->connected_locked() ? out_->deliver_begin_flush() : S_OK;
     }
     HRESULT end_flush(InputPin *) override
     {
         { tt::ScopedLock l(lock_); done_ = false; }
-        return out_->connected() ? out_->deliver_end_flush() : S_OK;
+        return out_->connected_locked() ? out_->deliver_end_flush() : S_OK;
     }
     HRESULT new_segment(InputPin *, REFERENCE_TIME a, REFERENCE_TIME b, double r) override
     {
-        return out_->connected() ? out_->deliver_new_segment(a, b, r) : S_OK;
+        return out_->connected_locked() ? out_->deliver_new_segment(a, b, r) : S_OK;
     }
 };
 
@@ -334,27 +353,30 @@ HRESULT GrabOut::on_connect(IPin_ *peer)
 {
     if (!peer || !tt_probe_com_iface(peer, 3, true)) return E_POINTER;
     Grabber *g = (Grabber *)filter_;
-    IMemAllocator_ *up_alloc = g->in_->alloc_;
-    BOOL up_ro = g->in_->readonly_ ? TRUE : FALSE;
-    if (up_alloc) {
+    bool has_up = false;
+    BOOL up_ro = FALSE;
+    {
+        tt::ScopedLock l(g->lock_);
+        has_up = (g->in_->alloc_ != nullptr);
+        up_ro = g->in_->readonly_ ? TRUE : FALSE;
+    }
+    IMemAllocator_ *up_alloc = nullptr;
+    if (has_up && g->in_->mem_.GetAllocator(&up_alloc) >= 0 && up_alloc) {
         tt::CallRefs refs;
-        if (tt::com_addref_safe(up_alloc)) {
-            refs.hold(up_alloc, [](void *p) { tt::com_release_safe(static_cast<IMemAllocator_ *>(p)); });
-            IMemInputPin_ *in = nullptr;
-            HRESULT qhr;
-            { tt::AppCall app; qhr = peer->QueryInterface(IID_IMemInputPin, (void **)&in); }
-            if (qhr < 0 || !in) return E_NOINTERFACE;
-            refs.hold(in, [](void *p) { tt::com_release_safe(static_cast<IMemInputPin_ *>(p)); });
-            if (!tt_probe_com_slots(in, { 4 })) return E_NOINTERFACE;
-            HRESULT nhr;
-            { tt::AppCall app; nhr = in->NotifyAllocator(up_alloc, up_ro); }
-            if (nhr >= 0) {
-                refs.give(in);
-                refs.give(up_alloc);
-                input_ = in;
-                alloc_ = up_alloc;
-                return S_OK;
-            }
+        refs.hold(up_alloc, [](void *p) { tt::com_release_safe(static_cast<IMemAllocator_ *>(p)); });
+        IMemInputPin_ *in = nullptr;
+        HRESULT qhr;
+        { tt::AppCall app; qhr = peer->QueryInterface(IID_IMemInputPin, (void **)&in); }
+        if (qhr < 0 || !in) return E_NOINTERFACE;
+        refs.hold(in, [](void *p) { tt::com_release_safe(static_cast<IMemInputPin_ *>(p)); });
+        if (!tt_probe_com_slots(in, { 4 })) return E_NOINTERFACE;
+        HRESULT nhr;
+        { tt::AppCall app; nhr = in->NotifyAllocator(up_alloc, up_ro); }
+        if (nhr >= 0) {
+            if (!adopt_conn(in, up_alloc)) return VFW_E_NOT_CONNECTED;
+            refs.give(in);
+            refs.give(up_alloc);
+            return S_OK;
         }
     }
     return OutputPin::on_connect(peer);
@@ -430,9 +452,20 @@ void GrabOut::buffer_props(ALLOCATOR_PROPERTIES *p)
     const BITMAPINFOHEADER_ *b = mt_bih(&mt_);
     if (b && (LONG)b->biSizeImage > p->cbBuffer) p->cbBuffer = (LONG)b->biSizeImage;
     ALLOCATOR_PROPERTIES up = {};
-    if (g->in_->alloc_ && g->in_->alloc_->GetProperties(&up) >= 0) {
-        if (up.cbBuffer > p->cbBuffer) p->cbBuffer = up.cbBuffer;
-        if (up.cBuffers > p->cBuffers) p->cBuffers = up.cBuffers;
+    bool has_up = false;
+    { tt::ScopedLock l(g->lock_); has_up = (g->in_->alloc_ != nullptr); }
+    IMemAllocator_ *up_alloc = nullptr;
+    if (has_up && g->in_->mem_.GetAllocator(&up_alloc) >= 0 && up_alloc) {
+        tt::CallRefs refs;
+        refs.hold(up_alloc, [](void *a) { tt::com_release_safe(static_cast<IMemAllocator_ *>(a)); });
+        if (tt_probe_com_slots(up_alloc, { 4 })) {
+            HRESULT ghr;
+            { tt::AppCall app; ghr = up_alloc->GetProperties(&up); }
+            if (ghr >= 0) {
+                if (up.cbBuffer > p->cbBuffer) p->cbBuffer = up.cbBuffer;
+                if (up.cBuffers > p->cBuffers) p->cBuffers = up.cBuffers;
+            }
+        }
     }
     if (p->cbBuffer < 1) p->cbBuffer = 65536;
 }
@@ -459,6 +492,8 @@ HRESULT GrabberImpl::GetConnectedMediaType(AM_MEDIA_TYPE *mt)
     AM_MEDIA_TYPE tmp = {};
     BYTE *raw_fmt = nullptr;
     tt::IUnknown *unk = nullptr;
+    tt::UnwindUndo pin_u(nullptr, ds::weak_pin_undo, true);
+    ds::WeakStripe *st = nullptr;
     {
         tt::ScopedLock l(g->lock_);
         if (!g->in_->connected()) return VFW_E_NOT_CONNECTED;   /* before the pointer (Win11 26100) */
@@ -474,20 +509,32 @@ HRESULT GrabberImpl::GetConnectedMediaType(AM_MEDIA_TYPE *mt)
             tmp.cbFormat = 0;
         }
         tmp.pbFormat = nullptr;
+        if (unk) {
+            st = ds::weak_pin_enter(&g->in_->mt_, pin_u);
+            if (!st) unk = nullptr;
+        }
+    }
+    if (unk) {
+        tt::UnwindUndo raw_undo(raw_fmt, free, false);
+        bool ok = tt::com_addref_safe(unk);
+        ds::weak_pin_leave(st, pin_u);
+        raw_undo.end();
+        if (ok) tmp.pUnk = unk;
     }
     if (raw_fmt) {
         tt::UnwindUndo raw_undo(raw_fmt, free, false);
+        tt::UnwindUndo unk_undo(tmp.pUnk, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); }, false);
         BYTE *fmt = (BYTE *)tt_CoTaskMemAlloc(tmp.cbFormat);
+        unk_undo.end();
         raw_undo.end();
-        if (!fmt) { free(raw_fmt); return E_OUTOFMEMORY; }
+        if (!fmt) {
+            free(raw_fmt);
+            if (tmp.pUnk) tt::com_release_safe(tmp.pUnk);
+            return E_OUTOFMEMORY;
+        }
         memcpy(fmt, raw_fmt, tmp.cbFormat);
         free(raw_fmt);
         tmp.pbFormat = fmt;
-    }
-    if (unk) {
-        tt::UnwindUndo fmt_undo(tmp.pbFormat, [](void *p) { tt_CoTaskMemFree(p); }, false);
-        if (tt::com_addref_safe(unk)) tmp.pUnk = unk;
-        fmt_undo.end();
     }
     if (!tt_poke_copy(mt, &tmp, sizeof tmp)) {
         if (tmp.pbFormat) tt_CoTaskMemFree(tmp.pbFormat);

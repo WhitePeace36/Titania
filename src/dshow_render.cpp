@@ -17,7 +17,9 @@
  * Audio renderers write PCM ahead of its time (200 ms) into a streaming buffer that plays from Run.
  */
 #include "dshow.h"
+#include "util/com_alloc.h"
 #include "util/com_box.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/locked_copy.h"
@@ -1032,10 +1034,55 @@ public:
     EvrVideoRenderer evr_{ this };
     EvrEventSink eve_{ this };
     OverlayImpl ov_{ this };
+    static constexpr DWORD kMaxVmrSurfaces = 64;
+    struct FrameBuf {
+        LONG refs = 1;
+        size_t n = 0;
+        uint8_t *p = nullptr;
+        static FrameBuf *alloc(size_t sz)
+        {
+            if (!sz) return nullptr;
+            uint8_t *mem = (uint8_t *)malloc(sz);
+            if (!mem) return nullptr;
+            auto *b = new (std::nothrow) FrameBuf();
+            if (!b) { free(mem); return nullptr; }
+            b->p = mem;
+            b->n = sz;
+            return b;
+        }
+        void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_RELAXED); }
+        void unpin() { if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) { free(p); delete this; } }
+    };
+    struct FrameRef {
+        FrameBuf *b = nullptr;
+        FrameRef() = default;
+        explicit FrameRef(FrameBuf *x) : b(x) {}
+        FrameRef(const FrameRef &o) : b(o.b) { if (b) b->pin(); }
+        FrameRef(FrameRef &&o) noexcept : b(o.b) { o.b = nullptr; }
+        FrameRef &operator=(const FrameRef &o) { if (this != &o) { if (o.b) o.b->pin(); reset(); b = o.b; } return *this; }
+        FrameRef &operator=(FrameRef &&o) noexcept { if (this != &o) { reset(); b = o.b; o.b = nullptr; } return *this; }
+        ~FrameRef() { reset(); }
+        void reset(FrameBuf *x = nullptr) { if (b) b->unpin(); b = x; }
+        void clear() { reset(); }
+        void swap(FrameRef &o) noexcept { std::swap(b, o.b); }
+        bool empty() const { return !b || !b->n; }
+        size_t size() const { return b ? b->n : 0; }
+        const uint8_t *data() const { return b ? b->p : nullptr; }
+        uint8_t *wdata() const { return b ? b->p : nullptr; }
+        bool ensure_unique(size_t sz)
+        {
+            if (!sz) { reset(); return true; }
+            if (b && __atomic_load_n(&b->refs, __ATOMIC_ACQUIRE) == 1 && b->n == sz) return true;
+            FrameBuf *nb = FrameBuf::alloc(sz);
+            if (!nb) { reset(); return false; }
+            reset(nb);
+            return true;
+        }
+    };
     pthread_mutex_t frame_lock_ = PTHREAD_MUTEX_INITIALIZER;   /* frame and geometry (not the filter lock: painting) */
-    std::vector<uint8_t> frame_;  /* the frame shown, top-down 32 bpp */
+    FrameRef frame_;  /* the frame shown, top-down 32 bpp */
     BITMAPINFOHEADER_ raw_bih_ = {};
-    std::vector<uint8_t> raw_frame_;
+    FrameRef raw_frame_;
     GUID raw_sub_ = {};
     size_t raw_stride_ = 0;
     LONG raw_src_h_ = 0;
@@ -1043,15 +1090,15 @@ public:
     REFERENCE_TIME frame_start_ = 0, frame_end_ = 0;
     /* the next one, copied before its time and shown at it (bug: copied straight into frame_, so a repaint
      * or GetCurrentImage showed a frame not yet due) */
-    std::vector<uint8_t> next_;
-    std::vector<uint8_t> next_raw_;
+    FrameRef next_;
+    FrameRef next_raw_;
     GUID next_raw_sub_ = {};
     size_t next_raw_stride_ = 0;
     LONG next_raw_src_h_ = 0;
     bool next_raw_bottom_up_ = false;
     REFERENCE_TIME next_start_ = 0, next_end_ = 0;
     bool have_next_ = false;
-    std::vector<uint8_t> fill_, fill_raw_;   /* next_ and next_raw_ while prepare() fills them, outside frame_lock_ */
+    FrameRef fill_, fill_raw_;   /* next_ and next_raw_ while prepare() fills them, outside frame_lock_ */
     LONG w_ = 0, h_ = 0, arx_ = 0, ary_ = 0;
     RECT src_ = {}, dst_ = {};
     bool src_default_ = true, dst_default_ = true;
@@ -1745,12 +1792,25 @@ public:
             LONG fw, fh;
             { tt::ScopedLock l(frame_lock_); fw = w_; fh = h_; take_next_locked(); }
             fill_.clear();
-            if (total64 > 0 && actual >= 0 && (uint64_t)actual >= total64 && total64 <= 256ull * 1024ull * 1024ull) {
-                fill_raw_.assign(p, p + (size_t)total64);
-                next_raw_sub_ = sub;
-                next_raw_stride_ = src_stride;
-                next_raw_src_h_ = rows;
-                next_raw_bottom_up_ = false;
+            if (total64 > 0 && actual >= 0 && (uint64_t)actual >= total64 &&
+                total64 <= 256ull * 1024ull * 1024ull && total64 <= SIZE_MAX) {
+                FrameBuf *rb = FrameBuf::alloc((size_t)total64);
+                if (rb) {
+                    tt::UnwindUndo rb_undo(rb, [](void *x) { static_cast<FrameBuf *>(x)->unpin(); }, false);
+                    { tt::AppCall app; memcpy(rb->p, p, (size_t)total64); }
+                    rb_undo.end();
+                    fill_raw_.reset(rb);
+                    next_raw_sub_ = sub;
+                    next_raw_stride_ = src_stride;
+                    next_raw_src_h_ = rows;
+                    next_raw_bottom_up_ = false;
+                } else {
+                    fill_raw_.clear();
+                    next_raw_sub_ = {};
+                    next_raw_stride_ = 0;
+                    next_raw_src_h_ = 0;
+                    next_raw_bottom_up_ = false;
+                }
             } else {
                 fill_raw_.clear();
                 next_raw_sub_ = {};
@@ -1766,7 +1826,7 @@ public:
         uint64_t stride64 = ((uint64_t)(uint32_t)b->biWidth * bpp + 3u) & ~3ull;
         uint64_t total64 = stride64 * (uint64_t)(uint32_t)rows;
         LONG actual = s->GetActualDataLength();
-        if (actual < 0 || (uint64_t)actual < total64) return;
+        if (actual < 0 || (uint64_t)actual < total64 || total64 > 256ull * 1024ull * 1024ull || total64 > SIZE_MAX) return;
         if (kind_ == KIND_VR && !tt_mem_readable(p, (size_t)total64)) return;   /* Receive takes it, nothing is drawn (Win11 26100) */
         size_t stride = (size_t)stride64;
         LONG fw, fh;
@@ -1779,11 +1839,19 @@ public:
             if (dst_bytes > SIZE_MAX || dst_bytes > 256ull * 1024ull * 1024ull) return;
             take_next_locked();
         }
-        fill_.resize((size_t)dst_bytes);
+        FrameBuf *src_b = FrameBuf::alloc((size_t)total64);
+        if (!src_b) return;
+        {
+            tt::UnwindUndo sb_undo(src_b, [](void *x) { static_cast<FrameBuf *>(x)->unpin(); }, false);
+            { tt::AppCall app; memcpy(src_b->p, p, (size_t)total64); }
+            sb_undo.end();
+        }
+        if (!fill_.ensure_unique((size_t)dst_bytes)) { src_b->unpin(); return; }
+        const BYTE *sp = src_b->p;
         size_t wu = (size_t)(uint32_t)fw;
         for (LONG y = 0; y < fh; y++) {
-            const BYTE *row = (!is_uyvy && b->biHeight > 0) ? p + stride * (size_t)(rows - 1 - y) : p + stride * (size_t)y;
-            BYTE *dst = fill_.data() + (size_t)y * wu * 4u;
+            const BYTE *row = (!is_uyvy && b->biHeight > 0) ? sp + stride * (size_t)(rows - 1 - y) : sp + stride * (size_t)y;
+            BYTE *dst = fill_.wdata() + (size_t)y * wu * 4u;
             if (bpp == 4) {
                 memcpy(dst, row, wu * 4u);
             } else if (bpp == 3) {
@@ -1840,13 +1908,17 @@ public:
                 }
             }
         }
-        if (kind_ == KIND_VR && bpp == 4 && fw == b->biWidth && fh == rows) fill_raw_.clear();   /* GetCurrentImage takes frame_ */
-        else if ((kind_ == KIND_VR || ((kind_ == KIND_VMR9 || kind_ == KIND_VMR7) && mode_ == VMRMode_Renderless)) && total64 <= 256ull * 1024ull * 1024ull) {
-            fill_raw_.assign(p, p + (size_t)total64);
+        if (kind_ == KIND_VR && bpp == 4 && fw == b->biWidth && fh == rows) {
+            fill_raw_.clear();   /* GetCurrentImage takes frame_ */
+            src_b->unpin();
+        } else if (kind_ == KIND_VR || ((kind_ == KIND_VMR9 || kind_ == KIND_VMR7) && mode_ == VMRMode_Renderless)) {
+            fill_raw_.reset(src_b);
             next_raw_sub_ = sub;
             next_raw_stride_ = stride;
             next_raw_src_h_ = rows;
             next_raw_bottom_up_ = (!is_uyvy && b->biHeight > 0);
+        } else {
+            src_b->unpin();
         }
         give_next(s, fw, fh);
     }
@@ -2210,12 +2282,14 @@ public:
         auto *front = static_cast<IDirectDrawSurface7_r_ *>(front_raw);
         box->v.push_back(front);
         IDirectDrawSurface7_r_ *cur = front;
-        for (DWORD i = 1; i < n; ++i) {
+        DWORD limit = std::min(n, kMaxVmrSurfaces);
+        for (DWORD i = 1; i < limit; ++i) {
             DDSCAPS2_VMR7 caps{};
             caps.dwCaps = 0x10u /* DDSCAPS_FLIP */;
             IDirectDrawSurface7_r_ *nxt = nullptr;
-            if (cur->GetAttachedSurface(&caps, &nxt) < 0 || !nxt || nxt == front) {
-                if (nxt) nxt->Release();
+            HRESULT ghr = cur->GetAttachedSurface(&caps, &nxt);
+            if (ghr < 0 || !nxt || nxt == front) {
+                if (ghr >= 0 && nxt) nxt->Release();
                 break;
             }
             box->v.push_back(nxt);
@@ -2267,7 +2341,7 @@ public:
         if (surf) {
             static_cast<IVMRSurfaceAllocator7_ *>(a7_box->p)->PrepareSurface(id, surf, 0);
             VMRPRESENTATIONINFO7_ pi{};
-            std::vector<uint8_t> pixels, raw;
+            FrameRef pixels, raw;
             GUID raw_sub = {};
             size_t raw_stride = 0;
             LONG fw = 0, fh = 0, raw_src_h = 0;
@@ -2308,7 +2382,7 @@ public:
                         LONG dh = (ddsd.dwHeight && (LONG)ddsd.dwHeight < fh) ? (LONG)ddsd.dwHeight : fh;
                         UINT sh = ddsd.dwHeight ? ddsd.dwHeight : (UINT)dh;
                         if (can_upload_surface(dfmt, pixels, raw, raw_sub) && dw > 0 && dh > 0)
-                            write_surface_bits((BYTE *)ddsd.lpSurface, (INT)ddsd.lPitch, dfmt, sh, dw, dh, pixels, raw, raw_sub, raw_stride, raw_src_h, raw_bottom_up);
+                            write_surface_bits((BYTE *)ddsd.lpSurface, (INT)ddsd.lPitch, dfmt, sh, fw, dw, dh, pixels, raw, raw_sub, raw_stride, raw_src_h, raw_bottom_up);
                     }
                     surf->Unlock(nullptr);
                 }
@@ -2382,7 +2456,7 @@ public:
             if (hr >= 0) break;
         }
         if (hr >= 0) {
-            DWORD cnt = n ? n : 1;
+            DWORD cnt = n ? std::min(n, kMaxVmrSurfaces) : 1u;
             auto acquired = std::make_shared<Surfaces9Box>();
             acquired->v.reserve(cnt);
             for (DWORD i = 0; i < cnt; ++i) {
@@ -2442,7 +2516,7 @@ public:
         }
         VMR9PresentationInfo pi = {};
         pi.lpSurf = surf;
-        std::vector<uint8_t> pixels, raw;
+        FrameRef pixels, raw;
         GUID raw_sub = {};
         size_t raw_stride = 0;
         LONG fw = 0, fh = 0, raw_src_h = 0;
@@ -2471,13 +2545,16 @@ public:
         if (pres_b) pres_b->unpin();
         alloc_b->unpin();
     }
-    static void copy_rows(BYTE *dst, INT pitch, const uint8_t *src, LONG w, LONG h, bool opaque)
+    static void copy_rows(BYTE *dst, INT pitch, const uint8_t *src, LONG src_w, LONG w, LONG h, bool opaque)
     {
+        if (pitch <= 0 || src_w <= 0 || w <= 0 || h <= 0) return;
+        LONG cw = std::min(w, std::min(src_w, (LONG)((size_t)pitch / 4u)));
+        if (cw <= 0) return;
         for (LONG y = 0; y < h; y++) {
-            uint32_t *d = (uint32_t *)(dst + (size_t)pitch * y);
-            const uint32_t *s = (const uint32_t *)(src + (size_t)y * w * 4);
-            if (opaque) for (LONG x = 0; x < w; x++) d[x] = s[x] | 0xFF000000u;
-            else memcpy(d, s, (size_t)w * 4);
+            uint32_t *d = (uint32_t *)(dst + (size_t)pitch * (size_t)y);
+            const uint32_t *s = (const uint32_t *)(src + (size_t)y * (size_t)src_w * 4u);
+            if (opaque) for (LONG x = 0; x < cw; x++) d[x] = s[x] | 0xFF000000u;
+            else memcpy(d, s, (size_t)cw * 4u);
         }
     }
     static UINT subtype_to_d3dfmt(const GUID &sub)
@@ -2495,8 +2572,8 @@ public:
         if (sub == MEDIASUBTYPE_UYVY_r) return D3DFMT_UYVY;
         return D3DFMT_UNKNOWN;
     }
-    static bool can_upload_surface(UINT dst_fmt, const std::vector<uint8_t> &pixels,
-                                   const std::vector<uint8_t> &raw, const GUID &raw_sub)
+    static bool can_upload_surface(UINT dst_fmt, const FrameRef &pixels,
+                                   const FrameRef &raw, const GUID &raw_sub)
     {
         if (!raw.empty() && subtype_to_d3dfmt(raw_sub) == dst_fmt && dst_fmt != D3DFMT_UNKNOWN) return true;
         if (dst_fmt == D3DFMT_X8R8G8B8 || dst_fmt == D3DFMT_A8R8G8B8) {
@@ -2506,8 +2583,8 @@ public:
         }
         return false;
     }
-    static void write_surface_bits(BYTE *dst, INT dst_pitch, UINT dst_fmt, UINT surf_h, LONG w, LONG h,
-                                   const std::vector<uint8_t> &pixels, const std::vector<uint8_t> &raw,
+    static void write_surface_bits(BYTE *dst, INT dst_pitch, UINT dst_fmt, UINT surf_h, LONG src_w, LONG w, LONG h,
+                                   const FrameRef &pixels, const FrameRef &raw,
                                    const GUID &raw_sub, size_t raw_stride, LONG raw_src_h, bool raw_bottom_up)
     {
         if (dst_pitch <= 0 || w <= 0 || h <= 0) return;
@@ -2579,8 +2656,11 @@ public:
             return;
         }
         if (dst_fmt != D3DFMT_X8R8G8B8 && dst_fmt != D3DFMT_A8R8G8B8) return;
+        LONG cw = std::min<LONG>(w, (LONG)((size_t)dst_pitch / 4u));
+        if (cw <= 0) return;
         if (!pixels.empty()) {
-            copy_rows(dst, dst_pitch, pixels.data(), w, h, dst_fmt == D3DFMT_X8R8G8B8);
+            if (src_w > 0 && pixels.size() >= (size_t)h * (size_t)src_w * 4u)
+                copy_rows(dst, dst_pitch, pixels.data(), src_w, cw, h, dst_fmt == D3DFMT_X8R8G8B8);
             return;
         }
         if (raw.empty() || raw_stride == 0 || raw_src_h < h) return;
@@ -2600,7 +2680,7 @@ public:
                 const BYTE *yrow = raw.data() + (size_t)y * raw_stride;
                 const BYTE *uvrow = src_uv + (size_t)(y / 2) * raw_stride;
                 BYTE *drow = dst + (size_t)y * (size_t)dst_pitch;
-                for (LONG x = 0; x < w && (size_t)x < raw_stride; x++) {
+                for (LONG x = 0; x < cw && (size_t)x < raw_stride; x++) {
                     size_t uvo = (size_t)(x & ~1);
                     if (uvo + 1 >= raw_stride) break;
                     yuv_to_bgra(drow + (size_t)x * 4u, yrow[x], uvrow[uvo], uvrow[uvo + 1]);
@@ -2617,7 +2697,7 @@ public:
                 const BYTE *vrow = src_v + (size_t)(y / 2) * uv_src_stride;
                 const BYTE *urow = src_u + (size_t)(y / 2) * uv_src_stride;
                 BYTE *drow = dst + (size_t)y * (size_t)dst_pitch;
-                for (LONG x = 0; x < w && (size_t)x < raw_stride; x++) {
+                for (LONG x = 0; x < cw && (size_t)x < raw_stride; x++) {
                     size_t cx = (size_t)(x / 2);
                     if (cx >= uv_src_stride) break;
                     yuv_to_bgra(drow + (size_t)x * 4u, yrow[x], urow[cx], vrow[cx]);
@@ -2628,7 +2708,7 @@ public:
             for (LONG y = 0; y < h; y++) {
                 const BYTE *srow = raw.data() + (size_t)y * raw_stride;
                 BYTE *drow = dst + (size_t)y * (size_t)dst_pitch;
-                for (LONG x = 0; x + 1 < w && (size_t)x * 2u + 3u < raw_stride; x += 2) {
+                for (LONG x = 0; x + 1 < cw && (size_t)x * 2u + 3u < raw_stride; x += 2) {
                     int y0, u, y1, v;
                     if (rf == D3DFMT_YUY2) { y0 = srow[x * 2 + 0]; u = srow[x * 2 + 1]; y1 = srow[x * 2 + 2]; v = srow[x * 2 + 3]; }
                     else { u = srow[x * 2 + 0]; y0 = srow[x * 2 + 1]; v = srow[x * 2 + 2]; y1 = srow[x * 2 + 3]; }
@@ -2656,8 +2736,8 @@ public:
         }
         return false;
     }
-    IDirect3DSurface9_ *upload(IDirect3DSurface9_ *surf, const std::vector<uint8_t> &pixels,
-                               const std::vector<uint8_t> &raw, const GUID &raw_sub,
+    IDirect3DSurface9_ *upload(IDirect3DSurface9_ *surf, const FrameRef &pixels,
+                               const FrameRef &raw, const GUID &raw_sub,
                                size_t raw_stride, LONG raw_src_h, bool raw_bottom_up, LONG fw, LONG fh)
     {
         D3DSURFACE_DESC_ d = {};
@@ -2675,7 +2755,7 @@ public:
          * fall back to a system-memory staging surface + UpdateSurface for non-lockable default-pool targets/textures. */
         if ((d.Pool != D3DPOOL_DEFAULT || (d.Usage & 0x200 /* D3DUSAGE_DYNAMIC */) || !(d.Usage & 1 /* D3DUSAGE_RENDERTARGET */)) &&
             surf->LockRect(&lr, nullptr, 0) >= 0) {
-            write_surface_bits((BYTE *)lr.pBits, lr.Pitch, d.Format, d.Height, w, h, pixels, raw, raw_sub, raw_stride, raw_src_h, raw_bottom_up);
+            write_surface_bits((BYTE *)lr.pBits, lr.Pitch, d.Format, d.Height, fw, w, h, pixels, raw, raw_sub, raw_stride, raw_src_h, raw_bottom_up);
             surf->UnlockRect();
             return nullptr;
         }
@@ -2698,11 +2778,11 @@ public:
         }
         if (!stg && dev->CreateOffscreenPlainSurface(d.Width, d.Height, d.Format, D3DPOOL_SYSTEMMEM, &stg, nullptr) < 0) stg = nullptr;
         if (stg && stg->LockRect(&lr, nullptr, 0) >= 0) {
-            write_surface_bits((BYTE *)lr.pBits, lr.Pitch, d.Format, d.Height, w, h, pixels, raw, raw_sub, raw_stride, raw_src_h, raw_bottom_up);
+            write_surface_bits((BYTE *)lr.pBits, lr.Pitch, d.Format, d.Height, fw, w, h, pixels, raw, raw_sub, raw_stride, raw_src_h, raw_bottom_up);
             stg->UnlockRect();
             if (dev->UpdateSurface(stg, nullptr, surf, nullptr) < 0 && surf->LockRect(&lr, nullptr, 0) >= 0) {
                 /* a surface UpdateSurface cannot write (not in the default pool): lock it */
-                write_surface_bits((BYTE *)lr.pBits, lr.Pitch, d.Format, d.Height, w, h, pixels, raw, raw_sub, raw_stride, raw_src_h, raw_bottom_up);
+                write_surface_bits((BYTE *)lr.pBits, lr.Pitch, d.Format, d.Height, fw, w, h, pixels, raw, raw_sub, raw_stride, raw_src_h, raw_bottom_up);
                 surf->UnlockRect();
             }
         }
@@ -3317,19 +3397,48 @@ HRESULT VideoWindowImpl::IsCursorHidden(LONG *hidden) { VW_CHECK(hidden); *hidde
 
 /* ---- IBasicVideo ---- */
 #define BV_CHECK(p) if (!(p)) return E_POINTER; if (!r->connected_()) return VFW_E_NOT_CONNECTED
-HRESULT BasicVideoImpl::get_AvgTimePerFrame(REFTIME *t) { BV_CHECK(t); *t = mt_frame_time(&r->in_->mt_) / 1e7; return S_OK; }
+HRESULT BasicVideoImpl::get_AvgTimePerFrame(REFTIME *t)
+{
+    if (!t) return E_POINTER;
+    REFTIME val = 0;
+    {
+        tt::ScopedLock l(r->lock_);
+        if (!r->connected_()) return VFW_E_NOT_CONNECTED;
+        val = mt_frame_time(&r->in_->mt_) / 1e7;
+    }
+    *t = val;
+    return S_OK;
+}
 HRESULT BasicVideoImpl::get_BitRate(LONG *v)
 {
-    BV_CHECK(v);
-    const AM_MEDIA_TYPE &mt = r->in_->mt_;
-    *v = mt.formattype == FORMAT_VideoInfo ? (LONG)((VIDEOINFOHEADER_ *)mt.pbFormat)->dwBitRate : (LONG)((VIDEOINFOHEADER2_ *)mt.pbFormat)->dwBitRate;
+    if (!v) return E_POINTER;
+    LONG val = 0;
+    {
+        tt::ScopedLock l(r->lock_);
+        if (!r->connected_()) return VFW_E_NOT_CONNECTED;
+        const AM_MEDIA_TYPE &mt = r->in_->mt_;
+        if (mt.formattype == FORMAT_VideoInfo && mt.pbFormat && mt.cbFormat >= sizeof(VIDEOINFOHEADER_))
+            val = (LONG)((VIDEOINFOHEADER_ *)mt.pbFormat)->dwBitRate;
+        else if (mt.formattype == FORMAT_VideoInfo2 && mt.pbFormat && mt.cbFormat >= sizeof(VIDEOINFOHEADER2_))
+            val = (LONG)((VIDEOINFOHEADER2_ *)mt.pbFormat)->dwBitRate;
+    }
+    *v = val;
     return S_OK;
 }
 HRESULT BasicVideoImpl::get_BitErrorRate(LONG *v)
 {
-    BV_CHECK(v);
-    const AM_MEDIA_TYPE &mt = r->in_->mt_;
-    *v = mt.formattype == FORMAT_VideoInfo ? (LONG)((VIDEOINFOHEADER_ *)mt.pbFormat)->dwBitErrorRate : (LONG)((VIDEOINFOHEADER2_ *)mt.pbFormat)->dwBitErrorRate;
+    if (!v) return E_POINTER;
+    LONG val = 0;
+    {
+        tt::ScopedLock l(r->lock_);
+        if (!r->connected_()) return VFW_E_NOT_CONNECTED;
+        const AM_MEDIA_TYPE &mt = r->in_->mt_;
+        if (mt.formattype == FORMAT_VideoInfo && mt.pbFormat && mt.cbFormat >= sizeof(VIDEOINFOHEADER_))
+            val = (LONG)((VIDEOINFOHEADER_ *)mt.pbFormat)->dwBitErrorRate;
+        else if (mt.formattype == FORMAT_VideoInfo2 && mt.pbFormat && mt.cbFormat >= sizeof(VIDEOINFOHEADER2_))
+            val = (LONG)((VIDEOINFOHEADER2_ *)mt.pbFormat)->dwBitErrorRate;
+    }
+    *v = val;
     return S_OK;
 }
 HRESULT BasicVideoImpl::get_VideoWidth(LONG *v) { BV_CHECK(v); *v = r->w_; return S_OK; }
@@ -3337,8 +3446,9 @@ HRESULT BasicVideoImpl::get_VideoHeight(LONG *v) { BV_CHECK(v); *v = r->h_; retu
 HRESULT BasicVideoImpl::SetSourcePosition(LONG l, LONG t, LONG w, LONG h)
 {
     if (!r->connected_()) return VFW_E_NOT_CONNECTED;
-    if (l < 0 || t < 0 || w <= 0 || h <= 0 || l + w > r->w_ || t + h > r->h_) return E_INVALIDARG;
+    if (l < 0 || t < 0 || w <= 0 || h <= 0) return E_INVALIDARG;
     tt::ScopedLock lk(r->frame_lock_);
+    if ((int64_t)l + (int64_t)w > (int64_t)r->w_ || (int64_t)t + (int64_t)h > (int64_t)r->h_) return E_INVALIDARG;
     r->src_ = { l, t, l + w, t + h };
     r->src_default_ = !l && !t && w == r->w_ && h == r->h_;   /* Win11: the whole frame is the default source */
     return S_OK;
@@ -3562,7 +3672,8 @@ HRESULT FilterConfig::SetNumberOfStreams(DWORD n)
     if (n < 1 || n > 16) return E_INVALIDARG;
     if (r->streams_ || r->connected_()) return VFW_E_WRONG_STATE;
     r->streams_ = n;   /* mixing mode: create VMR Input1..Input{n-1} */
-    for (DWORD i = (DWORD)r->pins_.size(); i < n; ++i) {
+    size_t orig_pins = r->pins_.size();
+    for (DWORD i = (DWORD)orig_pins; i < n; ++i) {
         WCHAR nm[32];
         static const char prefix[] = "VMR Input";
         int j = 0;
@@ -3570,7 +3681,13 @@ HRESULT FilterConfig::SetNumberOfStreams(DWORD n)
         if (i >= 10) nm[j++] = (WCHAR)('0' + (i / 10));
         nm[j++] = (WCHAR)('0' + (i % 10));
         nm[j] = 0;
-        r->pins_.push_back(new RendererPin(r, nm));
+        auto *np = new (std::nothrow) RendererPin(r, nm);
+        if (!np) {
+            while (r->pins_.size() > orig_pins) { delete r->pins_.back(); r->pins_.pop_back(); }
+            r->streams_ = 0;
+            return E_OUTOFMEMORY;
+        }
+        r->pins_.push_back(np);
     }
     return S_OK;
 }
@@ -3685,17 +3802,19 @@ HRESULT WindowlessControl::RepaintVideo(HWND hwnd, HDC hdc)
 }
 HRESULT WindowlessControl::GetCurrentImage(BYTE **dib)
 {
-    if (!dib) return E_POINTER;
+    if (!dib || !tt_mem_writable(dib, sizeof(*dib))) return E_POINTER;
     *dib = nullptr;
-    BYTE *p;
+    BYTE *p = nullptr;
+    bool ok = false;
     {
         tt::ScopedLock l(r->frame_lock_);
         if (r->frame_.empty()) return E_FAIL;
         p = (BYTE *)co_alloc(r->dib_size());
         if (!p) return E_OUTOFMEMORY;
-        r->make_dib(p);
+        ok = r->make_dib(p);
     }
-    *dib = p;
+    if (!ok) { tt_CoTaskMemFree(p); return E_FAIL; }
+    if (!tt_poke_copy(dib, &p, sizeof p)) { tt_CoTaskMemFree(p); return E_POINTER; }
     return S_OK;
 }
 HRESULT WindowlessControl::SetBorderColor(DWORD c) { tt::ScopedLock l(r->frame_lock_); r->border_ = c; return S_OK; }
@@ -3833,47 +3952,82 @@ HRESULT AllocNotify::AllocateSurfaceHelper(VMR9AllocationInfo *info, DWORD *n, I
     Notify9Pin pin(state_);
     VideoRenderer *r = pin.r;
     if (!r) return E_FAIL;
-    if (!info || !n || !s) return E_POINTER;
-    if (!*n || !info->dwWidth || !info->dwHeight) return E_INVALIDARG;
+    if (!info || !n || !s || !tt_mem_writable(info, sizeof(*info)) || !tt_mem_writable(n, sizeof(*n))) return E_POINTER;
+    VMR9AllocationInfo loc{};
+    DWORD req_n = 0;
+    memcpy(&loc, info, sizeof(loc));
+    memcpy(&req_n, n, sizeof(req_n));
+    if (!req_n || !loc.dwWidth || !loc.dwHeight) return E_INVALIDARG;
     constexpr DWORD offscreen_texture = VMR9AllocFlag_OffscreenSurface | VMR9AllocFlag_TextureSurface;
-    if ((info->dwFlags & offscreen_texture) == offscreen_texture) return E_INVALIDARG;   /* Win11: one kind of surface */
-    std::vector<tt::IUnknown *> to_release;
-    HRESULT res = S_OK;
+    if ((loc.dwFlags & offscreen_texture) == offscreen_texture) return E_INVALIDARG;   /* Win11: one kind of surface */
+    if (req_n > VideoRenderer::kMaxVmrSurfaces) return E_OUTOFMEMORY;
+    /* Win11: fewer buffers than MinBuffers allocates none and succeeds */
+    if (req_n < loc.MinBuffers) { DWORD z = 0; tt_poke_copy(n, &z, sizeof z); return S_OK; }
+    if (!tt_mem_writable(s, (size_t)req_n * sizeof(*s))) return E_POINTER;
+    tt::CallRefs refs;
     VideoRenderer::ApBox *dev_b = nullptr;
     {
         tt::ScopedLock p(r->present_lock_);
         dev_b = r->dev_box_;
-        if (dev_b) dev_b->pin();
+        if (dev_b) {
+            dev_b->pin();
+            refs.hold(dev_b, [](void *x) { static_cast<VideoRenderer::ApBox *>(x)->unpin(); });
+        }
     }
     if (!dev_b) return E_FAIL;
     IDirect3DDevice9_ *dev = static_cast<IDirect3DDevice9_ *>(dev_b->p);
-    /* Win11: fewer buffers than MinBuffers allocates none and succeeds */
-    if (*n < info->MinBuffers) { *n = 0; dev_b->unpin(); return S_OK; }
-    if (!info->Format) info->Format = D3DFMT_X8R8G8B8;   /* Win11 reports the format it picked */
-    UINT fmt = info->Format;
-    for (DWORD i = 0; i < *n; i++) {
-        HRESULT hr;
-        s[i] = nullptr;
-        if (info->dwFlags & VMR9AllocFlag_TextureSurface) {
+    if (!loc.Format) {
+        loc.Format = D3DFMT_X8R8G8B8;   /* Win11 reports the format it picked */
+        tt_poke_copy(&info->Format, &loc.Format, sizeof(loc.Format));
+    }
+    UINT fmt = loc.Format;
+    IDirect3DSurface9_ *staged[VideoRenderer::kMaxVmrSurfaces] = {};
+    HRESULT res = S_OK;
+    auto rel_com = [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); };
+    for (DWORD i = 0; i < req_n; i++) {
+        HRESULT hr = E_FAIL;
+        IDirect3DSurface9_ *sf = nullptr;
+        if (loc.dwFlags & VMR9AllocFlag_TextureSurface) {
             IDirect3DTexture9_ *t = nullptr;
             /* Win11: a plain texture is D3DUSAGE_DYNAMIC (the VMR writes it from the CPU) */
-            DWORD usage = (info->dwFlags & VMR9AllocFlag_3DRenderTarget) ? 1 /* D3DUSAGE_RENDERTARGET */ : 0x200 /* D3DUSAGE_DYNAMIC */;
-            hr = dev->CreateTexture(info->dwWidth, info->dwHeight, 1, usage, fmt, info->Pool, &t, nullptr);
-            if (hr >= 0) { hr = t->GetSurfaceLevel(0, &s[i]); to_release.push_back(t); }
-        } else if (info->dwFlags & VMR9AllocFlag_3DRenderTarget)
-            hr = dev->CreateRenderTarget(info->dwWidth, info->dwHeight, fmt, 0, 0, TRUE, &s[i], nullptr);
-        else hr = dev->CreateOffscreenPlainSurface(info->dwWidth, info->dwHeight, fmt, info->Pool, &s[i], nullptr);
-        if (hr < 0) {
-            for (DWORD j = 0; j < i; j++) { to_release.push_back(s[j]); s[j] = nullptr; }
-            s[i] = nullptr;
-            *n = 0;   /* Win11: no surfaces on failure */
-            res = hr;
-            break;
+            DWORD usage = (loc.dwFlags & VMR9AllocFlag_3DRenderTarget) ? 1 /* D3DUSAGE_RENDERTARGET */ : 0x200 /* D3DUSAGE_DYNAMIC */;
+            if (tt_probe_com_slots(dev, { 23 })) {
+                tt::AppCall app;
+                hr = dev->CreateTexture(loc.dwWidth, loc.dwHeight, 1, usage, fmt, loc.Pool, &t, nullptr);
+            }
+            if (hr >= 0 && t) {
+                refs.hold(t, rel_com);
+                if (tt_probe_com_slots(t, { 18 })) {
+                    tt::AppCall app;
+                    hr = t->GetSurfaceLevel(0, &sf);
+                } else hr = E_POINTER;
+                refs.undo(t);
+            }
+        } else if (loc.dwFlags & VMR9AllocFlag_3DRenderTarget) {
+            if (tt_probe_com_slots(dev, { 28 })) {
+                tt::AppCall app;
+                hr = dev->CreateRenderTarget(loc.dwWidth, loc.dwHeight, fmt, 0, 0, TRUE, &sf, nullptr);
+            }
+        } else {
+            if (tt_probe_com_slots(dev, { 36 })) {
+                tt::AppCall app;
+                hr = dev->CreateOffscreenPlainSurface(loc.dwWidth, loc.dwHeight, fmt, loc.Pool, &sf, nullptr);
+            }
         }
+        if (hr < 0 || !sf) {
+            if (hr >= 0 && sf) tt::com_release_safe(sf);
+            tt_poke_zero(s, (size_t)req_n * sizeof(*s));
+            DWORD z = 0;
+            tt_poke_copy(n, &z, sizeof z);   /* Win11: no surfaces on failure */
+            res = hr < 0 ? hr : E_FAIL;
+            return res;
+        }
+        staged[i] = sf;
+        refs.hold(sf, rel_com);
     }
-    dev_b->unpin();
-    for (tt::IUnknown *u : to_release) u->Release();
-    return res;
+    if (!tt_poke_copy(s, staged, (size_t)req_n * sizeof(*s))) return E_POINTER;
+    for (DWORD i = 0; i < req_n; i++) refs.give(staged[i]);
+    return S_OK;
 }
 HRESULT AllocNotify::NotifyEvent(LONG code, LONG_PTR p1, LONG_PTR p2)
 {
@@ -4022,28 +4176,37 @@ HRESULT EvrDisplay::RepaintVideo()
 }
 HRESULT EvrDisplay::GetCurrentImage(BITMAPINFOHEADER_ *bih, BYTE **dib, DWORD *size, LONGLONG *time)
 {
-    if (!bih || !dib || !size) return E_POINTER;
+    if (!bih || !dib || !size || !tt_mem_writable(bih, sizeof(*bih)) ||
+        !tt_mem_writable(dib, sizeof(*dib)) || !tt_mem_writable(size, sizeof(*size)) ||
+        (time && !tt_mem_writable(time, sizeof(*time))))
+        return E_POINTER;
     *dib = nullptr; *size = 0;
-    if (bih->biSize != sizeof *bih) return E_INVALIDARG;
-    BYTE *p;
+    DWORD bi_size = 0;
+    if (!tt_peek_copy(&bi_size, &bih->biSize, sizeof bi_size)) return E_POINTER;
+    if (bi_size != sizeof *bih) return E_INVALIDARG;
+    BYTE *p = nullptr;
     BITMAPINFOHEADER_ head;
-    DWORD bytes;
-    LONGLONG start;
+    DWORD bytes = 0;
+    LONGLONG start = 0;
+    bool ok = false;
     {
         tt::ScopedLock l(r->frame_lock_);
         if (r->frame_.empty()) return E_FAIL;
-        p = (BYTE *)co_alloc(r->dib_size());
+        size_t dsz = r->dib_size();
+        p = (BYTE *)co_alloc(dsz);
         if (!p) return E_OUTOFMEMORY;
-        r->make_dib(p);
-        bytes = (DWORD)(r->dib_size() - sizeof head);
+        ok = r->make_dib(p);
+        bytes = (DWORD)(dsz - sizeof head);
         start = r->frame_start_;
     }
+    if (!ok) { tt_CoTaskMemFree(p); return E_FAIL; }
     memcpy(&head, p, sizeof head);
     memmove(p, p + sizeof head, bytes);
-    *bih = head;
-    *size = bytes;
-    *dib = p;
-    if (time) *time = start;
+    if (!tt_poke_copy(bih, &head, sizeof head) || !tt_poke_copy(size, &bytes, sizeof bytes) ||
+        !tt_poke_copy(dib, &p, sizeof p) || (time && !tt_poke_copy(time, &start, sizeof start))) {
+        tt_CoTaskMemFree(p);
+        return E_POINTER;
+    }
     return S_OK;
 }
 HRESULT EvrDisplay::SetBorderColor(DWORD c) { tt::ScopedLock l(r->frame_lock_); r->border_ = c; return S_OK; }
@@ -4791,7 +4954,7 @@ public:
         HRESULT WINAPI Save(IPropertyBag_r_ *bag, BOOL, BOOL) override
         {
             if (!bag) return S_OK;
-            if (!tt_probe_com_iface(bag)) return E_POINTER;
+            if (!tt_probe_com_slots(bag, { 4 })) return E_POINTER;
             VARIANT v;
             tt_VariantInit(&v);
             if (r_->dsound_) {
@@ -4802,8 +4965,10 @@ public:
                 v.vt = VT_I4;
                 v.lVal = (LONG)tt::locked_copy(r_->dev_lock_, r_->wave_id_);
             }
+            tt::UnwindUndo v_undo(&v, [](void *p) { tt_VariantClear(static_cast<VARIANT *>(p)); }, false);
             HRESULT hr;
             { tt::AppCall app; hr = bag->Write(r_->device_property(), &v); }
+            v_undo.end();
             tt_VariantClear(&v);
             return hr;
         }
@@ -5356,8 +5521,11 @@ public:
                     if (!stop) cond_wait_ms(10);
                     stop = gen_ != sample_gen_;
                 }
-                pthread_mutex_lock(&dev_lock_);
-                dev_l.entry.held(&dev_lock_);
+                {
+                    tt::NoStop ns;
+                    pthread_mutex_lock(&dev_lock_);
+                    dev_l.entry.held(&dev_lock_);
+                }
                 if (stop || !buf_) return;
                 continue;
             }
@@ -5399,7 +5567,12 @@ public:
             memcpy(h->lpData, p, n);   /* the program's sample: may raise */
         }
         h->dwBufferLength = n;
-        if (mm_.waveOutPrepareHeader(wo_, h, sizeof *h) || mm_.waveOutWrite(wo_, h, sizeof *h)) { free(h); return; }
+        if (mm_.waveOutPrepareHeader(wo_, h, sizeof *h)) { free(h); return; }
+        if (mm_.waveOutWrite(wo_, h, sizeof *h)) {
+            mm_.waveOutUnprepareHeader(wo_, h, sizeof *h);
+            free(h);
+            return;
+        }
         hdrs_.push_back(h);
         queued_ += n;
     }

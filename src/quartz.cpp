@@ -851,8 +851,10 @@ public:
         if (state_ != State_Stopped) { stop_filters(); set_state(State_Stopped); }
         { tt::ScopedLock el(ev_lock_); pthread_cond_broadcast(&ev_cond_); }
         /* break connections on both sides first: external filters may hold refs on our pins */
-        for (auto &e : filters_) disconnect_all(e.f);
-        for (auto &e : filters_) {
+        std::vector<Entry> snap = std::move(filters_);
+        filters_.clear();
+        for (auto &e : snap) disconnect_all(e.f);
+        for (auto &e : snap) {
             e.f->SetSyncSource(nullptr);
             e.f->JoinFilterGraph(nullptr, nullptr);
             if (e.seek) e.seek->unpin();
@@ -939,9 +941,10 @@ public:
         const WCHAR *safe_name = name_snap[0] ? name_snap : nullptr;
         FilterBox *box = new (std::nothrow) FilterBox(filter);
         if (!box) return E_OUTOFMEMORY;
-        filter->AddRef();
+        tt::CallRefs refs;
+        if (!tt::com_addref_safe(filter)) { delete box; return E_POINTER; }
+        refs.hold(box, [](void *p) { static_cast<FilterBox *>(p)->unpin(); });
         HRESULT ret = S_OK;
-        bool adopted = false;
         bool already = false;
         bool rename = false;
         bool set_clk = false;
@@ -976,7 +979,10 @@ public:
                 }
                 set_clk = (clock_chosen_ || clock_);
                 clk = clock_;
-                if (clk) clk->pin();
+                if (clk) {
+                    clk->pin();
+                    refs.hold(clk, [](void *p) { static_cast<ComBoxQ *>(p)->unpin(); });
+                }
             }
         }
         if (already) {
@@ -1002,49 +1008,50 @@ public:
                     wcopy(e.name, 128, chosen);
                     filters_.push_back(e);
                     __atomic_add_fetch(&version_, 1, __ATOMIC_RELEASE);
-                    adopted = true;
+                    refs.give(box);
                 }
             }
         }
-        if (clk) clk->unpin();
-        if (!adopted) box->unpin();
         return ret;
     }
     /* the peer first, then the pin; `stop_on_error`: give up at the first failure and return it */
     HRESULT disconnect_all(IBaseFilter_ *f, bool stop_on_error = false)
     {
+        tt::CallRefs refs;
         std::vector<IPin_ *> pins = filter_pins(f, -1);
+        for (auto *p : pins) refs.hold(p, release_com_safe_undo);
         HRESULT res = S_OK;
         for (auto *p : pins) {
             IPin_ *peer = nullptr;
-            p->ConnectedTo(&peer);
-            if (!peer) continue;
+            if (p->ConnectedTo(&peer) < 0 || !peer) continue;
+            refs.hold(peer, release_com_safe_undo);
             HRESULT hr = peer->Disconnect();
-            peer->Release();
+            refs.undo(peer);
             if (hr >= 0) hr = p->Disconnect();
             if (hr < 0 && res >= 0) res = hr;
             if (res < 0 && stop_on_error) break;
         }
-        release_all(pins);
         return res;
     }
     HRESULT WINAPI RemoveFilter(IBaseFilter_ *filter) override
     {
         if (!filter) return E_POINTER;
+        tt::CallRefs refs;
         FilterBox *pin_box = nullptr;
         {
             tt::CallLock l(&lock_);
             Entry *e = find(filter);
             if (!e) return S_OK;
             pin_box = e->box;
-            if (pin_box) pin_box->pin();
+            if (pin_box) {
+                pin_box->pin();
+                refs.hold(pin_box, [](void *p) { static_cast<FilterBox *>(p)->unpin(); });
+            }
         }
         /* Windows leaves the filter's state alone, and keeps it in the graph when a pin cannot be disconnected
          * (bug: it was stopped first, so a paused graph lost a running filter's state) */
-        if (HRESULT hr = disconnect_all(filter, true); hr < 0) {
-            if (pin_box) pin_box->unpin();
+        if (HRESULT hr = disconnect_all(filter, true); hr < 0)
             return hr;
-        }
         filter->JoinFilterGraph(nullptr, nullptr);
         FilterBox *drop = nullptr;
         ComBoxQ *seek = nullptr;
@@ -1060,9 +1067,8 @@ public:
                 __atomic_add_fetch(&version_, 1, __ATOMIC_RELEASE);
             }
         }
-        if (pin_box) pin_box->unpin();
-        if (seek) seek->unpin();
-        if (drop) drop->unpin();
+        if (seek) refs.hold(seek, [](void *p) { static_cast<ComBoxQ *>(p)->unpin(); });
+        if (drop) refs.hold(drop, [](void *p) { static_cast<FilterBox *>(p)->unpin(); });
         return S_OK;
     }
     void snapshot_filter_boxes(std::vector<FilterBox *> &out, LONG *ver)
@@ -1189,12 +1195,17 @@ public:
         if (hr < 0 || !c) return hr < 0 ? hr : E_FAIL;
         ComBoxQ *nb = new (std::nothrow) ComBoxQ(c);
         if (!nb) { c->Release(); return E_OUTOFMEMORY; }
+        tt::CallRefs refs;
+        refs.hold(nb, [](void *p) { static_cast<ComBoxQ *>(p)->unpin(); });
         ComBoxQ *old = nullptr;
         bool changed = false;
         {
             tt::UnwindLock l(lock_);   /* calls the program's filters */
-            if (state_ != State_Stopped) { hr = VFW_E_NOT_STOPPED; old = nb; }   /* Win11 26100 */
-            else hr = set_clock_locked(nb, &old, &changed);
+            if (state_ != State_Stopped) { hr = VFW_E_NOT_STOPPED; }   /* Win11 26100 */
+            else {
+                hr = set_clock_locked(nb, &old, &changed);
+                refs.give(nb);
+            }
         }
         if (old) old->unpin();
         if (changed) post(EC_CLOCK_CHANGED, 0, 0);
@@ -1204,7 +1215,17 @@ public:
     {
         IReferenceClock_ *c = nb ? static_cast<IReferenceClock_ *>(nb->p) : nullptr;
         bool changed = (clock_ ? clock_->p : nullptr) != (nb ? nb->p : nullptr);
-        for (auto &e : filters_) e.f->SetSyncSource(c);
+        tt::CallRefs frefs;
+        std::vector<FilterBox *> snap;
+        snap.reserve(filters_.size());
+        for (auto &e : filters_) {
+            if (e.box) {
+                e.box->pin();
+                frefs.hold(e.box, [](void *p) { static_cast<FilterBox *>(p)->unpin(); });
+                snap.push_back(e.box);
+            }
+        }
+        for (auto *b : snap) b->f->SetSyncSource(c);
         *old_out = clock_;
         clock_ = nb;
         clock_chosen_ = true;
@@ -1443,12 +1464,19 @@ public:
         IBaseFilter_ *self = pin_filter(out);
         bool pushed_self = false;
         if (self && !has_filter(visited, self)) { visited.push_back(self); pushed_self = true; }
-        /* filters in the graph (LIFO: most recently added first) */
-        std::vector<IBaseFilter_ *> existing;
+        /* filters in the graph (LIFO: most recently added first), pinned via FilterBox */
+        tt::CallRefs existing_refs;
+        std::vector<FilterBox *> existing;
         existing.reserve(filters_.size());
-        for (size_t idx = filters_.size(); idx-- > 0; )
-            if (!has_filter(visited, filters_[idx].f)) existing.push_back(filters_[idx].f);
-        for (auto *f : existing) {
+        for (size_t idx = filters_.size(); idx-- > 0; ) {
+            if (filters_[idx].box && !has_filter(visited, filters_[idx].f)) {
+                filters_[idx].box->pin();
+                existing_refs.hold(filters_[idx].box, [](void *p) { static_cast<FilterBox *>(p)->unpin(); });
+                existing.push_back(filters_[idx].box);
+            }
+        }
+        for (auto *eb : existing) {
+            IBaseFilter_ *f = eb->f;
             if (!find(f)) continue;
             if (connect_to_filter(out, f, nullptr) < 0) continue;
             if (!has_free_out(f)) { r->ok++; if (pushed_self) visited.pop_back(); return; }
@@ -1477,7 +1505,8 @@ public:
                         std::vector<IPin_ *> outs = filter_pins(ms, PINDIR_OUTPUT);
                         bool hit_existing = false;
                         for (auto *o : outs) {
-                            for (auto *ef : existing) {
+                            for (auto *eb : existing) {
+                                IBaseFilter_ *ef = eb->f;
                                 if (!find(ef)) continue;
                                 if (connect_to_filter(o, ef, nullptr) >= 0) { hit_existing = true; r->ok++; break; }
                             }
@@ -1679,9 +1708,18 @@ public:
         if (!pin) return E_POINTER;
         UnwindLock l(lock_);
         IBaseFilter_ *self = pin_filter(pin);
-        /* by index: a pin's Connect may add filters (filters_ reallocated) */
-        for (size_t i = 0; i < filters_.size(); i++)
-            if (IBaseFilter_ *f = filters_[i].f; f != self && connect_to_filter(pin, f, nullptr) >= 0) return S_OK;
+        tt::CallRefs frefs;
+        std::vector<FilterBox *> snap;
+        snap.reserve(filters_.size());
+        for (auto &e : filters_) {
+            if (e.box && e.f != self) {
+                e.box->pin();
+                frefs.hold(e.box, [](void *p) { static_cast<FilterBox *>(p)->unpin(); });
+                snap.push_back(e.box);
+            }
+        }
+        for (auto *b : snap)
+            if (find(b->f) && connect_to_filter(pin, b->f, nullptr) >= 0) return S_OK;
         return VFW_E_CANNOT_RENDER;
     }
     static bool parse_guid_ascii(const char *s, GUID *out)
@@ -1893,20 +1931,23 @@ public:
             hr = create_async_reader(IID_IBaseFilter, (void **)&f);
             if (hr < 0) return hr;
         }
+        tt::CallRefs refs;
+        refs.hold(f, release_com_safe_undo);
         IFileSourceFilter_ *fs = nullptr;
         hr = f->QueryInterface(IID_IFileSourceFilter, (void **)&fs);
-        if (hr < 0 || !fs) { f->Release(); return hr < 0 ? hr : E_NOINTERFACE; }
+        if (hr < 0 || !fs) return hr < 0 ? hr : E_NOINTERFACE;
+        refs.hold(fs, release_com_safe_undo);
         hr = fs->Load(file, have_mt ? &mt : nullptr);
-        fs->Release();
+        refs.undo(fs);
         if (hr < 0) {
-            f->Release();
             /* a missing file, folder or drive and a bad name (sweep131 addsource.*); not when the extension alone names a type
              * (a missing .mp3 is 80070002, quartz filtergraph.c:5471), and not for a URL (not recorded: RED3-16) */
             bool missing = hr == (HRESULT)0x80070002u || hr == (HRESULT)0x80070003u || hr == (HRESULT)0x8007007Bu;
             return missing && fh == INVALID_HANDLE_VALUE && std::u16string_view((const char16_t *)file).find(u"://") == std::u16string_view::npos &&
                    !detect_source_for_file(file, fh, 0, &mt, &src_clsid) ? VFW_E_NOT_FOUND : hr;
         }
-        if ((hr = AddFilter(f, name ? name : file)) < 0) { f->Release(); return hr; }
+        if ((hr = AddFilter(f, name ? name : file)) < 0) return hr;
+        refs.give(f);
         *filter = f;
         return S_OK;
     }
@@ -1914,6 +1955,7 @@ public:
     {
         (void)playlist;
         if (!file) return E_POINTER;
+        tt::CallRefs refs;
         IBaseFilter_ *src = nullptr;
         HRESULT hr;
         {
@@ -1921,6 +1963,7 @@ public:
             if (state_ != State_Stopped) return VFW_E_NOT_STOPPED;
             hr = AddSourceFilter(file, file, &src);
             if (hr < 0) return (hr == (HRESULT)0x80070002u || hr == (HRESULT)0x80070003u) ? VFW_E_NOT_FOUND : hr;
+            refs.hold(src, release_com_safe_undo);
             RenderResult r;
             std::vector<IBaseFilter_ *> visited;
             std::vector<GUID> visited_clsids;
@@ -1928,7 +1971,6 @@ public:
             hr = result_of(r);
             if (hr < 0) { disconnect_all(src); RemoveFilter(src); }
         }
-        src->Release();
         return hr;
     }
     HRESULT WINAPI SetLogFile(DWORD_PTR) override { return S_OK; }
@@ -1984,8 +2026,7 @@ public:
                 std::vector<IPin_ *> outs = filter_pins(b->f, PINDIR_OUTPUT);
                 for (auto *o : outs) {
                     IPin_ *peer = nullptr;
-                    o->ConnectedTo(&peer);
-                    if (!peer) continue;
+                    if (o->ConnectedTo(&peer) < 0 || !peer) continue;
                     IBaseFilter_ *d = pin_filter(peer);
                     peer->Release();
                     if (d) {
@@ -2142,9 +2183,11 @@ public:
      * stopped it ran on for other threads, then stepped back */
     void settle(ComBoxQ *clk, REFERENCE_TIME st)
     {
+        tt::CallRefs refs;
+        refs.hold(clk, [](void *p) { static_cast<ComBoxQ *>(p)->unpin(); });
         REFERENCE_TIME t = now_100ns();
         static_cast<IReferenceClock_ *>(clk->p)->GetTime(&t);
-        clk->unpin();
+        refs.undo(clk);
         tt::CallLock l(&lock_);
         pause_stream_ = std::max(t - st, told_);
         settled_ = true;
@@ -2202,9 +2245,10 @@ public:
         }
         REFERENCE_TIME now = 0;
         if (clk) {
+            tt::CallRefs refs;
+            refs.hold(clk, [](void *p) { static_cast<ComBoxQ *>(p)->unpin(); });
             now = now_100ns();
             static_cast<IReferenceClock_ *>(clk->p)->GetTime(&now);
-            clk->unpin();
         }
         return now + START_DELAY - ps;
     }
@@ -2909,11 +2953,13 @@ HRESULT GraphMediaFilter::Run(REFERENCE_TIME start) { return g->filter_run(start
 HRESULT GraphMediaFilter::GetState(DWORD ms, FILTER_STATE *state) { return g->get_state(ms, state); }
 HRESULT GraphMediaFilter::SetSyncSource(IReferenceClock_ *clock)
 {
+    tt::CallRefs refs;
     ComBoxQ *nb = nullptr;
     if (clock) {
         nb = new (std::nothrow) ComBoxQ(clock);
         if (!nb) return E_OUTOFMEMORY;
-        clock->AddRef();
+        if (!tt::com_addref_safe(clock)) { delete nb; return E_POINTER; }
+        refs.hold(nb, [](void *p) { static_cast<ComBoxQ *>(p)->unpin(); });
     }
     ComBoxQ *old = nullptr;
     HRESULT hr = S_OK;
@@ -2921,8 +2967,11 @@ HRESULT GraphMediaFilter::SetSyncSource(IReferenceClock_ *clock)
     {
         tt::UnwindLock l(g->lock_);   /* calls the program's filters */
         IReferenceClock_ *cur = g->clock_ ? static_cast<IReferenceClock_ *>(g->clock_->p) : nullptr;
-        if (g->state_ != State_Stopped) { hr = clock && clock == cur ? S_OK : VFW_E_NOT_STOPPED; old = nb; }   /* the same clock: S_OK (Win11 26100) */
-        else hr = g->set_clock_locked(nb, &old, &changed);
+        if (g->state_ != State_Stopped) { hr = clock && clock == cur ? S_OK : VFW_E_NOT_STOPPED; }   /* the same clock: S_OK (Win11 26100) */
+        else {
+            hr = g->set_clock_locked(nb, &old, &changed);
+            if (nb) refs.give(nb);
+        }
     }
     if (old) old->unpin();
     if (hr >= 0) g->post(EC_CLOCK_CHANGED, 0, 0);   /* on every call, the same clock too (Win11 26100) */
@@ -3217,6 +3266,8 @@ HRESULT Seeking::GetCurrentPosition(LONGLONG *cur)
     if (use_clock) {   /* (stream time is negative until the start a run schedules slightly ahead) */
         REFERENCE_TIME st = pause_st;
         if (run_clock && clk) {
+            tt::CallRefs refs;
+            refs.hold(clk, [](void *p) { static_cast<ComBoxQ *>(p)->unpin(); });
             REFERENCE_TIME now = now_100ns();
             static_cast<IReferenceClock_ *>(clk->p)->GetTime(&now);
             st = now - start_t;
@@ -3227,14 +3278,14 @@ HRESULT Seeking::GetCurrentPosition(LONGLONG *cur)
                 else if (g->state_ != State_Stopped) st = g->pause_stream_;   /* (it settled meanwhile) */
                 else held = g->resume_pos_;
             }
-            clk->unpin();
         }
         if (held >= 0) { *cur = held; return S_OK; }
         if (st > 0) pos += (LONGLONG)(st * rate);
     } else {   /* no clock: what the renderers' upstream has delivered (stopped: the cached position, Windows) */
+        tt::CallRefs refs;
         std::vector<IMediaSeeking_ *> s = g->seekers();
+        for (auto *x : s) refs.hold(x, release_com_safe_undo);
         for (auto *x : s) { LONGLONG v; if (x->GetCurrentPosition(&v) >= 0 && v > pos) pos = v; }
-        for (auto *x : s) x->Release();
     }
     LONGLONG stop = 0;
     bool complete;
@@ -3498,28 +3549,39 @@ HRESULT VideoWindow::get_FullScreenMode(LONG *v)
 HRESULT VideoWindow::put_FullScreenMode(LONG v)
 {
     if (v != 0 && v != -1) return E_INVALIDARG;
+    tt::CallRefs refs;
     IVideoWindow_ *vw = find_iface<IVideoWindow_>(g, IID_IVideoWindow);
     if (!vw) return E_NOINTERFACE;
+    refs.hold(vw, release_com_safe_undo);
     bool want = (v != 0);
     bool already = false;
     {
         tt::CallLock l(&g->lock_);
         already = (g->fs_.active == want);
     }
-    if (already) { vw->Release(); return S_FALSE; }
+    if (already) return S_FALSE;
     IBasicVideo_ *bv = nullptr;
-    vw->QueryInterface(IID_IBasicVideo, (void **)&bv);
+    if (vw->QueryInterface(IID_IBasicVideo, (void **)&bv) >= 0 && bv) refs.hold(bv, release_com_safe_undo);
+    else bv = nullptr;
     IOverlayQ_ *ov = nullptr;
-    vw->QueryInterface(IID_IOverlayQ_, (void **)&ov);
+    if (vw->QueryInterface(IID_IOverlayQ_, (void **)&ov) >= 0 && ov) refs.hold(ov, release_com_safe_undo);
+    else ov = nullptr;
     if (!ov) {
         IBaseFilter_ *rf = nullptr;
         if (vw->QueryInterface(IID_IBaseFilter, (void **)&rf) >= 0 && rf) {
+            refs.hold(rf, release_com_safe_undo);
             std::vector<IPin_ *> ins = filter_pins(rf, PINDIR_INPUT);
+            for (auto *ip : ins) refs.hold(ip, release_com_safe_undo);
             for (auto *ip : ins) {
-                if (ip->QueryInterface(IID_IOverlayQ_, (void **)&ov) >= 0 && ov) break;
+                IOverlayQ_ *cand = nullptr;
+                if (ip->QueryInterface(IID_IOverlayQ_, (void **)&cand) >= 0 && cand) {
+                    ov = cand;
+                    refs.hold(ov, release_com_safe_undo);
+                    break;
+                }
             }
-            release_all(ins);
-            rf->Release();
+            for (auto *ip : ins) refs.undo(ip);
+            refs.undo(rf);
         }
     }
     auto get_monitor_rect = [](HWND hwnd, LONG &mx, LONG &my, LONG &mw, LONG &mh) {
@@ -3549,20 +3611,12 @@ HRESULT VideoWindow::put_FullScreenMode(LONG v)
                 g->fs_.active = true;
                 g->fs_.delegated = true;
             }
-            if (ov) ov->Release();
-            if (bv) bv->Release();
-            vw->Release();
             return out_hr;
         }
         Graph::FullscreenState fs{};
         LONG as = 0;
         out_hr = vw->get_AutoShow(&as);
-        if (out_hr < 0) {
-            if (ov) ov->Release();
-            if (bv) bv->Release();
-            vw->Release();
-            return out_hr;
-        }
+        if (out_hr < 0) return out_hr;
         vw->put_AutoShow(0);
         LONG vid_w = 0, vid_h = 0;
         if (bv) bv->GetVideoSize(&vid_w, &vid_h);
@@ -3596,12 +3650,7 @@ HRESULT VideoWindow::put_FullScreenMode(LONG v)
         }
         vw->GetRestorePosition(&fs.rl, &fs.rt, &fs.rw, &fs.rh);
         out_hr = vw->get_WindowStyle(&fs.style);
-        if (out_hr < 0) {
-            if (ov) ov->Release();
-            if (bv) bv->Release();
-            vw->Release();
-            return out_hr;
-        }
+        if (out_hr < 0) return out_hr;
         vw->put_WindowStyle((LONG)0x80000000u /* WS_POPUP */);
         vw->get_Owner(&fs.owner);
         vw->put_Owner(0);
@@ -3643,9 +3692,6 @@ HRESULT VideoWindow::put_FullScreenMode(LONG v)
             vw->put_WindowState(1 /* SW_NORMAL */);
         }
     }
-    if (ov) ov->Release();
-    if (bv) bv->Release();
-    vw->Release();
     return out_hr;
 }
 
@@ -3946,8 +3992,9 @@ HRESULT GraphConfigImpl::Reconnect(IPin_ *pOut, IPin_ *pIn, const AM_MEDIA_TYPE 
     } else {
         HRESULT chr = VFW_E_NOT_CONNECTED;
         { tt::AppCall ac; chr = pIn->ConnectedTo(&out); }
-        if (out) refs.hold(out, release_com_safe_undo);
-        if (chr < 0 || !out || !tt_probe_com_iface(out)) return VFW_E_NOT_CONNECTED;
+        if (chr < 0 || !out) return VFW_E_NOT_CONNECTED;
+        refs.hold(out, release_com_safe_undo);
+        if (!tt_probe_com_iface(out)) return VFW_E_NOT_CONNECTED;
     }
     if (pIn) {
         if (!tt::com_addref_safe(pIn)) return E_POINTER;
@@ -3956,8 +4003,9 @@ HRESULT GraphConfigImpl::Reconnect(IPin_ *pOut, IPin_ *pIn, const AM_MEDIA_TYPE 
     } else {
         HRESULT chr = VFW_E_NOT_CONNECTED;
         { tt::AppCall ac; chr = out->ConnectedTo(&in); }
-        if (in) refs.hold(in, release_com_safe_undo);
-        if (chr < 0 || !in || !tt_probe_com_iface(in)) return VFW_E_NOT_CONNECTED;
+        if (chr < 0 || !in) return VFW_E_NOT_CONNECTED;
+        refs.hold(in, release_com_safe_undo);
+        if (!tt_probe_com_iface(in)) return VFW_E_NOT_CONNECTED;
     }
     auto disc_pin = [&](IPin_ *p) {
         IPin_ *peer = nullptr;
@@ -4101,8 +4149,9 @@ HRESULT GraphConfigImpl::PushThroughData(IPin_ *pOut, void *pConn, HANDLE hAbort
     tt::CallRefs refs;
     IPin_ *peer = nullptr;
     { tt::AppCall ac; hr = pOut->ConnectedTo(&peer); }
-    if (peer) refs.hold(peer, release_com_safe_undo);
-    if (hr < 0 || !peer || !tt_probe_com_iface(peer)) return VFW_E_NOT_CONNECTED;
+    if (hr < 0 || !peer) return VFW_E_NOT_CONNECTED;
+    refs.hold(peer, release_com_safe_undo);
+    if (!tt_probe_com_iface(peer)) return VFW_E_NOT_CONNECTED;
     IPinConnection_q *pc = nullptr;
     bool owned_pc = false;
     if (pConn) {

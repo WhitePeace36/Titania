@@ -12,6 +12,9 @@
 #pragma once
 #include "mf.h"
 #include "oleauto.h"
+#include "util/call_refs.h"
+#include "util/com_box.h"
+#include "util/com_slots.h"
 #include "util/sent_messages.h"
 #include "util/unwind_undo.h"
 #include <pthread.h>
@@ -676,6 +679,7 @@ public:
     IMemInputPin_ *input_ = nullptr;
     IMemAllocator_ *alloc_ = nullptr;
     OutputPin(BaseFilter *f, const WCHAR *name, const WCHAR *id = nullptr) : BasePin(f, PINDIR_OUTPUT, name, id) {}
+    ~OutputPin() override;
     HRESULT WINAPI Connect(IPin_ *receiver, const AM_MEDIA_TYPE *mt) override;
     HRESULT WINAPI ReceiveConnection(IPin_ *, const AM_MEDIA_TYPE *) override { return E_UNEXPECTED; }
     HRESULT WINAPI EndOfStream() override { return E_UNEXPECTED; }
@@ -687,12 +691,17 @@ public:
     virtual void buffer_props(ALLOCATOR_PROPERTIES *p) { p->cBuffers = 1; p->cbBuffer = mt_.lSampleSize ? (LONG)mt_.lSampleSize : 65536; p->cbAlign = 1; p->cbPrefix = 0; }
     HRESULT on_connect(IPin_ *peer) override;   /* allocator negotiation */
     HRESULT try_connect(IPin_ *receiver, const AM_MEDIA_TYPE *mt);
-    HRESULT deliver(IMediaSample_ *s) { return input_ ? input_->Receive(s) : VFW_E_NOT_CONNECTED; }
-    HRESULT deliver_eos() { IPin_ *p = peer_; return p ? p->EndOfStream() : VFW_E_NOT_CONNECTED; }
-    HRESULT deliver_begin_flush() { IPin_ *p = peer_; return p ? p->BeginFlush() : VFW_E_NOT_CONNECTED; }
-    HRESULT deliver_end_flush() { IPin_ *p = peer_; return p ? p->EndFlush() : VFW_E_NOT_CONNECTED; }
-    HRESULT deliver_new_segment(REFERENCE_TIME a, REFERENCE_TIME b, double r) { IPin_ *p = peer_; return p ? p->NewSegment(a, b, r) : VFW_E_NOT_CONNECTED; }
-    HRESULT get_buffer(IMediaSample_ **s) { return alloc_ ? alloc_->GetBuffer(s, nullptr, nullptr, 0) : VFW_E_NO_ALLOCATOR; }
+    bool adopt_conn(IMemInputPin_ *in, IMemAllocator_ *a);
+    bool connected_locked();
+    IMemAllocator_ *pin_alloc();
+    IMemInputPin_ *pin_input();
+    IPin_ *pin_peer() { IPin_ *p = nullptr; return ConnectedTo(&p) >= 0 ? p : nullptr; }
+    HRESULT deliver(IMediaSample_ *s);
+    HRESULT deliver_eos();
+    HRESULT deliver_begin_flush();
+    HRESULT deliver_end_flush();
+    HRESULT deliver_new_segment(REFERENCE_TIME a, REFERENCE_TIME b, double r);
+    HRESULT get_buffer(IMediaSample_ **s, DWORD flags = 0);
 };
 class InputPin;
 class MemInput final : public IMemInputPin_ {
@@ -868,6 +877,134 @@ public:
     void notify(LONG code, LONG_PTR p1, LONG_PTR p2);
     BasePin *pin(size_t i) { return i < pins_.size() ? pins_[i] : nullptr; }
 };
+
+inline OutputPin::~OutputPin()
+{
+    IMemAllocator_ *alloc = alloc_; alloc_ = nullptr;
+    IMemInputPin_ *input = input_; input_ = nullptr;
+    if (alloc) {
+        weak_drain(&alloc_);
+        tt::CallRefs refs;
+        refs.hold(alloc, [](void *p) { tt::com_release_safe(static_cast<IMemAllocator_ *>(p)); });
+        if (tt_probe_com_slots(alloc, { 6 })) {
+            tt::AppCall app;
+            alloc->Decommit();
+        }
+    }
+    tt::com_release_safe(input);
+}
+inline bool OutputPin::adopt_conn(IMemInputPin_ *in, IMemAllocator_ *a)
+{
+    IMemInputPin_ *old_in = nullptr;
+    IMemAllocator_ *old_a = nullptr;
+    bool ok = false;
+    {
+        tt::ScopedLock l(filter_->lock_);
+        if (peer_) {
+            old_in = input_; input_ = in;
+            old_a = alloc_; alloc_ = a;
+            ok = true;
+        }
+    }
+    if (old_a) { weak_drain(&alloc_); tt::com_release_safe(old_a); }
+    tt::com_release_safe(old_in);
+    return ok;
+}
+inline bool OutputPin::connected_locked()
+{
+    tt::ScopedLock l(filter_->lock_);
+    return peer_ != nullptr;
+}
+inline IMemAllocator_ *OutputPin::pin_alloc()
+{
+    tt::UnwindUndo u(nullptr, weak_pin_undo, true);
+    IMemAllocator_ *a = nullptr;
+    WeakStripe *st = nullptr;
+    {
+        tt::ScopedLock l(filter_->lock_);
+        a = alloc_;
+        if (a) st = weak_pin_enter(&alloc_, u);
+    }
+    if (!a || !st) return nullptr;
+    bool ok = tt::com_addref_safe(a);
+    weak_pin_leave(st, u);
+    return ok ? a : nullptr;
+}
+inline IMemInputPin_ *OutputPin::pin_input()
+{
+    tt::UnwindUndo u(nullptr, weak_pin_undo, true);
+    IMemInputPin_ *in = nullptr;
+    WeakStripe *st = nullptr;
+    {
+        tt::ScopedLock l(filter_->lock_);
+        in = input_;
+        if (in) st = weak_pin_enter(alloc_ ? (const void *)&alloc_ : (const void *)&input_, u);
+    }
+    if (!in || !st) return nullptr;
+    bool ok = tt::com_addref_safe(in);
+    weak_pin_leave(st, u);
+    return ok ? in : nullptr;
+}
+inline HRESULT OutputPin::deliver(IMediaSample_ *s)
+{
+    IMemInputPin_ *in = pin_input();
+    if (!in) return VFW_E_NOT_CONNECTED;
+    tt::CallRefs refs;
+    refs.hold(in, [](void *p) { tt::com_release_safe(static_cast<IMemInputPin_ *>(p)); });
+    if (!tt_probe_com_slots(in, { 6 })) return E_POINTER;
+    tt::AppCall app;
+    return in->Receive(s);
+}
+inline HRESULT OutputPin::deliver_eos()
+{
+    IPin_ *p = pin_peer();
+    if (!p) return VFW_E_NOT_CONNECTED;
+    tt::CallRefs refs;
+    refs.hold(p, [](void *x) { tt::com_release_safe(static_cast<IPin_ *>(x)); });
+    if (!tt_probe_com_slots(p, { 14 })) return E_POINTER;
+    tt::AppCall app;
+    return p->EndOfStream();
+}
+inline HRESULT OutputPin::deliver_begin_flush()
+{
+    IPin_ *p = pin_peer();
+    if (!p) return VFW_E_NOT_CONNECTED;
+    tt::CallRefs refs;
+    refs.hold(p, [](void *x) { tt::com_release_safe(static_cast<IPin_ *>(x)); });
+    if (!tt_probe_com_slots(p, { 15 })) return E_POINTER;
+    tt::AppCall app;
+    return p->BeginFlush();
+}
+inline HRESULT OutputPin::deliver_end_flush()
+{
+    IPin_ *p = pin_peer();
+    if (!p) return VFW_E_NOT_CONNECTED;
+    tt::CallRefs refs;
+    refs.hold(p, [](void *x) { tt::com_release_safe(static_cast<IPin_ *>(x)); });
+    if (!tt_probe_com_slots(p, { 16 })) return E_POINTER;
+    tt::AppCall app;
+    return p->EndFlush();
+}
+inline HRESULT OutputPin::deliver_new_segment(REFERENCE_TIME a, REFERENCE_TIME b, double r)
+{
+    IPin_ *p = pin_peer();
+    if (!p) return VFW_E_NOT_CONNECTED;
+    tt::CallRefs refs;
+    refs.hold(p, [](void *x) { tt::com_release_safe(static_cast<IPin_ *>(x)); });
+    if (!tt_probe_com_slots(p, { 17 })) return E_POINTER;
+    tt::AppCall app;
+    return p->NewSegment(a, b, r);
+}
+inline HRESULT OutputPin::get_buffer(IMediaSample_ **s, DWORD flags)
+{
+    IMemAllocator_ *a = pin_alloc();
+    if (!a) return VFW_E_NO_ALLOCATOR;
+    tt::CallRefs refs;
+    refs.hold(a, [](void *p) { tt::com_release_safe(static_cast<IMemAllocator_ *>(p)); });
+    if (!tt_probe_com_slots(a, { 7 })) return E_POINTER;
+    tt::AppCall app;
+    return a->GetBuffer(s, nullptr, nullptr, flags);
+}
 
 /* IMediaSeeking that forwards to the pin connected to `pin` (renderers, transforms) */
 class Renderer;

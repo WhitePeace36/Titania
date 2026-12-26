@@ -718,14 +718,14 @@ public:
     LONGLONG position_ = 0;                 /* media time of the last delivered sample */
     LONG delivered_ = 0;                    /* samples delivered since the segment started */
     bool has_video_ = false;                /* a connected video pin sets the position */
-    Splitter() : BaseFilter(CLSID_TtFFmpegSplitter), in_(new SplitIn(this))
+    Splitter() : BaseFilter(CLSID_TtFFmpegSplitter), in_(new (std::nothrow) SplitIn(this))
     {
         pthread_mutexattr_t a;
         pthread_mutexattr_init(&a);
         pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
         pthread_mutex_init(&state_lock_, &a);
         pthread_mutexattr_destroy(&a);
-        pins_.push_back(in_);
+        if (in_) pins_.push_back(in_);
     }
     ~Splitter()
     {
@@ -810,7 +810,12 @@ public:
             for (; base[j]; j++) name[j] = (WCHAR)base[j];
             if (k) { name[j++] = ' '; name[j++] = (WCHAR)('0' + (k + 1) % 10); }
             name[j] = 0;
-            SplitOut *o = new SplitOut(this, (int)i, st, name);
+            SplitOut *o = new (std::nothrow) SplitOut(this, (int)i, st, name);
+            if (!o) {
+                for (auto *x : outs_) x->reset();
+                close();
+                return E_OUTOFMEMORY;
+            }
             outs_.push_back(o);
             pins_.push_back(o);
         }
@@ -1299,11 +1304,15 @@ int SplitOut::deliver_video(AVFrame *f, LONGLONG t, LONGLONG dur)
 {
     IMediaSample_ *smp = nullptr;
     if (get_buffer(&smp) < 0 || !smp) return 1;
+    tt::CallRefs refs;
+    refs.hold(smp, [](void *x) { tt::com_release_safe(static_cast<IMediaSample_ *>(x)); });
+    if (!tt_probe_com_slots(smp, { 3, 4, 6, 8, 12, 13, 16, 18 })) return 1;
     /* Honor dynamic downstream format changes (e.g. DirectDrawMediaStream's top-down pitched surface sample). */
     AM_MEDIA_TYPE *dmt = nullptr;
     HRESULT ghr = S_FALSE;
     { tt::AppCall ac; ghr = smp->GetMediaType(&dmt); }
     if (ghr == S_OK && dmt && tt_mem_readable(dmt, sizeof(*dmt))) {
+        refs.hold(dmt, [](void *x) { if (tt_mem_writable(x, sizeof(AM_MEDIA_TYPE))) mt_delete(static_cast<AM_MEDIA_TYPE *>(x)); });
         const OutFormat *df = (dmt->majortype == MEDIATYPE_Video) ? video_format(dmt->subtype) : nullptr;
         const BITMAPINFOHEADER_ *db = mt_bih(dmt);
         if (df && db && db->biWidth > 0 && db->biHeight != 0 && db->biHeight != INT32_MIN &&
@@ -1341,7 +1350,7 @@ int SplitOut::deliver_video(AVFrame *f, LONGLONG t, LONGLONG dur)
                 }
             }
         }
-        if (tt_mem_writable(dmt, sizeof(*dmt))) mt_delete(dmt);
+        refs.undo(dmt);
     }
     if (sws_ && (sws_w_ != f->width || sws_h_ != f->height || sws_f_ != f->format)) { av.sws_freeContext(sws_); sws_ = nullptr; }
     if (!sws_) {
@@ -1351,23 +1360,26 @@ int SplitOut::deliver_video(AVFrame *f, LONGLONG t, LONGLONG dur)
         sws_w_ = f->width; sws_h_ = f->height; sws_f_ = f->format;
         if (!sws_) {
             /* an error, and the end of this stream (bug: the thread just stopped, the graph never completed) */
-            smp->Release();
+            refs.undo(smp);
             s_->notify(EC_ERRORABORT, E_FAIL, 0);
             return 2;
         }
     }
     BYTE *p = nullptr;
-    if (smp->GetPointer(&p) < 0 || !p) { smp->Release(); return 1; }
+    HRESULT phr = E_FAIL;
+    LONG smp_sz = 0;
+    { tt::AppCall ac; phr = smp->GetPointer(&p); if (phr >= 0 && p) smp_sz = smp->GetSize(); }
+    if (phr < 0 || !p) return 1;
     LONG h = oh_, s = ostride_, need = osize_;
-    if (need <= 0 || need > smp->GetSize() || ow_ <= 0 || h <= 0 || off_x_ < 0 || off_y_ < 0 ||
+    if (need <= 0 || need > smp_sz || ow_ <= 0 || h <= 0 || off_x_ < 0 || off_y_ < 0 ||
         ow_ > dst_w_ - off_x_ || h > dst_h_ - off_y_) {
         /* the downstream allocator's buffers are too small: an error, and the end of this stream (bug: the
          * thread just stopped, so the graph never completed) */
-        smp->Release();
+        refs.undo(smp);
         s_->notify(EC_ERRORABORT, VFW_E_BUFFER_OVERFLOW, 0);
         return 2;
     }
-    if (!tt_mem_writable(p, (size_t)need)) { smp->Release(); return 1; }
+    if (!tt_mem_writable(p, (size_t)need)) return 1;
     uint8_t *planes[4] = {}; int lines[4] = {};
     if (of_->rgb || of_->bpp == 16) {
         size_t xoff = (size_t)off_x_ * (size_t)(of_->bpp / 8);
@@ -1383,16 +1395,19 @@ int SplitOut::deliver_video(AVFrame *f, LONGLONG t, LONGLONG dur)
         planes[1] = yv12 ? b : a; planes[2] = yv12 ? a : b; lines[1] = lines[2] = cs;
     }
     tt_av_scale(sws_, f->data, f->linesize, f->height, of_->pix, (int)ow_, (int)oh_, planes, lines);
-    smp->SetActualDataLength(need);
     REFERENCE_TIME st = (REFERENCE_TIME)((t - s_->start_) / s_->rate_), en = (REFERENCE_TIME)((t + dur - s_->start_) / s_->rate_);
-    smp->SetTime(&st, &en);
     LONGLONG ms = t, me = t + dur;
-    smp->SetMediaTime(&ms, &me);
-    smp->SetSyncPoint(TRUE);
-    smp->SetDiscontinuity(discont_);
+    {
+        tt::AppCall ac;
+        smp->SetActualDataLength(need);
+        smp->SetTime(&st, &en);
+        smp->SetMediaTime(&ms, &me);
+        smp->SetSyncPoint(TRUE);
+        smp->SetDiscontinuity(discont_);
+    }
     discont_ = false;
     HRESULT hr = deliver(smp);
-    smp->Release();
+    refs.undo(smp);
     __atomic_store_n(&s_->position_, t, __ATOMIC_RELAXED);
     __atomic_add_fetch(&s_->delivered_, 1, __ATOMIC_RELAXED);
     return hr == S_OK ? 0 : 1;
@@ -1437,28 +1452,36 @@ int SplitOut::deliver_audio(AVFrame *f, LONGLONG t)
     while (off < bytes) {
         IMediaSample_ *smp = nullptr;
         if (get_buffer(&smp) < 0 || !smp) return 1;
+        tt::CallRefs refs;
+        refs.hold(smp, [](void *x) { tt::com_release_safe(static_cast<IMediaSample_ *>(x)); });
+        if (!tt_probe_com_slots(smp, { 3, 4, 6, 8, 12, 16 })) return 1;
         BYTE *p = nullptr;
-        if (smp->GetPointer(&p) < 0 || !p) { smp->Release(); return 1; }
-        LONG sz = smp->GetSize();
+        HRESULT phr = E_FAIL;
+        LONG sz = 0;
+        { tt::AppCall ac; phr = smp->GetPointer(&p); if (phr >= 0 && p) sz = smp->GetSize(); }
+        if (phr < 0 || !p) return 1;
         size_t n = sz > 0 ? (size_t)sz : 0;
         n -= n % (size_t)oblock_;
         if (!n) {
-            smp->Release();
+            refs.undo(smp);
             s_->notify(EC_ERRORABORT, VFW_E_BUFFER_OVERFLOW, 0);
             return 2;
         }
         if (n > bytes - off) n = bytes - off;
-        if (!tt_mem_writable(p, n)) { smp->Release(); return 1; }
+        if (!tt_mem_writable(p, n)) return 1;
         memcpy(p, audio_tmp_ + off, n);
-        smp->SetActualDataLength((LONG)n);
         LONGLONG ts = next_audio_, dur = (LONGLONG)((double)(n / oblock_) * 1e7 / orate_);
         REFERENCE_TIME st = (REFERENCE_TIME)((ts - s_->start_) / s_->rate_), en = (REFERENCE_TIME)((ts + dur - s_->start_) / s_->rate_);
-        smp->SetTime(&st, &en);
-        smp->SetSyncPoint(TRUE);
-        smp->SetDiscontinuity(discont_);
+        {
+            tt::AppCall ac;
+            smp->SetActualDataLength((LONG)n);
+            smp->SetTime(&st, &en);
+            smp->SetSyncPoint(TRUE);
+            smp->SetDiscontinuity(discont_);
+        }
         discont_ = false;
         HRESULT hr = deliver(smp);
-        smp->Release();
+        refs.undo(smp);
         next_audio_ = ts + dur;
         off += n;
         if (!s_->has_video_) __atomic_store_n(&s_->position_, ts, __ATOMIC_RELAXED);
@@ -1617,7 +1640,9 @@ static HRESULT create_ffmpeg_splitter_agg(tt::IUnknown *outer, const GUID &iid, 
     const GUID *piid = tt_refiid_ptr(iid);
     if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
     if (outer && !(*piid == IID_IUnknown)) return E_NOINTERFACE;
-    return tt::finish_agg(new (std::nothrow) Splitter(), outer, *piid, out);
+    auto *s = new (std::nothrow) Splitter();
+    if (!s || !s->in_) { delete s; return E_OUTOFMEMORY; }
+    return tt::finish_agg(s, outer, *piid, out);
 }
 HRESULT create_ffmpeg_splitter(const GUID &iid, void **out)
 {

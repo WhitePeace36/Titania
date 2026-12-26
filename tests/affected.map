@@ -14326,3 +14326,11 @@ src/shell_ext.cpp                    ^test_h14k_shext_1440\b
 src/shell_fileop.cpp                 ^test_h14k_shext_1440\b
 src/listview.cpp                     ^test_h14k_shext_1440\b
 tests/test_h14k_shext_1440.c         ^test_h14k_shext_1440\b
+# test_h14g_dshow_1440: Hunt-14 Priority #4A DirectShow fixes
+src/dshow.h                          ^test_h14g_dshow_1440\b
+src/dshow_classes.cpp                ^test_h14g_dshow_1440\b
+src/dshow_render.cpp                 ^test_h14g_dshow_1440\b
+src/dshow_source.cpp                 ^test_h14g_dshow_1440\b
+src/quartz.cpp                       ^test_h14g_dshow_1440\b
+src/qedit.cpp                        ^test_h14g_dshow_1440\b
+tests/test_h14g_dshow_1440.c         ^test_h14g_dshow_1440\b
