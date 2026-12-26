@@ -7,6 +7,7 @@
  * and Linux getrandom(2).
  */
 #include "titania.h"
+#include "fingerprint.h"
 #include "iphlpapi_shared.h"
 #include "util/guest_copy.h"
 #include "util/random.h"
@@ -492,9 +493,8 @@ void encode_dns_wire_domain(const std::string &dom, std::vector<BYTE> &out)
 
 std::string host_name_str()
 {
-    char buf[256] = {};
-    if (gethostname(buf, sizeof buf - 1) == 0 && buf[0]) return std::string(buf);
-    return "localhost";
+    std::string h = tt_fp::dns_host_name();
+    return h.empty() ? std::string("localhost") : h;
 }
 
 bool fill_random_bytes(BYTE *dst, size_t n)

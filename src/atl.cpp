@@ -850,18 +850,23 @@ TT_COM_CLASS(atl_registrar, CLSID_Registrar_, create_registrar);
 
 pthread_mutex_t g_ax_lock = PTHREAD_MUTEX_INITIALIZER;
 struct AxHostRecord {
-    std::shared_ptr<tt::IUnknown> host;
-    std::shared_ptr<tt::IUnknown> control;
+    tt::ComBoxNode<tt::IUnknown> *host = nullptr;
+    tt::ComBoxNode<tt::IUnknown> *control = nullptr;
 };
 std::map<HWND, AxHostRecord> g_ax_hosts;
 uint32_t g_ax_hosts_live = 0;
 bool g_ax_win_inited = false;
 
-std::shared_ptr<tt::IUnknown> make_ax_com_ref(tt::IUnknown *u)
+static void release_ax_node(void *x)
 {
-    if (!u) return {};
+    if (x) static_cast<tt::ComBoxNode<tt::IUnknown> *>(x)->release();
+}
+
+static tt::ComBoxNode<tt::IUnknown> *make_ax_com_ref(tt::IUnknown *u)
+{
+    if (!u) return nullptr;
     { tt::AppCall app; u->AddRef(); }
-    return std::shared_ptr<tt::IUnknown>(u, [](tt::IUnknown *p) { tt::AppCall app; p->Release(); });
+    return tt::ComBoxNode<tt::IUnknown>::adopt(u);
 }
 
 class AxHostWindow final : public tt::Com<AxHostWindow, IAxWinHostWindow_> {
@@ -975,31 +980,49 @@ public:
         HRESULT qhr;
         { tt::AppCall app; qhr = pUnkControl->QueryInterface(IID_IOleObject_, (void **)&ole); }
         if (qhr == S_OK && ole) {
+            tt::UnwindUndo ole_u(ole, [](void *x) { tt::com_release_safe(static_cast<IOleObject_ *>(x)); });
             if (tt_probe_com_iface(ole, 4, true)) { tt::AppCall app; ole->SetClientSite(static_cast<IOleClientSite_ *>(&client_site_)); }
-            if (tt_probe_com_iface(ole, 3, true)) { tt::AppCall app; ole->Release(); }
+            ole_u.end();
+            tt::com_release_safe(ole);
         }
-        auto new_host = make_ax_com_ref(static_cast<tt::IUnknown *>(this));
-        auto new_ctrl = make_ax_com_ref(pUnkControl);
-        std::shared_ptr<tt::IUnknown> old_host;
-        std::shared_ptr<tt::IUnknown> old_ctrl;
+        auto *new_host = make_ax_com_ref(static_cast<tt::IUnknown *>(this));
+        if (!new_host) return E_OUTOFMEMORY;
+        tt::UnwindUndo nh_u(new_host, release_ax_node);
+        auto *new_ctrl = make_ax_com_ref(pUnkControl);
+        if (!new_ctrl) {
+            nh_u.end();
+            new_host->release();
+            return E_OUTOFMEMORY;
+        }
+        tt::ComBoxNode<tt::IUnknown> *old_host = nullptr;
+        tt::ComBoxNode<tt::IUnknown> *old_ctrl = nullptr;
         {
             tt::ScopedLock lk(g_ax_lock);
             auto &rec = g_ax_hosts[hWnd];
-            old_host = std::move(rec.host);
-            old_ctrl = std::move(rec.control);
-            rec.host = std::move(new_host);
-            rec.control = std::move(new_ctrl);
+            old_host = rec.host;
+            old_ctrl = rec.control;
+            rec.host = new_host;
+            rec.control = new_ctrl;
             __atomic_store_n(&g_ax_hosts_live, 1u, __ATOMIC_RELEASE);
         }
+        nh_u.end();
+        tt::UnwindUndo oh_u(old_host, release_ax_node);
+        tt::UnwindUndo oc_u(old_ctrl, release_ax_node);
         /* the control replaced on this window lets go of its site, as at WM_NCDESTROY (H2) */
-        if (old_ctrl && old_ctrl.get() != pUnkControl) {
+        if (old_ctrl && old_ctrl->ptr != pUnkControl) {
             IOleObject_ *old_ole = nullptr;
-            { tt::AppCall app; qhr = old_ctrl->QueryInterface(IID_IOleObject_, (void **)&old_ole); }
+            { tt::AppCall app; qhr = old_ctrl->ptr->QueryInterface(IID_IOleObject_, (void **)&old_ole); }
             if (qhr == S_OK && old_ole) {
+                tt::UnwindUndo oole_u(old_ole, [](void *x) { tt::com_release_safe(static_cast<IOleObject_ *>(x)); });
                 if (tt_probe_com_iface(old_ole, 4, true)) { tt::AppCall app; old_ole->SetClientSite(nullptr); }
-                if (tt_probe_com_iface(old_ole, 3, true)) { tt::AppCall app; old_ole->Release(); }
+                oole_u.end();
+                tt::com_release_safe(old_ole);
             }
         }
+        oc_u.end();
+        if (old_ctrl) old_ctrl->release();
+        oh_u.end();
+        if (old_host) old_host->release();
         return S_OK;
     }
     HRESULT WINAPI QueryControl(const GUID &riid, void **ppvObject) override
@@ -1071,7 +1094,9 @@ static WINAPI LRESULT atl_ax_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         memcpy(&cs, (const void *)lp, sizeof cs);
         if (cs.lpszName && tt_mem_readable(cs.lpszName, sizeof(WCHAR)) && cs.lpszName[0]) {
             if (auto *host = new (std::nothrow) AxHostWindow(hwnd)) {
+                tt::UnwindUndo host_u(host, [](void *x) { static_cast<AxHostWindow *>(x)->Release(); });
                 host->CreateControlEx(cs.lpszName, hwnd, nullptr, nullptr, IID_IUnknown, nullptr);
+                host_u.end();
                 host->Release();
             }
         }
@@ -1080,47 +1105,68 @@ static WINAPI LRESULT atl_ax_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     UINT wm_host = __atomic_load_n(&g_wm_atl_get_host, __ATOMIC_ACQUIRE);
     UINT wm_ctrl = __atomic_load_n(&g_wm_atl_get_control, __ATOMIC_ACQUIRE);
     if (wm_host && msg == wm_host) {
-        std::shared_ptr<tt::IUnknown> host;
+        tt::ComBoxNode<tt::IUnknown> *host = nullptr;
         {
             tt::ScopedLock lk(g_ax_lock);
             auto it = g_ax_hosts.find(hwnd);
-            if (it != g_ax_hosts.end()) host = it->second.host;
+            if (it != g_ax_hosts.end() && it->second.host) {
+                host = it->second.host;
+                host->pin();
+            }
         }
-        if (host) host->AddRef();
-        return (LRESULT)host.get();
+        tt::IUnknown *p = host ? host->ptr : nullptr;
+        if (p) p->AddRef();
+        if (host) host->release();
+        return (LRESULT)p;
     }
     if (wm_ctrl && msg == wm_ctrl) {
-        std::shared_ptr<tt::IUnknown> ctrl;
+        tt::ComBoxNode<tt::IUnknown> *ctrl = nullptr;
         {
             tt::ScopedLock lk(g_ax_lock);
             auto it = g_ax_hosts.find(hwnd);
-            if (it != g_ax_hosts.end()) ctrl = it->second.control;
+            if (it != g_ax_hosts.end() && it->second.control) {
+                ctrl = it->second.control;
+                ctrl->pin();
+            }
         }
-        if (ctrl) { tt::AppCall app; ctrl->AddRef(); }
-        return (LRESULT)ctrl.get();
+        if (!ctrl) return 0;
+        tt::UnwindUndo ctrl_u(ctrl, release_ax_node);
+        tt::IUnknown *p = ctrl->ptr;
+        { tt::AppCall app; p->AddRef(); }
+        ctrl_u.end();
+        ctrl->release();
+        return (LRESULT)p;
     }
     if (msg == 0x0082 /* WM_NCDESTROY */) {
-        std::shared_ptr<tt::IUnknown> ctrl;
-        std::shared_ptr<tt::IUnknown> host;
+        tt::ComBoxNode<tt::IUnknown> *ctrl = nullptr;
+        tt::ComBoxNode<tt::IUnknown> *host = nullptr;
         {
             tt::ScopedLock lk(g_ax_lock);
             auto it = g_ax_hosts.find(hwnd);
             if (it != g_ax_hosts.end()) {
-                ctrl = std::move(it->second.control);
-                host = std::move(it->second.host);
+                ctrl = it->second.control;
+                host = it->second.host;
                 g_ax_hosts.erase(it);
                 __atomic_store_n(&g_ax_hosts_live, g_ax_hosts.empty() ? 0u : 1u, __ATOMIC_RELEASE);
             }
         }
+        tt::UnwindUndo host_u(host, release_ax_node);
+        tt::UnwindUndo ctrl_u(ctrl, release_ax_node);
         if (ctrl) {
             IOleObject_ *ole = nullptr;
             HRESULT qhr;
-            { tt::AppCall app; qhr = ctrl->QueryInterface(IID_IOleObject_, (void **)&ole); }
+            { tt::AppCall app; qhr = ctrl->ptr->QueryInterface(IID_IOleObject_, (void **)&ole); }
             if (qhr == S_OK && ole) {
+                tt::UnwindUndo ole_u(ole, [](void *x) { tt::com_release_safe(static_cast<IOleObject_ *>(x)); });
                 if (tt_probe_com_iface(ole, 4, true)) { tt::AppCall app; ole->SetClientSite(nullptr); }
-                if (tt_probe_com_iface(ole, 3, true)) { tt::AppCall app; ole->Release(); }
+                ole_u.end();
+                tt::com_release_safe(ole);
             }
         }
+        ctrl_u.end();
+        if (ctrl) ctrl->release();
+        host_u.end();
+        if (host) host->release();
     }
     typedef LRESULT (WINAPI *dwp_t)(HWND, UINT, WPARAM, LPARAM);
     static void *slot_;
@@ -1135,16 +1181,20 @@ TT_IMAGE_PROCS("atl", wndproc_atlax, (void *)atl_ax_wndproc)
 extern "C" void tt_atl_window_destroyed(HWND h)
 {
     if (!h || !__atomic_load_n(&g_ax_hosts_live, __ATOMIC_ACQUIRE)) return;
-    AxHostRecord drop;
+    AxHostRecord drop{};
     {
         tt::ScopedLock lk(g_ax_lock);
         auto it = g_ax_hosts.find(h);
         if (it != g_ax_hosts.end()) {
-            drop = std::move(it->second);
+            drop = it->second;
             g_ax_hosts.erase(it);
             __atomic_store_n(&g_ax_hosts_live, g_ax_hosts.empty() ? 0u : 1u, __ATOMIC_RELEASE);
         }
     }
+    tt::UnwindUndo host_u(drop.host, release_ax_node);
+    if (drop.control) drop.control->release();
+    host_u.end();
+    if (drop.host) drop.host->release();
 }
 
 /* ------------------------------------------------------------------ ATL Core COM Helpers */
@@ -2356,11 +2406,17 @@ static WINAPI HRESULT tt_AtlAxAttachControl(tt::IUnknown *pControl, HWND hWnd, t
     if (!tt_probe_com_iface(pControl, 3, true)) return E_INVALIDARG;
     auto *host = new (std::nothrow) AxHostWindow(hWnd);
     if (!host) return E_OUTOFMEMORY;
+    tt::UnwindUndo host_u(host, [](void *x) { static_cast<AxHostWindow *>(x)->Release(); });
     HRESULT hr = host->AttachControl(pControl, hWnd);
     if ((hr == S_OK || hr == S_FALSE) && ppUnkContainer) {
+        tt::IUnknown *u = static_cast<tt::IUnknown *>(host);
         host->AddRef();
-        *ppUnkContainer = static_cast<tt::IUnknown *>(host);
+        if (!tt_poke(ppUnkContainer, u)) {
+            host->Release();
+            hr = E_POINTER;
+        }
     }
+    host_u.end();
     host->Release();
     return hr;
 }
@@ -2376,11 +2432,17 @@ static WINAPI HRESULT tt_AtlAxCreateControlEx(const WCHAR *lpszName, HWND hWnd, 
     }
     auto *host = new (std::nothrow) AxHostWindow(hWnd);
     if (!host) return E_OUTOFMEMORY;
+    tt::UnwindUndo host_u(host, [](void *x) { static_cast<AxHostWindow *>(x)->Release(); });
     HRESULT hr = host->CreateControlEx(lpszName, hWnd, pStream, ppUnkControl, iidSink ? *iidSink : IID_IUnknown, punkSink);
     if (hr == S_OK && ppUnkContainer) {
+        tt::IUnknown *u = static_cast<tt::IUnknown *>(host);
         host->AddRef();
-        *ppUnkContainer = static_cast<tt::IUnknown *>(host);
+        if (!tt_poke(ppUnkContainer, u)) {
+            host->Release();
+            hr = E_POINTER;
+        }
     }
+    host_u.end();
     host->Release();
     return hr;
 }
@@ -2398,16 +2460,27 @@ static WINAPI HRESULT tt_AtlAxGetControl(HWND hWnd, tt::IUnknown **pp)
         tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */);
         return E_FAIL;
     }
-    std::shared_ptr<tt::IUnknown> ctrl;
+    tt::ComBoxNode<tt::IUnknown> *ctrl = nullptr;
     {
         tt::ScopedLock lk(g_ax_lock);
         auto it = g_ax_hosts.find(hWnd);
-        if (it != g_ax_hosts.end()) ctrl = it->second.control;
+        if (it != g_ax_hosts.end() && it->second.control) {
+            ctrl = it->second.control;
+            ctrl->pin();
+        }
     }
     if (!ctrl) return E_FAIL;
-    { tt::AppCall app; ctrl->AddRef(); }
-    *pp = ctrl.get();
-    return S_OK;
+    tt::UnwindUndo ctrl_u(ctrl, release_ax_node);
+    tt::IUnknown *p = ctrl->ptr;
+    { tt::AppCall app; p->AddRef(); }
+    HRESULT hr = S_OK;
+    if (!tt_poke(pp, p)) {
+        tt::com_release_safe(p);
+        hr = E_POINTER;
+    }
+    ctrl_u.end();
+    ctrl->release();
+    return hr;
 }
 
 static WINAPI HRESULT tt_AtlAxGetHost(HWND hWnd, tt::IUnknown **pp)
@@ -2418,15 +2491,20 @@ static WINAPI HRESULT tt_AtlAxGetHost(HWND hWnd, tt::IUnknown **pp)
         tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */);
         return E_FAIL;
     }
-    std::shared_ptr<tt::IUnknown> host;
+    tt::ComBoxNode<tt::IUnknown> *host = nullptr;
     {
         tt::ScopedLock lk(g_ax_lock);
         auto it = g_ax_hosts.find(hWnd);
-        if (it != g_ax_hosts.end()) host = it->second.host;
+        if (it != g_ax_hosts.end() && it->second.host) {
+            host = it->second.host;
+            host->pin();
+        }
     }
     if (!host) return E_FAIL;
-    host->AddRef();
-    *pp = host.get();
+    tt::IUnknown *p = host->ptr;
+    p->AddRef();
+    *pp = p;
+    host->release();
     return S_OK;
 }
 

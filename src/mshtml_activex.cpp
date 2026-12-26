@@ -14,6 +14,7 @@
 #include "util/ascii.h"
 #include "util/com_box.h"
 #include "util/call_refs.h"
+#include "util/try_shared.h"
 #include "util/unwind_undo.h"
 
 #include <cstddef>
@@ -1399,8 +1400,13 @@ class ActiveXHostImpl final : public IActiveXObjectHost, public std::enable_shar
         DWORD cookie = 0;
         { tt::AppCall app; hr = cp->Advise(raw_sink, &cookie); }
         if (hr < 0) return false;
-        std::shared_ptr<AxEventSink> sink(raw_sink, [](AxEventSink *p) { if (p) p->Release(); });
+        auto sink = tt::try_wrap_shared<AxEventSink>(raw_sink, [](AxEventSink *p) { if (p) p->Release(); });
         refs.give(raw_sink);
+        if (!sink) {
+            { tt::AppCall app; cp->Unadvise(cookie); }
+            refs.undo(cp);
+            return false;
+        }
         bool installed = false;
         {
             tt::ScopedLock l(mu_);
@@ -1926,7 +1932,19 @@ public:
 
     void close() override
     {
-        std::shared_ptr<AxComState> c;
+        struct CloseHold {
+            std::shared_ptr<AxComState> c;
+            std::shared_ptr<AxEventSink> ev_sink;
+            ~CloseHold()
+            {
+                if (ev_sink) ev_sink->clear_handlers();
+                if (c && c->site) c->site->detach();
+            }
+        };
+        auto *hold = new (std::nothrow) CloseHold();
+        CloseHold fallback;
+        CloseHold &h = hold ? *hold : fallback;
+        tt::UnwindUndo hold_u(hold, [](void *x) { delete static_cast<CloseHold *>(x); });
         tt::IUnknown *u = nullptr;
         IOleInPlaceObject_ax *ip = nullptr;
         IOleObject_ax *ole = nullptr;
@@ -1935,24 +1953,27 @@ public:
         bool had_ev = false;
         GUID ev_iid{};
         DWORD ev_cookie = 0;
-        std::shared_ptr<AxEventSink> ev_sink;
         bool was_ip_active = false;
         {
             tt::ScopedLock l(mu_);
-            if (closed_) return;
+            if (closed_) {
+                hold_u.end();
+                delete hold;
+                return;
+            }
             closed_ = true;
-            c = std::move(com_);
-            if (c) {
-                u = c->unk;
-                ip = c->ip_obj;
-                ole = c->ole_obj;
-                d = c->disp;
-                s = c->site;
+            h.c = std::move(com_);
+            if (h.c) {
+                u = h.c->unk;
+                ip = h.c->ip_obj;
+                ole = h.c->ole_obj;
+                d = h.c->disp;
+                s = h.c->site;
             }
             had_ev = has_ev_sink_; has_ev_sink_ = false;
             ev_iid = ev_source_iid_;
             ev_cookie = ev_cookie_; ev_cookie_ = 0;
-            ev_sink = std::move(ev_sink_);
+            h.ev_sink = std::move(ev_sink_);
             ev_name_to_dispid_.clear();
             disp_map_.clear();
             was_ip_active = inplace_active_; inplace_active_ = false;
@@ -1966,20 +1987,28 @@ public:
                 if (u->QueryInterface(IID_IConnectionPointCont_ax, reinterpret_cast<void **>(&cpc)) < 0)
                     cpc = nullptr;
             }
-            if (cpc && tt_probe_com_iface(cpc, 5, true)) {
-                IConnectionPoint_ax *cp = nullptr;
-                { tt::AppCall app; cpc->FindConnectionPoint(ev_iid, &cp); }
-                if (cp && tt_probe_com_iface(cp, 7, true)) {
-                    tt::AppCall app;
-                    cp->Unadvise(ev_cookie);
+            if (cpc) {
+                tt::UnwindUndo cpc_u(cpc, [](void *x) { auto *q = static_cast<IConnectionPointContainer_ax *>(x); ax_safe_release(q); });
+                if (tt_probe_com_iface(cpc, 5, true)) {
+                    IConnectionPoint_ax *cp = nullptr;
+                    { tt::AppCall app; cpc->FindConnectionPoint(ev_iid, &cp); }
+                    if (cp) {
+                        tt::UnwindUndo cp_u(cp, [](void *x) { auto *q = static_cast<IConnectionPoint_ax *>(x); ax_safe_release(q); });
+                        if (tt_probe_com_iface(cp, 7, true)) {
+                            tt::AppCall app;
+                            cp->Unadvise(ev_cookie);
+                        }
+                        cp_u.end();
+                        ax_safe_release(cp);
+                    }
                 }
-                ax_safe_release(cp);
+                cpc_u.end();
+                ax_safe_release(cpc);
             }
-            ax_safe_release(cpc);
         }
-        if (ev_sink) {
-            ev_sink->clear_handlers();
-            ev_sink.reset();
+        if (h.ev_sink) {
+            h.ev_sink->clear_handlers();
+            h.ev_sink.reset();
         }
 
         if (ip && tt_probe_com_iface(ip, 8, true)) {
@@ -1998,21 +2027,31 @@ public:
         }
 
         if (s) s->detach();
+        hold_u.end();
+        delete hold;
     }
 };
 
 void AxPluginSite::refresh_readystate_from_owner()
 {
-    std::shared_ptr<ActiveXHostImpl> ow;
-    { tt::ScopedLock l(mu_); ow = owner_.lock(); }
-    if (ow) ow->refresh_readystate();
+    auto *ow = new (std::nothrow) std::shared_ptr<ActiveXHostImpl>();
+    if (!ow) return;
+    { tt::ScopedLock l(mu_); *ow = owner_.lock(); }
+    tt::UnwindUndo ow_u(ow, [](void *p) { delete static_cast<std::shared_ptr<ActiveXHostImpl> *>(p); });
+    if (*ow) (*ow)->refresh_readystate();
+    ow_u.end();
+    delete ow;
 }
 
 void AxPluginSite::query_owner_inplace_window()
 {
-    std::shared_ptr<ActiveXHostImpl> ow;
-    { tt::ScopedLock l(mu_); ow = owner_.lock(); }
-    if (ow) ow->query_inplace_window();
+    auto *ow = new (std::nothrow) std::shared_ptr<ActiveXHostImpl>();
+    if (!ow) return;
+    { tt::ScopedLock l(mu_); *ow = owner_.lock(); }
+    tt::UnwindUndo ow_u(ow, [](void *p) { delete static_cast<std::shared_ptr<ActiveXHostImpl> *>(p); });
+    if (*ow) (*ow)->query_inplace_window();
+    ow_u.end();
+    delete ow;
 }
 
 std::shared_ptr<IActiveXObjectHost> tt_mshtml_create_activex_host(

@@ -14,6 +14,8 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/code_ptr.h"
+#include "util/com_box.h"
+#include "util/unwind_undo.h"
 #include "util/call_refs.h"
 #include "util/wipe.h"
 #include "util/sid.h"
@@ -102,17 +104,6 @@ static bool probe_com_vtable(void *p)
     return ads_probe_com_slot(p, 0) && ads_probe_com_slot(p, 1) && ads_probe_com_slot(p, 2);
 }
 
-struct AclRef {
-    IDispatch_ads *p = nullptr;
-    explicit AclRef(IDispatch_ads *x) : p(x) {}
-    ~AclRef() {
-        if (void *fn = ads_probe_com_slot(p, 2)) {
-            tt::AppCall app;
-            ((ULONG (WINAPI *)(void *))fn)(p);
-        }
-    }
-};
-
 struct ADsSecurityDescriptorObj final : IADsSecurityDescriptor_ {
     std::atomic<ULONG> ref_{1};
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
@@ -121,8 +112,9 @@ struct ADsSecurityDescriptorObj final : IADsSecurityDescriptor_ {
     std::u16string owner_;
     std::u16string group_;
     std::vector<BYTE> raw_sd_;
-    std::shared_ptr<AclRef> dacl_;
-    std::shared_ptr<AclRef> sacl_;
+    tt::ComBoxNode<IDispatch_ads> *dacl_ = nullptr;
+    tt::ComBoxNode<IDispatch_ads> *sacl_ = nullptr;
+    static void release_acl_node(void *x) { if (x) static_cast<tt::ComBoxNode<IDispatch_ads> *>(x)->release(); }
 
     ADsSecurityDescriptorObj() = default;
     void publish() {
@@ -135,14 +127,16 @@ struct ADsSecurityDescriptorObj final : IADsSecurityDescriptor_ {
     }
     ~ADsSecurityDescriptorObj() {
         unpublish();
-        std::shared_ptr<AclRef> d, s;
+        tt::ComBoxNode<IDispatch_ads> *d = nullptr, *s = nullptr;
         {
             tt::ScopedLock lk(mu_);
-            d = std::move(dacl_);
-            s = std::move(sacl_);
+            d = dacl_; dacl_ = nullptr;
+            s = sacl_; sacl_ = nullptr;
         }
-        d.reset();
-        s.reset();
+        tt::UnwindUndo s_u(s, release_acl_node);
+        if (d) d->release();
+        s_u.end();
+        if (s) s->release();
         pthread_mutex_destroy(&mu_);
     }
 
@@ -314,35 +308,34 @@ struct ADsSecurityDescriptorObj final : IADsSecurityDescriptor_ {
     HRESULT WINAPI get_DiscretionaryAcl(IDispatch_ads **retval) override {
         if (!retval || !tt_mem_writable(retval, sizeof(void *))) return E_POINTER;
         *retval = nullptr;
-        std::shared_ptr<AclRef> ref;
-        { tt::ScopedLock lk(mu_); ref = dacl_; }
-        if (ref && ref->p) {
-            { tt::AppCall app; ref->p->AddRef(); }
-            if (!tt_poke(retval, ref->p)) {
-                if (void *fn = ads_probe_com_slot(ref->p, 2)) {
-                    tt::AppCall app;
-                    ((ULONG (WINAPI *)(void *))fn)(ref->p);
-                }
-                return E_POINTER;
+        tt::ComBoxNode<IDispatch_ads> *ref = nullptr;
+        { tt::ScopedLock lk(mu_); ref = dacl_; if (ref) ref->pin(); }
+        if (!ref) return S_OK;
+        tt::UnwindUndo undo(ref, release_acl_node);
+        IDispatch_ads *p = ref->ptr;
+        HRESULT hr = S_OK;
+        if (p) {
+            { tt::AppCall app; p->AddRef(); }
+            if (!tt_poke(retval, p)) {
+                tt::com_release_safe(p);
+                hr = E_POINTER;
             }
         }
-        return S_OK;
+        undo.end();
+        ref->release();
+        return hr;
     }
     HRESULT WINAPI put_DiscretionaryAcl(IDispatch_ads *p) override {
-        std::shared_ptr<AclRef> next;
+        tt::ComBoxNode<IDispatch_ads> *next = nullptr;
         if (p) {
             if (!probe_com_vtable(p)) return E_INVALIDARG;
             { tt::AppCall app; p->AddRef(); }
-            AclRef *raw = new (std::nothrow) AclRef(p);
-            if (!raw) {
-                tt::AppCall app;
-                p->Release();
-                return E_OUTOFMEMORY;
-            }
-            next.reset(raw);
+            next = tt::ComBoxNode<IDispatch_ads>::adopt(p);
+            if (!next) return E_OUTOFMEMORY;
         }
-        std::shared_ptr<AclRef> old;
-        { tt::ScopedLock lk(mu_); old = std::move(dacl_); dacl_ = std::move(next); }
+        tt::ComBoxNode<IDispatch_ads> *old = nullptr;
+        { tt::ScopedLock lk(mu_); old = dacl_; dacl_ = next; }
+        if (old) old->release();
         return S_OK;
     }
     HRESULT WINAPI get_DaclDefaulted(SHORT *retval) override {
@@ -360,35 +353,34 @@ struct ADsSecurityDescriptorObj final : IADsSecurityDescriptor_ {
     HRESULT WINAPI get_SystemAcl(IDispatch_ads **retval) override {
         if (!retval || !tt_mem_writable(retval, sizeof(void *))) return E_POINTER;
         *retval = nullptr;
-        std::shared_ptr<AclRef> ref;
-        { tt::ScopedLock lk(mu_); ref = sacl_; }
-        if (ref && ref->p) {
-            { tt::AppCall app; ref->p->AddRef(); }
-            if (!tt_poke(retval, ref->p)) {
-                if (void *fn = ads_probe_com_slot(ref->p, 2)) {
-                    tt::AppCall app;
-                    ((ULONG (WINAPI *)(void *))fn)(ref->p);
-                }
-                return E_POINTER;
+        tt::ComBoxNode<IDispatch_ads> *ref = nullptr;
+        { tt::ScopedLock lk(mu_); ref = sacl_; if (ref) ref->pin(); }
+        if (!ref) return S_OK;
+        tt::UnwindUndo undo(ref, release_acl_node);
+        IDispatch_ads *p = ref->ptr;
+        HRESULT hr = S_OK;
+        if (p) {
+            { tt::AppCall app; p->AddRef(); }
+            if (!tt_poke(retval, p)) {
+                tt::com_release_safe(p);
+                hr = E_POINTER;
             }
         }
-        return S_OK;
+        undo.end();
+        ref->release();
+        return hr;
     }
     HRESULT WINAPI put_SystemAcl(IDispatch_ads *p) override {
-        std::shared_ptr<AclRef> next;
+        tt::ComBoxNode<IDispatch_ads> *next = nullptr;
         if (p) {
             if (!probe_com_vtable(p)) return E_INVALIDARG;
             { tt::AppCall app; p->AddRef(); }
-            AclRef *raw = new (std::nothrow) AclRef(p);
-            if (!raw) {
-                tt::AppCall app;
-                p->Release();
-                return E_OUTOFMEMORY;
-            }
-            next.reset(raw);
+            next = tt::ComBoxNode<IDispatch_ads>::adopt(p);
+            if (!next) return E_OUTOFMEMORY;
         }
-        std::shared_ptr<AclRef> old;
-        { tt::ScopedLock lk(mu_); old = std::move(sacl_); sacl_ = std::move(next); }
+        tt::ComBoxNode<IDispatch_ads> *old = nullptr;
+        { tt::ScopedLock lk(mu_); old = sacl_; sacl_ = next; }
+        if (old) old->release();
         return S_OK;
     }
     HRESULT WINAPI get_SaclDefaulted(SHORT *retval) override {
@@ -408,7 +400,7 @@ struct ADsSecurityDescriptorObj final : IADsSecurityDescriptor_ {
         *pp = nullptr;
         auto *c = new (std::nothrow) ADsSecurityDescriptorObj();
         if (!c) return E_OUTOFMEMORY;
-        std::shared_ptr<AclRef> d, s;
+        tt::ComBoxNode<IDispatch_ads> *d = nullptr, *s = nullptr;
         {
             tt::ScopedLock lk(mu_);
             c->revision_ = revision_;
@@ -416,11 +408,11 @@ struct ADsSecurityDescriptorObj final : IADsSecurityDescriptor_ {
             c->owner_ = owner_;
             c->group_ = group_;
             c->raw_sd_ = raw_sd_;
-            d = dacl_;
-            s = sacl_;
+            d = dacl_; if (d) d->pin();
+            s = sacl_; if (s) s->pin();
         }
-        c->dacl_ = std::move(d);
-        c->sacl_ = std::move(s);
+        c->dacl_ = d;
+        c->sacl_ = s;
         c->publish();
         *pp = static_cast<IDispatch_ads *>(c);
         return S_OK;

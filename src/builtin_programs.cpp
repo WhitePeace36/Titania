@@ -25,6 +25,7 @@
  */
 #include "titania.h"
 #include "builtin_image.h"
+#include "fingerprint.h"
 #include "util/boot_id.h"
 #include "util/code_ptr.h"
 #include "util/ctime_proof.h"
@@ -498,10 +499,8 @@ static int tt_hostname_main(void)
         tt::U8 u(wbuf);
         if (u.c_str()) host = u.c_str();
     }
-    if (host.empty()) {
-        char hb[256] = {};
-        if (!gethostname(hb, sizeof hb - 1)) host = hb;
-    }
+    if (host.empty())
+        host = tt_fp::dns_host_name();
     host += "\r\n";
     if (wf && out && out != INVALID_HANDLE_VALUE) { DWORD nw = 0; wf(out, host.data(), (DWORD)host.size(), &nw, nullptr); }
     return 0;

@@ -26,6 +26,7 @@
 #include "util/io_threads.h"
 #include "util/random.h"
 #include "util/str_conv.h"
+#include "util/try_shared.h"
 #include "util/unwind_undo.h"
 #include "util/wipe.h"
 #include "util/copy_over.h"
@@ -643,9 +644,8 @@ static void bits_copy_files_deep(JobData &dst, const JobData &src)
     dst.files.reserve(src.files.size());
     dst.error_file.reset();
     for (const auto &sf : src.files) {
-        auto *raw = new (std::nothrow) FileData(*sf);
-        if (!raw) break;
-        std::shared_ptr<FileData> cf(raw);
+        auto cf = tt::try_make_shared<FileData>(*sf);
+        if (!cf) break;
         if (sf == src.error_file) dst.error_file = cf;
         dst.files.push_back(std::move(cf));
     }
@@ -663,9 +663,9 @@ static void bits_merge_from_disk_locked(JobData &dst, const JobData &src, bool k
     for (size_t i = 0; i < common; i++)
         dst.files[i]->remote_url = src.files[i]->remote_url;
     for (size_t i = dst.files.size(); i < src.files.size(); i++) {
-        auto *raw = new (std::nothrow) FileData(*src.files[i]);
-        if (!raw) break;
-        dst.files.emplace_back(raw);
+        auto cf = tt::try_make_shared<FileData>(*src.files[i]);
+        if (!cf) break;
+        dst.files.push_back(std::move(cf));
     }
 }
 
@@ -975,9 +975,8 @@ static bool bits_read_job_file(const std::string &full, const GUID &id, JobData 
         out.files.clear();
         out.files.reserve(nf);
         for (uint32_t i = 0; i < nf; i++) {
-            auto *raw_f = new (std::nothrow) FileData();
-            if (!raw_f) return false;
-            std::shared_ptr<FileData> f(raw_f);
+            auto f = tt::try_make_shared<FileData>();
+            if (!f) return false;
             uint32_t comp = 0, nr = 0;
             if (!bits_take_u16s(p, end, &f->remote_url) || !bits_take_u16s(p, end, &f->local_name) ||
                 !bits_take_u16s(p, end, &f->tmp) || !bits_take_u16s(p, end, &f->etag) ||
@@ -1284,9 +1283,8 @@ public:
             std::vector<std::shared_ptr<FileData>> added;
             added.reserve(cFileCount);
             for (ULONG i = 0; i < cFileCount; i++) {
-                auto *raw_f = new (std::nothrow) FileData();
-                if (!raw_f) return E_OUTOFMEMORY;
-                std::shared_ptr<FileData> f(raw_f);
+                auto f = tt::try_make_shared<FileData>();
+                if (!f) return E_OUTOFMEMORY;
                 f->remote_url = entries[i].remote;
                 f->local_name = entries[i].local;
                 added.push_back(std::move(f));
@@ -1303,9 +1301,8 @@ public:
             return E_INVALIDARG;
         if (!ranges.empty() && !is_http(r)) return E_INVALIDARG;   /* since BITS 3.0 only the web servers' protocols have ranges */
         return bits_mutate_job(*data_, [&](JobData &j) -> HRESULT {
-            auto *raw_f = new (std::nothrow) FileData();
-            if (!raw_f) return E_OUTOFMEMORY;
-            std::shared_ptr<FileData> f(raw_f);
+            auto f = tt::try_make_shared<FileData>();
+            if (!f) return E_OUTOFMEMORY;
             f->ranges = std::move(ranges);
             f->remote_url = std::move(r);
             f->local_name = std::move(loc);
@@ -1588,7 +1585,8 @@ public:
                 if (tt_probe_com_iface(Val, 3, true)) { tt::AppCall app; Val->Release(); }
                 return E_OUTOFMEMORY;
             }
-            fresh.reset(raw_nr);
+            fresh = tt::try_wrap_shared<NotifyRef>(raw_nr);
+            if (!fresh) return E_OUTOFMEMORY; /* try_wrap_shared deletes raw_nr -> ~NotifyRef releases Val */
         }
         std::shared_ptr<NotifyRef> old;
         bool bad = false;
@@ -1613,16 +1611,23 @@ public:
             tt::ScopedLock l(data_->mu);
             sp = data_->notify_iface;
         }
-        IUnknown *ni = sp ? sp->p : nullptr;
-        if (ni) {
-            tt::AppCall app;
-            ni->AddRef();
+        if (!sp || !sp->p) return S_OK;
+        auto *sph = new (std::nothrow) std::shared_ptr<NotifyRef>();
+        if (!sph) return E_OUTOFMEMORY;
+        *sph = std::move(sp);
+        IUnknown *ni = (*sph)->p;
+        HRESULT hr = S_OK;
+        {
+            tt::UnwindUndo sp_u(sph, [](void *x) { delete static_cast<std::shared_ptr<NotifyRef> *>(x); });
+            { tt::AppCall app; ni->AddRef(); }
+            if (!tt_poke_copy(pVal, &ni, sizeof(ni))) {
+                if (tt_probe_com_iface(ni, 3, true)) { tt::AppCall app; ni->Release(); }
+                hr = E_POINTER;
+            }
+            sp_u.end();
+            delete sph;
         }
-        if (!tt_poke_copy(pVal, &ni, sizeof(ni))) {
-            if (ni) { tt::AppCall app; ni->Release(); }
-            return E_POINTER;
-        }
-        return S_OK;
+        return hr;
     }
     HRESULT WINAPI SetMinimumRetryDelay(ULONG Seconds) override
     {
@@ -1828,9 +1833,8 @@ public:
         if (v.Target < 1 || v.Target > 2) return BG_E_INVALID_AUTH_TARGET_;
         if (v.Scheme < 1 || v.Scheme > 5) return BG_E_INVALID_AUTH_SCHEME_;
         if (v.Scheme <= 2 /* Basic, Digest */ && (!v.UserName || !v.Password)) return E_INVALIDARG;
-        auto *raw_c = new (std::nothrow) Credentials();
-        if (!raw_c) return E_OUTOFMEMORY;
-        std::shared_ptr<Credentials> c(raw_c);
+        auto c = tt::try_make_shared<Credentials>();
+        if (!c) return E_OUTOFMEMORY;
         c->target = v.Target;
         c->scheme = v.Scheme;
         if (v.UserName && !probe_u16(v.UserName, c->user)) return E_INVALIDARG;
@@ -3089,9 +3093,8 @@ static std::vector<std::shared_ptr<JobData>> snapshot_all_jobs()
                     if (want_adopt) adopt_candidates.push_back({ id, existing });
                     continue;
                 }
-                auto *raw_jd = new (std::nothrow) JobData();
-                if (!raw_jd) continue;
-                std::shared_ptr<JobData> jd(raw_jd);
+                auto jd = tt::try_make_shared<JobData>();
+                if (!jd) continue;
                 bool owner_dead = false;
                 if (!bits_read_job_file(dir + "/" + fn, id, *jd, &owner_dead)) continue;
                 bool want_adopt = owner_dead && (jd->state <= BG_JOB_STATE_TRANSFERRING_ || jd->state == BG_JOB_STATE_TRANSIENT_ERROR_);
@@ -3178,9 +3181,8 @@ public:
         std::u16string name;
         if (!probe_u16(DisplayName, name)) return E_INVALIDARG;
 
-        auto *raw_jd = new (std::nothrow) JobData();
-        if (!raw_jd) return E_OUTOFMEMORY;
-        std::shared_ptr<JobData> jd(raw_jd);
+        auto jd = tt::try_make_shared<JobData>();
+        if (!jd) return E_OUTOFMEMORY;
         if (!tt_getrandom_full(&jd->id, sizeof(jd->id), 0)) {
             static uint32_t seq = 1;
             jd->id.d1 = __atomic_fetch_add(&seq, 1, __ATOMIC_RELAXED);

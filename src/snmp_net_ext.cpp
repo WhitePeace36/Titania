@@ -18,6 +18,7 @@
 #include "util/guest_probe.h"
 #include "util/locked_copy.h"
 #include "util/unwind_undo.h"
+#include "util/com_box.h"
 #include "util/com_alloc.h"
 #include "util/k32_alloc.h"
 #include "util/poll_eintr.h"
@@ -643,15 +644,20 @@ public:
 class WsdUdpMsgParamsImpl final : public IWSDUdpMessageParametersObj {
     std::atomic<ULONG> refs_{1};
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
-    std::shared_ptr<IWSDUdpAddressObj> local_;
-    std::shared_ptr<IWSDUdpAddressObj> remote_;
+    tt::ComBoxNode<IWSDUdpAddressObj> *local_ = nullptr;
+    tt::ComBoxNode<IWSDUdpAddressObj> *remote_ = nullptr;
     WSDUdpRetransmitParams_T retransmit_{ 0, 1, 50, 250, 450 };
-    static void release_addr(IWSDUdpAddressObj *p) { if (p) { tt::AppCall ac; p->Release(); } }
+    static void release_node(void *x) { if (x) static_cast<tt::ComBoxNode<IWSDUdpAddressObj> *>(x)->release(); }
 public:
     WsdUdpMsgParamsImpl() = default;
     ~WsdUdpMsgParamsImpl() {
-        local_.reset();
-        remote_.reset();
+        tt::ComBoxNode<IWSDUdpAddressObj> *l = local_, *r = remote_;
+        local_ = nullptr;
+        remote_ = nullptr;
+        tt::UnwindUndo r_u(r, release_node);
+        if (l) l->release();
+        r_u.end();
+        if (r) r->release();
         pthread_mutex_destroy(&mu_);
     }
     WsdUdpMsgParamsImpl(const WsdUdpMsgParamsImpl &) = delete;
@@ -675,54 +681,80 @@ public:
     }
     HRESULT WINAPI GetLocalAddress(IWSDUdpAddressObj **ppAddr) override {
         if (!ppAddr || !tt_mem_writable(ppAddr, sizeof(*ppAddr))) return HR_E_POINTER_;
-        std::shared_ptr<IWSDUdpAddressObj> cur;
+        *ppAddr = nullptr;
+        tt::ComBoxNode<IWSDUdpAddressObj> *cur = nullptr;
         {
             tt::ScopedLock lk(mu_);
             cur = local_;
+            if (cur) cur->pin();
         }
-        *ppAddr = cur.get();
-        if (cur) { tt::AppCall ac; cur->AddRef(); }
-        return cur ? HR_OK_ : (HRESULT)0x80004004u /* E_ABORT */;
+        if (!cur) return (HRESULT)0x80004004u /* E_ABORT */;
+        tt::UnwindUndo undo(cur, release_node);
+        IWSDUdpAddressObj *p = cur->ptr;
+        { tt::AppCall ac; p->AddRef(); }
+        HRESULT hr = HR_OK_;
+        if (!tt_poke(ppAddr, p)) {
+            tt::com_release_safe(p);
+            hr = HR_E_POINTER_;
+        }
+        undo.end();
+        cur->release();
+        return hr;
     }
     HRESULT WINAPI SetLocalAddress(IWSDUdpAddressObj *pAddr) override {
-        std::shared_ptr<IWSDUdpAddressObj> next;
+        tt::ComBoxNode<IWSDUdpAddressObj> *next = nullptr;
         if (pAddr) {
             if (!com_ptr_readable(pAddr)) return HR_E_INVALIDARG_;
             { tt::AppCall ac; pAddr->AddRef(); }
-            next.reset(pAddr, release_addr);
+            next = tt::ComBoxNode<IWSDUdpAddressObj>::adopt(pAddr);
+            if (!next) return HR_E_OUTOFMEM_;
         }
-        std::shared_ptr<IWSDUdpAddressObj> old;
+        tt::ComBoxNode<IWSDUdpAddressObj> *old = nullptr;
         {
             tt::ScopedLock lk(mu_);
-            old = std::move(local_);
-            local_ = std::move(next);
+            old = local_;
+            local_ = next;
         }
+        if (old) old->release();
         return HR_OK_;
     }
     HRESULT WINAPI GetRemoteAddress(IWSDUdpAddressObj **ppAddr) override {
         if (!ppAddr || !tt_mem_writable(ppAddr, sizeof(*ppAddr))) return HR_E_POINTER_;
-        std::shared_ptr<IWSDUdpAddressObj> cur;
+        *ppAddr = nullptr;
+        tt::ComBoxNode<IWSDUdpAddressObj> *cur = nullptr;
         {
             tt::ScopedLock lk(mu_);
             cur = remote_;
+            if (cur) cur->pin();
         }
-        *ppAddr = cur.get();
-        if (cur) { tt::AppCall ac; cur->AddRef(); }
-        return cur ? HR_OK_ : (HRESULT)0x80004004u /* E_ABORT */;
+        if (!cur) return (HRESULT)0x80004004u /* E_ABORT */;
+        tt::UnwindUndo undo(cur, release_node);
+        IWSDUdpAddressObj *p = cur->ptr;
+        { tt::AppCall ac; p->AddRef(); }
+        HRESULT hr = HR_OK_;
+        if (!tt_poke(ppAddr, p)) {
+            tt::com_release_safe(p);
+            hr = HR_E_POINTER_;
+        }
+        undo.end();
+        cur->release();
+        return hr;
     }
     HRESULT WINAPI SetRemoteAddress(IWSDUdpAddressObj *pAddr) override {
-        std::shared_ptr<IWSDUdpAddressObj> next;
+        tt::ComBoxNode<IWSDUdpAddressObj> *next = nullptr;
         if (pAddr) {
             if (!com_ptr_readable(pAddr)) return HR_E_INVALIDARG_;
             { tt::AppCall ac; pAddr->AddRef(); }
-            next.reset(pAddr, release_addr);
+            next = tt::ComBoxNode<IWSDUdpAddressObj>::adopt(pAddr);
+            if (!next) return HR_E_OUTOFMEM_;
         }
-        std::shared_ptr<IWSDUdpAddressObj> old;
+        tt::ComBoxNode<IWSDUdpAddressObj> *old = nullptr;
         {
             tt::ScopedLock lk(mu_);
-            old = std::move(remote_);
-            remote_ = std::move(next);
+            old = remote_;
+            remote_ = next;
         }
+        if (old) old->release();
         return HR_OK_;
     }
     HRESULT WINAPI GetLowerParameters(IWSDUdpMessageParametersObj **ppLower) override {
@@ -851,20 +883,26 @@ public:
 class WsdHttpMsgParamsImpl final : public IWSDHttpMessageParametersObj {
     std::atomic<ULONG> refs_{1};
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
-    std::shared_ptr<IWSDUnknown> local_;
-    std::shared_ptr<IWSDUnknown> remote_;
-    std::shared_ptr<IWSDUnknown> ctx_;
+    tt::ComBoxNode<IWSDUnknown> *local_ = nullptr;
+    tt::ComBoxNode<IWSDUnknown> *remote_ = nullptr;
+    tt::ComBoxNode<IWSDUnknown> *ctx_ = nullptr;
     std::u16string in_hdrs_;
     std::u16string out_hdrs_;
     std::u16string id_;
     static void addref_unk(IWSDUnknown *p) { if (p) { tt::AppCall ac; p->AddRef(); } }
-    static void release_unk(IWSDUnknown *p) { if (p) { tt::AppCall ac; p->Release(); } }
+    static void release_node(void *x) { if (x) static_cast<tt::ComBoxNode<IWSDUnknown> *>(x)->release(); }
 public:
     WsdHttpMsgParamsImpl() = default;
     ~WsdHttpMsgParamsImpl() {
-        local_.reset();
-        remote_.reset();
-        ctx_.reset();
+        tt::ComBoxNode<IWSDUnknown> *l = local_, *r = remote_, *c = ctx_;
+        local_ = remote_ = ctx_ = nullptr;
+        tt::UnwindUndo c_u(c, release_node);
+        tt::UnwindUndo r_u(r, release_node);
+        if (l) l->release();
+        r_u.end();
+        if (r) r->release();
+        c_u.end();
+        if (c) c->release();
         pthread_mutex_destroy(&mu_);
     }
     WsdHttpMsgParamsImpl(const WsdHttpMsgParamsImpl &) = delete;
@@ -888,40 +926,64 @@ public:
     }
     HRESULT WINAPI GetLocalAddress(IWSDUnknown **ppAddr) override {
         if (!ppAddr || !tt_mem_writable(ppAddr, sizeof(*ppAddr))) return HR_E_POINTER_;
-        std::shared_ptr<IWSDUnknown> cur;
-        { tt::ScopedLock lk(mu_); cur = local_; }
-        *ppAddr = cur.get();
-        addref_unk(cur.get());
-        return cur ? HR_OK_ : (HRESULT)0x80004004u;
+        *ppAddr = nullptr;
+        tt::ComBoxNode<IWSDUnknown> *cur = nullptr;
+        { tt::ScopedLock lk(mu_); cur = local_; if (cur) cur->pin(); }
+        if (!cur) return (HRESULT)0x80004004u;
+        tt::UnwindUndo undo(cur, release_node);
+        IWSDUnknown *p = cur->ptr;
+        addref_unk(p);
+        HRESULT hr = HR_OK_;
+        if (!tt_poke(ppAddr, p)) {
+            tt::com_release_safe(p);
+            hr = HR_E_POINTER_;
+        }
+        undo.end();
+        cur->release();
+        return hr;
     }
     HRESULT WINAPI SetLocalAddress(IWSDUnknown *pAddr) override {
-        std::shared_ptr<IWSDUnknown> next;
+        tt::ComBoxNode<IWSDUnknown> *next = nullptr;
         if (pAddr) {
             if (!com_ptr_readable(pAddr)) return HR_E_INVALIDARG_;
             addref_unk(pAddr);
-            next.reset(pAddr, release_unk);
+            next = tt::ComBoxNode<IWSDUnknown>::adopt(pAddr);
+            if (!next) return HR_E_OUTOFMEM_;
         }
-        std::shared_ptr<IWSDUnknown> old;
-        { tt::ScopedLock lk(mu_); old = std::move(local_); local_ = std::move(next); }
+        tt::ComBoxNode<IWSDUnknown> *old = nullptr;
+        { tt::ScopedLock lk(mu_); old = local_; local_ = next; }
+        if (old) old->release();
         return HR_OK_;
     }
     HRESULT WINAPI GetRemoteAddress(IWSDUnknown **ppAddr) override {
         if (!ppAddr || !tt_mem_writable(ppAddr, sizeof(*ppAddr))) return HR_E_POINTER_;
-        std::shared_ptr<IWSDUnknown> cur;
-        { tt::ScopedLock lk(mu_); cur = remote_; }
-        *ppAddr = cur.get();
-        addref_unk(cur.get());
-        return cur ? HR_OK_ : (HRESULT)0x80004004u;
+        *ppAddr = nullptr;
+        tt::ComBoxNode<IWSDUnknown> *cur = nullptr;
+        { tt::ScopedLock lk(mu_); cur = remote_; if (cur) cur->pin(); }
+        if (!cur) return (HRESULT)0x80004004u;
+        tt::UnwindUndo undo(cur, release_node);
+        IWSDUnknown *p = cur->ptr;
+        addref_unk(p);
+        HRESULT hr = HR_OK_;
+        if (!tt_poke(ppAddr, p)) {
+            tt::com_release_safe(p);
+            hr = HR_E_POINTER_;
+        }
+        undo.end();
+        cur->release();
+        return hr;
     }
     HRESULT WINAPI SetRemoteAddress(IWSDUnknown *pAddr) override {
-        std::shared_ptr<IWSDUnknown> next;
+        tt::ComBoxNode<IWSDUnknown> *next = nullptr;
         if (pAddr) {
             if (!com_ptr_readable(pAddr)) return HR_E_INVALIDARG_;
             addref_unk(pAddr);
-            next.reset(pAddr, release_unk);
+            next = tt::ComBoxNode<IWSDUnknown>::adopt(pAddr);
+            if (!next) return HR_E_OUTOFMEM_;
         }
-        std::shared_ptr<IWSDUnknown> old;
-        { tt::ScopedLock lk(mu_); old = std::move(remote_); remote_ = std::move(next); }
+        tt::ComBoxNode<IWSDUnknown> *old = nullptr;
+        { tt::ScopedLock lk(mu_); old = remote_; remote_ = next; }
+        if (old) old->release();
         return HR_OK_;
     }
     HRESULT WINAPI GetLowerParameters(IWSDUnknown **ppLower) override {
@@ -972,35 +1034,54 @@ public:
         return HR_OK_;
     }
     HRESULT WINAPI SetContext(IWSDUnknown *pContext) override {
-        std::shared_ptr<IWSDUnknown> next;
+        tt::ComBoxNode<IWSDUnknown> *next = nullptr;
         if (pContext) {
             if (!com_ptr_readable(pContext)) return HR_E_INVALIDARG_;
             addref_unk(pContext);
-            next.reset(pContext, release_unk);
+            next = tt::ComBoxNode<IWSDUnknown>::adopt(pContext);
+            if (!next) return HR_E_OUTOFMEM_;
         }
-        std::shared_ptr<IWSDUnknown> old;
-        { tt::ScopedLock lk(mu_); old = std::move(ctx_); ctx_ = std::move(next); }
+        tt::ComBoxNode<IWSDUnknown> *old = nullptr;
+        { tt::ScopedLock lk(mu_); old = ctx_; ctx_ = next; }
+        if (old) old->release();
         return HR_OK_;
     }
     HRESULT WINAPI GetContext(IWSDUnknown **ppContext) override {
         if (!ppContext || !tt_mem_writable(ppContext, sizeof(*ppContext))) return HR_E_POINTER_;
-        std::shared_ptr<IWSDUnknown> cur;
-        { tt::ScopedLock lk(mu_); cur = ctx_; }
-        *ppContext = cur.get();
-        addref_unk(cur.get());
-        return HR_OK_;
+        *ppContext = nullptr;
+        tt::ComBoxNode<IWSDUnknown> *cur = nullptr;
+        { tt::ScopedLock lk(mu_); cur = ctx_; if (cur) cur->pin(); }
+        if (!cur) return HR_OK_;
+        tt::UnwindUndo undo(cur, release_node);
+        IWSDUnknown *p = cur->ptr;
+        addref_unk(p);
+        HRESULT hr = HR_OK_;
+        if (!tt_poke(ppContext, p)) {
+            tt::com_release_safe(p);
+            hr = HR_E_POINTER_;
+        }
+        undo.end();
+        cur->release();
+        return hr;
     }
     HRESULT WINAPI Clear() override {
-        std::shared_ptr<IWSDUnknown> o1, o2, o3;
+        tt::ComBoxNode<IWSDUnknown> *o1 = nullptr, *o2 = nullptr, *o3 = nullptr;
         {
             tt::ScopedLock lk(mu_);
-            o1 = std::move(local_);
-            o2 = std::move(remote_);
-            o3 = std::move(ctx_);
+            o1 = local_; local_ = nullptr;
+            o2 = remote_; remote_ = nullptr;
+            o3 = ctx_; ctx_ = nullptr;
             in_hdrs_.clear();
             out_hdrs_.clear();
             id_.clear();
         }
+        tt::UnwindUndo u3(o3, release_node);
+        tt::UnwindUndo u2(o2, release_node);
+        if (o1) o1->release();
+        u2.end();
+        if (o2) o2->release();
+        u3.end();
+        if (o3) o3->release();
         return HR_OK_;
     }
 };
@@ -1526,7 +1607,7 @@ class WsdDiscoveryPublisherImpl final : public IWSDiscoveryPublisherObj {
     IWSDXMLContextObj *ctx_ = nullptr;
     DWORD af_ = 1;
     bool af_set_ = false;
-    std::vector<std::shared_ptr<IWSDiscoveryPublisherNotifyObj>> sinks_;
+    std::vector<tt::ComBox<IWSDiscoveryPublisherNotifyObj>> sinks_;
     int wake_pipe_[2] = { -1, -1 };
     int listen_fd_ = -1;
     HANDLE listen_thread_ = nullptr;
@@ -1695,14 +1776,21 @@ class WsdDiscoveryPublisherImpl final : public IWSDiscoveryPublisherObj {
         params->SetRemoteAddress(addr);
         addr->Release();
 
-        std::vector<std::shared_ptr<IWSDiscoveryPublisherNotifyObj>> snap;
-        { tt::ScopedLock lk(mu_); snap = sinks_; }
-        for (const auto &s : snap) {
-            if (stop_.load(std::memory_order_acquire)) break;
-            if (s && tt_probe_com_iface(s.get(), 5, true)) {
-                tt::AppCall ac;
-                s->ProbeHandler(&soap, params);
+        auto *snap = new (std::nothrow) std::vector<tt::ComBox<IWSDiscoveryPublisherNotifyObj>>();
+        if (snap) {
+            { tt::ScopedLock lk(mu_); *snap = sinks_; }
+            tt::UnwindUndo params_undo(params, [](void *x) { static_cast<WsdUdpMsgParamsImpl *>(x)->Release(); });
+            tt::UnwindUndo snap_undo(snap, [](void *x) { delete static_cast<std::vector<tt::ComBox<IWSDiscoveryPublisherNotifyObj>> *>(x); });
+            for (const auto &s : *snap) {
+                if (stop_.load(std::memory_order_acquire)) break;
+                if (s && tt_probe_com_iface(s.get(), 5, true)) {
+                    tt::AppCall ac;
+                    s->ProbeHandler(&soap, params);
+                }
             }
+            snap_undo.end();
+            delete snap;
+            params_undo.end();
         }
         params->Release();
     }
@@ -1874,7 +1962,7 @@ public:
     ~WsdDiscoveryPublisherImpl() {
         HANDLE th = nullptr;
         int wfd = -1, rfd = -1;
-        std::vector<std::shared_ptr<IWSDiscoveryPublisherNotifyObj>> old_sinks;
+        std::vector<tt::ComBox<IWSDiscoveryPublisherNotifyObj>> old_sinks;
         {
             tt::ScopedLock lk(mu_);
             stop_.store(true, std::memory_order_release);
@@ -1941,7 +2029,8 @@ public:
         tt::UnwindUndo self_undo(this, undo_release_self);
         auto *snk = static_cast<IWSDiscoveryPublisherNotifyObj *>(pSink);
         addref_sink(snk);
-        std::shared_ptr<IWSDiscoveryPublisherNotifyObj> holder(snk, release_sink);
+        auto holder = tt::ComBox<IWSDiscoveryPublisherNotifyObj>::adopt(snk);
+        if (!holder) return HR_E_OUTOFMEM_;
         {
             tt::ScopedLock lk(mu_);
             for (const auto &s : sinks_) {
@@ -1954,7 +2043,7 @@ public:
     }
     HRESULT WINAPI UnRegisterNotificationSink(void *pSink) override {
         if (!pSink) return HR_E_INVALIDARG_;
-        std::shared_ptr<IWSDiscoveryPublisherNotifyObj> removed;
+        tt::ComBox<IWSDiscoveryPublisherNotifyObj> removed;
         {
             tt::ScopedLock lk(mu_);
             for (auto it = sinks_.begin(); it != sinks_.end(); ++it) {

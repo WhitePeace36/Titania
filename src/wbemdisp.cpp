@@ -12,6 +12,7 @@
 #include "com_moniker.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/try_shared.h"
 #include <memory>
 #include <new>
 #include <pthread.h>
@@ -922,9 +923,8 @@ public:
             }
         }
         if (!st) {
-            auto *raw = new (std::nothrow) WbemPrivState(priv, enabled);
-            if (!raw) { pthread_mutex_unlock(&lock_); return E_OUTOFMEMORY; }
-            st.reset(raw);
+            st = tt::try_make_shared<WbemPrivState>(priv, enabled);
+            if (!st) { pthread_mutex_unlock(&lock_); return E_OUTOFMEMORY; }
             items_.push_back(st);
         }
         pthread_mutex_unlock(&lock_);

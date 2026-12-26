@@ -15356,3 +15356,16 @@ src/com_runtime.cpp                  ^test_h16g_com1_1440\b
 src/coremessaging.cpp                ^test_h16g_com1_1440\b
 src/ole32_storage.cpp                ^test_h16g_com1_1440\b
 tests/test_h16g_com1_1440.c          ^test_h16g_com1_1440\b
+src/qmgr.cpp                         ^test_h16_sib_sp_1440\b
+src/snmp_net_ext.cpp                 ^test_h16_sib_sp_1440\b
+src/activeds.cpp                     ^test_h16_sib_sp_1440\b
+src/atl.cpp                          ^test_h16_sib_sp_1440\b
+src/mshtml_activex.cpp               ^test_h16_sib_sp_1440\b
+src/mshtml_script.cpp                ^test_h16_sib_sp_1440\b
+src/wbemdisp.cpp                     ^test_h16_sib_sp_1440\b
+src/dhcpcsvc.cpp                     ^test_h16_sib_sp_1440\b
+src/session.cpp                      ^test_h16_sib_sp_1440\b
+src/builtin_programs.cpp             ^test_h16_sib_sp_1440\b
+src/user32_shell_legacy_ext.cpp      ^test_h16_sib_sp_1440\b
+src/combase_proxy_ext.cpp            ^test_h16_sib_sp_1440\b
+tests/test_h16_sib_sp_1440.c         ^test_h16_sib_sp_1440\b

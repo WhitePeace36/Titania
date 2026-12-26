@@ -12,6 +12,7 @@
 #include "util/call_refs.h"
 #include "util/ascii.h"
 #include "util/com_box.h"
+#include "util/guest_copy.h"
 
 #include <cstdlib>
 #include <cstring>
@@ -578,8 +579,12 @@ class ScriptHostImpl final : public IScriptHost {
         IDispatchEx_s *dispex = nullptr;
         ~ScriptDispBox()
         {
-            safe_release_com(dispex);
-            safe_release_com(disp);
+            IDispatch *d = disp; disp = nullptr;
+            IDispatchEx_s *dx = dispex; dispex = nullptr;
+            tt::UnwindUndo d_u(d, [](void *x) { auto *p = static_cast<IDispatch *>(x); safe_release_com(p); });
+            safe_release_com(dx);
+            d_u.end();
+            safe_release_com(d);
         }
     };
 
@@ -1005,6 +1010,17 @@ class ScriptHostImpl final : public IScriptHost {
         ~DepthGuard() { __atomic_sub_fetch(counter_, 1, __ATOMIC_ACQ_REL); }
     };
 
+    template <class T>
+    struct UnwindBox {
+        T *p = nullptr;
+        tt::UnwindUndo undo_;
+        static void del(void *x) { delete static_cast<T *>(x); }
+        __attribute__((always_inline)) explicit UnwindBox(T *raw) : p(raw), undo_(raw, del) {}
+        __attribute__((always_inline)) ~UnwindBox() { undo_.end(); delete p; }
+        UnwindBox(const UnwindBox &) = delete;
+        UnwindBox &operator=(const UnwindBox &) = delete;
+    };
+
 public:
     explicit ScriptHostImpl(IMshtmlDocumentHost *host) : host_(host) {}
 
@@ -1019,7 +1035,9 @@ public:
         DepthGuard dg(&exec_depth_);
         if (!dg.ok_) return E_FAIL;
 
-        std::shared_ptr<EngineEntry> eng;
+        UnwindBox<std::shared_ptr<EngineEntry>> eng_box(new (std::nothrow) std::shared_ptr<EngineEntry>());
+        if (!eng_box.p) return E_OUTOFMEMORY;
+        std::shared_ptr<EngineEntry> &eng = *eng_box.p;
         HRESULT hr = get_or_create_engine(lang, eng);
         if (hr < 0 || !eng || !eng->parse) return hr;
         if (__atomic_load_n(&eng->closed_called, __ATOMIC_ACQUIRE)) return E_FAIL;
@@ -1064,7 +1082,9 @@ public:
     {
         if (!out_disp || !tt_mem_writable(out_disp, sizeof(void *))) return E_POINTER;
         *out_disp = nullptr;
-        std::shared_ptr<EngineEntry> eng;
+        UnwindBox<std::shared_ptr<EngineEntry>> eng_box(new (std::nothrow) std::shared_ptr<EngineEntry>());
+        if (!eng_box.p) return E_OUTOFMEMORY;
+        std::shared_ptr<EngineEntry> &eng = *eng_box.p;
         HRESULT hr = get_or_create_engine(lang, eng);
         if (hr < 0 || !eng) return hr;
         if (!eng->parse_proc || !tt_probe_com_iface(eng->parse_proc, 4, true)) return E_NOTIMPL;
@@ -1086,13 +1106,18 @@ public:
             safe_release_com(disp);
             return (hr < 0) ? hr : E_FAIL;
         }
-        *out_disp = disp;
+        if (!tt_poke(out_disp, disp)) {
+            safe_release_com(disp);
+            return E_POINTER;
+        }
         return S_OK;
     }
 
     void connect_scripts() override
     {
-        std::vector<std::shared_ptr<EngineEntry>> snap;
+        UnwindBox<std::vector<std::shared_ptr<EngineEntry>>> snap_box(new (std::nothrow) std::vector<std::shared_ptr<EngineEntry>>());
+        if (!snap_box.p) return;
+        std::vector<std::shared_ptr<EngineEntry>> &snap = *snap_box.p;
         {
             tt::ScopedLock l(mu_);
             if (closed_) return;
@@ -1113,19 +1138,28 @@ public:
 
     void close_all() override
     {
-        std::vector<std::shared_ptr<EngineEntry>> old;
-        std::vector<std::shared_ptr<ScriptDispBox>> old_boxes;
+        struct CloseAllHold {
+            std::vector<std::shared_ptr<EngineEntry>> old;
+            std::vector<std::shared_ptr<ScriptDispBox>> old_boxes;
+        };
+        UnwindBox<CloseAllHold> hold_box(new (std::nothrow) CloseAllHold());
+        CloseAllHold hold_fb;
+        CloseAllHold &h = hold_box.p ? *hold_box.p : hold_fb;
         {
             tt::ScopedLock l(mu_);
             closed_ = true;
-            old.swap(engines_);
+            h.old.swap(engines_);
             disp_map_.clear();
-            for (const auto &e : old) {
-                if (e && e->disp_box) old_boxes.push_back(std::move(e->disp_box));
+            for (const auto &e : h.old) {
+                if (e && e->disp_box) h.old_boxes.push_back(std::move(e->disp_box));
             }
         }
-        old_boxes.clear();
-        for (const auto &e : old) close_engine(e);
+        while (!h.old_boxes.empty()) {
+            auto b = std::move(h.old_boxes.back());
+            h.old_boxes.pop_back();
+            b.reset();
+        }
+        for (const auto &e : h.old) close_engine(e);
     }
 
     HRESULT get_script_dispid(const std::u16string &name, DWORD grfdex, DISPID *out_id) override
@@ -1134,7 +1168,9 @@ public:
         *out_id = -1;
         if (name.empty()) return kDispEUnknown_s;
 
-        std::vector<std::shared_ptr<EngineEntry>> snap;
+        UnwindBox<std::vector<std::shared_ptr<EngineEntry>>> snap_box(new (std::nothrow) std::vector<std::shared_ptr<EngineEntry>>());
+        if (!snap_box.p) return E_OUTOFMEMORY;
+        std::vector<std::shared_ptr<EngineEntry>> &snap = *snap_box.p;
         {
             tt::ScopedLock l(mu_);
             if (closed_) return kDispEUnknown_s;
@@ -1164,16 +1200,21 @@ public:
                 tt::AppCall app;
                 if (e->as->GetScriptDispatch(kWindow, &sd) < 0) sd = nullptr;
             }
-            if (!sd) {
-                std::shared_ptr<ScriptDispBox> box;
-                { tt::ScopedLock l(mu_); box = e->disp_box; }
-                if (box && box->disp && tt_probe_com_iface(box->disp, 7, true)) {
-                    { tt::AppCall app; box->disp->AddRef(); }
-                    sd = box->disp;
+            if (sd) {
+                refs.hold(sd, safe_rel);
+            } else {
+                UnwindBox<std::shared_ptr<ScriptDispBox>> box_h(new (std::nothrow) std::shared_ptr<ScriptDispBox>());
+                if (box_h.p) {
+                    { tt::ScopedLock l(mu_); *box_h.p = e->disp_box; }
+                    std::shared_ptr<ScriptDispBox> &box = *box_h.p;
+                    if (box && box->disp && tt_probe_com_iface(box->disp, 7, true)) {
+                        { tt::AppCall app; box->disp->AddRef(); }
+                        sd = box->disp;
+                        refs.hold(sd, safe_rel);
+                    }
                 }
             }
             if (!sd) continue;
-            refs.hold(sd, safe_rel);
             if (!tt_probe_com_iface(sd, 7, true)) { refs.undo(sd); continue; }
             IDispatchEx_s *sdx = nullptr;
             {
@@ -1227,8 +1268,7 @@ public:
                         disp_map_.push_back(MappedDisp{ i, inner, std::move(canonical) });
                     }
                 }
-                if (!tt_mem_writable(out_id, sizeof(DISPID))) return E_POINTER;
-                *out_id = mapped;
+                if (!tt_poke(out_id, mapped)) return E_POINTER;
                 return S_OK;
             }
             if (sdx) refs.undo(sdx);
@@ -1243,7 +1283,9 @@ public:
     {
         if (id < kScriptDispidBase || id > kScriptDispidMax) return kDispEMember_s;
         size_t idx = (size_t)(id - kScriptDispidBase);
-        std::shared_ptr<EngineEntry> e;
+        UnwindBox<std::shared_ptr<EngineEntry>> e_box(new (std::nothrow) std::shared_ptr<EngineEntry>());
+        if (!e_box.p) return E_OUTOFMEMORY;
+        std::shared_ptr<EngineEntry> &e = *e_box.p;
         DISPID inner = -1;
         {
             tt::ScopedLock l(mu_);
@@ -1265,16 +1307,21 @@ public:
             tt::AppCall app;
             if (e->as->GetScriptDispatch(kWindow, &sd) < 0) sd = nullptr;
         }
-        if (!sd) {
-            std::shared_ptr<ScriptDispBox> box;
-            { tt::ScopedLock l(mu_); box = e->disp_box; }
-            if (box && box->disp && tt_probe_com_iface(box->disp, 7, true)) {
-                { tt::AppCall app; box->disp->AddRef(); }
-                sd = box->disp;
+        if (sd) {
+            refs.hold(sd, safe_rel);
+        } else {
+            UnwindBox<std::shared_ptr<ScriptDispBox>> box_h(new (std::nothrow) std::shared_ptr<ScriptDispBox>());
+            if (box_h.p) {
+                { tt::ScopedLock l(mu_); *box_h.p = e->disp_box; }
+                std::shared_ptr<ScriptDispBox> &box = *box_h.p;
+                if (box && box->disp && tt_probe_com_iface(box->disp, 7, true)) {
+                    { tt::AppCall app; box->disp->AddRef(); }
+                    sd = box->disp;
+                    refs.hold(sd, safe_rel);
+                }
             }
         }
         if (!sd) return kDispEMember_s;
-        refs.hold(sd, safe_rel);
         if (!tt_probe_com_iface(sd, 7, true)) return kDispEMember_s;
         IDispatchEx_s *sdx = nullptr;
         {
@@ -1313,7 +1360,9 @@ public:
 
     HRESULT collect_garbage() override
     {
-        std::vector<std::shared_ptr<EngineEntry>> snap;
+        UnwindBox<std::vector<std::shared_ptr<EngineEntry>>> snap_box(new (std::nothrow) std::vector<std::shared_ptr<EngineEntry>>());
+        if (!snap_box.p) return E_OUTOFMEMORY;
+        std::vector<std::shared_ptr<EngineEntry>> &snap = *snap_box.p;
         {
             tt::ScopedLock l(mu_);
             if (closed_) return S_OK;

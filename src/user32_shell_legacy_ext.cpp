@@ -6,6 +6,7 @@
  */
 #include "user32_internal.h"
 #include "util/rwlock.h"
+#include "util/code_ptr.h"
 #include "util/guest_probe.h"
 #include "proclist.h"
 #include "nls.h"
@@ -1512,7 +1513,7 @@ static WINAPI LRESULT tt_WNDPROC_CALLBACK(HWND hwnd, UINT msg, WPARAM wParam, LP
     }
     WNDPROC p = __atomic_load_n(&w->proc, __ATOMIC_ACQUIRE);
     if (!p) return tt_DefWindowProcW(hwnd, msg, wParam, lParam);
-    if (!runtime_proc((const void *)p) && !tt_probe_read((const void *)p, 1)) {
+    if (!runtime_proc((const void *)p) && !tt_code_callable((const void *)p)) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return 0;
     }

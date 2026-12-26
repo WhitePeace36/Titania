@@ -1151,8 +1151,8 @@ bool wts_is_local_host(const std::string &raw)
         return true;
     if (!strcasecmp(s.c_str(), computer_name().c_str()))
         return true;
-    char hn[256] = {};
-    if (gethostname(hn, sizeof hn - 1) == 0 && hn[0] && !strcasecmp(s.c_str(), hn))
+    std::string dns = tt_fp::dns_host_name();
+    if (!dns.empty() && !strcasecmp(s.c_str(), dns.c_str()))
         return true;
     return false;
 }
