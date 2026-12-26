@@ -19117,3 +19117,11 @@ tests/test_undoc_u3_1440.c            ^test_undoc_u3_1440\b
 # test_undoc_u4_1440: Undoc Wave U4 Win11 26100 utildll ABI parity (#14, #15)
 src/utildll.cpp                       ^test_undoc_u4_1440\b
 tests/test_undoc_u4_1440.c            ^test_undoc_u4_1440\b
+# test_h16_clash_1440: H16S-FRAME8K stack-clash 2 KiB probe-interval=11 protection
+Makefile                             ^test_h16_clash_1440\b
+src/fiber.cpp                        ^test_h16_clash_1440\b
+src/shcore_ext.cpp                   ^test_h16_clash_1440\b
+src/process_env.cpp                  ^test_h16_clash_1440\b
+src/oleaut32_typelib.cpp             ^test_h16_clash_1440\b
+src/file_path.cpp                    ^test_h16_clash_1440\b
+tests/test_h16_clash_1440.c          ^test_h16_clash_1440\b
