@@ -1,6 +1,7 @@
 /* ws2_32_sock.cpp: the BSD-style API, setsockopt/getsockopt, select/poll, WSASend/WSARecv (split from ws2_32.cpp) */
 #include "ws2_32_internal.h"
 #include "util/code_ptr.h"
+#include "util/guest_copy.h"
 #include "util/read_once.h"
 #include "util/poll_eintr.h"
 #include "util/known_wait.h"
@@ -3188,17 +3189,28 @@ static WINAPI __attribute__((noinline, cold)) BOOL wsa_ov_err_cold(int e)
 }
 static WINAPI __attribute__((noinline, cold)) BOOL wsa_ov_status_cold(DWORD st, DWORD *flags)
 {
+    if ((LONG)st >= 0) {
+        DWORD z = 0;
+        if (flags && !tt_poke_copy(flags, &z, sizeof z)) { set_wsa(WSAEFAULT); return FALSE; }
+        set_wsa(st == S_PENDING ? WSA_IO_PENDING : status_wsa(st));
+        return TRUE;
+    }   /* other success codes succeed, with their error set (Windows 10 1809+) */
     set_wsa(st == S_PENDING ? WSA_IO_PENDING : status_wsa(st));
-    if ((LONG)st >= 0) { if (flags) *flags = 0; return TRUE; }   /* other success codes succeed, with their error set (Windows 10 1809+) */
     return FALSE;
 }
 static WINAPI __attribute__((noinline, cold)) BOOL wsa_ov_wait_cold(WSAOV *ov, DWORD *bytes, DWORD *flags)
 {
     if (!tt_ov_wait_event(ov)) tt_ov_wait_sync(ov);
-    ULONG_PTR cur = __atomic_load_n(&ov->Internal, __ATOMIC_ACQUIRE);   /* still pending after the event: a success code, reported below */
-    *bytes = (DWORD)ov->InternalHigh;
-    DWORD st = (DWORD)cur;
-    if (!st) { if (flags) *flags = 0; return TRUE; }
+    uint32_t st = 0, b = 0;
+    if (!tt_peek_u32(&ov->Internal, &st)) return wsa_ov_err_cold(WSAEFAULT);
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);   /* still pending after the event: a success code, reported below */
+    if (!tt_peek_u32(&ov->InternalHigh, &b)) return wsa_ov_err_cold(WSAEFAULT);
+    if (!tt_poke_copy(bytes, &b, sizeof b)) return wsa_ov_err_cold(WSAEFAULT);
+    if (!st) {
+        DWORD z = 0;
+        if (flags && !tt_poke_copy(flags, &z, sizeof z)) return wsa_ov_err_cold(WSAEFAULT);
+        return TRUE;
+    }
     return wsa_ov_status_cold(st, flags);
 }
 static WINAPI __attribute__((no_stack_protector)) BOOL tt_WSAGetOverlappedResult(SOCKET h, WSAOV *ov, DWORD *bytes, BOOL wait, DWORD *flags)

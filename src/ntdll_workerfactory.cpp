@@ -9,6 +9,7 @@
  * min/max/pending/waiting/total worker counts, pause/shutdown state, and access rights.
  */
 #include "titania.h"
+#include "util/guest_copy.h"
 #include "util/handle_rights.h"
 #include "util/sd_tail.h"
 #include "util/io_threads.h"
@@ -477,7 +478,7 @@ static WINAPI NTSTATUS tt_NtWaitForWorkViaWorkerFactory(HANDLE h, void *mini_pac
     }
     if (is_shutdown) {
         ULONG z = 0;
-        memcpy(packets_returned, &z, sizeof z);
+        if (!tt_poke_copy(packets_returned, &z, sizeof z)) return ST_ACCESS_VIOLATION;
         return ST_TIMEOUT;
     }
 
@@ -490,7 +491,7 @@ static WINAPI NTSTATUS tt_NtWaitForWorkViaWorkerFactory(HANDLE h, void *mini_pac
     }
 
     ULONG ret_n = (ULONG)got;
-    memcpy(packets_returned, &ret_n, sizeof ret_n);
+    if (!tt_poke_copy(packets_returned, &ret_n, sizeof ret_n)) return ST_ACCESS_VIOLATION;
     return (NTSTATUS)st;
 }
 

@@ -27,6 +27,7 @@
  *     RtlWow64RequestCrossProcessHeavyFlush)
  */
 #include "titania.h"
+#include "util/guest_copy.h"
 #include "util/handle_rights.h"
 #include "util/fd_sync.h"
 #include "util/filetime.h"
@@ -517,8 +518,8 @@ NTSTATUS copy_port_msg_out(const PortMsg &msg, PORT_MESSAGE_ *dst, SIZE_T *buf_s
         if (buf_sz_inout) {
             SIZE_T avail = 0;
             if (!probe_rd(buf_sz_inout, sizeof avail, &st) || !probe_wr(buf_sz_inout, sizeof avail, &st)) return st;
-            memcpy(&avail, buf_sz_inout, sizeof avail);
-            memcpy(buf_sz_inout, &need, sizeof need);
+            if (!tt_peek_copy(&avail, buf_sz_inout, sizeof avail) || !tt_poke_copy(buf_sz_inout, &need, sizeof need))
+                return ST_ACCESS_VIOLATION;
             if (avail < need) return ST_BUFFER_TOO_SMALL;
         }
         if (!probe_wr(dst, need, &st)) return st;
@@ -530,8 +531,9 @@ NTSTATUS copy_port_msg_out(const PortMsg &msg, PORT_MESSAGE_ *dst, SIZE_T *buf_s
         h64.UniqueThread = (uint64_t)(uintptr_t)msg.hdr.ClientId.UniqueThread;
         h64.MessageId = msg.hdr.MessageId;
         h64.ClientViewSize = (uint64_t)msg.hdr.ClientViewSize;
-        memcpy(dst, &h64, sizeof h64);
-        if (!msg.payload.empty()) memcpy((BYTE *)dst + sizeof(PORT_MESSAGE64_), msg.payload.data(), msg.payload.size());
+        if (!tt_poke_copy(dst, &h64, sizeof h64) ||
+            (!msg.payload.empty() && !tt_poke_copy((BYTE *)dst + sizeof(PORT_MESSAGE64_), msg.payload.data(), msg.payload.size())))
+            return ST_ACCESS_VIOLATION;
         return ST_OK;
     }
 #endif
@@ -539,16 +541,17 @@ NTSTATUS copy_port_msg_out(const PortMsg &msg, PORT_MESSAGE_ *dst, SIZE_T *buf_s
     if (buf_sz_inout) {
         SIZE_T avail = 0;
         if (!probe_rd(buf_sz_inout, sizeof avail, &st) || !probe_wr(buf_sz_inout, sizeof avail, &st)) return st;
-        memcpy(&avail, buf_sz_inout, sizeof avail);
-        memcpy(buf_sz_inout, &need, sizeof need);
+        if (!tt_peek_copy(&avail, buf_sz_inout, sizeof avail) || !tt_poke_copy(buf_sz_inout, &need, sizeof need))
+            return ST_ACCESS_VIOLATION;
         if (avail < need) return ST_BUFFER_TOO_SMALL;
     }
     if (!probe_wr(dst, need, &st)) return st;
     PORT_MESSAGE_ hdr = msg.hdr;
     hdr.u1.s1.DataLength = (USHORT)msg.payload.size();
     hdr.u1.s1.TotalLength = (USHORT)need;
-    memcpy(dst, &hdr, sizeof hdr);
-    if (!msg.payload.empty()) memcpy((BYTE *)dst + sizeof(PORT_MESSAGE_), msg.payload.data(), msg.payload.size());
+    if (!tt_poke_copy(dst, &hdr, sizeof hdr) ||
+        (!msg.payload.empty() && !tt_poke_copy((BYTE *)dst + sizeof(PORT_MESSAGE_), msg.payload.data(), msg.payload.size())))
+        return ST_ACCESS_VIOLATION;
     return ST_OK;
 }
 
@@ -698,7 +701,7 @@ NTSTATUS alpc_connect_common(HANDLE *out, const std::u16string &name, const OA_ 
     if (!probe_wr(out, sizeof(HANDLE), &st)) return st;
     HANDLE h = alloc_port_handle(client_ch, KIND_PORT_COMM, oa_copy.Attributes);
     if (!h) return ST_NO_MEMORY;
-    memcpy(out, &h, sizeof h);
+    if (!tt_poke_copy(out, &h, sizeof h)) { tt_handle_close(h); return ST_ACCESS_VIOLATION; }
     return ST_OK;
 }
 
@@ -809,18 +812,18 @@ static WINAPI NTSTATUS tt_NtSecureConnectPort(HANDLE *out, const UNICODE_STRING 
         ULONG copy_n = (ULONG)std::min<size_t>(clen, reply_data.size());
         if (copy_n && conn_info && !probe_wr(conn_info, copy_n, &st)) return st;
         if (!probe_wr(conn_info_len, sizeof copy_n, &st)) return st;
-        if (copy_n && conn_info) memcpy(conn_info, reply_data.data(), copy_n);
-        memcpy(conn_info_len, &copy_n, sizeof copy_n);
+        if (copy_n && conn_info && !tt_poke_copy(conn_info, reply_data.data(), copy_n)) return ST_ACCESS_VIOLATION;
+        if (!tt_poke_copy(conn_info_len, &copy_n, sizeof copy_n)) return ST_ACCESS_VIOLATION;
     }
     if (max_msg_len) {
         ULONG ml = (ULONG)client_ch->max_msg_len;
         if (!probe_wr(max_msg_len, sizeof ml, &st)) return st;
-        memcpy(max_msg_len, &ml, sizeof ml);
+        if (!tt_poke_copy(max_msg_len, &ml, sizeof ml)) return ST_ACCESS_VIOLATION;
     }
     if (!probe_wr(out, sizeof(HANDLE), &st)) return st;
     HANDLE h = alloc_port_handle(client_ch, KIND_PORT_COMM, 0);
     if (!h) return ST_NO_MEMORY;
-    memcpy(out, &h, sizeof h);
+    if (!tt_poke_copy(out, &h, sizeof h)) { tt_handle_close(h); return ST_ACCESS_VIOLATION; }
     return ST_OK;
 }
 
@@ -1073,7 +1076,8 @@ static WINAPI NTSTATUS tt_NtReplyWaitReceivePortEx(HANDLE port_h, ULONG_PTR *por
     ch->inbox.pop_front();
     pthread_mutex_unlock(&ch->mu);
 
-    if (port_ctx_out) memcpy(port_ctx_out, &m.port_context, sizeof m.port_context);
+    if (port_ctx_out && !tt_poke_copy(port_ctx_out, &m.port_context, sizeof m.port_context))
+        return ST_ACCESS_VIOLATION;
     return copy_port_msg_out(m, recv_msg, nullptr);
 }
 
@@ -1412,7 +1416,7 @@ static WINAPI NTSTATUS tt_NtAlpcSendWaitReceivePort(HANDLE port_h, DWORD flags, 
                     }
                     pthread_mutex_unlock(&ch->mu);
                     if (!probe_wr(recv_sz, sizeof need, &st)) return st;
-                    memcpy(recv_sz, &need, sizeof need);
+                    if (!tt_poke_copy(recv_sz, &need, sizeof need)) return ST_ACCESS_VIOLATION;
                     return ST_BUFFER_TOO_SMALL;
                 }
                 pthread_mutex_unlock(&ch->mu);
@@ -1459,7 +1463,7 @@ static WINAPI NTSTATUS tt_NtAlpcSendWaitReceivePort(HANDLE port_h, DWORD flags, 
     if (recv_sz && rlen < need) {
         pthread_mutex_unlock(&ch->mu);
         if (!probe_wr(recv_sz, sizeof need, &st)) return st;
-        memcpy(recv_sz, &need, sizeof need);
+        if (!tt_poke_copy(recv_sz, &need, sizeof need)) return ST_ACCESS_VIOLATION;
         return ST_BUFFER_TOO_SMALL;
     }
     PortMsg m = std::move(ch->inbox.front());

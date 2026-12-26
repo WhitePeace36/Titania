@@ -577,10 +577,13 @@ static WINAPI LONG tt_RpcAsyncCompleteCall(RPC_ASYNC_STATE_ *as, void *reply)
         ac->ndr_state = nullptr;
         DWORD wst = ac->wire_st, flt = ac->fault;
         LONG st = (LONG)ndr::tt_ndr_async_client_finish(ndr_st, wst, flt, rbuf, rlen, reply);
-        as->Signature = 0;
-        as->RuntimeInfo = nullptr;
+        ULONG zero_sig = 0;
+        void *null_rt = nullptr;
+        bool ok_sig = tt_poke_copy((BYTE *)as + offsetof(RPC_ASYNC_STATE_, Signature), &zero_sig, sizeof zero_sig);
+        bool ok_rt = tt_poke_copy((BYTE *)as + offsetof(RPC_ASYNC_STATE_, RuntimeInfo), &null_rt, sizeof null_rt);
         async_call_unref(ac);   /* drop map's ref */
         async_call_unref(ac);   /* drop our lookup ref */
+        if (!ok_sig || !ok_rt) return RPC_S_INVALID_ASYNC_HANDLE;
         return st;
     }
     LONG st = (LONG)as->Reserved[1];

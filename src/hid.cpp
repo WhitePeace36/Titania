@@ -23,6 +23,7 @@
 #include "util/code_ptr.h"
 #include "util/completing.h"
 #include "util/fnv1a.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/hid_pad_report.h"
 #include "util/io_closed.h"
@@ -2311,8 +2312,14 @@ BOOL tt_hid_read_ex(tt_object *o, void *buf, DWORD n, DWORD *nread, void *ovp,
     h->head = (h->head + 1) % h->nbuf;
     h->count--;
     pthread_mutex_unlock(&h->m);
-    if (L) memcpy(buf, tmp, L);
-    if (nread) *nread = L;
+    if (L && !tt_poke_copy(buf, tmp, L)) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return FALSE;
+    }
+    if (nread && !tt_poke_copy(nread, &L, sizeof L)) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return FALSE;
+    }
     if (apc) tt_complete_io_apc(apc_th, apc, ov, 0, L);
     else if (ov) tt_overlapped_complete(o, ov, 0, L, true);
     return TRUE;

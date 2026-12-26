@@ -14,6 +14,7 @@
 #include "console_session.h"
 #include "kbdlayout.h"
 #include "nt_io.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/mb_tail.h"
 #include "util/nosuspend.h"
@@ -1141,7 +1142,10 @@ BOOL read_events(HANDLE h, INPUT_RECORD_ *buf, DWORD n, DWORD *got, bool remove,
         }
     }
     if (err) { tt_set_last_error(err); return tt_console_report(got, 0, FALSE); }
-    if (out.n) memcpy(buf, out.data(), out.n * sizeof *buf);
+    if (out.n && !tt_poke_copy(buf, out.data(), out.n * sizeof *buf)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return tt_console_report(got, 0, FALSE);
+    }
     return tt_console_report(got, (DWORD)out.n, TRUE);
 }
 
@@ -1498,7 +1502,8 @@ ssize_t tt_console_read_bytes(tt_object *o, void *buf, DWORD n, bool file)
     }
     if (err) { errno = err == ERROR_NOT_ENOUGH_MEMORY ? ENOMEM : ECANCELED; return -1; }
     if (file && !s.empty() && s[0] == 0x1A) return 0;
-    memcpy(buf, s.data(), s.size() < n ? s.size() : n);
+    const size_t copy_n = s.size() < n ? s.size() : n;
+    if (copy_n && !tt_poke_copy(buf, s.data(), copy_n)) { errno = EFAULT; return -1; }
     return (ssize_t)s.size();
 }
 /* is this ReadFile's descriptor the console's input: the terminal on stdin */
@@ -1513,7 +1518,10 @@ bool tt_console_input_read(HANDLE h, void *buf, DWORD n, DWORD *nread, BOOL *ok)
     if (nread) *nread = 0;
     const ssize_t r = tt_console_read_bytes(o.get(), buf, n, true);
     if (r < 0) { tt_set_last_error(tt_errno_to_win(errno)); return true; }
-    if (nread) *nread = (DWORD)r;
+    if (nread) {
+        DWORD v = (DWORD)r;
+        if (!tt_poke_copy(nread, &v, sizeof v)) { tt_set_last_error(ERROR_NOACCESS); return true; }
+    }
     *ok = TRUE;
     return true;
 }
@@ -1737,9 +1745,18 @@ static WINAPI BOOL tt_ReadConsoleW(HANDLE h, WCHAR *buf, DWORD n, DWORD *nread, 
     }
     /* a cancelled read succeeds without a character, in line and raw mode (sweep158 cancel.*.ReadConsoleW: 1/995/0) */
     if (err) { tt_set_last_error(err); return err == 995 /* ERROR_OPERATION_ABORTED */; }
-    if (!out.empty()) memcpy(buf, out.data(), out.size() * sizeof(WCHAR));
-    if (ctl) ((CONSOLE_READCONSOLE_CONTROL_ *)ctl)->dwControlKeyState = state;
-    if (nread) *nread = (DWORD)out.size();
+    if (!out.empty() && !tt_poke_copy(buf, out.data(), out.size() * sizeof(WCHAR))) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
+    if (ctl && !tt_poke_copy((BYTE *)ctl + offsetof(CONSOLE_READCONSOLE_CONTROL_, dwControlKeyState), &state, sizeof state)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
+    if (nread) {
+        DWORD v = (DWORD)out.size();
+        if (!tt_poke_copy(nread, &v, sizeof v)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    }
     return TRUE;
 }
 /* (its count pointer behaves as ReadConsoleW's; the control structure is for ReadConsoleW alone) */
@@ -1759,7 +1776,10 @@ static WINAPI BOOL tt_ReadConsoleA(HANDLE h, char *buf, DWORD n, DWORD *nread, v
         tt_set_last_error(err);
         return err == 995;                     /* (sweep158 cancel.*.ReadConsoleA: 1/995/0; ReadFile: 0/995) */
     }
-    if (nread) *nread = (DWORD)r;
+    if (nread) {
+        DWORD v = (DWORD)r;
+        if (!tt_poke_copy(nread, &v, sizeof v)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    }
     return TRUE;
 }
 

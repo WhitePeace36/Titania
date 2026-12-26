@@ -778,21 +778,32 @@ static WINAPI BOOL tt_GetNotificationResourceManager(HANDLE h, void *notif, ULON
                               : pthread_cond_wait(&r->nq_cv, &r->nq_mu);
         if (rc == ETIMEDOUT && r->nq.empty()) {
             pthread_mutex_unlock(&r->nq_mu);
-            if (ret_len) *ret_len = 0;
+            ULONG z = 0;
+            if (ret_len && !tt_poke_copy(ret_len, &z, sizeof z)) {
+                tt_set_last_error(KTM_ERR_NOACCESS);
+                return FALSE;
+            }
             tt_set_last_error(KTM_ERR_TIMEOUT);
             return FALSE;
         }
     }
     if (r->nq.empty()) {
         pthread_mutex_unlock(&r->nq_mu);
-        if (ret_len) *ret_len = 0;
+        ULONG z = 0;
+        if (ret_len && !tt_poke_copy(ret_len, &z, sizeof z)) {
+            tt_set_last_error(KTM_ERR_NOACCESS);
+            return FALSE;
+        }
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return FALSE;
     }
     ULONG need = (ULONG)(sizeof(TRANSACTION_NOTIFICATION_) + r->nq.front().args.size());
     if (notif_len < need) {
         pthread_mutex_unlock(&r->nq_mu);
-        if (ret_len) *ret_len = need;
+        if (ret_len && !tt_poke_copy(ret_len, &need, sizeof need)) {
+            tt_set_last_error(KTM_ERR_NOACCESS);
+            return FALSE;
+        }
         tt_set_last_error(KTM_ERR_INSUFFICIENT_BUFFER);
         return FALSE;
     }
@@ -805,9 +816,12 @@ static WINAPI BOOL tt_GetNotificationResourceManager(HANDLE h, void *notif, ULON
     hdr.TransactionNotification = item.notif_type;
     hdr.TmVirtualClock = item.vclock;
     hdr.ArgumentLength = (ULONG)item.args.size();
-    memcpy(notif, &hdr, sizeof(hdr));
-    if (!item.args.empty()) memcpy((BYTE *)notif + sizeof(hdr), item.args.data(), item.args.size());
-    if (ret_len) *ret_len = need;
+    if (!tt_poke_copy(notif, &hdr, sizeof(hdr)) ||
+        (!item.args.empty() && !tt_poke_copy((BYTE *)notif + sizeof(hdr), item.args.data(), item.args.size())) ||
+        (ret_len && !tt_poke_copy(ret_len, &need, sizeof need))) {
+        tt_set_last_error(KTM_ERR_NOACCESS);
+        return FALSE;
+    }
     return TRUE;
 }
 

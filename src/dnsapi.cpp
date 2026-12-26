@@ -5001,9 +5001,9 @@ static WINAPI LONG tt_DnsStopMulticastQuery(MDNS_QUERY_HANDLE_ *pHandle)
     }
     sd_free_trash(trash);
     void *null_sub = nullptr;
-    memcpy((BYTE *)pHandle + offsetof(MDNS_QUERY_HANDLE_, pSubscription), &null_sub, sizeof null_sub);
+    bool wrote = tt_poke_copy((BYTE *)pHandle + offsetof(MDNS_QUERY_HANDLE_, pSubscription), &null_sub, sizeof null_sub);
     sd_wake_pump();
-    return 0;
+    return wrote ? 0 : ERROR_INVALID_PARAMETER;
 }
 
 /* ================================================================== Topic 427: Heap, Strings, Types, System Info, Registration & Policy */

@@ -2,6 +2,7 @@
 #include "ws2_32_internal.h"
 #include "util/code_ptr.h"
 #include "util/guest_array.h"
+#include "util/guest_copy.h"
 #include "util/unwind_undo.h"
 #include "util/win_id.h"
 #include "netlist.h"
@@ -1523,8 +1524,9 @@ static WINAPI DWORD tt_ProcessSocketNotifications(HANDLE iocp, uint32_t reg_cnt,
     *removed.get() = 0;
     if (gqcse(iocp, entries, comp_cnt, removed.get(), timeout_ms, FALSE)) {
         ULONG n = *removed.get();
-        *got_cnt = (uint32_t)n;
+        uint32_t out_n = (uint32_t)n;
         psn_level_dequeued(port.get(), entries, n);
+        if (!tt_poke_copy(got_cnt, &out_n, sizeof out_n)) return ERROR_INVALID_PARAMETER;
         return 0;
     }
     DWORD le = tt_get_last_error();

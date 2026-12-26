@@ -15006,3 +15006,13 @@ src/profile.cpp                      ^test_h15p_b_1440\b
 src/wpcap.cpp                        ^test_h15p_b_1440\b
 src/kernelbase_appmodel_ext.cpp      ^test_h15p_b_1440\b
 tests/test_h15p_b_1440.c             ^test_h15p_b_1440\b
+src/ntdll_workerfactory.cpp          ^test_sib_h15_p46b_1440\b
+src/ntdll_syscalls_ext.cpp           ^test_sib_h15_p46b_1440\b
+src/console_input.cpp                ^test_sib_h15_p46b_1440\b
+src/hid.cpp                          ^test_sib_h15_p46b_1440\b
+src/ktm.cpp                          ^test_sib_h15_p46b_1440\b
+src/ws2_32_sock.cpp                  ^test_sib_h15_p46b_1440\b
+src/ws2_32_ext.cpp                   ^test_sib_h15_p46b_1440\b
+src/dnsapi.cpp                       ^test_sib_h15_p46b_1440\b
+src/rpcrt4_ext.cpp                   ^test_sib_h15_p46b_1440\b
+tests/test_sib_h15_p46b_1440.c       ^test_sib_h15_p46b_1440\b
