@@ -151,7 +151,7 @@ static CDECL int tt__ismbstrail(const unsigned char *str, const unsigned char *c
 {
     if (!str || !cur) { fail_null(EINVAL_); return 0; }
     if (!mb_dbcs) return 0;
-    for (const unsigned char *p = str; p < cur && *p; p++) { if (lead(*p)) { if (p + 1 == cur) return -1; if (!*++p) break; } }
+    for (const unsigned char *p = str; p < cur && *p; p++) { if (lead(*p)) { if (!*++p) break; if (p == cur) return -1; } }
     return 0;
 }
 static CDECL int tt__ismbslead_l(const unsigned char *s, const unsigned char *c, void *) { return tt__ismbslead(s, c); }

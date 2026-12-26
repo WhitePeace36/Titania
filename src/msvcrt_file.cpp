@@ -6,6 +6,7 @@
 #include "util/file_stamp.h"
 #include "util/file_times.h"
 #include "util/filetime.h"
+#include "util/unwind_lock.h"
 #include <sys/xattr.h>
 
 /* ------------------------------------------------------------------ files (stdio and the descriptors: msvcrt_io.cpp) */
@@ -326,7 +327,7 @@ static intptr_t spawn_w(int mode, const WCHAR *path, const WCHAR *const *argv, c
     struct { DWORD cb; WCHAR *r, *desk, *title; DWORD x, y, w, h, cx, cy, fill, flags; WORD show, r2; void *r3; HANDLE in, out, err; } si = {};
     si.cb = sizeof si;
     std::vector<BYTE> fdtab = tt_crt_fd_table();
-    if (!fdtab.empty()) { si.r2 = (WORD)fdtab.size(); si.r3 = fdtab.data(); }
+    if (!fdtab.empty() && fdtab.size() <= 0xFFFF) { si.r2 = (WORD)fdtab.size(); si.r3 = fdtab.data(); }
     struct { HANDLE p, t; DWORD pid, tid; } pi = {};
     std::vector<char16_t> buf(cmd.begin(), cmd.end()); buf.push_back(0);
     DWORD flags = 0x400 /* CREATE_UNICODE_ENVIRONMENT */ | (mode == 4 /* _P_DETACH */ ? 0x8 /* DETACHED_PROCESS */ : 0);
@@ -456,7 +457,7 @@ template <bool U = false> static CDECL int tt_system(const char *c) { WCHAR *w =
 struct popen_ent { void *file; HANDLE proc; };
 static std::vector<popen_ent> popen_list;
 static pthread_mutex_t popen_lock = PTHREAD_MUTEX_INITIALIZER;
-static void *popen_w(const WCHAR *cmd, const WCHAR *mode, bool wide_env = true)
+static void *popen_w(const WCHAR *cmd, const WCHAR *mode, bool wide_env = true, bool ucrt = false)
 {
     if (!cmd || !mode) { tt_crt_invalid_parameter(); errno = EINVAL; return NULL; }
     /* as the CRT: blanks, 'r' or 'w', blanks, then optionally 't' or 'b' (bug: any order was taken) */
@@ -471,35 +472,39 @@ static void *popen_w(const WCHAR *cmd, const WCHAR *mode, bool wide_env = true)
     typedef BOOL (WINAPI *cpipe_t)(HANDLE *, HANDLE *, void *, DWORD);
     typedef BOOL (WINAPI *shi_t)(HANDLE, DWORD, DWORD);
     typedef HANDLE (WINAPI *gsh_t)(DWORD);
-    HANDLE r, w;
     std::u16string command = (const char16_t *)cmd;   /* read before the lock: a bad pointer faults */
-    /* one _popen at a time from pipe creation to the close of the child's end: a concurrent child must not
-     * inherit this one's end (bug: a reader then waited for both children to end) */
-    pthread_mutex_lock(&popen_lock);
-    if (!((cpipe_t)tt_builtin_lookup("kernel32", "CreatePipe"))(&r, &w, NULL, 0)) { pthread_mutex_unlock(&popen_lock); errno = EMFILE; return NULL; }
-    HANDLE child = rd ? w : r, parent = rd ? r : w;
-    ((shi_t)tt_builtin_lookup("kernel32", "SetHandleInformation"))(child, 1 /* HANDLE_FLAG_INHERIT */, 1);
-    gsh_t gsh = (gsh_t)tt_builtin_lookup("kernel32", "GetStdHandle");
-    struct { DWORD cb; WCHAR *r, *desk, *title; DWORD x, y, w, h, cx, cy, fill, flags; WORD show, r2; void *r3; HANDLE in, out, err; } si = {};
-    si.cb = sizeof si;
-    si.flags = 0x100 /* STARTF_USESTDHANDLES */;
-    si.in = rd ? gsh((DWORD)-10) : child; si.out = rd ? child : gsh((DWORD)-11); si.err = gsh((DWORD)-12);
     /* the interpreter as both CRTs find it: %ComSpec%, else (unset or not there) "cmd.exe" on %PATH% (bug: no
-     * fallback, a stale %ComSpec% made every _popen fail with ENOENT) */
+     * fallback, a stale %ComSpec% made every _popen fail with ENOENT); resolve off-lock */
     std::u16string cs = crt_comspec(wide_env), app;
     if (!spawn_find((const WCHAR *)cs.c_str(), true, app, wide_env)) { cs = u"cmd.exe"; if (!spawn_find((const WCHAR *)cs.c_str(), true, app, wide_env)) app.clear(); }
+    if (app.empty()) { errno = ENOENT; return NULL; }
     std::u16string line = cs + u" /c " + command;
     std::vector<char16_t> buf(line.begin(), line.end()); buf.push_back(0);
+    HANDLE r = NULL, w = NULL, child = NULL, parent = NULL;
     struct { HANDLE p, t; DWORD pid, tid; } pi = {};
-    crt_cp_t cp = (crt_cp_t)tt_builtin_lookup("kernel32", "CreateProcessW");
-    BOOL ok = !app.empty() && cp((LPCWSTR)app.c_str(), (LPWSTR)buf.data(), NULL, NULL, TRUE, 0x400, NULL, NULL, &si, &pi);
-    int cp_errno = app.empty() ? ENOENT : ok ? 0 : spawn_errno();
-    tt_CloseHandle(child);
-    pthread_mutex_unlock(&popen_lock);
+    BOOL ok = FALSE;
+    int cp_errno = 0;
+    /* one _popen at a time from pipe creation to the close of the child's end: a concurrent child must not
+     * inherit this one's end (bug: a reader then waited for both children to end); UnwindLock drops lock on SEH/thread end */
+    {
+        tt::UnwindLock lk(popen_lock);
+        if (!((cpipe_t)tt_builtin_lookup("kernel32", "CreatePipe"))(&r, &w, NULL, 0)) { errno = EMFILE; return NULL; }
+        child = rd ? w : r; parent = rd ? r : w;
+        ((shi_t)tt_builtin_lookup("kernel32", "SetHandleInformation"))(child, 1 /* HANDLE_FLAG_INHERIT */, 1);
+        gsh_t gsh = (gsh_t)tt_builtin_lookup("kernel32", "GetStdHandle");
+        struct { DWORD cb; WCHAR *r, *desk, *title; DWORD x, y, w, h, cx, cy, fill, flags; WORD show, r2; void *r3; HANDLE in, out, err; } si = {};
+        si.cb = sizeof si;
+        si.flags = 0x100 /* STARTF_USESTDHANDLES */;
+        si.in = rd ? gsh((DWORD)-10) : child; si.out = rd ? child : gsh((DWORD)-11); si.err = gsh((DWORD)-12);
+        crt_cp_t cp = (crt_cp_t)tt_builtin_lookup("kernel32", "CreateProcessW");
+        ok = cp((LPCWSTR)app.c_str(), (LPWSTR)buf.data(), NULL, NULL, TRUE, 0x400, NULL, NULL, &si, &pi);
+        cp_errno = ok ? 0 : spawn_errno();
+        tt_CloseHandle(child);
+    }
     if (!ok) { tt_CloseHandle(parent); errno = cp_errno; return NULL; }
     tt_CloseHandle(pi.t);
     int fd = ((int (CDECL *)(intptr_t, int))tt_builtin_lookup("msvcrt", "_open_osfhandle"))((intptr_t)parent, (rd ? 0 : 1) | (bin ? 0x8000 : 0x4000));
-    void *f = fd < 0 ? NULL : ((void *(CDECL *)(int, const char *))tt_builtin_lookup("msvcrt", "_fdopen"))(fd, rd ? (bin ? "rb" : "rt") : (bin ? "wb" : "wt"));
+    void *f = fd < 0 ? NULL : ((void *(CDECL *)(int, const char *))tt_builtin_lookup(ucrt ? "ucrtbase" : "msvcrt", "_fdopen"))(fd, rd ? (bin ? "rb" : "rt") : (bin ? "wb" : "wt"));
     if (!f) {
         if (fd >= 0) ((int (CDECL *)(int))tt_builtin_lookup("msvcrt", "_close"))(fd); else tt_CloseHandle(parent);
         tt_CloseHandle(pi.p);
@@ -511,11 +516,11 @@ static void *popen_w(const WCHAR *cmd, const WCHAR *mode, bool wide_env = true)
     pthread_mutex_unlock(&popen_lock);
     return f;
 }
-static CDECL void *tt__wpopen(const WCHAR *c, const WCHAR *m) { return popen_w(c, m); }
+template <bool U = false> static CDECL void *tt__wpopen(const WCHAR *c, const WCHAR *m) { return popen_w(c, m, true, U); }
 template <bool U = false> static CDECL void *tt__popen(const char *c, const char *m)
 {
     WCHAR *wc = c ? crt_path_to_w(c, U) : NULL, *wm = m ? tt_u2w(m, -1) : NULL;
-    void *f = popen_w(wc, wm, false);
+    void *f = popen_w(wc, wm, false, U);
     free(wc); free(wm);
     return f;
 }
@@ -697,7 +702,7 @@ TT_EXPORTS("msvcrt", crt_file, TT_X(_fstat32i64), { "_fstati64", TT_64 ? (void *
     { "_access_s", (void *)tt__access_s<false> }, { "_waccess_s", (void *)tt__waccess_s<false> }, { "_mkdir", (void *)tt__mkdir<false> }, TT_X(_wmkdir), { "_rmdir", (void *)tt__rmdir<false> }, TT_X(_wrmdir), TT_MSVCRT(_chdir), TT_MSVCRT(_chdrive),
     TT_MSVCRT(_getcwd), TT_MSVCRT(_getdcwd), TT_X(_getdiskfree), TT_X(_stat64), TT_X(_wstat64), { "_fstat64", (void *)fstat64_<CRT_MSVCRT> }, TT_X(_set_abort_behavior), TT_MSVCRT(_wspawnv), TT_MSVCRT(_wspawnve), TT_MSVCRT(_wspawnvp),
     TT_MSVCRT(_wspawnvpe), TT_MSVCRT(_spawnv), TT_MSVCRT(_spawnve), TT_MSVCRT(_spawnvp), TT_MSVCRT(_spawnvpe), TT_MSVCRT(_spawnl), TT_MSVCRT(_spawnle), TT_MSVCRT(_spawnlp), TT_MSVCRT(_spawnlpe), TT_MSVCRT(_wspawnl), TT_MSVCRT(_wspawnle), TT_MSVCRT(_wspawnlp), TT_MSVCRT(_wspawnlpe), TT_MSVCRT(_cwait), TT_X(_wsystem),
-    { "_popen", (void *)tt__popen<false> }, TT_X(_wpopen), TT_X(_pclose), { "_execv", (void *)tt__execv<false> }, { "_execve", (void *)tt__execve<false> }, { "_execvp", (void *)tt__execvp<false> }, { "_execvpe", (void *)tt__execvpe<false> }, TT_X(_wexecv), TT_X(_wexecve),
+    { "_popen", (void *)tt__popen<false> }, { "_wpopen", (void *)tt__wpopen<false> }, TT_X(_pclose), { "_execv", (void *)tt__execv<false> }, { "_execve", (void *)tt__execve<false> }, { "_execvp", (void *)tt__execvp<false> }, { "_execvpe", (void *)tt__execvpe<false> }, TT_X(_wexecv), TT_X(_wexecve),
     TT_X(_wexecvp), TT_X(_wexecvpe), { "_execl", (void *)tt__execl<false> }, { "_execle", (void *)tt__execle<false> }, { "_execlp", (void *)tt__execlp<false> }, { "_execlpe", (void *)tt__execlpe<false> }, { "_wexecl", (void *)tt__wexecl<false> }, { "_wexecle", (void *)tt__wexecle<false> }, { "_wexeclp", (void *)tt__wexeclp<false> },
     { "_wexeclpe", (void *)tt__wexeclpe<false> }, TT_MSVCRT(_chmod), TT_MSVCRT(_wchmod), { "system", (void *)tt_system<false> })
 TT_EXPORTS("ucrtbase", ucrt_spawn,
@@ -711,7 +716,7 @@ TT_EXPORTS("ucrtbase", ucrt_spawn,
 TT_EXPORTS("ucrtbase", ucrt_access, { "_access", (void *)tt__access<true> }, { "_waccess", (void *)tt__waccess<true> },
     { "_access_s", (void *)tt__access_s<true> }, { "_waccess_s", (void *)tt__waccess_s<true> },
     { "remove", (void *)tt_remove<true> }, { "_unlink", (void *)tt__unlink<true> }, { "_mkdir", (void *)tt__mkdir<true> }, { "_rmdir", (void *)tt__rmdir<true> },
-    { "system", (void *)tt_system<true> }, { "_popen", (void *)tt__popen<true> },
+    { "system", (void *)tt_system<true> }, { "_popen", (void *)tt__popen<true> }, { "_wpopen", (void *)tt__wpopen<true> },
     TT_UCRT(_chdir), TT_UCRT(_getcwd), TT_UCRT(_getdcwd), TT_UCRT(_chmod), TT_UCRT(_wchmod),
     TT_UCRT(rename), TT_UCRT(_chdrive), { "_fstat64", (void *)fstat64_<CRT_UCRT> },
     { "_o__access", (void *)tt__access<true, CRT_SHARED> }, { "_o__waccess", (void *)tt__waccess<true, CRT_SHARED> },

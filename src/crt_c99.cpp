@@ -127,19 +127,8 @@ namespace { struct lldiv_ms { long long quot, rem; }; }
 static CDECL CALLER_POPS_RESULT_PTR lldiv_ms tt_lldiv(long long n, long long d) { lldiv_ms r = { n / d, n % d }; return r; }
 static CDECL CALLER_POPS_RESULT_PTR lldiv_ms tt_imaxdiv(long long n, long long d) { return tt_lldiv(n, d); }
 static CDECL long long tt_imaxabs(long long v) { return v < 0 ? -v : v; }
-/* errno ERANGE on overflow is the host's: copy it to the CRT's */
-static CDECL long long tt_strtoimax(const char *s, char **e, int b)
-{
-    errno = 0; long long r = strtoll(s, e, b);
-    if (errno == ERANGE) fail(ERANGE_);
-    return r;
-}
-static CDECL unsigned long long tt_strtoumax(const char *s, char **e, int b)
-{
-    errno = 0; unsigned long long r = strtoull(s, e, b);
-    if (errno == ERANGE) fail(ERANGE_);
-    return r;
-}
+static CDECL long long tt_strtoimax(const char *s, char **e, int b) { return crt<long long (CDECL *)(const char *, char **, int)>("strtoll")(s, e, b); }
+static CDECL unsigned long long tt_strtoumax(const char *s, char **e, int b) { return crt<unsigned long long (CDECL *)(const char *, char **, int)>("strtoull")(s, e, b); }
 static CDECL long long tt_wcstoimax(const WCHAR *s, WCHAR **e, int b) { return crt<long long (CDECL *)(const WCHAR *, WCHAR **, int)>("_wcstoi64")(s, e, b); }
 static CDECL unsigned long long tt_wcstoumax(const WCHAR *s, WCHAR **e, int b) { return crt<unsigned long long (CDECL *)(const WCHAR *, WCHAR **, int)>("_wcstoui64")(s, e, b); }
 template <crt_dll D> CDECL int tt_memcpy_s(void *d, size_t dn, const void *s, size_t n);
@@ -165,7 +154,10 @@ template <crt_dll D> static CDECL __attribute__((no_stack_protector)) int tt_wme
 template <bool ucrt, crt_dll D = ENDS<ucrt>> static CDECL int tt__wcserror_s(WCHAR *buf, size_t n, int e)
 {
     if (!buf || !n) return crt_refuse<D>();
-    const WCHAR *m = crt<WCHAR *(CDECL *)(int)>("_wcserror")(e);
+    static const WCHAR fallback[] = { 'U','n','k','n','o','w','n',' ','e','r','r','o','r', 0 };
+    auto fn = (WCHAR *(CDECL *)(int))tt_builtin_lookup(ucrt ? "ucrtbase" : "msvcrt", "_wcserror");
+    const WCHAR *m = fn ? fn(e) : nullptr;
+    if (!m) m = fallback;
     size_t l = tt_wcslen(m);
     if (l >= n) l = n - 1;                                   /* truncates, as strerror_s does */
     memcpy(buf, m, l * sizeof(WCHAR)); buf[l] = 0;
@@ -175,7 +167,10 @@ template <bool ucrt, crt_dll D = ENDS<ucrt>> static CDECL int tt__wcserror_s(WCH
 template <bool ucrt, crt_dll D = ENDS<ucrt>> static CDECL int tt___wcserror_s(WCHAR *buf, size_t n, const WCHAR *prefix)
 {
     if (!buf || !n) return crt_refuse<D>();
-    const WCHAR *m = crt<WCHAR *(CDECL *)(int)>("_wcserror")(*crt_errno());
+    static const WCHAR fallback[] = { 'U','n','k','n','o','w','n',' ','e','r','r','o','r', 0 };
+    auto fn = (WCHAR *(CDECL *)(int))tt_builtin_lookup(ucrt ? "ucrtbase" : "msvcrt", "_wcserror");
+    const WCHAR *m = fn ? fn(*crt_errno()) : nullptr;
+    if (!m) m = fallback;
     /* as _strerror_s (sweep357 err.*.__wcserror_s_mess.size_*) */
     if (prefix && *prefix) {
         size_t with = tt_wcslen(prefix) + 2;

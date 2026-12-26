@@ -1673,10 +1673,15 @@ template <crt_dll D, bool U = (D == CRT_UCRT)> static CDECL size_t tt_wcsrtombs(
         if (!c0) { d[k] = 0; *s = nullptr; return k; }
         WCHAR c1 = (c0 >= 0xD800 && c0 < 0xDC00) ? rd16(p + 1) : 0;
         int l = (c1 >= 0xDC00 && c1 < 0xE000) ? 2 : 1;
+        if ((c0 >= 0xDC00 && c0 < 0xE000) || (c0 >= 0xD800 && c0 < 0xDC00 && l != 2)) {
+            *s = p;
+            errno = 42 /* EILSEQ */;
+            return (size_t)-1;
+        }
         WCHAR pair[2] = { c0, c1 };
         char b[8];
         int m = tt_utf16_to_utf8(pair, l, b, sizeof b);
-        if (m <= 0) break;
+        if (m <= 0) { *s = p; errno = 42 /* EILSEQ */; return (size_t)-1; }
         if (k + (size_t)m > n) break;
         memcpy(d + k, b, (size_t)m);
         k += (size_t)m;

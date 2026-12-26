@@ -115,22 +115,34 @@ static CDECL int tt__fstat(int fd, void *o)
 }
 
 struct utimbuf64_ { I64 actime; I64 modtime; };
-static CDECL int tt__utime64(const char *p, const utimbuf64_ *t)
+struct utimbuf32_ { int32_t actime, modtime; };
+static int utime64_w(const WCHAR *p, const utimbuf64_ *t)
 {
     if (!p) return invalid(EINVAL_), -1;
-    char *u = tt_win_to_unix(p);
+    if (t && (t->actime < 0 || t->modtime < 0)) return fail(EINVAL_), -1;
+    std::string p8 = u8(p);
+    char *u = tt_win_to_unix(p8.c_str());
     tt_ftime ts[2];
     if (t) { ts[0] = { t->actime, 0 }; ts[1] = { t->modtime, 0 }; }
     int r = u ? tt_set_ftimes(AT_FDCWD, u, t ? ts : nullptr) : -1;
-    int e = errno;
+    int e = u ? errno : ENOENT;
     free(u);
     if (r) return fail(e == ENOENT ? 2 : e == EACCES || e == EPERM ? EACCES_ : EINVAL_), -1;
     return 0;
 }
-static CDECL int tt__wutime64(const WCHAR *p, const utimbuf64_ *t) { if (!p) return invalid(EINVAL_), -1; return tt__utime64(u8(p).c_str(), t); }
-struct utimbuf32_ { int32_t actime, modtime; };
-static CDECL int tt__utime32(const char *p, const utimbuf32_ *t) { utimbuf64_ b; if (t) { b.actime = t->actime; b.modtime = t->modtime; } return tt__utime64(p, t ? &b : nullptr); }
-static CDECL int tt__wutime32(const WCHAR *p, const utimbuf32_ *t) { if (!p) return invalid(EINVAL_), -1; return tt__utime32(u8(p).c_str(), t); }
+template <bool ucrt = false> static CDECL int utime64_(const char *p, const utimbuf64_ *t)
+{
+    if (!p) return invalid(EINVAL_), -1;
+    if (t && (t->actime < 0 || t->modtime < 0)) return fail(EINVAL_), -1;
+    WCHAR *w = crt_ctype_cp(nullptr, ucrt) == 65001 ? tt_u2w(p, -1) : tt_acp2w(p, -1);
+    if (!w) return fail(12 /* ENOMEM */), -1;
+    int r = utime64_w(w, t);
+    free(w);
+    return r;
+}
+static CDECL int tt__wutime64(const WCHAR *p, const utimbuf64_ *t) { return utime64_w(p, t); }
+template <bool ucrt = false> static CDECL int utime32_(const char *p, const utimbuf32_ *t) { utimbuf64_ b; if (t) { b.actime = t->actime; b.modtime = t->modtime; } return utime64_<ucrt>(p, t ? &b : nullptr); }
+static CDECL int tt__wutime32(const WCHAR *p, const utimbuf32_ *t) { utimbuf64_ b; if (t) { b.actime = t->actime; b.modtime = t->modtime; } return utime64_w(p, t ? &b : nullptr); }
 extern "C" int tt_crt_futime(int fd, int64_t atime, int64_t mtime, bool now);   /* msvcrt_io.cpp */
 static CDECL int tt__futime64(int fd, const utimbuf64_ *t) { return tt_crt_futime(fd, t ? t->actime : 0, t ? t->modtime : 0, !t); }
 static CDECL int tt__futime32(int fd, const utimbuf32_ *t) { utimbuf64_ b; if (t) { b.actime = t->actime; b.modtime = t->modtime; } return tt__futime64(fd, t ? &b : nullptr); }
@@ -906,7 +918,7 @@ static CDECL size_t tt___wcsncnt(const WCHAR *s, size_t count)
 template <crt_dll D> static CDECL int tt__strerror_s(char *buf, size_t sz, const char *prefix)
 {
     if (!buf || sz == 0) { return crt_refuse<D>(EINVAL); }
-    const char *msg = crt_strerror(errno, false);
+    const char *msg = crt_strerror(errno, D != CRT_MSVCRT);
     std::string out;
     if (prefix && *prefix) { out = prefix; out += ": "; }
     out += msg ? msg : "Unknown error";
@@ -1022,7 +1034,9 @@ static CDECL void __attribute__((noreturn)) tt___report_gsfailure(uintptr_t cook
 
 static CDECL int tt__query_app_type(void)
 {
-    return 1 /* _crt_console_app */;
+    auto fn = (int (CDECL *)(void))tt_builtin_lookup("msvcrt", "__get_app_type");
+    int t = fn ? fn() : 0;
+    return t ? t : 1 /* _crt_console_app */;
 }
 
 static CDECL WCHAR *tt___dcrt_get_wide_environment_from_os(void)
@@ -1064,8 +1078,8 @@ TT_EXPORTS("msvcrt", msvcrt_extra,
     /* msvcrt.dll's names: x64 _stat = _stat64i32, _stati64 = _stat64; x86 _stat = _stat32, _stati64 = _stat32i64 */
     { "_stat", TT_64 ? (void *)tt__stat64i32 : (void *)tt__stat32 }, { "_wstat", TT_64 ? (void *)tt__wstat64i32 : (void *)tt__wstat32 },
     { "_stati64", TT_64 ? (void *)tt__stat64 : (void *)tt__stat32i64 }, { "_wstati64", TT_64 ? (void *)tt__wstat64 : (void *)tt__wstat32i64 },
-    TT_X(_fstat32), TT_X(_fstat), TT_X(_utime64), TT_X(_utime32), TT_X(_wutime32), TT_X(_futime64), TT_X(_futime32),
-    { "_utime", TT_64 ? (void *)tt__utime64 : (void *)tt__utime32 }, { "utime", TT_64 ? (void *)tt__utime64 : (void *)tt__utime32 }, { "_wutime", TT_64 ? (void *)tt__wutime64 : (void *)tt__wutime32 },
+    TT_X(_fstat32), TT_X(_fstat), { "_utime64", (void *)utime64_<false> }, { "_utime32", (void *)utime32_<false> }, TT_X(_wutime32), TT_X(_futime64), TT_X(_futime32),
+    { "_utime", TT_64 ? (void *)utime64_<false> : (void *)utime32_<false> }, { "utime", TT_64 ? (void *)utime64_<false> : (void *)utime32_<false> }, { "_wutime", TT_64 ? (void *)tt__wutime64 : (void *)tt__wutime32 },
     { "_futime", TT_64 ? (void *)tt__futime64 : (void *)tt__futime32 },
     TT_X(_wutime64), TT_X(_wsplitpath), TT_MSVCRT(_wsplitpath_s), TT_MSVCRT(_splitpath), TT_MSVCRT(_splitpath_s), TT_MSVCRT(_makepath_s), TT_MSVCRT(_wmakepath_s), TT_X(_makepath), TT_X(_wmakepath), { "_searchenv", (void *)tt__searchenv<false> }, TT_MSVCRT(_searchenv_s),
     TT_X(_wsearchenv), TT_X(_wsearchenv_s), TT_X(_get_heap_handle), { "_tempnam", (void *)tt__tempnam<false> }, TT_X(_wtempnam),
@@ -1102,6 +1116,7 @@ TT_EXPORTS("ucrtbase", ucrt_stat,
     { "_stat32", (void *)ucrt__stat32 }, { "_wstat32", (void *)ucrt__wstat32 }, { "_stat32i64", (void *)ucrt__stat32i64 },
     { "_wstat32i64", (void *)ucrt__wstat32i64 }, { "_stat64i32", (void *)ucrt__stat64i32 }, { "_wstat64i32", (void *)ucrt__wstat64i32 },
     { "_stat64", (void *)ucrt__stat64 }, { "_wstat64", (void *)ucrt__wstat64 },
+    { "_utime64", (void *)utime64_<true> }, { "_utime32", (void *)utime32_<true> },
     { "tmpnam", (void *)ucrt_tmpnam }, { "_wtmpnam", (void *)ucrt__wtmpnam }, { "tmpnam_s", (void *)ucrt_tmpnam_s },
     { "_wtmpnam_s", (void *)ucrt__wtmpnam_s }, { "_mktemp", (void *)ucrt__mktemp<CRT_UCRT> }, { "_wmktemp", (void *)ucrt__wmktemp },
     { "_searchenv", (void *)tt__searchenv<true> }, { "_tempnam", (void *)tt__tempnam<true> },

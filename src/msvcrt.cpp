@@ -18,6 +18,7 @@
 #include "crt_o.h"
 #include "crt_locale.h"
 #include "crt_x87.h"
+#include "util/code_ptr.h"
 #include "util/endian.h"
 #include "util/guest_copy.h"
 #include "util/leaf.h"
@@ -247,9 +248,9 @@ static CDECL int tt___wgetmainargs(int *argc, WCHAR ***argv, WCHAR ***env, int g
     pthread_mutex_lock(&args_lock); parse_args(false, glob != 0); pthread_mutex_unlock(&args_lock);
     *argc = crt_argc; *argv = crt_wargv; *env = crt_wenviron; return 0;
 }
-static CDECL void tt___set_app_type(int t) { crt_app_type = (unsigned)t; }
-static CDECL void tt__set_app_type(int t) { crt_app_type = (unsigned)t; }
-static CDECL int tt___get_app_type(void) { return (int)crt_app_type; }   /* what __set_app_type stored (msvcrt) */
+static CDECL void tt___set_app_type(int t) { __atomic_store_n(&crt_app_type, (unsigned)t, __ATOMIC_RELEASE); }
+static CDECL void tt__set_app_type(int t) { __atomic_store_n(&crt_app_type, (unsigned)t, __ATOMIC_RELEASE); }
+static CDECL int tt___get_app_type(void) { return (int)__atomic_load_n(&crt_app_type, __ATOMIC_ACQUIRE); }   /* what __set_app_type stored (msvcrt) */
 struct ms_math_exception { int type; char *name; double arg1, arg2, retval; };
 static_assert(offsetof(ms_math_exception, arg1) == (TT_64 ? 16 : 8));
 typedef int (CDECL *matherr_fn)(ms_math_exception *);
@@ -458,7 +459,7 @@ static tls_atexit_cb_t crt_tls_atexit_cb;
 static void run_tls_atexit_cb(void)
 {
     tls_atexit_cb_t cb = __atomic_exchange_n(&crt_tls_atexit_cb, nullptr, __ATOMIC_ACQ_REL);
-    if (cb) cb(NULL, 0 /* DLL_PROCESS_DETACH */, NULL);
+    if (cb && tt_code_callable((const void *)cb)) { tt::AppCall app; cb(NULL, 0 /* DLL_PROCESS_DETACH */, NULL); }
 }
 static void run_exit_fns(void)
 {
@@ -468,11 +469,20 @@ static void run_exit_fns(void)
         if (!n_exit_fns) { pthread_mutex_unlock(&exit_lock); break; }
         vfn f = exit_fns[--n_exit_fns];
         pthread_mutex_unlock(&exit_lock);
-        f();
+        if (f && tt_code_callable((const void *)f)) { tt::AppCall app; f(); }
     }
 }
-static CDECL void tt__cexit(void) { run_exit_fns(); fflush(NULL); }
-static CDECL void tt__c_exit(void) { fflush(NULL); }
+static CDECL void tt__cexit(void)
+{
+    run_exit_fns();
+    extern void tt_crt_flush_all_exit(int mode);
+    tt_crt_flush_all_exit(0);
+}
+static CDECL void tt__c_exit(void)
+{
+    extern void tt_crt_flush_all(void);
+    tt_crt_flush_all();
+}
 /* exit flushes the streams and waits for a slow reader as long as it takes, as on Windows; everything after
  * that is under the exit watchdog */
 static CDECL void __attribute__((noreturn)) tt_exit(int c)
@@ -499,7 +509,7 @@ static CDECL void __attribute__((noreturn)) tt_quick_exit(int c)
         vfn f = n_quick_exit_fns ? quick_exit_fns[--n_quick_exit_fns] : nullptr;
         pthread_mutex_unlock(&exit_lock);
         if (!f) break;
-        f();
+        if (tt_code_callable((const void *)f)) { tt::AppCall app; f(); }
     }
     tt_process_shutdown((UINT)c);
 }
@@ -555,7 +565,7 @@ static CDECL terminate_t tt__get_terminate(void) { return __atomic_load_n(&termi
 static void __attribute__((noreturn)) crt_terminate(bool ucrt)
 {
     terminate_t h = __atomic_load_n(&terminate_handler, __ATOMIC_ACQUIRE);
-    if (h) h();
+    if (h && tt_code_callable((const void *)h)) { tt::AppCall app; h(); }
     tt_log("terminate() called by application\n");
     crt_abort(ucrt);
 }
@@ -576,16 +586,18 @@ static bool onexit_table_bounds_ok(const onexit_table &tab, size_t cap)
 }
 static CDECL int tt__initialize_onexit_table(onexit_table *t)
 {
-    if (!t || !tt_mem_writable(t, sizeof *t)) return -1;
-    if (t->first != t->end) return 0;
-    t->first = t->last = t->end = NULL;
-    return 0;
+    onexit_table tab;
+    if (!t || !tt_peek_copy(&tab, t, sizeof tab)) return -1;
+    if (tab.first != tab.end) return 0;
+    tab.first = tab.last = tab.end = NULL;
+    return tt_poke_copy(t, &tab, sizeof tab) ? 0 : -1;
 }
 static CDECL int tt__register_onexit_function(onexit_table *t, vfn f)
 {
     if (!t || !tt_mem_writable(t, sizeof *t)) return -1;
     pthread_mutex_lock(&onexit_table_lock);
-    onexit_table tab = *t;
+    onexit_table tab;
+    if (!tt_peek_copy(&tab, t, sizeof tab)) { pthread_mutex_unlock(&onexit_table_lock); return -1; }
     size_t alloc_cap = 0;
     if (tab.first) {
         auto it = onexit_table_bufs.find((uintptr_t)tab.first);
@@ -593,6 +605,9 @@ static CDECL int tt__register_onexit_function(onexit_table *t, vfn f)
         alloc_cap = it->second;
     }
     if (!onexit_table_bounds_ok(tab, alloc_cap)) { pthread_mutex_unlock(&onexit_table_lock); return -1; }
+    bool grown = false;
+    uintptr_t new_key = 0;
+    vfn *grown_buf = nullptr;
     if (tab.last == tab.end) {
         size_t used = tab.first ? (size_t)(tab.last - tab.first) : 0;
         size_t cap = tab.first ? (size_t)(tab.end - tab.first) : 0;
@@ -602,14 +617,24 @@ static CDECL int tt__register_onexit_function(onexit_table *t, vfn f)
         uintptr_t old_key = (uintptr_t)old;
         vfn *b = (vfn *)realloc(old, ncap * sizeof(vfn));
         if (!b) { pthread_mutex_unlock(&onexit_table_lock); return -1; }
-        uintptr_t new_key = (uintptr_t)b;
+        new_key = (uintptr_t)b;
         if (old_key != new_key && old_key) onexit_table_bufs.erase(old_key);
         onexit_table_bufs[new_key] = ncap;
         tab.first = b; tab.last = b + used; tab.end = b + ncap;
+        grown = true;
+        grown_buf = b;
     }
-    if (!tt_mem_writable(tab.last, sizeof(vfn))) { pthread_mutex_unlock(&onexit_table_lock); return -1; }
-    *tab.last++ = f;
-    *t = tab;
+    if (!tt_poke_copy(tab.last, &f, sizeof(vfn))) {
+        if (grown) { onexit_table_bufs.erase(new_key); free(grown_buf); }
+        pthread_mutex_unlock(&onexit_table_lock);
+        return -1;
+    }
+    tab.last++;
+    if (!tt_poke_copy(t, &tab, sizeof tab)) {
+        if (grown) { onexit_table_bufs.erase(new_key); free(grown_buf); }
+        pthread_mutex_unlock(&onexit_table_lock);
+        return -1;
+    }
     pthread_mutex_unlock(&onexit_table_lock);
     return 0;
 }
@@ -619,7 +644,8 @@ static CDECL int tt__execute_onexit_table(onexit_table *t)
     for (;;) {
         if (!tt_mem_writable(t, sizeof *t)) return -1;
         pthread_mutex_lock(&onexit_table_lock);
-        onexit_table tab = *t;
+        onexit_table tab;
+        if (!tt_peek_copy(&tab, t, sizeof tab)) { pthread_mutex_unlock(&onexit_table_lock); return -1; }
         size_t alloc_cap = 0;
         if (tab.first) {
             auto it = onexit_table_bufs.find((uintptr_t)tab.first);
@@ -635,22 +661,26 @@ static CDECL int tt__execute_onexit_table(onexit_table *t)
             return -1;
         }
         if (!tab.first || tab.last == tab.first) {
+            onexit_table empty = { NULL, NULL, NULL };
+            if (!tt_poke_copy(t, &empty, sizeof empty)) { pthread_mutex_unlock(&onexit_table_lock); return -1; }
             vfn *buf = tab.first;
             if (buf) onexit_table_bufs.erase((uintptr_t)buf);
-            t->first = t->last = t->end = NULL;
             pthread_mutex_unlock(&onexit_table_lock);
             free(buf);
             return 0;
         }
         vfn *slot = tab.last - 1;
-        if (!tt_mem_readable(slot, sizeof(vfn))) {
+        vfn f = nullptr;
+        if (!tt_peek_copy(&f, slot, sizeof f)) {
             pthread_mutex_unlock(&onexit_table_lock);
             return -1;
         }
-        vfn f = *slot;
-        t->last = slot;
+        if (!tt_poke_copy(&t->last, &slot, sizeof slot)) {
+            pthread_mutex_unlock(&onexit_table_lock);
+            return -1;
+        }
         pthread_mutex_unlock(&onexit_table_lock);
-        if (f) f();
+        if (f && tt_code_callable((const void *)f)) { tt::AppCall app; f(); }
     }
 }
 static CDECL void tt__register_thread_local_exe_atexit_callback(tls_atexit_cb_t cb)
@@ -979,12 +1009,13 @@ typedef void (CDECL *purecall_t)(void);
 static purecall_t purecall_handler;
 static CDECL void __attribute__((noreturn)) tt__purecall(void)
 {
-    if (purecall_handler) purecall_handler();
+    purecall_t h = __atomic_load_n(&purecall_handler, __ATOMIC_ACQUIRE);
+    if (h && tt_code_callable((const void *)h)) { tt::AppCall app; h(); }
     tt_log("R6025: pure virtual function call\n");
     tt_exit_process(3);
 }
-static CDECL purecall_t tt__set_purecall_handler(purecall_t h) { purecall_t o = purecall_handler; purecall_handler = h; return o; }
-static CDECL purecall_t tt__get_purecall_handler(void) { return purecall_handler; }
+static CDECL purecall_t tt__set_purecall_handler(purecall_t h) { return __atomic_exchange_n(&purecall_handler, h, __ATOMIC_ACQ_REL); }
+static CDECL purecall_t tt__get_purecall_handler(void) { return __atomic_load_n(&purecall_handler, __ATOMIC_ACQUIRE); }
 /* msvcr100-120 internals that vcruntime-style startup code imports when the DLL is served by Titania */
 static CDECL __attribute__((no_stack_protector)) void *tt__calloc_crt(size_t n, size_t s)
 {

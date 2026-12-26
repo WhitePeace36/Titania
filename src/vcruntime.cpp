@@ -10,6 +10,7 @@
  * from the vtable at obj + vfdelta, so classes whose vfptr is not at offset 0 cast correctly.
  */
 #include "titania.h"
+#include "util/code_ptr.h"
 #include "util/peek_len.h"
 #ifdef __x86_64__
 #include "cxx_throw.h"
@@ -1514,9 +1515,19 @@ static CDECL void tt___std_exception_copy(const exception_data *src, exception_d
 {
     if (!src || !dst) return;
     if (src->do_free && src->what) {
+        static const bool hooks_on = [] { const char *h = getenv("TITANIA_TEST_HOOKS"); return h && !strcmp(h, "1"); }();
+        bool fail_oom = false;
+        if (__builtin_expect(hooks_on, 0)) {
+            char b[4];
+            auto get_env = (DWORD (WINAPI *)(const char *, char *, DWORD))tt_builtin_lookup("kernel32", "GetEnvironmentVariableA");
+            fail_oom = getenv("TITANIA_TEST_VCRT_OOM") != nullptr || (get_env && get_env("TITANIA_TEST_VCRT_OOM", b, sizeof b) != 0);
+        }
         size_t n = strlen(src->what) + 1;
-        char *s = (char *)TT_BUILTIN_CDECL("msvcrt", malloc, void *, size_t)(n);
+        char *s = __builtin_expect(fail_oom, 0) ? nullptr : (char *)TT_BUILTIN_CDECL("msvcrt", malloc, void *, size_t)(n);
         if (s) { memcpy(s, src->what, n); dst->what = s; dst->do_free = true; return; }
+        dst->what = nullptr;
+        dst->do_free = false;
+        return;
     }
     dst->what = src->what;
     dst->do_free = false;
@@ -1530,9 +1541,14 @@ static CDECL void tt___std_exception_destroy(exception_data *d)
 static CDECL void __attribute__((noreturn)) tt___std_terminate(void) { terminate_now(); }
 typedef void (CDECL *unexpected_t)(void);
 static unexpected_t unexpected_handler;
-static CDECL unexpected_t tt_set_unexpected(unexpected_t h) { unexpected_t o = unexpected_handler; unexpected_handler = h; return o; }
-static CDECL unexpected_t tt__get_unexpected(void) { return unexpected_handler; }
-static CDECL void tt_unexpected(void) { if (unexpected_handler) unexpected_handler(); terminate_now(); }
+static CDECL unexpected_t tt_set_unexpected(unexpected_t h) { return __atomic_exchange_n(&unexpected_handler, h, __ATOMIC_ACQ_REL); }
+static CDECL unexpected_t tt__get_unexpected(void) { return __atomic_load_n(&unexpected_handler, __ATOMIC_ACQUIRE); }
+static CDECL void tt_unexpected(void)
+{
+    unexpected_t h = __atomic_load_n(&unexpected_handler, __ATOMIC_ACQUIRE);
+    if (h && tt_code_callable((const void *)h)) { tt::AppCall app; h(); }
+    terminate_now();
+}
 static void *winrt_oom_callback;
 static CDECL void *tt__SetWinRTOutOfMemoryExceptionCallback(void *cb) { void *o = winrt_oom_callback; winrt_oom_callback = cb; return o; }
 static CDECL void tt___telemetry_main_invoke_trigger(void *mod) { (void)mod; }

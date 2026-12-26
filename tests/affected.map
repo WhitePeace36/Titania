@@ -14299,3 +14299,15 @@ src/ole32_ext.cpp                    ^test_h14j_ole32_1440\b
 src/oleclip.cpp                      ^test_h14j_ole32_1440\b
 src/oledrag.cpp                      ^test_h14j_ole32_1440\b
 tests/test_h14j_ole32_1440.c         ^test_h14j_ole32_1440\b
+# test_h14i_crt_1440: Hunt-14 P4C CRT/EH (H14I-5..8, CRTR-14/16, EHR-12/16, H14I-17..24, H14I-38..40)
+src/msvcrt.cpp                       ^test_h14i_crt_1440\b
+src/msvcrt_str.cpp                   ^test_h14i_crt_1440\b
+src/msvcrt_io.cpp                    ^test_h14i_crt_1440\b
+src/msvcrt_file.cpp                  ^test_h14i_crt_1440\b
+src/msvcrt_extra.cpp                 ^test_h14i_crt_1440\b
+src/msvcrt_mbcs.cpp                  ^test_h14i_crt_1440\b
+src/msvcrt_eh32.cpp                  ^test_h14i_crt_1440\b
+src/crt_c99.cpp                      ^test_h14i_crt_1440\b
+src/vcruntime.cpp                    ^test_h14i_crt_1440\b
+src/cxx_eh64.cpp                     ^test_h14i_crt_1440\b
+tests/test_h14i_crt_1440.c           ^test_h14i_crt_1440\b

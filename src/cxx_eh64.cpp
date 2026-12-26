@@ -422,7 +422,6 @@ void *WINAPI call_catch_block(EXCEPTION_RECORD *rec)
     e.at = at; e.start_level = (int)rec->ExceptionInformation[3]; e.catch_level = fh4 ? (int)rec->ExceptionInformation[2] : 0;
     e.rethrown = false; e.fh4 = fh4;
     set_current();
-    eh_tls.processing_throw--;
     void *ret = tt_cxx_call_funclet((void *)rec->ExceptionInformation[5], frame, nullptr, (void *)rec->ExceptionInformation[5], tt_eh_low(), false);
     catch_done(at);
     set_current();
@@ -485,7 +484,7 @@ int ip_to_state3(const cxx_function_descr *d, ULONG64 ip, ULONG64 base, size_t m
     }
     return st;
 }
-void local_unwind3(ULONG64 frame, DISPATCHER_CONTEXT *dc, const cxx_function_descr *d, int last, size_t mod_sz)
+[[gnu::noinline]] void local_unwind3(ULONG64 frame, DISPATCHER_CONTEXT *dc, const cxx_function_descr *d, int last, size_t mod_sz)
 {
     int *help = (int *)(frame + d->unwind_help);
     if (!tt_mem_writable(help, sizeof(int))) terminate_now();
@@ -532,49 +531,55 @@ void find_catch3(EXCEPTION_RECORD *rec, CONTEXT *ctx, ULONG64 frame, DISPATCHER_
     int *help = (int *)(orig_frame + d->unwind_help);
     if (!tt_mem_writable(help, 2 * sizeof(int))) return;
     if (level > help[1]) help[0] = help[1] = level; else level = help[1];
-    eh_tls.processing_throw++;
-    for (UINT i = 0; i < d->tryblock_count; i++) {
-        tryblock_info t = {};
-        if (!peek_val(&tb[i], &t)) break;
-        if (level < t.start_level || level > t.end_level) continue;
-        if (has_in_catch && (t.start_level <= in_catch_buf.end_level || t.end_level > in_catch_buf.catch_level)) continue;
-        if (!t.catchblock_count || !t.catchblock || t.catchblock_count > (1u << 16) ||
-            !rva_ok(base, mod_sz, t.catchblock, (uint64_t)t.catchblock_count * sizeof(catchblock_info)))
-            continue;
-        const catchblock_info *cb = rva<catchblock_info>(base, t.catchblock);
-        for (UINT j = 0; j < t.catchblock_count; j++) {
-            catchblock_info cbv = {};
-            if (!peek_val(&cb[j], &cbv)) break;
-            if (info) {
-                const type_info_ *cti = nullptr;
-                if (cbv.type_info) {
-                    if (!rva_ok(base, mod_sz, cbv.type_info, offsetof(type_info_, mangled) + 1)) continue;
-                    cti = rva<type_info_>(base, cbv.type_info);
-                }
-                const cxx_type_info *ty = find_caught_type(info, exc_base, cti, cbv.flags);
-                if (!ty) continue;
-                uint8_t m0 = 0;
-                if (cti && tt_peek_u8(&cti->mangled[0], &m0) && m0 && cbv.offset) copy_exception(object, (void **)(orig_frame + cbv.offset), cbv.flags, ty, exc_base);
-            } else if (cbv.type_info) continue;                          /* not a C++ exception: catch (...) only */
-            if (!cbv.handler || !rva_ok(base, mod_sz, cbv.handler, 1)) continue;
-            EXCEPTION_RECORD cr = {};
-            cr.ExceptionCode = STATUS_UNWIND_CONSOLIDATE;
-            cr.ExceptionFlags = 1 /* EXCEPTION_NONCONTINUABLE */;
-            cr.NumberParameters = 11;
-            cr.ExceptionInformation[0] = (ULONG_PTR)call_catch_block;
-            cr.ExceptionInformation[1] = orig_frame;
-            cr.ExceptionInformation[2] = (ULONG_PTR)d_guest;
-            cr.ExceptionInformation[3] = (ULONG_PTR)(LONG_PTR)t.start_level;
-            cr.ExceptionInformation[5] = (ULONG_PTR)rva<void>(base, cbv.handler);
-            cr.ExceptionInformation[6] = (ULONG_PTR)rec;                    /* programs expect the record here */
-            cr.ExceptionInformation[7] = (ULONG_PTR)ctx;
-            cr.ExceptionInformation[9] = frame;
-            cr.ExceptionInformation[10] = CB_FH3;
-            *tt_eh_low() = 1;   /* no more calls into the program from here */
-            call_unwind_ex((void *)frame, (void *)dc->ControlPc, &cr, nullptr /* our own RtlUnwindEx: 1.2 KB of stack less */);
+    {
+        tt::UnwindUndo undo(nullptr, [](void *) { if (eh_tls.processing_throw > 0) eh_tls.processing_throw--; });
+        eh_tls.processing_throw++;
+        for (UINT i = 0; i < d->tryblock_count; i++) {
+            tryblock_info t = {};
+            if (!peek_val(&tb[i], &t)) break;
+            if (level < t.start_level || level > t.end_level) continue;
+            if (has_in_catch && (t.start_level <= in_catch_buf.end_level || t.end_level > in_catch_buf.catch_level)) continue;
+            if (!t.catchblock_count || !t.catchblock || t.catchblock_count > (1u << 16) ||
+                !rva_ok(base, mod_sz, t.catchblock, (uint64_t)t.catchblock_count * sizeof(catchblock_info)))
+                continue;
+            const catchblock_info *cb = rva<catchblock_info>(base, t.catchblock);
+            for (UINT j = 0; j < t.catchblock_count; j++) {
+                catchblock_info cbv = {};
+                if (!peek_val(&cb[j], &cbv)) break;
+                if (info) {
+                    const type_info_ *cti = nullptr;
+                    if (cbv.type_info) {
+                        if (!rva_ok(base, mod_sz, cbv.type_info, offsetof(type_info_, mangled) + 1)) continue;
+                        cti = rva<type_info_>(base, cbv.type_info);
+                    }
+                    const cxx_type_info *ty = find_caught_type(info, exc_base, cti, cbv.flags);
+                    if (!ty) continue;
+                    uint8_t m0 = 0;
+                    if (cti && tt_peek_u8(&cti->mangled[0], &m0) && m0 && cbv.offset) copy_exception(object, (void **)(orig_frame + cbv.offset), cbv.flags, ty, exc_base);
+                } else if (cbv.type_info) continue;                          /* not a C++ exception: catch (...) only */
+                if (!cbv.handler || !rva_ok(base, mod_sz, cbv.handler, 1)) continue;
+                EXCEPTION_RECORD cr = {};
+                cr.ExceptionCode = STATUS_UNWIND_CONSOLIDATE;
+                cr.ExceptionFlags = 1 /* EXCEPTION_NONCONTINUABLE */;
+                cr.NumberParameters = 11;
+                cr.ExceptionInformation[0] = (ULONG_PTR)call_catch_block;
+                cr.ExceptionInformation[1] = orig_frame;
+                cr.ExceptionInformation[2] = (ULONG_PTR)d_guest;
+                cr.ExceptionInformation[3] = (ULONG_PTR)(LONG_PTR)t.start_level;
+                cr.ExceptionInformation[5] = (ULONG_PTR)rva<void>(base, cbv.handler);
+                cr.ExceptionInformation[6] = (ULONG_PTR)rec;                    /* programs expect the record here */
+                cr.ExceptionInformation[7] = (ULONG_PTR)ctx;
+                cr.ExceptionInformation[9] = frame;
+                cr.ExceptionInformation[10] = CB_FH3;
+                undo.end();
+                if (eh_tls.processing_throw > 0) eh_tls.processing_throw--;
+                *tt_eh_low() = 1;   /* no more calls into the program from here */
+                call_unwind_ex((void *)frame, (void *)dc->ControlPc, &cr, nullptr /* our own RtlUnwindEx: 1.2 KB of stack less */);
+                return;
+            }
         }
     }
-    eh_tls.processing_throw--;
+    if (eh_tls.processing_throw > 0) eh_tls.processing_throw--;
 }
 EXCEPTION_DISPOSITION frame_handler3(EXCEPTION_RECORD *rec, ULONG64 frame, CONTEXT *ctx, DISPATCHER_CONTEXT *dc)
 {
@@ -625,18 +630,15 @@ EXCEPTION_DISPOSITION frame_handler3(EXCEPTION_RECORD *rec, ULONG64 frame, CONTE
         }
     }
     if (rec->ExceptionFlags & (EXCEPTION_UNWINDING | EXCEPTION_EXIT_UNWIND)) {
-        /* destructors run by an unwind see __uncaught_exception TRUE, also for __except and longjmp unwinds
-         * (bug: only a C++ catch counted); find_catch3 counts the throw of its own consolidated unwind */
-        bool count = !is_consolidate(rec, CB_FH3);
-        int last = (rec->ExceptionFlags & EXCEPTION_TARGET_UNWIND) ? (count ? level : (int)rec->ExceptionInformation[3]) : unwind_level;
-        if (count) {
-            {
-                tt::UnwindUndo undo(nullptr, [](void *) { if (eh_tls.processing_throw > 0) eh_tls.processing_throw--; });
-                eh_tls.processing_throw++;
-                local_unwind3(orig_frame, dc, d, last, mod_sz);
-            }
-            if (eh_tls.processing_throw > 0) eh_tls.processing_throw--;
-        } else local_unwind3(orig_frame, dc, d, last, mod_sz);
+        /* destructors run by any unwind (including consolidated) count processing_throw with UnwindUndo so SEH/longjmp escape cannot leak */
+        bool consol = is_consolidate(rec, CB_FH3);
+        int last = (rec->ExceptionFlags & EXCEPTION_TARGET_UNWIND) ? (consol ? (int)rec->ExceptionInformation[3] : level) : unwind_level;
+        {
+            tt::UnwindUndo undo(nullptr, [](void *) { if (eh_tls.processing_throw > 0) eh_tls.processing_throw--; });
+            eh_tls.processing_throw++;
+            local_unwind3(orig_frame, dc, d, last, mod_sz);
+        }
+        if (eh_tls.processing_throw > 0) eh_tls.processing_throw--;
         return ExceptionContinueSearch;
     }
     if (d->tryblock_count) {
@@ -771,7 +773,7 @@ int ip_to_state4(const descr4 *d, DISPATCHER_CONTEXT *dc, ULONG64 ip, size_t mod
 }
 /* FH4 has no state slot in the frame: the progress of an unwind is kept in dc->ScopeIndex (position in the unwind
  * map + 2), which a collided unwind (a destructor raised) hands back, so it goes on after that destructor */
-void local_unwind4(ULONG64 frame, DISPATCHER_CONTEXT *dc, const descr4 *d, int level, int last, bool collided, size_t mod_sz)
+[[gnu::noinline]] void local_unwind4(ULONG64 frame, DISPATCHER_CONTEXT *dc, const descr4 *d, int level, int last, bool collided, size_t mod_sz)
 {
     bool resume = collided && dc->ScopeIndex;
     if (!resume) {
@@ -822,50 +824,56 @@ void find_catch4(EXCEPTION_RECORD *rec, CONTEXT *ctx, ULONG64 frame, DISPATCHER_
     if (!dc->FunctionEntry || !tt_peek_u32(&dc->FunctionEntry->BeginAddress, &fn_beg)) return;
     if (!d->tryblock_count || d->tryblock_count > (1u << 16) || !rva_ok(base, mod_sz, d->tryblock_map, 1)) return;
     if (level == -2) level = ip_to_state4(d, dc, dc->ControlPc, mod_sz);
-    eh_tls.processing_throw++;
-    const BYTE *tm = rva<BYTE>(base, d->tryblock_map);
-    const BYTE *end = mod_sz ? (const BYTE *)(base + mod_sz) : nullptr;
-    for (UINT i = 0; i < d->tryblock_count; i++) {
-        try4 t;
-        if (!read_try4(&tm, end, &t, base, mod_sz)) break;
-        if (level < t.start_level || level > t.end_level) continue;
-        if (!t.catchblock_count || !t.catchblock || !rva_ok(base, mod_sz, t.catchblock, 1)) continue;
-        const BYTE *cbp = rva<BYTE>(base, t.catchblock);
-        for (UINT j = 0; j < t.catchblock_count; j++) {
-            catch4 c;
-            if (!read_catch4(&cbp, end, &c, fn_beg)) break;
-            if (info) {
-                const type_info_ *cti = nullptr;
-                if (c.type_info) {
-                    if (!rva_ok(base, mod_sz, c.type_info, offsetof(type_info_, mangled) + 1)) continue;
-                    cti = rva<type_info_>(base, c.type_info);
-                }
-                const cxx_type_info *ty = find_caught_type(info, exc_base, cti, c.flags);
-                if (!ty) continue;
-                uint8_t m0 = 0;
-                if (cti && tt_peek_u8(&cti->mangled[0], &m0) && m0 && c.offset) copy_exception((void *)rec->ExceptionInformation[1], (void **)(orig_frame + c.offset), c.flags, ty, exc_base);
-            } else if (c.type_info) continue;
-            if (!c.handler || !rva_ok(base, mod_sz, c.handler, 1)) continue;
-            EXCEPTION_RECORD cr = {};
-            cr.ExceptionCode = STATUS_UNWIND_CONSOLIDATE;
-            cr.ExceptionFlags = 1;
-            cr.NumberParameters = 11;
-            cr.ExceptionInformation[0] = (ULONG_PTR)call_catch_block;
-            cr.ExceptionInformation[1] = orig_frame;
-            cr.ExceptionInformation[2] = (ULONG_PTR)(LONG_PTR)t.catch_level;
-            cr.ExceptionInformation[3] = (ULONG_PTR)(LONG_PTR)t.start_level;
-            cr.ExceptionInformation[4] = c.ret_addr[1] ? (ULONG_PTR)rva<void>(base, c.ret_addr[1]) : 0;
-            cr.ExceptionInformation[5] = (ULONG_PTR)rva<void>(base, c.handler);
-            cr.ExceptionInformation[6] = (ULONG_PTR)rec;
-            cr.ExceptionInformation[7] = (ULONG_PTR)ctx;
-            cr.ExceptionInformation[8] = c.ret_addr[0] ? (ULONG_PTR)rva<void>(base, c.ret_addr[0]) : 0;
-            cr.ExceptionInformation[9] = frame;
-            cr.ExceptionInformation[10] = CB_FH4;
-            *tt_eh_low() = 1;   /* no more calls into the program from here */
-            call_unwind_ex((void *)frame, (void *)dc->ControlPc, &cr, nullptr /* our own RtlUnwindEx: 1.2 KB of stack less */);
+    {
+        tt::UnwindUndo undo(nullptr, [](void *) { if (eh_tls.processing_throw > 0) eh_tls.processing_throw--; });
+        eh_tls.processing_throw++;
+        const BYTE *tm = rva<BYTE>(base, d->tryblock_map);
+        const BYTE *end = mod_sz ? (const BYTE *)(base + mod_sz) : nullptr;
+        for (UINT i = 0; i < d->tryblock_count; i++) {
+            try4 t;
+            if (!read_try4(&tm, end, &t, base, mod_sz)) break;
+            if (level < t.start_level || level > t.end_level) continue;
+            if (!t.catchblock_count || !t.catchblock || !rva_ok(base, mod_sz, t.catchblock, 1)) continue;
+            const BYTE *cbp = rva<BYTE>(base, t.catchblock);
+            for (UINT j = 0; j < t.catchblock_count; j++) {
+                catch4 c;
+                if (!read_catch4(&cbp, end, &c, fn_beg)) break;
+                if (info) {
+                    const type_info_ *cti = nullptr;
+                    if (c.type_info) {
+                        if (!rva_ok(base, mod_sz, c.type_info, offsetof(type_info_, mangled) + 1)) continue;
+                        cti = rva<type_info_>(base, c.type_info);
+                    }
+                    const cxx_type_info *ty = find_caught_type(info, exc_base, cti, c.flags);
+                    if (!ty) continue;
+                    uint8_t m0 = 0;
+                    if (cti && tt_peek_u8(&cti->mangled[0], &m0) && m0 && c.offset) copy_exception((void *)rec->ExceptionInformation[1], (void **)(orig_frame + c.offset), c.flags, ty, exc_base);
+                } else if (c.type_info) continue;
+                if (!c.handler || !rva_ok(base, mod_sz, c.handler, 1)) continue;
+                EXCEPTION_RECORD cr = {};
+                cr.ExceptionCode = STATUS_UNWIND_CONSOLIDATE;
+                cr.ExceptionFlags = 1;
+                cr.NumberParameters = 11;
+                cr.ExceptionInformation[0] = (ULONG_PTR)call_catch_block;
+                cr.ExceptionInformation[1] = orig_frame;
+                cr.ExceptionInformation[2] = (ULONG_PTR)(LONG_PTR)t.catch_level;
+                cr.ExceptionInformation[3] = (ULONG_PTR)(LONG_PTR)t.start_level;
+                cr.ExceptionInformation[4] = c.ret_addr[1] ? (ULONG_PTR)rva<void>(base, c.ret_addr[1]) : 0;
+                cr.ExceptionInformation[5] = (ULONG_PTR)rva<void>(base, c.handler);
+                cr.ExceptionInformation[6] = (ULONG_PTR)rec;
+                cr.ExceptionInformation[7] = (ULONG_PTR)ctx;
+                cr.ExceptionInformation[8] = c.ret_addr[0] ? (ULONG_PTR)rva<void>(base, c.ret_addr[0]) : 0;
+                cr.ExceptionInformation[9] = frame;
+                cr.ExceptionInformation[10] = CB_FH4;
+                undo.end();
+                if (eh_tls.processing_throw > 0) eh_tls.processing_throw--;
+                *tt_eh_low() = 1;   /* no more calls into the program from here */
+                call_unwind_ex((void *)frame, (void *)dc->ControlPc, &cr, nullptr /* our own RtlUnwindEx: 1.2 KB of stack less */);
+                return;
+            }
         }
     }
-    eh_tls.processing_throw--;
+    if (eh_tls.processing_throw > 0) eh_tls.processing_throw--;
 }
 bool parse_descr4(DISPATCHER_CONTEXT *dc, descr4 *d, size_t mod_sz)
 {
@@ -934,21 +942,18 @@ EXCEPTION_DISPOSITION frame_handler4(EXCEPTION_RECORD *rec, ULONG64 frame, CONTE
     if ((d.header & F4_EHS) && rec->ExceptionCode != CXX_EXCEPTION && !is_consolidate(rec, CB_FH4) && rec->ExceptionCode != STATUS_LONGJUMP)
         return ExceptionContinueSearch;
     if (rec->ExceptionFlags & (EXCEPTION_UNWINDING | EXCEPTION_EXIT_UNWIND)) {
-        bool count = !is_consolidate(rec, CB_FH4);
         int last = -1;
         if ((rec->ExceptionFlags & EXCEPTION_TARGET_UNWIND) && is_consolidate(rec, CB_FH4)) last = (int)rec->ExceptionInformation[3];
         else if ((rec->ExceptionFlags & EXCEPTION_TARGET_UNWIND) && rec->ExceptionCode == STATUS_LONGJUMP) {
             DISPATCHER_CONTEXT t = *dc; t.ControlPc = dc->TargetIp;
             last = ip_to_state4(&d, &t, dc->TargetIp, mod_sz);
         }
-        if (count) {
-            {
-                tt::UnwindUndo undo(nullptr, [](void *) { if (eh_tls.processing_throw > 0) eh_tls.processing_throw--; });
-                eh_tls.processing_throw++;
-                local_unwind4(orig_frame, dc, &d, level, last, rec->ExceptionFlags & EXCEPTION_COLLIDED_UNWIND, mod_sz);
-            }
-            if (eh_tls.processing_throw > 0) eh_tls.processing_throw--;
-        } else local_unwind4(orig_frame, dc, &d, level, last, rec->ExceptionFlags & EXCEPTION_COLLIDED_UNWIND, mod_sz);
+        {
+            tt::UnwindUndo undo(nullptr, [](void *) { if (eh_tls.processing_throw > 0) eh_tls.processing_throw--; });
+            eh_tls.processing_throw++;
+            local_unwind4(orig_frame, dc, &d, level, last, rec->ExceptionFlags & EXCEPTION_COLLIDED_UNWIND, mod_sz);
+        }
+        if (eh_tls.processing_throw > 0) eh_tls.processing_throw--;
         return ExceptionContinueSearch;
     }
     if (!d.tryblock_map) {

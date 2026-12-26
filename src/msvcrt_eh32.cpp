@@ -28,6 +28,7 @@
 #ifndef __x86_64__
 #include "titania.h"
 #include "com.h"
+#include "util/guest_copy.h"
 #include "util/same_stack.h"
 #include "util/unwind_undo.h"
 #include <sys/mman.h>
@@ -271,13 +272,27 @@ static bool is_cxx(const EXCEPTION_RECORD *rec)
 }
 static const cxx_type_info *find_caught_type(const cxx_exception_type *exc, const catchblock_info *cb)
 {
-    for (UINT i = 0; i < exc->type_info_table->count; i++) {
-        const cxx_type_info *t = exc->type_info_table->info[i];
+    cxx_exception_type ev = {};
+    if (!exc || !tt_peek_copy(&ev, exc, sizeof ev) || !ev.type_info_table) return NULL;
+    UINT count = 0;
+    if (!tt_peek_copy(&count, &ev.type_info_table->count, sizeof count) || count > 4096) return NULL;
+    for (UINT i = 0; i < count; i++) {
+        const cxx_type_info *t = NULL;
+        if (!tt_peek_copy(&t, &ev.type_info_table->info[i], sizeof t) || !t) continue;
+        cxx_type_info tv = {};
+        if (!tt_peek_copy(&tv, t, sizeof tv)) continue;
         if (!cb->type_info) return t;   /* catch(...) */
-        if (cb->type_info != t->type_info && strcmp(cb->type_info->mangled, t->type_info->mangled)) continue;
+        if (!tv.type_info) continue;
+        if (cb->type_info != tv.type_info) {
+            size_t l1 = 0, l2 = 0;
+            if (!tt_safe_cstrnlen(tv.type_info->mangled, 4096, &l1) ||
+                !tt_safe_cstrnlen(cb->type_info->mangled, 4096, &l2) ||
+                l1 != l2 || memcmp(cb->type_info->mangled, tv.type_info->mangled, l1))
+                continue;
+        }
         /* a const/volatile object cannot bind to a less qualified catch */
-        if ((cb->flags & TYPE_FLAG_CONST) < (exc->flags & TYPE_FLAG_CONST)) continue;
-        if ((cb->flags & TYPE_FLAG_VOLATILE) < (exc->flags & TYPE_FLAG_VOLATILE)) continue;
+        if ((cb->flags & TYPE_FLAG_CONST) < (ev.flags & TYPE_FLAG_CONST)) continue;
+        if ((cb->flags & TYPE_FLAG_VOLATILE) < (ev.flags & TYPE_FLAG_VOLATILE)) continue;
         return t;
     }
     return NULL;
@@ -304,21 +319,26 @@ template <bool ANY, class F> static inline void guarded(F call)
     call();
     *chain_slot() = g.r.Next;   /* asked anew: the call may have switched fibers and gone on on another thread */
 }
-static void copy_exception(void *object, cxx_frame *f, const catchblock_info *cb, const cxx_type_info *t)
+static void copy_exception_to(void *object, void **dest, UINT flags, const cxx_type_info *t, bool use_guard)
 {
-    if (!cb->type_info || !cb->type_info->mangled[0] || !cb->offset) return;
-    void **dest = (void **)((char *)&f->ebp + cb->offset);
-    if (cb->flags & TYPE_FLAG_REFERENCE) *dest = get_this_pointer(&t->offsets, object);
+    if (flags & TYPE_FLAG_REFERENCE) *dest = get_this_pointer(&t->offsets, object);
     else if (t->flags & CLASS_IS_SIMPLE_TYPE) {
         memmove(dest, object, t->size);
         if (t->size == sizeof(void *)) *dest = get_this_pointer(&t->offsets, *dest);   /* a pointer: adjust to the base */
     } else if (t->copy_ctor) {
         void *src = get_this_pointer(&t->offsets, object);
-        guarded<true>([=] {
+        auto invoke = [=] {
             if (t->flags & CLASS_HAS_VIRTUAL_BASE_CLASS) ((copy_ctor_vb_t)t->copy_ctor)(dest, src, 1);
             else ((copy_ctor_t)t->copy_ctor)(dest, src);
-        });
+        };
+        if (use_guard) guarded<true>(invoke);
+        else invoke();
     } else memmove(dest, get_this_pointer(&t->offsets, object), t->size);
+}
+static void copy_exception(void *object, cxx_frame *f, const catchblock_info *cb, const cxx_type_info *t)
+{
+    if (!cb->type_info || !cb->type_info->mangled[0] || !cb->offset) return;
+    copy_exception_to(object, (void **)((char *)&f->ebp + cb->offset), cb->flags, t, true);
 }
 /* the per-thread active catch blocks, innermost last (as src/cxx_eh64.cpp). The records are copies: the
  * originals live in dispatch frames that a catch further out abandons (bug: the running catch kept a pointer
@@ -600,17 +620,19 @@ static CDECL BOOL tt___CxxDetectRethrow(EXCEPTION_POINTERS *ep)
 /* /EHa filters: does the exception match catch type 'ti' (NULL: any)? */
 static CDECL int tt___CxxExceptionFilter(EXCEPTION_POINTERS *ep, const type_info_ *ti, int flags, void **copy)
 {
-    if (!ep || !ep->ExceptionRecord || !is_cxx(ep->ExceptionRecord)) return 0;
-    const cxx_exception_type *exc = (const cxx_exception_type *)ep->ExceptionRecord->ExceptionInformation[2];
+    if (!ep || !ep->ExceptionRecord) return 0;
+    EXCEPTION_RECORD *rec = ep->ExceptionRecord;
+    if (rec->ExceptionCode == CXX_EXCEPTION && rec->NumberParameters == 3 &&
+        !rec->ExceptionInformation[1] && !rec->ExceptionInformation[2] && cdepth)
+        rec = &cstack[cdepth - 1].rec;
+    if (!is_cxx(rec)) return 0;
+    if (!ti) return 1;
+    const cxx_exception_type *exc = (const cxx_exception_type *)rec->ExceptionInformation[2];
     if (!exc) return 0;
     catchblock_info cb = { (UINT)flags, ti, 0, NULL };
     const cxx_type_info *t = find_caught_type(exc, &cb);
     if (!t) return 0;
-    if (copy && ti) {
-        void *obj = (void *)ep->ExceptionRecord->ExceptionInformation[1];
-        if (flags & TYPE_FLAG_REFERENCE) *copy = get_this_pointer(&t->offsets, obj);
-        else memmove(copy, get_this_pointer(&t->offsets, obj), t->size);
-    }
+    if (copy) copy_exception_to((void *)rec->ExceptionInformation[1], copy, (UINT)flags, t, false);
     return 1;   /* EXCEPTION_EXECUTE_HANDLER */
 }
 /* all of this belongs to the fiber (recorded for the translator: sweep299; bug, FSB-1 and EHR-3: it was the thread's, and a catch
@@ -706,7 +728,7 @@ static WINAPI void tt___CxxLongjmpUnwind(const jump_buffer32 *buf)
         if (e.frame == buf->Registration && (int)buf->TryLevel > e.end_level && (int)buf->TryLevel <= e.catch_level) crt_terminate();
     }
     catches_left(buf->Registration, (int)buf->TryLevel, (const cxx_function_descr *)buf->UnwindData[0]);   /* (bug, EMK-1: a jump out of a catch block into its own function left it to the next catch) */
-    cxx_local_unwind((cxx_frame *)buf->Registration, (const cxx_function_descr *)buf->UnwindData[0], (int)buf->TryLevel);
+    unwind_guarded((cxx_frame *)buf->Registration, (const cxx_function_descr *)buf->UnwindData[0], (int)buf->TryLevel);
 }
 static WINAPI void tt__seh_longjmp_unwind(const jump_buffer32 *buf)
 {
