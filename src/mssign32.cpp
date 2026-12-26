@@ -1829,24 +1829,37 @@ static WINAPI HRESULT tt_SignerCreateTimeStampRequest(
         pSubjectInfo->pSignerFileInfo && tt_mem_readable(pSubjectInfo->pSignerFileInfo, sizeof(SIGNER_FILE_INFO_))) {
         SIGNER_FILE_INFO_ *fi = pSubjectInfo->pSignerFileInfo;
         cr::SubjectFd sf;
+        struct OwnedFd { int fd = -1; ~OwnedFd() { if (fd >= 0) close(fd); } } owned;
+        int use_fd = -1;
+        uint64_t use_size = 0;
         if (fi->hFile && fi->hFile != (HANDLE)(intptr_t)-1) {
             if (!sf.open_handle(fi->hFile)) return hresult_from_err(ERROR_READ_FAULT_);
+            use_fd = sf.fd;
+            use_size = sf.size;
         } else if (fi->pwszFileName) {
             std::vector<WCHAR> wpath;
-            if (!read_safe_wstr(fi->pwszFileName, wpath) || wpath.size() <= 1 ||
-                !check_win_path_regular_nofollow(wpath.data()) || !sf.open_w(wpath.data()))
+            if (!read_safe_wstr(fi->pwszFileName, wpath) || wpath.size() <= 1)
                 return hresult_from_err(ERROR_FILE_NOT_FOUND_);
+            std::string u8 = w2u(wpath.data());
+            char *unix_path = tt_win_to_unix(u8.c_str());
+            if (!unix_path) return hresult_from_err(ERROR_FILE_NOT_FOUND_);
+            struct stat st{};
+            owned.fd = tt_open_regular_ro(unix_path, &st, true);
+            free(unix_path);
+            if (owned.fd < 0 || st.st_size < 0) return hresult_from_err(ERROR_FILE_NOT_FOUND_);
+            use_fd = owned.fd;
+            use_size = (uint64_t)st.st_size;
         } else {
             return (HRESULT)E_INVALIDARG_;
         }
-        if (is_pe_fd(sf.fd, sf.size)) {
-            if (!pe_signature_fd(sf.fd, sf.size, nullptr, nullptr, nullptr, &sig_buf) || !sig_buf.size())
+        if (is_pe_fd(use_fd, use_size)) {
+            if (!pe_signature_fd(use_fd, use_size, nullptr, nullptr, nullptr, &sig_buf) || !sig_buf.size())
                 return TRUST_E_NOSIGNATURE_HR;
             sig_ptr = (const unsigned char *)sig_buf.data();
             sig_len = sig_buf.size();
         } else {
             FileView fv;
-            if (!fv.map_fd(sf.fd) || !file_signature(fv, &sig_der) || sig_der.empty())
+            if (!fv.map_fd(use_fd) || !file_signature(fv, &sig_der) || sig_der.empty())
                 return TRUST_E_NOSIGNATURE_HR;
             sig_ptr = sig_der.data();
             sig_len = sig_der.size();

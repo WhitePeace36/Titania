@@ -215,6 +215,18 @@ static void test_fcap_mssign_wintrust(void)
             CHECK(hr == S_OK, "SignerCreateTimeStampRequest fill 130 MiB path hr=0x%lx", (unsigned long)hr);
             free(tsbuf);
         }
+        /* R1 #5: SignerCreateTimeStampRequest rejects symlink (single O_NOFOLLOW open, no TOCTOU) */
+        WCHAR pe130_lnk[MAX_PATH];
+        wsprintfW(pe130_lnk, L"%sp132_sign130_lnk_%lu.exe", tmp_dir, (unsigned long)GetCurrentProcessId());
+        DeleteFileW(pe130_lnk);
+        if (CreateSymbolicLinkW(pe130_lnk, pe130, 0x2 /* SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE */)) {
+            SIGNER_FILE_INFO_T filnk = { sizeof(filnk), pe130_lnk, NULL };
+            SIGNER_SUBJECT_INFO_T silnk = { sizeof(silnk), &idx, 1, { &filnk } };
+            DWORD tslen_lnk = 0;
+            HRESULT hr_lnk = pTsReq(&silnk, NULL, NULL, NULL, &tslen_lnk);
+            CHECK(hr_lnk != S_OK, "SignerCreateTimeStampRequest symlink rejected hr=0x%lx", (unsigned long)hr_lnk);
+            DeleteFileW(pe130_lnk);
+        }
 
         HANDLE hf130 = CreateFileW(pe130, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
         CHECK(hf130 != INVALID_HANDLE_VALUE, "open 130 MiB PE");
@@ -351,6 +363,33 @@ static void test_pipe_limits(void)
     }
     for (int i = 0; i < created; i++)
         if (hs[i] != INVALID_HANDLE_VALUE) CloseHandle(hs[i]);
+
+    /* R1 #3: dead-server recovery after >256 slots cleans up stale .ns.<chunk> slabs */
+    {
+        WCHAR cpname[128], exe[MAX_PATH], cmd[MAX_PATH + 192];
+        wsprintfW(cpname, L"\\\\.\\pipe\\titania_p132_crash_%lu", (unsigned long)GetCurrentProcessId());
+        GetModuleFileNameW(NULL, exe, MAX_PATH);
+        wsprintfW(cmd, L"\"%s\" --pipe-crash %s", exe, cpname);
+        STARTUPINFOW si;
+        PROCESS_INFORMATION pi;
+        memset(&si, 0, sizeof si); si.cb = sizeof si;
+        memset(&pi, 0, sizeof pi);
+        HANDLE ev = CreateEventW(NULL, TRUE, FALSE, L"Local\\TitaniaP132PipeCrashReady");
+        CHECK(ev && CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi), "spawn pipe-crash child");
+        if (pi.hProcess) {
+            CHECK(WaitForSingleObject(ev, 5000) == WAIT_OBJECT_0, "wait pipe-crash child 270 slots ready");
+            TerminateProcess(pi.hProcess, 1);
+            WaitForSingleObject(pi.hProcess, 5000);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            /* Recover dead pipe with 1 instance and close -> ns_unlink_files must unlink stale .ns.1 too */
+            HANDLE hrec = CreateNamedPipeW(cpname, PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                                           PIPE_UNLIMITED_INSTANCES, 4096, 4096, 0, NULL);
+            CHECK(hrec != INVALID_HANDLE_VALUE, "recover dead >256-slot pipe");
+            if (hrec != INVALID_HANDLE_VALUE) CloseHandle(hrec);
+        }
+        if (ev) CloseHandle(ev);
+    }
 
     /* 2b. >64 MiB overlapped WriteFile (old PIPE_PW_MAX_BYTES = 64 MiB) */
     WCHAR bpname[128];
@@ -701,6 +740,19 @@ static void test_registry_limits_and_inherit(void)
             RegCloseKey(hk0);
         }
 
+        /* R1 #4: RegCreateKeyExW with SACL-denied SD + bInheritHandle=TRUE must fail with NULL *out */
+        {
+            SECURITY_DESCRIPTOR sd;
+            InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION);
+            SetSecurityDescriptorSacl(&sd, TRUE, NULL, FALSE);
+            SECURITY_ATTRIBUTES sa_sacl = { sizeof(sa_sacl), &sd, TRUE };
+            HKEY hks = (HKEY)(uintptr_t)0xDEAD;
+            LONG rs = RegCreateKeyExW(hk, L"SaclDenied", 0, NULL, 0, KEY_ALL_ACCESS, &sa_sacl, &hks, NULL);
+            CHECK(rs == ERROR_ACCESS_DENIED && hks == NULL,
+                  "RegCreateKeyExW SACL denied + inherit rs=%ld hks=%p", (long)rs, (void *)hks);
+            RegDeleteKeyW(hk, L"SaclDenied");
+        }
+
         /* 4 MiB REG_BINARY round-trip (exercises streaming 64 KiB log write) */
         const DWORD bsz = 4u * 1024u * 1024u;
         BYTE *bbuf = (BYTE *)VirtualAlloc(NULL, bsz, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
@@ -875,6 +927,19 @@ int main(int argc, char **argv)
 {
     if (argc > 1 && strcmp(argv[1], "--child") == 0) {
         Sleep(10000);
+        return 0;
+    }
+    if (argc > 2 && strcmp(argv[1], "--pipe-crash") == 0) {
+        WCHAR wpn[128];
+        MultiByteToWideChar(CP_ACP, 0, argv[2], -1, wpn, 128);
+        HANDLE hs[270];
+        for (int i = 0; i < 270; i++)
+            hs[i] = CreateNamedPipeW(wpn, PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                                     PIPE_UNLIMITED_INSTANCES, 4096, 4096, 0, NULL);
+        HANDLE ev = OpenEventW(EVENT_MODIFY_STATE, FALSE, L"Local\\TitaniaP132PipeCrashReady");
+        if (ev) { SetEvent(ev); CloseHandle(ev); }
+        Sleep(30000);
+        (void)hs;
         return 0;
     }
     test_fcap_mssign_wintrust();

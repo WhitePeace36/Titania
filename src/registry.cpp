@@ -1381,9 +1381,9 @@ bool parse_sd(const char *p, std::vector<uint8_t> &sd, bool *dyn)
  * Lutris rewrites user.reg in Wine's format before each launch (lutris/util/wine/registry.py) and keeps those
  * verbatim, but drops the file header and fails on any other line starting with '@'. epoch (the root key of a
  * hive snapshot): "#titania-epoch=N", so the log still matches the snapshot after such a rewrite. */
-void write_key(FILE *f, Key *k, const u16 &path, bool keep_vol = false, uint64_t epoch = 0)
+bool write_key(FILE *f, Key *k, const u16 &path, bool keep_vol = false, uint64_t epoch = 0)
 {
-    if (k->builtin || (k->vol && !(keep_vol && k->mounted))) return;   /* builtin / volatile keys (and their subkeys) */
+    if (k->builtin || (k->vol && !(keep_vol && k->mounted))) return true;   /* builtin / volatile keys (and their subkeys) */
     ensure_values(k);
     if (epoch || !k->values.empty() || k->children.empty() || !k->sd.empty() || !k->cls.empty() || k->link) {
         fprintf(f, "\n[%s] %llu\n", escape(path).c_str(), (unsigned long long)k->write_time);
@@ -1394,11 +1394,15 @@ void write_key(FILE *f, Key *k, const u16 &path, bool keep_vol = false, uint64_t
         for (const Value *v : in_order(k->values)) {
             fprintf(f, "\"%s\"=", escape(v->name).c_str());
             if (!write_value_text_chunked(*v, true, [&](const char *p, size_t n) { return fwrite(p, 1, n, f) == n; }))
-                fputc('\n', f);   /* ferror(f) checked by caller */
-            else fputc('\n', f);
+                return false;
+            if (fputc('\n', f) == EOF) return false;
         }
+        if (ferror(f)) return false;
     }
-    for (auto &c : k->children) write_key(f, c.second, path.empty() ? c.second->name : path + u"\\" + c.second->name, keep_vol);
+    for (auto &c : k->children)
+        if (!write_key(f, c.second, path.empty() ? c.second->name : path + u"\\" + c.second->name, keep_vol))
+            return false;
+    return true;
 }
 
 /* one log record per line: C vol time "path" | S time "path" "name"=value | V time "path" "name" |
@@ -2639,12 +2643,13 @@ LONG flush_pending(int hive)
                 std::string pre = head + escape(ps.path) + "\" \"" + escape(ps.val->name) + "\"=";
                 if (!write_all(h.log_fd, pre)) { err = errno; break; }
                 total_written += (off_t)pre.size();
+                int werr = 0;
                 bool wok = write_value_text_chunked(*ps.val, false, [&](const char *p, size_t n) {
-                    if (!tt_write_all_fd(h.log_fd, p, n)) return false;
+                    if (!tt_write_all_fd(h.log_fd, p, n)) { werr = errno ? errno : EIO; return false; }
                     total_written += (off_t)n;
                     return true;
                 });
-                if (!wok) { err = errno ? errno : ENOMEM; break; }
+                if (!wok) { err = werr ? werr : ENOMEM; break; }
                 if (!tt_write_all_fd(h.log_fd, "\n", 1)) { err = errno; break; }
                 total_written += 1;
             }
@@ -2747,8 +2752,7 @@ bool compact(int hive)
         /* "#arch=": Wine's line, which Lutris reads (cabinstall: where a cab's DLLs go) and keeps when it rewrites
          * user.reg; a Titania prefix is always Wine's win64 layout (system32 64-bit, SysWOW64 32-bit) */
         fprintf(f, "TITANIA REGISTRY 1 %llu\n\n#arch=win64\n", (unsigned long long)epoch);
-        write_key(f, &fresh, u16(), false, epoch);
-        ok = !ferror(f) && !fflush(f);
+        ok = write_key(f, &fresh, u16(), false, epoch) && !ferror(f) && !fflush(f);
         ok = !fclose(f) && ok;
     }
     /* the new log: this epoch, and the volatile keys */
@@ -9018,7 +9022,7 @@ static LONG create_key_sa(HANDLE k, const char16_t *sub, const u16 &cls, DWORD o
     std::vector<uint8_t> init_sd;
     bool init_sd_dyn = false;
     bool has_sd = sa_p && tt_key_creation_sd(sa_p, &init_sd, &init_sd_dyn);
-    const bool inherit = sa_p && tt_sa_inherit(sa_p);
+    const bool inherit = !denied && sa_p && tt_sa_inherit(sa_p);
     HANDLE h = NULL;
     LONG r = open_key(k, sub, true, &h, denied ? NULL : disp, opt, sam, has_sd ? &init_sd : nullptr, init_sd_dyn, &cls, inherit);
     if (denied && !r) { tt_RegCloseKey(h); *out = NULL; return ERROR_ACCESS_DENIED; }

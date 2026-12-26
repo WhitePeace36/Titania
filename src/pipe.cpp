@@ -659,12 +659,21 @@ static ns_slot *ns_slot_at(ns *n, int slot, bool create = false)
     ns_slab *sb = ns_slab_get(n, slot / NSLOTS, create);
     return sb ? &sb->slots[slot % NSLOTS] : nullptr;
 }
+/* n's file is still the name's namespace file (the last instance unlinks it under the guard) */
+bool ns_current(ns *n)
+{
+    struct stat a, b;
+    return !fstat(n->fd, &a) && !stat((n->base + ".ns").c_str(), &b) && a.st_ino == b.st_ino && a.st_dev == b.st_dev;
+}
 static void ns_unlink_files(ns *n)
 {
+    if (!ns_current(n)) return;
     uint32_t nslots = __atomic_load_n(&n->pg->nslots, __ATOMIC_ACQUIRE);
-    int max_chunk = nslots > (uint32_t)NSLOTS ? (int)((nslots - 1u) / (uint32_t)NSLOTS) : 0;
-    for (int c = 1; c <= max_chunk; c++)
-        unlink((n->base + ".ns." + std::to_string(c)).c_str());
+    uint32_t max_chunk = nslots > (uint32_t)NSLOTS ? (nslots - 1u) / (uint32_t)NSLOTS : 0u;
+    for (uint32_t c = 1; ; c++) {
+        if (unlink((n->base + ".ns." + std::to_string(c)).c_str()) < 0 && errno == ENOENT && c > max_chunk)
+            break;
+    }
     unlink((n->base + ".ns").c_str());
 }
 /* pthread_mutex_lock already enters tt_nosuspend (level 1); nest a second level for the OFD lock so
@@ -681,13 +690,6 @@ void bump(ns *n)
 bool slot_used(ns *n, int i) { ns_slot *s = ns_slot_at(n, i, false); return s && s->state != S_FREE && slot_alive(n, i); }
 int slot_end(ns *n) { uint32_t e = __atomic_load_n(&n->pg->nslots, __ATOMIC_ACQUIRE); return e < (uint32_t)INT_MAX ? (int)e : INT_MAX; }
 int live_count(ns *n) { int c = 0; for (int i = 0, e = slot_end(n); i < e; i++) if (slot_used(n, i)) c++; return c; }
-
-/* n's file is still the name's namespace file (the last instance unlinks it under the guard) */
-bool ns_current(ns *n)
-{
-    struct stat a, b;
-    return !fstat(n->fd, &a) && !stat((n->base + ".ns").c_str(), &b) && a.st_ino == b.st_ino && a.st_dev == b.st_dev;
-}
 /* Confine IPC/namespace base paths strictly to <pipe_dir>/<16 lowercase hex chars> (no traversal). */
 static bool ns_base_valid(const std::string &base)
 {
@@ -7837,7 +7839,7 @@ void tt_pipe_enum(void (*cb)(const char *name, uint32_t cur_inst, uint32_t max_i
                             f.l_type = F_WRLCK; f.l_whence = SEEK_SET; f.l_start = 1 + (off_t)i; f.l_len = 1;
                             if (!fcntl(fd, F_OFD_GETLK, &f) && f.l_type != F_UNLCK) live++;
                         }
-                        for (uint32_t chunk = 1; chunk * (uint32_t)NSLOTS < total; chunk++) {
+                        for (uint32_t chunk = 1; (uint64_t)chunk * (uint64_t)NSLOTS < (uint64_t)total; chunk++) {
                             std::string sp = p + "." + std::to_string(chunk);
                             int sfd = open(sp.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
                             if (sfd < 0) continue;
@@ -7846,13 +7848,14 @@ void tt_pipe_enum(void (*cb)(const char *name, uint32_t cur_inst, uint32_t max_i
                                 void *sm = mmap(NULL, sizeof(ns_slab), PROT_READ, MAP_SHARED, sfd, 0);
                                 if (sm != MAP_FAILED) {
                                     const ns_slab *sb = (const ns_slab *)sm;
-                                    uint32_t lim = total - chunk * (uint32_t)NSLOTS;
-                                    if (lim > (uint32_t)NSLOTS) lim = (uint32_t)NSLOTS;
+                                    uint64_t base_idx = (uint64_t)chunk * (uint64_t)NSLOTS;
+                                    uint64_t rem = (uint64_t)total - base_idx;
+                                    uint32_t lim = rem > (uint64_t)NSLOTS ? (uint32_t)NSLOTS : (uint32_t)rem;
                                     for (uint32_t j = 0; j < lim; j++) {
                                         if (sb->slots[j].state == S_FREE) continue;
                                         struct flock f = {};
                                         f.l_type = F_WRLCK; f.l_whence = SEEK_SET;
-                                        f.l_start = 1 + (off_t)(chunk * (uint32_t)NSLOTS + j);
+                                        f.l_start = 1 + (off_t)(base_idx + (uint64_t)j);
                                         f.l_len = 1;
                                         if (!fcntl(fd, F_OFD_GETLK, &f) && f.l_type != F_UNLCK) live++;
                                     }
