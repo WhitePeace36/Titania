@@ -4,8 +4,8 @@
  *   2. H14K-12 (shlwapi_str.cpp):    SHAnsiToUnicodeCP shrinking-string TOCTOU + surrogate truncation
  *   3. H14K-23/62 (shelllink.cpp):   IPersistStream::Load/Save NX stream, short-write dirty flag, SEH unwind SelfPin, self-release
  *   4. H14K-24 (shell32_fs.cpp):     ClassMoniker::IsEqual/CommonPrefixWith (NULL/NX/self-release), SHPropStgCreate dirty *ppstg & SEH unwind
- *   5. H14K-25/27 (shell32_ui.cpp):  IImageList2::ReplaceFromImageList NX + SEH pin, ShellFolderView/ViewPersistHistory unprobed QI,
- *                                    ImageList/SFV SEH unwind refcount leaks
+ *   5. H14K-25/27 (shell32_ui.cpp):  ShellFolderViewImpl::GetItemObject SEH unwind (sf + SelfPin),
+ *                                    ShellFolderView/ViewPersistHistory unprobed QI
  *   6. H14K-26 (shell32_pidl.cpp):   SHGetDataFromIDListW STRRET_WSTR bad pOleStr, ShellItem2::BindToHandler unprobed GUIDs,
  *                                    ILSaveToStream / ILLoadFromStreamEx / SHGetNameFromIDList / SHGetIDListFromObject /
  *                                    SHGetItemFromObject / SHCreateItemWithParent SEH unwind COM refcount leaks
@@ -745,9 +745,160 @@ static void *g_mtp_vtbl[6] = {
 
 typedef HRESULT (WINAPI *pSHGetIDListFromObj)(IUnknown *, void **);
 typedef HRESULT (WINAPI *pSHGetItemFromObj)(IUnknown *, const GUID *, void **);
-typedef struct { pSHGetIDListFromObj fn1; pSHGetItemFromObj fn2; IUnknown *obj; } ObjCallArg;
-static void call_get_idl_obj(void *p) { ObjCallArg *a = (ObjCallArg *)p; void *out = NULL; a->fn1(a->obj, &out); }
-static void call_get_item_obj(void *p) { ObjCallArg *a = (ObjCallArg *)p; void *out = NULL; a->fn2(a->obj, &kIID_IShellItem, &out); }
+typedef struct { pSHGetIDListFromObj fn1; pSHGetItemFromObj fn2; IUnknown *obj; void *out; } ObjCallArg;
+static void call_get_idl_obj(void *p) { ObjCallArg *a = (ObjCallArg *)p; a->fn1(a->obj, &a->out); }
+static void call_get_item_obj(void *p) { ObjCallArg *a = (ObjCallArg *)p; a->fn2(a->obj, &kIID_IShellItem, &a->out); }
+
+/* R1 #1: Mock IStream that returns a valid 2-byte desktop PIDL on Read, then raises SEH in Release() */
+typedef struct {
+    void **vtbl;
+    LONG refs;
+    int read_step;
+    int throw_on_release;
+} MockRelThrowStream;
+
+static HRESULT WINAPI mrts_qi(void *s, const GUID *r, void **p) { (void)r; if (p) *p = s; InterlockedIncrement(&((MockRelThrowStream *)s)->refs); return S_OK; }
+static ULONG WINAPI mrts_ar(void *s) { return (ULONG)InterlockedIncrement(&((MockRelThrowStream *)s)->refs); }
+static ULONG WINAPI mrts_rel(void *s)
+{
+    MockRelThrowStream *m = (MockRelThrowStream *)s;
+    ULONG r = (ULONG)InterlockedDecrement(&m->refs);
+    if (m->throw_on_release) RaiseException(TEST_EXC, 0, 0, NULL);
+    return r;
+}
+static HRESULT WINAPI mrts_read(void *s, void *pv, ULONG cb, ULONG *pcbRead)
+{
+    MockRelThrowStream *m = (MockRelThrowStream *)s;
+    if (m->read_step == 0 && cb == 2) {
+        uint16_t wlen = 2;
+        memcpy(pv, &wlen, 2);
+        if (pcbRead) *pcbRead = 2;
+        m->read_step = 1;
+        return S_OK;
+    }
+    if (m->read_step == 1 && cb == 2) {
+        memset(pv, 0, 2); /* valid 2-byte desktop PIDL */
+        if (pcbRead) *pcbRead = 2;
+        m->read_step = 2;
+        return S_OK;
+    }
+    if (pcbRead) *pcbRead = 0;
+    return E_FAIL;
+}
+static void *g_mrts_vtbl[5] = {
+    (void *)mrts_qi, (void *)mrts_ar, (void *)mrts_rel, (void *)mrts_read, (void *)mbsf_notimpl
+};
+
+/* Minimal IMallocSpy to verify CoTaskMemFree(buf) ran on ILLoadFromStreamEx Release() SEH unwind */
+typedef struct {
+    void **vtbl;
+    LONG refs;
+    LONG active_allocs;
+    void *tracked_ptr;
+    LONG tracked_freed;
+} SpyMalloc;
+
+static HRESULT WINAPI spy_qi(void *s, const GUID *r, void **p)
+{
+    static const GUID kIID_IMallocSpy = { 0x0000001d, 0x0000, 0x0000, { 0xc0,0x00,0x00,0x00,0x00,0x00,0x00,0x46 } };
+    if (IsEqualGUID(r, &kIID_IMallocSpy) || IsEqualGUID(r, &kIID_IUnknown)) {
+        InterlockedIncrement(&((SpyMalloc *)s)->refs);
+        *p = s;
+        return S_OK;
+    }
+    *p = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI spy_ar(void *s) { return (ULONG)InterlockedIncrement(&((SpyMalloc *)s)->refs); }
+static ULONG WINAPI spy_rel(void *s) { return (ULONG)InterlockedDecrement(&((SpyMalloc *)s)->refs); }
+static SIZE_T WINAPI spy_pre_alloc(void *s, SIZE_T cb) { (void)s; return cb; }
+static void *WINAPI spy_post_alloc(void *s, void *p)
+{
+    SpyMalloc *m = (SpyMalloc *)s;
+    if (p) { InterlockedIncrement(&m->active_allocs); m->tracked_ptr = p; }
+    return p;
+}
+static void *WINAPI spy_pre_free(void *s, void *p, BOOL f)
+{
+    SpyMalloc *m = (SpyMalloc *)s;
+    (void)f;
+    if (p) {
+        InterlockedDecrement(&m->active_allocs);
+        if (p == m->tracked_ptr) InterlockedIncrement(&m->tracked_freed);
+    }
+    return p;
+}
+static void WINAPI spy_post_free(void *s, BOOL f) { (void)s; (void)f; }
+static SIZE_T WINAPI spy_pre_realloc(void *s, void *p, SIZE_T cb, void **pp, BOOL f) { (void)s; (void)f; *pp = p; return cb; }
+static void *WINAPI spy_post_realloc(void *s, void *p, BOOL f) { (void)s; (void)f; return p; }
+static void *WINAPI spy_pre_getsize(void *s, void *p, BOOL f) { (void)s; (void)f; return p; }
+static SIZE_T WINAPI spy_post_getsize(void *s, SIZE_T cb, BOOL f) { (void)s; (void)f; return cb; }
+static void *WINAPI spy_pre_didalloc(void *s, void *p, BOOL f) { (void)s; (void)f; return p; }
+static int WINAPI spy_post_didalloc(void *s, void *p, BOOL f, int r) { (void)s; (void)p; (void)f; return r; }
+static void WINAPI spy_pre_min(void *s) { (void)s; }
+static void WINAPI spy_post_min(void *s) { (void)s; }
+static void *g_spy_vtbl[15] = {
+    (void *)spy_qi, (void *)spy_ar, (void *)spy_rel,
+    (void *)spy_pre_alloc, (void *)spy_post_alloc,
+    (void *)spy_pre_free, (void *)spy_post_free,
+    (void *)spy_pre_realloc, (void *)spy_post_realloc,
+    (void *)spy_pre_getsize, (void *)spy_post_getsize,
+    (void *)spy_pre_didalloc, (void *)spy_post_didalloc,
+    (void *)spy_pre_min, (void *)spy_post_min
+};
+
+/* R1 #2: Mock IDataObject returning CF_HDROP with 1 path, then raising SEH in Release() */
+typedef struct {
+    void **vtbl;
+    LONG refs;
+    int throw_on_release;
+} MockThrowDataObj;
+
+static HRESULT WINAPI mtdo_qi(void *s, const GUID *r, void **p)
+{
+    static const GUID kIID_IDataObject = { 0x0000010e, 0x0000, 0x0000, { 0xc0,0x00,0x00,0x00,0x00,0x00,0x00,0x46 } };
+    if (IsEqualGUID(r, &kIID_IDataObject) || IsEqualGUID(r, &kIID_IUnknown)) {
+        InterlockedIncrement(&((MockThrowDataObj *)s)->refs);
+        *p = s;
+        return S_OK;
+    }
+    *p = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI mtdo_ar(void *s) { return (ULONG)InterlockedIncrement(&((MockThrowDataObj *)s)->refs); }
+static ULONG WINAPI mtdo_rel(void *s)
+{
+    MockThrowDataObj *m = (MockThrowDataObj *)s;
+    ULONG r = (ULONG)InterlockedDecrement(&m->refs);
+    if (m->throw_on_release) RaiseException(TEST_EXC, 0, 0, NULL);
+    return r;
+}
+static HRESULT WINAPI mtdo_getdata(void *s, FORMATETC *fmt, STGMEDIUM *med)
+{
+    (void)s;
+    if (!fmt || !med || fmt->cfFormat != CF_HDROP) return DV_E_FORMATETC;
+    const WCHAR path[] = L"C:\\Windows";
+    size_t pbytes = (wcslen(path) + 2) * sizeof(WCHAR);
+    size_t total = sizeof(DROPFILES) + pbytes;
+    HGLOBAL hg = GlobalAlloc(GHND, total);
+    if (!hg) return E_OUTOFMEMORY;
+    DROPFILES *df = (DROPFILES *)GlobalLock(hg);
+    if (!df) { GlobalFree(hg); return E_OUTOFMEMORY; }
+    df->pFiles = sizeof(DROPFILES);
+    df->fWide = TRUE;
+    memcpy((BYTE *)df + sizeof(DROPFILES), path, (wcslen(path) + 1) * sizeof(WCHAR));
+    GlobalUnlock(hg);
+    med->tymed = TYMED_HGLOBAL;
+    med->hGlobal = hg;
+    med->pUnkForRelease = NULL;
+    return S_OK;
+}
+static void *g_mtdo_vtbl[12] = {
+    (void *)mtdo_qi, (void *)mtdo_ar, (void *)mtdo_rel,
+    (void *)mtdo_getdata, (void *)mbsf_notimpl, (void *)mbsf_notimpl,
+    (void *)mbsf_notimpl, (void *)mbsf_notimpl, (void *)mbsf_notimpl,
+    (void *)mbsf_notimpl, (void *)mbsf_notimpl, (void *)mbsf_notimpl
+};
 
 static void test_h14k_26_shell32_pidl(void)
 {
@@ -800,7 +951,7 @@ static void test_h14k_26_shell32_pidl(void)
 
     /* 6d: SHGetIDListFromObject / SHGetItemFromObject SEH unwind must NOT leak IPersistIDList ref */
     MockThrowPil mtp = { g_mtp_vtbl, 1 };
-    ObjCallArg oa = { fnGetIdl, fnGetItem, (IUnknown *)&mtp };
+    ObjCallArg oa = { fnGetIdl, fnGetItem, (IUnknown *)&mtp, NULL };
     sn.code = 0;
     CHECK(seh_call(call_get_idl_obj, &oa, &sn) == 1 && sn.code == TEST_EXC, "H14K-26 SHGetIDListFromObject SEH caught");
     CHECK(mtp.refs == 1, "H14K-26 SHGetIDListFromObject released pil on SEH (refs=%ld)", (long)mtp.refs);
@@ -808,6 +959,34 @@ static void test_h14k_26_shell32_pidl(void)
     sn.code = 0;
     CHECK(seh_call(call_get_item_obj, &oa, &sn) == 1 && sn.code == TEST_EXC, "H14K-26 SHGetItemFromObject SEH caught");
     CHECK(mtp.refs == 1, "H14K-26 SHGetItemFromObject released pil on SEH (refs=%ld)", (long)mtp.refs);
+
+    /* 6e (R1 #1): ILLoadFromStreamEx throwing in pstm->Release() after Read must free buf via UnwindUndo */
+    {
+        SpyMalloc spy = { g_spy_vtbl, 1, 0, NULL, 0 };
+        HRESULT spy_hr = CoRegisterMallocSpy((IMallocSpy *)&spy);
+        MockRelThrowStream mrts = { g_mrts_vtbl, 1, 0, 1 };
+        IlStmArg r1a = { fnSave, fnLoad, (IStream *)&mrts, desk_pidl };
+        sn.code = 0;
+        CHECK(seh_call(call_il_load, &r1a, &sn) == 1 && sn.code == TEST_EXC, "R1#1 ILLoadFromStreamEx Release SEH caught");
+        CHECK(mrts.read_step == 2 && mrts.refs == 1, "R1#1 Read completed and Release called once (step=%d refs=%ld)",
+              mrts.read_step, (long)mrts.refs);
+        if (SUCCEEDED(spy_hr)) {
+            CHECK(spy.tracked_ptr != NULL && spy.tracked_freed >= 1 && spy.active_allocs == 0,
+                  "R1#1 buf freed on Release SEH (ptr=%p freed=%ld active=%ld)",
+                  spy.tracked_ptr, (long)spy.tracked_freed, (long)spy.active_allocs);
+            CoRevokeMallocSpy();
+        }
+    }
+
+    /* 6f (R1 #2): SHGetIDListFromObject IDataObject throwing in Release() must unwind items without leak/double-Release */
+    {
+        MockThrowDataObj mtdo = { g_mtdo_vtbl, 1, 1 };
+        ObjCallArg r2a = { fnGetIdl, fnGetItem, (IUnknown *)&mtdo, (void *)(ULONG_PTR)1 };
+        sn.code = 0;
+        CHECK(seh_call(call_get_idl_obj, &r2a, &sn) == 1 && sn.code == TEST_EXC, "R1#2 SHGetIDListFromObject IDataObject Release SEH caught");
+        CHECK(mtdo.refs == 1 && r2a.out == NULL, "R1#2 IDataObject released once and *ppidl NULL (refs=%ld out=%p)",
+              (long)mtdo.refs, r2a.out);
+    }
 }
 
 /* ============================================================================

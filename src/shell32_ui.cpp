@@ -4027,10 +4027,10 @@ static WINAPI void tt_Control_RunDLLW(HWND hWnd, HINSTANCE hInst, const WCHAR *p
     }
     if (!mod) { free(rest_buf); return; }
     {
-        tt::UnwindUndo undo_rest(rest_buf, free);
         tt::UnwindUndo undo_mod(mod, [](void *x) {
             if (auto f = TT_BUILTIN_FN("kernel32", FreeLibrary, BOOL, HMODULE)) f((HMODULE)x);
         });
+        tt::UnwindUndo undo_rest(rest_buf, free);
         auto entry = (CPLAPPLET_u32)gpa(mod, "CPlApplet");
         if (entry && tt_code_callable((const void *)entry)) {
             LONG init_ok;
@@ -4045,8 +4045,8 @@ static WINAPI void tt_Control_RunDLLW(HWND hWnd, HINSTANCE hInst, const WCHAR *p
                 { tt::AppCall app; entry(hWnd, 7 /* CPL_EXIT */, 0, 0); }
             }
         }
-        undo_mod.end();
         undo_rest.end();
+        undo_mod.end();
     }
     free(rest_buf);
     fl(mod);
@@ -5253,8 +5253,8 @@ void tt_progman_dde_ensure(void)
         __atomic_store_n(&g_progman_dde_init, 0, __ATOMIC_RELEASE);
         return;
     }
-    __atomic_store_n(&g_progman_dde_init, 2, __ATOMIC_RELEASE);
     undo_init.end();
+    __atomic_store_n(&g_progman_dde_init, 2, __ATOMIC_RELEASE);
 }
 }
 

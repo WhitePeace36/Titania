@@ -2294,10 +2294,10 @@ static WINAPI HRESULT tt_ILLoadFromStreamEx(IStream_s32 *pstm, void **ppidl)
     {
         tt::UnwindUndo undo_buf(buf, sh_free_mem);
         { tt::AppCall app; hr = pstm->Read(buf, wlen, &got); }
+        undo_stm.end();
+        tt::com_release_safe(pstm);
         undo_buf.end();
     }
-    undo_stm.end();
-    tt::com_release_safe(pstm);
     if (hr < 0 || got != wlen || safe_pidl_size_bounded(buf, wlen) != wlen) {
         sh_free_mem(buf);
         return hr < 0 ? hr : E_FAIL;
@@ -2806,16 +2806,24 @@ static WINAPI HRESULT tt_SHGetIDListFromObject(tt::IUnknown *obj, void **ppidl)
     IDataObject_s32 *d = nullptr;
     { tt::AppCall app; qhr = obj->QueryInterface(IID_IDataObject_s32, (void **)&d); }
     if (qhr >= 0 && d) {
-        std::vector<IShellItem_s32 *> items;
+        auto *items = new (std::nothrow) std::vector<IShellItem_s32 *>();
+        if (!items) { tt::com_release_safe(d); return E_OUTOFMEMORY; }
+        auto drop_items = [](void *x) {
+            auto *v = static_cast<std::vector<IShellItem_s32 *> *>(x);
+            for (auto *i : *v) i->Release();
+            delete v;
+        };
+        tt::UnwindUndo undo_items(items, drop_items);
         HRESULT hr;
         {
             tt::UnwindUndo undo_d(d, rel_com_safe);
-            hr = items_from_data_object(d, items);
+            hr = items_from_data_object(d, *items);
             undo_d.end();
         }
         tt::com_release_safe(d);
-        if (hr >= 0) hr = items.size() != 1 ? E_NOINTERFACE : tt_SHGetIDListFromObject(items[0], ppidl);
-        for (auto *i : items) i->Release();
+        if (hr >= 0) hr = items->size() != 1 ? E_NOINTERFACE : tt_SHGetIDListFromObject((*items)[0], ppidl);
+        undo_items.end();
+        drop_items(items);
         return hr;
     }
     IParentAndItem_s32 *pai = nullptr;
