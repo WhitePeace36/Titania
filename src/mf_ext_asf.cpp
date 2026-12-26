@@ -3029,6 +3029,7 @@ public:
     HRESULT WINAPI Seek(int origin, LONGLONG offset, DWORD flags, QWORD *pos) override
     {
         (void)flags;
+        if (pos && !tt_mem_writable(pos, sizeof(*pos))) return E_POINTER;
         QWORD np = 0;
         {
             tt::ScopedLock l(lock_);
@@ -3557,14 +3558,18 @@ public:
             clock = clock_;
             clock_ = nullptr;
         }
-        for (AsfStreamSink *s : streams) s->shutdown();
-        if (clock) {
+        if (!streams.empty() || clock) {
             AddRef();
             tt::UnwindUndo self_undo(static_cast<tt::IUnknown *>(this), unwind_release_own);
             tt::UnwindUndo c_undo(clock, drop_clock_ref);
-            { tt::AppCall app; clock->ptr->RemoveClockStateSink(&clock_sink_); }
-            c_undo.end();
-            { tt::AppCall app; clock->drop(); }
+            for (AsfStreamSink *s : streams) s->shutdown();
+            if (clock) {
+                { tt::AppCall app; clock->ptr->RemoveClockStateSink(&clock_sink_); }
+                c_undo.end();
+                { tt::AppCall app; clock->drop(); }
+            } else {
+                c_undo.end();
+            }
             self_undo.end();
             Release();
         }

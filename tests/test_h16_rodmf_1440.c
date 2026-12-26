@@ -151,6 +151,7 @@ typedef HRESULT (WINAPI *fn_MFCreateASFStreamSelector)(void *, void **);
 typedef HRESULT (WINAPI *fn_MFCreateASFProfileFromPresentationDescriptor)(IMFPresentationDescriptor *, void **);
 typedef HRESULT (WINAPI *fn_MFCreatePresentationDescriptorFromASFProfile)(void *, IMFPresentationDescriptor **);
 typedef HRESULT (WINAPI *fn_MFCreateASFStreamingMediaSinkActivate)(IMFActivate *, void *, IMFActivate **);
+typedef HRESULT (WINAPI *fn_MFCreateASFIndexerByteStream)(IMFByteStream *, QWORD, IMFByteStream **);
 typedef HRESULT (WINAPI *fn_MFCreateSourceReaderFromByteStream)(IMFByteStream *, IMFAttributes *, void **);
 
 static HMODULE g_mfplat, g_mf, g_mfrw;
@@ -174,6 +175,7 @@ static fn_MFCreateASFStreamSelector pMFCreateASFStreamSelector;
 static fn_MFCreateASFProfileFromPresentationDescriptor pMFCreateASFProfFromPD;
 static fn_MFCreatePresentationDescriptorFromASFProfile pMFCreatePDFromASFProf;
 static fn_MFCreateASFStreamingMediaSinkActivate pMFCreateASFStreamSinkAct;
+static fn_MFCreateASFIndexerByteStream pMFCreateASFIndexerBS;
 static fn_MFCreateSourceReaderFromByteStream pMFCreateSourceReaderFromBS;
 
 /* ---- Local COM interface definitions matching wmcontainer.h / mfobjects.h ---- */
@@ -701,6 +703,7 @@ typedef struct {
     LONG refs;
     IUnknown *release_on_addref;
     void *protect_ro_on_addref;
+    int rem_sink_calls;
 } MockClock;
 
 static HRESULT STDMETHODCALLTYPE mclk_qi(IMFPresentationClock *s, REFIID r, void **o)
@@ -733,7 +736,8 @@ static HRESULT STDMETHODCALLTYPE mclk_setts(IMFPresentationClock *s, IMFPresenta
 static HRESULT STDMETHODCALLTYPE mclk_getts(IMFPresentationClock *s, IMFPresentationTimeSource **t) { (void)s; *t = NULL; return E_NOTIMPL; }
 static HRESULT STDMETHODCALLTYPE mclk_gettime(IMFPresentationClock *s, MFTIME *t) { (void)s; *t = 0; return S_OK; }
 static HRESULT STDMETHODCALLTYPE mclk_addsink(IMFPresentationClock *s, IMFClockStateSink *k) { (void)s;(void)k; return S_OK; }
-static HRESULT STDMETHODCALLTYPE mclk_remsink(IMFPresentationClock *s, IMFClockStateSink *k) { (void)s;(void)k; return S_OK; }
+static HRESULT STDMETHODCALLTYPE mclk_remsink(IMFPresentationClock *s, IMFClockStateSink *k)
+{ (void)k; ((MockClock *)s)->rem_sink_calls++; return S_OK; }
 static HRESULT STDMETHODCALLTYPE mclk_start(IMFPresentationClock *s, LONGLONG t) { (void)s;(void)t; return S_OK; }
 static HRESULT STDMETHODCALLTYPE mclk_stop(IMFPresentationClock *s) { (void)s; return S_OK; }
 static HRESULT STDMETHODCALLTYPE mclk_pause(IMFPresentationClock *s) { (void)s; return S_OK; }
@@ -934,6 +938,51 @@ static IMFMediaTypeVtbl g_mmt_vtbl = {
     (void *)attr_stub_lock, (void *)attr_stub_unlock, (void *)attr_stub_getcount, (void *)attr_stub_getbyidx, mmt_copyall,
     mmt_getmajor, mmt_iscomp, mmt_iseq, mmt_getrep, mmt_freerep
 };
+
+/* Mock IMFAsyncCallback + IUnknown state for AsfSink::Shutdown R1 regression tests */
+typedef struct {
+    IMFAsyncCallback iface;
+    LONG refs;
+} MockAsyncCb;
+static HRESULT STDMETHODCALLTYPE macb_qi(IMFAsyncCallback *s, REFIID r, void **o)
+{
+    if (IsEqualIID(r, &IID_IUnknown)) { *o = s; return S_OK; }
+    *o = NULL; return E_NOINTERFACE;
+}
+static ULONG STDMETHODCALLTYPE macb_addref(IMFAsyncCallback *s) { return (ULONG)InterlockedIncrement(&((MockAsyncCb *)s)->refs); }
+static ULONG STDMETHODCALLTYPE macb_release(IMFAsyncCallback *s) { return (ULONG)InterlockedDecrement(&((MockAsyncCb *)s)->refs); }
+static HRESULT STDMETHODCALLTYPE macb_getp(IMFAsyncCallback *s, DWORD *f, DWORD *q) { (void)s; *f = 0; *q = 0; return S_OK; }
+static HRESULT STDMETHODCALLTYPE macb_inv(IMFAsyncCallback *s, IMFAsyncResult *r) { (void)s;(void)r; return S_OK; }
+static IMFAsyncCallbackVtbl g_macb_vtbl = { macb_qi, macb_addref, macb_release, macb_getp, macb_inv };
+
+typedef struct {
+    IUnknown iface;
+    LONG refs;
+    IUnknown *release_on_rel;
+    BOOL raise_on_rel;
+} MockShutdownState;
+static HRESULT STDMETHODCALLTYPE mss_qi(IUnknown *s, REFIID r, void **o)
+{
+    if (IsEqualIID(r, &IID_IUnknown)) { *o = s; return S_OK; }
+    *o = NULL; return E_NOINTERFACE;
+}
+static ULONG STDMETHODCALLTYPE mss_addref(IUnknown *s) { return (ULONG)InterlockedIncrement(&((MockShutdownState *)s)->refs); }
+static ULONG STDMETHODCALLTYPE mss_release(IUnknown *s)
+{
+    MockShutdownState *m = (MockShutdownState *)s;
+    ULONG n = (ULONG)InterlockedDecrement(&m->refs);
+    if (m->release_on_rel) {
+        IUnknown *u = m->release_on_rel;
+        m->release_on_rel = NULL;
+        IUnknown_Release(u);
+    }
+    if (m->raise_on_rel) {
+        m->raise_on_rel = FALSE;
+        RaiseException(TEST_SEH_CODE, 0, 0, NULL);
+    }
+    return n;
+}
+static IUnknownVtbl g_mss_vtbl = { mss_qi, mss_addref, mss_release };
 
 static void test_mf_ext_asf(void)
 {
@@ -1244,6 +1293,81 @@ static void test_mf_ext_asf(void)
                   "AsfSinkActivate AddRef SEH unwind code=0x%lx", (unsigned long)code);
         }
         VirtualFree(ro_page, 0, MEM_RELEASE);
+    }
+
+    /* R1-1: AsfSink::Shutdown SelfPin (re-entrant Release during stream shutdown) & clock SEH unwind */
+    for (int seh_mode = 0; seh_mode < 2; seh_mode++) {
+        MockByteStream bs_sd;
+        memset(&bs_sd, 0, sizeof(bs_sd));
+        bs_sd.iface.lpVtbl = &g_mbs_vtbl;
+        bs_sd.refs = 1; bs_sd.seekable = TRUE;
+        IMFMediaSink *s_sd = NULL;
+        if (SUCCEEDED(pMFCreateASFMediaSink(&bs_sd.iface, &s_sd)) && s_sd && prof) {
+            T_IMFASFContentInfo *sci = NULL;
+            if (SUCCEEDED(IMFMediaSink_QueryInterface(s_sd, &T_IID_IMFASFContentInfo, (void **)&sci)) && sci) {
+                sci->lpVtbl->SetProfile(sci, prof);
+                sci->lpVtbl->Release(sci);
+            }
+            MockClock clk_sd;
+            memset(&clk_sd, 0, sizeof(clk_sd));
+            clk_sd.iface.lpVtbl = &g_mclk_vtbl;
+            clk_sd.refs = 1;
+            IMFMediaSink_SetPresentationClock(s_sd, &clk_sd.iface);
+
+            IMFStreamSink *ss_sd = NULL;
+            if (SUCCEEDED(IMFMediaSink_GetStreamSinkByIndex(s_sd, 0, &ss_sd)) && ss_sd) {
+                MockAsyncCb acb = { { &g_macb_vtbl }, 1 };
+                MockShutdownState st;
+                memset(&st, 0, sizeof(st));
+                st.iface.lpVtbl = &g_mss_vtbl;
+                st.refs = 1;
+                if (seh_mode == 0) st.release_on_rel = (IUnknown *)s_sd;
+                else st.raise_on_rel = TRUE;
+                HRESULT bhr = IMFStreamSink_BeginGetEvent(ss_sd, &acb.iface, &st.iface);
+                CHECK(SUCCEEDED(bhr), "Shutdown R1 BeginGetEvent hr=0x%lx", (unsigned long)bhr);
+                IMFStreamSink_Release(ss_sd);
+
+                DWORD code = 0;
+                HRESULT shr = E_FAIL;
+                RUN_GUARDED(code, { shr = IMFMediaSink_Shutdown(s_sd); });
+                if (seh_mode == 0) {
+                    CHECK(code == 0 && SUCCEEDED(shr) && st.release_on_rel == NULL && clk_sd.rem_sink_calls == 1 && clk_sd.refs == 1,
+                          "AsfSink::Shutdown SelfPin code=0x%lx hr=0x%lx rem=%d clk_refs=%ld",
+                          (unsigned long)code, (unsigned long)shr, clk_sd.rem_sink_calls, clk_sd.refs);
+                } else {
+                    CHECK(code == TEST_SEH_CODE && clk_sd.refs == 1,
+                          "AsfSink::Shutdown clock SEH unwind code=0x%lx clk_refs=%ld",
+                          (unsigned long)code, clk_sd.refs);
+                    IMFMediaSink_Release(s_sd);
+                }
+            } else {
+                IMFMediaSink_Shutdown(s_sd);
+                IMFMediaSink_Release(s_sd);
+            }
+        }
+    }
+
+    /* R1-2: IndexerByteStream::Seek unprobed pos out-param returns E_POINTER without mutating pos_ */
+    if (pMFCreateASFIndexerBS) {
+        MockByteStream bs_ix;
+        memset(&bs_ix, 0, sizeof(bs_ix));
+        bs_ix.iface.lpVtbl = &g_mbs_vtbl;
+        bs_ix.refs = 1; bs_ix.seekable = TRUE; bs_ix.len = 256;
+        IMFByteStream *ibs = NULL;
+        hr = pMFCreateASFIndexerBS(&bs_ix.iface, 0, &ibs);
+        CHECK(SUCCEEDED(hr) && ibs, "MFCreateASFIndexerByteStream hr=0x%lx", (unsigned long)hr);
+        if (ibs) {
+            DWORD code = 0;
+            HRESULT shr = S_OK;
+            RUN_GUARDED(code, { shr = IMFByteStream_Seek(ibs, msoBegin, 16, 0, (QWORD *)(uintptr_t)0x1000); });
+            CHECK(code == 0 && shr == E_POINTER,
+                  "IndexerByteStream::Seek(bad pos) code=0x%lx hr=0x%lx", (unsigned long)code, (unsigned long)shr);
+            QWORD cur = 999;
+            hr = IMFByteStream_GetCurrentPosition(ibs, &cur);
+            CHECK(SUCCEEDED(hr) && cur == 0,
+                  "IndexerByteStream::Seek(bad pos) did not mutate pos_ (cur=%llu)", (unsigned long long)cur);
+            IMFByteStream_Release(ibs);
+        }
     }
 
     if (mux) mux->lpVtbl->Release(mux);
@@ -1600,6 +1724,7 @@ int main(void)
     pMFCreateASFProfFromPD = (fn_MFCreateASFProfileFromPresentationDescriptor)GetProcAddress(g_mf, "MFCreateASFProfileFromPresentationDescriptor");
     pMFCreatePDFromASFProf = (fn_MFCreatePresentationDescriptorFromASFProfile)GetProcAddress(g_mf, "MFCreatePresentationDescriptorFromASFProfile");
     pMFCreateASFStreamSinkAct = (fn_MFCreateASFStreamingMediaSinkActivate)GetProcAddress(g_mf, "MFCreateASFStreamingMediaSinkActivate");
+    pMFCreateASFIndexerBS = (fn_MFCreateASFIndexerByteStream)GetProcAddress(g_mf, "MFCreateASFIndexerByteStream");
     if (g_mfrw) pMFCreateSourceReaderFromBS = (fn_MFCreateSourceReaderFromByteStream)GetProcAddress(g_mfrw, "MFCreateSourceReaderFromByteStream");
 
     CHECK(SUCCEEDED(pMFStartup(MF_VERSION, MFSTARTUP_NOSOCKET)), "MFStartup");
