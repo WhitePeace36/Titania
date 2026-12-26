@@ -488,6 +488,7 @@ bool try_custom_is_my_file_type(const char *subkey, bool by_name, HANDLE hFile, 
         const WCHAR *dll = (const WCHAR *)dll_buf.data();
         const WCHAR *fn = (const WCHAR *)fn_buf.data();
         HANDLE mod = pload(dll);
+        dll_buf = {};
         if (!mod) continue;
         /* FreeLibrary runs guest DllMain(DLL_PROCESS_DETACH), so at_end must stay false. */
         tt::UnwindUndo mod_undo(mod, [](void *h) {
@@ -496,6 +497,7 @@ bool try_custom_is_my_file_type(const char *subkey, bool by_name, HANDLE hFile, 
         void *p = nullptr;
         {
             std::string fn8 = w2u(fn);
+            fn_buf = {};
             p = pget(mod, fn8.c_str());
         }
         if (p && tt_code_callable(p)) {

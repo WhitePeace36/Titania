@@ -1373,6 +1373,7 @@ static WINAPI BOOL tt_CryptRetrieveObjectByUrlA(const char *pszUrl, const char *
     char z = 0;
     if (!url_a.append(&z, 1)) return fail(ERROR_NOT_ENOUGH_MEMORY);
     WCHAR *w = tt_acp2w(url_a.data(), -1);
+    url_a = {};
     if (!w) return fail(ERROR_NOT_ENOUGH_MEMORY);
     tt::UnwindUndo w_undo(w, free, true);
     BOOL r = tt_CryptRetrieveObjectByUrlW(w, pszObjectOid, dwRetrievalFlags, dwTimeout, ppvObject, hAsyncRetrieve, pCredentials, pvVerify, pAuxInfo);
