@@ -145,23 +145,47 @@ constexpr DWORD CTF_COINIT_STA_    = 0x0008u;
 constexpr DWORD CTF_OLEINITIALIZE_ = 0x0800u;
 constexpr DWORD CTF_COINIT_MTA_    = 0x1000u;
 
-/* Refcounted holder so COM AddRef/Release never run while holding an internal mutex */
+/* Refcounted COM holder backed by tt::ComBoxNode (nothrow, probed Release under AppCall, CallRefs-friendly). */
 template <class T>
-struct ComRef {
-    T *ptr;
-    explicit ComRef(T *p) : ptr(p) {} /* adopts caller's AddRef */
-    ~ComRef() { if (ptr) ptr->Release(); }
-    ComRef(const ComRef &) = delete;
-    ComRef &operator=(const ComRef &) = delete;
-};
+void release_com_node(void *p)
+{
+    if (p) static_cast<tt::ComBoxNode<T> *>(p)->release();
+}
 
 template <class T>
-std::shared_ptr<ComRef<T>> wrap_com_addref(T *p)
-{
-    if (!p) return nullptr;
-    p->AddRef();
-    return std::make_shared<ComRef<T>>(p);
-}
+struct ComSlot {
+    tt::ComBoxNode<T> *node = nullptr;
+    ComSlot() = default;
+    explicit ComSlot(tt::ComBoxNode<T> *n) : node(n) {}
+    ~ComSlot() { reset(); }
+    ComSlot(const ComSlot &) = delete;
+    ComSlot &operator=(const ComSlot &) = delete;
+    void reset()
+    {
+        tt::ComBoxNode<T> *old = node;
+        node = nullptr;
+        if (old) old->release();
+    }
+    tt::ComBoxNode<T> *pin() const
+    {
+        if (node) node->pin();
+        return node;
+    }
+    tt::ComBoxNode<T> *take()
+    {
+        tt::ComBoxNode<T> *old = node;
+        node = nullptr;
+        return old;
+    }
+    void adopt(tt::ComBoxNode<T> *n)
+    {
+        tt::ComBoxNode<T> *old = node;
+        node = n;
+        if (old) old->release();
+    }
+    T *get() const { return node ? node->ptr : nullptr; }
+    explicit operator bool() const { return node != nullptr; }
+};
 
 inline HRESULT hr_from_win32(DWORD e)
 {
@@ -266,11 +290,11 @@ struct CompletedBoolOp final : IAsyncOpBool_ {
     BYTE result;
     bool closed = false;
     bool completed_set = false;
-    std::shared_ptr<ComRef<IAsyncCompletedHandler_>> completed;
+    ComSlot<IAsyncCompletedHandler_> completed;
     AsyncInfoTearOff<CompletedBoolOp> info{this};
 
     CompletedBoolOp(HRESULT h, BYTE r) : hr(h), result(r) {}
-    ~CompletedBoolOp() { pthread_mutex_destroy(&mu); }
+    ~CompletedBoolOp() { completed.reset(); pthread_mutex_destroy(&mu); }
 
     bool is_closed()
     {
@@ -279,12 +303,13 @@ struct CompletedBoolOp final : IAsyncOpBool_ {
     }
     void close_op()
     {
-        std::shared_ptr<ComRef<IAsyncCompletedHandler_>> rel_c;
+        tt::ComBoxNode<IAsyncCompletedHandler_> *rel_c = nullptr;
         {
             tt::ScopedLock g(mu);
             closed = true;
-            rel_c.swap(completed);
+            rel_c = completed.take();
         }
+        if (rel_c) rel_c->release();
     }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -315,19 +340,32 @@ struct CompletedBoolOp final : IAsyncOpBool_ {
 
     HRESULT WINAPI put_Completed(IAsyncCompletedHandler_ *h) override
     {
-        if (h && !tt_mem_readable(h, sizeof(void *))) return E_INVALIDARG;
-        auto holder = wrap_com_addref(h);
+        if (h && !tt_probe_com_iface(h, 4, true)) return E_INVALIDARG;
+        tt::CallRefs refs;
+        tt::ComBoxNode<IAsyncCompletedHandler_> *node = nullptr;
+        if (h) {
+            node = tt::ComBoxNode<IAsyncCompletedHandler_>::retain(h);
+            if (!node) return E_OUTOFMEMORY;
+            refs.hold(node, release_com_node<IAsyncCompletedHandler_>);
+        }
         {
             tt::ScopedLock g(mu);
             if (closed) return RO_E_CLOSED_;
             if (completed_set) return (HRESULT)0x80000018 /* E_ILLEGAL_DELEGATE_ASSIGNMENT */;
             completed_set = true;
-            completed = holder;
+            if (node) {
+                node->pin();
+                completed.adopt(node);
+            }
         }
-        if (holder) {
+        if (node) {
             AddRef();
-            holder->ptr->Invoke(static_cast<IAsyncOpBool_ *>(this), hr < 0 ? ASYNC_ERROR_ : ASYNC_COMPLETED_);
-            Release();
+            refs.hold(this);
+            IAsyncCompletedHandler_ *cb = node->ptr;
+            if (tt_probe_com_iface(cb, 4, true)) {
+                tt::AppCall app;
+                cb->Invoke(static_cast<IAsyncOpBool_ *>(this), hr < 0 ? ASYNC_ERROR_ : ASYNC_COMPLETED_);
+            }
         }
         return S_OK;
     }
@@ -335,15 +373,17 @@ struct CompletedBoolOp final : IAsyncOpBool_ {
     {
         if (!h || !tt_mem_writable(h, sizeof(void *))) return E_POINTER;
         *h = nullptr;
-        std::shared_ptr<ComRef<IAsyncCompletedHandler_>> holder;
+        tt::CallRefs refs;
+        tt::ComBoxNode<IAsyncCompletedHandler_> *node = nullptr;
         {
             tt::ScopedLock g(mu);
             if (closed) return RO_E_CLOSED_;
-            holder = completed;
+            node = completed.pin();
         }
-        if (holder) {
-            holder->ptr->AddRef();
-            *h = holder->ptr;
+        if (node) {
+            refs.hold(node, release_com_node<IAsyncCompletedHandler_>);
+            if (!tt::com_addref_safe(node->ptr)) return E_FAIL;
+            *h = node->ptr;
         }
         return S_OK;
     }
@@ -364,13 +404,24 @@ struct CompletedBufOp final : IAsyncOpProgBuf_ {
     HRESULT hr;
     bool closed = false;
     bool completed_set = false;
-    std::shared_ptr<ComRef<IBuffer_>> result;
-    std::shared_ptr<ComRef<tt::IUnknown>> progress;
-    std::shared_ptr<ComRef<IAsyncCompletedHandler_>> completed;
+    ComSlot<IBuffer_> result;
+    ComSlot<tt::IUnknown> progress;
+    ComSlot<IAsyncCompletedHandler_> completed;
     AsyncInfoTearOff<CompletedBufOp> info{this};
 
-    CompletedBufOp(HRESULT h, IBuffer_ *b) : hr(h), result(wrap_com_addref(b)) {}
-    ~CompletedBufOp() { pthread_mutex_destroy(&mu); }
+    CompletedBufOp(HRESULT h, tt::ComBoxNode<IBuffer_> *b) : hr(h), result(b) {}
+    static CompletedBufOp *create(HRESULT h, IBuffer_ *b)
+    {
+        tt::ComBoxNode<IBuffer_> *bn = nullptr;
+        if (b) {
+            bn = tt::ComBoxNode<IBuffer_>::retain(b);
+            if (!bn) return nullptr;
+        }
+        auto *op = new (std::nothrow) CompletedBufOp(h, bn);
+        if (!op && bn) bn->release();
+        return op;
+    }
+    ~CompletedBufOp() { result.reset(); progress.reset(); completed.reset(); pthread_mutex_destroy(&mu); }
 
     bool is_closed()
     {
@@ -379,16 +430,20 @@ struct CompletedBufOp final : IAsyncOpProgBuf_ {
     }
     void close_op()
     {
-        std::shared_ptr<ComRef<IBuffer_>> rel_r;
-        std::shared_ptr<ComRef<tt::IUnknown>> rel_p;
-        std::shared_ptr<ComRef<IAsyncCompletedHandler_>> rel_c;
+        tt::CallRefs refs;
+        tt::ComBoxNode<IBuffer_> *rel_r = nullptr;
+        tt::ComBoxNode<tt::IUnknown> *rel_p = nullptr;
+        tt::ComBoxNode<IAsyncCompletedHandler_> *rel_c = nullptr;
         {
             tt::ScopedLock g(mu);
             closed = true;
-            rel_r.swap(result);
-            rel_p.swap(progress);
-            rel_c.swap(completed);
+            rel_r = result.take();
+            rel_p = progress.take();
+            rel_c = completed.take();
         }
+        if (rel_r) refs.hold(rel_r, release_com_node<IBuffer_>);
+        if (rel_p) refs.hold(rel_p, release_com_node<tt::IUnknown>);
+        if (rel_c) refs.hold(rel_c, release_com_node<IAsyncCompletedHandler_>);
     }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -419,48 +474,73 @@ struct CompletedBufOp final : IAsyncOpProgBuf_ {
 
     HRESULT WINAPI put_Progress(tt::IUnknown *h) override
     {
-        if (h && !tt_mem_readable(h, sizeof(void *))) return E_INVALIDARG;
-        auto holder = wrap_com_addref(h);
-        std::shared_ptr<ComRef<tt::IUnknown>> old;
+        if (h && !tt_probe_com_iface(h, 3, true)) return E_INVALIDARG;
+        tt::CallRefs refs;
+        tt::ComBoxNode<tt::IUnknown> *node = nullptr;
+        if (h) {
+            node = tt::ComBoxNode<tt::IUnknown>::retain(h);
+            if (!node) return E_OUTOFMEMORY;
+            refs.hold(node, release_com_node<tt::IUnknown>);
+        }
+        tt::ComBoxNode<tt::IUnknown> *old = nullptr;
         {
             tt::ScopedLock g(mu);
             if (closed) return RO_E_CLOSED_;
-            old = std::move(progress);
-            progress = std::move(holder);
+            old = progress.take();
+            if (node) {
+                node->pin();
+                progress.adopt(node);
+            }
         }
+        if (old) refs.hold(old, release_com_node<tt::IUnknown>);
         return S_OK;
     }
     HRESULT WINAPI get_Progress(tt::IUnknown **h) override
     {
         if (!h || !tt_mem_writable(h, sizeof(void *))) return E_POINTER;
         *h = nullptr;
-        std::shared_ptr<ComRef<tt::IUnknown>> holder;
+        tt::CallRefs refs;
+        tt::ComBoxNode<tt::IUnknown> *node = nullptr;
         {
             tt::ScopedLock g(mu);
             if (closed) return RO_E_CLOSED_;
-            holder = progress;
+            node = progress.pin();
         }
-        if (holder) {
-            holder->ptr->AddRef();
-            *h = holder->ptr;
+        if (node) {
+            refs.hold(node, release_com_node<tt::IUnknown>);
+            if (!tt::com_addref_safe(node->ptr)) return E_FAIL;
+            *h = node->ptr;
         }
         return S_OK;
     }
     HRESULT WINAPI put_Completed(IAsyncCompletedHandler_ *h) override
     {
-        if (h && !tt_mem_readable(h, sizeof(void *))) return E_INVALIDARG;
-        auto holder = wrap_com_addref(h);
+        if (h && !tt_probe_com_iface(h, 4, true)) return E_INVALIDARG;
+        tt::CallRefs refs;
+        tt::ComBoxNode<IAsyncCompletedHandler_> *node = nullptr;
+        if (h) {
+            node = tt::ComBoxNode<IAsyncCompletedHandler_>::retain(h);
+            if (!node) return E_OUTOFMEMORY;
+            refs.hold(node, release_com_node<IAsyncCompletedHandler_>);
+        }
         {
             tt::ScopedLock g(mu);
             if (closed) return RO_E_CLOSED_;
             if (completed_set) return (HRESULT)0x80000018;
             completed_set = true;
-            completed = holder;
+            if (node) {
+                node->pin();
+                completed.adopt(node);
+            }
         }
-        if (holder) {
+        if (node) {
             AddRef();
-            holder->ptr->Invoke(static_cast<IAsyncOpProgBuf_ *>(this), hr < 0 ? ASYNC_ERROR_ : ASYNC_COMPLETED_);
-            Release();
+            refs.hold(this);
+            IAsyncCompletedHandler_ *cb = node->ptr;
+            if (tt_probe_com_iface(cb, 4, true)) {
+                tt::AppCall app;
+                cb->Invoke(static_cast<IAsyncOpProgBuf_ *>(this), hr < 0 ? ASYNC_ERROR_ : ASYNC_COMPLETED_);
+            }
         }
         return S_OK;
     }
@@ -468,15 +548,17 @@ struct CompletedBufOp final : IAsyncOpProgBuf_ {
     {
         if (!h || !tt_mem_writable(h, sizeof(void *))) return E_POINTER;
         *h = nullptr;
-        std::shared_ptr<ComRef<IAsyncCompletedHandler_>> holder;
+        tt::CallRefs refs;
+        tt::ComBoxNode<IAsyncCompletedHandler_> *node = nullptr;
         {
             tt::ScopedLock g(mu);
             if (closed) return RO_E_CLOSED_;
-            holder = completed;
+            node = completed.pin();
         }
-        if (holder) {
-            holder->ptr->AddRef();
-            *h = holder->ptr;
+        if (node) {
+            refs.hold(node, release_com_node<IAsyncCompletedHandler_>);
+            if (!tt::com_addref_safe(node->ptr)) return E_FAIL;
+            *h = node->ptr;
         }
         return S_OK;
     }
@@ -484,16 +566,18 @@ struct CompletedBufOp final : IAsyncOpProgBuf_ {
     {
         if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER;
         *r = nullptr;
-        std::shared_ptr<ComRef<IBuffer_>> holder;
+        tt::CallRefs refs;
+        tt::ComBoxNode<IBuffer_> *node = nullptr;
         {
             tt::ScopedLock g(mu);
             if (closed) return RO_E_CLOSED_;
             if (hr < 0) return hr;
-            holder = result;
+            node = result.pin();
         }
-        if (holder) {
-            holder->ptr->AddRef();
-            *r = holder->ptr;
+        if (node) {
+            refs.hold(node, release_com_node<IBuffer_>);
+            if (!tt::com_addref_safe(node->ptr)) return E_FAIL;
+            *r = node->ptr;
         }
         return S_OK;
     }
@@ -507,12 +591,12 @@ struct CompletedU32Op final : IAsyncOpProgU32_ {
     uint32_t result;
     bool closed = false;
     bool completed_set = false;
-    std::shared_ptr<ComRef<tt::IUnknown>> progress;
-    std::shared_ptr<ComRef<IAsyncCompletedHandler_>> completed;
+    ComSlot<tt::IUnknown> progress;
+    ComSlot<IAsyncCompletedHandler_> completed;
     AsyncInfoTearOff<CompletedU32Op> info{this};
 
     CompletedU32Op(HRESULT h, uint32_t v) : hr(h), result(v) {}
-    ~CompletedU32Op() { pthread_mutex_destroy(&mu); }
+    ~CompletedU32Op() { progress.reset(); completed.reset(); pthread_mutex_destroy(&mu); }
 
     bool is_closed()
     {
@@ -521,14 +605,17 @@ struct CompletedU32Op final : IAsyncOpProgU32_ {
     }
     void close_op()
     {
-        std::shared_ptr<ComRef<tt::IUnknown>> rel_p;
-        std::shared_ptr<ComRef<IAsyncCompletedHandler_>> rel_c;
+        tt::CallRefs refs;
+        tt::ComBoxNode<tt::IUnknown> *rel_p = nullptr;
+        tt::ComBoxNode<IAsyncCompletedHandler_> *rel_c = nullptr;
         {
             tt::ScopedLock g(mu);
             closed = true;
-            rel_p.swap(progress);
-            rel_c.swap(completed);
+            rel_p = progress.take();
+            rel_c = completed.take();
         }
+        if (rel_p) refs.hold(rel_p, release_com_node<tt::IUnknown>);
+        if (rel_c) refs.hold(rel_c, release_com_node<IAsyncCompletedHandler_>);
     }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -559,48 +646,73 @@ struct CompletedU32Op final : IAsyncOpProgU32_ {
 
     HRESULT WINAPI put_Progress(tt::IUnknown *h) override
     {
-        if (h && !tt_mem_readable(h, sizeof(void *))) return E_INVALIDARG;
-        auto holder = wrap_com_addref(h);
-        std::shared_ptr<ComRef<tt::IUnknown>> old;
+        if (h && !tt_probe_com_iface(h, 3, true)) return E_INVALIDARG;
+        tt::CallRefs refs;
+        tt::ComBoxNode<tt::IUnknown> *node = nullptr;
+        if (h) {
+            node = tt::ComBoxNode<tt::IUnknown>::retain(h);
+            if (!node) return E_OUTOFMEMORY;
+            refs.hold(node, release_com_node<tt::IUnknown>);
+        }
+        tt::ComBoxNode<tt::IUnknown> *old = nullptr;
         {
             tt::ScopedLock g(mu);
             if (closed) return RO_E_CLOSED_;
-            old = std::move(progress);
-            progress = std::move(holder);
+            old = progress.take();
+            if (node) {
+                node->pin();
+                progress.adopt(node);
+            }
         }
+        if (old) refs.hold(old, release_com_node<tt::IUnknown>);
         return S_OK;
     }
     HRESULT WINAPI get_Progress(tt::IUnknown **h) override
     {
         if (!h || !tt_mem_writable(h, sizeof(void *))) return E_POINTER;
         *h = nullptr;
-        std::shared_ptr<ComRef<tt::IUnknown>> holder;
+        tt::CallRefs refs;
+        tt::ComBoxNode<tt::IUnknown> *node = nullptr;
         {
             tt::ScopedLock g(mu);
             if (closed) return RO_E_CLOSED_;
-            holder = progress;
+            node = progress.pin();
         }
-        if (holder) {
-            holder->ptr->AddRef();
-            *h = holder->ptr;
+        if (node) {
+            refs.hold(node, release_com_node<tt::IUnknown>);
+            if (!tt::com_addref_safe(node->ptr)) return E_FAIL;
+            *h = node->ptr;
         }
         return S_OK;
     }
     HRESULT WINAPI put_Completed(IAsyncCompletedHandler_ *h) override
     {
-        if (h && !tt_mem_readable(h, sizeof(void *))) return E_INVALIDARG;
-        auto holder = wrap_com_addref(h);
+        if (h && !tt_probe_com_iface(h, 4, true)) return E_INVALIDARG;
+        tt::CallRefs refs;
+        tt::ComBoxNode<IAsyncCompletedHandler_> *node = nullptr;
+        if (h) {
+            node = tt::ComBoxNode<IAsyncCompletedHandler_>::retain(h);
+            if (!node) return E_OUTOFMEMORY;
+            refs.hold(node, release_com_node<IAsyncCompletedHandler_>);
+        }
         {
             tt::ScopedLock g(mu);
             if (closed) return RO_E_CLOSED_;
             if (completed_set) return (HRESULT)0x80000018;
             completed_set = true;
-            completed = holder;
+            if (node) {
+                node->pin();
+                completed.adopt(node);
+            }
         }
-        if (holder) {
+        if (node) {
             AddRef();
-            holder->ptr->Invoke(static_cast<IAsyncOpProgU32_ *>(this), hr < 0 ? ASYNC_ERROR_ : ASYNC_COMPLETED_);
-            Release();
+            refs.hold(this);
+            IAsyncCompletedHandler_ *cb = node->ptr;
+            if (tt_probe_com_iface(cb, 4, true)) {
+                tt::AppCall app;
+                cb->Invoke(static_cast<IAsyncOpProgU32_ *>(this), hr < 0 ? ASYNC_ERROR_ : ASYNC_COMPLETED_);
+            }
         }
         return S_OK;
     }
@@ -608,15 +720,17 @@ struct CompletedU32Op final : IAsyncOpProgU32_ {
     {
         if (!h || !tt_mem_writable(h, sizeof(void *))) return E_POINTER;
         *h = nullptr;
-        std::shared_ptr<ComRef<IAsyncCompletedHandler_>> holder;
+        tt::CallRefs refs;
+        tt::ComBoxNode<IAsyncCompletedHandler_> *node = nullptr;
         {
             tt::ScopedLock g(mu);
             if (closed) return RO_E_CLOSED_;
-            holder = completed;
+            node = completed.pin();
         }
-        if (holder) {
-            holder->ptr->AddRef();
-            *h = holder->ptr;
+        if (node) {
+            refs.hold(node, release_com_node<IAsyncCompletedHandler_>);
+            if (!tt::com_addref_safe(node->ptr)) return E_FAIL;
+            *h = node->ptr;
         }
         return S_OK;
     }
@@ -649,7 +763,7 @@ struct SharedMutex {
 
 struct PositionedInputStream final : IInputStream_ {
     std::atomic<LONG> refs{1};
-    std::shared_ptr<ComRef<IStream_>> stm;
+    ComSlot<IStream_> stm;
     std::shared_ptr<SharedMutex> shared_io_mu; /* non-null only when Clone() failed and parent stream is shared */
     uint64_t pos;
     bool closed = false;
@@ -666,18 +780,19 @@ struct PositionedInputStream final : IInputStream_ {
         HRESULT WINAPI GetTrustLevel(int *l) override { return p->GetTrustLevel(l); }
         HRESULT WINAPI Close() override
         {
-            std::shared_ptr<ComRef<IStream_>> to_rel;
+            tt::ComBoxNode<IStream_> *to_rel = nullptr;
             {
                 tt::ScopedLock g(p->mu);
                 p->closed = true;
-                to_rel.swap(p->stm);
+                to_rel = p->stm.take();
             }
+            if (to_rel) to_rel->release();
             return S_OK;
         }
     } closable{this};
 
     PositionedInputStream(IStream_ *s, uint64_t off, std::shared_ptr<SharedMutex> io_mu)
-        : stm(wrap_com_addref(s)), shared_io_mu(std::move(io_mu)), pos(off)
+        : stm(tt::ComBoxNode<IStream_>::retain(s)), shared_io_mu(std::move(io_mu)), pos(off)
     {
     }
     ~PositionedInputStream() { stm.reset(); pthread_mutex_destroy(&mu); }
@@ -714,14 +829,16 @@ struct PositionedInputStream final : IInputStream_ {
         *op = nullptr;
         if (!buffer || !tt_mem_readable(buffer, sizeof(void *))) return E_POINTER;
 
-        std::shared_ptr<ComRef<IStream_>> sh;
+        tt::CallRefs refs;
+        tt::ComBoxNode<IStream_> *sh = nullptr;
         uint64_t cur_pos = 0;
         {
             tt::ScopedLock g(mu);
             if (closed || !stm) return RO_E_CLOSED_;
-            sh = stm;
+            sh = stm.pin();
             cur_pos = pos;
         }
+        refs.hold(sh, release_com_node<IStream_>);
         IStream_ *s = sh->ptr;
 
         uint32_t cap = 0;
@@ -755,7 +872,7 @@ struct PositionedInputStream final : IInputStream_ {
             }
             if (hr >= 0) hr = buffer->put_Length(got);
         }
-        sh.reset();
+        refs.undo(sh);
         if (hr >= 0) {
             uint64_t next_pos = cur_pos;
             if (!tt::checked_add(cur_pos, (uint64_t)got, &next_pos)) hr = E_BOUNDS;
@@ -764,14 +881,14 @@ struct PositionedInputStream final : IInputStream_ {
                 pos = next_pos;
             }
         }
-        *op = new (std::nothrow) CompletedBufOp(hr < 0 ? hr : S_OK, hr < 0 ? nullptr : buffer);
+        *op = CompletedBufOp::create(hr < 0 ? hr : S_OK, hr < 0 ? nullptr : buffer);
         return *op ? S_OK : E_OUTOFMEMORY;
     }
 };
 
 struct PositionedOutputStream final : IOutputStream_ {
     std::atomic<LONG> refs{1};
-    std::shared_ptr<ComRef<IStream_>> stm;
+    ComSlot<IStream_> stm;
     std::shared_ptr<SharedMutex> shared_io_mu;
     uint64_t pos;
     bool closed = false;
@@ -788,18 +905,19 @@ struct PositionedOutputStream final : IOutputStream_ {
         HRESULT WINAPI GetTrustLevel(int *l) override { return p->GetTrustLevel(l); }
         HRESULT WINAPI Close() override
         {
-            std::shared_ptr<ComRef<IStream_>> to_rel;
+            tt::ComBoxNode<IStream_> *to_rel = nullptr;
             {
                 tt::ScopedLock g(p->mu);
                 p->closed = true;
-                to_rel.swap(p->stm);
+                to_rel = p->stm.take();
             }
+            if (to_rel) to_rel->release();
             return S_OK;
         }
     } closable{this};
 
     PositionedOutputStream(IStream_ *s, uint64_t off, std::shared_ptr<SharedMutex> io_mu)
-        : stm(wrap_com_addref(s)), shared_io_mu(std::move(io_mu)), pos(off)
+        : stm(tt::ComBoxNode<IStream_>::retain(s)), shared_io_mu(std::move(io_mu)), pos(off)
     {
     }
     ~PositionedOutputStream() { stm.reset(); pthread_mutex_destroy(&mu); }
@@ -836,14 +954,16 @@ struct PositionedOutputStream final : IOutputStream_ {
         *op = nullptr;
         if (!buffer || !tt_mem_readable(buffer, sizeof(void *))) return E_POINTER;
 
-        std::shared_ptr<ComRef<IStream_>> sh;
+        tt::CallRefs refs;
+        tt::ComBoxNode<IStream_> *sh = nullptr;
         uint64_t cur_pos = 0;
         {
             tt::ScopedLock g(mu);
             if (closed || !stm) return RO_E_CLOSED_;
-            sh = stm;
+            sh = stm.pin();
             cur_pos = pos;
         }
+        refs.hold(sh, release_com_node<IStream_>);
         IStream_ *s = sh->ptr;
         uint32_t len = 0, cap = 0;
         HRESULT hr = buffer->get_Length(&len);
@@ -880,7 +1000,7 @@ struct PositionedOutputStream final : IOutputStream_ {
                 if (hr >= 0) hr = s->Write(src, len, &written);
             }
         }
-        sh.reset();
+        refs.undo(sh);
         if (hr >= 0) {
             uint64_t next_pos = cur_pos;
             if (!tt::checked_add(cur_pos, (uint64_t)written, &next_pos)) hr = E_BOUNDS;
@@ -897,14 +1017,17 @@ struct PositionedOutputStream final : IOutputStream_ {
     {
         if (!op || !tt_mem_writable(op, sizeof(void *))) return E_POINTER;
         *op = nullptr;
-        std::shared_ptr<ComRef<IStream_>> sh;
+        tt::CallRefs refs;
+        tt::ComBoxNode<IStream_> *sh = nullptr;
         {
             tt::ScopedLock g(mu);
             if (closed || !stm) return RO_E_CLOSED_;
-            sh = stm;
+            sh = stm.pin();
         }
-        HRESULT hr = sh->ptr->Commit(0);
-        sh.reset();
+        refs.hold(sh, release_com_node<IStream_>);
+        HRESULT hr;
+        { tt::AppCall app; hr = sh->ptr->Commit(0); }
+        refs.undo(sh);
         *op = new (std::nothrow) CompletedBoolOp(hr < 0 ? hr : S_OK, hr >= 0 ? 1 : 0);
         return *op ? S_OK : E_OUTOFMEMORY;
     }
@@ -913,8 +1036,8 @@ struct PositionedOutputStream final : IOutputStream_ {
 struct RandomAccessStreamObj final : IRandomAccessStream_ {
     std::atomic<LONG> refs{1};
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-    std::shared_ptr<SharedMutex> io_mu = std::make_shared<SharedMutex>();
-    std::shared_ptr<ComRef<IStream_>> stm;
+    std::shared_ptr<SharedMutex> io_mu;
+    ComSlot<IStream_> stm;
     bool can_read = true;
     bool can_write = true;
     bool closed = false;
@@ -958,22 +1081,24 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
         HRESULT WINAPI GetTrustLevel(int *l) override { return p->GetTrustLevel(l); }
         HRESULT WINAPI Close() override
         {
-            std::shared_ptr<ComRef<IStream_>> to_rel;
+            tt::ComBoxNode<IStream_> *to_rel = nullptr;
             {
                 tt::ScopedLock g(p->mu);
                 p->closed = true;
-                to_rel.swap(p->stm);
+                to_rel = p->stm.take();
             }
+            if (to_rel) to_rel->release();
             return S_OK;
         }
     } closable{this};
 
-    explicit RandomAccessStreamObj(IStream_ *s) : stm(wrap_com_addref(s))
+    explicit RandomAccessStreamObj(IStream_ *s) : stm(tt::ComBoxNode<IStream_>::retain(s))
     {
+        if (auto *m = new (std::nothrow) SharedMutex()) io_mu.reset(m);
         if (stm) {
             STATSTG_ st;
             memset(&st, 0, sizeof(st));
-            if (stm->ptr->Stat(&st, 1 /* STATFLAG_NONAME */) >= 0 && st.grfMode != 0) {
+            if (stm.get()->Stat(&st, 1 /* STATFLAG_NONAME */) >= 0 && st.grfMode != 0) {
                 DWORD rw = st.grfMode & 3u;
                 can_read = (rw != 1u /* STGM_WRITE */);
                 can_write = (rw == 1u || rw == 2u /* STGM_READWRITE */);
@@ -1017,13 +1142,15 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
 
     IStream_ *acquire_stream()
     {
-        std::shared_ptr<ComRef<IStream_>> sh;
+        tt::CallRefs refs;
+        tt::ComBoxNode<IStream_> *sh = nullptr;
         {
             tt::ScopedLock g(mu);
             if (closed || !stm) return nullptr;
-            sh = stm;
+            sh = stm.pin();
         }
-        { tt::AppCall app; sh->ptr->AddRef(); }
+        refs.hold(sh, release_com_node<IStream_>);
+        if (!tt::com_addref_safe(sh->ptr)) return nullptr;
         return sh->ptr;
     }
 
@@ -1092,15 +1219,29 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
         if (position > (uint64_t)INT64_MAX) return E_INVALIDARG;
         IStream_ *s = acquire_stream();
         if (!s) return RO_E_CLOSED_;
+        tt::CallRefs refs;
+        refs.hold(s, [](void *p) { tt::com_release_safe(static_cast<IStream_ *>(p)); });
         IStream_ *cloned = nullptr;
-        if (s->Clone(&cloned) >= 0 && cloned) {
-            *stream = new (std::nothrow) PositionedInputStream(cloned, position, nullptr);
-            cloned->Release();
-        } else {
-            *stream = new (std::nothrow) PositionedInputStream(s, position, io_mu);
+        HRESULT chr = E_FAIL;
+        if (tt_probe_com_slots(s, { 13 }, false)) {
+            tt::AppCall app;
+            chr = s->Clone(&cloned);
         }
-        s->Release();
-        return *stream ? S_OK : E_OUTOFMEMORY;
+        PositionedInputStream *obj = nullptr;
+        if (chr >= 0 && cloned) {
+            refs.hold(cloned, [](void *p) { tt::com_release_safe(static_cast<IStream_ *>(p)); });
+            obj = new (std::nothrow) PositionedInputStream(cloned, position, nullptr);
+            refs.undo(cloned);
+        } else {
+            obj = new (std::nothrow) PositionedInputStream(s, position, io_mu);
+        }
+        refs.undo(s);
+        if (!obj || !obj->stm) {
+            if (obj) obj->Release();
+            return E_OUTOFMEMORY;
+        }
+        *stream = obj;
+        return S_OK;
     }
     HRESULT WINAPI GetOutputStreamAt(uint64_t position, IOutputStream_ **stream) override
     {
@@ -1110,15 +1251,29 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
         if (position > (uint64_t)INT64_MAX) return E_INVALIDARG;
         IStream_ *s = acquire_stream();
         if (!s) return RO_E_CLOSED_;
+        tt::CallRefs refs;
+        refs.hold(s, [](void *p) { tt::com_release_safe(static_cast<IStream_ *>(p)); });
         IStream_ *cloned = nullptr;
-        if (s->Clone(&cloned) >= 0 && cloned) {
-            *stream = new (std::nothrow) PositionedOutputStream(cloned, position, nullptr);
-            cloned->Release();
-        } else {
-            *stream = new (std::nothrow) PositionedOutputStream(s, position, io_mu);
+        HRESULT chr = E_FAIL;
+        if (tt_probe_com_slots(s, { 13 }, false)) {
+            tt::AppCall app;
+            chr = s->Clone(&cloned);
         }
-        s->Release();
-        return *stream ? S_OK : E_OUTOFMEMORY;
+        PositionedOutputStream *obj = nullptr;
+        if (chr >= 0 && cloned) {
+            refs.hold(cloned, [](void *p) { tt::com_release_safe(static_cast<IStream_ *>(p)); });
+            obj = new (std::nothrow) PositionedOutputStream(cloned, position, nullptr);
+            refs.undo(cloned);
+        } else {
+            obj = new (std::nothrow) PositionedOutputStream(s, position, io_mu);
+        }
+        refs.undo(s);
+        if (!obj || !obj->stm) {
+            if (obj) obj->Release();
+            return E_OUTOFMEMORY;
+        }
+        *stream = obj;
+        return S_OK;
     }
     HRESULT WINAPI get_Position(uint64_t *value) override
     {
@@ -1160,7 +1315,10 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
         if (hr < 0 || !cloned) return hr < 0 ? hr : E_FAIL;
         auto *obj = new (std::nothrow) RandomAccessStreamObj(cloned);
         cloned->Release();
-        if (!obj) return E_OUTOFMEMORY;
+        if (!obj || !obj->io_mu || !obj->stm) {
+            if (obj) obj->Release();
+            return E_OUTOFMEMORY;
+        }
         obj->can_read = can_read;
         obj->can_write = can_write;
         obj->publish();
@@ -1221,7 +1379,7 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
             }
         }
         s->Release();
-        *op = new (std::nothrow) CompletedBufOp(hr < 0 ? hr : S_OK, hr < 0 ? nullptr : buffer);
+        *op = CompletedBufOp::create(hr < 0 ? hr : S_OK, hr < 0 ? nullptr : buffer);
         return *op ? S_OK : E_OUTOFMEMORY;
     }
 
@@ -1928,7 +2086,10 @@ static WINAPI HRESULT tt_CreateRandomAccessStreamOverStream(IStream_ *stream, in
     if (options != 0 /* BSOS_DEFAULT */ && options != 1 /* BSOS_PREFERDESTINATIONSTREAM */) return E_INVALIDARG;
 
     auto *obj = new (std::nothrow) RandomAccessStreamObj(stream);
-    if (!obj) return E_OUTOFMEMORY;
+    if (!obj || !obj->io_mu || !obj->stm) {
+        if (obj) obj->Release();
+        return E_OUTOFMEMORY;
+    }
     obj->publish();
     HRESULT hr = obj->QueryInterface(*riid, ppv);
     obj->Release();
@@ -1953,7 +2114,10 @@ static WINAPI HRESULT tt_CreateRandomAccessStreamOnFile(const WCHAR *filePath, D
     if (hr < 0 || !stm) return hr < 0 ? hr : E_FAIL;
     auto *obj = new (std::nothrow) RandomAccessStreamObj(stm);
     stm->Release();
-    if (!obj) return E_OUTOFMEMORY;
+    if (!obj || !obj->io_mu || !obj->stm) {
+        if (obj) obj->Release();
+        return E_OUTOFMEMORY;
+    }
     obj->can_read = true;
     obj->can_write = (accessMode == 1u);
     obj->publish();

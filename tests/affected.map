@@ -14445,3 +14445,18 @@ src/p4_satellites.cpp                ^test_h14_p6d_sys_1440\b
 src/fusion.cpp                       ^test_h14_p6d_sys_1440\b
 src/netsh.cpp                        ^test_h14_p6d_sys_1440\b
 tests/test_h14_p6d_sys_1440.c        ^test_h14_p6d_sys_1440\b
+# test_h14_p6a_shurl_1440: Hunt-14 P6A shcore/explorer/shlwapi/shreg/urlmon/shdocvw/qmgr/ieframe/jsproxy
+src/shcore_ext.cpp                   ^test_h14_p6a_shurl_1440\b
+src/explorer.cpp                     ^test_h14_p6a_shurl_1440\b
+src/shlwapi_com.cpp                  ^test_h14_p6a_shurl_1440\b
+src/shlwapi_assoc.cpp                ^test_h14_p6a_shurl_1440\b
+src/shlwapi_ui.cpp                   ^test_h14_p6a_shurl_1440\b
+src/shlwapi_reg.cpp                  ^test_h14_p6a_shurl_1440\b
+src/shlwapi_ext.cpp                  ^test_h14_p6a_shurl_1440\b
+src/shreg.cpp                        ^test_h14_p6a_shurl_1440\b
+src/urlmon.cpp                       ^test_h14_p6a_shurl_1440\b
+src/shdocvw.cpp                      ^test_h14_p6a_shurl_1440\b
+src/qmgr.cpp                         ^test_h14_p6a_shurl_1440\b
+src/ieframe_webbrowser.cpp           ^test_h14_p6a_shurl_1440\b
+src/jsproxy.cpp                      ^test_h14_p6a_shurl_1440\b
+tests/test_h14_p6a_shurl_1440.c      ^test_h14_p6a_shurl_1440\b

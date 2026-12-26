@@ -1255,7 +1255,10 @@ bool read_pac_file(const char *win_path, std::string &out)
     std::string p(win_path, plen);
     char *u = tt_win_to_unix(tt::AU(p.c_str()));
     if (!u) return false;
-    int fd = open(u, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    int fd;
+    do {
+        fd = open(u, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    } while (fd < 0 && errno == EINTR);
     free(u);
     if (fd < 0) return false;
     struct stat st;

@@ -1320,21 +1320,28 @@ int tt_explorer_main(void)
     LONG own = __atomic_load_n(&factory_refs, __ATOMIC_ACQUIRE) - before;   /* the registration's references */
     typedef UINT_PTR (WINAPI *settimer_t)(HWND, UINT_PTR, UINT, void *);
     fn<settimer_t>("user32", "SetTimer")(nullptr, 0, 1000, nullptr);
-    struct MSG_ { HWND h; UINT m; WPARAM w; LPARAM l; DWORD t; LONG x, y; DWORD priv; } msg;
+    struct MSG_ { HWND h; UINT m; WPARAM w; LPARAM l; DWORD t; LONG x, y; DWORD priv; };
+    tt::GuestScratch<MSG_> msg;
+    if (!msg) {
+        if (cookie) revoke(cookie);
+        fn<void (WINAPI *)(void)>("ole32", "CoUninitialize")();
+        return 2;
+    }
+    tt::UnwindUndo free_msg(msg.heap ? (void *)msg.ptr : nullptr, [](void *p) { if (p) tt_heap_free(p); }, false);
     typedef BOOL (WINAPI *gm_t)(MSG_ *, HWND, UINT, UINT);
     typedef BOOL (WINAPI *pm_t)(MSG_ *, HWND, UINT, UINT, UINT);
     auto busy = [&](LONG reg_refs) { return __atomic_load_n(&live, __ATOMIC_ACQUIRE) > 0 || __atomic_load_n(&factory_refs, __ATOMIC_ACQUIRE) > reg_refs; };
     int idle = 0;
-    while (fn<gm_t>("user32", "GetMessageW")(&msg, nullptr, 0, 0) > 0) {
-        if (msg.m == 0x0113 /* WM_TIMER */ && !msg.h) {
+    while (fn<gm_t>("user32", "GetMessageW")(msg.get(), nullptr, 0, 0) > 0) {
+        if (msg->m == 0x0113 /* WM_TIMER */ && !msg->h) {
             idle = busy(own) ? 0 : idle + 1;
             if (idle < 10) continue;
             /* bug (review 103 F12): the loop ended first and revoked after; an activation in between got a
              * class object of a server on its way out. Revoke, run what arrived meanwhile, look again. */
             revoke(cookie); cookie = 0;
-            while (fn<pm_t>("user32", "PeekMessageW")(&msg, nullptr, 0, 0, 1 /* PM_REMOVE */)) {
-                fn<BOOL (WINAPI *)(const MSG_ *)>("user32", "TranslateMessage")(&msg);
-                fn<LRESULT (WINAPI *)(const MSG_ *)>("user32", "DispatchMessageW")(&msg);
+            while (fn<pm_t>("user32", "PeekMessageW")(msg.get(), nullptr, 0, 0, 1 /* PM_REMOVE */)) {
+                fn<BOOL (WINAPI *)(const MSG_ *)>("user32", "TranslateMessage")(msg.get());
+                fn<LRESULT (WINAPI *)(const MSG_ *)>("user32", "DispatchMessageW")(msg.get());
             }
             if (!busy(0)) break;
             before = __atomic_load_n(&factory_refs, __ATOMIC_ACQUIRE);
@@ -1343,8 +1350,8 @@ int tt_explorer_main(void)
             idle = 0;
             continue;
         }
-        fn<BOOL (WINAPI *)(const MSG_ *)>("user32", "TranslateMessage")(&msg);
-        fn<LRESULT (WINAPI *)(const MSG_ *)>("user32", "DispatchMessageW")(&msg);
+        fn<BOOL (WINAPI *)(const MSG_ *)>("user32", "TranslateMessage")(msg.get());
+        fn<LRESULT (WINAPI *)(const MSG_ *)>("user32", "DispatchMessageW")(msg.get());
     }
     if (cookie) revoke(cookie);
     fn<void (WINAPI *)(void)>("ole32", "CoUninitialize")();

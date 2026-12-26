@@ -6,6 +6,7 @@
 #include "titania.h"
 #include "nls.h"
 #include "com.h"
+#include "util/guest_probe.h"
 #include "util/sized_read.h"
 #include "util/guid.h"
 #include <climits>
@@ -132,15 +133,22 @@ USKey *make(const WCHAR *path, void *relative, USKey *rel_k)
     else { k->cu_start = HKCU_; k->lm_start = HKLM_; }
     return k;
 }
+bool read_astr_u16(const char *s, std::u16string &out)
+{
+    out.clear();
+    if (!s) return true;
+    size_t n = 0;
+    if (!tt_safe_cstrnlen(s, 65536, &n)) return false;
+    WCHAR *x = tt_acp2w(s, (int)n);
+    if (!x) return false;
+    out.assign((const char16_t *)x);
+    free(x);
+    return true;
+}
 std::u16string w(const char *s)
 {
-    if (!s) return std::u16string();
-    size_t n = 0;
-    if (!tt_safe_strnlen(s, 1, 65536, &n)) return std::u16string();
-    WCHAR *x = tt_acp2w(s, (int)n);
-    if (!x) return std::u16string();
-    std::u16string r((const char16_t *)x);
-    free(x);
+    std::u16string r;
+    read_astr_u16(s, r);
     return r;
 }
 const WCHAR *wp(const char *s, const std::u16string &x) { return s ? (const WCHAR *)x.c_str() : nullptr; }
@@ -156,17 +164,29 @@ void narrow_strings(DWORD type, std::vector<BYTE> &d)
 LONG copy_out(const std::vector<BYTE> &d, void *data, DWORD *len)
 {
     if (!len) return data ? ERROR_INVALID_PARAMETER : ERROR_SUCCESS;
+    if (!tt_mem_writable(len, sizeof(*len))) return ERROR_INVALID_PARAMETER;
+    DWORD cap = *len;
     DWORD need = (DWORD)d.size();
-    if (data && *len < need) { *len = need; return ERROR_MORE_DATA; }
-    if (data && need) memcpy(data, d.data(), need);
+    if (data && cap < need) { *len = need; return ERROR_MORE_DATA; }
+    if (data && need) {
+        if (!tt_mem_writable(data, need)) return ERROR_INVALID_PARAMETER;
+        memcpy(data, d.data(), need);
+    }
     *len = need;
     return ERROR_SUCCESS;
 }
 /* the default data for a value that is not there: only whole (Win11 26100), else the lookup's error */
 LONG use_default(LONG r, const void *def, DWORD deflen, void *data, DWORD *len)
 {
-    if (!def || !deflen || !len || deflen > *len) return r;
-    if (data) memmove(data, def, deflen);
+    if (!def || !deflen || !len) return r;
+    if (!tt_mem_writable(len, sizeof(*len))) return ERROR_INVALID_PARAMETER;
+    DWORD cap = *len;
+    if (deflen > cap) return r;
+    if (!tt_mem_readable(def, deflen)) return ERROR_INVALID_PARAMETER;
+    if (data) {
+        if (!tt_mem_writable(data, deflen)) return ERROR_INVALID_PARAMETER;
+        memmove(data, def, deflen);
+    }
     *len = deflen;
     return ERROR_SUCCESS;
 }
@@ -180,13 +200,16 @@ static WINAPI LONG tt_SHRegOpenUSKeyW(const WCHAR *path, DWORD sam, void *relati
         if (!tt_mem_writable(out, sizeof(*out))) return ERROR_INVALID_PARAMETER;
         *out = nullptr;
     }
+    std::u16string path_s;
+    if (path && !tt_read_guest_wstr(path, path_s, 65536)) return ERROR_INVALID_PARAMETER;
+    const WCHAR *pathp = path ? (const WCHAR *)path_s.c_str() : nullptr;
     USRef rel = us_acquire(relative);
     if (relative && !is_predef(relative) && !rel) return ERROR_INVALID_PARAMETER;
-    USKey *k = make(path, relative, rel.k);
+    USKey *k = make(pathp, relative, rel.k);
     if (!k) return ERROR_NOT_ENOUGH_MEMORY;
     LONG r1 = ~0, r2;
-    if (!ignore_hkcu && (r1 = k->cu_start ? reg_open()(k->cu_start, path, 0, sam, &k->cu) : 2)) k->cu = nullptr;
-    if ((r2 = k->lm_start ? reg_open()(k->lm_start, path, 0, sam, &k->lm) : 2)) k->lm = nullptr;
+    if (!ignore_hkcu && (r1 = k->cu_start ? reg_open()(k->cu_start, pathp, 0, sam, &k->cu) : 2)) k->cu = nullptr;
+    if ((r2 = k->lm_start ? reg_open()(k->lm_start, pathp, 0, sam, &k->lm) : 2)) k->lm = nullptr;
     if (r1 && r2) { close_us_final(k); return r2; }   /* neither exists */
     if (out) {
         if (!us_register(k)) { close_us_final(k); return ERROR_NOT_ENOUGH_MEMORY; }
@@ -195,20 +218,27 @@ static WINAPI LONG tt_SHRegOpenUSKeyW(const WCHAR *path, DWORD sam, void *relati
     return ERROR_SUCCESS;
 }
 static WINAPI LONG tt_SHRegOpenUSKeyA(const char *path, DWORD sam, void *relative, void **out, BOOL ignore_hkcu)
-{ std::u16string p = w(path); return tt_SHRegOpenUSKeyW(wp(path, p), sam, relative, out, ignore_hkcu); }
+{
+    std::u16string p;
+    if (!read_astr_u16(path, p)) return ERROR_INVALID_PARAMETER;
+    return tt_SHRegOpenUSKeyW(wp(path, p), sam, relative, out, ignore_hkcu);
+}
 /* SHRegCreateUSKey: SHREGSET_HKCU / SHREGSET_FORCE_HKCU create below HKCU, the HKLM flags below HKLM */
 static WINAPI LONG tt_SHRegCreateUSKeyW(const WCHAR *path, DWORD sam, void *relative, void **out, DWORD flags)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return ERROR_INVALID_PARAMETER;
     *out = nullptr;
     if ((flags & ~0xFu) || !(flags & 0xF)) return ERROR_INVALID_PARAMETER;
+    std::u16string path_s;
+    if (path && !tt_read_guest_wstr(path, path_s, 65536)) return ERROR_INVALID_PARAMETER;
+    const WCHAR *pathp = path ? (const WCHAR *)path_s.c_str() : nullptr;
     USRef rel = us_acquire(relative);
     if (relative && !is_predef(relative) && !rel) return ERROR_INVALID_PARAMETER;
-    USKey *k = make(path, relative, rel.k);
+    USKey *k = make(pathp, relative, rel.k);
     if (!k) return ERROR_NOT_ENOUGH_MEMORY;
     LONG r = ERROR_SUCCESS;
-    if (flags & (SET_HKCU | SET_FORCE_HKCU)) r = reg_create()(k->cu_start, path, 0, nullptr, 0, sam, nullptr, &k->cu, nullptr);
-    if (!r && (flags & (SET_HKLM | SET_FORCE_HKLM))) r = reg_create()(k->lm_start, path, 0, nullptr, 0, sam, nullptr, &k->lm, nullptr);
+    if (flags & (SET_HKCU | SET_FORCE_HKCU)) r = reg_create()(k->cu_start, pathp, 0, nullptr, 0, sam, nullptr, &k->cu, nullptr);
+    if (!r && (flags & (SET_HKLM | SET_FORCE_HKLM))) r = reg_create()(k->lm_start, pathp, 0, nullptr, 0, sam, nullptr, &k->lm, nullptr);
     if (rel) invalidate_both(rel.k);
     if (r) { close_us_final(k); return r; }
     if (!us_register(k)) { close_us_final(k); return ERROR_NOT_ENOUGH_MEMORY; }
@@ -216,7 +246,11 @@ static WINAPI LONG tt_SHRegCreateUSKeyW(const WCHAR *path, DWORD sam, void *rela
     return ERROR_SUCCESS;
 }
 static WINAPI LONG tt_SHRegCreateUSKeyA(const char *path, DWORD sam, void *relative, void **out, DWORD flags)
-{ std::u16string p = w(path); return tt_SHRegCreateUSKeyW(wp(path, p), sam, relative, out, flags); }
+{
+    std::u16string p;
+    if (!read_astr_u16(path, p)) return ERROR_INVALID_PARAMETER;
+    return tt_SHRegCreateUSKeyW(wp(path, p), sam, relative, out, flags);
+}
 static WINAPI LONG tt_SHRegCloseUSKey(void *h)
 {
     if (!h || is_predef(h)) return ERROR_INVALID_PARAMETER;
@@ -247,7 +281,10 @@ static WINAPI LONG tt_SHRegQueryUSValueW(void *h, const WCHAR *value, DWORD *typ
 }
 static WINAPI LONG tt_SHRegQueryUSValueA(void *h, const char *value, DWORD *type, void *data, DWORD *len, BOOL ignore_hkcu, void *def, DWORD deflen)
 {
-    std::u16string v = w(value);
+    std::u16string v;
+    if (!read_astr_u16(value, v)) return ERROR_INVALID_PARAMETER;
+    if (type && !tt_mem_writable(type, sizeof(*type))) return ERROR_INVALID_PARAMETER;
+    if (len && !tt_mem_writable(len, sizeof(*len))) return ERROR_INVALID_PARAMETER;
     DWORD t = 0, n = 0;
     LONG r = tt_SHRegQueryUSValueW(h, wp(value, v), &t, nullptr, &n, ignore_hkcu, nullptr, 0);
     std::vector<BYTE> d;
@@ -275,7 +312,8 @@ static WINAPI LONG tt_SHRegGetUSValueW(const WCHAR *sub, const WCHAR *value, DWO
 static WINAPI LONG tt_SHRegGetUSValueA(const char *sub, const char *value, DWORD *type, void *data, DWORD *len, BOOL ignore_hkcu, void *def, DWORD deflen)
 {
     if (!data && !len && !type) return ERROR_SUCCESS;
-    std::u16string s = w(sub);
+    std::u16string s, v;
+    if (!read_astr_u16(sub, s) || !read_astr_u16(value, v)) return ERROR_INVALID_PARAMETER;
     void *h = nullptr;
     LONG r = tt_SHRegOpenUSKeyW(wp(sub, s), 0x1, nullptr, &h, ignore_hkcu);
     if (r) {
@@ -307,7 +345,11 @@ static WINAPI BOOL tt_SHRegGetBoolUSValueW(const WCHAR *sub, const WCHAR *value,
     return to_bool(t, d, n, def);
 }
 static WINAPI BOOL tt_SHRegGetBoolUSValueA(const char *sub, const char *value, BOOL ignore_hkcu, BOOL def)
-{ std::u16string s = w(sub), v = w(value); return tt_SHRegGetBoolUSValueW(wp(sub, s), wp(value, v), ignore_hkcu, def); }
+{
+    std::u16string s, v;
+    if (!read_astr_u16(sub, s) || !read_astr_u16(value, v)) return def;
+    return tt_SHRegGetBoolUSValueW(wp(sub, s), wp(value, v), ignore_hkcu, def);
+}
 
 /* SHREGSET_HKCU/HKLM write where the value is missing, the FORCE flags always; a missing key is created */
 static WINAPI LONG tt_SHRegWriteUSValueW(void *h, const WCHAR *value, DWORD type, const void *data, DWORD len, DWORD flags)
@@ -346,7 +388,8 @@ static WINAPI LONG tt_SHRegWriteUSValueW(void *h, const WCHAR *value, DWORD type
 }
 static WINAPI LONG tt_SHRegWriteUSValueA(void *h, const char *value, DWORD type, const void *data, DWORD len, DWORD flags)
 {
-    std::u16string v = w(value);
+    std::u16string v;
+    if (!read_astr_u16(value, v)) return ERROR_INVALID_PARAMETER;
     if (type == REG_SZ_ || type == REG_EXPAND_SZ_ || type == 7) {   /* narrow string data */
         if (len > (DWORD)INT_MAX) return ERROR_INVALID_PARAMETER;
         if (len && (!data || !tt_mem_readable(data, len))) return ERROR_INVALID_PARAMETER;
@@ -376,7 +419,8 @@ static WINAPI LONG tt_SHRegSetUSValueW(const WCHAR *sub, const WCHAR *value, DWO
 static WINAPI LONG tt_SHRegSetUSValueA(const char *sub, const char *value, DWORD type, const void *data, DWORD len, DWORD flags)
 {
     if (!data) return ERROR_INVALID_FUNCTION_;
-    std::u16string s = w(sub);
+    std::u16string s, v;
+    if (!read_astr_u16(sub, s) || !read_astr_u16(value, v)) return ERROR_INVALID_PARAMETER;
     void *h = nullptr;
     LONG r = tt_SHRegCreateUSKeyW(wp(sub, s), 0xF003F, nullptr, &h, flags & 0xF);
     if (r) return r;
@@ -401,7 +445,12 @@ static WINAPI LONG tt_SHRegDeleteUSValueW(void *h, const WCHAR *value, int flags
     invalidate_both(k);
     return r;
 }
-static WINAPI LONG tt_SHRegDeleteUSValueA(void *h, const char *value, int flags) { std::u16string v = w(value); return tt_SHRegDeleteUSValueW(h, wp(value, v), flags); }
+static WINAPI LONG tt_SHRegDeleteUSValueA(void *h, const char *value, int flags)
+{
+    std::u16string v;
+    if (!read_astr_u16(value, v)) return ERROR_INVALID_PARAMETER;
+    return tt_SHRegDeleteUSValueW(h, wp(value, v), flags);
+}
 /* a subkey without values and subkeys; ERROR_KEY_HAS_CHILDREN otherwise */
 static LONG delete_empty(HANDLE parent, const WCHAR *sub)
 {
@@ -431,7 +480,12 @@ static WINAPI LONG tt_SHRegDeleteEmptyUSKeyW(void *h, const WCHAR *sub, int flag
     invalidate_both(k);
     return r;
 }
-static WINAPI LONG tt_SHRegDeleteEmptyUSKeyA(void *h, const char *sub, int flags) { std::u16string s = w(sub); return tt_SHRegDeleteEmptyUSKeyW(h, wp(sub, s), flags); }
+static WINAPI LONG tt_SHRegDeleteEmptyUSKeyA(void *h, const char *sub, int flags)
+{
+    std::u16string s;
+    if (!read_astr_u16(sub, s)) return ERROR_INVALID_PARAMETER;
+    return tt_SHRegDeleteEmptyUSKeyW(h, wp(sub, s), flags);
+}
 
 /* ------------------------------------------------------------------ enumeration */
 
@@ -506,13 +560,17 @@ HANDLE enum_side(USKey *k, void *h, int flags)
 static LONG enum_us_key_w(void *h, DWORD i, WCHAR *name, DWORD *len, int flags, bool rebuild_zero)
 {
     USRef uk = us_acquire(h);
-    if (!len || (!is_predef(h) && !uk)) return ERROR_INVALID_PARAMETER;
+    if (!len || !tt_mem_writable(len, sizeof(*len)) || (!is_predef(h) && !uk)) return ERROR_INVALID_PARAMETER;
     static RegEnumKeyExW_t ek = api<RegEnumKeyExW_t>("advapi32", "RegEnumKeyExW");
     if (flags == ENUM_BOTH && uk) {
         HANDLE k; std::u16string n;
         if (!both_entry(uk.k, i, true, &k, &n, rebuild_zero)) return ERROR_NO_MORE_ITEMS_;
-        if (*len <= n.size()) return ERROR_MORE_DATA;
-        if (name) memcpy(name, n.c_str(), (n.size() + 1) * 2);
+        DWORD cap = *len;
+        if (cap <= n.size()) return ERROR_MORE_DATA;
+        if (name) {
+            if (!tt_probe_write_array(name, n.size() + 1, sizeof(WCHAR))) return ERROR_INVALID_PARAMETER;
+            memcpy(name, n.c_str(), (n.size() + 1) * 2);
+        }
         *len = (DWORD)n.size();
         return ERROR_SUCCESS;
     }
@@ -524,7 +582,8 @@ static WINAPI LONG tt_SHRegEnumUSKeyW(void *h, DWORD i, WCHAR *name, DWORD *len,
 { return enum_us_key_w(h, i, name, len, flags, true); }
 static WINAPI LONG tt_SHRegEnumUSKeyA(void *h, DWORD i, char *name, DWORD *len, int flags)
 {
-    if (!len) return ERROR_INVALID_PARAMETER;
+    if (!len || !tt_mem_writable(len, sizeof(*len))) return ERROR_INVALID_PARAMETER;
+    DWORD cap = *len;
     WCHAR sb[256];
     std::vector<WCHAR> hb;
     WCHAR *bp = sb;
@@ -540,20 +599,25 @@ static WINAPI LONG tt_SHRegEnumUSKeyA(void *h, DWORD i, char *name, DWORD *len, 
     char *u = tt_w2acp(bp, (int)n);
     if (!u) return ERROR_NOT_ENOUGH_MEMORY;
     DWORD l = (DWORD)strlen(u);
-    if (*len <= l) { free(u); return ERROR_MORE_DATA; }
-    if (name) memcpy(name, u, l + 1);
+    if (cap <= l) { free(u); return ERROR_MORE_DATA; }
+    if (name) {
+        if (!tt_mem_writable(name, (size_t)l + 1)) { free(u); return ERROR_INVALID_PARAMETER; }
+        memcpy(name, u, l + 1);
+    }
     *len = l; free(u);
     return ERROR_SUCCESS;
 }
 static LONG enum_us_value_w(void *h, DWORD i, WCHAR *name, DWORD *nlen, DWORD *type, void *data, DWORD *dlen, int flags, bool rebuild_zero)
 {
     USRef uk = us_acquire(h);
-    if (!nlen || (!is_predef(h) && !uk)) return ERROR_INVALID_PARAMETER;
+    if (!nlen || !tt_mem_writable(nlen, sizeof(*nlen)) || (!is_predef(h) && !uk)) return ERROR_INVALID_PARAMETER;
     static RegEnumValueW_t ev = api<RegEnumValueW_t>("advapi32", "RegEnumValueW");
     if (flags == ENUM_BOTH && uk) {
         HANDLE k; std::u16string n;
         if (!both_entry(uk.k, i, false, &k, &n, rebuild_zero)) return ERROR_NO_MORE_ITEMS_;
-        if (*nlen <= n.size()) return ERROR_MORE_DATA;
+        DWORD cap = *nlen;
+        if (cap <= n.size()) return ERROR_MORE_DATA;
+        if (name && !tt_probe_write_array(name, n.size() + 1, sizeof(WCHAR))) return ERROR_INVALID_PARAMETER;
         LONG r = reg_query()(k, (const WCHAR *)n.c_str(), nullptr, type, (BYTE *)data, dlen);
         if (r) return r;
         if (name) memcpy(name, n.c_str(), (n.size() + 1) * 2);
@@ -568,7 +632,10 @@ static WINAPI LONG tt_SHRegEnumUSValueW(void *h, DWORD i, WCHAR *name, DWORD *nl
 { return enum_us_value_w(h, i, name, nlen, type, data, dlen, flags, true); }
 static WINAPI LONG tt_SHRegEnumUSValueA(void *h, DWORD i, char *name, DWORD *nlen, DWORD *type, void *data, DWORD *dlen, int flags)
 {
-    if (!nlen) return ERROR_INVALID_PARAMETER;
+    if (!nlen || !tt_mem_writable(nlen, sizeof(*nlen))) return ERROR_INVALID_PARAMETER;
+    if (type && !tt_mem_writable(type, sizeof(*type))) return ERROR_INVALID_PARAMETER;
+    if (dlen && !tt_mem_writable(dlen, sizeof(*dlen))) return ERROR_INVALID_PARAMETER;
+    DWORD ncap = *nlen;
     WCHAR sb[256];
     std::vector<WCHAR> hb;
     WCHAR *bp = sb;
@@ -595,8 +662,11 @@ static WINAPI LONG tt_SHRegEnumUSValueA(void *h, DWORD i, char *name, DWORD *nle
     char *u = tt_w2acp(bp, (int)n);
     if (!u) return ERROR_NOT_ENOUGH_MEMORY;
     DWORD l = (DWORD)strlen(u);
-    if (*nlen <= l) { free(u); return ERROR_MORE_DATA; }
-    if (name) memcpy(name, u, l + 1);
+    if (ncap <= l) { free(u); return ERROR_MORE_DATA; }
+    if (name) {
+        if (!tt_mem_writable(name, (size_t)l + 1)) { free(u); return ERROR_INVALID_PARAMETER; }
+        memcpy(name, u, l + 1);
+    }
     *nlen = l; free(u);
     if (type) *type = t;
     return (data || dlen) ? copy_out(d, data, dlen) : ERROR_SUCCESS;
@@ -622,6 +692,10 @@ static WINAPI LONG tt_SHRegQueryInfoUSKeyW(void *h, DWORD *subs, DWORD *maxsub, 
                 for (const auto &e : k->both_vals) if (e.name.size() > mv) mv = (DWORD)e.name.size();
             }
         }
+        if (subs && !tt_mem_writable(subs, sizeof(*subs))) return ERROR_INVALID_PARAMETER;
+        if (maxsub && !tt_mem_writable(maxsub, sizeof(*maxsub))) return ERROR_INVALID_PARAMETER;
+        if (vals && !tt_mem_writable(vals, sizeof(*vals))) return ERROR_INVALID_PARAMETER;
+        if (maxval && !tt_mem_writable(maxval, sizeof(*maxval))) return ERROR_INVALID_PARAMETER;
         if (subs) *subs = ns;
         if (maxsub) *maxsub = ms;
         if (vals) *vals = nv;
@@ -654,8 +728,9 @@ static WINAPI DWORD tt_SHRegGetPathW(HANDLE k, const WCHAR *sub, const WCHAR *va
 }
 static WINAPI DWORD tt_SHRegGetPathA(HANDLE k, const char *sub, const char *value, char *path, DWORD flags)
 {
-    if (!k || !path) return ERROR_INVALID_PARAMETER;
-    std::u16string s = w(sub), v = w(value);
+    if (!k || !path || !tt_mem_writable(path, 260)) return ERROR_INVALID_PARAMETER;
+    std::u16string s, v;
+    if (!read_astr_u16(sub, s) || !read_astr_u16(value, v)) return ERROR_INVALID_PARAMETER;
     WCHAR b[260];
     DWORD r = tt_SHRegGetPathW(k, wp(sub, s), wp(value, v), b, flags);
     if (!r) tt_utf16_to_acp(b, -1, path, 260);
@@ -666,12 +741,14 @@ static WINAPI DWORD tt_SHRegSetPathW(HANDLE k, const WCHAR *sub, const WCHAR *va
     (void)flags;
     typedef LONG (WINAPI *RegSetKeyValueW_t)(HANDLE, const WCHAR *, const WCHAR *, DWORD, const void *, DWORD);
     static RegSetKeyValueW_t sv = api<RegSetKeyValueW_t>("advapi32", "RegSetKeyValueW");
-    if (!path) return ERROR_INVALID_PARAMETER;
-    return sv(k, sub, value, REG_SZ_, path, (DWORD)(tt_wcslen(path) + 1) * 2);
+    std::u16string p_s;
+    if (!path || !tt_read_guest_wstr(path, p_s, 32768)) return ERROR_INVALID_PARAMETER;
+    return sv(k, sub, value, REG_SZ_, (const WCHAR *)p_s.c_str(), (DWORD)(p_s.size() + 1) * 2);
 }
 static WINAPI DWORD tt_SHRegSetPathA(HANDLE k, const char *sub, const char *value, const char *path, DWORD flags)
 {
-    std::u16string s = w(sub), v = w(value), p = w(path);
+    std::u16string s, v, p;
+    if (!path || !read_astr_u16(sub, s) || !read_astr_u16(value, v) || !read_astr_u16(path, p)) return ERROR_INVALID_PARAMETER;
     return tt_SHRegSetPathW(k, wp(sub, s), wp(value, v), wp(path, p), flags);
 }
 /* a decimal string value as a number, else the default */

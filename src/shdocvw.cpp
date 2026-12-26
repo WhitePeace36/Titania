@@ -21,6 +21,9 @@
 #include "util/com_alloc.h"
 #include "util/guid.h"
 #include "util/guest_probe.h"
+#include "util/com_slots.h"
+#include "util/com_box.h"
+#include "util/call_refs.h"
 #include "util/locked_copy.h"
 #include "util/oleaut_decl.h"
 #include "util/file_save.h"
@@ -2444,6 +2447,11 @@ class FolderShortcutObj final : public tt::Com<FolderShortcutObj, tt_shdocvw_com
     int target_csidl_ = -1;
     PersistFolderTearOff pf_{ this };
 
+    static void release_sf(void *p)
+    {
+        tt::com_release_safe(static_cast<tt_shdocvw_com::IShellFolder_sd *>(p));
+    }
+
     tt_shdocvw_com::IShellFolder_sd *bind_target_folder()
     {
         std::vector<BYTE> tpidl, rpidl;
@@ -2459,29 +2467,54 @@ class FolderShortcutObj final : public tt::Com<FolderShortcutObj, tt_shdocvw_com
         if (!fn_df) return nullptr;
         tt_shdocvw_com::IShellFolder_sd *desk = nullptr;
         if (fn_df(&desk) < 0 || !desk) return nullptr;
+        tt::CallRefs refs;
+        refs.hold(desk, release_sf);
         const std::vector<BYTE> &use_pidl = !tpidl.empty() ? tpidl : rpidl;
         if (use_pidl.size() > 2) {
+            if (!tt_probe_com_slots(desk, { 5 }, false)) return nullptr;
             tt_shdocvw_com::IShellFolder_sd *sub = nullptr;
-            HRESULT hr = desk->BindToObject(use_pidl.data(), nullptr, IID_IShellFolder_sd_, (void **)&sub);
-            desk->Release();
-            return (hr >= 0 && sub) ? sub : nullptr;
+            HRESULT hr;
+            { tt::AppCall app; hr = desk->BindToObject(use_pidl.data(), nullptr, IID_IShellFolder_sd_, (void **)&sub); }
+            if (hr >= 0 && sub) {
+                refs.hold(sub, release_sf);
+                refs.undo(desk);
+                refs.give(sub);
+                return sub;
+            }
+            return nullptr;
         }
         if (!pn.empty()) {
-            void *parsed = nullptr;
-            std::vector<WCHAR> wbuf(pn.size() + 1);
-            memcpy(wbuf.data(), pn.data(), pn.size() * sizeof(WCHAR));
-            wbuf[pn.size()] = 0;
-            HRESULT hr = desk->ParseDisplayName(nullptr, nullptr, wbuf.data(), nullptr, &parsed, nullptr);
-            if (hr >= 0 && parsed) {
-                tt_shdocvw_com::IShellFolder_sd *sub = nullptr;
-                hr = desk->BindToObject(parsed, nullptr, IID_IShellFolder_sd_, (void **)&sub);
-                tt_CoTaskMemFree(parsed);
-                desk->Release();
-                return (hr >= 0 && sub) ? sub : nullptr;
+            if (tt_probe_com_slots(desk, { 3 }, false)) {
+                void *parsed = nullptr;
+                std::vector<WCHAR> wbuf(pn.size() + 1);
+                memcpy(wbuf.data(), pn.data(), pn.size() * sizeof(WCHAR));
+                wbuf[pn.size()] = 0;
+                HRESULT hr;
+                { tt::AppCall app; hr = desk->ParseDisplayName(nullptr, nullptr, wbuf.data(), nullptr, &parsed, nullptr); }
+                if (hr >= 0 && parsed) {
+                    refs.hold(parsed, [](void *p) { tt_CoTaskMemFree(p); });
+                    tt_shdocvw_com::IShellFolder_sd *sub = nullptr;
+                    if (tt_probe_com_slots(desk, { 5 }, false)) {
+                        tt::AppCall app;
+                        hr = desk->BindToObject(parsed, nullptr, IID_IShellFolder_sd_, (void **)&sub);
+                    } else {
+                        hr = E_FAIL;
+                    }
+                    if (hr >= 0 && sub) {
+                        refs.hold(sub, release_sf);
+                        refs.undo(parsed);
+                        refs.undo(desk);
+                        refs.give(sub);
+                        return sub;
+                    }
+                    return nullptr;
+                }
             }
         }
-        if (!use_pidl.empty()) return desk; /* empty desktop PIDL (2-byte terminator) */
-        desk->Release();
+        if (!use_pidl.empty()) {
+            refs.give(desk);
+            return desk; /* empty desktop PIDL (2-byte terminator) */
+        }
         return nullptr;
     }
 public:
@@ -2517,87 +2550,115 @@ public:
         if (pp && tt_mem_writable(pp, sizeof(void *))) *pp = nullptr;
         auto *tf = bind_target_folder();
         if (!tf) return E_FAIL;
-        HRESULT hr = tf->ParseDisplayName(hwnd, pbc, name, eaten, pp, attrs);
-        tf->Release();
-        return hr;
+        tt::CallRefs refs;
+        refs.hold(tf, release_sf);
+        if (!tt_probe_com_slots(tf, { 3 }, false)) return E_FAIL;
+        tt::AppCall app;
+        return tf->ParseDisplayName(hwnd, pbc, name, eaten, pp, attrs);
     }
     HRESULT WINAPI EnumObjects(HWND hwnd, DWORD flags, void **pp) override
     {
         if (pp && tt_mem_writable(pp, sizeof(void *))) *pp = nullptr;
         auto *tf = bind_target_folder();
         if (!tf) return E_FAIL;
-        HRESULT hr = tf->EnumObjects(hwnd, flags, pp);
-        tf->Release();
-        return hr;
+        tt::CallRefs refs;
+        refs.hold(tf, release_sf);
+        if (!tt_probe_com_slots(tf, { 4 }, false)) return E_FAIL;
+        tt::AppCall app;
+        return tf->EnumObjects(hwnd, flags, pp);
     }
     HRESULT WINAPI BindToObject(const void *pidl, void *pbc, const GUID &riid, void **pp) override
     {
         if (pp && tt_mem_writable(pp, sizeof(void *))) *pp = nullptr;
+        GUID g{};
+        if (!tt_probe_guid_ref(riid, &g)) return E_INVALIDARG;
         auto *tf = bind_target_folder();
         if (!tf) return E_FAIL;
-        HRESULT hr = tf->BindToObject(pidl, pbc, riid, pp);
-        tf->Release();
-        return hr;
+        tt::CallRefs refs;
+        refs.hold(tf, release_sf);
+        if (!tt_probe_com_slots(tf, { 5 }, false)) return E_FAIL;
+        tt::AppCall app;
+        return tf->BindToObject(pidl, pbc, g, pp);
     }
     HRESULT WINAPI BindToStorage(const void *pidl, void *pbc, const GUID &riid, void **pp) override
     {
         if (pp && tt_mem_writable(pp, sizeof(void *))) *pp = nullptr;
+        GUID g{};
+        if (!tt_probe_guid_ref(riid, &g)) return E_INVALIDARG;
         auto *tf = bind_target_folder();
         if (!tf) return E_FAIL;
-        HRESULT hr = tf->BindToStorage(pidl, pbc, riid, pp);
-        tf->Release();
-        return hr;
+        tt::CallRefs refs;
+        refs.hold(tf, release_sf);
+        if (!tt_probe_com_slots(tf, { 6 }, false)) return E_FAIL;
+        tt::AppCall app;
+        return tf->BindToStorage(pidl, pbc, g, pp);
     }
     HRESULT WINAPI CompareIDs(LPARAM lParam, const void *p1, const void *p2) override
     {
         auto *tf = bind_target_folder();
         if (!tf) return E_FAIL;
-        HRESULT hr = tf->CompareIDs(lParam, p1, p2);
-        tf->Release();
-        return hr;
+        tt::CallRefs refs;
+        refs.hold(tf, release_sf);
+        if (!tt_probe_com_slots(tf, { 7 }, false)) return E_FAIL;
+        tt::AppCall app;
+        return tf->CompareIDs(lParam, p1, p2);
     }
     HRESULT WINAPI CreateViewObject(HWND hwnd, const GUID &riid, void **pp) override
     {
         if (pp && tt_mem_writable(pp, sizeof(void *))) *pp = nullptr;
+        GUID g{};
+        if (!tt_probe_guid_ref(riid, &g)) return E_INVALIDARG;
         auto *tf = bind_target_folder();
         if (!tf) return E_FAIL;
-        HRESULT hr = tf->CreateViewObject(hwnd, riid, pp);
-        tf->Release();
-        return hr;
+        tt::CallRefs refs;
+        refs.hold(tf, release_sf);
+        if (!tt_probe_com_slots(tf, { 8 }, false)) return E_FAIL;
+        tt::AppCall app;
+        return tf->CreateViewObject(hwnd, g, pp);
     }
     HRESULT WINAPI GetAttributesOf(UINT cidl, const void *const *apidl, ULONG *rgfInOut) override
     {
         auto *tf = bind_target_folder();
         if (!tf) return E_FAIL;
-        HRESULT hr = tf->GetAttributesOf(cidl, apidl, rgfInOut);
-        tf->Release();
-        return hr;
+        tt::CallRefs refs;
+        refs.hold(tf, release_sf);
+        if (!tt_probe_com_slots(tf, { 9 }, false)) return E_FAIL;
+        tt::AppCall app;
+        return tf->GetAttributesOf(cidl, apidl, rgfInOut);
     }
     HRESULT WINAPI GetUIObjectOf(HWND hwnd, UINT cidl, const void *const *apidl, const GUID &riid, UINT *rgfRes, void **pp) override
     {
         if (pp && tt_mem_writable(pp, sizeof(void *))) *pp = nullptr;
+        GUID g{};
+        if (!tt_probe_guid_ref(riid, &g)) return E_INVALIDARG;
         auto *tf = bind_target_folder();
         if (!tf) return E_FAIL;
-        HRESULT hr = tf->GetUIObjectOf(hwnd, cidl, apidl, riid, rgfRes, pp);
-        tf->Release();
-        return hr;
+        tt::CallRefs refs;
+        refs.hold(tf, release_sf);
+        if (!tt_probe_com_slots(tf, { 10 }, false)) return E_FAIL;
+        tt::AppCall app;
+        return tf->GetUIObjectOf(hwnd, cidl, apidl, g, rgfRes, pp);
     }
     HRESULT WINAPI GetDisplayNameOf(const void *pidl, DWORD uFlags, void *pName) override
     {
         auto *tf = bind_target_folder();
         if (!tf) return E_FAIL;
-        HRESULT hr = tf->GetDisplayNameOf(pidl, uFlags, pName);
-        tf->Release();
-        return hr;
+        tt::CallRefs refs;
+        refs.hold(tf, release_sf);
+        if (!tt_probe_com_slots(tf, { 11 }, false)) return E_FAIL;
+        tt::AppCall app;
+        return tf->GetDisplayNameOf(pidl, uFlags, pName);
     }
     HRESULT WINAPI SetNameOf(HWND hwnd, const void *pidl, LPCWSTR pszName, DWORD uFlags, void **pp) override
     {
         if (pp && tt_mem_writable(pp, sizeof(void *))) *pp = nullptr;
         auto *tf = bind_target_folder();
         if (!tf) return E_FAIL;
-        HRESULT hr = tf->SetNameOf(hwnd, pidl, pszName, uFlags, pp);
-        tf->Release();
-        return hr;
+        tt::CallRefs refs;
+        refs.hold(tf, release_sf);
+        if (!tt_probe_com_slots(tf, { 12 }, false)) return E_FAIL;
+        tt::AppCall app;
+        return tf->SetNameOf(hwnd, pidl, pszName, uFlags, pp);
     }
 };
 

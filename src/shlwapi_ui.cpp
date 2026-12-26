@@ -472,14 +472,22 @@ static CDECL int tt_ShellMessageBoxA(HINSTANCE inst, HWND h, const char *text, c
 static WINAPI DWORD tt_SHGetRestriction(const WCHAR *key, const WCHAR *sub, const WCHAR *value)
 {
     static const char16_t policies[] = u"Software\\Microsoft\\Windows\\CurrentVersion\\Policies";
-    if (!key) key = (const WCHAR *)policies;
-    wstr path = key;
-    if (sub && *sub) { path += (WCHAR)'\\'; path += sub; }
+    std::u16string key_s, sub_s, val_s;
+    if (key) {
+        if (!tt_read_guest_wstr(key, key_s, 32768)) return 0;
+    } else {
+        key_s = policies;
+    }
+    if (sub && !tt_read_guest_wstr(sub, sub_s, 32768)) return 0;
+    if (value && !tt_read_guest_wstr(value, val_s, 32768)) return 0;
+    std::u16string path = key_s;
+    if (!sub_s.empty()) { path += u'\\'; path += sub_s; }
     auto get = ADV(RegGetValueW, LONG, HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *);
+    const WCHAR *valp = value ? (const WCHAR *)val_s.c_str() : nullptr;
     DWORD v = 0, n = sizeof v;
-    if (!get(HKLM, path.c_str(), value, 0x18 /* RRF_RT_REG_DWORD | RRF_RT_REG_BINARY */, nullptr, &v, &n)) return v;
+    if (!get(HKLM, (const WCHAR *)path.c_str(), valp, 0x18 /* RRF_RT_REG_DWORD | RRF_RT_REG_BINARY */, nullptr, &v, &n)) return v;
     n = sizeof v; v = 0;
-    if (!get(HKCU, path.c_str(), value, 0x18, nullptr, &v, &n)) return v;
+    if (!get(HKCU, (const WCHAR *)path.c_str(), valp, 0x18, nullptr, &v, &n)) return v;
     return 0;
 }
 /* SHRestrictionLookup: a policy table ({id, app, value} up to id 0) with a parallel cache
@@ -488,11 +496,24 @@ struct POLICYDATA_ { DWORD policy; const WCHAR *app, *key; };
 static WINAPI DWORD tt_SHRestrictionLookup(DWORD policy, const WCHAR *initial, const POLICYDATA_ *table, DWORD *cache)
 {
     if (!table || !cache) return 0;
-    for (; table->policy; table++, cache++)
-        if (table->policy == policy) {
-            if (*cache == ~0u) *cache = tt_SHGetRestriction(initial, table->app, table->key);
-            return *cache;
+    std::u16string init_s;
+    if (initial && !tt_read_guest_wstr(initial, init_s, 32768)) return 0;
+    const WCHAR *initp = initial ? (const WCHAR *)init_s.c_str() : nullptr;
+    for (size_t i = 0; i < 4096; i++, table++, cache++) {
+        if (!tt_mem_readable(table, sizeof(*table))) return 0;
+        POLICYDATA_ pd{};
+        memcpy(&pd, table, sizeof(pd));
+        if (!pd.policy) break;
+        if (pd.policy == policy) {
+            if (!tt_mem_writable(cache, sizeof(*cache))) return 0;
+            DWORD cur = *cache;
+            if (cur == ~0u) {
+                cur = tt_SHGetRestriction(initp, pd.app, pd.key);
+                *cache = cur;
+            }
+            return cur;
         }
+    }
     return 0;
 }
 

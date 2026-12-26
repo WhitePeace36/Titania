@@ -11,6 +11,7 @@
  */
 #include "shlwapi_int.h"
 #include "util/com_alloc.h"
+#include "util/guest_probe.h"
 #include "util/sized_read.h"
 #include <new>
 #include <vector>
@@ -91,27 +92,35 @@ bool str_value_at(HANDLE k, const char *sub, const WCHAR *name, wstr &out)
 /* the string out-convention: no buffer -> S_FALSE and the size with the NUL; too small -> E_POINTER
  * and the size (ASSOCF_NOTRUNCATE: nothing written; else the string truncated, NUL-terminated);
  * success -> S_OK and the size with the NUL */
-HRESULT return_string(DWORD flags, const wstr &s, WCHAR *out, DWORD *len)
+HRESULT return_string(DWORD flags, const wstr &s, WCHAR *out, DWORD *len, DWORD cap)
 {
     DWORD need = (DWORD)s.size() + 1;
     if (!out) { *len = need; return S_FALSE; }
-    if (*len == 0) { *len = need; return E_INVALIDARG; }
-    if (*len < need) {
-        if (flags & ASSOCF_NOTRUNCATE) out[0] = 0;
-        else put(out, s.c_str(), s.size(), *len);
+    if (cap == 0) { *len = need; return E_INVALIDARG; }
+    if (cap < need) {
+        if (flags & ASSOCF_NOTRUNCATE) {
+            if (!tt_mem_writable(out, sizeof(WCHAR))) return E_POINTER;
+            out[0] = 0;
+        } else {
+            if (!tt_probe_write_array(out, cap, sizeof(WCHAR))) return E_POINTER;
+            put(out, s.c_str(), s.size(), cap);
+        }
         *len = need;
         return (flags & ASSOCF_NOTRUNCATE) ? E_POINTER : (HRESULT)0x8007007A /* HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) */;
     }
+    if (!tt_probe_write_array(out, need, sizeof(WCHAR))) return E_POINTER;
     put(out, s.c_str(), s.size(), need);
     *len = need;
     return S_OK;
 }
 HRESULT return_data(const std::vector<BYTE> &d, void *out, DWORD *len)
 {
-    if (!len) return E_POINTER;
+    if (!len || !tt_mem_writable(len, sizeof(*len))) return E_POINTER;
+    DWORD cap = *len;
     if (!out) { *len = (DWORD)d.size(); return S_FALSE; }
-    if (*len < d.size()) { *len = (DWORD)d.size(); return E_POINTER; }
-    memcpy(out, d.data(), d.size());
+    if (cap < d.size()) { *len = (DWORD)d.size(); return E_POINTER; }
+    if (!d.empty() && !tt_mem_writable(out, d.size())) return E_POINTER;
+    if (!d.empty()) memcpy(out, d.data(), d.size());
     *len = (DWORD)d.size();
     return S_OK;
 }
@@ -154,7 +163,13 @@ struct QueryAssociations final : tt::Com<QueryAssociations, IQueryAssociations_>
     HRESULT WINAPI Init(DWORD flags, const WCHAR *assoc, HANDLE key, HWND) override
     {
         /* invalid arguments keep what an earlier Init set up (Win11 26100); "" names nothing */
-        if (assoc ? !*assoc : !key) return E_INVALIDARG;
+        std::u16string assoc_s;
+        if (assoc) {
+            if (!tt_read_guest_wstr(assoc, assoc_s, 32768) || assoc_s.empty()) return E_INVALIDARG;
+            assoc = (const WCHAR *)assoc_s.c_str();
+        } else if (!key) {
+            return E_INVALIDARG;
+        }
         reset();
         inited = true;
         if (assoc) {
@@ -317,8 +332,15 @@ struct QueryAssociations final : tt::Com<QueryAssociations, IQueryAssociations_>
         /* Win11 26100 dereferences the state an Init sets up: before one, it faults */
         if (!inited) { ULONG_PTR info[2] = { 0, 0 }; tt_RaiseException(0xC0000005u, 0, 2, info); return E_UNEXPECTED_; }
         if (!len) return out ? E_INVALIDARG : E_UNEXPECTED_;
+        if (!tt_mem_writable(len, sizeof(*len))) return E_POINTER;
         if (str < STR_COMMAND || str >= STR_MAX) return E_INVALIDARG;
-        if (out && *len > 0 && tt_mem_writable(out, sizeof(WCHAR))) out[0] = 0;
+        std::u16string extra_s;
+        if (extra) {
+            if (!tt_read_guest_wstr(extra, extra_s, 32768)) return E_INVALIDARG;
+            extra = (const WCHAR *)extra_s.c_str();
+        }
+        DWORD cap = *len;
+        if (out && cap > 0 && tt_mem_writable(out, sizeof(WCHAR))) out[0] = 0;
         if (!source && !progid) return E_NO_ASSOC;
         wstr r;
         HRESULT hr = S_OK;
@@ -438,13 +460,18 @@ struct QueryAssociations final : tt::Com<QueryAssociations, IQueryAssociations_>
         case STR_SUPPORTED_URI_PROTOCOLS: hr = E_NO_ASSOC; break;   /* only for protocol handlers registered as apps */
         }
         if (FAILED(hr)) return hr;
-        return return_string(flags, r, out, len);
+        return return_string(flags, r, out, len, cap);
     }
 
     HRESULT WINAPI GetKey(DWORD flags, int what, const WCHAR *extra, HANDLE *out) override
     {
-        if (!out) return E_INVALIDARG;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
         *out = nullptr;
+        std::u16string extra_s;
+        if (extra) {
+            if (!tt_read_guest_wstr(extra, extra_s, 32768)) return E_INVALIDARG;
+            extra = (const WCHAR *)extra_s.c_str();
+        }
         if (!source && !progid) return E_NO_ASSOC;
         HANDLE k = nullptr;
         switch (what) {
@@ -483,6 +510,11 @@ struct QueryAssociations final : tt::Com<QueryAssociations, IQueryAssociations_>
     HRESULT WINAPI GetData(DWORD flags, int what, const WCHAR *extra, void *out, DWORD *len) override
     {
         if (!source && !progid) return E_NO_ASSOC;
+        std::u16string extra_s;
+        if (extra) {
+            if (!tt_read_guest_wstr(extra, extra_s, 32768)) return E_INVALIDARG;
+            extra = (const WCHAR *)extra_s.c_str();
+        }
         std::vector<BYTE> d;
         DWORD t = 0;
         switch (what) {
@@ -498,7 +530,10 @@ struct QueryAssociations final : tt::Com<QueryAssociations, IQueryAssociations_>
             bool has = raw_value(v, (const WCHAR *)u"NoActivateHandler", &t, d);
             close_key(v);
             if (!has) return S_FALSE;
-            if (len) *len = 0;
+            if (len) {
+                if (!tt_mem_writable(len, sizeof(*len))) return E_POINTER;
+                *len = 0;
+            }
             return S_OK;
         }
         case DATA_MSIDESCRIPTOR: {
@@ -517,7 +552,11 @@ struct QueryAssociations final : tt::Com<QueryAssociations, IQueryAssociations_>
         }
         return return_data(d, out, len);
     }
-    HRESULT WINAPI GetEnum(DWORD, int, const WCHAR *, const GUID &, void **out) override { if (out) *out = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetEnum(DWORD, int, const WCHAR *, const GUID &, void **out) override
+    {
+        if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr;
+        return E_NOTIMPL;
+    }
 };
 
 HRESULT create_qa(const GUID &iid, void **out)
@@ -581,12 +620,13 @@ TT_COM_CLASS(QueryAssociations, CLSID_QueryAssociations_, create_qa)
 
 static WINAPI HRESULT tt_AssocCreate(GUID clsid, const GUID *iid, void **out)
 {
-    if (!out) return E_INVALIDARG;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     *out = nullptr;
-    if (!iid) return E_INVALIDARG;
+    GUID g{};
+    if (!tt_probe_read_guid(iid, &g)) return E_INVALIDARG;
     /* Win11 26100 also takes IID_IQueryAssociations as the class (older SDK samples pass it) */
     if (clsid != CLSID_QueryAssociations_ && clsid != IID_IQueryAssociations_) return CLASS_E_CLASSNOTAVAILABLE_;
-    return create_qa(*iid, out);
+    return create_qa(g, out);
 }
 
 /* one association query: create, Init (with the ASSOCF_INIT_* bits), then the call */
@@ -616,38 +656,59 @@ HRESULT tt_assoc_create_inited(DWORD flags, const WCHAR *assoc, HANDLE key, cons
 }
 static WINAPI HRESULT tt_AssocQueryStringW(DWORD flags, int str, const WCHAR *assoc, const WCHAR *extra, WCHAR *out, DWORD *len)
 {
-    if (!assoc || !*assoc) return E_INVALIDARG;
+    std::u16string assoc_s;
+    if (!assoc || !tt_read_guest_wstr(assoc, assoc_s, 32768) || assoc_s.empty()) return E_INVALIDARG;
     tt_set_last_error(0);
     if (!len) return out ? E_INVALIDARG : E_UNEXPECTED_;
-    return with_assoc(flags, assoc, nullptr, [&](QueryAssociations *q) { return q->GetString(flags, str, extra, out, len); });
+    if (!tt_mem_writable(len, sizeof(*len))) return E_POINTER;
+    std::u16string extra_s;
+    if (extra && !tt_read_guest_wstr(extra, extra_s, 32768)) return E_INVALIDARG;
+    return with_assoc(flags, (const WCHAR *)assoc_s.c_str(), nullptr, [&](QueryAssociations *q) {
+        return q->GetString(flags, str, extra ? (const WCHAR *)extra_s.c_str() : nullptr, out, len);
+    });
 }
 static WINAPI HRESULT tt_AssocQueryStringByKeyW(DWORD flags, int str, HANDLE key, const WCHAR *extra, WCHAR *out, DWORD *len)
 {
     if (!key) return E_INVALIDARG;
     if (!len) return out ? E_INVALIDARG : E_UNEXPECTED_;
-    return with_assoc(flags, nullptr, key, [&](QueryAssociations *q) { return q->GetString(flags, str, extra, out, len); });
+    if (!tt_mem_writable(len, sizeof(*len))) return E_POINTER;
+    std::u16string extra_s;
+    if (extra && !tt_read_guest_wstr(extra, extra_s, 32768)) return E_INVALIDARG;
+    return with_assoc(flags, nullptr, key, [&](QueryAssociations *q) {
+        return q->GetString(flags, str, extra ? (const WCHAR *)extra_s.c_str() : nullptr, out, len);
+    });
 }
 /* the A versions: lengths in ANSI (UTF-8) bytes */
-static HRESULT string_a(HRESULT hr, const wstr &w, char *out, DWORD *len, DWORD flags)
+static HRESULT string_a(HRESULT hr, const wstr &w, char *out, DWORD *len, DWORD cap, DWORD flags)
 {
     if (FAILED(hr)) return hr;
     std::string a = to_a(w.c_str());
     DWORD need = (DWORD)a.size() + 1;
     if (!out) { *len = need; return S_FALSE; }
-    if (*len == 0) { *len = need; return E_INVALIDARG; }
-    if (*len < need) {
-        if (flags & ASSOCF_NOTRUNCATE) out[0] = 0;
-        else put(out, a.c_str(), a.size(), *len);
+    if (cap == 0) { *len = need; return E_INVALIDARG; }
+    if (cap < need) {
+        if (flags & ASSOCF_NOTRUNCATE) {
+            if (!tt_mem_writable(out, 1)) return E_POINTER;
+            out[0] = 0;
+        } else {
+            if (!tt_mem_writable(out, cap)) return E_POINTER;
+            put(out, a.c_str(), a.size(), cap);
+        }
         *len = need;
         return E_POINTER;
     }
+    if (!tt_mem_writable(out, need)) return E_POINTER;
     put(out, a.c_str(), a.size(), need);
     *len = need;
     return S_OK;
 }
 static HRESULT query_a(DWORD flags, int str, const wstr *assoc, HANDLE key, const char *extra, char *out, DWORD *len)
 {
-    wstr e = to_w(extra), w;
+    if (!tt_mem_writable(len, sizeof(*len))) return E_POINTER;
+    std::string extra_a;
+    if (extra && !tt_read_guest_astr(extra, extra_a, 32768)) return E_INVALIDARG;
+    DWORD cap = *len;
+    wstr e = extra ? to_w(extra_a.c_str()) : wstr(), w;
     HRESULT hr = with_assoc(flags, assoc ? assoc->c_str() : nullptr, key, [&](QueryAssociations *q) {
         DWORD n = 0;
         HRESULT r = q->GetString(flags & ~ASSOCF_NOTRUNCATE, str, extra ? e.c_str() : nullptr, nullptr, &n);
@@ -657,35 +718,44 @@ static HRESULT query_a(DWORD flags, int str, const wstr *assoc, HANDLE key, cons
         while (!w.empty() && !w.back()) w.pop_back();
         return r;
     });
-    if (FAILED(hr) && str >= STR_COMMAND && str < STR_MAX && out && *len > 0 && tt_mem_writable(out, 1)) out[0] = 0;
-    return string_a(hr, w, out, len, flags);
+    if (FAILED(hr) && str >= STR_COMMAND && str < STR_MAX && out && cap > 0 && tt_mem_writable(out, 1)) out[0] = 0;
+    return string_a(hr, w, out, len, cap, flags);
 }
 static WINAPI HRESULT tt_AssocQueryStringA(DWORD flags, int str, const char *assoc, const char *extra, char *out, DWORD *len)
 {
-    if (!assoc || !*assoc) return E_INVALIDARG;
+    std::string assoc_a;
+    if (!assoc || !tt_read_guest_astr(assoc, assoc_a, 32768) || assoc_a.empty()) return E_INVALIDARG;
     if (!len) return E_UNEXPECTED_;
-    wstr a = to_w(assoc);
+    if (!tt_mem_writable(len, sizeof(*len))) return E_POINTER;
+    wstr a = to_w(assoc_a.c_str());
     return query_a(flags, str, &a, nullptr, extra, out, len);
 }
 static WINAPI HRESULT tt_AssocQueryStringByKeyA(DWORD flags, int str, HANDLE key, const char *extra, char *out, DWORD *len)
 {
     if (!key) return E_INVALIDARG;
     if (!len) return E_UNEXPECTED_;
+    if (!tt_mem_writable(len, sizeof(*len))) return E_POINTER;
     return query_a(flags, str, nullptr, key, extra, out, len);
 }
 static WINAPI HRESULT tt_AssocQueryKeyW(DWORD flags, int what, const WCHAR *assoc, const WCHAR *extra, HANDLE *out)
 {
-    if (!out) return E_INVALIDARG;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     *out = nullptr;
-    if (!assoc || what < 1 || what > 4) return E_INVALIDARG;
-    return with_assoc(flags, assoc, nullptr, [&](QueryAssociations *q) { return q->GetKey(flags, what, extra, out); });
+    std::u16string assoc_s, extra_s;
+    if (!assoc || !tt_read_guest_wstr(assoc, assoc_s, 32768) || what < 1 || what > 4) return E_INVALIDARG;
+    if (extra && !tt_read_guest_wstr(extra, extra_s, 32768)) return E_INVALIDARG;
+    return with_assoc(flags, (const WCHAR *)assoc_s.c_str(), nullptr, [&](QueryAssociations *q) {
+        return q->GetKey(flags, what, extra ? (const WCHAR *)extra_s.c_str() : nullptr, out);
+    });
 }
 static WINAPI HRESULT tt_AssocQueryKeyA(DWORD flags, int what, const char *assoc, const char *extra, HANDLE *out)
 {
-    if (!out) return E_INVALIDARG;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     *out = nullptr;
-    if (!assoc) return E_INVALIDARG;
-    wstr a = to_w(assoc), e = to_w(extra);
+    std::string assoc_a, extra_a;
+    if (!assoc || !tt_read_guest_astr(assoc, assoc_a, 32768)) return E_INVALIDARG;
+    if (extra && !tt_read_guest_astr(extra, extra_a, 32768)) return E_INVALIDARG;
+    wstr a = to_w(assoc_a.c_str()), e = extra ? to_w(extra_a.c_str()) : wstr();
     return tt_AssocQueryKeyW(flags, what, a.c_str(), extra ? e.c_str() : nullptr, out);
 }
 
@@ -693,11 +763,14 @@ static WINAPI HRESULT tt_AssocQueryKeyA(DWORD flags, int what, const char *assoc
 static WINAPI BOOL tt_AssocIsDangerous(const WCHAR *assoc)
 {
     if (!assoc) return FALSE;
-    if (!*assoc) return TRUE;
-    const WCHAR *ext = assoc;
-    if (assoc[0] != '.') {   /* a file name or path: its extension */
+    std::u16string assoc_s;
+    if (!tt_read_guest_wstr(assoc, assoc_s, 32768)) return FALSE;
+    if (assoc_s.empty()) return TRUE;
+    const WCHAR *src = (const WCHAR *)assoc_s.c_str();
+    const WCHAR *ext = src;
+    if (src[0] != '.') {   /* a file name or path: its extension */
         const WCHAR *dot = nullptr;
-        for (const WCHAR *p = assoc; *p; p++) { if (*p == '.') dot = p; else if (*p == '\\' || *p == '/') dot = nullptr; }
+        for (const WCHAR *p = src; *p; p++) { if (*p == '.') dot = p; else if (*p == '\\' || *p == '/') dot = nullptr; }
         if (dot) ext = dot;
     }
     if (ext[0] == '.')
@@ -710,17 +783,24 @@ static WINAPI BOOL tt_AssocIsDangerous(const WCHAR *assoc)
 static WINAPI HRESULT tt_AssocGetPerceivedType(const WCHAR *ext, int *type, int *flags, WCHAR **name)
 {
     if (!ext || !type || !flags) return E_INVALIDARG;
-    if (name) *name = nullptr;   /* no type: NULL, as Windows 8+ (callers free it unconditionally) */
+    if (!tt_mem_writable(type, sizeof(*type)) || !tt_mem_writable(flags, sizeof(*flags))) return E_POINTER;
+    if (name) {
+        if (!tt_mem_writable(name, sizeof(*name))) return E_POINTER;
+        *name = nullptr;   /* no type: NULL, as Windows 8+ (callers free it unconditionally) */
+    }
+    std::u16string ext_s;
+    if (!tt_read_guest_wstr(ext, ext_s, 32768)) return E_INVALIDARG;
+    const WCHAR *extp = (const WCHAR *)ext_s.c_str();
     const PerceivedKind *k = nullptr;
     int fl = 0;
-    for (auto &b : builtin_types) if (ext_is(ext, b.ext)) { k = &kinds[b.kind]; fl = k->hard; break; }
+    for (auto &b : builtin_types) if (ext_is(extp, b.ext)) { k = &kinds[b.kind]; fl = k->hard; break; }
     if (!k) {
         wstr pt;
-        HANDLE e = open_key(HKCR, ext);
+        HANDLE e = open_key(HKCR, extp);
         bool have = str_value(e, "PerceivedType", pt);
         close_key(e);
         if (!have) {
-            wstr sub = L<WCHAR>("SystemFileAssociations\\") + ext;
+            wstr sub = L<WCHAR>("SystemFileAssociations\\") + extp;
             HANDLE s = open_key(HKCR, sub.c_str());
             have = str_value(s, "PerceivedType", pt);
             close_key(s);

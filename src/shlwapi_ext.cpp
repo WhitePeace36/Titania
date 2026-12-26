@@ -1735,33 +1735,49 @@ static WINAPI HRESULT tt_SHPropertyBag_ReadStrAlloc(IPropertyBag_ *ppb, const WC
     if (!tt_probe_com_slots(ppb, {3}, false) || !pszPropName) return E_INVALIDARG;
     size_t nlen = 0;
     if (!tt_safe_wcsnlen(pszPropName, 4096, &nlen)) return E_INVALIDARG;
-    VARIANT var{};
-    var.vt = VT_BSTR;
+    VARIANT v{};
+    v.vt = VT_BSTR;
     HRESULT hr;
-    { tt::AppCall app; hr = ppb->Read(pszPropName, &var, nullptr); }
+    { tt::AppCall app; hr = ppb->Read(pszPropName, &v, nullptr); }
     if (hr < 0) return hr;
+    VARIANT *var = new (std::nothrow) VARIANT;
+    if (!var) {
+        tt_VariantClear(&v);
+        return E_OUTOFMEMORY;
+    }
+    *var = v;
+    auto drop_fn = [](void *p) {
+        VARIANT *vp = static_cast<VARIANT *>(p);
+        tt_VariantClear(vp);
+        delete vp;
+    };
+    tt::UnwindUndo drop_var(var, drop_fn);
     static void *s_vct;
     auto pVct = (HRESULT (WINAPI *)(VARIANT *, VARIANT *, USHORT, VARTYPE))tt_cached_builtin(&s_vct, "oleaut32", "VariantChangeType");
-    if (var.vt != VT_BSTR) {
-        if (!pVct || (hr = pVct(&var, &var, 0, VT_BSTR)) < 0) {
-            tt_VariantClear(&var);
+    if (var->vt != VT_BSTR) {
+        if (!pVct || (hr = pVct(var, var, 0, VT_BSTR)) < 0) {
+            drop_var.end();
+            drop_fn(var);
             return hr < 0 ? hr : E_FAIL;
         }
     }
     size_t cch = 0;
-    if (var.bstrVal && !tt_safe_wcsnlen(var.bstrVal, 0x3ffffffeu, &cch)) {
-        tt_VariantClear(&var);
+    if (var->bstrVal && (!tt_safe_wcsnlen(var->bstrVal, 0x3ffffffeu, &cch) || cch == 0x3ffffffeu)) {
+        drop_var.end();
+        drop_fn(var);
         return E_FAIL;
     }
-    const WCHAR *src = var.bstrVal ? var.bstrVal : W_("");
+    const WCHAR *src = var->bstrVal ? var->bstrVal : W_("");
     size_t bytes = 0;
     if (!tt::checked_mul(cch + 1u, sizeof(WCHAR), &bytes)) {
-        tt_VariantClear(&var);
+        drop_var.end();
+        drop_fn(var);
         return E_OUTOFMEMORY;
     }
     WCHAR *out = (WCHAR *)tt_CoTaskMemAlloc(bytes);
     if (out) {
-        memcpy(out, src, bytes);
+        if (cch) memcpy(out, src, cch * sizeof(WCHAR));
+        out[cch] = 0;
         if (tt_poke(ppszValue, out)) {
             hr = S_OK;
         } else {
@@ -1771,7 +1787,8 @@ static WINAPI HRESULT tt_SHPropertyBag_ReadStrAlloc(IPropertyBag_ *ppb, const WC
     } else {
         hr = E_OUTOFMEMORY;
     }
-    tt_VariantClear(&var);
+    drop_var.end();
+    drop_fn(var);
     return hr;
 }
 

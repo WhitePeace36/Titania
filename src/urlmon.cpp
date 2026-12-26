@@ -6979,7 +6979,12 @@ class SpillBody {
         WCHAR dir[260], name[260];
         DWORD n = gtp ? gtp(260, dir) : 0;
         if (!n || n >= 260 || !gtf || !cf || !gtf(dir, (const WCHAR *)u"url", 0, name)) return false;
-        auto f = std::make_shared<SpillFile>();
+        auto *raw_f = new (std::nothrow) SpillFile();
+        if (!raw_f) {
+            if (auto df = api<BOOL (WINAPI *)(const WCHAR *)>("kernel32", "DeleteFileW")) df(name);
+            return false;
+        }
+        std::shared_ptr<SpillFile> f(raw_f);
         f->path = (const char16_t *)name;   /* GetTempFileNameW created it: ~SpillFile deletes it */
         h_ = cf(name, 0x40000000u /* GENERIC_WRITE */, 1 /* FILE_SHARE_READ */, nullptr, 2 /* CREATE_ALWAYS */, 0x100 /* FILE_ATTRIBUTE_TEMPORARY */, nullptr);
         if (h_ == (HANDLE)(LONG_PTR)-1) return false;
@@ -7171,7 +7176,7 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
     std::u16string mime_;
     std::u16string cache_file_;
     std::u16string redirect_url_;
-    std::shared_ptr<SpillBody> body_ = std::make_shared<SpillBody>();
+    std::shared_ptr<SpillBody> body_;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t cv_ = PTHREAD_COND_INITIALIZER;
     std::deque<Task> q_;
@@ -7705,13 +7710,17 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
 public:
     /* Adopts already-acquired refs on bsc/bind/proto so no guest COM call runs inside new. */
     NsBindSink(IBindStatusCallback_ *bsc, SimpleBinding *bind, IInternetProtocol_um *proto,
-               const GUID &clsid, const std::u16string &url, DWORD bindf, bool obj_mode = false, bool want_file = false)
+               const GUID &clsid, const std::u16string &url, DWORD bindf, std::shared_ptr<SpillBody> body,
+               bool obj_mode = false, bool want_file = false)
         : bsc_(bsc), bind_(bind), proto_(proto), clsid_(clsid), url_(url), bindf_(bindf),
-          main_tid_(pthread_self()), obj_mode_(obj_mode), want_file_(want_file) {}
+          main_tid_(pthread_self()), obj_mode_(obj_mode), want_file_(want_file), body_(std::move(body)) {}
 
     static NsBindSink *create(IBindStatusCallback_ *bsc, SimpleBinding *bind, IInternetProtocol_um *proto,
                               const GUID &clsid, const std::u16string &url, DWORD bindf, bool obj_mode = false, bool want_file = false)
     {
+        auto *raw_body = new (std::nothrow) SpillBody();
+        if (!raw_body) return nullptr;
+        std::shared_ptr<SpillBody> body(raw_body);
         tt::CallRefs refs;
         IBindStatusCallback_ *bsc_ref = nullptr;
         if (bsc && tt::com_addref_safe(bsc)) {
@@ -7724,7 +7733,7 @@ public:
             proto_ref = proto;
             refs.hold(proto_ref, [](void *p) { tt::com_release_safe(static_cast<IInternetProtocol_um *>(p)); });
         }
-        auto *s = new (std::nothrow) NsBindSink(bsc_ref, bind, proto_ref, clsid, url, bindf, obj_mode, want_file);
+        auto *s = new (std::nothrow) NsBindSink(bsc_ref, bind, proto_ref, clsid, url, bindf, std::move(body), obj_mode, want_file);
         if (!s) return nullptr;
         if (proto_ref) refs.give(proto_ref);
         if (bind) refs.give(bind);
@@ -8605,7 +8614,9 @@ public:
         if (scheme == URL_SCHEME_FILE_ || scheme == URL_SCHEME_ABOUT_ ||
             scheme == URL_SCHEME_HTTP_ || scheme == URL_SCHEME_HTTPS_) {
             std::u16string dos, mime = u"text/html";
-            auto body = std::make_shared<SpillBody>();
+            auto *raw_body = new (std::nothrow) SpillBody();
+            if (!raw_body) { if (bsc) bsc->Release(); return E_OUTOFMEMORY_; }
+            std::shared_ptr<SpillBody> body(raw_body);
             const GUID &proto_clsid = (scheme == URL_SCHEME_FILE_) ? CLSID_FileProtocol_um
                 : (scheme == URL_SCHEME_ABOUT_) ? CLSID_AboutProtocol_um
                 : (scheme == URL_SCHEME_HTTPS_) ? CLSID_HttpsProtocol_um : CLSID_HttpProtocol_um;
@@ -12185,13 +12196,16 @@ static WINAPI HRESULT tt_RegisterMediaTypeClass(ttcom::IBindCtx *pBC, UINT ctype
     if (pBC) {
         if (!tt_probe_com_slots(pBC, { 10 }, false)) return E_POINTER;
         static const char16_t kBagKey[] = u"_TT_MEDIA_TYPE_CLASSES_";
+        tt::CallRefs refs;
         tt::IUnknown *unk = nullptr;
         IMediaTypeClassBag_ *bag = nullptr;
         HRESULT ghr;
         { tt::AppCall app; ghr = pBC->GetObjectParam((WCHAR *)kBagKey, &unk); }
         if (SUCCEEDED(ghr) && unk) {
+            refs.hold(unk, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
             if (tt_probe_com_slots(unk, { 0 }, false)) { tt::AppCall app; unk->QueryInterface(IID_IMediaTypeClassBag_, (void **)&bag); }
-            if (tt_probe_com_slots(unk, { 2 }, false)) { tt::AppCall app; unk->Release(); }
+            if (bag) refs.hold(bag, [](void *p) { tt::com_release_safe(static_cast<IMediaTypeClassBag_ *>(p)); });
+            refs.undo(unk);
         }
         if (!bag) {
             if (!tt_probe_com_slots(pBC, { 9 }, false)) return E_POINTER;
@@ -12203,12 +12217,12 @@ static WINAPI HRESULT tt_RegisterMediaTypeClass(ttcom::IBindCtx *pBC, UINT ctype
             drop_nb.end();
             if (FAILED(hr)) { nb->Release(); return hr; }
             bag = nb;
+            refs.hold(bag, [](void *p) { tt::com_release_safe(static_cast<IMediaTypeClassBag_ *>(p)); });
         }
         if (tt_probe_com_slots(bag, { 3 }, false)) {
             tt::AppCall app;
             for (const auto &it : items) bag->SetClass(it.first.c_str(), &it.second);
         }
-        if (tt_probe_com_slots(bag, { 2 }, false)) { tt::AppCall app; bag->Release(); }
         return S_OK;
     }
     pthread_mutex_lock(&g_urlmon_ext_lock);

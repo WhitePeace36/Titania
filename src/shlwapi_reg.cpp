@@ -7,6 +7,7 @@
  * (shreg.c, ordinal.c).
  */
 #include "shlwapi_int.h"
+#include "util/guest_probe.h"
 #include "util/k32_alloc.h"
 #include "util/sized_read.h"
 #include "util/reg_walk.h"
@@ -59,6 +60,15 @@ struct Key {   /* an opened key closed at scope exit */
     ~Key() { if (h) reg_close(h); }
 };
 const WCHAR *opt(const wstr &s, const char *orig) { return orig ? s.c_str() : nullptr; }
+bool safe_to_w(const char *s, wstr &out)
+{
+    out.clear();
+    if (!s) return true;
+    std::string a;
+    if (!tt_read_guest_astr(s, a, 32768)) return false;
+    out = to_w(a.c_str());
+    return true;
+}
 
 /* SHQueryValueEx on an open key: a REG_EXPAND_SZ comes back expanded as REG_SZ; the size is the
  * larger of the stored and the expanded string, and a buffer that holds the stored string but not
@@ -67,6 +77,9 @@ LONG query_value(HANDLE k, const WCHAR *name, DWORD *type, void *data, DWORD *le
 {
     if (!k) return ERROR_INVALID_PARAMETER_;
     if (data && !len) return ERROR_INVALID_PARAMETER_;
+    if (type && !tt_mem_writable(type, sizeof(*type))) return ERROR_INVALID_PARAMETER_;
+    if (len && !tt_mem_writable(len, sizeof(*len))) return ERROR_INVALID_PARAMETER_;
+    DWORD cap = len ? *len : 0;
     DWORD t = 0, n = 0;
     LONG r = reg_query(k, name, &t, nullptr, &n);
     if (r) return r;
@@ -79,15 +92,21 @@ LONG query_value(HANDLE k, const WCHAR *name, DWORD *type, void *data, DWORD *le
         std::vector<BYTE> exp((size_t)need * 2 + 2, 0);
         ees((const WCHAR *)raw.data(), (WCHAR *)exp.data(), need);
         DWORD exp_n = (DWORD)(slen((const WCHAR *)exp.data()) + 1) * 2;
-        if (data && *len >= n && *len < exp_n) { *(WCHAR *)data = 0; *len = exp_n > n ? exp_n : n; if (type) *type = REG_SZ_; return ERROR_MORE_DATA_; }
+        if (data && cap >= n && cap < exp_n) {
+            if (tt_mem_writable(data, sizeof(WCHAR))) *(WCHAR *)data = 0;
+            *len = exp_n > n ? exp_n : n;
+            if (type) *type = REG_SZ_;
+            return ERROR_MORE_DATA_;
+        }
         out_n = exp_n > n ? exp_n : n;
         raw.swap(exp); n = exp_n; t = REG_SZ_;
     }
     if (type) *type = t;
     if (!len) return ERROR_SUCCESS;
     if (data) {
-        if (*len < n || *len < raw_n) { *len = out_n; return ERROR_MORE_DATA_; }   /* the stored string is read first */
-        memcpy(data, raw.data(), n);
+        if (cap < n || cap < raw_n) { *len = out_n; return ERROR_MORE_DATA_; }   /* the stored string is read first */
+        if (n && !tt_mem_writable(data, n)) return ERROR_NOACCESS;
+        if (n) memcpy(data, raw.data(), n);
     }
     *len = out_n;
     return ERROR_SUCCESS;
@@ -96,6 +115,9 @@ LONG query_value(HANDLE k, const WCHAR *name, DWORD *type, void *data, DWORD *le
 LONG query_value_a(HANDLE k, const WCHAR *name, DWORD *type, void *data, DWORD *len)
 {
     if (data && !len) return ERROR_INVALID_PARAMETER_;
+    if (type && !tt_mem_writable(type, sizeof(*type))) return ERROR_INVALID_PARAMETER_;
+    if (len && !tt_mem_writable(len, sizeof(*len))) return ERROR_INVALID_PARAMETER_;
+    DWORD cap = len ? *len : 0;
     DWORD t = 0, n = 0;
     LONG r = query_value(k, name, &t, nullptr, &n);
     if (r) return r;
@@ -114,13 +136,19 @@ LONG query_value_a(HANDLE k, const WCHAR *name, DWORD *type, void *data, DWORD *
         tt_sized_read(sn, ERROR_MORE_DATA_, [&](DWORD &size) { raw.assign((size_t)size + 2, 0); return reg_query(k, name, &st, raw.data(), &size); });
         DWORD raw_a = (DWORD)tt_utf16_to_acp((const WCHAR *)raw.data(), -1, nullptr, 0);
         if (raw_a > out_n) out_n = raw_a;
-        if (data && *len >= raw_a && *len < n) { *(char *)data = 0; *len = out_n; if (type) *type = t; return ERROR_MORE_DATA_; }
+        if (data && cap >= raw_a && cap < n) {
+            if (tt_mem_writable(data, 1)) *(char *)data = 0;
+            *len = out_n;
+            if (type) *type = t;
+            return ERROR_MORE_DATA_;
+        }
     }
     if (type) *type = t;
     if (!len) return ERROR_SUCCESS;
     if (data) {
-        if (*len < n) { *len = out_n; return ERROR_MORE_DATA_; }
-        memcpy(data, buf.data(), n);
+        if (cap < n) { *len = out_n; return ERROR_MORE_DATA_; }
+        if (n && !tt_mem_writable(data, n)) return ERROR_NOACCESS;
+        if (n) memcpy(data, buf.data(), n);
     }
     *len = out_n;
     return ERROR_SUCCESS;
@@ -189,7 +217,11 @@ HANDLE shell_key(DWORD flags, const WCHAR *sub, BOOL create)
     wstr path;
     for (const char *c = keys[ki]; *c; c++) path += (WCHAR)*c;
     for (const char *c = subs[si]; *c; c++) path += (WCHAR)*c;
-    if (sub && *sub) { path += '\\'; path += sub; }
+    if (sub) {
+        std::u16string sub_s;
+        if (!tt_read_guest_wstr(sub, sub_s, 32768)) return nullptr;
+        if (!sub_s.empty()) { path += '\\'; path.append((const WCHAR *)sub_s.c_str(), sub_s.size()); }
+    }
     HANDLE h = nullptr;
     if (create ? reg_create(root, path.c_str(), &h) : reg_open(root, path.c_str(), MAXIMUM_ALLOWED_, &h)) return nullptr;
     return h;
@@ -209,7 +241,8 @@ wstr mime_key(const WCHAR *type)
 static WINAPI LONG tt_SHGetValueW(HANDLE k, const WCHAR *sub, const WCHAR *v, DWORD *t, void *d, DWORD *n) { return get_value(k, sub, v, t, d, n, false); }
 static WINAPI LONG tt_SHGetValueA(HANDLE k, const char *sub, const char *v, DWORD *t, void *d, DWORD *n)
 {
-    wstr s = to_w(sub), vv = to_w(v);
+    wstr s, vv;
+    if (!safe_to_w(sub, s) || !safe_to_w(v, vv)) return ERROR_INVALID_PARAMETER_;
     return get_value(k, opt(s, sub), opt(vv, v), t, d, n, true);
 }
 /* SHGetValueGoodBoot: SHGetValue, except in a fail-safe boot (never here) */
@@ -219,39 +252,45 @@ static WINAPI LONG tt_SHQueryValueExW(HANDLE k, const WCHAR *name, DWORD *res, D
 static WINAPI LONG tt_SHQueryValueExA(HANDLE k, const char *name, DWORD *res, DWORD *t, void *d, DWORD *n)
 {
     (void)res;
-    wstr w = to_w(name);
+    wstr w;
+    if (!safe_to_w(name, w)) return ERROR_INVALID_PARAMETER_;
     return query_value_a(k, opt(w, name), t, d, n);
 }
 /* SHSetValue: creates the subkey */
 static WINAPI LONG tt_SHSetValueW(HANDLE k, const WCHAR *sub, const WCHAR *v, DWORD t, const void *d, DWORD n)
 {
+    std::u16string sub_s;
+    if (sub && !tt_read_guest_wstr(sub, sub_s, 32768)) return ERROR_INVALID_PARAMETER_;
     Key key;
-    LONG r = sub && *sub ? reg_create(k, sub, &key.h) : reg_open(k, nullptr, KEY_ALL_, &key.h);
+    LONG r = (sub && !sub_s.empty()) ? reg_create(k, (const WCHAR *)sub_s.c_str(), &key.h) : reg_open(k, nullptr, KEY_ALL_, &key.h);
     if (r) return r;
     return reg_set(key.h, v, t, d, n);
 }
 static WINAPI LONG tt_SHSetValueA(HANDLE k, const char *sub, const char *v, DWORD t, const void *d, DWORD n)
 {
-    wstr s = to_w(sub), vv = to_w(v), data;
+    wstr s, vv, data;
+    if (!safe_to_w(sub, s) || !safe_to_w(v, vv)) return ERROR_INVALID_PARAMETER_;
     if (t == REG_MULTI_SZ_ && d) {   /* every string converted: RegSetValueExA does it */
         Key key;
-        LONG r = sub && *sub ? reg_create(k, s.c_str(), &key.h) : reg_open(k, nullptr, KEY_ALL_, &key.h);
+        LONG r = (sub && !s.empty()) ? reg_create(k, s.c_str(), &key.h) : reg_open(k, nullptr, KEY_ALL_, &key.h);
         if (r) return r;
         return ADV(RegSetValueExA, LONG, HANDLE, const char *, DWORD, DWORD, const void *, DWORD)(key.h, v, 0, t, d, n);
     }
     if ((t == REG_SZ_ || t == REG_EXPAND_SZ_) && d) {   /* an ANSI string: stored as UTF-16 */
-        std::string a((const char *)d, strnlen((const char *)d, n));
+        size_t alen = 0;
+        if (n && !tt_safe_strnlen(d, 1, n, &alen)) return ERROR_NOACCESS;
+        std::string a((const char *)d, alen);
         data = to_w(a.c_str());
         return tt_SHSetValueW(k, opt(s, sub), opt(vv, v), t, data.c_str(), (DWORD)(data.size() + 1) * 2);
     }
     return tt_SHSetValueW(k, opt(s, sub), opt(vv, v), t, d, n);
 }
 static WINAPI LONG tt_SHDeleteKeyW(HANDLE k, const WCHAR *sub) { return delete_key(k, sub); }
-static WINAPI LONG tt_SHDeleteKeyA(HANDLE k, const char *sub) { wstr s = to_w(sub); return delete_key(k, opt(s, sub)); }
+static WINAPI LONG tt_SHDeleteKeyA(HANDLE k, const char *sub) { wstr s; if (!safe_to_w(sub, s)) return ERROR_INVALID_PARAMETER_; return delete_key(k, opt(s, sub)); }
 static WINAPI LONG tt_SHDeleteEmptyKeyW(HANDLE k, const WCHAR *sub) { return delete_empty_key(k, sub, false); }
-static WINAPI LONG tt_SHDeleteEmptyKeyA(HANDLE k, const char *sub) { wstr s = to_w(sub); return delete_empty_key(k, opt(s, sub), false); }
+static WINAPI LONG tt_SHDeleteEmptyKeyA(HANDLE k, const char *sub) { wstr s; if (!safe_to_w(sub, s)) return ERROR_INVALID_PARAMETER_; return delete_empty_key(k, opt(s, sub), false); }
 static WINAPI LONG tt_SHDeleteOrphanKeyW(HANDLE k, const WCHAR *sub) { return delete_empty_key(k, sub, true); }
-static WINAPI LONG tt_SHDeleteOrphanKeyA(HANDLE k, const char *sub) { wstr s = to_w(sub); return delete_empty_key(k, opt(s, sub), true); }
+static WINAPI LONG tt_SHDeleteOrphanKeyA(HANDLE k, const char *sub) { wstr s; if (!safe_to_w(sub, s)) return ERROR_INVALID_PARAMETER_; return delete_empty_key(k, opt(s, sub), true); }
 static WINAPI LONG tt_SHDeleteValueW(HANDLE k, const WCHAR *sub, const WCHAR *v)
 {
     Key key;
@@ -259,7 +298,7 @@ static WINAPI LONG tt_SHDeleteValueW(HANDLE k, const WCHAR *sub, const WCHAR *v)
     if (r) return r;
     return ADV(RegDeleteValueW, LONG, HANDLE, const WCHAR *)(key.h, v);
 }
-static WINAPI LONG tt_SHDeleteValueA(HANDLE k, const char *sub, const char *v) { wstr s = to_w(sub), vv = to_w(v); return tt_SHDeleteValueW(k, opt(s, sub), opt(vv, v)); }
+static WINAPI LONG tt_SHDeleteValueA(HANDLE k, const char *sub, const char *v) { wstr s, vv; if (!safe_to_w(sub, s) || !safe_to_w(v, vv)) return ERROR_INVALID_PARAMETER_; return tt_SHDeleteValueW(k, opt(s, sub), opt(vv, v)); }
 static WINAPI LONG tt_SHCopyKeyW(HANDLE src, const WCHAR *sub, HANDLE dst, DWORD reserved)
 {
     (void)reserved;
@@ -270,7 +309,7 @@ static WINAPI LONG tt_SHCopyKeyW(HANDLE src, const WCHAR *sub, HANDLE dst, DWORD
     if (!dst) return ERROR_INVALID_PARAMETER_;
     return copy_key(s.h, dst);
 }
-static WINAPI LONG tt_SHCopyKeyA(HANDLE src, const char *sub, HANDLE dst, DWORD reserved) { wstr s = to_w(sub); return tt_SHCopyKeyW(src, opt(s, sub), dst, reserved); }
+static WINAPI LONG tt_SHCopyKeyA(HANDLE src, const char *sub, HANDLE dst, DWORD reserved) { wstr s; if (!safe_to_w(sub, s)) return ERROR_INVALID_PARAMETER_; return tt_SHCopyKeyW(src, opt(s, sub), dst, reserved); }
 static WINAPI LONG tt_SHEnumKeyExW(HANDLE k, DWORD i, WCHAR *name, DWORD *len) { return reg_enum_key(k, i, name, len); }
 static WINAPI LONG tt_SHEnumKeyExA(HANDLE k, DWORD i, char *name, DWORD *len)
 {
@@ -285,16 +324,22 @@ static WINAPI LONG tt_SHEnumValueW(HANDLE k, DWORD i, WCHAR *name, DWORD *nlen, 
 static WINAPI LONG tt_SHEnumValueA(HANDLE k, DWORD i, char *name, DWORD *nlen, DWORD *t, void *d, DWORD *dlen)
 {
     if (!k) return ERROR_INVALID_PARAMETER_;
+    if ((name || nlen) && (!name || !nlen)) return ERROR_INVALID_PARAMETER_;
+    if (nlen && !tt_mem_writable(nlen, sizeof(*nlen))) return ERROR_INVALID_PARAMETER_;
+    if (t && !tt_mem_writable(t, sizeof(*t))) return ERROR_INVALID_PARAMETER_;
+    if (dlen && !tt_mem_writable(dlen, sizeof(*dlen))) return ERROR_INVALID_PARAMETER_;
+    DWORD ncap = nlen ? *nlen : 0;
+    DWORD dcap = dlen ? *dlen : 0;
     std::vector<WCHAR> w(16384); DWORD n = 16384, type = 0, dn = 0;
     LONG r = reg_enum_value(k, i, w.data(), &n, &type, nullptr, &dn);
     if (r) return r;
     std::vector<BYTE> data;
     if ((r = tt_sized_read(dn, ERROR_MORE_DATA_, [&](DWORD &size) { data.assign((size_t)size + 2, 0); n = 16384; return reg_enum_value(k, i, w.data(), &n, &type, data.data(), &size); }))) return r;
-    if (name || nlen) {
+    if (name && nlen) {
         std::string a = to_a(w.data());
-        if (!name || !nlen) return ERROR_INVALID_PARAMETER_;
-        if (a.size() >= *nlen) { *nlen = (DWORD)a.size() + 1; return ERROR_MORE_DATA_; }
-        put(name, a.c_str(), a.size(), *nlen);
+        if (a.size() >= ncap) { *nlen = (DWORD)a.size() + 1; return ERROR_MORE_DATA_; }
+        if (!tt_mem_writable(name, a.size() + 1)) return ERROR_NOACCESS;
+        put(name, a.c_str(), a.size(), ncap);
         *nlen = (DWORD)a.size();
     }
     if (type == REG_SZ_ || type == REG_EXPAND_SZ_ || type == REG_MULTI_SZ_) {
@@ -305,8 +350,11 @@ static WINAPI LONG tt_SHEnumValueA(HANDLE k, DWORD i, char *name, DWORD *nlen, D
     }
     if (t) *t = type;
     if (dlen) {
-        if (d && *dlen < dn) { *dlen = dn; return ERROR_MORE_DATA_; }
-        if (d) memcpy(d, data.data(), dn);
+        if (d && dcap < dn) { *dlen = dn; return ERROR_MORE_DATA_; }
+        if (d && dn) {
+            if (!tt_mem_writable(d, dn)) return ERROR_NOACCESS;
+            memcpy(d, data.data(), dn);
+        }
         *dlen = dn;
     }
     return ERROR_SUCCESS;
@@ -350,8 +398,10 @@ static WINAPI HRESULT tt_SKDeleteValueW(DWORD flags, const WCHAR *sub, const WCH
 /* SKAllocValueW: the value in LocalAlloc'd memory */
 static WINAPI HRESULT tt_SKAllocValueW(DWORD flags, const WCHAR *sub, const WCHAR *v, DWORD *t, void **d, DWORD *n)
 {
-    if (!d) return E_INVALIDARG;
+    if (!d || !tt_mem_writable(d, sizeof(*d))) return E_INVALIDARG;
     *d = nullptr;
+    if (t && !tt_mem_writable(t, sizeof(*t))) return E_INVALIDARG;
+    if (n && !tt_mem_writable(n, sizeof(*n))) return E_INVALIDARG;
     Key key; key.h = shell_key(flags, sub, FALSE);
     if (!key.h) return hr_from(ERROR_FILE_NOT_FOUND_);
     DWORD size = 0;
@@ -372,83 +422,107 @@ static WINAPI HRESULT tt_SKAllocValueW(DWORD flags, const WCHAR *sub, const WCHA
 /* MIME helpers */
 static WINAPI BOOL tt_GetMIMETypeSubKeyW(const WCHAR *type, WCHAR *buf, DWORD len)
 {
-    if (!type || !buf) return FALSE;
-    wstr k = mime_key(type);
-    if (k.size() >= len) { if (len) *buf = 0; return FALSE; }
+    std::u16string type_s;
+    if (!type || !buf || !tt_read_guest_wstr(type, type_s, 32768)) return FALSE;
+    wstr k = mime_key((const WCHAR *)type_s.c_str());
+    if (k.size() >= len) { if (len && tt_mem_writable(buf, sizeof(WCHAR))) *buf = 0; return FALSE; }
+    if (!tt_probe_write_array(buf, k.size() + 1, sizeof(WCHAR))) return FALSE;
     put(buf, k.c_str(), k.size(), len);
     return TRUE;
 }
 static WINAPI BOOL tt_GetMIMETypeSubKeyA(const char *type, char *buf, DWORD len)
 {
-    if (!type || !buf) return FALSE;
-    wstr w = to_w(type);
+    wstr w;
+    if (!type || !buf || !safe_to_w(type, w)) return FALSE;
     std::string k = to_a(mime_key(w.c_str()).c_str());
-    if (k.size() >= len) { if (len) *buf = 0; return FALSE; }
+    if (k.size() >= len) { if (len && tt_mem_writable(buf, 1)) *buf = 0; return FALSE; }
+    if (!tt_mem_writable(buf, k.size() + 1)) return FALSE;
     put(buf, k.c_str(), k.size(), len);
     return TRUE;
 }
 /* HKCR\.ext "Content Type" = type */
 static WINAPI BOOL tt_RegisterMIMETypeForExtensionW(const WCHAR *ext, const WCHAR *type)
 {
-    if (!ext || !type) return FALSE;
-    return tt_SHSetValueW(HKCR_, ext, (const WCHAR *)u"Content Type", REG_SZ_, type, (DWORD)(slen(type) + 1) * 2) == ERROR_SUCCESS;
+    std::u16string ext_s, type_s;
+    if (!ext || !type || !tt_read_guest_wstr(ext, ext_s, 32768) || !tt_read_guest_wstr(type, type_s, 32768)) return FALSE;
+    return tt_SHSetValueW(HKCR_, (const WCHAR *)ext_s.c_str(), (const WCHAR *)u"Content Type", REG_SZ_,
+                          (const WCHAR *)type_s.c_str(), (DWORD)(type_s.size() + 1) * 2) == ERROR_SUCCESS;
 }
 static WINAPI BOOL tt_RegisterMIMETypeForExtensionA(const char *ext, const char *type)
 {
-    if (!ext || !type) return FALSE;
-    wstr e = to_w(ext), t = to_w(type);
+    wstr e, t;
+    if (!ext || !type || !safe_to_w(ext, e) || !safe_to_w(type, t)) return FALSE;
     return tt_RegisterMIMETypeForExtensionW(e.c_str(), t.c_str());
 }
 static WINAPI BOOL tt_UnregisterMIMETypeForExtensionW(const WCHAR *ext)
 {
-    if (!ext) return FALSE;
-    LONG r = tt_SHDeleteValueW(HKCR_, ext, (const WCHAR *)u"Content Type");
+    std::u16string ext_s;
+    if (!ext || !tt_read_guest_wstr(ext, ext_s, 32768)) return FALSE;
+    LONG r = tt_SHDeleteValueW(HKCR_, (const WCHAR *)ext_s.c_str(), (const WCHAR *)u"Content Type");
     return r == ERROR_SUCCESS || r == ERROR_FILE_NOT_FOUND_;
 }
-static WINAPI BOOL tt_UnregisterMIMETypeForExtensionA(const char *ext) { if (!ext) return FALSE; wstr e = to_w(ext); return tt_UnregisterMIMETypeForExtensionW(e.c_str()); }
+static WINAPI BOOL tt_UnregisterMIMETypeForExtensionA(const char *ext)
+{
+    wstr e;
+    if (!ext || !safe_to_w(ext, e)) return FALSE;
+    return tt_UnregisterMIMETypeForExtensionW(e.c_str());
+}
 /* HKCR\MIME\Database\Content Type\<type> "Extension" = .ext */
 static WINAPI BOOL tt_RegisterExtensionForMIMETypeW(const WCHAR *ext, const WCHAR *type)
 {
-    if (!ext || !type) return FALSE;
-    wstr k = mime_key(type);
-    return tt_SHSetValueW(HKCR_, k.c_str(), (const WCHAR *)u"Extension", REG_SZ_, ext, (DWORD)(slen(ext) + 1) * 2) == ERROR_SUCCESS;
+    std::u16string ext_s, type_s;
+    if (!ext || !type || !tt_read_guest_wstr(ext, ext_s, 32768) || !tt_read_guest_wstr(type, type_s, 32768)) return FALSE;
+    wstr k = mime_key((const WCHAR *)type_s.c_str());
+    return tt_SHSetValueW(HKCR_, k.c_str(), (const WCHAR *)u"Extension", REG_SZ_,
+                          (const WCHAR *)ext_s.c_str(), (DWORD)(ext_s.size() + 1) * 2) == ERROR_SUCCESS;
 }
 static WINAPI BOOL tt_RegisterExtensionForMIMETypeA(const char *ext, const char *type)
 {
-    if (!ext || !type) return FALSE;
-    wstr e = to_w(ext), t = to_w(type);
+    wstr e, t;
+    if (!ext || !type || !safe_to_w(ext, e) || !safe_to_w(type, t)) return FALSE;
     return tt_RegisterExtensionForMIMETypeW(e.c_str(), t.c_str());
 }
 static WINAPI BOOL tt_UnregisterExtensionForMIMETypeW(const WCHAR *type)
 {
-    if (!type) return FALSE;
-    wstr k = mime_key(type);
+    std::u16string type_s;
+    if (!type || !tt_read_guest_wstr(type, type_s, 32768)) return FALSE;
+    wstr k = mime_key((const WCHAR *)type_s.c_str());
     LONG r = tt_SHDeleteValueW(HKCR_, k.c_str(), (const WCHAR *)u"Extension");
     return r == ERROR_SUCCESS || r == ERROR_FILE_NOT_FOUND_;
 }
-static WINAPI BOOL tt_UnregisterExtensionForMIMETypeA(const char *type) { if (!type) return FALSE; wstr t = to_w(type); return tt_UnregisterExtensionForMIMETypeW(t.c_str()); }
+static WINAPI BOOL tt_UnregisterExtensionForMIMETypeA(const char *type)
+{
+    wstr t;
+    if (!type || !safe_to_w(type, t)) return FALSE;
+    return tt_UnregisterExtensionForMIMETypeW(t.c_str());
+}
 /* MIME_GetExtension: the type's "Extension", with its leading '.' */
 static WINAPI BOOL tt_MIME_GetExtensionW(const WCHAR *type, WCHAR *ext, int len)
 {
-    if (!type || !ext || len < 2) return FALSE;
+    std::u16string type_s;
+    if (!type || !ext || len < 2 || !tt_mem_writable(ext, sizeof(WCHAR))) return FALSE;
     *ext = 0;
-    wstr k = mime_key(type);
+    if (!tt_read_guest_wstr(type, type_s, 32768)) return FALSE;
+    wstr k = mime_key((const WCHAR *)type_s.c_str());
     WCHAR v[260]; DWORD n = sizeof v - 2;
     if (get_value(HKCR_, k.c_str(), (const WCHAR *)u"Extension", nullptr, v, &n, false)) return FALSE;
     v[n / 2] = 0;
     wstr e = v[0] == '.' ? wstr(v) : wstr((const WCHAR *)u".") + v;
     if (e.size() < 2 || e.size() >= (size_t)len) return FALSE;
+    if (!tt_probe_write_array(ext, e.size() + 1, sizeof(WCHAR))) return FALSE;
     put(ext, e.c_str(), e.size(), (size_t)len);
     return TRUE;
 }
 static WINAPI BOOL tt_MIME_GetExtensionA(const char *type, char *ext, int len)
 {
-    if (!type || !ext || len < 2) return FALSE;
+    wstr t;
+    if (!type || !ext || len < 2 || !tt_mem_writable(ext, 1)) return FALSE;
     *ext = 0;
-    wstr t = to_w(type); WCHAR w[260];
+    if (!safe_to_w(type, t)) return FALSE;
+    WCHAR w[260];
     if (!tt_MIME_GetExtensionW(t.c_str(), w, 260)) return FALSE;
     std::string a = to_a(w);
-    if (a.size() >= (size_t)len) return FALSE;
+    if (a.size() >= (size_t)len || !tt_mem_writable(ext, a.size() + 1)) return FALSE;
     put(ext, a.c_str(), a.size(), (size_t)len);
     return TRUE;
 }

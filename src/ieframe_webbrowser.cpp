@@ -2114,7 +2114,9 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             html = page_html_;
             gen = page_gen_;
         }
-        auto t = std::make_shared<const tt_mshtml::HtmlText>(tt_mshtml::tt_mshtml_html_to_text(html));
+        auto *raw_t = new (std::nothrow) tt_mshtml::HtmlText(tt_mshtml::tt_mshtml_html_to_text(html));
+        if (!raw_t) return {};
+        std::shared_ptr<const tt_mshtml::HtmlText> t(raw_t);
         tt::ScopedLock lk(mu_);
         if (gen == page_gen_) page_text_ = t;
         return t;
@@ -2139,6 +2141,11 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
     RECT sync_view(HWND h)
     {
         auto t = page_text();
+        if (!t) {
+            RECT rc{};
+            tt_ui::client_rect(h, &rc);
+            return rc;
+        }
         bool top;
         { tt::ScopedLock lk(mu_); top = page_top_; page_top_ = false; }
         RECT rc;
@@ -2162,7 +2169,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         tt_ui::SCROLLINFO_ si;
         const int pos = scroll_info(h, si);
         tt_ui::painter p(h);
-        if (p.dc) tt_mshtml::tt_mshtml_draw_text(p.dc, rc, *layout_of_, layout_, pos);   /* not t: a subclass may have painted within these calls */
+        if (p.dc && layout_of_) tt_mshtml::tt_mshtml_draw_text(p.dc, rc, *layout_of_, layout_, pos);   /* not t: a subclass may have painted within these calls */
     }
 
     bool on_scroll_message(HWND h, UINT msg, WPARAM wp)
@@ -3448,8 +3455,10 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
                 if (!sited) return (HRESULT)0x80040007u; /* OLE_E_BLANK */
                 if (aspect != 1 /* DVASPECT_CONTENT */ && aspect != 8 /* DVASPECT_DOCPRINT */) return S_OK;
                 if (!dc || !bounds) return S_OK;
+                auto pt = o->page_text();
+                if (!pt) return E_OUTOFMEMORY;
                 tt_ui::SCROLLINFO_ si;
-                return tt_mshtml::tt_mshtml_draw_view(1, dc, bounds, *o->page_text(), h ? scroll_info(h, si) : 0);
+                return tt_mshtml::tt_mshtml_draw_view(1, dc, bounds, *pt, h ? scroll_info(h, si) : 0);
             }
             /* Win11 26100 (run3 q1440.browser.draw.document.*) */
             if (!dc) return (HRESULT)0x80070006u; /* E_HANDLE */
@@ -3468,8 +3477,10 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
                 }
                 use_rc = &fallback;
             }
+            auto pt = o->page_text();
+            if (!pt) return E_OUTOFMEMORY;
             tt_ui::SCROLLINFO_ si;
-            return tt_mshtml::tt_mshtml_draw_view(1, dc, use_rc, *o->page_text(), h ? scroll_info(h, si) : 0);
+            return tt_mshtml::tt_mshtml_draw_view(1, dc, use_rc, *pt, h ? scroll_info(h, si) : 0);
         }
         HRESULT WINAPI GetColorSet(DWORD, LONG, void *, void *, HDC, void **pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return E_NOTIMPL; }
         HRESULT WINAPI Freeze(DWORD, LONG, void *, DWORD *p) override { if (p && tt_mem_writable(p, sizeof(*p))) *p = 0; return E_NOTIMPL; }
@@ -4887,7 +4898,12 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         const bool need_file = !need_http && !is_script && url.size() > drive + 1 && url[drive + 1] == u':';
 
         if ((need_http || need_file) && h) {
-            auto job = std::make_shared<NavFetchJob>();
+            auto *raw_job = new (std::nothrow) NavFetchJob();
+            if (!raw_job) {
+                finish_navigation_on_ui(seq, flags, first, ie_mode, url, false, {}, {}, true);
+                return;
+            }
+            std::shared_ptr<NavFetchJob> job(raw_job);
             job->hwnd = h;
             job->seq = seq;
             job->flags = flags;
