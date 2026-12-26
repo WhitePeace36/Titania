@@ -1970,6 +1970,11 @@ HRESULT WINAPI Surface::Scroll(const RECT *scroll, const RECT *clip, int dx, int
     void *t = NULL;
     UINT cw = 0, ch = 0, cur_fmt = 0;
     int64_t l0 = 0, t0 = 0, r0 = 0, b0 = 0;
+    tt::UnwindUndo clear_busy(nullptr, [](void *p) {
+        if (!p) return;
+        Lock l;
+        static_cast<Surface *>(p)->busy = false;
+    });
     {
         Lock l;
         if (drawing || busy) return DCOMPOSITION_ERROR_SURFACE_BEING_RENDERED;
@@ -1983,8 +1988,8 @@ HRESULT WINAPI Surface::Scroll(const RECT *scroll, const RECT *clip, int dx, int
         cw = (UINT)(r0 - l0); ch = (UINT)(b0 - t0);
         cur_fmt = fmt;
         t = tex;
-        ref(t);
         busy = true;
+        clear_busy.held(this);
     }
     /* D3D11 has no copy within one texture whose parts overlap: over another one, off dcomp::lock */
     HRESULT hr = S_OK;
@@ -1992,16 +1997,18 @@ HRESULT WINAPI Surface::Scroll(const RECT *scroll, const RECT *clip, int dx, int
     if (!tmp) {
         hr = E_OUTOFMEMORY;
     } else {
+        tt::UnwindUndo drop_tmp(tmp, [](void *p) { rel(p); });
         auto copy = vf<void (WINAPI *)(void *, void *, UINT, UINT, UINT, UINT, void *, UINT, const Box *)>(ctx, CTX_CopySubresourceRegion);
         Box from = { (UINT)(l0 - dx), (UINT)(t0 - dy), 0, (UINT)(r0 - dx), (UINT)(b0 - dy), 1 }, all = { 0, 0, 0, cw, ch, 1 };
         copy(ctx, tmp, 0, 0, 0, 0, t, 0, &from);
         copy(ctx, t, 0, (UINT)l0, (UINT)t0, 0, tmp, 0, &all);
+        drop_tmp.end();
         rel(tmp);
     }
-    rel(t);
     {
         Lock l;
         busy = false;
+        clear_busy.end();
         if (hr == S_OK) touch();
     }
     return hr;
@@ -2034,20 +2041,25 @@ HRESULT WINAPI Surface::Resize(UINT nw, UINT nh)
     Ctx c(d3d);
     void *old_tex = NULL;
     UINT cur_fmt = 0;
+    tt::UnwindUndo clear_busy(nullptr, [](void *p) {
+        if (!p) return;
+        Lock l;
+        static_cast<Surface *>(p)->busy = false;
+    });
     {
         Lock l;
         if (drawing || busy) return DCOMPOSITION_ERROR_SURFACE_BEING_RENDERED;
         if (nw == w && nh == h) { touch(); return S_OK; }
         old_tex = tex;
-        ref(old_tex);
         cur_fmt = fmt;
         busy = true;
+        clear_busy.held(this);
     }
     void *t = nw && nh ? make_texture(d3d, c.ctx, nw, nh, cur_fmt, old_tex) : NULL;
-    rel(old_tex);
     if (nw && nh && !t) {
         Lock l;
         busy = false;
+        clear_busy.end();
         return E_OUTOFMEMORY;
     }
     void *drop_tex = NULL;
@@ -2056,6 +2068,7 @@ HRESULT WINAPI Surface::Resize(UINT nw, UINT nh)
         drop_tex = tex;
         tex = t; w = nw; h = nh;
         busy = false;
+        clear_busy.end();
         touch();
     }
     rel(drop_tex);

@@ -21,6 +21,62 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <setjmp.h>
+
+/* ---- Dual-arch SEH helper for testing UnwindUndo in Surface::Scroll / Resize ---- */
+struct h14_seh_node {
+    volatile DWORD code;
+    volatile LONG caught;
+};
+#ifdef __x86_64__
+int h14_seh_call(void (*fn)(void *), void *arg, struct h14_seh_node *n);
+extern char h14_seh_land[];
+__asm__(
+    ".text\n.globl h14_seh_call\n.def h14_seh_call; .scl 2; .type 32; .endef\n.seh_proc h14_seh_call\nh14_seh_call:\n"
+    "\tsubq $56, %rsp\n\t.seh_stackalloc 56\n\t.seh_endprologue\n\t.seh_handler h14_seh_handler, @except, @unwind\n"
+    "\tmovq %r8, 32(%rsp)\n\tmovq %rcx, %rax\n\tmovq %rdx, %rcx\n\tcall *%rax\n\txorl %eax, %eax\n"
+    ".globl h14_seh_land\nh14_seh_land:\n\taddq $56, %rsp\n\tretq\n.seh_endproc\n");
+__attribute__((used)) EXCEPTION_DISPOSITION h14_seh_handler(
+    EXCEPTION_RECORD *r, void *frame, CONTEXT *c, DISPATCHER_CONTEXT *d)
+{
+    struct h14_seh_node *n = *(struct h14_seh_node **)((char *)frame + 32);
+    if (r->ExceptionFlags & 0x66) return ExceptionContinueSearch;
+    n->code = r->ExceptionCode;
+    n->caught = 1;
+    RtlUnwindEx(frame, h14_seh_land, r, (void *)1, c, d->HistoryTable);
+    return ExceptionContinueSearch;
+}
+#else
+struct h14_seh_frame {
+    struct h14_seh_frame *prev;
+    void *handler;
+    struct h14_seh_node *n;
+    jmp_buf jb;
+};
+static EXCEPTION_DISPOSITION __cdecl h14_seh_handler(
+    EXCEPTION_RECORD *r, struct h14_seh_frame *f, CONTEXT *c, void *d)
+{
+    (void)c; (void)d;
+    if (r->ExceptionFlags & 6) return ExceptionContinueSearch;
+    f->n->code = r->ExceptionCode;
+    f->n->caught = 1;
+    RtlUnwind(f, NULL, r, 0);
+    longjmp(f->jb, 1);
+}
+static __attribute__((noinline)) int h14_seh_call(void (*fn)(void *), void *arg, struct h14_seh_node *n)
+{
+    volatile int caught = 0;
+    volatile struct h14_seh_frame f;
+    f.prev = (struct h14_seh_frame *)__readfsdword(0);
+    f.handler = (void *)h14_seh_handler;
+    f.n = n;
+    __writefsdword(0, (DWORD)&f);
+    if (!setjmp(*(jmp_buf *)&f.jb)) fn(arg);
+    else caught = 1;
+    __writefsdword(0, (DWORD)f.prev);
+    return caught;
+}
+#endif
 
 static volatile LONG g_fails = 0;
 static const char *volatile g_step = "init";
@@ -105,8 +161,28 @@ typedef struct {
     UINT w, h, fmt;
 } MockTex;
 
-static HRESULT WINAPI mtex_qi(void *s, const GUID *g, void **out) { (void)s; (void)g; if (out) *out = NULL; return E_NOINTERFACE; }
-static ULONG   WINAPI mtex_ar(void *s) { return (ULONG)InterlockedIncrement(&((MockTex *)s)->refs); }
+static volatile LONG g_mtex_ar_calls = 0;
+static void *g_mtex_lock_vis = NULL;
+static HRESULT WINAPI mtex_qi(void *s, const GUID *g, void **out)
+{
+    if (!out) return E_POINTER;
+    if (memcmp(g, &G_IUnknown, sizeof(GUID)) == 0) {
+        InterlockedIncrement(&((MockTex *)s)->refs);
+        *out = s;
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI mtex_ar(void *s)
+{
+    InterlockedIncrement(&g_mtex_ar_calls);
+    if (g_mtex_lock_vis) {
+        /* If dcomp::lock were held during AddRef, calling Visual::SetOffsetX on the same thread deadlocks */
+        ((HRESULT (WINAPI *)(void *, float))VT(g_mtex_lock_vis)[4])(g_mtex_lock_vis, 7.0f);
+    }
+    return (ULONG)InterlockedIncrement(&((MockTex *)s)->refs);
+}
 static ULONG   WINAPI mtex_rl(void *s)
 {
     MockTex *t = (MockTex *)s;
@@ -154,6 +230,7 @@ typedef struct {
     void **vtbl;
     LONG refs;
     int return_null_ctx;
+    int raise_in_create_tex;
     void *dcomp_visual;        /* if non-NULL, CreateTexture2D spawns a thread calling Visual::SetOffsetX */
     volatile LONG lock_free_ok;
 } MockD3D11;
@@ -183,6 +260,10 @@ static HRESULT WINAPI mdev_create_tex2d(void *s, const MockTexDesc *d, const voi
 {
     (void)init;
     MockD3D11 *dev = (MockD3D11 *)s;
+    if (dev->raise_in_create_tex) {
+        dev->raise_in_create_tex = 0;
+        RaiseException(0xE0001440u, 0, 0, NULL);
+    }
     if (dev->dcomp_visual) {
         HANDLE th = CreateThread(NULL, 0, lock_probe_thread, dev->dcomp_visual, 0, NULL);
         if (th) {
@@ -235,6 +316,15 @@ static void init_mock_vtbls(void)
     g_mdev_vtbl[5] = (void *)mdev_create_tex2d;
     g_mdev_vtbl[9] = (void *)mdev_create_rtv;
     g_mdev_vtbl[40] = (void *)mdev_get_ctx;
+}
+
+static void call_scroll_cb(void *vsurf)
+{
+    ((HRESULT (WINAPI *)(void *, const RECT *, const RECT *, int, int))VT(vsurf)[7])(vsurf, NULL, NULL, 2, 2);
+}
+static void call_resize_cb(void *vsurf)
+{
+    ((HRESULT (WINAPI *)(void *, UINT, UINT))VT(vsurf)[8])(vsurf, 48, 48);
 }
 
 /* ---- DComp tests (H14B-3, H14B-7, H14B-8, H14B-27, H14B-36) ---- */
@@ -325,7 +415,7 @@ static void test_dcomp(void *ro_page, void *noaccess_page, void *nx_page, HWND h
 
     /* H14B-7: Surface::Scroll NULL c.ctx crash + off-lock DXVK calls in Scroll & Resize */
     g_step = "H14B-7 Surface Scroll/Resize";
-    MockD3D11 mdev = { g_mdev_vtbl, 1, 1, NULL, 0 };
+    MockD3D11 mdev = { g_mdev_vtbl, 1, 1, 0, NULL, 0 };
     void *d3d_comp = NULL;
     CHECK_HR(pCreate1(&mdev, &G_IDCompDevice1, &d3d_comp), S_OK);
     if (d3d_comp) {
@@ -338,20 +428,46 @@ static void test_dcomp(void *ro_page, void *noaccess_page, void *nx_page, HWND h
             HRESULT hr_null = ((HRESULT (WINAPI *)(void *, const RECT *, const RECT *, int, int))VT(vsurf)[7])(vsurf, NULL, NULL, 2, 2);
             CHECK(FAILED(hr_null));
 
-            /* 2) return_null_ctx == 0 + lock probe in CreateTexture2D -> Scroll & Resize must NOT hold dcomp::lock */
+            /* 2) return_null_ctx == 0 + lock probe in CreateTexture2D & MockTex::AddRef -> Scroll & Resize must NOT hold dcomp::lock */
             mdev.return_null_ctx = 0;
             mdev.dcomp_visual = vis;
+            g_mtex_lock_vis = vis;
+            g_mtex_ar_calls = 0;
             mdev.lock_free_ok = 0;
             g_copy_calls = 0;
             CHECK_HR(((HRESULT (WINAPI *)(void *, const RECT *, const RECT *, int, int))VT(vsurf)[7])(vsurf, NULL, NULL, 2, 2), S_OK);
             CHECK(mdev.lock_free_ok == 1);
             CHECK(g_copy_calls == 2);
+            CHECK(g_mtex_ar_calls == 0);
 
             mdev.lock_free_ok = 0;
             /* IDCompVirtualSurface slot 8: Resize */
             CHECK_HR(((HRESULT (WINAPI *)(void *, UINT, UINT))VT(vsurf)[8])(vsurf, 32, 32), S_OK);
             CHECK(mdev.lock_free_ok == 1);
+            CHECK(g_mtex_ar_calls == 0);
+            g_mtex_lock_vis = NULL;
             mdev.dcomp_visual = NULL;
+
+            /* 3) SEH unwind inside CreateTexture2D during Scroll & Resize must clear busy via UnwindUndo */
+            struct h14_seh_node sn = { 0, 0 };
+            mdev.raise_in_create_tex = 1;
+            h14_seh_call(call_scroll_cb, vsurf, &sn);
+            CHECK(sn.caught == 1 && sn.code == 0xE0001440u);
+            /* Surface must NOT be wedged: Scroll, Resize, and BeginDraw/EndDraw must all succeed */
+            CHECK_HR(((HRESULT (WINAPI *)(void *, const RECT *, const RECT *, int, int))VT(vsurf)[7])(vsurf, NULL, NULL, 1, 1), S_OK);
+
+            sn.caught = 0; sn.code = 0;
+            mdev.raise_in_create_tex = 1;
+            h14_seh_call(call_resize_cb, vsurf, &sn);
+            CHECK(sn.caught == 1 && sn.code == 0xE0001440u);
+            CHECK_HR(((HRESULT (WINAPI *)(void *, UINT, UINT))VT(vsurf)[8])(vsurf, 24, 24), S_OK);
+
+            void *bdraw_tex = NULL;
+            POINT bdraw_off = { -1, -1 };
+            CHECK_HR(((HRESULT (WINAPI *)(void *, const RECT *, const GUID *, void **, POINT *))VT(vsurf)[3])(vsurf, NULL, &G_IUnknown, &bdraw_tex, &bdraw_off), S_OK);
+            CHECK(bdraw_tex != NULL && bdraw_off.x == 0 && bdraw_off.y == 0);
+            if (bdraw_tex) ((ULONG (WINAPI *)(void *))VT(bdraw_tex)[2])(bdraw_tex);
+            CHECK_HR(((HRESULT (WINAPI *)(void *))VT(vsurf)[4])(vsurf), S_OK);
         }
         if (vis) ((ULONG (WINAPI *)(void *))VT(vis)[2])(vis);
         if (vsurf) ((ULONG (WINAPI *)(void *))VT(vsurf)[2])(vsurf);
