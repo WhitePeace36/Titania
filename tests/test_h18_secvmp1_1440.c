@@ -225,7 +225,26 @@ static void test_k32_probe_caps_removed(void)
               "CheckNameLegalDOS8Dot3W(1500) ok=%d legal=%d err=%lu", ok, legal, GetLastError());
     }
 
-    /* 4. FindFirstVolumeMountPointA with large out_len (> 32768) exercises unified zero-wcap path */
+    /* 4. SetVolumeLabelW/A with 65/257-char label -> ERROR_LABEL_TOO_LONG (not ERROR_NOACCESS) */
+    {
+        WCHAR long_lbl_w[66];
+        for (int i = 0; i < 65; i++) long_lbl_w[i] = L'L';
+        long_lbl_w[65] = 0;
+        SetLastError(0);
+        BOOL ok = SetVolumeLabelW(L"C:\\", long_lbl_w);
+        CHECK(!ok && GetLastError() == ERROR_LABEL_TOO_LONG,
+              "SetVolumeLabelW(65) ok=%d err=%lu (want ERROR_LABEL_TOO_LONG=154)", ok, GetLastError());
+
+        char long_lbl_a[258];
+        memset(long_lbl_a, 'L', 257);
+        long_lbl_a[257] = 0;
+        SetLastError(0);
+        ok = SetVolumeLabelA("C:\\", long_lbl_a);
+        CHECK(!ok && GetLastError() == ERROR_LABEL_TOO_LONG,
+              "SetVolumeLabelA(257) ok=%d err=%lu (want ERROR_LABEL_TOO_LONG=154)", ok, GetLastError());
+    }
+
+    /* 5. FindFirstVolumeMountPointA with large out_len (> 32768) exercises unified zero-wcap path */
     {
         const DWORD big_len = 70000;
         char *buf = (char *)VirtualAlloc(NULL, big_len, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);

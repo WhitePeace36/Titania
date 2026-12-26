@@ -435,7 +435,7 @@ static WINAPI BOOL tt_DefineDosDeviceW(DWORD flags, const WCHAR *dev_name, const
 {
     if (!dev_name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     std::u16string dev_w, tgt_w;
-    if (!tt_probe_copy_wstr(dev_name, dev_w, 4096)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (!tt_probe_copy_wstr(dev_name, dev_w)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     if (target_path && !tt_probe_copy_wstr(target_path, tgt_w, 32768)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return define_dos_device_impl(flags, dev_w, target_path ? &tgt_w : nullptr);
 }
@@ -444,7 +444,7 @@ static WINAPI BOOL tt_DefineDosDeviceA(DWORD flags, const char *dev_name, const 
 {
     if (!dev_name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     std::string ds;
-    if (!tt_probe_copy_astr(dev_name, ds, 4096)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (!tt_probe_copy_astr(dev_name, ds)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     tt::A16 wd(ds.c_str());
     std::u16string dev_w = wptr_to_u16(wd.c_str());
     if (target_path) {
@@ -534,7 +534,7 @@ static WINAPI BOOL tt_SetVolumeMountPointW(const WCHAR *mount_point, const WCHAR
 {
     if (!mount_point || !volume_name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     std::u16string mp_w, vn_w;
-    if (!tt_probe_copy_wstr(mount_point, mp_w, 4096) || !tt_probe_copy_wstr(volume_name, vn_w, 4096)) {
+    if (!tt_probe_copy_wstr(mount_point, mp_w) || !tt_probe_copy_wstr(volume_name, vn_w)) {
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
@@ -545,7 +545,7 @@ static WINAPI BOOL tt_SetVolumeMountPointA(const char *mount_point, const char *
 {
     if (!mount_point || !volume_name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     std::string ms, vs;
-    if (!tt_probe_copy_astr(mount_point, ms, 4096) || !tt_probe_copy_astr(volume_name, vs, 4096)) {
+    if (!tt_probe_copy_astr(mount_point, ms) || !tt_probe_copy_astr(volume_name, vs)) {
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
@@ -836,7 +836,7 @@ static WINAPI BOOL tt_SetVolumeLabelW(const WCHAR *root_path, const WCHAR *volum
     std::u16string rp_w, lbl;
     DWORD err = ERROR_NOACCESS;
     if (root_path && !tt_probe_copy_wstr_err(root_path, rp_w, 32768, &err, ERROR_PATH_NOT_FOUND)) { tt_set_last_error(err); return FALSE; }
-    if (volume_name && !tt_probe_copy_wstr(volume_name, lbl, 64)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (volume_name && !tt_probe_copy_wstr(volume_name, lbl)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return set_volume_label_impl(root_path ? &rp_w : nullptr, volume_name ? &lbl : nullptr);
 }
 
@@ -852,7 +852,7 @@ static WINAPI BOOL tt_SetVolumeLabelA(const char *root_path, const char *volume_
     }
     if (volume_name) {
         std::string vs;
-        if (!tt_probe_copy_astr(volume_name, vs, 256)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+        if (!tt_probe_copy_astr(volume_name, vs)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
         tt::A16 wv(vs.c_str());
         lbl = wptr_to_u16(wv.c_str());
     }
