@@ -713,8 +713,10 @@ static void complete_unlocked(dw_completion &c)
     }
     if (c.nt_iosb) {
         struct NT_IOSB_ { union { NTSTATUS Status; void *Pointer; }; ULONG_PTR Information; };
-        tt_object *port = !c.nt_apc && c.nt_apc_ctx && c.owner && !(c.sync_success && (c.owner->port_flags & 1)) ? c.owner->port : nullptr;
-        ULONG_PTR port_key = port ? c.owner->port_key : 0;
+        tt_object *port = nullptr;
+        ULONG_PTR port_key = 0;
+        if (!c.nt_apc && c.nt_apc_ctx && c.owner && !(c.sync_success && (__atomic_load_n(&c.owner->port_flags, __ATOMIC_ACQUIRE) & 1)))
+            tt_iocp_load_binding(c.owner, &port, &port_key);
         tt_thread *t = c.nt_apc && c.thread ? c.thread->u.thread.t : nullptr;
         struct tt_apc *a = tt_apc_hold(t, nt_io_apc_tramp, nt_io_apc_args{ (void (WINAPI *)(void *, void *, ULONG))c.nt_apc, c.nt_apc_ctx, c.nt_iosb });
         tt_iocp_announce(port);
@@ -1680,7 +1682,7 @@ NTSTATUS tt_dirwatch_notify_nt(HANDLE h, HANDLE event, void *apc, void *apc_ctx,
         if (ea && !(ea & 0x2 /* EVENT_MODIFY_STATE */)) return (NTSTATUS)0xC0000022;
     }
 
-    if (apc && o->port) return (NTSTATUS)0xC000000D;
+    if (apc && __atomic_load_n(&o->port, __ATOMIC_ACQUIRE)) return (NTSTATUS)0xC000000D;
     bool async = o->u.file.overlapped;
     uint32_t done = 0; DWORD sbytes = 0; NTSTATUS sstatus = 0;
     tt_sio_on sio_on(!async ? o.get() : nullptr);
@@ -1753,7 +1755,7 @@ NTSTATUS tt_dirwatch_notify_nt(HANDLE h, HANDLE event, void *apc, void *apc_ctx,
         tt_ov_wake_if_needed(iosb);
     }
     if (ev_ref && ((ULONG)sstatus >> 30) != 3) tt_event_set(ev_ref.get());
-    if (apc && !o->port && ((ULONG)sstatus >> 30) != 3) {
+    if (apc && !__atomic_load_n(&o->port, __ATOMIC_ACQUIRE) && ((ULONG)sstatus >> 30) != 3) {
         extern void tt_nt_queue_apc(tt_thread *t, void *fn, void *ctx, void *iosb);
         tt_nt_queue_apc(tt_current(), apc, apc_ctx, iosb);
     }

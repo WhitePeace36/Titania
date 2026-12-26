@@ -2591,8 +2591,10 @@ void tt_ws2::finish(sock_op *op, DWORD status, bool sync)
         tt::Ref e;
         if (ev) e = tt::handle(ev, TT_OBJ_EVENT);
         tt_object *o = op->owner;
-        tt_object *port = o && !no_port && !(sync && (o->port_flags & 1)) ? o->port : nullptr;
-        ULONG_PTR key = port ? o->port_key : 0;
+        tt_object *port = nullptr;
+        ULONG_PTR key = 0;
+        if (o && !no_port && !(sync && (__atomic_load_n(&o->port_flags, __ATOMIC_ACQUIRE) & 1)))
+            tt_iocp_load_binding(o, &port, &key);
         tt_iocp_announce(port);
         tt_ov_store(op->ov, status, bytes);
         op_clear_busy(op);
@@ -4450,7 +4452,7 @@ int tt_sock_file_io(tt_object *o, void *buf, DWORD n, DWORD *done, void *ovp, bo
     sref r; r.o = tt::Ref(o); r.s = o->u.file.sock;
     if (!r.hold()) return no(0xC0000008);
     if (done) *done = 0;
-    if (ovp && cb && o->port) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (ovp && cb && __atomic_load_n(&o->port, __ATOMIC_ACQUIRE)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     /* a file object made for overlapped I/O (socket(), WSA_FLAG_OVERLAPPED); an AF_UNIX one waits (sweep162 closesocket_during.ReadFile_unix) */
     if (!ovp && !r.s->sync_io && r.s->family != AF_UNIX) return no(0xC000000D);
     WSAOV *ov = (WSAOV *)ovp;

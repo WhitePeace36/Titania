@@ -2273,9 +2273,10 @@ static void mailslot_complete_pending(mailslot_pending &pr, NTSTATUS st, ULONG_P
         return;
     }
     /* Snapshot port & hold APC before iosb/event become visible so IOCP/APC ordering matches tt_nt_req_complete. */
-    tt_object *port = (pr.slot_obj && !pr.nt_apc && pr.nt_apc_ctx)
-        ? __atomic_load_n(&pr.slot_obj->port, __ATOMIC_ACQUIRE) : nullptr;
-    ULONG_PTR key = port ? pr.slot_obj->port_key : 0;
+    tt_object *port = nullptr;
+    ULONG_PTR key = 0;
+    if (pr.slot_obj && !pr.nt_apc && pr.nt_apc_ctx)
+        tt_iocp_load_binding(pr.slot_obj, &port, &key);
     struct tt_apc *a = (pr.nt_apc && pr.apc_th)
         ? tt_apc_hold(pr.apc_th, mailslot_nt_apc_thunk,
                       mailslot_nt_apc{ (void (WINAPI *)(void *, void *, ULONG))pr.nt_apc, pr.nt_apc_ctx, pr.iosb })
@@ -3158,9 +3159,10 @@ namespace {
 
 static void mailslot_nt_complete_sync(tt_object *o, void *iosb_ptr, tt_object *ev, void *nt_apc, void *nt_apc_ctx, ULONG_PTR bytes)
 {
-    tt_object *port = (o && !nt_apc && nt_apc_ctx && !(__atomic_load_n(&o->port_flags, __ATOMIC_ACQUIRE) & 1))
-        ? __atomic_load_n(&o->port, __ATOMIC_ACQUIRE) : nullptr;
-    ULONG_PTR key = port ? o->port_key : 0;
+    tt_object *port = nullptr;
+    ULONG_PTR key = 0;
+    if (o && !nt_apc && nt_apc_ctx && !(__atomic_load_n(&o->port_flags, __ATOMIC_ACQUIRE) & 1))
+        tt_iocp_load_binding(o, &port, &key);
     tt_iocp_announce(port);
     tt_ov_store(iosb_ptr, 0, bytes);
     tt_ov_wake_if_needed(iosb_ptr);
@@ -4894,9 +4896,19 @@ static WINAPI BOOL tt_DequeueUmsCompletionListItems(void *list_ptr, DWORD timeou
         res = lst->head;
         lst->head = nullptr;
     }
+    if (!tt_poke_copy(item_out, &res, sizeof res)) {
+        if (res) {
+            UmsThreadCtx *tail = static_cast<UmsThreadCtx *>(res);
+            while (tail->next) tail = tail->next;
+            tt::ScopedLock lk(lst->lock);
+            tail->next = lst->head;
+            lst->head = static_cast<UmsThreadCtx *>(res);
+        }
+        ums_list_release(lst);
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return FALSE;
+    }
     ums_list_release(lst);
-
-    *item_out = res;
     if (!res) {
         if (timeout_ms == 0) return TRUE;
         if (timeout_ms != 0xFFFFFFFFu) {

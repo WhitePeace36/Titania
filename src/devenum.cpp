@@ -7998,23 +7998,27 @@ void deliver_volume_change(const std::map<WORD, DWORD> &arrived_by_flags,
         add_target(hwnd, mask);
     }
     if (smto) {
-        for (const auto &t : targets) {
-            DWORD_PTR res = 0;
-            for (const auto &kv : arrived_by_flags) {
-                DWORD m = t.second ? (kv.second & t.second) : kv.second;
-                if (!m) continue;
-                DEV_BROADCAST_VOLUME_ vol = { sizeof(vol), 2 /* DBT_DEVTYP_VOLUME */, 0, m, kv.first, 0 };
-                smto(t.first, 0x0219 /* WM_DEVICECHANGE */, 0x8000 /* DBT_DEVICEARRIVAL */,
-                     (LPARAM)&vol, 2 /* SMTO_ABORTIFHUNG */, 2000, &res);
-            }
-            for (const auto &kv : removed_by_flags) {
-                DWORD m = t.second ? (kv.second & t.second) : kv.second;
-                if (!m) continue;
-                DEV_BROADCAST_VOLUME_ vol = { sizeof(vol), 2 /* DBT_DEVTYP_VOLUME */, 0, m, kv.first, 0 };
-                smto(t.first, 0x0219 /* WM_DEVICECHANGE */, 0x8004 /* DBT_DEVICEREMOVECOMPLETE */,
-                     (LPARAM)&vol, 2 /* SMTO_ABORTIFHUNG */, 2000, &res);
+        tt::GuestScratch<DEV_BROADCAST_VOLUME_> vol;
+        tt::UnwindUndo vol_undo(vol.heap ? (void *)vol.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
+        if (vol) {
+            for (const auto &t : targets) {
+                for (const auto &kv : arrived_by_flags) {
+                    DWORD m = t.second ? (kv.second & t.second) : kv.second;
+                    if (!m) continue;
+                    *vol.get() = { sizeof(DEV_BROADCAST_VOLUME_), 2 /* DBT_DEVTYP_VOLUME */, 0, m, kv.first, 0 };
+                    smto(t.first, 0x0219 /* WM_DEVICECHANGE */, 0x8000 /* DBT_DEVICEARRIVAL */,
+                         (LPARAM)vol.get(), 2 /* SMTO_ABORTIFHUNG */, 2000, nullptr);
+                }
+                for (const auto &kv : removed_by_flags) {
+                    DWORD m = t.second ? (kv.second & t.second) : kv.second;
+                    if (!m) continue;
+                    *vol.get() = { sizeof(DEV_BROADCAST_VOLUME_), 2 /* DBT_DEVTYP_VOLUME */, 0, m, kv.first, 0 };
+                    smto(t.first, 0x0219 /* WM_DEVICECHANGE */, 0x8004 /* DBT_DEVICEREMOVECOMPLETE */,
+                         (LPARAM)vol.get(), 2 /* SMTO_ABORTIFHUNG */, 2000, nullptr);
+                }
             }
         }
+        vol_undo.end();
     }
     for (const auto &t : targets) send_devnodes_changed(t.first);
     tt::ScopedLock l(notif_lock);
@@ -8172,9 +8176,20 @@ void deliver(const Node &n, bool arrival)
                 static const smto_t smto_w = (smto_t)tt_builtin_lookup("user32", "SendMessageTimeoutW");
                 static const smto_t smto_a = (smto_t)tt_builtin_lookup("user32", "SendMessageTimeoutA");
                 smto_t fn = is_wide ? smto_w : smto_a;
-                DWORD_PTR res;
-                if (fn) fn(hwnd, 0x0219 /* WM_DEVICECHANGE */, arrival ? 0x8000 /* DBT_DEVICEARRIVAL */ : 0x8004 /* DBT_DEVICEREMOVECOMPLETE */,
-                           (LPARAM)data.data(), 2 /* SMTO_ABORTIFHUNG */, 5000, &res);
+                if (fn) {
+                    void *msg_buf = data.data();
+                    void *guest_buf = nullptr;
+                    uintptr_t p = (uintptr_t)msg_buf, umax = tt_probe_user_max();
+                    if (p > umax || umax - p < data.size() - 1u) {
+                        guest_buf = tt_heap_alloc(data.size(), false);
+                        if (guest_buf) { memcpy(guest_buf, data.data(), data.size()); msg_buf = guest_buf; }
+                    }
+                    tt::UnwindUndo gb_undo(guest_buf, [](void *gp) { if (gp) tt_heap_free(gp); });
+                    fn(hwnd, 0x0219 /* WM_DEVICECHANGE */, arrival ? 0x8000 /* DBT_DEVICEARRIVAL */ : 0x8004 /* DBT_DEVICEREMOVECOMPLETE */,
+                       (LPARAM)msg_buf, 2 /* SMTO_ABORTIFHUNG */, 5000, nullptr);
+                    gb_undo.end();
+                    if (guest_buf) tt_heap_free(guest_buf);
+                }
             }
             continue;
         }

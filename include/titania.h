@@ -1435,6 +1435,7 @@ typedef struct tt_object {
     ULONG_PTR port_key;
     uint8_t port_flags;                       /* FILE_SKIP_COMPLETION_PORT_ON_SUCCESS (1), FILE_SKIP_SET_EVENT_ON_HANDLE (2), ports retired by FileReplaceCompletionInformation (TT_PORT_RETIRED, iocp.cpp) */
 #define TT_PORT_RETIRED 4u
+    uint32_t port_seq;                        /* seqlock (even=stable, odd=updating) for atomic (port, port_key) snapshots */
     uint32_t nt_busy;                         /* atomic count of pending event-less NT I/O requests on this file/socket (nt_io.cpp, sync.cpp) */
     uint32_t async_io_inflight;               /* atomic count of in-flight iocp/uring ops on this object (iocp.cpp, uring.cpp) */
     uint32_t sock_ev_dirty;                   /* atomic count of WSAEventSelect sockets with deferred FD_READ/FD_OOB re-arm on this event */
@@ -2123,6 +2124,28 @@ typedef void (*tt_iocp_sink_fn)(ULONG_PTR key, void *ov, DWORD status, ULONG_PTR
 typedef void (*tt_iocp_unbind_fn)(ULONG_PTR key);
 tt_object *tt_iocp_new_sink(tt_iocp_sink_fn sink, tt_iocp_unbind_fn unbind);
 DWORD tt_iocp_bind(HANDLE file, tt_object *port, ULONG_PTR key);
+/* Atomic coherent snapshot of (o->port, o->port_key) against concurrent FileReplaceCompletionInformation. */
+static inline tt_object *tt_iocp_load_binding(tt_object *o, tt_object **port_out, ULONG_PTR *key_out)
+{
+    if (!o) {
+        if (port_out) *port_out = nullptr;
+        if (key_out) *key_out = 0;
+        return nullptr;
+    }
+    for (;;) {
+        uint32_t s1 = __atomic_load_n(&o->port_seq, __ATOMIC_ACQUIRE);
+        if (__builtin_expect(s1 & 1u, 0)) { __asm__ volatile("pause" ::: "memory"); continue; }
+        tt_object *p = __atomic_load_n(&o->port, __ATOMIC_RELAXED);
+        ULONG_PTR k = p ? __atomic_load_n(&o->port_key, __ATOMIC_RELAXED) : 0;
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        uint32_t s2 = __atomic_load_n(&o->port_seq, __ATOMIC_RELAXED);
+        if (__builtin_expect(s1 == s2, 1)) {
+            if (port_out) *port_out = p;
+            if (key_out) *key_out = k;
+            return p;
+        }
+    }
+}
 void tt_iocp_file_gone(tt_object *file);
 /* finish an OVERLAPPED operation on a file/socket object: status/bytes into the OVERLAPPED, wake
  * GetOverlappedResult, set its event, queue a packet to the object's port (sync_success: the call

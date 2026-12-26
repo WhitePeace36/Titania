@@ -139,8 +139,10 @@ void complete(tt_object *o, const tt_xusbh::pend &p, DWORD status, ULONG_PTR n, 
     ULONG_PTR *io = (ULONG_PTR *)p.ov;   /* IO_STATUS_BLOCK { Status (pointer-sized), Information } */
     /* the port before the status says done, as tt_overlapped_complete: then io is the program's again (it may be an
      * OVERLAPPED whose next request binds the handle to a port) */
-    tt_object *port = !(p.nt.apc && p.thread) && p.nt.apc_ctx && !(sync_success && (o->port_flags & 1)) ? o->port : nullptr;
-    ULONG_PTR key = port ? o->port_key : 0;
+    tt_object *port = nullptr;
+    ULONG_PTR key = 0;
+    if (!(p.nt.apc && p.thread) && p.nt.apc_ctx && !(sync_success && (__atomic_load_n(&o->port_flags, __ATOMIC_ACQUIRE) & 1)))
+        tt_iocp_load_binding(o, &port, &key);
     tt_thread *t = p.nt.apc && p.thread ? p.thread->u.thread.t : nullptr;
     struct tt_apc *a = tt_apc_hold(t, nt_apc_tramp, nt_apc{ p.nt.apc, p.nt.apc_ctx, p.ov });
     tt_iocp_announce(port);
@@ -593,7 +595,7 @@ void tt_xusb_thread_gone(uint64_t thread)
         for (tt_xusbh *h : xs.handles) {
             for (size_t i = 0; i < h->syncs.size(); )
                 if (h->syncs[i]->issuer == thread) h->syncs.erase(h->syncs.begin() + (long)i); else i++;
-            if (h->obj->port) continue;
+            if (__atomic_load_n(&h->obj->port, __ATOMIC_ACQUIRE)) continue;
             for (size_t i = 0; i < h->pending.size(); ) {
                 if (h->pending[i].issuer != thread) { i++; continue; }
                 /* before the ref: a dying handle completes it in tt_xusb_release, also without the APC (the thread never

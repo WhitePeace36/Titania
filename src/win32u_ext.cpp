@@ -458,6 +458,11 @@ struct w32_icon_cache_entry {
     W32_POINT hotspot;
 };
 static std::unordered_map<uintptr_t, w32_icon_cache_entry> w32_icon_meta;
+static size_t w32_icon_state_count = 0;
+static inline void w32_sync_icon_count_locked()
+{
+    __atomic_store_n(&w32_icon_state_count, w32_icon_meta.size() + w32_icon_param.size(), __ATOMIC_RELEASE);
+}
 
 struct w32_dib_brush_info {
     tt::TryBuf info_bytes;
@@ -2374,6 +2379,7 @@ static WINAPI ULONG_PTR tt_NtUserCallTwoParam(ULONG_PTR arg1, ULONG_PTR arg2, UL
         pthread_mutex_lock(&w32_state_lock);
         ULONG_PTR prev = w32_icon_param[(uintptr_t)arg1];
         w32_icon_param[(uintptr_t)arg1] = (ULONG_PTR)fp.param;
+        w32_sync_icon_count_locked();
         pthread_mutex_unlock(&w32_state_lock);
         return prev;
     }
@@ -2706,6 +2712,7 @@ static WINAPI BOOL tt_NtUserDestroyCursor(HANDLE cursor, ULONG arg)
     pthread_mutex_lock(&w32_state_lock);
     w32_icon_meta.erase((uintptr_t)cursor);
     w32_icon_param.erase((uintptr_t)cursor);
+    w32_sync_icon_count_locked();
     pthread_mutex_unlock(&w32_state_lock);
     W32_FN(BOOL, "user32", DestroyCursor, HANDLE);
     return fn ? fn(cursor) : FALSE;
@@ -3856,6 +3863,7 @@ static WINAPI BOOL tt_NtUserSetCursorIconData(HANDLE cursor, UNICODE_STRING *mod
     e.hotspot = f0.hotspot;
     pthread_mutex_lock(&w32_state_lock);
     w32_icon_meta[(uintptr_t)cursor] = std::move(e);
+    w32_sync_icon_count_locked();
     pthread_mutex_unlock(&w32_state_lock);
     return TRUE;
 }
@@ -4871,6 +4879,14 @@ void tt_win32u_gdi_obj_erase(HGDIOBJ h)
     tt::ScopedLock lk(w32_state_lock);
     w32_dib_brushes.erase((uintptr_t)h);
     __atomic_store_n(&w32_dib_brush_count, w32_dib_brushes.size(), __ATOMIC_RELEASE);
+}
+void tt_win32u_icon_destroyed(HICON h)
+{
+    if (!h || __atomic_load_n(&w32_icon_state_count, __ATOMIC_ACQUIRE) == 0) return;
+    tt::ScopedLock lk(w32_state_lock);
+    w32_icon_meta.erase((uintptr_t)h);
+    w32_icon_param.erase((uintptr_t)h);
+    w32_sync_icon_count_locked();
 }
 void tt_win32u_job_destroyed(const void *job_data)
 {

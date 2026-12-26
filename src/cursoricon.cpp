@@ -47,6 +47,7 @@ void tt_wl_set_cursor_image(const uint32_t *premul, int w, int h, int hx, int hy
 bool tt_wl_try_set_cached_cursor(uintptr_t handle, uint64_t gen, int w, int h, int hx, int hy);   /* wayland_input.cpp */
 void tt_wl_set_cursor_image_keyed(uintptr_t handle, uint64_t gen, const uint32_t *premul, int w, int h, int hx, int hy);   /* wayland_input.cpp */
 void tt_wl_invalidate_cursor_cache(uintptr_t handle, uint64_t gen);   /* wayland_input.cpp */
+extern "C" { void tt_win32u_icon_destroyed(HICON h); }   /* win32u_ext.cpp */
 
 namespace {
 constexpr DWORD ERROR_INVALID_CURSOR_HANDLE_ = 1402, ERROR_INVALID_ICON_HANDLE_ = 1414, ERROR_RESOURCE_NAME_NOT_FOUND_ = 1814,
@@ -259,6 +260,7 @@ static bool icon_alloc_slot_locked(icon_obj *o, size_t *out_idx)
 }
 static inline void icon_clear_slot_locked(size_t i)
 {
+    tt_win32u_icon_destroyed(icon_handle(i));
     icons[i] = nullptr;
     icon_free_slots.push_back((uint32_t)i);
 }

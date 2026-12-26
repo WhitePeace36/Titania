@@ -11,6 +11,8 @@
 #pragma once
 #include "titania.h"
 
+bool tt_code_callable(const void *p);   /* loader.cpp */
+
 typedef LONG HRESULT;
 typedef LONGLONG REFERENCE_TIME;
 
@@ -134,7 +136,7 @@ inline bool com_outer_slot_ok(const tt::IUnknown *u, size_t slot)
     if (!vtbl || !tt_mem_readable(vtbl, (slot + 1) * sizeof(void *))) return false;
     const void *fn = nullptr;
     memcpy(&fn, static_cast<const uint8_t *>(vtbl) + slot * sizeof(void *), sizeof(void *));
-    return fn && tt_mem_readable(fn, 1);
+    return ::tt_code_callable(fn);
 }
 
 /* Aggregatable COM base (CRTP — zero extra vtable slots, identical COM vtable layout to Com<Derived, I>).

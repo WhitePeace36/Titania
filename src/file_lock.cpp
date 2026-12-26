@@ -909,8 +909,10 @@ struct nt_apc { void (WINAPI *fn)(void *, IO_STATUS_BLOCK_ *, ULONG); void *ctx;
 static WINAPI void nt_apc_thunk(ULONG_PTR p) { nt_apc a = *(nt_apc *)p; free((void *)p); a.fn(a.ctx, a.io, 0); }
 static void nt_lock_complete(tt_object *o, const lk_nt &nt, NTSTATUS st, tt_thread *issuer, bool sync)
 {
-    tt_object *port = !nt.apc && nt.ctx && o->port && !(sync && (o->port_flags & 1)) ? o->port : nullptr;
-    ULONG_PTR key = port ? o->port_key : 0;
+    tt_object *port = nullptr;
+    ULONG_PTR key = 0;
+    if (!nt.apc && nt.ctx && !(sync && (__atomic_load_n(&o->port_flags, __ATOMIC_ACQUIRE) & 1)))
+        tt_iocp_load_binding(o, &port, &key);
     struct tt_apc *a = nt.apc ? tt_apc_hold(issuer, nt_apc_thunk, nt_apc{ (void (WINAPI *)(void *, IO_STATUS_BLOCK_ *, ULONG))nt.apc, nt.ctx, nt.io }) : nullptr;
     tt_iocp_announce(port);
     if (tt_poke(&nt.io->Information, (ULONG_PTR)0)) {
@@ -1332,7 +1334,7 @@ static WINAPI NTSTATUS tt_NtLockFile(HANDLE h, HANDLE ev, void *apc, void *ctx, 
     if (!tt_probe_write_iosb(io, &pst)) return pst;
     if (!tt_probe_read_i64((const LONGLONG *)off, &off_val, &pst)) return pst;
     if (!tt_probe_read_i64((const LONGLONG *)len, &len_val, &pst)) return pst;
-    if (apc) { tt::Ref f = tt::handle(h, TT_OBJ_FILE); if (f && f->port) return (NTSTATUS)0xC000000D; }   /* an APC and a port: STATUS_INVALID_PARAMETER */
+    if (apc) { tt::Ref f = tt::handle(h, TT_OBJ_FILE); if (f && __atomic_load_n(&f->port, __ATOMIC_ACQUIRE)) return (NTSTATUS)0xC000000D; }   /* an APC and a port: STATUS_INVALID_PARAMETER */
     tt::Ref ev_ref;
     if (ev) {
         if (lock_pseudo_handle(ev)) return (NTSTATUS)0xC0000024;

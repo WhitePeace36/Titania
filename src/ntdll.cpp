@@ -2769,9 +2769,10 @@ static NTSTATUS_ nt_ioctl_complete_sync(tt_object *o, tt_object *ev, void *apc, 
                                         IOSB *io, NTSTATUS_ st, ULONG_PTR info)
 {
     if (((ULONG)st >> 30) == 3) return st;
-    tt_object *port = o && !apc && ctx && !(st == 0 && (__atomic_load_n(&o->port_flags, __ATOMIC_ACQUIRE) & 1))
-                        ? __atomic_load_n(&o->port, __ATOMIC_ACQUIRE) : nullptr;
-    ULONG_PTR key = port ? o->port_key : 0;
+    tt_object *port = nullptr;
+    ULONG_PTR key = 0;
+    if (o && !apc && ctx && !(st == 0 && (__atomic_load_n(&o->port_flags, __ATOMIC_ACQUIRE) & 1)))
+        tt_iocp_load_binding(o, &port, &key);
     if (port) tt_iocp_announce(port);
     if (io) {
         if (tt_poke(&io->Information, info)) tt_poke<true>((ULONG_PTR *)&io->Pointer, (ULONG_PTR)(ULONG)st);
@@ -8455,7 +8456,12 @@ static WINAPI NTSTATUS_ tt_NtNotifyChangeMultipleKeys(HANDLE k, ULONG count, OBJ
     if (sub) tt_handle_close(sub);
     if (((ULONG)st & 0xFFFF0000u) == 0xC0070000u) return reg_status((LONG)((ULONG)st & 0xFFFF));
     if (async) return st;
-    if (io) tt_iosb_store(io, st, 0);
+    if (io) {
+        ULONG_PTR info = 0;
+        if (!tt_poke_copy(io, &st, sizeof st) ||
+            !tt_poke_copy((uint8_t *)io + sizeof(void *), &info, sizeof info))
+            return ST_ACCESS_VIOLATION;
+    }
     return ST_SUCCESS;
 }
 static WINAPI NTSTATUS_ tt_NtNotifyChangeKey(HANDLE k, HANDLE event, void *apc, void *ctx, IOSB *io, ULONG filter, BOOLEAN subtree, void *buf, ULONG len, BOOLEAN async)

@@ -42,6 +42,7 @@
 #include "util/apc_due.h"
 #include "util/sleep_flag.h"
 #include "util/apc_hold.h"
+#include "util/guest_copy.h"
 #include "util/poll_eintr.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -101,19 +102,27 @@ static void ov_wait_slot_undo(void *p)
 {
     if (p) __atomic_sub_fetch((uint32_t *)p, 1, __ATOMIC_RELAXED);
 }
+/* Fault-safe acquire load of ov->Internal (low 32-bit NTSTATUS) against concurrent unmap/PAGE_NOACCESS. */
+static inline bool ov_peek_internal_pending(const OVERLAPPED_ *ov)
+{
+    uint32_t v = 0;
+    if (!tt_peek_u32((const uint32_t *)&ov->Internal, &v)) return false;
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    return v == ST_PENDING;
+}
 /* file.cpp (NtReadFile/NtWriteFile) & ws2_32_sock.cpp (WSAGetOverlappedResult):
  * wait on an OVERLAPPED participating in the ov_wait_buckets Dekker protocol */
 void tt_ov_wait_sync(void *ovp)
 {
     OVERLAPPED_ *ov = (OVERLAPPED_ *)ovp;
-    if (__atomic_load_n(&ov->Internal, __ATOMIC_ACQUIRE) != ST_PENDING) return;
+    if (!ov_peek_internal_pending(ov)) return;
     uint32_t *slot = ov_wait_slot(ov);
     tt::UnwindUndo slot_undo(nullptr, ov_wait_slot_undo, /*at_end=*/true);
     tt_nosuspend_enter();
     __atomic_add_fetch(slot, 1, __ATOMIC_SEQ_CST);
     slot_undo.held(slot);
     tt_nosuspend_leave();
-    while (__atomic_load_n(&ov->Internal, __ATOMIC_SEQ_CST) == ST_PENDING)
+    while (ov_peek_internal_pending(ov))
         tt_wait_syscall(SYS_futex, (uint32_t *)&ov->Internal, FUTEX_WAIT_PRIVATE, ST_PENDING, NULL, NULL, 0);
     tt_nosuspend_enter();
     slot_undo.end();
@@ -134,19 +143,19 @@ static inline HANDLE ov_event(const OVERLAPPED_ *ov) { return (HANDLE)((ULONG_PT
  * reuses ov, while preserving Win11/Wine conformance when ov->Internal stays pending. */
 static __attribute__((noinline, cold)) bool ov_wait_pending_grace(OVERLAPPED_ *ov, DWORD ms)
 {
-    if (__atomic_load_n(&ov->Internal, __ATOMIC_ACQUIRE) != ST_PENDING) return true;
+    if (!ov_peek_internal_pending(ov)) return true;
     for (int i = 0; i < 64; i++) {
         __builtin_ia32_pause();
-        if (__atomic_load_n(&ov->Internal, __ATOMIC_ACQUIRE) != ST_PENDING) return true;
+        if (!ov_peek_internal_pending(ov)) return true;
     }
     if (!ms) return false;
     for (int i = 0; i < 4; i++) {
         sched_yield();
-        if (__atomic_load_n(&ov->Internal, __ATOMIC_ACQUIRE) != ST_PENDING) return true;
+        if (!ov_peek_internal_pending(ov)) return true;
     }
     uint64_t cap_ms = (ms == 0xFFFFFFFF || ms > 10) ? 10 : ms;
     uint64_t end = tt_monotonic_100ns() + cap_ms * 10000ULL;
-    while (__atomic_load_n(&ov->Internal, __ATOMIC_ACQUIRE) == ST_PENDING) {
+    while (ov_peek_internal_pending(ov)) {
         uint64_t now = tt_monotonic_100ns();
         if (now >= end) return false;
         uint64_t rem_ns = (end - now) * 100ULL;
@@ -158,10 +167,12 @@ static __attribute__((noinline, cold)) bool ov_wait_pending_grace(OVERLAPPED_ *o
 bool tt_ov_wait_event(void *ovp)
 {
     OVERLAPPED_ *ov = (OVERLAPPED_ *)ovp;
-    HANDLE ev = ov_event(ov);
+    void *hevp = nullptr;
+    if (!tt_peek_ptr(&ov->hEvent, &hevp)) return false;
+    HANDLE ev = (HANDLE)((uintptr_t)hevp & ~(uintptr_t)1);
     if (!ev || !tt::handle(ev, TT_OBJ_EVENT)) return false;
     if (tt_wait_single(ev, 0xFFFFFFFF, false) == WAIT_OBJECT_0 &&
-        __atomic_load_n(&ov->Internal, __ATOMIC_ACQUIRE) == ST_PENDING)
+        ov_peek_internal_pending(ov))
         ov_wait_pending_grace(ov, 0xFFFFFFFF);
     return true;
 }
@@ -1310,6 +1321,16 @@ void tt_iocp_file_gone(tt_object *file)
     }
     for (tt_object *o : drop) tt_object_release(o);
 }
+/* Publish (port_obj, key) coherently for lock-free tt_iocp_load_binding readers (caller holds bind_lock). */
+static void iocp_store_binding_locked(tt_object *f, tt_object *port_obj, ULONG_PTR key)
+{
+    uint32_t s = __atomic_load_n(&f->port_seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&f->port_seq, s + 1u, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_ACQ_REL);
+    __atomic_store_n(&f->port_key, key, __ATOMIC_RELAXED);
+    __atomic_store_n(&f->port, port_obj, __ATOMIC_RELEASE);
+    __atomic_store_n(&f->port_seq, s + 2u, __ATOMIC_RELEASE);
+}
 /* FileReplaceCompletionInformation: f's completions go to port_obj with key from now on (NULL: to no port; Go's
  * net.Conn.File() disassociates a socket this way). false: a thread-pool handle, whose port is not the program's */
 bool tt_iocp_replace(tt_object *f, tt_object *port_obj, ULONG_PTR key)
@@ -1317,10 +1338,12 @@ bool tt_iocp_replace(tt_object *f, tt_object *port_obj, ULONG_PTR key)
     tt::ScopedLock l(bind_lock);
     tt_object *old = __atomic_load_n(&f->port, __ATOMIC_ACQUIRE);
     if (port *op = port_of(old); op && op->unbind) return false;
-    f->port_key = key;
-    if (old == port_obj) return true;   /* the same port again: only the key changes (bug: one more entry and reference per call) */
+    if (old == port_obj) {   /* the same port again: only the key changes (bug: one more entry and reference per call) */
+        iocp_store_binding_locked(f, port_obj, key);
+        return true;
+    }
     if (port_obj) __atomic_add_fetch(&port_obj->refs, 1, __ATOMIC_ACQ_REL);   /* the association's reference */
-    __atomic_store_n(&f->port, port_obj, __ATOMIC_RELEASE);
+    iocp_store_binding_locked(f, port_obj, key);
     if (!old) return true;
     auto &v = retired_ports();
     for (auto &e : v)
@@ -1355,8 +1378,7 @@ DWORD tt_iocp_bind(HANDLE file, tt_object *port_obj, ULONG_PTR key)
     if (__atomic_load_n(&f->port, __ATOMIC_ACQUIRE)) err = ERROR_INVALID_PARAMETER;
     else {
         __atomic_add_fetch(&port_obj->refs, 1, __ATOMIC_ACQ_REL);   /* the association's reference (sync.cpp drops it) */
-        f->port_key = key;
-        __atomic_store_n(&f->port, port_obj, __ATOMIC_RELEASE);
+        iocp_store_binding_locked(f.get(), port_obj, key);
     }
     pthread_mutex_unlock(&bind_lock);
     return err;
@@ -1438,9 +1460,10 @@ void tt_overlapped_complete(tt_object *o, void *ovp, DWORD status, ULONG_PTR byt
      * no packet for it (bug: read after the event was set, a CancelIoEx'd lock wait that completed on
      * the waiter thread could post its packet to a port associated right after GetOverlappedResult
      * returned; tests/files.c line 277 failed now and then) */
-    bool want_port = o && !no_port && !(sync_success && (o->port_flags & 1));
-    tt_object *port = want_port ? o->port : nullptr;
-    ULONG_PTR key = port ? o->port_key : 0;
+    bool want_port = o && !no_port && !(sync_success && (__atomic_load_n(&o->port_flags, __ATOMIC_ACQUIRE) & 1));
+    tt_object *port = nullptr;
+    ULONG_PTR key = 0;
+    if (want_port) tt_iocp_load_binding(o, &port, &key);
     tt_iocp_announce(port);
     tt_ov_store(ov, status, bytes);
     ov_wake_if_needed(ov);
@@ -1531,8 +1554,7 @@ static WINAPI HANDLE tt_CreateIoCompletionPort(HANDLE file, HANDLE existing, ULO
             return NULL;
         }
     }
-    f->port_key = key;
-    __atomic_store_n(&f->port, p, __ATOMIC_RELEASE);
+    iocp_store_binding_locked(f.get(), p, key);
     pthread_mutex_unlock(&bind_lock);
     return ret;
 }
@@ -1570,7 +1592,14 @@ static WINAPI TT_NOSP BOOL tt_GetQueuedCompletionStatus(HANDLE h, DWORD *bytes, 
         tt_set_last_error(r == PR_ABANDONED ? 735 /* ERROR_ABANDONED_WAIT_0 */ : WAIT_TIMEOUT);
         return FALSE;
     }
-    *bytes = (DWORD)pk.bytes; *key = pk.key; *ov = (OVERLAPPED_ *)pk.ov;
+    DWORD b = (DWORD)pk.bytes;
+    OVERLAPPED_ *o_ov = (OVERLAPPED_ *)pk.ov;
+    if (__builtin_expect(!tt_poke_copy(bytes, &b, sizeof b) ||
+                         !tt_poke_copy(key, &pk.key, sizeof pk.key) ||
+                         !tt_poke_copy(ov, &o_ov, sizeof o_ov), 0)) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return FALSE;
+    }
     if (__builtin_expect((int32_t)pk.status < 0, 0)) { ms_set_last_nt_error(pk.status); return FALSE; }
     return TRUE;
 }
@@ -1605,13 +1634,31 @@ static WINAPI TT_NOSP BOOL tt_GetQueuedCompletionStatusEx(HANDLE h, OVERLAPPED_E
     int r = port_remove(port_of(o), pk, count > 64 ? 64 : count, &n, ms, alertable);
     iocp_oref_drop(o);
     if (__builtin_expect(r != PR_OK, 0)) {
-        *removed = 0;
+        ULONG zero = 0;
+        if (__builtin_expect(!tt_poke_copy(removed, &zero, sizeof zero), 0)) {
+            tt_set_last_error(998 /* ERROR_NOACCESS */);
+            return FALSE;
+        }
         if (r == PR_ALERTED) run_apcs_now();
         tt_set_last_error(r == PR_ABANDONED ? 735 /* ERROR_ABANDONED_WAIT_0 */ : r == PR_ALERTED ? WAIT_IO_COMPLETION : WAIT_TIMEOUT);
         return FALSE;
     }
-    for (size_t i = 0; i < n; i++) { e[i].lpCompletionKey = pk[i].key; e[i].lpOverlapped = (OVERLAPPED_ *)pk[i].ov; e[i].Internal = pk[i].status; e[i].dwNumberOfBytesTransferred = (DWORD)pk[i].bytes; }
-    *removed = (ULONG)n;
+    for (size_t i = 0; i < n; i++) {
+        OVERLAPPED_ENTRY_ oe = {};
+        oe.lpCompletionKey = pk[i].key;
+        oe.lpOverlapped = (OVERLAPPED_ *)pk[i].ov;
+        oe.Internal = pk[i].status;
+        oe.dwNumberOfBytesTransferred = (DWORD)pk[i].bytes;
+        if (__builtin_expect(!tt_poke_copy(e + i, &oe, sizeof oe), 0)) {
+            tt_set_last_error(998 /* ERROR_NOACCESS */);
+            return FALSE;
+        }
+    }
+    ULONG rem_n = (ULONG)n;
+    if (__builtin_expect(!tt_poke_copy(removed, &rem_n, sizeof rem_n), 0)) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return FALSE;
+    }
     return TRUE;
 }
 static WINAPI TT_NOSP BOOL tt_PostQueuedCompletionStatus(HANDLE h, DWORD bytes, ULONG_PTR key, OVERLAPPED_ *ov)
@@ -2211,7 +2258,7 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
                 /* ReadFileEx/WriteFileEx: completion APC was queued above, so return TRUE (1) to avoid caller UAF */
                 if (apc) return 1;
                 /* Win11: on a handle bound to a port the warning is the packet's alone, the call says ERROR_IO_PENDING */
-                if (o->port) { set_err(997 /* ERROR_IO_PENDING */); return -1; }
+                if (__atomic_load_n(&o->port, __ATOMIC_ACQUIRE)) { set_err(997 /* ERROR_IO_PENDING */); return -1; }
                 set_err(234 /* ERROR_MORE_DATA */);
                 return 0;
             }
@@ -2251,7 +2298,7 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
                     else tt_overlapped_complete(o, ov, status, bytes, false);
                     transfer_done(o, skip_pipe_done);
                     if (apc) return 1;
-                    if (o->port) { set_err(997 /* ERROR_IO_PENDING */); return -1; }
+                    if (__atomic_load_n(&o->port, __ATOMIC_ACQUIRE)) { set_err(997 /* ERROR_IO_PENDING */); return -1; }
                     set_err(234 /* ERROR_MORE_DATA */);
                     return 0;
                 }
@@ -3772,10 +3819,13 @@ static WINAPI TT_NOSP LONG tt_NtRemoveIoCompletion(HANDLE h, ULONG_PTR *key, voi
         if (tv > 0) tt_kuser_reach(tv);
         return 0x102;   /* STATUS_TIMEOUT */
     }
-    memcpy(key, &pk.key, sizeof *key);
-    memcpy(ctx, &pk.ov, sizeof *ctx);
-    IOSB_ out = { (LONG)pk.status, pk.bytes };
-    memcpy(io, &out, sizeof out);
+    IOSB_ out = {};
+    out.Status = (LONG)pk.status;
+    out.Information = pk.bytes;
+    if (__builtin_expect(!tt_poke_copy(key, &pk.key, sizeof *key) ||
+                         !tt_poke_copy(ctx, &pk.ov, sizeof *ctx) ||
+                         !tt_poke_copy(io, &out, sizeof out), 0))
+        return (LONG)0xC0000005;
     return 0;
 }
 /* FILE_IO_COMPLETION_INFORMATION */
@@ -3802,7 +3852,7 @@ static WINAPI TT_NOSP LONG tt_NtRemoveIoCompletionEx(HANDLE h, FIOCI_ *info, ULO
     int r = port_remove(port_of(o), pk, count > 64 ? 64 : count, &n, ms, alertable);
     iocp_oref_drop(o);
     ULONG w = (ULONG)n;
-    memcpy(written, &w, sizeof w);
+    if (__builtin_expect(!tt_poke_copy(written, &w, sizeof w), 0)) return (LONG)0xC0000005;
     if (__builtin_expect(r == PR_ALERTED, 0)) { run_apcs_now(); return 0xC0; /* STATUS_USER_APC */ }
     if (__builtin_expect(r != PR_OK, 0)) {
         if (r == PR_ABANDONED) return 0x80;
@@ -3810,8 +3860,12 @@ static WINAPI TT_NOSP LONG tt_NtRemoveIoCompletionEx(HANDLE h, FIOCI_ *info, ULO
         return 0x102;
     }
     for (size_t i = 0; i < n; i++) {
-        FIOCI_ fi = { pk[i].key, (ULONG_PTR)pk[i].ov, { (LONG)pk[i].status, pk[i].bytes } };
-        memcpy(info + i, &fi, sizeof fi);
+        FIOCI_ fi = {};
+        fi.CompletionKey = pk[i].key;
+        fi.CompletionValue = (ULONG_PTR)pk[i].ov;
+        fi.IoStatusBlock.Status = (LONG)pk[i].status;
+        fi.IoStatusBlock.Information = pk[i].bytes;
+        if (__builtin_expect(!tt_poke_copy(info + i, &fi, sizeof fi), 0)) return (LONG)0xC0000005;
     }
     return 0;
 }
@@ -3831,8 +3885,15 @@ LONG tt_iocp_dequeue_fioci(tt_object *o, void *fioci_buf, size_t max, size_t *go
     if (r != PR_OK) return r == PR_ABANDONED ? 0x80 : 0x102;
     FIOCI_ *out = (FIOCI_ *)fioci_buf;
     for (size_t i = 0; i < n; i++) {
-        FIOCI_ fi = { pk[i].key, (ULONG_PTR)pk[i].ov, { (LONG)pk[i].status, pk[i].bytes } };
-        memcpy(out + i, &fi, sizeof fi);
+        FIOCI_ fi = {};
+        fi.CompletionKey = pk[i].key;
+        fi.CompletionValue = (ULONG_PTR)pk[i].ov;
+        fi.IoStatusBlock.Status = (LONG)pk[i].status;
+        fi.IoStatusBlock.Information = pk[i].bytes;
+        if (__builtin_expect(!tt_poke_copy(out + i, &fi, sizeof fi), 0)) {
+            if (got) *got = i;
+            return (LONG)0xC0000005;
+        }
     }
     return 0;
 }

@@ -153,8 +153,10 @@ static __attribute__((noinline, cold)) void trace_nt_io_done(const void *iosb, c
 
 void tt_nt_req_complete(tt_object *o, tt_nt_req *r, DWORD status, ULONG_PTR bytes, bool sync_success)
 {
-    tt_object *port = o && !r->apc && r->ctx && !(sync_success && (__atomic_load_n(&o->port_flags, __ATOMIC_ACQUIRE) & 1)) ? o->port : nullptr;
-    ULONG_PTR key = port ? o->port_key : 0;
+    tt_object *port = nullptr;
+    ULONG_PTR key = 0;
+    if (o && !r->apc && r->ctx && !(sync_success && (__atomic_load_n(&o->port_flags, __ATOMIC_ACQUIRE) & 1)))
+        tt_iocp_load_binding(o, &port, &key);
     char *io = (char *)r->iosb;
     struct tt_apc *a = r->apc ? tt_apc_hold(r->thread, nt_apc_thunk, nt_apc{ (void (WINAPI *)(void *, void *, ULONG))r->apc, r->ctx, r->iosb }) : nullptr;
     tt_iocp_announce(port);
@@ -176,8 +178,9 @@ void tt_nt_req_complete(tt_object *o, tt_nt_req *r, DWORD status, ULONG_PTR byte
 }
 void tt_nt_req_complete_iocp_only(tt_object *o, tt_nt_req *r, DWORD status, ULONG_PTR bytes)
 {
-    tt_object *port = o && !r->apc && r->ctx ? o->port : nullptr;
-    ULONG_PTR key = port ? o->port_key : 0;
+    tt_object *port = nullptr;
+    ULONG_PTR key = 0;
+    if (o && !r->apc && r->ctx) tt_iocp_load_binding(o, &port, &key);
     r->ov.InternalHigh = bytes;
     __atomic_store_n(&r->completed, true, __ATOMIC_RELEASE);
     __atomic_store_n(&r->ov.Internal, (ULONG_PTR)status, __ATOMIC_SEQ_CST);

@@ -619,7 +619,7 @@ static WINAPI BOOLEAN tt_RtlTraceDatabaseAdd(RTL_TRACE_DATABASE_ *db, ULONG coun
         if (b->Size == count && memcmp(b->Trace, local_trace, trace_bytes) == 0) {
             b->Count++;
             pthread_mutex_unlock(&db->Lock);
-            if (out_block) *out_block = b;
+            if (out_block && !tt_poke_copy(out_block, &b, sizeof b)) return FALSE;
             return TRUE;
         }
     }
@@ -650,7 +650,7 @@ static WINAPI BOOLEAN tt_RtlTraceDatabaseAdd(RTL_TRACE_DATABASE_ *db, ULONG coun
     db->NoOfTraces++;
     db->CurrentSize += alloc_sz;
     pthread_mutex_unlock(&db->Lock);
-    if (out_block) *out_block = blk;
+    if (out_block && !tt_poke_copy(out_block, &blk, sizeof blk)) return FALSE;
     return TRUE;
 }
 
@@ -693,7 +693,7 @@ static WINAPI BOOLEAN tt_RtlTraceDatabaseFind(RTL_TRACE_DATABASE_ *db, ULONG cou
         }
     }
     pthread_mutex_unlock(&db->Lock);
-    if (out_block) *out_block = found;
+    if (out_block && !tt_poke_copy(out_block, &found, sizeof found)) return FALSE;
     return found != nullptr ? TRUE : FALSE;
 }
 

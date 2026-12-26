@@ -2494,13 +2494,27 @@ static WINAPI BOOL tt_CredEncryptAndMarshalBinaryBlob(const BYTE *blob, DWORD cb
         return FALSE;
     }
     *out_str = nullptr;
-    std::vector<uint8_t> tmp(blob, blob + cb_blob);
-    xor_stream(tmp.data(), tmp.size(), 0x424C4F42u);
-    std::string b64 = std::string(kCredProtPrefixA) + b64_encode(tmp.data(), tmp.size());
-    WCHAR *w = heap_dup_wstr(ascii_to_u16(b64));
-    if (!w) { tt_set_last_error(ERR_OUTOFMEMORY_); return FALSE; }
-    *out_str = w;
-    return TRUE;
+    struct DATA_BLOB_ { DWORD cbData; BYTE *pbData; };
+    struct BIN_BLOB_INFO_ { DWORD cbBlob; BYTE *pbBlob; };
+    auto prot = SAT_API("crypt32", CryptProtectData, BOOL, DATA_BLOB_ *, const WCHAR *, DATA_BLOB_ *, void *, void *, DWORD, DATA_BLOB_ *);
+    auto marshal = SAT_API("advapi32", CredMarshalCredentialW, BOOL, DWORD, void *, WCHAR **);
+    if (!prot || !marshal) {
+        tt_set_last_error(120u /* ERROR_CALL_NOT_IMPLEMENTED */);
+        return FALSE;
+    }
+    DATA_BLOB_ in_b = { cb_blob, const_cast<BYTE *>(blob) };
+    DATA_BLOB_ enc_b = {};
+    if (!prot(&in_b, nullptr, nullptr, nullptr, nullptr, 0x1u /* CRYPTPROTECT_UI_FORBIDDEN */, &enc_b))
+        return FALSE;
+    BIN_BLOB_INFO_ bi = { enc_b.cbData, enc_b.pbData };
+    BOOL ok = marshal(3u /* BinaryBlobCredential */, &bi, out_str);
+    DWORD err = ok ? 0u : tt_get_last_error();
+    if (enc_b.pbData) {
+        if (enc_b.cbData) explicit_bzero(enc_b.pbData, enc_b.cbData);
+        tt_LocalFree(enc_b.pbData);
+    }
+    if (!ok) tt_set_last_error(err);
+    return ok;
 }
 
 static WINAPI BOOL tt_CredReadByTokenHandle(HANDLE tok, const WCHAR *target, DWORD type, DWORD flags, void **cred_out)

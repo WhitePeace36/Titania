@@ -15102,3 +15102,17 @@ src/msi_package.cpp                  ^test_h15_defp4_1440\b
 src/shdocvw.cpp                      ^test_h15_defp4_1440\b
 src/winrt_classes_ext.cpp            ^test_h15_defp4_1440\b
 tests/test_h15_defp4_1440.c          ^test_h15_defp4_1440\b
+src/iocp.cpp                         ^test_h15_iocp_hdr_1440\b
+src/ntdll.cpp                        ^test_h15_iocp_hdr_1440\b
+src/nt_io.cpp                        ^test_h15_iocp_hdr_1440\b
+src/file_lock.cpp                    ^test_h15_iocp_hdr_1440\b
+src/ws2_32.cpp                       ^test_h15_iocp_hdr_1440\b
+src/xusb.cpp                         ^test_h15_iocp_hdr_1440\b
+src/dirwatch.cpp                     ^test_h15_iocp_hdr_1440\b
+src/kernel32_p3_ext.cpp              ^test_h15_iocp_hdr_1440\b
+src/cursoricon.cpp                   ^test_h15_iocp_hdr_1440\b
+src/win32u_ext.cpp                   ^test_h15_iocp_hdr_1440\b
+src/devenum.cpp                      ^test_h15_iocp_hdr_1440\b
+src/ntdll_trace_ext.cpp              ^test_h15_iocp_hdr_1440\b
+src/eat_grouped_sat.cpp              ^test_h15_iocp_hdr_1440\b
+tests/test_h15_iocp_hdr_1440.c       ^test_h15_iocp_hdr_1440\b
