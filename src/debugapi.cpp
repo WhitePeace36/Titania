@@ -2236,11 +2236,11 @@ static NTSTATUS nt_create_debug_object_impl(HANDLE *out, DWORD access, const DBG
                 o->u.custom.destroy = dbg_obj_destroy;
                 o->u.custom.last_close = dbg_obj_last_close;
                 apply_sd(o);
+                extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access);
                 __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
-                HANDLE h = tt_handle_alloc_access(o, create_rights);
+                HANDLE h = tt_handle_alloc_flags_access(o, (oa_copy.Attributes & 2 /* OBJ_INHERIT */) ? 1u : 0u, create_rights);
                 if (!h) { tt_object_release(o); tt_object_release(o); return DBG_ST_NO_MEM; }
                 v.push_back({ std::move(name_u16), o });
-                if (oa_copy.Attributes & 2 /* OBJ_INHERIT */) tt_handle_set_flags(h, 1, 1);
                 res_h = h;
             }
         }
@@ -2275,9 +2275,9 @@ static NTSTATUS nt_create_debug_object_impl(HANDLE *out, DWORD access, const DBG
     o->u.custom.destroy = dbg_obj_destroy;
     o->u.custom.last_close = dbg_obj_last_close;
     apply_sd(o);
-    HANDLE h = tt_handle_alloc_access(o, create_rights);
+    extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access);
+    HANDLE h = tt_handle_alloc_flags_access(o, (oa_copy.Attributes & 2 /* OBJ_INHERIT */) ? 1u : 0u, create_rights);
     if (!h) { tt_object_release(o); return DBG_ST_NO_MEM; }
-    if (oa_copy.Attributes & 2 /* OBJ_INHERIT */) tt_handle_set_flags(h, 1, 1);
     memcpy(out, &h, sizeof h);
     return DBG_ST_SUCCESS;
 }

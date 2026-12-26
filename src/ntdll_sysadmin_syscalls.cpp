@@ -1507,9 +1507,9 @@ static WINAPI NTSTATUS tt_NtCreateProcessStateChange(HANDLE *out, DWORD access, 
     o->u.custom.data = sc;
     o->u.custom.destroy = state_change_destroy;
     if (!sd.empty()) tt_object_sd_set_raw(o, sd.data(), sd.size());
-    HANDLE h = tt_handle_alloc_access(o, map_rw_access(access) | (access & 0x01000000u));
+    extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access);
+    HANDLE h = tt_handle_alloc_flags_access(o, (attrs & 0x02u /* OBJ_INHERIT */) ? 1u : 0u, map_rw_access(access) | (access & 0x01000000u));
     if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
-    if (attrs & 0x02u /* OBJ_INHERIT */) tt_handle_set_flags(h, 1, 1);
     memcpy(out, &h, sizeof h);
     return ST_OK;
 }
@@ -1557,9 +1557,9 @@ static WINAPI NTSTATUS tt_NtCreateThreadStateChange(HANDLE *out, DWORD access, c
     o->u.custom.data = sc;
     o->u.custom.destroy = state_change_destroy;
     if (!sd.empty()) tt_object_sd_set_raw(o, sd.data(), sd.size());
-    HANDLE h = tt_handle_alloc_access(o, map_rw_access(access) | (access & 0x01000000u));
+    extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access);
+    HANDLE h = tt_handle_alloc_flags_access(o, (attrs & 0x02u /* OBJ_INHERIT */) ? 1u : 0u, map_rw_access(access) | (access & 0x01000000u));
     if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
-    if (attrs & 0x02u /* OBJ_INHERIT */) tt_handle_set_flags(h, 1, 1);
     memcpy(out, &h, sizeof h);
     return ST_OK;
 }
@@ -1628,7 +1628,8 @@ static WINAPI NTSTATUS tt_NtCreateCpuPartition(HANDLE *out, DWORD access, const 
         }
     }
     cp->id = g_cpu_part_next_id++;
-    HANDLE h = tt_handle_alloc_access(o, map_rw_access(access) | (access & 0x01000000u));
+    extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access);
+    HANDLE h = tt_handle_alloc_flags_access(o, (attrs & 0x02u /* OBJ_INHERIT */) ? 1u : 0u, map_rw_access(access) | (access & 0x01000000u));
     if (!h) {
         pthread_mutex_unlock(&g_cpu_part_mu);
         tt_object_release(o);
@@ -1636,7 +1637,6 @@ static WINAPI NTSTATUS tt_NtCreateCpuPartition(HANDLE *out, DWORD access, const 
     }
     if (!name.empty()) g_cpu_parts.push_back(cp);
     pthread_mutex_unlock(&g_cpu_part_mu);
-    if (attrs & 0x02u /* OBJ_INHERIT */) tt_handle_set_flags(h, 1, 1);
     memcpy(out, &h, sizeof h);
     return ST_OK;
 }
@@ -1677,9 +1677,9 @@ static WINAPI NTSTATUS tt_NtOpenCpuPartition(HANDLE *out, DWORD access, const vo
     found.p = nullptr;
     if (!((CpuPartitionObj *)o->u.custom.data)->sd.empty())
         tt_object_sd_set_raw(o, ((CpuPartitionObj *)o->u.custom.data)->sd.data(), ((CpuPartitionObj *)o->u.custom.data)->sd.size());
-    HANDLE h = tt_handle_alloc_access(o, mapped);
+    extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access);
+    HANDLE h = tt_handle_alloc_flags_access(o, (attrs & 0x02u /* OBJ_INHERIT */) ? 1u : 0u, mapped);
     if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
-    if (attrs & 0x02u /* OBJ_INHERIT */) tt_handle_set_flags(h, 1, 1);
     memcpy(out, &h, sizeof h);
     return ST_OK;
 }

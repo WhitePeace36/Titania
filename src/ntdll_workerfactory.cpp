@@ -229,13 +229,12 @@ static WINAPI NTSTATUS tt_NtCreateWorkerFactory(HANDLE *out_handle, DWORD desire
     o->u.custom.destroy = wf_destroy;
     if (!sd.empty()) tt_object_sd_set_raw(o, sd.data(), sd.size());
 
-    HANDLE h = tt_handle_alloc_access(o, map_wf_access(desired_access));
+    extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access);
+    HANDLE h = tt_handle_alloc_flags_access(o, (oa && (oa_copy.Attributes & 0x2u /* OBJ_INHERIT */)) ? 1u : 0u, map_wf_access(desired_access));
     if (!h) {
         tt_object_release(o);
         return ST_NO_MEMORY;
     }
-    if (oa && (oa_copy.Attributes & 0x2u /* OBJ_INHERIT */))
-        tt_handle_set_flags(h, 1, 1);
     memcpy(out_handle, &h, sizeof h);
     return ST_OK;
 }

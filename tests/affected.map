@@ -16043,3 +16043,14 @@ src/advapi32_ext.cpp                 ^test_h17_sehtail_1440\b
 src/dplay.cpp                        ^test_h17_sehtail_1440\b
 src/shell32_ui.cpp                   ^test_h17_sehtail_1440\b
 tests/test_h17_sehtail_1440.c        ^test_h17_sehtail_1440\b
+# test_h17_hdlflg_1440: Hunt-17 Atomic Handle Flags (SIB-H17HR-8/10), Partition TypeName (H17E-10), D2D1 Target ComPin (H17B-5), WinMM Driver unwind (H17C-9)
+src/ntdll.cpp                        ^test_h17_hdlflg_1440\b
+src/file.cpp                         ^test_h17_hdlflg_1440\b
+src/diskdev.cpp                      ^test_h17_hdlflg_1440\b
+src/ntdll_sysadmin_syscalls.cpp      ^test_h17_hdlflg_1440\b
+src/ntdll_workerfactory.cpp          ^test_h17_hdlflg_1440\b
+src/ntdll_syscalls_ext.cpp           ^test_h17_hdlflg_1440\b
+src/debugapi.cpp                     ^test_h17_hdlflg_1440\b
+src/d2d1_target.cpp                  ^test_h17_hdlflg_1440\b
+src/winmm_driver.cpp                 ^test_h17_hdlflg_1440\b
+tests/test_h17_hdlflg_1440.c         ^test_h17_hdlflg_1440\b

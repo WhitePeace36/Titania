@@ -14,6 +14,7 @@
 #include "titania.h"
 #include "com.h"
 #include "util/code_ptr.h"
+#include "util/plain_lock.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include <algorithm>
@@ -57,7 +58,23 @@ bool module_in_use(HMODULE m, const Driver *except)
 void unlist(Driver *d)
 {
     tt::ScopedLock l(lock);
-    drivers.erase(std::find(drivers.begin(), drivers.end(), d));
+    auto it = std::find(drivers.begin(), drivers.end(), d);
+    if (it != drivers.end()) drivers.erase(it);
+}
+void unlist_plain(Driver *d)
+{
+    tt::PlainLock l(lock);
+    auto it = std::find(drivers.begin(), drivers.end(), d);
+    if (it != drivers.end()) drivers.erase(it);
+}
+/* Unwind cleanup for teardown/try_open (runs after UnwindLock(seq) unlocks seq). */
+void teardown_unwind(void *p)
+{
+    Driver *d = (Driver *)p;
+    HMODULE mod = d->mod;
+    unlist_plain(d);
+    delete d;
+    if (!tt_unwind_ending) K32(BOOL (WINAPI *)(HMODULE), "FreeLibrary")(mod);
 }
 
 /* the DLL a driver name stands for in a section: registry first, then system.ini (32-bit processes read
@@ -89,11 +106,13 @@ void teardown(Driver *d)
 {
     HMODULE mod = d->mod;
     {
+        tt::UnwindUndo on_td(d, teardown_unwind, true);
         tt::UnwindLock s(seq);
         call_driver(d->proc, d->id, d->h, DRV_CLOSE, d->close_lp1, d->close_lp2);
         bool last;
         { tt::ScopedLock l(lock); last = !module_in_use(mod, d); }
         if (last) { call_driver(d->proc, d->id, d->h, DRV_DISABLE, 0, 0); call_driver(d->proc, d->id, d->h, DRV_FREE, 0, 0); }
+        on_td.end();
         unlist(d);
     }
     delete d;
@@ -119,6 +138,7 @@ HANDLE try_open(const WCHAR *spec, LPARAM lp2)
     /* one sequence at a time: a failed DRV_LOAD fails openers that waited for it, and no DRV_LOAD runs
      * between another instance's DRV_DISABLE and DRV_FREE */
     {
+        tt::UnwindUndo on_open(d, teardown_unwind, true);
         tt::UnwindLock s(seq);
         bool first;
         {
@@ -130,16 +150,41 @@ HANDLE try_open(const WCHAR *spec, LPARAM lp2)
         bool ok = !first || (call_driver(proc, 0, d->h, DRV_LOAD, 0, 0) && (call_driver(proc, 0, d->h, DRV_ENABLE, 0, 0), true));
         DWORD_PTR id = ok ? (DWORD_PTR)call_driver(proc, 0, d->h, DRV_OPEN, (LPARAM)args, lp2) : 0;
         if (id) {
-            tt::ScopedLock l(lock);
-            d->id = id; d->ready = true;
-            return d->h;
+            HANDLE h;
+            {
+                tt::ScopedLock l(lock);
+                d->id = id; d->ready = true;
+                h = d->h;
+                on_open.end();
+            }
+            return h;
         }
         if (ok && first) { call_driver(proc, 0, d->h, DRV_DISABLE, 0, 0); call_driver(proc, 0, d->h, DRV_FREE, 0, 0); }
+        on_open.end();
         unlist(d);
     }
     delete d;
     K32(BOOL (WINAPI *)(HMODULE), "FreeLibrary")(m);
     return nullptr;
+}
+
+void inflight_unwind(void *p)
+{
+    Driver *d = (Driver *)p;
+    if (!d) return;
+    bool finish;
+    {
+        tt::PlainLock l(lock);
+        finish = !--d->inflight && d->closing;
+        if (finish && tt_unwind_ending) {
+            auto it = std::find(drivers.begin(), drivers.end(), d);
+            if (it != drivers.end()) drivers.erase(it);
+        }
+    }
+    if (finish) {
+        if (tt_unwind_ending) delete d;
+        else teardown(d);
+    }
 }
 
 } // namespace
@@ -170,10 +215,22 @@ static WINAPI HANDLE tt_OpenDriverA(const char *name, const char *section, LPARA
 static WINAPI LRESULT tt_SendDriverMessage(HANDLE h, UINT msg, LPARAM lp1, LPARAM lp2)
 {
     Driver *d;
-    { tt::ScopedLock l(lock); d = find(h); if (!d) return 0; d->inflight++; }
+    tt::UnwindUndo on_inf((void *)nullptr, inflight_unwind, true);
+    {
+        tt::ScopedLock l(lock);
+        d = find(h);
+        if (!d) return 0;
+        d->inflight++;
+        on_inf.held(d);
+    }
     LRESULT r = call_driver(d->proc, d->id, h, msg, lp1, lp2);
+    on_inf.back();
     bool finish;
-    { tt::ScopedLock l(lock); finish = !--d->inflight && d->closing; }
+    {
+        tt::ScopedLock l(lock);
+        on_inf.end();
+        finish = !--d->inflight && d->closing;
+    }
     if (finish) teardown(d);
     return r;
 }

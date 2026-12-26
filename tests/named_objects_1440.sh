@@ -19,7 +19,7 @@
 R=$1; shift
 H=$(cd "$(dirname "$0")" && pwd) EXE=test_named_objects_1440.exe
 CASES="calls race gap lost dirs errors services start sort first locales launch export"
-T=$(mktemp -d "$PWD/named-objects.XXXXXX") || exit 1
+T=$(mktemp -d /tmp/tt-namedobj-XXXXXX) || exit 1
 P=
 trap 'exec 3>&-; [ -z "$P" ] || wait $P; rm_prefixes "$R" "$T"' EXIT
 export TITANIA_PREFIX="$T/p" XDG_RUNTIME_DIR="$T/run" TITANIA_TEST_TMP="$T/tmp" TITANIA_TEST_HOOKS=1 TITANIA_BUNDLED=0 TITANIA_VCREDIST=0

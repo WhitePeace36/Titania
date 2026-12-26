@@ -176,7 +176,8 @@ void geometry(const tt_fp::disk &d, uint8_t *g)
 }
 
 /* NULL: not a disk or volume device name; else the handle or INVALID_HANDLE_VALUE (error set) */
-HANDLE tt_disk_open(const char *path, DWORD access)
+extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access);
+HANDLE tt_disk_open_flags(const char *path, DWORD access, bool inherit)
 {
     if ((path[0] != '\\' && path[0] != '/') || (path[1] != '\\' && path[1] != '/') || (path[2] != '.' && path[2] != '?') || (path[3] != '\\' && path[3] != '/')) return NULL;
     const char *n = path + 4;
@@ -215,12 +216,12 @@ HANDLE tt_disk_open(const char *path, DWORD access)
     o->u.file.path = NULL;   /* no host path: the path fallbacks (times, stat, a RootDirectory join) must not act on "/C:" (review 136 L1) */
     o->u.file.disk = which;
     o->u.file.access = which < 0x100 ? tt_file_access(access) : (access & 0x1F0180u);
-    HANDLE h = tt_handle_alloc(o);
+    HANDLE h = tt_handle_alloc_flags_access(o, inherit ? 1u : 0u, o->u.file.access);
     if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }   /* handle table full */
-    if (o->u.file.access) tt_handle_set_access(h, o->u.file.access);
     tt_set_last_error(0);
     return h;
 }
+HANDLE tt_disk_open(const char *path, DWORD access) { return tt_disk_open_flags(path, access, false); }
 
 /* DeviceIoControl on a disk or volume handle; false with the Win32 error set */
 BOOL tt_disk_ioctl_access(tt_object *o, DWORD access, DWORD code, const void *in, DWORD inl, void *out, DWORD outl, DWORD *ret, void *ov)

@@ -28,6 +28,7 @@
  */
 #include "titania.h"
 #include "util/guest_copy.h"
+extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access);
 #include "util/handle_rights.h"
 #include "util/fd_sync.h"
 #include "util/filetime.h"
@@ -434,9 +435,8 @@ HANDLE alloc_port_handle(std::shared_ptr<PortChannel> ch, int kind, ULONG oa_att
     o->u.custom.kind = kind;
     o->u.custom.data = d;
     o->u.custom.destroy = port_handle_destroy;
-    HANDLE h = tt_handle_alloc_access(o, PORT_ALL_ACCESS);
+    HANDLE h = tt_handle_alloc_flags_access(o, (oa_attrs & 2 /* OBJ_INHERIT */) ? 1u : 0u, PORT_ALL_ACCESS);
     if (!h) { tt_object_release(o); return nullptr; }
-    if (oa_attrs & 2 /* OBJ_INHERIT */) tt_handle_set_flags(h, 1, 1);
     return h;
 }
 

@@ -469,11 +469,11 @@ HANDLE tt_std_handle(int fd)
             }
             tt_object *o = file_obj(fd, NULL);
             if (!o) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
-            HANDLE h = tt_handle_alloc(o);
-            if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
+            extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access);
             /* inheritable, as the std handles a Windows process starts with (console ones, a redirecting parent's): a
              * child given GetStdHandle(STD_ERROR_HANDLE) with bInheritHandles gets it (bug: ninja's cmd "1>&2" wrote to stdout) */
-            tt_handle_set_flags(h, 1 /* HANDLE_FLAG_INHERIT */, 1);
+            HANDLE h = tt_handle_alloc_flags_access(o, 1 /* HANDLE_FLAG_INHERIT */, 0);
+            if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
             __atomic_store_n(&std_handles[fd], h, __ATOMIC_RELAXED);
             if (HANDLE *wslot = peb_std_slot(fd)) need_sync = tt_poke(wslot, h);
             __atomic_store_n(&std_handles_set[fd], true, __ATOMIC_RELEASE);
@@ -592,7 +592,7 @@ static inline DWORD win32_file_granted(DWORD acc, DWORD flags)
     /* Windows kernelbase!CreateFileW always adds SYNCHRONIZE | FILE_READ_ATTRIBUTES (and DELETE for DELETE_ON_CLOSE). */
     return tt_file_access(acc | 0x00100080u | ((flags & FILE_FLAG_DELETE_ON_CLOSE) ? 0x00010000u : 0)) | (acc & 0x01000000u) | TT_FILE_ACCESS_TRACKED;
 }
-static HANDLE open_link(const char *up, DWORD rights, DWORD granted, DWORD share, DWORD disp, DWORD flags, bool dir)
+static HANDLE open_link(const char *up, DWORD rights, DWORD granted, DWORD share, DWORD disp, DWORD flags, bool dir, bool inherit = false)
 {
     (void)share;   /* a link has no share state of its own (tt_share_open keys regular files and directories) */
     DWORD e = 0;
@@ -611,7 +611,8 @@ static HANDLE open_link(const char *up, DWORD rights, DWORD granted, DWORD share
     o->u.file.overlapped = (flags & 0x40000000 /* FILE_FLAG_OVERLAPPED */) != 0;   /* (bug: no completion port took it) */
     o->u.file.is_dir = dir;
     o->u.file.delete_on_close = (flags & FILE_FLAG_DELETE_ON_CLOSE) != 0;
-    HANDLE h = tt_handle_alloc_access(o, granted);
+    extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access);
+    HANDLE h = tt_handle_alloc_flags_access(o, inherit ? 1u : 0u, granted);
     if (!h) { o->u.file.delete_on_close = false; tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
     tt_set_last_error(disp == OPEN_ALWAYS ? ERROR_ALREADY_EXISTS : 0);
     return h;
@@ -641,11 +642,12 @@ ULONG tt_file_link_tag(tt_object *o)
 
 /* CONIN$/CONOUT$ without a screen buffer: a handle of its own on the terminal's fd (never closed, fd <= 2), so
  * closing it leaves the std handles alone and SetStdHandle does not redirect it (Windows; bug: it was the std handle) */
-static HANDLE console_open(int fd)
+static HANDLE console_open(int fd, bool inherit = false)
 {
     tt_object *o = file_obj(fd, NULL);
     if (!o) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
-    HANDLE h = tt_handle_alloc(o);
+    extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access);
+    HANDLE h = tt_handle_alloc_flags_access(o, inherit ? 1u : 0u, 0);
     if (h) return h;
     tt_object_release(o);
     tt_set_last_error(ERROR_TOO_MANY_OPEN_FILES);
@@ -725,7 +727,7 @@ DWORD tt_file_anew(HANDLE h, DWORD *attrs)
  * made: a directory this call has just made (NtCreateFile): its descriptor is not asked, a creator gets the access it wants
  * attrs: CreateFile itself, whose attributes count for a file that is there too (attrs_of_new_contents)
  * again: how often this call has already seen the name come or go between its look and the open */
-static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD disp, DWORD flags, bool strict_trunc, bool nofollow = false, int refused = 0, const struct stat *made = nullptr, bool attrs = false, int again = 0);
+static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD disp, DWORD flags, bool strict_trunc, bool nofollow = false, int refused = 0, const struct stat *made = nullptr, bool attrs = false, int again = 0, bool inherit = false);
 HANDLE tt_file::create_file(const char *wpath, DWORD acc, DWORD share, DWORD disp, DWORD flags)
 {
     return create_file_impl(wpath, acc, share, disp, flags, true);
@@ -741,7 +743,7 @@ static bool local_name_is_file(const char *dn)
 }
 /* nofollow (OBJ_DONT_REPARSE): the last component is opened with O_NOFOLLOW, so a link swapped in after NtCreateFile's
  * check fails the open (STATUS_REPARSE_POINT_ENCOUNTERED) instead of being followed; Titania's own aliases still open */
-static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD disp, DWORD flags, bool strict_trunc, bool nofollow, int refused, const struct stat *made, bool attrs, int again)
+static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD disp, DWORD flags, bool strict_trunc, bool nofollow, int refused, const struct stat *made, bool attrs, int again, bool inherit)
 {
     const bool no_new = refused && disp != OPEN_EXISTING && disp != TRUNCATE_EXISTING;
     auto not_made = [&](const char *path) {
@@ -793,12 +795,12 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         if (!strcasecmp(d, "CONOUT$") || (!strcasecmp(d, "CON") && (acc & (GENERIC_WRITE | 2 /* FILE_WRITE_DATA */ | FILE_APPEND_DATA)) && !(acc & (GENERIC_READ | 1 /* FILE_READ_DATA */)))) {
             extern HANDLE tt_console_open_conout(void);
             if (HANDLE h = tt_console_open_conout()) return h;
-            return console_open(1);
+            return console_open(1, inherit);
         }
         if (!strcasecmp(d, "CONIN$") || !strcasecmp(d, "CON")) {
             extern HANDLE tt_console_open_conin(void);   /* console_input.cpp: a console without a terminal */
             if (HANDLE h = tt_console_open_conin()) return h;
-            return console_open(0);
+            return console_open(0, inherit);
         }
         if (!strcasecmp(d, "NUL")) wpath = "\\\\.\\NUL";
         else if (strncasecmp(d, "COM", 3)) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return INVALID_HANDLE_VALUE; }   /* AUX, PRN, LPTn: no such port */
@@ -817,7 +819,8 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         o->u.file.access = tt_file_access(acc);
         o->u.file.overlapped = (flags & 0x40000000 /* FILE_FLAG_OVERLAPPED */) != 0;
         o->u.file.waits |= (3u << 3);   /* FILE_SEEK_NULL: /dev/null cached without fstat per read */
-        HANDLE h = tt_handle_alloc_access(o, o->u.file.access | TT_FILE_ACCESS_TRACKED);
+        extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access);
+        HANDLE h = tt_handle_alloc_flags_access(o, inherit ? 1u : 0u, o->u.file.access | TT_FILE_ACCESS_TRACKED);
         if (!h) { tt_object_release(o); set_file_err(ERROR_NOT_ENOUGH_MEMORY, (NTSTATUS)0xC0000017); return INVALID_HANDLE_VALUE; }
         return h;
     }
@@ -849,12 +852,15 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
     if (HANDLE hid = tt_hid_open(wpath, acc, flags)) return hid;   /* "\\?\hid#..." (hid.cpp) */
     { extern HANDLE tt_winusb_open(const char *, DWORD, DWORD); if (HANDLE wusb = tt_winusb_open(wpath, acc, flags)) return wusb; }   /* "\\?\usb#...#{a5dcbf10-...}" (winusb.cpp) */
     { if (HANDLE com = tt_comm_open(wpath, acc, flags)) return com; }   /* "COMn" (comm.cpp) */
-    if (HANDLE dk = tt_disk_open(wpath, acc)) {
-        if (dk != INVALID_HANDLE_VALUE && (flags & 0x40000000 /* FILE_FLAG_OVERLAPPED */)) {
-            if (tt::Ref dko = tt::handle(dk, TT_OBJ_FILE)) dko->u.file.overlapped = true;
-        }
-        return dk;
-    }   /* \\.\PhysicalDriveN, \\.\C: (diskdev.cpp) */
+    {
+        extern HANDLE tt_disk_open_flags(const char *path, DWORD access, bool inherit);
+        if (HANDLE dk = tt_disk_open_flags(wpath, acc, inherit)) {
+            if (dk != INVALID_HANDLE_VALUE && (flags & 0x40000000 /* FILE_FLAG_OVERLAPPED */)) {
+                if (tt::Ref dko = tt::handle(dk, TT_OBJ_FILE)) dko->u.file.overlapped = true;
+            }
+            return dk;
+        }   /* \\.\PhysicalDriveN, \\.\C: (diskdev.cpp) */
+    }
     if ((!strncmp(wpath, "\\\\.\\", 4) || !strncmp(wpath, "\\\\?\\", 4)) &&
         (!strcasecmp(wpath + 4, "Nsi") || !strcasecmp(wpath + 4, "KsecDD"))) {
         bool is_nsi = !strcasecmp(wpath + 4, "Nsi");
@@ -864,9 +870,9 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         o->u.file.overlapped = (flags & 0x40000000 /* FILE_FLAG_OVERLAPPED */) != 0;
         o->u.file.nsi = is_nsi;
         o->u.file.ksecdd = !is_nsi;
-        HANDLE h = tt_handle_alloc(o);
+        extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access);
+        HANDLE h = tt_handle_alloc_flags_access(o, inherit ? 1u : 0u, o->u.file.access);
         if (!h) { tt_object_release(o); set_file_err(ERROR_NOT_ENOUGH_MEMORY, (NTSTATUS)0xC0000017); return INVALID_HANDLE_VALUE; }
-        if (o->u.file.access) tt_handle_set_access(h, o->u.file.access);
         return h;
     }
     if (!strncmp(wpath, "\\\\.\\", 4) || !strncmp(wpath, "\\\\?\\", 4)) {
@@ -882,12 +888,12 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         if (!strcasecmp(dn, "CONOUT$") || (!strcasecmp(dn, "CON") && (acc & (GENERIC_WRITE | 2 /* FILE_WRITE_DATA */ | FILE_APPEND_DATA)) && !(acc & (GENERIC_READ | 1 /* FILE_READ_DATA */)))) {
             extern HANDLE tt_console_open_conout(void);
             if (HANDLE h = tt_console_open_conout()) return h;
-            return console_open(1);
+            return console_open(1, inherit);
         }
         if (!strcasecmp(dn, "CONIN$") || !strcasecmp(dn, "CON")) {
             extern HANDLE tt_console_open_conin(void);
             if (HANDLE h = tt_console_open_conin()) return h;
-            return console_open(0);
+            return console_open(0, inherit);
         }
     }
     if (!strncmp(wpath, "\\\\.\\", 4) || !strncmp(wpath, "\\\\?\\", 4)) {   /* devices (PhysicalDrive, ...) — let filesystem local-device paths route normally */
@@ -1010,7 +1016,7 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
             return INVALID_HANDLE_VALUE;
         }
         if (marked) {
-            HANDLE h = open_link(up, rights, granted, share, disp, flags, as_dir);
+            HANDLE h = open_link(up, rights, granted, share, disp, flags, as_dir, inherit);
             free(up);
             return h;
         }
@@ -1047,7 +1053,7 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
             return INVALID_HANDLE_VALUE;
         }
         if ((flags & FILE_FLAG_OPEN_REPARSE_POINT) && (link == TT_LINK_DIR || link == TT_LINK_DANGLING || (nofollow && link == TT_LINK_FILE))) {
-            HANDLE h = open_link(up, rights, granted, share, disp, flags, as_dir);
+            HANDLE h = open_link(up, rights, granted, share, disp, flags, as_dir, inherit);
             free(up);
             return h;
         }
@@ -1201,7 +1207,8 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         if (link != TT_LINK_NONE) o->u.file.link = link == TT_LINK_PLAIN ? TT_FILE_VIA_PLAIN : TT_FILE_VIA_LINK;
         if (DWORD e = tt_share_open_st(o, rights, share, flags & FILE_FLAG_DELETE_ON_CLOSE, have_dfst ? &dfst : nullptr)) { tt_object_release(o); set_file_win_err(e); return INVALID_HANDLE_VALUE; }
         o->u.file.delete_on_close = (flags & FILE_FLAG_DELETE_ON_CLOSE) != 0;
-        HANDLE h = tt_handle_alloc_access(o, granted);
+        extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access);
+        HANDLE h = tt_handle_alloc_flags_access(o, inherit ? 1u : 0u, granted);
         if (!h) { o->u.file.delete_on_close = false; tt_object_release(o); set_file_err(ERROR_NOT_ENOUGH_MEMORY, (NTSTATUS)0xC0000017); return INVALID_HANDLE_VALUE; }
         tt_set_last_error((!created_dir && disp == OPEN_ALWAYS) ? ERROR_ALREADY_EXISTS : 0);
         return h;
@@ -1252,7 +1259,7 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         extern void tt_ci_cache_invalidate_dir(const char *unix_path);
         tt_ci_cache_invalidate_dir(up);
         free(up);
-        return create_file_impl(wpath, acc, share, disp, flags, strict_trunc, nofollow, refused, made, attrs, again + 1);
+        return create_file_impl(wpath, acc, share, disp, flags, strict_trunc, nofollow, refused, made, attrs, again + 1, inherit);
     }
     if (fd < 0 && (errno == EACCES || errno == EROFS || errno == ETXTBSY) && max_allow && !wr && !truncate && (!(of & O_CREAT) || existed) && !fifo_meta) {
         /* MAXIMUM_ALLOWED on a read-only file or ROFS: fall back from O_RDWR to O_RDONLY and drop write rights */
@@ -1343,7 +1350,8 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
     /* the sector rules apply to regular files (unbuffered_misaligned) */
     o->u.file.unbuffered = (flags & 0x20000000 /* FILE_FLAG_NO_BUFFERING */) && have_fst && S_ISREG(fst.st_mode);
     o->u.file.append = append;
-    HANDLE h = tt_handle_alloc_access(o, granted);
+    extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access);
+    HANDLE h = tt_handle_alloc_flags_access(o, inherit ? 1u : 0u, granted);
     if (!h) { o->u.file.delete_on_close = false; tt_object_release(o); set_file_err(ERROR_NOT_ENOUGH_MEMORY, (NTSTATUS)0xC0000017); return INVALID_HANDLE_VALUE; }
     /* last, when nothing else can fail: an open that is refused leaves the contents */
     if (DWORD e = truncate ? tt_share_cut(fd, fst, 0) : 0) {   /* (1224: another process has it mapped) */
@@ -1462,14 +1470,15 @@ static HANDLE create_file_sa(const char *n, DWORD a, DWORD s, const void *sa, DW
         }
     }
     /* (NtCreateFile comes with strict_trunc false: nothing of it is recorded) */
-    HANDLE h = create_file_impl(n, a, s, d, f, strict_trunc, nofollow, refused, made, strict_trunc);
+    const bool inherit = sa && tt_sa_inherit(sa);
+    HANDLE h = create_file_impl(n, a, s, d, f, strict_trunc, nofollow, refused, made, strict_trunc, 0, inherit);
     if (__builtin_expect(tt_frame_trace, 0)) tt_frame_count(h == INVALID_HANDLE_VALUE ? TT_CALL_OPEN_FAILED : TT_CALL_OPEN);
     if (h != INVALID_HANDLE_VALUE && (f & 0xA8000000u))   /* every kind of open (bug: regular files only) */
         if (tt::Ref o = tt::handle(h, TT_OBJ_FILE)) tt_file_note_open_flags(o.get(), f);
     if (h != INVALID_HANDLE_VALUE) errno = err;
     if (h == INVALID_HANDLE_VALUE || !sa) return h;
     DWORD e = tt_get_last_error();
-    if (tt_sa_inherit(sa)) tt_handle_set_flags(h, 1, 1);
+    if (inherit && !(tt_handle_flags(h) & 1)) tt_handle_set_flags(h, 1, 1);
     if (d == CREATE_NEW || ((d == CREATE_ALWAYS || d == OPEN_ALWAYS) && e != ERROR_ALREADY_EXISTS))
         if (DWORD se = tt_sd_file_created(h, sa)) {   /* no file without the protection it was to have */
             if (tt::Ref o = tt::handle(h, TT_OBJ_FILE)) { o->u.file.delete_on_close = true; tt_handle_close_if(h, o.get()); }
@@ -1543,9 +1552,9 @@ HANDLE tt_file_open_unix_id(const char *up, dev_t dev, ino_t ino, DWORD acc, DWO
             tt_file_note_open_flags(o, flags);
             o->u.file.delete_on_close = (flags & FILE_FLAG_DELETE_ON_CLOSE) != 0;
             tt_set_last_error(0);
-            HANDLE h = tt_handle_alloc_access(o, granted);
+            extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access);
+            HANDLE h = tt_handle_alloc_flags_access(o, sa_inh ? 1u : 0u, granted);
             if (!h) { o->u.file.delete_on_close = false; tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
-            if (sa_inh) tt_handle_set_flags(h, 1, 1);
             return h;
         }
     }
@@ -1570,9 +1579,9 @@ HANDLE tt_file_open_unix_id(const char *up, dev_t dev, ino_t ino, DWORD acc, DWO
         }
         o->u.file.delete_on_close = (flags & FILE_FLAG_DELETE_ON_CLOSE) != 0;
         tt_set_last_error(0);
-        HANDLE h = tt_handle_alloc_access(o, granted);
+        extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access);
+        HANDLE h = tt_handle_alloc_flags_access(o, sa_inh ? 1u : 0u, granted);
         if (!h) { o->u.file.delete_on_close = false; tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
-        if (sa_inh) tt_handle_set_flags(h, 1, 1);
         return h;
     }
     bool max_allow = (acc & 0x02000000u /* MAXIMUM_ALLOWED */) != 0;
@@ -1612,9 +1621,9 @@ HANDLE tt_file_open_unix_id(const char *up, dev_t dev, ino_t ino, DWORD acc, DWO
     tt_file_note_open_flags(o, flags);
     o->u.file.append = append;
     tt_set_last_error(0);
-    HANDLE h = tt_handle_alloc_access(o, granted);
+    extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access);
+    HANDLE h = tt_handle_alloc_flags_access(o, sa_inh ? 1u : 0u, granted);
     if (!h) { o->u.file.delete_on_close = false; tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
-    if (sa_inh) tt_handle_set_flags(h, 1, 1);
     return h;
 }
 static WINAPI HANDLE tt_CreateFileA(LPCSTR n, DWORD a, DWORD s, void *sa, DWORD d, DWORD f, HANDLE t)

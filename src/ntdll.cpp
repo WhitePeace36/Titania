@@ -1000,9 +1000,9 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
         o->u.file.access = tt_file_access(access) | (access & 0x01000000u);
         o->u.file.overlapped = !(opts & 0x30 /* FILE_SYNCHRONOUS_IO_ALERT | NONALERT */);
         cmapi_add(o);
-        HANDLE h = tt_handle_alloc_access(o, o->u.file.access | 0x00800000u);
+        extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access);
+        HANDLE h = tt_handle_alloc_flags_access(o, (oac.Attributes & 2 /* OBJ_INHERIT */) ? 1u : 0u, o->u.file.access | 0x00800000u);
         if (!h) { tt_object_release(o); return io->Status = (NTSTATUS_)0xC000009A; }
-        if (oac.Attributes & 2 /* OBJ_INHERIT */) tt_handle_set_flags(h, 1, 1);
         memcpy(out, &h, sizeof h);
         io->Information = 1;   /* FILE_OPENED */
         return io->Status = ST_SUCCESS;
@@ -1036,9 +1036,9 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
                 if (nd.maclen) memcpy(nd.mac, ifc.mac, nd.maclen);
                 nd.guid = wide(gs);
                 ndis_add(o, std::move(nd));
-                HANDLE h = tt_handle_alloc_access(o, o->u.file.access | 0x00800000u);
+                extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access);
+                HANDLE h = tt_handle_alloc_flags_access(o, (oac.Attributes & 2 /* OBJ_INHERIT */) ? 1u : 0u, o->u.file.access | 0x00800000u);
                 if (!h) { tt_object_release(o); return io->Status = (NTSTATUS_)0xC000009A; }
-                if (oac.Attributes & 2 /* OBJ_INHERIT */) tt_handle_set_flags(h, 1, 1);
                 memcpy(out, &h, sizeof h);
                 io->Information = 1;   /* FILE_OPENED */
                 return io->Status = ST_SUCCESS;
@@ -6356,6 +6356,7 @@ static const char *object_type_name(const tt_object *o)
         if (o->u.custom.kind == 0x52545831) return "RegistryTransaction";
         if (o->u.custom.kind == TT_KMT_NT_KIND)
             return tt_kmt_nt_bundle_is_resource(o) ? "DxgkSharedResource" : "DxgkSharedSyncObject";
+        if (o->u.custom.kind == 0x4D505254 /* PART_OBJ_KIND */) return "Partition";
         return "Unknown";
     default: return "Unknown";
     }
@@ -7968,7 +7969,7 @@ static NTSTATUS_ nt_create_key_impl(HANDLE *out, DWORD access, const OBJECT_ATTR
     if (st) return st;
     HANDLE h = NULL;
     DWORD d = 0;
-    struct { DWORD len; void *sd; BOOL inherit; } sa = { sizeof sa, oac.SecurityDescriptor, FALSE };
+    struct { DWORD len; void *sd; BOOL inherit; } sa = { sizeof sa, oac.SecurityDescriptor, (oac.Attributes & 2 /* OBJ_INHERIT */) != 0 };
     if (opts & ~0x1Fu) return ST_INVALID_PARAMETER;
     if (probe_out && !access && !root) return ST_ACCESS_DENIED;
     if (probe_out && (opts & 0x4u /* REG_OPTION_BACKUP_RESTORE */)) {
@@ -7977,10 +7978,10 @@ static NTSTATUS_ nt_create_key_impl(HANDLE *out, DWORD access, const OBJECT_ATTR
             return ST_ACCESS_DENIED;
     }
     if (!root && !(st = reg_status(tt_reg_open_top(access, &h)))) d = 2 /* REG_OPENED_EXISTING_KEY */;
-    LONG e = root ? tt_reg_nt_key(root, sub.c_str(), &cs, opts, nt_key_access(access), oac.Attributes & 0x100 /* OBJ_OPENLINK */, !parents, sa.sd ? &sa : NULL, &h, &d) : 0;
+    LONG e = root ? tt_reg_nt_key(root, sub.c_str(), &cs, opts, nt_key_access(access), oac.Attributes & 0x100 /* OBJ_OPENLINK */, !parents, (sa.sd || sa.inherit) ? &sa : NULL, &h, &d) : 0;
     if (st) return st;
     if (e == 0) {
-        if (oac.Attributes & 2 /* OBJ_INHERIT */) tt_handle_set_flags(h, 1, 1);
+        if ((oac.Attributes & 2 /* OBJ_INHERIT */) && !(tt_handle_flags(h) & 1)) tt_handle_set_flags(h, 1, 1);
         memcpy(out, &h, sizeof h);
         if (disp) { ULONG dv = d; memcpy(disp, &dv, sizeof dv); }
     }

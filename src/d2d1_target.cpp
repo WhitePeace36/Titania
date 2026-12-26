@@ -1684,6 +1684,7 @@ static Pin<RT> rt_of(tt::IUnknown *o)
 }
 HRESULT WINAPI Bitmap::CopyFromRenderTarget(const D2D1_POINT_2U *dst, tt::IUnknown *rto, const D2D1_RECT_U *src)
 {
+    ComPin self(static_cast<ID2D1Bitmap1 *>(this));
     if (dst && !tt_mem_readable(dst, sizeof(*dst))) return E_INVALIDARG;
     if (src && !tt_mem_readable(src, sizeof(*src))) return E_INVALIDARG;
     D2D1_POINT_2U p = dst ? *dst : D2D1_POINT_2U{ 0, 0 };
