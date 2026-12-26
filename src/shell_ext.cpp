@@ -16,6 +16,7 @@
 #include "lnk.h"
 #include "orpc.h"
 #include "fingerprint.h"
+#include "util/code_ptr.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
@@ -574,27 +575,56 @@ static int run_dde_command(SEIW *e, HANDLE verb_root, const std::u16string &verb
     DWORD inst = 0;
     if (fn_init(&inst, (void *)dde_shlexec_cb, 0x00000010u /* APPCMD_CLIENTONLY */, 0) != 0)
         return 29; /* SE_ERR_DDEFAIL */
+    struct dde_hsz_ref { DWORD inst; HANDLE hsz; };
+    tt::CallRefs refs;
+    DWORD *inst_box = new (std::nothrow) DWORD(inst);
+    if (!inst_box) { fn_uninit(inst); return 29; }
+    refs.hold(inst_box, [](void *p) {
+        auto *id = static_cast<DWORD *>(p);
+        DWORD val = *id;
+        delete id;
+        if (auto f = (dde_uninit_t)tt_builtin_lookup("user32", "DdeUninitialize")) f(val);
+    });
+    auto hold_hsz = [&](HANDLE &h) {
+        if (!h) return;
+        if (auto *hr = new (std::nothrow) dde_hsz_ref{ inst, h }) {
+            refs.hold(hr, [](void *p) {
+                auto *r = static_cast<dde_hsz_ref *>(p);
+                if (auto f = (dde_fstr_t)tt_builtin_lookup("user32", "DdeFreeStringHandle")) f(r->inst, r->hsz);
+                delete r;
+            });
+        } else {
+            fn_fstr(inst, h);
+            h = nullptr;
+        }
+    };
 
-    tt::U8 app8((const WCHAR *)dde_app.c_str());
-    tt::U8 top8((const WCHAR *)dde_topic.c_str());
-    HANDLE hsz_app = fn_cstr(inst, app8.c_str(), 1004 /* CP_WINANSI */);
-    HANDLE hsz_top = fn_cstr(inst, top8.c_str(), 1004 /* CP_WINANSI */);
+    tt::A8 app8((const WCHAR *)dde_app.c_str());
+    tt::A8 top8((const WCHAR *)dde_topic.c_str());
+    HANDLE hsz_app = app8.c_str() ? fn_cstr(inst, app8.c_str(), 1004 /* CP_WINANSI */) : nullptr;
+    hold_hsz(hsz_app);
+    HANDLE hsz_top = top8.c_str() ? fn_cstr(inst, top8.c_str(), 1004 /* CP_WINANSI */) : nullptr;
+    hold_hsz(hsz_top);
     auto send_exec = [&](HANDLE hconv, const std::u16string &tpl) -> bool {
         std::u16string formatted = argify(tpl, a);
-        tt::U8 msg8((const WCHAR *)formatted.c_str());
+        tt::A8 msg8((const WCHAR *)formatted.c_str());
+        if (!msg8.c_str()) return false;
         DWORD res = 0;
         HANDLE hret = fn_xact((BYTE *)msg8.c_str(), (DWORD)strlen(msg8.c_str()) + 1,
                               hconv, nullptr, 0, 0x4050u /* XTYP_EXECUTE */, 5000, &res);
         return hret != nullptr;
     };
 
+    auto hold_conv = [&](HANDLE c) {
+        if (!c) return;
+        refs.hold(c, [](void *p) {
+            if (auto f = (dde_disc_t)tt_builtin_lookup("user32", "DdeDisconnect")) f((HANDLE)p);
+        });
+    };
     HANDLE hconv = (hsz_app && hsz_top) ? fn_conn(inst, hsz_app, hsz_top, nullptr) : nullptr;
     if (hconv) {
+        hold_conv(hconv);
         bool ok = send_exec(hconv, dde_exec);
-        fn_disc(hconv);
-        fn_fstr(inst, hsz_app);
-        fn_fstr(inst, hsz_top);
-        fn_uninit(inst);
         return ok ? 42 : 30;
     }
 
@@ -603,15 +633,13 @@ static int run_dde_command(SEIW *e, HANDLE verb_root, const std::u16string &verb
     e2.fMask |= SEE_MASK_NOCLOSEPROCESS;
     e2.hProcess = nullptr;
     int r = run_command(&e2, cmd, a, verb);
-    if (r <= 32) {
-        if (hsz_app) fn_fstr(inst, hsz_app);
-        if (hsz_top) fn_fstr(inst, hsz_top);
-        fn_uninit(inst);
-        return r;
-    }
+    if (r <= 32) return r;
 
     HANDLE hproc = e2.hProcess;
     if (hproc) {
+        refs.hold(hproc, [](void *p) {
+            if (auto ch = k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")) ch((HANDLE)p);
+        });
         typedef DWORD (WINAPI *wfii_t)(HANDLE, DWORD);
         typedef DWORD (WINAPI *wfso_t)(HANDLE, DWORD);
         typedef void (WINAPI *sleep_t)(DWORD);
@@ -655,7 +683,7 @@ static int run_dde_command(SEIW *e, HANDLE verb_root, const std::u16string &verb
                                     if (!tt_safe_cstrnlen(fn, 64, &flen)) continue;
                                     if (!strcmp(fn, "WaitForInputIdle")) {
                                         uintptr_t p = 0; memcpy(&p, ap, sizeof p);
-                                        if (p && p != ilt) return (wfii_t)p;
+                                        if (p && p != ilt && tt_code_callable((const void *)p)) return (wfii_t)p;
                                         break;
                                     }
                                 }
@@ -684,18 +712,16 @@ static int run_dde_command(SEIW *e, HANDLE verb_root, const std::u16string &verb
 
     bool ok = false;
     if (hconv) {
+        hold_conv(hconv);
         ok = send_exec(hconv, has_ifexec ? dde_ifexec : dde_exec);
-        fn_disc(hconv);
     }
-    if (hsz_app) fn_fstr(inst, hsz_app);
-    if (hsz_top) fn_fstr(inst, hsz_top);
-    fn_uninit(inst);
     if (ok) {
-        if (e->fMask & SEE_MASK_NOCLOSEPROCESS) e->hProcess = hproc;
-        else if (hproc) k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(hproc);
+        if (hproc && (e->fMask & SEE_MASK_NOCLOSEPROCESS)) {
+            refs.give(hproc);
+            e->hProcess = hproc;
+        }
         return 42;
     }
-    if (hproc) k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(hproc);
     e->hProcess = nullptr;
     return 29; /* SE_ERR_DDEFAIL */
 }
@@ -1699,7 +1725,13 @@ static WINAPI void tt_SHChangeNotify(LONG ev, UINT flags, const void *a, const v
                 DWORD pid = 0;
                 HANDLE hnd = make_new_delivery(&pid, false);
                 if (hnd) {
+                    tt::UnwindUndo hnd_undo(hnd, [](void *p) {
+                        auto f = TT_BUILTIN_FN("shlwapi", SHFreeShared, BOOL, HANDLE, DWORD);
+                        auto gp = TT_BUILTIN_FN("kernel32", GetCurrentProcessId, DWORD);
+                        if (f && gp) f((HANDLE)p, gp());
+                    });
                     pSend(t.hwnd, t.msg, (WPARAM)hnd, (LPARAM)pid);
+                    hnd_undo.end();
                     if (pShFree) pShFree(hnd, pid);
                 }
             } else {
@@ -1814,9 +1846,10 @@ static void win_prop_drop_gone()
 }
 static WINAPI HRESULT tt_SHGetPropertyStoreForWindow(HWND h, const GUID *iid, void **out)
 {
-    if (!out) return (HRESULT)0x80004003; /* E_POINTER */
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return (HRESULT)0x80004003; /* E_POINTER */
     *out = nullptr;
-    if (!iid || !h) return E_INVALIDARG_;
+    GUID req_iid{};
+    if (!iid || !h || !tt_mem_readable(iid, sizeof req_iid) || !tt_peek_copy(&req_iid, iid, sizeof req_iid)) return E_INVALIDARG_;
     tt_window *w = tt_window_get(h);
     if (!w) {   /* no object of this process: the desktop has one all the same */
         auto is_window = TT_BUILTIN_FN("user32", IsWindow, BOOL, HWND);
@@ -1846,7 +1879,7 @@ static WINAPI HRESULT tt_SHGetPropertyStoreForWindow(HWND h, const GUID *iid, vo
 
     if (store) {
         PropStoreRef ref(store);
-        return store->p->QueryInterface(*iid, out);
+        return store->p->QueryInterface(req_iid, out);
     }
 
     typedef HRESULT (WINAPI *pscreate_t)(const GUID *, void **);
@@ -1859,7 +1892,7 @@ static WINAPI HRESULT tt_SHGetPropertyStoreForWindow(HWND h, const GUID *iid, vo
 
     /* validate the requested IID BEFORE caching so unsupported IIDs never attach an unused store */
     void *iface = nullptr;
-    hr = created->QueryInterface(*iid, &iface);
+    hr = created->QueryInterface(req_iid, &iface);
     if (hr != 0) {
         created->Release();
         return hr;
@@ -1906,13 +1939,18 @@ static WINAPI HRESULT tt_SHGetPropertyStoreForWindow(HWND h, const GUID *iid, vo
         ((tt::IUnknown *)iface)->Release();
         if (new_box) new_box->unpin();
         PropStoreRef ref(store);
-        return store->p->QueryInterface(*iid, out);
+        return store->p->QueryInterface(req_iid, out);
     }
     *out = iface;
     return 0;
 }
 
-static WINAPI HRESULT tt_SHQueryUserNotificationState(int *state) { if (!state) return E_INVALIDARG_; *state = 5; /* QUNS_ACCEPTS_NOTIFICATIONS */ return 0; }
+static WINAPI HRESULT tt_SHQueryUserNotificationState(int *state)
+{
+    if (!state || !tt_mem_writable(state, sizeof(*state))) return E_INVALIDARG_;
+    *state = 5; /* QUNS_ACCEPTS_NOTIFICATIONS */
+    return 0;
+}
 /* item ID lists for file system paths: comdlg.cpp */
 static WINAPI void tt_ILFree(void *pidl) { if (pidl) tt_CoTaskMemFree(pidl); }
 extern HRESULT tt_shell32_get_desktop_folder(void **out);   /* shell32_pidl.cpp */
@@ -1963,13 +2001,15 @@ static DWORD WINAPI open_folder_thread(void *arg)
     ctx->release();
     if (!hw) return 0;
 
-    struct { HWND h; UINT m; WPARAM w; LPARAM l; DWORD t; int x, y; } msg = {};
+    struct msg_t { HWND h; UINT m; WPARAM w; LPARAM l; DWORD t; int x, y; };
+    tt::GuestScratch<msg_t> msg;
+    if (!msg) return 0;
     auto gm = (BOOL (WINAPI *)(void *, HWND, UINT, UINT))tt_builtin_lookup("user32", "GetMessageW");
     auto tm = (BOOL (WINAPI *)(const void *))tt_builtin_lookup("user32", "TranslateMessage");
     auto dm = (LRESULT (WINAPI *)(const void *))tt_builtin_lookup("user32", "DispatchMessageW");
-    while (gm && gm(&msg, nullptr, 0, 0) > 0) {
-        if (tm) tm(&msg);
-        if (dm) dm(&msg);
+    while (gm && gm(msg.get(), nullptr, 0, 0) > 0) {
+        if (tm) tm(msg.get());
+        if (dm) dm(msg.get());
     }
     return 0;
 }
@@ -2523,9 +2563,10 @@ struct AgileRef final : IAgileReference_ {
     {
         auto *self = static_cast<AgileRef *>(p);
         if (!self) return;
-        tt::ScopedLock l(self->mu);
+        tt_mutex_lock_plain(&self->mu);
         self->marshaling = false;
         pthread_cond_broadcast(&self->cv);
+        tt_mutex_unlock_plain(&self->mu);
     }
 
     ULONG WINAPI Release() override
@@ -3657,9 +3698,12 @@ static WINAPI BOOL ux_theme_changed(HWND w, LPARAM l)
 static WINAPI HRESULT tt_SetWindowTheme(HWND h, LPCWSTR app, LPCWSTR id)
 {
     if (!ux_is_window(h)) return E_HANDLE_;
+    WCHAR app0 = 0, id0 = 0;
+    if (app && !tt_peek_u16(app, &app0)) return (HRESULT)0x80004003; /* E_POINTER */
+    if (id && !tt_peek_u16(id, &id0)) return (HRESULT)0x80004003; /* E_POINTER */
     if (tt_window *w = tt_window_get(h)) {
-        bool disable = app && !app[0] && id && !id[0];
-        bool has_subapp = app && app[0] != 0;
+        bool disable = app && !app0 && id && !id0;
+        bool has_subapp = app && app0 != 0;
         tt::ScopedLock l(ux_theme_lock);
         if (!disable && !has_subapp) ux_subapp_wins.erase(h);
         else ux_subapp_wins[h] = { h, w, disable, has_subapp };
@@ -3765,7 +3809,9 @@ static WINAPI HRESULT tt_GetThemePartSize(HANDLE h, HDC dc, int part, int state,
     (void)dc; (void)state;
     ux_theme *t = ux_theme_ref(h);
     if (!t) return E_HANDLE_;
-    if (!sz) { ux_theme_unref(t); return (HRESULT)0x80004003; /* E_POINTER */ }
+    if (!sz || !tt_mem_writable(sz, sizeof *sz)) { ux_theme_unref(t); return (HRESULT)0x80004003; /* E_POINTER */ }
+    RECT rcs{};
+    if (r && (!tt_mem_readable(r, sizeof rcs) || !tt_peek_copy(&rcs, r, sizeof rcs))) { ux_theme_unref(t); return (HRESULT)0x80004003; /* E_POINTER */ }
     if (kind < 0 || kind > 2) { ux_theme_unref(t); return E_INVALIDARG_; }
     int cx = 0, cy = 0;
     ux_part_base_size(t->cls, part, kind, &cx, &cy);
@@ -3774,15 +3820,15 @@ static WINAPI HRESULT tt_GetThemePartSize(HANDLE h, HDC dc, int part, int state,
         cx = std::max(1, (int)((int64_t)cx * dpi / 96));
         cy = std::max(1, (int)((int64_t)cy * dpi / 96));
     }
-    if (kind == 2 /* TS_DRAW */ && r && r->right > r->left && r->bottom > r->top) {
+    if (kind == 2 /* TS_DRAW */ && r && rcs.right > rcs.left && rcs.bottom > rcs.top) {
         bool fixed = (t->cls == UX_BUTTON && (part == 2 || part == 3)) ||
                      (t->cls == UX_SCROLLBAR && (part == 1 || part == 10)) ||
                      (t->cls == UX_TREEVIEW && (part == 2 || part == 4)) ||
                      (t->cls == UX_HEADER && part == 4) ||
                      (t->cls == UX_MENU && (part == 11 || part == 16));
         if (!fixed) {
-            cx = r->right - r->left;
-            cy = r->bottom - r->top;
+            cx = rcs.right - rcs.left;
+            cy = rcs.bottom - rcs.top;
         }
     }
     sz->cx = cx;
@@ -3795,13 +3841,17 @@ static WINAPI HRESULT tt_GetThemeBackgroundContentRect(HANDLE h, HDC dc, int par
     (void)dc; (void)state;
     ux_theme *t = ux_theme_ref(h);
     if (!t) return E_HANDLE_;
-    if (!b || !c) { ux_theme_unref(t); return (HRESULT)0x80004003; /* E_POINTER */ }
+    RECT bs{};
+    if (!b || !c || !tt_mem_readable(b, sizeof bs) || !tt_peek_copy(&bs, b, sizeof bs) || !tt_mem_writable(c, sizeof *c)) {
+        ux_theme_unref(t);
+        return (HRESULT)0x80004003; /* E_POINTER */
+    }
     int ml, mt, mr, mb;
     ux_content_margins(t->cls, part, &ml, &mt, &mr, &mb);
-    int64_t ol = (int64_t)b->left + ml, ot = (int64_t)b->top + mt;
-    int64_t or_ = (int64_t)b->right - mr, ob = (int64_t)b->bottom - mb;
-    if (ol > or_) { int64_t mid = ((int64_t)b->left + (int64_t)b->right) / 2; ol = or_ = mid; }
-    if (ot > ob) { int64_t mid = ((int64_t)b->top + (int64_t)b->bottom) / 2; ot = ob = mid; }
+    int64_t ol = (int64_t)bs.left + ml, ot = (int64_t)bs.top + mt;
+    int64_t or_ = (int64_t)bs.right - mr, ob = (int64_t)bs.bottom - mb;
+    if (ol > or_) { int64_t mid = ((int64_t)bs.left + (int64_t)bs.right) / 2; ol = or_ = mid; }
+    if (ot > ob) { int64_t mid = ((int64_t)bs.top + (int64_t)bs.bottom) / 2; ot = ob = mid; }
     c->left = (LONG)ol; c->top = (LONG)ot; c->right = (LONG)or_; c->bottom = (LONG)ob;
     ux_theme_unref(t);
     return 0;
@@ -3971,12 +4021,12 @@ static WINAPI HRESULT tt_GetBufferedPaintBits(HANDLE h, void **bits, int *row)
 /* a target-coordinate rectangle (NULL: all of it) clipped to the buffer, in buffer pixels; false when empty */
 static bool paint_span(const paint_buffer *b, const RECT *r, RECT *o)
 {
-    if (r && !tt_mem_readable(r, sizeof *r)) return false;
-    RECT q = r ? *r : b->rc;
-    int64_t l = std::max<int64_t>(q.left, b->rc.left) - (int64_t)b->rc.left;
-    int64_t t = std::max<int64_t>(q.top, b->rc.top) - (int64_t)b->rc.top;
-    int64_t rr = std::min<int64_t>(q.right, b->rc.right) - (int64_t)b->rc.left;
-    int64_t bt = std::min<int64_t>(q.bottom, b->rc.bottom) - (int64_t)b->rc.top;
+    RECT q = b->rc;
+    if (r && (!tt_mem_readable(r, sizeof q) || !tt_peek_copy(&q, r, sizeof q))) return false;
+    int64_t l = std::clamp<int64_t>(std::max<int64_t>(q.left, b->rc.left) - (int64_t)b->rc.left, 0, b->w);
+    int64_t t = std::clamp<int64_t>(std::max<int64_t>(q.top, b->rc.top) - (int64_t)b->rc.top, 0, b->h);
+    int64_t rr = std::clamp<int64_t>(std::min<int64_t>(q.right, b->rc.right) - (int64_t)b->rc.left, 0, b->w);
+    int64_t bt = std::clamp<int64_t>(std::min<int64_t>(q.bottom, b->rc.bottom) - (int64_t)b->rc.top, 0, b->h);
     if (l >= rr || t >= bt) return false;
     o->left = (LONG)l; o->top = (LONG)t; o->right = (LONG)rr; o->bottom = (LONG)bt;
     return true;
@@ -4083,33 +4133,62 @@ static WINAPI HANDLE tt_BeginBufferedAnimation(HWND w, HDC target, const RECT *r
 {
     UXAPI("gdi32", GetObjectType, DWORD (WINAPI *)(UXOBJ));
     UXAPI("gdi32", BitBlt, BOOL (WINAPI *)(HDC, int, int, int, int, HDC, int, int, DWORD));
+    if ((from && !tt_mem_writable(from, sizeof *from)) || (to && !tt_mem_writable(to, sizeof *to))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
     if (from) *from = nullptr;
     if (to) *to = nullptr;
     const BP_ANIMATIONPARAMS_ *ap = (const BP_ANIMATIONPARAMS_ *)ap_ptr;
     const BP_PAINTPARAMS_ *bpp = (const BP_PAINTPARAMS_ *)pp;
-    if (!ux_is_window(w) || !target || !rc || !ap || ap->cbSize != sizeof(BP_ANIMATIONPARAMS_) ||
-        (bpp && bpp->cbSize != sizeof(BP_PAINTPARAMS_)) ||
-        fmt < 0 || fmt > 3 || (!from && !to) || !pGetObjectType(target)) {
+    RECT rcs{};
+    BP_ANIMATIONPARAMS_ aps{};
+    if (!ux_is_window(w) || !target || !rc || !ap || fmt < 0 || fmt > 3 || (!from && !to) ||
+        !tt_mem_readable(rc, sizeof rcs) || !tt_peek_copy(&rcs, rc, sizeof rcs) ||
+        !tt_mem_readable(ap, sizeof aps) || !tt_peek_copy(&aps, ap, sizeof aps) ||
+        aps.cbSize != sizeof(BP_ANIMATIONPARAMS_) || !pGetObjectType(target)) {
         return nullptr;
     }
-    int64_t bw64 = (int64_t)rc->right - (int64_t)rc->left;
-    int64_t bh64 = (int64_t)rc->bottom - (int64_t)rc->top;
+    BP_PAINTPARAMS_ pps{};
+    RECT exc{};
+    UXBLEND bf{};
+    bool has_exc = false, has_blend = false;
+    if (bpp) {
+        if (!tt_mem_readable(bpp, sizeof pps) || !tt_peek_copy(&pps, bpp, sizeof pps) || pps.cbSize != sizeof(BP_PAINTPARAMS_))
+            return nullptr;
+        if (pps.prcExclude) {
+            if (!tt_mem_readable(pps.prcExclude, sizeof exc) || !tt_peek_copy(&exc, pps.prcExclude, sizeof exc))
+                return nullptr;
+            has_exc = true;
+        }
+        if (pps.pBlendFunction) {
+            if (!tt_mem_readable(pps.pBlendFunction, sizeof bf) || !tt_peek_copy(&bf, pps.pBlendFunction, sizeof bf))
+                return nullptr;
+            has_blend = true;
+        }
+    }
+    int64_t bw64 = (int64_t)rcs.right - (int64_t)rcs.left;
+    int64_t bh64 = (int64_t)rcs.bottom - (int64_t)rcs.top;
     if (bw64 <= 0 || bh64 <= 0 || bw64 > 32767 || bh64 > 32767) {
         return nullptr;
     }
     int bw = (int)bw64, bh = (int)bh64;
+    BP_PAINTPARAMS_ local_pp = pps;
+    local_pp.prcExclude = has_exc ? &exc : nullptr;
+    local_pp.pBlendFunction = has_blend ? &bf : nullptr;
+    const void *pp_use = bpp ? (const void *)&local_pp : nullptr;
     paint_anim_sweep_dead();
     HDC fdc = nullptr, tdc = nullptr;
-    HANDLE fbuf = tt_BeginBufferedPaint(target, rc, fmt, pp, &fdc);
+    HANDLE fbuf = tt_BeginBufferedPaint(target, &rcs, fmt, pp_use, &fdc);
     if (!fbuf) return nullptr;
-    HANDLE tbuf = tt_BeginBufferedPaint(target, rc, fmt, pp, &tdc);
+    HANDLE tbuf = tt_BeginBufferedPaint(target, &rcs, fmt, pp_use, &tdc);
     if (!tbuf) {
         tt_EndBufferedPaint(fbuf, FALSE);
         return nullptr;
     }
     /* when caller omits `from`, seed from_dc from target unless BPPF_ERASE already cleared it */
-    if (!from && !(bpp && (bpp->dwFlags & 1 /* BPPF_ERASE */)))
-        pBitBlt(fdc, rc->left, rc->top, bw, bh, target, rc->left, rc->top, 0x00CC0020 /* SRCCOPY */);
+    if (!from && !(bpp && (pps.dwFlags & 1 /* BPPF_ERASE */)))
+        pBitBlt(fdc, rcs.left, rcs.top, bw, bh, target, rcs.left, rcs.top, 0x00CC0020 /* SRCCOPY */);
     paint_anim *a = new (std::nothrow) paint_anim{};
     if (!a) {
         tt_EndBufferedPaint(fbuf, FALSE);
@@ -4121,17 +4200,17 @@ static WINAPI HANDLE tt_BeginBufferedAnimation(HWND w, HDC target, const RECT *r
     a->hwnd = w;
     a->win = tt_window_get(w);
     a->target = target;
-    a->rc = *rc;
+    a->rc = rcs;
     a->w = bw;
     a->h = bh;
     a->from_buf = fbuf;
     a->to_buf = tbuf;
     a->from_dc = fdc;
     a->to_dc = tdc;
-    a->duration_ms = (ap->style == 0 /* BPAS_NONE */) ? 0u : ap->dwDuration;
+    a->duration_ms = (aps.style == 0 /* BPAS_NONE */) ? 0u : aps.dwDuration;
     a->ended = false;
-    if (bpp && bpp->prcExclude) { a->has_exclude = true; a->exclude = *bpp->prcExclude; }
-    if (bpp && bpp->pBlendFunction) { a->has_blend = true; a->bf = *bpp->pBlendFunction; }
+    if (has_exc) { a->has_exclude = true; a->exclude = exc; }
+    if (has_blend) { a->has_blend = true; a->bf = bf; }
     {
         tt::ScopedLock l(anim_lock);
         anim_by_hwnd[w].push_back(a);
@@ -4344,9 +4423,10 @@ static WINAPI HRESULT tt_GetThemeTextExtent(HANDLE h, HDC dc, int part, int stat
     (void)part; (void)state;
     ux_theme *t = ux_theme_ref(h);
     if (!t) return E_HANDLE_;
-    if (!e) { ux_theme_unref(t); return (HRESULT)0x80004003; }
+    if (!e || !tt_mem_writable(e, sizeof *e)) { ux_theme_unref(t); return (HRESULT)0x80004003; }
+    RECT rc{ 0, 0, 0, 0 };
+    if (b && (!tt_mem_readable(b, sizeof rc) || !tt_peek_copy(&rc, b, sizeof rc))) { ux_theme_unref(t); return (HRESULT)0x80004003; }
     if (!dc || !pGetObjectType(dc)) { ux_theme_unref(t); return E_INVALIDARG_; }
-    RECT rc = b ? *b : RECT{ 0, 0, 0, 0 };
     if (s) pDrawTextW(dc, s, n, &rc, f | 0x0400u /* DT_CALCRECT */);
     *e = rc;
     ux_theme_unref(t);
@@ -4354,7 +4434,7 @@ static WINAPI HRESULT tt_GetThemeTextExtent(HANDLE h, HDC dc, int part, int stat
 }
 static WINAPI HRESULT tt_GetThemeColor(HANDLE h, int part, int state, int prop, DWORD *c)
 {
-    if (!c) return (HRESULT)0x80004003; /* E_POINTER */
+    if (!c || !tt_mem_writable(c, sizeof *c)) return (HRESULT)0x80004003; /* E_POINTER */
     ux_theme *t = ux_theme_ref(h);
     if (!t) return E_HANDLE_;
     DWORD val = 0;
@@ -4413,8 +4493,19 @@ static WINAPI BOOL tt_IsThemeBackgroundPartiallyTransparent(HANDLE h, int part, 
  * the rectangle. A top-level window has no parent to ask: nothing is drawn (S_OK). Controls call this from their own
  * WM_ERASEBKGND/WM_PRINTCLIENT: a call for a window already being drawn on this thread draws nothing, so a parent
  * that answers by asking the child again cannot recurse without end. */
-static thread_local HWND dtpb_active[8];
+struct dtpb_slot { HWND w; HDC dc; POINT org; UXOBJ clip; bool has_r, org_set; };
+static thread_local dtpb_slot dtpb_active[8];
 static thread_local int dtpb_depth;
+static void dtpb_restore(void *p)
+{
+    auto *s = static_cast<dtpb_slot *>(p);
+    UXAPI("gdi32", SelectClipRgn, int (WINAPI *)(HDC, UXOBJ));
+    UXAPI("gdi32", SetViewportOrgEx, BOOL (WINAPI *)(HDC, int, int, POINT *));
+    UXAPI("gdi32", DeleteObject, BOOL (WINAPI *)(UXOBJ));
+    if (s->org_set) pSetViewportOrgEx(s->dc, s->org.x, s->org.y, nullptr);
+    if (s->has_r) { pSelectClipRgn(s->dc, s->clip); if (s->clip) pDeleteObject(s->clip); s->clip = nullptr; }
+    dtpb_depth--;
+}
 static WINAPI HRESULT tt_DrawThemeParentBackground(HWND w, HDC dc, const RECT *r)
 {
     UXAPI("user32", GetAncestor, HWND (WINAPI *)(HWND, UINT));
@@ -4424,36 +4515,37 @@ static WINAPI HRESULT tt_DrawThemeParentBackground(HWND w, HDC dc, const RECT *r
     UXAPI("user32", SendMessageW, LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM));
     UXAPI("gdi32", CreateRectRgn, UXOBJ (WINAPI *)(int, int, int, int));
     UXAPI("gdi32", GetClipRgn, int (WINAPI *)(HDC, UXOBJ));
-    UXAPI("gdi32", SelectClipRgn, int (WINAPI *)(HDC, UXOBJ));
     UXAPI("gdi32", IntersectClipRect, int (WINAPI *)(HDC, int, int, int, int));
     UXAPI("gdi32", OffsetViewportOrgEx, BOOL (WINAPI *)(HDC, int, int, POINT *));
-    UXAPI("gdi32", SetViewportOrgEx, BOOL (WINAPI *)(HDC, int, int, POINT *));
     UXAPI("gdi32", DeleteObject, BOOL (WINAPI *)(UXOBJ));
     UXAPI("gdi32", GetObjectType, DWORD (WINAPI *)(UXOBJ));
     if (!ux_is_window(w)) return E_HANDLE_;
     if (!dc || !pGetObjectType(dc)) return E_INVALIDARG_;
+    RECT r_copy{};
+    if (r && (!tt_mem_readable(r, sizeof r_copy) || !tt_peek_copy(&r_copy, r, sizeof r_copy))) return (HRESULT)0x80004003; /* E_POINTER */
     HWND parent = pGetAncestor(w, 1 /* GA_PARENT */);
     if (!parent || parent == pGetDesktopWindow()) return 0;
     tt_undo_left();
-    for (int i = 0; i < dtpb_depth; i++) if (dtpb_active[i] == w) return 0;
+    for (int i = 0; i < dtpb_depth; i++) if (dtpb_active[i].w == w) return 0;
     if (dtpb_depth == (int)(sizeof dtpb_active / sizeof dtpb_active[0])) return 0;
-    tt::UnwindUndo on_unwind(&dtpb_depth, [](void *p) { --*(int *)p; });   /* an exception out of the parent's procedure */
-    dtpb_active[dtpb_depth++] = w;
-    RECT rt; UXOBJ clip = nullptr;
+    dtpb_slot &slot = dtpb_active[dtpb_depth];
+    slot = { w, dc, {}, nullptr, r != nullptr, false };
+    tt::UnwindUndo on_unwind(&slot, dtpb_restore);   /* an exception out of the parent's procedure */
+    dtpb_depth++;
+    RECT rt;
     if (r) {
-        rt = *r;
-        clip = pCreateRectRgn(0, 0, 1, 1);
-        if (clip && pGetClipRgn(dc, clip) != 1) { pDeleteObject(clip); clip = nullptr; }
-        pIntersectClipRect(dc, r->left, r->top, r->right, r->bottom);
+        rt = r_copy;
+        slot.clip = pCreateRectRgn(0, 0, 1, 1);
+        if (slot.clip && pGetClipRgn(dc, slot.clip) != 1) { pDeleteObject(slot.clip); slot.clip = nullptr; }
+        pIntersectClipRect(dc, r_copy.left, r_copy.top, r_copy.right, r_copy.bottom);
     } else pGetClientRect(w, &rt);
     pMapWindowPoints(w, parent, (POINT *)&rt, 2);
-    POINT org;
-    pOffsetViewportOrgEx(dc, -rt.left + (r ? r->left : 0), -rt.top + (r ? r->top : 0), &org);
+    pOffsetViewportOrgEx(dc, -rt.left + (r ? r_copy.left : 0), -rt.top + (r ? r_copy.top : 0), &slot.org);
+    slot.org_set = true;
     pSendMessageW(parent, 0x0014 /* WM_ERASEBKGND */, (WPARAM)dc, 0);
     pSendMessageW(parent, 0x0318 /* WM_PRINTCLIENT */, (WPARAM)dc, 4 /* PRF_CLIENT */);
-    pSetViewportOrgEx(dc, org.x, org.y, nullptr);
-    if (r) { pSelectClipRgn(dc, clip); if (clip) pDeleteObject(clip); }
-    dtpb_depth--;
+    on_unwind.end();
+    dtpb_restore(&slot);
     return 0;
 }
 /* EnableThemeDialogTexture: per-window ETDT_* bitmask + TABP_BODY pattern brush cached for dialog WM_CTLCOLOR* */
@@ -5423,7 +5515,7 @@ public:
     static bool acc_valid_hwnd(HWND h) { return h && (tt_window_get(h) || tt_xwin_owner(h, nullptr)); }
     HRESULT WINAPI get_accParent(IDispatch_acc **ppdispParent) override
     {
-        if (!ppdispParent) return E_POINTER;
+        if (!ppdispParent || !tt_mem_writable(ppdispParent, sizeof(*ppdispParent))) return E_POINTER;
         *ppdispParent = nullptr;
         if (!acc_valid_hwnd(hwnd_)) return E_FAIL;
         if (objid_ != OBJID_WINDOW_) {
@@ -5486,7 +5578,7 @@ public:
     }
     HRESULT WINAPI get_accValue(AccVar_ varID, WCHAR **pszValue) override
     {
-        if (!pszValue) return E_POINTER;
+        if (!pszValue || !tt_mem_writable(pszValue, sizeof(*pszValue))) return E_POINTER;
         *pszValue = nullptr;
         if (!is_self(varID)) return E_INVALIDARG_;
         if (!is_edit_client() || !acc_valid_hwnd(hwnd_)) return S_FALSE;
@@ -5501,13 +5593,13 @@ public:
     }
     HRESULT WINAPI get_accDescription(AccVar_ varID, WCHAR **pszDescription) override
     {
-        if (!pszDescription) return E_POINTER;
+        if (!pszDescription || !tt_mem_writable(pszDescription, sizeof(*pszDescription))) return E_POINTER;
         *pszDescription = nullptr;
         return is_self(varID) ? S_FALSE : E_INVALIDARG_;
     }
     HRESULT WINAPI get_accRole(AccVar_ varID, AccVar_ *pvarRole) override
     {
-        if (!pvarRole) return E_POINTER;
+        if (!pvarRole || !tt_mem_writable(pvarRole, sizeof(*pvarRole))) return E_POINTER;
         AccVar_ v = {};
         if (!is_self(varID)) { memcpy(pvarRole, &v, sizeof v); return E_INVALIDARG_; }
         v.vt = VT_I4;
@@ -5526,7 +5618,7 @@ public:
     }
     HRESULT WINAPI get_accState(AccVar_ varID, AccVar_ *pvarState) override
     {
-        if (!pvarState) return E_POINTER;
+        if (!pvarState || !tt_mem_writable(pvarState, sizeof(*pvarState))) return E_POINTER;
         AccVar_ v = {};
         if (!is_self(varID)) { memcpy(pvarState, &v, sizeof v); return E_INVALIDARG_; }
         if (!acc_valid_hwnd(hwnd_)) {
@@ -5562,12 +5654,14 @@ public:
     }
     HRESULT WINAPI get_accHelp(AccVar_ varID, WCHAR **pszHelp) override
     {
-        if (!pszHelp) return E_POINTER;
+        if (!pszHelp || !tt_mem_writable(pszHelp, sizeof(*pszHelp))) return E_POINTER;
         *pszHelp = nullptr;
         return is_self(varID) ? S_FALSE : E_INVALIDARG_;
     }
     HRESULT WINAPI get_accHelpTopic(WCHAR **pszHelpFile, AccVar_ varID, LONG *pidTopic) override
     {
+        if (pszHelpFile && !tt_mem_writable(pszHelpFile, sizeof(*pszHelpFile))) return E_POINTER;
+        if (pidTopic && !tt_mem_writable(pidTopic, sizeof(*pidTopic))) return E_POINTER;
         if (pszHelpFile) *pszHelpFile = nullptr;
         if (pidTopic) *pidTopic = 0;
         return is_self(varID) ? S_FALSE : E_INVALIDARG_;
@@ -5625,21 +5719,24 @@ public:
     }
     HRESULT WINAPI get_accSelection(AccVar_ *pvarID) override
     {
-        if (!pvarID) return E_POINTER;
+        if (!pvarID || !tt_mem_writable(pvarID, sizeof(*pvarID))) return E_POINTER;
         AccVar_ v = {};
         memcpy(pvarID, &v, sizeof v);
         return S_FALSE;
     }
     HRESULT WINAPI get_accDefaultAction(AccVar_ varID, WCHAR **pszDefaultAction) override
     {
-        if (!pszDefaultAction) return E_POINTER;
+        if (!pszDefaultAction || !tt_mem_writable(pszDefaultAction, sizeof(*pszDefaultAction))) return E_POINTER;
         *pszDefaultAction = nullptr;
         return is_self(varID) ? S_FALSE : E_INVALIDARG_;
     }
     HRESULT WINAPI accSelect(LONG, AccVar_) override { return DISP_E_MEMBERNOTFOUND_; }
     HRESULT WINAPI accLocation(LONG *pxLeft, LONG *pyTop, LONG *pcxWidth, LONG *pcyHeight, AccVar_ varID) override
     {
-        if (!pxLeft || !pyTop || !pcxWidth || !pcyHeight) return E_POINTER;
+        if (!pxLeft || !pyTop || !pcxWidth || !pcyHeight ||
+            !tt_mem_writable(pxLeft, sizeof(LONG)) || !tt_mem_writable(pyTop, sizeof(LONG)) ||
+            !tt_mem_writable(pcxWidth, sizeof(LONG)) || !tt_mem_writable(pcyHeight, sizeof(LONG)))
+            return E_POINTER;
         *pxLeft = *pyTop = *pcxWidth = *pcyHeight = 0;
         if (!is_self(varID)) return E_INVALIDARG_;
         if (!acc_valid_hwnd(hwnd_)) return S_OK;
@@ -5672,14 +5769,14 @@ public:
     }
     HRESULT WINAPI accNavigate(LONG, AccVar_, AccVar_ *pvarEnd) override
     {
-        if (!pvarEnd) return E_POINTER;
+        if (!pvarEnd || !tt_mem_writable(pvarEnd, sizeof(*pvarEnd))) return E_POINTER;
         AccVar_ v = {};
         memcpy(pvarEnd, &v, sizeof v);
         return S_FALSE;
     }
     HRESULT WINAPI accHitTest(LONG xLeft, LONG yTop, AccVar_ *pvarID) override
     {
-        if (!pvarID) return E_POINTER;
+        if (!pvarID || !tt_mem_writable(pvarID, sizeof(*pvarID))) return E_POINTER;
         AccVar_ v = {};
         if (!acc_valid_hwnd(hwnd_)) {
             v.vt = VT_I4;
@@ -5871,7 +5968,7 @@ ULONG WINAPI AccOleWindowTearOff::AddRef() { return owner->AddRef(); }
 ULONG WINAPI AccOleWindowTearOff::Release() { return owner->Release(); }
 HRESULT WINAPI AccOleWindowTearOff::GetWindow(HWND *phwnd)
 {
-    if (!phwnd) return E_POINTER;
+    if (!phwnd || !tt_mem_writable(phwnd, sizeof(*phwnd))) return E_POINTER;
     *phwnd = owner->hwnd();
     return S_OK;
 }
@@ -6048,34 +6145,32 @@ static WINAPI LRESULT tt_LresultFromObject(const GUID *riid, WPARAM wParam, tt::
     IStream_acc *stm = nullptr;
     HRESULT hr = pCsh(nullptr, TRUE, &stm);
     if (hr < 0 || !stm) return (LRESULT)(hr < 0 ? hr : E_OUTOFMEMORY);
+    tt::CallRefs refs;
+    refs.hold(stm, acc_com_rel);
 
     hr = pCmi(stm, &iid, punk, 0 /* MSHCTX_LOCAL */, nullptr, 0 /* MSHLFLAGS_NORMAL */);
     if (hr == (HRESULT)E_OUTOFMEMORY || hr == (HRESULT)E_NOINTERFACE || hr == (HRESULT)0x80040155 /* REGDB_E_IIDNOTREG */) {
         /* When out-of-process COM runtime dir or an ORPC proxy/stub for this IID is unavailable
          * (e.g. IID_IAccessible in-process WM_GETOBJECT or sandboxed prefix), fall back to
          * in-process marshalling just like the in-process token table below. */
-        stm->Release();
+        refs.undo(stm);
         stm = nullptr;
         hr = pCsh(nullptr, TRUE, &stm);
-        if (hr >= 0 && stm)
+        if (hr >= 0 && stm) {
+            refs.hold(stm, acc_com_rel);
             hr = pCmi(stm, &iid, punk, 3 /* MSHCTX_INPROC */, nullptr, 0 /* MSHLFLAGS_NORMAL */);
+        }
     }
-    if (hr < 0 || !stm) {
-        if (stm) stm->Release();
-        return (LRESULT)(hr < 0 ? hr : E_OUTOFMEMORY);
-    }
+    if (hr < 0 || !stm) return (LRESULT)(hr < 0 ? hr : E_OUTOFMEMORY);
 
     uint64_t end_pos = 0;
     hr = stm->Seek(0, 1 /* STREAM_SEEK_CUR */, &end_pos);
-    if (hr < 0 || end_pos == 0 || end_pos > (1u << 20)) {
-        stm->Release();
-        return (LRESULT)(hr < 0 ? hr : E_FAIL);
-    }
+    if (hr < 0 || end_pos == 0 || end_pos > (1u << 20)) return (LRESULT)(hr < 0 ? hr : E_FAIL);
     std::vector<uint8_t> bytes((size_t)end_pos);
     stm->Seek(0, 0 /* STREAM_SEEK_SET */, nullptr);
     ULONG got = 0;
     hr = stm->Read(bytes.data(), (ULONG)bytes.size(), &got);
-    stm->Release();
+    refs.undo(stm);
     if (hr < 0 || got != bytes.size()) return (LRESULT)(hr < 0 ? hr : E_FAIL);
 
     uint32_t tok = 0;
@@ -6174,8 +6269,11 @@ static WINAPI HRESULT tt_ObjectFromLresult(LRESULT lResult, const GUID *riid, WP
     if (hr < 0 || !stm) return hr < 0 ? hr : E_OUTOFMEMORY;
 
     ULONG written = 0;
-    hr = stm->Write(bytes.data(), (ULONG)bytes.size(), &written);
-    if (hr >= 0 && written == bytes.size()) {
+    size_t want_bytes = bytes.size();
+    hr = stm->Write(bytes.data(), (ULONG)want_bytes, &written);
+    std::vector<uint8_t>().swap(bytes);   /* free buffer before guest COM unmarshal may unwind */
+    tt::UnwindUndo stm_undo(stm, acc_com_rel);
+    if (hr >= 0 && written == want_bytes) {
         stm->Seek(0, 0 /* STREAM_SEEK_SET */, nullptr);
         GUID iid = {};
         memcpy(&iid, riid, sizeof iid);
@@ -6183,6 +6281,7 @@ static WINAPI HRESULT tt_ObjectFromLresult(LRESULT lResult, const GUID *riid, WP
     } else if (hr >= 0) {
         hr = E_FAIL;
     }
+    stm_undo.end();
     stm->Release();
     return hr;
 }
@@ -6369,17 +6468,17 @@ static WINAPI HRESULT tt_AccessibleObjectFromPoint(POINT ptScreen, IAccessible_a
             }
             refs.hold(hit.pdispVal, acc_com_rel);
             { tt::AppCall app; hr = static_cast<tt::IUnknown *>(hit.pdispVal)->QueryInterface(IID_IAccessible_acc, (void **)&next); }
+            if (hr >= 0 && next) refs.hold(next, acc_com_rel);
             refs.undo(hit.pdispVal);
             if (hr < 0 || !next) return hr < 0 ? hr : E_FAIL;
             if (next == cur) {
-                tt::com_release_safe(next);
+                refs.undo(next);
                 refs.give(cur);
                 *ppacc = cur;
                 AccVar_ self = {}; self.vt = VT_I4; self.lVal = CHILDID_SELF_;
                 memcpy(pvarChild, &self, sizeof self);
                 return S_OK;
             }
-            refs.hold(next, acc_com_rel);
             refs.undo(cur);
             cur = next;
             continue;
@@ -6513,20 +6612,19 @@ static WINAPI HRESULT tt_WindowFromAccessibleObject(IAccessible_acc *pacc, HWND 
         IDispatch_acc *parent_disp = nullptr;
         HRESULT hr = E_FAIL;
         { tt::AppCall app; hr = cur->get_accParent(&parent_disp); }
+        if (hr >= 0 && parent_disp) refs.hold(parent_disp, acc_com_rel);
         refs.undo(cur);
         cur = nullptr;
         if (hr != S_OK || !parent_disp) {
-            if (hr >= 0 && parent_disp) tt::com_release_safe(parent_disp);
             *phwnd = nullptr;
             return (hr == S_OK) ? S_FALSE : hr;
         }
-        refs.hold(parent_disp, acc_com_rel);
         if (!tt_probe_com_slots(parent_disp, { 0 }, false)) return E_FAIL;
         { tt::AppCall app; hr = parent_disp->QueryInterface(IID_IAccessible_acc, (void **)&cur); }
+        if (hr >= 0 && cur) refs.hold(cur, acc_com_rel);
         refs.undo(parent_disp);
         if (hr < 0 || !cur) return hr < 0 ? hr : E_FAIL;
-        if (!tt_probe_com_slots(cur, {}, true)) { tt::com_release_safe(cur); return E_FAIL; }
-        refs.hold(cur, acc_com_rel);
+        if (!tt_probe_com_slots(cur, {}, true)) return E_FAIL;
     }
     return E_FAIL;
 }
@@ -7013,7 +7111,10 @@ static WINAPI HRESULT tt_AssocGetDetailsOfPropKey(void *psf, const void *pidl, c
         if (tt_probe_com_iface(sf2, 3, true)) { tt::AppCall app; sf2->Release(); }
         return E_INVALIDARG;
     }
-    { tt::AppCall app; hr = sf2->GetDetailsEx(pidl, pkey, pv); sf2->Release(); }
+    tt::UnwindUndo sf2_undo(sf2, acc_com_rel);
+    { tt::AppCall app; hr = sf2->GetDetailsEx(pidl, pkey, pv); }
+    sf2_undo.end();
+    tt::com_release_safe(sf2);
     if (hr >= 0 && pfFoundPropKey) *pfFoundPropKey = TRUE;
     return hr;
 }

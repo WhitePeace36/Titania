@@ -28,6 +28,7 @@
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
 #include "util/sent_text.h"
+#include "util/unwind_undo.h"
 #include <algorithm>
 #include <map>
 #include <string>
@@ -40,6 +41,42 @@ extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *)
 
 namespace {
 
+std::u16string lv_text_in(const void *p, bool ansi)
+{
+    if (!p || p == LPSTR_TEXTCALLBACK_) return u"";
+    size_t n = 0;
+    if (!ansi) {
+        if (!tt_safe_cwcsnlen((const WCHAR *)p, 1u << 20, &n)) return u"";
+        std::u16string out(n, 0);
+        if (n && !tt_peek_copy(out.data(), p, n * sizeof(WCHAR))) return u"";
+        return out;
+    }
+    if (!tt_safe_cstrnlen((const char *)p, 1u << 20, &n)) return u"";
+    std::string a(n, 0);
+    if (n && !tt_peek_copy(a.data(), p, n)) return u"";
+    tt::A16 w(a.c_str());
+    return w.c_str() ? std::u16string((const char16_t *)w.c_str()) : u"";
+}
+int lv_text_out(const std::u16string &s, void *buf, int n, bool ansi)
+{
+    if (!buf || n <= 0) return 0;
+    if (!ansi) {
+        int k = (int)s.size() < n - 1 ? (int)s.size() : n - 1;
+        if (!tt_mem_writable(buf, (size_t)(k + 1) * sizeof(WCHAR))) return 0;
+        if (k) memcpy(buf, s.data(), (size_t)k * sizeof(WCHAR));
+        ((WCHAR *)buf)[k] = 0;
+        return k;
+    }
+    tt::A8 u((const WCHAR *)s.c_str());
+    const char *cs = u.c_str();
+    if (!cs) { if (tt_mem_writable(buf, 1)) *(char *)buf = 0; return 0; }
+    int len = (int)strlen(cs), k = len < n - 1 ? len : n - 1;
+    if (!tt_mem_writable(buf, (size_t)(k + 1))) return 0;
+    if (k) memcpy(buf, cs, (size_t)k);
+    ((char *)buf)[k] = 0;
+    return k;
+}
+
 /* ================================================================== header */
 
 struct HDITEMW_ { UINT mask; int cxy; void *pszText; HANDLE hbm; int cchTextMax, fmt; LPARAM lParam; int iImage, iOrder; UINT type; void *pvFilter; UINT state; };
@@ -47,6 +84,26 @@ struct NMHEADER_ { NMHDR_ hdr; int iItem, iButton; HDITEMW_ *pitem; };
 struct HDLAYOUT_ { RECT *prc; struct { HWND hwnd, after; int x, y, cx, cy; UINT flags; } *pwpos; };
 struct HDHITTESTINFO_ { POINT pt; UINT flags; int iItem; };
 enum { HDI_WIDTH = 1, HDI_TEXT = 2, HDI_FORMAT = 4, HDI_LPARAM = 8, HDI_BITMAP = 0x10, HDI_IMAGE = 0x20, HDI_ORDER = 0x80 };
+size_t hd_item_bytes(UINT mask, bool is_insert)
+{
+    size_t need = is_insert ? (offsetof(HDITEMW_, lParam) + sizeof(LPARAM)) : sizeof(UINT);
+    if (mask & HDI_WIDTH) need = std::max(need, offsetof(HDITEMW_, cxy) + sizeof(int));
+    if (mask & HDI_TEXT) need = std::max(need, offsetof(HDITEMW_, cchTextMax) + sizeof(int));
+    if (mask & HDI_BITMAP) need = std::max(need, offsetof(HDITEMW_, hbm) + sizeof(HANDLE));
+    if (mask & HDI_FORMAT) need = std::max(need, offsetof(HDITEMW_, fmt) + sizeof(int));
+    if (mask & HDI_LPARAM) need = std::max(need, offsetof(HDITEMW_, lParam) + sizeof(LPARAM));
+    if (mask & HDI_IMAGE) need = std::max(need, offsetof(HDITEMW_, iImage) + sizeof(int));
+    if (mask & HDI_ORDER) need = std::max(need, offsetof(HDITEMW_, iOrder) + sizeof(int));
+    return need;
+}
+bool hd_read_item(const HDITEMW_ *it, HDITEMW_ *out, bool is_insert)
+{
+    UINT mask = 0;
+    if (!it || !tt_peek_u32(&it->mask, &mask)) return false;
+    size_t need = hd_item_bytes(mask, is_insert);
+    *out = {};
+    return tt_mem_readable(it, need) && tt_peek_copy(out, it, need);
+}
 enum { HDF_RIGHT = 1, HDF_CENTER = 2, HDF_SORTDOWN = 0x200, HDF_SORTUP = 0x400, HDF_IMAGE = 0x800, HDF_BITMAP = 0x2000, HDF_STRING = 0x4000 };
 enum { HHT_NOWHERE = 1, HHT_ONHEADER = 2, HHT_ONDIVIDER = 4, HHT_ONDIVOPEN = 8, HHT_ABOVE = 0x100, HHT_BELOW = 0x200, HHT_TORIGHT = 0x400, HHT_TOLEFT = 0x800 };
 
@@ -86,18 +143,22 @@ LRESULT hd_notify(header *d, UINT code_w, int item, int button, HDITEMW_ *it)
     UINT code = d->unicode_notify ? code_w : code_w + 20;   /* HDN_*A = HDN_*W + 20 */
     return notify(d->hwnd, &nm.hdr, code);
 }
-void hd_fill(header *d, int i, HDITEMW_ *it, bool ansi)
+bool hd_fill(header *d, int i, HDITEMW_ *it, bool ansi)
 {
-    const hd_item &x = d->items[i];
-    UINT mask = it->mask;
+    UINT mask = 0;
+    if (!it || !tt_peek_u32(&it->mask, &mask)) return false;
     if (mask & ~0x3FFu) mask &= 0x1Fu;   /* Win11: unknown mask bits restrict to comctl32 4.0 fields (header.c:769) */
+    size_t need = hd_item_bytes(mask, false);
+    if (!tt_mem_writable(it, need)) return false;
+    const hd_item &x = d->items[i];
     if (mask & HDI_WIDTH) it->cxy = x.cxy;
     if (mask & HDI_FORMAT) it->fmt = x.fmt;
     if (mask & HDI_LPARAM) it->lParam = x.lparam;
     if (mask & HDI_BITMAP) it->hbm = x.hbm;
     if (mask & HDI_IMAGE) it->iImage = x.image;
     if (mask & HDI_ORDER) it->iOrder = x.order;
-    if (mask & HDI_TEXT) { if (x.cb) it->pszText = LPSTR_TEXTCALLBACK_; else text_out(x.text, it->pszText, it->cchTextMax, ansi); }
+    if (mask & HDI_TEXT) { if (x.cb) it->pszText = LPSTR_TEXTCALLBACK_; else lv_text_out(x.text, it->pszText, it->cchTextMax, ansi); }
+    return true;
 }
 void hd_apply(header *d, hd_item &x, const HDITEMW_ *it, bool ansi, bool is_insert = false)
 {
@@ -106,7 +167,7 @@ void hd_apply(header *d, hd_item &x, const HDITEMW_ *it, bool ansi, bool is_inse
     if (is_insert || (it->mask & HDI_LPARAM)) x.lparam = it->lParam;
     if (it->mask & HDI_BITMAP) x.hbm = it->hbm;
     if (it->mask & HDI_IMAGE) x.image = it->iImage;
-    if (it->mask & HDI_TEXT) { x.cb = it->pszText == LPSTR_TEXTCALLBACK_; x.text = text_in(it->pszText, ansi); }
+    if (it->mask & HDI_TEXT) { x.cb = it->pszText == LPSTR_TEXTCALLBACK_; x.text = lv_text_in(it->pszText, ansi); }
     if (is_insert) {
         if ((it->mask & HDI_TEXT) && it->pszText) x.fmt |= HDF_STRING; else x.fmt &= ~HDF_STRING;
         if ((it->mask & HDI_BITMAP) && it->hbm) x.fmt |= HDF_BITMAP; else x.fmt &= ~HDF_BITMAP;
@@ -126,13 +187,14 @@ void hd_winevent(HWND h, DWORD ev, int child)
 void hd_renumber(header *d) { for (int pos = 0; pos < (int)d->order.size(); pos++) d->items[d->order[pos]].order = pos; }
 int hd_insert(header *d, int at, const HDITEMW_ *it, bool ansi)
 {
-    if (!it || !it->mask) return -1;
+    HDITEMW_ snap{};
+    if (!hd_read_item(it, &snap, true) || !snap.mask) return -1;
     if (at < 0) return -1;
     if (at > (int)d->items.size()) at = (int)d->items.size();
-    hd_item x; hd_apply(d, x, it, ansi, true);
+    hd_item x; hd_apply(d, x, &snap, ansi, true);
     d->items.insert(d->items.begin() + at, x);
     for (int &o : d->order) if (o >= at) o++;
-    int pos = (it->mask & HDI_ORDER) && it->iOrder >= 0 && it->iOrder <= (int)d->order.size() ? it->iOrder : at;
+    int pos = (snap.mask & HDI_ORDER) && snap.iOrder >= 0 && snap.iOrder <= (int)d->order.size() ? snap.iOrder : at;
     if (pos > (int)d->order.size()) pos = (int)d->order.size();
     d->order.insert(d->order.begin() + pos, at);
     hd_renumber(d);
@@ -280,34 +342,33 @@ LRESULT WINAPI header_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x1203: case 0x120B: {                                          /* HDM_GETITEMA/W */
         int i = (int)wp;
         if (!lp || i < 0 || i >= (int)d->items.size()) return FALSE;
-        hd_fill(d, i, (HDITEMW_ *)lp, m == 0x1203);
-        return TRUE;
+        return hd_fill(d, i, (HDITEMW_ *)lp, m == 0x1203) ? TRUE : FALSE;
     }
     case 0x1204: case 0x120C: {                                          /* HDM_SETITEMA/W */
         int i = (int)wp;
-        HDITEMW_ *it = (HDITEMW_ *)lp;
-        if (!it || i < 0 || i >= (int)d->items.size()) return FALSE;
+        HDITEMW_ snap{};
+        if (i < 0 || i >= (int)d->items.size() || !hd_read_item((const HDITEMW_ *)lp, &snap, false)) return FALSE;
         bool in_ansi = (m == 0x1204);
-        HDITEMW_ copy = *it;
+        HDITEMW_ copy = snap;
         std::u16string wconv;
         std::vector<char> aconv;
         if ((copy.mask & HDI_TEXT) && copy.pszText && copy.pszText != LPSTR_TEXTCALLBACK_ && (in_ansi == d->unicode_notify)) {
             if (d->unicode_notify) {
-                wconv = text_in(copy.pszText, true);
+                wconv = lv_text_in(copy.pszText, true);
                 copy.pszText = (void *)wconv.c_str();
             } else {
-                std::u16string tmp = text_in(copy.pszText, false);
+                std::u16string tmp = lv_text_in(copy.pszText, false);
                 aconv.resize(tmp.size() * 3 + 2, 0);
-                text_out(tmp, aconv.data(), (int)aconv.size(), true);
+                lv_text_out(tmp, aconv.data(), (int)aconv.size(), true);
                 copy.pszText = (void *)aconv.data();
             }
         }
         if (hd_notify(d, (UINT)-320 /* HDN_ITEMCHANGINGW */, i, 0, &copy)) return FALSE;
         if (d->dead || i >= (int)d->items.size()) return FALSE;
-        hd_apply(d, d->items[i], it, in_ansi);
-        if ((it->mask & HDI_ORDER) && it->iOrder >= 0 && it->iOrder < (int)d->order.size()) {
+        hd_apply(d, d->items[i], &snap, in_ansi);
+        if ((snap.mask & HDI_ORDER) && snap.iOrder >= 0 && snap.iOrder < (int)d->order.size()) {
             d->order.erase(std::find(d->order.begin(), d->order.end(), i));
-            d->order.insert(d->order.begin() + it->iOrder, i);
+            d->order.insert(d->order.begin() + snap.iOrder, i);
             hd_renumber(d);
         }
         hd_notify(d, (UINT)-321 /* HDN_ITEMCHANGEDW */, i, 0, &copy);
@@ -332,7 +393,7 @@ LRESULT WINAPI header_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     case 0x1206: {                                                       /* HDM_HITTEST */
         HDHITTESTINFO_ *hi = (HDHITTESTINFO_ *)lp;
-        if (!hi) return -1;
+        if (!hi || !tt_mem_writable(hi, sizeof *hi)) return -1;
         hi->iItem = hd_hittest(d, hi->pt, &hi->flags);
         return hi->iItem;
     }
@@ -639,7 +700,7 @@ void dispinfo(listview *v, int i, int sub, UINT mask, std::u16string *text, int 
     di.item.cchTextMax = 260;
     lv_notify(v, &di.hdr, v->unicode_notify ? LVN_GETDISPINFOW : LVN_GETDISPINFOA);
     bool out_wide = (int)di.hdr.code == LVN_GETDISPINFOW;
-    if ((mask & LVIF_TEXT) && text) *text = di.item.pszText && di.item.pszText != LPSTR_TEXTCALLBACK_ ? text_in(di.item.pszText, !out_wide) : u"";
+    if ((mask & LVIF_TEXT) && text) *text = di.item.pszText && di.item.pszText != LPSTR_TEXTCALLBACK_ ? lv_text_in(di.item.pszText, !out_wide) : u"";
     if ((mask & LVIF_IMAGE) && image) *image = di.item.iImage;
     if ((mask & LVIF_STATE) && state) *state = di.item.state;
     if ((mask & LVIF_INDENT) && indent) *indent = di.item.iIndent;
@@ -1359,18 +1420,64 @@ void shift_index(int &x, int i, int d) { if (x < 0) return; if (d > 0 && x >= i)
 
 /* ------------------------------------------------------------------ items */
 
+size_t lv_item_bytes(UINT mask, bool v6, bool for_get)
+{
+    size_t need = offsetof(LVITEMW_, iSubItem) + sizeof(int);
+    if (mask & LVIF_STATE) need = std::max(need, offsetof(LVITEMW_, stateMask) + sizeof(UINT));
+    if (mask & LVIF_TEXT) need = std::max(need, for_get ? (offsetof(LVITEMW_, cchTextMax) + sizeof(int))
+                                                        : (offsetof(LVITEMW_, pszText) + sizeof(void *)));
+    if (mask & LVIF_IMAGE) need = std::max(need, offsetof(LVITEMW_, iImage) + sizeof(int));
+    if (mask & LVIF_PARAM) need = std::max(need, offsetof(LVITEMW_, lParam) + sizeof(LPARAM));
+    if (mask & LVIF_INDENT) need = std::max(need, offsetof(LVITEMW_, iIndent) + sizeof(int));
+    if (v6 && (mask & LVIF_GROUPID)) need = std::max(need, offsetof(LVITEMW_, iGroupId) + sizeof(int));
+    return need;
+}
+bool lv_read_item(const LVITEMW_ *li, bool v6, LVITEMW_ *out)
+{
+    UINT mask = 0;
+    if (!li || !tt_peek_u32(&li->mask, &mask)) return false;
+    size_t need = lv_item_bytes(mask, v6, false);
+    *out = {};
+    return tt_mem_readable(li, need) && tt_peek_copy(out, li, need);
+}
+size_t lv_col_bytes(UINT mask, bool v6, bool for_get)
+{
+    size_t need = sizeof(UINT);
+    if (mask & LVCF_FMT) need = std::max(need, offsetof(LVCOLUMNW_, fmt) + sizeof(int));
+    if (mask & LVCF_WIDTH) need = std::max(need, offsetof(LVCOLUMNW_, cx) + sizeof(int));
+    if (mask & LVCF_TEXT) need = std::max(need, for_get ? (offsetof(LVCOLUMNW_, cchTextMax) + sizeof(int))
+                                                        : (offsetof(LVCOLUMNW_, pszText) + sizeof(void *)));
+    if (mask & LVCF_SUBITEM) need = std::max(need, offsetof(LVCOLUMNW_, iSubItem) + sizeof(int));
+    if (mask & LVCF_IMAGE) need = std::max(need, offsetof(LVCOLUMNW_, iImage) + sizeof(int));
+    if (mask & LVCF_ORDER) need = std::max(need, offsetof(LVCOLUMNW_, iOrder) + sizeof(int));
+    if (v6 && (mask & LVCF_MINWIDTH)) need = std::max(need, offsetof(LVCOLUMNW_, cxMin) + sizeof(int));
+    if (v6 && (mask & LVCF_DEFAULTWIDTH)) need = std::max(need, offsetof(LVCOLUMNW_, cxDefault) + sizeof(int));
+    if (v6 && (mask & LVCF_IDEALWIDTH)) need = std::max(need, offsetof(LVCOLUMNW_, cxIdeal) + sizeof(int));
+    return need;
+}
+bool lv_read_col(const LVCOLUMNW_ *lc, bool v6, LVCOLUMNW_ *out)
+{
+    UINT mask = 0;
+    if (!lc || !tt_peek_u32(&lc->mask, &mask)) return false;
+    size_t need = lv_col_bytes(mask, v6, false);
+    *out = {};
+    return tt_mem_readable(lc, need) && tt_peek_copy(out, lc, need);
+}
+
 void apply_item(listview *v, lv_item &it, const LVITEMW_ *li, bool ansi)
 {
-    if (li->mask & LVIF_TEXT) { it.cb = li->pszText == LPSTR_TEXTCALLBACK_; it.text = text_in(li->pszText, ansi); }
+    if (li->mask & LVIF_TEXT) { it.cb = li->pszText == LPSTR_TEXTCALLBACK_; it.text = lv_text_in(li->pszText, ansi); }
     if (li->mask & LVIF_IMAGE) it.image = li->iImage;
     if (li->mask & LVIF_PARAM) it.lparam = li->lParam;
     if (li->mask & LVIF_INDENT) it.indent = li->iIndent;
     if (li->mask & LVIF_STATE) it.state = (it.state & ~li->stateMask) | (li->state & li->stateMask);
     (void)v;
 }
-int insert_item(listview *v, const LVITEMW_ *li, bool ansi)
+int insert_item(listview *v, const LVITEMW_ *li_in, bool ansi)
 {
-    if (!li || li->iSubItem) return -1;
+    LVITEMW_ snap{};
+    if (!lv_read_item(li_in, v->v6, &snap) || snap.iSubItem) return -1;
+    const LVITEMW_ *li = &snap;
     if (owner_data(v)) {
         int n = v->od_count;
         int at = li->iItem < 0 ? n : (li->iItem > n ? n : li->iItem);
@@ -1532,15 +1639,20 @@ bool delete_all(listview *v, bool in_ncdestroy = false)
 }
 bool get_item(listview *v, LVITEMW_ *li, bool ansi)
 {
-    if (!li || !valid(v, li->iItem)) return false;
-    int i = li->iItem, sub = li->iSubItem;
+    UINT mask = 0;
+    if (!li || !tt_peek_u32(&li->mask, &mask)) return false;
+    size_t need = lv_item_bytes(mask, v->v6, true);
+    if (!tt_mem_writable(li, need)) return false;
+    LVITEMW_ snap{};
+    if (!tt_peek_copy(&snap, li, need) || !valid(v, snap.iItem)) return false;
+    int i = snap.iItem, sub = snap.iSubItem;
     if (sub < 0) return false;
-    if (li->mask & LVIF_TEXT) {
+    if (snap.mask & LVIF_TEXT) {
         bool is_cb = owner_data(v) || (sub == 0 ? v->items[(size_t)i].cb
                                                 : ((size_t)sub <= v->items[(size_t)i].subs.size()
                                                        ? v->items[(size_t)i].subs[(size_t)(sub - 1)].cb
                                                        : ((size_t)sub < v->cols.size())));
-        if ((li->mask & LVIF_NORECOMPUTE) && is_cb) {
+        if ((snap.mask & LVIF_NORECOMPUTE) && is_cb) {
             li->pszText = LPSTR_TEXTCALLBACK_;
         } else {
             std::u16string t;
@@ -1548,23 +1660,23 @@ bool get_item(listview *v, LVITEMW_ *li, bool ansi)
                 dispinfo(v, i, sub, LVIF_TEXT, &t, nullptr, nullptr, nullptr);
             else
                 t = item_text(v, i, sub);
-            if (li->pszText && li->cchTextMax == 0) {
-                if (tt_mem_writable(li->pszText, ansi ? 1 : 2)) {
-                    if (ansi) *(char *)li->pszText = 0; else *(WCHAR *)li->pszText = 0;
+            if (snap.pszText && snap.cchTextMax == 0) {
+                if (tt_mem_writable(snap.pszText, ansi ? 1 : 2)) {
+                    if (ansi) *(char *)snap.pszText = 0; else *(WCHAR *)snap.pszText = 0;
                 }
             } else {
-                text_out(t, li->pszText, li->cchTextMax, ansi);
+                lv_text_out(t, snap.pszText, snap.cchTextMax, ansi);
             }
             if (v->dead || !valid(v, i)) return false;
         }
     }
-    if ((li->mask & LVIF_IMAGE) && (sub == 0 || (v->ex & LVS_EX_SUBITEMIMAGES))) {   /* else iImage stays the caller's */
+    if ((snap.mask & LVIF_IMAGE) && (sub == 0 || (v->ex & LVS_EX_SUBITEMIMAGES))) {   /* else iImage stays the caller's */
         li->iImage = item_image(v, i, sub);
         if (v->dead || !valid(v, i)) return false;
     }
-    if (li->mask & LVIF_PARAM) li->lParam = owner_data(v) ? 0 : v->items[(size_t)i].lparam;
-    if (li->mask & LVIF_STATE) {
-        UINT ask = v->cbmask & li->stateMask;
+    if (snap.mask & LVIF_PARAM) li->lParam = owner_data(v) ? 0 : v->items[(size_t)i].lparam;
+    if (snap.mask & LVIF_STATE) {
+        UINT ask = v->cbmask & snap.stateMask;
         UINT st = 0;
         if (sub == 0) st = state_of(v, i);
         else if (!owner_data(v) && (size_t)sub <= v->items[(size_t)i].subs.size()) st = v->items[(size_t)i].subs[(size_t)(sub - 1)].state;
@@ -1574,9 +1686,9 @@ bool get_item(listview *v, LVITEMW_ *li, bool ansi)
             if (v->dead || !valid(v, i)) return false;
             st = (st & ~ask) | (cs & ask);
         }
-        li->state = st & li->stateMask;
+        li->state = st & snap.stateMask;
     }
-    if (sub == 0 && (li->mask & LVIF_INDENT)) {
+    if (sub == 0 && (snap.mask & LVIF_INDENT)) {
         int ind = owner_data(v) ? 0 : v->items[(size_t)i].indent;
         if (ind == -1 /* I_INDENTCALLBACK */) {
             dispinfo(v, i, 0, LVIF_INDENT, nullptr, nullptr, nullptr, &ind);
@@ -1584,12 +1696,14 @@ bool get_item(listview *v, LVITEMW_ *li, bool ansi)
         }
         li->iIndent = ind;
     }
-    if (v->v6 && (li->mask & LVIF_GROUPID)) li->iGroupId = owner_data(v) ? I_GROUPIDNONE : v->items[(size_t)i].group;
+    if (v->v6 && (snap.mask & LVIF_GROUPID)) li->iGroupId = owner_data(v) ? I_GROUPIDNONE : v->items[(size_t)i].group;
     return true;
 }
-bool set_item(listview *v, const LVITEMW_ *li, bool ansi)
+bool set_item(listview *v, const LVITEMW_ *li_in, bool ansi)
 {
-    if (!li || !valid(v, li->iItem)) return false;
+    LVITEMW_ snap{};
+    if (!lv_read_item(li_in, v->v6, &snap) || !valid(v, snap.iItem)) return false;
+    const LVITEMW_ *li = &snap;
     if (owner_data(v)) return false;   /* LVM_SETITEM / LVM_SETITEMTEXT unsupported on LVS_OWNERDATA */
     int i = li->iItem, sub = li->iSubItem;
     if (sub < 0 || (sub > 0 && (size_t)sub >= v->cols.size())) return false;
@@ -1598,14 +1712,14 @@ bool set_item(listview *v, const LVITEMW_ *li, bool ansi)
         if (li->mask & (LVIF_PARAM | LVIF_INDENT)) return false;
         if (it.subs.size() < (size_t)sub) it.subs.resize((size_t)sub);
         lv_sub &s = it.subs[(size_t)sub - 1];
-        if (li->mask & LVIF_TEXT) { s.cb = li->pszText == LPSTR_TEXTCALLBACK_; s.text = text_in(li->pszText, ansi); }
+        if (li->mask & LVIF_TEXT) { s.cb = li->pszText == LPSTR_TEXTCALLBACK_; s.text = lv_text_in(li->pszText, ansi); }
         if (li->mask & LVIF_IMAGE) s.image = li->iImage;
         if (li->mask & LVIF_STATE) s.state = (s.state & ~li->stateMask) | (li->state & li->stateMask);
         redraw(v);
         return true;
     }
     UINT changed = 0;
-    std::u16string nt = (li->mask & LVIF_TEXT) ? text_in(li->pszText, ansi) : it.text;
+    std::u16string nt = (li->mask & LVIF_TEXT) ? lv_text_in(li->pszText, ansi) : it.text;
     if ((li->mask & LVIF_TEXT) && (li->pszText == LPSTR_TEXTCALLBACK_ || it.cb || nt != it.text)) changed |= LVIF_TEXT;
     if ((li->mask & LVIF_IMAGE) && li->iImage != it.image) changed |= LVIF_IMAGE;
     if ((li->mask & LVIF_PARAM) && li->lParam != it.lparam) changed |= LVIF_PARAM;
@@ -1685,7 +1799,7 @@ int find_item(listview *v, int start, const LVFINDINFOW_ *arg, bool ansi)
         std::u16string ws;
         std::string as;
         if (fi->flags & (0x2 | 0x4 | 0x8)) {
-            ws = text_in(fi->psz, ansi);
+            ws = lv_text_in(fi->psz, ansi);
             if (v->unicode_notify) {
                 nm.lvfi.psz = ws.c_str();
             } else {
@@ -1701,7 +1815,7 @@ int find_item(listview *v, int start, const LVFINDINFOW_ *arg, bool ansi)
     if (start >= n) return -1;
     bool by_text = (fi->flags & (0x2 | 0x4 | 0x8)) != 0;
     bool prefix = (fi->flags & (0x4 | 0x8)) != 0;
-    std::u16string s = by_text ? text_in(fi->psz, ansi) : u"";
+    std::u16string s = by_text ? lv_text_in(fi->psz, ansi) : u"";
     for (int k = 0; k < n; k++) {
         int i = start + 1 + k;
         if (i >= n) { if (!(fi->flags & 0x20 /* LVFI_WRAP */)) break; i -= n; }
@@ -1766,15 +1880,17 @@ bool only_v6(UINT m)
     return m == 0x105C || m == 0x105D || m == 0x1062 || (m >= 0x1091 && m <= 0x10A1) /* groups */ || m == 0x10B4 || m == 0x10B6 || m == 0x10D3;
 }
 
-int insert_column(listview *v, int at, const LVCOLUMNW_ *lc, bool ansi)
+int insert_column(listview *v, int at, const LVCOLUMNW_ *lc_in, bool ansi)
 {
-    if (!lc || at < 0) return -1;
+    LVCOLUMNW_ snap{};
+    if (!lv_read_col(lc_in, v->v6, &snap) || at < 0) return -1;
+    const LVCOLUMNW_ *lc = &snap;
     if (at > (int)v->cols.size()) at = (int)v->cols.size();
     bool had_header = v->header != nullptr;
     lv_col c;
     if (lc->mask & LVCF_FMT) c.fmt = lc->fmt;
     if (lc->mask & LVCF_WIDTH) c.cx = lc->cx < 0 ? 0 : lc->cx;
-    if (lc->mask & LVCF_TEXT) c.text = text_in(lc->pszText, ansi);
+    if (lc->mask & LVCF_TEXT) c.text = lv_text_in(lc->pszText, ansi);
     if (lc->mask & LVCF_IMAGE) c.image = lc->iImage;
     if (v->v6 && (lc->mask & LVCF_MINWIDTH)) c.cx_min = lc->cxMin;
     if (v->v6 && (lc->mask & LVCF_DEFAULTWIDTH)) c.cx_default = lc->cxDefault;
@@ -1797,39 +1913,52 @@ int insert_column(listview *v, int at, const LVCOLUMNW_ *lc, bool ansi)
 }
 bool get_column(listview *v, int i, LVCOLUMNW_ *lc, bool ansi)
 {
-    if (!lc || i < 0 || i >= (int)v->cols.size()) return false;
+    UINT mask = 0;
+    if (!lc || i < 0 || i >= (int)v->cols.size() || !tt_peek_u32(&lc->mask, &mask)) return false;
+    size_t need = lv_col_bytes(mask, v->v6, true);
+    if (!tt_mem_writable(lc, need)) return false;
+    LVCOLUMNW_ snap{};
+    if (!tt_peek_copy(&snap, lc, need)) return false;
     lv_col &c = v->cols[(size_t)i];
-    if (lc->mask & LVCF_FMT) lc->fmt = c.fmt;
-    if (lc->mask & LVCF_WIDTH) lc->cx = c.cx;
-    if (lc->mask & LVCF_TEXT) text_out(c.text, lc->pszText, lc->cchTextMax, ansi);
-    if (lc->mask & LVCF_SUBITEM) lc->iSubItem = c.sub;
-    if (lc->mask & LVCF_IMAGE) lc->iImage = c.image;
-    if (v->v6 && (lc->mask & LVCF_MINWIDTH)) lc->cxMin = c.cx_min;
-    if (v->v6 && (lc->mask & LVCF_DEFAULTWIDTH)) lc->cxDefault = c.cx_default;
-    if (v->v6 && (lc->mask & LVCF_IDEALWIDTH)) lc->cxIdeal = c.cx_ideal;
+    if (snap.mask & LVCF_FMT) lc->fmt = c.fmt;
+    if (snap.mask & LVCF_WIDTH) lc->cx = c.cx;
+    if (snap.mask & LVCF_TEXT) lv_text_out(c.text, snap.pszText, snap.cchTextMax, ansi);
+    if (snap.mask & LVCF_SUBITEM) lc->iSubItem = c.sub;
+    if (snap.mask & LVCF_IMAGE) lc->iImage = c.image;
+    if (v->v6 && (snap.mask & LVCF_MINWIDTH)) lc->cxMin = c.cx_min;
+    if (v->v6 && (snap.mask & LVCF_DEFAULTWIDTH)) lc->cxDefault = c.cx_default;
+    if (v->v6 && (snap.mask & LVCF_IDEALWIDTH)) lc->cxIdeal = c.cx_ideal;
     /* last: asks the header, and c may be gone afterwards */
-    if (lc->mask & LVCF_ORDER) { std::vector<int> o = col_order(v); lc->iOrder = (int)(std::find(o.begin(), o.end(), i) - o.begin()); }
+    if (snap.mask & LVCF_ORDER) { std::vector<int> o = col_order(v); lc->iOrder = (int)(std::find(o.begin(), o.end(), i) - o.begin()); }
     return true;
 }
-bool set_column(listview *v, int i, const LVCOLUMNW_ *lc, bool ansi, bool quiet = true)
+bool set_column(listview *v, int i, const LVCOLUMNW_ *lc_in, bool ansi, bool quiet = true)
 {
-    if (!lc || i < 0 || i >= (int)v->cols.size()) return false;
+    LVCOLUMNW_ snap{};
+    if (i < 0 || i >= (int)v->cols.size() || !lv_read_col(lc_in, v->v6, &snap)) return false;
+    const LVCOLUMNW_ *lc = &snap;
     lv_col &c = v->cols[(size_t)i];
     HDITEMW_ hi = {};
     if (lc->mask & LVCF_FMT) { c.fmt = i == 0 ? (lc->fmt & ~3) : lc->fmt; hi.mask |= HDI_FORMAT; hi.fmt = HDF_STRING | (c.fmt & 3); }
     int new_cx = -1;
     if (lc->mask & LVCF_WIDTH) { new_cx = lc->cx < 0 ? 0 : lc->cx; hi.mask |= HDI_WIDTH; hi.cxy = new_cx; if (!v->header) c.cx = new_cx; }
     std::u16string text;   /* the header's message shows it, not c.text: a header notification can set the column again */
-    if (lc->mask & LVCF_TEXT) { c.text = text = text_in(lc->pszText, ansi); hi.mask |= HDI_TEXT; hi.pszText = (void *)text.c_str(); }
+    if (lc->mask & LVCF_TEXT) { c.text = text = lv_text_in(lc->pszText, ansi); hi.mask |= HDI_TEXT; hi.pszText = (void *)text.c_str(); }
     if (lc->mask & LVCF_SUBITEM) c.sub = lc->iSubItem;
     if (lc->mask & LVCF_IMAGE) c.image = lc->iImage;
     if (v->v6 && (lc->mask & LVCF_MINWIDTH)) c.cx_min = lc->cxMin;
     if (v->v6 && (lc->mask & LVCF_DEFAULTWIDTH)) c.cx_default = lc->cxDefault;
     if (v->v6 && (lc->mask & LVCF_IDEALWIDTH)) c.cx_ideal = lc->cxIdeal;
     if (v->header && hi.mask) {
+        static_assert(alignof(listview) >= 2, "listview alignment for tagged UnwindUndo");
         bool prev = v->hdr_quiet;   /* LVM_SETCOLUMN from a header notification nests */
+        tt::UnwindUndo q_undo((void *)((uintptr_t)v | (prev ? 1u : 0u)), [](void *p) {
+            auto u = (uintptr_t)p;
+            ((listview *)(u & ~(uintptr_t)1u))->hdr_quiet = (u & 1u) != 0;
+        });
         v->hdr_quiet = quiet;
         send(v->header, 0x120C /* HDM_SETITEMW */, (WPARAM)i, (LPARAM)&hi);
+        q_undo.end();
         v->hdr_quiet = prev;
         if (v->dead) return true;
         if (new_cx >= 0 && i < (int)v->cols.size()) v->cols[(size_t)i].cx = new_cx;
@@ -2087,6 +2216,7 @@ void click(listview *v, POINT pt, bool right)
 {
     UINT f; int sub;
     int i = hittest(v, pt, &f, &sub);
+    if (v->dead) return;
     bool multi = !(lv_style(v) & LVS_SINGLESEL), ctrl = key_down(0x11), shift = key_down(0x10);
     if (i < 0) {
         if (!ctrl || !multi) {
@@ -2127,6 +2257,7 @@ LRESULT WINAPI lv_edit_subclass(HWND h, UINT m, WPARAM wp, LPARAM lp, UINT_PTR i
 void end_edit(listview *v, bool cancel)
 {
     if (!v->edit || v->ending_edit) return;
+    tt::UnwindUndo e_undo(v, [](void *p) { ((listview *)p)->ending_edit = false; });
     v->ending_edit = true;
     HWND e = v->edit; int i = v->edit_item;
     bool had_focus = get_focus() == e;
@@ -2137,8 +2268,8 @@ void end_edit(listview *v, bool cancel)
     if (valid(v, i)) { di.item.state = state_of(v, i); if (!owner_data(v)) di.item.lParam = v->items[(size_t)i].lparam; }
     std::vector<WCHAR> wbuf(t.size() + 1); std::vector<char> abuf(t.size() * 3 + 1);
     if (send_text) {
-        if (v->unicode_notify) { text_out(t, wbuf.data(), (int)wbuf.size(), false); di.item.pszText = wbuf.data(); di.item.cchTextMax = (int)wbuf.size(); }
-        else { text_out(t, abuf.data(), (int)abuf.size(), true); di.item.pszText = abuf.data(); di.item.cchTextMax = (int)abuf.size(); }
+        if (v->unicode_notify) { lv_text_out(t, wbuf.data(), (int)wbuf.size(), false); di.item.pszText = wbuf.data(); di.item.cchTextMax = (int)wbuf.size(); }
+        else { lv_text_out(t, abuf.data(), (int)abuf.size(), true); di.item.pszText = abuf.data(); di.item.cchTextMax = (int)abuf.size(); }
     }
     LRESULT r = lv_notify(v, &di.hdr, v->unicode_notify ? LVN_ENDLABELEDITW : LVN_ENDLABELEDITA);
     if (v->edit == e) { v->edit = nullptr; v->edit_item = -1; v->edit_dirty = false; }
@@ -2155,6 +2286,7 @@ void end_edit(listview *v, bool cancel)
         if (!v->dead && had_focus) set_focus(v->hwnd);
         DestroyWindow_(e);
     }
+    e_undo.end();
     v->ending_edit = false;
 }
 HWND edit_label(listview *v, int i)
@@ -2185,7 +2317,7 @@ HWND edit_label(listview *v, int i)
     di.item.mask = LVIF_PARAM | LVIF_STATE | LVIF_TEXT; di.item.iItem = i; di.item.stateMask = ~0u; di.item.state = state_of(v, i);
     if (!owner_data(v) && valid(v, i)) di.item.lParam = v->items[(size_t)i].lparam;   /* the edit's messages can have deleted it */
     WCHAR wbuf[1024]; char abuf[1024];
-    text_out(t, v->unicode_notify ? (void *)wbuf : (void *)abuf, 1024, !v->unicode_notify);
+    lv_text_out(t, v->unicode_notify ? (void *)wbuf : (void *)abuf, 1024, !v->unicode_notify);
     di.item.pszText = v->unicode_notify ? (void *)wbuf : (void *)abuf; di.item.cchTextMax = 1024;
     if (lv_notify(v, &di.hdr, v->unicode_notify ? LVN_BEGINLABELEDITW : LVN_BEGINLABELEDITA)) {
         if (!v->dead && v->edit == e) {
@@ -2391,15 +2523,15 @@ size_t lvgroup_size(const void *p, bool write)
 }
 void apply_group(lv_group &gr, const LVGROUP_ &g, bool full)
 {
-    if (g.mask & LVGF_HEADER) gr.header = text_in(g.pszHeader, false);
-    if (g.mask & LVGF_FOOTER) gr.footer = text_in(g.pszFooter, false);
+    if (g.mask & LVGF_HEADER) gr.header = lv_text_in(g.pszHeader, false);
+    if (g.mask & LVGF_FOOTER) gr.footer = lv_text_in(g.pszFooter, false);
     if (g.mask & LVGF_STATE) gr.state = (gr.state & ~g.stateMask) | (g.state & g.stateMask);
     if (g.mask & LVGF_ALIGN) gr.align = g.uAlign;
     if (!full) return;
-    if (g.mask & LVGF_SUBTITLE) gr.subtitle = text_in(g.pszSubtitle, false);
-    if (g.mask & LVGF_TASK) gr.task = text_in(g.pszTask, false);
-    if (g.mask & LVGF_DESCRIPTIONTOP) gr.desc_top = text_in(g.pszDescriptionTop, false);
-    if (g.mask & LVGF_DESCRIPTIONBOTTOM) gr.desc_bottom = text_in(g.pszDescriptionBottom, false);
+    if (g.mask & LVGF_SUBTITLE) gr.subtitle = lv_text_in(g.pszSubtitle, false);
+    if (g.mask & LVGF_TASK) gr.task = lv_text_in(g.pszTask, false);
+    if (g.mask & LVGF_DESCRIPTIONTOP) gr.desc_top = lv_text_in(g.pszDescriptionTop, false);
+    if (g.mask & LVGF_DESCRIPTIONBOTTOM) gr.desc_bottom = lv_text_in(g.pszDescriptionBottom, false);
     if (g.mask & LVGF_TITLEIMAGE) gr.title_image = g.iTitleImage;
     if (g.mask & LVGF_EXTENDEDIMAGE) gr.ext_image = g.iExtendedImage;
 }
@@ -2463,16 +2595,16 @@ bool get_group(listview *v, int gi, void *p)
     memcpy(&g, p, n);
     const lv_group &gr = v->groups[(size_t)gi];
     auto cch = [](UINT c) { return (int)std::min<UINT>(c, 0x7FFFFFFF); };
-    if (g.mask & LVGF_HEADER) text_out(gr.header, g.pszHeader, g.cchHeader, false);
-    if (g.mask & LVGF_FOOTER) text_out(gr.footer, g.pszFooter, g.cchFooter, false);
+    if (g.mask & LVGF_HEADER) lv_text_out(gr.header, g.pszHeader, g.cchHeader, false);
+    if (g.mask & LVGF_FOOTER) lv_text_out(gr.footer, g.pszFooter, g.cchFooter, false);
     if (g.mask & LVGF_GROUPID) g.iGroupId = gr.id;
     if (g.mask & LVGF_STATE) g.state = gr.state & g.stateMask;
     if (g.mask & LVGF_ALIGN) g.uAlign = gr.align;
     if (n == sizeof g) {
-        if (g.mask & LVGF_SUBTITLE) text_out(gr.subtitle, g.pszSubtitle, cch(g.cchSubtitle), false);
-        if (g.mask & LVGF_TASK) text_out(gr.task, g.pszTask, cch(g.cchTask), false);
-        if (g.mask & LVGF_DESCRIPTIONTOP) text_out(gr.desc_top, g.pszDescriptionTop, cch(g.cchDescriptionTop), false);
-        if (g.mask & LVGF_DESCRIPTIONBOTTOM) text_out(gr.desc_bottom, g.pszDescriptionBottom, cch(g.cchDescriptionBottom), false);
+        if (g.mask & LVGF_SUBTITLE) lv_text_out(gr.subtitle, g.pszSubtitle, cch(g.cchSubtitle), false);
+        if (g.mask & LVGF_TASK) lv_text_out(gr.task, g.pszTask, cch(g.cchTask), false);
+        if (g.mask & LVGF_DESCRIPTIONTOP) lv_text_out(gr.desc_top, g.pszDescriptionTop, cch(g.cchDescriptionTop), false);
+        if (g.mask & LVGF_DESCRIPTIONBOTTOM) lv_text_out(gr.desc_bottom, g.pszDescriptionBottom, cch(g.cchDescriptionBottom), false);
         if (g.mask & LVGF_TITLEIMAGE) g.iTitleImage = gr.title_image;
         if (g.mask & LVGF_EXTENDEDIMAGE) g.iExtendedImage = gr.ext_image;
         if (g.mask & LVGF_ITEMS) {
@@ -2712,12 +2844,14 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         }
         {   /* a plain click on the label of the selected, focused item may start editing it */
             UINT f0; int i0 = hittest(v, pt, &f0, nullptr);
+            if (v->dead) return 0;
             v->click_item = m == 0x0201 && valid(v, i0) && (f0 & LVHT_ONITEMLABEL) && (state_of(v, i0) & (LVIS_SELECTED | LVIS_FOCUSED)) == (LVIS_SELECTED | LVIS_FOCUSED)
                             && !key_down(0x10) && !key_down(0x11) ? i0 : -1;
         }
         click(v, pt, m == 0x0204);
         if (v->dead) return 0;
         UINT f; v->down = pt; v->down_item = hittest(v, pt, &f, nullptr); v->dragging = false;
+        if (v->dead) return 0;
         set_capture(h);
         return 0;
     }
@@ -2744,6 +2878,7 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (!was || v->dragging) { v->dragging = false; return m == 0x0205 ? defproc(h, m, wp, lp) : 0; }
         POINT pt = { (short)UI_LOWORD(lp), (short)UI_HIWORD(lp) };
         UINT f; int sub; int i = hittest(v, pt, &f, &sub);
+        if (v->dead) return 0;
         if (m == 0x0202 && i >= 0 && i == v->click_item && (f & LVHT_ONITEMLABEL) && (lv_style(v) & LVS_EDITLABELS)) {
             UI("user32", GetDoubleClickTime, UINT (WINAPI *)(void));
             set_timer(h, EDIT_TIMER, GetDoubleClickTime_());   /* unless a double click follows */
@@ -2756,6 +2891,7 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         kill_timer(h, EDIT_TIMER); v->click_item = -1;
         POINT pt = { (short)UI_LOWORD(lp), (short)UI_HIWORD(lp) };
         UINT f; int sub; int i = hittest(v, pt, &f, &sub);
+        if (v->dead) return 0;
         if (m == 0x0203 && i >= 0 && (f & LVHT_ONITEMSTATEICON) && (v->ex & LVS_EX_CHECKBOXES)) { toggle_check(v, i); return 0; }
         activate(v, i, sub, pt, m == 0x0203 ? NM_DBLCLK : NM_RDBLCLK);
         if (!v->dead && m == 0x0203 && i >= 0) activate(v, i, sub, pt, LVN_ITEMACTIVATE);
@@ -2791,7 +2927,7 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     case 0x004E: {   /* WM_NOTIFY from the header */
         NMHEADER_ *nh = (NMHEADER_ *)lp;
-        if (!v->header || !nh || nh->hdr.hwndFrom != v->header) return 0;
+        if (!v->header || !nh || !tt_mem_readable(nh, sizeof *nh) || nh->hdr.hwndFrom != v->header) return 0;
         int code = (int)nh->hdr.code, w = code <= -300 && code >= -308 ? code - 20 : code;   /* HDN_*A -> HDN_*W */
         switch (w) {
         case -322: {   /* HDN_ITEMCLICK: LVN_COLUMNCLICK first */
@@ -2806,7 +2942,8 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         case -12: case -323: case -326: case -314: case -315: case -316: case -317: return 0;
         }
         const int col = nh->iItem;   /* read once: the painting below runs the program */
-        if (w == -321 && nh->pitem && (nh->pitem->mask & HDI_WIDTH) && col >= 0 && col < (int)v->cols.size()) {
+        if (w == -321 && nh->pitem && tt_mem_readable(nh->pitem, offsetof(HDITEMW_, cxy) + sizeof(int)) &&
+            (nh->pitem->mask & HDI_WIDTH) && col >= 0 && col < (int)v->cols.size()) {
             int new_cx = nh->pitem->cxy;
             if (v->cols[(size_t)col].cx != new_cx) {
                 update_window(h);
@@ -2859,6 +2996,7 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x1010: {                                                                             /* LVM_GETITEMPOSITION */
         if (!lp || !tt_mem_writable((void *)lp, sizeof(POINT)) || !valid(v, (int)wp)) return FALSE;
         RECT b = bounds(v, (int)wp);
+        if (v->dead) return FALSE;
         int x = b.left;
         if (view(v) == LV_REPORT) {
             if (!v->cols.empty()) {
@@ -2872,12 +3010,19 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         *(POINT *)lp = { x, b.top };
         return TRUE;
     }
-    case 0x1011: case 0x1057: return lp ? string_width(h, v->font, text_in((const void *)lp, m == 0x1011)) : 0;   /* LVM_GETSTRINGWIDTHA/W */
+    case 0x1011: case 0x1057: return lp ? string_width(h, v->font, lv_text_in((const void *)lp, m == 0x1011)) : 0;   /* LVM_GETSTRINGWIDTHA/W */
     case 0x1012: case 0x1039: {                                                                /* LVM_HITTEST, LVM_SUBITEMHITTEST */
         LVHITTESTINFO_ *hi = (LVHITTESTINFO_ *)lp;
-        if (!hi) return -1;
+        size_t hsz = m == 0x1039 ? sizeof(*hi) : (offsetof(LVHITTESTINFO_, iItem) + sizeof(int));
+        if (!hi || !tt_mem_writable(hi, hsz)) return -1;
+        POINT hpt{};
+        if (!tt_peek_copy(&hpt, &hi->pt, sizeof hpt)) return -1;
         int sub = 0;
-        hi->iItem = hittest(v, hi->pt, &hi->flags, m == 0x1039 ? &sub : nullptr, m == 0x1039);
+        UINT hfl = 0;
+        int hit = hittest(v, hpt, &hfl, m == 0x1039 ? &sub : nullptr, m == 0x1039);
+        if (v->dead) return -1;
+        hi->flags = hfl;
+        hi->iItem = hit;
         if (m == 0x1039) hi->iSubItem = sub;
         else if (v->v6 && wp == (WPARAM)-1 && hi->iItem < 0) hi->flags = LVHT_NOWHERE;   /* Win11: the group form reports no ABOVE / TOLEFT bits */
         return hi->iItem;
@@ -2904,32 +3049,39 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (wp == EDIT_TIMER) { kill_timer(h, EDIT_TIMER); if ((lv_style(v) & LVS_EDITLABELS) && valid(v, v->click_item)) edit_label(v, v->click_item); v->click_item = -1; }
         return 0;
     case 0x10A6: {   /* LVM_SETINSERTMARK */
-        const LVINSERTMARK_ *im = (const LVINSERTMARK_ *)lp;
-        if (!im || im->cbSize != sizeof(LVINSERTMARK_)) return FALSE;
+        LVINSERTMARK_ snap{};
+        if (!lp || !tt_mem_readable((const void *)lp, sizeof snap) || !tt_peek_copy(&snap, (const void *)lp, sizeof snap) || snap.cbSize != sizeof(LVINSERTMARK_)) return FALSE;
         RECT o; bool had = mark_rect(v, &o);
-        v->mark_im = *im;
+        v->mark_im = snap;
         if (had) invalidate_rect(h, o);
         if (mark_rect(v, &o)) invalidate_rect(h, o);
         return TRUE;
     }
     case 0x10A7: {   /* LVM_GETINSERTMARK */
         LVINSERTMARK_ *im = (LVINSERTMARK_ *)lp;
-        if (!im || im->cbSize != sizeof(LVINSERTMARK_)) return FALSE;
+        if (!im || !tt_mem_writable(im, sizeof *im) || im->cbSize != sizeof(LVINSERTMARK_)) return FALSE;
         im->dwFlags = v->mark_im.dwFlags; im->iItem = v->mark_im.iItem; im->dwReserved = 0;
         return TRUE;
     }
     case 0x10A8: {   /* LVM_INSERTMARKHITTEST: the item nearest to the point, and its side */
-        const POINT *pt = (const POINT *)wp; LVINSERTMARK_ *im = (LVINSERTMARK_ *)lp;
-        if (!pt || !im || im->cbSize != sizeof(LVINSERTMARK_)) return FALSE;
+        const POINT *pt_in = (const POINT *)wp; LVINSERTMARK_ *im = (LVINSERTMARK_ *)lp;
+        POINT pt{};
+        if (!pt_in || !im || !tt_mem_readable(pt_in, sizeof pt) || !tt_peek_copy(&pt, pt_in, sizeof pt) ||
+            !tt_mem_writable(im, sizeof *im) || im->cbSize != sizeof(LVINSERTMARK_)) return FALSE;
         int best = -1; long bestd = 0x7FFFFFFF;
         bool rows = view(v) == LV_REPORT || view(v) == LV_LIST;
         for (int i = 0; i < count(v); i++) {
             RECT b = bounds(v, i);
-            long cx = (b.left + b.right) / 2 - pt->x, cy = (b.top + b.bottom) / 2 - pt->y, d = cx * cx + cy * cy;
+            if (v->dead) return FALSE;
+            long cx = (b.left + b.right) / 2 - pt.x, cy = (b.top + b.bottom) / 2 - pt.y, d = cx * cx + cy * cy;
             if (d < bestd) { bestd = d; best = i; }
         }
         im->iItem = best; im->dwFlags = 0;
-        if (best >= 0) { RECT b = bounds(v, best); if (rows ? pt->y >= (b.top + b.bottom) / 2 : pt->x >= (b.left + b.right) / 2) im->dwFlags = 1; }
+        if (best >= 0 && valid(v, best)) {
+            RECT b = bounds(v, best);
+            if (v->dead) return FALSE;
+            if (rows ? pt.y >= (b.top + b.bottom) / 2 : pt.x >= (b.left + b.right) / 2) im->dwFlags = 1;
+        }
         return best >= 0;
     }
     case 0x10A9: { RECT r; if (!lp || !tt_mem_writable((void *)lp, sizeof r) || !mark_rect(v, &r)) return FALSE; *(RECT *)lp = r; return TRUE; }   /* LVM_GETINSERTMARKRECT */
@@ -2959,6 +3111,7 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         UI("comctl32", ImageList_Create, HANDLE (WINAPI *)(int, int, UINT, int, int));
         UI("comctl32", ImageList_SetImageCount, BOOL (WINAPI *)(HANDLE, UINT));
         RECT r = bounds(v, (int)wp);
+        if (v->dead) return 0;
         *pt = { r.left, r.top };
         int w = std::max(1, (int)(r.right - r.left)), hh = std::max(1, (int)(r.bottom - r.top));
         HANDLE himl = ImageList_Create_(w, hh, 0x21 /* ILC_COLOR32 | ILC_MASK */, 1, 1);
@@ -3037,9 +3190,11 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x102A: if (!valid(v, (int)wp)) return FALSE; if (owner_data(v)) v->cached_list_cx = -1; redraw(v); return TRUE;                 /* LVM_UPDATE */
     case 0x102B: {                                                                             /* LVM_SETITEMSTATE (-1: all) */
         const LVITEMW_ *li = (const LVITEMW_ *)lp;
-        if (!li) return FALSE;
+        constexpr size_t st_sz = offsetof(LVITEMW_, stateMask) + sizeof(UINT);
+        LVITEMW_ snap{};
+        if (!li || !tt_mem_readable(li, st_sz) || !tt_peek_copy(&snap, li, st_sz)) return FALSE;
+        UINT mask = snap.stateMask, st = snap.state & mask;
         if ((int)wp == -1) {
-            UINT mask = li->stateMask, st = li->state & mask;
             /* no item list may focus every item, nor select every item under LVS_SINGLESEL (Win11 26100) */
             if ((st & LVIS_FOCUSED) || ((lv_style(v) & LVS_SINGLESEL) && (st & LVIS_SELECTED))) return FALSE;
             if (owner_data(v)) {
@@ -3085,14 +3240,14 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
                 return TRUE;
             }
             for (int k = 0; k < count(v); k++) {
-                if (li->state == 0 && (state_of(v, k) & li->stateMask) == 0) continue;
-                set_state(v, k, li->state, li->stateMask);
+                if (snap.state == 0 && (state_of(v, k) & mask) == 0) continue;
+                set_state(v, k, snap.state, mask);
                 if (v->dead) return TRUE;
             }
             return TRUE;
         }
         if (!valid(v, (int)wp)) return FALSE;
-        set_state(v, (int)wp, li->state, li->stateMask);
+        set_state(v, (int)wp, snap.state, mask);
         return TRUE;
     }
     case 0x102C: {                                                                             /* LVM_GETITEMSTATE */
@@ -3107,15 +3262,20 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return st & mask;
     }
     case 0x102D: case 0x1073: {                                                                /* LVM_GETITEMTEXTA/W */
-        LVITEMW_ *li = (LVITEMW_ *)lp;
-        if (!li || !valid(v, (int)wp)) return 0;
-        if (li->iSubItem < 0 || (li->iSubItem > 0 && (size_t)li->iSubItem >= v->cols.size())) return 0;
-        return text_out(item_text(v, (int)wp, li->iSubItem), li->pszText, li->cchTextMax, m == 0x102D);
+        const LVITEMW_ *li = (const LVITEMW_ *)lp;
+        constexpr size_t gtsz = offsetof(LVITEMW_, cchTextMax) + sizeof(int);
+        LVITEMW_ snap{};
+        if (!li || !tt_mem_readable(li, gtsz) || !tt_peek_copy(&snap, li, gtsz) || !valid(v, (int)wp)) return 0;
+        if (snap.iSubItem < 0 || (snap.iSubItem > 0 && (size_t)snap.iSubItem >= v->cols.size())) return 0;
+        std::u16string txt = item_text(v, (int)wp, snap.iSubItem);
+        return lv_text_out(txt, snap.pszText, snap.cchTextMax, m == 0x102D);
     }
     case 0x102E: case 0x1074: {                                                                /* LVM_SETITEMTEXTA/W */
         const LVITEMW_ *li = (const LVITEMW_ *)lp;
-        if (!li) return FALSE;
-        LVITEMW_ c = {}; c.mask = LVIF_TEXT; c.iItem = (int)wp; c.iSubItem = li->iSubItem; c.pszText = li->pszText;
+        constexpr size_t stsz = offsetof(LVITEMW_, pszText) + sizeof(void *);
+        LVITEMW_ snap{};
+        if (!li || !tt_mem_readable(li, stsz) || !tt_peek_copy(&snap, li, stsz)) return FALSE;
+        LVITEMW_ c = {}; c.mask = LVIF_TEXT; c.iItem = (int)wp; c.iSubItem = snap.iSubItem; c.pszText = snap.pszText;
         return set_item(v, &c, m == 0x102E);
     }
     case 0x102F: {                                                                             /* LVM_SETITEMCOUNT */
@@ -3290,6 +3450,7 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (!valid(v, (int)wp)) return FALSE;
         RECT c; client_rect(h, &c); c.top += header_height(v);
         RECT b = bounds(v, (int)wp);
+        if (v->dead) return FALSE;
         return b.bottom > c.top && b.top < c.bottom && b.right > c.left && b.left < c.right && !(grouped(v) && b.bottom <= b.top);
     }
     /* ---- groups ---- */

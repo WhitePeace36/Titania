@@ -9,6 +9,7 @@
 #include "user.h"
 #include "util/find_end.h"
 #include "util/guest_copy.h"
+#include "util/unwind_undo.h"
 #include "util/k32_alloc.h"
 #include "util/copy_over.h"
 #include "util/readdir.h"
@@ -281,24 +282,57 @@ static const k32 &K()
 }
 static DWORD attrs(const ws &p) { return K().GetFileAttributesW(W(p)); }
 static bool is_dir_attr(DWORD a) { return a != NO_ATTR && (a & FA_DIR); }
-/* a double-NUL list (unit 1 or 2, "" alone is an empty one): fault-safe, capped at 1M chars */
-static bool list_ok(const void *l, size_t unit)
+/* a double-NUL list copied in a single fault-safe pass ("" alone is empty), capped at 1M units */
+static bool read_list_w(const void *l, std::vector<ws> &out)
 {
-    size_t left = 1u << 20, n;
-    for (const char *p = (const char *)l;;) {
-        if (!left || !tt_safe_strnlen(p, unit, left, &n) || n == left) return false;
-        if (!n) return true;
-        size_t adv = (n + 1) * unit;
-        if (adv > UINTPTR_MAX - (uintptr_t)p) return false;
-        p += adv;
-        left -= n + 1;
+    out.clear();
+    if (!l) return false;
+    const uint16_t *p = (const uint16_t *)l;
+    size_t left = 1u << 20;
+    for (;;) {
+        ws cur;
+        for (;;) {
+            if (!left) return false;
+            uint16_t ch = 0;
+            if (!tt_peek_u16(p, &ch)) return false;
+            p++;
+            left--;
+            if (!ch) break;
+            cur.push_back((char16_t)ch);
+        }
+        if (cur.empty()) return true;
+        out.push_back(std::move(cur));
     }
 }
-static std::vector<ws> parse_list(const WCHAR *l)
+static bool read_list_a(const void *l, WCHAR **out)
 {
-    std::vector<ws> r;
-    if (l) for (const WCHAR *p = l; *p; p += tt_wcslen(p) + 1) r.push_back(ws((const char16_t *)p));
-    return r;
+    *out = nullptr;
+    if (!l) return false;
+    const uint8_t *p = (const uint8_t *)l;
+    size_t left = 1u << 20;
+    std::u16string w;
+    for (;;) {
+        std::string cur;
+        for (;;) {
+            if (!left) return false;
+            uint8_t ch = 0;
+            if (!tt_peek_u8(p, &ch)) return false;
+            p++;
+            left--;
+            if (!ch) break;
+            cur.push_back((char)ch);
+        }
+        if (cur.empty()) break;
+        WCHAR *s = tt_acp2w(cur.c_str(), -1);
+        if (s) w.append((const char16_t *)s, tt_wcslen(s));
+        free(s);
+        w.push_back(0);
+    }
+    WCHAR *r = (WCHAR *)calloc(w.size() + 2, sizeof(WCHAR));
+    if (!r) return false;
+    if (!w.empty()) memcpy(r, w.data(), w.size() * sizeof(WCHAR));
+    *out = r;
+    return true;
 }
 static ws full(const ws &p)
 {
@@ -797,7 +831,7 @@ static DWORD trash_item(op_state &o, const ws &p)
         name = n == 1 ? base : stem + "." + std::to_string(n) + ext;   /* "x.2.txt": the extension stays (GIO's names) */
         info = t + "/info/" + name + ".trashinfo";
         if (!lstat((t + "/files/" + name).c_str(), &st)) continue;
-        fd = open(info.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        do { fd = open(info.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600); } while (fd < 0 && errno == EINTR);
         if (fd < 0 && errno != EEXIST) { tt_log("SHFileOperation: trash %s: %s\n", t.c_str(), strerror(errno)); return (DWORD)-1; }
     }
     if (fd < 0) return (DWORD)-1;
@@ -1230,11 +1264,11 @@ static int file_operation(SHFILEOPSTRUCTW_ *req, bool ansi, bool skip = false)
     UINT func = snap.wFunc;
     if (func < FO_MOVE || func > FO_RENAME) return ERROR_INVALID_PARAMETER;
     if (func != FO_DELETE && !snap.pTo) return ERROR_ACCESS_DENIED;
-    if (!list_ok(snap.pFrom, 2) || (func != FO_DELETE && !list_ok(snap.pTo, 2))) return ERROR_INVALID_PARAMETER;
+    std::vector<ws> from, to;
+    if (!read_list_w(snap.pFrom, from) || (func != FO_DELETE && !read_list_w(snap.pTo, to))) return ERROR_INVALID_PARAMETER;
     op_state o;
     o.req = &snap; o.f = snap.fFlags; o.skip = skip;
     if (func != FO_COPY) o.guard = guard_ids();
-    std::vector<ws> from = parse_list(snap.pFrom), to = func == FO_DELETE ? std::vector<ws>() : parse_list(snap.pTo);
     DWORD r = 0;
     if (func == FO_RENAME) r = run_rename(o, from, to);
     else {
@@ -1282,26 +1316,18 @@ static WINAPI int tt_SHFileOperationA(SHFILEOPSTRUCTW_ *op)
     if (!op || !tt_mem_writable(op, sizeof(*op)) || !tt_peek_copy(&w, op, sizeof w) || !w.pFrom)
         return ERROR_INVALID_PARAMETER;
     bool del = w.wFunc == FO_DELETE;
-    if (!fileop::list_ok(w.pFrom, 1) || (!del && w.pTo && !fileop::list_ok(w.pTo, 1))) return ERROR_INVALID_PARAMETER;
-    auto conv = [](const char *l) -> WCHAR * {   /* a double-NUL list ("" alone is an empty one) */
-        if (!l) return NULL;
-        std::u16string w;
-        for (const char *p = l; *p; p += strlen(p) + 1) {
-            WCHAR *s = tt_acp2w(p, -1);
-            if (s) w.append((const char16_t *)s, tt_wcslen(s));
-            free(s);
-            w.push_back(0);
-        }
-        WCHAR *r = (WCHAR *)calloc(w.size() + 2, sizeof(WCHAR));
-        if (r) memcpy(r, w.data(), w.size() * sizeof(WCHAR));
-        return r;
-    };
-    WCHAR *f = conv((const char *)w.pFrom), *t = del ? NULL : conv((const char *)w.pTo);
+    WCHAR *f = nullptr, *t = nullptr;
+    if (!fileop::read_list_a(w.pFrom, &f)) return ERROR_INVALID_PARAMETER;
+    if (!del && w.pTo && !fileop::read_list_a(w.pTo, &t)) { free(f); return ERROR_INVALID_PARAMETER; }
+    tt::UnwindUndo u_f(f, free);
+    tt::UnwindUndo u_t(t, free);
     w.pFrom = f; w.pTo = t;
     int r = fileop::file_operation(&w, true);
+    u_t.end();
+    u_f.end();
     op->fAnyOperationsAborted = w.fAnyOperationsAborted;
     if (w.fFlags & FOF_WANTMAPPINGHANDLE) op->hNameMappings = w.hNameMappings;
-    free(f); free(t);
+    free(t); free(f);
     return r;
 }
 static WINAPI void tt_SHFreeNameMappings(void *h)

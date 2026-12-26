@@ -6935,6 +6935,7 @@ run "test_h14l_svcmsi_1440 (Hunt-14 P5C services/etw/wevtapi/powrprof/wmi/wbemdi
 run "test_h14j_ole32_1440 (Hunt-14 P5A OLE32/COM: H14J-2 DVTD TOCTOU, LT-C1-12-OLEEXT, H14J-3/5/9/10/11/14/15/17/18/24/25/28/30/31/32/34/38/39)" "TEST_H14J_OLE32_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h14j_ole32_1440.exe
 run "test_h14i_crt_1440 (Hunt-14 P4C CRT/EH: H14I-5..8, CRTR-14/16, EHR-12/16, H14I-17..24, H14I-38..40)" "TEST_H14I_CRT_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 prlimit --core=1 ../titania test_h14i_crt_1440.exe
 run "test_h14g_mfcore_1440 (Hunt-14 P4A MF-core H14G-9/10/11/12/13/14/30/31/32/33/34/48/49)" "TEST_H14G_MFCORE_1440 OK" timeout -k 2 20 env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h14g_mfcore_1440.exe
+run "test_h14k_shext_1440 (Hunt-14 shell_ext/shell_fileop/listview: H14K-2/28/29/30/44/59, SIB-H14B-1, SIB-H14A-4)" "TEST_H14K_SHEXT_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h14k_shext_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
