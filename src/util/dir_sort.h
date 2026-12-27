@@ -23,6 +23,33 @@ static inline void tt_dir_sort(std::vector<std::string> &names)
     /* the keys, one after the other: a byte per character, or two (high one first) when a name is not ASCII; memcmp gives the order of the units */
     const bool ascii = std::all_of(names.begin() + (ptrdiff_t)dots, names.end(), [](const std::string &n) { return std::all_of(n.begin(), n.end(), [](char c) { return (signed char)c >= 0; }); });
     auto fallback_sort = [&]() {
+        struct Wtf8Cur {
+            const unsigned char *p, *e;
+            WCHAR pend = 0;
+            bool has_pend = false;
+            bool next(WCHAR &out) {
+                if (has_pend) { has_pend = false; out = pend; return true; }
+                if (p >= e) return false;
+                uint32_t c = *p++;
+                if (c >= 0x80u) {
+                    int more = c < 0xC0u ? 0 : c < 0xE0u ? 1 : c < 0xF0u ? 2 : c < 0xF8u ? 3 : 0;
+                    uint32_t v = more == 1 ? (c & 0x1Fu) : more == 2 ? (c & 0x0Fu) : (c & 0x07u);
+                    int i = 0;
+                    for (; i < more && p + i < e && (p[i] & 0xC0u) == 0x80u; i++) v = (v << 6) | (p[i] & 0x3Fu);
+                    static constexpr uint32_t least[] = { 0xFFFFFFFFu, 0x80u, 0x800u, 0x10000u };
+                    if (i == more && v >= least[more] && v <= 0x10FFFFu) { c = v; p += more; }
+                    else c = 0xFFFDu;
+                }
+                if (c >= 0x10000u) {
+                    out = (WCHAR)(0xD800u + ((c - 0x10000u) >> 10));
+                    pend = (WCHAR)(0xDC00u + ((c - 0x10000u) & 0x3FFu));
+                    has_pend = true;
+                } else {
+                    out = (WCHAR)c;
+                }
+                return true;
+            }
+        };
         std::sort(names.begin() + (ptrdiff_t)dots, names.end(), [ascii](const std::string &a, const std::string &b) {
             if (ascii) {
                 const size_t m = std::min(a.size(), b.size());
@@ -33,18 +60,15 @@ static inline void tt_dir_sort(std::vector<std::string> &names)
                 }
                 return a.size() != b.size() ? a.size() < b.size() : a < b;
             }
-            WCHAR wa[260], wb[260];
-            if (a.size() <= 260 && b.size() <= 260) {
-                const int la = tt_wtf8_to_utf16(a.c_str(), (int)a.size(), wa, 260);
-                const int lb = tt_wtf8_to_utf16(b.c_str(), (int)b.size(), wb, 260);
-                const int lm = la < lb ? la : lb;
-                for (int k = 0; k < lm; k++) {
-                    const WCHAR ca = tt_upcase16(wa[k]), cb = tt_upcase16(wb[k]);
-                    if (ca != cb) return ca < cb;
-                }
-                return la != lb ? la < lb : a < b;
+            Wtf8Cur ca{ (const unsigned char *)a.data(), (const unsigned char *)a.data() + a.size() };
+            Wtf8Cur cb{ (const unsigned char *)b.data(), (const unsigned char *)b.data() + b.size() };
+            for (;;) {
+                WCHAR wa = 0, wb = 0;
+                const bool ha = ca.next(wa), hb = cb.next(wb);
+                if (!ha || !hb) return ha != hb ? hb : a < b;
+                const WCHAR ua = tt_upcase16(wa), ub = tt_upcase16(wb);
+                if (ua != ub) return ua < ub;
             }
-            return a < b;
         });
     };
     struct entry { uint64_t head; size_t at, len, i; };

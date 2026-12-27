@@ -20,7 +20,8 @@ static inline bool tt_url_pct_try_reserve(std::basic_string<CharT> &s, size_t wa
     if (want > s.max_size()) return false;
     if (s.empty()) std::basic_string<CharT>().swap(s);
     const size_t cap = s.capacity();
-    const size_t alloc_chars = (cap <= s.max_size() / 2 && want < cap * 2) ? cap * 2 : want;
+    const size_t dbl = (cap <= s.max_size() / 2) ? cap * 2 : s.max_size();
+    const size_t alloc_chars = (want < dbl) ? dbl : want;
     size_t n1 = 0, bytes = 0;
     if (!__builtin_add_overflow(alloc_chars, (size_t)1, &n1) &&
         !__builtin_mul_overflow(n1, sizeof(CharT), &bytes) &&

@@ -179,7 +179,7 @@ struct BinWriter {
             if (new_sz > bins.capacity()) {
                 size_t cap = bins.capacity();
                 size_t grow = (cap && cap <= bins.max_size() / 2 && cap * 2 > new_sz) ? cap * 2 : new_sz;
-                if (grow > TT_REGF_MAX_HIVE_BYTES) grow = new_sz;
+                if (grow > TT_REGF_MAX_HIVE_BYTES) grow = TT_REGF_MAX_HIVE_BYTES;
                 if (!try_vec_reserve_exact(bins, grow) &&
                     (grow == new_sz || !try_vec_reserve_exact(bins, new_sz))) {
                     failed = true;
