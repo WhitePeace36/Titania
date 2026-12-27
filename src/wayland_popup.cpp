@@ -19,7 +19,7 @@ static std::vector<struct tt_wl_window *> mapped_popups;   /* all mapped xdg_pop
 static std::vector<struct tt_wl_window *> all_popups;      /* all live popup tt_wl_windows (including unmapped), under tt_wl_lock() */
 int tt_wl::ngrab;
 bool tt_wl::keyboard_grabbed_away;   /* the toplevel lost the keyboard to our own grabbing popup */
-static void popup_unmap(struct tt_wl_window *ww);
+static void popup_unmap(struct tt_wl_window *ww, bool dismiss_grabs = false);
 static void grab_remove(struct tt_wl_window *ww)
 {
     auto it = std::find(grab_stack.begin(), grab_stack.end(), ww);
@@ -38,26 +38,29 @@ static void mapped_popup_remove(struct tt_wl_window *ww)
     mapped_popups.erase(std::remove(mapped_popups.begin(), mapped_popups.end(), ww), mapped_popups.end());
 }
 /* under the lock: unmap any grabbing popups above ww on grab_stack[] top-down (xdg_wm_base::not_the_topmost_popup) */
-static void unmap_popups_above(struct tt_wl_window *ww)
+static void unmap_popups_above(struct tt_wl_window *ww, bool dismiss_grabs = false)
 {
     while (ngrab > 0) {
         int idx = -1;
         for (int i = 0; i < ngrab; i++) if (grab_stack[i] == ww) { idx = i; break; }
         if (idx < 0 || idx == ngrab - 1) break;
-        popup_unmap(grab_stack[ngrab - 1]);
+        popup_unmap(grab_stack[ngrab - 1], dismiss_grabs);
     }
 }
 /* under the lock: unmap all live child popups (grabbing or non-grabbing) descended from parent, top-down */
-static void unmap_child_popups(struct tt_wl_window *parent)
+bool tt_wl::unmap_child_popups(struct tt_wl_window *parent, bool dismiss_grabs)
 {
+    bool any = false;
     for (;;) {
         struct tt_wl_window *child = NULL;
         for (int i = (int)mapped_popups.size() - 1; i >= 0; i--) {
             if (mapped_popups[i] != parent && mapped_popups[i]->parent == parent) { child = mapped_popups[i]; break; }
         }
         if (!child) break;
-        popup_unmap(child);
+        any = true;
+        popup_unmap(child, dismiss_grabs);
     }
+    return any;
 }
 /* under the lock: scale factor and letterbox offset inherited from a scaled non-popup ancestor (walking nested popups).
  * invert=false: surface units per app pixel (for popup_positioner); invert=true: app pixels per surface unit (for popup_configure). */
@@ -139,6 +142,7 @@ static void popup_xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
     xdg_surface_ack_configure(x, serial);
     bool mapped_now = !ww->configured;
     ww->configured = true;
+    update_vk_viewport(ww);
     attach_background(ww);
     sync_gl_children(ww, false);
     wl_surface_commit(ww->surface);
@@ -158,6 +162,7 @@ static struct xdg_positioner *popup_positioner(struct tt_wl_window *ww, int *sw_
     int off_x = 0, off_y = 0;
     popup_layer_scale(ww, false, &sx, &sy, &off_x, &off_y);
     int x = off_x + (int)lround((me.left - pr.left) * sx), y = off_y + (int)lround((me.top - pr.top) * sy);
+    ww->popup_x = x; ww->popup_y = y;
     int sw = std::max(1, (int)lround((ww->app_w > 0 ? ww->app_w : 1) * sx));
     int sh = std::max(1, (int)lround((ww->app_h > 0 ? ww->app_h : 1) * sy));
     if (sw_out) *sw_out = sw;
@@ -294,12 +299,24 @@ static bool ensure_popup_surface(struct tt_wl_window *ww)
     apply_popup_input_region(ww);
     return true;
 }
+static bool popup_ancestor_hidden(const struct tt_wl_window *ww)
+{
+    int depth = 0;
+    for (const struct tt_wl_window *a = ww ? ww->parent : NULL; a && depth < 16;
+         a = a->is_popup ? a->parent : NULL, depth++) {
+        if (a->minimized || a->cfg_suspended ||
+            (a->win && __atomic_load_n(&a->win->minimized, __ATOMIC_ACQUIRE)))
+            return true;
+    }
+    return false;
+}
 static void popup_map(struct tt_wl_window *ww)
 {
     if (!ww || !ww->win || !wl.compositor || !wl.wm_base || ww->popup || ww->xdg) return;
     if (window_rect_empty(ww->win)) return;
     if (ww->grab && ngrab && grab_stack[ngrab - 1] != ww) ww->parent = grab_stack[ngrab - 1];   /* nested menus */
     if (!ww->parent || ww->parent == ww || !ww->parent->win || !ww->parent->shown || !ww->parent->configured) return;
+    if (popup_ancestor_hidden(ww)) return;
     bool parent_layer = ww->parent->is_layer && ww->parent->layer_surf != NULL;
     if (!parent_layer && !ww->parent->xdg) return;
     /* xdg-shell requires the parent xdg_surface to be mapped (configured + buffer attached) before get_popup;
@@ -336,11 +353,12 @@ static void popup_map(struct tt_wl_window *ww)
     ww->configured = false;
     wl_surface_commit(ww->surface);
 }
-static void popup_unmap(struct tt_wl_window *ww)
+static void popup_unmap(struct tt_wl_window *ww, bool dismiss_grabs)
 {
     if (!ww) return;
-    unmap_popups_above(ww);
-    unmap_child_popups(ww);
+    if (dismiss_grabs && ww->grab) ww->want_show = false;
+    unmap_popups_above(ww, dismiss_grabs);
+    unmap_child_popups(ww, dismiss_grabs);
     bool had_role = ww->shown || ww->popup || ww->xdg;
     ww->shown = false;
     ww->configured = false;
@@ -375,7 +393,10 @@ static bool popup_reposition_locked(struct tt_wl_window *ww)
 }
 void tt_wl::map_child_popups(struct tt_wl_window *parent)
 {
-    if (!parent) return;
+    if (!parent || parent->minimized || parent->cfg_suspended ||
+        (parent->win && __atomic_load_n(&parent->win->minimized, __ATOMIC_ACQUIRE)) ||
+        popup_ancestor_hidden(parent))
+        return;
     for (size_t i = 0; i < all_popups.size(); i++) {
         struct tt_wl_window *p = all_popups[i];
         if (p && p != parent && p->parent == parent && p->want_show && !p->shown && p->win &&
@@ -870,6 +891,7 @@ int tt_wl_test_layer(struct tt_wl_window *ww, int what)
     else if (what == 2) r = (int)((unsigned)(ww->layer_x & 0xFFFF) | ((unsigned)(ww->layer_y & 0xFFFF) << 16));
     else if (what == 3) r = (int)((unsigned)(ww->layer_w & 0xFFFF) | ((unsigned)(ww->layer_h & 0xFFFF) << 16));
     else if (what == 4) r = (ww->is_popup ? 1 : 0) | (ww->popup ? 2 : 0) | (ww->configured ? 4 : 0) | (ww->parent && ww->parent->is_layer ? 8 : 0);
+    else if (what == 9) r = (int)((unsigned)(ww->popup_x & 0xFFFF) | ((unsigned)(ww->popup_y & 0xFFFF) << 16));
     tt_wl_unlock();
     return r;
 }
@@ -977,7 +999,7 @@ static void show_apply_locked(struct tt_wl_window *ww, bool show, int *lost_out,
         }
         ww->shown = false;
         ww->configured = false;   /* the new role objects get their own first configure */
-        ww->cfg_fullscreen = ww->cfg_maximized = ww->cfg_tiled = false;
+        ww->cfg_fullscreen = ww->cfg_maximized = ww->cfg_tiled = ww->cfg_suspended = ww->pending_suspended = false;
         state_reset_wait(ww);
         if (ww->win) __atomic_store_n(&ww->win->tiled, false, __ATOMIC_RELAXED);
         pres_defer_remove(ww);
@@ -1651,6 +1673,8 @@ static const struct wl_callback_listener min_sync_listener = { min_sync_done };
 void tt_wl::send_minimized_locked(struct tt_wl_window *ww)
 {
     if (!ww || !ww->top) return;
+    ww->minimized = true;
+    unmap_child_popups(ww, true);
     xdg_toplevel_set_minimized(ww->top);
     if (!wl.ok) return;
     wl_state_guard &g = state_guard(ww);
@@ -1678,14 +1702,24 @@ bool tt_wl_minimize_pending(struct tt_wl_window *ww)
     tt_wl_unlock();
     return pending;
 }
-void tt_wl_set_minimized(struct tt_wl_window *ww)
+void tt_wl_set_minimized(struct tt_wl_window *ww, bool minimized)
 {
     if (!ww) return;
     tt_wl_lock();
     if (!ww->win) { tt_wl_unlock(); return; }
-    bool sent = ww->top != NULL;
-    if (sent) send_minimized_locked(ww);
-    else if (wl.ok) { wl_state_guard &g = state_guard(ww); g.min_wait = true; g.min_req = 0; g.min_req_ns = mono_ns(); }
+    ww->minimized = minimized;
+    bool sent = false;
+    if (minimized) {
+        sent = unmap_child_popups(ww, true);
+        if (ww->top) { send_minimized_locked(ww); sent = true; }
+        else if (wl.ok) { wl_state_guard &g = state_guard(ww); g.min_wait = true; g.min_req = 0; g.min_req_ns = mono_ns(); }
+    } else {
+        if (wl_state_guard *g = state_guard_find(ww)) { g->min_wait = false; g->min_req = 0; }
+        if (ww->shown && ww->configured && !ww->cfg_suspended) {
+            map_child_popups(ww);
+            sent = true;
+        }
+    }
     tt_wl_unlock();
     if (sent) flush();
 }

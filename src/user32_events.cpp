@@ -523,7 +523,9 @@ static WINAPI __attribute__((noinline)) LRESULT def_wndproc_w_slow(HWND h, UINT 
         if (!lp || !w || !w->owner || tt_is_child(w) || !w->visible == !wp) return 0;
         if (wp && !w->hidden_by_owner) return 0;   /* shown again only when hidden this way */
         w->hidden_by_owner = !wp;
-        tt_ShowWindow(h, wp ? 4 /* SW_SHOWNOACTIVATE */ : 0 /* SW_HIDE */);
+        set_window_pos_internal(h, NULL, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | (wp ? SWP_SHOWWINDOW : SWP_HIDEWINDOW),
+            false, false);
         return 0;
     }
     case WM_CLOSE: tt_DestroyWindow(h); return 0;

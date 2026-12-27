@@ -1883,13 +1883,16 @@ static WINAPI void tt_SwitchToThisWindow(HWND h, BOOL alt_tab)
 }
 /* WM_SHOWWINDOW (SW_PARENTCLOSING / SW_PARENTOPENING) to every window h owns: a visible one to hide, one hidden that
  * way to show again; DefWindowProc does the hiding and showing (user32_events.cpp) */
-static WINAPI BOOL tt_ShowOwnedPopups(HWND h, BOOL show)
+WINAPI BOOL tt_user32::tt_ShowOwnedPopups(HWND h, BOOL show)
 {
     if (!tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     std::vector<HWND> owned;
     pthread_mutex_lock(&win_lock);
     FOR_WINDOWS(o) {
-        if (!o->destroyed && !tt_is_child(o) && o->owner == h && (show ? o->hidden_by_owner : o->visible)) owned.push_back(o->hwnd);
+        if (o->destroyed || tt_is_child(o) || !o->owner || !(show ? o->hidden_by_owner : o->visible)) continue;
+        tt_window *ow = tt_window_get(o->owner);
+        for (int d = 0; ow && tt_is_child_style(ow->style) && ow->parent && d < 64; d++) ow = tt_window_get(ow->parent);
+        if (ow && ow->hwnd == h) owned.push_back(o->hwnd);
     }
     pthread_mutex_unlock(&win_lock);
     for (HWND o : owned)

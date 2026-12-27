@@ -669,6 +669,7 @@ HWND drop_focus(HWND to);   /* SetFocus(NULL); to: what WM_KILLFOCUS names */
 HWND get_active_window(void);
 WINAPI HWND tt_SetParent(HWND h, HWND p);
 WINAPI BOOL tt_SetWindowPos(HWND h, HWND after, int x, int y, int cx, int cy, UINT flags);
+WINAPI BOOL tt_ShowOwnedPopups(HWND h, BOOL show);
 WINAPI BOOL tt_ShowWindow(HWND h, int cmd);
 int to_unicode_ex_impl(UINT vk, UINT scan, const BYTE *st, LPWSTR buf, int n, UINT flags, HANDLE l);
 WINAPI int tt_ToUnicodeEx(UINT vk, UINT scan, const BYTE *st, LPWSTR buf, int n, UINT flags, HANDLE l);

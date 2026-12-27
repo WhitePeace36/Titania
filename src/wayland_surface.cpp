@@ -2397,19 +2397,20 @@ void tt_wl::grab_resize_state(struct tt_wl_window *ww, bool resizing)
 static void top_configure(void *d, struct xdg_toplevel *t, int32_t w, int32_t h, struct wl_array *states)
 {
     struct tt_wl_window *ww = ((tt_wl_window*)d);
-    bool pending_fs = false, pending_max = false, pending_act = false, pending_tiled = false, resizing = false;
+    bool pending_fs = false, pending_max = false, pending_act = false, pending_tiled = false, resizing = false, pending_suspended = false;
     for (uint32_t *s = (uint32_t *)states->data; (const char *)s < (const char *)states->data + states->size; s++) {
         if (*s == XDG_TOPLEVEL_STATE_FULLSCREEN) pending_fs = true;
         else if (*s == XDG_TOPLEVEL_STATE_MAXIMIZED) pending_max = true;
         else if (*s == XDG_TOPLEVEL_STATE_ACTIVATED) pending_act = true;
         else if (*s == XDG_TOPLEVEL_STATE_RESIZING) resizing = true;
         else if (*s >= 5 && *s <= 8) pending_tiled = true; /* XDG_TOPLEVEL_STATE_TILED_LEFT..BOTTOM */
+        else if (*s == 9 /* XDG_TOPLEVEL_STATE_SUSPENDED */) pending_suspended = true;
     }
     tt_wl_lock();
     if (!ww || !t || ww->top != t) { tt_wl_unlock(); return; }
     ww->pending_w = w; ww->pending_h = h;
     ww->pending_fs = pending_fs; ww->pending_max = pending_max; ww->pending_act = pending_act;
-    ww->pending_tiled = pending_tiled; ww->pending_resizing = resizing;
+    ww->pending_tiled = pending_tiled; ww->pending_resizing = resizing; ww->pending_suspended = pending_suspended;
     tt_wl_unlock();
     grab_resize_state(ww, resizing);
 }
@@ -2458,6 +2459,29 @@ double tt_wl::dpi_scale_locked(struct tt_wl_window *ww)
     return ww->scale > 0.0 ? (ww->scale > 1.0 ? ww->scale : 1.0) : mon_scale;
 }
 
+static bool apply_suspended_locked(struct tt_wl_window *ww, bool suspended)
+{
+    bool was = ww->cfg_suspended;
+    ww->cfg_suspended = suspended;
+    if (suspended == was) return false;
+    if (suspended) unmap_child_popups(ww, true);
+    else map_child_popups(ww);
+    return true;
+}
+int tt_wl_test_suspended(struct tt_wl_window *ww, int op)
+{
+    if (!ww) return -1;
+    tt_wl_lock();
+    bool sent = false;
+    if ((op == 1 || op == 2) && ww->win && !ww->is_popup) {
+        ww->pending_suspended = (op == 1);
+        if (ww->shown && ww->configured) sent = apply_suspended_locked(ww, ww->pending_suspended);
+    }
+    int r = ww->cfg_suspended ? 1 : 0;
+    tt_wl_unlock();
+    if (sent) flush();
+    return r;
+}
 bool tt_wl::configure_current(struct tt_wl_window *ww, struct xdg_surface *x) { return ww->xdg == x && ww->surface && ww->shown; }
 static void xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
 {
@@ -2545,9 +2569,15 @@ static void xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
     if (ww->deco_answer) ww->deco_wait = ww->deco_answer = false;
     deco_send(ww);   /* a title bar mode wanted since the last one was asked for */
     state_on_configure(ww, ww->pending_fs, ww->pending_max, settled != 0, m_settled);
-    bool activated_now = false;
-    if (mapped_now) { owner_mapped(ww); activated_now = activate_mapped(ww); }
-    else if (ww->surf_w != prev_surf_w || ww->surf_h != prev_surf_h) reposition_child_popups_locked(ww);
+    bool activated_now = false, suspended_changed = false;
+    if (mapped_now) {
+        ww->cfg_suspended = ww->pending_suspended;
+        owner_mapped(ww);
+        activated_now = activate_mapped(ww);
+    } else {
+        suspended_changed = apply_suspended_locked(ww, ww->pending_suspended);
+        if (!suspended_changed && (ww->surf_w != prev_surf_w || ww->surf_h != prev_surf_h)) reposition_child_popups_locked(ww);
+    }
     tt_window *w = ww->win;
     bool fs = ww->cfg_fullscreen, mx = ww->cfg_maximized, act = ww->activated;
     if (__builtin_expect(tt_debug, 0)) {
@@ -2560,7 +2590,7 @@ static void xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
     bool inhibit_changed = update_inhibit_locked(ww);
     tt_wl_unlock();
     wl_mark_flush();
-    if (inhibit_changed || activated_now) flush();
+    if (inhibit_changed || activated_now || suspended_changed) flush();
     if (w) tt_user_on_configure(w, report_w, report_h, fs, mx, act, sized, settled);
 }
 const struct xdg_surface_listener tt_wl::xdg_surface_listener = { xdg_configure };

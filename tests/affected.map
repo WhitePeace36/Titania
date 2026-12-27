@@ -18455,3 +18455,15 @@ src/ntdll_proc_rtl.cpp               ^test_fuzz_f5_1440\b
 src/p2_inst_ext.cpp                  ^test_fuzz_f5_1440\b
 src/dnsapi.cpp                       ^test_fuzz_f5_1440\b
 tests/test_fuzz_f5_1440.c            ^test_fuzz_f5_1440\b
+# test_dayz_popup_min_1440: DayZ Launcher minimize shadow unmap/remap, xdg_wm_base v6 SUSPENDED, ShowOwnedPopups, WPF dropdown xdg_popup
+include/user.h                       ^test_dayz_popup_min_1440\b
+src/wayland_internal.h               ^test_dayz_popup_min_1440\b
+src/wayland.cpp                      ^test_dayz_popup_min_1440\b
+src/wayland_popup.cpp                ^test_dayz_popup_min_1440\b
+src/wayland_surface.cpp              ^test_dayz_popup_min_1440\b
+src/wlhints.cpp                      ^test_dayz_popup_min_1440\b
+src/user32_internal.h                ^test_dayz_popup_min_1440\b
+src/user32_window.cpp                ^test_dayz_popup_min_1440\b
+src/user32_geom.cpp                  ^test_dayz_popup_min_1440\b
+src/user32_events.cpp                ^test_dayz_popup_min_1440\b
+tests/test_dayz_popup_min_1440.c     ^test_dayz_popup_min_1440\b

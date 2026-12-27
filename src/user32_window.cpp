@@ -633,6 +633,18 @@ static bool is_owned_shadow_popup(const tt_window *w)
            (w->exstyle & (0x80000u /* WS_EX_LAYERED */ | 0x20u /* WS_EX_TRANSPARENT */)) == (0x80000u | 0x20u) &&
            !(w->exstyle & 0x00040000u /* WS_EX_APPWINDOW */);
 }
+/* Owned borderless no-activate popup (e.g. WPF <Popup>/<ContextMenu>/<ComboBox> dropdown):
+ * routed as a clickable non-grabbing xdg_popup when its owner is visible so Wayland positions it
+ * at exact owner-relative coordinates instead of centering an xdg_toplevel, while activatable
+ * WS_EX_TOOLWINDOW popups (without WS_EX_NOACTIVATE) keep toplevel activation and keyboard focus. */
+static bool is_owned_borderless_popup(const tt_window *w)
+{
+    if (!w || !w->owner || tt_is_child(w) || w->message_only) return false;
+    if (!(w->style & WS_POPUP) || (w->style & 0x00470000u /* WS_DLGFRAME|WS_THICKFRAME|WS_MINIMIZEBOX|WS_MAXIMIZEBOX */)) return false;
+    if (w->exstyle & (0x00040000u /* WS_EX_APPWINDOW */ | 0x00000001u /* WS_EX_DLGMODALFRAME */)) return false;
+    if (!(w->exstyle & 0x08000000u /* WS_EX_NOACTIVATE */)) return false;
+    return !(w->cls && !wcscmp_ci(w->cls->name, (const WCHAR *)u"#32770"));
+}
 static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWORD style, int x, int y, int cx, int cy,
                           HWND parent, HMENU menu, HINSTANCE inst, void *param, bool unicode, bool kind)
 {
@@ -1027,10 +1039,12 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
     bool is_menu   = !wcscmp_ci(cls->name, (const WCHAR *)u"#32768");
     bool is_tip    = !wcscmp_ci(cls->name, (const WCHAR *)u"tooltips_class32");
     bool is_shadow = is_owned_shadow_popup(w);
-    if (!tt_is_child(w) && !w->message_only && (is_menu || is_tip || is_shadow)) {
-        /* a menu, tooltip, or owned click-through shadow popup: an xdg_popup of its owner's surface (menus grab
-         * the input), else drawn into the owner's surface for menus/tooltips (TITANIA_XDG_POPUP=0 forces that).
-         * Menus require a visible owner so hidden-owner tray menus keep the layer-shell/toplevel fallback;
+    bool is_flyout = !is_shadow && is_owned_borderless_popup(w);
+    if (!tt_is_child(w) && !w->message_only && (is_menu || is_tip || is_shadow || is_flyout)) {
+        /* a menu, tooltip, owned click-through shadow popup, or owned borderless flyout/dropdown:
+         * an xdg_popup of its owner's surface (menus grab the input), else drawn into the owner's
+         * surface for menus/tooltips (TITANIA_XDG_POPUP=0 forces that). Menus and flyouts require
+         * a visible owner so hidden-owner tray menus keep the layer-shell/toplevel fallback;
          * tooltips and shadow popups may be created or shown before their owner maps, or inside its WM_CREATE. */
         bool allow_popup = xdg_popup_allowed();
         tt_window *o = (w->owner && tt_window_get(w->owner)) ? tt_window_get(tt_GetAncestor(w->owner, 2 /* GA_ROOT */)) : NULL;
@@ -1045,7 +1059,7 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
             }
         } else if (is_tip && !w->owner && allow_popup && tt_wl_available()) {
             w->wl_popup = true;
-        } else if (o && !is_shadow) {
+        } else if (o && !is_shadow && !is_flyout) {
             w->overlay = o->visible;
         }
     }
@@ -2365,6 +2379,8 @@ static void apply_create_minmax(tt_window *w, int cmd)
     set_window_pos_internal(h, (HWND)0 /* HWND_TOP */, target.left, target.top, target.right - target.left, target.bottom - target.top, sf, false, false);
     if (defer_max && tt_window_get(h) && !w->destroyed && w->maximized && !w->minimized && !w->fullscreen && !rect_covers_monitor(w, &w->rect))
         tt_wl_set_maximized(w->wl, true);
+    if (to_min && !tt_is_child(w) && tt_window_get(h) && !w->destroyed)
+        tt_ShowOwnedPopups(h, FALSE);
 }
 static DWORD g_startup_flags = 0;
 static WORD g_startup_show = 0;
@@ -2432,6 +2448,7 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
         if (!show && was) overlay_uncover(w);
         w->no_redraw = false;
         w->visible = show;
+        if (show) w->hidden_by_owner = false;
         if (!show) w->cfg_maximized = false;
         if (show) w->style |= WS_VISIBLE; else w->style &= ~WS_VISIBLE;
         if (show != was) {
@@ -2455,11 +2472,14 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
                 __atomic_store_n(&w->wl, wl, __ATOMIC_RELEASE);
                 if (wl) tt_devnotify_ensure_watcher();
             }
-        } else if (show && !w->wl_popup && !w->overlay && w->wl && !w->wl_parked &&
-                   is_owned_shadow_popup(w) && xdg_popup_allowed()) {
-            tt_window *o = tt_window_get(w->owner) ? tt_window_get(tt_GetAncestor(w->owner, 2 /* GA_ROOT */)) : NULL;
-            struct tt_wl_window *owl = (o && o != w) ? __atomic_load_n(&o->wl, __ATOMIC_ACQUIRE) : NULL;
-            if (owl && tt_wl_promote_popup(w->wl, owl)) w->wl_popup = true;
+        } else if (show && !w->wl_popup && !w->overlay && w->wl && !w->wl_parked && xdg_popup_allowed()) {
+            bool shadow = is_owned_shadow_popup(w);
+            bool flyout = !shadow && is_owned_borderless_popup(w);
+            if (shadow || flyout) {
+                tt_window *o = tt_window_get(w->owner) ? tt_window_get(tt_GetAncestor(w->owner, 2 /* GA_ROOT */)) : NULL;
+                struct tt_wl_window *owl = (o && o != w) ? __atomic_load_n(&o->wl, __ATOMIC_ACQUIRE) : NULL;
+                if (owl && (shadow || o->visible) && tt_wl_promote_popup(w->wl, owl)) w->wl_popup = true;
+            }
         }
         if (w->wl && !w->wl_parked) {
             if (show) {
@@ -2677,6 +2697,16 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
     if (!tt_window_get(h) || w->destroyed) return was ? 0x18 : FALSE;
     if (defer_max && w->maximized && !w->minimized && !w->fullscreen && !rect_covers_monitor(w, &w->rect))
         tt_wl_set_maximized(w->wl, true);
+    if (w->minimized && !was_min && !tt_is_child(w)) {
+        tt_ShowOwnedPopups(h, FALSE);
+        if (!tt_window_get(h) || w->destroyed) return was ? 0x18 : FALSE;
+    } else if (was_min && !w->minimized) {
+        tt_wl_set_minimized(w->wl, false);
+        if (!tt_is_child(w)) {
+            tt_ShowOwnedPopups(h, TRUE);
+            if (!tt_window_get(h) || w->destroyed) return was ? 0x18 : FALSE;
+        }
+    }
 
     if (w->minimized != was_min)
         window_event(w->minimized ? EVENT_SYSTEM_MINIMIZESTART_ : EVENT_SYSTEM_MINIMIZEEND_, w);

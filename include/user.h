@@ -288,7 +288,7 @@ void  tt_wl_test_refuse_fullscreen(bool on);   /* test hook: the compositor igno
 void  tt_wl_test_ignore_drag(bool on);   /* test hook: the compositor ignores start_drag (no event for the source) */
 bool  tt_wl_test_configure(struct tt_wl_window *ww, int w, int h, int flags);   /* test hook: a compositor configure, once the fullscreen request is answered */
 void  tt_wl_set_maximized(struct tt_wl_window *ww, bool max);
-void  tt_wl_set_minimized(struct tt_wl_window *ww);
+void  tt_wl_set_minimized(struct tt_wl_window *ww, bool minimized = true);
 void  tt_wl_set_decorated(struct tt_wl_window *ww, bool deco);
 void *tt_wl_vulkan_surface(struct tt_wl_window *ww, void **display);   /* returns wl_surface* for VK_KHR_wayland_surface */
 void  tt_wl_vulkan_surface_release(struct tt_wl_window *ww, void *wls);  /* atomic reap-or-gone when VkSurfaceKHR is destroyed */
@@ -367,6 +367,7 @@ bool  tt_wl_test_key(uint32_t evdev, bool down);   /* a key through the xkb stat
 void  tt_wl_test_reenter(struct tt_wl_window *ww);
 void  tt_wl_test_rel_delay(unsigned ms);
 void  tt_wl_test_resizing(struct tt_wl_window *ww, bool resizing);
+int   tt_wl_test_suspended(struct tt_wl_window *ww, int op);
 int   tt_wl_test_frames(struct tt_wl_window *ww, int x, int y, uint32_t *px, RECT *damage, int max);
 int   tt_wl_test_shown(struct tt_wl_window *ww);
 int   tt_wl_test_decorated(struct tt_wl_window *ww);

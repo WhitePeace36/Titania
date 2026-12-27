@@ -1157,7 +1157,7 @@ static void reg_global(void *d, struct wl_registry *r, uint32_t name, const char
     else if (!strcmp(iface, wl_data_device_manager_interface.name)) { wl.data_device_mgr = BIND(wl_data_device_manager_interface, 3); ensure_data_device(); }
     else if (!strcmp(iface, wl_seat_interface.name) && !wl.seat) { wl.seat = BIND(wl_seat_interface, 9); wl_seat_add_listener(wl.seat, &seat_listener, NULL); ensure_idle_note(); }
     else if (!strcmp(iface, ext_idle_notifier_v1_interface.name)) { wl.idle_notifier = BIND(ext_idle_notifier_v1_interface, 2); ensure_idle_note(); }
-    else if (!strcmp(iface, xdg_wm_base_interface.name)) { wl.wm_base = BIND(xdg_wm_base_interface, 5); xdg_wm_base_add_listener(wl.wm_base, &wm_base_listener, NULL); }
+    else if (!strcmp(iface, xdg_wm_base_interface.name)) { wl.wm_base = BIND(xdg_wm_base_interface, 6); xdg_wm_base_add_listener(wl.wm_base, &wm_base_listener, NULL); }
     else if (!strcmp(iface, zxdg_decoration_manager_v1_interface.name)) {
         const char *h = getenv("TITANIA_TEST_HOOKS"), *n = getenv("TITANIA_TEST_NO_DECO_ANSWER");   /* tests: a compositor that never answers */
         wl.test_no_deco_answer = h && h[0] == '1' && n && n[0] == '1';
