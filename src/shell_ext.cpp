@@ -162,6 +162,7 @@ typedef LONG (WINAPI *rck_t)(HANDLE);
 template <class F> static F adv(const char *n) { return (F)tt_builtin_lookup("advapi32", n); }
 #define HKCR_ ((HANDLE)(ULONG_PTR)0x80000000)
 #define HKCU_ ((HANDLE)(ULONG_PTR)0x80000001)
+#define HKLM_ ((HANDLE)(ULONG_PTR)0x80000002)
 /* a string value of root\sub (REG_EXPAND_SZ expanded, as ShellExecute does); false when missing */
 static bool reg_str(HANDLE root, const std::u16string &sub, const char16_t *name, std::u16string *out)
 {
@@ -262,7 +263,7 @@ static bool cr_verb(const std::u16string &cls, const std::u16string &verb, std::
 }
 
 /* what the directives of a verb's command stand for */
-struct ArgCtx { std::u16string file, params, dir; int show; };
+struct ArgCtx { std::u16string file, params, dir, app_path; int show; };
 /* a verb's command with its directives replaced: %1 %0 %L %V %D the file (fully qualified), %2..%9
  * parameters, %* and %~2 the whole parameter string, %~3..%~9 the rest after the previous parameter,
  * %W the working directory, %S the show command, %H 0, %% a percent sign; %I (no item id list)
@@ -455,7 +456,52 @@ static int run_command(SEIW *e, const std::u16string &tpl, const ArgCtx &a, cons
     /* an elevated caller's is in its job (Win11 26100, q1440.start.ShellExecuteEx.runas.*); another caller's: not recorded (JOBT-1), in doubt nobody ends it */
     tt_spawn_no_job = tt_spawn_elevate && !tt_elevated;
     const WCHAR *cwd = (e->lpDirectory && *e->lpDirectory && !a.dir.empty()) ? (const WCHAR *)a.dir.c_str() : nullptr;
-    BOOL ok = k32<cp_t>("CreateProcessW")(nullptr, buf.data(), nullptr, nullptr, FALSE, 0, nullptr, cwd, &si, &pi);
+    std::vector<WCHAR> env_blk;
+    DWORD cflags = 0;
+    void *env_ptr = nullptr;
+    if (!a.app_path.empty()) {
+        auto get_env = k32<WCHAR *(WINAPI *)()>("GetEnvironmentStringsW");
+        auto free_env = k32<BOOL (WINAPI *)(WCHAR *)>("FreeEnvironmentStringsW");
+        if (get_env && free_env) {
+            if (WCHAR *raw_env = get_env()) {
+                bool patched = false;
+                auto append_u16 = [&](const std::u16string &s) {
+                    env_blk.insert(env_blk.end(), (const WCHAR *)s.data(), (const WCHAR *)s.data() + s.size());
+                };
+                for (const WCHAR *p = raw_env; *p; ) {
+                    size_t len = 0;
+                    while (p[len]) len++;
+                    bool is_path = len >= 5 && p[4] == (WCHAR)u'=' &&
+                        tt_downcase16_hot(p[0]) == u'p' && tt_downcase16_hot(p[1]) == u'a' &&
+                        tt_downcase16_hot(p[2]) == u't' && tt_downcase16_hot(p[3]) == u'h';
+                    if (is_path && !patched) {
+                        patched = true;
+                        env_blk.insert(env_blk.end(), p, p + 5);
+                        append_u16(a.app_path);
+                        if (len > 5) {
+                            if (a.app_path.back() != u';') env_blk.push_back((WCHAR)u';');
+                            env_blk.insert(env_blk.end(), p + 5, p + len);
+                        }
+                        env_blk.push_back(0);
+                    } else {
+                        env_blk.insert(env_blk.end(), p, p + len + 1);
+                    }
+                    p += len + 1;
+                }
+                free_env(raw_env);
+                if (!patched) {
+                    static const char16_t kPathEq[] = u"PATH=";
+                    env_blk.insert(env_blk.end(), (const WCHAR *)kPathEq, (const WCHAR *)kPathEq + 5);
+                    append_u16(a.app_path);
+                    env_blk.push_back(0);
+                }
+                env_blk.push_back(0);
+                cflags = 0x400u /* CREATE_UNICODE_ENVIRONMENT */;
+                env_ptr = env_blk.data();
+            }
+        }
+    }
+    BOOL ok = k32<cp_t>("CreateProcessW")(nullptr, buf.data(), nullptr, nullptr, FALSE, cflags, env_ptr, cwd, &si, &pi);
     tt_spawn_no_job = tt_spawn_elevate = false;
     if (!ok) {   /* as documented for ShellExecute(Ex); the other errors of CreateProcess are not */
         const DWORD err = tt_get_last_error();
@@ -482,36 +528,70 @@ static bool add_program_ext(WCHAR *path)
     auto def_ext = TT_BUILTIN_FN("shlwapi", PathFileExistsDefExtW, BOOL, WCHAR *, DWORD);
     return def_ext && def_ext(path, 0x3E /* .com .exe .bat .lnk .cmd */);
 }
+/* App Paths lookup for bare program names: HKCU first when non-elevated, HKLM always (elevated Win11 26100 skips HKCU) */
+static bool resolve_app_path(const std::u16string &file, std::u16string *resolved, std::u16string *path_env)
+{
+    if (file.empty() || file.find_first_of(u"\\/:") != std::u16string::npos) return false;
+    static const char16_t kAppPaths[] = u"Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\";
+    HANDLE roots[2] = { HKLM_, nullptr };
+    int nroots = 1;
+    if (!tt_elevated) { roots[0] = HKCU_; roots[1] = HKLM_; nroots = 2; }
+    bool has_exe = file.size() >= 4 && ieq(file.substr(file.size() - 4), ".exe");
+    for (int ri = 0; ri < nroots; ri++) {
+        for (int pass = 0; pass < (has_exe ? 1 : 2); pass++) {
+            std::u16string sub = std::u16string(kAppPaths) + (pass == 0 ? file : file + u".exe");
+            std::u16string val;
+            if (!reg_str(roots[ri], sub, nullptr, &val)) continue;
+            size_t b = 0, e = val.size();
+            while (b < e && val[b] == u' ') b++;
+            while (e > b && val[e - 1] == u' ') e--;
+            val = val.substr(b, e - b);
+            while (val.size() >= 2 && val.front() == u'"' && val.back() == u'"')
+                val = val.substr(1, val.size() - 2);
+            if (val.empty() || !win_exists(val)) continue;
+            *resolved = std::move(val);
+            if (path_env) {
+                std::u16string p;
+                if (reg_str(roots[ri], sub, u"Path", &p) && !p.empty()) *path_env = std::move(p);
+            }
+            return true;
+        }
+    }
+    return false;
+}
 /* the file a name means: in lpDirectory, else the current directory; a bare name without
  * extension is also looked for as a program on the search path (review F8); nothing found: the same
- * two places with a program's extension */
-static std::u16string resolve_file(const std::u16string &file, const WCHAR *dir)
+ * two places with a program's extension, then App Paths registry keys */
+static std::u16string resolve_file(const std::u16string &file, const WCHAR *dir, std::u16string *app_path_env = nullptr)
 {
     bool abs = (file.size() >= 3 && file[1] == u':' && (file[2] == u'\\' || file[2] == u'/')) || (file.size() >= 1 && (file[0] == u'\\' || file[0] == u'/'));
     typedef DWORD (WINAPI *gfp_t)(LPCWSTR, DWORD, LPWSTR, LPWSTR *);
-    WCHAR buf[1024], in_dir[1024];
+    std::vector<WCHAR> buf(1024), in_dir(1024);
     in_dir[0] = 0;
     if (!abs && dir && *dir) {
         std::u16string d = (const char16_t *)dir;
         if (!d.empty() && d.back() != u'\\' && d.back() != u'/') d += u'\\';
         std::u16string c = d + file;
-        DWORD n = k32<gfp_t>("GetFullPathNameW")((LPCWSTR)c.c_str(), 1024, in_dir, nullptr);
+        DWORD n = k32<gfp_t>("GetFullPathNameW")((LPCWSTR)c.c_str(), 1024, in_dir.data(), nullptr);
         if (!n || n >= 1024) in_dir[0] = 0;
-        else if (win_exists((const char16_t *)in_dir)) return (const char16_t *)in_dir;
+        else if (win_exists((const char16_t *)in_dir.data())) return (const char16_t *)in_dir.data();
     }
-    DWORD n = k32<gfp_t>("GetFullPathNameW")((LPCWSTR)file.c_str(), 1024, buf, nullptr);
-    std::u16string full = n && n < 1024 ? std::u16string((const char16_t *)buf) : file;
+    DWORD n = k32<gfp_t>("GetFullPathNameW")((LPCWSTR)file.c_str(), 1024, buf.data(), nullptr);
+    std::u16string full = n && n < 1024 ? std::u16string((const char16_t *)buf.data()) : file;
     if (win_exists(full)) return full;
     typedef DWORD (WINAPI *sp_t)(LPCWSTR, LPCWSTR, LPCWSTR, DWORD, LPWSTR, LPWSTR *);
     if (!abs && file.find_first_of(u"\\/.") == std::u16string::npos) {
-        n = k32<sp_t>("SearchPathW")(nullptr, (LPCWSTR)file.c_str(), (LPCWSTR)u".exe", 1024, buf, nullptr);
-        if (n && n < 1024) return (const char16_t *)buf;
+        n = k32<sp_t>("SearchPathW")(nullptr, (LPCWSTR)file.c_str(), (LPCWSTR)u".exe", 1024, buf.data(), nullptr);
+        if (n && n < 1024) return (const char16_t *)buf.data();
     }
-    if (in_dir[0] && add_program_ext(in_dir)) return (const char16_t *)in_dir;
-    if (full.size() >= 1024) return full;
-    memcpy(buf, full.c_str(), (full.size() + 1) * sizeof(WCHAR));
-    add_program_ext(buf);
-    return (const char16_t *)buf;
+    if (in_dir[0] && add_program_ext(in_dir.data())) return (const char16_t *)in_dir.data();
+    if (full.size() < 1024) {
+        memcpy(buf.data(), full.c_str(), (full.size() + 1) * sizeof(WCHAR));
+        if (add_program_ext(buf.data())) return (const char16_t *)buf.data();
+    }
+    std::u16string ap;
+    if (!abs && resolve_app_path(file, &ap, app_path_env)) return ap;
+    return full;
 }
 static const char *const program_exts[] = { ".exe", ".com", ".bat", ".cmd", ".msi" };
 /* a class that stands for running the file as a program (review F4: SEE_MASK_CLASSNAME "exefile" ran
@@ -783,7 +863,7 @@ static int shell_execute(SEIW *e, int depth = 0)
     std::u16string cname = cls && !ckey && e->lpClass ? (const char16_t *)e->lpClass : u"";
     std::u16string ext;
     if (!url) {
-        file = resolve_file(file, has_dir ? (const WCHAR *)a.dir.c_str() : nullptr);
+        file = resolve_file(file, has_dir ? (const WCHAR *)a.dir.c_str() : nullptr, &a.app_path);
         /* a quote cannot be in a Windows file name (only a host file on Z: has one): it would end the
          * quoted %1 of a handler's command line (review R3) */
         if (file.find(u'"') != std::u16string::npos || !win_exists(file)) return 2;
@@ -961,6 +1041,17 @@ static HRESULT try_shellexecute_hooks(void *pei, bool wide)
     return final_hr;
 }
 
+/* Win11 26100 (S120-OPEN-15): successful ShellExecuteEx leaves a sticky implicit process MTA alive */
+static bool shell_exec_mta_held;
+static void ensure_shell_exec_mta(void)
+{
+    if (!__atomic_load_n(&shell_exec_mta_held, __ATOMIC_ACQUIRE)) {
+        tt_com_mta_usage(1);
+        if (__atomic_exchange_n(&shell_exec_mta_held, true, __ATOMIC_ACQ_REL))
+            tt_com_mta_usage(-1);
+    }
+}
+
 static WINAPI BOOL tt_ShellExecuteExW(SEIW *e)
 {
     /* a wrong cbSize: ERROR_ACCESS_DENIED, as Windows (audit2 3.5: was ERROR_INVALID_PARAMETER) */
@@ -978,6 +1069,8 @@ static WINAPI BOOL tt_ShellExecuteExW(SEIW *e)
     HRESULT hook_hr = try_shellexecute_hooks(e, true);
     if (hook_hr == S_OK) {
         if ((intptr_t)e->hInstApp <= 32) e->hInstApp = (HINSTANCE)42;
+        ensure_shell_exec_mta();
+        tt_set_last_error(0);
         return TRUE;
     }
     if (hook_hr < 0) {
@@ -994,6 +1087,8 @@ static WINAPI BOOL tt_ShellExecuteExW(SEIW *e)
                           1155 /* ERROR_NO_ASSOCIATION: SE_ERR_ASSOCINCOMPLETE, SE_ERR_NOASSOC */);
         return FALSE;
     }
+    ensure_shell_exec_mta();
+    tt_set_last_error(0);
     return TRUE;
 }
 static WINAPI HINSTANCE tt_ShellExecuteW(HWND h, LPCWSTR op, LPCWSTR file, LPCWSTR par, LPCWSTR dir, int show)
@@ -1022,6 +1117,8 @@ static WINAPI BOOL tt_ShellExecuteExA(SEIA *a)
     HRESULT hook_hr = try_shellexecute_hooks(a, false);
     if (hook_hr == S_OK) {
         if ((intptr_t)a->hInstApp <= 32) a->hInstApp = (HINSTANCE)42;
+        ensure_shell_exec_mta();
+        tt_set_last_error(0);
         return TRUE;
     }
     if (hook_hr < 0) {

@@ -215,11 +215,13 @@ static WINAPI INT tt_SysReAllocStringLen(BSTR *old, const WCHAR *s, UINT n)
     /* s may point into *old: Windows reallocates in place, so only the old text from s on carries over
      * (SysReAllocStringLen(&b, b, longer) keeps b's text and must not read past it) */
     UINT obytes = *old ? tt_SysStringByteLen(*old) : 0;
-    uintptr_t off = (uintptr_t)s - (uintptr_t)*old;
+    uintptr_t off = s ? (uintptr_t)s - (uintptr_t)*old : 0;
+    bool keep_old = !s && *old;
     bool inside = s && *old && off <= obytes;
-    BSTR b = tt_SysAllocStringLen(inside ? nullptr : s, n);
+    BSTR b = tt_SysAllocStringLen((inside || keep_old) ? nullptr : s, n);
     if (!b) return FALSE;
     if (inside) { size_t avail = obytes - off; memcpy(b, s, (size_t)n * 2 < avail ? (size_t)n * 2 : avail); }
+    else if (keep_old && obytes) { size_t cp = (size_t)n * 2 < obytes ? (size_t)n * 2 : obytes; memcpy(b, *old, cp); }
     tt_SysFreeString(*old); *old = b;
     return TRUE;
 }
@@ -553,7 +555,7 @@ static WINAPI HRESULT variant_copy_ind(VARIANT *dst, const VARIANT *src, bool ne
         return E_INVALIDARG;
     if (!tt_oa_vt_valid(dst->vt)) return DISP_E_BADVARTYPE;
     if (vt == VT_RECORD) { v.vt = VT_RECORD; v.rec = s.rec; return tt_VariantCopy(dst, &v); }
-    if (!s.byref) return E_INVALIDARG;
+    if (!s.byref) return E_FAIL;   /* Win11 26100 (S121-LU-36): NULL VT_BYREF returns E_FAIL, not E_INVALIDARG */
     if (vt == VT_VARIANT) {   /* one level only: Windows refuses a by-ref variant behind a by-ref variant (vartest.c:1143) */
         VARIANT inner;
         if (nested || !tt_peek_copy(&inner, s.pvarVal, sizeof(inner))) return E_INVALIDARG;
@@ -862,9 +864,9 @@ extern "C" WINAPI HRESULT tt_VariantChangeTypeEx(VARIANT *dst, const VARIANT *sr
     /* same-size signed and unsigned integers convert bit for bit (-1 as VT_I1 is 255 as VT_UI1) */
     auto pair = [&](VARTYPE a, VARTYPE b) { return (s.vt == a && vt == b) || (s.vt == b && vt == a); };
     auto is32 = [](VARTYPE t) { return t == VT_I4 || t == VT_UI4 || t == VT_INT || t == VT_UINT; };
-    if (pair(VT_I1, VT_UI1) || pair(VT_I2, VT_UI2) || (is32(s.vt) && is32(vt))) {
+    if (pair(VT_I1, VT_UI1) || pair(VT_I2, VT_UI2) || (is32(s.vt) && is32(vt)) || pair(VT_I8, VT_UI8)) {
         r.llVal = 0;
-        memcpy(&r.llVal, &s.llVal, vt == VT_I1 || vt == VT_UI1 ? 1 : vt == VT_I2 || vt == VT_UI2 ? 2 : 4);
+        memcpy(&r.llVal, &s.llVal, vt == VT_I1 || vt == VT_UI1 ? 1 : vt == VT_I2 || vt == VT_UI2 ? 2 : vt == VT_I8 || vt == VT_UI8 ? 8 : 4);
         vt = VT_EMPTY;
     }
     switch (vt) {

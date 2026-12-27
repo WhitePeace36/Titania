@@ -1128,7 +1128,7 @@ static void test_small(void)
     PropVariantClear(&pv);
     CHECK(!conv(varr, 1200, &pv, NULL) && !conv(vref, 1200, &pv, NULL) && !conv(vel, 1200, &pv, NULL) && pv.vt == VT_EMPTY);
 
-    /* a class moniker: a stream that takes nothing; text longer than Load reads back */
+    /* a class moniker: a stream that takes nothing; >64 KiB extra text round-trips intact */
     IStreamVtbl sv = { 0 };
     IStream st = { &sv };
     IBindCtx *bc = NULL;
@@ -1141,8 +1141,26 @@ static void test_small(void)
     if (mk) { CHECK(FAILED(IMoniker_Save(mk, &st, TRUE))); IMoniker_Release(mk); }
     lstrcpyW(longname, L"clsid:0002dffe-0000-0000-c000-000000000046");
     for (int i = lstrlenW(longname); i < 0x8f00; i++) longname[i] = 'x';
-    mk = NULL;
-    CHECK(FAILED(MkParseDisplayName(bc, longname, &eaten, &mk)) && !mk);
+    longname[0x8f00] = 0;
+    mk = NULL; eaten = 0;
+    CHECK(MkParseDisplayName(bc, longname, &eaten, &mk) == S_OK && eaten == 0x8f00 && mk);
+    if (mk) {
+        IStream *ms = NULL;
+        IMoniker *mk2 = NULL;
+        WCHAR *dn1 = NULL, *dn = NULL;
+        LARGE_INTEGER zero = { 0 };
+        CHECK(IMoniker_GetDisplayName(mk, bc, NULL, &dn1) == S_OK && dn1 && lstrlenW(dn1) >= 0x8f00);
+        CHECK(CreateStreamOnHGlobal(NULL, TRUE, &ms) == S_OK && IMoniker_Save(mk, ms, FALSE) == S_OK);
+        IStream_Seek(ms, zero, STREAM_SEEK_SET, NULL);
+        CHECK(CreateClassMoniker(&IID_NULL, &mk2) == S_OK && IMoniker_Load(mk2, ms) == S_OK);
+        CHECK(IMoniker_GetDisplayName(mk2, bc, NULL, &dn) == S_OK && dn1 && dn && !lstrcmpW(dn1, dn) && !_wcsnicmp(dn, longname, 0x8f00));
+        CHECK(IMoniker_IsEqual(mk, mk2) == S_OK);
+        CoTaskMemFree(dn1);
+        CoTaskMemFree(dn);
+        IMoniker_Release(mk2);
+        IStream_Release(ms);
+        IMoniker_Release(mk);
+    }
     IBindCtx_Release(bc);
 
     /* a bad STATSTG pointer: the fault leaves no lock behind */

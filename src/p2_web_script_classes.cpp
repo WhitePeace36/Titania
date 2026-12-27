@@ -9143,6 +9143,30 @@ static HRESULT script_raise_error(const std::shared_ptr<ScriptRuntimeState> &st,
 constexpr size_t SCRIPT_STR_MAX = (size_t)1 << (sizeof(void *) == 8 ? 28 : 26);   /* characters of a text: more is "Out of memory" */
 constexpr size_t SCRIPT_ELEMS_MAX = 0x7FFFFFFF / sizeof(VARIANT);   /* elements of a VBScript array: more is "Out of memory" */
 constexpr size_t SCRIPT_DIMS_MAX = 60;             /* dimensions of a VBScript array, as documented */
+/* Outlined out of recursive vbs_eval_lines to keep SAFEARRAYBOUND[60] off its stack frame */
+[[gnu::noinline]] static bool script_recreate_empty_sa(const SAFEARRAY *src, SAFEARRAY **out)
+{
+    SAFEARRAY hdr = {};
+    SAFEARRAYBOUND bnds[SCRIPT_DIMS_MAX] = {};
+    if (!probe_safearray_hdr(src, &hdr, bnds, SCRIPT_DIMS_MAX)) return false;
+    const USHORT nd = hdr.cDims;
+    for (USHORT d = 0; d < nd / 2; d++) std::swap(bnds[d], bnds[nd - 1 - d]);
+    auto sac = lookup_fn<SAFEARRAY *(WINAPI *)(VARTYPE, UINT, SAFEARRAYBOUND *)>("oleaut32", "SafeArrayCreate");
+    *out = sac ? sac(VT_VARIANT, nd, bnds) : nullptr;
+    return true;
+}
+[[gnu::noinline]] static bool script_sa_redim_compat(const SAFEARRAY *osa, const SAFEARRAYBOUND *bnds, size_t ndims)
+{
+    SAFEARRAY hdr = {};
+    SAFEARRAYBOUND raw_bnds[SCRIPT_DIMS_MAX] = {};
+    if (!probe_safearray_hdr(osa, &hdr, raw_bnds, SCRIPT_DIMS_MAX) || hdr.cDims != (USHORT)ndims)
+        return false;
+    for (size_t di = 0; di + 1 < ndims; di++) {
+        if (raw_bnds[hdr.cDims - 1 - di].cElements != bnds[di].cElements)
+            return false;
+    }
+    return true;
+}
 constexpr size_t SCRIPT_STACK_KEEP = 32 * 1024;   /* for one level of the interpreter and what it calls */
 constexpr ULONG SCRIPT_NO_LINES = 0xFFFFFFFFu;     /* a text without a place in the source (eval): errors are at the statement that runs it. For script_interrupted: the line JScript is at */
 static HRESULT script_out_of_stack(const std::shared_ptr<ScriptRuntimeState> &st)
@@ -11687,15 +11711,9 @@ struct VbsHostRefs {
                 if (r.arr_kind == 2 && args[r.arg].parray == nullptr) {
                     /* Fixed-size array passed ByRef and Erased inside callee: clear elements while keeping bounds */
                     VARIANT cur_v; tt_VariantInit(&cur_v);
-                    SAFEARRAY hdr = {};
-                    SAFEARRAYBOUND raw_bnds[SCRIPT_DIMS_MAX] = {};
+                    SAFEARRAY *sa = nullptr;
                     if (r.owner->ptr->get_member(r.name, &cur_v) && (cur_v.vt & VT_ARRAY) &&
-                        probe_safearray_hdr(cur_v.parray, &hdr, raw_bnds, SCRIPT_DIMS_MAX)) {
-                        auto sac = lookup_fn<SAFEARRAY *(WINAPI *)(VARTYPE, UINT, SAFEARRAYBOUND *)>("oleaut32", "SafeArrayCreate");
-                        SAFEARRAYBOUND bnds[SCRIPT_DIMS_MAX] = {};
-                        USHORT nd = hdr.cDims;
-                        for (USHORT d = 0; d < nd; d++) bnds[d] = raw_bnds[nd - 1 - d];
-                        SAFEARRAY *sa = sac ? sac(VT_VARIANT, nd, bnds) : nullptr;
+                        script_recreate_empty_sa(cur_v.parray, &sa)) {
                         VARIANT nv; tt_VariantInit(&nv); nv.vt = VT_ARRAY | VT_VARIANT; nv.parray = sa;
                         r.owner->ptr->set_member(r.name, nv, false);
                         tt_VariantClear(&nv);
@@ -23195,19 +23213,11 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
                         if (FAILED(ehr)) return ehr;
                     } else {
                         VARIANT new_v; tt_VariantInit(&new_v);
-                        SAFEARRAY hdr = {};
-                        SAFEARRAYBOUND raw_bnds[SCRIPT_DIMS_MAX] = {};
-                        if (owner->dim_arr_kind(vn) == 2 && probe_safearray_hdr(av.parray, &hdr, raw_bnds, SCRIPT_DIMS_MAX)) {
-                            auto sac = lookup_fn<SAFEARRAY *(WINAPI *)(VARTYPE, UINT, SAFEARRAYBOUND *)>("oleaut32", "SafeArrayCreate");
-                            const USHORT nd = hdr.cDims;
-                            SAFEARRAYBOUND bnds[SCRIPT_DIMS_MAX] = {};
-                            for (USHORT d = 0; d < nd; d++) bnds[d] = raw_bnds[nd - 1 - d];
-                            SAFEARRAY *sa = sac ? sac(VT_VARIANT, nd, bnds) : nullptr;
-                            new_v.vt = VT_ARRAY | VT_VARIANT;
-                            new_v.parray = sa;
-                        } else {
-                            new_v.vt = VT_ARRAY | VT_VARIANT;
-                            new_v.parray = nullptr;
+                        new_v.vt = VT_ARRAY | VT_VARIANT;
+                        new_v.parray = nullptr;
+                        if (owner->dim_arr_kind(vn) == 2) {
+                            SAFEARRAY *sa = nullptr;
+                            if (script_recreate_empty_sa(av.parray, &sa)) new_v.parray = sa;
                         }
                         tt_VariantClear(&av);
                         owner->set_member(vn, new_v, true);
@@ -23327,14 +23337,7 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
                                 VARIANT oldv; tt_VariantInit(&oldv);
                                 if (redim_owner->get_member(vn, &oldv) && (oldv.vt & VT_ARRAY) && oldv.parray) {
                                     SAFEARRAY *osa = oldv.parray;
-                                    SAFEARRAY hdr = {};
-                                    SAFEARRAYBOUND raw_bnds[SCRIPT_DIMS_MAX] = {};
-                                    bool compat = probe_safearray_hdr(osa, &hdr, raw_bnds, SCRIPT_DIMS_MAX) &&
-                                                  (hdr.cDims == (USHORT)dims.size());
-                                    for (size_t di = 0; compat && di + 1 < dims.size(); di++) {
-                                        if (raw_bnds[hdr.cDims - 1 - di].cElements != bnds[di].cElements)
-                                            compat = false;
-                                    }
+                                    bool compat = script_sa_redim_compat(osa, bnds.data(), dims.size());
                                     if (!compat) {
                                         tt_VariantClear(&oldv);
                                         HRESULT ehr = script_raise_error(st, (HRESULT)0x800A0009u /* MAKE_VBSERROR(9) */,

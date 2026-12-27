@@ -7639,6 +7639,7 @@ run "test_s121_fs_reg_env_1440 (Sweep-121 Wave 1 FS/Reg/Kernel32/Env: S121-OPEN-
 run "test_s120_e_net_cry_1440 (Sweep-120 Wave E S120-OPEN-8/9/10/12 + Sweep-121 Wave 5 S121-OPEN-2/22/37 Win11 26100 net/crypto/loader parity)" "TEST_S120_E_NET_CRY_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_s120_e_net_cry_1440.exe
 run "test_s121_prof_gditext_1440 (Sweep-121: S121-OPEN-1/17/40 INI padded args, lpDefault trailing tab, flush LastError=2 + S121-OPEN-28 DrawText count<-1)" "TEST_S121_PROF_GDITEXT_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_s121_prof_gditext_1440.exe
 run "test_s120_e_u32_com_1440 (Sweep-120 Wave E UI/COM + Sweep-121 COM: S120-OPEN-1/16, S121-OPEN-10/14)" "TEST_S120_E_U32_COM_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_s120_e_u32_com_1440.exe
+run "test_s120_d_ole_re_1440 (Sweep-120 Wave D S120-OPEN-4/5/15, Sweep-121 S121-OPEN-9, SIB-DISP-BYREF-8 RichEdit TOM VT_BYREF)" "TEST_S120_D_OLE_RE_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_s120_d_ole_re_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

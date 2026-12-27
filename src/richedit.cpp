@@ -5140,14 +5140,37 @@ static HRESULT tom_check_iid_null(const GUID &riid)
 
 static bool tom_arg_var(void *dp_void, UINT idx, TomVariant *out)
 {
-    if (!dp_void || !tt_mem_readable(dp_void, sizeof(TomDispParams))) return false;
     TomDispParams dp{};
-    memcpy(&dp, dp_void, sizeof(dp));
+    if (!dp_void || !tt_peek_copy(&dp, dp_void, sizeof(dp))) return false;
     if (dp.cArgs > 256u || idx >= dp.cArgs || !dp.rgvarg) return false;
     size_t total = 0;
-    if (!tt::checked_mul((size_t)dp.cArgs, sizeof(TomVariant), &total) || !tt_mem_readable(dp.rgvarg, total)) return false;
+    if (!tt::checked_mul((size_t)dp.cArgs, sizeof(TomVariant), &total)) return false;
     UINT slot = dp.cArgs - 1u - idx;
-    memcpy(out, dp.rgvarg + slot, sizeof(TomVariant));
+    TomVariant v{};
+    if (!tt_peek_copy(&v, dp.rgvarg + slot, sizeof(TomVariant))) return false;
+    /* Unwrap 1 level of VT_BYREF | VT_VARIANT, then scalar/BSTR VT_BYREF; leave VT_BYREF set on failure so callers return DISP_E_TYPEMISMATCH */
+    if (v.vt == (0x4000u | 12u) /* VT_BYREF | VT_VARIANT */) {
+        TomVariant inner{};
+        if (v.pdispVal && tt_peek_copy(&inner, v.pdispVal, sizeof(inner))) v = inner;
+    }
+    if ((v.vt & 0x4000u) && v.vt != (0x4000u | 12u) && v.pdispVal) {
+        WORD base = (WORD)(v.vt & ~0x4000u);
+        TomVariant d{};
+        d.vt = base;
+        bool ok = false;
+        switch (base) {
+        case 16 /* VT_I1 */: case 17 /* VT_UI1 */: ok = tt_peek_copy(&d.lVal, v.pdispVal, 1); break;
+        case 2 /* VT_I2 */: case 18 /* VT_UI2 */: case 11 /* VT_BOOL */: ok = tt_peek_copy(&d.boolVal, v.pdispVal, 2); break;
+        case 3 /* VT_I4 */: case 19 /* VT_UI4 */: case 22 /* VT_INT */: case 23 /* VT_UINT */: case 4 /* VT_R4 */:
+            ok = tt_peek_copy(&d.lVal, v.pdispVal, 4); break;
+        case 5 /* VT_R8 */: case 20 /* VT_I8 */: case 21 /* VT_UI8 */:
+            ok = tt_peek_copy(&d.llVal, v.pdispVal, 8); break;
+        case 8 /* VT_BSTR */: ok = tt_peek_copy(&d.bstrVal, v.pdispVal, sizeof(WCHAR *)); break;
+        default: break;
+        }
+        if (ok) v = d;
+    }
+    *out = v;
     return true;
 }
 
@@ -5155,8 +5178,11 @@ static bool tom_arg_long(void *dp_void, UINT idx, LONG *out)
 {
     TomVariant v{};
     if (!tom_arg_var(dp_void, idx, &v)) return false;
-    if (v.vt == 3 /* VT_I4 */ || v.vt == 19 /* VT_UI4 */ || v.vt == 22 /* VT_INT */) { *out = v.lVal; return true; }
+    if (v.vt == 3 /* VT_I4 */ || v.vt == 19 /* VT_UI4 */ || v.vt == 22 /* VT_INT */ || v.vt == 23 /* VT_UINT */) { *out = v.lVal; return true; }
     if (v.vt == 2 /* VT_I2 */) { *out = (SHORT)(v.lVal & 0xFFFF); return true; }
+    if (v.vt == 18 /* VT_UI2 */) { *out = (USHORT)(v.lVal & 0xFFFF); return true; }
+    if (v.vt == 16 /* VT_I1 */) { *out = (signed char)(v.lVal & 0xFF); return true; }
+    if (v.vt == 17 /* VT_UI1 */) { *out = (unsigned char)(v.lVal & 0xFF); return true; }
     if (v.vt == 11 /* VT_BOOL */) { *out = v.boolVal ? -1 : 0; return true; }
     if (v.vt == 4 /* VT_R4 */) { *out = (LONG)v.fltVal; return true; }
     if (v.vt == 5 /* VT_R8 */) { *out = (LONG)v.dblVal; return true; }
@@ -5169,9 +5195,34 @@ static bool tom_arg_float(void *dp_void, UINT idx, float *out)
     if (!tom_arg_var(dp_void, idx, &v)) return false;
     if (v.vt == 4 /* VT_R4 */) { *out = v.fltVal; return true; }
     if (v.vt == 5 /* VT_R8 */) { *out = (float)v.dblVal; return true; }
-    if (v.vt == 3 /* VT_I4 */) { *out = (float)v.lVal; return true; }
+    if (v.vt == 3 /* VT_I4 */ || v.vt == 22 /* VT_INT */) { *out = (float)v.lVal; return true; }
+    if (v.vt == 19 /* VT_UI4 */ || v.vt == 23 /* VT_UINT */) { *out = (float)(ULONG)v.lVal; return true; }
     if (v.vt == 2 /* VT_I2 */) { *out = (float)(SHORT)(v.lVal & 0xFFFF); return true; }
+    if (v.vt == 18 /* VT_UI2 */) { *out = (float)(USHORT)(v.lVal & 0xFFFF); return true; }
     return false;
+}
+
+static bool tom_doc_filename(const PROPVARIANT *var, const WCHAR **out)
+{
+    TomVariant v{};
+    if (!var || !tt_peek_copy(&v, var, sizeof(v))) return false;
+    if (v.vt == (0x4000u | 12u) /* VT_BYREF | VT_VARIANT */) {
+        TomVariant inner{};
+        if (!v.pdispVal || !tt_peek_copy(&inner, v.pdispVal, sizeof(inner))) return false;
+        v = inner;
+    }
+    const WCHAR *fname = nullptr;
+    if (v.vt == 8 /* VT_BSTR */) {
+        fname = v.bstrVal;
+    } else if (v.vt == (0x4000u | 8u) /* VT_BYREF | VT_BSTR */) {
+        if (!v.pdispVal || !tt_peek_copy(&fname, v.pdispVal, sizeof(fname))) return false;
+    } else {
+        return false;
+    }
+    WCHAR ch0 = 0;
+    if (!fname || !tt_peek_copy(&ch0, fname, sizeof(ch0)) || !ch0) return false;
+    *out = fname;
+    return true;
 }
 
 static HRESULT tom_ret_long(void *res_void, LONG val)
@@ -7449,16 +7500,8 @@ struct TomDocAdapter final : tt_tom::ITextDocument2Old_ {
     HRESULT WINAPI Open(PROPVARIANT *var, LONG flags, LONG cp) override
     {
         if (!ed) return E_CO_RELEASED;
-        if (!var || !tt_mem_readable(var, sizeof(PROPVARIANT))) return E_INVALIDARG;
         const WCHAR *fname = nullptr;
-        if (var->vt == 8 /* VT_BSTR */) {
-            fname = var->pwszVal;
-        } else if (var->vt == (0x4000 | 8) && var->punkVal && tt_mem_readable(var->punkVal, sizeof(void *))) {
-            fname = *reinterpret_cast<const WCHAR *const *>(var->punkVal);
-        } else {
-            return E_INVALIDARG;
-        }
-        if (!fname || !tt_mem_readable(fname, sizeof(WCHAR)) || !fname[0]) return E_INVALIDARG;
+        if (!tom_doc_filename(var, &fname)) return E_INVALIDARG;
 
         UI("kernel32", CreateFileW, HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE));
         UI("kernel32", ReadFile, BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *));
@@ -7520,16 +7563,8 @@ struct TomDocAdapter final : tt_tom::ITextDocument2Old_ {
     HRESULT WINAPI Save(PROPVARIANT *var, LONG flags, LONG cp) override
     {
         if (!ed) return E_CO_RELEASED;
-        if (!var || !tt_mem_readable(var, sizeof(PROPVARIANT))) return E_INVALIDARG;
         const WCHAR *fname = nullptr;
-        if (var->vt == 8 /* VT_BSTR */) {
-            fname = var->pwszVal;
-        } else if (var->vt == (0x4000 | 8) && var->punkVal && tt_mem_readable(var->punkVal, sizeof(void *))) {
-            fname = *reinterpret_cast<const WCHAR *const *>(var->punkVal);
-        } else {
-            return E_INVALIDARG;
-        }
-        if (!fname || !tt_mem_readable(fname, sizeof(WCHAR)) || !fname[0]) return E_INVALIDARG;
+        if (!tom_doc_filename(var, &fname)) return E_INVALIDARG;
 
         UI("kernel32", CreateFileW, HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE));
         UI("kernel32", WriteFile, BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *));

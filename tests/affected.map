@@ -16742,3 +16742,9 @@ tests/test_s121_prof_gditext_1440.c  ^test_s121_prof_gditext_1440\b
 src/user32_events.cpp              ^test_s120_e_u32_com_1440\b
 src/misc.cpp                       ^test_s120_e_u32_com_1440\b
 tests/test_s120_e_u32_com_1440.c   ^test_s120_e_u32_com_1440\b
+# Sweep-120 Wave D (S120-OPEN-4/5/15), Sweep-121 S121-OPEN-9, SIB-DISP-BYREF-8 (RichEdit TOM), vbs_eval_lines stack frame
+src/shell_ext.cpp               ^test_s120_d_ole_re_1440\b
+src/oleaut32.cpp                ^test_s120_d_ole_re_1440\b
+src/richedit.cpp                ^test_s120_d_ole_re_1440\b
+src/p2_web_script_classes.cpp   ^test_script_limits_1440\b
+tests/test_s120_d_ole_re_1440.c ^test_s120_d_ole_re_1440\b

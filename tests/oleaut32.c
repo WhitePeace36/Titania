@@ -701,18 +701,18 @@ int main(void)
     test_error_info();
     test_wave826();
 
-    /* regression (#23): VariantCopyInd NULL byref and cyclic VT_VARIANT|VT_BYREF must fail cleanly */
+    /* regression (#23) + Win11 26100 (S121-LU-36): NULL VT_BYREF returns E_FAIL, cyclic/NULL-dst return E_INVALIDARG */
     {
         VARIANT dst, vn, cyc1, cyc2;
         VariantInit(&dst);
         VariantInit(&vn); vn.vt = VT_I4 | VT_BYREF; vn.byref = NULL;
-        CHECK(VariantCopyInd(&dst, &vn) == E_INVALIDARG);
+        CHECK(VariantCopyInd(&dst, &vn) == E_FAIL);
         vn.vt = VT_VARIANT | VT_BYREF; vn.pvarVal = NULL;
-        CHECK(VariantCopyInd(&dst, &vn) == E_INVALIDARG);
+        CHECK(VariantCopyInd(&dst, &vn) == E_FAIL);
         vn.vt = VT_BSTR | VT_BYREF; vn.pbstrVal = NULL;
-        CHECK(VariantCopyInd(&dst, &vn) == E_INVALIDARG);
+        CHECK(VariantCopyInd(&dst, &vn) == E_FAIL);
         vn.vt = VT_ARRAY | VT_I4 | VT_BYREF; vn.pparray = NULL;
-        CHECK(VariantCopyInd(&dst, &vn) == E_INVALIDARG);
+        CHECK(VariantCopyInd(&dst, &vn) == E_FAIL);
         VariantInit(&cyc1); cyc1.vt = VT_VARIANT | VT_BYREF; cyc1.pvarVal = &cyc1;
         CHECK(VariantCopyInd(&dst, &cyc1) == E_INVALIDARG);
         CHECK(VariantCopyInd(NULL, &cyc1) == E_INVALIDARG);
