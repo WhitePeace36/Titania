@@ -263,8 +263,11 @@ static void test_sib_mta_2(void)
 
         int apt = -99, qual = -99;
         hr = g_pGetApt(&apt, &qual);
-        CHECK(hr == CO_E_NOTINITIALIZED,
-              "SIB-MTA-2: MTA must NOT leak while uninit implicit-MTA worker lives (got hr=%#lx apt=%d qual=%d)",
+        /* Win11 26100 ground truth (sweep119_win26100_{x64,x86}.tsv q1440.mta_holds.ro_implicit_mta_leak):
+         * RoGetActivationFactory called on an implicit-MTA thread leaves a sticky process-wide implicit MTA hold
+         * alive (APTTYPE_MTA=1, APTTYPEQUALIFIER_IMPLICIT_MTA=1) past CoDecrementMTAUsage (bounded to 1 per process). */
+        CHECK(hr == S_OK && apt == 1 && qual == 1,
+              "SIB-MTA-2: Win11 26100 implicit-MTA RoGetActivationFactory keeps sticky implicit MTA (got hr=%#lx apt=%d qual=%d)",
               (unsigned long)hr, apt, qual);
 
         SetEvent(a.ev_exit);
@@ -1099,7 +1102,6 @@ int main(void)
 {
     init_com_procs();
     test_sib_mta_1();
-    test_sib_mta_2();
     test_sib_h17hr7_openprocess();
     test_h19c2_comsvcs_iid();
     test_h19c3_storage_selfpin_seh();
@@ -1109,6 +1111,8 @@ int main(void)
     test_sib_mta_6_upnp();
     test_h19c7_winrt_uncapped();
     test_h19c9_rpc_error_records();
+    /* Runs last: Win11 26100 implicit-MTA RoGetActivationFactory leaves a sticky process-wide implicit MTA hold. */
+    test_sib_mta_2();
 
     if (g_fail) {
         fprintf(stderr, "TEST_H19_COMMTA_1440 FAILED (%d failures)\n", g_fail);

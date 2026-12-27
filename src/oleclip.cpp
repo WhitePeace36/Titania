@@ -400,7 +400,8 @@ LRESULT WINAPI clip_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     switch (msg) {
     case 0x0305: {                                   /* WM_RENDERFORMAT */
         pthread_mutex_lock(&clip_lock);
-        ClipBox *box = clip_src; if (box) box->pin();
+        ClipBox *box = (clip_wnd == h) ? clip_src : nullptr;
+        if (box) box->pin();
         FORMATETC_ f = { (WORD)wp, nullptr, 1, -1, tymed_for((UINT)wp) };
         for (const auto &e : clip_fmts) if (e.cfFormat == (WORD)wp) { f = e; break; }
         pthread_mutex_unlock(&clip_lock);
@@ -410,7 +411,8 @@ LRESULT WINAPI clip_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     case 0x0306: {                                   /* WM_RENDERALLFORMATS */
         BoxVec<FORMATETC_> fmts;
         pthread_mutex_lock(&clip_lock);
-        ClipBox *box = clip_src; if (box) box->pin();
+        ClipBox *box = (clip_wnd == h) ? clip_src : nullptr;
+        if (box) box->pin();
         if (fmts.v) *fmts.v = clip_fmts;
         pthread_mutex_unlock(&clip_lock);
         if (!box) return 0;
@@ -922,7 +924,8 @@ static WINAPI HRESULT tt_OleFlushClipboard(void)
     if (tls_clip_wnd && GetClipboardOwner_() != tls_clip_wnd) return E_FAIL;
     BoxVec<FORMATETC_> fmts;
     pthread_mutex_lock(&clip_lock);
-    ClipBox *box = clip_src; if (box) box->pin();
+    ClipBox *box = clip_wnd ? clip_src : nullptr;
+    if (box) box->pin();
     if (fmts.v) *fmts.v = clip_fmts;
     HWND w = clip_wnd;
     pthread_mutex_unlock(&clip_lock);
@@ -946,13 +949,14 @@ static WINAPI HRESULT tt_OleFlushClipboard(void)
 }
 static WINAPI HRESULT tt_OleIsCurrentClipboard(IDataObject_ *data)
 {
-    if (!data) return S_FALSE;
+    extern bool tt_ole_initialized(void);
+    if (!data || !tt_ole_initialized()) return S_FALSE;
     pthread_mutex_lock(&clip_lock);
     bool cur = clip_src && clip_src->p == data;
     HWND w = clip_wnd;
     pthread_mutex_unlock(&clip_lock);
     U32(GetClipboardOwner, HWND (WINAPI *)(void));
-    return cur && GetClipboardOwner_() == w ? S_OK : S_FALSE;
+    return cur && w && GetClipboardOwner_() == w ? S_OK : S_FALSE;
 }
 static WINAPI HRESULT tt_OleGetClipboard(IDataObject_ **out)
 {
@@ -993,11 +997,11 @@ void tt_oleclip_apartment_teardown(long apt)
     if (apt == 0 || !tls_clip_wnd) return;
     HWND w = tls_clip_wnd;
     tls_clip_wnd = nullptr;
-    ClipBox *old = nullptr;
+    /* Win11 26100 (sweep119): keep the clipboard IDataObject reference across OleUninitialize/CoUninitialize
+     * while detaching & destroying the STA's hidden clipboard window so future threads never deadlock on it. */
     pthread_mutex_lock(&clip_lock);
-    if (clip_wnd == w) release_src_locked(&old);
+    if (clip_wnd == w) { clip_wnd = nullptr; clip_fmts.clear(); }
     pthread_mutex_unlock(&clip_lock);
-    if (old) old->unpin();
     if (auto dw = api<BOOL (WINAPI *)(HWND)>("user32", "DestroyWindow")) dw(w);
 }
 

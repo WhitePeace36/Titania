@@ -540,17 +540,21 @@ static WINAPI LONG tt_SHGetKnownFolderPath(const GUID *id, DWORD f, HANDLE tok, 
         { { 0x724EF170, 0xA42D, 0x4FEF, { 0x9F, 0x26, 0xB6, 0x0E, 0x84, 0x6F, 0xBA, 0x4F } }, 0x30, NULL, NULL, false, false },   /* AdminTools */
         { { 0xD0384E7D, 0xBAC3, 0x4797, { 0x8F, 0x14, 0xCB, 0xA2, 0x29, 0xB3, 0x92, 0xB5 } }, 0x2F, NULL, NULL, false, false },   /* CommonAdminTools */
         { { 0xB94237E7, 0x57AC, 0x4347, { 0x91, 0x51, 0xB0, 0x8C, 0x6C, 0x32, 0xD1, 0xF7 } }, 0x2D, NULL, NULL, false, false },   /* CommonTemplates */
+        { { 0xDE92C1C7, 0x837F, 0x4F69, { 0xA3, 0xBB, 0x86, 0xE6, 0x31, 0x20, 0x4A, 0x23 } }, -1, "USERPROFILE\\Music\\Playlists", NULL, false, false },                /* Playlists */
+        { { 0x054FAE61, 0x4DD8, 0x4787, { 0x80, 0xB6, 0x09, 0x02, 0x20, 0xC4, 0xB7, 0x00 } }, -1, "LOCALAPPDATA\\Microsoft\\Windows\\GameExplorer", NULL, true, false }, /* GameTasks */
     };
     char p[MAX_PATH * 4], tok_prof[MAX_PATH * 4] = {};
     bool has_tok_prof = shell_token_profile_root(tok, tok_prof, sizeof tok_prof);
-    bool found = false, create = (f & 0x8000 /* KF_FLAG_CREATE */) != 0;
+    bool found = false, create = (f & 0x8000u /* KF_FLAG_CREATE */) != 0;
+    bool dont_verify = (f & 0x4000u /* KF_FLAG_DONT_VERIFY */) != 0;
+    bool def_path = (f & 0x0400u /* KF_FLAG_DEFAULT_PATH */) != 0;
     for (const auto &k : kf) {
         if (memcmp(&k.id, id, sizeof(GUID)) != 0) continue;
         /* Win11 26100 (shell32:shellpath:1990,2001): the X64 program folders are not supported for 32-bit
          * programs on 64-bit Windows: return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND). */
         if (sizeof(void *) == 4 && k.x64_only) return (LONG)0x80070002u;
-        if (k.reg && !has_tok_prof && shell_folder_value(false, k.reg, p, sizeof p)) found = true;
-        else if (k.csidl >= 0) found = folder_path(k.csidl, p, sizeof p, false, nullptr, tok, has_tok_prof ? tok_prof : "");
+        if (k.reg && !def_path && !has_tok_prof && shell_folder_value(false, k.reg, p, sizeof p)) found = true;
+        else if (k.csidl >= 0) found = folder_path(k.csidl, p, sizeof p, def_path, nullptr, tok, has_tok_prof ? tok_prof : "");
         else if (!strncmp(k.path, "USERPROFILE", 11)) {
             if (has_tok_prof) { snprintf(p, sizeof p, "%s%s", tok_prof, k.path + 11); found = true; }
             else { char *v = tt_env_get("USERPROFILE"); if (v) { snprintf(p, sizeof p, "%s%s", v, k.path + 11); free(v); found = true; } }
@@ -558,7 +562,10 @@ static WINAPI LONG tt_SHGetKnownFolderPath(const GUID *id, DWORD f, HANDLE tok, 
             if (has_tok_prof) { snprintf(p, sizeof p, "%s\\AppData\\Local%s", tok_prof, k.path + 12); found = true; }
             else { char *v = tt_env_get("LOCALAPPDATA"); if (v) { snprintf(p, sizeof p, "%s%s", v, k.path + 12); free(v); found = true; } }
         } else { snprintf(p, sizeof p, "%s", k.path); found = true; }
-        if (found && (create || (k.always_create && !has_tok_prof))) ensure_dir(p);
+        if (found) {
+            if (create || k.always_create) ensure_dir(p);
+            if (!dont_verify && !dir_exists_win(p)) return (LONG)0x80070002u; /* HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) */
+        }
         break;
     }
     if (!found) {
@@ -725,7 +732,11 @@ tt::IUnknown *tt_com_current_message_filter(void) { return com_msg_filter; }
 static int mta_users;           /* threads initialised into the MTA (implicit MTA for the others) */
 static int g_com_apt_count;     /* total threads with an active COM apartment (STA + MTA) */
 static bool main_sta_taken;
-static bool com_security_set;   /* CoInitializeSecurity was called; until the process' last apartment ends */
+static bool com_security_set;   /* CoInitializeSecurity was called (or COM marshaling initialized default security); until the process' last apartment ends */
+void tt_com_mark_security_initialized(void)
+{
+    __atomic_store_n(&com_security_set, true, __ATOMIC_RELEASE);
+}
 bool tt_com_has_any_apartment(void)
 {
     return __atomic_load_n(&g_com_apt_count, __ATOMIC_ACQUIRE) > 0 ||
@@ -916,11 +927,18 @@ long tt_com_apartment(void)
     return com_init || orpc_dispatcher_mta || __atomic_load_n(&mta_users, __ATOMIC_ACQUIRE) > 0 ? 0 : -1;
 }
 static __thread bool ro_mta_ref;
+static bool ro_implicit_mta_held;   /* Win11 26100 (sweep119): implicit-MTA RoGetActivationFactory leaves 1 sticky process-wide MTA hold */
 static __thread bool ole_dd_init;   /* drag-drop stays registered on mismatched CoUninitialize() until OleUninitialize() */
 extern "C" bool tt_com_ro_ensure_mta(void)
 {
     if (tt_com_apartment() < 0) return false;
-    if (com_init > 0 && com_apt != APT_MTA && !ro_mta_ref) { ro_mta_ref = true; tt_com_mta_usage(1); }
+    if (com_init > 0) {
+        if (com_apt != APT_MTA && !ro_mta_ref) { ro_mta_ref = true; tt_com_mta_usage(1); }
+    } else if (!__atomic_load_n(&ro_implicit_mta_held, __ATOMIC_ACQUIRE)) {
+        tt_com_mta_usage(1);
+        if (__atomic_exchange_n(&ro_implicit_mta_held, true, __ATOMIC_ACQ_REL))
+            tt_com_mta_usage(-1);
+    }
     return true;
 }
 namespace { void reset_sta_context(); }

@@ -6225,6 +6225,17 @@ public:
     }
 };
 
+static bool g_uia_mta_held;
+static void uia_ensure_mta(void)
+{
+    /* Win11 26100 (sweep119): first CUIAutomation creation brings up and holds the process implicit MTA past Release(). */
+    if (!__atomic_load_n(&g_uia_mta_held, __ATOMIC_ACQUIRE)) {
+        tt_com_mta_usage(1);
+        if (__atomic_exchange_n(&g_uia_mta_held, true, __ATOMIC_ACQ_REL))
+            tt_com_mta_usage(-1);
+    }
+}
+
 HRESULT create_uiautomation(const GUID &iid, void **out)
 {
     if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
@@ -6233,6 +6244,7 @@ HRESULT create_uiautomation(const GUID &iid, void **out)
     if (!obj) return E_OUTOFMEMORY;
     HRESULT hr = obj->QueryInterface(iid, out);
     obj->Release();
+    if (hr >= 0) uia_ensure_mta();
     return hr;
 }
 
@@ -6244,6 +6256,7 @@ HRESULT create_uiautomation8(const GUID &iid, void **out)
     if (!obj) return E_OUTOFMEMORY;
     HRESULT hr = obj->QueryInterface(iid, out);
     obj->Release();
+    if (hr >= 0) uia_ensure_mta();
     return hr;
 }
 

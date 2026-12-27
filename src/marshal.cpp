@@ -18,6 +18,7 @@
 #include "rpc_server_flag.h"
 #include "ndr.h"
 #include "com_server.h"
+extern void tt_com_mark_security_initialized(void);   /* src/misc.cpp */
 #include "util/code_ptr.h"
 #include "util/call_refs.h"
 #include "util/com_box.h"
@@ -1280,6 +1281,7 @@ public:
             hr = write_all(st, &w, sizeof w);
             if (hr >= 0) hr = write_all(st, tail, (ULONG)sizeof tail);
             if (hr < 0) orpc::drop_ref(rd.ref);
+            else tt_com_mark_security_initialized();
             return hr;
         }
         if (apt > 0 && apt == cur_apt) orpc::prepare_apartment();
@@ -1490,6 +1492,7 @@ public:
         delete eg;
         sm_undo.end();
         sm->release_cpp();
+        if (hr >= 0) tt_com_mark_security_initialized();
         return hr;
     }
     HRESULT unmarshal_std_tail(IStream_ *st, const ObjrefHeader &hdr, const GUID &req_iid, void **out)
@@ -1528,7 +1531,11 @@ public:
             if (extra >= sizeof(RemoteData)) {
                 RemoteData rd{};
                 memcpy(&rd, buf.data(), sizeof rd);
-                if (rd.magic == REMOTE_MAGIC) return orpc::import_itf(rd.ref, target_iid, out);
+                if (rd.magic == REMOTE_MAGIC) {
+                    hr = orpc::import_itf(rd.ref, target_iid, out);
+                    if (hr >= 0) tt_com_mark_security_initialized();
+                    return hr;
+                }
             }
             return CO_E_OBJNOTCONNECTED;
         }
@@ -1593,8 +1600,11 @@ public:
         };
         if (!sm) {
             if (!normal) return (was_disconnected && src_apt == dst_apt) ? CO_E_OBJNOTCONNECTED : CO_E_OBJNOTREG;
-            if (src_apt >= 0 && dst_apt >= 0 && src_apt != dst_apt)
-                return make_disconnected_proxy(src_apt, target_iid, out);
+            if (src_apt >= 0 && dst_apt >= 0 && src_apt != dst_apt) {
+                hr = make_disconnected_proxy(src_apt, target_iid, out);
+                if (hr >= 0) tt_com_mark_security_initialized();
+                return hr;
+            }
             return CO_E_OBJNOTCONNECTED;
         }
         if (src_apt == dst_apt) {
@@ -1609,6 +1619,7 @@ public:
             unpin_sm();
             sm_u.end();
             sm->release_cpp();
+            if (hr >= 0) tt_com_mark_security_initialized();
             return hr;
         }
         /* For weak cross-apt unmarshal, take an owned identity ref (keeping the guest object alive)
@@ -1632,6 +1643,7 @@ public:
         if (weak_id_ref) safe_release(weak_id_ref);
         sm_u.end();
         sm->release_cpp();
+        if (hr >= 0) tt_com_mark_security_initialized();
         return hr;
     }
     HRESULT release_std_tail(IStream_ *st, const ObjrefHeader &hdr)
@@ -2951,6 +2963,7 @@ HRESULT tt_marshal_wrap_sta_proxy(tt::IUnknown *obj, const GUID &iid, void **out
     hr = pm->qi(local_iid, out);
     pm->release();
     sm->release_cpp();
+    if (hr >= 0) tt_com_mark_security_initialized();
     return hr;
 }
 
@@ -3639,7 +3652,10 @@ static HRESULT co_marshal_interface_impl(IStream_ *st, const GUID *iid, tt::IUnk
     }
     probe_undo.end();
     if (probe) safe_release(probe);
-    if (hr >= 0) tt_rpc_server_start();
+    if (hr >= 0) {
+        tt_com_mark_security_initialized();
+        tt_rpc_server_start();
+    }
     return hr;
 }
 static WINAPI HRESULT tt_CoMarshalInterface(IStream_ *st, const GUID *iid, tt::IUnknown *unk, DWORD ctx, void *pvctx, DWORD flags)
@@ -3680,6 +3696,7 @@ static WINAPI HRESULT tt_CoUnmarshalInterface(IStream_ *st, const GUID *iid, voi
     }
     m_undo.end();
     safe_release(m);
+    if (hr >= 0) tt_com_mark_security_initialized();
     return hr;
 }
 static WINAPI HRESULT tt_CoReleaseMarshalData(IStream_ *st)

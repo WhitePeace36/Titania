@@ -16580,3 +16580,11 @@ tests/test_s119_wave1_1440.c ^test_s119_wave1_1440\b
 src/util/disp_table.h              ^test_p4story_disp_byref_1440\b
 src/ieframe_webbrowser.cpp         ^test_p4story_disp_byref_1440\b
 tests/test_p4story_disp_byref_1440.c ^test_p4story_disp_byref_1440\b
+
+# test_s119_wave2_1440: Sweep-119 Wave 2 Win11 26100 parity (S119-OPEN-6/8/9/13/14 + RoGetActivationFactory implicit MTA)
+src/uiautomation.cpp                 ^test_s119_wave2_1440\b
+src/misc.cpp                         ^test_s119_wave2_1440\b
+src/marshal.cpp                      ^test_s119_wave2_1440\b
+src/oleclip.cpp                      ^test_s119_wave2_1440\b
+src/user32_events.cpp                ^test_s119_wave2_1440\b
+tests/test_s119_wave2_1440.c         ^test_s119_wave2_1440\b

@@ -17,12 +17,129 @@ LRESULT tt_nc_mouse(HWND h, UINT m, WPARAM wp, LPARAM lp);
 bool tt_nc_syscommand(HWND h, WPARAM wp, LPARAM lp);
 bool tt_nc_key(HWND h, UINT m, WPARAM wp, LPARAM lp);
 void tt_menu_cancel_mode(HWND h);                               /* menu.cpp */
+void tt_menu_paint_bar(HWND h, HDC dc, const RECT &r);
 void tt_scroll_created(HWND h, DWORD style);                    /* scrollbar.cpp */
+void tt_scroll_paint_nc(HWND h, HDC dc, bool whole);
 bool tt_menu_in_mode(void);
 HANDLE tt_ux_dialog_ctlcolor(HWND dlg, UINT msg, HDC hdc, HWND child); /* shell_ext.cpp */
 void tt_wl_sync_gl_children(struct tt_wl_window *ww);
 POINT default_min_track(DWORD style, DWORD ex, const RECT &ins);   /* user32_window.cpp */
 void tool_min_track(DWORD style, DWORD ex, POINT *min);
+[[gnu::noinline]] static LRESULT defwndproc_print(HWND h, tt_window *w, WPARAM wp, LPARAM lp)
+{
+    if (!w) return 0;
+    if (lp & 0x01 /* PRF_CHECKVISIBLE */) {
+        bool vis = true;
+        for (tt_window *p = w; p; p = (p->parent && tt_is_child(p)) ? tt_window_get(p->parent) : nullptr)
+            if (!p->visible) { vis = false; break; }
+        if (!vis) return 0;
+    }
+    typedef int (WINAPI *savedc_t)(HDC);
+    typedef BOOL (WINAPI *restdc_t)(HDC, int);
+    typedef int (WINAPI *icr_t)(HDC, int, int, int, int);
+    typedef BOOL (WINAPI *ovo_t)(HDC, int, int, POINT *);
+    typedef HBRUSH (WINAPI *gscb_t)(int);
+    typedef int (WINAPI *fr_t)(HDC, const RECT *, HBRUSH);
+    typedef BOOL (WINAPI *de_t)(HDC, RECT *, UINT, UINT);
+    static void *s_sd, *s_rd, *s_icr, *s_ovo, *s_gscb, *s_fr, *s_frm, *s_de;
+    auto pSave = (savedc_t)tt_cached_builtin(&s_sd, "gdi32", "SaveDC");
+    auto pRest = (restdc_t)tt_cached_builtin(&s_rd, "gdi32", "RestoreDC");
+    auto pIcr  = (icr_t)tt_cached_builtin(&s_icr, "gdi32", "IntersectClipRect");
+    auto pOvo  = (ovo_t)tt_cached_builtin(&s_ovo, "gdi32", "OffsetViewportOrgEx");
+    struct PrintDcGuard {
+        restdc_t rest;
+        HDC dc;
+        int sv;
+        static void undo(void *p) { auto *g = static_cast<PrintDcGuard *>(p); if (g->sv && g->rest) g->rest(g->dc, g->sv); }
+    };
+    HDC dc = (HDC)wp;
+    RECT wc = tt_rect_load(&w->client);
+    bool do_nc = (lp & 0x02 /* PRF_NONCLIENT */) != 0;
+    if (do_nc && dc) {
+        auto pGscb = (gscb_t)tt_cached_builtin(&s_gscb, "user32", "GetSysColorBrush");
+        auto pFill = (fr_t)tt_cached_builtin(&s_fr, "user32", "FillRect");
+        auto pFrm  = (fr_t)tt_cached_builtin(&s_frm, "user32", "FrameRect");
+        auto pEdge = (de_t)tt_cached_builtin(&s_de, "user32", "DrawEdge");
+        RECT r0 = tt_rect_load(&w->rect);
+        RECT wr = { 0, 0, r0.right - r0.left, r0.bottom - r0.top };
+        if (wr.right > 0 && wr.bottom > 0) {
+            tt_nc_parts n; tt_nc_layout(w, &n);
+            PrintDcGuard ncg = { pRest, dc, pSave ? pSave(dc) : 0 };
+            tt::UnwindUndo nc_undo(&ncg, PrintDcGuard::undo);
+            HBRUSH face = pGscb ? pGscb(15 /* COLOR_BTNFACE */) : nullptr;
+            if (pFill && face) {
+                RECT strips[4] = {
+                    { 0, 0, wr.right, wc.top },
+                    { 0, wc.bottom, wr.right, wr.bottom },
+                    { 0, wc.top, wc.left, wc.bottom },
+                    { wc.right, wc.top, wr.right, wc.bottom },
+                };
+                for (const RECT &s : strips)
+                    if (s.right > s.left && s.bottom > s.top) pFill(dc, &s, face);
+            }
+            if ((w->style & WS_THICKFRAME) || (w->style & WS_DLGFRAME) || (w->exstyle & 0x1 /* WS_EX_DLGMODALFRAME */)) {
+                RECT er = wr;
+                if (pEdge) pEdge(dc, &er, 0x5 /* EDGE_RAISED */, 0xF /* BF_RECT */);
+            } else if (w->style & WS_BORDER) {
+                HBRUSH wfr = pGscb ? pGscb(6 /* COLOR_WINDOWFRAME */) : nullptr;
+                if (pFrm && wfr) pFrm(dc, &wr, wfr);
+            }
+            RECT cap = n.caption;
+            if (cap.right <= cap.left && !tt_is_child(w) && ((w->style & WS_CAPTION) == WS_CAPTION) &&
+                n.frame.top > n.border && !w->fullscreen && !__atomic_load_n(&w->custom_frame, __ATOMIC_ACQUIRE))
+                cap = { n.border, n.border, wr.right - n.border, n.frame.top };
+            if (cap.right > cap.left && cap.bottom > cap.top && pFill && pGscb) {
+                if (HBRUSH cbr = pGscb(2 /* COLOR_ACTIVECAPTION */)) pFill(dc, &cap, cbr);
+            }
+            if (n.menu.right > n.menu.left && n.menu.bottom > n.menu.top) tt_menu_paint_bar(h, dc, n.menu);
+            if (n.edge.right > n.edge.left && n.edge.bottom > n.edge.top && pEdge) {
+                RECT er = n.edge;
+                pEdge(dc, &er, 0xA /* EDGE_SUNKEN */, 0xF /* BF_RECT */);
+            }
+            if ((n.vscroll.right > n.vscroll.left && n.vscroll.bottom > n.vscroll.top) ||
+                (n.hscroll.right > n.hscroll.left && n.hscroll.bottom > n.hscroll.top))
+                tt_scroll_paint_nc(h, dc, true);
+            if (n.sizebox.right > n.sizebox.left && n.sizebox.bottom > n.sizebox.top && pFill && face)
+                pFill(dc, &n.sizebox, face);
+            nc_undo.end();
+            if (ncg.sv && pRest) pRest(dc, ncg.sv);
+            tt_set_last_error(0);
+        }
+    }
+    bool do_client_pass = (lp & (0x08 /* PRF_ERASEBKGND */ | 0x04 /* PRF_CLIENT */ | 0x10 /* PRF_CHILDREN */)) != 0;
+    if (do_client_pass) {
+        PrintDcGuard clg = { pRest, dc, (do_nc && dc && pSave) ? pSave(dc) : 0 };
+        tt::UnwindUndo cl_undo(&clg, PrintDcGuard::undo);
+        if (do_nc && dc) {
+            if (pIcr) pIcr(dc, wc.left, wc.top, wc.right, wc.bottom);
+            if (pOvo && (wc.left || wc.top)) pOvo(dc, wc.left, wc.top, nullptr);
+        }
+        if (lp & 0x08 /* PRF_ERASEBKGND */) send_message(h, WM_ERASEBKGND, wp, 0);
+        if (lp & 0x04 /* PRF_CLIENT */) send_message(h, 0x0318 /* WM_PRINTCLIENT */, wp, lp);
+        if ((lp & (0x10 /* PRF_CHILDREN */ | 0x04 /* PRF_CLIENT */)) == (0x10 | 0x04)) {
+            std::vector<HWND> kids;
+            pthread_mutex_lock(&win_lock);
+            sorted_children(h, kids);
+            pthread_mutex_unlock(&win_lock);
+            for (int i = (int)kids.size() - 1; i >= 0; i--) {
+                tt_window *cw = tt_window_get(kids[i]);
+                if (!cw || cw->destroyed || !(cw->style & WS_VISIBLE)) continue;
+                RECT cr = cw->rect;
+                PrintDcGuard kg = { pRest, dc, pSave ? pSave(dc) : 0 };
+                tt::UnwindUndo k_undo(&kg, PrintDcGuard::undo);
+                if (pIcr) pIcr(dc, cr.left, cr.top, cr.right, cr.bottom);
+                if (pOvo) pOvo(dc, cr.left, cr.top, nullptr);
+                send_message(kids[i], 0x0317 /* WM_PRINT */, wp, 0x02 | 0x04 | 0x08 | 0x10);
+                k_undo.end();
+                if (kg.sv && pRest) pRest(dc, kg.sv);
+            }
+        }
+        cl_undo.end();
+        if (clg.sv && pRest) pRest(dc, clg.sv);
+    }
+    return 1;
+}
+
 static struct tt_wl_window *gl_ancestor_wl(tt_window *w)
 {
     for (int d = 0; w && !w->wl && w->parent && d < 64; d++) w = tt_window_get(w->parent);
@@ -606,44 +723,7 @@ static WINAPI __attribute__((noinline)) LRESULT def_wndproc_w_slow(HWND h, UINT 
     }
     case 0x0240 /* WM_TOUCH */: pointer_defwndproc_touch(lp); return 0;
     case 0x024B /* WM_POINTERACTIVATE */: return 1 /* PA_ACTIVATE */;
-    case 0x0317 /* WM_PRINT */: {
-        if (!w) return 0;
-        if (lp & 0x01 /* PRF_CHECKVISIBLE */) {
-            bool vis = true;
-            for (tt_window *p = w; p; p = (p->parent && tt_is_child(p)) ? tt_window_get(p->parent) : nullptr)
-                if (!p->visible) { vis = false; break; }
-            if (!vis) return 0;
-        }
-        if (lp & 0x08 /* PRF_ERASEBKGND */) send_message(h, WM_ERASEBKGND, wp, 0);
-        if (lp & 0x04 /* PRF_CLIENT */) send_message(h, 0x0318 /* WM_PRINTCLIENT */, wp, lp);
-        if ((lp & (0x10 /* PRF_CHILDREN */ | 0x04 /* PRF_CLIENT */)) == (0x10 | 0x04)) {
-            typedef int (WINAPI *savedc_t)(HDC);
-            typedef BOOL (WINAPI *restdc_t)(HDC, int);
-            typedef int (WINAPI *icr_t)(HDC, int, int, int, int);
-            typedef BOOL (WINAPI *ovo_t)(HDC, int, int, POINT *);
-            static void *s_sd, *s_rd, *s_icr, *s_ovo;
-            auto pSave = (savedc_t)tt_cached_builtin(&s_sd, "gdi32", "SaveDC");
-            auto pRest = (restdc_t)tt_cached_builtin(&s_rd, "gdi32", "RestoreDC");
-            auto pIcr  = (icr_t)tt_cached_builtin(&s_icr, "gdi32", "IntersectClipRect");
-            auto pOvo  = (ovo_t)tt_cached_builtin(&s_ovo, "gdi32", "OffsetViewportOrgEx");
-            std::vector<HWND> kids;
-            pthread_mutex_lock(&win_lock);
-            sorted_children(h, kids);
-            pthread_mutex_unlock(&win_lock);
-            HDC dc = (HDC)wp;
-            for (int i = (int)kids.size() - 1; i >= 0; i--) {
-                tt_window *cw = tt_window_get(kids[i]);
-                if (!cw || cw->destroyed || !(cw->style & WS_VISIBLE)) continue;
-                RECT cr = cw->rect;
-                int sv = pSave ? pSave(dc) : 0;
-                if (pIcr) pIcr(dc, cr.left, cr.top, cr.right, cr.bottom);
-                if (pOvo) pOvo(dc, cr.left, cr.top, nullptr);
-                send_message(kids[i], 0x0317 /* WM_PRINT */, wp, 0x02 | 0x04 | 0x08 | 0x10);
-                if (sv && pRest) pRest(dc, sv);
-            }
-        }
-        return 1;
-    }
+    case 0x0317 /* WM_PRINT */: return defwndproc_print(h, w, wp, lp);
     case WM_WINDOWPOSCHANGING: {
         if (w && lp && tt_mem_writable((void *)lp, sizeof(WINDOWPOS))) {
             WINDOWPOS *pos = (WINDOWPOS *)lp;
