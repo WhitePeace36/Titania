@@ -16950,6 +16950,7 @@ tests/test_h20_s3_ui_p0_1440.c       ^test_h20_s3_ui_p0_1440\b
 # Bug Hunt 20 Slice 5 P0 + P1 (H20-S5-01..17)
 src/httpapi.cpp                      ^test_h20_s5_net_p0_1440\b
 src/ws2_32_ext.cpp                   ^test_h20_s5_net_p0_1440\b
+src/iocp.cpp                         ^test_h20_s5_net_p0_1440\b
 src/lzx.cpp                          ^test_h20_s5_net_p0_1440\b
 src/websocket.cpp                    ^test_h20_s5_net_p0_1440\b
 src/security_objects.cpp             ^test_h20_s5_net_p0_1440\b

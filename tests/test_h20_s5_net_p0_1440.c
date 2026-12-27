@@ -285,6 +285,21 @@ static void WINAPI test_wah_apc_cb(DWORD dwError, DWORD cbTransferred, LPWSAOVER
     InterlockedIncrement(&g_wah_apc_hits);
 }
 
+typedef struct {
+    DWORD (WINAPI *pWait)(HANDLE, HANDLE, LPOVERLAPPED, void *);
+    HANDLE helper;
+    HANDLE nh;
+    OVERLAPPED *ov;
+    DWORD rc;
+} WahThreadExitCtx;
+
+static DWORD WINAPI wah_exit_thread(void *arg)
+{
+    WahThreadExitCtx *c = (WahThreadExitCtx *)arg;
+    c->rc = c->pWait(c->helper, c->nh, c->ov, NULL);
+    return 0;
+}
+
 static void test_wah_notify(void)
 {
     HMODULE h = LoadLibraryA("ws2_32.dll");
@@ -362,6 +377,64 @@ static void test_wah_notify(void)
           g_wah_apc_bytes == 0 && g_wah_apc_ov == &aov,
           "H20-S5-04 APC fired (sr=%lu hits=%ld err=%lu bytes=%lu ov=%p)",
           sr, (long)g_wah_apc_hits, g_wah_apc_err, g_wah_apc_bytes, g_wah_apc_ov);
+
+    /* 2e. CancelIoEx(nh, &ov) cancels pending WahWaitForNotification immediately */
+    OVERLAPPED xov;
+    memset(&xov, 0, sizeof xov);
+    ResetEvent(ev);
+    xov.hEvent = ev;
+    CHECK(pWait(helper, nh, &xov, NULL) == WSA_IO_PENDING, "WahWaitForNotification(CancelIoEx)");
+    CHECK(CancelIoEx(nh, &xov), "H20-S5-04 CancelIoEx(nh, &xov) succeeded (gle=%lu)", GetLastError());
+    CHECK(WaitForSingleObject(ev, 1000) == WAIT_OBJECT_0 && xov.Internal == (ULONG_PTR)0xC0000120u,
+          "H20-S5-04 CancelIoEx completed with STATUS_CANCELLED (int=0x%lx)", (unsigned long)xov.Internal);
+    SetLastError(0);
+    CHECK(!CancelIoEx(nh, &xov) && GetLastError() == ERROR_NOT_FOUND,
+          "H20-S5-04 second CancelIoEx returns ERROR_NOT_FOUND (gle=%lu)", GetLastError());
+
+    /* 2f. CloseHandle(nh2) cancels & drains pending waiter immediately (no late OVERLAPPED overwrite) */
+    HANDLE nh2 = NULL;
+    CHECK(pCreate(helper, &nh2) == 0 && nh2, "WahCreateNotificationHandle(2)");
+    if (nh2) {
+        OVERLAPPED hov;
+        memset(&hov, 0, sizeof hov);
+        ResetEvent(ev);
+        hov.hEvent = ev;
+        CHECK(pWait(helper, nh2, &hov, NULL) == WSA_IO_PENDING, "WahWaitForNotification(CloseHandle)");
+        CHECK(CloseHandle(nh2), "CloseHandle(nh2)");
+        CHECK(WaitForSingleObject(ev, 1000) == WAIT_OBJECT_0 && hov.Internal == (ULONG_PTR)0xC0000120u,
+              "H20-S5-04 CloseHandle(nh2) immediately set STATUS_CANCELLED (int=0x%lx)", (unsigned long)hov.Internal);
+        /* Reuse/canary-fill hov and fire WahNotifyAllProcesses: must NOT touch hov */
+        memset(&hov, 0xA5, sizeof hov);
+        OVERLAPPED canary;
+        memset(&canary, 0xA5, sizeof canary);
+        CHECK(pNotify(helper) == 0, "WahNotifyAllProcesses after CloseHandle");
+        CHECK(memcmp(&hov, &canary, sizeof hov) == 0,
+              "H20-S5-04 no late OVERLAPPED overwrite after CloseHandle(nh2)");
+    }
+
+    /* 2g. Thread-exit cancels & drains pending waiter immediately (no stack/heap UAF) */
+    {
+        OVERLAPPED tov;
+        memset(&tov, 0, sizeof tov);
+        ResetEvent(ev);
+        tov.hEvent = ev;
+        WahThreadExitCtx tctx = { pWait, helper, nh, &tov, 0 };
+        HANDLE th = CreateThread(NULL, 0, wah_exit_thread, &tctx, 0, NULL);
+        CHECK(th != NULL, "CreateThread(wah_exit_thread)");
+        if (th) {
+            CHECK(WaitForSingleObject(th, 5000) == WAIT_OBJECT_0, "wah_exit_thread exited");
+            CloseHandle(th);
+            CHECK(tctx.rc == WSA_IO_PENDING, "wah_exit_thread WahWaitForNotification rc=%lu", tctx.rc);
+            CHECK(WaitForSingleObject(ev, 1000) == WAIT_OBJECT_0 && tov.Internal == (ULONG_PTR)0xC0000120u,
+                  "H20-S5-04 thread exit set STATUS_CANCELLED (int=0x%lx)", (unsigned long)tov.Internal);
+            memset(&tov, 0x5A, sizeof tov);
+            OVERLAPPED canary;
+            memset(&canary, 0x5A, sizeof canary);
+            CHECK(pNotify(helper) == 0, "WahNotifyAllProcesses after thread exit");
+            CHECK(memcmp(&tov, &canary, sizeof tov) == 0,
+                  "H20-S5-04 no late OVERLAPPED overwrite after thread exit");
+        }
+    }
 
     /* 2d. Closing helper cancels pending WahWaitForNotification */
     OVERLAPPED cov;
