@@ -674,6 +674,42 @@ struct OdbcDriver {
     SQLRETURN (WINAPI *pSQLSetDescField)(SQLHDESC, SQLSMALLINT, SQLSMALLINT, SQLPOINTER, SQLINTEGER) = nullptr;
     SQLRETURN (WINAPI *pSQLFreeStmt)(SQLHSTMT, SQLUSMALLINT) = nullptr;
     SQLRETURN (WINAPI *pSQLDescribeCol)(SQLHSTMT, SQLUSMALLINT, SQLCHAR *, SQLSMALLINT, SQLSMALLINT *, SQLSMALLINT *, SQLULEN *, SQLSMALLINT *, SQLSMALLINT *) = nullptr;
+    SQLRETURN (WINAPI *pSQLFetchScroll)(SQLHSTMT, SQLSMALLINT, SQLLEN) = nullptr;
+    SQLRETURN (WINAPI *pSQLExtendedFetch)(SQLHSTMT, SQLUSMALLINT, SQLLEN, SQLULEN *, SQLUSMALLINT *) = nullptr;
+    SQLRETURN (WINAPI *pSQLNumResultCols)(SQLHSTMT, SQLSMALLINT *) = nullptr;
+    SQLRETURN (WINAPI *pSQLNumParams)(SQLHSTMT, SQLSMALLINT *) = nullptr;
+    SQLRETURN (WINAPI *pSQLDescribeParam)(SQLHSTMT, SQLUSMALLINT, SQLSMALLINT *, SQLULEN *, SQLSMALLINT *, SQLSMALLINT *) = nullptr;
+    SQLRETURN (WINAPI *pSQLColAttributeW)(SQLHSTMT, SQLUSMALLINT, SQLUSMALLINT, SQLPOINTER, SQLSMALLINT, SQLSMALLINT *, SQLLEN *) = nullptr;
+    SQLRETURN (WINAPI *pSQLColAttribute)(SQLHSTMT, SQLUSMALLINT, SQLUSMALLINT, SQLPOINTER, SQLSMALLINT, SQLSMALLINT *, SQLLEN *) = nullptr;
+    SQLRETURN (WINAPI *pSQLColAttributesW)(SQLHSTMT, SQLUSMALLINT, SQLUSMALLINT, SQLPOINTER, SQLSMALLINT, SQLSMALLINT *, SQLLEN *) = nullptr;
+    SQLRETURN (WINAPI *pSQLColAttributes)(SQLHSTMT, SQLUSMALLINT, SQLUSMALLINT, SQLPOINTER, SQLSMALLINT, SQLSMALLINT *, SQLLEN *) = nullptr;
+    SQLRETURN (WINAPI *pSQLMoreResults)(SQLHSTMT) = nullptr;
+    SQLRETURN (WINAPI *pSQLParamData)(SQLHSTMT, SQLPOINTER *) = nullptr;
+    SQLRETURN (WINAPI *pSQLPutData)(SQLHSTMT, SQLPOINTER, SQLLEN) = nullptr;
+    SQLRETURN (WINAPI *pSQLSetPos)(SQLHSTMT, SQLSETPOSIROW, SQLUSMALLINT, SQLUSMALLINT) = nullptr;
+    SQLRETURN (WINAPI *pSQLBulkOperations)(SQLHSTMT, SQLSMALLINT) = nullptr;
+    SQLRETURN (WINAPI *pSQLGetTypeInfoW)(SQLHSTMT, SQLSMALLINT) = nullptr;
+    SQLRETURN (WINAPI *pSQLGetTypeInfo)(SQLHSTMT, SQLSMALLINT) = nullptr;
+    SQLRETURN (WINAPI *pSQLTablesW)(SQLHSTMT, SQLWCHAR *, SQLSMALLINT, SQLWCHAR *, SQLSMALLINT, SQLWCHAR *, SQLSMALLINT, SQLWCHAR *, SQLSMALLINT) = nullptr;
+    SQLRETURN (WINAPI *pSQLTables)(SQLHSTMT, SQLCHAR *, SQLSMALLINT, SQLCHAR *, SQLSMALLINT, SQLCHAR *, SQLSMALLINT, SQLCHAR *, SQLSMALLINT) = nullptr;
+    SQLRETURN (WINAPI *pSQLColumnsW)(SQLHSTMT, SQLWCHAR *, SQLSMALLINT, SQLWCHAR *, SQLSMALLINT, SQLWCHAR *, SQLSMALLINT, SQLWCHAR *, SQLSMALLINT) = nullptr;
+    SQLRETURN (WINAPI *pSQLColumns)(SQLHSTMT, SQLCHAR *, SQLSMALLINT, SQLCHAR *, SQLSMALLINT, SQLCHAR *, SQLSMALLINT, SQLCHAR *, SQLSMALLINT) = nullptr;
+    SQLRETURN (WINAPI *pSQLColumnPrivilegesW)(SQLHSTMT, SQLWCHAR *, SQLSMALLINT, SQLWCHAR *, SQLSMALLINT, SQLWCHAR *, SQLSMALLINT, SQLWCHAR *, SQLSMALLINT) = nullptr;
+    SQLRETURN (WINAPI *pSQLColumnPrivileges)(SQLHSTMT, SQLCHAR *, SQLSMALLINT, SQLCHAR *, SQLSMALLINT, SQLCHAR *, SQLSMALLINT, SQLCHAR *, SQLSMALLINT) = nullptr;
+    SQLRETURN (WINAPI *pSQLSpecialColumnsW)(SQLHSTMT, SQLUSMALLINT, SQLWCHAR *, SQLSMALLINT, SQLWCHAR *, SQLSMALLINT, SQLWCHAR *, SQLSMALLINT, SQLUSMALLINT, SQLUSMALLINT) = nullptr;
+    SQLRETURN (WINAPI *pSQLSpecialColumns)(SQLHSTMT, SQLUSMALLINT, SQLCHAR *, SQLSMALLINT, SQLCHAR *, SQLSMALLINT, SQLCHAR *, SQLSMALLINT, SQLUSMALLINT, SQLUSMALLINT) = nullptr;
+    SQLRETURN (WINAPI *pSQLStatisticsW)(SQLHSTMT, SQLWCHAR *, SQLSMALLINT, SQLWCHAR *, SQLSMALLINT, SQLWCHAR *, SQLSMALLINT, SQLUSMALLINT, SQLUSMALLINT) = nullptr;
+    SQLRETURN (WINAPI *pSQLStatistics)(SQLHSTMT, SQLCHAR *, SQLSMALLINT, SQLCHAR *, SQLSMALLINT, SQLCHAR *, SQLSMALLINT, SQLUSMALLINT, SQLUSMALLINT) = nullptr;
+    SQLRETURN (WINAPI *pSQLPrimaryKeysW)(SQLHSTMT, SQLWCHAR *, SQLSMALLINT, SQLWCHAR *, SQLSMALLINT, SQLWCHAR *, SQLSMALLINT) = nullptr;
+    SQLRETURN (WINAPI *pSQLPrimaryKeys)(SQLHSTMT, SQLCHAR *, SQLSMALLINT, SQLCHAR *, SQLSMALLINT, SQLCHAR *, SQLSMALLINT) = nullptr;
+    SQLRETURN (WINAPI *pSQLForeignKeysW)(SQLHSTMT, SQLWCHAR *, SQLSMALLINT, SQLWCHAR *, SQLSMALLINT, SQLWCHAR *, SQLSMALLINT, SQLWCHAR *, SQLSMALLINT, SQLWCHAR *, SQLSMALLINT, SQLWCHAR *, SQLSMALLINT) = nullptr;
+    SQLRETURN (WINAPI *pSQLForeignKeys)(SQLHSTMT, SQLCHAR *, SQLSMALLINT, SQLCHAR *, SQLSMALLINT, SQLCHAR *, SQLSMALLINT, SQLCHAR *, SQLSMALLINT, SQLCHAR *, SQLSMALLINT, SQLCHAR *, SQLSMALLINT) = nullptr;
+    SQLRETURN (WINAPI *pSQLProceduresW)(SQLHSTMT, SQLWCHAR *, SQLSMALLINT, SQLWCHAR *, SQLSMALLINT, SQLWCHAR *, SQLSMALLINT) = nullptr;
+    SQLRETURN (WINAPI *pSQLProcedures)(SQLHSTMT, SQLCHAR *, SQLSMALLINT, SQLCHAR *, SQLSMALLINT, SQLCHAR *, SQLSMALLINT) = nullptr;
+    SQLRETURN (WINAPI *pSQLProcedureColumnsW)(SQLHSTMT, SQLWCHAR *, SQLSMALLINT, SQLWCHAR *, SQLSMALLINT, SQLWCHAR *, SQLSMALLINT, SQLWCHAR *, SQLSMALLINT) = nullptr;
+    SQLRETURN (WINAPI *pSQLProcedureColumns)(SQLHSTMT, SQLCHAR *, SQLSMALLINT, SQLCHAR *, SQLSMALLINT, SQLCHAR *, SQLSMALLINT, SQLCHAR *, SQLSMALLINT) = nullptr;
+    SQLRETURN (WINAPI *pSQLTablePrivilegesW)(SQLHSTMT, SQLWCHAR *, SQLSMALLINT, SQLWCHAR *, SQLSMALLINT, SQLWCHAR *, SQLSMALLINT) = nullptr;
+    SQLRETURN (WINAPI *pSQLTablePrivileges)(SQLHSTMT, SQLCHAR *, SQLSMALLINT, SQLCHAR *, SQLSMALLINT, SQLCHAR *, SQLSMALLINT) = nullptr;
 
     ~OdbcDriver()
     {
@@ -864,6 +900,46 @@ static OdbcDriverRef load_odbc_driver(const std::u16string &dll_path, SQLINTEGER
     load_sym(drv->pSQLSetDescField, "SQLSetDescField");
     load_sym(drv->pSQLFreeStmt, "SQLFreeStmt");
     load_sym(drv->pSQLDescribeCol, "SQLDescribeCol");
+    auto load_sym_a = [&](auto &fn, const char *name_a, const char *name_base) {
+        load_sym(fn, name_a);
+        if (!fn) load_sym(fn, name_base);
+    };
+    load_sym(drv->pSQLFetchScroll, "SQLFetchScroll");
+    load_sym(drv->pSQLExtendedFetch, "SQLExtendedFetch");
+    load_sym(drv->pSQLNumResultCols, "SQLNumResultCols");
+    load_sym(drv->pSQLNumParams, "SQLNumParams");
+    load_sym(drv->pSQLDescribeParam, "SQLDescribeParam");
+    load_sym(drv->pSQLColAttributeW, "SQLColAttributeW");
+    load_sym_a(drv->pSQLColAttribute, "SQLColAttributeA", "SQLColAttribute");
+    load_sym(drv->pSQLColAttributesW, "SQLColAttributesW");
+    load_sym_a(drv->pSQLColAttributes, "SQLColAttributesA", "SQLColAttributes");
+    load_sym(drv->pSQLMoreResults, "SQLMoreResults");
+    load_sym(drv->pSQLParamData, "SQLParamData");
+    load_sym(drv->pSQLPutData, "SQLPutData");
+    load_sym(drv->pSQLSetPos, "SQLSetPos");
+    load_sym(drv->pSQLBulkOperations, "SQLBulkOperations");
+    load_sym(drv->pSQLGetTypeInfoW, "SQLGetTypeInfoW");
+    load_sym_a(drv->pSQLGetTypeInfo, "SQLGetTypeInfoA", "SQLGetTypeInfo");
+    load_sym(drv->pSQLTablesW, "SQLTablesW");
+    load_sym_a(drv->pSQLTables, "SQLTablesA", "SQLTables");
+    load_sym(drv->pSQLColumnsW, "SQLColumnsW");
+    load_sym_a(drv->pSQLColumns, "SQLColumnsA", "SQLColumns");
+    load_sym(drv->pSQLColumnPrivilegesW, "SQLColumnPrivilegesW");
+    load_sym_a(drv->pSQLColumnPrivileges, "SQLColumnPrivilegesA", "SQLColumnPrivileges");
+    load_sym(drv->pSQLSpecialColumnsW, "SQLSpecialColumnsW");
+    load_sym_a(drv->pSQLSpecialColumns, "SQLSpecialColumnsA", "SQLSpecialColumns");
+    load_sym(drv->pSQLStatisticsW, "SQLStatisticsW");
+    load_sym_a(drv->pSQLStatistics, "SQLStatisticsA", "SQLStatistics");
+    load_sym(drv->pSQLPrimaryKeysW, "SQLPrimaryKeysW");
+    load_sym_a(drv->pSQLPrimaryKeys, "SQLPrimaryKeysA", "SQLPrimaryKeys");
+    load_sym(drv->pSQLForeignKeysW, "SQLForeignKeysW");
+    load_sym_a(drv->pSQLForeignKeys, "SQLForeignKeysA", "SQLForeignKeys");
+    load_sym(drv->pSQLProceduresW, "SQLProceduresW");
+    load_sym_a(drv->pSQLProcedures, "SQLProceduresA", "SQLProcedures");
+    load_sym(drv->pSQLProcedureColumnsW, "SQLProcedureColumnsW");
+    load_sym_a(drv->pSQLProcedureColumns, "SQLProcedureColumnsA", "SQLProcedureColumns");
+    load_sym(drv->pSQLTablePrivilegesW, "SQLTablePrivilegesW");
+    load_sym_a(drv->pSQLTablePrivileges, "SQLTablePrivilegesA", "SQLTablePrivileges");
     if (!drv->pSQLAllocHandle || !drv->pSQLFreeHandle) {
         return nullptr;
     }
@@ -3844,14 +3920,81 @@ static WINAPI SQLRETURN tt_SQLFetch(SQLHSTMT hstmt)
     }
     return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
 }
+static SQLRETURN stmt_not_supported(SQLHSTMT hstmt)
+{
+    return push_diag_handle(SQL_HANDLE_STMT_, hstmt, SQL_ERROR_, "IM001", 0,
+                            u"[Microsoft][ODBC Driver Manager] Driver does not support this function");
+}
+
+static bool odbc_opt_w_to_a(tt::CallRefs &refs, const SQLWCHAR *s, SQLSMALLINT len, SQLCHAR **out_p, SQLSMALLINT *out_l)
+{
+    *out_p = nullptr;
+    *out_l = 0;
+    if (!s) return true;
+    std::u16string ws;
+    if (!read_guest_wstr(s, static_cast<int>(len), ws)) return false;
+    std::string a = u16_to_a(ws);
+    char *p = odbc_dup_cstr(a);
+    if (!p) return false;
+    refs.hold(p, free);
+    *out_p = reinterpret_cast<SQLCHAR *>(p);
+    *out_l = static_cast<SQLSMALLINT>(std::min<size_t>(a.size(), 32767));
+    return true;
+}
+
+static bool odbc_opt_a_to_w(tt::CallRefs &refs, const SQLCHAR *s, SQLSMALLINT len, SQLWCHAR **out_p, SQLSMALLINT *out_l)
+{
+    *out_p = nullptr;
+    *out_l = 0;
+    if (!s) return true;
+    std::string a;
+    if (!read_guest_astr(reinterpret_cast<const char *>(s), static_cast<int>(len), a)) return false;
+    std::u16string ws = a_to_u16(a);
+    size_t bytes = 0;
+    if (!tt::checked_mul(ws.size() + 1, sizeof(SQLWCHAR), &bytes)) return false;
+    auto *p = static_cast<SQLWCHAR *>(malloc(bytes));
+    if (!p) return false;
+    if (!ws.empty()) memcpy(p, ws.data(), ws.size() * sizeof(SQLWCHAR));
+    p[ws.size()] = 0;
+    refs.hold(p, free);
+    *out_p = p;
+    *out_l = static_cast<SQLSMALLINT>(std::min<size_t>(ws.size(), 32767));
+    return true;
+}
+
+static bool odbc_col_attr_is_str(SQLUSMALLINT f)
+{
+    switch (f) {
+    case 1: case 14: case 15: case 16: case 17: case 18:
+    case 22: case 23: case 27: case 28: case 29: case 1011:
+        return true;
+    default:
+        return false;
+    }
+}
+
 static WINAPI SQLRETURN tt_SQLFetchScroll(SQLHSTMT hstmt, SQLSMALLINT FetchOrientation, SQLLEN FetchOffset)
 {
-    (void)FetchOrientation; (void)FetchOffset;
+    OdbcDriverRef drv; SQLHANDLE drv_h = nullptr;
+    if (stmt_get_driver(hstmt, drv, drv_h)) {
+        if (!drv->pSQLFetchScroll) return stmt_not_supported(hstmt);
+        tt::UnwindUndo drv_undo(drv.get(), odbc_drv_release_raw);
+        SQLRETURN rc = odbc_call_drv(drv->pSQLFetchScroll, drv_h, FetchOrientation, FetchOffset);
+        drv_undo.end();
+        return rc;
+    }
     return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
 }
 static WINAPI SQLRETURN tt_SQLExtendedFetch(SQLHSTMT hstmt, SQLUSMALLINT fFetchType, SQLLEN irow, SQLULEN *pcrow, SQLUSMALLINT *rgfRowStatus)
 {
-    (void)fFetchType; (void)irow; (void)pcrow; (void)rgfRowStatus;
+    OdbcDriverRef drv; SQLHANDLE drv_h = nullptr;
+    if (stmt_get_driver(hstmt, drv, drv_h)) {
+        if (!drv->pSQLExtendedFetch) return stmt_not_supported(hstmt);
+        tt::UnwindUndo drv_undo(drv.get(), odbc_drv_release_raw);
+        SQLRETURN rc = odbc_call_drv(drv->pSQLExtendedFetch, drv_h, fFetchType, irow, pcrow, rgfRowStatus);
+        drv_undo.end();
+        return rc;
+    }
     return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
 }
 static WINAPI SQLRETURN tt_SQLGetData(SQLHSTMT hstmt, SQLUSMALLINT icol, SQLSMALLINT fCType, SQLPOINTER rgbValue, SQLLEN cbValueMax, SQLLEN *pcbValue)
@@ -3867,6 +4010,14 @@ static WINAPI SQLRETURN tt_SQLGetData(SQLHSTMT hstmt, SQLUSMALLINT icol, SQLSMAL
 }
 static WINAPI SQLRETURN tt_SQLNumResultCols(SQLHSTMT hstmt, SQLSMALLINT *pccol)
 {
+    OdbcDriverRef drv; SQLHANDLE drv_h = nullptr;
+    if (stmt_get_driver(hstmt, drv, drv_h)) {
+        if (!drv->pSQLNumResultCols) return stmt_not_supported(hstmt);
+        tt::UnwindUndo drv_undo(drv.get(), odbc_drv_release_raw);
+        SQLRETURN rc = odbc_call_drv(drv->pSQLNumResultCols, drv_h, pccol);
+        drv_undo.end();
+        return rc;
+    }
     if (pccol && tt_probe_write(pccol, sizeof(SQLSMALLINT))) *pccol = 0;
     return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
 }
@@ -3884,12 +4035,27 @@ static WINAPI SQLRETURN tt_SQLRowCount(SQLHSTMT hstmt, SQLLEN *pcrow)
 }
 static WINAPI SQLRETURN tt_SQLNumParams(SQLHSTMT hstmt, SQLSMALLINT *pcpar)
 {
+    OdbcDriverRef drv; SQLHANDLE drv_h = nullptr;
+    if (stmt_get_driver(hstmt, drv, drv_h)) {
+        if (!drv->pSQLNumParams) return stmt_not_supported(hstmt);
+        tt::UnwindUndo drv_undo(drv.get(), odbc_drv_release_raw);
+        SQLRETURN rc = odbc_call_drv(drv->pSQLNumParams, drv_h, pcpar);
+        drv_undo.end();
+        return rc;
+    }
     if (pcpar && tt_probe_write(pcpar, sizeof(SQLSMALLINT))) *pcpar = 0;
     return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
 }
 static WINAPI SQLRETURN tt_SQLDescribeParam(SQLHSTMT hstmt, SQLUSMALLINT ipar, SQLSMALLINT *pfSqlType, SQLULEN *pcbColDef, SQLSMALLINT *pibScale, SQLSMALLINT *pfNullable)
 {
-    (void)ipar; (void)pfSqlType; (void)pcbColDef; (void)pibScale; (void)pfNullable;
+    OdbcDriverRef drv; SQLHANDLE drv_h = nullptr;
+    if (stmt_get_driver(hstmt, drv, drv_h)) {
+        if (!drv->pSQLDescribeParam) return stmt_not_supported(hstmt);
+        tt::UnwindUndo drv_undo(drv.get(), odbc_drv_release_raw);
+        SQLRETURN rc = odbc_call_drv(drv->pSQLDescribeParam, drv_h, ipar, pfSqlType, pcbColDef, pibScale, pfNullable);
+        drv_undo.end();
+        return rc;
+    }
     return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
 }
 static bool stmt_is_odbc2(SQLHSTMT hstmt)
@@ -3960,12 +4126,90 @@ static WINAPI SQLRETURN tt_SQLDescribeCol(SQLHSTMT hstmt, SQLUSMALLINT icol, SQL
 }
 static WINAPI SQLRETURN tt_SQLColAttributeW(SQLHSTMT hstmt, SQLUSMALLINT icol, SQLUSMALLINT field, SQLPOINTER charAttr, SQLSMALLINT bufLen, SQLSMALLINT *strLen, SQLLEN *numAttr)
 {
-    (void)icol; (void)field; (void)charAttr; (void)bufLen; (void)strLen; (void)numAttr;
+    OdbcDriverRef drv; SQLHANDLE drv_h = nullptr;
+    if (stmt_get_driver(hstmt, drv, drv_h)) {
+        auto fn_w = drv->pSQLColAttributeW ? drv->pSQLColAttributeW : drv->pSQLColAttributesW;
+        if (fn_w) {
+            tt::UnwindUndo drv_undo(drv.get(), odbc_drv_release_raw);
+            SQLRETURN rc = odbc_call_drv(fn_w, drv_h, icol, field, charAttr, bufLen, strLen, numAttr);
+            drv_undo.end();
+            return rc;
+        }
+        auto fn_a = drv->pSQLColAttribute ? drv->pSQLColAttribute : drv->pSQLColAttributes;
+        if (!fn_a) return stmt_not_supported(hstmt);
+        tt::CallRefs refs;
+        bool is_str = odbc_col_attr_is_str(field);
+        size_t acap = (is_str && charAttr && bufLen > 0) ? std::max<size_t>(1, static_cast<size_t>(bufLen) / 2) : 0;
+        char *abuf = acap ? static_cast<char *>(calloc(acap, 1)) : nullptr;
+        if (acap && !abuf) return SQL_ERROR_;
+        if (abuf) refs.hold(abuf, free);
+        SQLSMALLINT alen = 0;
+        tt::UnwindUndo drv_undo(drv.get(), odbc_drv_release_raw);
+        SQLRETURN rc = odbc_call_drv(fn_a, drv_h, icol, field,
+            is_str ? static_cast<SQLPOINTER>(abuf) : charAttr,
+            is_str ? static_cast<SQLSMALLINT>(acap) : bufLen,
+            is_str ? &alen : strLen, numAttr);
+        drv_undo.end();
+        if (is_str && (rc == SQL_SUCCESS_ || rc == SQL_SUCCESS_WITH_INFO_)) {
+            if (abuf && charAttr && bufLen > 0) {
+                size_t bound = (alen > 0) ? std::min<size_t>(static_cast<size_t>(alen), acap) : 0;
+                size_t n = strnlen(abuf, bound);
+                std::u16string w = a_to_u16(std::string(abuf, n));
+                SQLSMALLINT out_chars = 0;
+                write_u16_buf_s16(static_cast<SQLWCHAR *>(charAttr), bufLen / 2, w, &out_chars);
+                if (strLen && tt_probe_write(strLen, sizeof(SQLSMALLINT))) {
+                    size_t req = (alen >= static_cast<SQLSMALLINT>(acap)) ? static_cast<size_t>(alen) : static_cast<size_t>(out_chars);
+                    *strLen = static_cast<SQLSMALLINT>(std::min<size_t>(req * 2, 32766));
+                }
+            } else if (strLen && tt_probe_write(strLen, sizeof(SQLSMALLINT))) {
+                *strLen = static_cast<SQLSMALLINT>(std::min<size_t>(static_cast<size_t>(alen > 0 ? alen : 0) * 2, 32766));
+            }
+        }
+        return rc;
+    }
     return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
 }
 static WINAPI SQLRETURN tt_SQLColAttribute(SQLHSTMT hstmt, SQLUSMALLINT icol, SQLUSMALLINT field, SQLPOINTER charAttr, SQLSMALLINT bufLen, SQLSMALLINT *strLen, SQLLEN *numAttr)
 {
-    (void)icol; (void)field; (void)charAttr; (void)bufLen; (void)strLen; (void)numAttr;
+    OdbcDriverRef drv; SQLHANDLE drv_h = nullptr;
+    if (stmt_get_driver(hstmt, drv, drv_h)) {
+        auto fn_a = drv->pSQLColAttribute ? drv->pSQLColAttribute : drv->pSQLColAttributes;
+        if (fn_a) {
+            tt::UnwindUndo drv_undo(drv.get(), odbc_drv_release_raw);
+            SQLRETURN rc = odbc_call_drv(fn_a, drv_h, icol, field, charAttr, bufLen, strLen, numAttr);
+            drv_undo.end();
+            return rc;
+        }
+        auto fn_w = drv->pSQLColAttributeW ? drv->pSQLColAttributeW : drv->pSQLColAttributesW;
+        if (!fn_w) return stmt_not_supported(hstmt);
+        tt::CallRefs refs;
+        bool is_str = odbc_col_attr_is_str(field);
+        size_t wchars = (is_str && charAttr && bufLen > 0) ? static_cast<size_t>(bufLen) : 0;
+        SQLWCHAR *wbuf = wchars ? static_cast<SQLWCHAR *>(calloc(wchars, sizeof(SQLWCHAR))) : nullptr;
+        if (wchars && !wbuf) return SQL_ERROR_;
+        if (wbuf) refs.hold(wbuf, free);
+        SQLSMALLINT wbytes = 0;
+        tt::UnwindUndo drv_undo(drv.get(), odbc_drv_release_raw);
+        SQLRETURN rc = odbc_call_drv(fn_w, drv_h, icol, field,
+            is_str ? static_cast<SQLPOINTER>(wbuf) : charAttr,
+            is_str ? static_cast<SQLSMALLINT>(std::min<size_t>(wchars * 2, 32766)) : bufLen,
+            is_str ? &wbytes : strLen, numAttr);
+        drv_undo.end();
+        if (is_str && (rc == SQL_SUCCESS_ || rc == SQL_SUCCESS_WITH_INFO_)) {
+            if (wbuf && charAttr && bufLen > 0) {
+                size_t got = (wbytes > 0) ? std::min<size_t>(static_cast<size_t>(wbytes) / 2, wchars) : 0;
+                size_t n = 0;
+                while (n < got && wbuf[n]) n++;
+                std::string a = u16_to_a(std::u16string(reinterpret_cast<const char16_t *>(wbuf), n));
+                write_a_buf_s16(static_cast<SQLCHAR *>(charAttr), bufLen, a, strLen);
+                if (wbytes > 0 && static_cast<size_t>(wbytes) / 2 >= wchars && strLen && tt_probe_write(strLen, sizeof(SQLSMALLINT)))
+                    *strLen = static_cast<SQLSMALLINT>(wbytes / 2);
+            } else if (strLen && tt_probe_write(strLen, sizeof(SQLSMALLINT))) {
+                *strLen = static_cast<SQLSMALLINT>(wbytes > 0 ? wbytes / 2 : 0);
+            }
+        }
+        return rc;
+    }
     return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
 }
 static WINAPI SQLRETURN tt_SQLColAttributesW(SQLHSTMT hstmt, SQLUSMALLINT icol, SQLUSMALLINT fDescType, SQLPOINTER rgbDesc, SQLSMALLINT cbDescMax, SQLSMALLINT *pcbDesc, SQLLEN *pfDesc)
@@ -3976,15 +4220,40 @@ static WINAPI SQLRETURN tt_SQLColAttributes(SQLHSTMT hstmt, SQLUSMALLINT icol, S
 {
     return tt_SQLColAttribute(hstmt, icol, fDescType, rgbDesc, cbDescMax, pcbDesc, pfDesc);
 }
-static WINAPI SQLRETURN tt_SQLMoreResults(SQLHSTMT hstmt) { return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error"); }
+static WINAPI SQLRETURN tt_SQLMoreResults(SQLHSTMT hstmt)
+{
+    OdbcDriverRef drv; SQLHANDLE drv_h = nullptr;
+    if (stmt_get_driver(hstmt, drv, drv_h)) {
+        if (!drv->pSQLMoreResults) return stmt_not_supported(hstmt);
+        tt::UnwindUndo drv_undo(drv.get(), odbc_drv_release_raw);
+        SQLRETURN rc = odbc_call_drv(drv->pSQLMoreResults, drv_h);
+        drv_undo.end();
+        return rc;
+    }
+    return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
+}
 static WINAPI SQLRETURN tt_SQLParamData(SQLHSTMT hstmt, SQLPOINTER *prgbValue)
 {
-    (void)prgbValue;
+    OdbcDriverRef drv; SQLHANDLE drv_h = nullptr;
+    if (stmt_get_driver(hstmt, drv, drv_h)) {
+        if (!drv->pSQLParamData) return stmt_not_supported(hstmt);
+        tt::UnwindUndo drv_undo(drv.get(), odbc_drv_release_raw);
+        SQLRETURN rc = odbc_call_drv(drv->pSQLParamData, drv_h, prgbValue);
+        drv_undo.end();
+        return rc;
+    }
     return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
 }
 static WINAPI SQLRETURN tt_SQLPutData(SQLHSTMT hstmt, SQLPOINTER rgbValue, SQLLEN cbValue)
 {
-    (void)rgbValue; (void)cbValue;
+    OdbcDriverRef drv; SQLHANDLE drv_h = nullptr;
+    if (stmt_get_driver(hstmt, drv, drv_h)) {
+        if (!drv->pSQLPutData) return stmt_not_supported(hstmt);
+        tt::UnwindUndo drv_undo(drv.get(), odbc_drv_release_raw);
+        SQLRETURN rc = odbc_call_drv(drv->pSQLPutData, drv_h, rgbValue, cbValue);
+        drv_undo.end();
+        return rc;
+    }
     return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
 }
 static WINAPI SQLRETURN tt_SQLParamOptions(SQLHSTMT hstmt, SQLULEN crow, SQLULEN *pirow)
@@ -3999,12 +4268,26 @@ static WINAPI SQLRETURN tt_SQLParamOptions(SQLHSTMT hstmt, SQLULEN crow, SQLULEN
 }
 static WINAPI SQLRETURN tt_SQLSetPos(SQLHSTMT hstmt, SQLSETPOSIROW irow, SQLUSMALLINT fOption, SQLUSMALLINT fLock)
 {
-    (void)irow; (void)fOption; (void)fLock;
+    OdbcDriverRef drv; SQLHANDLE drv_h = nullptr;
+    if (stmt_get_driver(hstmt, drv, drv_h)) {
+        if (!drv->pSQLSetPos) return stmt_not_supported(hstmt);
+        tt::UnwindUndo drv_undo(drv.get(), odbc_drv_release_raw);
+        SQLRETURN rc = odbc_call_drv(drv->pSQLSetPos, drv_h, irow, fOption, fLock);
+        drv_undo.end();
+        return rc;
+    }
     return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
 }
 static WINAPI SQLRETURN tt_SQLBulkOperations(SQLHSTMT hstmt, SQLSMALLINT Operation)
 {
-    (void)Operation;
+    OdbcDriverRef drv; SQLHANDLE drv_h = nullptr;
+    if (stmt_get_driver(hstmt, drv, drv_h)) {
+        if (!drv->pSQLBulkOperations) return stmt_not_supported(hstmt);
+        tt::UnwindUndo drv_undo(drv.get(), odbc_drv_release_raw);
+        SQLRETURN rc = odbc_call_drv(drv->pSQLBulkOperations, drv_h, Operation);
+        drv_undo.end();
+        return rc;
+    }
     return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
 }
 static WINAPI SQLRETURN tt_SQLSetScrollOptions(SQLHSTMT hstmt, SQLUSMALLINT fConcurrency, SQLLEN crowKeyset, SQLUSMALLINT crowRowset)
@@ -4022,117 +4305,295 @@ static WINAPI SQLRETURN tt_SQLSetScrollOptions(SQLHSTMT hstmt, SQLUSMALLINT fCon
 /* ---- Catalog Functions (A & W) ---- */
 static WINAPI SQLRETURN tt_SQLGetTypeInfoW(SQLHSTMT hstmt, SQLSMALLINT fSqlType)
 {
-    (void)fSqlType;
+    OdbcDriverRef drv; SQLHANDLE drv_h = nullptr;
+    if (stmt_get_driver(hstmt, drv, drv_h)) {
+        auto fn = drv->pSQLGetTypeInfoW ? drv->pSQLGetTypeInfoW : drv->pSQLGetTypeInfo;
+        if (!fn) return stmt_not_supported(hstmt);
+        tt::UnwindUndo drv_undo(drv.get(), odbc_drv_release_raw);
+        SQLRETURN rc = odbc_call_drv(fn, drv_h, fSqlType);
+        drv_undo.end();
+        return rc;
+    }
     return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
 }
-static WINAPI SQLRETURN tt_SQLGetTypeInfo(SQLHSTMT hstmt, SQLSMALLINT fSqlType) { return tt_SQLGetTypeInfoW(hstmt, fSqlType); }
+static WINAPI SQLRETURN tt_SQLGetTypeInfo(SQLHSTMT hstmt, SQLSMALLINT fSqlType)
+{
+    OdbcDriverRef drv; SQLHANDLE drv_h = nullptr;
+    if (stmt_get_driver(hstmt, drv, drv_h)) {
+        auto fn = drv->pSQLGetTypeInfo ? drv->pSQLGetTypeInfo : drv->pSQLGetTypeInfoW;
+        if (!fn) return stmt_not_supported(hstmt);
+        tt::UnwindUndo drv_undo(drv.get(), odbc_drv_release_raw);
+        SQLRETURN rc = odbc_call_drv(fn, drv_h, fSqlType);
+        drv_undo.end();
+        return rc;
+    }
+    return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
+}
+
+template <typename FnW, typename FnA>
+static SQLRETURN forward_cat4_w(SQLHSTMT hstmt, FnW OdbcDriver::*fw, FnA OdbcDriver::*fa,
+                                SQLWCHAR *a, SQLSMALLINT al, SQLWCHAR *b, SQLSMALLINT bl,
+                                SQLWCHAR *c, SQLSMALLINT cl, SQLWCHAR *d, SQLSMALLINT dl)
+{
+    OdbcDriverRef drv; SQLHANDLE drv_h = nullptr;
+    if (!stmt_get_driver(hstmt, drv, drv_h))
+        return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
+    if (drv.get()->*fw) {
+        tt::UnwindUndo drv_undo(drv.get(), odbc_drv_release_raw);
+        SQLRETURN rc = odbc_call_drv(drv.get()->*fw, drv_h, a, al, b, bl, c, cl, d, dl);
+        drv_undo.end();
+        return rc;
+    }
+    if (!(drv.get()->*fa)) return stmt_not_supported(hstmt);
+    tt::CallRefs refs;
+    SQLCHAR *pa, *pb, *pc, *pd; SQLSMALLINT la, lb, lc, ld;
+    if (!odbc_opt_w_to_a(refs, a, al, &pa, &la) || !odbc_opt_w_to_a(refs, b, bl, &pb, &lb) ||
+        !odbc_opt_w_to_a(refs, c, cl, &pc, &lc) || !odbc_opt_w_to_a(refs, d, dl, &pd, &ld))
+        return SQL_ERROR_;
+    tt::UnwindUndo drv_undo(drv.get(), odbc_drv_release_raw);
+    SQLRETURN rc = odbc_call_drv(drv.get()->*fa, drv_h, pa, la, pb, lb, pc, lc, pd, ld);
+    drv_undo.end();
+    return rc;
+}
+
+template <typename FnW, typename FnA>
+static SQLRETURN forward_cat4_a(SQLHSTMT hstmt, FnW OdbcDriver::*fw, FnA OdbcDriver::*fa,
+                                SQLCHAR *a, SQLSMALLINT al, SQLCHAR *b, SQLSMALLINT bl,
+                                SQLCHAR *c, SQLSMALLINT cl, SQLCHAR *d, SQLSMALLINT dl)
+{
+    OdbcDriverRef drv; SQLHANDLE drv_h = nullptr;
+    if (!stmt_get_driver(hstmt, drv, drv_h))
+        return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
+    if (drv.get()->*fa) {
+        tt::UnwindUndo drv_undo(drv.get(), odbc_drv_release_raw);
+        SQLRETURN rc = odbc_call_drv(drv.get()->*fa, drv_h, a, al, b, bl, c, cl, d, dl);
+        drv_undo.end();
+        return rc;
+    }
+    if (!(drv.get()->*fw)) return stmt_not_supported(hstmt);
+    tt::CallRefs refs;
+    SQLWCHAR *pa, *pb, *pc, *pd; SQLSMALLINT la, lb, lc, ld;
+    if (!odbc_opt_a_to_w(refs, a, al, &pa, &la) || !odbc_opt_a_to_w(refs, b, bl, &pb, &lb) ||
+        !odbc_opt_a_to_w(refs, c, cl, &pc, &lc) || !odbc_opt_a_to_w(refs, d, dl, &pd, &ld))
+        return SQL_ERROR_;
+    tt::UnwindUndo drv_undo(drv.get(), odbc_drv_release_raw);
+    SQLRETURN rc = odbc_call_drv(drv.get()->*fw, drv_h, pa, la, pb, lb, pc, lc, pd, ld);
+    drv_undo.end();
+    return rc;
+}
+
+template <typename FnW, typename FnA>
+static SQLRETURN forward_cat3_w(SQLHSTMT hstmt, FnW OdbcDriver::*fw, FnA OdbcDriver::*fa,
+                                SQLWCHAR *a, SQLSMALLINT al, SQLWCHAR *b, SQLSMALLINT bl, SQLWCHAR *c, SQLSMALLINT cl)
+{
+    OdbcDriverRef drv; SQLHANDLE drv_h = nullptr;
+    if (!stmt_get_driver(hstmt, drv, drv_h))
+        return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
+    if (drv.get()->*fw) {
+        tt::UnwindUndo drv_undo(drv.get(), odbc_drv_release_raw);
+        SQLRETURN rc = odbc_call_drv(drv.get()->*fw, drv_h, a, al, b, bl, c, cl);
+        drv_undo.end();
+        return rc;
+    }
+    if (!(drv.get()->*fa)) return stmt_not_supported(hstmt);
+    tt::CallRefs refs;
+    SQLCHAR *pa, *pb, *pc; SQLSMALLINT la, lb, lc;
+    if (!odbc_opt_w_to_a(refs, a, al, &pa, &la) || !odbc_opt_w_to_a(refs, b, bl, &pb, &lb) ||
+        !odbc_opt_w_to_a(refs, c, cl, &pc, &lc))
+        return SQL_ERROR_;
+    tt::UnwindUndo drv_undo(drv.get(), odbc_drv_release_raw);
+    SQLRETURN rc = odbc_call_drv(drv.get()->*fa, drv_h, pa, la, pb, lb, pc, lc);
+    drv_undo.end();
+    return rc;
+}
+
+template <typename FnW, typename FnA>
+static SQLRETURN forward_cat3_a(SQLHSTMT hstmt, FnW OdbcDriver::*fw, FnA OdbcDriver::*fa,
+                                SQLCHAR *a, SQLSMALLINT al, SQLCHAR *b, SQLSMALLINT bl, SQLCHAR *c, SQLSMALLINT cl)
+{
+    OdbcDriverRef drv; SQLHANDLE drv_h = nullptr;
+    if (!stmt_get_driver(hstmt, drv, drv_h))
+        return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
+    if (drv.get()->*fa) {
+        tt::UnwindUndo drv_undo(drv.get(), odbc_drv_release_raw);
+        SQLRETURN rc = odbc_call_drv(drv.get()->*fa, drv_h, a, al, b, bl, c, cl);
+        drv_undo.end();
+        return rc;
+    }
+    if (!(drv.get()->*fw)) return stmt_not_supported(hstmt);
+    tt::CallRefs refs;
+    SQLWCHAR *pa, *pb, *pc; SQLSMALLINT la, lb, lc;
+    if (!odbc_opt_a_to_w(refs, a, al, &pa, &la) || !odbc_opt_a_to_w(refs, b, bl, &pb, &lb) ||
+        !odbc_opt_a_to_w(refs, c, cl, &pc, &lc))
+        return SQL_ERROR_;
+    tt::UnwindUndo drv_undo(drv.get(), odbc_drv_release_raw);
+    SQLRETURN rc = odbc_call_drv(drv.get()->*fw, drv_h, pa, la, pb, lb, pc, lc);
+    drv_undo.end();
+    return rc;
+}
 
 static WINAPI SQLRETURN tt_SQLTablesW(SQLHSTMT hstmt, SQLWCHAR *cat, SQLSMALLINT catL, SQLWCHAR *sch, SQLSMALLINT schL, SQLWCHAR *tbl, SQLSMALLINT tblL, SQLWCHAR *typ, SQLSMALLINT typL)
-{
-    (void)cat; (void)catL; (void)sch; (void)schL; (void)tbl; (void)tblL; (void)typ; (void)typL;
-    return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
-}
+{ return forward_cat4_w(hstmt, &OdbcDriver::pSQLTablesW, &OdbcDriver::pSQLTables, cat, catL, sch, schL, tbl, tblL, typ, typL); }
 static WINAPI SQLRETURN tt_SQLTables(SQLHSTMT hstmt, SQLCHAR *cat, SQLSMALLINT catL, SQLCHAR *sch, SQLSMALLINT schL, SQLCHAR *tbl, SQLSMALLINT tblL, SQLCHAR *typ, SQLSMALLINT typL)
-{
-    (void)cat; (void)catL; (void)sch; (void)schL; (void)tbl; (void)tblL; (void)typ; (void)typL;
-    return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
-}
+{ return forward_cat4_a(hstmt, &OdbcDriver::pSQLTablesW, &OdbcDriver::pSQLTables, cat, catL, sch, schL, tbl, tblL, typ, typL); }
 static WINAPI SQLRETURN tt_SQLColumnsW(SQLHSTMT hstmt, SQLWCHAR *cat, SQLSMALLINT catL, SQLWCHAR *sch, SQLSMALLINT schL, SQLWCHAR *tbl, SQLSMALLINT tblL, SQLWCHAR *col, SQLSMALLINT colL)
-{
-    (void)cat; (void)catL; (void)sch; (void)schL; (void)tbl; (void)tblL; (void)col; (void)colL;
-    return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
-}
+{ return forward_cat4_w(hstmt, &OdbcDriver::pSQLColumnsW, &OdbcDriver::pSQLColumns, cat, catL, sch, schL, tbl, tblL, col, colL); }
 static WINAPI SQLRETURN tt_SQLColumns(SQLHSTMT hstmt, SQLCHAR *cat, SQLSMALLINT catL, SQLCHAR *sch, SQLSMALLINT schL, SQLCHAR *tbl, SQLSMALLINT tblL, SQLCHAR *col, SQLSMALLINT colL)
-{
-    (void)cat; (void)catL; (void)sch; (void)schL; (void)tbl; (void)tblL; (void)col; (void)colL;
-    return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
-}
+{ return forward_cat4_a(hstmt, &OdbcDriver::pSQLColumnsW, &OdbcDriver::pSQLColumns, cat, catL, sch, schL, tbl, tblL, col, colL); }
 static WINAPI SQLRETURN tt_SQLColumnPrivilegesW(SQLHSTMT hstmt, SQLWCHAR *cat, SQLSMALLINT catL, SQLWCHAR *sch, SQLSMALLINT schL, SQLWCHAR *tbl, SQLSMALLINT tblL, SQLWCHAR *col, SQLSMALLINT colL)
-{
-    (void)cat; (void)catL; (void)sch; (void)schL; (void)tbl; (void)tblL; (void)col; (void)colL;
-    return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
-}
+{ return forward_cat4_w(hstmt, &OdbcDriver::pSQLColumnPrivilegesW, &OdbcDriver::pSQLColumnPrivileges, cat, catL, sch, schL, tbl, tblL, col, colL); }
 static WINAPI SQLRETURN tt_SQLColumnPrivileges(SQLHSTMT hstmt, SQLCHAR *cat, SQLSMALLINT catL, SQLCHAR *sch, SQLSMALLINT schL, SQLCHAR *tbl, SQLSMALLINT tblL, SQLCHAR *col, SQLSMALLINT colL)
-{
-    (void)cat; (void)catL; (void)sch; (void)schL; (void)tbl; (void)tblL; (void)col; (void)colL;
-    return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
-}
+{ return forward_cat4_a(hstmt, &OdbcDriver::pSQLColumnPrivilegesW, &OdbcDriver::pSQLColumnPrivileges, cat, catL, sch, schL, tbl, tblL, col, colL); }
 static WINAPI SQLRETURN tt_SQLSpecialColumnsW(SQLHSTMT hstmt, SQLUSMALLINT idType, SQLWCHAR *cat, SQLSMALLINT catL, SQLWCHAR *sch, SQLSMALLINT schL, SQLWCHAR *tbl, SQLSMALLINT tblL, SQLUSMALLINT scope, SQLUSMALLINT nullable)
 {
-    (void)idType; (void)cat; (void)catL; (void)sch; (void)schL; (void)tbl; (void)tblL; (void)scope; (void)nullable;
-    return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
+    OdbcDriverRef drv; SQLHANDLE drv_h = nullptr;
+    if (!stmt_get_driver(hstmt, drv, drv_h))
+        return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
+    if (drv->pSQLSpecialColumnsW) {
+        tt::UnwindUndo drv_undo(drv.get(), odbc_drv_release_raw);
+        SQLRETURN rc = odbc_call_drv(drv->pSQLSpecialColumnsW, drv_h, idType, cat, catL, sch, schL, tbl, tblL, scope, nullable);
+        drv_undo.end();
+        return rc;
+    }
+    if (!drv->pSQLSpecialColumns) return stmt_not_supported(hstmt);
+    tt::CallRefs refs;
+    SQLCHAR *pa, *pb, *pc; SQLSMALLINT la, lb, lc;
+    if (!odbc_opt_w_to_a(refs, cat, catL, &pa, &la) || !odbc_opt_w_to_a(refs, sch, schL, &pb, &lb) || !odbc_opt_w_to_a(refs, tbl, tblL, &pc, &lc))
+        return SQL_ERROR_;
+    tt::UnwindUndo drv_undo(drv.get(), odbc_drv_release_raw);
+    SQLRETURN rc = odbc_call_drv(drv->pSQLSpecialColumns, drv_h, idType, pa, la, pb, lb, pc, lc, scope, nullable);
+    drv_undo.end();
+    return rc;
 }
 static WINAPI SQLRETURN tt_SQLSpecialColumns(SQLHSTMT hstmt, SQLUSMALLINT idType, SQLCHAR *cat, SQLSMALLINT catL, SQLCHAR *sch, SQLSMALLINT schL, SQLCHAR *tbl, SQLSMALLINT tblL, SQLUSMALLINT scope, SQLUSMALLINT nullable)
 {
-    (void)idType; (void)cat; (void)catL; (void)sch; (void)schL; (void)tbl; (void)tblL; (void)scope; (void)nullable;
-    return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
+    OdbcDriverRef drv; SQLHANDLE drv_h = nullptr;
+    if (!stmt_get_driver(hstmt, drv, drv_h))
+        return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
+    if (drv->pSQLSpecialColumns) {
+        tt::UnwindUndo drv_undo(drv.get(), odbc_drv_release_raw);
+        SQLRETURN rc = odbc_call_drv(drv->pSQLSpecialColumns, drv_h, idType, cat, catL, sch, schL, tbl, tblL, scope, nullable);
+        drv_undo.end();
+        return rc;
+    }
+    if (!drv->pSQLSpecialColumnsW) return stmt_not_supported(hstmt);
+    tt::CallRefs refs;
+    SQLWCHAR *pa, *pb, *pc; SQLSMALLINT la, lb, lc;
+    if (!odbc_opt_a_to_w(refs, cat, catL, &pa, &la) || !odbc_opt_a_to_w(refs, sch, schL, &pb, &lb) || !odbc_opt_a_to_w(refs, tbl, tblL, &pc, &lc))
+        return SQL_ERROR_;
+    tt::UnwindUndo drv_undo(drv.get(), odbc_drv_release_raw);
+    SQLRETURN rc = odbc_call_drv(drv->pSQLSpecialColumnsW, drv_h, idType, pa, la, pb, lb, pc, lc, scope, nullable);
+    drv_undo.end();
+    return rc;
 }
 static WINAPI SQLRETURN tt_SQLStatisticsW(SQLHSTMT hstmt, SQLWCHAR *cat, SQLSMALLINT catL, SQLWCHAR *sch, SQLSMALLINT schL, SQLWCHAR *tbl, SQLSMALLINT tblL, SQLUSMALLINT unique, SQLUSMALLINT reserved)
 {
-    (void)cat; (void)catL; (void)sch; (void)schL; (void)tbl; (void)tblL; (void)unique; (void)reserved;
-    return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
+    OdbcDriverRef drv; SQLHANDLE drv_h = nullptr;
+    if (!stmt_get_driver(hstmt, drv, drv_h))
+        return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
+    if (drv->pSQLStatisticsW) {
+        tt::UnwindUndo drv_undo(drv.get(), odbc_drv_release_raw);
+        SQLRETURN rc = odbc_call_drv(drv->pSQLStatisticsW, drv_h, cat, catL, sch, schL, tbl, tblL, unique, reserved);
+        drv_undo.end();
+        return rc;
+    }
+    if (!drv->pSQLStatistics) return stmt_not_supported(hstmt);
+    tt::CallRefs refs;
+    SQLCHAR *pa, *pb, *pc; SQLSMALLINT la, lb, lc;
+    if (!odbc_opt_w_to_a(refs, cat, catL, &pa, &la) || !odbc_opt_w_to_a(refs, sch, schL, &pb, &lb) || !odbc_opt_w_to_a(refs, tbl, tblL, &pc, &lc))
+        return SQL_ERROR_;
+    tt::UnwindUndo drv_undo(drv.get(), odbc_drv_release_raw);
+    SQLRETURN rc = odbc_call_drv(drv->pSQLStatistics, drv_h, pa, la, pb, lb, pc, lc, unique, reserved);
+    drv_undo.end();
+    return rc;
 }
 static WINAPI SQLRETURN tt_SQLStatistics(SQLHSTMT hstmt, SQLCHAR *cat, SQLSMALLINT catL, SQLCHAR *sch, SQLSMALLINT schL, SQLCHAR *tbl, SQLSMALLINT tblL, SQLUSMALLINT unique, SQLUSMALLINT reserved)
 {
-    (void)cat; (void)catL; (void)sch; (void)schL; (void)tbl; (void)tblL; (void)unique; (void)reserved;
-    return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
+    OdbcDriverRef drv; SQLHANDLE drv_h = nullptr;
+    if (!stmt_get_driver(hstmt, drv, drv_h))
+        return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
+    if (drv->pSQLStatistics) {
+        tt::UnwindUndo drv_undo(drv.get(), odbc_drv_release_raw);
+        SQLRETURN rc = odbc_call_drv(drv->pSQLStatistics, drv_h, cat, catL, sch, schL, tbl, tblL, unique, reserved);
+        drv_undo.end();
+        return rc;
+    }
+    if (!drv->pSQLStatisticsW) return stmt_not_supported(hstmt);
+    tt::CallRefs refs;
+    SQLWCHAR *pa, *pb, *pc; SQLSMALLINT la, lb, lc;
+    if (!odbc_opt_a_to_w(refs, cat, catL, &pa, &la) || !odbc_opt_a_to_w(refs, sch, schL, &pb, &lb) || !odbc_opt_a_to_w(refs, tbl, tblL, &pc, &lc))
+        return SQL_ERROR_;
+    tt::UnwindUndo drv_undo(drv.get(), odbc_drv_release_raw);
+    SQLRETURN rc = odbc_call_drv(drv->pSQLStatisticsW, drv_h, pa, la, pb, lb, pc, lc, unique, reserved);
+    drv_undo.end();
+    return rc;
 }
 static WINAPI SQLRETURN tt_SQLPrimaryKeysW(SQLHSTMT hstmt, SQLWCHAR *cat, SQLSMALLINT catL, SQLWCHAR *sch, SQLSMALLINT schL, SQLWCHAR *tbl, SQLSMALLINT tblL)
-{
-    (void)cat; (void)catL; (void)sch; (void)schL; (void)tbl; (void)tblL;
-    return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
-}
+{ return forward_cat3_w(hstmt, &OdbcDriver::pSQLPrimaryKeysW, &OdbcDriver::pSQLPrimaryKeys, cat, catL, sch, schL, tbl, tblL); }
 static WINAPI SQLRETURN tt_SQLPrimaryKeys(SQLHSTMT hstmt, SQLCHAR *cat, SQLSMALLINT catL, SQLCHAR *sch, SQLSMALLINT schL, SQLCHAR *tbl, SQLSMALLINT tblL)
-{
-    (void)cat; (void)catL; (void)sch; (void)schL; (void)tbl; (void)tblL;
-    return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
-}
+{ return forward_cat3_a(hstmt, &OdbcDriver::pSQLPrimaryKeysW, &OdbcDriver::pSQLPrimaryKeys, cat, catL, sch, schL, tbl, tblL); }
 static WINAPI SQLRETURN tt_SQLForeignKeysW(
     SQLHSTMT hstmt, SQLWCHAR *pkCat, SQLSMALLINT pkCatL, SQLWCHAR *pkSch, SQLSMALLINT pkSchL, SQLWCHAR *pkTbl, SQLSMALLINT pkTblL,
     SQLWCHAR *fkCat, SQLSMALLINT fkCatL, SQLWCHAR *fkSch, SQLSMALLINT fkSchL, SQLWCHAR *fkTbl, SQLSMALLINT fkTblL)
 {
-    (void)pkCat; (void)pkCatL; (void)pkSch; (void)pkSchL; (void)pkTbl; (void)pkTblL;
-    (void)fkCat; (void)fkCatL; (void)fkSch; (void)fkSchL; (void)fkTbl; (void)fkTblL;
-    return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
+    OdbcDriverRef drv; SQLHANDLE drv_h = nullptr;
+    if (!stmt_get_driver(hstmt, drv, drv_h))
+        return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
+    if (drv->pSQLForeignKeysW) {
+        tt::UnwindUndo drv_undo(drv.get(), odbc_drv_release_raw);
+        SQLRETURN rc = odbc_call_drv(drv->pSQLForeignKeysW, drv_h, pkCat, pkCatL, pkSch, pkSchL, pkTbl, pkTblL, fkCat, fkCatL, fkSch, fkSchL, fkTbl, fkTblL);
+        drv_undo.end();
+        return rc;
+    }
+    if (!drv->pSQLForeignKeys) return stmt_not_supported(hstmt);
+    tt::CallRefs refs;
+    SQLCHAR *p1, *p2, *p3, *p4, *p5, *p6; SQLSMALLINT l1, l2, l3, l4, l5, l6;
+    if (!odbc_opt_w_to_a(refs, pkCat, pkCatL, &p1, &l1) || !odbc_opt_w_to_a(refs, pkSch, pkSchL, &p2, &l2) ||
+        !odbc_opt_w_to_a(refs, pkTbl, pkTblL, &p3, &l3) || !odbc_opt_w_to_a(refs, fkCat, fkCatL, &p4, &l4) ||
+        !odbc_opt_w_to_a(refs, fkSch, fkSchL, &p5, &l5) || !odbc_opt_w_to_a(refs, fkTbl, fkTblL, &p6, &l6))
+        return SQL_ERROR_;
+    tt::UnwindUndo drv_undo(drv.get(), odbc_drv_release_raw);
+    SQLRETURN rc = odbc_call_drv(drv->pSQLForeignKeys, drv_h, p1, l1, p2, l2, p3, l3, p4, l4, p5, l5, p6, l6);
+    drv_undo.end();
+    return rc;
 }
 static WINAPI SQLRETURN tt_SQLForeignKeys(
     SQLHSTMT hstmt, SQLCHAR *pkCat, SQLSMALLINT pkCatL, SQLCHAR *pkSch, SQLSMALLINT pkSchL, SQLCHAR *pkTbl, SQLSMALLINT pkTblL,
     SQLCHAR *fkCat, SQLSMALLINT fkCatL, SQLCHAR *fkSch, SQLSMALLINT fkSchL, SQLCHAR *fkTbl, SQLSMALLINT fkTblL)
 {
-    (void)pkCat; (void)pkCatL; (void)pkSch; (void)pkSchL; (void)pkTbl; (void)pkTblL;
-    (void)fkCat; (void)fkCatL; (void)fkSch; (void)fkSchL; (void)fkTbl; (void)fkTblL;
-    return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
+    OdbcDriverRef drv; SQLHANDLE drv_h = nullptr;
+    if (!stmt_get_driver(hstmt, drv, drv_h))
+        return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
+    if (drv->pSQLForeignKeys) {
+        tt::UnwindUndo drv_undo(drv.get(), odbc_drv_release_raw);
+        SQLRETURN rc = odbc_call_drv(drv->pSQLForeignKeys, drv_h, pkCat, pkCatL, pkSch, pkSchL, pkTbl, pkTblL, fkCat, fkCatL, fkSch, fkSchL, fkTbl, fkTblL);
+        drv_undo.end();
+        return rc;
+    }
+    if (!drv->pSQLForeignKeysW) return stmt_not_supported(hstmt);
+    tt::CallRefs refs;
+    SQLWCHAR *p1, *p2, *p3, *p4, *p5, *p6; SQLSMALLINT l1, l2, l3, l4, l5, l6;
+    if (!odbc_opt_a_to_w(refs, pkCat, pkCatL, &p1, &l1) || !odbc_opt_a_to_w(refs, pkSch, pkSchL, &p2, &l2) ||
+        !odbc_opt_a_to_w(refs, pkTbl, pkTblL, &p3, &l3) || !odbc_opt_a_to_w(refs, fkCat, fkCatL, &p4, &l4) ||
+        !odbc_opt_a_to_w(refs, fkSch, fkSchL, &p5, &l5) || !odbc_opt_a_to_w(refs, fkTbl, fkTblL, &p6, &l6))
+        return SQL_ERROR_;
+    tt::UnwindUndo drv_undo(drv.get(), odbc_drv_release_raw);
+    SQLRETURN rc = odbc_call_drv(drv->pSQLForeignKeysW, drv_h, p1, l1, p2, l2, p3, l3, p4, l4, p5, l5, p6, l6);
+    drv_undo.end();
+    return rc;
 }
 static WINAPI SQLRETURN tt_SQLProceduresW(SQLHSTMT hstmt, SQLWCHAR *cat, SQLSMALLINT catL, SQLWCHAR *sch, SQLSMALLINT schL, SQLWCHAR *proc, SQLSMALLINT procL)
-{
-    (void)cat; (void)catL; (void)sch; (void)schL; (void)proc; (void)procL;
-    return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
-}
+{ return forward_cat3_w(hstmt, &OdbcDriver::pSQLProceduresW, &OdbcDriver::pSQLProcedures, cat, catL, sch, schL, proc, procL); }
 static WINAPI SQLRETURN tt_SQLProcedures(SQLHSTMT hstmt, SQLCHAR *cat, SQLSMALLINT catL, SQLCHAR *sch, SQLSMALLINT schL, SQLCHAR *proc, SQLSMALLINT procL)
-{
-    (void)cat; (void)catL; (void)sch; (void)schL; (void)proc; (void)procL;
-    return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
-}
+{ return forward_cat3_a(hstmt, &OdbcDriver::pSQLProceduresW, &OdbcDriver::pSQLProcedures, cat, catL, sch, schL, proc, procL); }
 static WINAPI SQLRETURN tt_SQLProcedureColumnsW(SQLHSTMT hstmt, SQLWCHAR *cat, SQLSMALLINT catL, SQLWCHAR *sch, SQLSMALLINT schL, SQLWCHAR *proc, SQLSMALLINT procL, SQLWCHAR *col, SQLSMALLINT colL)
-{
-    (void)cat; (void)catL; (void)sch; (void)schL; (void)proc; (void)procL; (void)col; (void)colL;
-    return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
-}
+{ return forward_cat4_w(hstmt, &OdbcDriver::pSQLProcedureColumnsW, &OdbcDriver::pSQLProcedureColumns, cat, catL, sch, schL, proc, procL, col, colL); }
 static WINAPI SQLRETURN tt_SQLProcedureColumns(SQLHSTMT hstmt, SQLCHAR *cat, SQLSMALLINT catL, SQLCHAR *sch, SQLSMALLINT schL, SQLCHAR *proc, SQLSMALLINT procL, SQLCHAR *col, SQLSMALLINT colL)
-{
-    (void)cat; (void)catL; (void)sch; (void)schL; (void)proc; (void)procL; (void)col; (void)colL;
-    return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
-}
+{ return forward_cat4_a(hstmt, &OdbcDriver::pSQLProcedureColumnsW, &OdbcDriver::pSQLProcedureColumns, cat, catL, sch, schL, proc, procL, col, colL); }
 static WINAPI SQLRETURN tt_SQLTablePrivilegesW(SQLHSTMT hstmt, SQLWCHAR *cat, SQLSMALLINT catL, SQLWCHAR *sch, SQLSMALLINT schL, SQLWCHAR *tbl, SQLSMALLINT tblL)
-{
-    (void)cat; (void)catL; (void)sch; (void)schL; (void)tbl; (void)tblL;
-    return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
-}
+{ return forward_cat3_w(hstmt, &OdbcDriver::pSQLTablePrivilegesW, &OdbcDriver::pSQLTablePrivileges, cat, catL, sch, schL, tbl, tblL); }
 static WINAPI SQLRETURN tt_SQLTablePrivileges(SQLHSTMT hstmt, SQLCHAR *cat, SQLSMALLINT catL, SQLCHAR *sch, SQLSMALLINT schL, SQLCHAR *tbl, SQLSMALLINT tblL)
-{
-    (void)cat; (void)catL; (void)sch; (void)schL; (void)tbl; (void)tblL;
-    return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
-}
+{ return forward_cat3_a(hstmt, &OdbcDriver::pSQLTablePrivilegesW, &OdbcDriver::pSQLTablePrivileges, cat, catL, sch, schL, tbl, tblL); }
 
 /* ==========================================================================
  * PART 2: odbccp32.dll (52 REAL-Wine exports)

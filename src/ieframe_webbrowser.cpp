@@ -1937,6 +1937,131 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
     bool page_top_ = false;    /* a new page: scroll to its top */
     tt_mshtml::HtmlLayout layout_;                           /* these two: the window's thread only */
     std::shared_ptr<const tt_mshtml::HtmlText> layout_of_;
+    /* Lazily hosted real CLSID_HTMLDocument for full DOM/window/location delegation */
+    pthread_mutex_t mshtml_mu_ = PTHREAD_MUTEX_INITIALIZER;
+    SharedGuest<IHTMLDocument2_ie> mshtml_doc_;
+    SharedGuest<IHTMLWindow2_ie> mshtml_win_;
+    SharedGuest<IHTMLLocation_ie> mshtml_loc_;
+    uint32_t mshtml_synced_gen_ = UINT32_MAX;
+    std::u16string mshtml_synced_url_;
+    bool mshtml_url_dirty_ = true;
+
+    IHTMLDocument2_ie *ensure_mshtml_doc(IHTMLWindow2_ie **out_win = nullptr, IHTMLLocation_ie **out_loc = nullptr)
+    {
+        if (out_win) *out_win = nullptr;
+        if (out_loc) *out_loc = nullptr;
+        std::u16string html, url;
+        uint32_t gen = 0;
+        {
+            tt::ScopedLock lk(mu_);
+            html = page_html_;
+            gen = page_gen_;
+            url = effective_href_.empty() ? current_url_ : effective_href_;
+        }
+        SharedGuest<IHTMLDocument2_ie> dref;
+        SharedGuest<IHTMLWindow2_ie> wref;
+        SharedGuest<IHTMLLocation_ie> lref;
+        bool need_url = false, need_html = false;
+        {
+            tt::ScopedLock mlk(mshtml_mu_);
+            dref = mshtml_doc_;
+            wref = mshtml_win_;
+            lref = mshtml_loc_;
+            if (dref) {
+                need_url = mshtml_url_dirty_ || (mshtml_synced_url_ != url);
+                need_html = (mshtml_synced_gen_ != gen);
+            }
+        }
+        if (!dref) {
+            static constexpr GUID kClsidHtmlDoc = { 0x25336920,0x03f9,0x11cf,{0x8f,0xd0,0x00,0xaa,0x00,0x68,0x6f,0x13} };
+            auto pCoCreate = TT_BUILTIN_FN("ole32", CoCreateInstance, HRESULT, const GUID *, tt::IUnknown *, DWORD, const GUID *, void **);
+            if (!pCoCreate) return nullptr;
+            IHTMLDocument2_ie *raw_d = nullptr;
+            if (FAILED(pCoCreate(&kClsidHtmlDoc, nullptr, 1u /* CLSCTX_INPROC_SERVER */, &IID_IHTMLDocument2_ie, reinterpret_cast<void **>(&raw_d))) || !raw_d)
+                return nullptr;
+            IHTMLWindow2_ie *raw_w = nullptr;
+            IHTMLLocation_ie *raw_l = nullptr;
+            raw_d->get_parentWindow(&raw_w);
+            raw_d->get_location(&raw_l);
+            SharedGuest<IHTMLDocument2_ie> nd(tt::ComBoxNode<IHTMLDocument2_ie>::adopt(raw_d));
+            SharedGuest<IHTMLWindow2_ie> nw(raw_w ? tt::ComBoxNode<IHTMLWindow2_ie>::adopt(raw_w) : nullptr);
+            SharedGuest<IHTMLLocation_ie> nl(raw_l ? tt::ComBoxNode<IHTMLLocation_ie>::adopt(raw_l) : nullptr);
+            if (!nd) return nullptr;
+            SharedGuest<IHTMLDocument2_ie> drop_d;
+            SharedGuest<IHTMLWindow2_ie> drop_w;
+            SharedGuest<IHTMLLocation_ie> drop_l;
+            {
+                tt::ScopedLock mlk(mshtml_mu_);
+                if (!mshtml_doc_) {
+                    mshtml_doc_ = nd;
+                    mshtml_win_ = nw;
+                    mshtml_loc_ = nl;
+                    mshtml_synced_gen_ = UINT32_MAX;
+                    mshtml_synced_url_.clear();
+                    mshtml_url_dirty_ = true;
+                } else {
+                    drop_d = std::move(nd);
+                    drop_w = std::move(nw);
+                    drop_l = std::move(nl);
+                }
+                dref = mshtml_doc_;
+                wref = mshtml_win_;
+                lref = mshtml_loc_;
+                need_url = mshtml_url_dirty_ || (mshtml_synced_url_ != url);
+                need_html = (mshtml_synced_gen_ != gen);
+            }
+        }
+        IHTMLDocument2_ie *d = dref.get();
+        if (!d) return nullptr;
+        if (need_url) {
+            WCHAR *bu = alloc_bstr(url);
+            if (bu) {
+                d->put_URL(bu);
+                tt_SysFreeString(bu);
+                tt::ScopedLock mlk(mshtml_mu_);
+                if (mshtml_doc_.get() == d) { mshtml_synced_url_ = url; mshtml_url_dirty_ = false; }
+            }
+        }
+        if (need_html) {
+            bool html_ok = true;
+            VAR_ie ev{};
+            IDispatch_ie *tmpw = nullptr;
+            if (!html.empty()) {
+                WCHAR *bh = alloc_bstr(html);
+                if (bh) {
+                    VARIANT v;
+                    tt_VariantInit(&v);
+                    v.vt = VT_BSTR;
+                    v.bstrVal = bh;
+                    SAFEARRAY sa{};
+                    sa.cDims = 1;
+                    sa.fFeatures = FADF_VARIANT;
+                    sa.cbElements = sizeof(VARIANT);
+                    sa.pvData = &v;
+                    sa.rgsabound[0].cElements = 1;
+                    d->open(nullptr, ev, ev, ev, &tmpw);
+                    if (tmpw) tmpw->Release();
+                    d->write(&sa);
+                    d->close();
+                    tt_SysFreeString(bh);
+                } else {
+                    html_ok = false;
+                }
+            } else {
+                d->open(nullptr, ev, ev, ev, &tmpw);
+                if (tmpw) tmpw->Release();
+                d->close();
+            }
+            if (html_ok) {
+                tt::ScopedLock mlk(mshtml_mu_);
+                if (mshtml_doc_.get() == d) mshtml_synced_gen_ = gen;
+            }
+        }
+        d->AddRef();
+        if (out_win && wref.get()) { wref.get()->AddRef(); *out_win = wref.get(); }
+        if (out_loc && lref.get()) { lref.get()->AddRef(); *out_loc = lref.get(); }
+        return d;
+    }
 
     struct SelfPin {
         WebBrowserImpl *w;
@@ -2741,20 +2866,48 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             *p = alloc_bstr(h);
             return *p ? S_OK : E_OUTOFMEMORY;
         }
-        HRESULT WINAPI put_protocol(WCHAR *) override { return E_NOTIMPL; }
-        HRESULT WINAPI get_protocol(WCHAR **p) override { if (p && tt_mem_writable(p, sizeof(*p))) *p = nullptr; return E_NOTIMPL; }
-        HRESULT WINAPI put_host(WCHAR *) override { return E_NOTIMPL; }
-        HRESULT WINAPI get_host(WCHAR **p) override { if (p && tt_mem_writable(p, sizeof(*p))) *p = nullptr; return E_NOTIMPL; }
-        HRESULT WINAPI put_hostname(WCHAR *) override { return E_NOTIMPL; }
-        HRESULT WINAPI get_hostname(WCHAR **p) override { if (p && tt_mem_writable(p, sizeof(*p))) *p = nullptr; return E_NOTIMPL; }
-        HRESULT WINAPI put_port(WCHAR *) override { return E_NOTIMPL; }
-        HRESULT WINAPI get_port(WCHAR **p) override { if (p && tt_mem_writable(p, sizeof(*p))) *p = nullptr; return E_NOTIMPL; }
-        HRESULT WINAPI put_pathname(WCHAR *) override { return E_NOTIMPL; }
-        HRESULT WINAPI get_pathname(WCHAR **p) override { if (p && tt_mem_writable(p, sizeof(*p))) *p = nullptr; return E_NOTIMPL; }
-        HRESULT WINAPI put_search(WCHAR *) override { return E_NOTIMPL; }
-        HRESULT WINAPI get_search(WCHAR **p) override { if (p && tt_mem_writable(p, sizeof(*p))) *p = nullptr; return E_NOTIMPL; }
-        HRESULT WINAPI put_hash(WCHAR *) override { return E_NOTIMPL; }
-        HRESULT WINAPI get_hash(WCHAR **p) override { if (p && tt_mem_writable(p, sizeof(*p))) *p = nullptr; return E_NOTIMPL; }
+        template <typename Fn>
+        HRESULT fwd_loc_put(Fn &&fn)
+        {
+            IHTMLLocation_ie *ml = nullptr;
+            IHTMLDocument2_ie *md = o->ensure_mshtml_doc(nullptr, &ml);
+            if (!md || !ml) { if (md) md->Release(); if (ml) ml->Release(); return E_FAIL; }
+            HRESULT hr = fn(ml);
+            { tt::ScopedLock mlk(o->mshtml_mu_); o->mshtml_url_dirty_ = true; }
+            WCHAR *nh = nullptr;
+            if (SUCCEEDED(hr) && SUCCEEDED(ml->get_href(&nh)) && nh) {
+                std::u16string s;
+                if (read_guest_wstr(nh, s) && !s.empty()) o->navigate_from_put_href(s);
+                tt_SysFreeString(nh);
+            }
+            ml->Release(); md->Release();
+            return hr;
+        }
+        template <typename Fn>
+        HRESULT fwd_loc_get(WCHAR **p, Fn &&fn)
+        {
+            if (!tt_probe_out_ptr((void **)p)) return E_POINTER;
+            IHTMLLocation_ie *ml = nullptr;
+            IHTMLDocument2_ie *md = o->ensure_mshtml_doc(nullptr, &ml);
+            if (!md || !ml) { if (md) md->Release(); if (ml) ml->Release(); return E_FAIL; }
+            HRESULT hr = fn(ml);
+            ml->Release(); md->Release();
+            return hr;
+        }
+        HRESULT WINAPI put_protocol(WCHAR *v) override { return fwd_loc_put([&](IHTMLLocation_ie *l) { return l->put_protocol(v); }); }
+        HRESULT WINAPI get_protocol(WCHAR **p) override { return fwd_loc_get(p, [&](IHTMLLocation_ie *l) { return l->get_protocol(p); }); }
+        HRESULT WINAPI put_host(WCHAR *v) override { return fwd_loc_put([&](IHTMLLocation_ie *l) { return l->put_host(v); }); }
+        HRESULT WINAPI get_host(WCHAR **p) override { return fwd_loc_get(p, [&](IHTMLLocation_ie *l) { return l->get_host(p); }); }
+        HRESULT WINAPI put_hostname(WCHAR *v) override { return fwd_loc_put([&](IHTMLLocation_ie *l) { return l->put_hostname(v); }); }
+        HRESULT WINAPI get_hostname(WCHAR **p) override { return fwd_loc_get(p, [&](IHTMLLocation_ie *l) { return l->get_hostname(p); }); }
+        HRESULT WINAPI put_port(WCHAR *v) override { return fwd_loc_put([&](IHTMLLocation_ie *l) { return l->put_port(v); }); }
+        HRESULT WINAPI get_port(WCHAR **p) override { return fwd_loc_get(p, [&](IHTMLLocation_ie *l) { return l->get_port(p); }); }
+        HRESULT WINAPI put_pathname(WCHAR *v) override { return fwd_loc_put([&](IHTMLLocation_ie *l) { return l->put_pathname(v); }); }
+        HRESULT WINAPI get_pathname(WCHAR **p) override { return fwd_loc_get(p, [&](IHTMLLocation_ie *l) { return l->get_pathname(p); }); }
+        HRESULT WINAPI put_search(WCHAR *v) override { return fwd_loc_put([&](IHTMLLocation_ie *l) { return l->put_search(v); }); }
+        HRESULT WINAPI get_search(WCHAR **p) override { return fwd_loc_get(p, [&](IHTMLLocation_ie *l) { return l->get_search(p); }); }
+        HRESULT WINAPI put_hash(WCHAR *v) override { return fwd_loc_put([&](IHTMLLocation_ie *l) { return l->put_hash(v); }); }
+        HRESULT WINAPI get_hash(WCHAR **p) override { return fwd_loc_get(p, [&](IHTMLLocation_ie *l) { return l->get_hash(p); }); }
         HRESULT WINAPI reload(int16_t) override { return o->Refresh(); }
         HRESULT WINAPI replace(WCHAR *b) override { return put_href(b); }
         HRESULT WINAPI assign(WCHAR *b) override { return put_href(b); }
@@ -2791,19 +2944,29 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
                                    reinterpret_cast<DISPPARAMS *>(dp), reinterpret_cast<VARIANT *>(res),
                                    static_cast<EXCEPINFO *>(ei), ae);
         }
-        HRESULT WINAPI item(VAR_ie *, VAR_ie *) override { return E_NOTIMPL; }
+        template <typename Fn>
+        HRESULT fwd_win(Fn &&fn)
+        {
+            IHTMLWindow2_ie *mw = nullptr;
+            IHTMLDocument2_ie *md = o->ensure_mshtml_doc(&mw, nullptr);
+            if (!md || !mw) { if (md) md->Release(); if (mw) mw->Release(); return E_FAIL; }
+            HRESULT hr = fn(mw);
+            mw->Release(); md->Release();
+            return hr;
+        }
+        HRESULT WINAPI item(VAR_ie *idx, VAR_ie *res) override { return fwd_win([&](IHTMLWindow2_ie *w) { return w->item(idx, res); }); }
         HRESULT WINAPI get_length(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = 0; return S_OK; }
-        HRESULT WINAPI get_frames(void **p) override { if (p && tt_mem_writable(p, sizeof(*p))) *p = nullptr; return E_NOTIMPL; }
-        HRESULT WINAPI put_defaultStatus(WCHAR *) override { return S_OK; }
-        HRESULT WINAPI get_defaultStatus(WCHAR **p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; *p = alloc_bstr(u""); return *p ? S_OK : E_OUTOFMEMORY; }
-        HRESULT WINAPI put_status(WCHAR *) override { return S_OK; }
-        HRESULT WINAPI get_status(WCHAR **p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; *p = alloc_bstr(u""); return *p ? S_OK : E_OUTOFMEMORY; }
-        HRESULT WINAPI setTimeout(WCHAR *, LONG, VAR_ie *, LONG *id) override { if (id && tt_mem_writable(id, sizeof(*id))) *id = 0; return E_NOTIMPL; }
-        HRESULT WINAPI clearTimeout(LONG) override { return S_OK; }
+        HRESULT WINAPI get_frames(void **p) override { return fwd_win([&](IHTMLWindow2_ie *w) { return w->get_frames(p); }); }
+        HRESULT WINAPI put_defaultStatus(WCHAR *v) override { return fwd_win([&](IHTMLWindow2_ie *w) { return w->put_defaultStatus(v); }); }
+        HRESULT WINAPI get_defaultStatus(WCHAR **p) override { return fwd_win([&](IHTMLWindow2_ie *w) { return w->get_defaultStatus(p); }); }
+        HRESULT WINAPI put_status(WCHAR *v) override { return fwd_win([&](IHTMLWindow2_ie *w) { return w->put_status(v); }); }
+        HRESULT WINAPI get_status(WCHAR **p) override { return fwd_win([&](IHTMLWindow2_ie *w) { return w->get_status(p); }); }
+        HRESULT WINAPI setTimeout(WCHAR *e, LONG ms, VAR_ie *l, LONG *id) override { return fwd_win([&](IHTMLWindow2_ie *w) { return w->setTimeout(e, ms, l, id); }); }
+        HRESULT WINAPI clearTimeout(LONG id) override { return fwd_win([&](IHTMLWindow2_ie *w) { return w->clearTimeout(id); }); }
         HRESULT WINAPI alert(WCHAR *) override { return S_OK; }
         HRESULT WINAPI confirm(WCHAR *, int16_t *c) override { if (c && tt_mem_writable(c, sizeof(*c))) *c = 0; return S_OK; }
-        HRESULT WINAPI prompt(WCHAR *, WCHAR *, VAR_ie *) override { return E_NOTIMPL; }
-        HRESULT WINAPI get_Image(void **p) override { if (p && tt_mem_writable(p, sizeof(*p))) *p = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI prompt(WCHAR *m, WCHAR *d, VAR_ie *t) override { return fwd_win([&](IHTMLWindow2_ie *w) { return w->prompt(m, d, t); }); }
+        HRESULT WINAPI get_Image(void **p) override { return fwd_win([&](IHTMLWindow2_ie *w) { return w->get_Image(p); }); }
         HRESULT WINAPI get_location(IHTMLLocation_ie **p) override
         {
             if (!tt_probe_out_ptr((void **)p)) return E_POINTER;
@@ -2811,37 +2974,37 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             *p = &o->location_;
             return S_OK;
         }
-        HRESULT WINAPI get_history(void **p) override { if (p && tt_mem_writable(p, sizeof(*p))) *p = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI get_history(void **p) override { return fwd_win([&](IHTMLWindow2_ie *w) { return w->get_history(p); }); }
         HRESULT WINAPI close() override { o->fire_window_closing(); return S_OK; }
-        HRESULT WINAPI put_opener(VAR_ie) override { return E_NOTIMPL; }
-        HRESULT WINAPI get_opener(VAR_ie *) override { return E_NOTIMPL; }
-        HRESULT WINAPI get_navigator(void **p) override { if (p && tt_mem_writable(p, sizeof(*p))) *p = nullptr; return E_NOTIMPL; }
-        HRESULT WINAPI put_name(WCHAR *) override { return S_OK; }
-        HRESULT WINAPI get_name(WCHAR **p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; *p = alloc_bstr(u""); return *p ? S_OK : E_OUTOFMEMORY; }
+        HRESULT WINAPI put_opener(VAR_ie v) override { return fwd_win([&](IHTMLWindow2_ie *w) { return w->put_opener(v); }); }
+        HRESULT WINAPI get_opener(VAR_ie *p) override { return fwd_win([&](IHTMLWindow2_ie *w) { return w->get_opener(p); }); }
+        HRESULT WINAPI get_navigator(void **p) override { return fwd_win([&](IHTMLWindow2_ie *w) { return w->get_navigator(p); }); }
+        HRESULT WINAPI put_name(WCHAR *v) override { return fwd_win([&](IHTMLWindow2_ie *w) { return w->put_name(v); }); }
+        HRESULT WINAPI get_name(WCHAR **p) override { return fwd_win([&](IHTMLWindow2_ie *w) { return w->get_name(p); }); }
         HRESULT WINAPI get_parent(IHTMLWindow2_ie **p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; o->AddRef(); *p = this; return S_OK; }
-        HRESULT WINAPI open(WCHAR *, WCHAR *, WCHAR *, int16_t, IHTMLWindow2_ie **p) override { if (p && tt_mem_writable(p, sizeof(*p))) *p = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI open(WCHAR *u, WCHAR *n, WCHAR *f, int16_t r, IHTMLWindow2_ie **p) override { return fwd_win([&](IHTMLWindow2_ie *w) { return w->open(u, n, f, r, p); }); }
         HRESULT WINAPI get_self(IHTMLWindow2_ie **p) override { return get_parent(p); }
         HRESULT WINAPI get_top(IHTMLWindow2_ie **p) override { return get_parent(p); }
         HRESULT WINAPI get_window(IHTMLWindow2_ie **p) override { return get_parent(p); }
         HRESULT WINAPI navigate(WCHAR *url) override { return o->location_.put_href(url); }
-        HRESULT WINAPI put_onfocus(VAR_ie) override { return S_OK; }
-        HRESULT WINAPI get_onfocus(VAR_ie *) override { return E_NOTIMPL; }
-        HRESULT WINAPI put_onblur(VAR_ie) override { return S_OK; }
-        HRESULT WINAPI get_onblur(VAR_ie *) override { return E_NOTIMPL; }
-        HRESULT WINAPI put_onload(VAR_ie) override { return S_OK; }
-        HRESULT WINAPI get_onload(VAR_ie *) override { return E_NOTIMPL; }
-        HRESULT WINAPI put_onbeforeunload(VAR_ie) override { return S_OK; }
-        HRESULT WINAPI get_onbeforeunload(VAR_ie *) override { return E_NOTIMPL; }
-        HRESULT WINAPI put_onunload(VAR_ie) override { return S_OK; }
-        HRESULT WINAPI get_onunload(VAR_ie *) override { return E_NOTIMPL; }
-        HRESULT WINAPI put_onhelp(VAR_ie) override { return S_OK; }
-        HRESULT WINAPI get_onhelp(VAR_ie *) override { return E_NOTIMPL; }
-        HRESULT WINAPI put_onerror(VAR_ie) override { return S_OK; }
-        HRESULT WINAPI get_onerror(VAR_ie *) override { return E_NOTIMPL; }
-        HRESULT WINAPI put_onresize(VAR_ie) override { return S_OK; }
-        HRESULT WINAPI get_onresize(VAR_ie *) override { return E_NOTIMPL; }
-        HRESULT WINAPI put_onscroll(VAR_ie) override { return S_OK; }
-        HRESULT WINAPI get_onscroll(VAR_ie *) override { return E_NOTIMPL; }
+        HRESULT WINAPI put_onfocus(VAR_ie v) override { return fwd_win([&](IHTMLWindow2_ie *w) { return w->put_onfocus(v); }); }
+        HRESULT WINAPI get_onfocus(VAR_ie *p) override { return fwd_win([&](IHTMLWindow2_ie *w) { return w->get_onfocus(p); }); }
+        HRESULT WINAPI put_onblur(VAR_ie v) override { return fwd_win([&](IHTMLWindow2_ie *w) { return w->put_onblur(v); }); }
+        HRESULT WINAPI get_onblur(VAR_ie *p) override { return fwd_win([&](IHTMLWindow2_ie *w) { return w->get_onblur(p); }); }
+        HRESULT WINAPI put_onload(VAR_ie v) override { return fwd_win([&](IHTMLWindow2_ie *w) { return w->put_onload(v); }); }
+        HRESULT WINAPI get_onload(VAR_ie *p) override { return fwd_win([&](IHTMLWindow2_ie *w) { return w->get_onload(p); }); }
+        HRESULT WINAPI put_onbeforeunload(VAR_ie v) override { return fwd_win([&](IHTMLWindow2_ie *w) { return w->put_onbeforeunload(v); }); }
+        HRESULT WINAPI get_onbeforeunload(VAR_ie *p) override { return fwd_win([&](IHTMLWindow2_ie *w) { return w->get_onbeforeunload(p); }); }
+        HRESULT WINAPI put_onunload(VAR_ie v) override { return fwd_win([&](IHTMLWindow2_ie *w) { return w->put_onunload(v); }); }
+        HRESULT WINAPI get_onunload(VAR_ie *p) override { return fwd_win([&](IHTMLWindow2_ie *w) { return w->get_onunload(p); }); }
+        HRESULT WINAPI put_onhelp(VAR_ie v) override { return fwd_win([&](IHTMLWindow2_ie *w) { return w->put_onhelp(v); }); }
+        HRESULT WINAPI get_onhelp(VAR_ie *p) override { return fwd_win([&](IHTMLWindow2_ie *w) { return w->get_onhelp(p); }); }
+        HRESULT WINAPI put_onerror(VAR_ie v) override { return fwd_win([&](IHTMLWindow2_ie *w) { return w->put_onerror(v); }); }
+        HRESULT WINAPI get_onerror(VAR_ie *p) override { return fwd_win([&](IHTMLWindow2_ie *w) { return w->get_onerror(p); }); }
+        HRESULT WINAPI put_onresize(VAR_ie v) override { return fwd_win([&](IHTMLWindow2_ie *w) { return w->put_onresize(v); }); }
+        HRESULT WINAPI get_onresize(VAR_ie *p) override { return fwd_win([&](IHTMLWindow2_ie *w) { return w->get_onresize(p); }); }
+        HRESULT WINAPI put_onscroll(VAR_ie v) override { return fwd_win([&](IHTMLWindow2_ie *w) { return w->put_onscroll(v); }); }
+        HRESULT WINAPI get_onscroll(VAR_ie *p) override { return fwd_win([&](IHTMLWindow2_ie *w) { return w->get_onscroll(p); }); }
         HRESULT WINAPI get_document(void **p) override
         {
             if (!tt_probe_out_ptr(p)) return E_POINTER;
@@ -2849,22 +3012,22 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             *p = static_cast<IHTMLDocument2_ie *>(&o->doc_);
             return S_OK;
         }
-        HRESULT WINAPI get_event(void **p) override { if (p && tt_mem_writable(p, sizeof(*p))) *p = nullptr; return E_NOTIMPL; }
-        HRESULT WINAPI get__newEnum(tt::IUnknown **p) override { if (p && tt_mem_writable(p, sizeof(*p))) *p = nullptr; return E_NOTIMPL; }
-        HRESULT WINAPI showModalDialog(WCHAR *, VAR_ie *, VAR_ie *, VAR_ie *) override { return E_NOTIMPL; }
-        HRESULT WINAPI showHelp(WCHAR *, VAR_ie, WCHAR *) override { return E_NOTIMPL; }
-        HRESULT WINAPI get_screen(void **p) override { if (p && tt_mem_writable(p, sizeof(*p))) *p = nullptr; return E_NOTIMPL; }
-        HRESULT WINAPI get_Option(void **p) override { if (p && tt_mem_writable(p, sizeof(*p))) *p = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI get_event(void **p) override { return fwd_win([&](IHTMLWindow2_ie *w) { return w->get_event(p); }); }
+        HRESULT WINAPI get__newEnum(tt::IUnknown **p) override { return fwd_win([&](IHTMLWindow2_ie *w) { return w->get__newEnum(p); }); }
+        HRESULT WINAPI showModalDialog(WCHAR *d, VAR_ie *a, VAR_ie *op, VAR_ie *out) override { return fwd_win([&](IHTMLWindow2_ie *w) { return w->showModalDialog(d, a, op, out); }); }
+        HRESULT WINAPI showHelp(WCHAR *u, VAR_ie a, WCHAR *f) override { return fwd_win([&](IHTMLWindow2_ie *w) { return w->showHelp(u, a, f); }); }
+        HRESULT WINAPI get_screen(void **p) override { return fwd_win([&](IHTMLWindow2_ie *w) { return w->get_screen(p); }); }
+        HRESULT WINAPI get_Option(void **p) override { return fwd_win([&](IHTMLWindow2_ie *w) { return w->get_Option(p); }); }
         HRESULT WINAPI focus() override { return S_OK; }
         HRESULT WINAPI get_closed(int16_t *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = VARIANT_FALSE_ie; return S_OK; }
         HRESULT WINAPI blur() override { return S_OK; }
         HRESULT WINAPI scroll(LONG, LONG) override { return S_OK; }
-        HRESULT WINAPI get_clientInformation(void **p) override { if (p && tt_mem_writable(p, sizeof(*p))) *p = nullptr; return E_NOTIMPL; }
-        HRESULT WINAPI setInterval(WCHAR *, LONG, VAR_ie *, LONG *id) override { if (id && tt_mem_writable(id, sizeof(*id))) *id = 0; return E_NOTIMPL; }
-        HRESULT WINAPI clearInterval(LONG) override { return S_OK; }
-        HRESULT WINAPI put_offscreenBuffering(VAR_ie) override { return S_OK; }
-        HRESULT WINAPI get_offscreenBuffering(VAR_ie *) override { return E_NOTIMPL; }
-        HRESULT WINAPI execScript(WCHAR *, WCHAR *, VAR_ie *) override { return E_NOTIMPL; }
+        HRESULT WINAPI get_clientInformation(void **p) override { return fwd_win([&](IHTMLWindow2_ie *w) { return w->get_clientInformation(p); }); }
+        HRESULT WINAPI setInterval(WCHAR *e, LONG ms, VAR_ie *l, LONG *id) override { return fwd_win([&](IHTMLWindow2_ie *w) { return w->setInterval(e, ms, l, id); }); }
+        HRESULT WINAPI clearInterval(LONG id) override { return fwd_win([&](IHTMLWindow2_ie *w) { return w->clearInterval(id); }); }
+        HRESULT WINAPI put_offscreenBuffering(VAR_ie v) override { return fwd_win([&](IHTMLWindow2_ie *w) { return w->put_offscreenBuffering(v); }); }
+        HRESULT WINAPI get_offscreenBuffering(VAR_ie *p) override { return fwd_win([&](IHTMLWindow2_ie *w) { return w->get_offscreenBuffering(p); }); }
+        HRESULT WINAPI execScript(WCHAR *c, WCHAR *l, VAR_ie *r) override { return fwd_win([&](IHTMLWindow2_ie *w) { return w->execScript(c, l, r); }); }
         HRESULT WINAPI toString(WCHAR **p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; *p = alloc_bstr(u"[object Window]"); return *p ? S_OK : E_OUTOFMEMORY; }
         HRESULT WINAPI scrollBy(LONG, LONG) override { return S_OK; }
         HRESULT WINAPI scrollTo(LONG, LONG) override { return S_OK; }
@@ -2943,7 +3106,14 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
                 *pp = static_cast<IHTMLDocument2_ie *>(&o->doc_);
                 return S_OK;
             }
-            HRESULT WINAPI SetRect(RECT_ie *) override { return S_OK; }
+            HRESULT WINAPI SetRect(RECT_ie *r) override
+            {
+                if (!r || !tt_mem_readable(r, sizeof(*r))) return E_INVALIDARG;
+                RECT_ie rc{};
+                memcpy(&rc, r, sizeof(rc));
+                { tt::ScopedLock lk(o->mu_); o->pos_rect_ = rc; }
+                return S_OK;
+            }
             HRESULT WINAPI GetRect(RECT_ie *r) override
             {
                 if (!r || !tt_mem_writable(r, sizeof(*r))) return E_POINTER;
@@ -3076,28 +3246,37 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
                                    reinterpret_cast<DISPPARAMS *>(dp), reinterpret_cast<VARIANT *>(res),
                                    static_cast<EXCEPINFO *>(ei), ae);
         }
+        template <typename Fn>
+        HRESULT fwd_doc(Fn &&fn)
+        {
+            IHTMLDocument2_ie *md = o->ensure_mshtml_doc();
+            if (!md) return E_FAIL;
+            HRESULT hr = fn(md);
+            md->Release();
+            return hr;
+        }
         HRESULT WINAPI get_Script(IDispatch_ie **p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; o->AddRef(); *p = &o->window_; return S_OK; }
-        HRESULT WINAPI get_all(void **p) override { if (p && tt_mem_writable(p, sizeof(*p))) *p = nullptr; return E_NOTIMPL; }
-        HRESULT WINAPI get_body(void **p) override { if (p && tt_mem_writable(p, sizeof(*p))) *p = nullptr; return E_NOTIMPL; }
-        HRESULT WINAPI get_activeElement(void **p) override { if (p && tt_mem_writable(p, sizeof(*p))) *p = nullptr; return E_NOTIMPL; }
-        HRESULT WINAPI get_images(void **p) override { if (p && tt_mem_writable(p, sizeof(*p))) *p = nullptr; return E_NOTIMPL; }
-        HRESULT WINAPI get_applets(void **p) override { if (p && tt_mem_writable(p, sizeof(*p))) *p = nullptr; return E_NOTIMPL; }
-        HRESULT WINAPI get_links(void **p) override { if (p && tt_mem_writable(p, sizeof(*p))) *p = nullptr; return E_NOTIMPL; }
-        HRESULT WINAPI get_forms(void **p) override { if (p && tt_mem_writable(p, sizeof(*p))) *p = nullptr; return E_NOTIMPL; }
-        HRESULT WINAPI get_anchors(void **p) override { if (p && tt_mem_writable(p, sizeof(*p))) *p = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI get_all(void **p) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->get_all(p); }); }
+        HRESULT WINAPI get_body(void **p) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->get_body(p); }); }
+        HRESULT WINAPI get_activeElement(void **p) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->get_activeElement(p); }); }
+        HRESULT WINAPI get_images(void **p) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->get_images(p); }); }
+        HRESULT WINAPI get_applets(void **p) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->get_applets(p); }); }
+        HRESULT WINAPI get_links(void **p) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->get_links(p); }); }
+        HRESULT WINAPI get_forms(void **p) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->get_forms(p); }); }
+        HRESULT WINAPI get_anchors(void **p) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->get_anchors(p); }); }
         HRESULT WINAPI put_title(WCHAR *v) override
         {
             std::u16string s;
             if (!read_guest_wstr(v, s)) return E_INVALIDARG;
-            tt::ScopedLock lk(o->mu_);
-            o->location_name_ = std::move(s);
+            { tt::ScopedLock lk(o->mu_); o->location_name_ = s; }
+            fwd_doc([&](IHTMLDocument2_ie *d) { return d->put_title(v); });
             return S_OK;
         }
         HRESULT WINAPI get_title(WCHAR **p) override { return o->get_LocationName(p); }
-        HRESULT WINAPI get_scripts(void **p) override { if (p && tt_mem_writable(p, sizeof(*p))) *p = nullptr; return E_NOTIMPL; }
-        HRESULT WINAPI put_designMode(WCHAR *) override { return S_OK; }
-        HRESULT WINAPI get_designMode(WCHAR **p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; *p = alloc_bstr(u"Off"); return *p ? S_OK : E_OUTOFMEMORY; }
-        HRESULT WINAPI get_selection(void **p) override { if (p && tt_mem_writable(p, sizeof(*p))) *p = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI get_scripts(void **p) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->get_scripts(p); }); }
+        HRESULT WINAPI put_designMode(WCHAR *v) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->put_designMode(v); }); }
+        HRESULT WINAPI get_designMode(WCHAR **p) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->get_designMode(p); }); }
+        HRESULT WINAPI get_selection(void **p) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->get_selection(p); }); }
         HRESULT WINAPI get_readyState(WCHAR **p) override
         {
             if (!tt_probe_out_ptr((void **)p)) return E_POINTER;
@@ -3106,28 +3285,28 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             *p = alloc_bstr(rs == READYSTATE_COMPLETE_ie ? u"complete" : u"loading");
             return *p ? S_OK : E_OUTOFMEMORY;
         }
-        HRESULT WINAPI get_frames(void **p) override { if (p && tt_mem_writable(p, sizeof(*p))) *p = nullptr; return E_NOTIMPL; }
-        HRESULT WINAPI get_embeds(void **p) override { if (p && tt_mem_writable(p, sizeof(*p))) *p = nullptr; return E_NOTIMPL; }
-        HRESULT WINAPI get_plugins(void **p) override { if (p && tt_mem_writable(p, sizeof(*p))) *p = nullptr; return E_NOTIMPL; }
-        HRESULT WINAPI put_alinkColor(VAR_ie) override { return E_NOTIMPL; }
-        HRESULT WINAPI get_alinkColor(VAR_ie *) override { return E_NOTIMPL; }
-        HRESULT WINAPI put_bgColor(VAR_ie) override { return E_NOTIMPL; }
-        HRESULT WINAPI get_bgColor(VAR_ie *) override { return E_NOTIMPL; }
-        HRESULT WINAPI put_fgColor(VAR_ie) override { return E_NOTIMPL; }
-        HRESULT WINAPI get_fgColor(VAR_ie *) override { return E_NOTIMPL; }
-        HRESULT WINAPI put_linkColor(VAR_ie) override { return E_NOTIMPL; }
-        HRESULT WINAPI get_linkColor(VAR_ie *) override { return E_NOTIMPL; }
-        HRESULT WINAPI put_vlinkColor(VAR_ie) override { return E_NOTIMPL; }
-        HRESULT WINAPI get_vlinkColor(VAR_ie *) override { return E_NOTIMPL; }
+        HRESULT WINAPI get_frames(void **p) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->get_frames(p); }); }
+        HRESULT WINAPI get_embeds(void **p) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->get_embeds(p); }); }
+        HRESULT WINAPI get_plugins(void **p) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->get_plugins(p); }); }
+        HRESULT WINAPI put_alinkColor(VAR_ie v) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->put_alinkColor(v); }); }
+        HRESULT WINAPI get_alinkColor(VAR_ie *p) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->get_alinkColor(p); }); }
+        HRESULT WINAPI put_bgColor(VAR_ie v) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->put_bgColor(v); }); }
+        HRESULT WINAPI get_bgColor(VAR_ie *p) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->get_bgColor(p); }); }
+        HRESULT WINAPI put_fgColor(VAR_ie v) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->put_fgColor(v); }); }
+        HRESULT WINAPI get_fgColor(VAR_ie *p) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->get_fgColor(p); }); }
+        HRESULT WINAPI put_linkColor(VAR_ie v) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->put_linkColor(v); }); }
+        HRESULT WINAPI get_linkColor(VAR_ie *p) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->get_linkColor(p); }); }
+        HRESULT WINAPI put_vlinkColor(VAR_ie v) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->put_vlinkColor(v); }); }
+        HRESULT WINAPI get_vlinkColor(VAR_ie *p) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->get_vlinkColor(p); }); }
         HRESULT WINAPI get_referrer(WCHAR **p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; *p = alloc_bstr(u""); return *p ? S_OK : E_OUTOFMEMORY; }
         HRESULT WINAPI get_location(IHTMLLocation_ie **p) override { return o->window_.get_location(p); }
         HRESULT WINAPI get_lastModified(WCHAR **p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; *p = alloc_bstr(u""); return *p ? S_OK : E_OUTOFMEMORY; }
         HRESULT WINAPI put_URL(WCHAR *v) override { return o->location_.put_href(v); }
         HRESULT WINAPI get_URL(WCHAR **p) override { return o->location_.get_href(p); }
-        HRESULT WINAPI put_domain(WCHAR *) override { return E_NOTIMPL; }
-        HRESULT WINAPI get_domain(WCHAR **p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; *p = alloc_bstr(u""); return *p ? S_OK : E_OUTOFMEMORY; }
-        HRESULT WINAPI put_cookie(WCHAR *) override { return S_OK; }
-        HRESULT WINAPI get_cookie(WCHAR **p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; *p = alloc_bstr(u""); return *p ? S_OK : E_OUTOFMEMORY; }
+        HRESULT WINAPI put_domain(WCHAR *v) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->put_domain(v); }); }
+        HRESULT WINAPI get_domain(WCHAR **p) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->get_domain(p); }); }
+        HRESULT WINAPI put_cookie(WCHAR *v) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->put_cookie(v); }); }
+        HRESULT WINAPI get_cookie(WCHAR **p) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->get_cookie(p); }); }
         HRESULT WINAPI put_expando(int16_t) override { return S_OK; }
         HRESULT WINAPI get_expando(int16_t *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = VARIANT_TRUE_ie; return S_OK; }
         HRESULT WINAPI put_charset(WCHAR *) override { return S_OK; }
@@ -3153,50 +3332,50 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         }
         HRESULT WINAPI close() override { tt::ScopedLock lk(o->mu_); o->page_open_ = false; return S_OK; }
         HRESULT WINAPI clear() override { return S_OK; }
-        HRESULT WINAPI queryCommandSupported(WCHAR *, int16_t *p) override { if (p && tt_mem_writable(p, sizeof(*p))) *p = 0; return S_OK; }
-        HRESULT WINAPI queryCommandEnabled(WCHAR *, int16_t *p) override { if (p && tt_mem_writable(p, sizeof(*p))) *p = 0; return S_OK; }
-        HRESULT WINAPI queryCommandState(WCHAR *, int16_t *p) override { if (p && tt_mem_writable(p, sizeof(*p))) *p = 0; return S_OK; }
-        HRESULT WINAPI queryCommandIndeterm(WCHAR *, int16_t *p) override { if (p && tt_mem_writable(p, sizeof(*p))) *p = 0; return S_OK; }
-        HRESULT WINAPI queryCommandText(WCHAR *, WCHAR **p) override { if (p && tt_mem_writable(p, sizeof(*p))) *p = nullptr; return E_NOTIMPL; }
-        HRESULT WINAPI queryCommandValue(WCHAR *, VAR_ie *) override { return E_NOTIMPL; }
-        HRESULT WINAPI execCommand(WCHAR *, int16_t, VAR_ie, int16_t *p) override { if (p && tt_mem_writable(p, sizeof(*p))) *p = 0; return S_OK; }
-        HRESULT WINAPI execCommandShowHelp(WCHAR *, int16_t *p) override { if (p && tt_mem_writable(p, sizeof(*p))) *p = 0; return S_OK; }
-        HRESULT WINAPI createElement(WCHAR *, void **p) override { if (p && tt_mem_writable(p, sizeof(*p))) *p = nullptr; return E_NOTIMPL; }
-        HRESULT WINAPI put_onhelp(VAR_ie) override { return S_OK; }
-        HRESULT WINAPI get_onhelp(VAR_ie *) override { return E_NOTIMPL; }
-        HRESULT WINAPI put_onclick(VAR_ie) override { return S_OK; }
-        HRESULT WINAPI get_onclick(VAR_ie *) override { return E_NOTIMPL; }
-        HRESULT WINAPI put_ondblclick(VAR_ie) override { return S_OK; }
-        HRESULT WINAPI get_ondblclick(VAR_ie *) override { return E_NOTIMPL; }
-        HRESULT WINAPI put_onkeyup(VAR_ie) override { return S_OK; }
-        HRESULT WINAPI get_onkeyup(VAR_ie *) override { return E_NOTIMPL; }
-        HRESULT WINAPI put_onkeydown(VAR_ie) override { return S_OK; }
-        HRESULT WINAPI get_onkeydown(VAR_ie *) override { return E_NOTIMPL; }
-        HRESULT WINAPI put_onkeypress(VAR_ie) override { return S_OK; }
-        HRESULT WINAPI get_onkeypress(VAR_ie *) override { return E_NOTIMPL; }
-        HRESULT WINAPI put_onmouseup(VAR_ie) override { return S_OK; }
-        HRESULT WINAPI get_onmouseup(VAR_ie *) override { return E_NOTIMPL; }
-        HRESULT WINAPI put_onmousedown(VAR_ie) override { return S_OK; }
-        HRESULT WINAPI get_onmousedown(VAR_ie *) override { return E_NOTIMPL; }
-        HRESULT WINAPI put_onmousemove(VAR_ie) override { return S_OK; }
-        HRESULT WINAPI get_onmousemove(VAR_ie *) override { return E_NOTIMPL; }
-        HRESULT WINAPI put_onmouseout(VAR_ie) override { return S_OK; }
-        HRESULT WINAPI get_onmouseout(VAR_ie *) override { return E_NOTIMPL; }
-        HRESULT WINAPI put_onmouseover(VAR_ie) override { return S_OK; }
-        HRESULT WINAPI get_onmouseover(VAR_ie *) override { return E_NOTIMPL; }
-        HRESULT WINAPI put_onreadystatechange(VAR_ie) override { return S_OK; }
-        HRESULT WINAPI get_onreadystatechange(VAR_ie *) override { return E_NOTIMPL; }
-        HRESULT WINAPI put_onafterupdate(VAR_ie) override { return S_OK; }
-        HRESULT WINAPI get_onafterupdate(VAR_ie *) override { return E_NOTIMPL; }
-        HRESULT WINAPI put_onrowexit(VAR_ie) override { return S_OK; }
-        HRESULT WINAPI get_onrowexit(VAR_ie *) override { return E_NOTIMPL; }
-        HRESULT WINAPI put_onrowenter(VAR_ie) override { return S_OK; }
-        HRESULT WINAPI get_onrowenter(VAR_ie *) override { return E_NOTIMPL; }
-        HRESULT WINAPI put_ondragstart(VAR_ie) override { return S_OK; }
-        HRESULT WINAPI get_ondragstart(VAR_ie *) override { return E_NOTIMPL; }
-        HRESULT WINAPI put_onselectstart(VAR_ie) override { return S_OK; }
-        HRESULT WINAPI get_onselectstart(VAR_ie *) override { return E_NOTIMPL; }
-        HRESULT WINAPI elementFromPoint(LONG, LONG, void **p) override { if (p && tt_mem_writable(p, sizeof(*p))) *p = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI queryCommandSupported(WCHAR *c, int16_t *p) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->queryCommandSupported(c, p); }); }
+        HRESULT WINAPI queryCommandEnabled(WCHAR *c, int16_t *p) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->queryCommandEnabled(c, p); }); }
+        HRESULT WINAPI queryCommandState(WCHAR *c, int16_t *p) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->queryCommandState(c, p); }); }
+        HRESULT WINAPI queryCommandIndeterm(WCHAR *c, int16_t *p) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->queryCommandIndeterm(c, p); }); }
+        HRESULT WINAPI queryCommandText(WCHAR *c, WCHAR **p) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->queryCommandText(c, p); }); }
+        HRESULT WINAPI queryCommandValue(WCHAR *c, VAR_ie *p) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->queryCommandValue(c, p); }); }
+        HRESULT WINAPI execCommand(WCHAR *c, int16_t ui, VAR_ie v, int16_t *p) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->execCommand(c, ui, v, p); }); }
+        HRESULT WINAPI execCommandShowHelp(WCHAR *c, int16_t *p) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->execCommandShowHelp(c, p); }); }
+        HRESULT WINAPI createElement(WCHAR *t, void **p) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->createElement(t, p); }); }
+        HRESULT WINAPI put_onhelp(VAR_ie v) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->put_onhelp(v); }); }
+        HRESULT WINAPI get_onhelp(VAR_ie *p) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->get_onhelp(p); }); }
+        HRESULT WINAPI put_onclick(VAR_ie v) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->put_onclick(v); }); }
+        HRESULT WINAPI get_onclick(VAR_ie *p) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->get_onclick(p); }); }
+        HRESULT WINAPI put_ondblclick(VAR_ie v) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->put_ondblclick(v); }); }
+        HRESULT WINAPI get_ondblclick(VAR_ie *p) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->get_ondblclick(p); }); }
+        HRESULT WINAPI put_onkeyup(VAR_ie v) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->put_onkeyup(v); }); }
+        HRESULT WINAPI get_onkeyup(VAR_ie *p) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->get_onkeyup(p); }); }
+        HRESULT WINAPI put_onkeydown(VAR_ie v) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->put_onkeydown(v); }); }
+        HRESULT WINAPI get_onkeydown(VAR_ie *p) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->get_onkeydown(p); }); }
+        HRESULT WINAPI put_onkeypress(VAR_ie v) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->put_onkeypress(v); }); }
+        HRESULT WINAPI get_onkeypress(VAR_ie *p) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->get_onkeypress(p); }); }
+        HRESULT WINAPI put_onmouseup(VAR_ie v) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->put_onmouseup(v); }); }
+        HRESULT WINAPI get_onmouseup(VAR_ie *p) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->get_onmouseup(p); }); }
+        HRESULT WINAPI put_onmousedown(VAR_ie v) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->put_onmousedown(v); }); }
+        HRESULT WINAPI get_onmousedown(VAR_ie *p) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->get_onmousedown(p); }); }
+        HRESULT WINAPI put_onmousemove(VAR_ie v) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->put_onmousemove(v); }); }
+        HRESULT WINAPI get_onmousemove(VAR_ie *p) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->get_onmousemove(p); }); }
+        HRESULT WINAPI put_onmouseout(VAR_ie v) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->put_onmouseout(v); }); }
+        HRESULT WINAPI get_onmouseout(VAR_ie *p) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->get_onmouseout(p); }); }
+        HRESULT WINAPI put_onmouseover(VAR_ie v) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->put_onmouseover(v); }); }
+        HRESULT WINAPI get_onmouseover(VAR_ie *p) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->get_onmouseover(p); }); }
+        HRESULT WINAPI put_onreadystatechange(VAR_ie v) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->put_onreadystatechange(v); }); }
+        HRESULT WINAPI get_onreadystatechange(VAR_ie *p) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->get_onreadystatechange(p); }); }
+        HRESULT WINAPI put_onafterupdate(VAR_ie v) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->put_onafterupdate(v); }); }
+        HRESULT WINAPI get_onafterupdate(VAR_ie *p) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->get_onafterupdate(p); }); }
+        HRESULT WINAPI put_onrowexit(VAR_ie v) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->put_onrowexit(v); }); }
+        HRESULT WINAPI get_onrowexit(VAR_ie *p) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->get_onrowexit(p); }); }
+        HRESULT WINAPI put_onrowenter(VAR_ie v) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->put_onrowenter(v); }); }
+        HRESULT WINAPI get_onrowenter(VAR_ie *p) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->get_onrowenter(p); }); }
+        HRESULT WINAPI put_ondragstart(VAR_ie v) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->put_ondragstart(v); }); }
+        HRESULT WINAPI get_ondragstart(VAR_ie *p) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->get_ondragstart(p); }); }
+        HRESULT WINAPI put_onselectstart(VAR_ie v) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->put_onselectstart(v); }); }
+        HRESULT WINAPI get_onselectstart(VAR_ie *p) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->get_onselectstart(p); }); }
+        HRESULT WINAPI elementFromPoint(LONG x, LONG y, void **p) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->elementFromPoint(x, y, p); }); }
         HRESULT WINAPI get_parentWindow(IHTMLWindow2_ie **p) override
         {
             if (!tt_probe_out_ptr((void **)p)) return E_POINTER;
@@ -3204,13 +3383,13 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             *p = &o->window_;
             return S_OK;
         }
-        HRESULT WINAPI get_styleSheets(void **p) override { if (p && tt_mem_writable(p, sizeof(*p))) *p = nullptr; return E_NOTIMPL; }
-        HRESULT WINAPI put_onbeforeupdate(VAR_ie) override { return S_OK; }
-        HRESULT WINAPI get_onbeforeupdate(VAR_ie *) override { return E_NOTIMPL; }
-        HRESULT WINAPI put_onerrorupdate(VAR_ie) override { return S_OK; }
-        HRESULT WINAPI get_onerrorupdate(VAR_ie *) override { return E_NOTIMPL; }
+        HRESULT WINAPI get_styleSheets(void **p) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->get_styleSheets(p); }); }
+        HRESULT WINAPI put_onbeforeupdate(VAR_ie v) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->put_onbeforeupdate(v); }); }
+        HRESULT WINAPI get_onbeforeupdate(VAR_ie *p) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->get_onbeforeupdate(p); }); }
+        HRESULT WINAPI put_onerrorupdate(VAR_ie v) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->put_onerrorupdate(v); }); }
+        HRESULT WINAPI get_onerrorupdate(VAR_ie *p) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->get_onerrorupdate(p); }); }
         HRESULT WINAPI toString(WCHAR **p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; *p = alloc_bstr(u"[object HTMLDocument]"); return *p ? S_OK : E_OUTOFMEMORY; }
-        HRESULT WINAPI createStyleSheet(WCHAR *, LONG, void **p) override { if (p && tt_mem_writable(p, sizeof(*p))) *p = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI createStyleSheet(WCHAR *href, LONG idx, void **p) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->createStyleSheet(href, idx, p); }); }
     } doc_;
 
     /* ---- Proper IHlinkFrame / ITargetFrame / ITargetFrame2 tearoffs ---- */
@@ -5117,6 +5296,10 @@ public:
         host_ui2_.reset();
         host_sp_.reset();
         host_ambient_.reset();
+        mshtml_loc_.reset();
+        mshtml_win_.reset();
+        mshtml_doc_.reset();
+        pthread_mutex_destroy(&mshtml_mu_);
         pthread_mutex_destroy(&mu_);
     }
 

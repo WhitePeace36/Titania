@@ -48,6 +48,9 @@
 #include "p2_web_ifaces.h"
 #include "fingerprint.h"
 #include "cab.h"
+#include "http.h"
+#include "util/com_slots.h"
+#include "util/try_shared.h"
 #include "util/copy_over.h"
 #include <libxml/parser.h>
 #include <libxml/tree.h>
@@ -28990,7 +28993,100 @@ public:
         pthread_mutex_unlock(&rt_->mu);
         return stale ? E_UNEXPECTED_ : S_OK;
     }
-    HRESULT WINAPI AddTypeLib(const GUID &, DWORD, DWORD, DWORD) override { return S_OK; }
+    HRESULT WINAPI AddTypeLib(const GUID &rguidTypeLib, DWORD dwMaj, DWORD dwMin, DWORD dwFlags) override
+    {
+        const GUID *lib_guid = tt_refiid_ptr(rguidTypeLib);
+        GUID g{};
+        if (!lib_guid || !tt_probe_read_guid(lib_guid, &g)) return E_INVALIDARG;
+        SelfPinS<ActiveScriptEngineObj> self_pin(this);
+        ComBox<ScriptDispatchObj> gd;
+        LCID lcid = 0x0409;
+        bool bad_state = false;
+        pthread_mutex_lock(&mu_);
+        pthread_mutex_lock(&rt_->mu);
+        bad_state = (state_ == 4 || rt_->closed || !rt_->site);
+        lcid = rt_->lcid;
+        pthread_mutex_unlock(&rt_->mu);
+        gd = global_disp_;
+        pthread_mutex_unlock(&mu_);
+        if (bad_state || !gd) return E_UNEXPECTED_;
+
+        auto pLoadReg = TT_BUILTIN_FN("oleaut32", LoadRegTypeLib, HRESULT, const GUID *, WORD, WORD, LCID, ITypeLib **);
+        if (!pLoadReg) return TYPE_E_LIBNOTREGISTERED;
+        ITypeLib *tlb = nullptr;
+        HRESULT hr = pLoadReg(&g, static_cast<WORD>(dwMaj), static_cast<WORD>(dwMin), lcid, &tlb);
+        if (FAILED(hr) && lcid != 0)
+            hr = pLoadReg(&g, static_cast<WORD>(dwMaj), static_cast<WORD>(dwMin), 0, &tlb);
+        if (FAILED(hr) || !tlb) return FAILED(hr) ? hr : TYPE_E_LIBNOTREGISTERED;
+
+        tt::CallRefs refs;
+        refs.hold(tlb);
+        UINT count = 0;
+        { tt::AppCall app; count = tlb->GetTypeInfoCount(); }
+        for (UINT i = 0; i < count; i++) {
+            int tk = -1;
+            HRESULT thr;
+            { tt::AppCall app; thr = tlb->GetTypeInfoType(i, &tk); }
+            if (FAILED(thr) || (tk != 0 /* TKIND_ENUM */ && tk != 2 /* TKIND_MODULE */)) continue;
+            ITypeInfo *ti = nullptr;
+            { tt::AppCall app; thr = tlb->GetTypeInfo(i, &ti); }
+            if (FAILED(thr) || !ti || !tt_probe_com_slots(ti, {3, 6, 12, 19, 21})) {
+                if (ti) tt::com_release_safe(ti);
+                continue;
+            }
+            tt::CallRefs ti_refs;
+            ti_refs.hold(ti);
+            TYPEATTR *ta = nullptr;
+            { tt::AppCall app; thr = ti->GetTypeAttr(&ta); }
+            if (FAILED(thr) || !ta || !tt_mem_readable(ta, sizeof(TYPEATTR))) continue;
+            struct TaDrop { ITypeInfo *ti; TYPEATTR *ta; };
+            auto *tad = new (std::nothrow) TaDrop{ ti, ta };
+            if (!tad) { tt::AppCall app; ti->ReleaseTypeAttr(ta); continue; }
+            ti_refs.hold(tad, [](void *p) {
+                auto *x = static_cast<TaDrop *>(p);
+                { tt::AppCall app; x->ti->ReleaseTypeAttr(x->ta); }
+                delete x;
+            });
+            WORD nvars = ta->cVars;
+            for (WORD v = 0; v < nvars; v++) {
+                VARDESC *vd = nullptr;
+                { tt::AppCall app; thr = ti->GetVarDesc(v, &vd); }
+                if (FAILED(thr) || !vd || !tt_mem_readable(vd, sizeof(VARDESC))) continue;
+                struct VdDrop { ITypeInfo *ti; VARDESC *vd; };
+                auto *vdd = new (std::nothrow) VdDrop{ ti, vd };
+                if (!vdd) { tt::AppCall app; ti->ReleaseVarDesc(vd); continue; }
+                tt::CallRefs vd_refs;
+                vd_refs.hold(vdd, [](void *p) {
+                    auto *x = static_cast<VdDrop *>(p);
+                    { tt::AppCall app; x->ti->ReleaseVarDesc(x->vd); }
+                    delete x;
+                });
+                if (vd->varkind != 2 /* VAR_CONST */ || !vd->lpvarValue || !tt_mem_readable(vd->lpvarValue, sizeof(VARIANT)))
+                    continue;
+                BSTR bname = nullptr;
+                { tt::AppCall app; thr = ti->GetDocumentation(vd->memid, &bname, nullptr, nullptr, nullptr); }
+                if (FAILED(thr) || !bname) continue;
+                vd_refs.hold(bname, free_bstr_safe);
+                std::u16string cname;
+                if (!safe_read_wstr(bname, &cname, false) || cname.empty()) continue;
+                VARIANT val;
+                tt_VariantInit(&val);
+                if (FAILED(tt_VariantCopy(&val, vd->lpvarValue))) continue;
+                gd->ptr->set_member(cname, val, true, false, false, {}, false);
+                if (rt_->is_vbscript) {
+                    std::u16string lnm = script_ascii_lower(cname);
+                    pthread_mutex_lock(&rt_->mu);
+                    bool exists = false;
+                    for (const auto &d : rt_->vbs_global_decls) if (d.first == lnm) { exists = true; break; }
+                    if (!exists) rt_->vbs_global_decls.push_back({ std::move(lnm), 2 /* Const */ });
+                    pthread_mutex_unlock(&rt_->mu);
+                }
+                tt_VariantClear(&val);
+            }
+        }
+        (void)dwFlags;
+        return S_OK;
+    }
     HRESULT WINAPI GetScriptDispatch(const WCHAR *pstrItemName, IDispatch **ppdisp) override
     {
         if (!ppdisp || !tt_mem_writable(ppdisp, sizeof(void *))) return E_POINTER;
@@ -37392,22 +37488,254 @@ public:
 
 /* --- FreeThreadedXMLHTTP60 (IXMLHTTPRequest3 : IXMLHTTPRequest2) --- */
 
+class XhrMemStream final : public ISequentialStream_ {
+    LONG refs_ = 1;
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    std::string data_;
+    size_t pos_ = 0;
+    ~XhrMemStream() { pthread_mutex_destroy(&mu_); }
+public:
+    explicit XhrMemStream(std::string &&buf) : data_(std::move(buf)) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        const GUID *riid = tt_refiid_ptr(iid);
+        if (!probe_qi_args(riid, out, &hr)) return hr;
+        if (*riid == IID_IUnknown || *riid == IID_ISequentialStream_) {
+            AddRef(); *out = static_cast<ISequentialStream_ *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI Read(void *pv, ULONG cb, ULONG *pcbRead) override
+    {
+        if (pcbRead && !tt_mem_writable(pcbRead, sizeof(ULONG))) return E_POINTER;
+        if (pcbRead) *pcbRead = 0;
+        if (cb && (!pv || !tt_mem_writable(pv, cb))) return E_POINTER;
+        pthread_mutex_lock(&mu_);
+        size_t avail = data_.size() - pos_;
+        size_t take = std::min<size_t>(avail, cb);
+        if (take && pv) memcpy(pv, data_.data() + pos_, take);
+        pos_ += take;
+        pthread_mutex_unlock(&mu_);
+        if (pcbRead) *pcbRead = static_cast<ULONG>(take);
+        return (take == cb) ? S_OK : S_FALSE;
+    }
+    HRESULT WINAPI Write(const void *pv, ULONG cb, ULONG *pcbWritten) override
+    {
+        if (pcbWritten && !tt_mem_writable(pcbWritten, sizeof(ULONG))) return E_POINTER;
+        if (pcbWritten) *pcbWritten = 0;
+        if (cb && (!pv || !tt_mem_readable(pv, cb))) return E_POINTER;
+        if (cb) {
+            if (!tt::try_alloc_probe(cb)) return E_OUTOFMEMORY;
+            pthread_mutex_lock(&mu_);
+            data_.append(static_cast<const char *>(pv), cb);
+            pthread_mutex_unlock(&mu_);
+        }
+        if (pcbWritten) *pcbWritten = cb;
+        return S_OK;
+    }
+};
+
+struct XHR_COOKIE_ {
+    const WCHAR *pwszUrl;
+    const WCHAR *pwszName;
+    const WCHAR *pwszValue;
+    const WCHAR *pwszP3PPolicy;
+    FILETIME ftExpires;
+    DWORD dwFlags;
+};
+
+static HRESULT xhr_map_http_err(tt_http_err e)
+{
+    switch (e) {
+    case TT_HTTP_CANCELLED: return (HRESULT)0x80004004 /* E_ABORT */;
+    case TT_HTTP_TIMEOUT:   return (HRESULT)0x80072EE2 /* HRESULT_FROM_WIN32(ERROR_WINHTTP_TIMEOUT) */;
+    case TT_HTTP_URL:
+    case TT_HTTP_SCHEME:    return E_INVALIDARG;
+    case TT_HTTP_RESOLVE:   return (HRESULT)0x800C0005 /* INET_E_RESOURCE_NOT_FOUND */;
+    case TT_HTTP_CERT:
+    case TT_HTTP_CERT_REVOKED:
+    case TT_HTTP_CERT_REV_UNKNOWN:
+    case TT_HTTP_TLS:       return (HRESULT)0x800C0019 /* INET_E_SECURITY_PROBLEM */;
+    default:                return (HRESULT)0x800C0004 /* INET_E_CANNOT_CONNECT */;
+    }
+}
+
 class FreeThreadedXMLHTTP60Obj final : public IXMLHTTPRequest3_ {
     LONG refs_ = 1;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
-    std::u16string method_, url_;
+    std::u16string method_, url_, user_, pass_, proxy_user_, proxy_pass_;
     ComBox<IUnknown> callback_;
     ComBox<ISequentialStream_> custom_stream_;
     std::vector<std::pair<std::u16string, std::u16string>> req_headers_;
+    std::unordered_map<DWORD, uint64_t> props_;
+    tt_http_share *share_ = nullptr;
+    std::shared_ptr<tt_http_req> active_req_;
     bool opened_ = false;
     bool aborted_ = false;
+    bool headers_ready_ = false;
+    DWORD resp_status_ = 0;
+    std::u16string resp_status_text_;
+    std::u16string resp_raw_headers_;
+    std::vector<std::pair<std::u16string, std::u16string>> resp_headers_;
+
+    struct SendJob {
+        FreeThreadedXMLHTTP60Obj *self;
+        std::shared_ptr<tt_http_req> req;
+        ComBox<IUnknown> cb;
+        ComBox<ISequentialStream_> cs;
+        std::string req_body;
+    };
 
     ~FreeThreadedXMLHTTP60Obj()
     {
         ComBox<IUnknown> cb; cb.swap(callback_);
         ComBox<ISequentialStream_> cs; cs.swap(custom_stream_);
+        if (share_) { tt_http_share_free(share_); share_ = nullptr; }
         pthread_mutex_destroy(&mu_);
     }
+
+    static DWORD WINAPI send_worker(void *arg)
+    {
+        std::unique_ptr<SendJob> job(static_cast<SendJob *>(arg));
+        FreeThreadedXMLHTTP60Obj *self = job->self;
+        tt::CallRefs refs;
+        refs.hold(self, [](void *p) { static_cast<FreeThreadedXMLHTTP60Obj *>(p)->Release(); });
+        IUnknown *cb_raw = pin_box(refs, job->cb);
+        ISequentialStream_ *cs_raw = pin_box(refs, job->cs);
+        tt_http_req *r = job->req.get();
+
+        auto notify_err = [&](HRESULT ehr) {
+            {
+                pthread_mutex_lock(&self->mu_);
+                if (self->active_req_ == job->req) self->active_req_.reset();
+                pthread_mutex_unlock(&self->mu_);
+            }
+            if (cb_raw) tt_p2_web_xhr_notify_callback(cb_raw, static_cast<IXMLHTTPRequest3_ *>(self), 0, nullptr, nullptr, ehr);
+        };
+
+        auto is_cancelled = [&]() -> bool {
+            pthread_mutex_lock(&self->mu_);
+            bool c = self->aborted_ || self->active_req_ != job->req;
+            pthread_mutex_unlock(&self->mu_);
+            return c;
+        };
+
+        if (is_cancelled()) {
+            notify_err((HRESULT)0x80004004 /* E_ABORT */);
+            return 0;
+        }
+        if (!tt_http_available() || !tt_http_start(r)) {
+            tt_http_err e = tt_http_get_err(r);
+            tt_http_stop(r);
+            notify_err(xhr_map_http_err(e));
+            return 0;
+        }
+        if (is_cancelled()) {
+            tt_http_stop(r);
+            notify_err((HRESULT)0x80004004 /* E_ABORT */);
+            return 0;
+        }
+        if (!job->req_body.empty() && !tt_http_write(r, job->req_body.data(), job->req_body.size())) {
+            tt_http_err e = tt_http_get_err(r);
+            tt_http_stop(r);
+            notify_err(xhr_map_http_err(e));
+            return 0;
+        }
+        if (!tt_http_wait_headers(r)) {
+            tt_http_err e = tt_http_get_err(r);
+            tt_http_stop(r);
+            notify_err(xhr_map_http_err(e));
+            return 0;
+        }
+
+        DWORD st_code = 0;
+        std::u16string st_text, raw_hdrs;
+        std::vector<std::pair<std::u16string, std::u16string>> hdrs;
+        {
+            pthread_mutex_lock(&r->mu);
+            st_code = static_cast<DWORD>(r->status);
+            st_text = tt_utf8_to_u16(r->status_text.empty() ? std::string("OK") : r->status_text);
+            hdrs.reserve(r->resp.size());
+            for (const auto &kv : r->resp) {
+                std::u16string k = tt_utf8_to_u16(kv.first);
+                std::u16string v = tt_utf8_to_u16(kv.second);
+                raw_hdrs += k; raw_hdrs += u": "; raw_hdrs += v; raw_hdrs += u"\r\n";
+                hdrs.push_back({ std::move(k), std::move(v) });
+            }
+            pthread_mutex_unlock(&r->mu);
+        }
+        bool stale = false;
+        {
+            pthread_mutex_lock(&self->mu_);
+            if (self->aborted_ || self->active_req_ != job->req) {
+                stale = true;
+            } else {
+                self->resp_status_ = st_code;
+                self->resp_status_text_ = st_text;
+                self->resp_raw_headers_ = std::move(raw_hdrs);
+                self->resp_headers_ = std::move(hdrs);
+                self->headers_ready_ = true;
+            }
+            pthread_mutex_unlock(&self->mu_);
+        }
+        if (stale) {
+            tt_http_stop(r);
+            notify_err((HRESULT)0x80004004 /* E_ABORT */);
+            return 0;
+        }
+
+        std::string resp_bytes;
+        char chunk[2048];
+        long got = 0;
+        bool read_err = false, oom = false;
+        while ((got = tt_http_read(r, chunk, sizeof(chunk), false)) > 0) {
+            if (!tt::try_alloc_probe(static_cast<size_t>(got))) { oom = true; break; }
+            resp_bytes.append(chunk, static_cast<size_t>(got));
+        }
+        if (got < 0) read_err = true;
+        tt_http_err fin_err = tt_http_get_err(r);
+        tt_http_stop(r);
+        {
+            pthread_mutex_lock(&self->mu_);
+            if (self->aborted_ || self->active_req_ != job->req) stale = true;
+            if (self->active_req_ == job->req) self->active_req_.reset();
+            pthread_mutex_unlock(&self->mu_);
+        }
+        if (stale) { notify_err((HRESULT)0x80004004 /* E_ABORT */); return 0; }
+        if (oom) { notify_err(E_OUTOFMEMORY); return 0; }
+        if (read_err) { notify_err(xhr_map_http_err(fin_err)); return 0; }
+
+        ISequentialStream_ *resp_stream = cs_raw;
+        XhrMemStream *mem_stream = nullptr;
+        if (cs_raw && !resp_bytes.empty()) {
+            if (tt_probe_com_slots(cs_raw, {4})) {
+                size_t off = 0;
+                while (off < resp_bytes.size()) {
+                    ULONG n = static_cast<ULONG>(std::min<size_t>(resp_bytes.size() - off, 65536));
+                    ULONG wr = 0;
+                    HRESULT whr;
+                    { tt::AppCall app; whr = cs_raw->Write(resp_bytes.data() + off, n, &wr); }
+                    if (FAILED(whr) || wr == 0 || wr > n) break;
+                    off += wr;
+                }
+            }
+        } else if (!cs_raw) {
+            mem_stream = new (std::nothrow) XhrMemStream(std::move(resp_bytes));
+            if (!mem_stream) { notify_err(E_OUTOFMEMORY); return 0; }
+            refs.hold(mem_stream);
+            resp_stream = mem_stream;
+        }
+        if (cb_raw) {
+            tt_p2_web_xhr_notify_callback(cb_raw, static_cast<IXMLHTTPRequest3_ *>(self),
+                                          st_code, reinterpret_cast<const WCHAR *>(st_text.c_str()),
+                                          resp_stream, S_OK);
+        }
+        return 0;
+    }
+
 public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -37423,11 +37751,15 @@ public:
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
 
     HRESULT WINAPI Open(const WCHAR *method, const WCHAR *url, IUnknown *callback,
-                        const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *) override
+                        const WCHAR *user, const WCHAR *pass, const WCHAR *proxy_user, const WCHAR *proxy_pass) override
     {
-        std::u16string m, u;
+        std::u16string m, u, us, pa, pu, pp;
         if (!safe_read_wstr(method, &m, false) || m.empty() || !safe_read_wstr(url, &u, false) || u.empty())
             return E_INVALIDARG;
+        if (user && !safe_read_wstr(user, &us, true)) return E_INVALIDARG;
+        if (pass && !safe_read_wstr(pass, &pa, true)) return E_INVALIDARG;
+        if (proxy_user && !safe_read_wstr(proxy_user, &pu, true)) return E_INVALIDARG;
+        if (proxy_pass && !safe_read_wstr(proxy_pass, &pp, true)) return E_INVALIDARG;
         SelfPinS<FreeThreadedXMLHTTP60Obj> self_pin(this);
         ComBox<IUnknown> new_cb, old_cb;
         if (callback) {
@@ -37436,48 +37768,179 @@ public:
             new_cb = adopt_com(callback);
             if (!new_cb) return E_OUTOFMEMORY;
         }
+        std::shared_ptr<tt_http_req> old_req;
         pthread_mutex_lock(&mu_);
+        old_req = std::move(active_req_);
         old_cb.swap(callback_);
         callback_ = std::move(new_cb);
         method_ = std::move(m);
         url_ = std::move(u);
+        user_ = std::move(us);
+        pass_ = std::move(pa);
+        proxy_user_ = std::move(pu);
+        proxy_pass_ = std::move(pp);
+        req_headers_.clear();
+        resp_headers_.clear();
+        resp_raw_headers_.clear();
+        resp_status_ = 0;
+        headers_ready_ = false;
         opened_ = true;
         aborted_ = false;
         pthread_mutex_unlock(&mu_);
+        if (old_req) tt_http_cancel(old_req.get());
         return S_OK;
     }
-    HRESULT WINAPI Send(ISequentialStream_ *, ULONGLONG) override
+    HRESULT WINAPI Send(ISequentialStream_ *pBody, ULONGLONG cbBody) override
     {
         SelfPinS<FreeThreadedXMLHTTP60Obj> self_pin(this);
+        std::string body_bytes;
+        if (pBody) {
+            if (!tt_probe_com_slots(pBody, {3})) return E_INVALIDARG;
+            char buf[2048];
+            ULONGLONG remaining = cbBody;
+            for (;;) {
+                ULONG want = sizeof(buf);
+                if (cbBody > 0) {
+                    if (remaining == 0) break;
+                    if (remaining < want) want = static_cast<ULONG>(remaining);
+                }
+                ULONG got = 0;
+                HRESULT rhr;
+                { tt::AppCall app; rhr = pBody->Read(buf, want, &got); }
+                if (FAILED(rhr)) return rhr;
+                if (got > want) return E_FAIL;
+                if (got == 0) break;
+                if (!tt::try_alloc_probe(got)) return E_OUTOFMEMORY;
+                body_bytes.append(buf, got);
+                if (cbBody > 0) remaining -= got;
+                if (rhr == S_FALSE && cbBody == 0) break;
+            }
+        }
+
+        auto req = tt::try_make_shared<tt_http_req>();
+        if (!req) return E_OUTOFMEMORY;
+
         ComBox<IUnknown> cb;
         ComBox<ISequentialStream_> cs;
-        bool ok = false;
+        std::shared_ptr<tt_http_req> old_req;
+        bool ok = false, oom_share = false;
         pthread_mutex_lock(&mu_);
         ok = opened_;
-        cb = callback_;
-        cs = custom_stream_;
-        pthread_mutex_unlock(&mu_);
-        if (!ok) return E_UNEXPECTED_;
-        if (cb) {
-            tt::CallRefs refs;
-            IUnknown *cb_raw = pin_box(refs, cb);
-            ISequentialStream_ *cs_raw = pin_box(refs, cs);
-            if (!cb_raw) return E_OUTOFMEMORY;
-            static const WCHAR kOk[] = { 'O','K',0 };
-            tt_p2_web_xhr_notify_callback(cb_raw, static_cast<IXMLHTTPRequest3_ *>(this),
-                                          200, kOk, cs_raw, S_OK);
+        if (ok) {
+            if (!share_) {
+                share_ = tt_http_share_new();
+                if (!share_) oom_share = true;
+            }
+            if (!oom_share) {
+                cb = callback_;
+                cs = custom_stream_;
+                req->method = tt_u16_to_utf8(method_);
+                req->url = tt_u16_to_utf8(url_);
+                req->user = tt_u16_to_utf8(user_);
+                req->pass = tt_u16_to_utf8(pass_);
+                req->proxy_user = tt_u16_to_utf8(proxy_user_);
+                req->proxy_pass = tt_u16_to_utf8(proxy_pass_);
+                for (const auto &kv : req_headers_)
+                    req->headers.push_back({ tt_u16_to_utf8(kv.first), tt_u16_to_utf8(kv.second) });
+                req->share = share_;
+                if (auto it = props_.find(1 /* XHR_PROP_TIMEOUT */); it != props_.end() && it->second > 0)
+                    req->total_ms = static_cast<long>(std::min<ULONGLONG>(it->second, 0x7FFFFFFFu));
+                if (auto it = props_.find(9 /* XHR_PROP_IGNORE_CERT_ERRORS */); it != props_.end() && it->second)
+                    req->ignore_cert = static_cast<unsigned>(it->second);
+                if (!body_bytes.empty()) req->upload_total = body_bytes.size();
+                aborted_ = false;
+                headers_ready_ = false;
+                resp_headers_.clear();
+                resp_raw_headers_.clear();
+                old_req = std::move(active_req_);
+                active_req_ = req;
+            }
         }
+        pthread_mutex_unlock(&mu_);
+        if (old_req) tt_http_cancel(old_req.get());
+        if (!ok) return E_UNEXPECTED_;
+        if (oom_share) return E_OUTOFMEMORY;
+
+        /* Validate guest callback QI synchronously so a hostile/lying-QI object is rejected before
+         * spawning a background thread (and never dereferenced after caller returns). */
+        ComBox<IUnknown> valid_cb;
+        if (cb) {
+            tt::CallRefs qrefs;
+            IUnknown *raw_cb = pin_box(qrefs, cb);
+            if (raw_cb && tt_probe_com_slots(raw_cb, {})) {
+                static constexpr GUID kIID_Xhr2Cb = { 0xA44A9299, 0xE321, 0x40DE, { 0x88, 0x66, 0x34, 0x1B, 0x41, 0x66, 0x91, 0x62 } };
+                GUID g = kIID_Xhr2Cb;
+                IUnknown *cb2 = nullptr;
+                HRESULT qhr = E_NOINTERFACE;
+                { tt::AppCall app; qhr = raw_cb->QueryInterface(g, reinterpret_cast<void **>(&cb2)); }
+                if (SUCCEEDED(qhr) && cb2 && tt_probe_com_slots(cb2, {4, 6, 7})) {
+                    valid_cb = adopt_com(cb2);
+                } else if (SUCCEEDED(qhr) && cb2 && tt_probe_com_slots(cb2, {})) {
+                    tt::com_release_safe(cb2);
+                }
+            }
+            if (!valid_cb) {
+                pthread_mutex_lock(&mu_);
+                if (active_req_ == req) active_req_.reset();
+                pthread_mutex_unlock(&mu_);
+                return S_OK;
+            }
+        }
+
+        auto *job = new (std::nothrow) SendJob{ this, req, std::move(valid_cb), std::move(cs), std::move(body_bytes) };
+        if (!job) {
+            pthread_mutex_lock(&mu_);
+            if (active_req_ == req) active_req_.reset();
+            pthread_mutex_unlock(&mu_);
+            return E_OUTOFMEMORY;
+        }
+        AddRef();
+        auto pCreateThread = TT_BUILTIN_FN("kernel32", CreateThread, HANDLE, void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
+        auto pCloseHandle = TT_BUILTIN_FN("kernel32", CloseHandle, BOOL, HANDLE);
+        HANDLE th = pCreateThread ? pCreateThread(nullptr, 0, send_worker, job, 0, nullptr) : nullptr;
+        if (!th) {
+            delete job;
+            Release();
+            pthread_mutex_lock(&mu_);
+            if (active_req_ == req) active_req_.reset();
+            pthread_mutex_unlock(&mu_);
+            return E_OUTOFMEMORY;
+        }
+        if (pCloseHandle) pCloseHandle(th);
         return S_OK;
     }
     HRESULT WINAPI Abort() override
     {
-        pthread_mutex_lock(&mu_); aborted_ = true; pthread_mutex_unlock(&mu_);
+        std::shared_ptr<tt_http_req> r;
+        pthread_mutex_lock(&mu_);
+        aborted_ = true;
+        r = active_req_;
+        pthread_mutex_unlock(&mu_);
+        if (r) tt_http_cancel(r.get());
         return S_OK;
     }
-    HRESULT WINAPI SetCookie(const void *, DWORD *state) override
+    HRESULT WINAPI SetCookie(const void *pCookie, DWORD *state) override
     {
-        if (state && tt_mem_writable(state, sizeof(DWORD))) *state = 0;
-        return S_OK;
+        if (state && !tt_mem_writable(state, sizeof(DWORD))) return E_POINTER;
+        if (!pCookie || !tt_mem_readable(pCookie, sizeof(XHR_COOKIE_))) return E_INVALIDARG;
+        XHR_COOKIE_ c{};
+        memcpy(&c, pCookie, sizeof(c));
+        std::u16string u, n, v;
+        if (!safe_read_wstr(c.pwszUrl, &u, false) || u.empty()) return E_INVALIDARG;
+        if (c.pwszName && !safe_read_wstr(c.pwszName, &n, true)) return E_INVALIDARG;
+        if (c.pwszValue && !safe_read_wstr(c.pwszValue, &v, true)) return E_INVALIDARG;
+        std::string u8 = tt_u16_to_utf8(u);
+        std::string line = tt_u16_to_utf8(n);
+        if (!line.empty()) line += "=";
+        line += tt_u16_to_utf8(v);
+        pthread_mutex_lock(&mu_);
+        if (!share_) share_ = tt_http_share_new();
+        tt_http_share *sh = share_;
+        pthread_mutex_unlock(&mu_);
+        if (!sh) return E_OUTOFMEMORY;
+        DWORD err = tt_http_set_cookie(sh, u8.c_str(), line.c_str(), true);
+        if (state) *state = (err == 0) ? 1u /* XHR_COOKIE_STATE_ACCEPT */ : 4u /* XHR_COOKIE_STATE_REJECT */;
+        return (err == 0) ? S_OK : E_FAIL;
     }
     HRESULT WINAPI SetCustomResponseStream(ISequentialStream_ *stream) override
     {
@@ -37487,7 +37950,13 @@ public:
         pthread_mutex_lock(&mu_); old.swap(custom_stream_); custom_stream_ = std::move(ns); pthread_mutex_unlock(&mu_);
         return S_OK;
     }
-    HRESULT WINAPI SetProperty(DWORD, ULONGLONG) override { return S_OK; }
+    HRESULT WINAPI SetProperty(DWORD prop, ULONGLONG val) override
+    {
+        pthread_mutex_lock(&mu_);
+        props_[prop] = val;
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
     HRESULT WINAPI SetRequestHeader(const WCHAR *header, const WCHAR *value) override
     {
         std::u16string h, v;
@@ -37498,29 +37967,99 @@ public:
     HRESULT WINAPI GetAllResponseHeaders(WCHAR **headers) override
     {
         if (!headers || !tt_mem_writable(headers, sizeof(WCHAR *))) return E_POINTER;
-        static const WCHAR kEmpty[] = { 0 };
-        *headers = tt_co_wcsdup(kEmpty);
+        *headers = nullptr;
+        std::u16string raw;
+        bool ready = false;
+        pthread_mutex_lock(&mu_);
+        ready = headers_ready_;
+        raw = resp_raw_headers_;
+        pthread_mutex_unlock(&mu_);
+        if (!ready) return (HRESULT)0x8000000A /* E_PENDING */;
+        *headers = tt_co_wcsdup(reinterpret_cast<const WCHAR *>(raw.c_str()));
         return *headers ? S_OK : E_OUTOFMEMORY;
     }
-    HRESULT WINAPI GetCookie(const WCHAR *url, const WCHAR *, DWORD, ULONG *cookies_cnt, void **cookies) override
+    HRESULT WINAPI GetCookie(const WCHAR *url, const WCHAR *name, DWORD, ULONG *cookies_cnt, void **cookies) override
     {
-        std::u16string u;
+        std::u16string u, n;
         if (!safe_read_wstr(url, &u, false)) return E_INVALIDARG;
+        if (name && !safe_read_wstr(name, &n, true)) return E_INVALIDARG;
         if (!cookies_cnt || !cookies || !tt_mem_writable(cookies_cnt, sizeof(ULONG)) || !tt_mem_writable(cookies, sizeof(void *)))
             return E_POINTER;
         *cookies_cnt = 0;
         *cookies = nullptr;
+        pthread_mutex_lock(&mu_);
+        tt_http_share *sh = share_;
+        pthread_mutex_unlock(&mu_);
+        if (!sh) return S_OK;
+        std::string u8 = tt_u16_to_utf8(u);
+        std::string n8 = tt_u16_to_utf8(n);
+        std::string got = tt_http_get_cookies(sh, u8.c_str(), true, n8.empty() ? nullptr : n8.c_str());
+        if (got.empty()) return S_OK;
+        std::vector<std::pair<std::u16string, std::u16string>> pairs;
+        size_t pos = 0;
+        while (pos < got.size()) {
+            size_t semi = got.find(';', pos);
+            std::string part = got.substr(pos, semi == std::string::npos ? std::string::npos : semi - pos);
+            pos = (semi == std::string::npos) ? got.size() : semi + 1;
+            size_t s = part.find_first_not_of(" \t");
+            if (s == std::string::npos) continue;
+            part = part.substr(s);
+            size_t eq = part.find('=');
+            std::string k = (eq == std::string::npos) ? std::string() : part.substr(0, eq);
+            std::string v = (eq == std::string::npos) ? part : part.substr(eq + 1);
+            pairs.push_back({ tt_utf8_to_u16(k), tt_utf8_to_u16(v) });
+        }
+        if (pairs.empty()) return S_OK;
+        auto *arr = static_cast<XHR_COOKIE_ *>(tt_CoTaskMemAlloc(pairs.size() * sizeof(XHR_COOKIE_)));
+        if (!arr) return E_OUTOFMEMORY;
+        memset(arr, 0, pairs.size() * sizeof(XHR_COOKIE_));
+        for (size_t i = 0; i < pairs.size(); i++) {
+            arr[i].pwszUrl = tt_co_wcsdup(reinterpret_cast<const WCHAR *>(u.c_str()));
+            arr[i].pwszName = tt_co_wcsdup(reinterpret_cast<const WCHAR *>(pairs[i].first.c_str()));
+            arr[i].pwszValue = tt_co_wcsdup(reinterpret_cast<const WCHAR *>(pairs[i].second.c_str()));
+            if (!arr[i].pwszUrl || !arr[i].pwszName || !arr[i].pwszValue) {
+                for (size_t j = 0; j <= i; j++) {
+                    tt_CoTaskMemFree(const_cast<WCHAR *>(arr[j].pwszUrl));
+                    tt_CoTaskMemFree(const_cast<WCHAR *>(arr[j].pwszName));
+                    tt_CoTaskMemFree(const_cast<WCHAR *>(arr[j].pwszValue));
+                }
+                tt_CoTaskMemFree(arr);
+                return E_OUTOFMEMORY;
+            }
+        }
+        *cookies_cnt = static_cast<ULONG>(pairs.size());
+        *cookies = arr;
         return S_OK;
     }
     HRESULT WINAPI GetResponseHeader(const WCHAR *header, WCHAR **value) override
     {
         std::u16string h;
-        if (!safe_read_wstr(header, &h, false)) return E_INVALIDARG;
+        if (!safe_read_wstr(header, &h, false) || h.empty()) return E_INVALIDARG;
         if (!value || !tt_mem_writable(value, sizeof(WCHAR *))) return E_POINTER;
         *value = nullptr;
-        return E_NOTFOUND;
+        std::u16string joined;
+        bool ready = false, found = false;
+        pthread_mutex_lock(&mu_);
+        ready = headers_ready_;
+        for (const auto &kv : resp_headers_) {
+            if (tt_u16_ieq(kv.first, h)) {
+                if (found) joined += u", ";
+                joined += kv.second;
+                found = true;
+            }
+        }
+        pthread_mutex_unlock(&mu_);
+        if (!ready) return (HRESULT)0x8000000A /* E_PENDING */;
+        if (!found) return E_NOTFOUND;
+        *value = tt_co_wcsdup(reinterpret_cast<const WCHAR *>(joined.c_str()));
+        return *value ? S_OK : E_OUTOFMEMORY;
     }
-    HRESULT WINAPI SetClientCertificate(DWORD, const BYTE *, const WCHAR *) override { return S_OK; }
+    HRESULT WINAPI SetClientCertificate(DWORD cHash, const BYTE *pbHash, const WCHAR *pwszStore) override
+    {
+        if (cHash && (!pbHash || !tt_mem_readable(pbHash, cHash))) return E_INVALIDARG;
+        if (pwszStore) { std::u16string s; if (!safe_read_wstr(pwszStore, &s, true)) return E_INVALIDARG; }
+        return S_OK;
+    }
 };
 
 /* ================================================================== 6. itss (4 classes) */

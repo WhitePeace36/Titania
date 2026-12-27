@@ -4,6 +4,8 @@
  */
 #define COBJMACROS
 #define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <initguid.h>
 #include <ole2.h>
@@ -183,6 +185,7 @@ typedef struct TestXhrCb {
     int headers_called;
     int resp_called;
     DWORD status;
+    HANDLE done_ev;
 } TestXhrCb;
 
 static HRESULT STDMETHODCALLTYPE xcb_QI(IXMLHTTPRequest3Callback *This, REFIID riid, void **ppv)
@@ -205,13 +208,35 @@ static HRESULT STDMETHODCALLTYPE xcb_Hdrs(IXMLHTTPRequest3Callback *This, IXMLHT
     return S_OK;
 }
 static HRESULT STDMETHODCALLTYPE xcb_Data(IXMLHTTPRequest3Callback *This, IXMLHTTPRequest2 *x, ISequentialStream *s) { (void)This;(void)x;(void)s; return S_OK; }
+static DWORD WINAPI xhr_loopback_srv_495(void *arg)
+{
+    SOCKET s = (SOCKET)(uintptr_t)arg;
+    SOCKET c = accept(s, NULL, NULL);
+    if (c != INVALID_SOCKET) {
+        char buf[512];
+        recv(c, buf, sizeof(buf), 0);
+        const char *r = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK";
+        send(c, r, (int)strlen(r), 0);
+        closesocket(c);
+    }
+    return 0;
+}
+
 static HRESULT STDMETHODCALLTYPE xcb_Resp(IXMLHTTPRequest3Callback *This, IXMLHTTPRequest2 *x, ISequentialStream *s)
 {
     (void)x; (void)s;
-    ((TestXhrCb *)This)->resp_called++;
+    TestXhrCb *c = (TestXhrCb *)This;
+    c->resp_called++;
+    if (c->done_ev) SetEvent(c->done_ev);
     return S_OK;
 }
-static HRESULT STDMETHODCALLTYPE xcb_Err(IXMLHTTPRequest3Callback *This, IXMLHTTPRequest2 *x, HRESULT hr) { (void)This;(void)x;(void)hr; return S_OK; }
+static HRESULT STDMETHODCALLTYPE xcb_Err(IXMLHTTPRequest3Callback *This, IXMLHTTPRequest2 *x, HRESULT hr)
+{
+    (void)x; (void)hr;
+    TestXhrCb *c = (TestXhrCb *)This;
+    if (c->done_ev) SetEvent(c->done_ev);
+    return S_OK;
+}
 static HRESULT STDMETHODCALLTYPE xcb_SrvCert(IXMLHTTPRequest3Callback *This, IXMLHTTPRequest3 *x, DWORD e, DWORD c, const XHR_CERT *certs) { (void)This;(void)x;(void)e;(void)c;(void)certs; return S_OK; }
 static HRESULT STDMETHODCALLTYPE xcb_CliCert(IXMLHTTPRequest3Callback *This, IXMLHTTPRequest3 *x, DWORD c, const WCHAR **l) { (void)This;(void)x;(void)c;(void)l; return S_OK; }
 
@@ -1111,10 +1136,29 @@ static void test_msxml_dom_and_xhr(void)
     IXMLHTTPRequest3 *xhr = NULL;
     CHECK(CoCreateInstance(&CLSID_FreeThreadedXMLHTTP60, NULL, CLSCTX_INPROC_SERVER, &IID_IXMLHTTPRequest3, (void **)&xhr) == S_OK && xhr);
     if (xhr) {
+        WSADATA wsa;
+        WSAStartup(MAKEWORD(2, 2), &wsa);
+        SOCKET ls = socket(AF_INET, SOCK_STREAM, 0);
+        struct sockaddr_in sa; memset(&sa, 0, sizeof(sa));
+        sa.sin_family = AF_INET; sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        bind(ls, (struct sockaddr *)&sa, sizeof(sa));
+        listen(ls, 2);
+        int sl = sizeof(sa); getsockname(ls, (struct sockaddr *)&sa, &sl);
+        int port = ntohs(sa.sin_port);
+        HANDLE sth = CreateThread(NULL, 0, xhr_loopback_srv_495, (void *)(uintptr_t)ls, 0, NULL);
+
         TestXhrCb cb; memset(&cb, 0, sizeof(cb)); cb.iface.lpVtbl = &g_xcb_vtbl; cb.refs = 1;
-        CHECK(IXMLHTTPRequest3_Open(xhr, L"GET", L"https://example.com/", (IXMLHTTPRequest2Callback *)&cb.iface, NULL, NULL, NULL, NULL) == S_OK);
+        cb.done_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+        WCHAR url[64];
+        swprintf(url, 64, L"http://127.0.0.1:%d/", port);
+        CHECK(IXMLHTTPRequest3_Open(xhr, L"GET", url, (IXMLHTTPRequest2Callback *)&cb.iface, NULL, NULL, NULL, NULL) == S_OK);
         CHECK(IXMLHTTPRequest3_Send(xhr, NULL, 0) == S_OK);
+        CHECK(WaitForSingleObject(cb.done_ev, 4000) == WAIT_OBJECT_0);
         CHECK(cb.headers_called == 1 && cb.resp_called == 1 && cb.status == 200);
+        CloseHandle(cb.done_ev);
+        closesocket(ls);
+        if (sth) { WaitForSingleObject(sth, 1000); CloseHandle(sth); }
+        WSACleanup();
 
         IXMLHTTPRequest3Callback *def_cb = NULL;
         CHECK(IXMLHTTPRequest3_QueryInterface(xhr, &IID_IXMLHTTPRequest3Callback, (void **)&def_cb) == S_OK && def_cb);

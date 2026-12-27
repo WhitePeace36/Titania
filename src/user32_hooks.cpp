@@ -7,7 +7,7 @@
  * thread that installed it. Windows loads a global hook's DLL into every process of the desktop; Titania does not: a global
  * hook sees this process only, a low-level hook the input this process receives (Wayland tells a client of no other), and a
  * hook for another process's thread is refused (ERROR_ACCESS_DENIED) instead of never being called.
- * WH_SHELL, WH_FOREGROUNDIDLE, WH_DEBUG and WH_HARDWARE hooks can be installed and are never called.
+ * WH_DEBUG fires before hook dispatch; WH_SHELL, WH_FOREGROUNDIDLE and WH_HARDWARE hooks can be installed and are never called.
  * Caps Lock and Num Lock belong to the compositor: one whose key a low-level hook drops still toggles.
  *
  * Cost without a hook: callers test one bit of hook_mask (hooked(), user32_internal.h). No hook runs with a lock held. */
@@ -30,8 +30,11 @@ struct MSLLHOOKSTRUCT_ { POINT pt; DWORD mouseData, flags, time; ULONG_PTR dwExt
 struct MOUSEHOOKSTRUCTEX_ { POINT pt; HWND hwnd; UINT wHitTestCode; ULONG_PTR dwExtraInfo; DWORD mouseData; };
 struct CWPSTRUCT_ { LPARAM lParam; WPARAM wParam; UINT message; HWND hwnd; };
 struct CWPRETSTRUCT_ { LRESULT lResult; LPARAM lParam; WPARAM wParam; UINT message; HWND hwnd; };
+enum { WH_DEBUG_ = 9, WH_SHELL_ = 10, WH_FOREGROUNDIDLE_ = 11 };
+struct DEBUGHOOKINFO_ { DWORD idThread, idThreadInstaller; LPARAM lParam; WPARAM wParam; int code; };
 struct CBT_CREATEWND_ { xl_cs *lpcs; HWND hwndInsertAfter; };
 struct CBTACTIVATESTRUCT_ { BOOL fMouse; HWND hWndActive; };
+static_assert(sizeof(DEBUGHOOKINFO_) == (TT_64 ? 32 : 20));
 static_assert(sizeof(KBDLLHOOKSTRUCT_) == (TT_64 ? 24 : 20) && sizeof(MSLLHOOKSTRUCT_) == (TT_64 ? 32 : 24));
 static_assert(sizeof(MOUSEHOOKSTRUCTEX_) == (TT_64 ? 40 : 24) && offsetof(MOUSEHOOKSTRUCTEX_, mouseData) == (TT_64 ? 32 : 20));
 static_assert(sizeof(CWPSTRUCT_) == (TT_64 ? 32 : 16) && sizeof(CWPRETSTRUCT_) == (TT_64 ? 40 : 20));
@@ -188,6 +191,14 @@ static LRESULT call_create_hook(tt_hook *h, int code, WPARAM wp, LPARAM lp)
 static __attribute__((noinline)) LRESULT hook_invoke(tt_hook *h, int code, WPARAM wp, LPARAM lp, bool unicode,
                            const void *cwp_src = nullptr, size_t cwp_sz = 0, bool cwp_copydata = false)
 {
+    if (__builtin_expect(hooked(WH_DEBUG_), 0) && h->id != WH_DEBUG_) {
+        tt_thread *me = tt_ensure_thread();
+        DEBUGHOOKINFO_ dhi = { tt_win_id(me->tid), h->owner ? tt_win_id(h->owner->tid) : 0, lp, wp, code };
+        tt::UnwindUndo h_undo(h, hook_put_plain, true);
+        LRESULT dbg_r = call_hooks(WH_DEBUG_, 0 /* HC_ACTION */, (WPARAM)h->id, (LPARAM)&dhi, true);
+        h_undo.end();
+        if (dbg_r != 0) { hook_put(h); return 0; }
+    }
     uintptr_t sp = (uintptr_t)__builtin_frame_address(0);
     frames_unwound(sp);
     if (nframes == HOOK_DEPTH || !ensure_frames()) { hook_put(h); return 0; }
@@ -452,7 +463,7 @@ static HANDLE set_hook(int id, void *fn, HINSTANCE mod, DWORD tid, bool unicode)
      * its DLL_PROCESS_DETACH. A low-level hook's DLL is not loaded anywhere either. */
     bool global = !tid && !is_ll(id);
     if (global && !gmhe(4 /* FROM_ADDRESS */, (LPCWSTR)mod, &ref)) return hook_fail(ERROR_MOD_NOT_FOUND);
-    if (id == 9 /* WH_DEBUG */ || id == 10 /* WH_SHELL */ || id == 11 /* WH_FOREGROUNDIDLE */) TT_FIXME("SetWindowsHookEx(%d): WH_DEBUG, WH_SHELL and WH_FOREGROUNDIDLE hooks are never called\n", id);
+    if (id == WH_SHELL_ || id == WH_FOREGROUNDIDLE_) TT_FIXME("SetWindowsHookEx(%d): WH_SHELL and WH_FOREGROUNDIDLE hooks are never called\n", id);
     hooks_reap();
     tt_thread *me = tt_ensure_thread();
     tt_hook *h = (tt_hook *)calloc(1, sizeof *h);

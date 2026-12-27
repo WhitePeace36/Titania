@@ -17665,3 +17665,10 @@ src/com_runtime.cpp                  ^test_s135_w1_1440\b
 src/propsys.cpp                      ^test_s135_w1_1440\b
 src/crypt_msg.cpp                    ^test_s135_w1_1440\b
 tests/test_s135_w1_1440.c            ^test_s135_w1_1440\b
+src/odbc32.cpp                       ^test_stubs_p0_w3_1440\b
+src/p2_web_script_classes.cpp        ^test_stubs_p0_w3_1440\b
+src/wmi.cpp                          ^test_stubs_p0_w3_1440\b
+src/ieframe_webbrowser.cpp           ^test_stubs_p0_w3_1440\b
+src/user32_hooks.cpp                 ^test_stubs_p0_w3_1440\b
+src/richedit.cpp                     ^test_stubs_p0_w3_1440\b
+tests/test_stubs_p0_w3_1440.c        ^test_stubs_p0_w3_1440\b

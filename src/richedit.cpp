@@ -41,13 +41,14 @@
 #include "richedit.h"
 #include "controls_ref.h"
 #include "util/ascii.h"
+#include "util/call_refs.h"
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
-#include "util/try_alloc.h"
 #include "util/guest_probe.h"
 #include "util/peek_len.h"
 #include "util/com_slots.h"
 #include "util/k32_alloc.h"
+#include "util/str_conv.h"
 #include "util/try_alloc.h"
 #include "util/oleaut_decl.h"
 #include "util/file_save.h"
@@ -287,6 +288,11 @@ struct re {
     std::vector<void *> tom_children;    /* live TOM/site objects to detach on destroy */
     int freeze_count = 0;
     HANDLE doc_file = (HANDLE)(INT_PTR)-1; /* ITextDocument::Open held share-locked file */
+    /* EM_FORMATRANGE -> EM_DISPLAYBAND cached page band */
+    bool has_band = false;
+    HDC band_hdc = nullptr, band_hdc_target = nullptr;
+    RECT band_rc = {};
+    int band_cp_start = 0;
 };
 
 void re_ole_release_item(re_ole_item &it)
@@ -3447,7 +3453,12 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
     case EM_SETPASSWORDCHAR_: e->password_char = (WCHAR)wp; invalidate(h); return 0;
     case EM_GETPASSWORDCHAR_: return (LRESULT)e->password_char;
     case EM_FORMATRANGE_: {
-        if (!lp) return len(e);
+        if (!lp) {
+            e->has_band = false;
+            e->band_hdc = nullptr;
+            e->band_hdc_target = nullptr;
+            return len(e);
+        }
         struct FORMATRANGE_ { HDC hdc, hdcTarget; RECT rc, rcPage; CHARRANGE_ chrg; };
         FORMATRANGE_ *fr = (FORMATRANGE_ *)lp;
         if (!tt_mem_readable(fr, sizeof *fr) || !tt_mem_writable(fr, sizeof *fr)) return 0;
@@ -3502,10 +3513,97 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
         if (used_h == 0 && start == end) used_h = line_h;
         int64_t bottom64 = (int64_t)fr->rc.top + used_h * (int64_t)tpp_y;
         fr->rc.bottom = (LONG)std::clamp<int64_t>(bottom64, (int64_t)INT32_MIN, (int64_t)INT32_MAX);
+        e->has_band = (fr->hdc != nullptr);
+        e->band_hdc = fr->hdc;
+        e->band_hdc_target = fr->hdcTarget;
+        e->band_rc = fr->rc;
+        e->band_cp_start = start;
+        if (wp != 0 && fr->hdc) {
+            RECT saved_ur = e->user_rect;
+            bool saved_use = e->use_user_rect;
+            int saved_xs = e->xscroll, saved_ys = e->yscroll;
+            bool saved_wl = e->windowless;
+            RECT px = {
+                (LONG)((int64_t)fr->rc.left * dpix / 1440),
+                (LONG)((int64_t)fr->rc.top * dpiy / 1440),
+                (LONG)((int64_t)fr->rc.right * dpix / 1440),
+                (LONG)((int64_t)fr->rc.bottom * dpiy / 1440)
+            };
+            e->user_rect = px;
+            e->use_user_rect = true;
+            e->windowless = true;
+            e->xscroll = 0; e->yscroll = 0;
+            e->dirty = true;
+            ensure_layout(e);
+            if (start > 0 && !e->lines.empty()) {
+                int li = line_of(e, std::min(start, len(e)));
+                if (li >= 0 && (size_t)li < e->lines.size()) e->yscroll = e->lines[(size_t)li].y;
+            }
+            paint(e, fr->hdc);
+            e->user_rect = saved_ur;
+            e->use_user_rect = saved_use;
+            e->windowless = saved_wl;
+            e->xscroll = saved_xs; e->yscroll = saved_ys;
+            e->dirty = true;
+        }
         if (cp >= n && (fr->chrg.cpMax < 0 || fr->chrg.cpMax > n)) return n + 1;
         return cp;
     }
-    case EM_DISPLAYBAND_: return 0;   /* printing: not yet */
+    case EM_DISPLAYBAND_: {
+        if (!lp) return 1;
+        if (!tt_mem_readable((const void *)lp, sizeof(RECT))) return 0;
+        if (!e->has_band || !e->band_hdc) return 1;
+        RECT band_twips{};
+        memcpy(&band_twips, (const void *)lp, sizeof(RECT));
+        HDC dc = e->band_hdc;
+        HDC tdc = e->band_hdc_target ? e->band_hdc_target : dc;
+        UI("gdi32", GetDeviceCaps, int (WINAPI *)(HDC, int));
+        UI("gdi32", SaveDC, int (WINAPI *)(HDC));
+        UI("gdi32", RestoreDC, BOOL (WINAPI *)(HDC, int));
+        UI("gdi32", IntersectClipRect, int (WINAPI *)(HDC, int, int, int, int));
+        int dpix = tdc ? GetDeviceCaps_(tdc, 88 /* LOGPIXELSX */) : e->dpi;
+        int dpiy = tdc ? GetDeviceCaps_(tdc, 90 /* LOGPIXELSY */) : e->dpi;
+        if (dpix <= 0) dpix = 96;
+        if (dpiy <= 0) dpiy = 96;
+        RECT page_px = {
+            (LONG)((int64_t)e->band_rc.left * dpix / 1440),
+            (LONG)((int64_t)e->band_rc.top * dpiy / 1440),
+            (LONG)((int64_t)e->band_rc.right * dpix / 1440),
+            (LONG)((int64_t)e->band_rc.bottom * dpiy / 1440)
+        };
+        RECT clip_px = {
+            (LONG)((int64_t)band_twips.left * dpix / 1440),
+            (LONG)((int64_t)band_twips.top * dpiy / 1440),
+            (LONG)((int64_t)band_twips.right * dpix / 1440),
+            (LONG)((int64_t)band_twips.bottom * dpiy / 1440)
+        };
+        if (page_px.right <= page_px.left) page_px.right = std::max(page_px.left + 1, clip_px.right);
+        if (page_px.bottom <= page_px.top) page_px.bottom = std::max(page_px.top + 1, clip_px.bottom);
+        int saved = SaveDC_(dc);
+        IntersectClipRect_(dc, clip_px.left, clip_px.top, clip_px.right, clip_px.bottom);
+        RECT saved_ur = e->user_rect;
+        bool saved_use = e->use_user_rect;
+        bool saved_wl = e->windowless;
+        int saved_xs = e->xscroll, saved_ys = e->yscroll;
+        e->user_rect = page_px;
+        e->use_user_rect = true;
+        e->windowless = true;
+        e->xscroll = 0; e->yscroll = 0;
+        e->dirty = true;
+        ensure_layout(e);
+        if (e->band_cp_start > 0 && !e->lines.empty()) {
+            int li = line_of(e, std::min(e->band_cp_start, len(e)));
+            if (li >= 0 && (size_t)li < e->lines.size()) e->yscroll = e->lines[(size_t)li].y;
+        }
+        paint(e, dc);
+        e->user_rect = saved_ur;
+        e->use_user_rect = saved_use;
+        e->windowless = saved_wl;
+        e->xscroll = saved_xs; e->yscroll = saved_ys;
+        e->dirty = true;
+        if (saved) RestoreDC_(dc, saved);
+        return 1;
+    }
     }
     return defproc(h, m, wp, lp);
 }
@@ -4009,6 +4107,7 @@ struct ITextPara_ : IDispatch_ {
 
 TT_GUID(IID_IDataObject_,    0x0000010E, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IEnumFORMATETC_, 0x00000103, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IDropTarget_,    0x00000122, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IOleObject_,     0x00000112, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IViewObject_,    0x0000010D, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 
@@ -4067,6 +4166,13 @@ struct IDataObject_ : tt::IUnknown {
     virtual HRESULT WINAPI DAdvise(FORMATETC_ *f, DWORD advf, void *sink, DWORD *conn) = 0;
     virtual HRESULT WINAPI DUnadvise(DWORD conn) = 0;
     virtual HRESULT WINAPI EnumDAdvise(void **out) = 0;
+};
+struct POINTL_ { LONG x, y; };
+struct IDropTarget_ : tt::IUnknown {
+    virtual HRESULT WINAPI DragEnter(IDataObject_ *pDataObj, DWORD grfKeyState, POINTL_ pt, DWORD *pdwEffect) = 0;
+    virtual HRESULT WINAPI DragOver(DWORD grfKeyState, POINTL_ pt, DWORD *pdwEffect) = 0;
+    virtual HRESULT WINAPI DragLeave() = 0;
+    virtual HRESULT WINAPI Drop(IDataObject_ *pDataObj, DWORD grfKeyState, POINTL_ pt, DWORD *pdwEffect) = 0;
 };
 
 struct IRichEditOleCallback_ : tt::IUnknown {
@@ -5051,12 +5157,181 @@ HRESULT RE_THISCALL ts_TxGetNaturalSize(re_ITextServices *iface, DWORD aspect, H
     return 0;
 }
 
+struct ReDropTarget final : tt::Com<ReDropTarget, tt_tom::IDropTarget_> {
+    text_services *ts_;
+    bool can_accept_ = false;
+    explicit ReDropTarget(text_services *s) : ts_(s) { ts_inner_addref(&ts_->inner_unk); }
+    ~ReDropTarget() { ts_inner_release(&ts_->inner_unk); }
+
+    static DWORD pick_effect(DWORD keys, DWORD allowed)
+    {
+        if ((keys & 0x8u /* MK_CONTROL */) && (allowed & 1u /* DROPEFFECT_COPY */)) return 1u;
+        if (allowed & 1u) return 1u;
+        if (allowed & 2u /* DROPEFFECT_MOVE */) return 2u;
+        return 0u;
+    }
+    static bool query_fmt(tt_tom::IDataObject_ *d, WORD cf)
+    {
+        auto *fe = static_cast<tt_tom::FORMATETC_ *>(tt_heap_alloc(sizeof(tt_tom::FORMATETC_), true));
+        if (!fe) return false;
+        tt::UnwindUndo fe_u(fe, tt_heap_free);
+        fe->cfFormat = cf;
+        fe->dwAspect = 1 /* DVASPECT_CONTENT */;
+        fe->lindex = -1;
+        fe->tymed = 1 /* TYMED_HGLOBAL */;
+        HRESULT hr;
+        { tt::AppCall app; hr = d->QueryGetData(fe); }
+        fe_u.end();
+        tt_heap_free(fe);
+        return hr == 0;
+    }
+    static void release_stg(tt_tom::STGMEDIUM_ &m)
+    {
+        if (m.pUnkForRelease && tt_probe_com_iface(m.pUnkForRelease, 3, true)) {
+            tt::AppCall app;
+            m.pUnkForRelease->Release();
+        } else if (m.tymed == 1 /* TYMED_HGLOBAL */ && m.h) {
+            tt_GlobalFree(m.h);
+        }
+        m.tymed = 0; m.h = nullptr; m.pUnkForRelease = nullptr;
+    }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        return qi(iid, out, { &tt_tom::IID_IDropTarget_ });
+    }
+    HRESULT WINAPI DragEnter(tt_tom::IDataObject_ *pDataObj, DWORD grfKeyState, tt_tom::POINTL_, DWORD *pdwEffect) override
+    {
+        if (!pdwEffect || !tt_mem_writable(pdwEffect, sizeof(DWORD))) return (HRESULT)0x80070057;
+        tt::CallRefs self_ref;
+        AddRef();
+        self_ref.hold(static_cast<tt_tom::IDropTarget_ *>(this));
+        DWORD allowed = *pdwEffect;
+        *pdwEffect = 0;
+        can_accept_ = false;
+        if (!pDataObj || !tt_probe_com_iface(pDataObj, 6, true)) return (HRESULT)0x80070057;
+        if (readonly(&ts_->editor)) return 0;
+        bool ok = query_fmt(pDataObj, 13 /* CF_UNICODETEXT */) || query_fmt(pDataObj, 1 /* CF_TEXT */);
+        if (!ok && (ts_->editor.text_mode & TM_RICHTEXT)) {
+            UINT cf_rtf = rtf_format();
+            if (cf_rtf) ok = query_fmt(pDataObj, (WORD)cf_rtf);
+        }
+        can_accept_ = ok;
+        if (ok) *pdwEffect = pick_effect(grfKeyState, allowed);
+        return 0;
+    }
+    HRESULT WINAPI DragOver(DWORD grfKeyState, tt_tom::POINTL_, DWORD *pdwEffect) override
+    {
+        if (!pdwEffect || !tt_mem_writable(pdwEffect, sizeof(DWORD))) return (HRESULT)0x80070057;
+        DWORD allowed = *pdwEffect;
+        *pdwEffect = (can_accept_ && !readonly(&ts_->editor)) ? pick_effect(grfKeyState, allowed) : 0;
+        return 0;
+    }
+    HRESULT WINAPI DragLeave() override { can_accept_ = false; return 0; }
+    HRESULT WINAPI Drop(tt_tom::IDataObject_ *pDataObj, DWORD grfKeyState, tt_tom::POINTL_, DWORD *pdwEffect) override
+    {
+        if (!pdwEffect || !tt_mem_writable(pdwEffect, sizeof(DWORD))) return (HRESULT)0x80070057;
+        tt::CallRefs self_ref;
+        AddRef();
+        self_ref.hold(static_cast<tt_tom::IDropTarget_ *>(this));
+        DWORD allowed = *pdwEffect;
+        *pdwEffect = 0;
+        can_accept_ = false;
+        if (!pDataObj || !tt_probe_com_iface(pDataObj, 6, true)) return (HRESULT)0x80070057;
+        if (readonly(&ts_->editor)) return 0;
+
+        struct DropStage { tt_tom::FORMATETC_ fe; tt_tom::STGMEDIUM_ stg; };
+        auto *st = static_cast<DropStage *>(tt_heap_alloc(sizeof(DropStage), true));
+        if (!st) return (HRESULT)0x8007000E;
+        tt::UnwindUndo st_u(st, tt_heap_free);
+        auto try_get = [&](WORD cf) -> bool {
+            memset(st, 0, sizeof(*st));
+            st->fe.cfFormat = cf;
+            st->fe.dwAspect = 1;
+            st->fe.lindex = -1;
+            st->fe.tymed = 1 /* TYMED_HGLOBAL */;
+            HRESULT hr;
+            { tt::AppCall app; hr = pDataObj->GetData(&st->fe, &st->stg); }
+            if (hr == 0 && st->stg.tymed == 1 && st->stg.h != nullptr) return true;
+            if (hr == 0) release_stg(st->stg);
+            return false;
+        };
+
+        std::string rtf;
+        std::u16string text;
+        bool have_text = false;
+        if ((ts_->editor.text_mode & TM_RICHTEXT)) {
+            UINT cf_rtf = rtf_format();
+            if (cf_rtf && try_get((WORD)cf_rtf)) {
+                HANDLE g = st->stg.h;
+                SIZE_T bytes = tt_GlobalSize(g);
+                if (const char *p = static_cast<const char *>(tt_GlobalLock(g))) {
+                    size_t rlen = 0;
+                    if (tt_safe_strnlen(p, 1, bytes, &rlen) && tt::try_str_reset_resize(rtf, rlen)) {
+                        if (rlen && !tt_peek_copy(rtf.data(), p, rlen)) rtf.clear();
+                    }
+                    tt_GlobalUnlock(g);
+                }
+                release_stg(st->stg);
+            }
+        }
+        if (rtf.empty() && try_get(13 /* CF_UNICODETEXT */)) {
+            HANDLE g = st->stg.h;
+            SIZE_T bytes = tt_GlobalSize(g);
+            if (const char16_t *p = static_cast<const char16_t *>(tt_GlobalLock(g))) {
+                size_t wmax = bytes / sizeof(char16_t), wlen = 0;
+                if (tt_safe_wcsnlen(reinterpret_cast<const WCHAR *>(p), wmax, &wlen) && tt::try_str_reset_resize(text, wlen)) {
+                    if (!wlen || tt_peek_copy(text.data(), p, wlen * sizeof(char16_t))) have_text = true;
+                    else text.clear();
+                }
+                tt_GlobalUnlock(g);
+            }
+            release_stg(st->stg);
+        }
+        if (rtf.empty() && !have_text && try_get(1 /* CF_TEXT */)) {
+            HANDLE g = st->stg.h;
+            SIZE_T bytes = tt_GlobalSize(g);
+            if (const char *p = static_cast<const char *>(tt_GlobalLock(g))) {
+                size_t alen = 0;
+                std::string astr;
+                if (tt_safe_strnlen(p, 1, bytes, &alen) && tt::try_str_reset_resize(astr, alen)) {
+                    if (!alen || tt_peek_copy(astr.data(), p, alen)) {
+                        text = tt_acp_to_u16(astr);
+                        have_text = true;
+                    }
+                }
+                tt_GlobalUnlock(g);
+            }
+            release_stg(st->stg);
+        }
+        st_u.end();
+        tt_heap_free(st);
+
+        if (!rtf.empty() && is_rtf(rtf.data(), rtf.size())) {
+            load_rtf(&ts_->editor, rtf.data(), rtf.size(), true, true);
+            ts_->editor.modified = true;
+            *pdwEffect = pick_effect(grfKeyState, allowed);
+        } else if (have_text) {
+            insert_text(&ts_->editor, text, true, false, true);
+            *pdwEffect = pick_effect(grfKeyState, allowed);
+        }
+        if (*pdwEffect) {
+            ts_->editor.dirty = true;
+            if (auto fn = ts_host_slot(ts_->host, &re_ITextHostVtbl::TxViewChange)) { tt::AppCall app; fn(ts_->host, TRUE); }
+        }
+        return 0;
+    }
+};
+
 HRESULT RE_THISCALL ts_TxGetDropTarget(re_ITextServices *iface, void **ppDropTarget)
 {
-    (void)iface;
-    if (!ppDropTarget || !tt_mem_writable(ppDropTarget, sizeof(*ppDropTarget))) return (HRESULT)0x80004003;
+    if (!ppDropTarget || !tt_mem_writable(ppDropTarget, sizeof(*ppDropTarget))) return (HRESULT)0x80070057;
     *ppDropTarget = nullptr;
-    return (HRESULT)0x80004001; /* E_NOTIMPL: OLE drag-drop not attached */
+    text_services *s = ts_from_ts(iface);
+    auto *dt = new (std::nothrow) ReDropTarget(s);
+    if (!dt) return (HRESULT)0x8007000E;
+    *ppDropTarget = static_cast<tt_tom::IDropTarget_ *>(dt);
+    return 0;
 }
 
 HRESULT RE_THISCALL ts_OnTxPropertyBitsChange(re_ITextServices *iface, DWORD dwMask, DWORD dwBits)
