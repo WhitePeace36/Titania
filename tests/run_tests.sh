@@ -7318,7 +7318,7 @@ run "test_h16_mf2_1440 (Hunt-16 Media Siblings 2: SIB-H16CB-6/7/9/10/25/27/28, S
 run "test_h16_rodgfx_1440 (Hunt-16 SIB-H16CB2-18/21 H16S-HOST-RODATA-TO-GUEST: dwrite_tables, dwrite_text, d2d1_effect, d2d1_geom, wic, devenum guest-heap staging)" "TEST_H16_RODGFX_1440 OK" sh -c 'D=$(mktemp -d) || exit 1; trap "kill \$P 2>/dev/null; command rm -rf \"\$D\"" EXIT; : >"$D/log"; python3 -I ../../tests/fake_hid.py "$D" 30 >"$D/log" 2>&1 & P=$!; i=0; until grep -q "FAKE HID READY" "$D/log" || [ $i -ge 200 ]; do sleep 0.05; i=$((i+1)); done; env -u TITANIA_BUNDLED WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_JOYSTICK=0 TITANIA_HID_ROOT="$D" prlimit --core=1 ../titania test_h16_rodgfx_1440.exe; R=$?; kill $P 2>/dev/null; wait $P 2>/dev/null; exit $R'
 run "test_sigq_suspend_1440 (SIB-SIGQ-1: SIG_SUSPEND SigQ coalescing, stale fast-path, susp_seen cleanup, SUSP_SELF, special APC)" "TEST_SIGQ_SUSPEND_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_sigq_suspend_1440.exe
 run "test_nw_perf_k32_1440 (Deadlock/NW hot leaf prologues kernel32/heap/ntdll + H16E-6 ftruncate EINTR + SIB-H16SP-14 dir_cursor)" "TEST_NW_PERF_K32_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_nw_perf_k32_1440.exe
-run "test_ananicy_icon_1440 (ananicy-cpp-lunar cmdline/comm identity, per-program Wayland app_id, PE RT_GROUP_ICON fallback, H17B-12)" "TEST_ANANICY_ICON_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 prlimit --core=1 ../titania test_ananicy_icon_1440.exe arg_one arg_two
+run "test_ananicy_icon_1440 (ananicy-cpp-lunar cmdline/comm identity, per-program Wayland app_id, PE RT_GROUP_ICON fallback, H17B-12)" "TEST_ANANICY_ICON_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 prlimit --core=1 ../titania "$PWD/$B/tests/test_ananicy_icon_1440.exe" arg_one arg_two
 run "test_h17_game1_1440 (Hunt-17 Gaming P1: H17B-8 D3DKMT keyed-mutex post-wait pokes, H17B-2 multi-fence wait, H17D-2 xusb sync_undo PlainLock, H17D-3 hooks on_hook PlainLock, H17B-1 xproc on_fd PlainLock, H17D-4 SetPhysicalCursorPos DPI ctx)" "TEST_H17_GAME1_1440 OK" sh -c 'D=$(mktemp -d) || exit 1; trap "kill \$P 2>/dev/null; command rm -rf \"\$D\"" EXIT; : >"$D/log"; FAKE_PAD_32='"$PAD32"' python3 -I ../../tests/fake_xusb.py "$D" 30 >"$D/log" 2>&1 & P=$!; i=0; until grep -q "FAKE XUSB READY" "$D/log" || [ $i -ge 200 ]; do sleep 0.05; i=$((i+1)); done; : >"$D/ready"; env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_INPUT_DIR="$D/input" TITANIA_HID_ROOT="$D/hid" H17_XUSB_DIR="$D" prlimit --core=1 ../titania test_h17_game1_1440.exe; R=$?; kill $P 2>/dev/null; wait $P 2>/dev/null; exit $R'
 run "test_h17_hiddc_1440 (Hunt-17 Gaming P1: H17D-1 HID per-Report-ID wire len, H17D-6 DInput Effect/SendDeviceData probes, H17B-4 SendInput snapshot, H17B-7/3 DComp SelfPin/GetBuffer SEH/post-AppCall out)" "TEST_H17_HIDDC_1440 OK" sh -c 'D=$(mktemp -d) || exit 1; trap "kill \$FP 2>/dev/null; command rm -rf \"\$D\"" EXIT; mkdir -p "$D/in" "$D/hid/dev" "$D/hid/sys/class/hidraw/hidraw0" "$D/hid/sys/class/hidraw/hidraw1" "$D/hid/sys/devices/pci0000:00/0000:00:14.0/usb1/1-1/1-1:1.0/0003:054C:0CE6.0001" "$D/hid/sys/devices/virtual/misc/uhid/0005:054C:0CE6.0002" || exit 1; python3 -I -c "
 import os, select, socket, struct, sys, time
@@ -7988,6 +7988,34 @@ else skip "test_battlebit_menu_1440" "no FFmpeg for this runtime (titania --ffmp
 run "test_s147_w2_1440 (Sweep 147 P2 Win11 26100 parity S147-OPEN-8..15,17: setupapi/cfgmgr32, dbgeng, dbghelp, winspool/msisip, shell32, uxtheme, mfplat/msdmo, msxml6, gdi32)" "TEST_S147_W2_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_AUDIO=null TITANIA_STRICT=1 prlimit --core=1 ../titania test_s147_w2_1440.exe
 run "test_s148_w1_1440 (Sweep 148 Wave 1 OPEN-1,2,3,4,14,17,21: SDDL XA case-insensitive @USER./sechost @36/@28 ABI, CredBackupCredentials 5, ntdll RtlpConvert* PUNICODE_STRING, AF_UNIX SOCK_DGRAM 10047 & unbound getsockname 10022, wshtcpip.dll builtin & WSH*, WSANSPIoctl 10045/997, WSAGetServiceClassNameByClassId 10065)" "TEST_S148_W1_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_s148_w1_1440.exe
 run "test_s148_w2_1440 (Sweep 148 Wave 2+3 S148-OPEN-5..13,15,18,19: PSS flags/len/WalkMarkerFree, profapi #104, nls_geo 3-dec, xps GetDocumentTypeFromFile, thread_profiling C00000F0/F1, wbemdisp ExecNotificationQuery, LsaLogonUser, CoreUIOpenExisting, frozen IContext, ncrypt notify/iface, PageSetupDlg units, oledlg exact cbStruct)" "TEST_S148_W2_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_s148_w2_1440.exe
+run "test_cmdline_fullpath_1440 (full Windows .exe path in /proc/pid/cmdline on direct long-args, preloader slack reclaim, CreateProcess Z:/C: children, short fallback)" "TEST_CMDLINE_FULLPATH_1440 OK" python3 -I -c '
+import os, subprocess, sys
+x64 = b"x86-64" in subprocess.check_output(["../titania", "--version"])
+pre = os.path.abspath("../wine64-preloader" if x64 else "../wine-preloader")
+ldr = os.path.abspath("../wine64" if x64 else "../wine")
+exe = os.path.abspath("test_cmdline_fullpath_1440.exe")
+env = os.environ.copy()
+env.update({"WAYLAND_DISPLAY": "titania-none-%d" % os.getpid(), "PIPEWIRE_REMOTE": "titania-no-such-server", "TITANIA_STRICT": "1"})
+def must(args, needle, e=None):
+    r = subprocess.run(args, env=e or env, capture_output=True, text=True)
+    if r.returncode != 0 or needle not in r.stdout:
+        print("FAIL:", args, "rc=", r.returncode, "out=", repr(r.stdout), "err=", repr(r.stderr))
+        sys.exit(1)
+# 1. Direct relative exe + long args where full_arg0 fits in orig_argv_span but full_arg0 + args does not
+pad1 = "A" * (len(exe) + 16)
+pad2 = "B" * 64
+must(["../titania", "test_cmdline_fullpath_1440.exe", "--direct-long-args", pad1, pad2], "DIRECT_LONG_ARGS OK")
+# 2. Static wine*-preloader with relative loader+exe so full_arg0+args fits ONLY with reclaimed preloader slack
+rel_ldr = "../wine64" if x64 else "../wine"
+must([pre, rel_ldr, "test_cmdline_fullpath_1440.exe", "--preloader-slack", "payload_ok"], "PRELOADER_SLACK OK")
+# 3. Short relative exe with no args (fallback to basename without touching environ)
+if len("../titania") + 1 + len("test_cmdline_fullpath_1440.exe") + 1 < len("Z:" + exe) + 1:
+    ef = env.copy(); ef["TT_CMDLINE_FALLBACK_TEST"] = "ok_1440"
+    must(["../titania", "test_cmdline_fullpath_1440.exe"], "SHORT_FALLBACK OK", ef)
+# 4. Main suite: absolute direct launch + CreateProcess Z:/C: children with short/relative lpCommandLine + long args
+must(["../titania", exe, "main_arg1", "main_arg2"], "TEST_CMDLINE_FULLPATH_1440 OK")
+print("TEST_CMDLINE_FULLPATH_1440 OK")
+'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

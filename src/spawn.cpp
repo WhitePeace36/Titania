@@ -3077,8 +3077,44 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
     }
     envp.push_back(NULL);
     std::string self_buf(PATH_MAX, '\0');
+    const char *rt_exec = tt_runtime_exec(self_buf.data());
     char arg0[] = "titania";
-    char *argv[] = { arg0, (char *)opt.exe.c_str(), NULL };
+    /* Carry the child's post-arg0 command-line tail in Linux argv so the child's in-place
+     * /proc/<pid>/cmdline rewrite always has span for the full Windows .exe path + all args
+     * (the child parses its real Windows command line from tt_spawn_info, ignoring Linux argv[2..]). */
+    tt::U8 cmd_u8(opt.cmd.empty() ? nullptr : (const WCHAR *)opt.cmd.c_str());
+    std::vector<std::string> arg_chunks;
+    std::vector<char *> argv;
+    argv.push_back(arg0);
+    argv.push_back((char *)opt.exe.c_str());
+    if (const char *p = cmd_u8.c_str()) {
+        while (*p == ' ' || *p == '\t') p++;
+        bool q = false;
+        while (*p && (q || (*p != ' ' && *p != '\t'))) {
+            size_t bs = 0; while (p[bs] == '\\') bs++;
+            if (p[bs] == '"') {
+                if (bs & 1) { p += bs + 1; continue; }
+                p += bs;
+                if (q && p[1] == '"') { p += 2; continue; }
+                q = !q; p++;
+                continue;
+            }
+            if (bs) { p += bs; continue; }
+            p++;
+        }
+        while (*p == ' ' || *p == '\t') p++;
+        size_t tlen = strlen(p);
+        if (tlen > 0) {
+            if (tlen <= 65536) {
+                argv.push_back((char *)p);
+            } else {
+                for (size_t off = 0; off < tlen; off += 65536)
+                    arg_chunks.emplace_back(p + off, std::min<size_t>(65536, tlen - off));
+                for (std::string &c : arg_chunks) argv.push_back(c.data());
+            }
+        }
+    }
+    argv.push_back(nullptr);
     pid_t pid;
     /* its integrity level, from its token as we made it (the broker trusts this, not the child's word), recorded
      * before the child can send a request: the lock is held across the spawn */
@@ -3098,7 +3134,11 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
     }
     pthread_mutex_lock(&child_il_lock);
     const uint64_t created = spawn_times(sh)->created = tt_now_ft100();
-    int r = posix_spawn(&pid, tt_runtime_exec(self_buf.data()), &fa, use_sattr ? &sattr : NULL, argv, envp.data());
+    int r = posix_spawn(&pid, rt_exec, &fa, use_sattr ? &sattr : NULL, argv.data(), envp.data());
+    if (r == E2BIG && argv.size() > 3) {
+        char *min_argv[] = { arg0, (char *)opt.exe.c_str(), NULL };
+        r = posix_spawn(&pid, rt_exec, &fa, use_sattr ? &sattr : NULL, min_argv, envp.data());
+    }
     if (!r) child_il_record_locked(pid, child_il);
     pthread_mutex_unlock(&child_il_lock);
     if (use_sattr) posix_spawnattr_destroy(&sattr);

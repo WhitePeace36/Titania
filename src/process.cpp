@@ -35,6 +35,7 @@
 #include <spawn.h>
 #include <sys/random.h>
 #include <sys/wait.h>
+#include <sys/auxv.h>
 #include <fenv.h>
 #include <termios.h>
 #include <threads.h>
@@ -4003,10 +4004,11 @@ static void run_in_other_runtime(char **argv, const char *exe)
 const char *tt_exe_path(void) { return exe_path; }
 
 /* Wine/Proton process-identity protocol for EOS/EAC, ananicy-cpp-lunar & desktop process monitors:
- * rewrite the original Linux argv span in place with the resolved Windows .exe path (or basename if
- * the full path would overflow/crowd out args, normalizing trailing .EXE to .exe so ananicy-cpp-lunar's
- * ends_with(".exe") splits on '/' and '\') plus NUL-separated args. EOS EAC games defer this rewrite
- * to tt_anticheat_name_process() right before PRCTL #3 (matching Wine's rebuild_argv() + set_process_name()). */
+ * rewrite the original Linux argv span in place with the resolved Windows .exe path (falling back to
+ * basename only when even the full path alone exceeds the argv span, normalizing trailing .EXE to .exe
+ * so ananicy-cpp-lunar's ends_with(".exe") splits on '/' and '\') plus as many full NUL-separated args
+ * as fit. EOS EAC games defer this rewrite to tt_anticheat_name_process() right before PRCTL #3
+ * (matching Wine's rebuild_argv() + set_process_name()). */
 static char *proc_argv_buf;
 static size_t proc_argv_span;
 
@@ -4045,16 +4047,7 @@ static std::string rewrite_process_cmdline(char *argv_buf, size_t argv_span)
     if (base_arg0.empty()) return {};
 
     if (buf_safe && base_arg0.size() + 1 <= argv_span) {
-        size_t args_bytes = 0;
-        bool args_overflow = false;
-        for (int i = 1; i < tt_argc && tt_argv && tt_argv[i]; i++) {
-            size_t l = strlen(tt_argv[i]) + 1;
-            if (l > argv_span - args_bytes) { args_overflow = true; break; }
-            args_bytes += l;
-        }
-        const std::string &arg0 = (!args_overflow && full_arg0.size() + 1 <= argv_span - args_bytes)
-                                      ? full_arg0
-                                      : base_arg0;
+        const std::string &arg0 = (full_arg0.size() + 1 <= argv_span) ? full_arg0 : base_arg0;
         size_t pos = arg0.size() + 1;
         memcpy(argv_buf, arg0.c_str(), pos);
         for (int i = 1; i < tt_argc && tt_argv && tt_argv[i]; i++) {
@@ -4073,7 +4066,7 @@ void tt_process_rewrite_cmdline(void)
     (void)rewrite_process_cmdline(proc_argv_buf, proc_argv_span);
 }
 
-int main(int argc, char **argv)
+int main(int argc, char **argv, char **envp)
 {
     /* signals the starter had blocked stay blocked over exec (bug: SuspendThread hung, a blocked SIGSYS or SIGSEGV killed the start),
      * keeping SIG_IOWAKE (SIG_SOCKWAKE) blocked so every child thread inherits it blocked without per-thread rt_sigprocmask */
@@ -4083,9 +4076,21 @@ int main(int argc, char **argv)
     if (argc > 0 && argv && argv[0]) {
         orig_argv_start = argv[0];
         char *end = argv[0] + strlen(argv[0]) + 1;
+        bool contig = true;
         for (int i = 1; i < argc && argv[i]; i++) {
-            if (argv[i] != end) break;
+            if (argv[i] != end) { contig = false; break; }
             end = argv[i] + strlen(argv[i]) + 1;
+        }
+        /* Reclaim zeroed trailing argv slack left by wine*-preloader's shift_cmdline_and_name():
+         * Linux packs argv immediately below envp[0] (or AT_EXECFN when envp is empty). */
+        if (contig) {
+            const char *bound = (envp && envp[0]) ? envp[0] : (const char *)(uintptr_t)getauxval(AT_EXECFN);
+            uintptr_t u_end = (uintptr_t)end, u_bound = (uintptr_t)bound;
+            if (u_bound > u_end) {
+                const char *p = end;
+                while ((uintptr_t)p < u_bound && *p == '\0') p++;
+                if ((uintptr_t)p == u_bound) end = (char *)bound;
+            }
         }
         orig_argv_span = (size_t)(end - orig_argv_start);
     }

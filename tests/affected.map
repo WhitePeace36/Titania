@@ -18075,3 +18075,8 @@ src/crypto_ncrypt.inc               ^test_s148_w2_1440\b
 src/comdlg_print.cpp                ^test_s148_w2_1440\b
 src/oledlg.cpp                      ^test_s148_w2_1440\b
 tests/test_s148_w2_1440.c           ^test_s148_w2_1440\b
+# Full Windows .exe path in /proc/<pid>/cmdline (rewrite_process_cmdline, preloader slack reclaim, CreateProcess argv)
+src/process.cpp                      ^test_cmdline_fullpath_1440\b
+src/spawn.cpp                        ^test_cmdline_fullpath_1440\b
+src/wine_preloader.c                 ^test_cmdline_fullpath_1440\b
+tests/test_cmdline_fullpath_1440.c   ^test_cmdline_fullpath_1440\b
