@@ -12,6 +12,7 @@
 #include "util/guest_array.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/try_alloc.h"
 #include <algorithm>
 #include <map>
 #include <memory>
@@ -506,10 +507,17 @@ static WINAPI GpStatus tt_GdipSetStringFormatTabStops(GpStringFormat *f, REAL fi
     if (!f || !tabs) return InvalidParameter;
     if (n > 0) {
         if (first < 0) return NotImplemented;   /* Windows */
-        if (n > (1 << 20)) return OutOfMemory;
-        if (!tt_mem_readable(tabs, (size_t)n * sizeof(*tabs))) return InvalidParameter;
+        size_t bytes = 0;
+        if ((uint64_t)(UINT)n * sizeof(*tabs) > UINT32_MAX ||
+            !tt::checked_mul((size_t)n, sizeof(*tabs), &bytes) ||
+            (size_t)n > f->tabs.max_size())
+            return OutOfMemory;
+        if (!tt_mem_readable(tabs, bytes)) return InvalidParameter;
+        if (!tt::try_alloc_probe(bytes)) return OutOfMemory;
+        std::vector<REAL> tmp((size_t)n);
+        if (!tt_peek_copy(tmp.data(), tabs, bytes)) return InvalidParameter;
         f->tab_first = first;
-        f->tabs.assign(tabs, tabs + n);
+        f->tabs.swap(tmp);
     }
     return Ok;
 }

@@ -7,6 +7,7 @@
  */
 #include "d2d1_internal.h"
 #include "util/guest_array.h"
+#include "util/try_alloc.h"
 #include <algorithm>
 #include <new>
 
@@ -204,7 +205,14 @@ int rasterize_triangles(const MeshTriangles &mesh, const Mat &m, const IRect &cl
     out.x0 = pixel(box.left, clip.l, clip.r); out.w = pixel(box.right, clip.l, clip.r) - out.x0;
     out.y0 = pixel(box.top, clip.t, clip.b); out.h = pixel(box.bottom, clip.t, clip.b) - out.y0;
     if (out.w <= 0 || out.h <= 0) return 0;
-    out.a.assign((size_t)out.w * out.h, 0);
+    size_t n_px = 0;
+    if (!tt::checked_mul((size_t)out.w, (size_t)out.h, &n_px) ||
+        n_px > out.a.max_size() || !tt::try_alloc_probe(n_px)) {
+        out.x0 = out.y0 = out.w = out.h = 0;
+        out.a.clear();
+        return 0;
+    }
+    out.a.assign(n_px, 0);
     uint8_t most = 0;
     for (size_t i = 0; i < mesh.n; i++) {
         if (!corners(mesh.t[i], m, v)) continue;
@@ -234,8 +242,21 @@ void mask_layer(const Mask &count, int layer, Mask &out)
     for (int y = 0; y < count.h; y++)
         for (int x = 0; x < count.w; x++)
             if (count.a[(size_t)y * count.w + x] > layer) { l = std::min(l, x); r = std::max(r, x + 1); t = std::min(t, y); b = y + 1; }
+    if (r <= l || b <= t) { out.x0 = out.y0 = out.w = out.h = 0; out.a.clear(); return; }
     out.x0 = count.x0 + l; out.y0 = count.y0 + t; out.w = r - l; out.h = b - t;
-    out.a.resize((size_t)out.w * out.h);
+    size_t n_px = 0;
+    if (!tt::checked_mul((size_t)out.w, (size_t)out.h, &n_px) || n_px > out.a.max_size()) {
+        out.x0 = out.y0 = out.w = out.h = 0;
+        out.a.clear();
+        return;
+    }
+    if (n_px > out.a.capacity()) std::vector<uint8_t>().swap(out.a);
+    else out.a.clear();
+    if (!tt::try_alloc_probe(n_px)) {
+        out.x0 = out.y0 = out.w = out.h = 0;
+        return;
+    }
+    out.a.resize(n_px);
     for (int y = 0; y < out.h; y++)
         for (int x = 0; x < out.w; x++) out.a[(size_t)y * out.w + x] = count.a[(size_t)(y + t) * count.w + x + l] > layer ? 255 : 0;
 }

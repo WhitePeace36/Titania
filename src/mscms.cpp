@@ -15,6 +15,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/k32_alloc.h"
+#include "util/peek_len.h"
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
@@ -712,15 +713,53 @@ bool write_icc_header(tt::TryBuf &data, const PROFILEHEADER_ &hdr)
     return ok;
 }
 
+bool cms_copy_wstr(const WCHAR *p, std::u16string &out, bool *oom = nullptr)
+{
+    out.clear();
+    if (oom) *oom = false;
+    if (!p) return false;
+    size_t len = 0, bytes = 0;
+    if (!tt_peek_len(p, &len)) return false;
+    if (!tt_probe_try_resize_str(out, len) || !tt::checked_mul(len, sizeof(WCHAR), &bytes)) {
+        out.clear();
+        if (oom) *oom = true;
+        return false;
+    }
+    if (len && !tt_peek_copy(&out[0], p, bytes)) { out.clear(); return false; }
+    return true;
+}
+
+bool cms_copy_astr(const char *p, std::string &out, bool *oom = nullptr)
+{
+    out.clear();
+    if (oom) *oom = false;
+    if (!p) return false;
+    size_t len = 0;
+    if (!tt_peek_len(p, &len)) return false;
+    if (!tt_probe_try_resize_str(out, len)) { if (oom) *oom = true; return false; }
+    if (len && !tt_peek_copy(&out[0], p, len)) { out.clear(); return false; }
+    return true;
+}
+
 bool parse_icc_tags(const BYTE *d, size_t n, std::vector<IccTagEntry> &tags)
 {
     tags.clear();
     if (n < 132) return false;
     DWORD count = read_be32(d + 128);
-    if (count > 4096 || 132u + (size_t)count * 12u > n) return false;
-    tags.reserve(count);
+    size_t table_bytes = 0, need = 0, vec_bytes = 0;
+    if (!tt::checked_mul((size_t)count, (size_t)12u, &table_bytes) ||
+        !tt::checked_add((size_t)132u, table_bytes, &need) ||
+        need > n)
+        return false;
+    if (count > 0) {
+        if ((size_t)count > tags.max_size() ||
+            !tt::checked_mul((size_t)count, sizeof(IccTagEntry), &vec_bytes) ||
+            !tt::try_alloc_probe(vec_bytes))
+            return false;
+        tags.reserve(count);
+    }
     for (DWORD i = 0; i < count; i++) {
-        const BYTE *p = d + 132 + i * 12;
+        const BYTE *p = d + 132 + (size_t)i * 12u;
         IccTagEntry e{ read_be32(p), read_be32(p + 4), read_be32(p + 8) };
         if (e.offset <= n && e.size <= n - e.offset)
             tags.push_back(e);
@@ -888,10 +927,21 @@ void parse_trc_tag(const tt::TryBuf &data, DWORD sig, double &gamma_out, bool &i
             gamma_out = read_be16(p + 12) / 256.0;
             if (gamma_out < 0.05) gamma_out = 1.0;
             is_srgb_out = false; lut_out.clear();
-        } else if (count > 1 && e.size >= 12 + count * 2 && count <= 65536) {
-            is_srgb_out = false;
-            lut_out.resize(count);
-            for (DWORD i = 0; i < count; i++) lut_out[i] = read_be16(p + 12 + i * 2) / 65535.0;
+        } else if (count > 1) {
+            size_t data_bytes = 0, need = 0, lut_bytes = 0;
+            if (tt::checked_mul((size_t)count, (size_t)2u, &data_bytes) &&
+                tt::checked_add((size_t)12u, data_bytes, &need) &&
+                need <= (size_t)e.size &&
+                (size_t)count <= lut_out.max_size() &&
+                tt::checked_mul((size_t)count, sizeof(double), &lut_bytes)) {
+                if ((size_t)count > lut_out.capacity()) std::vector<double>().swap(lut_out);
+                else lut_out.clear();
+                if (tt::try_alloc_probe(lut_bytes)) {
+                    is_srgb_out = false;
+                    lut_out.resize(count);
+                    for (DWORD i = 0; i < count; i++) lut_out[i] = read_be16(p + 12 + (size_t)i * 2u) / 65535.0;
+                }
+            }
         }
     } else if (memcmp(p, "para", 4) == 0 && e.size >= 16) {
         WORD ft = read_be16(p + 8);
@@ -963,7 +1013,23 @@ ColorSpaceModel build_model_from_profile(ProfileObj *p)
         parse_trc_tag(p->data, TAG_kTRC, m.gamma[0], m.is_srgb_trc[0], m.lut[0]);
         m.gamma[1] = m.gamma[2] = m.gamma[0];
         m.is_srgb_trc[1] = m.is_srgb_trc[2] = m.is_srgb_trc[0];
-        m.lut[1] = m.lut[2] = m.lut[0];
+        std::vector<double>().swap(m.lut[1]);
+        std::vector<double>().swap(m.lut[2]);
+        if (!m.lut[0].empty()) {
+            size_t lbytes = 0;
+            if (tt::checked_mul(m.lut[0].size(), sizeof(double), &lbytes) &&
+                tt::try_alloc_probe(lbytes)) {
+                m.lut[1] = m.lut[0];
+                if (tt::try_alloc_probe(lbytes)) {
+                    m.lut[2] = m.lut[0];
+                } else {
+                    std::vector<double>().swap(m.lut[0]);
+                    std::vector<double>().swap(m.lut[1]);
+                }
+            } else {
+                std::vector<double>().swap(m.lut[0]);
+            }
+        }
     }
     return m;
 }
@@ -1475,12 +1541,12 @@ static WINAPI HANDLE tt_OpenColorProfileW(const PROFILE_ *pr, DWORD access, DWOR
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return nullptr;
         }
-        size_t name_len = 0;
-        if (!tt_safe_cwcsnlen((const WCHAR *)pcopy.pProfileData, 32768, &name_len)) {
-            tt_set_last_error(ERROR_INVALID_PARAMETER);
+        std::u16string name;
+        bool oom = false;
+        if (!cms_copy_wstr((const WCHAR *)pcopy.pProfileData, name, &oom)) {
+            tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
             return nullptr;
         }
-        std::u16string name((const char16_t *)pcopy.pProfileData, name_len);
         if (name.find(u'\\') == std::u16string::npos && name.find(u'/') == std::u16string::npos)
             name = u"" COLOR_DIR "\\" + name;
         tt::U8 u((const WCHAR *)name.c_str());
@@ -1542,10 +1608,12 @@ static WINAPI HANDLE tt_OpenColorProfileA(const PROFILE_ *pr, DWORD access, DWOR
     if (pcopy.dwType != PROFILE_FILENAME_) return tt_OpenColorProfileW(&pcopy, access, share, create);
     if (!pcopy.pProfileData) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     std::string aname;
-    if (!tt_read_guest_astr((const char *)pcopy.pProfileData, aname, 32768)) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+    bool oom = false;
+    if (!cms_copy_astr((const char *)pcopy.pProfileData, aname, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
         return nullptr;
     }
+    if (aname.size() > (size_t)INT_MAX) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     WCHAR *w = tt_acp2w(aname.c_str(), (int)aname.size());
     if (!w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     PROFILE_ p2 = { PROFILE_FILENAME_, w, (DWORD)(tt_wcslen(w) + 1) * 2 };
@@ -1928,7 +1996,8 @@ static WINAPI BOOL tt_GetColorDirectoryW(LPCWSTR machine, LPWSTR buf, DWORD *siz
 {
     if (machine) {
         std::u16string m;
-        if (!tt_read_guest_wstr(machine, m, 32768)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        bool oom = false;
+        if (!cms_copy_wstr(machine, m, &oom)) { tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER); return FALSE; }
         if (!m.empty()) { tt_set_last_error(123 /* ERROR_INVALID_NAME */); return FALSE; }
     }
     static const char16_t dir[] = u"" COLOR_DIR;
@@ -1944,7 +2013,8 @@ static WINAPI BOOL tt_GetColorDirectoryA(LPCSTR machine, LPSTR buf, DWORD *size)
 {
     if (machine) {
         std::string m;
-        if (!tt_read_guest_astr(machine, m, 32768)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        bool oom = false;
+        if (!cms_copy_astr(machine, m, &oom)) { tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER); return FALSE; }
         if (!m.empty()) { tt_set_last_error(123 /* ERROR_INVALID_NAME */); return FALSE; }
     }
     static const char dir[] = COLOR_DIR;
@@ -2022,8 +2092,9 @@ static WINAPI BOOL tt_SetStandardColorSpaceProfileW(LPCWSTR machine, DWORD scs, 
         return FALSE;
     }
     std::u16string pname;
-    if (profile_name && !tt_read_guest_wstr(profile_name, pname, 32768)) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+    bool oom = false;
+    if (profile_name && !cms_copy_wstr(profile_name, pname, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
         return FALSE;
     }
     if (pname.empty()) {
@@ -2044,7 +2115,8 @@ static WINAPI BOOL tt_SetStandardColorSpaceProfileA(LPCSTR machine, DWORD scs, L
     if (machine) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
     if (!profile_name) return tt_SetStandardColorSpaceProfileW(nullptr, scs, nullptr);
     std::string pname;
-    if (!tt_read_guest_astr(profile_name, pname, 32768)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    bool oom = false;
+    if (!cms_copy_astr(profile_name, pname, &oom)) { tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER); return FALSE; }
     std::u16string w = tt_acp_to_u16(pname);
     return tt_SetStandardColorSpaceProfileW(nullptr, scs, (LPWSTR)w.c_str());
 }
@@ -2052,7 +2124,8 @@ static WINAPI BOOL tt_SetStandardColorSpaceProfileA(LPCSTR machine, DWORD scs, L
 static WINAPI BOOL tt_InstallColorProfileW(LPCWSTR machine, LPCWSTR profile_name)
 {
     std::u16string pname;
-    if (!tt_read_guest_wstr(profile_name, pname, 32768) || pname.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    bool oom = false;
+    if (!cms_copy_wstr(profile_name, pname, &oom) || pname.empty()) { tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER); return FALSE; }
     if (machine) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
     std::string u = tt_u16_to_utf8(pname);
     char *src_unix = tt_win_to_unix(u.c_str());
@@ -2072,7 +2145,8 @@ static WINAPI BOOL tt_InstallColorProfileA(LPCSTR machine, LPCSTR profile_name)
 {
     if (machine) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
     std::string pname;
-    if (!tt_read_guest_astr(profile_name, pname, 32768) || pname.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    bool oom = false;
+    if (!cms_copy_astr(profile_name, pname, &oom) || pname.empty()) { tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER); return FALSE; }
     std::u16string w = tt_acp_to_u16(pname);
     return tt_InstallColorProfileW(nullptr, (LPCWSTR)w.c_str());
 }
@@ -2081,7 +2155,8 @@ static WINAPI BOOL tt_UninstallColorProfileW(LPCWSTR machine, LPCWSTR profile_na
 {
     if (machine) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
     std::u16string pname;
-    if (!tt_read_guest_wstr(profile_name, pname, 32768) || pname.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    bool oom = false;
+    if (!cms_copy_wstr(profile_name, pname, &oom) || pname.empty()) { tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER); return FALSE; }
     std::string u = tt_u16_to_utf8(pname);
     std::string bn = basename_win(u.c_str());
     std::string lbn = lower_ascii(bn);
@@ -2105,7 +2180,8 @@ static WINAPI BOOL tt_UninstallColorProfileA(LPCSTR machine, LPCSTR profile_name
 {
     if (machine) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
     std::string pname;
-    if (!tt_read_guest_astr(profile_name, pname, 32768) || pname.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    bool oom = false;
+    if (!cms_copy_astr(profile_name, pname, &oom) || pname.empty()) { tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER); return FALSE; }
     std::u16string w = tt_acp_to_u16(pname);
     return tt_UninstallColorProfileW(nullptr, (LPCWSTR)w.c_str(), delete_file);
 }
@@ -2113,9 +2189,10 @@ static WINAPI BOOL tt_UninstallColorProfileA(LPCSTR machine, LPCSTR profile_name
 static WINAPI BOOL tt_AssociateColorProfileWithDeviceW(LPCWSTR machine, LPCWSTR profile_name, LPCWSTR device_name)
 {
     std::u16string pname, dname;
-    if (!tt_read_guest_wstr(profile_name, pname, 32768) || !tt_read_guest_wstr(device_name, dname, 32768) ||
+    bool oom = false;
+    if (!cms_copy_wstr(profile_name, pname, &oom) || !cms_copy_wstr(device_name, dname, &oom) ||
         pname.empty() || dname.empty()) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
         return FALSE;
     }
     if (machine) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
@@ -2133,9 +2210,10 @@ static WINAPI BOOL tt_AssociateColorProfileWithDeviceW(LPCWSTR machine, LPCWSTR 
 static WINAPI BOOL tt_AssociateColorProfileWithDeviceA(LPCSTR machine, LPCSTR profile_name, LPCSTR device_name)
 {
     std::string pname, dname;
-    if (!tt_read_guest_astr(profile_name, pname, 32768) || !tt_read_guest_astr(device_name, dname, 32768) ||
+    bool oom = false;
+    if (!cms_copy_astr(profile_name, pname, &oom) || !cms_copy_astr(device_name, dname, &oom) ||
         pname.empty() || dname.empty()) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
         return FALSE;
     }
     if (machine) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
@@ -2146,8 +2224,9 @@ static WINAPI BOOL tt_AssociateColorProfileWithDeviceA(LPCSTR machine, LPCSTR pr
 static WINAPI BOOL tt_DisassociateColorProfileFromDeviceW(LPCWSTR machine, LPCWSTR profile_name, LPCWSTR device_name)
 {
     std::u16string pname, dname;
-    if (!tt_read_guest_wstr(profile_name, pname, 32768) || !tt_read_guest_wstr(device_name, dname, 32768)) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+    bool oom = false;
+    if (!cms_copy_wstr(profile_name, pname, &oom) || !cms_copy_wstr(device_name, dname, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
         return FALSE;
     }
     if (machine) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
@@ -2166,8 +2245,9 @@ static WINAPI BOOL tt_DisassociateColorProfileFromDeviceW(LPCWSTR machine, LPCWS
 static WINAPI BOOL tt_DisassociateColorProfileFromDeviceA(LPCSTR machine, LPCSTR profile_name, LPCSTR device_name)
 {
     std::string pname, dname;
-    if (!tt_read_guest_astr(profile_name, pname, 32768) || !tt_read_guest_astr(device_name, dname, 32768)) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+    bool oom = false;
+    if (!cms_copy_astr(profile_name, pname, &oom) || !cms_copy_astr(device_name, dname, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
         return FALSE;
     }
     if (machine) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
@@ -2190,8 +2270,9 @@ static WINAPI BOOL tt_EnumColorProfilesW(LPCWSTR machine, ENUMTYPEW_ *record, BY
     }
     std::u16string wdev;
     if ((wrec.dwFields & ET_DEVICENAME_) && wrec.pDeviceName) {
-        if (!tt_read_guest_wstr(wrec.pDeviceName, wdev, 32768)) {
-            tt_set_last_error(ERROR_INVALID_PARAMETER);
+        bool oom = false;
+        if (!cms_copy_wstr(wrec.pDeviceName, wdev, &oom)) {
+            tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
             return FALSE;
         }
         wrec.pDeviceName = (const WCHAR *)wdev.c_str();
@@ -2241,8 +2322,13 @@ static WINAPI BOOL tt_EnumColorProfilesA(LPCSTR machine, ENUMTYPEA_ *record, BYT
     WCHAR *wdev = nullptr;
     if ((arec.dwFields & ET_DEVICENAME_) && arec.pDeviceName) {
         std::string adev;
-        if (!tt_read_guest_astr(arec.pDeviceName, adev, 32768)) {
-            tt_set_last_error(ERROR_INVALID_PARAMETER);
+        bool oom = false;
+        if (!cms_copy_astr(arec.pDeviceName, adev, &oom)) {
+            tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        if (adev.size() > (size_t)INT_MAX) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
             return FALSE;
         }
         wdev = tt_acp2w(adev.c_str(), (int)adev.size());
@@ -2291,21 +2377,17 @@ std::unordered_map<std::string, bool> g_colorcpl_sys_changed;
 std::unordered_map<std::string, DWORD> g_cal_refresh_count;
 uintptr_t g_next_dccw_list = 0x44430001u;
 
-std::string wcs_profile_key(int scope, LPCWSTR device, int type, int sub, DWORD id)
+std::string wcs_profile_key(int scope, const std::u16string &dev, int type, int sub, DWORD id)
 {
     std::string k = std::to_string(scope) + "|" + std::to_string(type) + "|" + std::to_string(sub) + "|" + std::to_string(id) + "|";
-    std::u16string d;
-    if (device && tt_read_guest_wstr(device, d, 32768) && !d.empty())
-        k += tt_u16_to_utf8(d);
+    if (!dev.empty()) k += tt_u16_to_utf8(dev);
     return k;
 }
 
-std::string wcs_per_user_key(LPCWSTR device, DWORD cls)
+std::string wcs_per_user_key(const std::u16string &dev, DWORD cls)
 {
     std::string k = std::to_string(cls) + "|";
-    std::u16string d;
-    if (device && tt_read_guest_wstr(device, d, 32768) && !d.empty())
-        k += tt_u16_to_utf8(d);
+    if (!dev.empty()) k += tt_u16_to_utf8(dev);
     return k;
 }
 
@@ -2380,8 +2462,9 @@ static WINAPI BOOL tt_WcsGetUsePerUserProfiles(LPCWSTR device, DWORD cls, BOOL *
 {
     if (!use || !tt_mem_writable(use, sizeof(*use))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     std::u16string dev;
-    if (!tt_read_guest_wstr(device, dev, 32768) || dev.empty() || cls < 0x10000u) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+    bool oom = false;
+    if (!cms_copy_wstr(device, dev, &oom) || dev.empty() || cls < 0x10000u) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
         return FALSE;
     }
     std::string k = std::to_string(cls) + "|" + tt_u16_to_utf8(dev);
@@ -2403,7 +2486,8 @@ static WINAPI BOOL tt_WcsGetUsePerUserProfiles(LPCWSTR device, DWORD cls, BOOL *
 static WINAPI BOOL tt_WcsSetUsePerUserProfiles(LPCWSTR device, DWORD cls, BOOL use)
 {
     std::u16string dev;
-    if (!tt_read_guest_wstr(device, dev, 32768) || dev.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    bool oom = false;
+    if (!cms_copy_wstr(device, dev, &oom) || dev.empty()) { tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER); return FALSE; }
     std::string k = std::to_string(cls) + "|" + tt_u16_to_utf8(dev);
     tt::ScopedLock lk(g_cms_lock);
     g_wcs_per_user[k] = use ? TRUE : FALSE;
@@ -2412,20 +2496,28 @@ static WINAPI BOOL tt_WcsSetUsePerUserProfiles(LPCWSTR device, DWORD cls, BOOL u
 
 static WINAPI BOOL tt_WcsGetDefaultColorProfileSize(int scope, LPCWSTR device, int type, int sub, DWORD id, DWORD *size)
 {
-    size_t dlen = 0;
     if (!size || !tt_mem_writable(size, sizeof(*size)) ||
-        type < 0 || type > 3 || sub < 0 || sub > 8 ||
-        (device && (!tt_safe_wcsnlen(device, 32768, &dlen) || dlen >= 32768))) {
+        type < 0 || type > 3 || sub < 0 || sub > 8) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    std::string k = wcs_profile_key(scope, device, type, sub, id);
+    std::u16string dev;
+    bool oom = false;
+    if (device && !cms_copy_wstr(device, dev, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    std::string k = wcs_profile_key(scope, dev, type, sub, id);
     bool found = false;
     DWORD found_sz = 0;
     {
         tt::ScopedLock lk(g_cms_lock);
         auto it = g_wcs_default_profiles.find(k);
         if (it != g_wcs_default_profiles.end()) {
+            if (it->second.size() >= (UINT32_MAX / sizeof(WCHAR))) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
             found_sz = (DWORD)((it->second.size() + 1) * sizeof(WCHAR));
             found = true;
         }
@@ -2434,7 +2526,7 @@ static WINAPI BOOL tt_WcsGetDefaultColorProfileSize(int scope, LPCWSTR device, i
         *size = found_sz;
         return TRUE;
     }
-    if (scope < 0 || scope > 1 || (device && dlen > 0)) {
+    if (scope < 0 || scope > 1 || !dev.empty()) {
         tt_set_last_error(ERROR_FILE_NOT_FOUND);
         return FALSE;
     }
@@ -2444,26 +2536,34 @@ static WINAPI BOOL tt_WcsGetDefaultColorProfileSize(int scope, LPCWSTR device, i
 
 static WINAPI BOOL tt_WcsGetDefaultColorProfile(int scope, LPCWSTR device, int type, int sub, DWORD id, DWORD size, LPWSTR buf)
 {
-    size_t dlen = 0;
-    if (!buf || !size || type < 0 || type > 3 || sub < 0 || sub > 8 ||
-        (device && (!tt_safe_wcsnlen(device, 32768, &dlen) || dlen >= 32768))) {
+    if (!buf || !size || type < 0 || type > 3 || sub < 0 || sub > 8) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    std::u16string dev;
+    bool oom = false;
+    if (device && !cms_copy_wstr(device, dev, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
         return FALSE;
     }
     std::u16string prof;
     bool found = false;
     {
-        std::string k = wcs_profile_key(scope, device, type, sub, id);
+        std::string k = wcs_profile_key(scope, dev, type, sub, id);
         tt::ScopedLock lk(g_cms_lock);
         auto it = g_wcs_default_profiles.find(k);
         if (it != g_wcs_default_profiles.end()) { prof = it->second; found = true; }
     }
     if (!found) {
-        if (scope < 0 || scope > 1 || (device && dlen > 0)) {
+        if (scope < 0 || scope > 1 || !dev.empty()) {
             tt_set_last_error(ERROR_FILE_NOT_FOUND);
             return FALSE;
         }
         prof = u"" SRGB_NAME;
+    }
+    if (prof.size() >= (UINT32_MAX / sizeof(WCHAR))) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
     }
     DWORD need = (DWORD)((prof.size() + 1) * sizeof(WCHAR));
     if (size < need) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
@@ -2475,19 +2575,27 @@ static WINAPI BOOL tt_WcsGetDefaultColorProfile(int scope, LPCWSTR device, int t
 
 static WINAPI BOOL tt_WcsSetDefaultColorProfile(int scope, LPCWSTR device, int type, int sub, DWORD id, LPCWSTR profile_name)
 {
-    size_t dlen = 0, plen = 0;
-    if (scope < 0 || scope > 1 || (device && (!tt_safe_wcsnlen(device, 32768, &dlen) || dlen >= 32768))) {
+    if (scope < 0 || scope > 1) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    std::string k = wcs_profile_key(scope, device, type, sub, id);
+    std::u16string dev;
+    bool oom = false;
+    if (device && !cms_copy_wstr(device, dev, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    std::string k = wcs_profile_key(scope, dev, type, sub, id);
     if (!profile_name) {
         tt::ScopedLock lk(g_cms_lock);
         g_wcs_default_profiles.erase(k);
         return TRUE;
     }
-    if (!tt_safe_wcsnlen(profile_name, 512, &plen) || plen >= 512) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    std::u16string p((const char16_t *)profile_name, plen);
+    std::u16string p;
+    if (!cms_copy_wstr(profile_name, p, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     tt::ScopedLock lk(g_cms_lock);
     if (p.empty()) g_wcs_default_profiles.erase(k);
     else g_wcs_default_profiles[k] = std::move(p);
@@ -3089,7 +3197,8 @@ static WINAPI BOOL tt_RegisterCMMW(LPCWSTR machine, DWORD cmm_id, LPCWSTR dll_na
 {
     if (machine) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     std::u16string dn;
-    if (!cmm_id || !tt_read_guest_wstr(dll_name, dn, 32768) || dn.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    bool oom = false;
+    if (!cmm_id || !cms_copy_wstr(dll_name, dn, &oom) || dn.empty()) { tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER); return FALSE; }
     std::string u = tt_u16_to_utf8(dn);
     tt::ScopedLock lk(g_cms_lock);
     g_registered_cmms[cmm_id] = std::move(u);
@@ -3100,7 +3209,8 @@ static WINAPI BOOL tt_RegisterCMMA(LPCSTR machine, DWORD cmm_id, LPCSTR dll_name
 {
     if (machine) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     std::string dn;
-    if (!cmm_id || !tt_read_guest_astr(dll_name, dn, 32768) || dn.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    bool oom = false;
+    if (!cmm_id || !cms_copy_astr(dll_name, dn, &oom) || dn.empty()) { tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER); return FALSE; }
     std::u16string w = tt_acp_to_u16(dn);
     return tt_RegisterCMMW(nullptr, cmm_id, (LPCWSTR)w.c_str());
 }
@@ -3408,25 +3518,23 @@ static WINAPI BOOL tt_SpoolerCopyFileEvent(LPWSTR printer, LPWSTR key, DWORD eve
 {
     if (event < COPYFILE_EVENT_SET_PRINTER_DATAEX_ || event > COPYFILE_EVENT_FILES_CHANGED_)
         return FALSE;
-    size_t plen = 0;
-    if (!printer || !tt_safe_wcsnlen(printer, 32768, &plen) || plen == 0 || plen >= 32768) {
+    std::u16string pr_s;
+    bool oom = false;
+    if (!cms_copy_wstr(printer, pr_s, &oom) || pr_s.empty()) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_FILE_NOT_FOUND);
+        return FALSE;
+    }
+    size_t klen = 0;
+    if (key && !tt_peek_len(key, &klen)) {
         tt_set_last_error(ERROR_FILE_NOT_FOUND);
         return FALSE;
     }
-    if (key) {
-        size_t klen = 0;
-        if (!tt_safe_wcsnlen(key, 32768, &klen) || klen >= 32768) {
-            tt_set_last_error(ERROR_FILE_NOT_FOUND);
-            return FALSE;
-        }
-    }
-    if (event == COPYFILE_EVENT_SET_PRINTER_DATAEX_ && (!key || !key[0])) {
+    if (event == COPYFILE_EVENT_SET_PRINTER_DATAEX_ && (!key || klen == 0)) {
         tt_set_last_error(ERROR_FILE_NOT_FOUND);
         return FALSE;
     }
 
-    tt::U8 up(printer);
-    std::string dkey = lower_ascii(up.c_str());
+    std::string dkey = lower_ascii(tt_u16_to_utf8(pr_s).c_str());
 
     switch (event) {
     case COPYFILE_EVENT_SET_PRINTER_DATAEX_: {
@@ -3466,20 +3574,22 @@ static WINAPI BOOL tt_SpoolerCopyFileEvent(LPWSTR printer, LPWSTR key, DWORD eve
 static WINAPI HANDLE tt_OpenDisplay(LPCWSTR machine, LPCWSTR name, DWORD access, DWORD flags)
 {
     (void)access; (void)flags;
-    size_t mlen = 0, nlen = 0;
+    size_t mlen = 0;
     if (machine) {
-        if (!tt_safe_wcsnlen(machine, 32768, &mlen) || mlen >= 32768) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+        if (!tt_peek_len(machine, &mlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
         if (mlen > 0) { tt_set_last_error(ERROR_NOT_SUPPORTED); return nullptr; }
     }
-    if (!name || !tt_safe_wcsnlen(name, 32768, &nlen) || !nlen || nlen >= 32768) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+    std::u16string nm;
+    bool oom = false;
+    if (!cms_copy_wstr(name, nm, &oom) || nm.empty()) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
         return nullptr;
     }
-    tt::U8 u(name);
+    std::string u = tt_u16_to_utf8(nm);
     tt::ScopedLock lk(g_cms_lock);
     uintptr_t h = g_next_display++;
     if (!h) { h = 0x44530001u; g_next_display = 0x44530002u; }
-    g_displays[h] = u.c_str();
+    g_displays[h] = std::move(u);
     return (HANDLE)h;
 }
 
@@ -3497,8 +3607,7 @@ static WINAPI BOOL tt_CloseDisplay(HANDLE h)
 static WINAPI BOOL tt_DeviceRenameEvent(LPCWSTR old_name, LPCWSTR new_name, DWORD flags)
 {
     (void)flags;
-    size_t olen = 0, nlen = 0;
-    if (!old_name || !new_name || !tt_safe_cwcsnlen(old_name, 32768, &olen) || !tt_safe_cwcsnlen(new_name, 32768, &nlen)) {
+    if (!old_name || !new_name || !tt_peek_len(old_name, nullptr) || !tt_peek_len(new_name, nullptr)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -3507,16 +3616,22 @@ static WINAPI BOOL tt_DeviceRenameEvent(LPCWSTR old_name, LPCWSTR new_name, DWOR
 
 static WINAPI BOOL tt_InternalGetDeviceConfig(LPCWSTR machine, LPCWSTR device, DWORD cls, DWORD type, void *data, DWORD *size)
 {
-    size_t mlen = 0, dlen = 0;
+    size_t mlen = 0;
     if (machine) {
-        if (!tt_safe_wcsnlen(machine, 32768, &mlen) || mlen >= 32768) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (!tt_peek_len(machine, &mlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         if (mlen > 0) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
     }
-    if (!device || !tt_safe_wcsnlen(device, 32768, &dlen) || dlen >= 32768 || !size || !tt_mem_writable(size, sizeof(*size))) {
+    if (!size || !tt_mem_writable(size, sizeof(*size))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    std::string k = std::to_string(cls) + "|" + std::to_string(type) + "|" + tt::U8(device).c_str();
+    std::u16string dev;
+    bool str_oom = false;
+    if (!cms_copy_wstr(device, dev, &str_oom)) {
+        tt_set_last_error(str_oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    std::string k = std::to_string(cls) + "|" + std::to_string(type) + "|" + tt_u16_to_utf8(dev);
     DWORD cap = *size;
     DWORD need = 0;
     bool found = false;
@@ -3554,20 +3669,22 @@ static WINAPI BOOL tt_InternalGetDeviceConfig(LPCWSTR machine, LPCWSTR device, D
 
 static WINAPI BOOL tt_InternalSetDeviceConfig(LPCWSTR machine, LPCWSTR device, DWORD cls, DWORD type, void *data, DWORD size)
 {
-    size_t mlen = 0, dlen = 0;
+    size_t mlen = 0;
     if (machine) {
-        if (!tt_safe_wcsnlen(machine, 32768, &mlen) || mlen >= 32768) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (!tt_peek_len(machine, &mlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         if (mlen > 0) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
     }
-    if (!device || !tt_safe_wcsnlen(device, 32768, &dlen) || dlen >= 32768) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    std::u16string dev;
+    bool oom = false;
+    if (!cms_copy_wstr(device, dev, &oom)) { tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER); return FALSE; }
     if (size && (!data || !tt_mem_readable(data, size))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     std::vector<BYTE> snap;
     if (size) {
-        if (!tt::try_alloc_probe(size)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        if ((size_t)size > snap.max_size() || !tt::try_alloc_probe(size)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         snap.resize(size);
         if (!tt_peek_copy(snap.data(), data, size)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     }
-    std::string k = std::to_string(cls) + "|" + std::to_string(type) + "|" + tt::U8(device).c_str();
+    std::string k = std::to_string(cls) + "|" + std::to_string(type) + "|" + tt_u16_to_utf8(dev);
     tt::ScopedLock lk(g_cms_lock);
     if (size) g_device_configs[k] = std::move(snap);
     else g_device_configs.erase(k);
@@ -3609,16 +3726,17 @@ static WINAPI BOOL tt_InternalGetPS2PreviewCRD(HANDLE h, HANDLE htarget, DWORD i
 
 static WINAPI BOOL tt_InternalRefreshCalibration(LPCWSTR device, DWORD flags)
 {
-    size_t dlen = 0;
-    if (device && (!tt_safe_wcsnlen(device, 32768, &dlen) || dlen >= 32768)) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+    std::u16string dev;
+    bool oom = false;
+    if (device && !cms_copy_wstr(device, dev, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
         return FALSE;
     }
     if (flags & ~0x3u) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    std::string key = (device && dlen > 0) ? std::string(tt::U8(device).c_str()) : std::string("*");
+    std::string key = !dev.empty() ? tt_u16_to_utf8(dev) : std::string("*");
     tt::ScopedLock lk(g_cms_lock);
     g_cal_refresh_count[key]++;
     return TRUE;
@@ -3671,7 +3789,7 @@ static WINAPI HRESULT tt_ColorCplGetDefaultRenderingIntentScope(DWORD *scope)
 static WINAPI HRESULT tt_ColorCplGetProfileProperties(LPCWSTR path, void *props)
 {
     size_t plen = 0;
-    if (!path || !tt_safe_wcsnlen(path, 32768, &plen) || plen == 0 || plen >= 32768 ||
+    if (!path || !tt_peek_len(path, &plen) || plen == 0 ||
         !props || !tt_mem_writable(props, sizeof(DWORD)))
         return E_INVALIDARG;
     DWORD tag = 0x43504C31u; /* 'CPL1' active profile properties marker */
@@ -3689,10 +3807,11 @@ static WINAPI HRESULT tt_ColorCplReleaseProfileProperties(void *props)
 
 static WINAPI HRESULT tt_ColorCplHasSystemWideAssociationListChanged(LPCWSTR device, DWORD cls, BOOL *changed)
 {
-    size_t dlen = 0;
     if (!changed || !tt_mem_writable(changed, sizeof(*changed))) return E_INVALIDARG;
-    if (device && (!tt_safe_wcsnlen(device, 32768, &dlen) || dlen >= 32768)) return E_INVALIDARG;
-    std::string k = wcs_per_user_key(device, cls);
+    std::u16string dev;
+    bool oom = false;
+    if (device && !cms_copy_wstr(device, dev, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+    std::string k = wcs_per_user_key(dev, cls);
     bool found = false;
     bool flag = false;
     {
@@ -3707,9 +3826,10 @@ static WINAPI HRESULT tt_ColorCplHasSystemWideAssociationListChanged(LPCWSTR dev
 
 static WINAPI HRESULT tt_ColorCplResetSystemWideAssociationListChangedWarning(LPCWSTR device, DWORD cls)
 {
-    size_t dlen = 0;
-    if (device && (!tt_safe_wcsnlen(device, 32768, &dlen) || dlen >= 32768)) return E_INVALIDARG;
-    std::string k = wcs_per_user_key(device, cls);
+    std::u16string dev;
+    bool oom = false;
+    if (device && !cms_copy_wstr(device, dev, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+    std::string k = wcs_per_user_key(dev, cls);
     tt::ScopedLock lk(g_cms_lock);
     g_colorcpl_sys_changed[k] = false;
     return S_OK;
@@ -3718,10 +3838,11 @@ static WINAPI HRESULT tt_ColorCplResetSystemWideAssociationListChangedWarning(LP
 static WINAPI HRESULT tt_ColorCplLoadAssociationList(DWORD scope, LPCWSTR device, DWORD cls, DWORD flags, void **list)
 {
     (void)flags;
-    size_t dlen = 0;
     if (scope > 1 || !list || !tt_mem_writable(list, sizeof(*list))) return E_INVALIDARG;
-    if (device && (!tt_safe_wcsnlen(device, 32768, &dlen) || dlen >= 32768)) return E_INVALIDARG;
-    std::string sk = std::to_string(scope) + "|" + wcs_per_user_key(device, cls);
+    std::u16string dev;
+    bool oom = false;
+    if (device && !cms_copy_wstr(device, dev, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+    std::string sk = std::to_string(scope) + "|" + wcs_per_user_key(dev, cls);
     uintptr_t h = 0;
     {
         tt::ScopedLock lk(g_cms_lock);
@@ -3737,10 +3858,11 @@ static WINAPI HRESULT tt_ColorCplLoadAssociationList(DWORD scope, LPCWSTR device
 static WINAPI HRESULT tt_ColorCplSaveAssociationList(DWORD scope, LPCWSTR device, DWORD cls, DWORD flags, void *list)
 {
     (void)flags;
-    size_t dlen = 0;
     if (scope > 1 || !list) return E_INVALIDARG;
-    if (device && (!tt_safe_wcsnlen(device, 32768, &dlen) || dlen >= 32768)) return E_INVALIDARG;
-    std::string base = wcs_per_user_key(device, cls);
+    std::u16string dev;
+    bool oom = false;
+    if (device && !cms_copy_wstr(device, dev, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+    std::string base = wcs_per_user_key(dev, cls);
     std::string sk = std::to_string(scope) + "|" + base;
     tt::ScopedLock lk(g_cms_lock);
     auto it = g_dccw_lists.find((uintptr_t)list);
@@ -3771,9 +3893,10 @@ static WINAPI HRESULT tt_ColorCplMergeAssociationLists(void *list1, void *list2)
 
 static WINAPI HRESULT tt_ColorCplOverwritePerUserAssociationList(LPCWSTR device, DWORD cls)
 {
-    size_t dlen = 0;
-    if (!device || !tt_safe_wcsnlen(device, 32768, &dlen) || dlen == 0 || dlen >= 32768) return E_INVALIDARG;
-    std::string base = wcs_per_user_key(device, cls);
+    std::u16string dev;
+    bool oom = false;
+    if (!cms_copy_wstr(device, dev, &oom) || dev.empty()) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+    std::string base = wcs_per_user_key(dev, cls);
     std::string sys_k = "0|" + base;
     std::string usr_k = "1|" + base;
     tt::ScopedLock lk(g_cms_lock);
@@ -3815,10 +3938,11 @@ static WINAPI HRESULT tt_DccwReleaseDisplayProfileAssociationList(void *list)
 
 static WINAPI HRESULT tt_DccwGetDisplayProfileAssociationList(LPCWSTR device, void *list, DWORD *count)
 {
-    size_t dlen = 0;
-    if (device && (!tt_safe_wcsnlen(device, 32768, &dlen) || dlen >= 32768)) return E_INVALIDARG;
     if (count && !tt_mem_writable(count, sizeof(*count))) return E_INVALIDARG;
-    std::string dk = (device && dlen > 0) ? std::string(tt::U8(device).c_str()) : std::string();
+    std::u16string dev;
+    bool oom = false;
+    if (device && !cms_copy_wstr(device, dev, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+    std::string dk = !dev.empty() ? tt_u16_to_utf8(dev) : std::string();
     DWORD n = 0;
     {
         tt::ScopedLock lk(g_cms_lock);
@@ -3838,10 +3962,11 @@ static WINAPI HRESULT tt_DccwGetDisplayProfileAssociationList(LPCWSTR device, vo
 static WINAPI HRESULT tt_DccwSetDisplayProfileAssociationList(LPCWSTR device, void *list, DWORD flags)
 {
     (void)flags;
-    size_t dlen = 0;
-    if (!device || !tt_safe_wcsnlen(device, 32768, &dlen) || dlen == 0 || dlen >= 32768 || !list)
-        return E_INVALIDARG;
-    std::string dk = tt::U8(device).c_str();
+    if (!list) return E_INVALIDARG;
+    std::u16string dev;
+    bool oom = false;
+    if (!cms_copy_wstr(device, dev, &oom) || dev.empty()) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+    std::string dk = tt_u16_to_utf8(dev);
     tt::ScopedLock lk(g_cms_lock);
     auto lit = g_dccw_lists.find((uintptr_t)list);
     if (lit == g_dccw_lists.end()) return E_INVALIDARG;
@@ -3851,8 +3976,7 @@ static WINAPI HRESULT tt_DccwSetDisplayProfileAssociationList(LPCWSTR device, vo
 
 static WINAPI HRESULT tt_DccwGetGamutSize(LPCWSTR profile, float *gamut)
 {
-    size_t plen = 0;
-    if (!profile || !tt_safe_cwcsnlen(profile, 32768, &plen) || !gamut || !tt_mem_writable(gamut, sizeof(*gamut)))
+    if (!profile || !tt_peek_len(profile, nullptr) || !gamut || !tt_mem_writable(gamut, sizeof(*gamut)))
         return E_INVALIDARG;
     *gamut = 1.0f;
     return S_OK;

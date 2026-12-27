@@ -3640,8 +3640,8 @@ static WINAPI ULONG tt_XFORMOBJ_iGetXform(void *pxo, void *pxform)
 static WINAPI BOOL tt_XFORMOBJ_bApplyXform(void *pxo, ULONG iMode, ULONG cPoints, void *pvIn, void *pvOut)
 {
     (void)pxo; (void)iMode;
-    if (!pvIn || !pvOut || !cPoints || cPoints > 1048576u) return FALSE;
-    size_t bytes = (size_t)cPoints * 8u;
+    size_t bytes = 0;
+    if (!pvIn || !pvOut || !cPoints || !tt::checked_mul((size_t)cPoints, (size_t)8u, &bytes)) return FALSE;
     if (!tt_mem_readable(pvIn, bytes) || !tt_mem_writable(pvOut, bytes)) return FALSE;
     memmove(pvOut, pvIn, bytes);   /* identity transform */
     return TRUE;

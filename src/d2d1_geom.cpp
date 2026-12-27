@@ -7,9 +7,12 @@
  */
 #include "d2d1_internal.h"
 #include "util/guest_array.h"
+#include "util/guest_copy.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include <algorithm>
 #include <float.h>
+#include <limits.h>
 #include <new>
 
 namespace d2d {
@@ -566,9 +569,22 @@ void stroke(const std::vector<Poly> &in, float width, const StrokeProps &s, floa
  * cell's right, then a running sum along the row gives each pixel's covered fraction) ---- */
 namespace {
 struct Raster {
-    int w, h, stride;
+    int w = 0, h = 0, stride = 0;
     std::vector<float> acc;
-    Raster(int w_, int h_) : w(w_), h(h_), stride(w_ + 2), acc((size_t)(w_ + 2) * h_) {}
+    bool init(int w_, int h_)
+    {
+        size_t s = 0, elems = 0, bytes = 0;
+        if (w_ <= 0 || h_ <= 0 ||
+            !tt::checked_add((size_t)w_, (size_t)2u, &s) || s > (size_t)INT_MAX ||
+            !tt::checked_mul(s, (size_t)h_, &elems) ||
+            elems > acc.max_size() ||
+            !tt::checked_mul(elems, sizeof(float), &bytes) ||
+            !tt::try_alloc_probe(bytes))
+            return false;
+        w = w_; h = h_; stride = (int)s;
+        acc.assign(elems, 0.0f);
+        return true;
+    }
     void line(float x0, float y0, float x1, float y1)
     {
         if (y0 == y1 || !isfinite(x0) || !isfinite(x1) || !isfinite(y0) || !isfinite(y1)) return;
@@ -648,12 +664,23 @@ bool rasterize(const std::vector<Poly> &polys, bool nonzero, const IRect &clip, 
     int x1 = std::min(clip.r, (int)ceilf(fminf(r, 1e8f))), y1 = std::min(clip.b, (int)ceilf(fminf(b, 1e8f)));
     if (x1 <= x0 || y1 <= y0) return false;
     int w = x1 - x0, h = y1 - y0;
+    size_t n_px = 0;
+    if (!tt::checked_mul((size_t)w, (size_t)h, &n_px) || n_px > out.a.max_size()) {
+        out.x0 = out.y0 = out.w = out.h = 0;
+        out.a.clear();
+        return false;
+    }
     if (aliased) {
         /* pixel centres with the top-left rule, as the shader's aliased shapes: a centre on a left
          * or top edge is in, on a right or bottom edge out (coverage >= 0.5 lost strokes under
          * half a pixel that do cross pixel centres) */
+        if (!tt::try_alloc_probe(n_px)) {
+            out.x0 = out.y0 = out.w = out.h = 0;
+            out.a.clear();
+            return false;
+        }
         out.x0 = x0; out.y0 = y0; out.w = w; out.h = h;
-        out.a.assign((size_t)w * h, 0);
+        out.a.assign(n_px, 0);
         bool any = false;
         std::vector<std::pair<float, int>> xs;
         for (int y = 0; y < h; y++) {
@@ -686,7 +713,12 @@ bool rasterize(const std::vector<Poly> &polys, bool nonzero, const IRect &clip, 
         }
         return any;
     }
-    Raster ras(w, h);
+    Raster ras;
+    if (!ras.init(w, h) || !tt::try_alloc_probe(n_px)) {
+        out.x0 = out.y0 = out.w = out.h = 0;
+        out.a.clear();
+        return false;
+    }
     for (const Poly &p : polys) {
         size_t n = p.p.size();
         if (n < 2) continue;
@@ -696,7 +728,7 @@ bool rasterize(const std::vector<Poly> &polys, bool nonzero, const IRect &clip, 
         }
     }
     out.x0 = x0; out.y0 = y0; out.w = w; out.h = h;
-    out.a.assign((size_t)w * h, 0);
+    out.a.assign(n_px, 0);
     bool any = false;
     for (int y = 0; y < h; y++) {
         const float *row = &ras.acc[(size_t)y * ras.stride];
@@ -851,21 +883,20 @@ HRESULT create_stroke_style(Factory *f, const D2D1_STROKE_STYLE_PROPERTIES1 &p, 
 {
     *out = nullptr;
     if (p.startCap > 3 || p.endCap > 3 || p.dashCap > 3 || p.lineJoin > 3 || p.dashStyle > 5 || p.transformType > 2) return E_INVALIDARG;
+    size_t dbytes = 0;
     if (p.dashStyle == D2D1_DASH_STYLE_CUSTOM) {
-        size_t dbytes = 0;
         if (!dashes || !n || !tt::checked_mul((size_t)n, sizeof(*dashes), &dbytes) || !tt_mem_readable(dashes, dbytes)) return E_INVALIDARG;
         if ((size_t)n > std::vector<float>().max_size()) return E_OUTOFMEMORY;
     } else if (dashes) return E_INVALIDARG;
-    tt::guest_array<FLOAT, 64> dcopy(p.dashStyle == D2D1_DASH_STYLE_CUSTOM ? n : 0);
-    if (p.dashStyle == D2D1_DASH_STYLE_CUSTOM) {
-        if (!dcopy.p) return E_OUTOFMEMORY;
-        if (!dcopy.read(dashes, n)) return E_INVALIDARG;
-    }
     auto *s = new (std::nothrow) StrokeStyle(f);
     if (!s) return E_OUTOFMEMORY;
     s->p.start_cap = p.startCap; s->p.end_cap = p.endCap; s->p.dash_cap = p.dashCap; s->p.join = p.lineJoin;
     s->p.miter_limit = p.miterLimit; s->p.dash_style = p.dashStyle; s->p.dash_offset = p.dashOffset; s->p.transform_type = p.transformType;
-    if (p.dashStyle == D2D1_DASH_STYLE_CUSTOM && dcopy.p) s->p.dashes.assign(dcopy.p, dcopy.p + n);
+    if (p.dashStyle == D2D1_DASH_STYLE_CUSTOM) {
+        if (!tt::try_alloc_probe(dbytes)) { delete s; return E_OUTOFMEMORY; }
+        s->p.dashes.resize(n);
+        if (!tt_peek_copy(s->p.dashes.data(), dashes, dbytes)) { delete s; return E_INVALIDARG; }
+    }
     s->publish();
     *out = s;
     return S_OK;

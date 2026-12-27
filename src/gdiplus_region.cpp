@@ -15,6 +15,7 @@
 #include "util/crc32.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/try_alloc.h"
 #include "util/try_shared.h"
 
 using namespace gp;
@@ -287,7 +288,20 @@ RTree gp::rn_rect(REAL x, REAL y, REAL w, REAL h)
     n.rc = { x, y, w, h };
     return mk(std::move(n));
 }
-RTree gp::rn_path(const GpPath &p) { RNode n; n.kind = RN_PATH; n.path = p; return mk(std::move(n)); }
+static RTree rn_path_move(GpPath &&p) { RNode n; n.kind = RN_PATH; n.path = std::move(p); return mk(std::move(n)); }
+RTree gp::rn_path(const GpPath &p)
+{
+    size_t pb = 0, tb = 0;
+    if (p.pts.size() > p.pts.max_size() || p.types.size() > p.types.max_size() ||
+        !tt::checked_mul(p.pts.size(), sizeof(GpPointF), &pb) ||
+        !tt::checked_add(pb, p.types.size(), &tb) ||
+        (tb && !tt::try_alloc_probe(tb)))
+        return nullptr;
+    RNode n;
+    n.kind = RN_PATH;
+    n.path = p;
+    return mk(std::move(n));
+}
 /* literal: keep both rectangles of an intersection, as Windows records a region's combines (GdipGetRegionData) */
 RTree gp::rn_combine(const RTree &a, const RTree &b, int op, bool literal)
 {
@@ -538,11 +552,19 @@ RTree from_hrgn(HANDLE h, GpStatus *st)
     const RgnApi &f = rgn_api();
     DWORD size = f.GetRegionData ? f.GetRegionData(h, 0, nullptr) : 0;
     if (size < sizeof(RgnHdr)) { *st = InvalidParameter; return nullptr; }
+    if ((size_t)size > std::vector<BYTE>().max_size() || !tt::try_alloc_probe(size)) { *st = OutOfMemory; return nullptr; }
     std::vector<BYTE> buf(size);
     if (f.GetRegionData(h, size, buf.data()) != size) { *st = InvalidParameter; return nullptr; }
     RgnHdr hdr;
     memcpy(&hdr, buf.data(), sizeof hdr);
-    if (hdr.dwSize < sizeof hdr || (size_t)hdr.dwSize + (size_t)hdr.nCount * sizeof(RECT_) > size) { *st = InvalidParameter; return nullptr; }
+    size_t rects_bytes = 0, total_hdr = 0;
+    if (hdr.dwSize < sizeof hdr ||
+        !tt::checked_mul((size_t)hdr.nCount, sizeof(RECT_), &rects_bytes) ||
+        !tt::checked_add((size_t)hdr.dwSize, rects_bytes, &total_hdr) ||
+        total_hdr > size) {
+        *st = InvalidParameter;
+        return nullptr;
+    }
     RTree res;
     if (!hdr.nCount) {
         res = rn_empty();
@@ -550,13 +572,25 @@ RTree from_hrgn(HANDLE h, GpStatus *st)
         const BYTE *rp = buf.data() + hdr.dwSize;
         GpPath p;   /* a path of its rectangles, also for one (Windows: GdipGetRegionData gives RegionDataPath, flags 0x6000) */
         p.fill = FillModeWinding;
+        size_t npts = 0, pts_bytes = 0, need_bytes = 0;
+        if (!tt::checked_mul((size_t)hdr.nCount, (size_t)4u, &npts) ||
+            npts > p.pts.max_size() || npts > p.types.max_size() ||
+            !tt::checked_mul(npts, sizeof(GpPointF), &pts_bytes) ||
+            !tt::checked_add(pts_bytes, npts, &need_bytes) ||
+            !tt::try_alloc_probe(need_bytes)) {
+            *st = OutOfMemory;
+            return nullptr;
+        }
+        p.pts.reserve(npts);
+        if (!tt::try_alloc_probe(npts)) { *st = OutOfMemory; return nullptr; }
+        p.types.reserve(npts);
         for (DWORD i = 0; i < hdr.nCount; i++) {
             RECT_ r;
-            memcpy(&r, rp + i * sizeof r, sizeof r);
+            memcpy(&r, rp + (size_t)i * sizeof r, sizeof r);
             p.pts.insert(p.pts.end(), { { (REAL)r.left, (REAL)r.top }, { (REAL)r.right, (REAL)r.top }, { (REAL)r.right, (REAL)r.bottom }, { (REAL)r.left, (REAL)r.bottom } });
             p.types.insert(p.types.end(), { PathPointTypeStart, PathPointTypeLine, PathPointTypeLine, PathPointTypeLine | PathPointTypeCloseSubpath });
         }
-        res = rn_path(p);
+        res = rn_path_move(std::move(p));
     }
     if (!res) { *st = OutOfMemory; return nullptr; }
     *st = Ok;
@@ -1016,11 +1050,18 @@ static GpStatus parse_region_data(const BYTE *d, size_t n, RTree &out)
             if (cnt > (end - pos) / (ps + 1)) return InvalidParameter;
             GpPath p;
             p.fill = (flags & PATH_WINDING) ? FillModeWinding : FillModeAlternate;
+            size_t pts_bytes = 0, total_bytes = 0;
+            if ((size_t)cnt > p.pts.max_size() || (size_t)cnt > p.types.max_size() ||
+                !tt::checked_mul((size_t)cnt, sizeof(GpPointF), &pts_bytes) ||
+                !tt::checked_add(pts_bytes, (size_t)cnt, &total_bytes) ||
+                !tt::try_alloc_probe(total_bytes))
+                return OutOfMemory;
             p.pts.resize(cnt);
             for (DWORD i = 0; i < cnt; i++) {
                 if (ps == 4) { int16_t xy[2]; memcpy(xy, d + pos, 4); p.pts[i] = { (REAL)xy[0], (REAL)xy[1] }; pos += 4; }
                 else if (!getf(p.pts[i].X) || !getf(p.pts[i].Y)) return InvalidParameter;
             }
+            if (!tt::try_alloc_probe(cnt)) return OutOfMemory;
             p.types.assign(d + pos, d + pos + cnt);
             pos = end;
             if (cnt && path_types_valid(p.types.data(), (INT)cnt)) {
@@ -1028,7 +1069,7 @@ static GpStatus parse_region_data(const BYTE *d, size_t n, RTree &out)
             } else {   /* like GdipCreatePath2: an invalid sequence gives an empty path */
                 p.pts.clear(); p.types.clear();
             }
-            leaf = rn_path(p);
+            leaf = rn_path_move(std::move(p));
             break;
         }
         default: return InvalidParameter;

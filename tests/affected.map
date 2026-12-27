@@ -17641,3 +17641,15 @@ src/shlwapi_path.cpp                 ^test_s134_w1_1440\b
 src/shlwapi_reg.cpp                  ^test_s134_w1_1440\b
 src/gdi_region.cpp                   ^test_s134_w1_1440\b
 tests/test_s134_w1_1440.c            ^test_s134_w1_1440\b
+src/mscms.cpp                        ^test_h21_s2_close_1440\b
+src/opencl.cpp                       ^test_h21_s2_close_1440\b
+src/user32_dwm_band_ext.cpp          ^test_h21_s2_close_1440\b
+src/gdi_ddi_local_ext.cpp            ^test_h21_s2_close_1440\b
+src/gdi_opm_icm_dpi.cpp              ^test_h21_s2_close_1440\b
+src/d2d1_geom.cpp                    ^test_h21_s2_close_1440\b
+src/d2d1_mesh.cpp                    ^test_h21_s2_close_1440\b
+src/gdiplus_path.cpp                 ^test_h21_s2_close_1440\b
+src/gdiplus_region.cpp               ^test_h21_s2_close_1440\b
+src/gdiplus_text.cpp                 ^test_h21_s2_close_1440\b
+src/vblank.cpp                       ^test_h21_s2_close_1440\b
+tests/test_h21_s2_close_1440.c       ^test_h21_s2_close_1440\b

@@ -7,6 +7,7 @@
  */
 #include "user32_internal.h"
 #include "display.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/win_id.h"
 #include <limits.h>
@@ -22,6 +23,7 @@ namespace {
 
 constexpr DWORD U32_ERR_ACCESS_DENIED         = 5u;
 constexpr DWORD U32_ERR_INVALID_HANDLE        = 6u;
+constexpr DWORD U32_ERR_NOT_ENOUGH_MEMORY     = 8u;
 constexpr DWORD U32_ERR_INVALID_PARAMETER     = 87u;
 constexpr DWORD U32_ERR_INSUFFICIENT_BUFFER   = 122u;
 constexpr DWORD U32_ERR_ALREADY_EXISTS        = 183u;
@@ -1373,23 +1375,31 @@ static WINAPI BOOL tt_SetCoreWindow(HWND hwnd, BOOL bCoreWindow)
 
 static WINAPI BOOL tt_SetCoveredWindowStates(const HWND *pHwnds, UINT cHwnds)
 {
-    if (cHwnds > 4096u || (size_t)cHwnds > SIZE_MAX / sizeof(HWND)) {
+    if (cHwnds > 0u && !pHwnds) {
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)cHwnds, sizeof(HWND), &bytes) ||
+        (size_t)cHwnds > std::vector<HWND>().max_size()) {
+        tt_set_last_error(U32_ERR_NOT_ENOUGH_MEMORY);
         return FALSE;
     }
     std::vector<HWND> local;
     if (cHwnds > 0u) {
-        if (!pHwnds) {
-            tt_set_last_error(U32_ERR_INVALID_PARAMETER);
-            return FALSE;
-        }
-        size_t bytes = (size_t)cHwnds * sizeof(HWND);
         if (!tt_probe_read(pHwnds, bytes)) {
             tt_set_last_error(U32_ERR_NOACCESS);
             return FALSE;
         }
+        if (!tt::try_alloc_probe(bytes)) {
+            tt_set_last_error(U32_ERR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
         local.resize(cHwnds);
-        memcpy(local.data(), pHwnds, bytes);
+        if (!tt_peek_copy(local.data(), pHwnds, bytes)) {
+            tt_set_last_error(U32_ERR_NOACCESS);
+            return FALSE;
+        }
     }
     tt::ScopedLock l(g_u32_ext_lock);
     g_covered_windows = std::move(local);

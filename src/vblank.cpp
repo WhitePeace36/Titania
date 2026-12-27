@@ -380,33 +380,40 @@ static uint64_t vtiming_cache[16];
 static void vblank_vtiming(int mon, uint32_t vactive_override, uint32_t *vactive, uint32_t *vtotal)
 {
     tt_monitor *m = tt_wl_monitor(mon);
-    int nh_mode = m->native_h > 0 ? m->native_h : 1080;
-    int h = vactive_override > 0 ? (int)vactive_override : nh_mode;
+    uint32_t nh_mode = m->native_h > 0 ? (uint32_t)m->native_h : 1080u;
+    uint32_t h = vactive_override > 0 ? vactive_override : nh_mode;
+    if (h > UINT32_MAX - 13u) h = UINT32_MAX - 13u;
     int mhz = sane_mhz(m->refresh_mhz);
     bool native = (h == nh_mode);
     uint32_t nh = 0;
     for (const char *c = m->name; *c; c++) nh = nh * 31 + (uint8_t)*c;
-    uint64_t key = (uint64_t)(h & 0xffff) | (uint64_t)(mhz & 0xfffff) << 32 | (uint64_t)(nh & 0xfff) << 52;
+    uint64_t key = (uint64_t)(h & 0xffffu) | (uint64_t)(mhz & 0xfffff) << 32 | (uint64_t)(nh & 0xfff) << 52;
     const uint64_t key_mask = 0xffff | 0xfffffull << 32 | 0xfffull << 52;
-    uint64_t c = native && mon >= 0 && mon < 16 ? __atomic_load_n(&vtiming_cache[mon], __ATOMIC_RELAXED) : 0;
-    if (c && (c & key_mask) == key) { *vactive = (uint32_t)h; *vtotal = (uint32_t)(c >> 16 & 0xffff); return; }
+    uint64_t c = native && h <= 0xffffu && mon >= 0 && mon < 16 ? __atomic_load_n(&vtiming_cache[mon], __ATOMIC_RELAXED) : 0;
+    if (c && (c & key_mask) == key) { *vactive = h; *vtotal = (uint32_t)(c >> 16 & 0xffffu); return; }
     uint64_t vt = 0;
     if (native) {
         tt_display_mon dm;
         tt_display_monitor(mon, &dm);
-        if (dm.pref_w == m->native_w && dm.pref_h == h && dm.pref_pixel_rate && dm.pref_htotal > 0 && dm.pref_vtotal > h) {
-            uint64_t r = dm.pref_pixel_rate * 1000 / ((uint64_t)dm.pref_htotal * dm.pref_vtotal);
+        if (dm.pref_w == m->native_w && dm.pref_h > 0 && (uint32_t)dm.pref_h == h &&
+            dm.pref_pixel_rate && dm.pref_htotal > 0 && dm.pref_vtotal > 0 && (uint32_t)dm.pref_vtotal > h) {
+            uint64_t r = dm.pref_pixel_rate * 1000 / ((uint64_t)dm.pref_htotal * (uint64_t)dm.pref_vtotal);
             if (r * 200 >= (uint64_t)mhz * 199 && r * 200 <= (uint64_t)mhz * 201) vt = (uint64_t)dm.pref_vtotal;
         }
     }
     if (!vt) {
-        int64_t frame_ns = 1000000000000LL / mhz, active_ns = frame_ns - 460000;
-        vt = active_ns > frame_ns / 4 ? (uint64_t)((h * frame_ns + active_ns - 1) / active_ns) : (uint64_t)h * 4 / 3;
-        if (vt < (uint64_t)h + 13) vt = (uint64_t)h + 13;
+        uint64_t frame_ns = 1000000000000ULL / (uint64_t)mhz;
+        uint64_t active_ns = frame_ns > 460000ULL ? frame_ns - 460000ULL : 0;
+        if (active_ns > frame_ns / 4)
+            vt = (uint64_t)h + ((uint64_t)h * 460000ULL + active_ns - 1ULL) / active_ns;
+        else
+            vt = (uint64_t)h * 4ULL / 3ULL;
+        if (vt < (uint64_t)h + 13ULL) vt = (uint64_t)h + 13ULL;
     }
-    if (vt > 0xffff) vt = 0xffff;
-    *vactive = (uint32_t)h; *vtotal = (uint32_t)vt;
-    if (native && mon >= 0 && mon < 16) __atomic_store_n(&vtiming_cache[mon], key | vt << 16, __ATOMIC_RELAXED);
+    if (vt > UINT32_MAX) vt = UINT32_MAX;
+    *vactive = h; *vtotal = (uint32_t)vt;
+    if (native && h <= 0xffffu && vt <= 0xffffu && mon >= 0 && mon < 16)
+        __atomic_store_n(&vtiming_cache[mon], key | vt << 16, __ATOMIC_RELAXED);
 }
 
 void tt_vblank_scanline(int mon, uint32_t vactive_override, uint32_t *line, bool *in_vb)
@@ -416,8 +423,21 @@ void tt_vblank_scanline(int mon, uint32_t vactive_override, uint32_t *line, bool
     tt_vblank_info v;
     int64_t now = mono_ns();
     tt_vblank_query(mon, now, &v);
-    uint64_t pos = (v.period_ns > 0 && now > v.last_ns) ? (uint64_t)(now - v.last_ns) * vtotal / (uint64_t)v.period_ns : 0;
-    if (pos >= vtotal) pos = vtotal - 1;
+    uint64_t pos = 0;
+    if (v.period_ns > 0 && now > v.last_ns) {
+        uint64_t dt = (uint64_t)(now - v.last_ns);
+        uint64_t per = (uint64_t)v.period_ns;
+        if (dt >= per) {
+            pos = vtotal - 1;
+        } else {
+            uint64_t prod = 0;
+            if (tt::checked_mul(dt, (uint64_t)vtotal, &prod))
+                pos = prod / per;
+            else
+                pos = (uint64_t)((double)dt * (double)vtotal / (double)per);
+            if (pos >= vtotal) pos = vtotal - 1;
+        }
+    }
     uint32_t blank = vtotal - vactive;
     uint32_t post_vsync = vtotal / 60;
     if (post_vsync < 1) post_vsync = 1;

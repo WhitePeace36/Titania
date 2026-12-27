@@ -23,6 +23,9 @@
  *     GdiGetBitmapBitsSize, GdiGetDC, GdiIsScreenDC, GdiReleaseDC
  */
 #include "titania.h"
+#include "util/guest_copy.h"
+#include "util/guest_probe.h"
+#include "util/peek_len.h"
 #include "gdi_internal.h"
 #include "display.h"
 #include "user.h"
@@ -519,7 +522,7 @@ void prune_stale_gdi_map(MapT &m, int gdi_type)
 }
 
 /* ---- Helper: internal LoadImageColorMatcher implementation (host UTF-16 string) ---- */
-HANDLE load_icm_matcher_impl(const std::u16string &name)
+HANDLE load_icm_matcher_impl(std::u16string name)
 {
     if (name.empty()) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -554,7 +557,7 @@ HANDLE load_icm_matcher_impl(const std::u16string &name)
         return nullptr;
     }
     d->hmod = hmod;
-    d->name = name;
+    d->name = std::move(name);
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
     if (!o) {
         destroy_icm_matcher(d);
@@ -823,40 +826,61 @@ static WINAPI BOOL tt_ColorMatchToTarget(HDC hdc, HDC hdcTarget, DWORD action)
 
 static WINAPI HANDLE tt_LoadImageColorMatcherW(LPCWSTR lpszDllName)
 {
-    size_t len = 0;
-    if (!lpszDllName || !tt_safe_cwcsnlen(lpszDllName, 4096, &len) || len == 0) {
+    size_t len = 0, bytes = 0;
+    if (!lpszDllName || !tt_peek_len(lpszDllName, &len) || len == 0) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
-    std::u16string name((const char16_t *)lpszDllName, len);
-    return load_icm_matcher_impl(name);
+    std::u16string name;
+    if (!tt_probe_try_resize_str(name, len) || !tt::checked_mul(len, sizeof(WCHAR), &bytes)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
+    if (!tt_peek_copy(&name[0], lpszDllName, bytes)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
+    return load_icm_matcher_impl(std::move(name));
 }
 
 static WINAPI HANDLE tt_LoadImageColorMatcherA(LPCSTR lpszDllName)
 {
     size_t len = 0;
-    if (!lpszDllName || !tt_safe_cstrnlen(lpszDllName, 4096, &len) || len == 0) {
+    if (!lpszDllName || !tt_peek_len(lpszDllName, &len) || len == 0) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
+    std::string aname;
+    if (!tt_probe_try_resize_str(aname, len)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
+    if (!tt_peek_copy(&aname[0], lpszDllName, len)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
     typedef int (WINAPI *m2w_t)(UINT, DWORD, const char *, int, WCHAR *, int);
     static void *slot;
     auto fn = cached_fn<m2w_t>(&slot, "kernel32", "MultiByteToWideChar");
-    if (!fn) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+    if (!fn || len > (size_t)INT_MAX) {
+        tt_set_last_error(len > (size_t)INT_MAX ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
         return nullptr;
     }
-    int n = fn(0, 0, lpszDllName, (int)len, nullptr, 0);
+    int n = fn(0, 0, aname.data(), (int)len, nullptr, 0);
     if (n <= 0) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
-    std::u16string w((size_t)n, u'\0');
-    if (fn(0, 0, lpszDllName, (int)len, (WCHAR *)&w[0], n) <= 0) {
+    std::u16string w;
+    if (!tt_probe_try_resize_str(w, (size_t)n)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
+    if (fn(0, 0, aname.data(), (int)len, (WCHAR *)&w[0], n) <= 0) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
-    return load_icm_matcher_impl(w);
+    return load_icm_matcher_impl(std::move(w));
 }
 
 static WINAPI BOOL tt_FreeImageColorMatcher(HANDLE hcm)

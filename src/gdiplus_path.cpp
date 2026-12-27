@@ -13,6 +13,7 @@
 #include "util/fp_mask.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/try_alloc.h"
 #include <new>
 
 using namespace gp;
@@ -213,14 +214,40 @@ static WINAPI GpStatus tt_GdipCreatePath2(const GpPointF *pts, const BYTE *types
 {
     if (!gp_initialized()) return GdiplusNotInitialized;
     if (!pts || !types || !out || !tt_mem_writable(out, sizeof(*out))) return InvalidParameter;
-    if (n <= 0 || !gp_u32_mul(n, sizeof(*pts))) { *out = nullptr; return OutOfMemory; }   /* Windows */
+    size_t pts_bytes = 0, total_bytes = 0;
+    if (n <= 0 || !gp_u32_mul(n, sizeof(*pts)) ||
+        !tt::checked_mul((size_t)n, sizeof(*pts), &pts_bytes) ||
+        !tt::checked_add(pts_bytes, (size_t)n, &total_bytes)) {
+        *out = nullptr;
+        return OutOfMemory;
+    }   /* Windows */
     if (!tt_probe_read_array(pts, (size_t)n, sizeof(*pts)) || !tt_mem_readable(types, (size_t)n)) return InvalidParameter;
     GpPath *p = new (std::nothrow) GpPath();
     if (!p) { *out = nullptr; return OutOfMemory; }
     p->fill = fill == FillModeWinding ? FillModeWinding : FillModeAlternate;
-    if (types_valid(types, n)) {
-        p->pts.assign(pts, pts + n);
-        p->types.assign(types, types + n);
+    if ((size_t)n > p->pts.max_size() || (size_t)n > p->types.max_size() ||
+        !tt::try_alloc_probe(total_bytes)) {
+        delete p;
+        *out = nullptr;
+        return OutOfMemory;
+    }
+    std::vector<BYTE> tcopy((size_t)n);
+    if (!tt_peek_copy(tcopy.data(), types, (size_t)n)) {
+        delete p;
+        return InvalidParameter;
+    }
+    if (types_valid(tcopy.data(), n)) {
+        if (!tt::try_alloc_probe(pts_bytes)) {
+            delete p;
+            *out = nullptr;
+            return OutOfMemory;
+        }
+        p->pts.resize((size_t)n);
+        if (!tt_peek_copy(p->pts.data(), pts, pts_bytes)) {
+            delete p;
+            return InvalidParameter;
+        }
+        p->types.swap(tcopy);
         p->types[0] = (BYTE)((p->types[0] & ~PathPointTypePathTypeMask) | PathPointTypeStart);
         p->newfig = (p->types.back() & PathPointTypeCloseSubpath) != 0;
     }
@@ -344,7 +371,15 @@ static WINAPI GpStatus tt_GdipReversePath(GpPath *p)
 {
     if (!gp_obj_valid(p, GP_KIND_PATH)) return InvalidParameter;
     size_t n = p->pts.size();
+    if (!n) return Ok;
+    size_t pts_bytes = 0, total_bytes = 0;
+    if (n > p->pts.max_size() || n > p->types.max_size() ||
+        !tt::checked_mul(n, sizeof(GpPointF), &pts_bytes) ||
+        !tt::checked_add(pts_bytes, n, &total_bytes) ||
+        !tt::try_alloc_probe(total_bytes))
+        return OutOfMemory;
     std::vector<GpPointF> pts(n);
+    if (!tt::try_alloc_probe(n)) return OutOfMemory;
     std::vector<BYTE> types(n);
     /* figure by figure from the end: a segment's type moves to the point it now ends at */
     size_t o = 0, e = n;

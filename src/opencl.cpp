@@ -23,6 +23,7 @@
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/peek_len.h"
 #include <atomic>
 #include <dlfcn.h>
 #include <memory>
@@ -255,17 +256,26 @@ static bool probe_obj_array(const T *arr, cl_uint count)
 }
 
 template <typename T>
-static bool probe_zero_term_pairs(const T *props, size_t max_pairs = 128)
+static bool peek_elem(const T *base, size_t idx, T *out)
+{
+    size_t off = 0;
+    uintptr_t addr = 0;
+    if (!base || !tt::checked_mul(idx, sizeof(T), &off) ||
+        __builtin_add_overflow((uintptr_t)base, off, &addr) || !addr)
+        return false;
+    return tt_peek_copy(out, (const void *)addr, sizeof(T));
+}
+
+template <typename T>
+static bool probe_zero_term_pairs(const T *props)
 {
     if (!props) return true;
-    for (size_t i = 0; i < max_pairs; i++) {
-        if (!tt_mem_readable(props + 2 * i, sizeof(T))) return false;
-        T key = 0;
-        memcpy(&key, props + 2 * i, sizeof(T));
+    for (size_t i = 0;; i += 2) {
+        T key = 0, val = 0;
+        if (!peek_elem(props, i, &key)) return false;
         if (key == 0) return true;
-        if (!tt_mem_readable(props + 2 * i + 1, sizeof(T))) return false;
+        if (!peek_elem(props, i + 1, &val)) return false;
     }
-    return false;
 }
 
 static bool is_unsupported_interop_ctx_prop(cl_context_properties key)
@@ -284,22 +294,16 @@ static bool is_unsupported_interop_ctx_prop(cl_context_properties key)
 static cl_int validate_context_properties(const cl_context_properties *props)
 {
     if (!props) return CL_SUCCESS;
-    for (size_t i = 0; i < 128; i++) {
-        if (!tt_mem_readable(props + 2 * i, sizeof(cl_context_properties)))
-            return CL_INVALID_PROPERTY;
-        cl_context_properties key = 0;
-        memcpy(&key, props + 2 * i, sizeof(key));
+    for (size_t i = 0;; i += 2) {
+        cl_context_properties key = 0, val = 0;
+        if (!peek_elem(props, i, &key)) return CL_INVALID_PROPERTY;
         if (key == 0) return CL_SUCCESS;
-        if (!tt_mem_readable(props + 2 * i + 1, sizeof(cl_context_properties)))
-            return CL_INVALID_PROPERTY;
-        cl_context_properties val = 0;
-        memcpy(&val, props + 2 * i + 1, sizeof(val));
+        if (!peek_elem(props, i + 1, &val)) return CL_INVALID_PROPERTY;
         if (is_unsupported_interop_ctx_prop(key))
             return CL_INVALID_PROPERTY;
         if (key == CL_CONTEXT_PLATFORM && val != 0 && !valid_cl_obj((const void *)(uintptr_t)val))
             return CL_INVALID_PLATFORM;
     }
-    return CL_INVALID_PROPERTY;
 }
 
 static bool is_unsupported_mem_prop(cl_properties key)
@@ -314,12 +318,11 @@ template <typename T>
 static cl_int validate_object_properties(const T *props)
 {
     if (!props) return CL_SUCCESS;
-    for (size_t i = 0; i < 128; i++) {
-        if (!tt_mem_readable(props + 2 * i, sizeof(T))) return CL_INVALID_PROPERTY;
-        T key = 0;
-        memcpy(&key, props + 2 * i, sizeof(key));
+    for (size_t i = 0;; i += 2) {
+        T key = 0, val = 0;
+        if (!peek_elem(props, i, &key)) return CL_INVALID_PROPERTY;
         if (key == 0) return CL_SUCCESS;
-        if (!tt_mem_readable(props + 2 * i + 1, sizeof(T))) return CL_INVALID_PROPERTY;
+        if (!peek_elem(props, i + 1, &val)) return CL_INVALID_PROPERTY;
         uint64_t ukey = (uint64_t)key;
         if ((ukey >= 0x2008ULL && ukey <= 0x200CULL) ||
             is_unsupported_mem_prop(ukey) ||
@@ -327,80 +330,70 @@ static cl_int validate_object_properties(const T *props)
             (ukey >= 0x4094ULL && ukey <= 0x4099ULL))
             return CL_INVALID_PROPERTY;
     }
-    return CL_INVALID_PROPERTY;
 }
 
-static bool probe_partition_props(const cl_device_partition_property *props, size_t max_elems = 256)
+static bool probe_partition_props(const cl_device_partition_property *props)
 {
     if (!props) return false;
     size_t i = 0;
-    while (i < max_elems) {
-        if (!tt_mem_readable(props + i, sizeof(cl_device_partition_property))) return false;
+    for (;;) {
         cl_device_partition_property key = 0;
-        memcpy(&key, props + i, sizeof(key));
+        if (!peek_elem(props, i, &key)) return false;
         i++;
         if (key == 0) return true;
         if (key == CL_DEVICE_PARTITION_EQUALLY || key == CL_DEVICE_PARTITION_BY_AFFINITY_DOMAIN) {
-            if (i >= max_elems || !tt_mem_readable(props + i, sizeof(cl_device_partition_property))) return false;
+            cl_device_partition_property v = 0;
+            if (!peek_elem(props, i, &v)) return false;
             i++;
         } else if (key == CL_DEVICE_PARTITION_BY_COUNTS) {
-            bool found_end = false;
-            while (i < max_elems) {
-                if (!tt_mem_readable(props + i, sizeof(cl_device_partition_property))) return false;
+            for (;;) {
                 cl_device_partition_property cnt = 0;
-                memcpy(&cnt, props + i, sizeof(cnt));
+                if (!peek_elem(props, i, &cnt)) return false;
                 i++;
-                if (cnt == 0) { found_end = true; break; } /* CL_DEVICE_PARTITION_BY_COUNTS_LIST_END */
+                if (cnt == 0) break; /* CL_DEVICE_PARTITION_BY_COUNTS_LIST_END */
             }
-            if (!found_end) return false;
         } else {
             /* Unknown property key: still require at least one following slot or terminator. */
-            if (i >= max_elems || !tt_mem_readable(props + i, sizeof(cl_device_partition_property))) return false;
+            cl_device_partition_property v = 0;
+            if (!peek_elem(props, i, &v)) return false;
             i++;
         }
     }
-    return false;
 }
 
-static bool probe_partition_props_ext(const cl_device_partition_property_ext *props, size_t max_elems = 256)
+static bool probe_partition_props_ext(const cl_device_partition_property_ext *props)
 {
     if (!props) return false;
     size_t i = 0;
-    while (i < max_elems) {
-        if (!tt_mem_readable(props + i, sizeof(cl_device_partition_property_ext))) return false;
+    for (;;) {
         cl_device_partition_property_ext key = 0;
-        memcpy(&key, props + i, sizeof(key));
+        if (!peek_elem(props, i, &key)) return false;
         i++;
         if (key == 0) return true; /* CL_PROPERTIES_LIST_END_EXT */
         if (key == CL_DEVICE_PARTITION_EQUALLY_EXT || key == CL_DEVICE_PARTITION_BY_AFFINITY_DOMAIN_EXT) {
-            if (i >= max_elems || !tt_mem_readable(props + i, sizeof(cl_device_partition_property_ext))) return false;
+            cl_device_partition_property_ext v = 0;
+            if (!peek_elem(props, i, &v)) return false;
             i++;
         } else if (key == CL_DEVICE_PARTITION_BY_COUNTS_EXT) {
-            bool found_end = false;
-            while (i < max_elems) {
-                if (!tt_mem_readable(props + i, sizeof(cl_device_partition_property_ext))) return false;
+            for (;;) {
                 cl_device_partition_property_ext cnt = 0;
-                memcpy(&cnt, props + i, sizeof(cnt));
+                if (!peek_elem(props, i, &cnt)) return false;
                 i++;
-                if (cnt == 0) { found_end = true; break; } /* CL_PARTITION_BY_COUNTS_LIST_END_EXT */
+                if (cnt == 0) break; /* CL_PARTITION_BY_COUNTS_LIST_END_EXT */
             }
-            if (!found_end) return false;
         } else if (key == CL_DEVICE_PARTITION_BY_NAMES_EXT) {
-            bool found_end = false;
-            while (i < max_elems) {
-                if (!tt_mem_readable(props + i, sizeof(cl_device_partition_property_ext))) return false;
+            for (;;) {
                 cl_device_partition_property_ext name = 0;
-                memcpy(&name, props + i, sizeof(name));
+                if (!peek_elem(props, i, &name)) return false;
                 i++;
-                if (name == CL_PARTITION_BY_NAMES_LIST_END_EXT) { found_end = true; break; }
+                if (name == CL_PARTITION_BY_NAMES_LIST_END_EXT) break;
             }
-            if (!found_end) return false;
         } else {
-            if (i >= max_elems || !tt_mem_readable(props + i, sizeof(cl_device_partition_property_ext))) return false;
+            cl_device_partition_property_ext v = 0;
+            if (!peek_elem(props, i, &v)) return false;
             i++;
         }
     }
-    return false;
 }
 
 /* Wine-parity blocklist of unbridged / OS-specific / raw-callback / sharing extensions. */
@@ -504,9 +497,9 @@ static cl_int filter_extensions_with_version(const cl_name_version *raw, size_t 
     return CL_SUCCESS;
 }
 
-static bool probe_cstr(const char *s, size_t max_len = 65536)
+static bool probe_cstr(const char *s)
 {
-    return s && tt_safe_cstrnlen(s, max_len, nullptr);
+    return s && tt_peek_len(s, nullptr);
 }
 
 /* ---- Host libOpenCL.so.1 lazy loader ---- */
