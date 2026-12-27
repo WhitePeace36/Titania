@@ -18,6 +18,7 @@
  */
 #include "user32_internal.h"
 #include "util/guest_copy.h"
+#include "util/try_alloc.h"
 #include <algorithm>
 #include <deque>
 #include <map>
@@ -2279,22 +2280,66 @@ static WINAPI BOOL tt_SetGestureConfig(HWND h, DWORD reserved, UINT count, const
         else has_specific = true;
     }
     if (has_zero && has_specific) return no_pointer();
-    pthread_mutex_lock(&gesture_lock);
-    for (size_t i = 0; i < gesture_cfgs.size(); ) {
-        if (!tt_window_get(gesture_cfgs[i].hwnd)) {
-            gesture_cfgs[i] = std::move(gesture_cfgs.back());
-            gesture_cfgs.pop_back();
-        } else i++;
+    /* Deduplicate incoming entries off-lock in O(count log count), last duplicate dwID wins. */
+    struct GIdx { DWORD id; UINT pos; };
+    std::unique_ptr<GIdx[]> order(new (std::nothrow) GIdx[count]);
+    if (!order) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    for (UINT i = 0; i < count; i++) order[i] = { incoming[i].dwID, i };
+    std::sort(order.get(), order.get() + count, [](const GIdx &a, const GIdx &b) {
+        return a.id != b.id ? a.id < b.id : a.pos < b.pos;
+    });
+    std::unique_ptr<GestureConfig_[]> dedup(new (std::nothrow) GestureConfig_[count]);
+    if (!dedup) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    size_t ucount = 0;
+    for (UINT i = 0; i < count; i++) {
+        if (i + 1 < count && order[i + 1].id == order[i].id) continue;
+        dedup[ucount++] = incoming[order[i].pos];
     }
+
+    pthread_mutex_lock(&gesture_lock);
     WndGesture *wg = nullptr;
     for (auto &e : gesture_cfgs) if (e.hwnd == h) { wg = &e; break; }
-    if (!wg) { gesture_cfgs.push_back({ h, {} }); wg = &gesture_cfgs.back(); }
-    for (UINT i = 0; i < count; i++) {
-        const auto &c = incoming[i];
-        bool updated = false;
-        for (auto &dst : wg->items) if (dst.dwID == c.dwID) { dst = c; updated = true; break; }
-        if (!updated) wg->items.push_back(c);
+    const size_t old_n = wg ? wg->items.size() : 0;
+    /* Two-pointer count of merged unique sorted items */
+    size_t i = 0, j = 0, merged_n = 0;
+    while (i < old_n && j < ucount) {
+        DWORD oid = wg->items[i].dwID, nid = dedup[j].dwID;
+        if (oid < nid) { i++; }
+        else if (nid < oid) { j++; }
+        else { i++; j++; }
+        merged_n++;
     }
+    merged_n += (old_n - i) + (ucount - j);
+    size_t merged_bytes = 0;
+    if (!tt::checked_mul(merged_n, sizeof(GestureConfig_), &merged_bytes) || !tt::try_alloc_probe(merged_bytes)) {
+        pthread_mutex_unlock(&gesture_lock);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    if (!wg && gesture_cfgs.size() == gesture_cfgs.capacity()) {
+        size_t grow_cap = gesture_cfgs.capacity() ? gesture_cfgs.capacity() * 2 : 1;
+        size_t grow_bytes = 0;
+        if (grow_cap < gesture_cfgs.capacity() ||
+            !tt::checked_mul(grow_cap, sizeof(WndGesture), &grow_bytes) ||
+            !tt::try_alloc_probe(grow_bytes)) {
+            pthread_mutex_unlock(&gesture_lock);
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+    }
+    std::vector<GestureConfig_> merged;
+    merged.reserve(merged_n);
+    i = 0; j = 0;
+    while (i < old_n && j < ucount) {
+        DWORD oid = wg->items[i].dwID, nid = dedup[j].dwID;
+        if (oid < nid) merged.push_back(wg->items[i++]);
+        else if (nid < oid) merged.push_back(dedup[j++]);
+        else { merged.push_back(dedup[j++]); i++; }
+    }
+    while (i < old_n) merged.push_back(wg->items[i++]);
+    while (j < ucount) merged.push_back(dedup[j++]);
+    if (!wg) { gesture_cfgs.push_back({ h, std::move(merged) }); }
+    else wg->items.swap(merged);
     __atomic_store_n(&g_gesture_cfgs_live, gesture_cfgs.empty() ? 0u : 1u, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&gesture_lock);
     return TRUE;

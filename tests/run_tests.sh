@@ -7726,6 +7726,7 @@ run "test_p4story_wininet_seek_1440 (P4Story P0 WinINet seekable spool & Interne
 run "test_h21_s4_p0_com_1440 (Bug Hunt 21 Slice 4 P0/P1 COM & Marshaling: H21-S4-01,02,03,05,16,17,18,21,22)" "TEST_H21_S4_P0_COM_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h21_s4_p0_com_1440.exe
 run "test_s131_h21_misc_w1_1440 (Sweep 131 W1 + Final Hunt 21 P0 + Core P1 + MSI Group S1)" "TEST_S131_H21_MISC_W1_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_s131_h21_misc_w1_1440.exe
 run "test_s132_w1w2_1440 (Sweep 132 Win11 26100 Parity W1+W2 + H21-S1-31: CreateWellKnownSid, SetMailslotInfo, ReplaceFile flags, EnhMetaFile empty/copy, LoadImageW, MapDialogRect #32770, SHGetFileInfoW attrs, PathSkipRoot, FDIIsCabinet)" "TEST_S132_W1W2_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_s132_w1w2_1440.exe
+run "test_h21_s3_p1_ui_1440 (Hunt 21 S3 P1 UI: richedit/uia/comctl/dde/comdlg/shlwapi_ui SEH unwinds, O(N^2) prunes, cbSize TOCTOU, shell32_fs/shlwapi caps & OOM)" "TEST_H21_S3_P1_UI_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h21_s3_p1_ui_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

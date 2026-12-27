@@ -8,6 +8,7 @@
 #include "titania.h"
 
 #include <atomic>
+#include <new>
 #include <stdint.h>
 #include <string>
 #include <utility>
@@ -291,17 +292,31 @@ IShellFolder2_s32 *new_folder(const Pidl &abs);
 /* where a folder or an item is. A program may move it while its other threads read: what they read stays until the
  * object goes. */
 class Place {
-    struct State { Pidl abs; Loc loc; State *old; };
-    std::atomic<State *> now_{ nullptr };
+    struct State { Pidl abs; Loc loc; State *old = nullptr; };
+    State init_;
+    std::atomic<State *> now_{ &init_ };
 public:
-    explicit Place(Pidl abs) { set(std::move(abs)); }
+    explicit Place(Pidl abs)
+    {
+        init_.loc = walk(Loc(), abs.data());
+        init_.abs = std::move(abs);
+    }
     Place(const Place &) = delete;
-    ~Place() { for (State *s = now_.load(); s;) { State *old = s->old; delete s; s = old; } }
-    void set(Pidl abs)
+    ~Place()
+    {
+        for (State *s = now_.load(std::memory_order_relaxed); s && s != &init_;) {
+            State *old = s->old;
+            delete s;
+            s = old;
+        }
+    }
+    bool set(Pidl abs)
     {
         Loc l = walk(Loc(), abs.data());
-        auto *n = new State{ std::move(abs), std::move(l), now_.load() };
-        while (!now_.compare_exchange_weak(n->old, n)) {}
+        auto *n = new (std::nothrow) State{ std::move(abs), std::move(l), now_.load(std::memory_order_relaxed) };
+        if (!n) return false;
+        while (!now_.compare_exchange_weak(n->old, n, std::memory_order_release, std::memory_order_relaxed)) {}
+        return true;
     }
     const Pidl &abs() const { return now_.load(std::memory_order_acquire)->abs; }
     const Loc &loc() const { return now_.load(std::memory_order_acquire)->loc; }

@@ -8,6 +8,8 @@
 #include "titania.h"
 #include "util/dir_rm.h"
 #include "util/guest_copy.h"
+#include "util/peek_len.h"
+#include "util/try_alloc.h"
 #include "util/guid.h"
 #include "util/url_pct.h"
 #include "util/com_alloc.h"
@@ -31,6 +33,7 @@
 #include <wctype.h>
 #include <string>
 #include <vector>
+#include <memory>
 #include <new>
 
 using wstr = std::basic_string<WCHAR>;
@@ -524,43 +527,104 @@ void clear_propvar_fs(PROPVARIANT *pv)
 
 /* ------------------------------------------------------------------ Environment & Escapes */
 
+static bool expand_env_w_unbounded(const wstr &src, wstr &out)
+{
+    auto gev = TT_BUILTIN_FN("kernel32", GetEnvironmentVariableW, DWORD, const WCHAR *, WCHAR *, DWORD);
+    if (!gev) return false;
+    out.clear();
+    if (!tt::try_str_reserve(out, src.size())) return false;
+    DWORD saved_gle = tt_get_last_error();
+    wstr name, val;
+    for (size_t i = 0; i < src.size(); ) {
+        if (src[i] == '%') {
+            size_t j = src.find((WCHAR)'%', i + 1);
+            if (j != wstr::npos && j > i + 1) {
+                size_t nlen = j - i - 1;
+                if (!tt::try_str_reset_resize(name, nlen)) { tt_set_last_error(saved_gle); return false; }
+                memcpy(name.data(), src.data() + i + 1, nlen * sizeof(WCHAR));
+                tt_set_last_error(0);
+                DWORD need = gev(name.c_str(), nullptr, 0);
+                if (need > 0) {
+                    if (!tt::try_str_reset_resize(val, need)) { tt_set_last_error(saved_gle); return false; }
+                    tt_set_last_error(0);
+                    DWORD got = gev(name.c_str(), val.data(), need);
+                    if (got < need && (got > 0 || (need == 1 && tt_get_last_error() == 0))) {
+                        if (got > 0) {
+                            size_t next_sz = 0;
+                            if (__builtin_add_overflow(out.size(), (size_t)got, &next_sz) || !tt::try_str_reserve(out, next_sz)) {
+                                tt_set_last_error(saved_gle);
+                                return false;
+                            }
+                            out.append(val.data(), got);
+                        }
+                        i = j + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        size_t next_sz = 0;
+        if (__builtin_add_overflow(out.size(), (size_t)1, &next_sz) || !tt::try_str_reserve(out, next_sz)) {
+            tt_set_last_error(saved_gle);
+            return false;
+        }
+        out.push_back(src[i++]);
+    }
+    tt_set_last_error(saved_gle);
+    return true;
+}
+
 static WINAPI DWORD tt_DoEnvironmentSubstW(WCHAR *pszSrc, UINT cchSrc)
 {
     if (!pszSrc || !cchSrc || cchSrc >= 0x7FFFFFFFu) return (DWORD)(cchSrc & 0xFFFFu);
+    size_t slen = 0;
+    if (!tt_safe_wcsnlen(pszSrc, cchSrc, &slen)) return (DWORD)(cchSrc & 0xFFFFu);
     wstr src;
-    if (!safe_read_w(pszSrc, src, cchSrc < 65536u ? cchSrc : 65536u)) return (DWORD)(cchSrc & 0xFFFFu);
+    if (!tt::try_str_reset_resize(src, slen)) return (DWORD)(cchSrc & 0xFFFFu);
+    if (slen && !tt_peek_copy(src.data(), pszSrc, slen * sizeof(WCHAR))) return (DWORD)(cchSrc & 0xFFFFu);
     auto fn = TT_BUILTIN_FN("kernel32", ExpandEnvironmentStringsW, DWORD, const WCHAR *, WCHAR *, DWORD);
     if (!fn) return (DWORD)(cchSrc & 0xFFFFu);
     DWORD need = fn(src.c_str(), nullptr, 0);
-    if (!need || need > cchSrc || need > 1048576u) return (DWORD)(cchSrc & 0xFFFFu);
+    if (!need || need > cchSrc) return (DWORD)(cchSrc & 0xFFFFu);
+    if (need > 0x7FFFu) {
+        /* ExpandEnvironmentStringsW clamps dst capacity to UNICODE_STRING_MAX_CHARS (0x7FFF). */
+        wstr out;
+        if (!expand_env_w_unbounded(src, out) || out.size() + 1 > cchSrc) return (DWORD)(cchSrc & 0xFFFFu);
+        size_t write_bytes = 0;
+        if (!tt::checked_mul(out.size() + 1, sizeof(WCHAR), &write_bytes) ||
+            !tt_poke_copy(pszSrc, out.c_str(), write_bytes))
+            return (DWORD)(cchSrc & 0xFFFFu);
+        return ((DWORD)1 << 16) | ((DWORD)(out.size() + 1) & 0xFFFFu);
+    }
     size_t write_bytes = 0;
     if (!tt::checked_mul((size_t)need, sizeof(WCHAR), &write_bytes) || !tt_mem_writable(pszSrc, write_bytes))
         return (DWORD)(cchSrc & 0xFFFFu);
-    std::vector<WCHAR> tmp(need, 0);
-    DWORD len = fn(src.c_str(), tmp.data(), need);
-    if (len && len <= need) {
-        memcpy(pszSrc, tmp.data(), (size_t)len * sizeof(WCHAR));
+    std::unique_ptr<WCHAR[]> tmp(new (std::nothrow) WCHAR[need]);
+    if (!tmp) return (DWORD)(cchSrc & 0xFFFFu);
+    DWORD len = fn(src.c_str(), tmp.get(), need);
+    if (len && len <= need && tt_poke_copy(pszSrc, tmp.get(), (size_t)len * sizeof(WCHAR)))
         return ((DWORD)1 << 16) | (len & 0xFFFFu);
-    }
     return (DWORD)(cchSrc & 0xFFFFu);
 }
 
 static WINAPI DWORD tt_DoEnvironmentSubstA(char *pszSrc, UINT cchSrc)
 {
     if (!pszSrc || !cchSrc || cchSrc >= 0x7FFFFFFFu) return (DWORD)(cchSrc & 0xFFFFu);
+    size_t slen = 0;
+    if (!tt_safe_strnlen(pszSrc, 1, cchSrc, &slen)) return (DWORD)(cchSrc & 0xFFFFu);
     std::string src;
-    if (!safe_read_a(pszSrc, src, cchSrc < 65536u ? cchSrc : 65536u)) return (DWORD)(cchSrc & 0xFFFFu);
+    if (!tt::try_str_reset_resize(src, slen)) return (DWORD)(cchSrc & 0xFFFFu);
+    if (slen && !tt_peek_copy(src.data(), pszSrc, slen)) return (DWORD)(cchSrc & 0xFFFFu);
     auto fn = TT_BUILTIN_FN("kernel32", ExpandEnvironmentStringsA, DWORD, const char *, char *, DWORD);
     if (!fn) return (DWORD)(cchSrc & 0xFFFFu);
     DWORD need = fn(src.c_str(), nullptr, 0);
-    if (!need || need > cchSrc || need > 1048576u) return (DWORD)(cchSrc & 0xFFFFu);
+    if (!need || need > cchSrc) return (DWORD)(cchSrc & 0xFFFFu);
     if (!tt_mem_writable(pszSrc, need)) return (DWORD)(cchSrc & 0xFFFFu);
-    std::vector<char> tmp(need, 0);
-    DWORD len = fn(src.c_str(), tmp.data(), need);
-    if (len && len <= need) {
-        memcpy(pszSrc, tmp.data(), len);
+    std::unique_ptr<char[]> tmp(new (std::nothrow) char[need]);
+    if (!tmp) return (DWORD)(cchSrc & 0xFFFFu);
+    DWORD len = fn(src.c_str(), tmp.get(), need);
+    if (len && len <= need && tt_poke_copy(pszSrc, tmp.get(), len))
         return ((DWORD)1 << 16) | (len & 0xFFFFu);
-    }
     return (DWORD)(cchSrc & 0xFFFFu);
 }
 
@@ -1620,21 +1684,46 @@ static bool path_under(const wstr &full, const WCHAR *dir)
 }
 static WINAPI BOOL tt_PathIsTemporaryW(const WCHAR *path)
 {
+    if (!path) return FALSE;
+    size_t plen = 0;
+    if (!tt_peek_len(path, &plen) || !plen) return FALSE;
     wstr p;
-    if (!safe_read_w(path, p, 32768) || p.empty()) return FALSE;
+    if (!tt::try_str_reset_resize(p, plen) || !tt_peek_copy(p.data(), path, plen * sizeof(WCHAR))) return FALSE;
     auto ga = TT_BUILTIN_FN("kernel32", GetFileAttributesW, DWORD, const WCHAR *);
     DWORD attr = ga ? ga(p.c_str()) : 0xFFFFFFFFu;
     if (attr != 0xFFFFFFFFu && (attr & 0x100 /* FILE_ATTRIBUTE_TEMPORARY */)) return TRUE;
-    WCHAR full[MAX_PATH * 4], dir[MAX_PATH + 1];
     auto gfp = TT_BUILTIN_FN("kernel32", GetFullPathNameW, DWORD, const WCHAR *, DWORD, WCHAR *, WCHAR **);
-    DWORD n = gfp ? gfp(p.c_str(), MAX_PATH * 4, full, nullptr) : 0;
-    if (!n || n >= MAX_PATH * 4) return FALSE;
-    wstr f(full, n);
+    if (!gfp) return FALSE;
+    WCHAR sbuf[512];
+    wstr f;
+    DWORD n = gfp(p.c_str(), 512, sbuf, nullptr);
+    if (!n) return FALSE;
+    if (n < 512) {
+        f.assign(sbuf, n);
+    } else {
+        if (!tt::try_str_reset_resize(f, n)) return FALSE;
+        DWORD n2 = gfp(p.c_str(), n, f.data(), nullptr);
+        if (!n2 || n2 >= n) return FALSE;
+        f.resize(n2);
+    }
     auto gtp = TT_BUILTIN_FN("kernel32", GetTempPathW, DWORD, DWORD, WCHAR *);
-    DWORD t = gtp ? gtp(MAX_PATH + 1, dir) : 0;
-    if (t && t <= MAX_PATH && path_under(f, dir)) return TRUE;
+    if (gtp) {
+        DWORD t = gtp(512, sbuf);
+        if (t && t < 512) {
+            if (path_under(f, sbuf)) return TRUE;
+        } else if (t >= 512) {
+            wstr tdir;
+            if (tt::try_str_reset_resize(tdir, t)) {
+                DWORD t2 = gtp(t, tdir.data());
+                if (t2 && t2 < t) {
+                    tdir.resize(t2);
+                    if (path_under(f, tdir.c_str())) return TRUE;
+                }
+            }
+        }
+    }
     auto sgfp = TT_BUILTIN_FN("shell32", SHGetFolderPathW, HRESULT, HWND, int, HANDLE, DWORD, WCHAR *);
-    if (sgfp && sgfp(nullptr, 0x20 /* CSIDL_INTERNET_CACHE */, nullptr, 0, dir) == S_OK && path_under(f, dir)) return TRUE;
+    if (sgfp && sgfp(nullptr, 0x20 /* CSIDL_INTERNET_CACHE */, nullptr, 0, sbuf) == S_OK && path_under(f, sbuf)) return TRUE;
     return FALSE;
 }
 
@@ -1773,19 +1862,22 @@ static const C *str_rstr_impl(const C *lpSource, const C *lpLast, const C *lpSrc
 {
     if (!lpSource || !lpSrch) return nullptr;
     size_t slen = 0;
-    if (!tt_safe_strnlen(lpSrch, sizeof(C), 65536, &slen) || !slen || slen >= 65536) return nullptr;
-    size_t limit = 65536;
+    if (!tt_peek_len(lpSrch, &slen) || !slen) return nullptr;
+    size_t src_len = 0, max_start = 0;
     if (lpLast) {
         if ((uintptr_t)lpLast <= (uintptr_t)lpSource) return nullptr;
         size_t dist = ((uintptr_t)lpLast - (uintptr_t)lpSource) / sizeof(C);
         if (!dist) return nullptr;
-        if (dist < limit) limit = dist;
+        size_t max_scan = 0;
+        if (__builtin_add_overflow(dist, slen - 1, &max_scan)) max_scan = SIZE_MAX / sizeof(C);
+        if (!tt_safe_strnlen(lpSource, sizeof(C), max_scan, &src_len) || src_len < slen)
+            return nullptr;
+        max_start = src_len - slen;
+        if (dist - 1 < max_start) max_start = dist - 1;
+    } else {
+        if (!tt_peek_len(lpSource, &src_len) || src_len < slen) return nullptr;
+        max_start = src_len - slen;
     }
-    size_t src_len = 0;
-    if (!tt_safe_strnlen(lpSource, sizeof(C), limit + slen - 1, &src_len) || src_len < slen)
-        return nullptr;
-    size_t max_start = src_len - slen;
-    if (limit - 1 < max_start) max_start = limit - 1;
     for (size_t i = max_start + 1; i-- > 0;) {
         if (memcmp(lpSource + i, lpSrch, slen * sizeof(C)) == 0) return lpSource + i;
     }

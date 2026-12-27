@@ -1588,9 +1588,11 @@ static HANDLE establish_raw_conv(DWORD client_inst_id, HANDLE hszService, HANDLE
 
 static HANDLE raw_client_transaction(DWORD cli_inst_id, HWND cli_hwnd, HWND srv_hwnd, bool conv_unicode,
                                      UINT base_type, HANDLE hszItem, UINT wFmt,
-                                     const uint8_t *in_bytes, size_t in_len,
+                                     DdeBytes &&in_payload,
                                      DWORD dwTimeout, DWORD *pdwResult)
 {
+    const uint8_t *in_bytes = in_payload.empty() ? nullptr : in_payload.data();
+    size_t in_len = in_payload.size();
     std::u16string item_str;
     if (hszItem) {
         pthread_mutex_lock(&dde_lock);
@@ -1687,6 +1689,8 @@ static HANDLE raw_client_transaction(DWORD cli_inst_id, HWND cli_hwnd, HWND srv_
                 } else tt_GlobalFree(hg);
             }
         }
+        std::u16string().swap(item_str);
+        in_payload = DdeBytes{};
         if (posted) {
             uint64_t t0 = tt_monotonic_100ns() / 10000;
             uint64_t limit = (dwTimeout == 0xFFFFFFFFu) ? 5000 : dwTimeout;
@@ -2987,7 +2991,7 @@ static WINAPI HANDLE tt_DdeClientTransaction(BYTE *pData, DWORD cbData, HANDLE h
         }
         pthread_mutex_unlock(&dde_lock);
         return raw_client_transaction(cli_inst_id, raw_cli, raw_srv, conv_unicode, base_type, hszItem, wFmt,
-                                      raw_payload.empty() ? nullptr : raw_payload.data(), raw_payload.size(),
+                                      std::move(raw_payload),
                                       dwTimeout, pdwResult);
     }
 

@@ -12,7 +12,9 @@
 #include "util/guest_array.h"
 #include "util/sized_read.h"
 #include "util/call_refs.h"
+#include "util/peek_len.h"
 #include "util/stream_copy.h"
+#include "util/try_alloc.h"
 #include <wctype.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -270,15 +272,20 @@ static WINAPI int tt_wvnsprintfW(WCHAR *buf, int cap, const WCHAR *fmt, uint64_t
          * (Win11 26100 outputs the float conversion char literally without consuming a double argument). */
         const bool rewrite_args = has_narrow_char || has_float_star;
         const size_t len = tt_wcslen(fmt);
+        size_t max_len = 0;
+        if (__builtin_add_overflow(len, len / 2, &max_len)) { buf[0] = 0; return -1; }
         std::basic_string<WCHAR> fmt2;
-        std::vector<uint8_t> args2;
-        fmt2.reserve(len + len / 2 + 1);   /* "%C" becomes "%lc" */
-        if (rewrite_args) args2.reserve(256);
+        if (!tt::try_str_reserve(fmt2, max_len)) { buf[0] = 0; return -1; }   /* "%C" becomes "%lc" */
+        tt::TryBuf args2;
         const WCHAR *done = fmt;   /* the format is in fmt2 up to here */
         const uint8_t *src = (const uint8_t *)ap;
         constexpr size_t kSlot = sizeof(void *);
-        auto copy_arg = [&](size_t bytes) { args2.insert(args2.end(), src, src + bytes); src += bytes; };
-        for (const WCHAR *p = fmt; *p; ) {
+        bool oom = false;
+        auto copy_arg = [&](size_t bytes) {
+            if (!args2.append(src, bytes)) oom = true;
+            src += bytes;
+        };
+        for (const WCHAR *p = fmt; *p && !oom; ) {
             if (*p != '%') { p++; continue; }
             if (p[1] == '%') { p += 2; continue; }
             const WCHAR *len_start = nullptr;
@@ -291,29 +298,30 @@ static WINAPI int tt_wvnsprintfW(WCHAR *buf, int cap, const WCHAR *fmt, uint64_t
                 fmt2.push_back((WCHAR)s.conv);
                 done = q + 1;
             } else if (rewrite_args && ((s.conv == 'C' && !s.is_lw) || (s.conv == 'c' && s.is_h && !s.is_lw))) {
-                for (int i = 0; i < s.stars; i++) copy_arg(kSlot);
+                for (int i = 0; i < s.stars && !oom; i++) copy_arg(kSlot);
                 uint32_t raw = 0;
                 memcpy(&raw, src, sizeof(raw));
                 src += kSlot;
                 uint64_t wval = acp_byte_to_wchar((unsigned char)(raw & 0xFFu));
-                args2.insert(args2.end(), (const uint8_t *)&wval, (const uint8_t *)&wval + kSlot);
+                if (!args2.append(&wval, kSlot)) oom = true;
                 fmt2.append(done, len_start).append((const WCHAR *)u"lc", 2);
                 done = q + 1;
             } else if (rewrite_args && s.conv == 'c' && s.is_h && s.is_lw) {
-                for (int i = 0; i < s.stars; i++) copy_arg(kSlot);
-                copy_arg(kSlot);
+                for (int i = 0; i < s.stars && !oom; i++) copy_arg(kSlot);
+                if (!oom) copy_arg(kSlot);
                 fmt2.append(done, len_start).append((const WCHAR *)u"lc", 2);
                 done = q + 1;
             } else if (rewrite_args) {
                 if (size_t arg_sz = spec_arg_bytes(s)) {
-                    for (int i = 0; i < s.stars; i++) copy_arg(kSlot);
-                    copy_arg(arg_sz);
+                    for (int i = 0; i < s.stars && !oom; i++) copy_arg(kSlot);
+                    if (!oom) copy_arg(arg_sz);
                 }
             }
             p = q + 1;
         }
+        if (oom) { buf[0] = 0; return -1; }
         fmt2 += done;
-        r = f(buf, (size_t)cap, fmt2.c_str(), rewrite_args ? (args2.empty() ? ap : (uint64_t *)args2.data()) : ap);
+        r = f(buf, (size_t)cap, fmt2.c_str(), rewrite_args ? (args2.size() ? (uint64_t *)args2.data() : ap) : ap);
     }
     if (r < 0 || r >= cap) { buf[cap - 1] = 0; return -1; }
     return r;
@@ -325,7 +333,7 @@ static WINAPI int tt_wvnsprintfA(char *buf, int cap, const char *fmt, uint64_t *
     if (cap < 0) { if (tt_mem_writable(buf, 1)) buf[0] = 0; return -1; }
     if (cap == 0) return -1;
     std::string norm;
-    std::vector<uint8_t> args2;
+    tt::TryBuf args2;
     const char *use_fmt = fmt;
     uint64_t *use_ap = ap;
     if (strchr(fmt, '%')) {
@@ -333,6 +341,14 @@ static WINAPI int tt_wvnsprintfA(char *buf, int cap, const char *fmt, uint64_t *
          * and do not format floating-point specifiers (outputting the float conversion char literally). */
         const char *done = fmt;   /* the format is in norm up to here */
         bool has_float_star = false;
+        bool norm_reserved = false;
+        auto ensure_norm = [&]() -> bool {
+            if (norm_reserved) return true;
+            size_t flen = 0;
+            if (!tt_peek_len(fmt, &flen)) return false;
+            norm_reserved = tt::try_str_reserve(norm, flen);
+            return norm_reserved;
+        };
         for (const char *p = fmt; *p; ) {
             if (*p != '%') { p++; continue; }
             if (p[1] == '%') { p += 2; continue; }
@@ -342,10 +358,12 @@ static WINAPI int tt_wvnsprintfA(char *buf, int cap, const char *fmt, uint64_t *
             if (!s.conv) break;
             if (is_float_conv(s.conv)) {
                 if (ap && s.stars) has_float_star = true;
+                if (!ensure_norm()) { buf[0] = 0; return -1; }
                 norm.append(done, p);
                 norm.push_back((char)s.conv);
                 done = q + 1;
             } else if ((s.conv == 's' || s.conv == 'S') && !s.is_h && !s.is_w && s.lcount >= 2) {
+                if (!ensure_norm()) { buf[0] = 0; return -1; }
                 norm.append(done, len_start);
                 if (s.lcount & 1) norm.push_back('l');
                 done = q;
@@ -356,8 +374,12 @@ static WINAPI int tt_wvnsprintfA(char *buf, int cap, const char *fmt, uint64_t *
         if (has_float_star) {
             const uint8_t *src = (const uint8_t *)ap;
             constexpr size_t kSlot = sizeof(void *);
-            auto copy_arg = [&](size_t bytes) { args2.insert(args2.end(), src, src + bytes); src += bytes; };
-            for (const char *p = fmt; *p; ) {
+            bool oom = false;
+            auto copy_arg = [&](size_t bytes) {
+                if (!args2.append(src, bytes)) oom = true;
+                src += bytes;
+            };
+            for (const char *p = fmt; *p && !oom; ) {
                 if (*p != '%') { p++; continue; }
                 if (p[1] == '%') { p += 2; continue; }
                 FmtSpec s;
@@ -365,12 +387,13 @@ static WINAPI int tt_wvnsprintfA(char *buf, int cap, const char *fmt, uint64_t *
                 if (!s.conv) break;
                 if (is_float_conv(s.conv)) src += (size_t)s.stars * kSlot;
                 else if (size_t arg_sz = spec_arg_bytes(s)) {
-                    for (int i = 0; i < s.stars; i++) copy_arg(kSlot);
-                    copy_arg(arg_sz);
+                    for (int i = 0; i < s.stars && !oom; i++) copy_arg(kSlot);
+                    if (!oom) copy_arg(arg_sz);
                 }
                 p = q + 1;
             }
-            if (!args2.empty()) use_ap = (uint64_t *)args2.data();
+            if (oom) { buf[0] = 0; return -1; }
+            if (args2.size()) use_ap = (uint64_t *)args2.data();
         }
     }
     int r = f(buf, (size_t)cap, use_fmt, use_ap);

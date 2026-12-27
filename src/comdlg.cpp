@@ -1940,6 +1940,8 @@ struct HeadlessDlgState {
     std::vector<IFileDialogEvents_ *> pending_evs;
     IShellItem_ *pending_item = nullptr;
     IShellItemFilter *pending_flt = nullptr;
+    std::vector<wstr> exts;
+    wstr pending_full;
     void addref() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     void release() { if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) delete this; }
 };
@@ -2295,7 +2297,7 @@ protected:
         }
     }
 
-    [[gnu::noinline]] HRESULT show_headless(HWND owner, const std::vector<wstr> &exts)
+    [[gnu::noinline]] HRESULT show_headless(HWND owner, std::vector<wstr> &&exts_in)
     {
         typedef WORD (WINAPI *reg_t)(const void *);
         typedef HWND (WINAPI *cw_t)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HANDLE, HANDLE, void *);
@@ -2338,6 +2340,7 @@ protected:
 
         auto *st = new (std::nothrow) HeadlessDlgState();
         if (!st) return E_OUTOFMEMORY;
+        st->exts = std::move(exts_in);
         st->cmd_ctx = this;
         st->on_command = handle_headless_command;
         st->on_unwind_detach = detach_headless_state;
@@ -2485,49 +2488,53 @@ protected:
             }
             if (st->done) {
                 if (st->ok) {
-                    if (!type_index_ && !types_.empty()) type_index_ = 1;
-                    wstr base_dir = !folder_.empty() ? folder_ : default_folder_;
-                    wstr fname = name_;
-                    auto pick_ext = [&]() -> wstr {
-                        if (!filename_filter_.empty()) {
-                            wstr fe = ofn_filter_ext(filename_filter_);
-                            if (!fe.empty()) return fe;
-                        }
-                        int fi = (int)type_index_ - 1;
-                        if (fi >= 0 && fi < (int)exts.size() && !exts[fi].empty()) return exts[fi];
-                        return default_ext_;
-                    };
-                    if (save_ && !(options_ & FOS_PICKFOLDERS) && !fname.empty() && !default_ext_.empty()) {
-                        wstr ext = pick_ext();
-                        if (!ext.empty() && !ends_with_ext_ci(fname, ext)) fname += (const WCHAR *)u"." + ext;
-                    }
-                    wstr full;
-                    if (!fname.empty() && last_sep(fname) != wstr::npos) full = fname;
-                    else if (!base_dir.empty()) {
-                        full = base_dir;
-                        if (full.back() != '\\' && full.back() != '/') full.push_back('\\');
-                        full += fname;
-                    } else full = fname;
                     auto gfa = (DWORD (WINAPI *)(const WCHAR *))tt_builtin_lookup("kernel32", "GetFileAttributesW");
-                    if (!save_ && !(options_ & FOS_PICKFOLDERS) && !fname.empty() && !default_ext_.empty() && gfa && gfa(full.c_str()) == 0xFFFFFFFFu) {
-                        wstr ext = pick_ext();
-                        if (!ext.empty() && !ends_with_ext_ci(full, ext)) full += (const WCHAR *)u"." + ext;
+                    {
+                        if (!type_index_ && !types_.empty()) type_index_ = 1;
+                        wstr base_dir = !folder_.empty() ? folder_ : default_folder_;
+                        wstr fname = name_;
+                        auto pick_ext = [&]() -> wstr {
+                            if (!filename_filter_.empty()) {
+                                wstr fe = ofn_filter_ext(filename_filter_);
+                                if (!fe.empty()) return fe;
+                            }
+                            int fi = (int)type_index_ - 1;
+                            if (fi >= 0 && fi < (int)st->exts.size() && !st->exts[fi].empty()) return st->exts[fi];
+                            return default_ext_;
+                        };
+                        if (save_ && !(options_ & FOS_PICKFOLDERS) && !fname.empty() && !default_ext_.empty()) {
+                            wstr ext = pick_ext();
+                            if (!ext.empty() && !ends_with_ext_ci(fname, ext)) fname += (const WCHAR *)u"." + ext;
+                        }
+                        wstr full;
+                        if (!fname.empty() && last_sep(fname) != wstr::npos) full = fname;
+                        else if (!base_dir.empty()) {
+                            full = base_dir;
+                            if (full.back() != '\\' && full.back() != '/') full.push_back('\\');
+                            full += fname;
+                        } else full = fname;
+                        if (!save_ && !(options_ & FOS_PICKFOLDERS) && !fname.empty() && !default_ext_.empty() && gfa && gfa(full.c_str()) == 0xFFFFFFFFu) {
+                            wstr ext = pick_ext();
+                            if (!ext.empty() && !ends_with_ext_ci(full, ext)) full += (const WCHAR *)u"." + ext;
+                        }
+                        results_.clear();
+                        if (!full.empty()) results_.push_back(full);
+                        st->pending_full = std::move(full);
                     }
-                    results_.clear();
-                    if (!full.empty()) results_.push_back(full);
                     shown_ok_ = !results_.empty();
                     /* Clear st->done/st->ok before events so Close() called inside callbacks is preserved. */
                     st->done = false;
                     st->ok = false;
                     bool refused = false;
-                    if (save_ && (options_ & FOS_OVERWRITEPROMPT) && !full.empty() && gfa && gfa(full.c_str()) != 0xFFFFFFFFu) {
-                        refused = ask_overwrite(full) == 2;
+                    if (save_ && (options_ & FOS_OVERWRITEPROMPT) && !st->pending_full.empty() && gfa && gfa(st->pending_full.c_str()) != 0xFFFFFFFFu) {
+                        refused = ask_overwrite(st->pending_full) == 2;
                     }
-                    if (!refused && item_filter_ && !full.empty()) {
+                    if (!refused && item_filter_ && !st->pending_full.empty()) {
                         IShellItemFilter *flt = item_filter_;
                         { tt::AppCall app; flt->AddRef(); }
                         st->pending_flt = flt;
-                        if (item_out(full, IID_IShellItem, (void **)&st->pending_item) == S_OK && st->pending_item) {
+                        if (item_out(st->pending_full, IID_IShellItem, (void **)&st->pending_item) == S_OK && st->pending_item) {
+                            st->pending_full.clear();
                             HRESULT ihr;
                             { tt::AppCall app; ihr = flt->IncludeItem(st->pending_item); }
                             if (ihr == S_FALSE) refused = true;
@@ -2538,6 +2545,7 @@ protected:
                         st->pending_flt = nullptr;
                         { tt::AppCall app; flt->Release(); }
                     }
+                    st->pending_full.clear();
                     if (!refused) {
                         st->pending_evs.clear();
                         fill_events(st->pending_evs);
@@ -2613,55 +2621,90 @@ public:
         tt::UnwindUndo show_guard(static_cast<void *>(this), show_unwind);
         HRESULT ret = E_FAIL;
         for (;;) {
-            tt_portal_request req;
-            req.kind = (options_ & FOS_PICKFOLDERS) ? tt_portal_request::FOLDER : save_ ? tt_portal_request::SAVE : tt_portal_request::OPEN;
-            req.owner = owner;
-            req.title = to_u(title_.c_str());
-            req.accept_label = to_u(ok_label_.c_str());
-            for (auto &c : req.accept_label) if (c == '&') c = '_';   /* mnemonic marker */
-            req.multiple = (options_ & FOS_ALLOWMULTISELECT) && !save_;
-            std::vector<wstr> exts;
-            for (auto &t : types_) {
-                tt_portal_filter f; f.name = to_u(t.first.c_str());
-                wstr ext; parse_spec(t.second, &f.patterns, &ext);
-                exts.push_back(ext);
-                req.filters.push_back(f);
+            bool need_overwrite = false;
+            bool invalid_name = false;
+            bool do_headless = false;
+            std::vector<wstr> headless_exts;
+            {
+                std::vector<wstr> exts;
+                std::vector<std::string> paths;
+                int chosen = -1;
+                int r;
+                {
+                    tt_portal_request req;
+                    req.kind = (options_ & FOS_PICKFOLDERS) ? tt_portal_request::FOLDER : save_ ? tt_portal_request::SAVE : tt_portal_request::OPEN;
+                    req.owner = owner;
+                    req.title = to_u(title_.c_str());
+                    req.accept_label = to_u(ok_label_.c_str());
+                    for (auto &c : req.accept_label) if (c == '&') c = '_';   /* mnemonic marker */
+                    req.multiple = (options_ & FOS_ALLOWMULTISELECT) && !save_;
+                    for (auto &t : types_) {
+                        tt_portal_filter f; f.name = to_u(t.first.c_str());
+                        wstr ext; parse_spec(t.second, &f.patterns, &ext);
+                        exts.push_back(ext);
+                        req.filters.push_back(f);
+                    }
+                    req.current_filter = type_index_ >= 1 && type_index_ <= types_.size() ? (int)type_index_ - 1 : types_.empty() ? -1 : 0;
+                    wstr start = !folder_.empty() ? folder_ : default_folder_;
+                    if (!start.empty()) req.current_folder = unix_of(start);
+                    req.current_name = to_u(name_.c_str());
+                    r = tt_portal_choose(req, &paths, &chosen);
+                }
+                if (r == TT_PORTAL_CANCELLED) { ret = HR_CANCELLED; break; }
+                if (r != TT_PORTAL_OK) {
+                    if (!events_.empty()) {
+                        do_headless = true;
+                        headless_exts = std::move(exts);
+                    } else {
+                        ret = E_FAIL;
+                        break;
+                    }
+                } else {
+                    if (chosen >= 0) type_index_ = (UINT)chosen + 1;
+                    else if (!type_index_ && !types_.empty()) type_index_ = 1;
+                    const std::string returned = paths[0];
+                    if (save_ && !(options_ & FOS_PICKFOLDERS) && !has_extension(name_part(to_w(paths[0])))) {
+                        int fi = (int)type_index_ - 1;
+                        wstr ext = fi >= 0 && fi < (int)exts.size() && !exts[fi].empty() ? exts[fi] : default_ext_;
+                        if (!ext.empty() && !default_ext_.empty()) paths[0] += "." + to_u(ext.c_str());
+                    }
+                    results_.clear();
+                    shown_ok_ = false;
+                    for (auto &p : paths) {
+                        wstr w = tt_win_name_of_host(p);
+                        if (w.empty() || tt_win_path_is_prefixed(w.c_str())) break;   /* a shell item has no "\\?\" form */
+                        results_.push_back(w);
+                    }
+                    if (results_.size() != paths.size()) {
+                        results_.clear();
+                        invalid_name = true;
+                    } else {
+                        name_ = name_part(results_[0]);
+                        has_name_ = true;
+                        folder_ = dir_part(results_[0]);
+                        need_overwrite = save_ && (options_ & (FOS_OVERWRITEPROMPT | FOS_PICKFOLDERS)) == FOS_OVERWRITEPROMPT &&
+                                         replaces_unasked(returned, paths[0], results_[0]);
+                    }
+                }
             }
-            req.current_filter = type_index_ >= 1 && type_index_ <= types_.size() ? (int)type_index_ - 1 : types_.empty() ? -1 : 0;
-            wstr start = !folder_.empty() ? folder_ : default_folder_;
-            if (!start.empty()) req.current_folder = unix_of(start);
-            req.current_name = to_u(name_.c_str());
-            std::vector<std::string> paths;
-            int chosen = -1;
-            int r = tt_portal_choose(req, &paths, &chosen);
-            if (r == TT_PORTAL_CANCELLED) { ret = HR_CANCELLED; break; }
-            if (r != TT_PORTAL_OK) {
-                ret = !events_.empty() ? show_headless(owner, exts) : E_FAIL;
+            if (do_headless) {
+                ret = show_headless(owner, std::move(headless_exts));
                 break;
             }
-            if (chosen >= 0) type_index_ = (UINT)chosen + 1;
-            else if (!type_index_ && !types_.empty()) type_index_ = 1;
-            const std::string returned = paths[0];
-            if (save_ && !(options_ & FOS_PICKFOLDERS) && !has_extension(name_part(to_w(paths[0])))) {
-                int fi = (int)type_index_ - 1;
-                wstr ext = fi >= 0 && fi < (int)exts.size() && !exts[fi].empty() ? exts[fi] : default_ext_;
-                if (!ext.empty() && !default_ext_.empty()) paths[0] += "." + to_u(ext.c_str());
-            }
-            results_.clear();
-            shown_ok_ = false;
-            for (auto &p : paths) {
-                wstr w = tt_win_name_of_host(p);
-                if (w.empty() || tt_win_path_is_prefixed(w.c_str())) break;   /* a shell item has no "\\?\" form */
-                results_.push_back(w);
-            }
-            if (results_.size() != paths.size()) { results_.clear(); ret = (HRESULT)0x8007007B /* ERROR_INVALID_NAME */; break; }
-            name_ = name_part(results_[0]);
-            has_name_ = true;
-            folder_ = dir_part(results_[0]);
-            if (save_ && (options_ & (FOS_OVERWRITEPROMPT | FOS_PICKFOLDERS)) == FOS_OVERWRITEPROMPT && replaces_unasked(returned, paths[0], results_[0])) {
-                const wstr full = results_[0];
-                int answer = ask_overwrite(full);
-                if (answer == 2 || (!answer && !confirm_replace(owner, full))) continue;
+            if (invalid_name) { ret = (HRESULT)0x8007007B /* ERROR_INVALID_NAME */; break; }
+            if (need_overwrite) {
+                auto *full = new (std::nothrow) wstr(results_[0]);
+                if (!full) { ret = E_OUTOFMEMORY; break; }
+                int answer = 0;
+                bool rep_ok = false;
+                {
+                    tt::UnwindUndo full_guard(full, [](void *p) { delete static_cast<wstr *>(p); });
+                    answer = ask_overwrite(*full);
+                    if (answer != 2 && !answer) rep_ok = confirm_replace(owner, *full);
+                    full_guard.end();
+                }
+                delete full;
+                if (answer == 2 || (!answer && !rep_ok)) continue;
             }
             shown_ok_ = true;
             /* OnFileOk may refuse the choice (S_FALSE): ask again */

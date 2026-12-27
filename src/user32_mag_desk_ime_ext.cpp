@@ -9,6 +9,8 @@
 #include "user32_internal.h"
 #include "util/rwlock.h"
 #include "util/guest_probe.h"
+#include "util/guest_copy.h"
+#include "util/try_alloc.h"
 #include "util/code_ptr.h"
 #include "proclist.h"
 #include "util/k32_alloc.h"
@@ -475,29 +477,43 @@ bool g_lpk_hooks_installed = false;
 std::unordered_set<uint64_t> g_tsf_aware_threads;
 uint32_t g_remote_fonts_load_count = 0;
 
+static inline size_t next_prune_limit(size_t live, size_t floor_n = 64u)
+{
+    size_t doubled = (live <= SIZE_MAX / 2u) ? live * 2u : SIZE_MAX;
+    return doubled > floor_n ? doubled : floor_n;
+}
+
+static size_t g_mag_lens_prune_limit = 64u;
+static size_t g_mirror_prune_limit = 64u;
+static size_t g_ime_prof_prune_limit = 64u;
+static size_t g_tsf_prune_limit = 64u;
+
 static void prune_mag_dead_windows_locked(void)
 {
-    if (g_mag_lens_ctx.size() > 64u) {
+    if (g_mag_lens_ctx.size() > g_mag_lens_prune_limit) {
         for (auto it = g_mag_lens_ctx.begin(); it != g_mag_lens_ctx.end(); ) {
             if (window_dead(it->first)) it = g_mag_lens_ctx.erase(it);
             else ++it;
         }
+        g_mag_lens_prune_limit = next_prune_limit(g_mag_lens_ctx.size());
     }
-    if (g_mirror_rendering.size() > 64u) {
+    if (g_mirror_rendering.size() > g_mirror_prune_limit) {
         for (auto it = g_mirror_rendering.begin(); it != g_mirror_rendering.end(); ) {
             if (window_dead(it->first)) it = g_mirror_rendering.erase(it);
             else ++it;
         }
+        g_mirror_prune_limit = next_prune_limit(g_mirror_rendering.size());
     }
 }
 
 static void prune_ime_dead_windows_locked(void)
 {
-    if (g_window_ime_profiles.size() > 64u) {
+    if (g_window_ime_profiles.size() > g_ime_prof_prune_limit) {
         for (auto it = g_window_ime_profiles.begin(); it != g_window_ime_profiles.end(); ) {
             if (window_dead(it->first)) it = g_window_ime_profiles.erase(it);
             else ++it;
         }
+        g_ime_prof_prune_limit = next_prune_limit(g_window_ime_profiles.size());
     }
 }
 
@@ -506,16 +522,25 @@ static void prune_tsf_dead_threads(void)
     std::vector<uint64_t> snap;
     {
         tt::ScopedLock l(g_u32_ime_lock);
-        if (g_tsf_aware_threads.size() <= 64u) return;
+        size_t n = g_tsf_aware_threads.size();
+        if (n <= g_tsf_prune_limit) return;
+        size_t bytes = 0;
+        if (!tt::checked_mul(n, sizeof(uint64_t), &bytes) || !tt::try_alloc_probe(bytes)) {
+            g_tsf_prune_limit = next_prune_limit(n);
+            return;
+        }
+        snap.reserve(n);
         snap.assign(g_tsf_aware_threads.begin(), g_tsf_aware_threads.end());
     }
-    std::vector<uint64_t> dead;
-    for (uint64_t ser : snap) {
-        if (!is_thread_serial_live(ser)) dead.push_back(ser);
+    size_t w = 0;
+    for (size_t i = 0; i < snap.size(); ++i) {
+        if (!is_thread_serial_live(snap[i])) snap[w++] = snap[i];
     }
-    if (!dead.empty()) {
+    snap.resize(w);
+    {
         tt::ScopedLock l(g_u32_ime_lock);
-        for (uint64_t ser : dead) g_tsf_aware_threads.erase(ser);
+        for (uint64_t ser : snap) g_tsf_aware_threads.erase(ser);
+        g_tsf_prune_limit = next_prune_limit(g_tsf_aware_threads.size());
     }
 }
 
@@ -2236,15 +2261,32 @@ static WINAPI BOOL tt_UserLpkPSMTextOut(HDC hdc, int xLeft, int yTop, LPCWSTR lp
 
     if (slen == 0) return TRUE;
 
-    /* Strip '&' mnemonic prefix unless DT_NOPREFIX (0x0800) */
+    /* Snapshot guest string and strip '&' mnemonic prefix unless DT_NOPREFIX (0x0800) */
+    size_t in_bytes = 0;
+    if (!tt::checked_mul(slen, sizeof(WCHAR), &in_bytes)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    std::u16string src;
+    if (!tt::try_str_reset_resize(src, slen)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    if (!tt_peek_copy(src.data(), lpString, in_bytes)) {
+        tt_set_last_error(U32_ERR_NOACCESS);
+        return FALSE;
+    }
     std::u16string clean;
-    clean.reserve(slen);
+    if (!tt::try_str_reserve(clean, slen)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     int prefix_idx = -1;
     bool no_prefix = (dwFlags & 0x00000800u /* DT_NOPREFIX */) != 0;
     for (size_t i = 0; i < slen; i++) {
-        WCHAR c = lpString[i];
+        char16_t c = src[i];
         if (!no_prefix && c == u'&') {
-            if (i + 1 < slen && lpString[i + 1] == u'&') {
+            if (i + 1 < slen && src[i + 1] == u'&') {
                 clean.push_back(u'&');
                 i++;
             } else if (i + 1 < slen) {

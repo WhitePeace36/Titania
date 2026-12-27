@@ -7,6 +7,7 @@
  * SHGetObjectCompatFlags, GetUIVersion, WhichPlatform, SHIsLowMemoryMachine.
  */
 #include "shlwapi_int.h"
+#include "user.h"
 #include "util/k32_alloc.h"
 #include "util/guid.h"
 #include "util/com_slots.h"
@@ -16,6 +17,9 @@
 #include "util/unwind_undo.h"
 #include <memory>
 #include <new>
+#include <pthread.h>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 using namespace shl;
@@ -238,33 +242,55 @@ struct MsgCheck {
     std::u16string id;
     bool has_id = false;
     UINT type = 0;
+    HWND bound_hwnd = nullptr;
 };
+static pthread_mutex_t msgcheck_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_map<HWND, MsgCheck *> g_msgchecks;
+static std::unordered_set<MsgCheck *> g_msgcheck_valid;
 static void msgcheck_unref(void *p)
 {
     MsgCheck *m = static_cast<MsgCheck *>(p);
     if (m && __atomic_sub_fetch(&m->refs, 1, __ATOMIC_ACQ_REL) == 0) delete m;
 }
+static void msgcheck_box_cleanup(void *p)
+{
+    MsgCheck *m = static_cast<MsgCheck *>(p);
+    if (!m) return;
+    MsgCheck *detached = nullptr;
+    {
+        tt::ScopedLock l(msgcheck_lock);
+        g_msgcheck_valid.erase(m);
+        if (m->bound_hwnd && !tt_window_get(m->bound_hwnd)) {
+            auto it = g_msgchecks.find(m->bound_hwnd);
+            if (it != g_msgchecks.end() && it->second == m) {
+                detached = it->second;
+                g_msgchecks.erase(it);
+            }
+            m->bound_hwnd = nullptr;
+        }
+    }
+    if (detached) msgcheck_unref(detached);
+    msgcheck_unref(m);
+}
 static WINAPI INT_PTR msgcheck_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
-    constexpr int DWLP_USER_ = 2 * (int)sizeof(LRESULT);
     if (msg == 0x110 /* WM_INITDIALOG */) {
-#if TT_64
-        MsgCheck *prev = (MsgCheck *)U32(GetWindowLongPtrW, LONG_PTR, HWND, int)(h, DWLP_USER_);
-#else
-        MsgCheck *prev = (MsgCheck *)(ULONG_PTR)U32(GetWindowLongW, LONG, HWND, int)(h, DWLP_USER_);
-#endif
-        MsgCheck *m = prev ? prev : (MsgCheck *)lp;
-        if (!m) return FALSE;
-        if (!prev) {
-            __atomic_add_fetch(&m->refs, 1, __ATOMIC_RELAXED);
-#if TT_64
-            U32(SetWindowLongPtrW, LONG_PTR, HWND, int, LONG_PTR)(h, DWLP_USER_, (LONG_PTR)m);
-#else
-            U32(SetWindowLongW, LONG, HWND, int, LONG)(h, DWLP_USER_, (LONG)m);
-#endif
+        UINT ic = 0;
+        {
+            tt::ScopedLock l(msgcheck_lock);
+            auto it = g_msgchecks.find(h);
+            MsgCheck *m = it != g_msgchecks.end() ? it->second : nullptr;
+            if (!m) {
+                auto *cand = (MsgCheck *)lp;
+                if (!cand || g_msgcheck_valid.find(cand) == g_msgcheck_valid.end() || cand->bound_hwnd) return FALSE;
+                m = cand;
+                __atomic_add_fetch(&m->refs, 1, __ATOMIC_RELAXED);
+                m->bound_hwnd = h;
+                g_msgchecks[h] = m;
+            }
+            ic = (m->type >> 4) & 0xF;
         }
         static const WORD icons[] = { 0, 32513 /* IDI_HAND */, 32514 /* IDI_QUESTION */, 32515 /* IDI_EXCLAMATION */, 32516 /* IDI_ASTERISK */ };
-        UINT ic = (m->type >> 4) & 0xF;
         if (ic >= 1 && ic <= 4) {
             HICON i = U32(LoadIconW, HICON, HINSTANCE, const WCHAR *)(nullptr, (const WCHAR *)(ULONG_PTR)icons[ic]);
             U32(SendDlgItemMessageW, LRESULT, HWND, int, UINT, WPARAM, LPARAM)(h, IDC_MSG_ICON, 0x170 /* STM_SETICON */, (WPARAM)i, 0);
@@ -272,28 +298,39 @@ static WINAPI INT_PTR msgcheck_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         return TRUE;
     }
     if (msg == 0x0082 /* WM_NCDESTROY */) {
-#if TT_64
-        MsgCheck *m = (MsgCheck *)U32(GetWindowLongPtrW, LONG_PTR, HWND, int)(h, DWLP_USER_);
-        U32(SetWindowLongPtrW, LONG_PTR, HWND, int, LONG_PTR)(h, DWLP_USER_, 0);
-#else
-        MsgCheck *m = (MsgCheck *)(ULONG_PTR)U32(GetWindowLongW, LONG, HWND, int)(h, DWLP_USER_);
-        U32(SetWindowLongW, LONG, HWND, int, LONG)(h, DWLP_USER_, 0);
-#endif
+        MsgCheck *m = nullptr;
+        {
+            tt::ScopedLock l(msgcheck_lock);
+            auto it = g_msgchecks.find(h);
+            if (it != g_msgchecks.end()) {
+                m = it->second;
+                if (m->bound_hwnd == h) m->bound_hwnd = nullptr;
+                g_msgchecks.erase(it);
+            }
+        }
         msgcheck_unref(m);
         return FALSE;
     }
     if (msg == 0x111 /* WM_COMMAND */) {
         WORD id = (WORD)(wp);
         if (id != 1 && id != 2 && id != 6 && id != 7) return FALSE;   /* IDOK IDCANCEL IDYES IDNO */
-#if TT_64
-        const MsgCheck *m = (const MsgCheck *)U32(GetWindowLongPtrW, LONG_PTR, HWND, int)(h, DWLP_USER_);
-#else
-        const MsgCheck *m = (const MsgCheck *)(ULONG_PTR)U32(GetWindowLongW, LONG, HWND, int)(h, DWLP_USER_);
-#endif
-        bool has_id = m && m->has_id;
-        std::u16string id_copy = has_id ? m->id : std::u16string();
-        if (has_id && U32(IsDlgButtonChecked, UINT, HWND, int)(h, IDC_DONT_SHOW) == 1)
-            ADV(RegSetKeyValueW, LONG, HANDLE, const WCHAR *, const WCHAR *, DWORD, const void *, DWORD)(HKCU, (const WCHAR *)dont_show_key, (const WCHAR *)id_copy.c_str(), 1 /* REG_SZ */, u"NO", 6);
+        bool has_id = false;
+        {
+            tt::ScopedLock l(msgcheck_lock);
+            auto it = g_msgchecks.find(h);
+            has_id = it != g_msgchecks.end() && it->second->has_id;
+        }
+        if (has_id && U32(IsDlgButtonChecked, UINT, HWND, int)(h, IDC_DONT_SHOW) == 1) {
+            std::u16string id_copy;
+            bool ok = false;
+            {
+                tt::ScopedLock l(msgcheck_lock);
+                auto it = g_msgchecks.find(h);
+                if (it != g_msgchecks.end() && it->second->has_id) { ok = true; id_copy = it->second->id; }
+            }
+            if (ok)
+                ADV(RegSetKeyValueW, LONG, HANDLE, const WCHAR *, const WCHAR *, DWORD, const void *, DWORD)(HKCU, (const WCHAR *)dont_show_key, (const WCHAR *)id_copy.c_str(), 1 /* REG_SZ */, u"NO", 6);
+        }
         U32(EndDialog, BOOL, HWND, INT_PTR)(h, id);
         return TRUE;
     }
@@ -346,12 +383,13 @@ static int msgcheck_box(HWND owner, const WCHAR *text, const WCHAR *caption, UIN
         put_item(t, 0x1 | 0x10000, 146, btY, 50, 14, 1, 0x80, u"OK");
         put_item(t, 0x10000, 202, btY, 50, 14, 2, 0x80, u"Cancel");
     } else put_item(t, 0x1 | 0x10000, 202, btY, 50, 14, 1, 0x80, u"OK");   /* MB_OK (other values: undefined on Windows) */
-    MsgCheck *m = new (std::nothrow) MsgCheck{ 1, id ? std::u16string((const char16_t *)id) : std::u16string(), id != nullptr, type };
+    MsgCheck *m = new (std::nothrow) MsgCheck{ 1, id ? std::u16string((const char16_t *)id) : std::u16string(), id != nullptr, type, nullptr };
     if (!m) return -1;
-    tt::UnwindUndo u_m(m, msgcheck_unref, true);
+    { tt::ScopedLock l(msgcheck_lock); g_msgcheck_valid.insert(m); }
+    tt::UnwindUndo u_m(m, msgcheck_box_cleanup, true);
     int r = (int)U32(DialogBoxIndirectParamW, INT_PTR, HINSTANCE, const void *, HWND, void *, LPARAM)(shlwapi_instance(), t.data(), owner, (void *)msgcheck_proc, (LPARAM)m);
     u_m.end();
-    msgcheck_unref(m);
+    msgcheck_box_cleanup(m);
     return r;
 }
 /* a text or caption given as MAKEINTRESOURCE: the program's string resource (review F11: it was read
@@ -407,11 +445,34 @@ struct MsgCheckEx {
     LPARAM lp = 0;
     std::u16string id;
     bool has_id = false;
+    HWND bound_hwnd = nullptr;
 };
+static std::unordered_map<HWND, MsgCheckEx *> g_msgcheckexs;
+static std::unordered_set<MsgCheckEx *> g_msgcheckex_valid;
 static void msgcheckex_unref(void *p)
 {
     MsgCheckEx *m = static_cast<MsgCheckEx *>(p);
     if (m && __atomic_sub_fetch(&m->refs, 1, __ATOMIC_ACQ_REL) == 0) delete m;
+}
+static void msgcheckex_box_cleanup(void *p)
+{
+    MsgCheckEx *m = static_cast<MsgCheckEx *>(p);
+    if (!m) return;
+    MsgCheckEx *detached = nullptr;
+    {
+        tt::ScopedLock l(msgcheck_lock);
+        g_msgcheckex_valid.erase(m);
+        if (m->bound_hwnd && !tt_window_get(m->bound_hwnd)) {
+            auto it = g_msgcheckexs.find(m->bound_hwnd);
+            if (it != g_msgcheckexs.end() && it->second == m) {
+                detached = it->second;
+                g_msgcheckexs.erase(it);
+            }
+            m->bound_hwnd = nullptr;
+        }
+    }
+    if (detached) msgcheckex_unref(detached);
+    msgcheckex_unref(m);
 }
 constexpr int IDC_DONT_SHOW_EX = 0x1202;
 static INT_PTR call_dlgproc(void *proc, HWND h, UINT msg, WPARAM wp, LPARAM lp)
@@ -420,44 +481,75 @@ static INT_PTR call_dlgproc(void *proc, HWND h, UINT msg, WPARAM wp, LPARAM lp)
     tt::AppCall app;
     return ((INT_PTR (WINAPI *)(HWND, UINT, WPARAM, LPARAM))proc)(h, msg, wp, lp);
 }
-static constexpr char16_t msgcheckex_prop[] = u"TitaniaMsgCheckEx";
 static WINAPI INT_PTR msgcheckex_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
     if (msg == 0x110 /* WM_INITDIALOG */) {
-        MsgCheckEx *prev = (MsgCheckEx *)U32(GetPropW, HANDLE, HWND, const WCHAR *)(h, (const WCHAR *)msgcheckex_prop);
-        MsgCheckEx *m = prev ? prev : (MsgCheckEx *)lp;
-        if (!m) return FALSE;
-        if (!prev) {
-            if (U32(SetPropW, BOOL, HWND, const WCHAR *, HANDLE)(h, (const WCHAR *)msgcheckex_prop, (HANDLE)m))
+        void *proc = nullptr;
+        LPARAM mlp = 0;
+        {
+            tt::ScopedLock l(msgcheck_lock);
+            auto it = g_msgcheckexs.find(h);
+            MsgCheckEx *m = it != g_msgcheckexs.end() ? it->second : nullptr;
+            if (!m) {
+                auto *cand = (MsgCheckEx *)lp;
+                if (!cand || g_msgcheckex_valid.find(cand) == g_msgcheckex_valid.end() || cand->bound_hwnd) return FALSE;
+                m = cand;
                 __atomic_add_fetch(&m->refs, 1, __ATOMIC_RELAXED);
+                m->bound_hwnd = h;
+                g_msgcheckexs[h] = m;
+            }
+            proc = m->proc;
+            mlp = m->lp;
         }
-        void *proc = m->proc;
-        LPARAM mlp = m->lp;
         return proc ? call_dlgproc(proc, h, msg, wp, mlp) : TRUE;
     }
     if (msg == 0x0082 /* WM_NCDESTROY */) {
-        MsgCheckEx *m = (MsgCheckEx *)U32(RemovePropW, HANDLE, HWND, const WCHAR *)(h, (const WCHAR *)msgcheckex_prop);
-        void *proc = m ? m->proc : nullptr;
+        MsgCheckEx *m = nullptr;
+        void *proc = nullptr;
+        {
+            tt::ScopedLock l(msgcheck_lock);
+            auto it = g_msgcheckexs.find(h);
+            if (it != g_msgcheckexs.end()) {
+                m = it->second;
+                proc = m->proc;
+                if (m->bound_hwnd == h) m->bound_hwnd = nullptr;
+                g_msgcheckexs.erase(it);
+            }
+        }
         msgcheckex_unref(m);
         return proc ? call_dlgproc(proc, h, msg, wp, lp) : FALSE;
     }
-    const MsgCheckEx *m = (const MsgCheckEx *)U32(GetPropW, HANDLE, HWND, const WCHAR *)(h, (const WCHAR *)msgcheckex_prop);
+    void *proc = nullptr;
+    bool has_id = false;
+    {
+        tt::ScopedLock l(msgcheck_lock);
+        auto it = g_msgcheckexs.find(h);
+        if (it != g_msgcheckexs.end()) {
+            proc = it->second->proc;
+            has_id = it->second->has_id;
+        }
+    }
     if (msg == 0x111 /* WM_COMMAND */) {
         WORD id = (WORD)wp;
         if (id == 6 /* IDYES */) wp = (wp & ~(WPARAM)0xFFFF) | 1 /* IDOK */;
         else if (id == 7 /* IDNO */) wp = (wp & ~(WPARAM)0xFFFF) | 2 /* IDCANCEL */;
         if (id == 1 || id == 2 || id == 6 || id == 7) {
-            void *proc = m ? m->proc : nullptr;
-            bool has_id = m && m->has_id;
-            std::u16string id_copy = has_id ? m->id : std::u16string();
-            if (has_id && U32(IsDlgButtonChecked, UINT, HWND, int)(h, IDC_DONT_SHOW_EX) == 1)
-                ADV(RegSetKeyValueW, LONG, HANDLE, const WCHAR *, const WCHAR *, DWORD, const void *, DWORD)(HKCU, (const WCHAR *)dont_show_key, (const WCHAR *)id_copy.c_str(), 1 /* REG_SZ */, u"NO", 6);
+            if (has_id && U32(IsDlgButtonChecked, UINT, HWND, int)(h, IDC_DONT_SHOW_EX) == 1) {
+                std::u16string id_copy;
+                bool ok = false;
+                {
+                    tt::ScopedLock l(msgcheck_lock);
+                    auto it = g_msgcheckexs.find(h);
+                    if (it != g_msgcheckexs.end() && it->second->has_id) { ok = true; id_copy = it->second->id; }
+                }
+                if (ok)
+                    ADV(RegSetKeyValueW, LONG, HANDLE, const WCHAR *, const WCHAR *, DWORD, const void *, DWORD)(HKCU, (const WCHAR *)dont_show_key, (const WCHAR *)id_copy.c_str(), 1 /* REG_SZ */, u"NO", 6);
+            }
             if (!proc || !call_dlgproc(proc, h, msg, wp, lp))
                 U32(EndDialog, BOOL, HWND, INT_PTR)(h, (INT_PTR)wp);
             return TRUE;
         }
     }
-    void *proc = m ? m->proc : nullptr;
     return proc ? call_dlgproc(proc, h, msg, wp, lp) : FALSE;
 }
 TT_IMAGE_PROCS("shlwapi", dlgproc_msgcheckex, (void *)msgcheckex_proc)
@@ -466,12 +558,13 @@ static WINAPI INT_PTR tt_SHMessageBoxCheckExW(HWND h, HINSTANCE inst, const WCHA
     if (!id_arg_ok(id) || !str_arg_ok(name)) return -1;   /* unreadable key or template name: no dialog */
     if (dont_show(id)) return ret;
     if (tt_msgbox_auto()) return ret;   /* the program's dialog cannot be answered: its "not shown" value */
-    MsgCheckEx *m = new (std::nothrow) MsgCheckEx{ 1, proc, lp, id ? std::u16string((const char16_t *)id) : std::u16string(), id != nullptr };
+    MsgCheckEx *m = new (std::nothrow) MsgCheckEx{ 1, proc, lp, id ? std::u16string((const char16_t *)id) : std::u16string(), id != nullptr, nullptr };
     if (!m) return -1;
-    tt::UnwindUndo u_m(m, msgcheckex_unref, true);
+    { tt::ScopedLock l(msgcheck_lock); g_msgcheckex_valid.insert(m); }
+    tt::UnwindUndo u_m(m, msgcheckex_box_cleanup, true);
     INT_PTR r = U32(DialogBoxParamW, INT_PTR, HINSTANCE, const WCHAR *, HWND, void *, LPARAM)(inst, name, h, (void *)msgcheckex_proc, (LPARAM)m);
     u_m.end();
-    msgcheckex_unref(m);
+    msgcheckex_box_cleanup(m);
     return r;
 }
 static WINAPI INT_PTR tt_SHMessageBoxCheckExA(HWND h, HINSTANCE inst, const char *name, void *proc, LPARAM lp, INT_PTR ret, const char *id)

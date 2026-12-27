@@ -2818,6 +2818,11 @@ bool eval_condition(void *huianode, const UiaCondition_ *cond, int depth)
     }
 }
 
+static void uia_unwind_node_release(void *p)
+{
+    if (p) tt_UiaNodeRelease(p);
+}
+
 /* Navigate one step from a HUIANODE, returning a newly AddRef'd HUIANODE or nullptr */
 static void *try_frag_nav(IRawElementProviderSimple_ *p, int dir, HWND parent_hwnd, int parent_layer)
 {
@@ -2825,25 +2830,35 @@ static void *try_frag_nav(IRawElementProviderSimple_ *p, int dir, HWND parent_hw
     IRawElementProviderFragment_ *frag = nullptr;
     HRESULT qhr = uia_qi_local(p, IID_IRawElementProviderFragment_, &frag);
     if (qhr != S_OK || !frag) return nullptr;
+    tt::UnwindUndo frag_undo(frag, uia_unwind_release);
     if (!tt_probe_com_slots(frag, {3})) {
+        frag_undo.end();
         tt::com_release_safe(frag);
         return nullptr;
     }
     IRawElementProviderFragment_ *next_frag = nullptr;
     HRESULT hr;
     { tt::AppCall app; hr = frag->Navigate(dir, &next_frag); }
+    tt::UnwindUndo nf_undo((hr == S_OK && next_frag) ? (void *)next_frag : nullptr, uia_unwind_release);
+    frag_undo.end();
     tt::com_release_safe(frag);
     if (hr != S_OK || !tt_probe_com_slots(next_frag, {0})) {
+        nf_undo.end();
         if (hr == S_OK) tt::com_release_safe(next_frag);
         return nullptr;
     }
     IRawElementProviderSimple_ *next_simple = nullptr;
     hr = uia_qi_local(next_frag, IID_IRawElementProviderSimple_, &next_simple);
+    tt::UnwindUndo ns_undo((hr == S_OK && next_simple) ? (void *)next_simple : nullptr, uia_unwind_release);
+    nf_undo.end();
     tt::com_release_safe(next_frag);
-    if (hr != S_OK || !next_simple) return nullptr;
+    if (hr != S_OK || !next_simple) { ns_undo.end(); return nullptr; }
     void *out_node = nullptr;
     tt_UiaNodeFromProvider(next_simple, &out_node);
+    tt::UnwindUndo out_undo(out_node, uia_unwind_node_release);
+    ns_undo.end();
     tt::com_release_safe(next_simple);
+    out_undo.end();
     if (out_node && parent_hwnd && parent_layer >= 0) {
         UiaNode *un = static_cast<UiaNode *>(out_node);
         pthread_mutex_lock(&g_uia_lock);
@@ -2895,6 +2910,9 @@ void *navigate_one_step(void *huianode, int dir)
 
     void *res = nullptr;
     if ((dir == Nav_FirstChild || dir == Nav_LastChild) && (hw_p || nc_p)) {
+        tt::UnwindUndo prov_u(prov, uia_unwind_release);
+        tt::UnwindUndo nc_u(nc_p, uia_unwind_release);
+        tt::UnwindUndo hw_u(hw_p, uia_unwind_release);
         IRawElementProviderSimple_ *layers[3] = {
             hw_p ? hw_p : (prov_is_hw ? prov : nullptr),
             nc_p,
@@ -2905,16 +2923,25 @@ void *navigate_one_step(void *huianode, int dir)
         } else {
             for (int L = 2; L >= 0 && !res; --L) res = try_frag_nav(layers[L], Nav_LastChild, hwnd, L);
         }
-        tt::com_release_safe(prov);
-        tt::com_release_safe(nc_p);
-        tt::com_release_safe(hw_p);
+        tt::UnwindUndo res_u(res, uia_unwind_node_release);
+        hw_u.end(); tt::com_release_safe(hw_p);
+        nc_u.end(); tt::com_release_safe(nc_p);
+        prov_u.end(); tt::com_release_safe(prov);
+        res_u.end();
         if (res) return res;
     } else {
-        res = try_frag_nav(prov, dir, (dir == Nav_NextSibling || dir == Nav_PreviousSibling) ? parent_hwnd : nullptr,
-                           (dir == Nav_NextSibling || dir == Nav_PreviousSibling) ? parent_layer : -1);
-        tt::com_release_safe(prov);
-        tt::com_release_safe(nc_p);
-        tt::com_release_safe(hw_p);
+        {
+            tt::UnwindUndo prov_u(prov, uia_unwind_release);
+            tt::UnwindUndo nc_u(nc_p, uia_unwind_release);
+            tt::UnwindUndo hw_u(hw_p, uia_unwind_release);
+            res = try_frag_nav(prov, dir, (dir == Nav_NextSibling || dir == Nav_PreviousSibling) ? parent_hwnd : nullptr,
+                               (dir == Nav_NextSibling || dir == Nav_PreviousSibling) ? parent_layer : -1);
+            tt::UnwindUndo res_u(res, uia_unwind_node_release);
+            hw_u.end(); tt::com_release_safe(hw_p);
+            nc_u.end(); tt::com_release_safe(nc_p);
+            prov_u.end(); tt::com_release_safe(prov);
+            res_u.end();
+        }
         if (res) return res;
 
         /* Cross multi-provider sibling layer boundary (Hwnd -> Nonclient -> Main, or reverse) */
@@ -2930,8 +2957,12 @@ void *navigate_one_step(void *huianode, int dir)
                     if (!lp) lp = invoke_provider_callback(parent_hwnd, 1 /* ProviderType_Proxy */);
                 }
                 if (lp) {
+                    tt::UnwindUndo lp_u(lp, uia_unwind_release);
                     res = try_frag_nav(lp, child_dir, parent_hwnd, L);
+                    tt::UnwindUndo res_u(res, uia_unwind_node_release);
+                    lp_u.end();
                     tt::com_release_safe(lp);
+                    res_u.end();
                 }
             }
             if (res) return res;
@@ -3156,6 +3187,7 @@ void query_provider_runtime_id(IRawElementProviderSimple_ *prov, std::vector<int
     IRawElementProviderFragment_ *frag = nullptr;
     HRESULT qhr = uia_qi_local(prov, IID_IRawElementProviderFragment_, &frag);
     if (qhr == S_OK && frag) {
+        tt::UnwindUndo frag_undo(frag, uia_unwind_release);
         if (tt_probe_com_slots(frag, {4})) {
             SAFEARRAY *sa = nullptr;
             HRESULT rhr = E_FAIL;
@@ -3175,6 +3207,7 @@ void query_provider_runtime_id(IRawElementProviderSimple_ *prov, std::vector<int
                 sa_destroy(sa);
             }
         }
+        frag_undo.end();
         tt::com_release_safe(frag);
     }
 }
@@ -3218,8 +3251,14 @@ void dispatch_uia_event(IRawElementProviderSimple_ *provider, int event_id, int 
     /* Precompute provider HWND, RuntimeId & ancestor chain OUTSIDE g_uia_lock (never call user32/COM under lock) */
     HWND desktop_hwnd = get_desktop_hwnd();
     HWND prov_hwnd = nullptr;
-    std::vector<HWND> prov_ancestors;
-    std::vector<int> prov_rt_id;
+    struct DispatchPre {
+        std::vector<HWND> prov_ancestors;
+        std::vector<int> prov_rt_id;
+        tt::TryBuf raised_change_tb;
+    };
+    auto *pre = new (std::nothrow) DispatchPre();
+    if (!pre) return;
+    tt::UnwindUndo pre_undo(pre, [](void *p) { delete static_cast<DispatchPre *>(p); });
     if (provider && tt_probe_com_iface(provider, 7, true)) {
         VARIANT hv = {};
         HRESULT ghr = E_FAIL;
@@ -3232,22 +3271,24 @@ void dispatch_uia_event(IRawElementProviderSimple_ *provider, int event_id, int 
             IRawElementProviderSimple_ *host = nullptr;
             HRESULT hhr = E_FAIL;
             { tt::AppCall app; hhr = provider->get_HostRawElementProvider(&host); }
-            if (hhr == S_OK && tt_probe_com_iface(host, 7, true)) {
-                VARIANT hhv = {};
-                { tt::AppCall app; ghr = host->GetPropertyValue(PROP_NativeWindowHandle, &hhv); }
-                if (ghr == S_OK) {
-                    if (hhv.vt == VT_I4 && hhv.lVal) prov_hwnd = (HWND)(uintptr_t)(uint32_t)hhv.lVal;
-                    tt_VariantClear(&hhv);
+            if (hhr == S_OK && host) {
+                tt::UnwindUndo host_undo(host, uia_unwind_release);
+                if (tt_probe_com_iface(host, 7, true)) {
+                    VARIANT hhv = {};
+                    { tt::AppCall app; ghr = host->GetPropertyValue(PROP_NativeWindowHandle, &hhv); }
+                    if (ghr == S_OK) {
+                        if (hhv.vt == VT_I4 && hhv.lVal) prov_hwnd = (HWND)(uintptr_t)(uint32_t)hhv.lVal;
+                        tt_VariantClear(&hhv);
+                    }
                 }
-                tt::com_release_safe(host);
-            } else if (hhr == S_OK) {
+                host_undo.end();
                 tt::com_release_safe(host);
             }
         }
-        query_provider_runtime_id(provider, prov_rt_id);
+        query_provider_runtime_id(provider, pre->prov_rt_id);
         HWND walk = prov_hwnd;
         for (int depth = 0; walk && depth < 32; ++depth) {
-            prov_ancestors.push_back(walk);
+            pre->prov_ancestors.push_back(walk);
             walk = get_parent_hwnd(walk);
         }
     }
@@ -3255,19 +3296,18 @@ void dispatch_uia_event(IRawElementProviderSimple_ *provider, int event_id, int 
     /* Pre-copy change IDs and text-edit change type outside g_uia_lock so no guest pointer is read under lock. */
     int raised_te_type = (args && args->Type == EvArgs_TextEditTextChanged)
         ? reinterpret_cast<UiaTextEditTextChangedEventArgs_ *>(args)->TextEditChangeType : 0;
-    tt::TryBuf raised_change_tb;
     if (event_id == EVT_Changes && args && args->Type == EvArgs_Changes) {
         auto *ca = reinterpret_cast<UiaChangesEventArgs_ *>(args);
         if (ca->pUiaChanges && ca->EventIdCount > 0) {
             for (int i = 0; i < ca->EventIdCount; ++i) {
                 int id = 0;
                 if (!tt_peek_copy(&id, &ca->pUiaChanges[i].uiaId, sizeof id)) break;
-                if (!raised_change_tb.append(&id, sizeof id)) break;
+                if (!pre->raised_change_tb.append(&id, sizeof id)) break;
             }
         }
     }
-    const int *raised_change_ptr = reinterpret_cast<const int *>(raised_change_tb.data());
-    size_t raised_change_n = raised_change_tb.size() / sizeof(int);
+    const int *raised_change_ptr = reinterpret_cast<const int *>(pre->raised_change_tb.data());
+    size_t raised_change_n = pre->raised_change_tb.size() / sizeof(int);
 
     std::vector<UiaEventSub *> targets;
     pthread_mutex_lock(&g_uia_lock);
@@ -3295,7 +3335,7 @@ void dispatch_uia_event(IRawElementProviderSimple_ *provider, int event_id, int 
         if (!sub->windows.empty()) {
             if (!prov_hwnd) continue;
             bool matched_win = false;
-            for (HWND a : prov_ancestors) {
+            for (HWND a : pre->prov_ancestors) {
                 if (std::find(sub->windows.begin(), sub->windows.end(), a) != sub->windows.end()) {
                     matched_win = true;
                     break;
@@ -3306,13 +3346,13 @@ void dispatch_uia_event(IRawElementProviderSimple_ *provider, int event_id, int 
         if ((sub->root_hwnd || sub->root_prov_holder) &&
             !(sub->root_hwnd && sub->root_hwnd == desktop_hwnd && (sub->scope & (Scope_Children | Scope_Descendants)))) {
             /* Win10/11 parity (Wine uiautomation.c:17668): match only by RuntimeId or HWND, never raw pointer. */
-            bool is_self = (!sub->root_rt_id.empty() && !prov_rt_id.empty() && sub->root_rt_id == prov_rt_id) ||
+            bool is_self = (!sub->root_rt_id.empty() && !pre->prov_rt_id.empty() && sub->root_rt_id == pre->prov_rt_id) ||
                            (sub->root_hwnd && prov_hwnd && sub->root_hwnd == prov_hwnd);
-            bool is_child = (sub->root_hwnd && prov_ancestors.size() >= 2 && prov_ancestors[1] == sub->root_hwnd);
+            bool is_child = (sub->root_hwnd && pre->prov_ancestors.size() >= 2 && pre->prov_ancestors[1] == sub->root_hwnd);
             bool is_desc = false;
             if (sub->root_hwnd) {
-                for (size_t i = 1; i < prov_ancestors.size(); ++i) {
-                    if (prov_ancestors[i] == sub->root_hwnd) { is_desc = true; break; }
+                for (size_t i = 1; i < pre->prov_ancestors.size(); ++i) {
+                    if (pre->prov_ancestors[i] == sub->root_hwnd) { is_desc = true; break; }
                 }
             }
             bool scope_ok = false;
@@ -3325,9 +3365,8 @@ void dispatch_uia_event(IRawElementProviderSimple_ *provider, int event_id, int 
         targets.push_back(sub);
     }
     pthread_mutex_unlock(&g_uia_lock);
-    raised_change_tb = tt::TryBuf{};
-    std::vector<HWND>().swap(prov_ancestors);
-    std::vector<int>().swap(prov_rt_id);
+    pre_undo.end();
+    delete pre;
 
     if (targets.empty()) return;
 
@@ -6935,6 +6974,38 @@ static WINAPI HRESULT tt_UiaNavigate(void *huianode, int dir, UiaCondition_ *nav
     return hr;
 }
 
+struct UiaFindState {
+    UiaNode *root = nullptr;
+    std::vector<int> props;
+    std::vector<void *> matched;
+    std::unordered_set<UiaNodeKey, UiaNodeKeyHash> seen;
+    std::unordered_set<UiaNodeKey, UiaNodeKeyHash> up_seen;
+    SAFEARRAY *req_sa = nullptr;
+    SAFEARRAY *off_sa = nullptr;
+    SAFEARRAY *ts_sa = nullptr;
+    VARIANT cur_var = {};
+    bool has_var = false;
+};
+
+static void uia_cleanup_find(void *p)
+{
+    auto *fs = static_cast<UiaFindState *>(p);
+    if (!fs) return;
+    tt::UnwindUndo retry(fs, uia_cleanup_find);
+    if (fs->has_var) { fs->has_var = false; tt_VariantClear(&fs->cur_var); }
+    if (fs->req_sa) { SAFEARRAY *s = fs->req_sa; fs->req_sa = nullptr; sa_destroy(s); }
+    if (fs->off_sa) { SAFEARRAY *s = fs->off_sa; fs->off_sa = nullptr; sa_destroy(s); }
+    if (fs->ts_sa)  { SAFEARRAY *s = fs->ts_sa;  fs->ts_sa = nullptr;  sa_destroy(s); }
+    while (!fs->matched.empty()) {
+        void *m = fs->matched.back();
+        fs->matched.pop_back();
+        tt_UiaNodeRelease(m);
+    }
+    if (fs->root) { UiaNode *r = fs->root; fs->root = nullptr; r->Release(); }
+    retry.end();
+    delete fs;
+}
+
 static WINAPI HRESULT tt_UiaFind(void *huianode, UiaFindParams_ *find_params, UiaCacheRequest_ *cache_req,
                                  SAFEARRAY **out_req, SAFEARRAY **out_offsets, SAFEARRAY **out_tree_structs)
 {
@@ -6964,23 +7035,25 @@ static WINAPI HRESULT tt_UiaFind(void *huianode, UiaFindParams_ *find_params, Ui
         return E_INVALIDARG;
     }
 
-    std::vector<int> props;
+    auto *fs = new (std::nothrow) UiaFindState();
+    if (!fs) { root->Release(); return E_OUTOFMEMORY; }
+    fs->root = root;
+    tt::UnwindUndo fs_undo(fs, uia_cleanup_find);
+
     if (cr.cProperties > 0) {
-        if (!tt::try_alloc_probe(pbytes)) { root->Release(); return E_OUTOFMEMORY; }
-        props.resize((size_t)cr.cProperties);
-        if (!tt_peek_copy(props.data(), cr.pProperties, pbytes)) { root->Release(); return E_INVALIDARG; }
+        if (!tt::try_alloc_probe(pbytes)) { fs_undo.end(); uia_cleanup_find(fs); return E_OUTOFMEMORY; }
+        fs->props.resize((size_t)cr.cProperties);
+        if (!tt_peek_copy(fs->props.data(), cr.pProperties, pbytes)) { fs_undo.end(); uia_cleanup_find(fs); return E_INVALIDARG; }
     }
 
-    std::vector<void *> matched;
     using FindKey = UiaNodeKey;
-    std::unordered_set<FindKey, UiaNodeKeyHash> seen;
     auto find_key = uia_node_key;
     const int max_depth = fp.MaxDepth;
 
     auto dfs = [&](auto &&self, void *cur, int depth, bool at_root) -> void {
-        if ((fp.FindFirst && !matched.empty()) || tt_stack_ends(65536)) return;
+        if ((fp.FindFirst && !fs->matched.empty()) || tt_stack_ends(65536)) return;
         FindKey key = find_key(cur);
-        if ((key.prov || key.hwnd) && !seen.insert(key).second) return;
+        if ((key.prov || key.hwnd) && !fs->seen.insert(key).second) return;
         bool in_view = !cr.pViewCondition || eval_condition(cur, cr.pViewCondition, 0);
         int cur_depth = at_root ? 0 : (in_view ? depth + 1 : depth);
         if (max_depth >= 0 && cur_depth > max_depth) return;
@@ -6988,25 +7061,33 @@ static WINAPI HRESULT tt_UiaFind(void *huianode, UiaFindParams_ *find_params, Ui
         if (check_self && in_view &&
             (!fp.pFindCondition || eval_condition(cur, fp.pFindCondition, 0))) {
             UiaNode *m = acquire_node(cur);
-            if (m) matched.push_back(m);
+            if (m) fs->matched.push_back(m);
             if (fp.FindFirst) return;
         }
         if (max_depth >= 0 && cur_depth >= max_depth) return;
         void *ch = navigate_one_step(cur, Nav_FirstChild);
+        tt::UnwindUndo ch_undo(ch, uia_unwind_node_release);
         while (ch) {
             FindKey ck = find_key(ch);
-            if ((ck.prov || ck.hwnd) && seen.count(ck)) {
-                tt_UiaNodeRelease(ch);
-                ch = nullptr;
+            if ((ck.prov || ck.hwnd) && fs->seen.count(ck)) {
+                void *drop = ch; ch = nullptr; ch_undo.held(nullptr);
+                tt_UiaNodeRelease(drop);
                 break;
             }
             self(self, ch, cur_depth, false);
-            if (fp.FindFirst && !matched.empty()) { tt_UiaNodeRelease(ch); return; }
+            if (fp.FindFirst && !fs->matched.empty()) {
+                void *drop = ch; ch = nullptr; ch_undo.held(nullptr);
+                tt_UiaNodeRelease(drop);
+                ch_undo.end();
+                return;
+            }
             void *next = navigate_one_step(ch, Nav_NextSibling);
-            tt_UiaNodeRelease(ch);
+            void *drop = ch;
             ch = next;
+            ch_undo.held(ch);
+            tt_UiaNodeRelease(drop);
         }
-        if (ch) tt_UiaNodeRelease(ch);
+        ch_undo.end();
     };
     auto node_has_runtime_id = [](UiaNode *n) -> bool {
         if (!n) return false;
@@ -7015,11 +7096,13 @@ static WINAPI HRESULT tt_UiaFind(void *huianode, UiaFindParams_ *find_params, Ui
         bool disc = false;
         snapshot_node_provider(n, &prov, &hwnd, &disc);
         if (disc || !prov) { tt::com_release_safe(prov); return false; }
+        tt::UnwindUndo prov_undo(prov, uia_unwind_release);
         bool has_id = false;
         if (tt_probe_com_slots(prov, {0})) {
             IRawElementProviderFragment_ *frag = nullptr;
             HRESULT qhr = uia_qi_local(prov, IID_IRawElementProviderFragment_, &frag);
             if (qhr == S_OK && frag) {
+                tt::UnwindUndo frag_undo(frag, uia_unwind_release);
                 SAFEARRAY *sa = nullptr;
                 HRESULT rhr = E_FAIL;
                 if (tt_probe_com_slots(frag, {4})) { tt::AppCall app; rhr = frag->GetRuntimeId(&sa); }
@@ -7030,31 +7113,50 @@ static WINAPI HRESULT tt_UiaFind(void *huianode, UiaFindParams_ *find_params, Ui
                         sa_destroy(sa);
                     }
                 }
+                frag_undo.end();
                 tt::com_release_safe(frag);
             }
         }
+        prov_undo.end();
         tt::com_release_safe(prov);
         return has_id;
     };
 
     auto find_next_sibling_in_view = [&](void *start) -> void * {
         void *cur = acquire_node(start);
-        std::unordered_set<FindKey, UiaNodeKeyHash> up_seen;
+        tt::UnwindUndo cur_undo(cur, uia_unwind_node_release);
+        fs->up_seen.clear();
         while (cur) {
             FindKey uk = find_key(cur);
-            if ((uk.prov || uk.hwnd) && !up_seen.insert(uk).second) break;
+            if ((uk.prov || uk.hwnd) && !fs->up_seen.insert(uk).second) break;
             void *nx = navigate_one_step(cur, Nav_NextSibling);
-            if (nx) { tt_UiaNodeRelease(cur); return nx; }
-            if (!cr.pViewCondition) { tt_UiaNodeRelease(cur); return nullptr; }
-            void *p = navigate_one_step(cur, Nav_Parent);
-            tt_UiaNodeRelease(cur);
-            if (!p || eval_condition(p, cr.pViewCondition, 0)) {
-                if (p) tt_UiaNodeRelease(p);
+            if (nx) {
+                tt::UnwindUndo nx_undo(nx, uia_unwind_node_release);
+                void *drop = cur; cur = nullptr; cur_undo.held(nullptr);
+                tt_UiaNodeRelease(drop);
+                nx_undo.end();
+                cur_undo.end();
+                return nx;
+            }
+            if (!cr.pViewCondition) {
+                void *drop = cur; cur = nullptr; cur_undo.held(nullptr);
+                tt_UiaNodeRelease(drop);
+                cur_undo.end();
                 return nullptr;
             }
+            void *p = navigate_one_step(cur, Nav_Parent);
+            void *drop = cur;
             cur = p;
+            cur_undo.held(cur);
+            tt_UiaNodeRelease(drop);
+            if (!cur || eval_condition(cur, cr.pViewCondition, 0)) {
+                if (cur) { void *d = cur; cur = nullptr; cur_undo.held(nullptr); tt_UiaNodeRelease(d); }
+                cur_undo.end();
+                return nullptr;
+            }
         }
-        if (cur) tt_UiaNodeRelease(cur);
+        if (cur) { void *d = cur; cur = nullptr; cur_undo.held(nullptr); tt_UiaNodeRelease(d); }
+        cur_undo.end();
         return nullptr;
     };
 
@@ -7062,42 +7164,47 @@ static WINAPI HRESULT tt_UiaFind(void *huianode, UiaFindParams_ *find_params, Ui
     /* Windows UiaFind quirk: if the starting fragment has no runtime ID,
      * UiaFind cannot detect the subtree boundary and walks NextSibling at depth 0
      * (including across out-of-view ancestors in the view tree). */
-    if (!(fp.FindFirst && !matched.empty()) && !node_has_runtime_id(root)) {
+    if (!(fp.FindFirst && !fs->matched.empty()) && !node_has_runtime_id(fs->root)) {
         void *sib = find_next_sibling_in_view(huianode);
+        tt::UnwindUndo sib_undo(sib, uia_unwind_node_release);
         while (sib) {
             FindKey sk = find_key(sib);
-            if ((sk.prov || sk.hwnd) && seen.count(sk)) {
-                tt_UiaNodeRelease(sib);
-                sib = nullptr;
+            if ((sk.prov || sk.hwnd) && fs->seen.count(sk)) {
+                void *drop = sib; sib = nullptr; sib_undo.held(nullptr);
+                tt_UiaNodeRelease(drop);
                 break;
             }
             dfs(dfs, sib, -1, false);
-            if (fp.FindFirst && !matched.empty()) { tt_UiaNodeRelease(sib); sib = nullptr; break; }
+            if (fp.FindFirst && !fs->matched.empty()) {
+                void *drop = sib; sib = nullptr; sib_undo.held(nullptr);
+                tt_UiaNodeRelease(drop);
+                break;
+            }
             void *next = find_next_sibling_in_view(sib);
-            tt_UiaNodeRelease(sib);
+            void *drop = sib;
             sib = next;
+            sib_undo.held(sib);
+            tt_UiaNodeRelease(drop);
         }
-        if (sib) tt_UiaNodeRelease(sib);
+        sib_undo.end();
     }
-    root->Release();
+    if (fs->root) { UiaNode *r = fs->root; fs->root = nullptr; r->Release(); }
 
-    if (matched.empty()) return S_OK;
+    if (fs->matched.empty()) { fs_undo.end(); uia_cleanup_find(fs); return S_OK; }
 
-    const ULONG n = (ULONG)matched.size();
+    const ULONG n = (ULONG)fs->matched.size();
     SAFEARRAYBOUND b2[2];
     b2[0].cElements = n;
     b2[0].lLbound = 0;
-    b2[1].cElements = (ULONG)(1 + props.size());
+    b2[1].cElements = (ULONG)(1 + fs->props.size());
     b2[1].lLbound = 0;
 
-    SAFEARRAY *req_sa = sa_create(VT_VARIANT, 2, b2);
-    SAFEARRAY *off_sa = sa_create_vec(VT_I4, 0, n);
-    SAFEARRAY *ts_sa  = sa_create_vec(VT_BSTR, 0, n);
-    if (!req_sa || !off_sa || !ts_sa) {
-        if (req_sa) sa_destroy(req_sa);
-        if (off_sa) sa_destroy(off_sa);
-        if (ts_sa) sa_destroy(ts_sa);
-        for (void *m : matched) tt_UiaNodeRelease(m);
+    fs->req_sa = sa_create(VT_VARIANT, 2, b2);
+    fs->off_sa = sa_create_vec(VT_I4, 0, n);
+    fs->ts_sa  = sa_create_vec(VT_BSTR, 0, n);
+    if (!fs->req_sa || !fs->off_sa || !fs->ts_sa) {
+        fs_undo.end();
+        uia_cleanup_find(fs);
         return E_OUTOFMEMORY;
     }
 
@@ -7105,37 +7212,46 @@ static WINAPI HRESULT tt_UiaFind(void *huianode, UiaFindParams_ *find_params, Ui
     for (ULONG r = 0; r < n && hr == S_OK; ++r) {
         LONG off = (LONG)r;
         LONG ridx = (LONG)r;
-        hr = sa_put_elem(off_sa, &ridx, &off);
+        hr = sa_put_elem(fs->off_sa, &ridx, &off);
         if (hr < 0) break;
         BSTR ts = bstr_lit(u"P)");
         if (!ts) { hr = E_OUTOFMEMORY; break; }
-        hr = sa_put_elem(ts_sa, &ridx, ts);
+        hr = sa_put_elem(fs->ts_sa, &ridx, ts);
         tt_SysFreeString(ts);
         if (hr < 0) break;
 
         VARIANT nv = {};
         nv.vt = VT_UNKNOWN;
-        nv.punkVal = static_cast<tt::IUnknown *>(matched[r]);
+        nv.punkVal = static_cast<tt::IUnknown *>(fs->matched[r]);
         LONG idx[2] = { (LONG)r, 0 };
-        hr = sa_put_elem(req_sa, idx, &nv);
-        for (size_t c = 0; c < props.size() && hr == S_OK; ++c) {
-            VARIANT pv = {};
-            tt_VariantInit(&pv);
-            tt_UiaGetPropertyValue(matched[r], props[c], &pv);
+        hr = sa_put_elem(fs->req_sa, idx, &nv);
+        for (size_t c = 0; c < fs->props.size() && hr == S_OK; ++c) {
+            tt_VariantInit(&fs->cur_var);
+            tt_UiaGetPropertyValue(fs->matched[r], fs->props[c], &fs->cur_var);
+            fs->has_var = true;
             idx[0] = (LONG)r;
             idx[1] = (LONG)(1 + c);
-            hr = sa_put_elem(req_sa, idx, &pv);
-            tt_VariantClear(&pv);
+            hr = sa_put_elem(fs->req_sa, idx, &fs->cur_var);
+            fs->has_var = false;
+            tt_VariantClear(&fs->cur_var);
         }
     }
-    for (void *m : matched) tt_UiaNodeRelease(m);
 
-    if (hr < 0) {
-        sa_destroy(req_sa);
-        sa_destroy(off_sa);
-        sa_destroy(ts_sa);
-        return hr;
+    /* Release matched nodes while fs_undo still guards req_sa/off_sa/ts_sa against guest Release() SEH. */
+    while (!fs->matched.empty()) {
+        void *m = fs->matched.back();
+        fs->matched.pop_back();
+        tt_UiaNodeRelease(m);
     }
+
+    SAFEARRAY *req_sa = fs->req_sa;
+    SAFEARRAY *off_sa = fs->off_sa;
+    SAFEARRAY *ts_sa = fs->ts_sa;
+    if (hr >= 0) { fs->req_sa = nullptr; fs->off_sa = nullptr; fs->ts_sa = nullptr; }
+    fs_undo.end();
+    uia_cleanup_find(fs);
+
+    if (hr < 0) return hr;
     if (!uia_poke(out_req, req_sa) || !uia_poke(out_offsets, off_sa) || !uia_poke(out_tree_structs, ts_sa)) {
         SAFEARRAY *z = nullptr;
         uia_poke(out_req, z);
@@ -7298,18 +7414,20 @@ static WINAPI HRESULT tt_UiaAddEvent(void *huianode, int event_id, UiaEventCallb
 
     UiaNode *node = acquire_node(huianode);
     if (!node) return E_INVALIDARG;
+    tt::UnwindUndo node_undo(node, [](void *x) { static_cast<UiaNode *>(x)->Release(); });
 
     UiaEventSub *sub = new (std::nothrow) UiaEventSub();
-    if (!sub) { node->Release(); return E_OUTOFMEMORY; }
+    if (!sub) { node_undo.end(); node->Release(); return E_OUTOFMEMORY; }
+    tt::UnwindUndo sub_undo(sub, [](void *x) { static_cast<UiaEventSub *>(x)->release(); });
     sub->event_id = event_id;
     sub->scope = scope;
     sub->c_callback = callback;
     if (prop_ids_count > 0) {
         sub->prop_ids.resize((size_t)prop_ids_count);
-        if (!tt_peek_copy(sub->prop_ids.data(), prop_ids, pbytes)) { sub->release(); node->Release(); return E_INVALIDARG; }
+        if (!tt_peek_copy(sub->prop_ids.data(), prop_ids, pbytes)) { sub_undo.end(); sub->release(); node_undo.end(); node->Release(); return E_INVALIDARG; }
     }
     if (copy_cache_props) {
-        if (prop_ids_count > 0 && !tt::try_alloc_probe(cbytes)) { sub->release(); node->Release(); return E_OUTOFMEMORY; }
+        if (prop_ids_count > 0 && !tt::try_alloc_probe(cbytes)) { sub_undo.end(); sub->release(); node_undo.end(); node->Release(); return E_OUTOFMEMORY; }
         sub->cache_props.resize((size_t)cr.cProperties);
         if (!tt_peek_copy(sub->cache_props.data(), cr.pProperties, cbytes)) sub->cache_props.clear();
     }
@@ -7317,15 +7435,20 @@ static WINAPI HRESULT tt_UiaAddEvent(void *huianode, int event_id, UiaEventCallb
     bool disc = false;
     snapshot_node_provider(node, &p, &sub->root_hwnd, &disc);
     if (p) {
+        tt::UnwindUndo p_undo(p, uia_unwind_release);
         query_provider_runtime_id(p, sub->root_rt_id);
         sub->root_prov_holder = new (std::nothrow) ProviderHolder(p);
+        p_undo.end();
         tt::com_release_safe(p);
         if (!sub->root_prov_holder) {
+            sub_undo.end();
+            sub->release();
+            node_undo.end();
             node->Release();
-            delete sub;
             return E_OUTOFMEMORY;
         }
     }
+    node_undo.end();
     node->Release();
 
     uintptr_t h = 0;
@@ -7341,6 +7464,7 @@ static WINAPI HRESULT tt_UiaAddEvent(void *huianode, int event_id, UiaEventCallb
         }
     }
     pthread_mutex_unlock(&g_uia_lock);
+    sub_undo.end();
 
     *huiaevent = (void *)h;
     return S_OK;

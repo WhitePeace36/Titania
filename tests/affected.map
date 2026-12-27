@@ -17488,3 +17488,17 @@ src/shfileinfo.cpp                   ^test_s132_w1w2_1440\b
 src/shlwapi_path.cpp                 ^test_s132_w1w2_1440\b
 src/cabinet.cpp                      ^test_s132_w1w2_1440\b
 tests/test_s132_w1w2_1440.c          ^test_s132_w1w2_1440\b
+# Hunt 21 Slice 3 P1 UI Unwind, O(N^2), TOCTOU & Shell
+src/richedit.cpp                     ^test_h21_s3_p1_ui_1440\b
+src/uiautomation.cpp                 ^test_h21_s3_p1_ui_1440\b
+src/comctl32.cpp                     ^test_h21_s3_p1_ui_1440\b
+src/user32_mag_desk_ime_ext.cpp      ^test_h21_s3_p1_ui_1440\b
+src/user32_pointer.cpp               ^test_h21_s3_p1_ui_1440\b
+src/user32_more.cpp                  ^test_h21_s3_p1_ui_1440\b
+src/dde.cpp                          ^test_h21_s3_p1_ui_1440\b
+src/comdlg.cpp                       ^test_h21_s3_p1_ui_1440\b
+src/shell32_ns.h                     ^test_h21_s3_p1_ui_1440\b
+src/shell32_fs.cpp                   ^test_h21_s3_p1_ui_1440\b
+src/shlwapi.cpp                      ^test_h21_s3_p1_ui_1440\b
+src/shlwapi_ui.cpp                   ^test_h21_s3_p1_ui_1440\b
+tests/test_h21_s3_p1_ui_1440.c       ^test_h21_s3_p1_ui_1440\b

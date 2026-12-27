@@ -43,6 +43,7 @@
 #include "util/ascii.h"
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
+#include "util/try_alloc.h"
 #include "util/guest_probe.h"
 #include "util/peek_len.h"
 #include "util/com_slots.h"
@@ -2272,16 +2273,26 @@ void paste(re *e, UINT format)
     std::u16string text;
     bool have_text = false;
     if ((!format || format == rtf_format()) && (e->text_mode & TM_RICHTEXT)) {
-        if (HANDLE g = GetClipboardData_(rtf_format())) if (const char *p = (const char *)tt_GlobalLock(g)) { rtf.assign(p, strnlen(p, tt_GlobalSize(g))); tt_GlobalUnlock(g); }
+        if (HANDLE g = GetClipboardData_(rtf_format())) {
+            SIZE_T bytes = tt_GlobalSize(g);
+            if (const char *p = (const char *)tt_GlobalLock(g)) {
+                size_t rlen = 0;
+                if (tt_safe_strnlen(p, 1, bytes, &rlen) && tt::try_str_reset_resize(rtf, rlen)) {
+                    if (rlen && !tt_peek_copy(rtf.data(), p, rlen)) rtf.clear();
+                }
+                tt_GlobalUnlock(g);
+            }
+        }
     }
     if (rtf.empty()) {
         if (HANDLE g = GetClipboardData_(13)) {
             SIZE_T bytes = tt_GlobalSize(g);
             if (const char16_t *p = (const char16_t *)tt_GlobalLock(g)) {
                 size_t wmax = bytes / sizeof(char16_t), wlen = 0;
-                while (wlen < wmax && p[wlen]) wlen++;
-                text.assign(p, wlen);
-                have_text = true;
+                if (tt_safe_wcsnlen((const WCHAR *)p, wmax, &wlen) && tt::try_str_reset_resize(text, wlen)) {
+                    if (!wlen || tt_peek_copy(text.data(), p, wlen * sizeof(char16_t))) have_text = true;
+                    else text.clear();
+                }
                 tt_GlobalUnlock(g);
             }
         }
@@ -4491,6 +4502,26 @@ void ts_sync_host_rect(text_services *s, const RECT *prc)
     s->cached_h = (DWORD)std::max<LONG>(0, rc.bottom - rc.top);
 }
 
+static bool re_peek_u16(const WCHAR *p, size_t wlen, std::u16string &out, bool *oom = nullptr)
+{
+    if (oom) *oom = false;
+    out.clear();
+    if (!wlen) return true;
+    if (!tt::try_str_reset_resize(out, wlen)) { if (oom) *oom = true; return false; }
+    if (!tt_peek_copy(out.data(), p, wlen * sizeof(char16_t))) { out.clear(); return false; }
+    return true;
+}
+
+static bool re_peek_u8(const char *p, size_t len, std::string &out, bool *oom = nullptr)
+{
+    if (oom) *oom = false;
+    out.clear();
+    if (!len) return true;
+    if (!tt::try_str_reset_resize(out, len)) { if (oom) *oom = true; return false; }
+    if (!tt_peek_copy(out.data(), p, len)) { out.clear(); return false; }
+    return true;
+}
+
 HRESULT RE_THISCALL ts_TxSendMessage(re_ITextServices *iface, UINT msg, WPARAM wp, LPARAM lp, LRESULT *plres)
 {
     text_services *s = ts_from_ts(iface);
@@ -4502,15 +4533,22 @@ HRESULT RE_THISCALL ts_TxSendMessage(re_ITextServices *iface, UINT msg, WPARAM w
     case 0x000C: { /* WM_SETTEXT */
         const char *a = (const char *)lp;
         size_t alen = 0;
-        if (a && tt_peek_len(a, &alen) && is_rtf(a, std::min<size_t>(alen, 6))) load_rtf(e, a, alen, false, false);
-        else {
-            std::u16string t;
-            if (lp) {
-                size_t wlen = 0;
-                if (tt_peek_len((const WCHAR *)lp, &wlen))
-                    t.assign((const char16_t *)lp, wlen);
+        char hdr[6] = {};
+        if (a && tt_peek_len(a, &alen) && alen >= 5 && tt_peek_copy(hdr, a, std::min<size_t>(alen, 6)) && is_rtf(hdr, std::min<size_t>(alen, 6))) {
+            std::string rtf_buf;
+            if (!re_peek_u8(a, alen, rtf_buf)) { res = 0; break; }
+            load_rtf(e, rtf_buf.data(), rtf_buf.size(), false, false);
+        } else {
+            doc nd;
+            {
+                std::u16string t;
+                if (lp) {
+                    size_t wlen = 0;
+                    if (!tt_peek_len((const WCHAR *)lp, &wlen) || !re_peek_u16((const WCHAR *)lp, wlen, t)) { res = 0; break; }
+                }
+                nd = text_doc(e, t);
             }
-            set_document(e, text_doc(e, t), false);
+            set_document(e, std::move(nd), false);
         }
         e->modified = false;
         if (auto fn = ts_host_slot(s->host, &re_ITextHostVtbl::TxViewChange)) { tt::AppCall app; fn(s->host, TRUE); }
@@ -4580,23 +4618,26 @@ HRESULT RE_THISCALL ts_TxSendMessage(re_ITextServices *iface, UINT msg, WPARAM w
         break;
     }
     case EM_REPLACESEL_: {
-        std::u16string t;
-        if (lp) {
-            size_t wlen = 0;
-            if (!tt_peek_len((const WCHAR *)lp, &wlen)) { res = 0; break; }
-            t.assign((const char16_t *)lp, wlen);
-        }
         DeadOleGuard dead;
-        int n = len(e);
-        int lo = std::min(sel_lo(e), n), hi = std::min(sel_hi(e), n);
-        if (lo > hi) lo = hi;
-        std::u16string norm = normalize(t, !is_multiline(e));
-        if (wp) push_undo_range(e, lo, hi, (int)norm.size(), false, &dead.vec());
-        else { re_ole_detach_snaps(e->undo, dead.vec()); re_ole_detach_snaps(e->redo, dead.vec()); }
-        replace_range(e, lo, hi, plain_doc(norm, e->ins_cf, pf_at(e, lo), e->d), &dead.vec());
-        set_sel_raw(e, lo + (int)norm.size(), lo + (int)norm.size());
-        if (lo != hi || !norm.empty()) e->modified = true;
-        e->dirty = true;
+        size_t norm_len = 0;
+        {
+            std::u16string t;
+            if (lp) {
+                size_t wlen = 0;
+                if (!tt_peek_len((const WCHAR *)lp, &wlen) || !re_peek_u16((const WCHAR *)lp, wlen, t)) { res = 0; break; }
+            }
+            int n = len(e);
+            int lo = std::min(sel_lo(e), n), hi = std::min(sel_hi(e), n);
+            if (lo > hi) lo = hi;
+            std::u16string norm = normalize(t, !is_multiline(e));
+            norm_len = norm.size();
+            if (wp) push_undo_range(e, lo, hi, (int)norm_len, false, &dead.vec());
+            else { re_ole_detach_snaps(e->undo, dead.vec()); re_ole_detach_snaps(e->redo, dead.vec()); }
+            replace_range(e, lo, hi, plain_doc(norm, e->ins_cf, pf_at(e, lo), e->d), &dead.vec());
+            set_sel_raw(e, lo + (int)norm_len, lo + (int)norm_len);
+            if (lo != hi || norm_len) e->modified = true;
+            e->dirty = true;
+        }
         if (s->in_place_active) {
             RECT rc = e->user_rect;
             if (auto fn = ts_host_slot(s->host, &re_ITextHostVtbl::TxGetClientRect)) { tt::AppCall app; fn(s->host, &rc); }
@@ -4612,7 +4653,7 @@ HRESULT RE_THISCALL ts_TxSendMessage(re_ITextServices *iface, UINT msg, WPARAM w
         }
         if (auto fn = ts_host_slot(s->host, &re_ITextHostVtbl::TxViewChange)) { tt::AppCall app; fn(s->host, TRUE); }
         dead.flush();
-        res = (LRESULT)norm.size();
+        res = (LRESULT)norm_len;
         break;
     }
     case EM_GETTEXTLENGTHEX_: {
@@ -4623,34 +4664,39 @@ HRESULT RE_THISCALL ts_TxSendMessage(re_ITextServices *iface, UINT msg, WPARAM w
         res = get_text_ex(e, (const GETTEXTEX_ *)wp, (void *)lp);
         break;
     case EM_SETTEXTEX_: {
-        const SETTEXTEX_ *st = (const SETTEXTEX_ *)wp;
-        if (st && !tt_mem_readable(st, sizeof *st)) { res = 0; break; }
-        UINT cp = st ? st->codepage : 1200;
-        bool sel_only = st && (st->flags & ST_SELECTION);
+        SETTEXTEX_ st_cp = {};
+        if (wp && !tt_peek_copy(&st_cp, (const void *)wp, sizeof st_cp)) { res = 0; break; }
+        UINT cp = wp ? st_cp.codepage : 1200;
+        bool sel_only = wp && (st_cp.flags & ST_SELECTION);
         std::u16string t;
         if (lp) {
             size_t slen = 0;
             if (cp == 1200) {
-                if (!tt_peek_len((const WCHAR *)lp, &slen)) { res = 0; break; }
-                t.assign((const char16_t *)lp, slen);
+                if (!tt_peek_len((const WCHAR *)lp, &slen) || !re_peek_u16((const WCHAR *)lp, slen, t)) { res = 0; break; }
             } else {
-                if (!tt_peek_len((const char *)lp, &slen)) { res = 0; break; }
-                t = cp_decode(tt_cp_resolve(cp), (const char *)lp, slen);
+                std::string raw;
+                if (!tt_peek_len((const char *)lp, &slen) || !re_peek_u8((const char *)lp, slen, raw)) { res = 0; break; }
+                t = cp_decode(tt_cp_resolve(cp), raw.data(), raw.size());
             }
         }
         if (sel_only) {
-            std::vector<re_ole_item> dead;
-            int n = len(e);
-            int lo = std::min(sel_lo(e), n), hi = std::min(sel_hi(e), n);
-            if (lo > hi) lo = hi;
-            std::u16string norm = normalize(t, !is_multiline(e));
-            replace_range(e, lo, hi, plain_doc(norm, e->ins_cf, pf_at(e, lo), e->d), &dead);
-            set_sel_raw(e, lo + (int)norm.size(), lo + (int)norm.size());
-            e->modified = true;
-            e->dirty = true;
-            re_ole_release_items(dead);
+            DeadOleGuard dead;
+            {
+                int n = len(e);
+                int lo = std::min(sel_lo(e), n), hi = std::min(sel_hi(e), n);
+                if (lo > hi) lo = hi;
+                std::u16string norm = normalize(t, !is_multiline(e));
+                std::u16string().swap(t);
+                replace_range(e, lo, hi, plain_doc(norm, e->ins_cf, pf_at(e, lo), e->d), &dead.vec());
+                set_sel_raw(e, lo + (int)norm.size(), lo + (int)norm.size());
+                e->modified = true;
+                e->dirty = true;
+            }
+            dead.flush();
         } else {
-            set_document(e, text_doc(e, t), false);
+            doc nd = text_doc(e, t);
+            std::u16string().swap(t);
+            set_document(e, std::move(nd), false);
             e->modified = false;
             e->dirty = true;
         }
@@ -4925,22 +4971,41 @@ HRESULT RE_THISCALL ts_TxSetText(re_ITextServices *iface, LPCWSTR pszText)
 {
     text_services *s = ts_from_ts(iface);
     ts_hold hold(s);
-    std::u16string t;
-    if (pszText) {
-        size_t wlen = 0;
-        if (!tt_peek_len(pszText, &wlen)) return (HRESULT)0x80070057;
-        t.assign((const char16_t *)pszText, wlen);
+    {
+        doc nd;
+        {
+            std::u16string t;
+            if (pszText) {
+                size_t wlen = 0;
+                bool oom = false;
+                if (!tt_peek_len(pszText, &wlen)) return (HRESULT)0x80070057;
+                if (!re_peek_u16(pszText, wlen, t, &oom)) return oom ? (HRESULT)0x8007000E : (HRESULT)0x80070057;
+            }
+            nd = text_doc(&s->editor, t);
+        }
+        set_document(&s->editor, std::move(nd), false);
     }
-    set_document(&s->editor, text_doc(&s->editor, t), false);
     s->editor.modified = false;
     s->editor.dirty = true;
     if (auto fn = ts_host_slot(s->host, &re_ITextHostVtbl::TxViewChange)) { tt::AppCall app; fn(s->host, TRUE); }
     if (s->editor.event_mask & ENM_CHANGE) {
         if (auto fn = ts_host_slot(s->host, &re_ITextHostVtbl::TxNotify)) {
             struct { DWORD dwChangeType; void *pvCookieData; } cn = { 0, nullptr };
+            struct EnmRestore { text_services *s; DWORD during; };
             s->editor.event_mask &= ~(DWORD)ENM_CHANGE;   /* as notify_changed: no re-entrant EN_CHANGE from the handler */
             DWORD during = s->editor.event_mask;
-            { tt::AppCall app; fn(s->host, EN_CHANGE, &cn); }
+            auto *er = new (std::nothrow) EnmRestore{ s, during };
+            {
+                tt::UnwindUndo enm_undo(er, [](void *p) {
+                    auto *r = static_cast<EnmRestore *>(p);
+                    if (!r) return;
+                    if (r->s->editor.event_mask == r->during) r->s->editor.event_mask |= ENM_CHANGE;
+                    delete r;
+                });
+                { tt::AppCall app; fn(s->host, EN_CHANGE, &cn); }
+                enm_undo.end();
+            }
+            delete er;
             if (s->editor.event_mask == during) s->editor.event_mask |= ENM_CHANGE;
         }
     }

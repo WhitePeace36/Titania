@@ -4,7 +4,9 @@
  * shutdown block reasons. They are built on the exported user32 calls.
  */
 #include "user.h"
+#include "util/guest_copy.h"
 #include "util/take_msg.h"
+#include "util/try_alloc.h"
 #include <map>
 #include <strings.h>
 #include <string>
@@ -131,14 +133,15 @@ static WINAPI BOOL tt_ShutdownBlockReasonCreate(HWND h, const WCHAR *reason)
     size_t rlen = 0;
     if (!tt_safe_wcsnlen(reason, 32768, &rlen)) { set_error(998 /* ERROR_NOACCESS */); return FALSE; }
     if (rlen >= 32768) { set_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    std::u16string text((const char16_t *)reason, rlen);
+    std::u16string text;
+    if (!tt::try_str_reset_resize(text, rlen)) { set_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    if (rlen && !tt_peek_copy(text.data(), reason, rlen * sizeof(WCHAR))) { set_error(998 /* ERROR_NOACCESS */); return FALSE; }
     tt::ScopedLock l(sbr_lock);
     if (!sbr) {
         sbr = new (std::nothrow) std::map<HWND, std::u16string>;
         if (!sbr) { set_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     }
-    for (auto it = sbr->begin(); it != sbr->end(); ) it = tt_window_get(it->first) ? std::next(it) : sbr->erase(it);   /* destroyed windows */
-    (*sbr)[h] = text;
+    (*sbr)[h] = std::move(text);
     __atomic_store_n(&sbr_live, 1u, __ATOMIC_RELEASE);
     return TRUE;
 }
