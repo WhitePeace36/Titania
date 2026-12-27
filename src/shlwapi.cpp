@@ -197,43 +197,71 @@ static WCHAR acp_byte_to_wchar(unsigned char b)
     if (mb2wc && mb2wc(0 /* CP_ACP */, 0, &ch, 1, &wc, 1) > 0) return wc;
     return (WCHAR)b;
 }
+static inline bool is_float_conv(uint32_t c)
+{
+    return c == 'e' || c == 'E' || c == 'f' || c == 'F' ||
+           c == 'g' || c == 'G' || c == 'a' || c == 'A';
+}
+struct FmtSpec { int stars, lcount; bool is_h, is_w, is_lw, is_64; uint32_t conv; };
+template <class C> static const C *parse_fmt_spec(const C *q, std::type_identity_t<const C **> len_start, FmtSpec &s)
+{
+    s = {};
+    while (*q == '-' || *q == '+' || *q == ' ' || *q == '#' || *q == '0') q++;
+    if (*q == '*') { s.stars++; q++; } else while (*q >= '0' && *q <= '9') q++;
+    if (*q == '.') { q++; if (*q == '*') { s.stars++; q++; } else while (*q >= '0' && *q <= '9') q++; }
+    if (len_start) *len_start = q;
+    for (;;) {
+        if (*q == 'h') { s.is_h = true; q++; }
+        else if (*q == 'l') {
+            if (q[1] == 'l') { s.is_64 = true; s.lcount += 2; q += 2; }
+            else { s.is_lw = true; s.lcount++; q++; }
+        } else if (*q == 'w') { s.is_w = s.is_lw = true; q++; }
+        else if (*q == 'I') {
+            q++;
+            if (q[0] == '6' && q[1] == '4') { s.is_64 = true; q += 2; }
+            else if (q[0] == '3' && q[1] == '2') q += 2;
+        } else if (*q == 'j') { s.is_64 = true; q++; }
+        else if (*q == 'z' || *q == 't' || *q == 'L' || *q == 'T') q++;
+        else break;
+    }
+    s.conv = sizeof(C) == 1 ? (uint32_t)(unsigned char)*q : (uint32_t)*q;
+    return q;
+}
+static inline size_t spec_arg_bytes(const FmtSpec &s)
+{
+    bool is_int = (s.conv == 'd' || s.conv == 'i' || s.conv == 'u' || s.conv == 'o' || s.conv == 'x' || s.conv == 'X');
+    bool takes = is_int || s.conv == 'c' || s.conv == 'C' || s.conv == 's' || s.conv == 'S' || s.conv == 'p' || s.conv == 'n' || s.conv == 'Z';
+    return takes ? ((TT_64 || (is_int && s.is_64)) ? 8u : 4u) : 0u;
+}
 static WINAPI int tt_wvnsprintfW(WCHAR *buf, int cap, const WCHAR *fmt, uint64_t *ap)
 {
     static void *f_slot_; vsnw_t const f = (vsnw_t)tt_cached_builtin(&f_slot_, "msvcrt", "_vsnwprintf");
     if (!buf || !fmt) return -1;
     if (cap < 0) { if (tt_mem_writable(buf, sizeof(WCHAR))) buf[0] = 0; return -1; }
     if (cap == 0) return -1;
-    bool has_narrow_char = false;
-    if (ap) {
-        for (const WCHAR *p = fmt; *p; p++) {
-            if (*p != '%') continue;
-            if (p[1] == '%') { p++; continue; }
-            const WCHAR *q = p + 1;
-            while (*q == '-' || *q == '+' || *q == ' ' || *q == '#' || *q == '0') q++;
-            if (*q == '*') q++; else while (*q >= '0' && *q <= '9') q++;
-            if (*q == '.') { q++; if (*q == '*') q++; else while (*q >= '0' && *q <= '9') q++; }
-            bool is_h = false, is_lw = false;
-            for (;;) {
-                if (*q == 'h') { is_h = true; q++; }
-                else if (*q == 'l' || *q == 'w') { is_lw = true; q++; }
-                else if (*q == 'I') { q++; if ((q[0] == '3' && q[1] == '2') || (q[0] == '6' && q[1] == '4')) q += 2; }
-                else if (*q == 'j' || *q == 'z' || *q == 't' || *q == 'L' || *q == 'T') q++;
-                else break;
-            }
-            if ((*q == 'C' && !is_lw) || (*q == 'c' && is_h)) { has_narrow_char = true; break; }
-            p = *q ? q : q - 1;
-        }
+    bool has_narrow_char = false, has_float = false, has_float_star = false;
+    for (const WCHAR *p = fmt; *p; p++) {
+        if (*p != '%') continue;
+        if (p[1] == '%') { p++; continue; }
+        FmtSpec s;
+        const WCHAR *q = parse_fmt_spec(p + 1, nullptr, s);
+        if (!s.conv) break;
+        if (ap && ((s.conv == 'C' && !s.is_lw) || (s.conv == 'c' && s.is_h))) has_narrow_char = true;
+        else if (is_float_conv(s.conv)) { has_float = true; if (ap && s.stars) has_float_star = true; }
+        p = q;
     }
     int r;
-    if (!has_narrow_char) {
+    if (!has_narrow_char && !has_float) {
         r = f(buf, (size_t)cap, fmt, ap);
     } else {
-        /* wsprintfW/wnsprintfW convert narrow %C/%hc using CP_ACP rather than CRT "C" locale. */
+        /* wsprintfW/wnsprintfW convert narrow %C/%hc using CP_ACP and do not format floating-point specifiers
+         * (Win11 26100 outputs the float conversion char literally without consuming a double argument). */
+        const bool rewrite_args = has_narrow_char || has_float_star;
         const size_t len = tt_wcslen(fmt);
         std::basic_string<WCHAR> fmt2;
         std::vector<uint8_t> args2;
         fmt2.reserve(len + len / 2 + 1);   /* "%C" becomes "%lc" */
-        args2.reserve(256);
+        if (rewrite_args) args2.reserve(256);
         const WCHAR *done = fmt;   /* the format is in fmt2 up to here */
         const uint8_t *src = (const uint8_t *)ap;
         constexpr size_t kSlot = sizeof(void *);
@@ -241,28 +269,17 @@ static WINAPI int tt_wvnsprintfW(WCHAR *buf, int cap, const WCHAR *fmt, uint64_t
         for (const WCHAR *p = fmt; *p; ) {
             if (*p != '%') { p++; continue; }
             if (p[1] == '%') { p += 2; continue; }
-            const WCHAR *q = p + 1;
-            while (*q == '-' || *q == '+' || *q == ' ' || *q == '#' || *q == '0') q++;
-            if (*q == '*') { copy_arg(kSlot); q++; } else while (*q >= '0' && *q <= '9') q++;
-            if (*q == '.') { q++; if (*q == '*') { copy_arg(kSlot); q++; } else while (*q >= '0' && *q <= '9') q++; }
-            const WCHAR *len_start = q;
-            bool is_h = false, is_lw = false, is_64 = false;
-            for (;;) {
-                if (*q == 'h') { is_h = true; q++; }
-                else if (*q == 'l') {
-                    if (q[1] == 'l') { is_64 = true; q += 2; } else { is_lw = true; q++; }
-                } else if (*q == 'w') { is_lw = true; q++; }
-                else if (*q == 'I') {
-                    q++;
-                    if (q[0] == '6' && q[1] == '4') { is_64 = true; q += 2; }
-                    else if (q[0] == '3' && q[1] == '2') q += 2;
-                } else if (*q == 'j') { is_64 = true; q++; }
-                else if (*q == 'z' || *q == 't' || *q == 'L' || *q == 'T') q++;
-                else break;
-            }
-            WCHAR conv = *q;
-            if (!conv) break;
-            if ((conv == 'C' && !is_lw) || (conv == 'c' && is_h && !is_lw)) {
+            const WCHAR *len_start = nullptr;
+            FmtSpec s;
+            const WCHAR *q = parse_fmt_spec(p + 1, &len_start, s);
+            if (!s.conv) break;
+            if (is_float_conv(s.conv)) {
+                if (rewrite_args) src += (size_t)s.stars * kSlot;
+                fmt2.append(done, p);
+                fmt2.push_back((WCHAR)s.conv);
+                done = q + 1;
+            } else if (rewrite_args && ((s.conv == 'C' && !s.is_lw) || (s.conv == 'c' && s.is_h && !s.is_lw))) {
+                for (int i = 0; i < s.stars; i++) copy_arg(kSlot);
                 uint32_t raw = 0;
                 memcpy(&raw, src, sizeof(raw));
                 src += kSlot;
@@ -270,26 +287,19 @@ static WINAPI int tt_wvnsprintfW(WCHAR *buf, int cap, const WCHAR *fmt, uint64_t
                 args2.insert(args2.end(), (const uint8_t *)&wval, (const uint8_t *)&wval + kSlot);
                 fmt2.append(done, len_start).append((const WCHAR *)u"lc", 2);
                 done = q + 1;
-            } else if (conv == 'c' && is_h && is_lw) {
+            } else if (rewrite_args && s.conv == 'c' && s.is_h && s.is_lw) {
+                for (int i = 0; i < s.stars; i++) copy_arg(kSlot);
                 copy_arg(kSlot);
                 fmt2.append(done, len_start).append((const WCHAR *)u"lc", 2);
                 done = q + 1;
-            } else {
-                bool is_flt = (conv == 'e' || conv == 'E' || conv == 'f' || conv == 'F' ||
-                               conv == 'g' || conv == 'G' || conv == 'a' || conv == 'A');
-                bool is_int = (conv == 'd' || conv == 'i' || conv == 'u' || conv == 'o' ||
-                               conv == 'x' || conv == 'X');
-                bool takes_arg = is_flt || is_int || conv == 'c' || conv == 'C' ||
-                                 conv == 's' || conv == 'S' || conv == 'p' || conv == 'n' || conv == 'Z';
-                if (takes_arg) {
-                    size_t arg_sz = (TT_64 || is_flt || (is_int && is_64)) ? 8 : 4;
-                    copy_arg(arg_sz);
-                }
+            } else if (rewrite_args) {
+                for (int i = 0; i < s.stars; i++) copy_arg(kSlot);
+                if (size_t arg_sz = spec_arg_bytes(s)) copy_arg(arg_sz);
             }
             p = q + 1;
         }
         fmt2 += done;
-        r = f(buf, (size_t)cap, fmt2.c_str(), args2.empty() ? ap : (uint64_t *)args2.data());
+        r = f(buf, (size_t)cap, fmt2.c_str(), rewrite_args ? (args2.empty() ? ap : (uint64_t *)args2.data()) : ap);
     }
     if (r < 0 || r >= cap) { buf[cap - 1] = 0; return -1; }
     return r;
@@ -301,44 +311,62 @@ static WINAPI int tt_wvnsprintfA(char *buf, int cap, const char *fmt, uint64_t *
     if (cap < 0) { if (tt_mem_writable(buf, 1)) buf[0] = 0; return -1; }
     if (cap == 0) return -1;
     std::string norm;
+    std::vector<uint8_t> args2;
     const char *use_fmt = fmt;
-    if (strstr(fmt, "ll")) {
-        /* Windows wnsprintfA/ntdll _snprintf treat pairs of 'l' before %s/%S as 64-bit length modifiers (ignored for strings),
-         * so %lls/%lllls stay narrow while %ls/%llls are wide. Strip 'll' pairs on %s/%S when no h/w overrides them. */
+    uint64_t *use_ap = ap;
+    if (strchr(fmt, '%')) {
+        /* Windows wnsprintfA/wsprintfA treat pairs of 'l' before %s/%S as 64-bit length modifiers (ignored for strings)
+         * and do not format floating-point specifiers (outputting the float conversion char literally). */
         const char *done = fmt;   /* the format is in norm up to here */
+        bool has_float_star = false;
         for (const char *p = fmt; *p; ) {
             if (*p != '%') { p++; continue; }
             if (p[1] == '%') { p += 2; continue; }
-            p++;
-            while (*p == '-' || *p == '+' || *p == ' ' || *p == '#' || *p == '0') p++;
-            if (*p == '*') p++; else while (*p >= '0' && *p <= '9') p++;
-            if (*p == '.') { p++; if (*p == '*') p++; else while (*p >= '0' && *p <= '9') p++; }
-            const char *len_start = p;
-            bool has_hw = false;
-            int lcount = 0;
-            for (;;) {
-                if (*p == 'l') { lcount++; p++; }
-                else if (*p == 'h' || *p == 'w') { has_hw = true; p++; }
-                else if (*p == 'I') { p++; if ((p[0] == '3' && p[1] == '2') || (p[0] == '6' && p[1] == '4')) p += 2; }
-                else if (*p == 'j' || *p == 'z' || *p == 't' || *p == 'L' || *p == 'T') p++;
-                else break;
-            }
-            if ((*p == 's' || *p == 'S') && !has_hw && lcount >= 2) {
+            const char *len_start = nullptr;
+            FmtSpec s;
+            const char *q = parse_fmt_spec(p + 1, &len_start, s);
+            if (!s.conv) break;
+            if (is_float_conv(s.conv)) {
+                if (ap && s.stars) has_float_star = true;
+                norm.append(done, p);
+                norm.push_back((char)s.conv);
+                done = q + 1;
+            } else if ((s.conv == 's' || s.conv == 'S') && !s.is_h && !s.is_w && s.lcount >= 2) {
                 norm.append(done, len_start);
-                if (lcount & 1) norm.push_back('l');
-                done = p++;
-            } else if (*p) p++;
+                if (s.lcount & 1) norm.push_back('l');
+                done = q;
+            }
+            p = q + 1;
         }
         if (done != fmt) use_fmt = norm.append(done).c_str();
+        if (has_float_star) {
+            const uint8_t *src = (const uint8_t *)ap;
+            constexpr size_t kSlot = sizeof(void *);
+            auto copy_arg = [&](size_t bytes) { args2.insert(args2.end(), src, src + bytes); src += bytes; };
+            for (const char *p = fmt; *p; ) {
+                if (*p != '%') { p++; continue; }
+                if (p[1] == '%') { p += 2; continue; }
+                FmtSpec s;
+                const char *q = parse_fmt_spec(p + 1, nullptr, s);
+                if (!s.conv) break;
+                if (is_float_conv(s.conv)) src += (size_t)s.stars * kSlot;
+                else {
+                    for (int i = 0; i < s.stars; i++) copy_arg(kSlot);
+                    if (size_t arg_sz = spec_arg_bytes(s)) copy_arg(arg_sz);
+                }
+                p = q + 1;
+            }
+            if (!args2.empty()) use_ap = (uint64_t *)args2.data();
+        }
     }
-    int r = f(buf, (size_t)cap, use_fmt, ap);
+    int r = f(buf, (size_t)cap, use_fmt, use_ap);
     if (r < 0 || r >= cap) { buf[cap - 1] = 0; return -1; }
     return r;
 }
 static CDECL int tt_wnsprintfW(WCHAR *buf, int cap, const WCHAR *fmt, ...) { tt_va_list ap; tt_va_start(ap, fmt); int r = tt_wvnsprintfW(buf, cap, fmt, (uint64_t *)ap); tt_va_end(ap); return r; }
 static CDECL int tt_wnsprintfA(char *buf, int cap, const char *fmt, ...) { tt_va_list ap; tt_va_start(ap, fmt); int r = tt_wvnsprintfA(buf, cap, fmt, (uint64_t *)ap); tt_va_end(ap); return r; }
-static WINAPI int tt_wvsprintfW(WCHAR *buf, const WCHAR *fmt, uint64_t *ap) { if (!buf || !fmt) return 0; int r = tt_wvnsprintfW(buf, 1024, fmt, ap); return r < 0 ? (int)tt_wcslen(buf) : r; }
-static WINAPI int tt_wvsprintfA(char *buf, const char *fmt, uint64_t *ap) { if (!buf || !fmt) return 0; int r = tt_wvnsprintfA(buf, 1024, fmt, ap); if (r >= 0) return r; size_t len = 0; tt_safe_strnlen(buf, 1, 1024, &len); return (int)len; }
+static WINAPI int tt_wvsprintfW(WCHAR *buf, const WCHAR *fmt, uint64_t *ap) { if (!buf || !fmt) return 0; int r = tt_wvnsprintfW(buf, 1025, fmt, ap); return r < 0 ? (int)tt_wcslen(buf) : r; }
+static WINAPI int tt_wvsprintfA(char *buf, const char *fmt, uint64_t *ap) { if (!buf || !fmt) return 0; int r = tt_wvnsprintfA(buf, 1025, fmt, ap); if (r >= 0) return r; size_t len = 0; tt_safe_strnlen(buf, 1, 1025, &len); return (int)len; }
 static CDECL int tt_wsprintfW(WCHAR *buf, const WCHAR *fmt, ...) { tt_va_list ap; tt_va_start(ap, fmt); int r = tt_wvsprintfW(buf, fmt, (uint64_t *)ap); tt_va_end(ap); return r; }
 static CDECL int tt_wsprintfA(char *buf, const char *fmt, ...) { tt_va_list ap; tt_va_start(ap, fmt); int r = tt_wvsprintfA(buf, fmt, (uint64_t *)ap); tt_va_end(ap); return r; }
 

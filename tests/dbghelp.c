@@ -1102,7 +1102,11 @@ static void test_cabinet_roundtrip(
 
             SIZE_T usize = 0;
             SetLastError(0);
-            CHECK(!pDecompress(hd, cbuf, cwritten, NULL, 0, &usize) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && usize == src_len);
+            if (algo & COMPRESS_RAW) {
+                CHECK(!pDecompress(hd, cbuf, cwritten, NULL, 0, &usize) && GetLastError() == ERROR_INVALID_PARAMETER && usize == 0);
+            } else {
+                CHECK(!pDecompress(hd, cbuf, cwritten, NULL, 0, &usize) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && usize == src_len);
+            }
             if (src_len > 1) {
                 BYTE utiny[1];
                 SIZE_T usize2 = 0;
@@ -1159,7 +1163,12 @@ static void test_cabinet_lzms_raw(pfn_CreateCompressor pCreateC, pfn_Compress pC
         src[i] = 0xE8;
         memcpy(src + i + 1, &rel, 4);
     }
-    static const SIZE_T sizes[] = { 0, 1, 2, 3, 17, 18, 100, 4096, 98304 };
+    {
+        SIZE_T c0 = 0x1234;
+        SetLastError(0);
+        CHECK(!pCompress(hc, src, 0, cbuf, big_len * 2 + 64, &c0) && GetLastError() == ERROR_INVALID_PARAMETER && c0 == 0);
+    }
+    static const SIZE_T sizes[] = { 1, 2, 3, 17, 18, 100, 4096, 98304 };
     for (size_t k = 0; k < sizeof(sizes) / sizeof(sizes[0]); k++) {
         SIZE_T n = sizes[k] <= big_len ? sizes[k] : big_len, c = 0, u = 0;
         CHECK(pCompress(hc, src, n, cbuf, big_len * 2 + 64, &c) && c >= 4 && !(c & 1));
@@ -1183,9 +1192,9 @@ static void test_cabinet_lzms_raw(pfn_CreateCompressor pCreateC, pfn_Compress pC
         CHECK(!pDecompress(hd, cbuf, 2, ubuf, n, &u) && GetLastError() == ERROR_BAD_COMPRESSION_BUFFER);
         SetLastError(0);
         CHECK(!pDecompress(hd, big, 64, ubuf, n, &u) && GetLastError() == ERROR_BAD_COMPRESSION_BUFFER);
-        /* a claimed size above the 256 MiB limit fails without allocating it */
+        /* raw LZMS probes writability of the claimed output range (uncapped after 91101443b): ubuf < 1 GiB -> ERROR_NOACCESS */
         SetLastError(0);
-        CHECK(!pDecompress(hd, cbuf, c, ubuf, (SIZE_T)1 << 30, &u) && GetLastError() == ERROR_NOT_ENOUGH_MEMORY);
+        CHECK(!pDecompress(hd, cbuf, c, ubuf, (SIZE_T)1 << 30, &u) && GetLastError() == ERROR_NOACCESS);
         /* bit flips and wrong sizes: success or ERROR_BAD_COMPRESSION_BUFFER, never a crash or hang */
         DWORD rng = 0xC0FFEEu;
         BYTE *fz = (BYTE *)malloc(c);
@@ -1360,8 +1369,19 @@ static void test_cabinet_compress(void)
         };
         for (size_t i = 0; i < sizeof(algos) / sizeof(algos[0]); i++) {
             int is_mszip_raw = (algos[i] == (COMPRESS_ALGORITHM_MSZIP | COMPRESS_RAW));
-            test_cabinet_roundtrip(pCreateC, pCompress, pResetC, pCloseC, pCreateD, pDecompress, pResetD, pCloseD,
-                                   algos[i], small_msg, 0, NULL, is_mszip_raw, 0);
+            /* Win11 26100 (S125-WO-53): 0-byte Compress returns FALSE / ERROR_INVALID_PARAMETER with *CompressedDataSize == 0 */
+            {
+                COMPRESSOR_HANDLE hz = NULL;
+                BYTE zb[64];
+                SIZE_T zsz = 0x1234;
+                CHECK(pCreateC(algos[i], NULL, &hz) && hz != NULL);
+                if (hz) {
+                    SetLastError(0);
+                    CHECK(!pCompress(hz, (PVOID)small_msg, 0, zb, sizeof(zb), &zsz) &&
+                          GetLastError() == ERROR_INVALID_PARAMETER && zsz == 0);
+                    CHECK(pCloseC(hz));
+                }
+            }
             test_cabinet_roundtrip(pCreateC, pCompress, pResetC, pCloseC, pCreateD, pDecompress, pResetD, pCloseD,
                                    algos[i], small_msg, sizeof(small_msg) - 1, NULL, is_mszip_raw, 0);
             test_cabinet_roundtrip(pCreateC, pCompress, pResetC, pCloseC, pCreateD, pDecompress, pResetD, pCloseD,
@@ -1490,24 +1510,25 @@ static void test_cabinet_compress(void)
                       usz_h == 0x10000000);
 
                 /* Raw XPRESS, 15 bytes: a literal, then one match of 0xFFFFFFF3 bytes. A 64-byte buffer gets its first
-                 * 64 bytes and fails; the size query counts without storing (over the 256 MiB cap: no memory) */
+                 * 64 bytes and fails with ERROR_INSUFFICIENT_BUFFER + exact uncapped count 0xFFFFFFF4; NULL output
+                 * on COMPRESS_RAW returns ERROR_INVALID_PARAMETER (Win11 26100 S125-WO-52). */
                 DECOMPRESSOR_HANDLE hxr15 = NULL;
                 CHECK(pCreateD(COMPRESS_ALGORITHM_XPRESS | COMPRESS_RAW, NULL, &hxr15) && hxr15);
                 if (hxr15) {
                     BYTE xp15[15] = { 0xFF, 0xFF, 0xFF, 0x7F, 'A', 0x07, 0x00, 0x0F, 0xFF, 0x00, 0x00, 0xF0, 0xFF, 0xFF, 0xFF };
                     memset(utmp, 0, sizeof(utmp)); usz_h = 0; SetLastError(0);
-                    CHECK(!pDecompress(hxr15, xp15, sizeof(xp15), utmp, sizeof(utmp), &usz_h) && GetLastError() == ERROR_NOT_ENOUGH_MEMORY);
+                    CHECK(!pDecompress(hxr15, xp15, sizeof(xp15), utmp, sizeof(utmp), &usz_h) &&
+                          GetLastError() == ERROR_INSUFFICIENT_BUFFER && usz_h == 0xFFFFFFF4u);
                     CHECK(utmp[0] == 'A' && utmp[63] == 'A');
                     SetLastError(0);
-                    CHECK(!pDecompress(hxr15, xp15, sizeof(xp15), NULL, 0, &usz_h) && GetLastError() == ERROR_NOT_ENOUGH_MEMORY);
-                    /* the same match at 1 MiB: the size query reports 1 + 0x100003 bytes */
+                    CHECK(!pDecompress(hxr15, xp15, sizeof(xp15), NULL, 0, &usz_h) && GetLastError() == ERROR_INVALID_PARAMETER);
+                    /* the same match at 1 MiB: undersized buffer reports 1 + 0x100003 bytes; NULL returns 87 */
                     xp15[11] = 0x00; xp15[12] = 0x00; xp15[13] = 0x10; xp15[14] = 0x00;
                     usz_h = 0; SetLastError(0);
                     CHECK(!pDecompress(hxr15, xp15, sizeof(xp15), utmp, sizeof(utmp), &usz_h) && GetLastError() == ERROR_INSUFFICIENT_BUFFER &&
                           usz_h == 0x100004);
                     usz_h = 0; SetLastError(0);
-                    CHECK(!pDecompress(hxr15, xp15, sizeof(xp15), NULL, 0, &usz_h) && GetLastError() == ERROR_INSUFFICIENT_BUFFER &&
-                          usz_h == 0x100004);
+                    CHECK(!pDecompress(hxr15, xp15, sizeof(xp15), NULL, 0, &usz_h) && GetLastError() == ERROR_INVALID_PARAMETER);
                     /* a 16 MiB scratch buffer with only the pages the output needs committed: raw decode touches
                      * only what it writes, so the reserved tail is never probed */
                     BYTE *scr = (BYTE *)VirtualAlloc(NULL, 16u << 20, MEM_RESERVE, PAGE_READWRITE);
@@ -1557,7 +1578,7 @@ static void test_cabinet_compress(void)
             BYTE garbage[300];
             memset(garbage, 0xFF, sizeof(garbage));
             SetLastError(0);
-            CHECK(!pDecompress(hd, garbage, 0, ubuf, sizeof(ubuf), &usz) && GetLastError() == ERROR_BAD_COMPRESSION_BUFFER);
+            CHECK(!pDecompress(hd, garbage, 0, ubuf, sizeof(ubuf), &usz) && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
             SetLastError(0);
             CHECK(!pDecompress(hd, garbage, sizeof(garbage), ubuf, sizeof(ubuf), &usz) && GetLastError() == ERROR_BAD_COMPRESSION_BUFFER);
 

@@ -1248,7 +1248,10 @@ static CDECL BOOL tt_FCIAddFile(void *hfci, char *pszSourceFile, char *pszFileNa
 
     USHORT comp_kind = (USHORT)(typeCompress & 0x000Fu);
     if (comp_kind != 0 && comp_kind != 1) {
-        fci_set_erf(st, comp_kind == 0x000Fu ? FCIERR_READ_SRC /* Win11 26100 tcompBAD -> 2 */ : FCIERR_BAD_COMPR_TYPE, 0);
+        int oper = comp_kind == 0x000Fu ? FCIERR_READ_SRC /* Win11 26100 tcompBAD -> 2 */
+                 : comp_kind == 3u      ? FCIERR_MCI_FAIL /* Win11 26100 tcompTYPE_LZX -> 8 */
+                 : FCIERR_BAD_COMPR_TYPE;
+        fci_set_erf(st, oper, 0);
         return FALSE;
     }
 
@@ -1755,6 +1758,7 @@ constexpr DWORD COMP_ERR_INVALID_PARAMETER  = 87;
 constexpr DWORD COMP_ERR_INSUFFICIENT_BUF   = 122;
 constexpr DWORD COMP_ERR_BAD_BUFFER         = 605;
 constexpr DWORD COMP_ERR_NOACCESS           = 998;
+constexpr DWORD COMP_ERR_UNSUPPORTED_TYPE   = 1630;
 
 constexpr DWORD COMP_ALG_INVALID     = 0;
 constexpr DWORD COMP_ALG_NULL        = 1;
@@ -2924,13 +2928,17 @@ static WINAPI BOOL tt_SetCompressorInformation(void *CompressorHandle, int Compr
         pthread_mutex_unlock(&obj->cfg_lock);
         return TRUE;
     case COMP_INFO_LEVEL:
+        if (obj->algo != COMP_ALG_XPRESS && obj->algo != COMP_ALG_XPRESS_HUFF) {
+            tt_set_last_error(COMP_ERR_UNSUPPORTED_TYPE);
+            return FALSE;
+        }
         if (val > 1) { tt_set_last_error(COMP_ERR_INVALID_PARAMETER); return FALSE; }
         pthread_mutex_lock(&obj->cfg_lock);
         obj->level = val;
         pthread_mutex_unlock(&obj->cfg_lock);
         return TRUE;
     default:
-        tt_set_last_error(COMP_ERR_INVALID_PARAMETER);
+        tt_set_last_error(COMP_ERR_UNSUPPORTED_TYPE);
         return FALSE;
     }
 }
@@ -2956,13 +2964,17 @@ static WINAPI BOOL tt_QueryCompressorInformation(void *CompressorHandle, int Com
         memcpy(CompressInformation, &val, sizeof(DWORD));
         return TRUE;
     case COMP_INFO_LEVEL:
+        if (obj->algo != COMP_ALG_XPRESS && obj->algo != COMP_ALG_XPRESS_HUFF) {
+            tt_set_last_error(COMP_ERR_UNSUPPORTED_TYPE);
+            return FALSE;
+        }
         pthread_mutex_lock(&obj->cfg_lock);
         val = obj->level;
         pthread_mutex_unlock(&obj->cfg_lock);
         memcpy(CompressInformation, &val, sizeof(DWORD));
         return TRUE;
     default:
-        tt_set_last_error(COMP_ERR_INVALID_PARAMETER);
+        tt_set_last_error(COMP_ERR_UNSUPPORTED_TYPE);
         return FALSE;
     }
 }
@@ -3018,9 +3030,10 @@ static WINAPI BOOL tt_Compress(void *CompressorHandle, const void *UncompressedD
     if (!obj) { tt_set_last_error(COMP_ERR_INVALID_HANDLE); return FALSE; }
     if (!CompressedDataSize) { tt_set_last_error(COMP_ERR_INVALID_PARAMETER); return FALSE; }
     if (!tt_mem_writable(CompressedDataSize, sizeof(SIZE_T))) { tt_set_last_error(COMP_ERR_NOACCESS); return FALSE; }
-    if (UncompressedDataSize > 0 && !UncompressedData) { tt_set_last_error(COMP_ERR_INVALID_PARAMETER); return FALSE; }
+    if (UncompressedDataSize == 0) { *CompressedDataSize = 0; tt_set_last_error(COMP_ERR_INVALID_PARAMETER); return FALSE; }
+    if (!UncompressedData) { tt_set_last_error(COMP_ERR_INVALID_PARAMETER); return FALSE; }
     if (CompressedBufferSize > 0 && !CompressedBuffer) { tt_set_last_error(COMP_ERR_INVALID_PARAMETER); return FALSE; }
-    if (UncompressedDataSize > 0 && !tt_mem_readable(UncompressedData, (size_t)UncompressedDataSize)) {
+    if (!tt_mem_readable(UncompressedData, (size_t)UncompressedDataSize)) {
         tt_set_last_error(COMP_ERR_NOACCESS);
         return FALSE;
     }
@@ -3090,7 +3103,7 @@ static WINAPI BOOL tt_SetDecompressorInformation(void *DecompressorHandle, int C
         tt_set_last_error(COMP_ERR_NOT_SUPPORTED);
         return FALSE;
     default:
-        tt_set_last_error(COMP_ERR_INVALID_PARAMETER);
+        tt_set_last_error(COMP_ERR_UNSUPPORTED_TYPE);
         return FALSE;
     }
 }
@@ -3119,7 +3132,7 @@ static WINAPI BOOL tt_QueryDecompressorInformation(void *DecompressorHandle, int
         tt_set_last_error(COMP_ERR_NOT_SUPPORTED);
         return FALSE;
     default:
-        tt_set_last_error(COMP_ERR_INVALID_PARAMETER);
+        tt_set_last_error(COMP_ERR_UNSUPPORTED_TYPE);
         return FALSE;
     }
 }
@@ -3133,7 +3146,6 @@ static BOOL decompress_body(CompObj *co, const void *CompressedData, SIZE_T Comp
         if (UncompressedBufferSize && !tt_mem_writable(UncompressedBuffer, (size_t)UncompressedBufferSize)) lerr = COMP_ERR_NOACCESS;
         else if (!tt_lzms_decompress((const uint8_t *)CompressedData, (size_t)CompressedDataSize, (uint8_t *)UncompressedBuffer,
                                      (size_t)UncompressedBufferSize)) lerr = COMP_ERR_BAD_BUFFER;
-        else if (!UncompressedBuffer) { *UncompressedDataSize = 0; lerr = COMP_ERR_INSUFFICIENT_BUF; }
         else *UncompressedDataSize = UncompressedBufferSize;
         if (lerr) tt_set_last_error(lerr);
         return !lerr;
@@ -3190,9 +3202,13 @@ static WINAPI BOOL tt_Decompress(void *DecompressorHandle, const void *Compresse
     if (!tt_mem_writable(UncompressedDataSize, sizeof(SIZE_T))) { tt_set_last_error(COMP_ERR_NOACCESS); return FALSE; }
     if (CompressedDataSize > 0 && !CompressedData) { tt_set_last_error(COMP_ERR_INVALID_PARAMETER); return FALSE; }
     if (UncompressedBufferSize > 0 && !UncompressedBuffer) { tt_set_last_error(COMP_ERR_INVALID_PARAMETER); return FALSE; }
-    if (CompressedDataSize == 0) { tt_set_last_error(COMP_ERR_BAD_BUFFER); return FALSE; }
+    if (CompressedDataSize == 0) { tt_set_last_error(COMP_ERR_INSUFFICIENT_BUF); return FALSE; }
     if (!tt_mem_readable(CompressedData, (size_t)CompressedDataSize)) {
         tt_set_last_error(COMP_ERR_NOACCESS);
+        return FALSE;
+    }
+    if (obj->raw && !UncompressedBuffer) {
+        tt_set_last_error(COMP_ERR_INVALID_PARAMETER);
         return FALSE;
     }
 

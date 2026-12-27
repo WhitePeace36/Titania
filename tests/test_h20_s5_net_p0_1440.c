@@ -1434,13 +1434,18 @@ static void test_cabinet_large_io(void)
     void *rdh = NULL;
     CHECK(pCreateD(3u | (1u << 29) /* XPRESS | COMPRESS_RAW */, NULL, &rdh) && rdh, "CreateDecompressor(XPRESS|RAW)");
     if (rdh) {
+        BYTE tiny[1] = {0};
         SIZE_T out_sz = 0;
         SetLastError(0);
-        BOOL ok = pDecomp(rdh, raw, rp, NULL, 0, &out_sz);
+        BOOL ok = pDecomp(rdh, raw, rp, tiny, 1, &out_sz);
         DWORD gle = GetLastError();
         CHECK(!ok && gle == ERROR_INSUFFICIENT_BUFFER && out_sz == (SIZE_T)raw_target,
               "H20-S5-07 Raw XPRESS >256 MiB count-only query expected INSUFFICIENT_BUFFER/%llu, got ok=%d gle=%lu sz=%zu",
               (unsigned long long)raw_target, ok, gle, (size_t)out_sz);
+        SetLastError(0);
+        SIZE_T null_sz = 0x55AA;
+        CHECK(!pDecomp(rdh, raw, rp, NULL, 0, &null_sz) && GetLastError() == ERROR_INVALID_PARAMETER && null_sz == 0x55AA,
+              "S125-OPEN-20 Raw XPRESS NULL output expected INVALID_PARAMETER, got gle=%lu sz=%zu", GetLastError(), (size_t)null_sz);
         pCloseD(rdh);
     }
     free(raw);

@@ -72,7 +72,7 @@ static void format(void)
     A("1 2 3 4 5 6 7 8 9 10 a b", "%d %d %d %d %d %d %d %d %d %d %s %s", 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, "a", "b");
     W(L"q hello 0000beef", L"%C %s %08x", 'q', L"hello", 0xbeef); W(L"100% a|  b|c 12345678901 z", L"100%% %C|%*C|%hc %lld %s", 'a', 3, 'b', 'c', 12345678901LL, L"z");
     W(L"x 1.50 narrow y", L"%C %.*S%s y", 'x', 5, "1.50 narrow", L"narrow"); W(L"C", L"%C", 'C');
-    memset(x, 'y', sizeof x); x[1199] = 0; n = wsprintfA(a, "%lls", x); CHECK(n == 1023 && strlen(a) == 1023, "%d", n); n = wsprintfW(w, L"%C%S", 'x', x); CHECK(n == 1023 && wcslen(w) == 1023, "%d", n);
+    memset(x, 'y', sizeof x); x[1199] = 0; n = wsprintfA(a, "%lls", x); CHECK(n == 1024 && strlen(a) == 1024, "%d", n); n = wsprintfW(w, L"%C%S", 'x', x); CHECK(n == 1024 && wcslen(w) == 1024, "%d", n);
 }
 
 int main(int argc, char **argv)

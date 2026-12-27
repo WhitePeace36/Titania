@@ -17170,3 +17170,7 @@ src/gdi_region.cpp                   ^test_h20_s2_wl_disp_1440\b
 src/gdi_font_emf_ext.cpp             ^test_h20_s2_wl_disp_1440\b
 src/gdi_text.cpp                     ^test_h20_s2_wl_disp_1440\b
 tests/test_h20_s2_wl_disp_1440.c     ^test_h20_s2_wl_disp_1440\b
+# Sweep 125 Wave 2 (S125-OPEN-8, 19, 20, 21)
+src/shlwapi.cpp                      ^test_s125_w2_sh_cab_1440\b
+src/cabinet.cpp                      ^test_s125_w2_sh_cab_1440\b
+tests/test_s125_w2_sh_cab_1440.c     ^test_s125_w2_sh_cab_1440\b
