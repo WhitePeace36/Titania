@@ -983,9 +983,12 @@ static WINAPI GpStatus tt_GdipSetImagePalette(GpImage *img, const UINT *pal)
 /* ================================================================== pixels */
 static WINAPI GpStatus tt_GdipBitmapGetPixel(GpBitmap *b, INT x, INT y, ARGB *c)
 {
-    if (!b || !c || x < 0 || y < 0 || (UINT)x >= b->w || (UINT)y >= b->h) return InvalidParameter;
+    if (!b || !c || x < 0 || y < 0 || (UINT)x >= b->w || (UINT)y >= b->h || !tt_mem_writable(c, sizeof(*c))) return InvalidParameter;
     if (b->locked) return WrongState;
-    return gp_bitmap_read(b, GpRect{ x, y, 1, 1 }, wic_pf_find(GUID_WICPixelFormat32bppBGRA), (BYTE *)c, 4);
+    ARGB px = 0;
+    GpStatus st = gp_bitmap_read(b, GpRect{ x, y, 1, 1 }, wic_pf_find(GUID_WICPixelFormat32bppBGRA), (BYTE *)&px, 4);
+    if (st == Ok && !tt_poke(c, px)) return InvalidParameter;
+    return st;
 }
 static WINAPI GpStatus tt_GdipBitmapSetPixel(GpBitmap *b, INT x, INT y, ARGB c)
 {

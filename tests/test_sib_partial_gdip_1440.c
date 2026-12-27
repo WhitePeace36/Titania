@@ -136,6 +136,8 @@ typedef GpStatus (WINAPI *fn_GdipGetImageRawFormat)(void *, GUID *);
 typedef GpStatus (WINAPI *fn_GdipImageGetFrameDimensionsList)(void *, GUID *, UINT);
 typedef GpStatus (WINAPI *fn_GdipGetImagePaletteSize)(void *, INT *);
 typedef GpStatus (WINAPI *fn_GdipGetImagePalette)(void *, UINT *, INT);
+typedef GpStatus (WINAPI *fn_GdipBitmapSetPixel)(void *, INT, INT, ARGB);
+typedef GpStatus (WINAPI *fn_GdipBitmapGetPixel)(void *, INT, INT, ARGB *);
 typedef GpStatus (WINAPI *fn_GdipGetImageEncodersSize)(UINT *, UINT *);
 typedef GpStatus (WINAPI *fn_GdipGetImageEncoders)(UINT, UINT, void *);
 typedef GpStatus (WINAPI *fn_GdipGetImageDecodersSize)(UINT *, UINT *);
@@ -223,6 +225,8 @@ static void test_gdiplus_core(void)
     fn_GdipImageGetFrameDimensionsList pGetFrameDims = (fn_GdipImageGetFrameDimensionsList)gp("GdipImageGetFrameDimensionsList");
     fn_GdipGetImagePaletteSize pGetPalSize = (fn_GdipGetImagePaletteSize)gp("GdipGetImagePaletteSize");
     fn_GdipGetImagePalette pGetPal = (fn_GdipGetImagePalette)gp("GdipGetImagePalette");
+    fn_GdipBitmapSetPixel pSetPx = (fn_GdipBitmapSetPixel)gp("GdipBitmapSetPixel");
+    fn_GdipBitmapGetPixel pGetPx = (fn_GdipBitmapGetPixel)gp("GdipBitmapGetPixel");
     fn_GdipGetImageEncodersSize pGetEncSz = (fn_GdipGetImageEncodersSize)gp("GdipGetImageEncodersSize");
     fn_GdipGetImageEncoders pGetEnc = (fn_GdipGetImageEncoders)gp("GdipGetImageEncoders");
     fn_GdipGetImageDecodersSize pGetDecSz = (fn_GdipGetImageDecodersSize)gp("GdipGetImageDecodersSize");
@@ -317,6 +321,23 @@ static void test_gdiplus_core(void)
         CALL_NO_AV(pGetDec(cn, cs, bad - 32), st, "GdipGetImageDecoders");
         CHECK(st == InvalidParameter, "GdipGetImageDecoders(%s) = %d", names[bi], st);
         check_guard(bad, 32, 0x2B, "GdipGetImageDecoders");
+    }
+
+    /* GdipBitmapGetPixel on non-zero-alpha PF_32bppPARGB straddling (ARGB *)(bad - 2) */
+    void *pargb = NULL;
+    CHECK(pCreateBmp(4, 4, 0, 0xE200B /* PF_32bppPARGB */, NULL, &pargb) == Ok && pargb != NULL, "CreateBitmap PARGB");
+    if (pargb) {
+        CHECK(pSetPx(pargb, 1, 1, 0x80402010u) == Ok, "SetPixel PARGB");
+        for (int bi = 0; bi < 2; bi++) {
+            BYTE *bad = bads[bi];
+            fill_guard(bad, 2, 0x2C);
+            CALL_NO_AV(pGetPx(pargb, 1, 1, (ARGB *)(bad - 2)), st, "GdipBitmapGetPixel PARGB");
+            CHECK(st == InvalidParameter, "GdipBitmapGetPixel(%s) = %d", names[bi], st);
+            check_guard(bad, 2, 0x2C, "GdipBitmapGetPixel PARGB");
+        }
+        ARGB got_px = 0;
+        CHECK(pGetPx(pargb, 1, 1, &got_px) == Ok && (got_px >> 24) == 0x80u, "positive GdipBitmapGetPixel PARGB got=0x%08x", (unsigned)got_px);
+        pDisposeImg(pargb);
     }
 
     pDisposeImg(bmp);
