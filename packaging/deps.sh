@@ -1,8 +1,8 @@
 #!/bin/sh
 # Everything Titania ships besides itself (`make deps`, the first step of `make all`), installed by `make install` under
 # <libdir>/titania and used before an installed Proton's or the host's copies (src/proton.cpp):
-#   - DXVK built from source at a pinned master commit (after 3.2: the first one that starts the
-#     submission queue threads only after the queue is initialised; no release has that fix yet);
+#   - DXVK 3.2.1 built from source at its release tag (includes the submission queue-thread fix and
+#     D3D9 imported-pointer sync for layered WPF launchers);
 #   - VKD3D-Proton 3.1, the release build (sha256-checked);
 #   - Wine's vkd3d (packaging/vkd3d.sh, LGPL-2.1-or-later): the HLSL compiler behind d3dcompiler (src/d3dcompiler.cpp);
 #   - a minimal FFmpeg for x86_64 and i386 (packaging/ffmpeg.sh, GPL-2.0-or-later with libx264) from the release
@@ -39,8 +39,8 @@
 # The tools of the components still to build are checked first (packaging/prereq.sh): one message with install
 # commands lists all that are missing, before anything is downloaded or built.
 set -eu
-DXVK_VERSION=3.2-git736e80b
-DXVK_COMMIT=736e80bedeb48a74c882fef0f96745eacd694b4e   # master, first commit with the upstream queue-thread fix; its submodules are pinned by it
+DXVK_VERSION=3.2.1
+DXVK_COMMIT=83247ae03db742faee609d31619a86dcdbfe0a3e   # tag v3.2.1; its submodules are pinned by it
 DXVK_URL=https://github.com/doitsujin/dxvk.git
 VKD3D_VERSION=3.1
 VKD3D_URL=https://github.com/HansKristian-Work/vkd3d-proton/releases/download/v$VKD3D_VERSION/vkd3d-proton-$VKD3D_VERSION.tar.zst

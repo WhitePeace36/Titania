@@ -714,10 +714,14 @@ static BOOL update_layered(HWND h, POINT *pt, SIZE *sz, HDC src, POINT *spt, DWO
         }
         if (struct tt_wl_window *wl = __atomic_load_n(&w->wl, __ATOMIC_ACQUIRE); wl && !tt_is_child(w) && !w->wl_parked) {
             if (w->wl_popup) tt_wl_popup_update(wl);
-            else if (!tt_wl_layer_update(wl) && (dw || dh) && !w->minimized) {
-                RECT sr; tt_window_surface_rect(w, &sr);
-                tt_wl_set_app_size(wl, (int)(sr.right - sr.left), (int)(sr.bottom - sr.top),
-                                   (w->style & 0x00040000u /* WS_THICKFRAME */) || w->fullscreen);
+            else if (!tt_wl_layer_update(wl) && !w->minimized) {
+                if (dw || dh) {
+                    RECT sr; tt_window_surface_rect(w, &sr);
+                    tt_wl_set_app_size(wl, (int)(sr.right - sr.left), (int)(sr.bottom - sr.top),
+                                       (w->style & 0x00040000u /* WS_THICKFRAME */) || w->fullscreen);
+                } else {
+                    tt_wl_popup_reposition_children(wl);
+                }
             }
         }
     }

@@ -137,10 +137,12 @@ static void popup_xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
     prepare_background_locked(ww);
     if (!configure_current(ww, x)) { tt_wl_unlock(); return; }
     xdg_surface_ack_configure(x, serial);
+    bool mapped_now = !ww->configured;
     ww->configured = true;
     attach_background(ww);
     sync_gl_children(ww, false);
     wl_surface_commit(ww->surface);
+    if (mapped_now) map_child_popups(ww);
     tt_wl_unlock();
     wl_mark_flush();
 }
@@ -197,32 +199,62 @@ static struct xdg_positioner *popup_positioner(struct tt_wl_window *ww, int *sw_
     xdg_positioner_set_anchor(pos, XDG_POSITIONER_ANCHOR_TOP_LEFT);
     xdg_positioner_set_gravity(pos, XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT);
     if (x != ax || y != ay) xdg_positioner_set_offset(pos, x - ax, y - ay);
-    xdg_positioner_set_constraint_adjustment(pos, XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_X | XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_Y |
-        (ww->grab ? XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_X | XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_Y : 0));
+    uint32_t adj = ww->grab
+        ? (XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_X | XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_Y |
+           XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_X | XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_Y)
+        : (ww->popup_no_input
+            ? (XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_X | XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_Y)
+            : XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_NONE);
+    xdg_positioner_set_constraint_adjustment(pos, adj);
     return pos;
 }
-struct tt_wl_window *tt_wl_create_popup(tt_window *w, struct tt_wl_window *parent, bool grab)
+static bool popup_parent_cycles(struct tt_wl_window *ww, struct tt_wl_window *parent)
+{
+    for (struct tt_wl_window *a = parent; a; a = a->parent)
+        if (a == ww) return true;
+    return false;
+}
+struct tt_wl_window *tt_wl_create_popup(tt_window *w, struct tt_wl_window *parent, bool grab, bool no_input)
 {
     struct tt_wl_window *ww = tt_wl_create_toplevel(w);
     if (!ww) return NULL;   /* no surface (out of memory, no compositor): the callers take w->wl == NULL */
     ww->is_popup = true;
     ww->grab = grab;
+    ww->popup_no_input = no_input;
     ww->decorated = false;
     tt_wl_lock();
-    ww->parent = (parent && parent != ww && parent->win) ? parent : NULL;
+    ww->parent = (parent && parent != ww && parent->win && !popup_parent_cycles(ww, parent)) ? parent : NULL;
     all_popups.push_back(ww);
     tt_wl_unlock();
     return ww;
 }
+bool tt_wl_promote_popup(struct tt_wl_window *ww, struct tt_wl_window *parent)
+{
+    if (!ww || !parent || parent == ww) return false;
+    tt_wl_lock();
+    if (!ww->win || !parent->win || ww->is_popup || ww->shown || ww->xdg || ww->top || ww->layer_surf ||
+        popup_parent_cycles(ww, parent)) {
+        tt_wl_unlock();
+        return false;
+    }
+    ww->is_popup = true;
+    ww->grab = false;
+    ww->popup_no_input = false;
+    ww->decorated = false;
+    ww->parent = parent;
+    ww->owner_ww = NULL;
+    dlg.owned.erase(std::remove(dlg.owned.begin(), dlg.owned.end(), ww), dlg.owned.end());
+    all_popups.push_back(ww);
+    tt_wl_unlock();
+    return true;
+}
 void tt_wl_set_popup_parent(struct tt_wl_window *ww, struct tt_wl_window *parent)
 {
-    if (!ww || !parent || parent == ww) return;
+    if (!ww || parent == ww) return;
     tt_wl_lock();
-    if (ww->is_popup && !ww->shown && parent->win) {
-        bool cycle = false;
-        for (struct tt_wl_window *a = parent; a; a = a->parent)
-            if (a == ww) { cycle = true; break; }
-        if (!cycle) ww->parent = parent;
+    if (ww->is_popup && !ww->shown) {
+        if (!parent) ww->parent = NULL;
+        else if (parent->win && !popup_parent_cycles(ww, parent)) ww->parent = parent;
     }
     tt_wl_unlock();
 }
@@ -238,6 +270,30 @@ static bool should_defer_empty(const struct tt_wl_window *ww)
     if (ww->fullscreen || ww->maximized || ww->cfg_fullscreen || ww->cfg_maximized) return false;
     return window_rect_empty(ww->win);
 }
+static void apply_popup_input_region(struct tt_wl_window *ww)
+{
+    if (!ww->surface) return;
+    if (ww->popup_no_input) {
+        if (struct wl_region *none = wl_compositor_create_region(wl.compositor)) {
+            wl_surface_set_input_region(ww->surface, none);
+            wl_region_destroy(none);
+            ww->input_rects = 0;
+        }
+    } else if (ww->in_on) {
+        send_input_region(ww);
+    }
+}
+static bool ensure_popup_surface(struct tt_wl_window *ww)
+{
+    if (ww->surface) return true;
+    if (!wl.compositor) return false;
+    ww->surface = wl_compositor_create_surface(wl.compositor);
+    if (!ww->surface) return false;
+    wl_surface_set_user_data(ww->surface, ww);
+    if (wl.viewporter) ww->viewport = wp_viewporter_get_viewport(wl.viewporter, ww->surface);
+    apply_popup_input_region(ww);
+    return true;
+}
 static void popup_map(struct tt_wl_window *ww)
 {
     if (!ww || !ww->win || !wl.compositor || !wl.wm_base || ww->popup || ww->xdg) return;
@@ -250,18 +306,7 @@ static void popup_map(struct tt_wl_window *ww)
      * Weston 15 segfaults if get_popup references an unmapped toplevel (Wine user32:menu test_mbs_help). */
     if (!parent_layer && !ww->parent->attached_buf && !ww->parent->vk_surface && !ww->parent->vk_extras) return;
     if (ww->parent->is_popup && !ww->parent->popup) return;
-    if (!ww->surface) {
-        ww->surface = wl_compositor_create_surface(wl.compositor);
-        if (!ww->surface) return;
-        wl_surface_set_user_data(ww->surface, ww);
-        if (wl.viewporter) ww->viewport = wp_viewporter_get_viewport(wl.viewporter, ww->surface);
-    }
-    if (!ww->grab) {   /* tooltips take no input */
-        if (struct wl_region *none = wl_compositor_create_region(wl.compositor)) {
-            wl_surface_set_input_region(ww->surface, none);
-            wl_region_destroy(none);
-        }
-    }
+    if (!ensure_popup_surface(ww)) return;
     ww->geom_w = ww->geom_h = 0;
     ww->xdg = xdg_wm_base_get_xdg_surface(wl.wm_base, ww->surface);
     if (!ww->xdg) return;
@@ -270,6 +315,7 @@ static void popup_map(struct tt_wl_window *ww)
     struct xdg_positioner *pos = popup_positioner(ww, &sw, &sh);
     if (!pos) { xdg_surface_destroy(ww->xdg); ww->xdg = NULL; return; }
     ww->surf_w = sw; ww->surf_h = sh;
+    apply_popup_input_region(ww);   /* after surf_w/surf_h update so scaled parents scale in_rgn accurately */
     ww->repositioned_token = ww->reposition_token;   /* a new popup: its first configure is current */
     if (parent_layer) {
         ww->popup = xdg_surface_get_popup(ww->xdg, NULL, pos);
@@ -309,6 +355,55 @@ static void popup_unmap(struct tt_wl_window *ww)
     if (had_role && ww->surface) { wl_surface_attach(ww->surface, NULL, 0, 0); __atomic_store_n(&ww->attached_buf, (struct wl_buffer *)NULL, __ATOMIC_RELEASE); wl_surface_commit(ww->surface); }
     if (had_role || lost_ptr) update_constraint();
 }
+static bool popup_reposition_locked(struct tt_wl_window *ww)
+{
+    if (!ww || !ww->shown || !ww->popup || !ww->parent || !ww->parent->win) return false;
+    if (xdg_popup_get_version(ww->popup) >= XDG_POPUP_REPOSITION_SINCE_VERSION) {
+        int sw = ww->app_w, sh = ww->app_h;
+        struct xdg_positioner *pos = popup_positioner(ww, &sw, &sh);
+        if (!pos) return false;
+        ww->surf_w = sw; ww->surf_h = sh;
+        xdg_popup_reposition(ww->popup, pos, ++ww->reposition_token);
+        xdg_positioner_destroy(pos);
+        return true;
+    } else if (!ww->grab) {
+        popup_unmap(ww);
+        popup_map(ww);
+        return true;
+    }   /* old compositors: remap non-grabbing popups; grabbing popups keep scaled surf_w/surf_h */
+    return false;
+}
+void tt_wl::map_child_popups(struct tt_wl_window *parent)
+{
+    if (!parent) return;
+    for (size_t i = 0; i < all_popups.size(); i++) {
+        struct tt_wl_window *p = all_popups[i];
+        if (p && p != parent && p->parent == parent && p->want_show && !p->shown && p->win &&
+            !__atomic_load_n(&p->win->dwm_cloaked, __ATOMIC_ACQUIRE))
+            popup_map(p);
+    }
+}
+bool tt_wl::reposition_child_popups_locked(struct tt_wl_window *parent)
+{
+    if (!parent || mapped_popups.empty()) return false;
+    std::vector<struct tt_wl_window *> kids;
+    for (struct tt_wl_window *p : mapped_popups)
+        if (p && p != parent && p->parent == parent && p->shown && p->popup)
+            kids.push_back(p);
+    bool sent = false;
+    for (struct tt_wl_window *p : kids)
+        if (p->parent == parent && p->shown && p->popup)
+            sent |= popup_reposition_locked(p);
+    return sent;
+}
+void tt_wl_popup_reposition_children(struct tt_wl_window *parent)
+{
+    if (!parent || !wl.ok) return;
+    tt_wl_lock();
+    bool sent = reposition_child_popups_locked(parent);
+    tt_wl_unlock();
+    if (sent) flush();
+}
 void tt_wl_popup_update(struct tt_wl_window *ww)
 {
     if (!ww) return;
@@ -324,20 +419,7 @@ void tt_wl_popup_update(struct tt_wl_window *ww)
         ww->surf_w = ww->app_w; ww->surf_h = ww->app_h;
         sent = true;
     } else if (ww->shown && ww->popup && ww->parent && ww->parent->win) {
-        if (xdg_popup_get_version(ww->popup) >= XDG_POPUP_REPOSITION_SINCE_VERSION) {
-            int sw = ww->app_w, sh = ww->app_h;
-            struct xdg_positioner *pos = popup_positioner(ww, &sw, &sh);
-            if (pos) {
-                ww->surf_w = sw; ww->surf_h = sh;
-                xdg_popup_reposition(ww->popup, pos, ++ww->reposition_token);
-                xdg_positioner_destroy(pos);
-                sent = true;
-            }
-        } else if (!ww->grab) {
-            popup_unmap(ww);
-            popup_map(ww);
-            sent = true;
-        }   /* old compositors: remap non-grabbing popups; grabbing popups keep scaled surf_w/surf_h */
+        sent = popup_reposition_locked(ww);
     } else if (!ww->shown && ww->want_show && !empty) {
         ww->surf_w = ww->app_w; ww->surf_h = ww->app_h;
         popup_map(ww);
@@ -511,6 +593,7 @@ static void layer_configure(void *d, struct zwlr_layer_surface_v1 *ls, uint32_t 
     wl_surface_commit(ww->surface);
     bool mapped_now = !ww->configured;
     ww->configured = true;
+    if (mapped_now) map_child_popups(ww);
     bool activated_now = mapped_now && !ww->layer_note && tt_wl_has_runtime_token() && startup_activate(ww);
     tt_wl_unlock();
     wl_mark_flush();
@@ -942,8 +1025,12 @@ void tt_wl_show(struct tt_wl_window *ww, bool show)
     if (want_map == ww->shown) { tt_wl_unlock(); return; }
     TT_TRACE("wayland: %s window %p (%s)\n", want_map ? "show" : "hide", ww->win->hwnd, ww->is_popup ? "popup" : "toplevel");
     if (ww->is_popup) {
-        if (want_map && !ww->shown) popup_map(ww);
-        else if (!want_map && ww->shown) popup_unmap(ww);
+        if (want_map && !ww->shown) {
+            if (ww->parent && !ww->surface) ensure_popup_surface(ww);
+            popup_map(ww);
+        } else if (!want_map && ww->shown) {
+            popup_unmap(ww);
+        }
         tt_wl_unlock();
         flush();
         return;
@@ -1144,6 +1231,7 @@ void tt_wl_set_app_size(struct tt_wl_window *ww, int w, int h, bool resizable)
             attach_background(ww);
             update_constraint(ww);   /* clip region in surface units follows the new floating size; committed right below */
             wl_surface_commit(ww->surface);
+            reposition_child_popups_locked(ww);
         }
     } else if (limits_changed && ww->shown && ww->surface) {
         wl_surface_commit(ww->surface);
@@ -1677,12 +1765,8 @@ void tt_wl::ensure_vk_surface(struct tt_wl_window *ww)
     if (!ww || !ww->win) return;
     if (!ww->is_popup) {
         create_surfaces(ww);
-    } else if (!ww->surface && wl.ok && wl.compositor) {
-        ww->surface = wl_compositor_create_surface(wl.compositor);
-        if (ww->surface) {
-            wl_surface_set_user_data(ww->surface, ww);
-            if (wl.viewporter) ww->viewport = wp_viewporter_get_viewport(wl.viewporter, ww->surface);
-        }
+    } else if (!ww->surface && wl.ok) {
+        ensure_popup_surface(ww);
     }
     if (!ww->surface) return;
     if (!ww->vk_surface && wl.compositor && wl.subcompositor) {

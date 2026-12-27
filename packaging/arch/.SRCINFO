@@ -67,12 +67,12 @@ pkgbase = titania-git
 	options = !lto
 	options = !debug
 	source = titania::git+https://github.com/WhitePeace36/Titania.git
-	source = dxvk::git+https://github.com/doitsujin/dxvk.git#commit=736e80bedeb48a74c882fef0f96745eacd694b4e
+	source = dxvk::git+https://github.com/doitsujin/dxvk.git#commit=83247ae03db742faee609d31619a86dcdbfe0a3e
 	source = mingw-directx-headers::git+https://github.com/Joshua-Ashton/mingw-directx-headers.git#commit=9df86f2341616ef1888ae59919feaa6d4fad693d
 	source = Vulkan-Headers::git+https://github.com/KhronosGroup/Vulkan-Headers.git#commit=6802bb4733b63ed5efd3adb308a6c885ef180ea1
 	source = SPIRV-Headers::git+https://github.com/KhronosGroup/SPIRV-Headers.git#commit=04f10f650d514df88b76d25e83db360142c7b174
 	source = libdisplay-info::git+https://github.com/doitsujin/libdisplay-info.git#commit=e31831929007a7b46c4150a43597a2ba73d0db76
-	source = dxbc-spirv::git+https://github.com/doitsujin/dxbc-spirv.git#commit=ffb2ce3d07acbeebcc0599a6de97c6972a5cea4e
+	source = dxbc-spirv::git+https://github.com/doitsujin/dxbc-spirv.git#commit=2ecf5bc90a18faf8ed54d2e54f5bb973fdfc445f
 	source = https://github.com/HansKristian-Work/vkd3d-proton/releases/download/v3.1/vkd3d-proton-3.1.tar.zst
 	source = https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz
 	source = x264::git+https://code.videolan.org/videolan/x264.git#commit=b35605ace3ddf7c1a5d67a2eb553f034aef41d55
@@ -83,12 +83,12 @@ pkgbase = titania-git
 	source = https://github.com/WinterSnowfall/d7vk/releases/download/v2.4/d7vk-v2.4.zip
 	source = d7vk-LICENSE-321d63a7470582eb3b709c5f007c3ecd12e5d4ef::https://raw.githubusercontent.com/WinterSnowfall/d7vk/321d63a7470582eb3b709c5f007c3ecd12e5d4ef/LICENSE
 	sha256sums = SKIP
-	sha256sums = e740e8f81a38c6089400cc025a89e77b01a382da3904aeaa91be47507d3da88c
+	sha256sums = 08a9c23e1fab157daefcbebecee66707b85e732445590be50a7040f0c32b7f40
 	sha256sums = 021d4102f4ed1ef86a508962c8f550b8f54bf49433a6994cff3a6f4ea992fe13
 	sha256sums = fa3d084a1d3507aefb907f4021c1b3f8f5d2a4415571d20baa1285bd19007f8f
 	sha256sums = c3a970c135f3f65130ee980e9531aa62651b7c2c210cd91e83a0b70b5554de83
 	sha256sums = db770cba741cd5bba0c63174d8f0b5ec75759622b69f78d3a3ff24a1dc0c03ed
-	sha256sums = 7b4e43586a2c838edf0987d629e8f12aa330511da9374449358b56ca7d7e256f
+	sha256sums = fa06485c866d864634ccca5ca7a39b5b4e63a7b3c59c84baa6900b41fea50fef
 	sha256sums = b85ea8219b71093a3924913dd7aae6172333dc0c069983ed510816d67f02120b
 	sha256sums = 1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433
 	sha256sums = e92edc35efe3f8c3effb0c04854de0f8428cc09a218b2062ec3fe44f8ad2aa4e

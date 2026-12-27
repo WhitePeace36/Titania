@@ -226,9 +226,27 @@ void tt_wlhints_enabled_changed(tt_window *w)
     if (!w || tt_is_child(w) || !w->owns_windows || !tt_wl_available()) return;
     u32<BOOL (WINAPI *)(BOOL (WINAPI *)(HWND, LPARAM), LPARAM)>("EnumWindows")(owned_cb, (LPARAM)w);
 }
+static bool is_tooltip_class(const tt_window *w)
+{
+    if (!w || !w->cls) return false;
+    static const char16_t tip[] = u"tooltips_class32";
+    for (size_t i = 0; i < sizeof(tip) / sizeof(tip[0]); i++) {
+        char16_t a = w->cls->name[i], b = tip[i];
+        if (a >= u'A' && a <= u'Z') a = (char16_t)(a + (u'a' - u'A'));
+        if (a != b) return false;
+    }
+    return true;
+}
 void tt_wlhints_owner_changed(tt_window *w)
 {
-    if (w && w->visible) update_owner(w);
+    if (!w) return;
+    if (w->wl_popup && w->wl) {
+        tt_window *o = owner_top(w);
+        struct tt_wl_window *ow = o && o != w ? __atomic_load_n(&o->wl, __ATOMIC_ACQUIRE) : nullptr;
+        tt_wl_set_popup_parent(w->wl, ow);
+        return;
+    }
+    if (w->visible) update_owner(w);
 }
 
 /* ShowWindow is about to map w's toplevel: the first mapping takes the icons (later ones keep the
@@ -236,6 +254,15 @@ void tt_wlhints_owner_changed(tt_window *w)
 void tt_wlhints_before_show(tt_window *w)
 {
     if (w->wl && !tt_wl_icon_known(w->wl)) update_icon(w);
+    if (w->wl_popup && w->wl) {
+        if (w->owner) {
+            tt_window *o = owner_top(w);
+            struct tt_wl_window *ow = o && o != w ? __atomic_load_n(&o->wl, __ATOMIC_ACQUIRE) : nullptr;
+            tt_wl_set_popup_parent(w->wl, ow);
+        } else if (!is_tooltip_class(w)) {
+            tt_wl_set_popup_parent(w->wl, nullptr);
+        }
+    }
     update_owner(w);
     tt_layered_sync_input_region(w);
 }

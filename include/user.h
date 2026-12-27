@@ -355,7 +355,8 @@ void  tt_wl_set_input_region(struct tt_wl_window *ww, const pixman_region32_t *r
 bool  tt_wl_test_compose(struct tt_wl_window *ww, int x, int y, uint32_t *argb, uint32_t *mult, int *input_rects);
 bool  tt_wl_test_hold(struct tt_wl_window *ww, bool hold);           /* test hooks: the compositor holds every GDI buffer */
 uint32_t tt_wl_test_frame_pixel(struct tt_wl_window *ww, int x, int y);   /* a pixel of the frame committed last */
-struct tt_wl_window *tt_wl_create_popup(tt_window *w, struct tt_wl_window *parent, bool grab);   /* menus (grab) and tooltips */
+struct tt_wl_window *tt_wl_create_popup(tt_window *w, struct tt_wl_window *parent, bool grab, bool no_input = false);   /* menus (grab), tooltips (no_input), owned click-through layered popups */
+bool  tt_wl_promote_popup(struct tt_wl_window *ww, struct tt_wl_window *parent);
 void  tt_wl_set_popup_parent(struct tt_wl_window *ww, struct tt_wl_window *parent);
 void  tt_user_bind_popup_parent(HWND h, HWND tool_hwnd);
 bool  tt_wl_begin_grab(struct tt_wl_window *ww, int edges);   /* xdg_toplevel.move (0) / .resize (edges) with the held button's serial */
@@ -375,6 +376,7 @@ HWND  tt_create_window_kind(DWORD ex, LPCWSTR cls, LPCWSTR title, DWORD style, i
 bool  tt_wl_commit_alpha(struct tt_wl_window *ww);   /* a new constant alpha by the compositor alone (false: repaint) */
 int   tt_wl_test_pace(struct tt_wl_window *ww, int op, int64_t *out, int max);   /* test hook: commit pacing state and frame log */
 void  tt_wl_popup_update(struct tt_wl_window *ww);   /* the popup window moved or changed size */
+void  tt_wl_popup_reposition_children(struct tt_wl_window *parent);   /* the owner moved without resizing */
 
 /* backend -> user32 events (called on the Wayland thread) */
 /* sized: the size is the compositor's (maximized, fullscreen, an interactive resize), not the echo of Titania's own;

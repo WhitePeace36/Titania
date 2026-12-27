@@ -1166,7 +1166,7 @@ bool tt_wl_commit_alpha(struct tt_wl_window *ww)
 /* SetWindowRgn: where the window takes pointer input (buffer pixels; NULL: everywhere). Under the lock. */
 void tt_wl::send_input_region(struct tt_wl_window *ww)
 {
-    if (!ww->surface || ww->popup) return;
+    if (!ww->surface || ww->popup_no_input) return;
     int n = 0;
     if (!ww->in_on) wl_surface_set_input_region(ww->surface, NULL);
     else {
@@ -1199,7 +1199,7 @@ void tt_wl_set_input_region(struct tt_wl_window *ww, const pixman_region32_t *rg
     if (ww->in_on) pixman_region32_fini(&ww->in_rgn);
     __atomic_store_n(&ww->in_on, new_on, __ATOMIC_RELEASE);
     if (rgn) { pixman_region32_init(&ww->in_rgn); pixman_region32_copy(&ww->in_rgn, (pixman_region32_t *)rgn); }
-    bool sent = ww->surface && !ww->popup;
+    bool sent = ww->surface && !ww->popup_no_input;
     send_input_region(ww);
     if (sent && ww->configured && ww->shown) wl_surface_commit(ww->surface);
     tt_wl_unlock();
@@ -1911,6 +1911,7 @@ static void owner_mapped(struct tt_wl_window *ww)
 {
     ww->map_gen++;
     for (struct tt_wl_window *c : dlg.owned) if (c->owner_ww == ww) apply_dialog(c);
+    map_child_popups(ww);
 }
 /* under the lock: ww's toplevel is unmapped and destroyed: its children went to its own parent
  * (xdg-shell), then they are left without one while ww is not mapped */
@@ -2489,6 +2490,7 @@ static void xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
     ww->activated = ww->pending_act;
     double s = dpi_scale_locked(ww);
     int prev_app_w = ww->app_w, prev_app_h = ww->app_h;
+    int prev_surf_w = ww->surf_w, prev_surf_h = ww->surf_h;
     int app_surf_w = s > 1.0 ? std::max(1, (int)lround(ww->app_w / s)) : ww->app_w;
     int app_surf_h = s > 1.0 ? std::max(1, (int)lround(ww->app_h / s)) : ww->app_h;
     bool has_pending_size = ww->pending_w > 0 || ww->pending_h > 0;
@@ -2545,6 +2547,7 @@ static void xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
     state_on_configure(ww, ww->pending_fs, ww->pending_max, settled != 0, m_settled);
     bool activated_now = false;
     if (mapped_now) { owner_mapped(ww); activated_now = activate_mapped(ww); }
+    else if (ww->surf_w != prev_surf_w || ww->surf_h != prev_surf_h) reposition_child_popups_locked(ww);
     tt_window *w = ww->win;
     bool fs = ww->cfg_fullscreen, mx = ww->cfg_maximized, act = ww->activated;
     if (__builtin_expect(tt_debug, 0)) {

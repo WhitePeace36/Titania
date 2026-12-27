@@ -18337,3 +18337,10 @@ src/mfreader.cpp                     ^test_mf_d3d11_handoff_1440\b
 src/mftransform.cpp                  ^test_mf_d3d11_handoff_1440\b
 src/mfbuffer.cpp                     ^test_mf_d3d11_handoff_1440\b
 tests/test_mf_d3d11_handoff_1440.c   ^test_mf_d3d11_handoff_1440\b
+src/user32_window.cpp                ^test_dayz_launcher_1440\b
+src/wayland_surface.cpp              ^test_dayz_launcher_1440\b
+src/wayland_popup.cpp                ^test_dayz_launcher_1440\b
+src/user32_ext.cpp                   ^test_dayz_launcher_1440\b
+src/wlhints.cpp                      ^test_dayz_launcher_1440\b
+packaging/deps.sh                    ^test_dayz_launcher_1440\b
+tests/test_dayz_launcher_1440.c      ^test_dayz_launcher_1440\b

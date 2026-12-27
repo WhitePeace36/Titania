@@ -172,7 +172,7 @@ struct tt_wl_window {
     /* xdg_popup (menus, tooltips): its parent and place relative to it; grabbing popups take the input */
     struct xdg_popup *popup;
     struct tt_wl_window *parent;
-    bool is_popup, grab, mapped_parent_fallback;
+    bool is_popup, grab, popup_no_input, mapped_parent_fallback;
     uint32_t reposition_token, repositioned_token;   /* the last reposition asked for, and the last one the compositor applied */
     /* zwlr_layer_surface_v1: unowned tray popup menus positioned at screen coordinates */
     struct zwlr_layer_surface_v1 *layer_surf;
@@ -453,6 +453,8 @@ void ksi_active(void *d, struct zwp_keyboard_shortcuts_inhibitor_v1 *i);
 void ksi_focus_lost(struct tt_wl_window *ww);
 extern int ngrab;
 void owner_gone(struct tt_wl_window *ww);
+void map_child_popups(struct tt_wl_window *parent);
+bool reposition_child_popups_locked(struct tt_wl_window *parent);
 void send_input_region(struct tt_wl_window *ww);
 void own_tearing(struct tt_wl_window *ww, bool mine);
 void pace_attach(struct tt_wl_window *ww);
