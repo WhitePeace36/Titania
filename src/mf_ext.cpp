@@ -5264,6 +5264,7 @@ static WINAPI HRESULT tt_MFCreateSecureBufferAllocator(void **out)
     auto fn = (HRESULT (WINAPI *)(const GUID *, void **))tt_cached_builtin(&s_fn, "mfplat", "MFCreateVideoSampleAllocatorEx");
     return fn ? fn(&tt_mfx_iface::IID_IMFVideoSampleAllocatorEx_mfx, out) : E_NOTIMPL;
 }
+extern HRESULT tt_mf_create_dxgi_buffer(tt::IUnknown *texture, UINT sub, bool bottom_up, IMFMediaBuffer_ **out);
 static WINAPI HRESULT tt_MFCreateStagingSurfaceWrapper(void *a1, void *a2, void **out)
 {
     (void)a2;
@@ -5272,6 +5273,14 @@ static WINAPI HRESULT tt_MFCreateStagingSurfaceWrapper(void *a1, void *a2, void 
     if (!a1) return E_POINTER;
     auto *unk = static_cast<tt::IUnknown *>(a1);
     if (!tt_probe_com_iface(unk, 3, true)) return E_INVALIDARG;
+    /* Delegate real ID3D11Texture2D objects directly to DxgiBuffer so Lock2D/Lock/ContiguousCopy
+     * read and write the actual GPU/staging texture pixels instead of a disconnected shadow buffer. */
+    IMFMediaBuffer_ *dxgi_buf = nullptr;
+    HRESULT dhr = tt_mf_create_dxgi_buffer(unk, 0, false, &dxgi_buf);
+    if (dhr >= 0 && dxgi_buf) {
+        if (!tt_poke(out, static_cast<void *>(dxgi_buf))) { dxgi_buf->Release(); return E_POINTER; }
+        return S_OK;
+    }
     tt_mfx_iface::ID3D11Texture2D_mfx *tex = nullptr;
     HRESULT hr;
     { tt::AppCall app; hr = unk->QueryInterface(StackGuid(tt_mfx_iface::IID_ID3D11Texture2D_mfx), (void **)&tex); }

@@ -6,10 +6,13 @@
 #include "util/stdcall_takes.h"
 #include "util/k32_alloc.h"
 #include "util/locked_copy.h"
+#include "util/com_box.h"
+#include "util/try_shared.h"
 #include "user.h"
 #include "xwindow.h"
 #include "com.h"
 #include <pthread.h>
+#include <memory>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -312,10 +315,21 @@ struct dwm_tether_entry {
     POINT pt;
     int   state;
 };
+struct dwm_tex_ref {
+    void *tex = nullptr;       /* ID3D11Texture2D* (D3D11_RESOURCE_MISC_SHARED), owned ref */
+    explicit dwm_tex_ref(void *t) : tex(t) {}
+    ~dwm_tex_ref() { if (tex) tt::com_release_safe(static_cast<tt::IUnknown *>(tex)); }
+};
 struct dwm_shared_surf {
     HANDLE hbmp = nullptr;
+    std::shared_ptr<dwm_tex_ref> tex;
+    HANDLE hshared = nullptr;  /* global KMT shared handle from IDXGIResource::GetSharedHandle */
     int w = 0, h = 0;
 };
+pthread_mutex_t dwm_d3d_lock = PTHREAD_MUTEX_INITIALIZER;
+void *g_dwm_d3d_dev = nullptr;
+void *g_dwm_d3d_ctx = nullptr;
+bool g_dwm_d3d_failed = false;
 std::unordered_map<DWORD, dwm_tether_entry> g_dwm_tethers;
 std::unordered_map<HWND, void *> g_dwm_swapchains;
 std::unordered_map<HWND, uint64_t> g_dwm_surface_updates;
@@ -336,6 +350,7 @@ extern "C" void tt_dwmapi_ext_window_destroyed(HWND h)
 {
     if (!h || !__atomic_load_n(&g_dwm_hwnd_live, __ATOMIC_ACQUIRE)) return;
     HANDLE old_bmp = nullptr;
+    std::shared_ptr<dwm_tex_ref> old_tex;
     {
         tt::ScopedLock l(dwm_lock);
         for (auto it = thumbs.begin(); it != thumbs.end(); )
@@ -347,10 +362,12 @@ extern "C" void tt_dwmapi_ext_window_destroyed(HWND h)
         auto sit = g_dwm_shared_surfaces.find(h);
         if (sit != g_dwm_shared_surfaces.end()) {
             old_bmp = sit->second.hbmp;
+            old_tex = std::move(sit->second.tex);
             g_dwm_shared_surfaces.erase(sit);
         }
         dwm_sync_hwnd_live_locked();
     }
+    old_tex.reset();
     if (old_bmp) {
         auto pDel = TT_BUILTIN_FN("gdi32", DeleteObject, BOOL, HANDLE);
         if (pDel) pDel(old_bmp);
@@ -431,8 +448,9 @@ static WINAPI LONG tt_DwmpDxgiIsThreadDesktopComposited(BOOL *pfIsComposited)
 
 static WINAPI LONG tt_DwmpEnableDDASupport(void) { return DWM_S_OK; }
 struct LUID_dwm_ { DWORD LowPart; LONG HighPart; };
-static HANDLE dwm_create_window_dib(HWND hwnd, int *out_w, int *out_h)
+static HANDLE dwm_create_window_dib(HWND hwnd, int *out_w, int *out_h, void **out_bits = nullptr)
 {
+    if (out_bits) *out_bits = nullptr;
     RECT rc{ 0, 0, 1, 1 };
     auto pGetRect = TT_BUILTIN_FN("user32", GetWindowRect, BOOL, HWND, RECT *);
     if (pGetRect) pGetRect(hwnd, &rc);
@@ -453,6 +471,7 @@ static HANDLE dwm_create_window_dib(HWND hwnd, int *out_w, int *out_h)
     if (hbmp) {
         if (out_w) *out_w = w;
         if (out_h) *out_h = h;
+        if (out_bits) *out_bits = bits;
     }
     return hbmp;
 }
@@ -477,6 +496,149 @@ static void dwm_blit_window_to_dib(HWND hwnd, HANDLE hbmp, int w, int h)
     }
     pRelDC(hwnd, src);
 }
+static void *dwm_com_slot(void *obj, int slot)
+{
+    void **vt = nullptr;
+    void *fn = nullptr;
+    if (!obj || !tt_peek_ptr(obj, (void **)&vt) || !vt || !tt_peek_ptr(&vt[slot], &fn) || !tt_code_callable(fn))
+        return nullptr;
+    return fn;
+}
+static bool dwm_d3d_ensure(void **out_dev, void **out_ctx)
+{
+    {
+        tt::ScopedLock dl(dwm_d3d_lock);
+        if (g_dwm_d3d_dev && g_dwm_d3d_ctx) {
+            *out_dev = g_dwm_d3d_dev;
+            *out_ctx = g_dwm_d3d_ctx;
+            return true;
+        }
+        if (g_dwm_d3d_failed) return false;
+    }
+    /* Run LoadLibraryW and D3D11CreateDevice off dwm_d3d_lock to avoid loader-lock inversions. */
+    auto pLoad = TT_BUILTIN_FN("kernel32", LoadLibraryW, HMODULE, const WCHAR *);
+    auto pProc = TT_BUILTIN_FN("kernel32", GetProcAddress, void *, HMODULE, const char *);
+    HMODULE d3d11 = (pLoad && pProc) ? pLoad((const WCHAR *)u"d3d11.dll") : nullptr;
+    void *fn = d3d11 ? pProc(d3d11, "D3D11CreateDevice") : nullptr;
+    void *dev = nullptr, *ctx = nullptr;
+    HRESULT hr = E_FAIL;
+    if (fn && tt_code_callable(fn)) {
+        typedef HRESULT (WINAPI *d3d11_create_t)(void *, UINT, HMODULE, UINT, const UINT *, UINT, UINT, void **, UINT *, void **);
+        tt::AppCall app;
+        hr = ((d3d11_create_t)fn)(nullptr, 1u /* D3D_DRIVER_TYPE_HARDWARE */, nullptr, 0x20u /* BGRA_SUPPORT */,
+                                  nullptr, 0u, 7u /* D3D11_SDK_VERSION */, &dev, nullptr, &ctx);
+    }
+    if (hr < 0 || !dev || !ctx) {
+        if (ctx) tt::com_release_safe(static_cast<tt::IUnknown *>(ctx));
+        if (dev) tt::com_release_safe(static_cast<tt::IUnknown *>(dev));
+        tt::ScopedLock dl(dwm_d3d_lock);
+        if (g_dwm_d3d_dev && g_dwm_d3d_ctx) {
+            *out_dev = g_dwm_d3d_dev;
+            *out_ctx = g_dwm_d3d_ctx;
+            return true;
+        }
+        g_dwm_d3d_failed = true;
+        return false;
+    }
+    void *drop_dev = nullptr, *drop_ctx = nullptr;
+    {
+        tt::ScopedLock dl(dwm_d3d_lock);
+        if (g_dwm_d3d_dev && g_dwm_d3d_ctx) {
+            drop_dev = dev;
+            drop_ctx = ctx;
+        } else {
+            g_dwm_d3d_dev = dev;
+            g_dwm_d3d_ctx = ctx;
+        }
+        *out_dev = g_dwm_d3d_dev;
+        *out_ctx = g_dwm_d3d_ctx;
+    }
+    if (drop_ctx) tt::com_release_safe(static_cast<tt::IUnknown *>(drop_ctx));
+    if (drop_dev) tt::com_release_safe(static_cast<tt::IUnknown *>(drop_dev));
+    return true;
+}
+static bool dwm_create_shared_d3d_tex(HWND hwnd, int w, int h, const void *bits, void **out_tex, HANDLE *out_hshared)
+{
+    (void)hwnd;
+    *out_tex = nullptr;
+    *out_hshared = nullptr;
+    if (w <= 0 || h <= 0 || w > 16384 || h > 16384) return false;
+    void *dev = nullptr, *ctx = nullptr;
+    if (!dwm_d3d_ensure(&dev, &ctx)) return false;
+    void *ct2d = dwm_com_slot(dev, 5 /* ID3D11Device::CreateTexture2D */);
+    void *flush = dwm_com_slot(ctx, 111 /* ID3D11DeviceContext::Flush */);
+    if (!ct2d) return false;
+    struct { UINT w, h, mips, arr, fmt, cnt, qual, usage, bind, cpu, misc; } td = {
+        (UINT)w, (UINT)h, 1u, 1u, 87u /* DXGI_FORMAT_B8G8R8A8_UNORM */, 1u, 0u,
+        0u /* DEFAULT */, 0x28u /* SHADER_RESOURCE | RENDER_TARGET */, 0u, 0x2u /* D3D11_RESOURCE_MISC_SHARED */
+    };
+    struct { const void *pSysMem; UINT SysMemPitch; UINT SysMemSlicePitch; } init = {
+        bits, (UINT)w * 4u, (UINT)w * (UINT)h * 4u
+    };
+    void *tex = nullptr;
+    HRESULT hr = E_FAIL;
+    {
+        tt::ScopedLock dl(dwm_d3d_lock);
+        {
+            tt::AppCall app;
+            typedef HRESULT (WINAPI *ct_t)(void *, const void *, const void *, void **);
+            hr = ((ct_t)ct2d)(dev, &td, bits ? &init : nullptr, &tex);
+        }
+        if (hr >= 0 && tex && flush) {
+            tt::AppCall app;
+            ((void (WINAPI *)(void *))flush)(ctx);
+        }
+    }
+    if (hr < 0 || !tex) return false;
+    static const GUID kIID_IDXGIResource = { 0x035f3ab4, 0x482e, 0x4e50, { 0xb4, 0x1f, 0x8a, 0x7f, 0x8b, 0xd8, 0x96, 0x0b } };
+    void *qi = dwm_com_slot(tex, 0);
+    void *dxgi_res = nullptr;
+    hr = E_FAIL;
+    if (qi) {
+        tt::AppCall app;
+        hr = ((HRESULT (WINAPI *)(void *, const GUID *, void **))qi)(tex, &kIID_IDXGIResource, &dxgi_res);
+    }
+    HANDLE hsh = nullptr;
+    if (hr >= 0 && dxgi_res) {
+        void *gsh = dwm_com_slot(dxgi_res, 8 /* IDXGIResource::GetSharedHandle */);
+        if (gsh) {
+            tt::AppCall app;
+            hr = ((HRESULT (WINAPI *)(void *, HANDLE *))gsh)(dxgi_res, &hsh);
+        } else hr = E_FAIL;
+        tt::com_release_safe(static_cast<tt::IUnknown *>(dxgi_res));
+    }
+    if (hr < 0 || !hsh) {
+        tt::com_release_safe(static_cast<tt::IUnknown *>(tex));
+        return false;
+    }
+    *out_tex = tex;
+    *out_hshared = hsh;
+    return true;
+}
+static void dwm_upload_window_to_tex(HWND hwnd, void *tex, int w, int h)
+{
+    if (!hwnd || !tex || w <= 0 || h <= 0) return;
+    int bw = 0, bh = 0;
+    void *bits = nullptr;
+    HANDLE tmp = dwm_create_window_dib(hwnd, &bw, &bh, &bits);
+    if (!tmp) return;
+    if (bits && bw == w && bh == h) {
+        dwm_blit_window_to_dib(hwnd, tmp, w, h);
+        tt::ScopedLock dl(dwm_d3d_lock);
+        if (g_dwm_d3d_ctx) {
+            void *upd = dwm_com_slot(g_dwm_d3d_ctx, 48 /* ID3D11DeviceContext::UpdateSubresource */);
+            void *flush = dwm_com_slot(g_dwm_d3d_ctx, 111 /* ID3D11DeviceContext::Flush */);
+            if (upd) {
+                tt::AppCall app;
+                typedef void (WINAPI *upd_t)(void *, void *, UINT, const void *, const void *, UINT, UINT);
+                ((upd_t)upd)(g_dwm_d3d_ctx, tex, 0u, nullptr, bits, (UINT)w * 4u, (UINT)w * (UINT)h * 4u);
+                if (flush) ((void (WINAPI *)(void *))flush)(g_dwm_d3d_ctx);
+            }
+        }
+    }
+    auto pDel = TT_BUILTIN_FN("gdi32", DeleteObject, BOOL, HANDLE);
+    if (pDel) pDel(tmp);
+}
 static WINAPI LONG tt_DwmpDxGetWindowSharedSurface(HWND hwnd, LUID_dwm_ adapterLuid, HANDLE hMonitor, DWORD dwFlags, DWORD *pFmt, HANDLE *phSurface, ULONGLONG *pUpdateId)
 {
     (void)adapterLuid; (void)hMonitor; (void)dwFlags;
@@ -488,53 +650,72 @@ static WINAPI LONG tt_DwmpDxGetWindowSharedSurface(HWND hwnd, LUID_dwm_ adapterL
     if (pFmt) *pFmt = 0;
     if (!hwnd || !dwm_is_window(hwnd)) return DWM_E_INVALIDARG;
 
-    HANDLE hbmp = nullptr;
+    HANDLE hsurf = nullptr;
     int w = 0, h = 0;
     uint64_t upd = 0;
     {
         tt::ScopedLock l(dwm_lock);
         auto it = g_dwm_shared_surfaces.find(hwnd);
-        if (it != g_dwm_shared_surfaces.end() && it->second.hbmp) {
-            hbmp = it->second.hbmp;
+        if (it != g_dwm_shared_surfaces.end()) {
+            hsurf = it->second.hshared ? it->second.hshared : it->second.hbmp;
             w = it->second.w;
             h = it->second.h;
         }
         auto uit = g_dwm_surface_updates.find(hwnd);
         if (uit != g_dwm_surface_updates.end()) upd = uit->second;
     }
-    if (!hbmp) {
-        HANDLE fresh = dwm_create_window_dib(hwnd, &w, &h);
-        if (!fresh) return (LONG)E_OUTOFMEMORY;
-        dwm_blit_window_to_dib(hwnd, fresh, w, h);
-        HANDLE discard = nullptr;
+    if (!hsurf) {
+        void *bits = nullptr;
+        HANDLE fresh_bmp = dwm_create_window_dib(hwnd, &w, &h, &bits);
+        if (!fresh_bmp) return (LONG)E_OUTOFMEMORY;
+        dwm_blit_window_to_dib(hwnd, fresh_bmp, w, h);
+        void *fresh_tex_raw = nullptr;
+        HANDLE fresh_shared = nullptr;
+        std::shared_ptr<dwm_tex_ref> fresh_tex;
+        if (dwm_create_shared_d3d_tex(hwnd, w, h, bits, &fresh_tex_raw, &fresh_shared)) {
+            fresh_tex = tt::try_make_shared<dwm_tex_ref>(fresh_tex_raw);
+            if (!fresh_tex) {
+                tt::com_release_safe(static_cast<tt::IUnknown *>(fresh_tex_raw));
+                fresh_shared = nullptr;
+            } else {
+                auto pDel = TT_BUILTIN_FN("gdi32", DeleteObject, BOOL, HANDLE);
+                if (pDel) pDel(fresh_bmp);
+                fresh_bmp = nullptr;
+            }
+        }
+        HANDLE discard_bmp = nullptr;
+        std::shared_ptr<dwm_tex_ref> discard_tex;
         {
             tt::ScopedLock l(dwm_lock);
             if (!dwm_is_window(hwnd)) {
-                discard = fresh;
+                discard_bmp = fresh_bmp;
+                discard_tex = std::move(fresh_tex);
             } else {
                 auto &slot = g_dwm_shared_surfaces[hwnd];
-                if (slot.hbmp) {
-                    discard = fresh;
-                    hbmp = slot.hbmp;
+                if (slot.hshared || slot.hbmp) {
+                    discard_bmp = fresh_bmp;
+                    discard_tex = std::move(fresh_tex);
+                    hsurf = slot.hshared ? slot.hshared : slot.hbmp;
                     auto uit2 = g_dwm_surface_updates.find(hwnd);
                     upd = (uit2 != g_dwm_surface_updates.end()) ? uit2->second : 1u;
                 } else {
-                    slot = { fresh, w, h };
-                    hbmp = fresh;
+                    slot = { fresh_bmp, std::move(fresh_tex), fresh_shared, w, h };
+                    hsurf = fresh_shared ? fresh_shared : fresh_bmp;
                     if (!g_dwm_surface_updates.count(hwnd)) g_dwm_surface_updates[hwnd] = 1u;
                     upd = g_dwm_surface_updates[hwnd];
                     dwm_sync_hwnd_live_locked();
                 }
             }
         }
-        if (discard) {
+        discard_tex.reset();
+        if (discard_bmp) {
             auto pDel = TT_BUILTIN_FN("gdi32", DeleteObject, BOOL, HANDLE);
-            if (pDel) pDel(discard);
-            if (!hbmp) return DWM_E_INVALIDARG;
+            if (pDel) pDel(discard_bmp);
         }
+        if (!hsurf) return DWM_E_INVALIDARG;
     }
     if (pFmt) *pFmt = 87u; /* DXGI_FORMAT_B8G8R8A8_UNORM */
-    *phSurface = hbmp;
+    *phSurface = hsurf;
     if (pUpdateId) *pUpdateId = upd ? upd : 1u;
     return DWM_S_OK;
 }
@@ -574,19 +755,22 @@ static WINAPI LONG tt_DwmpDxUpdateWindowRedirectionBltSurface(HWND hwnd, void *a
     (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7; (void)a8; (void)a9;
     if (!hwnd || !dwm_is_window(hwnd)) return DWM_E_INVALIDARG;
     HANDLE hbmp = nullptr;
+    std::shared_ptr<dwm_tex_ref> tex_ref;
     int w = 0, h = 0;
     {
         tt::ScopedLock l(dwm_lock);
         auto it = g_dwm_shared_surfaces.find(hwnd);
         if (it != g_dwm_shared_surfaces.end()) {
             hbmp = it->second.hbmp;
+            tex_ref = it->second.tex;
             w = it->second.w;
             h = it->second.h;
         }
         g_dwm_surface_updates[hwnd]++;
         dwm_sync_hwnd_live_locked();
     }
-    if (hbmp) dwm_blit_window_to_dib(hwnd, hbmp, w, h);
+    if (tex_ref && tex_ref->tex) dwm_upload_window_to_tex(hwnd, tex_ref->tex, w, h);
+    else if (hbmp) dwm_blit_window_to_dib(hwnd, hbmp, w, h);
     return DWM_S_OK;
 }
 static WINAPI LONG tt_DwmpRenderFlick(DWORD dwFlickAction, DWORD dwFlags, DWORD dwPtPacked)

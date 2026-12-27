@@ -130,9 +130,11 @@ constexpr int DCOMP_SURFACE_HANDLE_KIND = 0x44435348;   /* "DCSH": TT_OBJ_CUSTOM
 constexpr DWORD COMPOSITIONOBJECT_READ_ = 0x0001;
 constexpr DWORD COMPOSITIONOBJECT_WRITE_ = 0x0002;
 constexpr DWORD COMPOSITIONOBJECT_ALL_ACCESS_ = COMPOSITIONOBJECT_READ_ | COMPOSITIONOBJECT_WRITE_;
+struct SwapChain;
 struct DcompSurfaceHandleState {
     DWORD access;
     uint64_t id;
+    SwapChain *sc = nullptr;   /* guarded by Lock */
 };
 uint64_t next_surface_handle_id = 1;
 
@@ -458,6 +460,11 @@ struct IDCompEffectBlob : tt::IUnknown {
     virtual SIZE_T WINAPI GetBufferSize() = 0;
 };
 
+struct IDXGIFactoryMedia_ : tt::IUnknown {
+    virtual HRESULT WINAPI CreateSwapChainForCompositionSurfaceHandle(tt::IUnknown *dev, HANDLE hSurface, const SwapDesc1 *desc, void *output, void **out) = 0;
+    virtual HRESULT WINAPI CreateDecodeSwapChainForCompositionSurfaceHandle(tt::IUnknown *dev, HANDLE hSurface, const void *desc, void *yuv, void *output, void **out) = 0;
+};
+
 } // namespace tt_dcomp_com
 
 namespace {
@@ -768,6 +775,7 @@ struct SwapChain final : IDXGISwapChain4_ {
     int latency_debt = 0;     /* under Lock: permits owed after SetMaximumFrameLatency decrease */
     int64_t gone[3] = {}; UINT unseen = 0;   /* under lock: the refreshes that take the last three presents no window showed */
     D12 *d12 = NULL;          /* made with a D3D12 command queue (dev, back, front: NULL) */
+    DcompSurfaceHandleState *bound_handle = NULL;   /* guarded by Lock: bound via IDXGIFactoryMedia */
     struct PrivBox {
         LONG refs = 1;
         tt::IUnknown *u;
@@ -795,6 +803,13 @@ struct SwapChain final : IDXGISwapChain4_ {
     {
         LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
         if (!r) {
+            {
+                Lock l;
+                if (bound_handle) {
+                    if (bound_handle->sc == this) bound_handle->sc = NULL;
+                    bound_handle = NULL;
+                }
+            }
             dcomp_live_unreg(static_cast<IDXGISwapChain4_ *>(this), &refs);
             for (Priv &p : priv) if (p.u) p.u->unpin();
             if (d12) d12_free(d12);
@@ -1469,8 +1484,99 @@ HRESULT d12_resize(SwapChain *sc, UINT count, UINT w, UINT h, UINT fmt, UINT fla
     return S_OK;
 }
 typedef HRESULT (WINAPI *create_for_composition_t)(void *, tt::IUnknown *, const SwapDesc1 *, void *, void **);
+typedef HRESULT (WINAPI *factory_qi_t)(void *, const GUID &, void **);
 create_for_composition_t dxvk_create_for_composition;   /* DXVK's own entry (for devices that are not D3D11) */
-enum { FAC_CreateSwapChainForComposition = 24 };
+factory_qi_t dxvk_factory_qi;
+enum { FAC_QueryInterface = 0, FAC_CreateSwapChainForComposition = 24 };
+TT_GUID(IID_IDXGIFactoryMedia, 0x41e7d1f2, 0xa591, 0x4f7b, 0xa2, 0xe5, 0xfa, 0x9c, 0x84, 0x3e, 0x1c, 0x12);
+HRESULT WINAPI hk_create_for_composition(void *factory, tt::IUnknown *device, const SwapDesc1 *d, void *output, void **out);
+static void safe_rel(void *o);
+struct FactoryMedia final : IDXGIFactoryMedia_ {
+    LONG refs = 1;
+    void *factory;
+    explicit FactoryMedia(void *f) : factory(f) { ref(f); }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
+        if (!r) { void *f = factory; delete this; if (f) { tt::AppCall app; rel(f); } }
+        return (ULONG)r;
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = NULL;
+        GUID gid;
+        if (!dcomp_read_ref(iid, &gid)) return E_POINTER;
+        if (gid == IID_IDXGIFactoryMedia) {
+            AddRef();
+            *out = static_cast<IDXGIFactoryMedia_ *>(this);
+            return S_OK;
+        }
+        /* Delegate IID_IUnknown and all other interfaces to the wrapped DXGI factory for COM identity. */
+        factory_qi_t q = __atomic_load_n(&dxvk_factory_qi, __ATOMIC_ACQUIRE);
+        if (!q || !factory) return E_NOINTERFACE;
+        tt::AppCall app;
+        return q(factory, iid, out);
+    }
+    HRESULT WINAPI CreateSwapChainForCompositionSurfaceHandle(tt::IUnknown *device, HANDLE hSurface, const SwapDesc1 *d, void *output, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return DXGI_ERROR_INVALID_CALL_;
+        *out = NULL;
+        tt::Ref obj;
+        DcompSurfaceHandleState *st = NULL;
+        if (hSurface) {
+            obj = tt::handle(hSurface, TT_OBJ_CUSTOM);
+            if (!obj || obj->u.custom.kind != DCOMP_SURFACE_HANDLE_KIND || !obj->u.custom.data)
+                return (HRESULT)0x80070006;   /* E_HANDLE */
+            st = (DcompSurfaceHandleState *)obj->u.custom.data;
+            if (!(st->access & COMPOSITIONOBJECT_WRITE_)) return E_ACCESSDENIED_;
+        }
+        void *sc_out = NULL;
+        HRESULT hr = hk_create_for_composition(factory, device, d, output, &sc_out);
+        if (hr >= 0 && st && sc_out) {
+            SwapChain *sc = as_swapchain_ref(static_cast<tt::IUnknown *>(sc_out));
+            if (sc) {
+                {
+                    Lock l;
+                    if (st->sc && st->sc != sc && st->sc->bound_handle == st) st->sc->bound_handle = NULL;
+                    if (sc->bound_handle && sc->bound_handle != st && sc->bound_handle->sc == sc) sc->bound_handle->sc = NULL;
+                    st->sc = sc;
+                    sc->bound_handle = st;
+                }
+                sc->Release();
+            }
+        }
+        if (hr >= 0 && sc_out && !tt_poke(out, sc_out)) {
+            safe_rel(sc_out);
+            return E_INVALIDARG;
+        }
+        return hr;
+    }
+    HRESULT WINAPI CreateDecodeSwapChainForCompositionSurfaceHandle(tt::IUnknown *, HANDLE, const void *, void *, void *, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = NULL;
+        return E_NOTIMPL;
+    }
+};
+HRESULT WINAPI hk_factory_qi(void *factory, const GUID &iid, void **out)
+{
+    GUID gid;
+    if (dcomp_read_ref(iid, &gid) && gid == IID_IDXGIFactoryMedia) {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = NULL;
+        FactoryMedia *fm = new (std::nothrow) FactoryMedia(factory);
+        if (!fm) return E_OUTOFMEMORY;
+        if (!tt_poke(out, static_cast<void *>(static_cast<IDXGIFactoryMedia_ *>(fm)))) {
+            fm->Release();
+            return E_POINTER;
+        }
+        return S_OK;
+    }
+    factory_qi_t q = __atomic_load_n(&dxvk_factory_qi, __ATOMIC_ACQUIRE);
+    return q ? q(factory, iid, out) : E_NOINTERFACE;
+}
 HRESULT WINAPI hk_create_for_composition(void *factory, tt::IUnknown *device, const SwapDesc1 *d, void *output, void **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return DXGI_ERROR_INVALID_CALL_;
@@ -1548,10 +1654,14 @@ void install_factory_hook(void)
     }
     if (hr < 0 || !f) { TT_TRACE("dcomp: no IDXGIFactory2: composition swapchains are DXGI's\n"); return; }
     void **vt = NULL;
-    void *fn = NULL;
-    if (!tt_peek_ptr(f, (void **)&vt) || !vt || !tt_peek_ptr(&vt[FAC_CreateSwapChainForComposition], &fn)) { safe_rel(f); return; }
-    bool own_factory = tt::with_module_by_addr(create, [vt, fn](tt_module *dm) {
-        return dm && tt::find_module_by_addr_locked(vt) == dm && tt::find_module_by_addr_locked(fn) == dm;
+    void *fn = NULL, *qfn = NULL;
+    if (!tt_peek_ptr(f, (void **)&vt) || !vt ||
+        !tt_peek_ptr(&vt[FAC_CreateSwapChainForComposition], &fn) ||
+        !tt_peek_ptr(&vt[FAC_QueryInterface], &qfn)) { safe_rel(f); return; }
+    bool own_factory = tt::with_module_by_addr(create, [vt, fn, qfn](tt_module *dm) {
+        return dm && tt::find_module_by_addr_locked(vt) == dm &&
+               tt::find_module_by_addr_locked(fn) == dm &&
+               tt::find_module_by_addr_locked(qfn) == dm;
     });
     if (own_factory) {
         DWORD old = 0;
@@ -1563,6 +1673,12 @@ void install_factory_hook(void)
             tt_poke<true>(&vt[FAC_CreateSwapChainForComposition], (void *)hk_create_for_composition);
             k32_vprot(&vt[FAC_CreateSwapChainForComposition], sizeof(void *), old, &old);
             TT_TRACE("dcomp: composition swapchains made here (dxgi factory vtable %p)\n", (void *)vt);
+        }
+        if (!dxvk_factory_qi && tt_peek_ptr(&vt[FAC_QueryInterface], &cur) && cur == qfn &&
+            k32_vprot(&vt[FAC_QueryInterface], sizeof(void *), 0x04 /* PAGE_READWRITE */, &old)) {
+            __atomic_store_n(&dxvk_factory_qi, (factory_qi_t)qfn, __ATOMIC_RELEASE);
+            tt_poke<true>(&vt[FAC_QueryInterface], (void *)hk_factory_qi);
+            k32_vprot(&vt[FAC_QueryInterface], sizeof(void *), old, &old);
         }
     } else TT_TRACE("dcomp: the DXGI factory is not dxgi.dll's own: composition swapchains are its own\n");
     safe_rel(f);
@@ -2813,7 +2929,7 @@ struct Visual final : Obj<IDCompVisual, DCompKind::Visual> {
     int opacity_mode = -1, backface = -1;   /* -1: the parent's */
     bool has_clip = false; RectF clip = {};
     RectClip *clipobj = NULL;
-    tt::IUnknown *content = NULL; bool content_sc = false, content_handle = false;   /* a composition swapchain, surface, or surface handle */
+    tt::IUnknown *content = NULL; bool content_sc = false, content_handle = false, content_sh = false;   /* a composition swapchain, surface, or surface handle */
     Visual *parent = NULL;
     std::vector<Visual *> kids;   /* bottom to top; each holds a reference */
     Visual *transform_parent = NULL;          /* non-owning; cleared on destroy */
@@ -2929,7 +3045,7 @@ struct Node {
     bool multiply, hide_back;    /* DCOMPOSITION_OPACITY_MODE_MULTIPLY, DCOMPOSITION_BACKFACE_VISIBILITY_HIDDEN */
     bool visible, has_clip; float clip[12];   /* as RectClip::v */
     float opacity;
-    tt::IUnknown *content; bool content_sc, content_handle;   /* as Visual's; referenced */
+    tt::IUnknown *content; bool content_sc, content_handle, content_sh;   /* as Visual's; referenced */
     /* in the target (place): the transform, whether it shows its back, the bounds of the clips on the way and those that
      * are more than their bounds (Scene::cuts), the layer it is in (-1: the target) and its opacity there (0: nothing shown) */
     Hom g; bool back; RECT cut; int cuts[max_cuts], ncuts; int layer; float alpha;
@@ -2944,6 +3060,18 @@ struct Source {
     struct { M44 m; int xform; bool ident; } t[3];   /* the visual's transform, its effect's, IDCompositionVisual3's, applied in this order; xform: Scene::xforms, -1: m */
     Val ox, oy, opacity, fade /* the effect group's */, clip[12];
 };
+/* caller holds Lock */
+static SwapChain *node_swapchain_locked(const Node &n)
+{
+    if (!n.content) return NULL;
+    if (n.content_sc) return static_cast<SwapChain *>(static_cast<IDXGISwapChain4_ *>(n.content));
+    if (n.content_sh) {
+        SurfaceHandleContent *hc = static_cast<SurfaceHandleContent *>(n.content);
+        if (hc->obj && hc->obj->u.custom.kind == DCOMP_SURFACE_HANDLE_KIND && hc->obj->u.custom.data)
+            return static_cast<DcompSurfaceHandleState *>(hc->obj->u.custom.data)->sc;
+    }
+    return NULL;
+}
 struct Scene {
     std::vector<Node> nodes; std::vector<Cut> cuts; std::vector<Layer> layers;   /* layers: parents before their children */
     std::vector<Frozen> xforms; std::vector<Source> sources;   /* of the animated nodes, empty: none is */
@@ -2952,7 +3080,15 @@ struct Scene {
     Scene(Scene &&o) : Scene() { *this = std::move(o); }
     Scene &operator=(Scene &&o) { std::swap(nodes, o.nodes); std::swap(cuts, o.cuts); std::swap(layers, o.layers); std::swap(xforms, o.xforms); std::swap(sources, o.sources); std::swap(next, o.next); return *this; }
     ~Scene() { for (Node &n : nodes) if (n.content) n.content->Release(); }
-    bool shows(void *content) const { for (const Node &n : nodes) if (n.content == content) return true; return false; }
+    bool shows(void *content) const
+    {
+        for (const Node &n : nodes) {
+            if (n.content == content) return true;
+            if (SwapChain *sc = node_swapchain_locked(n))
+                if (static_cast<void *>(static_cast<IDXGISwapChain4_ *>(sc)) == content) return true;
+        }
+        return false;
+    }
 };
 struct Item { void *tex; Hom m; RECT cut; int cuts[max_cuts]; int ncuts; int layer; float opacity; bool opaque; UINT w, h; };   /* tex referenced; clips copied by value so compose runs off-lock */
 struct TargetJunk {
@@ -3123,13 +3259,14 @@ HRESULT WINAPI Visual::SetClipO(tt::IUnknown *c)
 HRESULT WINAPI Visual::SetContent(tt::IUnknown *c)
 {
     tt::IUnknown *nc = NULL;
-    bool sc = false, sh = false;
+    bool sc = false, sh = false, surf_h = false;
     if (c) {
         if (Surface *s = as_surface_ref(c, core)) {
             nc = static_cast<IDCompVirtualSurface *>(s);
         } else if (SurfaceHandleContent *hc = as_surface_handle_ref(c, core)) {
             nc = static_cast<tt::IUnknown *>(hc);
             sh = true;
+            surf_h = true;
         } else if (HwndSurfaceContent *hs = as_hwnd_surface_ref(c, core)) {
             nc = static_cast<tt::IUnknown *>(hs);
             sh = true;
@@ -3150,6 +3287,7 @@ HRESULT WINAPI Visual::SetContent(tt::IUnknown *c)
             content = nc;
             content_sc = sc;
             content_handle = sh;
+            content_sh = surf_h;
             touch();
         }
     }
@@ -3311,7 +3449,7 @@ void snapshot(Scene &s, Visual *v, int parent, uint64_t id, Begin &begin, int de
     n.transform_parent = -1;
     n.visible = v->visible;
     n.has_clip = v->has_clip || v->clipobj;
-    n.content = v->content; n.content_sc = v->content_sc; n.content_handle = v->content_handle;
+    n.content = v->content; n.content_sc = v->content_sc; n.content_handle = v->content_handle; n.content_sh = v->content_sh;
     if (n.content) n.content->AddRef();
     bool moves = false;
     auto take = [&](Val &to, Val &from) { if (from.c) { from.start(begin.get()); moves = true; } to = from; };
@@ -3436,9 +3574,8 @@ void collect(const Scene &s, std::vector<Item> &out, void **dev, bool *busy)
         bool opaque = false;
         Hom m = n.g;
         UINT w = 0, h = 0;
-        if (n.content_sc) {
-            SwapChain *sc = static_cast<SwapChain *>(static_cast<IDXGISwapChain4_ *>(n.content));
-            if (sc && __atomic_load_n(&sc->presents, __ATOMIC_RELAXED) && !sc->d12) {   /* nothing presented yet: nothing shown (D3D12: presented by d12_present) */
+        if (SwapChain *sc = node_swapchain_locked(n)) {
+            if (__atomic_load_n(&sc->presents, __ATOMIC_RELAXED) && !sc->d12) {   /* nothing presented yet: nothing shown (D3D12: presented by d12_present) */
                 tex = sc->front; d = sc->dev;
                 opaque = sc->desc.alpha != 1 /* PREMULTIPLIED */;
                 w = sc->src_w; h = sc->src_h;
@@ -3500,9 +3637,9 @@ void *Target::device() const
     void *d = chain_dev;
     for (size_t i = 0; !d && i < scene.nodes.size(); i++) {
         const Node &n = scene.nodes[i];
-        if (!n.content || n.content_handle) continue;
-        if (!n.content_sc) d = static_cast<Surface *>(static_cast<IDCompVirtualSurface *>(n.content))->d3d;
-        else d = static_cast<SwapChain *>(static_cast<IDXGISwapChain4_ *>(n.content))->dev;   /* (D3D12: none) */
+        if (!n.content) continue;
+        if (SwapChain *sc = node_swapchain_locked(n)) d = sc->dev;   /* (D3D12: none) */
+        else if (!n.content_handle) d = static_cast<Surface *>(static_cast<IDCompVirtualSurface *>(n.content))->d3d;
     }
     ref(d);
     return d;
@@ -4181,7 +4318,7 @@ HRESULT d12_present(SwapChain *sc, UINT sync, UINT flags)
         tt::IUnknown *me = static_cast<IDXGISwapChain4_ *>(sc);
         for (Target *t : targets) {   /* where a target shows it: its offset there (translations only, see D12); animated: as of now */
             if (t->scene.next != never && t->scene.shows(me)) advance(t->scene, next_frame());
-            for (const Node &n : t->scene.nodes) if (n.content == me && n.alpha > 0) { h = t->hwnd; topmost = t->topmost; fx = n.g.m[2][0] / n.g.m[2][2]; fy = n.g.m[2][1] / n.g.m[2][2]; break; }
+            for (const Node &n : t->scene.nodes) if ((n.content == me || node_swapchain_locked(n) == sc) && n.alpha > 0) { h = t->hwnd; topmost = t->topmost; fx = n.g.m[2][0] / n.g.m[2][2]; fy = n.g.m[2][1] / n.g.m[2][2]; break; }
             if (h) break;
         }
         tt_window *w = h ? tt_window_get(h) : NULL;
@@ -4648,15 +4785,28 @@ static WINAPI HRESULT tt_DCompositionCreateSurfaceHandle(DWORD desiredAccess, vo
         sa_p = &sa;
         if (sa_own.check(sa_p) != 0) return E_INVALIDARG;
     }
+    const char *env = getenv("TITANIA_DCOMP");
+    if (!env || strcmp(env, "0")) factory_hook();
     DcompSurfaceHandleState *st = new (std::nothrow) DcompSurfaceHandleState {
-        desiredAccess, __atomic_fetch_add(&next_surface_handle_id, 1, __ATOMIC_RELAXED)
+        desiredAccess, __atomic_fetch_add(&next_surface_handle_id, 1, __ATOMIC_RELAXED), nullptr
     };
     if (!st) return E_OUTOFMEMORY;
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
     if (!o) { delete st; return E_OUTOFMEMORY; }
     o->u.custom.kind = DCOMP_SURFACE_HANDLE_KIND;
     o->u.custom.data = st;
-    o->u.custom.destroy = [](void *p) { delete (DcompSurfaceHandleState *)p; };
+    o->u.custom.destroy = [](void *p) {
+        auto *s = (DcompSurfaceHandleState *)p;
+        if (!s) return;
+        {
+            Lock l;
+            if (s->sc) {
+                if (s->sc->bound_handle == s) s->sc->bound_handle = NULL;
+                s->sc = NULL;
+            }
+        }
+        delete s;
+    };
     if (sa_p) tt_object_created(o, sa_p);   /* (its snapshotted descriptor) */
     HANDLE h = tt_handle_alloc_sa(o, sa_p);
     if (!h) { tt_object_release(o); return E_OUTOFMEMORY; }

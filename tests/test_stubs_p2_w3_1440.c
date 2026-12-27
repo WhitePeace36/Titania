@@ -1166,9 +1166,11 @@ static void test_dwmapi_shared_surface(void)
     if (hw) {
         CHECK(pGetShared(hw, luid, NULL, 0, &fmt, NULL, &upd1) == (LONG)E_INVALIDARG, "GetWindowSharedSurface NULL phSurface");
         LONG hr = pGetShared(hw, luid, NULL, 0, &fmt, &hsurf, &upd1);
-        CHECK(hr == S_OK && fmt == 87 /* DXGI_FORMAT_B8G8R8A8_UNORM */ && hsurf != NULL && GetObjectType(hsurf) == OBJ_BITMAP,
-              "DwmpDxGetWindowSharedSurface hr=0x%lx fmt=%lu hsurf=%p type=%lu",
-              (unsigned long)hr, (unsigned long)fmt, hsurf, (unsigned long)(hsurf ? GetObjectType(hsurf) : 0));
+        int is_kmt = (((ULONG_PTR)hsurf & 0x80000000u) != 0);
+        int is_bmp = (hsurf != NULL && GetObjectType(hsurf) == OBJ_BITMAP);
+        CHECK(hr == S_OK && fmt == 87 /* DXGI_FORMAT_B8G8R8A8_UNORM */ && hsurf != NULL && (is_kmt || is_bmp),
+              "DwmpDxGetWindowSharedSurface hr=0x%lx fmt=%lu hsurf=%p kmt=%d bmp=%d",
+              (unsigned long)hr, (unsigned long)fmt, hsurf, is_kmt, is_bmp);
 
         hr = pUpdRedir(hw, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
         CHECK(hr == S_OK, "DwmpDxUpdateWindowRedirectionBltSurface hr=0x%lx", (unsigned long)hr);

@@ -1042,6 +1042,22 @@ static inline void kmt_futex_wait_priv(uint32_t *word, uint32_t val)
     tt_nosuspend_leave();
 }
 
+static inline long kmt_futex_wait_priv_abs_mono(uint32_t *word, uint32_t val, const struct timespec *abs_mono)
+{
+#ifdef SYS_futex_time64
+    long nr = (abs_mono && sizeof(abs_mono->tv_sec) > sizeof(long)) ? SYS_futex_time64 : SYS_futex;
+#else
+    long nr = SYS_futex;
+#endif
+    tt_nosuspend_enter();
+    tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    long r = syscall(nr, word, abs_mono ? FUTEX_WAIT_BITSET_PRIVATE : FUTEX_WAIT_PRIVATE,
+                     val, abs_mono, nullptr, abs_mono ? FUTEX_BITSET_MATCH_ANY : 0);
+    __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+    tt_nosuspend_leave();
+    return r;
+}
+
 static inline void kmt_wake_priv_seq(uint32_t *seq)
 {
     uint32_t cur = __atomic_load_n(seq, __ATOMIC_SEQ_CST);
@@ -2572,7 +2588,7 @@ static WINAPI NTSTATUS tt_D3DKMTOpenAdapterFromLuid(void *p)
     memcpy(&d, p, sizeof d);
     std::vector<tt_display_adapter> adapters;
     int idx = kmt_find_adapter_by_luid(d.AdapterLuid.LowPart, d.AdapterLuid.HighPart, nullptr, &adapters);
-    if (idx < 0) return KMT_STATUS_NOT_FOUND;
+    if (idx < 0) return KMT_STATUS_INVALID_PARAMETER;
     UINT h = kmt_open_adapter_entry(adapters, (size_t)idx);
     if (!h) return KMT_STATUS_NO_MEMORY;
     d.hAdapter = h;
@@ -4489,19 +4505,16 @@ static WINAPI NTSTATUS tt_D3DKMTOpenSynchronizationObject(void *p)
         }
     }
     if (!obj) {
+        /* Never fabricate an unlinked kmt_sync_obj from legacy .kmt_gsync_* files (live global syncs
+         * are fetched via kmt_fetch_remote_global with real fence_shm_fd/sem_fd); only reap dead files. */
         char dir[64];
         if (kmt_gsync_dir(dir, sizeof dir)) {
             char path[128];
             snprintf(path, sizeof path, "%s/.kmt_gsync_%08x", dir, d.hSharedHandle);
             kmt_gsync_rec rec = {};
-            if (kmt_gsync_read(path, &rec) && rec.type >= KMT_SYNC_MUTEX && rec.type <= KMT_SYNC_PERIODIC_MONITORED_FENCE) {
-                if (tt_proc_alive((pid_t)rec.pid, rec.proc_start)) {
-                    obj = tt::try_make_shared<kmt_sync_obj>();
-                    if (!obj) return KMT_STATUS_NO_MEMORY;
-                    obj->type = rec.type;
-                    obj->shared = true;
-                    obj->global_handle = d.hSharedHandle;
-                } else kmt_gsync_unlink(path, rec.pid, rec.proc_start);
+            if (kmt_gsync_read(path, &rec) && rec.type >= KMT_SYNC_MUTEX && rec.type <= KMT_SYNC_PERIODIC_MONITORED_FENCE &&
+                !tt_proc_alive((pid_t)rec.pid, rec.proc_start)) {
+                kmt_gsync_unlink(path, rec.pid, rec.proc_start);
             }
         }
     }
@@ -6302,6 +6315,7 @@ static WINAPI NTSTATUS tt_D3DKMTShareObjects(UINT count, const UINT *objects, vo
 }
 
 static constexpr UINT KMT_ESCAPE_UPDATE_RESOURCE_DATA = 0x80000000u;
+static constexpr UINT KMT_ESCAPE_UPDATE_SWAPCHAIN_RECT = 0x80000001u;
 
 static WINAPI NTSTATUS tt_D3DKMTEscape(void *p)
 {
@@ -6310,6 +6324,23 @@ static WINAPI NTSTATUS tt_D3DKMTEscape(void *p)
     if (!kmt_probe_read(p, sizeof(KMT_ESCAPE), &pst)) return pst;
     KMT_ESCAPE d;
     if (!tt_peek_copy(&d, p, sizeof d)) return KMT_STATUS_ACCESS_VIOLATION;
+    if (d.Type == KMT_ESCAPE_UPDATE_SWAPCHAIN_RECT) {
+        /* Wine/DXVK swapchain rect escape: 16B RECT payload, hContext = HWND. */
+        if (d.PrivateDriverDataSize != sizeof(RECT) || !d.pPrivateDriverData || !d.hContext)
+            return KMT_STATUS_INVALID_PARAMETER;
+        if (!kmt_probe_read(d.pPrivateDriverData, sizeof(RECT), &pst)) return pst;
+        RECT rc;
+        if (!tt_peek_copy(&rc, d.pPrivateDriverData, sizeof rc)) return KMT_STATUS_ACCESS_VIOLATION;
+        tt_window *w = tt_window_get((HWND)(uintptr_t)d.hContext);
+        if (!w || w->destroyed) return KMT_STATUS_INVALID_PARAMETER;
+        if (d.hDevice) {
+            kmt_state *st = kmt();
+            if (!st) return KMT_STATUS_NO_MEMORY;
+            tt::ScopedRdLock l(st->lock);
+            if (!find_device_locked(st, d.hDevice)) return KMT_STATUS_INVALID_PARAMETER;
+        }
+        return KMT_STATUS_SUCCESS;
+    }
     if (d.Type != KMT_ESCAPE_UPDATE_RESOURCE_DATA) return KMT_STATUS_INVALID_PARAMETER;
     if (d.PrivateDriverDataSize && !d.pPrivateDriverData) return KMT_STATUS_INVALID_PARAMETER;
     if (!d.hContext) return KMT_STATUS_INVALID_PARAMETER;
@@ -7199,35 +7230,209 @@ void tt_kmt_release_vk_memory_kmt(UINT global_kmt)
     if (git != st->global_resources.end() && git->second.expired()) st->global_resources.erase(git);
 }
 
+std::shared_ptr<kmt_sync_obj> tt_kmt_sync_create_sw(uint64_t initial_value, bool is_timeline = true)
+{
+    auto sync = tt::try_make_shared<kmt_sync_obj>();
+    if (!sync) return nullptr;
+    sync->type = is_timeline ? KMT_SYNC_MONITORED_FENCE : KMT_SYNC_FENCE;
+    sync->shared = true;
+    sync->sw_sem = true;
+    sync->fence_value = initial_value;
+    sync->shm = kmt_fence_map_create(initial_value);
+    if (!sync->shm || !kmt_fence_watch_add(sync->shm)) return nullptr;
+    return sync;
+}
+
+uint64_t tt_kmt_sync_get_value(const std::shared_ptr<kmt_sync_obj> &sync)
+{
+    return sync ? __atomic_load_n(sync->fence(), __ATOMIC_ACQUIRE) : 0ull;
+}
+
+void tt_kmt_sync_signal(const std::shared_ptr<kmt_sync_obj> &sync, uint64_t value, bool allow_rewind)
+{
+    if (!sync) return;
+    kmt_state *st = kmt();
+    if (!st) return;
+    UINT64 *fv = sync->fence();
+    if (allow_rewind) {
+        __atomic_store_n(fv, value, __ATOMIC_SEQ_CST);
+    } else {
+        UINT64 cur = __atomic_load_n(fv, __ATOMIC_ACQUIRE);
+        while (value > cur && !__atomic_compare_exchange_n(fv, &cur, value, false, __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE)) {}
+        if (value <= cur) __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    }
+    std::vector<tt_object *> to_signal, to_release;
+    uint32_t w = __atomic_load_n(&st->wait_entering, __ATOMIC_SEQ_CST) |
+                 __atomic_load_n(&st->async_waiters_n, __ATOMIC_ACQUIRE) |
+                 __atomic_load_n(&st->sync_waiters, __ATOMIC_SEQ_CST);
+    if (w) {
+        tt::ScopedLock l(st->sync_lock);
+        if (!st->async_waiters.empty()) kmt_eval_async_waiters_locked(st, to_signal, to_release);
+        if (__atomic_load_n(&st->sync_waiters, __ATOMIC_ACQUIRE) > 0) pthread_cond_broadcast(&st->sync_cond);
+    }
+    kmt_sync_wake_single(sync.get());
+    if (sync->shm) kmt_fence_shm_bump(sync->shm->p);
+    for (tt_object *ev : to_signal) { tt_event_set(ev); tt_object_release(ev); }
+    for (tt_object *ev : to_release) tt_object_release(ev);
+}
+
+int tt_kmt_sync_wait(const std::shared_ptr<kmt_sync_obj> *syncs, const uint64_t *values, uint32_t count,
+                     bool wait_any, uint64_t timeout_ns, bool consume_binary)
+{
+    if (!count) return 0;
+    if (!syncs || !values) return -1;
+    for (uint32_t i = 0; i < count; i++) if (!syncs[i]) return -1;
+
+    auto try_meet = [&]() -> bool {
+        if (consume_binary && count == 1 && !wait_any &&
+            syncs[0]->type != KMT_SYNC_MONITORED_FENCE && syncs[0]->type != KMT_SYNC_PERIODIC_MONITORED_FENCE) {
+            UINT64 *fv = syncs[0]->fence();
+            UINT64 cur = __atomic_load_n(fv, __ATOMIC_ACQUIRE);
+            while (cur >= values[0]) {
+                if (__atomic_compare_exchange_n(fv, &cur, 0ull, false, __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE))
+                    return true;
+            }
+            return false;
+        }
+        return kmt_sync_condition_met(syncs, values, count, wait_any);
+    };
+
+    if (try_meet()) return 0;
+    if (timeout_ns == 0) return 1;
+
+    bool has_deadline = (timeout_ns != UINT64_MAX);
+    struct timespec deadline = {};
+    if (has_deadline) {
+        struct timespec now = {};
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        uint64_t add_sec = timeout_ns / 1000000000ull;
+        uint64_t add_nsec = timeout_ns % 1000000000ull;
+        uint64_t nsec = (uint64_t)now.tv_nsec + add_nsec;
+        if (nsec >= 1000000000ull) { nsec -= 1000000000ull; add_sec++; }
+        constexpr uint64_t max_sec = sizeof(time_t) >= 8 ? (uint64_t)(INT64_MAX / 2) : (uint64_t)(INT32_MAX / 2);
+        if (add_sec > max_sec || now.tv_sec < 0 || (uint64_t)now.tv_sec > max_sec - add_sec) {
+            has_deadline = false;
+        } else {
+            deadline.tv_sec = (time_t)((uint64_t)now.tv_sec + add_sec);
+            deadline.tv_nsec = (long)nsec;
+        }
+    }
+
+    kmt_state *st = kmt();
+    if (!st) return -1;
+
+    if (count == 1) {
+        kmt_sync_obj *o = syncs[0].get();
+        struct ShmWaiterGuard : tt_unwind_entry {
+            uint32_t *cnt;
+            static void drop(void *p) { if (p) __atomic_sub_fetch((uint32_t *)p, 1u, __ATOMIC_SEQ_CST); }
+            explicit ShmWaiterGuard(uint32_t *c) : tt_unwind_entry(nullptr, drop), cnt(c) {
+                if (cnt) {
+                    tt_nosuspend_enter();
+                    __atomic_add_fetch(cnt, 1u, __ATOMIC_SEQ_CST);
+                    if (at < sizeof tt_unwind_locks.e / sizeof *tt_unwind_locks.e) tt_unwind_locks.e[at].obj = cnt;
+                    tt_nosuspend_leave();
+                }
+            }
+            ~ShmWaiterGuard() {
+                if (cnt) {
+                    tt_nosuspend_enter();
+                    if (at < tt_unwind_locks.n) tt_unwind_locks.n = at;
+                    __atomic_sub_fetch(cnt, 1u, __ATOMIC_SEQ_CST);
+                    tt_nosuspend_leave();
+                }
+            }
+        } shm_guard{ o->shm ? &st->single_shm_waiters : nullptr };
+        if (o->shm && __atomic_load_n(&st->fence_watch_idle, __ATOMIC_SEQ_CST)) {
+            tt::ScopedLock l(st->sync_lock);
+            kmt_fence_watch_need_locked(st, syncs, 1);
+        }
+        uint32_t *wseq = o->wake_seq_ptr();
+        for (;;) {
+            if (try_meet()) return 0;
+            uint32_t seq = __atomic_load_n(wseq, __ATOMIC_SEQ_CST);
+            if (!(seq & 1u)) {
+                if (!__atomic_compare_exchange_n(wseq, &seq, seq | 1u, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) continue;
+                seq |= 1u;
+            }
+            if (try_meet()) return 0;
+            long r = kmt_futex_wait_priv_abs_mono(wseq, seq, has_deadline ? &deadline : nullptr);
+            if (r < 0) {
+                if (errno == ETIMEDOUT) return try_meet() ? 0 : 1;
+                if (errno == EINVAL) return -1;
+            }
+        }
+    }
+
+    tt::ScopedLock l(st->sync_lock);
+    struct SyncWaitGuard : tt_unwind_entry {
+        uint32_t *cnt;
+        static void drop(void *p) { if (p) __atomic_sub_fetch((uint32_t *)p, 1u, __ATOMIC_SEQ_CST); }
+        explicit SyncWaitGuard(uint32_t *c) : tt_unwind_entry(c, drop), cnt(c) { __atomic_add_fetch(cnt, 1u, __ATOMIC_SEQ_CST); }
+        ~SyncWaitGuard() {
+            tt_nosuspend_enter();
+            if (at < tt_unwind_locks.n) tt_unwind_locks.n = at;
+            __atomic_sub_fetch(cnt, 1u, __ATOMIC_SEQ_CST);
+            tt_nosuspend_leave();
+        }
+    } sw(&st->sync_waiters);
+    for (;;) {
+        if (try_meet()) return 0;
+        kmt_fence_watch_need_locked(st, syncs, count);
+        if (has_deadline) {
+            int rc = pthread_cond_clockwait(&st->sync_cond, &st->sync_lock, CLOCK_MONOTONIC, &deadline);
+            if (rc == ETIMEDOUT) return try_meet() ? 0 : 1;
+            if (rc == EINVAL) return -1;
+        } else {
+            pthread_cond_wait(&st->sync_cond, &st->sync_lock);
+        }
+    }
+}
+
 bool tt_kmt_export_vk_semaphore_sd(int fd, bool nt_handle, const WCHAR *name, DWORD access, bool inherit,
                                    const BYTE *sd_raw, size_t sd_len, HANDLE *out_handle, UINT *out_global_kmt,
-                                   bool sw_sem = false, uint64_t initial_value = 0)
+                                   bool sw_sem = false, uint64_t initial_value = 0,
+                                   std::shared_ptr<kmt_sync_obj> *out_sync = nullptr,
+                                   const std::shared_ptr<kmt_sync_obj> &existing_sync = nullptr,
+                                   bool is_timeline = true)
 {
     if (out_global_kmt) *out_global_kmt = 0;
-    if (fd < 0 || !out_handle) {
+    if (out_sync) out_sync->reset();
+    if ((!sw_sem && fd < 0) || !out_handle) {
         if (fd >= 0) close(fd);
         return false;
     }
-    auto sync = tt::try_make_shared<kmt_sync_obj>();
-    if (!sync) {
-        close(fd);
-        return false;
-    }
-    sync->type = KMT_SYNC_MONITORED_FENCE;
-    sync->shared = true;
-    sync->nt_shared = nt_handle;
-    sync->sem_fd = fd; /* owned by sync; closed automatically by ~kmt_sync_obj on any error */
-    sync->sw_sem = sw_sem;
-    sync->fence_value = initial_value;
-    if (sw_sem) {
-        sync->shm = kmt_fence_map_create(initial_value);
-        if (!sync->shm || !kmt_fence_watch_add(sync->shm)) return false;
+    std::shared_ptr<kmt_sync_obj> sync = existing_sync;
+    if (sync) {
+        if (fd >= 0) close(fd);
+        sync->shared = true;
+        if (nt_handle) sync->nt_shared = true;
+        sync->sw_sem = sync->sw_sem || sw_sem;
+    } else {
+        sync = tt::try_make_shared<kmt_sync_obj>();
+        if (!sync) {
+            if (fd >= 0) close(fd);
+            return false;
+        }
+        sync->type = is_timeline ? KMT_SYNC_MONITORED_FENCE : KMT_SYNC_FENCE;
+        sync->shared = true;
+        sync->nt_shared = nt_handle;
+        sync->sem_fd = fd; /* owned by sync; closed automatically by ~kmt_sync_obj on any error */
+        sync->sw_sem = sw_sem;
+        sync->fence_value = initial_value;
+        if (sw_sem) {
+            sync->shm = kmt_fence_map_create(initial_value);
+            if (!sync->shm || !kmt_fence_watch_add(sync->shm)) return false;
+        }
     }
 
     if (nt_handle) {
+        std::shared_ptr<kmt_sync_obj> keep = out_sync ? sync : nullptr;
         kmt_nt_bundle *bundle = new (std::nothrow) kmt_nt_bundle{ nullptr, nullptr, std::move(sync), nullptr };
         if (!bundle) return false;
-        return kmt_create_nt_bundle_handle(bundle, name, access, inherit, out_handle, sd_raw, sd_len);
+        if (!kmt_create_nt_bundle_handle(bundle, name, access, inherit, out_handle, sd_raw, sd_len)) return false;
+        if (out_sync) *out_sync = std::move(keep);
+        return true;
     }
 
     kmt_state *st = kmt();
@@ -7236,10 +7441,11 @@ bool tt_kmt_export_vk_semaphore_sd(int fd, bool nt_handle, const WCHAR *name, DW
     if (!h_global) return false;
     {
         tt::ScopedWrLock l(st->lock);
-        sync->global_handle = h_global;
+        if (!sync->global_handle) sync->global_handle = h_global;
         st->global_syncs[h_global] = sync;
-        st->vk_kmt_syncs[h_global] = std::move(sync);
+        st->vk_kmt_syncs[h_global] = sync;
     }
+    if (out_sync) *out_sync = std::move(sync);
     *out_handle = (HANDLE)(uintptr_t)h_global;
     if (out_global_kmt) *out_global_kmt = h_global;
     return true;
@@ -7250,32 +7456,43 @@ bool tt_kmt_export_vk_semaphore(int fd, bool nt_handle, const WCHAR *name, DWORD
     return tt_kmt_export_vk_semaphore_sd(fd, nt_handle, name, access, inherit, nullptr, 0, out_handle, out_global_kmt);
 }
 
-static int kmt_dup_sync_sem_fd(const std::shared_ptr<kmt_sync_obj> &sync, bool *out_sw_sem)
+static bool kmt_resolve_sync_sem(const std::shared_ptr<kmt_sync_obj> &sync, int *out_fd, bool *out_sw_sem,
+                                 std::shared_ptr<kmt_sync_obj> *out_sync, bool *out_is_timeline)
 {
-    if (!sync) return -1;
-    if (sync->sem_fd >= 0) {
+    if (!sync) return false;
+    if (out_is_timeline)
+        *out_is_timeline = (sync->type == KMT_SYNC_MONITORED_FENCE || sync->type == KMT_SYNC_PERIODIC_MONITORED_FENCE);
+    if (sync->sem_fd >= 0 && !sync->sw_sem) {
         int fd = kmt_dup_cloexec(sync->sem_fd);
-        if (fd >= 0 && out_sw_sem) *out_sw_sem = sync->sw_sem;
-        return fd;
+        if (fd < 0) return false;
+        if (out_fd) *out_fd = fd;
+        if (out_sw_sem) *out_sw_sem = false;
+        if (out_sync) out_sync->reset();
+        return true;
     }
-    /* Native D3DKMT sync object (e.g. D3DKMTCreateSynchronizationObject2(D3DDDI_FENCE)):
-     * back with a fresh eventfd and flag sw_sem so GL/Vulkan Win32 semaphore import succeeds. */
-    int fd = eventfd(0, EFD_CLOEXEC);
-    if (fd >= 0 && out_sw_sem) *out_sw_sem = true;
-    return fd;
+    /* Native D3DKMT sync object or software-backed Vulkan semaphore: expose the live kmt_sync_obj
+     * directly so Vulkan/GL waits & signals synchronize with D3DKMT (no throwaway eventfd). */
+    if (out_fd) *out_fd = -1;
+    if (out_sw_sem) *out_sw_sem = true;
+    if (out_sync) *out_sync = sync;
+    return true;
 }
 
-int tt_kmt_dup_vk_semaphore_fd(HANDLE handle, const WCHAR *name, bool nt_handle, bool *out_sw_sem)
+bool tt_kmt_resolve_vk_semaphore(HANDLE handle, const WCHAR *name, bool nt_handle, int *out_fd, bool *out_sw_sem,
+                                 std::shared_ptr<kmt_sync_obj> *out_sync, bool *out_is_timeline = nullptr)
 {
+    if (out_fd) *out_fd = -1;
     if (out_sw_sem) *out_sw_sem = false;
-    if ((handle != nullptr) == (name != nullptr)) return -1;
+    if (out_sync) out_sync->reset();
+    if (out_is_timeline) *out_is_timeline = false;
+    if ((handle != nullptr) == (name != nullptr)) return false;
     if (!nt_handle) {
-        if (!handle) return -1;
+        if (!handle) return false;
         uintptr_t raw = (uintptr_t)handle;
         UINT h_global = (UINT)raw;
-        if ((uintptr_t)h_global != raw || !is_kmt_global(h_global)) return -1;
+        if ((uintptr_t)h_global != raw || !is_kmt_global(h_global)) return false;
         kmt_state *st = kmt();
-        if (!st) return -1;
+        if (!st) return false;
         std::shared_ptr<kmt_sync_obj> sync;
         {
             tt::ScopedWrLock l(st->lock);
@@ -7292,30 +7509,39 @@ int tt_kmt_dup_vk_semaphore_fd(HANDLE handle, const WCHAR *name, bool nt_handle,
                 tt_object_release(ro);
             }
         }
-        if (!sync) return -1;
-        return kmt_dup_sync_sem_fd(sync, out_sw_sem);
+        return kmt_resolve_sync_sem(sync, out_fd, out_sw_sem, out_sync, out_is_timeline);
     }
     if (handle) {
         tt::Ref ref;
         kmt_nt_bundle *bundle = nullptr;
-        if (kmt_resolve_nt_bundle(handle, ref, &bundle) != KMT_STATUS_SUCCESS || !bundle->sync) return -1;
-        return kmt_dup_sync_sem_fd(bundle->sync, out_sw_sem);
+        if (kmt_resolve_nt_bundle(handle, ref, &bundle) != KMT_STATUS_SUCCESS || !bundle->sync) return false;
+        return kmt_resolve_sync_sem(bundle->sync, out_fd, out_sw_sem, out_sync, out_is_timeline);
     }
     std::string canon;
-    if (!kmt_canon_win32_name_guest(name, &canon)) return -1;
+    if (!kmt_canon_win32_name_guest(name, &canon)) return false;
     bool counted = false;
     tt_object *o = kmt_lookup_named_bundle_ci(canon, true, &counted);
-    if (!o) return -1;
+    if (!o) return false;
     if (tt_object_access_check(o, 0x80000000u /* GENERIC_READ / DXGI_SHARED_RESOURCE_READ */, false, nullptr) != 0) {
         kmt_named_drop(o, counted);
-        return -1;
+        return false;
     }
-    int fd = -1;
+    bool ok = false;
     if (o->type == TT_OBJ_CUSTOM && o->u.custom.kind == KMT_NT_KIND && o->u.custom.data) {
         kmt_nt_bundle *b = (kmt_nt_bundle *)o->u.custom.data;
-        if (b->sync) fd = kmt_dup_sync_sem_fd(b->sync, out_sw_sem);
+        if (b->sync) ok = kmt_resolve_sync_sem(b->sync, out_fd, out_sw_sem, out_sync, out_is_timeline);
     }
     kmt_named_drop(o, counted);
+    return ok;
+}
+
+int tt_kmt_dup_vk_semaphore_fd(HANDLE handle, const WCHAR *name, bool nt_handle, bool *out_sw_sem)
+{
+    int fd = -1;
+    bool sw = false;
+    if (!tt_kmt_resolve_vk_semaphore(handle, name, nt_handle, &fd, &sw, nullptr)) return -1;
+    if (out_sw_sem) *out_sw_sem = sw;
+    if (sw && fd < 0) fd = eventfd(0, EFD_CLOEXEC);
     return fd;
 }
 
@@ -7325,15 +7551,21 @@ void tt_kmt_release_vk_semaphore_kmt(UINT global_kmt)
     kmt_state *st = kmt();
     if (!st) return;
     std::shared_ptr<kmt_sync_obj> drop;
+    bool unpub_alias = false;
     {
         tt::ScopedWrLock l(st->lock);
         auto vit = st->vk_kmt_syncs.find(global_kmt);
         if (vit != st->vk_kmt_syncs.end()) {
             drop = std::move(vit->second);
             st->vk_kmt_syncs.erase(vit);
+            if (drop && drop->global_handle != global_kmt) {
+                st->global_syncs.erase(global_kmt);
+                unpub_alias = true;
+            }
         }
     }
     drop.reset();
+    if (unpub_alias) kmt_reg_unpublish_global(global_kmt);
     tt::ScopedWrLock l(st->lock);
     auto git = st->global_syncs.find(global_kmt);
     if (git != st->global_syncs.end() && git->second.expired()) st->global_syncs.erase(git);

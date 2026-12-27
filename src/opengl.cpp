@@ -278,6 +278,14 @@ static void build_formats()
     }
 }
 
+struct kmt_sync_obj;
+extern bool tt_kmt_resolve_vk_semaphore(HANDLE handle, const WCHAR *name, bool nt_handle, int *out_fd,
+                                        bool *out_sw_sem, std::shared_ptr<kmt_sync_obj> *out_sync,
+                                        bool *out_is_timeline = nullptr);
+extern void tt_kmt_sync_signal(const std::shared_ptr<kmt_sync_obj> &sync, uint64_t value, bool allow_rewind = false);
+extern int tt_kmt_sync_wait(const std::shared_ptr<kmt_sync_obj> *syncs, const uint64_t *values, uint32_t count,
+                            bool wait_any, uint64_t timeout_ns, bool consume_binary = false);
+
 struct gl_share_group {
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     int creating = 0;   /* threads in eglCreateContext with a context of the group (gl_lock) */
@@ -291,6 +299,7 @@ struct gl_share_group {
     std::unordered_map<GLuint, GLuint> ext_rbo_map;
     std::unordered_set<GLuint> sw_sems_gen;
     std::unordered_set<GLuint> sw_sems_live;
+    std::unordered_map<GLuint, std::shared_ptr<kmt_sync_obj>> sw_sem_syncs;
     ~gl_share_group() { pthread_mutex_destroy(&lock); }
 };
 struct gl_state_snap {
@@ -504,9 +513,10 @@ static void wrap_glImportMemoryWin32NameEXT(GLuint memory, GLuint64 size, GLenum
 }
 static bool gl_ctx_sw_sem();
 static void gl_sw_sem_gen(GLsizei n, GLuint *ids);
-static void gl_sw_sem_bind(GLuint id);
+static void gl_sw_sem_bind(GLuint id, std::shared_ptr<kmt_sync_obj> sync = nullptr);
 static bool gl_sw_sem_del(GLsizei n, const GLuint *ids);
 static GLboolean gl_sw_sem_is(GLuint id);
+static std::shared_ptr<kmt_sync_obj> gl_sw_sem_sync(GLuint id);
 static void gl_import_sem_win32(GLuint semaphore, GLenum handleType, void *handle, const void *name)
 {
     if (!cur_ctx) return;
@@ -522,11 +532,14 @@ static void gl_import_sem_win32(GLuint semaphore, GLenum handleType, void *handl
     }
     if (!semaphore) { gl_set_pending_error(GL_INVALID_VALUE); return; }
     bool is_sw_sem = false;
-    int fd = tt_kmt_dup_vk_semaphore_fd(handle, (const WCHAR *)name, is_nt, &is_sw_sem);
-    if (fd < 0) { gl_set_pending_error(GL_INVALID_VALUE); return; }
+    int fd = -1;
+    std::shared_ptr<kmt_sync_obj> sync;
+    if (!tt_kmt_resolve_vk_semaphore(handle, (const WCHAR *)name, is_nt, &fd, &is_sw_sem, &sync)) {
+        gl_set_pending_error(GL_INVALID_VALUE); return;
+    }
     if (gl_ctx_sw_sem() || is_sw_sem) {
-        close(fd);
-        gl_sw_sem_bind(semaphore);
+        if (fd >= 0) close(fd);
+        gl_sw_sem_bind(semaphore, std::move(sync));
         return;
     }
     auto imp_fd = __atomic_load_n(&p_glImportSemaphoreFdEXT, __ATOMIC_ACQUIRE);
@@ -948,20 +961,44 @@ static void wrap_glWaitSemaphoreEXT(GLuint sem, GLuint nb, const GLuint *bufs, G
 {
     if (gl_ctx_sw_sem()) {
         if (!gl_sw_sem_is(sem)) { gl_set_pending_error(GL_INVALID_VALUE); return; }
+        if (auto sync = gl_sw_sem_sync(sem)) {
+            uint64_t v = 1;
+            tt_kmt_sync_wait(&sync, &v, 1, false, UINT64_MAX, true);
+        }
         wrap_glFlush();
         return;
     }
-    if (gl_sw_sem_is(sem)) { wrap_glFlush(); return; }
+    if (gl_sw_sem_is(sem)) {
+        if (auto sync = gl_sw_sem_sync(sem)) {
+            uint64_t v = 1;
+            tt_kmt_sync_wait(&sync, &v, 1, false, UINT64_MAX, true);
+        }
+        wrap_glFlush();
+        return;
+    }
     __atomic_load_n(&real_glWaitSemaphoreEXT, __ATOMIC_ACQUIRE)(sem, nb, bufs, nt, texs, layouts);
 }
 static void wrap_glSignalSemaphoreEXT(GLuint sem, GLuint nb, const GLuint *bufs, GLuint nt, const GLuint *texs, const GLenum *layouts)
 {
     if (gl_ctx_sw_sem()) {
         if (!gl_sw_sem_is(sem)) { gl_set_pending_error(GL_INVALID_VALUE); return; }
-        wrap_glFlush();
+        if (auto sync = gl_sw_sem_sync(sem)) {
+            wrap_glFinish();
+            tt_kmt_sync_signal(sync, 1);
+        } else {
+            wrap_glFlush();
+        }
         return;
     }
-    if (gl_sw_sem_is(sem)) { wrap_glFlush(); return; }
+    if (gl_sw_sem_is(sem)) {
+        if (auto sync = gl_sw_sem_sync(sem)) {
+            wrap_glFinish();
+            tt_kmt_sync_signal(sync, 1);
+        } else {
+            wrap_glFlush();
+        }
+        return;
+    }
     __atomic_load_n(&real_glSignalSemaphoreEXT, __ATOMIC_ACQUIRE)(sem, nb, bufs, nt, texs, layouts);
 }
 static GLsync wrap_glFenceSync(GLenum cond, GLbitfield flags)
@@ -1385,14 +1422,37 @@ static void gl_sw_sem_gen(GLsizei n, GLuint *ids)
     pthread_mutex_unlock(&cur_ctx->group->lock);
     tmp.write(ids, (size_t)n);
 }
-static void gl_sw_sem_bind(GLuint id)
+static void gl_sw_sem_bind(GLuint id, std::shared_ptr<kmt_sync_obj> sync)
 {
     if (!id || !cur_ctx || !cur_ctx->group) return;
+    std::shared_ptr<kmt_sync_obj> old_sync;
     pthread_mutex_lock(&cur_ctx->group->lock);
     __atomic_store_n(&cur_ctx->group->has_objects, true, __ATOMIC_RELEASE);
     cur_ctx->group->sw_sems_gen.insert(id);
     cur_ctx->group->sw_sems_live.insert(id);
+    if (sync) {
+        auto &slot = cur_ctx->group->sw_sem_syncs[id];
+        old_sync = std::move(slot);
+        slot = std::move(sync);
+    } else {
+        auto it = cur_ctx->group->sw_sem_syncs.find(id);
+        if (it != cur_ctx->group->sw_sem_syncs.end()) {
+            old_sync = std::move(it->second);
+            cur_ctx->group->sw_sem_syncs.erase(it);
+        }
+    }
     pthread_mutex_unlock(&cur_ctx->group->lock);
+    old_sync.reset();
+}
+static std::shared_ptr<kmt_sync_obj> gl_sw_sem_sync(GLuint id)
+{
+    if (!id || !cur_ctx || !cur_ctx->group) return nullptr;
+    std::shared_ptr<kmt_sync_obj> s;
+    pthread_mutex_lock(&cur_ctx->group->lock);
+    auto it = cur_ctx->group->sw_sem_syncs.find(id);
+    if (it != cur_ctx->group->sw_sem_syncs.end()) s = it->second;
+    pthread_mutex_unlock(&cur_ctx->group->lock);
+    return s;
 }
 static bool gl_sw_sem_del(GLsizei n, const GLuint *ids)
 {
@@ -1407,8 +1467,17 @@ static bool gl_sw_sem_del(GLsizei n, const GLuint *ids)
     if (!tmp.read(ids, (size_t)n)) {
         gl_set_pending_error(GL_INVALID_VALUE); return false;
     }
+    std::vector<std::shared_ptr<kmt_sync_obj>> drops;
     pthread_mutex_lock(&cur_ctx->group->lock);
-    for (GLsizei i = 0; i < n; i++) if (GLuint id = tmp.p[i]) { cur_ctx->group->sw_sems_gen.erase(id); cur_ctx->group->sw_sems_live.erase(id); }
+    for (GLsizei i = 0; i < n; i++) if (GLuint id = tmp.p[i]) {
+        cur_ctx->group->sw_sems_gen.erase(id);
+        cur_ctx->group->sw_sems_live.erase(id);
+        auto it = cur_ctx->group->sw_sem_syncs.find(id);
+        if (it != cur_ctx->group->sw_sem_syncs.end()) {
+            drops.push_back(std::move(it->second));
+            cur_ctx->group->sw_sem_syncs.erase(it);
+        }
+    }
     pthread_mutex_unlock(&cur_ctx->group->lock);
     return true;
 }

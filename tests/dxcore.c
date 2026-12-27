@@ -266,10 +266,10 @@ static void test_d3dkmt(int multi, LUID *out_luid0, ULONGLONG *out_vram0, ULONGL
     }
     *out_luid0 = infos[0].AdapterLuid;
 
-    /* D3DKMTOpenAdapterFromLuid (M1: each open allocates a distinct handle) */
+    /* D3DKMTOpenAdapterFromLuid (M1: each open allocates a distinct handle; Win11 26100 returns INVALID_PARAMETER on unknown LUID) */
     CHECK(pOpenLuid(NULL) == ST_INVALID_PARAMETER);
     KMT_OPENADAPTERFROMLUID ol = { { 0xdeadbeef, 0x1234 }, 0 };
-    CHECK(pOpenLuid(&ol) == ST_NOT_FOUND);
+    CHECK(pOpenLuid(&ol) == ST_INVALID_PARAMETER);
     ol.AdapterLuid = infos[0].AdapterLuid;
     CHECK(pOpenLuid(&ol) == ST_SUCCESS && ol.hAdapter != 0 && ol.hAdapter != infos[0].hAdapter);
     UINT hAd = ol.hAdapter;
