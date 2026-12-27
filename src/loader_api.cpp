@@ -280,6 +280,10 @@ static HMODULE load_wow64_system32_datafile(const char *path, DWORD flags)
     u32 = 0x1000u; memcpy(opt + 60, &u32, 4);           /* SizeOfHeaders */
     u16 = 3u;      memcpy(opt + 68, &u16, 2);           /* Subsystem */
     u16 = 0x0160u; memcpy(opt + 70, &u16, 2);           /* DllCharacteristics */
+    u64 = 0x40000ULL;  memcpy(opt + 72, &u64, 8);       /* SizeOfStackReserve */
+    u64 = 0x1000ULL;   memcpy(opt + 80, &u64, 8);       /* SizeOfStackCommit */
+    u64 = 0x100000ULL; memcpy(opt + 88, &u64, 8);       /* SizeOfHeapReserve */
+    u64 = 0x1000ULL;   memcpy(opt + 96, &u64, 8);       /* SizeOfHeapCommit */
     u32 = 16u;     memcpy(opt + 108, &u32, 4);          /* NumberOfRvaAndSizes */
     uint8_t *sec = opt + 0xF0u;
     memcpy(sec, ".text", 5);

@@ -3109,6 +3109,10 @@ static void wow64_build_pe64_hdr(uint8_t hdr[0x1000], uint64_t image_base, uint3
     put32(0xD0, image_size);          /* SizeOfImage */
     put32(0xD4, 0x1000u);             /* SizeOfHeaders */
     put16(0xDC, 3u);                  /* Subsystem = CUI */
+    put64(0xE0, 0x40000u);            /* SizeOfStackReserve */
+    put64(0xE8, 0x1000u);             /* SizeOfStackCommit */
+    put64(0xF0, 0x100000u);           /* SizeOfHeapReserve */
+    put64(0xF8, 0x1000u);             /* SizeOfHeapCommit */
     put32(0x104, 16u);                /* NumberOfRvaAndSizes */
     memcpy(hdr + 0x188, ".text", 5);
     put32(0x190, image_size > 0x1000u ? image_size - 0x1000u : 0x1000u);

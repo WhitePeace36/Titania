@@ -18477,3 +18477,8 @@ src/process.cpp                      ^test_dayz_perf_1440\b
 src/process_thread.cpp               ^test_dayz_perf_1440\b
 src/loader.cpp                       ^test_dayz_perf_1440\b
 tests/test_dayz_perf_1440.c          ^test_dayz_perf_1440\b
+src/builtin_programs.cpp             ^test_stubpe_clr_1440\b
+src/ntdll_vm.cpp                     ^test_stubpe_clr_1440\b
+src/kernel32_ext.cpp                 ^test_stubpe_clr_1440\b
+src/loader_api.cpp                   ^test_stubpe_clr_1440\b
+tests/test_stubpe_clr_1440.c         ^test_stubpe_clr_1440\b

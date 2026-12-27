@@ -714,6 +714,18 @@ std::vector<uint8_t> stub_pe(bool pe64, const char *file, bool dll, std::vector<
     /* Subsystem: native (kernel) / console (DLLs, console programs) / GUI */
     *(uint16_t *)(oh + 68) = native_sys ? 1 : (dll || is_console_program(file) ? 3 : 2);
     *(uint16_t *)(oh + 70) = 0x8140;                               /* DYNAMIC_BASE | NX_COMPAT | TERMINAL_SERVER_AWARE */
+    const uint32_t stack_res = dll ? 0x40000u : 0x100000u;         /* Win11 defaults: 256 KiB DLL (loader.cpp), 1 MiB EXE (CLR needs non-zero) */
+    if (pe64) {
+        tt_wr64_le(oh + 72, stack_res);                            /* SizeOfStackReserve */
+        tt_wr64_le(oh + 80, 0x1000u);                              /* SizeOfStackCommit */
+        tt_wr64_le(oh + 88, 0x100000u);                            /* SizeOfHeapReserve */
+        tt_wr64_le(oh + 96, 0x1000u);                              /* SizeOfHeapCommit */
+    } else {
+        tt_wr32_le(oh + 72, stack_res);                            /* SizeOfStackReserve */
+        tt_wr32_le(oh + 76, 0x1000u);                              /* SizeOfStackCommit */
+        tt_wr32_le(oh + 80, 0x100000u);                            /* SizeOfHeapReserve */
+        tt_wr32_le(oh + 84, 0x1000u);                              /* SizeOfHeapCommit */
+    }
     *(uint32_t *)(oh + (pe64 ? 108 : 92)) = 16;                    /* NumberOfRvaAndSizes */
     uint8_t *dd = oh + (pe64 ? 112 : 96);
     *(uint32_t *)(dd + 2 * 8) = rsrc_rva;                          /* DataDirectory[RESOURCE] */
@@ -779,6 +791,9 @@ bool stub_of(const uint8_t *b, size_t n, const char *file, bool dll)
     std::vector<uint8_t> want = stub_pe(pe64, file, dll, &entries, &tree, lf, with_text);
     const size_t oh = lf + 24, dd = oh + (pe64 ? 112 : 96), sh = oh + (pe64 ? 0xF0 : 0xE0) + (with_text ? 40u : 0u);
     if (!dll && want[oh + 68] == 3 && b[oh + 68] == 2) want[oh + 68] = 2;   /* a console program's GUI stub of before */
+    const size_t sh_len = pe64 ? 32u : 16u;
+    static const uint8_t zero32[32] = {};
+    if (!memcmp(b + oh + 72, zero32, sh_len)) memset(want.data() + oh + 72, 0, sh_len);   /* pre-fix stub with zero stack/heap */
     uint32_t raw = u32(sh + 16);
     bool old_hdr = !with_text && (u32(lf + 8) == 0 && u32(oh + 8) == 0 && u16(oh + 40) == 6 && u16(oh + 44) == 0 && u16(oh + 48) == 6);
     if (old_hdr) {
@@ -1663,8 +1678,8 @@ int (*tt_builtin_program_entry(const void *base, const char *unix_exe))(void)
             if (ch >= 0x80) { ascii = false; break; }
             orig[on++] = (char)ch;
         }
-        if (!ascii || on < 5 || strcasecmp(orig + on - 4, ".exe")) continue;
         orig[on] = 0;
+        if (!ascii || on < 5 || strcasecmp(orig + on - 4, ".exe")) continue;
         for (const Program &pr : programs)
             if (strlen(pr.name) == on - 4 && !strncasecmp(orig, pr.name, on - 4))
                 return stub_of(buf.data(), (size_t)r, stub_file(pr.name, false).c_str(), false) ? pr.entry : nullptr;

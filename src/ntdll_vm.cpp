@@ -1051,6 +1051,7 @@ static void minimal_pe32_image(std::vector<uint8_t> &out)
     w32(oh + 36, TT_BUILTIN_FILE_ALIGN); w16(oh + 40, 10); w16(oh + 44, 10); w16(oh + 48, 10);
     w32(oh + 56, 0x1000); w32(oh + 60, TT_BUILTIN_HEADERS_SIZE);
     w16(oh + 68, 3 /* IMAGE_SUBSYSTEM_WINDOWS_CUI */); w16(oh + 70, 0x0140 /* DYNAMIC_BASE | NX_COMPAT */);
+    w32(oh + 72, 0x100000); w32(oh + 76, 0x1000); w32(oh + 80, 0x100000); w32(oh + 84, 0x1000);
     w32(oh + 92, 16);
     w32(oh + 64, tt_pe_checksum(b, out.size()));
 }

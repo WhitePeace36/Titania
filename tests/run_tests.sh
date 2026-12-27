@@ -8120,6 +8120,7 @@ run_serial "test_dayz_perf_1440 (DayZ live-game perf & exit diag: wait_core spin
     if [ "$ok" = 1 ]; then echo "TEST_DAYZ_PERF_1440_ALL OK"; else echo "o0=$o0 o1=$o1 oft=$oft r_int=$r_int r_term=$r_term"; cat dayz_err_$$.log dayz_clean_$$.log dayz_int_$$.log dayz_term_$$.log 2>/dev/null; fi
     rm -f dayz_err_$$.log dayz_clean_$$.log dayz_int_$$.log dayz_term_$$.log dayz_int_$$.ready dayz_term_$$.ready
 '
+run "test_stubpe_clr_1440 (UE4PrereqSetup CLR 0x8007000E fix: stub_pe/minimal_pe32_image/wow64 synthetic PE stack/heap reserve/commit, live rundll32 GetModuleHandleW(NULL), legacy zero-stack stub_of upgrade)" "TEST_STUBPE_CLR_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_stubpe_clr_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

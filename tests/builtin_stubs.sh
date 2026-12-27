@@ -23,11 +23,12 @@ if [ -f "$TITANIA_PREFIX/.titania-images-32" ]; then
 else
     I=$S
 fi
-for f in schtasks.exe msiexec.exe regsvr32.exe explorer.exe; do
+for f in schtasks.exe msiexec.exe regsvr32.exe explorer.exe rundll32.exe; do
     src="$S/$f"; [ "$f" = explorer.exe ] && src="$TITANIA_PREFIX/drive_c/windows/$f"
     [ -f "$src" ] || fail "no stub $f"
     cp "$src" "$T/$f.new"
 done
+cp "$TITANIA_PREFIX/drive_c/windows/SysWOW64/rundll32.exe" "$T/rundll32.wow64.new" || fail "no SysWOW64 rundll32.exe"
 for f in mscoree.dll ntdll.dll kernel32.dll user32.dll avrt.dll; do
     [ -f "$I/$f" ] || fail "no image $f"
     cp "$I/$f" "$T/$f.new"
@@ -73,6 +74,12 @@ sec_rsrc[20:24] = (0x400).to_bytes(4, 'little')                    # PointerToRa
 old_ex[sh0:sh0+40] = sec_rsrc
 old_ex[sh1:sh1+40] = bytes(40)
 open(ex_path, 'wb').write(old_ex)
+# Wave 1440, pre-fix 2-section stubs with all-zero stack/heap reserve/commit (both PE32+ and PE32) must upgrade cleanly
+for p, sh_len in ((s + '/rundll32.exe', 32), (s + '/../SysWOW64/rundll32.exe', 16)):
+    z = bytearray(open(p, 'rb').read()); lf = lfanew(z); oh = lf + 24
+    z[oh + 72:oh + 72 + sh_len] = bytes(sh_len)
+    z[oh + 64:oh + 68] = b'\0\0\0\0'
+    open(p, 'wb').write(z)
 # images of before: "MZ", e_lfanew 0x40, the NT headers there, nothing else in the DOS header
 for f in ('ntdll.dll', 'kernel32.dll', 'user32.dll'):
     i = bytearray(open(im + '/' + f, 'rb').read()); lf = lfanew(i); assert lf > 0x80, hex(lf)
@@ -87,7 +94,8 @@ echo keep >"$T/link-target"; ln -sf "$T/link-target" "$S/svchost.exe"
 rm -f "$TITANIA_PREFIX"/.titania-stubs-*
 if [ "$I" = "$S" ]; then rm -f "$TITANIA_PREFIX"/.titania-images-64; else rm -f "$TITANIA_PREFIX"/.titania-images-32; fi
 "$R" "$B/tests/registry.exe" child-nop x >"$T/o.txt" 2>&1 || { cat "$T/o.txt"; fail "start with old stubs"; }
-for f in schtasks.exe msiexec.exe regsvr32.exe; do cmp -s "$S/$f" "$T/$f.new" || fail "$f: the old stub was not rewritten"; done
+for f in schtasks.exe msiexec.exe regsvr32.exe rundll32.exe; do cmp -s "$S/$f" "$T/$f.new" || fail "$f: the old stub was not rewritten"; done
+cmp -s "$TITANIA_PREFIX/drive_c/windows/SysWOW64/rundll32.exe" "$T/rundll32.wow64.new" || fail "SysWOW64/rundll32.exe: pre-fix zero-stack PE32 stub was not upgraded"
 cmp -s "$TITANIA_PREFIX/drive_c/windows/explorer.exe" "$T/explorer.exe.new" || fail "explorer.exe: the old 1-section stub was not upgraded"
 for f in mscoree.dll ntdll.dll kernel32.dll user32.dll; do cmp -s "$I/$f" "$T/$f.new" || fail "$f: the old image was not rewritten"; done
 cmp -s "$S/netsh.exe" "$T/netsh.own" || fail "a program's own netsh.exe was overwritten"
