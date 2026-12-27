@@ -4234,10 +4234,8 @@ static WINAPI NTSTATUS tt_LsaApCallPackage(void *client_req, void *submit_buf, v
     }
     if (submit_len > 0 && (!submit_buf || !tt_mem_readable(submit_buf, submit_len)))
         return STATUS_INVALID_PARAM_;
-    if (submit_len < sizeof(ULONG) || !submit_buf) {
-        if (proto_status) *proto_status = STATUS_NOT_SUPPORTED_;
-        return STATUS_NOT_SUPPORTED_;
-    }
+    if (submit_len < sizeof(ULONG) || !submit_buf)
+        return STATUS_INVALID_PARAM_;
 
     ULONG msg_type = 0;
     memcpy(&msg_type, submit_buf, sizeof(msg_type));
@@ -4282,8 +4280,7 @@ static WINAPI NTSTATUS tt_LsaApCallPackage(void *client_req, void *submit_buf, v
         return STATUS_SUCCESS_;
     }
 
-    if (proto_status) *proto_status = STATUS_NOT_SUPPORTED_;
-    return STATUS_NOT_SUPPORTED_;
+    return STATUS_INVALID_PARAM_;
 }
 
 static WINAPI NTSTATUS tt_LsaApCallPackagePassthrough(void *client_req, void *submit_buf, void *client_buf_base,

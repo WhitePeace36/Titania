@@ -4753,10 +4753,13 @@ static WINAPI HRESULT tt_CfGetPlaceholderInfo(HANDLE file_handle, DWORD info_cla
         *ret_len = 0;
     }
     if (!cf_valid_handle(file_handle)) return CF_HR_INVALID_HANDLE_;
-    if (info_class > 1 || !buf || len == 0 || !tt_mem_writable(buf, len))
+    if (!buf || len == 0 || !tt_mem_writable(buf, len))
         return E_INVALIDARG;
     CfPlaceholderMeta meta;
-    if (!cf_load_placeholder(file_handle, &meta)) return CF_HR_NOT_A_CLOUD_FILE_;
+    if (!cf_load_placeholder(file_handle, &meta))
+        return (HRESULT)0x80070001u /* HRESULT_FROM_WIN32(ERROR_INVALID_FUNCTION) */;
+    if (info_class > 1)
+        return E_INVALIDARG;
     /* CF_PLACEHOLDER_BASIC_INFO: PinState(4), InSyncState(4), FileId(8), SyncRootFileId(8), FileIdentityLength(4), FileIdentity[...] */
     constexpr DWORD kBasicFixed = 28u;
     if (meta.identity.size() > (size_t)UINT32_MAX) return E_FAIL;
@@ -5841,22 +5844,31 @@ static WINAPI HRESULT tt_WofSetFileDataLocation(HANDLE file_handle, ULONG provid
     if (!file_handle || tt_is_pseudo_handle(file_handle)) return (HRESULT)0x80070006u;
     tt::Ref ref = tt::handle(file_handle, TT_OBJ_FILE);
     if (!ref || ref->u.file.fd < 0) return (HRESULT)0x80070006u;
-    if ((provider != 1 && provider != 2) || !ext_info || !length || !tt_mem_readable(ext_info, length))
+    if ((provider != 1 && provider != 2) || !ext_info || !length)
         return E_INVALIDARG;
     struct stat st{};
     if (fstat(ref->u.file.fd, &st) != 0) return (HRESULT)0x80070006u;
+    ULONG copy_len = length;
+    if (provider == 2 /* WOF_PROVIDER_FILE */) {
+        /* Win11 reads only the fixed 8-byte WOF_FILE_COMPRESSION_INFO_V1 and rejects <1-cluster files. */
+        if (length < 8u || !tt_mem_readable(ext_info, 8u)) return E_INVALIDARG;
+        if (st.st_size < 4096) return (HRESULT)0x80070158u /* ERROR_COMPRESSION_NOT_BENEFICIAL */;
+        copy_len = 8u;
+    } else {
+        if (!tt_mem_readable(ext_info, length)) return E_INVALIDARG;
+    }
     size_t raw_sz = 0;
-    if (!tt::checked_add((size_t)length, (size_t)4u, &raw_sz)) return E_INVALIDARG;
+    if (!tt::checked_add((size_t)copy_len, (size_t)4u, &raw_sz)) return E_INVALIDARG;
     WofFileMeta meta;
     meta.provider = provider;
-    if (!tt::try_vec_grow(meta.info, length)) return E_OUTOFMEMORY;
-    meta.info.resize(length);
-    memcpy(meta.info.data(), ext_info, length);
+    if (!tt::try_vec_grow(meta.info, copy_len)) return E_OUTOFMEMORY;
+    meta.info.resize(copy_len);
+    memcpy(meta.info.data(), ext_info, copy_len);
     std::vector<BYTE> raw;
     if (!tt::try_vec_grow(raw, raw_sz)) return E_OUTOFMEMORY;
     raw.resize(raw_sz);
     tt_wr32_le(raw.data(), provider);
-    memcpy(raw.data() + 4, meta.info.data(), length);
+    memcpy(raw.data() + 4, meta.info.data(), copy_len);
     (void)fsetxattr(ref->u.file.fd, "user.titania.wof", raw.data(), raw.size(), 0);
     tt::ScopedLock lk(g_wof_lock);
     g_wof_files[{ st.st_dev, st.st_ino }] = std::move(meta);
@@ -5870,6 +5882,13 @@ static WINAPI HRESULT tt_WofWimAddEntry(const WCHAR *volume, const WCHAR *wim_pa
     std::u16string vol, wim;
     if (!tt_read_guest_wstr(volume, vol) || vol.empty() || !tt_read_guest_wstr(wim_path, wim) || wim.empty())
         return E_INVALIDARG;
+    tt::U8 u(reinterpret_cast<const WCHAR *>(wim.c_str()));
+    char *up = tt_win_to_unix(u.c_str());
+    if (!up) return (HRESULT)0x80070002u;
+    struct stat st{};
+    bool exists = (stat(up, &st) == 0 && !S_ISDIR(st.st_mode));
+    free(up);
+    if (!exists) return (HRESULT)0x80070002u; /* HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) */
     ULONGLONG id = 0;
     {
         tt::ScopedLock lk(g_wof_lock);

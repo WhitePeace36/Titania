@@ -2505,32 +2505,11 @@ static bool mpr_is_net_path(const std::u16string &name)
     return false;
 }
 
-static DWORD wnet_get_property_text_impl(DWORD iButton, DWORD nPropSel, const std::u16string &name,
-                                         std::u16string &label_out, DWORD nType)
-{
-    (void)nPropSel;
-    if (name.empty() || nType < 1u || nType > 4u) return wnet_ret(WN_BAD_VALUE_);
-    if (iButton == 1u && mpr_is_net_path(name))
-        label_out = u"&Network...";
-    else
-        label_out.clear();
-    return WN_NO_ERROR_;
-}
-
 static WINAPI DWORD tt_WNetGetPropertyTextA(DWORD iButton, DWORD nPropSel, LPSTR lpszName,
                                             LPSTR lpszButtonName, DWORD nButtonNameLen, DWORD nType)
 {
-    if (!lpszName || !lpszButtonName) return wnet_ret(WN_BAD_POINTER_);
-    std::u16string name;
-    if (!read_guest_astr_as_u16(lpszName, name, 2048)) return wnet_ret(WN_BAD_POINTER_);
-    if (nButtonNameLen > 0 && !tt_mem_writable(lpszButtonName, nButtonNameLen)) return wnet_ret(WN_BAD_POINTER_);
-    std::u16string label;
-    DWORD r = wnet_get_property_text_impl(iButton, nPropSel, name, label, nType);
-    if (r != WN_NO_ERROR_) return r;
-    std::string a = tt_u16_to_acp(label);
-    if (nButtonNameLen < a.size() + 1) return wnet_ret(WN_MORE_DATA_);
-    if (!tt_poke_copy(lpszButtonName, a.c_str(), a.size() + 1)) return wnet_ret(WN_BAD_POINTER_);
-    return WN_NO_ERROR_;
+    (void)iButton; (void)nPropSel; (void)lpszName; (void)lpszButtonName; (void)nButtonNameLen; (void)nType;
+    return wnet_ret(WN_NOT_SUPPORTED_);
 }
 
 static WINAPI DWORD tt_WNetPropertyDialogA(HWND hwndParent, DWORD iButton, DWORD nPropSel, LPSTR lpszName, DWORD nType)
@@ -2699,21 +2678,13 @@ static WINAPI DWORD tt_WNetGetProviderTypeA(LPCSTR lpProvider, LPDWORD lpNetType
 }
 static WINAPI DWORD tt_WNetDirectoryNotifyW(HWND hwnd, LPWSTR lpDir, DWORD dwOper)
 {
-    (void)hwnd;
-    if (!lpDir) return wnet_ret(WN_BAD_POINTER_);
-    std::u16string dir;
-    if (!read_guest_wstr(lpDir, dir, 4096)) return wnet_ret(WN_BAD_POINTER_);
-    if (dir.empty() || dwOper < 1u || dwOper > 3u) return wnet_ret(WN_BAD_VALUE_);
-    return WN_NO_ERROR_;
+    (void)hwnd; (void)lpDir; (void)dwOper;
+    return wnet_ret(WN_NOT_SUPPORTED_);
 }
 static WINAPI DWORD tt_WNetDirectoryNotifyA(HWND hwnd, LPSTR lpDir, DWORD dwOper)
 {
-    (void)hwnd;
-    if (!lpDir) return wnet_ret(WN_BAD_POINTER_);
-    std::u16string dir;
-    if (!read_guest_astr_as_u16(lpDir, dir, 4096)) return wnet_ret(WN_BAD_POINTER_);
-    if (dir.empty() || dwOper < 1u || dwOper > 3u) return wnet_ret(WN_BAD_VALUE_);
-    return WN_NO_ERROR_;
+    (void)hwnd; (void)lpDir; (void)dwOper;
+    return wnet_ret(WN_NOT_SUPPORTED_);
 }
 static WINAPI DWORD tt_WNetGetDirectoryTypeW(LPWSTR lpName, int *lpType, BOOL bFlushCache)
 {
@@ -2724,20 +2695,8 @@ static WINAPI DWORD tt_WNetGetDirectoryTypeW(LPWSTR lpName, int *lpType, BOOL bF
 }
 static WINAPI DWORD tt_WNetGetPropertyTextW(DWORD iButton, DWORD nPropSel, LPWSTR lpszName, LPWSTR lpszButtonName, DWORD nButtonNameLen, DWORD nType)
 {
-    if (!lpszName || !lpszButtonName) return wnet_ret(WN_BAD_POINTER_);
-    std::u16string name;
-    if (!read_guest_wstr(lpszName, name, 2048)) return wnet_ret(WN_BAD_POINTER_);
-    size_t cap_bytes = 0;
-    if (nButtonNameLen > 0 && (!tt::checked_mul((size_t)nButtonNameLen, sizeof(WCHAR), &cap_bytes) ||
-                               !tt_mem_writable(lpszButtonName, cap_bytes)))
-        return wnet_ret(WN_BAD_POINTER_);
-    std::u16string label;
-    DWORD r = wnet_get_property_text_impl(iButton, nPropSel, name, label, nType);
-    if (r != WN_NO_ERROR_) return r;
-    if (nButtonNameLen < label.size() + 1) return wnet_ret(WN_MORE_DATA_);
-    if (!tt_poke_copy(lpszButtonName, label.c_str(), (label.size() + 1) * sizeof(WCHAR)))
-        return wnet_ret(WN_BAD_POINTER_);
-    return WN_NO_ERROR_;
+    (void)iButton; (void)nPropSel; (void)lpszName; (void)lpszButtonName; (void)nButtonNameLen; (void)nType;
+    return wnet_ret(WN_NOT_SUPPORTED_);
 }
 static WINAPI DWORD tt_WNetPropertyDialogW(HWND hwndParent, DWORD iButton, DWORD nPropSel, LPWSTR lpszFileName, DWORD nType)
 {

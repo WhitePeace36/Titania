@@ -304,9 +304,11 @@ static bool wevt_parse_provider_fields(const BYTE *d, ULONG cb, const GUID &targ
 {
     if (!d || cb < 16 || memcmp(d, "CRIM", 4) != 0) return false;
     ULONG csz = 0, prov_n = 0;
+    USHORT maj = 0;
     memcpy(&csz, d + 4, 4);
+    memcpy(&maj, d + 8, 2);
     memcpy(&prov_n, d + 12, 4);
-    if (csz < 16 || csz > cb || prov_n > (csz - 16) / 20) return false;
+    if (maj != 3 || csz < 16 || csz > cb || prov_n > (csz - 16) / 20) return false;
 
     for (ULONG p = 0; p < prov_n; p++) {
         GUID pg{};
@@ -766,15 +768,15 @@ static WINAPI ULONG tt_TdhEnumerateProvidersForDecodingSource(ULONG filter, tdh_
 static WINAPI ULONG tt_TdhEnumerateProviderFieldInformation(GUID *guid, ULONG field_type,
                                                             tdh_provider_field_infoarray *buf, ULONG *buf_size)
 {
-    if (!guid || !tt_mem_readable(guid, sizeof(*guid)) || !buf_size || !tt_mem_writable(buf_size, sizeof(*buf_size)) || field_type >= 5)
+    if (!guid || !tt_mem_readable(guid, sizeof(*guid)) || !buf_size || !tt_mem_writable(buf_size, sizeof(*buf_size)))
         return ERROR_INVALID_PARAMETER;
     ULONG sz = 0;
     memcpy(&sz, buf_size, sizeof sz);
     if (sz && (!buf || !tt_mem_writable(buf, sz))) return ERROR_INVALID_PARAMETER;
+    if (field_type >= 3) return ERROR_NOT_SUPPORTED;   /* tasks/opcodes/unknown are not enumerated (Win11) */
     GUID g{};
     memcpy(&g, guid, sizeof g);
     if (!tdh_find_provider(g, nullptr)) return ERROR_NOT_FOUND;
-    if (field_type >= 3) return ERROR_NOT_SUPPORTED;   /* tasks and opcodes are not enumerated (Win11) */
 
     std::vector<WevtFieldEntry> fields;
     tdh_collect_provider_fields(g, field_type, fields);
@@ -1264,10 +1266,12 @@ static bool memory_manifest_key(const void *data, ULONG cb, std::string &key)
 static bool crim_valid(const BYTE *d, ULONG cb)
 {
     ULONG size, n;
+    USHORT maj = 0;
     if (cb < 16 || memcmp(d, "CRIM", 4)) return false;
     memcpy(&size, d + 4, 4);
+    memcpy(&maj, d + 8, 2);
     memcpy(&n, d + 12, 4);
-    if (size < 16 || size > cb || n > (size - 16) / 20) return false;
+    if (maj != 3 || size < 16 || size > cb || n > (size - 16) / 20) return false;
     for (ULONG i = 0; i < n; i++) {
         ULONG off, wsz;
         memcpy(&off, d + 16 + i * 20 + 16, 4);

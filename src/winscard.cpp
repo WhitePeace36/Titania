@@ -1989,7 +1989,7 @@ static LONG get_reader_dev_inst_impl(SCARDCONTEXT_ hContext, const std::string &
     unsigned long pctx = 0;
     pthread_mutex_lock(&g_scard_lock);
     ensure_db_locked();
-    if (!context_valid_locked(hContext, true)) {
+    if (!context_valid_locked(hContext, false)) {
         LONG err = context_invalid_err_locked(hContext);
         pthread_mutex_unlock(&g_scard_lock);
         return err;

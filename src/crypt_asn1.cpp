@@ -56,10 +56,20 @@ BOOL put_bytes(const void *d, size_t n, void *out, DWORD *len)
 
 /* ================================================================== DER */
 
+static bool der_tag_truncated(const BYTE *d, size_t n)
+{
+    if (!n) return true;
+    if ((d[0] & 0x1F) != 0x1F) return false;
+    for (size_t i = 1; i < n; i++)
+        if (!(d[i] & 0x80)) return false;
+    return true;
+}
+
 static bool der_read_depth(const BYTE *d, size_t n, tlv &t, DWORD *err, int depth);
 bool der_read(const BYTE *d, size_t n, tlv &t, DWORD *err) { return der_read_depth(d, n, t, err, 0); }
 static bool der_read_depth(const BYTE *d, size_t n, tlv &t, DWORD *err, int depth)
 {
+    if (der_tag_truncated(d, n)) { *err = E_ASN1_EOD; return false; }
     if (n < 2) { *err = E_ASN1_EOD; return false; }
     t.start = d; t.tag = d[0];
     if ((d[0] & 0x1F) == 0x1F) { *err = E_ASN1_BADTAG; return false; }   /* multi-byte tags: none of ours */
@@ -2170,8 +2180,8 @@ bool run_decoder(const coder *cd, const BYTE *d, size_t n, DWORD flags, BYTE *bu
     tlv t;
     if (!der_read(d, n, t, err)) {
         /* Windows checks the outer tag before the length: a wrong tag is CRYPT_E_ASN1_BADTAG even when the length
-         * is malformed or runs past the data. The decoder judges a content-less copy of the tag. */
-        if (n) {
+         * is malformed or runs past the data, unless the high-tag itself hit EOD before terminating. */
+        if (n && !der_tag_truncated(d, n)) {
             tlv h; h.tag = d[0]; h.start = h.v = d;
             packer hp{ nullptr, 0 };
             dctx hc{ hp, flags };

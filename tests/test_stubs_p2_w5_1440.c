@@ -142,10 +142,10 @@ static void test_p2_security_ext(void)
                   "LsaApCallPackageUntrusted GenericPassthrough st=0x%lx pstat=0x%lx",
                   (unsigned long)st, (unsigned long)pstat);
 
-            /* Unknown message type -> STATUS_NOT_SUPPORTED */
+            /* Unknown message type -> STATUS_INVALID_PARAMETER, proto_status=0 (Win11 S149-OPEN-16) */
             ULONG req_bad = 999;
             st = pCallUntrusted(NULL, &req_bad, NULL, sizeof(req_bad), &rbuf, &rlen, &pstat);
-            CHECK((ULONG)st == 0xC00000BBu, "LsaApCallPackageUntrusted unknown st=0x%lx", (unsigned long)st);
+            CHECK((ULONG)st == 0xC000000Du && pstat == 0, "LsaApCallPackageUntrusted unknown st=0x%lx pstat=0x%lx", (unsigned long)st, (unsigned long)pstat);
         }
 
         if (pSubAuth) {
@@ -749,7 +749,7 @@ static void test_tdh_wevt(void)
     /* CRIM header */
     memcpy(crim + 0, "CRIM", 4);
     memcpy(crim + 4, &total_sz, 4);
-    uint16_t maj = 5, minv = 1;
+    uint16_t maj = 3, minv = 1;
     uint32_t pn = 1;
     memcpy(crim + 8, &maj, 2);
     memcpy(crim + 10, &minv, 2);
@@ -1153,21 +1153,22 @@ static void test_mpr(void)
     if (pDirW && pDirA) {
         WCHAR dirw[] = L"\\\\filesrv\\media\\dir";
         char  dira[] = "\\\\filesrv\\media\\dir";
-        CHECK(pDirW(NULL, dirw, 1) == NO_ERROR && pDirA(NULL, dira, 2) == NO_ERROR, "WNetDirectoryNotify valid");
-        CHECK(pDirW(NULL, dirw, 0) == ERROR_INVALID_PARAMETER, "WNetDirectoryNotifyW bad op");
-        CHECK(pDirW(NULL, NULL, 1) == ERROR_INVALID_ADDRESS, "WNetDirectoryNotifyW NULL");
+        CHECK(pDirW(NULL, dirw, 1) == ERROR_NOT_SUPPORTED && pDirA(NULL, dira, 2) == ERROR_NOT_SUPPORTED,
+              "WNetDirectoryNotify -> ERROR_NOT_SUPPORTED (Win11 S149-OPEN-19)");
+        CHECK(pDirW(NULL, dirw, 0) == ERROR_NOT_SUPPORTED, "WNetDirectoryNotifyW bad op -> 50");
+        CHECK(pDirW(NULL, NULL, 1) == ERROR_NOT_SUPPORTED, "WNetDirectoryNotifyW NULL -> 50");
     }
 
     if (pPropTW && pPropTA && pPropDW && pPropDA) {
         WCHAR unc_w[] = L"\\\\filesrv\\media", btn_w[32] = { 0 };
         char  unc_a[] = "\\\\filesrv\\media",  btn_a[32] = { 0 };
-        CHECK(pPropTW(1, 0, unc_w, btn_w, 32, 1) == NO_ERROR && wcscmp(btn_w, L"&Network...") == 0,
-              "WNetGetPropertyTextW iButton=1");
-        CHECK(pPropTW(2, 0, unc_w, btn_w, 32, 1) == NO_ERROR && btn_w[0] == 0,
-              "WNetGetPropertyTextW iButton=2 empty");
-        CHECK(pPropTW(1, 0, unc_w, btn_w, 2, 1) == ERROR_MORE_DATA, "WNetGetPropertyTextW short buf");
-        CHECK(pPropTA(1, 0, unc_a, btn_a, 32, 1) == NO_ERROR && strcmp(btn_a, "&Network...") == 0,
-              "WNetGetPropertyTextA iButton=1");
+        CHECK(pPropTW(1, 0, unc_w, btn_w, 32, 1) == ERROR_NOT_SUPPORTED,
+              "WNetGetPropertyTextW iButton=1 -> 50 (Win11 S149-OPEN-19)");
+        CHECK(pPropTW(2, 0, unc_w, btn_w, 32, 1) == ERROR_NOT_SUPPORTED,
+              "WNetGetPropertyTextW iButton=2 -> 50");
+        CHECK(pPropTW(1, 0, unc_w, btn_w, 2, 1) == ERROR_NOT_SUPPORTED, "WNetGetPropertyTextW short buf -> 50");
+        CHECK(pPropTA(1, 0, unc_a, btn_a, 32, 1) == ERROR_NOT_SUPPORTED,
+              "WNetGetPropertyTextA iButton=1 -> 50");
         CHECK(pPropDW(NULL, 1, 0, unc_w, 1) == NO_ERROR && pPropDA(NULL, 1, 0, unc_a, 1) == NO_ERROR,
               "WNetPropertyDialog UNC");
         WCHAR loc_w[] = L"Q:\\local";

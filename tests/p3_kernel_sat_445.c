@@ -1292,7 +1292,7 @@ static void test_satellites(void)
         HANDLE hf = CreateFileW(fpath, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
         BYTE pbuf[64] = {0}; DWORD retl = 0;
         HRESULT hr = ((pPh)must_proc(mcl, "cldapi", "CfGetPlaceholderInfo"))(hf, 0, pbuf, sizeof(pbuf), &retl);
-        CHECK(hr == (HRESULT)0x80070178u /* ERROR_NOT_A_CLOUD_FILE */, "CfGetPlaceholderInfo local file hr=0x%lx", (unsigned long)hr);
+        CHECK(hr == (HRESULT)0x80070001u /* Win11 26100 S149-OPEN-13: ERROR_INVALID_FUNCTION */, "CfGetPlaceholderInfo local file hr=0x%lx", (unsigned long)hr);
         CloseHandle(hf);
         DeleteFileW(fpath);
     }

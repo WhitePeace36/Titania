@@ -527,7 +527,7 @@ static void test_p3_kernel_sat(const WCHAR *tdir)
                       "CfGetPlaceholderInfo unwritable ret_len -> E_POINTER");
                 VirtualFree(ro_page, 0, MEM_RELEASE);
             }
-            CHECK(fInfo(ph, 0, ibuf, sizeof(ibuf), &retl) == (HRESULT)0x80070178u, "CfGetPlaceholderInfo before convert");
+            CHECK(fInfo(ph, 0, ibuf, sizeof(ibuf), &retl) == (HRESULT)0x80070001u, "CfGetPlaceholderInfo before convert (Win11 S149-OPEN-13)");
             const char id[] = "cloud-id-1440";
             LONGLONG usn = 0;
             CHECK(fConv(ph, id, (DWORD)sizeof(id), 1, &usn, NULL) == S_OK, "CfConvertToPlaceholder");
@@ -560,11 +560,17 @@ static void test_p3_kernel_sat(const WCHAR *tdir)
         pIsExt fIsExt = (pIsExt)(void *)GetProcAddress(hwof, "WofIsExternalFile");
 
         ULONGLONG dsid = 0;
-        CHECK(fAdd(L"C:\\", L"C:\\test.wim", 1, 1, &dsid) == S_OK && dsid > 0, "WofWimAddEntry");
+        WCHAR wim_p[MAX_PATH];
+        _snwprintf(wim_p, MAX_PATH, L"%ls\\test1440.wim", tdir);
+        CHECK(fAdd(L"C:\\", wim_p, 1, 1, &dsid) == (HRESULT)0x80070002u && dsid == 0, "WofWimAddEntry missing -> 0x80070002 (Win11 S149-OPEN-14)");
+        HANDLE hwim = CreateFileW(wim_p, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+        if (hwim != INVALID_HANDLE_VALUE) { DWORD w = 0; WriteFile(hwim, "MSWIM\0\0\0", 8, &w, NULL); CloseHandle(hwim); }
+        CHECK(fAdd(L"C:\\", wim_p, 1, 1, &dsid) == S_OK && dsid > 0, "WofWimAddEntry");
         CHECK(fSusp(L"C:\\", dsid) == S_OK, "WofWimSuspendEntry");
         CHECK(fUpd(L"C:\\", dsid, L"C:\\test2.wim") == S_OK, "WofWimUpdateEntry");
         CHECK(fRem(L"C:\\", dsid) == S_OK, "WofWimRemoveEntry");
         CHECK(fRem(L"C:\\", dsid) == (HRESULT)0x80070002u, "WofWimRemoveEntry twice fails");
+        DeleteFileW(wim_p);
 
         WCHAR wpath[MAX_PATH];
         _snwprintf(wpath, MAX_PATH, L"%ls\\wof1440.bin", tdir);
@@ -580,8 +586,10 @@ static void test_p3_kernel_sat(const WCHAR *tdir)
         HANDLE wf = CreateFileW(wpath, GENERIC_READ | GENERIC_WRITE, 7, NULL, CREATE_ALWAYS, 0, NULL);
         if (wf != INVALID_HANDLE_VALUE) {
             DWORD comp_info[2] = { 1 /* WOF_FILE_COMPRESSION_INFO_V1 */, 2 /* LZX */ };
-            CHECK(fSet(wf, 2 /* WOF_PROVIDER_FILE */, comp_info, 0xFFFFFFFCu) == E_INVALIDARG,
-                  "WofSetFileDataLocation overflow length -> E_INVALIDARG");
+            CHECK(fSet(wf, 2 /* WOF_PROVIDER_FILE */, comp_info, 0xFFFFFFFCu) == (HRESULT)0x80070158u,
+                  "WofSetFileDataLocation tiny file overflow length -> 0x80070158 (Win11 S149-OPEN-14)");
+            BYTE wbuf[8192]; memset(wbuf, 'W', sizeof(wbuf));
+            DWORD wr = 0; WriteFile(wf, wbuf, sizeof(wbuf), &wr, NULL);
             CHECK(fSet(wf, 2 /* WOF_PROVIDER_FILE */, comp_info, sizeof(comp_info)) == S_OK, "WofSetFileDataLocation");
             BOOL ext = FALSE; ULONG prov = 0, blen = sizeof(comp_info);
             DWORD out_info[2] = {0};
@@ -1126,7 +1134,7 @@ static void test_nobuiltin_a(const WCHAR *tdir)
         }
 
         const BYTE pin[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
-        CHECK(fUpdPin(NULL, pin, sizeof(pin), 0) == S_OK, "EdpDplUpgradePinInfo");
+        CHECK(fUpdPin(NULL, pin, sizeof(pin), 0) == (HRESULT)0x80070032u, "EdpDplUpgradePinInfo -> 0x80070032 (Win11 S149-OPEN-15)");
 
         const BYTE secret[16] = "LockSessionKey!!";
         DWORD wlen = 0;

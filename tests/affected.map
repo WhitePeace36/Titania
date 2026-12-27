@@ -18420,3 +18420,12 @@ src/snmp_net_ext.cpp                 ^test_s149_w1_1440\b
 src/powrprof.cpp                     ^test_s149_w1_1440\b
 src/xmllite.cpp                      ^test_s149_w1_1440\b
 tests/test_s149_w1_1440.c            ^test_s149_w1_1440\b
+src/crypt32.cpp                      ^test_s149_w3_1440\b
+src/crypt_asn1.cpp                   ^test_s149_w3_1440\b
+src/p3_kernel_sat.cpp                ^test_s149_w3_1440\b
+src/p3_nobuiltin_a.cpp               ^test_s149_w3_1440\b
+src/p2_security_ext.cpp              ^test_s149_w3_1440\b
+src/tdh.cpp                          ^test_s149_w3_1440\b
+src/winscard.cpp                     ^test_s149_w3_1440\b
+src/mpr.cpp                          ^test_s149_w3_1440\b
+tests/test_s149_w3_1440.c            ^test_s149_w3_1440\b

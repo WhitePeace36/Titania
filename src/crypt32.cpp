@@ -330,7 +330,14 @@ cdata *data_from_der(ctype t, const BYTE *der, size_t n, DWORD *err)
 {
     if (!der || !n) { *err = E_ASN1_EOD; return nullptr; }
     if (!tt_mem_readable(der, n)) { *err = 0xC0000005u; return nullptr; }
-    if (der[0] != 0x30) { *err = E_ASN1_BADTAG; return nullptr; }
+    if (der[0] != 0x30) {
+        if ((der[0] & 0x1F) == 0x1F) {
+            size_t i = 1;
+            while (i < n && (der[i] & 0x80)) i++;
+            if (i >= n) { *err = E_ASN1_EOD; return nullptr; }
+        }
+        *err = E_ASN1_BADTAG; return nullptr;
+    }
     /* Win11 msasn1 validates the first inner tag (TBSCertificate/TBSCertList = SEQUENCE 0x30) before scanning to EOC on indefinite-length encodings. */
     if ((t == CT_CERT || t == CT_CRL) && n >= 3 && der[1] == 0x80 && der[2] != 0x30 && der[2] != 0x00) {
         *err = E_ASN1_BADTAG;
@@ -2118,7 +2125,10 @@ static WINAPI BOOL tt_CertControlStore(void *h, DWORD flags, DWORD ctrl, const v
         { tt::ScopedLock l(s->lock); for (auto &sb : s->sibs) { store_addref(sb.s); subs.push_back(sb.s); } }
         BOOL ok = TRUE; DWORD err = 0;
         for (store *sub : subs) {
-            if (!tt_CertControlStore(sub, flags, ctrl, para) && ok) { ok = FALSE; err = tt_get_last_error(); }   /* the others all the same */
+            if (!tt_CertControlStore(sub, flags, ctrl, para)) {
+                DWORD e = tt_get_last_error();
+                if (e != ERROR_CALL_NOT_IMPLEMENTED && ok) { ok = FALSE; err = e; }
+            }
             store_release(sub);
         }
         if (ok && ctrl == 1 && (err = __atomic_load_n(&s->load_err, __ATOMIC_ACQUIRE))) ok = FALSE;
@@ -2126,6 +2136,7 @@ static WINAPI BOOL tt_CertControlStore(void *h, DWORD flags, DWORD ctrl, const v
     }
     switch (ctrl) {
     case 1: /* CERT_STORE_CTRL_RESYNC */
+        if (s->kind == SK_MEMORY) return fail(ERROR_CALL_NOT_IMPLEMENTED);
         if (s->kind == SK_REG) if (DWORD err = reg_refresh(s.get())) return fail(err);
         return TRUE;
     case 2: case 4: case 5: return TRUE;   /* NOTIFY_CHANGE, AUTO_RESYNC, CANCEL_NOTIFY */

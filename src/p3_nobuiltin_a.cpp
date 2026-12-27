@@ -3156,12 +3156,21 @@ static WINAPI DWORD tt_EfsClientOpenFileRaw(const WCHAR *pwszFile, ULONG ulFlags
     *ppContext = nullptr;
     std::u16string path;
     if (!read_wstr(pwszFile, 32768, &path) || path.empty()) return kErrInvalidParameter;
-    if (ulFlags & ~0x07u) return kErrInvalidParameter;
     std::string utf8 = tt_u16_to_utf8(path);
     char *upath = tt_win_to_unix(utf8.c_str());
     if (!upath) return kErrPathNotFound;
     bool is_import = (ulFlags & 0x01u /* CREATE_FOR_IMPORT */) != 0;
     bool is_dir = (ulFlags & 0x02u /* CREATE_FOR_DIR */) != 0;
+    if (ulFlags & ~0x07u) {
+        /* Win11 26100 S149-OPEN-15: missing path fails ERROR_ACCESS_DENIED before bad-flags rejection. */
+        struct stat st{};
+        int rc = stat(upath, &st);
+        int se = errno;
+        free(upath);
+        if (rc != 0)
+            return (se == ENOTDIR) ? kErrPathNotFound : kErrAccessDenied;
+        return kErrInvalidParameter;
+    }
     int fd = -1;
     int saved_errno = 0;
     if (is_dir) {
@@ -3797,18 +3806,8 @@ static WINAPI HRESULT tt_EdpQueryCredServiceInfo(DWORD dwInfoType, void *pvOut, 
 
 static WINAPI HRESULT tt_EdpDplUpgradePinInfo(const void *pSid, const void *pPinInfo, DWORD cbPinInfo, DWORD dwFlags)
 {
-    (void)dwFlags;
-    if (!pPinInfo || cbPinInfo == 0 || !tt_mem_readable(pPinInfo, cbPinInfo))
-        return E_INVALIDARG;
-    if (pSid && !tt_mem_readable(pSid, 8)) return E_INVALIDARG;
-    std::vector<BYTE> pin;
-    if (!tt::try_vec_grow(pin, cbPinInfo)) return E_OUTOFMEMORY;
-    pin.resize(cbPinInfo);
-    memcpy(pin.data(), pPinInfo, cbPinInfo);
-    tt::ScopedLock lk(g_fe_lock);
-    g_edp_cred_info[0x4450494Eu /* 'DPIN' */] = std::move(pin);
-    g_edp_cred_svc_state = 2;
-    return S_OK;
+    (void)pSid; (void)pPinInfo; (void)cbPinInfo; (void)dwFlags;
+    return hr_from_win32(kErrNotSupported);
 }
 
 static WINAPI HRESULT tt_EdpDplUpgradeVerifyUser(const void *pSid, BOOL *pbVerified, DWORD dwFlags, void *pReserved)
