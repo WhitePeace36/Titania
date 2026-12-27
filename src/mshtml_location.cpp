@@ -4172,15 +4172,16 @@ public:
         return hr;
     }
     HRESULT WINAPI toString(BSTR *String) override { return mshtml_alloc_bstr(u"[object Window]", String); }
-    void apply_win_rect(LONG x, LONG y, LONG w, LONG h, UINT flags)
+    bool apply_win_rect(LONG x, LONG y, LONG w, LONG h, UINT flags)
     {
         auto *host = lock_host();
-        if (!host) return;
+        if (!host) return false;
         HWND hw = host->host_get_doc_hwnd();
         host->host_release_inner();
-        if (!hw) return;
+        if (!hw) return false;
         auto swp = (BOOL (WINAPI *)(HWND, HWND, int, int, int, int, UINT))tt_builtin_lookup("user32", "SetWindowPos");
         if (swp) swp(hw, nullptr, (int)x, (int)y, (int)w, (int)h, flags | 0x0014u /* SWP_NOZORDER | SWP_NOACTIVATE */);
+        return true;
     }
     HRESULT WINAPI scrollBy(LONG dx, LONG dy) override
     {
@@ -4199,29 +4200,25 @@ public:
     HRESULT WINAPI moveTo(LONG x, LONG y) override
     {
         { tt::ScopedLock l(mu_); win_x_ = x; win_y_ = y; }
-        apply_win_rect(x, y, 0, 0, 0x0001u /* SWP_NOSIZE */);
-        return S_OK;
+        return apply_win_rect(x, y, 0, 0, 0x0001u /* SWP_NOSIZE */) ? S_OK : S_FALSE;
     }
     HRESULT WINAPI moveBy(LONG dx, LONG dy) override
     {
         LONG nx, ny;
         { tt::ScopedLock l(mu_); win_x_ += dx; win_y_ += dy; nx = win_x_; ny = win_y_; }
-        apply_win_rect(nx, ny, 0, 0, 0x0001u /* SWP_NOSIZE */);
-        return S_OK;
+        return apply_win_rect(nx, ny, 0, 0, 0x0001u /* SWP_NOSIZE */) ? S_OK : S_FALSE;
     }
     HRESULT WINAPI resizeTo(LONG w, LONG h) override
     {
         LONG nw = std::max<LONG>(1, w), nh = std::max<LONG>(1, h);
         { tt::ScopedLock l(mu_); win_w_ = nw; win_h_ = nh; }
-        apply_win_rect(0, 0, nw, nh, 0x0002u /* SWP_NOMOVE */);
-        return S_OK;
+        return apply_win_rect(0, 0, nw, nh, 0x0002u /* SWP_NOMOVE */) ? S_OK : S_FALSE;
     }
     HRESULT WINAPI resizeBy(LONG dw, LONG dh) override
     {
         LONG nw, nh;
         { tt::ScopedLock l(mu_); win_w_ = std::max<LONG>(1, win_w_ + dw); win_h_ = std::max<LONG>(1, win_h_ + dh); nw = win_w_; nh = win_h_; }
-        apply_win_rect(0, 0, nw, nh, 0x0002u /* SWP_NOMOVE */);
-        return S_OK;
+        return apply_win_rect(0, 0, nw, nh, 0x0002u /* SWP_NOMOVE */) ? S_OK : S_FALSE;
     }
     HRESULT WINAPI get_external(IDispatch **p) override
     {

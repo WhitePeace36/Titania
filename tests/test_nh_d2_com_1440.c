@@ -1181,7 +1181,7 @@ static DWORD WINAPI sta12_clean_worker(void *arg)
     GetRunningObjectTable(0, &rot);
     CreateItemMoniker(L"!", L"nh12_sta_clean_item", &mk);
     IRunningObjectTable_Register(rot, 0, (IUnknown *)&obj->disp, mk, &ck);
-    if (clean_rot) clean_rot(0);
+    if (clean_rot) clean_rot(GetCurrentThreadId());
     IMoniker_Release(mk);
     IRunningObjectTable_Release(rot);
     IDispatch_Release(&obj->disp);

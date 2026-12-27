@@ -656,6 +656,20 @@ typedef HANDLE (WINAPI *fn_SetThreadDpiAwarenessContext)(HANDLE);
 typedef UINT (WINAPI *fn_GetDpiForWindow)(HWND);
 typedef BOOL (WINAPI *fn_EnableNonClientDpiScaling)(HWND);
 
+static fn_EnableNonClientDpiScaling g_w2_pEnableNC = NULL;
+static BOOL g_w2_nc_res = FALSE;
+static DWORD g_w2_nc_gle = 0;
+
+static LRESULT CALLBACK w2_dpi_wndproc(HWND hw, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (msg == WM_NCCREATE && g_w2_pEnableNC) {
+        SetLastError(0xdeadbeef);
+        g_w2_nc_res = g_w2_pEnableNC(hw);
+        g_w2_nc_gle = GetLastError();
+    }
+    return DefWindowProcW(hw, msg, wp, lp);
+}
+
 static void test_dpi_nc_scaling(void)
 {
     HMODULE hu = GetModuleHandleA("user32.dll");
@@ -665,38 +679,46 @@ static void test_dpi_nc_scaling(void)
     fn_EnableNonClientDpiScaling pEnableNC = (fn_EnableNonClientDpiScaling)GetProcAddress(hu, "EnableNonClientDpiScaling");
     CHECK(pSetProc && pSetThr && pGetDpi && pEnableNC, "user32 DPI exports");
     if (!pSetProc || !pSetThr || !pGetDpi || !pEnableNC) return;
+    g_w2_pEnableNC = pEnableNC;
 
     /* Process becomes Per-Monitor v1 (-3); TITANIA_TEST_MONITORS=1920x1080@60:150 gives 144 DPI */
     CHECK(pSetProc((HANDLE)(LONG_PTR)-3), "SetProcessDpiAwarenessContext(PMv1)");
 
     WNDCLASSW wc;
     memset(&wc, 0, sizeof(wc));
-    wc.lpfnWndProc = DefWindowProcW;
+    wc.lpfnWndProc = w2_dpi_wndproc;
     wc.hInstance = GetModuleHandleW(NULL);
     wc.lpszClassName = L"StubsP0W2Dpi";
     RegisterClassW(&wc);
 
+    /* Win11 26100 (p8s5): EnableNonClientDpiScaling succeeds inside WM_NCCREATE for PMv1 @ 144 DPI,
+     * and fails without modifying GLE post-creation / for child / for unaware windows. */
+    g_w2_nc_res = FALSE; g_w2_nc_gle = 0;
     HWND hw = CreateWindowW(L"StubsP0W2Dpi", L"dpi", WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, NULL, NULL, wc.hInstance, NULL);
     CHECK(hw != NULL, "CreateWindowW PMv1");
     UINT dpi = pGetDpi(hw);
     CHECK(dpi == 144, "GetDpiForWindow=%u (want 144 from TITANIA_TEST_MONITORS)", dpi);
+    CHECK(g_w2_nc_res, "EnableNonClientDpiScaling(PMv1 @ %u DPI in WM_NCCREATE) failed", dpi);
 
     SetLastError(0xdeadbeef);
-    BOOL ok = pEnableNC(hw);
-    CHECK(ok, "EnableNonClientDpiScaling(PMv1 @ %u DPI) failed gle=%lu", dpi, (unsigned long)GetLastError());
+    CHECK(!pEnableNC(hw) && GetLastError() == 0xdeadbeef, "EnableNC post-create PMv1 fails with GLE untouched");
 
-    /* Child of PMv1 window must still fail ERROR_INVALID_PARAMETER */
+    /* Child of PMv1 window fails with GLE untouched */
+    g_w2_nc_res = TRUE; g_w2_nc_gle = 0;
     HWND child = CreateWindowW(L"StubsP0W2Dpi", L"ch", WS_CHILD, 0, 0, 20, 20, hw, NULL, wc.hInstance, NULL);
+    CHECK(!g_w2_nc_res && g_w2_nc_gle == 0xdeadbeef, "EnableNC child WM_NCCREATE");
     SetLastError(0xdeadbeef);
-    CHECK(!pEnableNC(child) && GetLastError() == ERROR_INVALID_PARAMETER, "EnableNC child");
+    CHECK(!pEnableNC(child) && GetLastError() == 0xdeadbeef, "EnableNC child post-create");
     DestroyWindow(child);
     DestroyWindow(hw);
 
-    /* Unaware top-level window must still fail ERROR_INVALID_PARAMETER */
+    /* Unaware top-level window fails with GLE untouched */
     HANDLE prev = pSetThr((HANDLE)(LONG_PTR)-1);
+    g_w2_nc_res = TRUE; g_w2_nc_gle = 0;
     HWND uw = CreateWindowW(L"StubsP0W2Dpi", L"uw", WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, NULL, NULL, wc.hInstance, NULL);
+    CHECK(!g_w2_nc_res && g_w2_nc_gle == 0xdeadbeef, "EnableNC unaware WM_NCCREATE");
     SetLastError(0xdeadbeef);
-    CHECK(!pEnableNC(uw) && GetLastError() == ERROR_INVALID_PARAMETER, "EnableNC unaware");
+    CHECK(!pEnableNC(uw) && GetLastError() == 0xdeadbeef, "EnableNC unaware post-create");
     DestroyWindow(uw);
     pSetThr(prev);
 

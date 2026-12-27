@@ -1168,11 +1168,12 @@ static void test_p4_com_classes(void)
             CHECK(IUnknown_QueryInterface(rc, &IID_ISpRecoContext_, (void **)&rc_qi) == S_OK && rc_qi != NULL, "SpRecoContext QI");
             if (rc_qi) IUnknown_Release(rc_qi);
             CHECK(((pSetEv)rco->v[7])(rc) == S_OK && ((pGetEv)rco->v[9])(rc) != NULL, "ISpRecoContext::SetNotifyWin32Event/GetNotifyEventHandle");
-            CHECK(((pSetInt)rco->v[10])(rc, 0x1234ULL, 0x5678ULL) == S_OK, "ISpRecoContext::SetInterest");
+            const ULONGLONG fc = (1ULL << 30) | (1ULL << 33); /* SPFEI_FLAGCHECK */
+            CHECK(((pSetInt)rco->v[10])(rc, 0x1234ULL | fc, 0x5678ULL | fc) == S_OK, "ISpRecoContext::SetInterest");
             T_EVINFO ei = {0};
-            CHECK(((pGetInfo)rco->v[12])(rc, &ei) == S_OK && ei.ev == 0x1234ULL && ei.q == 0x5678ULL, "ISpRecoContext::GetInfo");
+            CHECK(((pGetInfo)rco->v[12])(rc, &ei) == S_OK && ei.ev == (0x1234ULL | fc) && ei.q == (0x5678ULL | fc), "ISpRecoContext::GetInfo");
             ULONG got_ev = 99;
-            CHECK(((pGetEvs)rco->v[11])(rc, 0, NULL, &got_ev) == S_FALSE && got_ev == 0, "ISpRecoContext::GetEvents");
+            CHECK(((pGetEvs)rco->v[11])(rc, 0, NULL, &got_ev) == S_OK && got_ev == 0, "ISpRecoContext::GetEvents(0) -> S_OK");
             IUnknown *got_reco = NULL;
             CHECK(((pGetReco)rco->v[13])(rc, &got_reco) == S_OK && got_reco != NULL, "ISpRecoContext::GetRecognizer (slot 13)");
             if (got_reco) IUnknown_Release(got_reco);

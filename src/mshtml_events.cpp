@@ -375,6 +375,7 @@ struct EventData {
     bool has_storage_key = false, has_storage_old = false, has_storage_new = false, has_storage_url = false;
     bool is_session = false;
     bool ie9_mode = false;
+    bool from_create_event_object = false;
     std::unordered_map<std::u16string, std::shared_ptr<VariantBox>> expandos;
 
     EventData()
@@ -625,13 +626,17 @@ class HtmlEventObj final : public IHTMLEventObj_ev {
             *p = nullptr;
             std::u16string ty;
             tt::ComBox<tt::IUnknown> cur;
+            bool synth = false;
             pthread_mutex_lock(&o_->d_->mu_);
             ty = tt_u16_ascii_lower(o_->d_->type);
             cur = o_->d_->data_transfer;
+            synth = o_->d_->from_create_event_object;
             pthread_mutex_unlock(&o_->d_->mu_);
             if (cur) {
                 return qi_com_box_locked(o_->d_->mu_, o_->d_->data_transfer, IID_IUnknown, p);
             }
+            /* Win11 26100 (S149-RP-06): synthetic createEventObject() events have NULL dataTransfer even for "drop". */
+            if (synth) return S_OK;
             bool is_cb = (ty == u"copy" || ty == u"cut" || ty == u"paste" ||
                           ty == u"beforecopy" || ty == u"beforecut" || ty == u"beforepaste");
             bool is_dnd = (ty == u"drag" || ty == u"dragstart" || ty == u"dragenter" ||
@@ -1864,6 +1869,7 @@ HRESULT tt_mshtml_create_event_object(VARIANT *pvarTemplate, void **ppv)
         d = ev_make_shared_nothrow<EventData>();
         if (!d) return E_OUTOFMEMORY;
     }
+    d->from_create_event_object = true;
     auto *obj = new (std::nothrow) HtmlEventObj(std::move(d));
     if (!obj) return E_OUTOFMEMORY;
     void *out_p = static_cast<IHTMLEventObj_ev *>(obj);

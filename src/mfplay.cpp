@@ -2406,15 +2406,17 @@ public:
             rs = ratesup_;
         }
         if (std::isnan(flRate) || std::isinf(flRate) || flRate == 0.0f) return MF_E_OUT_OF_RANGE;
-        if (flRate < -8.0f || flRate > 8.0f) return MF_E_UNSUPPORTED_RATE;
-        if (rs && flRate < 0.0f) {
-            float slow = 0.0f, fast = -8.0f;
-            HRESULT rhr = rs.get()->GetSlowestRate(1 /* MFRATE_REVERSE */, FALSE, &slow);
-            if (rhr >= 0) rhr = rs.get()->GetFastestRate(1 /* MFRATE_REVERSE */, FALSE, &fast);
+        if (rs) {
+            int dir = (flRate < 0.0f) ? 1 /* MFRATE_REVERSE */ : 0 /* MFRATE_FORWARD */;
+            float slow = 0.0f, fast = (flRate < 0.0f) ? -8.0f : 8.0f;
+            HRESULT rhr = rs.get()->GetSlowestRate(dir, FALSE, &slow);
+            if (rhr >= 0) rhr = rs.get()->GetFastestRate(dir, FALSE, &fast);
             if (rhr >= 0) {
                 float lo = slow < fast ? slow : fast;
                 float hi = slow > fast ? slow : fast;
                 if (flRate < lo || flRate > hi) return MF_E_UNSUPPORTED_RATE;
+            } else if (flRate < 0.0f) {
+                return MF_E_UNSUPPORTED_RATE;
             }
         }
         tt::ScopedLock l(lock_);
@@ -2453,11 +2455,7 @@ public:
             if (hr >= 0 && pflFastestRate) hr = rs.get()->GetFastestRate(dir, FALSE, pflFastestRate);
             if (hr >= 0 || hr != MF_E_REVERSE_UNSUPPORTED_) return hr;
         }
-        if (!fForwardDirection) {
-            if (pflSlowestRate) *pflSlowestRate = 0.0f;
-            if (pflFastestRate) *pflFastestRate = -8.0f;
-            return S_OK;
-        }
+        if (!fForwardDirection) return MF_E_UNSUPPORTED_RATE;
         if (pflSlowestRate) *pflSlowestRate = 0.0f;
         if (pflFastestRate) *pflFastestRate = 8.0f;
         return S_OK;

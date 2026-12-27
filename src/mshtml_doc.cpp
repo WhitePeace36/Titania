@@ -1704,9 +1704,10 @@ public:
         LONG    WINAPI GetVersionNumber() override { return 1; }
         HRESULT WINAPI GetMasterElement(void **p) override
         {
-            if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
-            *p = nullptr;
-            return tt_mshtml_dom_get_document_element(e_->tree_, p);
+            /* Win11 26100 (S149-RP-35): top-level HTMLDocument is not a viewlink slave -> S_OK with *p = NULL. */
+            void *master = nullptr;
+            if (!p || !tt_poke_copy(p, &master, sizeof(master))) return E_POINTER;
+            return S_OK;
         }
     };
 

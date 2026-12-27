@@ -295,12 +295,14 @@ static void test_sapi_abi_and_hardening(void)
 
         ISpEventSource_t *es = NULL;
         if (aud->vt->QI(aud, &kIID_ISpEventSource, (void **)&es) == S_OK && es) {
-            CHECK(es->vt->SetInterest(es, 0x123456789abcdef0ULL, 0xfedcba9876543210ULL) == S_OK, "SetInterest");
+            const ULONGLONG fc = (1ULL << 30) | (1ULL << 33); /* SPFEI_FLAGCHECK */
+            const ULONGLONG evm = 0x123456789abcdef0ULL | fc, qm = 0xfedcba9876543210ULL | fc;
+            CHECK(es->vt->SetInterest(es, evm, qm) == S_OK, "SetInterest");
             SPEVENTSOURCEINFO_t ei;
             memset(&ei, 0x55, sizeof(ei));
             CHECK(es->vt->GetInfo(es, &ei) == S_OK &&
-                  ei.ullEventInterest == 0x123456789abcdef0ULL &&
-                  ei.ullQueuedInterest == 0xfedcba9876543210ULL &&
+                  ei.ullEventInterest == evm &&
+                  ei.ullQueuedInterest == qm &&
                   ei.ulCount == 0, "SPEVENTSOURCEINFO layout");
             es->vt->Release(es);
         }
@@ -344,13 +346,15 @@ static void test_sapi_abi_and_hardening(void)
 
         ISpVoice_t *voice = NULL;
         if (CoCreateInstance(&kCLSID_SpVoice, NULL, CLSCTX_INPROC_SERVER, &kIID_ISpVoice, (void **)&voice) == S_OK && voice) {
-            CHECK(voice->vt->SetInterest(voice, 0x1122334455667788ULL, 0x8877665544332211ULL) == S_OK,
+            const ULONGLONG fc = (1ULL << 30) | (1ULL << 33); /* SPFEI_FLAGCHECK */
+            const ULONGLONG evm = 0x1122334455667788ULL | fc, qm = 0x8877665544332211ULL | fc;
+            CHECK(voice->vt->SetInterest(voice, evm, qm) == S_OK,
                   "SpVoice::SetInterest");
             SPEVENTSOURCEINFO_t vei;
             memset(&vei, 0x55, sizeof(vei));
             CHECK(voice->vt->GetInfo(voice, &vei) == S_OK &&
-                  vei.ullEventInterest == 0x1122334455667788ULL &&
-                  vei.ullQueuedInterest == 0x8877665544332211ULL &&
+                  vei.ullEventInterest == evm &&
+                  vei.ullQueuedInterest == qm &&
                   vei.ulCount == 0,
                   "SpVoice::GetInfo does not deadlock and returns expected interests");
             SPVOICESTATUS_t vst;

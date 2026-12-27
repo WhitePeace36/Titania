@@ -205,11 +205,18 @@ static void test_hosting_behavior(void)
 
 /* ---- windows: their context, their procedure's context, children, SetParent */
 static int proc_mismatch, proc_calls;
+static BOOL nc_nccreate_res;
+static DWORD nc_nccreate_gle;
 static LRESULT CALLBACK dpi_proc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
     DPI_AWARENESS_CONTEXT wc = GetWindowDpiAwarenessContext(h), tc = GetThreadDpiAwarenessContext();
     proc_calls++;
     if (GetAwarenessFromDpiAwarenessContext(wc) != GetAwarenessFromDpiAwarenessContext(tc)) proc_mismatch++;
+    if (m == WM_NCCREATE) {
+        SetLastError(0xdeadbeef);
+        nc_nccreate_res = EnableNonClientDpiScaling(h);
+        nc_nccreate_gle = GetLastError();
+    }
     if (m == WM_USER + 5) SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);   /* not restored by the procedure */
     return DefWindowProcW(h, m, w, l);
 }
@@ -218,22 +225,23 @@ static void test_dpi_window(void)
     DPI_AWARENESS_CONTEXT orig = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_UNAWARE);
     for (ULONG_PTR i = DPI_AWARENESS_UNAWARE; i <= DPI_AWARENESS_PER_MONITOR_AWARE; i++) {
         SetThreadDpiAwarenessContext(CTX(~i));
+        nc_nccreate_res = FALSE; nc_nccreate_gle = 0;
         HWND hwnd = CreateWindowW(L"DpiTest", L"t", WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, 0, 0, GetModuleHandleW(NULL), NULL);
         CHECK(hwnd != NULL);
         CHECK(GetAwarenessFromDpiAwarenessContext(GetWindowDpiAwarenessContext(hwnd)) == (DPI_AWARENESS)i);
         CHECK(GetDpiForWindow(hwnd) == (i == DPI_AWARENESS_UNAWARE ? 96 : real_dpi));
-        /* EnableNonClientDpiScaling: per-monitor top-level windows succeed at any DPI */
+        /* Win11 26100 (p8s5): EnableNonClientDpiScaling succeeds only during WM_NCCREATE for PMv1 top-level,
+         * and fails without modifying LastError otherwise (including post-CreateWindowW calls). */
+        if (i != DPI_AWARENESS_PER_MONITOR_AWARE) CHECK(!nc_nccreate_res && nc_nccreate_gle == 0xdeadbeef);
+        else CHECK(nc_nccreate_res);
         SetLastError(0xdeadbeef);
-        BOOL nc = EnableNonClientDpiScaling(hwnd);
-        if (i != DPI_AWARENESS_PER_MONITOR_AWARE) CHECK(!nc && GetLastError() == ERROR_INVALID_PARAMETER);
-        else {
-            CHECK(nc);
-            CHECK(EnableNonClientDpiScaling(hwnd));
-        }
+        CHECK(!EnableNonClientDpiScaling(hwnd) && GetLastError() == 0xdeadbeef);
         {
+            nc_nccreate_res = TRUE; nc_nccreate_gle = 0;
             HWND c = CreateWindowW(L"DpiTest", L"nc", WS_CHILD, 0, 0, 10, 10, hwnd, 0, GetModuleHandleW(NULL), NULL);
+            CHECK(!nc_nccreate_res && nc_nccreate_gle == 0xdeadbeef);
             SetLastError(0xdeadbeef);
-            CHECK(!EnableNonClientDpiScaling(c) && GetLastError() == ERROR_INVALID_PARAMETER);
+            CHECK(!EnableNonClientDpiScaling(c) && GetLastError() == 0xdeadbeef);
             DestroyWindow(c);
         }
         UINT dx = 0, dy = 0;

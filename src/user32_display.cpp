@@ -2357,18 +2357,19 @@ static WINAPI LONG tt_GetProcessDpiAwareness(HANDLE p, int *v)
     if (tt_GetProcessDpiAwarenessInternal(p, v)) return 0;
     return (LONG)(0x80070000u | (tt_get_last_error() & 0xffff));
 }
-/* EnableNonClientDpiScaling: for a top-level window of a per-monitor aware context (v1 asks for it, v2 has it).
- * Succeeds at any DPI for per-monitor top-level windows; not per-monitor aware, or a child window: ERROR_INVALID_PARAMETER. */
+/* EnableNonClientDpiScaling (Win11 26100 p8s5): succeeds only during creation (WM_NCCREATE) for a top-level
+ * Per-Monitor v1 window; otherwise returns FALSE without modifying LastError (except invalid HWND -> 1400). */
 static WINAPI BOOL tt_EnableNonClientDpiScaling(HWND h)
 {
     uint32_t ctx, style;
-    bool is_child;
+    bool is_child, in_create;
     {
         tt_window *w = tt_window_get(h);
         if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
-        ctx = w->dpi_ctx; style = w->style; is_child = tt_is_child(w);
+        ctx = w->dpi_ctx; style = w->style; is_child = tt_is_child(w); in_create = w->in_create;
     }
-    if ((ctx & 0xf) != 2 || is_child || (style & WS_CHILD)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!in_create || (ctx & ~DPI_CTX_PROCESS_FLAG) != DPI_CTX_PMV1 || is_child || (style & WS_CHILD))
+        return FALSE;
     return TRUE;
 }
 

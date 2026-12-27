@@ -5036,6 +5036,23 @@ public:
     HRESULT WINAPI put_Value(VARIANT v) override;
     HRESULT WINAPI get_Precision(BYTE *p) override { if (!p || !tt_mem_writable(p, 1)) return E_POINTER; *p = tt::locked_copy(mu_, prec_); return S_OK; }
     HRESULT WINAPI get_NumericScale(BYTE *s) override { if (!s || !tt_mem_writable(s, 1)) return E_POINTER; *s = tt::locked_copy(mu_, scale_); return S_OK; }
+    static bool is_binary_type(LONG t) { return t == 128 /* adBinary */ || t == 204 /* adVarBinary */ || t == 205 /* adLongVarBinary */; }
+    static bool read_bstr_raw_bytes(BSTR b, std::vector<uint8_t> *out)
+    {
+        if (!b) return true;
+        uint32_t blen = 0;
+        if (!tt_peek_copy(&blen, reinterpret_cast<const uint8_t *>(b) - sizeof(uint32_t), sizeof(blen)))
+            return false;
+        if (blen == 0) return true;
+        if (!tt_mem_readable(b, blen)) return false;
+        size_t need = 0;
+        if (!tt::checked_add(out->size(), (size_t)blen, &need) || !tt::try_vec_grow(*out, need))
+            return false;
+        size_t old_sz = out->size();
+        out->resize(need);
+        memcpy(out->data() + old_sz, b, blen);
+        return true;
+    }
     HRESULT WINAPI AppendChunk(VARIANT data) override
     {
         SelfPin pin(this);
@@ -5049,9 +5066,12 @@ public:
         if (hr < 0) return hr;
         VarBoxPin cur_pin(adopt_var(cur));
         if (!cur_pin) return E_OUTOFMEMORY;
+        bool bin_field = is_binary_type(tt::locked_copy(mu_, type_));
 
         VARIANT next; tt_VariantInit(&next);
-        if (cp_pin->v.vt == VT_BSTR) {
+        if (cp_pin->v.vt == VT_EMPTY || cp_pin->v.vt == VT_NULL) {
+            return S_OK;
+        } else if (cp_pin->v.vt == VT_BSTR && !bin_field) {
             std::u16string combined;
             if (cur_pin->v.vt == VT_BSTR && cur_pin->v.bstrVal) {
                 if (!safe_read_wstr(cur_pin->v.bstrVal, &combined, true)) return E_INVALIDARG;
@@ -5065,7 +5085,7 @@ public:
             next.vt = VT_BSTR;
             next.bstrVal = alloc_bstr(combined);
             if (!next.bstrVal) return E_OUTOFMEMORY;
-        } else if (cp_pin->v.vt == (VT_ARRAY | VT_UI1) && cp_pin->v.parray) {
+        } else if ((cp_pin->v.vt == (VT_ARRAY | VT_UI1) && cp_pin->v.parray) || (cp_pin->v.vt == VT_BSTR && bin_field)) {
             using fn_lb = HRESULT (WINAPI *)(SAFEARRAY *, UINT, LONG *);
             using fn_ub = HRESULT (WINAPI *)(SAFEARRAY *, UINT, LONG *);
             using fn_ac = HRESULT (WINAPI *)(SAFEARRAY *, void **);
@@ -5100,9 +5120,15 @@ public:
             if (cur_pin->v.vt == (VT_ARRAY | VT_UI1) && cur_pin->v.parray) {
                 hr = append_sa(cur_pin->v.parray);
                 if (hr < 0) return hr;
+            } else if (cur_pin->v.vt == VT_BSTR && cur_pin->v.bstrVal) {
+                if (!read_bstr_raw_bytes(cur_pin->v.bstrVal, &bytes)) return E_INVALIDARG;
             }
-            hr = append_sa(cp_pin->v.parray);
-            if (hr < 0) return hr;
+            if (cp_pin->v.vt == (VT_ARRAY | VT_UI1)) {
+                hr = append_sa(cp_pin->v.parray);
+                if (hr < 0) return hr;
+            } else if (cp_pin->v.bstrVal) {
+                if (!read_bstr_raw_bytes(cp_pin->v.bstrVal, &bytes)) return E_INVALIDARG;
+            }
             if (bytes.size() > ULONG_MAX) return E_OUTOFMEMORY;
             SAFEARRAY *sa = cv(VT_UI1, 0, (ULONG)bytes.size());
             if (!sa) return E_OUTOFMEMORY;
@@ -5114,8 +5140,6 @@ public:
             }
             next.vt = VT_ARRAY | VT_UI1;
             next.parray = sa;
-        } else if (cp_pin->v.vt == VT_EMPTY || cp_pin->v.vt == VT_NULL) {
-            return S_OK;
         } else {
             return AD_ERR_INVALIDARG_;
         }
@@ -5143,13 +5167,14 @@ public:
 
         pthread_mutex_lock(&mu_);
         size_t pos = chunk_pos_;
+        bool bin_field = is_binary_type(type_);
         pthread_mutex_unlock(&mu_);
 
         if (cur_pin->v.vt == VT_EMPTY || cur_pin->v.vt == VT_NULL) {
             v->vt = VT_NULL;
             return S_OK;
         }
-        if (cur_pin->v.vt == VT_BSTR) {
+        if (cur_pin->v.vt == VT_BSTR && !bin_field) {
             std::u16string s;
             if (cur_pin->v.bstrVal && !safe_read_wstr(cur_pin->v.bstrVal, &s, true)) return E_INVALIDARG;
             if (pos >= s.size()) {
@@ -5164,6 +5189,36 @@ public:
             pthread_mutex_unlock(&mu_);
             v->vt = VT_BSTR;
             v->bstrVal = b;
+            return S_OK;
+        }
+        if (cur_pin->v.vt == VT_BSTR && bin_field) {
+            std::vector<uint8_t> raw;
+            if (cur_pin->v.bstrVal && !read_bstr_raw_bytes(cur_pin->v.bstrVal, &raw)) return E_INVALIDARG;
+            if (pos >= raw.size()) {
+                v->vt = VT_NULL;
+                return S_OK;
+            }
+            using fn_ac = HRESULT (WINAPI *)(SAFEARRAY *, void **);
+            using fn_ua = HRESULT (WINAPI *)(SAFEARRAY *);
+            using fn_cv = SAFEARRAY *(WINAPI *)(VARTYPE, LONG, ULONG);
+            using fn_ds = HRESULT (WINAPI *)(SAFEARRAY *);
+            auto ac = lookup_fn<fn_ac>("oleaut32", "SafeArrayAccessData");
+            auto ua = lookup_fn<fn_ua>("oleaut32", "SafeArrayUnaccessData");
+            auto cv = lookup_fn<fn_cv>("oleaut32", "SafeArrayCreateVector");
+            auto ds = lookup_fn<fn_ds>("oleaut32", "SafeArrayDestroy");
+            if (!ac || !ua || !cv || !ds) return E_FAIL;
+            size_t take = std::min((size_t)length, raw.size() - pos);
+            SAFEARRAY *sa = cv(VT_UI1, 0, (ULONG)take);
+            if (!sa) return E_OUTOFMEMORY;
+            void *dst = nullptr;
+            if (ac(sa, &dst) < 0 || !dst) { ds(sa); return E_FAIL; }
+            memcpy(dst, raw.data() + pos, take);
+            ua(sa);
+            pthread_mutex_lock(&mu_);
+            chunk_pos_ = pos + take;
+            pthread_mutex_unlock(&mu_);
+            v->vt = VT_ARRAY | VT_UI1;
+            v->parray = sa;
             return S_OK;
         }
         if (cur_pin->v.vt == (VT_ARRAY | VT_UI1) && cur_pin->v.parray) {
@@ -7416,7 +7471,8 @@ public:
         SelfPin pin(this);
         if (!v || !tt_mem_writable(v, sizeof(VARIANT))) return E_POINTER;
         tt_VariantInit(v);
-        if (rows == 0) return AD_ERR_INVALIDARG_;
+        if (tt::locked_copy(mu_, state_) == 0) return AD_ERR_OBJECTCLOSED_;
+        if (rows == 0) return AD_ERR_ILLEGALOPERATION_;
         using fn_create = SAFEARRAY *(WINAPI *)(VARTYPE, UINT, const SAFEARRAYBOUND *);
         using fn_put = HRESULT (WINAPI *)(SAFEARRAY *, LONG *, void *);
         using fn_destroy = HRESULT (WINAPI *)(SAFEARRAY *);
@@ -9697,12 +9753,12 @@ public:
     {
         std::u16string path;
         if (src && !safe_read_wstr(src, &path, true)) return E_INVALIDARG;
+        pthread_mutex_lock(&mu_);
+        LONG st = state_;
+        VarBox sb = source_;
+        pthread_mutex_unlock(&mu_);
+        if (st == 0) return AD_ERR_OBJECTCLOSED_;
         if (path.empty()) {
-            pthread_mutex_lock(&mu_);
-            LONG st = state_;
-            VarBox sb = source_;
-            pthread_mutex_unlock(&mu_);
-            if (st == 0) return AD_ERR_OBJECTCLOSED_;
             VarBoxPin bp(std::move(sb));
             if (bp && bp->v.vt == VT_BSTR && bp->v.bstrVal)
                 safe_read_wstr(bp->v.bstrVal, &path, true);
@@ -14077,6 +14133,9 @@ class GenericDmoMftObj final : public tt::Com<GenericDmoMftObj, IMediaObject_> {
         }
         HRESULT WINAPI GetAttributes(IUnknown **a) override
         {
+            if (!a || !tt_mem_writable(a, sizeof(void *))) return E_POINTER;
+            *a = nullptr;
+            if (!p_->has_prop_store_) return E_NOTIMPL;
             return get_or_create_mf_attrs(p_->mu_, p_->mft_attrs_, a);
         }
         HRESULT WINAPI GetInputStreamAttributes(DWORD id, IUnknown **a) override
@@ -14234,8 +14293,8 @@ class GenericDmoMftObj final : public tt::Com<GenericDmoMftObj, IMediaObject_> {
         HRESULT WINAPI ProcessInput(DWORD id, IUnknown *sample, DWORD) override
         {
             SelfPin pin(p_);
-            if (id >= p_->num_in_) return (HRESULT)0xC00D36B3;
             if (!sample || !tt_probe_com_slots(sample, {})) return E_POINTER;
+            if (id >= p_->num_in_) return (HRESULT)0xC00D36B3;
             static constexpr GUID kIID_IMFSample = { 0xc40a00f2, 0xb93a, 0x4d80, { 0xae,0x8c,0x5a,0x1c,0x63,0x4f,0x58,0xe4 } };
             IUnknown *smp = nullptr;
             if (qi_guest_hr(sample, kIID_IMFSample, &smp) < 0 || !smp) return E_INVALIDARG;
@@ -15717,11 +15776,14 @@ public:
         pthread_mutex_unlock(&mu_);
         return S_OK;
     }
+    static constexpr ULONGLONG SPFEI_FLAGCHECK_ = (1ULL << 30) | (1ULL << 33);
     HRESULT wait_for_notify_event(DWORD ms)
     {
         pthread_mutex_lock(&mu_);
-        HANDLE h = (mode_ == Mode::Win32Ev) ? ev_ : nullptr;
+        Mode m = mode_;
+        HANDLE h = (m == Mode::Win32Ev) ? ev_ : nullptr;
         pthread_mutex_unlock(&mu_);
+        if (m != Mode::Win32Ev) return (m == Mode::None) ? S_FALSE : SPERR_ALREADY_INITIALIZED_;
         if (!h) return S_FALSE;
         using fn_w = DWORD (WINAPI *)(HANDLE, DWORD);
         auto fn = lookup_fn<fn_w>("kernel32", "WaitForSingleObject");
@@ -15731,12 +15793,15 @@ public:
     HANDLE get_notify_event_handle()
     {
         pthread_mutex_lock(&mu_);
-        HANDLE h = (mode_ == Mode::Win32Ev && ev_) ? ev_ : (HANDLE)(intptr_t)-1;
+        HANDLE h = (mode_ == Mode::Win32Ev && ev_) ? ev_ : nullptr;
         pthread_mutex_unlock(&mu_);
         return h;
     }
     HRESULT set_interest(ULONGLONG ev, ULONGLONG q)
     {
+        if ((ev && (ev & SPFEI_FLAGCHECK_) != SPFEI_FLAGCHECK_) ||
+            (q && (q & SPFEI_FLAGCHECK_) != SPFEI_FLAGCHECK_))
+            return E_INVALIDARG;
         pthread_mutex_lock(&mu_);
         interest_ = ev;
         queued_interest_ = q;
@@ -15826,7 +15891,7 @@ public:
         if (take > 0 && !tt_poke_copy(array, out.data(), (size_t)take * sizeof(SPEVENT_)))
             return E_POINTER;
         if (fetched && !tt_poke(fetched, take)) return E_POINTER;
-        return (take == count && count > 0) ? S_OK : S_FALSE;
+        return (take == count) ? S_OK : S_FALSE;
     }
     HRESULT get_info(SPEVENTSOURCEINFO_ *info)
     {
@@ -19074,49 +19139,10 @@ public:
     }
     HRESULT WINAPI Clone(IStream_ **pp) override
     {
-        SelfPin pin(this);
-        if (!pp || !tt_mem_writable(pp, sizeof(void *))) return STG_E_INVALIDPOINTER_;
-        *pp = nullptr;
-        ComBox<IStream_> bs;
-        HRESULT st = snap_open_stream(&bs);
-        if (st == SPERR_STREAM_CLOSED_) return E_NOTIMPL;
-        if (st < 0) return st;
-        auto *cl = new (std::nothrow) SpStreamObj(is_file_stream_);
-        if (!cl) return E_OUTOFMEMORY;
-        if (bs && bs->ptr) {
-            ComBoxPin bs_pin(std::move(bs));
-            if (!tt_probe_com_slots(bs_pin.ptr(), {13})) { cl->Release(); return E_INVALIDARG; }
-            IStream_ *cloned_bs = nullptr;
-            HRESULT hr;
-            { tt::AppCall app; hr = bs_pin.ptr()->Clone(&cloned_bs); }
-            if (hr < 0 || !cloned_bs) { cl->Release(); return hr < 0 ? hr : E_FAIL; }
-            pthread_mutex_lock(&mu_);
-            cl->fmt_id_ = fmt_id_;
-            cl->wfx_blob_ = wfx_blob_;
-            pthread_mutex_unlock(&mu_);
-            cl->base_stream_ = adopt_com(cloned_bs);
-            if (!cl->base_stream_) { cl->Release(); return E_OUTOFMEMORY; }
-            cl->state_ = State::Open;
-            if (!tt_poke(pp, static_cast<IStream_ *>(cl))) {
-                cl->Release();
-                return STG_E_INVALIDPOINTER_;
-            }
-            return S_OK;
-        }
-        pthread_mutex_lock(&mu_);
-        if (state_ != State::Open) { State s = state_; pthread_mutex_unlock(&mu_); cl->Release(); return s == State::Closed ? E_NOTIMPL : SPERR_UNINITIALIZED_; }
-        if (!try_vec_grow(cl->data_, data_.size())) { pthread_mutex_unlock(&mu_); cl->Release(); return E_OUTOFMEMORY; }
-        cl->data_ = data_;
-        cl->pos_ = pos_;
-        cl->fmt_id_ = fmt_id_;
-        cl->wfx_blob_ = wfx_blob_;
-        cl->state_ = State::Open;
-        pthread_mutex_unlock(&mu_);
-        if (!tt_poke(pp, static_cast<IStream_ *>(cl))) {
-            cl->Release();
-            return STG_E_INVALIDPOINTER_;
-        }
-        return S_OK;
+        /* Win11 26100 (S149-RP-04): ISpStream::Clone is not implemented. */
+        if (pp && !tt_mem_writable(pp, sizeof(void *))) return STG_E_INVALIDPOINTER_;
+        if (pp) *pp = nullptr;
+        return E_NOTIMPL;
     }
     HRESULT WINAPI GetFormat(GUID *fmt, WAVEFORMATEX_ **wave) override
     {
@@ -20741,11 +20767,15 @@ class SpVoiceObj final : public ISpVoice_ {
         HRESULT WINAPI get_EventInterests(DWORD *fl) override
         {
             if (!fl || !tt_mem_writable(fl, sizeof(DWORD))) return E_POINTER;
-            DWORD v = (DWORD)p_->evq_.interest();
+            DWORD v = (DWORD)(p_->evq_.interest() & ~SpEventQueue::SPFEI_FLAGCHECK_);
             *fl = v;
             return S_OK;
         }
-        HRESULT WINAPI put_EventInterests(DWORD fl) override { return p_->SetInterest(fl, fl); }
+        HRESULT WINAPI put_EventInterests(DWORD fl) override
+        {
+            ULONGLONG m = fl ? ((ULONGLONG)fl | SpEventQueue::SPFEI_FLAGCHECK_) : 0ULL;
+            return p_->SetInterest(m, m);
+        }
         HRESULT WINAPI put_Priority(DWORD pr) override { return p_->SetPriority(pr); }
         HRESULT WINAPI get_Priority(DWORD *pr) override { return p_->GetPriority(pr); }
         HRESULT WINAPI put_AlertBoundary(DWORD b) override { return p_->SetAlertBoundary(b); }

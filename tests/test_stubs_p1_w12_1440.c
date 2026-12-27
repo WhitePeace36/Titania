@@ -592,14 +592,17 @@ static void test_moniker_parse_and_clean_rot(void)
         CHK(IRunningObjectTable_IsRunning(rot, mkA) == S_OK, "mkA not running before clean");
         CHK(IRunningObjectTable_IsRunning(rot, mkB) == S_OK, "mkB not running before clean");
 
-        /* Clean worker apartment only */
+        /* Win11 26100 (p8s4): foreign TID and 0 return S_OK without revoking entries; own STA TID revokes own entry */
         CHK(fnClean(ctx.tid) == S_OK, "CleanROTForApartment(tidB) failed");
-        CHK(IRunningObjectTable_IsRunning(rot, mkB) == S_FALSE, "mkB still running after CleanROTForApartment(tidB)");
+        CHK(IRunningObjectTable_IsRunning(rot, mkB) == S_OK, "mkB must stay running after foreign CleanROTForApartment(tidB)");
         CHK(IRunningObjectTable_IsRunning(rot, mkA) == S_OK, "mkA wrongly revoked by CleanROTForApartment(tidB)");
 
-        /* Clean current apartment via 0 */
         CHK(fnClean(0) == S_OK, "CleanROTForApartment(0) failed");
-        CHK(IRunningObjectTable_IsRunning(rot, mkA) == S_FALSE, "mkA still running after CleanROTForApartment(0)");
+        CHK(IRunningObjectTable_IsRunning(rot, mkA) == S_OK, "mkA must stay running after CleanROTForApartment(0)");
+
+        CHK(fnClean(GetCurrentThreadId()) == S_OK, "CleanROTForApartment(self) failed");
+        CHK(IRunningObjectTable_IsRunning(rot, mkA) == S_FALSE, "mkA still running after CleanROTForApartment(self)");
+        if (ctx.cookie) IRunningObjectTable_Revoke(rot, ctx.cookie);
 
         SetEvent(ctx.done_ev);
         if (th) { WaitForSingleObject(th, 5000); CloseHandle(th); }
@@ -1307,19 +1310,9 @@ static void test_oleaut_views_and_typecomp(void)
         CHK(ITypeInfo_GetContainingTypeLib(dti, &dtl, &didx) == E_NOTIMPL && dtl == NULL,
             "DispTypeInfo::GetContainingTypeLib Win11 invariant broken");
 
-        ITypeComp *dtc = NULL;
-        CHK(ITypeInfo_GetTypeComp(dti, &dtc) == S_OK && dtc != NULL, "DispTypeInfo::GetTypeComp failed");
-        if (dtc) {
-            ITypeInfo *bti = NULL;
-            DESCKIND dk = DESCKIND_NONE;
-            BINDPTR bp; memset(&bp, 0, sizeof(bp));
-            CHK(ITypeComp_Bind(dtc, (LPOLESTR)L"Ping", 0, INVOKE_FUNC, &bti, &dk, &bp) == S_OK &&
-                dk == DESCKIND_FUNCDESC && bti != NULL && bp.lpfuncdesc && bp.lpfuncdesc->memid == 7,
-                "DispTypeInfo TypeComp::Bind(Ping) dk=%d", (int)dk);
-            if (bti && bp.lpfuncdesc) ITypeInfo_ReleaseFuncDesc(bti, bp.lpfuncdesc);
-            if (bti) ITypeInfo_Release(bti);
-            ITypeComp_Release(dtc);
-        }
+        /* Win11 26100 (p8s4): DispTypeInfo::GetTypeComp returns E_NOTIMPL + NULL */
+        ITypeComp *dtc = (ITypeComp *)(uintptr_t)1;
+        CHK(ITypeInfo_GetTypeComp(dti, &dtc) == E_NOTIMPL && dtc == NULL, "DispTypeInfo::GetTypeComp Win11 E_NOTIMPL");
         (void)ping_fn;
         ITypeInfo_Release(dti);
     }

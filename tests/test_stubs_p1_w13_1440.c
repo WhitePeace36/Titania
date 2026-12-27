@@ -528,13 +528,14 @@ static void test_adodb_w13(void)
             CHECK(f1v->AppendChunk(f1, c1) == S_OK, "AppendChunk 1");
             CHECK(f1v->AppendChunk(f1, c2) == S_OK, "AppendChunk 2");
             VariantClear(&c1); VariantClear(&c2);
+            /* Win11 26100 (S149-RP-03): adVarBinary Field::GetChunk returns VT_ARRAY|VT_UI1 */
             VARIANT g1, g2, g3;
             VariantInit(&g1); VariantInit(&g2); VariantInit(&g3);
-            CHECK(f1v->GetChunk(f1, 5, &g1) == S_OK && g1.vt == VT_BSTR && wcscmp(g1.bstrVal, L"Hello") == 0,
-                  "GetChunk 1 vt=%u", g1.vt);
-            CHECK(f1v->GetChunk(f1, 5, &g2) == S_OK && g2.vt == VT_BSTR && wcscmp(g2.bstrVal, L"World") == 0,
-                  "GetChunk 2 vt=%u", g2.vt);
-            CHECK(f1v->GetChunk(f1, 5, &g3) == S_OK && g3.vt == VT_NULL, "GetChunk EOF vt=%u", g3.vt);
+            CHECK(f1v->GetChunk(f1, 10, &g1) == S_OK && g1.vt == (VT_ARRAY | VT_UI1) && g1.parray != NULL,
+                  "GetChunk 1 vt=0x%x", g1.vt);
+            CHECK(f1v->GetChunk(f1, 10, &g2) == S_OK && g2.vt == (VT_ARRAY | VT_UI1) && g2.parray != NULL,
+                  "GetChunk 2 vt=0x%x", g2.vt);
+            CHECK(f1v->GetChunk(f1, 10, &g3) == S_OK && g3.vt == VT_NULL, "GetChunk EOF vt=0x%x", g3.vt);
             VariantClear(&g1); VariantClear(&g2); VariantClear(&g3);
         }
     }
@@ -556,8 +557,8 @@ static void test_adodb_w13(void)
     CHECK(rsv->Requery(rs, 0) == S_OK, "Requery");
     CHECK(rsv->_xResync(rs, 3) == S_OK, "_xResync");
     VARIANT rows_v; VariantInit(&rows_v);
-    /* R1 #6 regression: GetRows(0, ...) -> AD_ERR_INVALIDARG (0x800A0BB9) */
-    CHECK(rsv->GetRows(rs, 0, opt, opt, &rows_v) == (HRESULT)0x800A0BB9, "GetRows(0) -> 0x800A0BB9");
+    /* Win11 26100 (S149-RP-03): GetRows(0, ...) -> adErrIllegalOperation (0x800A0C93) */
+    CHECK(rsv->GetRows(rs, 0, opt, opt, &rows_v) == (HRESULT)0x800A0C93, "GetRows(0) -> 0x800A0C93");
     CHECK(rsv->GetRows(rs, -1, opt, opt, &rows_v) == S_OK && rows_v.vt == (VT_ARRAY | VT_VARIANT) && rows_v.parray != NULL,
           "GetRows vt=0x%x", rows_v.vt);
     if (rows_v.vt == (VT_ARRAY | VT_VARIANT) && rows_v.parray) {
@@ -589,10 +590,14 @@ static void test_adodb_w13(void)
         GetTempFileNameW(tmpdir, L"w13", 0, tmpfile);
         BSTR bsrc = SysAllocString(tmpfile);
         const AdoRecVt *rv = *(const AdoRecVt **)rec;
-        CHECK(rv->DeleteRecord(rec, bsrc, VARIANT_FALSE) == S_OK, "DeleteRecord");
+        /* Win11 26100 (S149-RP-03): closed Record::DeleteRecord returns adErrObjectClosed (0x800A0E78) */
+        CHECK(rv->DeleteRecord(rec, bsrc, VARIANT_FALSE) == (HRESULT)0x800A0E78, "closed DeleteRecord -> 0x800A0E78");
+        CHECK(VSLOT(rec, 21, HRESULT (WINAPI *)(void *, VARIANT, VARIANT, LONG, LONG, LONG, BSTR, BSTR))(rec, opt, opt, 0, 0, 0, NULL, NULL) == S_OK, "Record::Open");
+        CHECK(rv->DeleteRecord(rec, bsrc, VARIANT_FALSE) == S_OK, "open DeleteRecord");
         CHECK(GetFileAttributesW(tmpfile) == INVALID_FILE_ATTRIBUTES, "DeleteRecord removed file");
         SysFreeString(bsrc);
-        /* R1 #6 regression: failing DeleteRecord (non-empty dir) returns Win32 HRESULT, not adErrObjectClosed */
+        /* Open again to verify failing DeleteRecord (non-empty dir) returns Win32 HRESULT */
+        CHECK(VSLOT(rec, 21, HRESULT (WINAPI *)(void *, VARIANT, VARIANT, LONG, LONG, LONG, BSTR, BSTR))(rec, opt, opt, 0, 0, 0, NULL, NULL) == S_OK, "Record::Open 2");
         WCHAR ndir[MAX_PATH], nchild[MAX_PATH];
         swprintf(ndir, MAX_PATH, L"%ls\\w13_ne_%lu", tmpdir, (unsigned long)GetCurrentProcessId());
         swprintf(nchild, MAX_PATH, L"%ls\\f.txt", ndir);
@@ -679,17 +684,11 @@ static void test_dmo_mft_w13(void)
     if (!mft) return;
     const MftVt *mv = *(const MftVt **)mft;
 
-    void *attrs = NULL;
+    /* Win11 26100 (S149-RP-32): CColorControlDmo::GetAttributes returns E_NOTIMPL */
+    void *attrs = (void *)(uintptr_t)1;
     hr = mv->GetAttributes(mft, &attrs);
-    CHECK(hr == S_OK && attrs != NULL, "MftTearOff::GetAttributes hr=0x%08lx attrs=%p", (unsigned long)hr, attrs);
-    if (attrs) {
-        const MfAttrVt *av = *(const MfAttrVt **)attrs;
-        UINT32 got = 0;
-        CHECK(av->SetUINT32(attrs, &TEST_ATTR_KEY, 42) == S_OK &&
-              av->GetUINT32(attrs, &TEST_ATTR_KEY, &got) == S_OK && got == 42,
-              "MftTearOff attributes roundtrip");
-        ((IUnknown *)attrs)->lpVtbl->Release((IUnknown *)attrs);
-    }
+    CHECK(hr == E_NOTIMPL && attrs == NULL, "MftTearOff::GetAttributes Win11 E_NOTIMPL hr=0x%08lx attrs=%p", (unsigned long)hr, attrs);
+    (void)TEST_ATTR_KEY;
 
     HMODULE hmf = LoadLibraryA("mfplat.dll");
     typedef HRESULT (WINAPI *fn_cs)(void **);
@@ -835,7 +834,7 @@ static void test_sapi_w13(void)
         CHECK(vv->SetNotifyWin32Event(voice) == S_OK, "SetNotifyWin32Event");
         HANDLE ev = vv->GetNotifyEventHandle(voice);
         CHECK(ev != NULL, "GetNotifyEventHandle != NULL");
-        ULONGLONG mask = (1ULL << 1) | (1ULL << 2); /* START_INPUT_STREAM | END_INPUT_STREAM */
+        ULONGLONG mask = (1ULL << 1) | (1ULL << 2) | (1ULL << 30) | (1ULL << 33); /* SPFEI(START|END) */
         CHECK(vv->SetInterest(voice, mask, mask) == S_OK, "SetInterest");
 
         /* Route output to an in-memory SpStream so Speak doesn't need audio device */
@@ -862,15 +861,15 @@ static void test_sapi_w13(void)
         CHECK((hr == S_OK || hr == S_FALSE) && got >= 2 && evs[0].eEventId == 1 && evs[got - 1].eEventId == 2,
               "GetEvents hr=0x%08lx got=%lu e0=%u elast=%u", (unsigned long)hr, (unsigned long)got, got ? evs[0].eEventId : 0, got ? evs[got - 1].eEventId : 0);
 
-        /* R1 #11 regression: GetEvents(0, ...) -> S_FALSE (matches existing SAPI test_p2_com_notimpl_w3_1440); non-Win32Ev mode -> INVALID_HANDLE_VALUE / S_FALSE */
+        /* Win11 26100 (S149-RP-04): GetEvents(0, ...) -> S_OK; non-Win32Ev mode -> NULL / SPERR_ALREADY_INITIALIZED */
         got = 99;
-        CHECK(vv->GetEvents(voice, 0, NULL, &got) == S_FALSE && got == 0, "GetEvents(0) -> S_FALSE got=%lu", (unsigned long)got);
+        CHECK(vv->GetEvents(voice, 0, NULL, &got) == S_OK && got == 0, "GetEvents(0) -> S_OK got=%lu", (unsigned long)got);
 
         /* Callback notification */
         g_sapi_cb_hits = 0;
         CHECK(vv->SetNotifyCallbackFunction(voice, (void *)sapi_notify_cb, 0x13, 0x42) == S_OK, "SetNotifyCallbackFunction");
-        CHECK(vv->GetNotifyEventHandle(voice) == INVALID_HANDLE_VALUE, "GetNotifyEventHandle after CbFn == INVALID_HANDLE_VALUE");
-        CHECK(vv->WaitForNotifyEvent(voice, 0) == S_FALSE, "WaitForNotifyEvent after CbFn == S_FALSE");
+        CHECK(vv->GetNotifyEventHandle(voice) == NULL, "GetNotifyEventHandle after CbFn == NULL");
+        CHECK(vv->WaitForNotifyEvent(voice, 0) == (HRESULT)0x80045002, "WaitForNotifyEvent after CbFn == 0x80045002");
         CHECK(vv->Speak(voice, L"Cb", 0, NULL) == S_OK, "Speak for callback");
         CHECK(g_sapi_cb_hits > 0, "SAPI notify callback fired (%ld)", (long)g_sapi_cb_hits);
 
@@ -902,17 +901,14 @@ static void test_sapi_w13(void)
             CHECK(sv->Write(stm, "SAPIW13!", 8, &wr) == S_OK && wr == 8, "SpStream Write");
             LARGE_INTEGER z; z.QuadPart = 0;
             sv->Seek(stm, z, STREAM_SEEK_SET, NULL);
-            void *cloned = NULL;
+            void *cloned = (void *)(uintptr_t)1;
             hr = sv->Clone(stm, &cloned);
-            CHECK(hr == S_OK && cloned != NULL, "SpStream::Clone hr=0x%08lx cloned=%p", (unsigned long)hr, cloned);
-            if (cloned) {
-                const SpStreamVt *cv = *(const SpStreamVt **)cloned;
-                char buf[16] = { 0 };
-                ULONG rd = 0;
-                CHECK(cv->Read(cloned, buf, 8, &rd) == S_OK && rd == 8 && memcmp(buf, "SAPIW13!", 8) == 0,
-                      "SpStream Clone Read rd=%lu buf=%s", (unsigned long)rd, buf);
-                ((IUnknown *)cloned)->lpVtbl->Release((IUnknown *)cloned);
-            }
+            /* Win11 26100 (S149-RP-04): ISpStream::Clone returns E_NOTIMPL */
+            CHECK(hr == E_NOTIMPL && cloned == NULL, "SpStream::Clone Win11 E_NOTIMPL hr=0x%08lx cloned=%p", (unsigned long)hr, cloned);
+            char buf[16] = { 0 };
+            ULONG rd = 0;
+            CHECK(sv->Read(stm, buf, 8, &rd) == S_OK && rd == 8 && memcmp(buf, "SAPIW13!", 8) == 0,
+                  "SpStream Read rd=%lu buf=%s", (unsigned long)rd, buf);
             ((IUnknown *)stm)->lpVtbl->Release((IUnknown *)stm);
             DeleteFileW(tf);
         }
@@ -1226,11 +1222,10 @@ static void test_mshtml_w13(void)
 
         void *mc2 = NULL;
         if (((IUnknown *)doc2)->lpVtbl->QueryInterface((IUnknown *)doc2, &IID_IMarkupContainer2_t, &mc2) == S_OK && mc2) {
-            /* IMarkupContainer2::GetMasterElement is slot 9 */
-            void *master = NULL;
+            /* Win11 26100 (S149-RP-35): top-level HTMLDocument GetMasterElement -> S_OK, NULL */
+            void *master = (void *)(uintptr_t)1;
             hr = VSLOT(mc2, 9, HRESULT (WINAPI *)(void *, void **))(mc2, &master);
-            CHECK(hr == S_OK && master != NULL, "IMarkupContainer2::GetMasterElement hr=0x%08lx m=%p", (unsigned long)hr, master);
-            if (master) ((IUnknown *)master)->lpVtbl->Release((IUnknown *)master);
+            CHECK(hr == S_OK && master == NULL, "IMarkupContainer2::GetMasterElement hr=0x%08lx m=%p", (unsigned long)hr, master);
             ((IUnknown *)mc2)->lpVtbl->Release((IUnknown *)mc2);
         }
 
@@ -1347,10 +1342,11 @@ static void test_mshtml_w13(void)
             CHECK(VSLOT(win2, 62, HRESULT (WINAPI *)(void *, LONG, LONG))(win2, 10, 20) == S_OK, "window.scroll");
             CHECK(VSLOT(win2, 70, HRESULT (WINAPI *)(void *, LONG, LONG))(win2, 5, 15) == S_OK, "window.scrollBy");
             CHECK(VSLOT(win2, 71, HRESULT (WINAPI *)(void *, LONG, LONG))(win2, 100, 200) == S_OK, "window.scrollTo");
-            CHECK(VSLOT(win2, 72, HRESULT (WINAPI *)(void *, LONG, LONG))(win2, 10, 10) == S_OK, "window.moveTo");
-            CHECK(VSLOT(win2, 73, HRESULT (WINAPI *)(void *, LONG, LONG))(win2, 5, 5) == S_OK, "window.moveBy");
-            CHECK(VSLOT(win2, 74, HRESULT (WINAPI *)(void *, LONG, LONG))(win2, 320, 240) == S_OK, "window.resizeTo");
-            CHECK(VSLOT(win2, 75, HRESULT (WINAPI *)(void *, LONG, LONG))(win2, 10, 10) == S_OK, "window.resizeBy");
+            /* Win11 26100 (S149-RP-06): unhosted window moveTo/moveBy/resizeTo/resizeBy -> S_FALSE */
+            CHECK(VSLOT(win2, 72, HRESULT (WINAPI *)(void *, LONG, LONG))(win2, 10, 10) == S_FALSE, "window.moveTo");
+            CHECK(VSLOT(win2, 73, HRESULT (WINAPI *)(void *, LONG, LONG))(win2, 5, 5) == S_FALSE, "window.moveBy");
+            CHECK(VSLOT(win2, 74, HRESULT (WINAPI *)(void *, LONG, LONG))(win2, 320, 240) == S_FALSE, "window.resizeTo");
+            CHECK(VSLOT(win2, 75, HRESULT (WINAPI *)(void *, LONG, LONG))(win2, 10, 10) == S_FALSE, "window.resizeBy");
 
             /* IHTMLWindow3::get_clipboardData (slot 18) backed by Win32 clipboard */
             void *win3 = NULL;
@@ -1417,24 +1413,11 @@ static void test_mshtml_w13(void)
                     hr = VSLOT(ev2, 62, HRESULT (WINAPI *)(void *, void **))(ev2, &dt);
                     CHECK(hr == S_OK && dt == NULL, "click get_dataTransfer hr=0x%08lx dt=%p", (unsigned long)hr, dt);
 
+                    /* Win11 26100 (S149-RP-06): synthetic createEventObject() "drop" get_dataTransfer -> S_OK, NULL */
                     VSLOT(ev2, 38, HRESULT (WINAPI *)(void *, BSTR))(ev2, tdrop);
-                    dt = NULL;
+                    dt = (void *)(uintptr_t)1;
                     hr = VSLOT(ev2, 62, HRESULT (WINAPI *)(void *, void **))(ev2, &dt);
-                    CHECK(hr == S_OK && dt != NULL, "drop get_dataTransfer hr=0x%08lx dt=%p", (unsigned long)hr, dt);
-                    if (dt) {
-                        BSTR fmt = SysAllocString(L"Text");
-                        VARIANT vs; VariantInit(&vs); vs.vt = VT_BSTR; vs.bstrVal = SysAllocString(L"DropPayload");
-                        VARIANT_BOOL ok = VARIANT_FALSE;
-                        CHECK(VSLOT(dt, 7, HRESULT (WINAPI *)(void *, BSTR, VARIANT *, VARIANT_BOOL *))(dt, fmt, &vs, &ok) == S_OK && ok == VARIANT_TRUE,
-                              "event.dataTransfer.setData");
-                        VariantClear(&vs);
-                        VARIANT vg; VariantInit(&vg);
-                        CHECK(VSLOT(dt, 8, HRESULT (WINAPI *)(void *, BSTR, VARIANT *))(dt, fmt, &vg) == S_OK &&
-                              vg.vt == VT_BSTR && wcscmp(vg.bstrVal, L"DropPayload") == 0, "event.dataTransfer.getData");
-                        VariantClear(&vg);
-                        SysFreeString(fmt);
-                        ((IUnknown *)dt)->lpVtbl->Release((IUnknown *)dt);
-                    }
+                    CHECK(hr == S_OK && dt == NULL, "drop get_dataTransfer hr=0x%08lx dt=%p", (unsigned long)hr, dt);
                     SysFreeString(tclick); SysFreeString(tdrop);
                     ((IUnknown *)ev2)->lpVtbl->Release((IUnknown *)ev2);
                 }

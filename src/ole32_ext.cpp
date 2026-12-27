@@ -4277,8 +4277,10 @@ static WINAPI HRESULT tt_CoQueryProxyBlanket(tt::IUnknown *proxy, DWORD *authn_s
 static WINAPI HRESULT tt_CoRegisterActivationFilter(tt::IUnknown *filter)
 {
     if (!filter) return E_INVALIDARG;
-    /* Per MSDN/Win11: COM does not AddRef the activation filter and rejects re-registration with CO_E_ACTIVATIONFILTER_ALREADY_REGISTERED (0x80004021) */
+    /* Win11 26100 (S148-RP-35): COM does not AddRef; re-registering the same pointer returns S_OK,
+     * a different pointer returns CO_E_ACTIVATIONFILTER_ALREADY_REGISTERED (0x80004021). */
     tt::ScopedLock l(g_com_ext_lock);
+    if (g_activation_filter == filter) return S_OK;
     if (g_activation_filter) return (HRESULT)0x80004021u;
     g_activation_filter = filter;
     return S_OK;
@@ -7404,10 +7406,11 @@ static WINAPI HRESULT tt_GetObjectFromRotByPath(const WCHAR *szPath, tt::IUnknow
 }
 static WINAPI HRESULT tt_CleanROTForApartment(DWORD dwAptId)
 {
-    if (!dwAptId) {
-        auto gtid = api<DWORD (WINAPI *)(void)>("kernel32", "GetCurrentThreadId");
-        dwAptId = gtid ? gtid() : 0;
-    }
+    /* Win11 26100 (p8s4): dwAptId == 0 and foreign thread IDs return S_OK without revoking ROT entries. */
+    if (!dwAptId) return S_OK;
+    auto gtid = api<DWORD (WINAPI *)(void)>("kernel32", "GetCurrentThreadId");
+    DWORD cur_tid = gtid ? gtid() : 0;
+    if (!cur_tid || dwAptId != cur_tid) return S_OK;
     tt_rot_clean_apartment(dwAptId);
     return S_OK;
 }

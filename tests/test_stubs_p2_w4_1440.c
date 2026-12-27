@@ -758,13 +758,14 @@ static void test_mfplay_neg_rate(void)
     if (pl) {
         void **vt = *(void ***)pl;
         /* IMFPMediaPlayer: SetRate=slot 10, GetRate=slot 11, GetSupportedRates=slot 12, Shutdown=slot 38 */
+        /* Win11 26100 (S149-RP-29): without media, GetSupportedRates(FALSE) -> 0xC00D36D0, SetRate(-9.0f) -> S_OK */
         float slow = 1.0f, fast = 1.0f;
         HRESULT hr = ((HRESULT (WINAPI *)(void *, BOOL, float *, float *))vt[12])(pl, FALSE, &slow, &fast);
-        CHECK(hr == S_OK && fast < 0.0f, "GetSupportedRates(reverse) hr=0x%lx fast=%.2f", (unsigned long)hr, fast);
+        CHECK(hr == (HRESULT)0xC00D36D0u, "GetSupportedRates(reverse) hr=0x%lx", (unsigned long)hr);
         hr = ((HRESULT (WINAPI *)(void *, float))vt[10])(pl, -1.0f);
         CHECK(hr == S_OK, "SetRate(-1.0f) hr=0x%lx", (unsigned long)hr);
         hr = ((HRESULT (WINAPI *)(void *, float))vt[10])(pl, -9.0f);
-        CHECK(hr == (HRESULT)0xC00D36D0u /* MF_E_UNSUPPORTED_RATE */, "SetRate(-9.0f) unsupported");
+        CHECK(hr == S_OK, "SetRate(-9.0f) hr=0x%lx", (unsigned long)hr);
         hr = ((HRESULT (WINAPI *)(void *, float))vt[10])(pl, 0.0f);
         CHECK(hr == (HRESULT)0xC00D3702u /* MF_E_OUT_OF_RANGE */, "SetRate(0.0f) out of range");
         ((HRESULT (WINAPI *)(void *))vt[38])(pl);

@@ -3458,8 +3458,11 @@ struct DispTypeInfoImpl final : ITypeInfo {
     }
     HRESULT WINAPI GetTypeComp(ITypeComp **out) override
     {
-        if (iface) return iface->GetTypeComp(out);
-        return make_ti_typecomp(static_cast<ITypeInfo *>(this), out);
+        /* Win11 26100 (p8s4): CreateDispTypeInfo does not support ITypeComp -> E_NOTIMPL. */
+        if (!out) return E_INVALIDARG;
+        if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        return E_NOTIMPL;
     }
     HRESULT WINAPI GetFuncDesc(UINT idx, FUNCDESC **out) override
     {
