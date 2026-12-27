@@ -17,7 +17,8 @@
 /* in dirfd: those whose process is gone, or had this process's id. Not while this process writes files with this tag there */
 static inline void tt_stale_temps_remove(int dirfd, const char *tag)
 {
-    int fd = openat(dirfd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int fd;
+    do { fd = openat(dirfd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
     DIR *d = fd >= 0 ? fdopendir(fd) : nullptr;
     if (!d) { if (fd >= 0) close(fd); return; }
     while (struct dirent *e = readdir(d)) {

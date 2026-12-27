@@ -60,7 +60,8 @@ static inline size_t own_functions(const uintptr_t *pc, size_t n, own_function *
     };
     auto open_matching = [&](const char *path) -> int {
         if (!path || !*path) return -1;
-        int f = open(path, O_RDONLY | O_CLOEXEC);
+        int f;
+        do { f = open(path, O_RDONLY | O_CLOEXEC); } while (f < 0 && errno == EINTR);
         if (f < 0) return -1;
         if (!read_at(f, &e, sizeof e, 0) || memcmp(&e, self.dlfo_map_start, sizeof e) != 0) {
             close(f);

@@ -96,7 +96,8 @@ std::string dir_of(const std::string &p) { size_t s = p.find_last_of('/'); retur
 static bool elf_class_ok(const std::string &p)
 {
     unsigned char id[EI_NIDENT];
-    int fd = open(p.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    int fd;
+    do { fd = open(p.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
     if (fd < 0) return false;
     struct stat st;
     bool ok = !fstat(fd, &st) && S_ISREG(st.st_mode);

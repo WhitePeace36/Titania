@@ -14,7 +14,8 @@ static inline int tt_proc_kept_fd(uint64_t *kept, const char *path)
     uint64_t k = __atomic_load_n(kept, __ATOMIC_ACQUIRE);   /* pid << 32 | descriptor */
     DWORD pid = tt_self_pid();
     if (__builtin_expect((DWORD)(k >> 32) == pid, 1)) return (int)(uint32_t)k;
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    int fd;
+    do { fd = open(path, O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
     if (fd < 0) return -1;
     if (__atomic_compare_exchange_n(kept, &k, (uint64_t)pid << 32 | (uint32_t)fd, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return fd;
     close(fd);   /* another thread was first */

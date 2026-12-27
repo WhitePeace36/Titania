@@ -1798,7 +1798,8 @@ static bool migrate_copy(int from, const char *name, int to, mode_t mode)
     static uint64_t seq;
     char tmp[NAME_MAX + 32];
     snprintf(tmp, sizeof tmp, ".tt-wow64-%d-%llu.tmp", (int)getpid(), (unsigned long long)__atomic_add_fetch(&seq, 1, __ATOMIC_RELAXED));
-    int out = openat(to, tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode & 0777);
+    int out;
+    do { out = openat(to, tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode & 0777); } while (out < 0 && errno == EINTR);
     if (out < 0) { close(in); return false; }
     bool ok = true;
     std::vector<char> b(65536);
@@ -1861,8 +1862,9 @@ static int migrate_dir(int from, int to, const std::string &rel, int depth)
             if (ex || depth >= 16) continue;
             const std::string *tn = find(n);
             if (!tn && mkdirat(to, n, 0755)) continue;
-            int f2 = openat(from, n, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-            int t2 = openat(to, tn ? tn->c_str() : n, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);   /* a file or link there: no */
+            int f2, t2;
+            do { f2 = openat(from, n, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC); } while (f2 < 0 && errno == EINTR);
+            do { t2 = openat(to, tn ? tn->c_str() : n, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC); } while (t2 < 0 && errno == EINTR);   /* a file or link there: no */
             if (f2 >= 0 && t2 >= 0) copied += migrate_dir(f2, t2, r, depth + 1);
             if (f2 >= 0) close(f2);
             if (t2 >= 0) close(t2);
@@ -1879,16 +1881,18 @@ static void wow64_migrate(const char *prefix, bool fresh)
     char buf[PATH_MAX];
     if ((size_t)snprintf(buf, sizeof buf, "%s/wow64-migrated", prefix) >= sizeof buf) return;   /* never a cut name */
     if (!access(buf, F_OK)) return;
-    int mfd = open(buf, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+    int mfd;
+    do { mfd = open(buf, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644); } while (mfd < 0 && errno == EINTR);
     if (mfd < 0) return;   /* another process has it */
     int copied = 0;
     /* a Wine-made prefix (windows/syswow64, Wine's 32-bit files in it) never had Titania's 32-bit writes in system32 */
     tt_prefix_path(buf, sizeof buf, prefix, "drive_c/windows/SysWOW64");
     const char *base = strrchr(buf, '/');
     if (!fresh && base && !strcmp(base, "/SysWOW64")) {
-        int to = open(buf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        int to, from;
+        do { to = open(buf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC); } while (to < 0 && errno == EINTR);
         tt_prefix_path(buf, sizeof buf, prefix, "drive_c/windows/system32");
-        int from = open(buf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        do { from = open(buf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC); } while (from < 0 && errno == EINTR);
         if (from >= 0 && to >= 0) copied = migrate_dir(from, to, "", 0);
         if (from >= 0) close(from);
         if (to >= 0) close(to);
@@ -1919,7 +1923,8 @@ static bool wine_marked_fd(int fd)
 }
 bool tt_wine_builtin_file(const char *path)
 {
-    int fd = path ? open(path, O_RDONLY | O_CLOEXEC | O_NOCTTY | O_NONBLOCK) : -1;
+    int fd = -1;
+    if (path) do { fd = open(path, O_RDONLY | O_CLOEXEC | O_NOCTTY | O_NONBLOCK); } while (fd < 0 && errno == EINTR);
     if (fd < 0) return false;
     struct stat st;
     bool r = !fstat(fd, &st) && S_ISREG(st.st_mode) && wine_marked_fd(fd);
@@ -1947,7 +1952,8 @@ struct twin_merge {
 }
 static bool fd_wine_marked_at(int dfd, const char *n)
 {
-    int fd = openat(dfd, n, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    int fd;
+    do { fd = openat(dfd, n, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK); } while (fd < 0 && errno == EINTR);
     bool r = fd >= 0 && wine_marked_fd(fd);
     if (fd >= 0) close(fd);
     return r;
@@ -2074,8 +2080,9 @@ static void twin_merge_dir(int tfd, int kfd, const std::string &tpath, const std
         if (fstatat(tfd, n.c_str(), &a, AT_SYMLINK_NOFOLLOW)) continue;   /* gone meanwhile */
         if (fstatat(kfd, other.c_str(), &b, AT_SYMLINK_NOFOLLOW)) { m.left.push_back(rel + n); continue; }
         if (S_ISDIR(a.st_mode) && S_ISDIR(b.st_mode)) {   /* both have the directory (drivers, wbem, en-US): its entries */
-            int t2 = depth < 8 ? openat(tfd, n.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) : -1;
-            int k2 = t2 >= 0 ? openat(kfd, other.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) : -1;
+            int t2 = -1, k2 = -1;
+            if (depth < 8) do { t2 = openat(tfd, n.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC); } while (t2 < 0 && errno == EINTR);
+            if (t2 >= 0) do { k2 = openat(kfd, other.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC); } while (k2 < 0 && errno == EINTR);
             size_t before = m.left.size();
             int own = m.own;
             if (t2 >= 0 && k2 >= 0) twin_merge_dir(t2, k2, tpath + "/" + n, kpath + "/" + other, rel + n + "/", depth + 1, m);
@@ -2138,7 +2145,9 @@ static void wow64_twin_merge(const char *prefix)
     };
     if (!twin()) return;   /* (Wine names it syswow64; a Titania-made prefix has the alias symlink there; a casefolded file system one entry) */
     std::string lock = std::string(prefix) + "/.titania-twin-merge";
-    tt::ScopedFlockFd lfk(open(lock.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0644));
+    int lock_fd;
+    do { lock_fd = open(lock.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0644); } while (lock_fd < 0 && errno == EINTR);
+    tt::ScopedFlockFd lfk(lock_fd);
     if (lfk.fd() < 0 || lfk.lock(LOCK_EX) != 0) return;
     int lfd = lfk.fd();
     char id[96], had[96] = "";
@@ -2151,8 +2160,9 @@ static void wow64_twin_merge(const char *prefix)
     snprintf(id, sizeof id, "%llu:%llu %llu:%llu\n", (unsigned long long)t0.st_dev, (unsigned long long)t0.st_ino,
              (unsigned long long)k0.st_dev, (unsigned long long)k0.st_ino);
     if (!strcmp(had, id)) return;   /* could not finish before */
-    int tfd = open(tdir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    int kfd = open(kdir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    int tfd, kfd;
+    do { tfd = open(tdir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC); } while (tfd < 0 && errno == EINTR);
+    do { kfd = open(kdir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC); } while (kfd < 0 && errno == EINTR);
     twin_merge m;
     if (tfd >= 0 && kfd >= 0) twin_merge_dir(tfd, kfd, tdir, kdir, "", 0, m);
     if (tfd >= 0) close(tfd);
@@ -2219,11 +2229,13 @@ static void ssl_ca_bundle_init(const char *prefix)
     }
     if (!host_ca) return;
     /* Open each component with O_NOFOLLOW so we never create files outside the prefix through a symlink. */
-    int dfd = open(prefix, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int dfd;
+    do { dfd = open(prefix, O_RDONLY | O_DIRECTORY | O_CLOEXEC); } while (dfd < 0 && errno == EINTR);
     for (const char *c : { "drive_c", "Program Files", "Common Files", "SSL" }) {
         if (dfd < 0) break;
         mkdirat(dfd, c, 0755);
-        int n = openat(dfd, c, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        int n;
+        do { n = openat(dfd, c, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC); } while (n < 0 && errno == EINTR);
         close(dfd);
         dfd = n;
     }
@@ -2233,13 +2245,15 @@ static void ssl_ca_bundle_init(const char *prefix)
         unlinkat(dfd, "cert.pem", 0);   /* replace dangling symlink */
     if (symlinkat(host_ca, dfd, "cert.pem") && errno != EEXIST) {
         /* Fallback for filesystems without symlink support: atomic copy */
-        int in = open(host_ca, O_RDONLY | O_CLOEXEC);
+        int in;
+        do { in = open(host_ca, O_RDONLY | O_CLOEXEC); } while (in < 0 && errno == EINTR);
         if (in >= 0) {
             static uint64_t cert_seq;
             char tmp[64];
             snprintf(tmp, sizeof tmp, ".tt-cert-%d-%llu.tmp", (int)getpid(), (unsigned long long)__atomic_add_fetch(&cert_seq, 1, __ATOMIC_RELAXED));
             unlinkat(dfd, tmp, 0);
-            int out = openat(dfd, tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+            int out;
+            do { out = openat(dfd, tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644); } while (out < 0 && errno == EINTR);
             if (out >= 0) {
                 char io[8192];
                 bool ok = true;
@@ -3730,7 +3744,8 @@ static void pfr_execute_all_locked(void)
     if (rdir && *rdir) {
         char lp[PATH_MAX];
         if ((size_t)snprintf(lp, sizeof lp, "%s/pfr-reg.lock", rdir) < sizeof lp) {
-            int lfd = open(lp, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+            int lfd;
+            do { lfd = open(lp, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600); } while (lfd < 0 && errno == EINTR);
             if (lfd >= 0) { fl.reset(lfd); fl.lock(LOCK_EX); }
         }
     }
@@ -3819,7 +3834,8 @@ bool tt_pfr_record_rename(const char *src_nt_u8, const char *dst_nt_u8)
     const char *rdir = tt_prefix_run_dir();
     if (rdir && *rdir) {
         std::string lp = std::string(rdir) + "/pfr-reg.lock";
-        int fd = open(lp.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+        int fd;
+        do { fd = open(lp.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600); } while (fd < 0 && errno == EINTR);
         if (fd >= 0) { fl.reset(fd); fl.lock(LOCK_EX); }
     }
 
@@ -3892,7 +3908,8 @@ void tt_prefix_live_hold_shared(void)
     if (!rdir || !*rdir) return;
     std::unique_ptr<char[]> lp(new (std::nothrow) char[PATH_MAX]);
     if (!lp || (size_t)snprintf(lp.get(), PATH_MAX, "%s/prefix-live.lock", rdir) >= PATH_MAX) return;
-    int fd = open(lp.get(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+    int fd;
+    do { fd = open(lp.get(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600); } while (fd < 0 && errno == EINTR);
     if (fd < 0) return;
     tt_flock_eintr_blocked(fd, LOCK_SH);
     prefix_live_fd = fd;
@@ -3910,7 +3927,8 @@ void tt_prefix_boot_pending_renames(void)
     if (!rdir || !*rdir) return;
     char lp[PATH_MAX];
     if ((size_t)snprintf(lp, sizeof lp, "%s/prefix-live.lock", rdir) >= sizeof lp) return;
-    int fd = open(lp, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+    int fd;
+    do { fd = open(lp, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600); } while (fd < 0 && errno == EINTR);
     if (fd < 0) return;
     prefix_live_fd = fd;
     if (!tt_spawn_info && tt_prefix_live_try(fd)) {

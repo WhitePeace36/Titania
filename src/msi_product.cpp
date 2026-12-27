@@ -10,6 +10,7 @@
  * readers see them. Per-machine installs use HKLM and S-1-5-18, per-user ones HKCU and the user's SID.
  */
 #include "msi.h"
+#include "cab.h"
 #include "fingerprint.h"
 #include "lnk.h"
 #include "util/close_error.h"
@@ -19,7 +20,10 @@
 #include "util/guest_copy.h"
 #include "util/guid.h"
 #include "util/k32_alloc.h"
+#include "util/random.h"
 #include "util/sized_read.h"
+#include "util/str_conv.h"
+#include "util/try_alloc.h"
 #include "util/reg_list.h"
 #include "util/copy_over.h"
 #include "util/host_clock.h"
@@ -3419,21 +3423,436 @@ static bool win_file_exists(const ustr &p)
 }
 static ustr quoted(const ustr &v) { ustr q = u"\""; for (char16_t c : v) { if (c == u'"') q += u"\"\""; else q += c; } return q + u"\""; }
 
-/* MsiDetermineApplicablePatches / MsiDeterminePatchSequence: the patches (files) that apply to the target, in
- * the order to apply them: by MsiPatchSequence where two patches are of one family, else as given */
+static ustr db_prop_locked(Database *db, const char *name)
+{
+    if (!db->has_table(u"Property")) return ustr();
+    Ptr<Record> prm(new (std::nothrow) Record(1));
+    if (!prm) return ustr();
+    prm->f[1] = Field::of(S(name));
+    std::vector<Ptr<Record>> rows;
+    if (db->run_locked(u"SELECT `Value` FROM `Property` WHERE `Property` = ?", prm.get(), &rows) || rows.empty()) return ustr();
+    return rows[0]->str(1);
+}
+
+static void patch_ver_parts(const ustr &s, unsigned out[4])
+{
+    for (int i = 0; i < 4; i++) out[i] = 0;
+    int part = 0;
+    for (size_t i = 0; i < s.size() && part < 4; i++) {
+        if (s[i] >= u'0' && s[i] <= u'9') out[part] = out[part] * 10u + (unsigned)(s[i] - u'0');
+        else if (s[i] == u'.') part++;
+        else break;
+    }
+}
+
+static bool patch_lang_matches(const ustr &langs, const ustr &target_lang)
+{
+    if (langs.empty() || langs == u"0") return true;
+    size_t a = 0;
+    while (a <= langs.size()) {
+        size_t b = langs.find(u',', a);
+        if (b == ustr::npos) b = langs.size();
+        size_t s = a, e = b;
+        while (s < e && (langs[s] == u' ' || langs[s] == u'\t')) s++;
+        while (e > s && (langs[e - 1] == u' ' || langs[e - 1] == u'\t')) e--;
+        if (langs.substr(s, e - s) == target_lang) return true;
+        a = b + 1;
+    }
+    return false;
+}
+
+static ustr xml_trim(const ustr &s)
+{
+    size_t a = 0, b = s.size();
+    while (a < b && (s[a] == u' ' || s[a] == u'\t' || s[a] == u'\r' || s[a] == u'\n')) a++;
+    while (b > a && (s[b - 1] == u' ' || s[b - 1] == u'\t' || s[b - 1] == u'\r' || s[b - 1] == u'\n')) b--;
+    return s.substr(a, b - a);
+}
+
+static bool xml_append_raw(ustr &dst, const ustr &src, size_t off, size_t count)
+{
+    if (!count) return true;
+    size_t want_chars = 0, want_bytes = 0;
+    if (!tt::checked_add(dst.size(), count, &want_chars) || want_chars > dst.max_size()) return false;
+    if (want_chars > dst.capacity()) {
+        size_t grow = std::max(want_chars, dst.capacity() * 2u);
+        if (!tt::checked_mul(grow + 1u, sizeof(char16_t), &want_bytes) || !tt::try_alloc_probe(want_bytes)) return false;
+        dst.reserve(grow);
+    }
+    dst.append(src, off, count);
+    return true;
+}
+
+static bool xml_unescape_append(ustr &out, const ustr &in, size_t off, size_t count)
+{
+    if (!count) return true;
+    size_t want_chars = 0, want_bytes = 0;
+    if (!tt::checked_add(out.size(), count, &want_chars) || want_chars > out.max_size()) return false;
+    if (want_chars > out.capacity()) {
+        size_t grow = std::max(want_chars, out.capacity() * 2u);
+        if (!tt::checked_mul(grow + 1u, sizeof(char16_t), &want_bytes) || !tt::try_alloc_probe(want_bytes)) return false;
+        out.reserve(grow);
+    }
+    size_t end = off + count;
+    for (size_t i = off; i < end; i++) {
+        if (in[i] != u'&') { out.push_back(in[i]); continue; }
+        size_t semi = in.find(u';', i + 1);
+        if (semi == ustr::npos || semi >= end || semi - i > 12) { out.push_back(in[i]); continue; }
+        ustr ent = in.substr(i + 1, semi - i - 1);
+        if (ent == u"lt") out.push_back(u'<');
+        else if (ent == u"gt") out.push_back(u'>');
+        else if (ent == u"amp") out.push_back(u'&');
+        else if (ent == u"quot") out.push_back(u'"');
+        else if (ent == u"apos") out.push_back(u'\'');
+        else if (ent.size() >= 2 && ent[0] == u'#') {
+            uint32_t cp = 0;
+            bool ok = true;
+            if (ent[1] == u'x' || ent[1] == u'X') {
+                if (ent.size() < 3) ok = false;
+                for (size_t k = 2; ok && k < ent.size(); k++) {
+                    char16_t c = ent[k];
+                    int d = (c >= u'0' && c <= u'9') ? c - u'0'
+                          : (c >= u'a' && c <= u'f') ? c - u'a' + 10
+                          : (c >= u'A' && c <= u'F') ? c - u'A' + 10 : -1;
+                    if (d < 0 || cp > 0x10FFFFu) ok = false;
+                    else cp = (cp << 4) | (uint32_t)d;
+                }
+            } else {
+                for (size_t k = 1; ok && k < ent.size(); k++) {
+                    if (ent[k] < u'0' || ent[k] > u'9' || cp > 0x10FFFFu) ok = false;
+                    else cp = cp * 10u + (uint32_t)(ent[k] - u'0');
+                }
+            }
+            if (ok && cp && cp <= 0x10FFFFu) {
+                if (cp < 0x10000u) out.push_back((char16_t)cp);
+                else { cp -= 0x10000u; out.push_back((char16_t)(0xD800u | (cp >> 10))); out.push_back((char16_t)(0xDC00u | (cp & 0x3FFu))); }
+            } else {
+                out.push_back(in[i]);
+                continue;
+            }
+        } else {
+            out.push_back(in[i]);
+            continue;
+        }
+        i = semi;
+    }
+    return true;
+}
+
+static UINT read_xml_patch_file(const ustr &path, ustr &out)
+{
+    out.clear();
+    std::string u = unix_path(path);
+    if (u.empty()) return E_PATCH_PACKAGE_OPEN_FAILED;
+    int fd;
+    do { fd = open(u.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+    if (fd < 0) return E_PATCH_PACKAGE_OPEN_FAILED;
+    struct stat st{};
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return E_PATCH_PACKAGE_OPEN_FAILED; }
+    tt::TryBuf buf;
+    uint8_t chunk[2048];
+    for (;;) {
+        ssize_t r = read(fd, chunk, sizeof chunk);
+        if (r < 0) { if (errno == EINTR) continue; close(fd); return E_PATCH_PACKAGE_OPEN_FAILED; }
+        if (r == 0) break;
+        if (!buf.append(chunk, (size_t)r)) { close(fd); return 14 /* ERROR_OUTOFMEMORY */; }
+    }
+    close(fd);
+    if (buf.size() == 0) return E_PATCH_PACKAGE_INVALID;
+    const uint8_t *d = (const uint8_t *)buf.data();
+    size_t n = buf.size();
+    if (n >= 2 && d[0] == 0xFF && d[1] == 0xFE) {
+        size_t chars = (n - 2) / 2;
+        if (!tt::try_str_reset_resize(out, chars)) return 14 /* ERROR_OUTOFMEMORY */;
+        if (chars) memcpy(&out[0], d + 2, chars * 2);
+        return ERROR_SUCCESS;
+    }
+    if (n >= 2 && d[0] == 0xFE && d[1] == 0xFF) {
+        size_t chars = (n - 2) / 2;
+        if (!tt::try_str_reset_resize(out, chars)) return 14 /* ERROR_OUTOFMEMORY */;
+        for (size_t i = 0; i < chars; i++) out[i] = (char16_t)(((uint16_t)d[2 + i * 2] << 8) | d[2 + i * 2 + 1]);
+        return ERROR_SUCCESS;
+    }
+    if (n >= 3 && d[0] == 0xEF && d[1] == 0xBB && d[2] == 0xBF) { d += 3; n -= 3; }
+    if (!tt_utf8_to_u16((const char *)d, n, out)) return 14 /* ERROR_OUTOFMEMORY */;
+    return ERROR_SUCCESS;
+}
+
+static UINT eval_xml_patch(Database *target, const ustr &xml, std::vector<PatchSeq> &seq_out)
+{
+    seq_out.clear();
+    size_t p = 0, len = xml.size();
+    if (p < len && xml[p] == 0xFEFF) p++;
+    auto is_ws = [](char16_t c) { return c == u' ' || c == u'\t' || c == u'\r' || c == u'\n'; };
+    auto is_name = [](char16_t c) {
+        return (c >= u'A' && c <= u'Z') || (c >= u'a' && c <= u'z') || (c >= u'0' && c <= u'9') ||
+               c == u'_' || c == u'-' || c == u':' || c == u'.';
+    };
+    auto local_name = [](const ustr &qname) -> ustr {
+        size_t col = qname.rfind(u':');
+        return col == ustr::npos ? qname : qname.substr(col + 1);
+    };
+    auto skip_ws = [&] { while (p < len && is_ws(xml[p])) p++; };
+    auto parse_bool = [](const ustr &v, bool def) -> bool {
+        if (v.empty()) return def;
+        if (ieq(v, u"true") || v == u"1") return true;
+        if (ieq(v, u"false") || v == u"0") return false;
+        return def;
+    };
+
+    struct XmlTarget {
+        bool has_pc = false, val_pc = true; ustr pc;
+        bool has_ver = false, val_ver = false; ustr ver, cmp_type, cmp_filter;
+        bool has_lang = false, val_lang = false; ustr lang;
+        bool has_up = false, val_up = false; ustr up;
+    };
+    struct XmlSeq { ustr family, prod, seq; int attrs = 0; };
+    std::vector<ustr> top_targets;
+    std::vector<XmlTarget> targets;
+    std::vector<XmlSeq> seqs;
+    std::vector<ustr> stack;
+    bool saw_root = false;
+    bool in_target = false, in_seq = false, capture_text = false;
+    XmlTarget cur_target;
+    XmlSeq cur_seq;
+    ustr cur_text;
+    std::vector<std::pair<ustr, ustr>> cur_attrs;
+
+    auto finish_leaf = [&](const ustr &tag, const std::vector<std::pair<ustr, ustr>> &attrs, const ustr &decoded_text) {
+        auto attr = [&](const char16_t *k) -> ustr {
+            for (const auto &kv : attrs) if (ieq(kv.first, k)) return kv.second;
+            return ustr();
+        };
+        ustr val = xml_trim(decoded_text);
+        if (stack.size() == 1 && ieq(tag, u"TargetProductCode")) {
+            if (!val.empty()) top_targets.push_back(val);
+        } else if (in_target && stack.size() == 2) {
+            if (ieq(tag, u"TargetProductCode")) { cur_target.has_pc = true; cur_target.val_pc = parse_bool(attr(u"Validate"), true); cur_target.pc = val; }
+            else if (ieq(tag, u"TargetVersion")) { cur_target.has_ver = true; cur_target.val_ver = parse_bool(attr(u"Validate"), false); cur_target.cmp_type = attr(u"ComparisonType"); cur_target.cmp_filter = attr(u"ComparisonFilter"); cur_target.ver = val; }
+            else if (ieq(tag, u"TargetLanguage")) { cur_target.has_lang = true; cur_target.val_lang = parse_bool(attr(u"Validate"), false); cur_target.lang = val; }
+            else if (ieq(tag, u"UpgradeCode")) { cur_target.has_up = true; cur_target.val_up = parse_bool(attr(u"Validate"), false); cur_target.up = val; }
+        } else if (in_seq && stack.size() == 2) {
+            if (ieq(tag, u"PatchFamily")) cur_seq.family = val;
+            else if (ieq(tag, u"ProductCode")) cur_seq.prod = val;
+            else if (ieq(tag, u"Sequence")) cur_seq.seq = val;
+            else if (ieq(tag, u"Attributes")) { int av = 0; if (stoi_strict(val, av)) cur_seq.attrs = av; }
+        }
+    };
+
+    while (p < len) {
+        size_t lt = xml.find(u'<', p);
+        if (lt == ustr::npos) {
+            for (size_t k = p; k < len; k++) if (!is_ws(xml[k])) return E_PATCH_PACKAGE_INVALID;
+            break;
+        }
+        if (lt > p) {
+            if (stack.empty()) {
+                for (size_t k = p; k < lt; k++) if (!is_ws(xml[k])) return E_PATCH_PACKAGE_INVALID;
+            } else if (capture_text) {
+                if (!xml_unescape_append(cur_text, xml, p, lt - p)) return 14 /* ERROR_OUTOFMEMORY */;
+            }
+        }
+        p = lt + 1;
+        if (p >= len) return E_PATCH_PACKAGE_INVALID;
+        if (xml[p] == u'?') {
+            size_t end = xml.find(u"?>", p + 1);
+            if (end == ustr::npos) return E_PATCH_PACKAGE_INVALID;
+            p = end + 2;
+            continue;
+        }
+        if (xml[p] == u'!') {
+            if (p + 2 < len && xml[p + 1] == u'-' && xml[p + 2] == u'-') {
+                size_t end = xml.find(u"-->", p + 3);
+                if (end == ustr::npos) return E_PATCH_PACKAGE_INVALID;
+                p = end + 3;
+                continue;
+            }
+            if (p + 7 < len && xml.compare(p + 1, 7, u"[CDATA[") == 0) {
+                size_t end = xml.find(u"]]>", p + 8);
+                if (end == ustr::npos) return E_PATCH_PACKAGE_INVALID;
+                if (capture_text && !xml_append_raw(cur_text, xml, p + 8, end - (p + 8))) return 14 /* ERROR_OUTOFMEMORY */;
+                p = end + 3;
+                continue;
+            }
+            size_t end = xml.find(u'>', p + 1);
+            if (end == ustr::npos) return E_PATCH_PACKAGE_INVALID;
+            p = end + 1;
+            continue;
+        }
+        if (xml[p] == u'/') {
+            p++;
+            size_t ns = p;
+            while (p < len && is_name(xml[p])) p++;
+            if (p == ns) return E_PATCH_PACKAGE_INVALID;
+            ustr tag = local_name(xml.substr(ns, p - ns));
+            skip_ws();
+            if (p >= len || xml[p] != u'>') return E_PATCH_PACKAGE_INVALID;
+            p++;
+            if (stack.empty() || stack.back() != tag) return E_PATCH_PACKAGE_INVALID;
+            stack.pop_back();
+            finish_leaf(tag, cur_attrs, cur_text);
+            cur_text.clear();
+            cur_attrs.clear();
+            capture_text = false;
+            if (stack.size() == 1 && in_target && ieq(tag, u"TargetProduct")) {
+                if (cur_target.has_pc || cur_target.has_up || cur_target.has_ver || cur_target.has_lang)
+                    targets.push_back(std::move(cur_target));
+                cur_target = {};
+                in_target = false;
+            } else if (stack.size() == 1 && in_seq && ieq(tag, u"SequenceData")) {
+                if (!cur_seq.family.empty()) seqs.push_back(std::move(cur_seq));
+                cur_seq = {};
+                in_seq = false;
+            }
+            continue;
+        }
+        size_t ns = p;
+        while (p < len && is_name(xml[p])) p++;
+        if (p == ns) return E_PATCH_PACKAGE_INVALID;
+        ustr tag = local_name(xml.substr(ns, p - ns));
+        std::vector<std::pair<ustr, ustr>> attrs;
+        bool self_close = false;
+        for (;;) {
+            skip_ws();
+            if (p >= len) return E_PATCH_PACKAGE_INVALID;
+            if (xml[p] == u'>') { p++; break; }
+            if (xml[p] == u'/') {
+                if (p + 1 >= len || xml[p + 1] != u'>') return E_PATCH_PACKAGE_INVALID;
+                self_close = true;
+                p += 2;
+                break;
+            }
+            size_t as = p;
+            while (p < len && is_name(xml[p])) p++;
+            if (p == as) return E_PATCH_PACKAGE_INVALID;
+            ustr aname = local_name(xml.substr(as, p - as));
+            skip_ws();
+            if (p >= len || xml[p] != u'=') return E_PATCH_PACKAGE_INVALID;
+            p++;
+            skip_ws();
+            if (p >= len || (xml[p] != u'"' && xml[p] != u'\'')) return E_PATCH_PACKAGE_INVALID;
+            char16_t q = xml[p++];
+            size_t vs = p;
+            while (p < len && xml[p] != q) p++;
+            if (p >= len) return E_PATCH_PACKAGE_INVALID;
+            ustr aval;
+            if (!xml_unescape_append(aval, xml, vs, p - vs)) return 14 /* ERROR_OUTOFMEMORY */;
+            attrs.push_back({ std::move(aname), std::move(aval) });
+            p++;
+        }
+        if (!saw_root) {
+            if (!ieq(tag, u"MsiPatch")) return E_PATCH_PACKAGE_INVALID;
+            for (const auto &kv : attrs) {
+                if (ieq(kv.first, u"PatchGUID") && !kv.second.empty() && !valid_guid(kv.second))
+                    return E_PATCH_PACKAGE_INVALID;
+            }
+            saw_root = true;
+        } else if (stack.empty()) {
+            return E_PATCH_PACKAGE_INVALID;
+        }
+        cur_text.clear();
+        if (self_close) {
+            capture_text = false;
+            if (!(stack.size() == 1 && ieq(tag, u"TargetProduct"))) finish_leaf(tag, attrs, ustr());
+        } else {
+            if (stack.size() == 1 && ieq(tag, u"TargetProduct")) { cur_target = {}; in_target = true; }
+            else if (stack.size() == 1 && ieq(tag, u"SequenceData")) { cur_seq = {}; in_seq = true; }
+            capture_text = (stack.size() == 1 && ieq(tag, u"TargetProductCode")) ||
+                           (stack.size() == 2 && (in_target || in_seq));
+            cur_attrs = std::move(attrs);
+            stack.push_back(std::move(tag));
+        }
+    }
+    if (!saw_root || !stack.empty()) return E_PATCH_PACKAGE_INVALID;
+
+    ustr target_pc = db_prop_locked(target, "ProductCode");
+    ustr target_ver = db_prop_locked(target, "ProductVersion");
+    ustr target_lang = db_prop_locked(target, "ProductLanguage");
+    ustr target_up = db_prop_locked(target, "UpgradeCode");
+
+    if (!top_targets.empty()) {
+        bool listed = false;
+        for (const auto &t : top_targets) if (ieq(t, target_pc)) { listed = true; break; }
+        if (!listed) return E_PATCH_TARGET_NOT_FOUND;
+    }
+    if (!targets.empty()) {
+        bool matched = false;
+        for (const auto &t : targets) {
+            if (t.has_pc && t.val_pc && !ieq(target_pc, t.pc)) continue;
+            if (t.has_up && t.val_up && !ieq(target_up, t.up)) continue;
+            if (t.has_lang && t.val_lang && !patch_lang_matches(t.lang, target_lang)) continue;
+            if (t.has_ver && t.val_ver) {
+                int fields = 3;
+                if (ieq(t.cmp_filter, u"Major")) fields = 1;
+                else if (ieq(t.cmp_filter, u"MajorMinor")) fields = 2;
+                else if (ieq(t.cmp_filter, u"MajorMinorUpdate")) fields = 3;
+                else if (ieq(t.cmp_filter, u"None") || ieq(t.cmp_filter, u"All")) fields = 4;
+                unsigned a[4], b[4];
+                patch_ver_parts(target_ver, a);
+                patch_ver_parts(t.ver, b);
+                int cmp = 0;
+                for (int k = 0; k < fields && !cmp; k++) cmp = a[k] < b[k] ? -1 : a[k] > b[k] ? 1 : 0;
+                bool ok = ieq(t.cmp_type, u"LessThan") ? (cmp < 0)
+                        : ieq(t.cmp_type, u"LessThanOrEqual") ? (cmp <= 0)
+                        : ieq(t.cmp_type, u"GreaterThanOrEqual") ? (cmp >= 0)
+                        : ieq(t.cmp_type, u"GreaterThan") ? (cmp > 0)
+                        : (cmp == 0);
+                if (!ok) continue;
+            }
+            matched = true;
+            break;
+        }
+        if (!matched) return E_PATCH_TARGET_NOT_FOUND;
+    } else if (top_targets.empty()) {
+        return E_PATCH_TARGET_NOT_FOUND;
+    }
+
+    std::vector<bool> specific;
+    std::vector<PatchSeq> all;
+    for (const auto &s : seqs) {
+        if (!target_pc.empty() && !s.prod.empty() && !ieq(s.prod, target_pc)) continue;
+        all.push_back({ s.family, s.seq, s.attrs });
+        specific.push_back(!s.prod.empty());
+    }
+    for (size_t i = 0; i < all.size(); i++) {
+        bool drop = false;
+        if (!specific[i] && !target_pc.empty())
+            for (size_t k = 0; k < all.size(); k++) if (specific[k] && all[k].family == all[i].family) drop = true;
+        if (!drop) seq_out.push_back(std::move(all[i]));
+    }
+    return ERROR_SUCCESS;
+}
+
+/* MsiDetermineApplicablePatches / MsiDeterminePatchSequence: the patches (files or XML) that apply to the target, in
+ * the order to apply them: by MsiPatchSequence / <SequenceData> where two patches are of one family, else as given */
 static void determine_sequence(Database *target, DWORD n, const ustr *data, const int *types, DWORD *order, UINT *status)
 {
     struct Item { DWORD i; std::vector<PatchSeq> seq; };
     std::vector<Item> ok;
     for (DWORD i = 0; i < n; i++) {
         order[i] = (DWORD)-1;
-        if (types[i] != 0) { status[i] = E_PATCH_PACKAGE_UNSUPPORTED; continue; }   /* XML patch data: not supported */
-        PatchFile pf;
-        UINT r = patch_open(win_full_path(data[i]), pf);
-        if (r) { status[i] = r; continue; }
-        if (!patch_applicable(target, pf)) { status[i] = E_PATCH_TARGET_NOT_FOUND; continue; }
-        status[i] = ERROR_SUCCESS;
-        ok.push_back({ i, patch_sequence(pf) });
+        if (types[i] == 0) {
+            PatchFile pf;
+            UINT r = patch_open(win_full_path(data[i]), pf);
+            if (r) { status[i] = r; continue; }
+            if (!patch_applicable(target, pf)) { status[i] = E_PATCH_TARGET_NOT_FOUND; continue; }
+            status[i] = ERROR_SUCCESS;
+            ok.push_back({ i, patch_sequence(pf) });
+        } else if (types[i] == 1 || types[i] == 2) {
+            ustr xml_file;
+            const ustr *xml_ptr = &data[i];
+            if (types[i] == 1) {
+                UINT rr = read_xml_patch_file(win_full_path(data[i]), xml_file);
+                if (rr) { status[i] = rr; continue; }
+                xml_ptr = &xml_file;
+            }
+            std::vector<PatchSeq> seq;
+            UINT er = eval_xml_patch(target, *xml_ptr, seq);
+            status[i] = er;
+            if (!er) ok.push_back({ i, std::move(seq) });
+        } else {
+            status[i] = E_PATCH_PACKAGE_UNSUPPORTED;
+        }
     }
     /* insertion: a patch goes before the first one of its family with a higher sequence */
     std::vector<Item> out;
@@ -3888,12 +4307,395 @@ static UINT apply_patches(const std::vector<ustr> &paths, const ustr *product, c
     }
     return last;
 }
+static bool xform_suminfo_valid(Database *db, const SummaryInfo &si)
+{
+    int flags = (int)(((uint32_t)si.integer(16, 0) >> 16) & 0xFFFFu);
+    flags &= ~4;
+    ustr rev = si.str(9), from_code, from_ver, upgrade;
+    size_t a = rev.find(u'}');
+    if (!rev.empty() && rev[0] == u'{' && a != ustr::npos) {
+        from_code = rev.substr(0, a + 1);
+        size_t b = rev.find(u';', a);
+        from_ver = rev.substr(a + 1, b == ustr::npos ? ustr::npos : b - a - 1);
+        size_t c = rev.rfind(u';');
+        if (c != ustr::npos && c > b && b != ustr::npos) upgrade = rev.substr(c + 1);
+    }
+    if ((flags & 2) && !ieq(db_prop_locked(db, "ProductCode"), from_code)) return false;
+    if (flags & 1) {
+        ustr t = si.str(7), lang = db_prop_locked(db, "ProductLanguage");
+        size_t s = t.find(u';');
+        if (!patch_lang_matches(s == ustr::npos ? ustr() : t.substr(s + 1), lang)) return false;
+    }
+    if ((flags & 0x800) && !ieq(db_prop_locked(db, "UpgradeCode"), upgrade)) return false;
+    int fields = flags & 8 ? 1 : flags & 0x10 ? 2 : flags & 0x20 ? 3 : 0;
+    int rel = flags & 0x7C0;
+    if (fields || rel) {
+        if (!fields) fields = 3;
+        unsigned va[4], vb[4];
+        patch_ver_parts(db_prop_locked(db, "ProductVersion"), va);
+        patch_ver_parts(from_ver, vb);
+        int cmp = 0;
+        for (int i = 0; i < fields && !cmp; i++) cmp = va[i] < vb[i] ? -1 : va[i] > vb[i] ? 1 : 0;
+        bool ok = rel == 0x40 ? cmp < 0 : rel == 0x80 ? cmp <= 0 : rel == 0x200 ? cmp >= 0 : rel == 0x400 ? cmp > 0 : cmp == 0;
+        if (!ok) return false;
+    }
+    return true;
+}
+
+static ustr admin_pick_name(const ustr &spec, bool source_side)
+{
+    ustr part = spec;
+    size_t col = part.find(u':');
+    if (col != ustr::npos) part = source_side ? part.substr(col + 1) : part.substr(0, col);
+    size_t bar = part.find(u'|');
+    if (bar != ustr::npos) part = part.substr(bar + 1);
+    return part;
+}
+
+static bool admin_safe_part(const ustr &p)
+{
+    if (p.empty() || p == u"." || p == u"..") return false;
+    for (char16_t c : p) if (c == u'\\' || c == u'/' || c == u':' || c == 0) return false;
+    return true;
+}
+
+static void admin_mkdirs(const ustr &win_dir)
+{
+    if (win_dir.empty()) return;
+    std::string u = unix_path(win_dir);
+    if (u.empty()) return;
+    for (size_t i = 1; i <= u.size(); i++) {
+        if (i == u.size() || u[i] == '/') {
+            std::string sub = u.substr(0, i);
+            if (!sub.empty()) mkdir(sub.c_str(), 0755);
+        }
+    }
+}
+
+/* INSTALLTYPE_NETWORK_IMAGE: patch an administrative .msi and extract updated files in place */
+static UINT apply_network_image_patch(const ustr &patch_path, const ustr &pkg_path, const ustr &cl)
+{
+    std::vector<std::pair<ustr, ustr>> cl_props;
+    if (!cl.empty() && !parse_properties(cl, cl_props)) return E_INVALID_COMMAND_LINE;
+    ustr target_dir;
+    bool explicit_target = false;
+    for (const auto &kv : cl_props) {
+        if (ieq(kv.first, u"TARGETDIR") && !kv.second.empty()) { target_dir = kv.second; explicit_target = true; }
+    }
+    if (target_dir.empty()) {
+        size_t sl = pkg_path.find_last_of(u'\\');
+        if (sl != ustr::npos) target_dir = pkg_path.substr(0, sl + 1);
+    }
+    if (!target_dir.empty() && target_dir.back() != u'\\') target_dir.push_back(u'\\');
+
+    PatchFile pf;
+    if (UINT r = patch_open(patch_path, pf)) return r;
+
+    Ptr<Database> db(new (std::nothrow) Database());
+    if (!db) return 14 /* ERROR_OUTOFMEMORY */;
+    struct FileGuard { Ptr<Database> &db; ~FileGuard() { db->close_files(); } } fg{ db };
+    UINT r = db->open(pkg_path, 1 /* MSIDBOPEN_TRANSACT */, ustr());
+    if (r) return r == E_OPEN_FAILED ? E_INSTALL_PACKAGE_OPEN_FAILED : E_INSTALL_PACKAGE_INVALID;
+    if (!memcmp(db->clsid, CLSID_MSI_PATCH, 16) || !memcmp(db->clsid, CLSID_MSI_TRANSFORM, 16))
+        return E_INSTALL_PACKAGE_INVALID;
+
+    std::set<int> old_media;
+    size_t old_patch_rows = 0;
+    {
+        tt::ScopedLock l(db->lock);
+        if (!patch_applicable(db.get(), pf)) return E_PATCH_TARGET_NOT_FOUND;
+        if (Table *m = db->table(u"Media")) {
+            int cd = m->col(u"DiskId");
+            if (cd >= 0) for (const auto &row : m->rows) old_media.insert(row->v[cd].integer());
+        }
+        if (Table *pt = db->table(u"Patch")) old_patch_rows = pt->rows.size();
+    }
+
+    bool any_xform = false;
+    for (const auto &t : split_semicolons(pf.transforms)) {
+        if (t.empty() || t[0] != u':') continue;
+        ustr sname = t.substr(1);
+        int si = -1;
+        for (uint32_t ci : pf.db->stg.children(0))
+            if (pf.db->stg.dir[ci].type == 1 && pf.db->stg.dir[ci].name == sname) { si = (int)ci; break; }
+        if (si < 0) return E_PATCH_PACKAGE_INVALID;
+        std::vector<std::pair<ustr, std::vector<uint8_t>>> streams;
+        SummaryInfo sum;
+        bool has_sum = false;
+        for (uint32_t ci : pf.db->stg.children((uint32_t)si)) {
+            if (pf.db->stg.dir[ci].type != 2) continue;
+            std::vector<uint8_t> d;
+            if (!pf.db->stg.read_stream(ci, d)) return E_PATCH_PACKAGE_INVALID;
+            if (pf.db->stg.dir[ci].name == u"\005SummaryInformation") has_sum = sum.load(d);
+            streams.push_back({ pf.db->stg.dir[ci].name, std::move(d) });
+        }
+        if (!has_sum) continue;
+        {
+            tt::ScopedLock l(db->lock);
+            if (!xform_suminfo_valid(db.get(), sum)) continue;
+        }
+        uint64_t rnd = 0;
+        tt_getrandom_full(&rnd, sizeof rnd);
+        char tag[48];
+        snprintf(tag, sizeof tag, ".tt-netmst-%016llx.mst", (unsigned long long)rnd);
+        ustr tmp_mst = pkg_path + S(tag);
+        std::string tmp_mst_u = unix_path(tmp_mst);
+        struct UnlinkGuard { std::string p; ~UnlinkGuard() { if (!p.empty()) unlink(p.c_str()); } } ug{ tmp_mst_u };
+        std::vector<std::pair<ustr, const std::vector<uint8_t> *>> ptrs;
+        ptrs.reserve(streams.size());
+        for (const auto &kv : streams) ptrs.push_back({ kv.first, &kv.second });
+        if (!storage_write(tmp_mst, ptrs, CLSID_MSI_TRANSFORM)) return E_PATCH_PACKAGE_INVALID;
+        UINT tr = transform_apply_file(db.get(), tmp_mst, sum.integer(16, 0) & 0xFFFF);
+        if (tr) return E_PATCH_PACKAGE_INVALID;
+        any_xform = true;
+    }
+    if (!any_xform) return E_PATCH_TARGET_NOT_FOUND;
+
+    tt::ScopedLock l(db->lock);
+    if (Table *pt = db->table(u"Patch")) {
+        if (pt->rows.size() > old_patch_rows) return E_PATCH_PACKAGE_UNSUPPORTED;
+    }
+
+    int sum_wc = db->suminfo ? db->suminfo->integer(15, 0) : 0;
+    bool is_uncompressed_admin = !(sum_wc & 2);
+    struct StagedFile { std::string tmp, dst; };
+    std::vector<StagedFile> staged;
+    struct StageGuard {
+        std::vector<StagedFile> &v;
+        ~StageGuard() { for (auto &s : v) if (!s.tmp.empty()) unlink(s.tmp.c_str()); }
+    } stage_guard{ staged };
+
+    /* Renumber patch Media rows and CAB-backed File rows, and stage loose extracts or embed patch CABs */
+    if (Table *m = db->table(u"Media")) {
+        int cd = m->col(u"DiskId"), cl_col = m->col(u"LastSequence"), cc = m->col(u"Cabinet"), cs = m->col(u"Source");
+        std::vector<std::shared_ptr<Row>> added;
+        int base = 9999, next_disk = 100;
+        if (cd >= 0 && cl_col >= 0) {
+            for (auto &row : m->rows) {
+                if (old_media.count(row->v[cd].integer())) {
+                    base = std::max(base, row->v[cl_col].integer());
+                    next_disk = std::max(next_disk, row->v[cd].integer() + 1);
+                } else added.push_back(row);
+            }
+        }
+        std::stable_sort(added.begin(), added.end(), [cl_col](const std::shared_ptr<Row> &a, const std::shared_ptr<Row> &b) {
+            return a->v[cl_col].integer() < b->v[cl_col].integer();
+        });
+
+        /* Open each added Media row's patch CAB upfront to know exact file keys per CAB */
+        struct AddedCab {
+            ustr cab_name;
+            tt_cab cab;
+            bool has_cab = false;
+            std::unordered_set<ustr> keys;
+        };
+        std::vector<AddedCab> cabs(added.size());
+        std::unordered_set<ustr> all_cab_keys;
+        for (size_t k = 0; k < added.size(); k++) {
+            if (cc < 0) continue;
+            ustr cab_ref = added[k]->v[cc].str();
+            if (cab_ref.size() < 2 || cab_ref[0] != u'#') continue;
+            ustr cab_name = cab_ref.substr(1);
+            if (!pf.db->stored_streams.count(cab_name)) return E_PATCH_PACKAGE_INVALID;
+            std::function<bool(uint64_t, void *, size_t)> rd;
+            uint64_t cab_sz = 0;
+            if (!pf.db->stream_reader(cab_name, rd, cab_sz)) return E_PATCH_PACKAGE_INVALID;
+            cabs[k].cab_name = cab_name;
+            cabs[k].cab.read = rd;
+            if (!cabs[k].cab.open()) return E_PATCH_PACKAGE_INVALID;
+            cabs[k].has_cab = true;
+            for (const auto &cf : cabs[k].cab.files) {
+                ustr uk = upper(u16(cf.name.c_str()));
+                cabs[k].keys.insert(uk);
+                all_cab_keys.insert(uk);
+            }
+        }
+        /* Compute sequence base above all untouched File rows and map upper(File) -> (seq, exact key) */
+        std::unordered_map<ustr, std::pair<int, ustr>> file_by_upper;
+        if (Table *f = db->table(u"File")) {
+            int fk = f->col(u"File"), fs = f->col(u"Sequence");
+            if (fk >= 0 && fs >= 0) {
+                for (const auto &row : f->rows) {
+                    ustr k = row->v[fk].str();
+                    int seq = row->v[fs].integer();
+                    ustr uk = upper(k);
+                    file_by_upper[uk] = { seq, k };
+                    if (!all_cab_keys.count(uk) && seq != NULLINT) base = std::max(base, seq);
+                }
+            }
+        }
+
+        /* Pre-resolve admin file target paths for uncompressed admin extraction */
+        std::unordered_map<ustr, ustr> file_targets;
+        if ((is_uncompressed_admin || explicit_target) && !target_dir.empty()) {
+            struct DirEnt { ustr parent, def; };
+            std::map<ustr, DirEnt> dtab;
+            if (Table *dt = db->table(u"Directory")) {
+                int c0 = dt->col(u"Directory"), c1 = dt->col(u"Directory_Parent"), c2 = dt->col(u"DefaultDir");
+                if (c0 >= 0 && c1 >= 0 && c2 >= 0)
+                    for (const auto &row : dt->rows) dtab[row->v[c0].str()] = { row->v[c1].str(), row->v[c2].str() };
+            }
+            std::map<ustr, ustr> dcache;
+            std::function<ustr(const ustr &, int)> resolve_dir = [&](const ustr &id, int depth) -> ustr {
+                if (depth > 64 || id.empty()) return target_dir;
+                if (id == u"TARGETDIR") return target_dir;
+                auto ci = dcache.find(id);
+                if (ci != dcache.end()) return ci->second;
+                auto it = dtab.find(id);
+                if (it == dtab.end()) return target_dir;
+                ustr par = resolve_dir(it->second.parent, depth + 1);
+                ustr part = admin_pick_name(it->second.def, true);
+                ustr res = par;
+                if (part != u"." && part != u"SourceDir" && admin_safe_part(part)) res += part + u"\\";
+                dcache[id] = res;
+                return res;
+            };
+            std::map<ustr, ustr> comp_dir;
+            if (Table *ct = db->table(u"Component")) {
+                int c0 = ct->col(u"Component"), c1 = ct->col(u"Directory_");
+                if (c0 >= 0 && c1 >= 0)
+                    for (const auto &row : ct->rows) comp_dir[row->v[c0].str()] = row->v[c1].str();
+            }
+            if (Table *ft = db->table(u"File")) {
+                int fk = ft->col(u"File"), fc = ft->col(u"Component_"), fn = ft->col(u"FileName");
+                if (fk >= 0 && fc >= 0 && fn >= 0) {
+                    for (const auto &row : ft->rows) {
+                        ustr fname = admin_pick_name(row->v[fn].str(), false);
+                        if (!admin_safe_part(fname)) continue;
+                        auto cit = comp_dir.find(row->v[fc].str());
+                        ustr dir = cit != comp_dir.end() ? resolve_dir(cit->second, 0) : target_dir;
+                        file_targets[upper(row->v[fk].str())] = dir + fname;
+                    }
+                }
+            }
+        }
+
+        int next_seq = base + 1;
+        std::map<int, int> renum_disk;
+        for (size_t k = 0; k < added.size(); k++) {
+            Row &row = *added[k];
+            if (cabs[k].has_cab) {
+                std::vector<std::pair<int, ustr>> cab_files;
+                for (const auto &uk : cabs[k].keys) {
+                    auto fit = file_by_upper.find(uk);
+                    if (fit != file_by_upper.end()) cab_files.push_back(fit->second);
+                }
+                std::sort(cab_files.begin(), cab_files.end());
+                for (const auto &cf : cab_files) {
+                    Ptr<Record> prm(new (std::nothrow) Record(2));
+                    if (!prm) return 14 /* ERROR_OUTOFMEMORY */;
+                    prm->f[1] = Field::of(next_seq);
+                    prm->f[2] = Field::of(cf.second);
+                    db->run_locked(u"UPDATE `File` SET `Sequence` = ? WHERE `File` = ?", prm.get(), nullptr);
+                    next_seq++;
+                }
+                row.v[cl_col] = Field::of(next_seq - 1);
+            }
+            if (cd >= 0) {
+                int old_disk = row.v[cd].integer();
+                int new_disk = next_disk++;
+                row.v[cd] = Field::of(new_disk);
+                renum_disk[old_disk] = new_disk;
+            }
+            if (!cabs[k].has_cab) continue;
+            const ustr &cab_name = cabs[k].cab_name;
+            tt_cab &cab = cabs[k].cab;
+
+            if (is_uncompressed_admin || explicit_target) {
+                std::vector<bool> want(cab.files.size(), false);
+                std::vector<ustr> dests(cab.files.size());
+                for (size_t ci = 0; ci < cab.files.size(); ci++) {
+                    auto it = file_targets.find(upper(u16(cab.files[ci].name.c_str())));
+                    if (it != file_targets.end()) { want[ci] = true; dests[ci] = it->second; }
+                }
+                struct OutF { int fd = -1; std::string tmp, dst; ~OutF() { if (fd >= 0) close(fd); if (!tmp.empty()) unlink(tmp.c_str()); } };
+                std::map<size_t, OutF> active;
+                bool ok = cab.extract([&](size_t idx, const uint8_t *d, size_t n, bool is_last) -> bool {
+                    if (dests[idx].empty()) return true;
+                    auto it = active.find(idx);
+                    if (it == active.end()) {
+                        size_t sl = dests[idx].find_last_of(u'\\');
+                        if (sl != ustr::npos) admin_mkdirs(dests[idx].substr(0, sl));
+                        std::string u = unix_path(dests[idx]);
+                        if (u.empty()) return false;
+                        uint64_t rtag = 0;
+                        if (!tt_getrandom_full(&rtag, sizeof rtag)) return false;
+                        char sfx[32];
+                        snprintf(sfx, sizeof sfx, ".tt-np-%016llx", (unsigned long long)rtag);
+                        std::string tmp = u + sfx;
+                        int wfd;
+                        do { wfd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644); } while (wfd < 0 && errno == EINTR);
+                        if (wfd < 0) return false;
+                        auto ins = active.try_emplace(idx);
+                        ins.first->second.fd = wfd;
+                        ins.first->second.tmp = std::move(tmp);
+                        ins.first->second.dst = std::move(u);
+                        it = ins.first;
+                    }
+                    OutF &ao = it->second;
+                    size_t done = 0;
+                    while (done < n) {
+                        ssize_t w = write(ao.fd, d + done, n - done);
+                        if (w < 0) { if (errno == EINTR) continue; return false; }
+                        if (w == 0) return false;
+                        done += (size_t)w;
+                    }
+                    if (!is_last) return true;
+                    int cfd = ao.fd; ao.fd = -1;
+                    int ce = tt_fd_close_error(cfd);
+                    close(cfd);
+                    if (ce) return false;
+                    staged.push_back({ std::move(ao.tmp), std::move(ao.dst) });
+                    ao.tmp.clear();
+                    active.erase(it);
+                    return true;
+                }, want);
+                if (!ok) return E_INSTALL_FAILURE;
+            }
+            if (is_uncompressed_admin) {
+                row.v[cc] = Field();   /* uncompressed admin image: files extracted into folder */
+            } else {
+                auto blob = pf.db->stream(cab_name);
+                if (!blob) return E_PATCH_PACKAGE_INVALID;
+                ustr dest_name = cab_name;
+                for (unsigned n = 0; db->stream_exists(dest_name); n++)
+                    dest_name = u"TTpatch" + itos((long long)n) + u"." + cab_name;
+                db->set_stream(dest_name, blob);
+                row.v[cc] = Field::of(u"#" + dest_name);
+            }
+            (void)cs;
+        }
+        if (!renum_disk.empty()) {
+            m->invalidate_index();
+            if (Table *pp = db->table(u"PatchPackage")) {
+                int pm = pp->col(u"Media_");
+                if (pm >= 0) for (auto &pr : pp->rows) {
+                    auto it = renum_disk.find(pr->v[pm].integer());
+                    if (it != renum_disk.end()) pr->v[pm] = Field::of(it->second);
+                }
+            }
+        }
+    }
+
+    ustr new_pkg = db_prop_locked(db.get(), "PATCHNEWPACKAGECODE");
+    if (!new_pkg.empty() && valid_guid(new_pkg) && db->suminfo) {
+        db->suminfo->props[9] = { 30 /* VT_LPSTR */, 0, 0, u8(new_pkg) };
+    }
+    UINT cr = db->commit();
+    if (cr) return cr;
+    for (auto &s : staged) {
+        if (rename(s.tmp.c_str(), s.dst.c_str()) != 0) return E_INSTALL_FAILURE;
+        s.tmp.clear();
+    }
+    return ERROR_SUCCESS;
+}
+
 static UINT apply_patch_api(const ustr *patch, const ustr *pkg, int type, const ustr &cl)
 {
     if (!patch || patch->empty()) return ERROR_INVALID_PARAMETER;
     if (type == 1) {   /* INSTALLTYPE_NETWORK_IMAGE: patching an administrative image */
-        TT_FIXME("msi: patching administrative images is not supported\n");
-        return ERROR_CALL_NOT_IMPLEMENTED;
+        if (!pkg || pkg->empty()) return ERROR_INVALID_PARAMETER;
+        return apply_network_image_patch(win_full_path(*patch), win_full_path(*pkg), cl);
     }
     if (type != 0 && type != 2) return ERROR_INVALID_PARAMETER;
     if (type == 2 && (!pkg || !valid_guid(*pkg))) return ERROR_INVALID_PARAMETER;
@@ -3902,13 +4704,20 @@ static UINT apply_patch_api(const ustr *patch, const ustr *pkg, int type, const 
 }
 static WINAPI UINT tt_MsiApplyPatchW(const WCHAR *patch, const WCHAR *pkg, int type, const WCHAR *cl)
 {
-    ustr p = wz(patch), k = wz(pkg);
-    return apply_patch_api(patch ? &p : nullptr, pkg ? &k : nullptr, type, wz(cl));
+    ustr p, k, c;
+    if (patch && !probe_wstr(patch, p)) return ERROR_INVALID_PARAMETER;
+    if (pkg && !probe_wstr(pkg, k)) return ERROR_INVALID_PARAMETER;
+    if (cl && !probe_wstr(cl, c)) return ERROR_INVALID_PARAMETER;
+    return apply_patch_api(patch ? &p : nullptr, pkg ? &k : nullptr, type, c);
 }
 static WINAPI UINT tt_MsiApplyPatchA(const char *patch, const char *pkg, int type, const char *cl)
 {
-    ustr p = ansi_to_u16(patch), k = ansi_to_u16(pkg);
-    return apply_patch_api(patch ? &p : nullptr, pkg ? &k : nullptr, type, ansi_to_u16(cl));
+    std::string pa, ka, ca;
+    if (patch && !probe_astr(patch, pa)) return ERROR_INVALID_PARAMETER;
+    if (pkg && !probe_astr(pkg, ka)) return ERROR_INVALID_PARAMETER;
+    if (cl && !probe_astr(cl, ca)) return ERROR_INVALID_PARAMETER;
+    ustr p = ansi_to_u16(pa.c_str()), k = ansi_to_u16(ka.c_str());
+    return apply_patch_api(patch ? &p : nullptr, pkg ? &k : nullptr, type, ansi_to_u16(ca.c_str()));
 }
 /* MsiApplyMultiplePatches: "a.msp;b.msp" (as Windows: an empty name is ERROR_PATH_NOT_FOUND, a blank one
  * ERROR_PATCH_PACKAGE_OPEN_FAILED, a missing file ERROR_FILE_NOT_FOUND) */

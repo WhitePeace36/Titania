@@ -4,7 +4,8 @@
 
 static inline bool tt_boot_id(char (&id)[37])
 {
-    int fd = open("/proc/sys/kernel/random/boot_id", O_RDONLY | O_CLOEXEC);
+    int fd;
+    do { fd = open("/proc/sys/kernel/random/boot_id", O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
     bool ok = fd >= 0 && tt_read_all_fd(fd, id, 36);
     if (fd >= 0) close(fd);
     id[ok ? 36 : 0] = 0;

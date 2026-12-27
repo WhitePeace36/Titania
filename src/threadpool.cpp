@@ -1733,7 +1733,8 @@ void tt_tp_tick(void)
     /* a thread takes over the name of the one that starts it: the program's meanwhile, as the others have (PLU-4: tt-kuser) */
     char own[16], name[16] = {};
     prctl(PR_GET_NAME, own, 0, 0, 0);
-    int fd = open("/proc/self/comm", O_RDONLY | O_CLOEXEC);
+    int fd;
+    do { fd = open("/proc/self/comm", O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
     if (fd >= 0) { ssize_t k = tt_read_some_fd(fd, name, sizeof name - 1); close(fd); if (k > 0 && name[k - 1] == '\n') name[k - 1] = 0; }
     if (name[0]) prctl(PR_SET_NAME, name, 0, 0, 0);
     {

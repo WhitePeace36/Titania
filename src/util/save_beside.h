@@ -3,6 +3,7 @@
  * caller renames over it once it is whole, and unlinks otherwise. A whole content in memory: file_save.h */
 #include "random.h"
 #include "xattr_copy.h"
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <string>
@@ -21,7 +22,8 @@ static inline bool tt_save_beside_like(int fd, int old, const struct stat &st)
 static inline int tt_save_beside(const std::string &path, std::string &tmp)
 {
     tmp.clear();
-    const int old = open(path.c_str(), O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    int old;
+    do { old = open(path.c_str(), O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC); } while (old < 0 && errno == EINTR);
     if (old < 0) return -1;
     struct stat st;
     uint64_t n;
@@ -30,7 +32,7 @@ static inline int tt_save_beside(const std::string &path, std::string &tmp)
     if (!fstat(old, &st) && st.st_size && tt_save_beside_may(st) && tt_getrandom_full(&n, sizeof n)) {
         snprintf(tag, sizeof tag, ".tt-tmp.%016llx", (unsigned long long)n);
         tmp = path + tag;
-        fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        do { fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600); } while (fd < 0 && errno == EINTR);
         if (fd < 0) tmp.clear();
         else if (!tt_save_beside_like(fd, old, st)) {
             close(fd); unlink(tmp.c_str());

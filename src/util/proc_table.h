@@ -14,7 +14,8 @@
 static inline bool tt_proc_table_once(const char *path, std::string &out, int *parts, size_t first = 4096)
 {
     out.clear(); *parts = 0;
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    int fd;
+    do { fd = open(path, O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
     if (fd < 0) return false;
     ssize_t n;
     for (;;) {

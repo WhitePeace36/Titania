@@ -105,8 +105,26 @@ struct alignas(64) exc_bucket { uint32_t owner; uint32_t n; };
 exc_bucket exc_buckets[64];
 __thread uint32_t *exc_counter;
 __thread bool raiser_reg;
+/* Lock-free per-chain pending accumulators for spend(), drained once per frame in presented() under mu. */
+struct alignas(64) atomic_spent {
+    alignas(8) uint64_t here;
+    alignas(8) uint64_t others;
+    alignas(8) uint64_t longest_tid;   /* (min(d >> 10, UINT32_MAX) << 32) | tid */
+    uint32_t n;
+};
+struct alignas(64) chain_hot {
+    alignas(8) uint64_t last;
+    uint32_t tid;
+};
 pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 chain chains[CHAINS];
+chain_hot chain_hots[CHAINS];
+atomic_spent chain_pend[CHAINS][TT_FRAME_CAUSES];
+uint32_t active_chains_mask;   /* bit i set once chains[i].last != 0 */
+uint32_t chain_gen;            /* bumped under mu on destroyed() or slot eviction */
+__thread uint64_t known_chain_keys[4];
+__thread uint32_t known_chain_gen;
+__thread uint8_t known_chain_next;
 __thread uint32_t my_tid;
 __thread bool presents;   /* this thread has presented a frame: its waits are looked at */
 __thread uint8_t nth_wait;   /* (in the padding: a thread has no more thread-local data for it) */
@@ -148,12 +166,45 @@ void add(chain &c, int cause, uint64_t from, uint64_t to, uint32_t who)
     s.n++;
     if (d >= s.longest) { s.longest = d; s.tid = who; }
 }
+void drain_pend(chain &c)
+{
+    const unsigned idx = (unsigned)(&c - chains);
+    for (int i = 0; i < TT_FRAME_CAUSES; i++) {
+        atomic_spent &p = chain_pend[idx][i];
+        uint64_t h = __atomic_exchange_n(&p.here, 0, __ATOMIC_ACQ_REL);
+        uint64_t o = __atomic_exchange_n(&p.others, 0, __ATOMIC_ACQ_REL);
+        uint32_t n = __atomic_exchange_n(&p.n, 0, __ATOMIC_ACQ_REL);
+        uint64_t lt = __atomic_exchange_n(&p.longest_tid, 0, __ATOMIC_ACQ_REL);
+        if (!h && !o && !n) continue;
+        spent &s = c.frame[i];
+        s.here += h;
+        s.others += o;
+        s.n += n ? n : 1u;
+        uint64_t lng = (lt >> 32) << 10;
+        if (lng >= s.longest) { s.longest = lng; s.tid = (uint32_t)lt; }
+    }
+}
 void spend(int cause, uint64_t from)
 {
+    uint32_t mask = __atomic_load_n(&active_chains_mask, __ATOMIC_ACQUIRE);
+    if (!mask) return;
     uint64_t to = now();
     uint32_t who = tid();
-    tt::ScopedLock l(mu);
-    for (chain &c : chains) if (c.last && (cause < TT_FRAME_PRESENT || c.tid == who)) add(c, cause, from, to, who);
+    for (; mask; mask &= mask - 1u) {
+        const unsigned idx = (unsigned)__builtin_ctz(mask);
+        const uint64_t clast = __atomic_load_n(&chain_hots[idx].last, __ATOMIC_ACQUIRE);
+        if (!clast || to <= clast) continue;
+        const uint32_t ctid = __atomic_load_n(&chain_hots[idx].tid, __ATOMIC_RELAXED);
+        if (cause >= TT_FRAME_PRESENT && ctid != who) continue;
+        const uint64_t d = to - (from > clast ? from : clast);
+        atomic_spent &p = chain_pend[idx][cause];
+        const uint64_t d_hi = d ? std::max<uint64_t>(1u, std::min<uint64_t>(d >> 10, (uint64_t)UINT32_MAX)) : 0u;
+        const uint64_t cand = (d_hi << 32) | (uint64_t)who;
+        uint64_t cur = __atomic_load_n(&p.longest_tid, __ATOMIC_RELAXED);
+        while (cand > cur && !__atomic_compare_exchange_n(&p.longest_tid, &cur, cand, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+        __atomic_fetch_add(&p.n, 1u, __ATOMIC_RELAXED);
+        __atomic_fetch_add(who == ctid ? &p.here : &p.others, d, __ATOMIC_RELEASE);
+    }
 }
 uint64_t median(const uint32_t (&v)[USUAL], unsigned frames)
 {
@@ -246,9 +297,21 @@ chain &claim(uint64_t key, const char *api, bool d3d, HWND hwnd, uint64_t t)
         if (hwnd && !c.key && c.hwnd == hwnd && c.last) { c.key = key; return c; }
         if (c.last < best->last) best = &c;
     }
+    const unsigned idx = (unsigned)(best - chains);
+    const bool evicted = best->key != 0;
     memset(best, 0, sizeof *best);
     best->key = key; best->api = api; best->d3d = d3d; best->hwnd = hwnd; best->start = best->last = best->usual_at = t;
     for (int i = 0; i < TT_CALLS; i++) best->calls[i] = best->frame_calls[i] = read_call_count(i);
+    __atomic_store_n(&chain_hots[idx].last, t, __ATOMIC_RELEASE);
+    __atomic_store_n(&chain_hots[idx].tid, 0u, __ATOMIC_RELEASE);
+    for (int i = 0; i < TT_FRAME_CAUSES; i++) {
+        __atomic_store_n(&chain_pend[idx][i].here, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&chain_pend[idx][i].others, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&chain_pend[idx][i].n, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&chain_pend[idx][i].longest_tid, 0, __ATOMIC_RELAXED);
+    }
+    __atomic_fetch_or(&active_chains_mask, 1u << idx, __ATOMIC_RELEASE);
+    if (evicted) __atomic_fetch_add(&chain_gen, 1u, __ATOMIC_RELEASE);
     return *best;
 }
 chain *find(uint64_t key) { for (chain &c : chains) if (c.key == key && c.last) return &c; return nullptr; }
@@ -278,7 +341,8 @@ ssize_t read_proc_at(int dirfd, const char *path, char *out, size_t size)
 {
     if (!size) return -1;
     out[0] = 0;
-    int fd = openat(dirfd, path, O_RDONLY | O_CLOEXEC);
+    int fd;
+    do { fd = openat(dirfd, path, O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
     if (fd < 0) return -1;
     size_t got = 0;
     while (got + 1 < size) {
@@ -643,7 +707,8 @@ __attribute__((noinline)) bool resolve_map_path(const void *map_start, char (&ou
 {
     if (!map_start) return false;
     tt::KeepErrno ke;
-    int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+    int fd;
+    do { fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
     if (fd < 0) return false;
     const uintptr_t addr = (uintptr_t)map_start;
     char chunk[512], line[1024];
@@ -1311,79 +1376,105 @@ bool presented(uint64_t key, uint64_t from, uint64_t t, const void *vk)
     rusage ru, all;
     getrusage(RUSAGE_THREAD, &ru);
     getrusage(RUSAGE_SELF, &all);
-    bool known;
-    { tt::ScopedLock l(mu); known = find(key) != nullptr; }
+    const uint32_t cg = __atomic_load_n(&chain_gen, __ATOMIC_ACQUIRE);
+    bool known = false;
+    if (cg == known_chain_gen) {
+        for (uint64_t k : known_chain_keys) if (k && k == key) { known = true; break; }
+    } else {
+        memset(known_chain_keys, 0, sizeof known_chain_keys);
+        known_chain_gen = cg;
+    }
     HWND hwnd = NULL;
     char caller[96] = "";
     if (__builtin_expect(!__atomic_load_n(&watch_started, __ATOMIC_ACQUIRE) || !__atomic_load_n(&lines_started, __ATOMIC_ACQUIRE), 0))
         start_watch();
-    if (!known) {
+    auto resolve_new = [&] {
         if (vk) {   /* (both take locks of their own) */
             hwnd = tt_vk_swapchain_window((VkSwapchainKHR)key);
             tt_code_name(vk, caller, sizeof caller);
         }
-    }
-    const bool d3d = !strncasecmp(caller, "d3d", 3);   /* d3d9.dll, d3d11.dll, d3d12core.dll, ... */
+    };
+    if (!known) resolve_new();
     auto cpu = [](const rusage &a, const rusage &b) {
         auto ms = [](const timeval &x, const timeval &y) { return (double)(x.tv_sec - y.tv_sec) * 1000 + (double)(x.tv_usec - y.tv_usec) / 1000; };
         return ms(a.ru_utime, b.ru_utime) + ms(a.ru_stime, b.ru_stime);
     };
-    tt::ScopedLock l(mu);
-    chain *found = find(key);
-    chain &c = found ? *found : claim(key, !vk ? "OpenGL" : d3d ? "Direct3D" : "Vulkan", d3d, hwnd, t);
-    if (uint64_t len = t > c.last ? t - c.last : 0) {
-        add(c, TT_FRAME_PRESENT, from, t, who);
-        const bool whole = c.usual_frame == c.last;
-        const uint64_t usual = c.frames >= WARM_UP && (len >= HITCH_MIN || whole) ? median(c.usual, c.frames) * 1000 : 0;
-        const double all_cpu = cpu(all, c.all);
-        const bool hitch = usual && len >= HITCH_MIN && (len * 2 > usual * 5 || len >= ALWAYS), sample = !hitch && usual && whole && len * 2 <= usual * 3 && usual * 2 <= len * 3;
-        if (hitch) {
-            c.hitches++;
-            c.hitch_ns += len;
-            for (int i = 0; i < TT_FRAME_CAUSES; i++) {
-                const spent &a = c.frame[i];
-                spent &b = c.hitch[i];
-                b.here += a.here; b.others += a.others; b.n += a.n;
-                if (a.longest > b.longest) { b.longest = a.longest; b.tid = a.tid; }
+    for (int pass = 0; pass < 2; pass++) {
+        if (pass == 1) resolve_new();
+        tt::ScopedLock l(mu);
+        chain *found = find(key);
+        if (!found && known && pass == 0) continue;
+        const bool d3d = !strncasecmp(caller, "d3d", 3);   /* d3d9.dll, d3d11.dll, d3d12core.dll, ... */
+        chain &c = found ? *found : claim(key, !vk ? "OpenGL" : d3d ? "Direct3D" : "Vulkan", d3d, hwnd, t);
+        const unsigned idx = (unsigned)(&c - chains);
+        if (uint64_t len = t > c.last ? t - c.last : 0) {
+            __atomic_store_n(&chain_hots[idx].last, t, __ATOMIC_RELEASE);
+            drain_pend(c);
+            add(c, TT_FRAME_PRESENT, from, t, who);
+            const bool whole = c.usual_frame == c.last;
+            const uint64_t usual = c.frames >= WARM_UP && (len >= HITCH_MIN || whole) ? median(c.usual, c.frames) * 1000 : 0;
+            const double all_cpu = cpu(all, c.all);
+            const bool hitch = usual && len >= HITCH_MIN && (len * 2 > usual * 5 || len >= ALWAYS), sample = !hitch && usual && whole && len * 2 <= usual * 3 && usual * 2 <= len * 3;
+            if (hitch) {
+                c.hitches++;
+                c.hitch_ns += len;
+                for (int i = 0; i < TT_FRAME_CAUSES; i++) {
+                    const spent &a = c.frame[i];
+                    spent &b = c.hitch[i];
+                    b.here += a.here; b.others += a.others; b.n += a.n;
+                    if (a.longest > b.longest) { b.longest = a.longest; b.tid = a.tid; }
+                }
             }
-        }
-        if (sample) c.usual_at = t;
-        if (hitch || sample) {
-            if (sample || c.hitches <= LINES || (c.lines < MOST_LINES && (len >= ALWAYS || len > c.hitch_longest))) {
-                c.lines += hitch;
-                char causes[900], thread[160], where[48];
-                put_causes(causes, sizeof causes, c.frame, len, c.d3d);
-                thread[0] = 0;
-                if (c.tid == who)
-                    snprintf(thread, sizeof thread, "; this thread: %.1f ms on the CPU, %ld page faults + %ld from the disk, preempted %ld x",
-                             cpu(ru, c.ru), ru.ru_minflt - c.ru.ru_minflt, ru.ru_majflt - c.ru.ru_majflt, ru.ru_nivcsw - c.ru.ru_nivcsw);
-                snprintf(c.line, sizeof c.line, "%s: %.1f ms, usually %.1f ms (%s): %s%s; all threads: %.1f ms on the CPU, %ld page faults + %ld from the disk\n",
-                         hitch ? "frame hitch" : "usual frame", (double)len / MS, (double)usual / MS, shown(c, where), causes, thread,
-                         all_cpu, all.ru_minflt - c.all.ru_minflt, all.ru_majflt - c.all.ru_majflt);
-                int n = snprintf(c.more, sizeof c.more, "; all threads: %.1f ms, usually %.1f ms per frame", all_cpu, (double)median(c.usual_cpu, c.frames) / 1000);
-                put_calls(c.more + n, sizeof c.more - (size_t)n, c.frame_calls);
-                c.line_from = c.last;
-                c.line_usual = sample;
+            if (sample) c.usual_at = t;
+            if (hitch || sample) {
+                if (sample || c.hitches <= LINES || (c.lines < MOST_LINES && (len >= ALWAYS || len > c.hitch_longest))) {
+                    c.lines += hitch;
+                    char causes[900], thread[160], where[48];
+                    put_causes(causes, sizeof causes, c.frame, len, c.d3d);
+                    thread[0] = 0;
+                    if (c.tid == who)
+                        snprintf(thread, sizeof thread, "; this thread: %.1f ms on the CPU, %ld page faults + %ld from the disk, preempted %ld x",
+                                 cpu(ru, c.ru), ru.ru_minflt - c.ru.ru_minflt, ru.ru_majflt - c.ru.ru_majflt, ru.ru_nivcsw - c.ru.ru_nivcsw);
+                    snprintf(c.line, sizeof c.line, "%s: %.1f ms, usually %.1f ms (%s): %s%s; all threads: %.1f ms on the CPU, %ld page faults + %ld from the disk\n",
+                             hitch ? "frame hitch" : "usual frame", (double)len / MS, (double)usual / MS, shown(c, where), causes, thread,
+                             all_cpu, all.ru_minflt - c.all.ru_minflt, all.ru_majflt - c.all.ru_majflt);
+                    int n = snprintf(c.more, sizeof c.more, "; all threads: %.1f ms, usually %.1f ms per frame", all_cpu, (double)median(c.usual_cpu, c.frames) / 1000);
+                    put_calls(c.more + n, sizeof c.more - (size_t)n, c.frame_calls);
+                    c.line_from = c.last;
+                    c.line_usual = sample;
+                }
+                if (hitch && len > c.hitch_longest) c.hitch_longest = len;
             }
-            if (hitch && len > c.hitch_longest) c.hitch_longest = len;
+            uint64_t us = len / 1000, step = us / 100, before = c.frames ? c.usual[(c.frames - 1) % USUAL] : us;
+            /* a monitor with a variable refresh rate flickers when frame times alternate (4 ms, 9 ms), which is no hitch */
+            if (std::max(us, before) * 2 > std::min(us, before) * 3 && std::max(us, before) - std::min(us, before) >= 1000) c.changes++;
+            c.usual_cpu[c.frames % USUAL] = (uint32_t)(all_cpu * 1000);
+            c.usual[c.frames++ % USUAL] = us < UINT32_MAX ? (uint32_t)us : UINT32_MAX;
+            c.n++;
+            c.tenths[step < STEPS ? step : STEPS - 1]++;
+            if (len > c.longest) c.longest = len;
+            memset(c.frame, 0, sizeof c.frame);
+            for (int i = 0; i < TT_CALLS; i++) c.frame_calls[i] = read_call_count(i);
+            c.last = t;
+            if (t - c.start >= PERIOD) put_summary(c.summary, sizeof c.summary, c, t);
         }
-        uint64_t us = len / 1000, step = us / 100, before = c.frames ? c.usual[(c.frames - 1) % USUAL] : us;
-        /* a monitor with a variable refresh rate flickers when frame times alternate (4 ms, 9 ms), which is no hitch */
-        if (std::max(us, before) * 2 > std::min(us, before) * 3 && std::max(us, before) - std::min(us, before) >= 1000) c.changes++;
-        c.usual_cpu[c.frames % USUAL] = (uint32_t)(all_cpu * 1000);
-        c.usual[c.frames++ % USUAL] = us < UINT32_MAX ? (uint32_t)us : UINT32_MAX;
-        c.n++;
-        c.tenths[step < STEPS ? step : STEPS - 1]++;
-        if (len > c.longest) c.longest = len;
-        memset(c.frame, 0, sizeof c.frame);
-        for (int i = 0; i < TT_CALLS; i++) c.frame_calls[i] = read_call_count(i);
-        c.last = t;
-        if (t - c.start >= PERIOD) put_summary(c.summary, sizeof c.summary, c, t);
+        c.tid = who;
+        __atomic_store_n(&chain_hots[idx].tid, who, __ATOMIC_RELEASE);
+        c.ru = ru;
+        c.all = all;
+        if (key) {
+            const uint32_t post_cg = __atomic_load_n(&chain_gen, __ATOMIC_RELAXED);
+            if (post_cg != known_chain_gen) {
+                memset(known_chain_keys, 0, sizeof known_chain_keys);
+                known_chain_gen = post_cg;
+            }
+            bool in_tls = false;
+            for (uint64_t k : known_chain_keys) if (k == key) { in_tls = true; break; }
+            if (!in_tls) known_chain_keys[known_chain_next++ & 3u] = key;
+        }
+        return c.line[0] || c.summary[0];
     }
-    c.tid = who;
-    c.ru = ru;
-    c.all = all;
-    return c.line[0] || c.summary[0];
+    return false;
 }
 /* the lines of the frames that this thread's present ended at t, once all its swapchains are done: offloaded onto
  * tt-frame-watch (for /proc & perf snapshots) and tt-frame-lines (for thread names, formatting, and tt_log) so the
@@ -1393,11 +1484,10 @@ void write_lines(uint64_t t, uint64_t present)
     uint32_t who = tid();
     late_part *spare = nullptr;
     const bool use_watch = __atomic_load_n(&watch_started, __ATOMIC_ACQUIRE) && __atomic_load_n(&lines_started, __ATOMIC_ACQUIRE);
-    for (chain &c : chains) {
-        {
-            tt::ScopedLock l(mu);
-            if (c.tid != who || (!c.line[0] && !c.summary[0])) continue;
-        }
+    for (uint32_t m = __atomic_load_n(&active_chains_mask, __ATOMIC_ACQUIRE); m; m &= m - 1u) {
+        const unsigned idx = (unsigned)__builtin_ctz(m);
+        if (__atomic_load_n(&chain_hots[idx].tid, __ATOMIC_RELAXED) != who) continue;
+        chain &c = chains[idx];
         if (!spare) spare = new (std::nothrow) late_part {};
         late_part *b = nullptr;
         uint64_t from = 0;
@@ -1476,6 +1566,7 @@ void destroyed(uint64_t key)
         chain *c = key ? find(key) : nullptr;
         if (!c) return;
         c->key = 0;
+        __atomic_fetch_add(&chain_gen, 1u, __ATOMIC_RELEASE);
         if (c->n) put_summary(summary, sizeof summary, *c, c->last);
     }
     if (summary[0]) tt_log("%s\n", summary);
@@ -1493,32 +1584,39 @@ _Unwind_Reason_Code to_program(_Unwind_Context *uc, void *arg)
     c->slot = (const void *const *)_Unwind_GetCFA(uc) - 1;   /* (still the callee's: right above the return address) */
     return _URC_END_OF_STACK;
 }
-struct wait_cache_entry { const void *frame; const void *const *slot; const void *ip; uintptr_t guest_pc; };
-__thread wait_cache_entry wait_cache[4];
-__thread uint8_t wait_cache_next;
-bool find_wait_caller(const void *frame, bool unwind_on_miss, const void **out_ip, const void *const **out_slot, uintptr_t *out_guest)
+struct wait_cache_entry { const void *frame; const void *const *slot; const void *ip; };
+__thread wait_cache_entry wait_cache[8][2];
+__thread uint8_t wait_cache_way;
+bool find_wait_caller(const void *frame, const void *ret, bool unwind_on_miss, const void **out_ip, const void *const **out_slot)
 {
-    for (const wait_cache_entry &e : wait_cache) {
+    uint32_t h = (uint32_t)((uintptr_t)frame >> 4) ^ (uint32_t)((uintptr_t)ret >> 4);
+    h ^= h >> 4;
+    h *= 0x9e3779b1u;
+    const size_t set = (size_t)(h >> 29) & 7u;
+    for (size_t w = 0; w < 2; w++) {
+        const wait_cache_entry &e = wait_cache[set][w];
         if (e.frame == frame && e.slot && *e.slot == e.ip) {
-            *out_ip = e.ip; *out_slot = e.slot; *out_guest = e.guest_pc;
+            if (w == 0) wait_cache_way |= (uint8_t)(1u << set);
+            else wait_cache_way &= (uint8_t)~(1u << set);
+            *out_ip = e.ip; *out_slot = e.slot;
             return true;
         }
     }
     if (!unwind_on_miss) return false;
     sigjmp_buf jb, *outer = tt_unwind_guard;
     call c = {};
-    if (!sigsetjmp(jb, 1)) { tt_unwind_guard = &jb; _Unwind_Backtrace(to_program, &c); }
+    /* sigsetjmp(jb, 0): avoids rt_sigprocmask syscall; tt_walk_fault_jump restores uc_sigmask before siglongjmp. */
+    if (!sigsetjmp(jb, 0)) { tt_unwind_guard = &jb; _Unwind_Backtrace(to_program, &c); }
     else c = {};
     tt_unwind_guard = outer;
-    uintptr_t gpc = 0;
-    if (c.ip && (uintptr_t)c.ip >= 0x10000 && !tt_code_is_titania(c.ip)) {
-        if (const tt::module_loc m = tt::locate_module_by_addr(c.ip); m.found && !m.builtin) gpc = (uintptr_t)c.ip;
-    }
     const void *check_ip = nullptr;
     if (c.slot && (uintptr_t)c.slot >= (uintptr_t)frame && (uintptr_t)c.slot - (uintptr_t)frame < 65536 &&
-        tt_seh_safe_read((uintptr_t)c.slot, &check_ip, sizeof check_ip) && check_ip == c.ip)
-        wait_cache[wait_cache_next++ & 3] = { frame, c.slot, c.ip, gpc };
-    *out_ip = c.ip; *out_slot = c.slot; *out_guest = gpc;
+        tt_seh_safe_read((uintptr_t)c.slot, &check_ip, sizeof check_ip) && check_ip == c.ip) {
+        const size_t victim = (size_t)((wait_cache_way >> set) & 1u);
+        wait_cache[set][victim] = { frame, c.slot, c.ip };
+        wait_cache_way ^= (uint8_t)(1u << set);
+    }
+    *out_ip = c.ip; *out_slot = c.slot;
     return true;
 }
 struct ActiveWaitGuard {
@@ -1558,12 +1656,11 @@ struct ActiveWaitGuard {
         else __atomic_store_n(&aw->tid, 0, __ATOMIC_RELEASE);
     }
 };
-__attribute__((noinline)) void note_wait(const void *word, const char *what, uint64_t from, uint64_t to, bool woken, bool limit, const void *frame)
+__attribute__((noinline)) void note_wait(const void *word, const char *what, uint64_t from, uint64_t to, bool woken, bool limit, const void *frame, const void *ret)
 {
     const void *ip = nullptr;
     const void *const *slot = nullptr;
-    uintptr_t gpc = 0;
-    find_wait_caller(frame, true, &ip, &slot, &gpc);
+    find_wait_caller(frame, ret, true, &ip, &slot);
     uint64_t by = __atomic_load_n(&wakers[(uintptr_t)word / 4 % SLOTS], __ATOMIC_RELAXED);
     uint32_t id = tid();
     waited &w = waits[id % SLOTS][nth_wait++ % std::size(waits[0])];
@@ -1576,15 +1673,15 @@ __attribute__((noinline)) void note_wait(const void *word, const char *what, uin
 template <int cause> long timed_wait(long nr, long a, long op, long v, long ts, long a2, long v3)
 {
     const void *frame = __builtin_frame_address(0);
+    const void *ret = __builtin_return_address(0);
     const uint32_t id = tid();
     const void *ip = nullptr;
     const void *const *slot = nullptr;
-    uintptr_t gpc = 0;
-    const bool known = find_wait_caller(frame, __builtin_expect(__atomic_load_n(&late_active, __ATOMIC_RELAXED), 0), &ip, &slot, &gpc);
+    const bool known = find_wait_caller(frame, ret, __builtin_expect(__atomic_load_n(&late_active, __ATOMIC_RELAXED), 0), &ip, &slot);
     uint64_t from = now();
     long r;
     {
-        ActiveWaitGuard aw(id, (uintptr_t)frame, (uintptr_t)slot, gpc, known);
+        ActiveWaitGuard aw(id, (uintptr_t)frame, (uintptr_t)slot, (uintptr_t)ip, known);
         r = tt_kuser_wait(nr, a, op, v, ts, a2, v3);
     }
     int e = errno;
@@ -1596,7 +1693,7 @@ template <int cause> long timed_wait(long nr, long a, long op, long v, long ts, 
         if (what && !what[0]) what = r >= 0 ? "a wake" : e == ETIMEDOUT ? "time" : "time or a wake";   /* (a signal ended it) */
         /* 2: a lock with waiters; a bit set: an SRW lock's readers or writers */
         if (!what) what = nr == SYS_futex && (v == 2 || ((op & FUTEX_CMD_MASK) == FUTEX_WAIT_BITSET && (uint32_t)v3 != FUTEX_BITSET_MATCH_ANY)) ? "a lock" : "I/O or a vblank";
-        note_wait((const void *)a, what, from, to, r == 0, limit, frame);
+        note_wait((const void *)a, what, from, to, r == 0, limit, frame, ret);
     }
     errno = e;
     return r;

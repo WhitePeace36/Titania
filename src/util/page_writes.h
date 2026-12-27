@@ -31,7 +31,8 @@ struct page_writes {
         struct uffdio_api api = {};
         api.api = UFFD_API;
         api.features = UFFD_FEATURE_WP_ASYNC | UFFD_FEATURE_WP_UNPOPULATED;
-        int pm = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
+        int pm;
+        do { pm = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC); } while (pm < 0 && errno == EINTR);
         if (ioctl_eintr(fd, UFFDIO_API, &api) || pm < 0) { close(fd); if (pm >= 0) close(pm); return false; }
         /* PAGEMAP_SCAN itself (Linux 6.7): a scan of nothing */
         struct pm_scan_arg a = {};
