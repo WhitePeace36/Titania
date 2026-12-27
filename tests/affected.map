@@ -17859,3 +17859,14 @@ src/scrollbar.cpp           ^test_stubs_p1_w9_1440\b
 src/gdi_text.cpp            ^test_stubs_p1_w9_1440\b
 src/user32_geom.cpp         ^test_stubs_p1_w9_1440\b
 tests/test_stubs_p1_w9_1440.c        ^test_stubs_p1_w9_1440\b
+# P1 Stubs Wave 12: UI/COM/OLE/OLEAut/URLMon
+src/comctl32.cpp                     ^test_stubs_p1_w12_1440\b
+src/controls.cpp                     ^test_stubs_p1_w12_1440\b
+src/shlwapi_misc.cpp                 ^test_stubs_p1_w12_1440\b
+src/com_runtime.cpp                  ^test_stubs_p1_w12_1440\b
+src/combase_ext.cpp                  ^test_stubs_p1_w12_1440\b
+src/ole32_ext.cpp                    ^test_stubs_p1_w12_1440\b
+src/ole32_moniker.cpp                ^test_stubs_p1_w12_1440\b
+src/oleaut32_ext.cpp                 ^test_stubs_p1_w12_1440\b
+src/urlmon.cpp                       ^test_stubs_p1_w12_1440\b
+tests/test_stubs_p1_w12_1440.c       ^test_stubs_p1_w12_1440\b

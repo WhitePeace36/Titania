@@ -4,14 +4,17 @@
  * environment expansion wrappers, GetAcceptLanguages and IsInternetESCEnabled.
  */
 #include "shlwapi_int.h"
+#include "nls.h"
 #include "util/stdcall_takes.h"
 #include "util/k32_alloc.h"
 #include "util/com_slots.h"
 #include "util/com_box.h"
 #include "util/call_refs.h"
 #include "util/guest_copy.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "util/plain_lock.h"
+#include <climits>
 #include <new>
 #include <unordered_set>
 #include <vector>
@@ -461,16 +464,148 @@ static WINAPI UINT tt_SHGetSystemWindowsDirectoryW(WCHAR *buf, UINT n) { return 
 static WINAPI UINT tt_SHGetSystemWindowsDirectoryA(char *buf, UINT n) { return K32(GetSystemWindowsDirectoryA, UINT, char *, UINT)(buf, n); }
 static WINAPI DWORD tt_SHExpandEnvironmentStringsW(const WCHAR *s, WCHAR *d, DWORD n) { return K32(ExpandEnvironmentStringsW, DWORD, const WCHAR *, WCHAR *, DWORD)(s, d, n); }
 static WINAPI DWORD tt_SHExpandEnvironmentStringsA(const char *s, char *d, DWORD n) { return K32(ExpandEnvironmentStringsA, DWORD, const char *, char *, DWORD)(s, d, n); }
-/* ...ForUser: the calling user's environment (a token of another user is not supported: FALSE) */
+/* ...ForUser: expands %VAR% against userenv!CreateEnvironmentBlock(token, FALSE) when token != NULL,
+ * returning the required character count (including NUL) matching ExpandEnvironmentStringsW/A. */
+static int sh_snapshot_str(const void *src, size_t unit, tt::TryBuf &out)   /* 0=ok, 1=fault, 2=oom */
+{
+    constexpr size_t CHUNK_UNITS = 32768u;
+    void *tmp = malloc(CHUNK_UNITS * unit);
+    if (!tmp) return 2;
+    size_t off = 0;
+    int rc = 0;
+    for (;;) {
+        size_t n = 0;
+        if (!tt_safe_strnlen((const char *)src + off * unit, unit, CHUNK_UNITS, &n)) { rc = 1; break; }
+        bool ended = n < CHUNK_UNITS;
+        if (n) {
+            if (!tt_peek_copy(tmp, (const char *)src + off * unit, n * unit)) { rc = 1; break; }
+            if (unit == 1) {
+                if (const void *z = memchr(tmp, 0, n)) { n = (size_t)((const char *)z - (const char *)tmp); ended = true; }
+            } else {
+                const WCHAR *w = (const WCHAR *)tmp;
+                for (size_t i = 0; i < n; i++) if (!w[i]) { n = i; ended = true; break; }
+            }
+            if (n && !out.append(tmp, n * unit)) { rc = 2; break; }
+        }
+        if (ended) break;
+        off += n;
+    }
+    free(tmp);
+    return rc;
+}
+static bool sh_expand_env_block_w(const WCHAR *env, const WCHAR *src, size_t n, tt::TryBuf &out)
+{
+    auto eq_ci = [](const WCHAR *a, const WCHAR *b, size_t k) {
+        for (size_t i = 0; i < k; i++) if (tt_upcase16(a[i]) != tt_upcase16(b[i])) return false;
+        return true;
+    };
+    auto find_var = [&](const WCHAR *name, size_t nl, const WCHAR **val, size_t *vl) -> bool {
+        if (!env || !nl) return false;
+        for (const WCHAR *p = env; *p; ) {
+            size_t len = tt_wcslen(p);
+            if (len > nl && p[nl] == '=' && eq_ci(p, name, nl)) {
+                *val = p + nl + 1;
+                *vl = len - nl - 1;
+                return true;
+            }
+            p += len + 1;
+        }
+        return false;
+    };
+    for (size_t i = 0; i < n; ) {
+        size_t j = i + 1;
+        if (src[i] != '%') {
+            while (j < n && src[j] != '%') j++;
+            if (!out.append(src + i, (j - i) * sizeof(WCHAR))) return false;
+            i = j;
+            continue;
+        }
+        while (j < n && src[j] != '%') j++;
+        if (j >= n) {
+            if (!out.append(src + i, (n - i) * sizeof(WCHAR))) return false;
+            break;
+        }
+        const WCHAR *val = nullptr; size_t vl = 0;
+        if (j > i + 1 && find_var(src + i + 1, j - i - 1, &val, &vl)) {
+            if (!out.append(val, vl * sizeof(WCHAR))) return false;
+            i = j + 1;
+            continue;
+        }
+        if (!out.append(src + i, (j - i) * sizeof(WCHAR))) return false;
+        i = j;
+    }
+    static const WCHAR nul = 0;
+    return out.append(&nul, sizeof(WCHAR));
+}
 static WINAPI DWORD tt_SHExpandEnvironmentStringsForUserW(HANDLE token, const WCHAR *s, WCHAR *d, DWORD n)
 {
-    if (token) { tt_set_last_error(50 /* ERROR_NOT_SUPPORTED */); return 0; }
-    return tt_SHExpandEnvironmentStringsW(s, d, n);
+    if (!token) return tt_SHExpandEnvironmentStringsW(s, d, n);
+    if (!s) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    auto create_env = SHL_API("userenv", CreateEnvironmentBlock, BOOL, void **, HANDLE, BOOL);
+    auto destroy_env = SHL_API("userenv", DestroyEnvironmentBlock, BOOL, void *);
+    if (!create_env || !destroy_env) { tt_set_last_error(50 /* ERROR_NOT_SUPPORTED */); return 0; }
+    DWORD saved_gle = tt_get_last_error();
+    void *env = nullptr;
+    if (!create_env(&env, token, FALSE)) return 0;
+    tt::TryBuf in_buf, out_buf;
+    int rc = sh_snapshot_str(s, sizeof(WCHAR), in_buf);
+    if (rc) {
+        destroy_env(env);
+        tt_set_last_error(rc == 1 ? 998 /* ERROR_NOACCESS */ : 8 /* ERROR_NOT_ENOUGH_MEMORY */);
+        return 0;
+    }
+    bool ok = sh_expand_env_block_w((const WCHAR *)env, (const WCHAR *)in_buf.data(), in_buf.size() / sizeof(WCHAR), out_buf);
+    destroy_env(env);
+    if (!ok) { tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */); return 0; }
+    size_t need = out_buf.size() / sizeof(WCHAR);
+    if (need > UINT32_MAX) { tt_set_last_error(8); return 0; }
+    if (d && n >= need) {
+        if (!tt_poke_copy(d, out_buf.data(), out_buf.size())) { tt_set_last_error(998); return 0; }
+    }
+    tt_set_last_error(saved_gle);
+    return (DWORD)need;
 }
 static WINAPI DWORD tt_SHExpandEnvironmentStringsForUserA(HANDLE token, const char *s, char *d, DWORD n)
 {
-    if (token) { tt_set_last_error(50); return 0; }
-    return tt_SHExpandEnvironmentStringsA(s, d, n);
+    if (!token) return tt_SHExpandEnvironmentStringsA(s, d, n);
+    if (!s) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    auto create_env = SHL_API("userenv", CreateEnvironmentBlock, BOOL, void **, HANDLE, BOOL);
+    auto destroy_env = SHL_API("userenv", DestroyEnvironmentBlock, BOOL, void *);
+    if (!create_env || !destroy_env) { tt_set_last_error(50 /* ERROR_NOT_SUPPORTED */); return 0; }
+    DWORD saved_gle = tt_get_last_error();
+    void *env = nullptr;
+    if (!create_env(&env, token, FALSE)) return 0;
+    tt::TryBuf in_buf, out_buf;
+    int rc = sh_snapshot_str(s, 1, in_buf);
+    if (rc) {
+        destroy_env(env);
+        tt_set_last_error(rc == 1 ? 998 : 8);
+        return 0;
+    }
+    static const char nul = 0;
+    if (in_buf.size() > (size_t)INT_MAX || !in_buf.append(&nul, 1)) {
+        destroy_env(env);
+        tt_set_last_error(8);
+        return 0;
+    }
+    WCHAR *wsrc = tt_acp2w(in_buf.data(), (int)(in_buf.size() - 1));
+    if (!wsrc) { destroy_env(env); tt_set_last_error(8); return 0; }
+    bool ok = sh_expand_env_block_w((const WCHAR *)env, wsrc, tt_wcslen(wsrc), out_buf);
+    free(wsrc);
+    destroy_env(env);
+    if (!ok) { tt_set_last_error(8); return 0; }
+    size_t wchars = out_buf.size() / sizeof(WCHAR) - 1;
+    if (wchars > (size_t)INT_MAX) { tt_set_last_error(8); return 0; }
+    char *aout = tt_w2acp((const WCHAR *)out_buf.data(), (int)wchars);
+    if (!aout) { tt_set_last_error(8); return 0; }
+    size_t need = strlen(aout) + 1;
+    if (need > UINT32_MAX) { free(aout); tt_set_last_error(8); return 0; }
+    if (d && n >= need) {
+        if (!tt_poke_copy(d, aout, need)) { free(aout); tt_set_last_error(998); return 0; }
+    }
+    free(aout);
+    tt_set_last_error(saved_gle);
+    return (DWORD)need;
 }
 
 /* GetAcceptLanguages: Internet Explorer's AcceptLanguage setting, else the user's locale name

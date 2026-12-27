@@ -2110,7 +2110,7 @@ static void test_misc_helpers(void)
         SetEnvironmentVariableA("TT_SHL_X", "val");
         CHECK(pExpandA("a%TT_SHL_X%b", a, MAX_PATH) == 6 && !strcmp(a, "avalb"));
         CHECK(pExpandUserW(NULL, L"%TT_SHL_X%", w, MAX_PATH) == 4 && WEQ(w, L"val"));
-        SetLastError(0xdeadbeef); CHECK(pExpandUserW((HANDLE)0x44, L"%TT_SHL_X%", w, MAX_PATH) == 0 && GetLastError() == ERROR_NOT_SUPPORTED);
+        SetLastError(0xdeadbeef); CHECK(pExpandUserW((HANDLE)0x44, L"%TT_SHL_X%", w, MAX_PATH) == 0 && GetLastError() == ERROR_INVALID_HANDLE);
         {
             /* GetAcceptLanguages as Windows 8 and later (Wine's ordinal.c) */
             ORD(pAcceptW, 15, HRESULT (WINAPI *)(WCHAR *, DWORD *));

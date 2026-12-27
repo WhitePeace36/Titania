@@ -3134,6 +3134,7 @@ public:
         memcpy(pdwProperty, &zero, sizeof zero);
         if (uriProp < Uri_PROPERTY_HOST_TYPE_ || uriProp > Uri_PROPERTY_ZONE_ || dwFlags != 0) return E_INVALIDARG_;
         if (uriProp == Uri_PROPERTY_ZONE_) {
+            /* Win11 26100 parity (urlmon:uri): default IUri::GetPropertyDWORD(Uri_PROPERTY_ZONE) returns E_NOTIMPL + URLZONE_INVALID. */
             DWORD inv = (DWORD)-1;
             memcpy(pdwProperty, &inv, sizeof inv);
             return E_NOTIMPL;
@@ -3514,6 +3515,7 @@ public:
             return S_OK;
         }
         if (dwAllowEncodingPropertyMask != 0) {
+            /* Win11 26100 parity (wave_1296, urlmon:uri): IUriBuilder rejects non-zero dwAllowEncodingPropertyMask with E_NOTIMPL. */
             pthread_mutex_unlock(&lock_);
             return E_NOTIMPL;
         }

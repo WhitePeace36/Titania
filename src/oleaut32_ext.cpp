@@ -17,6 +17,7 @@
 #include "util/str_conv.h"
 #include "util/filetime.h"
 #include "util/guest_probe.h"
+#include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
@@ -3402,6 +3403,8 @@ struct DispMethodCopy {
     VARTYPE vtReturn;
 };
 
+static HRESULT make_ti_typecomp(ITypeInfo *ti, ITypeComp **out);
+
 /* CreateDispTypeInfo gives a coclass whose only interface (HREFTYPE 0) has the methods; names and calls go through to it */
 struct DispTypeInfoImpl final : ITypeInfo {
     LONG refs = 1;
@@ -3453,7 +3456,11 @@ struct DispTypeInfoImpl final : ITypeInfo {
         *out = ta;
         return S_OK;
     }
-    HRESULT WINAPI GetTypeComp(ITypeComp **out) override { if (out) *out = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetTypeComp(ITypeComp **out) override
+    {
+        if (iface) return iface->GetTypeComp(out);
+        return make_ti_typecomp(static_cast<ITypeInfo *>(this), out);
+    }
     HRESULT WINAPI GetFuncDesc(UINT idx, FUNCDESC **out) override
     {
         if (!out) return E_INVALIDARG;
@@ -3721,7 +3728,12 @@ struct DispTypeInfoImpl final : ITypeInfo {
         *out = nullptr;
         return S_OK;
     }
-    HRESULT WINAPI GetContainingTypeLib(ITypeLib **out, UINT *) override { if (out) *out = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetContainingTypeLib(ITypeLib **out, UINT *) override
+    {
+        /* Win11 26100: standalone CreateDispTypeInfo has no containing ITypeLib -> E_NOTIMPL. */
+        if (out) *out = nullptr;
+        return E_NOTIMPL;
+    }
     void WINAPI ReleaseTypeAttr(TYPEATTR *p) override { if (p) tt_heap_free(p); }
     void WINAPI ReleaseFuncDesc(FUNCDESC *p) override { if (p) tt_heap_free(p); }
     void WINAPI ReleaseVarDesc(VARDESC *p) override { if (p) tt_heap_free(p); }
@@ -3856,12 +3868,22 @@ struct CtlOwnedVar {
     CtlOwnedVar(const CtlOwnedVar &) = delete;
     CtlOwnedVar &operator=(const CtlOwnedVar &) = delete;
 };
+struct CtlCustVar {
+    VARIANT v;
+    CtlCustVar() { tt_VariantInit(&v); }
+    ~CtlCustVar() { tt_VariantClear(&v); }
+    CtlCustVar(const CtlCustVar &) = delete;
+    CtlCustVar &operator=(const CtlCustVar &) = delete;
+};
+using CtlCustVec = std::vector<std::pair<GUID, std::shared_ptr<CtlCustVar>>>;
+
 struct CtlParam {
     CtlTypeDesc td;
     USHORT flags = 0;
     std::basic_string<WCHAR> name;
     bool has_default = false;
     std::shared_ptr<CtlOwnedVar> defval;
+    CtlCustVec custdata;
 };
 struct CtlFunc {
     MEMBERID memid = 0;
@@ -3874,6 +3896,7 @@ struct CtlFunc {
     std::basic_string<WCHAR> name, doc, dll_entry;
     DWORD helpctx = 0, helpstrctx = 0;
     std::vector<CtlParam> params;
+    CtlCustVec custdata;
 };
 static bool ctl_ieq_wstr(const std::basic_string<WCHAR> &a, const WCHAR *b)
 {
@@ -3937,6 +3960,7 @@ struct CtlVar {
     std::shared_ptr<CtlOwnedVar> value;
     std::basic_string<WCHAR> name, doc;
     DWORD helpctx = 0, helpstrctx = 0;
+    CtlCustVec custdata;
 };
 
 static void ctl_put32(std::vector<uint8_t> &v, int32_t x)
@@ -4031,14 +4055,14 @@ struct CreateTypeInfoView final : ITypeInfo2 {
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
     HRESULT WINAPI GetTypeAttr(TYPEATTR **out) override;
-    HRESULT WINAPI GetTypeComp(ITypeComp **out) override { if (out) *out = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetTypeComp(ITypeComp **out) override;
     HRESULT WINAPI GetFuncDesc(UINT index, FUNCDESC **out) override;
     HRESULT WINAPI GetVarDesc(UINT index, VARDESC **out) override;
-    HRESULT WINAPI GetNames(MEMBERID, BSTR *, UINT, UINT *pc) override { if (pc) *pc = 0; return (HRESULT)0x8002802B; }
+    HRESULT WINAPI GetNames(MEMBERID memid, BSTR *rgBstrNames, UINT cMaxNames, UINT *pcNames) override;
     HRESULT WINAPI GetRefTypeOfImplType(UINT index, HREFTYPE *out) override;
     HRESULT WINAPI GetImplTypeFlags(UINT index, INT *out) override;
     HRESULT WINAPI GetIDsOfNames(WCHAR **rgszNames, UINT cNames, MEMBERID *pMemId) override;
-    HRESULT WINAPI Invoke(void *, MEMBERID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return E_NOTIMPL; }
+    HRESULT WINAPI Invoke(void *pvInstance, MEMBERID memid, WORD wFlags, DISPPARAMS *pDispParams, VARIANT *pVarResult, EXCEPINFO *ei, UINT *puArgErr) override;
     HRESULT WINAPI GetDocumentation(MEMBERID memid, BSTR *pName, BSTR *pDoc, DWORD *pHelp, BSTR *pHelpFile) override;
     HRESULT WINAPI GetDllEntry(MEMBERID, int, BSTR *, BSTR *, WORD *) override { return (HRESULT)0x800288BD; }
     HRESULT WINAPI GetRefTypeInfo(HREFTYPE href, ITypeInfo **out) override;
@@ -4052,13 +4076,13 @@ struct CreateTypeInfoView final : ITypeInfo2 {
     /* ITypeInfo2 */
     HRESULT WINAPI GetTypeKind(int *out) override;
     HRESULT WINAPI GetTypeFlags(ULONG *out) override;
-    HRESULT WINAPI GetFuncIndexOfMemId(MEMBERID, int, UINT *) override { return (HRESULT)0x8002802B; }
-    HRESULT WINAPI GetVarIndexOfMemId(MEMBERID, UINT *) override { return (HRESULT)0x8002802B; }
+    HRESULT WINAPI GetFuncIndexOfMemId(MEMBERID memid, int invKind, UINT *pFuncIndex) override;
+    HRESULT WINAPI GetVarIndexOfMemId(MEMBERID memid, UINT *pVarIndex) override;
     HRESULT WINAPI GetCustData(const GUID &g, VARIANT *v) override;
-    HRESULT WINAPI GetFuncCustData(UINT, const GUID &, VARIANT *v) override { if (!v) return E_INVALIDARG; tt_VariantInit(v); return S_OK; }
-    HRESULT WINAPI GetParamCustData(UINT, UINT, const GUID &, VARIANT *v) override { if (!v) return E_INVALIDARG; tt_VariantInit(v); return S_OK; }
-    HRESULT WINAPI GetVarCustData(UINT, const GUID &, VARIANT *v) override { if (!v) return E_INVALIDARG; tt_VariantInit(v); return S_OK; }
-    HRESULT WINAPI GetImplTypeCustData(UINT, const GUID &, VARIANT *v) override { if (!v) return E_INVALIDARG; tt_VariantInit(v); return S_OK; }
+    HRESULT WINAPI GetFuncCustData(UINT index, const GUID &g, VARIANT *v) override;
+    HRESULT WINAPI GetParamCustData(UINT indexFunc, UINT indexParam, const GUID &g, VARIANT *v) override;
+    HRESULT WINAPI GetVarCustData(UINT index, const GUID &g, VARIANT *v) override;
+    HRESULT WINAPI GetImplTypeCustData(UINT index, const GUID &g, VARIANT *v) override;
     HRESULT WINAPI GetDocumentation2(MEMBERID, LCID, BSTR *pHelp, DWORD *pCtx, BSTR *pDll) override
     {
         if (pHelp) *pHelp = nullptr;
@@ -4066,11 +4090,11 @@ struct CreateTypeInfoView final : ITypeInfo2 {
         if (pDll) *pDll = nullptr;
         return S_OK;
     }
-    HRESULT WINAPI GetAllCustData(CUSTDATA *p) override { if (!p) return E_INVALIDARG; p->cCustData = 0; p->prgCustData = nullptr; return S_OK; }
-    HRESULT WINAPI GetAllFuncCustData(UINT, CUSTDATA *p) override { if (!p) return E_INVALIDARG; p->cCustData = 0; p->prgCustData = nullptr; return S_OK; }
-    HRESULT WINAPI GetAllParamCustData(UINT, UINT, CUSTDATA *p) override { if (!p) return E_INVALIDARG; p->cCustData = 0; p->prgCustData = nullptr; return S_OK; }
-    HRESULT WINAPI GetAllVarCustData(UINT, CUSTDATA *p) override { if (!p) return E_INVALIDARG; p->cCustData = 0; p->prgCustData = nullptr; return S_OK; }
-    HRESULT WINAPI GetAllImplTypeCustData(UINT, CUSTDATA *p) override { if (!p) return E_INVALIDARG; p->cCustData = 0; p->prgCustData = nullptr; return S_OK; }
+    HRESULT WINAPI GetAllCustData(CUSTDATA *p) override;
+    HRESULT WINAPI GetAllFuncCustData(UINT index, CUSTDATA *p) override;
+    HRESULT WINAPI GetAllParamCustData(UINT indexFunc, UINT indexParam, CUSTDATA *p) override;
+    HRESULT WINAPI GetAllVarCustData(UINT index, CUSTDATA *p) override;
+    HRESULT WINAPI GetAllImplTypeCustData(UINT index, CUSTDATA *p) override;
 };
 
 /* ITypeLib2 view tear-off for CreateTypeLib2Impl */
@@ -4085,7 +4109,7 @@ struct CreateTypeLibView final : ITypeLib2 {
     HRESULT WINAPI GetTypeInfoType(UINT index, int *out) override;
     HRESULT WINAPI GetTypeInfoOfGuid(const GUID &g, ITypeInfo **out) override;
     HRESULT WINAPI GetLibAttr(TLIBATTR **out) override;
-    HRESULT WINAPI GetTypeComp(ITypeComp **out) override { if (out) *out = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetTypeComp(ITypeComp **out) override;
     HRESULT WINAPI GetDocumentation(INT index, BSTR *pName, BSTR *pDoc, DWORD *pHelp, BSTR *pHelpFile) override;
     HRESULT WINAPI IsName(WCHAR *szNameBuf, ULONG lHashVal, BOOL *pfName) override;
     HRESULT WINAPI FindName(WCHAR *szNameBuf, ULONG lHashVal, ITypeInfo **ppTInfo, MEMBERID *rgMemId, USHORT *pcFound) override;
@@ -4104,16 +4128,83 @@ struct CreateTypeLibView final : ITypeLib2 {
         if (pDll) *pDll = nullptr;
         return S_OK;
     }
-    HRESULT WINAPI GetAllCustData(CUSTDATA *p) override { if (!p) return E_INVALIDARG; p->cCustData = 0; p->prgCustData = nullptr; return S_OK; }
+    HRESULT WINAPI GetAllCustData(CUSTDATA *p) override;
 };
 
-struct CtlCustVar {
-    VARIANT v;
-    CtlCustVar() { tt_VariantInit(&v); }
-    ~CtlCustVar() { tt_VariantClear(&v); }
-    CtlCustVar(const CtlCustVar &) = delete;
-    CtlCustVar &operator=(const CtlCustVar &) = delete;
-};
+static HRESULT ctl_stage_cust(const GUID &g, VARIANT *v, GUID &key_out, std::shared_ptr<CtlCustVar> &entry_out)
+{
+    const GUID *pg = tt_refiid_ptr(g);
+    if (!pg || !v || !tt_mem_readable(pg, sizeof(GUID)) || !tt_mem_readable(v, sizeof(VARIANT))) return E_INVALIDARG;
+    key_out = *pg;
+    if (v->vt == VT_EMPTY) return (HRESULT)0x80020008; /* DISP_E_BADVARTYPE */
+    auto *raw = new (std::nothrow) CtlCustVar();
+    if (!raw) return E_OUTOFMEMORY;
+    {
+        tt::UnwindUndo raw_u(raw, [](void *p) { delete static_cast<CtlCustVar *>(p); });
+        HRESULT hr = tt_VariantCopy(&raw->v, v);
+        raw_u.end();
+        if (hr < 0) { delete raw; return hr; }
+    }
+    entry_out = tt::try_wrap_shared<CtlCustVar>(raw);
+    return entry_out ? S_OK : E_OUTOFMEMORY;
+}
+static void ctl_put_cust_locked(CtlCustVec &vec, const GUID &key, std::shared_ptr<CtlCustVar> entry, std::shared_ptr<CtlCustVar> &old_out)
+{
+    for (auto &cd : vec) {
+        if (cd.first == key) { old_out = std::move(cd.second); cd.second = std::move(entry); return; }
+    }
+    vec.push_back({ key, std::move(entry) });
+}
+static std::shared_ptr<CtlCustVar> ctl_find_cust_locked(const CtlCustVec &vec, const GUID &key)
+{
+    for (const auto &cd : vec) if (cd.first == key) return cd.second;
+    return {};
+}
+static HRESULT ctl_deliver_cust(std::shared_ptr<CtlCustVar> snap, VARIANT *v)
+{
+    if (!snap) return S_OK;
+    VARIANT tmp;
+    tt_VariantInit(&tmp);
+    HRESULT hr = tt_VariantCopy(&tmp, &snap->v);
+    snap.reset();
+    if (hr < 0) return hr;
+    if (!tt_poke_copy(v, &tmp, sizeof(VARIANT))) {
+        tt_VariantClear(&tmp);
+        tt_raise_av(true, v);
+        return E_POINTER;
+    }
+    return S_OK;
+}
+static HRESULT ctl_deliver_all_cust(const CtlCustVec &snap, CUSTDATA *p)
+{
+    if (!p) return E_INVALIDARG;
+    if (!tt_mem_writable(p, sizeof(*p))) return E_POINTER;
+    CUSTDATA zero = { 0, nullptr };
+    if (!tt_poke_copy(p, &zero, sizeof(zero))) return E_POINTER;
+    if (snap.empty()) return S_OK;
+    size_t bytes = 0;
+    if (!tt::checked_mul(snap.size(), sizeof(CUSTDATAITEM), &bytes) || bytes > UINT32_MAX) return E_OUTOFMEMORY;
+    CUSTDATAITEM *items = (CUSTDATAITEM *)tt_CoTaskMemAlloc((ULONG)bytes);
+    if (!items) return E_OUTOFMEMORY;
+    memset(items, 0, bytes);
+    for (size_t i = 0; i < snap.size(); i++) {
+        items[i].guid = snap[i].first;
+        tt_VariantInit(&items[i].varValue);
+        HRESULT hr = snap[i].second ? tt_VariantCopy(&items[i].varValue, &snap[i].second->v) : S_OK;
+        if (hr < 0) {
+            for (size_t j = 0; j < i; j++) tt_VariantClear(&items[j].varValue);
+            tt_CoTaskMemFree(items);
+            return hr;
+        }
+    }
+    CUSTDATA out = { (DWORD)snap.size(), items };
+    if (!tt_poke_copy(p, &out, sizeof(out))) {
+        for (size_t j = 0; j < snap.size(); j++) tt_VariantClear(&items[j].varValue);
+        tt_CoTaskMemFree(items);
+        return E_POINTER;
+    }
+    return S_OK;
+}
 
 struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
     static constexpr uint32_t TI_OWNED_BIT = 0x80000000u;
@@ -4138,7 +4229,8 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
     std::vector<CtlFunc> funcs;
     std::vector<CtlVar> vars;
     std::vector<std::pair<HREFTYPE, INT>> impls;
-    std::vector<std::pair<GUID, std::shared_ptr<CtlCustVar>>> custdata;
+    std::vector<CtlCustVec> impl_custdata;
+    CtlCustVec custdata;
     std::unordered_set<void *> live_typeattrs, live_funcdescs, live_vardescs;
     int32_t next_auto_var_memid = 0;
 
@@ -4147,6 +4239,8 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
     ~CreateTypeInfo2Impl()
     {
         vars.clear();
+        funcs.clear();
+        impl_custdata.clear();
         custdata.clear();
         pthread_mutex_destroy(&lock);
     }
@@ -4350,6 +4444,7 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
         if (impls.size() >= 0xFFFFu) return E_OUTOFMEMORY;
         HREFTYPE stored = (tkind == 3 /* TKIND_INTERFACE */) ? (href | 2u) : href;
         impls.push_back({ stored, 0 });
+        impl_custdata.emplace_back();
         if (mark_disp) flags |= 0x1000 /* TYPEFLAG_FDISPATCHABLE */;
         layout_dirty = true;
         return S_OK;
@@ -4591,43 +4686,80 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
     }
     HRESULT WINAPI DeleteImplType(UINT index) override
     {
-        tt::ScopedLock l(lock);
-        if (index >= impls.size()) return (HRESULT)0x8002802B;
-        impls.erase(impls.begin() + index);
+        CtlCustVec dead_cust;
+        {
+            tt::ScopedLock l(lock);
+            if (index >= impls.size()) return (HRESULT)0x8002802B;
+            impls.erase(impls.begin() + index);
+            if (index < impl_custdata.size()) {
+                dead_cust = std::move(impl_custdata[index]);
+                impl_custdata.erase(impl_custdata.begin() + index);
+            }
+        }
         return S_OK;
     }
     HRESULT WINAPI SetCustData(const GUID &g, VARIANT *v) override
     {
-        const GUID *pg = tt_refiid_ptr(g);
-        if (!pg || !v || !tt_mem_readable(pg, sizeof(GUID)) || !tt_mem_readable(v, sizeof(VARIANT))) return E_INVALIDARG;
-        GUID key = *pg;
-        if (v->vt == VT_EMPTY) return (HRESULT)0x80020008; /* DISP_E_BADVARTYPE */
         SelfPin self_pin(static_cast<ICreateTypeInfo2_ *>(this));
-        auto *raw = new (std::nothrow) CtlCustVar();
-        if (!raw) return E_OUTOFMEMORY;
-        {
-            tt::UnwindUndo raw_u(raw, [](void *p) { delete static_cast<CtlCustVar *>(p); });
-            HRESULT hr = tt_VariantCopy(&raw->v, v);
-            raw_u.end();
-            if (hr < 0) { delete raw; return hr; }
-        }
-        auto entry = tt::try_wrap_shared<CtlCustVar>(raw);
-        if (!entry) return E_OUTOFMEMORY;
-        std::shared_ptr<CtlCustVar> old;
+        GUID key{}; std::shared_ptr<CtlCustVar> entry, old;
+        HRESULT hr = ctl_stage_cust(g, v, key, entry);
+        if (hr < 0) return hr;
+        { tt::ScopedLock l(lock); ctl_put_cust_locked(custdata, key, std::move(entry), old); }
+        return S_OK;
+    }
+    HRESULT WINAPI SetFuncCustData(UINT index, const GUID &g, VARIANT *v) override
+    {
+        SelfPin self_pin(static_cast<ICreateTypeInfo2_ *>(this));
+        GUID key{}; std::shared_ptr<CtlCustVar> entry, old;
+        HRESULT hr = ctl_stage_cust(g, v, key, entry);
+        if (hr < 0) return hr;
         {
             tt::ScopedLock l(lock);
-            bool found = false;
-            for (auto &cd : custdata) {
-                if (cd.first == key) { old = std::move(cd.second); cd.second = std::move(entry); found = true; break; }
-            }
-            if (!found) custdata.push_back({ key, std::move(entry) });
+            if (index >= funcs.size()) return (HRESULT)0x8002802B;
+            ctl_put_cust_locked(funcs[index].custdata, key, std::move(entry), old);
         }
         return S_OK;
     }
-    HRESULT WINAPI SetFuncCustData(UINT, const GUID &, VARIANT *) override { return S_OK; }
-    HRESULT WINAPI SetParamCustData(UINT, UINT, const GUID &, VARIANT *) override { return S_OK; }
-    HRESULT WINAPI SetVarCustData(UINT, const GUID &, VARIANT *) override { return S_OK; }
-    HRESULT WINAPI SetImplTypeCustData(UINT, const GUID &, VARIANT *) override { return S_OK; }
+    HRESULT WINAPI SetParamCustData(UINT indexFunc, UINT indexParam, const GUID &g, VARIANT *v) override
+    {
+        SelfPin self_pin(static_cast<ICreateTypeInfo2_ *>(this));
+        GUID key{}; std::shared_ptr<CtlCustVar> entry, old;
+        HRESULT hr = ctl_stage_cust(g, v, key, entry);
+        if (hr < 0) return hr;
+        {
+            tt::ScopedLock l(lock);
+            if (indexFunc >= funcs.size() || indexParam >= funcs[indexFunc].params.size()) return (HRESULT)0x8002802B;
+            ctl_put_cust_locked(funcs[indexFunc].params[indexParam].custdata, key, std::move(entry), old);
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI SetVarCustData(UINT index, const GUID &g, VARIANT *v) override
+    {
+        SelfPin self_pin(static_cast<ICreateTypeInfo2_ *>(this));
+        GUID key{}; std::shared_ptr<CtlCustVar> entry, old;
+        HRESULT hr = ctl_stage_cust(g, v, key, entry);
+        if (hr < 0) return hr;
+        {
+            tt::ScopedLock l(lock);
+            if (index >= vars.size()) return (HRESULT)0x8002802B;
+            ctl_put_cust_locked(vars[index].custdata, key, std::move(entry), old);
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI SetImplTypeCustData(UINT index, const GUID &g, VARIANT *v) override
+    {
+        SelfPin self_pin(static_cast<ICreateTypeInfo2_ *>(this));
+        GUID key{}; std::shared_ptr<CtlCustVar> entry, old;
+        HRESULT hr = ctl_stage_cust(g, v, key, entry);
+        if (hr < 0) return hr;
+        {
+            tt::ScopedLock l(lock);
+            if (index >= impls.size()) return (HRESULT)0x8002802B;
+            if (impl_custdata.size() < impls.size()) impl_custdata.resize(impls.size());
+            ctl_put_cust_locked(impl_custdata[index], key, std::move(entry), old);
+        }
+        return S_OK;
+    }
     HRESULT WINAPI SetHelpStringContext(ULONG h) override { tt::ScopedLock l(lock); helpstrctx = h; return S_OK; }
     HRESULT WINAPI SetFuncHelpStringContext(UINT i, ULONG h) override
     {
@@ -5094,26 +5226,336 @@ HRESULT WINAPI CreateTypeInfoView::GetTypeFlags(ULONG *out)
 HRESULT WINAPI CreateTypeInfoView::GetCustData(const GUID &g, VARIANT *v)
 {
     const GUID *pg = tt_refiid_ptr(g);
-    if (!pg || !v) return E_INVALIDARG;
+    if (!pg || !v || !tt_mem_readable(pg, sizeof(GUID))) return E_INVALIDARG;
+    if (!tt_mem_writable(v, sizeof(VARIANT))) return E_POINTER;
+    GUID key = *pg;
+    tt_VariantInit(v);
+    std::shared_ptr<CtlCustVar> snap;
+    { tt::ScopedLock l(parent->lock); snap = ctl_find_cust_locked(parent->custdata, key); }
+    return ctl_deliver_cust(std::move(snap), v);
+}
+HRESULT WINAPI CreateTypeInfoView::GetFuncCustData(UINT index, const GUID &g, VARIANT *v)
+{
+    const GUID *pg = tt_refiid_ptr(g);
+    if (!pg || !v || !tt_mem_readable(pg, sizeof(GUID))) return E_INVALIDARG;
+    if (!tt_mem_writable(v, sizeof(VARIANT))) return E_POINTER;
     GUID key = *pg;
     tt_VariantInit(v);
     std::shared_ptr<CtlCustVar> snap;
     {
         tt::ScopedLock l(parent->lock);
-        for (const auto &cd : parent->custdata) {
-            if (cd.first == key) { snap = cd.second; break; }
+        if (index >= parent->funcs.size()) return (HRESULT)0x8002802B;
+        snap = ctl_find_cust_locked(parent->funcs[index].custdata, key);
+    }
+    return ctl_deliver_cust(std::move(snap), v);
+}
+HRESULT WINAPI CreateTypeInfoView::GetParamCustData(UINT indexFunc, UINT indexParam, const GUID &g, VARIANT *v)
+{
+    const GUID *pg = tt_refiid_ptr(g);
+    if (!pg || !v || !tt_mem_readable(pg, sizeof(GUID))) return E_INVALIDARG;
+    if (!tt_mem_writable(v, sizeof(VARIANT))) return E_POINTER;
+    GUID key = *pg;
+    tt_VariantInit(v);
+    std::shared_ptr<CtlCustVar> snap;
+    {
+        tt::ScopedLock l(parent->lock);
+        if (indexFunc >= parent->funcs.size() || indexParam >= parent->funcs[indexFunc].params.size())
+            return (HRESULT)0x8002802B;
+        snap = ctl_find_cust_locked(parent->funcs[indexFunc].params[indexParam].custdata, key);
+    }
+    return ctl_deliver_cust(std::move(snap), v);
+}
+HRESULT WINAPI CreateTypeInfoView::GetVarCustData(UINT index, const GUID &g, VARIANT *v)
+{
+    const GUID *pg = tt_refiid_ptr(g);
+    if (!pg || !v || !tt_mem_readable(pg, sizeof(GUID))) return E_INVALIDARG;
+    if (!tt_mem_writable(v, sizeof(VARIANT))) return E_POINTER;
+    GUID key = *pg;
+    tt_VariantInit(v);
+    std::shared_ptr<CtlCustVar> snap;
+    {
+        tt::ScopedLock l(parent->lock);
+        if (index >= parent->vars.size()) return (HRESULT)0x8002802B;
+        snap = ctl_find_cust_locked(parent->vars[index].custdata, key);
+    }
+    return ctl_deliver_cust(std::move(snap), v);
+}
+HRESULT WINAPI CreateTypeInfoView::GetImplTypeCustData(UINT index, const GUID &g, VARIANT *v)
+{
+    const GUID *pg = tt_refiid_ptr(g);
+    if (!pg || !v || !tt_mem_readable(pg, sizeof(GUID))) return E_INVALIDARG;
+    if (!tt_mem_writable(v, sizeof(VARIANT))) return E_POINTER;
+    GUID key = *pg;
+    tt_VariantInit(v);
+    std::shared_ptr<CtlCustVar> snap;
+    {
+        tt::ScopedLock l(parent->lock);
+        if (index >= parent->impls.size()) return (HRESULT)0x8002802B;
+        if (index < parent->impl_custdata.size()) snap = ctl_find_cust_locked(parent->impl_custdata[index], key);
+    }
+    return ctl_deliver_cust(std::move(snap), v);
+}
+HRESULT WINAPI CreateTypeInfoView::GetAllCustData(CUSTDATA *p)
+{
+    CtlCustVec snap;
+    { tt::ScopedLock l(parent->lock); snap = parent->custdata; }
+    return ctl_deliver_all_cust(snap, p);
+}
+HRESULT WINAPI CreateTypeInfoView::GetAllFuncCustData(UINT index, CUSTDATA *p)
+{
+    CtlCustVec snap;
+    {
+        tt::ScopedLock l(parent->lock);
+        if (index >= parent->funcs.size()) return (HRESULT)0x8002802B;
+        snap = parent->funcs[index].custdata;
+    }
+    return ctl_deliver_all_cust(snap, p);
+}
+HRESULT WINAPI CreateTypeInfoView::GetAllParamCustData(UINT indexFunc, UINT indexParam, CUSTDATA *p)
+{
+    CtlCustVec snap;
+    {
+        tt::ScopedLock l(parent->lock);
+        if (indexFunc >= parent->funcs.size() || indexParam >= parent->funcs[indexFunc].params.size())
+            return (HRESULT)0x8002802B;
+        snap = parent->funcs[indexFunc].params[indexParam].custdata;
+    }
+    return ctl_deliver_all_cust(snap, p);
+}
+HRESULT WINAPI CreateTypeInfoView::GetAllVarCustData(UINT index, CUSTDATA *p)
+{
+    CtlCustVec snap;
+    {
+        tt::ScopedLock l(parent->lock);
+        if (index >= parent->vars.size()) return (HRESULT)0x8002802B;
+        snap = parent->vars[index].custdata;
+    }
+    return ctl_deliver_all_cust(snap, p);
+}
+HRESULT WINAPI CreateTypeInfoView::GetAllImplTypeCustData(UINT index, CUSTDATA *p)
+{
+    CtlCustVec snap;
+    {
+        tt::ScopedLock l(parent->lock);
+        if (index >= parent->impls.size()) return (HRESULT)0x8002802B;
+        if (index < parent->impl_custdata.size()) snap = parent->impl_custdata[index];
+    }
+    return ctl_deliver_all_cust(snap, p);
+}
+HRESULT WINAPI CreateTypeInfoView::GetNames(MEMBERID memid, BSTR *rgBstrNames, UINT cMaxNames, UINT *pcNames)
+{
+    if (!rgBstrNames || !pcNames) return E_INVALIDARG;
+    if (!tt_probe_write_obj(pcNames)) return E_POINTER;
+    *pcNames = 0;
+    if (cMaxNames && !tt_probe_write_array(rgBstrNames, cMaxNames, sizeof(BSTR))) return E_POINTER;
+    std::vector<std::basic_string<WCHAR>> names;
+    bool found = false;
+    {
+        tt::ScopedLock l(parent->lock);
+        for (const auto &f : parent->funcs) {
+            if (f.memid != memid) continue;
+            found = true;
+            names.push_back(f.name);
+            size_t nparams = f.params.size();
+            if ((f.invkind == 4 || f.invkind == 8) && nparams > 0 && f.params.back().name.empty()) nparams--;
+            for (size_t k = 0; k < nparams && names.size() < cMaxNames; k++) names.push_back(f.params[k].name);
+            break;
+        }
+        if (!found) {
+            for (const auto &v : parent->vars) {
+                if (v.memid != memid) continue;
+                found = true;
+                names.push_back(v.name);
+                break;
+            }
         }
     }
-    if (!snap) return S_OK;
-    VARIANT tmp;
-    tt_VariantInit(&tmp);
-    HRESULT hr = tt_VariantCopy(&tmp, &snap->v);
-    snap.reset();
-    if (hr < 0) return hr;
-    if (!tt_poke_copy(v, &tmp, sizeof(VARIANT))) {
-        tt_VariantClear(&tmp);
-        tt_raise_av(true, v);
+    if (!found) return (HRESULT)0x8002802B; /* TYPE_E_ELEMENTNOTFOUND */
+    UINT limit = (UINT)std::min<size_t>(names.size(), cMaxNames);
+    std::vector<BSTR> out;
+    out.reserve(limit);
+    for (UINT i = 0; i < limit; i++) {
+        BSTR b = tt_SysAllocStringLen(names[i].c_str(), (UINT)names[i].size());
+        if (!b) {
+            for (BSTR s : out) tt_SysFreeString(s);
+            return E_OUTOFMEMORY;
+        }
+        out.push_back(b);
+    }
+    for (UINT i = 0; i < limit; i++) {
+        if (!tt_poke(&rgBstrNames[i], out[i])) {
+            for (UINT j = i; j < limit; j++) tt_SysFreeString(out[j]);
+            return E_POINTER;
+        }
+    }
+    *pcNames = limit;
+    return S_OK;
+}
+HRESULT WINAPI CreateTypeInfoView::GetFuncIndexOfMemId(MEMBERID memid, int invKind, UINT *pFuncIndex)
+{
+    if (!pFuncIndex) return E_INVALIDARG;
+    if (!tt_probe_write_obj(pFuncIndex)) return E_POINTER;
+    UINT idx = 0;
+    bool found = false;
+    {
+        tt::ScopedLock l(parent->lock);
+        for (size_t i = 0; i < parent->funcs.size(); i++) {
+            if (parent->funcs[i].memid == memid && (invKind == 0 || parent->funcs[i].invkind == invKind)) {
+                idx = (UINT)i;
+                found = true;
+                break;
+            }
+        }
+    }
+    if (!found) return (HRESULT)0x8002802B;
+    *pFuncIndex = idx;
+    return S_OK;
+}
+HRESULT WINAPI CreateTypeInfoView::GetVarIndexOfMemId(MEMBERID memid, UINT *pVarIndex)
+{
+    if (!pVarIndex) return E_INVALIDARG;
+    if (!tt_probe_write_obj(pVarIndex)) return E_POINTER;
+    UINT idx = 0;
+    bool found = false;
+    {
+        tt::ScopedLock l(parent->lock);
+        for (size_t i = 0; i < parent->vars.size(); i++) {
+            if (parent->vars[i].memid == memid) { idx = (UINT)i; found = true; break; }
+        }
+    }
+    if (!found) return (HRESULT)0x8002802B;
+    *pVarIndex = idx;
+    return S_OK;
+}
+HRESULT WINAPI CreateTypeInfoView::GetTypeComp(ITypeComp **out)
+{
+    return make_ti_typecomp(static_cast<ITypeInfo *>(this), out);
+}
+HRESULT WINAPI CreateTypeInfoView::Invoke(void *pvInstance, MEMBERID memid, WORD wFlags, DISPPARAMS *pDispParams,
+                                          VARIANT *pVarResult, EXCEPINFO *ei, UINT *puArgErr)
+{
+    if (ei && !tt_poke_zero(ei, sizeof *ei)) return E_POINTER;
+    if (!pvInstance || !pDispParams) return E_INVALIDARG;
+    DISPPARAMS dpl{};
+    if (!tt_peek_copy(&dpl, pDispParams, sizeof dpl)) return E_INVALIDARG;
+    if (dpl.cNamedArgs > dpl.cArgs || (dpl.cArgs && !dpl.rgvarg) || (dpl.cNamedArgs && !dpl.rgdispidNamedArgs))
+        return E_INVALIDARG;
+    if ((dpl.cArgs && !tt_probe_read_array(dpl.rgvarg, dpl.cArgs, sizeof(VARIANT))) ||
+        (dpl.cNamedArgs && !tt_probe_read_array(dpl.rgdispidNamedArgs, dpl.cNamedArgs, sizeof(DISPID))))
+        return E_INVALIDARG;
+    if ((pVarResult && !tt_probe_write_obj(pVarResult)) || (puArgErr && !tt_probe_write_obj(puArgErr)))
         return E_POINTER;
+
+    parent->ensure_layout();
+    CtlFunc fn;
+    bool found = false;
+    {
+        tt::ScopedLock l(parent->lock);
+        for (const auto &f : parent->funcs) {
+            if (f.memid == memid && (f.invkind & wFlags)) { fn = f; found = true; break; }
+        }
+    }
+    if (!found) return DISP_E_MEMBERNOTFOUND;
+    if (fn.funckind == 4 /* FUNC_DISPATCH */) return E_NOTIMPL;
+
+    bool has_retval = !fn.params.empty() && (fn.params.back().flags & 0x08 /* PARAMFLAG_FRETVAL */) &&
+                      fn.params.back().td.vt == VT_PTR && !fn.params.back().td.inner.empty();
+    UINT n_in = (UINT)(has_retval ? fn.params.size() - 1 : fn.params.size());
+    UINT n_total = (UINT)fn.params.size();
+    if (dpl.cArgs != n_in) return (HRESULT)0x8002000E; /* DISP_E_BADPARAMCOUNT */
+
+    struct CtlInvokeState {
+        std::vector<VARIANT> coerced, pass;
+        std::vector<VARIANT *> argp;
+        std::vector<VARTYPE> vts;
+        VARIANT retval_store;
+        explicit CtlInvokeState(UINT n) : coerced(n), pass(n), argp(n), vts(n)
+        {
+            for (UINT i = 0; i < n; i++) { tt_VariantInit(&coerced[i]); tt_VariantInit(&pass[i]); }
+            tt_VariantInit(&retval_store);
+        }
+    };
+    auto cleanup = [](void *p) {
+        auto *st = (CtlInvokeState *)p;
+        if (!st) return;
+        for (VARIANT &v : st->coerced) tt_VariantClear(&v);
+        tt_VariantClear(&st->retval_store);
+        delete st;
+    };
+    auto *st = new (std::nothrow) CtlInvokeState(n_total);
+    if (!st) return E_OUTOFMEMORY;
+    tt::UnwindUndo st_undo(st, cleanup);
+    struct CleanGuard { CtlInvokeState *s; tt::UnwindUndo *u; void (*fn)(void *); ~CleanGuard() { if (s) { u->end(); fn(s); } } } cg{ st, &st_undo, cleanup };
+
+    for (UINT i = 0; i < n_in; i++) {
+        VARIANT *src_ptr = &dpl.rgvarg[n_in - 1 - i];
+        VARIANT src;
+        if (!tt_peek_copy(&src, src_ptr, sizeof src)) {
+            if (puArgErr) tt_poke(puArgErr, (UINT)(n_in - 1 - i));
+            return E_INVALIDARG;
+        }
+        VARTYPE target = fn.params[i].td.vt;
+        if (target == VT_PTR && !fn.params[i].td.inner.empty()) target = (VARTYPE)(VT_BYREF | fn.params[i].td.inner[0].vt);
+        HRESULT hr = S_OK;
+        if (target == VT_VARIANT) {
+            hr = tt_VariantCopy(&st->coerced[i], &src);
+            st->argp[i] = &st->coerced[i];
+            st->vts[i] = VT_VARIANT;
+        } else if (target & VT_BYREF) {
+            VARTYPE base = (VARTYPE)(target & ~VT_BYREF);
+            st->pass[i].vt = target;
+            if (src.vt == target) st->pass[i].byref = src.byref;
+            else {
+                hr = tt_VariantChangeTypeEx(&st->coerced[i], &src, 0, 0, base);
+                st->pass[i].byref = (base == VT_DECIMAL) ? (void *)&st->coerced[i].decVal : (void *)&st->coerced[i].llVal;
+            }
+            st->argp[i] = &st->pass[i];
+            st->vts[i] = target;
+        } else {
+            hr = tt_VariantChangeTypeEx(&st->coerced[i], &src, 0, 0, target);
+            st->argp[i] = &st->coerced[i];
+            st->vts[i] = target;
+        }
+        if (hr < 0) {
+            if (puArgErr) tt_poke(puArgErr, (UINT)(n_in - 1 - i));
+            return hr;
+        }
+    }
+    VARTYPE rv_vt = VT_EMPTY;
+    if (has_retval) {
+        rv_vt = fn.params.back().td.inner[0].vt;
+        st->retval_store.vt = rv_vt;
+        st->pass[n_in].vt = (VARTYPE)(VT_BYREF | rv_vt);
+        st->pass[n_in].byref = (rv_vt == VT_DECIMAL) ? (void *)&st->retval_store.decVal
+                              : (rv_vt == VT_VARIANT) ? (void *)&st->retval_store
+                              : (void *)&st->retval_store.llVal;
+        st->argp[n_in] = &st->pass[n_in];
+        st->vts[n_in] = (VARTYPE)(VT_BYREF | rv_vt);
+    }
+    VARIANT call_ret; tt_VariantInit(&call_ret);
+    VARTYPE ret_vt = fn.ret_td.vt;
+    if (ret_vt == VT_HRESULT) ret_vt = VT_ERROR;
+    auto dcf = ext_api<HRESULT (WINAPI *)(void *, ULONG_PTR, int, VARTYPE, UINT, VARTYPE *, VARIANT **, VARIANT *)>("oleaut32", "DispCallFunc");
+    HRESULT hr = dcf ? dcf(pvInstance, (ULONG_PTR)(USHORT)fn.oVft, fn.callconv, ret_vt, n_total,
+                           n_total ? st->vts.data() : nullptr, n_total ? st->argp.data() : nullptr, &call_ret) : E_FAIL;
+    if (hr < 0) { tt_VariantClear(&call_ret); return hr; }
+    if (fn.ret_td.vt == VT_HRESULT && call_ret.vt == VT_ERROR && call_ret.scode < 0) {
+        HRESULT rhr = call_ret.scode;
+        tt_VariantClear(&call_ret);
+        return rhr;
+    }
+    if (has_retval) {
+        tt_VariantClear(&call_ret);
+        if (pVarResult) {
+            VARIANT out_v; tt_VariantInit(&out_v);
+            hr = tt_VariantCopy(&out_v, &st->retval_store);
+            if (hr < 0) return hr;
+            if (!tt_poke_copy(pVarResult, &out_v, sizeof out_v)) { tt_VariantClear(&out_v); return E_POINTER; }
+        }
+    } else if (pVarResult) {
+        if (!tt_poke_copy(pVarResult, &call_ret, sizeof call_ret)) { tt_VariantClear(&call_ret); return E_POINTER; }
+    } else {
+        tt_VariantClear(&call_ret);
     }
     return S_OK;
 }
@@ -6350,28 +6792,169 @@ HRESULT WINAPI CreateTypeLibView::FindName(WCHAR *szNameBuf, ULONG, ITypeInfo **
 HRESULT WINAPI CreateTypeLibView::GetCustData(const GUID &g, VARIANT *v)
 {
     const GUID *pg = tt_refiid_ptr(g);
-    if (!pg || !v) return E_INVALIDARG;
+    if (!pg || !v || !tt_mem_readable(pg, sizeof(GUID))) return E_INVALIDARG;
+    if (!tt_mem_writable(v, sizeof(VARIANT))) return E_POINTER;
     GUID key = *pg;
     tt_VariantInit(v);
     std::shared_ptr<CtlCustVar> snap;
+    { tt::ScopedLock l(parent->lock); snap = ctl_find_cust_locked(parent->custdata, key); }
+    return ctl_deliver_cust(std::move(snap), v);
+}
+HRESULT WINAPI CreateTypeLibView::GetAllCustData(CUSTDATA *p)
+{
+    CtlCustVec snap;
+    { tt::ScopedLock l(parent->lock); snap = parent->custdata; }
+    return ctl_deliver_all_cust(snap, p);
+}
+
+static constexpr GUID IID_ITypeComp_ext = { 0x00020403, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } };
+
+struct LiveTypeComp final : ITypeComp {
+    LONG refs = 1;
+    ITypeInfo *ti = nullptr;
+    CreateTypeLib2Impl *lib = nullptr;
+    explicit LiveTypeComp(ITypeInfo *t) : ti(t) { if (ti) ti->AddRef(); }
+    explicit LiveTypeComp(CreateTypeLib2Impl *l) : lib(l) { if (lib) lib->AddRef(); }
+    ~LiveTypeComp() { if (ti) ti->Release(); if (lib) lib->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        tt::ScopedLock l(parent->lock);
-        for (const auto &cd : parent->custdata) {
-            if (cd.first == key) { snap = cd.second; break; }
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
+        if (*piid == IID_IUnknown || *piid == IID_ITypeComp_ext) { AddRef(); *out = static_cast<ITypeComp *>(this); return S_OK; }
+        *out = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI Bind(WCHAR *szName, ULONG lHashVal, WORD wFlags, ITypeInfo **ppTInfo, int *pDescKind, BINDPTR *pBindPtr) override
+    {
+        if (!szName || !ppTInfo || !pDescKind || !pBindPtr) return E_INVALIDARG;
+        if (!tt_mem_writable(ppTInfo, sizeof(*ppTInfo)) || !tt_mem_writable(pDescKind, sizeof(*pDescKind)) ||
+            !tt_mem_writable(pBindPtr, sizeof(*pBindPtr)))
+            return E_POINTER;
+        *ppTInfo = nullptr;
+        *pDescKind = 0; /* DESCKIND_NONE */
+        pBindPtr->lpfuncdesc = nullptr;
+        std::basic_string<WCHAR> want;
+        if (!ctl_read_wstr(szName, want)) return E_INVALIDARG;
+        if (lib) {
+            std::vector<CreateTypeInfo2Impl *> mods;
+            {
+                tt::ScopedLock l(lib->lock);
+                for (CreateTypeInfo2Impl *t : lib->types) {
+                    tt::ScopedLock tl(t->lock);
+                    if (t->tkind == 0 /* TKIND_ENUM */ || t->tkind == 2 /* TKIND_MODULE */) {
+                        t->pin_ref_locked();
+                        mods.push_back(t);
+                    }
+                }
+            }
+            HRESULT res = S_OK;
+            for (CreateTypeInfo2Impl *t : mods) {
+                ITypeComp *tc = nullptr;
+                if (t->ti_view.GetTypeComp(&tc) >= 0 && tc) {
+                    res = tc->Bind(szName, lHashVal, wFlags, ppTInfo, pDescKind, pBindPtr);
+                    tc->Release();
+                    if (res < 0 || *pDescKind != 0) break;
+                }
+            }
+            if (res >= 0 && *pDescKind == 0) {
+                for (CreateTypeInfo2Impl *t : mods) {
+                    bool match = false;
+                    { tt::ScopedLock tl(t->lock); match = !t->name.empty() && ctl_ieq_wstr(t->name, want.c_str()); }
+                    if (match) {
+                        ITypeComp *tc = nullptr;
+                        if (t->ti_view.GetTypeComp(&tc) >= 0 && tc) {
+                            *pDescKind = 3; /* DESCKIND_TYPECOMP */
+                            pBindPtr->lptcomp = tc;
+                            break;
+                        }
+                    }
+                }
+            }
+            for (CreateTypeInfo2Impl *t : mods) t->Release();
+            return res;
         }
+        TYPEATTR *ta = nullptr;
+        HRESULT hr = ti->GetTypeAttr(&ta);
+        if (hr < 0 || !ta) return hr < 0 ? hr : E_FAIL;
+        UINT nf = ta->cFuncs, nv = ta->cVars;
+        ti->ReleaseTypeAttr(ta);
+        bool name_seen = false;
+        for (UINT i = 0; i < nf; i++) {
+            FUNCDESC *fd = nullptr;
+            if (ti->GetFuncDesc(i, &fd) < 0 || !fd) continue;
+            BSTR nm = nullptr;
+            ti->GetDocumentation(fd->memid, &nm, nullptr, nullptr, nullptr);
+            bool eq = nm && ctl_ieq_wstr(want, nm);
+            if (nm) tt_SysFreeString(nm);
+            if (eq) {
+                name_seen = true;
+                if (!wFlags || (fd->invkind & wFlags)) {
+                    *pDescKind = 1; /* DESCKIND_FUNCDESC */
+                    pBindPtr->lpfuncdesc = fd;
+                    ti->AddRef();
+                    *ppTInfo = ti;
+                    return S_OK;
+                }
+            }
+            ti->ReleaseFuncDesc(fd);
+        }
+        for (UINT i = 0; i < nv; i++) {
+            VARDESC *vd = nullptr;
+            if (ti->GetVarDesc(i, &vd) < 0 || !vd) continue;
+            BSTR nm = nullptr;
+            ti->GetDocumentation(vd->memid, &nm, nullptr, nullptr, nullptr);
+            bool eq = nm && ctl_ieq_wstr(want, nm);
+            if (nm) tt_SysFreeString(nm);
+            if (eq) {
+                *pDescKind = 2; /* DESCKIND_VARDESC */
+                pBindPtr->lpvardesc = vd;
+                ti->AddRef();
+                *ppTInfo = ti;
+                return S_OK;
+            }
+            ti->ReleaseVarDesc(vd);
+        }
+        return name_seen ? (HRESULT)0x80028CA0 /* TYPE_E_TYPEMISMATCH */ : S_OK;
     }
-    if (!snap) return S_OK;
-    VARIANT tmp;
-    tt_VariantInit(&tmp);
-    HRESULT hr = tt_VariantCopy(&tmp, &snap->v);
-    snap.reset();
-    if (hr < 0) return hr;
-    if (!tt_poke_copy(v, &tmp, sizeof(VARIANT))) {
-        tt_VariantClear(&tmp);
-        tt_raise_av(true, v);
-        return E_POINTER;
+    HRESULT WINAPI BindType(WCHAR *szName, ULONG, ITypeInfo **ppTInfo, ITypeComp **ppTComp) override
+    {
+        if (!szName || !ppTInfo || !ppTComp) return E_INVALIDARG;
+        if (!tt_mem_writable(ppTInfo, sizeof(*ppTInfo)) || !tt_mem_writable(ppTComp, sizeof(*ppTComp))) return E_POINTER;
+        *ppTInfo = nullptr;
+        *ppTComp = nullptr;
+        std::basic_string<WCHAR> want;
+        if (!ctl_read_wstr(szName, want)) return E_INVALIDARG;
+        if (!lib) return S_OK;
+        CreateTypeInfo2Impl *hit = nullptr;
+        {
+            tt::ScopedLock l(lib->lock);
+            for (CreateTypeInfo2Impl *t : lib->types) {
+                tt::ScopedLock tl(t->lock);
+                if (!t->name.empty() && ctl_ieq_wstr(t->name, want.c_str())) { t->pin_ref_locked(); hit = t; break; }
+            }
+        }
+        if (!hit) return S_OK;
+        HRESULT hr = hit->QueryInterface(IID_ITypeInfo_ext, (void **)ppTInfo);
+        hit->Release();
+        return hr;
     }
-    return S_OK;
+};
+static HRESULT make_ti_typecomp(ITypeInfo *ti, ITypeComp **out)
+{
+    if (!out) return E_INVALIDARG;
+    if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = new (std::nothrow) LiveTypeComp(ti);
+    return *out ? S_OK : E_OUTOFMEMORY;
+}
+HRESULT WINAPI CreateTypeLibView::GetTypeComp(ITypeComp **out)
+{
+    if (!out) return E_INVALIDARG;
+    if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = new (std::nothrow) LiveTypeComp(parent);
+    return *out ? S_OK : E_OUTOFMEMORY;
 }
 
 HRESULT WINAPI CreateTypeInfo2Impl::AddRefTypeInfo(ITypeInfo *pTInfo, HREFTYPE *phRefType)

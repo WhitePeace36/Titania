@@ -1434,6 +1434,9 @@ struct mdi_user32 {   /* only function pointers: mdi_api checks them all */
     MDI_FN(WORD, CascadeChildWindows, HWND, UINT);
     MDI_FN(WORD, TileChildWindows, HWND, UINT);
     MDI_FN(UINT, ArrangeIconicWindows, HWND);
+    MDI_FN(INT_PTR, DialogBoxIndirectParamW, HANDLE, const void *, HWND, void *, LPARAM);
+    MDI_FN(BOOL, EndDialog, HWND, INT_PTR);
+    MDI_FN(HWND, GetDlgItem, HWND, int);
 };
 #undef MDI_FN
 pthread_mutex_t mdi_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -1623,7 +1626,7 @@ static LRESULT mdi_refresh(const mdi_user32 *u, HWND client, HWND skip, bool non
     UINT shown = 0;
     for (const auto &k : kids) {
         if (!listed(k.second)) break;   /* the listed ones come first */
-        if (shown == 9) {   /* shortcut: Windows' "More Windows..." opens a list dialog; DefFrameProc activates the tenth child */
+        if (shown == 9) {   /* "&More Windows..." opens a modal child selector dialog in DefFrameProc */
             u->AppendMenuW(m, 0, ci.first + shown, (const WCHAR *)u"&More Windows...");
             break;
         }
@@ -1909,6 +1912,101 @@ static LRESULT WINAPI mdiclient_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 }
 TT_IMAGE_PROCS("user32", wndproc_mdiclient, (void *)mdiclient_proc)
 
+struct mdi_more_ctx {
+    const mdi_user32 *u;
+    std::vector<HWND> kids;
+    HWND active;
+    HWND chosen;
+};
+static INT_PTR WINAPI mdi_more_dlg_proc(HWND dlg, UINT m, WPARAM wp, LPARAM lp)
+{
+    const mdi_user32 *u = mdi_api();
+    if (!u) return 0;
+    constexpr int GWLP_USERDATA_ = -21;
+    constexpr int ID_LIST_ = 100, ID_OK_ = 1, ID_CANCEL_ = 2;
+    if (m == 0x0110 /* WM_INITDIALOG */) {
+        u->SetWindowLongPtrW(dlg, GWLP_USERDATA_, lp);
+        auto *ctx = (mdi_more_ctx *)lp;
+        HWND lb = u->GetDlgItem(dlg, ID_LIST_);
+        if (ctx && lb) {
+            int sel = 0;
+            for (HWND c : ctx->kids) {
+                WCHAR title[256] = {};
+                u->InternalGetWindowText(c, title, 256);
+                LRESULT idx = u->SendMessageW(lb, 0x0180 /* LB_ADDSTRING */, 0, (LPARAM)title);
+                if (idx >= 0) {
+                    u->SendMessageW(lb, 0x019A /* LB_SETITEMDATA */, (WPARAM)idx, (LPARAM)c);
+                    if (c == ctx->active) sel = (int)idx;
+                }
+            }
+            u->SendMessageW(lb, 0x0186 /* LB_SETCURSEL */, (WPARAM)sel, 0);
+        }
+        return 1;
+    }
+    if (m == WM_COMMAND_) {
+        WORD cid = LOWORD(wp), code = HIWORD(wp);
+        if (cid == ID_OK_ || (cid == ID_LIST_ && code == 2 /* LBN_DBLCLK */)) {
+            auto *ctx = (mdi_more_ctx *)u->GetWindowLongPtrW(dlg, GWLP_USERDATA_);
+            HWND lb = u->GetDlgItem(dlg, ID_LIST_);
+            if (ctx && lb) {
+                LRESULT sel = u->SendMessageW(lb, 0x0188 /* LB_GETCURSEL */, 0, 0);
+                if (sel >= 0) ctx->chosen = (HWND)u->SendMessageW(lb, 0x0199 /* LB_GETITEMDATA */, (WPARAM)sel, 0);
+            }
+            u->EndDialog(dlg, 1);
+            return 1;
+        }
+        if (cid == ID_CANCEL_) {
+            u->EndDialog(dlg, 0);
+            return 1;
+        }
+    }
+    if (m == WM_CLOSE_) {
+        u->EndDialog(dlg, 0);
+        return 1;
+    }
+    return 0;
+}
+TT_IMAGE_PROCS("user32", dlgproc_mdi_more, (void *)mdi_more_dlg_proc)
+
+static void mdi_more_windows_dialog(const mdi_user32 *u, HWND frame, HWND client, const mdi_info &ci, std::vector<HWND> listed)
+{
+    std::vector<uint8_t> tpl;
+    tpl.reserve(256);
+    auto put16 = [&](uint16_t v) { tpl.push_back((uint8_t)(v & 0xFF)); tpl.push_back((uint8_t)(v >> 8)); };
+    auto put32 = [&](uint32_t v) { put16((uint16_t)(v & 0xFFFF)); put16((uint16_t)(v >> 16)); };
+    auto align4 = [&]() { while (tpl.size() & 3u) tpl.push_back(0); };
+    auto put_wstr = [&](const char16_t *s) { while (*s) put16((uint16_t)*s++); put16(0); };
+    auto add_item = [&](DWORD style, short x, short y, short cx, short cy, WORD id, WORD cls_atom, const char16_t *text) {
+        align4();
+        put32(style);
+        put32(0); /* dwExtendedStyle */
+        put16((uint16_t)x); put16((uint16_t)y); put16((uint16_t)cx); put16((uint16_t)cy);
+        put16(id);
+        put16(0xFFFFu); put16(cls_atom);
+        put_wstr(text);
+        put16(0); /* creation data len */
+    };
+    /* DLGTEMPLATE: WS_POPUP|WS_CAPTION|WS_SYSMENU|DS_MODALFRAME|DS_CENTER|WS_VISIBLE */
+    put32(0x90C80880u);
+    put32(0); /* dwExtendedStyle */
+    put16(3); /* cdit */
+    put16(0); put16(0); put16(220); put16(150);
+    put16(0); /* menu */
+    put16(0); /* class */
+    put_wstr(u"Select Window");
+    /* ListBox (ID 100): WS_CHILD|WS_VISIBLE|WS_BORDER|WS_VSCROLL|WS_TABSTOP|LBS_NOTIFY */
+    add_item(0x50A10001u, 7, 7, 206, 114, 100, 0x0083u, u"");
+    /* OK (ID 1): WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_DEFPUSHBUTTON */
+    add_item(0x50010001u, 108, 128, 50, 14, 1, 0x0080u, u"OK");
+    /* Cancel (ID 2): WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_PUSHBUTTON */
+    add_item(0x50010000u, 163, 128, 50, 14, 2, 0x0080u, u"Cancel");
+
+    mdi_more_ctx ctx{ u, std::move(listed), ci.active, nullptr };
+    if (u->DialogBoxIndirectParamW(nullptr, tpl.data(), frame, (void *)mdi_more_dlg_proc, (LPARAM)&ctx) == 1 &&
+        ctx.chosen && mdi_child_of(u, client, ctx.chosen))
+        u->SendMessageW(client, WM_MDIACTIVATE_, (WPARAM)ctx.chosen, 0);
+}
+
 static LRESULT frame_proc(HWND h, HWND client, UINT m, WPARAM wp, LPARAM lp, bool uni)
 {
     const mdi_user32 *u = mdi_api();
@@ -1932,7 +2030,22 @@ static LRESULT frame_proc(HWND h, HWND client, UINT m, WPARAM wp, LPARAM lp, boo
     case WM_COMMAND_: {
         UINT id = LOWORD(wp);
         std::vector<HWND> kids = mdi_kids(u, client, nullptr);
-        if (id - ci.first < kids.size()) {   /* a child chosen in the Window menu */
+        if (id - ci.first < kids.size()) {   /* a child chosen in the Window menu (or "&More Windows..." at +9) */
+            if (id == ci.first + 9) {
+                std::vector<std::pair<UINT, HWND>> listed;
+                for (HWND c : kids) {
+                    if ((u->GetWindowLongW(c, GWL_STYLE_) & (WS_VISIBLE_ | WS_DISABLED_)) == WS_VISIBLE_)
+                        listed.push_back({ (UINT)u->GetWindowLongPtrW(c, GWLP_ID_) - ci.first, c });
+                }
+                if (listed.size() > 9) {
+                    std::stable_sort(listed.begin(), listed.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
+                    std::vector<HWND> ordered;
+                    ordered.reserve(listed.size());
+                    for (const auto &p : listed) ordered.push_back(p.second);
+                    mdi_more_windows_dialog(u, h, client, ci, std::move(ordered));
+                    return 0;
+                }
+            }
             for (HWND c : kids)
                 if ((UINT)u->GetWindowLongPtrW(c, GWLP_ID_) == id) { u->SendMessageW(client, WM_MDIACTIVATE_, (WPARAM)c, 0); break; }
         } else if (ci.maxed && (id & 0xF00F) == 0xF000) {   /* the maximized child's system menu and buttons in the bar */

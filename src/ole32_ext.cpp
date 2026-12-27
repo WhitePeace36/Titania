@@ -49,6 +49,7 @@ extern "C" void tt_com_safe_disconnect(void *);
 extern "C" DWORD tt_moniker_anti_count(void *m);
 extern "C" HRESULT tt_moniker_anti_create(DWORD n, void **out);
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
+extern void tt_rot_clean_apartment(DWORD apt_id); /* com_runtime.cpp */
 #include <unistd.h>
 
 long tt_com_apartment(void); /* misc.cpp */
@@ -101,6 +102,9 @@ struct IEnumSTATDATA_ : tt::IUnknown {
     virtual HRESULT WINAPI Skip(ULONG celt) = 0;
     virtual HRESULT WINAPI Reset() = 0;
     virtual HRESULT WINAPI Clone(IEnumSTATDATA_ **ppenum) = 0;
+};
+struct IParseDisplayName_e : tt::IUnknown {
+    virtual HRESULT WINAPI ParseDisplayName(IBindCtx *pbc, WCHAR *pszDisplayName, ULONG *pchEaten, IMoniker **ppmkOut) = 0;
 };
 struct IAdviseSink_ : tt::IUnknown {
     virtual void WINAPI OnDataChange(FORMATETC_ *fmt, STGMEDIUM_ *med) = 0;
@@ -419,6 +423,27 @@ struct MedBox {
 
 /* ================================================================== ClassMoniker */
 
+static HRESULT moniker_parse_display_name(IMoniker *self, IBindCtx *bc, IMoniker *left, WCHAR *name, ULONG *eaten, IMoniker **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
+    *out = nullptr;
+    if (!eaten || !tt_mem_writable(eaten, sizeof *eaten)) return E_POINTER;
+    *eaten = 0;
+    if (!bc || !tt_probe_com_iface(bc, 8, true) || !name) return E_INVALIDARG;
+    size_t nlen = 0;
+    if (!tt_peek_len(name, &nlen)) return E_POINTER;
+    ComSelfPin pin(self);
+    static constexpr GUID kIID_IParseDisplayName = { 0x0000011A, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } };
+    IParseDisplayName_e *pdn = nullptr;
+    HRESULT hr = self->BindToObject(bc, left, kIID_IParseDisplayName, (void **)&pdn);
+    if (hr < 0 || !pdn) return hr < 0 ? hr : E_NOINTERFACE;
+    tt::CallRefs refs;
+    refs.hold(pdn, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
+    if (!tt_probe_com_iface(pdn, 4, true)) return E_UNEXPECTED_;
+    { tt::AppCall app; hr = pdn->ParseDisplayName(bc, name, eaten, out); }
+    return hr;
+}
+
 class ClassMoniker final : public IMoniker, public IROTData {
     class MarshalTearOff final : public IMarshal_e {
         ClassMoniker *owner_;
@@ -681,7 +706,11 @@ public:
         *out = clsid_.d1;
         return S_OK;
     }
-    HRESULT WINAPI IsRunning(IBindCtx *, IMoniker *, IMoniker *) override { return E_NOTIMPL; }
+    HRESULT WINAPI IsRunning(IBindCtx *, IMoniker *, IMoniker *) override
+    {
+        /* Win11 26100 parity (ole32:moniker): ClassMoniker::IsRunning always returns E_NOTIMPL. */
+        return E_NOTIMPL;
+    }
     HRESULT WINAPI GetTimeOfLastChange(IBindCtx *, IMoniker *, void *) override { return MK_E_UNAVAILABLE_; }
     HRESULT WINAPI Inverse(IMoniker **out) override
     {
@@ -726,10 +755,9 @@ public:
         s[n + data_wlen_ + 1] = 0;
         return S_OK;
     }
-    HRESULT WINAPI ParseDisplayName(IBindCtx *, IMoniker *, WCHAR *, ULONG *, IMoniker **out) override
+    HRESULT WINAPI ParseDisplayName(IBindCtx *bc, IMoniker *left, WCHAR *name, ULONG *eaten, IMoniker **out) override
     {
-        if (out) *out = nullptr;
-        return E_NOTIMPL;
+        return moniker_parse_display_name(static_cast<IMoniker *>(this), bc, left, name, eaten, out);
     }
     HRESULT WINAPI IsSystemMoniker(DWORD *out) override
     {
@@ -1135,10 +1163,9 @@ public:
         mg.disarm();
         return S_OK;
     }
-    HRESULT WINAPI ParseDisplayName(IBindCtx *, IMoniker *, WCHAR *, ULONG *, IMoniker **out) override
+    HRESULT WINAPI ParseDisplayName(IBindCtx *bc, IMoniker *left, WCHAR *name, ULONG *eaten, IMoniker **out) override
     {
-        if (out) *out = nullptr;
-        return E_NOTIMPL;
+        return moniker_parse_display_name(this, bc, left, name, eaten, out);
     }
     HRESULT WINAPI IsSystemMoniker(DWORD *out) override
     {
@@ -7378,10 +7405,7 @@ static WINAPI HRESULT tt_CleanROTForApartment(DWORD dwAptId)
         auto gtid = api<DWORD (WINAPI *)(void)>("kernel32", "GetCurrentThreadId");
         dwAptId = gtid ? gtid() : 0;
     }
-    (void)dwAptId;
-    IRunningObjectTable *rot = nullptr;
-    auto get_rot = api<HRESULT (WINAPI *)(DWORD, IRunningObjectTable **)>("ole32", "GetRunningObjectTable");
-    if (get_rot && get_rot(0, &rot) >= 0 && rot) rot->Release();
+    tt_rot_clean_apartment(dwAptId);
     return S_OK;
 }
 static WINAPI HRESULT tt_OleGetClipboardWithEnterpriseInfo(IDataObject_ **ppDataObj, WCHAR **pwstrDataObjectEnterpriseId,

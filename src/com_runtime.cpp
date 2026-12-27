@@ -1585,7 +1585,7 @@ static WINAPI HRESULT tt_CoLockObjectExternal(tt::IUnknown *obj, BOOL lock, BOOL
  * (IsEqual) within the process and by display name across processes. RegisterActiveObject /
  * GetActiveObject use the name "!{CLSID}" (Windows' item moniker) without a moniker object. */
 namespace {
-struct rot_entry { DWORD cookie; tt::IUnknown *obj; IMoniker *name; FILETIME changed; std::vector<BYTE> comp; std::string file; orpc::ObjRef ref; int in_use = 0; bool revoked = false; bool exported = false; };
+struct rot_entry { DWORD cookie; tt::IUnknown *obj; IMoniker *name; FILETIME changed; std::vector<BYTE> comp; std::string file; orpc::ObjRef ref; int in_use = 0; bool revoked = false; bool exported = false; DWORD apt_id = 0; };
 pthread_rwlock_t rot_lock = PTHREAD_RWLOCK_INITIALIZER;
 std::unordered_map<DWORD, rot_entry> rot;
 std::unordered_map<uint64_t, std::vector<DWORD>> rot_by_comp;
@@ -1986,12 +1986,14 @@ HRESULT rot_register(DWORD flags, tt::IUnknown *obj, IMoniker *name, std::vector
     bool dup = rot_find_cookie(name, &comp) != 0;
     if (tt_probe_com_iface(obj, 3, true)) { tt::AppCall app; obj->AddRef(); }
     if (name && tt_probe_com_iface(name, 3, true)) { tt::AppCall app; name->AddRef(); }
+    auto gtid = api<DWORD (WINAPI *)(void)>("kernel32", "GetCurrentThreadId");
+    DWORD cur_apt = gtid ? gtid() : 0;
     rot_entry copy;
     DWORD k = 0;
     {
         tt::ScopedWrLock l(rot_lock);
         do { k = ++rot_next; } while (!k || rot.count(k));
-        rot_entry e = { k, obj, name, {}, std::move(comp), {}, {}, 1 /* pinned during rot_publish */, false, false };
+        rot_entry e = { k, obj, name, {}, std::move(comp), {}, {}, 1 /* pinned during rot_publish */, false, false, cur_apt };
         if (changed) e.changed = *changed;
         else now_filetime(&e.changed);
         copy = e;
@@ -2201,6 +2203,23 @@ static WINAPI HRESULT tt_GetRunningObjectTable(DWORD reserved, IRunningObjectTab
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     *out = &the_rot;
     return S_OK;
+}
+
+void tt_rot_clean_apartment(DWORD apt_id)
+{
+    if (!apt_id) return;
+    std::vector<rot_entry> dead;
+    {
+        tt::ScopedWrLock l(rot_lock);
+        for (auto it = rot.begin(); it != rot.end(); ) {
+            auto cur = it++;
+            if (cur->second.revoked || cur->second.apt_id != apt_id) continue;
+            cur->second.revoked = true;
+            if (__atomic_load_n(&cur->second.in_use, __ATOMIC_ACQUIRE) == 0)
+                dead.push_back(rot_take_and_erase_locked(cur));
+        }
+    }
+    for (rot_entry &d : dead) rot_destroy_unlocked(d);
 }
 
 /* oleaut32's active objects: the running object table under "!{CLSID}" (in this file for the table's internals) */
@@ -2533,6 +2552,7 @@ public:
     }
     HRESULT WINAPI EnumObjectParam(IEnumString **out) override
     {
+        /* Win11 26100 parity (wave_904, comrt.c:358): COM's BindCtx::EnumObjectParam always returns E_NOTIMPL. */
         if (!out) return E_POINTER;
         *out = nullptr;
         return E_NOTIMPL;

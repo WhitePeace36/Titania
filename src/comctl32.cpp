@@ -116,6 +116,74 @@ static LRESULT WINAPI animate_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 TT_IMAGE_PROCS("comctl32", wndproc_animate, (void *)animate_proc)
 static WNDPROC_ tt_animate_proc(void) { return animate_proc; }
 
+static void native_font_apply(HWND self)
+{
+    typedef HWND (WINAPI *gp_t)(HWND);
+    typedef HWND (WINAPI *gw_t)(HWND, UINT);
+    typedef LONG (WINAPI *gwl_t)(HWND, int);
+    typedef int (WINAPI *gcn_t)(HWND, WCHAR *, int);
+    typedef LRESULT (WINAPI *sm_t)(HWND, UINT, WPARAM, LPARAM);
+    typedef HANDLE (WINAPI *gso_t)(int);
+    static void *s_gp, *s_gw, *s_gwl, *s_gcn, *s_sm, *s_gso;
+    auto pGp  = (gp_t)tt_cached_builtin(&s_gp,  "user32", "GetParent");
+    auto pGw  = (gw_t)tt_cached_builtin(&s_gw,  "user32", "GetWindow");
+    auto pGwl = (gwl_t)tt_cached_builtin(&s_gwl, "user32", "GetWindowLongW");
+    auto pGcn = (gcn_t)tt_cached_builtin(&s_gcn, "user32", "GetClassNameW");
+    auto pSm  = (sm_t)tt_cached_builtin(&s_sm,  "user32", "SendMessageW");
+    auto pGso = (gso_t)tt_cached_builtin(&s_gso, "gdi32", "GetStockObject");
+    if (!pGp || !pGw || !pGwl || !pGcn || !pSm || !pGso) return;
+    HWND parent = pGp(self);
+    if (!parent) return;
+    DWORD style = (DWORD)pGwl(self, -16 /* GWL_STYLE */);
+    DWORD nfs = style & 0x1Fu; /* NFS_EDIT|STATIC|LISTCOMBO|BUTTON|ALL */
+    if (!nfs) return;
+    HANDLE hf = pGso(17 /* DEFAULT_GUI_FONT */);
+    if (!hf) return;
+    auto eq_ascii = [](const WCHAR *a, int n, const char *b) -> bool {
+        int i = 0;
+        for (; i < n && b[i]; ++i) {
+            WCHAR ca = (a[i] >= 'A' && a[i] <= 'Z') ? (WCHAR)(a[i] + 32) : a[i];
+            WCHAR cb = (b[i] >= 'A' && b[i] <= 'Z') ? (WCHAR)(b[i] + 32) : (WCHAR)(unsigned char)b[i];
+            if (ca != cb) return false;
+        }
+        return i == n && !b[i];
+    };
+    bool all = (nfs & 0x10u /* NFS_ALL */) != 0;
+    for (HWND ch = pGw(parent, 5 /* GW_CHILD */); ch; ch = pGw(ch, 2 /* GW_HWNDNEXT */)) {
+        if (ch == self) continue;
+        WCHAR cls[64] = {};
+        int clen = pGcn(ch, cls, 64);
+        if (clen <= 0) continue;
+        bool match = false;
+        if ((all || (nfs & 0x01u /* NFS_EDIT */)) &&
+            (eq_ascii(cls, clen, "Edit") || eq_ascii(cls, clen, "RichEdit") ||
+             eq_ascii(cls, clen, "RichEdit20A") || eq_ascii(cls, clen, "RichEdit20W") ||
+             eq_ascii(cls, clen, "RICHEDIT50W")))
+            match = true;
+        else if ((all || (nfs & 0x02u /* NFS_STATIC */)) && eq_ascii(cls, clen, "Static"))
+            match = true;
+        else if ((all || (nfs & 0x04u /* NFS_LISTCOMBO */)) &&
+                 (eq_ascii(cls, clen, "ListBox") || eq_ascii(cls, clen, "ComboBox") ||
+                  eq_ascii(cls, clen, "ComboLBox") || eq_ascii(cls, clen, "SysListView32") ||
+                  eq_ascii(cls, clen, "ComboBoxEx32")))
+            match = true;
+        else if ((all || (nfs & 0x08u /* NFS_BUTTON */)) && eq_ascii(cls, clen, "Button"))
+            match = true;
+        if (match) pSm(ch, 0x0030 /* WM_SETFONT */, (WPARAM)hf, 1);
+    }
+}
+static LRESULT WINAPI native_font_ctl_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    typedef LRESULT (WINAPI *dwp_t)(HWND, UINT, WPARAM, LPARAM);
+    static void *s_dwp;
+    auto pDwp = (dwp_t)tt_cached_builtin(&s_dwp, "user32", "DefWindowProcW");
+    if (m == 0x0001 /* WM_CREATE */ || (m == 0x0018 /* WM_SHOWWINDOW */ && wp))
+        native_font_apply(h);
+    return pDwp ? pDwp(h, m, wp, lp) : 0;
+}
+TT_IMAGE_PROCS("comctl32", wndproc_nativefont, (void *)native_font_ctl_proc)
+static WNDPROC_ tt_nativefont_proc(void) { return native_font_ctl_proc; }
+
 namespace {
 struct pager_state : tt::ctl_base {
     HWND child = nullptr;
@@ -2428,7 +2496,7 @@ static bool register_one_class(size_t i, bool v6)
         { "ToolbarWindow32", tt_toolbar_proc }, { "SysTabControl32", tt_tab_proc }, { "SysLink", tt_syslink_proc },
         { "SysMonthCal32", tt_monthcal_proc }, { "SysAnimate32", tt_animate_proc }, { "SysPager", tt_pager_proc },
         { "ReBarWindow32", tt_rebar_proc }, { "SysIPAddress32", tt_ipaddress_proc }, { "SysDateTimePick32", tt_datetime_proc },
-        { "ComboBoxEx32", tt_comboex_proc },
+        { "ComboBoxEx32", tt_comboex_proc }, { "NativeFontCtl", tt_nativefont_proc },
     };
     UINT st = class_styles[i];
     if (!strcmp(n, "tooltips_class32")) st = v6 ? (CS_D_ | CS_H_ | CS_V_ | CS_DROPSHADOW_) : (CS_D_ | 0x800u /* CS_SAVEBITS */);

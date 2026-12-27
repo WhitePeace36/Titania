@@ -729,19 +729,34 @@ public:
             }
             return v;
         };
-        /* shortcut: only equal ".." counts are related (Windows: "..\x" to itself is S_OK, empty); upgrade with oracle data */
-        if (anti != o->anti) return return_him(other, out);
+        auto is_drive_path = [](const ustr &p) {
+            return p.size() >= 2 && ((p[0] >= u'A' && p[0] <= u'Z') || (p[0] >= u'a' && p[0] <= u'z')) && p[1] == u':';
+        };
         bool unc_a = false, unc_b = false, rooted_a = false, rooted_b = false;
         std::vector<ustr> a = split_segs(path, unc_a, rooted_a), b = split_segs(o->path, unc_b, rooted_b);
-        if (unc_a != unc_b || rooted_a != rooted_b) return return_him(other, out);
-        size_t k = 0;
-        while (k < a.size() && k < b.size() && ieq(a[k], b[k])) k++;
-        size_t min_prefix = anti ? 0 : unc_a ? 2 : 1;   /* the shared leading ".." are a common prefix */
-        if (k < min_prefix) return return_him(other, out);
+        bool abs_a = (anti == 0) && (unc_a || rooted_a || is_drive_path(path));
+        bool abs_b = (o->anti == 0) && (unc_b || rooted_b || is_drive_path(o->path));
+        if (abs_a != abs_b || unc_a != unc_b || rooted_a != rooted_b) return return_him(other, out);
+        size_t total_anti = 0, start_b = 0;
+        if (anti != o->anti) {
+            /* Relative monikers with differing leading ".." counts: ascending further from `this`
+             * (anti < o->anti) reaches `other`'s base; descending (anti > o->anti) cannot know the lost dir name. */
+            if (anti > o->anti) return return_him(other, out);
+            total_anti = a.size() + (size_t)(o->anti - anti);
+            start_b = 0;
+        } else {
+            size_t k = 0;
+            while (k < a.size() && k < b.size() && ieq(a[k], b[k])) k++;
+            size_t min_prefix = anti ? 0 : unc_a ? 2 : 1;   /* the shared leading ".." are a common prefix */
+            if (k < min_prefix) return return_him(other, out);
+            total_anti = a.size() - k;
+            start_b = k;
+        }
+        if (total_anti > 0xFFFFu) return return_him(other, out);
         FileMoniker *m = new (std::nothrow) FileMoniker();
         if (!m) return E_OUTOFMEMORY;
-        m->anti = (WORD)(a.size() - k);
-        for (size_t i = k; i < b.size(); i++) {
+        m->anti = (WORD)total_anti;
+        for (size_t i = start_b; i < b.size(); i++) {
             if (!m->path.empty()) m->path += u'\\';
             m->path += b[i];
         }
@@ -778,17 +793,27 @@ public:
             if (r->anti == 0 && ((!r->path.empty() && (r->path[0] == u'\\' || r->path[0] == u'/')) ||
                                  (r->path.size() > 1 && r->path[1] == u':')))
                 return MK_E_SYNTAX;
-            /* file + file: the paths join; ".." of the right one eat our trailing components */
+            /* file + file: the paths join; ".." of the right one eat our trailing components,
+             * and for relative left monikers any leftover ".." accumulate into m->anti. */
+            bool left_abs = (anti == 0) &&
+                ((!path.empty() && (path[0] == u'\\' || path[0] == u'/')) ||
+                 (path.size() >= 2 && ((path[0] >= u'A' && path[0] <= u'Z') || (path[0] >= u'a' && path[0] <= u'z')) && path[1] == u':'));
             ustr base = path;
+            WORD out_anti = anti;
             for (WORD i = 0; i < r->anti; i++) {
                 if (!base.empty() && base.back() == u'\\') base.pop_back();   /* a trailing separator is no component */
+                if (base.empty()) {
+                    if (!left_abs && out_anti < 0xFFFFu) out_anti++;
+                    else break;
+                    continue;
+                }
                 size_t k = base.find_last_of(u'\\');
-                if (k == ustr::npos) { base.clear(); break; }
-                base.resize(k);
+                if (k == ustr::npos) base.clear();
+                else base.resize(k);
             }
             FileMoniker *m = new (std::nothrow) FileMoniker();
             if (!m) return E_OUTOFMEMORY;
-            m->anti = anti;
+            m->anti = out_anti;
             /* C:\dir\ + a: one separator; an empty right path adds none (Win11 26100: ..\rel\a.txt + "" is ..\rel\a.txt) */
             m->path = base.empty() || r->path.empty() ? base + r->path : base.back() == u'\\' ? base + r->path : base + u"\\" + r->path;
             m->publish();
@@ -1247,6 +1272,7 @@ public:
     HRESULT WINAPI Reset() override { at = 0; return S_OK; }
     HRESULT WINAPI Clone(IEnumMoniker **out) override
     {
+        /* Win11 26100 parity (wave_904, ole32:moniker): CompositeMoniker's IEnumMoniker::Clone returns E_NOTIMPL. */
         if (!out) return E_INVALIDARG;
         *out = nullptr;
         return E_NOTIMPL;

@@ -13,10 +13,13 @@
  *    InternalTlsAllocData, InternalIsProcessInitialized, InternalCoStdMarshalObject, InternalIrot*)
  */
 #include "titania.h"
+#include "util/call_refs.h"
 #include "util/com_alloc.h"
+#include "util/com_box.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/try_alloc.h"
+#include "util/unwind_undo.h"
 #include "util/win_id.h"
 #include "winrt.h"
 #include "com.h"
@@ -544,20 +547,56 @@ static WINAPI HRESULT tt_RoSetErrorReportingFlags(uint32_t flags)
     __atomic_store_n(&g_ro_error_flags, flags, __ATOMIC_RELEASE);
     return S_OK;
 }
+static constexpr GUID IID_IRestrictedErrorInfo_cb = {
+    0x82BA7092, 0x4C88, 0x427D, { 0xA7, 0xBC, 0x16, 0xDD, 0x93, 0xFE, 0xB6, 0x7E }
+};
+
 static WINAPI HRESULT tt_RoReportUnhandledError(tt::IUnknown *err_info)
 {
-    if (!err_info) return E_INVALIDARG;
-    return S_OK;
+    if (!err_info || !tt_probe_com_iface(err_info, 3, true)) return E_INVALIDARG;
+    void *rei = nullptr;
+    GUID giid = IID_IRestrictedErrorInfo_cb;
+    HRESULT hr = E_NOINTERFACE;
+    { tt::AppCall app; hr = err_info->QueryInterface(giid, &rei); }
+    if (hr < 0 || !rei) return hr < 0 ? hr : E_NOINTERFACE;
+    tt::UnwindUndo rei_u(rei, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
+    auto set_rei = api<HRESULT (WINAPI *)(void *)>("combase", "SetRestrictedErrorInfo");
+    if (set_rei) hr = set_rei(rei);
+    rei_u.end();
+    tt::com_release_safe(static_cast<tt::IUnknown *>(rei));
+    return hr;
+}
+static void ro_failfast_with_record(HRESULT hr, ULONG count, void *info, void *ret_addr)
+{
+    struct ExRec_ {
+        DWORD ExceptionCode;
+        DWORD ExceptionFlags;
+        void *ExceptionRecord;
+        void *ExceptionAddress;
+        DWORD NumberParameters;
+        ULONG_PTR ExceptionInformation[15];
+    } rec{};
+    rec.ExceptionCode = hr ? (DWORD)hr : 0xC000027Bu /* STATUS_STOWED_EXCEPTION */;
+    rec.ExceptionFlags = 1u; /* EXCEPTION_NONCONTINUABLE */
+    rec.ExceptionAddress = ret_addr;
+    if (count && info) {
+        NTSTATUS st = 0;
+        if (tt_probe_read_range(info, sizeof(void *), &st)) {
+            rec.NumberParameters = 2;
+            rec.ExceptionInformation[0] = (ULONG_PTR)info;
+            rec.ExceptionInformation[1] = (ULONG_PTR)count;
+        }
+    }
+    auto ff = api<void (WINAPI *)(void *, void *, DWORD)>("kernel32", "RaiseFailFastException");
+    if (ff) ff(&rec, nullptr, 0);
 }
 static WINAPI void tt_RoFailFastWithErrorContext(HRESULT hr)
 {
-    (void)hr;
-    api<void (WINAPI *)(void *, void *, DWORD)>("kernel32", "RaiseFailFastException")(nullptr, nullptr, 0);
+    ro_failfast_with_record(hr, 0, nullptr, __builtin_return_address(0));
 }
 static WINAPI void tt_RoFailFastWithErrorContextInternal2(HRESULT hr, ULONG count, void *info)
 {
-    (void)hr; (void)count; (void)info;
-    api<void (WINAPI *)(void *, void *, DWORD)>("kernel32", "RaiseFailFastException")(nullptr, nullptr, 0);
+    ro_failfast_with_record(hr, count, info, __builtin_return_address(0));
 }
 static WINAPI HRESULT tt_RoGetServerActivatableClasses(HSTRING server_name, HSTRING **classes, DWORD *count)
 {

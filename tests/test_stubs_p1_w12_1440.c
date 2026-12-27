@@ -1,0 +1,1052 @@
+/*
+ * P1 Stubs Wave 12 regression test (UI/COM/OLE/OLEAut/URLMon):
+ *  1. comctl32: NativeFontCtl window class proc applying DEFAULT_GUI_FONT via NFS_* styles
+ *  2. controls: MDI Window menu "&More Windows..." (idFirstChild + 9) modal selector dialog
+ *  3. shlwapi: SHExpandEnvironmentStringsForUserW/A with non-NULL user token
+ *  4. combase: RoReportUnhandledError (stores IRestrictedErrorInfo) & RoFailFastWithErrorContext* (EXCEPTION_RECORD)
+ *  5. ole32: ClassMoniker/ObjrefMoniker::ParseDisplayName & CleanROTForApartment
+ *  6. ole32_moniker: FileMoniker::RelativePathTo across differing leading ".." counts
+ *  7. oleaut32: CreateTypeInfoView/CreateTypeLibView live tables, CustData, ITypeComp, Invoke + DispTypeInfo::GetTypeComp
+ *  8. Win11 26100 E_NOTIMPL parity invariants (BindCtx::EnumObjectParam, Composite EnumMoniker::Clone,
+ *     ClassMoniker::IsRunning, Uri_PROPERTY_ZONE, CreateUriWithFlags encoding mask, DispTypeInfo::GetContainingTypeLib)
+ */
+#define COBJMACROS
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <commctrl.h>
+#include <objbase.h>
+#include <oleauto.h>
+#include <shlwapi.h>
+#include <urlmon.h>
+#include <stdio.h>
+#include <string.h>
+
+static int g_fails = 0;
+#define CHK(cond, fmt, ...) do { \
+    if (!(cond)) { \
+        printf("FAIL [%s:%d]: " fmt "\n", __FILE__, __LINE__, ##__VA_ARGS__); \
+        g_fails++; \
+    } \
+} while (0)
+
+#ifndef NFS_EDIT
+#define NFS_EDIT         0x0001
+#define NFS_STATIC       0x0002
+#define NFS_LISTCOMBO    0x0004
+#define NFS_BUTTON       0x0008
+#define NFS_ALL          0x0010
+#define NFS_USEFONTASSOC 0x0020
+#endif
+#ifndef ICC_NATIVEFNTCTL_CLASS
+#define ICC_NATIVEFNTCTL_CLASS 0x00002000
+#endif
+
+/* ================================================================== 1. NativeFontCtl */
+
+static void test_native_font_ctl(void)
+{
+    INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_NATIVEFNTCTL_CLASS | ICC_STANDARD_CLASSES };
+    CHK(InitCommonControlsEx(&icc), "InitCommonControlsEx(ICC_NATIVEFNTCTL_CLASS) failed");
+
+    WNDCLASSW wc;
+    memset(&wc, 0, sizeof(wc));
+    CHK(GetClassInfoW(NULL, L"NativeFontCtl", &wc), "GetClassInfoW(NativeFontCtl) failed");
+    CHK(wc.lpfnWndProc != NULL && wc.lpfnWndProc != DefWindowProcW,
+        "NativeFontCtl wndproc must not be bare DefWindowProcW (%p)", (void *)wc.lpfnWndProc);
+
+    HFONT gui_font = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+    CHK(gui_font != NULL, "DEFAULT_GUI_FONT null");
+
+    /* Case A: NFS_EDIT | NFS_BUTTON */
+    HWND par1 = CreateWindowExW(0, L"STATIC", L"nfc1", WS_OVERLAPPEDWINDOW, 0, 0, 200, 150, NULL, NULL, NULL, NULL);
+    CHK(par1 != NULL, "parent1 failed");
+    if (par1) {
+        HWND hEdit = CreateWindowExW(0, L"EDIT", L"e", WS_CHILD, 0, 0, 50, 20, par1, (HMENU)1, NULL, NULL);
+        HWND hStat = CreateWindowExW(0, L"STATIC", L"s", WS_CHILD, 0, 20, 50, 20, par1, (HMENU)2, NULL, NULL);
+        HWND hBtn  = CreateWindowExW(0, L"BUTTON", L"b", WS_CHILD, 0, 40, 50, 20, par1, (HMENU)3, NULL, NULL);
+        HWND hLb   = CreateWindowExW(0, L"LISTBOX", L"l", WS_CHILD, 0, 60, 50, 20, par1, (HMENU)4, NULL, NULL);
+        HWND hCb   = CreateWindowExW(0, L"COMBOBOX", L"c", WS_CHILD, 0, 80, 50, 20, par1, (HMENU)5, NULL, NULL);
+        CHK(hEdit && hStat && hBtn && hLb && hCb, "child controls failed");
+
+        HWND nfc = CreateWindowExW(0, L"NativeFontCtl", L"", WS_CHILD | NFS_EDIT | NFS_BUTTON,
+                                   0, 0, 0, 0, par1, (HMENU)9, NULL, NULL);
+        CHK(nfc != NULL, "NativeFontCtl create 1 failed");
+        CHK((HFONT)SendMessageW(hEdit, WM_GETFONT, 0, 0) == gui_font, "NFS_EDIT did not set Edit font");
+        CHK((HFONT)SendMessageW(hBtn,  WM_GETFONT, 0, 0) == gui_font, "NFS_BUTTON did not set Button font");
+        CHK((HFONT)SendMessageW(hStat, WM_GETFONT, 0, 0) == NULL, "Static font unexpectedly set");
+        CHK((HFONT)SendMessageW(hLb,   WM_GETFONT, 0, 0) == NULL, "ListBox font unexpectedly set");
+        CHK((HFONT)SendMessageW(hCb,   WM_GETFONT, 0, 0) == NULL, "ComboBox font unexpectedly set");
+        DestroyWindow(par1);
+    }
+
+    /* Case B: NFS_STATIC | NFS_LISTCOMBO */
+    HWND par2 = CreateWindowExW(0, L"STATIC", L"nfc2", WS_OVERLAPPEDWINDOW, 0, 0, 200, 150, NULL, NULL, NULL, NULL);
+    if (par2) {
+        HWND hEdit = CreateWindowExW(0, L"EDIT", L"e", WS_CHILD, 0, 0, 50, 20, par2, (HMENU)1, NULL, NULL);
+        HWND hStat = CreateWindowExW(0, L"STATIC", L"s", WS_CHILD, 0, 20, 50, 20, par2, (HMENU)2, NULL, NULL);
+        HWND hLb   = CreateWindowExW(0, L"LISTBOX", L"l", WS_CHILD, 0, 40, 50, 20, par2, (HMENU)3, NULL, NULL);
+        HWND hCb   = CreateWindowExW(0, L"COMBOBOX", L"c", WS_CHILD, 0, 60, 50, 20, par2, (HMENU)4, NULL, NULL);
+        HWND nfc = CreateWindowExW(0, L"NativeFontCtl", L"", WS_CHILD | NFS_STATIC | NFS_LISTCOMBO,
+                                   0, 0, 0, 0, par2, (HMENU)9, NULL, NULL);
+        CHK(nfc != NULL, "NativeFontCtl create 2 failed");
+        CHK((HFONT)SendMessageW(hStat, WM_GETFONT, 0, 0) == gui_font, "NFS_STATIC did not set Static font");
+        CHK((HFONT)SendMessageW(hLb,   WM_GETFONT, 0, 0) == gui_font, "NFS_LISTCOMBO did not set ListBox font");
+        CHK((HFONT)SendMessageW(hCb,   WM_GETFONT, 0, 0) == gui_font, "NFS_LISTCOMBO did not set ComboBox font");
+        CHK((HFONT)SendMessageW(hEdit, WM_GETFONT, 0, 0) == NULL, "Edit font unexpectedly set");
+        DestroyWindow(par2);
+    }
+
+    /* Case C: NativeFontCtl created BEFORE siblings with NFS_ALL, applied on WM_SHOWWINDOW */
+    HWND par3 = CreateWindowExW(0, L"STATIC", L"nfc3", WS_OVERLAPPEDWINDOW, 0, 0, 200, 150, NULL, NULL, NULL, NULL);
+    if (par3) {
+        HWND nfc = CreateWindowExW(0, L"NativeFontCtl", L"", WS_CHILD | NFS_ALL,
+                                   0, 0, 0, 0, par3, (HMENU)9, NULL, NULL);
+        HWND hEdit = CreateWindowExW(0, L"EDIT", L"e", WS_CHILD, 0, 0, 50, 20, par3, (HMENU)1, NULL, NULL);
+        HWND hStat = CreateWindowExW(0, L"STATIC", L"s", WS_CHILD, 0, 20, 50, 20, par3, (HMENU)2, NULL, NULL);
+        HWND hBtn  = CreateWindowExW(0, L"BUTTON", L"b", WS_CHILD, 0, 40, 50, 20, par3, (HMENU)3, NULL, NULL);
+        SendMessageW(nfc, WM_SHOWWINDOW, TRUE, 0);
+        CHK((HFONT)SendMessageW(hEdit, WM_GETFONT, 0, 0) == gui_font, "NFS_ALL Edit font failed");
+        CHK((HFONT)SendMessageW(hStat, WM_GETFONT, 0, 0) == gui_font, "NFS_ALL Static font failed");
+        CHK((HFONT)SendMessageW(hBtn,  WM_GETFONT, 0, 0) == gui_font, "NFS_ALL Button font failed");
+        DestroyWindow(par3);
+    }
+}
+
+/* ================================================================== 2. MDI More Windows... */
+
+static HWND g_mdi_client = NULL;
+static int g_mdi_dlg_seen = 0;
+static int g_mdi_lb_count = 0;
+static WCHAR g_mdi_item10[64] = { 0 };
+static int g_mdi_select_idx = 10;
+static int g_mdi_action_btn = IDOK;
+
+static LRESULT CALLBACK mdi_frame_wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    if (m == WM_TIMER && wp == 42) {
+        HWND dlg = FindWindowW(L"#32770", L"Select Window");
+        if (dlg) {
+            g_mdi_dlg_seen++;
+            HWND lb = GetDlgItem(dlg, 100);
+            if (lb) {
+                g_mdi_lb_count = (int)SendMessageW(lb, LB_GETCOUNT, 0, 0);
+                if (g_mdi_lb_count > 10) {
+                    SendMessageW(lb, LB_GETTEXT, 10, (LPARAM)g_mdi_item10);
+                }
+                SendMessageW(lb, LB_SETCURSEL, (WPARAM)g_mdi_select_idx, 0);
+            }
+            SendMessageW(dlg, WM_COMMAND, MAKEWPARAM(g_mdi_action_btn, BN_CLICKED), 0);
+            KillTimer(h, 42);
+        }
+        return 0;
+    }
+    return DefFrameProcW(h, g_mdi_client, m, wp, lp);
+}
+
+static LRESULT CALLBACK mdi_child_wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    return DefMDIChildProcW(h, m, wp, lp);
+}
+
+static void test_mdi_more_windows(void)
+{
+    WNDCLASSW fc = { 0 }, cc = { 0 };
+    fc.lpfnWndProc = mdi_frame_wndproc;
+    fc.hInstance = GetModuleHandleW(NULL);
+    fc.lpszClassName = L"W12MdiFrame";
+    cc.lpfnWndProc = mdi_child_wndproc;
+    cc.hInstance = fc.hInstance;
+    cc.lpszClassName = L"W12MdiChild";
+    RegisterClassW(&fc);
+    RegisterClassW(&cc);
+
+    HMENU bar = CreateMenu();
+    HMENU winm = CreatePopupMenu();
+    AppendMenuW(bar, MF_POPUP, (UINT_PTR)winm, L"&Window");
+
+    HWND frame = CreateWindowExW(0, L"W12MdiFrame", L"MDI Frame", WS_OVERLAPPEDWINDOW,
+                                 0, 0, 400, 300, NULL, bar, fc.hInstance, NULL);
+    CHK(frame != NULL, "MDI frame failed");
+    if (!frame) return;
+
+    CLIENTCREATESTRUCT ccs = { winm, 5000 };
+    g_mdi_client = CreateWindowExW(0, L"MDICLIENT", NULL, WS_CHILD | WS_CLIPCHILDREN | WS_VISIBLE,
+                                   0, 0, 380, 260, frame, (HMENU)1, fc.hInstance, &ccs);
+    CHK(g_mdi_client != NULL, "MDICLIENT failed");
+    if (!g_mdi_client) { DestroyWindow(frame); return; }
+
+    HWND kids[11] = { 0 };
+    for (int i = 0; i < 11; i++) {
+        WCHAR title[32];
+        wsprintfW(title, L"Child %d", i);
+        MDICREATESTRUCTW mcs = { 0 };
+        mcs.szClass = L"W12MdiChild";
+        mcs.szTitle = title;
+        mcs.hOwner = fc.hInstance;
+        mcs.x = CW_USEDEFAULT; mcs.y = CW_USEDEFAULT;
+        mcs.cx = 150; mcs.cy = 100;
+        kids[i] = (HWND)SendMessageW(g_mdi_client, WM_MDICREATE, 0, (LPARAM)&mcs);
+        CHK(kids[i] != NULL, "MDI child %d failed", i);
+    }
+
+    /* Activate child 0 first so child 10 is NOT active */
+    SendMessageW(g_mdi_client, WM_MDIACTIVATE, (WPARAM)kids[0], 0);
+    CHK((HWND)SendMessageW(g_mdi_client, WM_MDIGETACTIVE, 0, 0) == kids[0], "initial active != child 0");
+
+    /* Verify menu item 5009 is "&More Windows..." */
+    WCHAR mtext[64] = { 0 };
+    GetMenuStringW(winm, 5009, mtext, 64, MF_BYCOMMAND);
+    CHK(wcscmp(mtext, L"&More Windows...") == 0, "menu item 5009 got '%ls'", mtext);
+
+    /* Open "More Windows..." modal dialog, select child 10 (11th child), click OK */
+    g_mdi_dlg_seen = 0;
+    g_mdi_lb_count = 0;
+    g_mdi_item10[0] = 0;
+    g_mdi_select_idx = 10;
+    g_mdi_action_btn = IDOK;
+    SetTimer(frame, 42, 15, NULL);
+    SendMessageW(frame, WM_COMMAND, MAKEWPARAM(5009, 0), 0);
+    KillTimer(frame, 42);
+
+    CHK(g_mdi_dlg_seen == 1, "More Windows modal dialog did not appear (seen=%d)", g_mdi_dlg_seen);
+    CHK(g_mdi_lb_count == 11, "More Windows listbox count=%d expected 11", g_mdi_lb_count);
+    CHK(wcscmp(g_mdi_item10, L"Child 10") == 0, "More Windows item 10 got '%ls'", g_mdi_item10);
+    HWND act = (HWND)SendMessageW(g_mdi_client, WM_MDIGETACTIVE, 0, 0);
+    CHK(act == kids[10], "More Windows OK did not activate child 10 (got %p want %p)", (void *)act, (void *)kids[10]);
+
+    /* Open again, select child 0, click Cancel -> active must remain child 10 */
+    g_mdi_dlg_seen = 0;
+    g_mdi_select_idx = 0;
+    g_mdi_action_btn = IDCANCEL;
+    SetTimer(frame, 42, 15, NULL);
+    SendMessageW(frame, WM_COMMAND, MAKEWPARAM(5009, 0), 0);
+    KillTimer(frame, 42);
+    CHK(g_mdi_dlg_seen == 1, "More Windows Cancel dialog did not appear");
+    act = (HWND)SendMessageW(g_mdi_client, WM_MDIGETACTIVE, 0, 0);
+    CHK(act == kids[10], "More Windows Cancel changed active child");
+
+    DestroyWindow(frame);
+    g_mdi_client = NULL;
+    UnregisterClassW(L"W12MdiChild", fc.hInstance);
+    UnregisterClassW(L"W12MdiFrame", fc.hInstance);
+}
+
+/* ================================================================== 3. SHExpandEnvironmentStringsForUser */
+
+typedef DWORD (WINAPI *pfn_SHExpandEnvUserW)(HANDLE, LPCWSTR, LPWSTR, DWORD);
+typedef DWORD (WINAPI *pfn_SHExpandEnvUserA)(HANDLE, LPCSTR, LPSTR, DWORD);
+
+static void test_sh_expand_env_for_user(void)
+{
+    HMODULE sh = LoadLibraryW(L"shlwapi.dll");
+    CHK(sh != NULL, "LoadLibrary shlwapi failed");
+    if (!sh) return;
+    pfn_SHExpandEnvUserW fnW = (pfn_SHExpandEnvUserW)GetProcAddress(sh, "SHExpandEnvironmentStringsForUserW");
+    pfn_SHExpandEnvUserA fnA = (pfn_SHExpandEnvUserA)GetProcAddress(sh, "SHExpandEnvironmentStringsForUserA");
+    CHK(fnW != NULL && fnA != NULL, "SHExpandEnvironmentStringsForUserW/A missing");
+    if (!fnW || !fnA) { FreeLibrary(sh); return; }
+
+    HANDLE hTok = NULL;
+    CHK(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &hTok) && hTok,
+        "OpenProcessToken failed le=%lu", GetLastError());
+
+    if (hTok) {
+        WCHAR wbuf[512];
+        memset(wbuf, 0, sizeof(wbuf));
+        SetLastError(0);
+        DWORD n = fnW(hTok, L"%SystemRoot%\\w12_test\\%NO_SUCH_VAR_W12%", wbuf, 512);
+        CHK(n > 0 && n <= 512, "SHExpandEnvironmentStringsForUserW(hTok) returned %lu le=%lu", n, GetLastError());
+        CHK(wcsstr(wbuf, L"\\w12_test\\%NO_SUCH_VAR_W12%") != NULL && wbuf[0] != L'%',
+            "SHExpandEnvironmentStringsForUserW expanded='%ls'", wbuf);
+
+        /* Small buffer query returns required length */
+        WCHAR smallw[4] = { 0 };
+        DWORD req = fnW(hTok, L"%SystemRoot%\\w12_test\\%NO_SUCH_VAR_W12%", smallw, 4);
+        CHK(req == n, "SHExpandEnvironmentStringsForUserW size query got %lu want %lu", req, n);
+
+        /* ANSI variant */
+        char abuf[512];
+        memset(abuf, 0, sizeof(abuf));
+        SetLastError(0);
+        DWORD na = fnA(hTok, "%SystemRoot%\\w12_test\\%NO_SUCH_VAR_W12%", abuf, 512);
+        CHK(na > 0 && na <= 512, "SHExpandEnvironmentStringsForUserA(hTok) returned %lu le=%lu", na, GetLastError());
+        CHK(strstr(abuf, "\\w12_test\\%NO_SUCH_VAR_W12%") != NULL && abuf[0] != '%',
+            "SHExpandEnvironmentStringsForUserA expanded='%s'", abuf);
+
+        char smalla[4] = { 0 };
+        DWORD reqa = fnA(hTok, "%SystemRoot%\\w12_test\\%NO_SUCH_VAR_W12%", smalla, 4);
+        CHK(reqa == na, "SHExpandEnvironmentStringsForUserA size query got %lu want %lu", reqa, na);
+
+        CloseHandle(hTok);
+    }
+
+    /* NULL token still works */
+    WCHAR wnull[256] = { 0 };
+    CHK(fnW(NULL, L"%SystemRoot%", wnull, 256) > 0 && wnull[0] != L'%', "SHExpandEnvironmentStringsForUserW(NULL) failed");
+
+    /* Invalid token fails cleanly (ERROR_INVALID_HANDLE, not ERROR_NOT_SUPPORTED) */
+    WCHAR wbad[64] = { 0 };
+    SetLastError(0);
+    DWORD nb = fnW((HANDLE)(uintptr_t)0x0BADF00D, L"%SystemRoot%", wbad, 64);
+    CHK(nb == 0 && GetLastError() == ERROR_INVALID_HANDLE,
+        "invalid token got n=%lu le=%lu", nb, GetLastError());
+
+    FreeLibrary(sh);
+}
+
+/* ================================================================== 4. RoReportUnhandledError & RoFailFastWithErrorContext* */
+
+typedef HRESULT (WINAPI *pfn_RoOriginateError)(HRESULT, void *);
+typedef HRESULT (WINAPI *pfn_GetRestrictedErrorInfo)(IUnknown **);
+typedef HRESULT (WINAPI *pfn_SetRestrictedErrorInfo)(IUnknown *);
+typedef HRESULT (WINAPI *pfn_RoReportUnhandledError)(IUnknown *);
+typedef void    (WINAPI *pfn_RoFailFast)(HRESULT);
+typedef void    (WINAPI *pfn_RoFailFast2)(HRESULT, ULONG, void *);
+typedef HRESULT (WINAPI *pfn_WindowsCreateString)(LPCWSTR, UINT32, void **);
+typedef HRESULT (WINAPI *pfn_WindowsDeleteString)(void *);
+
+typedef struct {
+    IUnknown unk;
+    LONG refs;
+} DummyUnk;
+
+static HRESULT WINAPI dunk_qi(IUnknown *iface, REFIID riid, void **ppv)
+{
+    if (!ppv) return E_POINTER;
+    if (IsEqualIID(riid, &IID_IUnknown)) {
+        *ppv = iface;
+        IUnknown_AddRef(iface);
+        return S_OK;
+    }
+    *ppv = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI dunk_addref(IUnknown *iface) { return InterlockedIncrement(&((DummyUnk *)iface)->refs); }
+static ULONG WINAPI dunk_release(IUnknown *iface) { return InterlockedDecrement(&((DummyUnk *)iface)->refs); }
+static IUnknownVtbl g_dunk_vtbl = { dunk_qi, dunk_addref, dunk_release };
+
+static int run_failfast_child(const WCHAR *arg, DWORD *exit_code, char *err_buf, size_t err_cap)
+{
+    WCHAR exe[MAX_PATH] = { 0 };
+    if (!GetModuleFileNameW(NULL, exe, MAX_PATH)) return 0;
+    WCHAR cmd[MAX_PATH + 64];
+    wsprintfW(cmd, L"\"%ls\" %ls", exe, arg);
+
+    SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
+    HANDLE rd = NULL, wr = NULL;
+    if (!CreatePipe(&rd, &wr, &sa, 0)) return 0;
+    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOW si;
+    memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = wr;
+    si.hStdError = wr;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+
+    PROCESS_INFORMATION pi;
+    memset(&pi, 0, sizeof(pi));
+    BOOL ok = CreateProcessW(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
+    CloseHandle(wr);
+    if (!ok) { CloseHandle(rd); return 0; }
+
+    size_t got = 0;
+    for (;;) {
+        DWORD n = 0;
+        if (got + 1 >= err_cap) break;
+        if (!ReadFile(rd, err_buf + got, (DWORD)(err_cap - 1 - got), &n, NULL) || n == 0) break;
+        got += n;
+    }
+    err_buf[got] = 0;
+    CloseHandle(rd);
+
+    WaitForSingleObject(pi.hProcess, 5000);
+    GetExitCodeProcess(pi.hProcess, exit_code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return 1;
+}
+
+static void test_ro_error_and_failfast(void)
+{
+    HMODULE cb = LoadLibraryW(L"combase.dll");
+    CHK(cb != NULL, "LoadLibrary combase failed");
+    if (!cb) return;
+
+    pfn_RoOriginateError fnOrig = (pfn_RoOriginateError)GetProcAddress(cb, "RoOriginateError");
+    pfn_GetRestrictedErrorInfo fnGet = (pfn_GetRestrictedErrorInfo)GetProcAddress(cb, "GetRestrictedErrorInfo");
+    pfn_SetRestrictedErrorInfo fnSet = (pfn_SetRestrictedErrorInfo)GetProcAddress(cb, "SetRestrictedErrorInfo");
+    pfn_RoReportUnhandledError fnRep = (pfn_RoReportUnhandledError)GetProcAddress(cb, "RoReportUnhandledError");
+    pfn_WindowsCreateString fnCstr = (pfn_WindowsCreateString)GetProcAddress(cb, "WindowsCreateString");
+    pfn_WindowsDeleteString fnDstr = (pfn_WindowsDeleteString)GetProcAddress(cb, "WindowsDeleteString");
+    CHK(fnOrig && fnGet && fnSet && fnRep && fnCstr && fnDstr, "combase WinRT error exports missing");
+
+    if (fnOrig && fnGet && fnSet && fnRep && fnCstr && fnDstr) {
+        CHK(fnRep(NULL) == E_INVALIDARG, "RoReportUnhandledError(NULL) != E_INVALIDARG");
+
+        DummyUnk non_rei = { { &g_dunk_vtbl }, 1 };
+        HRESULT hbad = fnRep(&non_rei.unk);
+        CHK(FAILED(hbad), "RoReportUnhandledError(non-IRestrictedErrorInfo) should fail, got 0x%08lx", hbad);
+
+        void *hmsg = NULL;
+        fnCstr(L"w12 unhandled", 13, &hmsg);
+        fnOrig(E_ACCESSDENIED, hmsg);
+        fnDstr(hmsg);
+
+        IUnknown *rei = NULL;
+        CHK(fnGet(&rei) == S_OK && rei != NULL, "GetRestrictedErrorInfo after Originate failed");
+        if (rei) {
+            /* Clear thread slot, verify empty */
+            fnSet(NULL);
+            IUnknown *check_empty = NULL;
+            CHK(fnGet(&check_empty) == S_FALSE && check_empty == NULL, "thread REI not cleared");
+
+            /* RoReportUnhandledError must store REI in thread slot */
+            CHK(fnRep(rei) == S_OK, "RoReportUnhandledError(rei) failed");
+            IUnknown *got = NULL;
+            CHK(fnGet(&got) == S_OK && got != NULL, "GetRestrictedErrorInfo after RoReportUnhandledError failed");
+            if (got) IUnknown_Release(got);
+            IUnknown_Release(rei);
+        }
+    }
+
+    /* FailFast child checks: verify RaiseFailFastException receives hrError and stowed exception pointers */
+    DWORD ec1 = 0, ec2 = 0;
+    char log1[1024] = { 0 }, log2[1024] = { 0 };
+    CHK(run_failfast_child(L"--child-ff1", &ec1, log1, sizeof(log1)), "spawn child-ff1 failed");
+    CHK(ec1 == 0xC0000409u, "child-ff1 exit=0x%08lx want 0xC0000409", ec1);
+    CHK(strstr(log1, "0x80070057") != NULL, "RoFailFastWithErrorContext lost hrError in EXCEPTION_RECORD: '%s'", log1);
+
+    CHK(run_failfast_child(L"--child-ff2", &ec2, log2, sizeof(log2)), "spawn child-ff2 failed");
+    CHK(ec2 == 0xC0000409u, "child-ff2 exit=0x%08lx want 0xC0000409", ec2);
+    CHK(strstr(log2, "0x80070005") != NULL && strstr(log2, "0x2") != NULL,
+        "RoFailFastWithErrorContextInternal2 lost hr/stowed in EXCEPTION_RECORD: '%s'", log2);
+
+    FreeLibrary(cb);
+}
+
+/* ================================================================== 5. ClassMoniker/ObjrefMoniker::ParseDisplayName & CleanROTForApartment */
+
+static const CLSID CLSID_W12ParseTest = { 0x77121440, 0x1111, 0x2222, { 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA } };
+
+typedef struct {
+    IParseDisplayName pdn;
+    LONG refs;
+    int parse_calls;
+} TestPdnObj;
+
+static HRESULT WINAPI tpdn_qi(IParseDisplayName *iface, REFIID riid, void **ppv)
+{
+    if (!ppv) return E_POINTER;
+    if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &IID_IParseDisplayName)) {
+        *ppv = iface;
+        IParseDisplayName_AddRef(iface);
+        return S_OK;
+    }
+    *ppv = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI tpdn_addref(IParseDisplayName *iface) { return InterlockedIncrement(&((TestPdnObj *)iface)->refs); }
+static ULONG WINAPI tpdn_release(IParseDisplayName *iface) { return InterlockedDecrement(&((TestPdnObj *)iface)->refs); }
+static HRESULT WINAPI tpdn_parse(IParseDisplayName *iface, IBindCtx *pbc, LPOLESTR name, ULONG *eaten, IMoniker **out)
+{
+    (void)pbc;
+    TestPdnObj *self = (TestPdnObj *)iface;
+    self->parse_calls++;
+    if (!name || !eaten || !out) return E_INVALIDARG;
+    *eaten = (ULONG)wcslen(name);
+    return CreateFileMoniker(name, out);
+}
+static IParseDisplayNameVtbl g_tpdn_vtbl = { tpdn_qi, tpdn_addref, tpdn_release, tpdn_parse };
+
+typedef struct {
+    HANDLE ready_ev;
+    HANDLE done_ev;
+    DWORD tid;
+    DWORD cookie;
+    IMoniker *mk;
+    HRESULT hr;
+} RotThreadCtx;
+
+static DWORD WINAPI rot_worker_thread(LPVOID arg)
+{
+    RotThreadCtx *ctx = (RotThreadCtx *)arg;
+    ctx->tid = GetCurrentThreadId();
+    CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    IRunningObjectTable *rot = NULL;
+    ctx->hr = GetRunningObjectTable(0, &rot);
+    if (SUCCEEDED(ctx->hr) && rot) {
+        DummyUnk obj = { { &g_dunk_vtbl }, 1 };
+        ctx->hr = IRunningObjectTable_Register(rot, 0, &obj.unk, ctx->mk, &ctx->cookie);
+        SetEvent(ctx->ready_ev);
+        WaitForSingleObject(ctx->done_ev, 5000);
+        IRunningObjectTable_Release(rot);
+    } else {
+        SetEvent(ctx->ready_ev);
+    }
+    CoUninitialize();
+    return 0;
+}
+
+typedef HRESULT (WINAPI *pfn_CleanROTForApartment)(DWORD);
+
+static void test_moniker_parse_and_clean_rot(void)
+{
+    IBindCtx *bc = NULL;
+    CHK(CreateBindCtx(0, &bc) == S_OK && bc, "CreateBindCtx failed");
+    if (!bc) return;
+
+    /* Win11 invariant: BindCtx::EnumObjectParam returns E_NOTIMPL + NULL */
+    IEnumString *es = (IEnumString *)(uintptr_t)1;
+    CHK(IBindCtx_EnumObjectParam(bc, &es) == E_NOTIMPL && es == NULL, "BindCtx::EnumObjectParam Win11 invariant broken");
+
+    /* ClassMoniker::ParseDisplayName */
+    TestPdnObj pdn_cls = { { &g_tpdn_vtbl }, 1, 0 };
+    DWORD reg = 0;
+    CHK(CoRegisterClassObject(&CLSID_W12ParseTest, (IUnknown *)&pdn_cls.pdn, CLSCTX_INPROC_SERVER, REGCLS_MULTIPLEUSE, &reg) == S_OK,
+        "CoRegisterClassObject failed");
+
+    IMoniker *cm = NULL;
+    CHK(CreateClassMoniker(&CLSID_W12ParseTest, &cm) == S_OK && cm, "CreateClassMoniker failed");
+    if (cm) {
+        /* Win11 invariant: ClassMoniker::IsRunning returns E_NOTIMPL */
+        CHK(IMoniker_IsRunning(cm, bc, NULL, NULL) == E_NOTIMPL, "ClassMoniker::IsRunning Win11 invariant broken");
+
+        ULONG eaten = 0;
+        IMoniker *out = NULL;
+        CHK(IMoniker_ParseDisplayName(cm, bc, NULL, (LPOLESTR)L"item_abc", &eaten, NULL) == E_POINTER,
+            "ClassMoniker::ParseDisplayName(NULL out)");
+        CHK(IMoniker_ParseDisplayName(cm, bc, NULL, (LPOLESTR)L"item_abc", NULL, &out) == E_POINTER,
+            "ClassMoniker::ParseDisplayName(NULL eaten)");
+        HRESULT hr = IMoniker_ParseDisplayName(cm, bc, NULL, (LPOLESTR)L"item_abc", &eaten, &out);
+        CHK(hr == S_OK && eaten == 8 && out != NULL && pdn_cls.parse_calls == 1,
+            "ClassMoniker::ParseDisplayName hr=0x%08lx eaten=%lu out=%p calls=%d", hr, eaten, (void *)out, pdn_cls.parse_calls);
+        if (out) {
+            LPOLESTR dn = NULL;
+            CHK(IMoniker_GetDisplayName(out, bc, NULL, &dn) == S_OK && dn && wcscmp(dn, L"item_abc") == 0,
+                "ClassMoniker parsed display name='%ls'", dn ? dn : L"(null)");
+            if (dn) CoTaskMemFree(dn);
+            IMoniker_Release(out);
+        }
+        IMoniker_Release(cm);
+    }
+    if (reg) CoRevokeClassObject(reg);
+
+    /* ObjrefMoniker::ParseDisplayName */
+    TestPdnObj pdn_obj = { { &g_tpdn_vtbl }, 1, 0 };
+    IMoniker *om = NULL;
+    CHK(CreateObjrefMoniker((IUnknown *)&pdn_obj.pdn, &om) == S_OK && om, "CreateObjrefMoniker failed");
+    if (om) {
+        ULONG eaten = 0;
+        IMoniker *out = NULL;
+        HRESULT hr = IMoniker_ParseDisplayName(om, bc, NULL, (LPOLESTR)L"sub_xyz", &eaten, &out);
+        CHK(hr == S_OK && eaten == 7 && out != NULL && pdn_obj.parse_calls == 1,
+            "ObjrefMoniker::ParseDisplayName hr=0x%08lx eaten=%lu out=%p calls=%d", hr, eaten, (void *)out, pdn_obj.parse_calls);
+        if (out) {
+            LPOLESTR dn = NULL;
+            CHK(IMoniker_GetDisplayName(out, bc, NULL, &dn) == S_OK && dn && wcscmp(dn, L"sub_xyz") == 0,
+                "ObjrefMoniker parsed display name='%ls'", dn ? dn : L"(null)");
+            if (dn) CoTaskMemFree(dn);
+            IMoniker_Release(out);
+        }
+        IMoniker_Release(om);
+    }
+
+    /* ObjrefMoniker wrapping non-IParseDisplayName returns E_NOINTERFACE (not E_NOTIMPL) */
+    DummyUnk no_pdn = { { &g_dunk_vtbl }, 1 };
+    IMoniker *om2 = NULL;
+    if (CreateObjrefMoniker(&no_pdn.unk, &om2) == S_OK && om2) {
+        ULONG eaten = 99;
+        IMoniker *out = (IMoniker *)(uintptr_t)1;
+        HRESULT hr = IMoniker_ParseDisplayName(om2, bc, NULL, (LPOLESTR)L"x", &eaten, &out);
+        CHK(hr == E_NOINTERFACE && out == NULL && eaten == 0,
+            "ObjrefMoniker(non-PDN)::ParseDisplayName hr=0x%08lx", hr);
+        IMoniker_Release(om2);
+    }
+
+    /* CleanROTForApartment */
+    HMODULE ole = GetModuleHandleW(L"ole32.dll");
+    pfn_CleanROTForApartment fnClean = ole ? (pfn_CleanROTForApartment)GetProcAddress(ole, "CleanROTForApartment") : NULL;
+    CHK(fnClean != NULL, "CleanROTForApartment missing");
+    IRunningObjectTable *rot = NULL;
+    if (fnClean && GetRunningObjectTable(0, &rot) == S_OK && rot) {
+        IMoniker *mkA = NULL, *mkB = NULL;
+        CreateItemMoniker(L"!", L"W12RotAptA", &mkA);
+        CreateItemMoniker(L"!", L"W12RotAptB", &mkB);
+        DummyUnk objA = { { &g_dunk_vtbl }, 1 };
+        DWORD ckA = 0;
+        CHK(IRunningObjectTable_Register(rot, 0, &objA.unk, mkA, &ckA) == S_OK, "ROT Register A failed");
+
+        RotThreadCtx ctx;
+        memset(&ctx, 0, sizeof(ctx));
+        ctx.ready_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+        ctx.done_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+        ctx.mk = mkB;
+        HANDLE th = CreateThread(NULL, 0, rot_worker_thread, &ctx, 0, NULL);
+        WaitForSingleObject(ctx.ready_ev, 5000);
+        CHK(ctx.hr == S_OK && ctx.tid != 0 && ctx.tid != GetCurrentThreadId(),
+            "worker ROT Register failed hr=0x%08lx tid=%lu", ctx.hr, ctx.tid);
+
+        CHK(IRunningObjectTable_IsRunning(rot, mkA) == S_OK, "mkA not running before clean");
+        CHK(IRunningObjectTable_IsRunning(rot, mkB) == S_OK, "mkB not running before clean");
+
+        /* Clean worker apartment only */
+        CHK(fnClean(ctx.tid) == S_OK, "CleanROTForApartment(tidB) failed");
+        CHK(IRunningObjectTable_IsRunning(rot, mkB) == S_FALSE, "mkB still running after CleanROTForApartment(tidB)");
+        CHK(IRunningObjectTable_IsRunning(rot, mkA) == S_OK, "mkA wrongly revoked by CleanROTForApartment(tidB)");
+
+        /* Clean current apartment via 0 */
+        CHK(fnClean(0) == S_OK, "CleanROTForApartment(0) failed");
+        CHK(IRunningObjectTable_IsRunning(rot, mkA) == S_FALSE, "mkA still running after CleanROTForApartment(0)");
+
+        SetEvent(ctx.done_ev);
+        if (th) { WaitForSingleObject(th, 5000); CloseHandle(th); }
+        CloseHandle(ctx.ready_ev);
+        CloseHandle(ctx.done_ev);
+        if (mkA) IMoniker_Release(mkA);
+        if (mkB) IMoniker_Release(mkB);
+        IRunningObjectTable_Release(rot);
+    }
+
+    IBindCtx_Release(bc);
+}
+
+/* ================================================================== 6. FileMoniker::RelativePathTo differing anti */
+
+static void test_file_moniker_relative_path(void)
+{
+    IBindCtx *bc = NULL;
+    CHK(CreateBindCtx(0, &bc) == S_OK && bc, "CreateBindCtx failed");
+    if (!bc) return;
+
+    IMoniker *a = NULL, *b = NULL, *rel = NULL, *comp = NULL;
+    LPOLESTR dn = NULL;
+
+    /* anti=0 ("a\b") -> anti=1 ("..\c") => "..\..\..\c", and ComposeWith(a, rel) == b */
+    CreateFileMoniker(L"a\\b", &a);
+    CreateFileMoniker(L"..\\c", &b);
+    HRESULT hr = IMoniker_RelativePathTo(a, b, &rel);
+    CHK(hr == S_OK && rel != NULL, "RelativePathTo(a\\b, ..\\c) hr=0x%08lx", hr);
+    if (rel) {
+        IMoniker_GetDisplayName(rel, bc, NULL, &dn);
+        CHK(dn && wcscmp(dn, L"..\\..\\..\\c") == 0, "RelativePathTo(a\\b, ..\\c) got '%ls'", dn ? dn : L"(null)");
+        if (dn) { CoTaskMemFree(dn); dn = NULL; }
+        CHK(IMoniker_ComposeWith(a, rel, FALSE, &comp) == S_OK && comp && IMoniker_IsEqual(comp, b) == S_OK,
+            "ComposeWith(a\\b, rel) != ..\\c");
+        if (comp) { IMoniker_Release(comp); comp = NULL; }
+        IMoniker_Release(rel); rel = NULL;
+    }
+    IMoniker_Release(a); IMoniker_Release(b);
+
+    /* anti=1 ("..\x") -> anti=2 ("..\..\y\z") => "..\..\y\z", and ComposeWith(a, rel) == b */
+    CreateFileMoniker(L"..\\x", &a);
+    CreateFileMoniker(L"..\\..\\y\\z", &b);
+    hr = IMoniker_RelativePathTo(a, b, &rel);
+    CHK(hr == S_OK && rel != NULL, "RelativePathTo(..\\x, ..\\..\\y\\z) hr=0x%08lx", hr);
+    if (rel) {
+        IMoniker_GetDisplayName(rel, bc, NULL, &dn);
+        CHK(dn && wcscmp(dn, L"..\\..\\y\\z") == 0, "RelativePathTo(..\\x, ..\\..\\y\\z) got '%ls'", dn ? dn : L"(null)");
+        if (dn) { CoTaskMemFree(dn); dn = NULL; }
+        CHK(IMoniker_ComposeWith(a, rel, FALSE, &comp) == S_OK && comp && IMoniker_IsEqual(comp, b) == S_OK,
+            "ComposeWith(..\\x, rel) != ..\\..\\y\\z");
+        if (comp) { IMoniker_Release(comp); comp = NULL; }
+        IMoniker_Release(rel); rel = NULL;
+    }
+    IMoniker_Release(a); IMoniker_Release(b);
+
+    /* anti=2 ("..\..\x") -> anti=1 ("..\y"): cannot descend without knowing parent name => MK_S_HIM */
+    CreateFileMoniker(L"..\\..\\x", &a);
+    CreateFileMoniker(L"..\\y", &b);
+    hr = IMoniker_RelativePathTo(a, b, &rel);
+    CHK(hr == MK_S_HIM && rel == b, "RelativePathTo(..\\..\\x, ..\\y) expected MK_S_HIM got 0x%08lx", hr);
+    if (rel) { IMoniker_Release(rel); rel = NULL; }
+    IMoniker_Release(a); IMoniker_Release(b);
+
+    /* Absolute ("C:\dir\x") -> relative ("..\y") => MK_S_HIM */
+    CreateFileMoniker(L"C:\\dir\\x", &a);
+    CreateFileMoniker(L"..\\y", &b);
+    hr = IMoniker_RelativePathTo(a, b, &rel);
+    CHK(hr == MK_S_HIM && rel == b, "RelativePathTo(C:\\dir\\x, ..\\y) expected MK_S_HIM got 0x%08lx", hr);
+    if (rel) { IMoniker_Release(rel); rel = NULL; }
+    IMoniker_Release(a); IMoniker_Release(b);
+
+    /* Win11 invariant: CompositeMoniker IEnumMoniker::Clone returns E_NOTIMPL + NULL */
+    IMoniker *m1 = NULL, *m2 = NULL, *gc = NULL;
+    CreateItemMoniker(L"!", L"p1", &m1);
+    CreateItemMoniker(L"!", L"p2", &m2);
+    if (CreateGenericComposite(m1, m2, &gc) == S_OK && gc) {
+        IEnumMoniker *em = NULL;
+        if (IMoniker_Enum(gc, TRUE, &em) == S_OK && em) {
+            IEnumMoniker *cl = (IEnumMoniker *)(uintptr_t)1;
+            CHK(IEnumMoniker_Clone(em, &cl) == E_NOTIMPL && cl == NULL,
+                "CompositeMoniker Enum::Clone Win11 invariant broken");
+            IEnumMoniker_Release(em);
+        }
+        IMoniker_Release(gc);
+    }
+    if (m1) IMoniker_Release(m1);
+    if (m2) IMoniker_Release(m2);
+    IBindCtx_Release(bc);
+}
+
+/* ================================================================== 7. oleaut32 CreateTypeInfoView / CreateTypeLibView / DispTypeInfo */
+
+typedef struct ICalcMock ICalcMock;
+typedef struct {
+    HRESULT (WINAPI *QueryInterface)(ICalcMock *, REFIID, void **);
+    ULONG   (WINAPI *AddRef)(ICalcMock *);
+    ULONG   (WINAPI *Release)(ICalcMock *);
+    HRESULT (WINAPI *Add)(ICalcMock *, LONG a, LONG b, LONG *out);
+} ICalcMockVtbl;
+struct ICalcMock { const ICalcMockVtbl *lpVtbl; };
+
+static HRESULT WINAPI calc_qi(ICalcMock *s, REFIID r, void **o) { (void)s; (void)r; *o = NULL; return E_NOINTERFACE; }
+static ULONG WINAPI calc_ar(ICalcMock *s) { (void)s; return 1; }
+static ULONG WINAPI calc_rl(ICalcMock *s) { (void)s; return 1; }
+static HRESULT WINAPI calc_add(ICalcMock *s, LONG a, LONG b, LONG *out) { (void)s; if (!out) return E_POINTER; *out = a + b; return S_OK; }
+static const ICalcMockVtbl g_calc_vtbl = { calc_qi, calc_ar, calc_rl, calc_add };
+
+typedef struct {
+    void *vtbl;
+} DispPingObj;
+static LONG WINAPI ping_fn(DispPingObj *s, LONG x) { (void)s; return x * 3; }
+
+static const GUID kGuidLib   = { 0x11111440, 1, 1, { 1,2,3,4,5,6,7,8 } };
+static const GUID kGuidType  = { 0x22221440, 1, 1, { 1,2,3,4,5,6,7,8 } };
+static const GUID kGuidFunc  = { 0x33331440, 1, 1, { 1,2,3,4,5,6,7,8 } };
+static const GUID kGuidParam = { 0x44441440, 1, 1, { 1,2,3,4,5,6,7,8 } };
+static const GUID kGuidVar   = { 0x55551440, 1, 1, { 1,2,3,4,5,6,7,8 } };
+static const GUID kGuidImpl  = { 0x66661440, 1, 1, { 1,2,3,4,5,6,7,8 } };
+
+static void test_oleaut_views_and_typecomp(void)
+{
+    WCHAR tmpdir[MAX_PATH] = { 0 }, tlbpath[MAX_PATH + 32];
+    GetTempPathW(MAX_PATH, tmpdir);
+    wsprintfW(tlbpath, L"%lsw12_view_test_%lu.tlb", tmpdir, GetCurrentProcessId());
+
+    ICreateTypeLib2 *ctl = NULL;
+    CHK(CreateTypeLib2(sizeof(void *) == 8 ? SYS_WIN64 : SYS_WIN32, tlbpath, &ctl) == S_OK && ctl,
+        "CreateTypeLib2 failed");
+    if (!ctl) return;
+
+    ICreateTypeLib2_SetName(ctl, (LPOLESTR)L"TestLibW12");
+    VARIANT vLib; VariantInit(&vLib); V_VT(&vLib) = VT_I4; V_I4(&vLib) = 111;
+    CHK(ICreateTypeLib2_SetCustData(ctl, &kGuidLib, &vLib) == S_OK, "lib SetCustData failed");
+
+    /* Create TKIND_INTERFACE IFoo with Add(LONG a, LONG b, [out,retval] LONG *res) */
+    ICreateTypeInfo *cti = NULL;
+    CHK(ICreateTypeLib2_CreateTypeInfo(ctl, (LPOLESTR)L"IFoo", TKIND_INTERFACE, &cti) == S_OK && cti,
+        "CreateTypeInfo(IFoo) failed");
+    ICreateTypeInfo2 *cti2 = NULL;
+    ITypeInfo2 *ti2 = NULL;
+    if (cti) {
+        ICreateTypeInfo_QueryInterface(cti, &IID_ICreateTypeInfo2, (void **)&cti2);
+        ICreateTypeInfo_QueryInterface(cti, &IID_ITypeInfo2, (void **)&ti2);
+        CHK(cti2 && ti2, "QI ICreateTypeInfo2/ITypeInfo2 failed");
+
+        ELEMDESC params[3];
+        memset(params, 0, sizeof(params));
+        params[0].tdesc.vt = VT_I4;
+        params[0].paramdesc.wParamFlags = PARAMFLAG_FIN;
+        params[1].tdesc.vt = VT_I4;
+        params[1].paramdesc.wParamFlags = PARAMFLAG_FIN;
+        TYPEDESC td_i4; memset(&td_i4, 0, sizeof(td_i4)); td_i4.vt = VT_I4;
+        params[2].tdesc.vt = VT_PTR;
+        params[2].tdesc.lptdesc = &td_i4;
+        params[2].paramdesc.wParamFlags = PARAMFLAG_FOUT | PARAMFLAG_FRETVAL;
+
+        FUNCDESC fd;
+        memset(&fd, 0, sizeof(fd));
+        fd.memid = 100;
+        fd.lprgelemdescParam = params;
+        fd.funckind = FUNC_PUREVIRTUAL;
+        fd.invkind = INVOKE_FUNC;
+        fd.callconv = CC_STDCALL;
+        fd.cParams = 3;
+        fd.oVft = (SHORT)(3 * sizeof(void *));
+        fd.elemdescFunc.tdesc.vt = VT_HRESULT;
+        CHK(ICreateTypeInfo_AddFuncDesc(cti, 0, &fd) == S_OK, "AddFuncDesc failed");
+
+        LPOLESTR fnames[4] = { (LPOLESTR)L"Add", (LPOLESTR)L"a", (LPOLESTR)L"b", (LPOLESTR)L"ret" };
+        CHK(ICreateTypeInfo_SetFuncAndParamNames(cti, 0, fnames, 4) == S_OK, "SetFuncAndParamNames failed");
+
+        VARIANT vT, vF, vP;
+        VariantInit(&vT); V_VT(&vT) = VT_I4; V_I4(&vT) = 222;
+        VariantInit(&vF); V_VT(&vF) = VT_I4; V_I4(&vF) = 333;
+        VariantInit(&vP); V_VT(&vP) = VT_I4; V_I4(&vP) = 444;
+        CHK(ICreateTypeInfo2_SetCustData(cti2, &kGuidType, &vT) == S_OK, "SetCustData failed");
+        CHK(ICreateTypeInfo2_SetFuncCustData(cti2, 0, &kGuidFunc, &vF) == S_OK, "SetFuncCustData failed");
+        CHK(ICreateTypeInfo2_SetParamCustData(cti2, 0, 1, &kGuidParam, &vP) == S_OK, "SetParamCustData failed");
+        CHK(ICreateTypeInfo2_SetFuncCustData(cti2, 99, &kGuidFunc, &vF) == TYPE_E_ELEMENTNOTFOUND,
+            "SetFuncCustData OOB should fail");
+        CHK(ICreateTypeInfo2_SetParamCustData(cti2, 0, 99, &kGuidParam, &vP) == TYPE_E_ELEMENTNOTFOUND,
+            "SetParamCustData OOB should fail");
+
+        /* Test CreateTypeInfoView::GetNames */
+        BSTR gotNames[4] = { 0 };
+        UINT cnt = 0;
+        CHK(ITypeInfo2_GetNames(ti2, 100, gotNames, 4, &cnt) == S_OK && cnt == 4,
+            "CreateTypeInfoView::GetNames failed cnt=%u", cnt);
+        if (cnt == 4) {
+            CHK(gotNames[0] && wcscmp(gotNames[0], L"Add") == 0, "GetNames[0]='%ls'", gotNames[0] ? gotNames[0] : L"");
+            CHK(gotNames[1] && wcscmp(gotNames[1], L"a") == 0, "GetNames[1]='%ls'", gotNames[1] ? gotNames[1] : L"");
+            CHK(gotNames[2] && wcscmp(gotNames[2], L"b") == 0, "GetNames[2]='%ls'", gotNames[2] ? gotNames[2] : L"");
+            CHK(gotNames[3] && wcscmp(gotNames[3], L"ret") == 0, "GetNames[3]='%ls'", gotNames[3] ? gotNames[3] : L"");
+        }
+        for (UINT i = 0; i < 4; i++) if (gotNames[i]) SysFreeString(gotNames[i]);
+        CHK(ITypeInfo2_GetNames(ti2, 999, gotNames, 4, &cnt) == TYPE_E_ELEMENTNOTFOUND && cnt == 0,
+            "GetNames missing memid");
+
+        /* Test CreateTypeInfoView::GetFuncIndexOfMemId */
+        UINT fidx = 99;
+        CHK(ITypeInfo2_GetFuncIndexOfMemId(ti2, 100, INVOKE_FUNC, &fidx) == S_OK && fidx == 0,
+            "GetFuncIndexOfMemId failed idx=%u", fidx);
+        CHK(ITypeInfo2_GetFuncIndexOfMemId(ti2, 100, INVOKE_PROPERTYGET, &fidx) == TYPE_E_ELEMENTNOTFOUND,
+            "GetFuncIndexOfMemId wrong invkind");
+
+        /* Test GetFuncCustData / GetParamCustData / GetAll*CustData */
+        VARIANT outV; VariantInit(&outV);
+        CHK(ITypeInfo2_GetFuncCustData(ti2, 0, &kGuidFunc, &outV) == S_OK && V_VT(&outV) == VT_I4 && V_I4(&outV) == 333,
+            "GetFuncCustData vt=%u val=%ld", V_VT(&outV), V_I4(&outV));
+        VariantClear(&outV);
+        CHK(ITypeInfo2_GetParamCustData(ti2, 0, 1, &kGuidParam, &outV) == S_OK && V_VT(&outV) == VT_I4 && V_I4(&outV) == 444,
+            "GetParamCustData vt=%u val=%ld", V_VT(&outV), V_I4(&outV));
+        VariantClear(&outV);
+
+        CUSTDATA cd = { 0, NULL };
+        CHK(ITypeInfo2_GetAllCustData(ti2, &cd) == S_OK && cd.cCustData == 1 && cd.prgCustData &&
+            IsEqualGUID(&cd.prgCustData[0].guid, &kGuidType) && V_I4(&cd.prgCustData[0].varValue) == 222,
+            "GetAllCustData failed c=%lu", cd.cCustData);
+        ClearCustData(&cd);
+        CHK(ITypeInfo2_GetAllFuncCustData(ti2, 0, &cd) == S_OK && cd.cCustData == 1 && cd.prgCustData &&
+            V_I4(&cd.prgCustData[0].varValue) == 333, "GetAllFuncCustData failed c=%lu", cd.cCustData);
+        ClearCustData(&cd);
+        CHK(ITypeInfo2_GetAllParamCustData(ti2, 0, 1, &cd) == S_OK && cd.cCustData == 1 && cd.prgCustData &&
+            V_I4(&cd.prgCustData[0].varValue) == 444, "GetAllParamCustData failed c=%lu", cd.cCustData);
+        ClearCustData(&cd);
+
+        /* Test CreateTypeInfoView::GetTypeComp */
+        ITypeComp *tc = NULL;
+        CHK(ITypeInfo2_GetTypeComp(ti2, &tc) == S_OK && tc != NULL, "CreateTypeInfoView::GetTypeComp failed");
+        if (tc) {
+            ITypeInfo *bti = NULL;
+            DESCKIND dk = DESCKIND_NONE;
+            BINDPTR bp; memset(&bp, 0, sizeof(bp));
+            CHK(ITypeComp_Bind(tc, (LPOLESTR)L"Add", 0, INVOKE_FUNC, &bti, &dk, &bp) == S_OK &&
+                dk == DESCKIND_FUNCDESC && bti != NULL && bp.lpfuncdesc && bp.lpfuncdesc->memid == 100,
+                "TypeComp::Bind(Add) dk=%d", (int)dk);
+            if (bti && bp.lpfuncdesc) ITypeInfo_ReleaseFuncDesc(bti, bp.lpfuncdesc);
+            if (bti) ITypeInfo_Release(bti);
+            ITypeComp_Release(tc);
+        }
+
+        /* Test CreateTypeInfoView::Invoke */
+        ICalcMock calc = { &g_calc_vtbl };
+        VARIANT args[2];
+        VariantInit(&args[0]); V_VT(&args[0]) = VT_I4; V_I4(&args[0]) = 20; /* b (reverse order) */
+        VariantInit(&args[1]); V_VT(&args[1]) = VT_I4; V_I4(&args[1]) = 10; /* a */
+        DISPPARAMS dp = { args, NULL, 2, 0 };
+        VARIANT res; VariantInit(&res);
+        HRESULT ihr = ITypeInfo2_Invoke(ti2, &calc, 100, DISPATCH_METHOD, &dp, &res, NULL, NULL);
+        CHK(ihr == S_OK && V_VT(&res) == VT_I4 && V_I4(&res) == 30,
+            "CreateTypeInfoView::Invoke hr=0x%08lx vt=%u val=%ld", ihr, V_VT(&res), V_I4(&res));
+        VariantClear(&res);
+    }
+
+    /* Create TKIND_ENUM MyEnum with VAR_CONST ValOne=42 */
+    ICreateTypeInfo *ecti = NULL;
+    if (ICreateTypeLib2_CreateTypeInfo(ctl, (LPOLESTR)L"MyEnum", TKIND_ENUM, &ecti) == S_OK && ecti) {
+        ICreateTypeInfo2 *ecti2 = NULL;
+        ITypeInfo2 *eti2 = NULL;
+        ICreateTypeInfo_QueryInterface(ecti, &IID_ICreateTypeInfo2, (void **)&ecti2);
+        ICreateTypeInfo_QueryInterface(ecti, &IID_ITypeInfo2, (void **)&eti2);
+
+        VARIANT vVal; VariantInit(&vVal); V_VT(&vVal) = VT_I4; V_I4(&vVal) = 42;
+        VARDESC vd; memset(&vd, 0, sizeof(vd));
+        vd.memid = 200;
+        vd.varkind = VAR_CONST;
+        vd.elemdescVar.tdesc.vt = VT_I4;
+        vd.lpvarValue = &vVal;
+        CHK(ICreateTypeInfo_AddVarDesc(ecti, 0, &vd) == S_OK, "AddVarDesc failed");
+        CHK(ICreateTypeInfo_SetVarName(ecti, 0, (LPOLESTR)L"ValOne") == S_OK, "SetVarName failed");
+
+        VARIANT vV; VariantInit(&vV); V_VT(&vV) = VT_I4; V_I4(&vV) = 555;
+        CHK(ICreateTypeInfo2_SetVarCustData(ecti2, 0, &kGuidVar, &vV) == S_OK, "SetVarCustData failed");
+
+        UINT vidx = 99;
+        CHK(ITypeInfo2_GetVarIndexOfMemId(eti2, 200, &vidx) == S_OK && vidx == 0,
+            "GetVarIndexOfMemId failed idx=%u", vidx);
+        BSTR vname = NULL; UINT vcnt = 0;
+        CHK(ITypeInfo2_GetNames(eti2, 200, &vname, 1, &vcnt) == S_OK && vcnt == 1 && vname && wcscmp(vname, L"ValOne") == 0,
+            "GetNames(var) failed");
+        if (vname) SysFreeString(vname);
+
+        VARIANT outV; VariantInit(&outV);
+        CHK(ITypeInfo2_GetVarCustData(eti2, 0, &kGuidVar, &outV) == S_OK && V_I4(&outV) == 555,
+            "GetVarCustData failed");
+        VariantClear(&outV);
+        CUSTDATA cd = { 0, NULL };
+        CHK(ITypeInfo2_GetAllVarCustData(eti2, 0, &cd) == S_OK && cd.cCustData == 1 && V_I4(&cd.prgCustData[0].varValue) == 555,
+            "GetAllVarCustData failed");
+        ClearCustData(&cd);
+
+        if (eti2) ITypeInfo2_Release(eti2);
+        if (ecti2) ICreateTypeInfo2_Release(ecti2);
+        ICreateTypeInfo_Release(ecti);
+    }
+
+    /* Create TKIND_COCLASS MyCo with ImplType CustData */
+    ICreateTypeInfo *ccti = NULL;
+    if (ti2 && ICreateTypeLib2_CreateTypeInfo(ctl, (LPOLESTR)L"MyCo", TKIND_COCLASS, &ccti) == S_OK && ccti) {
+        ICreateTypeInfo2 *ccti2 = NULL;
+        ITypeInfo2 *co2 = NULL;
+        ICreateTypeInfo_QueryInterface(ccti, &IID_ICreateTypeInfo2, (void **)&ccti2);
+        ICreateTypeInfo_QueryInterface(ccti, &IID_ITypeInfo2, (void **)&co2);
+        HREFTYPE href = 0;
+        CHK(ICreateTypeInfo_AddRefTypeInfo(ccti, (ITypeInfo *)ti2, &href) == S_OK, "AddRefTypeInfo failed");
+        CHK(ICreateTypeInfo_AddImplType(ccti, 0, href) == S_OK, "AddImplType failed");
+
+        VARIANT vI; VariantInit(&vI); V_VT(&vI) = VT_I4; V_I4(&vI) = 666;
+        CHK(ICreateTypeInfo2_SetImplTypeCustData(ccti2, 0, &kGuidImpl, &vI) == S_OK, "SetImplTypeCustData failed");
+        VARIANT outI; VariantInit(&outI);
+        CHK(ITypeInfo2_GetImplTypeCustData(co2, 0, &kGuidImpl, &outI) == S_OK && V_I4(&outI) == 666,
+            "GetImplTypeCustData failed");
+        VariantClear(&outI);
+        CUSTDATA cd = { 0, NULL };
+        CHK(ITypeInfo2_GetAllImplTypeCustData(co2, 0, &cd) == S_OK && cd.cCustData == 1 && V_I4(&cd.prgCustData[0].varValue) == 666,
+            "GetAllImplTypeCustData failed");
+        ClearCustData(&cd);
+
+        if (co2) ITypeInfo2_Release(co2);
+        if (ccti2) ICreateTypeInfo2_Release(ccti2);
+        ICreateTypeInfo_Release(ccti);
+    }
+
+    /* Test CreateTypeLibView::GetAllCustData & GetTypeComp */
+    ITypeLib2 *tl2 = NULL;
+    CHK(ICreateTypeLib2_QueryInterface(ctl, &IID_ITypeLib2, (void **)&tl2) == S_OK && tl2, "QI ITypeLib2 failed");
+    if (tl2) {
+        CUSTDATA cd = { 0, NULL };
+        CHK(ITypeLib2_GetAllCustData(tl2, &cd) == S_OK && cd.cCustData == 1 && cd.prgCustData &&
+            IsEqualGUID(&cd.prgCustData[0].guid, &kGuidLib) && V_I4(&cd.prgCustData[0].varValue) == 111,
+            "CreateTypeLibView::GetAllCustData failed c=%lu", cd.cCustData);
+        ClearCustData(&cd);
+
+        ITypeComp *tlc = NULL;
+        CHK(ITypeLib2_GetTypeComp(tl2, &tlc) == S_OK && tlc != NULL, "CreateTypeLibView::GetTypeComp failed");
+        if (tlc) {
+            ITypeInfo *bti = NULL;
+            ITypeComp *btc = NULL;
+            CHK(ITypeComp_BindType(tlc, (LPOLESTR)L"IFoo", 0, &bti, &btc) == S_OK && bti != NULL && btc == NULL,
+                "CreateTypeLibView TypeComp::BindType(IFoo) failed");
+            if (bti) ITypeInfo_Release(bti);
+
+            bti = NULL;
+            DESCKIND dk = DESCKIND_NONE;
+            BINDPTR bp; memset(&bp, 0, sizeof(bp));
+            CHK(ITypeComp_Bind(tlc, (LPOLESTR)L"ValOne", 0, 0, &bti, &dk, &bp) == S_OK &&
+                dk == DESCKIND_VARDESC && bti != NULL && bp.lpvardesc &&
+                bp.lpvardesc->lpvarValue && V_I4(bp.lpvardesc->lpvarValue) == 42,
+                "CreateTypeLibView TypeComp::Bind(ValOne) dk=%d", (int)dk);
+            if (bti && bp.lpvardesc) ITypeInfo_ReleaseVarDesc(bti, bp.lpvardesc);
+            if (bti) ITypeInfo_Release(bti);
+            ITypeComp_Release(tlc);
+        }
+        ITypeLib2_Release(tl2);
+    }
+
+    if (ti2) ITypeInfo2_Release(ti2);
+    if (cti2) ICreateTypeInfo2_Release(cti2);
+    if (cti) ICreateTypeInfo_Release(cti);
+    ICreateTypeLib2_Release(ctl);
+    DeleteFileW(tlbpath);
+
+    /* DispTypeInfo::GetTypeComp + GetContainingTypeLib Win11 invariant */
+    PARAMDATA pdata[1] = { { (OLECHAR *)L"x", VT_I4 } };
+    METHODDATA mdata[1] = { { (OLECHAR *)L"Ping", pdata, 7, 0, CC_STDCALL, 1, DISPATCH_METHOD, VT_I4 } };
+    INTERFACEDATA idata = { mdata, 1 };
+    ITypeInfo *dti = NULL;
+    CHK(CreateDispTypeInfo(&idata, LOCALE_NEUTRAL, &dti) == S_OK && dti, "CreateDispTypeInfo failed");
+    if (dti) {
+        ITypeLib *dtl = (ITypeLib *)(uintptr_t)1;
+        UINT didx = 0;
+        CHK(ITypeInfo_GetContainingTypeLib(dti, &dtl, &didx) == E_NOTIMPL && dtl == NULL,
+            "DispTypeInfo::GetContainingTypeLib Win11 invariant broken");
+
+        ITypeComp *dtc = NULL;
+        CHK(ITypeInfo_GetTypeComp(dti, &dtc) == S_OK && dtc != NULL, "DispTypeInfo::GetTypeComp failed");
+        if (dtc) {
+            ITypeInfo *bti = NULL;
+            DESCKIND dk = DESCKIND_NONE;
+            BINDPTR bp; memset(&bp, 0, sizeof(bp));
+            CHK(ITypeComp_Bind(dtc, (LPOLESTR)L"Ping", 0, INVOKE_FUNC, &bti, &dk, &bp) == S_OK &&
+                dk == DESCKIND_FUNCDESC && bti != NULL && bp.lpfuncdesc && bp.lpfuncdesc->memid == 7,
+                "DispTypeInfo TypeComp::Bind(Ping) dk=%d", (int)dk);
+            if (bti && bp.lpfuncdesc) ITypeInfo_ReleaseFuncDesc(bti, bp.lpfuncdesc);
+            if (bti) ITypeInfo_Release(bti);
+            ITypeComp_Release(dtc);
+        }
+        (void)ping_fn;
+        ITypeInfo_Release(dti);
+    }
+}
+
+/* ================================================================== 8. urlmon Win11 E_NOTIMPL invariants */
+
+static void test_urlmon_win11_invariants(void)
+{
+    IUri *uri = NULL;
+    CHK(CreateUri(L"https://example.com/path", Uri_CREATE_CANONICALIZE, 0, &uri) == S_OK && uri, "CreateUri failed");
+    if (uri) {
+        DWORD z = 123;
+        CHK(IUri_GetPropertyDWORD(uri, Uri_PROPERTY_ZONE, &z, 0) == E_NOTIMPL && z == URLZONE_INVALID,
+            "Uri_PROPERTY_ZONE Win11 invariant broken: z=0x%lx", z);
+        IUriBuilder *ub = NULL;
+        if (CreateIUriBuilder(uri, 0, 0, &ub) == S_OK && ub) {
+            IUriBuilder_SetHost(ub, L"other.example.com");
+            IUri *out = (IUri *)(uintptr_t)1;
+            CHK(IUriBuilder_CreateUriWithFlags(ub, Uri_CREATE_CANONICALIZE, 0, 1, 0, &out) == E_NOTIMPL && out == NULL,
+                "CreateUriWithFlags encoding mask Win11 invariant broken");
+            IUriBuilder_Release(ub);
+        }
+        IUri_Release(uri);
+    }
+}
+
+int main(int argc, char **argv)
+{
+    if (argc > 1 && strcmp(argv[1], "--child-ff1") == 0) {
+        HMODULE cb = LoadLibraryW(L"combase.dll");
+        pfn_RoFailFast fn = cb ? (pfn_RoFailFast)GetProcAddress(cb, "RoFailFastWithErrorContext") : NULL;
+        if (fn) fn(E_INVALIDARG);
+        return 1;
+    }
+    if (argc > 1 && strcmp(argv[1], "--child-ff2") == 0) {
+        HMODULE cb = LoadLibraryW(L"combase.dll");
+        pfn_RoFailFast2 fn = cb ? (pfn_RoFailFast2)GetProcAddress(cb, "RoFailFastWithErrorContextInternal2") : NULL;
+        static void *stowed[2] = { (void *)(uintptr_t)0x11110000, (void *)(uintptr_t)0x22220000 };
+        if (fn) fn(E_ACCESSDENIED, 2, stowed);
+        return 1;
+    }
+
+    CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+
+    test_native_font_ctl();
+    test_mdi_more_windows();
+    test_sh_expand_env_for_user();
+    test_ro_error_and_failfast();
+    test_moniker_parse_and_clean_rot();
+    test_file_moniker_relative_path();
+    test_oleaut_views_and_typecomp();
+    test_urlmon_win11_invariants();
+
+    CoUninitialize();
+
+    if (g_fails == 0) {
+        printf("TEST_STUBS_P1_W12_1440 OK\n");
+        return 0;
+    }
+    printf("TEST_STUBS_P1_W12_1440 FAILED (%d failures)\n", g_fails);
+    return 1;
+}
