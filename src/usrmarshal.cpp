@@ -10,14 +10,18 @@
  * representation. Bad wire data raises an exception, as on Windows (continuable).
  */
 #include "oleauto.h"
+#include "oaidl.h"
 #include "istream.h"
 #include "ndr.h"
+#include "util/com_alloc.h"
 #include "util/com_box.h"
+#include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/k32_alloc.h"
 #include "util/oleaut_decl.h"
 #include "util/read_once.h"
+#include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include <pthread.h>
@@ -394,10 +398,14 @@ enum SfType : DWORD { SF_ERROR = VT_ERROR, SF_I1 = VT_I1, SF_I2 = VT_I2, SF_I4 =
                       SF_DISPATCH = VT_DISPATCH, SF_VARIANT = VT_VARIANT, SF_RECORD = VT_RECORD, SF_HAVEIID = VT_UNKNOWN | 0x8000 };
 typedef HRESULT (WINAPI *getvt_t)(SAFEARRAY *, VARTYPE *);
 typedef HRESULT (WINAPI *getiid_t)(SAFEARRAY *, GUID *);
+typedef HRESULT (WINAPI *getri_t)(SAFEARRAY *, IRecordInfo **);
+typedef HRESULT (WINAPI *getri_guids_t)(const GUID *, ULONG, ULONG, LCID, const GUID *, IRecordInfo **);
 typedef SAFEARRAY *(WINAPI *createex_t)(VARTYPE, UINT, SAFEARRAYBOUND *, void *);
 typedef HRESULT (WINAPI *allocdesc_t)(UINT, SAFEARRAY **);
 typedef HRESULT (WINAPI *sa_t)(SAFEARRAY *);
 typedef HRESULT (WINAPI *setiid_t)(SAFEARRAY *, const GUID &);
+const GUID IID_IRecordInfo_ = { 0x0000002F, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } };
+const GUID GUID_NULL_ = { 0, 0, 0, { 0, 0, 0, 0, 0, 0, 0, 0 } };
 
 bool probe_safearray_desc(SAFEARRAY *sa, bool writable, USHORT *dims_out)
 {
@@ -472,6 +480,7 @@ bool vt_matches_sf(VARTYPE vt, SfType t)
     case SF_DISPATCH: return vt == VT_DISPATCH;
     case SF_HAVEIID: return vt == VT_UNKNOWN || vt == VT_DISPATCH;
     case SF_VARIANT: return vt == VT_VARIANT;
+    case SF_RECORD: return vt == VT_RECORD;
     default: return false;
     }
 }
@@ -498,7 +507,248 @@ const GUID IID_IDispatch_ = { 0x00020400, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 }
 static ULONG variant_size_d(ULONG *flags, ULONG start, VARIANT *v, int depth, DWORD *err);
 static void variant_marshal_w(ULONG *flags, WireWrite &ww, VARIANT *v);
 static void variant_unmarshal_w(ULONG *flags, Wire &w, VARIANT *v);
-static void variant_free_d(ULONG *flags, VARIANT *v, int depth);
+static void variant_free_d(ULONG *flags, VARIANT *v, int depth, bool *freed_byref_ri = nullptr);
+static ULONG iface_size_e(ULONG *flags, ULONG start, const GUID &iid, tt::IUnknown *unk, DWORD *err);
+static void iface_marshal_w(ULONG *flags, WireWrite &ww, const GUID &iid, tt::IUnknown *unk);
+static void iface_unmarshal_w(ULONG *flags, Wire &w, const GUID &iid, tt::IUnknown **unk);
+
+struct RecInfoDesc {
+    bool has_guids = false;
+    GUID libid{};
+    DWORD major = 0, minor = 0;
+    LCID lcid = 0;
+    GUID rec_guid{};
+    ULONG rec_size = 0;
+};
+
+static bool recinfo_inspect(IRecordInfo *ri, RecInfoDesc &out, DWORD *err)
+{
+    out = {};
+    if (!ri) { *err = RPC_X_NULL_REF_POINTER; return false; }
+    if (!tt_probe_com_slots(ri, { 6, 8 })) { *err = STATUS_ACCESS_VIOLATION_; return false; }
+    HRESULT hr;
+    { tt::AppCall app; hr = ri->GetSize(&out.rec_size); }
+    if (hr < 0) { *err = (DWORD)hr; return false; }
+    HRESULT ghr;
+    { tt::AppCall app; ghr = ri->GetGuid(&out.rec_guid); }
+    if (ghr >= 0 && !(out.rec_guid == GUID_NULL_) && tt_probe_com_slots(ri, { 9 })) {
+        ITypeInfo *ti = nullptr;
+        { tt::AppCall app; ghr = ri->GetTypeInfo(&ti); }
+        if (ghr >= 0 && ti) {
+            tt::UnwindUndo ti_u(ti, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
+            if (tt_probe_com_slots(ti, { 18 })) {
+                ITypeLib *tl = nullptr;
+                UINT idx = 0;
+                { tt::AppCall app; ghr = ti->GetContainingTypeLib(&tl, &idx); }
+                if (ghr >= 0 && tl) {
+                    tt::UnwindUndo tl_u(tl, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
+                    if (tt_probe_com_slots(tl, { 7, 12 })) {
+                        TLIBATTR *la = nullptr;
+                        { tt::AppCall app; ghr = tl->GetLibAttr(&la); }
+                        if (ghr >= 0 && la) {
+                            TLIBATTR copy{};
+                            if (tt_peek_copy(&copy, la, sizeof copy)) {
+                                out.libid = copy.guid;
+                                out.major = copy.wMajorVerNum;
+                                out.minor = copy.wMinorVerNum;
+                                out.lcid = copy.lcid;
+                            }
+                            { tt::AppCall app; tl->ReleaseTLibAttr(la); }
+                        }
+                    }
+                    tl_u.end();
+                    tt::com_release_safe(tl);
+                }
+            }
+            ti_u.end();
+            tt::com_release_safe(ti);
+        }
+        if (!(out.libid == GUID_NULL_)) {
+            IRecordInfo *probe = nullptr;
+            if (api<getri_guids_t>("oleaut32", "GetRecordInfoFromGuids")(&out.libid, out.major, out.minor, out.lcid, &out.rec_guid, &probe) >= 0 && probe) {
+                tt::com_release_safe(probe);
+                out.has_guids = true;
+            }
+        }
+    }
+    return true;
+}
+
+static ULONG recinfo_wire_size(ULONG *flags, ULONG start, IRecordInfo *ri, RecInfoDesc &desc, DWORD *err)
+{
+    if (*err) return start;
+    if (!recinfo_inspect(ri, desc, err)) return start;
+    ULONG size = add_len_checked(align_len_checked(start, 3, err), 4, err);   /* mode: 1=guids, 2=iface */
+    if (*err) return size;
+    if (desc.has_guids)
+        return add_len_checked(size, sizeof(GUID) + 12ull + sizeof(GUID), err);
+    return iface_size_e(flags, size, IID_IRecordInfo_, ri, err);
+}
+
+static void recinfo_marshal_w(ULONG *flags, WireWrite &ww, IRecordInfo *ri, const RecInfoDesc &desc)
+{
+    if (ww.failed) return;
+    if (!ww.align(3)) return;
+    if (desc.has_guids) {
+        if (!ww.put<DWORD>(1u) || !ww.put<GUID>(desc.libid) || !ww.put<DWORD>(desc.major) ||
+            !ww.put<DWORD>(desc.minor) || !ww.put<DWORD>(desc.lcid) || !ww.put<GUID>(desc.rec_guid))
+            return;
+    } else {
+        if (!ww.put<DWORD>(2u)) return;
+        iface_marshal_w(flags, ww, IID_IRecordInfo_, ri);
+    }
+}
+
+static void recinfo_unmarshal_w(ULONG *flags, Wire &w, IRecordInfo **out)
+{
+    *out = nullptr;
+    if (!w.align(3)) return;
+    DWORD mode = 0;
+    if (!w.get(mode)) return;
+    if (mode == 1u) {
+        GUID libid{}, rec_guid{};
+        DWORD major = 0, minor = 0, lcid = 0;
+        if (!w.get(libid) || !w.get(major) || !w.get(minor) || !w.get(lcid) || !w.get(rec_guid)) return;
+        IRecordInfo *ri = nullptr;
+        HRESULT hr = api<getri_guids_t>("oleaut32", "GetRecordInfoFromGuids")(&libid, major, minor, (LCID)lcid, &rec_guid, &ri);
+        if (hr < 0 || !ri) { w.fail(hr < 0 ? (DWORD)hr : RPC_X_BAD_STUB_DATA); return; }
+        *out = ri;
+    } else if (mode == 2u) {
+        tt::IUnknown *u = nullptr;
+        iface_unmarshal_w(flags, w, IID_IRecordInfo_, &u);
+        if (w.failed) return;
+        if (!u) { w.fail(RPC_X_NULL_REF_POINTER); return; }
+        *out = static_cast<IRecordInfo *>(u);
+    } else {
+        w.fail(RPC_S_INVALID_TAG);
+    }
+}
+
+struct RecFieldList {
+    std::vector<BSTR> names;
+    std::vector<VARIANT> vals;
+    ~RecFieldList()
+    {
+        for (VARIANT &v : vals) tt_VariantClear(&v);
+        for (BSTR b : names) if (b) tt_SysFreeString(b);
+    }
+};
+
+static bool record_extract_fields(IRecordInfo *ri, void *rec, RecFieldList &out)
+{
+    if (!ri || !rec || !tt_probe_com_slots(ri, { 10, 12, 14 })) return false;
+    ULONG nf = 0;
+    HRESULT hr;
+    { tt::AppCall app; hr = ri->GetFieldNames(&nf, nullptr); }
+    if (hr < 0 || !nf) return false;
+    if (!tt::try_vec_grow(out.names, nf) || !tt::try_vec_grow(out.vals, nf)) return false;
+    out.names.assign(nf, nullptr);
+    ULONG got = nf;
+    { tt::AppCall app; hr = ri->GetFieldNames(&got, out.names.data()); }
+    if (hr < 0 || !got || got > nf) return false;
+    if (got < nf) out.names.resize(got);
+    for (ULONG i = 0; i < got; i++) {
+        VARIANT fv{};
+        tt_VariantInit(&fv);
+        { tt::AppCall app; hr = ri->GetField(rec, out.names[i], &fv); }
+        if (hr < 0) { tt_VariantClear(&fv); return false; }
+        out.vals.push_back(fv);
+    }
+    return true;
+}
+
+static ULONG record_payload_size(ULONG *flags, ULONG start, IRecordInfo *ri, void *rec, ULONG rec_size, int depth, DWORD *err)
+{
+    if (*err) return start;
+    if (depth >= MAX_WIRE_DEPTH) { *err = RPC_X_BAD_STUB_DATA; return start; }
+    ULONG size = add_len_checked(align_len_checked(start, 3, err), 4, err);   /* payload mode: 0=null, 1=fields, 2=raw */
+    if (*err || !rec) return size;
+    if (rec_size && !tt_mem_readable(rec, rec_size)) { *err = STATUS_ACCESS_VIOLATION_; return size; }
+    auto *fl = new (std::nothrow) RecFieldList();
+    if (!fl) { *err = RPC_X_NO_MEMORY; return size; }
+    tt::UnwindUndo fl_u(fl, [](void *p) { delete static_cast<RecFieldList *>(p); }, false);
+    if (record_extract_fields(ri, rec, *fl)) {
+        size = add_len_checked(size, 4, err);   /* field count */
+        for (size_t i = 0; i < fl->names.size() && !*err; i++) {
+            size = bstr_size_e(flags, size, &fl->names[i], err);
+            size = variant_size_d(flags, size, &fl->vals[i], depth + 1, err);
+        }
+    } else {
+        size = add_len_checked(size, 4ull + (uint64_t)rec_size, err);
+    }
+    fl_u.end();
+    delete fl;
+    return size;
+}
+
+static void record_payload_marshal(ULONG *flags, WireWrite &ww, IRecordInfo *ri, void *rec, ULONG rec_size)
+{
+    if (ww.failed) return;
+    if (ww.depth >= MAX_WIRE_DEPTH) { ww.fail(RPC_X_BAD_STUB_DATA); return; }
+    if (!ww.align(3)) return;
+    if (!rec) { ww.put<DWORD>(0u); return; }
+    if (rec_size && !tt_mem_readable(rec, rec_size)) { ww.fail(STATUS_ACCESS_VIOLATION_); return; }
+    auto *fl = new (std::nothrow) RecFieldList();
+    if (!fl) { ww.fail(RPC_X_NO_MEMORY); return; }
+    tt::UnwindUndo fl_u(fl, [](void *p) { delete static_cast<RecFieldList *>(p); }, false);
+    if (record_extract_fields(ri, rec, *fl)) {
+        if (ww.put<DWORD>(1u) && ww.put<DWORD>((DWORD)fl->names.size())) {
+            ww.depth++;
+            for (size_t i = 0; i < fl->names.size() && !ww.failed; i++) {
+                bstr_marshal_w(ww, &fl->names[i]);
+                variant_marshal_w(flags, ww, &fl->vals[i]);
+            }
+            ww.depth--;
+        }
+    } else {
+        if (ww.put<DWORD>(2u) && ww.put<DWORD>(rec_size))
+            ww.write(rec, rec_size);
+    }
+    fl_u.end();
+    delete fl;
+}
+
+static void record_payload_unmarshal_into(ULONG *flags, Wire &w, IRecordInfo *ri, void *dst_rec, ULONG rec_size, DWORD pmode)
+{
+    if (pmode == 1u) {
+        DWORD nf = 0;
+        if (!w.get(nf)) return;
+        if (!tt_probe_com_slots(ri, { 12 })) { w.fail(RPC_X_BAD_STUB_DATA); return; }
+        w.depth++;
+        for (DWORD i = 0; i < nf && !w.failed; i++) {
+            struct FieldPair { BSTR name = nullptr; VARIANT val{}; } *fp = new (std::nothrow) FieldPair();
+            if (!fp) { w.fail(RPC_X_NO_MEMORY); break; }
+            tt_VariantInit(&fp->val);
+            tt::UnwindUndo fp_u(fp, [](void *p) {
+                auto *q = static_cast<FieldPair *>(p);
+                tt_VariantClear(&q->val);
+                if (q->name) tt_SysFreeString(q->name);
+                delete q;
+            }, false);
+            bstr_unmarshal_w(w, &fp->name);
+            if (!w.failed) variant_unmarshal_w(flags, w, &fp->val);
+            if (!w.failed) {
+                HRESULT phr;
+                { tt::AppCall app; phr = ri->PutField(4 /* INVOKE_PROPERTYPUT */, dst_rec, fp->name, &fp->val); }
+                if (phr < 0) w.fail((DWORD)phr);
+            }
+            fp_u.end();
+            tt_VariantClear(&fp->val);
+            if (fp->name) tt_SysFreeString(fp->name);
+            delete fp;
+        }
+        w.depth--;
+    } else if (pmode == 2u) {
+        DWORD raw_len = 0;
+        if (!w.get(raw_len)) return;
+        if (raw_len != rec_size) { w.fail(RPC_X_BAD_STUB_DATA); return; }
+        if (!w.need(raw_len)) return;
+        if (raw_len && !tt_poke_copy(dst_rec, w.p, raw_len)) { w.fail(STATUS_ACCESS_VIOLATION_); return; }
+        w.p += raw_len;
+    } else {
+        w.fail(RPC_S_INVALID_TAG);
+    }
+}
 
 /* an interface pointer in a VARIANT or an array: a non-zero 32-bit referent ID (0 for null), then the MInterfacePointer */
 static ULONG iface_size_e(ULONG *flags, ULONG start, const GUID &iid, tt::IUnknown *unk, DWORD *err)
@@ -557,12 +807,21 @@ static ULONG safearray_size_d(ULONG *flags, ULONG start, SAFEARRAY **psa, int de
     ULONG cb_el = sa->cbElements;
     VARTYPE vt;
     SfType t = sf_type(sa, &vt);
-    if (t == SF_ERROR || t == SF_RECORD) { *err = t == SF_RECORD ? RPC_S_CANNOT_SUPPORT : (DWORD)DISP_E_BADVARTYPE; return size; }
+    if (t == SF_ERROR) { *err = (DWORD)DISP_E_BADVARTYPE; return size; }
     ULONG cells = 0;
     if (!cell_count_checked(sa, dims, &cells)) { *err = RPC_S_INVALID_BOUND; return size; }
-    uint64_t hdr = (4 + 2 * 2 + 2 * 4) + (4 + 4 + 4) + (t == SF_HAVEIID ? sizeof(GUID) : 0) + (uint64_t)sizeof(SAFEARRAYBOUND) * dims + 4;
+    IRecordInfo *ri = nullptr;
+    RecInfoDesc ri_desc{};
+    tt::UnwindUndo ri_u(&ri, [](void *p) { tt::com_release_safe(*static_cast<IRecordInfo **>(p)); }, false);
+    if (t == SF_RECORD) {
+        HRESULT rhr = api<getri_t>("oleaut32", "SafeArrayGetRecordInfo")(sa, &ri);
+        if (rhr < 0 || !ri) { *err = RPC_X_NULL_REF_POINTER; return size; }
+    }
+    uint64_t hdr = (4 + 2 * 2 + 2 * 4) + (4 + 4 + 4) + (t == SF_HAVEIID ? sizeof(GUID) : 0);
     size = add_len_checked(size, hdr, err);
-    if (*err || !pv) return size;
+    if (t == SF_RECORD && !*err) size = recinfo_wire_size(flags, size, ri, ri_desc, err);
+    size = add_len_checked(size, (uint64_t)sizeof(SAFEARRAYBOUND) * dims + 4, err);
+    if (*err || !pv) { ri_u.end(); tt::com_release_safe(ri); return size; }
     switch (t) {
     case SF_BSTR: {
         uint64_t need = 0;
@@ -602,6 +861,14 @@ static ULONG safearray_size_d(ULONG *flags, ULONG start, SAFEARRAY **psa, int de
         }
         break;
     }
+    case SF_RECORD: {
+        uint64_t need = 0;
+        if (__builtin_mul_overflow((uint64_t)cells, (uint64_t)cb_el, &need) || need > SIZE_MAX) { *err = RPC_S_INVALID_BOUND; break; }
+        if (need && !tt_mem_readable(pv, (size_t)need)) { *err = STATUS_ACCESS_VIOLATION_; break; }
+        for (ULONG i = 0; i < cells && !*err; i++)
+            size = record_payload_size(flags, size, ri, (uint8_t *)pv + (size_t)i * cb_el, cb_el, depth + 1, err);
+        break;
+    }
     case SF_I8: size = align_len_checked(size, 7, err); [[fallthrough]];
     default: {
         uint64_t b = 0;
@@ -611,6 +878,8 @@ static ULONG safearray_size_d(ULONG *flags, ULONG start, SAFEARRAY **psa, int de
         break;
     }
     }
+    ri_u.end();
+    tt::com_release_safe(ri);
     return size;
 }
 extern "C" WINAPI ULONG tt_LPSAFEARRAY_UserSize(ULONG *flags, ULONG start, SAFEARRAY **psa)
@@ -646,24 +915,34 @@ static void safearray_marshal_w(ULONG *flags, WireWrite &ww, SAFEARRAY **psa, co
     void *pv = sa->pvData;
     VARTYPE vt;
     SfType t = sf_type(sa, &vt);
-    if (t == SF_ERROR || t == SF_RECORD) { ww.fail(t == SF_RECORD ? RPC_S_CANNOT_SUPPORT : (DWORD)DISP_E_BADVARTYPE); return; }
+    if (t == SF_ERROR) { ww.fail((DWORD)DISP_E_BADVARTYPE); return; }
     ULONG cells = 0;
     if (!cell_count_checked(sa, dims, &cells)) { ww.fail(RPC_S_INVALID_BOUND); return; }
+    IRecordInfo *ri = nullptr;
+    RecInfoDesc ri_desc{};
+    tt::UnwindUndo ri_u(&ri, [](void *p) { tt::com_release_safe(*static_cast<IRecordInfo **>(p)); }, false);
+    if (t == SF_RECORD) {
+        HRESULT rhr = api<getri_t>("oleaut32", "SafeArrayGetRecordInfo")(sa, &ri);
+        if (rhr < 0 || !ri) { ww.fail(RPC_X_NULL_REF_POINTER); return; }
+        DWORD ierr = 0;
+        if (!recinfo_inspect(ri, ri_desc, &ierr)) { ri_u.end(); tt::com_release_safe(ri); ww.fail(ierr); return; }
+    }
     GUID iid = t == SF_DISPATCH ? IID_IDispatch_ : IID_IUnknown;
     if (t == SF_HAVEIID) api<getiid_t>("oleaut32", "SafeArrayGetIID")(sa, &iid);
     bool have_vt = !(feat & FADF_HAVEIID) && api<getvt_t>("oleaut32", "SafeArrayGetVartype")(sa, &vt) >= 0;
     DWORD wire_el = elem_wire_size(cb_el, t);
     if (!ww.put<DWORD>(dims) || !ww.put<USHORT>(dims) || !ww.put<USHORT>(feat) ||
         !ww.put<DWORD>(wire_el) || !ww.put<DWORD>((USHORT)locks | (DWORD)(have_vt ? vt : 0) << 16) ||
-        !ww.put<DWORD>(t) || !ww.put<DWORD>(cells) || !ww.put<DWORD>(pv ? 2u : 0u)) return;
-    if (t == SF_HAVEIID && !ww.put<GUID>(iid)) return;
+        !ww.put<DWORD>(t) || !ww.put<DWORD>(cells) || !ww.put<DWORD>(pv ? 2u : 0u)) { ri_u.end(); tt::com_release_safe(ri); return; }
+    if (t == SF_HAVEIID && !ww.put<GUID>(iid)) { ri_u.end(); tt::com_release_safe(ri); return; }
+    if (t == SF_RECORD) { recinfo_marshal_w(flags, ww, ri, ri_desc); if (ww.failed) { ri_u.end(); tt::com_release_safe(ri); return; } }
     for (int i = dims - 1; i >= 0; i--) {
         SAFEARRAYBOUND b{};
-        if (!tt_peek_copy(&b, &sa->rgsabound[i], sizeof(b))) { ww.fail(STATUS_ACCESS_VIOLATION_); return; }
-        if (!ww.put<SAFEARRAYBOUND>(b)) return;   /* first dimension first on the wire */
+        if (!tt_peek_copy(&b, &sa->rgsabound[i], sizeof(b))) { ri_u.end(); tt::com_release_safe(ri); ww.fail(STATUS_ACCESS_VIOLATION_); return; }
+        if (!ww.put<SAFEARRAYBOUND>(b)) { ri_u.end(); tt::com_release_safe(ri); return; }   /* first dimension first on the wire */
     }
-    if (!ww.put<DWORD>(cells)) return;
-    if (!pv) return;
+    if (!ww.put<DWORD>(cells)) { ri_u.end(); tt::com_release_safe(ri); return; }
+    if (!pv) { ri_u.end(); tt::com_release_safe(ri); return; }
     ww.depth++;
     switch (t) {
     case SF_BSTR: {
@@ -705,6 +984,17 @@ static void safearray_marshal_w(ULONG *flags, WireWrite &ww, SAFEARRAY **psa, co
         }
         break;
     }
+    case SF_RECORD: {
+        uint64_t total = 0;
+        if (__builtin_mul_overflow((uint64_t)cells, (uint64_t)cb_el, &total) || total > SIZE_MAX) {
+            ww.fail(RPC_S_INVALID_BOUND);
+            break;
+        }
+        if (total && !tt_mem_readable(pv, (size_t)total)) { ww.fail(STATUS_ACCESS_VIOLATION_); break; }
+        for (ULONG i = 0; i < cells && !ww.failed; i++)
+            record_payload_marshal(flags, ww, ri, (uint8_t *)pv + (size_t)i * cb_el, cb_el);
+        break;
+    }
     case SF_I8: if (!ww.align(7)) break; [[fallthrough]];
     default: {
         uint64_t total = 0;
@@ -718,6 +1008,8 @@ static void safearray_marshal_w(ULONG *flags, WireWrite &ww, SAFEARRAY **psa, co
     }
     }
     ww.depth--;
+    ri_u.end();
+    tt::com_release_safe(ri);
 }
 extern "C" WINAPI unsigned char *tt_LPSAFEARRAY_UserMarshal(ULONG *flags, unsigned char *buf, SAFEARRAY **psa)
 {
@@ -761,34 +1053,53 @@ static void safearray_unmarshal_w(ULONG *flags, Wire &w, SAFEARRAY **psa, const 
         !w.get(t_raw) || !w.get(cells) || !w.get(data_ptr)) return;
     SfType t = (SfType)t_raw;
     if (dims != wdims || !dims || dims > 64) { w.fail(RPC_S_INVALID_BOUND); return; }
-    if (t != SF_I1 && t != SF_I2 && t != SF_I4 && t != SF_I8 && t != SF_BSTR && t != SF_UNKNOWN && t != SF_DISPATCH && t != SF_VARIANT && t != SF_HAVEIID) {
+    if (t != SF_I1 && t != SF_I2 && t != SF_I4 && t != SF_I8 && t != SF_BSTR && t != SF_UNKNOWN && t != SF_DISPATCH && t != SF_VARIANT && t != SF_HAVEIID && t != SF_RECORD) {
         w.fail(RPC_S_INVALID_TAG);
         return;
     }
     GUID iid = t == SF_DISPATCH ? IID_IDispatch_ : IID_IUnknown;
     if (t == SF_HAVEIID && !w.get(iid)) return;
+    IRecordInfo *ri = nullptr;
+    tt::UnwindUndo ri_u(&ri, [](void *p) { tt::com_release_safe(*static_cast<IRecordInfo **>(p)); }, false);
+    if (t == SF_RECORD) {
+        recinfo_unmarshal_w(flags, w, &ri);
+        if (w.failed || !ri) return;
+        ULONG ri_sz = 0;
+        HRESULT shr = E_FAIL;
+        if (tt_probe_com_slots(ri, { 8 })) { tt::AppCall app; shr = ri->GetSize(&ri_sz); }
+        if (shr < 0 || ri_sz != wire_elem) {
+            ri_u.end();
+            tt::com_release_safe(ri);
+            w.fail(RPC_X_BAD_STUB_DATA);
+            return;
+        }
+    }
     SAFEARRAYBOUND bounds[64];
     uint64_t expected = 1;
     for (DWORD i = 0; i < dims; i++) {
         SAFEARRAYBOUND b;
-        if (!w.get(b)) return;
+        if (!w.get(b)) { ri_u.end(); tt::com_release_safe(ri); return; }
         bounds[dims - 1 - i] = b;   /* back to storage order */
         if (!b.cElements) expected = 0;
         else if (expected && (__builtin_mul_overflow(expected, (uint64_t)b.cElements, &expected) || expected > 0xFFFFFFFFull)) {
+            ri_u.end();
+            tt::com_release_safe(ri);
             w.fail(RPC_S_INVALID_BOUND);
             return;
         }
     }
     DWORD conf = 0;
-    if (!w.get(conf)) return;
-    if (conf != cells || expected != cells) { w.fail(RPC_S_INVALID_BOUND); return; }
+    if (!w.get(conf)) { ri_u.end(); tt::com_release_safe(ri); return; }
+    if (conf != cells || expected != cells) { ri_u.end(); tt::com_release_safe(ri); w.fail(RPC_S_INVALID_BOUND); return; }
     if (t == SF_I1 || t == SF_I2 || t == SF_I4 || t == SF_I8) {
         DWORD expect_el = t == SF_I1 ? 1u : t == SF_I2 ? 2u : t == SF_I4 ? 4u : 8u;
-        if (wire_elem != expect_el) { w.fail(RPC_X_BAD_STUB_DATA); return; }
+        if (wire_elem != expect_el) { ri_u.end(); tt::com_release_safe(ri); w.fail(RPC_X_BAD_STUB_DATA); return; }
     }
     uint64_t mem_bytes = 0;
     if (__builtin_mul_overflow((uint64_t)cells, (uint64_t)elem_mem_size(wire_elem, t), &mem_bytes) ||
         mem_bytes > SIZE_MAX) {
+        ri_u.end();
+        tt::com_release_safe(ri);
         w.fail(RPC_X_BAD_STUB_DATA);
         return;
     }
@@ -797,6 +1108,7 @@ static void safearray_unmarshal_w(ULONG *flags, Wire &w, SAFEARRAY **psa, const 
             uint64_t need_bytes = 0;
             if (__builtin_mul_overflow((uint64_t)cells, (uint64_t)wire_elem, &need_bytes) ||
                 need_bytes > 0xFFFFFFFFull || need_bytes > SIZE_MAX) {
+                ri_u.end(); tt::com_release_safe(ri);
                 w.fail(RPC_X_BAD_STUB_DATA);
                 return;
             }
@@ -804,6 +1116,7 @@ static void safearray_unmarshal_w(ULONG *flags, Wire &w, SAFEARRAY **psa, const 
             if (p0 < w.p || (w.end ? (p0 > w.end || (uint64_t)(w.end - p0) < need_bytes)
                                    : (need_bytes > (~(uintptr_t)0) - (uintptr_t)p0)) ||
                 (need_bytes && !tt_mem_readable(p0, (size_t)need_bytes))) {
+                ri_u.end(); tt::com_release_safe(ri);
                 w.fail(RPC_X_BAD_STUB_DATA);
                 return;
             }
@@ -814,25 +1127,27 @@ static void safearray_unmarshal_w(ULONG *flags, Wire &w, SAFEARRAY **psa, const 
                 (w.end ? min_bytes > (uint64_t)(w.end - w.p)
                        : min_bytes > (~(uintptr_t)0) - (uintptr_t)w.p) ||
                 (min_bytes && !tt_mem_readable(w.p, (size_t)min_bytes))) {
+                ri_u.end(); tt::com_release_safe(ri);
                 w.fail(RPC_X_BAD_STUB_DATA);
                 return;
             }
         }
     }
     VARTYPE vt = (VARTYPE)(locks >> 16);
-    if (vt && !vt_matches_sf(vt, t)) { w.fail(RPC_S_INVALID_TAG); return; }
+    if (vt && !vt_matches_sf(vt, t)) { ri_u.end(); tt::com_release_safe(ri); w.fail(RPC_S_INVALID_TAG); return; }
     if (!vt) {
         if (t == SF_HAVEIID) vt = (features & FADF_DISPATCH) ? VT_DISPATCH : VT_UNKNOWN;
         else if (t == SF_UNKNOWN) vt = VT_UNKNOWN;
         else if (t == SF_DISPATCH) vt = VT_DISPATCH;
         else if (t == SF_BSTR) vt = VT_BSTR;
         else if (t == SF_VARIANT) vt = VT_VARIANT;
+        else if (t == SF_RECORD) vt = VT_RECORD;
     }
     constexpr USHORT TYPE_FLAGS = FADF_BSTR | FADF_UNKNOWN | FADF_DISPATCH | FADF_VARIANT | FADF_HAVEIID | FADF_HAVEVARTYPE | FADF_RECORD;
     SAFEARRAY *sa = nullptr;
     bool reused = false;
     USHORT old_dims = 0;
-    if (old_sa && probe_safearray_desc(old_sa, true, &old_dims) &&
+    if (old_sa && t != SF_RECORD && probe_safearray_desc(old_sa, true, &old_dims) &&
         (old_sa->fFeatures & FADF_STATIC) && !(old_sa->fFeatures & FADF_RECORD) &&
         old_dims == dims && old_sa->pvData && old_sa->cLocks == 0) {
         ULONG old_cells = 0;
@@ -877,20 +1192,21 @@ static void safearray_unmarshal_w(ULONG *flags, Wire &w, SAFEARRAY **psa, const 
     if (!reused) {
         if (old_sa) {
             HRESULT dhr = api<sa_t>("oleaut32", "SafeArrayDestroy")(old_sa);
-            if (dhr < 0) { w.fail((DWORD)dhr); return; }
+            if (dhr < 0) { ri_u.end(); tt::com_release_safe(ri); w.fail((DWORD)dhr); return; }
             SAFEARRAY *z = nullptr;
-            if (!tt_poke_copy(psa, &z, sizeof(z))) { w.fail(STATUS_ACCESS_VIOLATION_); return; }
+            if (!tt_poke_copy(psa, &z, sizeof(z))) { ri_u.end(); tt::com_release_safe(ri); w.fail(STATUS_ACCESS_VIOLATION_); return; }
         }
         if (vt) {
             SAFEARRAYBOUND natural[64];   /* SafeArrayCreateEx takes the first dimension first */
             for (DWORD i = 0; i < dims; i++) natural[i] = bounds[dims - 1 - i];
-            sa = api<createex_t>("oleaut32", "SafeArrayCreateEx")(vt, dims, natural, t == SF_HAVEIID ? (void *)&iid : nullptr);
+            void *extra = t == SF_HAVEIID ? (void *)&iid : (t == SF_RECORD ? (void *)ri : nullptr);
+            sa = api<createex_t>("oleaut32", "SafeArrayCreateEx")(vt, dims, natural, extra);
         } else if (api<allocdesc_t>("oleaut32", "SafeArrayAllocDescriptor")(dims, &sa) >= 0) {
             memcpy(sa->rgsabound, bounds, sizeof(SAFEARRAYBOUND) * dims);
             sa->cbElements = elem_mem_size(wire_elem, t);
             if (api<sa_t>("oleaut32", "SafeArrayAllocData")(sa) < 0) { api<sa_t>("oleaut32", "SafeArrayDestroyDescriptor")(sa); sa = nullptr; }
         }
-        if (!sa) { w.fail(RPC_X_NO_MEMORY); return; }
+        if (!sa) { ri_u.end(); tt::com_release_safe(ri); w.fail(RPC_X_NO_MEMORY); return; }
         sa->fFeatures = (USHORT)((sa->fFeatures & (AUTOSET | TYPE_FLAGS)) | (features & ~(NO_COPY | TYPE_FLAGS)));
         if (t == SF_HAVEIID) {
             sa->fFeatures |= FADF_HAVEIID;
@@ -901,17 +1217,19 @@ static void safearray_unmarshal_w(ULONG *flags, Wire &w, SAFEARRAY **psa, const 
     bool bad_elem = sa->cbElements != elem_mem_size(wire_elem, t);
     if (bad_elem || !cell_count_checked(sa, (USHORT)dims, &actual_cells) || actual_cells != cells) {
         if (!reused) api<sa_t>("oleaut32", "SafeArrayDestroy")(sa);
+        ri_u.end(); tt::com_release_safe(ri);
         w.fail(bad_elem ? RPC_X_BAD_STUB_DATA : RPC_S_INVALID_BOUND);
         return;
     }
     if (!tt_poke_copy(psa, &sa, sizeof(sa))) {
         if (!reused) api<sa_t>("oleaut32", "SafeArrayDestroy")(sa);
+        ri_u.end(); tt::com_release_safe(ri);
         w.fail(STATUS_ACCESS_VIOLATION_);
         return;
     }
-    if (!data_ptr) return;
+    if (!data_ptr) { ri_u.end(); tt::com_release_safe(ri); return; }
     void *pv = sa->pvData;
-    if (mem_bytes && (!pv || !tt_mem_writable(pv, (size_t)mem_bytes))) { w.fail(STATUS_ACCESS_VIOLATION_); return; }
+    if (mem_bytes && (!pv || !tt_mem_writable(pv, (size_t)mem_bytes))) { ri_u.end(); tt::com_release_safe(ri); w.fail(STATUS_ACCESS_VIOLATION_); return; }
     w.depth++;
     switch (t) {
     case SF_BSTR: {
@@ -949,6 +1267,16 @@ static void safearray_unmarshal_w(ULONG *flags, Wire &w, SAFEARRAY **psa, const 
         }
         break;
     }
+    case SF_RECORD: {
+        for (DWORD i = 0; i < cells && !w.failed; i++) {
+            if (!w.align(3)) break;
+            DWORD pmode = 0;
+            if (!w.get(pmode)) break;
+            if (pmode == 0u) continue;
+            record_payload_unmarshal_into(flags, w, ri, (uint8_t *)pv + (size_t)i * sa->cbElements, sa->cbElements, pmode);
+        }
+        break;
+    }
     case SF_I8: if (!w.align(7)) break; [[fallthrough]];
     default: {
         uint64_t total = (uint64_t)cells * sa->cbElements;
@@ -960,6 +1288,8 @@ static void safearray_unmarshal_w(ULONG *flags, Wire &w, SAFEARRAY **psa, const 
     }
     }
     w.depth--;
+    ri_u.end();
+    tt::com_release_safe(ri);
 }
 extern "C" WINAPI unsigned char *tt_LPSAFEARRAY_UserUnmarshal(ULONG *flags, unsigned char *buf, SAFEARRAY **psa)
 {
@@ -1030,13 +1360,12 @@ bool vt_supported(VARTYPE vt)
 {
     VARTYPE base = vt & VT_TYPEMASK;
     if (vt & ~(VT_TYPEMASK | VT_BYREF | VT_ARRAY)) return false;
-    if (base == VT_RECORD) return false;
     if (vt & VT_ARRAY) return true;
     switch (base) {
     case VT_EMPTY: case VT_NULL: return (vt & VT_BYREF) == 0;
     case VT_I1: case VT_UI1: case VT_I2: case VT_UI2: case VT_BOOL: case VT_I4: case VT_UI4: case VT_HRESULT:
     case VT_INT: case VT_UINT: case VT_R4: case VT_ERROR: case VT_I8: case VT_UI8: case VT_R8: case VT_DATE: case VT_CY: case VT_DECIMAL:
-    case VT_BSTR: case VT_UNKNOWN: case VT_DISPATCH: return true;
+    case VT_BSTR: case VT_UNKNOWN: case VT_DISPATCH: case VT_RECORD: return true;
     case VT_VARIANT: return (vt & VT_BYREF) != 0;
     default: return false;
     }
@@ -1051,12 +1380,16 @@ static ULONG variant_size_d(ULONG *flags, ULONG start, VARIANT *v, int depth, DW
     VARIANT sv{};
     if (!tt_peek_copy(&sv, v, sizeof(sv))) { *err = STATUS_ACCESS_VIOLATION_; return start; }
     VARTYPE vt = sv.vt;
-    if (!vt_supported(vt)) { *err = vt == VT_RECORD || (vt & VT_TYPEMASK) == VT_RECORD ? RPC_S_CANNOT_SUPPORT : (DWORD)DISP_E_BADVARTYPE; return start; }
+    if ((vt & VT_BYREF) && !sv.byref) { *err = RPC_X_NULL_REF_POINTER; return start; }
+    if (!vt_supported(vt)) { *err = (DWORD)DISP_E_BADVARTYPE; return start; }
+    if (!(vt & VT_ARRAY) && (vt & VT_TYPEMASK) == VT_RECORD && !sv.rec.pRecInfo) {
+        *err = RPC_X_NULL_REF_POINTER;
+        return start;
+    }
     if (vt & VT_BYREF) {
-        if (!sv.byref) { *err = RPC_X_NULL_REF_POINTER; return start; }
         VARTYPE base = vt & VT_TYPEMASK;
         size_t need_byref = ((vt & VT_ARRAY) || base == VT_BSTR || base == VT_UNKNOWN || base == VT_DISPATCH)
-                                ? sizeof(void *) : (base == VT_VARIANT ? sizeof(VARIANT) : type_size(vt));
+                                ? sizeof(void *) : (base == VT_VARIANT ? sizeof(VARIANT) : (base == VT_RECORD ? 0u : type_size(vt)));
         if (need_byref && !tt_mem_readable(sv.byref, need_byref)) { *err = STATUS_ACCESS_VIOLATION_; return start; }
     }
     ULONG size = add_len_checked(align_len_checked(start, 7, err), VARIANT_WIRE_HEADER, err);
@@ -1081,6 +1414,14 @@ static ULONG variant_size_d(ULONG *flags, ULONG start, VARIANT *v, int depth, DW
         if (!tt_peek_copy(&u, sv.byref, sizeof(u))) { *err = STATUS_ACCESS_VIOLATION_; return start; }
         return iface_size_e(flags, size, IID_IDispatch_, u, err);
     }
+    case VT_RECORD:
+    case VT_RECORD | VT_BYREF: {
+        IRecordInfo *ri = static_cast<IRecordInfo *>(sv.rec.pRecInfo);
+        RecInfoDesc desc{};
+        size = recinfo_wire_size(flags, size, ri, desc, err);
+        if (!*err) size = record_payload_size(flags, size, ri, sv.rec.pvRecord, desc.rec_size, depth + 1, err);
+        return size;
+    }
     default: return size;
     }
 }
@@ -1100,9 +1441,10 @@ static void variant_marshal_w(ULONG *flags, WireWrite &ww, VARIANT *v)
     VARIANT sv{};
     if (!tt_peek_copy(&sv, v, sizeof(sv))) { ww.fail(STATUS_ACCESS_VIOLATION_); return; }
     VARTYPE vt = sv.vt;
-    if (!ww.align(7)) return;
-    if (!vt_supported(vt)) { ww.fail((vt & VT_TYPEMASK) == VT_RECORD ? RPC_S_CANNOT_SUPPORT : (DWORD)DISP_E_BADVARTYPE); return; }
     if ((vt & VT_BYREF) && !sv.byref) { ww.fail(RPC_X_NULL_REF_POINTER); return; }
+    if (!vt_supported(vt)) { ww.fail((DWORD)DISP_E_BADVARTYPE); return; }
+    if (!(vt & VT_ARRAY) && (vt & VT_TYPEMASK) == VT_RECORD && !sv.rec.pRecInfo) { ww.fail(RPC_X_NULL_REF_POINTER); return; }
+    if (!ww.align(7)) return;
     unsigned char *start = ww.p;
     if (!ww.put<DWORD>(0) || !ww.put<DWORD>(0) || !ww.put<USHORT>(vt) || !ww.put<USHORT>(sv.wReserved1) ||
         !ww.put<USHORT>(sv.wReserved2) || !ww.put<USHORT>(sv.wReserved3) ||
@@ -1152,6 +1494,16 @@ static void variant_marshal_w(ULONG *flags, WireWrite &ww, VARIANT *v)
         iface_marshal_w(flags, ww, IID_IDispatch_, u);
         break;
     }
+    case VT_RECORD:
+    case VT_RECORD | VT_BYREF: {
+        IRecordInfo *ri = static_cast<IRecordInfo *>(sv.rec.pRecInfo);
+        RecInfoDesc desc{};
+        DWORD ierr = 0;
+        if (!recinfo_inspect(ri, desc, &ierr)) { ww.fail(ierr); break; }
+        recinfo_marshal_w(flags, ww, ri, desc);
+        if (!ww.failed) record_payload_marshal(flags, ww, ri, sv.rec.pvRecord, desc.rec_size);
+        break;
+    }
     }
     ww.depth--;
     if (ww.failed) return;
@@ -1184,6 +1536,136 @@ static void variant_unmarshal_w(ULONG *flags, Wire &w, VARIANT *v)
     if (!vt_supported(vt) || arm != (vt & VT_ARRAY ? (DWORD)(vt & ~VT_TYPEMASK) : vt)) { w.fail(RPC_S_INVALID_TAG); return; }
     ULONG size = type_size(vt);
     if (!w.align(type_align(vt))) return;
+    if (vt == VT_RECORD || vt == (VT_RECORD | VT_BYREF)) {
+        if (vt & VT_BYREF) {
+            DWORD byref_sz = 0;
+            if (!w.get(byref_sz)) return;
+            if (byref_sz != 4u) { w.fail(RPC_X_BAD_STUB_DATA); return; }
+        }
+        IRecordInfo *ri = nullptr;
+        recinfo_unmarshal_w(flags, w, &ri);
+        if (w.failed || !ri) return;
+        tt::UnwindUndo ri_u(ri, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); }, false);
+        ULONG rec_size = 0;
+        HRESULT shr = E_FAIL;
+        if (tt_probe_com_slots(ri, { 8 })) { tt::AppCall app; shr = ri->GetSize(&rec_size); }
+        if (shr < 0) { ri_u.end(); tt::com_release_safe(ri); w.fail((DWORD)shr); return; }
+        if (!w.align(3)) { ri_u.end(); tt::com_release_safe(ri); return; }
+        DWORD pmode = 0;
+        if (!w.get(pmode)) { ri_u.end(); tt::com_release_safe(ri); return; }
+        void *dst_rec = nullptr;
+        bool alloc_byref = false;
+        bool reused_byref = false;
+        if (vt == (VT_RECORD | VT_BYREF)) {
+            bool can_reuse = false;
+            if (v->vt == vt && v->rec.pvRecord && v->rec.pRecInfo &&
+                tt_mem_writable(v->rec.pvRecord, rec_size ? rec_size : 1)) {
+                IRecordInfo *old_ri_p = static_cast<IRecordInfo *>(v->rec.pRecInfo);
+                if (old_ri_p == ri) {
+                    can_reuse = true;
+                } else {
+                    ULONG old_sz = 0;
+                    GUID old_g{}, new_g{};
+                    HRESULT ghr1 = E_FAIL, ghr2 = E_FAIL, szhr = E_FAIL;
+                    if (tt_probe_com_slots(old_ri_p, { 6, 8 }) && tt_probe_com_slots(ri, { 6 })) {
+                        tt::AppCall app;
+                        ghr1 = old_ri_p->GetGuid(&old_g);
+                        ghr2 = ri->GetGuid(&new_g);
+                        szhr = old_ri_p->GetSize(&old_sz);
+                    }
+                    if (ghr1 >= 0 && ghr2 >= 0 && szhr >= 0 && old_g == new_g && old_sz >= rec_size)
+                        can_reuse = true;
+                }
+            }
+            tt::IUnknown *old_ri = nullptr;
+            if (can_reuse) {
+                dst_rec = v->rec.pvRecord;
+                reused_byref = true;
+                old_ri = v->rec.pRecInfo;
+                if (tt_probe_com_slots(v->rec.pRecInfo, { 4 })) {
+                    tt::AppCall app;
+                    static_cast<IRecordInfo *>(v->rec.pRecInfo)->RecordClear(dst_rec);
+                }
+            } else {
+                tt::IUnknown *prev_ri = (v->vt == vt) ? v->rec.pRecInfo : nullptr;
+                bool prev_ri_freed = false;
+                variant_free_d(flags, v, w.depth, &prev_ri_freed);
+                if (prev_ri && !prev_ri_freed) old_ri = prev_ri;
+                dst_rec = byref_alloc(rec_size);
+                if (!dst_rec) {
+                    if (old_ri) tt::com_release_safe(old_ri);
+                    ri_u.end(); tt::com_release_safe(ri); w.fail(RPC_X_NO_MEMORY); return;
+                }
+                alloc_byref = true;
+            }
+            struct ByrefRecGuard { IRecordInfo *ri; void *rec; bool active; tt::IUnknown *old_ri; };
+            ByrefRecGuard brg{ ri, dst_rec, alloc_byref, reused_byref ? nullptr : old_ri };
+            tt::UnwindUndo br_u(&brg, [](void *p) {
+                auto *g = static_cast<ByrefRecGuard *>(p);
+                if (g->active && byref_take(g->rec)) {
+                    if (tt_probe_com_slots(g->ri, { 4 })) { tt::AppCall app; g->ri->RecordClear(g->rec); }
+                    tt_heap_free(g->rec);
+                }
+                if (g->old_ri) tt::com_release_safe(g->old_ri);
+            }, false);
+            if (pmode != 0u) {
+                record_payload_unmarshal_into(flags, w, ri, dst_rec, rec_size, pmode);
+                if (w.failed) {
+                    br_u.end();
+                    if (alloc_byref && byref_take(dst_rec)) {
+                        if (tt_probe_com_slots(ri, { 4 })) { tt::AppCall app; ri->RecordClear(dst_rec); }
+                        tt_heap_free(dst_rec);
+                    } else if (reused_byref && tt_probe_com_slots(ri, { 4 })) {
+                        tt::AppCall app;
+                        ri->RecordClear(dst_rec);
+                    }
+                    if (!reused_byref && old_ri) tt::com_release_safe(old_ri);
+                    ri_u.end();
+                    tt::com_release_safe(ri);
+                    return;
+                }
+            }
+            br_u.end();
+            v->vt = vt;
+            v->wReserved1 = r1; v->wReserved2 = r2; v->wReserved3 = r3;
+            v->rec.pvRecord = dst_rec;
+            v->rec.pRecInfo = ri;
+            ri_u.end();
+            if (old_ri) tt::com_release_safe(old_ri);
+            return;
+        }
+        variant_free_d(flags, v, w.depth);
+        if (pmode != 0u) {
+            size_t alloc_sz = rec_size ? (size_t)rec_size : 1u;
+            dst_rec = tt_CoTaskMemAlloc(alloc_sz);
+            if (!dst_rec) { ri_u.end(); tt::com_release_safe(ri); w.fail(RPC_X_NO_MEMORY); return; }
+            memset(dst_rec, 0, alloc_sz);
+            struct ValRecGuard { IRecordInfo *ri; void *rec; };
+            ValRecGuard vrg{ ri, dst_rec };
+            tt::UnwindUndo vr_u(&vrg, [](void *p) {
+                auto *g = static_cast<ValRecGuard *>(p);
+                if (tt_probe_com_slots(g->ri, { 4 })) { tt::AppCall app; g->ri->RecordClear(g->rec); }
+                tt_CoTaskMemFree(g->rec);
+            }, false);
+            if (tt_probe_com_slots(ri, { 3 })) { tt::AppCall app; ri->RecordInit(dst_rec); }
+            record_payload_unmarshal_into(flags, w, ri, dst_rec, rec_size, pmode);
+            if (w.failed) {
+                vr_u.end();
+                if (tt_probe_com_slots(ri, { 4 })) { tt::AppCall app; ri->RecordClear(dst_rec); }
+                tt_CoTaskMemFree(dst_rec);
+                ri_u.end();
+                tt::com_release_safe(ri);
+                return;
+            }
+            vr_u.end();
+        }
+        v->vt = VT_RECORD;
+        v->wReserved1 = r1; v->wReserved2 = r2; v->wReserved3 = r3;
+        v->rec.pvRecord = dst_rec;
+        v->rec.pRecInfo = ri;
+        ri_u.end();
+        return;
+    }
     if (vt & VT_BYREF) {
         DWORD byref_sz = 0;
         if (!w.get(byref_sz)) return;
@@ -1240,11 +1722,13 @@ extern "C" WINAPI unsigned char *tt_VARIANT_UserUnmarshal(ULONG *flags, unsigned
     if (w.err) raise(w.err);
     return w.p;
 }
-static void variant_free_d(ULONG *flags, VARIANT *v, int depth)
+static void variant_free_d(ULONG *flags, VARIANT *v, int depth, bool *freed_byref_ri)
 {
+    if (freed_byref_ri) *freed_byref_ri = false;
     if (!v || depth >= MAX_WIRE_DEPTH || !tt_mem_writable(v, sizeof(VARIANT))) return;
     VARTYPE vt = v->vt;
     void *ref = vt & VT_BYREF ? v->byref : nullptr;
+    IRecordInfo *byref_ri = (vt == (VT_RECORD | VT_BYREF)) ? static_cast<IRecordInfo *>(v->rec.pRecInfo) : nullptr;
     tt_VariantClear(v);   /* clears values; by-reference contents are freed only if allocated by the unmarshaller */
     if (!ref || !byref_take(ref)) return;
     if (vt & VT_ARRAY) tt_LPSAFEARRAY_UserFree(flags, (SAFEARRAY **)ref);
@@ -1256,6 +1740,13 @@ static void variant_free_d(ULONG *flags, VARIANT *v, int depth)
         *(tt::IUnknown **)ref = nullptr;
         tt_heap_free(ref);
         tt::com_release_safe(old);
+        return;
+    }
+    case VT_RECORD | VT_BYREF: {
+        if (byref_ri && tt_probe_com_slots(byref_ri, { 4 })) { tt::AppCall app; byref_ri->RecordClear(ref); }
+        tt_heap_free(ref);
+        tt::com_release_safe(byref_ri);
+        if (freed_byref_ri) *freed_byref_ri = true;
         return;
     }
     }

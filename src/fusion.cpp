@@ -10,6 +10,7 @@
  * InstallCustomModule, NukeDownloadedCache).
  */
 #include "titania.h"
+#include "istream.h"
 #include "util/try_alloc.h"
 #include "util/code_ptr.h"
 #include "util/com_box.h"
@@ -262,6 +263,15 @@ struct IAssemblyEnum_ : tt::IUnknown {
     virtual HRESULT WINAPI Clone(IAssemblyEnum_ **ppEnum) = 0;
 };
 
+struct IAssembly_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetAssemblyNameDef(IAssemblyName_ **ppAssemblyName) = 0;
+    virtual HRESULT WINAPI GetNextAssemblyNameRef(DWORD nIndex, IAssemblyName_ **ppAssemblyName) = 0;
+    virtual HRESULT WINAPI GetNextAssemblyModule(DWORD nIndex, void **ppModImport) = 0;
+    virtual HRESULT WINAPI GetModuleByName(const WCHAR *szModuleName, void **ppModImport) = 0;
+    virtual HRESULT WINAPI GetManifestModulePath(WCHAR *szModulePath, DWORD *pccModulePath) = 0;
+    virtual HRESULT WINAPI GetAssemblyPath(WCHAR *szAssemblyPath, DWORD *pccAssemblyPath) = 0;
+};
+
 bool tt_host_protected(const WCHAR *dir);   /* shell_fileop.cpp */
 
 namespace {
@@ -282,6 +292,7 @@ TT_GUID(IID_IApplicationContext_,   0x7c23ff90, 0x33af, 0x11d3, 0x95, 0xda, 0x00
 TT_GUID(IID_IAssemblyCacheItem_,    0x9e3aaeb4, 0xd1cd, 0x11d2, 0xba, 0xb9, 0x00, 0xc0, 0x4f, 0x8e, 0xce, 0xae);
 TT_GUID(IID_IAssemblyCache_,        0xe707dcde, 0xd1cd, 0x11d2, 0xba, 0xb9, 0x00, 0xc0, 0x4f, 0x8e, 0xce, 0xae);
 TT_GUID(IID_IAssemblyEnum_,         0x21b8916c, 0xf28e, 0x11d2, 0xa4, 0x73, 0x00, 0xc0, 0x4f, 0x8e, 0xf4, 0x48);
+TT_GUID(IID_IAssembly_,             0xff08d7d4, 0x04c2, 0x11d3, 0x94, 0xaa, 0x00, 0xc0, 0x4f, 0xc3, 0x08, 0xff);
 /* Private internal IID used to safely recognize Titania's own AssemblyNameImpl objects. */
 TT_GUID(IID_TitaniaAsmNameInt_,     0x71a9f001, 0x3130, 0x4f55, 0x93, 0x13, 0x74, 0x69, 0x74, 0x61, 0x6e, 0x01);
 
@@ -1198,15 +1209,69 @@ class ApplicationContextImpl final : public tt::Com<ApplicationContextImpl, IApp
         ByteBuf data;
         DWORD flags = 0;
     };
+    struct KnownAsm {
+        NameRef name;
+        std::u16string url;
+    };
+    class KnownAssemblyImpl final : public tt::Com<KnownAssemblyImpl, IAssembly_> {
+        NameRef name_;
+        std::u16string url_;
+    public:
+        KnownAssemblyImpl(NameRef n, std::u16string u) : name_(std::move(n)), url_(std::move(u)) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+        {
+            return safe_qi(iid, out, static_cast<IAssembly_ *>(this), this, { &IID_IAssembly_ });
+        }
+        HRESULT WINAPI GetAssemblyNameDef(IAssemblyName_ **ppAssemblyName) override
+        {
+            if (!ppAssemblyName || !tt_mem_writable(ppAssemblyName, sizeof(void *))) return E_INVALIDARG;
+            IAssemblyName_ *p = name_ ? name_->p : nullptr;
+            if (!p || !com_slot_readable(p, 1)) { wr_ptr(ppAssemblyName, nullptr); return E_FAIL; }
+            { tt::AppCall app; p->AddRef(); }
+            if (!tt_poke_copy(ppAssemblyName, &p, sizeof p)) {
+                tt::com_release_safe(p);
+                return E_POINTER;
+            }
+            return S_OK;
+        }
+        HRESULT WINAPI GetNextAssemblyNameRef(DWORD, IAssemblyName_ **pp) override
+        {
+            if (pp && tt_mem_writable(pp, sizeof(void *))) wr_ptr(pp, nullptr);
+            return HR_NO_MORE_ITEMS;
+        }
+        HRESULT WINAPI GetNextAssemblyModule(DWORD, void **pp) override
+        {
+            if (pp && tt_mem_writable(pp, sizeof(void *))) wr_ptr(pp, nullptr);
+            return HR_NO_MORE_ITEMS;
+        }
+        HRESULT WINAPI GetModuleByName(const WCHAR *, void **pp) override
+        {
+            if (pp && tt_mem_writable(pp, sizeof(void *))) wr_ptr(pp, nullptr);
+            return HR_FILE_NOT_FOUND;
+        }
+        HRESULT WINAPI GetManifestModulePath(WCHAR *buf, DWORD *pcch) override
+        {
+            if (!pcch || !tt_mem_writable(pcch, sizeof(DWORD))) return E_INVALIDARG;
+            return write_u16_buf(buf, pcch, url_);
+        }
+        HRESULT WINAPI GetAssemblyPath(WCHAR *buf, DWORD *pcch) override
+        {
+            if (!pcch || !tt_mem_writable(pcch, sizeof(DWORD))) return E_INVALIDARG;
+            return write_u16_buf(buf, pcch, url_);
+        }
+    };
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     NameRef name_;
     std::vector<Entry> props_;
+    std::vector<KnownAsm> known_asms_;
 public:
     ApplicationContextImpl() = default;
     ~ApplicationContextImpl()
     {
         NameRef drop = std::move(name_);
+        std::vector<KnownAsm> drop_known = std::move(known_asms_);
         pthread_mutex_destroy(&lock_);
+        drop_known.clear();
         drop.reset();
     }
 
@@ -1371,9 +1436,64 @@ public:
     HRESULT WINAPI RegisterKnownAssembly(IAssemblyName_ *pName, const WCHAR *pwzAsmURL,
                                          void **ppAsmOut) override
     {
-        (void)pName; (void)pwzAsmURL;
-        if (ppAsmOut && tt_mem_writable(ppAsmOut, sizeof(void *))) wr_ptr(ppAsmOut, nullptr);
-        return E_NOTIMPL;
+        if (ppAsmOut) {
+            if (!tt_mem_writable(ppAsmOut, sizeof(void *))) return E_POINTER;
+            wr_ptr(ppAsmOut, nullptr);
+        }
+        if (!pName || !com_slot_readable(pName, 1) || !com_slot_readable(pName, 2)) return E_INVALIDARG;
+        std::u16string url;
+        if (!pwzAsmURL || !tt_read_guest_wstr(pwzAsmURL, url) || url.empty()) return E_INVALIDARG;
+
+        struct SelfRef { ApplicationContextImpl *o; ~SelfRef() { if (o) o->Release(); } };
+        AddRef();
+        SelfRef self_ref{this};
+        tt::UnwindUndo self_u(this, [](void *x) { static_cast<ApplicationContextImpl *>(x)->Release(); });
+
+        { tt::AppCall app; pName->AddRef(); }
+        NameBox *raw = new (std::nothrow) NameBox(pName);
+        if (!raw) { tt::com_release_safe(pName); return E_OUTOFMEMORY; }
+        NameRef ref(raw);
+
+        KnownAssemblyImpl *out_asm = nullptr;
+        if (ppAsmOut) {
+            out_asm = new (std::nothrow) KnownAssemblyImpl(ref, url);
+            if (!out_asm) return E_OUTOFMEMORY;
+        }
+
+        NameRef old_ref;
+        bool oom = false;
+        pthread_mutex_lock(&lock_);
+        bool replaced = false;
+        for (auto &ka : known_asms_) {
+            if (u16_icmp(ka.url, url) == 0) {
+                old_ref = std::move(ka.name);
+                ka.name = ref;
+                ka.url = url;
+                replaced = true;
+                break;
+            }
+        }
+        if (!replaced) {
+            if (!tt::try_vec_grow(known_asms_, known_asms_.size() + 1)) {
+                oom = true;
+            } else {
+                known_asms_.push_back({ ref, std::move(url) });
+            }
+        }
+        pthread_mutex_unlock(&lock_);
+        old_ref.reset();
+        if (oom) {
+            if (out_asm) out_asm->Release();
+            return E_OUTOFMEMORY;
+        }
+        if (out_asm) {
+            IAssembly_ *iface = static_cast<IAssembly_ *>(out_asm);
+            if (!tt_poke_copy(ppAsmOut, &iface, sizeof iface)) {
+                out_asm->Release();
+                return E_POINTER;
+            }
+        }
+        return S_OK;
     }
 
     HRESULT WINAPI PrefetchAppConfigFile() override { return S_OK; }
@@ -3224,8 +3344,252 @@ static WINAPI HRESULT tt_CreateAssemblyEnum(IAssemblyEnum_ **pEnum, tt::IUnknown
 
 /* ------------------------------------------------------------------ IAssemblyCacheItem & IAssemblyCache */
 
-class AssemblyCacheItemImpl final : public tt::Com<AssemblyCacheItemImpl, IAssemblyCacheItem_> {
+class FusionStagingStream final : public tt::Com<FusionStagingStream, IStream_> {
+    struct FdBox {
+        std::atomic<LONG> refs{1};
+        int fd = -1;
+        explicit FdBox(int f) : fd(f) {}
+        void add() { refs.fetch_add(1, std::memory_order_relaxed); }
+        void drop()
+        {
+            if (refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                if (fd >= 0) close(fd);
+                delete this;
+            }
+        }
+    };
+    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
+    FdBox *box_;
+    uint64_t pos_ = 0;
+    FusionStagingStream(FdBox *b, uint64_t p) : box_(b), pos_(p) {}
 public:
+    explicit FusionStagingStream(int fd) : box_(new (std::nothrow) FdBox(fd))
+    {
+        if (!box_ && fd >= 0) close(fd);
+    }
+    ~FusionStagingStream()
+    {
+        if (box_) box_->drop();
+        pthread_mutex_destroy(&lock_);
+    }
+    bool ok() const { return box_ && box_->fd >= 0; }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        static const GUID kIID_ISeq = { 0x0c733a30, 0x2a1c, 0x11ce, { 0xad, 0xe5, 0x00, 0xaa, 0x00, 0x44, 0x77, 0x3d } };
+        return safe_qi(iid, out, static_cast<IStream_ *>(this), this, { &IID_IStream_, &kIID_ISeq });
+    }
+    HRESULT WINAPI Read(void *pv, ULONG cb, ULONG *pcbRead) override
+    {
+        if (pcbRead && !tt_mem_writable(pcbRead, sizeof *pcbRead)) return E_POINTER;
+        if (pcbRead) *pcbRead = 0;
+        if (cb && (!pv || !tt_mem_writable(pv, cb))) return E_POINTER;
+        if (!cb) return S_OK;
+        size_t cap = cb < 65536u ? (size_t)cb : 65536u;
+        uint8_t *chunk = (uint8_t *)malloc(cap);
+        if (!chunk) return E_OUTOFMEMORY;
+        ULONG total = 0;
+        HRESULT hr = S_OK;
+        while (total < cb) {
+            size_t want = (size_t)(cb - total) < cap ? (size_t)(cb - total) : cap;
+            ssize_t r = 0;
+            {
+                tt::ScopedLock l(lock_);
+                if (!box_ || box_->fd < 0) { hr = E_FAIL; break; }
+                if (pos_ > (uint64_t)INT64_MAX) { hr = E_FAIL; break; }
+                do { r = pread(box_->fd, chunk, want, (off_t)pos_); } while (r < 0 && errno == EINTR);
+                if (r < 0) { hr = E_FAIL; break; }
+                pos_ += (uint64_t)r;
+            }
+            if (r == 0) break;
+            if (!tt_poke_copy((uint8_t *)pv + total, chunk, (size_t)r)) { hr = E_POINTER; break; }
+            total += (ULONG)r;
+            if ((size_t)r < want) break;
+        }
+        free(chunk);
+        if (hr_failed(hr)) return hr;
+        if (pcbRead) *pcbRead = total;
+        return total < cb ? S_FALSE : S_OK;
+    }
+    HRESULT WINAPI Write(const void *pv, ULONG cb, ULONG *pcbWritten) override
+    {
+        if (pcbWritten && !tt_mem_writable(pcbWritten, sizeof *pcbWritten)) return E_POINTER;
+        if (pcbWritten) *pcbWritten = 0;
+        if (cb && (!pv || !tt_mem_readable(pv, cb))) return E_POINTER;
+        if (!cb) return S_OK;
+        size_t cap = cb < 65536u ? (size_t)cb : 65536u;
+        uint8_t *chunk = (uint8_t *)malloc(cap);
+        if (!chunk) return E_OUTOFMEMORY;
+        ULONG total = 0;
+        HRESULT hr = S_OK;
+        while (total < cb) {
+            size_t want = (size_t)(cb - total) < cap ? (size_t)(cb - total) : cap;
+            if (!tt_peek_copy(chunk, (const uint8_t *)pv + total, want)) { hr = E_POINTER; break; }
+            {
+                tt::ScopedLock l(lock_);
+                if (!box_ || box_->fd < 0) { hr = E_FAIL; break; }
+                size_t written = 0;
+                while (written < want) {
+                    if (pos_ > (uint64_t)INT64_MAX) { hr = E_FAIL; break; }
+                    ssize_t w;
+                    do { w = pwrite(box_->fd, chunk + written, want - written, (off_t)pos_); } while (w < 0 && errno == EINTR);
+                    if (w <= 0) { hr = E_FAIL; break; }
+                    pos_ += (uint64_t)w;
+                    written += (size_t)w;
+                }
+                if (hr_failed(hr)) break;
+            }
+            total += (ULONG)want;
+        }
+        free(chunk);
+        if (hr_failed(hr)) return hr;
+        if (pcbWritten) *pcbWritten = total;
+        return S_OK;
+    }
+    HRESULT WINAPI Seek(int64_t move, DWORD origin, uint64_t *newpos) override
+    {
+        if (newpos && !tt_mem_writable(newpos, sizeof *newpos)) return E_POINTER;
+        if (origin > 2) return (HRESULT)0x80030001; /* STG_E_INVALIDFUNCTION */
+        uint64_t np = 0;
+        {
+            tt::ScopedLock l(lock_);
+            if (!box_ || box_->fd < 0) return E_FAIL;
+            int64_t base = 0;
+            if (origin == 1) base = (int64_t)pos_;
+            else if (origin == 2) {
+                struct stat st{};
+                if (fstat(box_->fd, &st) != 0) return E_FAIL;
+                base = (int64_t)st.st_size;
+            }
+            int64_t res = 0;
+            if (__builtin_add_overflow(base, move, &res) || res < 0) return (HRESULT)0x80030001;
+            pos_ = (uint64_t)res;
+            np = pos_;
+        }
+        if (newpos) memcpy(newpos, &np, sizeof np);
+        return S_OK;
+    }
+    HRESULT WINAPI SetSize(uint64_t sz) override
+    {
+        if (sz > (uint64_t)INT64_MAX) return E_INVALIDARG;
+        tt::ScopedLock l(lock_);
+        if (!box_ || box_->fd < 0) return E_FAIL;
+        int r;
+        do { r = ftruncate(box_->fd, (off_t)sz); } while (r < 0 && errno == EINTR);
+        return r == 0 ? S_OK : E_FAIL;
+    }
+    HRESULT WINAPI CopyTo(IStream_ *dst, uint64_t cb, uint64_t *pcbRead, uint64_t *pcbWritten) override
+    {
+        if (pcbRead && !tt_mem_writable(pcbRead, sizeof *pcbRead)) return E_POINTER;
+        if (pcbWritten && !tt_mem_writable(pcbWritten, sizeof *pcbWritten)) return E_POINTER;
+        if (!dst || !tt_probe_com_iface(dst, 5, true)) return E_INVALIDARG;
+        uint64_t tr = 0, tw = 0;
+        HRESULT hr = S_OK;
+        if (cb > 0) {
+            size_t cap = cb < 65536u ? (size_t)cb : 65536u;
+            uint8_t *buf = (uint8_t *)tt_heap_alloc(cap, false);
+            if (!buf) return E_OUTOFMEMORY;
+            tt::UnwindUndo buf_u(buf, tt_heap_free, false);
+            while (tr < cb) {
+                ULONG want = (ULONG)((cb - tr) < cap ? (cb - tr) : cap);
+                ULONG got = 0;
+                hr = Read(buf, want, &got);
+                if (hr_failed(hr) || !got) break;
+                tr += got;
+                ULONG wr = 0;
+                { tt::AppCall app; hr = dst->Write(buf, got, &wr); }
+                tw += wr;
+                if (hr_failed(hr)) break;
+            }
+            buf_u.end();
+            tt_heap_free(buf);
+        }
+        if (pcbRead) memcpy(pcbRead, &tr, sizeof tr);
+        if (pcbWritten) memcpy(pcbWritten, &tw, sizeof tw);
+        return hr_failed(hr) ? hr : S_OK;
+    }
+    HRESULT WINAPI Commit(DWORD) override { return S_OK; }
+    HRESULT WINAPI Revert() override { return S_OK; }
+    HRESULT WINAPI LockRegion(uint64_t, uint64_t, DWORD) override { return (HRESULT)0x80030001; }
+    HRESULT WINAPI UnlockRegion(uint64_t, uint64_t, DWORD) override { return (HRESULT)0x80030001; }
+    HRESULT WINAPI Stat(STATSTG_ *st, DWORD) override
+    {
+        if (!st || !tt_mem_writable(st, sizeof *st)) return E_POINTER;
+        STATSTG_ tmp = {};
+        tmp.type = 2; /* STGTY_STREAM */
+        {
+            tt::ScopedLock l(lock_);
+            if (!box_ || box_->fd < 0) return E_FAIL;
+            struct stat sb{};
+            if (fstat(box_->fd, &sb) != 0) return E_FAIL;
+            tmp.cbSize = (uint64_t)sb.st_size;
+        }
+        memcpy(st, &tmp, sizeof tmp);
+        return S_OK;
+    }
+    HRESULT WINAPI Clone(IStream_ **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
+        *out = nullptr;
+        FdBox *b = nullptr;
+        uint64_t p = 0;
+        {
+            tt::ScopedLock l(lock_);
+            b = box_;
+            p = pos_;
+            if (b) b->add();
+        }
+        if (!b) return E_FAIL;
+        auto *c = new (std::nothrow) FusionStagingStream(b, p);
+        if (!c) { b->drop(); return E_OUTOFMEMORY; }
+        *out = c;
+        return S_OK;
+    }
+};
+
+class AssemblyCacheImpl;
+
+class AssemblyCacheItemImpl final : public tt::Com<AssemblyCacheItemImpl, IAssemblyCacheItem_> {
+    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
+    IAssemblyCache_ *cache_ = nullptr;
+    bool has_ref_ = false;
+    StoredInstallRef ref_;
+    std::string stage_dir_unix_;
+    std::string stage_dir_win_;
+    std::vector<std::string> staged_files_unix_;
+    std::u16string manifest_win_path_;
+    bool aborted_ = false;
+    bool committed_ = false;
+
+    void cleanup_stage_locked()
+    {
+        for (const auto &f : staged_files_unix_) unlink(f.c_str());
+        staged_files_unix_.clear();
+        if (!stage_dir_unix_.empty()) {
+            rmdir(stage_dir_unix_.c_str());
+            stage_dir_unix_.clear();
+        }
+        stage_dir_win_.clear();
+        manifest_win_path_.clear();
+    }
+
+public:
+    AssemblyCacheItemImpl(IAssemblyCache_ *cache, const StoredInstallRef *ref) : cache_(cache)
+    {
+        if (cache_) cache_->AddRef();
+        if (ref) { has_ref_ = true; ref_ = *ref; }
+    }
+    ~AssemblyCacheItemImpl()
+    {
+        {
+            tt::ScopedLock l(lock_);
+            cleanup_stage_locked();
+        }
+        IAssemblyCache_ *c = cache_;
+        cache_ = nullptr;
+        pthread_mutex_destroy(&lock_);
+        if (c) c->Release();
+    }
+
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         return safe_qi(iid, out, static_cast<IAssemblyCacheItem_ *>(this), this, { &IID_IAssemblyCacheItem_ });
@@ -3234,20 +3598,116 @@ public:
     HRESULT WINAPI CreateStream(DWORD dwFlags, const WCHAR *pszStreamName, DWORD dwFormat,
                                 DWORD dwFormatFlags, void **ppIStream, ULONGLONG *puliMaxSize) override
     {
-        (void)dwFlags; (void)pszStreamName; (void)dwFormat; (void)dwFormatFlags; (void)puliMaxSize;
+        (void)dwFlags; (void)dwFormatFlags; (void)puliMaxSize;
         if (!ppIStream || !tt_mem_writable(ppIStream, sizeof(void *))) return E_INVALIDARG;
         wr_ptr(ppIStream, nullptr);
-        return E_NOTIMPL;
+        if (dwFormat > 4u) return E_INVALIDARG;
+        std::u16string name_u16;
+        if (!pszStreamName || !tt_read_guest_wstr(pszStreamName, name_u16) || name_u16.empty())
+            return E_INVALIDARG;
+        std::string name_u8 = tt_u16_to_utf8(name_u16);
+        if (!is_safe_path_component(name_u8)) return HR_INVALID_NAME;
+
+        int fd = -1;
+        {
+            tt::ScopedLock l(lock_);
+            if (aborted_ || committed_) return HR_UNEXPECTED;
+            if (stage_dir_unix_.empty()) {
+                static std::atomic<uint64_t> s_stage_seq{0};
+                uint64_t seq = ++s_stage_seq;
+                char sname[64];
+                snprintf(sname, sizeof sname, "stage_%d_%llu", (int)getpid(), (unsigned long long)seq);
+                std::string win_dir = get_download_cache_win() + "\\" + sname;
+                char *unix_dir = tt_win_to_unix(win_dir.c_str());
+                if (!unix_dir) return E_FAIL;
+                bool ok = mkdir_p_unix(unix_dir);
+                if (!ok) { free(unix_dir); return E_FAIL; }
+                stage_dir_unix_ = unix_dir;
+                stage_dir_win_ = std::move(win_dir);
+                free(unix_dir);
+            }
+            std::string file_unix = stage_dir_unix_ + "/" + name_u8;
+            fd = open_eintr(file_unix.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
+            if (fd < 0) return E_FAIL;
+            if (!tt::try_vec_grow(staged_files_unix_, staged_files_unix_.size() + 1)) {
+                close(fd);
+                unlink(file_unix.c_str());
+                return E_OUTOFMEMORY;
+            }
+            staged_files_unix_.push_back(file_unix);
+            bool is_pe_ext = name_u8.size() >= 4 &&
+                             (strcasecmp(name_u8.c_str() + name_u8.size() - 4, ".dll") == 0 ||
+                              strcasecmp(name_u8.c_str() + name_u8.size() - 4, ".exe") == 0);
+            if (dwFormat == 1u /* STREAM_FORMAT_COMPLIB_MANIFEST */ || (manifest_win_path_.empty() && is_pe_ext))
+                manifest_win_path_ = tt_utf8_to_u16(stage_dir_win_ + "\\" + name_u8);
+        }
+
+        auto *stm = new (std::nothrow) FusionStagingStream(fd);
+        if (!stm || !stm->ok()) {
+            if (stm) stm->Release();
+            else close(fd);
+            return E_OUTOFMEMORY;
+        }
+        IStream_ *out_s = static_cast<IStream_ *>(stm);
+        if (!tt_poke_copy(ppIStream, &out_s, sizeof out_s)) {
+            stm->Release();
+            return E_POINTER;
+        }
+        return S_OK;
     }
 
     HRESULT WINAPI Commit(DWORD dwFlags, ULONG *pulDisposition) override
     {
-        (void)dwFlags;
-        if (pulDisposition && tt_mem_writable(pulDisposition, sizeof(ULONG))) wr_u32(pulDisposition, 0);
-        return E_NOTIMPL;
+        if (pulDisposition && !tt_mem_writable(pulDisposition, sizeof(ULONG))) return E_INVALIDARG;
+        if (pulDisposition) wr_u32(pulDisposition, 0);
+        constexpr DWORD kValidCommitFlags = IASSEMBLYCACHE_INSTALL_FLAG_REFRESH_ |
+                                            IASSEMBLYCACHE_INSTALL_FLAG_FORCE_REFRESH_;
+        if (dwFlags & ~kValidCommitFlags) return E_INVALIDARG;
+
+        std::u16string manifest;
+        bool has_ref = false;
+        StoredInstallRef ref_copy;
+        {
+            tt::ScopedLock l(lock_);
+            if (aborted_) return E_NOTIMPL;
+            if (committed_ || manifest_win_path_.empty() || !cache_) return E_FAIL;
+            manifest = manifest_win_path_;
+            has_ref = has_ref_;
+            if (has_ref) ref_copy = ref_;
+        }
+
+        FUSION_INSTALL_REFERENCE_ ref_struct{};
+        const FUSION_INSTALL_REFERENCE_ *ref_ptr = nullptr;
+        if (has_ref) {
+            ref_struct.cbSize = sizeof(ref_struct);
+            ref_struct.dwFlags = ref_copy.flags;
+            ref_struct.guidScheme = ref_copy.scheme;
+            ref_struct.szIdentifier = (const WCHAR *)ref_copy.identifier.c_str();
+            ref_struct.szNonCannonicalData = ref_copy.non_canonical.empty()
+                                                 ? nullptr
+                                                 : (const WCHAR *)ref_copy.non_canonical.c_str();
+            ref_ptr = &ref_struct;
+        }
+
+        HRESULT hr = cache_->InstallAssembly(dwFlags, (const WCHAR *)manifest.c_str(), ref_ptr);
+        if (hr_ok(hr)) {
+            {
+                tt::ScopedLock l(lock_);
+                committed_ = true;
+                cleanup_stage_locked();
+            }
+            if (pulDisposition) wr_u32(pulDisposition, (dwFlags != 0) ? 2u /* REFRESHED */ : 1u /* INSTALLED */);
+        }
+        return hr;
     }
 
-    HRESULT WINAPI AbortItem() override { return S_OK; }
+    HRESULT WINAPI AbortItem() override
+    {
+        tt::ScopedLock l(lock_);
+        aborted_ = true;
+        cleanup_stage_locked();
+        return S_OK;
+    }
 };
 
 static uint64_t calc_dir_size_kb(const std::string &unix_file_path)
@@ -3527,13 +3987,21 @@ public:
                                            IAssemblyCacheItem_ **ppAsmItem,
                                            const WCHAR *pszAssemblyName) override
     {
-        (void)dwFlags; (void)pvReserved; (void)pszAssemblyName;
+        (void)dwFlags; (void)pszAssemblyName;
         TT_TRACE("fusion: CreateAssemblyCacheItem(0x%x, %p, %p, %p)\n",
                  dwFlags, pvReserved, ppAsmItem, pszAssemblyName);
         if (!ppAsmItem || !tt_mem_writable(ppAsmItem, sizeof(void *))) return E_INVALIDARG;
         wr_ptr(ppAsmItem, nullptr);
 
-        auto *item = new (std::nothrow) AssemblyCacheItemImpl();
+        StoredInstallRef ref;
+        const StoredInstallRef *ref_ptr = nullptr;
+        if (pvReserved) {
+            if (!read_install_ref_safe(static_cast<const FUSION_INSTALL_REFERENCE_ *>(pvReserved), ref))
+                return E_INVALIDARG;
+            ref_ptr = &ref;
+        }
+
+        auto *item = new (std::nothrow) AssemblyCacheItemImpl(static_cast<IAssemblyCache_ *>(this), ref_ptr);
         if (!item) return E_OUTOFMEMORY;
         wr_ptr(ppAsmItem, static_cast<IAssemblyCacheItem_ *>(item));
         return S_OK;

@@ -13,6 +13,7 @@
  *   - rometadata(1): MetaDataGetDispenser with real COM IMetaDataDispenserEx / IMetaDataImport
  */
 #include "oleauto.h"
+#include "oaidl.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
@@ -248,6 +249,19 @@ struct IMetaDataDispenserEx_ : tt::IUnknown {
     virtual HRESULT WINAPI FindAssemblyModule(const WCHAR *szAppBase, const WCHAR *szPrivateBin, const WCHAR *szGlobalBin,
                                               const WCHAR *szAssemblyName, const WCHAR *szModuleName, WCHAR *szName, ULONG cchName, ULONG *pcName) = 0;
 };
+
+struct IAsmCache_md_ : tt::IUnknown {
+    virtual HRESULT WINAPI UninstallAssembly(DWORD, const WCHAR *, const void *, ULONG *) = 0;
+    virtual HRESULT WINAPI QueryAssemblyInfo(DWORD, const WCHAR *, void *) = 0;
+};
+struct ASM_INFO_md_ {
+    ULONG cb;
+    DWORD flags;
+    alignas(8) uint64_t kb;
+    WCHAR *buf;
+    ULONG cch;
+};
+static_assert(sizeof(ASM_INFO_md_) == (TT_64 ? 32 : 24));
 
 /* External-linkage WinRT / COM interfaces for wintypes.dll */
 struct IMarshal_wt_ : tt::IUnknown {
@@ -3313,12 +3327,42 @@ struct MetaDataImportImpl final : IMetaDataImport2_ {
             if (ppName) { if (!tt_mem_writable(ppName, sizeof(*ppName))) return E_POINTER; *ppName = romd_ecma::kSchemas[ixTbl].cols[ixCol].name; }
             return S_OK;
         }
-        HRESULT WINAPI GetCodedTokenInfo(ULONG, ULONG *pcTokens, const ULONG **ppTokens, const char **ppName) override
+        HRESULT WINAPI GetCodedTokenInfo(ULONG ixCdTkn, ULONG *pcTokens, const ULONG **ppTokens, const char **ppName) override
         {
-            if (pcTokens) { if (!tt_mem_writable(pcTokens, sizeof(*pcTokens))) return E_POINTER; *pcTokens = 0; }
-            if (ppTokens) { if (!tt_mem_writable(ppTokens, sizeof(*ppTokens))) return E_POINTER; *ppTokens = nullptr; }
-            if (ppName) { if (!tt_mem_writable(ppName, sizeof(*ppName))) return E_POINTER; *ppName = nullptr; }
-            return E_NOTIMPL;
+            ULONG idx = ixCdTkn;
+            if (idx >= 64u && idx <= 76u) idx -= 64u;
+            else if (idx >= 13u) return E_INVALIDARG;
+            if (pcTokens && !tt_mem_writable(pcTokens, sizeof(*pcTokens))) return E_POINTER;
+            if (ppTokens && !tt_mem_writable(ppTokens, sizeof(*ppTokens))) return E_POINTER;
+            if (ppName && !tt_mem_writable(ppName, sizeof(*ppName))) return E_POINTER;
+            struct CodedTokenEntry {
+                const char *name;
+                ULONG count;
+                ULONG tokens[22];
+            };
+            static const CodedTokenEntry kCodedInfo[13] = {
+                { "TypeDefOrRef",        3,  { 0x02000000u, 0x01000000u, 0x1B000000u } },
+                { "HasConstant",         3,  { 0x04000000u, 0x08000000u, 0x17000000u } },
+                { "HasCustomAttribute",  22, { 0x06000000u, 0x04000000u, 0x01000000u, 0x02000000u, 0x08000000u,
+                                               0x09000000u, 0x0A000000u, 0x00000000u, 0x0E000000u, 0x17000000u,
+                                               0x14000000u, 0x11000000u, 0x1A000000u, 0x1B000000u, 0x20000000u,
+                                               0x23000000u, 0x26000000u, 0x27000000u, 0x28000000u, 0x2A000000u,
+                                               0x2C000000u, 0x2B000000u } },
+                { "HasFieldMarshal",     2,  { 0x04000000u, 0x08000000u } },
+                { "HasDeclSecurity",     3,  { 0x02000000u, 0x06000000u, 0x20000000u } },
+                { "MemberRefParent",     5,  { 0x02000000u, 0x01000000u, 0x1A000000u, 0x06000000u, 0x1B000000u } },
+                { "HasSemantics",        2,  { 0x14000000u, 0x17000000u } },
+                { "MethodDefOrRef",      2,  { 0x06000000u, 0x0A000000u } },
+                { "MemberForwarded",     2,  { 0x04000000u, 0x06000000u } },
+                { "Implementation",      3,  { 0x26000000u, 0x23000000u, 0x27000000u } },
+                { "CustomAttributeType", 4,  { 0x00000000u, 0x00000000u, 0x06000000u, 0x0A000000u } },
+                { "ResolutionScope",     4,  { 0x00000000u, 0x1A000000u, 0x23000000u, 0x01000000u } },
+                { "TypeOrMethodDef",     2,  { 0x02000000u, 0x06000000u } },
+            };
+            if (pcTokens) *pcTokens = kCodedInfo[idx].count;
+            if (ppTokens) *ppTokens = kCodedInfo[idx].tokens;
+            if (ppName) *ppName = kCodedInfo[idx].name;
+            return S_OK;
         }
         HRESULT WINAPI GetRow(ULONG ixTbl, ULONG rid, const uint8_t **ppRow) override
         {
@@ -3729,11 +3773,9 @@ struct MetaDataImportImpl final : IMetaDataImport2_ {
             return CLDB_E_RECORD_NOTFOUND_;
         }
         void WINAPI CloseEnum(void *h) override { outer->CloseEnum(h); }
-        HRESULT WINAPI FindAssembliesByName(const WCHAR *, const WCHAR *, const WCHAR *, tt::IUnknown **, ULONG, ULONG *pc) override
-        {
-            if (pc) { if (!tt_mem_writable(pc, sizeof(*pc))) return E_POINTER; *pc = 0; }
-            return E_NOTIMPL;
-        }
+        HRESULT WINAPI FindAssembliesByName(const WCHAR *szAppBase, const WCHAR *szPrivateBin,
+                                            const WCHAR *szAssemblyName, tt::IUnknown **ppIUnk,
+                                            ULONG cMax, ULONG *pcAssemblies) override;
     };
     AssemblyImportTearOff asm_import_;
     TablesTearOff tables_;
@@ -5047,33 +5089,364 @@ struct RoMetaDataDispenserImpl final : IMetaDataDispenserEx_ {
         slot->release();
         return hr;
     }
-    HRESULT WINAPI OpenScopeOnITypeInfo(ITypeInfo *, DWORD, const GUID &, tt::IUnknown **ppIUnk) override
+    static bool read_opt_wstr_md(const WCHAR *s, std::basic_string<WCHAR> &out)
     {
-        if (ppIUnk) {
-            if (!tt_mem_writable(ppIUnk, sizeof(*ppIUnk))) return E_POINTER;
-            *ppIUnk = nullptr;
+        out.clear();
+        if (!s) return true;
+        size_t len = 0;
+        if (!tt_peek_len(s, &len)) return false;
+        if (len) {
+            size_t bytes = 0;
+            if (!tt::checked_mul(len, sizeof(WCHAR), &bytes)) return false;
+            out.resize(len);
+            if (!tt_peek_copy(&out[0], s, bytes)) return false;
         }
-        return E_NOTIMPL;
+        return true;
+    }
+
+    static bool file_exists_win_md(const std::basic_string<WCHAR> &win_path)
+    {
+        if (win_path.empty()) return false;
+        char *u = tt_w2u(win_path.c_str(), (int)win_path.size());
+        char *up = u ? tt_win_to_unix(u) : nullptr;
+        free(u);
+        if (!up) return false;
+        struct stat st{};
+        bool ok = (stat(up, &st) == 0 && S_ISREG(st.st_mode));
+        free(up);
+        return ok;
+    }
+
+    static std::basic_string<WCHAR> join_path_md(const std::basic_string<WCHAR> &dir, const std::basic_string<WCHAR> &rel)
+    {
+        if (dir.empty()) return rel;
+        std::basic_string<WCHAR> r = dir;
+        if (r.back() != '\\' && r.back() != '/') r.push_back('\\');
+        r += rel;
+        return r;
+    }
+
+    static bool is_abs_win_md(const std::basic_string<WCHAR> &p)
+    {
+        return (p.size() >= 2 && p[1] == ':') ||
+               (p.size() >= 2 && (p[0] == '\\' || p[0] == '/') && (p[1] == '\\' || p[1] == '/'));
+    }
+
+    static void split_semicolon_md(const std::basic_string<WCHAR> &s, std::vector<std::basic_string<WCHAR>> &out)
+    {
+        size_t i = 0;
+        while (i < s.size()) {
+            size_t j = s.find((WCHAR)';', i);
+            if (j == std::basic_string<WCHAR>::npos) j = s.size();
+            if (j > i) out.push_back(s.substr(i, j - i));
+            i = j + 1;
+        }
+    }
+
+    static void collect_search_dirs_md(const std::basic_string<WCHAR> &app_base,
+                                       const std::basic_string<WCHAR> &priv_bin,
+                                       const std::basic_string<WCHAR> &glob_bin,
+                                       std::vector<std::basic_string<WCHAR>> &dirs)
+    {
+        if (!app_base.empty()) dirs.push_back(app_base);
+        std::vector<std::basic_string<WCHAR>> parts;
+        split_semicolon_md(priv_bin, parts);
+        for (const auto &p : parts)
+            dirs.push_back((is_abs_win_md(p) || app_base.empty()) ? p : join_path_md(app_base, p));
+        parts.clear();
+        split_semicolon_md(glob_bin, parts);
+        for (const auto &p : parts) dirs.push_back(p);
+        static const WCHAR kWinMeta[] = { 'C',':','\\','W','i','n','d','o','w','s','\\','S','y','s','t','e','m','3','2','\\','W','i','n','M','e','t','a','d','a','t','a',0 };
+        static const WCHAR kSys32[] = { 'C',':','\\','W','i','n','d','o','w','s','\\','S','y','s','t','e','m','3','2',0 };
+        dirs.emplace_back(kWinMeta);
+        dirs.emplace_back(kSys32);
+    }
+
+    static bool probe_gac_path_md(const std::basic_string<WCHAR> &asm_name, std::basic_string<WCHAR> &out)
+    {
+        auto create_cache = (HRESULT (WINAPI *)(tt_com_sat::IAsmCache_md_ **, DWORD))tt_builtin_lookup("fusion", "CreateAssemblyCache");
+        if (!create_cache) return false;
+        tt_com_sat::IAsmCache_md_ *cache = nullptr;
+        if (create_cache(&cache, 0) < 0 || !cache) return false;
+        std::basic_string<WCHAR> dyn(512, 0);
+        tt_com_sat::ASM_INFO_md_ info{};
+        info.cb = sizeof(info);
+        info.buf = &dyn[0];
+        info.cch = 512;
+        HRESULT hr = cache->QueryAssemblyInfo(0, asm_name.c_str(), &info);
+        if (hr == (HRESULT)0x8007007A && info.cch > 512) {
+            dyn.assign(info.cch, 0);
+            info.buf = &dyn[0];
+            hr = cache->QueryAssemblyInfo(0, asm_name.c_str(), &info);
+        }
+        cache->Release();
+        if (hr < 0 || dyn.empty() || !dyn[0]) return false;
+        size_t z = dyn.find((WCHAR)0);
+        if (z != std::basic_string<WCHAR>::npos) dyn.resize(z);
+        out = std::move(dyn);
+        return !out.empty();
+    }
+
+    static bool find_assembly_file_md(const std::basic_string<WCHAR> &app_base,
+                                      const std::basic_string<WCHAR> &priv_bin,
+                                      const std::basic_string<WCHAR> &glob_bin,
+                                      const std::basic_string<WCHAR> &asm_name,
+                                      std::basic_string<WCHAR> &found)
+    {
+        found.clear();
+        if (asm_name.empty()) return false;
+        std::basic_string<WCHAR> simple = asm_name;
+        size_t comma = simple.find((WCHAR)',');
+        if (comma != std::basic_string<WCHAR>::npos) simple.resize(comma);
+        while (!simple.empty() && (simple.back() == ' ' || simple.back() == '\t')) simple.pop_back();
+        if (simple.empty()) return false;
+
+        if (is_abs_win_md(simple) && file_exists_win_md(simple)) {
+            found = simple;
+            return true;
+        }
+
+        std::vector<std::basic_string<WCHAR>> dirs;
+        collect_search_dirs_md(app_base, priv_bin, glob_bin, dirs);
+
+        static const WCHAR kDll[] = { '.','d','l','l',0 };
+        static const WCHAR kExe[] = { '.','e','x','e',0 };
+        static const WCHAR kWinmd[] = { '.','w','i','n','m','d',0 };
+        const WCHAR *exts[4] = { nullptr, kDll, kExe, kWinmd };
+
+        for (const auto &d : dirs) {
+            for (const WCHAR *ext : exts) {
+                std::basic_string<WCHAR> cand = join_path_md(d, ext ? (simple + ext) : simple);
+                if (file_exists_win_md(cand)) { found = std::move(cand); return true; }
+            }
+            std::basic_string<WCHAR> sub = join_path_md(join_path_md(d, simple), simple + kDll);
+            if (file_exists_win_md(sub)) { found = std::move(sub); return true; }
+        }
+
+        if (probe_gac_path_md(asm_name, found) || (simple != asm_name && probe_gac_path_md(simple, found)))
+            return true;
+        return false;
+    }
+
+    static uint8_t *build_bsjb_from_typeinfo(const std::string &type_name, const GUID &guid, size_t *out_sz)
+    {
+        std::vector<uint8_t> strs(1, 0), blobs(1, 0), guids(16, 0), tbls;
+        auto push16 = [](std::vector<uint8_t> &v, uint16_t x) {
+            v.push_back((uint8_t)(x & 0xFFu)); v.push_back((uint8_t)(x >> 8));
+        };
+        auto push32 = [](std::vector<uint8_t> &v, uint32_t x) {
+            for (int i = 0; i < 4; ++i) v.push_back((uint8_t)((x >> (8 * i)) & 0xFFu));
+        };
+        auto push64 = [&](std::vector<uint8_t> &v, uint64_t x) {
+            push32(v, (uint32_t)x); push32(v, (uint32_t)(x >> 32));
+        };
+        auto add_str = [&](const std::string &s) -> uint16_t {
+            uint16_t off = (uint16_t)strs.size();
+            strs.insert(strs.end(), (const uint8_t *)s.c_str(), (const uint8_t *)s.c_str() + s.size() + 1);
+            return off;
+        };
+        memcpy(guids.data(), &guid, 16);
+        std::string safe_nm = type_name.empty() ? "TypeInfoScope" : type_name;
+        if (safe_nm.size() > 4096) safe_nm.resize(4096);
+        uint16_t s_mod = add_str(safe_nm + ".dll");
+        uint16_t s_gmod = add_str("<Module>");
+        uint16_t s_type = add_str(safe_nm);
+        while (strs.size() & 3u) strs.push_back(0);
+        while (blobs.size() & 3u) blobs.push_back(0);
+        const uint64_t valid = (1ULL << 0) | (1ULL << 2); /* Module + TypeDef */
+        push32(tbls, 0);
+        tbls.push_back(2); tbls.push_back(0); tbls.push_back(0); tbls.push_back(1);
+        push64(tbls, valid);
+        push64(tbls, valid);
+        push32(tbls, 1); /* Module */
+        push32(tbls, 2); /* TypeDef */
+        /* Module row 1 */
+        push16(tbls, 0); push16(tbls, s_mod); push16(tbls, 1); push16(tbls, 0); push16(tbls, 0);
+        /* TypeDef row 1 (<Module>) + row 2 (type_name) */
+        push32(tbls, 0); push16(tbls, s_gmod); push16(tbls, 0); push16(tbls, 0); push16(tbls, 1); push16(tbls, 1);
+        push32(tbls, 0x00000001u /* tdPublic */); push16(tbls, s_type); push16(tbls, 0); push16(tbls, 0); push16(tbls, 1); push16(tbls, 1);
+        while (tbls.size() & 3u) tbls.push_back(0);
+
+        std::vector<uint8_t> img;
+        push32(img, 0x424A5342u);
+        push16(img, 1); push16(img, 1); push32(img, 0);
+        static const char kVer[] = "v4.0.30319\0"; /* 12 bytes */
+        push32(img, 12);
+        img.insert(img.end(), (const uint8_t *)kVer, (const uint8_t *)kVer + 12);
+        push16(img, 0); push16(img, 4);
+        struct Stm { const char *name; const std::vector<uint8_t> *data; } stms[4] = {
+            { "#~", &tbls }, { "#Strings", &strs }, { "#GUID", &guids }, { "#Blob", &blobs }
+        };
+        size_t hdr_sz = img.size();
+        for (const auto &st : stms) hdr_sz += 8 + ((strlen(st.name) + 1 + 3) & ~size_t(3));
+        uint32_t cur_off = (uint32_t)hdr_sz;
+        for (const auto &st : stms) {
+            push32(img, cur_off);
+            push32(img, (uint32_t)st.data->size());
+            size_t n = strlen(st.name) + 1;
+            img.insert(img.end(), (const uint8_t *)st.name, (const uint8_t *)st.name + n);
+            while (img.size() & 3u) img.push_back(0);
+            cur_off += (uint32_t)st.data->size();
+        }
+        for (const auto &st : stms) img.insert(img.end(), st.data->begin(), st.data->end());
+        uint8_t *raw = (uint8_t *)malloc(img.size());
+        if (!raw) return nullptr;
+        memcpy(raw, img.data(), img.size());
+        *out_sz = img.size();
+        return raw;
+    }
+
+    HRESULT WINAPI OpenScopeOnITypeInfo(ITypeInfo *pITI, DWORD, const GUID &riid, tt::IUnknown **ppIUnk) override
+    {
+        if (!ppIUnk || !tt_mem_writable(ppIUnk, sizeof(*ppIUnk))) return E_POINTER;
+        *ppIUnk = nullptr;
+        const GUID *piid = tt_refiid_ptr(riid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        GUID want_iid = *piid;
+        if (!pITI || !tt_probe_com_slots(pITI, { 3, 12, 19 })) return E_INVALIDARG;
+
+        GUID tguid{};
+        TYPEATTR *ta = nullptr;
+        HRESULT hr;
+        { tt::AppCall app; hr = pITI->GetTypeAttr(&ta); }
+        if (hr < 0 || !ta) return hr < 0 ? hr : E_FAIL;
+        TYPEATTR copy{};
+        if (tt_peek_copy(&copy, ta, sizeof copy)) tguid = copy.guid;
+        { tt::AppCall app; pITI->ReleaseTypeAttr(ta); }
+
+        BSTR bname = nullptr;
+        std::string tname;
+        { tt::AppCall app; hr = pITI->GetDocumentation(-1 /* MEMBERID_NIL */, &bname, nullptr, nullptr, nullptr); }
+        if (hr >= 0 && bname) {
+            size_t blen = 0;
+            if (tt_peek_len(bname, &blen) && blen) {
+                char *u = tt_w2u(bname, (int)blen);
+                if (u) { tname = u; free(u); }
+            }
+            tt_SysFreeString(bname);
+        }
+
+        size_t sz = 0;
+        uint8_t *buf = build_bsjb_from_typeinfo(tname, tguid, &sz);
+        if (!buf) return E_OUTOFMEMORY;
+        MetaDataImportImpl *m = new (std::nothrow) MetaDataImportImpl();
+        if (!m) { free(buf); return E_OUTOFMEMORY; }
+        m->image = buf;
+        m->image_size = sz;
+        m->mvid = tguid;
+        if (!m->meta.parse(buf, sz)) { m->Release(); return CLDB_E_FILE_CORRUPT_; }
+        hr = m->QueryInterface(want_iid, (void **)ppIUnk);
+        m->Release();
+        return hr;
     }
     HRESULT WINAPI GetCORSystemDirectory(WCHAR *szBuffer, DWORD cchBuffer, DWORD *pchBuffer) override
     {
-        static const WCHAR dir[] = { 'C',':','\\','W','i','n','d','o','w','s','\\','S','y','s','t','e','m','3','2','\\',0 };
-        DWORD need = (DWORD)tt_wcslen(dir) + 1;
-        if (pchBuffer && !tt_mem_writable(pchBuffer, sizeof(*pchBuffer))) return E_POINTER;
-        if (szBuffer && cchBuffer >= need) {
-            size_t bytes = 0;
-            if (!tt::checked_mul((size_t)cchBuffer, sizeof(WCHAR), &bytes) ||
-                !tt_mem_writable(szBuffer, (size_t)need * sizeof(WCHAR)))
-                return E_POINTER;
-        }
-        if (pchBuffer) *pchBuffer = need;
-        if (!szBuffer || cchBuffer < need) return (HRESULT)0x8007007A; /* ERROR_INSUFFICIENT_BUFFER */
-        memcpy(szBuffer, dir, need * sizeof(WCHAR));
+        (void)szBuffer; (void)cchBuffer; (void)pchBuffer;
+        /* Win11 26100 rometadata.dll returns E_NOTIMPL (S146-RP-16). */
+        return E_NOTIMPL;
+    }
+    HRESULT WINAPI FindAssembly(const WCHAR *szAppBase, const WCHAR *szPrivateBin, const WCHAR *szGlobalBin,
+                                const WCHAR *szAssemblyName, WCHAR *szName, ULONG cchName, ULONG *pcName) override
+    {
+        if (pcName && !tt_mem_writable(pcName, sizeof(*pcName))) return E_POINTER;
+        if (pcName) *pcName = 0;
+        std::basic_string<WCHAR> app_base, priv_bin, glob_bin, asm_name;
+        if (!szAssemblyName || !read_opt_wstr_md(szAssemblyName, asm_name) || asm_name.empty()) return E_INVALIDARG;
+        if (!read_opt_wstr_md(szAppBase, app_base) || !read_opt_wstr_md(szPrivateBin, priv_bin) ||
+            !read_opt_wstr_md(szGlobalBin, glob_bin))
+            return E_INVALIDARG;
+        std::basic_string<WCHAR> found;
+        if (!find_assembly_file_md(app_base, priv_bin, glob_bin, asm_name, found))
+            return (HRESULT)0x80070002; /* HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) */
+        ULONG need = (ULONG)found.size() + 1;
+        if (pcName) *pcName = need;
+        if (!szName || cchName < need) return (HRESULT)0x8007007A; /* ERROR_INSUFFICIENT_BUFFER */
+        if (!tt_mem_writable(szName, (size_t)need * sizeof(WCHAR))) return E_POINTER;
+        memcpy(szName, found.c_str(), (size_t)need * sizeof(WCHAR));
         return S_OK;
     }
-    HRESULT WINAPI FindAssembly(const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *, WCHAR *, ULONG, ULONG *) override { return E_NOTIMPL; }
-    HRESULT WINAPI FindAssemblyModule(const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *, WCHAR *, ULONG, ULONG *) override { return E_NOTIMPL; }
+    HRESULT WINAPI FindAssemblyModule(const WCHAR *szAppBase, const WCHAR *szPrivateBin, const WCHAR *szGlobalBin,
+                                      const WCHAR *szAssemblyName, const WCHAR *szModuleName,
+                                      WCHAR *szName, ULONG cchName, ULONG *pcName) override
+    {
+        if (pcName && !tt_mem_writable(pcName, sizeof(*pcName))) return E_POINTER;
+        if (pcName) *pcName = 0;
+        std::basic_string<WCHAR> app_base, priv_bin, glob_bin, asm_name, mod_name;
+        if (!szModuleName || !read_opt_wstr_md(szModuleName, mod_name) || mod_name.empty()) return E_INVALIDARG;
+        if (!read_opt_wstr_md(szAppBase, app_base) || !read_opt_wstr_md(szPrivateBin, priv_bin) ||
+            !read_opt_wstr_md(szGlobalBin, glob_bin) || !read_opt_wstr_md(szAssemblyName, asm_name))
+            return E_INVALIDARG;
+        std::basic_string<WCHAR> found;
+        if (is_abs_win_md(mod_name) && file_exists_win_md(mod_name)) {
+            found = mod_name;
+        } else {
+            std::basic_string<WCHAR> asm_path;
+            if (!asm_name.empty() && find_assembly_file_md(app_base, priv_bin, glob_bin, asm_name, asm_path)) {
+                size_t sl = asm_path.find_last_of((WCHAR)'\\');
+                if (sl == std::basic_string<WCHAR>::npos) sl = asm_path.find_last_of((WCHAR)'/');
+                if (sl != std::basic_string<WCHAR>::npos) {
+                    std::basic_string<WCHAR> cand = join_path_md(asm_path.substr(0, sl), mod_name);
+                    if (file_exists_win_md(cand)) found = std::move(cand);
+                }
+            }
+            if (found.empty()) {
+                std::vector<std::basic_string<WCHAR>> dirs;
+                collect_search_dirs_md(app_base, priv_bin, glob_bin, dirs);
+                for (const auto &d : dirs) {
+                    std::basic_string<WCHAR> cand = join_path_md(d, mod_name);
+                    if (file_exists_win_md(cand)) { found = std::move(cand); break; }
+                }
+            }
+        }
+        if (found.empty()) return (HRESULT)0x80070002;
+        ULONG need = (ULONG)found.size() + 1;
+        if (pcName) *pcName = need;
+        if (!szName || cchName < need) return (HRESULT)0x8007007A;
+        if (!tt_mem_writable(szName, (size_t)need * sizeof(WCHAR))) return E_POINTER;
+        memcpy(szName, found.c_str(), (size_t)need * sizeof(WCHAR));
+        return S_OK;
+    }
 };
+
+HRESULT WINAPI MetaDataImportImpl::AssemblyImportTearOff::FindAssembliesByName(
+    const WCHAR *szAppBase, const WCHAR *szPrivateBin, const WCHAR *szAssemblyName,
+    tt::IUnknown **ppIUnk, ULONG cMax, ULONG *pcAssemblies)
+{
+    if (!pcAssemblies || !tt_mem_writable(pcAssemblies, sizeof(*pcAssemblies))) return E_POINTER;
+    *pcAssemblies = 0;
+    size_t out_bytes = 0;
+    if (cMax > 0 && (!ppIUnk || !tt::checked_mul((size_t)cMax, sizeof(*ppIUnk), &out_bytes) ||
+                     !tt_mem_writable(ppIUnk, out_bytes)))
+        return E_POINTER;
+    std::basic_string<WCHAR> app_base, priv_bin, asm_name;
+    if (!szAssemblyName || !RoMetaDataDispenserImpl::read_opt_wstr_md(szAssemblyName, asm_name) || asm_name.empty())
+        return E_INVALIDARG;
+    if (!RoMetaDataDispenserImpl::read_opt_wstr_md(szAppBase, app_base) ||
+        !RoMetaDataDispenserImpl::read_opt_wstr_md(szPrivateBin, priv_bin))
+        return E_INVALIDARG;
+
+    std::basic_string<WCHAR> found;
+    if (!RoMetaDataDispenserImpl::find_assembly_file_md(app_base, priv_bin, {}, asm_name, found))
+        return (HRESULT)0x80070002;
+
+    if (cMax == 0) {
+        *pcAssemblies = 1;
+        return S_OK;
+    }
+
+    auto *disp = new (std::nothrow) RoMetaDataDispenserImpl();
+    if (!disp) return E_OUTOFMEMORY;
+    tt::IUnknown *scope = nullptr;
+    HRESULT hr = disp->OpenScope(found.c_str(), 0, IID_IMetaDataAssemblyImport_, &scope);
+    disp->Release();
+    if (hr < 0 || !scope) return hr < 0 ? hr : E_FAIL;
+    if (!tt_poke_copy(ppIUnk, &scope, sizeof scope)) {
+        scope->Release();
+        return E_POINTER;
+    }
+    *pcAssemblies = 1;
+    return S_OK;
+}
 
 static WINAPI HRESULT tt_MetaDataGetDispenser(const GUID *rclsid, const GUID *riid, void **obj)
 {

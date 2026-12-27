@@ -696,7 +696,12 @@ public:
         if (!valid()) return cfb::STG_E_REVERTED;
         return S_OK;
     }
-    HRESULT WINAPI Revert() override { return S_OK; }
+    HRESULT WINAPI Revert() override
+    {
+        Lock l(doc);
+        if (!valid()) return cfb::STG_E_REVERTED;
+        return S_OK;
+    }
     HRESULT WINAPI LockRegion(uint64_t, uint64_t, DWORD) override { return cfb::STG_E_INVALIDFUNCTION; }
     HRESULT WINAPI UnlockRegion(uint64_t, uint64_t, DWORD) override { return cfb::STG_E_INVALIDFUNCTION; }
     HRESULT WINAPI Stat(STATSTG *st, DWORD flags) override

@@ -17993,3 +17993,14 @@ src/imm.cpp                          ^test_stubs_p2_w6_1440\b
 src/msctf.cpp                        ^test_stubs_p2_w6_1440\b
 src/dinput.cpp                       ^test_stubs_p2_w6_1440\b
 tests/test_stubs_p2_w6_1440.c        ^test_stubs_p2_w6_1440\b
+# Slice 4 P2 Unimplemented Stubs Wave 7 + S145-OPEN-10
+src/usrmarshal.cpp                   ^test_stubs_p2_w7_1440\b
+src/fusion.cpp                       ^test_stubs_p2_w7_1440\b
+src/hlink.cpp                        ^test_stubs_p2_w7_1440\b
+src/mlang.cpp                        ^test_stubs_p2_w7_1440\b
+src/opcservices.cpp                  ^test_stubs_p2_w7_1440\b
+src/p3_com_sat.cpp                   ^test_stubs_p2_w7_1440\b
+src/ole32_storage.cpp                ^test_stubs_p2_w7_1440\b
+src/oleclip.cpp                      ^test_stubs_p2_w7_1440\b
+src/oledrag.cpp                      ^test_stubs_p2_w7_1440\b
+tests/test_stubs_p2_w7_1440.c        ^test_stubs_p2_w7_1440\b

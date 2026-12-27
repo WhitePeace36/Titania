@@ -1607,6 +1607,10 @@ class StdHlinkBrowseContext final : public tt::Com<StdHlinkBrowseContext, IHlink
     std::vector<StackEntry> stack_;
     int current_idx_ = -1;
     ULONG next_hlid_ = 1;
+    bool dirty_ = false;
+
+    static constexpr DWORD kBrowseMagic = 0x43424C48u; /* 'HLBC' */
+    static constexpr DWORD kBrowseVersion = 1u;
 
     int resolve_idx_locked(ULONG uHLID) const
     {
@@ -1645,10 +1649,145 @@ class StdHlinkBrowseContext final : public tt::Com<StdHlinkBrowseContext, IHlink
         ULONG WINAPI AddRef() override { return owner_->AddRef(); }
         ULONG WINAPI Release() override { return owner_->Release(); }
         HRESULT WINAPI GetClassID(GUID *c) override { if (!c || !tt_mem_writable(c, sizeof(GUID))) return E_POINTER; *c = CLSID_StdHlinkBrowseCtx_; return S_OK; }
-        HRESULT WINAPI IsDirty() override { return S_FALSE; }
-        HRESULT WINAPI Load(IStream_hl *) override { return E_NOTIMPL; }
-        HRESULT WINAPI Save(IStream_hl *, BOOL) override { return E_NOTIMPL; }
-        HRESULT WINAPI GetSizeMax(uint64_t *cb) override { if (!cb || !tt_mem_writable(cb, sizeof(*cb))) return E_POINTER; *cb = 0; return S_OK; }
+        HRESULT WINAPI IsDirty() override
+        {
+            pthread_mutex_lock(&owner_->lock_);
+            bool d = owner_->dirty_;
+            pthread_mutex_unlock(&owner_->lock_);
+            return d ? S_OK : S_FALSE;
+        }
+        HRESULT WINAPI Load(IStream_hl *pStm) override
+        {
+            if (!pStm || !tt_probe_com_slots(pStm, { 3 })) return E_INVALIDARG_;
+            tt::CallRefs refs;
+            owner_->AddRef();
+            refs.hold(owner_, [](void *p) { static_cast<StdHlinkBrowseContext *>(p)->Release(); });
+            DWORD magic = 0, ver = 0, has_bw = 0, next_id = 1, count = 0;
+            int32_t cur_idx = -1;
+            ULONG rd = 0;
+            HRESULT hr;
+            auto read_exact = [&](void *dst, ULONG sz) -> HRESULT {
+                rd = 0;
+                HRESULT rhr;
+                { tt::AppCall app; rhr = pStm->Read(dst, sz, &rd); }
+                return (SUCCEEDED(rhr) && rd == sz) ? S_OK : (FAILED(rhr) ? rhr : E_FAIL_);
+            };
+            if (FAILED(hr = read_exact(&magic, sizeof magic))) return hr;
+            if (FAILED(hr = read_exact(&ver, sizeof ver))) return hr;
+            if (magic != kBrowseMagic || ver != kBrowseVersion) return E_FAIL_;
+            if (FAILED(hr = read_exact(&has_bw, sizeof has_bw))) return hr;
+            HLBWINFO_ bw = {};
+            if (has_bw) {
+                if (FAILED(hr = read_exact(&bw, sizeof bw))) return hr;
+                bw.cbSize = sizeof(HLBWINFO_);
+            }
+            if (FAILED(hr = read_exact(&cur_idx, sizeof cur_idx))) return hr;
+            if (FAILED(hr = read_exact(&next_id, sizeof next_id))) return hr;
+            if (FAILED(hr = read_exact(&count, sizeof count))) return hr;
+            auto *loaded = new (std::nothrow) std::vector<StackEntry>();
+            if (!loaded) return E_OUTOFMEMORY_;
+            refs.hold(loaded, [](void *p) { delete static_cast<std::vector<StackEntry> *>(p); });
+            for (DWORD i = 0; i < count; i++) {
+                ULONG hlid = 0;
+                if (FAILED(hr = read_exact(&hlid, sizeof hlid))) return hr;
+                StdHlink *hl = new (std::nothrow) StdHlink();
+                if (!hl) return E_OUTOFMEMORY_;
+                tt::UnwindUndo hl_u(hl, [](void *p) { static_cast<StdHlink *>(p)->Release(); }, false);
+                IPersistStream_hl *ps = nullptr;
+                hr = hl->QueryInterface(IID_IPersistStream_hl, (void **)&ps);
+                if (FAILED(hr) || !ps) { hl_u.end(); hl->Release(); return FAILED(hr) ? hr : E_FAIL_; }
+                tt::UnwindUndo ps_u(ps, [](void *p) { static_cast<IPersistStream_hl *>(p)->Release(); }, false);
+                hr = ps->Load(pStm);
+                ps_u.end();
+                ps->Release();
+                if (FAILED(hr)) { hl_u.end(); hl->Release(); return hr; }
+                if (!tt::try_vec_grow(*loaded, loaded->size() + 1)) { hl_u.end(); hl->Release(); return E_OUTOFMEMORY_; }
+                hl_u.end();
+                tt::ComBox<IHlink_hl> box = make_com_ref_hl(static_cast<IHlink_hl *>(hl), false);
+                if (!box) return E_OUTOFMEMORY_;
+                loaded->push_back({ hlid, std::move(box) });
+            }
+            if (cur_idx < -1 || cur_idx >= (int32_t)loaded->size())
+                cur_idx = loaded->empty() ? -1 : (int32_t)loaded->size() - 1;
+            std::vector<StackEntry> old_stack;
+            pthread_mutex_lock(&owner_->lock_);
+            old_stack.swap(owner_->stack_);
+            owner_->stack_.swap(*loaded);
+            owner_->has_bwinfo_ = (has_bw != 0);
+            owner_->bwinfo_ = bw;
+            owner_->current_idx_ = (int)cur_idx;
+            owner_->next_hlid_ = next_id ? next_id : 1u;
+            owner_->dirty_ = false;
+            pthread_mutex_unlock(&owner_->lock_);
+            old_stack.clear();
+            return S_OK;
+        }
+        HRESULT WINAPI Save(IStream_hl *pStm, BOOL fClearDirty) override
+        {
+            if (!pStm || !tt_probe_com_slots(pStm, { 4 })) return E_INVALIDARG_;
+            tt::CallRefs refs;
+            owner_->AddRef();
+            refs.hold(owner_, [](void *p) { static_cast<StdHlinkBrowseContext *>(p)->Release(); });
+            auto *snap = new (std::nothrow) std::vector<StackEntry>();
+            if (!snap) return E_OUTOFMEMORY_;
+            refs.hold(snap, [](void *p) { delete static_cast<std::vector<StackEntry> *>(p); });
+            bool has_bw = false;
+            HLBWINFO_ bw = {};
+            int32_t cur_idx = -1;
+            DWORD next_id = 1;
+            pthread_mutex_lock(&owner_->lock_);
+            has_bw = owner_->has_bwinfo_;
+            bw = owner_->bwinfo_;
+            cur_idx = (int32_t)owner_->current_idx_;
+            next_id = (DWORD)owner_->next_hlid_;
+            *snap = owner_->stack_;
+            pthread_mutex_unlock(&owner_->lock_);
+            auto write_exact = [&](const void *src, ULONG sz) -> HRESULT {
+                ULONG wr = 0;
+                HRESULT whr;
+                { tt::AppCall app; whr = pStm->Write(src, sz, &wr); }
+                return (SUCCEEDED(whr) && wr == sz) ? S_OK : (FAILED(whr) ? whr : E_FAIL_);
+            };
+            DWORD magic = kBrowseMagic, ver = kBrowseVersion, bw_flag = has_bw ? 1u : 0u;
+            DWORD count = (DWORD)snap->size();
+            HRESULT hr;
+            if (FAILED(hr = write_exact(&magic, sizeof magic))) return hr;
+            if (FAILED(hr = write_exact(&ver, sizeof ver))) return hr;
+            if (FAILED(hr = write_exact(&bw_flag, sizeof bw_flag))) return hr;
+            if (has_bw && FAILED(hr = write_exact(&bw, sizeof bw))) return hr;
+            if (FAILED(hr = write_exact(&cur_idx, sizeof cur_idx))) return hr;
+            if (FAILED(hr = write_exact(&next_id, sizeof next_id))) return hr;
+            if (FAILED(hr = write_exact(&count, sizeof count))) return hr;
+            for (const auto &entry : *snap) {
+                ULONG hlid = entry.hlid;
+                if (FAILED(hr = write_exact(&hlid, sizeof hlid))) return hr;
+                IPersistStream_hl *ps = nullptr;
+                { tt::AppCall app; hr = entry.link->QueryInterface(IID_IPersistStream_hl, (void **)&ps); }
+                if (FAILED(hr) || !ps) return FAILED(hr) ? hr : E_FAIL_;
+                tt::UnwindUndo ps_u(ps, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); }, false);
+                if (!tt_probe_com_slots(ps, { 6 })) { ps_u.end(); tt::com_release_safe(ps); return E_FAIL_; }
+                { tt::AppCall app; hr = ps->Save(pStm, FALSE); }
+                ps_u.end();
+                tt::com_release_safe(ps);
+                if (FAILED(hr)) return hr;
+            }
+            if (fClearDirty) {
+                pthread_mutex_lock(&owner_->lock_);
+                owner_->dirty_ = false;
+                pthread_mutex_unlock(&owner_->lock_);
+            }
+            return S_OK;
+        }
+        HRESULT WINAPI GetSizeMax(uint64_t *cb) override
+        {
+            if (!cb || !tt_mem_writable(cb, sizeof(*cb))) return E_POINTER;
+            pthread_mutex_lock(&owner_->lock_);
+            uint64_t sz = 24u + (owner_->has_bwinfo_ ? (uint64_t)sizeof(HLBWINFO_) : 0u) +
+                          (uint64_t)owner_->stack_.size() * (4u + 4096u);
+            pthread_mutex_unlock(&owner_->lock_);
+            memcpy(cb, &sz, sizeof sz);
+            return S_OK;
+        }
     };
     PersistTearOff persist_{ this };
 
@@ -1783,6 +1922,7 @@ public:
         pthread_mutex_lock(&lock_);
         bwinfo_ = tmp;
         has_bwinfo_ = true;
+        dirty_ = true;
         pthread_mutex_unlock(&lock_);
         return S_OK;
     }
@@ -1827,6 +1967,7 @@ public:
         }
         stack_.push_back({ next_hlid_++, std::move(hl) });
         current_idx_ = 0;
+        dirty_ = true;
         pthread_mutex_unlock(&lock_);
         return S_OK;
     }
@@ -1856,6 +1997,7 @@ public:
         id = next_hlid_++;
         stack_.push_back({ id, std::move(hl) });
         current_idx_ = (int)stack_.size() - 1;
+        dirty_ = true;
         pthread_mutex_unlock(&lock_);
         dropped.clear();
         if (puHLID && !tt_poke_copy(puHLID, &id, sizeof id)) return E_POINTER;
@@ -1950,6 +2092,7 @@ public:
             return E_FAIL_;
         }
         current_idx_ = idx;
+        dirty_ = true;
         pthread_mutex_unlock(&lock_);
         return S_OK;
     }
@@ -2662,7 +2805,7 @@ static WINAPI HRESULT tt_HlinkGetSpecialReference(ULONG uReference, WCHAR **ppwz
         buf = tt::checked_add((size_t)size, sizeof(WCHAR), &alloc_sz) ? (WCHAR *)tt_CoTaskMemAlloc(alloc_sz) : nullptr;
         if (!buf) return (LONG)ERROR_NOT_ENOUGH_MEMORY;
         memset(buf, 0, alloc_sz);
-        return regget(hkcu, (const WCHAR *)kMain, (const WCHAR *)val_name, 0x00000002, nullptr, buf, &size);
+        return regget(hkcu, (const WCHAR *)kMain, (const WCHAR *)val_name, 0x00000002 /* RRF_RT_REG_SZ */, nullptr, buf, &size);
     });
     if (!buf) return E_OUTOFMEMORY_;
     if (r != 0) {

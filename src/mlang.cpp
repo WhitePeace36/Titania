@@ -9,6 +9,9 @@
 #include "util/ascii.h"
 #include "util/charset.h"
 #include "util/com_alloc.h"
+#include "util/com_box.h"
+#include "util/com_slots.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/oleaut_decl.h"
 #include "util/str_conv.h"
@@ -42,6 +45,7 @@ TT_GUID(IID_IMLangFontLink2,        0xDCCFC162, 0x2B38, 0x11D2, 0xB7, 0xEC, 0x00
 TT_GUID(IID_IMLangConvertCharset,   0xD66D6F98, 0xCDAA, 0x11D0, 0xB8, 0x22, 0x00, 0xC0, 0x4F, 0xC9, 0xB3, 0x1F);
 TT_GUID(IID_IMLangLineBreakConsole, 0xF5BE2EE1, 0xBFD7, 0x11D0, 0xB1, 0x88, 0x00, 0xAA, 0x00, 0x38, 0xC9, 0x69);
 TT_GUID(IID_IMLangString,           0xC04D65CE, 0xB70D, 0x11D0, 0xB1, 0x88, 0x00, 0xAA, 0x00, 0x38, 0xC9, 0x69);
+TT_GUID(IID_IMLangStringWStr,       0xC04D65D0, 0xB70D, 0x11D0, 0xB1, 0x88, 0x00, 0xAA, 0x00, 0x38, 0xC9, 0x69);
 TT_GUID(IID_IEnumCodePage,          0x275C23E3, 0x3747, 0x11D0, 0x9F, 0xEA, 0x00, 0xAA, 0x00, 0x3F, 0x86, 0x46);
 TT_GUID(IID_IEnumRfc1766,           0x3DC39D1D, 0xC030, 0x11D0, 0xB8, 0x1B, 0x00, 0xC0, 0x4F, 0xC9, 0xB3, 0x1F);
 TT_GUID(IID_IEnumScript,            0xAE5F1430, 0x388B, 0x11D2, 0x83, 0x80, 0x00, 0xC0, 0x4F, 0x8F, 0x5D, 0xA1);
@@ -232,6 +236,22 @@ struct IMLangString : tt::IUnknown {
     virtual HRESULT WINAPI SetMLStr(LONG lDestPos, LONG lDestLen, tt::IUnknown *pSrcMLStr, LONG lSrcPos, LONG lSrcLen) = 0;
     virtual HRESULT WINAPI GetMLStr(LONG lSrcPos, LONG lSrcLen, tt::IUnknown *pUnkOuter, DWORD dwClsContext,
                                     const GUID *piid, tt::IUnknown **ppDestMLStr, LONG *plDestPos, LONG *plDestLen) = 0;
+};
+
+struct IMLangStringWStr : IMLangString {
+    virtual HRESULT WINAPI SetWStr(LONG lDestPos, LONG lDestLen, const WCHAR *pszSrc, LONG cchSrc,
+                                   LONG *pcchActual, LONG *plActualLen) = 0;
+    virtual HRESULT WINAPI SetStrBufW(LONG lDestPos, LONG lDestLen, tt::IUnknown *pSrcBuf,
+                                      LONG *pcchActual, LONG *plActualLen) = 0;
+    virtual HRESULT WINAPI GetWStr(LONG lSrcPos, LONG lSrcLen, WCHAR *pszDest, LONG cchDest,
+                                   LONG *pcchActual, LONG *plActualLen) = 0;
+    virtual HRESULT WINAPI GetStrBufW(LONG lSrcPos, LONG lSrcMaxLen, tt::IUnknown **ppDestBuf, LONG *plDestLen) = 0;
+    virtual HRESULT WINAPI LockWStr(LONG lSrcPos, LONG lSrcLen, LONG lFlags, LONG cchRequest,
+                                    WCHAR **ppszDest, LONG *pcchDest, LONG *plDestLen) = 0;
+    virtual HRESULT WINAPI UnlockWStr(const WCHAR *pszSrc, LONG cchSrc, LONG *pcchActual, LONG *plActualLen) = 0;
+    virtual HRESULT WINAPI SetLocale(LONG lDestPos, LONG lDestLen, DWORD locale) = 0;
+    virtual HRESULT WINAPI GetLocale(LONG lSrcPos, LONG lSrcMaxLen, DWORD *plocale,
+                                     LONG *plLocalePos, LONG *plLocaleLen) = 0;
 };
 
 struct IMLangLineBreakConsole : tt::IUnknown {
@@ -1569,23 +1589,292 @@ public:
     }
 };
 
-class MLangStringObj final : public tt::Com<MLangStringObj, IMLangString> {
+class MLangStringObj final : public tt::Com<MLangStringObj, IMLangStringWStr> {
+    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     std::u16string str_;
+    DWORD locale_ = 0x0409;
+    std::u16string lock_buf_;
+    LONG lock_pos_ = 0;
+    LONG lock_len_ = 0;
+    bool locked_ = false;
+    bool lock_write_ = false;
 
 public:
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMLangString }); }
+    ~MLangStringObj() { pthread_mutex_destroy(&lock_); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        return qi(iid, out, { &IID_IMLangString, &IID_IMLangStringWStr });
+    }
     HRESULT WINAPI Sync(BOOL) override { return S_OK; }
     HRESULT WINAPI GetLength(LONG *plLen) override
     {
         if (!plLen || !tt_mem_writable(plLen, sizeof *plLen)) return E_INVALIDARG;
+        tt::ScopedLock l(lock_);
         *plLen = (LONG)str_.size();
         return S_OK;
     }
-    HRESULT WINAPI SetMLStr(LONG, LONG, tt::IUnknown *, LONG, LONG) override { return E_NOTIMPL; }
-    HRESULT WINAPI GetMLStr(LONG, LONG, tt::IUnknown *, DWORD, const GUID *, tt::IUnknown **pp, LONG *, LONG *) override
+    HRESULT WINAPI SetWStr(LONG lDestPos, LONG lDestLen, const WCHAR *pszSrc, LONG cchSrc,
+                           LONG *pcchActual, LONG *plActualLen) override
     {
-        if (pp && tt_mem_writable(pp, sizeof *pp)) *pp = nullptr;
+        if (pcchActual && !tt_mem_writable(pcchActual, sizeof *pcchActual)) return E_POINTER;
+        if (plActualLen && !tt_mem_writable(plActualLen, sizeof *plActualLen)) return E_POINTER;
+        if (lDestPos < 0) return E_INVALIDARG;
+        std::u16string src;
+        if (cchSrc != 0) {
+            if (!pszSrc) return E_INVALIDARG;
+            if (cchSrc < 0) {
+                if (!tt_read_guest_wstr(pszSrc, src)) return E_INVALIDARG;
+            } else {
+                size_t bytes = 0;
+                if (!tt::checked_mul((size_t)cchSrc, sizeof(WCHAR), &bytes) || !tt_mem_readable(pszSrc, bytes))
+                    return E_INVALIDARG;
+                if (!tt::try_str_reset_resize(src, (size_t)cchSrc)) return E_OUTOFMEMORY;
+                memcpy(&src[0], pszSrc, bytes);
+            }
+        }
+        {
+            tt::ScopedLock l(lock_);
+            if ((size_t)lDestPos > str_.size()) return E_INVALIDARG;
+            size_t del_len = (lDestLen < 0 || (size_t)lDestLen > str_.size() - (size_t)lDestPos)
+                                 ? (str_.size() - (size_t)lDestPos)
+                                 : (size_t)lDestLen;
+            size_t new_len = str_.size() - del_len + src.size();
+            if (new_len > (size_t)INT32_MAX) return E_OUTOFMEMORY;
+            if (!tt::try_str_reserve(str_, new_len)) return E_OUTOFMEMORY;
+            str_.replace((size_t)lDestPos, del_len, src);
+        }
+        LONG actual = (LONG)src.size();
+        if (pcchActual) *pcchActual = actual;
+        if (plActualLen) *plActualLen = actual;
+        return S_OK;
+    }
+    HRESULT WINAPI SetStrBufW(LONG, LONG, tt::IUnknown *, LONG *pcchActual, LONG *plActualLen) override
+    {
+        if (pcchActual && tt_mem_writable(pcchActual, sizeof *pcchActual)) *pcchActual = 0;
+        if (plActualLen && tt_mem_writable(plActualLen, sizeof *plActualLen)) *plActualLen = 0;
         return E_NOTIMPL;
+    }
+    HRESULT WINAPI GetWStr(LONG lSrcPos, LONG lSrcLen, WCHAR *pszDest, LONG cchDest,
+                           LONG *pcchActual, LONG *plActualLen) override
+    {
+        if (pcchActual && !tt_mem_writable(pcchActual, sizeof *pcchActual)) return E_POINTER;
+        if (plActualLen && !tt_mem_writable(plActualLen, sizeof *plActualLen)) return E_POINTER;
+        if (lSrcPos < 0 || (pszDest && cchDest < 0)) return E_INVALIDARG;
+        std::u16string slice;
+        LONG avail = 0;
+        {
+            tt::ScopedLock l(lock_);
+            if ((size_t)lSrcPos > str_.size()) return E_INVALIDARG;
+            size_t rem = str_.size() - (size_t)lSrcPos;
+            size_t take = (lSrcLen < 0 || (size_t)lSrcLen > rem) ? rem : (size_t)lSrcLen;
+            avail = (LONG)take;
+            if (pszDest) {
+                size_t copy = take < (size_t)cchDest ? take : (size_t)cchDest;
+                if (copy) {
+                    if (!tt::try_str_reset_resize(slice, copy)) return E_OUTOFMEMORY;
+                    memcpy(&slice[0], str_.data() + (size_t)lSrcPos, copy * sizeof(WCHAR));
+                }
+            }
+        }
+        if (!pszDest) {
+            if (pcchActual) *pcchActual = avail;
+            if (plActualLen) *plActualLen = avail;
+            return S_OK;
+        }
+        if (!slice.empty()) {
+            size_t bytes = slice.size() * sizeof(WCHAR);
+            if (!tt_mem_writable(pszDest, bytes)) return E_POINTER;
+            memcpy(pszDest, slice.data(), bytes);
+        }
+        LONG copied = (LONG)slice.size();
+        if (pcchActual) *pcchActual = copied;
+        if (plActualLen) *plActualLen = copied;
+        return S_OK;
+    }
+    HRESULT WINAPI GetStrBufW(LONG, LONG, tt::IUnknown **ppDestBuf, LONG *plDestLen) override
+    {
+        if (ppDestBuf && tt_mem_writable(ppDestBuf, sizeof *ppDestBuf)) *ppDestBuf = nullptr;
+        if (plDestLen && tt_mem_writable(plDestLen, sizeof *plDestLen)) *plDestLen = 0;
+        return E_NOTIMPL;
+    }
+    HRESULT WINAPI LockWStr(LONG lSrcPos, LONG lSrcLen, LONG lFlags, LONG cchRequest,
+                            WCHAR **ppszDest, LONG *pcchDest, LONG *plDestLen) override
+    {
+        if (ppszDest && !tt_mem_writable(ppszDest, sizeof *ppszDest)) return E_POINTER;
+        if (pcchDest && !tt_mem_writable(pcchDest, sizeof *pcchDest)) return E_POINTER;
+        if (plDestLen && !tt_mem_writable(plDestLen, sizeof *plDestLen)) return E_POINTER;
+        if (lSrcPos < 0 || cchRequest < 0) return E_INVALIDARG;
+        WCHAR *ptr = nullptr;
+        LONG out_cap = 0;
+        LONG len = 0;
+        {
+            tt::ScopedLock l(lock_);
+            if (locked_ || (size_t)lSrcPos > str_.size()) return E_INVALIDARG;
+            size_t rem = str_.size() - (size_t)lSrcPos;
+            size_t take = (lSrcLen < 0 || (size_t)lSrcLen > rem) ? rem : (size_t)lSrcLen;
+            size_t cap = (lFlags & 2 /* MLSTR_WRITE */) && (size_t)cchRequest > take ? (size_t)cchRequest : take;
+            if (!tt::try_str_reset_resize(lock_buf_, cap + 1)) return E_OUTOFMEMORY;
+            if (take) memcpy(&lock_buf_[0], str_.data() + (size_t)lSrcPos, take * sizeof(WCHAR));
+            lock_buf_[take] = 0;
+            lock_pos_ = lSrcPos;
+            lock_len_ = (LONG)take;
+            locked_ = true;
+            lock_write_ = (lFlags & 2) != 0;
+            ptr = (WCHAR *)lock_buf_.data();
+            out_cap = (LONG)cap;
+            len = (LONG)take;
+        }
+        if (ppszDest) *ppszDest = ptr;
+        if (pcchDest) *pcchDest = out_cap;
+        if (plDestLen) *plDestLen = len;
+        return S_OK;
+    }
+    HRESULT WINAPI UnlockWStr(const WCHAR *pszSrc, LONG cchSrc, LONG *pcchActual, LONG *plActualLen) override
+    {
+        if (pcchActual && !tt_mem_writable(pcchActual, sizeof *pcchActual)) return E_POINTER;
+        if (plActualLen && !tt_mem_writable(plActualLen, sizeof *plActualLen)) return E_POINTER;
+        LONG actual = 0;
+        {
+            tt::ScopedLock l(lock_);
+            if (!locked_) return E_INVALIDARG;
+            if (lock_write_ && pszSrc == (const WCHAR *)lock_buf_.data() && cchSrc >= 0) {
+                size_t use = (size_t)cchSrc < lock_buf_.size() ? (size_t)cchSrc : (lock_buf_.size() ? lock_buf_.size() - 1 : 0);
+                size_t pos = (size_t)lock_pos_ <= str_.size() ? (size_t)lock_pos_ : str_.size();
+                size_t del = (size_t)lock_len_ <= str_.size() - pos ? (size_t)lock_len_ : (str_.size() - pos);
+                if (!tt::try_str_reserve(str_, str_.size() - del + use)) {
+                    locked_ = false;
+                    lock_buf_.clear();
+                    return E_OUTOFMEMORY;
+                }
+                str_.replace(pos, del, lock_buf_.data(), use);
+                actual = (LONG)use;
+            } else {
+                actual = lock_len_;
+            }
+            locked_ = false;
+            lock_write_ = false;
+            lock_buf_.clear();
+        }
+        if (pcchActual) *pcchActual = actual;
+        if (plActualLen) *plActualLen = actual;
+        return S_OK;
+    }
+    HRESULT WINAPI SetLocale(LONG lDestPos, LONG lDestLen, DWORD locale) override
+    {
+        if (lDestPos < 0) return E_INVALIDARG;
+        tt::ScopedLock l(lock_);
+        if ((size_t)lDestPos > str_.size()) return E_INVALIDARG;
+        (void)lDestLen;
+        locale_ = locale;
+        return S_OK;
+    }
+    HRESULT WINAPI GetLocale(LONG lSrcPos, LONG lSrcMaxLen, DWORD *plocale,
+                             LONG *plLocalePos, LONG *plLocaleLen) override
+    {
+        if (plocale && !tt_mem_writable(plocale, sizeof *plocale)) return E_POINTER;
+        if (plLocalePos && !tt_mem_writable(plLocalePos, sizeof *plLocalePos)) return E_POINTER;
+        if (plLocaleLen && !tt_mem_writable(plLocaleLen, sizeof *plLocaleLen)) return E_POINTER;
+        if (lSrcPos < 0) return E_INVALIDARG;
+        DWORD loc = 0;
+        LONG avail = 0;
+        {
+            tt::ScopedLock l(lock_);
+            if ((size_t)lSrcPos > str_.size()) return E_INVALIDARG;
+            size_t rem = str_.size() - (size_t)lSrcPos;
+            avail = (LONG)((lSrcMaxLen < 0 || (size_t)lSrcMaxLen > rem) ? rem : (size_t)lSrcMaxLen);
+            loc = locale_;
+        }
+        if (plocale) *plocale = loc;
+        if (plLocalePos) *plLocalePos = lSrcPos;
+        if (plLocaleLen) *plLocaleLen = avail;
+        return S_OK;
+    }
+    HRESULT WINAPI SetMLStr(LONG lDestPos, LONG lDestLen, tt::IUnknown *pSrcMLStr, LONG lSrcPos, LONG lSrcLen) override
+    {
+        if (!pSrcMLStr || lDestPos < 0 || lSrcPos < 0) return E_INVALIDARG;
+        if (!tt_probe_com_slots(pSrcMLStr, { 0, 1, 2 })) return E_INVALIDARG;
+        AddRef();
+        tt::UnwindUndo self_u(this, [](void *p) { static_cast<MLangStringObj *>(p)->Release(); }, false);
+        IMLangStringWStr *src_w = nullptr;
+        HRESULT hr;
+        { tt::AppCall app; hr = pSrcMLStr->QueryInterface(IID_IMLangStringWStr, (void **)&src_w); }
+        if (hr < 0 || !src_w) { self_u.end(); Release(); return hr < 0 ? hr : E_NOINTERFACE; }
+        tt::UnwindUndo sw_u(src_w, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); }, false);
+        if (!tt_probe_com_slots(src_w, { 9 })) { sw_u.end(); tt::com_release_safe(src_w); self_u.end(); Release(); return E_INVALIDARG; }
+        LONG need = 0;
+        { tt::AppCall app; hr = src_w->GetWStr(lSrcPos, lSrcLen, nullptr, 0, &need, nullptr); }
+        if (hr < 0 || need < 0) { sw_u.end(); tt::com_release_safe(src_w); self_u.end(); Release(); return hr < 0 ? hr : E_FAIL; }
+        auto *tmp = new (std::nothrow) mlang_buf<WCHAR>();
+        if (!tmp) { sw_u.end(); tt::com_release_safe(src_w); self_u.end(); Release(); return E_OUTOFMEMORY; }
+        tt::UnwindUndo tmp_u(tmp, [](void *p) { delete static_cast<mlang_buf<WCHAR> *>(p); }, false);
+        if (need > 0) {
+            if (!tmp->resize((size_t)need)) {
+                tmp_u.end(); delete tmp; sw_u.end(); tt::com_release_safe(src_w); self_u.end(); Release();
+                return E_OUTOFMEMORY;
+            }
+            LONG got = 0;
+            { tt::AppCall app; hr = src_w->GetWStr(lSrcPos, lSrcLen, tmp->data(), need, &got, nullptr); }
+            if (hr < 0) {
+                tmp_u.end(); delete tmp; sw_u.end(); tt::com_release_safe(src_w); self_u.end(); Release();
+                return hr;
+            }
+            if (got < 0) got = 0;
+            if (got < need) need = got;
+        }
+        sw_u.end();
+        tt::com_release_safe(src_w);
+        static const WCHAR kEmpty = 0;
+        hr = SetWStr(lDestPos, lDestLen, need ? tmp->data() : &kEmpty, need, nullptr, nullptr);
+        tmp_u.end();
+        delete tmp;
+        self_u.end();
+        Release();
+        return hr;
+    }
+    HRESULT WINAPI GetMLStr(LONG lSrcPos, LONG lSrcLen, tt::IUnknown *pUnkOuter, DWORD dwClsContext,
+                            const GUID *piid, tt::IUnknown **ppDestMLStr, LONG *plDestPos, LONG *plDestLen) override
+    {
+        (void)dwClsContext;
+        if (ppDestMLStr && !tt_mem_writable(ppDestMLStr, sizeof *ppDestMLStr)) return E_POINTER;
+        if (ppDestMLStr) *ppDestMLStr = nullptr;
+        if (plDestPos && !tt_mem_writable(plDestPos, sizeof *plDestPos)) return E_POINTER;
+        if (plDestLen && !tt_mem_writable(plDestLen, sizeof *plDestLen)) return E_POINTER;
+        if (!ppDestMLStr || lSrcPos < 0) return E_INVALIDARG;
+        if (pUnkOuter) return (HRESULT)0x80040110; /* CLASS_E_NOAGGREGATION */
+        GUID want_iid = IID_IMLangString;
+        if (piid) {
+            if (!tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+            memcpy(&want_iid, piid, sizeof want_iid);
+        }
+        std::u16string slice;
+        DWORD loc = 0;
+        {
+            tt::ScopedLock l(lock_);
+            if ((size_t)lSrcPos > str_.size()) return E_INVALIDARG;
+            size_t rem = str_.size() - (size_t)lSrcPos;
+            size_t take = (lSrcLen < 0 || (size_t)lSrcLen > rem) ? rem : (size_t)lSrcLen;
+            if (take) {
+                if (!tt::try_str_reset_resize(slice, take)) return E_OUTOFMEMORY;
+                memcpy(&slice[0], str_.data() + (size_t)lSrcPos, take * sizeof(WCHAR));
+            }
+            loc = locale_;
+        }
+        auto *dst = new (std::nothrow) MLangStringObj();
+        if (!dst) return E_OUTOFMEMORY;
+        dst->str_ = std::move(slice);
+        dst->locale_ = loc;
+        LONG dlen = (LONG)dst->str_.size();
+        tt::IUnknown *out_u = nullptr;
+        HRESULT hr = dst->QueryInterface(want_iid, (void **)&out_u);
+        dst->Release();
+        if (hr < 0) return hr;
+        if (!tt_poke_copy(ppDestMLStr, &out_u, sizeof out_u)) {
+            tt::com_release_safe(out_u);
+            return E_POINTER;
+        }
+        if (plDestPos) *plDestPos = 0;
+        if (plDestLen) *plDestLen = dlen;
+        return S_OK;
     }
 };
 
@@ -1808,7 +2097,64 @@ class MultiLanguageObj final : public tt::Com<MultiLanguageObj, IMultiLanguage3>
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return o->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return o->AddRef(); }
         ULONG WINAPI Release() override { return o->Release(); }
-        HRESULT WINAPI BreakLineML(IMLangString *, LONG, LONG, LONG, LONG, LONG *, LONG *) override { return E_NOTIMPL; }
+        HRESULT WINAPI BreakLineML(IMLangString *pSrcMLStr, LONG lSrcPos, LONG lSrcLen, LONG cMinColumns,
+                                   LONG cMaxColumns, LONG *plLineLen, LONG *plSkipLen) override
+        {
+            if (plLineLen && !tt_mem_writable(plLineLen, sizeof *plLineLen)) return E_POINTER;
+            if (plSkipLen && !tt_mem_writable(plSkipLen, sizeof *plSkipLen)) return E_POINTER;
+            if (!pSrcMLStr || lSrcPos < 0 || cMinColumns < 0 || cMaxColumns <= 0) return E_INVALIDARG;
+            if (!tt_probe_com_slots(pSrcMLStr, { 0, 1, 2 })) return E_INVALIDARG;
+            o->AddRef();
+            tt::UnwindUndo self_u(o, [](void *p) { static_cast<MultiLanguageObj *>(p)->Release(); }, false);
+            IMLangStringWStr *sw = nullptr;
+            HRESULT hr;
+            { tt::AppCall app; hr = pSrcMLStr->QueryInterface(IID_IMLangStringWStr, (void **)&sw); }
+            if (hr < 0 || !sw) { self_u.end(); o->Release(); return hr < 0 ? hr : E_NOINTERFACE; }
+            tt::UnwindUndo sw_u(sw, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); }, false);
+            if (!tt_probe_com_slots(sw, { 9 })) { sw_u.end(); tt::com_release_safe(sw); self_u.end(); o->Release(); return E_INVALIDARG; }
+            LONG need = 0;
+            { tt::AppCall app; hr = sw->GetWStr(lSrcPos, lSrcLen, nullptr, 0, &need, nullptr); }
+            if (hr < 0 || need < 0) { sw_u.end(); tt::com_release_safe(sw); self_u.end(); o->Release(); return hr < 0 ? hr : E_FAIL; }
+            auto *buf = new (std::nothrow) mlang_buf<WCHAR>();
+            if (!buf) { sw_u.end(); tt::com_release_safe(sw); self_u.end(); o->Release(); return E_OUTOFMEMORY; }
+            tt::UnwindUndo buf_u(buf, [](void *p) { delete static_cast<mlang_buf<WCHAR> *>(p); }, false);
+            if (need > 0) {
+                if (!buf->resize((size_t)need)) {
+                    buf_u.end(); delete buf; sw_u.end(); tt::com_release_safe(sw); self_u.end(); o->Release();
+                    return E_OUTOFMEMORY;
+                }
+                LONG got = 0;
+                { tt::AppCall app; hr = sw->GetWStr(lSrcPos, lSrcLen, buf->data(), need, &got, nullptr); }
+                if (hr < 0) {
+                    buf_u.end(); delete buf; sw_u.end(); tt::com_release_safe(sw); self_u.end(); o->Release();
+                    return hr;
+                }
+                if (got < 0) got = 0;
+                if (got < need) need = got;
+            }
+            DWORD loc = 0;
+            if (tt_probe_com_slots(sw, { 14 })) {
+                tt::AppCall app;
+                sw->GetLocale(lSrcPos, need, &loc, nullptr, nullptr);
+            }
+            sw_u.end();
+            tt::com_release_safe(sw);
+            static const WCHAR kEmpty = 0;
+            LONG line_len = 0, skip_len = 0;
+            hr = BreakLineW(loc, need ? buf->data() : &kEmpty, need, cMaxColumns, &line_len, &skip_len);
+            buf_u.end();
+            delete buf;
+            self_u.end();
+            o->Release();
+            if (hr < 0) return hr;
+            if (cMinColumns > 0 && line_len < cMinColumns && need >= cMinColumns) {
+                line_len = need < cMaxColumns ? need : cMaxColumns;
+                skip_len = 0;
+            }
+            if (plLineLen) *plLineLen = line_len;
+            if (plSkipLen) *plSkipLen = skip_len;
+            return S_OK;
+        }
         HRESULT WINAPI BreakLineW(DWORD, const WCHAR *src, LONG len, LONG max_cols, LONG *line_len, LONG *skip_len) override
         {
             if (line_len && !tt_mem_writable(line_len, sizeof *line_len)) return E_POINTER;
@@ -1818,13 +2164,19 @@ class MultiLanguageObj final : public tt::Com<MultiLanguageObj, IMultiLanguage3>
             if (len && (!tt::checked_mul((size_t)len, sizeof(WCHAR), &bytes) || !tt_mem_readable(src, bytes)))
                 return E_INVALIDARG;
             LONG take = len < max_cols ? len : max_cols;
+            LONG skip = 0;
             if (take < len) {
                 LONG sp = take;
                 while (sp > 0 && src[sp - 1] != (WCHAR)u' ' && src[sp - 1] != (WCHAR)u'\t') sp--;
-                if (sp > 0) take = sp;
+                if (sp > 0) {
+                    LONG end = sp;
+                    while (end > 0 && (src[end - 1] == (WCHAR)u' ' || src[end - 1] == (WCHAR)u'\t')) end--;
+                    take = end;
+                    skip = sp - end;
+                }
             }
             if (line_len) *line_len = take;
-            if (skip_len) *skip_len = 0;
+            if (skip_len) *skip_len = skip;
             return S_OK;
         }
         HRESULT WINAPI BreakLineA(DWORD loc, UINT cp, const char *src, LONG len, LONG max_cols, LONG *line_len, LONG *skip_len) override

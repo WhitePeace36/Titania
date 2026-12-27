@@ -21,9 +21,12 @@
  */
 #include "user.h"
 #include "com.h"
+#include "istream.h"
 #include "util/call_refs.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
+#include "util/com_slots.h"
+#include "util/guest_copy.h"
 #include "util/k32_alloc.h"
 #include "util/owned_calls.h"
 #include "util/read_once.h"
@@ -44,6 +47,9 @@ template <class F> static F api(const char *dll, const char *n) { return (F)tt_b
 #define DRAGDROP_E_INVALIDHWND ((HRESULT)0x80040102)
 #define DV_E_FORMATETC ((HRESULT)0x80040064)
 #define DV_E_TYMED ((HRESULT)0x80040069)
+#define DV_E_DVASPECT ((HRESULT)0x8004006B)
+#define DV_E_LINDEX ((HRESULT)0x80040068)
+#define STG_E_MEDIUMFULL ((HRESULT)0x80030070)
 #define OLE_E_ADVISENOTSUPPORTED ((HRESULT)0x80040003)
 #define E_UNEXPECTED_ ((HRESULT)0x8000FFFF)
 #define SUCCEEDED(hr) ((HRESULT)(hr) >= 0)
@@ -90,7 +96,7 @@ using namespace tt_ole;
 
 namespace {
 
-constexpr DWORD MK_LBUTTON = 1, TYMED_HGLOBAL = 1, DVASPECT_CONTENT = 1;
+constexpr DWORD MK_LBUTTON = 1, TYMED_HGLOBAL = 1, TYMED_ISTREAM = 4, TYMED_GDI = 16, TYMED_MFPICT = 32, TYMED_ENHMF = 64, DVASPECT_CONTENT = 1;
 constexpr DWORD DROPEFFECT_COPY = 1, DROPEFFECT_MOVE = 2;
 
 struct DropBox {
@@ -254,21 +260,33 @@ bool data_bytes(IDataObject_ *d, UINT fmt, std::string &out)
 
 /* ---- an IDataObject over a Wayland offer (or the test hook's fake offer) ---- */
 class FormatEnum final : public tt::Com<FormatEnum, IEnumFORMATETC_> {
-    std::vector<UINT> f_; size_t pos_ = 0;
+    std::vector<FORMATETC_> f_; size_t pos_ = 0;
 public:
-    explicit FormatEnum(std::vector<UINT> f) : f_(std::move(f)) {}
+    explicit FormatEnum(std::vector<FORMATETC_> f) : f_(std::move(f)) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IEnumFORMATETC_ }); }
     HRESULT WINAPI Next(ULONG n, FORMATETC_ *out, ULONG *fetched) override
     {
+        if (fetched && !tt_mem_writable(fetched, sizeof *fetched)) return E_POINTER;
         if (!out) return E_POINTER;
+        size_t bytes = 0;
+        if (n && (!tt::checked_mul((size_t)n, sizeof *out, &bytes) || !tt_mem_writable(out, bytes))) return E_POINTER;
         ULONG k = 0;
-        for (; k < n && pos_ < f_.size(); k++, pos_++) out[k] = { (WORD)f_[pos_], nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
+        for (; k < n && pos_ < f_.size(); k++, pos_++) out[k] = f_[pos_];
         if (fetched) *fetched = k;
         return k == n ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Skip(ULONG n) override { if (n > f_.size() - pos_) { pos_ = f_.size(); return S_FALSE; } pos_ += n; return S_OK; }
     HRESULT WINAPI Reset() override { pos_ = 0; return S_OK; }
-    HRESULT WINAPI Clone(IEnumFORMATETC_ **out) override { if (!out) return E_POINTER; *out = nullptr; FormatEnum *e = new (std::nothrow) FormatEnum(f_); if (!e) return E_OUTOFMEMORY; e->pos_ = pos_; *out = e; return S_OK; }
+    HRESULT WINAPI Clone(IEnumFORMATETC_ **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
+        *out = nullptr;
+        FormatEnum *e = new (std::nothrow) FormatEnum(f_);
+        if (!e) return E_OUTOFMEMORY;
+        e->pos_ = pos_;
+        *out = e;
+        return S_OK;
+    }
 };
 
 struct fake_offer { std::vector<std::pair<std::string, std::string>> items; DWORD last_effect = 0; std::string last_mime; bool finished = false; DWORD finish_effect = 0; };
@@ -284,27 +302,239 @@ bool offer_read(uint64_t id, const char *mime, tt::TryBuf &out)
     return tt_wl_dnd_read(id, mime, out, 3000);
 }
 
+HANDLE dup_global_dnd(HANDLE h)
+{
+    void *s = h ? tt_GlobalLock(h) : nullptr;
+    if (!s) return nullptr;
+    SIZE_T n = tt_GlobalSize(h);
+    HANDLE r = tt_GlobalAlloc(0x0042 /* GMEM_MOVEABLE | GMEM_ZEROINIT */, n ? n : 1);
+    if (!r) { tt_GlobalUnlock(h); return nullptr; }
+    void *d = tt_GlobalLock(r);
+    if (!d) { tt_GlobalUnlock(h); tt_GlobalFree(r); return nullptr; }
+    if (n) memcpy(d, s, n);
+    tt_GlobalUnlock(h);
+    tt_GlobalUnlock(r);
+    return r;
+}
+
+bool read_stream_to_buf_dnd(IStream_ *s, tt::TryBuf &out)
+{
+    if (!s || !tt_probe_com_slots(s, { 3 })) return false;
+    uint64_t old = 0;
+    bool have_old = false;
+    if (tt_probe_com_slots(s, { 5 })) {
+        tt::AppCall app;
+        have_old = s->Seek(0, 1 /* STREAM_SEEK_CUR */, &old) >= 0;
+        s->Seek(0, 0 /* STREAM_SEEK_SET */, nullptr);
+    }
+    constexpr size_t kChunk = 65536u;
+    uint8_t *tmp = (uint8_t *)tt_heap_alloc(kChunk, false);
+    if (!tmp) return false;
+    tt::UnwindUndo tmp_u(tmp, tt_heap_free, false);
+    bool ok = true;
+    for (;;) {
+        ULONG got = 0;
+        HRESULT rhr;
+        { tt::AppCall app; rhr = s->Read(tmp, (ULONG)kChunk, &got); }
+        if (rhr < 0) { ok = false; break; }
+        if (!got) break;
+        if (got > kChunk) got = (ULONG)kChunk;
+        if (!out.append(tmp, got)) { ok = false; break; }
+    }
+    if (have_old) { tt::AppCall app; s->Seek((int64_t)old, 0 /* STREAM_SEEK_SET */, nullptr); }
+    tmp_u.end();
+    tt_heap_free(tmp);
+    return ok;
+}
+
+bool dup_medium_dnd(WORD cf, const STGMEDIUM_ &src, STGMEDIUM_ &dst)
+{
+    dst = {};
+    switch (src.tymed) {
+    case TYMED_HGLOBAL: {
+        HANDLE h = dup_global_dnd(src.hGlobal);
+        if (!h) return false;
+        dst.tymed = TYMED_HGLOBAL;
+        dst.hGlobal = h;
+        return true;
+    }
+    case TYMED_ISTREAM: {
+        auto *buf = new (std::nothrow) tt::TryBuf();
+        if (!buf) return false;
+        tt::UnwindUndo buf_u(buf, [](void *p) { delete static_cast<tt::TryBuf *>(p); }, false);
+        bool ok = read_stream_to_buf_dnd((IStream_ *)src.hGlobal, *buf);
+        IStream_ *ns = nullptr;
+        if (ok) {
+            HANDLE hg = tt_GlobalAlloc(0x0042, buf->size() ? buf->size() : 1);
+            if (hg) {
+                void *d = tt_GlobalLock(hg);
+                if (d) {
+                    if (buf->size()) memcpy(d, buf->data(), buf->size());
+                    tt_GlobalUnlock(hg);
+                    if (api<HRESULT (WINAPI *)(HANDLE, BOOL, IStream_ **)>("ole32", "CreateStreamOnHGlobal")(hg, TRUE, &ns) < 0) {
+                        tt_GlobalFree(hg);
+                        ns = nullptr;
+                    } else if (ns && buf->size() == 0) {
+                        ns->SetSize(0);
+                    }
+                } else {
+                    tt_GlobalFree(hg);
+                }
+            }
+        }
+        buf_u.end();
+        delete buf;
+        if (!ns) return false;
+        dst.tymed = TYMED_ISTREAM;
+        dst.hGlobal = (HANDLE)ns;
+        return true;
+    }
+    case TYMED_GDI:
+    case TYMED_MFPICT:
+    case TYMED_ENHMF: {
+        HANDLE h = nullptr;
+        if (src.tymed == TYMED_ENHMF) {
+            auto cemf = api<HANDLE (WINAPI *)(HANDLE, const WCHAR *)>("gdi32", "CopyEnhMetaFileW");
+            h = cemf ? cemf(src.hGlobal, nullptr) : nullptr;
+        } else {
+            h = api<HANDLE (WINAPI *)(HANDLE, WORD, UINT)>("ole32", "OleDuplicateData")(src.hGlobal, cf, 0);
+        }
+        if (!h) return false;
+        dst.tymed = src.tymed;
+        dst.hGlobal = h;
+        return true;
+    }
+    default:
+        return false;
+    }
+}
+
 class OfferData final : public tt::Com<OfferData, IDataObject_> {
+    struct StoredEntry {
+        FORMATETC_ fe;
+        bool has_bytes = false;
+        std::vector<uint8_t> bytes;
+        STGMEDIUM_ med = {};
+    };
+    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     uint64_t id_;
     std::vector<std::pair<UINT, std::string>> formats_;   /* format, the MIME type it is read from */
-    const std::string *mime_of(UINT fmt) { for (auto &f : formats_) if (f.first == fmt) return &f.second; return nullptr; }
-    HRESULT check(const FORMATETC_ &f, const std::string **mime) { return !(*mime = mime_of(f.cfFormat)) ? DV_E_FORMATETC : !(f.tymed & TYMED_HGLOBAL) ? DV_E_TYMED : S_OK; }
+    std::vector<StoredEntry> stored_;
+    const std::string *mime_of(UINT fmt) const { for (auto &f : formats_) if (f.first == fmt) return &f.second; return nullptr; }
+    int find_stored_locked(const FORMATETC_ &f) const
+    {
+        for (size_t i = 0; i < stored_.size(); i++) {
+            const FORMATETC_ &e = stored_[i].fe;
+            if (e.cfFormat == f.cfFormat && e.dwAspect == f.dwAspect && e.lindex == f.lindex)
+                return (int)i;
+        }
+        return -1;
+    }
+    HRESULT check_offer(const FORMATETC_ &f, const std::string **mime) const
+    {
+        if (f.dwAspect != DVASPECT_CONTENT) return DV_E_DVASPECT;
+        if (f.lindex != -1) return DV_E_LINDEX;
+        return !(*mime = mime_of(f.cfFormat)) ? DV_E_FORMATETC : !(f.tymed & (TYMED_HGLOBAL | TYMED_ISTREAM)) ? DV_E_TYMED : S_OK;
+    }
+    static bool make_medium_from_bytes(DWORD req_tymed, DWORD stored_tymed, const uint8_t *data, size_t len, STGMEDIUM_ &dst)
+    {
+        dst = {};
+        bool want_stream = (req_tymed & TYMED_ISTREAM) && (!(req_tymed & TYMED_HGLOBAL) || stored_tymed == TYMED_ISTREAM);
+        HANDLE hg = tt_GlobalAlloc(0x0042 /* GMEM_MOVEABLE | GMEM_ZEROINIT */, len ? len : 1);
+        if (!hg) return false;
+        void *d = tt_GlobalLock(hg);
+        if (!d) { tt_GlobalFree(hg); return false; }
+        if (len) memcpy(d, data, len);
+        tt_GlobalUnlock(hg);
+        if (want_stream) {
+            IStream_ *st = nullptr;
+            HRESULT hr = api<HRESULT (WINAPI *)(HANDLE, BOOL, IStream_ **)>("ole32", "CreateStreamOnHGlobal")(hg, TRUE, &st);
+            if (FAILED(hr) || !st) { tt_GlobalFree(hg); return false; }
+            if (len == 0) st->SetSize(0);
+            dst.tymed = TYMED_ISTREAM;
+            dst.hGlobal = (HANDLE)st;
+            return true;
+        }
+        dst.tymed = TYMED_HGLOBAL;
+        dst.hGlobal = hg;
+        return true;
+    }
 public:
     OfferData(uint64_t id, const std::vector<std::string> &mimes) : id_(id), formats_(tt_clip_formats_of_mimes(mimes)) {}
+    ~OfferData()
+    {
+        std::vector<StoredEntry> doomed;
+        {
+            tt::ScopedLock l(lock_);
+            doomed.swap(stored_);
+        }
+        auto rel = api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium");
+        for (auto &e : doomed) {
+            if (!e.has_bytes && e.med.tymed) rel(&e.med);
+        }
+        pthread_mutex_destroy(&lock_);
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDataObject_ }); }
     HRESULT WINAPI QueryGetData(FORMATETC_ *f) override
     {
-        if (!f) return E_INVALIDARG;
+        FORMATETC_ fe = {};
+        if (!f || !tt_peek_copy(&fe, f, sizeof fe)) return E_INVALIDARG;
+        {
+            tt::ScopedLock l(lock_);
+            int idx = find_stored_locked(fe);
+            if (idx >= 0) {
+                DWORD avail = stored_[idx].has_bytes ? (TYMED_HGLOBAL | TYMED_ISTREAM) : stored_[idx].med.tymed;
+                return (avail & fe.tymed) ? S_OK : DV_E_TYMED;
+            }
+        }
         const std::string *mime;
-        return check(*f, &mime);
+        return check_offer(fe, &mime);
     }
     HRESULT WINAPI GetData(FORMATETC_ *f, STGMEDIUM_ *m) override
     {
-        if (!f || !m) return E_INVALIDARG;
-        FORMATETC_ fe;
-        tt_read_once(fe, f);
+        FORMATETC_ fe = {};
+        if (!f || !m || !tt_peek_copy(&fe, f, sizeof fe) || !tt_mem_writable(m, sizeof *m)) return E_INVALIDARG;
+        {
+            bool found_stored = false, tymed_ok = false, is_bytes = false;
+            DWORD stored_tymed = 0;
+            std::vector<uint8_t> snap_bytes;
+            STGMEDIUM_ dup = {};
+            bool dup_ok = false;
+            {
+                tt::ScopedLock l(lock_);
+                int idx = find_stored_locked(fe);
+                if (idx >= 0) {
+                    found_stored = true;
+                    is_bytes = stored_[idx].has_bytes;
+                    stored_tymed = stored_[idx].fe.tymed;
+                    DWORD avail = is_bytes ? (TYMED_HGLOBAL | TYMED_ISTREAM) : stored_[idx].med.tymed;
+                    tymed_ok = (avail & fe.tymed) != 0;
+                    if (tymed_ok) {
+                        if (is_bytes) {
+                            if (tt::try_vec_grow(snap_bytes, stored_[idx].bytes.size())) {
+                                snap_bytes.assign(stored_[idx].bytes.begin(), stored_[idx].bytes.end());
+                                dup_ok = true;
+                            }
+                        } else {
+                            dup_ok = dup_medium_dnd(stored_[idx].fe.cfFormat, stored_[idx].med, dup);
+                        }
+                    }
+                }
+            }
+            if (found_stored) {
+                if (!tymed_ok) return DV_E_TYMED;
+                if (!dup_ok) return E_OUTOFMEMORY;
+                if (is_bytes && !make_medium_from_bytes(fe.tymed, stored_tymed, snap_bytes.data(), snap_bytes.size(), dup))
+                    return E_OUTOFMEMORY;
+                if (!tt_poke_copy(m, &dup, sizeof dup)) {
+                    api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(&dup);
+                    return E_POINTER;
+                }
+                return S_OK;
+            }
+        }
         const std::string *found;
-        HRESULT hr = check(fe, &found);
+        HRESULT hr = check_offer(fe, &found);
         if (hr != S_OK) return hr;
         const std::string mime = *found;   /* the program may release the object during the read */
         tt::TryBuf b;
@@ -312,23 +542,182 @@ public:
         bool oom = false;
         HANDLE hg = tt_clip_import(fe.cfFormat, mime, b.data(), b.size(), &oom);
         if (!hg) return oom ? E_OUTOFMEMORY : E_UNEXPECTED_;
-        m->tymed = TYMED_HGLOBAL; m->hGlobal = hg; m->pUnkForRelease = nullptr;
+        STGMEDIUM_ out_m = {};
+        if (!(fe.tymed & TYMED_HGLOBAL) && (fe.tymed & TYMED_ISTREAM)) {
+            IStream_ *st = nullptr;
+            hr = api<HRESULT (WINAPI *)(HANDLE, BOOL, IStream_ **)>("ole32", "CreateStreamOnHGlobal")(hg, TRUE, &st);
+            if (FAILED(hr) || !st) { tt_GlobalFree(hg); return FAILED(hr) ? hr : E_OUTOFMEMORY; }
+            out_m.tymed = TYMED_ISTREAM;
+            out_m.hGlobal = (HANDLE)st;
+        } else {
+            out_m.tymed = TYMED_HGLOBAL;
+            out_m.hGlobal = hg;
+        }
+        if (!tt_poke_copy(m, &out_m, sizeof out_m)) {
+            api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(&out_m);
+            return E_POINTER;
+        }
         return S_OK;
     }
-    HRESULT WINAPI GetDataHere(FORMATETC_ *, STGMEDIUM_ *) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetDataHere(FORMATETC_ *f, STGMEDIUM_ *m) override
+    {
+        FORMATETC_ fe = {};
+        STGMEDIUM_ lm = {};
+        if (!f || !m || !tt_peek_copy(&fe, f, sizeof fe) || !tt_peek_copy(&lm, m, sizeof lm)) return E_INVALIDARG;
+        if (lm.tymed != TYMED_HGLOBAL && lm.tymed != TYMED_ISTREAM) return DV_E_TYMED;
+        if (!lm.hGlobal) return E_INVALIDARG;
+        FORMATETC_ g = fe;
+        g.tymed = TYMED_HGLOBAL | TYMED_ISTREAM;
+        STGMEDIUM_ tmp = {};
+        HRESULT hr = GetData(&g, &tmp);
+        if (FAILED(hr)) return hr;
+        auto *buf = new (std::nothrow) tt::TryBuf();
+        if (!buf) {
+            api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(&tmp);
+            return E_OUTOFMEMORY;
+        }
+        tt::UnwindUndo buf_u(buf, [](void *p) { delete static_cast<tt::TryBuf *>(p); }, false);
+        bool have_bytes = false;
+        if (tmp.tymed == TYMED_HGLOBAL && tmp.hGlobal) {
+            void *s = tt_GlobalLock(tmp.hGlobal);
+            if (s) {
+                SIZE_T n = tt_GlobalSize(tmp.hGlobal);
+                have_bytes = buf->append(s, n);
+                tt_GlobalUnlock(tmp.hGlobal);
+            }
+        } else if (tmp.tymed == TYMED_ISTREAM && tmp.hGlobal) {
+            have_bytes = read_stream_to_buf_dnd((IStream_ *)tmp.hGlobal, *buf);
+        }
+        api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(&tmp);
+        if (!have_bytes) { buf_u.end(); delete buf; return E_OUTOFMEMORY; }
+        if (lm.tymed == TYMED_HGLOBAL) {
+            if (tt_GlobalSize(lm.hGlobal) < buf->size()) {
+                hr = STG_E_MEDIUMFULL;
+            } else {
+                void *d = tt_GlobalLock(lm.hGlobal);
+                if (!d) hr = E_OUTOFMEMORY;
+                else {
+                    if (buf->size()) memcpy(d, buf->data(), buf->size());
+                    tt_GlobalUnlock(lm.hGlobal);
+                    hr = S_OK;
+                }
+            }
+        } else {
+            if (!tt_probe_com_slots(lm.hGlobal, { 4 })) {
+                hr = E_INVALIDARG;
+            } else {
+                hr = S_OK;
+                size_t off = 0;
+                while (off < buf->size()) {
+                    ULONG chunk = (ULONG)((buf->size() - off) < 65536u ? (buf->size() - off) : 65536u);
+                    ULONG wr = 0;
+                    { tt::AppCall app; hr = ((IStream_ *)lm.hGlobal)->Write(buf->data() + off, chunk, &wr); }
+                    if (FAILED(hr)) break;
+                    off += chunk;
+                }
+            }
+        }
+        buf_u.end();
+        delete buf;
+        return hr;
+    }
     HRESULT WINAPI GetCanonicalFormatEtc(FORMATETC_ *in, FORMATETC_ *out) override
     {
-        if (!in || !out) return E_INVALIDARG;
-        *out = *in; out->ptd = nullptr;
+        FORMATETC_ lf = {};
+        if (!in || !out || !tt_peek_copy(&lf, in, sizeof lf)) return E_INVALIDARG;
+        lf.ptd = nullptr;
+        if (!tt_poke_copy(out, &lf, sizeof lf)) return E_POINTER;
         return 0x00040130;   /* DATA_S_SAMEFORMATETC */
     }
-    HRESULT WINAPI SetData(FORMATETC_ *, STGMEDIUM_ *, BOOL) override { return E_NOTIMPL; }
+    HRESULT WINAPI SetData(FORMATETC_ *f, STGMEDIUM_ *m, BOOL release) override
+    {
+        FORMATETC_ fe = {};
+        STGMEDIUM_ lm = {};
+        if (!f || !m || !tt_peek_copy(&fe, f, sizeof fe) || !tt_peek_copy(&lm, m, sizeof lm)) return E_INVALIDARG;
+        if (lm.tymed != TYMED_HGLOBAL && lm.tymed != TYMED_ISTREAM && lm.tymed != TYMED_GDI &&
+            lm.tymed != TYMED_MFPICT && lm.tymed != TYMED_ENHMF)
+            return DV_E_TYMED;
+        if (!lm.hGlobal) return E_INVALIDARG;
+        fe.ptd = nullptr;
+        fe.tymed = lm.tymed;
+        StoredEntry entry;
+        entry.fe = fe;
+        if (lm.tymed == TYMED_HGLOBAL || lm.tymed == TYMED_ISTREAM) {
+            entry.has_bytes = true;
+            if (lm.tymed == TYMED_HGLOBAL) {
+                void *s = tt_GlobalLock(lm.hGlobal);
+                if (!s) return E_OUTOFMEMORY;
+                SIZE_T n = tt_GlobalSize(lm.hGlobal);
+                bool ok = !n || tt::try_vec_grow(entry.bytes, n);
+                if (ok && n) entry.bytes.assign((const uint8_t *)s, (const uint8_t *)s + n);
+                tt_GlobalUnlock(lm.hGlobal);
+                if (!ok) return E_OUTOFMEMORY;
+            } else {
+                auto *tb = new (std::nothrow) tt::TryBuf();
+                if (!tb) return E_OUTOFMEMORY;
+                tt::UnwindUndo tb_u(tb, [](void *p) { delete static_cast<tt::TryBuf *>(p); }, false);
+                bool ok = read_stream_to_buf_dnd((IStream_ *)lm.hGlobal, *tb);
+                if (ok && tb->size()) {
+                    ok = tt::try_vec_grow(entry.bytes, tb->size());
+                    if (ok) entry.bytes.assign(tb->data(), tb->data() + tb->size());
+                }
+                tb_u.end();
+                delete tb;
+                if (!ok) return E_OUTOFMEMORY;
+            }
+        } else {
+            if (!dup_medium_dnd(fe.cfFormat, lm, entry.med)) return E_OUTOFMEMORY;
+        }
+        STGMEDIUM_ old_med = {};
+        bool have_old = false;
+        {
+            tt::ScopedLock l(lock_);
+            int idx = find_stored_locked(fe);
+            if (idx >= 0) {
+                if (!stored_[idx].has_bytes && stored_[idx].med.tymed) {
+                    old_med = stored_[idx].med;
+                    have_old = true;
+                }
+                stored_[idx] = std::move(entry);
+            } else {
+                if (!tt::try_vec_grow(stored_, stored_.size() + 1)) {
+                    l.unlock();
+                    if (!entry.has_bytes && entry.med.tymed)
+                        api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(&entry.med);
+                    return E_OUTOFMEMORY;
+                }
+                stored_.push_back(std::move(entry));
+            }
+        }
+        if (have_old) api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(&old_med);
+        if (release) api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(tt_mem_writable(m, sizeof *m) ? m : &lm);
+        return S_OK;
+    }
     HRESULT WINAPI EnumFormatEtc(DWORD dir, IEnumFORMATETC_ **out) override
     {
-        if (!out) return E_INVALIDARG;
-        if (dir != 1 /* DATADIR_GET */) { *out = nullptr; return E_NOTIMPL; }
-        std::vector<UINT> f; for (auto &x : formats_) f.push_back(x.first);
-        *out = new (std::nothrow) FormatEnum(f);
+        if (!out || !tt_mem_writable(out, sizeof *out)) return E_INVALIDARG;
+        *out = nullptr;
+        if (dir != 1 /* DATADIR_GET */ && dir != 2 /* DATADIR_SET */) return E_INVALIDARG;
+        std::vector<FORMATETC_> list;
+        if (dir == 1) {
+            for (const auto &x : formats_)
+                list.push_back({ (WORD)x.first, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL | TYMED_ISTREAM });
+        }
+        {
+            tt::ScopedLock l(lock_);
+            for (const auto &s : stored_) {
+                bool dup = false;
+                for (auto &it : list) {
+                    if (it.cfFormat == s.fe.cfFormat && it.dwAspect == s.fe.dwAspect && it.lindex == s.fe.lindex) {
+                        it.tymed |= s.fe.tymed;
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) list.push_back(s.fe);
+            }
+        }
+        *out = new (std::nothrow) FormatEnum(std::move(list));
         return *out ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI DAdvise(FORMATETC_ *, DWORD, void *, DWORD *) override { return OLE_E_ADVISENOTSUPPORTED; }
