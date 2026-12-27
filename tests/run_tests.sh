@@ -8027,6 +8027,7 @@ if [ -e "$_other/tests/test_nh_d2_com_1440.exe" ]; then
     run "test_nh_d2_com_1440 across architectures (32 <-> 64-bit Domain 2 COM/OLE/ORPC handoffs: NH-07, NH-08, NH-10, NH-16/17, NH-18)" "TEST_NH_D2_COM_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_nh_d2_com_1440.exe --cross
 else skip "test_nh_d2_com_1440 across architectures" "build the other architecture's test-bins"; fi
 run "test_ubisoft_schannel_1440 (Ubisoft Connect live-app fix: CredHandle-scoped Schannel session cache, FreeCredentialsHandle purge, SslEmptyCacheW/A, dwSessionLifespan v4/v5, SCH_CRED_DISABLE_RECONNECTS)" "TEST_UBISOFT_SCHANNEL_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_ubisoft_schannel_1440.exe
+run "test_p8s6_fuzz_web_net_ent_1440 (Phase 8 Pass 1 Suite 6: 3-stage Win11 vs Titania differential fuzzer — http_net, web_xml, wmi_odbc across 27 web/net/enterprise stub files)" "TEST_P8S6_FUZZ_WEB_NET_ENT_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_p8s6_fuzz_web_net_ent_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
