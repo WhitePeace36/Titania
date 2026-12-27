@@ -3112,9 +3112,7 @@ static HRESULT wic_create_metadata_writer_from_reader_depth(IWICMetadataReader_ 
             w_undo.end(); w->Release(); return E_OUTOFMEMORY;
         }
         if (cnt > 1024u) {
-            void *probe = malloc((size_t)cnt * sizeof(ItemRef));
-            if (!probe) { w_undo.end(); w->Release(); return E_OUTOFMEMORY; }
-            free(probe);
+            if (!tt::try_alloc_probe((size_t)cnt * sizeof(ItemRef))) { w_undo.end(); w->Release(); return E_OUTOFMEMORY; }
         }
         struct PvTriple { PROPVARIANT sc, id, val; };
         auto clear_one = [](PROPVARIANT &v) { PROPVARIANT tmp = v; memset(&v, 0, sizeof v); wic_pv_clear(&tmp); };

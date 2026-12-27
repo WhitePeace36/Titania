@@ -1247,9 +1247,7 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
                 fs->Release();
                 return E_OUTOFMEMORY;
             }
-            void *probe = malloc(vec_cb);
-            if (!probe) { fs->Release(); return E_OUTOFMEMORY; }
-            free(probe);
+            if (!tt::try_alloc_probe(vec_cb)) { fs->Release(); return E_OUTOFMEMORY; }
             fs->entries.reserve(num_indices);
             for (UINT32 i = 0; i < num_indices; i++)
                 fs->entries.push_back(entries[snap[i]]);

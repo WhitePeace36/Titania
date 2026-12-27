@@ -1480,14 +1480,12 @@ static BOOL set_comp(void *himc, DWORD index, const void *comp, DWORD clen, cons
         if (wlen > (size_t)INT_MAX) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         if (wlen) {
             size_t need = 0;
-            if (!tt::checked_mul(wlen + 1, sizeof(char16_t), &need)) {
+            if (wlen > s.max_size() || !tt::checked_mul(wlen + 1, sizeof(char16_t), &need)) {
                 tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
                 return FALSE;
             }
-            void *probe = malloc(need);
-            if (!probe) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-            free(probe);
-            s.assign(wp, wlen);
+            if (wlen > 7 && !tt::try_alloc_probe(need)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            std::u16string(wp, wlen).swap(s);
         }
     }
     {

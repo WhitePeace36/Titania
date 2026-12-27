@@ -2220,9 +2220,7 @@ static HRESULT reader_parse_raw_bytes(WS_XML_READER *r) {
         elem->localNameStr = "Binary";
         xmlnode_sync_pub(elem);
         if (r->rawInputBytes.size()) {
-            void *probe = malloc(r->rawInputBytes.size());
-            if (!probe) { delete elem; delete txt; return E_OUTOFMEMORY; }
-            free(probe);
+            if (!tt::try_alloc_probe(r->rawInputBytes.size())) { delete elem; delete txt; return E_OUTOFMEMORY; }
             txt->binBytes.assign((const uint8_t *)r->rawInputBytes.data(),
                                  (const uint8_t *)r->rawInputBytes.data() + r->rawInputBytes.size());
         }

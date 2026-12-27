@@ -1,6 +1,7 @@
 /* crypt_cmsg_encode.cpp: encoding, CryptMsgOpenToEncode, CryptMsgUpdate, CryptMsgOpenToDecode (split from crypt_cmsg.cpp) */
 #include "crypt_cmsg_internal.h"
 #include "util/guest_array.h"
+#include "util/try_alloc.h"
 #include <new>
 
 namespace tt_cmsg {
@@ -14,10 +15,10 @@ static bool bytes_reserve_checked(bytes &v, size_t need, bool grow)
         size_t g = 0;
         if (tt::checked_add(v.capacity(), half, &g) && g > want) want = g;
     }
-    void *probe = malloc(want ? want : 1);
-    if (!probe && want > need) { want = need; probe = malloc(want ? want : 1); }
-    if (!probe) return false;
-    free(probe);
+    if (!tt::try_alloc_probe(want)) {
+        if (want <= need || !tt::try_alloc_probe(need)) return false;
+        want = need;
+    }
     v.reserve(want);
     return true;
 }

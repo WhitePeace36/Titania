@@ -215,23 +215,22 @@ static bool try_build_input_names(const std::vector<std::string> &names, UINT32 
         }
     }
     size_t need = 0, probe_sz = 0;
-    if (!tt::checked_add(len, (size_t)64, &need) || !tt::checked_add(need, extra_probe, &probe_sz)) return false;
+    if (len > out.max_size() || !tt::checked_add(len, (size_t)64, &need) || !tt::checked_add(need, extra_probe, &probe_sz)) return false;
     if (!d2d_bytes_fit_ram(probe_sz)) return false;
-    void *probe = malloc(probe_sz);
-    if (!probe) return false;
-    free(probe);
-    out.clear();
-    out.reserve(len);
+    if (!tt::try_alloc_probe(probe_sz)) return false;
+    std::string tmp;
+    tmp.reserve(len);
     for (UINT32 i = 0; i < n; i++) {
-        if (i) out.push_back('|');
+        if (i) tmp.push_back('|');
         if (i < names.size()) {
-            out += names[i];
+            tmp += names[i];
         } else {
             char buf[24];
             int k = snprintf(buf, sizeof buf, "Source%u", i);
-            if (k > 0) out.append(buf, (size_t)k);
+            if (k > 0) tmp.append(buf, (size_t)k);
         }
     }
+    out.swap(tmp);
     return true;
 }
 static std::string input_names(const EffectDesc &d, UINT32 n)
@@ -595,9 +594,7 @@ HRESULT Effect::SetInputCount(UINT32 n)
         FLock l(dev->factory);
         if (frozen) return D2DERR_WRONG_STATE;
         if (n > inputs.capacity()) {
-            void *p = malloc(need_in);
-            if (!p) return E_OUTOFMEMORY;
-            free(p);
+            if (!tt::try_alloc_probe(need_in)) return E_OUTOFMEMORY;
             inputs.reserve(n);
         }
         if (n < inputs.size()) {

@@ -20,6 +20,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/live_com.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include <algorithm>
 #include <cmath>
@@ -1529,9 +1530,7 @@ public:
             size_t vec_cb = 0;
             if (!tt::checked_mul((size_t)operatorCount, sizeof(tt::ComPtr<DmlCompiledOperator>), &vec_cb))
                 return E_OUTOFMEMORY;
-            void *probe = malloc(vec_cb);
-            if (!probe) return E_OUTOFMEMORY;
-            free(probe);
+            if (!tt::try_alloc_probe(vec_cb)) return E_OUTOFMEMORY;
             next.reserve(operatorCount);
         }
         for (UINT32 i = 0; i < operatorCount; ++i) {
@@ -1604,9 +1603,7 @@ class DmlBindingTable final : public tt::LiveCom<DmlBindingTable, IDMLBindingTab
         RawBind *raw = new (std::nothrow) RawBind[count];
         if (!raw) { delete st; return nullptr; }
         /* Pre-verify fallible capacity for st->ins before std::vector::reserve (under -fno-exceptions). */
-        void *probe = malloc(ins_cb);
-        if (!probe) { delete[] raw; delete st; return nullptr; }
-        free(probe);
+        if (!tt::try_alloc_probe(ins_cb)) { delete[] raw; delete st; return nullptr; }
         for (UINT32 i = 0; i < count; ++i) {
             DML_BINDING_DESC d = {};
             if (!tt_peek_copy(&d, descs + i, sizeof(d))) { delete[] raw; delete st; return nullptr; }

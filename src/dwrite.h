@@ -1122,13 +1122,15 @@ HRESULT dwrite_create_fallback_builder(IDWriteFontFallbackBuilder **out, tt::IUn
  * -fno-exceptions a failed std::u16string allocation is abort()) */
 inline bool dwrite_copy_text(std::u16string &t, const WCHAR *p, size_t n)
 {
-    if (n >= t.max_size()) return false;
-    if (n > 65536) {   /* only a large text can realistically fail: small ones skip the probe */
-        void *probe = malloc((n + 1) * sizeof(char16_t));
-        if (!probe) return false;
-        free(probe);
+    if (!n) { std::u16string().swap(t); return true; }
+    if (n > t.max_size()) return false;
+    if (n > 7) {
+        size_t chars = 0, bytes = 0;
+        if (!tt::checked_add(n, (size_t)1, &chars) || !tt::checked_mul(chars, sizeof(char16_t), &bytes))
+            return false;
+        if (!tt::try_alloc_probe(bytes)) return false;
     }
-    t.assign((const char16_t *)p, n);
+    std::u16string((const char16_t *)p, n).swap(t);
     return true;
 }
 HRESULT dwrite_create_number_substitution(int method, const WCHAR *locale, BOOL ignore_user_override, void **out);

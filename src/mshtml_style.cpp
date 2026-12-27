@@ -8,6 +8,7 @@
 #include "util/guest_copy.h"
 #include "util/peek_len.h"
 #include "util/str_conv.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 
 #include <pthread.h>
@@ -77,22 +78,21 @@ static constexpr HRESULT kReadOnlyErr_s  = (HRESULT)0x80700007u; /* DOM NO_MODIF
 /* ---- Safe BSTR / string utilities ---- */
 static inline bool read_guest_wstr_s(const WCHAR *w, std::u16string &out)
 {
-    out.clear();
+    std::u16string().swap(out);
     if (!w) return false;
     size_t len = 0;
     if (!tt_peek_len(w, &len)) return false;
     if (!len) return true;
-    size_t bytes = 0;
-    if (len > out.max_size() || !tt::checked_mul(len, sizeof(WCHAR), &bytes)) return false;
-    if (bytes >= (1u << 20)) {
-        void *probe = malloc(bytes + sizeof(WCHAR));
-        if (!probe) return false;
-        free(probe);
-    }
-    out.resize(len);
-    if (!tt_peek_copy(&out[0], w, bytes)) { out.clear(); return false; }
-    size_t nul = out.find(char16_t(0));
-    if (nul != std::u16string::npos) out.resize(nul);
+    size_t bytes = 0, chars = 0, probe_bytes = 0;
+    if (len > out.max_size() || !tt::checked_mul(len, sizeof(WCHAR), &bytes) ||
+        !tt::checked_add(len, (size_t)1, &chars) || !tt::checked_mul(chars, sizeof(char16_t), &probe_bytes))
+        return false;
+    if (len > 7 && !tt::try_alloc_probe(probe_bytes)) return false;
+    std::u16string tmp(len, u'\0');
+    if (!tt_peek_copy(&tmp[0], w, bytes)) return false;
+    size_t nul = tmp.find(char16_t(0));
+    if (nul != std::u16string::npos) tmp.resize(nul);
+    out.swap(tmp);
     return true;
 }
 

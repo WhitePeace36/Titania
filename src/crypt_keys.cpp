@@ -7,6 +7,7 @@
  */
 #include "crypt_int.h"
 #include "util/filetime.h"
+#include "util/try_alloc.h"
 #include "util/wipe.h"
 #include <openssl/pkcs12.h>
 #include <openssl/rand.h>
@@ -307,9 +308,7 @@ static WINAPI const CERT_CONTEXT *tt_CertCreateSelfSignCertificate(ULONG_PTR h, 
             if (!exts_snap.rgExtension || !tt::checked_mul((size_t)exts_snap.cExtension, sizeof(EXT), &ext_bytes) ||
                 !tt_mem_readable(exts_snap.rgExtension, ext_bytes))
                 return (const CERT_CONTEXT *)(intptr_t)fail(E_ACCESS_VIOLATION);
-            void *probe = malloc(ext_bytes);
-            if (!probe) return (const CERT_CONTEXT *)(intptr_t)fail(ERROR_NOT_ENOUGH_MEMORY);
-            free(probe);
+            if (!tt::try_alloc_probe(ext_bytes)) return (const CERT_CONTEXT *)(intptr_t)fail(ERROR_NOT_ENOUGH_MEMORY);
             ext_vec.assign(exts_snap.rgExtension, exts_snap.rgExtension + exts_snap.cExtension);
             for (const EXT &e : ext_vec) {
                 if (!e.pszObjId || !tt_safe_cstrnlen(e.pszObjId, 256, nullptr))

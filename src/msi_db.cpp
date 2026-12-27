@@ -1243,9 +1243,7 @@ Table *Database::table(const ustr &name)
             !tt::checked_mul(nrows, per_row, &est_total))
             return nullptr;
         if (row_vec_bytes) {
-            void *chk = std::malloc(row_vec_bytes);
-            if (!chk) return nullptr;
-            std::free(chk);
+            if (!tt::try_alloc_probe(row_vec_bytes)) return nullptr;
             t->rows.reserve(nrows);
         }
         for (size_t r = 0; r < nrows; r++) { auto row = try_shared<Row>(); if (!row) return nullptr; row->v.resize(t->cols.size()); t->rows.push_back(row); }

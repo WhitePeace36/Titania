@@ -16604,3 +16604,21 @@ src/process.cpp                   ^test_sib_fifo_open_p1_1440\b
 src/kernel32_vm.cpp               ^test_sib_fifo_open_p1_1440\b
 src/prefix_tools.cpp              ^test_sib_fifo_open_p1_1440\b
 tests/test_sib_fifo_open_p1_1440.c ^test_sib_fifo_open_p1_1440\b
+
+# SIB-ELIDED-MALLOC part 1: tt::try_alloc_probe + exact-size basic_string SSO/OOM parity
+src/util/try_alloc.h                  ^test_sib_elided_malloc_p1_1440\b
+src/d2d1_effect.cpp                   ^test_sib_elided_malloc_p1_1440\b
+src/dwrite.h                          ^test_sib_elided_malloc_p1_1440\b
+src/mshtml_location.cpp               ^test_sib_elided_malloc_p1_1440\b
+src/mshtml_style.cpp                  ^test_sib_elided_malloc_p1_1440\b
+src/cfb.cpp                           ^test_sib_elided_malloc_p1_1440\b
+src/dwrite_fontset.cpp                ^test_sib_elided_malloc_p1_1440\b
+src/crypt_cmsg_encode.cpp             ^test_sib_elided_malloc_p1_1440\b
+src/crypt_keys.cpp                    ^test_sib_elided_malloc_p1_1440\b
+src/directml.cpp                      ^test_sib_elided_malloc_p1_1440\b
+src/imm.cpp                           ^test_sib_elided_malloc_p1_1440\b
+src/msi_db.cpp                        ^test_sib_elided_malloc_p1_1440\b
+src/msxml_http.cpp                    ^test_sib_elided_malloc_p1_1440\b
+src/webservices_xml.cpp               ^test_sib_elided_malloc_p1_1440\b
+src/wic_meta.cpp                      ^test_sib_elided_malloc_p1_1440\b
+tests/test_sib_elided_malloc_p1_1440.c ^test_sib_elided_malloc_p1_1440\b

@@ -6,6 +6,15 @@
 #include <string.h>
 
 namespace tt {
+/* Non-elidable OOM probe before throwing STL container allocations (-fno-exceptions). */
+static inline bool try_alloc_probe(size_t bytes) noexcept {
+    void *p = malloc(bytes ? bytes : 1);
+    __asm__ volatile("" : "+r"(p) :: "memory");
+    if (!p) return false;
+    free(p);
+    return true;
+}
+
 class TryBuf {
     char *p_ = nullptr;
     size_t n_ = 0, cap_ = 0;

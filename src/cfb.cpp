@@ -61,10 +61,7 @@ bool can_alloc(uint64_t n)
                 return false;
         }
     }
-    void *p = malloc((size_t)n ? (size_t)n : 1);
-    if (!p) return false;
-    free(p);
-    return true;
+    return tt::try_alloc_probe((size_t)n);
 }
 
 static inline uint16_t rd16(const uint8_t *p) { return tt_rd16_le(p); }

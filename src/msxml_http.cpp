@@ -1325,11 +1325,9 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         /* shortcut: tt_msxml_doc_from_bytes takes std::string (msxml.cpp); pre-probe alloc and release b before libxml2 */
         std::string s;
         if (b.size()) {
-            if (b.size() > SIZE_MAX - 1) return E_OUTOFMEMORY;
-            void *probe = malloc(b.size() + 1);
-            if (!probe) return E_OUTOFMEMORY;
-            free(probe);
-            s.assign(b.data(), b.size());
+            if (b.size() > s.max_size()) return E_OUTOFMEMORY;
+            if (b.size() > 15 && !tt::try_alloc_probe(b.size() + 1)) return E_OUTOFMEMORY;
+            std::string(b.data(), b.size()).swap(s);
             b = tt::TryBuf();
         }
         HRESULT hr = tt_msxml_doc_from_bytes(s, version, out);
