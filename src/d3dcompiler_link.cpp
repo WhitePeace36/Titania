@@ -229,6 +229,7 @@ constexpr HRESULT D3DXERR_INVALIDDATA_ = (HRESULT)0x88760b59;
 constexpr uint32_t TAG_DXBC_ = 0x43425844, TAG_SHDR_ = 0x52444853, TAG_SHEX_ = 0x58454853;
 constexpr uint32_t TAG_RDEF_ = 0x46454452, TAG_STAT_ = 0x54415453, TAG_SFI0_ = 0x30494653;
 constexpr uint32_t TAG_LIBH_ = 0x4842494C, TAG_LIBF_ = 0x4642494C, TAG_LFS0_ = 0x3053464C;
+constexpr uint32_t TAG_OSGN_ = 0x4E47534F, TAG_OSG1_ = 0x3147534F;
 
 TT_GUID(IID_ID3D11LibraryReflection_, 0x54384f1b, 0x5b3e, 0x4bb7, 0xae, 0x01, 0x60, 0xba, 0x30, 0x97, 0xcb, 0xb6);
 TT_GUID(IID_ID3D11ModuleInstance_, 0x469e07f7, 0x045a, 0x48d5, 0xaa, 0x12, 0x68, 0xa4, 0x78, 0xcd, 0xf7, 0x5d);
@@ -2186,6 +2187,12 @@ struct SlotBindings {
     }
 };
 
+struct FlgCallRef {
+    std::string ns, func_name, ret_type;
+    bool has_return = true;
+    std::vector<std::pair<std::string, std::string>> params; /* (hlsl_type, name) */
+};
+
 struct ModuleInstance final : tt::LiveCom<ModuleInstance, ID3D11ModuleInstance_> {
     std::shared_ptr<ModuleData> mod; /* null if created by FunctionLinkingGraph */
     std::string ns;
@@ -2194,7 +2201,8 @@ struct ModuleInstance final : tt::LiveCom<ModuleInstance, ID3D11ModuleInstance_>
     bool flg_has_calls = false;
     bool flg_has_out = false;
     std::string flg_pos_field;
-    std::string flg_hlsl_body;       /* HLSL code with %ENTRY% and %CLIP_*% placeholders */
+    std::string flg_hlsl_body;       /* HLSL code with %ENTRY%, %EXT_FUNCS%, and %CLIP_*% placeholders */
+    std::vector<FlgCallRef> flg_calls;
     /* Slot rebindings (guarded by bind_lock for concurrent Bind* vs Linker::Link) */
     mutable pthread_mutex_t bind_lock = PTHREAD_MUTEX_INITIALIZER;
     SlotBindings binds;
@@ -2624,6 +2632,661 @@ HRESULT patch_dxbc_bindings(const void *src_bytes, size_t src_len, const SlotBin
     return build_dxbc(patched, shader);
 }
 
+/* ---- Precompiled DXBC AddClipPlaneFromCBuffer emission ---- */
+struct LinkClipPlane { UINT slot, entry; };
+
+static uint32_t sm4_dst_count(uint32_t opc)
+{
+    if (opc == 0x03 || opc == 0x04 || opc == 0x05 || opc == 0x08 || opc == 0x09 || opc == 0x0d ||
+        opc == 0x13 || opc == 0x14 || opc == 0x1f || opc == 0x3e || opc == 0x3f || opc == 0x4c ||
+        opc == 0x75 || opc == 0x76 || opc == 0x77)
+        return 0u;
+    return (opc == 0x26 || opc == 0x4d || opc == 0x4e || opc == 0x51 || opc == 0x71 || opc == 0x82 || opc == 0x83) ? 2u : 1u;
+}
+
+static bool sm4_skip_operand(const uint32_t *dw, uint32_t &p, uint32_t end, int depth = 0)
+{
+    if (depth > 4 || p >= end) return false;
+    uint32_t op = dw[p++];
+    uint32_t num_comps = op & 3u;
+    uint32_t op_type = (op >> 12) & 0xFFu;
+    uint32_t index_dim = (op >> 20) & 3u;
+    bool ext = (op & 0x80000000u) != 0;
+    while (ext) {
+        if (p >= end) return false;
+        ext = (dw[p++] & 0x80000000u) != 0;
+    }
+    if (index_dim == 0) {
+        if (op_type == 4 /* IMM32 */) {
+            uint32_t skip = (num_comps == 1) ? 1u : (num_comps == 2) ? 4u : 0u;
+            if (skip > end - p) return false;
+            p += skip;
+        } else if (op_type == 5 /* IMM64 */) {
+            uint32_t skip = (num_comps == 1) ? 2u : (num_comps == 2) ? 4u : 0u;
+            if (skip > end - p) return false;
+            p += skip;
+        }
+        return true;
+    }
+    for (uint32_t d = 0; d < index_dim; d++) {
+        uint32_t rep = (op >> (22 + d * 3)) & 7u;
+        if (rep == 0) { if (p >= end) return false; p++; }
+        else if (rep == 1) { if (end - p < 2) return false; p += 2; }
+        else if (rep == 2) { if (!sm4_skip_operand(dw, p, end, depth + 1)) return false; }
+        else if (rep == 3) { if (p >= end) return false; p++; if (!sm4_skip_operand(dw, p, end, depth + 1)) return false; }
+        else if (rep == 4) { if (end - p < 2) return false; p += 2; if (!sm4_skip_operand(dw, p, end, depth + 1)) return false; }
+        else return false;
+    }
+    return true;
+}
+
+static bool patch_dxbc_clip_planes(const std::vector<dxbc_chunk> &cs, const std::vector<LinkClipPlane> &cps,
+                                   ID3DBlob_ **out_blob, ID3DBlob_ **messages)
+{
+    auto fail_msg = [&](const char *s) -> bool {
+        if (messages) {
+            if (*messages) { (*messages)->Release(); *messages = nullptr; }
+            new_blob(s, strlen(s) + 1, messages);
+        }
+        return false;
+    };
+    int osgn_idx = -1, sh_idx = -1;
+    bool is_osg1 = false;
+    for (size_t i = 0; i < cs.size(); i++) {
+        if (cs[i].tag == TAG_OSGN_ || cs[i].tag == TAG_OSG1_) {
+            osgn_idx = (int)i;
+            is_osg1 = (cs[i].tag == TAG_OSG1_);
+        } else if (cs[i].tag == TAG_SHDR_ || cs[i].tag == TAG_SHEX_) {
+            sh_idx = (int)i;
+        }
+    }
+    if (osgn_idx < 0 || sh_idx < 0 || cs[(size_t)osgn_idx].size < 8 || cs[(size_t)sh_idx].size < 8)
+        return fail_msg("error: missing OSGN or SHDR/SHEX chunk for AddClipPlaneFromCBuffer\n");
+
+    const unsigned char *os = cs[(size_t)osgn_idx].data;
+    size_t os_sz = cs[(size_t)osgn_idx].size;
+    uint32_t os_cnt = rd32(os + 0), os_unk = rd32(os + 4);
+    uint32_t stride = is_osg1 ? 32u : 24u;
+    size_t tbl_bytes = 0;
+    if (!tt::checked_mul((size_t)os_cnt, (size_t)stride, &tbl_bytes) || tbl_bytes > os_sz - 8u)
+        return fail_msg("error: malformed OSGN chunk\n");
+
+    uint32_t pos_reg = 0xFFFFFFFFu, max_reg = 0;
+    bool has_any_reg = false;
+    for (uint32_t i = 0; i < os_cnt; i++) {
+        const unsigned char *e = os + 8u + (size_t)i * stride;
+        uint32_t foff = is_osg1 ? 4u : 0u;
+        uint32_t name_off = rd32(e + foff + 0);
+        uint32_t sysv = rd32(e + foff + 8);
+        uint32_t reg = rd32(e + foff + 16);
+        if (reg != 0xFFFFFFFFu && (!has_any_reg || reg > max_reg)) { max_reg = reg; has_any_reg = true; }
+        std::string sname;
+        read_cstr(os, os_sz, name_off, sname);
+        if (sysv == 1u /* D3D_NAME_POSITION */ || to_lower_ascii(sname) == "sv_position")
+            pos_reg = reg;
+    }
+    if (pos_reg == 0xFFFFFFFFu)
+        return fail_msg("error: AddClipPlaneFromCBuffer requires a vertex shader with an SV_Position output\n");
+
+    size_t nc = cps.size();
+    uint32_t add_outs = (nc > 4) ? 2u : 1u;
+    if (has_any_reg && max_reg > 31u - add_outs)
+        return fail_msg("error: output register limit exceeded for AddClipPlaneFromCBuffer\n");
+    uint32_t clip_reg0 = has_any_reg ? (max_reg + 1u) : 0u;
+    uint32_t clip_reg1 = clip_reg0 + 1u;
+    uint8_t mask0 = (uint8_t)((1u << std::min<size_t>(nc, 4)) - 1u);
+    uint8_t mask1 = (nc > 4) ? (uint8_t)((1u << (nc - 4)) - 1u) : 0u;
+
+    /* Rebuild OSGN/OSG1 with appended SV_ClipDistance entry/entries */
+    size_t old_str_off = 8u + tbl_bytes;
+    size_t old_str_sz = os_sz - old_str_off;
+    size_t new_tbl_bytes = 0, clip_name_off = 0, new_os_sz = 0;
+    static const char clip_sem[] = "SV_ClipDistance";
+    if (os_cnt > UINT32_MAX - add_outs ||
+        !tt::checked_mul((size_t)(os_cnt + add_outs), (size_t)stride, &new_tbl_bytes) ||
+        !tt::checked_add(8u, new_tbl_bytes, &clip_name_off) ||
+        !tt::checked_add(clip_name_off, old_str_sz, &clip_name_off) ||
+        clip_name_off > UINT32_MAX ||
+        !tt::checked_add(clip_name_off, sizeof(clip_sem) + 3u, &new_os_sz))
+        return fail_msg("error: OSGN size overflow\n");
+    new_os_sz &= ~(size_t)3u;
+    std::vector<unsigned char> new_os;
+    if (new_os_sz > new_os.max_size() || !tt::try_alloc_probe(new_os_sz)) return fail_msg("error: out of memory\n");
+    new_os.assign(new_os_sz, 0);
+    wr32(new_os.data() + 0, os_cnt + add_outs);
+    wr32(new_os.data() + 4, os_unk);
+    uint32_t shift = add_outs * stride;
+    for (uint32_t i = 0; i < os_cnt; i++) {
+        unsigned char *dst = new_os.data() + 8u + (size_t)i * stride;
+        memcpy(dst, os + 8u + (size_t)i * stride, stride);
+        uint32_t foff = is_osg1 ? 4u : 0u;
+        uint32_t no = rd32(dst + foff + 0);
+        if (no >= old_str_off) {
+            if (no > UINT32_MAX - shift) return fail_msg("error: OSGN string offset overflow\n");
+            wr32(dst + foff + 0, no + shift);
+        }
+    }
+    auto write_clip_entry = [&](uint32_t idx, uint32_t sem_idx, uint32_t reg, uint8_t mask) {
+        unsigned char *dst = new_os.data() + 8u + (size_t)idx * stride;
+        uint32_t foff = is_osg1 ? 4u : 0u;
+        wr32(dst + foff + 0, (uint32_t)clip_name_off);
+        wr32(dst + foff + 4, sem_idx);
+        wr32(dst + foff + 8, 2u /* D3D_NAME_CLIP_DISTANCE */);
+        wr32(dst + foff + 12, 3u /* D3D_REGISTER_COMPONENT_FLOAT32 */);
+        wr32(dst + foff + 16, reg);
+        dst[foff + 20] = mask;
+        dst[foff + 21] = (uint8_t)((~mask) & 0xFu); /* OSGN unwritten mask */
+    };
+    write_clip_entry(os_cnt, 0u, clip_reg0, mask0);
+    if (add_outs == 2u) write_clip_entry(os_cnt + 1u, 1u, clip_reg1, mask1);
+    if (old_str_sz) memcpy(new_os.data() + 8u + new_tbl_bytes, os + old_str_off, old_str_sz);
+    memcpy(new_os.data() + clip_name_off, clip_sem, sizeof(clip_sem));
+
+    /* Rebuild SHDR/SHEX: redirect o[pos_reg] -> r[tmp_reg], declare cb/clip outputs, emit mov + dp4 before ret */
+    const unsigned char *sh = cs[(size_t)sh_idx].data;
+    size_t sh_sz = cs[(size_t)sh_idx].size;
+    uint32_t total_dw = rd32(sh + 4);
+    if (total_dw < 2 || total_dw > sh_sz / 4) return fail_msg("error: invalid SHDR/SHEX length\n");
+    std::vector<uint32_t> dw;
+    size_t dw_bytes = 0;
+    if (total_dw > dw.max_size() || !tt::checked_mul((size_t)total_dw, sizeof(uint32_t), &dw_bytes) || !tt::try_alloc_probe(dw_bytes))
+        return fail_msg("error: out of memory\n");
+    dw.resize(total_dw);
+    memcpy(dw.data(), sh, dw_bytes);
+
+    std::unordered_map<UINT, UINT> need_cb;
+    for (const auto &cp : cps) {
+        auto it = need_cb.find(cp.slot);
+        if (it == need_cb.end() || cp.entry + 1u > it->second) need_cb[cp.slot] = cp.entry + 1u;
+    }
+
+    bool has_dcl_temps = false;
+    uint32_t dcl_temps_pos = 0, orig_temps = 0;
+    std::unordered_map<UINT, uint32_t> existing_cb_pos;
+    uint32_t first_exec_pos = total_dw;
+    size_t ret_count = 0;
+    for (uint32_t pos = 2; pos < total_dw; ) {
+        uint32_t tok = dw[pos];
+        uint32_t opc = tok & 0x7FFu;
+        uint32_t len = 0;
+        if (opc == 53) {
+            if (pos + 1 >= total_dw) return fail_msg("error: malformed shader instruction\n");
+            len = dw[pos + 1];
+            if (len < 2 || len > total_dw - pos) return fail_msg("error: malformed shader instruction\n");
+        } else {
+            len = (tok >> 24) & 0x7Fu;
+            if (len == 0 || len > total_dw - pos) return fail_msg("error: malformed shader instruction\n");
+        }
+        if (opc == 104 /* DCL_TEMPS */ && len >= 2) {
+            has_dcl_temps = true;
+            dcl_temps_pos = pos;
+            orig_temps = dw[pos + 1];
+        } else if (opc == 89 /* DCL_CB */ && len >= 4 && !(tok & 0x80000000u)) {
+            uint32_t op = dw[pos + 1];
+            uint32_t op_type = (op >> 12) & 0xFFu;
+            uint32_t idim = (op >> 20) & 3u;
+            if (op_type == 8 && idim == 2 && !(op & 0x80000000u))
+                existing_cb_pos[dw[pos + 2]] = pos;
+        } else if (opc == 0x3Eu /* RET */) {
+            ret_count++;
+        }
+        if (first_exec_pos == total_dw && !is_sm4_non_exec_opcode(opc)) first_exec_pos = pos;
+        pos += len;
+    }
+    uint32_t tmp_reg = orig_temps;
+    if (orig_temps >= 4096u) return fail_msg("error: shader temp register limit exceeded\n");
+    if (has_dcl_temps) dw[dcl_temps_pos + 1] = orig_temps + 1u;
+    size_t new_cb_count = 0;
+    for (const auto &kv : need_cb) {
+        auto it = existing_cb_pos.find(kv.first);
+        if (it != existing_cb_pos.end()) {
+            if (dw[it->second + 3] < kv.second) dw[it->second + 3] = kv.second;
+        } else {
+            new_cb_count++;
+        }
+    }
+
+    size_t epilogue_dw = 5u + nc * 8u;
+    size_t extra_dw = (!has_dcl_temps ? 2u : 0u) + new_cb_count * 4u + (size_t)add_outs * 4u;
+    size_t ret_extra = 0;
+    if (ret_count) {
+        if (!tt::checked_mul(ret_count, epilogue_dw, &ret_extra)) return fail_msg("error: out of memory\n");
+    } else {
+        ret_extra = epilogue_dw + 1u;
+    }
+    std::vector<uint32_t> out_dw;
+    size_t out_est = 0, out_est_bytes = 0;
+    if (!tt::checked_add(extra_dw, ret_extra, &extra_dw) ||
+        !tt::checked_add((size_t)total_dw, extra_dw, &out_est) || out_est > out_dw.max_size() ||
+        !tt::checked_mul(out_est, sizeof(uint32_t), &out_est_bytes) || !tt::try_alloc_probe(out_est_bytes))
+        return fail_msg("error: out of memory\n");
+    out_dw.reserve(out_est);
+    out_dw.insert(out_dw.end(), dw.begin(), dw.begin() + first_exec_pos);
+    if (!has_dcl_temps) {
+        out_dw.push_back(0x02000068u); /* dcl_temps 1 */
+        out_dw.push_back(1u);
+    }
+    for (const auto &kv : need_cb) {
+        if (!existing_cb_pos.count(kv.first)) {
+            out_dw.push_back(0x04000059u); /* dcl_constantbuffer cb[slot][size], immediateIndexed */
+            out_dw.push_back(0x00208E46u);
+            out_dw.push_back(kv.first);
+            out_dw.push_back(kv.second);
+        }
+    }
+    auto emit_dcl_clip = [&](uint32_t reg, uint8_t mask) {
+        out_dw.push_back(0x04000067u); /* dcl_output_siv */
+        out_dw.push_back(0x00102002u | ((uint32_t)mask << 4));
+        out_dw.push_back(reg);
+        out_dw.push_back(2u /* D3D10_SB_NAME_CLIP_DISTANCE */);
+    };
+    emit_dcl_clip(clip_reg0, mask0);
+    if (add_outs == 2u) emit_dcl_clip(clip_reg1, mask1);
+
+    auto emit_clip_epilogue = [&]() {
+        /* mov o[pos_reg].xyzw, r[tmp_reg].xyzw */
+        out_dw.push_back(0x05000036u);
+        out_dw.push_back(0x001020F2u);
+        out_dw.push_back(pos_reg);
+        out_dw.push_back(0x00100E46u);
+        out_dw.push_back(tmp_reg);
+        /* dp4 o[clip_reg].<c>, r[tmp_reg].xyzw, cb[slot][entry].xyzw */
+        for (size_t k = 0; k < nc; k++) {
+            uint32_t creg = (k < 4) ? clip_reg0 : clip_reg1;
+            uint32_t cbit = 1u << (k & 3u);
+            out_dw.push_back(0x08000011u); /* dp4, len 8 */
+            out_dw.push_back(0x00102002u | (cbit << 4));
+            out_dw.push_back(creg);
+            out_dw.push_back(0x00100E46u);
+            out_dw.push_back(tmp_reg);
+            out_dw.push_back(0x00208E46u);
+            out_dw.push_back(cps[k].slot);
+            out_dw.push_back(cps[k].entry);
+        }
+    };
+
+    bool saw_ret = false;
+    for (uint32_t pos = first_exec_pos; pos < total_dw; ) {
+        uint32_t tok = dw[pos];
+        uint32_t opc = tok & 0x7FFu;
+        uint32_t len = 0;
+        if (opc == 53) {
+            if (pos + 1 >= total_dw) return fail_msg("error: malformed shader instruction\n");
+            len = dw[pos + 1];
+            if (len < 2 || len > total_dw - pos) return fail_msg("error: malformed shader instruction\n");
+        } else {
+            len = (tok >> 24) & 0x7Fu;
+            if (len == 0 || len > total_dw - pos) return fail_msg("error: malformed shader instruction\n");
+        }
+        if (opc == 0x3Eu /* RET */) {
+            emit_clip_epilogue();
+            saw_ret = true;
+            out_dw.insert(out_dw.end(), dw.begin() + pos, dw.begin() + pos + len);
+            pos += len;
+            continue;
+        }
+        size_t base = out_dw.size();
+        out_dw.insert(out_dw.end(), dw.begin() + pos, dw.begin() + pos + len);
+        if (!is_sm4_non_exec_opcode(opc)) {
+            uint32_t ndst = sm4_dst_count(opc);
+            uint32_t p = (uint32_t)(base + 1u), end = (uint32_t)(base + len);
+            uint32_t prev = out_dw[base];
+            while ((prev & 0x80000000u) && p < end) prev = out_dw[p++];
+            for (uint32_t di = 0; di < ndst && p < end; di++) {
+                uint32_t op_pos = p;
+                uint32_t op = out_dw[p];
+                uint32_t op_type = (op >> 12) & 0xFFu;
+                uint32_t idim = (op >> 20) & 3u;
+                uint32_t rep0 = (op >> 22) & 7u;
+                uint32_t idx_pos = op_pos + 1u;
+                bool ext = (op & 0x80000000u) != 0;
+                while (ext && idx_pos < end) ext = (out_dw[idx_pos++] & 0x80000000u) != 0;
+                if (op_type == 2 /* OUTPUT */ && idim == 1 && rep0 == 0 && idx_pos < end && out_dw[idx_pos] == pos_reg) {
+                    out_dw[op_pos] = (op & ~(0xFFu << 12)) | (0u << 12); /* TEMP */
+                    out_dw[idx_pos] = tmp_reg;
+                }
+                if (!sm4_skip_operand(out_dw.data(), p, end)) break;
+            }
+        }
+        pos += len;
+    }
+    if (!saw_ret) {
+        emit_clip_epilogue();
+        out_dw.push_back(0x0100003Eu);
+    }
+    if (out_dw.size() > UINT32_MAX) return fail_msg("error: shader bytecode size overflow\n");
+    out_dw[1] = (uint32_t)out_dw.size();
+
+    size_t new_sh_bytes = 0;
+    std::vector<unsigned char> new_sh;
+    if (!tt::checked_mul(out_dw.size(), sizeof(uint32_t), &new_sh_bytes) || new_sh_bytes > new_sh.max_size() ||
+        !tt::try_alloc_probe(new_sh_bytes))
+        return fail_msg("error: out of memory\n");
+    new_sh.resize(new_sh_bytes);
+    memcpy(new_sh.data(), out_dw.data(), new_sh.size());
+
+    std::vector<dxbc_chunk> rebuilt;
+    if (cs.size() > rebuilt.max_size() || !tt::try_alloc_probe(cs.size() * sizeof(dxbc_chunk)))
+        return fail_msg("error: out of memory\n");
+    rebuilt.reserve(cs.size());
+    for (size_t i = 0; i < cs.size(); i++) {
+        if ((int)i == osgn_idx) rebuilt.push_back({ cs[i].tag, new_os.data(), (uint32_t)new_os.size() });
+        else if ((int)i == sh_idx) rebuilt.push_back({ cs[i].tag, new_sh.data(), (uint32_t)new_sh.size() });
+        else rebuilt.push_back(cs[i]);
+    }
+    return build_dxbc(rebuilt, out_blob) == S_OK;
+}
+
+/* ---- Translate a compiled LIBF SM4/SM5 SHDR/SHEX function into an inline HLSL function ---- */
+static bool translate_shex_to_hlsl_func(const std::string &mangled_name, const FlgCallRef &call,
+                                        const parsed_func *fn, const SlotBindings &lib_binds,
+                                        std::unordered_map<UINT, UINT> &cb_sizes, std::string &out_hlsl,
+                                        std::string &err)
+{
+    if (!fn || fn->dxbc_bytes.size() == 0) {
+        err = "error: library function '" + call.func_name + "' has no bytecode\n";
+        return false;
+    }
+    std::vector<dxbc_chunk> sub;
+    if (!parse_dxbc(fn->dxbc_bytes.data(), fn->dxbc_bytes.size(), sub)) {
+        err = "error: invalid DXBC in library function '" + call.func_name + "'\n";
+        return false;
+    }
+    const dxbc_chunk *shc = nullptr;
+    for (const auto &c : sub) {
+        if (c.tag == TAG_SHDR_ || c.tag == TAG_SHEX_) { shc = &c; break; }
+    }
+    if (!shc || shc->size < 8) {
+        err = "error: library function '" + call.func_name + "' has no SHDR/SHEX chunk\n";
+        return false;
+    }
+    std::vector<unsigned char> sh_buf;
+    if (shc->size > sh_buf.max_size() || !tt::try_alloc_probe(shc->size)) {
+        err = "error: out of memory\n";
+        return false;
+    }
+    sh_buf.assign(shc->data, shc->data + shc->size);
+    if (!lib_binds.empty() && !patch_shdr_bindings(sh_buf, lib_binds, err)) return false;
+
+    uint32_t total_dw = rd32(sh_buf.data() + 4);
+    if (total_dw < 2 || total_dw > sh_buf.size() / 4) {
+        err = "error: truncated SHDR/SHEX in library function '" + call.func_name + "'\n";
+        return false;
+    }
+    std::vector<uint32_t> dw;
+    size_t dw_bytes = (size_t)total_dw * 4u;
+    if (total_dw > dw.max_size() || !tt::try_alloc_probe(dw_bytes)) {
+        err = "error: out of memory\n";
+        return false;
+    }
+    dw.resize(total_dw);
+    memcpy(dw.data(), sh_buf.data(), dw_bytes);
+
+    if (call.params.size() > 64u || fn->params.size() > 64u) {
+        err = "error: library function parameter count out of range\n";
+        return false;
+    }
+    uint32_t max_in = std::max<uint32_t>(1u, (uint32_t)call.params.size()), max_out = 1, max_tmp = 1;
+    auto param_reg = [](UINT r, uint32_t def) -> uint32_t { return (r == 0xFFFFFFFFu) ? def : r; };
+    for (size_t i = 0; i < fn->params.size(); i++) {
+        uint32_t ir = param_reg(fn->params[i].desc.FirstInRegister, (uint32_t)i);
+        if (ir >= 64u) { err = "error: library input register out of range\n"; return false; }
+        if (ir + 1u > max_in) max_in = ir + 1u;
+        if (fn->params[i].desc.Flags & 2u /* OUT */) {
+            uint32_t or_ = param_reg(fn->params[i].desc.FirstOutRegister, (uint32_t)i);
+            if (or_ >= 64u) { err = "error: library output register out of range\n"; return false; }
+            if (or_ + 1u > max_out) max_out = or_ + 1u;
+        }
+    }
+    uint32_t ret_reg = fn->has_return ? param_reg(fn->ret_param.desc.FirstOutRegister, 0u) : 0u;
+    if (fn->has_return) {
+        if (ret_reg >= 64u) { err = "error: library return register out of range\n"; return false; }
+        if (ret_reg + 1u > max_out) max_out = ret_reg + 1u;
+    }
+
+    /* Scan declarations & register bounds */
+    for (uint32_t pos = 2; pos < total_dw; ) {
+        uint32_t tok = dw[pos];
+        uint32_t opc = tok & 0x7FFu;
+        uint32_t len = 0;
+        if (opc == 53) {
+            if (pos + 1 >= total_dw) { err = "error: malformed library bytecode\n"; return false; }
+            len = dw[pos + 1];
+            if (len < 2 || len > total_dw - pos) { err = "error: malformed library bytecode\n"; return false; }
+        } else {
+            len = (tok >> 24) & 0x7Fu;
+            if (len == 0 || len > total_dw - pos) { err = "error: malformed library bytecode\n"; return false; }
+        }
+        if (opc == 104 /* DCL_TEMPS */ && len >= 2) {
+            if (dw[pos + 1] > 4096u) { err = "error: library temp register count out of range\n"; return false; }
+            if (dw[pos + 1] > max_tmp) max_tmp = dw[pos + 1];
+        } else if (opc == 89 /* DCL_CB */ && len >= 4 && !(tok & 0x80000000u)) {
+            uint32_t slot = dw[pos + 2], sz = dw[pos + 3];
+            if (slot >= 14u || sz > 4096u) { err = "error: library cbuffer declaration out of range\n"; return false; }
+            if (sz > 0) {
+                auto it = cb_sizes.find(slot);
+                if (it == cb_sizes.end() || it->second < sz) cb_sizes[slot] = sz;
+            }
+        }
+        pos += len;
+    }
+
+    static const char kComp[4] = { 'x', 'y', 'z', 'w' };
+    auto comp_mask_str = [](uint8_t mask) -> std::string {
+        std::string s;
+        for (int c = 0; c < 4; c++) if (mask & (1u << c)) s += kComp[c];
+        return s.empty() ? "xyzw" : s;
+    };
+    auto cols_of = [](UINT c) -> UINT { return (c >= 1 && c <= 4) ? c : 4u; };
+    auto slice_str = [&](UINT first_c, UINT ncols) -> std::string {
+        std::string s;
+        for (UINT k = 0; k < ncols && first_c + k < 4u; k++) s += kComp[first_c + k];
+        return s.empty() ? "xyzw" : s;
+    };
+
+    struct DecOp {
+        uint32_t type = 0, reg = 0, cb_idx = 0;
+        uint8_t num_comp = 0, sel_mode = 0, mask = 0xFu;
+        uint32_t swiz = 0xE4u;
+        bool neg = false, abs_v = false;
+        uint32_t imm[4] = {};
+    };
+    auto decode_op = [&](uint32_t &p, uint32_t end, DecOp &o) -> bool {
+        if (p >= end) return false;
+        uint32_t tok = dw[p++];
+        o.num_comp = tok & 3u;
+        o.sel_mode = (tok >> 2) & 3u;
+        if (o.num_comp == 2) {
+            if (o.sel_mode == 0) o.mask = (tok >> 4) & 0xFu;
+            else if (o.sel_mode == 1) o.swiz = (tok >> 4) & 0xFFu;
+            else if (o.sel_mode == 2) { uint32_t c = (tok >> 4) & 3u; o.swiz = c | (c << 2) | (c << 4) | (c << 6); }
+        }
+        o.type = (tok >> 12) & 0xFFu;
+        uint32_t idim = (tok >> 20) & 3u;
+        bool ext = (tok & 0x80000000u) != 0;
+        while (ext) {
+            if (p >= end) return false;
+            uint32_t et = dw[p++];
+            if ((et & 0x3Fu) == 1u /* MODIFIER */) {
+                uint32_t mod = (et >> 6) & 0xFFu;
+                o.neg = (mod & 1u) != 0;
+                o.abs_v = (mod & 2u) != 0;
+            }
+            ext = (et & 0x80000000u) != 0;
+        }
+        if (idim == 0) {
+            if (o.type == 4 /* IMM32 */) {
+                uint32_t n = (o.num_comp == 1) ? 1u : (o.num_comp == 2) ? 4u : 0u;
+                if (n > end - p) return false;
+                for (uint32_t k = 0; k < n; k++) o.imm[k] = dw[p++];
+                if (n == 1) o.imm[1] = o.imm[2] = o.imm[3] = o.imm[0];
+            }
+            return true;
+        }
+        for (uint32_t d = 0; d < idim; d++) {
+            uint32_t rep = (tok >> (22 + d * 3)) & 7u;
+            if (rep != 0 || p >= end) return false;
+            if (d == 0) o.reg = dw[p++];
+            else if (d == 1) o.cb_idx = dw[p++];
+            else p++;
+        }
+        if (o.type == 0) { if (o.reg >= 4096u) return false; if (o.reg + 1u > max_tmp) max_tmp = o.reg + 1u; }
+        if (o.type == 1) { if (o.reg >= 64u) return false; if (o.reg + 1u > max_in) max_in = o.reg + 1u; }
+        if (o.type == 2) { if (o.reg >= 64u) return false; if (o.reg + 1u > max_out) max_out = o.reg + 1u; }
+        if (o.type == 8) { if (o.reg >= 14u || o.cb_idx >= 4096u) return false; if (cb_sizes[o.reg] < o.cb_idx + 1u) cb_sizes[o.reg] = o.cb_idx + 1u; }
+        return true;
+    };
+
+    auto fmt_src = [&](const DecOp &o, uint8_t need_mask) -> std::string {
+        std::string base;
+        if (o.type == 4 /* IMM32 */) {
+            char b[128];
+            snprintf(b, sizeof b, "float4(asfloat(0x%08Xu), asfloat(0x%08Xu), asfloat(0x%08Xu), asfloat(0x%08Xu))",
+                     o.imm[0], o.imm[1], o.imm[2], o.imm[3]);
+            base = b;
+        } else if (o.type == 0) {
+            base = "_r[" + std::to_string(o.reg) + "]";
+        } else if (o.type == 1) {
+            base = "_v[" + std::to_string(o.reg) + "]";
+        } else if (o.type == 2) {
+            base = "_o[" + std::to_string(o.reg) + "]";
+        } else if (o.type == 8) {
+            base = "_tt_cb" + std::to_string(o.reg) + "_v[" + std::to_string(o.cb_idx) + "]";
+        } else {
+            base = "float4(0,0,0,0)";
+        }
+        std::string sw;
+        for (int c = 0; c < 4; c++) {
+            if (need_mask & (1u << c)) {
+                uint32_t lane = (o.num_comp == 2 && o.type != 4) ? ((o.swiz >> (2 * c)) & 3u) : (uint32_t)c;
+                sw += kComp[lane];
+            }
+        }
+        if (sw.empty()) sw = "xyzw";
+        std::string e = base + "." + sw;
+        if (o.abs_v) e = "abs(" + e + ")";
+        if (o.neg) e = "(-" + e + ")";
+        return e;
+    };
+
+    auto fmt_dst = [&](const DecOp &o, uint8_t &dmask, bool &is_null, bool &ok) -> std::string {
+        dmask = (o.num_comp == 2 && o.sel_mode == 0) ? o.mask : 0xFu;
+        is_null = false;
+        ok = true;
+        if (o.type == 13 /* NULL */) { is_null = true; return ""; }
+        if (o.type == 0) {
+            if (o.reg >= max_tmp) { ok = false; return ""; }
+            return "_r[" + std::to_string(o.reg) + "]." + comp_mask_str(dmask);
+        }
+        if (o.type == 2) {
+            if (o.reg >= max_out) { ok = false; return ""; }
+            return "_o[" + std::to_string(o.reg) + "]." + comp_mask_str(dmask);
+        }
+        ok = false;
+        return "";
+    };
+
+    std::string body;
+    auto emit_ret = [&]() {
+        for (size_t i = 0; i < fn->params.size() && i < call.params.size(); i++) {
+            if (fn->params[i].desc.Flags & 2u /* OUT */) {
+                uint32_t or_ = param_reg(fn->params[i].desc.FirstOutRegister, (uint32_t)i);
+                uint32_t oc = fn->params[i].desc.FirstOutComponent;
+                UINT nc = cols_of(fn->params[i].desc.Columns);
+                body += "    " + call.params[i].second + " = _o[" + std::to_string(or_) + "]." + slice_str(oc, nc) + ";\n";
+            }
+        }
+        if (call.has_return) {
+            uint32_t rc = fn->has_return ? fn->ret_param.desc.FirstOutComponent : 0u;
+            UINT nc = fn->has_return ? cols_of(fn->ret_param.desc.Columns) : 4u;
+            body += "    return _o[" + std::to_string(ret_reg) + "]." + slice_str(rc, nc) + ";\n";
+        } else {
+            body += "    return;\n";
+        }
+    };
+
+    bool saw_ret = false;
+    for (uint32_t pos = 2; pos < total_dw; ) {
+        uint32_t tok = dw[pos];
+        uint32_t opc = tok & 0x7FFu;
+        uint32_t len = (opc == 53 && pos + 1 < total_dw) ? dw[pos + 1] : ((tok >> 24) & 0x7Fu);
+        if (is_sm4_non_exec_opcode(opc)) { pos += len; continue; }
+        uint32_t p = pos + 1u, end = pos + len;
+        uint32_t prev = tok;
+        while ((prev & 0x80000000u) && p < end) prev = dw[p++];
+        bool sat = ((tok >> 13) & 1u) != 0;
+        if (opc == 0x3Eu /* RET */) {
+            emit_ret();
+            saw_ret = true;
+            pos += len;
+            continue;
+        }
+        DecOp ops[5];
+        uint32_t nops = 0;
+        while (p < end && nops < 5) {
+            if (!decode_op(p, end, ops[nops])) { err = "error: unsupported operand in library function '" + call.func_name + "'\n"; return false; }
+            nops++;
+        }
+        uint8_t dmask = 0xFu;
+        bool dst_null = false, dst_ok = true;
+        std::string dst = nops ? fmt_dst(ops[0], dmask, dst_null, dst_ok) : "";
+        if (nops && !dst_ok) {
+            err = "error: unsupported destination operand in library function '" + call.func_name + "'\n";
+            return false;
+        }
+        std::string rhs;
+        auto wrap_sat = [&](const std::string &x) { return sat ? ("saturate(" + x + ")") : x; };
+        switch (opc) {
+        case 0x36 /* MOV */: if (nops >= 2) rhs = fmt_src(ops[1], dmask); break;
+        case 0x00 /* ADD */: if (nops >= 3) rhs = "(" + fmt_src(ops[1], dmask) + " + " + fmt_src(ops[2], dmask) + ")"; break;
+        case 0x38 /* MUL */: if (nops >= 3) rhs = "(" + fmt_src(ops[1], dmask) + " * " + fmt_src(ops[2], dmask) + ")"; break;
+        case 0x0E /* DIV */: if (nops >= 3) rhs = "(" + fmt_src(ops[1], dmask) + " / " + fmt_src(ops[2], dmask) + ")"; break;
+        case 0x32 /* MAD */: if (nops >= 4) rhs = "(" + fmt_src(ops[1], dmask) + " * " + fmt_src(ops[2], dmask) + " + " + fmt_src(ops[3], dmask) + ")"; break;
+        case 0x33 /* MIN */: if (nops >= 3) rhs = "min(" + fmt_src(ops[1], dmask) + ", " + fmt_src(ops[2], dmask) + ")"; break;
+        case 0x34 /* MAX */: if (nops >= 3) rhs = "max(" + fmt_src(ops[1], dmask) + ", " + fmt_src(ops[2], dmask) + ")"; break;
+        case 0x0F /* DP2 */: if (nops >= 3) rhs = "dot(" + fmt_src(ops[1], 0x3) + ", " + fmt_src(ops[2], 0x3) + ")"; break;
+        case 0x10 /* DP3 */: if (nops >= 3) rhs = "dot(" + fmt_src(ops[1], 0x7) + ", " + fmt_src(ops[2], 0x7) + ")"; break;
+        case 0x11 /* DP4 */: if (nops >= 3) rhs = "dot(" + fmt_src(ops[1], 0xF) + ", " + fmt_src(ops[2], 0xF) + ")"; break;
+        case 0x44 /* RSQ */: if (nops >= 2) rhs = "rsqrt(" + fmt_src(ops[1], dmask) + ")"; break;
+        case 0x4B /* SQRT */: if (nops >= 2) rhs = "sqrt(" + fmt_src(ops[1], dmask) + ")"; break;
+        case 0x3C /* RCP */: if (nops >= 2) rhs = "(1.0 / " + fmt_src(ops[1], dmask) + ")"; break;
+        case 0x1D /* FRC */: if (nops >= 2) rhs = "frac(" + fmt_src(ops[1], dmask) + ")"; break;
+        case 0x37 /* MOVC */: if (nops >= 4) rhs = "((asuint(" + fmt_src(ops[1], dmask) + ") != 0u) ? " + fmt_src(ops[2], dmask) + " : " + fmt_src(ops[3], dmask) + ")"; break;
+        default:
+            err = "error: unsupported SM4/5 opcode 0x" + std::to_string(opc) + " in library function '" + call.func_name + "'\n";
+            return false;
+        }
+        if (!dst_null && !rhs.empty()) body += "    " + dst + " = " + wrap_sat(rhs) + ";\n";
+        pos += len;
+    }
+    if (!saw_ret) emit_ret();
+
+    out_hlsl += call.ret_type + " " + mangled_name + "(";
+    for (size_t i = 0; i < call.params.size(); i++) {
+        if (i) out_hlsl += ", ";
+        if (i < fn->params.size()) {
+            UINT fl = fn->params[i].desc.Flags;
+            if ((fl & 3u) == 3u) out_hlsl += "inout ";
+            else if (fl & 2u) out_hlsl += "out ";
+        }
+        out_hlsl += call.params[i].first + " " + call.params[i].second;
+    }
+    out_hlsl += ")\n{\n";
+    out_hlsl += "    float4 _v[" + std::to_string(max_in) + "] = (float4[" + std::to_string(max_in) + "])0;\n";
+    out_hlsl += "    float4 _o[" + std::to_string(max_out) + "] = (float4[" + std::to_string(max_out) + "])0;\n";
+    out_hlsl += "    float4 _r[" + std::to_string(max_tmp) + "] = (float4[" + std::to_string(max_tmp) + "])0;\n";
+    for (size_t i = 0; i < call.params.size(); i++) {
+        if (i < fn->params.size() && !(fn->params[i].desc.Flags & 1u) && (fn->params[i].desc.Flags & 2u)) continue;
+        uint32_t ir = (i < fn->params.size()) ? param_reg(fn->params[i].desc.FirstInRegister, (uint32_t)i) : (uint32_t)i;
+        uint32_t ic = (i < fn->params.size()) ? fn->params[i].desc.FirstInComponent : 0u;
+        UINT nc = (i < fn->params.size()) ? cols_of(fn->params[i].desc.Columns) : 4u;
+        out_hlsl += "    _v[" + std::to_string(ir) + "]." + slice_str(ic, nc) + " = " + call.params[i].second + ";\n";
+    }
+    out_hlsl += body;
+    out_hlsl += "}\n";
+    return true;
+}
+
 /* ============================================================================
  * 5. D3DCreateLinker / ID3D11Linker
  * ============================================================================ */
@@ -2649,8 +3312,7 @@ int target_shader_stage(const char *target)
 struct Linker final : tt::Com<Linker, ID3D11Linker_> {
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     std::vector<tt::ComPtr<ModuleInstance>> libs;
-    struct clip_plane { UINT slot, entry; };
-    std::vector<clip_plane> clip_planes;
+    std::vector<LinkClipPlane> clip_planes;
     ~Linker() { pthread_mutex_destroy(&lock); }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_ID3D11Linker_ }); }
@@ -2703,22 +3365,48 @@ struct Linker final : tt::Com<Linker, ID3D11Linker_> {
             return E_INVALIDARG;
         }
 
-        std::vector<clip_plane> cps;
+        std::vector<LinkClipPlane> cps;
+        std::vector<tt::ComPtr<ModuleInstance>> cur_libs;
         {
             tt::ScopedLock lk(lock);
             cps = clip_planes;
+            cur_libs = libs;
         }
 
         SlotBindings binds = mi->snapshot_bindings();
         bool has_rebinds = !binds.empty();
 
         if (mi->is_flg) {
+            std::string ext_funcs_hlsl;
+            std::unordered_map<UINT, UINT> slot_max_entry;
             if (mi->flg_has_calls) {
-                if (messages) {
-                    const char *e = "error: linking external library CallFunction nodes is not implemented\n";
-                    new_blob(e, strlen(e) + 1, messages);
+                std::unordered_set<std::string> emitted;
+                for (const auto &call : mi->flg_calls) {
+                    std::string mangled = call.ns.empty() ? call.func_name : (call.ns + "_" + call.func_name);
+                    if (!emitted.insert(mangled).second) continue;
+                    const parsed_func *matched_fn = nullptr;
+                    ModuleInstance *matched_lib = nullptr;
+                    for (const auto &lib : cur_libs) {
+                        if (!lib || lib->ns != call.ns) continue;
+                        if (lib->mod && lib->mod->is_library) {
+                            for (const auto &fn : lib->mod->lib_funcs) {
+                                if (fn.name == call.func_name) { matched_fn = &fn; matched_lib = lib.get(); break; }
+                            }
+                            if (matched_fn) break;
+                        }
+                    }
+                    if (!matched_fn || !matched_lib) {
+                        std::string err = "error: unresolved external function '" + mangled + "' (not registered via UseLibrary)\n";
+                        if (messages) new_blob(err.c_str(), err.size() + 1, messages);
+                        return E_FAIL;
+                    }
+                    std::string terr;
+                    SlotBindings lbinds = matched_lib->snapshot_bindings();
+                    if (!translate_shex_to_hlsl_func(mangled, call, matched_fn, lbinds, slot_max_entry, ext_funcs_hlsl, terr)) {
+                        if (messages && !terr.empty()) new_blob(terr.c_str(), terr.size() + 1, messages);
+                        return E_FAIL;
+                    }
                 }
-                return E_NOTIMPL;
             }
             std::string clip_cbs, clip_fields, clip_stmts;
             if (!cps.empty()) {
@@ -2729,17 +3417,9 @@ struct Linker final : tt::Com<Linker, ID3D11Linker_> {
                     }
                     return E_FAIL;
                 }
-                std::unordered_map<UINT, UINT> slot_max_entry;
                 for (const auto &cp : cps) {
                     auto it = slot_max_entry.find(cp.slot);
-                    if (it == slot_max_entry.end() || cp.entry > it->second) slot_max_entry[cp.slot] = cp.entry;
-                }
-                for (const auto &kv : slot_max_entry) {
-                    char cb_line[160];
-                    snprintf(cb_line, sizeof cb_line,
-                             "cbuffer _tt_clip_cb%u : register(b%u) { float4 _tt_clip_v%u[%u]; };\n",
-                             kv.first, kv.first, kv.first, kv.second + 1u);
-                    clip_cbs += cb_line;
+                    if (it == slot_max_entry.end() || cp.entry + 1u > it->second) slot_max_entry[cp.slot] = cp.entry + 1u;
                 }
                 size_t nc = cps.size();
                 if (nc == 1) {
@@ -2759,9 +3439,16 @@ struct Linker final : tt::Com<Linker, ID3D11Linker_> {
                     if (k < 4) lhs = (nc == 1) ? "_out._tt_clip0" : (std::string("_out._tt_clip0.") + comps[k]);
                     else lhs = (nc == 5) ? "_out._tt_clip1" : (std::string("_out._tt_clip1.") + comps[k - 4]);
                     char rhs[128];
-                    snprintf(rhs, sizeof rhs, "_tt_clip_v%u[%u]", cps[k].slot, cps[k].entry);
+                    snprintf(rhs, sizeof rhs, "_tt_cb%u_v[%u]", cps[k].slot, cps[k].entry);
                     clip_stmts += "    " + lhs + " = dot(_out." + mi->flg_pos_field + ", " + rhs + ");\n";
                 }
+            }
+            for (const auto &kv : slot_max_entry) {
+                char cb_line[160];
+                snprintf(cb_line, sizeof cb_line,
+                         "cbuffer _tt_cb%u : register(b%u) { float4 _tt_cb%u_v[%u]; };\n",
+                         kv.first, kv.first, kv.first, kv.second);
+                clip_cbs += cb_line;
             }
 
             /* Substitute placeholders and compile via vkd3d HLSL compiler */
@@ -2775,6 +3462,7 @@ struct Linker final : tt::Com<Linker, ID3D11Linker_> {
             };
             replace_all("%ENTRY%", entry_name);
             replace_all("/*%CLIP_CBUFFERS%*/\n", clip_cbs);
+            replace_all("/*%EXT_FUNCS%*/\n", ext_funcs_hlsl);
             replace_all("/*%CLIP_OUT_FIELDS%*/\n", clip_fields);
             replace_all("/*%CLIP_STMTS%*/\n", clip_stmts);
 
@@ -2791,9 +3479,9 @@ struct Linker final : tt::Com<Linker, ID3D11Linker_> {
             return hr;
         }
 
-        if (!cps.empty()) {
+        if (!cps.empty() && want_stage != 1 /* VS */) {
             if (messages) {
-                const char *e = "error: AddClipPlaneFromCBuffer is not implemented for precompiled DXBC modules\n";
+                const char *e = "error: AddClipPlaneFromCBuffer is only supported for vertex shaders\n";
                 new_blob(e, strlen(e) + 1, messages);
             }
             return E_NOTIMPL;
@@ -2837,6 +3525,20 @@ struct Linker final : tt::Com<Linker, ID3D11Linker_> {
                     return E_FAIL;
                 }
             }
+        }
+
+        if (!cps.empty()) {
+            if (has_rebinds) {
+                ID3DBlob_ *rebound = nullptr;
+                HRESULT hr = patch_dxbc_bindings(src_bytes, src_len, binds, &rebound, messages);
+                if (hr != S_OK || !rebound) return hr;
+                std::vector<dxbc_chunk> cs2;
+                bool ok = parse_dxbc((const unsigned char *)rebound->GetBufferPointer(), rebound->GetBufferSize(), cs2) &&
+                          patch_dxbc_clip_planes(cs2, cps, shader, messages);
+                rebound->Release();
+                return ok ? S_OK : E_FAIL;
+            }
+            return patch_dxbc_clip_planes(cs, cps, shader, messages) ? S_OK : E_FAIL;
         }
 
         if (!has_rebinds) return new_blob(src_bytes, src_len, shader);
@@ -3208,32 +3910,35 @@ struct FunctionLinkingGraph final : tt::Com<FunctionLinkingGraph, ID3D11Function
             return "float4";
         };
 
-        /* External function prototypes for any CallFunction nodes */
-        for (const auto &cn : call_nodes) {
-            hlsl += call_ret_type(*cn);
-            hlsl += ' ';
-            if (!cn->ns.empty()) { hlsl += cn->ns; hlsl += '_'; }
-            hlsl += cn->func_name;
-            hlsl += '(';
-            size_t nparams = cn->params.size();
-            if (!cn->has_sig) {
-                for (const auto &e : edges)
-                    if (e.dst == cn && e.dst_idx >= 0 && (size_t)e.dst_idx + 1u > nparams) nparams = (size_t)e.dst_idx + 1u;
-            }
-            for (size_t i = 0; i < nparams; i++) {
-                if (i) hlsl += ", ";
-                if (i < cn->params.size()) {
-                    hlsl += hlsl_type_name(cn->params[i]);
-                    hlsl += ' ';
-                    hlsl += cn->params[i].name.empty() ? ("p" + std::to_string(i)) : cn->params[i].name;
-                } else {
-                    hlsl += "float4 p" + std::to_string(i);
+        if (for_linker) {
+            hlsl += "/*%CLIP_CBUFFERS%*/\n";
+            hlsl += "/*%EXT_FUNCS%*/\n";
+        } else {
+            /* External function prototypes for GenerateHlsl inspection */
+            for (const auto &cn : call_nodes) {
+                hlsl += call_ret_type(*cn);
+                hlsl += ' ';
+                if (!cn->ns.empty()) { hlsl += cn->ns; hlsl += '_'; }
+                hlsl += cn->func_name;
+                hlsl += '(';
+                size_t nparams = cn->params.size();
+                if (!cn->has_sig) {
+                    for (const auto &e : edges)
+                        if (e.dst == cn && e.dst_idx >= 0 && (size_t)e.dst_idx + 1u > nparams) nparams = (size_t)e.dst_idx + 1u;
                 }
+                for (size_t i = 0; i < nparams; i++) {
+                    if (i) hlsl += ", ";
+                    if (i < cn->params.size()) {
+                        hlsl += hlsl_type_name(cn->params[i]);
+                        hlsl += ' ';
+                        hlsl += cn->params[i].name.empty() ? ("p" + std::to_string(i)) : cn->params[i].name;
+                    } else {
+                        hlsl += "float4 p" + std::to_string(i);
+                    }
+                }
+                hlsl += ");\n";
             }
-            hlsl += ");\n";
         }
-
-        if (for_linker) hlsl += "/*%CLIP_CBUFFERS%*/\n";
 
         bool has_in = !input_node->params.empty();
         bool has_out = !output_node->params.empty();
@@ -3357,6 +4062,7 @@ struct FunctionLinkingGraph final : tt::Com<FunctionLinkingGraph, ID3D11Function
         if (!instance || !tt_mem_writable(instance, sizeof(*instance))) return fail(E_INVALIDARG, "error: output module instance pointer is NULL\n");
         *instance = nullptr;
         std::string hlsl, err_copy, pos_field;
+        std::vector<FlgCallRef> calls_snap;
         bool built = false, has_calls = false, has_out = false;
         {
             tt::ScopedLock lk(lock);
@@ -3368,6 +4074,27 @@ struct FunctionLinkingGraph final : tt::Com<FunctionLinkingGraph, ID3D11Function
                 has_out = !output_node->params.empty();
                 for (const auto &p : output_node->params) {
                     if (to_lower_ascii(p.semantic) == "sv_position") { pos_field = p.name; break; }
+                }
+                for (const auto &cn : call_nodes) {
+                    FlgCallRef cr;
+                    cr.ns = cn->ns;
+                    cr.func_name = cn->func_name;
+                    cr.has_return = cn->has_return;
+                    cr.ret_type = !cn->has_return ? "void" : (cn->has_sig ? hlsl_type_name(cn->ret_param) : "float4");
+                    size_t nparams = cn->params.size();
+                    if (!cn->has_sig) {
+                        for (const auto &e : edges)
+                            if (e.dst == cn && e.dst_idx >= 0 && (size_t)e.dst_idx + 1u > nparams) nparams = (size_t)e.dst_idx + 1u;
+                    }
+                    for (size_t i = 0; i < nparams; i++) {
+                        if (i < cn->params.size()) {
+                            std::string pn = cn->params[i].name.empty() ? ("p" + std::to_string(i)) : cn->params[i].name;
+                            cr.params.push_back({ hlsl_type_name(cn->params[i]), std::move(pn) });
+                        } else {
+                            cr.params.push_back({ "float4", "p" + std::to_string(i) });
+                        }
+                    }
+                    calls_snap.push_back(std::move(cr));
                 }
                 last_error.clear();
             }
@@ -3383,6 +4110,7 @@ struct FunctionLinkingGraph final : tt::Com<FunctionLinkingGraph, ID3D11Function
         mi->flg_has_out = has_out;
         mi->flg_pos_field = std::move(pos_field);
         mi->flg_hlsl_body = std::move(hlsl);
+        mi->flg_calls = std::move(calls_snap);
         mi->publish();
         *instance = static_cast<ID3D11ModuleInstance_ *>(mi);
         return S_OK;

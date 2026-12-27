@@ -7758,6 +7758,11 @@ run "test_sib_try_alloc_o2_1440 (try_alloc.h O(N^2)/max_size/_M_create hardening
 run "test_teb_shell_reds_1440 (W2 TEB live-TEB single-source-of-truth in ntdll/vm/suspend/fiber + W4 shell32_pidl/menu cap removal & OOM-safe vectors)" "TEST_TEB_SHELL_REDS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_teb_shell_reds_1440.exe
 run "test_stubs_p0_w6_1440 (P0 Stubs Wave 6 + S137-OPEN-6: DirectML CompileGraph, WIC ImageEncoder, DWrite GetGlyphImageData, XInput GuideButton, HTTPAPI HTTPS/FragmentCache/DemandStart/Delegate, CoRegisterClassObject ctx=0)" "TEST_STUBS_P0_W6_1440 OK" env -u http_proxy -u HTTP_PROXY -u all_proxy -u ALL_PROXY WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_stubs_p0_w6_1440.exe
 run "test_stubs_p1_w3_1440 (P1 Stubs Wave 3 Crypto/Cert/Auth: RSA full blob, ISSUER_CHAIN, SIP sealed digest, store RELOCATE, CTL+IRI, explicit ECC+wrap, NCrypt wrap/notify/ifaces/PCP, ML-KEM, CredUI SSPI)" "TEST_STUBS_P1_W3_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_stubs_p1_w3_1440.exe
+if have_dll d3d11.dll && have_dll dxgi.dll; then
+    run "test_stubs_p1_w2_1440 (P1 Stubs Wave 2: d3dcompiler_link clip-plane & multi-lib FLG, d2d1_ink P2020/P010/planar YCbCr, d2d1_list BoundsSink, uiautomation C pattern/TextRange & UiaIAccessibleFromProvider, shell32_ui msctls_netaddress, shell_ext AssocCreateForClasses, combase InternalIrot2/3)" "TEST_STUBS_P1_W2_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_stubs_p1_w2_1440.exe
+else
+    run "test_stubs_p1_w2_1440 (P1 Stubs Wave 2: d3dcompiler_link clip-plane & multi-lib FLG, uiautomation C pattern/TextRange & UiaIAccessibleFromProvider, shell32_ui msctls_netaddress, shell_ext AssocCreateForClasses, combase InternalIrot2/3; without GPU)" "TEST_STUBS_P1_W2_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_stubs_p1_w2_1440.exe nogpu
+fi
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

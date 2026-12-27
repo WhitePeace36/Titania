@@ -17771,3 +17771,11 @@ src/crypto_ncrypt.inc                ^test_stubs_p1_w3_1440\b
 src/crypto.cpp                       ^test_stubs_p1_w3_1440\b
 src/credui.cpp                       ^test_stubs_p1_w3_1440\b
 tests/test_stubs_p1_w3_1440.c        ^test_stubs_p1_w3_1440\b
+src/d3dcompiler_link.cpp             ^test_stubs_p1_w2_1440\b
+src/d2d1_ink.cpp                     ^test_stubs_p1_w2_1440\b
+src/d2d1_list.cpp                    ^test_stubs_p1_w2_1440\b
+src/uiautomation.cpp                 ^test_stubs_p1_w2_1440\b
+src/shell32_ui.cpp                   ^test_stubs_p1_w2_1440\b
+src/shell_ext.cpp                    ^test_stubs_p1_w2_1440\b
+src/combase_internal_ext.cpp         ^test_stubs_p1_w2_1440\b
+tests/test_stubs_p1_w2_1440.c        ^test_stubs_p1_w2_1440\b

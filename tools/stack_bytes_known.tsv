@@ -22,9 +22,6 @@ combase	InternalCoStdMarshalObject	28	16	prototype not known, Windows by a walk
 combase	InternalCreateCAggId	8	20	prototype not known, Windows by a walk
 combase	InternalCreateIdentityHandler	12	24	prototype not known, Windows by a walk
 combase	InternalGetWindowPropInterface2	24	20	prototype not known, Windows by a walk
-combase	InternalIrotEnumRunning2	8	4	prototype not known, Windows by a walk
-combase	InternalIrotGetObject2	24	16	prototype not known, Windows by a walk
-combase	InternalIrotGetObject3	28	20	prototype not known, Windows by a walk
 combase	InternalRegisterWindowPropInterface	20	16	prototype not known, Windows by a walk
 combase	InternalRevokeWindowPropInterface	20	8	prototype not known, Windows by a walk
 combase	InternalSTAInvoke	28	24	prototype not known, Windows by a walk

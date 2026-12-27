@@ -4176,9 +4176,121 @@ static WINAPI BOOL tt_SHObjectProperties(HWND hwnd, DWORD shopObjectType, const 
     return FALSE;
 }
 
+namespace {
+struct WndClassW_na_ {
+    UINT style;
+    void *lpfnWndProc;
+    int cbClsExtra;
+    int cbWndExtra;
+    HINSTANCE hInstance;
+    HANDLE hIcon;
+    HANDLE hCursor;
+    HANDLE hbrBackground;
+    const WCHAR *lpszMenuName;
+    const WCHAR *lpszClassName;
+};
+static_assert(sizeof(WndClassW_na_) == (TT_64 ? 72 : 40), "WNDCLASSW layout");
+
+struct NcAddress_na_ {
+    void *pAddrInfo;
+    USHORT PortNumber;
+    BYTE PrefixLength;
+};
+static_assert(sizeof(NcAddress_na_) == (TT_64 ? 16 : 8), "NC_ADDRESS layout");
+
+pthread_mutex_t g_netaddr_lock = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_map<HWND, DWORD> g_netaddr_allow;
+std::atomic<void *> g_netaddr_orig_edit{ nullptr };
+} /* anonymous namespace */
+
+static WINAPI LRESULT tt_netaddress_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+    constexpr UINT NCM_GETADDRESS_      = 0x0401u;
+    constexpr UINT NCM_SETALLOWTYPE_    = 0x0402u;
+    constexpr UINT NCM_GETALLOWTYPE_    = 0x0403u;
+    constexpr UINT NCM_DISPLAYERRORTIP_ = 0x0404u;
+    constexpr UINT WM_NCDESTROY_        = 0x0082u;
+
+    if (msg == NCM_SETALLOWTYPE_) {
+        tt::ScopedLock lk(g_netaddr_lock);
+        g_netaddr_allow[hwnd] = (DWORD)wParam;
+        return S_OK;
+    }
+    if (msg == NCM_GETALLOWTYPE_) {
+        tt::ScopedLock lk(g_netaddr_lock);
+        auto it = g_netaddr_allow.find(hwnd);
+        return (it != g_netaddr_allow.end()) ? (LRESULT)it->second : 0;
+    }
+    if (msg == NCM_GETADDRESS_) {
+        auto *nc = reinterpret_cast<NcAddress_na_ *>(lParam);
+        if (!nc || !tt_mem_writable(nc, sizeof(*nc))) return (LRESULT)E_INVALIDARG;
+        NcAddress_na_ snap = {};
+        if (!tt_peek_copy(&snap, nc, sizeof(snap))) return (LRESULT)E_INVALIDARG;
+        if (!snap.pAddrInfo || !tt_mem_writable(snap.pAddrInfo, 528)) return (LRESULT)E_INVALIDARG;
+        DWORD allow = 0;
+        {
+            tt::ScopedLock lk(g_netaddr_lock);
+            auto it = g_netaddr_allow.find(hwnd);
+            if (it != g_netaddr_allow.end()) allow = it->second;
+        }
+        auto get_len = TT_BUILTIN_FN("user32", GetWindowTextLengthW, int, HWND);
+        auto get_txt = TT_BUILTIN_FN("user32", GetWindowTextW, int, HWND, WCHAR *, int);
+        auto parse_net = TT_BUILTIN_FN("iphlpapi", ParseNetworkString, DWORD, const WCHAR *, DWORD, void *, USHORT *, BYTE *);
+        if (!get_len || !get_txt || !parse_net) return (LRESULT)E_FAIL;
+        int tlen = get_len(hwnd);
+        if (tlen < 0) tlen = 0;
+        size_t alloc_chars = (size_t)tlen + 1u;
+        size_t alloc_bytes = 0;
+        std::vector<WCHAR> txt;
+        if (alloc_chars > (size_t)0x7FFFFFFFu || alloc_chars > txt.max_size() ||
+            !tt::checked_mul(alloc_chars, sizeof(WCHAR), &alloc_bytes) || !tt::try_alloc_probe(alloc_bytes))
+            return (LRESULT)E_OUTOFMEMORY;
+        txt.assign(alloc_chars, 0);
+        get_txt(hwnd, txt.data(), (int)alloc_chars);
+        USHORT port = 0;
+        BYTE prefix = 0xFF;
+        DWORD err = parse_net(txt.data(), allow, snap.pAddrInfo, &port, &prefix);
+        if (err != 0) return (LRESULT)(HRESULT)(0x80070000u | (err & 0xFFFFu));
+        tt_poke_copy(&nc->PortNumber, &port, sizeof(port));
+        tt_poke_copy(&nc->PrefixLength, &prefix, sizeof(prefix));
+        return S_OK;
+    }
+    if (msg == NCM_DISPLAYERRORTIP_) {
+        return S_OK;
+    }
+    if (msg == WM_NCDESTROY_) {
+        tt::ScopedLock lk(g_netaddr_lock);
+        g_netaddr_allow.erase(hwnd);
+    }
+    void *orig = g_netaddr_orig_edit.load(std::memory_order_acquire);
+    if (orig) {
+        auto call_wp = TT_BUILTIN_FN("user32", CallWindowProcW, LRESULT, void *, HWND, UINT, WPARAM, LPARAM);
+        if (call_wp) return call_wp(orig, hwnd, msg, wParam, lParam);
+    }
+    auto def_wp = TT_BUILTIN_FN("user32", DefWindowProcW, LRESULT, HWND, UINT, WPARAM, LPARAM);
+    return def_wp ? def_wp(hwnd, msg, wParam, lParam) : 0;
+}
+
 static WINAPI BOOL tt_InitNetworkAddressControl()
 {
-    return TRUE;
+    static const WCHAR kEdit[] = { 'E', 'D', 'I', 'T', 0 };
+    static const WCHAR kNetAddr[] = { 'm', 's', 'c', 't', 'l', 's', '_', 'n', 'e', 't', 'a', 'd', 'd', 'r', 'e', 's', 's', 0 };
+    auto get_ci = TT_BUILTIN_FN("user32", GetClassInfoW, BOOL, HINSTANCE, const WCHAR *, WndClassW_na_ *);
+    auto reg_c  = TT_BUILTIN_FN("user32", RegisterClassW, WORD, const WndClassW_na_ *);
+    if (!get_ci || !reg_c) return FALSE;
+    WndClassW_na_ existing = {};
+    if (get_ci(nullptr, kNetAddr, &existing)) return TRUE;
+    WndClassW_na_ wc = {};
+    if (!get_ci(nullptr, kEdit, &wc)) return FALSE;
+    void *expected = nullptr;
+    g_netaddr_orig_edit.compare_exchange_strong(expected, wc.lpfnWndProc, std::memory_order_acq_rel);
+    wc.lpfnWndProc = (void *)tt_netaddress_wndproc;
+    wc.style |= 0x4000u; /* CS_GLOBALCLASS */
+    wc.hInstance = nullptr;
+    wc.lpszMenuName = nullptr;
+    wc.lpszClassName = kNetAddr;
+    if (reg_c(&wc) != 0) return TRUE;
+    return tt_get_last_error() == 1410u /* ERROR_CLASS_ALREADY_EXISTS */ ? TRUE : FALSE;
 }
 
 static WINAPI LRESULT tt_ShellHookProc(int code, WPARAM wParam, LPARAM lParam)

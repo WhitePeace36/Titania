@@ -7987,15 +7987,518 @@ static WINAPI HRESULT tt_UiaNodeFromPoint(double x, double y, UiaCacheRequest_ *
     return hr;
 }
 
+namespace tt_uia {
+
+static LONG ct_to_msaa_role(int ct)
+{
+    switch (ct) {
+    case CT_Button:      return 43; /* ROLE_SYSTEM_PUSHBUTTON */
+    case CT_CheckBox:    return 44; /* ROLE_SYSTEM_CHECKBUTTON */
+    case CT_ComboBox:    return 46; /* ROLE_SYSTEM_COMBOBOX */
+    case CT_Edit:        return 42; /* ROLE_SYSTEM_TEXT */
+    case CT_Hyperlink:   return 30; /* ROLE_SYSTEM_LINK */
+    case CT_Image:       return 40; /* ROLE_SYSTEM_GRAPHIC */
+    case CT_ListItem:    return 34; /* ROLE_SYSTEM_LISTITEM */
+    case CT_List:        return 33; /* ROLE_SYSTEM_LIST */
+    case CT_Menu:        return 11; /* ROLE_SYSTEM_MENUPOPUP */
+    case CT_MenuBar:     return 2;  /* ROLE_SYSTEM_MENUBAR */
+    case CT_MenuItem:    return 12; /* ROLE_SYSTEM_MENUITEM */
+    case CT_ProgressBar: return 48; /* ROLE_SYSTEM_PROGRESSBAR */
+    case CT_RadioButton: return 45; /* ROLE_SYSTEM_RADIOBUTTON */
+    case CT_ScrollBar:   return 3;  /* ROLE_SYSTEM_SCROLLBAR */
+    case CT_Slider:      return 51; /* ROLE_SYSTEM_SLIDER */
+    case CT_StatusBar:   return 23; /* ROLE_SYSTEM_STATUSBAR */
+    case CT_Tab:         return 60; /* ROLE_SYSTEM_PAGETABLIST */
+    case CT_TabItem:     return 37; /* ROLE_SYSTEM_PAGETAB */
+    case CT_Text:        return 41; /* ROLE_SYSTEM_STATICTEXT */
+    case CT_ToolBar:     return 22; /* ROLE_SYSTEM_TOOLBAR */
+    case CT_ToolTip:     return 13; /* ROLE_SYSTEM_TOOLTIP */
+    case CT_Tree:        return 35; /* ROLE_SYSTEM_OUTLINE */
+    case CT_TreeItem:    return 36; /* ROLE_SYSTEM_OUTLINEITEM */
+    case CT_Group:       return 20; /* ROLE_SYSTEM_GROUPING */
+    case CT_Document:    return 15; /* ROLE_SYSTEM_DOCUMENT */
+    case CT_Window:      return 9;  /* ROLE_SYSTEM_WINDOW */
+    case CT_Pane:        return 16; /* ROLE_SYSTEM_PANE */
+    case CT_TitleBar:    return 1;  /* ROLE_SYSTEM_TITLEBAR */
+    default:             return 10; /* ROLE_SYSTEM_CLIENT */
+    }
+}
+
+class UiaProviderIAccessible final : public IAccessible_uia_ {
+    LONG refs_ = 1;
+    IRawElementProviderSimple_ *prov_ = nullptr;
+
+    static bool is_self_child(const VARIANT &v)
+    {
+        return v.vt == VT_EMPTY || (v.vt == VT_I4 && v.lVal == 0);
+    }
+    HRESULT get_prop(int prop_id, VARIANT *out)
+    {
+        tt_VariantInit(out);
+        if (!prov_ || !tt_probe_com_slots(prov_, {5})) return E_FAIL;
+        tt::AppCall app;
+        return prov_->GetPropertyValue(prop_id, out);
+    }
+    HRESULT get_bstr_prop(int prop_id, int fallback_id, BSTR *out)
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
+        *out = nullptr;
+        VARIANT v;
+        HRESULT hr = get_prop(prop_id, &v);
+        if (hr == S_OK && v.vt == VT_BSTR) { *out = v.bstrVal; return S_OK; }
+        tt_VariantClear(&v);
+        if (fallback_id) {
+            hr = get_prop(fallback_id, &v);
+            if (hr == S_OK && v.vt == VT_BSTR) { *out = v.bstrVal; return S_OK; }
+            tt_VariantClear(&v);
+        }
+        return S_FALSE;
+    }
+
+public:
+    explicit UiaProviderIAccessible(IRawElementProviderSimple_ *p) : prov_(p)
+    {
+        if (prov_ && tt_probe_com_slots(prov_, {1})) { tt::AppCall app; prov_->AddRef(); }
+    }
+    ~UiaProviderIAccessible()
+    {
+        IRawElementProviderSimple_ *p = prov_;
+        prov_ = nullptr;
+        tt::com_release_safe(p);
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        static constexpr GUID kIidIDispatch = { 0x00020400, 0x0000, 0x0000, { 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+        if (*piid == IID_IUnknown || *piid == kIidIDispatch || *piid == IID_IAccessible_) {
+            AddRef();
+            *out = static_cast<IAccessible_uia_ *>(this);
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (r == 0) delete this;
+        return (ULONG)r;
+    }
+    HRESULT WINAPI GetTypeInfoCount(UINT *pctinfo) override
+    {
+        if (!pctinfo || !tt_mem_writable(pctinfo, sizeof(*pctinfo))) return E_POINTER;
+        *pctinfo = 0;
+        return S_OK;
+    }
+    HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **ppTInfo) override
+    {
+        if (ppTInfo && tt_mem_writable(ppTInfo, sizeof(*ppTInfo))) *ppTInfo = nullptr;
+        return E_NOTIMPL;
+    }
+    HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return (HRESULT)0x80020006u /* DISP_E_UNKNOWNNAME */; }
+    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return (HRESULT)0x80020003u /* DISP_E_MEMBERNOTFOUND */; }
+
+    HRESULT WINAPI get_accParent(IDispatch **ppdispParent) override
+    {
+        if (!ppdispParent || !tt_mem_writable(ppdispParent, sizeof(*ppdispParent))) return E_INVALIDARG;
+        *ppdispParent = nullptr;
+        IRawElementProviderFragment_ *frag = nullptr;
+        if (uia_qi_local(prov_, IID_IRawElementProviderFragment_, &frag) != S_OK || !frag) return S_FALSE;
+        tt::UnwindUndo f_u(frag, uia_unwind_release);
+        IRawElementProviderFragment_ *pfrag = nullptr;
+        HRESULT hr = E_FAIL;
+        if (tt_probe_com_slots(frag, {3})) { tt::AppCall app; hr = frag->Navigate(Nav_Parent, &pfrag); }
+        f_u.end();
+        tt::com_release_safe(frag);
+        if (hr != S_OK || !pfrag) return S_FALSE;
+        tt::UnwindUndo pf_u(pfrag, uia_unwind_release);
+        IRawElementProviderSimple_ *psimp = nullptr;
+        HRESULT qhr = uia_qi_local(pfrag, IID_IRawElementProviderSimple_, &psimp);
+        pf_u.end();
+        tt::com_release_safe(pfrag);
+        if (qhr != S_OK || !psimp) return S_FALSE;
+        tt::UnwindUndo ps_u(psimp, uia_unwind_release);
+        auto *wrap = new (std::nothrow) UiaProviderIAccessible(psimp);
+        ps_u.end();
+        tt::com_release_safe(psimp);
+        if (!wrap) return E_OUTOFMEMORY;
+        *ppdispParent = static_cast<IDispatch *>(wrap);
+        return S_OK;
+    }
+    HRESULT WINAPI get_accChildCount(LONG *pcountChildren) override
+    {
+        if (!pcountChildren || !tt_mem_writable(pcountChildren, sizeof(*pcountChildren))) return E_INVALIDARG;
+        *pcountChildren = 0;
+        IRawElementProviderFragment_ *frag = nullptr;
+        if (uia_qi_local(prov_, IID_IRawElementProviderFragment_, &frag) != S_OK || !frag) return S_OK;
+        tt::UnwindUndo f_u(frag, uia_unwind_release);
+        IRawElementProviderFragment_ *cur = nullptr;
+        HRESULT nhr = E_FAIL;
+        if (tt_probe_com_slots(frag, {3})) { tt::AppCall app; nhr = frag->Navigate(Nav_FirstChild, &cur); }
+        f_u.end();
+        tt::com_release_safe(frag);
+        if (nhr != S_OK) { if (cur) tt::com_release_safe(cur); cur = nullptr; }
+        std::unordered_set<uintptr_t> seen;
+        LONG cnt = 0;
+        while (cur && cnt < 0x7FFFFFFF) {
+            if (!seen.insert((uintptr_t)cur).second) { tt::com_release_safe(cur); break; }
+            cnt++;
+            IRawElementProviderFragment_ *next = nullptr;
+            HRESULT shr = E_FAIL;
+            tt::UnwindUndo c_u(cur, uia_unwind_release);
+            if (tt_probe_com_slots(cur, {3})) { tt::AppCall app; shr = cur->Navigate(Nav_NextSibling, &next); }
+            c_u.end();
+            tt::com_release_safe(cur);
+            if (shr != S_OK) { if (next) tt::com_release_safe(next); next = nullptr; }
+            cur = next;
+        }
+        *pcountChildren = cnt;
+        return S_OK;
+    }
+    HRESULT WINAPI get_accChild(VARIANT varChild, IDispatch **ppdispChild) override
+    {
+        if (!ppdispChild || !tt_mem_writable(ppdispChild, sizeof(*ppdispChild))) return E_INVALIDARG;
+        *ppdispChild = nullptr;
+        if (is_self_child(varChild)) { AddRef(); *ppdispChild = static_cast<IDispatch *>(this); return S_OK; }
+        if (varChild.vt != VT_I4 || varChild.lVal < 1) return E_INVALIDARG;
+        IRawElementProviderFragment_ *frag = nullptr;
+        if (uia_qi_local(prov_, IID_IRawElementProviderFragment_, &frag) != S_OK || !frag) return S_FALSE;
+        tt::UnwindUndo f_u(frag, uia_unwind_release);
+        IRawElementProviderFragment_ *cur = nullptr;
+        HRESULT nhr = E_FAIL;
+        if (tt_probe_com_slots(frag, {3})) { tt::AppCall app; nhr = frag->Navigate(Nav_FirstChild, &cur); }
+        f_u.end();
+        tt::com_release_safe(frag);
+        if (nhr != S_OK) { if (cur) tt::com_release_safe(cur); cur = nullptr; }
+        std::unordered_set<uintptr_t> seen;
+        if (cur) seen.insert((uintptr_t)cur);
+        LONG idx = 1;
+        while (cur && idx < varChild.lVal) {
+            IRawElementProviderFragment_ *next = nullptr;
+            HRESULT shr = E_FAIL;
+            tt::UnwindUndo c_u(cur, uia_unwind_release);
+            if (tt_probe_com_slots(cur, {3})) { tt::AppCall app; shr = cur->Navigate(Nav_NextSibling, &next); }
+            c_u.end();
+            tt::com_release_safe(cur);
+            if (shr != S_OK || (next && !seen.insert((uintptr_t)next).second)) {
+                if (next) tt::com_release_safe(next);
+                next = nullptr;
+            }
+            cur = next;
+            idx++;
+        }
+        if (!cur) return S_FALSE;
+        tt::UnwindUndo c_u(cur, uia_unwind_release);
+        IRawElementProviderSimple_ *psimp = nullptr;
+        HRESULT qhr = uia_qi_local(cur, IID_IRawElementProviderSimple_, &psimp);
+        c_u.end();
+        tt::com_release_safe(cur);
+        if (qhr != S_OK || !psimp) return S_FALSE;
+        tt::UnwindUndo ps_u(psimp, uia_unwind_release);
+        auto *wrap = new (std::nothrow) UiaProviderIAccessible(psimp);
+        ps_u.end();
+        tt::com_release_safe(psimp);
+        if (!wrap) return E_OUTOFMEMORY;
+        *ppdispChild = static_cast<IDispatch *>(wrap);
+        return S_OK;
+    }
+    HRESULT WINAPI get_accName(VARIANT varChild, BSTR *pszName) override
+    {
+        if (!pszName || !tt_mem_writable(pszName, sizeof(*pszName))) return E_INVALIDARG;
+        *pszName = nullptr;
+        if (!is_self_child(varChild)) return E_INVALIDARG;
+        return get_bstr_prop(PROP_Name, PROP_Legacy_Name, pszName);
+    }
+    HRESULT WINAPI get_accValue(VARIANT varChild, BSTR *pszValue) override
+    {
+        if (!pszValue || !tt_mem_writable(pszValue, sizeof(*pszValue))) return E_INVALIDARG;
+        *pszValue = nullptr;
+        if (!is_self_child(varChild)) return E_INVALIDARG;
+        return get_bstr_prop(PROP_Value_Value, PROP_Legacy_Value, pszValue);
+    }
+    HRESULT WINAPI get_accDescription(VARIANT varChild, BSTR *pszDescription) override
+    {
+        if (!pszDescription || !tt_mem_writable(pszDescription, sizeof(*pszDescription))) return E_INVALIDARG;
+        *pszDescription = nullptr;
+        if (!is_self_child(varChild)) return E_INVALIDARG;
+        return get_bstr_prop(PROP_Legacy_Description, PROP_HelpText, pszDescription);
+    }
+    HRESULT WINAPI get_accRole(VARIANT varChild, VARIANT *pvarRole) override
+    {
+        if (!pvarRole || !tt_mem_writable(pvarRole, sizeof(*pvarRole))) return E_INVALIDARG;
+        tt_VariantInit(pvarRole);
+        if (!is_self_child(varChild)) return E_INVALIDARG;
+        VARIANT v;
+        if (get_prop(PROP_Legacy_Role, &v) == S_OK && v.vt == VT_I4 && v.lVal != 0) {
+            *pvarRole = v;
+            return S_OK;
+        }
+        tt_VariantClear(&v);
+        LONG role = 10; /* ROLE_SYSTEM_CLIENT */
+        if (get_prop(PROP_ControlType, &v) == S_OK && v.vt == VT_I4) role = ct_to_msaa_role(v.lVal);
+        tt_VariantClear(&v);
+        pvarRole->vt = VT_I4;
+        pvarRole->lVal = role;
+        return S_OK;
+    }
+    HRESULT WINAPI get_accState(VARIANT varChild, VARIANT *pvarState) override
+    {
+        if (!pvarState || !tt_mem_writable(pvarState, sizeof(*pvarState))) return E_INVALIDARG;
+        tt_VariantInit(pvarState);
+        if (!is_self_child(varChild)) return E_INVALIDARG;
+        VARIANT v;
+        if (get_prop(PROP_Legacy_State, &v) == S_OK && v.vt == VT_I4) { *pvarState = v; return S_OK; }
+        tt_VariantClear(&v);
+        LONG st = 0;
+        if (get_prop(PROP_IsEnabled, &v) == S_OK && v.vt == VT_BOOL && v.boolVal == 0) st |= 0x1; /* STATE_SYSTEM_UNAVAILABLE */
+        tt_VariantClear(&v);
+        if (get_prop(PROP_HasKeyboardFocus, &v) == S_OK && v.vt == VT_BOOL && v.boolVal != 0) st |= 0x4; /* STATE_SYSTEM_FOCUSED */
+        tt_VariantClear(&v);
+        if (get_prop(PROP_IsKeyboardFocusable, &v) == S_OK && v.vt == VT_BOOL && v.boolVal != 0) st |= 0x100000; /* STATE_SYSTEM_FOCUSABLE */
+        tt_VariantClear(&v);
+        if (get_prop(PROP_IsOffscreen, &v) == S_OK && v.vt == VT_BOOL && v.boolVal != 0) st |= 0x10000; /* STATE_SYSTEM_OFFSCREEN */
+        tt_VariantClear(&v);
+        pvarState->vt = VT_I4;
+        pvarState->lVal = st;
+        return S_OK;
+    }
+    HRESULT WINAPI get_accHelp(VARIANT varChild, BSTR *pszHelp) override
+    {
+        if (!pszHelp || !tt_mem_writable(pszHelp, sizeof(*pszHelp))) return E_INVALIDARG;
+        *pszHelp = nullptr;
+        if (!is_self_child(varChild)) return E_INVALIDARG;
+        return get_bstr_prop(PROP_Legacy_Help, PROP_HelpText, pszHelp);
+    }
+    HRESULT WINAPI get_accHelpTopic(BSTR *pszHelpFile, VARIANT varChild, LONG *pidTopic) override
+    {
+        (void)varChild;
+        if (pszHelpFile && tt_mem_writable(pszHelpFile, sizeof(*pszHelpFile))) *pszHelpFile = nullptr;
+        if (pidTopic && tt_mem_writable(pidTopic, sizeof(*pidTopic))) *pidTopic = 0;
+        return S_FALSE;
+    }
+    HRESULT WINAPI get_accKeyboardShortcut(VARIANT varChild, BSTR *pszKeyboardShortcut) override
+    {
+        if (!pszKeyboardShortcut || !tt_mem_writable(pszKeyboardShortcut, sizeof(*pszKeyboardShortcut))) return E_INVALIDARG;
+        *pszKeyboardShortcut = nullptr;
+        if (!is_self_child(varChild)) return E_INVALIDARG;
+        return get_bstr_prop(PROP_AccessKey, PROP_AcceleratorKey, pszKeyboardShortcut);
+    }
+    HRESULT WINAPI get_accFocus(VARIANT *pvarChild) override
+    {
+        if (!pvarChild || !tt_mem_writable(pvarChild, sizeof(*pvarChild))) return E_INVALIDARG;
+        tt_VariantInit(pvarChild);
+        VARIANT v;
+        if (get_prop(PROP_HasKeyboardFocus, &v) == S_OK && v.vt == VT_BOOL && v.boolVal != 0) {
+            tt_VariantClear(&v);
+            pvarChild->vt = VT_I4;
+            pvarChild->lVal = 0;
+            return S_OK;
+        }
+        tt_VariantClear(&v);
+        return S_FALSE;
+    }
+    HRESULT WINAPI get_accSelection(VARIANT *pvarChildren) override
+    {
+        if (!pvarChildren || !tt_mem_writable(pvarChildren, sizeof(*pvarChildren))) return E_INVALIDARG;
+        tt_VariantInit(pvarChildren);
+        return S_FALSE;
+    }
+    HRESULT WINAPI get_accDefaultAction(VARIANT varChild, BSTR *pszDefaultAction) override
+    {
+        if (!pszDefaultAction || !tt_mem_writable(pszDefaultAction, sizeof(*pszDefaultAction))) return E_INVALIDARG;
+        *pszDefaultAction = nullptr;
+        if (!is_self_child(varChild)) return E_INVALIDARG;
+        return get_bstr_prop(PROP_Legacy_DefaultAction, 0, pszDefaultAction);
+    }
+    HRESULT WINAPI accSelect(LONG flagsSelect, VARIANT varChild) override
+    {
+        if (!is_self_child(varChild)) return E_INVALIDARG;
+        if (flagsSelect & 1 /* SELFLAG_TAKEFOCUS */) {
+            IRawElementProviderFragment_ *frag = nullptr;
+            if (uia_qi_local(prov_, IID_IRawElementProviderFragment_, &frag) == S_OK && frag) {
+                tt::UnwindUndo f_u(frag, uia_unwind_release);
+                HRESULT hr = S_OK;
+                if (tt_probe_com_slots(frag, {7})) { tt::AppCall app; hr = frag->SetFocus(); }
+                f_u.end();
+                tt::com_release_safe(frag);
+                return hr;
+            }
+        }
+        if (prov_ && tt_probe_com_slots(prov_, {4})) {
+            IUnknown *pat = nullptr;
+            { tt::AppCall app; prov_->GetPatternProvider(10010 /* SelectionItem */, &pat); }
+            if (pat) {
+                tt::UnwindUndo p_u(pat, uia_unwind_release);
+                ISelectionItemProvider_ *si = nullptr;
+                HRESULT hr = S_FALSE;
+                if (uia_qi_local(pat, IID_ISelectionItemProvider_, &si) == S_OK && si) {
+                    tt::UnwindUndo si_u(si, uia_unwind_release);
+                    if (tt_probe_com_slots(si, {3})) { tt::AppCall app; hr = si->Select(); }
+                    si_u.end();
+                    tt::com_release_safe(si);
+                }
+                p_u.end();
+                tt::com_release_safe(pat);
+                return hr;
+            }
+        }
+        return S_FALSE;
+    }
+    HRESULT WINAPI accLocation(LONG *pxLeft, LONG *pyTop, LONG *pcxWidth, LONG *pcyHeight, VARIANT varChild) override
+    {
+        if (!pxLeft || !pyTop || !pcxWidth || !pcyHeight ||
+            !tt_mem_writable(pxLeft, sizeof(LONG)) || !tt_mem_writable(pyTop, sizeof(LONG)) ||
+            !tt_mem_writable(pcxWidth, sizeof(LONG)) || !tt_mem_writable(pcyHeight, sizeof(LONG)))
+            return E_INVALIDARG;
+        *pxLeft = *pyTop = *pcxWidth = *pcyHeight = 0;
+        if (!is_self_child(varChild)) return E_INVALIDARG;
+        IRawElementProviderFragment_ *frag = nullptr;
+        if (uia_qi_local(prov_, IID_IRawElementProviderFragment_, &frag) == S_OK && frag) {
+            tt::UnwindUndo f_u(frag, uia_unwind_release);
+            UiaRect_ rc = {};
+            HRESULT hr = E_FAIL;
+            if (tt_probe_com_slots(frag, {5})) { tt::AppCall app; hr = frag->get_BoundingRectangle(&rc); }
+            f_u.end();
+            tt::com_release_safe(frag);
+            if (hr == S_OK) {
+                *pxLeft = clamp_coord_long(rc.left); *pyTop = clamp_coord_long(rc.top);
+                *pcxWidth = clamp_coord_long(rc.width); *pcyHeight = clamp_coord_long(rc.height);
+                return S_OK;
+            }
+        }
+        return S_FALSE;
+    }
+    HRESULT WINAPI accNavigate(LONG, VARIANT, VARIANT *pvarEndUpAt) override
+    {
+        if (!pvarEndUpAt || !tt_mem_writable(pvarEndUpAt, sizeof(*pvarEndUpAt))) return E_INVALIDARG;
+        tt_VariantInit(pvarEndUpAt);
+        return S_FALSE;
+    }
+    HRESULT WINAPI accHitTest(LONG, LONG, VARIANT *pvarChild) override
+    {
+        if (!pvarChild || !tt_mem_writable(pvarChild, sizeof(*pvarChild))) return E_INVALIDARG;
+        tt_VariantInit(pvarChild);
+        pvarChild->vt = VT_I4;
+        pvarChild->lVal = 0;
+        return S_OK;
+    }
+    HRESULT WINAPI accDoDefaultAction(VARIANT varChild) override
+    {
+        if (!is_self_child(varChild)) return E_INVALIDARG;
+        if (!prov_ || !tt_probe_com_slots(prov_, {4})) return S_FALSE;
+        IUnknown *pat = nullptr;
+        { tt::AppCall app; prov_->GetPatternProvider(10000 /* Invoke */, &pat); }
+        if (pat) {
+            tt::UnwindUndo p_u(pat, uia_unwind_release);
+            IInvokeProvider_ *inv = nullptr;
+            HRESULT hr = S_FALSE;
+            if (uia_qi_local(pat, IID_IInvokeProvider_, &inv) == S_OK && inv) {
+                tt::UnwindUndo i_u(inv, uia_unwind_release);
+                if (tt_probe_com_slots(inv, {3})) { tt::AppCall app; hr = inv->Invoke(); }
+                i_u.end();
+                tt::com_release_safe(inv);
+            }
+            p_u.end();
+            tt::com_release_safe(pat);
+            return hr;
+        }
+        { tt::AppCall app; prov_->GetPatternProvider(10015 /* Toggle */, &pat); }
+        if (pat) {
+            tt::UnwindUndo p_u(pat, uia_unwind_release);
+            IToggleProvider_ *tog = nullptr;
+            HRESULT hr = S_FALSE;
+            if (uia_qi_local(pat, IID_IToggleProvider_, &tog) == S_OK && tog) {
+                tt::UnwindUndo t_u(tog, uia_unwind_release);
+                if (tt_probe_com_slots(tog, {3})) { tt::AppCall app; hr = tog->Toggle(); }
+                t_u.end();
+                tt::com_release_safe(tog);
+            }
+            p_u.end();
+            tt::com_release_safe(pat);
+            return hr;
+        }
+        return S_FALSE;
+    }
+    HRESULT WINAPI put_accName(VARIANT, BSTR) override { return E_NOTIMPL; }
+    HRESULT WINAPI put_accValue(VARIANT varChild, BSTR szValue) override
+    {
+        if (!is_self_child(varChild)) return E_INVALIDARG;
+        if (!prov_ || !tt_probe_com_slots(prov_, {4})) return S_FALSE;
+        IUnknown *pat = nullptr;
+        { tt::AppCall app; prov_->GetPatternProvider(10002 /* Value */, &pat); }
+        if (!pat) return S_FALSE;
+        tt::UnwindUndo p_u(pat, uia_unwind_release);
+        IValueProvider_ *vp = nullptr;
+        HRESULT hr = S_FALSE;
+        if (uia_qi_local(pat, IID_IValueProvider_, &vp) == S_OK && vp) {
+            tt::UnwindUndo v_u(vp, uia_unwind_release);
+            if (tt_probe_com_slots(vp, {3})) { tt::AppCall app; hr = vp->SetValue(szValue); }
+            v_u.end();
+            tt::com_release_safe(vp);
+        }
+        p_u.end();
+        tt::com_release_safe(pat);
+        return hr;
+    }
+};
+
+} /* namespace tt_uia */
+
 static WINAPI HRESULT tt_UiaIAccessibleFromProvider(IRawElementProviderSimple_ *prov, DWORD flags, IAccessible_uia_ **pacc, VARIANT *pvarChild)
 {
-    (void)flags;
     if (!pacc || !tt_mem_writable(pacc, sizeof(*pacc))) return E_INVALIDARG;
     *pacc = nullptr;
     if (!pvarChild || !tt_mem_writable(pvarChild, sizeof(*pvarChild))) return E_INVALIDARG;
     tt_VariantInit(pvarChild);
+    if (flags & ~1u /* UIA_IAFP_UNWRAP_BRIDGE */) return E_INVALIDARG;
     if (!tt_probe_com_iface(prov, 7, true)) return E_INVALIDARG;
-    return E_NOTIMPL;
+
+    /* Unwrap via ILegacyIAccessibleProvider if the provider exposes an underlying IAccessible */
+    ILegacyIAccessibleProvider_ *leg = nullptr;
+    if (uia_qi_local(prov, IID_ILegacyIAccessibleProvider_, &leg) != S_OK || !leg) {
+        IUnknown *pat = nullptr;
+        if (tt_probe_com_slots(prov, {4})) {
+            tt::AppCall app;
+            prov->GetPatternProvider(10018 /* LegacyIAccessible */, &pat);
+        }
+        if (pat) {
+            tt::UnwindUndo p_u(pat, uia_unwind_release);
+            uia_qi_local(pat, IID_ILegacyIAccessibleProvider_, &leg);
+            p_u.end();
+            tt::com_release_safe(pat);
+        }
+    }
+    if (leg) {
+        tt::UnwindUndo l_u(leg, uia_unwind_release);
+        IAccessible_uia_ *under = nullptr;
+        int cid = 0;
+        HRESULT ghr = E_FAIL;
+        if (tt_probe_com_slots(leg, {6})) { tt::AppCall app; ghr = leg->GetIAccessible(&under); }
+        if (ghr == S_OK && under && tt_probe_com_iface(under, 3, true)) {
+            tt::UnwindUndo u_u(under, uia_unwind_release);
+            if (tt_probe_com_slots(leg, {7})) { tt::AppCall app; leg->get_ChildId(&cid); }
+            u_u.end();
+            l_u.end();
+            tt::com_release_safe(leg);
+            *pacc = under;
+            pvarChild->vt = VT_I4;
+            pvarChild->lVal = cid;
+            return S_OK;
+        }
+        if (under) tt::com_release_safe(under);
+        l_u.end();
+        tt::com_release_safe(leg);
+    }
+
+    auto *bridge = new (std::nothrow) UiaProviderIAccessible(prov);
+    if (!bridge) return E_OUTOFMEMORY;
+    *pacc = static_cast<IAccessible_uia_ *>(bridge);
+    pvarChild->vt = VT_I4;
+    pvarChild->lVal = 0; /* CHILDID_SELF */
+    return S_OK;
 }
 
 static WINAPI HRESULT tt_UiaProviderForNonClient(HWND hwnd, LONG idObject, LONG idChild, IRawElementProviderSimple_ **elprov)
@@ -8023,234 +8526,828 @@ static WINAPI HRESULT tt_UiaRaiseActiveTextPositionChangedEvent(IRawElementProvi
 }
 
 /* ---- UIA Pattern & TextRange C APIs (exact i386 @N & x64 ms_abi signatures) ---- */
-static HRESULT pattern_check(void *hobj)
+template <class Iface>
+static HRESULT acquire_pattern_iface(void *hobj, const GUID &iid, size_t slot, Iface **out)
 {
+    *out = nullptr;
     UiaPatternObj *p = acquire_pattern(hobj);
     if (!p) return E_INVALIDARG;
+    tt::UnwindUndo p_u(p, uia_unwind_release);
+    IUnknown *prov = p->provider;
+    Iface *iface = nullptr;
+    HRESULT qhr = prov ? uia_qi_local(prov, iid, &iface) : E_NOINTERFACE;
+    p_u.end();
     release_pattern(p);
-    return UIA_E_NOTSUPPORTED_;
+    if (qhr != S_OK || !iface) return UIA_E_NOTSUPPORTED_;
+    if (!tt_probe_com_slots(iface, {slot})) {
+        tt::com_release_safe(iface);
+        return E_FAIL;
+    }
+    *out = iface;
+    return S_OK;
 }
-static HRESULT textrange_check(void *hobj)
+
+static HRESULT acquire_textrange_iface(void *hobj, size_t slot, ITextRangeProvider_ **out)
 {
+    *out = nullptr;
     UiaTextRangeObj *r = acquire_textrange(hobj);
     if (!r) return E_INVALIDARG;
+    tt::UnwindUndo r_u(r, uia_unwind_release);
+    IUnknown *prov = r->provider;
+    ITextRangeProvider_ *trp = nullptr;
+    HRESULT qhr = prov ? uia_qi_local(prov, IID_ITextRangeProvider_, &trp) : E_NOINTERFACE;
+    r_u.end();
     release_textrange(r);
-    return UIA_E_NOTSUPPORTED_;
+    if (qhr != S_OK || !trp) return UIA_E_NOTSUPPORTED_;
+    if (!tt_probe_com_slots(trp, {slot})) {
+        tt::com_release_safe(trp);
+        return E_FAIL;
+    }
+    *out = trp;
+    return S_OK;
+}
+
+static HRESULT wrap_tr_handle(ITextRangeProvider_ *trp, void **out)
+{
+    if (!trp) { *out = nullptr; return S_OK; }
+    auto *obj = new (std::nothrow) UiaTextRangeObj(trp);
+    if (!obj) { tt::com_release_safe(trp); return E_OUTOFMEMORY; }
+    void *h = static_cast<void *>(obj);
+    if (!uia_poke(out, h)) { tt_UiaTextRangeRelease(h); return E_POINTER; }
+    return S_OK;
+}
+
+static HRESULT wrap_node_handle(IRawElementProviderSimple_ *raw, void **out)
+{
+    if (!raw) { *out = nullptr; return S_OK; }
+    HRESULT hr = tt_UiaNodeFromProvider(raw, out);
+    tt::com_release_safe(raw);
+    return hr;
+}
+
+static HRESULT unwrap_node_prov(void *hnode, IRawElementProviderSimple_ **out_prov)
+{
+    *out_prov = nullptr;
+    if (!hnode) return S_OK;
+    UiaNode *node = acquire_node(hnode);
+    if (!node) return E_INVALIDARG;
+    HWND hwnd = nullptr;
+    bool disc = false;
+    snapshot_node_provider(node, out_prov, &hwnd, &disc);
+    node->Release();
+    if (disc) { tt::com_release_safe(*out_prov); *out_prov = nullptr; return UIA_E_ELEMENTNOTAVAILABLE_; }
+    return S_OK;
+}
+
+struct SaRawUndoState { SAFEARRAY *sa; bool locked; };
+static void uia_unwind_sa_raw(void *p)
+{
+    auto *st = (SaRawUndoState *)p;
+    if (st->locked) sa_unaccess(st->sa);
+    if (st->sa) sa_destroy(st->sa);
+}
+static void uia_unwind_sa(void *p) { if (p) sa_destroy((SAFEARRAY *)p); }
+
+static HRESULT wrap_tr_safearray(SAFEARRAY *raw_sa, SAFEARRAY **out_sa)
+{
+    *out_sa = nullptr;
+    if (!raw_sa) return S_OK;
+    size_t count = 0, bytes = 0;
+    if (!sa_validate_1d(raw_sa, sizeof(void *), VT_UNKNOWN, true, 0, &count, &bytes) || count > UINT32_MAX) {
+        sa_destroy(raw_sa);
+        return E_FAIL;
+    }
+    void *data = nullptr;
+    if (count && sa_access(raw_sa, &data) != S_OK) { sa_destroy(raw_sa); return E_FAIL; }
+    if (count && (!data || !tt_mem_readable(data, bytes))) {
+        sa_unaccess(raw_sa);
+        sa_destroy(raw_sa);
+        return E_FAIL;
+    }
+    SaRawUndoState raw_st = { raw_sa, count != 0 };
+    tt::UnwindUndo raw_u(&raw_st, uia_unwind_sa_raw);
+    SAFEARRAY *res = sa_create_vec(VT_UNKNOWN, 0, (ULONG)count);
+    if (!res) {
+        raw_u.end();
+        if (count) sa_unaccess(raw_sa);
+        sa_destroy(raw_sa);
+        return E_OUTOFMEMORY;
+    }
+    tt::UnwindUndo res_u(res, uia_unwind_sa);
+    HRESULT hr = S_OK;
+    for (size_t i = 0; i < count; i++) {
+        IUnknown *elem = ((IUnknown **)data)[i];
+        ITextRangeProvider_ *trp = nullptr;
+        if (elem) uia_qi_local(elem, IID_ITextRangeProvider_, &trp);
+        tt::UnwindUndo trp_u(trp, uia_unwind_release);
+        auto *obj = trp ? new (std::nothrow) UiaTextRangeObj(trp) : nullptr;
+        trp_u.end();
+        if (trp && !obj) { tt::com_release_safe(trp); hr = E_OUTOFMEMORY; break; }
+        LONG idx = (LONG)i;
+        hr = sa_put_elem(res, &idx, obj);
+        if (obj) obj->Release();
+        if (hr < 0) break;
+    }
+    res_u.end();
+    raw_u.end();
+    if (count) sa_unaccess(raw_sa);
+    sa_destroy(raw_sa);
+    if (hr < 0) { sa_destroy(res); return hr; }
+    *out_sa = res;
+    return S_OK;
+}
+
+static HRESULT wrap_node_safearray(SAFEARRAY *raw_sa, SAFEARRAY **out_sa)
+{
+    *out_sa = nullptr;
+    if (!raw_sa) return S_OK;
+    size_t count = 0, bytes = 0;
+    if (!sa_validate_1d(raw_sa, sizeof(void *), VT_UNKNOWN, true, 0, &count, &bytes) || count > UINT32_MAX) {
+        sa_destroy(raw_sa);
+        return E_FAIL;
+    }
+    void *data = nullptr;
+    if (count && sa_access(raw_sa, &data) != S_OK) { sa_destroy(raw_sa); return E_FAIL; }
+    if (count && (!data || !tt_mem_readable(data, bytes))) {
+        sa_unaccess(raw_sa);
+        sa_destroy(raw_sa);
+        return E_FAIL;
+    }
+    SaRawUndoState raw_st = { raw_sa, count != 0 };
+    tt::UnwindUndo raw_u(&raw_st, uia_unwind_sa_raw);
+    SAFEARRAY *res = sa_create_vec(VT_UNKNOWN, 0, (ULONG)count);
+    if (!res) {
+        raw_u.end();
+        if (count) sa_unaccess(raw_sa);
+        sa_destroy(raw_sa);
+        return E_OUTOFMEMORY;
+    }
+    tt::UnwindUndo res_u(res, uia_unwind_sa);
+    HRESULT hr = S_OK;
+    for (size_t i = 0; i < count; i++) {
+        IUnknown *elem = ((IUnknown **)data)[i];
+        IRawElementProviderSimple_ *sp = nullptr;
+        if (elem) uia_qi_local(elem, IID_IRawElementProviderSimple_, &sp);
+        void *hn = nullptr;
+        if (sp) {
+            tt::UnwindUndo sp_u(sp, uia_unwind_release);
+            hr = tt_UiaNodeFromProvider(sp, &hn);
+            sp_u.end();
+            tt::com_release_safe(sp);
+        }
+        if (hr < 0) break;
+        LONG idx = (LONG)i;
+        hr = sa_put_elem(res, &idx, hn);
+        if (hn) tt_UiaNodeRelease(hn);
+        if (hr < 0) break;
+    }
+    res_u.end();
+    raw_u.end();
+    if (count) sa_unaccess(raw_sa);
+    sa_destroy(raw_sa);
+    if (hr < 0) { sa_destroy(res); return hr; }
+    *out_sa = res;
+    return S_OK;
 }
 
 static WINAPI HRESULT tt_DockPattern_SetDockPosition(void *hobj, int dockPos)
-{ (void)dockPos; return pattern_check(hobj); }
+{
+    IDockProvider_ *p = nullptr;
+    HRESULT hr = acquire_pattern_iface(hobj, IID_IDockProvider_, 3, &p);
+    if (hr < 0) return hr;
+    tt::UnwindUndo u(p, uia_unwind_release);
+    { tt::AppCall app; hr = p->SetDockPosition(dockPos); }
+    u.end(); tt::com_release_safe(p);
+    return hr;
+}
 static WINAPI HRESULT tt_ExpandCollapsePattern_Collapse(void *hobj)
-{ return pattern_check(hobj); }
+{
+    IExpandCollapseProvider_ *p = nullptr;
+    HRESULT hr = acquire_pattern_iface(hobj, IID_IExpandCollapseProvider_, 4, &p);
+    if (hr < 0) return hr;
+    tt::UnwindUndo u(p, uia_unwind_release);
+    { tt::AppCall app; hr = p->Collapse(); }
+    u.end(); tt::com_release_safe(p);
+    return hr;
+}
 static WINAPI HRESULT tt_ExpandCollapsePattern_Expand(void *hobj)
-{ return pattern_check(hobj); }
+{
+    IExpandCollapseProvider_ *p = nullptr;
+    HRESULT hr = acquire_pattern_iface(hobj, IID_IExpandCollapseProvider_, 3, &p);
+    if (hr < 0) return hr;
+    tt::UnwindUndo u(p, uia_unwind_release);
+    { tt::AppCall app; hr = p->Expand(); }
+    u.end(); tt::com_release_safe(p);
+    return hr;
+}
 static WINAPI HRESULT tt_GridPattern_GetItem(void *hobj, int row, int col, void **pResult)
 {
-    (void)row; (void)col;
     if (!pResult || !tt_mem_writable(pResult, sizeof(*pResult))) return E_INVALIDARG;
     *pResult = nullptr;
-    return pattern_check(hobj);
+    IGridProvider_ *p = nullptr;
+    HRESULT hr = acquire_pattern_iface(hobj, IID_IGridProvider_, 3, &p);
+    if (hr < 0) return hr;
+    tt::UnwindUndo u(p, uia_unwind_release);
+    IRawElementProviderSimple_ *raw = nullptr;
+    { tt::AppCall app; hr = p->GetItem(row, col, &raw); }
+    u.end(); tt::com_release_safe(p);
+    if (hr < 0) { tt::com_release_safe(raw); return hr; }
+    return wrap_node_handle(raw, pResult);
 }
 static WINAPI HRESULT tt_InvokePattern_Invoke(void *hobj)
-{ return pattern_check(hobj); }
+{
+    IInvokeProvider_ *p = nullptr;
+    HRESULT hr = acquire_pattern_iface(hobj, IID_IInvokeProvider_, 3, &p);
+    if (hr < 0) return hr;
+    tt::UnwindUndo u(p, uia_unwind_release);
+    { tt::AppCall app; hr = p->Invoke(); }
+    u.end(); tt::com_release_safe(p);
+    return hr;
+}
 static WINAPI HRESULT tt_ItemContainerPattern_FindItemByProperty(void *hobj, void *pStartAfter, int propId, VARIANT val, void **pFound)
 {
-    (void)pStartAfter; (void)propId; (void)val;
     if (!pFound || !tt_mem_writable(pFound, sizeof(*pFound))) return E_INVALIDARG;
     *pFound = nullptr;
-    return pattern_check(hobj);
+    IRawElementProviderSimple_ *start_p = nullptr;
+    HRESULT hr = unwrap_node_prov(pStartAfter, &start_p);
+    if (hr < 0) return hr;
+    tt::UnwindUndo su(start_p, uia_unwind_release);
+    IItemContainerProvider_ *p = nullptr;
+    hr = acquire_pattern_iface(hobj, IID_IItemContainerProvider_, 3, &p);
+    if (hr < 0) { su.end(); tt::com_release_safe(start_p); return hr; }
+    tt::UnwindUndo u(p, uia_unwind_release);
+    IRawElementProviderSimple_ *found = nullptr;
+    { tt::AppCall app; hr = p->FindItemByProperty(start_p, propId, val, &found); }
+    u.end(); tt::com_release_safe(p);
+    su.end(); tt::com_release_safe(start_p);
+    if (hr < 0) { tt::com_release_safe(found); return hr; }
+    return wrap_node_handle(found, pFound);
 }
 static WINAPI HRESULT tt_LegacyIAccessiblePattern_DoDefaultAction(void *hobj)
-{ return pattern_check(hobj); }
+{
+    ILegacyIAccessibleProvider_ *p = nullptr;
+    HRESULT hr = acquire_pattern_iface(hobj, IID_ILegacyIAccessibleProvider_, 4, &p);
+    if (hr < 0) return hr;
+    tt::UnwindUndo u(p, uia_unwind_release);
+    { tt::AppCall app; hr = p->DoDefaultAction(); }
+    u.end(); tt::com_release_safe(p);
+    return hr;
+}
 static WINAPI HRESULT tt_LegacyIAccessiblePattern_GetIAccessible(void *hobj, void **ppAccessible)
 {
     if (!ppAccessible || !tt_mem_writable(ppAccessible, sizeof(*ppAccessible))) return E_INVALIDARG;
     *ppAccessible = nullptr;
-    return pattern_check(hobj);
+    ILegacyIAccessibleProvider_ *p = nullptr;
+    HRESULT hr = acquire_pattern_iface(hobj, IID_ILegacyIAccessibleProvider_, 6, &p);
+    if (hr < 0) return hr;
+    tt::UnwindUndo u(p, uia_unwind_release);
+    IAccessible_uia_ *acc = nullptr;
+    { tt::AppCall app; hr = p->GetIAccessible(&acc); }
+    u.end(); tt::com_release_safe(p);
+    if (hr >= 0 && !uia_poke(ppAccessible, (void *)acc)) { tt::com_release_safe(acc); return E_POINTER; }
+    return hr;
 }
 static WINAPI HRESULT tt_LegacyIAccessiblePattern_Select(void *hobj, LONG flagsSelect)
-{ (void)flagsSelect; return pattern_check(hobj); }
+{
+    ILegacyIAccessibleProvider_ *p = nullptr;
+    HRESULT hr = acquire_pattern_iface(hobj, IID_ILegacyIAccessibleProvider_, 3, &p);
+    if (hr < 0) return hr;
+    tt::UnwindUndo u(p, uia_unwind_release);
+    { tt::AppCall app; hr = p->Select(flagsSelect); }
+    u.end(); tt::com_release_safe(p);
+    return hr;
+}
 static WINAPI HRESULT tt_LegacyIAccessiblePattern_SetValue(void *hobj, const WCHAR *szValue)
-{ (void)szValue; return pattern_check(hobj); }
+{
+    size_t slen = 0;
+    if (szValue && !tt_peek_len(szValue, &slen)) return E_INVALIDARG;
+    ILegacyIAccessibleProvider_ *p = nullptr;
+    HRESULT hr = acquire_pattern_iface(hobj, IID_ILegacyIAccessibleProvider_, 5, &p);
+    if (hr < 0) return hr;
+    tt::UnwindUndo u(p, uia_unwind_release);
+    { tt::AppCall app; hr = p->SetValue(szValue); }
+    u.end(); tt::com_release_safe(p);
+    return hr;
+}
 static WINAPI HRESULT tt_MultipleViewPattern_GetViewName(void *hobj, int viewId, BSTR *ppStr)
 {
-    (void)viewId;
     if (!ppStr || !tt_mem_writable(ppStr, sizeof(*ppStr))) return E_INVALIDARG;
     *ppStr = nullptr;
-    return pattern_check(hobj);
+    IMultipleViewProvider_ *p = nullptr;
+    HRESULT hr = acquire_pattern_iface(hobj, IID_IMultipleViewProvider_, 3, &p);
+    if (hr < 0) return hr;
+    tt::UnwindUndo u(p, uia_unwind_release);
+    { tt::AppCall app; hr = p->GetViewName(viewId, ppStr); }
+    u.end(); tt::com_release_safe(p);
+    return hr;
 }
 static WINAPI HRESULT tt_MultipleViewPattern_SetCurrentView(void *hobj, int viewId)
-{ (void)viewId; return pattern_check(hobj); }
+{
+    IMultipleViewProvider_ *p = nullptr;
+    HRESULT hr = acquire_pattern_iface(hobj, IID_IMultipleViewProvider_, 4, &p);
+    if (hr < 0) return hr;
+    tt::UnwindUndo u(p, uia_unwind_release);
+    { tt::AppCall app; hr = p->SetCurrentView(viewId); }
+    u.end(); tt::com_release_safe(p);
+    return hr;
+}
 static WINAPI HRESULT tt_RangeValuePattern_SetValue(void *hobj, double val)
-{ (void)val; return pattern_check(hobj); }
+{
+    IRangeValueProvider_ *p = nullptr;
+    HRESULT hr = acquire_pattern_iface(hobj, IID_IRangeValueProvider_, 3, &p);
+    if (hr < 0) return hr;
+    tt::UnwindUndo u(p, uia_unwind_release);
+    { tt::AppCall app; hr = p->SetValue(val); }
+    u.end(); tt::com_release_safe(p);
+    return hr;
+}
 static WINAPI HRESULT tt_ScrollItemPattern_ScrollIntoView(void *hobj)
-{ return pattern_check(hobj); }
+{
+    IScrollItemProvider_ *p = nullptr;
+    HRESULT hr = acquire_pattern_iface(hobj, IID_IScrollItemProvider_, 3, &p);
+    if (hr < 0) return hr;
+    tt::UnwindUndo u(p, uia_unwind_release);
+    { tt::AppCall app; hr = p->ScrollIntoView(); }
+    u.end(); tt::com_release_safe(p);
+    return hr;
+}
 static WINAPI HRESULT tt_ScrollPattern_Scroll(void *hobj, int horizAmount, int vertAmount)
-{ (void)horizAmount; (void)vertAmount; return pattern_check(hobj); }
+{
+    IScrollProvider_ *p = nullptr;
+    HRESULT hr = acquire_pattern_iface(hobj, IID_IScrollProvider_, 3, &p);
+    if (hr < 0) return hr;
+    tt::UnwindUndo u(p, uia_unwind_release);
+    { tt::AppCall app; hr = p->Scroll(horizAmount, vertAmount); }
+    u.end(); tt::com_release_safe(p);
+    return hr;
+}
 static WINAPI HRESULT tt_ScrollPattern_SetScrollPercent(void *hobj, double horizPct, double vertPct)
-{ (void)horizPct; (void)vertPct; return pattern_check(hobj); }
+{
+    IScrollProvider_ *p = nullptr;
+    HRESULT hr = acquire_pattern_iface(hobj, IID_IScrollProvider_, 4, &p);
+    if (hr < 0) return hr;
+    tt::UnwindUndo u(p, uia_unwind_release);
+    { tt::AppCall app; hr = p->SetScrollPercent(horizPct, vertPct); }
+    u.end(); tt::com_release_safe(p);
+    return hr;
+}
 static WINAPI HRESULT tt_SelectionItemPattern_AddToSelection(void *hobj)
-{ return pattern_check(hobj); }
+{
+    ISelectionItemProvider_ *p = nullptr;
+    HRESULT hr = acquire_pattern_iface(hobj, IID_ISelectionItemProvider_, 4, &p);
+    if (hr < 0) return hr;
+    tt::UnwindUndo u(p, uia_unwind_release);
+    { tt::AppCall app; hr = p->AddToSelection(); }
+    u.end(); tt::com_release_safe(p);
+    return hr;
+}
 static WINAPI HRESULT tt_SelectionItemPattern_RemoveFromSelection(void *hobj)
-{ return pattern_check(hobj); }
+{
+    ISelectionItemProvider_ *p = nullptr;
+    HRESULT hr = acquire_pattern_iface(hobj, IID_ISelectionItemProvider_, 5, &p);
+    if (hr < 0) return hr;
+    tt::UnwindUndo u(p, uia_unwind_release);
+    { tt::AppCall app; hr = p->RemoveFromSelection(); }
+    u.end(); tt::com_release_safe(p);
+    return hr;
+}
 static WINAPI HRESULT tt_SelectionItemPattern_Select(void *hobj)
-{ return pattern_check(hobj); }
+{
+    ISelectionItemProvider_ *p = nullptr;
+    HRESULT hr = acquire_pattern_iface(hobj, IID_ISelectionItemProvider_, 3, &p);
+    if (hr < 0) return hr;
+    tt::UnwindUndo u(p, uia_unwind_release);
+    { tt::AppCall app; hr = p->Select(); }
+    u.end(); tt::com_release_safe(p);
+    return hr;
+}
 static WINAPI HRESULT tt_SynchronizedInputPattern_Cancel(void *hobj)
-{ return pattern_check(hobj); }
+{
+    ISynchronizedInputProvider_ *p = nullptr;
+    HRESULT hr = acquire_pattern_iface(hobj, IID_ISynchronizedInputProvider_, 4, &p);
+    if (hr < 0) return hr;
+    tt::UnwindUndo u(p, uia_unwind_release);
+    { tt::AppCall app; hr = p->Cancel(); }
+    u.end(); tt::com_release_safe(p);
+    return hr;
+}
 static WINAPI HRESULT tt_SynchronizedInputPattern_StartListening(void *hobj, int inputType)
-{ (void)inputType; return pattern_check(hobj); }
+{
+    ISynchronizedInputProvider_ *p = nullptr;
+    HRESULT hr = acquire_pattern_iface(hobj, IID_ISynchronizedInputProvider_, 3, &p);
+    if (hr < 0) return hr;
+    tt::UnwindUndo u(p, uia_unwind_release);
+    { tt::AppCall app; hr = p->StartListening(inputType); }
+    u.end(); tt::com_release_safe(p);
+    return hr;
+}
 static WINAPI HRESULT tt_TextPattern_GetSelection(void *hobj, SAFEARRAY **pRetVal)
 {
     if (!pRetVal || !tt_mem_writable(pRetVal, sizeof(*pRetVal))) return E_INVALIDARG;
     *pRetVal = nullptr;
-    return pattern_check(hobj);
+    ITextProvider_ *p = nullptr;
+    HRESULT hr = acquire_pattern_iface(hobj, IID_ITextProvider_, 3, &p);
+    if (hr < 0) return hr;
+    tt::UnwindUndo u(p, uia_unwind_release);
+    SAFEARRAY *raw = nullptr;
+    { tt::AppCall app; hr = p->GetSelection(&raw); }
+    u.end(); tt::com_release_safe(p);
+    if (hr < 0) { if (raw) sa_destroy(raw); return hr; }
+    return wrap_tr_safearray(raw, pRetVal);
 }
 static WINAPI HRESULT tt_TextPattern_GetVisibleRanges(void *hobj, SAFEARRAY **pRetVal)
 {
     if (!pRetVal || !tt_mem_writable(pRetVal, sizeof(*pRetVal))) return E_INVALIDARG;
     *pRetVal = nullptr;
-    return pattern_check(hobj);
+    ITextProvider_ *p = nullptr;
+    HRESULT hr = acquire_pattern_iface(hobj, IID_ITextProvider_, 4, &p);
+    if (hr < 0) return hr;
+    tt::UnwindUndo u(p, uia_unwind_release);
+    SAFEARRAY *raw = nullptr;
+    { tt::AppCall app; hr = p->GetVisibleRanges(&raw); }
+    u.end(); tt::com_release_safe(p);
+    if (hr < 0) { if (raw) sa_destroy(raw); return hr; }
+    return wrap_tr_safearray(raw, pRetVal);
 }
 static WINAPI HRESULT tt_TextPattern_RangeFromChild(void *hobj, void *hnodeChild, void **pRetVal)
 {
-    (void)hnodeChild;
     if (!pRetVal || !tt_mem_writable(pRetVal, sizeof(*pRetVal))) return E_INVALIDARG;
     *pRetVal = nullptr;
-    return pattern_check(hobj);
+    if (!hnodeChild) return E_INVALIDARG;
+    IRawElementProviderSimple_ *child_p = nullptr;
+    HRESULT hr = unwrap_node_prov(hnodeChild, &child_p);
+    if (hr < 0) return hr;
+    tt::UnwindUndo cu(child_p, uia_unwind_release);
+    ITextProvider_ *p = nullptr;
+    hr = acquire_pattern_iface(hobj, IID_ITextProvider_, 5, &p);
+    if (hr < 0) { cu.end(); tt::com_release_safe(child_p); return hr; }
+    tt::UnwindUndo u(p, uia_unwind_release);
+    ITextRangeProvider_ *trp = nullptr;
+    { tt::AppCall app; hr = p->RangeFromChild(child_p, &trp); }
+    u.end(); tt::com_release_safe(p);
+    cu.end(); tt::com_release_safe(child_p);
+    if (hr < 0) { tt::com_release_safe(trp); return hr; }
+    return wrap_tr_handle(trp, pRetVal);
 }
 static WINAPI HRESULT tt_TextPattern_RangeFromPoint(void *hobj, UiaPoint_ point, void **pRetVal)
 {
-    (void)point;
     if (!pRetVal || !tt_mem_writable(pRetVal, sizeof(*pRetVal))) return E_INVALIDARG;
     *pRetVal = nullptr;
-    return pattern_check(hobj);
+    ITextProvider_ *p = nullptr;
+    HRESULT hr = acquire_pattern_iface(hobj, IID_ITextProvider_, 6, &p);
+    if (hr < 0) return hr;
+    tt::UnwindUndo u(p, uia_unwind_release);
+    ITextRangeProvider_ *trp = nullptr;
+    { tt::AppCall app; hr = p->RangeFromPoint(point, &trp); }
+    u.end(); tt::com_release_safe(p);
+    if (hr < 0) { tt::com_release_safe(trp); return hr; }
+    return wrap_tr_handle(trp, pRetVal);
 }
 static WINAPI HRESULT tt_TextPattern_get_DocumentRange(void *hobj, void **pRetVal)
 {
     if (!pRetVal || !tt_mem_writable(pRetVal, sizeof(*pRetVal))) return E_INVALIDARG;
     *pRetVal = nullptr;
-    return pattern_check(hobj);
+    ITextProvider_ *p = nullptr;
+    HRESULT hr = acquire_pattern_iface(hobj, IID_ITextProvider_, 7, &p);
+    if (hr < 0) return hr;
+    tt::UnwindUndo u(p, uia_unwind_release);
+    ITextRangeProvider_ *trp = nullptr;
+    { tt::AppCall app; hr = p->get_DocumentRange(&trp); }
+    u.end(); tt::com_release_safe(p);
+    if (hr < 0) { tt::com_release_safe(trp); return hr; }
+    return wrap_tr_handle(trp, pRetVal);
 }
 static WINAPI HRESULT tt_TextPattern_get_SupportedTextSelection(void *hobj, int *pRetVal)
 {
     if (!pRetVal || !tt_mem_writable(pRetVal, sizeof(*pRetVal))) return E_INVALIDARG;
     *pRetVal = 0;
-    return pattern_check(hobj);
+    ITextProvider_ *p = nullptr;
+    HRESULT hr = acquire_pattern_iface(hobj, IID_ITextProvider_, 8, &p);
+    if (hr < 0) return hr;
+    tt::UnwindUndo u(p, uia_unwind_release);
+    { tt::AppCall app; hr = p->get_SupportedTextSelection(pRetVal); }
+    u.end(); tt::com_release_safe(p);
+    return hr;
 }
 static WINAPI HRESULT tt_TextRange_AddToSelection(void *hobj)
-{ return textrange_check(hobj); }
+{
+    ITextRangeProvider_ *p = nullptr;
+    HRESULT hr = acquire_textrange_iface(hobj, 17, &p);
+    if (hr < 0) return hr;
+    tt::UnwindUndo u(p, uia_unwind_release);
+    { tt::AppCall app; hr = p->AddToSelection(); }
+    u.end(); tt::com_release_safe(p);
+    return hr;
+}
 static WINAPI HRESULT tt_TextRange_Clone(void *hobj, void **pRetVal)
 {
     if (!pRetVal || !tt_mem_writable(pRetVal, sizeof(*pRetVal))) return E_INVALIDARG;
     *pRetVal = nullptr;
-    return textrange_check(hobj);
+    ITextRangeProvider_ *p = nullptr;
+    HRESULT hr = acquire_textrange_iface(hobj, 3, &p);
+    if (hr < 0) return hr;
+    tt::UnwindUndo u(p, uia_unwind_release);
+    ITextRangeProvider_ *cloned = nullptr;
+    { tt::AppCall app; hr = p->Clone(&cloned); }
+    u.end(); tt::com_release_safe(p);
+    if (hr < 0) { tt::com_release_safe(cloned); return hr; }
+    return wrap_tr_handle(cloned, pRetVal);
 }
 static WINAPI HRESULT tt_TextRange_Compare(void *hobj, void *range, BOOL *pRetVal)
 {
-    (void)range;
     if (!pRetVal || !tt_mem_writable(pRetVal, sizeof(*pRetVal))) return E_INVALIDARG;
     *pRetVal = FALSE;
-    return textrange_check(hobj);
+    ITextRangeProvider_ *p = nullptr, *other = nullptr;
+    HRESULT hr = acquire_textrange_iface(hobj, 4, &p);
+    if (hr < 0) return hr;
+    tt::UnwindUndo u1(p, uia_unwind_release);
+    hr = acquire_textrange_iface(range, 3, &other);
+    if (hr < 0) { u1.end(); tt::com_release_safe(p); return hr; }
+    tt::UnwindUndo u2(other, uia_unwind_release);
+    { tt::AppCall app; hr = p->Compare(other, pRetVal); }
+    u2.end(); tt::com_release_safe(other);
+    u1.end(); tt::com_release_safe(p);
+    return hr;
 }
 static WINAPI HRESULT tt_TextRange_CompareEndpoints(void *hobj, int endpoint, void *targetRange, int targetEndpoint, int *pRetVal)
 {
-    (void)endpoint; (void)targetRange; (void)targetEndpoint;
     if (!pRetVal || !tt_mem_writable(pRetVal, sizeof(*pRetVal))) return E_INVALIDARG;
     *pRetVal = 0;
-    return textrange_check(hobj);
+    ITextRangeProvider_ *p = nullptr, *other = nullptr;
+    HRESULT hr = acquire_textrange_iface(hobj, 5, &p);
+    if (hr < 0) return hr;
+    tt::UnwindUndo u1(p, uia_unwind_release);
+    hr = acquire_textrange_iface(targetRange, 3, &other);
+    if (hr < 0) { u1.end(); tt::com_release_safe(p); return hr; }
+    tt::UnwindUndo u2(other, uia_unwind_release);
+    { tt::AppCall app; hr = p->CompareEndpoints(endpoint, other, targetEndpoint, pRetVal); }
+    u2.end(); tt::com_release_safe(other);
+    u1.end(); tt::com_release_safe(p);
+    return hr;
 }
 static WINAPI HRESULT tt_TextRange_ExpandToEnclosingUnit(void *hobj, int unit)
-{ (void)unit; return textrange_check(hobj); }
+{
+    ITextRangeProvider_ *p = nullptr;
+    HRESULT hr = acquire_textrange_iface(hobj, 6, &p);
+    if (hr < 0) return hr;
+    tt::UnwindUndo u(p, uia_unwind_release);
+    { tt::AppCall app; hr = p->ExpandToEnclosingUnit(unit); }
+    u.end(); tt::com_release_safe(p);
+    return hr;
+}
 static WINAPI HRESULT tt_TextRange_FindAttribute(void *hobj, int attrId, VARIANT val, BOOL backward, void **pRetVal)
 {
-    (void)attrId; (void)val; (void)backward;
     if (!pRetVal || !tt_mem_writable(pRetVal, sizeof(*pRetVal))) return E_INVALIDARG;
     *pRetVal = nullptr;
-    return textrange_check(hobj);
+    ITextRangeProvider_ *p = nullptr;
+    HRESULT hr = acquire_textrange_iface(hobj, 7, &p);
+    if (hr < 0) return hr;
+    tt::UnwindUndo u(p, uia_unwind_release);
+    ITextRangeProvider_ *found = nullptr;
+    { tt::AppCall app; hr = p->FindAttribute(attrId, val, backward, &found); }
+    u.end(); tt::com_release_safe(p);
+    if (hr < 0) { tt::com_release_safe(found); return hr; }
+    return wrap_tr_handle(found, pRetVal);
 }
 static WINAPI HRESULT tt_TextRange_FindText(void *hobj, BSTR text, BOOL backward, BOOL ignoreCase, void **pRetVal)
 {
-    (void)text; (void)backward; (void)ignoreCase;
     if (!pRetVal || !tt_mem_writable(pRetVal, sizeof(*pRetVal))) return E_INVALIDARG;
     *pRetVal = nullptr;
-    return textrange_check(hobj);
+    ITextRangeProvider_ *p = nullptr;
+    HRESULT hr = acquire_textrange_iface(hobj, 8, &p);
+    if (hr < 0) return hr;
+    tt::UnwindUndo u(p, uia_unwind_release);
+    ITextRangeProvider_ *found = nullptr;
+    { tt::AppCall app; hr = p->FindText(text, backward, ignoreCase, &found); }
+    u.end(); tt::com_release_safe(p);
+    if (hr < 0) { tt::com_release_safe(found); return hr; }
+    return wrap_tr_handle(found, pRetVal);
 }
 static WINAPI HRESULT tt_TextRange_GetAttributeValue(void *hobj, int attrId, VARIANT *pRetVal)
 {
-    (void)attrId;
     if (!pRetVal || !tt_mem_writable(pRetVal, sizeof(*pRetVal))) return E_INVALIDARG;
     tt_VariantInit(pRetVal);
-    return textrange_check(hobj);
+    ITextRangeProvider_ *p = nullptr;
+    HRESULT hr = acquire_textrange_iface(hobj, 9, &p);
+    if (hr < 0) return hr;
+    tt::UnwindUndo u(p, uia_unwind_release);
+    { tt::AppCall app; hr = p->GetAttributeValue(attrId, pRetVal); }
+    u.end(); tt::com_release_safe(p);
+    return hr;
 }
 static WINAPI HRESULT tt_TextRange_GetBoundingRectangles(void *hobj, SAFEARRAY **pRetVal)
 {
     if (!pRetVal || !tt_mem_writable(pRetVal, sizeof(*pRetVal))) return E_INVALIDARG;
     *pRetVal = nullptr;
-    return textrange_check(hobj);
+    ITextRangeProvider_ *p = nullptr;
+    HRESULT hr = acquire_textrange_iface(hobj, 10, &p);
+    if (hr < 0) return hr;
+    tt::UnwindUndo u(p, uia_unwind_release);
+    { tt::AppCall app; hr = p->GetBoundingRectangles(pRetVal); }
+    u.end(); tt::com_release_safe(p);
+    return hr;
 }
 static WINAPI HRESULT tt_TextRange_GetChildren(void *hobj, SAFEARRAY **pRetVal)
 {
     if (!pRetVal || !tt_mem_writable(pRetVal, sizeof(*pRetVal))) return E_INVALIDARG;
     *pRetVal = nullptr;
-    return textrange_check(hobj);
+    ITextRangeProvider_ *p = nullptr;
+    HRESULT hr = acquire_textrange_iface(hobj, 20, &p);
+    if (hr < 0) return hr;
+    tt::UnwindUndo u(p, uia_unwind_release);
+    SAFEARRAY *raw = nullptr;
+    { tt::AppCall app; hr = p->GetChildren(&raw); }
+    u.end(); tt::com_release_safe(p);
+    if (hr < 0) { if (raw) sa_destroy(raw); return hr; }
+    return wrap_node_safearray(raw, pRetVal);
 }
 static WINAPI HRESULT tt_TextRange_GetEnclosingElement(void *hobj, void **pRetVal)
 {
     if (!pRetVal || !tt_mem_writable(pRetVal, sizeof(*pRetVal))) return E_INVALIDARG;
     *pRetVal = nullptr;
-    return textrange_check(hobj);
+    ITextRangeProvider_ *p = nullptr;
+    HRESULT hr = acquire_textrange_iface(hobj, 11, &p);
+    if (hr < 0) return hr;
+    tt::UnwindUndo u(p, uia_unwind_release);
+    IRawElementProviderSimple_ *raw = nullptr;
+    { tt::AppCall app; hr = p->GetEnclosingElement(&raw); }
+    u.end(); tt::com_release_safe(p);
+    if (hr < 0) { tt::com_release_safe(raw); return hr; }
+    return wrap_node_handle(raw, pRetVal);
 }
 static WINAPI HRESULT tt_TextRange_GetText(void *hobj, int maxLength, BSTR *pRetVal)
 {
-    (void)maxLength;
     if (!pRetVal || !tt_mem_writable(pRetVal, sizeof(*pRetVal))) return E_INVALIDARG;
     *pRetVal = nullptr;
-    return textrange_check(hobj);
+    ITextRangeProvider_ *p = nullptr;
+    HRESULT hr = acquire_textrange_iface(hobj, 12, &p);
+    if (hr < 0) return hr;
+    tt::UnwindUndo u(p, uia_unwind_release);
+    { tt::AppCall app; hr = p->GetText(maxLength, pRetVal); }
+    u.end(); tt::com_release_safe(p);
+    return hr;
 }
 static WINAPI HRESULT tt_TextRange_Move(void *hobj, int unit, int count, int *pRetVal)
 {
-    (void)unit; (void)count;
     if (!pRetVal || !tt_mem_writable(pRetVal, sizeof(*pRetVal))) return E_INVALIDARG;
     *pRetVal = 0;
-    return textrange_check(hobj);
+    ITextRangeProvider_ *p = nullptr;
+    HRESULT hr = acquire_textrange_iface(hobj, 13, &p);
+    if (hr < 0) return hr;
+    tt::UnwindUndo u(p, uia_unwind_release);
+    { tt::AppCall app; hr = p->Move(unit, count, pRetVal); }
+    u.end(); tt::com_release_safe(p);
+    return hr;
 }
 static WINAPI HRESULT tt_TextRange_MoveEndpointByRange(void *hobj, int endpoint, void *targetRange, int targetEndpoint)
-{ (void)endpoint; (void)targetRange; (void)targetEndpoint; return textrange_check(hobj); }
+{
+    ITextRangeProvider_ *p = nullptr, *other = nullptr;
+    HRESULT hr = acquire_textrange_iface(hobj, 15, &p);
+    if (hr < 0) return hr;
+    tt::UnwindUndo u1(p, uia_unwind_release);
+    hr = acquire_textrange_iface(targetRange, 3, &other);
+    if (hr < 0) { u1.end(); tt::com_release_safe(p); return hr; }
+    tt::UnwindUndo u2(other, uia_unwind_release);
+    { tt::AppCall app; hr = p->MoveEndpointByRange(endpoint, other, targetEndpoint); }
+    u2.end(); tt::com_release_safe(other);
+    u1.end(); tt::com_release_safe(p);
+    return hr;
+}
 static WINAPI HRESULT tt_TextRange_MoveEndpointByUnit(void *hobj, int endpoint, int unit, int count, int *pRetVal)
 {
-    (void)endpoint; (void)unit; (void)count;
     if (!pRetVal || !tt_mem_writable(pRetVal, sizeof(*pRetVal))) return E_INVALIDARG;
     *pRetVal = 0;
-    return textrange_check(hobj);
+    ITextRangeProvider_ *p = nullptr;
+    HRESULT hr = acquire_textrange_iface(hobj, 14, &p);
+    if (hr < 0) return hr;
+    tt::UnwindUndo u(p, uia_unwind_release);
+    { tt::AppCall app; hr = p->MoveEndpointByUnit(endpoint, unit, count, pRetVal); }
+    u.end(); tt::com_release_safe(p);
+    return hr;
 }
 static WINAPI HRESULT tt_TextRange_RemoveFromSelection(void *hobj)
-{ return textrange_check(hobj); }
+{
+    ITextRangeProvider_ *p = nullptr;
+    HRESULT hr = acquire_textrange_iface(hobj, 18, &p);
+    if (hr < 0) return hr;
+    tt::UnwindUndo u(p, uia_unwind_release);
+    { tt::AppCall app; hr = p->RemoveFromSelection(); }
+    u.end(); tt::com_release_safe(p);
+    return hr;
+}
 static WINAPI HRESULT tt_TextRange_ScrollIntoView(void *hobj, BOOL alignToTop)
-{ (void)alignToTop; return textrange_check(hobj); }
+{
+    ITextRangeProvider_ *p = nullptr;
+    HRESULT hr = acquire_textrange_iface(hobj, 19, &p);
+    if (hr < 0) return hr;
+    tt::UnwindUndo u(p, uia_unwind_release);
+    { tt::AppCall app; hr = p->ScrollIntoView(alignToTop); }
+    u.end(); tt::com_release_safe(p);
+    return hr;
+}
 static WINAPI HRESULT tt_TextRange_Select(void *hobj)
-{ return textrange_check(hobj); }
+{
+    ITextRangeProvider_ *p = nullptr;
+    HRESULT hr = acquire_textrange_iface(hobj, 16, &p);
+    if (hr < 0) return hr;
+    tt::UnwindUndo u(p, uia_unwind_release);
+    { tt::AppCall app; hr = p->Select(); }
+    u.end(); tt::com_release_safe(p);
+    return hr;
+}
 static WINAPI HRESULT tt_TogglePattern_Toggle(void *hobj)
-{ return pattern_check(hobj); }
+{
+    IToggleProvider_ *p = nullptr;
+    HRESULT hr = acquire_pattern_iface(hobj, IID_IToggleProvider_, 3, &p);
+    if (hr < 0) return hr;
+    tt::UnwindUndo u(p, uia_unwind_release);
+    { tt::AppCall app; hr = p->Toggle(); }
+    u.end(); tt::com_release_safe(p);
+    return hr;
+}
 static WINAPI HRESULT tt_TransformPattern_Move(void *hobj, double x, double y)
-{ (void)x; (void)y; return pattern_check(hobj); }
+{
+    ITransformProvider_ *p = nullptr;
+    HRESULT hr = acquire_pattern_iface(hobj, IID_ITransformProvider_, 3, &p);
+    if (hr < 0) return hr;
+    tt::UnwindUndo u(p, uia_unwind_release);
+    { tt::AppCall app; hr = p->Move(x, y); }
+    u.end(); tt::com_release_safe(p);
+    return hr;
+}
 static WINAPI HRESULT tt_TransformPattern_Resize(void *hobj, double width, double height)
-{ (void)width; (void)height; return pattern_check(hobj); }
+{
+    ITransformProvider_ *p = nullptr;
+    HRESULT hr = acquire_pattern_iface(hobj, IID_ITransformProvider_, 4, &p);
+    if (hr < 0) return hr;
+    tt::UnwindUndo u(p, uia_unwind_release);
+    { tt::AppCall app; hr = p->Resize(width, height); }
+    u.end(); tt::com_release_safe(p);
+    return hr;
+}
 static WINAPI HRESULT tt_TransformPattern_Rotate(void *hobj, double degrees)
-{ (void)degrees; return pattern_check(hobj); }
+{
+    ITransformProvider_ *p = nullptr;
+    HRESULT hr = acquire_pattern_iface(hobj, IID_ITransformProvider_, 5, &p);
+    if (hr < 0) return hr;
+    tt::UnwindUndo u(p, uia_unwind_release);
+    { tt::AppCall app; hr = p->Rotate(degrees); }
+    u.end(); tt::com_release_safe(p);
+    return hr;
+}
 static WINAPI HRESULT tt_ValuePattern_SetValue(void *hobj, const WCHAR *val)
-{ (void)val; return pattern_check(hobj); }
+{
+    size_t slen = 0;
+    if (val && !tt_peek_len(val, &slen)) return E_INVALIDARG;
+    IValueProvider_ *p = nullptr;
+    HRESULT hr = acquire_pattern_iface(hobj, IID_IValueProvider_, 3, &p);
+    if (hr < 0) return hr;
+    tt::UnwindUndo u(p, uia_unwind_release);
+    { tt::AppCall app; hr = p->SetValue(val); }
+    u.end(); tt::com_release_safe(p);
+    return hr;
+}
 static WINAPI HRESULT tt_VirtualizedItemPattern_Realize(void *hobj)
-{ return pattern_check(hobj); }
+{
+    IVirtualizedItemProvider_ *p = nullptr;
+    HRESULT hr = acquire_pattern_iface(hobj, IID_IVirtualizedItemProvider_, 3, &p);
+    if (hr < 0) return hr;
+    tt::UnwindUndo u(p, uia_unwind_release);
+    { tt::AppCall app; hr = p->Realize(); }
+    u.end(); tt::com_release_safe(p);
+    return hr;
+}
 static WINAPI HRESULT tt_WindowPattern_Close(void *hobj)
-{ return pattern_check(hobj); }
+{
+    IWindowProvider_ *p = nullptr;
+    HRESULT hr = acquire_pattern_iface(hobj, IID_IWindowProvider_, 4, &p);
+    if (hr < 0) return hr;
+    tt::UnwindUndo u(p, uia_unwind_release);
+    { tt::AppCall app; hr = p->Close(); }
+    u.end(); tt::com_release_safe(p);
+    return hr;
+}
 static WINAPI HRESULT tt_WindowPattern_SetWindowVisualState(void *hobj, int state)
-{ (void)state; return pattern_check(hobj); }
+{
+    IWindowProvider_ *p = nullptr;
+    HRESULT hr = acquire_pattern_iface(hobj, IID_IWindowProvider_, 3, &p);
+    if (hr < 0) return hr;
+    tt::UnwindUndo u(p, uia_unwind_release);
+    { tt::AppCall app; hr = p->SetVisualState(state); }
+    u.end(); tt::com_release_safe(p);
+    return hr;
+}
 static WINAPI HRESULT tt_WindowPattern_WaitForInputIdle(void *hobj, int milliseconds, BOOL *pResult)
 {
-    (void)milliseconds;
     if (!pResult || !tt_mem_writable(pResult, sizeof(*pResult))) return E_INVALIDARG;
     *pResult = FALSE;
-    return pattern_check(hobj);
+    IWindowProvider_ *p = nullptr;
+    HRESULT hr = acquire_pattern_iface(hobj, IID_IWindowProvider_, 5, &p);
+    if (hr < 0) return hr;
+    tt::UnwindUndo u(p, uia_unwind_release);
+    { tt::AppCall app; hr = p->WaitForInputIdle(milliseconds, pResult); }
+    u.end(); tt::com_release_safe(p);
+    return hr;
 }
 
 HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);

@@ -14,6 +14,7 @@
  */
 #include "d2d1_effect.h"
 #include "util/guest_copy.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include <new>
 
@@ -673,66 +674,162 @@ HRESULT image_source_create(Device *d, IWICBitmapSource_ *src, UINT32 options, U
     return S_OK;
 }
 
-/* NV12 (Y plane, then interleaved Cb Cr at half resolution) as opaque B8G8R8A8: the DXGI colour space picks the
- * range (studio 16-235 or full) and the matrix (BT.601 or BT.709); chroma is taken from its 2x2 block.
- * shortcut: P2020 spaces are D2DERR_UNSUPPORTED_PIXEL_FORMAT; a converting shader pass would also take P010 */
-static HRESULT nv12_to_bitmap(Device *d, void *tex, UINT32 space, Bitmap **out)
+/* YCbCr DXGI colour spaces (BT.601, BT.709, BT.2020; studio or full range) */
+static bool ycbcr_space_params(UINT32 space, bool &studio, float &rv, float &gu, float &gv, float &bu)
+{
+    int matrix = -1; /* 0 = BT.601, 1 = BT.709, 2 = BT.2020 */
+    switch (space) {
+    case 5: case 7: studio = false; matrix = 0; break;
+    case 6: studio = true; matrix = 0; break;
+    case 8: case 22: studio = true; matrix = 1; break;
+    case 9: studio = false; matrix = 1; break;
+    case 10: case 13: case 15: case 16: case 18: case 23: case 24: studio = true; matrix = 2; break;
+    case 11: case 19: studio = false; matrix = 2; break;
+    default: return false;
+    }
+    if (matrix == 0) { rv = 1.402f; gu = 0.344136f; gv = 0.714136f; bu = 1.772f; }
+    else if (matrix == 1) { rv = 1.5748f; gu = 0.187324f; gv = 0.468124f; bu = 1.8556f; }
+    else { rv = 1.4746f; gu = 0.164553f; gv = 0.571353f; bu = 1.8814f; }
+    return true;
+}
+
+/* Convert NV12, P010, or 2/3-surface planar YCbCr (R8+R8G8, R16+R16G16, 3xR8, 3xR16) into opaque B8G8R8A8 */
+static HRESULT ycbcr_to_bitmap(Device *d, void *const tex[3], const UINT fmt[3], UINT32 n, UINT32 space, Bitmap **out)
 {
     *out = nullptr;
-    bool studio = space == 6 || space == 8, bt709 = space == 8 || space == 9;
-    if (space < 5 || space > 24) return E_INVALIDARG;   /* RGB or not a DXGI colour space (Win11) */
-    if (space > 9) {   /* 5 YCBCR_FULL_G22_NONE_P709_X601 .. 9 YCBCR_FULL_G22_LEFT_P709 */
-        TT_FIXME("d2d1: DXGI colour space %u for NV12 is not converted\n", space);
-        return D2DERR_UNSUPPORTED_PIXEL_FORMAT;
+    bool studio = false;
+    float rv = 0, gu = 0, gv = 0, bu = 0;
+    if (!ycbcr_space_params(space, studio, rv, gu, gv, bu)) return E_INVALIDARG;
+
+    d3d::TEX2D_DESC td[3] = {};
+    for (UINT32 i = 0; i < n; i++) {
+        d3d::tex_desc(tex[i], &td[i]);
+        if (td[i].SampleCount > 1) return D2DERR_UNSUPPORTED_PIXEL_FORMAT;
+        if (!(td[i].BindFlags & d3d::BIND_SHADER_RESOURCE)) return E_INVALIDARG;
     }
-    d3d::TEX2D_DESC td;
-    d3d::tex_desc(tex, &td);
-    UINT w = td.Width, h = td.Height;
-    if (td.SampleCount > 1) return D2DERR_UNSUPPORTED_PIXEL_FORMAT;
-    if (!(td.BindFlags & d3d::BIND_SHADER_RESOURCE) || ((w | h) & 1)) return E_INVALIDARG;
+    UINT w = td[0].Width, h = td[0].Height;
     if (!w || !h || w > MAX_BITMAP || h > MAX_BITMAP) return E_INVALIDARG;
-    td.MipLevels = td.ArraySize = 1;
-    td.SampleCount = 1; td.SampleQuality = 0;
-    td.Usage = d3d::USAGE_STAGING; td.BindFlags = 0; td.CPUAccessFlags = d3d::CPU_READ; td.MiscFlags = 0;
-    void *staging = nullptr;
-    HRESULT hr = d3d::create_tex2d(d->dev, &td, nullptr, &staging);
-    if (FAILED(hr)) return hr;
-    BYTE *px = (BYTE *)malloc((size_t)w * h * 4);
-    if (!px) { d3d::release(staging); return E_OUTOFMEMORY; }
+    bool is_nv12 = (n == 1 && fmt[0] == 103 /* NV12 */);
+    bool is_p010 = (n == 1 && fmt[0] == 104 /* P010 */);
+    bool is_16 = is_p010 || (fmt[0] == 56 /* R16_UNORM */);
+    UINT sx = 2, sy = 2;
+    if (is_nv12 || is_p010) {
+        if ((w | h) & 1u) return E_INVALIDARG;
+    } else {
+        UINT cw = td[1].Width, ch = td[1].Height;
+        if (!cw || !ch || (n == 3 && (td[2].Width != cw || td[2].Height != ch))) return E_INVALIDARG;
+        sx = w / cw; sy = h / ch;
+        if ((sx != 1 && sx != 2) || (sy != 1 && sy != 2) || cw * sx != w || ch * sy != h) return E_INVALIDARG;
+    }
+
+    size_t px_bytes = 0;
+    if (!tt::checked_mul((size_t)w, (size_t)h, &px_bytes) ||
+        !tt::checked_mul(px_bytes, (size_t)4u, &px_bytes) ||
+        !tt::can_alloc_hw(px_bytes))
+        return E_OUTOFMEMORY;
+
+    void *staging[3] = {};
+    HRESULT hr = S_OK;
+    for (UINT32 i = 0; i < n && SUCCEEDED(hr); i++) {
+        d3d::TEX2D_DESC st = td[i];
+        st.MipLevels = st.ArraySize = 1;
+        st.SampleCount = 1; st.SampleQuality = 0;
+        st.Usage = d3d::USAGE_STAGING; st.BindFlags = 0; st.CPUAccessFlags = d3d::CPU_READ; st.MiscFlags = 0;
+        hr = d3d::create_tex2d(d->dev, &st, nullptr, &staging[i]);
+    }
+    if (FAILED(hr)) {
+        for (UINT32 i = 0; i < n; i++) d3d::release(staging[i]);
+        return hr;
+    }
+    BYTE *px = (BYTE *)malloc(px_bytes);
+    if (!px) {
+        for (UINT32 i = 0; i < n; i++) d3d::release(staging[i]);
+        return E_OUTOFMEMORY;
+    }
+
     {
         FLock l(d->factory);   /* the immediate context is the device's */
         OwnCtxLock cl(d);
-        d3d::copy_region(d->ctx, staging, 0, 0, tex, nullptr);   /* subresource 0: a decoder's texture array has more */
-        d3d::MAPPED m;
-        hr = d3d::map(d->ctx, staging, d3d::MAP_READ, &m);
-        if (SUCCEEDED(hr) && (!m.pData || m.RowPitch < w)) { d3d::unmap(d->ctx, staging); hr = E_FAIL; }
+        d3d::MAPPED m[3] = {};
+        UINT32 mapped = 0;
+        for (UINT32 i = 0; i < n && SUCCEEDED(hr); i++) {
+            d3d::copy_region(d->ctx, staging[i], 0, 0, tex[i], nullptr);   /* subresource 0 */
+            hr = d3d::map(d->ctx, staging[i], d3d::MAP_READ, &m[i]);
+            if (SUCCEEDED(hr)) {
+                mapped++;
+                size_t min_pitch = (size_t)td[i].Width * (is_16 ? 2u : 1u) * ((n == 2 && i == 1) ? 2u : 1u);
+                if (!m[i].pData || m[i].RowPitch < min_pitch) hr = E_FAIL;
+            }
+        }
         if (SUCCEEDED(hr)) {
-            const BYTE *Y = (const BYTE *)m.pData, *UV = Y + (size_t)m.RowPitch * h;   /* the chroma plane follows the luma rows */
-            const float ys = studio ? 255.0f / 219.0f : 1.0f, cs = studio ? 255.0f / 224.0f : 1.0f, yo = studio ? 16.0f : 0.0f;
-            const float rv = bt709 ? 1.5748f : 1.402f, gu = bt709 ? 0.187324f : 0.344136f, gv = bt709 ? 0.468124f : 0.714136f,
-                        bu = bt709 ? 1.8556f : 1.772f;
+            const float ys = is_p010 ? (studio ? 255.0f / 876.0f : 255.0f / 1023.0f)
+                           : is_16   ? (studio ? 255.0f / 56064.0f : 255.0f / 65535.0f)
+                                     : (studio ? 255.0f / 219.0f : 1.0f);
+            const float cs = is_p010 ? (studio ? 255.0f / 896.0f : 255.0f / 1023.0f)
+                           : is_16   ? (studio ? 255.0f / 57344.0f : 255.0f / 65535.0f)
+                                     : (studio ? 255.0f / 224.0f : 1.0f);
+            const float yo = is_p010 ? (studio ? 64.0f : 0.0f)
+                           : is_16   ? (studio ? 4096.0f : 0.0f)
+                                     : (studio ? 16.0f : 0.0f);
+            const float co = is_p010 ? 512.0f : is_16 ? 32768.0f : 128.0f;
+
+            const BYTE *Y = (const BYTE *)m[0].pData;
+            const BYTE *P1 = (n > 1) ? (const BYTE *)m[1].pData : (Y + (size_t)m[0].RowPitch * h);
+            const BYTE *P2 = (n == 3) ? (const BYTE *)m[2].pData : nullptr;
+            auto rd16 = [](const BYTE *p) -> uint16_t { uint16_t v; memcpy(&v, p, 2); return v; };
+
             for (UINT y = 0; y < h; y++) {
+                UINT cy = y / sy;
                 for (UINT x = 0; x < w; x++) {
-                    const BYTE *c = UV + (size_t)(y / 2) * m.RowPitch + (x & ~1u);
-                    float L = (Y[(size_t)y * m.RowPitch + x] - yo) * ys, u = (c[0] - 128.0f) * cs, v = (c[1] - 128.0f) * cs;
+                    UINT cx = x / sx;
+                    float yv = 0, uv = 0, vv = 0;
+                    if (is_nv12) {
+                        const BYTE *c = P1 + (size_t)cy * m[0].RowPitch + (x & ~1u);
+                        yv = (float)Y[(size_t)y * m[0].RowPitch + x];
+                        uv = (float)c[0];
+                        vv = (float)c[1];
+                    } else if (is_p010) {
+                        const BYTE *c = P1 + (size_t)cy * m[0].RowPitch + (size_t)(x & ~1u) * 2u;
+                        yv = (float)(rd16(Y + (size_t)y * m[0].RowPitch + (size_t)x * 2u) >> 6);
+                        uv = (float)(rd16(c) >> 6);
+                        vv = (float)(rd16(c + 2) >> 6);
+                    } else if (n == 2 && !is_16) {
+                        const BYTE *c = P1 + (size_t)cy * m[1].RowPitch + (size_t)cx * 2u;
+                        yv = (float)Y[(size_t)y * m[0].RowPitch + x];
+                        uv = (float)c[0];
+                        vv = (float)c[1];
+                    } else if (n == 2 && is_16) {
+                        const BYTE *c = P1 + (size_t)cy * m[1].RowPitch + (size_t)cx * 4u;
+                        yv = (float)rd16(Y + (size_t)y * m[0].RowPitch + (size_t)x * 2u);
+                        uv = (float)rd16(c);
+                        vv = (float)rd16(c + 2);
+                    } else if (!is_16) {
+                        yv = (float)Y[(size_t)y * m[0].RowPitch + x];
+                        uv = (float)P1[(size_t)cy * m[1].RowPitch + cx];
+                        vv = (float)P2[(size_t)cy * m[2].RowPitch + cx];
+                    } else {
+                        yv = (float)rd16(Y + (size_t)y * m[0].RowPitch + (size_t)x * 2u);
+                        uv = (float)rd16(P1 + (size_t)cy * m[1].RowPitch + (size_t)cx * 2u);
+                        vv = (float)rd16(P2 + (size_t)cy * m[2].RowPitch + (size_t)cx * 2u);
+                    }
+                    float L = (yv - yo) * ys, u = (uv - co) * cs, v = (vv - co) * cs;
                     float rgb[3] = { L + bu * u, L - gu * u - gv * v, L + rv * v };   /* B, G, R */
-                    BYTE *o = px + ((size_t)y * w + x) * 4;
+                    BYTE *o = px + ((size_t)y * w + x) * 4u;
                     for (int k = 0; k < 3; k++) o[k] = (BYTE)(rgb[k] <= 0.0f ? 0 : rgb[k] >= 255.0f ? 255 : (int)(rgb[k] + 0.5f));
                     o[3] = 255;
                 }
             }
-            d3d::unmap(d->ctx, staging);
         }
+        for (UINT32 i = 0; i < mapped; i++) d3d::unmap(d->ctx, staging[i]);
     }
-    d3d::release(staging);
+    for (UINT32 i = 0; i < n; i++) d3d::release(staging[i]);
     if (SUCCEEDED(hr)) hr = bitmap_create(d, { w, h }, px, w * 4, { DXGI_FORMAT_B8G8R8A8_UNORM_, D2D1_ALPHA_MODE_PREMULTIPLIED }, 96, 96, 0, out);
     free(px);
     return hr;
 }
 
-/* one surface on the context's D3D device: an RGB one drawn as it is (its texture is the cache), NV12 converted.
- * Win11: a colour space that does not fit the format, or surfaces that are not planes of one image: E_INVALIDARG.
- * shortcut: planar YCbCr in 2 or 3 surfaces (R8 + R8G8, 3 x R8) is D2DERR_UNSUPPORTED_PIXEL_FORMAT */
+/* one surface on the context's D3D device (RGB, NV12, P010), or 2/3-surface planar YCbCr (R8+R8G8, R16+R16G16, 3xR8, 3xR16).
+ * Win11: a colour space that does not fit the format, or surfaces that are not planes of one image: E_INVALIDARG. */
 HRESULT image_source_from_dxgi(Device *d, tt::IUnknown **surfaces, UINT32 n, UINT32 space, UINT32 options, tt::IUnknown **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
@@ -740,7 +837,7 @@ HRESULT image_source_from_dxgi(Device *d, tt::IUnknown **surfaces, UINT32 n, UIN
     if (!n || n > 3 || options > 1 /* LOW_QUALITY_PRIMARY_CONVERSION */ || !readable(surfaces, n, sizeof *surfaces, sizeof *surfaces)) return E_INVALIDARG;
     DevicePin d_pin(d);
     tt::IUnknown *surfs[3] = {};
-    memcpy(surfs, surfaces, n * sizeof(*surfaces));
+    if (!tt_peek_copy(surfs, surfaces, n * sizeof(*surfaces))) return E_INVALIDARG;
     void *tex[3] = {};
     UINT fmt[3] = {};
     HRESULT hr = S_OK;
@@ -765,15 +862,23 @@ HRESULT image_source_from_dxgi(Device *d, tt::IUnknown **surfaces, UINT32 n, UIN
         fmt[i] = td.Format;
         if (dd != d->dev) hr = D2DERR_WRONG_RESOURCE_DOMAIN;
     }
-    if (SUCCEEDED(hr) && n > 1) {
-        bool planes = (n == 2 && fmt[0] == DXGI_FORMAT_R8_UNORM_ && fmt[1] == 49 /* R8G8_UNORM */) ||
-                      (n == 3 && fmt[0] == DXGI_FORMAT_R8_UNORM_ && fmt[1] == DXGI_FORMAT_R8_UNORM_ && fmt[2] == DXGI_FORMAT_R8_UNORM_);
-        if (planes) TT_FIXME("d2d1: planar DXGI image sources (%u surfaces) are not implemented\n", n);
-        hr = planes ? D2DERR_UNSUPPORTED_PIXEL_FORMAT : E_INVALIDARG;
+    bool is_ycbcr = false;
+    if (SUCCEEDED(hr)) {
+        if (n == 1) {
+            is_ycbcr = (fmt[0] == 103 /* NV12 */ || fmt[0] == 104 /* P010 */);
+        } else if (n == 2) {
+            is_ycbcr = (fmt[0] == DXGI_FORMAT_R8_UNORM_ && fmt[1] == 49 /* R8G8_UNORM */) ||
+                       (fmt[0] == 56 /* R16_UNORM */ && fmt[1] == 35 /* R16G16_UNORM */);
+            if (!is_ycbcr) hr = E_INVALIDARG;
+        } else {
+            is_ycbcr = (fmt[0] == DXGI_FORMAT_R8_UNORM_ && fmt[1] == DXGI_FORMAT_R8_UNORM_ && fmt[2] == DXGI_FORMAT_R8_UNORM_) ||
+                       (fmt[0] == 56 /* R16_UNORM */ && fmt[1] == 56 && fmt[2] == 56);
+            if (!is_ycbcr) hr = E_INVALIDARG;
+        }
     }
     Bitmap *b = nullptr;
     if (SUCCEEDED(hr)) {
-        if (fmt[0] == 103 /* NV12 */) hr = nv12_to_bitmap(d, tex[0], space, &b);
+        if (is_ycbcr) hr = ycbcr_to_bitmap(d, tex, fmt, n, space, &b);
         else hr = bitmap_wrap(d, tex[0], { DXGI_FORMAT_UNKNOWN_, D2D1_ALPHA_MODE_UNKNOWN }, 96, 96, &b);
     }
     tt::UnwindUndo b_undo(b, [](void *p) { if (p) ((Bitmap *)p)->Release(); });
@@ -784,7 +889,7 @@ HRESULT image_source_from_dxgi(Device *d, tt::IUnknown **surfaces, UINT32 n, UIN
     b_undo.end();
     if (FAILED(hr)) return hr;
     /* RGB: sRGB-encoded (G22) or scRGB (G10, half floats), what the bitmap's format already means */
-    if (fmt[0] != 103 && space != (b->pf.format == FMT_RGBA16F ? 1u /* RGB_FULL_G10_NONE_P709 */ : 0u /* RGB_FULL_G22_NONE_P709 */)) hr = E_INVALIDARG;
+    if (!is_ycbcr && space != (b->pf.format == FMT_RGBA16F ? 1u /* RGB_FULL_G10_NONE_P709 */ : 0u /* RGB_FULL_G22_NONE_P709 */)) hr = E_INVALIDARG;
     else if (!b->srv) hr = E_INVALIDARG;   /* not a shader resource: cannot be drawn */
     auto *s = SUCCEEDED(hr) ? new (std::nothrow) ImageSource(d, nullptr, b->pf) : nullptr;
     if (SUCCEEDED(hr) && !s) hr = E_OUTOFMEMORY;

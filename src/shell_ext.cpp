@@ -4553,9 +4553,9 @@ static WINAPI HRESULT tt_DrawThemeTextEx(HANDLE h, HDC dc, int part, int state, 
     ux_theme *t = ux_theme_ref(h);
     if (!t) return E_HANDLE_;
     if (!r || !tt_mem_readable(r, sizeof(RECT))) { ux_theme_unref(t); return (HRESULT)0x80004003; }
-    if (!dc || !pGetObjectType(dc)) { ux_theme_unref(t); return E_INVALIDARG_; }
+    if (!dc || !pGetObjectType(dc)) { ux_theme_unref(t); return E_HANDLE_; }
     const DTTOPTS_ *opts = (const DTTOPTS_ *)opts_ptr;
-    if (opts && (!tt_mem_readable(opts, sizeof(DTTOPTS_)) || opts->dwSize != sizeof(DTTOPTS_))) { ux_theme_unref(t); return E_INVALIDARG_; }
+    if (opts && (!tt_mem_readable(opts, sizeof(DTTOPTS_)) || opts->dwSize != sizeof(DTTOPTS_))) { ux_theme_unref(t); return (HRESULT)0x80004005u; }
     DWORD col = ux_rgb(0, 0, 0);
     if (opts && (opts->dwFlags & 0x0001u /* DTT_TEXTCOLOR */)) col = opts->crText;
     else ux_get_color(t->cls, part, state, 3803 /* TMT_TEXTCOLOR */, &col);
@@ -7289,18 +7289,22 @@ static WINAPI BOOL tt_SHCreateProcessAsUserW(SHCREATEPROCESSINFOW_s32 *pscpi)
 }
 
 /* ---- Assoc* / ChangeNotify / Token / Explorer ---- */
-static WINAPI HRESULT tt_AssocCreateForClasses(const void *rgClasses, ULONG cClasses, const GUID *riid, void **ppv)
+namespace tt_shell_ext_com {
+static constexpr GUID IID_IQueryAssociations_se_ = { 0xc46ca590, 0x3c3f, 0x11d2, { 0xbe, 0xe6, 0x00, 0x00, 0xf8, 0x05, 0xca, 0x57 } };
+struct IQueryAssociations_se_ : tt::IUnknown {
+    virtual HRESULT WINAPI Init(DWORD flags, const WCHAR *assoc, HANDLE progid, HWND hwnd) = 0;
+    virtual HRESULT WINAPI GetString(DWORD flags, int str, const WCHAR *extra, WCHAR *out, DWORD *len) = 0;
+    virtual HRESULT WINAPI GetKey(DWORD flags, int key, const WCHAR *extra, HANDLE *out) = 0;
+    virtual HRESULT WINAPI GetData(DWORD flags, int data, const WCHAR *extra, void *out, DWORD *len) = 0;
+    virtual HRESULT WINAPI GetEnum(DWORD flags, int what, const WCHAR *extra, const GUID &iid, void **out) = 0;
+};
+} // namespace tt_shell_ext_com
+
+namespace {
+struct AssocElem_se_ { int ac; HANDLE key; const WCHAR *cls; };
+
+HRESULT assoc_create_one_elem(const AssocElem_se_ &e, const GUID &iid, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-    *ppv = nullptr;
-    if ((cClasses && !rgClasses) || !riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
-    /* ASSOCIATIONELEMENT. shortcut: only the first element is asked, not each in order; upgrade when a program
-     * needs a later one to answer */
-    struct Elem { int ac; HANDLE key; const WCHAR *cls; } e{};
-    if (cClasses) {
-        if (!tt_mem_readable(rgClasses, sizeof e)) return E_INVALIDARG;
-        memcpy(&e, rgClasses, sizeof e);
-    }
     size_t n = 0;
     bool str = e.cls && tt_safe_cwcsnlen(e.cls, 32768, &n) && n < 32768;
     DWORD flags = 0;
@@ -7317,7 +7321,169 @@ static WINAPI HRESULT tt_AssocCreateForClasses(const void *rgClasses, ULONG cCla
     case 6: flags = 0x2 /* ASSOCF_INIT_BYEXENAME */; [[fallthrough]];
     default: if (str) assoc = e.cls; break;   /* PROGID_STR, CLSID_STR, APP_STR, FIXED_PROGID_STR, PROTOCOL_STR */
     }
-    return tt_assoc_create_inited(flags, assoc, key, *riid, ppv);
+    return tt_assoc_create_inited(flags, assoc, key, iid, ppv);
+}
+
+struct MultiQueryAssociations final : tt::Com<MultiQueryAssociations, tt_shell_ext_com::IQueryAssociations_se_> {
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    std::vector<tt::ComPtr<tt_shell_ext_com::IQueryAssociations_se_>> items;
+    ~MultiQueryAssociations() { pthread_mutex_destroy(&lock); }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        return qi(iid, out, { &tt_shell_ext_com::IID_IQueryAssociations_se_ });
+    }
+    bool snapshot(std::vector<tt::ComPtr<tt_shell_ext_com::IQueryAssociations_se_>> &out)
+    {
+        tt::ScopedLock lk(lock);
+        size_t bytes = 0;
+        if (items.empty()) return true;
+        if (items.size() > out.max_size() || !tt::checked_mul(items.size(), sizeof(items[0]), &bytes) || !tt::try_alloc_probe(bytes))
+            return false;
+        out = items;
+        return true;
+    }
+    HRESULT WINAPI Init(DWORD flags, const WCHAR *assoc, HANDLE progid, HWND) override
+    {
+        void *p = nullptr;
+        HRESULT hr = tt_assoc_create_inited(flags, assoc, progid, tt_shell_ext_com::IID_IQueryAssociations_se_, &p);
+        if (hr < 0 || !p) return hr;
+        tt::ComPtr<tt_shell_ext_com::IQueryAssociations_se_> one(static_cast<tt_shell_ext_com::IQueryAssociations_se_ *>(p));
+        std::vector<tt::ComPtr<tt_shell_ext_com::IQueryAssociations_se_>> next, old;
+        if (!tt::try_alloc_probe(sizeof(next[0]))) return E_OUTOFMEMORY;
+        next.reserve(1);
+        next.push_back(std::move(one));
+        {
+            tt::ScopedLock lk(lock);
+            old.swap(items);
+            items.swap(next);
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI GetString(DWORD flags, int str, const WCHAR *extra, WCHAR *out, DWORD *len) override
+    {
+        if (!len || !tt_mem_writable(len, sizeof(*len))) return E_INVALIDARG;
+        DWORD orig_len = 0;
+        if (!tt_peek_copy(&orig_len, len, sizeof(orig_len))) return E_INVALIDARG;
+        std::vector<tt::ComPtr<tt_shell_ext_com::IQueryAssociations_se_>> list;
+        if (!snapshot(list)) return E_OUTOFMEMORY;
+        HRESULT last_hr = (HRESULT)0x80070483u; /* HRESULT_FROM_WIN32(ERROR_NO_ASSOCIATION) */
+        for (const auto &it : list) {
+            if (!it) continue;
+            DWORD cur_len = orig_len;
+            tt_poke(len, cur_len);
+            HRESULT hr = it->GetString(flags, str, extra, out, len);
+            if (hr == S_OK || hr == S_FALSE || hr == E_POINTER || hr == (HRESULT)0x8007007Au) return hr;
+            if (hr == E_INVALIDARG && out != nullptr && orig_len == 0) {
+                DWORD after = 0;
+                if (tt_peek_copy(&after, len, sizeof(after)) && after != 0) return hr;
+            }
+            last_hr = hr;
+        }
+        tt_poke(len, orig_len);
+        return last_hr;
+    }
+    HRESULT WINAPI GetKey(DWORD flags, int key, const WCHAR *extra, HANDLE *out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
+        *out = nullptr;
+        std::vector<tt::ComPtr<tt_shell_ext_com::IQueryAssociations_se_>> list;
+        if (!snapshot(list)) return E_OUTOFMEMORY;
+        HRESULT last_hr = (HRESULT)0x80070483u;
+        for (const auto &it : list) {
+            if (!it) continue;
+            HRESULT hr = it->GetKey(flags, key, extra, out);
+            if (hr >= 0) return hr;
+            last_hr = hr;
+        }
+        return last_hr;
+    }
+    HRESULT WINAPI GetData(DWORD flags, int data, const WCHAR *extra, void *out, DWORD *len) override
+    {
+        DWORD orig_len = 0;
+        if (len) {
+            if (!tt_mem_writable(len, sizeof(*len)) || !tt_peek_copy(&orig_len, len, sizeof(orig_len)))
+                return E_INVALIDARG;
+        }
+        std::vector<tt::ComPtr<tt_shell_ext_com::IQueryAssociations_se_>> list;
+        if (!snapshot(list)) return E_OUTOFMEMORY;
+        HRESULT last_hr = (HRESULT)0x80070483u;
+        for (const auto &it : list) {
+            if (!it) continue;
+            if (len) {
+                DWORD cur_len = orig_len;
+                tt_poke(len, cur_len);
+            }
+            HRESULT hr = it->GetData(flags, data, extra, out, len);
+            if (hr == S_OK || hr == S_FALSE || hr == E_POINTER || hr == (HRESULT)0x8007007Au) return hr;
+            last_hr = hr;
+        }
+        if (len) tt_poke(len, orig_len);
+        return last_hr;
+    }
+    HRESULT WINAPI GetEnum(DWORD flags, int what, const WCHAR *extra, const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        GUID giid = *piid;
+        std::vector<tt::ComPtr<tt_shell_ext_com::IQueryAssociations_se_>> list;
+        if (!snapshot(list)) return E_OUTOFMEMORY;
+        HRESULT last_hr = E_NOTIMPL_;
+        for (const auto &it : list) {
+            if (!it) continue;
+            HRESULT hr = it->GetEnum(flags, what, extra, giid, out);
+            if (hr >= 0) return hr;
+            last_hr = hr;
+        }
+        return last_hr;
+    }
+};
+} // namespace
+
+static WINAPI HRESULT tt_AssocCreateForClasses(const void *rgClasses, ULONG cClasses, const GUID *riid, void **ppv)
+{
+    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
+    *ppv = nullptr;
+    GUID giid = {};
+    if ((cClasses && !rgClasses) || !riid || !tt_peek_copy(&giid, riid, sizeof(giid))) return E_INVALIDARG;
+    if (cClasses <= 1) {
+        AssocElem_se_ e{};
+        if (cClasses) {
+            if (!tt_peek_copy(&e, rgClasses, sizeof(e))) return E_INVALIDARG;
+        }
+        return assoc_create_one_elem(e, giid, ppv);
+    }
+    size_t elem_bytes = 0;
+    if (!tt::checked_mul((size_t)cClasses, sizeof(AssocElem_se_), &elem_bytes) || !tt_mem_readable(rgClasses, elem_bytes))
+        return E_INVALIDARG;
+    if (giid != IID_IUnknown && giid != tt_shell_ext_com::IID_IQueryAssociations_se_)
+        return E_NOINTERFACE;
+    std::vector<AssocElem_se_> elems;
+    if (cClasses > elems.max_size() || !tt::try_alloc_probe(elem_bytes)) return E_OUTOFMEMORY;
+    elems.resize(cClasses);
+    if (!tt_peek_copy(elems.data(), rgClasses, elem_bytes)) return E_INVALIDARG;
+
+    auto *mqa = new (std::nothrow) MultiQueryAssociations();
+    if (!mqa) return E_OUTOFMEMORY;
+    size_t ptr_bytes = 0;
+    if (cClasses > mqa->items.max_size() || !tt::checked_mul((size_t)cClasses, sizeof(mqa->items[0]), &ptr_bytes) ||
+        !tt::try_alloc_probe(ptr_bytes)) {
+        mqa->Release();
+        return E_OUTOFMEMORY;
+    }
+    mqa->items.reserve(cClasses);
+    for (ULONG i = 0; i < cClasses; i++) {
+        void *sub = nullptr;
+        HRESULT hr = assoc_create_one_elem(elems[i], tt_shell_ext_com::IID_IQueryAssociations_se_, &sub);
+        if (hr >= 0 && sub) {
+            mqa->items.emplace_back(static_cast<tt_shell_ext_com::IQueryAssociations_se_ *>(sub));
+        }
+    }
+    HRESULT hr = mqa->QueryInterface(giid, ppv);
+    mqa->Release();
+    return hr;
 }
 static WINAPI HRESULT tt_AssocElemCreateForKey(const GUID *clsid, const WCHAR *pszKey, const GUID *riid, void **ppv)
 {

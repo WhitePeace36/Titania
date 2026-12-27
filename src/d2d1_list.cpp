@@ -653,10 +653,6 @@ template <class D> struct SinkT : tt::Com<D, ID2D1CommandSink4> {
     HRESULT WINAPI SetUnitMode(UINT32 u) override { unit = u == D2D1_UNIT_MODE_PIXELS; return S_OK; }
     HRESULT WINAPI SetPrimitiveBlend1(UINT32 b) override { return this->SetPrimitiveBlend(b); }
     HRESULT WINAPI SetPrimitiveBlend2(UINT32 b) override { return this->SetPrimitiveBlend(b); }
-    /* never recorded */
-    HRESULT WINAPI DrawGdiMetafile(tt::IUnknown *, const D2D1_POINT_2F *) override { return E_NOTIMPL; }
-    HRESULT WINAPI DrawGradientMesh(tt::IUnknown *) override { return E_NOTIMPL; }
-    HRESULT WINAPI DrawGdiMetafile1(tt::IUnknown *, const D2D1_RECT_F *, const D2D1_RECT_F *) override { return E_NOTIMPL; }
 };
 struct Player final : SinkT<Player> {
     ID2D1DeviceContext3 *dc;
@@ -893,12 +889,13 @@ struct Measure final : SinkT<Measure> {
         Mat m = o ? mul(Mat{ 1, 0, 0, 1, o->x, o->y }, xf()) : xf();
         return put(bounds_of(m, b));
     }
-    HRESULT WINAPI DrawGdiMetafile1(tt::IUnknown *mf, const D2D1_RECT_F *dst, const D2D1_RECT_F *) override
+    HRESULT WINAPI DrawGdiMetafile1(tt::IUnknown *mf, const D2D1_RECT_F *dst, const D2D1_RECT_F *src) override
     {
         D2D1_RECT_F b;
         HRESULT hr = gdi_metafile_check(mf, factory, &b);
         if (FAILED(hr)) return hr;
-        return put(bounds_of(xf(), dst ? *dst : b));
+        D2D1_RECT_F r = dst ? *dst : (src ? D2D1_RECT_F{ 0.0f, 0.0f, src->right - src->left, src->bottom - src->top } : b);
+        return put(bounds_of(xf(), r));
     }
     HRESULT WINAPI FillGeometry(ID2D1Geometry *g, ID2D1Brush *, ID2D1Brush *) override
     {
