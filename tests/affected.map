@@ -17870,3 +17870,14 @@ src/ole32_moniker.cpp                ^test_stubs_p1_w12_1440\b
 src/oleaut32_ext.cpp                 ^test_stubs_p1_w12_1440\b
 src/urlmon.cpp                       ^test_stubs_p1_w12_1440\b
 tests/test_stubs_p1_w12_1440.c       ^test_stubs_p1_w12_1440\b
+# W5 Shell32 UI/Folder/FS Caps + P1 Stubs Wave 11 (Shell32/Storage/UxTheme)
+src/shell32_ui.cpp                   ^test_stubs_p1_w11_1440\b
+src/shell32_folder.cpp               ^test_stubs_p1_w11_1440\b
+src/shell32_ns.h                     ^test_stubs_p1_w11_1440\b
+src/shell32_fs.cpp                   ^test_stubs_p1_w11_1440\b
+src/shell32_menu.cpp                 ^test_stubs_p1_w11_1440\b
+src/shell32_pidl.cpp                 ^test_stubs_p1_w11_1440\b
+src/shell_ext.cpp                    ^test_stubs_p1_w11_1440\b
+src/windows_storage.cpp              ^test_stubs_p1_w11_1440\b
+src/uxtheme_ext.cpp                  ^test_stubs_p1_w11_1440\b
+tests/test_stubs_p1_w11_1440.c       ^test_stubs_p1_w11_1440\b

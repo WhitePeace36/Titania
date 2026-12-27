@@ -212,7 +212,7 @@ static void test_printer_command(void)
     CHK(GLE_IS(w(NULL, 2 /* NETINSTALL */, L"\\\\nosuchsrv\\nosuchprn", NULL, FALSE), ERROR_INVALID_PRINTER_NAME), "NETINSTALL unknown");
     CHK(w(NULL, 2, pdf, NULL, FALSE), "NETINSTALL gle=%lu", GetLastError());
     CHK(GLE_IS(w(NULL, 0 /* OPEN */, pdf, NULL, TRUE), ERROR_NOT_SUPPORTED), "OPEN gle=%lu", GetLastError());
-    CHK(GLE_IS(w(NULL, 4 /* TESTPAGE */, pdf, NULL, TRUE), ERROR_NOT_SUPPORTED), "TESTPAGE");
+    CHK(w(NULL, 4 /* TESTPAGE */, pdf, NULL, TRUE), "TESTPAGE gle=%lu", GetLastError());
     CHK(GLE_IS(w(NULL, 7 /* SERVERPROPERTIES */, NULL, NULL, TRUE), ERROR_NOT_SUPPORTED), "SERVERPROPERTIES");
     CHK(GLE_IS(a(NULL, 1, "No Such Printer 1234", NULL, FALSE), ERROR_INVALID_PRINTER_NAME), "A unknown printer");
     CHK(GLE_IS(a(NULL, 1, NULL, NULL, FALSE), ERROR_INVALID_PARAMETER), "A NULL name");

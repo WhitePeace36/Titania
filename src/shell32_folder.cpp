@@ -12,8 +12,11 @@
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/call_refs.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 
+#include <memory>
+#include <pthread.h>
 #include <string.h>
 #include <wctype.h>
 #include <utility>
@@ -167,10 +170,17 @@ static wstr full_path(const wstr &p)
 {
     auto fn = TT_BUILTIN_FN("kernel32", GetFullPathNameW, DWORD, const WCHAR *, DWORD, WCHAR *, WCHAR **);
     if (!fn) return p;
-    std::vector<WCHAR> b(1024);
-    DWORD n = fn(p.c_str(), (DWORD)b.size(), b.data(), nullptr);
-    if (n >= b.size() && n < 32768) { b.resize(n + 1); n = fn(p.c_str(), (DWORD)b.size(), b.data(), nullptr); }
-    return n && n < b.size() ? wstr(b.data(), n) : p;
+    WCHAR sbuf[512];
+    DWORD n = fn(p.c_str(), 512, sbuf, nullptr);
+    if (n > 0 && n < 512) return wstr(sbuf, n);
+    for (int tries = 0; tries < 4 && n >= 512 && n < UINT32_MAX; tries++) {
+        DWORD cap = n + 1;
+        std::unique_ptr<WCHAR[]> heap(new (std::nothrow) WCHAR[cap]);
+        if (!heap) return p;
+        n = fn(p.c_str(), cap, heap.get(), nullptr);
+        if (n > 0 && n < cap) return wstr(heap.get(), n);
+    }
+    return p;
 }
 static wstr join(const wstr &dir, const wstr &name)
 {
@@ -302,9 +312,9 @@ static void put_reg(Pidl &b, const GUID &g, uint8_t type)
 static bool put_url(Pidl &b, const wstr &url)
 {
     if (url.size() > 0x7FF8u) return false;   /* 16-bit SHITEMID cb wire limit */
-    size_t at = b.size(), cb = 6 + (url.size() + 1) * 2;
-    if (cb > 0xFFFFu || at + cb + 2 > 0xFFFFu) return false;
-    b.resize(at + cb, 0);
+    size_t at = b.size(), cb = 6 + (url.size() + 1) * 2, need = 0;
+    if (cb > 0xFFFFu || !tt::checked_add(at, cb, &need) || !tt::try_vec_grow(b, need)) return false;
+    b.resize(need, 0);
     b[at] = (uint8_t)cb; b[at + 1] = (uint8_t)(cb >> 8); b[at + 2] = 0x61; b[at + 3] = 0x80;
     memcpy(&b[at + 6], url.data(), url.size() * 2);
     return true;
@@ -329,13 +339,16 @@ size_t pidl_size(const void *pidl, size_t max)
         ok = ((end - 1) | 4095) + 1;
         return true;
     };
-    for (size_t off = 0; off + 2 <= max;) {
-        uint16_t cb;
-        if (!readable(p + off, 2)) return 0;
-        memcpy(&cb, p + off, 2);
+    for (size_t off = 0; off <= max && max - off >= 2;) {
+        uint16_t cb = 0;
+        if (!readable(p + off, 2) || !tt_peek_copy(&cb, p + off, 2)) return 0;
         if (!cb) return off + 2;
-        if (cb < 2 || off + cb + 2 > max || !readable(p + off, cb)) return 0;
-        off += cb;
+        size_t next = 0, with_term = 0;
+        if (cb < 2 || !tt::checked_add(off, (size_t)cb, &next) ||
+            !tt::checked_add(next, (size_t)2, &with_term) || with_term > max ||
+            !readable(p + off, cb))
+            return 0;
+        off = next;
     }
     return 0;
 }
@@ -352,23 +365,31 @@ Pidl pidl_copy(const void *pidl)
         ok = ((end - 1) | 4095) + 1;
         return true;
     };
-    for (size_t off = 0; off + 2 <= 65536;) {
+    for (size_t off = 0;;) {
         uint16_t cb = 0;
         if (!readable(p + off, 2) || !tt_peek_copy(&cb, p + off, 2)) return Pidl();
         if (!cb) {
+            size_t term_sz = 0;
+            if (!tt::checked_add(out.size(), (size_t)2, &term_sz) || !tt::try_vec_grow(out, term_sz))
+                return Pidl();
             out.push_back(0);
             out.push_back(0);
             return out;
         }
-        if (cb < 2 || off + cb + 2 > 65536 || !readable(p + off, cb)) return Pidl();
-        size_t at = out.size();
-        out.resize(at + cb);
+        size_t next = 0, with_term = 0;
+        if (cb < 2 || !tt::checked_add(off, (size_t)cb, &next) ||
+            !tt::checked_add(next, (size_t)2, &with_term) ||
+            !readable(p + off, cb))
+            return Pidl();
+        size_t at = out.size(), grow = 0;
+        if (!tt::checked_add(at, (size_t)cb, &grow) || !tt::try_vec_grow(out, grow))
+            return Pidl();
+        out.resize(grow);
         if (!tt_peek_copy(&out[at], p + off, cb)) return Pidl();
         /* Stamp validated cb so concurrent guest writes cannot corrupt snapshot item framing. */
         memcpy(&out[at], &cb, 2);
-        off += cb;
+        off = next;
     }
-    return Pidl();
 }
 void *pidl_dup(const Pidl &p)
 {
@@ -381,6 +402,8 @@ Pidl pidl_concat(const Pidl &a, const void *rel)
 {
     Pidl b = pidl_copy(rel);
     if (a.size() < 2 || b.empty()) return Pidl();
+    size_t want = 0;
+    if (!tt::checked_add(a.size() - 2, b.size(), &want) || !tt::try_vec_grow(b, want)) return Pidl();
     b.insert(b.begin(), a.begin(), a.end() - 2);
     return b;
 }
@@ -989,8 +1012,8 @@ public:
     HRESULT WINAPI GetClassID(GUID *clsid) override;
     HRESULT WINAPI Initialize(const void *pidl) override;
     HRESULT WINAPI GetCurFolder(void **out) override;
-    HRESULT WINAPI InitializeEx(void *, const void *pidlRoot, const void *) override { return Initialize(pidlRoot); }
-    HRESULT WINAPI GetFolderTargetInfo(void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI InitializeEx(void *pbc, const void *pidlRoot, const void *ppfti) override;
+    HRESULT WINAPI GetFolderTargetInfo(void *ppfti) override;
 };
 
 class ShellFolderIcon final : public tt::Com<ShellFolderIcon, IShellIcon> {
@@ -1077,15 +1100,70 @@ static bool dup_text(const wstr &s, STRRET_s32 *out)
     return true;
 }
 
+struct PERSIST_FOLDER_TARGET_INFO_s32 {
+    void *pidlTargetFolder;
+    WCHAR szTargetParsingName[260];
+    WCHAR szNetworkProvider[260];
+    DWORD dwAttributes;
+    int csidl;
+};
+static_assert(sizeof(PERSIST_FOLDER_TARGET_INFO_s32) == (TT_64 ? 1056 : 1052));
+
 class ShellFolderImpl final : public tt::Com<ShellFolderImpl, IShellFolder2_s32> {
     Place place_;
     bool docobj_ = false;
+    mutable pthread_mutex_t target_mu_ = PTHREAD_MUTEX_INITIALIZER;
+    bool has_target_ = false;
+    Pidl target_pidl_;
+    wstr target_name_;
+    wstr target_net_;
+    DWORD target_attrs_ = 0;
+    int target_csidl_ = -1;
 public:
     explicit ShellFolderImpl(Pidl abs, bool docobj = false) : place_(std::move(abs)), docobj_(docobj) {}
+    ~ShellFolderImpl() { pthread_mutex_destroy(&target_mu_); }
     const Pidl &abs() const { return place_.abs(); }
     const Loc &loc() const { return place_.loc(); }
     bool docobj() const { return docobj_; }
-    void assign(Pidl abs) { place_.set(std::move(abs)); }
+    void assign(Pidl abs)
+    {
+        place_.set(std::move(abs));
+        tt::ScopedLock lk(target_mu_);
+        has_target_ = false;
+        target_pidl_.clear();
+        target_name_.clear();
+        target_net_.clear();
+        target_attrs_ = 0;
+        target_csidl_ = -1;
+    }
+    void set_target_info(Pidl tpidl, wstr tname, wstr tnet, DWORD attrs, int csidl)
+    {
+        tt::ScopedLock lk(target_mu_);
+        has_target_ = true;
+        target_pidl_ = std::move(tpidl);
+        target_name_ = std::move(tname);
+        target_net_ = std::move(tnet);
+        target_attrs_ = attrs;
+        target_csidl_ = csidl;
+    }
+    int get_target_info(Pidl &tpidl, wstr &tname, wstr &tnet, DWORD &attrs, int &csidl) const
+    {
+        tt::ScopedLock lk(target_mu_);
+        if (!has_target_) return 0;
+        if (!target_pidl_.empty()) {
+            if (!tt::try_vec_grow(tpidl, target_pidl_.size())) return -1;
+            tpidl.assign(target_pidl_.begin(), target_pidl_.end());
+        } else {
+            tpidl.clear();
+        }
+        if (!tt::try_str_reserve(tname, target_name_.size()) || !tt::try_str_reserve(tnet, target_net_.size()))
+            return -1;
+        tname = target_name_;
+        tnet = target_net_;
+        attrs = target_attrs_;
+        csidl = target_csidl_;
+        return 1;
+    }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -1557,6 +1635,80 @@ HRESULT WINAPI ShellFolderPersist::GetCurFolder(void **out)
     if (!out || !can_write(out, sizeof(*out))) return E_POINTER;
     *out = pidl_dup(owner_->abs());
     return *out ? S_OK : E_OUTOFMEMORY;
+}
+HRESULT WINAPI ShellFolderPersist::InitializeEx(void *, const void *pidlRoot, const void *ppfti)
+{
+    bool has_ti = false;
+    Pidl tpidl;
+    wstr tname, tnet;
+    DWORD tattrs = 0;
+    int tcsidl = -1;
+    if (ppfti) {
+        std::unique_ptr<PERSIST_FOLDER_TARGET_INFO_s32> ti(new (std::nothrow) PERSIST_FOLDER_TARGET_INFO_s32{});
+        if (!ti) return E_OUTOFMEMORY;
+        if (!tt_peek_copy(ti.get(), ppfti, sizeof(*ti))) return E_INVALIDARG;
+        if (ti->pidlTargetFolder) {
+            tpidl = pidl_copy(ti->pidlTargetFolder);
+            if (tpidl.empty()) return E_INVALIDARG;
+        }
+        size_t n1 = 0, n2 = 0;
+        while (n1 < 260 && ti->szTargetParsingName[n1]) n1++;
+        while (n2 < 260 && ti->szNetworkProvider[n2]) n2++;
+        tname.assign(ti->szTargetParsingName, n1);
+        tnet.assign(ti->szNetworkProvider, n2);
+        tattrs = ti->dwAttributes;
+        tcsidl = ti->csidl;
+        has_ti = true;
+    }
+    HRESULT hr = Initialize(pidlRoot);
+    if (hr < 0) return hr;
+    if (has_ti) owner_->set_target_info(std::move(tpidl), std::move(tname), std::move(tnet), tattrs, tcsidl);
+    return S_OK;
+}
+HRESULT WINAPI ShellFolderPersist::GetFolderTargetInfo(void *ppfti)
+{
+    if (!ppfti || !can_write(ppfti, sizeof(PERSIST_FOLDER_TARGET_INFO_s32))) return E_POINTER;
+    std::unique_ptr<PERSIST_FOLDER_TARGET_INFO_s32> out(new (std::nothrow) PERSIST_FOLDER_TARGET_INFO_s32{});
+    if (!out) return E_OUTOFMEMORY;
+    Pidl tpidl;
+    wstr tname, tnet;
+    DWORD tattrs = 0;
+    int tcsidl = -1;
+    int ti_res = owner_->get_target_info(tpidl, tname, tnet, tattrs, tcsidl);
+    if (ti_res < 0) return E_OUTOFMEMORY;
+    if (ti_res == 0) {
+        const Pidl &abs_p = owner_->abs();
+        if (!abs_p.empty()) {
+            if (!tt::try_vec_grow(tpidl, abs_p.size())) return E_OUTOFMEMORY;
+            tpidl.assign(abs_p.begin(), abs_p.end());
+        }
+        const Loc &l = owner_->loc();
+        if (l.kind == Ns::Fs) {
+            if (!tt::try_str_reserve(tname, l.path.size())) return E_OUTOFMEMORY;
+            tname = l.path;
+            tattrs = l.file ? 0x80u : A_DIR;
+        } else {
+            if (!tt::try_str_reserve(tname, l.parse.size())) return E_OUTOFMEMORY;
+            tname = l.parse;
+            tattrs = A_DIR;
+        }
+        tcsidl = -1;
+    }
+    if (!tpidl.empty()) {
+        out->pidlTargetFolder = pidl_dup(tpidl);
+        if (!out->pidlTargetFolder) return E_OUTOFMEMORY;
+    }
+    size_t n1 = tname.size() < 259 ? tname.size() : 259;
+    if (n1) memcpy(out->szTargetParsingName, tname.data(), n1 * sizeof(WCHAR));
+    size_t n2 = tnet.size() < 259 ? tnet.size() : 259;
+    if (n2) memcpy(out->szNetworkProvider, tnet.data(), n2 * sizeof(WCHAR));
+    out->dwAttributes = tattrs;
+    out->csidl = tcsidl;
+    if (!tt_poke_copy(ppfti, out.get(), sizeof(*out))) {
+        if (out->pidlTargetFolder) tt_CoTaskMemFree(out->pidlTargetFolder);
+        return E_POINTER;
+    }
+    return S_OK;
 }
 
 ShellFolderIcon::ShellFolderIcon(ShellFolderImpl *owner) : owner_(owner) { owner_->AddRef(); }

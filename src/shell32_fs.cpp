@@ -53,6 +53,7 @@ TT_GUID(CLSID_ClassMoniker_s32,        0x0000031a, 0x0000, 0x0000, 0xc0, 0x00, 0
 TT_GUID(IID_IPersist_fs,               0x0000010c, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IPersistStream_fs,         0x00000109, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IMoniker_fs,               0x0000000f, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IParseDisplayName_fs,      0x0000011a, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IClassActivator_fs,        0x00000140, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 
 #if defined(__i386__)
@@ -93,6 +94,16 @@ struct STATPROPSETSTG_s32 {
 static_assert(sizeof(STATPROPSETSTG_s32) == 64);
 
 /* ------------------------------------------------------------------ COM interfaces (outside anon namespace) */
+
+struct IStream_fs : tt::IUnknown {
+    virtual HRESULT WINAPI Read(void *pv, ULONG cb, ULONG *pcbRead) = 0;
+    virtual HRESULT WINAPI Write(const void *pv, ULONG cb, ULONG *pcbWritten) = 0;
+};
+
+struct IMoniker_fs;
+struct IParseDisplayName_fs : tt::IUnknown {
+    virtual HRESULT WINAPI ParseDisplayName(void *pbc, WCHAR *pszDisplayName, ULONG *pchEaten, IMoniker_fs **ppmkOut) = 0;
+};
 
 struct IClassActivator_fs : tt::IUnknown {
     virtual HRESULT WINAPI GetClassObject(const GUID &rclsid, DWORD dwClassContext, DWORD locale, const GUID &riid, void **ppv) = 0;
@@ -217,8 +228,12 @@ bool ends_with_ci(const wstr &s, const WCHAR *suffix)
 /* ClassMoniker implementation for SHCreateQueryCancelAutoPlayMoniker */
 class ClassMonikerImpl final : public tt::Com<ClassMonikerImpl, IMoniker_fs> {
     GUID clsid_;
+    std::vector<uint8_t> extra_;
+    bool dirty_ = false;
+    mutable pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
 public:
     explicit ClassMonikerImpl(const GUID &c) : clsid_(c) {}
+    ~ClassMonikerImpl() { pthread_mutex_destroy(&mu_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         return qi(iid, out, { &IID_IMoniker_fs, &IID_IPersistStream_fs, &IID_IPersist_fs });
@@ -229,13 +244,132 @@ public:
         *p = CLSID_ClassMoniker_s32;
         return S_OK;
     }
-    HRESULT WINAPI IsDirty() override { return S_FALSE; }
-    HRESULT WINAPI Load(void *) override { return E_NOTIMPL; }
-    HRESULT WINAPI Save(void *, BOOL) override { return E_NOTIMPL; }
+    HRESULT WINAPI IsDirty() override
+    {
+        tt::ScopedLock lk(mu_);
+        return dirty_ ? S_OK : S_FALSE;
+    }
+    HRESULT WINAPI Load(void *pStm) override
+    {
+        if (!pStm || !tt_probe_com_slots(pStm, { 3 }, false)) return E_INVALIDARG;
+        SelfPin pin(this);
+        auto *stm = static_cast<IStream_fs *>(pStm);
+        struct { GUID clsid; DWORD cb; } hdr{};
+        static_assert(sizeof(hdr) == 20);
+        void *ghdr = tt_heap_alloc(sizeof(hdr), false);
+        if (!ghdr) return E_OUTOFMEMORY;
+        ULONG got = 0;
+        HRESULT hr = E_FAIL;
+        {
+            tt::UnwindUndo u(ghdr, [](void *x) { tt_heap_free(x); });
+            { tt::AppCall app; hr = stm->Read(ghdr, (ULONG)sizeof(hdr), &got); }
+            if (hr >= 0 && got >= sizeof(GUID)) memcpy(&hdr, ghdr, got < sizeof(hdr) ? got : sizeof(hdr));
+            u.end();
+        }
+        tt_heap_free(ghdr);
+        if (hr < 0) return hr;
+        if (got < sizeof(GUID)) return (HRESULT)0x8003001Eu /* STG_E_READFAULT */;
+        DWORD cb_extra = (got >= sizeof(hdr)) ? hdr.cb : 0;
+        std::vector<uint8_t> extra;
+        if (cb_extra > 0) {
+            size_t chunk_cap = cb_extra < 65536u ? (size_t)cb_extra : 65536u;
+            uint8_t *gchunk = (uint8_t *)tt_heap_alloc(chunk_cap, false);
+            if (!gchunk) return E_OUTOFMEMORY;
+            DWORD left = cb_extra;
+            HRESULT lhr = S_OK;
+            {
+                tt::UnwindUndo u(gchunk, [](void *x) { tt_heap_free(x); });
+                while (left > 0) {
+                    ULONG want = left > (DWORD)chunk_cap ? (ULONG)chunk_cap : (ULONG)left;
+                    ULONG rd = 0;
+                    { tt::AppCall app; hr = stm->Read(gchunk, want, &rd); }
+                    if (hr < 0 || rd == 0 || rd > want) {
+                        lhr = hr < 0 ? hr : (HRESULT)0x8003001Eu;
+                        break;
+                    }
+                    size_t want_sz = 0;
+                    if (!tt::checked_add(extra.size(), (size_t)rd, &want_sz) || !tt::try_vec_grow(extra, want_sz)) {
+                        lhr = E_OUTOFMEMORY;
+                        break;
+                    }
+                    extra.insert(extra.end(), gchunk, gchunk + rd);
+                    left -= rd;
+                }
+                u.end();
+            }
+            tt_heap_free(gchunk);
+            if (lhr < 0) return lhr;
+        }
+        tt::ScopedLock lk(mu_);
+        clsid_ = hdr.clsid;
+        extra_ = std::move(extra);
+        dirty_ = false;
+        return S_OK;
+    }
+    HRESULT WINAPI Save(void *pStm, BOOL fClearDirty) override
+    {
+        if (!pStm || !tt_probe_com_slots(pStm, { 4 }, false)) return E_INVALIDARG;
+        SelfPin pin(this);
+        auto *stm = static_cast<IStream_fs *>(pStm);
+        GUID cur_clsid{};
+        std::vector<uint8_t> snap;
+        {
+            tt::ScopedLock lk(mu_);
+            cur_clsid = clsid_;
+            if (!extra_.empty()) {
+                if (!tt::try_vec_grow(snap, extra_.size())) return E_OUTOFMEMORY;
+                snap.assign(extra_.begin(), extra_.end());
+            }
+        }
+        if (snap.size() > UINT32_MAX - 20u) return E_OUTOFMEMORY;
+        struct { GUID clsid; DWORD cb; } hdr{ cur_clsid, (DWORD)snap.size() };
+        void *ghdr = tt_heap_alloc(sizeof(hdr), false);
+        if (!ghdr) return E_OUTOFMEMORY;
+        memcpy(ghdr, &hdr, sizeof(hdr));
+        ULONG put = 0;
+        HRESULT hr = E_FAIL;
+        {
+            tt::UnwindUndo u(ghdr, [](void *x) { tt_heap_free(x); });
+            { tt::AppCall app; hr = stm->Write(ghdr, (ULONG)sizeof(hdr), &put); }
+            u.end();
+        }
+        tt_heap_free(ghdr);
+        if (hr < 0) return hr;
+        if (put != sizeof(hdr)) return (HRESULT)0x8003001Du /* STG_E_WRITEFAULT */;
+        if (!snap.empty()) {
+            size_t chunk_cap = snap.size() < 65536u ? snap.size() : 65536u;
+            uint8_t *gchunk = (uint8_t *)tt_heap_alloc(chunk_cap, false);
+            if (!gchunk) return E_OUTOFMEMORY;
+            size_t off = 0;
+            HRESULT lhr = S_OK;
+            {
+                tt::UnwindUndo u(gchunk, [](void *x) { tt_heap_free(x); });
+                while (off < snap.size()) {
+                    size_t n = snap.size() - off;
+                    if (n > chunk_cap) n = chunk_cap;
+                    memcpy(gchunk, snap.data() + off, n);
+                    put = 0;
+                    { tt::AppCall app; hr = stm->Write(gchunk, (ULONG)n, &put); }
+                    if (hr < 0 || put != n) {
+                        lhr = hr < 0 ? hr : (HRESULT)0x8003001Du;
+                        break;
+                    }
+                    off += n;
+                }
+                u.end();
+            }
+            tt_heap_free(gchunk);
+            if (lhr < 0) return lhr;
+        }
+        if (fClearDirty) { tt::ScopedLock lk(mu_); dirty_ = false; }
+        return S_OK;
+    }
     HRESULT WINAPI GetSizeMax(ULONGLONG *pcb) override
     {
         if (!pcb || !tt_mem_writable(pcb, sizeof(*pcb))) return E_POINTER;
-        *pcb = sizeof(GUID) + 4;
+        size_t esz = 0;
+        { tt::ScopedLock lk(mu_); esz = extra_.size(); }
+        *pcb = (ULONGLONG)(sizeof(GUID) + sizeof(DWORD)) + (ULONGLONG)esz;
         return S_OK;
     }
     struct SelfPin {
@@ -252,7 +386,8 @@ public:
         *ppv = nullptr;
         GUID iid;
         if (!tt_probe_guid_ref(riid, &iid)) return E_POINTER;
-        GUID clsid = clsid_;
+        GUID clsid;
+        { tt::ScopedLock lk(mu_); clsid = clsid_; }
         SelfPin pin(this);
         if (pmkToLeft) {
             if (!tt_probe_com_slots(pmkToLeft, { 8 })) return E_INVALIDARG;
@@ -277,10 +412,9 @@ public:
         auto fn = TT_BUILTIN_FN("ole32", CoGetClassObject, HRESULT, const GUID *, DWORD, void *, const GUID *, void **);
         return fn ? fn(&clsid, 23 /* CLSCTX_ALL */, nullptr, &iid, ppv) : E_FAIL;
     }
-    HRESULT WINAPI BindToStorage(void *, IMoniker_fs *, const GUID &, void **ppv) override
+    HRESULT WINAPI BindToStorage(void *pbc, IMoniker_fs *pmkToLeft, const GUID &riid, void **ppv) override
     {
-        if (ppv && tt_mem_writable(ppv, sizeof(*ppv))) *ppv = nullptr;
-        return E_NOTIMPL;
+        return BindToObject(pbc, pmkToLeft, riid, ppv);
     }
     HRESULT WINAPI Reduce(void *, DWORD, IMoniker_fs **, IMoniker_fs **ppmkReduced) override
     {
@@ -338,7 +472,9 @@ public:
     HRESULT WINAPI Hash(DWORD *pdwHash) override
     {
         if (!pdwHash || !tt_mem_writable(pdwHash, sizeof(*pdwHash))) return E_POINTER;
-        *pdwHash = clsid_.d1;
+        DWORD h = 0;
+        { tt::ScopedLock lk(mu_); h = clsid_.d1; }
+        *pdwHash = h;
         return S_OK;
     }
     HRESULT WINAPI IsRunning(void *, IMoniker_fs *, IMoniker_fs *) override { return S_FALSE; }
@@ -356,27 +492,55 @@ public:
         if (IsEqual(other) == S_OK) { AddRef(); *pp = this; return (HRESULT)0x000401E6 /* MK_S_US */; }
         return (HRESULT)0x800401EE /* MK_E_NOPREFIX */;
     }
-    HRESULT WINAPI RelativePathTo(IMoniker_fs *, IMoniker_fs **pp) override
+    HRESULT WINAPI RelativePathTo(IMoniker_fs *other, IMoniker_fs **pp) override
     {
-        if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr;
-        return E_NOTIMPL;
+        if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER;
+        *pp = nullptr;
+        if (!other || !tt_probe_com_slots(other, { 1, 2 }, false)) return E_INVALIDARG;
+        SelfPin pin(this);
+        auto fn = TT_BUILTIN_FN("ole32", MonikerRelativePathTo, HRESULT, IMoniker_fs *, IMoniker_fs *, IMoniker_fs **, BOOL);
+        if (fn) return fn(this, other, pp, TRUE);
+        if (!tt::com_addref_safe(other)) return E_INVALIDARG;
+        *pp = other;
+        return (HRESULT)0x000401E5 /* MK_S_HIM */;
     }
     HRESULT WINAPI GetDisplayName(void *, IMoniker_fs *, WCHAR **ppsz) override
     {
         if (!ppsz || !tt_mem_writable(ppsz, sizeof(*ppsz))) return E_POINTER;
         *ppsz = nullptr;
+        GUID c{};
+        { tt::ScopedLock lk(mu_); c = clsid_; }
         char g[40], buf[64];
-        tt_guid_format_a(clsid_, g, sizeof g, true, false);
+        tt_guid_format_a(c, g, sizeof g, true, false);
         snprintf(buf, sizeof(buf), "clsid:%s:", g);
         wstr w;
-        for (char *c = buf; *c; c++) w.push_back((WCHAR)(unsigned char)*c);
+        for (char *ch = buf; *ch; ch++) w.push_back((WCHAR)(unsigned char)*ch);
         *ppsz = co_dup_w(w);
         return *ppsz ? S_OK : E_OUTOFMEMORY;
     }
-    HRESULT WINAPI ParseDisplayName(void *, IMoniker_fs *, WCHAR *, ULONG *, IMoniker_fs **pp) override
+    HRESULT WINAPI ParseDisplayName(void *pbc, IMoniker_fs *pmkToLeft, WCHAR *pszDisplayName, ULONG *pchEaten, IMoniker_fs **pp) override
     {
-        if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr;
-        return E_NOTIMPL;
+        if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER;
+        *pp = nullptr;
+        if (!pchEaten || !tt_mem_writable(pchEaten, sizeof(*pchEaten))) return E_POINTER;
+        *pchEaten = 0;
+        if (!pszDisplayName || !tt_mem_readable(pszDisplayName, sizeof(WCHAR))) return E_INVALIDARG;
+        SelfPin pin(this);
+        IParseDisplayName_fs *pdn = nullptr;
+        GUID pdn_iid = IID_IParseDisplayName_fs;
+        HRESULT hr = BindToObject(pbc, pmkToLeft, pdn_iid, (void **)&pdn);
+        if (hr < 0 || !pdn) return hr < 0 ? hr : E_NOINTERFACE;
+        if (!tt_probe_com_slots(pdn, { 2, 3 })) {
+            tt::com_release_safe(pdn);
+            return E_FAIL;
+        }
+        {
+            tt::UnwindUndo u(pdn, [](void *x) { tt::com_release_safe(static_cast<IParseDisplayName_fs *>(x)); });
+            { tt::AppCall app; hr = pdn->ParseDisplayName(pbc, pszDisplayName, pchEaten, pp); }
+            u.end();
+        }
+        tt::com_release_safe(pdn);
+        return hr;
     }
     HRESULT WINAPI IsSystemMoniker(DWORD *pdw) override
     {
@@ -1018,9 +1182,15 @@ static WINAPI int tt_PathResolve(WCHAR *pszPath, const WCHAR **dirs, UINT fFlags
 
     /* 2. Explicit search dirs (never implicitly search current directory) */
     if (dirs) {
-        for (size_t i = 0; i < 64 && tt_mem_readable(dirs + i, sizeof(void *)) && dirs[i]; i++) {
+        for (size_t i = 0; ; i++) {
+            void *dp_raw = nullptr;
+            if (!tt_peek_ptr(dirs + i, &dp_raw) || !dp_raw) break;
+            const WCHAR *dp = (const WCHAR *)dp_raw;
+            size_t dlen = 0;
+            if (!tt_peek_len(dp, &dlen) || dlen == 0) continue;
             wstr d;
-            if (!safe_read_w(dirs[i], d, 260) || d.empty()) continue;
+            if (!tt::try_str_reset_resize(d, dlen)) continue;
+            if (!tt_peek_copy(d.data(), dp, dlen * sizeof(WCHAR))) continue;
             if (d.back() != u'\\' && d.back() != u'/') d.push_back(u'\\');
             if (try_candidate(d + p)) return TRUE;
         }
@@ -1030,23 +1200,30 @@ static WINAPI int tt_PathResolve(WCHAR *pszPath, const WCHAR **dirs, UINT fFlags
     auto ge = TT_BUILTIN_FN("kernel32", GetEnvironmentVariableW, DWORD, const WCHAR *, WCHAR *, DWORD);
     if (ge) {
         DWORD need = ge((const WCHAR *)u"PATH", nullptr, 0);
-        if (need > 0 && need < 32768) {
-            std::vector<WCHAR> penv(need, 0);
-            DWORD got = ge((const WCHAR *)u"PATH", penv.data(), need);
+        for (int tries = 0; tries < 4 && need > 0; tries++) {
+            std::unique_ptr<WCHAR[]> penv(new (std::nothrow) WCHAR[need]);
+            if (!penv) break;
+            DWORD got = ge((const WCHAR *)u"PATH", penv.get(), need);
             if (got > 0 && got < need) {
-                wstr all(penv.data(), got);
-                size_t pos = 0;
-                while (pos < all.size()) {
-                    size_t semi = all.find(u';', pos);
-                    wstr d = (semi == wstr::npos) ? all.substr(pos) : all.substr(pos, semi - pos);
-                    if (!d.empty()) {
-                        if (d.back() != u'\\' && d.back() != u'/') d.push_back(u'\\');
-                        if (try_candidate(d + p)) return TRUE;
+                wstr all;
+                if (tt::try_str_reset_resize(all, got)) {
+                    memcpy(all.data(), penv.get(), got * sizeof(WCHAR));
+                    size_t pos = 0;
+                    while (pos < all.size()) {
+                        size_t semi = all.find(u';', pos);
+                        wstr d = (semi == wstr::npos) ? all.substr(pos) : all.substr(pos, semi - pos);
+                        if (!d.empty()) {
+                            if (d.back() != u'\\' && d.back() != u'/') d.push_back(u'\\');
+                            if (try_candidate(d + p)) return TRUE;
+                        }
+                        if (semi == wstr::npos) break;
+                        pos = semi + 1;
                     }
-                    if (semi == wstr::npos) break;
-                    pos = semi + 1;
                 }
+                break;
             }
+            if (got >= need) { need = got; continue; }
+            break;
         }
     }
 
@@ -1233,10 +1410,13 @@ static WINAPI HINSTANCE tt_FindExecutableW(const WCHAR *lpFile, const WCHAR *lpD
         if (gwd) { UINT n = gwd(tmp, 512); if (n > 0 && n < 512) add_dir(wstr(tmp, n)); }
         if (gev) {
             DWORD pn = gev((const WCHAR *)u"PATH", nullptr, 0);
-            if (pn > 0 && pn < 32768) {
-                wstr pv(pn, 0);
+            for (int tries = 0; tries < 4 && pn > 0; tries++) {
+                wstr pv;
+                if (!tt::try_str_reset_resize(pv, pn)) break;
                 DWORD got = gev((const WCHAR *)u"PATH", pv.data(), pn);
-                if (got > 0 && got < pn) { pv.resize(got); add_dir(pv); }
+                if (got > 0 && got < pn) { pv.resize(got); add_dir(pv); break; }
+                if (got >= pn) { pn = got; continue; }
+                break;
             }
         }
         WCHAR found[260] = { 0 };
@@ -1309,10 +1489,18 @@ static WINAPI HRESULT tt_SHEvaluateSystemCommandTemplate(const WCHAR *pszCmdTemp
     wstr expanded = raw;
     if (exp && raw.find(u'%') != wstr::npos) {
         DWORD need = exp(raw.c_str(), nullptr, 0);
-        if (need > 0 && need < 32768) {
-            std::vector<WCHAR> tmp(need, 0);
-            DWORD got = exp(raw.c_str(), tmp.data(), need);
-            if (got > 0 && got <= need) expanded = tmp.data();
+        for (int tries = 0; tries < 4 && need > 0; tries++) {
+            std::unique_ptr<WCHAR[]> tmp(new (std::nothrow) WCHAR[need]);
+            if (!tmp) return E_OUTOFMEMORY;
+            DWORD got = exp(raw.c_str(), tmp.get(), need);
+            if (got > 0 && got <= need) {
+                size_t elen = got > 0 && tmp[got - 1] == 0 ? (size_t)(got - 1) : (size_t)got;
+                if (!tt::try_str_reset_resize(expanded, elen)) return E_OUTOFMEMORY;
+                if (elen) memcpy(expanded.data(), tmp.get(), elen * sizeof(WCHAR));
+                break;
+            }
+            if (got > need) { need = got; continue; }
+            break;
         }
     }
     /* Skip leading spaces */
@@ -1645,8 +1833,10 @@ static WINAPI int tt_SheGetCurDrive(void)
         n = gcd(cap, cwd);
         if (!n) return -1;
         if (n < cap) break;
-        if (n > 32768u) return -1;
-        heap.resize((size_t)n + 1u);
+        size_t want = 0;
+        if (!tt::checked_add((size_t)n, (size_t)1u, &want) || want > UINT32_MAX || !tt::try_vec_grow(heap, want))
+            return -1;
+        heap.resize(want);
         cwd = heap.data();
         cap = (DWORD)heap.size();
     }

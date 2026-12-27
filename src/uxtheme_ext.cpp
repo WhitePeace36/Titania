@@ -7,6 +7,7 @@
 #include "titania.h"
 #include "util/guest_copy.h"
 #include "util/stdcall_takes.h"
+#include "util/unwind_undo.h"
 #include "user.h"
 #include "xwindow.h"
 #include "com.h"
@@ -806,6 +807,7 @@ static WINAPI HRESULT tt_SetWindowThemeAttribute(HWND hwnd, DWORD eAttribute, vo
     if (eAttribute != 1 /* WTA_NONCLIENT */) return UX_E_INVALIDARG;
     if (!pvAttribute || cbAttribute != sizeof(WTA_OPTIONS_) || !tt_mem_readable(pvAttribute, sizeof(WTA_OPTIONS_)))
         return UX_E_INVALIDARG;
+    if (!hwnd) return UX_S_OK; /* Win11 26100 (S142-RP-02): NULL HWND is a no-op returning S_OK */
     if (!tt_window_get(hwnd)) return UX_E_BAD_HWND;
     const WTA_OPTIONS_ *opt = (const WTA_OPTIONS_ *)pvAttribute;
     tt::ScopedLock l(g_ux_ext_lock);
@@ -1086,53 +1088,230 @@ static WINAPI BOOL tt_EndPanningFeedback(HWND hwnd, BOOL fAnimateBack)
     return erased ? TRUE : FALSE;
 }
 
+struct dtpb_ex_slot_ { HWND w; HDC dc; POINT org; HANDLE clip; bool has_r, org_set; };
+static thread_local dtpb_ex_slot_ g_dtpb_ex_active[8];
+static thread_local int g_dtpb_ex_depth;
+static void dtpb_ex_restore(void *p)
+{
+    auto *s = static_cast<dtpb_ex_slot_ *>(p);
+    static void *s_sel, *s_org, *s_del;
+    auto sel_clip = ux_fn<int (WINAPI *)(HDC, HANDLE)>(&s_sel, "gdi32", "SelectClipRgn");
+    auto set_org = ux_fn<BOOL (WINAPI *)(HDC, int, int, POINT *)>(&s_org, "gdi32", "SetViewportOrgEx");
+    auto del_obj = ux_fn<BOOL (WINAPI *)(HANDLE)>(&s_del, "gdi32", "DeleteObject");
+    if (s->org_set && set_org) set_org(s->dc, s->org.x, s->org.y, nullptr);
+    if (s->has_r && sel_clip) {
+        sel_clip(s->dc, s->clip);
+        if (s->clip && del_obj) del_obj(s->clip);
+        s->clip = nullptr;
+    }
+    g_dtpb_ex_depth--;
+}
+
 static WINAPI HRESULT tt_DrawThemeParentBackgroundEx(HWND hwnd, HDC hdc, DWORD dwFlags, const RECT *prc)
 {
-    (void)dwFlags;
-    if (!hwnd || !hdc) return E_INVALIDARG;
-    if (prc && !tt_mem_readable(prc, sizeof(RECT))) return E_POINTER;
-    auto fn = (HRESULT (WINAPI *)(HWND, HDC, const RECT *))tt_builtin_lookup("uxtheme", "DrawThemeParentBackground");
-    return fn ? fn(hwnd, hdc, prc) : S_OK;
+    if (!hwnd || !hdc) return UX_E_INVALIDARG;
+    RECT rc_copy{};
+    if (prc && (!tt_mem_readable(prc, sizeof(RECT)) || !tt_peek_copy(&rc_copy, prc, sizeof(RECT))))
+        return UX_E_POINTER;
+    if (dwFlags == 0) {
+        auto fn = (HRESULT (WINAPI *)(HWND, HDC, const RECT *))tt_builtin_lookup("uxtheme", "DrawThemeParentBackground");
+        return fn ? fn(hwnd, hdc, prc) : UX_S_OK;
+    }
+    static void *s_iw, *s_ga, *s_gdw, *s_gcr, *s_gwr, *s_mwp, *s_sm, *s_fr;
+    static void *s_got, *s_crr, *s_gclip, *s_icr, *s_ovo, *s_del;
+    auto is_win = ux_fn<BOOL (WINAPI *)(HWND)>(&s_iw, "user32", "IsWindow");
+    auto get_anc = ux_fn<HWND (WINAPI *)(HWND, UINT)>(&s_ga, "user32", "GetAncestor");
+    auto get_desk = ux_fn<HWND (WINAPI *)(void)>(&s_gdw, "user32", "GetDesktopWindow");
+    auto get_cr = ux_fn<BOOL (WINAPI *)(HWND, RECT *)>(&s_gcr, "user32", "GetClientRect");
+    auto get_wr = ux_fn<BOOL (WINAPI *)(HWND, RECT *)>(&s_gwr, "user32", "GetWindowRect");
+    auto map_pts = ux_fn<int (WINAPI *)(HWND, HWND, POINT *, UINT)>(&s_mwp, "user32", "MapWindowPoints");
+    auto send_msg = ux_fn<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>(&s_sm, "user32", "SendMessageW");
+    auto fill_rc = ux_fn<int (WINAPI *)(HDC, const RECT *, HANDLE)>(&s_fr, "user32", "FillRect");
+    auto get_ot = ux_fn<DWORD (WINAPI *)(HANDLE)>(&s_got, "gdi32", "GetObjectType");
+    auto create_rgn = ux_fn<HANDLE (WINAPI *)(int, int, int, int)>(&s_crr, "gdi32", "CreateRectRgn");
+    auto get_clip = ux_fn<int (WINAPI *)(HDC, HANDLE)>(&s_gclip, "gdi32", "GetClipRgn");
+    auto isect_clip = ux_fn<int (WINAPI *)(HDC, int, int, int, int)>(&s_icr, "gdi32", "IntersectClipRect");
+    auto off_org = ux_fn<BOOL (WINAPI *)(HDC, int, int, POINT *)>(&s_ovo, "gdi32", "OffsetViewportOrgEx");
+    auto del_obj = ux_fn<BOOL (WINAPI *)(HANDLE)>(&s_del, "gdi32", "DeleteObject");
+    if (is_win && !is_win(hwnd)) return UX_E_HANDLE;
+    if (get_ot && !get_ot(hdc)) return UX_E_INVALIDARG;
+    HWND parent = get_anc ? get_anc(hwnd, 1 /* GA_PARENT */) : nullptr;
+    if (!parent || (get_desk && parent == get_desk())) return UX_S_OK;
+
+    constexpr DWORD DTPB_WINDOWDC_ = 1u;
+    constexpr DWORD DTPB_USECTLCOLORSTATIC_ = 2u;
+    constexpr DWORD DTPB_USEERASEBKGND_ = 4u;
+
+    if (dwFlags & DTPB_USECTLCOLORSTATIC_) {
+        HANDLE hbr = send_msg ? (HANDLE)(uintptr_t)send_msg(parent, 0x0138u /* WM_CTLCOLORSTATIC */, (WPARAM)hdc, (LPARAM)hwnd) : nullptr;
+        if (!hbr) return S_FALSE;
+        RECT fill = rc_copy;
+        if (!prc) {
+            if (dwFlags & DTPB_WINDOWDC_) {
+                if (get_wr && get_wr(hwnd, &fill)) { fill.right -= fill.left; fill.bottom -= fill.top; fill.left = fill.top = 0; }
+            } else if (get_cr) {
+                get_cr(hwnd, &fill);
+            }
+        }
+        if (fill_rc) fill_rc(hdc, &fill, hbr);
+        return UX_S_OK;
+    }
+
+    tt_undo_left();
+    for (int i = 0; i < g_dtpb_ex_depth; i++) if (g_dtpb_ex_active[i].w == hwnd) return UX_S_OK;
+    if (g_dtpb_ex_depth >= (int)(sizeof(g_dtpb_ex_active) / sizeof(g_dtpb_ex_active[0]))) return UX_S_OK;
+    dtpb_ex_slot_ &slot = g_dtpb_ex_active[g_dtpb_ex_depth];
+    slot = { hwnd, hdc, {}, nullptr, prc != nullptr, false };
+    tt::UnwindUndo on_unwind(&slot, dtpb_ex_restore);
+    g_dtpb_ex_depth++;
+
+    RECT rt{};
+    if (prc && create_rgn && get_clip && isect_clip) {
+        slot.clip = create_rgn(0, 0, 1, 1);
+        if (slot.clip && get_clip(hdc, slot.clip) != 1) {
+            if (del_obj) del_obj(slot.clip);
+            slot.clip = nullptr;
+        }
+        isect_clip(hdc, rc_copy.left, rc_copy.top, rc_copy.right, rc_copy.bottom);
+    }
+    if (dwFlags & DTPB_WINDOWDC_) {
+        if (get_wr && map_pts && get_wr(hwnd, &rt)) {
+            map_pts(nullptr, parent, (POINT *)&rt, 2);
+        }
+    } else {
+        if (prc) rt = rc_copy;
+        else if (get_cr) get_cr(hwnd, &rt);
+        if (map_pts) map_pts(hwnd, parent, (POINT *)&rt, 2);
+    }
+    int ox = (dwFlags & DTPB_WINDOWDC_) ? -rt.left : (-rt.left + (prc ? rc_copy.left : 0));
+    int oy = (dwFlags & DTPB_WINDOWDC_) ? -rt.top : (-rt.top + (prc ? rc_copy.top : 0));
+    if (off_org) {
+        off_org(hdc, ox, oy, &slot.org);
+        slot.org_set = true;
+    }
+
+    HRESULT hr = UX_S_OK;
+    if (dwFlags & DTPB_USEERASEBKGND_) {
+        LRESULT r = send_msg ? send_msg(parent, 0x0014u /* WM_ERASEBKGND */, (WPARAM)hdc, 0) : 0;
+        hr = r ? UX_S_OK : S_FALSE;
+    } else if (send_msg) {
+        send_msg(parent, 0x0014u /* WM_ERASEBKGND */, (WPARAM)hdc, 0);
+        send_msg(parent, 0x0318u /* WM_PRINTCLIENT */, (WPARAM)hdc, 4 /* PRF_CLIENT */);
+    }
+    on_unwind.back();
+    on_unwind.end();
+    dtpb_ex_restore(&slot);
+    return hr;
 }
+
+struct TA_TIMINGFUNCTION_ux_ { DWORD eTimingFunctionType; };
+struct TA_CUBIC_BEZIER_ux_ {
+    TA_TIMINGFUNCTION_ux_ header;
+    float rX0, rY0, rX1, rY1;
+};
+static_assert(sizeof(TA_CUBIC_BEZIER_ux_) == 20);
+
+struct TA_TRANSFORM_ux_ {
+    DWORD eTransformType;
+    DWORD dwTimingFunctionId;
+    DWORD dwStartTime;
+    DWORD dwDurationTime;
+    DWORD eFlags;
+};
+struct TA_TRANSFORM_OPACITY_ux_ {
+    TA_TRANSFORM_ux_ header;
+    float rOpacity;
+    float rInitialOpacity;
+};
+static_assert(sizeof(TA_TRANSFORM_ux_) == 20);
+static_assert(sizeof(TA_TRANSFORM_OPACITY_ux_) == 28);
 
 static WINAPI HRESULT tt_GetThemeAnimationProperty(HANDLE hTheme, int iStoryboardId, int iTargetId, int eProperty,
                                                    void *pvProperty, DWORD cbSize, DWORD *pcbSizeOut)
 {
-    (void)iStoryboardId; (void)iTargetId; (void)eProperty;
-    if (!hTheme) return (HRESULT)0x80070006u; /* E_HANDLE */
+    if (!ux_valid_theme(hTheme)) return UX_E_HANDLE;
     if (pcbSizeOut) {
-        if (!tt_mem_writable(pcbSizeOut, sizeof(DWORD))) return E_POINTER;
+        if (!tt_mem_writable(pcbSizeOut, sizeof(DWORD))) return UX_E_POINTER;
         *pcbSizeOut = 0;
     }
-    if (cbSize && (!pvProperty || !tt_mem_writable(pvProperty, cbSize))) return E_POINTER;
-    return (HRESULT)0x80070490u; /* E_PROP_ID_UNSUPPORTED / HRESULT_FROM_WIN32(ERROR_NOT_FOUND) */
+    if (cbSize && (!pvProperty || !tt_mem_writable(pvProperty, cbSize))) return UX_E_POINTER;
+    if (iStoryboardId <= 0 || iTargetId <= 0 || eProperty < 0 || eProperty > 8)
+        return UX_E_PROP_NOT_FOUND;
+    DWORD val_u32 = 0;
+    float val_f32 = 0.0f;
+    bool is_float = false;
+    switch (eProperty) {
+    case 0 /* TAP_FLAGS */:               val_u32 = 0; break;
+    case 1 /* TAP_TRANSFORMCOUNT */:      val_u32 = 1; break;
+    case 2 /* TAP_STAGGERDELAY */:        val_u32 = 0; break;
+    case 3 /* TAP_STAGGERDELAYCAP */:     val_u32 = 0; break;
+    case 4 /* TAP_STAGGERDELAYFACTOR */:  val_f32 = 1.0f; is_float = true; break;
+    case 5 /* TAP_ZORDER */:              val_u32 = 0; break;
+    case 6 /* TAP_BACKGROUNDPARTID */:    val_u32 = 0; break;
+    case 7 /* TAP_TUNINGLEVEL */:         val_u32 = 0; break;
+    case 8 /* TAP_PERSPECTIVE */:         val_f32 = 0.0f; is_float = true; break;
+    default: return UX_E_PROP_NOT_FOUND;
+    }
+    if (pcbSizeOut) *pcbSizeOut = 4u;
+    if (!pvProperty || cbSize < 4u)
+        return pcbSizeOut ? (HRESULT)0x8007007Au /* ERROR_INSUFFICIENT_BUFFER */ : UX_E_INVALIDARG;
+    if (is_float) memcpy(pvProperty, &val_f32, 4u);
+    else memcpy(pvProperty, &val_u32, 4u);
+    return UX_S_OK;
 }
 
 static WINAPI HRESULT tt_GetThemeAnimationTransform(HANDLE hTheme, int iStoryboardId, int iTargetId,
                                                     DWORD dwTransformIndex, void *pTransform, DWORD cbSize,
                                                     DWORD *pcbSizeOut)
 {
-    (void)iStoryboardId; (void)iTargetId; (void)dwTransformIndex;
-    if (!hTheme) return (HRESULT)0x80070006u; /* E_HANDLE */
+    if (!ux_valid_theme(hTheme)) return UX_E_HANDLE;
     if (pcbSizeOut) {
-        if (!tt_mem_writable(pcbSizeOut, sizeof(DWORD))) return E_POINTER;
+        if (!tt_mem_writable(pcbSizeOut, sizeof(DWORD))) return UX_E_POINTER;
         *pcbSizeOut = 0;
     }
-    if (cbSize && (!pTransform || !tt_mem_writable(pTransform, cbSize))) return E_POINTER;
-    return (HRESULT)0x80070490u;
+    if (cbSize && (!pTransform || !tt_mem_writable(pTransform, cbSize))) return UX_E_POINTER;
+    if (iStoryboardId <= 0 || iTargetId <= 0 || dwTransformIndex > 0u)
+        return UX_E_PROP_NOT_FOUND;
+    TA_TRANSFORM_OPACITY_ux_ tr{};
+    tr.header.eTransformType = 2u /* TATT_OPACITY */;
+    tr.header.dwTimingFunctionId = 2u;
+    tr.header.dwStartTime = 0u;
+    tr.header.dwDurationTime = 167u; /* standard Win11 Fluent fast fade duration (ms) */
+    tr.header.eFlags = 2u /* TAF_HASINITIALVALUES */;
+    tr.rOpacity = 1.0f;
+    tr.rInitialOpacity = 0.0f;
+    if (pcbSizeOut) *pcbSizeOut = (DWORD)sizeof(tr);
+    if (!pTransform || cbSize < (DWORD)sizeof(tr))
+        return pcbSizeOut ? (HRESULT)0x8007007Au /* ERROR_INSUFFICIENT_BUFFER */ : UX_E_INVALIDARG;
+    memcpy(pTransform, &tr, sizeof(tr));
+    return UX_S_OK;
 }
 
 static WINAPI HRESULT tt_GetThemeTimingFunction(HANDLE hTheme, int iTimingFunctionId, void *pTimingFunction,
                                                 DWORD cbSize, DWORD *pcbSizeOut)
 {
-    (void)iTimingFunctionId;
-    if (!hTheme) return (HRESULT)0x80070006u; /* E_HANDLE */
+    if (!ux_valid_theme(hTheme)) return UX_E_HANDLE;
     if (pcbSizeOut) {
-        if (!tt_mem_writable(pcbSizeOut, sizeof(DWORD))) return E_POINTER;
+        if (!tt_mem_writable(pcbSizeOut, sizeof(DWORD))) return UX_E_POINTER;
         *pcbSizeOut = 0;
     }
-    if (cbSize && (!pTimingFunction || !tt_mem_writable(pTimingFunction, cbSize))) return E_POINTER;
-    return (HRESULT)0x80070490u;
+    if (cbSize && (!pTimingFunction || !tt_mem_writable(pTimingFunction, cbSize))) return UX_E_POINTER;
+    if (iTimingFunctionId <= 0 || iTimingFunctionId > 32)
+        return UX_E_PROP_NOT_FOUND;
+    TA_CUBIC_BEZIER_ux_ cb{};
+    cb.header.eTimingFunctionType = 1u /* TTFT_CUBIC_BEZIER */;
+    switch (iTimingFunctionId) {
+    case 1:  cb.rX0 = 0.0f;  cb.rY0 = 0.0f; cb.rX1 = 1.0f;  cb.rY1 = 1.0f; break; /* linear */
+    case 2:  cb.rX0 = 0.1f;  cb.rY0 = 0.9f; cb.rX1 = 0.2f;  cb.rY1 = 1.0f; break; /* Fluent decelerate */
+    case 3:  cb.rX0 = 0.42f; cb.rY0 = 0.0f; cb.rX1 = 0.58f; cb.rY1 = 1.0f; break; /* ease-in-out */
+    case 4:  cb.rX0 = 0.7f;  cb.rY0 = 0.0f; cb.rX1 = 1.0f;  cb.rY1 = 0.5f; break; /* accelerate */
+    default: cb.rX0 = 0.1f;  cb.rY0 = 0.9f; cb.rX1 = 0.2f;  cb.rY1 = 1.0f; break; /* Fluent default */
+    }
+    if (pcbSizeOut) *pcbSizeOut = (DWORD)sizeof(cb);
+    if (!pTimingFunction || cbSize < (DWORD)sizeof(cb))
+        return pcbSizeOut ? (HRESULT)0x8007007Au /* ERROR_INSUFFICIENT_BUFFER */ : UX_E_INVALIDARG;
+    memcpy(pTimingFunction, &cb, sizeof(cb));
+    return UX_S_OK;
 }
 
 struct IMMERSIVE_COLOR_PREFERENCE_ {

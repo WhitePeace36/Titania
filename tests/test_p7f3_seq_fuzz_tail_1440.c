@@ -2767,29 +2767,39 @@ static void run_regressions(void)
                 sf_af->v->base.Release(sf_af);
             }
             CHECK(sfs->v->GetFolderFromPathAsync(sfs, fp, NULL) == E_POINTER, "reg1 GetFolderFromPathAsync NULL op");
-            void *op_inv = (void *)(ULONG_PTR)0x1;
-            CHECK(sfs->v->GetFolderFromPathAsync(sfs, NULL, &op_inv) == E_INVALIDARG && op_inv == NULL,
-                  "reg1 GetFolderFromPathAsync NULL path");
+            /* Win11 26100 (S142-RP-18): NULL/empty/relative/slash/embedded-NUL paths return S_OK with faulted IAsyncOperation (E_INVALIDARG). */
+            void *op_inv = NULL;
+            HRESULT null_hr = sfs->v->GetFolderFromPathAsync(sfs, NULL, &op_inv);
+            void *inv_res = NULL;
+            HRESULT null_gr = (null_hr == S_OK && op_inv) ? ((IAsyncOpPtrC *)op_inv)->v->GetResults((IAsyncOpPtrC *)op_inv, &inv_res) : S_OK;
+            CHECK(null_hr == S_OK && op_inv != NULL && null_gr == E_INVALIDARG && inv_res == NULL,
+                  "reg1 GetFolderFromPathAsync NULL path hr=0x%08lx gr=0x%08lx", (unsigned long)null_hr, (unsigned long)null_gr);
+            if (op_inv) ((IAsyncOpPtrC *)op_inv)->v->base.Release((IAsyncOpPtrC *)op_inv);
             static const WCHAR *kBadPaths[] = { L"", L".", L"sub", L"C:rel", L"C:/windows" };
             for (int bi = 0; bi < 5; bi++) {
                 HSTRING_C bp = NULL;
                 g_api.WindowsCreateString(kBadPaths[bi], (uint32_t)wcslen(kBadPaths[bi]), &bp);
-                op_inv = (void *)(ULONG_PTR)0x1;
+                op_inv = NULL; inv_res = NULL;
                 HRESULT bhr = sfs->v->GetFolderFromPathAsync(sfs, bp, &op_inv);
                 g_api.WindowsDeleteString(bp);
-                CHECK(bhr == E_INVALIDARG && op_inv == NULL,
-                      "reg1 GetFolderFromPathAsync bad[%d] hr=0x%08lx", bi, (unsigned long)bhr);
+                HRESULT bgr = (bhr == S_OK && op_inv) ? ((IAsyncOpPtrC *)op_inv)->v->GetResults((IAsyncOpPtrC *)op_inv, &inv_res) : S_OK;
+                CHECK(bhr == S_OK && op_inv != NULL && bgr == E_INVALIDARG && inv_res == NULL,
+                      "reg1 GetFolderFromPathAsync bad[%d] hr=0x%08lx gr=0x%08lx", bi, (unsigned long)bhr, (unsigned long)bgr);
+                if (op_inv) ((IAsyncOpPtrC *)op_inv)->v->base.Release((IAsyncOpPtrC *)op_inv);
             }
-            /* Embedded NUL after a real existing prefix must be rejected synchronously with E_INVALIDARG */
+            /* Embedded NUL after a real existing prefix faults with E_INVALIDARG */
             WCHAR nulbuf[MAX_PATH];
             size_t tlen = wcslen(g_tmp_root);
             memcpy(nulbuf, g_tmp_root, tlen * sizeof(WCHAR));
             nulbuf[tlen] = 0; nulbuf[tlen + 1] = L'x'; nulbuf[tlen + 2] = 0;
             HSTRING_C hnul = NULL;
             g_api.WindowsCreateString(nulbuf, (uint32_t)(tlen + 2), &hnul);
-            op_inv = (void *)(ULONG_PTR)0x1;
-            CHECK(sfs->v->GetFolderFromPathAsync(sfs, hnul, &op_inv) == E_INVALIDARG && op_inv == NULL,
-                  "reg1 GetFolderFromPathAsync embedded NUL");
+            op_inv = NULL; inv_res = NULL;
+            HRESULT nul_hr = sfs->v->GetFolderFromPathAsync(sfs, hnul, &op_inv);
+            HRESULT nul_gr = (nul_hr == S_OK && op_inv) ? ((IAsyncOpPtrC *)op_inv)->v->GetResults((IAsyncOpPtrC *)op_inv, &inv_res) : S_OK;
+            CHECK(nul_hr == S_OK && op_inv != NULL && nul_gr == E_INVALIDARG && inv_res == NULL,
+                  "reg1 GetFolderFromPathAsync embedded NUL hr=0x%08lx gr=0x%08lx", (unsigned long)nul_hr, (unsigned long)nul_gr);
+            if (op_inv) ((IAsyncOpPtrC *)op_inv)->v->base.Release((IAsyncOpPtrC *)op_inv);
             sfs->v->base.Release(sfs);
 
             /* Sibling: Windows.Storage.StorageFile GetFileFromPathAsync on file & rejecting folder/bad paths */
@@ -2811,9 +2821,12 @@ static void run_regressions(void)
                     fl_af->v->base.Release(fl_af);
                 }
                 CHECK(files_st->v->GetFolderFromPathAsync(files_st, fp, NULL) == E_POINTER, "reg1 GetFileFromPathAsync NULL op");
-                op_inv = (void *)(ULONG_PTR)0x1;
-                CHECK(files_st->v->GetFolderFromPathAsync(files_st, hnul, &op_inv) == E_INVALIDARG && op_inv == NULL,
-                      "reg1 GetFileFromPathAsync embedded NUL");
+                op_inv = NULL; inv_res = NULL;
+                HRESULT fnul_hr = files_st->v->GetFolderFromPathAsync(files_st, hnul, &op_inv);
+                HRESULT fnul_gr = (fnul_hr == S_OK && op_inv) ? ((IAsyncOpPtrC *)op_inv)->v->GetResults((IAsyncOpPtrC *)op_inv, &inv_res) : S_OK;
+                CHECK(fnul_hr == S_OK && op_inv != NULL && fnul_gr == E_INVALIDARG && inv_res == NULL,
+                      "reg1 GetFileFromPathAsync embedded NUL hr=0x%08lx gr=0x%08lx", (unsigned long)fnul_hr, (unsigned long)fnul_gr);
+                if (op_inv) ((IAsyncOpPtrC *)op_inv)->v->base.Release((IAsyncOpPtrC *)op_inv);
                 void *op_f = NULL;
                 hr = files_st->v->GetFolderFromPathAsync(files_st, fp, &op_f);
                 CHECK(hr == S_OK && op_f != NULL, "reg1 GetFileFromPathAsync hr=0x%08lx", (unsigned long)hr);

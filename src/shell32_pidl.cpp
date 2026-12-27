@@ -1857,18 +1857,105 @@ class CIDLDataObject final : public tt::Com<CIDLDataObject, IDataObject_s32> {
     std::vector<uint8_t> folder_pidl_;
     std::vector<std::vector<uint8_t>> item_pidls_;
     WORD cf_ida_ = clip_format(u"Shell IDList Array"), cf_name_ = clip_format(u"FileName"), cf_namew_ = clip_format(u"FileNameW");
-    /* what SetData gave: whole HGLOBALs by format */
-    struct Extra { WORD cf; std::vector<uint8_t> data; };
+    struct SelfPin {
+        static CIDLDataObject *pin_add(CIDLDataObject *p) { p->AddRef(); return p; }
+        CIDLDataObject *s;
+        tt::UnwindUndo undo;
+        __attribute__((always_inline)) explicit SelfPin(CIDLDataObject *p)
+            : s(pin_add(p)), undo(s, [](void *x) { static_cast<CIDLDataObject *>(x)->Release(); }) {}
+        __attribute__((always_inline)) ~SelfPin() { undo.end(); s->Release(); }
+    };
+    struct GdiBox {
+        LONG refs = 1;
+        HANDLE h = nullptr;
+        DWORD tymed = 0;
+        GdiBox(HANDLE g, DWORD tm) : h(g), tymed(tm) {}
+        void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_RELAXED); }
+        static void destroy_handle(HANDLE g, DWORD tm)
+        {
+            if (!g) return;
+            if (tm == 16u /* TYMED_GDI */) {
+                auto del = TT_BUILTIN_FN("gdi32", DeleteObject, BOOL, HANDLE);
+                if (del) del(g);
+            } else if (tm == 64u /* TYMED_ENHMF */) {
+                auto del = TT_BUILTIN_FN("gdi32", DeleteEnhMetaFile, BOOL, HANDLE);
+                if (del) del(g);
+            }
+        }
+        void release()
+        {
+            if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+                HANDLE g = h;
+                DWORD tm = tymed;
+                delete this;
+                destroy_handle(g, tm);
+            }
+        }
+        static GdiBox *adopt(HANDLE g, DWORD tm)
+        {
+            if (!g) return nullptr;
+            auto *b = new (std::nothrow) GdiBox(g, tm);
+            if (!b) destroy_handle(g, tm);
+            return b;
+        }
+    };
+    /* what SetData gave: any standard TYMED_* (HGLOBAL, FILE, ISTREAM, ISTORAGE, GDI, ENHMF) */
+    struct Extra {
+        WORD cf = 0;
+        DWORD tymed = 1; /* TYMED_HGLOBAL */
+        std::vector<uint8_t> data;
+        wstr file_name;
+        tt::ComBoxNode<tt::IUnknown> *unk = nullptr;
+        GdiBox *gdi = nullptr;
+        Extra() = default;
+        Extra(const Extra &) = delete;
+        Extra &operator=(const Extra &) = delete;
+        Extra(Extra &&o) noexcept
+            : cf(o.cf), tymed(o.tymed), data(std::move(o.data)), file_name(std::move(o.file_name)),
+              unk(o.unk), gdi(o.gdi)
+        {
+            o.unk = nullptr;
+            o.gdi = nullptr;
+        }
+        Extra &operator=(Extra &&o) noexcept
+        {
+            if (this != &o) {
+                cf = o.cf;
+                tymed = o.tymed;
+                data = std::move(o.data);
+                file_name = std::move(o.file_name);
+                unk = o.unk;
+                gdi = o.gdi;
+                o.unk = nullptr;
+                o.gdi = nullptr;
+            }
+            return *this;
+        }
+    };
     std::vector<Extra> extra_;
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
+    static void release_extra_resources(Extra &e)
+    {
+        if (e.unk) { auto *u = e.unk; e.unk = nullptr; u->release(); }
+        if (e.gdi) { auto *g = e.gdi; e.gdi = nullptr; g->release(); }
+    }
 public:
     CIDLDataObject(std::vector<uint8_t> folder, std::vector<std::vector<uint8_t>> items)
         : folder_pidl_(std::move(folder)), item_pidls_(std::move(items))
     {
-        if (paths().empty())   /* virtual items can only be linked to */
-            extra_.push_back({ clip_format(u"Preferred DropEffect"), { 4 /* DROPEFFECT_LINK */, 0, 0, 0 } });
+        if (paths().empty()) {  /* virtual items can only be linked to */
+            Extra e;
+            e.cf = clip_format(u"Preferred DropEffect");
+            e.tymed = 1u;
+            e.data = { 4 /* DROPEFFECT_LINK */, 0, 0, 0 };
+            extra_.push_back(std::move(e));
+        }
     }
-    ~CIDLDataObject() { pthread_mutex_destroy(&lock_); }
+    ~CIDLDataObject()
+    {
+        for (Extra &e : extra_) release_extra_resources(e);
+        pthread_mutex_destroy(&lock_);
+    }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDataObject_s32 }); }
 
@@ -1876,22 +1963,95 @@ public:
     {
         if (!fmt || !med || !tt_shell::can_read(fmt, sizeof(*fmt)) || !tt_shell::can_write(med, sizeof(*med)))
             return E_INVALIDARG;
+        SelfPin pin(this);
         FORMATETC_s32 fcopy = *fmt;
         memset(med, 0, sizeof(*med));
-        if (fcopy.tymed & 1 /* TYMED_HGLOBAL */) {
-            std::vector<uint8_t> hit;
+        {
+            Extra snap;
             bool found = false, oom = false;
             {
                 tt::ScopedLock g(lock_);
-                for (const Extra &e : extra_) if (e.cf == fcopy.cfFormat) {
-                    if (!sh_vec_grow(hit, e.data.size())) { oom = true; break; }
-                    hit.assign(e.data.begin(), e.data.end());
-                    found = true;
-                    break;
+                for (const Extra &e : extra_) {
+                    if (e.cf == fcopy.cfFormat && (fcopy.tymed & e.tymed)) {
+                        snap.cf = e.cf;
+                        snap.tymed = e.tymed;
+                        if (e.tymed == 1u /* TYMED_HGLOBAL */) {
+                            if (!sh_vec_grow(snap.data, e.data.size())) { oom = true; break; }
+                            snap.data.assign(e.data.begin(), e.data.end());
+                        } else if (e.tymed == 2u /* TYMED_FILE */) {
+                            if (!tt::try_str_reset_resize(snap.file_name, e.file_name.size())) { oom = true; break; }
+                            if (!e.file_name.empty())
+                                memcpy(snap.file_name.data(), e.file_name.data(), e.file_name.size() * sizeof(WCHAR));
+                        } else if (e.tymed == 4u /* TYMED_ISTREAM */ || e.tymed == 8u /* TYMED_ISTORAGE */) {
+                            snap.unk = e.unk;
+                            if (snap.unk) snap.unk->pin();
+                        } else if (e.tymed == 16u /* TYMED_GDI */ || e.tymed == 64u /* TYMED_ENHMF */) {
+                            snap.gdi = e.gdi;
+                            if (snap.gdi) snap.gdi->pin();
+                        }
+                        found = true;
+                        break;
+                    }
                 }
             }
             if (oom) return E_OUTOFMEMORY;
-            if (found) return to_medium(hit, med);
+            if (found) {
+                if (snap.tymed == 1u) return to_medium(snap.data, med);
+                if (snap.tymed == 2u /* TYMED_FILE */) {
+                    size_t bytes = 0;
+                    if (!tt::checked_mul(snap.file_name.size() + 1, sizeof(WCHAR), &bytes)) return E_OUTOFMEMORY;
+                    WCHAR *dup = (WCHAR *)tt_CoTaskMemAlloc(bytes);
+                    if (!dup) return E_OUTOFMEMORY;
+                    memcpy(dup, snap.file_name.c_str(), bytes);
+                    med->tymed = 2u;
+                    med->hGlobal = dup;
+                    med->pUnkForRelease = nullptr;
+                    return S_OK;
+                }
+                if (snap.tymed == 4u || snap.tymed == 8u) {
+                    if (!snap.unk) return E_FAIL;
+                    tt::ComBoxNode<tt::IUnknown> *node = snap.unk;
+                    snap.unk = nullptr;
+                    bool ok = false;
+                    {
+                        tt::UnwindUndo undo_u(node, [](void *x) { static_cast<tt::ComBoxNode<tt::IUnknown> *>(x)->release(); });
+                        ok = tt::com_addref_safe(node->ptr);
+                        undo_u.end();
+                    }
+                    tt::IUnknown *ptr = node->ptr;
+                    node->release();
+                    if (!ok) return E_FAIL;
+                    med->tymed = snap.tymed;
+                    med->hGlobal = ptr;
+                    med->pUnkForRelease = nullptr;
+                    return S_OK;
+                }
+                if (snap.tymed == 16u /* TYMED_GDI */) {
+                    GdiBox *box = snap.gdi;
+                    snap.gdi = nullptr;
+                    auto copy_img = TT_BUILTIN_FN("user32", CopyImage, HANDLE, HANDLE, UINT, int, int, UINT);
+                    HANDLE dup = copy_img && box && box->h ? copy_img(box->h, 0 /* IMAGE_BITMAP */, 0, 0, 0x2000u /* LR_CREATEDIBSECTION */) : nullptr;
+                    if (!dup && copy_img && box && box->h) dup = copy_img(box->h, 0, 0, 0, 0);
+                    if (box) box->release();
+                    if (!dup) return E_OUTOFMEMORY;
+                    med->tymed = 16u;
+                    med->hGlobal = dup;
+                    med->pUnkForRelease = nullptr;
+                    return S_OK;
+                }
+                if (snap.tymed == 64u /* TYMED_ENHMF */) {
+                    GdiBox *box = snap.gdi;
+                    snap.gdi = nullptr;
+                    auto copy_emf = TT_BUILTIN_FN("gdi32", CopyEnhMetaFileW, HANDLE, HANDLE, const WCHAR *);
+                    HANDLE dup = copy_emf && box && box->h ? copy_emf(box->h, nullptr) : nullptr;
+                    if (box) box->release();
+                    if (!dup) return E_OUTOFMEMORY;
+                    med->tymed = 64u;
+                    med->hGlobal = dup;
+                    med->pUnkForRelease = nullptr;
+                    return S_OK;
+                }
+            }
         }
         std::vector<uint8_t> out;
         if (!(fcopy.tymed & 1 /* TYMED_HGLOBAL */) || !has(fcopy.cfFormat)) return (HRESULT)0x80040064 /* DV_E_FORMATETC */;
@@ -1911,7 +2071,7 @@ public:
         bool found = false, oom = false;
         {
             tt::ScopedLock g(lock_);
-            for (const Extra &e : extra_) if (e.cf == fcopy.cfFormat) {
+            for (const Extra &e : extra_) if (e.cf == fcopy.cfFormat && e.tymed == 1u) {
                 if (!sh_vec_grow(out, e.data.size())) { oom = true; break; }
                 out.assign(e.data.begin(), e.data.end());
                 found = true;
@@ -1954,10 +2114,9 @@ public:
     {
         if (!fmt || !tt_shell::can_read(fmt, sizeof(*fmt))) return E_INVALIDARG;
         FORMATETC_s32 fcopy = *fmt;
-        if (!(fcopy.tymed & 1 /* TYMED_HGLOBAL */)) return S_FALSE;
-        if (has(fcopy.cfFormat)) return S_OK;
+        if ((fcopy.tymed & 1 /* TYMED_HGLOBAL */) && has(fcopy.cfFormat)) return S_OK;
         tt::ScopedLock g(lock_);
-        for (const Extra &e : extra_) if (e.cf == fcopy.cfFormat) return S_OK;
+        for (const Extra &e : extra_) if (e.cf == fcopy.cfFormat && (fcopy.tymed & e.tymed)) return S_OK;
         return S_FALSE;
     }
     HRESULT WINAPI GetCanonicalFormatEtc(FORMATETC_s32 *, FORMATETC_s32 *out) override
@@ -1968,31 +2127,80 @@ public:
     HRESULT WINAPI SetData(FORMATETC_s32 *fmt, STGMEDIUM_s32 *med, BOOL release) override
     {
         if (!fmt || !med || !tt_shell::can_read(fmt, sizeof(*fmt)) || !tt_shell::can_read(med, sizeof(*med))) return E_INVALIDARG;
+        SelfPin pin(this);
         FORMATETC_s32 fcopy = *fmt;
         STGMEDIUM_s32 mcopy = *med;
-        if (!release || mcopy.tymed != 1 /* TYMED_HGLOBAL */ || !(fcopy.tymed & 1)) return E_NOTIMPL;
-        auto relmed  = TT_BUILTIN_FN("ole32", ReleaseStgMedium, void, STGMEDIUM_s32 *);
-        const uint8_t *src = mcopy.hGlobal ? (const uint8_t *)tt_GlobalLock(mcopy.hGlobal) : nullptr;
-        if (!src) return E_INVALIDARG;
-        SIZE_T gsz = tt_GlobalSize(mcopy.hGlobal);
-        std::vector<uint8_t> data;
-        if (gsz > 0) {
-            if (!sh_vec_grow(data, gsz)) { tt_GlobalUnlock(mcopy.hGlobal); return E_OUTOFMEMORY; }
-            data.resize(gsz);
-            if (!tt_peek_copy(data.data(), src, gsz)) { tt_GlobalUnlock(mcopy.hGlobal); return E_INVALIDARG; }
+        /* Win11 26100 (shellns_590.c:148): CIDLDataObj::SetData requires fRelease == TRUE. */
+        if (!release) return E_NOTIMPL;
+        DWORD tm = mcopy.tymed;
+        if (!(fcopy.tymed & tm)) return (HRESULT)0x80040069 /* DV_E_TYMED */;
+        auto relmed = TT_BUILTIN_FN("ole32", ReleaseStgMedium, void, STGMEDIUM_s32 *);
+        Extra entry;
+        entry.cf = fcopy.cfFormat;
+        entry.tymed = tm;
+        if (tm == 1u /* TYMED_HGLOBAL */) {
+            const uint8_t *src = mcopy.hGlobal ? (const uint8_t *)tt_GlobalLock(mcopy.hGlobal) : nullptr;
+            if (!src) return E_INVALIDARG;
+            SIZE_T gsz = tt_GlobalSize(mcopy.hGlobal);
+            if (gsz > 0) {
+                if (!sh_vec_grow(entry.data, gsz)) { tt_GlobalUnlock(mcopy.hGlobal); return E_OUTOFMEMORY; }
+                entry.data.resize(gsz);
+                if (!tt_peek_copy(entry.data.data(), src, gsz)) { tt_GlobalUnlock(mcopy.hGlobal); return E_INVALIDARG; }
+            }
+            tt_GlobalUnlock(mcopy.hGlobal);
+        } else if (tm == 2u /* TYMED_FILE */) {
+            const WCHAR *fp = (const WCHAR *)mcopy.hGlobal;
+            size_t flen = 0;
+            if (!fp || !tt_peek_len(fp, &flen)) return E_INVALIDARG;
+            if (!tt::try_str_reset_resize(entry.file_name, flen)) return E_OUTOFMEMORY;
+            if (flen && !tt_peek_copy(entry.file_name.data(), fp, flen * sizeof(WCHAR))) return E_INVALIDARG;
+        } else if (tm == 4u /* TYMED_ISTREAM */ || tm == 8u /* TYMED_ISTORAGE */) {
+            auto *u = static_cast<tt::IUnknown *>(mcopy.hGlobal);
+            if (!u || !tt_probe_com_iface(u, tm == 4u ? 5u : 3u, true)) return E_INVALIDARG;
+            if (!tt::com_addref_safe(u)) return E_INVALIDARG;
+            entry.unk = tt::ComBoxNode<tt::IUnknown>::adopt(u);
+            if (!entry.unk) return E_OUTOFMEMORY;
+        } else if (tm == 16u /* TYMED_GDI */) {
+            auto get_ot = TT_BUILTIN_FN("gdi32", GetObjectType, DWORD, HANDLE);
+            auto copy_img = TT_BUILTIN_FN("user32", CopyImage, HANDLE, HANDLE, UINT, int, int, UINT);
+            if (!mcopy.hGlobal || (get_ot && get_ot(mcopy.hGlobal) != 7u /* OBJ_BITMAP */) || !copy_img)
+                return E_INVALIDARG;
+            HANDLE dup = copy_img(mcopy.hGlobal, 0 /* IMAGE_BITMAP */, 0, 0, 0x2000u /* LR_CREATEDIBSECTION */);
+            if (!dup) dup = copy_img(mcopy.hGlobal, 0, 0, 0, 0);
+            if (!dup) return E_OUTOFMEMORY;
+            entry.gdi = GdiBox::adopt(dup, tm);
+            if (!entry.gdi) return E_OUTOFMEMORY;
+        } else if (tm == 64u /* TYMED_ENHMF */) {
+            auto copy_emf = TT_BUILTIN_FN("gdi32", CopyEnhMetaFileW, HANDLE, HANDLE, const WCHAR *);
+            if (!mcopy.hGlobal || !copy_emf) return E_INVALIDARG;
+            HANDLE dup = copy_emf(mcopy.hGlobal, nullptr);
+            if (!dup) return E_INVALIDARG;
+            entry.gdi = GdiBox::adopt(dup, tm);
+            if (!entry.gdi) return E_OUTOFMEMORY;
+        } else {
+            return (HRESULT)0x80040069 /* DV_E_TYMED */;
         }
-        tt_GlobalUnlock(mcopy.hGlobal);
+        Extra old_slot;
+        bool has_old = false, oom = false;
         {
             tt::ScopedLock g(lock_);
             Extra *slot = nullptr;
-            for (Extra &e : extra_) if (e.cf == fcopy.cfFormat) slot = &e;
-            if (slot) slot->data = std::move(data);
-            else {
-                if (!sh_vec_grow(extra_, 1)) return E_OUTOFMEMORY;
-                extra_.push_back({ fcopy.cfFormat, std::move(data) });
+            for (Extra &e : extra_) if (e.cf == fcopy.cfFormat) { slot = &e; break; }
+            if (slot) {
+                old_slot = std::move(*slot);
+                has_old = true;
+                *slot = std::move(entry);
+            } else if (!sh_vec_grow(extra_, 1)) {
+                old_slot = std::move(entry);
+                has_old = true;
+                oom = true;
+            } else {
+                extra_.push_back(std::move(entry));
             }
         }
-        if (relmed) relmed(med);   /* it is ours now */
+        if (has_old) release_extra_resources(old_slot);
+        if (oom) return E_OUTOFMEMORY;
+        if (release && relmed) relmed(med);
         return S_OK;
     }
     HRESULT WINAPI EnumFormatEtc(DWORD dwDirection, IEnumFORMATETC_s32 **ppenum) override
@@ -2013,7 +2221,7 @@ public:
             for (const Extra &e : extra_)
                 if (std::find(own.begin(), own.end(), e.cf) == own.end()) {
                     if (!sh_vec_grow(all, 1)) return E_OUTOFMEMORY;
-                    f.cfFormat = e.cf; all.push_back(f);
+                    f.cfFormat = e.cf; f.tymed = e.tymed; all.push_back(f);
                 }
         }
         *ppenum = new (std::nothrow) StdEnumFormatEtc(std::move(all));

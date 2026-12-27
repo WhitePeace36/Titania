@@ -29,6 +29,7 @@ extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include "util/k32_alloc.h"
 #include "util/oleaut_decl.h"
 #include "util/sent_text.h"
+#include "util/str_conv.h"
 #include "util/try_alloc.h"
 #include <fcntl.h>
 #include <signal.h>
@@ -2181,21 +2182,120 @@ static DWORD WINAPI open_folder_thread(void *arg)
 
 static WINAPI HRESULT tt_SHOpenFolderAndSelectItems(const void *folder, UINT n, const void **items, DWORD flags)
 {
-    (void)items; (void)flags;
-    if (!folder) return E_INVALIDARG_;
-    WCHAR path[1024] = {};
+    if (!folder || !tt_shell::pidl_size(folder)) return E_INVALIDARG_;
+    if (n > 0) {
+        size_t bytes = 0;
+        if (!items || !tt::checked_mul((size_t)n, sizeof(void *), &bytes) || !tt_mem_readable(items, bytes))
+            return E_INVALIDARG_;
+    }
     auto gp = TT_BUILTIN_FN("shell32", SHGetPathFromIDListW, BOOL, const void *, WCHAR *);
-    std::u16string title = u"Explorer";
-    if (gp && gp(folder, path) && path[0]) {
-        std::u16string p((const char16_t *)path);
+    auto il_combine = TT_BUILTIN_FN("shell32", ILCombine, void *, const void *, const void *);
+    auto il_free = TT_BUILTIN_FN("shell32", ILFree, void, void *);
+    std::vector<std::u16string> selected_paths;
+    if (n > 0) {
+        if (!tt::try_vec_grow(selected_paths, std::min<size_t>((size_t)n, 64u))) return E_OUTOFMEMORY;
+        for (UINT i = 0; i < n; i++) {
+            void *child_raw = nullptr;
+            if (!tt_peek_ptr(items + i, &child_raw) || !child_raw || !tt_shell::pidl_size(child_raw))
+                return E_INVALIDARG_;
+            const void *child = child_raw;
+            if (il_combine && gp) {
+                void *full_pidl = il_combine(folder, child);
+                if (full_pidl) {
+                    std::unique_ptr<WCHAR[]> pbuf(new (std::nothrow) WCHAR[1024]());
+                    if (pbuf && gp(full_pidl, pbuf.get()) && pbuf[0]) {
+                        size_t next_sz = selected_paths.size() + 1;
+                        if (tt::try_vec_grow(selected_paths, next_sz))
+                            selected_paths.emplace_back((const char16_t *)pbuf.get());
+                    }
+                    if (il_free) il_free(full_pidl);
+                }
+            }
+        }
+    }
+    std::unique_ptr<WCHAR[]> path(new (std::nothrow) WCHAR[1024]());
+    std::u16string title = (flags & 2u /* OFASI_OPENDESKTOP */) ? u"Desktop" : u"Explorer";
+    if (path && gp && gp(folder, path.get()) && path[0]) {
+        std::u16string p((const char16_t *)path.get());
         while (p.size() > 3 && (p.back() == u'\\' || p.back() == u'/')) p.pop_back();
         if (n == 0) {
+            selected_paths.push_back(p);
             size_t sep = p.find_last_of(u"\\/");
             if (sep != std::u16string::npos && sep > 0) p.resize(sep);
             while (p.size() > 3 && (p.back() == u'\\' || p.back() == u'/')) p.pop_back();
         }
         size_t sep = p.find_last_of(u"\\/");
         title = (sep != std::u16string::npos && sep + 1 < p.size()) ? p.substr(sep + 1) : p;
+    }
+    /* When running on a live desktop session with a D-Bus session bus, ask org.freedesktop.FileManager1.ShowItems
+     * (never invoked in headless/sandbox tests where DBUS_SESSION_BUS_ADDRESS or WAYLAND_DISPLAY is unset). */
+    const char *dbus_addr = getenv("DBUS_SESSION_BUS_ADDRESS");
+    const char *wl_disp = getenv("WAYLAND_DISPLAY");
+    if (dbus_addr && *dbus_addr && wl_disp && *wl_disp && strncmp(wl_disp, "titania-none", 12) != 0 &&
+        !selected_paths.empty()) {
+        std::vector<std::string> uris;
+        for (const auto &wp : selected_paths) {
+            std::string u8 = tt_u16_to_utf8(wp);
+            char *up = !u8.empty() ? tt_win_to_unix(u8.c_str()) : nullptr;
+            if (up) {
+                std::string uri = "file://";
+                for (const char *c = up; *c; c++) {
+                    unsigned char ch = (unsigned char)*c;
+                    if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') ||
+                        ch == '/' || ch == '-' || ch == '_' || ch == '.' || ch == '~')
+                        uri.push_back((char)ch);
+                    else { char hex[4]; snprintf(hex, sizeof(hex), "%%%02X", ch); uri += hex; }
+                }
+                free(up);
+                uris.push_back(std::move(uri));
+            }
+        }
+        if (!uris.empty()) {
+            /* Best-effort detached gdbus/FileManager1 ShowItems call; fall through to CabinetWClass window. */
+            std::string arr = "[";
+            for (size_t i = 0; i < uris.size(); i++) {
+                if (i) arr += ",";
+                arr += "'"; arr += uris[i]; arr += "'";
+            }
+            arr += "]";
+            const char *argv[] = {
+                "gdbus", "call", "--session", "--dest", "org.freedesktop.FileManager1",
+                "--object-path", "/org/freedesktop/FileManager1",
+                "--method", "org.freedesktop.FileManager1.ShowItems", arr.c_str(), "", nullptr
+            };
+            posix_spawn_file_actions_t fa;
+            posix_spawnattr_t at;
+            if (posix_spawn_file_actions_init(&fa) == 0) {
+                posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0);
+                posix_spawn_file_actions_addopen(&fa, 1, "/dev/null", O_WRONLY, 0);
+                posix_spawn_file_actions_adddup2(&fa, 1, 2);
+                posix_spawn_file_actions_addclosefrom_np(&fa, 3);
+                if (posix_spawnattr_init(&at) == 0) {
+                    sigset_t none, def;
+                    sigemptyset(&none);
+                    sigemptyset(&def);
+                    sigaddset(&def, SIGPIPE);
+                    sigaddset(&def, SIGXFSZ);
+                    posix_spawnattr_setsigmask(&at, &none);
+                    posix_spawnattr_setsigdefault(&at, &def);
+                    posix_spawnattr_setflags(&at, POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
+                    pid_t pid = 0;
+                    int sr = posix_spawnp(&pid, "gdbus", &fa, &at, (char *const *)argv, environ);
+                    posix_spawnattr_destroy(&at);
+                    if (sr == 0 && pid > 0) {
+                        pthread_t t;
+                        pthread_attr_t pa;
+                        if (pthread_attr_init(&pa) == 0) {
+                            pthread_attr_setdetachstate(&pa, PTHREAD_CREATE_DETACHED);
+                            if (pthread_create(&t, &pa, reap, (void *)(intptr_t)pid) != 0)
+                                waitpid(pid, nullptr, WNOHANG);
+                            pthread_attr_destroy(&pa);
+                        }
+                    }
+                }
+                posix_spawn_file_actions_destroy(&fa);
+            }
+        }
     }
     auto ce = (HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *))tt_builtin_lookup("kernel32", "CreateEventW");
     auto ct = (HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *))tt_builtin_lookup("kernel32", "CreateThread");
@@ -7597,9 +7697,187 @@ struct EmptyShellEnum final : tt::IUnknown {
         return *pp ? S_OK : E_OUTOFMEMORY;
     }
 };
-struct ThreadUndoManager final : tt::IUnknown {
+struct IOleUndoManager_se_;
+struct IOleUndoUnit_se_ : tt::IUnknown {
+    virtual HRESULT WINAPI Do(IOleUndoManager_se_ *pUndoManager) = 0;
+    virtual HRESULT WINAPI GetDescription(WCHAR **pBstr) = 0;
+    virtual HRESULT WINAPI GetUnitType(GUID *pClsid, LONG *plID) = 0;
+    virtual HRESULT WINAPI OnNextAdd(void) = 0;
+};
+struct IOleParentUndoUnit_se_ : IOleUndoUnit_se_ {
+    virtual HRESULT WINAPI Open(IOleParentUndoUnit_se_ *pPUU) = 0;
+    virtual HRESULT WINAPI Close(IOleParentUndoUnit_se_ *pPUU, BOOL fCommit) = 0;
+    virtual HRESULT WINAPI Add(IOleUndoUnit_se_ *pUU) = 0;
+    virtual HRESULT WINAPI FindUnit(IOleUndoUnit_se_ *pUU) = 0;
+    virtual HRESULT WINAPI GetParentState(DWORD *pdwState) = 0;
+};
+struct IEnumOleUndoUnits_se_ : tt::IUnknown {
+    virtual HRESULT WINAPI Next(ULONG cElt, IOleUndoUnit_se_ **rgElt, ULONG *pcEltFetched) = 0;
+    virtual HRESULT WINAPI Skip(ULONG cElt) = 0;
+    virtual HRESULT WINAPI Reset(void) = 0;
+    virtual HRESULT WINAPI Clone(IEnumOleUndoUnits_se_ **ppEnum) = 0;
+};
+struct IOleUndoManager_se_ : tt::IUnknown {
+    virtual HRESULT WINAPI Open(IOleParentUndoUnit_se_ *pPUU) = 0;
+    virtual HRESULT WINAPI Close(IOleParentUndoUnit_se_ *pPUU, BOOL fCommit) = 0;
+    virtual HRESULT WINAPI Add(IOleUndoUnit_se_ *pUU) = 0;
+    virtual HRESULT WINAPI GetOpenParentState(DWORD *pdwState) = 0;
+    virtual HRESULT WINAPI DiscardFrom(IOleUndoUnit_se_ *pUU) = 0;
+    virtual HRESULT WINAPI UndoTo(IOleUndoUnit_se_ *pUU) = 0;
+    virtual HRESULT WINAPI RedoTo(IOleUndoUnit_se_ *pUU) = 0;
+    virtual HRESULT WINAPI EnumUndoable(IEnumOleUndoUnits_se_ **ppEnum) = 0;
+    virtual HRESULT WINAPI EnumRedoable(IEnumOleUndoUnits_se_ **ppEnum) = 0;
+    virtual HRESULT WINAPI GetLastUndoDescription(WCHAR **pBstr) = 0;
+    virtual HRESULT WINAPI GetLastRedoDescription(WCHAR **pBstr) = 0;
+    virtual HRESULT WINAPI Enable(BOOL fEnable) = 0;
+};
+
+struct UndoUnitsEnum final : IEnumOleUndoUnits_se_ {
+    using UnitNode = tt::ComBoxNode<IOleUndoUnit_se_>;
     LONG refs = 1;
-    BOOL enabled = TRUE;
+    std::vector<UnitNode *> items_;
+    size_t idx_ = 0;
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    explicit UndoUnitsEnum(std::vector<UnitNode *> items) : items_(std::move(items)) {}
+    ~UndoUnitsEnum()
+    {
+        for (auto *n : items_) if (n) n->release();
+        pthread_mutex_destroy(&mu_);
+    }
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
+        *ppv = nullptr;
+        const GUID *g = tt_refiid_ptr(riid);
+        if (!g || !tt_mem_readable(g, sizeof(GUID))) return E_INVALIDARG;
+        static constexpr GUID kIUnk = { 0, 0, 0, { 0xc0, 0, 0, 0, 0, 0, 0, 0x46 } };
+        static constexpr GUID kIID_Enum = { 0xb3e7c340, 0xef97, 0x11ce, { 0x9b, 0xc9, 0x00, 0xaa, 0x00, 0x60, 0x8e, 0x01 } };
+        if (*g == kIUnk || *g == kIID_Enum) { AddRef(); *ppv = this; return S_OK; }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI Next(ULONG cElt, IOleUndoUnit_se_ **rgElt, ULONG *pcEltFetched) override
+    {
+        if (pcEltFetched) {
+            if (!tt_mem_writable(pcEltFetched, sizeof(*pcEltFetched))) return E_POINTER;
+            *pcEltFetched = 0;
+        }
+        if (cElt > 1 && !pcEltFetched) return E_INVALIDARG;
+        if (cElt == 0) return S_OK;
+        size_t bytes = 0;
+        if (!rgElt || !tt::checked_mul((size_t)cElt, sizeof(*rgElt), &bytes) || !tt_mem_writable(rgElt, bytes))
+            return E_POINTER;
+        std::vector<UnitNode *> batch;
+        {
+            tt::ScopedLock lk(mu_);
+            size_t take = std::min<size_t>((size_t)cElt, items_.size() - idx_);
+            if (take && !tt::try_vec_grow(batch, take)) return E_OUTOFMEMORY;
+            for (size_t i = 0; i < take; i++) {
+                UnitNode *n = items_[idx_ + i];
+                if (n) n->pin();
+                batch.push_back(n);
+            }
+            idx_ += take;
+        }
+        auto rel_batch = [](void *x) {
+            auto *v = static_cast<std::vector<UnitNode *> *>(x);
+            for (auto *&n : *v) { auto *p = n; n = nullptr; if (p) p->release(); }
+        };
+        tt::UnwindUndo b_undo(&batch, rel_batch);
+        ULONG got = 0;
+        for (size_t i = 0; i < batch.size(); i++) {
+            IOleUndoUnit_se_ *u = batch[i] ? batch[i]->ptr : nullptr;
+            if (!u || !tt::com_addref_safe(u)) {
+                for (ULONG j = 0; j < got; j++) {
+                    IOleUndoUnit_se_ *prev = batch[j] ? batch[j]->ptr : nullptr;
+                    if (prev) tt::com_release_safe(prev);
+                }
+                b_undo.end();
+                rel_batch(&batch);
+                return E_FAIL;
+            }
+            if (!tt_poke(rgElt + i, u)) {
+                tt::com_release_safe(u);
+                for (ULONG j = 0; j < got; j++) {
+                    IOleUndoUnit_se_ *prev = batch[j] ? batch[j]->ptr : nullptr;
+                    if (prev) tt::com_release_safe(prev);
+                }
+                b_undo.end();
+                rel_batch(&batch);
+                return E_POINTER;
+            }
+            got++;
+        }
+        b_undo.end();
+        rel_batch(&batch);
+        if (pcEltFetched) tt_poke(pcEltFetched, got);
+        return got == cElt ? S_OK : S_FALSE;
+    }
+    HRESULT WINAPI Skip(ULONG cElt) override
+    {
+        tt::ScopedLock lk(mu_);
+        size_t rem = items_.size() - idx_;
+        if (cElt <= rem) { idx_ += cElt; return S_OK; }
+        idx_ = items_.size();
+        return S_FALSE;
+    }
+    HRESULT WINAPI Reset(void) override
+    {
+        tt::ScopedLock lk(mu_);
+        idx_ = 0;
+        return S_OK;
+    }
+    HRESULT WINAPI Clone(IEnumOleUndoUnits_se_ **ppEnum) override
+    {
+        if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(*ppEnum))) return E_POINTER;
+        *ppEnum = nullptr;
+        std::vector<UnitNode *> copy;
+        size_t cur_idx = 0;
+        {
+            tt::ScopedLock lk(mu_);
+            if (!items_.empty() && !tt::try_vec_grow(copy, items_.size())) return E_OUTOFMEMORY;
+            for (UnitNode *n : items_) {
+                if (n) n->pin();
+                copy.push_back(n);
+            }
+            cur_idx = idx_;
+        }
+        auto *cl = new (std::nothrow) UndoUnitsEnum(std::move(copy));
+        if (!cl) {
+            for (auto *n : copy) if (n) n->release();
+            return E_OUTOFMEMORY;
+        }
+        cl->idx_ = cur_idx;
+        *ppEnum = cl;
+        return S_OK;
+    }
+};
+
+struct ThreadUndoManager final : IOleUndoManager_se_ {
+    using UnitNode = tt::ComBoxNode<IOleUndoUnit_se_>;
+    using ParentNode = tt::ComBoxNode<IOleParentUndoUnit_se_>;
+    LONG refs = 1;
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    BOOL enabled_ = TRUE;
+    enum State { Base = 0, Undoing = 1, Redoing = 2 };
+    State state_ = Base;
+    std::vector<UnitNode *> undo_;
+    std::vector<UnitNode *> redo_;
+    std::vector<ParentNode *> open_;
+
+    ~ThreadUndoManager()
+    {
+        for (auto *n : open_) if (n) n->release();
+        for (auto *n : undo_) if (n) n->release();
+        for (auto *n : redo_) if (n) n->release();
+        pthread_mutex_destroy(&mu_);
+    }
+    static void release_nodes(std::vector<UnitNode *> &v)
+    {
+        for (auto *&n : v) { auto *p = n; n = nullptr; if (p) p->release(); }
+        v.clear();
+    }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
@@ -7613,23 +7891,306 @@ struct ThreadUndoManager final : tt::IUnknown {
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
-    virtual HRESULT WINAPI Open(void *) { return S_OK; }
-    virtual HRESULT WINAPI Close(void *, BOOL) { return S_OK; }
-    virtual HRESULT WINAPI Add(void *) { return S_OK; }
-    virtual HRESULT WINAPI GetOpenParentState(DWORD *p) { if (!p || !tt_mem_writable(p, sizeof *p)) return E_POINTER; *p = 0; return S_FALSE; }
-    virtual HRESULT WINAPI DiscardFrom(void *) { return S_OK; }
-    virtual HRESULT WINAPI UndoTo(void *) { return S_OK; }
-    virtual HRESULT WINAPI RedoTo(void *) { return S_OK; }
-    virtual HRESULT WINAPI EnumUndoable(void **pp) {
-        if (!pp || !tt_mem_writable(pp, sizeof *pp)) return E_POINTER;
-        static constexpr GUID kIID_Enum = { 0xb3e7c340, 0xef97, 0x11ce, { 0x9b, 0xc9, 0x00, 0xaa, 0x00, 0x60, 0x8e, 0x01 } };
-        *pp = new (std::nothrow) EmptyShellEnum(kIID_Enum);
-        return *pp ? S_OK : E_OUTOFMEMORY;
+    HRESULT WINAPI Open(IOleParentUndoUnit_se_ *pPUU) override
+    {
+        if (!pPUU || !tt_probe_com_slots(pPUU, { 1, 2, 7, 8, 9, 11 }, false)) return E_INVALIDARG;
+        tt::CallRefs self_refs;
+        AddRef();
+        self_refs.hold(this);
+        ParentNode *outer = nullptr;
+        {
+            tt::ScopedLock lk(mu_);
+            if (!enabled_) return S_OK;
+            if (!open_.empty()) {
+                outer = open_.back();
+                outer->pin();
+            }
+        }
+        if (outer) {
+            self_refs.hold(outer, [](void *x) { static_cast<ParentNode *>(x)->release(); });
+            tt::AppCall app;
+            return outer->ptr->Open(pPUU);
+        }
+        if (!tt::com_addref_safe(pPUU)) return E_INVALIDARG;
+        ParentNode *node = ParentNode::adopt(pPUU);
+        if (!node) return E_OUTOFMEMORY;
+        bool oom = false;
+        {
+            tt::ScopedLock lk(mu_);
+            if (!enabled_) {
+                /* released off-lock below */
+            } else if (!open_.empty()) {
+                outer = open_.back();
+                outer->pin();
+            } else if (!tt::try_vec_grow(open_, open_.size() + 1)) {
+                oom = true;
+            } else {
+                open_.push_back(node);
+                return S_OK;
+            }
+        }
+        node->release();
+        if (oom) return E_OUTOFMEMORY;
+        if (outer) {
+            self_refs.hold(outer, [](void *x) { static_cast<ParentNode *>(x)->release(); });
+            tt::AppCall app;
+            return outer->ptr->Open(pPUU);
+        }
+        return S_OK;
     }
-    virtual HRESULT WINAPI EnumRedoable(void **pp) { return EnumUndoable(pp); }
-    virtual HRESULT WINAPI GetLastUndoDescription(WCHAR **p) { if (!p || !tt_mem_writable(p, sizeof *p)) return E_POINTER; *p = nullptr; return E_FAIL; }
-    virtual HRESULT WINAPI GetLastRedoDescription(WCHAR **p) { if (!p || !tt_mem_writable(p, sizeof *p)) return E_POINTER; *p = nullptr; return E_FAIL; }
-    virtual HRESULT WINAPI Enable(BOOL e) { enabled = e ? TRUE : FALSE; return S_OK; }
+    HRESULT WINAPI Close(IOleParentUndoUnit_se_ *pPUU, BOOL fCommit) override
+    {
+        if (!pPUU || !tt_probe_com_slots(pPUU, { 1, 2, 8 }, false)) return E_INVALIDARG;
+        tt::CallRefs self_refs;
+        AddRef();
+        self_refs.hold(this);
+        ParentNode *top = nullptr;
+        bool is_top = false;
+        {
+            tt::ScopedLock lk(mu_);
+            if (!enabled_) return S_OK;
+            if (open_.empty()) return E_INVALIDARG;
+            top = open_.back();
+            is_top = (top->ptr == pPUU);
+            if (is_top) open_.pop_back();
+            else top->pin();
+        }
+        self_refs.hold(top, [](void *x) { static_cast<ParentNode *>(x)->release(); });
+        if (!is_top) {
+            tt::AppCall app;
+            return top->ptr->Close(pPUU, fCommit);
+        }
+        if (!fCommit) return S_OK;
+        return Add(top->ptr);
+    }
+    HRESULT WINAPI Add(IOleUndoUnit_se_ *pUU) override
+    {
+        if (!pUU || !tt_probe_com_slots(pUU, { 1, 2, 3, 4 }, false)) return E_INVALIDARG;
+        tt::CallRefs self_refs;
+        AddRef();
+        self_refs.hold(this);
+        ParentNode *par = nullptr;
+        {
+            tt::ScopedLock lk(mu_);
+            if (!enabled_) return S_OK;
+            if (!open_.empty()) {
+                par = open_.back();
+                par->pin();
+            }
+        }
+        if (par) {
+            self_refs.hold(par, [](void *x) { static_cast<ParentNode *>(x)->release(); });
+            tt::AppCall app;
+            return par->ptr->Add(pUU);
+        }
+        if (!tt::com_addref_safe(pUU)) return E_INVALIDARG;
+        UnitNode *node = UnitNode::adopt(pUU);
+        if (!node) return E_OUTOFMEMORY;
+        UnitNode *prev_top = nullptr;
+        std::vector<UnitNode *> to_drop;
+        bool oom = false, disabled = false;
+        {
+            tt::ScopedLock lk(mu_);
+            if (!enabled_) {
+                disabled = true;
+            } else if (!open_.empty()) {
+                par = open_.back();
+                par->pin();
+            } else {
+                auto &dst = (state_ == Undoing) ? redo_ : undo_;
+                if (!tt::try_vec_grow(dst, dst.size() + 1)) {
+                    oom = true;
+                } else {
+                    if (!dst.empty()) {
+                        prev_top = dst.back();
+                        prev_top->pin();
+                    }
+                    if (state_ == Base) to_drop.swap(redo_);
+                    dst.push_back(node);
+                    node = nullptr;
+                }
+            }
+        }
+        if (node) node->release();
+        if (oom) return E_OUTOFMEMORY;
+        if (disabled) return S_OK;
+        if (par) {
+            self_refs.hold(par, [](void *x) { static_cast<ParentNode *>(x)->release(); });
+            tt::AppCall app;
+            return par->ptr->Add(pUU);
+        }
+        if (prev_top)
+            self_refs.hold(prev_top, [](void *x) { static_cast<UnitNode *>(x)->release(); });
+        release_nodes(to_drop);
+        if (prev_top && tt_probe_com_slots(prev_top->ptr, { 6 }, false)) {
+            tt::AppCall app;
+            prev_top->ptr->OnNextAdd();
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI GetOpenParentState(DWORD *pdwState) override
+    {
+        if (!pdwState || !tt_mem_writable(pdwState, sizeof(*pdwState))) return E_POINTER;
+        tt::CallRefs self_refs;
+        AddRef();
+        self_refs.hold(this);
+        ParentNode *par = nullptr;
+        int mode = 0; /* 1=disabled, 2=none open, 3=parent open */
+        {
+            tt::ScopedLock lk(mu_);
+            if (!enabled_) mode = 1;
+            else if (open_.empty()) mode = 2;
+            else { mode = 3; par = open_.back(); par->pin(); }
+        }
+        if (mode == 1) { *pdwState = 1u /* UAS_NOPARENTENABLE */; return S_OK; }
+        if (mode == 2) { *pdwState = 0; return S_FALSE; }
+        self_refs.hold(par, [](void *x) { static_cast<ParentNode *>(x)->release(); });
+        if (!tt_probe_com_slots(par->ptr, { 11 }, false)) { *pdwState = 0; return S_OK; }
+        tt::AppCall app;
+        return par->ptr->GetParentState(pdwState);
+    }
+    HRESULT WINAPI DiscardFrom(IOleUndoUnit_se_ *pUU) override
+    {
+        std::vector<UnitNode *> drop1, drop2;
+        bool oom = false;
+        {
+            tt::ScopedLock lk(mu_);
+            if (!open_.empty()) return (HRESULT)0x8000FFFFu /* E_UNEXPECTED */;
+            if (!pUU) {
+                drop1.swap(undo_);
+                drop2.swap(redo_);
+            } else {
+                auto find_and_trim = [&](std::vector<UnitNode *> &stk, std::vector<UnitNode *> &out) -> bool {
+                    for (size_t i = 0; i < stk.size(); i++) {
+                        if (stk[i] && stk[i]->ptr == pUU) {
+                            if (!tt::try_vec_grow(out, i + 1)) { oom = true; return false; }
+                            out.assign(stk.begin(), stk.begin() + (ptrdiff_t)(i + 1));
+                            stk.erase(stk.begin(), stk.begin() + (ptrdiff_t)(i + 1));
+                            return true;
+                        }
+                    }
+                    return false;
+                };
+                if (!find_and_trim(undo_, drop1) && !oom && !find_and_trim(redo_, drop2) && !oom)
+                    return E_INVALIDARG;
+                if (oom) return E_OUTOFMEMORY;
+            }
+        }
+        tt::UnwindUndo u2(&drop2, [](void *x) { release_nodes(*static_cast<std::vector<UnitNode *> *>(x)); });
+        release_nodes(drop1);
+        u2.end();
+        release_nodes(drop2);
+        return S_OK;
+    }
+    HRESULT do_stack(IOleUndoUnit_se_ *target, bool is_redo)
+    {
+        tt::CallRefs self_refs;
+        AddRef();
+        self_refs.hold(this);
+        std::vector<UnitNode *> run;
+        {
+            tt::ScopedLock lk(mu_);
+            if (!open_.empty() || state_ != Base) return (HRESULT)0x8000FFFFu /* E_UNEXPECTED */;
+            auto &stk = is_redo ? redo_ : undo_;
+            if (stk.empty()) return target ? E_INVALIDARG : S_OK;
+            size_t stop = stk.size() - 1;
+            if (target) {
+                bool found = false;
+                for (size_t i = stk.size(); i-- > 0;) {
+                    if (stk[i] && stk[i]->ptr == target) { stop = i; found = true; break; }
+                }
+                if (!found) return E_INVALIDARG;
+            }
+            size_t cnt = stk.size() - stop;
+            if (!tt::try_vec_grow(run, cnt)) return E_OUTOFMEMORY;
+            while (stk.size() > stop) {
+                run.push_back(stk.back());
+                stk.pop_back();
+            }
+            state_ = is_redo ? Redoing : Undoing;
+        }
+        struct DoCleanup {
+            ThreadUndoManager *self;
+            std::vector<UnitNode *> *run;
+        } dc{ this, &run };
+        auto cleanup = [](void *x) {
+            auto *c = static_cast<DoCleanup *>(x);
+            { tt::ScopedLock lk(c->self->mu_); c->self->state_ = Base; }
+            for (auto *&n : *c->run) { auto *p = n; n = nullptr; if (p) p->release(); }
+        };
+        tt::UnwindUndo st_undo(&dc, cleanup);
+        HRESULT hr = S_OK;
+        for (size_t i = 0; i < run.size(); i++) {
+            UnitNode *n = run[i];
+            if (hr >= 0 && n && tt_probe_com_slots(n->ptr, { 3 }, false)) {
+                tt::AppCall app;
+                hr = n->ptr->Do(this);
+            }
+            run[i] = nullptr;
+            if (n) n->release();
+        }
+        st_undo.end();
+        { tt::ScopedLock lk(mu_); state_ = Base; }
+        return hr;
+    }
+    HRESULT WINAPI UndoTo(IOleUndoUnit_se_ *pUU) override { return do_stack(pUU, false); }
+    HRESULT WINAPI RedoTo(IOleUndoUnit_se_ *pUU) override { return do_stack(pUU, true); }
+    HRESULT make_enum(bool is_redo, IEnumOleUndoUnits_se_ **pp)
+    {
+        if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER;
+        *pp = nullptr;
+        std::vector<UnitNode *> snap;
+        {
+            tt::ScopedLock lk(mu_);
+            const auto &stk = is_redo ? redo_ : undo_;
+            if (!stk.empty() && !tt::try_vec_grow(snap, stk.size())) return E_OUTOFMEMORY;
+            /* OLE Undo enumerators yield most-recent (top of stack) first */
+            for (size_t i = stk.size(); i-- > 0;) {
+                UnitNode *n = stk[i];
+                if (n) n->pin();
+                snap.push_back(n);
+            }
+        }
+        auto *en = new (std::nothrow) UndoUnitsEnum(std::move(snap));
+        if (!en) {
+            release_nodes(snap);
+            return E_OUTOFMEMORY;
+        }
+        *pp = en;
+        return S_OK;
+    }
+    HRESULT WINAPI EnumUndoable(IEnumOleUndoUnits_se_ **pp) override { return make_enum(false, pp); }
+    HRESULT WINAPI EnumRedoable(IEnumOleUndoUnits_se_ **pp) override { return make_enum(true, pp); }
+    HRESULT last_desc(bool is_redo, WCHAR **p)
+    {
+        if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER;
+        *p = nullptr;
+        tt::CallRefs self_refs;
+        AddRef();
+        self_refs.hold(this);
+        UnitNode *top = nullptr;
+        {
+            tt::ScopedLock lk(mu_);
+            const auto &stk = is_redo ? redo_ : undo_;
+            if (stk.empty()) return E_FAIL;
+            top = stk.back();
+            if (top) top->pin();
+        }
+        if (!top) return E_FAIL;
+        self_refs.hold(top, [](void *x) { static_cast<UnitNode *>(x)->release(); });
+        if (!tt_probe_com_slots(top->ptr, { 4 }, false)) return E_FAIL;
+        tt::AppCall app;
+        return top->ptr->GetDescription(p);
+    }
+    HRESULT WINAPI GetLastUndoDescription(WCHAR **p) override { return last_desc(false, p); }
+    HRESULT WINAPI GetLastRedoDescription(WCHAR **p) override { return last_desc(true, p); }
+    HRESULT WINAPI Enable(BOOL e) override
+    {
+        tt::ScopedLock lk(mu_);
+        if (!open_.empty()) return (HRESULT)0x8000FFFFu /* E_UNEXPECTED */;
+        enabled_ = e ? TRUE : FALSE;
+        return S_OK;
+    }
 };
 }
 static WINAPI HRESULT tt_SHCreateCategoryEnum(const void *, DWORD, const GUID *riid, void **ppv)

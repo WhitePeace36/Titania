@@ -146,15 +146,15 @@ enum : DWORD { EFFECT_COPY = 1, EFFECT_MOVE = 2, EFFECT_LINK = 4 };
 enum : DWORD { CAN_COPY = 1, CAN_MOVE = 2, CAN_DELETE = 0x20, HAS_PROPERTIES = 0x40 };   /* SFGAO_* */
 constexpr WORD CF_HDROP_ = 15;
 
-/* the verbs with Windows' own command ids, and the DFM_CMD_* a callback knows them by */
-struct Verb { UINT id; const char *name; const char16_t *text; WPARAM dfm; };
+/* the verbs with Windows' own command ids, help descriptions, and the DFM_CMD_* a callback knows them by */
+struct Verb { UINT id; const char *name; const char16_t *text; const char *help; WPARAM dfm; };
 const Verb verbs[] = {
-    { ID_OPEN, "open", u"&Open", 0 },
-    { ID_CUT, "cut", u"Cu&t", (WPARAM)-2 },
-    { ID_COPY, "copy", u"&Copy", (WPARAM)-3 },
-    { ID_PASTE, "paste", u"&Paste", (WPARAM)-7 },
-    { ID_DELETE, "delete", u"&Delete", (WPARAM)-1 },
-    { ID_PROPERTIES, "properties", u"P&roperties", (WPARAM)-5 },
+    { ID_OPEN, "open", u"&Open", "Opens the selected item.", 0 },
+    { ID_CUT, "cut", u"Cu&t", "Removes the selected items and copies them onto the Clipboard.", (WPARAM)-2 },
+    { ID_COPY, "copy", u"&Copy", "Copies the selected items to the Clipboard.", (WPARAM)-3 },
+    { ID_PASTE, "paste", u"&Paste", "Inserts the items you have copied or cut into the selected location.", (WPARAM)-7 },
+    { ID_DELETE, "delete", u"&Delete", "Deletes the selected items.", (WPARAM)-1 },
+    { ID_PROPERTIES, "properties", u"P&roperties", "Displays the properties of the selected items.", (WPARAM)-5 },
 };
 const Verb *verb_of(UINT_PTR id)
 {
@@ -171,15 +171,36 @@ WORD drop_effect_format()
 
 class ContextMenu final : public tt::Com<ContextMenu, IContextMenu3_> {
     HWND hwnd_;
-    IShellFolder_s32 *psf_;
+    tt::ComBoxNode<IShellFolder_s32> *psf_ = nullptr;
     Pidl folder_;               /* empty = ask psf_ */
     std::vector<Pidl> items_;
     LPFNDFMCALLBACK_ cb_fn_;
     IContextMenuCB_ *cb_obj_;
-    IDataObject_s32 *data_ = nullptr;   /* the items', for the callback */
+    tt::ComBoxNode<IDataObject_s32> *data_ = nullptr;   /* the items', for the callback */
     UINT cb_count_ = 0;                 /* commands the callback added */
-    pthread_mutex_t site_mu_ = PTHREAD_MUTEX_INITIALIZER;
+    mutable pthread_mutex_t site_mu_ = PTHREAD_MUTEX_INITIALIZER;
     tt::ComBoxNode<tt::IUnknown> *site_ = nullptr;
+
+    tt::ComBoxNode<IShellFolder_s32> *pin_psf() const
+    {
+        tt::ScopedLock l(site_mu_);
+        if (psf_) psf_->pin();
+        return psf_;
+    }
+    tt::ComBoxNode<IDataObject_s32> *pin_data() const
+    {
+        tt::ScopedLock l(site_mu_);
+        if (data_) data_->pin();
+        return data_;
+    }
+    Pidl snapshot_folder() const
+    {
+        tt::ScopedLock l(site_mu_);
+        Pidl out;
+        if (!folder_.empty() && tt::try_vec_grow(out, folder_.size()))
+            out.assign(folder_.begin(), folder_.end());
+        return out;
+    }
 
     struct SelfPin {
         static ContextMenu *pin_add(ContextMenu *p) { p->AddRef(); return p; }
@@ -195,7 +216,47 @@ class ContextMenu final : public tt::Com<ContextMenu, IContextMenu3_> {
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return o->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return o->AddRef(); }
         ULONG WINAPI Release() override { return o->Release(); }
-        HRESULT WINAPI Initialize(const void *, IDataObject_s32 *, HANDLE) override { return E_NOTIMPL; }
+        HRESULT WINAPI Initialize(const void *pidlFolder, IDataObject_s32 *data, HANDLE) override
+        {
+            SelfPin pin(o);
+            Pidl dir;
+            if (pidlFolder) {
+                dir = tt_shell::pidl_copy(pidlFolder);
+                if (dir.empty()) return E_INVALIDARG;
+            }
+            tt::ComBoxNode<IDataObject_s32> *next_data = nullptr;
+            if (data) {
+                if (!tt_probe_com_iface(data, 3, true)) return E_INVALIDARG;
+                if (!tt::com_addref_safe(data)) return E_INVALIDARG;
+                next_data = tt::ComBoxNode<IDataObject_s32>::adopt(data);
+                if (!next_data) return E_OUTOFMEMORY;
+            }
+            tt::ComBoxNode<IShellFolder_s32> *next_sf = nullptr;
+            if (!dir.empty()) {
+                IShellFolder_s32 *raw_sf = tt_shell::new_folder(dir);
+                if (!raw_sf) {
+                    if (next_data) next_data->release();
+                    return E_OUTOFMEMORY;
+                }
+                next_sf = tt::ComBoxNode<IShellFolder_s32>::adopt(raw_sf);
+                if (!next_sf) {
+                    if (next_data) next_data->release();
+                    return E_OUTOFMEMORY;
+                }
+            }
+            tt::ComBoxNode<IDataObject_s32> *old_data = nullptr;
+            tt::ComBoxNode<IShellFolder_s32> *old_sf = nullptr;
+            {
+                tt::ScopedLock l(o->site_mu_);
+                if (!dir.empty()) o->folder_ = std::move(dir);
+                if (next_sf) { old_sf = o->psf_; o->psf_ = next_sf; }
+                old_data = o->data_;
+                o->data_ = next_data;
+            }
+            if (old_data) old_data->release();
+            if (old_sf) old_sf->release();
+            return S_OK;
+        }
     } ext_init_;
     struct Site final : IObjectWithSite_ {
         ContextMenu *o;
@@ -263,18 +324,20 @@ class ContextMenu final : public tt::Com<ContextMenu, IContextMenu3_> {
 
 public:
     ContextMenu(HWND hwnd, IShellFolder_s32 *psf, Pidl folder, std::vector<Pidl> items, LPFNDFMCALLBACK_ fn, IContextMenuCB_ *cb)
-        : hwnd_(hwnd), psf_(psf), folder_(std::move(folder)), items_(std::move(items)), cb_fn_(fn), cb_obj_(cb)
+        : hwnd_(hwnd), folder_(std::move(folder)), items_(std::move(items)), cb_fn_(fn), cb_obj_(cb)
     {
         ext_init_.o = object_site_.o = cb_tearoff_.o = this;
-        if (!psf_ && !folder_.empty()) psf_ = tt_shell::new_folder(folder_);
-        else if (psf_) tt::com_addref_safe(psf_);
-        if (cb_obj_) tt::com_addref_safe(cb_obj_);
+        IShellFolder_s32 *owned_sf = nullptr;
+        if (!psf && !folder_.empty()) owned_sf = tt_shell::new_folder(folder_);
+        else if (psf && tt::com_addref_safe(psf)) owned_sf = psf;
+        psf_ = tt::ComBoxNode<IShellFolder_s32>::adopt(owned_sf);
+        if (cb_obj_ && !tt::com_addref_safe(cb_obj_)) cb_obj_ = nullptr;
     }
     ~ContextMenu()
     {
         if (site_) site_->release();
-        tt::com_release_safe(data_);
-        tt::com_release_safe(psf_);
+        if (data_) data_->release();
+        if (psf_) psf_->release();
         tt::com_release_safe(cb_obj_);
         pthread_mutex_destroy(&site_mu_);
     }
@@ -393,36 +456,110 @@ public:
 
     HRESULT WINAPI GetCommandString(UINT_PTR id, UINT type, UINT *, char *name, UINT size) override
     {
-        const Verb *v = verb_of(id);
-        const bool wide = type & 4 /* GCS_UNICODE */;
-        switch (type & ~4u) {
-        case 2 /* GCS_VALIDATE */: return v ? S_OK : S_FALSE;
-        case 0 /* GCS_VERB */: break;
-        default: return E_NOTIMPL;   /* help texts */
+        const bool wide = (type & 4u /* GCS_UNICODE */) != 0;
+        const UINT base_type = type & ~4u;
+        if (cb() && id >= ID_CALLBACK && id - ID_CALLBACK < cb_count_) {
+            SelfPin pin(this);
+            UINT dfm_msg = 0;
+            if (base_type == 1 /* GCS_HELPTEXT */) dfm_msg = wide ? 11u /* DFM_GETHELPTEXTW */ : 5u /* DFM_GETHELPTEXT */;
+            else if (base_type == 0 /* GCS_VERB */) dfm_msg = wide ? 14u /* DFM_GETVERBW */ : 15u /* DFM_GETVERBA */;
+            if (dfm_msg) {
+                if (!name || size == 0) return E_INVALIDARG;
+                UINT cch = size > 0xFFFFu ? 0xFFFFu : size;
+                HRESULT hr = ask(dfm_msg, ((WPARAM)cch << 16) | (WPARAM)((id - ID_CALLBACK) & 0xFFFFu), (LPARAM)name);
+                if (hr != E_NOTIMPL) return hr;
+            }
         }
-        size_t n = v ? strlen(v->name) + 1 : 0, unit = wide ? 2 : 1;
-        if (!v || !name || size < n || !tt_shell::can_write(name, n * unit)) return E_INVALIDARG;
-        for (size_t i = 0; i < n; i++)
-            if (wide) ((WCHAR *)name)[i] = (unsigned char)v->name[i];
-            else name[i] = v->name[i];
+        const Verb *v = verb_of(id);
+        const char *src = nullptr;
+        switch (base_type) {
+        case 2 /* GCS_VALIDATE */: return v ? S_OK : S_FALSE;
+        case 0 /* GCS_VERB */:     src = v ? v->name : nullptr; break;
+        case 1 /* GCS_HELPTEXT */: src = v ? v->help : nullptr; break;
+        default: return E_NOTIMPL;
+        }
+        if (!src || !name || size == 0) return E_INVALIDARG;
+        size_t slen = strlen(src), unit = wide ? 2 : 1;
+        size_t copy_n = (base_type == 1) ? std::min<size_t>(slen, (size_t)size - 1) : slen;
+        if (base_type == 0 && (size_t)size < slen + 1) return E_INVALIDARG;
+        size_t bytes = 0;
+        if (!tt::checked_mul(copy_n + 1, unit, &bytes) || !tt_shell::can_write(name, bytes)) return E_INVALIDARG;
+        for (size_t i = 0; i < copy_n; i++) {
+            if (wide) ((WCHAR *)name)[i] = (unsigned char)src[i];
+            else name[i] = src[i];
+        }
+        if (wide) ((WCHAR *)name)[copy_n] = 0;
+        else name[copy_n] = 0;
         return S_OK;
     }
-    HRESULT WINAPI HandleMenuMsg(UINT, WPARAM, LPARAM) override { return E_NOTIMPL; }
-    HRESULT WINAPI HandleMenuMsg2(UINT, WPARAM, LPARAM, LRESULT *) override { return E_NOTIMPL; }
+    HRESULT WINAPI HandleMenuMsg(UINT msg, WPARAM wp, LPARAM lp) override
+    {
+        return HandleMenuMsg2(msg, wp, lp, nullptr);
+    }
+    HRESULT WINAPI HandleMenuMsg2(UINT msg, WPARAM wp, LPARAM lp, LRESULT *pres) override
+    {
+        if (pres) {
+            if (!tt_shell::can_write(pres, sizeof(*pres))) return E_POINTER;
+            *pres = 0;
+        }
+        if (msg != 0x0117u /* WM_INITMENUPOPUP */ && msg != 0x002Bu /* WM_DRAWITEM */ &&
+            msg != 0x002Cu /* WM_MEASUREITEM */ && msg != 0x0120u /* WM_MENUCHAR */)
+            return E_NOTIMPL;
+        if (cb()) {
+            SelfPin pin(this);
+            HRESULT hr = ask(msg, wp, lp);
+            if (hr != E_NOTIMPL) return hr;
+        }
+        return S_OK;
+    }
 
 private:
     bool cb() const { return cb_fn_ || cb_obj_; }
     HRESULT ask(UINT msg, WPARAM w, LPARAM l)
     {
-        if (!data_ && !items_.empty()) data_ = data_object(hwnd_);
-        if (cb_fn_) {
-            if (!tt_code_callable((const void *)cb_fn_)) return E_INVALIDARG;
-            tt::AppCall app;
-            return cb_fn_(psf_, hwnd_, data_, msg, w, l);
+        tt::ComBoxNode<IDataObject_s32> *d = pin_data();
+        if (!d && !items_.empty()) {
+            IDataObject_s32 *raw = data_object(hwnd_);
+            tt::ComBoxNode<IDataObject_s32> *created = tt::ComBoxNode<IDataObject_s32>::adopt(raw);
+            if (created) {
+                tt::ComBoxNode<IDataObject_s32> *discard = nullptr;
+                {
+                    tt::ScopedLock lk(site_mu_);
+                    if (!data_) {
+                        data_ = created;
+                        data_->pin();
+                        d = data_;
+                    } else {
+                        d = data_;
+                        d->pin();
+                        discard = created;
+                    }
+                }
+                if (discard) discard->release();
+            }
         }
-        if (!cb_obj_ || !tt_probe_com_slots(cb_obj_, { 3 }, false)) return E_INVALIDARG;
-        tt::AppCall app;
-        return cb_obj_->CallBack(psf_, hwnd_, data_, msg, w, l);
+        tt::ComBoxNode<IShellFolder_s32> *sf = pin_psf();
+        HRESULT hr = E_INVALIDARG;
+        {
+            tt::UnwindUndo undo_d(d, [](void *x) { if (x) static_cast<tt::ComBoxNode<IDataObject_s32> *>(x)->release(); });
+            tt::UnwindUndo undo_sf(sf, [](void *x) { if (x) static_cast<tt::ComBoxNode<IShellFolder_s32> *>(x)->release(); });
+            IShellFolder_s32 *sfp = sf ? sf->ptr : nullptr;
+            IDataObject_s32 *dp = d ? d->ptr : nullptr;
+            if (cb_fn_) {
+                if (tt_code_callable((const void *)cb_fn_)) {
+                    tt::AppCall app;
+                    hr = cb_fn_(sfp, hwnd_, dp, msg, w, l);
+                }
+            } else if (cb_obj_ && tt_probe_com_slots(cb_obj_, { 3 }, false)) {
+                tt::AppCall app;
+                hr = cb_obj_->CallBack(sfp, hwnd_, dp, msg, w, l);
+            }
+            undo_sf.end();
+            undo_d.end();
+        }
+        if (sf) sf->release();
+        if (d) d->release();
+        return hr;
     }
 
     const void **stage_pidls(UINT *out_n) const
@@ -456,45 +593,66 @@ private:
     /* what can be done with all the items, or with the folder */
     DWORD attributes() const
     {
-        if (!psf_ || !tt_probe_com_slots(psf_, { 9 }, false)) return 0;
+        tt::ComBoxNode<IShellFolder_s32> *sf = pin_psf();
+        if (!sf) return 0;
+        if (!tt_probe_com_slots(sf->ptr, { 9 }, false)) { sf->release(); return 0; }
         ULONG a = CAN_COPY | CAN_MOVE | CAN_DELETE | HAS_PROPERTIES;
         UINT cnt = 0;
         const void **p = stage_pidls(&cnt);
-        if (cnt && !p) return 0;
+        if (cnt && !p) { sf->release(); return 0; }
         HRESULT hr;
         {
+            tt::UnwindUndo undo_sf(sf, [](void *x) { static_cast<tt::ComBoxNode<IShellFolder_s32> *>(x)->release(); });
             tt::UnwindUndo undo_p((void *)p, tt_heap_free);
-            { tt::AppCall app; hr = psf_->GetAttributesOf(cnt, p, &a); }
+            { tt::AppCall app; hr = sf->ptr->GetAttributesOf(cnt, p, &a); }
             undo_p.end();
+            undo_sf.end();
         }
         if (p) tt_heap_free((void *)p);
+        sf->release();
         return hr >= 0 ? a : 0;
     }
-    const Pidl &folder()
+    Pidl folder()
     {
-        if (folder_.empty() && psf_ && tt_probe_com_slots(psf_, { 0 }, false)) {
+        Pidl cur = snapshot_folder();
+        if (!cur.empty()) return cur;
+        tt::ComBoxNode<IShellFolder_s32> *sf = pin_psf();
+        if (!sf) return cur;
+        if (tt_probe_com_slots(sf->ptr, { 0 }, false)) {
             IPersistFolder2_s32 *pf = nullptr;
             GUID pf_iid = IID_IPersistFolder2_s32;
-            HRESULT qhr;
-            { tt::AppCall app; qhr = psf_->QueryInterface(pf_iid, (void **)&pf); }
+            HRESULT qhr = E_FAIL;
+            {
+                tt::UnwindUndo undo_sf(sf, [](void *x) { static_cast<tt::ComBoxNode<IShellFolder_s32> *>(x)->release(); });
+                { tt::AppCall app; qhr = sf->ptr->QueryInterface(pf_iid, (void **)&pf); }
+                undo_sf.end();
+            }
             if (qhr >= 0 && pf) {
                 if (tt_probe_com_slots(pf, { 5 }, false)) {
                     void *p = nullptr;
-                    HRESULT ghr;
+                    HRESULT ghr = E_FAIL;
                     {
+                        tt::UnwindUndo undo_sf(sf, [](void *x) { static_cast<tt::ComBoxNode<IShellFolder_s32> *>(x)->release(); });
                         tt::UnwindUndo undo_pf(pf, [](void *x) { tt::com_release_safe(static_cast<IPersistFolder2_s32 *>(x)); });
                         { tt::AppCall app; ghr = pf->GetCurFolder(&p); }
                         undo_pf.end();
+                        undo_sf.end();
                     }
                     if (ghr >= 0 && p) {
-                        folder_ = tt_shell::pidl_copy(p);
+                        cur = tt_shell::pidl_copy(p);
                         tt_CoTaskMemFree(p);
+                        if (!cur.empty()) {
+                            tt::ScopedLock l(site_mu_);
+                            if (folder_.empty() && tt::try_vec_grow(folder_, cur.size()))
+                                folder_.assign(cur.begin(), cur.end());
+                        }
                     }
                 }
                 tt::com_release_safe(pf);
             }
         }
-        return folder_;
+        sf->release();
+        return cur;
     }
     Loc item(size_t i) { return tt_shell::walk(Loc(), tt_shell::pidl_concat(folder(), items_[i].data()).data()); }
     static DWORD file_attrs(const wstr &p)
@@ -537,19 +695,24 @@ private:
     }
     IDataObject_s32 *data_object(HWND hwnd) const
     {
-        if (!psf_ || !tt_probe_com_slots(psf_, { 10 }, false)) return nullptr;
+        tt::ComBoxNode<IShellFolder_s32> *sf = pin_psf();
+        if (!sf) return nullptr;
+        if (!tt_probe_com_slots(sf->ptr, { 10 }, false)) { sf->release(); return nullptr; }
         UINT cnt = 0;
         const void **p = stage_pidls(&cnt);
-        if (cnt && !p) return nullptr;
+        if (cnt && !p) { sf->release(); return nullptr; }
         GUID do_iid = IID_IDataObject_s32;
         IDataObject_s32 *d = nullptr;
         HRESULT hr;
         {
+            tt::UnwindUndo undo_sf(sf, [](void *x) { static_cast<tt::ComBoxNode<IShellFolder_s32> *>(x)->release(); });
             tt::UnwindUndo undo_p((void *)p, tt_heap_free);
-            { tt::AppCall app; hr = psf_->GetUIObjectOf(hwnd, cnt, p, do_iid, nullptr, (void **)&d); }
+            { tt::AppCall app; hr = sf->ptr->GetUIObjectOf(hwnd, cnt, p, do_iid, nullptr, (void **)&d); }
             undo_p.end();
+            undo_sf.end();
         }
         if (p) tt_heap_free((void *)p);
+        sf->release();
         return hr >= 0 ? d : nullptr;
     }
 
@@ -802,8 +965,36 @@ static WINAPI HRESULT tt_SHELL32_CDefFolderMenu_Create2Ex(const void *folder, HW
 }
 static WINAPI UINT tt_SHELL32_CDefFolderMenu_MergeMenu(HINSTANCE hinst, UINT idMainMerge, UINT idPopupMerge, void *pqcm)
 {
-    (void)hinst; (void)idMainMerge; (void)idPopupMerge; (void)pqcm;
-    return 0;
+    QCMINFO_ q{};
+    if (!pqcm || !tt_shell::can_read(pqcm, sizeof(q)) || !tt_shell::can_write(pqcm, sizeof(q)) ||
+        !tt_peek_copy(&q, pqcm, sizeof(q)) || !q.hmenu || q.idCmdFirst > q.idCmdLast)
+        return 0;
+    auto load_menu = TT_BUILTIN_FN("user32", LoadMenuW, HANDLE, HINSTANCE, const WCHAR *);
+    auto get_sub = TT_BUILTIN_FN("user32", GetSubMenu, HANDLE, HANDLE, int);
+    auto destroy_menu = TT_BUILTIN_FN("user32", DestroyMenu, BOOL, HANDLE);
+    auto merge_menus = TT_BUILTIN_FN("shell32", Shell_MergeMenus, UINT, HANDLE, HANDLE, UINT, UINT, UINT, ULONG);
+    if (!load_menu || !destroy_menu || !merge_menus) return 0;
+    bool merged_any = false;
+    auto merge_one = [&](UINT res_id, UINT ins_pos) {
+        if (!res_id || q.idCmdFirst > q.idCmdLast) return;
+        HANDLE hm = load_menu(hinst, (const WCHAR *)(uintptr_t)(res_id & 0xFFFFu));
+        if (!hm) return;
+        HANDLE sub = get_sub ? get_sub(hm, 0) : nullptr;
+        HANDLE src = sub ? sub : hm;
+        UINT next_id = merge_menus(q.hmenu, src, ins_pos, q.idCmdFirst, q.idCmdLast,
+                                   1u /* MM_ADDSEPARATOR */ | 4u /* MM_SUBMENUSHAVEIDS */ | 8u /* MM_DONTREMOVESEPS */);
+        bool in_range = (next_id >= q.idCmdFirst) &&
+                        (next_id <= q.idCmdLast || (q.idCmdLast < UINT_MAX && next_id == q.idCmdLast + 1u));
+        if (in_range) {
+            q.idCmdFirst = next_id;
+            merged_any = true;
+        }
+        destroy_menu(hm);
+    };
+    merge_one(idMainMerge, q.indexMenu);
+    merge_one(idPopupMerge, ~0u);
+    tt_poke_copy(pqcm, &q, sizeof(q));
+    return merged_any ? 1u : 0u;
 }
 static WINAPI HRESULT tt_SHELL32_CDrivesContextMenu_Create(HWND hwnd, IShellFolder_s32 *psf, const void *folder,
     UINT n, const void **pidls, const GUID *riid, void **out)

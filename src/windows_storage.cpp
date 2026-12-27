@@ -20,6 +20,7 @@
 #include "util/call_refs.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
+#include "util/url_pct.h"
 #include "util/win_dir_rm.h"
 #include "util/win_path.h"
 #include "util/winrt_storage.h"
@@ -31,6 +32,7 @@
 #include <atomic>
 #include <algorithm>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <string>
@@ -218,6 +220,22 @@ struct IAsyncOpRasWithCT_ : tt::IInspectable {
     virtual HRESULT WINAPI put_Completed(IAsyncOpCompletedHandler_ *handler) = 0;
     virtual HRESULT WINAPI get_Completed(IAsyncOpCompletedHandler_ **handler) = 0;
     virtual HRESULT WINAPI GetResults(tt::IInspectable **results) = 0;
+};
+
+TT_GUID(IID_IStreamedFileDataRequest_ws, 0x1673fcce, 0xdabd, 0x4d50, 0xbe, 0xee, 0x18, 0x0b, 0x8a, 0x81, 0x91, 0xb6);
+TT_GUID(IID_IStreamedFileDataRequestedHandler_ws, 0xfef6a824, 0x2fe1, 0x4d07, 0xa3, 0x5b, 0xb7, 0x7c, 0x50, 0xb5, 0xf4, 0xcc);
+
+struct IStmRW_ws : tt::IUnknown {
+    virtual HRESULT WINAPI Read(void *pv, ULONG cb, ULONG *pcbRead) = 0;
+    virtual HRESULT WINAPI Write(const void *pv, ULONG cb, ULONG *pcbWritten) = 0;
+    virtual HRESULT WINAPI Seek(int64_t dlibMove, DWORD dwOrigin, uint64_t *plibNewPosition) = 0;
+};
+
+struct IStreamedFileDataRequest_ws : tt::IInspectable {
+    virtual HRESULT WINAPI FailAndClose(int32_t failureMode) = 0;
+};
+struct IStreamedFileDataRequestedHandler_ws : tt::IUnknown {
+    virtual HRESULT WINAPI Invoke(tt::IInspectable *stream) = 0;
 };
 
 struct IRandomAccessStream_ : tt::IInspectable {
@@ -1056,18 +1074,217 @@ struct BasicPropertiesObj final : IBasicProperties_ws {
     }
 };
 
+/* Resolve ms-appx://, ms-appx-web://, and ms-appdata://local|roaming|temp|localcache/ URIs to local Windows paths. */
+static bool resolve_app_uri(const std::u16string &raw, std::u16string &out_win_path)
+{
+    out_win_path.clear();
+    if (raw.empty()) return false;
+    size_t scheme_end = raw.find(u"://");
+    if (scheme_end == std::u16string::npos) return false;
+    std::u16string scheme;
+    scheme.reserve(scheme_end);
+    for (size_t i = 0; i < scheme_end; i++) {
+        char16_t c = raw[i];
+        scheme.push_back((c >= u'A' && c <= u'Z') ? (char16_t)(c + 32) : c);
+    }
+    bool is_appx = (scheme == u"ms-appx" || scheme == u"ms-appx-web");
+    bool is_appdata = (scheme == u"ms-appdata");
+    if (!is_appx && !is_appdata) return false;
+
+    size_t rest_start = scheme_end + 3;
+    size_t qpos = raw.find_first_of(u"?#", rest_start);
+    std::u16string body = (qpos == std::u16string::npos) ? raw.substr(rest_start) : raw.substr(rest_start, qpos - rest_start);
+    std::u16string base_dir;
+    std::u16string rel;
+
+    if (is_appx) {
+        size_t slash = body.find(u'/');
+        if (slash == std::u16string::npos) return false;
+        rel = body.substr(slash + 1);
+        auto gmf = (DWORD (WINAPI *)(HANDLE, WCHAR *, DWORD))tt_builtin_lookup("kernel32", "GetModuleFileNameW");
+        if (!gmf) return false;
+        std::vector<WCHAR> mbuf;
+        size_t cap = 512;
+        DWORD n = 0;
+        for (;;) {
+            if (cap > UINT32_MAX || !tt::try_vec_grow(mbuf, cap)) return false;
+            mbuf.assign(cap, 0);
+            n = gmf(nullptr, mbuf.data(), (DWORD)cap);
+            if (!n) return false;
+            if (n < cap) break;
+            if (!tt::checked_mul(cap, (size_t)2, &cap)) return false;
+        }
+        base_dir.assign((const char16_t *)mbuf.data(), n);
+        size_t sep = base_dir.find_last_of(u"\\/");
+        if (sep == std::u16string::npos) return false;
+        base_dir.resize(sep);
+    } else {
+        /* ms-appdata:///local/..., ms-appdata://local/..., ms-appdata:///roaming/..., ms-appdata:///temp/... */
+        size_t p = 0;
+        while (p < body.size() && body[p] == u'/') p++;
+        size_t slash = body.find(u'/', p);
+        std::u16string bucket_raw = (slash == std::u16string::npos) ? body.substr(p) : body.substr(p, slash - p);
+        rel = (slash == std::u16string::npos) ? u"" : body.substr(slash + 1);
+        std::u16string bucket;
+        for (char16_t c : bucket_raw) bucket.push_back((c >= u'A' && c <= u'Z') ? (char16_t)(c + 32) : c);
+        if (bucket == u"temp") {
+            auto gtp = (DWORD (WINAPI *)(DWORD, WCHAR *))tt_builtin_lookup("kernel32", "GetTempPathW");
+            if (!gtp) return false;
+            DWORD need = gtp(0, nullptr);
+            if (!need) return false;
+            std::vector<WCHAR> tbuf;
+            for (;;) {
+                size_t cap = (size_t)need + 1;
+                if (cap > UINT32_MAX || !tt::try_vec_grow(tbuf, cap)) return false;
+                tbuf.assign(cap, 0);
+                DWORD n = gtp((DWORD)cap, tbuf.data());
+                if (!n) return false;
+                if (n < cap) {
+                    base_dir.assign((const char16_t *)tbuf.data(), n);
+                    break;
+                }
+                need = n;
+            }
+        } else if (bucket == u"local" || bucket == u"roaming" || bucket == u"localcache") {
+            static const GUID kLocalAppData = { 0xf1b32785, 0x6fba, 0x4fcf, { 0x9d, 0x55, 0x7b, 0x8e, 0x7f, 0x15, 0x70, 0x91 } };
+            static const GUID kRoamingAppData = { 0x3eb685db, 0x65f9, 0x4cf6, { 0xa0, 0x3a, 0xe3, 0xef, 0x65, 0x72, 0x9f, 0x3d } };
+            auto gkf = (HRESULT (WINAPI *)(const GUID *, DWORD, HANDLE, WCHAR **))tt_builtin_lookup("shell32", "SHGetKnownFolderPath");
+            if (!gkf) return false;
+            WCHAR *kf = nullptr;
+            if (FAILED(gkf(bucket == u"roaming" ? &kRoamingAppData : &kLocalAppData, 0, nullptr, &kf)) || !kf)
+                return false;
+            base_dir.assign((const char16_t *)kf);
+            tt_CoTaskMemFree(kf);
+        } else {
+            return false;
+        }
+    }
+
+    /* Percent-decode relative path and reject traversal components */
+    std::u16string dec = tt_pct_decode_utf8_u16(rel.data(), rel.size());
+    for (char16_t &c : dec) if (c == u'/') c = u'\\';
+    size_t seg_start = 0;
+    while (seg_start <= dec.size()) {
+        size_t sep = dec.find(u'\\', seg_start);
+        std::u16string seg = (sep == std::u16string::npos) ? dec.substr(seg_start) : dec.substr(seg_start, sep - seg_start);
+        if (seg == u".." || seg.find(u'\0') != std::u16string::npos || seg.find(u':') != std::u16string::npos)
+            return false;
+        if (sep == std::u16string::npos) break;
+        seg_start = sep + 1;
+    }
+    while (base_dir.size() > 3 && (base_dir.back() == u'\\' || base_dir.back() == u'/')) base_dir.pop_back();
+    while (!dec.empty() && dec.front() == u'\\') dec.erase(dec.begin());
+    if (base_dir.empty() || dec.empty()) return false;
+    out_win_path = (base_dir.back() == u'\\') ? (base_dir + dec) : (base_dir + u"\\" + dec);
+    return true;
+}
+
+/* Fetch an http(s):// URI via winhttp into an InMemoryRandomAccessStream (positioned at 0). */
+static HRESULT ws_http_fetch_to_ras(const std::u16string &url, IRandomAccessStream_ **out_ras, std::u16string &out_ct)
+{
+    *out_ras = nullptr;
+    out_ct = u"application/octet-stream";
+    if (!tt_load_library("winhttp.dll", nullptr)) return hr_from_win32(50);
+    struct UrlCompW_ {
+        DWORD dwStructSize;
+        WCHAR *lpszScheme; DWORD dwSchemeLength; int nScheme;
+        WCHAR *lpszHostName; DWORD dwHostNameLength; WORD nPort;
+        WCHAR *lpszUserName; DWORD dwUserNameLength;
+        WCHAR *lpszPassword; DWORD dwPasswordLength;
+        WCHAR *lpszUrlPath; DWORD dwUrlPathLength;
+        WCHAR *lpszExtraInfo; DWORD dwExtraInfoLength;
+    };
+    auto pCrack = (BOOL (WINAPI *)(const WCHAR *, DWORD, DWORD, UrlCompW_ *))tt_builtin_lookup("winhttp", "WinHttpCrackUrl");
+    auto pOpen = (HANDLE (WINAPI *)(const WCHAR *, DWORD, const WCHAR *, const WCHAR *, DWORD))tt_builtin_lookup("winhttp", "WinHttpOpen");
+    auto pConn = (HANDLE (WINAPI *)(HANDLE, const WCHAR *, WORD, DWORD))tt_builtin_lookup("winhttp", "WinHttpConnect");
+    auto pReq = (HANDLE (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR **, DWORD))tt_builtin_lookup("winhttp", "WinHttpOpenRequest");
+    auto pSend = (BOOL (WINAPI *)(HANDLE, const WCHAR *, DWORD, void *, DWORD, DWORD, DWORD_PTR))tt_builtin_lookup("winhttp", "WinHttpSendRequest");
+    auto pRecv = (BOOL (WINAPI *)(HANDLE, void *))tt_builtin_lookup("winhttp", "WinHttpReceiveResponse");
+    auto pQry = (BOOL (WINAPI *)(HANDLE, DWORD, const WCHAR *, void *, DWORD *, DWORD *))tt_builtin_lookup("winhttp", "WinHttpQueryHeaders");
+    auto pRead = (BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *))tt_builtin_lookup("winhttp", "WinHttpReadData");
+    auto pClose = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("winhttp", "WinHttpCloseHandle");
+    if (!pCrack || !pOpen || !pConn || !pReq || !pSend || !pRecv || !pRead || !pClose) return E_FAIL;
+
+    size_t ucap = 0;
+    if (url.size() >= UINT32_MAX || !tt::checked_add(url.size(), (size_t)1, &ucap)) return E_OUTOFMEMORY;
+    std::vector<WCHAR> host, path;
+    if (!tt::try_vec_grow(host, ucap) || !tt::try_vec_grow(path, ucap)) return E_OUTOFMEMORY;
+    host.assign(ucap, 0);
+    path.assign(ucap, 0);
+    UrlCompW_ uc{};
+    uc.dwStructSize = sizeof(uc);
+    uc.lpszHostName = host.data(); uc.dwHostNameLength = (DWORD)ucap;
+    uc.lpszUrlPath = path.data();  uc.dwUrlPathLength = (DWORD)ucap;
+    if (!pCrack((const WCHAR *)url.c_str(), (DWORD)url.size(), 0, &uc))
+        return hr_from_win32(tt_get_last_error() ? tt_get_last_error() : 87);
+
+    HANDLE hs = pOpen((const WCHAR *)u"Titania/1.0", 1 /* WINHTTP_ACCESS_TYPE_NO_PROXY */, nullptr, nullptr, 0);
+    if (!hs) return hr_from_win32(tt_get_last_error() ? tt_get_last_error() : 12002);
+    HANDLE hc = pConn(hs, host.data(), uc.nPort, 0);
+    HANDLE hrq = hc ? pReq(hc, (const WCHAR *)u"GET", path[0] ? path.data() : (const WCHAR *)u"/", nullptr, nullptr, nullptr,
+                           uc.nScheme == 2 /* INTERNET_SCHEME_HTTPS */ ? 0x00800000u : 0u) : nullptr;
+    HRESULT ret = E_FAIL;
+    if (hrq && pSend(hrq, nullptr, 0, nullptr, 0, 0, 0) && pRecv(hrq, nullptr)) {
+        DWORD status = 0, st_sz = sizeof(status);
+        if (pQry && pQry(hrq, 19u | 0x20000000u /* WINHTTP_QUERY_STATUS_CODE | NUMBER */, nullptr, &status, &st_sz, nullptr) &&
+            (status < 200 || status >= 300)) {
+            ret = hr_from_win32(2 /* ERROR_FILE_NOT_FOUND */);
+        } else {
+            if (pQry) {
+                WCHAR ctbuf[128] = {};
+                DWORD ctsz = sizeof(ctbuf);
+                if (pQry(hrq, 1u /* WINHTTP_QUERY_CONTENT_TYPE */, nullptr, ctbuf, &ctsz, nullptr) && ctbuf[0]) {
+                    std::u16string raw_ct((const char16_t *)ctbuf);
+                    size_t semi = raw_ct.find(u';');
+                    if (semi != std::u16string::npos) raw_ct.resize(semi);
+                    if (!raw_ct.empty()) out_ct = std::move(raw_ct);
+                }
+            }
+            auto create_hglob = (HRESULT (WINAPI *)(HANDLE, BOOL, tt::IUnknown **))tt_builtin_lookup("ole32", "CreateStreamOnHGlobal");
+            auto create_ras = (HRESULT (WINAPI *)(tt::IUnknown *, int, const GUID *, void **))tt_builtin_lookup("shcore", "CreateRandomAccessStreamOverStream");
+            tt::IUnknown *stm = nullptr;
+            if (create_hglob && create_ras && SUCCEEDED(create_hglob(nullptr, TRUE, &stm)) && stm) {
+                auto *srw = static_cast<IStmRW_ws *>(stm);
+                std::unique_ptr<uint8_t[]> buf(new (std::nothrow) uint8_t[16384]);
+                ret = buf ? S_OK : E_OUTOFMEMORY;
+                while (SUCCEEDED(ret)) {
+                    DWORD got = 0;
+                    if (!pRead(hrq, buf.get(), 16384, &got)) { ret = hr_from_win32(tt_get_last_error() ? tt_get_last_error() : 12002); break; }
+                    if (got == 0) break;
+                    ULONG wr = 0;
+                    ret = srw->Write(buf.get(), got, &wr);
+                }
+                if (SUCCEEDED(ret)) {
+                    uint64_t npos = 0;
+                    srw->Seek(0, 0 /* STREAM_SEEK_SET */, &npos);
+                    ret = create_ras(stm, 0, &IID_IRandomAccessStream, (void **)out_ras);
+                }
+                stm->Release();
+            }
+        }
+    } else {
+        DWORD e = tt_get_last_error();
+        ret = hr_from_win32(e ? e : 12002);
+    }
+    if (hrq) pClose(hrq);
+    if (hc) pClose(hc);
+    pClose(hs);
+    return ret;
+}
+
 struct RandomAccessStreamRefObj final : IRandomAccessStreamReference_ {
     std::atomic<ULONG> ref{1};
     IRandomAccessStream_ *stream = nullptr;
     std::u16string file_path;
+    std::u16string http_url;
     std::u16string content_type;
     HRESULT deferred_err = S_OK;
 
     /* Adopts caller's ref on s */
     RandomAccessStreamRefObj(IRandomAccessStream_ *s, std::u16string ct)
         : stream(s), content_type(std::move(ct)) {}
-    RandomAccessStreamRefObj(std::u16string path, std::u16string ct, HRESULT err = S_OK)
-        : file_path(std::move(path)), content_type(std::move(ct)), deferred_err(err) {}
+    RandomAccessStreamRefObj(std::u16string path, std::u16string ct, HRESULT err = S_OK, std::u16string url = {})
+        : file_path(std::move(path)), http_url(std::move(url)), content_type(std::move(ct)), deferred_err(err) {}
     ~RandomAccessStreamRefObj() { tt::com_release_safe(stream); }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -1142,6 +1359,22 @@ struct RandomAccessStreamRefObj final : IRandomAccessStreamReference_ {
                 return *op ? S_OK : E_OUTOFMEMORY;
             }
             refs.hold(opened, [](void *x) { tt::com_release_safe(static_cast<IRandomAccessStream_ *>(x)); });
+        } else if (!http_url.empty()) {
+            std::u16string fetched_ct;
+            HRESULT hr = ws_http_fetch_to_ras(http_url, &opened, fetched_ct);
+            if (FAILED(hr) || !opened) {
+                *op = new (std::nothrow) CompletedOpenReadOp(nullptr, FAILED(hr) ? hr : E_FAIL);
+                return *op ? S_OK : E_OUTOFMEMORY;
+            }
+            refs.hold(opened, [](void *x) { tt::com_release_safe(static_cast<IRandomAccessStream_ *>(x)); });
+            auto *wrapped = RasWithContentTypeObj::create(opened, fetched_ct);
+            if (!wrapped) return E_OUTOFMEMORY;
+            refs.hold(wrapped);
+            refs.undo(opened);
+            auto *res_op = new (std::nothrow) CompletedOpenReadOp(wrapped);
+            if (!res_op) return E_OUTOFMEMORY;
+            if (!tt_poke(op, static_cast<IAsyncOpRasWithCT_ *>(res_op))) { res_op->Release(); return E_POINTER; }
+            return S_OK;
         } else {
             return E_FAIL;
         }
@@ -1285,9 +1518,16 @@ struct RasRefFactory final : tt::IActivationFactory {
             std::u16string win_path;
             bool is_file = false;
             RandomAccessStreamRefObj *obj = nullptr;
+            std::u16string lo;
+            for (char16_t c : raw) lo.push_back((c >= u'A' && c <= u'Z') ? (char16_t)(c + 32) : c);
             if (tt_file_url_to_win_path(raw, &win_path, nullptr, &is_file) && is_file && !win_path.empty()) {
                 std::u16string ct = ws_content_type_for_path(win_path);
                 obj = new (std::nothrow) RandomAccessStreamRefObj(std::move(win_path), std::move(ct));
+            } else if (resolve_app_uri(raw, win_path)) {
+                std::u16string ct = ws_content_type_for_path(win_path);
+                obj = new (std::nothrow) RandomAccessStreamRefObj(std::move(win_path), std::move(ct));
+            } else if (lo.rfind(u"http://", 0) == 0 || lo.rfind(u"https://", 0) == 0) {
+                obj = new (std::nothrow) RandomAccessStreamRefObj(std::u16string(), u"application/octet-stream", S_OK, std::move(raw));
             } else {
                 obj = new (std::nothrow) RandomAccessStreamRefObj(std::u16string(), u"application/octet-stream",
                                                                   hr_from_win32(50 /* ERROR_NOT_SUPPORTED */));
@@ -1897,7 +2137,71 @@ struct WsInspectableVecViewObj final : IVectorView_Inspectable_ws {
     }
 };
 
-/* Real IStorageItem (+ IStorageFile / IStorageFolder) implementation backed by filesystem path */
+/* IStreamedFileDataRequest wrapper over an IOutputStream + IClosable */
+struct StreamedFileDataRequestObj final : IOutputStream_ {
+    struct ClosableTearOff final : IClosable_ {
+        StreamedFileDataRequestObj *p;
+        explicit ClosableTearOff(StreamedFileDataRequestObj *o) : p(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &i, void **o) override { return p->QueryInterface(i, o); }
+        ULONG WINAPI AddRef() override { return p->AddRef(); }
+        ULONG WINAPI Release() override { return p->Release(); }
+        HRESULT WINAPI GetIids(ULONG *c, GUID **i) override { return p->GetIids(c, i); }
+        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return p->GetRuntimeClassName(n); }
+        HRESULT WINAPI GetTrustLevel(int *l) override { return p->GetTrustLevel(l); }
+        HRESULT WINAPI Close(void) override { p->closed = true; return S_OK; }
+    };
+    struct ReqTearOff final : IStreamedFileDataRequest_ws {
+        StreamedFileDataRequestObj *p;
+        explicit ReqTearOff(StreamedFileDataRequestObj *o) : p(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &i, void **o) override { return p->QueryInterface(i, o); }
+        ULONG WINAPI AddRef() override { return p->AddRef(); }
+        ULONG WINAPI Release() override { return p->Release(); }
+        HRESULT WINAPI GetIids(ULONG *c, GUID **i) override { return p->GetIids(c, i); }
+        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return p->GetRuntimeClassName(n); }
+        HRESULT WINAPI GetTrustLevel(int *l) override { return p->GetTrustLevel(l); }
+        HRESULT WINAPI FailAndClose(int32_t) override { p->failed = true; p->closed = true; return S_OK; }
+    };
+    std::atomic<ULONG> ref{1};
+    IOutputStream_ *inner = nullptr;
+    bool closed = false;
+    bool failed = false;
+    ClosableTearOff cl{this};
+    ReqTearOff rq{this};
+    explicit StreamedFileDataRequestObj(IOutputStream_ *os) : inner(os) { if (inner) tt::com_addref_safe(inner); }
+    ~StreamedFileDataRequestObj() { tt::com_release_safe(inner); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        if (*piid == IID_IUnknown || *piid == IID_IInspectable || *piid == IID_IAgileObject || *piid == IID_IOutputStream) {
+            AddRef(); *out = static_cast<IOutputStream_ *>(this); return S_OK;
+        }
+        if (*piid == IID_IClosable) { AddRef(); *out = static_cast<IClosable_ *>(&cl); return S_OK; }
+        if (*piid == IID_IStreamedFileDataRequest_ws) { AddRef(); *out = static_cast<IStreamedFileDataRequest_ws *>(&rq); return S_OK; }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return ++ref; }
+    ULONG WINAPI Release() override { ULONG r = --ref; if (!r) delete this; return r; }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **iids) override
+    { return ws_get_iids(c, iids, { &IID_IOutputStream, &IID_IClosable, &IID_IStreamedFileDataRequest_ws }); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override
+    { return tt_hstring_create(u"Windows.Storage.StreamedFileDataRequest", n); }
+    HRESULT WINAPI GetTrustLevel(int *l) override { if (!l || !tt_mem_writable(l, sizeof(*l))) return E_POINTER; *l = 0; return S_OK; }
+    HRESULT WINAPI WriteAsync(tt::IInspectable *buf, tt::IInspectable **op) override
+    {
+        if (closed || !inner) return (HRESULT)0x80000013u /* RO_E_CLOSED */;
+        return inner->WriteAsync(buf, op);
+    }
+    HRESULT WINAPI FlushAsync(tt::IInspectable **op) override
+    {
+        if (closed || !inner) return (HRESULT)0x80000013u /* RO_E_CLOSED */;
+        return inner->FlushAsync(op);
+    }
+};
+
+/* Real IStorageItem (+ IStorageFile / IStorageFolder) implementation backed by filesystem path or streamed source */
 struct StorageItemObj final : IStorageItem_ws {
     struct FileTearOff final : IStorageFile_ws {
         StorageItemObj *p;
@@ -1929,8 +2233,77 @@ struct StorageItemObj final : IStorageItem_ws {
             if (!op || !tt_mem_writable(op, sizeof(*op))) return E_POINTER;
             *op = nullptr;
             if (accessMode < 0 || accessMode > 1) return E_INVALIDARG;
-            std::u16string cur;
-            { tt::ScopedLock lk(p->mu); cur = p->path; }
+            tt::CallRefs refs;
+            p->AddRef();
+            refs.hold(p);
+            std::u16string cur, suri;
+            IStreamedFileDataRequestedHandler_ws *shnd = nullptr;
+            {
+                tt::ScopedLock lk(p->mu);
+                cur = p->path;
+                suri = p->streamed_uri;
+                shnd = p->streamed_handler;
+            }
+            if (shnd) {
+                if (!tt::com_addref_safe(shnd)) return E_FAIL;
+                refs.hold(shnd, [](void *x) { tt::com_release_safe(static_cast<IStreamedFileDataRequestedHandler_ws *>(x)); });
+                auto create_hglob = (HRESULT (WINAPI *)(HANDLE, BOOL, tt::IUnknown **))tt_builtin_lookup("ole32", "CreateStreamOnHGlobal");
+                auto create_ras = (HRESULT (WINAPI *)(tt::IUnknown *, int, const GUID *, void **))tt_builtin_lookup("shcore", "CreateRandomAccessStreamOverStream");
+                tt::IUnknown *hstm = nullptr;
+                IRandomAccessStream_ *ras = nullptr;
+                HRESULT hr = (create_hglob && create_ras) ? create_hglob(nullptr, TRUE, &hstm) : E_FAIL;
+                if (SUCCEEDED(hr) && hstm) {
+                    hr = create_ras(hstm, 0, &IID_IRandomAccessStream, (void **)&ras);
+                    hstm->Release();
+                }
+                if (FAILED(hr) || !ras) {
+                    *op = new (std::nothrow) CompletedOpenReadOp(nullptr, FAILED(hr) ? hr : E_OUTOFMEMORY, IID_IAsyncOp_Ras_ws,
+                        u"Windows.Foundation.IAsyncOperation`1<Windows.Storage.Streams.IRandomAccessStream>");
+                    return *op ? S_OK : E_OUTOFMEMORY;
+                }
+                refs.hold(ras, [](void *x) { tt::com_release_safe(static_cast<IRandomAccessStream_ *>(x)); });
+                IOutputStream_ *os = nullptr;
+                GUID g_os = IID_IOutputStream;
+                hr = ras->QueryInterface(g_os, (void **)&os);
+                if (SUCCEEDED(hr) && os) {
+                    auto *req = new (std::nothrow) StreamedFileDataRequestObj(os);
+                    os->Release();
+                    if (!req) return E_OUTOFMEMORY;
+                    refs.hold(req);
+                    if (tt_probe_com_slots(shnd, { 3 }, false)) {
+                        tt::AppCall app;
+                        hr = shnd->Invoke(static_cast<IOutputStream_ *>(req));
+                    } else {
+                        hr = E_INVALIDARG;
+                    }
+                    if (req->failed) hr = E_FAIL;
+                }
+                if (SUCCEEDED(hr)) ras->Seek(0);
+                *op = new (std::nothrow) CompletedOpenReadOp(SUCCEEDED(hr) ? ras : nullptr, hr, IID_IAsyncOp_Ras_ws,
+                    u"Windows.Foundation.IAsyncOperation`1<Windows.Storage.Streams.IRandomAccessStream>");
+                return *op ? S_OK : E_OUTOFMEMORY;
+            }
+            if (!suri.empty()) {
+                std::u16string wp, lo;
+                for (char16_t c : suri) lo.push_back((c >= u'A' && c <= u'Z') ? (char16_t)(c + 32) : c);
+                bool is_file = false;
+                IRandomAccessStream_ *ras = nullptr;
+                HRESULT hr = E_FAIL;
+                if ((tt_file_url_to_win_path(suri, &wp, nullptr, &is_file) && is_file && !wp.empty()) ||
+                    resolve_app_uri(suri, wp)) {
+                    auto open_fn = (HRESULT (WINAPI *)(const WCHAR *, DWORD, const GUID *, void **))tt_builtin_lookup("shcore", "CreateRandomAccessStreamOnFile");
+                    hr = open_fn ? open_fn((const WCHAR *)wp.c_str(), (DWORD)accessMode, &IID_IRandomAccessStream, (void **)&ras) : E_FAIL;
+                } else if (lo.rfind(u"http://", 0) == 0 || lo.rfind(u"https://", 0) == 0) {
+                    std::u16string ct;
+                    hr = ws_http_fetch_to_ras(suri, &ras, ct);
+                } else {
+                    hr = hr_from_win32(50);
+                }
+                *op = new (std::nothrow) CompletedOpenReadOp(SUCCEEDED(hr) ? ras : nullptr, hr, IID_IAsyncOp_Ras_ws,
+                    u"Windows.Foundation.IAsyncOperation`1<Windows.Storage.Streams.IRandomAccessStream>");
+                if (ras) tt::com_release_safe(ras);
+                return *op ? S_OK : E_OUTOFMEMORY;
+            }
             auto open_fn = (HRESULT (WINAPI *)(const WCHAR *, DWORD, const GUID *, void **))tt_builtin_lookup("shcore", "CreateRandomAccessStreamOnFile");
             tt::IInspectable *ras = nullptr;
             HRESULT hr = open_fn ? open_fn((const WCHAR *)cur.c_str(), (DWORD)accessMode, &IID_IRandomAccessStream, (void **)&ras) : E_FAIL;
@@ -2258,6 +2631,8 @@ struct StorageItemObj final : IStorageItem_ws {
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     std::u16string path;
     std::u16string name;
+    IStreamedFileDataRequestedHandler_ws *streamed_handler = nullptr;
+    std::u16string streamed_uri;
     DWORD attrs = 0;
     int64_t created = 0;
     bool is_folder = false;
@@ -2267,8 +2642,9 @@ struct StorageItemObj final : IStorageItem_ws {
     IStorageFile_ws *as_file() { return &file_iface; }
     IStorageFolder_ws *as_folder() { return &folder_iface; }
 
-    StorageItemObj(std::u16string p, DWORD a, int64_t c)
-        : path(std::move(p)), attrs(a), created(c), is_folder((a & 0x10u /* FILE_ATTRIBUTE_DIRECTORY */) != 0)
+    StorageItemObj(std::u16string p, DWORD a, int64_t c, IStreamedFileDataRequestedHandler_ws *owned_shnd = nullptr, std::u16string suri = {})
+        : path(std::move(p)), streamed_handler(owned_shnd), streamed_uri(std::move(suri)),
+          attrs(a), created(c), is_folder((a & 0x10u /* FILE_ATTRIBUTE_DIRECTORY */) != 0)
     {
         while (path.size() > 1 && (path.back() == u'\\' || path.back() == u'/') &&
                !(path.size() == 3 && path[1] == u':'))
@@ -2276,7 +2652,7 @@ struct StorageItemObj final : IStorageItem_ws {
         size_t pos = path.find_last_of(u"\\/");
         name = (pos == std::u16string::npos) ? path : path.substr(pos + 1);
     }
-    ~StorageItemObj() { pthread_mutex_destroy(&mu); }
+    ~StorageItemObj() { tt::com_release_safe(streamed_handler); pthread_mutex_destroy(&mu); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
@@ -3298,15 +3674,22 @@ static HRESULT get_storage_item_from_path_async(HSTRING path, bool want_folder, 
 {
     if (!op || !tt_mem_writable(op, sizeof(*op))) return E_POINTER;
     *op = nullptr;
-    uint32_t len = 0;
-    const WCHAR *buf = path ? tt_hstring_buffer(path, &len) : nullptr;
-    if (!buf || !len) return E_INVALIDARG;
-    std::u16string full((const char16_t *)buf, len);
-    if (!is_valid_storage_abs_path(full)) return E_INVALIDARG;
     const GUID &op_iid = want_folder ? IID_IAsyncOp_StorageFolder_ws : IID_IAsyncOp_StorageFile_ws;
     const char16_t *op_cls = want_folder
         ? u"Windows.Foundation.IAsyncOperation`1<Windows.Storage.StorageFolder>"
         : u"Windows.Foundation.IAsyncOperation`1<Windows.Storage.StorageFile>";
+    uint32_t len = 0;
+    const WCHAR *buf = path ? tt_hstring_buffer(path, &len) : nullptr;
+    if (!buf || !len) {
+        /* Win11 26100 (S142-RP-18): empty/NULL path returns S_OK with faulted IAsyncOperation (E_INVALIDARG). */
+        *op = new (std::nothrow) CompletedOpenReadOp(nullptr, E_INVALIDARG, op_iid, op_cls);
+        return *op ? S_OK : E_OUTOFMEMORY;
+    }
+    std::u16string full((const char16_t *)buf, len);
+    if (!is_valid_storage_abs_path(full)) {
+        *op = new (std::nothrow) CompletedOpenReadOp(nullptr, E_INVALIDARG, op_iid, op_cls);
+        return *op ? S_OK : E_OUTOFMEMORY;
+    }
     struct { DWORD attrs; DWORD ctLo, ctHi; DWORD atLo, atHi; DWORD wtLo, wtHi; DWORD szHi, szLo; } fad = {};
     auto gx = (BOOL (WINAPI *)(const WCHAR *, int, void *))tt_builtin_lookup("kernel32", "GetFileAttributesExW");
     if (!gx || !gx((const WCHAR *)full.c_str(), 0, &fad)) {
@@ -3392,16 +3775,111 @@ class StorageFileFactory final : public tt::IActivationFactory {
         {
             return get_storage_item_from_path_async(path, false, op);
         }
-        HRESULT WINAPI GetFileFromApplicationUriAsync(IUriRuntimeClass_ws *, tt::IInspectable **op) override
-        { if (op && tt_mem_writable(op, sizeof(*op))) *op = nullptr; return E_NOTIMPL; }
-        HRESULT WINAPI CreateStreamedFileAsync(HSTRING, tt::IUnknown *, tt::IInspectable *, tt::IInspectable **op) override
-        { if (op && tt_mem_writable(op, sizeof(*op))) *op = nullptr; return E_NOTIMPL; }
-        HRESULT WINAPI ReplaceWithStreamedFileAsync(IStorageFile_ws *, tt::IUnknown *, tt::IInspectable *, tt::IInspectable **op) override
-        { if (op && tt_mem_writable(op, sizeof(*op))) *op = nullptr; return E_NOTIMPL; }
-        HRESULT WINAPI CreateStreamedFileFromUriAsync(HSTRING, IUriRuntimeClass_ws *, tt::IInspectable *, tt::IInspectable **op) override
-        { if (op && tt_mem_writable(op, sizeof(*op))) *op = nullptr; return E_NOTIMPL; }
-        HRESULT WINAPI ReplaceWithStreamedFileFromUriAsync(IStorageFile_ws *, IUriRuntimeClass_ws *, tt::IInspectable *, tt::IInspectable **op) override
-        { if (op && tt_mem_writable(op, sizeof(*op))) *op = nullptr; return E_NOTIMPL; }
+        static HRESULT extract_uri_string(IUriRuntimeClass_ws *uri, std::u16string &raw)
+        {
+            raw.clear();
+            if (!uri) return E_INVALIDARG;
+            if (!tt_probe_com_iface(uri, 7, true)) return E_POINTER;
+            HSTRING hu = nullptr;
+            HRESULT hr = E_FAIL;
+            { tt::AppCall app; hr = uri->get_AbsoluteUri(&hu); }
+            if (FAILED(hr) || !hu) return FAILED(hr) ? hr : E_INVALIDARG;
+            uint32_t len = 0;
+            const WCHAR *buf = tt_hstring_buffer(hu, &len);
+            if (buf && len) raw.assign((const char16_t *)buf, len);
+            auto del = (HRESULT (WINAPI *)(HSTRING))tt_builtin_lookup("combase", "WindowsDeleteString");
+            if (del) del(hu);
+            return raw.empty() ? E_INVALIDARG : S_OK;
+        }
+        HRESULT WINAPI GetFileFromApplicationUriAsync(IUriRuntimeClass_ws *uri, tt::IInspectable **op) override
+        {
+            if (!op || !tt_mem_writable(op, sizeof(*op))) return E_POINTER;
+            *op = nullptr;
+            std::u16string raw, win_path;
+            HRESULT hr = extract_uri_string(uri, raw);
+            if (FAILED(hr)) return hr;
+            if (!resolve_app_uri(raw, win_path)) return E_INVALIDARG;
+            HSTRING hp = nullptr;
+            hr = tt_hstring_create(win_path.c_str(), &hp);
+            if (FAILED(hr) || !hp) return FAILED(hr) ? hr : E_OUTOFMEMORY;
+            hr = get_storage_item_from_path_async(hp, false, op);
+            auto del = (HRESULT (WINAPI *)(HSTRING))tt_builtin_lookup("combase", "WindowsDeleteString");
+            if (del) del(hp);
+            return hr;
+        }
+        HRESULT WINAPI CreateStreamedFileAsync(HSTRING displayName, tt::IUnknown *dataRequested, tt::IInspectable *, tt::IInspectable **op) override
+        {
+            if (!op || !tt_mem_writable(op, sizeof(*op))) return E_POINTER;
+            *op = nullptr;
+            uint32_t len = 0;
+            const WCHAR *buf = displayName ? tt_hstring_buffer(displayName, &len) : nullptr;
+            if (!buf || !len || !dataRequested) return E_INVALIDARG;
+            std::u16string dn((const char16_t *)buf, len);
+            if (!tt_is_safe_win_child_name(dn)) return E_INVALIDARG;
+            if (!tt_probe_com_slots(dataRequested, { 1, 2, 3 }, false)) return E_INVALIDARG;
+            if (!tt::com_addref_safe(dataRequested)) return E_INVALIDARG;
+            auto *sf = new (std::nothrow) StorageItemObj(std::move(dn), 0x80u, 0,
+                static_cast<IStreamedFileDataRequestedHandler_ws *>(dataRequested));
+            if (!sf) { tt::com_release_safe(dataRequested); return E_OUTOFMEMORY; }
+            *op = new (std::nothrow) CompletedOpenReadOp(sf->as_file(), S_OK, IID_IAsyncOp_StorageFile_ws,
+                u"Windows.Foundation.IAsyncOperation`1<Windows.Storage.StorageFile>");
+            sf->Release();
+            return *op ? S_OK : E_OUTOFMEMORY;
+        }
+        HRESULT WINAPI ReplaceWithStreamedFileAsync(IStorageFile_ws *fileToReplace, tt::IUnknown *dataRequested, tt::IInspectable *, tt::IInspectable **op) override
+        {
+            if (!op || !tt_mem_writable(op, sizeof(*op))) return E_POINTER;
+            *op = nullptr;
+            if (!fileToReplace || !dataRequested) return E_INVALIDARG;
+            if (!tt_probe_com_slots(dataRequested, { 1, 2, 3 }, false)) return E_INVALIDARG;
+            std::u16string target_path;
+            if (!ws_extract_storage_item_path(fileToReplace, target_path) || target_path.empty())
+                return E_INVALIDARG;
+            if (!tt::com_addref_safe(dataRequested)) return E_INVALIDARG;
+            auto *sf = new (std::nothrow) StorageItemObj(std::move(target_path), 0x80u, 0,
+                static_cast<IStreamedFileDataRequestedHandler_ws *>(dataRequested));
+            if (!sf) { tt::com_release_safe(dataRequested); return E_OUTOFMEMORY; }
+            *op = new (std::nothrow) CompletedOpenReadOp(sf->as_file(), S_OK, IID_IAsyncOp_StorageFile_ws,
+                u"Windows.Foundation.IAsyncOperation`1<Windows.Storage.StorageFile>");
+            sf->Release();
+            return *op ? S_OK : E_OUTOFMEMORY;
+        }
+        HRESULT WINAPI CreateStreamedFileFromUriAsync(HSTRING displayName, IUriRuntimeClass_ws *uri, tt::IInspectable *, tt::IInspectable **op) override
+        {
+            if (!op || !tt_mem_writable(op, sizeof(*op))) return E_POINTER;
+            *op = nullptr;
+            uint32_t len = 0;
+            const WCHAR *buf = displayName ? tt_hstring_buffer(displayName, &len) : nullptr;
+            if (!buf || !len) return E_INVALIDARG;
+            std::u16string dn((const char16_t *)buf, len);
+            if (!tt_is_safe_win_child_name(dn)) return E_INVALIDARG;
+            std::u16string raw;
+            HRESULT hr = extract_uri_string(uri, raw);
+            if (FAILED(hr)) return hr;
+            auto *sf = new (std::nothrow) StorageItemObj(std::move(dn), 0x80u, 0, nullptr, std::move(raw));
+            if (!sf) return E_OUTOFMEMORY;
+            *op = new (std::nothrow) CompletedOpenReadOp(sf->as_file(), S_OK, IID_IAsyncOp_StorageFile_ws,
+                u"Windows.Foundation.IAsyncOperation`1<Windows.Storage.StorageFile>");
+            sf->Release();
+            return *op ? S_OK : E_OUTOFMEMORY;
+        }
+        HRESULT WINAPI ReplaceWithStreamedFileFromUriAsync(IStorageFile_ws *fileToReplace, IUriRuntimeClass_ws *uri, tt::IInspectable *, tt::IInspectable **op) override
+        {
+            if (!op || !tt_mem_writable(op, sizeof(*op))) return E_POINTER;
+            *op = nullptr;
+            if (!fileToReplace) return E_INVALIDARG;
+            std::u16string target_path, raw;
+            if (!ws_extract_storage_item_path(fileToReplace, target_path) || target_path.empty())
+                return E_INVALIDARG;
+            HRESULT hr = extract_uri_string(uri, raw);
+            if (FAILED(hr)) return hr;
+            auto *sf = new (std::nothrow) StorageItemObj(std::move(target_path), 0x80u, 0, nullptr, std::move(raw));
+            if (!sf) return E_OUTOFMEMORY;
+            *op = new (std::nothrow) CompletedOpenReadOp(sf->as_file(), S_OK, IID_IAsyncOp_StorageFile_ws,
+                u"Windows.Foundation.IAsyncOperation`1<Windows.Storage.StorageFile>");
+            sf->Release();
+            return *op ? S_OK : E_OUTOFMEMORY;
+        }
     };
     std::atomic<ULONG> ref{1};
     StaticsTearOff statics{this};

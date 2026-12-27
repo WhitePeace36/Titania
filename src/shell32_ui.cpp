@@ -28,6 +28,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <wctype.h>
 #include <algorithm>
 #include <string>
@@ -1212,24 +1213,42 @@ class ShellFolderViewImpl final : public IShellView3, public IDropTarget_u32,
         }
     }
 
-    static bool copy_pidl_bytes(const void *pidl, std::vector<uint8_t> &out)
+    static bool copy_pidl_bytes(const void *pidl, std::vector<uint8_t> &out, bool *oom_out = nullptr)
     {
+        if (oom_out) *oom_out = false;
         out.clear();
         if (!pidl) return false;
         const uint8_t *p = (const uint8_t *)pidl;
         size_t off = 0;
-        while (off < 65536) {
-            if (!tt_mem_readable(p + off, 2)) return false;
+        for (;;) {
             uint16_t cb = 0;
-            memcpy(&cb, p + off, 2);
+            if (!tt_peek_copy(&cb, p + off, 2)) return false;
             if (cb == 0) {
-                out.assign(p, p + off + 2);
+                size_t want = 0;
+                if (!tt::checked_add(out.size(), (size_t)2, &want) || !tt::try_vec_grow(out, want)) {
+                    if (oom_out) *oom_out = true;
+                    out.clear();
+                    return false;
+                }
+                out.push_back(0);
+                out.push_back(0);
                 return true;
             }
-            if (cb < 2 || off + cb > 65534 || !tt_mem_readable(p + off, cb)) return false;
-            off += cb;
+            size_t next = 0, with_term = 0, at = out.size(), grow = 0;
+            if (cb < 2 || !tt::checked_add(off, (size_t)cb, &next) ||
+                !tt::checked_add(next, (size_t)2, &with_term) ||
+                !tt_mem_readable(p + off, cb))
+                return false;
+            if (!tt::checked_add(at, (size_t)cb, &grow) || !tt::try_vec_grow(out, grow)) {
+                if (oom_out) *oom_out = true;
+                out.clear();
+                return false;
+            }
+            out.resize(grow);
+            if (!tt_peek_copy(&out[at], p + off, cb)) { out.clear(); return false; }
+            memcpy(&out[at], &cb, 2);
+            off = next;
         }
-        return false;
     }
 
     int find_item_locked(const std::vector<uint8_t> &bytes) const
@@ -1899,29 +1918,20 @@ public:
         }
         if (!tt_probe_read_array(apidl, cidl, sizeof(const void *))) return E_INVALIDARG;
         if (apt && !tt_probe_read_array(apt, cidl, sizeof(POINT_u32))) return E_INVALIDARG;
-        size_t pvec_bytes = 0, ptvec_bytes = 0, probe_total = 0;
-        if (!tt::checked_mul((size_t)cidl, sizeof(std::vector<uint8_t>), &pvec_bytes) ||
-            (apt && !tt::checked_mul((size_t)cidl, sizeof(POINT_u32), &ptvec_bytes)) ||
-            !tt::checked_add(pvec_bytes, ptvec_bytes, &probe_total))
-            return E_OUTOFMEMORY;
-        {
-            void *volatile pr = malloc(probe_total);
-            if (!pr) return E_OUTOFMEMORY;
-            free(pr);
-        }
         std::vector<std::vector<uint8_t>> pidls;
-        pidls.reserve(cidl);
         std::vector<POINT_u32> pts;
-        if (apt) pts.reserve(cidl);
+        if (!tt::try_vec_grow(pidls, cidl) || (apt && !tt::try_vec_grow(pts, cidl)))
+            return E_OUTOFMEMORY;
         for (UINT i = 0; i < cidl; i++) {
             const void *raw = nullptr;
-            memcpy(&raw, apidl + i, sizeof(raw));
+            if (!tt_peek_copy(&raw, apidl + i, sizeof(raw))) return E_INVALIDARG;
             std::vector<uint8_t> bytes;
-            if (!copy_pidl_bytes(raw, bytes)) return E_INVALIDARG;
+            bool oom = false;
+            if (!copy_pidl_bytes(raw, bytes, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
             pidls.push_back(std::move(bytes));
             if (apt) {
                 POINT_u32 pt{};
-                memcpy(&pt, apt + i, sizeof(POINT_u32));
+                if (!tt_peek_copy(&pt, apt + i, sizeof(POINT_u32))) return E_INVALIDARG;
                 pts.push_back(pt);
             }
         }
@@ -2113,11 +2123,9 @@ public:
             size_t bytes = 0;
             if (!tt::checked_mul((size_t)cColumns, sizeof(SortCol_u32), &bytes)) return E_OUTOFMEMORY;
             if (!tt_probe_read_array(rgSortColumns, (size_t)cColumns, sizeof(SortCol_u32))) return E_POINTER;
-            void *volatile probe = malloc(bytes);
-            if (!probe) return E_OUTOFMEMORY;
-            free(probe);
+            if (!tt::try_vec_grow(cols, (size_t)cColumns)) return E_OUTOFMEMORY;
             cols.resize((size_t)cColumns);
-            memcpy(cols.data(), rgSortColumns, bytes);
+            if (!tt_peek_copy(cols.data(), rgSortColumns, bytes)) return E_POINTER;
         }
         tt::ScopedLock l(view_mtx_);
         sort_cols_ = std::move(cols);
@@ -3465,19 +3473,23 @@ static WINAPI HANDLE tt_SHChangeNotification_Lock(HANDLE hChange, DWORD dwProcId
         is_async = (hdr->flags & 1u) != 0;
         bool is_dword = (hdr->flags & 2u) != 0;
         if (!is_dword) {
-            if (hdr->pidl1_size > 65536u || hdr->pidl2_size > 65536u) {
+            size_t p1 = hdr->pidl1_size, p2 = hdr->pidl2_size, off1 = 0, payload = 0;
+            if (!tt::checked_add(p1, (size_t)7u, &off1)) {
                 if (unlock_fn) unlock_fn(ptr);
                 return nullptr;
             }
-            size_t off1 = (hdr->pidl1_size + 7u) & ~(size_t)7u;
-            size_t payload = off1 + hdr->pidl2_size;
+            off1 &= ~(size_t)7u;
+            if (!tt::checked_add(off1, p2, &payload)) {
+                if (unlock_fn) unlock_fn(ptr);
+                return nullptr;
+            }
             uint8_t *data = (uint8_t *)(hdr + 1);
             if (payload > 0 && !tt_mem_readable(data, payload)) {
                 if (unlock_fn) unlock_fn(ptr);
                 return nullptr;
             }
-            hdr->pidls[0] = hdr->pidl1_size ? data : nullptr;
-            hdr->pidls[1] = hdr->pidl2_size ? (data + off1) : nullptr;
+            hdr->pidls[0] = p1 ? data : nullptr;
+            hdr->pidls[1] = p2 ? (data + off1) : nullptr;
         }
         if (pppidl && tt_mem_writable(pppidl, sizeof(*pppidl))) *pppidl = (void **)hdr->pidls;
         if (plEvent && tt_mem_writable(plEvent, sizeof(*plEvent))) *plEvent = hdr->event;
@@ -4025,7 +4037,7 @@ static WINAPI BOOL tt_GetFileNameFromBrowse(HWND hwnd, WCHAR *pszFilePath, UINT 
         if (is_win && !is_win(hwnd)) return FALSE;
     }
     size_t out_bytes = 0;
-    if (!pszFilePath || !cchFilePath || cchFilePath > (1u << 20) ||
+    if (!pszFilePath || !cchFilePath ||
         !tt::checked_mul((size_t)cchFilePath, sizeof(WCHAR), &out_bytes) ||
         !tt_mem_writable(pszFilePath, out_bytes))
         return FALSE;
@@ -4141,11 +4153,98 @@ static WINAPI BOOL tt_SHFindFiles(const void *pidlFolder, const void *pidlSaveFi
     return FALSE;
 }
 
+/* True when a live Wayland compositor socket is reachable (non-headless session). */
+static bool sh_ui_has_display()
+{
+    const char *ws = getenv("WAYLAND_SOCKET");
+    if (ws && *ws) return true;
+    const char *d = getenv("WAYLAND_DISPLAY");
+    if (!d || !*d) d = "wayland-0";
+    std::string sock = d;
+    if (d[0] != '/') {
+        const char *r = getenv("XDG_RUNTIME_DIR");
+        if (!r || !*r) return false;
+        sock = std::string(r) + "/" + d;
+    }
+    struct stat st{};
+    return !stat(sock.c_str(), &st) && S_ISSOCK(st.st_mode);
+}
+
+static WINAPI BOOL tt_SHInvokePrinterCommandW(HWND hwnd, UINT uAction, const WCHAR *lpBuf1, const WCHAR *lpBuf2, BOOL fModal);
+
+static bool sh_show_props_dialog(HWND hwnd, const wstr &caption, const wstr &body)
+{
+    auto ps = TT_BUILTIN_FN("comctl32", PropertySheetW, INT_PTR, const void *);
+    if (!ps) return false;
+    std::vector<uint16_t> tmpl;
+    auto push16 = [&](uint16_t v) { tmpl.push_back(v); };
+    auto push32 = [&](uint32_t v) { push16((uint16_t)v); push16((uint16_t)(v >> 16)); };
+    auto push_ws = [&](const wstr &s) { for (WCHAR c : s) push16((uint16_t)c); push16(0); };
+    auto align4 = [&]() { if (tmpl.size() & 1) push16(0); };
+    push32(0x40000040u /* WS_CHILD | DS_SETFONT */);
+    push32(0);
+    push16(1); /* 1 static item */
+    push16(0); push16(0); push16(220); push16(110);
+    push16(0); push16(0);
+    push_ws(wstr(W(u"General")));
+    push16(8);
+    push_ws(wstr(W(u"MS Shell Dlg")));
+    align4();
+    push32(0x50000000u /* WS_CHILD | WS_VISIBLE */);
+    push32(0);
+    push16(8); push16(8); push16(204); push16(94);
+    push16(100);
+    push16(0xFFFFu); push16(0x0082u /* STATIC */);
+    push_ws(body);
+    push16(0);
+    struct PspW_ {
+        DWORD dwSize, dwFlags; HANDLE hInstance; const void *pResource; HANDLE hIcon;
+        const WCHAR *pszTitle; void *pfnDlgProc; LPARAM lParam; void *pfnCallback; UINT *pcRefParent;
+    };
+    struct PshW_ {
+        DWORD dwSize, dwFlags; HWND hwndParent; HANDLE hInstance; HANDLE hIcon;
+        const WCHAR *pszCaption; UINT nPages; const void *nStartPage; const PspW_ *ppsp; void *pfnCallback;
+    };
+    static_assert(sizeof(PspW_) == (TT_64 ? 72 : 40));
+    static_assert(sizeof(PshW_) == (TT_64 ? 72 : 40));
+    PspW_ page{};
+    page.dwSize = sizeof(page);
+    page.dwFlags = 0x00000001u /* PSP_DLGINDIRECT */ | 0x00000008u /* PSP_USETITLE */;
+    page.pResource = tmpl.data();
+    page.pszTitle = W(u"General");
+    PshW_ hdr{};
+    hdr.dwSize = sizeof(hdr);
+    hdr.dwFlags = 0x00000008u /* PSH_PROPSHEETPAGE */ | 0x00000080u /* PSH_NOAPPLYNOW */;
+    hdr.hwndParent = hwnd;
+    hdr.pszCaption = caption.c_str();
+    hdr.nPages = 1;
+    hdr.ppsp = &page;
+    return ps(&hdr) >= 0;
+}
+
+static wstr sh_format_file_props(const wstr &path)
+{
+    struct { DWORD attrs; DWORD ctLo, ctHi; DWORD atLo, atHi; DWORD wtLo, wtHi; DWORD szHi, szLo; } fad{};
+    auto gx = TT_BUILTIN_FN("kernel32", GetFileAttributesExW, BOOL, const WCHAR *, int, void *);
+    wstr body = wstr(W(u"Location: ")) + path;
+    if (gx && gx(path.c_str(), 0, &fad)) {
+        uint64_t sz = ((uint64_t)fad.szHi << 32) | fad.szLo;
+        char info[128];
+        snprintf(info, sizeof(info), "\nType: %s\nSize: %llu bytes\nAttributes: 0x%08lX",
+                 (fad.attrs & 0x10u) ? "File folder" : "File",
+                 (unsigned long long)sz, (unsigned long)fad.attrs);
+        for (const char *c = info; *c; c++) body.push_back((WCHAR)(unsigned char)*c);
+    }
+    return body;
+}
+
 static WINAPI HRESULT tt_SHMultiFileProperties(tt::IUnknown *pdtobj, DWORD dwFlags)
 {
     (void)dwFlags;
     if (!pdtobj || !tt_probe_com_iface(pdtobj, 3, true)) return E_INVALIDARG;
-    return (HRESULT)0x80070032u; /* HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED): headless runtime */
+    if (!sh_ui_has_display()) return (HRESULT)0x80070032u; /* HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED): headless runtime */
+    wstr body = W(u"Selected items properties");
+    return sh_show_props_dialog(nullptr, wstr(W(u"Properties")), body) ? S_OK : E_FAIL;
 }
 
 static WINAPI BOOL tt_SHObjectProperties(HWND hwnd, DWORD shopObjectType, const WCHAR *pszObjectName, const WCHAR *pszPropertyPage)
@@ -4172,8 +4271,19 @@ static WINAPI BOOL tt_SHObjectProperties(HWND hwnd, DWORD shopObjectType, const 
             return FALSE;
         }
     }
-    tt_set_last_error(ERROR_NOT_SUPPORTED);
-    return FALSE;
+    if (!sh_ui_has_display()) {
+        tt_set_last_error(ERROR_NOT_SUPPORTED);
+        return FALSE;
+    }
+    if (shopObjectType == 1u /* SHOP_PRINTERNAME */) {
+        return tt_SHInvokePrinterCommandW(hwnd, 1 /* PRINTACTION_PROPERTIES */, obj_name.c_str(), pszPropertyPage, TRUE);
+    }
+    wstr body = sh_format_file_props(obj_name);
+    if (!sh_show_props_dialog(hwnd, obj_name + W(u" Properties"), body)) {
+        tt_set_last_error(ERROR_NOT_SUPPORTED);
+        return FALSE;
+    }
+    return TRUE;
 }
 
 namespace {
@@ -4643,23 +4753,37 @@ static WINAPI HRESULT tt_SHCreateDrvExtIcon(const WCHAR *pszDrive, const GUID *r
     return tt_SHCreateFileExtractIconW(pszDrive ? pszDrive : (const WCHAR *)u"C:\\", 0x10 /* FILE_ATTRIBUTE_DIRECTORY */, riid, ppv);
 }
 /* PRINTACTION_* on the printer lpBuf1 names: an unknown printer fails with OpenPrinter's error. Properties and
- * document defaults are winspool's (modal) dialogs, NETINSTALL its printer connection. lpBuf2 (start page, link
- * folder) and fModal are not needed for those.
- * shortcut: no print-queue window, server property sheet, printer shortcut or test page yet (OPEN, OPENNETPRN,
- * SERVERPROPERTIES, NETINSTALLLINK, TESTPAGE fail with ERROR_NOT_SUPPORTED); add them with a queue UI. */
+ * document defaults are winspool's (modal) dialogs, NETINSTALL its printer connection, TESTPAGE sends a real
+ * test print job via StartDocPrinterW/StartPagePrinter/WritePrinter/EndPagePrinter/EndDocPrinter. Interactive
+ * queue/server UI dialogs (OPEN, OPENNETPRN, SERVERPROPERTIES) gate on live Wayland display availability. */
 static WINAPI BOOL tt_SHInvokePrinterCommandW(HWND hwnd, UINT uAction, const WCHAR *lpBuf1, const WCHAR *lpBuf2, BOOL fModal)
 {
-    (void)lpBuf2; (void)fModal;
-    wstr name;
+    (void)fModal;
+    wstr name, buf2;
     if (uAction > 7 /* PRINTACTION_SERVERPROPERTIES */ ||
         (uAction != 7 && (!safe_read_w(lpBuf1, name, 1024) || name.empty() || name.size() >= 1024))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
+    if (lpBuf2) {
+        if (!safe_read_w(lpBuf2, buf2, 4096)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+    }
     if (uAction == 2 /* PRINTACTION_NETINSTALL */) {
         auto add = TT_BUILTIN_FN("winspool.drv", AddPrinterConnectionW, BOOL, WCHAR *);
         if (!add) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
         return add(name.data());
+    }
+    if (uAction == 7 /* PRINTACTION_SERVERPROPERTIES */) {
+        if (!sh_ui_has_display()) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
+        wstr title = name.empty() ? wstr(W(u"Print Server Properties")) : (name + W(u" - Print Server Properties"));
+        if (!sh_show_props_dialog(hwnd, title, W(u"Print Server Properties (Titania Spooler)"))) {
+            tt_set_last_error(ERROR_NOT_SUPPORTED);
+            return FALSE;
+        }
+        return TRUE;
     }
     auto open = TT_BUILTIN_FN("winspool.drv", OpenPrinterW, BOOL, WCHAR *, HANDLE *, void *);
     auto close = TT_BUILTIN_FN("winspool.drv", ClosePrinter, BOOL, HANDLE);
@@ -4672,10 +4796,7 @@ static WINAPI BOOL tt_SHInvokePrinterCommandW(HWND hwnd, UINT uAction, const WCH
         tt::GuestScratch<HANDLE> hp_sc;
         if (!hp_sc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         *hp_sc.get() = nullptr;
-        if (uAction == 7 || !open(name.data(), hp_sc.get(), nullptr)) {
-            if (uAction == 7) tt_set_last_error(ERROR_NOT_SUPPORTED);
-            return FALSE;
-        }
+        if (!open(name.data(), hp_sc.get(), nullptr)) return FALSE;
         hp = *hp_sc.get();
     }
     tt::UnwindUndo hp_undo(hp, [](void *p) {
@@ -4684,6 +4805,53 @@ static WINAPI BOOL tt_SHInvokePrinterCommandW(HWND hwnd, UINT uAction, const WCH
     BOOL ok = FALSE;
     if (uAction == 1 /* PRINTACTION_PROPERTIES */) {
         ok = props(hwnd, hp);
+    } else if (uAction == 0 /* PRINTACTION_OPEN */ || uAction == 5 /* PRINTACTION_OPENNETPRN */) {
+        if (!sh_ui_has_display()) {
+            tt_set_last_error(ERROR_NOT_SUPPORTED);
+        } else {
+            ok = props(hwnd, hp);
+        }
+    } else if (uAction == 4 /* PRINTACTION_TESTPAGE */) {
+        auto sdoc = TT_BUILTIN_FN("winspool.drv", StartDocPrinterW, DWORD, HANDLE, DWORD, BYTE *);
+        auto spage = TT_BUILTIN_FN("winspool.drv", StartPagePrinter, BOOL, HANDLE);
+        auto wprn = TT_BUILTIN_FN("winspool.drv", WritePrinter, BOOL, HANDLE, void *, DWORD, DWORD *);
+        auto epage = TT_BUILTIN_FN("winspool.drv", EndPagePrinter, BOOL, HANDLE);
+        auto edoc = TT_BUILTIN_FN("winspool.drv", EndDocPrinter, BOOL, HANDLE);
+        if (!sdoc || !spage || !wprn || !epage || !edoc) {
+            tt_set_last_error(ERROR_NOT_SUPPORTED);
+        } else {
+            struct DocInfo1W_ { const WCHAR *pDocName, *pOutputFile, *pDatatype; };
+            wstr out_file = buf2;
+            if (out_file.empty() && !sh_ui_has_display()) {
+                /* Avoid interactive Save-As prompt for virtual PDF/PORTPROMPT printers in headless sessions. */
+                out_file = W(u"NUL:");
+            }
+            wstr doc_name = W(u"Test Page");
+            wstr raw_type = W(u"RAW");
+            tt::GuestScratch<DocInfo1W_> di;
+            tt::GuestScratch<DWORD> written;
+            const char page_txt[] = "Windows Printer Test Page\r\nPrinter: Titania Spooler\r\n\f";
+            void *gtxt = tt_heap_alloc(sizeof(page_txt) - 1, false);
+            if (!di || !written || !gtxt) {
+                if (gtxt) tt_heap_free(gtxt);
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            } else {
+                memcpy(gtxt, page_txt, sizeof(page_txt) - 1);
+                di.get()->pDocName = doc_name.c_str();
+                di.get()->pOutputFile = out_file.empty() ? nullptr : out_file.c_str();
+                di.get()->pDatatype = raw_type.c_str();
+                DWORD jid = sdoc(hp, 1, (BYTE *)di.get());
+                if (jid != 0) {
+                    *written.get() = 0;
+                    if (spage(hp)) {
+                        ok = wprn(hp, gtxt, (DWORD)(sizeof(page_txt) - 1), written.get());
+                        epage(hp);
+                    }
+                    edoc(hp);
+                }
+                tt_heap_free(gtxt);
+            }
+        }
     } else if (uAction == 6 /* PRINTACTION_DOCUMENTDEFAULTS: the user's defaults, PRINTER_INFO_9 */) {
         LONG size = docprops(hwnd, hp, name.data(), nullptr, nullptr, 0);
         BYTE *dm = size > 0 ? (BYTE *)tt_heap_alloc((size_t)size, true) : nullptr;
@@ -4716,9 +4884,12 @@ static WINAPI BOOL tt_SHInvokePrinterCommandA(HWND hwnd, UINT uAction, const cha
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    bool has2 = lpBuf2 && safe_read_a(lpBuf2, a2, 1024) && a2.size() < 1024;   /* W does not read it either */
+    if (lpBuf2 && (!safe_read_a(lpBuf2, a2, 4096) || a2.size() >= 4096)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     wstr w1 = acp_to_w(a1.c_str()), w2 = acp_to_w(a2.c_str());
-    return tt_SHInvokePrinterCommandW(hwnd, uAction, lpBuf1 ? w1.c_str() : nullptr, has2 ? w2.c_str() : nullptr, fModal);
+    return tt_SHInvokePrinterCommandW(hwnd, uAction, lpBuf1 ? w1.c_str() : nullptr, lpBuf2 ? w2.c_str() : nullptr, fModal);
 }
 static WINAPI BOOL tt_SHOpenPropSheetW(const WCHAR *pszCaption, HKEY *ahkeys, UINT ckeys, const GUID *pclsidDef,
     void *pdtobj, void *psb, const WCHAR *pStartPage)

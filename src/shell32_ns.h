@@ -273,7 +273,7 @@ template <class Touch> inline bool touch_pages(const void *p, size_t n, Touch to
 inline bool can_read(const void *p, size_t n) { return touch_pages(p, n, [](void *a) { uint8_t b; return tt_peek_u8(a, &b); }); }
 inline bool can_write(void *p, size_t n) { return touch_pages(p, n, [](void *a) { return tt_touch_write_byte(a); }); }
 
-size_t pidl_size(const void *pidl, size_t max = 65536);   /* with the terminator; 0 = no valid list */
+size_t pidl_size(const void *pidl, size_t max = SIZE_MAX);   /* with the terminator; 0 = no valid list */
 Pidl pidl_copy(const void *pidl);
 void *pidl_dup(const Pidl &p);                             /* CoTaskMemAlloc'ed, the caller's */
 Pidl pidl_concat(const Pidl &a, const void *rel);
