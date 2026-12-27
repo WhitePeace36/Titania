@@ -1649,47 +1649,40 @@ static void test_cryptsp_capi(void)
         WCHAR nw[256] = { 0 };
         DWORD len = 0, dummy = 0;
 
-        /* Clean any prior user/machine override */
-        CHECK(pSetExW(NULL, PROV_RSA_FULL, NULL, CRYPT_USER_DEFAULT | CRYPT_DELETE_DEFAULT), "clean user default");
-        CHECK(pSetExW(NULL, PROV_RSA_FULL, NULL, CRYPT_MACHINE_DEFAULT | CRYPT_DELETE_DEFAULT), "clean machine default");
+        /* Clean any prior user/machine override (ignore if already absent) */
+        pSetExW(NULL, PROV_RSA_FULL, NULL, CRYPT_USER_DEFAULT | CRYPT_DELETE_DEFAULT);
+        pSetExW(NULL, PROV_RSA_FULL, NULL, CRYPT_MACHINE_DEFAULT | CRYPT_DELETE_DEFAULT);
 
-        CHECK(pSetA("Microsoft Base Cryptographic Provider v1.0", PROV_RSA_FULL), "CryptSetProviderA user default");
+        /* Win11 26100 (sweep120_win26100_{x64,x86}.tsv S120-NSC-45):
+         * absent CRYPT_DELETE_DEFAULT fails ERROR_FILE_NOT_FOUND (2), and
+         * CRYPT_USER_DEFAULT set fails ERROR_CALL_NOT_IMPLEMENTED (120). */
+        SetLastError(0);
+        CHECK(!pSetExW(NULL, PROV_RSA_FULL, NULL, CRYPT_USER_DEFAULT | CRYPT_DELETE_DEFAULT) &&
+              GetLastError() == ERROR_FILE_NOT_FOUND, "absent user delete -> ERROR_FILE_NOT_FOUND");
+        SetLastError(0);
+        CHECK(!pSetExW(NULL, PROV_RSA_FULL, NULL, CRYPT_MACHINE_DEFAULT | CRYPT_DELETE_DEFAULT) &&
+              GetLastError() == ERROR_FILE_NOT_FOUND, "absent machine delete -> ERROR_FILE_NOT_FOUND");
+
+        SetLastError(0);
+        CHECK(!pSetA("Microsoft Base Cryptographic Provider v1.0", PROV_RSA_FULL) &&
+              GetLastError() == ERROR_CALL_NOT_IMPLEMENTED, "CryptSetProviderA user default -> 120");
         len = sizeof na;
         CHECK(CryptGetDefaultProviderA(PROV_RSA_FULL, NULL, CRYPT_USER_DEFAULT, na, &len) &&
-              !strcmp(na, "Microsoft Base Cryptographic Provider v1.0"),
-              "GetDefaultProviderA sees CryptSetProviderA value '%s'", na);
+              !strcmp(na, "Microsoft Strong Cryptographic Provider"),
+              "GetDefaultProviderA remains Strong after failed user set '%s'", na);
 
-        /* H1: Verify real Windows HKCU path (Software\Microsoft\Cryptography\Provider Type 001) */
-        HKEY hk = NULL;
-        CHECK(RegOpenKeyExW(HKEY_CURRENT_USER,
-                            L"SOFTWARE\\Microsoft\\Cryptography\\Provider Type 001",
-                            0, KEY_READ, &hk) == ERROR_SUCCESS && hk != NULL, "H1: HKCU Provider Type 001 key exists");
-        if (hk) {
-            DWORD rtype = 0, cb = sizeof nw;
-            CHECK(RegQueryValueExW(hk, L"Name", NULL, &rtype, (BYTE *)nw, &cb) == ERROR_SUCCESS &&
-                  rtype == REG_SZ && !wcscmp(nw, L"Microsoft Base Cryptographic Provider v1.0"),
-                  "H1: HKCU Provider Type 001 Name matches");
-            RegCloseKey(hk);
-        }
-
-        CHECK(pSetW(L"Microsoft Enhanced Cryptographic Provider v1.0", PROV_RSA_FULL), "CryptSetProviderW user default");
-        len = sizeof nw;
-        CHECK(CryptGetDefaultProviderW(PROV_RSA_FULL, NULL, CRYPT_USER_DEFAULT, nw, &len) &&
-              !wcscmp(nw, L"Microsoft Enhanced Cryptographic Provider v1.0"),
-              "GetDefaultProviderW sees CryptSetProviderW value");
-
-        /* M4: CryptSetProviderExA ignores unreadable prov_name under CRYPT_DELETE_DEFAULT */
-        CHECK(pSetExA((LPCSTR)(ULONG_PTR)0x1, PROV_RSA_FULL, NULL, CRYPT_USER_DEFAULT | CRYPT_DELETE_DEFAULT),
-              "M4: CryptSetProviderExA ignores prov_name under CRYPT_DELETE_DEFAULT");
+        SetLastError(0);
+        CHECK(!pSetW(L"Microsoft Enhanced Cryptographic Provider v1.0", PROV_RSA_FULL) &&
+              GetLastError() == ERROR_CALL_NOT_IMPLEMENTED, "CryptSetProviderW user default -> 120");
         len = sizeof nw;
         CHECK(CryptGetDefaultProviderW(PROV_RSA_FULL, NULL, CRYPT_USER_DEFAULT, nw, &len) &&
               !wcscmp(nw, L"Microsoft Strong Cryptographic Provider"),
-              "after delete reverts to default Strong provider");
+              "GetDefaultProviderW remains Strong after failed user set");
 
         /* Machine default roundtrip (HKLM\...\Defaults\Provider Types\Type 001) */
         CHECK(pSetExA("Microsoft Base Cryptographic Provider v1.0", PROV_RSA_FULL, NULL, CRYPT_MACHINE_DEFAULT),
               "CryptSetProviderExA machine default");
-        hk = NULL;
+        HKEY hk = NULL;
         CHECK(RegOpenKeyExW(HKEY_LOCAL_MACHINE,
                             L"SOFTWARE\\Microsoft\\Cryptography\\Defaults\\Provider Types\\Type 001",
                             0, KEY_READ, &hk) == ERROR_SUCCESS && hk != NULL, "H1: HKLM Type 001 key exists");
@@ -1704,12 +1697,40 @@ static void test_cryptsp_capi(void)
         CHECK(CryptGetDefaultProviderA(PROV_RSA_FULL, NULL, CRYPT_MACHINE_DEFAULT, na, &len) &&
               !strcmp(na, "Microsoft Base Cryptographic Provider v1.0"),
               "GetDefaultProviderA machine sees override '%s'", na);
-        CHECK(pSetExA(NULL, PROV_RSA_FULL, NULL, CRYPT_MACHINE_DEFAULT | CRYPT_DELETE_DEFAULT),
-              "delete machine default");
+        /* Win11 26100 (S120-NSC-45): CryptAcquireContextW honors HKLM CRYPT_MACHINE_DEFAULT override */
+        {
+            HCRYPTPROV hp_m = 0;
+            char aname[256] = { 0 };
+            DWORD alen = sizeof aname;
+            CHECK(CryptAcquireContextW(&hp_m, NULL, NULL, PROV_RSA_FULL, CRYPT_VERIFYCONTEXT), "CryptAcquireContextW honors HKLM override");
+            if (hp_m) {
+                CHECK(CryptGetProvParam(hp_m, PP_NAME, (BYTE *)aname, &alen, 0) &&
+                      !strcmp(aname, "Microsoft Base Cryptographic Provider v1.0"),
+                      "CryptAcquireContextW got Base provider '%s'", aname);
+                CryptReleaseContext(hp_m, 0);
+            }
+        }
+        /* M4: CryptSetProviderExA ignores unreadable prov_name under CRYPT_DELETE_DEFAULT */
+        CHECK(pSetExA((LPCSTR)(ULONG_PTR)0x1, PROV_RSA_FULL, NULL, CRYPT_MACHINE_DEFAULT | CRYPT_DELETE_DEFAULT),
+              "M4: CryptSetProviderExA ignores prov_name under CRYPT_DELETE_DEFAULT");
+        SetLastError(0);
+        CHECK(!pSetExA(NULL, PROV_RSA_FULL, NULL, CRYPT_MACHINE_DEFAULT | CRYPT_DELETE_DEFAULT) &&
+              GetLastError() == ERROR_FILE_NOT_FOUND,
+              "second delete machine default -> ERROR_FILE_NOT_FOUND");
         len = sizeof na;
         CHECK(CryptGetDefaultProviderA(PROV_RSA_FULL, NULL, CRYPT_MACHINE_DEFAULT, na, &len) &&
               !strcmp(na, "Microsoft Strong Cryptographic Provider"),
               "after machine delete reverts to Strong provider");
+        {
+            HCRYPTPROV hp_r = 0;
+            char aname[256] = { 0 };
+            DWORD alen = sizeof aname;
+            CHECK(CryptAcquireContextW(&hp_r, NULL, NULL, PROV_RSA_FULL, CRYPT_VERIFYCONTEXT) &&
+                  CryptGetProvParam(hp_r, PP_NAME, (BYTE *)aname, &alen, 0) &&
+                  !strcmp(aname, "Microsoft Strong Cryptographic Provider"),
+                  "CryptAcquireContextW reverts to Strong '%s'", aname);
+            if (hp_r) CryptReleaseContext(hp_r, 0);
+        }
 
         /* H2: Registry subkey traversal & missing-Type provider key rejected */
         {
@@ -1720,7 +1741,7 @@ static void test_cryptsp_capi(void)
                                 0, NULL, 0, KEY_WRITE, NULL, &h_notype, NULL) == ERROR_SUCCESS) {
                 RegCloseKey(h_notype);
                 SetLastError(0);
-                CHECK(!pSetExW(L"TestNoType391", PROV_RSA_FULL, NULL, CRYPT_USER_DEFAULT) &&
+                CHECK(!pSetExW(L"TestNoType391", PROV_RSA_FULL, NULL, CRYPT_MACHINE_DEFAULT) &&
                       GetLastError() == (DWORD)NTE_BAD_PROVIDER, "H2: provider key missing Type rejected");
                 RegDeleteKeyW(HKEY_LOCAL_MACHINE,
                               L"SOFTWARE\\Microsoft\\Cryptography\\Defaults\\Provider\\TestNoType391");
@@ -1731,7 +1752,7 @@ static void test_cryptsp_capi(void)
                 RegSetValueExW(h_child, L"Type", 0, REG_DWORD, (const BYTE *)&one, sizeof one);
                 RegCloseKey(h_child);
                 SetLastError(0);
-                CHECK(!pSetExW(L"TestParent391\\Child391", PROV_RSA_FULL, NULL, CRYPT_USER_DEFAULT) &&
+                CHECK(!pSetExW(L"TestParent391\\Child391", PROV_RSA_FULL, NULL, CRYPT_MACHINE_DEFAULT) &&
                       GetLastError() == (DWORD)NTE_BAD_PROVIDER, "H2: backslash traversal in prov_name rejected");
                 RegDeleteKeyW(HKEY_LOCAL_MACHINE,
                               L"SOFTWARE\\Microsoft\\Cryptography\\Defaults\\Provider\\TestParent391\\Child391");
@@ -1756,16 +1777,16 @@ static void test_cryptsp_capi(void)
 
         /* Validation errors */
         SetLastError(0);
-        CHECK(!pSetExW(L"No Such CSP", PROV_RSA_FULL, NULL, CRYPT_USER_DEFAULT) &&
+        CHECK(!pSetExW(L"No Such CSP", PROV_RSA_FULL, NULL, CRYPT_MACHINE_DEFAULT) &&
               GetLastError() == (DWORD)NTE_BAD_PROVIDER, "unknown provider -> NTE_BAD_PROVIDER");
         SetLastError(0);
-        CHECK(!pSetExW(MS_ENH_RSA_AES_PROV_W, PROV_RSA_FULL, NULL, CRYPT_USER_DEFAULT) &&
+        CHECK(!pSetExW(MS_ENH_RSA_AES_PROV_W, PROV_RSA_FULL, NULL, CRYPT_MACHINE_DEFAULT) &&
               GetLastError() == (DWORD)NTE_PROV_TYPE_NO_MATCH, "type mismatch -> NTE_PROV_TYPE_NO_MATCH");
         SetLastError(0);
-        CHECK(!pSetExW(L"Microsoft Strong Cryptographic Provider", 0, NULL, CRYPT_USER_DEFAULT) &&
+        CHECK(!pSetExW(L"Microsoft Strong Cryptographic Provider", 0, NULL, CRYPT_MACHINE_DEFAULT) &&
               GetLastError() == (DWORD)NTE_BAD_PROV_TYPE, "type 0 -> NTE_BAD_PROV_TYPE");
         SetLastError(0);
-        CHECK(!pSetExW(L"Microsoft Strong Cryptographic Provider", PROV_RSA_FULL, &dummy, CRYPT_USER_DEFAULT) &&
+        CHECK(!pSetExW(L"Microsoft Strong Cryptographic Provider", PROV_RSA_FULL, &dummy, CRYPT_MACHINE_DEFAULT) &&
               GetLastError() == ERROR_INVALID_PARAMETER, "non-NULL reserved");
         SetLastError(0);
         CHECK(!pSetExW(L"Microsoft Strong Cryptographic Provider", PROV_RSA_FULL, NULL, 0) &&
@@ -1778,8 +1799,11 @@ static void test_cryptsp_capi(void)
         CHECK(!pSetExW(NULL, PROV_RSA_FULL, NULL, CRYPT_DELETE_DEFAULT) &&
               GetLastError() == (DWORD)NTE_BAD_FLAGS, "DELETE_DEFAULT without scope -> NTE_BAD_FLAGS");
         SetLastError(0);
-        CHECK(!pSetExW(NULL, PROV_RSA_FULL, NULL, CRYPT_USER_DEFAULT) &&
+        CHECK(!pSetExW(NULL, PROV_RSA_FULL, NULL, CRYPT_MACHINE_DEFAULT) &&
               GetLastError() == ERROR_INVALID_PARAMETER, "NULL name without DELETE_DEFAULT");
+        SetLastError(0);
+        CHECK(!pSetExW(L"Microsoft Strong Cryptographic Provider", PROV_RSA_FULL, NULL, CRYPT_USER_DEFAULT) &&
+              GetLastError() == ERROR_CALL_NOT_IMPLEMENTED, "CRYPT_USER_DEFAULT -> ERROR_CALL_NOT_IMPLEMENTED");
     }
 
     FreeLibrary(hsp);

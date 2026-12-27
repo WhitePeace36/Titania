@@ -300,15 +300,21 @@ static void test_get_module_filename_live(void)
     HMODULE hK32 = GetModuleHandleW(L"kernel32.dll");
     CHECK(hK32 != NULL, "kernel32 handle NULL");
 
-    /* Zero buffer size fails before hModule validation on both W and A */
+    /* Win11 26100 (sweep121_win26100_{x64,x86}.tsv S121-LC-43): hModule is validated before size==0 on both W and A */
     WCHAR wbuf[512];
     char abuf[512];
     SetLastError(0);
-    CHECK(GetModuleFileNameW((HMODULE)(ULONG_PTR)0x1234, wbuf, 0) == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER,
-          "GetModuleFileNameW size=0 gle=%lu", GetLastError());
+    CHECK(GetModuleFileNameW((HMODULE)(ULONG_PTR)0x1234, wbuf, 0) == 0 && GetLastError() == ERROR_MOD_NOT_FOUND,
+          "GetModuleFileNameW bad size=0 gle=%lu", GetLastError());
     SetLastError(0);
-    CHECK(GetModuleFileNameA((HMODULE)(ULONG_PTR)0x1234, abuf, 0) == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER,
-          "GetModuleFileNameA size=0 gle=%lu", GetLastError());
+    CHECK(GetModuleFileNameA((HMODULE)(ULONG_PTR)0x1234, abuf, 0) == 0 && GetLastError() == ERROR_MOD_NOT_FOUND,
+          "GetModuleFileNameA bad size=0 gle=%lu", GetLastError());
+    SetLastError(0);
+    CHECK(GetModuleFileNameW(hK32, wbuf, 0) == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER,
+          "GetModuleFileNameW valid size=0 gle=%lu", GetLastError());
+    SetLastError(0);
+    CHECK(GetModuleFileNameA(hK32, abuf, 0) == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER,
+          "GetModuleFileNameA valid size=0 gle=%lu", GetLastError());
 
     /* Patch PEB->ImageBaseAddress to hK32 and verify GetModuleFileNameW/A(NULL, ...) returns kernel32 path */
     WCHAR k32_path[512] = L"";

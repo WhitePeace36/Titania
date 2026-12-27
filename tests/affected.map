@@ -16723,3 +16723,13 @@ src/kernel32_more.cpp              ^test_s121_fs_reg_env_1440\b
 src/process_env.cpp                ^test_s121_fs_reg_env_1440\b
 src/builtin_programs.cpp           ^test_s121_fs_reg_env_1440\b
 tests/test_s121_fs_reg_env_1440.c  ^test_s121_fs_reg_env_1440\b
+# Sweep-120 Wave E (S120-OPEN-8/9/10/12) + Sweep-121 Wave 5 (S121-OPEN-2/22/37)
+src/winhttp.cpp              ^test_s120_e_net_cry_1440\b
+src/wininet.cpp              ^test_s120_e_net_cry_1440\b
+src/rpc_rt.cpp               ^test_s120_e_net_cry_1440\b
+src/crypto.cpp               ^test_s120_e_net_cry_1440\b
+src/crypto_capi_rsa.inc      ^test_s120_e_net_cry_1440\b
+src/loader.cpp               ^test_s120_e_net_cry_1440\b
+src/loader_api.cpp           ^test_s120_e_net_cry_1440\b
+src/loader_builtin.cpp       ^test_s120_e_net_cry_1440\b
+tests/test_s120_e_net_cry_1440.c ^test_s120_e_net_cry_1440\b

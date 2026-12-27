@@ -702,8 +702,10 @@ int main(void)
     test_powrprof(noaccess);
     test_mscms(noaccess);
     test_wtsapi32(noaccess);
-    test_winhttp(noaccess);
+    /* Win11 26100 (sweep120_win26100_{x64,x86}.tsv S120-NSC-15): WinHttpOpen implicitly calls WSAStartup,
+     * so pre-WSAStartup checks in test_ws2_32 must run before test_winhttp. */
     test_ws2_32(noaccess);
+    test_winhttp(noaccess);
     test_rev867_fixes(noaccess);
 
     if (noaccess) VirtualFree(noaccess, 0, MEM_RELEASE);

@@ -609,8 +609,22 @@ static BOOL acquire(ULONG_PTR *out, const std::string *cont, const std::string *
         }
         if (!known) return fail(NTE_KEYSET_NOT_DEF__);
     } else {
+        /* Win11 26100 (S120-NSC-45): honor HKCU/HKLM default provider overrides before built-in table */
+        std::vector<WCHAR> reg_w;
+        if ((!(flags & CRYPT_MACHINE_KEYSET_) &&
+             read_reg_default_provider((HANDLE)(ULONG_PTR)0x80000001 /* HKCU */, type, true, reg_w)) ||
+            read_reg_default_provider((HANDLE)(ULONG_PTR)0x80000002 /* HKLM */, type, false, reg_w)) {
+            std::string rname = wstr8(reg_w.data());
+            for (auto &pn : prov_names) {
+                if (!strcasecmp(pn.name, rname.c_str()) &&
+                    (pn.type == type || (pn.type == 1 && (type == 1 || type == 24)) || (pn.type == 24 && type == 1))) {
+                    name = pn.name;
+                    break;
+                }
+            }
+        }
         /* Win11 has no default for PROV_RSA_SIG (no Defaults\Provider Types\Type 002) */
-        if (type != 2) for (auto &pt : prov_types) if (pt.type == type) { name = pt.def_prov; break; }
+        if (name.empty() && type != 2) for (auto &pt : prov_types) if (pt.type == type) { name = pt.def_prov; break; }
         if (name.empty()) return fail(0x80090017 /* NTE_PROV_TYPE_NOT_DEF */);
     }
     if (out) { ULONG_PTR z = 0; memcpy(out, &z, sizeof z); }   /* the provider and its type resolved: cleared from here on */

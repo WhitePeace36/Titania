@@ -1557,6 +1557,18 @@ static WINAPI LONG tt_RpcStringBindingParseW(const WCHAR *sb, WCHAR **obj, WCHAR
     if (!rpc_probe_w(sb)) return RPC_S_INVALID_ARG;
     return parse_out<WCHAR>(from_w(sb), obj, ps, addr, ep, opt, dup_w);
 }
+[[gnu::noinline]] static void ensure_wsa(void)
+{
+    static int started = 0;
+    if (__builtin_expect(__atomic_load_n(&started, __ATOMIC_ACQUIRE), 1)) return;
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    tt::ScopedLock lk(mu);
+    if (__atomic_load_n(&started, __ATOMIC_RELAXED)) return;
+    if (auto fn = (int (WINAPI *)(WORD, void *))tt_builtin_lookup("ws2_32", "WSAStartup")) {
+        alignas(8) uint8_t wd[512];
+        if (fn(0x0202, wd) == 0) __atomic_store_n(&started, 1, __ATOMIC_RELEASE);
+    }
+}
 static LONG from_string(const std::string &sb, void **out)
 {
     if (!out) return RPC_S_INVALID_ARG;
@@ -1575,6 +1587,8 @@ static LONG from_string(const std::string &sb, void **out)
     if (!o.empty()) parse_guid(o, &b->object);
     fill_random(&b->assoc, sizeof b->assoc);
     *out = binding_publish(b);
+    if (ps == PS_TCP) ensure_wsa();
+    tt_set_last_error(0);
     return 0;
 }
 static WINAPI LONG tt_RpcBindingFromStringBindingA(const char *sb, void **out) { if (!sb) return RPC_S_INVALID_STRING_BINDING; return from_string(from_a(sb), out); }

@@ -348,12 +348,16 @@ static void test_k32_actctx_ldr(const WCHAR *tdir)
     CHECK(GetModuleHandleW(L"System32\\kernel32.dll") == GetModuleHandleW(L"kernel32.dll"),
           "GetModuleHandleW(System32\\kernel32.dll)");
 
-    /* GetModuleFileNameW with nSize=0 checks buffer size before module lookup */
+    /* Win11 26100 (sweep121_win26100_{x64,x86}.tsv S121-LC-43): GetModuleFileNameW validates hModule before nSize==0 */
     WCHAR mf[4];
     SetLastError(0);
     DWORD mfr = GetModuleFileNameW((HMODULE)(uintptr_t)0x12345678, mf, 0);
-    CHECK(mfr == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER,
+    CHECK(mfr == 0 && GetLastError() == ERROR_MOD_NOT_FOUND,
           "GetModuleFileNameW(bad, buf, 0) r=%lu err=%lu", (unsigned long)mfr, (unsigned long)GetLastError());
+    SetLastError(0);
+    mfr = GetModuleFileNameW(GetModuleHandleW(L"kernel32.dll"), mf, 0);
+    CHECK(mfr == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER,
+          "GetModuleFileNameW(k32, buf, 0) r=%lu err=%lu", (unsigned long)mfr, (unsigned long)GetLastError());
 
     /* SearchPathW with relative subpath containing '\' joins lpPath */
     CreateDirectoryW(sub_dir, NULL);

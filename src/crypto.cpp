@@ -843,15 +843,15 @@ static WINAPI BOOL tt_CryptSetProviderExW(const WCHAR *prov_name, DWORD type, DW
         if (!ropen || !rdel || !rclose) return fail(ERROR_CALL_NOT_IMPLEMENTED);
         HANDLE hk = nullptr;
         LONG r = ropen(root, subkey.data(), 0, 0x0002 /* KEY_SET_VALUE */, &hk);
-        if (r == 2 /* ERROR_FILE_NOT_FOUND */) return TRUE;
         if (r != 0) return fail((DWORD)r);
         r = rdel(hk, (const WCHAR *)u"Name");
         rclose(hk);
-        if (r != 0 && r != 2 /* ERROR_FILE_NOT_FOUND */) return fail((DWORD)r);
-        return TRUE;
+        return r == 0 ? TRUE : fail((DWORD)r);
     }
 
     if (!prov_name) return fail(ERROR_INVALID_PARAMETER);
+    /* Win11 26100 (S120-NSC-45): CRYPT_USER_DEFAULT without CRYPT_DELETE_DEFAULT fails ERROR_CALL_NOT_IMPLEMENTED */
+    if (user) return fail(ERROR_CALL_NOT_IMPLEMENTED);
     size_t wlen = 0;
     if (!tt_safe_wcsnlen(prov_name, 1024, &wlen)) return fail(ERROR_INVALID_PARAMETER);
     if (wlen == 0 || wlen >= 1024) return fail(ERROR_INVALID_PARAMETER);

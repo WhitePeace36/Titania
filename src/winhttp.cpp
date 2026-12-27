@@ -1106,6 +1106,18 @@ static WINAPI DWORD tt_WinHttpResetAutoProxy(void *session, DWORD flags)
 static WINAPI BOOL tt_WinHttpCheckPlatform(void) { return TRUE; }
 
 /* ---- sessions, connections, requests ---- */
+[[gnu::noinline]] static void ensure_wsa(void)
+{
+    static int started = 0;
+    if (__builtin_expect(__atomic_load_n(&started, __ATOMIC_ACQUIRE), 1)) return;
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    tt::ScopedLock lk(mu);
+    if (__atomic_load_n(&started, __ATOMIC_RELAXED)) return;
+    if (auto fn = (int (WINAPI *)(WORD, void *))tt_builtin_lookup("ws2_32", "WSAStartup")) {
+        alignas(8) uint8_t wd[512];
+        if (fn(0x0202, wd) == 0) __atomic_store_n(&started, 1, __ATOMIC_RELEASE);
+    }
+}
 static WINAPI void *tt_WinHttpOpen(const WCHAR *agent, DWORD access, const WCHAR *proxy, const WCHAR *bypass, DWORD flags)
 {
     if (flags & ~0x30000000u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
@@ -1128,7 +1140,7 @@ static WINAPI void *tt_WinHttpOpen(const WCHAR *agent, DWORD access, const WCHAR
     h->share = tt_http_share_new();  /* cookies and connections per session, as on Windows */
     if (!tt_http_available()) TT_FIXME("WinHTTP: no libcurl; requests will fail\n");
     void *ret = publish(h.get());
-    if (ret) tt_set_last_error(0);
+    if (ret) { ensure_wsa(); tt_set_last_error(0); }
     return ret;
 }
 static WINAPI void *tt_WinHttpConnect(void *s, const WCHAR *server, WORD port, DWORD reserved)
@@ -3274,14 +3286,18 @@ static WINAPI BOOL tt_WinHttpGetProxyForUrl(void *h, const WCHAR *url, void *opt
     if (!get(h, K_SESSION)) return FALSE;
 
     tt_url_parts p;
-    if (!tt_url_split(u.c_str(), u.size(), p) || !p.authority || p.host[1] == p.host[0]) {
-        tt_set_last_error(12005 /* ERROR_WINHTTP_INVALID_URL */);
+    if (!tt_url_split(u.c_str(), u.size(), p)) {
+        tt_set_last_error(12006 /* ERROR_WINHTTP_UNRECOGNIZED_SCHEME */);
         return FALSE;
     }
     std::string scheme = u.substr(p.scheme[0], p.scheme[1] - p.scheme[0]);
     for (char &c : scheme) c = (char)tolower((unsigned char)c);
     if (scheme != "http" && scheme != "https" && scheme != "ftp") {
-        tt_set_last_error(12006 /* ERROR_WINHTTP_UNRECOGNIZED_SCHEME */);
+        tt_set_last_error(0x8000FFFFu /* E_UNEXPECTED */);
+        return FALSE;
+    }
+    if (!p.authority || p.host[1] == p.host[0]) {
+        tt_set_last_error(12005 /* ERROR_WINHTTP_INVALID_URL */);
         return FALSE;
     }
 

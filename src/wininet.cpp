@@ -1464,6 +1464,19 @@ void ftp_parse_list_line(const std::string &raw, std::vector<FtpFindItem> &out)
 
 static std::atomic<bool> g_inet_inited{ false };
 
+[[gnu::noinline]] static void ensure_wsa(void)
+{
+    static int started = 0;
+    if (__builtin_expect(__atomic_load_n(&started, __ATOMIC_ACQUIRE), 1)) return;
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    tt::ScopedLock lk(mu);
+    if (__atomic_load_n(&started, __ATOMIC_RELAXED)) return;
+    if (auto fn = (int (WINAPI *)(WORD, void *))tt_builtin_lookup("ws2_32", "WSAStartup")) {
+        alignas(8) uint8_t wd[512];
+        if (fn(0x0202, wd) == 0) __atomic_store_n(&started, 1, __ATOMIC_RELEASE);
+    }
+}
+
 static void *open_session(const std::string &agent, DWORD access, const std::string &proxy, const std::string &bypass, DWORD flags)
 {
     g_inet_inited.store(true, std::memory_order_release);
@@ -1481,7 +1494,7 @@ static void *open_session(const std::string &agent, DWORD access, const std::str
     for (char &c : h->bypass) if (c == ';' || c == ' ') c = ',';
     if (!tt_http_available()) TT_FIXME("WinINet: no libcurl; requests will fail\n");
     void *ret = publish(h.get());
-    if (ret) tt_set_last_error(0);
+    if (ret) { ensure_wsa(); tt_set_last_error(0); }
     return ret;
 }
 static WINAPI HANDLE tt_InternetOpenW(const WCHAR *a, DWORD t, const WCHAR *p, const WCHAR *b, DWORD f)

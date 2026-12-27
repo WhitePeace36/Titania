@@ -2644,9 +2644,7 @@ static WINAPI void *tt_ResolveDelayLoadedAPI(void *base, const delay_desc *d, de
 extern uint8_t *tt_current_peb(void);
 static WINAPI DWORD tt_GetModuleFileNameW(HMODULE h, LPWSTR buf, DWORD size)
 {
-    /* Win11 26100: zero buffer length fails with ERROR_INSUFFICIENT_BUFFER before validating hModule */
-    if (!size) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
-    /* Win11: hModule == NULL resolves via live PEB->ImageBaseAddress; module paths come from live LDR FullDllName */
+    /* Win11 26100 (S121-LC-43): validate hModule before checking size == 0; NULL resolves via live PEB->ImageBaseAddress */
     void *target = (void *)h;
     bool from_peb = false;
     if (!target) {
@@ -2683,6 +2681,7 @@ static WINAPI DWORD tt_GetModuleFileNameW(HMODULE h, LPWSTR buf, DWORD size)
     if (target) tt::with_module_by_addr(target, copy_win_path);
     else if (!from_peb) copy_win_path(tt_main_module);
     if (!path) { tt_set_last_error(ERROR_MOD_NOT_FOUND); return 0; }
+    if (!size) { free(path); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
     size_t n = tt_wcslen(path);
     DWORD r = (DWORD)n;
     if (!buf) { tt_set_last_error(ERROR_INVALID_PARAMETER); r = 0; }
@@ -2816,7 +2815,6 @@ static WINAPI BOOL tt_QueryFullProcessImageNameA(HANDLE process, DWORD flags, LP
 }
 static WINAPI DWORD tt_GetModuleFileNameA(HMODULE h, LPSTR buf, DWORD size)
 {
-    if (!size) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
     WCHAR ws[1024];
     std::vector<WCHAR> wdyn;
     WCHAR *w = ws;
@@ -2829,6 +2827,7 @@ static WINAPI DWORD tt_GetModuleFileNameA(HMODULE h, LPSTR buf, DWORD size)
         n = tt_GetModuleFileNameW(h, w, wcap);
     }
     if (!n) return 0;
+    if (!size) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
     char *s = tt_w2acp(w, -1);
     if (!s) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
     size_t l = strlen(s);

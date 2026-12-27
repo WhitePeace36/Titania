@@ -811,6 +811,14 @@ void tt_loader::base_name_lower(const char *in, char *out, size_t outsz, bool st
         std::string f = tt_name_fold(out, i);
         if (f.size() < outsz) { i = f.size(); memcpy(out, f.data(), i); }
     }
+    /* Win11 26100 (S121-LC-41): strip trailing '.' only when it follows an explicit extension ("kernel32.dll." -> "kernel32.dll", keeping "kernel32." failing 126) */
+    if (!*p && i > 0 && out[i - 1] == '.') {
+        size_t end = i;
+        while (end > 0 && out[end - 1] == '.') end--;
+        for (size_t k = 1; k < end; k++) {
+            if (out[k] == '.') { i = end; break; }
+        }
+    }
     out[i] = 0;
     if (strip_ext && i > 4 && !strcmp(out + i - 4, ".dll")) out[i - 4] = 0;
 }

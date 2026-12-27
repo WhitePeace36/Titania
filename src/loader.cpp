@@ -7747,11 +7747,21 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
 {
     DWORD dummy; if (!err) err = &dummy;
     if (!name) { *err = ERROR_MOD_NOT_FOUND; return NULL; }
-    /* Strip trailing ASCII spaces from DLL names (Win11: LoadLibraryA("kernel32   ") loads kernel32.dll). */
+    /* Strip trailing ASCII spaces, plus trailing '.' when it follows an explicit extension
+     * (Win11 26100 S121-LC-41: "kernel32.dll." loads kernel32.dll while "kernel32." fails 126). */
     std::string trimmed_name;
-    size_t nlen = strlen(name);
-    if (nlen && name[nlen - 1] == ' ') {
-        while (nlen && name[nlen - 1] == ' ') nlen--;
+    size_t nlen = strlen(name), orig_len = nlen;
+    while (nlen && name[nlen - 1] == ' ') nlen--;
+    if (nlen && name[nlen - 1] == '.') {
+        size_t base = nlen;
+        while (base && name[base - 1] != '\\' && name[base - 1] != '/') base--;
+        size_t end = nlen;
+        while (end > base && name[end - 1] == '.') end--;
+        for (size_t k = base + 1; k < end; k++) {
+            if (name[k] == '.') { nlen = end; break; }
+        }
+    }
+    if (nlen != orig_len) {
         trimmed_name.assign(name, nlen);
         name = trimmed_name.c_str();
     }
