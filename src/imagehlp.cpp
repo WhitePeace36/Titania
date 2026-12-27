@@ -14,6 +14,7 @@
 #include "util/file_save.h"
 #include "util/guest_copy.h"
 #include "util/pe_view.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 extern DWORD tt_set_last_nt_error(NTSTATUS s);
 
@@ -73,8 +74,6 @@ constexpr unsigned DIR_LOAD_CONFIG_     = 10;
 constexpr unsigned DIR_BOUND_IMPORT_    = 11;
 constexpr unsigned DIR_IAT_             = 12;
 
-constexpr uint32_t MAX_CERT_BYTES       = 256u * 1024u * 1024u;
-constexpr uint32_t MAX_CERT_COUNT       = 65536u;
 constexpr size_t   STREAM_CHUNK_BYTES   = 65536u;
 constexpr size_t   MAX_GUEST_STR        = 32768u;
 
@@ -718,7 +717,7 @@ static bool update_pe_checksum_fd(int fd, uint64_t file_size, uint32_t cks_off)
 
 static bool compute_pe_checksum_mem(const uint8_t *base, uint64_t file_size, uint32_t cks_off, uint32_t &out_cks)
 {
-    uint8_t buf[4096];
+    uint8_t buf[2048];
     uint32_t sum = 0;
     uint64_t pos = 0;
     while (pos < file_size) {
@@ -753,7 +752,6 @@ static bool walk_certs_fd(int fd, const PeInfo &pe, std::vector<CertEntry> &cert
 
     uint32_t rel = 0;
     while (rel < pe.sec_table_size) {
-        if (certs.size() >= MAX_CERT_COUNT) return false;
         uint32_t rem = pe.sec_table_size - rel;
         if (rem < 8u) return false;
 
@@ -858,20 +856,21 @@ static WINAPI BOOL tt_ImageGetCertificateData(HANDLE FileHandle, DWORD Certifica
 
     const CertEntry &c = certs[CertificateIndex];
     DWORD need = c.dwLength;
-    if (need > MAX_CERT_BYTES) return fail(ERROR_INVALID_DATA);
     if (!Certificate || *RequiredLength < need) {
         *RequiredLength = need;
         return fail(ERROR_INSUFFICIENT_BUFFER);
     }
     if (!tt_mem_writable(Certificate, need)) return fail(ERROR_INVALID_PARAMETER);
 
-    std::vector<uint8_t> chunk_buf(std::min<size_t>(need, STREAM_CHUNK_BYTES));
+    size_t chunk_sz = std::min<size_t>(need, STREAM_CHUNK_BYTES);
+    std::unique_ptr<uint8_t[]> chunk_buf(new (std::nothrow) uint8_t[chunk_sz]);
+    if (!chunk_buf) return fail(ERROR_NOT_ENOUGH_MEMORY);
     uint8_t *dst = reinterpret_cast<uint8_t *>(Certificate);
     uint64_t pos = 0;
     while (pos < need) {
-        size_t n = (size_t)std::min<uint64_t>(need - pos, chunk_buf.size());
-        if (!pread_exact(fd, c.file_off + pos, chunk_buf.data(), n)) return fail(ERROR_INVALID_DATA);
-        memcpy(dst + pos, chunk_buf.data(), n);
+        size_t n = (size_t)std::min<uint64_t>(need - pos, chunk_sz);
+        if (!pread_exact(fd, c.file_off + pos, chunk_buf.get(), n)) return fail(ERROR_INVALID_DATA);
+        memcpy(dst + pos, chunk_buf.get(), n);
         pos += n;
     }
     *RequiredLength = need;
@@ -891,7 +890,7 @@ static WINAPI BOOL tt_ImageAddCertificate(HANDLE FileHandle, WIN_CERTIFICATE_ *C
         return fail(ERROR_INVALID_PARAMETER);
 
     DWORD cert_len = Certificate->dwLength;
-    if (cert_len < 8u || cert_len > MAX_CERT_BYTES)
+    if (cert_len < 8u)
         return fail(ERROR_INVALID_PARAMETER);
     if (!tt_mem_readable(Certificate, cert_len))
         return fail(ERROR_INVALID_PARAMETER);
@@ -900,7 +899,7 @@ static WINAPI BOOL tt_ImageAddCertificate(HANDLE FileHandle, WIN_CERTIFICATE_ *C
     if (padded_len64 > UINT32_MAX) return fail(ERROR_INVALID_PARAMETER);
     uint32_t padded_len = (uint32_t)padded_len64;
 
-    /* Copy caller's certificate up front and pin dwLength to prevent TOCTOU (non-throwing alloc up to 256 MiB). */
+    /* Copy caller's certificate up front and pin dwLength to prevent TOCTOU (fallible alloc). */
     std::unique_ptr<uint8_t[], decltype(&free)> entry((uint8_t *)calloc(1, padded_len), &free);
     if (!entry) return fail(ERROR_NOT_ENOUGH_MEMORY);
     if (!tt_peek_copy(entry.get(), Certificate, cert_len)) return fail(ERROR_INVALID_PARAMETER);
@@ -912,7 +911,6 @@ static WINAPI BOOL tt_ImageAddCertificate(HANDLE FileHandle, WIN_CERTIFICATE_ *C
 
     std::vector<CertEntry> certs;
     if (!walk_certs_fd(fd, pe, certs)) return fail(ERROR_INVALID_DATA);
-    if (certs.size() >= MAX_CERT_COUNT) return fail(ERROR_INVALID_DATA);
 
     uint32_t new_sec_off = 0;
     uint32_t new_sec_size = 0;
@@ -1137,7 +1135,7 @@ static void collect_import_exclusions(int fd, const PeInfo &pe, std::vector<File
     if (!rva_to_file_offset(pe.sections, pe.file_size, imp_rva, imp_off, &sec_end)) return;
 
     uint64_t max_bytes = std::min<uint64_t>(imp_size, sec_end - imp_off);
-    uint64_t max_descs = std::min<uint64_t>(max_bytes / sizeof(IMAGE_IMPORT_DESCRIPTOR_), 4096u);
+    uint64_t max_descs = max_bytes / sizeof(IMAGE_IMPORT_DESCRIPTOR_);
     const uint32_t thunk_size = pe.is_pe64 ? 8u : 4u;
 
     for (uint64_t i = 0; i < max_descs; i++) {
@@ -1155,7 +1153,7 @@ static void collect_import_exclusions(int fd, const PeInfo &pe, std::vector<File
             uint64_t iat_off = 0, iat_sec_end = 0;
             if (rva_to_file_offset(pe.sections, pe.file_size, d.FirstThunk, iat_off, &iat_sec_end)) {
                 uint64_t cur = iat_off;
-                uint64_t limit = std::min<uint64_t>(iat_sec_end, iat_off + (uint64_t)65536u * thunk_size);
+                uint64_t limit = iat_sec_end;
                 while (cur + thunk_size <= limit) {
                     uint8_t raw[8] = {};
                     if (!pread_exact(fd, cur, raw, thunk_size)) break;
@@ -1179,7 +1177,7 @@ static void collect_debug_exclusions(int fd, const PeInfo &pe, std::vector<FileR
     uint64_t dbg_off = 0, sec_end = 0;
     if (!rva_to_file_offset(pe.sections, pe.file_size, dbg_rva, dbg_off, &sec_end)) return;
     uint64_t max_bytes = std::min<uint64_t>(dbg_size, sec_end - dbg_off);
-    uint64_t count = std::min<uint64_t>(max_bytes / sizeof(IMAGE_DEBUG_DIRECTORY_), 1024u);
+    uint64_t count = max_bytes / sizeof(IMAGE_DEBUG_DIRECTORY_);
 
     for (uint64_t i = 0; i < count; i++) {
         IMAGE_DEBUG_DIRECTORY_ d;
@@ -1390,18 +1388,23 @@ static bool resolve_image_path(const char *image_name, const char *dll_path, boo
     out.clear();
     const char *search_path = (dll_path && *dll_path) ? dll_path : nullptr;
     const char *def_ext = dot_dll ? ".dll" : ".exe";
-    char buf[4096] = {};
-    DWORD n = k32_SearchPathA(search_path, image_name, def_ext, (DWORD)sizeof buf, buf, nullptr);
-    if (n == 0 || n >= sizeof buf) {
-        /* Fallback: try without adding a default extension (e.g. extensionless file) */
-        n = k32_SearchPathA(search_path, image_name, nullptr, (DWORD)sizeof buf, buf, nullptr);
-    }
-    if (n == 0 || n >= sizeof buf) {
-        /* If DllPath was provided and failed, also check standard path only when image_name is qualified */
-        return false;
-    }
-    out.assign(buf, n);
-    return true;
+    auto try_search = [&](const char *ext) -> bool {
+        char sbuf[512];
+        DWORD n = k32_SearchPathA(search_path, image_name, ext, (DWORD)sizeof sbuf, sbuf, nullptr);
+        if (n == 0) return false;
+        if (n < sizeof sbuf) {
+            out.assign(sbuf, n);
+            return true;
+        }
+        if (n == UINT32_MAX || !tt::try_alloc_probe((size_t)n + 1u)) return false;
+        std::string tmp((size_t)n, '\0');
+        DWORD n2 = k32_SearchPathA(search_path, image_name, ext, n, tmp.data(), nullptr);
+        if (n2 == 0 || n2 >= n) return false;
+        tmp.resize(n2);
+        out.swap(tmp);
+        return true;
+    };
+    return try_search(def_ext) || try_search(nullptr);
 }
 
 static WINAPI BOOL tt_MapAndLoad(const char *ImageName, const char *DllPath,
@@ -1987,7 +1990,7 @@ static WINAPI BOOL tt_BindImageEx(DWORD Flags, const char *ImageName, const char
     if (StatusRoutine && pe.num_rva > DIR_IMPORT_ && pe.dirs[DIR_IMPORT_].VirtualAddress) {
         uint64_t imp_off = 0, imp_sec_end = 0;
         if (rva_to_file_offset(pe.sections, li.SizeOfImage, pe.dirs[DIR_IMPORT_].VirtualAddress, imp_off, &imp_sec_end)) {
-            uint64_t max_descs = std::min<uint64_t>((imp_sec_end - imp_off) / sizeof(IMAGE_IMPORT_DESCRIPTOR_), 4096u);
+            uint64_t max_descs = (imp_sec_end - imp_off) / sizeof(IMAGE_IMPORT_DESCRIPTOR_);
             const uint32_t thunk_size = pe.is_pe64 ? 8u : 4u;
             const uint64_t ord_flag = pe.is_pe64 ? (1ull << 63) : (1ull << 31);
 
@@ -2051,7 +2054,7 @@ static WINAPI BOOL tt_BindImageEx(DWORD Flags, const char *ImageName, const char
                 uint64_t thunk_off = 0, thunk_end = 0;
                 if (thunk_rva && rva_to_file_offset(pe.sections, li.SizeOfImage, thunk_rva, thunk_off, &thunk_end)) {
                     uint64_t cur = thunk_off;
-                    uint64_t limit = std::min<uint64_t>(thunk_end, thunk_off + (uint64_t)16384u * thunk_size);
+                    uint64_t limit = thunk_end;
                     uint64_t idx = 0;
                     while (cur + thunk_size <= limit) {
                         uint64_t tv = 0;
@@ -2401,9 +2404,8 @@ static BOOL remove_private_cv_impl(char *DebugData, bool has_size, ULONG DebugSi
     if (memcmp(sig_hdr, "NB09", 4) != 0 && memcmp(sig_hdr, "NB11", 4) != 0)
         return FALSE;
 
-    constexpr uint64_t MAX_CV_SPAN = 64u * 1024u * 1024u;
     auto cv_range_readable = [&](uint64_t off, uint64_t len) -> bool {
-        if (off > MAX_CV_SPAN || len > MAX_CV_SPAN) return false;
+        if (off > UINT32_MAX || len > UINT32_MAX || off > SIZE_MAX || len > SIZE_MAX) return false;
         if (has_size && (off > (uint64_t)DebugSize || len > (uint64_t)DebugSize - off)) return false;
         uintptr_t addr = 0, end = 0;
         if (!tt::checked_add<uintptr_t>((uintptr_t)base, (uintptr_t)off, &addr)) return false;
@@ -2419,18 +2421,21 @@ static BOOL remove_private_cv_impl(char *DebugData, bool has_size, ULONG DebugSi
     uint16_t cb_dir_hdr = rd16(dir_hdr);
     uint16_t cb_dir_entry = rd16(dir_hdr + 2);
     uint32_t c_dir = rd32(dir_hdr + 4);
-    if (cb_dir_hdr < 16 || cb_dir_entry < 12 || c_dir > 65536u)
+    if (cb_dir_hdr < 16 || cb_dir_entry < 12)
         return fail(ERROR_INVALID_DATA);
 
     uint64_t dir_entries_off = 0, entries_bytes = 0;
     if (!tt::checked_add((uint64_t)lfo_dir, (uint64_t)cb_dir_hdr, &dir_entries_off) ||
         !tt::checked_mul((uint64_t)c_dir, (uint64_t)cb_dir_entry, &entries_bytes) ||
-        entries_bytes > 16u * 1024u * 1024u ||
         !cv_range_readable(dir_entries_off, entries_bytes))
         return fail(ERROR_INVALID_DATA);
 
     struct SubEntry { uint16_t sst, imod; uint32_t lfo, cb; };
     std::vector<SubEntry> kept;
+    size_t kept_cap_bytes = 0;
+    if (c_dir && (!tt::checked_mul<size_t>(c_dir, sizeof(SubEntry), &kept_cap_bytes) ||
+                  !tt::try_alloc_probe(kept_cap_bytes)))
+        return fail(ERROR_NOT_ENOUGH_MEMORY);
     kept.reserve(c_dir);
     uint64_t payload_total = 0;
     for (uint32_t i = 0; i < c_dir; i++) {
@@ -2442,7 +2447,7 @@ static BOOL remove_private_cv_impl(char *DebugData, bool has_size, ULONG DebugSi
         if (!cv_range_readable(e.lfo, e.cb))
             return fail(ERROR_INVALID_DATA);
         uint64_t padded = ((uint64_t)e.cb + 3ull) & ~3ull;
-        if (!tt::checked_add(payload_total, padded, &payload_total) || payload_total > MAX_CV_SPAN)
+        if (!tt::checked_add(payload_total, padded, &payload_total) || payload_total > UINT32_MAX)
             return fail(ERROR_INVALID_DATA);
         kept.push_back(e);
     }
@@ -2452,7 +2457,7 @@ static BOOL remove_private_cv_impl(char *DebugData, bool has_size, ULONG DebugSi
         !tt::checked_mul<uint64_t>((uint64_t)kept.size(), 12u, &kept_bytes) ||
         !tt::checked_add<uint64_t>(16u, kept_bytes, &dir_total) ||
         !tt::checked_add<uint64_t>(new_dir_off, dir_total, &new_total) ||
-        new_total > MAX_CV_SPAN)
+        new_total > UINT32_MAX || new_total > SIZE_MAX)
         return fail(ERROR_INVALID_DATA);
 
     typedef void *(WINAPI *valloc_t)(void *, SIZE_T, DWORD, DWORD);
@@ -2466,6 +2471,12 @@ static BOOL remove_private_cv_impl(char *DebugData, bool has_size, ULONG DebugSi
     wr32(out + 4, (uint32_t)new_dir_off);
     uint32_t cur = 8;
     std::vector<uint32_t> new_lfos;
+    size_t lfos_bytes = 0;
+    if (!kept.empty() && (!tt::checked_mul<size_t>(kept.size(), sizeof(uint32_t), &lfos_bytes) ||
+                          !tt::try_alloc_probe(lfos_bytes))) {
+        if (pVFree) pVFree(out, 0, 0x8000 /* MEM_RELEASE */);
+        return fail(ERROR_NOT_ENOUGH_MEMORY);
+    }
     new_lfos.reserve(kept.size());
     for (const auto &e : kept) {
         new_lfos.push_back(cur);
@@ -2545,34 +2556,35 @@ static WINAPI BOOL tt_SplitSymbols(char *ImageName, const char *SymbolsPath, cha
     if (pe.characteristics & IMAGE_FILE_DEBUG_STRIPPED_)
         return abort_unmod(ERROR_ALREADY_EXISTS);
 
-    /* Collect debug directory entries from the PE */
-    constexpr uint64_t MAX_DBG_PAYLOAD_TOTAL = 64u * 1024u * 1024u;
+    /* Collect debug directory entries from the PE (bounded by PE section/image size) */
+    struct DbgSpan { uint32_t off, size; };
     std::vector<IMAGE_DEBUG_DIRECTORY_> dbg_dirs;
-    std::vector<std::vector<uint8_t>> dbg_payloads;
-    uint64_t total_dbg_payload = 0;
+    std::vector<DbgSpan> dbg_spans;
     if (pe.num_rva > DIR_DEBUG_ && pe.dirs[DIR_DEBUG_].VirtualAddress && pe.dirs[DIR_DEBUG_].Size >= sizeof(IMAGE_DEBUG_DIRECTORY_)) {
         uint64_t dbg_off = 0, dbg_end = 0;
         if (rva_to_file_offset(pe.sections, li.SizeOfImage, pe.dirs[DIR_DEBUG_].VirtualAddress, dbg_off, &dbg_end)) {
             uint64_t avail = std::min<uint64_t>(pe.dirs[DIR_DEBUG_].Size, dbg_end - dbg_off);
             uint32_t cnt = (uint32_t)(avail / sizeof(IMAGE_DEBUG_DIRECTORY_));
-            if (cnt > 64) cnt = 64;
+            size_t dirs_bytes = 0, spans_bytes = 0;
+            if (cnt && (!tt::checked_mul<size_t>(cnt, sizeof(IMAGE_DEBUG_DIRECTORY_), &dirs_bytes) ||
+                        !tt::checked_mul<size_t>(cnt, sizeof(DbgSpan), &spans_bytes) ||
+                        !tt::try_alloc_probe(dirs_bytes) || !tt::try_alloc_probe(spans_bytes)))
+                return abort_unmod(ERROR_NOT_ENOUGH_MEMORY);
+            dbg_dirs.reserve(cnt);
+            dbg_spans.reserve(cnt);
             for (uint32_t i = 0; i < cnt; i++) {
                 IMAGE_DEBUG_DIRECTORY_ d;
                 if (!tt_peek_copy(&d, li.MappedAddress + dbg_off + (size_t)i * sizeof(d), sizeof d))
                     return abort_unmod(ERROR_BAD_FORMAT_);
-                std::vector<uint8_t> payload;
+                DbgSpan sp = { 0, 0 };
                 if (d.SizeOfData && d.PointerToRawData &&
                     (uint64_t)d.PointerToRawData <= li.SizeOfImage &&
                     (uint64_t)d.SizeOfData <= li.SizeOfImage - (uint64_t)d.PointerToRawData) {
-                    if (!tt::checked_add(total_dbg_payload, (uint64_t)d.SizeOfData, &total_dbg_payload) ||
-                        total_dbg_payload > MAX_DBG_PAYLOAD_TOTAL)
-                        return abort_unmod(ERROR_INVALID_DATA);
-                    payload.resize(d.SizeOfData);
-                    if (!tt_peek_copy(payload.data(), li.MappedAddress + d.PointerToRawData, d.SizeOfData))
-                        return abort_unmod(ERROR_BAD_FORMAT_);
+                    sp.off = d.PointerToRawData;
+                    sp.size = d.SizeOfData;
                 }
                 dbg_dirs.push_back(d);
-                dbg_payloads.push_back(std::move(payload));
+                dbg_spans.push_back(sp);
             }
         }
     }
@@ -2618,21 +2630,18 @@ static WINAPI BOOL tt_SplitSymbols(char *ImageName, const char *SymbolsPath, cha
     if (!tt::checked_mul<uint32_t>((uint32_t)pe.sections.size(), 40u, &sec_bytes) ||
         sec_table_off > li.SizeOfImage || sec_bytes > li.SizeOfImage - sec_table_off)
         return abort_unmod(ERROR_BAD_FORMAT_);
-    std::vector<uint8_t> sec_raw(sec_bytes);
-    if (sec_bytes && !tt_peek_copy(sec_raw.data(), li.MappedAddress + sec_table_off, sec_bytes))
-        return abort_unmod(ERROR_BAD_FORMAT_);
 
     uint32_t data_off = 0;
     if (!tt::checked_add<uint32_t>((uint32_t)sizeof(hdr), sec_bytes, &data_off) ||
         !tt::checked_add<uint32_t>(data_off, hdr.DebugDirectorySize, &data_off))
         return abort_unmod(ERROR_INVALID_DATA);
     for (size_t i = 0; i < dbg_dirs.size(); i++) {
-        if (!dbg_payloads[i].empty()) {
+        if (dbg_spans[i].size) {
             uint32_t next_off = 0;
-            if (!tt::checked_add<uint32_t>(data_off, (uint32_t)dbg_payloads[i].size(), &next_off))
+            if (!tt::checked_add<uint32_t>(data_off, dbg_spans[i].size, &next_off))
                 return abort_unmod(ERROR_INVALID_DATA);
             dbg_dirs[i].PointerToRawData = data_off;
-            dbg_dirs[i].SizeOfData = (DWORD)dbg_payloads[i].size();
+            dbg_dirs[i].SizeOfData = dbg_spans[i].size;
             data_off = next_off;
         } else {
             dbg_dirs[i].PointerToRawData = 0;
@@ -2640,17 +2649,34 @@ static WINAPI BOOL tt_SplitSymbols(char *ImageName, const char *SymbolsPath, cha
         }
     }
 
-    std::vector<uint8_t> dbg_blob;
-    dbg_blob.reserve(data_off);
-    auto append_raw = [&](const void *p, size_t n) {
-        const uint8_t *bp = (const uint8_t *)p;
-        dbg_blob.insert(dbg_blob.end(), bp, bp + n);
+    tt::TryBuf dbg_blob;
+    auto append_mapped = [&](uint64_t src_off, uint32_t len) -> DWORD {
+        uint8_t chunk[2048];
+        uint32_t pos = 0;
+        while (pos < len) {
+            uint32_t n = std::min<uint32_t>(len - pos, (uint32_t)sizeof chunk);
+            if (!tt_peek_copy(chunk, li.MappedAddress + src_off + pos, n))
+                return ERROR_BAD_FORMAT_;
+            if (!dbg_blob.append(chunk, n))
+                return ERROR_NOT_ENOUGH_MEMORY;
+            pos += n;
+        }
+        return 0;
     };
-    append_raw(&hdr, sizeof hdr);
-    if (sec_bytes)
-        append_raw(sec_raw.data(), sec_bytes);
-    for (const auto &d : dbg_dirs) append_raw(&d, sizeof d);
-    for (const auto &pl : dbg_payloads) if (!pl.empty()) append_raw(pl.data(), pl.size());
+    if (!dbg_blob.append(&hdr, sizeof hdr))
+        return abort_unmod(ERROR_NOT_ENOUGH_MEMORY);
+    if (sec_bytes) {
+        if (DWORD e = append_mapped(sec_table_off, sec_bytes))
+            return abort_unmod(e);
+    }
+    if (!dbg_dirs.empty() && !dbg_blob.append(dbg_dirs.data(), dbg_dirs.size() * sizeof(IMAGE_DEBUG_DIRECTORY_)))
+        return abort_unmod(ERROR_NOT_ENOUGH_MEMORY);
+    for (const auto &sp : dbg_spans) {
+        if (sp.size) {
+            if (DWORD e = append_mapped(sp.off, sp.size))
+                return abort_unmod(e);
+        }
+    }
 
     tt::A16 out_w(out_win.c_str(), -1, tt_file_cp());
     if (!out_w.c_str()) return abort_unmod(ERROR_NOT_ENOUGH_MEMORY);

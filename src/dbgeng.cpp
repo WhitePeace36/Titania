@@ -307,23 +307,25 @@ static bool ieq_str(const std::string &a, const char *b)
 
 static void parse_pe_meta(const DebugClientObj *o, ModuleInfo &mi)
 {
-    BYTE hdr[0x1000];
+    BYTE dos[0x40];
     size_t got = 0;
-    if (!read_target_mem(o, mi.base, hdr, sizeof hdr, &got) || got < 0x60) return;
-    if (hdr[0] != 'M' || hdr[1] != 'Z') return;
+    if (!read_target_mem(o, mi.base, dos, sizeof dos, &got) || got < sizeof dos) return;
+    if (dos[0] != 'M' || dos[1] != 'Z') return;
     DWORD lfanew = 0;
-    memcpy(&lfanew, hdr + 0x3C, 4);
-    if (lfanew < 0x40 || lfanew > got - 0x60) return;
-    if (memcmp(hdr + lfanew, "PE\0\0", 4) != 0) return;
-    memcpy(&mi.machine, hdr + lfanew + 4, 2);
-    memcpy(&mi.timestamp, hdr + lfanew + 8, 4);
+    memcpy(&lfanew, dos + 0x3C, 4);
+    if (lfanew < 0x40 || mi.base > UINT64_MAX - lfanew) return;
+    BYTE nt[24 + 68];
+    got = 0;
+    if (!read_target_mem(o, mi.base + lfanew, nt, sizeof nt, &got) || got < 24) return;
+    if (memcmp(nt, "PE\0\0", 4) != 0) return;
+    memcpy(&mi.machine, nt + 4, 2);
+    memcpy(&mi.timestamp, nt + 8, 4);
     WORD opt_sz = 0;
-    memcpy(&opt_sz, hdr + lfanew + 20, 2);
-    size_t opt_off = (size_t)lfanew + 24;
-    if (opt_sz >= 68 && opt_off + 68 <= got) {
+    memcpy(&opt_sz, nt + 20, 2);
+    if (opt_sz >= 68 && got >= 24 + 68) {
         ULONG img_sz = 0, csum = 0;
-        memcpy(&img_sz, hdr + opt_off + 56, 4);
-        memcpy(&csum, hdr + opt_off + 64, 4);
+        memcpy(&img_sz, nt + 24 + 56, 4);
+        memcpy(&csum, nt + 24 + 64, 4);
         if (img_sz) mi.size = img_sz;
         mi.checksum = csum;
     }

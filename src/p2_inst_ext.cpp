@@ -275,9 +275,7 @@ bool probe_astr(const char *s, std::string &out)
     if (len == SIZE_MAX) return false;
     std::unique_ptr<char[]> tmp(new (std::nothrow) char[len]);
     if (!tmp || !tt_peek_copy(tmp.get(), s, len)) return false;
-    void *probe = malloc(len + 1);
-    if (!probe) return false;
-    free(probe);
+    if (!tt::try_alloc_probe(len + 1)) return false;
     std::string fresh(tmp.get(), len);
     out.swap(fresh);
     return true;
@@ -294,9 +292,7 @@ bool probe_wstr(const WCHAR *s, u16str &out)
         return false;
     std::unique_ptr<char16_t[]> tmp(new (std::nothrow) char16_t[len]);
     if (!tmp || !tt_peek_copy(tmp.get(), s, bytes)) return false;
-    void *probe = malloc(alloc_bytes);
-    if (!probe) return false;
-    free(probe);
+    if (!tt::try_alloc_probe(alloc_bytes)) return false;
     u16str fresh(tmp.get(), len);
     out.swap(fresh);
     return true;
@@ -308,9 +304,7 @@ bool try_copy_u16(const u16str &src, u16str &dst)
     size_t alloc_bytes = 0;
     if (src.size() == SIZE_MAX || !tt::checked_mul(src.size() + 1, sizeof(char16_t), &alloc_bytes))
         return false;
-    void *probe = malloc(alloc_bytes);
-    if (!probe) return false;
-    free(probe);
+    if (!tt::try_alloc_probe(alloc_bytes)) return false;
     u16str fresh(src.data(), src.size());
     dst.swap(fresh);
     return true;
@@ -1611,9 +1605,7 @@ struct SxsNameImpl final : tt::Com<SxsNameImpl, IAssemblyName_> {
             while (cnt > 0 && tmp[cnt - 1] == 0) cnt--;
             /* Pre-probe exact allocation (cnt + 1) and construct fresh u16str to avoid 2*C doubling */
             if (!tt::checked_mul(cnt + 1, sizeof(char16_t), &alloc_bytes)) return E_OUTOFMEMORY;
-            void *probe = malloc(alloc_bytes);
-            if (!probe) return E_OUTOFMEMORY;
-            free(probe);
+            if (!tt::try_alloc_probe(alloc_bytes)) return E_OUTOFMEMORY;
             u16str fresh(tmp.get(), cnt);
             dst.swap(fresh);
             return S_OK;
@@ -2308,9 +2300,7 @@ static WINAPI BOOL tt_SxsLookupClrGuid(DWORD flags, const GUID *clsid, HANDLE ac
         std::unique_ptr<char16_t[]> tmp(new (std::nothrow) char16_t[cnt]);
         if (!tmp) { copy_oom = true; return false; }
         if (!tt_peek_copy(tmp.get(), src, bytes)) return false;
-        void *probe = malloc(alloc_bytes);
-        if (!probe) { copy_oom = true; return false; }
-        free(probe);
+        if (!tt::try_alloc_probe(alloc_bytes)) { copy_oom = true; return false; }
         u16str fresh(tmp.get(), cnt);
         dst.swap(fresh);
         return true;

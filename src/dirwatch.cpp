@@ -341,7 +341,7 @@ static uint32_t watch_mask(DWORD filter);
 static int watch_add_locked(tt_dirwatch *w, const char *path, bool handling = false)
 {
     if (w->ino->users.size() > 1 && !handling) {   /* what the others' watch of the directory has seen so far is no news for w */
-        alignas(inotify_event) char buf[4096];
+        alignas(inotify_event) char buf[2048];
         read_events_locked(w, buf, sizeof buf);
     }
     const uint32_t mask = watch_mask(w->filter);
@@ -1267,7 +1267,7 @@ void tt_dirwatch_root_removed(dev_t dev, ino_t ino)
 extern "C" void tt_dirwatch_flush(bool now)
 {
     if (!__atomic_load_n(&live_count, __ATOMIC_RELAXED)) return;
-    alignas(inotify_event) char buf[4096];
+    alignas(inotify_event) char buf[2048];
     drain_all(buf, sizeof buf, true, now);
 }
 
@@ -1317,7 +1317,7 @@ static void catch_up(tt_object *o)
     pthread_mutex_lock(&dw_lock);
     const uint64_t id = o->u.file.watch ? o->u.file.watch->id : 0;
     pthread_mutex_unlock(&dw_lock);
-    alignas(inotify_event) char buf[4096];
+    alignas(inotify_event) char buf[2048];
     if (id) drain_watch_by_id(id, buf, sizeof buf, true);
 }
 

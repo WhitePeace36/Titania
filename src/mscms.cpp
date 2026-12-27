@@ -384,9 +384,29 @@ std::string basename_win(const std::string &s)
     return p == std::string::npos ? s : s.substr(p + 1);
 }
 
-bool read_file_raw(const char *path, std::vector<BYTE> &out)
+bool read_file_raw(const char *path, tt::TryBuf &out)
 {
-    return tt_read_regular_file(path, out, 64u * 1024u * 1024u) && out.size() > 128;
+    out = tt::TryBuf();
+    struct stat st{};
+    int fd = tt_open_regular_ro(path, &st);
+    if (fd < 0) return false;
+    if (st.st_size <= 128 || (uint64_t)st.st_size > UINT32_MAX || (uint64_t)st.st_size > SIZE_MAX) {
+        close(fd);
+        return false;
+    }
+    BYTE chunk[2048];
+    for (;;) {
+        ssize_t r = tt_read_some_fd(fd, chunk, sizeof chunk);
+        if (r < 0) { close(fd); out = tt::TryBuf(); return false; }
+        if (r == 0) break;
+        if ((uint64_t)r > UINT32_MAX - (uint64_t)out.size() || !out.append(chunk, (size_t)r)) {
+            close(fd);
+            out = tt::TryBuf();
+            return false;
+        }
+    }
+    close(fd);
+    return out.size() > 128;
 }
 
 bool write_file_raw(const char *path, const std::vector<BYTE> &data)
@@ -655,7 +675,6 @@ bool parse_icc_header(const BYTE *d, size_t n, PROFILEHEADER_ &hdr)
     memcpy(hdr.phReserved, d + 84, 44);
     return true;
 }
-bool parse_icc_header(const std::vector<BYTE> &data, PROFILEHEADER_ &hdr) { return parse_icc_header(data.data(), data.size(), hdr); }
 bool parse_icc_header(const tt::TryBuf &data, PROFILEHEADER_ &hdr) { return parse_icc_header((const BYTE *)data.data(), data.size(), hdr); }
 
 bool write_icc_header(tt::TryBuf &data, const PROFILEHEADER_ &hdr)
@@ -801,16 +820,16 @@ bool rebuild_icc_with_tag(tt::TryBuf &data, DWORD sig, const BYTE *new_ptr, size
     std::vector<bool> used(payloads.size(), false);
     for (const auto &tl : tag_list) used[tl.second] = true;
 
-    constexpr uint64_t MAX_ICC_SIZE = 64ull * 1024 * 1024;
+    constexpr uint64_t MAX_ICC_WIRE = 0xFFFFFFFCull; /* ICC 32-bit header size field, 4-byte aligned */
     uint64_t cur_off = 128ull + 4ull + (uint64_t)tag_list.size() * 12ull;
-    if (cur_off > MAX_ICC_SIZE) return false;
+    if (cur_off > MAX_ICC_WIRE || cur_off > SIZE_MAX) return false;
     for (size_t i = 0; i < payloads.size(); i++) {
         if (!used[i]) continue;
         uint64_t psz = (uint64_t)payloads[i].bytes.size();
-        if (psz > MAX_ICC_SIZE - cur_off) return false;
+        if (psz > MAX_ICC_WIRE - cur_off) return false;
         payloads[i].new_offset = (DWORD)cur_off;
         cur_off = (cur_off + psz + 3ull) & ~3ull;
-        if (cur_off > MAX_ICC_SIZE) return false;
+        if (cur_off > MAX_ICC_WIRE || cur_off > SIZE_MAX) return false;
     }
 
     BYTE *out = (BYTE *)calloc(1, (size_t)cur_off);
@@ -1361,7 +1380,7 @@ void *global_alloc_copy(const void *src, size_t len)
     return mem;
 }
 
-bool match_enum_criteria(const std::vector<BYTE> &data, const ENUMTYPEW_ &et)
+bool match_enum_criteria(const tt::TryBuf &data, const ENUMTYPEW_ &et)
 {
     PROFILEHEADER_ h;
     if (!parse_icc_header(data, h)) return false;
@@ -1411,7 +1430,7 @@ std::vector<std::string> collect_matching_profiles(const ENUMTYPEW_ &et)
     std::vector<std::string> out;
     for (const auto &fn : candidates) {
         std::string full = dir + "/" + fn;
-        std::vector<BYTE> buf;
+        tt::TryBuf buf;
         if (!read_file_raw(full.c_str(), buf)) continue;
         if (match_enum_criteria(buf, et)) out.push_back(fn);
     }
@@ -1438,8 +1457,7 @@ static WINAPI HANDLE tt_OpenColorProfileW(const PROFILE_ *pr, DWORD access, DWOR
     if (!p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     p->access = access ? access : PROFILE_READ_;
     if (pcopy.dwType == PROFILE_MEMBUFFER_) {
-        if (pcopy.cbDataSize > (64u << 20) ||
-            (pcopy.cbDataSize && !tt_mem_readable(pcopy.pProfileData, pcopy.cbDataSize))) {
+        if (pcopy.cbDataSize && !tt_mem_readable(pcopy.pProfileData, pcopy.cbDataSize)) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return nullptr;
         }
@@ -1492,7 +1510,8 @@ static WINAPI HANDLE tt_OpenColorProfileW(const PROFILE_ *pr, DWORD access, DWOR
         } else {
             LONGLONG n = 0;
             if (!((BOOL (WINAPI *)(HANDLE, LONGLONG *))tt_cached_builtin(&s_size, "kernel32", "GetFileSizeEx"))(f, &n)) return nullptr;
-            if (n <= 128 || n > 64 * 1024 * 1024) { tt_set_last_error(2011 /* ERROR_INVALID_PROFILE */); return nullptr; }
+            if (n <= 128 || (uint64_t)n > UINT32_MAX) { tt_set_last_error(2011 /* ERROR_INVALID_PROFILE */); return nullptr; }
+            if ((uint64_t)n > SIZE_MAX) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
             auto rd_fn = (BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *))tt_cached_builtin(&s_read, "kernel32", "ReadFile");
             BYTE chunk[2048];
             size_t rem = (size_t)n;
@@ -1822,7 +1841,7 @@ static WINAPI BOOL tt_SetColorProfileElement(HANDLE h, DWORD tag, DWORD offset, 
     DWORD n = 0;
     if (!tt_peek_u32(size, &n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     uint64_t end = (uint64_t)offset + (uint64_t)n;
-    if (end > 16ull * 1024 * 1024) {
+    if (end > UINT32_MAX || end > SIZE_MAX) {
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return FALSE;
     }
@@ -1875,7 +1894,6 @@ static WINAPI BOOL tt_SetColorProfileElementSize(HANDLE h, DWORD tag, DWORD new_
         p->dirty = true;
         return TRUE;
     }
-    if (new_size > 16 * 1024 * 1024) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     BYTE *bytes = (BYTE *)calloc(1, new_size);
     if (!bytes) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     IccTagEntry e;
@@ -2039,7 +2057,7 @@ static WINAPI BOOL tt_InstallColorProfileW(LPCWSTR machine, LPCWSTR profile_name
     std::string u = tt_u16_to_utf8(pname);
     char *src_unix = tt_win_to_unix(u.c_str());
     if (!src_unix) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
-    std::vector<BYTE> data;
+    tt::TryBuf data;
     bool ok = read_file_raw(src_unix, data);
     free(src_unix);
     if (!ok) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
@@ -3167,7 +3185,6 @@ static WINAPI BOOL tt_ConvertColorNameToIndex(HANDLE h, COLOR_NAME_32_ *names, D
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
-        if (count > (1u << 20)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     }
     COLOR_NAME_32_ *in_names = nullptr;
     DWORD *out_idx = nullptr;
@@ -3237,7 +3254,6 @@ static WINAPI BOOL tt_ConvertIndexToColorName(HANDLE h, DWORD *indices, COLOR_NA
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
-        if (count > (1u << 20)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     }
     DWORD *in_idx = nullptr;
     COLOR_NAME_32_ *out_names = nullptr;
@@ -3539,10 +3555,15 @@ static WINAPI BOOL tt_InternalSetDeviceConfig(LPCWSTR machine, LPCWSTR device, D
     }
     if (!device || !tt_safe_wcsnlen(device, 32768, &dlen) || dlen >= 32768) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (size && (!data || !tt_mem_readable(data, size))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (size > 16u * 1024u * 1024u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    std::vector<BYTE> snap;
+    if (size) {
+        if (!tt::try_alloc_probe(size)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        snap.resize(size);
+        if (!tt_peek_copy(snap.data(), data, size)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    }
     std::string k = std::to_string(cls) + "|" + std::to_string(type) + "|" + tt::U8(device).c_str();
     tt::ScopedLock lk(g_cms_lock);
-    if (size) g_device_configs[k].assign((const BYTE *)data, (const BYTE *)data + size);
+    if (size) g_device_configs[k] = std::move(snap);
     else g_device_configs.erase(k);
     return TRUE;
 }

@@ -1292,23 +1292,26 @@ class DsD3D12Uploader {
         DS_D3D12_COMMAND_QUEUE_DESC qd = { list_type, 0, 0, 0 };
         HRESULT hr;
         tt::IUnknown *tmp = nullptr;
-        { tt::AppCall app; hr = create_cq(dev_, &qd, &IID_ID3D12CommandQueue, (void **)&tmp); }
+        GUID iid_cq = IID_ID3D12CommandQueue;
+        { tt::AppCall app; hr = create_cq(dev_, &qd, &iid_cq, (void **)&tmp); }
         if (hr < 0 || !tmp) {
             tmp = nullptr;
             list_type = 0; /* fallback DIRECT */
             qd.Type = 0;
-            { tt::AppCall app; hr = create_cq(dev_, &qd, &IID_ID3D12CommandQueue, (void **)&tmp); }
+            { tt::AppCall app; hr = create_cq(dev_, &qd, &iid_cq, (void **)&tmp); }
         }
         if (hr < 0 || !tmp) return false;
         cq_ = tmp;
 
         tmp = nullptr;
-        { tt::AppCall app; hr = create_ca(dev_, list_type, &IID_ID3D12CommandAllocator, (void **)&tmp); }
+        GUID iid_ca = IID_ID3D12CommandAllocator;
+        { tt::AppCall app; hr = create_ca(dev_, list_type, &iid_ca, (void **)&tmp); }
         if (hr < 0 || !tmp) { cleanup(); return false; }
         ca_ = tmp;
 
         tmp = nullptr;
-        { tt::AppCall app; hr = create_cl(dev_, 0, list_type, ca_, nullptr, &IID_ID3D12GraphicsCommandList, (void **)&tmp); }
+        GUID iid_cl = IID_ID3D12GraphicsCommandList;
+        { tt::AppCall app; hr = create_cl(dev_, 0, list_type, ca_, nullptr, &iid_cl, (void **)&tmp); }
         if (hr < 0 || !tmp) { cleanup(); return false; }
         cl_ = tmp;
 
@@ -1318,7 +1321,8 @@ class DsD3D12Uploader {
             cl_close(cl_);
         }
         tmp = nullptr;
-        { tt::AppCall app; hr = create_fe(dev_, 0, 0, &IID_ID3D12Fence, (void **)&tmp); }
+        GUID iid_fe = IID_ID3D12Fence;
+        { tt::AppCall app; hr = create_fe(dev_, 0, 0, &iid_fe, (void **)&tmp); }
         if (hr < 0 || !tmp) { cleanup(); return false; }
         fence_ = tmp;
 
@@ -1342,7 +1346,8 @@ class DsD3D12Uploader {
                                               const GUID *, void **))com_vslot(dev_, 27);
         HRESULT hr;
         tt::IUnknown *tmp = nullptr;
-        { tt::AppCall app; hr = create_res(dev_, &hp, 0, &rd, 0xAC3 /* GENERIC_READ */, nullptr, &IID_ID3D12Resource, (void **)&tmp); }
+        GUID iid_res = IID_ID3D12Resource;
+        { tt::AppCall app; hr = create_res(dev_, &hp, 0, &rd, 0xAC3 /* GENERIC_READ */, nullptr, &iid_res, (void **)&tmp); }
         if (hr < 0 || !tmp) return nullptr;
         staging_ = tmp;
         staging_cap_ = alloc_sz;
@@ -1976,10 +1981,15 @@ class DsQueue final : public IDStorageQueue2 {
                     batch_first_err = S_OK;
                     release_cmd_refs(c);
                 } else if (c.type == DS_CMD_SIGNAL) {
+                    HRESULT shr = S_OK;
                     if (c.fence && tt_probe_com_iface(c.fence, 11, true)) {
                         auto fn_sig = (HRESULT (WINAPI *)(tt::IUnknown *, UINT64))com_vslot(c.fence, 10);
                         tt::AppCall app;
-                        fn_sig(c.fence, c.fence_val);
+                        shr = fn_sig(c.fence, c.fence_val);
+                    }
+                    if (shr < 0) {
+                        if (batch_first_err == S_OK) batch_first_err = shr;
+                        record_error(shr, c);
                     }
                     release_cmd_refs(c);
                 } else if (c.type == DS_CMD_EVENT) {
@@ -2307,6 +2317,8 @@ public:
         });
 
         auto *cs = new (std::nothrow) CloseState{ this, {}, 0, false };
+        std::deque<Cmd> fallback_leftover;
+        bool fallback_cleanup = false;
         bool dec_global = false;
         {
             tt::ScopedLock l(lock_);
@@ -2314,12 +2326,15 @@ public:
                 closed_ = true;
                 __atomic_store_n(&abort_flag_, true, __ATOMIC_RELEASE);
                 if (cs) cs->leftover.swap(staged_);
-                else staged_.clear();
+                else fallback_leftover.swap(staged_);
                 dec_global = counted_;
                 counted_ = false;
                 pthread_cond_broadcast(&cv_);
             }
-            if (!worker_started_ && dec_global && cs) cs->cleanup_here = true;
+            if (!worker_started_ && dec_global) {
+                if (cs) cs->cleanup_here = true;
+                else fallback_cleanup = true;
+            }
         }
         if (custom_q_) custom_q_->wake_waiters();
         if (dec_global) {
@@ -2341,7 +2356,10 @@ public:
             join_worker();
             if (cleanup) uploader_.cleanup();
         } else {
+            for (auto &c : fallback_leftover) release_cmd_refs(c);
+            fallback_leftover.clear();
             join_worker();
+            if (fallback_cleanup) uploader_.cleanup();
         }
         if (pin_self) {
             self_pin.end();

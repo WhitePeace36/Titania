@@ -36,6 +36,7 @@
 #include "util/guest_probe.h"
 #include "util/com_alloc.h"
 #include "util/k32_alloc.h"
+#include "util/try_alloc.h"
 #include <atomic>
 #include <cctype>
 #include <cstdint>
@@ -2217,7 +2218,7 @@ static WINAPI BOOL tt_CredProtectW(BOOL f_as_self, WCHAR *psz_cred, DWORD cch_cr
         tt_set_last_error(ERR_OUTOFMEMORY_);
         return FALSE;
     }
-    if (void *probe = malloc((size_t)est_b64)) { free(probe); } else { tt_set_last_error(ERR_OUTOFMEMORY_); return FALSE; }
+    if (!tt::try_alloc_probe((size_t)est_b64)) { tt_set_last_error(ERR_OUTOFMEMORY_); return FALSE; }
     std::vector<BYTE> sealed;
     static const BYTE kAadW[] = "CredProtectW";
     if (!tt_dpapi_seal((const BYTE *)psz_cred, in_bytes, sealed, kAadW, sizeof(kAadW) - 1)) {
@@ -2267,7 +2268,7 @@ static WINAPI BOOL tt_CredProtectA(BOOL f_as_self, char *psz_cred, DWORD cch_cre
         tt_set_last_error(ERR_OUTOFMEMORY_);
         return FALSE;
     }
-    if (void *probe = malloc((size_t)est_b64)) { free(probe); } else { tt_set_last_error(ERR_OUTOFMEMORY_); return FALSE; }
+    if (!tt::try_alloc_probe((size_t)est_b64)) { tt_set_last_error(ERR_OUTOFMEMORY_); return FALSE; }
     std::vector<BYTE> sealed;
     static const BYTE kAadA[] = "CredProtectA";
     if (!tt_dpapi_seal((const BYTE *)psz_cred, cch_cred, sealed, kAadA, sizeof(kAadA) - 1)) {

@@ -7672,6 +7672,7 @@ run "test_h20_s4_com_p0_1440 (Hunt 20 Slice 4 P0+P1: msxml self-cycle/set_doc, w
 run "test_s125_w4_k32_rtl_1440 (Sweep-125 Wave 4: S125-OPEN-10/11/17/33 backtrace/ipv4/consolecp/lpiex Win11 26100 parity)" "TEST_S125_W4_K32_RTL_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_s125_w4_k32_rtl_1440.exe
 run "test_s125_w6_nt_file_1440 (Sweep-125 Wave 6: S125-OPEN-6/13/14/15/16 NtQueryMultipleValueKey/GetVolumeInfo/QueryDosDevice/FinalPath/CompressedFileSize Win11 26100 parity)" "TEST_S125_W6_NT_FILE_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_s125_w6_nt_file_1440.exe
 run "test_s125_w3a_sec_ldr_1440 (Sweep-125 Wave 3A: S125-OPEN-1 SDDL, S125-OPEN-12 EnumResource*Ex, GetVolumeInformationA 234)" "TEST_S125_W3A_SEC_LDR_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_s125_w3a_sec_ldr_1440.exe
+run "test_h20_s6_misc_p1_1440 (Hunt 20 Slice 6 P1: elided malloc probes, dstorage IIDs/signal/close, p4_satellites/dbgeng/dirwatch/imagehlp/bcp_exec stack & caps, mscms caps)" "TEST_H20_S6_MISC_P1_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h20_s6_misc_p1_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

@@ -399,7 +399,7 @@ struct VirtualStreamImpl final : IStream_sat {
             if (pcbW) *pcbW = cb;
             return S_OK;
         }
-        uint8_t tmp[4096];
+        uint8_t tmp[2048];
         ULONGLONG tr = 0, tw = 0;
         HRESULT hr = S_OK;
         tt::CallRefs refs; AddRef(); refs.hold(this);   /* the target can drop the last reference */
@@ -1031,7 +1031,7 @@ struct MimeSubStreamImpl final : IStream_sat {
         if (!sat_stream_vtable_ok(pstm, 4)) return E_INVALIDARG;
         tt::CallRefs refs; AddRef(); refs.hold(this);
         ULONGLONG total_r = 0, total_w = 0;
-        uint8_t buf[4096];
+        uint8_t buf[2048];
         while (total_r < cb) {
             ULONG chunk = (ULONG)std::min<ULONGLONG>(sizeof(buf), cb - total_r);
             ULONG got = 0;
@@ -5345,7 +5345,7 @@ template <KrbCtxKind K> static WINAPI NTSTATUS krb_sum(void *ctx, ULONG cb, cons
 {
     KrbCtxPtr c = krb_ctx_get(ctx, K);
     if (!c || (cb && (!data || !tt_mem_readable(data, cb)))) return STATUS_INVALID_PARAMETER;
-    uint8_t part[8192];
+    uint8_t part[2048];
     tt::ScopedLock l(c->lock);
     while (cb) {
         ULONG n = std::min<ULONG>(cb, sizeof part);

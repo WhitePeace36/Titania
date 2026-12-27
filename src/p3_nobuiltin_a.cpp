@@ -4907,19 +4907,28 @@ static WINAPI INT tt_bcp_exec(HANDLE hdbc, LONG *pnRowsProcessed)
         free(upath);
         if (fd < 0) return BCP_FAIL;
         struct stat st{};
-        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size > (64ull << 20)) {
+        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
             close(fd);
             return BCP_FAIL;
         }
-        FILE *f = fdopen(fd, "rb");
-        if (!f) { close(fd); return BCP_FAIL; }
-        char line[4096];
-        uint64_t seen = 0;
-        while (seen < (64ull << 20) && fgets(line, sizeof(line), f)) {
-            seen += strlen(line);
-            rows++;
+        char buf[2048];
+        bool partial = false;
+        for (;;) {
+            ssize_t r;
+            do { r = read(fd, buf, sizeof(buf)); } while (r < 0 && errno == EINTR);
+            if (r < 0) { close(fd); return BCP_FAIL; }
+            if (r == 0) break;
+            for (ssize_t i = 0; i < r; i++) {
+                if (buf[i] == '\n') {
+                    if (rows < INT32_MAX) rows++;
+                    partial = false;
+                } else {
+                    partial = true;
+                }
+            }
         }
-        fclose(f);
+        if (partial && rows < INT32_MAX) rows++;
+        close(fd);
     } else {
         /* there is no server behind it, so no rows: a file that holds something is not emptied for them (bug) */
         int fd;
