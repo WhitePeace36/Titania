@@ -3707,7 +3707,8 @@ static ustr app_search_one(Package *p, const ustr &sig, int depth = 0)
         } else if (path.empty()) {
             path = u"C:\\";
         } else if (path.size() < 2 || path[1] != u':') {
-            while (!path.empty() && (path[0] == u'\\' || path[0] == u'/')) path.erase(path.begin());
+            size_t skip = path.find_first_not_of(u"\\/");
+            path.erase(0, skip);
             path = u"C:\\" + path;
         }
         int depth = r.integer(3);

@@ -1128,8 +1128,6 @@ static WINAPI NTSTATUS tt_SamSetInformationDomain(HANDLE DomainHandle, ULONG Dom
     return ST_SUCCESS;
 }
 
-static constexpr ULONG kSamMaxBatch_ = 65536u;
-
 static WINAPI NTSTATUS tt_SamLookupIdsInDomain(HANDLE DomainHandle, ULONG Count, ULONG *RelativeIds,
                                                UNICODE_STRING **Names, ULONG **Use)
 {
@@ -1143,7 +1141,6 @@ static WINAPI NTSTATUS tt_SamLookupIdsInDomain(HANDLE DomainHandle, ULONG Count,
     if (!RelativeIds || !tt::checked_mul((size_t)Count, sizeof(ULONG), &rid_bytes) ||
         !tt_mem_readable(RelativeIds, rid_bytes))
         return ST_INVALID_PARAMETER;
-    if (Count > kSamMaxBatch_) return ST_NO_MEMORY;
 
     size_t arr_sz = 0, total_out = 0;
     if (!tt::checked_mul((size_t)Count, sizeof(UNICODE_STRING), &arr_sz) ||
@@ -1235,7 +1232,6 @@ static WINAPI NTSTATUS tt_SamLookupNamesInDomain(HANDLE DomainHandle, ULONG Coun
     if (!Names || !tt::checked_mul((size_t)Count, sizeof(UNICODE_STRING), &in_bytes) ||
         !tt_mem_readable(Names, in_bytes))
         return ST_INVALID_PARAMETER;
-    if (Count > kSamMaxBatch_) return ST_NO_MEMORY;
 
     size_t out_bytes = 0;
     if (!tt::checked_mul((size_t)Count, sizeof(ULONG), &out_bytes)) return ST_NO_MEMORY;
@@ -2444,7 +2440,6 @@ static WINAPI NTSTATUS tt_SamAddMultipleMembersToAlias(HANDLE AliasHandle, void 
     if (!MembersBuffer || !tt::checked_mul((size_t)MemberCount, sizeof(void *), &ptr_bytes) ||
         !tt_mem_readable(MembersBuffer, ptr_bytes))
         return ST_INVALID_PARAMETER;
-    if (MemberCount > kSamMaxBatch_) return ST_NO_MEMORY;
     std::unique_ptr<std::vector<BYTE>[]> sids(new (std::nothrow) std::vector<BYTE>[MemberCount]);
     if (!sids) return ST_NO_MEMORY;
     for (ULONG i = 0; i < MemberCount; i++) {
@@ -2463,7 +2458,17 @@ static WINAPI NTSTATUS tt_SamAddMultipleMembersToAlias(HANDLE AliasHandle, void 
     for (ULONG i = 0; i < MemberCount; i++) {
         bool exists = false;
         for (const auto &m : it->second.members) if (m == sids[i]) { exists = true; break; }
-        if (!exists) it->second.members.push_back(std::move(sids[i]));
+        if (!exists) {
+            if (it->second.members.size() == it->second.members.capacity()) {
+                size_t next_cap = it->second.members.capacity() ? it->second.members.capacity() * 2 : 1;
+                size_t vec_bytes = 0;
+                if (next_cap < it->second.members.capacity() ||
+                    !tt::checked_mul(next_cap, sizeof(std::vector<BYTE>), &vec_bytes) ||
+                    !tt::try_alloc_probe(vec_bytes))
+                    return ST_NO_MEMORY;
+            }
+            it->second.members.push_back(std::move(sids[i]));
+        }
     }
     d.modified_count++;
     return ST_SUCCESS;
@@ -2506,7 +2511,6 @@ static WINAPI NTSTATUS tt_SamRemoveMultipleMembersFromAlias(HANDLE AliasHandle, 
     if (!MembersBuffer || !tt::checked_mul((size_t)MemberCount, sizeof(void *), &ptr_bytes) ||
         !tt_mem_readable(MembersBuffer, ptr_bytes))
         return ST_INVALID_PARAMETER;
-    if (MemberCount > kSamMaxBatch_) return ST_NO_MEMORY;
     std::unique_ptr<std::vector<BYTE>[]> sids(new (std::nothrow) std::vector<BYTE>[MemberCount]);
     if (!sids) return ST_NO_MEMORY;
     for (ULONG i = 0; i < MemberCount; i++) {
@@ -2577,7 +2581,6 @@ static WINAPI NTSTATUS tt_SamGetAliasMembership(HANDLE DomainHandle, ULONG Passe
         if (!Sids || !tt::checked_mul((size_t)PassedCount, sizeof(void *), &ptr_bytes) ||
             !tt_mem_readable(Sids, ptr_bytes))
             return ST_INVALID_PARAMETER;
-        if (PassedCount > kSamMaxBatch_) return ST_NO_MEMORY;
         q_sids.reset(new (std::nothrow) std::vector<BYTE>[PassedCount]);
         if (!q_sids) return ST_NO_MEMORY;
         for (ULONG i = 0; i < PassedCount; i++) {

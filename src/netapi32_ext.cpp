@@ -12,11 +12,14 @@
  *     Netlogon/Browser control, Netp* utilities, and exact-ABI NetRepl/NetRpl/I_Net/NlBinding/Rx*
  */
 #include "titania.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/host_clock.h"
+#include "util/peek_len.h"
 #include "util/str_conv.h"
 #include "util/time64.h"
 #include "util/try_alloc.h"
+#include "util/try_shared.h"
 #include "netapi32_internal.h"
 #include <algorithm>
 #include <cctype>
@@ -24,6 +27,7 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <deque>
 #include <map>
 #include <mutex>
 #include <string>
@@ -988,8 +992,8 @@ struct NetExtState {
     bool msg_init = false;
     std::vector<DfsEntryRec> dfs_entries;
     std::map<std::u16string, std::map<std::u16string, std::u16string>> config;
-    std::vector<AuditRec> audits;
-    std::vector<ErrLogRec> errlogs;
+    std::deque<std::shared_ptr<const AuditRec>> audits;
+    std::deque<std::shared_ptr<const ErrLogRec>> errlogs;
     std::vector<std::u16string> msg_names;
     DWORD next_cfg_handle = 1;
     std::map<uintptr_t, std::u16string> cfg_handles;
@@ -1566,15 +1570,20 @@ static WINAPI DWORD tt_NetAuditWrite(DWORD type, LPBYTE buf, DWORD numbytes, LPC
     std::u16string svc;
     if (!read_guest_wstr(service, svc, 256)) return ERROR_NOACCESS;
 
-    AuditRec rec;
-    rec.type = type;
-    rec.time = (DWORD)time(nullptr);
-    rec.service = std::move(svc);
-    if (numbytes > 0) rec.data.assign(buf, buf + std::min<DWORD>(numbytes, 65536u));
+    auto rec = tt::try_make_shared<AuditRec>();
+    if (!rec) return ERROR_NOT_ENOUGH_MEMORY;
+    rec->type = type;
+    rec->time = (DWORD)time(nullptr);
+    rec->service = std::move(svc);
+    if (numbytes > 0) {
+        if (!tt::try_alloc_probe(numbytes)) return ERROR_NOT_ENOUGH_MEMORY;
+        rec->data.resize(numbytes);
+        if (!tt_peek_copy(rec->data.data(), buf, numbytes)) return ERROR_NOACCESS;
+    }
 
     auto &es = ext_state();
     tt::ScopedLock lk(es.mu);
-    if (es.audits.size() >= 1024) es.audits.erase(es.audits.begin());
+    if (!tt::try_alloc_probe(512)) return ERROR_NOT_ENOUGH_MEMORY;
     es.audits.push_back(std::move(rec));
     return NERR_Success_;
 }
@@ -1599,24 +1608,36 @@ static WINAPI DWORD tt_NetAuditRead(LPCWSTR server, LPCWSTR service, HLOG_ *audi
     std::u16string svc;
     if (!read_guest_wstr(service, svc, 256)) return ERROR_NOACCESS;
 
-    std::vector<AuditRec> snap;
+    std::vector<std::shared_ptr<const AuditRec>> snap;
     {
         auto &es = ext_state();
         tt::ScopedLock lk(es.mu);
-        snap = es.audits;
+        if (!es.audits.empty()) {
+            size_t snap_bytes = 0;
+            if (!tt::checked_mul(es.audits.size(), sizeof(std::shared_ptr<const AuditRec>), &snap_bytes) ||
+                !tt::try_alloc_probe(snap_bytes))
+                return ERROR_NOT_ENOUGH_MEMORY;
+            snap.reserve(es.audits.size());
+            for (const auto &r : es.audits) snap.push_back(r);
+        }
     }
     if (snap.empty()) return NERR_Success_;
 
+    size_t max_take = (prefmaxlen == MAX_PREFERRED_LEN_) ? (size_t)0xFFFFFFFFu : (size_t)prefmaxlen;
     size_t total_bytes = 0;
     size_t take = 0;
     for (size_t i = 0; i < snap.size(); i++) {
         size_t entry_sz = 0;
-        if (!tt::checked_add(sizeof(AUDIT_ENTRY_), snap[i].data.size(), &entry_sz) ||
-            !tt::checked_add(entry_sz, sizeof(DWORD), &entry_sz))
+        if (!tt::checked_add(sizeof(AUDIT_ENTRY_), snap[i]->data.size(), &entry_sz) ||
+            !tt::checked_add(entry_sz, sizeof(DWORD), &entry_sz) ||
+            entry_sz > 0xFFFFFFFFu)
             return ERROR_NOT_ENOUGH_MEMORY;
         size_t next_total = 0;
-        if (!tt::checked_add(total_bytes, entry_sz, &next_total)) return ERROR_NOT_ENOUGH_MEMORY;
-        if (prefmaxlen == MAX_PREFERRED_LEN_ || next_total <= prefmaxlen) {
+        if (!tt::checked_add(total_bytes, entry_sz, &next_total)) {
+            if (take == 0) return ERROR_NOT_ENOUGH_MEMORY;
+            break;
+        }
+        if (next_total <= max_take) {
             total_bytes = next_total;
             take = i + 1;
         } else {
@@ -1625,27 +1646,32 @@ static WINAPI DWORD tt_NetAuditRead(LPCWSTR server, LPCWSTR service, HLOG_ *audi
     }
     size_t all_bytes = total_bytes;
     for (size_t i = take; i < snap.size(); i++) {
-        size_t entry_sz = sizeof(AUDIT_ENTRY_) + snap[i].data.size() + sizeof(DWORD);
-        if (!tt::checked_add(all_bytes, entry_sz, &all_bytes)) break;
+        size_t entry_sz = 0;
+        if (!tt::checked_add(sizeof(AUDIT_ENTRY_), snap[i]->data.size(), &entry_sz) ||
+            !tt::checked_add(entry_sz, sizeof(DWORD), &entry_sz) ||
+            !tt::checked_add(all_bytes, entry_sz, &all_bytes)) {
+            all_bytes = 0xFFFFFFFFu;
+            break;
+        }
     }
     *totalavailable = all_bytes > 0xFFFFFFFFu ? 0xFFFFFFFFu : (DWORD)all_bytes;
-    if (take == 0) return NERR_BufTooSmall_;
+    if (take == 0) return (prefmaxlen == MAX_PREFERRED_LEN_) ? (DWORD)ERROR_NOT_ENOUGH_MEMORY : (DWORD)NERR_BufTooSmall_;
 
     LPVOID raw = nullptr;
     DWORD ar = buf_alloc((DWORD)total_bytes, &raw);
     if (ar != NERR_Success_) return ar;
     BYTE *p = (BYTE *)raw;
     for (size_t i = 0; i < take; i++) {
-        DWORD entry_sz = (DWORD)(sizeof(AUDIT_ENTRY_) + snap[i].data.size() + sizeof(DWORD));
+        DWORD entry_sz = (DWORD)(sizeof(AUDIT_ENTRY_) + snap[i]->data.size() + sizeof(DWORD));
         auto *ae = (AUDIT_ENTRY_ *)p;
         ae->ae_len = entry_sz;
         ae->ae_reserved = 0;
-        ae->ae_time = snap[i].time;
-        ae->ae_type = snap[i].type;
+        ae->ae_time = snap[i]->time;
+        ae->ae_type = snap[i]->type;
         ae->ae_data_offset = (DWORD)sizeof(AUDIT_ENTRY_);
-        ae->ae_data_size = (DWORD)snap[i].data.size();
-        if (!snap[i].data.empty())
-            memcpy(p + sizeof(AUDIT_ENTRY_), snap[i].data.data(), snap[i].data.size());
+        ae->ae_data_size = (DWORD)snap[i]->data.size();
+        if (!snap[i]->data.empty())
+            memcpy(p + sizeof(AUDIT_ENTRY_), snap[i]->data.data(), snap[i]->data.size());
         memcpy(p + entry_sz - sizeof(DWORD), &entry_sz, sizeof(DWORD));
         p += entry_sz;
     }
@@ -1677,25 +1703,42 @@ static WINAPI DWORD tt_NetErrorLogWrite(LPBYTE reserved1, DWORD code, LPCWSTR co
     if (numbytes > 0 && (!buffer || !tt_mem_readable(buffer, numbytes)))
         return buffer ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER;
 
-    ErrLogRec rec;
-    rec.code = code;
-    rec.time = (DWORD)time(nullptr);
-    rec.component = std::move(comp);
-    if (numbytes > 0) rec.data.assign(buffer, buffer + std::min<DWORD>(numbytes, 65536u));
+    auto rec = tt::try_make_shared<ErrLogRec>();
+    if (!rec) return ERROR_NOT_ENOUGH_MEMORY;
+    rec->code = code;
+    rec->time = (DWORD)time(nullptr);
+    rec->component = std::move(comp);
+    if (numbytes > 0) {
+        if (!tt::try_alloc_probe(numbytes)) return ERROR_NOT_ENOUGH_MEMORY;
+        rec->data.resize(numbytes);
+        if (!tt_peek_copy(rec->data.data(), buffer, numbytes)) return ERROR_NOACCESS;
+    }
     if (strcount > 0) {
         if (!msgbuf) return ERROR_INVALID_PARAMETER;
+        size_t vec_bytes = 0;
+        if (!tt::checked_mul((size_t)strcount, sizeof(std::u16string), &vec_bytes) ||
+            !tt::try_alloc_probe(vec_bytes))
+            return ERROR_NOT_ENOUGH_MEMORY;
+        rec->strings.reserve(strcount);
         const WCHAR *cur = reinterpret_cast<const WCHAR *>(msgbuf);
-        for (DWORD i = 0; i < std::min<DWORD>(strcount, 32u); i++) {
+        for (DWORD i = 0; i < strcount; i++) {
+            size_t slen = 0, sbytes = 0;
+            if (!tt_peek_len(cur, &slen)) return ERROR_NOACCESS;
             std::u16string s;
-            if (!read_guest_wstr(cur, s, 1024)) return ERROR_NOACCESS;
-            cur += s.size() + 1;
-            rec.strings.push_back(std::move(s));
+            if (slen > 0) {
+                if (!tt::checked_mul(slen, sizeof(char16_t), &sbytes) ||
+                    !tt::try_str_reset_resize(s, slen))
+                    return ERROR_NOT_ENOUGH_MEMORY;
+                if (!tt_peek_copy(s.data(), cur, sbytes)) return ERROR_NOACCESS;
+            }
+            cur += slen + 1;
+            rec->strings.push_back(std::move(s));
         }
     }
 
     auto &es = ext_state();
     tt::ScopedLock lk(es.mu);
-    if (es.errlogs.size() >= 1024) es.errlogs.erase(es.errlogs.begin());
+    if (!tt::try_alloc_probe(512)) return ERROR_NOT_ENOUGH_MEMORY;
     es.errlogs.push_back(std::move(rec));
     return NERR_Success_;
 }
@@ -1718,47 +1761,82 @@ static WINAPI DWORD tt_NetErrorLogRead(LPCWSTR server, LPWSTR reserved1, HLOG_ *
     DWORD err = 0;
     if (!is_local_server(server, &err)) return err;
 
-    std::vector<ErrLogRec> snap;
+    std::vector<std::shared_ptr<const ErrLogRec>> snap;
     {
         auto &es = ext_state();
         tt::ScopedLock lk(es.mu);
-        snap = es.errlogs;
+        if (!es.errlogs.empty()) {
+            size_t snap_bytes = 0;
+            if (!tt::checked_mul(es.errlogs.size(), sizeof(std::shared_ptr<const ErrLogRec>), &snap_bytes) ||
+                !tt::try_alloc_probe(snap_bytes))
+                return ERROR_NOT_ENOUGH_MEMORY;
+            snap.reserve(es.errlogs.size());
+            for (const auto &r : es.errlogs) snap.push_back(r);
+        }
     }
     if (snap.empty()) return NERR_Success_;
 
+    auto joined_text_bytes = [](const ErrLogRec &r, size_t *out) -> bool {
+        size_t chars = 1; /* trailing NUL */
+        for (const auto &s : r.strings) {
+            if (!tt::checked_add(chars, s.size(), &chars) ||
+                !tt::checked_add(chars, (size_t)1, &chars))
+                return false;
+        }
+        return tt::checked_mul(chars, sizeof(WCHAR), out);
+    };
     auto reserve_errlog = [&](FlatBuf &f, size_t i) {
-        f.reserve_str(snap[i].component);
-        std::u16string joined;
-        for (const auto &s : snap[i].strings) { joined += s; joined.push_back(0); }
-        f.reserve_str(joined);
-        f.reserve_blob(snap[i].data.size());
+        f.reserve_str(snap[i]->component);
+        size_t tb = 0;
+        if (!joined_text_bytes(*snap[i], &tb)) { f.overflow = true; return; }
+        f.reserve_bytes(tb, 2);
+        f.reserve_blob(snap[i]->data.size());
     };
     FlatBuf all_fb;
     fit_prefix_count(snap.size(), sizeof(ERROR_LOG_), MAX_PREFERRED_LEN_, reserve_errlog, all_fb);
-    if (all_fb.overflow) return ERROR_NOT_ENOUGH_MEMORY;
-    DWORD total_all = all_fb.total > 0xFFFFFFFFu ? 0xFFFFFFFFu : (DWORD)all_fb.total;
+    DWORD total_all = (all_fb.overflow || all_fb.total > 0xFFFFFFFFu) ? 0xFFFFFFFFu : (DWORD)all_fb.total;
 
     FlatBuf fb;
-    size_t take = fit_prefix_count(snap.size(), sizeof(ERROR_LOG_), prefmaxlen, reserve_errlog, fb);
+    size_t take = 0;
+    if (prefmaxlen == MAX_PREFERRED_LEN_) {
+        if (!all_fb.overflow && all_fb.total <= 0xFFFFFFFFu) {
+            fb = all_fb;
+            take = snap.size();
+        } else {
+            take = fit_prefix_count(snap.size(), sizeof(ERROR_LOG_), 0xFFFFFFFEu, reserve_errlog, fb);
+        }
+    } else {
+        take = fit_prefix_count(snap.size(), sizeof(ERROR_LOG_), prefmaxlen, reserve_errlog, fb);
+    }
     if (take == 0) {
-        if (fb.overflow) return ERROR_NOT_ENOUGH_MEMORY;
+        if (fb.overflow || prefmaxlen == MAX_PREFERRED_LEN_) return ERROR_NOT_ENOUGH_MEMORY;
         *totalbytes = total_all;
         return NERR_BufTooSmall_;
     }
     if (!fb.alloc()) return ERROR_NOT_ENOUGH_MEMORY;
     auto *arr = (ERROR_LOG_ *)fb.take_bytes(take * sizeof(ERROR_LOG_), 8);
     for (size_t i = 0; i < take; i++) {
+        const ErrLogRec &r = *snap[i];
         arr[i].el_len = (DWORD)sizeof(ERROR_LOG_);
         arr[i].el_reserved = 0;
-        arr[i].el_time = snap[i].time;
-        arr[i].el_error = snap[i].code;
-        arr[i].el_name = fb.put_str(snap[i].component);
-        std::u16string joined;
-        for (const auto &s : snap[i].strings) { joined += s; joined.push_back(0); }
-        arr[i].el_text = fb.put_str(joined);
-        arr[i].el_data = snap[i].data.empty() ? nullptr : fb.put_blob(snap[i].data.data(), snap[i].data.size());
-        arr[i].el_data_size = (DWORD)snap[i].data.size();
-        arr[i].el_nstrings = (DWORD)snap[i].strings.size();
+        arr[i].el_time = r.time;
+        arr[i].el_error = r.code;
+        arr[i].el_name = fb.put_str(r.component);
+        size_t tb = 0;
+        joined_text_bytes(r, &tb);
+        WCHAR *txt = reinterpret_cast<WCHAR *>(fb.take_bytes(tb, 2));
+        arr[i].el_text = txt;
+        if (txt) {
+            WCHAR *wp = txt;
+            for (const auto &s : r.strings) {
+                if (!s.empty()) { memcpy(wp, s.data(), s.size() * sizeof(WCHAR)); wp += s.size(); }
+                *wp++ = 0;
+            }
+            *wp = 0;
+        }
+        arr[i].el_data = r.data.empty() ? nullptr : fb.put_blob(r.data.data(), r.data.size());
+        arr[i].el_data_size = (DWORD)r.data.size();
+        arr[i].el_nstrings = (DWORD)r.strings.size();
     }
     *bufptr = fb.base;
     *bytesread = (DWORD)fb.total;
@@ -2957,7 +3035,10 @@ static WINAPI DWORD tt_NetpGetConfigValue(LPVOID config_handle, LPCWSTR keyword,
         if (cit == es.config.end()) return NERR_CfgParamNotFound_;
         auto pit = cit->second.find(upper_u16(kw));
         if (pit == cit->second.end()) return NERR_CfgParamNotFound_;
-        val = pit->second;
+        if (!tt::try_str_reset_resize(val, pit->second.size()))
+            return ERROR_NOT_ENOUGH_MEMORY;
+        if (!pit->second.empty())
+            memcpy(val.data(), pit->second.data(), pit->second.size() * sizeof(char16_t));
     }
     size_t bytes = (val.size() + 1) * sizeof(WCHAR);
     LPVOID p = nullptr;
@@ -3013,7 +3094,10 @@ static WINAPI DWORD tt_NetpGetConfigTStrArray(LPVOID config_handle, LPCWSTR keyw
         if (cit == es.config.end()) return NERR_CfgParamNotFound_;
         auto pit = cit->second.find(upper_u16(kw));
         if (pit == cit->second.end()) return NERR_CfgParamNotFound_;
-        val = pit->second;
+        if (!tt::try_str_reset_resize(val, pit->second.size()))
+            return ERROR_NOT_ENOUGH_MEMORY;
+        if (!pit->second.empty())
+            memcpy(val.data(), pit->second.data(), pit->second.size() * sizeof(char16_t));
     }
     /* Ensure double-NUL termination while preserving embedded NULs of multi-SZ arrays. */
     size_t extra = 0;
@@ -3057,17 +3141,29 @@ static WINAPI DWORD tt_NetpSetConfigTStrArray(LPVOID config_handle, LPCWSTR keyw
     std::u16string kw, val;
     if (!read_guest_wstr(keyword, kw, 256)) return ERROR_NOACCESS;
     if (array) {
-        constexpr size_t kMaxTotal = 65536;
         LPCWSTR cur = array;
-        while (val.size() < kMaxTotal) {
-            size_t rem = kMaxTotal - val.size();
+        for (;;) {
             size_t len = 0;
-            if (!tt_safe_wcsnlen(cur, rem, &len) || len >= rem) return ERROR_NOACCESS;
+            if (!tt_peek_len(cur, &len)) return ERROR_NOACCESS;
             if (len == 0) break;
-            val.append(reinterpret_cast<const char16_t *>(cur), len);
-            val.push_back(0);
+            size_t old_sz = val.size(), next_sz = 0, copy_bytes = 0;
+            if (!tt::checked_add(old_sz, len, &next_sz) ||
+                !tt::checked_add(next_sz, (size_t)2, &next_sz) ||
+                !tt::checked_mul(len, sizeof(char16_t), &copy_bytes))
+                return ERROR_NOT_ENOUGH_MEMORY;
+            if (next_sz > val.capacity()) {
+                size_t grow = (val.capacity() && val.capacity() <= SIZE_MAX / 2)
+                    ? std::max(next_sz, val.capacity() * 2) : next_sz;
+                if (!tt::try_str_reserve(val, grow) && !tt::try_str_reserve(val, next_sz))
+                    return ERROR_NOT_ENOUGH_MEMORY;
+            }
+            val.resize(old_sz + len + 1);
+            if (!tt_peek_copy(val.data() + old_sz, cur, copy_bytes)) return ERROR_NOACCESS;
+            val[old_sz + len] = 0;
             cur += len + 1;
         }
+        if (val.size() + 1 > val.capacity() && !tt::try_str_reserve(val, val.size() + 1))
+            return ERROR_NOT_ENOUGH_MEMORY;
         val.push_back(0);
     }
     auto &es = ext_state();

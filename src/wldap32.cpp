@@ -5133,7 +5133,6 @@ static MsgDataRef msg_chain_find_result(LDAPMessage_ *head)
             slow = ssnap.lm_chain;
         }
         if (cur == slow) return {}; /* cycle in lm_chain */
-        if (steps >= 65536) return {};
         md = msg_data_acquire(cur);
     }
     return {};

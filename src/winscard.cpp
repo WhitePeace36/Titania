@@ -635,8 +635,6 @@ static LONG get_status_change_impl(SCARDCONTEXT_ hContext, DWORD dwTimeout,
     if (!ctx_ok) return ctx_err;
     if (cReaders == 0) return SCARD_S_SUCCESS_;
     if (!rgReaderStates) return SCARD_E_INVALID_PARAMETER_;
-    constexpr DWORD kMaxReaders = 4096u;
-    if (cReaders > kMaxReaders) return SCARD_E_INVALID_PARAMETER_;
     size_t total_bytes = 0;
     if (__builtin_mul_overflow((size_t)cReaders, sizeof(ReaderStateT), &total_bytes) ||
         !tt_mem_writable(rgReaderStates, total_bytes))
@@ -1778,8 +1776,6 @@ static LONG locate_cards_impl(SCARDCONTEXT_ hContext, ReaderStateT *rgReaderStat
         return err;
     }
     if (!rgReaderStates) return SCARD_E_INVALID_PARAMETER_;
-    constexpr DWORD kMaxReaders = 4096u;
-    if (cReaders > kMaxReaders) return SCARD_E_INVALID_PARAMETER_;
     size_t total = 0;
     if (__builtin_mul_overflow((size_t)cReaders, sizeof(ReaderStateT), &total) ||
         !tt_mem_writable(rgReaderStates, total))

@@ -14,6 +14,7 @@
 #include "util/guid.h"
 #include "util/peek_len.h"
 #include "util/str_conv.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include <arpa/inet.h>
 #include <atomic>
@@ -1927,46 +1928,80 @@ static WINAPI DWORD tt_DsServerRegisterSpnA(DWORD operation, const char *svc_cla
 
 /* Pure syntactic cracking for FQDN/Canonical/NT4/UPN formats */
 static DWORD crack_single_name_u16(DWORD offered, DWORD desired, const std::u16string &in,
-                                   std::u16string &dom_out, std::u16string &name_out)
+                                   std::u16string &dom_out, std::u16string &name_out, bool *oom)
 {
+    *oom = false;
     dom_out.clear();
     name_out.clear();
     if (in.empty()) return DS_NAME_ERROR_NOT_FOUND_;
     if (offered == desired && offered != DS_UNKNOWN_NAME_) {
-        name_out = in;
+        if (!tt::try_str_reset_resize(name_out, in.size())) { *oom = true; return 0; }
+        memcpy(name_out.data(), in.data(), in.size() * sizeof(char16_t));
         return DS_NAME_NO_ERROR_;
     }
+    auto push_view = [&](std::vector<std::u16string_view> &v, std::u16string_view sv) -> bool {
+        if (v.size() == v.capacity()) {
+            size_t next_cap = v.capacity() ? v.capacity() * 2 : 4;
+            size_t bytes = 0;
+            if (next_cap < v.capacity() ||
+                !tt::checked_mul(next_cap, sizeof(std::u16string_view), &bytes) ||
+                !tt::try_alloc_probe(bytes))
+                return false;
+        }
+        v.push_back(sv);
+        return true;
+    };
     /* Syntactic DN -> Canonical / CanonicalEx (e.g. "CN=Alice,OU=Users,DC=corp,DC=local" -> "corp.local/Users/Alice") */
     if ((offered == DS_FQDN_1779_NAME_ || offered == DS_UNKNOWN_NAME_) &&
         (desired == DS_CANONICAL_NAME_ || desired == DS_CANONICAL_NAME_EX_) &&
         in.find(u'=') != std::u16string::npos) {
-        std::vector<std::u16string> dcs, path;
+        std::u16string_view sv(in);
+        std::vector<std::u16string_view> dcs, path;
         size_t pos = 0;
-        while (pos < in.size()) {
-            size_t comma = in.find(u',', pos);
-            std::u16string tok = (comma == std::u16string::npos) ? in.substr(pos) : in.substr(pos, comma - pos);
-            pos = (comma == std::u16string::npos) ? in.size() : comma + 1;
-            while (!tok.empty() && tok.front() == u' ') tok.erase(tok.begin());
+        while (pos < sv.size()) {
+            size_t comma = sv.find(u',', pos);
+            std::u16string_view tok = (comma == std::u16string_view::npos) ? sv.substr(pos) : sv.substr(pos, comma - pos);
+            pos = (comma == std::u16string_view::npos) ? sv.size() : comma + 1;
+            size_t skip = tok.find_first_not_of(u' ');
+            if (skip == std::u16string_view::npos) continue;
+            tok.remove_prefix(skip);
             size_t eq = tok.find(u'=');
-            if (eq == std::u16string::npos) continue;
-            std::u16string k = tok.substr(0, eq), v = tok.substr(eq + 1);
-            if (k.size() == 2 && (k[0] == u'D' || k[0] == u'd') && (k[1] == u'C' || k[1] == u'c'))
-                dcs.push_back(v);
-            else
-                path.push_back(v);
+            if (eq == std::u16string_view::npos) continue;
+            std::u16string_view k = tok.substr(0, eq), v = tok.substr(eq + 1);
+            if (k.size() == 2 && (k[0] == u'D' || k[0] == u'd') && (k[1] == u'C' || k[1] == u'c')) {
+                if (!push_view(dcs, v)) { *oom = true; return 0; }
+            } else {
+                if (!push_view(path, v)) { *oom = true; return 0; }
+            }
         }
         if (dcs.empty()) return DS_NAME_ERROR_NO_SYNTACTICAL_MAPPING_;
+        size_t dom_len = 0;
+        for (size_t i = 0; i < dcs.size(); i++) {
+            if (i && !tt::checked_add(dom_len, (size_t)1, &dom_len)) { *oom = true; return 0; }
+            if (!tt::checked_add(dom_len, dcs[i].size(), &dom_len)) { *oom = true; return 0; }
+        }
+        if (!tt::try_str_reserve(dom_out, dom_len)) { *oom = true; return 0; }
         for (size_t i = 0; i < dcs.size(); i++) {
             if (i) dom_out.push_back(u'.');
-            dom_out += dcs[i];
+            dom_out.append(dcs[i].data(), dcs[i].size());
         }
-        name_out = dom_out;
+        size_t name_len = dom_len;
+        if (path.empty()) {
+            if (!tt::checked_add(name_len, (size_t)1, &name_len)) { *oom = true; return 0; }
+        } else {
+            for (const auto &p : path) {
+                if (!tt::checked_add(name_len, (size_t)1, &name_len) ||
+                    !tt::checked_add(name_len, p.size(), &name_len)) { *oom = true; return 0; }
+            }
+        }
+        if (!tt::try_str_reserve(name_out, name_len)) { *oom = true; return 0; }
+        name_out.append(dom_out.data(), dom_out.size());
         if (path.empty()) {
             name_out.push_back(u'/');
         } else {
             for (size_t i = path.size(); i-- > 0;) {
                 name_out.push_back((desired == DS_CANONICAL_NAME_EX_ && i == 0) ? u'\n' : u'/');
-                name_out += path[i];
+                name_out.append(path[i].data(), path[i].size());
             }
         }
         return DS_NAME_NO_ERROR_;
@@ -1975,16 +2010,30 @@ static DWORD crack_single_name_u16(DWORD offered, DWORD desired, const std::u16s
     if ((offered == DS_NT4_ACCOUNT_NAME_ || offered == DS_UNKNOWN_NAME_) && desired == DS_USER_PRINCIPAL_NAME_) {
         size_t sl = in.find(u'\\');
         if (sl != std::u16string::npos && sl > 0 && sl + 1 < in.size()) {
-            dom_out = in.substr(0, sl);
-            name_out = in.substr(sl + 1) + u"@" + dom_out;
+            size_t user_len = in.size() - (sl + 1), name_len = 0;
+            if (!tt::checked_add(user_len, (size_t)1, &name_len) ||
+                !tt::checked_add(name_len, sl, &name_len) ||
+                !tt::try_str_reset_resize(dom_out, sl) ||
+                !tt::try_str_reserve(name_out, name_len)) { *oom = true; return 0; }
+            memcpy(dom_out.data(), in.data(), sl * sizeof(char16_t));
+            name_out.append(in.data() + sl + 1, user_len);
+            name_out.push_back(u'@');
+            name_out.append(dom_out.data(), sl);
             return DS_NAME_NO_ERROR_;
         }
     }
     if ((offered == DS_USER_PRINCIPAL_NAME_ || offered == DS_UNKNOWN_NAME_) && desired == DS_NT4_ACCOUNT_NAME_) {
         size_t at = in.rfind(u'@');
         if (at != std::u16string::npos && at > 0 && at + 1 < in.size()) {
-            dom_out = in.substr(at + 1);
-            name_out = dom_out + u"\\" + in.substr(0, at);
+            size_t dom_len = in.size() - (at + 1), name_len = 0;
+            if (!tt::checked_add(dom_len, (size_t)1, &name_len) ||
+                !tt::checked_add(name_len, at, &name_len) ||
+                !tt::try_str_reset_resize(dom_out, dom_len) ||
+                !tt::try_str_reserve(name_out, name_len)) { *oom = true; return 0; }
+            memcpy(dom_out.data(), in.data() + at + 1, dom_len * sizeof(char16_t));
+            name_out.append(dom_out.data(), dom_len);
+            name_out.push_back(u'\\');
+            name_out.append(in.data(), at);
             return DS_NAME_NO_ERROR_;
         }
     }
@@ -1997,20 +2046,43 @@ static WINAPI DWORD tt_DsCrackNamesW(HANDLE hDS, DWORD flags, DWORD offered, DWO
     if (!ppResult || !tt_mem_writable(ppResult, sizeof(*ppResult))) return ERROR_INVALID_PARAMETER;
     *ppResult = nullptr;
     if (!(flags & DS_NAME_FLAG_SYNTACTICAL_) && !hDS) return ERROR_INVALID_HANDLE;
-    if (!cNames || cNames > 1024 || !rpNames || !tt_mem_readable(rpNames, cNames * sizeof(WCHAR *)))
+    size_t ptr_bytes = 0;
+    if (!cNames || !rpNames || !tt::checked_mul((size_t)cNames, sizeof(const WCHAR *), &ptr_bytes) ||
+        !tt_mem_readable(rpNames, ptr_bytes))
         return ERROR_INVALID_PARAMETER;
 
     struct Item { DWORD st; std::u16string dom; std::u16string name; };
+    size_t vec_bytes = 0;
+    if (!tt::checked_mul((size_t)cNames, sizeof(Item), &vec_bytes) || !tt::try_alloc_probe(vec_bytes))
+        return ERROR_NOT_ENOUGH_MEMORY;
     std::vector<Item> items(cNames);
     size_t str_chars = 0;
     for (DWORD i = 0; i < cNames; i++) {
+        const WCHAR *np = nullptr;
+        if (!tt_peek_copy(&np, rpNames + i, sizeof(np)) || !np) return ERROR_INVALID_PARAMETER;
+        size_t len = 0, copy_bytes = 0;
+        if (!tt_peek_len(np, &len)) return ERROR_INVALID_PARAMETER;
         std::u16string in;
-        if (!rpNames[i] || !read_wstr_u16(rpNames[i], in, 1024)) return ERROR_INVALID_PARAMETER;
+        if (len > 0) {
+            if (!tt::checked_mul(len, sizeof(char16_t), &copy_bytes) || !tt::try_str_reset_resize(in, len))
+                return ERROR_NOT_ENOUGH_MEMORY;
+            if (!tt_peek_copy(in.data(), np, copy_bytes)) return ERROR_INVALID_PARAMETER;
+        }
+        bool oom = false;
         items[i].st = (flags & DS_NAME_FLAG_SYNTACTICAL_)
-            ? crack_single_name_u16(offered, desired, in, items[i].dom, items[i].name)
+            ? crack_single_name_u16(offered, desired, in, items[i].dom, items[i].name, &oom)
             : DS_NAME_ERROR_NOT_FOUND_;
-        if (!items[i].dom.empty()) str_chars += items[i].dom.size() + 1;
-        if (!items[i].name.empty()) str_chars += items[i].name.size() + 1;
+        if (oom) return ERROR_NOT_ENOUGH_MEMORY;
+        if (!items[i].dom.empty()) {
+            if (!tt::checked_add(str_chars, items[i].dom.size(), &str_chars) ||
+                !tt::checked_add(str_chars, (size_t)1, &str_chars))
+                return ERROR_NOT_ENOUGH_MEMORY;
+        }
+        if (!items[i].name.empty()) {
+            if (!tt::checked_add(str_chars, items[i].name.size(), &str_chars) ||
+                !tt::checked_add(str_chars, (size_t)1, &str_chars))
+                return ERROR_NOT_ENOUGH_MEMORY;
+        }
     }
 
     size_t items_sz = 0, str_sz = 0, total = 0;
@@ -2057,24 +2129,45 @@ static WINAPI DWORD tt_DsCrackNamesA(HANDLE hDS, DWORD flags, DWORD offered, DWO
     if (!ppResult || !tt_mem_writable(ppResult, sizeof(*ppResult))) return ERROR_INVALID_PARAMETER;
     *ppResult = nullptr;
     if (!(flags & DS_NAME_FLAG_SYNTACTICAL_) && !hDS) return ERROR_INVALID_HANDLE;
-    if (!cNames || cNames > 1024 || !rpNames || !tt_mem_readable(rpNames, cNames * sizeof(char *)))
+    size_t ptr_bytes = 0;
+    if (!cNames || !rpNames || !tt::checked_mul((size_t)cNames, sizeof(const char *), &ptr_bytes) ||
+        !tt_mem_readable(rpNames, ptr_bytes))
         return ERROR_INVALID_PARAMETER;
 
     struct Item { DWORD st; std::string dom; std::string name; };
+    size_t vec_bytes = 0;
+    if (!tt::checked_mul((size_t)cNames, sizeof(Item), &vec_bytes) || !tt::try_alloc_probe(vec_bytes))
+        return ERROR_NOT_ENOUGH_MEMORY;
     std::vector<Item> items(cNames);
     size_t str_bytes = 0;
     for (DWORD i = 0; i < cNames; i++) {
+        const char *np = nullptr;
+        if (!tt_peek_copy(&np, rpNames + i, sizeof(np)) || !np) return ERROR_INVALID_PARAMETER;
+        size_t len = 0;
+        if (!tt_peek_len(np, &len)) return ERROR_INVALID_PARAMETER;
         std::string in_a;
-        if (!rpNames[i] || !read_astr_std(rpNames[i], in_a, 1024))
-            return ERROR_INVALID_PARAMETER;
-        std::u16string d_w, n_w;
+        if (len > 0) {
+            if (!tt::try_str_reset_resize(in_a, len)) return ERROR_NOT_ENOUGH_MEMORY;
+            if (!tt_peek_copy(in_a.data(), np, len)) return ERROR_INVALID_PARAMETER;
+        }
+        std::u16string in_w, d_w, n_w;
+        if (!tt_acp_to_u16(in_a, in_w)) return ERROR_NOT_ENOUGH_MEMORY;
+        bool oom = false;
         items[i].st = (flags & DS_NAME_FLAG_SYNTACTICAL_)
-            ? crack_single_name_u16(offered, desired, tt_acp_to_u16(in_a), d_w, n_w)
+            ? crack_single_name_u16(offered, desired, in_w, d_w, n_w, &oom)
             : DS_NAME_ERROR_NOT_FOUND_;
-        items[i].dom = tt_u16_to_acp(d_w);
-        items[i].name = tt_u16_to_acp(n_w);
-        if (!items[i].dom.empty()) str_bytes += items[i].dom.size() + 1;
-        if (!items[i].name.empty()) str_bytes += items[i].name.size() + 1;
+        if (oom || !tt_u16_to_acp(d_w, items[i].dom) || !tt_u16_to_acp(n_w, items[i].name))
+            return ERROR_NOT_ENOUGH_MEMORY;
+        if (!items[i].dom.empty()) {
+            if (!tt::checked_add(str_bytes, items[i].dom.size(), &str_bytes) ||
+                !tt::checked_add(str_bytes, (size_t)1, &str_bytes))
+                return ERROR_NOT_ENOUGH_MEMORY;
+        }
+        if (!items[i].name.empty()) {
+            if (!tt::checked_add(str_bytes, items[i].name.size(), &str_bytes) ||
+                !tt::checked_add(str_bytes, (size_t)1, &str_bytes))
+                return ERROR_NOT_ENOUGH_MEMORY;
+        }
     }
 
     size_t items_sz = 0, total = 0;

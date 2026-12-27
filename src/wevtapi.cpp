@@ -12,7 +12,10 @@
 #include "util/file_stamp.h"
 #include "util/filetime.h"
 #include "util/flock_ns.h"
+#include "util/guest_copy.h"
 #include "util/guid.h"
+#include "util/peek_len.h"
+#include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include "com.h"
 #include <errno.h>
@@ -380,17 +383,34 @@ bool read_guest_wstr(const WCHAR *p, size_t max_chars, std::u16string &out, DWOR
         return false;
     }
     size_t len = 0;
-    if (!tt_safe_wcsnlen(p, max_chars + 1, &len)) {
-        if (err) *err = ERROR_NOACCESS;
-        return false;
-    }
-    if (len > max_chars) {
-        if (err) *err = ERROR_INVALID_PARAMETER;
-        return false;
+    if (max_chars == SIZE_MAX) {
+        if (!tt_peek_len(p, &len)) {
+            if (err) *err = ERROR_NOACCESS;
+            return false;
+        }
+    } else {
+        size_t probe_lim = max_chars;
+        tt::checked_add(max_chars, (size_t)1, &probe_lim);
+        if (!tt_safe_wcsnlen(p, probe_lim, &len)) {
+            if (err) *err = ERROR_NOACCESS;
+            return false;
+        }
+        if (len > max_chars) {
+            if (err) *err = ERROR_INVALID_PARAMETER;
+            return false;
+        }
     }
     if (len > 0) {
-        out.resize(len);
-        memcpy(out.data(), p, len * sizeof(char16_t));
+        size_t bytes = 0;
+        if (!tt::checked_mul(len, sizeof(char16_t), &bytes) || !tt::try_str_reset_resize(out, len)) {
+            if (err) *err = ERROR_OUTOFMEMORY;
+            return false;
+        }
+        if (!tt_peek_copy(out.data(), p, bytes)) {
+            out.clear();
+            if (err) *err = ERROR_NOACCESS;
+            return false;
+        }
     }
     return true;
 }
@@ -749,10 +769,27 @@ bool is_valid_channel_path(const std::u16string &path)
     return true;
 }
 
-std::u16string xml_escape_u16(const std::u16string &s)
+bool xml_escaped_len_u16(const std::u16string &s, size_t *out)
 {
-    std::u16string out;
-    out.reserve(s.size());
+    size_t n = 0;
+    for (char16_t c : s) {
+        if ((c < 0x20u && c != 0x09u && c != 0x0Au && c != 0x0Du) || c == 0xFFFEu || c == 0xFFFFu)
+            continue;
+        size_t add = 1;
+        switch (c) {
+        case u'&': add = 5; break;
+        case u'<': case u'>': add = 4; break;
+        case u'\'': case u'"': add = 6; break;
+        default: break;
+        }
+        if (!tt::checked_add(n, add, &n)) return false;
+    }
+    *out = n;
+    return true;
+}
+
+void append_xml_escaped_u16(std::u16string &out, const std::u16string &s)
+{
     for (char16_t c : s) {
         if ((c < 0x20u && c != 0x09u && c != 0x0Au && c != 0x0Du) || c == 0xFFFEu || c == 0xFFFFu)
             continue;
@@ -765,6 +802,14 @@ std::u16string xml_escape_u16(const std::u16string &s)
         default: out.push_back(c); break;
         }
     }
+}
+
+std::u16string xml_escape_u16(const std::u16string &s)
+{
+    std::u16string out;
+    size_t need = 0;
+    if (!xml_escaped_len_u16(s, &need) || !tt::try_str_reserve(out, need)) return out;
+    append_xml_escaped_u16(out, s);
     return out;
 }
 
@@ -1695,32 +1740,65 @@ std::u16string format_filetime_iso8601(uint64_t ft)
     return ascii_to_u16(buf);
 }
 
-std::u16string build_event_xml(const EvtEventData &ev)
+bool build_event_xml(const EvtEventData &ev, std::u16string &xml)
 {
-    char buf[256];
-    std::u16string xml = u"<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System>";
-    xml += u"<Provider Name='" + xml_escape_u16(ev.provider_name) + u"'/>";
-    if (ev.qualifiers) {
-        snprintf(buf, sizeof buf, "<EventID Qualifiers='%u'>%u</EventID>", (unsigned)ev.qualifiers, (unsigned)ev.event_id);
-    } else {
-        snprintf(buf, sizeof buf, "<EventID>%u</EventID>", (unsigned)ev.event_id);
-    }
-    xml += ascii_to_u16(buf);
-    snprintf(buf, sizeof buf, "<Version>%u</Version><Level>%u</Level><Task>%u</Task><Opcode>%u</Opcode>"
-                              "<Keywords>0x%llx</Keywords>",
-             (unsigned)ev.version, (unsigned)ev.level, (unsigned)ev.task, (unsigned)ev.opcode,
-             (unsigned long long)ev.keywords);
-    xml += ascii_to_u16(buf);
-    xml += u"<TimeCreated SystemTime='" + format_filetime_iso8601(ev.time_created) + u"'/>";
-    snprintf(buf, sizeof buf, "<EventRecordID>%llu</EventRecordID>"
-                              "<Execution ProcessID='%u' ThreadID='%u'/>",
-             (unsigned long long)ev.record_id,
-             (unsigned)ev.process_id, (unsigned)ev.thread_id);
-    xml += ascii_to_u16(buf);
-    xml += u"<Channel>" + xml_escape_u16(ev.channel) + u"</Channel>";
-    xml += u"<Computer>" + xml_escape_u16(ev.computer) + u"</Computer>";
-    xml += u"</System><EventData/></Event>";
-    return xml;
+    xml.clear();
+    char b_eid[96], b_mid[160], b_exec[128];
+    int n_eid = ev.qualifiers
+        ? snprintf(b_eid, sizeof b_eid, "<EventID Qualifiers='%u'>%u</EventID>", (unsigned)ev.qualifiers, (unsigned)ev.event_id)
+        : snprintf(b_eid, sizeof b_eid, "<EventID>%u</EventID>", (unsigned)ev.event_id);
+    int n_mid = snprintf(b_mid, sizeof b_mid, "<Version>%u</Version><Level>%u</Level><Task>%u</Task><Opcode>%u</Opcode>"
+                                              "<Keywords>0x%llx</Keywords>",
+                         (unsigned)ev.version, (unsigned)ev.level, (unsigned)ev.task, (unsigned)ev.opcode,
+                         (unsigned long long)ev.keywords);
+    std::u16string ts = format_filetime_iso8601(ev.time_created);
+    int n_exec = snprintf(b_exec, sizeof b_exec, "<EventRecordID>%llu</EventRecordID>"
+                                                 "<Execution ProcessID='%u' ThreadID='%u'/>",
+                          (unsigned long long)ev.record_id,
+                          (unsigned)ev.process_id, (unsigned)ev.thread_id);
+    if (n_eid < 0 || n_mid < 0 || n_exec < 0) return false;
+    size_t l_prov = 0, l_chan = 0, l_comp = 0;
+    if (!xml_escaped_len_u16(ev.provider_name, &l_prov) ||
+        !xml_escaped_len_u16(ev.channel, &l_chan) ||
+        !xml_escaped_len_u16(ev.computer, &l_comp))
+        return false;
+
+    static constexpr char16_t kHead[] = u"<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System><Provider Name='";
+    static constexpr char16_t kProvEnd[] = u"'/>";
+    static constexpr char16_t kTimeBeg[] = u"<TimeCreated SystemTime='";
+    static constexpr char16_t kTimeEnd[] = u"'/>";
+    static constexpr char16_t kChanBeg[] = u"<Channel>";
+    static constexpr char16_t kChanEnd[] = u"</Channel><Computer>";
+    static constexpr char16_t kTail[] = u"</Computer></System><EventData/></Event>";
+
+    size_t total = (sizeof(kHead) / 2 - 1) + (sizeof(kProvEnd) / 2 - 1) +
+                   (sizeof(kTimeBeg) / 2 - 1) + (sizeof(kTimeEnd) / 2 - 1) +
+                   (sizeof(kChanBeg) / 2 - 1) + (sizeof(kChanEnd) / 2 - 1) +
+                   (sizeof(kTail) / 2 - 1) + (size_t)n_eid + (size_t)n_mid + ts.size() + (size_t)n_exec;
+    if (!tt::checked_add(total, l_prov, &total) ||
+        !tt::checked_add(total, l_chan, &total) ||
+        !tt::checked_add(total, l_comp, &total) ||
+        !tt::try_str_reserve(xml, total))
+        return false;
+
+    auto append_ascii = [&](const char *s, size_t n) {
+        for (size_t i = 0; i < n; i++) xml.push_back((char16_t)(unsigned char)s[i]);
+    };
+    xml += kHead;
+    append_xml_escaped_u16(xml, ev.provider_name);
+    xml += kProvEnd;
+    append_ascii(b_eid, (size_t)n_eid);
+    append_ascii(b_mid, (size_t)n_mid);
+    xml += kTimeBeg;
+    xml += ts;
+    xml += kTimeEnd;
+    append_ascii(b_exec, (size_t)n_exec);
+    xml += kChanBeg;
+    append_xml_escaped_u16(xml, ev.channel);
+    xml += kChanEnd;
+    append_xml_escaped_u16(xml, ev.computer);
+    xml += kTail;
+    return true;
 }
 
 void load_classic_evt_records(const std::u16string &canonical, bool reverse, std::vector<EvtEventData> &out)
@@ -1742,18 +1820,22 @@ void load_classic_evt_records(const std::u16string &canonical, bool reverse, std
     }
     int fd = lk.fd();
     if (fd < 0) return;
-    if (st.st_size < 88 || st.st_size > 64 * 1024 * 1024) return;
+    if (st.st_size < 88) return;
     uint32_t hdr[12] = {};
     if (!pread_all(fd, hdr, sizeof(hdr), 0) ||
         hdr[0] != 48 || hdr[1] != 0x654c664cu || hdr[11] != 48 ||
         hdr[4] < 48 || hdr[4] > hdr[5] || (uint64_t)hdr[5] > (uint64_t)st.st_size) return;
     uint32_t off = hdr[4], end = hdr[5];
     std::vector<uint8_t> rec_buf;
-    while (off + 56 <= end && out.size() < 4096) {
+    while (end - off >= 56) {
         uint32_t rec_hdr[14] = {};
         if (!pread_all(fd, rec_hdr, sizeof(rec_hdr), (off_t)off)) break;
         uint32_t len = rec_hdr[0];
-        if (len < 60 || (len & 3u) != 0 || len > 0x40000u || len > end - off || rec_hdr[1] != 0x654c664cu) break;
+        if (len < 60 || (len & 3u) != 0 || len > end - off || rec_hdr[1] != 0x654c664cu) break;
+        if (len > rec_buf.capacity()) {
+            std::vector<uint8_t>().swap(rec_buf);
+            if (!tt::try_alloc_probe(len)) break;
+        }
         rec_buf.resize(len);
         if (!pread_all(fd, rec_buf.data(), len, (off_t)off)) break;
         uint32_t tail_len = 0;
@@ -1779,19 +1861,28 @@ void load_classic_evt_records(const std::u16string &canonical, bool reverse, std
 
         /* Extract NUL-terminated UTF-16 SourceName and ComputerName starting at offset 56 */
         size_t pos = 56, limit = len - 4;
-        auto read_u16z = [&](std::u16string &dst) {
-            dst.clear();
+        auto read_u16z = [&](std::u16string &dst) -> bool {
+            size_t start = pos, chars = 0;
             while (pos + 2 <= limit) {
                 uint16_t ch = 0;
                 memcpy(&ch, rec_buf.data() + pos, 2);
                 pos += 2;
                 if (ch == 0) break;
-                dst.push_back((char16_t)ch);
+                chars++;
             }
+            if (!tt::try_str_reset_resize(dst, chars)) return false;
+            if (chars) memcpy(dst.data(), rec_buf.data() + start, chars * sizeof(char16_t));
+            return true;
         };
-        read_u16z(ev.provider_name);
-        read_u16z(ev.computer);
-        ev.xml = build_event_xml(ev);
+        if (!read_u16z(ev.provider_name) || !read_u16z(ev.computer) || !build_event_xml(ev, ev.xml)) break;
+        if (out.size() == out.capacity()) {
+            size_t next_cap = out.capacity() ? out.capacity() * 2 : 1;
+            size_t vec_bytes = 0;
+            if (next_cap < out.capacity() ||
+                !tt::checked_mul(next_cap, sizeof(EvtEventData), &vec_bytes) ||
+                !tt::try_alloc_probe(vec_bytes))
+                break;
+        }
         out.push_back(std::move(ev));
         off += len;
     }
@@ -3201,22 +3292,31 @@ static WINAPI HANDLE tt_EvtCreateRenderContext(DWORD value_paths_count, const WC
     }
     std::vector<std::u16string> paths;
     if (flags == EVT_RENDER_CTX_VALUES) {
-        if (value_paths_count == 0 || !value_paths || value_paths_count > 1024 ||
-            (size_t)value_paths_count > SIZE_MAX / sizeof(const WCHAR *)) {
+        size_t ptr_bytes = 0, vec_bytes = 0;
+        if (value_paths_count == 0 || !value_paths ||
+            !tt::checked_mul((size_t)value_paths_count, sizeof(const WCHAR *), &ptr_bytes)) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return nullptr;
         }
-        if (!tt_mem_readable(value_paths, (size_t)value_paths_count * sizeof(const WCHAR *))) {
+        if (!tt_mem_readable(value_paths, ptr_bytes)) {
             tt_set_last_error(ERROR_NOACCESS);
+            return nullptr;
+        }
+        if (!tt::checked_mul((size_t)value_paths_count, sizeof(std::u16string), &vec_bytes) ||
+            !tt::try_alloc_probe(vec_bytes)) {
+            tt_set_last_error(ERROR_OUTOFMEMORY);
             return nullptr;
         }
         paths.reserve(value_paths_count);
         for (DWORD i = 0; i < value_paths_count; i++) {
             const WCHAR *vp = nullptr;
-            memcpy(&vp, value_paths + i, sizeof(vp));
+            if (!tt_peek_copy(&vp, value_paths + i, sizeof(vp))) {
+                tt_set_last_error(ERROR_NOACCESS);
+                return nullptr;
+            }
             std::u16string s;
             DWORD err = 0;
-            if (!read_guest_wstr(vp, 4096, s, &err)) {
+            if (!read_guest_wstr(vp, SIZE_MAX, s, &err)) {
                 tt_set_last_error(err);
                 return nullptr;
             }

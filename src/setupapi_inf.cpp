@@ -9293,10 +9293,13 @@ static WINAPI BOOL tt_SetupInstallLogCreateEventGroup(uint64_t token, DWORD flag
         set_error(ERR_INVALID_DATA);
         return FALSE;
     }
+    if (!tt::try_alloc_probe(64)) {
+        set_error(8 /* ERROR_NOT_ENOUGH_MEMORY */);
+        return FALSE;
+    }
     uint64_t id = 0;
     {
         tt::ScopedLock l(g_setup_misc_lock);
-        if (g_log_event_groups.size() >= 4096u) g_log_event_groups.erase(g_log_event_groups.begin());
         id = g_next_event_group++;
         if (id == 0) id = g_next_event_group++;
         g_log_event_groups.insert(id);
@@ -9323,10 +9326,10 @@ static DWORD alloc_text_log_section(DWORD flags, uint64_t *token_out)
 {
     if (!token_out || !tt_mem_writable(token_out, sizeof(uint64_t))) return FALSE;
     if (!flags) { *token_out = 0; return FALSE; }
+    if (!tt::try_alloc_probe(64)) return FALSE;
     uint64_t tok = 0;
     {
         tt::ScopedLock l(g_setup_misc_lock);
-        if (g_text_log_sections.size() >= 4096u) g_text_log_sections.erase(g_text_log_sections.begin());
         tok = g_next_text_log_section++;
         if (tok == 0) tok = g_next_text_log_section++;
         g_text_log_sections.insert(tok);

@@ -17559,3 +17559,14 @@ src/iocp.cpp                         ^test_h21_s1_p1_util_1440\b
 src/ntdll_rtl_str_ext.cpp            ^test_h21_s1_p1_util_1440\b
 src/ntdll_syscalls_ext.cpp           ^test_h21_s1_p1_util_1440\b
 tests/test_h21_s1_p1_util_1440.c     ^test_h21_s1_p1_util_1440\b
+src/wevtapi.cpp                      ^test_h21_s5_p2_caps_1440\b
+src/wldap32.cpp                      ^test_h21_s5_p2_caps_1440\b
+src/rasapi32_pbk.cpp                 ^test_h21_s5_p2_caps_1440\b
+src/samlib.cpp                       ^test_h21_s5_p2_caps_1440\b
+src/winscard.cpp                     ^test_h21_s5_p2_caps_1440\b
+src/dhcpcsvc.cpp                     ^test_h21_s5_p2_caps_1440\b
+src/netapi32_ext.cpp                 ^test_h21_s5_p2_caps_1440\b
+src/setupapi_inf.cpp                 ^test_h21_s5_p2_caps_1440\b
+src/msi_package.cpp                  ^test_h21_s5_p2_caps_1440\b
+src/p2_security_ext.cpp              ^test_h21_s5_p2_caps_1440\b
+tests/test_h21_s5_p2_caps_1440.c     ^test_h21_s5_p2_caps_1440\b

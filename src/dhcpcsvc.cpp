@@ -12,6 +12,7 @@
 #include "util/guest_copy.h"
 #include "util/random.h"
 #include "util/svc_main.h"
+#include "util/try_alloc.h"
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
@@ -614,17 +615,21 @@ void signal_param_events(const std::string &adapter_key)
     for (HANDLE h : to_signal) k32_set_event(h);
 }
 
-/* Resolve a single DHCPv4 option for interface `i` */
-std::vector<BYTE> resolve_dhcp4_option(const tt_net::ifc &i, const resolv_info &res,
-                                       ULONG opt_id, bool is_vendor)
+/* Resolve a single DHCPv4 option for interface `i` (returns false on OOM) */
+bool resolve_dhcp4_option(const tt_net::ifc &i, const resolv_info &res,
+                          ULONG opt_id, bool is_vendor, std::vector<BYTE> &out)
 {
-    std::vector<BYTE> out;
+    out.clear();
     if (is_vendor) {
         tt::ScopedLock l(g_state_lock);
         auto it = g_adapter4_state.find(ascii_lower(i.name));
-        if (it != g_adapter4_state.end() && !it->second.msft_vendor_opts.empty())
-            return it->second.msft_vendor_opts;
-        return out;
+        if (it != g_adapter4_state.end() && !it->second.msft_vendor_opts.empty()) {
+            const auto &src = it->second.msft_vendor_opts;
+            if (!tt::try_alloc_probe(src.size())) return false;
+            out.resize(src.size());
+            memcpy(out.data(), src.data(), src.size());
+        }
+        return true;
     }
 
     uint32_t ip_net = 0, mask_net = 0;
@@ -698,7 +703,12 @@ std::vector<BYTE> resolve_dhcp4_option(const tt_net::ifc &i, const resolv_info &
     case OPT_VENDOR_SPEC_INFO: {
         tt::ScopedLock l(g_state_lock);
         auto it = g_adapter4_state.find(ascii_lower(i.name));
-        if (it != g_adapter4_state.end()) out = it->second.msft_vendor_opts;
+        if (it != g_adapter4_state.end() && !it->second.msft_vendor_opts.empty()) {
+            const auto &src = it->second.msft_vendor_opts;
+            if (!tt::try_alloc_probe(src.size())) return false;
+            out.resize(src.size());
+            memcpy(out.data(), src.data(), src.size());
+        }
         break;
     }
     case OPT_REQUESTED_ADDRESS:
@@ -741,7 +751,7 @@ std::vector<BYTE> resolve_dhcp4_option(const tt_net::ifc &i, const resolv_info &
     default:
         break;
     }
-    return out;
+    return true;
 }
 
 /* Build deterministic DUID-LL for an interface */
@@ -757,15 +767,17 @@ std::vector<BYTE> make_duid_ll(const tt_net::ifc &i, bool server)
     return duid;
 }
 
-/* Resolve a single DHCPv6 option for interface `i` */
-std::vector<BYTE> resolve_dhcp6_option(const tt_net::ifc &i, const resolv_info &res, ULONG opt_id)
+/* Resolve a single DHCPv6 option for interface `i` (returns false on OOM) */
+bool resolve_dhcp6_option(const tt_net::ifc &i, const resolv_info &res, ULONG opt_id, std::vector<BYTE> &out)
 {
-    std::vector<BYTE> out;
+    out.clear();
     switch (opt_id) {
     case DHCPV6_OPT_CLIENTID:
-        return make_duid_ll(i, false);
+        out = make_duid_ll(i, false);
+        return true;
     case DHCPV6_OPT_SERVERID:
-        return make_duid_ll(i, true);
+        out = make_duid_ll(i, true);
+        return true;
     case DHCPV6_OPT_UNICAST:
         if (!i.v6.empty() && i.v6[0].a.ss_family == AF_INET6) {
             const uint8_t *p = ((const sockaddr_in6 *)&i.v6[0].a)->sin6_addr.s6_addr;
@@ -775,7 +787,12 @@ std::vector<BYTE> resolve_dhcp6_option(const tt_net::ifc &i, const resolv_info &
     case DHCPV6_OPT_USER_CLASS: {
         tt::ScopedLock l(g_state_lock);
         auto it = g_v6_user_classes.find(ascii_lower(i.name));
-        if (it != g_v6_user_classes.end()) out = it->second;
+        if (it != g_v6_user_classes.end() && !it->second.empty()) {
+            const auto &src = it->second;
+            if (!tt::try_alloc_probe(src.size())) return false;
+            out.resize(src.size());
+            memcpy(out.data(), src.data(), src.size());
+        }
         break;
     }
     case DHCPV6_OPT_DNS_SERVERS:
@@ -789,7 +806,7 @@ std::vector<BYTE> resolve_dhcp6_option(const tt_net::ifc &i, const resolv_info &
     default:
         break;
     }
-    return out;
+    return true;
 }
 
 DWORD do_dhcp4_request_params(DWORD flags, void *reserved, const WCHAR *adapter_w,
@@ -851,8 +868,9 @@ DWORD do_dhcp4_request_params(DWORD flags, void *reserved, const WCHAR *adapter_
     std::vector<std::vector<BYTE>> payloads(recd_params.nParams);
     size_t total = 0;
     for (ULONG k = 0; k < recd_params.nParams; k++) {
-        payloads[k] = resolve_dhcp4_option(*ifc, res, recd_params.Params[k].OptionId,
-                                           recd_params.Params[k].IsVendor != FALSE);
+        if (!resolve_dhcp4_option(*ifc, res, recd_params.Params[k].OptionId,
+                                  recd_params.Params[k].IsVendor != FALSE, payloads[k]))
+            return DHCP_ERR_OUTOFMEMORY;
         if (!tt::checked_add(total, payloads[k].size(), &total) || total > 0x7FFFFFFFu)
             return DHCP_ERR_OUTOFMEMORY;
     }
@@ -962,7 +980,9 @@ DWORD do_dhcp4_lease_ip(DWORD adapter_ip, DHCP_CLIENT_UID_ *client_uid, DWORD de
             resolv_info res = parse_resolv_conf();
             std::vector<BYTE> tlv;
             for (BYTE id : opt_ids) {
-                std::vector<BYTE> v = resolve_dhcp4_option(*ifc, res, id, false);
+                std::vector<BYTE> v;
+                if (!resolve_dhcp4_option(*ifc, res, id, false, v))
+                    return DHCP_ERR_NOT_ENOUGH_MEMORY;
                 if (!v.empty() && v.size() <= 255) {
                     tlv.push_back(id);
                     tlv.push_back((BYTE)v.size());
@@ -1813,7 +1833,9 @@ static WINAPI DWORD tt_DhcpRequestOptions(
     std::vector<BYTE> out;
     for (DWORD k = 0; k < OptionListSize; k++) {
         BYTE opt = OptionList[k];
-        std::vector<BYTE> val = resolve_dhcp4_option(*ifc, res, opt, false);
+        std::vector<BYTE> val;
+        if (!resolve_dhcp4_option(*ifc, res, opt, false, val))
+            return DHCP_ERR_NOT_ENOUGH_MEMORY;
         if (!val.empty() && val.size() <= 255) {
             out.push_back(opt);
             out.push_back((BYTE)val.size());
@@ -1930,7 +1952,6 @@ static WINAPI DWORD tt_DhcpSetMSFTVendorSpecificOptions(
 {
     (void)Flags;
     if (!AdapterName) return DHCP_ERR_INVALID_PARAMETER;
-    if (OptionListSize > 65536 || VendorClassLen > 4096) return DHCP_ERR_INVALID_PARAMETER;
     if (OptionListSize > 0 && (!OptionList || !tt_mem_readable(OptionList, OptionListSize)))
         return DHCP_ERR_INVALID_PARAMETER;
     if (VendorClassLen > 0 && (!VendorClass || !tt_mem_readable(VendorClass, VendorClassLen)))
@@ -1946,7 +1967,12 @@ static WINAPI DWORD tt_DhcpSetMSFTVendorSpecificOptions(
 
     std::string akey = ascii_lower(ifc->name);
     std::vector<BYTE> opts;
-    if (OptionListSize > 0) opts.assign(OptionList, OptionList + OptionListSize);
+    if (OptionListSize > 0) {
+        if (!tt::try_alloc_probe(OptionListSize)) return DHCP_ERR_NOT_ENOUGH_MEMORY;
+        opts.resize(OptionListSize);
+        if (!tt_peek_copy(opts.data(), OptionList, OptionListSize))
+            return DHCP_ERR_INVALID_PARAMETER;
+    }
     {
         tt::ScopedLock l(g_state_lock);
         if (!opts.empty())
@@ -2439,7 +2465,8 @@ static WINAPI DWORD tt_Dhcpv6RequestParams(
     std::vector<std::vector<BYTE>> payloads(recdParams.nParams);
     size_t total = 0;
     for (ULONG k = 0; k < recdParams.nParams; k++) {
-        payloads[k] = resolve_dhcp6_option(*ifc, res, recdParams.Params[k].OptionId);
+        if (!resolve_dhcp6_option(*ifc, res, recdParams.Params[k].OptionId, payloads[k]))
+            return DHCP_ERR_OUTOFMEMORY;
         if (!tt::checked_add(total, payloads[k].size(), &total) || total > 0x7FFFFFFFu)
             return DHCP_ERR_OUTOFMEMORY;
     }
@@ -2713,29 +2740,37 @@ static WINAPI DWORD tt_Dhcpv6GetUserClasses(
     const tt_net::ifc *ifc = find_adapter_by_name(list, a_utf8);
     if (!ifc) return DHCP_ERR_FILE_NOT_FOUND;
 
+    DWORD cap = *BufferSize;
+    size_t need = 0;
     std::vector<BYTE> data;
     {
         tt::ScopedLock l(g_state_lock);
         auto it = g_v6_user_classes.find(ascii_lower(ifc->name));
-        if (it != g_v6_user_classes.end()) data = it->second;
+        if (it != g_v6_user_classes.end() && !it->second.empty()) {
+            need = it->second.size();
+            if (Buffer && cap >= need) {
+                if (!tt::try_alloc_probe(need)) return DHCP_ERR_NOT_ENOUGH_MEMORY;
+                data.resize(need);
+                memcpy(data.data(), it->second.data(), need);
+            }
+        }
     }
 
-    DWORD cap = *BufferSize;
-    if (!data.empty() && (!Buffer || cap < (DWORD)data.size())) {
-        *BufferSize = (DWORD)data.size();
+    if (need > 0 && (!Buffer || cap < need)) {
+        *BufferSize = need > 0xFFFFFFFFu ? 0xFFFFFFFFu : (DWORD)need;
         return DHCP_ERR_MORE_DATA;
     }
     if (!data.empty()) {
         if (!tt_mem_writable(Buffer, data.size())) return DHCP_ERR_INVALID_PARAMETER;
         memcpy(Buffer, data.data(), data.size());
     }
-    *BufferSize = (DWORD)data.size();
+    *BufferSize = (DWORD)need;
     return DHCP_ERR_SUCCESS;
 }
 
 static WINAPI DWORD tt_Dhcpv6SetUserClass(WCHAR *AdapterName, DWORD ClassLen, BYTE *ClassData)
 {
-    if (!AdapterName || ClassLen > 65536) return DHCP_ERR_INVALID_PARAMETER;
+    if (!AdapterName) return DHCP_ERR_INVALID_PARAMETER;
     if (ClassLen > 0 && (!ClassData || !tt_mem_readable(ClassData, ClassLen)))
         return DHCP_ERR_INVALID_PARAMETER;
 
@@ -2749,7 +2784,12 @@ static WINAPI DWORD tt_Dhcpv6SetUserClass(WCHAR *AdapterName, DWORD ClassLen, BY
 
     std::string akey = ascii_lower(ifc->name);
     std::vector<BYTE> data;
-    if (ClassLen > 0) data.assign(ClassData, ClassData + ClassLen);
+    if (ClassLen > 0) {
+        if (!tt::try_alloc_probe(ClassLen)) return DHCP_ERR_NOT_ENOUGH_MEMORY;
+        data.resize(ClassLen);
+        if (!tt_peek_copy(data.data(), ClassData, ClassLen))
+            return DHCP_ERR_INVALID_PARAMETER;
+    }
     tt::ScopedLock l(g_state_lock);
     if (!data.empty()) g_v6_user_classes[akey] = std::move(data);
     else g_v6_user_classes.erase(akey);

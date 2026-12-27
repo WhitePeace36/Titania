@@ -25,6 +25,7 @@
 #include "util/file_save.h"
 #include "util/flock_ns.h"
 #include "util/k32_alloc.h"
+#include "util/try_alloc.h"
 #include "util/xattr_copy.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -37,6 +38,9 @@
 #include <sys/xattr.h>
 #include <unistd.h>
 
+#ifndef ERROR_NOT_ENOUGH_MEMORY
+#define ERROR_NOT_ENOUGH_MEMORY 8
+#endif
 #define ERROR_CANNOT_OPEN_PHONEBOOK 621
 #define ERROR_CANNOT_LOAD_PHONEBOOK 622
 #define ERROR_CANNOT_WRITE_PHONEBOOK 624
@@ -489,36 +493,52 @@ bool secret_get(bool all_users, DWORD uid, secret *s)
     static const unprot_t unprot = (unprot_t)tt_builtin_lookup("crypt32", "CryptUnprotectData");
     std::string stored;
     if (!tt_reg_private_blob_get(scope(all_users), record_name(all_users, uid).c_str(), &stored) ||
-        stored.size() > 0x400000)   /* above 1 MiB EAP data + DPAPI framing */
+        stored.size() > UINT32_MAX)
         return false;
     blob in{ (DWORD)stored.size(), (BYTE *)stored.data() }, ent{ sizeof entropy_bytes, entropy_bytes }, out{ 0, nullptr };
     if (!unprot || !unprot(&in, nullptr, &ent, nullptr, nullptr, PROTECT_FLAGS, &out)) return false;
     /* "RAS1", have, then user, password, domain, psk, callback (UTF-16) and eap (bytes), each with a u32 length */
-    std::string plain((const char *)out.pb, out.cb);
-    explicit_bzero(out.pb, out.cb);
-    tt_LocalFree(out.pb);
-    bool ok = plain.size() >= 8 && !memcmp(plain.data(), "RAS1", 4);
-    size_t at = 8;
-    auto field = [&](std::string *dst) {
+    const char *raw = (const char *)out.pb;
+    size_t raw_len = out.cb;
+    bool ok = raw && raw_len >= 8 && !memcmp(raw, "RAS1", 4);
+    size_t off[6] = {}, len[6] = {}, at = 8;
+    for (int i = 0; i < 6 && ok; i++) {
         uint32_t n = 0;
-        if (!ok || plain.size() - at < 4) { ok = false; return; }
-        memcpy(&n, plain.data() + at, 4);
+        if (raw_len - at < 4) { ok = false; break; }
+        memcpy(&n, raw + at, 4);
         at += 4;
-        if (plain.size() - at < n) { ok = false; return; }
-        dst->assign(plain.data() + at, n);
+        if (raw_len - at < n) { ok = false; break; }
+        off[i] = at;
+        len[i] = n;
         at += n;
-    };
-    std::string f[6];
-    for (std::string &x : f) field(&x);
-    if (ok) {
-        memcpy(&s->have, plain.data() + 4, 4);
-        std::u16string *w[5] = { &s->user, &s->password, &s->domain, &s->psk, &s->callback };
-        for (int i = 0; i < 5; i++) { wipe(*w[i]); w[i]->assign((const char16_t *)f[i].data(), f[i].size() / 2); }
-        wipe(s->eap);
-        s->eap = f[5];
     }
-    for (std::string &x : f) wipe(x);
-    wipe(plain);
+    secret tmp;
+    if (ok) {
+        memcpy(&tmp.have, raw + 4, 4);
+        std::u16string *w[5] = { &tmp.user, &tmp.password, &tmp.domain, &tmp.psk, &tmp.callback };
+        for (int i = 0; i < 5 && ok; i++) {
+            size_t chars = len[i] / 2;
+            if (!tt::try_str_reset_resize(*w[i], chars)) { ok = false; break; }
+            if (chars) memcpy(w[i]->data(), raw + off[i], chars * 2);
+        }
+        if (ok) {
+            if (!tt::try_str_reset_resize(tmp.eap, len[5])) ok = false;
+            else if (len[5]) memcpy(tmp.eap.data(), raw + off[5], len[5]);
+        }
+    }
+    if (out.pb) {
+        explicit_bzero(out.pb, out.cb);
+        tt_LocalFree(out.pb);
+    }
+    if (ok) {
+        s->have = tmp.have;
+        s->user.swap(tmp.user);
+        s->password.swap(tmp.password);
+        s->domain.swap(tmp.domain);
+        s->psk.swap(tmp.psk);
+        s->callback.swap(tmp.callback);
+        s->eap.swap(tmp.eap);
+    }
     return ok;
 }
 
@@ -529,10 +549,19 @@ DWORD secret_put(bool all_users, DWORD uid, const secret &s)
     std::u16string name = record_name(all_users, uid);
     if (!s.have) return tt_reg_private_blob_set(scope(all_users), name.c_str(), nullptr, 0) ? 0 : ERROR_CANNOT_WRITE_PHONEBOOK;
     const std::u16string *w[5] = { &s.user, &s.password, &s.domain, &s.psk, &s.callback };
-    size_t total = 8 + 4 + s.eap.size();
-    for (const std::u16string *x : w) total += 4 + x->size() * 2;
+    size_t total = 8 + 4;
+    if (s.eap.size() > UINT32_MAX || !tt::checked_add(total, s.eap.size(), &total))
+        return ERROR_NOT_ENOUGH_MEMORY;
+    for (const std::u16string *x : w) {
+        size_t wb = 0;
+        if (!tt::checked_mul(x->size(), (size_t)2, &wb) || wb > UINT32_MAX ||
+            !tt::checked_add(total, (size_t)4, &total) ||
+            !tt::checked_add(total, wb, &total))
+            return ERROR_NOT_ENOUGH_MEMORY;
+    }
+    if (total > UINT32_MAX) return ERROR_NOT_ENOUGH_MEMORY;
     std::string plain;
-    plain.reserve(total);   /* one buffer: no copy of the secrets is freed unwiped */
+    if (!tt::try_str_reserve(plain, total)) return ERROR_NOT_ENOUGH_MEMORY;   /* one buffer: no copy of the secrets is freed unwiped */
     plain += "RAS1";
     put_u32(plain, s.have);
     for (const std::u16string *x : w) { put_u32(plain, (uint32_t)(x->size() * 2)); plain.append((const char *)x->data(), x->size() * 2); }

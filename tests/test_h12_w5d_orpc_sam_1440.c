@@ -389,18 +389,31 @@ static void test_h12t15_samlib(void)
         ULONG *uses = NULL, *rids = NULL, *aliases = NULL, mcnt = 99;
         LONG st;
 
-        /* Oversized counts must fail cleanly with STATUS_NO_MEMORY (0xC0000017) */
+        /* Uncapped 65537-entry batch handling (H21-S5-29: kSamMaxBatch_ removed) + overflow/invalid-pointer rejection */
         st = fnLookupIds(hDom, over, (ULONG *)big, &names, &uses);
-        CHECK(st == (LONG)0xC0000017u && !names && !uses,
-              "H12T-15: SamLookupIdsInDomain(65537) st=0x%08lx (expected STATUS_NO_MEMORY)", (unsigned long)st);
+        CHECK(st == (LONG)0xC0000073u /* STATUS_NONE_MAPPED */ && names && uses,
+              "H21-S5-29: SamLookupIdsInDomain(65537) st=0x%08lx (expected STATUS_NONE_MAPPED)", (unsigned long)st);
+        if (names) { fnFree(names); names = NULL; }
+        if (uses) { fnFree(uses); uses = NULL; }
+        st = fnLookupIds(hDom, 0x40000001u, (ULONG *)big, &names, &uses);
+        CHECK(st == (LONG)0xC000000Du /* STATUS_INVALID_PARAMETER */ && !names && !uses,
+              "H12T-15: SamLookupIdsInDomain(overflow) st=0x%08lx", (unsigned long)st);
 
         st = fnLookupNms(hDom, over, (USTR_T *)big, &rids, &uses);
-        CHECK(st == (LONG)0xC0000017u && !rids && !uses,
-              "H12T-15: SamLookupNamesInDomain(65537) st=0x%08lx (expected STATUS_NO_MEMORY)", (unsigned long)st);
+        CHECK(st == (LONG)0xC0000073u /* STATUS_NONE_MAPPED */ && rids && uses,
+              "H21-S5-29: SamLookupNamesInDomain(65537) st=0x%08lx (expected STATUS_NONE_MAPPED)", (unsigned long)st);
+        if (rids) { fnFree(rids); rids = NULL; }
+        if (uses) { fnFree(uses); uses = NULL; }
+        st = fnLookupNms(hDom, 0x40000001u, (USTR_T *)big, &rids, &uses);
+        CHECK(st == (LONG)0xC000000Du && !rids && !uses,
+              "H12T-15: SamLookupNamesInDomain(overflow) st=0x%08lx", (unsigned long)st);
 
         st = fnAliasMem(hDom, over, (void **)big, &mcnt, &aliases);
-        CHECK(st == (LONG)0xC0000017u && mcnt == 0 && !aliases,
-              "H12T-15: SamGetAliasMembership(65537) st=0x%08lx (expected STATUS_NO_MEMORY)", (unsigned long)st);
+        CHECK(st == (LONG)0xC0000078u /* STATUS_INVALID_SID */ && mcnt == 0 && !aliases,
+              "H21-S5-29: SamGetAliasMembership(65537 null SIDs) st=0x%08lx (expected STATUS_INVALID_SID)", (unsigned long)st);
+        st = fnAliasMem(hDom, 0x40000001u, (void **)big, &mcnt, &aliases);
+        CHECK(st == (LONG)0xC000000Du && mcnt == 0 && !aliases,
+              "H12T-15: SamGetAliasMembership(overflow) st=0x%08lx", (unsigned long)st);
 
         /* Sibling multi-member alias APIs + positive round-trip */
         WCHAR aname[] = L"H12T15TestAlias";
@@ -411,11 +424,17 @@ static void test_h12t15_samlib(void)
         CHECK(st == 0 && hAlias, "SamCreateAliasInDomain st=0x%08lx", (unsigned long)st);
         if (hAlias) {
             st = fnAddMulti(hAlias, (void **)big, over);
-            CHECK(st == (LONG)0xC0000017u,
-                  "H12T-15: SamAddMultipleMembersToAlias(65537) st=0x%08lx", (unsigned long)st);
+            CHECK(st == (LONG)0xC0000078u /* STATUS_INVALID_SID */,
+                  "H21-S5-29: SamAddMultipleMembersToAlias(65537 null SIDs) st=0x%08lx", (unsigned long)st);
+            st = fnAddMulti(hAlias, (void **)big, 0x40000001u);
+            CHECK(st == (LONG)0xC000000Du,
+                  "H12T-15: SamAddMultipleMembersToAlias(overflow) st=0x%08lx", (unsigned long)st);
             st = fnRemMulti(hAlias, (void **)big, over);
-            CHECK(st == (LONG)0xC0000017u,
-                  "H12T-15: SamRemoveMultipleMembersFromAlias(65537) st=0x%08lx", (unsigned long)st);
+            CHECK(st == (LONG)0xC0000078u /* STATUS_INVALID_SID */,
+                  "H21-S5-29: SamRemoveMultipleMembersFromAlias(65537 null SIDs) st=0x%08lx", (unsigned long)st);
+            st = fnRemMulti(hAlias, (void **)big, 0x40000001u);
+            CHECK(st == (LONG)0xC000000Du,
+                  "H12T-15: SamRemoveMultipleMembersFromAlias(overflow) st=0x%08lx", (unsigned long)st);
 
             /* Positive small round-trip */
             void *testSid = NULL;
