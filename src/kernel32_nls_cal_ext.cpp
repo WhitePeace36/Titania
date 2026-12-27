@@ -995,18 +995,8 @@ static DWORD add_alt_comp_name_impl(const std::u16string &name, ULONG ulFlags)
     for (const auto &e : g_alt_comp_names) {
         if (u16_ieq(e, name)) return ERR_ALREADY_EXISTS_K2;
     }
-    if (g_alt_comp_names.size() == g_alt_comp_names.capacity()) {
-        size_t new_cap = g_alt_comp_names.capacity() ? g_alt_comp_names.capacity() * 2u : 8u;
-        size_t bytes = 0;
-        if (new_cap <= g_alt_comp_names.size() ||
-            !tt::checked_mul(new_cap, sizeof(std::u16string), &bytes) ||
-            !tt::try_alloc_probe(bytes)) {
-            new_cap = g_alt_comp_names.size() + 1u;
-            if (!tt::checked_mul(new_cap, sizeof(std::u16string), &bytes) || !tt::try_alloc_probe(bytes))
-                return ERR_NOT_ENOUGH_MEMORY_K2;
-        }
-        g_alt_comp_names.reserve(new_cap);
-    }
+    if (!tt::try_vec_grow(g_alt_comp_names, g_alt_comp_names.size() + 1u))
+        return ERR_NOT_ENOUGH_MEMORY_K2;
     g_alt_comp_names.push_back(name);
     return ERR_SUCCESS_K2;
 }
@@ -2390,10 +2380,7 @@ static WINAPI DWORD tt_HeapCreateTagsW(HANDLE hHeap, DWORD dwFlags, const WCHAR 
             if (added.size() <= MAX_WIN32_HEAP_TAG_INDEX &&
                 st.tags.size() <= MAX_WIN32_HEAP_TAG_INDEX - added.size()) {
                 size_t new_n = st.tags.size() + added.size();
-                size_t vec_bytes = 0;
-                if (new_n <= st.tags.capacity() ||
-                    (tt::checked_mul(new_n, sizeof(HeapTagEntry), &vec_bytes) && tt::try_alloc_probe(vec_bytes))) {
-                    st.tags.reserve(new_n);
+                if (tt::try_vec_grow(st.tags, new_n)) {
                     first_index = (DWORD)(st.tags.size() + 1u);
                     for (auto &e : added) st.tags.push_back(e);
                     ok = true;

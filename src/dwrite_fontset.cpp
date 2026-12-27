@@ -118,22 +118,7 @@ bool read_guest_wstr_unbounded(const WCHAR *p, ws &out, bool allow_null = false)
 template <class T> bool vec_ready(std::vector<T> &v, size_t add = 1)
 {
     size_t need = 0;
-    if (!tt::checked_add(v.size(), add, &need)) return false;
-    if (need <= v.capacity()) return true;
-    size_t cap = v.capacity() ? v.capacity() : 16;
-    while (cap < need) {
-        size_t dbl = 0;
-        if (!tt::checked_mul(cap, (size_t)2, &dbl)) { cap = need; break; }
-        cap = dbl;
-    }
-    size_t bytes = 0;
-    if (!tt::checked_mul(cap, sizeof(T), &bytes) || !tt::try_alloc_probe(bytes)) {
-        if (cap == need) return false;
-        if (!tt::checked_mul(need, sizeof(T), &bytes) || !tt::try_alloc_probe(bytes)) return false;
-        cap = need;
-    }
-    v.reserve(cap);
-    return true;
+    return tt::checked_add(v.size(), add, &need) && tt::try_vec_grow(v, need);
 }
 
 /* the program's properties, each read once (its threads, and its objects that the callers ask, may change them): false for

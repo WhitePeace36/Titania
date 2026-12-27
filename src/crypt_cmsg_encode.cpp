@@ -8,18 +8,10 @@ namespace tt_cmsg {
 
 static bool bytes_reserve_checked(bytes &v, size_t need, bool grow)
 {
+    if (grow) return tt::try_vec_grow(v, need);
     if (need <= v.capacity()) return true;
-    size_t want = need;
-    if (grow && v.capacity()) {
-        size_t half = v.capacity() / 2;
-        size_t g = 0;
-        if (tt::checked_add(v.capacity(), half, &g) && g > want) want = g;
-    }
-    if (!tt::try_alloc_probe(want)) {
-        if (want <= need || !tt::try_alloc_probe(need)) return false;
-        want = need;
-    }
-    v.reserve(want);
+    if (need > v.max_size() || !tt::try_alloc_probe(need)) return false;
+    v.reserve(need);
     return true;
 }
 static bool bytes_assign_checked(bytes &v, const BYTE *d, size_t n)

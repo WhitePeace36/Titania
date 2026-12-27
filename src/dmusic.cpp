@@ -3951,11 +3951,9 @@ class DirectMusicTrackObj final : public DMComBase<DirectMusicTrackObj, IDirectM
                     memcpy(&item_sz, bytes.data() + data, 4);
                     if (item_sz >= 17 && item_sz <= 4096) {
                         size_t cnt = (csz - 4) / item_sz;
-                        size_t need = 0, need_bytes = 0;
+                        size_t need = 0;
                         if (cnt && tt::checked_add(evs.size(), cnt, &need) &&
-                            tt::checked_mul(need, sizeof(MidiSegEvent), &need_bytes) &&
-                            (need <= evs.capacity() || tt::try_alloc_probe(need_bytes))) {
-                            if (need > evs.capacity()) evs.reserve(need);
+                            tt::try_vec_grow(evs, need)) {
                             for (size_t off = 4; off + item_sz <= csz; off += item_sz) {
                                 DMUS_IO_SEQ_ITEM_ it = {};
                                 memcpy(&it, bytes.data() + data + off, item_sz < sizeof(it) ? item_sz : sizeof(it));

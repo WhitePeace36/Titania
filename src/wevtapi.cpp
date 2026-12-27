@@ -1875,14 +1875,8 @@ void load_classic_evt_records(const std::u16string &canonical, bool reverse, std
             return true;
         };
         if (!read_u16z(ev.provider_name) || !read_u16z(ev.computer) || !build_event_xml(ev, ev.xml)) break;
-        if (out.size() == out.capacity()) {
-            size_t next_cap = out.capacity() ? out.capacity() * 2 : 1;
-            size_t vec_bytes = 0;
-            if (next_cap < out.capacity() ||
-                !tt::checked_mul(next_cap, sizeof(EvtEventData), &vec_bytes) ||
-                !tt::try_alloc_probe(vec_bytes))
-                break;
-        }
+        if (!tt::try_vec_grow(out, out.size() + 1u))
+            break;
         out.push_back(std::move(ev));
         off += len;
     }

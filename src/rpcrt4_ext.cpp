@@ -976,15 +976,10 @@ static WINAPI LONG tt_RpcMgmtEpEltInqBegin(void *ep_binding, ULONG inquiry_type,
     bool oom = false;
     {
         tt::ScopedLock l(g_rpc_ext_lock);
-        if (g_ep_inq_ctxs.size() == g_ep_inq_ctxs.capacity()) {
-            size_t new_cap = g_ep_inq_ctxs.capacity() ? g_ep_inq_ctxs.capacity() * 2u : 16u;
-            size_t bytes = 0;
-            if (!tt::checked_mul(new_cap, sizeof(EpInqCtx *), &bytes) || !tt::try_alloc_probe(bytes))
-                oom = true;
-            else
-                g_ep_inq_ctxs.reserve(new_cap);
-        }
-        if (!oom) g_ep_inq_ctxs.push_back(c);
+        if (!tt::try_vec_grow(g_ep_inq_ctxs, g_ep_inq_ctxs.size() + 1u))
+            oom = true;
+        else
+            g_ep_inq_ctxs.push_back(c);
     }
     if (oom) { delete c; return (LONG)RPC_S_OUT_OF_MEMORY_; }
     *ctx_out = c;
@@ -2018,13 +2013,8 @@ static WINAPI LONG tt_RpcErrorAddRecord(const RPC_EXTENDED_ERROR_INFO_ *info)
             r.computer = rpc_from_w(tmp.p);
         }
     }
-    if (t_ee_records.size() == t_ee_records.capacity()) {
-        size_t new_cap = t_ee_records.capacity() ? t_ee_records.capacity() * 2u : 8u;
-        size_t vbytes = 0;
-        if (!tt::checked_mul(new_cap, sizeof(EeRecord), &vbytes) || !tt::try_alloc_probe(vbytes))
-            return (LONG)RPC_S_OUT_OF_MEMORY_;
-        t_ee_records.reserve(new_cap);
-    }
+    if (!tt::try_vec_grow(t_ee_records, t_ee_records.size() + 1u))
+        return (LONG)RPC_S_OUT_OF_MEMORY_;
     t_ee_records.push_back(std::move(r));
     return RPC_S_OK_LOCAL;
 }

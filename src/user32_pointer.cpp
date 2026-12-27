@@ -2310,25 +2310,13 @@ static WINAPI BOOL tt_SetGestureConfig(HWND h, DWORD reserved, UINT count, const
         merged_n++;
     }
     merged_n += (old_n - i) + (ucount - j);
-    size_t merged_bytes = 0;
-    if (!tt::checked_mul(merged_n, sizeof(GestureConfig_), &merged_bytes) || !tt::try_alloc_probe(merged_bytes)) {
+    std::vector<GestureConfig_> merged;
+    if (!tt::try_vec_grow(merged, merged_n) ||
+        (!wg && !tt::try_vec_grow(gesture_cfgs, gesture_cfgs.size() + 1u))) {
         pthread_mutex_unlock(&gesture_lock);
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return FALSE;
     }
-    if (!wg && gesture_cfgs.size() == gesture_cfgs.capacity()) {
-        size_t grow_cap = gesture_cfgs.capacity() ? gesture_cfgs.capacity() * 2 : 1;
-        size_t grow_bytes = 0;
-        if (grow_cap < gesture_cfgs.capacity() ||
-            !tt::checked_mul(grow_cap, sizeof(WndGesture), &grow_bytes) ||
-            !tt::try_alloc_probe(grow_bytes)) {
-            pthread_mutex_unlock(&gesture_lock);
-            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-            return FALSE;
-        }
-    }
-    std::vector<GestureConfig_> merged;
-    merged.reserve(merged_n);
     i = 0; j = 0;
     while (i < old_n && j < ucount) {
         DWORD oid = wg->items[i].dwID, nid = dedup[j].dwID;

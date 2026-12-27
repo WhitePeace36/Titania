@@ -34,30 +34,74 @@ static inline bool try_alloc_probe(size_t bytes) noexcept {
     return true;
 }
 
-/* Reserve >= want chars on std::basic_string without libstdc++ _M_create doubling past the
- * probed size (when want / 2 < s.capacity()) or aborting on max_size()/OOM (-fno-exceptions). */
+/* Reserve >= want chars on std::basic_string safely under -fno-exceptions:
+ * - Empty strings allocate exact want (at least 2*sso, matching libstdc++ _M_create).
+ * - Non-empty strings grow geometrically (>= 2*cap, amortized O(N)), falling back to
+ *   exact want via a temporary on tight memory without libstdc++ doubling past the probe. */
 template <typename S>
 static inline bool try_str_reserve(S &s, size_t want) noexcept {
     if (want <= s.capacity()) return true;
-    if (want > s.max_size()) return false;
+    const size_t max_sz = s.max_size();
+    if (want > max_sz) return false;
     S tmp;
     const size_t sso = tmp.capacity();
-    const bool use_tmp = !s.empty() && want / 2 < s.capacity();
     if (s.empty() && s.capacity() > sso) S().swap(s);
-    const size_t cap = (s.empty() || use_tmp) && want < 2 * sso ? 2 * sso : want;
-    size_t elems, bytes;
-    if (cap > s.max_size() ||
-        __builtin_add_overflow(cap, (size_t)1, &elems) ||
-        __builtin_mul_overflow(elems, sizeof(typename S::value_type), &bytes) ||
-        !try_alloc_probe(bytes))
+    const size_t cap = s.capacity();
+    auto probe_chars = [&](size_t n) noexcept -> bool {
+        size_t elems, bytes;
+        return n <= max_sz &&
+               !__builtin_add_overflow(n, (size_t)1, &elems) &&
+               !__builtin_mul_overflow(elems, sizeof(typename S::value_type), &bytes) &&
+               try_alloc_probe(bytes);
+    };
+    size_t grow = want;
+    if (!s.empty()) {
+        const size_t dbl = (cap <= max_sz / 2) ? cap * 2 : max_sz;
+        if (dbl > grow) grow = dbl;
+    } else if (want < 2 * sso) {
+        grow = 2 * sso;
+    }
+    if (probe_chars(grow)) {
+        s.reserve(grow);
+        return true;
+    }
+    const size_t exact_cap = want < 2 * sso ? 2 * sso : want;
+    if (s.empty() || grow <= exact_cap || !probe_chars(exact_cap))
         return false;
-    if (use_tmp) {
+    if (want / 2 < cap) {
         tmp.reserve(want);
         tmp.assign(s);
         s.swap(tmp);
     } else {
         s.reserve(want);
     }
+    return true;
+}
+
+/* Reserve >= want elements on std::vector safely under -fno-exceptions:
+ * - Enforces want <= v.max_size() (PTRDIFF_MAX / sizeof(T)) and overflow-checked byte probe.
+ * - Grows geometrically (2*cap, amortized O(N)) when non-empty/allocated, falling back to exact want on tight memory. */
+template <typename V>
+static inline bool try_vec_grow(V &v, size_t want) noexcept {
+    if (want <= v.capacity()) return true;
+    const size_t max_sz = v.max_size();
+    if (want > max_sz) return false;
+    const size_t cap = v.capacity();
+    size_t grow = want;
+    if (cap) {
+        const size_t dbl = (cap <= max_sz / 2) ? cap * 2 : max_sz;
+        if (dbl > grow) grow = dbl;
+    }
+    auto probe = [&](size_t n) noexcept -> bool {
+        size_t bytes = 0;
+        return !__builtin_mul_overflow(n, sizeof(typename V::value_type), &bytes) &&
+               try_alloc_probe(bytes);
+    };
+    if (!probe(grow)) {
+        if (grow == want || !probe(want)) return false;
+        grow = want;
+    }
+    v.reserve(grow);
     return true;
 }
 

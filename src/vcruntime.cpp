@@ -21,7 +21,6 @@
 #endif
 #include <mutex>
 #include <string>
-#include <sys/sysinfo.h>
 #include <vector>
 
 namespace {
@@ -60,36 +59,12 @@ void __attribute__((noreturn)) terminate_now()
     abort();
 }
 
-static bool dem_alloc_ok(size_t bytes)
-{
-    /* Guard against Linux overcommit_memory=1 succeeding on allocations larger than physical RAM+swap. */
-    if (bytes > (16u << 20)) {
-        struct sysinfo si{};
-        if (sysinfo(&si) == 0 && si.mem_unit > 0) {
-            uint64_t total_pages = (uint64_t)si.totalram + (uint64_t)si.totalswap;
-            uint64_t hw_limit = (total_pages <= UINT64_MAX / (uint64_t)si.mem_unit)
-                                ? total_pages * (uint64_t)si.mem_unit : UINT64_MAX;
-            if ((uint64_t)bytes > hw_limit) return false;
-        }
-    }
-    return tt::try_alloc_probe(bytes);
-}
 static bool dem_append(std::string &dst, const char *s, size_t n)
 {
     if (!n) return true;
     size_t need = 0;
-    if (__builtin_add_overflow(dst.size(), n, &need)) return false;
-    if (need > dst.capacity()) {
-        size_t grow = 0, cap = need, probe = 0;
-        if (!__builtin_add_overflow(dst.capacity(), dst.capacity() / 2u, &grow) && grow > need &&
-            !__builtin_add_overflow(grow, (size_t)1u, &probe) && dem_alloc_ok(probe)) {
-            cap = grow;
-        } else {
-            if (__builtin_add_overflow(need, (size_t)1u, &probe) || !dem_alloc_ok(probe))
-                return false;
-        }
-        dst.reserve(cap);
-    }
+    if (__builtin_add_overflow(dst.size(), n, &need) || !tt::try_str_reserve(dst, need))
+        return false;
     dst.append(s, n);
     return true;
 }
@@ -130,10 +105,7 @@ static bool dem_push_cache(std::vector<std::string> &v, const std::string &s)
     if (v.size() >= 10u) return true;
     std::string copy;
     if (!dem_copy(copy, s)) return false;
-    if (v.size() == v.capacity()) {
-        if (!dem_alloc_ok(10u * sizeof(std::string))) return false;
-        v.reserve(10u);
-    }
+    if (!tt::try_vec_grow(v, 10u)) return false;
     v.push_back(std::move(copy));
     return true;
 }
@@ -625,16 +597,7 @@ struct MsvcDemangler {
 
     static bool safe_push_part(std::vector<std::string> &v, std::string &&s)
     {
-        if (v.size() == v.capacity()) {
-            size_t cap = v.capacity() ? v.capacity() * 2u : 8u;
-            size_t bytes = 0;
-            if (cap <= v.size() || !tt::checked_mul(cap, sizeof(std::string), &bytes) || !dem_alloc_ok(bytes)) {
-                cap = v.size() + 1u;
-                if (!tt::checked_mul(cap, sizeof(std::string), &bytes) || !dem_alloc_ok(bytes))
-                    return false;
-            }
-            v.reserve(cap);
-        }
+        if (!tt::try_vec_grow(v, v.size() + 1u)) return false;
         v.push_back(std::move(s));
         return true;
     }
@@ -1009,14 +972,10 @@ struct MsvcDemangler {
                         return fail();
                     q++;
                 }
-                size_t need = 0, probe = 0;
+                size_t need = 0;
                 if (__builtin_add_overflow(args.size(), run_bytes, &need) ||
-                    __builtin_add_overflow(need, (size_t)1u, &probe))
+                    !tt::try_str_reserve(args, need))
                     return fail();
-                if (need > args.capacity()) {
-                    if (!dem_alloc_ok(probe)) return fail();
-                    args.reserve(need);
-                }
                 while (p < q) {
                     size_t idx = (size_t)(*p++ - '0');
                     if (!args.empty()) args.push_back(',');

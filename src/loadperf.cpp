@@ -735,9 +735,7 @@ bool get_u16str(const std::vector<uint8_t> &b, size_t &off, ustr &s)
     size_t bytes = 0;
     if (__builtin_mul_overflow((size_t)n, (size_t)2, &bytes)) return false;
     if (off > b.size() || b.size() - off < bytes) return false;
-    if (bytes > 0 && !tt::try_alloc_probe(bytes)) return false;
-    s.reserve(n);
-    s.resize(n);
+    if (!tt::try_str_reset_resize(s, n)) return false;
     for (uint32_t i = 0; i < n; i++) {
         char16_t ch = (char16_t)(b[off + i * 2] | ((uint16_t)b[off + i * 2 + 1] << 8));
         if (ch == 0) return false; /* reject embedded NULs */

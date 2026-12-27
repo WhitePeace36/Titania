@@ -844,20 +844,7 @@ bool pdb_read_binary_locked(const PdbEntry &e, TAGID ti, BYTE *buf, DWORD buf_si
 bool pdb_reserve_fallible(std::vector<BYTE> &v, size_t need)
 {
     if (need > UINT32_MAX) return false;
-    if (need <= v.capacity()) return true;
-    size_t cap = need;
-    if (v.capacity()) {
-        size_t half = v.capacity() / 2u;
-        size_t grown = 0;
-        if (tt::checked_add(v.capacity(), half, &grown) && grown > cap && grown <= UINT32_MAX)
-            cap = grown;
-    }
-    if (!tt::try_alloc_probe(cap)) {
-        cap = need;
-        if (!tt::try_alloc_probe(cap)) return false;
-    }
-    v.reserve(cap);
-    return true;
+    return tt::try_vec_grow(v, need);
 }
 
 bool pdb_append_bytes(PdbEntry &e, const void *src, size_t n)
@@ -1000,7 +987,7 @@ bool pdb_read_file_from_disk(const std::u16string &path, std::vector<BYTE> &out)
         tt_set_last_error(ERROR_INVALID_DATA);
         return false;
     }
-    if (!tt::try_alloc_probe((size_t)fsz)) {
+    if ((size_t)fsz > out.max_size() || !tt::try_alloc_probe((size_t)fsz)) {
         fn_close(hf);
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return false;

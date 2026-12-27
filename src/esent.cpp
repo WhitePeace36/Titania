@@ -307,6 +307,11 @@ struct SharedBytes {
     bool try_append(const void *src, size_t n)
     {
         if (!n) return true;
+        if (buf && buf.use_count() == 1) {
+            uintptr_t p = (uintptr_t)buf->data(), s = (uintptr_t)src;
+            if (!p || (s < p ? (p - s >= n) : (s - p >= buf->size())))
+                return buf->append(src, n);
+        }
         auto nb = tt::try_make_shared<tt::TryBuf>();
         if (!nb) return false;
         if (buf && buf->size() && !nb->append(buf->data(), buf->size())) return false;

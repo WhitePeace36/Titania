@@ -2762,15 +2762,14 @@ static HRESULT copy_filters_from_guest(ULONG count, const DEVPROP_FILTER_EXPRESS
 {
     out.clear();
     if (count == 0) return S_OK;
-    size_t flt_bytes = 0, vec_bytes = 0;
+    size_t flt_bytes = 0;
     if (!filters || !tt::checked_mul((size_t)count, sizeof(DEVPROP_FILTER_EXPRESSION_), &flt_bytes) ||
         !tt_mem_readable(filters, flt_bytes))
         return E_INVALIDARG;
-    if (!tt::checked_mul((size_t)count, sizeof(OwnedFilter), &vec_bytes) || !tt::try_alloc_probe(vec_bytes))
+    if (!tt::try_vec_grow(out, count))
         return E_OUTOFMEMORY;
     struct GroupFrame { DWORD close_op; bool has_leaf; };
     std::vector<GroupFrame> stack;
-    out.reserve(count);
     for (ULONG i = 0; i < count; i++) {
         DEVPROP_FILTER_EXPRESSION_ fe{};
         if (!tt_peek_copy(&fe, &filters[i], sizeof fe)) return E_INVALIDARG;
@@ -2778,13 +2777,8 @@ static HRESULT copy_filters_from_guest(ULONG count, const DEVPROP_FILTER_EXPRESS
         if (logical) {
             if (fe.Operator & ~DP_OP_MASK_LOGICAL) return E_INVALIDARG;
             if (logical == DP_OP_AND_OPEN || logical == DP_OP_OR_OPEN || logical == DP_OP_NOT_OPEN) {
-                if (stack.size() == stack.capacity()) {
-                    size_t ncap = stack.capacity() ? stack.capacity() * 2 : 8;
-                    size_t sbytes = 0;
-                    if (!tt::checked_mul(ncap, sizeof(GroupFrame), &sbytes) || !tt::try_alloc_probe(sbytes))
-                        return E_OUTOFMEMORY;
-                    stack.reserve(ncap);
-                }
+                if (!tt::try_vec_grow(stack, stack.size() + 1u))
+                    return E_OUTOFMEMORY;
                 stack.push_back({ logical + (DP_OP_AND_CLOSE - DP_OP_AND_OPEN), false });
             } else if (logical == DP_OP_AND_CLOSE || logical == DP_OP_OR_CLOSE || logical == DP_OP_NOT_CLOSE) {
                 if (stack.empty() || stack.back().close_op != logical || !stack.back().has_leaf) return E_INVALIDARG;
@@ -3850,13 +3844,8 @@ static WINAPI HRESULT tt_DevCreateObjectQueryFromIdsEx(DWORD type, const WCHAR *
         std::u16string one;
         if (!probe_read_wstr(p, MAX_CM_STR_LEN, one)) return E_INVALIDARG;
         p += one.size() + 1;
-        if (ids.size() == ids.capacity()) {
-            size_t ncap = ids.capacity() ? ids.capacity() * 2 : 8;
-            size_t nbytes = 0;
-            if (!tt::checked_mul(ncap, sizeof(std::u16string), &nbytes) || !tt::try_alloc_probe(nbytes))
-                return E_OUTOFMEMORY;
-            ids.reserve(ncap);
-        }
+        if (!tt::try_vec_grow(ids, ids.size() + 1u))
+            return E_OUTOFMEMORY;
         ids.push_back(std::move(one));
     }
     return create_object_query_impl(type, &ids, flags, props_len, props, filters_len, filters,

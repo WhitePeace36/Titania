@@ -612,9 +612,11 @@ static BOOL delete_path(const char *w, const char *u, bool dir, bool no_mark_str
             return FALSE;
         }
     }
-    if (!dir && has_del_st && S_ISREG(del_st.st_mode)) {
+    if (has_del_st && !S_ISLNK(del_st.st_mode) &&
+        ((!dir && S_ISREG(del_st.st_mode)) || (dir && S_ISDIR(del_st.st_mode)))) {
         extern bool tt_file_map_has_image_section(dev_t dev, ino_t ino);
-        if ((attrs_from_stat(&del_st, u) & FILE_ATTRIBUTE_READONLY) || tt_file_map_has_image_section(del_st.st_dev, del_st.st_ino)) {
+        if ((attrs_from_stat(&del_st, u) & FILE_ATTRIBUTE_READONLY) ||
+            (!dir && tt_file_map_has_image_section(del_st.st_dev, del_st.st_ino))) {
             tt_set_last_error(ERROR_ACCESS_DENIED);
             return FALSE;
         }

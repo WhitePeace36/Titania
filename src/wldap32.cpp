@@ -665,20 +665,7 @@ static void ber_append_len(std::vector<uint8_t> &out, size_t len)
 static bool ber_check_capacity(std::vector<uint8_t> &out, size_t add_len)
 {
     size_t total = 0;
-    if (!tt::checked_add(out.size(), add_len, &total)) return false;
-    if (total > out.capacity()) {
-        size_t grow = total;
-        size_t dbl = 0;
-        if (out.capacity() && tt::checked_mul(out.capacity(), (size_t)2, &dbl) && dbl > grow)
-            grow = dbl;
-        if (tt::try_alloc_probe(grow)) {
-            out.reserve(grow);
-        } else {
-            if (!tt::try_alloc_probe(total)) return false;
-            out.reserve(total);
-        }
-    }
-    return true;
+    return tt::checked_add(out.size(), add_len, &total) && tt::try_vec_grow(out, total);
 }
 
 static void ber_encode_int_bytes(std::vector<uint8_t> &out, int64_t v)

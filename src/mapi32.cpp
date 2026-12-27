@@ -1517,12 +1517,10 @@ struct IPropDataImpl final : IPropData_ {
 
         std::vector<SPropValue *> to_free;
         if (valid_cnt) {
-            size_t tf_bytes = 0;
-            if (!checked_mul_sz(valid_cnt, sizeof(SPropValue *), &tf_bytes) || !tt::try_alloc_probe(tf_bytes)) {
+            if (!tt::try_vec_grow(to_free, valid_cnt)) {
                 for (SPropValue *p : staged) if (p) mapi_free_buffer(p);
                 return MAPI_E_NOT_ENOUGH_MEMORY;
             }
-            to_free.reserve(valid_cnt);
         }
         pthread_mutex_lock(&mu_);
         if (obj_access_ == 1) { /* IPROP_READONLY */
@@ -1531,15 +1529,13 @@ struct IPropDataImpl final : IPropData_ {
             return MAPI_E_NO_ACCESS;
         }
         if (valid_cnt) {
-            size_t need_props = 0, props_bytes = 0;
+            size_t need_props = 0;
             if (__builtin_add_overflow(props_.size(), valid_cnt, &need_props) ||
-                !checked_mul_sz(need_props, sizeof(Entry), &props_bytes) ||
-                (need_props > props_.capacity() && !tt::try_alloc_probe(props_bytes))) {
+                !tt::try_vec_grow(props_, need_props)) {
                 pthread_mutex_unlock(&mu_);
                 for (SPropValue *p : staged) if (p) mapi_free_buffer(p);
                 return MAPI_E_NOT_ENOUGH_MEMORY;
             }
-            if (need_props > props_.capacity()) props_.reserve(need_props);
         }
         for (ULONG i = 0; i < cValues; i++) {
             SPropValue *copy = staged[i];
@@ -2204,7 +2200,7 @@ struct MapiMemoryStream final : IStream_ {
             }
             size_t nsz = (size_t)libNewSize;
             if (nsz > data_.capacity()) {
-                if (!tt::try_alloc_probe(nsz)) {
+                if (nsz > data_.max_size() || !tt::try_alloc_probe(nsz)) {
                     pthread_mutex_unlock(&mu_);
                     return E_OUTOFMEMORY;
                 }
