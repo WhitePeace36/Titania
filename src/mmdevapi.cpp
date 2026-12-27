@@ -248,7 +248,8 @@ static WINAPI HRESULT tt_ActivateAudioInterfaceAsync(const WCHAR *path, const GU
         if (!tt_mem_writable(op_out, sizeof(*op_out))) return E_POINTER;
         *op_out = nullptr;
     }
-    if (!path || !iid || !handler || !op_out) return E_POINTER;
+    if (!iid || !op_out) return E_POINTER;
+    if (!path || !handler) return E_INVALIDARG;
     {
         typedef HRESULT (WINAPI *cgat_t)(int *, int *);
         auto cgat = api<cgat_t>("ole32", "CoGetApartmentType");

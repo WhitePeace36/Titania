@@ -1278,7 +1278,8 @@ HRESULT xa2_create(IXAudio2 **out, UINT32 flags)
 {
     if (!out) return XAUDIO2_E_INVALID_CALL;
     *out = nullptr;
-    if (flags & ~XAUDIO2_DEBUG_ENGINE) return XAUDIO2_E_INVALID_CALL;
+    constexpr UINT32 XA2_VALID_FLAGS = XAUDIO2_DEBUG_ENGINE | 0x2000u /* STOP_ENGINE_WHEN_IDLE */ | 0x8000u /* 1024_QUANTUM */;
+    if (flags & ~XA2_VALID_FLAGS) return XAUDIO2_E_INVALID_CALL;
     auto *x = new (std::nothrow) XAudio2();
     if (!x) return E_OUTOFMEMORY;
     if (!x->init()) { x->Release(); return E_OUTOFMEMORY; }

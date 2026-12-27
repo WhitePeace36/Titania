@@ -23,6 +23,7 @@ using namespace shl;
 namespace {
 constexpr HRESULT E_NO_ASSOC = (HRESULT)0x80070483;        /* HRESULT_FROM_WIN32(ERROR_NO_ASSOCIATION) */
 constexpr HRESULT E_NOT_FOUND_FILE = (HRESULT)0x80070002;  /* HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) */
+constexpr HRESULT CO_E_APPNOTFOUND_ = (HRESULT)0x800401F5;
 constexpr HRESULT CLASS_E_CLASSNOTAVAILABLE_ = (HRESULT)0x80040111;
 constexpr DWORD KEY_READ_ = 0x20019;
 constexpr DWORD ASSOCF_INIT_BYEXENAME = 2, ASSOCF_INIT_DEFAULTTOSTAR = 4, ASSOCF_INIT_DEFAULTTOFOLDER = 8, ASSOCF_NOTRUNCATE = 0x20,
@@ -296,9 +297,8 @@ struct QueryAssociations final : tt::Com<QueryAssociations, IQueryAssociations_>
                 if (search(cmd.substr(0, p), full)) { out = full; return S_OK; }
             if (search(cmd, full)) { out = full; return S_OK; }
         }
-        if (flags & ASSOCF_VERIFY || first.empty()) return E_NOT_FOUND_FILE;
-        out = first;   /* not on disk: the name as registered */
-        return S_OK;
+        if (first == L<WCHAR>("%1") && !(flags & ASSOCF_VERIFY)) { out = first; return S_OK; }
+        return CO_E_APPNOTFOUND_;
     }
     /* FileDescription from the program's version resource */
     static bool file_description(const wstr &path, wstr &out)
@@ -331,7 +331,7 @@ struct QueryAssociations final : tt::Com<QueryAssociations, IQueryAssociations_>
     {
         /* Win11 26100 dereferences the state an Init sets up: before one, it faults */
         if (!inited) { ULONG_PTR info[2] = { 0, 0 }; tt_RaiseException(0xC0000005u, 0, 2, info); return E_UNEXPECTED_; }
-        if (!len) return out ? E_INVALIDARG : E_UNEXPECTED_;
+        if (!len) return E_INVALIDARG;
         if (!tt_mem_writable(len, sizeof(*len))) return E_POINTER;
         if (str < STR_COMMAND || str >= STR_MAX) return E_INVALIDARG;
         std::u16string extra_s;
@@ -659,7 +659,7 @@ static WINAPI HRESULT tt_AssocQueryStringW(DWORD flags, int str, const WCHAR *as
     std::u16string assoc_s;
     if (!assoc || !tt_read_guest_wstr(assoc, assoc_s, 32768) || assoc_s.empty()) return E_INVALIDARG;
     tt_set_last_error(0);
-    if (!len) return out ? E_INVALIDARG : E_UNEXPECTED_;
+    if (!len) return E_INVALIDARG;
     if (!tt_mem_writable(len, sizeof(*len))) return E_POINTER;
     std::u16string extra_s;
     if (extra && !tt_read_guest_wstr(extra, extra_s, 32768)) return E_INVALIDARG;
@@ -670,7 +670,7 @@ static WINAPI HRESULT tt_AssocQueryStringW(DWORD flags, int str, const WCHAR *as
 static WINAPI HRESULT tt_AssocQueryStringByKeyW(DWORD flags, int str, HANDLE key, const WCHAR *extra, WCHAR *out, DWORD *len)
 {
     if (!key) return E_INVALIDARG;
-    if (!len) return out ? E_INVALIDARG : E_UNEXPECTED_;
+    if (!len) return E_INVALIDARG;
     if (!tt_mem_writable(len, sizeof(*len))) return E_POINTER;
     std::u16string extra_s;
     if (extra && !tt_read_guest_wstr(extra, extra_s, 32768)) return E_INVALIDARG;
@@ -725,7 +725,7 @@ static WINAPI HRESULT tt_AssocQueryStringA(DWORD flags, int str, const char *ass
 {
     std::string assoc_a;
     if (!assoc || !tt_read_guest_astr(assoc, assoc_a, 32768) || assoc_a.empty()) return E_INVALIDARG;
-    if (!len) return E_UNEXPECTED_;
+    if (!len) return E_INVALIDARG;
     if (!tt_mem_writable(len, sizeof(*len))) return E_POINTER;
     wstr a = to_w(assoc_a.c_str());
     return query_a(flags, str, &a, nullptr, extra, out, len);
@@ -733,7 +733,7 @@ static WINAPI HRESULT tt_AssocQueryStringA(DWORD flags, int str, const char *ass
 static WINAPI HRESULT tt_AssocQueryStringByKeyA(DWORD flags, int str, HANDLE key, const char *extra, char *out, DWORD *len)
 {
     if (!key) return E_INVALIDARG;
-    if (!len) return E_UNEXPECTED_;
+    if (!len) return E_INVALIDARG;
     if (!tt_mem_writable(len, sizeof(*len))) return E_POINTER;
     return query_a(flags, str, nullptr, key, extra, out, len);
 }

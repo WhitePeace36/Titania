@@ -16667,3 +16667,11 @@ src/richedit.cpp             ^test_s119_wave3_1440\b
 src/loader.cpp               ^test_s119_wave3_1440\b
 src/loader_api.cpp           ^test_s119_wave3_1440\b
 tests/test_s119_wave3_1440.c ^test_s119_wave3_1440\b
+# Sweep-120 Wave C (S120-OPEN-6/17/18/19/20/21 shlwapi/urlmon/xaudio2/mmdevapi parity)
+src/shlwapi.cpp                 ^test_s120_shl_url_aud_1440\b
+src/shlwapi_assoc.cpp           ^test_s120_shl_url_aud_1440\b
+src/urlmon.cpp                  ^test_s120_shl_url_aud_1440\b
+src/xaudio2_voice.cpp           ^test_s120_shl_url_aud_1440\b
+src/xaudio2_fx.cpp              ^test_s120_shl_url_aud_1440\b
+src/mmdevapi.cpp                ^test_s120_shl_url_aud_1440\b
+tests/test_s120_shl_url_aud_1440.c ^test_s120_shl_url_aud_1440\b

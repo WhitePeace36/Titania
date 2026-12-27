@@ -7628,6 +7628,7 @@ run "test_post140_h19_fifo_1440 (Post-140 SIB-FIFO-OPEN-5/8..11/24, H19D-3/4/6, 
 run "test_post141_mopup_1440 (Post-141 mop-up: SIB-ELIDED-MALLOC-9/10/12, SIB-H19B5-OLEDRAG-1024, SIB-MTA-5)" "TEST_POST141_MOPUP_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_post141_mopup_1440.exe
 run "test_s120_wsa_sync_1440 (Sweep-120 Wave A: S120-OPEN-7/11/22/23/26/27/28 + winsqlite3 INT_MIN width)" "TEST_S120_WSA_SYNC_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_s120_wsa_sync_1440.exe
 run "test_s119_wave3_1440 (Sweep-119 Wave 3: S119-OPEN-3/5/10/11 WinHTTP/WinINet decomp, Rtwq explicit MTA, MFCreateMediaSession shutdown, RichEdit class lifetime)" "TEST_S119_WAVE3_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_s119_wave3_1440.exe
+run "test_s120_shl_url_aud_1440 (Sweep-120 Wave C: S120-OPEN-6/17/18/19/20/21 Win11 26100 shlwapi/urlmon/xaudio2/mmdevapi parity)" "TEST_S120_SHL_URL_AUD_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_AUDIO=null prlimit --core=1 ../titania test_s120_shl_url_aud_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

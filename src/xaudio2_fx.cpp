@@ -1294,9 +1294,8 @@ static WINAPI HRESULT tt_CreateAudioReverb(tt::IUnknown **out)
     *out = p;
     return S_OK;
 }
-/* CreateFX of xaudio2_8/2_9: the xapofx effects and the 2.9 AudioVolumeMeter/AudioReverb by their CLSIDs. The
- * CLSIDs of XAudio 2.0-2.7 and of xapofx1_x are the DirectX runtime's (its DLLs, src/redist.cpp): not known here,
- * as in Windows' xaudio2_9. */
+/* CreateFX of xaudio2_8/2_9: only the 4 XAPOFX CLSIDs (FXEQ, FXEcho, FXMasteringLimiter, FXReverb).
+ * Win11 26100 xaudio2_9!CreateFX returns E_OUTOFMEMORY for any unrecognized CLSID (including AudioVolumeMeter/AudioReverb). */
 static HRESULT create_fx(const GUID *clsid, tt::IUnknown **out, const void *init, UINT32 size)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
@@ -1309,9 +1308,6 @@ static HRESULT create_fx(const GUID *clsid, tt::IUnknown **out, const void *init
     else if (id == CLSID_FXEcho) x = new (std::nothrow) FXEcho(id);
     else if (id == CLSID_FXMasteringLimiter) x = new (std::nothrow) FXLimiter(id);
     else if (id == CLSID_FXReverb) x = new (std::nothrow) FXReverbFx(id);
-    else if (id == CLSID_AudioVolumeMeter_29) x = new (std::nothrow) VolumeMeter(id);
-    else if (id == CLSID_AudioReverb_29) x = new (std::nothrow) Reverb(id);
-    else return (HRESULT)0x80040111;   /* CLASS_E_CLASSNOTAVAILABLE: no such effect */
     if (!x) return E_OUTOFMEMORY;
     if (init && size) {   /* through the effect's IXAPO */
         IXAPO *xapo = nullptr;

@@ -115,12 +115,12 @@ static void test_activate(Statics *st)
     IUnknown *unk;
     HRESULT hr;
 
-    /* misuse: NULL arguments fail at once, no completion */
+    /* misuse: NULL path/handler -> E_INVALIDARG, NULL op_out -> E_POINTER (Win11 26100, sweep120_win26100_{x64,x86}.tsv) */
     hr = ActivateAudioInterfaceAsync(NULL, &IID_IAudioClient, NULL, &h.iface, &op);
-    CHECK(hr == E_POINTER && !op, "NULL path -> %08lx, op %p", hr, op);
+    CHECK(hr == E_INVALIDARG && !op, "NULL path -> %08lx, op %p", hr, op);
     op = (void *)0x1;
     hr = ActivateAudioInterfaceAsync(render_cls, &IID_IAudioClient, NULL, NULL, &op);
-    CHECK(hr == E_POINTER && !op, "NULL handler -> %08lx, op %p", hr, op);
+    CHECK(hr == E_INVALIDARG && !op, "NULL handler -> %08lx, op %p", hr, op);
     hr = ActivateAudioInterfaceAsync(render_cls, &IID_IAudioClient, NULL, &h.iface, NULL);
     CHECK(hr == E_POINTER, "NULL operation pointer -> %08lx", hr);
     CHECK(h.refs == 1, "failed calls keep no handler reference (refs %ld)", h.refs);

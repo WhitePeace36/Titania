@@ -1410,10 +1410,10 @@ static void test_assoc(void)
     /* the default verb: the first existing entry of shell's list ("nothere" is skipped) */
     n = MAX_PATH; CHECK(AssocQueryStringW(0, ASSOCSTR_COMMAND, L".ttassoc", NULL, w, &n) == S_OK && WEQ(w, L"editor.exe /e %1") && n == 17);
     n = MAX_PATH; CHECK(AssocQueryStringA(0, ASSOCSTR_COMMAND, ".ttassoc", "open", a, &n) == S_OK && !strcmp(a, cmd) && n == strlen(cmd) + 1);
-    /* the executable: the quoted path when it exists; else the first word, unless ASSOCF_VERIFY */
+    /* the executable: the quoted path when it exists; missing exe -> CO_E_APPNOTFOUND (Win11 26100, sweep120_win26100_{x64,x86}.tsv) */
     n = MAX_PATH; CHECK(AssocQueryStringW(0, ASSOCSTR_EXECUTABLE, L".ttassoc", L"open", w, &n) == S_OK && !lstrcmpiW(w, selfw) && n == wcslen(selfw) + 1);
-    n = MAX_PATH; CHECK(AssocQueryStringW(0, ASSOCSTR_EXECUTABLE, L".ttassoc", L"edit", w, &n) == S_OK && WEQ(w, L"editor.exe"));
-    n = MAX_PATH; CHECK(AssocQueryStringW(ASSOCF_VERIFY, ASSOCSTR_EXECUTABLE, L".ttassoc", L"edit", w, &n) == NOT_FOUND);
+    n = MAX_PATH; CHECK(AssocQueryStringW(0, ASSOCSTR_EXECUTABLE, L".ttassoc", L"edit", w, &n) == CO_E_APPNOTFOUND);
+    n = MAX_PATH; CHECK(AssocQueryStringW(ASSOCF_VERIFY, ASSOCSTR_EXECUTABLE, L".ttassoc", L"edit", w, &n) == CO_E_APPNOTFOUND);
     /* sizes: no buffer -> S_FALSE and the size with the NUL; too small -> E_POINTER (truncated, or nothing with NOTRUNCATE) */
     n = 0; CHECK(AssocQueryStringW(0, ASSOCSTR_FRIENDLYDOCNAME, L".ttassoc", NULL, NULL, &n) == S_FALSE && n == 22);
     n = 8; wcscpy(w, L"zzzzzzzzzz"); CHECK(AssocQueryStringW(0, ASSOCSTR_FRIENDLYDOCNAME, L".ttassoc", NULL, w, &n) == HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) && n == 22 && WEQ(w, L"Titania"));
@@ -1424,7 +1424,8 @@ static void test_assoc(void)
     n = MAX_PATH; CHECK(AssocQueryStringW(0, ASSOCSTR_FRIENDLYAPPNAME, L".ttassoc", L"open", w, &n) == S_OK && !lstrcmpiW(w, L"shlwapi"));   /* no version info: the file name */
     n = MAX_PATH; CHECK(AssocQueryStringW(0, ASSOCSTR_DDECOMMAND, L".ttassoc", L"edit", w, &n) == S_OK && WEQ(w, L"[open(\"%1\")]"));
     n = MAX_PATH; CHECK(AssocQueryStringW(0, ASSOCSTR_DDETOPIC, L".ttassoc", L"edit", w, &n) == S_OK && WEQ(w, L"System"));
-    n = MAX_PATH; CHECK(AssocQueryStringW(0, ASSOCSTR_DDEAPPLICATION, L".ttassoc", L"edit", w, &n) == S_OK && WEQ(w, L"editor"));
+    /* Win11 26100: DDEAPPLICATION resolves executable; missing editor.exe -> CO_E_APPNOTFOUND (sweep120_win26100_{x64,x86}.tsv) */
+    n = MAX_PATH; CHECK(AssocQueryStringW(0, ASSOCSTR_DDEAPPLICATION, L".ttassoc", L"edit", w, &n) == CO_E_APPNOTFOUND);
     n = MAX_PATH; CHECK(AssocQueryStringW(0, ASSOCSTR_DDECOMMAND, L".ttassoc", L"open", w, &n) == NOT_FOUND);
     n = MAX_PATH; CHECK(AssocQueryStringW(0, ASSOCSTR_CONTENTTYPE, L".ttassoc", NULL, w, &n) == S_OK && WEQ(w, L"text/x-titania"));
     n = MAX_PATH; CHECK(AssocQueryStringW(0, ASSOCSTR_DEFAULTICON, L".ttassoc", NULL, w, &n) == S_OK && WEQ(w, L"ttapp.dll,3"));
@@ -1459,9 +1460,10 @@ static void test_assoc(void)
     n = 0xdeadbeef; CHECK(AssocQueryStringW(0, ASSOCSTR_EXECUTABLE, L".ttassoc", L"invalid", NULL, &n) == NOT_FOUND && n == 0xdeadbeef);
     n = 0xdeadbeef; CHECK(AssocQueryStringW(0, ASSOCSTR_EXECUTABLE, NULL, L"open", NULL, &n) == E_INVALIDARG && n == 0xdeadbeef);
     n = MAX_PATH; CHECK(AssocQueryStringW(0, ASSOCSTR_FRIENDLYDOCNAME, L"", NULL, w, &n) == E_INVALIDARG);   /* empty assoc rejected (Win11 26100) */
-    CHECK(AssocQueryStringW(0, ASSOCSTR_EXECUTABLE, L".ttassoc", L"open", NULL, NULL) == E_UNEXPECTED);
+    /* Win11 26100: AssocQueryString{W,A} with NULL pcchOut returns E_INVALIDARG (sweep120_win26100_{x64,x86}.tsv) */
+    CHECK(AssocQueryStringW(0, ASSOCSTR_EXECUTABLE, L".ttassoc", L"open", NULL, NULL) == E_INVALIDARG);
     n = MAX_PATH; CHECK(AssocQueryStringW(0, (ASSOCSTR)0, L".ttassoc", NULL, w, &n) == E_INVALIDARG && AssocQueryStringW(0, (ASSOCSTR)99, L".ttassoc", NULL, w, &n) == E_INVALIDARG);
-    n = MAX_PATH; CHECK(AssocQueryStringA(0, ASSOCSTR_COMMAND, NULL, NULL, a, &n) == E_INVALIDARG && AssocQueryStringA(0, ASSOCSTR_COMMAND, ".x", NULL, a, NULL) == E_UNEXPECTED);
+    n = MAX_PATH; CHECK(AssocQueryStringA(0, ASSOCSTR_COMMAND, NULL, NULL, a, &n) == E_INVALIDARG && AssocQueryStringA(0, ASSOCSTR_COMMAND, ".x", NULL, a, NULL) == E_INVALIDARG);
     /* by key */
     CHECK(RegOpenKeyExA(HKEY_CLASSES_ROOT, "TitaniaAssoc.File", 0, KEY_READ, &k) == 0);
     n = MAX_PATH; CHECK(pByKeyW(0, ASSOCSTR_FRIENDLYDOCNAME, k, NULL, w, &n) == S_OK && WEQ(w, L"Titania Test Document"));

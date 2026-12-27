@@ -1042,7 +1042,7 @@ struct DummyStream final : IStream_ {
     HRESULT WINAPI Revert() override { return E_NOTIMPL; }
     HRESULT WINAPI LockRegion(uint64_t, uint64_t, DWORD) override { return E_NOTIMPL; }
     HRESULT WINAPI UnlockRegion(uint64_t, uint64_t, DWORD) override { return E_NOTIMPL; }
-    HRESULT WINAPI Stat(STATSTG_ *st, DWORD) override { if (!st) return E_INVALIDARG; memset(st, 0, sizeof *st); st->type = 2; return S_OK; }
+    HRESULT WINAPI Stat(STATSTG_ *, DWORD) override { return E_NOTIMPL; }
     HRESULT WINAPI Clone(IStream_ **out) override { if (out) *out = NULL; return E_NOTIMPL; }
 };
 DummyStream dummy_reg_stream;

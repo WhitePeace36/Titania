@@ -1927,6 +1927,7 @@ enum : unsigned {
     PARSE_URI_HAS_HOST_       = 1u << 4,
     PARSE_URI_FROM_COMBINE_   = 1u << 5,
     PARSE_URI_HIDE_DEF_PORT_  = 1u << 6,
+    PARSE_URI_ALLOW_BS_AUTH_  = 1u << 7,
 };
 
 static DWORD normalize_uri_create_flags(DWORD dwFlags)
@@ -2215,7 +2216,8 @@ HRESULT parse_uri(const std::u16string &input, DWORD dwFlags, ParsedUri &u, unsi
             while (auth_end < rest.size() && rest[auth_end] != '/' && rest[auth_end] != '?' &&
                    (!stop_on_bs || rest[auth_end] != '\\'))
                 auth_end++;
-            if (!canon && is_hierarchical_known_scheme(scheme_id) && scheme_id != URL_SCHEME_FILE_ &&
+            if (!canon && !(builder_hints & PARSE_URI_ALLOW_BS_AUTH_) &&
+                is_hierarchical_known_scheme(scheme_id) && scheme_id != URL_SCHEME_FILE_ &&
                 auth_end < rest.size() && rest[auth_end] == '\\')
                 return E_INVALIDARG_;
             std::u16string auth = rest.substr(p, auth_end - p);
@@ -11269,6 +11271,20 @@ static WINAPI HRESULT tt_CoInternetParseUrl(const WCHAR *pwzUrl, DWORD ParseActi
     if (ParseAction == 8 || ParseAction == 18) {
         return copy_wstr_result(percent_encode_str(raw, (dwFlags & URL_ESCAPE_SPACES_ONLY_) != 0, !(dwFlags & URL_DONT_ESCAPE_EXTRA_INFO_)),
                                 pszResult, cchResult, pcchResult);
+    }
+
+    if (ParseAction == 15 /* PARSE_DOMAIN */) {
+        /* Win11 CoInternetParseUrl(PARSE_DOMAIN) preserves original host case while accepting '\' after host when dwFlags == 0. */
+        ParsedUri pu;
+        unsigned hints = (dwFlags & URL_DONT_SIMPLIFY_) ? 0u : PARSE_URI_ALLOW_BS_AUTH_;
+        HRESULT hr = parse_uri(raw, Uri_CREATE_NO_CANONICALIZE_ | Uri_CREATE_ALLOW_RELATIVE_, pu, hints);
+        if (FAILED(hr)) return hr;
+        if (pu.has(Uri_PROPERTY_HOST_))
+            return copy_wstr_result(pu.str[Uri_PROPERTY_HOST_], pszResult, cchResult, pcchResult);
+        if (pu.has(Uri_PROPERTY_SCHEME_) && pu.dw[Uri_PROPERTY_SCHEME_ - 15] == URL_SCHEME_FILE_)
+            return copy_wstr_result(std::u16string{}, pszResult, cchResult, pcchResult);
+        if (!tt_poke(pcchResult, (DWORD)0)) return E_POINTER;
+        return E_FAIL_;
     }
 
     DWORD cflags = (dwFlags & URL_DONT_SIMPLIFY_) ? Uri_CREATE_NO_CANONICALIZE_ : Uri_CREATE_CANONICALIZE_;

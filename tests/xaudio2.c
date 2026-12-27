@@ -939,16 +939,15 @@ static void test_xapofx(cfx_t cfx)
 {
     IUnknown *u = (IUnknown *)1;
     IXAPOParameters *par;
-    CHECK(cfx(&IID_IUnknown, &u, NULL, 0) == CLASS_E_CLASSNOTAVAILABLE && !u);
+    /* Win11 26100 xaudio2_9!CreateFX handles only the 4 XAPOFX CLSIDs and returns E_OUTOFMEMORY
+     * for any unrecognized CLSID, including 2.9 AudioVolumeMeter/AudioReverb (sweep120_win26100_{x64,x86}.tsv). */
+    CHECK(cfx(&IID_IUnknown, &u, NULL, 0) == E_OUTOFMEMORY && !u);
     CHECK(cfx(&CLSID_FXEQ, NULL, NULL, 0) == E_POINTER);
-    /* the AudioVolumeMeter/AudioReverb of 2.0-2.7 and the xapofx1_x effect CLSIDs are the DirectX runtime's: not
-     * known to 2.9's CreateFX (as in Windows' xaudio2_9; review 120 L3), and not registered as COM classes here
-     * (TITANIA_VCREDIST=0, nothing installs the runtime) */
     for (int i = 0; i < 8; i++) {
         const GUID *c[2] = { old_meter[i], old_reverb[i] };
         for (int k = 0; k < 2; k++) {
             u = (IUnknown *)1;
-            CHECK(cfx(c[k], &u, NULL, 0) == CLASS_E_CLASSNOTAVAILABLE && !u);
+            CHECK(cfx(c[k], &u, NULL, 0) == E_OUTOFMEMORY && !u);
             u = (IUnknown *)1;
             CHECK(CoCreateInstance(c[k], NULL, CLSCTX_INPROC_SERVER, &IID_IUnknown, (void **)&u) == REGDB_E_CLASSNOTREG && !u);
         }
@@ -956,15 +955,12 @@ static void test_xapofx(cfx_t cfx)
     static const GUID *const old[4] = { &CLSID_FXEQ27, &CLSID_FXMasteringLimiter27, &CLSID_FXReverb27, &CLSID_FXEcho27 };
     for (int i = 0; i < 4; i++) {
         u = (IUnknown *)1;
-        CHECK(cfx(old[i], &u, NULL, 0) == CLASS_E_CLASSNOTAVAILABLE && !u);
+        CHECK(cfx(old[i], &u, NULL, 0) == E_OUTOFMEMORY && !u);
     }
-    /* 2.9's own meter and reverb through CreateFX; the xapofx effects are not COM classes */
-    u = NULL;
-    CHECK(cfx(&CLSID_AudioVolumeMeter29_, &u, NULL, 0) == S_OK && u);
-    if (u) IUnknown_Release(u);
-    u = NULL;
-    CHECK(cfx(&CLSID_AudioReverb29_, &u, NULL, 0) == S_OK && u);
-    if (u) IUnknown_Release(u);
+    u = (IUnknown *)1;
+    CHECK(cfx(&CLSID_AudioVolumeMeter29_, &u, NULL, 0) == E_OUTOFMEMORY && !u);
+    u = (IUnknown *)1;
+    CHECK(cfx(&CLSID_AudioReverb29_, &u, NULL, 0) == E_OUTOFMEMORY && !u);
     u = (IUnknown *)1;
     CHECK(CoCreateInstance(&CLSID_FXEcho27, NULL, CLSCTX_INPROC_SERVER, &IID_IUnknown, (void **)&u) == REGDB_E_CLASSNOTREG);
     CHECK(CoCreateInstance(&CLSID_FXReverb, NULL, CLSCTX_INPROC_SERVER, &IID_IUnknown, (void **)&u) == REGDB_E_CLASSNOTREG);
