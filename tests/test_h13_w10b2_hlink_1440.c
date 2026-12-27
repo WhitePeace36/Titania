@@ -681,14 +681,16 @@ static void test_h13q3_18_19_xmllite(void)
             CHECK(hr == E_OUTOFMEMORY || hr == E_INVALIDARG, "WriteChars oversized hr=0x%08lx", (unsigned long)hr);
             hr = wr->lpVtbl->WriteRawChars(wr, tiny, 0x200000u);
             CHECK(hr == E_OUTOFMEMORY || hr == E_INVALIDARG, "WriteRawChars oversized hr=0x%08lx", (unsigned long)hr);
-            /* Valid allocated > MAX_XML_STR_LEN buffer must also be rejected cleanly (not abort) */
+            /* Large allocated buffer containing NUL at index 1 fails validation cleanly without partial 'a' leakage */
             WCHAR *big = (WCHAR *)VirtualAlloc(NULL, 0x100010 * sizeof(WCHAR), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
             if (big) {
                 big[0] = L'a';
                 hr = wr->lpVtbl->WriteChars(wr, big, 0x100001u);
-                CHECK(hr == E_OUTOFMEMORY, "WriteChars >MAX_XML_STR_LEN hr=0x%08lx (want E_OUTOFMEMORY)", (unsigned long)hr);
+                CHECK(hr == (HRESULT)0xC00CEE2Bu /* WC_E_XMLCHARACTER */,
+                      "WriteChars large NUL-bearing hr=0x%08lx (want WC_E_XMLCHARACTER)", (unsigned long)hr);
                 hr = wr->lpVtbl->WriteRawChars(wr, big, 0x100001u);
-                CHECK(hr == E_OUTOFMEMORY, "WriteRawChars >MAX_XML_STR_LEN hr=0x%08lx (want E_OUTOFMEMORY)", (unsigned long)hr);
+                CHECK(hr == (HRESULT)0xC00CEE2Bu /* WC_E_XMLCHARACTER */,
+                      "WriteRawChars large NUL-bearing hr=0x%08lx (want WC_E_XMLCHARACTER)", (unsigned long)hr);
                 VirtualFree(big, 0, MEM_RELEASE);
             }
             CHECK(wr->lpVtbl->WriteChars(wr, tiny, 5) == S_OK, "WriteChars valid");

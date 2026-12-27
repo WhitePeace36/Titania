@@ -1207,7 +1207,7 @@ static void test_powrprof(void)
         CHECK(pEnum(0, 0x08000000u /* WAKEENABLED */, 0, (BYTE *)dev, &cb) == FALSE &&
               GetLastError() == ERROR_NO_MORE_ITEMS, "DevicePowerEnumDevices WAKEENABLED initially empty");
 
-        CHECK(pSet(L"NonExistentDevice", 1u, NULL) == ERROR_FILE_NOT_FOUND, "DevicePowerSetDeviceState unknown");
+        CHECK(pSet(L"NonExistentDevice", 1u, NULL) == ERROR_NOT_FOUND, "DevicePowerSetDeviceState unknown (Win11 S149-OPEN-20)");
         CHECK(pSet(L"System ACPI Power Device", 0u, NULL) == ERROR_INVALID_PARAMETER, "DevicePowerSetDeviceState bad flags");
         CHECK(pSet(L"System ACPI Power Device", 1u /* SET_WAKEENABLED */, NULL) == ERROR_SUCCESS,
               "DevicePowerSetDeviceState SET_WAKEENABLED");
@@ -1225,19 +1225,15 @@ static void test_powrprof(void)
     }
 
     if (pDiag) {
+        CHECK(pDiag(0, NULL, NULL) == ERROR_INVALID_PARAMETER, "PowerGetAdaptiveStandbyDiagnostics(NULL size) -> 87");
         DWORD sz = 0;
-        CHECK(pDiag(0, NULL, &sz) == ERROR_MORE_DATA && sz == 32,
-              "PowerGetAdaptiveStandbyDiagnostics size query sz=%lu", (unsigned long)sz);
+        CHECK(pDiag(0, NULL, &sz) == ERROR_NOT_SUPPORTED && sz != 0,
+              "PowerGetAdaptiveStandbyDiagnostics(NULL buf) -> ERROR_NOT_SUPPORTED sz=%lu", (unsigned long)sz);
         BYTE buf[64];
         memset(buf, 0xCC, sizeof(buf));
         sz = sizeof(buf);
-        CHECK(pDiag(0, buf, &sz) == ERROR_SUCCESS && sz == 32,
-              "PowerGetAdaptiveStandbyDiagnostics fill sz=%lu", (unsigned long)sz);
-        DWORD ver = 0, dsz = 0;
-        memcpy(&ver, buf, 4);
-        memcpy(&dsz, buf + 4, 4);
-        CHECK(ver == 1 && dsz == 32, "PowerGetAdaptiveStandbyDiagnostics ver=%lu dsz=%lu",
-              (unsigned long)ver, (unsigned long)dsz);
+        CHECK(pDiag(0, buf, &sz) == ERROR_NOT_SUPPORTED && sz != sizeof(buf),
+              "PowerGetAdaptiveStandbyDiagnostics(buf) -> ERROR_NOT_SUPPORTED sz=%lu", (unsigned long)sz);
     }
 
     /* S145-OPEN-4: PowerEnumerate(..., NULL, &0) returns ERROR_MORE_DATA (234) + sz=16 */

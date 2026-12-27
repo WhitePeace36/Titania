@@ -2872,6 +2872,81 @@ public:
 
 } // namespace tt_wsd
 
+namespace tt_query {
+
+static const tt_wsd::GUID_WSD IID_IFilter_Q = {
+    0x89BCB740u, 0x6119u, 0x101Au, { 0xBC, 0xB7, 0x00, 0xDD, 0x01, 0x06, 0x55, 0xAF }
+};
+
+struct FILTERREGION_Q {
+    ULONG idChunk;
+    ULONG cwcStart;
+    ULONG cwcExtent;
+};
+static_assert(sizeof(FILTERREGION_Q) == 12, "FILTERREGION size");
+
+struct IFilterObj {
+    virtual HRESULT WINAPI QueryInterface(const tt_wsd::GUID_WSD *riid, void **ppv) = 0;
+    virtual ULONG   WINAPI AddRef() = 0;
+    virtual ULONG   WINAPI Release() = 0;
+    virtual HRESULT WINAPI Init(ULONG grfFlags, ULONG cAttributes, const void *aAttributes, ULONG *pFlags) = 0;
+    virtual HRESULT WINAPI GetChunk(void *pStat) = 0;
+    virtual HRESULT WINAPI GetText(ULONG *pcwcBuffer, WCHAR *awcBuffer) = 0;
+    virtual HRESULT WINAPI GetValue(void **ppPropValue) = 0;
+    virtual HRESULT WINAPI BindRegion(FILTERREGION_Q origPos, const tt_wsd::GUID_WSD *riid, void **ppunk) = 0;
+    virtual ~IFilterObj() = default;
+};
+
+class NullIFilterImpl final : public IFilterObj {
+    std::atomic<ULONG> ref_{1};
+public:
+    HRESULT WINAPI QueryInterface(const tt_wsd::GUID_WSD *riid, void **ppv) override
+    {
+        if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return (HRESULT)0x80004003u;
+        *ppv = nullptr;
+        if (!riid) return (HRESULT)0x80070057u;
+        if (tt_wsd::guid_eq(riid, tt_wsd::IID_IUnknown_WSD) || tt_wsd::guid_eq(riid, IID_IFilter_Q)) {
+            AddRef();
+            *ppv = static_cast<IFilterObj *>(this);
+            return 0;
+        }
+        return (HRESULT)0x80004002u; /* E_NOINTERFACE */
+    }
+    ULONG WINAPI AddRef() override { return ++ref_; }
+    ULONG WINAPI Release() override { ULONG r = --ref_; if (!r) delete this; return r; }
+    HRESULT WINAPI Init(ULONG grfFlags, ULONG cAttributes, const void *aAttributes, ULONG *pFlags) override
+    {
+        (void)grfFlags; (void)cAttributes; (void)aAttributes;
+        if (pFlags && !tt_mem_writable(pFlags, sizeof(*pFlags))) return (HRESULT)0x80004003u;
+        if (pFlags) *pFlags = 0;
+        return 0;
+    }
+    HRESULT WINAPI GetChunk(void *pStat) override
+    {
+        (void)pStat;
+        return (HRESULT)0x80041700u; /* FILTER_E_END_OF_CHUNKS */
+    }
+    HRESULT WINAPI GetText(ULONG *pcwcBuffer, WCHAR *awcBuffer) override
+    {
+        (void)awcBuffer;
+        if (pcwcBuffer && tt_mem_writable(pcwcBuffer, sizeof(*pcwcBuffer))) *pcwcBuffer = 0;
+        return (HRESULT)0x80041701u; /* FILTER_E_NO_TEXT */
+    }
+    HRESULT WINAPI GetValue(void **ppPropValue) override
+    {
+        if (ppPropValue && tt_mem_writable(ppPropValue, sizeof(*ppPropValue))) *ppPropValue = nullptr;
+        return (HRESULT)0x80041702u; /* FILTER_E_NO_VALUES */
+    }
+    HRESULT WINAPI BindRegion(FILTERREGION_Q origPos, const tt_wsd::GUID_WSD *riid, void **ppunk) override
+    {
+        (void)origPos; (void)riid;
+        if (ppunk && tt_mem_writable(ppunk, sizeof(*ppunk))) *ppunk = nullptr;
+        return (HRESULT)0x80004001u; /* E_NOTIMPL */
+    }
+};
+
+} // namespace tt_query
+
 namespace {
 
 /* ---- Shared helpers ---- */
@@ -6398,7 +6473,8 @@ static WINAPI HRESULT tt_WSDCreateDeviceHost(const WCHAR *id, void *ctx, void **
     if (!ppHost || !tt_mem_writable(ppHost, sizeof(*ppHost))) return HR_E_POINTER_;
     *ppHost = nullptr;
     std::u16string lid;
-    if (!id || !read_wstr_u16(id, lid, 4096) || lid.empty()) return HR_E_INVALIDARG_;
+    if (!id || !read_wstr_u16(id, lid, 4096)) return HR_E_INVALIDARG_;
+    if (lid.empty()) return HR_E_FAIL_; /* Win11 26100 (S149-OPEN-4) */
     if (ctx && !tt_wsd::com_ptr_readable(ctx)) return HR_E_INVALIDARG_;
     tt_wsd::WsdXmlContextImpl *owned_ctx = nullptr;
     if (!ctx) {
@@ -6433,10 +6509,13 @@ static WINAPI HRESULT tt_WSDCreateDeviceProxyAdvanced(const WCHAR *did, void *ad
     if (!ppProxy || !tt_mem_writable(ppProxy, sizeof(*ppProxy))) return HR_E_POINTER_;
     *ppProxy = nullptr;
     std::u16string sdid, slid;
-    if (!did || !read_wstr_u16(did, sdid, 4096) || sdid.empty()) return HR_E_INVALIDARG_;
+    if (!did || !read_wstr_u16(did, sdid, 4096)) return HR_E_INVALIDARG_;
+    if (sdid.empty()) return HR_E_FAIL_;
     if (lid && !read_wstr_u16(lid, slid, 4096)) return HR_E_INVALIDARG_;
-    if (addr && !tt_wsd::com_ptr_readable(addr)) return HR_E_INVALIDARG_;
     if (ctx && !tt_wsd::com_ptr_readable(ctx)) return HR_E_INVALIDARG_;
+    /* Win11 26100 (S149-OPEN-4): WSDCreateDeviceProxy / ProxyAdvanced without a reachable transport address fails with E_FAIL */
+    if (!addr) return HR_E_FAIL_;
+    if (!tt_wsd::com_ptr_readable(addr)) return HR_E_INVALIDARG_;
     tt_wsd::WsdXmlContextImpl *owned_ctx = nullptr;
     if (!ctx) {
         owned_ctx = new (std::nothrow) tt_wsd::WsdXmlContextImpl();
@@ -6482,7 +6561,8 @@ static WINAPI HRESULT tt_WSDCreateHttpTransport(void *addr, void **pp)
 {
     if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return HR_E_POINTER_;
     *pp = nullptr;
-    if (addr && !tt_wsd::com_ptr_readable(addr)) return HR_E_INVALIDARG_;
+    /* Win11 26100 (S149-OPEN-4): NULL address/config fails with E_INVALIDARG */
+    if (!addr || !tt_wsd::com_ptr_readable(addr)) return HR_E_INVALIDARG_;
     auto *obj = new (std::nothrow) tt_wsd::WsdHttpTransportImpl(static_cast<tt_wsd::IWSDUnknown *>(addr));
     if (!obj) return HR_E_OUTOFMEM_;
     *pp = static_cast<tt_wsd::IWSDHttpTransportObj *>(obj);
@@ -6580,9 +6660,13 @@ static WINAPI HRESULT tt_WSDGenerateFault(const WCHAR *code, const WCHAR *sub, c
 }
 static WINAPI HRESULT tt_WSDGenerateFaultEx(void *code, void *sub, void *reasons, const WCHAR *detail, void **ppFault)
 {
-    if (!ppFault || !tt_mem_writable(ppFault, sizeof(*ppFault))) return HR_E_POINTER_;
+    /* Win11 26100 (S149-OPEN-12): NULL ppFault and code->Space == NULL both return E_INVALIDARG (0x80070057) */
+    if (!ppFault || !tt_mem_writable(ppFault, sizeof(*ppFault))) return HR_E_INVALIDARG_;
     *ppFault = nullptr;
     if (!code || !tt_mem_readable(code, sizeof(tt_wsd::WSDXML_NAME_T))) return HR_E_INVALIDARG_;
+    tt_wsd::WSDXML_NAME_T code_snap{};
+    memcpy(&code_snap, code, sizeof code_snap);
+    if (!code_snap.Space || !code_snap.LocalName) return HR_E_INVALIDARG_;
     if (!reasons || !tt_mem_readable(reasons, sizeof(tt_wsd::WSD_LOCALIZED_STRING_LIST_T))) return HR_E_INVALIDARG_;
     std::u16string sdet;
     if (detail && !read_wstr_u16(detail, sdet, 8192)) return HR_E_INVALIDARG_;
@@ -8438,18 +8522,40 @@ static WINAPI HRESULT tt_CIState(const WCHAR *cat, const WCHAR *mach, void *stat
     return HR_E_NOTIMPL_; /* Win11 26100 (sweep103): legacy Indexing Service removed */
 }
 
+static bool query_ext_is_null_filter(const std::u16string &p)
+{
+    size_t dot = p.rfind(u'.');
+    if (dot == std::u16string::npos || dot + 1 >= p.size()) return false;
+    std::u16string ext = p.substr(dot);
+    return tt_u16_ascii_ieq(ext, ".bin") || tt_u16_ascii_ieq(ext, ".dll") ||
+           tt_u16_ascii_ieq(ext, ".exe") || tt_u16_ascii_ieq(ext, ".sys") ||
+           tt_u16_ascii_ieq(ext, ".obj") || tt_u16_ascii_ieq(ext, ".lib") ||
+           tt_u16_ascii_ieq(ext, ".pdb");
+}
+
 static WINAPI HRESULT tt_LoadIFilter(const WCHAR *path, void *pUnkOuter, void **ppIUnk)
 {
-    (void)pUnkOuter;
-    if (!ppIUnk || !tt_mem_writable(ppIUnk, sizeof(*ppIUnk)))
-        return (HRESULT)0x80041703u; /* FILTER_E_ACCESS (Win11 26100 S145-OPEN-5) */
-    *ppIUnk = nullptr;
     std::u16string p;
-    if (!path || !read_wstr_u16(path, p) || p.empty())
-        return HR_E_FAIL_; /* Win11 26100 S145-OPEN-5: E_FAIL on empty/invalid path */
-    /* Win11 26100: registered text extensions (.txt) fail file open with FILTER_E_ACCESS; unregistered/missing fail with E_FAIL. */
-    if (p.size() >= 4 && tt_u16_ascii_ieq(p.substr(p.size() - 4), ".txt"))
+    if (!path || !read_wstr_u16(path, p) || p.empty()) {
+        if (ppIUnk && tt_mem_writable(ppIUnk, sizeof(*ppIUnk))) *ppIUnk = nullptr;
+        return HR_E_FAIL_; /* Win11 26100 (S145-OPEN-5 / S149-OPEN-12) */
+    }
+    /* Win11 26100: Plain Text PersistentHandler (.txt) opens the file before writing *ppIUnk, returning FILTER_E_ACCESS on missing files even when ppIUnk==NULL (S145-RP-06). */
+    if (p.size() >= 4 && tt_u16_ascii_ieq(p.substr(p.size() - 4), ".txt")) {
+        if (ppIUnk && tt_mem_writable(ppIUnk, sizeof(*ppIUnk))) *ppIUnk = nullptr;
         return (HRESULT)0x80041703u; /* FILTER_E_ACCESS */
+    }
+    /* Win11 26100 (S149-OPEN-12): Null Filter extensions (.bin, .dll, .exe, ...) succeed without opening the file and validate ppIUnk with E_POINTER. */
+    if (query_ext_is_null_filter(p)) {
+        if (!ppIUnk || !tt_mem_writable(ppIUnk, sizeof(*ppIUnk))) return HR_E_POINTER_;
+        *ppIUnk = nullptr;
+        if (pUnkOuter) return (HRESULT)0x80040110u; /* CLASS_E_NOAGGREGATION */
+        auto *obj = new (std::nothrow) tt_query::NullIFilterImpl();
+        if (!obj) return HR_E_OUTOFMEM_;
+        *ppIUnk = static_cast<tt_query::IFilterObj *>(obj);
+        return 0;
+    }
+    if (ppIUnk && tt_mem_writable(ppIUnk, sizeof(*ppIUnk))) *ppIUnk = nullptr;
     return HR_E_FAIL_;
 }
 

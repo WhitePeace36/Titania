@@ -396,8 +396,8 @@ typedef struct {
     DWORD (WINAPI *RasEnumEntriesW)(const WCHAR *, const WCHAR *, void *, DWORD *, DWORD *);
     DWORD (WINAPI *RasValidateEntryNameW)(const WCHAR *, const WCHAR *);
     DWORD (WINAPI *RasDeleteEntryW)(const WCHAR *, const WCHAR *);
-    DWORD (WINAPI *RasRegisterEntryChangeNotification)(const WCHAR *, HANDLE, DWORD);
-    DWORD (WINAPI *RasUnregisterEntryChangeNotification)(const WCHAR *, HANDLE);
+    DWORD (WINAPI *RasRegisterEntryChangeNotification)(const WCHAR *, const WCHAR *, HANDLE, DWORD, void *, HANDLE *);
+    DWORD (WINAPI *RasUnregisterEntryChangeNotification)(HANDLE);
 
     /* wldap32 (__cdecl on Win32!) */
     void *(__cdecl *ldap_initA)(const char *, ULONG);
@@ -2300,8 +2300,9 @@ static void http_net_stage2_seed(sf_config_t *cfg, uint64_t seed, const p8_hn_en
                 int reg_ok = -1;
                 if (g_api.RasRegisterEntryChangeNotification && g_api.RasUnregisterEntryChangeNotification) {
                     HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
-                    DWORD r1 = g_api.RasRegisterEntryChangeNotification(pbk_path, ev, 0);
-                    DWORD r2 = g_api.RasUnregisterEntryChangeNotification(pbk_path, ev);
+                    HANDLE hn = NULL;
+                    DWORD r1 = g_api.RasRegisterEntryChangeNotification(pbk_path, NULL, ev, 0, NULL, &hn);
+                    DWORD r2 = hn ? g_api.RasUnregisterEntryChangeNotification(hn) : ERROR_INVALID_HANDLE;
                     CloseHandle(ev);
                     reg_ok = (r1 == 0 && r2 == 0) ? 1 : 0;
                 }

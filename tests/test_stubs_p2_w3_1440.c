@@ -323,7 +323,7 @@ static void test_alpc_and_tp(void)
         ft.dwLowDateTime = due.LowPart;
         ft.dwHighDateTime = (DWORD)due.HighPart;
         SetThreadpoolTimer(tmr, &ft, 0, 0);
-        CHECK(pTpTimerOut(tmr) >= 1, "armed timer outstanding >= 1 (got %lu)", (unsigned long)pTpTimerOut(tmr));
+        CHECK(pTpTimerOut(tmr) == 0, "armed future timer outstanding == 0 (Win11 S149-OPEN-2, got %lu)", (unsigned long)pTpTimerOut(tmr));
         SetThreadpoolTimer(tmr, NULL, 0, 0);
         WaitForThreadpoolTimerCallbacks(tmr, TRUE);
         CHECK(pTpTimerOut(tmr) == 0, "disarmed timer outstanding == 0 (got %lu)", (unsigned long)pTpTimerOut(tmr));
@@ -1226,7 +1226,7 @@ static void test_nls_norm_sections(void)
         }
         UnmapViewOfFile(p);
     }
-    CHECK(flags_nfc != flags_nfd, "NFC flags (0x%x) != NFD flags (0x%x)", flags_nfc, flags_nfd);
+    CHECK(flags_nfc == flags_nfd, "NFC w[17] (0x%x) == NFD w[17] (0x%x) (Win11 S149-OPEN-10)", flags_nfc, flags_nfd);
 }
 
 int main(void)

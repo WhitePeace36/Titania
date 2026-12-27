@@ -265,9 +265,14 @@ static void test_s135_open6_s136_open7_nls(void)
     memset(out, 0, sizeof(out));
     SetLastError(0xdeadbeef);
     n = pMap(L"", 0x00000300u, L"foo BAR iPod", -1, out, 64, NULL, NULL, 0);
-    CHECK(n == 13 && wcscmp(out, L"Foo BAR IPod") == 0 && GetLastError() == 0,
+    CHECK(n == 13 && wcscmp(out, L"Foo BAR Ipod") == 0 && GetLastError() == 0,
           "LCMapStringEx(invariant, TITLECASE, \"foo BAR iPod\") n=%d out=\"%ls\" err=%lu",
           n, out, (unsigned long)GetLastError());
+
+    memset(out, 0, sizeof(out));
+    n = pMap(L"en-US", 0x00000300u, L"hELLO wORLD", -1, out, 64, NULL, NULL, 0);
+    CHECK(n == 12 && wcscmp(out, L"Hello World") == 0,
+          "LCMapStringEx(en-US, TITLECASE, \"hELLO wORLD\") n=%d out=\"%ls\"", n, out);
 
     memset(out, 0, sizeof(out));
     n = pMap(L"en-US", 0x00000300u, L"hello world", -1, out, 64, NULL, NULL, 0);

@@ -1628,10 +1628,59 @@ bool wait_set(wait_state *w, bool arm, HANDLE h = nullptr, int64_t deadline = IN
     pthread_mutex_lock(&wq_lock);
     bool was = w->wt != nullptr;
     if (!arm || w->dead) {
+        w->id = ++wait_seq;   /* invalidate any in-flight synchronous probe before fencing */
         waiter_fence_locked(waiter_remove_locked(w));
+        w->arming.wait_out(&wq_spawn_cv, &wq_lock);
         pthread_mutex_unlock(&wq_lock);
         if (h) ch(h);
         return was;
+    }
+    /* Win11 26100 (S149-OPEN-1): SetThreadpoolWait on an already-signaled handle or expired timeout
+     * queues the callback synchronously before returning so an immediate WaitForThreadpoolWaitCallbacks(FALSE)
+     * observes the pending callback instead of seeing state==0 and returning early. */
+    if (!w->repeat && !w->in_waiter && kind != GB_MUTEX) {
+        while (w->wt && !w->dead) waiter_fence_locked(waiter_remove_locked(w));
+        if (w->dead) {
+            pthread_mutex_unlock(&wq_lock);
+            if (h) ch(h);
+            return was;
+        }
+        w->arming.enter();
+        uint64_t my_id = ++wait_seq;
+        w->id = my_id;
+        pthread_mutex_unlock(&wq_lock);
+        DWORD res = WAIT_TIMEOUT;
+        bool fired_now = false;
+        if (h) {
+            static WaitMulti_fn wmo = k32<WaitMulti_fn>("WaitForMultipleObjects");
+            DWORD s = wmo(1, &h, FALSE, 0);
+            if (s == WAIT_OBJECT_0 || s == WAIT_ABANDONED_0) { res = s; fired_now = true; }
+        }
+        if (!fired_now && deadline <= mono_ns()) {
+            uint64_t left = due_ft ? tt_kuser_until_100ns((uint64_t)due_ft) : 0;
+            if (!left) { res = WAIT_TIMEOUT; fired_now = true; }
+        }
+        pthread_mutex_lock(&wq_lock);
+        if (w->dead || w->id != my_id) {
+            if (fired_now && res != WAIT_TIMEOUT) give_back_signal(h, kind, res == WAIT_ABANDONED_0);
+            w->arming.leave(tt_current()->tid);
+            if (w->arming.idle()) pthread_cond_broadcast(&wq_spawn_cv);
+            pthread_mutex_unlock(&wq_lock);
+            if (h) ch(h);
+            return was;
+        }
+        if (fired_now) {
+            __atomic_fetch_add(&w->owner.state, ST_Q_ONE, __ATOMIC_ACQ_REL);
+            w->arming.leave(tt_current()->tid);
+            if (w->arming.idle()) pthread_cond_broadcast(&wq_spawn_cv);
+            pthread_mutex_unlock(&wq_lock);
+            if (h) ch(h);
+            submit(&w->owner, (void *)(uintptr_t)res, nullptr, true);
+            return was;
+        }
+        w->arming.leave(tt_current()->tid);
+        if (w->arming.idle()) pthread_cond_broadcast(&wq_spawn_cv);
+        was = was || (w->wt != nullptr);
     }
     if (!waiters) waiters = new (std::nothrow) std::vector<waiter *>();
     if (!waiters) {
@@ -1676,7 +1725,7 @@ bool wait_set(wait_state *w, bool arm, HANDLE h = nullptr, int64_t deadline = IN
                     was = was || (w->wt != nullptr);
                     waiter_fence_locked(waiter_remove_locked(w));
                     w->arming.leave(tt_current()->tid);
-                    if (w->dead) pthread_cond_broadcast(&wq_spawn_cv);
+                    if (w->arming.idle()) pthread_cond_broadcast(&wq_spawn_cv);
                     pthread_mutex_unlock(&wq_lock);
                     delete nt; if (h) ch(h);
                     return was;
@@ -1691,12 +1740,13 @@ bool wait_set(wait_state *w, bool arm, HANDLE h = nullptr, int64_t deadline = IN
                 was = was || (w->wt != nullptr);
                 waiter_fence_locked(waiter_remove_locked(w));
                 w->arming.leave(tt_current()->tid);
-                if (w->dead) pthread_cond_broadcast(&wq_spawn_cv);
+                if (w->arming.idle()) pthread_cond_broadcast(&wq_spawn_cv);
                 pthread_mutex_unlock(&wq_lock);
                 if (h) ch(h);
                 return was;
             }
             w->arming.leave(tt_current()->tid);
+            if (w->arming.idle()) pthread_cond_broadcast(&wq_spawn_cv);
             was = was || (w->wt != nullptr);
             if (w->wt) fence = waiter_remove_locked(w);
         }
@@ -2100,6 +2150,16 @@ static WINAPI BOOL tt_IsThreadpoolTimerSet(tp_timer *t)
     pthread_mutex_lock(&t_lock); bool a = t->entry.is_set; pthread_mutex_unlock(&t_lock);
     owner_unref(o);
     return a;
+}
+ULONG tt_tp_timer_outstanding_callbacks(void *t)
+{
+    if (!t) return 0;
+    item_owner *o = tp_pin_owner(t, TP_KIND_TIMER);
+    if (!o) return 0;
+    uint64_t s = __atomic_load_n(&o->state, __ATOMIC_ACQUIRE);
+    ULONG cnt = (ULONG)(st_queued(s) + st_running(s));
+    owner_unref(o);
+    return cnt;
 }
 static WINAPI void tt_WaitForThreadpoolTimerCallbacks(tp_timer *t, BOOL cancel)
 {

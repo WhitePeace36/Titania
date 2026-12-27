@@ -26,6 +26,7 @@
 #include <unordered_map>
 #define U_SHOW_CPLUSPLUS_API 0
 #define U_HIDE_OBSOLETE_UTF_OLD_H 1
+#include <unicode/ubrk.h>
 #include <unicode/ucal.h>
 #include <unicode/ucasemap.h>
 #include <unicode/uchar.h>
@@ -1916,28 +1917,83 @@ static int lcmap(const tt_nls_locale *L, DWORD flags, const WCHAR *s, int sl, WC
     default:
         tt_set_last_error(ERROR_INVALID_FLAGS); return 0;
     }
-    if (casef == (LCMAP_LOWERCASE | LCMAP_UPPERCASE)) {      /* LCMAP_TITLECASE (Win11 26100: title-cases without lowercasing subsequent chars) */
-        size_t tcap = 0;
-        if (r.size() > (size_t)INT32_MAX || !tt::checked_mul(r.size(), (size_t)3, &tcap) ||
-            !tt::checked_add(tcap, (size_t)4, &tcap) || tcap > (size_t)INT32_MAX) {
-            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0;
-        }
-        std::unique_ptr<UChar[]> t(new (std::nothrow) UChar[tcap]);
-        if (!t) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+    if (casef == (LCMAP_LOWERCASE | LCMAP_UPPERCASE)) {      /* LCMAP_TITLECASE (Win11 26100: preserve all-uppercase acronyms like "WORLD", title-case mixed/lower words like "hELLO"->"Hello") */
+        if (r.size() > (size_t)INT32_MAX) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
         UErrorCode e = U_ZERO_ERROR;
-        UCaseMap *csm = ucasemap_open(L->icu, U_TITLECASE_NO_LOWERCASE, &e);
-        if (U_SUCCESS(e) && csm) {
-            e = U_ZERO_ERROR;
-            int32_t n = ucasemap_toTitle(csm, t.get(), (int32_t)tcap, (const UChar *)r.data(), (int32_t)r.size(), &e);
-            if (e == U_BUFFER_OVERFLOW_ERROR && n > 0) {
-                t.reset(new (std::nothrow) UChar[(size_t)n + 1]);
-                if (!t) { ucasemap_close(csm); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
-                e = U_ZERO_ERROR;
-                n = ucasemap_toTitle(csm, t.get(), n + 1, (const UChar *)r.data(), (int32_t)r.size(), &e);
+        UBreakIterator *bi = ubrk_open(UBRK_WORD, L->icu, (const UChar *)r.data(), (int32_t)r.size(), &e);
+        UErrorCode ce = U_ZERO_ERROR;
+        UCaseMap *csm = ucasemap_open(L->icu, U_TITLECASE_WHOLE_STRING, &ce);
+        if (U_SUCCESS(e) && bi && U_SUCCESS(ce) && csm) {
+            std::u16string out_tc;
+            if (!tt::try_str_reserve(out_tc, r.size())) {
+                ubrk_close(bi); ucasemap_close(csm);
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0;
             }
-            ucasemap_close(csm);
-            if (U_SUCCESS(e)) r.assign((const char16_t *)t.get(), (size_t)n);
+            std::unique_ptr<UChar[]> tmp;
+            size_t tmp_cap = 0;
+            int32_t pos = ubrk_first(bi);
+            while (pos != UBRK_DONE) {
+                int32_t next = ubrk_next(bi);
+                if (next == UBRK_DONE) break;
+                bool has_lower = false;
+                for (int32_t k = pos; k < next; ) {
+                    UChar32 cp;
+                    U16_NEXT(r.data(), k, next, cp);
+                    if (u_isULowercase(cp)) { has_lower = true; break; }
+                }
+                size_t seg_len = (size_t)(next - pos);
+                if (!has_lower) {
+                    /* All-uppercase acronym ("WORLD") or non-cased segment: keep verbatim */
+                    size_t need = 0;
+                    if (!tt::checked_add(out_tc.size(), seg_len, &need) || !tt::try_str_reserve(out_tc, need)) {
+                        ubrk_close(bi); ucasemap_close(csm);
+                        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0;
+                    }
+                    out_tc.append(r.data() + pos, seg_len);
+                } else {
+                    size_t want = (seg_len <= (size_t)INT32_MAX - 8u) ? (seg_len + 8u) : (size_t)INT32_MAX;
+                    if (want > tmp_cap) {
+                        tmp.reset(new (std::nothrow) UChar[want]);
+                        if (!tmp) {
+                            ubrk_close(bi); ucasemap_close(csm);
+                            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0;
+                        }
+                        tmp_cap = want;
+                    }
+                    UErrorCode te = U_ZERO_ERROR;
+                    int32_t n = ucasemap_toTitle(csm, tmp.get(), (int32_t)tmp_cap,
+                                                 (const UChar *)(r.data() + pos), (int32_t)seg_len, &te);
+                    if (te == U_BUFFER_OVERFLOW_ERROR && n > 0) {
+                        if (n >= INT32_MAX) {
+                            ubrk_close(bi); ucasemap_close(csm);
+                            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0;
+                        }
+                        size_t grow = (size_t)n + 1u;
+                        tmp.reset(new (std::nothrow) UChar[grow]);
+                        if (!tmp) {
+                            ubrk_close(bi); ucasemap_close(csm);
+                            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0;
+                        }
+                        tmp_cap = grow;
+                        te = U_ZERO_ERROR;
+                        n = ucasemap_toTitle(csm, tmp.get(), (int32_t)tmp_cap,
+                                             (const UChar *)(r.data() + pos), (int32_t)seg_len, &te);
+                    }
+                    const char16_t *src_p = (U_SUCCESS(te) && n >= 0) ? (const char16_t *)tmp.get() : (r.data() + pos);
+                    size_t src_n = (U_SUCCESS(te) && n >= 0) ? (size_t)n : seg_len;
+                    size_t need = 0;
+                    if (!tt::checked_add(out_tc.size(), src_n, &need) || !tt::try_str_reserve(out_tc, need)) {
+                        ubrk_close(bi); ucasemap_close(csm);
+                        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0;
+                    }
+                    out_tc.append(src_p, src_n);
+                }
+                pos = next;
+            }
+            r = std::move(out_tc);
         }
+        if (bi) ubrk_close(bi);
+        if (csm) ucasemap_close(csm);
     } else if (casef) case_map((flags & LCMAP_LINGUISTIC_CASING) ? L : nullptr, casef == LCMAP_UPPERCASE, (WCHAR *)r.data(), (int)r.size());
     if (flags & LCMAP_BYTEREV) for (auto &c : r) c = (char16_t)((c >> 8) | (c << 8));
     int ret = put_out(r, d, dl);

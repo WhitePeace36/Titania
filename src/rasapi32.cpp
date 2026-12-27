@@ -2028,12 +2028,14 @@ struct RasScriptSession {
 static std::unordered_map<void *, RasScriptSession> g_ras_scripts;
 static uintptr_t g_next_ras_script = 0x52530001u;
 struct RasChangeNotif {
+    HANDLE notif_handle = nullptr;
     std::u16string book_raw;
     HANDLE ev = nullptr;
     tt_object *ev_obj = nullptr;
     std::vector<std::string> unix_paths;
 };
 static std::vector<RasChangeNotif> g_ras_change_notifs;
+static uintptr_t g_next_ras_notif = 0x524E0001u;
 static int g_ras_ino_fd = -1;
 static int g_ras_wake_fd = -1;
 static bool g_ras_watch_started = false;
@@ -2685,13 +2687,17 @@ static WINAPI DWORD tt_RasNQMStateEnteredNotification(DWORD state)
     __atomic_store_n(&g_ras_nqm_state, state, __ATOMIC_RELEASE);
     return 0;
 }
-/* phonebook change notification: inotify watch on registered phonebook parent dirs + local write signaling */
-static WINAPI DWORD tt_RasRegisterEntryChangeNotification(const WCHAR *book, HANDLE ev, DWORD flags)
+/* phonebook change notification: Win11 26100 ABI is @24 (6 args) for Register and @4 (1 arg: opaque handle) for Unregister (S150-OPEN-15 / S149-OPEN-3) */
+static WINAPI DWORD tt_RasRegisterEntryChangeNotification(const WCHAR *book, const WCHAR *entry, HANDLE ev,
+                                                          DWORD flags, void *ctx, HANDLE *phNotif)
 {
-    (void)flags;
+    (void)flags; (void)ctx;
+    if (!phNotif || !tt_mem_writable(phNotif, sizeof(HANDLE))) return ERROR_INVALID_PARAMETER;
     if (!ev) return ERROR_INVALID_PARAMETER;
-    size_t blen = 0;
+    size_t blen = 0, elen = 0;
     if (book && (!tt_safe_wcsnlen(book, 32768, &blen) || blen >= 32768))
+        return ERROR_INVALID_PARAMETER;
+    if (entry && (!tt_safe_wcsnlen(entry, 32768, &elen) || elen >= 32768))
         return ERROR_INVALID_PARAMETER;
     std::u16string b = (book && blen > 0) ? std::u16string((const char16_t *)book, blen) : std::u16string();
     tt::Ref ev_ref = tt::handle(ev, TT_OBJ_EVENT);
@@ -2704,46 +2710,68 @@ static WINAPI DWORD tt_RasRegisterEntryChangeNotification(const WCHAR *book, HAN
     notif.ev = ev;
     notif.ev_obj = ev_ref.release();
     for (const auto &f : files) notif.unix_paths.push_back(f.unix_path);
-    tt::ScopedLock lk(ras_conn_lock);
-    if (g_ras_ino_fd < 0) g_ras_ino_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
-    if (g_ras_wake_fd < 0) g_ras_wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-    g_ras_change_notifs.push_back(std::move(notif));
-    ras_sync_watches_locked();
-    if (!g_ras_watch_started && g_ras_ino_fd >= 0 && g_ras_wake_fd >= 0) {
-        pthread_t th;
-        pthread_attr_t attr;
-        pthread_attr_init(&attr);
-        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-        if (pthread_create(&th, &attr, ras_watch_thread, nullptr) == 0)
-            g_ras_watch_started = true;
-        pthread_attr_destroy(&attr);
+    HANDLE h = nullptr;
+    {
+        tt::ScopedLock lk(ras_conn_lock);
+        h = (HANDLE)(g_next_ras_notif++);
+        if (!h) h = (HANDLE)(g_next_ras_notif++);
+        notif.notif_handle = h;
+        if (g_ras_ino_fd < 0) g_ras_ino_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+        if (g_ras_wake_fd < 0) g_ras_wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        g_ras_change_notifs.push_back(std::move(notif));
+        ras_sync_watches_locked();
+        if (!g_ras_watch_started && g_ras_ino_fd >= 0 && g_ras_wake_fd >= 0) {
+            pthread_t th;
+            pthread_attr_t attr;
+            pthread_attr_init(&attr);
+            pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+            if (pthread_create(&th, &attr, ras_watch_thread, nullptr) == 0)
+                g_ras_watch_started = true;
+            pthread_attr_destroy(&attr);
+        }
+        ras_wake_watcher_locked();
     }
-    ras_wake_watcher_locked();
+    if (!tt_poke(phNotif, h)) {
+        tt_object *to_rel = nullptr;
+        {
+            tt::ScopedLock lk(ras_conn_lock);
+            for (auto it = g_ras_change_notifs.begin(); it != g_ras_change_notifs.end(); ++it) {
+                if (it->notif_handle == h) {
+                    to_rel = it->ev_obj;
+                    g_ras_change_notifs.erase(it);
+                    if (g_ras_change_notifs.empty()) g_ras_last_local.clear();
+                    ras_sync_watches_locked();
+                    ras_wake_watcher_locked();
+                    break;
+                }
+            }
+        }
+        if (to_rel) tt_object_release(to_rel);
+        return ERROR_INVALID_PARAMETER;
+    }
     return 0;
 }
-static WINAPI DWORD tt_RasUnregisterEntryChangeNotification(const WCHAR *book, HANDLE ev)
+static WINAPI DWORD tt_RasUnregisterEntryChangeNotification(HANDLE hNotif)
 {
-    if (!ev) return ERROR_INVALID_PARAMETER;
-    size_t blen = 0;
-    if (book && (!tt_safe_wcsnlen(book, 32768, &blen) || blen >= 32768))
-        return ERROR_INVALID_PARAMETER;
-    std::u16string b = (book && blen > 0) ? std::u16string((const char16_t *)book, blen) : std::u16string();
+    if (!hNotif) return ERROR_INVALID_PARAMETER;
     tt_object *to_rel = nullptr;
+    bool found = false;
     {
         tt::ScopedLock lk(ras_conn_lock);
         for (auto it = g_ras_change_notifs.begin(); it != g_ras_change_notifs.end(); ++it) {
-            if (it->ev == ev && (b.empty() || tt_u16_icmp(it->book_raw, b) == 0)) {
+            if (it->notif_handle == hNotif) {
                 to_rel = it->ev_obj;
                 g_ras_change_notifs.erase(it);
                 if (g_ras_change_notifs.empty()) g_ras_last_local.clear();
                 ras_sync_watches_locked();
                 ras_wake_watcher_locked();
+                found = true;
                 break;
             }
         }
     }
     if (to_rel) tt_object_release(to_rel);
-    return 0;
+    return found ? 0 : ERROR_INVALID_HANDLE;
 }
 static WINAPI DWORD tt_RasRestoreDefaultLegacyProxySettings(void) { return 0; }
 static WINAPI DWORD tt_RasScriptExecute(void *a1, void *a2, void *a3, void *a4)

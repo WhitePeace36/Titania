@@ -2270,7 +2270,7 @@ static void *map_nls_section(ULONG type, ULONG id, size_t *sz_out)
                 if (id == 1 || id == 5 || id == 13) flags |= 0x0001u; /* composed */
                 if (id == 5 || id == 6 || id == 13) flags |= 0x0002u; /* compatibility */
                 if (id == 13) flags |= 0x0004u;                       /* IDNA */
-                hdr[17] = flags;                                      /* offset 0x22 */
+                hdr[17] = 0u;                                         /* offset 0x22: common across NFC/NFD on Win11 26100 (S149-OPEN-10) */
                 hdr[18] = (id == 1 || id == 2) ? 4u : 18u;            /* offset 0x24: max expansion */
                 constexpr uint32_t ccc_off = 0x0040u;
                 constexpr uint32_t ccc_len = 0x3000u;                 /* U+0000..U+2FFF */
@@ -2280,6 +2280,7 @@ static void *map_nls_section(ULONG type, ULONG id, size_t *sz_out)
                 hdr[19] = (uint16_t)ccc_off;                          /* offset 0x26 */
                 hdr[20] = (uint16_t)didx_off;                         /* offset 0x28 */
                 hdr[21] = (uint16_t)ddat_off;                         /* offset 0x2A */
+                hdr[23] = flags;                                      /* offset 0x2E: form flags */
                 UErrorCode ue = U_ZERO_ERROR;
                 const UNormalizer2 *norm = (id == 1) ? unorm2_getNFCInstance(&ue)
                                          : (id == 2) ? unorm2_getNFDInstance(&ue)

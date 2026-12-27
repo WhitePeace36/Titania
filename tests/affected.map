@@ -18410,3 +18410,13 @@ src/dcomp.cpp                        ^test_gfx_handoffs_rem_1440\b
 src/mf_ext.cpp                       ^test_gfx_handoffs_rem_1440\b
 src/dwmapi_ext.cpp                   ^test_gfx_handoffs_rem_1440\b
 tests/test_gfx_handoffs_rem_1440.c   ^test_gfx_handoffs_rem_1440\b
+# Sweep 149 W1 + Settled S150 P1 ABI + xmllite golden-red
+src/threadpool.cpp                   ^test_s149_w1_1440\b
+src/ntdll_trace_ext.cpp              ^test_s149_w1_1440\b
+src/ntdll_syscalls_ext.cpp           ^test_s149_w1_1440\b
+src/nls.cpp                          ^test_s149_w1_1440\b
+src/rasapi32.cpp                     ^test_s149_w1_1440\b
+src/snmp_net_ext.cpp                 ^test_s149_w1_1440\b
+src/powrprof.cpp                     ^test_s149_w1_1440\b
+src/xmllite.cpp                      ^test_s149_w1_1440\b
+tests/test_s149_w1_1440.c            ^test_s149_w1_1440\b

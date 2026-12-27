@@ -869,13 +869,19 @@ static void test_h13t26_alpc_reregister(void)
     CHECK(pReg(port, buf1, sizeof(buf1), 1, 0) == 0, "AlpcRegisterCompletionList #1");
     CHECK(pLast(buf1, &lm, &lc) == TRUE, "buf1 registered before re-register");
 
-    /* Re-register SAME port with buf2 -> buf1 must be evicted from g_alpc_cl_by_buf! */
-    CHECK(pReg(port, buf2, sizeof(buf2), 1, 0) == 0, "AlpcRegisterCompletionList #2");
-    CHECK(pLast(buf1, &lm, &lc) == FALSE, "H13T-26 old buf1 leaked in g_alpc_cl_by_buf after re-register");
-    CHECK(pLast(buf2, &lm, &lc) == TRUE, "new buf2 registered after re-register");
+    /* Win11 26100 (S149-OPEN-2): re-registering an already-registered port fails with STATUS_CONFLICTING_ADDRESSES (0xC0000018) */
+    CHECK(pReg(port, buf2, sizeof(buf2), 1, 0) == (NTSTATUS_)0xC0000018u, "AlpcRegisterCompletionList #2 dup -> C0000018");
+    CHECK(pLast(buf1, &lm, &lc) == TRUE, "buf1 still registered after failed dup");
+    CHECK(pLast(buf2, &lm, &lc) == FALSE, "buf2 not registered after failed dup");
 
-    CHECK(pUnreg(port) == 0, "AlpcUnregisterCompletionList");
-    CHECK(pLast(buf2, &lm, &lc) == FALSE, "buf2 removed after unregister");
+    CHECK(pUnreg(port) == 0, "AlpcUnregisterCompletionList #1");
+    CHECK(pLast(buf1, &lm, &lc) == FALSE, "buf1 removed after unregister");
+
+    /* After unregister, registering buf2 succeeds cleanly and unregister removes it */
+    CHECK(pReg(port, buf2, sizeof(buf2), 1, 0) == 0, "AlpcRegisterCompletionList #2 after unreg");
+    CHECK(pLast(buf2, &lm, &lc) == TRUE, "new buf2 registered after unreg");
+    CHECK(pUnreg(port) == 0, "AlpcUnregisterCompletionList #2");
+    CHECK(pLast(buf2, &lm, &lc) == FALSE, "buf2 removed after unregister #2");
 }
 
 /* ============================================================================

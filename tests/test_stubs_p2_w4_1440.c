@@ -63,6 +63,14 @@ static void remove_tree_simple(const WCHAR *dir)
  * 1. snmp_net_ext.cpp: wsdapi.dll + query.dll
  * ========================================================================= */
 typedef struct {
+    const WCHAR *Uri;
+    const WCHAR *PreferredPrefix;
+    void *Names;
+    WORD NamesCount;
+    WORD Encoding;
+} WSDXML_NS_T_;
+
+typedef struct {
     void *Space;
     const WCHAR *LocalName;
 } WSDXML_NAME_T_;
@@ -117,6 +125,7 @@ static void test_wsdapi_query(void)
         pHost2 fHostAdv = (pHost2)(void *)GetProcAddress(hw, "WSDCreateDeviceHostAdvanced");
         pProxy fProxy = (pProxy)(void *)GetProcAddress(hw, "WSDCreateDeviceProxy");
         pProxyAdv fProxyAdv = (pProxyAdv)(void *)GetProcAddress(hw, "WSDCreateDeviceProxyAdvanced");
+        pUdpTr fHttpAddr = (pUdpTr)(void *)GetProcAddress(hw, "WSDCreateHttpAddress");
         pHttpTr fHttpTr = (pHttpTr)(void *)GetProcAddress(hw, "WSDCreateHttpTransport");
         pUdpTr fUdpTr = (pUdpTr)(void *)GetProcAddress(hw, "WSDCreateUdpTransport");
         pOutAtt fOutAtt = (pOutAtt)(void *)GetProcAddress(hw, "WSDCreateOutboundAttachment");
@@ -132,7 +141,7 @@ static void test_wsdapi_query(void)
             fOutAtt && fMeta && fGenFault && fGenFaultEx && fProcFault && fFree) {
             void *obj = NULL;
             CHECK(fHost(L"urn:uuid:1111", NULL, NULL) == E_POINTER, "WSDCreateDeviceHost(NULL out)");
-            CHECK(fHost(L"", NULL, &obj) == E_INVALIDARG, "WSDCreateDeviceHost(empty id)");
+            CHECK(fHost(L"", NULL, &obj) == E_FAIL, "WSDCreateDeviceHost(empty id -> E_FAIL, Win11 S149-OPEN-4)");
             CHECK(fHost(L"urn:uuid:1111", NULL, &obj) == S_OK && obj != NULL, "WSDCreateDeviceHost ok");
             if (obj) {
                 /* Init(slot 3: 4 args!), Start(slot 4), RegisterService(slot 9), GetService(slot 16), Stop(slot 5), Terminate(slot 6) */
@@ -160,15 +169,28 @@ static void test_wsdapi_query(void)
             if (obj) ((ULONG (WINAPI *)(void *))(*(void ***)obj)[2])(obj);
 
             obj = NULL;
-            CHECK(fProxy(L"urn:uuid:dev1", L"urn:uuid:loc1", NULL, &obj) == S_OK && obj != NULL, "WSDCreateDeviceProxy");
-            if (obj) ((ULONG (WINAPI *)(void *))(*(void ***)obj)[2])(obj);
+            CHECK(fProxy(L"urn:uuid:dev1", L"urn:uuid:loc1", NULL, &obj) == E_FAIL && obj == NULL,
+                  "WSDCreateDeviceProxy(no transport -> E_FAIL, Win11 S149-OPEN-4)");
             obj = NULL;
-            CHECK(fProxyAdv(L"urn:uuid:dev2", NULL, L"urn:uuid:loc2", NULL, &obj) == S_OK && obj != NULL, "WSDCreateDeviceProxyAdvanced");
-            if (obj) ((ULONG (WINAPI *)(void *))(*(void ***)obj)[2])(obj);
+            CHECK(fProxyAdv(L"urn:uuid:dev2", NULL, L"urn:uuid:loc2", NULL, &obj) == E_FAIL && obj == NULL,
+                  "WSDCreateDeviceProxyAdvanced(NULL addr -> E_FAIL)");
+            void *haddr = NULL;
+            CHECK(fHttpAddr && fHttpAddr(&haddr) == S_OK && haddr != NULL, "WSDCreateHttpAddress");
+            if (haddr) {
+                obj = NULL;
+                CHECK(fProxyAdv(L"urn:uuid:dev2", haddr, L"urn:uuid:loc2", NULL, &obj) == S_OK && obj != NULL,
+                      "WSDCreateDeviceProxyAdvanced(with addr)");
+                if (obj) ((ULONG (WINAPI *)(void *))(*(void ***)obj)[2])(obj);
+            }
 
             obj = NULL;
-            CHECK(fHttpTr(NULL, &obj) == S_OK && obj != NULL, "WSDCreateHttpTransport");
-            if (obj) ((ULONG (WINAPI *)(void *))(*(void ***)obj)[2])(obj);
+            CHECK(fHttpTr(NULL, &obj) == E_INVALIDARG && obj == NULL, "WSDCreateHttpTransport(NULL -> E_INVALIDARG, Win11 S149-OPEN-4)");
+            if (haddr) {
+                obj = NULL;
+                CHECK(fHttpTr(haddr, &obj) == S_OK && obj != NULL, "WSDCreateHttpTransport(with addr)");
+                if (obj) ((ULONG (WINAPI *)(void *))(*(void ***)obj)[2])(obj);
+                ((ULONG (WINAPI *)(void *))(*(void ***)haddr)[2])(haddr);
+            }
 
             obj = NULL;
             CHECK(fUdpTr(&obj) == S_OK && obj != NULL, "WSDCreateUdpTransport");
@@ -223,9 +245,11 @@ static void test_wsdapi_query(void)
                 fFree(flt);
             }
 
-            /* WSDGenerateFaultEx: >256 reasons (no artificial cap) + cyclic list rejection */
+            /* WSDGenerateFaultEx: >256 reasons (no artificial cap) + cyclic list + NULL Space/ppFault rejection */
             {
-                WSDXML_NAME_T_ cname = { NULL, L"Receiver" };
+                WSDXML_NS_T_ cns = { L"http://www.w3.org/2003/05/soap-envelope", L"soap", NULL, 0, 0 };
+                WSDXML_NAME_T_ cname_bad = { NULL, L"Receiver" };
+                WSDXML_NAME_T_ cname = { &cns, L"Receiver" };
                 WSD_LOC_STR_ els[300];
                 WSD_LOC_STR_LIST_ nodes[300];
                 for (int i = 0; i < 300; i++) {
@@ -235,6 +259,10 @@ static void test_wsdapi_query(void)
                     nodes[i].Next = (i + 1 < 300) ? &nodes[i + 1] : NULL;
                 }
                 WSD_SOAP_FAULT_T_ *bigf = NULL;
+                CHECK(fGenFaultEx(&cname_bad, NULL, &nodes[0], NULL, (void **)&bigf) == E_INVALIDARG && bigf == NULL,
+                      "WSDGenerateFaultEx(NULL Space -> E_INVALIDARG, Win11 S149-OPEN-12)");
+                CHECK(fGenFaultEx(&cname, NULL, &nodes[0], NULL, NULL) == E_INVALIDARG,
+                      "WSDGenerateFaultEx(NULL ppFault -> E_INVALIDARG, Win11 S149-OPEN-12)");
                 CHECK(fGenFaultEx(&cname, NULL, &nodes[0], NULL, (void **)&bigf) == S_OK && bigf != NULL,
                       "WSDGenerateFaultEx(300 reasons) succeeds");
                 if (bigf) {
@@ -265,8 +293,11 @@ static void test_wsdapi_query(void)
         CHECK(fCI && fCI(L"System", NULL, st) == E_NOTIMPL, "query CIState E_NOTIMPL");
         void *unk = NULL;
         CHECK(fIF && fIF(L"", NULL, &unk) == E_FAIL, "LoadIFilter empty -> E_FAIL (S145-OPEN-5)");
-        CHECK(fIF && fIF(L"C:\\missing_s145.bin", NULL, &unk) == E_FAIL, "LoadIFilter missing -> E_FAIL (S145-OPEN-5)");
-        CHECK(fIF && fIF(L"C:\\missing_s145.bin", NULL, NULL) == (HRESULT)0x80041703u, "LoadIFilter NULL out -> FILTER_E_ACCESS (S145-OPEN-5)");
+        CHECK(fIF && fIF(L"C:\\missing_s145.xyz", NULL, &unk) == E_FAIL, "LoadIFilter missing .xyz -> E_FAIL (S145-OPEN-5)");
+        CHECK(fIF && fIF(L"C:\\missing_s145.txt", NULL, NULL) == (HRESULT)0x80041703u, "LoadIFilter .txt NULL out -> FILTER_E_ACCESS (S145-OPEN-5)");
+        CHECK(fIF && fIF(L"C:\\missing_s149.bin", NULL, NULL) == E_POINTER, "LoadIFilter .bin NULL out -> E_POINTER (S149-OPEN-12)");
+        CHECK(fIF && fIF(L"C:\\missing_s149.bin", NULL, &unk) == S_OK && unk != NULL, "LoadIFilter .bin -> S_OK null filter (S149-OPEN-12)");
+        if (unk) ((ULONG (WINAPI *)(void *))(*(void ***)unk)[2])(unk);
         FreeLibrary(hq);
     }
 }
@@ -1171,8 +1202,8 @@ static void test_rasapi32(const WCHAR *tdir)
 
     typedef DWORD (WINAPI *pGetProps)(const WCHAR *, const WCHAR *, void *, DWORD *, BYTE *, DWORD *);
     typedef DWORD (WINAPI *pSetProps)(const WCHAR *, const WCHAR *, void *, DWORD, BYTE *, DWORD);
-    typedef DWORD (WINAPI *pRegNotif)(const WCHAR *, HANDLE, DWORD);
-    typedef DWORD (WINAPI *pUnregNotif)(const WCHAR *, HANDLE);
+    typedef DWORD (WINAPI *pRegNotif)(const WCHAR *, const WCHAR *, HANDLE, DWORD, void *, HANDLE *);
+    typedef DWORD (WINAPI *pUnregNotif)(HANDLE);
     pGetProps fGet = (pGetProps)(void *)GetProcAddress(hr, "RasGetEntryPropertiesW");
     pSetProps fSet = (pSetProps)(void *)GetProcAddress(hr, "RasSetEntryPropertiesW");
     pRegNotif fReg = (pRegNotif)(void *)GetProcAddress(hr, "RasRegisterEntryChangeNotification");
@@ -1229,11 +1260,12 @@ static void test_rasapi32(const WCHAR *tdir)
         CloseHandle(rf);
     }
 
-    /* #10: RasRegisterEntryChangeNotification (local write + external inotify) */
+    /* #10: RasRegisterEntryChangeNotification (@24) + Unregister (@4) (local write + external inotify) */
     WCHAR watch_pbk[MAX_PATH];
     _snwprintf(watch_pbk, MAX_PATH, L"%ls\\watch1440.pbk", tdir);
     HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
-    CHECK(fReg(watch_pbk, ev, 0) == 0, "RasRegisterEntryChangeNotification");
+    HANDLE hNotif = NULL;
+    CHECK(fReg(watch_pbk, NULL, ev, 0, NULL, &hNotif) == 0 && hNotif != NULL, "RasRegisterEntryChangeNotification");
     CHECK(WaitForSingleObject(ev, 50) == WAIT_TIMEOUT, "event initially unsignaled");
 
     /* Local write via RasSetEntryPropertiesW signals event */
@@ -1257,10 +1289,8 @@ static void test_rasapi32(const WCHAR *tdir)
     }
     CHECK(WaitForSingleObject(ev, 2000) == WAIT_OBJECT_0, "external modification signaled notification via inotify");
 
-    /* Unregister with different case still matches and stops notifications */
-    WCHAR watch_pbk_upper[MAX_PATH];
-    _snwprintf(watch_pbk_upper, MAX_PATH, L"%ls\\WATCH1440.PBK", tdir);
-    CHECK(fUnreg(watch_pbk_upper, ev) == 0, "RasUnregisterEntryChangeNotification (case-insensitive)");
+    /* Unregister by opaque notification handle stops notifications */
+    CHECK(fUnreg(hNotif) == 0, "RasUnregisterEntryChangeNotification");
     ResetEvent(ev);
     wcscpy(e.szLocalPhoneNumber, L"5551441");
     CHECK(fSet(watch_pbk, L"WatchEntry", &e, sizeof(e), NULL, 0) == 0, "post-unregister write");

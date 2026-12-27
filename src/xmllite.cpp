@@ -2617,32 +2617,57 @@ class XmlWriterObj final : public tt::Com<XmlWriterObj, IXmlWriter_> {
                (c >= 0xE000 && c <= 0xFFFD);
     }
 
-    HRESULT append_validated_u16(const char16_t *s, size_t n, bool escape_text)
+    static HRESULT validate_xml_u16(const char16_t *s, size_t n, bool escape_text, size_t *out_need)
+    {
+        size_t need = 0;
+        for (size_t i = 0; i < n; i++) {
+            char16_t c = s[i];
+            size_t add = 1u;
+            if (c >= 0xD800 && c <= 0xDBFF) {
+                if (i + 1 >= n || s[i + 1] < 0xDC00 || s[i + 1] > 0xDFFF)
+                    return WR_E_INVALIDSURROGATE_;
+                i++;
+                add = 2u;
+            } else if (c >= 0xDC00 && c <= 0xDFFF) {
+                return WR_E_INVALIDSURROGATE_;
+            } else if (!is_valid_xml_char_u16(c)) {
+                return WC_E_XMLCHARACTER_;
+            } else if (escape_text) {
+                if (c == '&' || c == '\r') add = 5u;
+                else if (c == '<' || c == '>') add = 4u;
+            }
+            if (!tt::checked_add(need, add, &need)) return E_OUTOFMEMORY_;
+        }
+        if (out_need) *out_need = need;
+        return S_OK;
+    }
+
+    HRESULT prepare_append_u16(size_t add_len)
+    {
+        size_t headroom = 128u + enc_name_.size();
+        size_t total = 0;
+        if (!tt::checked_add(out_buf_.size(), add_len, &total) ||
+            !tt::checked_add(total, headroom, &total) ||
+            !tt::try_str_reserve(out_buf_, total))
+            return E_OUTOFMEMORY_;
+        return S_OK;
+    }
+
+    void append_prevalidated_u16(const char16_t *s, size_t n)
     {
         for (size_t i = 0; i < n; i++) {
             char16_t c = s[i];
             if (c >= 0xD800 && c <= 0xDBFF) {
-                if (i + 1 >= n || s[i + 1] < 0xDC00 || s[i + 1] > 0xDFFF)
-                    return WR_E_INVALIDSURROGATE_;
                 out_buf_.push_back(c);
                 out_buf_.push_back(s[++i]);
                 continue;
             }
-            if (c >= 0xDC00 && c <= 0xDFFF)
-                return WR_E_INVALIDSURROGATE_;
-            if (!is_valid_xml_char_u16(c))
-                return WC_E_XMLCHARACTER_;
-            if (escape_text) {
-                if (c == '&') out_buf_.append(u"&amp;");
-                else if (c == '<') out_buf_.append(u"&lt;");
-                else if (c == '>') out_buf_.append(u"&gt;");
-                else if (c == '\r') out_buf_.append(u"&#xD;");
-                else out_buf_.push_back(c);
-            } else {
-                out_buf_.push_back(c);
-            }
+            if (c == '&') out_buf_.append(u"&amp;");
+            else if (c == '<') out_buf_.append(u"&lt;");
+            else if (c == '>') out_buf_.append(u"&gt;");
+            else if (c == '\r') out_buf_.append(u"&#xD;");
+            else out_buf_.push_back(c);
         }
-        return S_OK;
     }
 
     void maybe_emit_auto_xml_decl()
@@ -3394,10 +3419,16 @@ public:
         if (conformance_ == XMLCONF_Document && stack_.empty()) {
             for (char16_t c : s) if (!is_xml_ws(c)) return fail_action();
         }
+        size_t need = 0;
+        if (!s.empty()) {
+            if (HRESULT hr_v = validate_xml_u16(s.data(), s.size(), true, &need); FAILED(hr_v)) return hr_v;
+            if (HRESULT hr_r = prepare_append_u16(need); FAILED(hr_r)) return hr_r;
+        }
         close_start_tag_if_open();
         if (s.empty()) return S_OK;
         note_text();
-        return append_validated_u16(s.data(), s.size(), true);
+        append_prevalidated_u16(s.data(), s.size());
+        return S_OK;
     }
 
     HRESULT WINAPI WriteChars(const WCHAR *pwch, UINT cwch) override
@@ -3409,9 +3440,13 @@ public:
         if (conformance_ == XMLCONF_Document && stack_.empty()) {
             for (char16_t c : s) if (!is_xml_ws(c)) return fail_action();
         }
+        size_t need = 0;
+        if (HRESULT hr_v = validate_xml_u16(s.data(), s.size(), true, &need); FAILED(hr_v)) return hr_v;
+        if (HRESULT hr_res = prepare_append_u16(need); FAILED(hr_res)) return hr_res;
         close_start_tag_if_open();
         note_text();
-        return append_validated_u16(s.data(), s.size(), true);
+        append_prevalidated_u16(s.data(), s.size());
+        return S_OK;
     }
 
     HRESULT WINAPI WriteCData(const WCHAR *pwszText) override
@@ -3631,17 +3666,9 @@ public:
         std::u16string s;
         if (!read_guest_wstr_xl(pwszData, s)) return E_INVALIDARG_;
         if (s.empty()) return S_OK;
-        for (size_t i = 0; i < s.size(); i++) {
-            char16_t c = s[i];
-            if (c >= 0xD800 && c <= 0xDBFF) {
-                if (i + 1 >= s.size() || s[i + 1] < 0xDC00 || s[i + 1] > 0xDFFF) return WR_E_INVALIDSURROGATE_;
-                i++;
-            } else if (c >= 0xDC00 && c <= 0xDFFF) {
-                return WR_E_INVALIDSURROGATE_;
-            } else if (!is_valid_xml_char_u16(c)) {
-                return WC_E_XMLCHARACTER_;
-            }
-        }
+        size_t need = 0;
+        if (HRESULT hr_v = validate_xml_u16(s.data(), s.size(), false, &need); FAILED(hr_v)) return hr_v;
+        if (HRESULT hr_res = prepare_append_u16(need); FAILED(hr_res)) return hr_res;
         maybe_emit_auto_xml_decl();
         close_start_tag_if_open();
         note_text();
@@ -3655,10 +3682,14 @@ public:
         std::u16string s;
         if (HRESULT hr_r = read_counted_wstr_hr(pwch, cwch, s); FAILED(hr_r)) return hr_r;
         if (HRESULT hr_out = check_writable(); FAILED(hr_out)) return hr_out;
+        size_t need = 0;
+        if (HRESULT hr_v = validate_xml_u16(s.data(), s.size(), false, &need); FAILED(hr_v)) return hr_v;
+        if (HRESULT hr_res = prepare_append_u16(need); FAILED(hr_res)) return hr_res;
         maybe_emit_auto_xml_decl();
         close_start_tag_if_open();
         note_text();
-        return append_validated_u16(s.data(), s.size(), false);
+        out_buf_.append(s);
+        return S_OK;
     }
 
     HRESULT WINAPI WriteWhitespace(const WCHAR *pwszWhitespace) override

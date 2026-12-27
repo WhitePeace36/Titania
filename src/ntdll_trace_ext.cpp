@@ -1149,7 +1149,15 @@ extern NTSTATUS tt_alpc_cl_unregister_port(HANDLE port);
 NTSTATUS tt_alpc_cl_register_channel(void *chan, HANDLE port, void *buf, ULONG size,
                                      ULONG concurrency, ULONG attr_flags)
 {
+    constexpr NTSTATUS ST_CONFLICTING_ADDR_ = (NTSTATUS)0xC0000018u;
     if (!buf || size < 64u) return ST_INVALID_PARAMETER;
+    {
+        tt::ScopedLock l(g_alpc_cl_mu);
+        if ((port && g_alpc_cl_by_port.count((uintptr_t)port)) ||
+            (chan && g_alpc_cl_by_chan.count((uintptr_t)chan)) ||
+            g_alpc_cl_by_buf.count((uintptr_t)buf))
+            return ST_CONFLICTING_ADDR_;
+    }
     auto *raw_cl = new (std::nothrow) AlpcCompletionListObj();
     if (!raw_cl) return ST_NO_MEMORY;
     AlpcClRef cl(raw_cl);
@@ -1175,45 +1183,13 @@ NTSTATUS tt_alpc_cl_register_channel(void *chan, HANDLE port, void *buf, ULONG s
     hdr.AttributeSize = sizeof(ALPC_MSG_ATTR_HDR_);
     if (!tt_poke_copy(buf, &hdr, sizeof(hdr))) return ST_ACCESS_VIOLATION;
 
-    AlpcClRef old_port_cl, old_buf_cl, old_chan_cl;
     {
         tt::ScopedLock l(g_alpc_cl_mu);
-        if (port) {
-            auto pit = g_alpc_cl_by_port.find((uintptr_t)port);
-            if (pit != g_alpc_cl_by_port.end()) {
-                old_port_cl = pit->second;
-                auto bit = g_alpc_cl_by_buf.find((uintptr_t)old_port_cl->buffer);
-                if (bit != g_alpc_cl_by_buf.end() && bit->second == old_port_cl)
-                    g_alpc_cl_by_buf.erase(bit);
-                if (old_port_cl->chan) {
-                    auto cit = g_alpc_cl_by_chan.find((uintptr_t)old_port_cl->chan);
-                    if (cit != g_alpc_cl_by_chan.end() && cit->second == old_port_cl)
-                        g_alpc_cl_by_chan.erase(cit);
-                }
-            }
-        }
-        auto bit2 = g_alpc_cl_by_buf.find((uintptr_t)buf);
-        if (bit2 != g_alpc_cl_by_buf.end() && bit2->second->port != port) {
-            old_buf_cl = bit2->second;
-            auto pit2 = g_alpc_cl_by_port.find((uintptr_t)old_buf_cl->port);
-            if (pit2 != g_alpc_cl_by_port.end() && pit2->second == old_buf_cl)
-                g_alpc_cl_by_port.erase(pit2);
-            if (old_buf_cl->chan) {
-                auto cit2 = g_alpc_cl_by_chan.find((uintptr_t)old_buf_cl->chan);
-                if (cit2 != g_alpc_cl_by_chan.end() && cit2->second == old_buf_cl)
-                    g_alpc_cl_by_chan.erase(cit2);
-            }
-        }
-        if (chan) {
-            auto cit3 = g_alpc_cl_by_chan.find((uintptr_t)chan);
-            if (cit3 != g_alpc_cl_by_chan.end()) {
-                old_chan_cl = cit3->second;
-                auto bit3 = g_alpc_cl_by_buf.find((uintptr_t)old_chan_cl->buffer);
-                if (bit3 != g_alpc_cl_by_buf.end() && bit3->second == old_chan_cl)
-                    g_alpc_cl_by_buf.erase(bit3);
-            }
-            g_alpc_cl_by_chan[(uintptr_t)chan] = cl;
-        }
+        if ((port && g_alpc_cl_by_port.count((uintptr_t)port)) ||
+            (chan && g_alpc_cl_by_chan.count((uintptr_t)chan)) ||
+            g_alpc_cl_by_buf.count((uintptr_t)buf))
+            return ST_CONFLICTING_ADDR_;
+        if (chan) g_alpc_cl_by_chan[(uintptr_t)chan] = cl;
         if (port) g_alpc_cl_by_port[(uintptr_t)port] = cl;
         g_alpc_cl_by_buf[(uintptr_t)buf] = cl;
     }
@@ -1666,11 +1642,10 @@ static WINAPI NTSTATUS tt_TpSetPoolThreadCpuSets(void *pool, const ULONG *cpu_se
     return ST_SUCCESS;
 }
 static WINAPI void tt_TpSetPoolWorkerThreadIdleTimeout(void *pool, ULONG64 timeout) { (void)pool; (void)timeout; }
+extern ULONG tt_tp_timer_outstanding_callbacks(void *timer);
 static WINAPI ULONG tt_TpTimerOutstandingCallbackCount(void *timer)
 {
-    if (!timer) return 0;
-    API(pIsSet, "ntdll", TpIsTimerSet, BOOLEAN (WINAPI *TpIsTimerSet_t)(void *));
-    return (pIsSet && pIsSet(timer)) ? 1u : 0u;
+    return timer ? tt_tp_timer_outstanding_callbacks(timer) : 0u;
 }
 static WINAPI void tt_TpTrimPools(void) {}
 static WINAPI NTSTATUS tt_TpWorkOnBehalfSetTicket(void *inst, const ULONG64 *ticket)

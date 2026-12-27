@@ -538,13 +538,15 @@ static void test_books(void)
     CHECK(RasEnumEntriesW(NULL, all_book, names, &cb, &n) == 0 && n == 1, "not copied to the all-users phonebook: n %lu", n);
     RAS_FN(BOOL (WINAPI *)(LPCWSTR), RasIsPublicPhonebook);
     CHECK(RasIsPublicPhonebook && RasIsPublicPhonebook(all_book) && !RasIsPublicPhonebook(user_book), "public phonebook");
-    /* change notification registers (review L9: as before; it is never signalled) */
-    RAS_FN(DWORD (WINAPI *)(LPCWSTR, HANDLE, DWORD), RasRegisterEntryChangeNotification);
-    RAS_FN(DWORD (WINAPI *)(LPCWSTR, HANDLE), RasUnregisterEntryChangeNotification);
+    /* change notification registers (Win11 26100 @24 / @4 ABI, S150-OPEN-15) */
+    RAS_FN(DWORD (WINAPI *)(LPCWSTR, LPCWSTR, HANDLE, DWORD, void *, HANDLE *), RasRegisterEntryChangeNotification);
+    RAS_FN(DWORD (WINAPI *)(HANDLE), RasUnregisterEntryChangeNotification);
     HANDLE chg = CreateEventW(NULL, FALSE, FALSE, NULL);
-    CHECK(RasRegisterEntryChangeNotification && RasRegisterEntryChangeNotification(NULL, chg, 0) == 0 &&
-          RasUnregisterEntryChangeNotification(NULL, chg) == 0, "change notification");
-    CHECK((r = RasRegisterEntryChangeNotification(NULL, NULL, 0)) == ERROR_INVALID_PARAMETER, "change notification, no event: %lu", r);
+    HANDLE hNotif = NULL;
+    CHECK(RasRegisterEntryChangeNotification && RasRegisterEntryChangeNotification(NULL, NULL, chg, 0, NULL, &hNotif) == 0 &&
+          hNotif != NULL && RasUnregisterEntryChangeNotification(hNotif) == 0, "change notification");
+    CHECK((r = RasRegisterEntryChangeNotification(NULL, NULL, NULL, 0, NULL, &hNotif)) == ERROR_INVALID_PARAMETER, "change notification, no event: %lu", r);
+    CHECK((r = RasRegisterEntryChangeNotification(NULL, NULL, chg, 0, NULL, NULL)) == ERROR_INVALID_PARAMETER, "change notification, NULL out: %lu", r);
     CloseHandle(chg);
     CHECK((r = RasDeleteEntryW(NULL, L"TT User")) == 0, "delete from the user's: %lu", r);
 
