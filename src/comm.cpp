@@ -24,6 +24,7 @@
 #include "util/completing.h"
 #include "util/io_closed.h"
 #include "util/guest_probe.h"
+#include "util/peek_len.h"
 #include "util/poll_eintr.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -208,7 +209,7 @@ size_t ring_take(tt_comm *c, uint8_t *dst, size_t n, bool *fault = nullptr)
         }
     }
     c->head = cap ? (c->head + k) % cap : 0; c->count -= k;
-    if (c->count * 5 < cap * 4) c->rx80 = false;
+    if ((uint64_t)c->count * 5 < (uint64_t)cap * 4) c->rx80 = false;
     return k;
 }
 
@@ -229,7 +230,7 @@ void pull(tt_comm *c)
             if (c->kept.fNull && !tmp[i]) continue;   /* fNull: null bytes are discarded */
             c->ring[(c->head + c->count) % cap] = tmp[i]; c->count++;
         }
-        if (!c->rx80 && c->count * 5 >= cap * 4) { c->rx80 = true; ev |= EV_RX80FULL; }
+        if (!c->rx80 && (uint64_t)c->count * 5 >= (uint64_t)cap * 4) { c->rx80 = true; ev |= EV_RX80FULL; }
         record(c, ev);
     }
 }
@@ -1254,11 +1255,29 @@ int port_name(const WCHAR *name, WCHAR *val)
     val[i] = 0;
     return n;
 }
+bool read_comm_wstr(const WCHAR *p, std::u16string &out)
+{
+    out.clear();
+    size_t len = 0;
+    if (!p || !tt_peek_len(p, &len)) return false;
+    if (!tt_probe_try_resize_str(out, len)) return false;
+    if (len && !tt_probe_peek_copy(&out[0], p, len * sizeof(WCHAR))) { out.clear(); return false; }
+    return true;
+}
+bool read_comm_astr(const char *p, std::string &out)
+{
+    out.clear();
+    size_t len = 0;
+    if (!p || !tt_peek_len(p, &len)) return false;
+    if (!tt_probe_try_resize_str(out, len)) return false;
+    if (len && !tt_probe_peek_copy(&out[0], p, len)) { out.clear(); return false; }
+    return true;
+}
 }
 static WINAPI BOOL tt_GetDefaultCommConfigW(const WCHAR *name, COMMCONFIG_ *cc, DWORD *size)
 {
     std::u16string nbuf;
-    if (!size || !cc || !tt_mem_writable(size, sizeof *size) || !tt_read_guest_wstr(name, nbuf, 260) || nbuf.empty()) {
+    if (!size || !cc || !tt_mem_writable(size, sizeof *size) || !read_comm_wstr(name, nbuf) || nbuf.empty()) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
     }
     WCHAR val[8];
@@ -1286,7 +1305,7 @@ static WINAPI BOOL tt_SetDefaultCommConfigW(const WCHAR *name, const COMMCONFIG_
     if (!cc || size < sizeof *cc) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!tt_mem_readable(cc, sizeof *cc)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     std::u16string nbuf;
-    if (!tt_read_guest_wstr(name, nbuf, 260) || !port_name((const WCHAR *)nbuf.c_str(), val)) {
+    if (!read_comm_wstr(name, nbuf) || !port_name((const WCHAR *)nbuf.c_str(), val)) {
         tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE;
     }
     const DCB_ &d = cc->dcb;
@@ -1300,8 +1319,10 @@ static WINAPI BOOL tt_SetDefaultCommConfigW(const WCHAR *name, const COMMCONFIG_
 static WINAPI BOOL tt_GetDefaultCommConfigA(const char *name, COMMCONFIG_ *cc, DWORD *size)
 {
     std::string aname;
-    if (!tt_read_guest_astr(name, aname, 260)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!read_comm_astr(name, aname)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (aname.size() > (size_t)INT_MAX - 1) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     WCHAR *w = tt_acp2w(aname.c_str(), -1);
+    if (!w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     BOOL ok = tt_GetDefaultCommConfigW(w, cc, size);
     free(w);
     return ok;
@@ -1309,8 +1330,10 @@ static WINAPI BOOL tt_GetDefaultCommConfigA(const char *name, COMMCONFIG_ *cc, D
 static WINAPI BOOL tt_SetDefaultCommConfigA(const char *name, const COMMCONFIG_ *cc, DWORD size)
 {
     std::string aname;
-    if (!tt_read_guest_astr(name, aname, 260)) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
+    if (!read_comm_astr(name, aname)) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
+    if (aname.size() > (size_t)INT_MAX - 1) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     WCHAR *w = tt_acp2w(aname.c_str(), -1);
+    if (!w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     BOOL ok = tt_SetDefaultCommConfigW(w, cc, size);
     free(w);
     return ok;
@@ -1433,6 +1456,7 @@ bool parse_new(parser &s, DCB_ &d, COMMTIMEOUTS_ *to, bool *to_set)
 bool build_dcb(const char *str, DCB_ *out, COMMTIMEOUTS_ *tout)
 {
     parser s = { str };
+    if (!*s.p) return true;   /* Win11 26100 (S133-RP-02): empty string succeeds leaving DCB/timeouts/LastError untouched */
     if (!strncasecmp(s.p, "COM", 3)) {   /* "COMn:" (any name but COM0) */
         const char *colon = strchr(s.p, ':');
         if (!colon) return false;
@@ -1486,7 +1510,7 @@ static WINAPI BOOL tt_BuildCommDCBAndTimeoutsA(const char *str, DCB_ *d, COMMTIM
 {
     std::string s;
     if (!d || !tt_mem_writable(d, sizeof *d) || (to && !tt_mem_writable(to, sizeof *to)) ||
-        !tt_read_guest_astr(str, s, 4096)) {
+        !read_comm_astr(str, s)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
     }
     if (!build_dcb(s.c_str(), d, to)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -1496,9 +1520,10 @@ static WINAPI BOOL tt_BuildCommDCBAndTimeoutsW(const WCHAR *str, DCB_ *d, COMMTI
 {
     std::u16string ws;
     if (!d || !tt_mem_writable(d, sizeof *d) || (to && !tt_mem_writable(to, sizeof *to)) ||
-        !tt_read_guest_wstr(str, ws, 4096)) {
+        !read_comm_wstr(str, ws)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
     }
+    if (ws.size() > (size_t)INT_MAX - 1) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     char *a = tt_w2u((const WCHAR *)ws.c_str(), -1);
     BOOL ok = a && build_dcb(a, d, to);
     free(a);

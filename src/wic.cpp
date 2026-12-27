@@ -2333,13 +2333,14 @@ public:
     }
     HRESULT WINAPI CreateBitmapFromSource(IWICBitmapSource_ *s, DWORD opt, IWICBitmap_ **b) override
     {
-        if (!tt_probe_com_iface(s, 8, true) || !b) return E_INVALIDARG;
+        if (!tt_probe_com_iface(s, 8, true) || !b || !tt_mem_writable(b, sizeof(*b))) return E_INVALIDARG;
+        *b = nullptr;
         if (opt == 0 /* WICBitmapNoCache */) {
             IWICBitmap_ *bm = nullptr;
             HRESULT qhr;
-            { GUID iid_bmp = IID_IWICBitmap; tt::AppCall app; qhr = s->QueryInterface(iid_bmp, (void **)&bm); }
+            { GUID iid_bmp = IID_IWICBitmap; asm volatile("" : "+m"(iid_bmp)); tt::AppCall app; qhr = s->QueryInterface(iid_bmp, (void **)&bm); }
             if (SUCCEEDED(qhr) && bm) {
-                *b = bm;
+                if (!tt_poke(b, bm)) { tt::com_release_safe(bm); return E_INVALIDARG; }
                 return S_OK;
             }
             return E_NOTIMPL;

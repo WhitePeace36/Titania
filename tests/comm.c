@@ -626,8 +626,10 @@ static void test_build(void)
     DCB d;
     SetLastError(0xdeadbeef);
     CHECK(!BuildCommDCBA(NULL, &d) && GetLastError() == ERROR_INVALID_PARAMETER);
+    /* Win11 26100 (S133-RP-02): empty string succeeds with LastError and DCB untouched */
+    DCB d0; memset(&d, 0x5A, sizeof d); d.BaudRate = 777; d0 = d;
     SetLastError(0xdeadbeef);
-    CHECK(!BuildCommDCBA("", &d) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(BuildCommDCBA("", &d) && GetLastError() == 0xdeadbeef && memcmp(&d, &d0, sizeof d) == 0);
     /* without a timeouts pointer "to=" still parses */
     memset(&d, 0, sizeof d);
     CHECK(BuildCommDCBA("baud=1200 to=on", &d) && d.BaudRate == 1200);

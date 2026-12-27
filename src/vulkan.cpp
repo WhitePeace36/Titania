@@ -577,16 +577,21 @@ static int vk_pd_pref_rank(VkInstance instance, VkPhysicalDevice pd, const tt_gp
         auto edep = (PFN_vkEnumerateDeviceExtensionProperties)gipa(instance, "vkEnumerateDeviceExtensionProperties");
         if (gp2 && edep) {
             uint32_t ne = 0;
-            if (edep(pd, NULL, &ne, NULL) == VK_SUCCESS && ne > 0 && ne < 4096) {
-                std::vector<VkExtensionProperties> exts(ne);
-                if (edep(pd, NULL, &ne, exts.data()) == VK_SUCCESS) {
-                    for (uint32_t i = 0; i < ne && i < exts.size(); i++) {
-                        if (!strcmp(exts[i].extensionName, VK_EXT_PCI_BUS_INFO_EXTENSION_NAME)) {
-                            VkPhysicalDeviceProperties2 p2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &pci };
-                            gp2(pd, &p2);
-                            props = p2.properties;
-                            have_pci = true;
-                            break;
+            if (edep(pd, NULL, &ne, NULL) == VK_SUCCESS && ne > 0) {
+                size_t ext_bytes = 0;
+                if (tt::checked_mul((size_t)ne, sizeof(VkExtensionProperties), &ext_bytes)) {
+                    std::unique_ptr<VkExtensionProperties[]> exts(new (std::nothrow) VkExtensionProperties[ne]);
+                    uint32_t cap = ne;
+                    VkResult er = exts ? edep(pd, NULL, &ne, exts.get()) : VK_ERROR_OUT_OF_HOST_MEMORY;
+                    if (exts && (er == VK_SUCCESS || er == VK_INCOMPLETE)) {
+                        for (uint32_t i = 0; i < ne && i < cap; i++) {
+                            if (!strcmp(exts[i].extensionName, VK_EXT_PCI_BUS_INFO_EXTENSION_NAME)) {
+                                VkPhysicalDeviceProperties2 p2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &pci };
+                                gp2(pd, &p2);
+                                props = p2.properties;
+                                have_pci = true;
+                                break;
+                            }
                         }
                     }
                 }
@@ -6170,8 +6175,8 @@ static __attribute__((noinline, cold)) VkResult wsi_unseen_present(VkQueue q, co
     if (!tt::checked_mul((size_t)n, sizeof(VkSwapchainKHR), &sc_bytes) ||
         !tt::checked_mul((size_t)pti_copy.swapchainCount, sizeof(VkPresentTimingInfoEXT), &ti_bytes))
         return VK_ERROR_OUT_OF_HOST_MEMORY;
-    tt::guest_array<VkSwapchainKHR, 64> scs(n);
-    tt::guest_array<VkPresentTimingInfoEXT, 64> tinfos(pti_copy.swapchainCount);
+    tt::guest_array<VkSwapchainKHR, 8> scs(n);
+    tt::guest_array<VkPresentTimingInfoEXT, 8> tinfos(pti_copy.swapchainCount);
     if ((n && (!scs.p || !scs.read(pi_copy.pSwapchains, n))) ||
         !tinfos.p || !tinfos.read(pti_copy.pTimingInfos, pti_copy.swapchainCount))
         return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -7339,8 +7344,8 @@ static __attribute__((noinline, cold)) VkResult remote_queue_present(VkQueue q, 
                  !tt::checked_mul((size_t)nsc, sizeof(uint32_t), &idx_bytes))) ||
         (pi_copy.waitSemaphoreCount && !tt::checked_mul((size_t)pi_copy.waitSemaphoreCount, sizeof(VkSemaphore), &wait_bytes)))
         return VK_ERROR_OUT_OF_HOST_MEMORY;
-    tt::guest_array<VkSwapchainKHR, 64> scs_arr(nsc);
-    tt::guest_array<uint32_t, 64> idxs_arr(nsc);
+    tt::guest_array<VkSwapchainKHR, 8> scs_arr(nsc);
+    tt::guest_array<uint32_t, 8> idxs_arr(nsc);
     tt::guest_array<VkSemaphore, 16> waits_arr(pi_copy.waitSemaphoreCount);
     if ((nsc && (!scs_arr.p || !idxs_arr.p)) || (pi_copy.waitSemaphoreCount && !waits_arr.p))
         return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -7361,11 +7366,11 @@ static __attribute__((noinline, cold)) VkResult remote_queue_present(VkQueue q, 
             return VK_ERROR_OUT_OF_HOST_MEMORY;
     }
     /* Snapshot all per-swapchain pNext inputs BEFORE taking any rswap_ref (H13G-7). */
-    tt::guest_array<VkFence, 64> pf_fences(nsc); uint32_t pf_count = 0;
-    tt::guest_array<VkPresentModeKHR, 64> pm_modes(nsc); uint32_t pm_count = 0;
-    tt::guest_array<uint64_t, 64> pid1_ids(nsc); uint32_t pid1_count = 0;
-    tt::guest_array<uint64_t, 64> pid2_ids(nsc); uint32_t pid2_count = 0;
-    tt::guest_array<VkPresentTimingInfoEXT, 64> pti_infos(nsc); uint32_t pti_count = 0;
+    tt::guest_array<VkFence, 8> pf_fences(nsc); uint32_t pf_count = 0;
+    tt::guest_array<VkPresentModeKHR, 8> pm_modes(nsc); uint32_t pm_count = 0;
+    tt::guest_array<uint64_t, 8> pid1_ids(nsc); uint32_t pid1_count = 0;
+    tt::guest_array<uint64_t, 8> pid2_ids(nsc); uint32_t pid2_count = 0;
+    tt::guest_array<VkPresentTimingInfoEXT, 8> pti_infos(nsc); uint32_t pti_count = 0;
     if (nsc && (!pf_fences.p || !pm_modes.p || !pid1_ids.p || !pid2_ids.p || !pti_infos.p))
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     int pdepth = 0;
@@ -7486,7 +7491,7 @@ static __attribute__((noinline, cold)) VkResult remote_queue_present(VkQueue q, 
         if (!cpu_wait && sync_file.fd >= 0 && poll(&sp, 1, 0) == 0) first->st_pending++;
     }
     VkResult worst = VK_SUCCESS;
-    tt::guest_array<VkResult, 64> results_local_arr(nsc);
+    tt::guest_array<VkResult, 8> results_local_arr(nsc);
     if (nsc && !results_local_arr.p) { drop_rs(); return VK_ERROR_OUT_OF_HOST_MEMORY; }
     VkResult *results_local = results_local_arr.p;
     if (nsc) memset(results_local, 0, (size_t)nsc * sizeof(VkResult));
@@ -7599,15 +7604,16 @@ static __attribute__((noinline, cold)) VkResult remote_queue_present(VkQueue q, 
     }
     drop_rs();   /* release all rswap_ref before slice_present_chain/local_queue_present (H13G-7) */
     if (!local_sc.empty()) {   /* the semaphores were waited for above */
-        std::vector<VkResult> lr(local_sc.size());
+        tt::guest_array<VkResult, 8> lr_arr(local_sc.size());
         present_chain chain;   /* their entries of the per-swapchain structures (ids, fences, modes, timings, regions) */
-        if (!slice_present_chain(pi_safe.pNext, local_pos, &chain)) {
+        if (!lr_arr.p || !slice_present_chain(pi_safe.pNext, local_pos, &chain)) {
             for (size_t k = 0; k < local_pos.size(); k++) results_local[local_pos[k]] = VK_ERROR_OUT_OF_HOST_MEMORY;
             if (worst >= 0) worst = VK_ERROR_OUT_OF_HOST_MEMORY;
         } else {
-            VkPresentInfoKHR p = { VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, chain.head, 0, NULL, (uint32_t)local_sc.size(), local_sc.data(), local_idx.data(), lr.data() };
+            memset(lr_arr.p, 0, local_sc.size() * sizeof(VkResult));
+            VkPresentInfoKHR p = { VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, chain.head, 0, NULL, (uint32_t)local_sc.size(), local_sc.data(), local_idx.data(), lr_arr.p };
             VkResult r2 = local_queue_present(q, &p, &p);
-            for (size_t k = 0; k < lr.size(); k++) results_local[local_pos[k]] = lr[k];
+            for (size_t k = 0; k < local_sc.size(); k++) results_local[local_pos[k]] = lr_arr.p[k];
             if (r2 < 0 || (worst == VK_SUCCESS && r2 != VK_SUCCESS)) worst = r2;
         }
     }
@@ -8873,6 +8879,8 @@ int tt_xp_test(HWND hwnd, int what)
             if (rfd2 >= 0) close(rfd2);
             if (mr == VK_SUCCESS && mixed_res[0] == VK_SUCCESS && mixed_res[1] == VK_SUCCESS &&
                 br == VK_SUCCESS && big_res[0] == VK_SUCCESS &&
+                big_res[1] == VK_SUCCESS && big_res[2] == VK_SUCCESS &&
+                big_res[3] == VK_SUCCESS && big_res[4] == VK_SUCCESS && big_res[5] == VK_SUCCESS &&
                 local_called && idle_in_local &&
                 rn == (ssize_t)sizeof got && got.op == XP_PRESENT &&
                 rn2 == (ssize_t)sizeof got2 && got2.op == XP_PRESENT)

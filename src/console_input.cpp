@@ -54,12 +54,22 @@ extern void tt_sio_on_unlink(tt_sio_on *s);    /* iocp.cpp */
 /* the error of console I/O (ReadConsole*, WriteConsole) on a handle that is no console: Windows hands the request
  * to the handle's device, a pipe refuses it (ERROR_INVALID_FUNCTION), a file fails with file_err (ReadConsole:
  * ERROR_INVALID_PARAMETER, WriteConsole: ERROR_INVALID_HANDLE); anything else is no console handle */
+static bool is_null_dev(const struct stat &st)
+{
+    if (!S_ISCHR(st.st_mode)) return false;
+    static const dev_t null_rdev = []() -> dev_t {
+        struct stat ns;
+        return stat("/dev/null", &ns) == 0 && S_ISCHR(ns.st_mode) ? ns.st_rdev : (dev_t)-1;
+    }();
+    return null_rdev != (dev_t)-1 && st.st_rdev == null_rdev;
+}
+
 DWORD tt_console_io_error(HANDLE h, DWORD file_err)
 {
     tt::Ref o = tt::handle(h, TT_OBJ_FILE);
     struct stat st;
     if (!o || o->u.file.fd < 0 || fstat(o->u.file.fd, &st)) return o && o->u.file.pipe ? ERROR_INVALID_FUNCTION : ERROR_INVALID_HANDLE;
-    if (o->u.file.pipe || S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode)) return ERROR_INVALID_FUNCTION;
+    if (o->u.file.pipe || S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode) || is_null_dev(st)) return ERROR_INVALID_FUNCTION;
     return S_ISREG(st.st_mode) || S_ISDIR(st.st_mode) ? file_err : ERROR_INVALID_HANDLE;
 }
 

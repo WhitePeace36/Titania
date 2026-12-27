@@ -20,6 +20,7 @@
 #include "util/poll_eintr.h"
 #include "util/str_conv.h"
 #include "util/fd_io.h"
+#include "util/guest_array.h"
 #include "util/guest_probe.h"
 #include "util/sa_copy.h"
 #include "util/mb_tail.h"
@@ -63,8 +64,6 @@ constexpr int CSB_KIND = TT_CSB_KIND;
 const DWORD default_colors[16] = { 0x000000, 0x800000, 0x008000, 0x808000, 0x000080, 0x800080, 0x008080, 0xc0c0c0,
                                    0x808080, 0xff0000, 0x00ff00, 0xffff00, 0x0000ff, 0xff00ff, 0x00ffff, 0xffffff };
 
-constexpr size_t MAX_CONSOLE_CELLS = 4u * 1024u * 1024u;
-
 using Cell = tt_console_cell;
 int rests;               /* atomic: how many buffers have Buffer::rest */
 struct Buffer {
@@ -98,14 +97,17 @@ struct Buffer {
     }
     bool shm_ensure_cells(size_t total, bool grow_fd)
     {
-        if (!sess || !sess->shm || !total || total > MAX_CONSOLE_CELLS) return false;
+        if (!sess || !sess->shm || !total) return false;
         if (total <= TT_CONSOLE_SHM_CELLS) {
             if (shm_map) { munmap(shm_map, shm_map_bytes); shm_map = nullptr; shm_map_bytes = 0; }
             if (!shm_backed) { free(cells); shm_backed = true; }
             cells = sess->shm->cells;
             return true;
         }
-        const size_t need = offsetof(tt_console_shm, cells) + total * sizeof(Cell);
+        size_t cells_bytes = 0, need = 0;
+        if (!tt::checked_mul(total, sizeof(Cell), &cells_bytes) ||
+            !tt::checked_add(offsetof(tt_console_shm, cells), cells_bytes, &need) ||
+            need > (size_t)INT64_MAX) return false;
         struct stat st;
         if (fstat(sess->fd, &st) != 0) return false;
         if ((size_t)st.st_size < need) {
@@ -124,9 +126,11 @@ struct Buffer {
     }
     bool resize(int nw, int nh)
     {
-        if (nw <= 0 || nh <= 0 || nw > 32767 || nh > 32767 || (uint64_t)nw * (uint64_t)nh > MAX_CONSOLE_CELLS) return false;
-        size_t total = (size_t)nw * (size_t)nh;
-        Cell *n = (Cell *)malloc(total * sizeof(Cell));
+        if (nw <= 0 || nh <= 0 || nw > 32767 || nh > 32767) return false;
+        size_t total = 0, bytes = 0;
+        if (!tt::checked_mul((size_t)nw, (size_t)nh, &total) ||
+            !tt::checked_mul(total, sizeof(Cell), &bytes)) return false;
+        Cell *n = (Cell *)malloc(bytes);
         if (!n) return false;
         for (size_t i = 0; i < total; i++) n[i] = Cell{ ' ', attr };
         for (int y = 0; y < h && y < nh; y++) for (int x = 0; x < w && x < nw; x++) n[(size_t)y * nw + x] = at(x, y);
@@ -239,8 +243,9 @@ static void shm_pull(Buffer *b)
     tt_console_shm *shm = b->sess->shm;
     const uint32_t dims = __atomic_load_n(&shm->dims, __ATOMIC_ACQUIRE);
     const int sw = (int)(dims & 0xFFFFu), sh = (int)(dims >> 16);
-    if (sw > 0 && sh > 0 && sw <= 32767 && sh <= 32767 && (uint64_t)sw * (uint64_t)sh <= MAX_CONSOLE_CELLS &&
-        b->shm_ensure_cells((size_t)sw * (size_t)sh, false)) {
+    size_t total = 0;
+    if (sw > 0 && sh > 0 && sw <= 32767 && sh <= 32767 && tt::checked_mul((size_t)sw, (size_t)sh, &total) &&
+        b->shm_ensure_cells(total, false)) {
         b->w = sw; b->h = sh;
         b->top = shm->top % b->h;
         if (b->top < 0) b->top = 0;
@@ -610,11 +615,12 @@ bool query_cursor(int fd, int *x, int *y)
 
 Buffer *new_buffer(int w, int h)
 {
-    if (w <= 0 || h <= 0 || (uint64_t)w * (uint64_t)h > MAX_CONSOLE_CELLS) { w = 80; h = 25; }
-    size_t total = (size_t)w * (size_t)h;
+    if (w <= 0 || h <= 0 || w > 32767 || h > 32767) { w = 80; h = 25; }
+    size_t total = 0, bytes = 0;
+    if (!tt::checked_mul((size_t)w, (size_t)h, &total) || !tt::checked_mul(total, sizeof(Cell), &bytes)) return nullptr;
     Buffer *b = new (std::nothrow) Buffer;
     if (!b) return nullptr;
-    b->cells = (Cell *)malloc(total * sizeof(Cell));
+    b->cells = (Cell *)malloc(bytes);
     if (!b->cells) { delete b; return nullptr; }
     memcpy(b->colors, default_colors, sizeof b->colors);
     for (size_t i = 0; i < total; i++) b->cells[i] = Cell{ ' ', b->attr };
@@ -633,7 +639,7 @@ static void sync_winch(Buffer *b)
     struct winsize ws = {};
     if (ioctl(b->fd, TIOCGWINSZ, &ws) || !ws.ws_col || !ws.ws_row) return;
     int nw = ws.ws_col, nh = ws.ws_row;
-    if (nw > 32767 || nh > 32767 || (uint64_t)nw * (uint64_t)nh > MAX_CONSOLE_CELLS) return;
+    if (nw > 32767 || nh > 32767) return;
     int old_ww = b->window.Right - b->window.Left + 1;
     int old_wh = b->window.Bottom - b->window.Top + 1;
     if (nw == old_ww && nh == old_wh) return;
@@ -665,13 +671,13 @@ Buffer *primary(int fd)
         if (tt_spawn_console_info(&sflags, &pw, &ph) && (sflags & TT_SCON_PSEUDOCONSOLE) && pw > 0 && ph > 0) {
             w = pw; h = ph;
         } else if (fd >= 0 && !ioctl(fd, TIOCGWINSZ, &ws) && ws.ws_col && ws.ws_row &&
-                   ws.ws_col <= 32767 && ws.ws_row <= 32767 && (uint64_t)ws.ws_col * (uint64_t)ws.ws_row <= MAX_CONSOLE_CELLS) {
+                   ws.ws_col <= 32767 && ws.ws_row <= 32767) {
             w = ws.ws_col; h = ws.ws_row;
         }
         tt_console_sess *s = ensure_sess_locked(w, h);
         const uint32_t sdims = (s && s->shm) ? __atomic_load_n(&s->shm->dims, __ATOMIC_ACQUIRE) : 0;
         const int sw = (int)(sdims & 0xFFFFu), sh = (int)(sdims >> 16);
-        if (s && s->shm && sw > 0 && sh > 0 && sw <= 32767 && sh <= 32767 && (uint64_t)sw * (uint64_t)sh <= MAX_CONSOLE_CELLS) {
+        if (s && s->shm && sw > 0 && sh > 0 && sw <= 32767 && sh <= 32767) {
             primary_buf = new (std::nothrow) Buffer;
             if (!primary_buf) return nullptr;
             primary_buf->primary = true;
@@ -1242,7 +1248,7 @@ struct AnsiBuf {
     AnsiBuf(const AnsiBuf &) = delete;
     AnsiBuf &operator=(const AnsiBuf &) = delete;
 };
-/* non-throwing ANSI -> UTF-16 conversion; chunks at INT_MAX-1 so tt_mb_to_utf16 int args never overflow */
+/* non-throwing ANSI -> UTF-16 conversion in <= 2048 B chunks with overflow-checked fallible allocation */
 bool from_ansi_safe(const char *s, size_t n, AnsiBuf *out, unsigned cp = tt_console_cp(true))
 {
     out->data = nullptr; out->len = 0;
@@ -1255,17 +1261,18 @@ bool from_ansi_safe(const char *s, size_t n, AnsiBuf *out, unsigned cp = tt_cons
     size_t pos = 0, wlen = 0;
     while (pos < n) {
         size_t chunk = n - pos;
-        if (chunk > (size_t)INT_MAX - 1u) {
-            chunk = (size_t)INT_MAX - 1u;
+        if (chunk > 2048u) {
+            chunk = 2048u;
             size_t tail = tt_mb_tail(cp, s + pos, chunk);
             if (tail < chunk) chunk -= tail;
         }
-        size_t rem = wcap - wlen;
+        size_t rem = (wcap - 1u) - wlen;
         int out_cap = rem > (size_t)INT_MAX ? INT_MAX : (int)rem;
         int k = tt_mb_to_utf16(cp, s + pos, (int)chunk, w + wlen, out_cap);
         if (k > 0) wlen += (size_t)k;
         pos += chunk;
     }
+    w[wlen] = 0;
     out->data = w;
     out->len = wlen;
     return true;
@@ -1937,9 +1944,10 @@ static BOOL scroll(HANDLE h, const SMALL_RECT_ *src, const SMALL_RECT_ *clip, CO
     if (c.Bottom >= b->h) c.Bottom = (short)(b->h - 1);
     WCHAR fch = wide ? fill_in.Char.U : from_ansi_char(fill_in.Char.A);
     Cell f{ fch, fill_in.Attributes };
-    size_t total = (size_t)b->w * (size_t)b->h;
-    if (total > MAX_CONSOLE_CELLS) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    Cell *copy = (Cell *)malloc(total * sizeof(Cell));
+    size_t total = 0, bytes = 0;
+    if (!tt::checked_mul((size_t)b->w, (size_t)b->h, &total) ||
+        !tt::checked_mul(total, sizeof(Cell), &bytes)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    Cell *copy = (Cell *)malloc(bytes);
     if (!copy) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     for (int y = 0; y < b->h; y++) for (int x = 0; x < b->w; x++) copy[(size_t)y * b->w + x] = b->at(x, y);
     auto in = [](const SMALL_RECT_ &r, int x, int y) { return x >= r.Left && x <= r.Right && y >= r.Top && y <= r.Bottom; };
@@ -2127,28 +2135,28 @@ static WINAPI DWORD tt_GetLargestConsoleWindowSize(HANDLE h)
 
 /* ---- titles: OSC 0 on the terminal ---- */
 static bool title_inited = false;
-static void ensure_title_inited();
+[[gnu::noinline]] static void ensure_title_inited();
 static WINAPI BOOL tt_SetConsoleTitleW(const WCHAR *t)
 {
     if (!tt_console_attached()) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     size_t n = 0;
     if (!t || !tt_safe_wcsnlen(t, 65536, &n)) { tt_set_last_error(12 /* ERROR_INVALID_ACCESS */); return FALSE; }   /* (sweep125) */
     if (n >= 1024) n = 1023;
-    WCHAR copy[1024];
-    memcpy(copy, t, n * sizeof(WCHAR));
-    copy[n] = 0;
+    tt::guest_array<WCHAR, 128> copy(n + 1);
+    if (!copy.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    if (n && !tt_peek_copy(copy.p, t, n * sizeof(WCHAR))) { tt_set_last_error(12 /* ERROR_INVALID_ACCESS */); return FALSE; }
+    copy.p[n] = 0;
     ensure_title_inited();
+    size_t cn = 0;
     {
         tt::ScopedLock l(lock);
-        memcpy(title, copy, (n + 1) * sizeof(WCHAR));
+        memcpy(title, copy.p, (n + 1) * sizeof(WCHAR));
+        for (size_t i = 0; i < n; i++) if (copy.p[i] >= 0x20) copy.p[cn++] = copy.p[i];
         if (pcon_out_fd() >= 0) {
             std::string out;
             bool first = pcon_ensure_init(out);
             out += "\033]0;";
-            WCHAR clean[1024];
-            size_t cn = 0;
-            for (size_t i = 0; i < n; i++) if (copy[i] >= 0x20) clean[cn++] = copy[i];
-            out += tt_u16_to_utf8(clean, cn);
+            out += tt_u16_to_utf8(copy.p, cn);
             out += "\007";
             if (first) out += "\033[?25h";
             pcon_write(out);
@@ -2158,10 +2166,7 @@ static WINAPI BOOL tt_SetConsoleTitleW(const WCHAR *t)
     int fd = isatty(1) ? 1 : isatty(2) ? 2 : -1;
     if (fd >= 0) {
         std::string out = "\033]0;";
-        WCHAR clean[1024];
-        size_t cn = 0;
-        for (size_t i = 0; i < n; i++) if (copy[i] >= 0x20) clean[cn++] = copy[i];
-        out += tt_u16_to_utf8(clean, cn);
+        out += tt_u16_to_utf8(copy.p, cn);
         out += "\007";
         size_t off = 0;
         while (off < out.size()) {
@@ -2179,17 +2184,16 @@ static WINAPI BOOL tt_SetConsoleTitleA(const char *t)
     if (!t || !tt_safe_strnlen(t, 1, 65536, &len)) { tt_set_last_error(12 /* ERROR_INVALID_ACCESS */); return FALSE; }   /* sweep148 con3.SetConsoleTitleA.* */
     AnsiBuf w;
     if (!from_ansi_safe(t, len, &w)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    WCHAR copy[1024];
-    size_t n = w.len < 1023 ? w.len : 1023;
-    if (n) memcpy(copy, w.data, n * sizeof(WCHAR));
-    copy[n] = 0;
-    return tt_SetConsoleTitleW(copy);
+    if (w.data && w.len > 1023) w.data[1023] = 0;
+    return tt_SetConsoleTitleW(w.data ? w.data : (const WCHAR *)u"");
 }
 /* the title starts as STARTUPINFO.lpTitle (PEB WindowTitle, even if empty), else the program's path */
-static void ensure_title_inited()
+[[gnu::noinline]] static void ensure_title_inited()
 {
     if (__atomic_load_n(&title_inited, __ATOMIC_ACQUIRE)) return;
-    WCHAR tmp[1024] = {};
+    std::unique_ptr<WCHAR[]> tmp_buf(new (std::nothrow) WCHAR[1024]());
+    if (!tmp_buf) return;
+    WCHAR *tmp = tmp_buf.get();
     bool from_peb = false;
     uint8_t *teb = tt_thread_has_teb() ? tt_teb() : nullptr;
     void *peb_v = nullptr;
@@ -2624,7 +2628,7 @@ tt_object *tt_console_obj_import_meta(uint32_t kind, int fd, uint64_t meta)
         if (!is_primary) {
             int bw = (int)((meta >> 1) & 0xFFFFu);
             int bh = (int)((meta >> 17) & 0xFFFFu);
-            if (bw <= 0 || bh <= 0 || (uint64_t)bw * (uint64_t)bh > MAX_CONSOLE_CELLS) { bw = 80; bh = 25; }
+            if (bw <= 0 || bh <= 0 || bw > 32767 || bh > 32767) { bw = 80; bh = 25; }
             Buffer *b = new_buffer(bw, bh);
             if (!b) { tt_object_release(o); tt_console_sess_release(s); return nullptr; }
             b->primary = false;

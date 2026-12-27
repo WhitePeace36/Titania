@@ -1956,10 +1956,13 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         LRESULT r = def(h, m, wp, lp);
         if ((e = attach<edit>(h))) {
             e->text = title(h);
+            DWORD st = style_of(h);
+            if (st & ES_UPPERCASE) for (auto &c : e->text) c = (char16_t)tt_upcase16_hot(c);
+            if (st & ES_LOWERCASE) for (auto &c : e->text) c = (char16_t)tt_downcase16_hot(c);
             tt_window *w = tt_window_get(h);
             e->v6 = comctl_v6_active();
             e->hloc_unicode = (w && w->unicode) || e->v6;
-            if (style_of(h) & ES_PASSWORD) e->password = '*';
+            if (st & ES_PASSWORD) e->password = '*';
         }
         return r;
     }
@@ -2010,6 +2013,9 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case WM_GETFONT_: return (LRESULT)e->font;
     case WM_SETTEXT_: {
         e->text = from_lparam(h, lp);
+        DWORD st = style_of(h);
+        if (st & ES_UPPERCASE) for (auto &c : e->text) c = (char16_t)tt_upcase16_hot(c);
+        if (st & ES_LOWERCASE) for (auto &c : e->text) c = (char16_t)tt_downcase16_hot(c);
         e->lines_dirty = true;
         e->anchor = e->caret = 0;
         e->scroll_x = 0; e->top_line = 0;

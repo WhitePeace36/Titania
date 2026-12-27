@@ -336,9 +336,9 @@ int main(int argc, char **argv)
     if (argc > 2) share = argv[2];
     if (argc > 2 && !strcmp(argv[1], "ttysplit")) return test_split(in);
     if (argc < 2 || strcmp(argv[1], "tty")) {
-        /* stdin is not a terminal here: no console input buffer */
+        /* stdin is </dev/null (NUL) here: Win11 26100 (S133-WO-53) returns ERROR_INVALID_FUNCTION for ReadConsoleInputW */
         SetLastError(0);
-        CHECK(!ReadConsoleInputW(in, rec, 4, &n) && GetLastError() == ERROR_INVALID_HANDLE && n == 0);
+        CHECK(!ReadConsoleInputW(in, rec, 4, &n) && GetLastError() == ERROR_INVALID_FUNCTION && n == 0);
         SetLastError(0);
         CHECK(!PeekConsoleInputA(in, rec, 4, &n) && GetLastError() == ERROR_INVALID_HANDLE);
         SetLastError(0);

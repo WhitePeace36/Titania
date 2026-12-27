@@ -17602,3 +17602,13 @@ src/shell32_ui.cpp                   ^test_h21_s3_p2_ui_1440\b
 src/security_access.cpp              ^test_h21_s3_p2_ui_1440\b
 src/xinput.cpp                       ^test_h21_s3_p2_ui_1440\b
 tests/test_h21_s3_p2_ui_1440.c       ^test_h21_s3_p2_ui_1440\b
+# Wave 1440: H21-S2-08/10/11/16/19/29, H21-S4-04/29, S133-OPEN-2/5/7
+src/dwrite.cpp                       ^test_h21_s2s4_s133w1_1440\b
+src/vulkan.cpp                       ^test_h21_s2s4_s133w1_1440\b
+src/gdi.cpp                          ^test_h21_s2s4_s133w1_1440\b
+src/wic.cpp                          ^test_h21_s2s4_s133w1_1440\b
+src/console_output.cpp               ^test_h21_s2s4_s133w1_1440\b
+src/comm.cpp                         ^test_h21_s2s4_s133w1_1440\b
+src/stdctrls.cpp                     ^test_h21_s2s4_s133w1_1440\b
+src/console_input.cpp                ^test_h21_s2s4_s133w1_1440\b
+tests/test_h21_s2s4_s133w1_1440.c    ^test_h21_s2s4_s133w1_1440\b

@@ -1160,14 +1160,14 @@ static void row_to32(const gdi_bitmap *b, const uint8_t *row, int x, int w, uint
     case 1: for (int c = 0; c < w; c++) { int xx = x + c; o[c] = b->pal[(row[xx / 8] >> (7 - (xx & 7))) & 1]; } break;
     }
 }
-/* the program's own memory: a copy of up to 1024 pixels at a time, which fails where a plain read would fault */
+/* the program's own memory: a copy of up to 256 pixels at a time, which fails where a plain read would fault */
 static __attribute__((noinline)) bool guest_row_to32(const gdi_bitmap *b, const uint8_t *row, int x, int w, uint32_t *o, const uint32_t *lut, bool custom32)
 {
     if (b->bpp == 32 && !custom32) return tt_copy_short(o, row + (long)x * 4, (size_t)w * 4);
-    uint8_t part[4096];
+    uint8_t part[1024];
     *(volatile uint8_t *)part = 0; *(volatile uint8_t *)(part + sizeof part - 1) = 0;   /* a fresh stack page's fault is not the program's */
     for (int c = 0, n; c < w; c += n) {
-        n = std::min(w - c, 1024 - ((x + c) & 7));
+        n = std::min(w - c, 256 - ((x + c) & 7));
         size_t from = (size_t)((uint64_t)(x + c) * (unsigned)b->bpp / 8), to = (size_t)(((uint64_t)(x + c) + (unsigned)n) * (unsigned)b->bpp + 7) / 8;
         if (!tt_copy_short(part, row + from, to - from)) return false;
         row_to32(b, part - from, x + c, n, o + c, lut, custom32);
@@ -1238,10 +1238,10 @@ static __attribute__((noinline)) bool guest_row_from32(gdi_bitmap *b, uint8_t *r
 {
     if (b->bpp == 32 && !custom32) return tt_copy_short(row + (long)x * 4, s, (size_t)w * 4);
     bool keeps = b->bpp < 8 || (custom32 && preserve), ok = true;   /* what is there matters */
-    uint8_t part[4096];
+    uint8_t part[1024];
     *(volatile uint8_t *)part = 0; *(volatile uint8_t *)(part + sizeof part - 1) = 0;   /* a fresh stack page's fault is not the program's */
     for (int c = 0, n; c < w; c += n) {
-        n = std::min(w - c, 1024 - ((x + c) & 7));
+        n = std::min(w - c, 256 - ((x + c) & 7));
         size_t from = (size_t)((uint64_t)(x + c) * (unsigned)b->bpp / 8), to = (size_t)(((uint64_t)(x + c) + (unsigned)n) * (unsigned)b->bpp + 7) / 8;
         if (keeps && !tt_copy_short(part, row + from, to - from)) { ok = false; continue; }
         row_from32(b, part - from, x + c, n, s + c, preserve, r565, custom16, custom32);
@@ -1346,10 +1346,10 @@ static WINAPI LONG tt_GetBitmapBits(HGDIOBJ h, LONG n, void *out)
     gdi_guard g;
     gdi_bitmap *b = static_cast<gdi_bitmap *>(gdi_get(h, G_BITMAP));
     if (!b) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
-    long ws = (long)(((long long)b->w * b->bpp + 15) / 16) * 2;
-    LONG total = (LONG)ws * b->h;
-    if (!out) return total;
-    DWORD want = std::min<DWORD>((DWORD)n, (DWORD)total);
+    uint64_t ws = (uint64_t)(((int64_t)b->w * b->bpp + 15) / 16) * 2;
+    uint64_t total = ws * (uint64_t)b->h;
+    if (!out) return (LONG)total;
+    DWORD want = (DWORD)std::min<uint64_t>((uint64_t)(DWORD)n, total);
     DWORD done = 0;
     const uint8_t *top = b->top; const int bh = b->h, pitch = b->pitch;
     bool can_unlock = want > bits_under_lock && tt_gdi_lock_depth() == 1 && mem_bitmap_pinnable(b);
@@ -1358,7 +1358,7 @@ static WINAPI LONG tt_GetBitmapBits(HGDIOBJ h, LONG n, void *out)
     gdi_unlock_scope unlock(can_unlock);
     if (want && !tt_mem_writable(out, want)) return 0;   /* the last error stays (sweep112); avoid partial clobber */
     for (int y = 0; y < bh && done < want; y++) {
-        DWORD c = std::min<DWORD>((DWORD)ws, want - done);
+        DWORD c = (DWORD)std::min<uint64_t>(ws, (uint64_t)(want - done));
         if (!tt_copy_short((uint8_t *)out + done, top + (long)y * pitch, (size_t)c)) return 0;   /* the last error stays (sweep112) */
         done += c;
     }
@@ -1737,7 +1737,11 @@ static WINAPI int tt_GetDIBits(HDC hdc, HGDIOBJ hb, UINT start, UINT n, void *bi
     if ((uint64_t)w * bpp > 0xFFFFFFFFull || !tt_dib_size((uint64_t)w, (uint64_t)H, bpp, &stride64, &total64, UINT32_MAX)) return 0;
     int stride = (int)stride64;
     /* the colour table the caller gets (and the target palette for <= 8 bpp) */
-    gdi_bitmap out; out.w = (int)w; out.h = 1; out.bpp = (int)bpp; out.stride = stride;
+    struct GetDibScratch { gdi_bitmap out; gdi_bitmap b_snap; uint8_t t[256 * 4]; };
+    std::unique_ptr<GetDibScratch> sc(new (std::nothrow) GetDibScratch());
+    if (!sc) return 0;
+    gdi_bitmap &out = sc->out;
+    out.w = (int)w; out.h = 1; out.bpp = (int)bpp; out.stride = stride;
     if (bpp <= 8) {
         int nc = 1 << bpp;
         if ((int)bpp == b->bpp && b->ncolors && usage == 0) for (int i = 0; i < nc; i++) out.pal[i] = i < b->ncolors ? b->pal[i] & 0xFFFFFF : 0;
@@ -1745,7 +1749,7 @@ static WINAPI int tt_GetDIBits(HDC hdc, HGDIOBJ hb, UINT start, UINT n, void *bi
         else default_color_table((int)bpp, out.pal);
         out.ncolors = nc;
         int entry = usage == 1 ? 2 : core ? 3 : 4;
-        uint8_t t[256 * 4];
+        uint8_t *t = sc->t;
         for (int i = 0; i < nc; i++) {
             uint32_t c = out.pal[i];
             if (usage == 1) { WORD idx = (WORD)i; memcpy(t + i * 2, &idx, 2); }   /* DIB_PAL_COLORS: indexes */
@@ -1799,7 +1803,7 @@ static WINAPI int tt_GetDIBits(HDC hdc, HGDIOBJ hb, UINT start, UINT n, void *bi
     if (!bits) return 1;
     if (lines <= 0) return 0;
     /* the rows: buffer row j is DIB scan line start + j (bottom-up) or row j + off (top-down) */
-    gdi_bitmap b_snap;
+    gdi_bitmap &b_snap = sc->b_snap;
     snapshot_bitmap(b, &b_snap);
     bool can_unlock = (tt_gdi_lock_depth() == 1) && mem_bitmap_pinnable(b);
     blit_pin pin;
@@ -1920,11 +1924,14 @@ static WINAPI int tt_SetDIBits(HDC hdc, HGDIOBJ hb, UINT start, UINT n, const vo
 {
     /* sweep112, gdiptr.SetDIBits: an unreadable or NULL header is the program's access violation, one Windows does not take and
      * NULL bits fail with the last error as it was, and bits that cannot be read count as set */
-    dib_header info;
-    if (!dib_fetch(bi, usage, &info)) { tt_raise_av(false, bi); return 0; }
+    struct SetDibScratch { dib_header info; dib_info d; gdi_bitmap view; gdi_bitmap b_snap; };
+    std::unique_ptr<SetDibScratch> sc(new (std::nothrow) SetDibScratch());
+    if (!sc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+    dib_header &info = sc->info;
+    if (!dib_fetch(bi, usage, &info)) { sc.reset(); tt_raise_av(false, bi); return 0; }
     gdi_guard g;
     gdi_bitmap *b = static_cast<gdi_bitmap *>(gdi_get(hb, G_BITMAP));
-    dib_info d;
+    dib_info &d = sc->d;
     bool bad_param = false;
     if (!dib_parse(info.bih(), usage, gdi_get_dc(hdc), true, &d, &bad_param) || !bits) { if (bad_param) tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     if (d.bitfields && (!d.masks[0] || !d.masks[1] || !d.masks[2])) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
@@ -1935,7 +1942,7 @@ static WINAPI int tt_SetDIBits(HDC hdc, HGDIOBJ hb, UINT start, UINT n, const vo
         uint8_t *rle_buf = nullptr, *rle_mask = nullptr;
         if (!tt_gdi_rle_decode_mask(&d, bits, &rle_buf, &rle_mask)) return 0;
         long long H = d.h < 0 ? -(long long)d.h : d.h;
-        gdi_bitmap b_snap;
+        gdi_bitmap &b_snap = sc->b_snap;
         snapshot_bitmap(b, &b_snap);
         bool can_unlock = (tt_gdi_lock_depth() == 1) && mem_bitmap_pinnable(b);
         blit_pin pin;
@@ -1967,7 +1974,7 @@ static WINAPI int tt_SetDIBits(HDC hdc, HGDIOBJ hb, UINT start, UINT n, const vo
     long long H = d.h < 0 ? -(long long)d.h : d.h, lines = n, off;
     if (d.h > 0) { lines = std::min<long long>(lines, H - start); if (lines <= 0) return 0; off = 0; }
     else off = H - lines - start;
-    gdi_bitmap view; dib_to_view(d, bits, &view);
+    gdi_bitmap &view = sc->view; dib_to_view(d, bits, &view);
     mono_dib_to_ddb(&view, b);
     view.pitch = d.stride;   /* the buffer holds 'lines' rows; walk them in memory order */
     /* the row buffer holds the copied width (biWidth 0x7FFFFFFF aborted on i386, zero-filled 8 GB on
@@ -1979,7 +1986,7 @@ static WINAPI int tt_SetDIBits(HDC hdc, HGDIOBJ hb, UINT start, UINT n, const vo
     jlo = std::max(jlo, 0LL); jhi = std::min(jhi, lines);
     size_t span = 0;
     if (jlo < jhi && (!tt::checked_mul((size_t)jhi, (size_t)d.stride, &span) || (uintptr_t)bits + span < span)) return 0;
-    gdi_bitmap b_snap;
+    gdi_bitmap &b_snap = sc->b_snap;
     snapshot_bitmap(b, &b_snap);
     bool can_unlock = (tt_gdi_lock_depth() == 1) && mem_bitmap_pinnable(b);
     blit_pin pin;
@@ -2020,10 +2027,14 @@ extern "C" void tt_gdi_brush_resolve_pal(gdi_dc *dc, gdi_brush *b)
 WINAPI HGDIOBJ tt_gdi::tt_CreateDIBPatternBrushPt(const void *packed, UINT usage)
 {
     ensure_stock();
-    dib_header info;
+    if ((uintptr_t)packed < 0x10000 || usage > 2) return nullptr;
+    struct DibBrushScratch { dib_header info; dib_info d; gdi_bitmap view; uint16_t tbl[256] = {}; };
+    std::unique_ptr<DibBrushScratch> sc(new (std::nothrow) DibBrushScratch());
+    if (!sc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    dib_header &info = sc->info;
     size_t extra = 0;
-    if ((uintptr_t)packed < 0x10000 || usage > 2 || !dib_fetch_ex((const BIH *)packed, usage, &info, &extra)) return nullptr;
-    dib_info d;
+    if (!dib_fetch_ex((const BIH *)packed, usage, &info, &extra)) return nullptr;
+    dib_info &d = sc->d;
     {
         gdi_guard g;
         if (!dib_parse(info.bih(), usage, nullptr, false, &d)) return nullptr;
@@ -2058,7 +2069,7 @@ WINAPI HGDIOBJ tt_gdi::tt_CreateDIBPatternBrushPt(const void *packed, UINT usage
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
-    gdi_bitmap view; dib_to_view(d, br->dib_bits.data(), &view);
+    gdi_bitmap &view = sc->view; dib_to_view(d, br->dib_bits.data(), &view);
     view.kmt = false;   /* a copy already */
     br->pw = view.w; br->ph = view.h;
     bitmap_to32(&view, 0, 0, view.w, view.h, br->pattern.data(), view.w);
@@ -2079,7 +2090,7 @@ WINAPI HGDIOBJ tt_gdi::tt_CreateDIBPatternBrushPt(const void *packed, UINT usage
         DWORD bsz = 0; memcpy(&bsz, base, sizeof bsz);
         size_t table_off = d.core ? 12 : std::max<size_t>(bsz, d.compression == 3 ? 52 : 40);
         size_t ntab = d.info_size > table_off ? (d.info_size - table_off) / 2 : 0;
-        uint16_t tbl[256] = {};
+        uint16_t *tbl = sc->tbl;
         for (int i = 0; i < max_c && (size_t)i < ntab; i++) memcpy(&tbl[i], base + table_off + (size_t)i * 2, 2);
         for (int yy = 0; yy < view.h; yy++) {
             const uint8_t *row = view.top + (long)yy * view.pitch;

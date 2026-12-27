@@ -2791,7 +2791,7 @@ HRESULT build_analysis(const DWRITE_GLYPH_RUN_ *app_run, FLOAT ppd, const DWRITE
     if (run->glyphCount > DWRITE_MAX_GLYPHS) return E_OUTOFMEMORY;
     auto ff = as_font_face(run->fontFace);
     if (!ff) return E_INVALIDARG;
-    constexpr UINT32 CHUNK = 256;
+    constexpr UINT32 CHUNK = 64;
     UINT32 n = run->glyphCount;
     UINT16 gstack[CHUNK];
     FLOAT astack[CHUNK];

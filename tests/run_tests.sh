@@ -7737,6 +7737,7 @@ run "test_h21_s5_p2_caps_1440 (Bug Hunt 21 Slice 5 P2: H21-S5-26..35 uncapped we
 run "test_newworld_vm_perf_1440 (New World VM hot-path perf + Class 3 siblings: map_afresh_locked, subrange coalesce, KVM-1/2/3 VirtualFree TT_NOSP XMM6-15, >64-subregion VirtualProtect, WW-1 SBO)" "TEST_NEWWORLD_VM_PERF_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_newworld_vm_perf_1440.exe
 run "test_h21_s4s6_tail_1440 (Bug Hunt 21 Slice 4/6 tail + rasapi32: taskschd XML/sub/locale, session WTS >4K, toolbar >64K/16MiB, wintab queue >16K, CPSUI >64K PSP, rasapi32 >1MiB auth/EAP)" "TEST_H21_S4S6_TAIL_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h21_s4s6_tail_1440.exe
 run "test_h21_s3_p2_ui_1440 (Bug Hunt 21 Slice 3 P2: H21-S3-33..38,40..45 shell/combobox/wgi/clipboard/xproc/shlwapi/security/xinput)" "TEST_H21_S3_P2_UI_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h21_s3_p2_ui_1440.exe
+run "test_h21_s2s4_s133w1_1440 (Wave 1440: H21-S2-08/10/11/16/19/29, H21-S4-04/29, S133-OPEN-2/5/7)" "TEST_H21_S2S4_S133W1_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h21_s2s4_s133w1_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
