@@ -925,6 +925,26 @@ static WINAPI bool shm_clip_read(bool *out_active, RECT *out_rect)
     }
     return false;
 }
+static bool shm_clip_matches(bool active, const RECT &r, uint32_t want_owner)
+{
+    shm_input_state *t = shm_inp_get();
+    if (!t) return true;
+    for (int tries = 0; tries < 4; tries++) {
+        uint32_t g1 = __atomic_load_n(&t->clip_gen, __ATOMIC_ACQUIRE);
+        const shm_clip_slot &slot = t->clip_slots[g1 & 1u];
+        uint32_t act = __atomic_load_n(&slot.active, __ATOMIC_RELAXED);
+        RECT sr = {
+            (LONG)__atomic_load_n(&slot.left, __ATOMIC_RELAXED),
+            (LONG)__atomic_load_n(&slot.top, __ATOMIC_RELAXED),
+            (LONG)__atomic_load_n(&slot.right, __ATOMIC_RELAXED),
+            (LONG)__atomic_load_n(&slot.bottom, __ATOMIC_RELAXED),
+        };
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (g1 == __atomic_load_n(&t->clip_gen, __ATOMIC_RELAXED))
+            return active ? (act == want_owner && memcmp(&sr, &r, sizeof r) == 0) : (act == 0);
+    }
+    return false;
+}
 static void shm_clip_sync_local(void)
 {
     bool shm_ca = false;
@@ -944,6 +964,15 @@ static void shm_cur_write(LONG x, LONG y)
     uint32_t next = __atomic_add_fetch(&t->cur_seq, 1u, __ATOMIC_RELEASE);
     if (next == 0) next = __atomic_add_fetch(&t->cur_seq, 1u, __ATOMIC_RELEASE); /* reserve 0 for never-written */
     __atomic_store_n(&local_cur_seq, next, __ATOMIC_RELEASE);
+}
+static bool shm_cur_matches(LONG x, LONG y)
+{
+    shm_input_state *t = shm_inp_get();
+    if (!t) return true;
+    uint32_t s = __atomic_load_n(&t->cur_seq, __ATOMIC_ACQUIRE);
+    if (s == 0 || s != __atomic_load_n(&local_cur_seq, __ATOMIC_ACQUIRE)) return false;
+    uint64_t packed = ((uint64_t)(uint32_t)y << 32) | (uint32_t)x;
+    return __atomic_load_n(&t->cur_xy, __ATOMIC_ACQUIRE) == packed;
 }
 static POINT shm_cur_sync_local(void)
 {
@@ -1289,14 +1318,8 @@ void tt_user_set_cursor_pos_hint(int x, int y)
 /* the top-level window under the cursor, cheaply: the locked pointer's window, the one the pointer is
  * on, the capture's, when the cursor is inside it; only else the full lookup (window_from_point
  * scans and sorts the window table twice: ~20 us, SetCursorPos runs per mouse report in mouse-look) */
-static tt_window *cursor_root(POINT pt, bool geom_only)
+static tt_window *cursor_root_from(POINT pt, bool geom_only, bool locked, tt_window *pw)
 {
-    bool locked;
-    tt_window *pw;
-    pthread_mutex_lock(&input_state_lock);
-    locked = pointer_locked;
-    pw = pointer_window;
-    pthread_mutex_unlock(&input_state_lock);
     auto holds = [pt](tt_window *w) { return w && !w->destroyed && w->visible && !w->minimized && pt_in(w->rect, pt) ? w : nullptr; };
     tt_window *t = nullptr;
     /* the pointer's window first: the compositor only takes a warp on the surface that has the pointer
@@ -1307,14 +1330,22 @@ static tt_window *cursor_root(POINT pt, bool geom_only)
     if (!t) if (HWND under = geom_only ? window_from_point_geom(pt) : window_from_point(pt)) t = tt_window_get(tt_GetAncestor(under, 2 /* GA_ROOT */));   /* (GetAncestor(NULL) sets LastError) */
     return t;
 }
+static tt_window *cursor_root(POINT pt, bool geom_only)
+{
+    pthread_mutex_lock(&input_state_lock);
+    bool locked = pointer_locked;
+    tt_window *pw = pointer_window;
+    pthread_mutex_unlock(&input_state_lock);
+    return cursor_root_from(pt, geom_only, locked, pw);
+}
 /* the cursor was moved by the application (SetCursorPos) or for it (ClipCursor) from `old`: the
  * window under it gets a WM_MOUSEMOVE when it really moved (no raw input, no low-level hook, as on
  * Windows), and the Wayland pointer follows (a warp, or the locked pointer's position hint) */
-static void cursor_moved(POINT old, POINT cur)
+static void cursor_moved(POINT old, POINT cur, bool locked, tt_window *pw)
 {
     if (old.x == cur.x && old.y == cur.y) return;
     track_motion();
-    tt_window *t = cursor_root(cur);
+    tt_window *t = cursor_root_from(cur, false, locked, pw);
     if (t && t->wl) { LONG ox, oy; surface_origin(t, &ox, &oy); tt_wl_warp_pointer(t->wl, (double)cur.x - ox, (double)cur.y - oy); }
     bool prev_sys = in_system_cursor_move;
     in_system_cursor_move = true;
@@ -1329,6 +1360,7 @@ static BOOL set_cursor_pos_impl(int x, int y, RECT v)
     bool have_shm_clip = shm_clip_read(&shm_ca, &shm_cr);
     POINT old, cur;
     bool was_locked;
+    tt_window *pw;
     pthread_mutex_lock(&input_state_lock);
     if (have_shm_clip) { clip_active = shm_ca; if (shm_ca) clip_rect = shm_cr; }
     old = cursor_pos_get();
@@ -1340,11 +1372,13 @@ static BOOL set_cursor_pos_impl(int x, int y, RECT v)
     clamp_clip();
     cur.x = (LONG)vcur_x; cur.y = (LONG)vcur_y;
     cursor_pos_store(cur.x, cur.y);
-    if (cur.x != old.x || cur.y != old.y) cursor_moved_by_program();   /* else the user's waiting motion still counts */
+    bool moved = (cur.x != old.x || cur.y != old.y);
+    if (moved) cursor_moved_by_program();   /* else the user's waiting motion still counts */
     was_locked = pointer_locked;
+    pw = pointer_window;
     pthread_mutex_unlock(&input_state_lock);
-    shm_cur_write(cur.x, cur.y);
-    cursor_moved(old, cur);
+    if (moved || !shm_cur_matches(cur.x, cur.y)) shm_cur_write(cur.x, cur.y);
+    if (moved) cursor_moved(old, cur, was_locked, pw);
     /* a hidden cursor moved by the application: mouse-look, the pointer is locked and drives a
      * virtual cursor (a warp each frame would race the user's motion). Skip the second lock when
      * already locked or when no lock transition is eligible. */
@@ -1405,6 +1439,8 @@ static WINAPI BOOL tt_ClipCursor(const RECT *r)
         struct tt_wl_window *cwl = cwin ? cwin->wl : NULL;
         RECT rel = cwin ? clip_rect_relative(cwin, c) : RECT{};
         bool skip_mode = false;
+        bool was_locked = false;
+        tt_window *pw = nullptr;
         shm_cur_sync_local(); /* sync cross-process cursor before clamping so an already-in-bounds cursor is preserved */
         pthread_mutex_lock(&input_state_lock);
         changed = !clip_active || memcmp(&clip_rect, &c, sizeof c) != 0;
@@ -1428,12 +1464,14 @@ static WINAPI BOOL tt_ClipCursor(const RECT *r)
                 cursor_pos_store(cur.x, cur.y);
                 cursor_moved_by_program();
                 clamped = true;
+                was_locked = pointer_locked;
+                pw = pointer_window;
             }
         }
         pthread_mutex_unlock(&input_state_lock);
-        shm_clip_write(true, c);
+        if (!shm_clip_matches(true, c, tt_self_pid())) shm_clip_write(true, c);
         if (skip_mode) {
-            if (clamped) { shm_cur_write(cur.x, cur.y); cursor_moved(old, cur); }
+            if (clamped) { shm_cur_write(cur.x, cur.y); cursor_moved(old, cur, was_locked, pw); }
             return TRUE;
         }
     } else {
@@ -1456,11 +1494,13 @@ static WINAPI BOOL tt_ClipCursor(const RECT *r)
             skip_mode = true;
         }
         pthread_mutex_unlock(&input_state_lock);
-        shm_clip_write(false, RECT{});
+        if (!shm_clip_matches(false, RECT{}, 0)) shm_clip_write(false, RECT{});
         if (skip_mode) return TRUE;
     }
     if (__builtin_expect(tt_debug, 0) && changed) log_clip_cursor(r ? &c : NULL, true);
     update_pointer_mode();
+    bool was_locked = false;
+    tt_window *pw = nullptr;
     pthread_mutex_lock(&input_state_lock);
     if (clip_active) {   /* a cursor outside the new rectangle moves into it at once */
         old = cursor_pos_get();
@@ -1470,10 +1510,12 @@ static WINAPI BOOL tt_ClipCursor(const RECT *r)
             cursor_pos_store(cur.x, cur.y);
             cursor_moved_by_program();
             clamped = true;
+            was_locked = pointer_locked;
+            pw = pointer_window;
         }
     }
     pthread_mutex_unlock(&input_state_lock);
-    if (clamped) { shm_cur_write(cur.x, cur.y); cursor_moved(old, cur); }
+    if (clamped) { shm_cur_write(cur.x, cur.y); cursor_moved(old, cur, was_locked, pw); }
     return TRUE;
 }
 void tt_user32::clip_cursor_reset(void)
@@ -1486,7 +1528,7 @@ void tt_user32::clip_cursor_reset(void)
         had = true;
     }
     pthread_mutex_unlock(&input_state_lock);
-    shm_clip_write(false, RECT{});
+    if (!shm_clip_matches(false, RECT{}, 0)) shm_clip_write(false, RECT{});
     if (had) update_pointer_mode();
 }
 /* Async/TEB-less foreground-loss reset (Wayland/xmsg threads): clears local clip_active and clears SHM
@@ -1565,9 +1607,46 @@ static const HCURSOR DEFAULT_THREAD_CURSOR = (HCURSOR)(uintptr_t)32514 /* IDC_WA
 static pthread_mutex_t cursor_state_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::vector<thread_cursor_state> thread_cursors;
 static uint32_t g_cursor_shared_epoch = 1;
+static uint32_t g_cursor_apply_epoch = 1;
+static bool xembed_cursor_dirty = false;
 static __thread HCURSOR tls_cursor = DEFAULT_THREAD_CURSOR;
 static __thread DWORD tls_cursor_tid = 0;
 static __thread uint32_t tls_cursor_epoch = 0;
+static __thread uint32_t tls_cursor_apply_epoch = 0;   /* non-zero iff this thread applied live/sys tls_cursor */
+static __thread uint64_t tls_cursor_icon_epoch = 0;    /* tt_cursoricon_epoch() snapshot before verifying custom cursor */
+static __thread bool tls_cursor_applied_visible = false;
+
+static inline uint32_t bump_cursor_apply_epoch(void)
+{
+    uint32_t ep = __atomic_add_fetch(&g_cursor_apply_epoch, 1u, __ATOMIC_RELEASE);
+    if (__builtin_expect(!ep, 0)) ep = __atomic_add_fetch(&g_cursor_apply_epoch, 1u, __ATOMIC_RELEASE);
+    return ep;
+}
+static inline bool cursor_noop_fast(HCURSOR c, tt_thread *me, bool need_msgq)
+{
+    if (__builtin_expect(!me || (need_msgq && !__atomic_load_n(&me->msgq, __ATOMIC_RELAXED)), 0))
+        return false;
+    DWORD tid = (DWORD)me->tid;
+    if (__builtin_expect(tls_cursor_tid != tid || tls_cursor != c || !tls_cursor_apply_epoch, 0))
+        return false;
+    if (__builtin_expect(tls_cursor_epoch != __atomic_load_n(&g_cursor_shared_epoch, __ATOMIC_ACQUIRE), 0))
+        return false;
+    if (__builtin_expect(tls_cursor_apply_epoch != __atomic_load_n(&g_cursor_apply_epoch, __ATOMIC_ACQUIRE), 0))
+        return false;
+    if (__builtin_expect(tt_xembed_pointer_inside() || __atomic_load_n(&xembed_cursor_dirty, __ATOMIC_ACQUIRE), 0))
+        return false;
+    if (__builtin_expect(tt_xembed_cursor_taken(), 0)) {
+        __atomic_store_n(&xembed_cursor_dirty, true, __ATOMIC_RELEASE);
+        return false;
+    }
+    bool vis = !(__atomic_load_n(&show_cursor_count, __ATOMIC_ACQUIRE) < 0 ||
+                 __atomic_load_n(&tt_user32_system_cursor_hidden, __ATOMIC_ACQUIRE) != 0 || !c);
+    if (__builtin_expect(vis != tls_cursor_applied_visible, 0))
+        return false;
+    if ((uintptr_t)c >= 0x10000 && __builtin_expect(tt_cursoricon_epoch() != tls_cursor_icon_epoch, 0))
+        return false;
+    return true;
+}
 
 static thread_cursor_state *find_tcs_locked(DWORD tid, bool create)
 {
@@ -1610,10 +1689,16 @@ void tt_user32::cursor_on_attach(DWORD from, DWORD to)
     __atomic_add_fetch(&g_cursor_shared_epoch, 1u, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&cursor_state_lock);
 }
+namespace tt_user32 { void cursor_on_detach(void); }
+void tt_user32::cursor_on_detach(void)
+{
+    __atomic_add_fetch(&g_cursor_shared_epoch, 1u, __ATOMIC_RELEASE);
+    bump_cursor_apply_epoch();
+}
 void tt_user32::cursor_thread_exit(DWORD tid)
 {
     if (!tid) return;
-    if (tls_cursor_tid == tid) tls_cursor_tid = 0;
+    if (tls_cursor_tid == tid) { tls_cursor_tid = 0; tls_cursor_apply_epoch = 0; }
     pthread_mutex_lock(&cursor_state_lock);
     for (size_t i = 0; i < thread_cursors.size(); i++) {
         if (thread_cursors[i].tid == tid) {
@@ -1655,6 +1740,7 @@ static void cursor_reapply_run(void *)
         cursor_applied = (HCURSOR)(intptr_t)-1;
         cursor_applied_gen = 0;
         cursor_applied_epoch = 0;
+        bump_cursor_apply_epoch();
     }
     if (!tt_xembed_pointer_inside())
         tt_set_cursor_internal(__atomic_load_n(&current_cursor, __ATOMIC_ACQUIRE), true);
@@ -1684,6 +1770,7 @@ void tt_user32::sync_queue_cursor_state(DWORD tid)
     if (!tid) return;
     int total = queue_show_count_for(tid);
     __atomic_store_n(&show_cursor_count, total, __ATOMIC_RELEASE);
+    bump_cursor_apply_epoch();
     HCURSOR tc = __atomic_load_n(&current_cursor, __ATOMIC_ACQUIRE);
     bool has_tc = false;
     pthread_mutex_lock(&cursor_state_lock);
@@ -1694,11 +1781,80 @@ void tt_user32::sync_queue_cursor_state(DWORD tid)
     pthread_mutex_unlock(&cursor_state_lock);
     tt_set_cursor_internal(tc, !has_tc, false);
 }
+static HCURSOR set_cursor_apply(HCURSOR c, bool reapply, uint32_t *out_apply_ep, bool *out_visible)
+{
+    HCURSOR o;
+    bool changed = false;
+    uint32_t apply_ep = 0;
+    bool visible = false;
+    {
+        tt::ScopedLock lk(cursor_apply_lock);
+        o = __atomic_load_n(&current_cursor, __ATOMIC_ACQUIRE);
+        if (reapply) {
+            c = o;
+        } else {
+            __atomic_store_n(&current_cursor, c, __ATOMIC_RELEASE);
+            if ((uintptr_t)c < 0x10000) __atomic_store_n(&current_cursor_gen, 0, __ATOMIC_RELAXED);
+            else if (uint64_t ep = tt_cursoricon_epoch(); c != o || ep != current_cursor_gen_epoch) {   /* epoch: no destroy since */
+                current_cursor_gen_epoch = ep;
+                __atomic_store_n(&current_cursor_gen, tt_cursoricon_gen(c), __ATOMIC_RELAXED);
+            }
+        }
+        int show_cnt = __atomic_load_n(&show_cursor_count, __ATOMIC_ACQUIRE);
+        bool sys_hidden = __atomic_load_n(&tt_user32_system_cursor_hidden, __ATOMIC_ACQUIRE) != 0;
+        bool xembed_in = tt_xembed_pointer_inside();
+        if (xembed_in)   /* the pointer is over our child in another process's window: that process shows it */
+            tt_xembed_cursor((show_cnt < 0 || sys_hidden || !c) ? 0 : ((uintptr_t)c < 0x10000 ? (int)(uintptr_t)c : 32512));
+        /* WM_SETCURSOR sets the same cursor on every mouse move: only changes reach the compositor;
+         * custom handles also check their generation so DestroyCursor slot reuse is never skipped */
+        visible = !(show_cnt < 0 || sys_hidden || !c);
+        bool is_custom = visible && (uintptr_t)c >= 0x10000 &&
+                         (!reapply || tt_cursoricon_gen(c) == __atomic_load_n(&current_cursor_gen, __ATOMIC_RELAXED));
+        uint64_t epoch = is_custom ? tt_cursoricon_epoch() : 0;
+        bool xembed_taken = __atomic_exchange_n(&xembed_cursor_dirty, false, __ATOMIC_ACQ_REL);
+        if (tt_xembed_cursor_taken()) xembed_taken = true;
+        bool same_applied = false;
+        if (c == cursor_applied && visible == cursor_applied_visible && !xembed_taken) {
+            if (!is_custom || epoch == cursor_applied_epoch) same_applied = true;
+            else if (tt_cursoricon_gen(c) == cursor_applied_gen) { cursor_applied_epoch = epoch; same_applied = true; }
+        }
+        if (same_applied) {
+            apply_ep = (reapply || c != o) ? bump_cursor_apply_epoch()
+                                           : __atomic_load_n(&g_cursor_apply_epoch, __ATOMIC_RELAXED);
+            if (xembed_in) apply_ep = 0;
+        } else {
+            int idc = !visible ? 0 : ((uintptr_t)c < 0x10000 ? (int)(uintptr_t)c : 32512);
+            bool blank = false;
+            uint64_t gen = 0;
+            int cw = 0, ch = 0, chx = 0, chy = 0;
+            bool custom = is_custom && tt_cursoricon_show(c, &blank, &gen, &cw, &ch, &chx, &chy);
+            if (!custom) tt_cursoricon_set_shape(idc);   /* custom images: cursoricon.cpp */
+            cursor_applied = c; cursor_applied_visible = visible; cursor_applied_gen = custom ? gen : 0; cursor_applied_epoch = is_custom ? epoch : 0;
+            if (__builtin_expect(tt_debug, 0)) log_cursor_change(c, show_cnt, custom, blank, idc, cw, ch, chx, chy);
+            __atomic_store_n(&cursor_blank, blank, __ATOMIC_RELEASE);
+            apply_ep = bump_cursor_apply_epoch();
+            if (xembed_in) apply_ep = 0;
+            changed = true;
+        }
+    }
+    if (changed) update_pointer_mode();
+    if (out_apply_ep) *out_apply_ep = apply_ep;
+    if (out_visible) *out_visible = visible;
+    return o;
+}
 HCURSOR tt_set_cursor_internal(HCURSOR c, bool reapply, bool sync_thread)
 {
+    if (!reapply && sync_thread && __builtin_expect(cursor_noop_fast(c, tt_current(), false), 1))
+        return c;
+    bool can_cache = false;
+    uint64_t icon_ep = 0;
     if (!reapply && sync_thread) {
         DWORD tid = (DWORD)tt_ensure_thread()->tid;
+        uintptr_t v = (uintptr_t)c;
+        bool is_sys = !v || (v >= 32512 && v < 32700);
+        icon_ep = (uintptr_t)c < 0x10000 ? 0 : tt_cursoricon_epoch();
         uint64_t cg = (uintptr_t)c < 0x10000 ? 0 : tt_cursoricon_gen(c);
+        can_cache = is_sys || cg != 0;
         tid_list_sbo tids(tid);
         int total = 0;
         pthread_mutex_lock(&cursor_state_lock);
@@ -1715,58 +1871,28 @@ HCURSOR tt_set_cursor_internal(HCURSOR c, bool reapply, bool sync_thread)
         tls_cursor = c;
         tls_cursor_tid = tid;
         tls_cursor_epoch = ep;
-        __atomic_store_n(&show_cursor_count, total, __ATOMIC_RELEASE);
+        tls_cursor_apply_epoch = 0;
+        int prev_show = __atomic_exchange_n(&show_cursor_count, total, __ATOMIC_ACQ_REL);
+        if (prev_show != total) bump_cursor_apply_epoch();
     }
-    HCURSOR o;
-    bool changed = false;
-    {
-        tt::ScopedLock lk(cursor_apply_lock);
-        o = __atomic_load_n(&current_cursor, __ATOMIC_ACQUIRE);
-        if (reapply) {
-            c = o;
-        } else {
-            __atomic_store_n(&current_cursor, c, __ATOMIC_RELEASE);
-            if ((uintptr_t)c < 0x10000) __atomic_store_n(&current_cursor_gen, 0, __ATOMIC_RELAXED);
-            else if (uint64_t ep = tt_cursoricon_epoch(); c != o || ep != current_cursor_gen_epoch) {   /* epoch: no destroy since */
-                current_cursor_gen_epoch = ep;
-                __atomic_store_n(&current_cursor_gen, tt_cursoricon_gen(c), __ATOMIC_RELAXED);
-            }
-        }
-        int show_cnt = __atomic_load_n(&show_cursor_count, __ATOMIC_ACQUIRE);
-        bool sys_hidden = __atomic_load_n(&tt_user32_system_cursor_hidden, __ATOMIC_ACQUIRE) != 0;
-        if (tt_xembed_pointer_inside())   /* the pointer is over our child in another process's window: that process shows it */
-            tt_xembed_cursor((show_cnt < 0 || sys_hidden || !c) ? 0 : ((uintptr_t)c < 0x10000 ? (int)(uintptr_t)c : 32512));
-        /* WM_SETCURSOR sets the same cursor on every mouse move: only changes reach the compositor;
-         * custom handles also check their generation so DestroyCursor slot reuse is never skipped */
-        bool visible = !(show_cnt < 0 || sys_hidden || !c);
-        bool is_custom = visible && (uintptr_t)c >= 0x10000 &&
-                         (!reapply || tt_cursoricon_gen(c) == __atomic_load_n(&current_cursor_gen, __ATOMIC_RELAXED));
-        uint64_t epoch = is_custom ? tt_cursoricon_epoch() : 0;
-        if (c == cursor_applied && visible == cursor_applied_visible && !tt_xembed_cursor_taken()) {
-            if (!is_custom || epoch == cursor_applied_epoch) return o;
-            if (tt_cursoricon_gen(c) == cursor_applied_gen) { cursor_applied_epoch = epoch; return o; }
-        }
-        int idc = !visible ? 0 : ((uintptr_t)c < 0x10000 ? (int)(uintptr_t)c : 32512);
-        bool blank = false;
-        uint64_t gen = 0;
-        int cw = 0, ch = 0, chx = 0, chy = 0;
-        bool custom = is_custom && tt_cursoricon_show(c, &blank, &gen, &cw, &ch, &chx, &chy);
-        if (!custom) tt_cursoricon_set_shape(idc);   /* custom images: cursoricon.cpp */
-        cursor_applied = c; cursor_applied_visible = visible; cursor_applied_gen = custom ? gen : 0; cursor_applied_epoch = is_custom ? epoch : 0;
-        if (__builtin_expect(tt_debug, 0)) log_cursor_change(c, show_cnt, custom, blank, idc, cw, ch, chx, chy);
-        __atomic_store_n(&cursor_blank, blank, __ATOMIC_RELEASE);
-        changed = true;
+    uint32_t apply_ep = 0;
+    bool applied_vis = false;
+    HCURSOR o = set_cursor_apply(c, reapply, &apply_ep, &applied_vis);
+    if (can_cache && apply_ep) {
+        tls_cursor_icon_epoch = icon_ep;
+        tls_cursor_applied_visible = applied_vis;
+        tls_cursor_apply_epoch = apply_ep;
     }
-    if (changed) update_pointer_mode();
     return o;
 }
-static WINAPI HCURSOR tt_SetCursor(HCURSOR c)
+static WINAPI __attribute__((noinline)) HCURSOR set_cursor_slow(HCURSOR c)
 {
     (void)my_queue();
     DWORD tid = (DWORD)tt_ensure_thread()->tid;
     tid_list_sbo tids(tid);
     uintptr_t v = (uintptr_t)c;
     bool is_sys = !v || (v >= 32512 && v < 32700);
+    uint64_t icon_ep = is_sys ? 0 : tt_cursoricon_epoch();
     uint64_t live_gen = is_sys ? 0 : tt_cursoricon_gen(c);
     HCURSOR prev = DEFAULT_THREAD_CURSOR;
     uint64_t prev_gen = 0;
@@ -1792,9 +1918,25 @@ static WINAPI HCURSOR tt_SetCursor(HCURSOR c)
     tls_cursor = c;
     tls_cursor_tid = tid;
     tls_cursor_epoch = ep;
-    if (queue_owns_cursor(tid)) tt_set_cursor_internal(c, false, false);
+    tls_cursor_apply_epoch = 0;
+    if (queue_owns_cursor(tid)) {
+        uint32_t apply_ep = 0;
+        bool applied_vis = false;
+        set_cursor_apply(c, false, &apply_ep, &applied_vis);
+        if ((is_sys || live_gen != 0) && apply_ep) {
+            tls_cursor_icon_epoch = icon_ep;
+            tls_cursor_applied_visible = applied_vis;
+            tls_cursor_apply_epoch = apply_ep;
+        }
+    }
     /* a destroyed previous cursor (DestroyCursor of the active one; its slot maybe reused since) is no cursor any more: NULL */
     return (uintptr_t)prev >= 0x10000 && (!prev_gen || (c == prev ? live_gen : tt_cursoricon_gen(prev)) != prev_gen) ? NULL : prev;
+}
+static WINAPI HCURSOR tt_SetCursor(HCURSOR c)
+{
+    if (__builtin_expect(cursor_noop_fast(c, tt_current(), true), 1))
+        return c;
+    return set_cursor_slow(c);
 }
 static WINAPI __attribute__((noinline, cold)) HCURSOR get_cursor_slow(void)
 {
@@ -1807,6 +1949,7 @@ static WINAPI __attribute__((noinline, cold)) HCURSOR get_cursor_slow(void)
     tls_cursor = c;
     tls_cursor_tid = tid;
     tls_cursor_epoch = ep;
+    tls_cursor_apply_epoch = 0;
     return c;
 }
 static WINAPI TT_NOSP HCURSOR tt_GetCursor(void)
@@ -1825,16 +1968,25 @@ static WINAPI int tt_ShowCursor(BOOL show)
     (void)my_queue();
     DWORD tid = (DWORD)tt_ensure_thread()->tid;
     tid_list_sbo tids(tid);
+    int delta = show ? 1 : -1;
     int total = 0;
     pthread_mutex_lock(&cursor_state_lock);
     thread_cursor_state *me = find_tcs_locked(tid, true);
-    me->show_delta += show ? 1 : -1;
+    me->show_delta += delta;
     for (DWORD x : tids) {
         if (thread_cursor_state *s = find_tcs_locked(x, false)) total += s->show_delta;
     }
     pthread_mutex_unlock(&cursor_state_lock);
-    if (queue_owns_cursor(tid)) {
+    int prev_total = total - delta;
+    bool local_flip = (prev_total < 0) != (total < 0);
+    if (local_flip) {
+        tls_cursor_apply_epoch = 0;
+        if (tids.count > 1) bump_cursor_apply_epoch();
+    }
+    int cur_show = __atomic_load_n(&show_cursor_count, __ATOMIC_ACQUIRE);
+    if ((local_flip || (cur_show < 0) != (total < 0)) && queue_owns_cursor(tid)) {
         __atomic_store_n(&show_cursor_count, total, __ATOMIC_RELEASE);
+        bump_cursor_apply_epoch();
         tt_set_cursor_internal(__atomic_load_n(&current_cursor, __ATOMIC_ACQUIRE), true, false);
     }
     return total;

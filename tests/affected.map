@@ -17699,3 +17699,8 @@ src/msxml_http.cpp              ^test_sib_http_urlmon_1440\b
 src/urlmon.cpp                  ^test_sib_http_urlmon_1440\b
 tests/sib_http_tls_1440.py      ^test_sib_http_urlmon_1440\b
 tests/test_sib_http_urlmon_1440.c ^test_sib_http_urlmon_1440\b
+src/user32_input.cpp                 ^test_newworld_input_perf_1440\b
+src/user32_misc.cpp                  ^test_newworld_input_perf_1440\b
+src/user32_xproc.cpp                 ^test_newworld_input_perf_1440\b
+src/user32_rawinput.cpp              ^test_newworld_input_perf_1440\b
+tests/test_newworld_input_perf_1440.c ^test_newworld_input_perf_1440\b

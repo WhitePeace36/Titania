@@ -2004,6 +2004,7 @@ bool tt_user32::foreign_match(const xm_win &w, const void *cls, const void *titl
 /* our windows' children in other processes (SetParent across processes): parent -> child, under win_lock */
 struct xchild { HWND parent, child; };
 static std::vector<xchild> *xchildren;
+static size_t xchildren_count;
 void tt_user32::xchild_note(HWND parent, HWND child, bool add)
 {
     pthread_mutex_lock(&win_lock);
@@ -2013,11 +2014,13 @@ void tt_user32::xchild_note(HWND parent, HWND child, bool add)
     }
     for (size_t i = 0; i < xchildren->size(); i++) if ((*xchildren)[i].child == child) { xchildren->erase(xchildren->begin() + (long)i); break; }
     if (add && tt_window_get(parent)) xchildren->push_back({ parent, child });
+    __atomic_store_n(&xchildren_count, xchildren->size(), __ATOMIC_RELEASE);
     pthread_mutex_unlock(&win_lock);
 }
 /* the other processes' windows that are children of our window parent (live ones) */
 void tt_user32::xchildren_of(HWND parent, std::vector<HWND> &out)
 {
+    if (!__atomic_load_n(&xchildren_count, __ATOMIC_ACQUIRE)) return;
     std::vector<HWND> v;
     pthread_mutex_lock(&win_lock);
     if (xchildren) for (const xchild &c : *xchildren) if (c.parent == parent) v.push_back(c.child);

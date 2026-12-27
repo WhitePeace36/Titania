@@ -2209,6 +2209,7 @@ static HWND child_from_point(HWND parent, POINT pt, UINT flags, bool real)
         return on_window(c, pt);
     };
     if (p) {
+        if (!__atomic_load_n(&p->first_child, __ATOMIC_ACQUIRE)) return parent;
         HWND hit = NULL, groupbox = NULL;
         pthread_mutex_lock(&win_lock);
         for (tt_window *c = p->first_child; c; c = c->next_sib) {
@@ -2237,7 +2238,7 @@ static HWND window_from_point_impl(POINT pt, bool send_hittest, bool caller_dpi 
 {
     tt_thread *me = tt_thread_has_teb() ? tt_current() : NULL;
     LPARAM ht_lp = (LPARAM)(((WORD)(short)pt.x) | ((DWORD)(WORD)(short)pt.y << 16));
-    tt_window *w = topmost_child(NULL, [&](tt_window *c) {
+    auto top_matches = [&](tt_window *c) {
         POINT cpt = caller_dpi ? window_dpi_point_for(c, pt) : pt;
         if (!c->visible || c->minimized || !on_window(c, cpt)) return false;
         if (tt_window_is_click_through(c)) return false;
@@ -2246,7 +2247,63 @@ static HWND window_from_point_impl(POINT pt, bool send_hittest, bool caller_dpi 
             if (me && c->thread == me) return false;
         }
         return true;
-    });
+    };
+    if (!send_hittest && !caller_dpi) {
+        /* Geometry-only fast path (WM_MOUSEMOVE hit_test_mouse, TrackMouseEvent): single win_lock
+         * hold across top-level Z-order + full child descent with zero heap allocations. */
+        HWND cur_hwnd = NULL;
+        bool check_xchildren = false;
+        pthread_mutex_lock(&win_lock);
+        tt_window *best = NULL;
+        for (tt_window *c = zlist_first_locked(NULL); c; c = c->next_sib) {
+            if (__atomic_load_n(&c->destroyed, __ATOMIC_ACQUIRE) ||
+                c->parent || tt_is_child(c) || c->message_only) continue;
+            if ((!best || z_above(c, best)) && top_matches(c)) {
+                best = c;
+                if (c->exstyle & WS_EX_TOPMOST) break;
+            }
+        }
+        if (best) {
+            tt_window *cur = best;
+            cur_hwnd = cur->hwnd;
+            LONG ox = cur->rect.left + cur->client.left;
+            LONG oy = cur->rect.top + cur->client.top;
+            for (int depth = 0; depth < 64; depth++) {
+                if (__atomic_load_n(&cur->destroyed, __ATOMIC_ACQUIRE)) break;
+                if (!cur->first_child) { check_xchildren = true; break; }
+                POINT cp = { pt.x - ox, pt.y - oy };
+                tt_window *next = nullptr;
+                for (tt_window *c = cur->first_child; c; c = c->next_sib) {
+                    if (!__atomic_load_n(&c->destroyed, __ATOMIC_ACQUIRE) && c->parent == cur_hwnd && c->visible && on_window(c, cp)) {
+                        next = c;
+                        break;
+                    }
+                }
+                if (!next) { check_xchildren = true; break; }
+                if (!next->enabled) break;
+                cur = next;
+                cur_hwnd = cur->hwnd;
+                ox += cur->rect.left + cur->client.left;
+                oy += cur->rect.top + cur->client.top;
+            }
+        }
+        pthread_mutex_unlock(&win_lock);
+        if (cur_hwnd) {
+            if (check_xchildren) {
+                std::vector<HWND> xs;
+                xchildren_of(cur_hwnd, xs);
+                for (HWND xh : xs) {
+                    tt_xwin_info xi;
+                    if (!foreign(xh, &xi) || !xi.visible || !pt_in(xi.window, pt)) continue;
+                    if (!xi.enabled) break;
+                    cur_hwnd = xh;
+                    break;
+                }
+            }
+            return cur_hwnd;
+        }
+    }
+    tt_window *w = (!send_hittest && !caller_dpi) ? NULL : topmost_child(NULL, top_matches);
     if (!w) {
         /* Local children embedded under another process's top-level window */
         std::vector<HWND> fparents;
@@ -2291,28 +2348,50 @@ static HWND window_from_point_impl(POINT pt, bool send_hittest, bool caller_dpi 
     for (int depth = 0; depth < 64; depth++) {             /* the deepest visible, enabled child under the point */
         w = tt_window_get(cur_hwnd);
         if (!w || w->destroyed) break;
-        LONG ox, oy; client_origin(w, &ox, &oy);
-        POINT cp = { pt.x - ox, pt.y - oy };
-        std::vector<HWND> cands;
-        pthread_mutex_lock(&win_lock);
-        for (tt_window *c = w->first_child; c; c = c->next_sib) {
-            if (!c->destroyed && c->parent == cur_hwnd && c->visible && on_window(c, cp))
-                cands.push_back(c->hwnd);
-        }
-        pthread_mutex_unlock(&win_lock);
-        tt_window *next = nullptr;
-        for (HWND ch : cands) {
-            tt_window *c = tt_window_get(ch);
-            if (!c || c->destroyed || !c->visible) continue;
-            if (send_hittest && me && c->thread == me) {
-                if (tt_SendMessageW(ch, 0x0084 /* WM_NCHITTEST */, 0, ht_lp) == -1 /* HTTRANSPARENT */) continue;
-                c = tt_window_get(ch);
-                if (!c || c->destroyed || !c->visible) continue;
+        HWND next_hwnd = NULL;
+        bool next_enabled = false;
+        if (__atomic_load_n(&w->first_child, __ATOMIC_ACQUIRE)) {
+            LONG ox, oy; client_origin(w, &ox, &oy);
+            POINT cp = { pt.x - ox, pt.y - oy };
+            if (!send_hittest) {
+                pthread_mutex_lock(&win_lock);
+                for (tt_window *c = w->first_child; c; c = c->next_sib) {
+                    if (!c->destroyed && c->parent == cur_hwnd && c->visible && on_window(c, cp)) {
+                        next_hwnd = c->hwnd;
+                        next_enabled = c->enabled;
+                        break;
+                    }
+                }
+                pthread_mutex_unlock(&win_lock);
+            } else {
+                HWND sbo[16];
+                size_t n_sbo = 0;
+                std::vector<HWND> overflow;
+                pthread_mutex_lock(&win_lock);
+                for (tt_window *c = w->first_child; c; c = c->next_sib) {
+                    if (!c->destroyed && c->parent == cur_hwnd && c->visible && on_window(c, cp)) {
+                        if (n_sbo < 16) sbo[n_sbo++] = c->hwnd;
+                        else overflow.push_back(c->hwnd);
+                    }
+                }
+                pthread_mutex_unlock(&win_lock);
+                auto test_cand = [&](HWND ch) -> bool {
+                    tt_window *c = tt_window_get(ch);
+                    if (!c || c->destroyed || !c->visible) return false;
+                    if (me && c->thread == me) {
+                        if (tt_SendMessageW(ch, 0x0084 /* WM_NCHITTEST */, 0, ht_lp) == -1 /* HTTRANSPARENT */) return false;
+                        c = tt_window_get(ch);
+                        if (!c || c->destroyed || !c->visible) return false;
+                    }
+                    next_hwnd = c->hwnd;
+                    next_enabled = c->enabled;
+                    return true;
+                };
+                for (size_t i = 0; i < n_sbo && !test_cand(sbo[i]); i++) {}
+                if (!next_hwnd) for (HWND ch : overflow) if (test_cand(ch)) break;
             }
-            next = c;
-            break;
         }
-        if (!next) {
+        if (!next_hwnd) {
             /* Cross-process children embedded under our local parent (win.c:10852,10862):
              * Win11 WindowFromPoint does not send WM_NCHITTEST across processes. */
             std::vector<HWND> xs;
@@ -2326,8 +2405,8 @@ static HWND window_from_point_impl(POINT pt, bool send_hittest, bool caller_dpi 
             }
             break;
         }
-        if (!next->enabled) break;
-        cur_hwnd = next->hwnd;
+        if (!next_enabled) break;
+        cur_hwnd = next_hwnd;
     }
     return cur_hwnd;
 }
@@ -2338,14 +2417,26 @@ static WINAPI HWND tt_WindowFromPoint(POINT p) { return window_from_point_impl(p
 static inline __attribute__((always_inline)) tt_window *deepest_child_or(tt_window *w, POINT pt, bool *disabled)
 {
     tt_window *cur = w;
+    if (!__atomic_load_n(&cur->first_child, __ATOMIC_ACQUIRE)) return cur;
+    LONG ox, oy; client_origin(cur, &ox, &oy);
+    pthread_mutex_lock(&win_lock);
     for (int depth = 0; depth < 64; depth++) {
-        LONG ox, oy; client_origin(cur, &ox, &oy);
+        if (__atomic_load_n(&cur->destroyed, __ATOMIC_ACQUIRE) || !cur->first_child) break;
         POINT cp = { pt.x - ox, pt.y - oy };
         if (cp.x < 0 || cp.y < 0 || cp.x >= cur->client.right - cur->client.left || cp.y >= cur->client.bottom - cur->client.top) break;
-        tt_window *next = topmost_child(cur->hwnd, [&](tt_window *c) { return c->visible && on_window(c, cp); });
+        tt_window *next = nullptr;
+        for (tt_window *c = cur->first_child; c; c = c->next_sib) {
+            if (!__atomic_load_n(&c->destroyed, __ATOMIC_ACQUIRE) && c->parent == cur->hwnd && c->visible && on_window(c, cp)) {
+                next = c;
+                break;
+            }
+        }
         if (!next || !next->enabled) { *disabled = next != NULL; break; }
         cur = next;
+        ox += cur->rect.left + cur->client.left;
+        oy += cur->rect.top + cur->client.top;
     }
+    pthread_mutex_unlock(&win_lock);
     return cur;
 }
 tt_window *tt_user32::deepest_child(tt_window *w, POINT pt) { bool disabled; return deepest_child_or(w, pt, &disabled); }
@@ -3259,6 +3350,7 @@ static bool thread_has_queue(DWORD tid)
     return found;
 }
 extern "C" void tt_user32_on_attach_input(DWORD from, DWORD to, bool attach);
+namespace tt_user32 { void cursor_on_detach(void); }
 static WINAPI BOOL tt_AttachThreadInput(DWORD from, DWORD to, BOOL attach);
 BOOL tt_user32::attach_thread_input_internal(DWORD from, DWORD to, BOOL attach)
 {
@@ -3310,6 +3402,7 @@ static WINAPI BOOL tt_AttachThreadInput(DWORD from, DWORD to, BOOL attach)
             }
             __atomic_sub_fetch(&attach_count, 1, __ATOMIC_RELEASE);
             pthread_mutex_unlock(&attach_lock);
+            if (dropped) tt_user32::cursor_on_detach();
             tt_user32_on_attach_input(from, to, false);
             if (dropped) for (size_t j = 0; j < n_comp; j++) if (comp_tids[j] != from && comp_tids[j] != to) tt_user32_on_attach_input(comp_tids[j], comp_tids[j], false);
             return TRUE;
