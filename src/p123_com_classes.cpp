@@ -465,10 +465,14 @@ static bool safe_read_wstr(const WCHAR *p, std::u16string *out, size_t max_chars
     if (!tt_peek_len(p, &len)) return false;
     if (len > max_chars) return false;
     if (!len) return true;
-    size_t bytes = 0, alloc_bytes = 0;
-    if (!tt::checked_mul(len, sizeof(WCHAR), &bytes) ||
-        !tt::checked_add(bytes, sizeof(WCHAR), &alloc_bytes) ||
-        !tt::try_alloc_probe(alloc_bytes)) return false;
+    size_t bytes = 0;
+    if (len > out->max_size() || !tt::checked_mul(len, sizeof(WCHAR), &bytes)) return false;
+    if (len > out->capacity()) {
+        std::u16string().swap(*out);
+        size_t sso2 = out->capacity() * 2, cap = len < sso2 ? sso2 : len, ac = 0, ab = 0;
+        if (!tt::checked_add(cap, (size_t)1, &ac) || !tt::checked_mul(ac, sizeof(WCHAR), &ab) ||
+            !tt::try_alloc_probe(ab)) return false;
+    }
     out->resize(len);
     if (!tt_peek_copy(&(*out)[0], p, bytes)) { out->clear(); return false; }
     return true;

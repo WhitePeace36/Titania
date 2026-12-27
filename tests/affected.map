@@ -17276,3 +17276,14 @@ src/p4_com_classes.cpp               ^test_post159_com_1440\b
 src/p2_web_ext.cpp                   ^test_post159_com_1440\b
 src/mf_attr.h                        ^test_post159_com_1440\b
 tests/test_post159_com_1440.c        ^test_post159_com_1440\b
+# String-reserve 2x / dsound SetFX / MSI-API unprobed strings (SIB-STR-RESERVE-2X, SIB-UNCAP-EXACT-RESERVE, SIB-MSIAPI-UNPROBED-STR)
+src/fwpuclnt.cpp                     ^test_sib_str_cpp_1440\b
+src/wldap32.cpp                      ^test_sib_str_cpp_1440\b
+src/wlanapi.cpp                      ^test_sib_str_cpp_1440\b
+src/p123_com_classes.cpp             ^test_sib_str_cpp_1440\b
+src/propsys.cpp                      ^test_sib_str_cpp_1440\b
+src/wbemdisp.cpp                     ^test_sib_str_cpp_1440\b
+src/opcservices.cpp                  ^test_sib_str_cpp_1440\b
+src/dsound.cpp                       ^test_sib_str_cpp_1440\b
+src/msi_api.cpp                      ^test_sib_str_cpp_1440\b
+tests/test_sib_str_cpp_1440.c        ^test_sib_str_cpp_1440\b

@@ -218,6 +218,7 @@ static HRESULT hr_from_win32(DWORD err)
 
 static bool get_uri_raw_u16(IUri *uri, std::u16string &out)
 {
+    out.clear();
     if (!tt_probe_com_iface(uri, 19, true)) return false;
     BSTR_ b = nullptr;
     HRESULT hr = E_FAIL;
@@ -232,15 +233,29 @@ static bool get_uri_raw_u16(IUri *uri, std::u16string &out)
     UINT byte_len = 0;
     if (!tt_peek_copy(&byte_len, (const uint8_t *)b - 4, sizeof(byte_len)))
         return false;
-    UINT len = byte_len / sizeof(WCHAR);
-    size_t payload = (size_t)len * sizeof(WCHAR);
-    if (payload && !tt_mem_readable(b, payload))
+    size_t len = (size_t)(byte_len / sizeof(WCHAR));
+    size_t payload = 0;
+    if (!tt::checked_mul(len, sizeof(WCHAR), &payload) || (payload && !tt_mem_readable(b, payload)))
         return false;
-    if (payload && !tt::try_alloc_probe(payload + sizeof(char16_t))) {
+    if (len > out.max_size()) {
         tt_SysFreeString(b);
         return false;
     }
-    out.assign((const char16_t *)b, len);
+    if (len > out.capacity()) {
+        std::u16string().swap(out);
+        size_t sso2 = out.capacity() * 2, cap = len < sso2 ? sso2 : len, ac = 0, ab = 0;
+        if (!tt::checked_add(cap, (size_t)1, &ac) || !tt::checked_mul(ac, sizeof(char16_t), &ab) ||
+            !tt::try_alloc_probe(ab)) {
+            tt_SysFreeString(b);
+            return false;
+        }
+    }
+    out.resize(len);
+    if (payload && !tt_peek_copy(out.data(), b, payload)) {
+        out.clear();
+        tt_SysFreeString(b);
+        return false;
+    }
     tt_SysFreeString(b);
     return true;
 }

@@ -1195,13 +1195,27 @@ bool probe_read_wstr(const WCHAR *p, std::u16string &out, DWORD &err)
         err = FWP_E_INVALID_PARAMETER_;
         return false;
     }
+    if (!len) return true;
     size_t bytes = 0;
-    if (!tt::checked_mul(len, sizeof(WCHAR), &bytes) || (bytes && !tt::try_alloc_probe(bytes))) {
+    if (len > out.max_size() || !tt::checked_mul(len, sizeof(WCHAR), &bytes)) {
         err = 8 /* ERROR_NOT_ENOUGH_MEMORY */;
         return false;
     }
+    if (len > out.capacity()) {
+        std::u16string().swap(out);
+        size_t sso2 = out.capacity() * 2, cap = len < sso2 ? sso2 : len, ac = 0, ab = 0;
+        if (!tt::checked_add(cap, (size_t)1, &ac) || !tt::checked_mul(ac, sizeof(WCHAR), &ab) ||
+            !tt::try_alloc_probe(ab)) {
+            err = 8 /* ERROR_NOT_ENOUGH_MEMORY */;
+            return false;
+        }
+    }
     out.resize(len);
-    if (bytes) memcpy(out.data(), p, bytes);
+    if (!tt_peek_copy(out.data(), p, bytes)) {
+        out.clear();
+        err = FWP_E_INVALID_PARAMETER_;
+        return false;
+    }
     return true;
 }
 

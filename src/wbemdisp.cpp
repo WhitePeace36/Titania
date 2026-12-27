@@ -1881,12 +1881,20 @@ static bool probe_bstr_copy(BSTR b, std::u16string *out)
 {
     out->clear();
     if (!b) return true;
-    size_t len = 0;
+    size_t len = 0, bytes = 0;
     if (!tt_peek_len(b, &len)) return false;
-    size_t bytes = 0;
-    if (len > (size_t)UINT_MAX || !tt::checked_mul(len + 1, sizeof(char16_t), &bytes) || !tt::try_alloc_probe(bytes))
+    if (!len) return true;
+    if (len > (size_t)UINT_MAX || len > out->max_size() || !tt::checked_mul(len, sizeof(char16_t), &bytes))
         return false;
-    out->assign((const char16_t *)b, len);
+    if (len > out->capacity()) {
+        std::u16string().swap(*out);
+        size_t sso2 = out->capacity() * 2, cap = len < sso2 ? sso2 : len, ac = 0, ab = 0;
+        if (!tt::checked_add(cap, (size_t)1, &ac) || !tt::checked_mul(ac, sizeof(char16_t), &ab) ||
+            !tt::try_alloc_probe(ab))
+            return false;
+    }
+    out->resize(len);
+    if (!tt_peek_copy(out->data(), b, bytes)) { out->clear(); return false; }
     return true;
 }
 

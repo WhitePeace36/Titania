@@ -86,6 +86,114 @@ void set_last_error_record(int code, const std::vector<ustr> &args)
 
 template <class T> static Ptr<T> get(DWORD h, ObjType t) { return Ptr<T>(static_cast<T *>(handle_get(h, t))); }
 
+template <class S> static bool msi_try_resize(S &out, size_t len)
+{
+    if (len > out.max_size()) return false;
+    if (len > out.capacity()) {
+        S().swap(out);
+        size_t sso2 = out.capacity() * 2, cap = len < sso2 ? sso2 : len, ac = 0, ab = 0;
+        if (!tt::checked_add(cap, (size_t)1, &ac) ||
+            !tt::checked_mul(ac, sizeof(typename S::value_type), &ab) ||
+            !tt::try_alloc_probe(ab))
+            return false;
+    }
+    out.resize(len);
+    return true;
+}
+
+/* Fault- and OOM-safe guest string readers (returns 0 ok, -1 invalid/unreadable ptr, -2 OOM). */
+static int msi_probe_wstr(const WCHAR *s, ustr &out)
+{
+    out.clear();
+    if (!s) return 0;
+    size_t len = 0, bytes = 0;
+    if (!tt_peek_len(s, &len)) return -1;
+    if (!len) return 0;
+    if (!tt::checked_mul(len, sizeof(WCHAR), &bytes) || !msi_try_resize(out, len)) return -2;
+    if (!tt_peek_copy(out.data(), s, bytes)) { out.clear(); return -1; }
+    return 0;
+}
+
+static int msi_probe_astr_to_u16(const char *s, ustr &out)
+{
+    out.clear();
+    if (!s) return 0;
+    size_t len = 0;
+    if (!tt_peek_len(s, &len)) return -1;
+    if (!len) return 0;
+    std::string raw;
+    if (!msi_try_resize(raw, len)) return -2;
+    if (!tt_peek_copy(raw.data(), s, len)) return -1;
+    tt::TryBuf wbuf;
+    size_t pos = 0;
+    while (pos < len) {
+        size_t take = std::min<size_t>(0x10000000u, len - pos);
+        if (pos + take < len) {
+            size_t tail = tt_mb_tail(tt_acp, raw.data() + pos, take);
+            if (tail > 0 && tail < take) take -= tail;
+        }
+        int need = tt_acp_to_utf16(raw.data() + pos, (int)take, nullptr, 0);
+        if (need < 0) return -1;
+        if (need > 0) {
+            size_t nb = 0;
+            if (!tt::checked_mul((size_t)need, sizeof(WCHAR), &nb)) return -2;
+            if (pos == 0 && take == len) {
+                if (!msi_try_resize(out, (size_t)need)) return -2;
+                int got = tt_acp_to_utf16(raw.data(), (int)take, (WCHAR *)out.data(), need);
+                if (got < 0) { out.clear(); return -1; }
+                out.resize((size_t)got);
+                return 0;
+            }
+            WCHAR *tmp = (WCHAR *)malloc(nb);
+            if (!tmp) return -2;
+            int got = tt_acp_to_utf16(raw.data() + pos, (int)take, tmp, need);
+            bool ok = got >= 0 && (got == 0 || wbuf.append(tmp, (size_t)got * sizeof(WCHAR)));
+            free(tmp);
+            if (!ok) return got < 0 ? -1 : -2;
+        }
+        pos += take;
+    }
+    size_t wlen = wbuf.size() / sizeof(WCHAR);
+    if (!wlen) return 0;
+    if (!msi_try_resize(out, wlen)) return -2;
+    memcpy(out.data(), wbuf.data(), wlen * sizeof(WCHAR));
+    return 0;
+}
+
+static bool msi_u16_to_utf8(const ustr &in, std::string &out)
+{
+    out.clear();
+    if (in.empty()) return true;
+    tt::TryBuf ubuf;
+    size_t pos = 0;
+    while (pos < in.size()) {
+        size_t take = std::min<size_t>(0x10000000u, in.size() - pos);
+        if (pos + take < in.size() && in[pos + take - 1] >= 0xD800u && in[pos + take - 1] <= 0xDBFFu) take--;
+        if (!take) take = 1;
+        int need = tt_utf16_to_utf8((const WCHAR *)(in.data() + pos), (int)take, nullptr, 0);
+        if (need < 0) return false;
+        if (need > 0) {
+            if (pos == 0 && take == in.size()) {
+                if (!msi_try_resize(out, (size_t)need)) return false;
+                int got = tt_utf16_to_utf8((const WCHAR *)in.data(), (int)take, out.data(), need);
+                if (got < 0) { out.clear(); return false; }
+                out.resize((size_t)got);
+                return true;
+            }
+            char *tmp = (char *)malloc((size_t)need);
+            if (!tmp) return false;
+            int got = tt_utf16_to_utf8((const WCHAR *)(in.data() + pos), (int)take, tmp, need);
+            bool ok = got >= 0 && (got == 0 || ubuf.append(tmp, (size_t)got));
+            free(tmp);
+            if (!ok) return false;
+        }
+        pos += take;
+    }
+    if (!msi_try_resize(out, ubuf.size())) return false;
+    if (ubuf.size()) memcpy(out.data(), ubuf.data(), ubuf.size());
+    return true;
+}
+
 /* ------------------------------------------------------------------ handles */
 
 static WINAPI UINT tt_MsiCloseHandle(DWORD h)
@@ -104,24 +212,24 @@ static WINAPI DWORD tt_MsiGetLastErrorRecord(void)
 
 /* ------------------------------------------------------------------ databases */
 
-static UINT open_database(const ustr &path, const WCHAR *persist, DWORD *ph)
+static UINT open_database(const ustr &path, uintptr_t persist_raw, const ustr &persist_out, DWORD *ph)
 {
-    if (!ph) return ERROR_INVALID_PARAMETER;
+    if (!ph || !tt_mem_writable(ph, sizeof(*ph))) return ERROR_INVALID_PARAMETER;
     *ph = 0;
-    uintptr_t m = (uintptr_t)persist;
-    ustr out;
     int mode;
-    if (m < 0x10000) {
-        mode = (int)(m & ~(uintptr_t)(16 | 32));   /* MSIDBOPEN_PATCHFILE */
+    if (persist_raw < 0x10000) {
+        mode = (int)(persist_raw & ~(uintptr_t)(16 | 32));   /* MSIDBOPEN_PATCHFILE */
         if (mode > 4) return ERROR_INVALID_PARAMETER;
-    } else { out = wz(persist); mode = 1; }
+    } else {
+        mode = 1;
+    }
     if (path.empty()) return ERROR_INVALID_PARAMETER;
     Ptr<Database> db(new (std::nothrow) Database());
     if (!db) return 14 /* ERROR_OUTOFMEMORY */;
-    UINT r = db->open(path, mode, out);
+    UINT r = db->open(path, mode, persist_out);
     if (r) return r;
     /* MSIDBOPEN_PATCHFILE: a patch package (a new one is made as one) */
-    if (m < 0x10000 && (m & 32)) {
+    if (persist_raw < 0x10000 && (persist_raw & 32)) {
         if (mode == 3 || mode == 4) memcpy(db->clsid, CLSID_MSI_PATCH, 16);
         else if (memcmp(db->clsid, CLSID_MSI_PATCH, 16)) return E_OPEN_FAILED;
     }
@@ -130,17 +238,31 @@ static UINT open_database(const ustr &path, const WCHAR *persist, DWORD *ph)
 }
 static WINAPI UINT tt_MsiOpenDatabaseW(const WCHAR *path, const WCHAR *persist, DWORD *ph)
 {
-    if (!path) return ERROR_INVALID_PARAMETER;
-    UINT r = open_database(wz(path), persist, ph);
+    if (!path || !ph || !tt_mem_writable(ph, sizeof(*ph))) return ERROR_INVALID_PARAMETER;
+    ustr wp, pout;
+    int pr = msi_probe_wstr(path, wp);
+    if (pr) return pr == -2 ? 14 : ERROR_INVALID_PARAMETER;
+    uintptr_t m = (uintptr_t)persist;
+    if (m >= 0x10000) {
+        pr = msi_probe_wstr(persist, pout);
+        if (pr) return pr == -2 ? 14 : ERROR_INVALID_PARAMETER;
+    }
+    UINT r = open_database(wp, m, pout, ph);
     if (r == ERROR_SUCCESS || r == E_OPEN_FAILED || r == E_CREATE_FAILED) tt_set_last_error(0);
     return r;
 }
 static WINAPI UINT tt_MsiOpenDatabaseA(const char *path, const char *persist, DWORD *ph)
 {
-    if (!path) return ERROR_INVALID_PARAMETER;
-    UINT r;
-    if ((uintptr_t)persist < 0x10000) r = open_database(ansi_to_u16(path), (const WCHAR *)persist, ph);
-    else { ustr p = ansi_to_u16(persist); r = open_database(ansi_to_u16(path), wc(p), ph); }
+    if (!path || !ph || !tt_mem_writable(ph, sizeof(*ph))) return ERROR_INVALID_PARAMETER;
+    ustr wp, pout;
+    int pr = msi_probe_astr_to_u16(path, wp);
+    if (pr) return pr == -2 ? 14 : ERROR_INVALID_PARAMETER;
+    uintptr_t m = (uintptr_t)persist;
+    if (m >= 0x10000) {
+        pr = msi_probe_astr_to_u16(persist, pout);
+        if (pr) return pr == -2 ? 14 : ERROR_INVALID_PARAMETER;
+    }
+    UINT r = open_database(wp, m, pout, ph);
     if (r == ERROR_SUCCESS || r == E_OPEN_FAILED || r == E_CREATE_FAILED) tt_set_last_error(0);
     return r;
 }
@@ -193,17 +315,23 @@ static UINT open_view(DWORD hdb, const ustr &q, DWORD *ph)
 }
 static WINAPI UINT tt_MsiDatabaseOpenViewW(DWORD hdb, const WCHAR *q, DWORD *ph)
 {
-    if (!ph) return ERROR_INVALID_PARAMETER;
+    if (!ph || !tt_mem_writable(ph, sizeof(*ph))) return ERROR_INVALID_PARAMETER;
     if (!remote_of(hdb, O_DB) && !get<Database>(hdb, O_DB)) return ERROR_INVALID_HANDLE;
     if (!q) { tt_set_last_error(0); return E_BAD_QUERY_SYNTAX; }
-    return open_view(hdb, wz(q), ph);
+    ustr wq;
+    int pr = msi_probe_wstr(q, wq);
+    if (pr) return pr == -2 ? 14 : ERROR_INVALID_PARAMETER;
+    return open_view(hdb, wq, ph);
 }
 static WINAPI UINT tt_MsiDatabaseOpenViewA(DWORD hdb, const char *q, DWORD *ph)
 {
-    if (!ph) return ERROR_INVALID_PARAMETER;
+    if (!ph || !tt_mem_writable(ph, sizeof(*ph))) return ERROR_INVALID_PARAMETER;
     if (!remote_of(hdb, O_DB) && !get<Database>(hdb, O_DB)) return ERROR_INVALID_HANDLE;
     if (!q) { tt_set_last_error(0); return E_BAD_QUERY_SYNTAX; }
-    return open_view(hdb, ansi_to_u16(q), ph);
+    ustr wq;
+    int pr = msi_probe_astr_to_u16(q, wq);
+    if (pr) return pr == -2 ? 14 : ERROR_INVALID_PARAMETER;
+    return open_view(hdb, wq, ph);
 }
 
 /* ------------------------------------------------------------------ views */
@@ -417,7 +545,7 @@ static WINAPI int tt_MsiViewGetErrorA(DWORD hv, char *buf, DWORD *len)
 
 static UINT primary_keys(DWORD hdb, const ustr &table, DWORD *phrec)
 {
-    if (!phrec) return ERROR_INVALID_PARAMETER;
+    if (!phrec || !tt_mem_writable(phrec, sizeof(*phrec))) return ERROR_INVALID_PARAMETER;
     *phrec = 0;
     if (DWORD rh = remote_of(hdb, O_DB)) return r_primary_keys(rh, table, phrec);
     Ptr<Database> db = db_of(hdb);
@@ -439,13 +567,19 @@ static UINT primary_keys(DWORD hdb, const ustr &table, DWORD *phrec)
 }
 static WINAPI UINT tt_MsiDatabaseGetPrimaryKeysW(DWORD hdb, const WCHAR *table, DWORD *phrec)
 {
-    if (!table) return ERROR_INVALID_PARAMETER;
-    return primary_keys(hdb, wz(table), phrec);
+    if (!table || !phrec || !tt_mem_writable(phrec, sizeof(*phrec))) return ERROR_INVALID_PARAMETER;
+    ustr wt;
+    int pr = msi_probe_wstr(table, wt);
+    if (pr) return pr == -2 ? 14 : ERROR_INVALID_PARAMETER;
+    return primary_keys(hdb, wt, phrec);
 }
 static WINAPI UINT tt_MsiDatabaseGetPrimaryKeysA(DWORD hdb, const char *table, DWORD *phrec)
 {
-    if (!table) return ERROR_INVALID_PARAMETER;
-    return primary_keys(hdb, ansi_to_u16(table), phrec);
+    if (!table || !phrec || !tt_mem_writable(phrec, sizeof(*phrec))) return ERROR_INVALID_PARAMETER;
+    ustr wt;
+    int pr = msi_probe_astr_to_u16(table, wt);
+    if (pr) return pr == -2 ? 14 : ERROR_INVALID_PARAMETER;
+    return primary_keys(hdb, wt, phrec);
 }
 /* MSICONDITION: FALSE 0, TRUE 1, NONE 2, ERROR 3 */
 static int table_persistent(DWORD hdb, const ustr &table)
@@ -459,8 +593,20 @@ static int table_persistent(DWORD hdb, const ustr &table)
     if (!t) return 2;
     return t->temporary ? 0 : 1;
 }
-static WINAPI int tt_MsiDatabaseIsTablePersistentW(DWORD hdb, const WCHAR *table) { return table ? table_persistent(hdb, wz(table)) : 3; }
-static WINAPI int tt_MsiDatabaseIsTablePersistentA(DWORD hdb, const char *table) { return table ? table_persistent(hdb, ansi_to_u16(table)) : 3; }
+static WINAPI int tt_MsiDatabaseIsTablePersistentW(DWORD hdb, const WCHAR *table)
+{
+    if (!table) return 3;
+    ustr wt;
+    if (msi_probe_wstr(table, wt)) return 3;
+    return table_persistent(hdb, wt);
+}
+static WINAPI int tt_MsiDatabaseIsTablePersistentA(DWORD hdb, const char *table)
+{
+    if (!table) return 3;
+    ustr wt;
+    if (msi_probe_astr_to_u16(table, wt)) return 3;
+    return table_persistent(hdb, wt);
+}
 
 /* MsiDatabaseApplyTransform: a transform file (src/msi_patch.cpp); cond: MSITRANSFORM_ERROR_* to suppress */
 static WINAPI UINT tt_MsiDatabaseApplyTransformW(DWORD hdb, const WCHAR *path, int cond)
@@ -468,13 +614,24 @@ static WINAPI UINT tt_MsiDatabaseApplyTransformW(DWORD hdb, const WCHAR *path, i
     if (cond & ~0x13F) return ERROR_INVALID_PARAMETER;
     Ptr<Database> db = db_of(hdb);
     if (!db || (in_custom_action() && db->pkg_props_cb)) return ERROR_INVALID_HANDLE;
-    if (!path || !*path) return ERROR_INVALID_PARAMETER;
-    return transform_apply_file(db.get(), wz(path), cond);
+    if (!path) return ERROR_INVALID_PARAMETER;
+    ustr wp;
+    int pr = msi_probe_wstr(path, wp);
+    if (pr) return pr == -2 ? 14 : ERROR_INVALID_PARAMETER;
+    if (wp.empty()) return ERROR_INVALID_PARAMETER;
+    return transform_apply_file(db.get(), wp, cond);
 }
 static WINAPI UINT tt_MsiDatabaseApplyTransformA(DWORD hdb, const char *path, int cond)
 {
-    ustr w = ansi_to_u16(path);
-    return tt_MsiDatabaseApplyTransformW(hdb, path ? wc(w) : nullptr, cond);
+    if (cond & ~0x13F) return ERROR_INVALID_PARAMETER;
+    Ptr<Database> db = db_of(hdb);
+    if (!db || (in_custom_action() && db->pkg_props_cb)) return ERROR_INVALID_HANDLE;
+    if (!path) return ERROR_INVALID_PARAMETER;
+    ustr wp;
+    int pr = msi_probe_astr_to_u16(path, wp);
+    if (pr) return pr == -2 ? 14 : ERROR_INVALID_PARAMETER;
+    if (wp.empty()) return ERROR_INVALID_PARAMETER;
+    return transform_apply_file(db.get(), wp, cond);
 }
 
 /* ------------------------------------------------------------------ records */
@@ -532,24 +689,36 @@ static WINAPI UINT tt_MsiRecordGetStringA(DWORD h, UINT i, char *buf, DWORD *len
     if (e) return e;
     return copy_out_a(s, buf, len);
 }
-static UINT record_set_string(DWORD h, UINT i, const ustr &s)
+static UINT record_set_string(DWORD h, UINT i, ustr &&s)
 {
     Ptr<Record> r = get<Record>(h, O_RECORD);
     if (!r) return ERROR_INVALID_HANDLE;
     if (!r->in(i)) return ERROR_INVALID_PARAMETER;
+    Field f;
+    if (!s.empty()) { f.k = Field::STR; f.s = std::move(s); }
     tt::ScopedLock l(r->lock);
-    r->f[i] = Field::of(s);
+    r->f[i] = std::move(f);
     return ERROR_SUCCESS;
 }
 static WINAPI UINT tt_MsiRecordSetStringW(DWORD h, UINT i, const WCHAR *s)
 {
     if (!get<Record>(h, O_RECORD)) return ERROR_INVALID_HANDLE;
-    return record_set_string(h, i, wz(s));
+    ustr ws;
+    if (s) {
+        int pr = msi_probe_wstr(s, ws);
+        if (pr) return pr == -2 ? 14 : ERROR_INVALID_PARAMETER;
+    }
+    return record_set_string(h, i, std::move(ws));
 }
 static WINAPI UINT tt_MsiRecordSetStringA(DWORD h, UINT i, const char *s)
 {
     if (!get<Record>(h, O_RECORD)) return ERROR_INVALID_HANDLE;
-    return record_set_string(h, i, ansi_to_u16(s));
+    ustr ws;
+    if (s) {
+        int pr = msi_probe_astr_to_u16(s, ws);
+        if (pr) return pr == -2 ? 14 : ERROR_INVALID_PARAMETER;
+    }
+    return record_set_string(h, i, std::move(ws));
 }
 static WINAPI BOOL tt_MsiRecordIsNull(DWORD h, UINT i)
 {
@@ -761,19 +930,30 @@ static UINT record_set_stream(DWORD h, UINT i, const char *upath, bool reset)
     }
     return ERROR_SUCCESS;
 }
-static WINAPI UINT tt_MsiRecordSetStreamW(DWORD h, UINT i, const WCHAR *path)
+static UINT record_set_stream_u16(DWORD h, UINT i, const ustr &wp)
 {
-    if (!path) return record_set_stream(h, i, nullptr, true);
-    char *u = tt_win_to_unix(u8(wz(path)).c_str());
+    std::string u8p;
+    if (!msi_u16_to_utf8(wp, u8p)) return 14 /* ERROR_OUTOFMEMORY */;
+    char *u = tt_win_to_unix(u8p.c_str());
     UINT r = record_set_stream(h, i, u, false);
     free(u);
     return r;
 }
+static WINAPI UINT tt_MsiRecordSetStreamW(DWORD h, UINT i, const WCHAR *path)
+{
+    if (!path) return record_set_stream(h, i, nullptr, true);
+    ustr wp;
+    int pr = msi_probe_wstr(path, wp);
+    if (pr) return pr == -2 ? 14 : ERROR_INVALID_PARAMETER;
+    return record_set_stream_u16(h, i, wp);
+}
 static WINAPI UINT tt_MsiRecordSetStreamA(DWORD h, UINT i, const char *path)
 {
     if (!path) return record_set_stream(h, i, nullptr, true);
-    ustr w = ansi_to_u16(path);
-    return tt_MsiRecordSetStreamW(h, i, wc(w));
+    ustr wp;
+    int pr = msi_probe_astr_to_u16(path, wp);
+    if (pr) return pr == -2 ? 14 : ERROR_INVALID_PARAMETER;
+    return record_set_stream_u16(h, i, wp);
 }
 static WINAPI UINT tt_MsiFormatRecordW(DWORD hinst, DWORD hrec, WCHAR *buf, DWORD *len)
 {
@@ -915,16 +1095,18 @@ static UINT get_suminfo(DWORD hdb, const ustr &path, UINT updates, DWORD *ph)
 static WINAPI UINT tt_MsiGetSummaryInformationW(DWORD hdb, const WCHAR *path, UINT updates, DWORD *ph)
 {
     ustr wp;
-    if (path && !probe_wstr(path, wp)) return ERROR_INVALID_PARAMETER;
+    if (path) {
+        int pr = msi_probe_wstr(path, wp);
+        if (pr) return pr == -2 ? 14 : ERROR_INVALID_PARAMETER;
+    }
     return get_suminfo(hdb, wp, updates, ph);
 }
 static WINAPI UINT tt_MsiGetSummaryInformationA(DWORD hdb, const char *path, UINT updates, DWORD *ph)
 {
     ustr wp;
     if (path) {
-        std::string ap;
-        if (!probe_astr(path, ap)) return ERROR_INVALID_PARAMETER;
-        wp = ansi_to_u16(ap.c_str());
+        int pr = msi_probe_astr_to_u16(path, wp);
+        if (pr) return pr == -2 ? 14 : ERROR_INVALID_PARAMETER;
     }
     return get_suminfo(hdb, wp, updates, ph);
 }
@@ -1149,7 +1331,10 @@ static UINT suminfo_set(DWORD h, UINT pid, UINT type, int iv, const FILETIME_ *f
         }
         /* [MS-OLEPS] VT_LPSTR count includes NUL and is a 32-bit DWORD */
         if (src_n >= (size_t)UINT32_MAX) return 14 /* ERROR_OUTOFMEMORY */;
-        if (src_n) p.s.assign(src_p, src_n);
+        if (src_n) {
+            if (!msi_try_resize(p.s, src_n)) return 14 /* ERROR_OUTOFMEMORY */;
+            memcpy(p.s.data(), src_p, src_n);
+        }
     }
     si->si->props[pid] = std::move(p);
     return ERROR_SUCCESS;

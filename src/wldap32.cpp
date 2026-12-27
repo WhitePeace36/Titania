@@ -382,8 +382,15 @@ static inline bool safe_read_cstr(const char *s, std::string &out, size_t max_le
     if (!s) return true;
     size_t len = 0;
     if (!tt_safe_cstrnlen(s, max_len, &len)) return false;
-    if (len && !tt::try_alloc_probe(len)) return false;
-    out.assign(s, len);
+    if (!len) return true;
+    if (len > out.max_size()) return false;
+    if (len > out.capacity()) {
+        std::string().swap(out);
+        size_t sso2 = out.capacity() * 2, cap = len < sso2 ? sso2 : len, ab = 0;
+        if (!tt::checked_add(cap, (size_t)1, &ab) || !tt::try_alloc_probe(ab)) return false;
+    }
+    out.resize(len);
+    if (!tt_peek_copy(&out[0], s, len)) { out.clear(); return false; }
     return true;
 }
 static inline bool safe_read_wstr(const WCHAR *w, std::u16string &out, size_t max_len = SIZE_MAX / sizeof(WCHAR))
@@ -391,10 +398,15 @@ static inline bool safe_read_wstr(const WCHAR *w, std::u16string &out, size_t ma
     out.clear();
     if (!w) return true;
     size_t len = 0, bytes = 0;
-    if (!tt_safe_cwcsnlen(w, max_len, &len) || !tt::checked_mul(len, sizeof(WCHAR), &bytes)) return false;
-    if (bytes && !tt::try_alloc_probe(bytes)) return false;
+    if (!tt_safe_cwcsnlen(w, max_len, &len) || len > out.max_size() || !tt::checked_mul(len, sizeof(WCHAR), &bytes)) return false;
+    if (!len) return true;
+    if (len > out.capacity()) {
+        std::u16string().swap(out);
+        size_t sso2 = out.capacity() * 2, cap = len < sso2 ? sso2 : len, ac = 0, ab = 0;
+        if (!tt::checked_add(cap, (size_t)1, &ac) || !tt::checked_mul(ac, sizeof(WCHAR), &ab) || !tt::try_alloc_probe(ab)) return false;
+    }
     out.resize(len);
-    if (bytes) memcpy(&out[0], w, bytes);
+    if (!tt_peek_copy(&out[0], w, bytes)) { out.clear(); return false; }
     return true;
 }
 

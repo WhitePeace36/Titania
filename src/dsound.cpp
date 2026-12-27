@@ -1671,6 +1671,28 @@ HRESULT WINAPI Buffer::SetFX(DWORD count, DSEFFECTDESC *desc, DWORD *results)
         return DSERR_INVALIDCALL;
     }
     {
+        size_t k = (copy != nullptr && fxdata == nullptr) ? 1 : 0;   /* a job per buffer with application effects */
+        for (Buffer *b : dev->buffers) k += (b->fxdata != nullptr);
+        if (dev->fx_jobs.capacity() < k) {
+            size_t cur = dev->fx_jobs.capacity();
+            size_t grow = (cur && cur <= SIZE_MAX / 2 && cur * 2 > k) ? cur * 2 : k;
+            size_t bytes = 0, exact_bytes = 0;
+            if (grow <= dev->fx_jobs.max_size() &&
+                tt::checked_mul(grow, sizeof(dev->fx_jobs[0]), &bytes) &&
+                tt::try_alloc_probe(bytes)) {
+                dev->fx_jobs.reserve(grow);
+            } else if (k <= dev->fx_jobs.max_size() &&
+                       tt::checked_mul(k, sizeof(dev->fx_jobs[0]), &exact_bytes) &&
+                       tt::try_alloc_probe(exact_bytes)) {
+                dev->fx_jobs.reserve(k);
+            } else {
+                dev->lock.unlock();
+                fx_lock.unlock();
+                free(copy);
+                release_fx_slots(slots);
+                return DSERR_OUTOFMEMORY;
+            }
+        }
         for (FxSlot &s : slots) {
             if (!s.core()) continue;
             if (!s.core()->pin) { dev->addref(); s.core()->pin = dev; }   /* the device outlives every lock read of the core */
@@ -1684,9 +1706,6 @@ HRESULT WINAPI Buffer::SetFX(DWORD count, DSEFFECTDESC *desc, DWORD *results)
             tt::ScopedLock dl(dev->dsp_lock);
             for (FxSlot &s : old) if (s.core()) s.core()->set_lock(nullptr);
         }
-        size_t k = 0;   /* a job per buffer with application effects */
-        for (Buffer *b : dev->buffers) k += (b->fxdata != nullptr);
-        if (dev->fx_jobs.capacity() < k) dev->fx_jobs.reserve(k);
         dev->lock.unlock();
     }
     fx_lock.unlock();

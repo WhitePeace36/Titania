@@ -6401,7 +6401,7 @@ static HRESULT pb_read_var(IPropertyBag_ps *bag, const WCHAR *name, USHORT vt, P
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     memset(out, 0, sizeof(*out));
     size_t nlen = 0;
-    if (!bag || !name || !tt_safe_cwcsnlen(name, 32768, &nlen) || !tt_probe_com_slots(bag, { 3 }, false))
+    if (!bag || !name || !tt_peek_len(name, &nlen) || !tt_probe_com_slots(bag, { 3 }, false))
         return E_INVALIDARG;
     out->vt = vt;
     HRESULT hr = E_FAIL;
@@ -6422,7 +6422,7 @@ static HRESULT pb_read_var(IPropertyBag_ps *bag, const WCHAR *name, USHORT vt, P
 static HRESULT pb_write_var(IPropertyBag_ps *bag, const WCHAR *name, PROPVARIANT *var)
 {
     size_t nlen = 0;
-    if (!bag || !name || !var || !tt_safe_cwcsnlen(name, 32768, &nlen) || !tt_probe_com_slots(bag, { 4 }, false))
+    if (!bag || !name || !var || !tt_peek_len(name, &nlen) || !tt_probe_com_slots(bag, { 4 }, false))
         return E_INVALIDARG;
     tt::AppCall app;
     return bag->Write(name, var);
@@ -6638,16 +6638,23 @@ static WINAPI HRESULT tt_PSPropertyBag_WritePropertyKey(IPropertyBag_ps *bag, co
 }
 static bool pb_subname(const WCHAR *name, const char *sfx, std::u16string &out)
 {
+    out.clear();
     size_t len = 0;
     if (!name || !tt_peek_len(name, &len)) return false;
-    size_t sfx_len = strlen(sfx), total = 0, bytes = 0;
-    if (!tt::checked_add(len, sfx_len + 1, &total) || !tt::checked_mul(total, sizeof(char16_t), &bytes) ||
-        !tt::try_alloc_probe(bytes))
+    size_t sfx_len = strlen(sfx), need = 0, name_bytes = 0;
+    if (!tt::checked_add(len, sfx_len, &need) || need > out.max_size() ||
+        !tt::checked_mul(len, sizeof(char16_t), &name_bytes))
         return false;
-    out.clear();
-    out.reserve(len + sfx_len);
-    out.append((const char16_t *)name, len);
-    for (; *sfx; sfx++) out.push_back((char16_t)(unsigned char)*sfx);
+    if (need > out.capacity()) {
+        std::u16string().swap(out);
+        size_t sso2 = out.capacity() * 2, cap = need < sso2 ? sso2 : need, ac = 0, ab = 0;
+        if (!tt::checked_add(cap, (size_t)1, &ac) || !tt::checked_mul(ac, sizeof(char16_t), &ab) ||
+            !tt::try_alloc_probe(ab))
+            return false;
+    }
+    out.resize(need);
+    if (name_bytes && !tt_peek_copy(out.data(), name, name_bytes)) { out.clear(); return false; }
+    for (size_t i = 0; i < sfx_len; i++) out[len + i] = (char16_t)(unsigned char)sfx[i];
     return true;
 }
 static WINAPI HRESULT tt_PSPropertyBag_ReadPOINTL(IPropertyBag_ps *bag, const WCHAR *name, POINTL_ps *val)
