@@ -579,12 +579,11 @@ static WINAPI __attribute__((noinline)) LRESULT def_wndproc_w_slow(HWND h, UINT 
             if (m == WM_LBUTTONDOWN || m == WM_RBUTTONDOWN || m == WM_MBUTTONDOWN || m == WM_XBUTTONDOWN) { typedef BOOL (WINAPI *mb_t)(UINT); static mb_t mb = (mb_t)tt_builtin_lookup("user32", "MessageBeep"); if (mb) mb(0); }
             break;
         }
-        case 1: {   /* HTCLIENT: the class cursor of the window under the pointer */
+        case 1: {   /* HTCLIENT: the class cursor of the window under the pointer; Win11 returns FALSE */
             tt_window *t = tt_window_get((HWND)wp);
             HCURSOR c = t ? t->cls->cursor : NULL;
-            if (!c) return FALSE;
-            tt_set_cursor_internal(c);
-            return TRUE;
+            if (c) tt_set_cursor_internal(c);
+            return FALSE;
         }
         case 10: case 11: id = 32644; break;   /* HTLEFT, HTRIGHT: IDC_SIZEWE */
         case 12: case 15: id = 32645; break;   /* HTTOP, HTBOTTOM: IDC_SIZENS */
@@ -594,8 +593,8 @@ static WINAPI __attribute__((noinline)) LRESULT def_wndproc_w_slow(HWND h, UINT 
         typedef HCURSOR (WINAPI *lc_t)(HINSTANCE, LPCWSTR);
         static lc_t lc = (lc_t)tt_builtin_lookup("user32", "LoadCursorW");
         HCURSOR c = lc ? lc(NULL, (LPCWSTR)(uintptr_t)id) : NULL;
-        HCURSOR old = tt_set_cursor_internal(c ? c : (HCURSOR)(uintptr_t)id);
-        return (LRESULT)old;
+        tt_set_cursor_internal(c ? c : (HCURSOR)(uintptr_t)id);
+        return (hit >= 10 && hit <= 17) ? TRUE : FALSE;   /* Win11 26100: TRUE on sizing borders only */
     }
     case WM_GETTEXT: return title_text_w(h, (LPWSTR)lp, (int)wp);
     case WM_GETTEXTLENGTH: return title_len_w(h);

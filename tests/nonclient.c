@@ -1043,7 +1043,8 @@ static void test_mouse_messages(void)
     CHECK(GetCursor() == LoadCursorW(NULL, (LPCWSTR)IDC_SIZEWE));
     SendMessageW(c, WM_SETCURSOR, (WPARAM)c, MAKELPARAM(HTBOTTOMRIGHT, WM_MOUSEMOVE));
     CHECK(GetCursor() == LoadCursorW(NULL, (LPCWSTR)IDC_SIZENWSE));
-    CHECK(SendMessageW(c, WM_SETCURSOR, (WPARAM)c, MAKELPARAM(HTCLIENT, WM_MOUSEMOVE)) == TRUE && GetCursor() == LoadCursorW(NULL, (LPCWSTR)IDC_ARROW));
+    /* Win11 26100 (sweep120_win26100_{x64,x86}.tsv S120-GSA-05 sc_cl1=0): DefWindowProcW(WM_SETCURSOR, HTCLIENT) sets class cursor and returns FALSE */
+    CHECK(SendMessageW(c, WM_SETCURSOR, (WPARAM)c, MAKELPARAM(HTCLIENT, WM_MOUSEMOVE)) == FALSE && GetCursor() == LoadCursorW(NULL, (LPCWSTR)IDC_ARROW));
     HWND nc = CreateWindowExW(0, L"MouseTestNoCursor", L"", WS_POPUP, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
     CHECK(DefWindowProcW(nc, WM_SETCURSOR, (WPARAM)nc, MAKELPARAM(HTCLIENT, WM_MOUSEMOVE)) == FALSE);   /* no class cursor */
     DestroyWindow(nc);

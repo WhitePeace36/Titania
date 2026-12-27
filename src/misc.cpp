@@ -898,7 +898,7 @@ void tt_com_imm_leave(void)
 }
 static WINAPI LONG tt_CoInitializeEx(void *r, DWORD m)
 {
-    if (r) return E_INVALIDARG;
+    if (r || (m & ~0xEu)) return E_INVALIDARG;
     int want = (m & 2 /* COINIT_APARTMENTTHREADED */) ? APT_STA : APT_MTA;
     tell_spies([&](IInitializeSpy *s) { s->PreInitialize(m, (DWORD)com_init); });
     if ((imm_apt & IMM_CREATED) && want == APT_MTA && com_init == 1 && com_apt != APT_MTA) { tt_com_imm_leave(); imm_apt = IMM_BROKEN; }
@@ -1393,7 +1393,10 @@ static WINAPI LONG tt_CoWaitForMultipleHandles(DWORD flags, DWORD ms, ULONG n, c
 /* CoWaitForMultipleObjects (Windows 8+): CWMO_DEFAULT 0, CWMO_DISPATCH_CALLS 1, CWMO_DISPATCH_WINDOW_MESSAGES 2 */
 static WINAPI LONG tt_CoWaitForMultipleObjects(DWORD flags, DWORD ms, ULONG n, const HANDLE *hs, DWORD *index)
 {
-    (void)flags;
+    if (flags & ~3u) {
+        if (!index) return E_INVALIDARG;
+        return tt_poke(index, (DWORD)0) ? E_INVALIDARG : E_POINTER;
+    }
     return tt_CoWaitForMultipleHandles(0, ms, n, hs, index);
 }
 TT_EXPORTS("ole32", ole32_apartment, TT_X(CoGetApartmentType), TT_X(CoGetContextToken), TT_X(CoGetObjectContext),
@@ -1659,14 +1662,14 @@ static WINAPI __attribute__((noinline, cold)) void *co_task_mem_alloc_slow(SIZE_
 {
     MallocSpyGuard g;
     if (!g.spy) {
-        void *p = tt_heap_alloc(n ? n : 1, false);
+        void *p = tt_heap_alloc(n, false);
         if (!p) tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return p;
     }
     SIZE_T req = n;
     if (tt_probe_com_slots(g.spy, { 3 }, false)) { tt::AppCall app; req = g.spy->PreAlloc(n); }
     if (n && !req) return nullptr;   /* refused: no PostAlloc, the last error stays (Windows 11, sweep166 spy.CoTaskMemAlloc.PreAlloc_gives_0) */
-    void *p = tt_heap_alloc(req ? req : 1, false);
+    void *p = tt_heap_alloc(req, false);
     if (!p) tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
     if (tt_probe_com_slots(g.spy, { 4 }, false)) { tt::AppCall app; p = g.spy->PostAlloc(p); }
     tt_ole32_malloc_spy_track_alloc(p);
@@ -1711,7 +1714,7 @@ extern "C" WINAPI __attribute__((no_stack_protector)) void *tt_CoTaskMemAlloc(SI
 {
     if (__builtin_expect(__atomic_load_n(&tt_ole32_malloc_spy_active, __ATOMIC_ACQUIRE) != 0, 0))
         return co_task_mem_alloc_slow(n);
-    void *p = tt_heap_alloc_ms(n ? n : 1, false);
+    void *p = tt_heap_alloc_ms(n, false);
     if (__builtin_expect(!p, 0)) co_set_oom_slow();
     return p;
 }
