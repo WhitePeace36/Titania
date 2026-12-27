@@ -6789,10 +6789,8 @@ LONG get_value(HANDLE h, const char16_t *sub, const char16_t *name, DWORD flags,
     DWORD need = (DWORD)vlen;
     DWORD ret_need = need;
     bool expanded = was_expand && !(flags & 0x10000000);
-    if (ansi && was_expand) {
-        if (!data) ret_need = need + 1;   /* RegGetValueA asks for one byte more than it writes (Windows) */
-        else if (!(flags & 0x10000000) && raw_need > ret_need) ret_need = raw_need;
-    }
+    if (ansi && was_expand && !data) ret_need = need + 1;   /* RegGetValueA asks for one byte more than it writes (Windows) */
+    else if (data && expanded && raw_need > ret_need) ret_need = raw_need;
     /* a refused type reports the stored size, not the expanded one (Win11 26100) */
     if (!ansi && bad && expanded) ret_need = raw_need;
     /* When data is NULL (wide only — RegGetValueA returns strlen+1) or smaller than raw stored string,

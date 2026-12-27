@@ -29,6 +29,12 @@ inline constexpr GUID kWinRtClosableIid =
 inline constexpr GUID kWinRtOutputStreamIid =
     { 0x905A0FE6u, 0xBC53u, 0x11DFu, { 0x8C, 0x49, 0x00, 0x1E, 0x4F, 0xC6, 0x86, 0xDA } };
 
+struct WinRtStackGuid {
+    GUID g;
+    __attribute__((always_inline)) WinRtStackGuid(const GUID &src) : g(src) { __asm__ volatile("" : "+m"(g)); }
+    __attribute__((always_inline)) operator const GUID &() const { return g; }
+};
+
 struct WinRtTxStream {
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     tt::IInspectable *stream = nullptr;
@@ -52,14 +58,16 @@ struct WinRtTxStream {
     static void close_and_release(tt::IInspectable *s)
     {
         if (!s || !tt_probe_com_iface(s, 3, true)) return;
+        tt::CallRefs refs;
+        refs.hold(s, [](void *p) { tt::AppCall app; static_cast<tt::IInspectable *>(p)->Release(); });
         WinRtClosableIface *cl = nullptr;
         HRESULT hr = E_NOINTERFACE;
-        { tt::AppCall app; hr = s->QueryInterface(kWinRtClosableIid, (void **)&cl); }
+        { tt::AppCall app; hr = s->QueryInterface(WinRtStackGuid(kWinRtClosableIid), (void **)&cl); }
         if (hr >= 0 && cl) {
+            if (tt_probe_com_iface(cl, 3, true))
+                refs.hold(cl, [](void *p) { tt::AppCall app; static_cast<WinRtClosableIface *>(p)->Release(); });
             if (tt_probe_com_iface(cl, 7, true)) { tt::AppCall app; cl->Close(); }
-            if (tt_probe_com_iface(cl, 3, true)) { tt::AppCall app; cl->Release(); }
         }
-        { tt::AppCall app; s->Release(); }
     }
 
     static void drain_retired(void *p)
@@ -135,7 +143,7 @@ struct WinRtTxStream {
         refs.hold(s, [](void *p) { tt::AppCall app; static_cast<tt::IInspectable *>(p)->Release(); });
         WinRtOutputStreamIface *os = nullptr;
         HRESULT hr = E_NOINTERFACE;
-        { tt::AppCall app; hr = s->QueryInterface(kWinRtOutputStreamIid, (void **)&os); }
+        { tt::AppCall app; hr = s->QueryInterface(WinRtStackGuid(kWinRtOutputStreamIid), (void **)&os); }
         if (hr >= 0 && os) {
             if (tt_probe_com_iface(os, 3, true))
                 refs.hold(os, [](void *p) { tt::AppCall app; static_cast<WinRtOutputStreamIface *>(p)->Release(); });

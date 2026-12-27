@@ -2043,11 +2043,17 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
         }
     }
     if (messages) {
-        std::vector<std::pair<tt_thread *, HWND>> cross_ncdestroy;
-        destroy_children(h, false, top_owner, &cross_ncdestroy);   /* also what its WM_DESTROY handler created: Windows destroys it too (it survived it) */
+        using CrossVec = std::vector<std::pair<tt_thread *, HWND>>;
+        CrossVec *cross_ncdestroy = new (std::nothrow) CrossVec();
+        tt::UnwindUndo cross_undo(cross_ncdestroy, [](void *p) { delete static_cast<CrossVec *>(p); });
+        destroy_children(h, false, top_owner, cross_ncdestroy);   /* also what its WM_DESTROY handler created: Windows destroys it too (it survived it) */
         __atomic_store_n(&w->ncdestroying, true, __ATOMIC_RELEASE);
         call_wndproc(w, WM_NCDESTROY, 0, 0);
-        for (auto &o : cross_ncdestroy) destroy_on_thread(o.first, o.second);
+        if (cross_ncdestroy) {
+            for (auto &o : *cross_ncdestroy) destroy_on_thread(o.first, o.second);
+        }
+        cross_undo.end();
+        delete cross_ncdestroy;
     }
     bool uncover = was_vis && (tt_is_child(w));
     /* Set before the focus, active and pointer window are looked at below (focus_event, pointer_motion). The first one
@@ -3124,7 +3130,7 @@ static WINAPI __attribute__((noinline, cold)) HWND get_window_foreign(HWND h, UI
             return r ? r->hwnd : NULL;
         }
         if (cmd <= 6) return NULL;
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        tt_set_last_error(1443 /* ERROR_INVALID_GW_COMMAND */);
         return NULL;
     }
     tt_xwin_info xi;
@@ -3152,7 +3158,7 @@ static WINAPI __attribute__((noinline, cold)) HWND get_window_foreign(HWND h, UI
         return NULL;
     }
     case 6: return NULL;
-    default: tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL;
+    default: tt_set_last_error(1443 /* ERROR_INVALID_GW_COMMAND */); return NULL;
     }
 }
 static WINAPI __attribute__((noinline, cold)) HWND get_window_foreign_child(HWND h)
@@ -3183,7 +3189,7 @@ static WINAPI HWND tt_GetWindow(HWND h, UINT cmd)
             }
         }
         break;
-    default: pthread_mutex_unlock(&win_lock); tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL;
+    default: pthread_mutex_unlock(&win_lock); tt_set_last_error(1443 /* ERROR_INVALID_GW_COMMAND */); return NULL;
     }
     pthread_mutex_unlock(&win_lock);
     if (!r && cmd == 5) return get_window_foreign_child(h);

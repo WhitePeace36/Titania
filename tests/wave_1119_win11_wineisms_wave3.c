@@ -370,7 +370,7 @@ static void test_rtl_path(void)
     MY_USTR u_orig = { (USHORT)(orig_n * 2), (USHORT)((orig_n + 1) * 2), orig };
     WCHAR bad_dir[] = L"C:\\nonexistent_w1119_dir_xyz";
     MY_USTR u_bad = { (USHORT)(lstrlenW(bad_dir) * 2), (USHORT)((lstrlenW(bad_dir) + 1) * 2), bad_dir };
-    CHECK(pSetCwd(&u_bad) == (LONG)0xC000003Au /* STATUS_OBJECT_PATH_NOT_FOUND */, "RtlSetCurrentDirectory_U bad");
+    CHECK(pSetCwd(&u_bad) == (LONG)0xC0000034u /* STATUS_OBJECT_NAME_NOT_FOUND */, "RtlSetCurrentDirectory_U bad");
     CHECK(pSetCwd(&u_tmp) == 0, "RtlSetCurrentDirectory_U tmp");
     CHECK(pSetCwd(&u_orig) == 0, "RtlSetCurrentDirectory_U restore");
 }

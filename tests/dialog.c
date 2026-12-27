@@ -875,7 +875,7 @@ int main(int argc, char **argv)
         SetLastError(0);
         CHECK(GetWindow((HWND)(ULONG_PTR)0xdead0, GW_CHILD) == NULL && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
         SetLastError(0);
-        CHECK(GetWindow(d, 77) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
+        CHECK(GetWindow(d, 77) == NULL && GetLastError() == 1443 /* ERROR_INVALID_GW_COMMAND */);
         CHECK(GetWindow(d, GW_CHILD) == ed && GetWindow(ed, GW_HWNDNEXT) == ok && GetWindow(ok, GW_HWNDNEXT) == cancel);
         CHECK(GetWindow(cancel, GW_HWNDNEXT) == NULL && GetWindow(ok, GW_HWNDPREV) == ed && GetWindow(ok, GW_HWNDFIRST) == ed);
         CHECK(GetWindow(ed, GW_HWNDLAST) == cancel && GetTopWindow(d) == ed && GetWindow(d, GW_OWNER) == top);

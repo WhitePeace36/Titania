@@ -292,7 +292,7 @@ static int run_child(int argc, char **argv)
     SetLastError(0);
     CHECK(GetWindow(fh, GW_HWNDNEXT) == NULL && GetLastError() != ERROR_INVALID_WINDOW_HANDLE, "GetWindow(GW_HWNDNEXT) foreign");
     SetLastError(0);
-    CHECK(GetWindow(fh, 99) == NULL && GetLastError() == ERROR_INVALID_PARAMETER, "GetWindow(99) foreign");
+    CHECK(GetWindow(fh, 99) == NULL && GetLastError() == 1443 /* ERROR_INVALID_GW_COMMAND */, "GetWindow(99) foreign");
     SetLastError(0);
     CHECK(GetWindow(bad, GW_OWNER) == NULL && GetLastError() == ERROR_INVALID_WINDOW_HANDLE, "GetWindow bad");
 

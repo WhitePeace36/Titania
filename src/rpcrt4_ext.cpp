@@ -13,9 +13,11 @@
 #include "ndr.h"
 #include "util/call_refs.h"
 #include "util/code_ptr.h"
+#include "util/guest_array.h"
 #include "util/guest_copy.h"
 #include "util/guid.h"
 #include "util/io_threads.h"
+#include "util/peek_len.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include <arpa/inet.h>
@@ -971,13 +973,20 @@ static WINAPI LONG tt_RpcMgmtEpEltInqBegin(void *ep_binding, ULONG inquiry_type,
     c->vers_option = vers_opt;
     if (obj_uuid) c->obj = *obj_uuid;
     if (if_id) { c->ifid = *if_id; c->has_ifid = true; }
-    bool full = false;
+    bool oom = false;
     {
         tt::ScopedLock l(g_rpc_ext_lock);
-        if (g_ep_inq_ctxs.size() >= 256) full = true;
-        else g_ep_inq_ctxs.push_back(c);
+        if (g_ep_inq_ctxs.size() == g_ep_inq_ctxs.capacity()) {
+            size_t new_cap = g_ep_inq_ctxs.capacity() ? g_ep_inq_ctxs.capacity() * 2u : 16u;
+            size_t bytes = 0;
+            if (!tt::checked_mul(new_cap, sizeof(EpInqCtx *), &bytes) || !tt::try_alloc_probe(bytes))
+                oom = true;
+            else
+                g_ep_inq_ctxs.reserve(new_cap);
+        }
+        if (!oom) g_ep_inq_ctxs.push_back(c);
     }
-    if (full) { delete c; return (LONG)RPC_S_OUT_OF_MEMORY_; }
+    if (oom) { delete c; return (LONG)RPC_S_OUT_OF_MEMORY_; }
     *ctx_out = c;
     return RPC_S_OK_LOCAL;
 }
@@ -1688,11 +1697,12 @@ static void array_from_ndr_impl(RPC_MESSAGE_ *msg, ULONG lo, ULONG hi, void *arr
     ndr_align_msg(msg, elem);
     size_t cnt = (size_t)(hi - lo);
     size_t bytes = 0, lo_bytes = 0;
-    if (!tt::checked_mul<size_t>(cnt, elem, &bytes) || bytes > 64u * 1024u * 1024u) return;
+    if (!tt::checked_mul<size_t>(cnt, elem, &bytes)) return;
     if (!tt::checked_mul<size_t>((size_t)lo, elem, &lo_bytes)) return;
     uintptr_t base = (uintptr_t)arr;
     if (base + lo_bytes < base) return;
     unsigned char *dst = (unsigned char *)(base + lo_bytes);
+    if ((uintptr_t)dst + bytes < (uintptr_t)dst) return;
     if (!msg->Buffer || !tt_mem_readable(msg->Buffer, bytes) || !tt_mem_writable(dst, bytes)) return;
     memcpy(dst, msg->Buffer, bytes);
     msg->Buffer = (unsigned char *)msg->Buffer + bytes;
@@ -1772,12 +1782,12 @@ static WINAPI void tt_RpcSsEnableAllocate(void)
 }
 static WINAPI void tt_RpcSsDisableAllocate(void)
 {
-    auto st = rpcss_cur();
-    if (!st) return;
     void **ptrs = nullptr;
     size_t n = 0;
     void (WINAPI *fn)(void *) = nullptr;
     {
+        auto st = rpcss_cur();
+        if (!st) return;
         tt::ScopedLock l(st->mu);
         n = st->allocs.size();
         if (n) {
@@ -1807,10 +1817,10 @@ static WINAPI void tt_RpcSsDisableAllocate(void)
 }
 static WINAPI void *tt_RpcSsAllocate(SIZE_T sz)
 {
-    auto st = rpcss_cur();
-    if (!st) return nullptr;
     void *(WINAPI *af)(SIZE_T) = nullptr;
     {
+        auto st = rpcss_cur();
+        if (!st) return nullptr;
         tt::ScopedLock l(st->mu);
         af = st->alloc_fn;
     }
@@ -1823,18 +1833,33 @@ static WINAPI void *tt_RpcSsAllocate(SIZE_T sz)
         p = tt_heap_alloc(sz ? sz : 1, false);
     }
     if (p) {
-        tt::ScopedLock l(st->mu);
-        if (st->enabled) st->allocs.insert(p);
+        auto st = rpcss_cur();
+        if (st) {
+            tt::ScopedLock l(st->mu);
+            if (st->enabled) {
+                size_t bbytes = 0;
+                if (st->allocs.size() + 1 >= st->allocs.bucket_count()) {
+                    size_t nb = 0;
+                    if (!tt::checked_mul(st->allocs.bucket_count(), (size_t)2u, &nb) ||
+                        !tt::checked_add(nb, (size_t)16u, &nb) ||
+                        !tt::checked_mul(nb, sizeof(void *), &bbytes))
+                        return p;
+                }
+                size_t probe = 0;
+                if (tt::checked_add((size_t)64u, bbytes, &probe) && tt::try_alloc_probe(probe))
+                    st->allocs.insert(p);
+            }
+        }
     }
     return p;
 }
 static WINAPI void tt_RpcSsFree(void *p)
 {
     if (!p) return;
-    auto st = rpcss_cur();
-    if (!st) { tt_heap_free(p); return; }
     void (WINAPI *ff)(void *) = nullptr;
     {
+        auto st = rpcss_cur();
+        if (!st) { tt_heap_free(p); return; }
         tt::ScopedLock l(st->mu);
         st->allocs.erase(p);
         ff = st->free_fn;
@@ -1962,25 +1987,44 @@ static WINAPI LONG tt_RpcSsGetContextBinding(void *ctx, void **binding)
 /* ---- Documented Rpc* Error / Binding / Object / Server / Mgmt / Cert / Async ---- */
 static WINAPI LONG tt_RpcErrorAddRecord(const RPC_EXTENDED_ERROR_INFO_ *info)
 {
-    if (!info || !tt_mem_readable(info, sizeof(RPC_EXTENDED_ERROR_INFO_))) return RPC_S_INVALID_ARG;
+    if (!info) return RPC_S_INVALID_ARG;
+    RPC_EXTENDED_ERROR_INFO_ snap{};
+    if (!tt_peek_copy(&snap, info, sizeof(snap))) return RPC_S_INVALID_ARG;
     EeRecord r{};
-    r.process_id = info->ProcessID;
-    r.component = info->GeneratingComponent;
-    r.status = info->Status;
-    r.location = info->DetectionLocation;
-    r.flags = info->Flags;
-    if (info->ComputerName) {
+    r.process_id = snap.ProcessID;
+    r.component = snap.GeneratingComponent;
+    r.status = snap.Status;
+    r.location = snap.DetectionLocation;
+    r.flags = snap.Flags;
+    const WCHAR *cn = snap.ComputerName;
+    if (cn) {
         size_t clen = 0;
-        if (!tt_safe_wcsnlen(info->ComputerName, 256, &clen)) return RPC_S_INVALID_ARG;
-        if (clen > 256) clen = 256;
+        if (!tt_peek_len(cn, &clen)) return RPC_S_INVALID_ARG;
         if (clen > 0) {
-            WCHAR tmp[257];
-            memcpy(tmp, info->ComputerName, clen * sizeof(WCHAR));
-            tmp[clen] = 0;
-            r.computer = rpc_from_w(tmp);
+            size_t clen1 = 0, wbytes = 0, abytes = 0;
+            if (!tt::checked_add(clen, (size_t)1u, &clen1) ||
+                !tt::checked_mul(clen, sizeof(WCHAR), &wbytes) ||
+                !tt::checked_mul(clen1, sizeof(WCHAR), &abytes))
+                return (LONG)RPC_S_OUT_OF_MEMORY_;
+            tt::guest_array<WCHAR, 256> tmp(clen1);
+            if (!tmp.p) return (LONG)RPC_S_OUT_OF_MEMORY_;
+            if (!tt_peek_copy(tmp.p, cn, wbytes)) return RPC_S_INVALID_ARG;
+            tmp.p[clen] = 0;
+            size_t u8_probe = 0;
+            if (!tt::checked_mul(clen, (size_t)3u, &u8_probe) ||
+                !tt::checked_add(u8_probe, (size_t)32u, &u8_probe) ||
+                !tt::try_alloc_probe(u8_probe))
+                return (LONG)RPC_S_OUT_OF_MEMORY_;
+            r.computer = rpc_from_w(tmp.p);
         }
     }
-    if (t_ee_records.size() >= 256) t_ee_records.erase(t_ee_records.begin());
+    if (t_ee_records.size() == t_ee_records.capacity()) {
+        size_t new_cap = t_ee_records.capacity() ? t_ee_records.capacity() * 2u : 8u;
+        size_t vbytes = 0;
+        if (!tt::checked_mul(new_cap, sizeof(EeRecord), &vbytes) || !tt::try_alloc_probe(vbytes))
+            return (LONG)RPC_S_OUT_OF_MEMORY_;
+        t_ee_records.reserve(new_cap);
+    }
     t_ee_records.push_back(std::move(r));
     return RPC_S_OK_LOCAL;
 }

@@ -3314,6 +3314,7 @@ static WINAPI BOOL tt_FreeEnvironmentStringsW(LPWSTR p)
 static DWORD expand_env(const WCHAR *src, WCHAR *dst, DWORD count)
 {
     size_t total = 1, src_len = src ? tt_wcslen(src) : 0;
+    bool overflow = false;
     while (src_len) {
         const WCHAR *var; size_t len, copy; WCHAR *val = NULL;
         if (*src != '%') {
@@ -3347,14 +3348,20 @@ static DWORD expand_env(const WCHAR *src, WCHAR *dst, DWORD count)
         }
         total += len;
         if (count && dst) {
-            if (count < len) len = count;
-            if (count <= copy) copy = count - 1;
-            memcpy(dst, var, copy * sizeof(WCHAR));
-            count -= (DWORD)len; dst += copy;
+            if (val) {
+                if (count < len) len = count;
+                if (count <= copy) copy = count - 1;
+                memcpy(dst, var, copy * sizeof(WCHAR));
+                count -= (DWORD)len; dst += copy;
+            } else {
+                if (count <= copy) { copy = count - 1; overflow = true; }
+                memcpy(dst, var, copy * sizeof(WCHAR));
+                count -= (DWORD)copy; dst += copy;
+            }
         }
         free(val);
     }
-    if (count && dst) *dst = 0;
+    if (count && dst && !overflow) *dst = 0;
     return (DWORD)total;
 }
 static WINAPI DWORD tt_ExpandEnvironmentStringsW(LPCWSTR src, LPWSTR dst, DWORD size)

@@ -26,6 +26,7 @@
 #include "util/sa_copy.h"
 #include "util/share_map.h"
 #include "util/sd_tail.h"
+#include "util/try_alloc.h"
 #include "util/wow64_mirror.h"
 #include "file_internal.h"
 #include "util/dos_attrib.h"
@@ -40,6 +41,7 @@
 #ifndef PROC_SUPER_MAGIC
 #define PROC_SUPER_MAGIC 0x9fa0
 #endif
+#include <new>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -293,7 +295,18 @@ static void pipe_noslash_add(const tt_object *o)
 {
     if (!o) return;
     tt::ScopedLock l(pipe_noslash_lock);
-    if (!pipe_noslash_set) pipe_noslash_set = new std::unordered_set<const tt_object *>();
+    if (!pipe_noslash_set) pipe_noslash_set = new (std::nothrow) std::unordered_set<const tt_object *>();
+    if (!pipe_noslash_set) return;
+    size_t bbytes = 0;
+    if (pipe_noslash_set->size() + 1 >= pipe_noslash_set->bucket_count()) {
+        size_t nb = 0;
+        if (!tt::checked_mul(pipe_noslash_set->bucket_count(), (size_t)2u, &nb) ||
+            !tt::checked_add(nb, (size_t)16u, &nb) ||
+            !tt::checked_mul(nb, sizeof(void *), &bbytes))
+            return;
+    }
+    size_t probe = 0;
+    if (!tt::checked_add((size_t)64u, bbytes, &probe) || !tt::try_alloc_probe(probe)) return;
     if (pipe_noslash_set->insert(o).second) pipe_noslash_cnt.fetch_add(1, std::memory_order_release);
 }
 static void pipe_noslash_del(const tt_object *o)
@@ -3563,7 +3576,7 @@ static WINAPI BOOL tt_SetEndOfFile(HANDLE h)
         return TRUE;
     }
     off_t pos = lseek(fd, 0, SEEK_CUR);
-    if (pos < 0) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; }
+    if (pos < 0) { tt_set_last_error(errno == ESPIPE ? ERROR_INVALID_PARAMETER : tt_errno_to_win(errno)); return FALSE; }
     if (pos >= 0x0010000000000000LL) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* NTFS max / avoids cluster-round overflow */
     struct stat st;
     bool have_st = !fstat(fd, &st) && S_ISREG(st.st_mode);

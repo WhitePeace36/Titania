@@ -2487,10 +2487,27 @@ static WINAPI BOOL tt_HeapSetFlags(HANDLE hHeap, DWORD dwFlags)
         return FALSE;
     }
     tt::ScopedLock l(g_heap_k2_lock);
-    if (g_heap_flags_k2.size() >= 1024u && g_heap_flags_k2.find(hHeap) == g_heap_flags_k2.end()) {
-        g_heap_flags_k2.clear();
+    auto it = g_heap_flags_k2.find(hHeap);
+    if (it != g_heap_flags_k2.end()) {
+        it->second = dwFlags;
+        return TRUE;
     }
-    g_heap_flags_k2[hHeap] = dwFlags;
+    size_t bbytes = 0;
+    if (g_heap_flags_k2.size() + 1 >= g_heap_flags_k2.bucket_count()) {
+        size_t nb = 0;
+        if (!tt::checked_mul(g_heap_flags_k2.bucket_count(), (size_t)2u, &nb) ||
+            !tt::checked_add(nb, (size_t)16u, &nb) ||
+            !tt::checked_mul(nb, sizeof(void *), &bbytes)) {
+            tt_set_last_error(ERR_OUTOFMEMORY_K2);
+            return FALSE;
+        }
+    }
+    size_t probe = 0;
+    if (!tt::checked_add((size_t)64u, bbytes, &probe) || !tt::try_alloc_probe(probe)) {
+        tt_set_last_error(ERR_OUTOFMEMORY_K2);
+        return FALSE;
+    }
+    g_heap_flags_k2.emplace(hHeap, dwFlags);
     return TRUE;
 }
 

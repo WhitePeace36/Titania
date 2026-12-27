@@ -1725,7 +1725,7 @@ static void test_rtl_path(void)
     USTR u; us(&u, L"C:\\windows\\system32\\");
     CHECK(setcd(&u) == 0 && GetCurrentDirectoryW(MAX_PATH, cdb) && !_wcsicmp(cdb, L"C:\\windows\\system32"));
     us(&u, L"C:\\no such dir");
-    CHECK(setcd(&u) == (NTSTATUS)0xC000003A && GetCurrentDirectoryW(MAX_PATH, cdb) && !_wcsicmp(cdb, L"C:\\windows\\system32"));
+    CHECK(setcd(&u) == (NTSTATUS)0xC0000034 && GetCurrentDirectoryW(MAX_PATH, cdb) && !_wcsicmp(cdb, L"C:\\windows\\system32"));
     CHECK(setcd(NULL) == (NTSTATUS)0xC000000D);
     us(&u, L"C:\\");
     CHECK(setcd(&u) == 0 && getcd(sizeof cdb, cdb) == 6 && !wcscmp(cdb, L"C:\\"));

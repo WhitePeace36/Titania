@@ -17403,3 +17403,15 @@ src/xaudio2_internal.h               ^test_h21_s6_p0_media_1440\b
 src/xaudio2.cpp                      ^test_h21_s6_p0_media_1440\b
 src/xaudio2_voice.cpp                ^test_h21_s6_p0_media_1440\b
 tests/test_h21_s6_p0_media_1440.c    ^test_h21_s6_p0_media_1440\b
+src/rtl_path.cpp                     ^test_s130_h21_s1_core_1440\b
+src/file.cpp                         ^test_s130_h21_s1_core_1440\b
+src/process_env.cpp                  ^test_s130_h21_s1_core_1440\b
+src/registry.cpp                     ^test_s130_h21_s1_core_1440\b
+src/gdi_text.cpp                     ^test_s130_h21_s1_core_1440\b
+src/user32_window.cpp                ^test_s130_h21_s1_core_1440\b
+src/rpcrt4_ext.cpp                   ^test_s130_h21_s1_core_1440\b
+src/util/winrt_storage.h             ^test_s130_h21_s1_core_1440\b
+src/kernel32_nls_cal_ext.cpp         ^test_s130_h21_s1_core_1440\b
+src/ntdll_vm.cpp                     ^test_s130_h21_s1_core_1440\b
+src/wnf.cpp                          ^test_s130_h21_s1_core_1440\b
+tests/test_s130_h21_s1_core_1440.c   ^test_s130_h21_s1_core_1440\b

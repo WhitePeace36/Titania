@@ -308,7 +308,7 @@ static void test_getvalue_long_expand(void)
     len = sizeof out;
     r = RegGetValueW(k, NULL, L"Long", RRF_RT_REG_SZ, &type, out, &len);
     BOOL same = r == 0 && out[0] == 'X' && out[1] == 'Y' && !wcscmp(out + 2, src + 15);
-    CHECK(same && type == REG_SZ && len == (N - 15 + 2 + 1) * sizeof(WCHAR), "long expansion r=%ld len=%lu", r, len);
+    CHECK(same && type == REG_SZ && len == (N + 1) * sizeof(WCHAR), "long expansion r=%ld len=%lu", r, len);
     /* failing case: a buffer too small for the expansion */
     len = 100 * sizeof(WCHAR);
     r = RegGetValueW(k, NULL, L"Long", RRF_RT_REG_SZ, &type, out, &len);

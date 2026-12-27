@@ -2431,20 +2431,27 @@ static WINAPI DWORD tt_GetGlyphIndicesA(HDC h, LPCSTR s, int n, WORD *out, DWORD
     }
     /* convert using the selected font's charset code page (not only ACP) */
     UINT cp = font_cp_of(h);
-    std::vector<WCHAR> w((size_t)std::max(n, 0) + 1);
+    size_t wlen = (size_t)n + 1u, wbytes = 0;
+    if (!tt::checked_mul(wlen, sizeof(WCHAR), &wbytes)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return 0xFFFFFFFF;
+    }
+    tt::guest_array<WCHAR, 256> w(wlen);
+    if (!w.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0xFFFFFFFF; }
+    w.p[0] = 0;
     int wn = 0;
     if (n > 0 && s) {
         typedef int (WINAPI *m2w_t)(UINT, DWORD, const char *, int, WCHAR *, int);
         static void *m2w_slot;
         auto m2w = (m2w_t)tt_cached_builtin(&m2w_slot, "kernel32", "MultiByteToWideChar");
-        wn = m2w ? m2w(cp, 0, s, n, w.data(), n) : tt_acp_to_utf16(s, n, w.data(), n);
+        wn = m2w ? m2w(cp, 0, s, n, w.p, n) : tt_acp_to_utf16(s, n, w.p, n);
     }
     if (wn < 0) wn = 0;
     if (wn > 0 && out && !tt_mem_writable(out, (size_t)wn * sizeof(WORD))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return 0xFFFFFFFF;
     }
-    return get_glyph_indices_w(h, w.data(), wn, out, flags);
+    return get_glyph_indices_w(h, w.p, wn, out, flags);
 }
 /* Patch SFNT 'name' table family/subfamily/full-name entries (IDs 1/2/4) for substituted Windows core fonts
  * so GetFontData('name') matches EnumFontFamiliesEx and GetOutlineTextMetrics while preserving all other IDs. */
@@ -4964,7 +4971,7 @@ static int draw_text_ex_w(HDC h, LPWSTR str, int n, RECT *rc, UINT fmt, DRAWTEXT
     std::u16string_view text((const char16_t *)text_buf.p, slen);
     if (text.empty()) {
         if (fmt & DT_CALCRECT) { rc->right = rc->left; rc->bottom = rc->top + y_dir * (fmt & DT_SINGLELINE ? lh : 0); }
-        return lh;
+        return (fmt & DT_SINGLELINE) ? lh : 1;
     }
     int tabchars = (fmt & DT_TABSTOP) && params ? params->iTabLength : 8;
     if (tabchars <= 0) tabchars = 8;

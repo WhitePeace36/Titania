@@ -23,6 +23,7 @@
 #include "util/oa_probe.h"
 #include "util/sa_copy.h"
 #include "util/sd_tail.h"
+#include "util/try_alloc.h"
 #include "util/wow64_out.h"
 #include "util/guest_copy.h"
 #include "nls.h"
@@ -501,8 +502,26 @@ void remember_known_sec(tt_object *obj, const std::string &dll, bool wow64)
     if (fstat(obj->u.mapping.fd, &st) != 0) return;
     std::u16string wp = known_dll_win_path(dll, wow64);
     tt::ScopedWrLock lk(image_view_meta_lock);
-    if (!known_secs_map) known_secs_map = new std::unordered_map<tt_object *, known_sec_meta>();
-    (*known_secs_map)[obj] = { st.st_dev, st.st_ino, std::move(wp) };
+    if (!known_secs_map) known_secs_map = new (std::nothrow) std::unordered_map<tt_object *, known_sec_meta>();
+    if (!known_secs_map) return;
+    auto it = known_secs_map->find(obj);
+    if (it != known_secs_map->end()) {
+        it->second = { st.st_dev, st.st_ino, std::move(wp) };
+        return;
+    }
+    size_t bbytes = 0;
+    if (known_secs_map->size() + 1 >= known_secs_map->bucket_count()) {
+        size_t nb = 0;
+        if (!tt::checked_mul(known_secs_map->bucket_count(), (size_t)2u, &nb) ||
+            !tt::checked_add(nb, (size_t)16u, &nb) ||
+            !tt::checked_mul(nb, sizeof(void *), &bbytes))
+            return;
+    }
+    size_t probe = 0;
+    if (!tt::checked_add(sizeof(std::pair<tt_object *const, known_sec_meta>) + 64u, bbytes, &probe) ||
+        !tt::try_alloc_probe(probe))
+        return;
+    known_secs_map->emplace(obj, known_sec_meta{ st.st_dev, st.st_ino, std::move(wp) });
 }
 void record_image_view_meta_impl(tt_object *sec_obj, int fd, void *base, size_t size)
 {
@@ -540,7 +559,8 @@ void record_image_view_meta_impl(tt_object *sec_obj, int fd, void *base, size_t 
     if (wp.empty() && !has_file) return;
     uintptr_t lo = (uintptr_t)base, hi = lo + size;
     tt::ScopedWrLock lk(image_view_meta_lock);
-    if (!image_views_meta) image_views_meta = new std::map<uintptr_t, image_view_meta>();
+    if (!image_views_meta) image_views_meta = new (std::nothrow) std::map<uintptr_t, image_view_meta>();
+    if (!image_views_meta) return;
     /* Erase any existing entries overlapping [lo, hi) in O(log N + overlaps); entries stay disjoint. */
     auto it = image_views_meta->lower_bound(lo);
     if (it != image_views_meta->begin()) {
@@ -548,7 +568,8 @@ void record_image_view_meta_impl(tt_object *sec_obj, int fd, void *base, size_t 
         if (prev->first + prev->second.size > lo) image_views_meta->erase(prev);
     }
     while (it != image_views_meta->end() && it->first < hi) it = image_views_meta->erase(it);
-    (*image_views_meta)[lo] = { base, size, std::move(wp), dev, ino, has_file };
+    if (!tt::try_alloc_probe(sizeof(std::pair<const uintptr_t, image_view_meta>) + 64u)) return;
+    image_views_meta->emplace(lo, image_view_meta{ base, size, std::move(wp), dev, ino, has_file });
 }
 void record_image_view_meta(tt_object *sec_obj, void *base, size_t size)
 {

@@ -17,7 +17,8 @@ DWORD tt_rtl_full_path(const WCHAR *name, ULONG size, WCHAR *buf, WCHAR **file_p
 namespace {
 typedef LONG NTSTATUS_;
 constexpr NTSTATUS_ ST_SUCCESS = 0, ST_OBJECT_NAME_INVALID = (NTSTATUS_)0xC0000033, ST_NO_MEMORY = (NTSTATUS_)0xC0000017,
-                    ST_BUFFER_TOO_SMALL = (NTSTATUS_)0xC0000023, ST_INVALID_PARAMETER = (NTSTATUS_)0xC000000D,
+                    ST_ACCESS_DENIED = (NTSTATUS_)0xC0000022, ST_BUFFER_TOO_SMALL = (NTSTATUS_)0xC0000023,
+                    ST_INVALID_PARAMETER = (NTSTATUS_)0xC000000D, ST_OBJECT_NAME_NOT_FOUND = (NTSTATUS_)0xC0000034,
                     ST_OBJECT_PATH_NOT_FOUND = (NTSTATUS_)0xC000003A, ST_NOT_A_DIRECTORY = (NTSTATUS_)0xC0000103;
 enum : ULONG { PT_UNKNOWN, PT_UNC, PT_DRIVE_ABS, PT_DRIVE_REL, PT_ROOTED, PT_RELATIVE, PT_LOCAL_DEVICE, PT_ROOT_LOCAL_DEVICE };
 
@@ -531,7 +532,9 @@ WINAPI ULONG tt_RtlGetCurrentDirectory_U(ULONG buflen, WCHAR *buf)
 WINAPI NTSTATUS_ tt_RtlSetCurrentDirectory_U(const UNICODE_STRING *dir)
 {
     KeepLastError keep;
-    if (!dir || !dir->Buffer) return ST_INVALID_PARAMETER;
+    if (!dir) return ST_INVALID_PARAMETER;
+    if (dir->Length == 0) return ST_OBJECT_NAME_INVALID;
+    if (!dir->Buffer) return ST_INVALID_PARAMETER;
     size_t n = dir->Length / sizeof(WCHAR);
     WCHAR *s = (WCHAR *)malloc((n + 1) * sizeof(WCHAR));
     if (!s) return ST_NO_MEMORY;
@@ -541,9 +544,15 @@ WINAPI NTSTATUS_ tt_RtlSetCurrentDirectory_U(const UNICODE_STRING *dir)
     typedef DWORD (WINAPI *gfa_t)(const WCHAR *);
     static const scd_t scd = (scd_t)tt_builtin_lookup("kernel32", "SetCurrentDirectoryW");
     static const gfa_t gfa = (gfa_t)tt_builtin_lookup("kernel32", "GetFileAttributesW");
+    auto err_to_status = [](DWORD le) -> NTSTATUS_ {
+        if (le == 2 /* ERROR_FILE_NOT_FOUND */) return ST_OBJECT_NAME_NOT_FOUND;
+        if (le == 123 /* ERROR_INVALID_NAME */) return ST_OBJECT_NAME_INVALID;
+        if (le == 5 /* ERROR_ACCESS_DENIED */) return ST_ACCESS_DENIED;
+        return ST_OBJECT_PATH_NOT_FOUND;
+    };
     NTSTATUS_ st = ST_SUCCESS;
     DWORD a = gfa ? gfa(s) : 0xFFFFFFFF;
-    if (a == 0xFFFFFFFF) st = ST_OBJECT_PATH_NOT_FOUND;
+    if (a == 0xFFFFFFFF) st = err_to_status(tt_get_last_error());
     else if (!(a & 0x10)) st = ST_NOT_A_DIRECTORY;
     else {
         /* Win11 26100 (ntdll:path:789,796,803): reopen PEB CurrentDirectoryHandle after scd() succeeds
@@ -555,7 +564,7 @@ WINAPI NTSTATUS_ tt_RtlSetCurrentDirectory_U(const UNICODE_STRING *dir)
             need_reopen = (n != cl || memcmp(s, prev, cl * sizeof(WCHAR)) != 0);
             free(prev);
         }
-        if (!scd || !scd(s)) st = ST_OBJECT_PATH_NOT_FOUND;
+        if (!scd || !scd(s)) st = err_to_status(tt_get_last_error());
         else if (need_reopen) ::tt_cwd_publish_reopen();
     }
     undo_s.end();

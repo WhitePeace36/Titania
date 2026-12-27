@@ -545,7 +545,11 @@ static WINAPI NTSTATUS_ tt_NtUpdateWnfStateData(const uint64_t *state, const voi
         if (len > e.max_size) return ST_INVALID_PARAMETER;
         if (e.has_type && type && memcmp(e.type_id, staged_type, 16) != 0) return ST_INVALID_PARAMETER;
         if (check_stamp && e.stamp != match_stamp) return ST_UNSUCCESSFUL;
-        if (len > e.data.capacity() && !tt::try_alloc_probe(len)) return ST_NO_MEMORY;
+        if (len > e.data.capacity()) {
+            if (!tt::try_alloc_probe(len)) return ST_NO_MEMORY;
+            std::vector<uint8_t>().swap(e.data);
+            e.data.reserve(len);
+        }
         e.data.resize(len);
         if (len) memcpy(e.data.data(), staged, len);
         e.stamp++;
