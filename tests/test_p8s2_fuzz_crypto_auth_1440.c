@@ -1075,7 +1075,7 @@ static void cng_pq_stage1(sf_config_t *cfg) {
                         gle = sf_gle_read();
                         sf_log_step(cfg, P, 0, step++, "mlkem_encap_small", (int64_t)(uint32_t)e_sm, gle, "i=%d", i);
 
-                        NTSTATUS e_ok = g_api.pBcEncap(enc_k, ss1, sizeof(ss1), &cb_ss, ct, sizeof(ct), &cb_ct, 0);
+                        NTSTATUS e_ok = g_api.pBcEncap(enc_k, ss1, sizeof(ss1), &cb_ss, ct, sets[i].ct, &cb_ct, 0);
                         int match = 0, tamper_diff = 0;
                         NTSTATUS d_pub = STATUS_NOT_SUPPORTED, d_ok = STATUS_NOT_SUPPORTED, d_tamp = STATUS_NOT_SUPPORTED;
                         if (e_ok == STATUS_SUCCESS) {
@@ -1578,7 +1578,9 @@ static void cng_pq_stage2(sf_config_t *cfg) {
                 BCRYPT_KEY_HANDLE k = bc_asym[slot];
                 if (k && bc_kind[slot] == 3 && g_api.pBcEncap && g_api.pBcDecap) {
                     BYTE ss1[32], ss2[32], ct[2048]; ULONG cbs = 0, cbc = 0;
-                    NTSTATUS e = g_api.pBcEncap(k, ss1, sizeof(ss1), &cbs, ct, sizeof(ct), &cbc, 0);
+                    NTSTATUS e = g_api.pBcEncap(k, NULL, 0, &cbs, NULL, 0, &cbc, 0);
+                    if (e == STATUS_SUCCESS && cbs == sizeof(ss1) && cbc > 0 && cbc <= sizeof(ct))
+                        e = g_api.pBcEncap(k, ss1, cbs, &cbs, ct, cbc, &cbc, 0);
                     int m = (e == STATUS_SUCCESS && g_api.pBcDecap(k, ct, cbc, ss2, sizeof(ss2), &cbs, 0) == STATUS_SUCCESS &&
                              cbs == 32 && memcmp(ss1, ss2, 32) == 0);
                     sf_log_step(cfg, P, seed, step, "bc_mlkem_step", (int64_t)(uint32_t)e, 0, "ct=%lu,m=%d", (unsigned long)cbc, m);
@@ -1835,11 +1837,15 @@ static void cert_trust_stage1(sf_config_t *cfg, PCCERT_CONTEXT cert, const WCHAR
 
     /* 2b. CryptVerifyCertificateSignatureEx(ISSUER_CHAIN) */
     if (g_api.pVerifyCertEx && cert) {
+        volatile BOOL ok_null = FALSE;
+        DWORD exc_vc = 0;
         sf_gle_arm();
-        BOOL ok_null = g_api.pVerifyCertEx(0, X509_ASN_ENCODING, CRYPT_VERIFY_CERT_SIGN_SUBJECT_CERT,
-                                           NULL, CRYPT_VERIFY_CERT_SIGN_ISSUER_CHAIN, NULL, 0, NULL);
+        SF_TRY {
+            ok_null = g_api.pVerifyCertEx(0, X509_ASN_ENCODING, CRYPT_VERIFY_CERT_SIGN_SUBJECT_CERT,
+                                          NULL, CRYPT_VERIFY_CERT_SIGN_ISSUER_CHAIN, NULL, 0, NULL);
+        } SF_CATCH(exc_vc) { ok_null = (BOOL)exc_vc; } SF_TRY_END;
         gle = sf_gle_read();
-        sf_log_step(cfg, P, 0, step++, "vcert_null", (int64_t)ok_null, gle, "");
+        sf_log_step(cfg, P, 0, step++, "vcert_null", (int64_t)(uint32_t)ok_null, gle, "");
 
         CERT_CHAIN_PARA cp;
         memset(&cp, 0, sizeof(cp));
@@ -1888,10 +1894,12 @@ static void cert_trust_stage1(sf_config_t *cfg, PCCERT_CONTEXT cert, const WCHAR
 
         static const BYTE sig1[16] = { 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16 };
         BYTE d1[64]; DWORD cb = 0;
+        volatile BOOL ok_null = FALSE;
+        DWORD exc_sip = 0;
         sf_gle_arm();
-        BOOL ok_null = g_api.pSipSealed(NULL, sig1, sizeof(sig1), d1, &cb);
+        SF_TRY { ok_null = g_api.pSipSealed(NULL, sig1, sizeof(sig1), d1, &cb); } SF_CATCH(exc_sip) { ok_null = (BOOL)exc_sip; } SF_TRY_END;
         gle = sf_gle_read();
-        sf_log_step(cfg, P, 0, step++, "sip_sealed_null", (int64_t)ok_null, gle, "");
+        sf_log_step(cfg, P, 0, step++, "sip_sealed_null", (int64_t)(uint32_t)ok_null, gle, "");
 
         cb = 0;
         sf_gle_arm();
@@ -1988,10 +1996,12 @@ static void cert_trust_stage1(sf_config_t *cfg, PCCERT_CONTEXT cert, const WCHAR
         }
     }
     if (g_api.pWtChainedSd) {
+        volatile BOOL ms0 = FALSE;
+        DWORD exc_wt = 0;
         sf_gle_arm();
-        BOOL ms0 = g_api.pWtChainedSd(NULL, FALSE);
+        SF_TRY { ms0 = g_api.pWtChainedSd(NULL, FALSE); } SF_CATCH(exc_wt) { ms0 = (BOOL)exc_wt; } SF_TRY_END;
         gle = sf_gle_read();
-        sf_log_step(cfg, P, 0, step++, "wt_mssd_null", (int64_t)ms0, gle, "");
+        sf_log_step(cfg, P, 0, step++, "wt_mssd_null", (int64_t)(uint32_t)ms0, gle, "");
     }
     if (g_api.pTrustOpenStores) {
         DWORD nstores = 0;
@@ -2046,11 +2056,12 @@ static void cert_trust_stage1(sf_config_t *cfg, PCCERT_CONTEXT cert, const WCHAR
         sf_log_step(cfg, P, 0, step++, "fph_missing", (int64_t)rmiss, gle, "");
     }
     if (g_api.pAgencyInfo) {
-        DWORD acb = 0;
+        DWORD acb = 0, exc_ag = 0;
+        volatile BOOL a0 = FALSE;
         sf_gle_arm();
-        BOOL a0 = g_api.pAgencyInfo(NULL, &acb, NULL);
+        SF_TRY { a0 = g_api.pAgencyInfo(NULL, &acb, NULL); } SF_CATCH(exc_ag) { a0 = (BOOL)exc_ag; } SF_TRY_END;
         gle = sf_gle_read();
-        sf_log_step(cfg, P, 0, step++, "agency_null", (int64_t)a0, gle, "");
+        sf_log_step(cfg, P, 0, step++, "agency_null", (int64_t)(uint32_t)a0, gle, "");
         if (cert) {
             acb = 0;
             sf_gle_arm();
@@ -2570,8 +2581,10 @@ static void sspi_cred_stage1(sf_config_t *cfg) {
     /* 3a. Sspi*CredUIContext & SspiIsPromptingNeeded */
     if (g_api.pUnmarshalCui && g_api.pUpdateCred && g_api.pGetCui) {
         P8_CREDUI_CONTEXT *ctx = NULL;
+        volatile LONG st0 = 0;
+        DWORD exc_cui = 0;
         sf_gle_arm();
-        LONG st0 = g_api.pUnmarshalCui(NULL, 0, &ctx);
+        SF_TRY { st0 = g_api.pUnmarshalCui(NULL, 0, &ctx); } SF_CATCH(exc_cui) { st0 = (LONG)exc_cui; } SF_TRY_END;
         gle = sf_gle_read();
         sf_log_step(cfg, P, 0, step++, "cui_unm_null", (int64_t)(uint32_t)st0, gle, "");
 
@@ -2611,17 +2624,21 @@ static void sspi_cred_stage1(sf_config_t *cfg) {
             sf_log_step(cfg, P, 0, step++, "cui_get", (int64_t)(uint32_t)stg, gle, "h=%016llx", (unsigned long long)vh);
 
             vec = NULL;
+            volatile LONG stunk = 0;
             sf_gle_arm();
-            LONG stunk = g_api.pGetCui(ctx->CredUIContextHandle, (GUID *)&kCredTypeUnk, NULL, &vec, NULL);
+            SF_TRY { stunk = g_api.pGetCui(ctx->CredUIContextHandle, (GUID *)&kCredTypeUnk, NULL, &vec, NULL); } SF_CATCH(exc_cui) { stunk = (LONG)exc_cui; } SF_TRY_END;
             gle = sf_gle_read();
             if (vec) LocalFree(vec);
             sf_log_step(cfg, P, 0, step++, "cui_get_unk", (int64_t)(uint32_t)stunk, gle, "");
             LocalFree(ctx);
         }
-        sf_gle_arm();
-        LONG stub = g_api.pUpdateCred(NULL, (GUID *)&kCredTypePwd, (ULONG)sizeof(payload), (PUCHAR)payload);
-        gle = sf_gle_read();
-        sf_log_step(cfg, P, 0, step++, "cui_upd_null", (int64_t)(uint32_t)stub, gle, "");
+        {
+            volatile LONG stub = 0;
+            sf_gle_arm();
+            SF_TRY { stub = g_api.pUpdateCred(NULL, (GUID *)&kCredTypePwd, (ULONG)sizeof(payload), (PUCHAR)payload); } SF_CATCH(exc_cui) { stub = (LONG)exc_cui; } SF_TRY_END;
+            gle = sf_gle_read();
+            sf_log_step(cfg, P, 0, step++, "cui_upd_null", (int64_t)(uint32_t)stub, gle, "");
+        }
     }
     if (g_api.pNeedPrompt) {
         static const ULONG kCodes[4] = { 0u, 0x8009030Cu, 0x8009030Eu, (ULONG)ERROR_LOGON_FAILURE };
@@ -2733,18 +2750,21 @@ static void sspi_cred_stage1(sf_config_t *cfg) {
         WCHAR bak[MAX_PATH], miss_bak[MAX_PATH];
         _snwprintf(bak,      MAX_PATH, L"%ls\\s1_cred.bak",           g_tmp_dir);
         _snwprintf(miss_bak, MAX_PATH, L"%ls\\no_such_p8s2_credbak.bin", g_tmp_dir);
+        volatile BOOL b0 = FALSE;
+        DWORD exc_cb = 0;
         sf_gle_arm();
-        BOOL b0 = g_api.pCredBackup(NULL, bak, key, sizeof(key), 0);
+        SF_TRY { b0 = g_api.pCredBackup(NULL, bak, key, sizeof(key), 0); } SF_CATCH(exc_cb) { b0 = (BOOL)exc_cb; } SF_TRY_END;
         gle = sf_gle_read();
         DeleteFileW(bak);
-        sf_log_step(cfg, P, 0, step++, "credbak_nulltok", (int64_t)b0, gle, "");
+        sf_log_step(cfg, P, 0, step++, "credbak_nulltok", (int64_t)(uint32_t)b0, gle, "");
 
         HANDLE hTok = NULL;
         if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_IMPERSONATE | TOKEN_DUPLICATE, &hTok) && hTok) {
+            volatile BOOL b1 = FALSE;
             sf_gle_arm();
-            BOOL b1 = g_api.pCredBackup(hTok, NULL, key, sizeof(key), 0);
+            SF_TRY { b1 = g_api.pCredBackup(hTok, NULL, key, sizeof(key), 0); } SF_CATCH(exc_cb) { b1 = (BOOL)exc_cb; } SF_TRY_END;
             gle = sf_gle_read();
-            sf_log_step(cfg, P, 0, step++, "credbak_nullpath", (int64_t)b1, gle, "");
+            sf_log_step(cfg, P, 0, step++, "credbak_nullpath", (int64_t)(uint32_t)b1, gle, "");
 
             sf_gle_arm();
             BOOL b2 = g_api.pCredBackup(hTok, L"", key, sizeof(key), 0);

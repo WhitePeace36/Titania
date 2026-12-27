@@ -959,7 +959,9 @@ static void fs_nt_stage1(sf_config_t *cfg) {
             }
         }
         BOOLEAN partial = 0;
-        P8_NTSTATUS st = g_api.RtlIsPartialPlaceholderFileInfo(NULL, 37, &partial);
+        volatile P8_NTSTATUS st = 0;
+        DWORD exc_ph = 0;
+        SF_TRY { st = g_api.RtlIsPartialPlaceholderFileInfo(NULL, 37, &partial); } SF_CATCH(exc_ph) { st = (P8_NTSTATUS)exc_ph; } SF_TRY_END;
         sf_log_step(cfg, pool, 0, step++, "rtl_is_partial_ph_null", (int64_t)(uint32_t)st, 0, "");
     }
 
@@ -1433,7 +1435,12 @@ static void rtl_sec_stage1(sf_config_t *cfg) {
     /* 1. RtlOwnerAcesPresent */
     if (g_api.RtlOwnerAcesPresent) {
         sf_set_ctx(cfg, pool, 0, step, "rtl_owner_aces_null");
-        sf_log_step(cfg, pool, 0, step++, "rtl_owner_aces_null", g_api.RtlOwnerAcesPresent(NULL), 0, "");
+        {
+            volatile LONG rn = 0;
+            DWORD exc_oa = 0;
+            SF_TRY { rn = g_api.RtlOwnerAcesPresent(NULL); } SF_CATCH(exc_oa) { rn = (LONG)exc_oa; } SF_TRY_END;
+            sf_log_step(cfg, pool, 0, step++, "rtl_owner_aces_null", rn, 0, "");
+        }
         sf_log_step(cfg, pool, 0, step++, "rtl_owner_aces_no",   g_api.RtlOwnerAcesPresent(sd_no_or), 0, "");
         sf_log_step(cfg, pool, 0, step++, "rtl_owner_aces_yes",  g_api.RtlOwnerAcesPresent(sd_or), 0, "");
     }
@@ -1448,7 +1455,9 @@ static void rtl_sec_stage1(sf_config_t *cfg) {
             sf_log_step(cfg, pool, 0, step++, "rtl_check_sandboxed", (int64_t)(uint32_t)st, 0,
                         "i=%d,sb=%u", i, (unsigned)sb);
         }
-        P8_NTSTATUS st = g_api.RtlCheckSandboxedToken((HANDLE)(INT_PTR)-4, NULL);
+        volatile P8_NTSTATUS st = 0;
+        DWORD exc_sb = 0;
+        SF_TRY { st = g_api.RtlCheckSandboxedToken((HANDLE)(INT_PTR)-4, NULL); } SF_CATCH(exc_sb) { st = (P8_NTSTATUS)exc_sb; } SF_TRY_END;
         sf_log_step(cfg, pool, 0, step++, "rtl_check_sandboxed_nullout", (int64_t)(uint32_t)st, 0, "");
     }
 
@@ -1662,8 +1671,12 @@ static void rtl_sec_stage1(sf_config_t *cfg) {
         sf_log_step(cfg, pool, 0, step++, "rtl_create_pp_tmpl", (int64_t)(uint32_t)st, 0,
                     "il=%lu,cl=%lu", (unsigned long)img_len, (unsigned long)cmd_len);
 
-        st = g_api.RtlCreateProcessParametersWithTemplate(&out_pp, NULL, 0);
-        sf_log_step(cfg, pool, 0, step++, "rtl_create_pp_tmpl_null", (int64_t)(uint32_t)st, 0, "");
+        {
+            volatile P8_NTSTATUS st_n = 0;
+            DWORD exc_pp = 0;
+            SF_TRY { st_n = g_api.RtlCreateProcessParametersWithTemplate(&out_pp, NULL, 0); } SF_CATCH(exc_pp) { st_n = (P8_NTSTATUS)exc_pp; } SF_TRY_END;
+            sf_log_step(cfg, pool, 0, step++, "rtl_create_pp_tmpl_null", (int64_t)(uint32_t)st_n, 0, "");
+        }
     }
 
     /* 6. ntmarta AccConvert* + AccRewrite* */
@@ -1731,7 +1744,9 @@ static void rtl_sec_stage1(sf_config_t *cfg) {
             sf_log_step(cfg, pool, 0, step++, "acc_set_handle_rights", serr, 0, "");
             CloseHandle(hev);
         }
-        DWORD bad = g_api.AccRewriteSetHandleRights(NULL, SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION, sd_no_or);
+        volatile DWORD bad = 0;
+        DWORD exc_ac = 0;
+        SF_TRY { bad = g_api.AccRewriteSetHandleRights(NULL, SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION, sd_no_or); } SF_CATCH(exc_ac) { bad = exc_ac; } SF_TRY_END;
         sf_log_step(cfg, pool, 0, step++, "acc_set_handle_rights_null", bad, 0, "");
     }
     if (g_api.AccRewriteGetNamedRights && g_api.AccRewriteSetNamedRights) {

@@ -732,11 +732,11 @@ static DWORD WINAPI wim_test_cb(DWORD msg_id, WPARAM wp, LPARAM lp, void *ud)
     return 0;
 }
 static int g_wim_enum_cnt = 0;
-static BOOL WINAPI wim_enum_cb(void *fd, void *ud)
+static HRESULT WINAPI wim_enum_cb(void *fd, void *ef, void *ud)
 {
-    (void)fd; (void)ud;
+    (void)fd; (void)ef; (void)ud;
     g_wim_enum_cnt++;
-    return TRUE;
+    return S_OK;
 }
 static BOOL write_all_w(const WCHAR *path, const void *data, DWORD len)
 {

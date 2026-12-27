@@ -18450,3 +18450,8 @@ src/crypto.cpp                       ^test_fuzz_f6_1440\b
 src/bcryptprimitives.cpp             ^test_fuzz_f6_1440\b
 src/crypt32_ext.cpp                  ^test_fuzz_f6_1440\b
 tests/test_fuzz_f6_1440.c            ^test_fuzz_f6_1440\b
+# test_fuzz_f5_1440: Wave F5 + H1 (ntdll_proc_rtl, wimgapi WIMEnumImageFiles, dnsapi DnsQueryEx)
+src/ntdll_proc_rtl.cpp               ^test_fuzz_f5_1440\b
+src/p2_inst_ext.cpp                  ^test_fuzz_f5_1440\b
+src/dnsapi.cpp                       ^test_fuzz_f5_1440\b
+tests/test_fuzz_f5_1440.c            ^test_fuzz_f5_1440\b

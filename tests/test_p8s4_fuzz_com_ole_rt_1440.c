@@ -1159,7 +1159,9 @@ static int run_com_rpc_stage1(sf_config_t *cfg, const WCHAR *tmp_dir)
                         (unsigned long)hc, (plen >= 16) ? 1 : 0);
         }
         if (pDefSD && pRFree) {
-            LONG rn = pDefSD(NULL);
+            volatile LONG rn = 0;
+            DWORD exc_sd = 0;
+            SF_TRY { rn = pDefSD(NULL); } SF_CATCH(exc_sd) { rn = (LONG)exc_sd; } SF_TRY_END;
             void *sd = NULL;
             LONG rs = pDefSD(&sd);
             int valid = 0, sr = 0, dacl = 0, own = 0;

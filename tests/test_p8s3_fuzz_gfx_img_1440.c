@@ -3019,7 +3019,9 @@ static void d2d_dml_stage1(sf_config_t *cfg, D2dDmlCtx *c) {
 
             void *ink = NULL, *istyle = NULL, *sb = NULL, *imgsrc = NULL;
             D2D1_INK_PT_L p0 = { 2.f, 2.f, 2.f };
-            HRESULT hi_nul = ((ci_t)SLOT(c->dc2, S_DC2_CREATE_INK))(c->dc2, NULL, &ink);
+            volatile HRESULT hi_nul = E_FAIL;
+            DWORD exc_ink = 0;
+            SF_TRY { hi_nul = ((ci_t)SLOT(c->dc2, S_DC2_CREATE_INK))(c->dc2, NULL, &ink); } SF_CATCH(exc_ink) { hi_nul = (HRESULT)exc_ink; } SF_TRY_END;
             HRESULT hi = ((ci_t)SLOT(c->dc2, S_DC2_CREATE_INK))(c->dc2, &p0, &ink);
             D2D1_INK_STYLE_L sp = { 0, { { { 1.f, 0.f, 0.f, 1.f, 0.f, 0.f } } } };
             HRESULT his = ((cis_t)SLOT(c->dc2, S_DC2_CREATE_INK_STYLE))(c->dc2, &sp, &istyle);

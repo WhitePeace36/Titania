@@ -1914,10 +1914,11 @@ static int make_minimal_msi(const WCHAR *msi_path) {
     return 1;
 }
 
-static BOOL WINAPI p8_wim_enum_cb(void *fd, void *ud) {
-    (void)fd;
+/* Win11 WIMEnumImageFilesCallback: HRESULT CALLBACK cb(PWIM_FIND_DATA, PWIM_ENUM_FILE, PVOID). */
+static HRESULT WINAPI p8_wim_enum_cb(void *fd, void *ef, void *ud) {
+    (void)fd; (void)ef;
     if (ud) (*(int *)ud)++;
-    return TRUE;
+    return S_OK;
 }
 
 static BOOL WINAPI p8_ds_enum_cb(HANDLE h, const WCHAR *infp, void *info, void *ctx) {
@@ -3070,7 +3071,7 @@ static void etw_dbg_stage1(sf_config_t *cfg) {
                             ok_dia = TRUE;
                             ((IUnknown *)got)->lpVtbl->Release((IUnknown *)got);
                         }
-                        pSD(proc, vb, NULL);
+                        { DWORD exc_dh2 = 0; SF_TRY { pSD(proc, vb, NULL); } SF_CATCH(exc_dh2) { (void)exc_dh2; } SF_TRY_END; }
                     }
                     char pdb_p[MAX_PATH + 64], exe_p[MAX_PATH + 64];
                     snprintf(pdb_p, sizeof(pdb_p), "%s\\s1_om.pdb", g_tmp_root_a);
@@ -3123,7 +3124,10 @@ static void etw_dbg_stage1(sf_config_t *cfg) {
                 void *adv = NULL;
                 if (((qi_t)cv[0])(cli, &kIID_IDebugAdvanced, &adv) == S_OK && adv) {
                     void **av = *(void ***)adv;
-                    hr_ctx = ((ctx_t)av[3])(adv, NULL, 64);
+                    volatile HRESULT hc_tmp = E_FAIL;
+                    DWORD exc_ctx = 0;
+                    SF_TRY { hc_tmp = ((ctx_t)av[3])(adv, NULL, 64); } SF_CATCH(exc_ctx) { hc_tmp = (HRESULT)exc_ctx; } SF_TRY_END;
+                    hr_ctx = hc_tmp;
                     ((rl_t)av[2])(adv);
                 }
                 ((rl_t)cv[2])(cli);

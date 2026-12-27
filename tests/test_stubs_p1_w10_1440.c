@@ -565,7 +565,8 @@ static void test_ntdll_proc_rtl(void)
     *(DWORD *)(finfo + 48) = 0x00400000u; /* FileNetworkOpenInformation (34) */
     CHECK(pIsPartialInfo(finfo, 34, &is_p) == 0 && is_p == TRUE, "PartialPlaceholder FileNetworkOpenInfo -> TRUE");
 
-    CHECK(pIsPartialInfo(finfo, 999, &is_p) == (NTSTATUS)0xC000000Du, "PartialPlaceholder unknown cls");
+    CHECK(pIsPartialInfo(finfo, 0, &is_p) == (NTSTATUS)0xC00000BBu, "PartialPlaceholder cls=0 -> NOT_SUPPORTED");
+    CHECK(pIsPartialInfo(finfo, 999, &is_p) == (NTSTATUS)0xC0000003u, "PartialPlaceholder out-of-range cls -> INVALID_INFO_CLASS");
     CHECK(pIsPartialInfo(NULL, 4, &is_p) == (NTSTATUS)0xC000000Du, "PartialPlaceholder NULL info");
 }
 

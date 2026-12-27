@@ -530,8 +530,10 @@ static UINT_PTR CALLBACK p8s5_ofn_autocancel_hook(HWND hdlg, UINT msg, WPARAM wp
     if (msg == WM_TIMER && wp == 99) {
         KillTimer(hdlg, 99);
         HWND par = GetParent(hdlg);
-        PostMessageW(par ? par : hdlg, WM_COMMAND, MAKEWPARAM(IDCANCEL, BN_CLICKED), 0);
-        PostMessageW(par ? par : hdlg, WM_CLOSE, 0, 0);
+        HWND tgt = par ? par : hdlg;
+        PostMessageW(tgt, WM_COMMAND, MAKEWPARAM(IDCANCEL, BN_CLICKED), 0);
+        PostMessageW(tgt, WM_CLOSE, 0, 0);
+        EndDialog(tgt, IDCANCEL);
     }
     return 0;
 }
@@ -840,14 +842,19 @@ static void win_ui_stage1(sf_config_t *cfg) {
             BOOL r0 = pGofnW(&bad);
             sf_log_step(cfg, P, 0, st++, "ofn_bad_size", r0, pCdee(), "");
 
+            /* Win11 26100 opens a modal dialog on OFN_ENABLETEMPLATEHANDLE + hInstance=NULL;
+             * probe guaranteed non-modal OFN_ENABLEHOOK + lpfnHook=NULL (CDERR_NOHOOK) instead,
+             * and attach autocancel hook to OFN_ENABLETEMPLATE + lpTemplateName=NULL so it never blocks. */
             bad.lStructSize = sizeof(bad);
             bad.lpstrFile = fb; bad.nMaxFile = MAX_PATH;
-            bad.Flags = OFN_EXPLORER | OFN_ENABLETEMPLATEHANDLE;
+            bad.Flags = OFN_EXPLORER | OFN_ENABLEHOOK | OFN_NOCHANGEDIR;
+            bad.lpfnHook = NULL;
             BOOL r1 = pGofnW(&bad);
-            sf_log_step(cfg, P, 0, st++, "ofn_tmplh_noinst", r1, pCdee(), "");
+            sf_log_step(cfg, P, 0, st++, "ofn_hook_nohook", r1, pCdee(), "");
 
-            bad.Flags = OFN_EXPLORER | OFN_ENABLETEMPLATE;
+            bad.Flags = OFN_EXPLORER | OFN_ENABLETEMPLATE | OFN_ENABLEHOOK | OFN_NOCHANGEDIR;
             bad.hInstance = hinst;
+            bad.lpfnHook = p8s5_ofn_autocancel_hook;
             BOOL r2 = pGofnW(&bad);
             sf_log_step(cfg, P, 0, st++, "ofn_tmpl_noname", r2, pCdee(), "");
 
@@ -899,9 +906,11 @@ static void win_ui_stage1(sf_config_t *cfg) {
         }
         HWND hw = CreateWindowExW(0, L"STATIC", L"c", WS_OVERLAPPED, 0, 0, 10, 10, NULL, NULL, hinst, NULL);
         if (pSsync && hw) {
+            volatile BOOL s0 = FALSE;
+            DWORD exc_ss = 0;
             sf_gle_arm();
-            BOOL s0 = pSsync(NULL, TRUE, 0);
-            sf_log_step(cfg, P, 0, st++, "ssync_null", s0, sf_gle_read(), "");
+            SF_TRY { s0 = pSsync(NULL, TRUE, 0); } SF_CATCH(exc_ss) { s0 = (BOOL)exc_ss; } SF_TRY_END;
+            sf_log_step(cfg, P, 0, st++, "ssync_null", (int64_t)(uint32_t)s0, sf_gle_read(), "");
 
             sf_gle_arm();
             BOOL s1 = pSsync(hw, TRUE, 99);
@@ -997,21 +1006,37 @@ static void win_ui_stage1(sf_config_t *cfg) {
         fn_updA pUpdA = (fn_updA)(void *)GetProcAddress(hold, "OleUIUpdateLinksA");
         fn_insW pInsW = (fn_insW)(void *)GetProcAddress(hold, "OleUIInsertObjectW");
         if (pCan) {
-            sf_log_step(cfg, P, 0, st++, "oleui_can_null", pCan(NULL, FALSE, CF_TEXT), 0, "");
-            sf_log_step(cfg, P, 0, st++, "oleui_can_bogus0", pCan(&kCLSID_BogusOle_, FALSE, CF_TEXT), 0, "");
-            sf_log_step(cfg, P, 0, st++, "oleui_can_bogus1", pCan(&kCLSID_BogusOle_, TRUE, CF_UNICODETEXT), 0, "");
+            volatile BOOL r_n = FALSE, r_0 = FALSE, r_1 = FALSE;
+            DWORD exc_ol = 0;
+            SF_TRY { r_n = pCan(NULL, FALSE, CF_TEXT); } SF_CATCH(exc_ol) { r_n = (BOOL)exc_ol; } SF_TRY_END;
+            SF_TRY { r_0 = pCan(&kCLSID_BogusOle_, FALSE, CF_TEXT); } SF_CATCH(exc_ol) { r_0 = (BOOL)exc_ol; } SF_TRY_END;
+            SF_TRY { r_1 = pCan(&kCLSID_BogusOle_, TRUE, CF_UNICODETEXT); } SF_CATCH(exc_ol) { r_1 = (BOOL)exc_ol; } SF_TRY_END;
+            sf_log_step(cfg, P, 0, st++, "oleui_can_null", (int64_t)(uint32_t)r_n, 0, "");
+            sf_log_step(cfg, P, 0, st++, "oleui_can_bogus0", (int64_t)(uint32_t)r_0, 0, "");
+            sf_log_step(cfg, P, 0, st++, "oleui_can_bogus1", (int64_t)(uint32_t)r_1, 0, "");
         }
         if (pUpdW) {
-            sf_log_step(cfg, P, 0, st++, "oleui_updw_null0", pUpdW(NULL, NULL, NULL, 0), 0, "");
-            sf_log_step(cfg, P, 0, st++, "oleui_updw_null1", pUpdW(NULL, NULL, NULL, 1), 0, "");
+            volatile BOOL u0 = FALSE, u1 = FALSE;
+            DWORD exc_ol = 0;
+            SF_TRY { u0 = pUpdW(NULL, NULL, NULL, 0); } SF_CATCH(exc_ol) { u0 = (BOOL)exc_ol; } SF_TRY_END;
+            SF_TRY { u1 = pUpdW(NULL, NULL, NULL, 1); } SF_CATCH(exc_ol) { u1 = (BOOL)exc_ol; } SF_TRY_END;
+            sf_log_step(cfg, P, 0, st++, "oleui_updw_null0", (int64_t)(uint32_t)u0, 0, "");
+            sf_log_step(cfg, P, 0, st++, "oleui_updw_null1", (int64_t)(uint32_t)u1, 0, "");
         }
         if (pUpdA) {
-            sf_log_step(cfg, P, 0, st++, "oleui_upda_null", pUpdA(NULL, NULL, NULL, 1), 0, "");
+            volatile BOOL ua = FALSE;
+            DWORD exc_ol = 0;
+            SF_TRY { ua = pUpdA(NULL, NULL, NULL, 1); } SF_CATCH(exc_ol) { ua = (BOOL)exc_ol; } SF_TRY_END;
+            sf_log_step(cfg, P, 0, st++, "oleui_upda_null", (int64_t)(uint32_t)ua, 0, "");
         }
         if (pInsW) {
             DWORD bad_hdr[4] = { 0, 0, 0, 0 };
-            sf_log_step(cfg, P, 0, st++, "oleui_ins_null", pInsW(NULL), 0, "");
-            sf_log_step(cfg, P, 0, st++, "oleui_ins_badcb", pInsW(bad_hdr), 0, "");
+            volatile UINT in0 = 0, in1 = 0;
+            DWORD exc_ol = 0;
+            SF_TRY { in0 = pInsW(NULL); } SF_CATCH(exc_ol) { in0 = exc_ol; } SF_TRY_END;
+            SF_TRY { in1 = pInsW(bad_hdr); } SF_CATCH(exc_ol) { in1 = exc_ol; } SF_TRY_END;
+            sf_log_step(cfg, P, 0, st++, "oleui_ins_null", in0, 0, "");
+            sf_log_step(cfg, P, 0, st++, "oleui_ins_badcb", in1, 0, "");
         }
     }
 
@@ -1033,9 +1058,21 @@ static void win_ui_stage1(sf_config_t *cfg) {
         fn_mbu pMbu = (fn_mbu)(void *)GetProcAddress(hms, "MathBuildUp");
         fn_mbu pMbd = (fn_mbu)(void *)GetProcAddress(hms, "MathBuildDown");
         fn_mtr pMtr = (fn_mtr)(void *)GetProcAddress(hms, "MathTranslate");
-        if (pMbu) sf_log_step(cfg, P, 0, st++, "re_math_bu_null", pMbu(NULL, NULL, 0), 0, "");
-        if (pMbd) sf_log_step(cfg, P, 0, st++, "re_math_bd_null", pMbd(NULL, NULL, 0), 0, "");
-        if (pMtr) sf_log_step(cfg, P, 0, st++, "re_math_tr_null", pMtr(NULL, 0), 0, "");
+        if (pMbu) {
+            volatile LONG rm = 0; DWORD exc_m = 0;
+            SF_TRY { rm = pMbu(NULL, NULL, 0); } SF_CATCH(exc_m) { rm = (LONG)exc_m; } SF_TRY_END;
+            sf_log_step(cfg, P, 0, st++, "re_math_bu_null", (int64_t)(uint32_t)rm, 0, "");
+        }
+        if (pMbd) {
+            volatile LONG rm = 0; DWORD exc_m = 0;
+            SF_TRY { rm = pMbd(NULL, NULL, 0); } SF_CATCH(exc_m) { rm = (LONG)exc_m; } SF_TRY_END;
+            sf_log_step(cfg, P, 0, st++, "re_math_bd_null", (int64_t)(uint32_t)rm, 0, "");
+        }
+        if (pMtr) {
+            volatile LONG rm = 0; DWORD exc_m = 0;
+            SF_TRY { rm = pMtr(NULL, 0); } SF_CATCH(exc_m) { rm = (LONG)exc_m; } SF_TRY_END;
+            sf_log_step(cfg, P, 0, st++, "re_math_tr_null", (int64_t)(uint32_t)rm, 0, "");
+        }
     }
 
     if (hms) FreeLibrary(hms);
@@ -1570,7 +1607,9 @@ static void shell_shlw_stage1(sf_config_t *cfg) {
         fn_assoc pAssoc = (fn_assoc)(void *)GetProcAddress(sh32, "AssocCreateForClasses");
         if (pAssoc) {
             void *dummy = NULL;
-            HRESULT hnull = pAssoc(NULL, 0, &kIID_IQueryAssociations_, &dummy);
+            volatile HRESULT hnull = E_FAIL;
+            DWORD exc_ac = 0;
+            SF_TRY { hnull = pAssoc(NULL, 0, &kIID_IQueryAssociations_, &dummy); } SF_CATCH(exc_ac) { hnull = (HRESULT)exc_ac; } SF_TRY_END;
             sf_log_step(cfg, P, 0, st++, "assoc_null", hnull, 0, "ok=%d", dummy != NULL);
             if (dummy) IUnknown_Release((IUnknown *)dummy);
 
@@ -1703,10 +1742,16 @@ static void shell_shlw_stage1(sf_config_t *cfg) {
         typedef HRESULT (WINAPI *fn_logil)(const void *, void **);
         fn_reslib pResLib = (fn_reslib)(void *)GetProcAddress(sh32, "SHResolveLibrary");
         fn_logil pLogIl = (fn_logil)(void *)GetProcAddress(sh32, "SHELL32_SHLogILFromFSIL");
-        if (pResLib) sf_log_step(cfg, P, 0, st++, "sh_reslib_null", pResLib(NULL), 0, "");
+        if (pResLib) {
+            volatile HRESULT hr_rl = E_FAIL; DWORD exc_rl = 0;
+            SF_TRY { hr_rl = pResLib(NULL); } SF_CATCH(exc_rl) { hr_rl = (HRESULT)exc_rl; } SF_TRY_END;
+            sf_log_step(cfg, P, 0, st++, "sh_reslib_null", hr_rl, 0, "");
+        }
         if (pLogIl) {
             void *outp = NULL;
-            sf_log_step(cfg, P, 0, st++, "sh_logil_null", pLogIl(NULL, &outp), 0, "");
+            volatile HRESULT hr_li = E_FAIL; DWORD exc_li = 0;
+            SF_TRY { hr_li = pLogIl(NULL, &outp); } SF_CATCH(exc_li) { hr_li = (HRESULT)exc_li; } SF_TRY_END;
+            sf_log_step(cfg, P, 0, st++, "sh_logil_null", hr_li, 0, "");
         }
     }
 
@@ -2881,7 +2926,9 @@ static void uia_tsf_stage1(sf_config_t *cfg) {
         }
         if (pSwta) {
             DWORD wta[2] = { 0, 0 };
-            sf_log_step(cfg, P, 0, st++, "ux_swta_null", pSwta(NULL, 1, wta, sizeof(wta)), 0, "");
+            volatile HRESULT hr_sw = E_FAIL; DWORD exc_sw = 0;
+            SF_TRY { hr_sw = pSwta(NULL, 1, wta, sizeof(wta)); } SF_CATCH(exc_sw) { hr_sw = (HRESULT)exc_sw; } SF_TRY_END;
+            sf_log_step(cfg, P, 0, st++, "ux_swta_null", hr_sw, 0, "");
         }
         if (p104 && p132 && p133 && p135 && p136 && p138 && par) {
             int prev = p135(2 /* ForceDark */);
@@ -2911,9 +2958,13 @@ static void uia_tsf_stage1(sf_config_t *cfg) {
         fn_x104 p104 = (fn_x104)(void *)GetProcAddress(hXi, MAKEINTRESOURCEA(104));
         fn_x109 p109 = (fn_x109)(void *)GetProcAddress(hXi, MAKEINTRESOURCEA(109));
         if (p101) {
-            sf_log_step(cfg, P, 0, st++, "xi_101_badidx", p101(4, 1, NULL), 0, "");
-            sf_log_step(cfg, P, 0, st++, "xi_101_badflg", p101(0, 2, NULL), 0, "");
-            sf_log_step(cfg, P, 0, st++, "xi_101_slot3",  p101(3, 1, NULL), 0, "");
+            volatile DWORD x0 = 0, x1 = 0, x2 = 0; DWORD exc_xi = 0;
+            SF_TRY { x0 = p101(4, 1, NULL); } SF_CATCH(exc_xi) { x0 = exc_xi; } SF_TRY_END;
+            SF_TRY { x1 = p101(0, 2, NULL); } SF_CATCH(exc_xi) { x1 = exc_xi; } SF_TRY_END;
+            SF_TRY { x2 = p101(3, 1, NULL); } SF_CATCH(exc_xi) { x2 = exc_xi; } SF_TRY_END;
+            sf_log_step(cfg, P, 0, st++, "xi_101_badidx", x0, 0, "");
+            sf_log_step(cfg, P, 0, st++, "xi_101_badflg", x1, 0, "");
+            sf_log_step(cfg, P, 0, st++, "xi_101_slot3",  x2, 0, "");
         }
         if (p102) {
             sf_log_step(cfg, P, 0, st++, "xi_102_badidx", p102(4), 0, "");
@@ -2921,12 +2972,16 @@ static void uia_tsf_stage1(sf_config_t *cfg) {
         }
         if (p104) {
             BYTE info[16] = { 0 };
+            volatile DWORD x_n = 0; DWORD exc_xi = 0;
             sf_log_step(cfg, P, 0, st++, "xi_104_badidx", p104(4, info), 0, "");
-            sf_log_step(cfg, P, 0, st++, "xi_104_null",   p104(3, NULL), 0, "");
+            SF_TRY { x_n = p104(3, NULL); } SF_CATCH(exc_xi) { x_n = exc_xi; } SF_TRY_END;
+            sf_log_step(cfg, P, 0, st++, "xi_104_null",   x_n, 0, "");
             sf_log_step(cfg, P, 0, st++, "xi_104_slot3",  p104(3, info), 0, "");
         }
         if (p109) {
-            sf_log_step(cfg, P, 0, st++, "xi_109", p109(0, NULL), 0, "");
+            volatile DWORD x9 = 0; DWORD exc_xi = 0;
+            SF_TRY { x9 = p109(0, NULL); } SF_CATCH(exc_xi) { x9 = exc_xi; } SF_TRY_END;
+            sf_log_step(cfg, P, 0, st++, "xi_109", x9, 0, "");
         }
         FreeLibrary(hXi);
     }
@@ -3011,7 +3066,9 @@ static void uia_tsf_stage1(sf_config_t *cfg) {
             if (stm) IStream_Release(stm);
         }
         if (pSend) {
-            sf_log_step(cfg, P, 0, st++, "coreui_send_null", pSend(NULL, "hi", 2), 0, "");
+            volatile HRESULT hs = E_FAIL; DWORD exc_cs = 0;
+            SF_TRY { hs = pSend(NULL, "hi", 2); } SF_CATCH(exc_cs) { hs = (HRESULT)exc_cs; } SF_TRY_END;
+            sf_log_step(cfg, P, 0, st++, "coreui_send_null", hs, 0, "");
         }
         if (pCdqc) {
             P8DQOptions bad = { 4, 1, 2 };
@@ -3062,16 +3119,21 @@ static void uia_tsf_stage1(sf_config_t *cfg) {
         fn_di8c pDi8c = (fn_di8c)(void *)GetProcAddress(hDi, "DirectInput8Create");
         IDirectInput8W *di = NULL;
         if (pDi8c && SUCCEEDED(pDi8c(hinst, DIRECTINPUT_VERSION, &kIID_IDirectInput8W_, (void **)&di, NULL)) && di) {
-            sf_log_step(cfg, P, 0, st++, "di_cfg_null", IDirectInput8_ConfigureDevices(di, NULL, NULL, 0, NULL), 0, "");
+            volatile HRESULT hdi = E_FAIL; DWORD exc_di = 0;
+            SF_TRY { hdi = IDirectInput8_ConfigureDevices(di, NULL, NULL, 0, NULL); } SF_CATCH(exc_di) { hdi = (HRESULT)exc_di; } SF_TRY_END;
+            sf_log_step(cfg, P, 0, st++, "di_cfg_null", hdi, 0, "");
             IDirectInputDevice8W *kb = NULL;
             if (SUCCEEDED(IDirectInput8_CreateDevice(di, &kGUID_SysKeyboard_, &kb, NULL)) && kb) {
-                sf_log_step(cfg, P, 0, st++, "di_img_null", IDirectInputDevice8_GetImageInfo(kb, NULL), 0, "");
-                sf_log_step(cfg, P, 0, st++, "di_esc_null", IDirectInputDevice8_Escape(kb, NULL), 0, "");
+                SF_TRY { hdi = IDirectInputDevice8_GetImageInfo(kb, NULL); } SF_CATCH(exc_di) { hdi = (HRESULT)exc_di; } SF_TRY_END;
+                sf_log_step(cfg, P, 0, st++, "di_img_null", hdi, 0, "");
+                SF_TRY { hdi = IDirectInputDevice8_Escape(kb, NULL); } SF_CATCH(exc_di) { hdi = (HRESULT)exc_di; } SF_TRY_END;
+                sf_log_step(cfg, P, 0, st++, "di_esc_null", hdi, 0, "");
                 DIEFFESCAPE esc;
                 memset(&esc, 0, sizeof(esc)); esc.dwSize = sizeof(esc);
                 sf_log_step(cfg, P, 0, st++, "di_esc_valid", IDirectInputDevice8_Escape(kb, &esc), 0, "");
                 P8FfeAcc acc = { 0, 0, 0 };
-                sf_log_step(cfg, P, 0, st++, "di_ffe_null", IDirectInputDevice8_EnumEffectsInFile(kb, NULL, p8_ffe_cb, &acc, 0), 0, "");
+                SF_TRY { hdi = IDirectInputDevice8_EnumEffectsInFile(kb, NULL, p8_ffe_cb, &acc, 0); } SF_CATCH(exc_di) { hdi = (HRESULT)exc_di; } SF_TRY_END;
+                sf_log_step(cfg, P, 0, st++, "di_ffe_null", hdi, 0, "");
                 sf_log_step(cfg, P, 0, st++, "di_ffe_miss", IDirectInputDevice8_EnumEffectsInFile(kb, L"Z:\\no_such_p8s5_999.ffe", p8_ffe_cb, &acc, 0), 0, "");
                 IDirectInputDevice8_Release(kb);
             }
@@ -3101,9 +3163,10 @@ static void uia_tsf_stage1(sf_config_t *cfg) {
             }
             if (pCon) {
                 UINT vk = 0;
+                volatile BOOL r = FALSE; DWORD exc_im = 0;
                 sf_gle_arm();
-                BOOL r = pCon(NULL, WM_KEYDOWN, 'A', 0, &vk);
-                sf_log_step(cfg, P, 0, st++, "imm_con_null", r, sf_gle_read(), "");
+                SF_TRY { r = pCon(NULL, WM_KEYDOWN, 'A', 0, &vk); } SF_CATCH(exc_im) { r = (BOOL)exc_im; } SF_TRY_END;
+                sf_log_step(cfg, P, 0, st++, "imm_con_null", (int64_t)(uint32_t)r, sf_gle_read(), "");
             }
             FreeLibrary(hImm);
         }

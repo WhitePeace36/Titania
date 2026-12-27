@@ -1388,9 +1388,9 @@ static WINAPI LONG tt_DnsQueryEx(DNS_QUERY_REQUEST_ *req, DNS_QUERY_RESULT_ *res
     if (!req || !res || !tt_mem_readable(req, sizeof *req) || !tt_mem_writable(res, sizeof *res)) return ERROR_INVALID_PARAMETER;
     if (cancel && !tt_mem_writable(cancel, sizeof *cancel)) return ERROR_INVALID_PARAMETER;
     DNS_QUERY_REQUEST_ rq{};
-    memcpy(&rq, req, sizeof rq);
     ULONG res_ver = 0;
-    memcpy(&res_ver, &res->Version, sizeof res_ver);
+    if (!tt_peek_copy(&rq, req, sizeof rq) || !tt_peek_copy(&res_ver, &res->Version, sizeof res_ver))
+        return ERROR_INVALID_PARAMETER;
     if (!rq.QueryName || rq.Version < 1 || rq.Version > 3 || res_ver < 1 || res_ver > 3) return ERROR_INVALID_PARAMETER;
     size_t wn = 0;
     if (!tt_safe_cwcsnlen(rq.QueryName, 512, &wn)) return ERROR_INVALID_PARAMETER;
@@ -7406,7 +7406,7 @@ LONG query_ex1_impl(void *req, int cs)
         return ERROR_INVALID_PARAMETER;
     DNS_QUERY_INFO_ qi = {};
     size_t copy_sz = tt_mem_readable(req, sizeof qi) ? sizeof qi : (offsetof(DNS_QUERY_INFO_, pAnswerRecords) + sizeof(void *));
-    memcpy(&qi, req, copy_sz);
+    if (!tt_peek_copy(&qi, req, copy_sz)) return ERROR_INVALID_PARAMETER;
     if (!qi.pName) return ERROR_INVALID_PARAMETER;
     std::string name;
     if (cs == CS_UNICODE) {

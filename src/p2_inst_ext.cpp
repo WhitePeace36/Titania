@@ -760,8 +760,14 @@ struct WIM_FIND_DATA_ {
     DWORD nFileSizeHigh, nFileSizeLow, dwReserved0, dwReserved1;
     WCHAR cFileName[MAX_PATH];
     WCHAR cAlternateFileName[14];
+    BYTE bHash[20];
+    void *pSecurityDescriptor;
+    WCHAR **ppszAlternateStreamNames;
+    BYTE *pbReparseData;
+    DWORD cbReparseData;
+    alignas(8) uint64_t uliResourceSize;
 };
-static_assert(sizeof(WIM_FIND_DATA_) == 592, "WIM_FIND_DATA ABI size");
+static_assert(sizeof(WIM_FIND_DATA_) == (TT_64 ? 656 : 640), "WIM_FIND_DATA ABI size");
 
 constexpr BYTE  WIM_RESHDR_FREE_       = 0x01u;
 constexpr BYTE  WIM_RESHDR_METADATA_   = 0x02u;
@@ -1402,6 +1408,8 @@ static void wim_fill_find_data(const WimEntry &e, WIM_FIND_DATA_ &fd)
     size_t n = std::min<size_t>(e.name.size(), MAX_PATH - 1);
     if (n) memcpy(fd.cFileName, e.name.data(), n * sizeof(WCHAR));
     fd.cFileName[n] = 0;
+    memcpy(fd.bHash, e.hash, 20);
+    fd.uliResourceSize = e.size;
 }
 
 static WINAPI HANDLE tt_WIMCreateFile(const WCHAR *path, DWORD desired_access, DWORD creation_disp,
@@ -2436,6 +2444,16 @@ static WINAPI BOOL tt_WIMDeleteImageMounts(DWORD flags)
     return TRUE;
 }
 
+struct WimEnumFileCtx {
+    const u16str *rel_path;
+};
+static thread_local std::vector<const WimEnumFileCtx *> tls_wim_enum_ctxs;
+static void wim_enum_ctx_undo(void *p)
+{
+    auto it = std::find(tls_wim_enum_ctxs.rbegin(), tls_wim_enum_ctxs.rend(), static_cast<const WimEnumFileCtx *>(p));
+    if (it != tls_wim_enum_ctxs.rend()) tls_wim_enum_ctxs.erase(std::next(it).base());
+}
+
 static WINAPI BOOL tt_WIMEnumImageFiles(HANDLE image, void *enum_file, void *cb, void *data)
 {
     if (!cb || !tt_code_callable(cb)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -2449,24 +2467,41 @@ static WINAPI BOOL tt_WIMEnumImageFiles(HANDLE image, void *enum_file, void *cb,
         }
         entries = it->second->entries;
     }
+    /* Drain any jumped-out callback frames below this CFA before validating PWIM_ENUM_FILE. */
+    tt_undo_left();
     u16str filter;
     if (enum_file) {
-        struct EnumFileHdr { DWORD cbSize; const WCHAR *pwszFileName; };
-        EnumFileHdr eh{};
-        if (tt_peek_copy(&eh, enum_file, sizeof eh) && eh.pwszFileName) probe_wstr(eh.pwszFileName, filter);
-        filter = wim_norm_rel_path(filter);
+        /* Win11 PWIM_ENUM_FILE is an opaque handle passed into WIMEnumImageFilesCallback. */
+        const WimEnumFileCtx *found = nullptr;
+        for (const WimEnumFileCtx *p : tls_wim_enum_ctxs) {
+            if (p == enum_file) { found = p; break; }
+        }
+        if (!found) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        filter = *found->rel_path;
     }
-    typedef BOOL (WINAPI *enum_cb_t)(void *, void *);
+    /* Win11 WIMEnumImageFilesCallback: HRESULT CALLBACK cb(PWIM_FIND_DATA, PWIM_ENUM_FILE, PVOID). */
+    typedef LONG (WINAPI *enum_cb_t)(WIM_FIND_DATA_ *, void *, void *);
     for (const auto &e : entries) {
-        if (!filter.empty() && !wim_ieq_u16(e.rel_path, filter)) {
-            if (e.rel_path.size() <= filter.size() || !wim_ieq_u16(e.rel_path.substr(0, filter.size()), filter) || e.rel_path[filter.size()] != u'\\')
+        if (!filter.empty()) {
+            if (e.rel_path.size() <= filter.size() ||
+                !wim_ieq_u16(e.rel_path.substr(0, filter.size()), filter) ||
+                e.rel_path[filter.size()] != u'\\')
                 continue;
         }
         WIM_FIND_DATA_ fd{};
         wim_fill_find_data(e, fd);
-        BOOL cont;
-        { tt::AppCall app; cont = ((enum_cb_t)cb)(&fd, data); }
-        if (!cont) break;
+        WimEnumFileCtx ctx{ &e.rel_path };
+        tt::UnwindUndo ctx_undo(&ctx, wim_enum_ctx_undo);
+        tls_wim_enum_ctxs.push_back(&ctx);
+        LONG hr;
+        { tt::AppCall app; hr = ((enum_cb_t)cb)(&fd, &ctx, data); }
+        ctx_undo.end();
+        wim_enum_ctx_undo(&ctx);
+        if (hr == 1 /* S_FALSE */) break;
+        if (hr < 0 /* FAILED(hr) */) {
+            tt_set_last_error((DWORD)hr);
+            return FALSE;
+        }
     }
     tt_set_last_error(0);
     return TRUE;

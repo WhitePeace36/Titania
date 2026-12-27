@@ -1806,9 +1806,11 @@ static WINAPI NTSTATUS tt_RtlIsPartialPlaceholderFileInfo(const void *info, ULON
     case 35: /* FileAttributeTagInformation */       attr_off = 0;  tag_off = 4; break;
     case 60: /* FileIdExtdDirectoryInformation */
     case 63: /* FileIdExtdBothDirectoryInformation */
-    case 81: /* FileIdAllExtdDirectoryInformation */
-    case 82: /* FileIdAllExtdBothDirectoryInformation */ attr_off = 56; tag_off = 68; break;
-    default: return ST_INVALID_PARAMETER;
+    case 80: /* FileIdAllExtdDirectoryInformation */
+    case 81: /* FileIdAllExtdBothDirectoryInformation */ attr_off = 56; tag_off = 68; break;
+    default:
+        /* Win11 26100: out-of-range (>= FileMaximumInformation) -> STATUS_INVALID_INFO_CLASS, else STATUS_NOT_SUPPORTED. */
+        return (cls >= 84u) ? (NTSTATUS)0xC0000003u : (NTSTATUS)0xC00000BBu;
     }
     ULONG attrs = 0, tag = 0;
     if (!tt_probe_read_val((const ULONG *)((const uint8_t *)info + attr_off), &attrs, &pst)) return pst;
@@ -1931,16 +1933,12 @@ static WINAPI NTSTATUS tt_RtlGetSystemGlobalData(ULONG id, void *buf, ULONG size
         return ST_SUCCESS;
     };
     auto copy_ksys = [&](uintptr_t off) -> NTSTATUS {
-        if (size != 8 && size != 12) return ST_INVALID_BUFFER_SIZE;
-        NTSTATUS pst = probe_buf(size);
+        /* Win11 26100 requires strictly sizeof(ULONG64) == 8 for InterruptTime (2) and TimeZoneBias (3). */
+        if (size != 8) return ST_INVALID_BUFFER_SIZE;
+        NTSTATUS pst = probe_buf(8);
         if (pst != ST_SUCCESS) return pst;
         uint64_t v = tt_ksystem_time((const volatile uint32_t *)(uintptr_t)(0x7FFE0000u + off));
-        if (size == 12) {
-            uint32_t ks[3] = { (uint32_t)v, (uint32_t)(v >> 32), (uint32_t)(v >> 32) };
-            memcpy(buf, ks, 12);
-        } else {
-            memcpy(buf, &v, 8);
-        }
+        memcpy(buf, &v, 8);
         return ST_SUCCESS;
     };
     switch (id) {

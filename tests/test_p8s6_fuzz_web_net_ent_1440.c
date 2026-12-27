@@ -1255,6 +1255,20 @@ static void http_net_stage1(sf_config_t *cfg) {
         DWORD gle = sf_gle_read();
         if (rs.pQueryRecords && g_api.DnsRecordListFree) g_api.DnsRecordListFree(rs.pQueryRecords, 1);
         sf_log_step(cfg, "http_net", 0, step, "dns_qex_empty", st, gle, "qs=%ld", (long)rs.QueryStatus);
+
+        memset(&rq, 0, sizeof(rq));
+        memset(&rs, 0, sizeof(rs));
+        rq.Version = 1;
+        rq.QueryName = L"localhost";
+        rq.QueryType = 1;
+        rs.Version = 1;
+        sf_set_ctx(cfg, "http_net", 0, ++step, "dns_qex_lo");
+        sf_gle_arm();
+        st = g_api.DnsQueryEx(&rq, &rs, NULL);
+        gle = sf_gle_read();
+        int is_lo = (st == 0 && rs.pQueryRecords && rs.pQueryRecords->Data.A == htonl(INADDR_LOOPBACK)) ? 1 : 0;
+        if (rs.pQueryRecords && g_api.DnsRecordListFree) g_api.DnsRecordListFree(rs.pQueryRecords, 1);
+        sf_log_step(cfg, "http_net", 0, step, "dns_qex_lo", st, gle, "qs=%ld,lo=%d", (long)rs.QueryStatus, is_lo);
     }
     if (g_api.DnsQueryExW && g_api.DnsQueryExA && g_api.DnsQueryExUTF8 && g_api.DnsRecordListFree) {
         sf_set_ctx(cfg, "http_net", 0, ++step, "dns_qex1_null");
@@ -1267,40 +1281,18 @@ static void http_net_stage1(sf_config_t *cfg) {
         DWORD gle = sf_gle_read();
         sf_log_step(cfg, "http_net", 0, step, "dns_qex1_null", sw, gle, "a=%ld,u=%ld", (long)sa, (long)su);
 
-        P8_DNS_QUERY_INFO qi;
-        memset(&qi, 0, sizeof(qi));
-        qi.pName = L"localhost";
-        qi.wType = 1;
-        sf_set_ctx(cfg, "http_net", 0, ++step, "dns_qexw_lo");
+        /* 1-arg DnsQueryExW/A/UTF8 take undocumented internal struct; probe safely with 256B zeroed buffer. */
+        BYTE zbuf[256];
+        memset(zbuf, 0, sizeof(zbuf));
+        sf_set_ctx(cfg, "http_net", 0, ++step, "dns_qex1_zero");
         sf_gle_arm();
-        volatile LONG st = 0;
-        SF_TRY { st = g_api.DnsQueryExW(&qi); } SF_CATCH(exc_dns) { st = (LONG)exc_dns; } SF_TRY_END;
+        SF_TRY { sw = g_api.DnsQueryExW(zbuf);    } SF_CATCH(exc_dns) { sw = (LONG)exc_dns; } SF_TRY_END;
+        memset(zbuf, 0, sizeof(zbuf));
+        SF_TRY { sa = g_api.DnsQueryExA(zbuf);    } SF_CATCH(exc_dns) { sa = (LONG)exc_dns; } SF_TRY_END;
+        memset(zbuf, 0, sizeof(zbuf));
+        SF_TRY { su = g_api.DnsQueryExUTF8(zbuf); } SF_CATCH(exc_dns) { su = (LONG)exc_dns; } SF_TRY_END;
         gle = sf_gle_read();
-        int is_lo = (qi.pAnswerRecords && qi.pAnswerRecords->Data.A == htonl(INADDR_LOOPBACK)) ? 1 : 0;
-        if (qi.pAnswerRecords) g_api.DnsRecordListFree(qi.pAnswerRecords, 1);
-        sf_log_step(cfg, "http_net", 0, step, "dns_qexw_lo", st, gle, "lo=%d", is_lo);
-
-        memset(&qi, 0, sizeof(qi));
-        qi.pName = "localhost";
-        qi.wType = 1;
-        sf_set_ctx(cfg, "http_net", 0, ++step, "dns_qexa_lo");
-        sf_gle_arm();
-        SF_TRY { st = g_api.DnsQueryExA(&qi); } SF_CATCH(exc_dns) { st = (LONG)exc_dns; } SF_TRY_END;
-        gle = sf_gle_read();
-        is_lo = (qi.pAnswerRecords && qi.pAnswerRecords->Data.A == htonl(INADDR_LOOPBACK)) ? 1 : 0;
-        if (qi.pAnswerRecords) g_api.DnsRecordListFree(qi.pAnswerRecords, 1);
-        sf_log_step(cfg, "http_net", 0, step, "dns_qexa_lo", st, gle, "lo=%d", is_lo);
-
-        memset(&qi, 0, sizeof(qi));
-        qi.pName = "localhost";
-        qi.wType = 1;
-        sf_set_ctx(cfg, "http_net", 0, ++step, "dns_qexu_lo");
-        sf_gle_arm();
-        SF_TRY { st = g_api.DnsQueryExUTF8(&qi); } SF_CATCH(exc_dns) { st = (LONG)exc_dns; } SF_TRY_END;
-        gle = sf_gle_read();
-        is_lo = (qi.pAnswerRecords && qi.pAnswerRecords->Data.A == htonl(INADDR_LOOPBACK)) ? 1 : 0;
-        if (qi.pAnswerRecords) g_api.DnsRecordListFree(qi.pAnswerRecords, 1);
-        sf_log_step(cfg, "http_net", 0, step, "dns_qexu_lo", st, gle, "lo=%d", is_lo);
+        sf_log_step(cfg, "http_net", 0, step, "dns_qex1_zero", sw, gle, "a=%ld,u=%ld", (long)sa, (long)su);
     }
     if (g_api.DnsQueryRaw && g_api.DnsQueryRawResultFree) {
         sf_set_ctx(cfg, "http_net", 0, ++step, "dns_qraw_null");
@@ -1506,11 +1498,13 @@ static void http_net_stage1(sf_config_t *cfg) {
     if (g_api.WSDCreateDeviceHost && g_api.WSDCreateOutboundAttachment && g_api.WSDGenerateFault &&
         g_api.WSDGenerateFaultEx && g_api.WSDProcessFault && g_api.WSDFreeLinkedMemory) {
         void *obj = NULL;
+        volatile HRESULT h1 = E_FAIL, h2 = E_FAIL, h3 = E_FAIL;
+        DWORD exc_wsd = 0;
         sf_set_ctx(cfg, "http_net", 0, ++step, "wsd_host_bounds");
         sf_gle_arm();
-        HRESULT h1 = g_api.WSDCreateDeviceHost(L"urn:uuid:1111", NULL, NULL);
-        HRESULT h2 = g_api.WSDCreateDeviceHost(L"", NULL, &obj);
-        HRESULT h3 = g_api.WSDCreateDeviceHost(L"urn:uuid:1111", NULL, &obj);
+        SF_TRY { h1 = g_api.WSDCreateDeviceHost(L"urn:uuid:1111", NULL, NULL); } SF_CATCH(exc_wsd) { h1 = (HRESULT)exc_wsd; } SF_TRY_END;
+        SF_TRY { h2 = g_api.WSDCreateDeviceHost(L"", NULL, &obj);              } SF_CATCH(exc_wsd) { h2 = (HRESULT)exc_wsd; } SF_TRY_END;
+        SF_TRY { h3 = g_api.WSDCreateDeviceHost(L"urn:uuid:1111", NULL, &obj); } SF_CATCH(exc_wsd) { h3 = (HRESULT)exc_wsd; } SF_TRY_END;
         DWORD gle = sf_gle_read();
         if (obj) {
             void **vt = *(void ***)obj;
@@ -1572,7 +1566,9 @@ static void http_net_stage1(sf_config_t *cfg) {
             g_api.WSDFreeLinkedMemory(exf);
         }
         P8_WSD_SOAP_FAULT *badf = NULL;
-        HRESULT hex2 = g_api.WSDGenerateFaultEx(NULL, NULL, &nodes[0], NULL, (void **)&badf);
+        volatile HRESULT hex2 = E_FAIL;
+        DWORD exc_wfx = 0;
+        SF_TRY { hex2 = g_api.WSDGenerateFaultEx(NULL, NULL, &nodes[0], NULL, (void **)&badf); } SF_CATCH(exc_wfx) { hex2 = (HRESULT)exc_wfx; } SF_TRY_END;
         if (badf) g_api.WSDFreeLinkedMemory(badf);
         sf_log_step(cfg, "http_net", 0, step, "wsd_fault_rt", (int64_t)(uint32_t)hf, gle,
                     "m=%d,ex1=0x%lx,n=%d,ex2=0x%lx", fmatch, (unsigned long)hex1, ex_cnt, (unsigned long)hex2);
@@ -1593,10 +1589,12 @@ static void http_net_stage1(sf_config_t *cfg) {
         }
         if (g_api.LoadIFilter) {
             void *unk = NULL;
+            volatile HRESULT h1 = E_FAIL, h2 = E_FAIL;
+            DWORD exc_if = 0;
             sf_set_ctx(cfg, "http_net", 0, ++step, "query_loadifilter");
             sf_gle_arm();
-            HRESULT h1 = g_api.LoadIFilter(L"", NULL, &unk);
-            HRESULT h2 = g_api.LoadIFilter(L"C:\\p8s6_missing_1440.bin", NULL, NULL);
+            SF_TRY { h1 = g_api.LoadIFilter(L"", NULL, &unk); } SF_CATCH(exc_if) { h1 = (HRESULT)exc_if; } SF_TRY_END;
+            SF_TRY { h2 = g_api.LoadIFilter(L"C:\\p8s6_missing_1440.bin", NULL, NULL); } SF_CATCH(exc_if) { h2 = (HRESULT)exc_if; } SF_TRY_END;
             DWORD gle = sf_gle_read();
             if (unk) ((IUnknown *)unk)->lpVtbl->Release((IUnknown *)unk);
             sf_log_step(cfg, "http_net", 0, step, "query_loadifilter", (int64_t)(uint32_t)h1, gle,
@@ -1608,9 +1606,11 @@ static void http_net_stage1(sf_config_t *cfg) {
     if (g_api.WlanOpenHandle && g_api.WlanCloseHandle && g_api.WlanFreeMemory) {
         DWORD neg = 0;
         HANDLE wh = NULL;
+        volatile DWORD r0 = 0;
+        DWORD exc_wl = 0;
         sf_set_ctx(cfg, "http_net", 0, ++step, "wlan_open_bad");
         sf_gle_arm();
-        DWORD r0 = g_api.WlanOpenHandle(2, NULL, NULL, &wh);
+        SF_TRY { r0 = g_api.WlanOpenHandle(2, NULL, NULL, &wh); } SF_CATCH(exc_wl) { r0 = exc_wl; } SF_TRY_END;
         DWORD gle = sf_gle_read();
         sf_log_step(cfg, "http_net", 0, step, "wlan_open_bad", (int64_t)r0, gle, "");
 
@@ -1677,17 +1677,21 @@ static void http_net_stage1(sf_config_t *cfg) {
     if (g_api.WNetDirectoryNotifyW && g_api.WNetPropertyDialogW) {
         WCHAR dirw[] = L"\\\\filesrv\\share\\d";
         WCHAR locw[] = L"Q:\\local";
+        volatile DWORD r1 = 0, r2 = 0;
+        DWORD exc_mp = 0;
         sf_set_ctx(cfg, "http_net", 0, ++step, "mpr_dir_dlg");
         sf_gle_arm();
-        DWORD r1 = g_api.WNetDirectoryNotifyW(NULL, dirw, 0);
+        SF_TRY { r1 = g_api.WNetDirectoryNotifyW(NULL, dirw, 0); } SF_CATCH(exc_mp) { r1 = exc_mp; } SF_TRY_END;
         DWORD gle = sf_gle_read();
-        DWORD r2 = g_api.WNetPropertyDialogW(NULL, 1, 0, locw, 1);
+        SF_TRY { r2 = g_api.WNetPropertyDialogW(NULL, 1, 0, locw, 1); } SF_CATCH(exc_mp) { r2 = exc_mp; } SF_TRY_END;
         sf_log_step(cfg, "http_net", 0, step, "mpr_dir_dlg", (int64_t)r1, gle, "dlg=%lu", (unsigned long)r2);
     }
     if (g_api.I_MprSaveConn) {
+        volatile DWORD r = 0;
+        DWORD exc_ms = 0;
         sf_set_ctx(cfg, "http_net", 0, ++step, "mpr_saveconn_bad");
         sf_gle_arm();
-        DWORD r = g_api.I_MprSaveConn(NULL, NULL, 0, NULL, NULL, NULL, 0, 0, 0);
+        SF_TRY { r = g_api.I_MprSaveConn(NULL, NULL, 0, NULL, NULL, NULL, 0, 0, 0); } SF_CATCH(exc_ms) { r = exc_ms; } SF_TRY_END;
         DWORD gle = sf_gle_read();
         sf_log_step(cfg, "http_net", 0, step, "mpr_saveconn_bad", (int64_t)r, gle, "");
     } else {
@@ -1705,9 +1709,11 @@ static void http_net_stage1(sf_config_t *cfg) {
         if (hr == S_OK && mgr) {
             GUID jid;
             void *job = NULL;
+            volatile HRESULT hb = E_FAIL;
+            DWORD exc_bt = 0;
             sf_set_ctx(cfg, "http_net", 0, ++step, "bits_create_bad");
             sf_gle_arm();
-            HRESULT hb = VSLOT(mgr, 3, HRESULT (WINAPI *)(void *, LPCWSTR, DWORD, GUID *, void **))(mgr, NULL, 0, &jid, &job);
+            SF_TRY { hb = VSLOT(mgr, 3, HRESULT (WINAPI *)(void *, LPCWSTR, DWORD, GUID *, void **))(mgr, NULL, 0, &jid, &job); } SF_CATCH(exc_bt) { hb = (HRESULT)exc_bt; } SF_TRY_END;
             gle = sf_gle_read();
             sf_log_step(cfg, "http_net", 0, step, "bits_create_bad", (int64_t)(uint32_t)hb, gle, "");
 
