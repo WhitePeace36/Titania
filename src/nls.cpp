@@ -41,6 +41,9 @@
 #include <unicode/ustring.h>
 #include <unicode/utrans.h>
 #include <atomic>
+#include <limits>
+#include <memory>
+#include <new>
 #include <string>
 #include <vector>
 #include <algorithm>
@@ -92,12 +95,14 @@ const char *tt_nls_locale::full() const
 
 namespace {
 pthread_mutex_t reg_lock = PTHREAD_MUTEX_INITIALIZER;
-tt_nls_locale *locs[4096];
-std::atomic<int> nlocs;
-/* under reg_lock: transient tags ("xx-XX") get at most MAX_TRANSIENT of the slots above; shortcut: past the cap,
- * formatting APIs reject new unknown tags (validation still answers), give transients their own evictable cache if an app needs more */
-int ntransient;
-constexpr int MAX_TRANSIENT = 256;
+struct LocChunk {
+    static constexpr int CAP = 512;
+    tt_nls_locale *items[CAP];
+    std::atomic<int> count{0};
+    std::atomic<LocChunk *> next{nullptr};
+};
+LocChunk locs_head;
+LocChunk *locs_tail = &locs_head;
 std::atomic<const tt_nls_locale *> user_loc, invariant_loc, ui_loc;
 
 bool ieq(const WCHAR *a, const WCHAR *b)
@@ -122,13 +127,15 @@ __attribute__((noinline)) tt_nls_locale *lookup_name_do(const WCHAR *name, bool 
     for (int i = 0; i < NAME_CACHE_SZ; i++)
         if (name_cache[i] && (allow_transient || !name_cache[i]->transient) && ieq(name_cache[i]->name, name))
             return name_cache[i];
-    int n = nlocs.load(std::memory_order_acquire);
-    for (int i = 0; i < n; i++) {
-        if ((allow_transient || !locs[i]->transient) && ieq(locs[i]->name, name)) {
-            tt_nls_locale *r = locs[i];
-            unsigned slot = name_cache_next++ & (NAME_CACHE_SZ - 1);
-            name_cache[slot] = r;
-            return r;
+    for (LocChunk *c = &locs_head; c; c = c->next.load(std::memory_order_acquire)) {
+        int n = c->count.load(std::memory_order_acquire);
+        for (int i = 0; i < n; i++) {
+            if ((allow_transient || !c->items[i]->transient) && ieq(c->items[i]->name, name)) {
+                tt_nls_locale *r = c->items[i];
+                unsigned slot = name_cache_next++ & (NAME_CACHE_SZ - 1);
+                name_cache[slot] = r;
+                return r;
+            }
         }
     }
     return nullptr;
@@ -136,26 +143,39 @@ __attribute__((noinline)) tt_nls_locale *lookup_name_do(const WCHAR *name, bool 
 tt_nls_locale *lookup_name(const WCHAR *name, bool allow_transient = false) { tt_tls_pointer_check(); return lookup_name_do(name, allow_transient); }
 tt_nls_locale *lookup_lcid(DWORD lcid)
 {
-    int n = nlocs.load(std::memory_order_acquire);
-    for (int i = 0; i < n; i++) if (!locs[i]->transient && locs[i]->lcid == lcid) return locs[i];
+    for (LocChunk *c = &locs_head; c; c = c->next.load(std::memory_order_acquire)) {
+        int n = c->count.load(std::memory_order_acquire);
+        for (int i = 0; i < n; i++) if (!c->items[i]->transient && c->items[i]->lcid == lcid) return c->items[i];
+    }
     return nullptr;
 }
 tt_nls_locale *add_locale(const char *icu, const WCHAR *name, DWORD lcid, bool neutral, bool invariant, bool transient = false)
 {
     tt::ScopedLock l(reg_lock);
     if (tt_nls_locale *e = lookup_name(name, transient)) return e;
-    int n = nlocs.load(std::memory_order_relaxed);
-    if (n >= (int)(sizeof locs / sizeof locs[0]) || (transient && ntransient >= MAX_TRANSIENT)) return nullptr;
-    ntransient += transient;
+    LocChunk *tail = locs_tail;
+    int n = tail->count.load(std::memory_order_relaxed);
+    LocChunk *next_chunk = nullptr;
+    if (n >= LocChunk::CAP) {
+        next_chunk = new (std::nothrow) LocChunk();
+        if (!next_chunk) return nullptr;
+    }
     tt_nls_locale *L = new (std::nothrow) tt_nls_locale();
-    if (!L) { ntransient -= transient; return nullptr; }
+    if (!L) { delete next_chunk; return nullptr; }
     L->lcid = lcid; L->neutral = neutral; L->invariant = invariant; L->transient = transient;
     snprintf(L->icu, sizeof L->icu, "%s", icu);
     /* up to the terminator: the caller's name may be shorter than the field (bug: the whole field was copied, a
      * read past the invariant locale's 1-character name on the stack; make asan) */
     for (size_t i = 0; i + 1 < sizeof L->name / sizeof *L->name && name[i]; i++) L->name[i] = name[i];
-    locs[n] = L;
-    nlocs.store(n + 1, std::memory_order_release);
+    if (next_chunk) {
+        next_chunk->items[0] = L;
+        next_chunk->count.store(1, std::memory_order_release);
+        tail->next.store(next_chunk, std::memory_order_release);
+        locs_tail = next_chunk;
+    } else {
+        tail->items[n] = L;
+        tail->count.store(n + 1, std::memory_order_release);
+    }
     return L;
 }
 
@@ -1591,26 +1611,41 @@ int tt_nls_sortkey(const tt_nls_locale *l, DWORD flags, const WCHAR *s, int len,
     collect_specials(eff_flags, s, len, sm, ka, w, sp);
     uint8_t kbuf[512];
     int32_t kn = ucol_getSortKey(c, U(p.s), p.n, kbuf, sizeof kbuf);
-    std::vector<uint8_t> big;
+    if (kn <= 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    std::unique_ptr<uint8_t[]> big;
     const uint8_t *k = kbuf;
-    if (kn > (int32_t)sizeof kbuf) { big.resize((size_t)kn); ucol_getSortKey(c, U(p.s), p.n, big.data(), kn); k = big.data(); }
+    if (kn > (int32_t)sizeof kbuf) {
+        big.reset(new (std::nothrow) uint8_t[(size_t)kn]);
+        if (!big) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+        ucol_getSortKey(c, U(p.s), p.n, big.get(), kn);
+        k = big.get();
+    }
     /* ICU's key, then 1+small, 1+kana, 1+widths, 1+word-sort specials (emit earlier 1s so later tiers never shift levels). */
     bool has_w = w.n || sp.n;
     bool has_k = ka.n || has_w;
     bool has_sm = sm.n || has_k;
-    int need = kn + (has_sm ? sm.n + 1 : 0) + (has_k ? ka.n + 1 : 0) + (has_w ? w.n + 1 : 0) + (sp.n ? sp.n + 1 : 0);
+    int need = kn;
+    auto add_need = [&](int delta) -> bool { return tt::checked_add(need, delta, &need); };
+    if ((has_sm && (!add_need(1) || !add_need(sm.n))) ||
+        (has_k  && (!add_need(1) || !add_need(ka.n))) ||
+        (has_w  && (!add_need(1) || !add_need(w.n)))  ||
+        (sp.n   && (!add_need(1) || !add_need(sp.n)))) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return 0;
+    }
     if (!outlen) return need;
     if (outlen < need) {
         /* Win11 fills the short buffer with the prefix of the sort key capped by a 0x01 sentinel. */
-        std::vector<BYTE> full((size_t)need);
-        memcpy(full.data(), k, (size_t)kn);
-        BYTE *fo = full.data() + kn - 1;
+        std::unique_ptr<BYTE[]> full(new (std::nothrow) BYTE[(size_t)need]);
+        if (!full) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+        memcpy(full.get(), k, (size_t)kn);
+        BYTE *fo = full.get() + kn - 1;
         if (has_sm) { *fo++ = 1; if (sm.n) { memcpy(fo, sm.data(), (size_t)sm.n); fo += sm.n; } }
         if (has_k) { *fo++ = 1; if (ka.n) { memcpy(fo, ka.data(), (size_t)ka.n); fo += ka.n; } }
         if (has_w) { *fo++ = 1; if (w.n) { memcpy(fo, w.data(), (size_t)w.n); fo += w.n; } }
         if (sp.n) { *fo++ = 1; memcpy(fo, sp.data(), (size_t)sp.n); fo += sp.n; }
         *fo = 0;
-        if (outlen > 1) memcpy(out, full.data(), (size_t)(outlen - 1));
+        if (outlen > 1) memcpy(out, full.get(), (size_t)(outlen - 1));
         out[outlen - 1] = 0x01;
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return 0;
@@ -1824,13 +1859,25 @@ static int lcmap(const tt_nls_locale *L, DWORD flags, const WCHAR *s, int sl, WC
         UErrorCode e = U_ZERO_ERROR;
         const UNormalizer2 *nfd = unorm2_getNFDInstance(&e), *nfc = unorm2_getNFCInstance(&e);
         if (base & NORM_IGNORENONSPACE) {
-            std::vector<UChar> t((size_t)sl * 4 + 4);
-            int32_t n = unorm2_normalize(nfd, (const UChar *)r.data(), (int32_t)r.size(), t.data(), (int32_t)t.size(), &e);
+            size_t tcap = 0;
+            if (r.size() > (size_t)INT32_MAX || !tt::checked_mul((size_t)sl, (size_t)4, &tcap) ||
+                !tt::checked_add(tcap, (size_t)4, &tcap) || tcap > (size_t)INT32_MAX) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0;
+            }
+            std::unique_ptr<UChar[]> t(new (std::nothrow) UChar[tcap]);
+            if (!t) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+            int32_t n = unorm2_normalize(nfd, (const UChar *)r.data(), (int32_t)r.size(), t.get(), (int32_t)tcap, &e);
             if (U_SUCCESS(e)) { ustr k; for (int32_t i = 0; i < n; i++) if (u_charType(t[i]) != U_NON_SPACING_MARK) k += (char16_t)t[i]; r = k; }
             e = U_ZERO_ERROR;
-            std::vector<UChar> c2(r.size() * 2 + 4);
-            n = unorm2_normalize(nfc, (const UChar *)r.data(), (int32_t)r.size(), c2.data(), (int32_t)c2.size(), &e);
-            if (U_SUCCESS(e)) r.assign((const char16_t *)c2.data(), (size_t)n);
+            size_t c2cap = 0;
+            if (r.size() > (size_t)INT32_MAX || !tt::checked_mul(r.size(), (size_t)2, &c2cap) ||
+                !tt::checked_add(c2cap, (size_t)4, &c2cap) || c2cap > (size_t)INT32_MAX) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0;
+            }
+            std::unique_ptr<UChar[]> c2(new (std::nothrow) UChar[c2cap]);
+            if (!c2) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+            n = unorm2_normalize(nfc, (const UChar *)r.data(), (int32_t)r.size(), c2.get(), (int32_t)c2cap, &e);
+            if (U_SUCCESS(e)) r.assign((const char16_t *)c2.get(), (size_t)n);
         }
         if (base & NORM_IGNORESYMBOLS) {
             /* by code point: a surrogate pair is one character (an emoji is a symbol; bug: each half was kept) */
@@ -1851,9 +1898,16 @@ static int lcmap(const tt_nls_locale *L, DWORD flags, const WCHAR *s, int sl, WC
         tt_set_last_error(ERROR_INVALID_FLAGS); return 0;
     }
     if (casef == (LCMAP_LOWERCASE | LCMAP_UPPERCASE)) {      /* LCMAP_TITLECASE (Win11 26100 title-cases invariant locale too) */
-        UErrorCode e = U_ZERO_ERROR; std::vector<UChar> t(r.size() * 3 + 4);
-        int32_t n = u_strToTitle(t.data(), (int32_t)t.size(), (const UChar *)r.data(), (int32_t)r.size(), nullptr, L->icu, &e);
-        if (U_SUCCESS(e)) r.assign((const char16_t *)t.data(), (size_t)n);
+        size_t tcap = 0;
+        if (r.size() > (size_t)INT32_MAX || !tt::checked_mul(r.size(), (size_t)3, &tcap) ||
+            !tt::checked_add(tcap, (size_t)4, &tcap) || tcap > (size_t)INT32_MAX) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0;
+        }
+        std::unique_ptr<UChar[]> t(new (std::nothrow) UChar[tcap]);
+        if (!t) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+        UErrorCode e = U_ZERO_ERROR;
+        int32_t n = u_strToTitle(t.get(), (int32_t)tcap, (const UChar *)r.data(), (int32_t)r.size(), nullptr, L->icu, &e);
+        if (U_SUCCESS(e)) r.assign((const char16_t *)t.get(), (size_t)n);
     } else if (casef) case_map((flags & LCMAP_LINGUISTIC_CASING) ? L : nullptr, casef == LCMAP_UPPERCASE, (WCHAR *)r.data(), (int)r.size());
     if (flags & LCMAP_BYTEREV) for (auto &c : r) c = (char16_t)((c >> 8) | (c << 8));
     return put_out(r, d, dl);

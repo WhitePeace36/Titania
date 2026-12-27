@@ -213,9 +213,10 @@ static bool tx_name_key(const char *unix_path, std::string &unix_out, std::strin
 {
     std::string p(unix_path);
     if (p[0] != '/') {
-        char cwd[PATH_MAX];
-        if (!getcwd(cwd, sizeof(cwd))) return false;
+        char *cwd = getcwd(nullptr, 0);
+        if (!cwd) return false;
         p = std::string(cwd) + "/" + p;
+        free(cwd);
     }
     unix_out = tx_normalize_abs_unix(p);
     key_out = tt_name_fold(unix_out.data(), unix_out.size());   /* (bug, DATA LOSS where the host ignores case: ASCII only, the commit deleted what it had placed) */
@@ -2160,12 +2161,12 @@ static void mailslot_wake(mailslot_core *c)
 
 static std::string mailslot_shm_path(const std::string &key)
 {
-    char dir[PATH_MAX];
-    if (!tt_shared_run_dir("titania-mailslots", dir, sizeof dir)) return {};
+    std::unique_ptr<char[]> dir(new (std::nothrow) char[PATH_MAX]);
+    if (!dir || !tt_shared_run_dir("titania-mailslots", dir.get(), PATH_MAX)) return {};
     uint64_t h = tt_fnv1a_64(key.data(), key.size());
     char b[32];
     snprintf(b, sizeof b, "/%016llx", (unsigned long long)h);
-    return std::string(dir) + b;
+    return std::string(dir.get()) + b;
 }
 
 static NTSTATUS mailslot_errno_to_nt(int e)
@@ -2309,14 +2310,32 @@ static void mailslot_ftruncate(int fd, off_t len)
     do { r = ftruncate(fd, len); } while (r < 0 && errno == EINTR);
 }
 
+struct mailslot_buf {
+    std::unique_ptr<BYTE[]> p;
+    size_t n = 0;
+    bool resize(size_t k) {
+        p.reset();
+        n = 0;
+        if (!k) return true;
+        p.reset(new (std::nothrow) BYTE[k]);
+        if (!p) return false;
+        n = k;
+        return true;
+    }
+    BYTE *data() { return p.get(); }
+    const BYTE *data() const { return p.get(); }
+    size_t size() const { return n; }
+    bool empty() const { return n == 0; }
+};
+
 /* Pop front message from shared file; caller holds c->mu AND mailslot_file_lock(c).
- * Returns false if queue is empty; true if popped (*st_out==0) or error (*st_out!=0, msg kept on BUFFER_TOO_SMALL). */
-static bool mailslot_pop_msg_locked(mailslot_core *c, ULONG max_len, std::vector<BYTE> &out, NTSTATUS *st_out)
+ * Returns false if queue is empty; true if popped (*st_out==0) or error (*st_out!=0, msg kept on BUFFER_TOO_SMALL/NO_MEMORY). */
+static bool mailslot_pop_msg_locked(mailslot_core *c, ULONG max_len, mailslot_buf &out, NTSTATUS *st_out)
 {
     if (!c->hdr || c->hdr->msg_count == 0) return false;
     uint32_t mlen = c->hdr->next_msg_size;
     if (mlen > max_len) { *st_out = (NTSTATUS)0xC0000023; /* STATUS_BUFFER_TOO_SMALL */ return true; }
-    out.resize(mlen);
+    if (!out.resize(mlen)) { *st_out = (NTSTATUS)0xC0000017; /* STATUS_NO_MEMORY */ return true; }
     if (mlen > 0 && !tt_pread_all(c->io_fd, out.data(), mlen, c->hdr->read_off + 4u)) {
         *st_out = (NTSTATUS)0xC00000E9; /* STATUS_UNEXPECTED_IO_ERROR */
         return true;
@@ -2333,7 +2352,7 @@ static bool mailslot_pop_msg_locked(mailslot_core *c, ULONG max_len, std::vector
         const uint64_t dead = c->hdr->read_off > base ? c->hdr->read_off - base : 0;
         const uint64_t rem = c->hdr->write_off >= c->hdr->read_off ? c->hdr->write_off - c->hdr->read_off : 0;
         if (dead >= (1u << 20) && dead >= rem) {
-            BYTE tmp[8192];
+            BYTE tmp[2048];
             uint64_t moved = 0;
             bool ok = true;
             while (moved < rem) {
@@ -2374,7 +2393,7 @@ static void *mailslot_async_watcher(void *arg)
     tt_own_thread own;
     auto *c = (mailslot_core *)arg;
     for (;;) {
-        struct done_read { mailslot_pending pr; std::vector<BYTE> data; NTSTATUS st; };
+        struct done_read { mailslot_pending pr; mailslot_buf data; NTSTATUS st; };
         std::vector<done_read> batch;
         uint32_t seen_seq = 0;
         bool stop = false;
@@ -2394,7 +2413,7 @@ static void *mailslot_async_watcher(void *arg)
             while (!c->pending_reads.empty() && c->hdr->msg_count > 0) {
                 mailslot_pending pr = c->pending_reads.front();
                 c->pending_reads.pop_front();
-                std::vector<BYTE> payload;
+                mailslot_buf payload;
                 NTSTATUS st = 0;
                 if (mailslot_pop_msg_locked(c, pr.len, payload, &st))
                     batch.push_back({ pr, std::move(payload), st });
@@ -3218,7 +3237,7 @@ static NTSTATUS mailslot_read_core(tt_object *o, mailslot_handle *mh, mailslot_c
     if (nt && ev) tt_event_reset(ev);
 
     tt::UnwindUndo sw_undo(nullptr, mailslot_sync_undo, true);
-    std::vector<BYTE> msg;
+    mailslot_buf msg;
     NTSTATUS pop_st = 0;
     pthread_mutex_lock(&c->mu);
     mailslot_file_lock(c);
@@ -3264,7 +3283,10 @@ static NTSTATUS mailslot_read_core(tt_object *o, mailslot_handle *mh, mailslot_c
             c->pending_reads.pop_back();
             mailslot_file_unlock(c);
             pthread_mutex_unlock(&c->mu);
-            if (!nt && win32_ov) tt_poke<true>((ULONG_PTR *)win32_ov, (ULONG_PTR)0xC000009Au);
+            if (!nt && win32_ov) {
+                tt_poke<true>((ULONG_PTR *)win32_ov, (ULONG_PTR)0xC000009Au);
+                tt_ov_wake_if_needed(win32_ov);
+            }
             if (track_busy) {
                 tt_obj_lock(o);
                 if (__atomic_sub_fetch(&o->nt_busy, 1, __ATOMIC_ACQ_REL) == 0)
@@ -3384,7 +3406,10 @@ static NTSTATUS mailslot_read_core(tt_object *o, mailslot_handle *mh, mailslot_c
     if (drop_core) mailslot_core_release(drop_core);
     /* ReadFile without a time limit leaves STATUS_PENDING; after a limit its status stands there (sweep387 q1440.slot.timeout_0, _200;
      * shortcut: Windows says 997 and lets it run out later, we wait in the call: OVA-6) */
-    if (win32_ov && !apc) tt_poke((ULONG_PTR *)win32_ov, (ULONG_PTR)(final_to ? 0xC00000B5u : 0x103u));
+    if (win32_ov && !apc) {
+        tt_poke<true>((ULONG_PTR *)win32_ov, (ULONG_PTR)(final_to ? 0xC00000B5u : 0x103u));
+        if (final_to) tt_ov_wake_if_needed(win32_ov);
+    }
     if (to > 0) tt_kuser_reach(to);
     return (NTSTATUS)0xC00000B5; /* STATUS_IO_TIMEOUT */
 }
@@ -3415,10 +3440,11 @@ static NTSTATUS mailslot_write_core(tt_object *o, mailslot_handle *mh, mailslot_
     pthread_mutex_unlock(&c->mu);
 
     /* Stage guest payload outside locks so a bad/concurrently-unmapped buffer never faults under lock */
-    std::vector<BYTE> payload;
+    mailslot_buf payload;
     if (len) {
         if (!buf || !tt_mem_readable(buf, len)) return (NTSTATUS)0xC00000E8; /* STATUS_INVALID_USER_BUFFER */
-        payload.assign((const BYTE *)buf, (const BYTE *)buf + len);
+        if (!payload.resize(len)) return (NTSTATUS)0xC0000017; /* STATUS_NO_MEMORY */
+        if (!tt_peek_copy(payload.data(), buf, len)) return (NTSTATUS)0xC00000E8;
     }
     struct done_read { mailslot_pending pr; bool delivered; };
     std::vector<done_read> completed;
@@ -4434,7 +4460,7 @@ static void *pcon_pump_main(void *arg)
 {
     tt_own_thread own;
     auto *pc = (PseudoConsoleObj *)arg;
-    char buf[4096];
+    char buf[2048];
     for (;;) {
         struct pollfd pf[2] = { { pc->in_fd, POLLIN, 0 }, { pc->stop_efd, POLLIN, 0 } };
         int pr = tt_poll_eintr(pf, 2, -1);

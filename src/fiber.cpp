@@ -53,6 +53,7 @@ struct tt_fiber {
     void *stack_base, *stack_limit, *dealloc;   /* the TEB's, taken at each switch: the program may have changed them */
     uint8_t *mem;                 /* the stack CreateFiber made, alloc_size bytes */
     uint8_t *room;                /* mem, if it has a room of TT_STACK_ROOM_LAST below it (stack_room.h) */
+    uintptr_t room_floor;         /* precomputed floor below room (0 when room == NULL) */
     void **so_slot, *so_ret, *so_addr;   /* while not running: its pending stack overflow (tt_thread) */
     ULONG guaranteed;             /* and its SetThreadStackGuarantee */
     DWORD flags;                  /* FIBER_FLAG_FLOAT_SWITCH (1) */
@@ -596,7 +597,14 @@ static WINAPI void *tt_ConvertThreadToFiber(void *param) { return tt_ConvertThre
 static WINAPI BOOL tt_ConvertFiberToThread(void)
 {
     tt_fiber *f = current();
-    if (!f || !live_fiber(f, true)) { tt_set_last_error(1281 /* ERROR_ALREADY_THREAD */); return FALSE; }
+    if (!f || !live_fiber(f, false)) { tt_set_last_error(1281 /* ERROR_ALREADY_THREAD */); return FALSE; }
+    tt_conv_stack *new_e = nullptr;
+    if (f->alloc_size) {
+        /* Allocate before mutating live_fibers/TEB so OOM cannot leak f->mem or corrupt fiber state. */
+        new_e = (tt_conv_stack *)calloc(1, sizeof *new_e);
+        if (!new_e) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    }
+    if (!live_fiber(f, true)) { free(new_e); tt_set_last_error(1281 /* ERROR_ALREADY_THREAD */); return FALSE; }
     __atomic_fetch_and(&TEB_FIELD(uint16_t, TEB_SameTebFlags), (uint16_t)~TEB_STF_HAS_FIBER_DATA, __ATOMIC_RELEASE);
     TEB_FIELD(void *, TEB_FiberData) = NULL;
     tt_actctx_fiber_demote();
@@ -611,17 +619,14 @@ static WINAPI BOOL tt_ConvertFiberToThread(void)
     if (f->alloc_size) {
         /* CreateFiber stack now hosts this thread directly: track it so it is unmapped only after
          * the thread leaves this stack at exit (or re-converts & deletes it), never via DeleteFiber(f). */
-        tt_conv_stack *e = (tt_conv_stack *)calloc(1, sizeof *e);
-        if (e) {
-            e->borrower_serial = t->serial;
-            e->dealloc = f->mem;
-            e->stack_base = f->mem + f->alloc_size;
-            e->alloc_size = f->alloc_size;
-            pthread_mutex_lock(&conv_fiber_lock);
-            conv_stacks.push_back(e);
-            __atomic_store_n(&conv_fiber_count, (uint32_t)conv_stacks.size(), __ATOMIC_RELEASE);
-            pthread_mutex_unlock(&conv_fiber_lock);
-        }
+        new_e->borrower_serial = t->serial;
+        new_e->dealloc = f->mem;
+        new_e->stack_base = f->mem + f->alloc_size;
+        new_e->alloc_size = f->alloc_size;
+        pthread_mutex_lock(&conv_fiber_lock);
+        conv_stacks.push_back(new_e);
+        __atomic_store_n(&conv_fiber_count, (uint32_t)conv_stacks.size(), __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&conv_fiber_lock);
     } else {
         pthread_mutex_lock(&conv_fiber_lock);
         tt_conv_stack *e = f->conv;
@@ -674,6 +679,7 @@ static WINAPI void *tt_CreateFiberEx(SIZE_T commit, SIZE_T reserve, DWORD flags,
     fiber_init_fx(f->fx);
     f->dealloc = f->mem = mem; f->alloc_size = size;
     f->room = room ? mem : NULL;
+    f->room_floor = (room && (uintptr_t)mem > TT_STACK_ROOM_LAST) ? (uintptr_t)mem - TT_STACK_ROOM_LAST : 0;
     f->stack_limit = mem + size - first; f->stack_base = mem + size;
     /* the initial frame tt_fiber_switch pops: after its ret the stack is 16-byte aligned, as the
      * call in the trampoline needs */
@@ -795,7 +801,7 @@ static WINAPI __attribute__((no_stack_protector)) void tt_SwitchToFiber(void *ta
     from->so_slot = t->so_slot; from->so_ret = t->so_ret; from->so_addr = t->so_addr;
     t->so_ret = to->so_ret; t->so_addr = to->so_addr; t->so_slot = to->so_slot;
     /* (the first touch below the stack may come under mem_lock, where nothing can be looked up: bug, SKV-3) */
-    tt_stack_room_of = (uintptr_t)to->room; tt_stack_room_floor = (uintptr_t)to->room - TT_STACK_ROOM_LAST;
+    tt_stack_room_of = (uintptr_t)to->room; tt_stack_room_floor = to->room_floor;
     from->guaranteed = TEB_FIELD(ULONG, TEB_GuaranteedStackBytes);
     TEB_FIELD(ULONG, TEB_GuaranteedStackBytes) = to->guaranteed;
     TEB_FIELD(tt_fiber *, TEB_FiberData) = to;

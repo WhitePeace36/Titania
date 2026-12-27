@@ -30,6 +30,7 @@ namespace {
 
 constexpr NTSTATUS ST_SUCCESS                = 0;
 constexpr NTSTATUS ST_UNSUCCESSFUL           = (NTSTATUS)0xC0000001;
+constexpr NTSTATUS ST_ACCESS_VIOLATION       = (NTSTATUS)0xC0000005;
 constexpr NTSTATUS ST_INVALID_PARAMETER      = (NTSTATUS)0xC000000D;
 constexpr NTSTATUS ST_INSUFFICIENT_RESOURCES = (NTSTATUS)0xC000009A;
 constexpr NTSTATUS ST_RANGE_LIST_CONFLICT    = (NTSTATUS)0xC0000282;
@@ -1405,51 +1406,110 @@ static WINAPI WCHAR *tt_RtlEthernetAddressToStringW(const BYTE *addr, WCHAR *s)
     return s + 17;
 }
 
+static inline bool eth_peek_a(const char *p, char *ch)
+{
+    if ((uintptr_t)p > tt_probe_user_max()) return false;
+    uint8_t b = 0;
+    if (!tt_peek_u8(p, &b)) return false;
+    *ch = (char)b;
+    return true;
+}
+
+static inline bool eth_peek_w(const WCHAR *p, WCHAR *ch)
+{
+    uintptr_t umax = tt_probe_user_max();
+    if ((uintptr_t)p > umax || umax - (uintptr_t)p < sizeof(WCHAR) - 1) return false;
+    uint16_t w = 0;
+    if (!tt_peek_u16(p, &w)) return false;
+    *ch = (WCHAR)w;
+    return true;
+}
+
 static WINAPI NTSTATUS tt_RtlEthernetStringToAddressA(const char *s, const char **term, BYTE *addr)
 {
     if (!s || !addr) return ST_INVALID_PARAMETER;
+    NTSTATUS pst = 0;
+    if (term && !tt_probe_write_range(term, sizeof *term, &pst)) return pst;
+    if (!tt_probe_write_range(addr, 6, &pst)) return pst;
     const char *p = s;
     BYTE out[6] = {};
     char sep = 0;
     for (int i = 0; i < 6; i++) {
-        int h1 = tt_hex_val((unsigned char)p[0]);
-        int h2 = (h1 >= 0) ? tt_hex_val((unsigned char)p[1]) : -1;
-        if (h1 < 0 || h2 < 0) { if (term) *term = p; return ST_INVALID_PARAMETER; }
+        char c0 = 0, c1 = 0;
+        if (!eth_peek_a(p, &c0)) return ST_ACCESS_VIOLATION;
+        int h1 = tt_hex_val((unsigned char)c0);
+        int h2 = -1;
+        if (h1 >= 0) {
+            if (!eth_peek_a(p + 1, &c1)) return ST_ACCESS_VIOLATION;
+            h2 = tt_hex_val((unsigned char)c1);
+        }
+        if (h1 < 0 || h2 < 0) {
+            if (term && !tt_poke_copy(term, &p, sizeof p)) return ST_ACCESS_VIOLATION;
+            return ST_INVALID_PARAMETER;
+        }
         out[i] = (BYTE)((h1 << 4) | h2);
         p += 2;
         if (i < 5) {
-            if (*p != '-' && *p != ':') { if (term) *term = p; return ST_INVALID_PARAMETER; }
-            if (!sep) sep = *p;
-            else if (*p != sep) { if (term) *term = p; return ST_INVALID_PARAMETER; }
+            char cs = 0;
+            if (!eth_peek_a(p, &cs)) return ST_ACCESS_VIOLATION;
+            if (cs != '-' && cs != ':') {
+                if (term && !tt_poke_copy(term, &p, sizeof p)) return ST_ACCESS_VIOLATION;
+                return ST_INVALID_PARAMETER;
+            }
+            if (!sep) sep = cs;
+            else if (cs != sep) {
+                if (term && !tt_poke_copy(term, &p, sizeof p)) return ST_ACCESS_VIOLATION;
+                return ST_INVALID_PARAMETER;
+            }
             p++;
         }
     }
-    memcpy(addr, out, 6);
-    if (term) *term = p;
+    if (!tt_poke_copy(addr, out, 6)) return ST_ACCESS_VIOLATION;
+    if (term && !tt_poke_copy(term, &p, sizeof p)) return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 
 static WINAPI NTSTATUS tt_RtlEthernetStringToAddressW(const WCHAR *s, const WCHAR **term, BYTE *addr)
 {
     if (!s || !addr) return ST_INVALID_PARAMETER;
+    NTSTATUS pst = 0;
+    if (term && !tt_probe_write_range(term, sizeof *term, &pst)) return pst;
+    if (!tt_probe_write_range(addr, 6, &pst)) return pst;
     const WCHAR *p = s;
     BYTE out[6] = {};
     WCHAR sep = 0;
     for (int i = 0; i < 6; i++) {
-        int h1 = tt_hex_val(p[0]);
-        int h2 = (h1 >= 0) ? tt_hex_val(p[1]) : -1;
-        if (h1 < 0 || h2 < 0) { if (term) *term = p; return ST_INVALID_PARAMETER; }
+        WCHAR c0 = 0, c1 = 0;
+        if (!eth_peek_w(p, &c0)) return ST_ACCESS_VIOLATION;
+        int h1 = tt_hex_val(c0);
+        int h2 = -1;
+        if (h1 >= 0) {
+            if (!eth_peek_w(p + 1, &c1)) return ST_ACCESS_VIOLATION;
+            h2 = tt_hex_val(c1);
+        }
+        if (h1 < 0 || h2 < 0) {
+            if (term && !tt_poke_copy(term, &p, sizeof p)) return ST_ACCESS_VIOLATION;
+            return ST_INVALID_PARAMETER;
+        }
         out[i] = (BYTE)((h1 << 4) | h2);
         p += 2;
         if (i < 5) {
-            if (*p != u'-' && *p != u':') { if (term) *term = p; return ST_INVALID_PARAMETER; }
-            if (!sep) sep = *p;
-            else if (*p != sep) { if (term) *term = p; return ST_INVALID_PARAMETER; }
+            WCHAR cs = 0;
+            if (!eth_peek_w(p, &cs)) return ST_ACCESS_VIOLATION;
+            if (cs != u'-' && cs != u':') {
+                if (term && !tt_poke_copy(term, &p, sizeof p)) return ST_ACCESS_VIOLATION;
+                return ST_INVALID_PARAMETER;
+            }
+            if (!sep) sep = cs;
+            else if (cs != sep) {
+                if (term && !tt_poke_copy(term, &p, sizeof p)) return ST_ACCESS_VIOLATION;
+                return ST_INVALID_PARAMETER;
+            }
             p++;
         }
     }
-    memcpy(addr, out, 6);
-    if (term) *term = p;
+    if (!tt_poke_copy(addr, out, 6)) return ST_ACCESS_VIOLATION;
+    if (term && !tt_poke_copy(term, &p, sizeof p)) return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 
@@ -1460,65 +1520,97 @@ struct CORR_VEC_ {
     char Version;
     char Vector[129];
 };
+
+NTSTATUS validate_cv_local(const CORR_VEC_ &cv)
+{
+    if (cv.Version != 1 && cv.Version != 2) return ST_INVALID_PARAMETER;
+    size_t max_len = (cv.Version == 1) ? 63u : 127u;
+    size_t n = strnlen(cv.Vector, sizeof(cv.Vector));
+    if (n == 0 || n > max_len || n >= sizeof(cv.Vector)) return ST_INVALID_PARAMETER;
+    if (!strchr(cv.Vector, '.')) return ST_INVALID_PARAMETER;
+    return ST_SUCCESS;
+}
 } // namespace
 
 static WINAPI NTSTATUS tt_RtlInitializeCorrelationVector(CORR_VEC_ *cv, int version, const void *guid)
 {
     if (!cv || (version != 1 && version != 2)) return ST_INVALID_PARAMETER;
-    memset(cv, 0, sizeof *cv);
-    cv->Version = (char)version;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(cv, sizeof *cv, &pst)) return pst;
     uint8_t bytes[16] = {};
-    if (guid) memcpy(bytes, guid, 16);
-    else {
+    if (guid) {
+        if (!tt_probe_read_range(guid, 16, &pst)) return pst;
+        if (!tt_peek_copy(bytes, guid, 16)) return ST_ACCESS_VIOLATION;
+    } else {
         static ULONG64 seq = 0x123456789ABCDEF0ULL;
         ULONG64 v = __atomic_fetch_add(&seq, 1, __ATOMIC_RELAXED);
         memcpy(bytes, &v, 8);
     }
+    CORR_VEC_ local = {};
+    local.Version = (char)version;
     int base_len = (version == 1) ? 16 : 22;
-    for (int i = 0; i < base_len; i++) cv->Vector[i] = TT_BASE64_TABLE[bytes[i & 15] & 63];
-    cv->Vector[base_len] = '.';
-    cv->Vector[base_len + 1] = '0';
-    cv->Vector[base_len + 2] = '\0';
+    for (int i = 0; i < base_len; i++) local.Vector[i] = TT_BASE64_TABLE[bytes[i & 15] & 63];
+    local.Vector[base_len] = '.';
+    local.Vector[base_len + 1] = '0';
+    local.Vector[base_len + 2] = '\0';
+    if (!tt_poke_copy(cv, &local, sizeof local)) return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 
 static WINAPI NTSTATUS tt_RtlValidateCorrelationVector(const CORR_VEC_ *cv)
 {
-    if (!cv || (cv->Version != 1 && cv->Version != 2)) return ST_INVALID_PARAMETER;
-    size_t max_len = (cv->Version == 1) ? 63u : 127u;
-    size_t n = strnlen(cv->Vector, sizeof(cv->Vector));
-    if (n == 0 || n > max_len || n >= sizeof(cv->Vector)) return ST_INVALID_PARAMETER;
-    if (!strchr(cv->Vector, '.')) return ST_INVALID_PARAMETER;
-    return ST_SUCCESS;
+    if (!cv) return ST_INVALID_PARAMETER;
+    NTSTATUS pst = 0;
+    if (!tt_probe_read_range(cv, sizeof *cv, &pst)) return pst;
+    CORR_VEC_ local = {};
+    if (!tt_peek_copy(&local, cv, sizeof local)) return ST_ACCESS_VIOLATION;
+    return validate_cv_local(local);
 }
 
 static WINAPI NTSTATUS tt_RtlIncrementCorrelationVector(CORR_VEC_ *cv)
 {
     if (!cv) return ST_INVALID_PARAMETER;
-    NTSTATUS st = tt_RtlValidateCorrelationVector(cv);
+    NTSTATUS pst = 0;
+    if (!tt_probe_read_range(cv, sizeof *cv, &pst) || !tt_probe_write_range(cv, sizeof *cv, &pst)) return pst;
+    CORR_VEC_ local = {};
+    if (!tt_peek_copy(&local, cv, sizeof local)) return ST_ACCESS_VIOLATION;
+    NTSTATUS st = validate_cv_local(local);
     if (st) return st;
-    char *dot = strrchr(cv->Vector, '.');
-    if (!dot) return ST_INVALID_PARAMETER;
-    unsigned long long v = strtoull(dot + 1, nullptr, 10) + 1ULL;
-    size_t max_len = (cv->Version == 1) ? 63u : 127u;
+    char *dot = strrchr(local.Vector, '.');
+    if (!dot || !dot[1]) return ST_INVALID_PARAMETER;
+    uint64_t v = 0;
+    for (const char *q = dot + 1; *q; q++) {
+        if (*q < '0' || *q > '9') return ST_INVALID_PARAMETER;
+        uint64_t d = (uint64_t)(*q - '0');
+        if (v > (UINT64_MAX - 1ULL - d) / 10ULL) return (NTSTATUS)0x80000005;
+        v = v * 10ULL + d;
+    }
+    v += 1ULL;
+    size_t max_len = (local.Version == 1) ? 63u : 127u;
     char num[32];
-    int nlen = snprintf(num, sizeof num, "%llu", v);
-    if (nlen <= 0 || (size_t)(dot + 1 - cv->Vector) + (size_t)nlen > max_len) return (NTSTATUS)0x80000005;
+    int nlen = snprintf(num, sizeof num, "%llu", (unsigned long long)v);
+    if (nlen <= 0 || (size_t)(dot + 1 - local.Vector) + (size_t)nlen > max_len) return (NTSTATUS)0x80000005;
     memcpy(dot + 1, num, (size_t)nlen + 1);
+    if (!tt_poke_copy(cv, &local, sizeof local)) return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 
 static WINAPI NTSTATUS tt_RtlExtendCorrelationVector(CORR_VEC_ *cv)
 {
     if (!cv) return ST_INVALID_PARAMETER;
-    NTSTATUS st = tt_RtlValidateCorrelationVector(cv);
+    NTSTATUS pst = 0;
+    if (!tt_probe_read_range(cv, sizeof *cv, &pst) || !tt_probe_write_range(cv, sizeof *cv, &pst)) return pst;
+    CORR_VEC_ local = {};
+    if (!tt_peek_copy(&local, cv, sizeof local)) return ST_ACCESS_VIOLATION;
+    NTSTATUS st = validate_cv_local(local);
     if (st) return st;
-    size_t max_len = (cv->Version == 1) ? 63u : 127u;
-    size_t n = strlen(cv->Vector);
+    size_t max_len = (local.Version == 1) ? 63u : 127u;
+    size_t n = strlen(local.Vector);
     if (n + 2 > max_len) return (NTSTATUS)0x80000005;
-    cv->Vector[n] = '.';
-    cv->Vector[n + 1] = '0';
-    cv->Vector[n + 2] = '\0';
+    local.Vector[n] = '.';
+    local.Vector[n + 1] = '0';
+    local.Vector[n + 2] = '\0';
+    if (!tt_poke_copy(cv, &local, sizeof local)) return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 

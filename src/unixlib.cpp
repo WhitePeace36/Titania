@@ -54,6 +54,7 @@
 
 std::vector<std::string> tt_proton_wine_dirs(void);   /* proton.cpp */
 bool tt_anticheat_is_bridge(const char *unix_path);   /* anticheat.cpp */
+extern uint8_t *tt_current_peb(void);
 
 namespace {
 
@@ -277,8 +278,29 @@ __thread ucall_frame ucall_items[UCALL_MAX];
 /* ---- KeUserModeCallback / NtCallbackReturn ---- */
 struct cb_frame { sigjmp_buf jb; NTSTATUS status; void *ret; ULONG ret_len; cb_frame *prev; };
 __thread cb_frame *cb_top;
-__thread void *cb_buf;
-__thread size_t cb_buf_size;
+struct cb_buf_tls { void *ptr; size_t size; };
+pthread_key_t cb_buf_key;
+pthread_once_t cb_buf_key_once = PTHREAD_ONCE_INIT;
+int cb_buf_key_ready;
+void cb_buf_dtor(void *p) { auto *t = (cb_buf_tls *)p; free(t->ptr); free(t); }
+void cb_buf_key_init(void)
+{
+    if (pthread_key_create(&cb_buf_key, cb_buf_dtor) == 0)
+        __atomic_store_n(&cb_buf_key_ready, 1, __ATOMIC_RELEASE);
+}
+cb_buf_tls *cb_buf_get(void)
+{
+    if (!__atomic_load_n(&cb_buf_key_ready, __ATOMIC_ACQUIRE)) {
+        pthread_once(&cb_buf_key_once, cb_buf_key_init);
+        if (!__atomic_load_n(&cb_buf_key_ready, __ATOMIC_ACQUIRE)) return nullptr;
+    }
+    auto *t = (cb_buf_tls *)pthread_getspecific(cb_buf_key);
+    if (!t) {
+        t = (cb_buf_tls *)calloc(1, sizeof *t);
+        if (t && pthread_setspecific(cb_buf_key, t) != 0) { free(t); return nullptr; }
+    }
+    return t;
+}
 
 } // namespace
 
@@ -368,8 +390,8 @@ NTSTATUS tt_unixlib_query(int cls, const void *addr, void *buf, SIZE_T len, SIZE
         if (!tt_probe_write_range(buf, sizeof(UINT64), &pst)) return pst;
         if (ret && !tt_probe_write_range(ret, sizeof(SIZE_T), &pst)) return pst;
         UINT64 h = (UINT64)(ULONG_PTR)f;
-        memcpy(buf, &h, sizeof h);
-        if (ret) { SIZE_T r = sizeof(UINT64); memcpy(ret, &r, sizeof r); }
+        if (!tt_poke_copy(buf, &h, sizeof h)) return ST_ACCESS_VIOLATION;
+        if (ret) { SIZE_T r = sizeof(UINT64); if (!tt_poke_copy(ret, &r, sizeof r)) return ST_ACCESS_VIOLATION; }
         return ST_SUCCESS;
     }
     case 1002: {                                                   /* MemoryWineLoadUnixLibByName: addr is a UNICODE_STRING */
@@ -379,11 +401,14 @@ NTSTATUS tt_unixlib_query(int cls, const void *addr, void *buf, SIZE_T len, SIZE
         if (!us.Buffer || !us.Length || (us.Length & 1)) return ST_INVALID_PARAMETER;
         USHORT ulen = us.Length;
         if (!tt_probe_read_range(us.Buffer, ulen, &pst)) return pst;
-        std::vector<WCHAR> wbuf(ulen / 2);
-        memcpy(wbuf.data(), us.Buffer, ulen);
+        size_t wlen = ulen / 2;
+        std::unique_ptr<WCHAR[]> wbuf(new (std::nothrow) WCHAR[wlen]);
+        if (!wbuf) return ST_NO_MEMORY;
+        if (!tt_peek_copy(wbuf.get(), us.Buffer, ulen)) return ST_ACCESS_VIOLATION;
         std::string n;
-        n.reserve(wbuf.size() + 3);
-        for (WCHAR ch : wbuf) {
+        n.reserve(wlen + 3);
+        for (size_t i = 0; i < wlen; i++) {
+            WCHAR ch = wbuf[i];
             if (!ch) return ST_INVALID_PARAMETER;
             n += (char)(ch < 0x80 ? ch : '_');
         }
@@ -408,8 +433,8 @@ NTSTATUS tt_unixlib_query(int cls, const void *addr, void *buf, SIZE_T len, SIZE
         if (!found) return ST_DLL_NOT_FOUND;
         if (!tt_probe_write_range(buf, len, &pst)) return pst;
         if (ret && !tt_probe_write_range(ret, sizeof(SIZE_T), &pst)) return pst;
-        memcpy(buf, out, len);
-        if (ret) memcpy(ret, &len, sizeof len);
+        if (!tt_poke_copy(buf, out, len)) return ST_ACCESS_VIOLATION;
+        if (ret && !tt_poke_copy(ret, &len, sizeof len)) return ST_ACCESS_VIOLATION;
         return ST_SUCCESS;
     }
     case 1004: {                                                   /* MemoryWineUnloadUnixLib: addr points at the module id */
@@ -432,18 +457,22 @@ static WINAPI NTSTATUS tt_NtCallbackReturn(void *ret, ULONG ret_len, NTSTATUS st
     tt_undo_left();   /* cb_top of a callback that a jump left */
     cb_frame *f = cb_top;
     if (!f) return ST_NO_CALLBACK_ACTIVE;
+    void *copy_buf = nullptr;
     if (ret_len) {
         NTSTATUS pst = 0;
         if (!tt_probe_read_range(ret, ret_len, &pst)) return pst;
-        if (ret_len > cb_buf_size) {
-            void *n = realloc(cb_buf, ret_len);
+        cb_buf_tls *tb = cb_buf_get();
+        if (!tb) return ST_NO_MEMORY;
+        if (ret_len > tb->size) {
+            void *n = realloc(tb->ptr, ret_len);
             if (!n) return ST_NO_MEMORY;
-            cb_buf = n;
-            cb_buf_size = ret_len;
+            tb->ptr = n;
+            tb->size = ret_len;
         }
-        memcpy(cb_buf, ret, ret_len);
+        if (!tt_peek_copy(tb->ptr, ret, ret_len)) return ST_ACCESS_VIOLATION;
+        copy_buf = tb->ptr;
     }
-    f->ret = ret_len ? cb_buf : nullptr;
+    f->ret = copy_buf;
     f->ret_len = ret_len;
     f->status = status;
     tt_real_siglongjmp(f->jb, 1);
@@ -680,8 +709,11 @@ HOST NTSTATUS KeUserModeCallback(ULONG id, const void *args, ULONG len, void **r
     tt_ensure_thread();
     if (ret) *ret = nullptr;
     if (ret_len) *ret_len = 0;
-    void **table = tt_peb ? *(void ***)(tt_peb + PEB_KernelCallbackTable) : nullptr;
-    if (!table) return ST_NOT_IMPLEMENTED;
+    uint8_t *peb = tt_current_peb();
+    void *table_raw = nullptr;
+    if (!peb || !tt_peek_ptr(peb + PEB_KernelCallbackTable, &table_raw) || !table_raw)
+        return ST_NOT_IMPLEMENTED;
+    void **table = (void **)table_raw;
     if (table == __atomic_load_n(&tt_u32_kcb_table, __ATOMIC_ACQUIRE) && id >= TT_U32_KCB_COUNT)
         return ST_NOT_IMPLEMENTED;
     if ((size_t)id > (UINTPTR_MAX - (uintptr_t)table) / sizeof(void *)) return ST_NOT_IMPLEMENTED;

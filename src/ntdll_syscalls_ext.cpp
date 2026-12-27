@@ -46,6 +46,7 @@ extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD ac
 #include "nt_io.h"
 #include "nt_hook_call.h"
 #include "ntdll_alpc_internal.h"
+extern void tt_memory_unregister_unmap(void *base, size_t size);
 #include "ktm_internal.h"
 #include "etw_int.h"
 #include "codepage.h"
@@ -315,7 +316,7 @@ PortChannel::~PortChannel()
 {
     for (auto &kv : views) {
         if (kv.second.view_base && kv.second.view_size)
-            munmap(kv.second.view_base, kv.second.view_size);
+            ::tt_memory_unregister_unmap(kv.second.view_base, kv.second.view_size);
     }
     views.clear();
     for (auto &kv : sections) {

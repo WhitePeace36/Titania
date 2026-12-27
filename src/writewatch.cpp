@@ -180,6 +180,7 @@ void tt_write_watch_on_partial_release(void *alloc_base, void *rel_base, size_t 
 {
     uintptr_t rb = (uintptr_t)rel_base, re = rb + rel_size;
     if (re <= rb || !ww_bounds_may_overlap(rb, re)) return;
+    ww_pretouch_stack();
     tt::ScopedLock l(ww_lock);
     size_t i = lower_bound_base_locked((uintptr_t)alloc_base);
     if (i >= tt_write_watch_count || watches[i].base != (uintptr_t)alloc_base) return;
@@ -206,21 +207,16 @@ void tt_write_watch_on_partial_release(void *alloc_base, void *rel_base, size_t 
         if (tt_write_watch_count == capwatches) {
             size_t nc = capwatches ? capwatches * 2 : 4096 / sizeof(watch);
             watch *nw = (watch *)mmap(NULL, nc * sizeof *nw, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-            if (nw != MAP_FAILED) {
-                tt_vm_hide_range(nw, nc * sizeof *nw);
-                if (watches) { memcpy(nw, watches, tt_write_watch_count * sizeof *nw); tt_vm_unhide_range(watches, capwatches * sizeof *watches); munmap(watches, capwatches * sizeof *watches); }
-                watches = nw; capwatches = nc;
-            }
+            if (nw == MAP_FAILED) return; /* keep unsplit watch + orig.latched intact instead of dropping [re, we) */
+            tt_vm_hide_range(nw, nc * sizeof *nw);
+            if (watches) { memcpy(nw, watches, tt_write_watch_count * sizeof *nw); tt_vm_unhide_range(watches, capwatches * sizeof *watches); munmap(watches, capwatches * sizeof *watches); }
+            watches = nw; capwatches = nc;
         }
         fill_sub(watches[i], wb, rb);
-        if (tt_write_watch_count < capwatches) {
-            if (i + 1 < tt_write_watch_count)
-                memmove(&watches[i + 2], &watches[i + 1], (tt_write_watch_count - i - 1) * sizeof(watch));
-            fill_sub(watches[i + 1], re, we);
-            ww_publish_locked(tt_write_watch_count + 1);
-        } else {
-            ww_publish_locked(tt_write_watch_count);
-        }
+        if (i + 1 < tt_write_watch_count)
+            memmove(&watches[i + 2], &watches[i + 1], (tt_write_watch_count - i - 1) * sizeof(watch));
+        fill_sub(watches[i + 1], re, we);
+        ww_publish_locked(tt_write_watch_count + 1);
     } else {
         fill_sub(watches[i], have_lo ? wb : re, have_lo ? rb : we);
         ww_publish_locked(tt_write_watch_count);

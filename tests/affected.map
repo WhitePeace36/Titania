@@ -16908,3 +16908,17 @@ tests/test_s123_w5_nt_file_1440.c    ^test_s123_w5_nt_file_1440\b
 # Sweep-124 Wave 3 (S124-OPEN-14/15/16/17/37 tlhelp32/psapi/userenv Win11 26100 parity)
 src/kernel32_ext.cpp                 ^test_s124_w3_psapi_1440\b
 tests/test_s124_w3_psapi_1440.c      ^test_s124_w3_psapi_1440\b
+# Bug Hunt 20 Slice 1 Batch A (12 core/NT files)
+src/process.cpp                      ^test_h20_s1_core_p1_1440\b
+src/pipe.cpp                         ^test_h20_s1_core_p1_1440\b
+src/kernel32_p3_ext.cpp              ^test_h20_s1_core_p1_1440\b
+src/ntdll_alpc_ext.cpp               ^test_h20_s1_core_p1_1440\b
+src/ntdll_syscalls_ext.cpp           ^test_h20_s1_core_p1_1440\b
+src/ntdll_rtl_range.cpp              ^test_h20_s1_core_p1_1440\b
+src/nls.cpp                          ^test_h20_s1_core_p1_1440\b
+src/unixlib.cpp                      ^test_h20_s1_core_p1_1440\b
+src/seh.cpp                          ^test_h20_s1_core_p1_1440\b
+src/seh32.cpp                        ^test_h20_s1_core_p1_1440\b
+src/fiber.cpp                        ^test_h20_s1_core_p1_1440\b
+src/writewatch.cpp                   ^test_h20_s1_core_p1_1440\b
+tests/test_h20_s1_core_p1_1440.c     ^test_h20_s1_core_p1_1440\b

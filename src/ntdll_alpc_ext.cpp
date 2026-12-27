@@ -14,12 +14,17 @@
 #include "fingerprint.h"
 #include "nt_internal.h"
 #include "ntdll_alpc_internal.h"
+#include "util/guest_copy.h"
 #include "util/handle_rights.h"
 #include <algorithm>
 #include <cstring>
+#include <errno.h>
 #include <fcntl.h>
+#include <limits>
 #include <sys/mman.h>
 #include <unistd.h>
+
+extern void tt_memory_unregister_unmap(void *base, size_t size);
 
 struct SD_;
 namespace tt_sec { bool probe_sd_read(const SD_ *sd, NTSTATUS *status); }
@@ -59,8 +64,6 @@ constexpr ULONG ALPC_MSG_TOKEN_MODIFIED_INFO  = 2;
 constexpr ULONG ALPC_MSG_DIRECT_STATUS_INFO   = 3;
 constexpr ULONG ALPC_MSG_HANDLE_INFO          = 4;
 
-constexpr SIZE_T MAX_ALPC_SECTION_BYTES = 256u * 1024u * 1024u;
-
 using namespace tt_alpc;
 
 inline bool probe_rd(const void *p, size_t n, NTSTATUS *st) { return tt_probe_read_range(p, n, st); }
@@ -96,7 +99,7 @@ static WINAPI NTSTATUS tt_NtQueryInformationPort(HANDLE port_h, ULONG info_class
     std::shared_ptr<PortChannel> ch;
     if ((st = get_port_checked(port_h, true, true, 0, ch))) return st;
     if (info_class == 0 /* PortBasicInformation */) {
-        if (ret_len) { ULONG z = 0; memcpy(ret_len, &z, sizeof z); }
+        if (ret_len) { ULONG z = 0; if (!tt_poke_copy(ret_len, &z, sizeof z)) return ST_ACCESS_VIOLATION; }
         return ST_OK;
     }
     return ST_INVALID_INFO_CLASS;
@@ -243,7 +246,7 @@ static WINAPI NTSTATUS tt_NtAlpcCancelMessage(HANDLE port_h, ULONG flags, ALPC_C
     if ((st = get_port_checked(port_h, true, true, PORT_CONNECT, ch))) return st;
     if (flags & ~0x00010000u /* ALPC_CANCELFLG_TRY_CANCEL */) return ST_INVALID_PARAMETER;
     ALPC_CONTEXT_ATTR_ ctx{};
-    memcpy(&ctx, msg_ctx, sizeof ctx);
+    if (!tt_peek_copy(&ctx, msg_ctx, sizeof ctx)) return ST_ACCESS_VIOLATION;
 
     auto cancel_on = [](const std::shared_ptr<PortChannel> &target, ULONG mid,
                         std::shared_ptr<PortChannel> &sender_out) -> bool {
@@ -317,22 +320,28 @@ static WINAPI NTSTATUS tt_NtAlpcCreatePortSection(HANDLE port_h, ULONG flags, HA
         if (srights && (srights & 0x0006u /* SECTION_MAP_WRITE | SECTION_MAP_READ */) != 0x0006u)
             return ST_ACCESS_DENIED;
         uint64_t req_sz = section_size ? (uint64_t)section_size : sr->u.mapping.size;
-        if (req_sz == 0 || req_sz > sr->u.mapping.size || req_sz > (uint64_t)MAX_ALPC_SECTION_BYTES)
+        if (req_sz == 0 || req_sz > sr->u.mapping.size || req_sz > (uint64_t)SIZE_MAX)
             return ST_INVALID_PARAMETER;
         actual_sz = (SIZE_T)req_sz;
         sec_fd = fcntl(sr->u.mapping.fd, F_DUPFD_CLOEXEC, 0);
         if (sec_fd < 0) return ST_NO_MEMORY;
     } else {
-        if (section_size == 0 || section_size > MAX_ALPC_SECTION_BYTES) return ST_INVALID_PARAMETER;
+        if (section_size == 0) return ST_INVALID_PARAMETER;
         SIZE_T rounded = (section_size + 4095u) & ~(SIZE_T)4095u;
-        if (rounded < section_size || rounded > MAX_ALPC_SECTION_BYTES) return ST_INVALID_PARAMETER;
+        if (rounded < section_size || (uint64_t)rounded > (uint64_t)std::numeric_limits<off_t>::max())
+            return ST_INVALID_PARAMETER;
         sec_fd = memfd_create("alpc-sec", MFD_CLOEXEC);
         if (sec_fd < 0) return ST_NO_MEMORY;
         /* Pre-allocate small ALPC sections (<= 1 MiB) to prevent tmpfs SIGBUS; larger sections demand-zero via ftruncate. */
         constexpr SIZE_T SMALL_ALPC_FILL_MAX = 1u << 20;
-        bool ok = rounded <= SMALL_ALPC_FILL_MAX
-            ? tt_fd_fill(sec_fd, rounded)
-            : (ftruncate(sec_fd, (off_t)rounded) == 0);
+        bool ok = false;
+        if (rounded <= SMALL_ALPC_FILL_MAX) {
+            ok = tt_fd_fill(sec_fd, rounded);
+        } else {
+            int fr;
+            do { fr = ftruncate(sec_fd, (off_t)rounded); } while (fr < 0 && errno == EINTR);
+            ok = (fr == 0);
+        }
         if (!ok) {
             close(sec_fd);
             return ST_NO_MEMORY;
@@ -350,8 +359,16 @@ static WINAPI NTSTATUS tt_NtAlpcCreatePortSection(HANDLE port_h, ULONG flags, HA
         ah = (HANDLE)(uintptr_t)(0x10000u + (ch->next_res_id++));
         ch->sections[ah] = PortSection{ ah, sec_fd, actual_sz, flags };
     }
-    memcpy(alpc_sec_out, &ah, sizeof ah);
-    memcpy(actual_size_out, &actual_sz, sizeof actual_sz);
+    if (!tt_poke_copy(alpc_sec_out, &ah, sizeof ah) || !tt_poke_copy(actual_size_out, &actual_sz, sizeof actual_sz)) {
+        int close_fd = -1;
+        {
+            tt::ScopedLock l(ch->mu);
+            auto it = ch->sections.find(ah);
+            if (it != ch->sections.end()) { close_fd = it->second.fd; ch->sections.erase(it); }
+        }
+        if (close_fd >= 0) close(close_fd);
+        return ST_ACCESS_VIOLATION;
+    }
     return ST_OK;
 }
 
@@ -382,7 +399,7 @@ static WINAPI NTSTATUS tt_NtAlpcCreateSectionView(HANDLE port_h, ULONG flags, AL
     if ((st = get_port_checked(port_h, true, true, PORT_CONNECT, ch))) return st;
     if (flags != 0) return ST_INVALID_PARAMETER;
     ALPC_DATA_VIEW_ATTR_ attr{};
-    memcpy(&attr, view_attr, sizeof attr);
+    if (!tt_peek_copy(&attr, view_attr, sizeof attr)) return ST_ACCESS_VIOLATION;
     if (attr.ViewBase != nullptr) return ST_INVALID_PARAMETER;
 
     int dup_fd = -1;
@@ -398,21 +415,34 @@ static WINAPI NTSTATUS tt_NtAlpcCreateSectionView(HANDLE port_h, ULONG flags, AL
         if (dup_fd < 0) return ST_NO_MEMORY;
     }
 
-    void *base = tt_vm_mmap_user(map_sz, PROT_READ | PROT_WRITE, MAP_SHARED, dup_fd, 0);
+    SIZE_T reg_sz = (map_sz + 4095u) & ~(SIZE_T)4095u;
+    if (reg_sz < map_sz) { close(dup_fd); return ST_INVALID_PARAMETER; }
+    void *base = tt_vm_mmap_user(reg_sz, PROT_READ | PROT_WRITE, MAP_SHARED, dup_fd, 0);
     close(dup_fd);
     if (base == MAP_FAILED) return ST_NO_MEMORY;
+    tt_memory_register(base, reg_sz, 0x04 /* PAGE_READWRITE */, 0x40000 /* MEM_MAPPED */, base);
 
     {
         tt::ScopedLock l(ch->mu);
         if (ch->disconnected) {
-            munmap(base, map_sz);
+            l.unlock();
+            tt_memory_unregister_unmap(base, reg_sz);
             return ST_PORT_DISCONNECTED;
         }
-        ch->views[base] = PortView{ attr.SectionHandle, base, map_sz, attr.Flags };
+        ch->views[base] = PortView{ attr.SectionHandle, base, reg_sz, attr.Flags };
     }
     attr.ViewBase = base;
     attr.ViewSize = map_sz;
-    memcpy(view_attr, &attr, sizeof attr);
+    if (!tt_poke_copy(view_attr, &attr, sizeof attr)) {
+        SIZE_T rollback_sz = 0;
+        {
+            tt::ScopedLock l(ch->mu);
+            auto it = ch->views.find(base);
+            if (it != ch->views.end()) { rollback_sz = it->second.view_size; ch->views.erase(it); }
+        }
+        if (rollback_sz) tt_memory_unregister_unmap(base, rollback_sz);
+        return ST_ACCESS_VIOLATION;
+    }
     return ST_OK;
 }
 
@@ -430,7 +460,7 @@ static WINAPI NTSTATUS tt_NtAlpcDeleteSectionView(HANDLE port_h, ULONG flags, vo
         unmap_sz = it->second.view_size;
         ch->views.erase(it);
     }
-    if (unmap_sz) munmap(view_base, unmap_sz);
+    if (unmap_sz) tt_memory_unregister_unmap(view_base, unmap_sz);
     return ST_OK;
 }
 
@@ -441,7 +471,7 @@ static WINAPI NTSTATUS tt_NtAlpcCreateResourceReserve(HANDLE port_h, ULONG flags
     if (!probe_wr(res_id_out, sizeof *res_id_out, &st)) return st;
     std::shared_ptr<PortChannel> ch;
     if ((st = get_port_checked(port_h, true, true, PORT_CONNECT, ch))) return st;
-    if (flags != 0 || msg_size == 0 || msg_size > 0x1000000u) return ST_INVALID_PARAMETER;
+    if (flags != 0 || msg_size == 0) return ST_INVALID_PARAMETER;
 
     HANDLE rh = nullptr;
     {
@@ -450,7 +480,11 @@ static WINAPI NTSTATUS tt_NtAlpcCreateResourceReserve(HANDLE port_h, ULONG flags
         rh = (HANDLE)(uintptr_t)(0x20000u + (ch->next_res_id++));
         ch->reserves[rh] = PortReserve{ rh, msg_size };
     }
-    memcpy(res_id_out, &rh, sizeof rh);
+    if (!tt_poke_copy(res_id_out, &rh, sizeof rh)) {
+        tt::ScopedLock l(ch->mu);
+        ch->reserves.erase(rh);
+        return ST_ACCESS_VIOLATION;
+    }
     return ST_OK;
 }
 

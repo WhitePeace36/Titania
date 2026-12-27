@@ -72,15 +72,20 @@ size_t tt_log_stamp(char *out)
 }
 void tt_log(const char *fmt, ...)
 {
-    char buf[2048];
-    va_list ap; va_start(ap, fmt);
-    int n = vsnprintf(buf, sizeof buf, fmt, ap);
-    va_end(ap);
-    if (n < 0) return;
-    if (n >= (int)sizeof buf) n = sizeof buf - 1;
     char out[2100];
-    int m = (int)tt_log_stamp(out);
-    m += snprintf(out + m, sizeof out - m, "[titania:%d] %s", (int)syscall(SYS_gettid), buf);
+    size_t m = tt_log_stamp(out);
+    int p = snprintf(out + m, sizeof out - m, "[titania:%d] ", (int)syscall(SYS_gettid));
+    if (p < 0) return;
+    size_t avail = sizeof out - m;
+    m += (size_t)p < avail ? (size_t)p : avail - 1;
+    if (m + 1 < sizeof out) {
+        va_list ap; va_start(ap, fmt);
+        int n = vsnprintf(out + m, sizeof out - m, fmt, ap);
+        va_end(ap);
+        if (n < 0) return;
+        avail = sizeof out - m;
+        m += (size_t)n < avail ? (size_t)n : avail - 1;
+    }
     /* TITANIA_LOG=<file>: every Titania process appends there, including children whose stderr
      * was redirected (the fd is opened once; O_APPEND keeps lines whole across processes) */
     int log_fd = tt_log_fd();

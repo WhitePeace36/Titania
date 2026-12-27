@@ -6150,11 +6150,17 @@ static WINAPI BOOL tt_ConnectNamedPipe(HANDLE h, void *ov)
     }
     /* A client that is there now came before this call, unless the call itself let clients in again: that one ends the
      * wait below with success (bug: ERROR_PIPE_CONNECTED, or ERROR_NO_DATA when it had closed already) */
-    int c = rearmed && !p->nowait ? -1 : accept4(p->listen_fd, NULL, NULL, SOCK_CLOEXEC);
+    int c = -1;
+    if (!(rearmed && !p->nowait)) {
+        do { c = accept4(p->listen_fd, NULL, NULL, SOCK_CLOEXEC); } while (c < 0 && errno == EINTR);
+    }
     if (c >= 0) {
         PipeFdPin pin;
-        __atomic_add_fetch(&p->fd_inflight, 1u, __ATOMIC_SEQ_CST);
-        pin.p = p;
+        {
+            tt::NoSuspend ns;
+            __atomic_add_fetch(&p->fd_inflight, 1u, __ATOMIC_SEQ_CST);
+            pin.p = p;
+        }
         int fd = install_accepted_fd(ref.get(), p, c);
         if (fd < 0) { tt_set_last_error(ERROR_PIPE_NOT_CONNECTED_); return trace_ret(FALSE); }
         pin.fd = fd;
