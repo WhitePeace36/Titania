@@ -27,6 +27,7 @@ static TT_COLD_FN HMODULE ldr_load_dll_via_hook(LPCWSTR name, HANDLE f, DWORD fl
 #include "util/fd_io.h"
 #include "util/handle_rights.h"
 #include "util/share_map.h"
+#include <memory>
 #include <new>
 #include <utility>
 
@@ -310,20 +311,21 @@ static HMODULE load_datafile(LPCSTR name, DWORD flags)
     }
     char *path = NULL;
     if (bare) {
-        char found[4096];
+        std::unique_ptr<char[]> found(new (std::nothrow) char[4096]);
+        if (!found) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
         bool ok = false;
         {
             tt::ScopedLock l(tt_loader_lock);   /* search_dll reads user_dll_dirs under tt_loader_lock */
             DWORD prev_flags = load_flags;
             load_flags = flags & 0x1f00u;
-            ok = search_dll(name, found, sizeof found, false, false);
+            ok = search_dll(name, found.get(), 4096, false, false);
             if (!ok && !strchr(name, '.')) {
                 std::string with_ext = std::string(name) + ".dll";
-                ok = search_dll(with_ext.c_str(), found, sizeof found, false, false);
+                ok = search_dll(with_ext.c_str(), found.get(), 4096, false, false);
             }
             load_flags = prev_flags;
         }
-        if (ok) path = strdup(found);
+        if (ok) path = strdup(found.get());
     } else {
         /* a file without extension as it is named, else with ".dll"; a name that begins with a dot is one in the current folder only (RUN23 FW 5) */
         struct stat st;
@@ -1252,8 +1254,8 @@ static void *module_base_by_path(const char *name, bool current_only = false)
     base_name_lower(name, bn, sizeof bn, false);
     base_name_lower(name, lname, sizeof lname, true);
     if (!rp && sys) {
-        char found[4096];
-        if (search_dll(bn, found, sizeof found, true) && !tt_builtin_stub_file(found)) rp = realpath(found, NULL);
+        std::unique_ptr<char[]> found(new (std::nothrow) char[4096]);
+        if (found && search_dll(bn, found.get(), 4096, true) && !tt_builtin_stub_file(found.get())) rp = realpath(found.get(), NULL);
     }
     void *b = NULL;
     {

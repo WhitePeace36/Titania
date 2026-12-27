@@ -2271,41 +2271,69 @@ extern "C" void tt_rtl_restore_context_c(CONTEXT *ctx, EXCEPTION_RECORD *rec, co
     (void)nt_continue_impl(ctx, false, false, caller, false);
 }
 
+static void __attribute__((noinline, cold)) nt_raise_dbg_avx512(const EXCEPTION_RECORD *rec, const CONTEXT *ctx, const uint8_t *xs512, uint64_t use_rfbm)
+{
+    alignas(64) uint8_t dbg_mem[offsetof(fault_frame, xs) + 1280] = {};
+    fault_frame *dbg_ff = (fault_frame *)dbg_mem;
+    dbg_ff->rec = *rec;
+    dbg_ff->ctx = *ctx;
+    dbg_ff->ex[0] = -(LONG)sizeof(CONTEXT);
+    dbg_ff->ex[1] = (LONG)(sizeof(CONTEXT) + 24);
+    dbg_ff->ex[2] = -(LONG)sizeof(CONTEXT);
+    dbg_ff->ex[3] = (LONG)sizeof(CONTEXT);
+    tt_xstate_fault_from_live(&dbg_ff->ctx, dbg_ff->xs, xs512, use_rfbm);
+    const FLOATING_SAVE_AREA orig_fp = dbg_ff->ctx.FloatSave;
+    if (tt_dbg_exception(&dbg_ff->rec, &dbg_ff->ctx, false, false))
+        restore_context(&dbg_ff->ctx, &orig_fp);
+}
+static NTSTATUS __attribute__((noinline, cold)) nt_raise_exception_avx512_body(EXCEPTION_RECORD *rec, CONTEXT *ctx, BOOLEAN first_chance, uint8_t *xs512, uint64_t live_rfbm)
+{
+    NTSTATUS pst = 0;
+    if (!tt_probe_read_range(rec, sizeof(EXCEPTION_RECORD), &pst)) return pst;
+    if (!tt_probe_read_range(ctx, sizeof(CONTEXT), &pst)) return pst;
+    EXCEPTION_RECORD local_rec;
+    alignas(16) CONTEXT local_ctx;
+    memcpy(&local_rec, rec, sizeof local_rec);
+    if (local_rec.NumberParameters > EXCEPTION_MAXIMUM_PARAMETERS) return (NTSTATUS)0xC000000D;
+    memcpy(&local_ctx, ctx, sizeof local_ctx);
+    if ((pst = tt_xstate_check_ex(ctx, local_ctx.ContextFlags)) != 0) return pst;
+    uint64_t use_rfbm = tt_xstate_read_avx512(ctx, xs512, live_rfbm, &pst);
+    if (pst) return pst;
+    local_ctx.ContextFlags &= ~0x40u;
+    if (first_chance) raise_via_kued32_avx512(&local_rec, &local_ctx, xs512, use_rfbm);
+    if (__builtin_expect(tt_dbg_on, 0))
+        nt_raise_dbg_avx512(&local_rec, &local_ctx, xs512, use_rfbm);
+    tt_log("unhandled NtRaiseException %#x at %p\n", (unsigned)local_rec.ExceptionCode, local_rec.ExceptionAddress);
+    tt_exit_process((int)local_rec.ExceptionCode);
+}
+static WINAPI NTSTATUS __attribute__((noinline, cold)) nt_raise_exception_avx512(EXCEPTION_RECORD *rec, CONTEXT *ctx, BOOLEAN first_chance)
+{
+    alignas(64) uint8_t xs512[1664];
+    uint64_t live_rfbm = tt_xstate_save_live_avx512(xs512);
+    return nt_raise_exception_avx512_body(rec, ctx, first_chance, xs512, live_rfbm);
+}
+static void __attribute__((noinline, cold)) nt_raise_dbg_ymmh(const EXCEPTION_RECORD *rec, const CONTEXT *ctx, const uint8_t *ymmh)
+{
+    alignas(64) fault_frame dbg_ff = {};
+    dbg_ff.rec = *rec;
+    dbg_ff.ctx = *ctx;
+    dbg_ff.ex[0] = -(LONG)sizeof(CONTEXT);
+    dbg_ff.ex[1] = (LONG)(sizeof(CONTEXT) + 24);
+    dbg_ff.ex[2] = -(LONG)sizeof(CONTEXT);
+    dbg_ff.ex[3] = (LONG)sizeof(CONTEXT);
+    tt_xstate_fault(&dbg_ff.ctx, dbg_ff.xs, ymmh);
+    const FLOATING_SAVE_AREA orig_fp = dbg_ff.ctx.FloatSave;
+    if (tt_dbg_exception(&dbg_ff.rec, &dbg_ff.ctx, false, false)) {
+        alignas(16) uint8_t dbg_ymmh_buf[256];
+        NTSTATUS xst = 0;
+        const uint8_t *dbg_ymmh = xstate_ymm_restore(&dbg_ff.ctx, dbg_ymmh_buf, &xst);
+        restore_context(&dbg_ff.ctx, &orig_fp, nullptr, dbg_ymmh);
+    }
+}
 static WINAPI NTSTATUS tt_NtRaiseException(EXCEPTION_RECORD *rec, CONTEXT *ctx, BOOLEAN first_chance)
 {
-    if (__builtin_expect(tt_xstate_flags() & TT_XS_AVX512, 0)) {
-        alignas(64) uint8_t xs512[1664];
-        uint64_t live_rfbm = tt_xstate_save_live_avx512(xs512);
-        NTSTATUS pst = 0;
-        if (!tt_probe_read_range(rec, sizeof(EXCEPTION_RECORD), &pst)) return pst;
-        if (!tt_probe_read_range(ctx, sizeof(CONTEXT), &pst)) return pst;
-        EXCEPTION_RECORD local_rec;
-        alignas(16) CONTEXT local_ctx;
-        memcpy(&local_rec, rec, sizeof local_rec);
-        if (local_rec.NumberParameters > EXCEPTION_MAXIMUM_PARAMETERS) return (NTSTATUS)0xC000000D;
-        memcpy(&local_ctx, ctx, sizeof local_ctx);
-        if ((pst = tt_xstate_check_ex(ctx, local_ctx.ContextFlags)) != 0) return pst;
-        uint64_t use_rfbm = tt_xstate_read_avx512(ctx, xs512, live_rfbm, &pst);
-        if (pst) return pst;
-        local_ctx.ContextFlags &= ~0x40u;
-        if (first_chance) raise_via_kued32_avx512(&local_rec, &local_ctx, xs512, use_rfbm);
-        if (tt_dbg_on) {
-            alignas(64) uint8_t dbg_mem[offsetof(fault_frame, xs) + 1280] = {};
-            fault_frame *dbg_ff = (fault_frame *)dbg_mem;
-            dbg_ff->rec = local_rec;
-            dbg_ff->ctx = local_ctx;
-            dbg_ff->ex[0] = -(LONG)sizeof(CONTEXT);
-            dbg_ff->ex[1] = (LONG)(sizeof(CONTEXT) + 24);
-            dbg_ff->ex[2] = -(LONG)sizeof(CONTEXT);
-            dbg_ff->ex[3] = (LONG)sizeof(CONTEXT);
-            tt_xstate_fault_from_live(&dbg_ff->ctx, dbg_ff->xs, xs512, use_rfbm);
-            const FLOATING_SAVE_AREA orig_fp = dbg_ff->ctx.FloatSave;
-            if (tt_dbg_exception(&dbg_ff->rec, &dbg_ff->ctx, false, false))
-                restore_context(&dbg_ff->ctx, &orig_fp);
-        }
-        tt_log("unhandled NtRaiseException %#x at %p\n", (unsigned)local_rec.ExceptionCode, local_rec.ExceptionAddress);
-        tt_exit_process((int)local_rec.ExceptionCode);
-    }
+    if (__builtin_expect(tt_xstate_flags() & TT_XS_AVX512, 0))
+        return nt_raise_exception_avx512(rec, ctx, first_chance);
     alignas(16) uint8_t live_ymmh_buf[256];
     const uint8_t *live_ymmh = tt_xstate_raise_ymmh(live_ymmh_buf);
     NTSTATUS pst = 0;
@@ -2326,22 +2354,8 @@ static WINAPI NTSTATUS tt_NtRaiseException(EXCEPTION_RECORD *rec, CONTEXT *ctx, 
     if (first_chance) {
         raise_via_kued32(&local_rec, &local_ctx, ymmh);
     } else {
-        if (tt_dbg_on) {
-            alignas(64) fault_frame dbg_ff = {};
-            dbg_ff.rec = local_rec;
-            dbg_ff.ctx = local_ctx;
-            dbg_ff.ex[0] = -(LONG)sizeof(CONTEXT);
-            dbg_ff.ex[1] = (LONG)(sizeof(CONTEXT) + 24);
-            dbg_ff.ex[2] = -(LONG)sizeof(CONTEXT);
-            dbg_ff.ex[3] = (LONG)sizeof(CONTEXT);
-            tt_xstate_fault(&dbg_ff.ctx, dbg_ff.xs, ymmh);
-            const FLOATING_SAVE_AREA orig_fp = dbg_ff.ctx.FloatSave;
-            if (tt_dbg_exception(&dbg_ff.rec, &dbg_ff.ctx, false, false)) {
-                NTSTATUS xst = 0;
-                const uint8_t *dbg_ymmh = xstate_ymm_restore(&dbg_ff.ctx, ymmh_buf, &xst);
-                restore_context(&dbg_ff.ctx, &orig_fp, nullptr, dbg_ymmh);
-            }
-        }
+        if (__builtin_expect(tt_dbg_on, 0))
+            nt_raise_dbg_ymmh(&local_rec, &local_ctx, ymmh);
         tt_log("unhandled NtRaiseException %#x at %p\n", (unsigned)local_rec.ExceptionCode, local_rec.ExceptionAddress);
         tt_exit_process((int)local_rec.ExceptionCode);
     }

@@ -2612,7 +2612,8 @@ static NTSTATUS_ nt_query_dir_file_impl(HANDLE h, HANDLE ev, void *apc, void *ct
                            extern bool tt_dir_case_exact(int dfd);   /* file_path.cpp: not a case-folding directory */
                            extern int tt_dir_spelling(const char *dir_path, int fd, const std::string &comp, char out[NAME_MAX + 1]);   /* process_env.cpp */
                            extern bool tt_dir_hides(const char *dir, const struct dirent *e);   /* file_path.cpp: streams, .nfs/.fuse_hidden, case aliases */
-                           int dfd = open(dirp, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NONBLOCK);
+                           int dfd;
+                           do { dfd = open(dirp, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NONBLOCK); } while (dfd < 0 && errno == EINTR);
                            bool exact = tt_dir_case_exact(dfd);
                            struct stat ls;
                            auto there = [&] { return !lstat((std::string(dirp.get()) + "/" + lit).c_str(), &ls) && !S_ISLNK(ls.st_mode); };
@@ -4539,7 +4540,9 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         unsigned long long vm_peak = 0, vm_size = 0, vm_hwm = 0, vm_rss = 0, vm_data = 0;
         char ppath[48];
         snprintf(ppath, sizeof ppath, "/proc/%u/status", (unsigned)pid);
-        if (int fd = open(ppath, O_RDONLY | O_CLOEXEC); fd >= 0) {
+        int fd;
+        do { fd = open(ppath, O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+        if (fd >= 0) {
             static constexpr std::string_view names[] = { "VmPeak:", "VmSize:", "VmHWM:", "VmRSS:", "VmData:" };
             long long kb[5];
             tt_proc_numbers(fd, names, 5, kb);
@@ -6552,7 +6555,8 @@ static int remote_file_flags(DWORD pid, int fd)
 {
     char path[64], b[128]; size_t n = 0;
     snprintf(path, sizeof path, "/proc/%u/fdinfo/%d", (unsigned)pid, fd);
-    const int f = open(path, O_RDONLY | O_CLOEXEC);
+    int f;
+    do { f = open(path, O_RDONLY | O_CLOEXEC); } while (f < 0 && errno == EINTR);
     if (f < 0) return -1;
     tt_read_all_fd(f, b, sizeof b - 1, &n);
     close(f);
@@ -6568,25 +6572,29 @@ static bool remote_handles(DWORD pid, uint64_t start, const tt_handle_table &t, 
 {
     extern bool tt_proc_alive(pid_t pid, uint64_t start);
     char path[64]; snprintf(path, sizeof path, "/proc/%u/mem", (unsigned)pid);
-    const int fd = open(path, O_RDONLY | O_CLOEXEC);
+    int fd;
+    do { fd = open(path, O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
     if (fd < 0) return false;
     struct Closer { int fd; ~Closer() { close(fd); } } closer{ fd };
     if (!tt_proc_alive((pid_t)pid, start)) return false;   /* (alive after the open: it is that process's memory) */
     auto rd = [&](uint64_t at, void *to, size_t n) { return tt_pread_all(fd, to, n, at); };
     /* (another process wrote t) */
     const bool wide = t.ptr == 8;
-    uint8_t stripes[TT_HANDLE_STRIPES * 64];
     if ((!wide && t.ptr != 4) || t.object > 1024 || t.stripe != 64 || t.high_water > 60) return false;
     for (uint16_t off : { t.type, t.refs, t.count, t.sh, t.kind, t.data, t.ir_timer, t.fd, t.is_dir, t.pid, t.thread, t.tid }) if (off >= t.object) return false;
-    if (!rd(t.stripes, stripes, sizeof stripes)) return false;
+    constexpr size_t stripes_sz = TT_HANDLE_STRIPES * 64u;
+    std::unique_ptr<uint8_t[]> stripes(new (std::nothrow) uint8_t[stripes_sz]);
+    if (!stripes || !rd(t.stripes, stripes.get(), stripes_sz)) return false;
     uint32_t n = 0;
-    for (uint32_t s = 0; s < TT_HANDLE_STRIPES; s++) n = std::max(n, tt_rd32_le(stripes + s * 64 + t.high_water));
+    for (uint32_t s = 0; s < TT_HANDLE_STRIPES; s++) n = std::max(n, tt_rd32_le(stripes.get() + s * 64 + t.high_water));
+    stripes.reset();
     n = std::min(n, t.blocks ? TT_MAX_HANDLES : TT_HANDLE_BLOCK);
     auto ptr = [wide](const uint8_t *p) -> uint64_t { return wide ? tt_rd64_le(p) : tt_rd32_le(p); };
     /* a part of the table at a time: the shorter it takes, the less has changed */
     enum : uint32_t { PART = 1024 };
     struct slots { uint8_t tab[PART * 8], flags[PART]; uint32_t access[PART]; };
-    std::vector<slots> two(2);
+    std::unique_ptr<slots[]> two(new (std::nothrow) slots[2]);
+    if (!two) return false;
     slots *was = &two[0], *now = &two[1];
     uint32_t base = 0, m = 0;
     uint64_t tab = t.handles, flags = t.flags, access = t.access;   /* of the block that base is in */
@@ -6596,15 +6604,16 @@ static bool remote_handles(DWORD pid, uint64_t start, const tt_handle_table &t, 
     };
     /* objects made one after the other lie side by side, but in slots 64 apart (sync.cpp's stripes): in the order of their
      * addresses one read brings many of them */
-    std::vector<std::pair<uint64_t, uint32_t>> order;
-    std::vector<uint8_t> window(65536 + 8);
+    std::unique_ptr<std::pair<uint64_t, uint32_t>[]> order(new (std::nothrow) std::pair<uint64_t, uint32_t>[PART]);
+    std::unique_ptr<uint8_t[]> window(new (std::nothrow) uint8_t[65536 + 8]());
+    if (!order || !window) return false;
     uint64_t win_at = 0; size_t win_n = 0;
     auto object_at = [&](uint64_t at) -> const uint8_t * {
         if (at < win_at || at - win_at + t.object > win_n) {
-            const ssize_t got = tt_pread_some(fd, window.data(), 65536, win_at = at & ~4095ull);
+            const ssize_t got = tt_pread_some(fd, window.get(), 65536, win_at = at & ~4095ull);
             win_n = got > 0 ? (size_t)got : 0;
             /* (bug: with nothing mapped behind the first page the whole read fails, and its objects were left out) */
-            if (at - win_at + t.object > win_n && rd(at, window.data(), t.object)) { win_at = at; win_n = t.object; }
+            if (at - win_at + t.object > win_n && rd(at, window.get(), t.object)) { win_at = at; win_n = t.object; }
         }
         return at - win_at + t.object <= win_n ? &window[at - win_at] : nullptr;
     };
@@ -6624,11 +6633,13 @@ static bool remote_handles(DWORD pid, uint64_t start, const tt_handle_table &t, 
         for (int round = 0; ok && again && round < 4; round++) {
             const size_t from = out.size();
             again = false; win_n = 0;
-            order.clear();
+            size_t norder = 0;
             for (uint32_t i = 0; i < m; i++)
-                if (const uint64_t at = ptr(&was->tab[(size_t)i * t.ptr]); at && !settled[i]) order.push_back({ at, i });
-            std::sort(order.begin(), order.end());
-            for (const auto &[at, i] : order) {
+                if (const uint64_t at = ptr(&was->tab[(size_t)i * t.ptr]); at && !settled[i]) order[norder++] = { at, i };
+            std::sort(order.get(), order.get() + norder);
+            for (size_t oi = 0; oi < norder; oi++) {
+                const uint64_t at = order[oi].first;
+                const uint32_t i = order[oi].second;
                 const uint8_t *b = object_at(at);
                 if (!b) { again = true; continue; }
                 /* what make_hrec and those it calls look at, in an object of ours */
@@ -6654,8 +6665,16 @@ static bool remote_handles(DWORD pid, uint64_t start, const tt_handle_table &t, 
                 }
                 const ULONG raw = was->access[i];
                 const int fl = !raw && o.type == TT_OBJ_FILE && o.u.file.fd >= 0 ? remote_file_flags(pid, o.u.file.fd) : -1;
+                if (out.size() == out.capacity()) {
+                    size_t next_cap = out.capacity() ? out.capacity() * 2u : 16u;
+                    if (next_cap < out.size() + 1u || next_cap > out.max_size() || !tt::try_alloc_probe(next_cap * sizeof(hrec))) {
+                        ok = false;
+                        break;
+                    }
+                }
                 out.push_back(make_hrec(pid, (base + i) * 4, &o, objects ? kernel_object(&o, at, pid) : 0, granted_access(&o, raw, fl), was->flags[i]));
             }
+            if (!ok) break;
             if (!(ok = read_slots(now))) break;
             out.erase(std::remove_if(out.begin() + (ptrdiff_t)from, out.end(), [&](const hrec &r) {
                 const uint32_t i = r.h / 4 - base;
@@ -10335,8 +10354,9 @@ static WINAPI RTL_DEBUG_INFO_ *tt_RtlCreateQueryDebugBuffer(ULONG size, BOOLEAN 
     if (!size) {
         alloc_sz = 4u * 1024u * 1024u;
     } else {
-        if (size > 256u * 1024u * 1024u) return nullptr;
-        alloc_sz = ((SIZE_T)size + 4095u) & ~(SIZE_T)4095u;
+        SIZE_T req = size;
+        if (req > ~(SIZE_T)4095u) return nullptr;
+        alloc_sz = (req + 4095u) & ~(SIZE_T)4095u;
         if (alloc_sz < 65536u) alloc_sz = 65536u;
     }
     KeepLastError keep;

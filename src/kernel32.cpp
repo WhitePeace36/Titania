@@ -20,6 +20,8 @@
 #include "timezones.h"
 #include "nt_io.h"   /* tt_poke */
 #include <algorithm>
+#include <memory>
+#include <new>
 #include <signal.h>
 #include "util/random.h"
 #include "util/rwlock.h"
@@ -882,10 +884,16 @@ void tt_zone_set(uint32_t kind, const void *zone)
     zone_for_year(tm.tm_year + 1900, &host, key, &now, &tm.tm_gmtoff);
     const bool own = same_zone(d.tz, host) && (kind == 1 || (!d.DynamicDaylightTimeDisabled && wcs_eq(d.TimeZoneKeyName, key)));
     z.kind = own ? 0 : kind; z.boot = tt_system_cookie();
-    tt_zone_page *p = tt_reg_zone_page(); char path[PATH_MAX];
+    tt_zone_page *p = tt_reg_zone_page();
     int fd = -1;
-    if (p && (size_t)snprintf(path, sizeof path, "%s/registry.gen", tt_prefix) < sizeof path)
-        do { fd = open(path, O_RDWR | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+    if (p && tt_prefix) {
+        size_t plen = strlen(tt_prefix) + sizeof("/registry.gen");
+        std::unique_ptr<char[]> path(new (std::nothrow) char[plen]);
+        if (path) {
+            snprintf(path.get(), plen, "%s/registry.gen", tt_prefix);
+            do { fd = open(path.get(), O_RDWR | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+        }
+    }
     bool shared_ok = false;
     if (fd >= 0) {
         tt::NoSuspend ns;

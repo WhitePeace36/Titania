@@ -26,7 +26,10 @@
 #include "util/win_id.h"
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
+#include <memory>
+#include <new>
 #include <sys/uio.h>
 #include <dlfcn.h>
 #include <elf.h>
@@ -3489,6 +3492,10 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
     size_t funcs_map_sz = ok ? (((size_t)num_funcs * 4u + 0xFFFu) & ~(size_t)0xFFFu) : 0;
     uint32_t *funcs_arr = funcs_map_sz ? (uint32_t *)scratch_map(funcs_map_sz) : nullptr;
     if (ok && !funcs_arr) ok = false;
+#ifndef __x86_64__
+    size_t ssn_map_sz = 0;
+    int *ssn_ex_idx = nullptr;
+#endif
     uint32_t sum = 0;
     if (ok) {
         size_t so = str - at, l = strlen(dll_stem);
@@ -3678,9 +3685,12 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
         extern int tt_syscall_stub_info32(const char *name, int *nargs_out);
         bool nt_ssn_layout = is_ntdll && !relay && L.nt_body;
         uint32_t nt_nstubs = nt_ssn_layout ? tt_syscall_stub_count32() : 0;
-        static constexpr uint32_t NT_SSN_MAX = 1024u;
-        if (nt_nstubs > NT_SSN_MAX || nt_nstubs >= n) nt_ssn_layout = false;
-        int ssn_ex_idx[NT_SSN_MAX];
+        if (!nt_nstubs || nt_nstubs >= n) nt_ssn_layout = false;
+        if (nt_ssn_layout) {
+            ssn_map_sz = ((size_t)nt_nstubs * sizeof(int) + 0xFFFu) & ~(size_t)0xFFFu;
+            ssn_ex_idx = (int *)scratch_map(ssn_map_sz);
+            if (!ssn_ex_idx) { ssn_map_sz = 0; nt_ssn_layout = false; }
+        }
         if (nt_ssn_layout) {
             for (uint32_t k = 0; k < nt_nstubs; k++) ssn_ex_idx[k] = -1;
             size_t ssn_matched = 0;
@@ -4059,9 +4069,15 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
         if (L.kb_imp_rva) {
             if (dir) kb_import_dir_fill(dir + (L.kb_imp_rva - at), L.kb_imp_rva, !sentinel_table);
             if (disk_sum) {
-                uint8_t kbuf[KB_IMP_RESERVE];
-                kb_import_dir_fill(kbuf, L.kb_imp_rva, false);
-                pe_sum_at(sum, L.kb_imp_rva, kbuf, sizeof kbuf);
+                if (dir && sentinel_table) {
+                    pe_sum_at(sum, L.kb_imp_rva, dir + (L.kb_imp_rva - at), KB_IMP_RESERVE);
+                } else if (uint8_t *kbuf = scratch_map(KB_IMP_RESERVE)) {
+                    kb_import_dir_fill(kbuf, L.kb_imp_rva, false);
+                    pe_sum_at(sum, L.kb_imp_rva, kbuf, KB_IMP_RESERVE);
+                    scratch_unmap(kbuf, KB_IMP_RESERVE);
+                } else {
+                    ok = false;
+                }
             }
         }
         /* Remaining .text code regions in strictly ascending RVA order: raise, nt_body, kernel32 body. */
@@ -4111,6 +4127,9 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
 #endif
         if (disk_sum) *disk_sum = ok ? sum : 0;
     }
+#ifndef __x86_64__
+    if (ssn_ex_idx) scratch_unmap(ssn_ex_idx, ssn_map_sz);
+#endif
     if (funcs_arr) scratch_unmap(funcs_arr, funcs_map_sz);
     if (!kept && !pre) scratch_unmap(plan.mem, plan.scratch);
     return ok;
@@ -5511,13 +5530,18 @@ struct saved_text_page {
 static bool save_modified_text_pages(const uint8_t *base, int fd, uint32_t rva_lo, uint32_t rva_hi,
                                      std::vector<saved_text_page> &saved)
 {
-    uint8_t disk_pg[0x1000];
+    std::unique_ptr<uint8_t[]> disk_pg(new (std::nothrow) uint8_t[0x1000]);
+    if (!disk_pg) return false;
     for (uint32_t pg = rva_lo & ~0xFFFu; pg < rva_hi; pg += 0x1000u) {
-        if (pread_eintr(fd, disk_pg, sizeof disk_pg, (off_t)pg) != (ssize_t)sizeof disk_pg) return false;
-        if (memcmp(disk_pg, base + pg, sizeof disk_pg) != 0) {
+        if (pread_eintr(fd, disk_pg.get(), 0x1000u, (off_t)pg) != 0x1000) return false;
+        if (memcmp(disk_pg.get(), base + pg, 0x1000u) != 0) {
+            if (saved.size() == saved.capacity()) {
+                size_t nc = saved.capacity() ? saved.capacity() * 2u : 1u;
+                if (nc > saved.max_size() || !tt::try_alloc_probe(nc * sizeof(saved_text_page))) return false;
+            }
             saved.emplace_back();
             saved.back().rva = pg;
-            memcpy(saved.back().bytes, base + pg, sizeof disk_pg);
+            memcpy(saved.back().bytes, base + pg, 0x1000u);
         }
     }
     return true;
@@ -6426,10 +6450,9 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
             void *fn_w64 = (void *)(at + NT_BODY_WOW64_TRANS_OFF);
             mprotect(at, 0x1000, PROT_READ | PROT_WRITE);
             mprotect(data_pg, 0x1000, PROT_READ | PROT_WRITE);
+            nt_body_code32(at, (uint32_t)preferred_base, L.data_rva + NT_DATA_PTRS_OFF, L.data_rva);
+            pe_sum_at(disk_sum, L.nt_body_rva, at, 0x1000);
             nt_body_code32(at, (uint32_t)(uintptr_t)m->base, L.data_rva + NT_DATA_PTRS_OFF, L.data_rva);
-            uint8_t ntb_disk[0x1000];
-            nt_body_code32(ntb_disk, (uint32_t)preferred_base, L.data_rva + NT_DATA_PTRS_OFF, L.data_rva);
-            pe_sum_at(disk_sum, L.nt_body_rva, ntb_disk, sizeof ntb_disk);
             memcpy(ptrs + 0x00, &fn_uts, sizeof fn_uts);
             memcpy(ptrs + 0x04, &fn_tpw, sizeof fn_tpw);
             memcpy(ptrs + 0x08, &fn_tpwait, sizeof fn_tpwait);
@@ -6561,11 +6584,14 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
         (void)pdata_bytes;
         if (L.reloc_rva) patch_reloc_header(m->base, reloc_bytes);
 #endif
-        uint8_t hdr_disk[0x1000];
-        memcpy(hdr_disk, m->base, sizeof hdr_disk);
-        builtin_nt(hdr_disk)->OptionalHeader.ImageBase = (PE_ULONG_PTR)preferred_base;
-        builtin_nt(hdr_disk)->OptionalHeader.CheckSum = 0;
-        pe_sum_at(disk_sum, 0, hdr_disk, sizeof hdr_disk);
+        {
+            IMAGE_NT_HEADERS_N *nt = builtin_nt(m->base);
+            PE_ULONG_PTR saved_base = nt->OptionalHeader.ImageBase;
+            nt->OptionalHeader.ImageBase = (PE_ULONG_PTR)preferred_base;
+            nt->OptionalHeader.CheckSum = 0;
+            pe_sum_at(disk_sum, 0, m->base, 0x1000);
+            nt->OptionalHeader.ImageBase = saved_base;
+        }
         disk_sum += lazy_sum;
         disk_sum = (disk_sum & 0xFFFFu) + (disk_sum >> 16);
         size_t fsize = TT_64 ? L.size : (L.data_rva ? L.data_rva : L.size);
@@ -6604,11 +6630,14 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
         if (relay_enabled()) chain_late(d);
     } else {
         free(ld_lname);
-        uint8_t hdr_disk[0x1000];
-        memcpy(hdr_disk, m->base, sizeof hdr_disk);
-        builtin_nt(hdr_disk)->OptionalHeader.ImageBase = (PE_ULONG_PTR)preferred_base;
-        builtin_nt(hdr_disk)->OptionalHeader.CheckSum = 0;
-        pe_sum_at(disk_sum, 0, hdr_disk, sizeof hdr_disk);
+        {
+            IMAGE_NT_HEADERS_N *nt = builtin_nt(m->base);
+            PE_ULONG_PTR saved_base = nt->OptionalHeader.ImageBase;
+            nt->OptionalHeader.ImageBase = (PE_ULONG_PTR)preferred_base;
+            nt->OptionalHeader.CheckSum = 0;
+            pe_sum_at(disk_sum, 0, m->base, 0x1000);
+            nt->OptionalHeader.ImageBase = saved_base;
+        }
         builtin_nt(m->base)->OptionalHeader.CheckSum = pe_checksum_finalize(disk_sum, L.size);
     }
     mprotect(m->base, 0x1000, PROT_READ);

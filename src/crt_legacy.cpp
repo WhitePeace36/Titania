@@ -1663,6 +1663,46 @@ static CDECL void tt___ExceptionPtrCopyException(void *dst, const void *obj, con
     }
     ep_release(old_s.ptr);
 }
+static void __attribute__((noinline, noclone)) ep_probe_stack(size_t need)
+{
+    volatile uint8_t pad[2048];
+    pad[0] = 0;
+    pad[sizeof pad - 1] = 0;
+    if (need > sizeof pad) ep_probe_stack(need - sizeof pad);
+    __asm__ volatile("" : "+m"(pad));
+}
+static void __attribute__((noinline, cold, noreturn))
+ep_rethrow_large_stack(ExcPtrObj *obj, void (WINAPI *re)(DWORD, DWORD, DWORD, const ULONG_PTR *))
+{
+    DWORD code, flags, nparams;
+    ULONG_PTR params[4];
+    size_t sz = obj->obj_size;
+    uintptr_t raw = (uintptr_t)__builtin_alloca(sz + 16u);
+    void *dst = (void *)((raw + 15u) & ~(uintptr_t)15u);
+    {
+        tt::UnwindUndo undo(obj, ep_release_undo);
+        code = obj->code;
+        flags = obj->flags;
+        nparams = obj->nparams;
+        memcpy(params, obj->params, sizeof params);
+        memset(dst, 0, sz);
+#ifdef __x86_64__
+        if (obj->copy_addr) {
+            if (obj->copy_vb) ((void (WINAPI *)(void *, const void *, int))obj->copy_addr)(dst, obj->obj_copy, 1);
+            else ((void (WINAPI *)(void *, const void *))obj->copy_addr)(dst, obj->obj_copy);
+        } else {
+            memcpy(dst, obj->obj_copy, sz);
+        }
+#else
+        memcpy(dst, obj->obj_copy, sz);
+#endif
+        params[1] = (ULONG_PTR)dst;
+        undo.end();
+    }
+    ep_release(obj);
+    re(code, flags, nparams, params);
+    tt_exit_process(3);
+}
 static CDECL void __attribute__((noreturn)) tt___ExceptionPtrRethrow(const void *p)
 {
     ExcPtrSlot s{};
@@ -1670,9 +1710,25 @@ static CDECL void __attribute__((noreturn)) tt___ExceptionPtrRethrow(const void 
     auto re = (void (WINAPI *)(DWORD, DWORD, DWORD, const ULONG_PTR *))tt_builtin_lookup("kernel32", "RaiseException");
     if (re && s.ptr) {
         ep_addref(s.ptr);
+        if (s.ptr->obj_copy && s.ptr->obj_size > 512u && s.ptr->obj_size <= SIZE_MAX - 16384u) {
+            bool can_stack = true;
+            if (tt_thread_has_teb()) {
+                const uintptr_t lo = TEB_FIELD(uintptr_t, TEB_DeallocationStack);
+                const uintptr_t hi = TEB_FIELD(uintptr_t, TEB_StackBase);
+                const uintptr_t here = (uintptr_t)__builtin_frame_address(0);
+                if (lo && here >= lo && here < hi && here - lo < s.ptr->obj_size + 16384u)
+                    can_stack = false;
+            } else if (s.ptr->obj_size > 65536u) {
+                can_stack = false;
+            }
+            if (can_stack) {
+                ep_probe_stack(s.ptr->obj_size + 4096u);
+                ep_rethrow_large_stack(s.ptr, re);
+            }
+        }
         DWORD code, flags, nparams;
         ULONG_PTR params[4];
-        alignas(16) uint8_t rethrow_buf[4096];
+        alignas(16) uint8_t rethrow_buf[512];
         bool need_obj_alive = false;
         {
             tt::UnwindUndo undo(s.ptr, ep_release_undo);

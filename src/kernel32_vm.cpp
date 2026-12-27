@@ -19,6 +19,8 @@ extern "C" { extern __attribute__((visibility("hidden"))) uint8_t tt_syscall_rec
 #include <linux/futex.h>
 #include <algorithm>
 #include <limits.h>
+#include <memory>
+#include <new>
 #include <link.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
@@ -6291,7 +6293,8 @@ static int get_maps_fd(void)
         const char *tm = getenv("TITANIA_VM_TEST");   /* =mapsparse (tests): the parse of older kernels */
         if (tm && !strcmp(tm, "mapsparse")) { __atomic_store_n(&maps_fd, -2, __ATOMIC_RELEASE); return -1; }
         pthread_once(&maps_atfork_once, maps_atfork);   /* before the descriptor exists: a fork in between gets the handler */
-        int nfd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC), expected = -1;
+        int nfd, expected = -1;
+        do { nfd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC); } while (nfd < 0 && errno == EINTR);
         if (nfd < 0) return -1;
         /* away from the low numbers: a program started with stdin closed would get it as fd 0, and its dup2(x, 0) or
          * _close(0) would swap it for another file */
@@ -6674,7 +6677,7 @@ static __attribute__((noinline, cold)) void trace_vp_exec(void *addr, SIZE_T sz,
     const size_t MAX_SCAN = 65536;
     uintptr_t start = (sp >= lo && sp < hi) ? sp : (hi - lo > MAX_SCAN ? hi - MAX_SCAN : lo);
     uintptr_t end = (sp >= lo && sp < hi && hi - start > MAX_SCAN) ? start + MAX_SCAN : hi;
-    const void *buf[1024 / sizeof(void *)], *prev = nullptr;
+    const void *buf[256 / sizeof(void *)], *prev = nullptr;
     const void *frame_pcs[10] = {};
     char frames[1024];
     size_t pos = 0;
@@ -6747,7 +6750,7 @@ static __attribute__((noinline, cold)) void trace_vp_exec(void *addr, SIZE_T sz,
         *base_out = base;
         return got;
     };
-    auto dump_vp_slice = [](const char *tag, uintptr_t sa, size_t want, size_t off_in_vp) {
+    auto dump_vp_slice = [](const char *tag, uintptr_t sa, size_t want, size_t off_in_vp) __attribute__((noinline, cold)) {
         uint8_t hbuf[0x280];
         if (!want) return;
         if (want > sizeof hbuf) want = sizeof hbuf;
@@ -6786,12 +6789,12 @@ static __attribute__((noinline, cold)) void trace_vp_exec(void *addr, SIZE_T sz,
     uint32_t hit = 0;
     if (npcs && __atomic_load_n(&vp_code_n, __ATOMIC_RELAXED) < 16u &&
         (hit = __atomic_fetch_add(&vp_code_n, 1u, __ATOMIC_RELAXED)) < 16u) {
-        for (int i = 0; i < npcs; i++) {
+        std::unique_ptr<unsigned char[]> code(new (std::nothrow) unsigned char[0x5C0]);
+        for (int i = 0; code && i < npcs; i++) {
             uintptr_t pc = (uintptr_t)pcs[i];
             size_t pre_want = (i == 0 && tt_debug >= 1 && hit < 8u) ? 0x580u : 0x80u;
-            unsigned char code[0x5C0];
             uintptr_t base = 0;
-            size_t got = read_code_window(pc, pre_want, 0x40u, code, sizeof code, &base);
+            size_t got = read_code_window(pc, pre_want, 0x40u, code.get(), 0x5C0u, &base);
             if (got) {
                 char nm[96];
                 tt_code_name(pcs[i], nm, sizeof nm);
@@ -6804,9 +6807,9 @@ static __attribute__((noinline, cold)) void trace_vp_exec(void *addr, SIZE_T sz,
                     tt_log("  vp code[%d] %s [-0x%zx..+0x%zx]: %s\n", i, nm, pre, post, hex);
                 } else {
                     tt_log("  vp code[%d] %s [-0x%zx..+0x%zx] (%zu bytes @%p):\n", i, nm, pre, post, got, (void *)base);
-                    for (size_t off = 0; off < got; off += 0x200u) {
-                        size_t n = got - off < 0x200u ? got - off : 0x200u;
-                        char hex[0x200 * 2 + 1];
+                    for (size_t off = 0; off < got; off += 0x40u) {
+                        size_t n = got - off < 0x40u ? got - off : 0x40u;
+                        char hex[0x40 * 2 + 1];
                         for (size_t k = 0; k < n; k++) { hex[k * 2] = hx[code[off + k] >> 4]; hex[k * 2 + 1] = hx[code[off + k] & 0xF]; }
                         hex[n * 2] = '\0';
                         tt_log("    0x%lx: %s\n", (unsigned long)(base + off), hex);
@@ -8982,7 +8985,8 @@ __attribute__((noinline)) static void grow_initial_stack(size_t n)
 /* Hide the initial Linux [stack] (MLI-1) without allocating memory. */
 static void hide_initial_host_stack(void)
 {
-    int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+    int fd;
+    do { fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
     if (fd < 0) return;
     static char sbuf[8192];
     size_t carry = 0;
@@ -9075,7 +9079,8 @@ void tt_address_space_init(const char *exe, char **argv)
     struct rlimit rl;
     if (!getrlimit(RLIMIT_AS, &rl) && rl.rlim_cur != RLIM_INFINITY) { hide_initial_host_stack(); return; }   /* reservations count against the limit */
     uintptr_t min_addr = 0x10000;
-    int fd = open("/proc/sys/vm/mmap_min_addr", O_RDONLY | O_CLOEXEC);
+    int fd;
+    do { fd = open("/proc/sys/vm/mmap_min_addr", O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
     if (fd >= 0) {
         char b[32]; ssize_t r;
         do { r = read(fd, b, sizeof b - 1); } while (r < 0 && errno == EINTR);
@@ -9094,7 +9099,7 @@ void tt_address_space_init(const char *exe, char **argv)
         mmap((void *)(VM_CORE_TOP - 0x10000), 0x10000, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
     /* the free ranges, from the kernel's list (raw reads into static memory: nothing here may map anything,
      * and the whole list is read before the first reservation changes it) */
-    fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+    do { fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
     if (fd < 0) return;
     static char buf[1 << 20];
     size_t n = 0; ssize_t r = 0;
@@ -9451,7 +9456,8 @@ void tt_vm_seal_above_user_limit(void)
 
     tt_nosuspend_enter();
     pthread_mutex_lock(&high_seal_lock);
-    int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+    int fd;
+    do { fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
     if (fd >= 0) {
         uintptr_t limit_start = user_limit + 1;
         size_t nvma = 0, carry = 0;

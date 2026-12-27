@@ -39,6 +39,8 @@
 #include <termios.h>
 #include <threads.h>
 #include <link.h>
+#include <memory>
+#include <new>
 uint8_t *tt_peb;
 int tt_debug;
 uint8_t tt_milestones_on;
@@ -3895,17 +3897,18 @@ static char *wine_cli_dos_program(const char *exe)
 bool tt_other_runtime_candidates(char cand[4][PATH_MAX])
 {
     const char *env = getenv(TT_64 ? "TITANIA32" : "TITANIA64");
-    char self[PATH_MAX];
-    ssize_t sl = readlink("/proc/self/exe", self, sizeof self - 1);
+    std::unique_ptr<char[]> self(new (std::nothrow) char[PATH_MAX]);
+    if (!self) return false;
+    ssize_t sl = readlink("/proc/self/exe", self.get(), PATH_MAX - 1);
     if (sl <= 0) return false;
     self[sl] = 0;
-    char *slash = strrchr(self, '/');
+    char *slash = strrchr(self.get(), '/');
     if (!slash) return false;
     *slash = 0;
     snprintf(cand[0], PATH_MAX, "%s", env ? env : "");
-    snprintf(cand[1], PATH_MAX, "%s/%s", self, TT_64 ? "titania32" : "titania");
-    snprintf(cand[2], PATH_MAX, "%s/../%s/titania", self, TT_64 ? "i386" : "x86_64");
-    snprintf(cand[3], PATH_MAX, "%s/../%s/titania", self, TT_64 ? "build32" : "build");
+    snprintf(cand[1], PATH_MAX, "%s/%s", self.get(), TT_64 ? "titania32" : "titania");
+    snprintf(cand[2], PATH_MAX, "%s/../%s/titania", self.get(), TT_64 ? "i386" : "x86_64");
+    snprintf(cand[3], PATH_MAX, "%s/../%s/titania", self.get(), TT_64 ? "build32" : "build");
     return true;
 }
 static void run_in_other_runtime(char **argv, const char *exe)

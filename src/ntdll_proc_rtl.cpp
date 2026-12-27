@@ -20,6 +20,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_raise.h"
 #include "util/handle_rights.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "nt_internal.h"
 #include "nt_hook_call.h"
@@ -27,6 +28,7 @@
 #include <deque>
 #include <linux/futex.h>
 #include <memory>
+#include <new>
 #include <pthread.h>
 #include <sched.h>
 #include <stdio.h>
@@ -1427,44 +1429,55 @@ static WINAPI ULONG tt_RtlAllocateWnfSerializationGroup(void)
 
 static WINAPI BOOLEAN tt_RtlEqualWnfChangeStamps(ULONG a, ULONG b) { return a == b ? TRUE : FALSE; }
 
+static NTSTATUS wnf_publish_impl(ULONG64 state_name, const void *buf, ULONG len, bool check_stamp, ULONG match_stamp)
+{
+    NTSTATUS pst = 0;
+    if (len && (!buf || !tt_probe_read_range(buf, len, &pst))) return pst ? pst : ST_INVALID_PARAMETER;
+    if (len > 4096u) return ST_BUFFER_TOO_SMALL_P;
+    uint8_t small_buf[512];
+    std::unique_ptr<uint8_t[]> heap_buf;
+    uint8_t *tmp = small_buf;
+    if (len > sizeof small_buf) {
+        heap_buf.reset(new (std::nothrow) uint8_t[len]);
+        if (!heap_buf) return ST_NO_MEMORY;
+        tmp = heap_buf.get();
+    }
+    if (len && !tt_peek_copy(tmp, buf, len)) return ST_ACCESS_VIOLATION;
+    tt::ScopedLock l(g_wnf_mu);
+    auto it = g_wnf_store.find(state_name);
+    if (check_stamp) {
+        ULONG cur_stamp = (it != g_wnf_store.end()) ? it->second.change_stamp : 0u;
+        if (cur_stamp != match_stamp) return ST_UNSUCCESSFUL;
+    }
+    if (it == g_wnf_store.end()) {
+        size_t need = sizeof(std::pair<const uint64_t, WnfStateEntry>) + 64u + len;
+        if (g_wnf_store.size() + 1u > g_wnf_store.bucket_count())
+            need += (g_wnf_store.bucket_count() * 3u + 32u) * sizeof(void *);
+        if (!tt::try_alloc_probe(need)) return ST_NO_MEMORY;
+        it = g_wnf_store.emplace(state_name, WnfStateEntry{}).first;
+        if (len) it->second.data.reserve(len);
+    } else if (len > it->second.data.capacity()) {
+        if (!tt::try_alloc_probe(len)) return ST_NO_MEMORY;
+        std::vector<uint8_t>().swap(it->second.data);
+        it->second.data.reserve(len);
+    }
+    it->second.data.assign(tmp, tmp + len);
+    it->second.change_stamp++;
+    return ST_SUCCESS;
+}
+
 static WINAPI NTSTATUS tt_RtlPublishWnfStateData(ULONG64 state_name, const void *type_id, const void *buf,
                                                  ULONG len, const void *scope)
 {
     (void)type_id; (void)scope;
-    NTSTATUS pst = 0;
-    if (len && (!buf || !tt_probe_read_range(buf, len, &pst))) return pst ? pst : ST_INVALID_PARAMETER;
-    if (len > 4096u) return ST_BUFFER_TOO_SMALL_P;
-    uint8_t tmp[4096];
-    if (len && !tt_peek_copy(tmp, buf, len)) return (NTSTATUS)0xC0000005u;
-    tt::ScopedLock l(g_wnf_mu);
-    auto it = g_wnf_store.find(state_name);
-    if (it == g_wnf_store.end()) {
-        it = g_wnf_store.emplace(state_name, WnfStateEntry{}).first;
-    }
-    it->second.change_stamp++;
-    it->second.data.assign(tmp, tmp + len);
-    return ST_SUCCESS;
+    return wnf_publish_impl(state_name, buf, len, false, 0);
 }
 
 static WINAPI NTSTATUS tt_RtlTestAndPublishWnfStateData(ULONG64 state_name, const void *type_id, const void *buf,
                                                         ULONG len, const void *scope, ULONG match_stamp)
 {
     (void)type_id; (void)scope;
-    NTSTATUS pst = 0;
-    if (len && (!buf || !tt_probe_read_range(buf, len, &pst))) return pst ? pst : ST_INVALID_PARAMETER;
-    if (len > 4096u) return ST_BUFFER_TOO_SMALL_P;
-    uint8_t tmp[4096];
-    if (len && !tt_peek_copy(tmp, buf, len)) return (NTSTATUS)0xC0000005u;
-    tt::ScopedLock l(g_wnf_mu);
-    auto it = g_wnf_store.find(state_name);
-    ULONG cur_stamp = (it != g_wnf_store.end()) ? it->second.change_stamp : 0u;
-    if (cur_stamp != match_stamp) return ST_UNSUCCESSFUL;
-    if (it == g_wnf_store.end()) {
-        it = g_wnf_store.emplace(state_name, WnfStateEntry{}).first;
-    }
-    it->second.change_stamp++;
-    it->second.data.assign(tmp, tmp + len);
-    return ST_SUCCESS;
+    return wnf_publish_impl(state_name, buf, len, true, match_stamp);
 }
 
 static WINAPI NTSTATUS tt_RtlQueryWnfStateDataWithExplicitScope(ULONG *stamp_out, ULONG64 state_name,

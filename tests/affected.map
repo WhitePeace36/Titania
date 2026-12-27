@@ -17425,3 +17425,15 @@ src/ddraw.cpp                        ^test_h21_s2_p1_gfx_1440\b
 src/wic_convert.cpp                  ^test_h21_s2_p1_gfx_1440\b
 src/nvcuda.cpp                       ^test_h21_s2_p1_gfx_1440\b
 tests/test_h21_s2_p1_gfx_1440.c      ^test_h21_s2_p1_gfx_1440\b
+src/seh32.cpp                        ^test_h21_s1_stack_1440\b
+src/ntdll.cpp                        ^test_h21_s1_stack_1440\b
+src/kernel32.cpp                     ^test_h21_s1_stack_1440\b
+src/loader.cpp                       ^test_h21_s1_stack_1440\b
+src/loader_api.cpp                   ^test_h21_s1_stack_1440\b
+src/kernel32_vm.cpp                  ^test_h21_s1_stack_1440\b
+src/file_reparse.cpp                 ^test_h21_s1_stack_1440\b
+src/crt_legacy.cpp                   ^test_h21_s1_stack_1440\b
+src/ntdll_proc_rtl.cpp               ^test_h21_s1_stack_1440\b
+src/nls.cpp                          ^test_h21_s1_stack_1440\b
+src/process.cpp                      ^test_h21_s1_stack_1440\b
+tests/test_h21_s1_stack_1440.c       ^test_h21_s1_stack_1440\b

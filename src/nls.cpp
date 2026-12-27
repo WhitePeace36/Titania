@@ -2590,19 +2590,45 @@ const DWORD alt_sort_lcids[] = { 0x10407, 0x1040E, 0x10437, 0x20804, 0x21004, 0x
                                  0x40C04, 0x41404, 0x50804, 0x51004 };
 /* EnumSystemLocalesA/W: LCID_INSTALLED 1 / LCID_SUPPORTED 2 (or 0) list the default sorts, LCID_ALTERNATE_SORTS 4
  * the alternate ones, both bits both (Win11; bug: 0 and 5/6 failed with ERROR_INVALID_FLAGS, 4 listed default sorts) */
+struct LcidSeen { DWORD *p; size_t n, cap; };
+static void lcid_seen_free(void *x)
+{
+    auto *s = (LcidSeen *)x;
+    if (!s) return;
+    free(s->p);
+    free(s);
+}
 template <class F> static BOOL enum_lcids(bool proc, DWORD flags, F fn)
 {
     if (!proc) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if ((flags & ~7u) || (flags & 3) == 3) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
-    struct C { F *fn; DWORD seen[1024]; int n; bool stop; } c = { &fn, {}, 0, false };
-    if (flags != 4) each_locale(false, true, [](const tt_nls_locale *l, void *x) -> bool {
-        C *c = (C *)x;
-        if (l->lcid == 0x1000) return true;
-        for (int i = 0; i < c->n; i++) if (c->seen[i] == l->lcid) return true;
-        if (c->n < 1024) c->seen[c->n++] = l->lcid;
-        c->stop = !(*c->fn)(l->lcid);
-        return !c->stop;
-    }, &c);
+    struct C { F *fn; LcidSeen *seen; bool stop, oom; } c = { &fn, nullptr, false, false };
+    if (flags != 4) {
+        c.seen = (LcidSeen *)calloc(1, sizeof(LcidSeen));
+        if (!c.seen) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        tt::UnwindUndo seen_u(c.seen, lcid_seen_free);
+        each_locale(false, true, [](const tt_nls_locale *l, void *x) -> bool {
+            C *c = (C *)x;
+            if (l->lcid == 0x1000) return true;
+            LcidSeen *s = c->seen;
+            for (size_t i = 0; i < s->n; i++) if (s->p[i] == l->lcid) return true;
+            if (s->n == s->cap) {
+                size_t nc = s->cap ? s->cap * 2 : 64;
+                if (nc < s->n || nc > SIZE_MAX / sizeof(DWORD)) { c->oom = true; c->stop = true; return false; }
+                DWORD *np = (DWORD *)realloc(s->p, nc * sizeof(DWORD));
+                if (!np) { c->oom = true; c->stop = true; return false; }
+                s->p = np;
+                s->cap = nc;
+            }
+            s->p[s->n++] = l->lcid;
+            c->stop = !(*c->fn)(l->lcid);
+            return !c->stop;
+        }, &c);
+        seen_u.end();
+        lcid_seen_free(c.seen);
+        c.seen = nullptr;
+        if (c.oom) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    }
     if (flags & 4) for (DWORD id : alt_sort_lcids) if (!c.stop && tt_nls_from_lcid(id)) c.stop = !fn(id);
     return TRUE;
 }
