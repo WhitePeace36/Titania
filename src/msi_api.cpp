@@ -1377,38 +1377,50 @@ static WINAPI UINT tt_MsiSummaryInfoPersist(DWORD h)
         snap = tt::try_make_shared<SummaryInfo>(*si->si);
     }
     if (!snap) return 14 /* ERROR_OUTOFMEMORY */;
-    tt::ScopedLock l(db->lock);
-    db->suminfo = std::move(snap);
-    db->suminfo_unreadable = db->suminfo->props.empty();
-    db->dirty = true;
-    if (!si->path.empty()) {
-        /* preserve all existing CFB streams, substorages, and root CLSID (e.g. .mst transforms) */
-        const ustr sum_name = u"\x0005SummaryInformation";
-        std::vector<std::pair<ustr, std::vector<uint8_t>>> out;
-        std::vector<SubStorageSpec> subs;
-        if (!db->stg.dir.empty()) {
-            for (uint32_t i : db->stg.root_children()) {
-                if (i >= db->stg.dir.size()) continue;
-                const auto &e = db->stg.dir[i];
-                if (e.type == 2) {
-                    if (e.name == sum_name) continue;
-                    std::vector<uint8_t> d;
-                    if (!db->stg.read_stream(i, d)) return E_FUNCTION_FAILED;
-                    out.push_back({ e.name, std::move(d) });
-                } else if (e.type == 1) {
-                    subs.push_back({ e.name, &db->stg, i });
+    UINT r = ERROR_SUCCESS;
+    {
+        tt::ScopedLock l(db->lock);
+        db->suminfo = std::move(snap);
+        db->suminfo_unreadable = db->suminfo->props.empty();
+        db->dirty = true;
+        if (!si->path.empty()) {
+            /* preserve all existing CFB streams, substorages, and root CLSID (e.g. .mst transforms) */
+            const ustr sum_name = u"\x0005SummaryInformation";
+            std::vector<std::pair<ustr, std::vector<uint8_t>>> out;
+            std::vector<SubStorageSpec> subs;
+            if (!db->stg.dir.empty()) {
+                for (uint32_t i : db->stg.root_children()) {
+                    if (i >= db->stg.dir.size()) continue;
+                    const auto &e = db->stg.dir[i];
+                    if (e.type == 2) {
+                        if (e.name == sum_name) continue;
+                        std::vector<uint8_t> d;
+                        if (!db->stg.read_stream(i, d)) return E_FUNCTION_FAILED;
+                        out.push_back({ e.name, std::move(d) });
+                    } else if (e.type == 1) {
+                        subs.push_back({ e.name, &db->stg, i });
+                    }
                 }
             }
+            if (db->suminfo && !db->suminfo->props.empty()) out.push_back({ sum_name, db->suminfo->save() });
+            std::vector<std::pair<ustr, const std::vector<uint8_t> *>> list;
+            for (auto &o : out) list.push_back({ o.first, &o.second });
+            const uint8_t *clsid = db->stg.dir.empty() ? db->clsid : db->stg.root_clsid();
+            cfb::VecBacking img;
+            r = storage_image(img, list, clsid, subs.empty() ? nullptr : &subs) && db->save(img) ? ERROR_SUCCESS : E_FUNCTION_FAILED;
+        } else if (db->mode == 2 || db->mode == 4) {
+            r = db->commit();   /* DIRECT/CREATEDIRECT: write now */
         }
-        if (db->suminfo && !db->suminfo->props.empty()) out.push_back({ sum_name, db->suminfo->save() });
-        std::vector<std::pair<ustr, const std::vector<uint8_t> *>> list;
-        for (auto &o : out) list.push_back({ o.first, &o.second });
-        const uint8_t *clsid = db->stg.dir.empty() ? db->clsid : db->stg.root_clsid();
-        cfb::VecBacking img;
-        return storage_image(img, list, clsid, subs.empty() ? nullptr : &subs) && db->save(img) ? ERROR_SUCCESS : E_FUNCTION_FAILED;
     }
-    if (db->mode == 2 || db->mode == 4) return db->commit();   /* DIRECT/CREATEDIRECT: write now */
-    return ERROR_SUCCESS;
+    if (r == ERROR_SUCCESS) {
+        /* Win11 26100 (S128-RP-02): persist flushes and clears the handle's in-memory properties */
+        tt::ScopedLock sl(g_suminfo_mu);
+        si->si->props.clear();
+        tt::ScopedLock bl(si_base_mu);
+        auto it = si_base_props.find(si->si.get());
+        if (it != si_base_props.end()) it->second = 0;
+    }
+    return r;
 }
 
 TT_EXPORTS("msi", msi_db,

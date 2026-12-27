@@ -5,6 +5,8 @@
  *                           tt_u16_to_utf8_strict 3x expansion, tt_u16_to_utf8, tt_utf8_to_u16)
  *   - src/util/base64.h    (tt_base64_encode, tt_base64_decode strict/lenient/trunc)
  *   - src/util/fd_io.h     (tt_read_regular_file OOM + retained-capacity safety)
+ *   - src/msi_api.cpp      (S128-OPEN-1: MsiSummaryInfoPersist clears handle props)
+ *   - src/util/sid.h       (S128-OPEN-2: reject 48-bit SID authority overflow >= 2^48)
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -227,6 +229,26 @@ int main(void)
     const size_t ber_payload   = is64 ? (40u << 20) : (12u << 20);  /* 40/12 MiB ASCII -> 80/24 MiB UTF-16 */
     const size_t b64_dec_len   = 1048572u;                          /* < 1 MiB FDecodeID limit -> 786 KiB decoded */
 
+    /* Load msi.dll upfront (used for i386 glibc-arena drain before FDecodeID OOM + Part 3 S128-OPEN-1) */
+    HMODULE hMsi = LoadLibraryA("msi.dll");
+    CHECK(hMsi != NULL, "LoadLibrary msi.dll");
+    typedef DWORD (WINAPI *pMsiCreateRecord)(UINT);
+    typedef UINT (WINAPI *pMsiRecordSetStringA)(DWORD, UINT, LPCSTR);
+    typedef UINT (WINAPI *pMsiRecordClearData)(DWORD);
+    typedef UINT (WINAPI *pMsiCloseHandle)(DWORD);
+    pMsiCreateRecord fnMsiCreateRec = hMsi ? (pMsiCreateRecord)(void *)GetProcAddress(hMsi, "MsiCreateRecord") : NULL;
+    pMsiRecordSetStringA fnMsiRecSetA = hMsi ? (pMsiRecordSetStringA)(void *)GetProcAddress(hMsi, "MsiRecordSetStringA") : NULL;
+    pMsiRecordClearData fnMsiRecClear = hMsi ? (pMsiRecordClearData)(void *)GetProcAddress(hMsi, "MsiRecordClearData") : NULL;
+    pMsiCloseHandle fnMsiClose = hMsi ? (pMsiCloseHandle)(void *)GetProcAddress(hMsi, "MsiCloseHandle") : NULL;
+    DWORD rec_drain = (!is64 && fnMsiCreateRec) ? fnMsiCreateRec(64) : 0;
+    const size_t drain_str_len = 200u << 10; /* 200 KiB ASCII -> 400 KiB host std::u16string */
+    char *drain_str = !is64 ? (char *)VirtualAlloc(NULL, drain_str_len + 1u,
+                                                   MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) : NULL;
+    if (drain_str) {
+        memset(drain_str, 'D', drain_str_len);
+        drain_str[drain_str_len] = '\0';
+    }
+
     WCHAR *big_cjk = (WCHAR *)VirtualAlloc(NULL, (size_t)cjk_oom_chars * sizeof(WCHAR),
                                            MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     char *big_ansi = (char *)VirtualAlloc(NULL, ansi_oom_len + 1u,
@@ -266,18 +288,38 @@ int main(void)
         CHECK(fnCreateDec(mod, &dec_oom, big_ber, (ASN1uint32_t)(ber_payload + 6u), NULL) == ASN1_SUCCESS && dec_oom,
               "CreateDecoder oom");
 
-        /* Drain address space under prlimit --as leaving ~4 MiB cushion */
+        /* Drain address space under prlimit --as down to <= 64 KiB holes, holding a 4 MiB cushion
+         * (plus a 256 KiB sub-cushion for tight i386 FDecodeID OOM before LoadImageW expands glibc heap). */
         void *cushion = VirtualAlloc(NULL, 4u << 20, MEM_RESERVE, PAGE_NOACCESS);
+        void *sub_cushion = !is64 ? VirtualAlloc(NULL, 256u << 10, MEM_RESERVE, PAGE_NOACCESS) : NULL;
         static void *held[1 << 16];
         size_t nheld = 0;
-        for (size_t sz = 64u << 20; sz >= (1u << 20); sz /= 2u) {
+        for (size_t sz = 64u << 20; sz >= (64u << 10); sz /= 2u) {
             while (nheld < sizeof(held) / sizeof(held[0]) &&
                    (held[nheld] = VirtualAlloc(NULL, sz, MEM_RESERVE, PAGE_NOACCESS))) {
                 nheld++;
             }
         }
-        CHECK(cushion != NULL && nheld > 0 && nheld < sizeof(held) / sizeof(held[0]),
+        CHECK(cushion != NULL && (is64 || sub_cushion != NULL) &&
+              nheld > 0 && nheld < sizeof(held) / sizeof(held[0]),
               "VA drain nheld=%u", (unsigned)nheld);
+
+        /* 2a0. On i386 (no 64 MiB VM_HEADROOM), run FDecodeID (786 KiB output) BEFORE releasing the
+         *      4 MiB cushion: first drain any >= 400 KiB free chunks sitting in host glibc's startup
+         *      arena via OOM-safe MsiRecordSetStringA(200 KiB -> 400 KiB u16), so neither glibc heap
+         *      nor kernel VA can satisfy 786 KiB regardless of ASLR/binary layout. */
+        if (!is64) {
+            if (sub_cushion) VirtualFree(sub_cushion, 0, MEM_RELEASE);
+            if (rec_drain && drain_str && fnMsiRecSetA) {
+                for (UINT di = 1; di <= 64; di++) {
+                    if (fnMsiRecSetA(rec_drain, di, drain_str) != ERROR_SUCCESS) break;
+                }
+            }
+            ULONG out_len = 0;
+            BOOL ok = fnFDecodeID(big_b64d, &out_len, big_decb);
+            CHECK(ok == FALSE, "FDecodeID 786KiB OOM must fail cleanly (ok=%d)", ok);
+            if (rec_drain && fnMsiRecClear) fnMsiRecClear(rec_drain);
+        }
         if (cushion) VirtualFree(cushion, 0, MEM_RELEASE);
 
         /* 2a. str_conv.h tt_u16_to_utf8_strict 3x expansion OOM (9 MiB > 7 MiB) -> clean fail */
@@ -313,22 +355,13 @@ int main(void)
             CHECK(hBig == NULL, "LoadImageW 10MiB OOM must return NULL");
         }
 
-        /* 2f. On i386 (no 64 MiB VM_HEADROOM), tighten remaining cushion to < 512 KiB for FDecodeID (786 KiB output) */
-        if (!is64) {
-            void *plug = VirtualAlloc(NULL, 3500u << 10, MEM_RESERVE, PAGE_NOACCESS);
-            if (plug) {
-                ULONG out_len = 0;
-                BOOL ok = fnFDecodeID(big_b64d, &out_len, big_decb);
-                CHECK(ok == FALSE, "FDecodeID 786KiB OOM must fail cleanly (ok=%d)", ok);
-                VirtualFree(plug, 0, MEM_RELEASE);
-            }
-        }
-
         for (size_t i = 0; i < nheld; i++) VirtualFree(held[i], 0, MEM_RELEASE);
         if (enc_oom) fnCloseEnc(enc_oom);
         if (dec_oom) fnCloseDec(dec_oom);
     }
 
+    if (rec_drain && fnMsiClose) fnMsiClose(rec_drain);
+    if (drain_str) VirtualFree(drain_str, 0, MEM_RELEASE);
     if (big_cjk)  VirtualFree(big_cjk,  0, MEM_RELEASE);
     if (big_ansi) VirtualFree(big_ansi, 0, MEM_RELEASE);
     if (big_bin)  VirtualFree(big_bin,  0, MEM_RELEASE);
@@ -336,6 +369,162 @@ int main(void)
     if (big_ber)  VirtualFree(big_ber,  0, MEM_RELEASE);
     if (big_b64d) VirtualFree(big_b64d, 0, MEM_RELEASE);
     if (big_decb) VirtualFree(big_decb, 0, MEM_RELEASE);
+
+    /* =====================================================================
+     * Part 3: Sweep 128 Final 2 Win11 26100 Parity Regressions
+     *         (S128-OPEN-1 MsiSummaryInfoPersist + S128-OPEN-2 SID 48-bit authority)
+     * ===================================================================== */
+    {
+        /* 3a. S128-OPEN-1: MsiSummaryInfoPersist clears handle props while fresh/reopened handles read them back */
+        if (hMsi) {
+            typedef UINT (WINAPI *pMsiOpenDatabaseW)(LPCWSTR, LPCWSTR, DWORD *);
+            typedef UINT (WINAPI *pMsiDatabaseCommit)(DWORD);
+            typedef UINT (WINAPI *pMsiGetSummaryInformationW)(DWORD, LPCWSTR, UINT, DWORD *);
+            typedef UINT (WINAPI *pMsiSummaryInfoGetPropertyCount)(DWORD, UINT *);
+            typedef UINT (WINAPI *pMsiSummaryInfoGetPropertyW)(DWORD, UINT, UINT *, INT *, FILETIME *, LPWSTR, DWORD *);
+            typedef UINT (WINAPI *pMsiSummaryInfoSetPropertyW)(DWORD, UINT, UINT, INT, FILETIME *, LPCWSTR);
+            typedef UINT (WINAPI *pMsiSummaryInfoPersist)(DWORD);
+            pMsiOpenDatabaseW fnOpenDb = (pMsiOpenDatabaseW)(void *)GetProcAddress(hMsi, "MsiOpenDatabaseW");
+            pMsiDatabaseCommit fnCommit = (pMsiDatabaseCommit)(void *)GetProcAddress(hMsi, "MsiDatabaseCommit");
+            pMsiCloseHandle fnClose = fnMsiClose;
+            pMsiGetSummaryInformationW fnGetSi = (pMsiGetSummaryInformationW)(void *)GetProcAddress(hMsi, "MsiGetSummaryInformationW");
+            pMsiSummaryInfoGetPropertyCount fnSiCnt = (pMsiSummaryInfoGetPropertyCount)(void *)GetProcAddress(hMsi, "MsiSummaryInfoGetPropertyCount");
+            pMsiSummaryInfoGetPropertyW fnSiGet = (pMsiSummaryInfoGetPropertyW)(void *)GetProcAddress(hMsi, "MsiSummaryInfoGetPropertyW");
+            pMsiSummaryInfoSetPropertyW fnSiSet = (pMsiSummaryInfoSetPropertyW)(void *)GetProcAddress(hMsi, "MsiSummaryInfoSetPropertyW");
+            pMsiSummaryInfoPersist fnSiPersist = (pMsiSummaryInfoPersist)(void *)GetProcAddress(hMsi, "MsiSummaryInfoPersist");
+            CHECK(fnOpenDb && fnCommit && fnClose && fnGetSi && fnSiCnt && fnSiGet && fnSiSet && fnSiPersist,
+                  "GetProcAddress msi summary info");
+            if (fnOpenDb && fnCommit && fnClose && fnGetSi && fnSiCnt && fnSiGet && fnSiSet && fnSiPersist) {
+                WCHAR msi_path[MAX_PATH];
+                wsprintfW(msi_path, L"%ss128_si_%lu.msi", tmp_dir, (unsigned long)pid);
+                DeleteFileW(msi_path);
+                DWORD hdb = 0, hsi = 0, hsi2 = 0, hdb2 = 0, hsi3 = 0;
+                /* MSIDBOPEN_CREATE = (LPCWSTR)3, MSIDBOPEN_READONLY = (LPCWSTR)0 */
+                CHECK(fnOpenDb(msi_path, (LPCWSTR)(ULONG_PTR)3, &hdb) == ERROR_SUCCESS && hdb, "MsiOpenDatabaseW CREATE");
+                if (hdb) {
+                    CHECK(fnGetSi(hdb, NULL, 4, &hsi) == ERROR_SUCCESS && hsi, "MsiGetSummaryInformationW");
+                    if (hsi) {
+                        CHECK(fnSiSet(hsi, 2 /* PID_TITLE */, 30 /* VT_LPSTR */, 0, NULL, L"S128Title") == ERROR_SUCCESS,
+                              "SetProperty TITLE");
+                        CHECK(fnSiSet(hsi, 14 /* PID_PAGECOUNT */, 3 /* VT_I4 */, 42, NULL, NULL) == ERROR_SUCCESS,
+                              "SetProperty PAGECOUNT");
+                        UINT cnt = 99, vt = 99;
+                        INT iv = -1;
+                        WCHAR buf[64];
+                        DWORD cch = 64;
+                        CHECK(fnSiCnt(hsi, &cnt) == ERROR_SUCCESS && cnt == 2, "before persist cnt=%u", cnt);
+                        CHECK(fnSiGet(hsi, 2, &vt, NULL, NULL, buf, &cch) == ERROR_SUCCESS &&
+                              vt == 30 && wcscmp(buf, L"S128Title") == 0, "before persist TITLE");
+                        CHECK(fnSiPersist(hsi) == ERROR_SUCCESS, "MsiSummaryInfoPersist");
+
+                        /* S128-OPEN-1: Win11 26100 clears handle props immediately after persist */
+                        cnt = 99;
+                        CHECK(fnSiCnt(hsi, &cnt) == ERROR_SUCCESS && cnt == 0,
+                              "S128-OPEN-1: after persist cnt must be 0 (got %u)", cnt);
+                        vt = 99; cch = 64; buf[0] = L'X'; buf[1] = 0;
+                        CHECK(fnSiGet(hsi, 2, &vt, NULL, NULL, buf, &cch) == ERROR_SUCCESS && vt == 0,
+                              "S128-OPEN-1: after persist TITLE vt must be VT_EMPTY (got %u)", vt);
+                        vt = 99; iv = -1;
+                        CHECK(fnSiGet(hsi, 14, &vt, &iv, NULL, NULL, NULL) == ERROR_SUCCESS && vt == 0 && iv == -1,
+                              "S128-OPEN-1: after persist PAGECOUNT vt=%u iv=%d", vt, iv);
+
+                        /* Fresh handle on same DB before commit reads back persisted props */
+                        CHECK(fnGetSi(hdb, NULL, 0, &hsi2) == ERROR_SUCCESS && hsi2, "fresh hsi2");
+                        if (hsi2) {
+                            cnt = 99; vt = 99; cch = 64; buf[0] = 0; iv = -1;
+                            CHECK(fnSiCnt(hsi2, &cnt) == ERROR_SUCCESS && cnt == 2, "fresh hsi2 cnt=%u", cnt);
+                            CHECK(fnSiGet(hsi2, 2, &vt, NULL, NULL, buf, &cch) == ERROR_SUCCESS &&
+                                  vt == 30 && wcscmp(buf, L"S128Title") == 0, "fresh hsi2 TITLE");
+                            CHECK(fnSiGet(hsi2, 14, &vt, &iv, NULL, NULL, NULL) == ERROR_SUCCESS &&
+                                  vt == 3 && iv == 42, "fresh hsi2 PAGECOUNT=%d", iv);
+                            fnClose(hsi2);
+                        }
+                        fnClose(hsi);
+                    }
+                    CHECK(fnCommit(hdb) == ERROR_SUCCESS, "MsiDatabaseCommit");
+                    fnClose(hdb);
+                }
+                /* Reopened DB after commit reads back persisted props */
+                CHECK(fnOpenDb(msi_path, (LPCWSTR)(ULONG_PTR)0, &hdb2) == ERROR_SUCCESS && hdb2, "reopen DB");
+                if (hdb2) {
+                    CHECK(fnGetSi(hdb2, NULL, 0, &hsi3) == ERROR_SUCCESS && hsi3, "reopen hsi3");
+                    if (hsi3) {
+                        UINT cnt = 99, vt = 99;
+                        INT iv = -1;
+                        WCHAR buf[64] = {0};
+                        DWORD cch = 64;
+                        CHECK(fnSiCnt(hsi3, &cnt) == ERROR_SUCCESS && cnt == 2, "reopen hsi3 cnt=%u", cnt);
+                        CHECK(fnSiGet(hsi3, 2, &vt, NULL, NULL, buf, &cch) == ERROR_SUCCESS &&
+                              vt == 30 && wcscmp(buf, L"S128Title") == 0, "reopen hsi3 TITLE");
+                        CHECK(fnSiGet(hsi3, 14, &vt, &iv, NULL, NULL, NULL) == ERROR_SUCCESS &&
+                              vt == 3 && iv == 42, "reopen hsi3 PAGECOUNT=%d", iv);
+                        fnClose(hsi3);
+                    }
+                    fnClose(hdb2);
+                }
+                /* Also verify path-opened persist clears handle and respects update budget on re-set */
+                DWORD hsi_p = 0;
+                CHECK(fnGetSi(0, msi_path, 1, &hsi_p) == ERROR_SUCCESS && hsi_p, "path-open hsi_p updates=1");
+                if (hsi_p) {
+                    CHECK(fnSiSet(hsi_p, 2, 30, 0, NULL, L"PathTitle") == ERROR_SUCCESS, "path SetProperty 1");
+                    CHECK(fnSiPersist(hsi_p) == ERROR_SUCCESS, "path Persist 1");
+                    UINT cnt = 99;
+                    CHECK(fnSiCnt(hsi_p, &cnt) == ERROR_SUCCESS && cnt == 0, "path after persist cnt=%u", cnt);
+                    CHECK(fnSiSet(hsi_p, 2, 30, 0, NULL, L"PathTitle2") == ERROR_SUCCESS, "path SetProperty 2 after clear");
+                    CHECK(fnSiSet(hsi_p, 14, 3, 7, NULL, NULL) == ERROR_FUNCTION_FAILED, "path updates=1 budget enforced after clear");
+                    CHECK(fnSiPersist(hsi_p) == ERROR_SUCCESS, "path Persist 2");
+                    fnClose(hsi_p);
+                }
+                DeleteFileW(msi_path);
+            }
+            FreeLibrary(hMsi);
+        }
+
+        /* 3b. S128-OPEN-2: ConvertStringSidToSidW/A rejects 48-bit authority overflow (>= 2^48) */
+        HMODULE hAdv = LoadLibraryA("advapi32.dll");
+        CHECK(hAdv != NULL, "LoadLibrary advapi32.dll");
+        if (hAdv) {
+            typedef BOOL (WINAPI *pConvW)(LPCWSTR, PSID *);
+            typedef BOOL (WINAPI *pConvA)(LPCSTR, PSID *);
+            typedef BOOL (WINAPI *pSidToStrW)(PSID, LPWSTR *);
+            pConvW fnConvW = (pConvW)(void *)GetProcAddress(hAdv, "ConvertStringSidToSidW");
+            pConvA fnConvA = (pConvA)(void *)GetProcAddress(hAdv, "ConvertStringSidToSidA");
+            pSidToStrW fnSidToStrW = (pSidToStrW)(void *)GetProcAddress(hAdv, "ConvertSidToStringSidW");
+            CHECK(fnConvW && fnConvA && fnSidToStrW, "GetProcAddress ConvertStringSid*");
+            if (fnConvW && fnConvA && fnSidToStrW) {
+                PSID ps = NULL;
+                /* Max valid 48-bit authority: 2^48 - 1 = 281474976710655 = 0xFFFFFFFFFFFF */
+                CHECK(fnConvW(L"S-1-281474976710655-1", &ps) == TRUE && ps != NULL,
+                      "S128-OPEN-2: max 48-bit authority accepted");
+                if (ps) {
+                    LPWSTR s = NULL;
+                    CHECK(fnSidToStrW(ps, &s) == TRUE && s && wcscmp(s, L"S-1-0xFFFFFFFFFFFF-1") == 0,
+                          "S128-OPEN-2: max 48-bit roundtrip");
+                    if (s) LocalFree(s);
+                    LocalFree(ps);
+                    ps = NULL;
+                }
+                /* 2^48 = 281474976710656 must fail with ERROR_INVALID_SID (1337), NOT saturate */
+                SetLastError(0);
+                CHECK(fnConvW(L"S-1-281474976710656-0", &ps) == FALSE &&
+                      GetLastError() == ERROR_INVALID_SID,
+                      "S128-OPEN-2: 2^48 decimal W must fail ERROR_INVALID_SID");
+                if (ps) { LocalFree(ps); ps = NULL; }
+
+                SetLastError(0);
+                CHECK(fnConvA("S-1-281474976710656-1", &ps) == FALSE &&
+                      GetLastError() == ERROR_INVALID_SID,
+                      "S128-OPEN-2: 2^48 decimal A must fail ERROR_INVALID_SID");
+                if (ps) { LocalFree(ps); ps = NULL; }
+
+                SetLastError(0);
+                CHECK(fnConvW(L"S-1-0x1000000000000-1", &ps) == FALSE &&
+                      GetLastError() == ERROR_INVALID_SID,
+                      "S128-OPEN-2: 0x1000000000000 hex W must fail ERROR_INVALID_SID");
+                if (ps) { LocalFree(ps); ps = NULL; }
+            }
+        }
+    }
 
     DeleteFileW(ico_ok);
     DeleteFileW(ico_big);

@@ -69,7 +69,7 @@ static inline std::u16string tt_sid_format_u16(const void *sid, size_t max_len =
 }
 
 inline constexpr unsigned TT_SID_PARSE_ANY_REV  = 1u << 0; /* accept any 0..255 revision (Win11 ConvertStringSidToSid) */
-inline constexpr unsigned TT_SID_PARSE_SATURATE = 1u << 1; /* saturate overflowing authority/subauth to max (Win11 wcstoul) */
+inline constexpr unsigned TT_SID_PARSE_SATURATE = 1u << 1; /* saturate overflowing subauth to max (Win11 wcstoul; 48-bit authority rejects overflow) */
 
 static inline bool tt_sid_parse_num(const char *&p, uint64_t *val, uint64_t max, bool saturate)
 {
@@ -113,7 +113,7 @@ static inline bool tt_sid_parse_prefix_a(const char *&p, uint8_t *out, int max_s
         return false;
     if (!(flags & TT_SID_PARSE_ANY_REV) && rev != 1u) return false;
     q++;
-    if (!tt_sid_parse_num(q, &auth, 0xFFFFFFFFFFFFull, sat)) return false;
+    if (!tt_sid_parse_num(q, &auth, 0xFFFFFFFFFFFFull, false)) return false;
     out[0] = (uint8_t)rev;
     out[1] = 0;
     for (int i = 0; i < 6; i++) out[2 + i] = (uint8_t)((auth >> (40 - i * 8)) & 0xFFu);
