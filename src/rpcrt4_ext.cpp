@@ -24,7 +24,6 @@
 #include <cstdlib>
 #include <errno.h>
 #include <fcntl.h>
-#include <list>
 #include <memory>
 #include <pthread.h>
 #include <string.h>

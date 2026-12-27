@@ -2310,12 +2310,12 @@ static query parse_wql(const std::string &q)
             if (!e) bad = true;
             return e;
         };
-        auto parse_primary = [&](auto &self_or, int depth) -> std::unique_ptr<expr> {
+        auto parse_primary = [&](auto &self_or) -> std::unique_ptr<expr> {
             if (tt_stack_ends(16384)) { bad = true; return nullptr; }
             ws();
             if (i < q.size() && q[i] == '(') {
                 i++;
-                auto sub = self_or(self_or, depth + 1);
+                auto sub = self_or(self_or);
                 if (!sub || bad) { bad = true; return nullptr; }
                 ws();
                 if (i >= q.size() || q[i] != ')') { bad = true; return nullptr; }
@@ -2380,23 +2380,23 @@ static query parse_wql(const std::string &q)
             }
             return c;
         };
-        auto parse_not = [&](auto &self_not, auto &self_or, int depth) -> std::unique_ptr<expr> {
+        auto parse_not = [&](auto &self_not, auto &self_or) -> std::unique_ptr<expr> {
             if (tt_stack_ends(16384)) { bad = true; return nullptr; }
             if (take_kw("NOT")) {
-                auto sub = self_not(self_not, self_or, depth + 1);
+                auto sub = self_not(self_not, self_or);
                 if (!sub || bad) { bad = true; return nullptr; }
                 auto n = new_expr();
                 if (!n) return nullptr;
                 n->kind = expr::E_NOT; n->lhs = std::move(sub);
                 return n;
             }
-            return parse_primary(self_or, depth + 1);
+            return parse_primary(self_or);
         };
-        auto parse_and = [&](auto &self_or, int depth) -> std::unique_ptr<expr> {
-            auto left = parse_not(parse_not, self_or, depth + 1);
+        auto parse_and = [&](auto &self_or) -> std::unique_ptr<expr> {
+            auto left = parse_not(parse_not, self_or);
             if (!left || bad) return nullptr;
             while (take_kw("AND")) {
-                auto right = parse_not(parse_not, self_or, depth + 1);
+                auto right = parse_not(parse_not, self_or);
                 if (!right || bad) return nullptr;
                 auto a = new_expr();
                 if (!a) return nullptr;
@@ -2405,11 +2405,11 @@ static query parse_wql(const std::string &q)
             }
             return left;
         };
-        auto parse_or_impl = [&](auto &self_or, int depth) -> std::unique_ptr<expr> {
-            auto left = parse_and(self_or, depth + 1);
+        auto parse_or_impl = [&](auto &self_or) -> std::unique_ptr<expr> {
+            auto left = parse_and(self_or);
             if (!left || bad) return nullptr;
             while (take_kw("OR")) {
-                auto right = parse_and(self_or, depth + 1);
+                auto right = parse_and(self_or);
                 if (!right || bad) return nullptr;
                 auto o = new_expr();
                 if (!o) return nullptr;
@@ -2418,7 +2418,7 @@ static query parse_wql(const std::string &q)
             }
             return left;
         };
-        r.where = parse_or_impl(parse_or_impl, 0);
+        r.where = parse_or_impl(parse_or_impl);
         if (!r.where || bad) return r;
         ws();
         if (i < q.size() && q[i] == ';') { i++; ws(); }
@@ -5212,7 +5212,7 @@ public:
         std::u16string snap(tlen, u'\0');
         memcpy(&snap[0], text, tlen * sizeof(WCHAR));
         int need = tt_utf16_to_utf8(reinterpret_cast<const WCHAR *>(snap.data()), (int)snap.size(), nullptr, 0);
-        if (need > 0 && !tt::try_alloc_probe((size_t)need + 1)) return WqlProbe::Oom;
+        if (need < 0 || (need > 0 && !tt::try_alloc_probe((size_t)need + 1))) return WqlProbe::Oom;
         utf8_out = tt_u16_to_utf8(snap);
         return WqlProbe::Ok;
     }

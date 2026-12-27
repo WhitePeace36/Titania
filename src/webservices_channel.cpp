@@ -6825,7 +6825,6 @@ HRESULT WINAPI WsReadMetadata(WS_METADATA *metadata, WS_XML_READER *reader,
                 }
             } else if (topPolicyDepth >= 0) {
                 auto add_sec = [&](uint32_t bit, ULONG scheme = 0) {
-                    if (allAltIndex == -2) return;
                     if (curPolicyAlts.empty()) { curPolicyAlts.push_back(PolAlt{}); allAltIndex = 0; }
                     size_t idx = (allAltIndex >= 0 && (size_t)allAltIndex < curPolicyAlts.size()) ? (size_t)allAltIndex : 0;
                     curPolicyAlts[idx].secMask |= bit;

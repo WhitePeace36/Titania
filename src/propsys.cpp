@@ -5113,10 +5113,25 @@ static WINAPI HRESULT tt_InitPropVariantFromStringAsVector(const WCHAR *psz, PRO
         size_t a = pos, b = semi;
         while (a < b && (psz[a] == ' ' || psz[a] == '\t')) a++;
         while (b > a && (psz[b - 1] == ' ' || psz[b - 1] == '\t')) b--;
-        if (b > a) parts.emplace_back((const char16_t *)psz + a, b - a);
+        if (b > a) {
+            if (parts.size() >= (size_t)UINT32_MAX) return E_OUTOFMEMORY_;
+            if (parts.size() == parts.capacity()) {
+                size_t next = parts.capacity() ? parts.capacity() * 2 : 16;
+                size_t vbytes = 0;
+                if (!tt::checked_mul(next, sizeof(std::u16string), &vbytes) || !tt::try_alloc_probe(vbytes))
+                    return E_OUTOFMEMORY_;
+            }
+            size_t tok_len = b - a, tok_bytes = 0;
+            if (tok_len > 7 && (!tt::checked_mul(tok_len + 1, sizeof(char16_t), &tok_bytes) || !tt::try_alloc_probe(tok_bytes)))
+                return E_OUTOFMEMORY_;
+            parts.emplace_back((const char16_t *)psz + a, tok_len);
+        }
         pos = semi + 1;
     }
     if (parts.empty()) return S_OK;
+    size_t ptr_bytes = 0;
+    if (!tt::checked_mul(parts.size(), sizeof(const WCHAR *), &ptr_bytes) || !tt::try_alloc_probe(ptr_bytes))
+        return E_OUTOFMEMORY_;
     std::vector<const WCHAR *> ptrs;
     ptrs.reserve(parts.size());
     for (auto &s : parts) ptrs.push_back((const WCHAR *)s.c_str());
@@ -6629,7 +6644,9 @@ static bool pb_subname(const WCHAR *name, const char *sfx, std::u16string &out)
     if (!tt::checked_add(len, sfx_len + 1, &total) || !tt::checked_mul(total, sizeof(char16_t), &bytes) ||
         !tt::try_alloc_probe(bytes))
         return false;
-    out.assign((const char16_t *)name, len);
+    out.clear();
+    out.reserve(len + sfx_len);
+    out.append((const char16_t *)name, len);
     for (; *sfx; sfx++) out.push_back((char16_t)(unsigned char)*sfx);
     return true;
 }

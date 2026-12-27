@@ -249,6 +249,25 @@ static void test_h20_s4_08_propsys(void)
               wcslen(sv.calpwstr.pElems[0]) == big_n,
               "InitPropVariantFromStringAsVector(70K) hr=0x%08lx", (unsigned long)hr);
         PropVariantClear(&sv);
+
+        /* Multi-token > 65536 tokens (70000 semicolon-separated tokens) */
+        const size_t ntok = 70000;
+        WCHAR *mtok = (WCHAR *)malloc((ntok * 2 + 1) * sizeof(WCHAR));
+        CHECK(mtok != NULL, "malloc 70K tokens");
+        if (mtok) {
+            for (size_t i = 0; i < ntok; i++) {
+                mtok[i * 2] = L'a';
+                mtok[i * 2 + 1] = (i + 1 < ntok) ? L';' : 0;
+            }
+            PropVariantInit(&sv);
+            hr = fnInitSV(mtok, &sv);
+            CHECK(hr == S_OK && sv.vt == (VT_VECTOR | VT_LPWSTR) && sv.calpwstr.cElems == ntok &&
+                  wcscmp(sv.calpwstr.pElems[0], L"a") == 0 && wcscmp(sv.calpwstr.pElems[ntok - 1], L"a") == 0,
+                  "InitPropVariantFromStringAsVector(70K tokens) hr=0x%08lx cnt=%lu",
+                  (unsigned long)hr, sv.vt == (VT_VECTOR | VT_LPWSTR) ? (unsigned long)sv.calpwstr.cElems : 0ul);
+            PropVariantClear(&sv);
+            free(mtok);
+        }
         free(big_s);
     }
 
