@@ -267,6 +267,57 @@ static void test_script_str_room_and_xml_push(BYTE *noacc)
         CHECK(reset(xp) == S_OK, "XMLParser::Reset");
         ((ULONG (STDMETHODCALLTYPE *)(void *))xv[2])(xp);
     }
+
+    /* (c) OOM-fallback path (SIB-UNCAP-OOM R1):
+     *     Seed XMLParser::data_ to cap = 32 MiB, exhaust remaining VA leaving ~44 MiB free
+     *     (strictly between need = 36 MiB and 2 * cap = 64 MiB), then PushData(4 MiB).
+     *     With direct basic_string::reserve(36 MiB), libstdc++ overrides to 2*cap = 64 MiB
+     *     and aborts via std::terminate(); script_try_grow swaps via a fresh string and succeeds. */
+    {
+        void *xp2 = NULL;
+        hr = CoCreateInstance(&kCLSID_XMLParser30, NULL, CLSCTX_INPROC_SERVER, &kIID_IXMLParser, &xp2);
+        CHECK(hr == S_OK && xp2 != NULL, "CoCreateInstance(XMLParser30 OOM fallback)");
+        if (xp2) {
+            typedef HRESULT (STDMETHODCALLTYPE *fn_push)(void *, const char *, ULONG, BOOL);
+            typedef HRESULT (STDMETHODCALLTYPE *fn_reset)(void *);
+            void **xv = *(void ***)xp2;
+            fn_push push = (fn_push)xv[17];
+            fn_reset reset = (fn_reset)xv[27];
+
+            const ULONG sz32 = 32u << 20;
+            const ULONG sz4  = 4u << 20;
+            char *buf32 = (char *)VirtualAlloc(NULL, sz32, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            CHECK(buf32 != NULL, "VirtualAlloc 32 MiB seed");
+            if (buf32) {
+                memset(buf32, 'A', 4096);
+                CHECK(push(xp2, buf32, sz32, FALSE) == S_OK, "PushData 32 MiB seed");
+
+                /* Reserve a 48 MiB window to release right before PushData(4 MiB), then fill rest of VA */
+                void *window = VirtualAlloc(NULL, 48u << 20, MEM_RESERVE, PAGE_NOACCESS);
+                static void *held[4096];
+                size_t nheld = 0;
+                for (size_t mb = (sizeof(void *) == 8 ? 1024u : 64u); mb >= 1u; mb /= 2u) {
+                    while (nheld < 4096 &&
+                           (held[nheld] = VirtualAlloc(NULL, mb << 20, MEM_RESERVE, PAGE_NOACCESS)) != NULL)
+                        nheld++;
+                }
+                CHECK(window != NULL && nheld > 0 && nheld < 4096,
+                      "OOM fallback VA setup window=%p nheld=%u", window, (unsigned)nheld);
+                if (window) VirtualFree(window, 0, MEM_RELEASE);
+
+                /* Now ~48 MiB VA free (< 64 MiB = 2*cap, > 4 MiB chunk + 36 MiB new_sz = 40 MiB):
+                 * PushData(4 MiB) MUST hit OOM fallback and succeed without std::terminate()! */
+                HRESULT hfb = push(xp2, buf32, sz4, FALSE);
+                CHECK(hfb == S_OK, "XMLParser::PushData OOM fallback (32M+4M in 48M free) hr=0x%08lx",
+                      (unsigned long)hfb);
+
+                while (nheld > 0) VirtualFree(held[--nheld], 0, MEM_RELEASE);
+                VirtualFree(buf32, 0, MEM_RELEASE);
+            }
+            CHECK(reset(xp2) == S_OK, "XMLParser::Reset after OOM fallback");
+            ((ULONG (STDMETHODCALLTYPE *)(void *))xv[2])(xp2);
+        }
+    }
 }
 
 /* ---- 4. SIB-UNCAP-OOM (src/msi_db.cpp): Database::table + probe_wstr/probe_astr ---- */

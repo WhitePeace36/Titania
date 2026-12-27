@@ -13513,29 +13513,43 @@ static bool script_parse_func_expr(const std::u16string &t, const std::shared_pt
 }
 
 constexpr size_t SCRIPT_APPLY_MAX = (size_t)1 << 20;  /* arguments of one call: more is "Out of stack space" */
+template <class S>
+static bool script_try_grow(S *s, size_t need, size_t max_len)
+{
+    using CharT = typename S::value_type;
+    size_t lim = std::min(max_len, s->max_size());
+    if (need > lim) return false;
+    size_t cap = s->capacity();
+    if (need <= cap) return true;
+    size_t want = (cap && cap <= lim - cap) ? std::max(need, cap * 2) : lim;
+    auto probe_ok = [](size_t n) {
+        size_t bytes = 0, probe = 0;
+        return tt::checked_mul(n, sizeof(CharT), &bytes) &&
+               tt::checked_add(bytes, (size_t)64 + sizeof(CharT), &probe) &&
+               tt::try_alloc_probe(probe);
+    };
+    if (!probe_ok(want)) {
+        if (want == need || !probe_ok(need)) return false;
+        want = need;
+    }
+    if (want / 2 < cap) {
+        /* libstdc++ basic_string::reserve(want) overrides want to 2*cap when cap < want < 2*cap;
+         * build into a fresh string so OOM fallback / cap-clamp never exceeds the probed size. */
+        S tmp;
+        tmp.reserve(want);
+        tmp.assign(*s);
+        s->swap(tmp);
+    } else {
+        s->reserve(want);
+    }
+    return true;
+}
 /* room for a text of n characters; false: Out of memory */
 static bool script_str_room(std::u16string *s, double n)
 {
     if (!(n <= (double)SCRIPT_STR_MAX)) return false;
     if (n < 65536 || n <= (double)s->capacity()) return true;
-    size_t need = (size_t)n;
-    if (need > s->max_size()) return false;
-    size_t cap = s->capacity();
-    size_t cap_lim = std::min(SCRIPT_STR_MAX, s->max_size());
-    size_t want = (cap <= cap_lim - cap) ? std::max(need, cap * 2) : cap_lim;
-    size_t bytes = 0, probe = 0;
-    if (!tt::checked_mul(want, sizeof(char16_t), &bytes) ||
-        !tt::checked_add(bytes, (size_t)64, &probe) ||
-        !tt::try_alloc_probe(probe)) {
-        if (want == need ||
-            !tt::checked_mul(need, sizeof(char16_t), &bytes) ||
-            !tt::checked_add(bytes, (size_t)64, &probe) ||
-            !tt::try_alloc_probe(probe))
-            return false;
-        want = need;
-    }
-    s->reserve(want);
-    return true;
+    return script_try_grow(s, (size_t)n, SCRIPT_STR_MAX);
 }
 /* *s += more, with room for `later` characters behind it; false: Out of memory */
 static bool script_str_add(std::u16string *s, std::u16string_view more, double later = 0)
@@ -37253,22 +37267,10 @@ public:
             if (!tt_peek_copy(chunk.data(), pData, ulChars)) return E_INVALIDARG;
             pthread_mutex_lock(&mu_);
             size_t new_sz = 0;
-            if (!tt::checked_add(data_.size(), chunk.size(), &new_sz) || new_sz > data_.max_size()) {
+            if (!tt::checked_add(data_.size(), chunk.size(), &new_sz) ||
+                !script_try_grow(&data_, new_sz, data_.max_size())) {
                 pthread_mutex_unlock(&mu_);
                 return E_OUTOFMEMORY;
-            }
-            if (new_sz > data_.capacity()) {
-                size_t cap = data_.capacity();
-                size_t want = (cap && cap <= data_.max_size() - cap) ? std::max(new_sz, cap * 2) : new_sz;
-                size_t probe2 = 0;
-                if (!tt::checked_add(want, 65u, &probe2) || !tt::try_alloc_probe(probe2)) {
-                    if (want == new_sz || !tt::checked_add(new_sz, 65u, &probe2) || !tt::try_alloc_probe(probe2)) {
-                        pthread_mutex_unlock(&mu_);
-                        return E_OUTOFMEMORY;
-                    }
-                    want = new_sz;
-                }
-                data_.reserve(want);
             }
             data_.append(chunk);
             pthread_mutex_unlock(&mu_);
