@@ -617,8 +617,10 @@ static void test_wbemdisp(void)
         BSTR nq = SysAllocString(L"SELECT * FROM __InstanceCreationEvent");
         void *esrc = NULL;
         hr = ((fn_ExecNotif)sv[21])(svc, nq, NULL, 0, NULL, &esrc);
+        CHECK(hr == (HRESULT)0x80041008L && esrc == NULL, "ExecNotificationQuery(iFlags=0) expected WBEM_E_INVALID_PARAMETER, hr=0x%08lx", (unsigned long)hr);
+        hr = ((fn_ExecNotif)sv[21])(svc, nq, NULL, 0x30 /* WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY */, NULL, &esrc);
         SysFreeString(nq);
-        CHECK(hr == S_OK && esrc != NULL, "ExecNotificationQuery hr=0x%08lx", (unsigned long)hr);
+        CHECK(hr == S_OK && esrc != NULL, "ExecNotificationQuery(0x30) hr=0x%08lx", (unsigned long)hr);
         if (esrc) {
             check_dispatch_typeinfo((IDispatch *)esrc, "SWbemEventSource");
             ((fn_RelFn)(*(void ***)esrc)[2])(esrc);
@@ -1068,8 +1070,7 @@ static void test_ole_object_common(const GUID *clsid, const char *label)
     DWORD cookie = 0;
     CHECK(((fn_Advise)v[19])(obj, &as, &cookie) == S_OK && cookie != 0, "%s Advise", label);
     void *eadv = NULL;
-    CHECK(((fn_EnumAdv)v[21])(obj, &eadv) == S_OK && eadv != NULL, "%s EnumAdvise", label);
-    if (eadv) ((fn_RelFn)(*(void ***)eadv)[2])(eadv);
+    CHECK(((fn_EnumAdv)v[21])(obj, &eadv) == E_NOTIMPL && eadv == NULL, "%s EnumAdvise", label);
     CHECK(((fn_Unadvise)v[20])(obj, cookie) == S_OK, "%s Unadvise", label);
 
     DWORD pal = 0x00010300;

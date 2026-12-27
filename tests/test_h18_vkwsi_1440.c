@@ -934,7 +934,10 @@ static void test_vulkan(void)
                                         }
                                         if (fmade == NF) {
                                             VkSwapchainPresentFenceInfoKHR pfi = { VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_KHR, NULL, NF, fences };
-                                            VkPresentInfoKHR pi = { VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, &pfi, 0x10000000u, (const VkSemaphore *)noacc, NF, scs, idxs, ress };
+                                            VkPresentInfoKHR pi_bad = { VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, &pfi, 0x10000000u, (const VkSemaphore *)noacc, NF, scs, idxs, ress };
+                                            VkResult pr_bad = pPresent(q, &pi_bad);
+                                            CHECK(pr_bad == VK_ERROR_OUT_OF_HOST_MEMORY, "R1-2 bad waitSemaphoreCount/noacc expected OUT_OF_HOST_MEMORY (-1), got %d", pr_bad);
+                                            VkPresentInfoKHR pi = { VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, &pfi, 0, NULL, NF, scs, idxs, ress };
                                             VkResult pr = pPresent(q, &pi);
                                             CHECK(pr == VK_ERROR_SURFACE_LOST_KHR, "R1-2 lost present(66) expected SURFACE_LOST, got %d", pr);
                                             CHECK(ress[65] == VK_ERROR_SURFACE_LOST_KHR, "R1-2 lost present ress[65]=%d", ress[65]);

@@ -17,7 +17,7 @@
 
 namespace {
 
-struct geo { LONG id; BYTE cls; LONG parent; WORD un, dial; char name[4], iso3[4], curr[4]; const char *english; };
+struct geo { LONG id; BYTE cls; LONG parent; WORD un, dial; char name[4], iso3[4], curr[4]; const char *english; int32_t lat_e3, lon_e3; const char *official; };
 const geo geos[] = {
 #include "nls_geo_table.inc"
 };
@@ -113,6 +113,19 @@ void currency_symbol(const geo &g, WCHAR *out, size_t n)
     memcpy(out, s, (size_t)l * sizeof(WCHAR)); out[l] = 0;
 }
 
+void fmt_coord(int32_t e3, char *a, size_t n)
+{
+    bool neg = e3 < 0;
+    uint32_t v = neg ? (uint32_t)(-(int64_t)e3) : (uint32_t)e3;
+    uint32_t whole = v / 1000u, frac = v % 1000u;
+    if (!frac) { snprintf(a, n, "%s%u", neg ? "-" : "", whole); return; }
+    char f[4];
+    snprintf(f, sizeof f, "%03u", frac);
+    int flen = 3;
+    while (flen > 0 && f[flen - 1] == '0') f[--flen] = 0;
+    snprintf(a, n, "%s%u.%s", neg ? "-" : "", whole, f);
+}
+
 /* GetGeoInfo for one entry; lang (a LANGID, 0 = the user's) matters for GEO_RFC1766 and GEO_LCID only */
 int geo_info(const geo &g, DWORD type, WCHAR *buf, int len, WORD lang, bool guest = true)
 {
@@ -120,10 +133,8 @@ int geo_info(const geo &g, DWORD type, WCHAR *buf, int len, WORD lang, bool gues
     switch (type) {
     case GEO_NATION: if (g.cls != GEOCLASS_NATION) return 0; [[fallthrough]];   /* no error: Windows sets none */
     case GEO_ID: snprintf(a, sizeof a, "%ld", (long)g.id); break;
-    case GEO_LATITUDE: case GEO_LONGITUDE:
-        /* shortcut: Windows' coordinates are known for the United States only; add others when a source exists */
-        if (g.id != 244) { tt_set_last_error(ERROR_NOT_SUPPORTED); return 0; }
-        snprintf(a, sizeof a, "%s", type == GEO_LATITUDE ? "39.45" : "-98.908"); break;
+    case GEO_LATITUDE:  fmt_coord(g.lat_e3, a, sizeof a); break;
+    case GEO_LONGITUDE: fmt_coord(g.lon_e3, a, sizeof a); break;
     case GEO_ISO2: snprintf(a, sizeof a, "%s", alpha2(g) ? g.name : "XX"); break;
     case GEO_ISO3: snprintf(a, sizeof a, "%s", g.iso3); break;
     case GEO_RFC1766: case GEO_LCID: {
@@ -135,8 +146,10 @@ int geo_info(const geo &g, DWORD type, WCHAR *buf, int len, WORD lang, bool gues
         for (char *p = a; *p; p++) if (*p >= 'A' && *p <= 'Z') *p += 32;
         break;
     }
-    /* shortcut: ICU has no official names (Windows: "Russian Federation"), so both give the friendly one */
-    case GEO_FRIENDLYNAME: case GEO_OFFICIALNAME: friendly(g, w, 128); return put(w, buf, len, guest);
+    case GEO_FRIENDLYNAME: friendly(g, w, 128); return put(w, buf, len, guest);
+    case GEO_OFFICIALNAME:
+        if (g.official) { tt_utf8_to_utf16(g.official, -1, w, 128); return put(w, buf, len, guest); }
+        friendly(g, w, 128); return put(w, buf, len, guest);
     case GEO_TIMEZONES: case GEO_OFFICIALLANGUAGES: return 0;                     /* not supported on Windows, no error */
     case GEO_ISO_UN_NUMBER: snprintf(a, sizeof a, "%03u", g.un); break;
     case GEO_PARENT: snprintf(a, sizeof a, "%ld", (long)g.parent); break;
@@ -204,6 +217,26 @@ LONG tt_geo_of_region(const char *iso2, int *dial)
     if (!g || g->cls != GEOCLASS_NATION) return 0;
     if (dial) *dial = g->dial;
     return g->id;
+}
+
+/* Iterate unique non-"XX" geo names for GEOCLASS_NATION / GEOCLASS_REGION / GEOCLASS_ALL (kernelbase_nls_ext.cpp). */
+void tt_geo_each_name(DWORD cls, bool (*fn)(const char *name, void *ctx), void *ctx)
+{
+    constexpr size_t N = sizeof(geos) / sizeof(geos[0]);
+    for (size_t i = 0; i < N; i++) {
+        const geo &g = geos[i];
+        if (cls != GEOCLASS_ALL && g.cls != cls) continue;
+        if (!strcmp(g.name, "XX")) continue;
+        bool dup = false;
+        for (size_t j = 0; j < i; j++) {
+            if ((cls == GEOCLASS_ALL || geos[j].cls == cls) && !strcmp(geos[j].name, g.name)) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) continue;
+        if (!fn(g.name, ctx)) break;
+    }
 }
 
 namespace {

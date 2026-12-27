@@ -31,11 +31,17 @@ TT_GUID(IID_IXpsPrintJobStream_,   0x7a77dc5f, 0x45d6, 0x4dff, 0x93, 0x07, 0xd8,
 TT_GUID(IID_IXpsPrintJob_,         0x5ab89b06, 0x8194, 0x425f, 0xab, 0x3b, 0xd7, 0xa9, 0x6e, 0x35, 0x01, 0x61);
 TT_GUID(IID_IXpsOMPackageTarget_,  0x219a9db0, 0x4959, 0x47d0, 0x80, 0x34, 0xb1, 0xce, 0x84, 0xf4, 0x1a, 0x4d);
 TT_GUID(IID_IXpsOMPackageWriter_,  0x4e2aa182, 0xa443, 0x42c6, 0xb4, 0x1b, 0x4f, 0x8e, 0x9d, 0xe7, 0x3f, 0xf9);
+TT_GUID(CLSID_XpsOMObjectFactory_, 0xe974d26d, 0x3d9b, 0x4d47, 0x88, 0xcc, 0x38, 0x72, 0xf2, 0xdc, 0x35, 0x85);
+TT_GUID(IID_IXpsOMObjectFactory_,  0xf9b2a685, 0xa50d, 0x4fc2, 0xb7, 0x64, 0xb5, 0x6e, 0x09, 0x3e, 0xa0, 0xca);
+TT_GUID(IID_IXpsOMObjectFactory1_, 0x0a91b617, 0xd612, 0x4181, 0xbf, 0x7c, 0xbe, 0x58, 0x24, 0xe9, 0xcc, 0x8f);
+TT_GUID(CLSID_OpcFactory_xps_,     0x6b2d6ba0, 0x9f3e, 0x4f27, 0x92, 0x0b, 0x31, 0x3c, 0xc4, 0x26, 0xa3, 0x9e);
+TT_GUID(IID_IOpcFactory_xps_,      0x6d0b4446, 0xcd73, 0x4ab3, 0x94, 0xf4, 0x8c, 0xcd, 0xf6, 0x11, 0x61, 0x54);
 
 constexpr HRESULT STG_E_INVALIDFUNCTION_ = (HRESULT)0x80030001u;
 constexpr HRESULT STG_E_ACCESSDENIED_    = (HRESULT)0x80030005u;
 constexpr HRESULT STG_E_INVALIDPOINTER_  = (HRESULT)0x80030009u;
 constexpr HRESULT STG_E_SEEKERROR_       = (HRESULT)0x80030019u;
+constexpr HRESULT STG_E_MEDIUMFULL_      = (HRESULT)0x80030070u;
 constexpr HRESULT HR_CANCELLED_          = (HRESULT)0x800704C7u; /* HRESULT_FROM_WIN32(ERROR_CANCELLED) */
 constexpr HRESULT HR_INVALID_PRINTER_    = (HRESULT)0x80070709u; /* HRESULT_FROM_WIN32(ERROR_INVALID_PRINTER_NAME) */
 constexpr HRESULT HR_INVALID_HANDLE_     = (HRESULT)0x80070006u; /* HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE) */
@@ -726,10 +732,63 @@ struct SeekableBufferStream final : tt::Com<SeekableBufferStream, IStream_> {
     }
 };
 
+struct FileStreamLock {
+    LONG            refs = 1;
+    pthread_mutex_t mu   = PTHREAD_MUTEX_INITIALIZER;
+    void add_ref() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+    void release()
+    {
+        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+            pthread_mutex_destroy(&mu);
+            delete this;
+        }
+    }
+};
+
 struct FileHandleStream final : tt::Com<FileHandleStream, IStream_> {
-    HANDLE h_file_;
-    bool   writable_;
-    FileHandleStream(HANDLE h, bool w) : h_file_(h), writable_(w) {}
+    HANDLE          h_file_;
+    bool            writable_;
+    bool            owns_handle_;
+    bool            seekable_;
+    FileStreamLock *lock_;
+    ULONGLONG       pos_;
+
+    FileHandleStream(HANDLE h, bool w, bool owns, FileStreamLock *lk, bool seekable, ULONGLONG pos)
+        : h_file_(h), writable_(w), owns_handle_(owns), seekable_(seekable), lock_(lk), pos_(pos)
+    {
+        lock_->add_ref();
+    }
+
+    ~FileHandleStream()
+    {
+        if (owns_handle_ && h_file_) {
+            auto ch = XPS_API("kernel32", CloseHandle, BOOL, HANDLE);
+            if (ch) ch(h_file_);
+        }
+        lock_->release();
+    }
+
+    static HRESULT create(HANDLE h, bool w, bool owns, IStream_ **out)
+    {
+        auto *lk = new (std::nothrow) FileStreamLock();
+        if (!lk) return E_OUTOFMEMORY;
+        bool seekable = false;
+        ULONGLONG pos = 0;
+        auto gft = XPS_API("kernel32", GetFileType, DWORD, HANDLE);
+        if (gft && gft(h) == 1u /* FILE_TYPE_DISK */) {
+            auto sfpe = XPS_API("kernel32", SetFilePointerEx, BOOL, HANDLE, LONGLONG, LONGLONG *, DWORD);
+            LONGLONG cur = 0;
+            if (sfpe && sfpe(h, 0, &cur, 1 /* FILE_CURRENT */) && cur >= 0) {
+                seekable = true;
+                pos = (ULONGLONG)cur;
+            }
+        }
+        auto *stm = new (std::nothrow) FileHandleStream(h, w, owns, lk, seekable, pos);
+        lk->release();
+        if (!stm) return E_OUTOFMEMORY;
+        *out = static_cast<IStream_ *>(stm);
+        return S_OK;
+    }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -752,13 +811,53 @@ struct FileHandleStream final : tt::Com<FileHandleStream, IStream_> {
             *pcbRead = 0;
         }
         if (writable_) return STG_E_ACCESSDENIED_;
-        if (cb > 0 && (!pv || !tt_mem_writable(pv, cb))) return STG_E_INVALIDPOINTER_;
+        if (cb == 0) return S_OK;
+        if (!pv || !tt_mem_writable(pv, cb)) return STG_E_INVALIDPOINTER_;
         auto rf = XPS_API("kernel32", ReadFile, BOOL, HANDLE, void *, DWORD, DWORD *, void *);
+        auto sfpe = XPS_API("kernel32", SetFilePointerEx, BOOL, HANDLE, LONGLONG, LONGLONG *, DWORD);
         if (!rf) return E_FAIL;
-        DWORD rd = 0;
-        if (!rf(h_file_, pv, cb, &rd, nullptr)) return hr_from_win32(tt_get_last_error());
-        if (pcbRead) *pcbRead = rd;
-        return rd == cb ? S_OK : S_FALSE;
+        constexpr ULONG kChunk = 65536u;
+        ULONG bufsz = cb < kChunk ? cb : kChunk;
+        tt::Malloc<BYTE> tmp((BYTE *)malloc(bufsz));
+        if (!tmp) return E_OUTOFMEMORY;
+        ULONG total = 0;
+        const bool is_seek = __atomic_load_n(&seekable_, __ATOMIC_ACQUIRE);
+        while (total < cb) {
+            ULONG want = (cb - total) < bufsz ? (cb - total) : bufsz;
+            DWORD rd = 0;
+            BOOL ok = FALSE;
+            HRESULT io_hr = S_OK;
+            if (is_seek) {
+                tt::ScopedLock g(lock_->mu);
+                if (pos_ > (ULONGLONG)INT64_MAX) {
+                    io_hr = STG_E_SEEKERROR_;
+                } else if (!sfpe) {
+                    io_hr = E_FAIL;
+                } else if (!sfpe(h_file_, (LONGLONG)pos_, nullptr, 0 /* FILE_BEGIN */)) {
+                    io_hr = hr_from_win32(tt_get_last_error());
+                } else {
+                    ok = rf(h_file_, tmp.get(), want, &rd, nullptr);
+                    if (!ok) io_hr = hr_from_win32(tt_get_last_error());
+                    else pos_ += rd;
+                }
+            } else {
+                ok = rf(h_file_, tmp.get(), want, &rd, nullptr);
+                if (!ok) io_hr = hr_from_win32(tt_get_last_error());
+            }
+            if (!ok) {
+                if (pcbRead) *pcbRead = total;
+                return io_hr;
+            }
+            if (rd == 0) break;
+            if (!tt_poke_copy((uint8_t *)pv + total, tmp.get(), rd)) {
+                if (pcbRead) *pcbRead = total;
+                return STG_E_INVALIDPOINTER_;
+            }
+            total += rd;
+            if (rd < want) break;
+        }
+        if (pcbRead) *pcbRead = total;
+        return total == cb ? S_OK : S_FALSE;
     }
 
     HRESULT WINAPI Write(const void *pv, ULONG cb, ULONG *pcbWritten) override
@@ -768,12 +867,51 @@ struct FileHandleStream final : tt::Com<FileHandleStream, IStream_> {
             *pcbWritten = 0;
         }
         if (!writable_) return STG_E_ACCESSDENIED_;
-        if (cb > 0 && (!pv || !tt_mem_readable(pv, cb))) return STG_E_INVALIDPOINTER_;
+        if (cb == 0) return S_OK;
+        if (!pv || !tt_mem_readable(pv, cb)) return STG_E_INVALIDPOINTER_;
         auto wf = XPS_API("kernel32", WriteFile, BOOL, HANDLE, const void *, DWORD, DWORD *, void *);
+        auto sfpe = XPS_API("kernel32", SetFilePointerEx, BOOL, HANDLE, LONGLONG, LONGLONG *, DWORD);
         if (!wf) return E_FAIL;
-        DWORD wr = 0;
-        if (!wf(h_file_, pv, cb, &wr, nullptr)) return hr_from_win32(tt_get_last_error());
-        if (pcbWritten) *pcbWritten = wr;
+        constexpr ULONG kChunk = 65536u;
+        ULONG bufsz = cb < kChunk ? cb : kChunk;
+        tt::Malloc<BYTE> tmp((BYTE *)malloc(bufsz));
+        if (!tmp) return E_OUTOFMEMORY;
+        ULONG total = 0;
+        const bool is_seek = __atomic_load_n(&seekable_, __ATOMIC_ACQUIRE);
+        while (total < cb) {
+            ULONG want = (cb - total) < bufsz ? (cb - total) : bufsz;
+            if (!tt_peek_copy(tmp.get(), (const uint8_t *)pv + total, want)) {
+                if (pcbWritten) *pcbWritten = total;
+                return STG_E_INVALIDPOINTER_;
+            }
+            DWORD wr = 0;
+            BOOL ok = FALSE;
+            HRESULT io_hr = S_OK;
+            if (is_seek) {
+                tt::ScopedLock g(lock_->mu);
+                if (pos_ > (ULONGLONG)INT64_MAX) {
+                    io_hr = STG_E_SEEKERROR_;
+                } else if (!sfpe) {
+                    io_hr = E_FAIL;
+                } else if (!sfpe(h_file_, (LONGLONG)pos_, nullptr, 0 /* FILE_BEGIN */)) {
+                    io_hr = hr_from_win32(tt_get_last_error());
+                } else {
+                    ok = wf(h_file_, tmp.get(), want, &wr, nullptr);
+                    if (!ok) io_hr = hr_from_win32(tt_get_last_error());
+                    else pos_ += wr;
+                }
+            } else {
+                ok = wf(h_file_, tmp.get(), want, &wr, nullptr);
+                if (!ok) io_hr = hr_from_win32(tt_get_last_error());
+            }
+            if (!ok) {
+                if (pcbWritten) *pcbWritten = total;
+                return io_hr;
+            }
+            total += wr;
+            if (wr < want) break;
+        }
+        if (pcbWritten) *pcbWritten = total;
         return S_OK;
     }
 
@@ -782,20 +920,117 @@ struct FileHandleStream final : tt::Com<FileHandleStream, IStream_> {
         if (plibNewPosition && !tt_mem_writable(plibNewPosition, sizeof(*plibNewPosition)))
             return STG_E_INVALIDPOINTER_;
         if (dwOrigin > 2u) return STG_E_INVALIDFUNCTION_;
+        if (!__atomic_load_n(&seekable_, __ATOMIC_ACQUIRE)) return STG_E_SEEKERROR_;
         auto sfpe = XPS_API("kernel32", SetFilePointerEx, BOOL, HANDLE, LONGLONG, LONGLONG *, DWORD);
+        auto gfse = XPS_API("kernel32", GetFileSizeEx, BOOL, HANDLE, LONGLONG *);
         if (!sfpe) return E_FAIL;
         LONGLONG np = 0;
-        if (!sfpe(h_file_, dlibMove, &np, dwOrigin)) return STG_E_SEEKERROR_;
+        {
+            tt::ScopedLock g(lock_->mu);
+            LONGLONG base = 0;
+            if (dwOrigin == 1 /* STREAM_SEEK_CUR */) {
+                if (pos_ > (ULONGLONG)INT64_MAX) return STG_E_SEEKERROR_;
+                base = (LONGLONG)pos_;
+            } else if (dwOrigin == 2 /* STREAM_SEEK_END */) {
+                if (!gfse || !gfse(h_file_, &base) || base < 0) return STG_E_SEEKERROR_;
+            }
+            LONGLONG target = 0;
+            if (__builtin_add_overflow(base, dlibMove, &target) || target < 0) return STG_E_SEEKERROR_;
+            if (!sfpe(h_file_, target, &np, 0 /* FILE_BEGIN */)) return STG_E_SEEKERROR_;
+            pos_ = (ULONGLONG)np;
+            seekable_ = true;
+        }
         if (plibNewPosition) *plibNewPosition = (ULONGLONG)np;
         return S_OK;
     }
 
-    HRESULT WINAPI SetSize(ULONGLONG) override { return E_NOTIMPL; }
-    HRESULT WINAPI CopyTo(IStream_ *, ULONGLONG, ULONGLONG *r, ULONGLONG *w) override
+    HRESULT WINAPI SetSize(ULONGLONG libNewSize) override
     {
-        if (r && tt_mem_writable(r, sizeof(*r))) *r = 0;
-        if (w && tt_mem_writable(w, sizeof(*w))) *w = 0;
-        return E_NOTIMPL;
+        if (!writable_) return STG_E_ACCESSDENIED_;
+        if (libNewSize > (ULONGLONG)INT64_MAX) return STG_E_INVALIDFUNCTION_;
+        auto sfpe = XPS_API("kernel32", SetFilePointerEx, BOOL, HANDLE, LONGLONG, LONGLONG *, DWORD);
+        auto seof = XPS_API("kernel32", SetEndOfFile, BOOL, HANDLE);
+        if (!sfpe || !seof) return E_FAIL;
+        DWORD err = 0;
+        BOOL ok = FALSE;
+        {
+            tt::ScopedLock g(lock_->mu);
+            if (!sfpe(h_file_, (LONGLONG)libNewSize, nullptr, 0 /* FILE_BEGIN */)) {
+                err = tt_get_last_error();
+            } else {
+                ok = seof(h_file_);
+                if (!ok) err = tt_get_last_error();
+                if (seekable_ && pos_ <= (ULONGLONG)INT64_MAX)
+                    (void)sfpe(h_file_, (LONGLONG)pos_, nullptr, 0 /* FILE_BEGIN */);
+            }
+        }
+        return ok ? S_OK : hr_from_win32(err);
+    }
+
+    HRESULT WINAPI CopyTo(IStream_ *pstm, ULONGLONG cb, ULONGLONG *pcbRead, ULONGLONG *pcbWritten) override
+    {
+        if (pcbRead) {
+            if (!tt_mem_writable(pcbRead, sizeof(*pcbRead))) return STG_E_INVALIDPOINTER_;
+            *pcbRead = 0;
+        }
+        if (pcbWritten) {
+            if (!tt_mem_writable(pcbWritten, sizeof(*pcbWritten))) return STG_E_INVALIDPOINTER_;
+            *pcbWritten = 0;
+        }
+        if (!pstm || !tt_probe_com_slots(pstm, {4}, false)) return STG_E_INVALIDPOINTER_;
+        if (writable_) return STG_E_ACCESSDENIED_;
+        if (cb == 0) return S_OK;
+        auto rf = XPS_API("kernel32", ReadFile, BOOL, HANDLE, void *, DWORD, DWORD *, void *);
+        auto sfpe = XPS_API("kernel32", SetFilePointerEx, BOOL, HANDLE, LONGLONG, LONGLONG *, DWORD);
+        if (!rf) return E_FAIL;
+
+        constexpr ULONG kChunk = 65536u;
+        ULONG bufsz = cb < kChunk ? (ULONG)cb : kChunk;
+        BYTE *buf = (BYTE *)tt_heap_alloc(bufsz, false);
+        if (!buf) return E_OUTOFMEMORY;
+        tt::UnwindUndo undo_buf(buf, tt_heap_free);
+
+        ULONGLONG rem = cb, total_rd = 0, total_wr = 0;
+        HRESULT hr = S_OK;
+        const bool is_seek = __atomic_load_n(&seekable_, __ATOMIC_ACQUIRE);
+        while (rem > 0) {
+            ULONG want = rem < bufsz ? (ULONG)rem : bufsz;
+            DWORD rd = 0;
+            BOOL ok = FALSE;
+            HRESULT io_hr = S_OK;
+            if (is_seek) {
+                tt::ScopedLock g(lock_->mu);
+                if (pos_ > (ULONGLONG)INT64_MAX) {
+                    io_hr = STG_E_SEEKERROR_;
+                } else if (!sfpe) {
+                    io_hr = E_FAIL;
+                } else if (!sfpe(h_file_, (LONGLONG)pos_, nullptr, 0 /* FILE_BEGIN */)) {
+                    io_hr = hr_from_win32(tt_get_last_error());
+                } else {
+                    ok = rf(h_file_, buf, want, &rd, nullptr);
+                    if (!ok) io_hr = hr_from_win32(tt_get_last_error());
+                    else pos_ += rd;
+                }
+            } else {
+                ok = rf(h_file_, buf, want, &rd, nullptr);
+                if (!ok) io_hr = hr_from_win32(tt_get_last_error());
+            }
+            if (!ok) { hr = io_hr; break; }
+            if (rd == 0) break;
+            total_rd += rd;
+            rem -= rd;
+            ULONG wr = 0;
+            HRESULT whr;
+            { tt::AppCall app; whr = pstm->Write(buf, rd, &wr); }
+            total_wr += wr;
+            if (whr < 0) { hr = whr; break; }
+            if (wr < rd) { hr = STG_E_MEDIUMFULL_; break; }
+        }
+        undo_buf.end();
+        tt_heap_free(buf);
+        if (pcbRead && !tt_poke_copy(pcbRead, &total_rd, sizeof(total_rd))) return STG_E_INVALIDPOINTER_;
+        if (pcbWritten && !tt_poke_copy(pcbWritten, &total_wr, sizeof(total_wr))) return STG_E_INVALIDPOINTER_;
+        return hr;
     }
 
     HRESULT WINAPI Commit(DWORD grfCommitFlags) override
@@ -808,7 +1043,7 @@ struct FileHandleStream final : tt::Com<FileHandleStream, IStream_> {
         return S_OK;
     }
 
-    HRESULT WINAPI Revert() override { return E_NOTIMPL; }
+    HRESULT WINAPI Revert() override { return S_OK; }
     HRESULT WINAPI LockRegion(ULONGLONG, ULONGLONG, DWORD) override { return STG_E_INVALIDFUNCTION_; }
     HRESULT WINAPI UnlockRegion(ULONGLONG, ULONGLONG, DWORD) override { return STG_E_INVALIDFUNCTION_; }
 
@@ -816,11 +1051,12 @@ struct FileHandleStream final : tt::Com<FileHandleStream, IStream_> {
     {
         (void)grfStatFlag;
         if (!pstatstg || !tt_mem_writable(pstatstg, sizeof(*pstatstg))) return STG_E_INVALIDPOINTER_;
-        memset(pstatstg, 0, sizeof(*pstatstg));
-        pstatstg->type = 2 /* STGTY_STREAM */;
+        STATSTG_xps_ st = {};
+        st.type = 2 /* STGTY_STREAM */;
         auto gfse = XPS_API("kernel32", GetFileSizeEx, BOOL, HANDLE, LONGLONG *);
         LONGLONG sz = 0;
-        if (gfse && gfse(h_file_, &sz) && sz >= 0) pstatstg->cbSize = (ULONGLONG)sz;
+        if (gfse && gfse(h_file_, &sz) && sz >= 0) st.cbSize = (ULONGLONG)sz;
+        *pstatstg = st;
         return S_OK;
     }
 
@@ -828,9 +1064,227 @@ struct FileHandleStream final : tt::Com<FileHandleStream, IStream_> {
     {
         if (!ppstm || !tt_mem_writable(ppstm, sizeof(*ppstm))) return STG_E_INVALIDPOINTER_;
         *ppstm = nullptr;
-        return E_NOTIMPL;
+        auto gcp = XPS_API("kernel32", GetCurrentProcess, HANDLE);
+        auto dh  = XPS_API("kernel32", DuplicateHandle, BOOL, HANDLE, HANDLE, HANDLE, HANDLE *, DWORD, BOOL, DWORD);
+        if (!gcp || !dh) return E_FAIL;
+        HANDLE me = gcp();
+        HANDLE dup = nullptr;
+        if (!dh(me, h_file_, me, &dup, 0, FALSE, 2u /* DUPLICATE_SAME_ACCESS */) || !dup)
+            return hr_from_win32(tt_get_last_error());
+        ULONGLONG cur_pos = 0;
+        bool cur_seekable = false;
+        {
+            tt::ScopedLock g(lock_->mu);
+            cur_pos = pos_;
+            cur_seekable = seekable_;
+        }
+        auto *cloned = new (std::nothrow) FileHandleStream(dup, writable_, true, lock_, cur_seekable, cur_pos);
+        if (!cloned) {
+            auto ch = XPS_API("kernel32", CloseHandle, BOOL, HANDLE);
+            if (ch) ch(dup);
+            return E_OUTOFMEMORY;
+        }
+        *ppstm = static_cast<IStream_ *>(cloned);
+        return S_OK;
     }
 };
+
+/* Minimal IOpcFactory slice for CreatePartUri delegation (src/opcservices.cpp). */
+struct IOpcFactory_xps_ : tt::IUnknown {
+    virtual HRESULT WINAPI CreatePackageRootUri(void **uri) = 0;
+    virtual HRESULT WINAPI CreatePartUri(const WCHAR *uri, void **part_uri) = 0;
+};
+
+/* Exact IXpsOMObjectFactory / IXpsOMObjectFactory1 vtable layout (xpsobjectmodel.h / xpsobjectmodel_1.h). */
+struct IXpsOMObjectFactory_ : tt::IUnknown {
+    virtual HRESULT WINAPI CreatePackage(void **package) = 0;
+    virtual HRESULT WINAPI CreatePackageFromFile(const WCHAR *filename, BOOL reuseObjects, void **package) = 0;
+    virtual HRESULT WINAPI CreatePackageFromStream(IStream_ *stream, BOOL reuseObjects, void **package) = 0;
+    virtual HRESULT WINAPI CreateStoryFragmentsResource(IStream_ *acquiredStream, void *partUri, void **out) = 0;
+    virtual HRESULT WINAPI CreateDocumentStructureResource(IStream_ *acquiredStream, void *partUri, void **out) = 0;
+    virtual HRESULT WINAPI CreateSignatureBlockResource(IStream_ *acquiredStream, void *partUri, void **out) = 0;
+    virtual HRESULT WINAPI CreateRemoteDictionaryResource(void *dictionary, void *partUri, void **out) = 0;
+    virtual HRESULT WINAPI CreateRemoteDictionaryResourceFromStream(IStream_ *stream, void *partUri, void *resources, void **out) = 0;
+    virtual HRESULT WINAPI CreatePartResources(void **out) = 0;
+    virtual HRESULT WINAPI CreateDocumentSequence(void *partUri, void **out) = 0;
+    virtual HRESULT WINAPI CreateDocument(void *partUri, void **out) = 0;
+    virtual HRESULT WINAPI CreatePageReference(const XPS_SIZE_ *dims, void **out) = 0;
+    virtual HRESULT WINAPI CreatePage(const XPS_SIZE_ *dims, const WCHAR *language, void *partUri, void **out) = 0;
+    virtual HRESULT WINAPI CreatePageFromStream(IStream_ *stream, void *partUri, void *resources, BOOL reuseObjects, void **out) = 0;
+    virtual HRESULT WINAPI CreateCanvas(void **out) = 0;
+    virtual HRESULT WINAPI CreateGlyphs(void *fontResource, void **out) = 0;
+    virtual HRESULT WINAPI CreatePath(void **out) = 0;
+    virtual HRESULT WINAPI CreateGeometry(void **out) = 0;
+    virtual HRESULT WINAPI CreateGeometryFigure(const void *startPoint, void **out) = 0;
+    virtual HRESULT WINAPI CreateMatrixTransform(const void *matrix, void **out) = 0;
+    virtual HRESULT WINAPI CreateSolidColorBrush(const void *color, void *colorProfile, void **out) = 0;
+    virtual HRESULT WINAPI CreateColorProfileResource(IStream_ *acquiredStream, void *partUri, void **out) = 0;
+    virtual HRESULT WINAPI CreateImageBrush(void *image, const void *viewBox, const void *viewPort, void **out) = 0;
+    virtual HRESULT WINAPI CreateVisualBrush(const void *viewBox, const void *viewPort, void **out) = 0;
+    virtual HRESULT WINAPI CreateImageResource(IStream_ *acquiredStream, int contentType, void *partUri, void **out) = 0;
+    virtual HRESULT WINAPI CreatePrintTicketResource(IStream_ *acquiredStream, void *partUri, void **out) = 0;
+    virtual HRESULT WINAPI CreateFontResource(IStream_ *acquiredStream, int fontEmbedding, void *partUri, BOOL isObf, void **out) = 0;
+    virtual HRESULT WINAPI CreateGradientStop(const void *color, void *colorProfile, float offset, void **out) = 0;
+    virtual HRESULT WINAPI CreateLinearGradientBrush(void *s1, void *s2, const void *p1, const void *p2, void **out) = 0;
+    virtual HRESULT WINAPI CreateRadialGradientBrush(void *s1, void *s2, const void *c, const void *o, const XPS_SIZE_ *r, void **out) = 0;
+    virtual HRESULT WINAPI CreateCoreProperties(void *partUri, void **out) = 0;
+    virtual HRESULT WINAPI CreateDictionary(void **out) = 0;
+    virtual HRESULT WINAPI CreatePartUriCollection(void **out) = 0;
+    virtual HRESULT WINAPI CreatePackageWriterOnFile(const WCHAR *fileName, void *sa, DWORD flags, BOOL opt, int ilv,
+                                                     void *docSeq, void *coreProps, void *thumb, void *ticket, void *discard,
+                                                     IXpsOMPackageWriter_ **out) = 0;
+    virtual HRESULT WINAPI CreatePackageWriterOnStream(ISequentialStream_ *outputStream, BOOL opt, int ilv,
+                                                       void *docSeq, void *coreProps, void *thumb, void *ticket, void *discard,
+                                                       IXpsOMPackageWriter_ **out) = 0;
+    virtual HRESULT WINAPI CreatePartUri(const WCHAR *uri, void **partUri) = 0;
+    virtual HRESULT WINAPI CreateReadOnlyStreamOnFile(const WCHAR *filename, IStream_ **stream) = 0;
+};
+
+struct IXpsOMObjectFactory1_ : IXpsOMObjectFactory_ {
+    virtual HRESULT WINAPI GetDocumentTypeFromFile(const WCHAR *filename, int *documentType) = 0;
+    virtual HRESULT WINAPI GetDocumentTypeFromStream(IStream_ *stream, int *documentType) = 0;
+    virtual HRESULT WINAPI ConvertHDPhotoToJpegXR(void *imageResource) = 0;
+    virtual HRESULT WINAPI ConvertJpegXRToHDPhoto(void *imageResource) = 0;
+    virtual HRESULT WINAPI CreatePackageWriterOnFile1(const WCHAR *fileName, void *sa, DWORD flags, BOOL opt, int ilv,
+                                                      void *docSeq, void *coreProps, void *thumb, void *ticket, void *discard,
+                                                      int docType, IXpsOMPackageWriter_ **out) = 0;
+    virtual HRESULT WINAPI CreatePackageWriterOnStream1(ISequentialStream_ *outputStream, BOOL opt, int ilv,
+                                                        void *docSeq, void *coreProps, void *thumb, void *ticket, void *discard,
+                                                        int docType, IXpsOMPackageWriter_ **out) = 0;
+    virtual HRESULT WINAPI CreatePackage1(void **package) = 0;
+    virtual HRESULT WINAPI CreatePackageFromStream1(IStream_ *stream, BOOL reuseObjects, void **package) = 0;
+    virtual HRESULT WINAPI CreatePackageFromFile1(const WCHAR *filename, BOOL reuseObjects, void **package) = 0;
+    virtual HRESULT WINAPI CreatePage1(const XPS_SIZE_ *dims, const WCHAR *language, void *partUri, void **page) = 0;
+    virtual HRESULT WINAPI CreatePageFromStream1(IStream_ *stream, void *partUri, void *resources, BOOL reuseObjects, void **page) = 0;
+    virtual HRESULT WINAPI CreateRemoteDictionaryResourceFromStream1(IStream_ *stream, void *partUri, void *resources, void **out) = 0;
+};
+
+struct XpsOMObjectFactoryObj final : tt::Com<XpsOMObjectFactoryObj, IXpsOMObjectFactory1_> {
+    static HRESULT notimpl_out(void **out)
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        return E_NOTIMPL;
+    }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        if (*piid == IID_IUnknown || *piid == IID_IXpsOMObjectFactory_ || *piid == IID_IXpsOMObjectFactory1_) {
+            AddRef();
+            *out = static_cast<IXpsOMObjectFactory1_ *>(this);
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+
+    HRESULT WINAPI CreatePackage(void **p) override { return notimpl_out(p); }
+    HRESULT WINAPI CreatePackageFromFile(const WCHAR *, BOOL, void **p) override { return notimpl_out(p); }
+    HRESULT WINAPI CreatePackageFromStream(IStream_ *, BOOL, void **p) override { return notimpl_out(p); }
+    HRESULT WINAPI CreateStoryFragmentsResource(IStream_ *, void *, void **p) override { return notimpl_out(p); }
+    HRESULT WINAPI CreateDocumentStructureResource(IStream_ *, void *, void **p) override { return notimpl_out(p); }
+    HRESULT WINAPI CreateSignatureBlockResource(IStream_ *, void *, void **p) override { return notimpl_out(p); }
+    HRESULT WINAPI CreateRemoteDictionaryResource(void *, void *, void **p) override { return notimpl_out(p); }
+    HRESULT WINAPI CreateRemoteDictionaryResourceFromStream(IStream_ *, void *, void *, void **p) override { return notimpl_out(p); }
+    HRESULT WINAPI CreatePartResources(void **p) override { return notimpl_out(p); }
+    HRESULT WINAPI CreateDocumentSequence(void *, void **p) override { return notimpl_out(p); }
+    HRESULT WINAPI CreateDocument(void *, void **p) override { return notimpl_out(p); }
+    HRESULT WINAPI CreatePageReference(const XPS_SIZE_ *, void **p) override { return notimpl_out(p); }
+    HRESULT WINAPI CreatePage(const XPS_SIZE_ *, const WCHAR *, void *, void **p) override { return notimpl_out(p); }
+    HRESULT WINAPI CreatePageFromStream(IStream_ *, void *, void *, BOOL, void **p) override { return notimpl_out(p); }
+    HRESULT WINAPI CreateCanvas(void **p) override { return notimpl_out(p); }
+    HRESULT WINAPI CreateGlyphs(void *, void **p) override { return notimpl_out(p); }
+    HRESULT WINAPI CreatePath(void **p) override { return notimpl_out(p); }
+    HRESULT WINAPI CreateGeometry(void **p) override { return notimpl_out(p); }
+    HRESULT WINAPI CreateGeometryFigure(const void *, void **p) override { return notimpl_out(p); }
+    HRESULT WINAPI CreateMatrixTransform(const void *, void **p) override { return notimpl_out(p); }
+    HRESULT WINAPI CreateSolidColorBrush(const void *, void *, void **p) override { return notimpl_out(p); }
+    HRESULT WINAPI CreateColorProfileResource(IStream_ *, void *, void **p) override { return notimpl_out(p); }
+    HRESULT WINAPI CreateImageBrush(void *, const void *, const void *, void **p) override { return notimpl_out(p); }
+    HRESULT WINAPI CreateVisualBrush(const void *, const void *, void **p) override { return notimpl_out(p); }
+    HRESULT WINAPI CreateImageResource(IStream_ *, int, void *, void **p) override { return notimpl_out(p); }
+    HRESULT WINAPI CreatePrintTicketResource(IStream_ *, void *, void **p) override { return notimpl_out(p); }
+    HRESULT WINAPI CreateFontResource(IStream_ *, int, void *, BOOL, void **p) override { return notimpl_out(p); }
+    HRESULT WINAPI CreateGradientStop(const void *, void *, float, void **p) override { return notimpl_out(p); }
+    HRESULT WINAPI CreateLinearGradientBrush(void *, void *, const void *, const void *, void **p) override { return notimpl_out(p); }
+    HRESULT WINAPI CreateRadialGradientBrush(void *, void *, const void *, const void *, const XPS_SIZE_ *, void **p) override { return notimpl_out(p); }
+    HRESULT WINAPI CreateCoreProperties(void *, void **p) override { return notimpl_out(p); }
+    HRESULT WINAPI CreateDictionary(void **p) override { return notimpl_out(p); }
+    HRESULT WINAPI CreatePartUriCollection(void **p) override { return notimpl_out(p); }
+    HRESULT WINAPI CreatePackageWriterOnFile(const WCHAR *, void *, DWORD, BOOL, int, void *, void *, void *, void *, void *, IXpsOMPackageWriter_ **p) override
+    { return notimpl_out((void **)p); }
+    HRESULT WINAPI CreatePackageWriterOnStream(ISequentialStream_ *, BOOL, int, void *, void *, void *, void *, void *, IXpsOMPackageWriter_ **p) override
+    { return notimpl_out((void **)p); }
+
+    HRESULT WINAPI CreatePartUri(const WCHAR *uri, void **partUri) override
+    {
+        if (!partUri || !tt_mem_writable(partUri, sizeof(*partUri))) return E_POINTER;
+        *partUri = nullptr;
+        if (!uri) return E_POINTER;
+        void *opc_raw = nullptr;
+        HRESULT hr = tt_com_create(CLSID_OpcFactory_xps_, IID_IOpcFactory_xps_, &opc_raw);
+        if (hr < 0 || !opc_raw) return hr < 0 ? hr : E_FAIL;
+        auto *opc = static_cast<IOpcFactory_xps_ *>(opc_raw);
+        hr = opc->CreatePartUri(uri, partUri);
+        opc->Release();
+        return hr;
+    }
+
+    HRESULT WINAPI CreateReadOnlyStreamOnFile(const WCHAR *filename, IStream_ **stream) override
+    {
+        if (!stream || !tt_mem_writable(stream, sizeof(*stream))) return E_POINTER;
+        *stream = nullptr;
+        if (!filename) return E_POINTER;
+        size_t flen = 0;
+        if (!tt_peek_len(filename, &flen)) return E_POINTER;
+        if (flen == 0) return E_INVALIDARG;
+        std::basic_string<WCHAR> path;
+        if (!tt_probe_try_resize_str(path, flen)) return E_OUTOFMEMORY;
+        if (!tt_peek_copy(path.data(), filename, flen * sizeof(WCHAR))) return E_POINTER;
+        auto cfw = XPS_API("kernel32", CreateFileW, HANDLE, const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
+        if (!cfw) return E_FAIL;
+        HANDLE hf = cfw(path.c_str(), 0x80000000u /* GENERIC_READ */, 1u /* FILE_SHARE_READ */,
+                        nullptr, 3u /* OPEN_EXISTING */, 0x80u /* FILE_ATTRIBUTE_NORMAL */, nullptr);
+        if (!hf || hf == (HANDLE)(intptr_t)-1) return hr_from_win32(tt_get_last_error());
+        HRESULT hr = FileHandleStream::create(hf, false, true, stream);
+        if (hr < 0) {
+            auto ch = XPS_API("kernel32", CloseHandle, BOOL, HANDLE);
+            if (ch) ch(hf);
+        }
+        return hr;
+    }
+
+    HRESULT WINAPI GetDocumentTypeFromFile(const WCHAR *, int *t) override
+    { if (!t || !tt_mem_writable(t, sizeof(*t))) return E_POINTER; *t = 0; return E_NOTIMPL; }
+    HRESULT WINAPI GetDocumentTypeFromStream(IStream_ *, int *t) override
+    { if (!t || !tt_mem_writable(t, sizeof(*t))) return E_POINTER; *t = 0; return E_NOTIMPL; }
+    HRESULT WINAPI ConvertHDPhotoToJpegXR(void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI ConvertJpegXRToHDPhoto(void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI CreatePackageWriterOnFile1(const WCHAR *, void *, DWORD, BOOL, int, void *, void *, void *, void *, void *, int, IXpsOMPackageWriter_ **p) override
+    { return notimpl_out((void **)p); }
+    HRESULT WINAPI CreatePackageWriterOnStream1(ISequentialStream_ *, BOOL, int, void *, void *, void *, void *, void *, int, IXpsOMPackageWriter_ **p) override
+    { return notimpl_out((void **)p); }
+    HRESULT WINAPI CreatePackage1(void **p) override { return notimpl_out(p); }
+    HRESULT WINAPI CreatePackageFromStream1(IStream_ *, BOOL, void **p) override { return notimpl_out(p); }
+    HRESULT WINAPI CreatePackageFromFile1(const WCHAR *, BOOL, void **p) override { return notimpl_out(p); }
+    HRESULT WINAPI CreatePage1(const XPS_SIZE_ *, const WCHAR *, void *, void **p) override { return notimpl_out(p); }
+    HRESULT WINAPI CreatePageFromStream1(IStream_ *, void *, void *, BOOL, void **p) override { return notimpl_out(p); }
+    HRESULT WINAPI CreateRemoteDictionaryResourceFromStream1(IStream_ *, void *, void *, void **p) override { return notimpl_out(p); }
+};
+
+static HRESULT create_xps_om_object_factory(const GUID &iid, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    auto *obj = new (std::nothrow) XpsOMObjectFactoryObj();
+    if (!obj) return E_OUTOFMEMORY;
+    HRESULT hr = obj->QueryInterface(iid, out);
+    obj->Release();
+    return hr;
+}
 
 struct StreamSenderAdapter final : tt::Com<StreamSenderAdapter, ISequentialStream_> {
     ISequentialStream_ *inner_;
@@ -1163,9 +1617,10 @@ static WINAPI HRESULT tt_CreateStreamReceiverOnFileHandle(HANDLE hFile, void **p
     *ppReceiver = nullptr;
     HRESULT hr = validate_file_handle(hFile);
     if (hr < 0) return hr;
-    auto *stm = new (std::nothrow) FileHandleStream(hFile, false);
-    if (!stm) return E_OUTOFMEMORY;
-    *ppReceiver = static_cast<IStream_ *>(stm);
+    IStream_ *stm = nullptr;
+    hr = FileHandleStream::create(hFile, false, false, &stm);
+    if (hr < 0) return hr;
+    *ppReceiver = stm;
     return S_OK;
 }
 
@@ -1175,9 +1630,10 @@ static WINAPI HRESULT tt_CreateStreamSenderOnFileHandle(HANDLE hFile, void **ppS
     *ppSender = nullptr;
     HRESULT hr = validate_file_handle(hFile);
     if (hr < 0) return hr;
-    auto *stm = new (std::nothrow) FileHandleStream(hFile, true);
-    if (!stm) return E_OUTOFMEMORY;
-    *ppSender = static_cast<IStream_ *>(stm);
+    IStream_ *stm = nullptr;
+    hr = FileHandleStream::create(hFile, true, false, &stm);
+    if (hr < 0) return hr;
+    *ppSender = stm;
     return S_OK;
 }
 
@@ -1230,3 +1686,5 @@ TT_EXPORTS("xpssvcs", xpssvcs_mod,
     TT_X(CreateStreamSenderOnFileHandle),
     TT_X(CreateStreamSenderOnIStream),
     TT_X(DDLogHelper))
+
+TT_COM_CLASS(xps_om_object_factory, CLSID_XpsOMObjectFactory_, create_xps_om_object_factory)

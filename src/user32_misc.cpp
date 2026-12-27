@@ -2137,7 +2137,10 @@ static WINAPI BOOL tt_GetWindowInfo(HWND h, void *wi)
     bool is_desk = !w && h == tt_GetDesktopWindow();
     tt_xwin_info xi = {};
     if (!w && !is_desk && !foreign(h, &xi)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
-    if (!wi || !tt_mem_writable(wi, 60)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+    if (!wi) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    if (!tt_mem_writable(wi, 60)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+    DWORD in_cb = 0;
+    memcpy(&in_cb, wi, 4);
     uint8_t *b = ((uint8_t*)wi);
     RECT wr, cr;
     DWORD style, exstyle, status;
@@ -2177,6 +2180,7 @@ static WINAPI BOOL tt_GetWindowInfo(HWND h, void *wi)
     };
     static_assert(sizeof(WINDOWINFO_) == 60, "WINDOWINFO size");
     memcpy(b + 4, (const uint8_t *)&info + 4, sizeof(info) - 4);
+    if (in_cb != 60u) tt_set_last_error(ERROR_INVALID_PARAMETER);
     return TRUE;
 }
 /* TITLEBARINFO (44 bytes): cbSize must be exactly that (Wine; ERROR_INVALID_PARAMETER), nothing written otherwise */

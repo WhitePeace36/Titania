@@ -50,6 +50,7 @@
 #include <vector>
 
 extern void tt_tz_invalidate_cache(void);
+extern void tt_geo_each_name(DWORD cls, bool (*fn)(const char *name, void *ctx), void *ctx);
 extern void tt_set_tz_override(const void *tzi_in);
 extern void tt_con_snapshot_alias_exes(std::vector<std::u16string> &out);
 extern bool tt_con_snapshot_aliases(const std::u16string &exe_lower,
@@ -3652,24 +3653,28 @@ static WINAPI void *tt_TlsGetValue2(DWORD dwTlsIndex)
 
 static WINAPI BOOL tt_EnumSystemGeoNames(DWORD geoClass, BOOL (WINAPI *cb)(WCHAR *, LPARAM), LPARAM data)
 {
-    if (!cb || !tt_code_callable((const void *)cb) ||
-        (geoClass != 16 /* GEOCLASS_NATION */ && geoClass != 14 /* GEOCLASS_REGION */ && geoClass != 0 /* GEOCLASS_ALL */)) {
+    if (!cb || !tt_code_callable((const void *)cb)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    static const char *const geos[] = {
-        "AU","BR","CA","CN","DE","ES","FR","GB","IN","IT","JP","KR","MX","NL","PL","RU","SE","TW","US"
-    };
+    if (geoClass != 16 /* GEOCLASS_NATION */ && geoClass != 14 /* GEOCLASS_REGION */ && geoClass != 0 /* GEOCLASS_ALL */) {
+        tt_set_last_error(ERROR_INVALID_FLAGS);
+        return FALSE;
+    }
     struct GeoBuf { WCHAR w[4]; };
     ::tt::GuestScratch<GeoBuf> wbuf;
     if (!wbuf) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     ::tt::UnwindUndo w_undo(wbuf.heap ? (void *)wbuf.ptr : nullptr, [](void *p) { if (p) tt_heap_free(p); });
-    for (const char *g : geos) {
-        wbuf->w[0] = (WCHAR)g[0]; wbuf->w[1] = (WCHAR)g[1]; wbuf->w[2] = 0; wbuf->w[3] = 0;
+    struct Ctx { GeoBuf *wbuf; BOOL (WINAPI *cb)(WCHAR *, LPARAM); LPARAM data; } ctx = { wbuf.get(), cb, data };
+    tt_geo_each_name(geoClass, [](const char *g, void *p) -> bool {
+        auto *c = static_cast<Ctx *>(p);
+        size_t k = 0;
+        for (; g[k] && k < 3; k++) c->wbuf->w[k] = (WCHAR)(unsigned char)g[k];
+        c->wbuf->w[k] = 0;
         BOOL cont = FALSE;
-        { ::tt::AppCall app; cont = cb(wbuf->w, data); }
-        if (!cont) break;
-    }
+        { ::tt::AppCall app; cont = c->cb(c->wbuf->w, c->data); }
+        return cont != FALSE;
+    }, &ctx);
     return TRUE;
 }
 

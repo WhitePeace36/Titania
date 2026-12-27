@@ -2440,28 +2440,28 @@ static bool apply_delta_dispatch(DELTA_FLAG_TYPE_ apply_flags,
             return false;
         }
         using fn_t = BOOL (WINAPI *)(const BYTE *, ULONG, const BYTE *, ULONG,
-                                     BYTE *, ULONG, ULONG *, DWORD, void *, void *);
+                                     BYTE **, ULONG, ULONG *, void *, ULONG, void *, void *);
         auto fn = (fn_t)tt_builtin_lookup("mspatcha", "ApplyPatchToFileByBuffers");
         if (!fn) { tt_set_last_error(ERR_INVALID_DATA_); return false; }
         if (dlen > UINT32_MAX || slen > UINT32_MAX) {
             tt_set_last_error(ERR_INVALID_DATA_);
             return false;
         }
-        ULONG need = 0;
-        fn(delta, (ULONG)dlen, src, (ULONG)slen, nullptr, 0, &need, 0, nullptr, nullptr);
-        if (!need) return false;
-        std::unique_ptr<uint8_t[], decltype(&free)> tmp((uint8_t *)malloc(need), free);
-        if (!tmp) {
-            tt_set_last_error(ERR_NOT_ENOUGH_MEM_);
-            return false;
-        }
+        BYTE *dst = nullptr;
         ULONG got = 0;
-        if (!fn(delta, (ULONG)dlen, src, (ULONG)slen, tmp.get(), need, &got, 0, nullptr, nullptr) || got > need) {
+        BOOL ok = fn(delta, (ULONG)dlen, src, (ULONG)slen, &dst, 0, &got, nullptr, 0, nullptr, nullptr);
+        auto vfree = (BOOL (WINAPI *)(void *, SIZE_T, DWORD))tt_builtin_lookup("kernel32", "VirtualFree");
+        if (!ok) {
+            DWORD err = tt_get_last_error();
+            if (dst && vfree) vfree(dst, 0, 0x8000 /* MEM_RELEASE */);
+            tt_set_last_error(err);
             out = tt::TryBuf();
             return false;
         }
         out = tt::TryBuf();
-        if (!out.append(tmp.get(), got)) {
+        bool copied = !got || (dst && out.append(dst, got));
+        if (dst && vfree) vfree(dst, 0, 0x8000 /* MEM_RELEASE */);
+        if (!copied) {
             tt_set_last_error(ERR_NOT_ENOUGH_MEM_);
             return false;
         }

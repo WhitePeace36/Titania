@@ -47,6 +47,7 @@ struct ThreadProf {
     uint64_t cycles;       /* at the start */
     uint32_t switches;     /* at the start */
     uint32_t seen;         /* at the last read (atomic): the answer once the thread is gone */
+    uint32_t seen_vol;     /* voluntary context switches at last dispatching read (atomic) */
     uint32_t refs;         /* 1 while active in g_profs + 1 per concurrent reader */
     bool count;            /* enabled with THREAD_PROFILING_FLAG_DISPATCH */
     HANDLE h;
@@ -102,24 +103,32 @@ NTSTATUS prof_thread(HANDLE h, DWORD any_of, tt::Ref &o)
     return o && !tt_rights_any(rights, any_of) ? ST_ACCESS_DENIED : 0;
 }
 
-/* how often t left the processor since its start; before: the answer when it is gone */
-uint32_t prof_switches(const tt_thread *t, uint32_t before)
+/* voluntary and non-voluntary context switches for t; false when the thread is gone or unreadable */
+bool prof_switches_split(const tt_thread *t, uint32_t *vol_out, uint32_t *invol_out)
 {
     if (t == tt_current()) {
         struct rusage r;
-        return getrusage(RUSAGE_THREAD, &r) ? before : (uint32_t)r.ru_nvcsw + (uint32_t)r.ru_nivcsw;
+        if (getrusage(RUSAGE_THREAD, &r)) return false;
+        *vol_out = (uint32_t)r.ru_nvcsw;
+        *invol_out = (uint32_t)r.ru_nivcsw;
+        return true;
     }
-    if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) return before;
+    if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) return false;
     char s[256];
     snprintf(s, sizeof s, "/proc/self/task/%d/status", (int)t->tid);
     FILE *f = fopen(s, "re");
-    if (!f) return before;
-    unsigned long long v = 0, n = 0;
+    if (!f) return false;
+    unsigned long long v = 0, nv = 0, tmp = 0;
     int got = 0;
-    while (fgets(s, sizeof s, f))
-        if (sscanf(s, "voluntary_ctxt_switches: %llu", &v) == 1 || sscanf(s, "nonvoluntary_ctxt_switches: %llu", &v) == 1) { n += v; got++; }
+    while (fgets(s, sizeof s, f)) {
+        if (sscanf(s, "voluntary_ctxt_switches: %llu", &tmp) == 1) { v = tmp; got |= 1; }
+        else if (sscanf(s, "nonvoluntary_ctxt_switches: %llu", &tmp) == 1) { nv = tmp; got |= 2; }
+    }
     fclose(f);
-    return got == 2 ? (uint32_t)n : before;
+    if (got != 3) return false;
+    *vol_out = (uint32_t)v;
+    *invol_out = (uint32_t)nv;
+    return true;
 }
 
 WINAPI NTSTATUS tt_RtlEnableThreadProfiling(HANDLE thread, ULONG flags, ULONG64 counters, HANDLE *out)
@@ -141,7 +150,13 @@ WINAPI NTSTATUS tt_RtlEnableThreadProfiling(HANDLE thread, ULONG flags, ULONG64 
     if (!s) return ST_NO_MEMORY;
     tt_thread_ref(me);
     s->t = me; s->refs = 1; s->count = flags & 1;
-    if (s->count) s->switches = s->seen = prof_switches(me, 0);
+    if (s->count) {
+        uint32_t v = 0, nv = 0;
+        if (prof_switches_split(me, &v, &nv)) {
+            s->switches = s->seen = v + nv;
+            s->seen_vol = v;
+        }
+    }
     s->cycles = tt_thread_cycles(me);
     HANDLE h;
     {
@@ -169,16 +184,24 @@ WINAPI NTSTATUS tt_RtlDisableThreadProfiling(HANDLE h)
 {
     if (!h) return ST_ACCESS_VIOLATION;
     ThreadProf *s = nullptr;
+    bool already_disabled = false;
     {
         tt::ScopedLock l(g_prof_lock);
         auto it = g_prof_handles.find(h);
-        if (it == g_prof_handles.end())
-            return h == prof_last ? ST_ALREADY_DISABLED : ST_INVALID_HANDLE;
-        s = it->second;
-        /* the second time, also when the value names something else meanwhile */
-        if (h == prof_last && s->t != tt_current()) return ST_ALREADY_DISABLED;
-        g_prof_handles.erase(it);
-        g_profs.erase(s->t);
+        if (it == g_prof_handles.end()) {
+            already_disabled = (h == prof_last);
+        } else {
+            s = it->second;
+            /* the second time, also when the value names something else meanwhile */
+            if (h == prof_last && s->t != tt_current()) return ST_ALREADY_DISABLED;
+            g_prof_handles.erase(it);
+            g_profs.erase(s->t);
+        }
+    }
+    if (!s) {
+        if (already_disabled) return ST_ALREADY_DISABLED;
+        /* Windows' profiling handle is a user-mode pointer; unmapped addresses return STATUS_ACCESS_VIOLATION (998). */
+        return tt_mem_readable(h, 1) ? ST_INVALID_HANDLE : ST_ACCESS_VIOLATION;
     }
     if (s->t == tt_current()) prof_last = h;
     prof_unref(s);
@@ -217,17 +240,38 @@ WINAPI NTSTATUS tt_RtlReadThreadProfilingData(HANDLE h, ULONG flags, PERF_DATA *
     ThreadProf *s = prof_ref(h);
     if (!s) return ST_INVALID_HANDLE;
     const uint64_t now = tt_thread_cycles(s->t), cycles = now > s->cycles ? now - s->cycles : 0;
-    /* shortcut: WaitReasonBitMap is always 0, Windows sets the bit of each wait since the last read; needs a note in every wait */
-    const uint32_t some[5] = { 0, 0, (uint32_t)cycles, (uint32_t)(cycles >> 32), 0 };   /* WaitReasonBitMap, CycleTime, RetryCount */
+    uint64_t wait_bits = 0;
+    uint32_t ctx_switches = 0;
+    if ((flags & 1) && s->count) {   /* READ_THREAD_PROFILING_FLAG_DISPATCHING */
+        uint32_t v = 0, nv = 0;
+        uint32_t total = __atomic_load_n(&s->seen, __ATOMIC_RELAXED);
+        if (prof_switches_split(s->t, &v, &nv)) {
+            total = v + nv;
+            __atomic_store_n(&s->seen, total, __ATOMIC_RELAXED);
+            if (__atomic_load_n(&s->t->susp_in, __ATOMIC_RELAXED) || __atomic_load_n(&s->t->susp_count, __ATOMIC_RELAXED) > 0)
+                wait_bits |= 1ull << 5;    /* Suspended */
+            if (__atomic_load_n(&s->t->msg_waiting, __ATOMIC_RELAXED))
+                wait_bits |= 1ull << 13;   /* WrUserRequest */
+            if (__atomic_load_n(&s->t->wait_q, __ATOMIC_RELAXED))
+                wait_bits |= 1ull << 6;    /* UserRequest */
+            else if (__atomic_load_n(&s->t->wake_sleeping, __ATOMIC_RELAXED))
+                wait_bits |= 1ull << 4;    /* DelayExecution */
+            if (__atomic_load_n(&s->t->sock_wait, __ATOMIC_RELAXED) || (__atomic_load_n(&s->t->sio, __ATOMIC_RELAXED) & 3u) == 1u)
+                wait_bits |= 1ull << 0;    /* Executive */
+            uint32_t prev_vol = __atomic_load_n(&s->seen_vol, __ATOMIC_RELAXED);
+            while ((int32_t)(v - prev_vol) > 0) {
+                if (__atomic_compare_exchange_n(&s->seen_vol, &prev_vol, v, true, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                    if (!wait_bits) wait_bits |= 1ull << 4;   /* DelayExecution: voluntary wait since last read */
+                    break;
+                }
+            }
+        }
+        ctx_switches = total - s->switches;
+    }
+    const uint32_t some[5] = { (uint32_t)wait_bits, (uint32_t)(wait_bits >> 32), (uint32_t)cycles, (uint32_t)(cycles >> 32), 0 };   /* WaitReasonBitMap, CycleTime, RetryCount */
     bool ok = tt_poke_copy(&d->WaitReasonBitMap, some, sizeof some);
     if (flags & 1) {   /* READ_THREAD_PROFILING_FLAG_DISPATCHING */
-        uint32_t n = 0;
-        if (s->count) {
-            n = prof_switches(s->t, __atomic_load_n(&s->seen, __ATOMIC_RELAXED));
-            __atomic_store_n(&s->seen, n, __ATOMIC_RELAXED);
-            n -= s->switches;
-        }
-        ok = ok && tt_poke(&d->ContextSwitchCount, (DWORD)n);
+        ok = ok && tt_poke(&d->ContextSwitchCount, (DWORD)ctx_switches);
     }
     if (flags & 2) {   /* READ_THREAD_PROFILING_FLAG_HARDWARE_COUNTERS: none without a driver, whatever was asked for */
         const uint8_t none = 0;

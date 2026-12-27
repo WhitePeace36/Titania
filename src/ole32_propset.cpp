@@ -256,6 +256,7 @@ HRESULT pv_clear(PV *p, int depth)
     if (depth > PV_MAX_DEPTH) return cfb::STG_E_INVALIDPARAMETER;
     if (!tt_mem_writable(p, sizeof(PV))) return E_POINTER;
     USHORT vt = p->vt;
+    if (vt == 0xFFFF /* VT_ILLEGAL */) { memset(p, 0, sizeof *p); return S_OK; }
     if (!pv_type_ok(vt)) { memset(p, 0, sizeof *p); return cfb::STG_E_INVALIDPARAMETER; }
     if (vt == (VT_VECTOR | VT_VARIANT) && depth == 0 && !pv_depth_ok(p, 0))
         return cfb::STG_E_INVALIDPARAMETER;   /* cyclic / over-deep vector: do not free potentially-cyclic storage */

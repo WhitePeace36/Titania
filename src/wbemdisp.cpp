@@ -2885,7 +2885,7 @@ public:
             DispBstr q(dp, 0, true), lang(dp, 1);
             if (!q.ok || !lang.ok) return DISP_E_TYPEMISMATCH;
             ISWbemEventSource *es = nullptr;
-            HRESULT hr = ExecNotificationQuery(q, lang, disp_arg_long(dp, 2, WBEM_FLAG_RETURN_IMMEDIATELY), disp_arg_disp(dp, 3), &es);
+            HRESULT hr = ExecNotificationQuery(q, lang, disp_arg_long(dp, 2, WBEM_FLAG_RETURN_IMMEDIATELY | WBEM_FLAG_FORWARD_ONLY), disp_arg_disp(dp, 3), &es);
             if (SUCCEEDED(hr)) set_result_disp(res, es);
             return hr;
         }
