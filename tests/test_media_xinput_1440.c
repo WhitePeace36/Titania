@@ -250,7 +250,7 @@ static int test_xin_hidden(const char *pad_dir)
     CHECK(pGetState != NULL, "XInputGetState");
     if (!pGetState) return 1;
 
-    /* Wait for synthetic pad (054c:0ce6) with BTN_SOUTH held to appear */
+    /* Wait for synthetic Xbox 360 pad (045e:028e) with BTN_SOUTH held to appear */
     XINPUT_STATE xs = {};
     BOOL up = FALSE;
     for (int i = 0; i < 200; i++) {
@@ -322,7 +322,7 @@ static int test_xin_hidden(const char *pad_dir)
     Sleep(30);
 
     /* Hide pad via Steam Input filter env var: verify immediate env-stale refresh on XUSB GET_STATE! */
-    CHECK(SetEnvironmentVariableA("SDL_GAMECONTROLLER_IGNORE_DEVICES", "0x054c/0x0ce6"), "set ignore env");
+    CHECK(SetEnvironmentVariableA("SDL_GAMECONTROLLER_IGNORE_DEVICES", "0x045e/0x028e"), "set ignore env");
     SetLastError(0);
     BOOL ok_imm = DeviceIoControl(hx, T_IOCTL_XUSB_GET_STATE, get_in, 3, state_out, 29, &nr, NULL);
     DWORD gle_imm = GetLastError();

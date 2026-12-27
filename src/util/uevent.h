@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <initializer_list>
 #include <linux/netlink.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -22,15 +23,20 @@ static inline int tt_uevent_open()
 static inline unsigned tt_uevent_read(int *fd, std::initializer_list<const char *> subsystems)
 {
     unsigned hit = 0;
-    char buf[4096];
+    char sbuf[1024];
+    char *hbuf = (char *)malloc(4096);
+    char *buf = hbuf ? hbuf : sbuf;
+    const size_t cap = hbuf ? 4096u : sizeof sbuf;
     for (;;) {
-        ssize_t n = recv(*fd, buf, sizeof buf - 1, MSG_DONTWAIT);
+        ssize_t n = recv(*fd, buf, cap - 1, MSG_DONTWAIT);
         if (n < 0 && errno == EINTR) continue;
         if (n < 0 && errno == ENOBUFS) { hit = ~0u; continue; }
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return hit;
-        if (n <= 0) { close(*fd); *fd = -1; return hit; }
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+        if (n <= 0) { close(*fd); *fd = -1; break; }
         buf[n] = 0;
         for (const char *kv = buf; kv < buf + n; kv += strlen(kv) + 1)
             for (size_t i = 0; i < subsystems.size(); i++) if (!strcmp(kv, subsystems.begin()[i])) hit |= 1u << i;
     }
+    free(hbuf);
+    return hit;
 }

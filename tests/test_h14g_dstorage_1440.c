@@ -385,11 +385,38 @@ static void test_dstorage(void)
     CHECK(hr == S_OK && fac != NULL, "DStorageGetFactory hr=0x%08lx", (unsigned long)hr);
     if (!fac) return;
 
-    /* H14G-1 (P0): uncapped capacity must return E_OUTOFMEMORY without aborting */
+    /* H14G-1 (P0): zero rejected, >1M uncapped capacity succeeds (ab4daee7b), huge overflow fails cleanly without aborting */
     {
+        const HRESULT E_DS_INDEX_BOUND_ = (HRESULT)0x89240016u;
         IDStorageStatusArray_ *sa = (IDStorageStatusArray_ *)(uintptr_t)0x1234;
+        hr = fac->lpVtbl->CreateStatusArray(fac, 0, "zero", &IID_IDStorageStatusArray_, (void **)&sa);
+        CHECK(hr == E_INVALIDARG && sa == NULL, "H14G-1 CreateStatusArray(0) hr=0x%08lx sa=%p", (unsigned long)hr, sa);
+
+        const UINT32 uncapped = (1u << 20) + 1u;
+        hr = fac->lpVtbl->CreateStatusArray(fac, uncapped, "uncapped", &IID_IDStorageStatusArray_, (void **)&sa);
+        CHECK(hr == S_OK && sa != NULL, "H14G-1 CreateStatusArray(>1M) hr=0x%08lx", (unsigned long)hr);
+        if (sa) {
+            CHECK(sa->lpVtbl->IsComplete(sa, uncapped - 1u) == TRUE, "H14G-1 IsComplete(last)");
+            CHECK(sa->lpVtbl->GetHResult(sa, uncapped - 1u) == S_OK, "H14G-1 GetHResult(last)");
+            CHECK(sa->lpVtbl->GetHResult(sa, uncapped) == E_DS_INDEX_BOUND_, "H14G-1 GetHResult(oob)");
+            sa->lpVtbl->Release(sa);
+            sa = NULL;
+        }
+
+        sa = (IDStorageStatusArray_ *)(uintptr_t)0x1234;
         hr = fac->lpVtbl->CreateStatusArray(fac, 0x40000000u, "oom", &IID_IDStorageStatusArray_, (void **)&sa);
-        CHECK(hr == E_OUTOFMEMORY && sa == NULL, "H14G-1 CreateStatusArray(0x40000000) hr=0x%08lx sa=%p", (unsigned long)hr, sa);
+        if (sizeof(void *) == 4) {
+            CHECK(hr == E_OUTOFMEMORY && sa == NULL, "H14G-1 i386 CreateStatusArray(0x40000000) hr=0x%08lx sa=%p", (unsigned long)hr, sa);
+        } else {
+            CHECK((hr == S_OK && sa != NULL) || (hr == E_OUTOFMEMORY && sa == NULL),
+                  "H14G-1 x64 CreateStatusArray(0x40000000) hr=0x%08lx sa=%p", (unsigned long)hr, sa);
+            if (sa) {
+                CHECK(sa->lpVtbl->GetHResult(sa, 0x3FFFFFFFu) == S_OK, "H14G-1 huge GetHResult(last)");
+                CHECK(sa->lpVtbl->GetHResult(sa, 0x40000000u) == E_DS_INDEX_BOUND_, "H14G-1 huge GetHResult(oob)");
+                sa->lpVtbl->Release(sa);
+                sa = NULL;
+            }
+        }
 
         hr = fac->lpVtbl->CreateStatusArray(fac, 4, "ok", &IID_IDStorageStatusArray_, (void **)&sa);
         CHECK(hr == S_OK && sa != NULL, "H14G-1 CreateStatusArray(4) hr=0x%08lx", (unsigned long)hr);

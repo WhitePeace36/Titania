@@ -1249,7 +1249,6 @@ static WINAPI BOOL tt_GetPrivateProfileStructW(LPCWSTR sec, LPCWSTR key, void *d
         tt_set_last_error(ERROR_NOACCESS); return FALSE;
     }
     if ((uint64_t)size > (UINT32_MAX - 4ull) / 2ull) { tt_set_last_error(ERROR_BAD_LENGTH); return FALSE; }
-    if (size && !tt_mem_writable(data, size)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     uint64_t need_chars = (uint64_t)size * 2ull + 2ull;
     DWORD cap = (DWORD)(need_chars + 2ull);
     tt_set_last_error(0);
@@ -1257,6 +1256,7 @@ static WINAPI BOOL tt_GetPrivateProfileStructW(LPCWSTR sec, LPCWSTR key, void *d
     if (tt_get_last_error() == ERROR_FILE_NOT_FOUND || (uint64_t)n != need_chars || out.size() < need_chars) {
         tt_set_last_error(ERROR_BAD_LENGTH); return FALSE;
     }
+    if (size && !tt_mem_writable(data, size)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     auto hex = [](char16_t c) -> int { return c >= u'0' && c <= u'9' ? c - u'0' : (c | 0x20) >= u'a' && (c | 0x20) <= u'f' ? (c | 0x20) - u'a' + 10 : -1; };
     BYTE sum = 0, *d = (BYTE *)data;
     BYTE *tmp = size ? (BYTE *)malloc(size) : nullptr;

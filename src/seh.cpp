@@ -2352,31 +2352,78 @@ struct seh_fiber_slot {
 };
 static __thread bool fiber_no_memory;   /* for the next switch: tests/callback_exceptions_1440.c */
 extern "C" void tt_undo_ready(void);   /* seh_host_unwind.cpp */
-static __attribute__((noinline)) seh_fiber_slot *fiber_swap_used(seh_fiber_slot *slot, bool used)
+static __attribute__((always_inline)) inline void swap_veh_calls(veh_call_stack &dst)
 {
-    if (!slot && !__builtin_expect(fiber_no_memory, false)) slot = (seh_fiber_slot *)calloc(1, sizeof *slot);
-    fiber_no_memory = false;
-    auto swap = [](seh_fiber_slot *s) __attribute__((always_inline)) {
-        int n = std::min((int)DSTACK_INLINE, std::max(ddepth, s->ddepth));
+    size_t a = veh_calls.n, b = dst.n;
+    if (!(a | b)) return;
+    veh_calls.n = b;
+    dst.n = a;
+    if (!b) {
+        if (__builtin_expect(a == 1, 1)) dst.items[0] = veh_calls.items[0];
+        else memcpy(dst.items, veh_calls.items, a * sizeof(veh_call_frame));
+    } else if (!a) {
+        if (__builtin_expect(b == 1, 1)) veh_calls.items[0] = dst.items[0];
+        else memcpy(veh_calls.items, dst.items, b * sizeof(veh_call_frame));
+    } else {
+        size_t common = a < b ? a : b;
+        for (size_t i = 0; i < common; i++) {
+            veh_call_frame tmp = dst.items[i];
+            dst.items[i] = veh_calls.items[i];
+            veh_calls.items[i] = tmp;
+        }
+        if (a > b) memcpy(&dst.items[b], &veh_calls.items[b], (a - b) * sizeof(veh_call_frame));
+        else if (b > a) memcpy(&veh_calls.items[a], &dst.items[a], (b - a) * sizeof(veh_call_frame));
+    }
+}
+static __attribute__((always_inline)) inline void fiber_swap_fields(seh_fiber_slot *s)
+{
+    int da = ddepth > 0 ? std::min((int)DSTACK_INLINE, ddepth) : 0;
+    int db = s->ddepth > 0 ? std::min((int)DSTACK_INLINE, s->ddepth) : 0;
+    if (!db) {
+        for (int i = 0; i < da; i++) { s->dstack.inl.ctx[i] = dstack_s.inl.ctx[i]; s->dstack.inl.low[i] = dstack_s.inl.low[i]; }
+    } else if (!da) {
+        for (int i = 0; i < db; i++) { dstack_s.inl.ctx[i] = s->dstack.inl.ctx[i]; dstack_s.inl.low[i] = s->dstack.inl.low[i]; }
+    } else {
+        int n = std::max(da, db);
         for (int i = n; i-- > 0;) { std::swap(s->dstack.inl.ctx[i], dstack_s.inl.ctx[i]); std::swap(s->dstack.inl.low[i], dstack_s.inl.low[i]); }
-        std::swap(s->dstack.extra, dstack_s.extra);
-        std::swap(s->dstack.extra_cap, dstack_s.extra_cap);
-        std::swap(s->ddepth, ddepth);
-        std::swap(s->nt_continue_apc_ctx, nt_continue_apc_ctx);
-        std::swap(s->special_run, tt_special_run);
-        std::swap(s->host_fault_ctx, host_fault_ctx);
-        std::swap(s->host_fault_resume, host_fault_resume);
-        for (size_t i = std::max(veh_calls.n, s->veh_calls.n); i--;) std::swap(s->veh_calls.items[i], veh_calls.items[i]);
-        std::swap(s->veh_calls.n, veh_calls.n);
-        std::swap(s->top_filter_frame, top_filter_frame);
-        std::swap(s->top_filter_fn, top_filter_fn);
-        std::swap(s->top_filter_depth, top_filter_depth);
-        std::swap(s->top_filter_unhandled, top_filter_unhandled);
-        std::swap(s->guards, guards);
-        tt_undo_swap(s->undos);
-    };
-    if (slot) { swap(slot); slot->used = used; }
-    else { seh_fiber_slot lost = {}; tt_nosuspend_enter(); swap(&lost); lost.veh_calls.drop_all(); tt_nosuspend_leave(); lost.dstack.drop_heap(); lost.undos.drop(); free(lost.guards.e); }   /* no memory (bug: they stayed, in the other fiber's list) */
+    }
+    std::swap(s->dstack.extra, dstack_s.extra);
+    std::swap(s->dstack.extra_cap, dstack_s.extra_cap);
+    std::swap(s->ddepth, ddepth);
+    std::swap(s->nt_continue_apc_ctx, nt_continue_apc_ctx);
+    std::swap(s->special_run, tt_special_run);
+    std::swap(s->host_fault_ctx, host_fault_ctx);
+    std::swap(s->host_fault_resume, host_fault_resume);
+    swap_veh_calls(s->veh_calls);
+    std::swap(s->top_filter_frame, top_filter_frame);
+    std::swap(s->top_filter_fn, top_filter_fn);
+    std::swap(s->top_filter_depth, top_filter_depth);
+    std::swap(s->top_filter_unhandled, top_filter_unhandled);
+    std::swap(s->guards, guards);
+    tt_undo_swap(s->undos);
+}
+static __attribute__((noinline, cold)) void fiber_swap_oom(void)
+{
+    seh_fiber_slot lost = {};
+    tt_nosuspend_enter();
+    fiber_swap_fields(&lost);
+    lost.veh_calls.drop_all();
+    tt_nosuspend_leave();
+    lost.dstack.drop_heap();
+    lost.undos.drop();
+    free(lost.guards.e);
+}
+[[gnu::no_stack_protector]] static __attribute__((noinline)) seh_fiber_slot *fiber_swap_used(seh_fiber_slot *slot, bool used)
+{
+    if (__builtin_expect(!slot, 0)) {
+        if (!__builtin_expect(fiber_no_memory, false)) slot = (seh_fiber_slot *)calloc(1, sizeof *slot);
+        fiber_no_memory = false;
+        if (__builtin_expect(!slot, 0)) { fiber_swap_oom(); return nullptr; }
+    } else if (__builtin_expect(fiber_no_memory, false)) {
+        fiber_no_memory = false;
+    }
+    fiber_swap_fields(slot);
+    slot->used = used;
     return slot;
 }
 /* to: what the fiber switched to left here, or NULL; returns the same for the one switched away from. Nearly always neither has anything

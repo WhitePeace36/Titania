@@ -419,17 +419,31 @@ static void test_opcservices(void)
                 hr = part->lpVtbl->GetContentStream(part, &st);
                 CHECK(hr == S_OK && st != NULL, "GetContentStream hr=%#lx", hr);
                 if (st) {
-                    /* Oversized SetSize and Seek+Write must fail cleanly with E_OUTOFMEMORY, and Seek overflow -> STG_E_INVALIDFUNCTION */
+                    /* Uncapped PartContentStream (0cfae4378): >256 MiB SetSize/Write/Read succeed, genuine overflow fails cleanly */
                     ULARGE_INTEGER huge_sz;
                     huge_sz.QuadPart = 300ULL * 1024ULL * 1024ULL;
-                    CHECK(IStream_SetSize(st, huge_sz) == E_OUTOFMEMORY, "SetSize(300MB) should return E_OUTOFMEMORY");
+                    CHECK(IStream_SetSize(st, huge_sz) == S_OK, "SetSize(300MB) should succeed uncapped");
                     LARGE_INTEGER big_pos;
                     big_pos.QuadPart = 256LL * 1024LL * 1024LL;
                     CHECK(IStream_Seek(st, big_pos, STREAM_SEEK_SET, NULL) == S_OK, "Seek(256MB) failed");
-                    CHECK(IStream_Write(st, "overflow", 8, NULL) == E_OUTOFMEMORY, "Write past 256MB cap should return E_OUTOFMEMORY");
+                    ULONG nw = 0, nr = 0;
+                    char rd[8] = { 0 };
+                    CHECK(IStream_Write(st, "overflow", 8, &nw) == S_OK && nw == 8, "Write past 256MB failed");
+                    CHECK(IStream_Seek(st, big_pos, STREAM_SEEK_SET, NULL) == S_OK, "Seek(256MB) for read failed");
+                    CHECK(IStream_Read(st, rd, 8, &nr) == S_OK && nr == 8 && memcmp(rd, "overflow", 8) == 0, "Read past 256MB failed");
                     LARGE_INTEGER ovf;
                     ovf.QuadPart = INT64_MAX;
                     CHECK(IStream_Seek(st, ovf, STREAM_SEEK_CUR, NULL) == STG_E_INVALIDFUNCTION, "Seek overflow should fail");
+                    ULARGE_INTEGER max_sz;
+                    max_sz.QuadPart = UINT64_MAX;
+                    CHECK(IStream_SetSize(st, max_sz) == E_OUTOFMEMORY, "SetSize(UINT64_MAX) should return E_OUTOFMEMORY");
+                    LARGE_INTEGER max_pos;
+                    max_pos.QuadPart = INT64_MAX - 4;
+                    CHECK(IStream_Seek(st, max_pos, STREAM_SEEK_SET, NULL) == S_OK, "Seek(INT64_MAX-4) failed");
+                    CHECK(IStream_Write(st, "overflow", 8, NULL) == E_OUTOFMEMORY, "Write at INT64_MAX-4 should return E_OUTOFMEMORY");
+                    ULARGE_INTEGER zero_sz;
+                    zero_sz.QuadPart = 0;
+                    CHECK(IStream_SetSize(st, zero_sz) == S_OK, "SetSize(0) shrink failed");
                     LARGE_INTEGER zero = { 0 };
                     CHECK(IStream_Seek(st, zero, STREAM_SEEK_SET, NULL) == S_OK, "Seek(0) failed");
 

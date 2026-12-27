@@ -76,7 +76,7 @@ static inline bool tt_efi_read_var(const char *name, const void *guid16, std::ve
     const size_t limit = max_bytes + 4;
     std::vector<uint8_t> raw;
     raw.reserve(fst.st_size > 0 && (size_t)fst.st_size <= limit ? (size_t)fst.st_size : 64);
-    uint8_t chunk[4096];
+    uint8_t chunk[1024];
     int rd_err = 0;
     for (;;) {
         size_t want = sizeof chunk;

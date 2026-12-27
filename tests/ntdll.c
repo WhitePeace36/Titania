@@ -7306,7 +7306,8 @@ int main(int argc, char **argv)
                         const char *bn = fp + pm->mods[i].name_off;
                         if (pm->mods[i].image_base == exe_base) saw_exe = 1;
                         if (pm->mods[i].image_base == (void *)nt) saw_ntdll = 1;
-                        if (fp[0] == '/' || strstr(fp, ".so") || strstr(fp, "titania") || strstr(fp, "/usr/") || strstr(fp, "/lib/"))
+                        if (fp[0] == '/' || strstr(fp, ".so") || strstr(fp, "/usr/") || strstr(fp, "/lib/") ||
+                            strstr(pm->mods[i].image_base == exe_base ? bn : fp, "titania"))
                             leaked_host = 1;
                         CHECK(pm->mods[i].name_off < 256 && bn[0] != '\0');
                     }

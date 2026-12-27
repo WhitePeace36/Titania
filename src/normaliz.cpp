@@ -140,13 +140,13 @@ static WINAPI int tt_NormalizeString(int form, const WCHAR *src, int srclen, WCH
         n = (int)slen + 1;
     } else {
         n = srclen;
-        if (n > 0) {
-            if ((size_t)n > SIZE_MAX / sizeof(WCHAR)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
-            if (!tt_mem_readable(src, (size_t)n * sizeof(WCHAR))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return 0; }
-        }
     }
     if (!n) { tt_set_last_error(0); return 0; }
     if (!dstlen || !dst) { tt_set_last_error(0); return estimate(form, n); }
+    if (srclen > 0) {
+        if ((size_t)n > SIZE_MAX / sizeof(WCHAR)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
+        if (!tt_mem_readable(src, (size_t)n * sizeof(WCHAR))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return 0; }
+    }
     if ((size_t)dstlen > SIZE_MAX / sizeof(WCHAR)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
     if (!tt_mem_writable(dst, (size_t)dstlen * sizeof(WCHAR))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return 0; }
     DWORD err;

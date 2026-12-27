@@ -789,18 +789,32 @@ static void test_msdelta_sig(void)
     memset(&h, 0, sizeof(h));
     CHECK(fnSig(1 /* DELTA_FILE_TYPE_RAW */, 0, in_small, &h) && h.HashSize == 4, "GetDeltaSignatureB small failed");
 
-    /* Huge (> 256 MiB) readable virtual buffer must fail cleanly with ERROR_NOT_ENOUGH_MEMORY (no OOM abort) */
+    /* Huge (> 256 MiB) readable buffer streams cleanly via DeltaHashStream (f7a9c6111) */
     SIZE_T big_sz = (SIZE_T)257 * 1024 * 1024;
     void *big = VirtualAlloc(NULL, big_sz, MEM_RESERVE | MEM_COMMIT, PAGE_READONLY);
     CHECK(big != NULL, "VirtualAlloc 257 MiB");
     if (big) {
         DELTA_INPUT_t in_big = { big, big_sz, FALSE };
+        memset(&h, 0, sizeof(h));
         SetLastError(0);
         BOOL ok = fnSig(1, 0, in_big, &h);
-        CHECK(!ok && GetLastError() == ERROR_NOT_ENOUGH_MEMORY,
-              "GetDeltaSignatureB 257 MiB expected FALSE/ERROR_NOT_ENOUGH_MEMORY, got ok=%d gle=%lu",
-              (int)ok, (unsigned long)GetLastError());
+        CHECK(ok && h.HashSize == 4,
+              "GetDeltaSignatureB 257 MiB expected TRUE/HashSize=4, got ok=%d sz=%lu gle=%lu",
+              (int)ok, (unsigned long)h.HashSize, (unsigned long)GetLastError());
         VirtualFree(big, 0, MEM_RELEASE);
+    }
+
+    /* Unreadable PAGE_NOACCESS buffer fails cleanly with ERROR_INVALID_DATA */
+    void *noacc = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+    CHECK(noacc != NULL, "VirtualAlloc PAGE_NOACCESS");
+    if (noacc) {
+        DELTA_INPUT_t in_bad = { noacc, 4096, FALSE };
+        SetLastError(0);
+        BOOL ok = fnSig(1, 0, in_bad, &h);
+        CHECK(!ok && GetLastError() == ERROR_INVALID_DATA,
+              "GetDeltaSignatureB PAGE_NOACCESS expected FALSE/ERROR_INVALID_DATA, got ok=%d gle=%lu",
+              (int)ok, (unsigned long)GetLastError());
+        VirtualFree(noacc, 0, MEM_RELEASE);
     }
 }
 

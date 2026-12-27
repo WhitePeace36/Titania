@@ -134,17 +134,19 @@ static void test_h13m4_mftransform_extradata(void)
     CHECKHR(IMFMediaType_SetGUID(inner, &MF_MT_SUBTYPE, &MFVideoFormat_H264), S_OK);
     CHECKHR(IMFMediaType_SetUINT64(inner, &MF_MT_FRAME_SIZE, ((UINT64)64 << 32) | 64), S_OK);
 
-    /* 1) > 16 MiB extradata on real IMFMediaType rejected cleanly with MF_E_INVALIDMEDIATYPE */
+    /* 1) > 16 MiB extradata on real IMFMediaType succeeds uncapped (595133437); NULL huge blob rejected cleanly */
     {
         const DWORD big_sz = (17u << 20);
         BYTE *big = (BYTE *)VirtualAlloc(NULL, big_sz, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
         CHECK(big != NULL);
         if (big) {
             CHECKHR(IMFMediaType_SetBlob(inner, &MF_MT_MPEG_SEQUENCE_HEADER, big, big_sz), S_OK);
-            CHECKHR(IMFTransform_SetInputType(mft, 0, inner, 0), MF_E_INVALIDMEDIATYPE);
+            CHECKHR(IMFTransform_SetInputType(mft, 0, inner, 0), S_OK);
             IMFMediaType_DeleteItem(inner, &MF_MT_MPEG_SEQUENCE_HEADER);
             VirtualFree(big, 0, MEM_RELEASE);
         }
+        CHECKHR(IMFMediaType_SetBlob(inner, &MF_MT_MPEG_SEQUENCE_HEADER, NULL, 0x80000000u), E_INVALIDARG);
+        CHECKHR(IMFTransform_SetInputType(mft, 0, (IMFMediaType *)(uintptr_t)0x1, 0), E_INVALIDARG);
     }
 
     /* 2) Valid type without oversized extradata still succeeds */

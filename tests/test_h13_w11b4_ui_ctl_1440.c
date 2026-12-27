@@ -515,15 +515,19 @@ static void test_gamingtcui(void *rw_data)
     CHECK(pProfile(NULL, (void *)valid_game_cb, NULL) == S_OK, "gamingtcui valid profile");
     CHECK(pProc(TRUE) == S_OK && g_gameui_hits == 2, "gamingtcui callbacks ran (%ld)", (long)g_gameui_hits);
 
-    /* Queue depth cap (4096) must return E_OUTOFMEMORY when exceeded */
-    HRESULT cap_hr = S_OK;
+    /* Uncapped pending UI queue (b50c67e5d): >4096 items enqueue cleanly and cancel drains all */
+    int queued = 0;
     for (int i = 0; i < 4097; i++) {
-        cap_hr = pProfile(NULL, (void *)valid_game_cb, NULL);
-        if (FAILED(cap_hr)) break;
+        HRESULT qhr = pProfile(NULL, (void *)valid_game_cb, NULL);
+        if (qhr != S_OK) {
+            CHECK(0, "H13V-23 gamingtcui uncapped queue item %d -> 0x%lx", i, (unsigned long)qhr);
+            break;
+        }
+        queued++;
     }
-    CHECK(cap_hr == E_OUTOFMEMORY, "H13V-23 gamingtcui queue cap -> 0x%lx", (unsigned long)cap_hr);
+    CHECK(queued == 4097, "H13V-23 gamingtcui uncapped queue count (%d)", queued);
     g_gameui_hits = 0;
-    CHECK(pCancel() == S_OK && g_gameui_hits == 4096, "gamingtcui cancel drained (%ld)", (long)g_gameui_hits);
+    CHECK(pCancel() == S_OK && g_gameui_hits == 4097, "gamingtcui cancel drained (%ld)", (long)g_gameui_hits);
     FreeLibrary(m);
 }
 

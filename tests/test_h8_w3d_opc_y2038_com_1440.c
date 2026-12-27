@@ -472,7 +472,7 @@ static void test_h8p9_asf_splitter(void)
         hr = sp->lpVtbl->ParseData(sp, (void *)(uintptr_t)0x1, 0, 0);
         CHECK(hr == E_INVALIDARG, "H8P-9: ParseData bad COM ptr hr=0x%08lx", (unsigned long)hr);
 
-        /* Oversized ParseData (> 64 MiB cap) must return E_OUTOFMEMORY cleanly */
+        /* Uncapped ParseData (> 64 MiB, b4dc506f6): parses zeroed buffer and returns MF_E_ASF_INVALIDDATA */
         const DWORD big_sz = 65u * 1024u * 1024u;
         BYTE *big_mem = (BYTE *)VirtualAlloc(NULL, big_sz, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
         CHECK(big_mem != NULL, "H8P-9: VirtualAlloc 65 MiB");
@@ -483,9 +483,22 @@ static void test_h8p9_asf_splitter(void)
             fmb.ptr = big_mem;
             fmb.len = big_sz;
             hr = sp->lpVtbl->ParseData(sp, &fmb.iface, 0, big_sz);
-            CHECK(hr == E_OUTOFMEMORY, "H8P-9: ParseData 65 MiB cap hr=0x%08lx (want E_OUTOFMEMORY)", (unsigned long)hr);
+            CHECK(hr == (HRESULT)0xC00D3A9Au /* MF_E_ASF_INVALIDDATA */,
+                  "H8P-9: ParseData 65 MiB zeroed hr=0x%08lx (want MF_E_ASF_INVALIDDATA)", (unsigned long)hr);
             CHECK(fmb.lock_calls == 1 && fmb.unlock_calls == 1, "H8P-9: Lock/Unlock balanced (%d/%d)", fmb.lock_calls, fmb.unlock_calls);
             VirtualFree(big_mem, 0, MEM_RELEASE);
+        }
+
+        /* Unreadable data pointer from Lock() must fail with E_INVALIDARG and balanced Lock/Unlock */
+        {
+            FakeMFBuffer bad;
+            memset(&bad, 0, sizeof(bad));
+            bad.iface.lpVtbl = &g_fmb_vtbl;
+            bad.ptr = (BYTE *)(uintptr_t)0x1000;
+            bad.len = 64;
+            hr = sp->lpVtbl->ParseData(sp, &bad.iface, 0, 64);
+            CHECK(hr == E_INVALIDARG, "H8P-9: ParseData unreadable data hr=0x%08lx (want E_INVALIDARG)", (unsigned long)hr);
+            CHECK(bad.lock_calls == 1 && bad.unlock_calls == 1, "H8P-9: bad Lock/Unlock balanced (%d/%d)", bad.lock_calls, bad.unlock_calls);
         }
 
         /* Normal GetFlags + GetSelectedStreams still work */

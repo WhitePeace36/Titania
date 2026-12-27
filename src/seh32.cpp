@@ -588,21 +588,56 @@ struct seh32_fiber_state {
     tt_undo_list undos;   /* what runs on the fiber's own stack (seh.cpp) */
 };
 extern "C" void tt_undo_ready(void);   /* seh_host_unwind.cpp */
-static __attribute__((noinline)) seh32_fiber_state *fiber_swap_used(seh32_fiber_state *slot, bool used)
+static __attribute__((always_inline)) inline void swap_veh_calls(veh_call_stack &dst)
 {
-    if (!slot) slot = (seh32_fiber_state *)calloc(1, sizeof *slot);
-    auto swap = [](seh32_fiber_state *s) __attribute__((always_inline)) {
-        for (size_t i = std::max(veh_calls.n, s->veh_calls.n); i--;) std::swap(s->veh_calls.items[i], veh_calls.items[i]);
-        std::swap(s->veh_calls.n, veh_calls.n);
-        std::swap(s->top_filter_frame, top_filter_frame);
-        std::swap(s->top_filter_fn, top_filter_fn);
-        std::swap(s->top_filter_depth, top_filter_depth);
-        std::swap(s->top_filter_unhandled, top_filter_unhandled);
-        std::swap(s->dispatch_held, dispatch_held);
-        tt_undo_swap(s->undos);
-    };
-    if (slot) { swap(slot); slot->used = used; }
-    else { seh32_fiber_state lost = {}; tt_nosuspend_enter(); swap(&lost); lost.veh_calls.drop_all(); tt_nosuspend_leave(); lost.undos.drop(); }   /* no memory */
+    size_t a = veh_calls.n, b = dst.n;
+    if (!(a | b)) return;
+    veh_calls.n = b;
+    dst.n = a;
+    if (!b) {
+        if (__builtin_expect(a == 1, 1)) dst.items[0] = veh_calls.items[0];
+        else memcpy(dst.items, veh_calls.items, a * sizeof(veh_call_frame));
+    } else if (!a) {
+        if (__builtin_expect(b == 1, 1)) veh_calls.items[0] = dst.items[0];
+        else memcpy(veh_calls.items, dst.items, b * sizeof(veh_call_frame));
+    } else {
+        size_t common = a < b ? a : b;
+        for (size_t i = 0; i < common; i++) {
+            veh_call_frame tmp = dst.items[i];
+            dst.items[i] = veh_calls.items[i];
+            veh_calls.items[i] = tmp;
+        }
+        if (a > b) memcpy(&dst.items[b], &veh_calls.items[b], (a - b) * sizeof(veh_call_frame));
+        else if (b > a) memcpy(&veh_calls.items[a], &dst.items[a], (b - a) * sizeof(veh_call_frame));
+    }
+}
+static __attribute__((always_inline)) inline void fiber_swap_fields(seh32_fiber_state *s)
+{
+    swap_veh_calls(s->veh_calls);
+    std::swap(s->top_filter_frame, top_filter_frame);
+    std::swap(s->top_filter_fn, top_filter_fn);
+    std::swap(s->top_filter_depth, top_filter_depth);
+    std::swap(s->top_filter_unhandled, top_filter_unhandled);
+    std::swap(s->dispatch_held, dispatch_held);
+    tt_undo_swap(s->undos);
+}
+static __attribute__((noinline, cold)) void fiber_swap_oom(void)
+{
+    seh32_fiber_state lost = {};
+    tt_nosuspend_enter();
+    fiber_swap_fields(&lost);
+    lost.veh_calls.drop_all();
+    tt_nosuspend_leave();
+    lost.undos.drop();
+}
+[[gnu::no_stack_protector]] static __attribute__((noinline)) seh32_fiber_state *fiber_swap_used(seh32_fiber_state *slot, bool used)
+{
+    if (__builtin_expect(!slot, 0)) {
+        slot = (seh32_fiber_state *)calloc(1, sizeof *slot);
+        if (__builtin_expect(!slot, 0)) { fiber_swap_oom(); return nullptr; }
+    }
+    fiber_swap_fields(slot);
+    slot->used = used;
     return slot;
 }
 extern "C" void *tt_seh_fiber_swap(void *to)   /* seh.cpp has the same */

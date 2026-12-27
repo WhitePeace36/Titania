@@ -180,10 +180,11 @@ static void test_mfplat(HMODULE hmfp)
     if (mt) {
         typedef HRESULT (STDMETHODCALLTYPE *FnSetGUID)(void *, const GUID *, const GUID *);
         typedef HRESULT (STDMETHODCALLTYPE *FnIsEqual)(void *, void *, DWORD *);
-        DWORD fl = 0;
-        /* Precedence: unset major type + non-null -> S_FALSE; unset + NULL -> E_INVALIDARG */
-        CHECK(VT(mt, 35, FnIsEqual)(mt, &g2.obj, &fl) == S_FALSE, "IsEqual unset+nonnull");
-        CHECK(VT(mt, 35, FnIsEqual)(mt, NULL, &fl) == E_INVALIDARG, "IsEqual unset+NULL");
+        DWORD fl = 0xDEADBEEFu;
+        /* Win11 26100 (S123-CMS-39): unset major type -> E_INVALIDARG and *flags = 0 */
+        CHECK(VT(mt, 35, FnIsEqual)(mt, &g2.obj, &fl) == E_INVALIDARG && fl == 0, "IsEqual unset+nonnull");
+        fl = 0xDEADBEEFu;
+        CHECK(VT(mt, 35, FnIsEqual)(mt, NULL, &fl) == E_INVALIDARG && fl == 0, "IsEqual unset+NULL");
         VT(mt, 24, FnSetGUID)(mt, &MF_MT_MAJOR_TYPE_, &MFMediaType_Audio_);
         CHECK(VT(mt, 35, FnIsEqual)(mt, NULL, &fl) == E_POINTER, "IsEqual set+NULL");
         CHECK(VT(mt, 35, FnIsEqual)(mt, g_noaccess, &fl) == E_INVALIDARG, "IsEqual unmapped");
