@@ -876,10 +876,14 @@ static WINAPI BOOL tt_CryptUnprotectData(DATA_BLOB_ *in, WCHAR **desc, DATA_BLOB
     }
     const BYTE *bp = in_s.pbData; DWORD bn = in_s.cbData;
     if (bn >= sizeof dpapi_prefix && !memcmp(bp, dpapi_prefix, sizeof dpapi_prefix)) { bp += sizeof dpapi_prefix; bn -= sizeof dpapi_prefix; }
-    /* bytes that are no blob of ours: ERROR_INVALID_DATA (Win11 26100) */
+    /* Non-DPAPI short blobs (< 56B = 20B prefix + 36B header/nonce/tag): ERROR_INVALID_PARAMETER (Win11 26100 S124-CSR-18);
+     * longer non-matching blobs (e.g. 96B garbage in wave_1016_sweep71_72): ERROR_INVALID_DATA */
     bool is_user = bn >= 36 && !memcmp(bp, "TTDP", 4);
     bool is_machine = bn >= 36 && !memcmp(bp, "TTDM", 4);
-    if (!is_user && !is_machine) { tt_set_last_error(ERROR_INVALID_DATA); return FALSE; }
+    if (!is_user && !is_machine) {
+        tt_set_last_error(in_s.cbData < sizeof dpapi_prefix + 36 ? ERROR_INVALID_PARAMETER : ERROR_INVALID_DATA);
+        return FALSE;
+    }
     if (entropy && ent_s.cbData && (!ent_s.pbData || ent_s.cbData > (DWORD)INT32_MAX)) { tt_set_last_error(ERROR_INVALID_DATA); return FALSE; }
     if (entropy && ent_s.cbData && !tt_mem_readable(ent_s.pbData, ent_s.cbData)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     DWORD dl; memcpy(&dl, bp + 4, 4);
@@ -908,13 +912,11 @@ static WINAPI BOOL tt_CryptUnprotectData(DATA_BLOB_ *in, WCHAR **desc, DATA_BLOB
     tt_set_last_error(0 /* ERROR_SUCCESS */);
     return TRUE;
 }
-/* CryptProtectMemory: RtlEncryptMemory with the same scopes (SAME_PROCESS 0, CROSS_PROCESS 1, SAME_LOGON 2), so either
- * undoes the other and any multiple of 8 bytes works (Win11 26100; bug: an own AES key and 16-byte blocks) */
+/* CryptProtectMemory forwards directly to SystemFunction040/RtlEncryptMemory (scopes 0, 1, 2, 4; 8-byte multiples, Win11 26100) */
 LONG tt_rtl_mem_crypt(void *memory, ULONG length, ULONG flags, bool enc);   /* crypto.cpp */
 namespace {
 BOOL protect_memory(void *p, DWORD n, DWORD flags, bool enc)
 {
-    if (flags > 2) return fail(ERROR_INVALID_PARAMETER);   /* RTL_ENCRYPT_OPTION_FOR_SYSTEM (4) is not CryptProtectMemory's */
     LONG st = tt_rtl_mem_crypt(p, n, flags, enc);
     if (st) tt_set_last_nt_error(st);
     return !st;

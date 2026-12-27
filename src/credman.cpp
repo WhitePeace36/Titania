@@ -917,12 +917,8 @@ bool filter_match(const wstr &f, const wstr &t)
 }
 template <class C> BOOL cred_enumerate(const C *filter, DWORD flags, DWORD *count, CREDENTIAL_<C> ***out)
 {
-    if (flags & ~(DWORD)CRED_ENUMERATE_ALL_CREDENTIALS) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    /* Win11 26100: a filter with CRED_ENUMERATE_ALL_CREDENTIALS is ERROR_INVALID_FLAGS */
-    if ((flags & CRED_ENUMERATE_ALL_CREDENTIALS) && filter) { tt_set_last_error(1004 /* ERROR_INVALID_FLAGS */); return FALSE; }
     if (!count || !out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!tt_mem_writable(count, sizeof(*count)) || !tt_mem_writable(out, sizeof(*out)) ||
-        (filter && !cred_str_readable(filter))) {
+    if (!tt_mem_writable(count, sizeof(*count)) || !tt_mem_writable(out, sizeof(*out))) {
         tt_set_last_error(998 /* ERROR_NOACCESS */);
         return FALSE;
     }
@@ -930,6 +926,10 @@ template <class C> BOOL cred_enumerate(const C *filter, DWORD flags, DWORD *coun
         tt_set_last_error(998 /* ERROR_NOACCESS */);
         return FALSE;
     }
+    if (flags & ~(DWORD)CRED_ENUMERATE_ALL_CREDENTIALS) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    /* Win11 26100: a filter with CRED_ENUMERATE_ALL_CREDENTIALS is ERROR_INVALID_FLAGS (after zeroing out params) */
+    if ((flags & CRED_ENUMERATE_ALL_CREDENTIALS) && filter) { tt_set_last_error(1004 /* ERROR_INVALID_FLAGS */); return FALSE; }
+    if (filter && !cred_str_readable(filter)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     wstr f; if (filter) f = in_str(filter);
     std::vector<cred_rec> all, v; DWORD err = 0;
     {

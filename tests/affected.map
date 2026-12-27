@@ -16881,3 +16881,8 @@ src/ole32_moniker.cpp              ^test_s123_w2_com_ole_1440\b
 src/d3dcompiler.cpp                ^test_s123_w2_com_ole_1440\b
 src/dbghelp.cpp                    ^test_s123_w2_com_ole_1440\b
 tests/test_s123_w2_com_ole_1440.c  ^test_s123_w2_com_ole_1440\b
+# Sweep-124 Wave 2 (S124-OPEN-8/9/10/11/13 DPAPI, CryptProtectMemory, LookupAccountSid/Name, CredEnumerate Win11 26100 parity)
+src/crypt_msg.cpp                    ^test_s124_w2_sec_dpapi_1440\b
+src/security_sd.cpp                  ^test_s124_w2_sec_dpapi_1440\b
+src/credman.cpp                      ^test_s124_w2_sec_dpapi_1440\b
+tests/test_s124_w2_sec_dpapi_1440.c  ^test_s124_w2_sec_dpapi_1440\b

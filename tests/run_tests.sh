@@ -7658,6 +7658,7 @@ run "test_s123_w3_pipe_k32_1440 (Sweep-123 Wave 3: S123-NFP-16/34/44/45/46/49 pi
 run "test_s124_w1_crt_1440 (Sweep-124 Wave 1: S124-OPEN-1..7 CRT/UCRT Win11 26100 parity)" "TEST_S124_W1_CRT_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_s124_w1_crt_1440.exe
 run "test_s124_w4_pdh_dns_1440 (Sweep-124 Wave 4: S124-OPEN-18..24 pdh/dnsapi/cabinet/lz32/services Win11 26100 parity)" "TEST_S124_W4_PDH_DNS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_s124_w4_pdh_dns_1440.exe
 run "test_s123_w2_com_ole_1440 (Sweep-123 Wave 2 COM/OLE/D3D/DbgHelp: CMS-17/18/19/20/23/25/43/45)" "TEST_S123_W2_COM_OLE_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_s123_w2_com_ole_1440.exe
+run "test_s124_w2_sec_dpapi_1440 (Sweep-124 Wave 2: S124-OPEN-8/9/10/11/13 DPAPI, CryptProtectMemory, LookupAccountSid/Name, CredEnumerate Win11 26100 parity)" "TEST_S124_W2_SEC_DPAPI_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_s124_w2_sec_dpapi_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

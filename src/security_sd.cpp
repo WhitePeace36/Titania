@@ -5,6 +5,7 @@
 #include "util/sd_tail.h"
 #include "util/sid.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/str_conv.h"
 #include <openssl/sha.h>
 
@@ -337,8 +338,9 @@ static WINAPI BOOL tt_LookupAccountSidW(const WCHAR *sys, const void *sid, WCHAR
     if (!probe_local_sys_w(sys, local)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     if (!local) { tt_set_last_error(1722 /* RPC_S_SERVER_UNAVAILABLE */); return FALSE; }
     if (!sid || !nlen || !dlen) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!use) { tt_raise_av(true, nullptr); return FALSE; }
     if (!tt_mem_writable(nlen, sizeof *nlen) || !tt_mem_writable(dlen, sizeof *dlen) ||
-        (use && !tt_mem_writable(use, sizeof *use))) {
+        !tt_mem_writable(use, sizeof *use)) {
         tt_set_last_error(998 /* ERROR_NOACCESS */);
         return FALSE;
     }
@@ -348,23 +350,32 @@ static WINAPI BOOL tt_LookupAccountSidW(const WCHAR *sys, const void *sid, WCHAR
         tt_set_last_error(pst ? 998 /* ERROR_NOACCESS */ : ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    std::u16string wn, wd; int t = 0;
-    if (!lookup_sid_u16(sb.b, wn, wd, t)) { tt_set_last_error(1332 /* ERROR_NONE_MAPPED */); return FALSE; }
-    DWORD ln = (DWORD)wn.size(), ld = (DWORD)wd.size();
-    DWORD cur_n = *nlen, cur_d = *dlen;
-    /* either buffer too small: both sizes are reported and nothing is written */
-    if (cur_n < ln + 1 || cur_d < ld + 1) { *nlen = ln + 1; *dlen = ld + 1; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-    if ((name && !tt_mem_writable(name, (size_t)(ln + 1) * sizeof(WCHAR))) ||
-        (dom && !tt_mem_writable(dom, (size_t)(ld + 1) * sizeof(WCHAR)))) {
-        tt_set_last_error(998 /* ERROR_NOACCESS */);
-        return FALSE;
+    bool raise_null = false;
+    BOOL ret = FALSE;
+    {
+        std::u16string wn, wd; int t = 0;
+        if (!lookup_sid_u16(sb.b, wn, wd, t)) { tt_set_last_error(1332 /* ERROR_NONE_MAPPED */); return FALSE; }
+        DWORD ln = (DWORD)wn.size(), ld = (DWORD)wd.size();
+        DWORD cur_n = *nlen, cur_d = *dlen;
+        /* either buffer too small: both sizes are reported and nothing is written */
+        if (cur_n < ln + 1 || cur_d < ld + 1) { *nlen = ln + 1; *dlen = ld + 1; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+        if (!name || !dom) {
+            raise_null = true;
+        } else if (!tt_mem_writable(name, (size_t)(ln + 1) * sizeof(WCHAR)) ||
+                   !tt_mem_writable(dom, (size_t)(ld + 1) * sizeof(WCHAR))) {
+            tt_set_last_error(998 /* ERROR_NOACCESS */);
+            return FALSE;
+        } else {
+            memcpy(name, wn.c_str(), (size_t)(ln + 1) * sizeof(WCHAR));
+            *nlen = ln;
+            memcpy(dom, wd.c_str(), (size_t)(ld + 1) * sizeof(WCHAR));
+            *dlen = ld;
+            *use = t;
+            ret = TRUE;
+        }
     }
-    if (name) memcpy(name, wn.c_str(), (size_t)(ln + 1) * sizeof(WCHAR));
-    *nlen = ln;
-    if (dom) memcpy(dom, wd.c_str(), (size_t)(ld + 1) * sizeof(WCHAR));
-    *dlen = ld;
-    if (use) *use = t;
-    return TRUE;
+    if (raise_null) { tt_raise_av(true, nullptr); return FALSE; }
+    return ret;
 }
 static WINAPI BOOL tt_LookupAccountSidA(const char *sys, const void *sid, char *name, DWORD *nlen, char *dom, DWORD *dlen, int *use)
 {
@@ -372,8 +383,9 @@ static WINAPI BOOL tt_LookupAccountSidA(const char *sys, const void *sid, char *
     if (!probe_local_sys_a(sys, local)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     if (!local) { tt_set_last_error(1722 /* RPC_S_SERVER_UNAVAILABLE */); return FALSE; }
     if (!sid || !nlen || !dlen) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!use) { tt_raise_av(true, nullptr); return FALSE; }
     if (!tt_mem_writable(nlen, sizeof *nlen) || !tt_mem_writable(dlen, sizeof *dlen) ||
-        (use && !tt_mem_writable(use, sizeof *use))) {
+        !tt_mem_writable(use, sizeof *use)) {
         tt_set_last_error(998 /* ERROR_NOACCESS */);
         return FALSE;
     }
@@ -383,24 +395,38 @@ static WINAPI BOOL tt_LookupAccountSidA(const char *sys, const void *sid, char *
         tt_set_last_error(pst ? 998 /* ERROR_NOACCESS */ : ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    std::u16string wn, wd; int t = 0;
-    if (!lookup_sid_u16(sb.b, wn, wd, t)) { tt_set_last_error(1332 /* ERROR_NONE_MAPPED */); return FALSE; }
-    char *un = tt_w2acp((const WCHAR *)wn.c_str(), -1), *ud = tt_w2acp((const WCHAR *)wd.c_str(), -1);
-    if (!un || !ud) { free(un); free(ud); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    DWORD ln = (DWORD)strlen(un), ld = (DWORD)strlen(ud);
-    DWORD cur_n = *nlen, cur_d = *dlen;
-    bool small = cur_n < ln + 1 || cur_d < ld + 1;   /* as the W one: both sizes, nothing written */
-    if (!small && ((name && !tt_mem_writable(name, ln + 1)) || (dom && !tt_mem_writable(dom, ld + 1)))) {
+    bool raise_null = false;
+    BOOL ret = FALSE;
+    {
+        std::u16string wn, wd; int t = 0;
+        if (!lookup_sid_u16(sb.b, wn, wd, t)) { tt_set_last_error(1332 /* ERROR_NONE_MAPPED */); return FALSE; }
+        char *un = tt_w2acp((const WCHAR *)wn.c_str(), -1), *ud = tt_w2acp((const WCHAR *)wd.c_str(), -1);
+        if (!un || !ud) { free(un); free(ud); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        DWORD ln = (DWORD)strlen(un), ld = (DWORD)strlen(ud);
+        DWORD cur_n = *nlen, cur_d = *dlen;
+        bool small = cur_n < ln + 1 || cur_d < ld + 1;   /* as the W one: both sizes, nothing written */
+        if (small) {
+            *nlen = ln + 1; *dlen = ld + 1;
+            free(un); free(ud);
+            tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+            return FALSE;
+        }
+        if (!name || !dom) {
+            raise_null = true;
+        } else if (!tt_mem_writable(name, ln + 1) || !tt_mem_writable(dom, ld + 1)) {
+            free(un); free(ud);
+            tt_set_last_error(998 /* ERROR_NOACCESS */);
+            return FALSE;
+        } else {
+            memcpy(name, un, ln + 1); *nlen = ln;
+            memcpy(dom, ud, ld + 1); *dlen = ld;
+            *use = t;
+            ret = TRUE;
+        }
         free(un); free(ud);
-        tt_set_last_error(998 /* ERROR_NOACCESS */);
-        return FALSE;
     }
-    if (small) { *nlen = ln + 1; *dlen = ld + 1; }
-    else { if (name) memcpy(name, un, ln + 1); *nlen = ln; if (dom) memcpy(dom, ud, ld + 1); *dlen = ld; }
-    free(un); free(ud);
-    if (small) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-    if (use) *use = t;
-    return TRUE;
+    if (raise_null) { tt_raise_av(true, nullptr); return FALSE; }
+    return ret;
 }
 static bool lookup_name_u8(const char *acct_u8, bool has_acct, sid_buf &s, std::string &dom_u8, int &t)
 {
@@ -419,8 +445,7 @@ static bool lookup_name_u8(const char *acct_u8, bool has_acct, sid_buf &s, std::
     if (u && !strcasecmp(name, u) && dom_ok(host.c_str())) { s = user_sid(); return true; }
     if (!strcasecmp(name, host.c_str()) && dom_ok(host.c_str())) { s = user_sid(); s.b[1] = 4; t = 3; return true; }
     const char *canon = !strcasecmp(name, "LocalService") ? "LOCAL SERVICE"
-                      : !strcasecmp(name, "NetworkService") ? "NETWORK SERVICE"
-                      : !strcasecmp(name, "LocalSystem") ? "SYSTEM" : name;
+                      : !strcasecmp(name, "NetworkService") ? "NETWORK SERVICE" : name;
     for (const wk &w : known) {
         if (!strcasecmp(canon, w.name)) {
             if (!bs || (!w.domain[0] ? dom_pref.empty() : !strcasecmp(dom_pref.c_str(), w.domain))) {
@@ -437,8 +462,9 @@ WINAPI BOOL tt_sec::tt_LookupAccountNameW(const WCHAR *sys, const WCHAR *acct, v
     if (!probe_local_sys_w(sys, local)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     if (!local) { tt_set_last_error(1722 /* RPC_S_SERVER_UNAVAILABLE */); return FALSE; }
     if (!slen || !dlen) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!use) { tt_raise_av(true, nullptr); return FALSE; }
     if (!tt_mem_writable(slen, sizeof *slen) || !tt_mem_writable(dlen, sizeof *dlen) ||
-        (use && !tt_mem_writable(use, sizeof *use))) {
+        !tt_mem_writable(use, sizeof *use)) {
         tt_set_last_error(998 /* ERROR_NOACCESS */);
         return FALSE;
     }
@@ -454,22 +480,19 @@ WINAPI BOOL tt_sec::tt_LookupAccountNameW(const WCHAR *sys, const WCHAR *acct, v
     std::u16string wd = tt_utf8_to_u16(dom_u8.data(), dom_u8.size());
     DWORD l = sid_len(s.b), ld = (DWORD)wd.size();
     DWORD cur_s = *slen, cur_d = *dlen;
-    bool small = !sid || cur_s < l;
-    bool dom_small = !dom || cur_d < ld + 1;
-    if (dom_small) small = true;
-    if (!dom_small && !tt_mem_writable(dom, (size_t)(ld + 1) * sizeof(WCHAR))) {
+    if (!sid || cur_s < l || !dom || cur_d < ld + 1) {
+        *slen = l; *dlen = ld + 1;
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    if (!tt_mem_writable(dom, (size_t)(ld + 1) * sizeof(WCHAR)) || !tt_mem_writable(sid, l)) {
         tt_set_last_error(998 /* ERROR_NOACCESS */);
         return FALSE;
     }
-    if (!small && !tt_mem_writable(sid, l)) {
-        tt_set_last_error(998 /* ERROR_NOACCESS */);
-        return FALSE;
-    }
-    if (dom_small) { *dlen = ld + 1; }
-    else { memcpy(dom, wd.c_str(), (size_t)(ld + 1) * sizeof(WCHAR)); *dlen = small ? ld + 1 : ld; }
-    if (small) { *slen = l; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    memcpy(dom, wd.c_str(), (size_t)(ld + 1) * sizeof(WCHAR));
+    *dlen = ld;
     memcpy(sid, s.b, l);   /* on success cbSid stays as passed (Win11 26100), only a failure reports the size */
-    if (use) *use = t;
+    *use = t;
     return TRUE;
 }
 /* (it was unresolved: an import that returned 0 without an error) */
@@ -479,8 +502,9 @@ static WINAPI BOOL tt_LookupAccountNameA(const char *sys, const char *acct, void
     if (!probe_local_sys_a(sys, local)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     if (!local) { tt_set_last_error(1722 /* RPC_S_SERVER_UNAVAILABLE */); return FALSE; }
     if (!slen || !dlen) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!use) { tt_raise_av(true, nullptr); return FALSE; }
     if (!tt_mem_writable(slen, sizeof *slen) || !tt_mem_writable(dlen, sizeof *dlen) ||
-        (use && !tt_mem_writable(use, sizeof *use))) {
+        !tt_mem_writable(use, sizeof *use)) {
         tt_set_last_error(998 /* ERROR_NOACCESS */);
         return FALSE;
     }
@@ -505,20 +529,22 @@ static WINAPI BOOL tt_LookupAccountNameA(const char *sys, const char *acct, void
     if (!ud) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     DWORD l = sid_len(sb.b), ld = (DWORD)strlen(ud);
     DWORD cur_s = *slen, cur_d = *dlen;
-    bool small = !sid || cur_s < l;
-    bool dom_small = !dom || cur_d < ld + 1;
-    if (dom_small) small = true;
-    if ((!dom_small && !tt_mem_writable(dom, ld + 1)) || (!small && !tt_mem_writable(sid, l))) {
+    if (!sid || cur_s < l || !dom || cur_d < ld + 1) {
+        *slen = l; *dlen = ld + 1;
+        free(ud);
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    if (!tt_mem_writable(dom, ld + 1) || !tt_mem_writable(sid, l)) {
         free(ud);
         tt_set_last_error(998 /* ERROR_NOACCESS */);
         return FALSE;
     }
-    if (dom_small) { *dlen = ld + 1; }
-    else { memcpy(dom, ud, ld + 1); *dlen = small ? ld + 1 : ld; }
+    memcpy(dom, ud, ld + 1);
+    *dlen = ld;
     free(ud);
-    if (small) { *slen = l; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     memcpy(sid, sb.b, l);   /* cbSid stays as passed on success (Win11 26100) */
-    if (use) *use = t;
+    *use = t;
     return TRUE;
 }
 
