@@ -1007,6 +1007,7 @@ typedef struct {
     IMediaSample iface;
     LONG ref;
     BYTE buf[64];
+    BYTE *ptr_override;
     LONG reported_len;
 } HugeLenSample;
 
@@ -1017,7 +1018,11 @@ static HRESULT WINAPI hls_qi(IMediaSample *s, REFIID iid, void **out)
 }
 static ULONG WINAPI hls_addref(IMediaSample *s) { return (ULONG)InterlockedIncrement(&((HugeLenSample *)s)->ref); }
 static ULONG WINAPI hls_release(IMediaSample *s) { return (ULONG)InterlockedDecrement(&((HugeLenSample *)s)->ref); }
-static HRESULT WINAPI hls_getptr(IMediaSample *s, BYTE **p) { *p = ((HugeLenSample *)s)->buf; return S_OK; }
+static HRESULT WINAPI hls_getptr(IMediaSample *s, BYTE **p) {
+    HugeLenSample *hs = (HugeLenSample *)s;
+    *p = hs->ptr_override ? hs->ptr_override : hs->buf;
+    return S_OK;
+}
 static LONG WINAPI hls_getsize(IMediaSample *s) { return ((HugeLenSample *)s)->reported_len; }
 static HRESULT WINAPI hls_gettime(IMediaSample *s, REFERENCE_TIME *a, REFERENCE_TIME *b) { (void)s; *a = 0; *b = 10000; return S_OK; }
 static HRESULT WINAPI hls_settime(IMediaSample *s, REFERENCE_TIME *a, REFERENCE_TIME *b) { (void)s; (void)a; (void)b; return S_OK; }
@@ -1097,9 +1102,21 @@ static void test_h12m10_one(BOOL video)
             memset(&smp, 0, sizeof smp);
             smp.iface.lpVtbl = &g_hls_vtbl;
             smp.ref = 1;
-            smp.reported_len = 0x70000000; /* 1.75 GiB bogus length -> must return E_OUTOFMEMORY, never SIGABRT! */
+            smp.reported_len = 0x70000000; /* 1.75 GiB unreadable tail -> must return E_POINTER cleanly, never AV/SIGABRT! */
             HRESULT rhr = IMemInputPin_Receive(mip, &smp.iface);
-            CHECK(rhr == E_OUTOFMEMORY, "H12M-10(%d): huge src_len expected E_OUTOFMEMORY, got %#lx", video, (unsigned long)rhr);
+            CHECK(rhr == E_POINTER, "H12M-10(%d): huge unreadable src_len expected E_POINTER, got %#lx", video, (unsigned long)rhr);
+
+            /* Uncapped valid readable >64 MiB (65 MiB) sample -> must return S_OK cleanly (no artificial 64 MiB cap) */
+            const DWORD big_sz = 65u * 1024u * 1024u;
+            BYTE *big = (BYTE *)VirtualAlloc(NULL, big_sz, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            CHECK(big != NULL, "H12M-10(%d): VirtualAlloc 65 MiB", video);
+            if (big) {
+                smp.ptr_override = big;
+                smp.reported_len = (LONG)big_sz;
+                rhr = IMemInputPin_Receive(mip, &smp.iface);
+                CHECK(rhr == S_OK, "H12M-10(%d): valid 65 MiB sample expected S_OK, got %#lx", video, (unsigned long)rhr);
+                VirtualFree(big, 0, MEM_RELEASE);
+            }
             IBaseFilter_Stop(flt);
             if (mip) IMemInputPin_Release(mip);
             IPin_Disconnect(out);

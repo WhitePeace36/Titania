@@ -830,7 +830,7 @@ static WINAPI BOOL tt_PathIsExe(const WCHAR *szfile)
             ends_with_ci(s, (const WCHAR *)u".pif")) ? TRUE : FALSE;
 }
 
-static bool make_unique_path_impl(WCHAR *pszUniqueName, UINT cchMax, const WCHAR *pszDir, const WCHAR *pszShort, const WCHAR *pszLong)
+static bool make_unique_path_impl(WCHAR *pszUniqueName, UINT cchMax, const WCHAR *pszDir, const WCHAR *pszShort, const WCHAR *pszLong, bool split_path = false)
 {
     size_t bytes = 0;
     if (!pszUniqueName || !cchMax || !pszDir || !tt::checked_mul((size_t)cchMax, sizeof(WCHAR), &bytes) || !tt_mem_writable(pszUniqueName, bytes))
@@ -838,12 +838,22 @@ static bool make_unique_path_impl(WCHAR *pszUniqueName, UINT cchMax, const WCHAR
     size_t read_lim = (size_t)cchMax < 32760u ? (size_t)cchMax : 32760u;
     wstr dir, sname, lname;
     if (!safe_read_w(pszDir, dir, read_lim)) return false;
-    if (pszLong && safe_read_w(pszLong, lname, read_lim) && !lname.empty()) {
-        /* prefer long name */
-    } else if (pszShort && safe_read_w(pszShort, sname, read_lim) && !sname.empty()) {
-        lname = sname;
-    } else {
-        return false;
+    if (pszLong && !safe_read_w(pszLong, lname, read_lim)) return false;
+    if (lname.empty() && pszShort) {
+        if (!safe_read_w(pszShort, sname, read_lim)) return false;
+        lname = std::move(sname);
+    }
+    if (lname.empty()) {
+        if (!split_path) return false;
+        size_t sep = dir.find_last_of((const WCHAR *)u"\\/");
+        if (sep != wstr::npos) {
+            lname = dir.substr(sep + 1);
+            dir.resize(sep + 1);
+        } else {
+            lname = std::move(dir);
+            dir.clear();
+        }
+        if (lname.empty()) return false;
     }
     wstr base = dir;
     if (!base.empty() && base.back() != u'\\' && base.back() != u'/') base.push_back(u'\\');
@@ -866,7 +876,7 @@ static bool make_unique_path_impl(WCHAR *pszUniqueName, UINT cchMax, const WCHAR
 
 static WINAPI BOOL tt_PathYetAnotherMakeUniqueName(WCHAR *pszUniqueName, const WCHAR *pszPath, const WCHAR *pszShort, const WCHAR *pszFileSpec)
 {
-    return make_unique_path_impl(pszUniqueName, 260u, pszPath, pszShort, pszFileSpec) ? TRUE : FALSE;
+    return make_unique_path_impl(pszUniqueName, 260u, pszPath, pszShort, pszFileSpec, true) ? TRUE : FALSE;
 }
 
 static WINAPI BOOL tt_PathMakeUniqueName(WCHAR *pszUniqueName, UINT cchMax, const WCHAR *pszTemplate, const WCHAR *pszLongPlate, const WCHAR *pszDir)

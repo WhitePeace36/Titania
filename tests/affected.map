@@ -17264,3 +17264,11 @@ src/p3_nobuiltin_c.cpp               ^test_sib_oom_c_1440\b
 src/p4_doc_satellites.cpp            ^test_sib_oom_c_1440\b
 src/p4_tail_w2.cpp                   ^test_sib_oom_c_1440\b
 tests/test_sib_oom_c_1440.c          ^test_sib_oom_c_1440\b
+# Post-159 unlocked P1 fixes (dshow, actctx, shell32, ssdp_upnp, ntdll_sysinfo, dbghelp)
+src/dshow_classes.cpp                ^test_post159_p1_1440\b
+src/actctx.cpp                       ^test_post159_p1_1440\b
+src/shell32_fs.cpp                   ^test_post159_p1_1440\b
+src/util/ssdp_upnp.h                 ^test_post159_p1_1440\b
+src/ntdll_sysinfo.cpp                ^test_post159_p1_1440\b
+src/dbghelp.cpp                      ^test_post159_p1_1440\b
+tests/test_post159_p1_1440.c         ^test_post159_p1_1440\b

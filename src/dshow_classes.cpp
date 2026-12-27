@@ -3273,8 +3273,15 @@ static HRESULT colorconv_validate_mt(const AM_MEDIA_TYPE *mt)
     if (idx < 0) return S_FALSE;
     VIDEOINFOHEADER_ vih{};
     memcpy(&vih, mt->pbFormat, sizeof(vih));
+    LONG w = vih.bmiHeader.biWidth;
     LONG h = vih.bmiHeader.biHeight;
-    if (vih.bmiHeader.biWidth <= 0 || h == 0 || h == INT32_MIN)
+    if (w <= 0 || h == 0 || h == INT32_MIN)
+        return (HRESULT)0x80040200 /* VFW_E_INVALIDMEDIATYPE */;
+    /* DirectShow ALLOCATOR_PROPERTIES::cbBuffer / IMediaSample::GetSize() are signed 32-bit LONG. */
+    static constexpr uint32_t kSubBpp[6] = { 32, 32, 24, 16, 16, 8 };
+    uint64_t stride = 0, img_sz = 0;
+    if (!tt_dib_size((uint64_t)(uint32_t)w, (uint64_t)(uint32_t)(h < 0 ? -h : h),
+                     kSubBpp[idx], &stride, &img_sz, (uint64_t)INT32_MAX))
         return (HRESULT)0x80040200 /* VFW_E_INVALIDMEDIATYPE */;
     if (vih.bmiHeader.biCompression == 3 /* BI_BITFIELDS */) {
         if (vih.bmiHeader.biBitCount != 16 && vih.bmiHeader.biBitCount != 32)
@@ -4246,7 +4253,7 @@ public:
             LONG h = (vih->bmiHeader.biHeight != 0 && vih->bmiHeader.biHeight != INT32_MIN) ? vih->bmiHeader.biHeight : 240;
             LONG ah = h < 0 ? -h : h;
             uint64_t row_stride = 0, img_sz64 = 0;
-            if (!tt_dib_size((uint64_t)(uint32_t)w, (uint64_t)(uint32_t)ah, t.bitcount, &row_stride, &img_sz64, UINT32_MAX)) {
+            if (!tt_dib_size((uint64_t)(uint32_t)w, (uint64_t)(uint32_t)ah, t.bitcount, &row_stride, &img_sz64, (uint64_t)INT32_MAX)) {
                 tt_CoTaskMemFree(pb);
                 ds::mt_free(&in_mt);
                 return E_FAIL;
@@ -5897,7 +5904,7 @@ public:
                 if (owf.wBitsPerSample == 8 || owf.wBitsPerSample == 16) out_bits = owf.wBitsPerSample;
             }
             WORD blk = (WORD)(out_ch * (out_bits / 8));
-            tt_guest_need(src_p, (size_t)src_len);   /* a bad sample faults here, not under mpeg_mu_ */
+            if (!tt_mem_readable(src_p, (size_t)src_len)) return E_POINTER;
             size_t in_alloc = 0;
             if (!tt::checked_add((size_t)src_len, (size_t)AV_INPUT_BUFFER_PADDING_SIZE, &in_alloc)) return E_OUTOFMEMORY;
             std::unique_ptr<uint8_t, decltype(&free)> in_buf((uint8_t *)malloc(in_alloc), &free);
@@ -5905,7 +5912,8 @@ public:
             if (!tt_peek_copy(in_buf.get(), src_p, (size_t)src_len)) return E_POINTER;
             memset(in_buf.get() + (size_t)src_len, 0, AV_INPUT_BUFFER_PADDING_SIZE);
             src_p = in_buf.get();
-            tt::TryBuf pcm_out;
+            std::unique_ptr<tt::TryBuf> pcm_out(new (std::nothrow) tt::TryBuf());
+            if (!pcm_out) return E_OUTOFMEMORY;
             std::unique_ptr<uint8_t, decltype(&free)> pad_buf(nullptr, &free);
             size_t pad_cap = 0;
             HRESULT dec_hr = S_OK;
@@ -5971,15 +5979,18 @@ public:
                                 else { *dst++ = (uint8_t)v; *dst++ = (uint8_t)(v >> 8); }
                             }
                         }
-                        if (!pcm_out.append(ftmp.get(), fbytes)) { dec_hr = E_OUTOFMEMORY; break; }
+                        if (!pcm_out->append(ftmp.get(), fbytes)) { dec_hr = E_OUTOFMEMORY; break; }
                     }
                     if (dec_hr < 0) break;
                     pos += chunk;
                 }
                 pthread_mutex_unlock(&mpeg_mu_);
             }
+            in_buf.reset();
+            pad_buf.reset();
             if (dec_hr < 0) return dec_hr;
-            if (pcm_out.size() == 0) return S_OK;
+            if (pcm_out->size() == 0) return S_OK;
+            tt::UnwindUndo pcm_undo(pcm_out.get(), [](void *p) { delete static_cast<tt::TryBuf *>(p); });
             REFERENCE_TIME t0 = 0, t1 = 0;
             HRESULT thr;
             bool disc;
@@ -5987,20 +5998,19 @@ public:
             REFERENCE_TIME cur_pts = (thr == S_OK || thr == (HRESULT)0x00040270) ? t0 : stream_pts_;
             size_t off = 0;
             HRESULT last_hr = S_OK;
-            while (off < pcm_out.size()) {
+            while (off < pcm_out->size()) {
                 IMediaSample_ *out_s = nullptr;
                 HRESULT hr = op->get_buffer(&out_s);
                 if (hr < 0 || !out_s) return hr < 0 ? hr : E_FAIL;
+                tt::CallRefs orefs;
+                orefs.hold(out_s, [](void *x) { tt::com_release_safe(static_cast<IMediaSample_ *>(x)); });
                 BYTE *dst_p = nullptr;
                 LONG dst_cap = out_s->GetSize();
-                if (dst_cap <= 0 || out_s->GetPointer(&dst_p) < 0 || !dst_p) {
-                    out_s->Release();
-                    return E_FAIL;
-                }
-                size_t chunk = pcm_out.size() - off;
+                if (dst_cap <= 0 || out_s->GetPointer(&dst_p) < 0 || !dst_p) return E_FAIL;
+                size_t chunk = pcm_out->size() - off;
                 if (chunk > (size_t)dst_cap) chunk = ((size_t)dst_cap / blk) * blk;
-                if (chunk == 0) { out_s->Release(); return E_FAIL; }
-                memcpy(dst_p, pcm_out.data() + off, chunk);
+                if (chunk == 0) return E_FAIL;
+                memcpy(dst_p, pcm_out->data() + off, chunk);
                 out_s->SetActualDataLength((LONG)chunk);
                 uint64_t cframes = chunk / blk;
                 REFERENCE_TIME start = cur_pts;
@@ -6013,7 +6023,6 @@ public:
                 out_s->SetPreroll(FALSE);
                 out_s->SetDiscontinuity(disc && off == 0 ? TRUE : FALSE);
                 last_hr = op->deliver(out_s);
-                out_s->Release();
                 if (last_hr != S_OK) return last_hr;
                 off += chunk;
             }
@@ -6033,7 +6042,7 @@ public:
             HRESULT ghr;
             { tt::AppCall app; ghr = s->GetPointer(&src_p); }
             if (ghr < 0 || !src_p) return E_FAIL;
-            tt_guest_need(src_p, (size_t)src_len);   /* a bad sample faults here, not under mpeg_mu_ */
+            if (!tt_mem_readable(src_p, (size_t)src_len)) return E_POINTER;
             size_t in_alloc = 0;
             if (!tt::checked_add((size_t)src_len, (size_t)AV_INPUT_BUFFER_PADDING_SIZE, &in_alloc)) return E_OUTOFMEMORY;
             std::unique_ptr<uint8_t, decltype(&free)> in_buf((uint8_t *)malloc(in_alloc), &free);
@@ -6041,7 +6050,8 @@ public:
             if (!tt_peek_copy(in_buf.get(), src_p, (size_t)src_len)) return E_POINTER;
             memset(in_buf.get() + (size_t)src_len, 0, AV_INPUT_BUFFER_PADDING_SIZE);
             bool is_seq_end = (src_len == 4 && in_buf.get()[0] == 0x00 && in_buf.get()[1] == 0x00 && in_buf.get()[2] == 0x01 && in_buf.get()[3] == 0xb7);
-            std::vector<MpegBuf> frames;
+            std::unique_ptr<std::vector<MpegBuf>> frames(new (std::nothrow) std::vector<MpegBuf>());
+            if (!frames) return E_OUTOFMEMORY;
             {
                 pthread_mutex_lock(&mpeg_mu_);
                 if (!mpeg_open_locked(AV_CODEC_ID_MPEG1VIDEO)) {
@@ -6058,21 +6068,25 @@ public:
                 while (av.avcodec_receive_frame(mpeg_ctx_, mpeg_frm_) >= 0) {
                     MpegBuf img;
                     if (mpeg_convert_video_locked(mpeg_frm_, op->mt_, &img))
-                        frames.push_back(std::move(img));
+                        frames->push_back(std::move(img));
                 }
                 if (is_seq_end) av.avcodec_flush_buffers(mpeg_ctx_);
                 pthread_mutex_unlock(&mpeg_mu_);
             }
+            in_buf.reset();
+            tt::UnwindUndo frames_undo(frames.get(), [](void *p) { delete static_cast<std::vector<MpegBuf> *>(p); });
             REFERENCE_TIME t0 = 0, t1 = 0;
             HRESULT thr;
             bool disc;
             { tt::AppCall app; thr = s->GetTime(&t0, &t1); disc = (s->IsDiscontinuity() == S_OK); }
             bool has_ts = (thr == S_OK || thr == (HRESULT)0x00040270);
             HRESULT last_hr = S_OK;
-            for (size_t fi = 0; fi < frames.size(); ++fi) {
+            for (size_t fi = 0; fi < frames->size(); ++fi) {
                 IMediaSample_ *out_s = nullptr;
                 HRESULT hr = op->get_buffer(&out_s);
                 if (hr < 0 || !out_s) return hr < 0 ? hr : E_FAIL;
+                tt::CallRefs orefs;
+                orefs.hold(out_s, [](void *x) { tt::com_release_safe(static_cast<IMediaSample_ *>(x)); });
                 AM_MEDIA_TYPE *dyn = nullptr;
                 LONG dyn_len = 0;
                 if (out_s->GetMediaType(&dyn) == S_OK && dyn) {
@@ -6086,8 +6100,8 @@ public:
                 LONG out_len = dyn_len > 0 ? dyn_len : (op->mt_.lSampleSize > 0 ? (LONG)op->mt_.lSampleSize : dst_cap);
                 if (out_len > dst_cap) out_len = dst_cap;
                 if (out_len > 0 && out_s->GetPointer(&dst_p) >= 0 && dst_p) {
-                    size_t cp = frames[fi].n < (size_t)out_len ? frames[fi].n : (size_t)out_len;
-                    if (cp) memcpy(dst_p, frames[fi].p, cp);
+                    size_t cp = (*frames)[fi].n < (size_t)out_len ? (*frames)[fi].n : (size_t)out_len;
+                    if (cp) memcpy(dst_p, (*frames)[fi].p, cp);
                     if (cp < (size_t)out_len) memset(dst_p + cp, 0, (size_t)out_len - cp);
                 }
                 out_s->SetActualDataLength(out_len > 0 ? out_len : 0);
@@ -6098,7 +6112,6 @@ public:
                 out_s->SetSyncPoint(TRUE);
                 out_s->SetDiscontinuity(disc && fi == 0 ? TRUE : FALSE);
                 last_hr = op->deliver(out_s);
-                out_s->Release();
                 if (last_hr != S_OK) return last_hr;
             }
             return last_hr;

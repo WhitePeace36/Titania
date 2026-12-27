@@ -2957,6 +2957,31 @@ std::string file_of_path(const std::string &s)
     return pos == std::string::npos ? s : s.substr(pos + 1);
 }
 
+template <class ReadFn>
+static bool stream_cstr_bounded(ReadFn &&read_at, uint64_t off, uint64_t max_n, std::string &out)
+{
+    std::string().swap(out);
+    tt::TryBuf tb;
+    char chunk[1024];
+    uint64_t pos = 0;
+    while (pos < max_n) {
+        size_t want = (size_t)std::min<uint64_t>(max_n - pos, sizeof chunk);
+        if (!read_at(off + pos, chunk, want)) return false;
+        const void *nul = memchr(chunk, 0, want);
+        size_t take = nul ? (size_t)((const char *)nul - chunk) : want;
+        if (take && !tb.append(chunk, take)) return false;
+        if (nul) break;
+        pos += want;
+    }
+    if (tb.size()) {
+        size_t need = 0;
+        if (tb.size() > out.max_size() || !tt::checked_add(tb.size(), (size_t)1, &need) || !tt::try_alloc_probe(need))
+            return false;
+        out.assign(tb.data(), tb.size());
+    }
+    return true;
+}
+
 void load_pdb(sym_process *p, module_info &mi)
 {
     if (mi.loaded_pdb_syms) return;
@@ -2994,29 +3019,40 @@ void load_pdb(sym_process *p, module_info &mi)
         uintptr_t dd_addr = 0;
         if (peek_pe_dir((const void *)b, 6 /* DEBUG */, &drva, &dsz) &&
             tt::checked_add<uintptr_t>(b, drva, &dd_addr)) {
-            DWORD count = std::min<DWORD>(dsz / (DWORD)sizeof(IMAGE_DEBUG_DIRECTORY), 64u);
-            for (DWORD k = 0; k < count; k++) {
+            DWORD count = dsz / (DWORD)sizeof(IMAGE_DEBUG_DIRECTORY);
+            IMAGE_DEBUG_DIRECTORY batch[32];
+            bool found_cv = false;
+            for (DWORD base_k = 0; base_k < count && !found_cv; ) {
+                DWORD n = std::min<DWORD>(count - base_k, 32u);
+                size_t ent_off = 0;
                 uintptr_t ent_addr = 0;
-                IMAGE_DEBUG_DIRECTORY dd{};
-                if (!tt::checked_add<uintptr_t>(dd_addr, (size_t)k * sizeof dd, &ent_addr) ||
-                    !tt_peek_copy(&dd, (const void *)ent_addr, sizeof dd)) break;
-                if (dd.Type == 2 /* CODEVIEW */ && dd.AddressOfRawData && dd.SizeOfData > 24 && dd.SizeOfData < 4096) {
-                    uintptr_t cv_addr = 0, cv_end = 0;
-                    std::unique_ptr<uint8_t[]> cv(new (std::nothrow) uint8_t[dd.SizeOfData]);
-                    if (cv && tt::checked_add<uintptr_t>(b, dd.AddressOfRawData, &cv_addr) &&
-                        tt::checked_add<uintptr_t>(cv_addr, dd.SizeOfData, &cv_end) &&
-                        tt_peek_copy(cv.get(), (const void *)cv_addr, dd.SizeOfData) &&
-                        memcmp(cv.get(), "RSDS", 4) == 0) {
-                        has_rsds = true;
-                        memcpy(rsds_guid, cv.get() + 4, 16);
-                        memcpy(&rsds_age, cv.get() + 20, 4);
-                        size_t max_n = dd.SizeOfData - 24;
-                        const void *nul = memchr(cv.get() + 24, 0, max_n);
-                        size_t plen = nul ? (size_t)((const uint8_t *)nul - (cv.get() + 24)) : max_n;
-                        add_rsds_cands(std::string((const char *)(cv.get() + 24), plen));
-                        break;
+                if (!tt::checked_mul<size_t>(base_k, sizeof(IMAGE_DEBUG_DIRECTORY), &ent_off) ||
+                    !tt::checked_add<uintptr_t>(dd_addr, ent_off, &ent_addr) ||
+                    !tt_peek_copy(batch, (const void *)ent_addr, (size_t)n * sizeof(IMAGE_DEBUG_DIRECTORY)))
+                    break;
+                for (DWORD k = 0; k < n; k++) {
+                    const IMAGE_DEBUG_DIRECTORY &dd = batch[k];
+                    if (dd.Type == 2 /* CODEVIEW */ && dd.AddressOfRawData && dd.SizeOfData >= 24) {
+                        uintptr_t cv_addr = 0, cv_end = 0;
+                        uint8_t hdr[24];
+                        if (tt::checked_add<uintptr_t>(b, dd.AddressOfRawData, &cv_addr) &&
+                            tt::checked_add<uintptr_t>(cv_addr, dd.SizeOfData, &cv_end) &&
+                            tt_peek_copy(hdr, (const void *)cv_addr, sizeof hdr) &&
+                            memcmp(hdr, "RSDS", 4) == 0) {
+                            has_rsds = true;
+                            memcpy(rsds_guid, hdr + 4, 16);
+                            memcpy(&rsds_age, hdr + 20, 4);
+                            std::string cv_path;
+                            if (stream_cstr_bounded(
+                                    [](uint64_t a, void *dst, size_t len) { return tt_peek_copy(dst, (const void *)(uintptr_t)a, len); },
+                                    (uint64_t)(cv_addr + 24), dd.SizeOfData - 24u, cv_path))
+                                add_rsds_cands(cv_path);
+                            found_cv = true;
+                            break;
+                        }
                     }
                 }
+                base_k += n;
             }
         }
     }
@@ -3664,56 +3700,49 @@ static bool read_pe_file_debug_info(const char *unix_path, DWORD *out_ts, DWORD 
     if (!sig_only_mode && dbg_dir.Size > f.size - dfo) return true;
     if (out_has_debug_dir) *out_has_debug_dir = true;
 
-    DWORD max_cnt = sig_only_mode ? 32u : 64u;
-    DWORD cnt = std::min<DWORD>(dbg_dir.Size / sizeof(IMAGE_DEBUG_DIRECTORY), max_cnt);
     uint64_t avail_cnt = (f.size - dfo) / sizeof(IMAGE_DEBUG_DIRECTORY);
-    if ((uint64_t)cnt > avail_cnt) cnt = (DWORD)avail_cnt;
+    DWORD cnt = (DWORD)std::min<uint64_t>(dbg_dir.Size / sizeof(IMAGE_DEBUG_DIRECTORY), avail_cnt);
     if (!cnt) return true;
 
-    std::vector<IMAGE_DEBUG_DIRECTORY> entries(cnt);
-    if (!tt_pread_all(f.fd, entries.data(), (size_t)cnt * sizeof(IMAGE_DEBUG_DIRECTORY), dfo)) return true;
-    for (DWORD k = 0; k < cnt; k++) {
-        const IMAGE_DEBUG_DIRECTORY &dd = entries[k];
-        if (!dd.PointerToRawData || (uint64_t)dd.PointerToRawData > f.size || (uint64_t)dd.SizeOfData > f.size - dd.PointerToRawData)
-            continue;
-        if (dd.Type == 2 /* CODEVIEW */) {
-            if (sig_only_mode && (dd.SizeOfData <= 24 || dd.SizeOfData >= 4096)) continue;
-            uint32_t take = std::min<uint32_t>(dd.SizeOfData, 4096u);
-            if (take < 16) continue;
-            std::unique_ptr<uint8_t[]> cv(new (std::nothrow) uint8_t[take]);
-            if (!cv || !tt_pread_all(f.fd, cv.get(), take, dd.PointerToRawData)) continue;
-            if (take >= 24 && memcmp(cv.get(), "RSDS", 4) == 0) {
-                if (out_pdb_guid) memcpy(out_pdb_guid, cv.get() + 4, 16);
-                if (out_pdb_age) memcpy(out_pdb_age, cv.get() + 20, 4);
-                if (out_pdb_name) {
-                    const char *ns = (const char *)(cv.get() + 24);
-                    out_pdb_name->assign(ns, strnlen(ns, take - 24));
+    auto read_fd = [&](uint64_t off, void *dst, size_t len) { return tt_pread_all(f.fd, dst, len, off); };
+    IMAGE_DEBUG_DIRECTORY batch[32];
+    bool stop = false;
+    for (DWORD base_k = 0; base_k < cnt && !stop; ) {
+        DWORD n = std::min<DWORD>(cnt - base_k, 32u);
+        if (!tt_pread_all(f.fd, batch, (size_t)n * sizeof(IMAGE_DEBUG_DIRECTORY), dfo + (uint64_t)base_k * sizeof(IMAGE_DEBUG_DIRECTORY)))
+            return true;
+        for (DWORD k = 0; k < n; k++) {
+            const IMAGE_DEBUG_DIRECTORY &dd = batch[k];
+            if (!dd.PointerToRawData || (uint64_t)dd.PointerToRawData > f.size || (uint64_t)dd.SizeOfData > f.size - dd.PointerToRawData)
+                continue;
+            if (dd.Type == 2 /* CODEVIEW */ && dd.SizeOfData >= 16) {
+                uint8_t hdr[24];
+                size_t hlen = dd.SizeOfData >= 24 ? 24u : 16u;
+                if (!tt_pread_all(f.fd, hdr, hlen, dd.PointerToRawData)) continue;
+                if (dd.SizeOfData >= 24 && memcmp(hdr, "RSDS", 4) == 0) {
+                    if (out_pdb_guid) memcpy(out_pdb_guid, hdr + 4, 16);
+                    if (out_pdb_age) memcpy(out_pdb_age, hdr + 20, 4);
+                    if (out_pdb_name) stream_cstr_bounded(read_fd, (uint64_t)dd.PointerToRawData + 24u, dd.SizeOfData - 24u, *out_pdb_name);
+                    if (out_has_rsds) *out_has_rsds = true;
+                    if (sig_only_mode) { stop = true; break; }
+                } else if (!sig_only_mode && memcmp(hdr, "NB10", 4) == 0) {
+                    if (out_has_nb10) *out_has_nb10 = true;
+                    if (out_pdb_sig) memcpy(out_pdb_sig, hdr + 8, 4);
+                    if (out_pdb_age) memcpy(out_pdb_age, hdr + 12, 4);
+                    if (out_pdb_name) stream_cstr_bounded(read_fd, (uint64_t)dd.PointerToRawData + 16u, dd.SizeOfData - 16u, *out_pdb_name);
                 }
-                if (out_has_rsds) *out_has_rsds = true;
-                if (sig_only_mode) break;
-            } else if (!sig_only_mode && memcmp(cv.get(), "NB10", 4) == 0) {
-                if (out_has_nb10) *out_has_nb10 = true;
-                if (out_pdb_sig) memcpy(out_pdb_sig, cv.get() + 8, 4);
-                if (out_pdb_age) memcpy(out_pdb_age, cv.get() + 12, 4);
-                if (out_pdb_name) {
-                    const char *ns = (const char *)(cv.get() + 16);
-                    out_pdb_name->assign(ns, strnlen(ns, take - 16));
-                }
-            }
-        } else if (!sig_only_mode && dd.Type == 4 /* MISC */ && stripped && out_dbg_name && out_dbg_name->empty() && dd.SizeOfData > 12) {
-            uint32_t take = std::min<uint32_t>(dd.SizeOfData, 4096u);
-            std::unique_ptr<uint8_t[]> misc(new (std::nothrow) uint8_t[take]);
-            if (!misc || !tt_pread_all(f.fd, misc.get(), take, dd.PointerToRawData)) continue;
-            uint32_t mtype = 0, mlen = 0;
-            memcpy(&mtype, misc.get(), 4);
-            memcpy(&mlen, misc.get() + 4, 4);
-            uint8_t unicode = misc[8];
-            if (mtype == 1 && !unicode && mlen <= dd.SizeOfData && mlen > 12) {
-                uint32_t ncap = std::min(mlen, take) - 12u;
-                const char *ns = (const char *)(misc.get() + 12);
-                out_dbg_name->assign(ns, strnlen(ns, ncap));
+            } else if (!sig_only_mode && dd.Type == 4 /* MISC */ && stripped && out_dbg_name && out_dbg_name->empty() && dd.SizeOfData > 12) {
+                uint8_t mhdr[12];
+                if (!tt_pread_all(f.fd, mhdr, sizeof mhdr, dd.PointerToRawData)) continue;
+                uint32_t mtype = 0, mlen = 0;
+                memcpy(&mtype, mhdr, 4);
+                memcpy(&mlen, mhdr + 4, 4);
+                uint8_t unicode = mhdr[8];
+                if (mtype == 1 && !unicode && mlen <= dd.SizeOfData && mlen > 12)
+                    stream_cstr_bounded(read_fd, (uint64_t)dd.PointerToRawData + 12u, mlen - 12u, *out_dbg_name);
             }
         }
+        base_k += n;
     }
     return true;
 }
@@ -5284,39 +5313,35 @@ static bool read_dbg_file_info(const char *unix_path, DWORD *out_ts, DWORD *out_
     uint64_t dd_off = 48ull + (uint64_t)nsec * 40ull + (uint64_t)exp_sz;
     if (dbg_sz >= 28 && dd_off <= f.size && dbg_sz <= f.size - dd_off) {
         if (out_has_dbgdir) *out_has_dbgdir = true;
-        uint32_t cnt = dbg_sz / 28;
-        if (cnt > 64) cnt = 64;
-        std::vector<uint8_t> ddir((size_t)cnt * 28u);
-        if (tt_pread_all(f.fd, ddir.data(), ddir.size(), dd_off)) {
-            for (uint32_t i = 0; i < cnt; i++) {
-                const uint8_t *e = ddir.data() + (size_t)i * 28u;
-                uint32_t dtype = 0, dsz = 0, praw = 0;
-                memcpy(&dtype, e + 12, 4);
-                memcpy(&dsz, e + 16, 4);
-                memcpy(&praw, e + 24, 4);
-                if (dtype != 2 /* CODEVIEW */ || !praw || (uint64_t)praw > f.size || (uint64_t)dsz > f.size - praw) continue;
-                uint32_t take = std::min<uint32_t>(dsz, 4096u);
-                if (take < 16) continue;
-                std::unique_ptr<uint8_t[]> cv(new (std::nothrow) uint8_t[take]);
-                if (!cv || !tt_pread_all(f.fd, cv.get(), take, praw)) continue;
-                if (take >= 24 && memcmp(cv.get(), "RSDS", 4) == 0) {
+        uint32_t cnt = dbg_sz / 28u;
+        auto read_fd = [&](uint64_t off, void *dst, size_t len) { return tt_pread_all(f.fd, dst, len, off); };
+        IMAGE_DEBUG_DIRECTORY batch[32];
+        for (uint32_t base_i = 0; base_i < cnt; ) {
+            uint32_t n = std::min<uint32_t>(cnt - base_i, 32u);
+            if (!tt_pread_all(f.fd, batch, (size_t)n * sizeof(IMAGE_DEBUG_DIRECTORY), dd_off + (uint64_t)base_i * sizeof(IMAGE_DEBUG_DIRECTORY)))
+                break;
+            for (uint32_t i = 0; i < n; i++) {
+                const IMAGE_DEBUG_DIRECTORY &dd = batch[i];
+                if (dd.Type != 2 /* CODEVIEW */ || !dd.PointerToRawData ||
+                    (uint64_t)dd.PointerToRawData > f.size || (uint64_t)dd.SizeOfData > f.size - dd.PointerToRawData ||
+                    dd.SizeOfData < 16)
+                    continue;
+                uint8_t hdr[24];
+                size_t hlen = dd.SizeOfData >= 24 ? 24u : 16u;
+                if (!tt_pread_all(f.fd, hdr, hlen, dd.PointerToRawData)) continue;
+                if (dd.SizeOfData >= 24 && memcmp(hdr, "RSDS", 4) == 0) {
                     if (out_has_rsds) *out_has_rsds = true;
-                    if (out_guid) memcpy(out_guid, cv.get() + 4, 16);
-                    if (out_age) memcpy(out_age, cv.get() + 20, 4);
-                    if (out_pdb_name) {
-                        const char *ns = (const char *)(cv.get() + 24);
-                        out_pdb_name->assign(ns, strnlen(ns, take - 24));
-                    }
-                } else if (memcmp(cv.get(), "NB10", 4) == 0) {
+                    if (out_guid) memcpy(out_guid, hdr + 4, 16);
+                    if (out_age) memcpy(out_age, hdr + 20, 4);
+                    if (out_pdb_name) stream_cstr_bounded(read_fd, (uint64_t)dd.PointerToRawData + 24u, dd.SizeOfData - 24u, *out_pdb_name);
+                } else if (memcmp(hdr, "NB10", 4) == 0) {
                     if (out_has_nb10) *out_has_nb10 = true;
-                    if (out_sig) memcpy(out_sig, cv.get() + 8, 4);
-                    if (out_age) memcpy(out_age, cv.get() + 12, 4);
-                    if (out_pdb_name) {
-                        const char *ns = (const char *)(cv.get() + 16);
-                        out_pdb_name->assign(ns, strnlen(ns, take - 16));
-                    }
+                    if (out_sig) memcpy(out_sig, hdr + 8, 4);
+                    if (out_age) memcpy(out_age, hdr + 12, 4);
+                    if (out_pdb_name) stream_cstr_bounded(read_fd, (uint64_t)dd.PointerToRawData + 16u, dd.SizeOfData - 16u, *out_pdb_name);
                 }
             }
+            base_i += n;
         }
     }
     return true;

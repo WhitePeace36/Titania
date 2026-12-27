@@ -1041,6 +1041,7 @@ namespace {
 pthread_mutex_t cpuset_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<ULONG> process_sets;                            /* SetProcessDefaultCpuSets */
 std::unordered_map<uint64_t, std::vector<ULONG>> thread_sets;  /* SetThreadSelectedCpuSets, by t->serial */
+size_t thread_sets_prune_at = 64;
 
 tt_thread *thread_of_handle(HANDLE h, tt::Ref &ref, DWORD *rights)
 {
@@ -1164,7 +1165,7 @@ static WINAPI BOOL tt_SetThreadSelectedCpuSets(HANDLE thread, const ULONG *ids, 
     tt::ScopedLock l(cpuset_lock);
     if (t->finished) return TRUE;
     if (count) {
-        if (thread_sets.size() > 64) {
+        if (thread_sets.size() >= thread_sets_prune_at) {
             std::unordered_set<uint64_t> live;
             {
                 tt::ScopedRdLock rlk(tt_threads_lock);
@@ -1174,6 +1175,8 @@ static WINAPI BOOL tt_SetThreadSelectedCpuSets(HANDLE thread, const ULONG *ids, 
             for (auto it = thread_sets.begin(); it != thread_sets.end(); )
                 if (live.find(it->first) == live.end()) it = thread_sets.erase(it);
                 else ++it;
+            size_t sz = thread_sets.size();
+            thread_sets_prune_at = (sz > SIZE_MAX / 2) ? SIZE_MAX : std::max<size_t>(64, sz * 2);
         }
         thread_sets[t->serial] = std::move(local);
     } else thread_sets.erase(t->serial);   /* back to the process default */

@@ -386,7 +386,7 @@ static inline bool tt_upnp_http_exchange(const tt_upnp_url &url, const char *met
                                          int timeout_ms, int &http_status, std::string &resp_body)
 {
     http_status = 0;
-    resp_body.clear();
+    std::string().swap(resp_body);
     if (!tt_ssdp_is_safe_token(url.host, 253) || !tt_ssdp_is_safe_token(url.path, 1024)) return false;
 
     /* Numeric IPv4 literals only: never block in getaddrinfo() and block SSRF to non-LAN/metadata targets. */
@@ -489,6 +489,15 @@ static inline bool tt_upnp_http_exchange(const tt_upnp_url &url, const char *met
                 chunked = true;
         }
     }
+    auto assign_resp = [&](const char *src, size_t n) -> bool {
+        if (!n) return true;
+        std::string().swap(resp_body);
+        size_t need = 0;
+        if (n > resp_body.max_size() || !tt::checked_add(n, (size_t)1, &need) || !tt::try_alloc_probe(need))
+            return false;
+        resp_body.assign(src, n);
+        return true;
+    };
     if (chunked) {
         tt::TryBuf dec;
         size_t off = 0;
@@ -507,13 +516,10 @@ static inline bool tt_upnp_http_exchange(const tt_upnp_url &url, const char *met
             if (off < body.size() && body[off] == '\r') off++;
             if (off < body.size() && body[off] == '\n') off++;
         }
-        if (dec.size()) {
-            if (!tt::try_alloc_probe(dec.size() + 1)) return false;
-            resp_body.assign(dec.data(), dec.size());
-        }
+        raw = tt::TryBuf{};
+        if (!assign_resp(dec.data(), dec.size())) return false;
     } else if (!body.empty()) {
-        if (!tt::try_alloc_probe(body.size() + 1)) return false;
-        resp_body.assign(body.data(), body.size());
+        if (!assign_resp(body.data(), body.size())) return false;
     }
     return true;
 }

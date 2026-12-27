@@ -2658,6 +2658,7 @@ static WINAPI BOOL tt_DeactivateActCtx(DWORD flags, ULONG_PTR cookie)
         tt_RaiseException(0xC000000D /* STATUS_INVALID_PARAMETER */, EXCEPTION_NONCONTINUABLE, 0, nullptr);
         return FALSE;
     }
+    if (act_depth == 0) return TRUE; /* Win11 26100 (S126-WO-03): empty stack returns TRUE, LastError untouched */
     int i = act_depth - 1;
     while (i >= 0 && act_stack[i].cookie != cookie) i--;
     /* Win11 26100 raises STATUS_INVALID_PARAMETER for untagged cookies, STATUS_SXS_INVALID_DEACTIVATION for valid-format
