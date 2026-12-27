@@ -6339,7 +6339,8 @@ ULONG WINAPI CreateTypeInfo2Impl::Release()
 
 void CreateTypeInfo2Impl::ensure_layout(int rec_depth)
 {
-    if (rec_depth >= 16) return;
+    static __thread int layout_depth = 0;
+    if (rec_depth >= 16 || layout_depth >= 16) return;
     int my_kind = 0;
     bool have_impl = false;
     HREFTYPE impl0 = 0;
@@ -6349,6 +6350,16 @@ void CreateTypeInfo2Impl::ensure_layout(int rec_depth)
         my_kind = tkind;
         if (!impls.empty()) { have_impl = true; impl0 = impls[0].first; }
     }
+    tt_undo_left();
+    int saved_ldepth = 0;
+    tt::UnwindUndo ldepth_undo(
+        [&] { return (void *)(uintptr_t)(saved_ldepth = layout_depth); },
+        [](void *p) { layout_depth = (int)(uintptr_t)p; });
+    struct LayoutDepthGuard {
+        int &d; int saved; tt::UnwindUndo &u;
+        LayoutDepthGuard(int &x, int s, tt::UnwindUndo &uu) : d(x), saved(s), u(uu) { d++; }
+        ~LayoutDepthGuard() { u.back(); d = saved; }
+    } ldg(layout_depth, saved_ldepth, ldepth_undo);
     int sk = ctl_lib_syskind(this);
     uint32_t ptr_sz = (sk == 3 /* SYS_WIN64 */) ? 8u : 4u;
     int depth = 0;
@@ -6375,7 +6386,11 @@ void CreateTypeInfo2Impl::ensure_layout(int rec_depth)
                         {
                             tt::ScopedLock ll(lib->lock);
                             for (auto *x : lib->types) {
-                                if (static_cast<ICreateTypeInfo_ *>(x) == base_cti && x != this) { bimpl = x; bimpl->pin_ref(); break; }
+                                if (static_cast<ICreateTypeInfo_ *>(x) == base_cti) {
+                                    local = true;
+                                    if (x != this) { bimpl = x; bimpl->pin_ref(); }
+                                    break;
+                                }
                             }
                         }
                         lib->Release();
@@ -7004,32 +7019,49 @@ struct LiveTypeComp final : ITypeComp {
         }
         if (name_seen) return (HRESULT)0x80028CA0; /* TYPE_E_TYPEMISMATCH */
         if (tk == 3 /* TKIND_INTERFACE */ && nimpl > 0) {
-            HREFTYPE href = 0;
-            ITypeInfo *base_ti = nullptr;
-            if (ti->GetRefTypeOfImplType(0, &href) >= 0 && ti->GetRefTypeInfo(href, &base_ti) >= 0 && base_ti) {
-                auto rel_unk = [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); };
-                ITypeComp *base_tc = nullptr;
-                HRESULT bhr = E_FAIL;
-                tt::UnwindUndo tc_u(nullptr, rel_unk);
-                {
-                    tt::UnwindUndo ti_u(base_ti, rel_unk);
-                    if (tt_probe_com_slots(base_ti, { 4 })) { tt::AppCall app; bhr = base_ti->GetTypeComp(&base_tc); }
-                    if (bhr >= 0 && base_tc) tc_u.held(base_tc);
-                    ti_u.end();
-                    tt::com_release_safe(base_ti);
-                }
-                if (bhr >= 0 && base_tc) {
-                    if (tt_probe_com_slots(base_tc, { 3 })) {
-                        tt::AppCall app;
-                        bhr = base_tc->Bind(const_cast<WCHAR *>(want.c_str()), lHashVal, wFlags, ppTInfo, pDescKind, pBindPtr);
+            static __thread int bind_depth = 0;
+            tt_undo_left();
+            if (bind_depth < 16) {
+                int saved_depth = 0;
+                tt::UnwindUndo depth_undo(
+                    [&] { return (void *)(uintptr_t)(saved_depth = bind_depth); },
+                    [](void *p) { bind_depth = (int)(uintptr_t)p; });
+                struct BindDepthGuard {
+                    int &d; int saved; tt::UnwindUndo &u;
+                    BindDepthGuard(int &x, int s, tt::UnwindUndo &uu) : d(x), saved(s), u(uu) { d++; }
+                    ~BindDepthGuard() { u.back(); d = saved; }
+                } dg(bind_depth, saved_depth, depth_undo);
+                HREFTYPE href = 0;
+                ITypeInfo *base_ti = nullptr;
+                if (ti->GetRefTypeOfImplType(0, &href) >= 0 && ti->GetRefTypeInfo(href, &base_ti) >= 0 && base_ti) {
+                    if (base_ti == ti) {
+                        tt::com_release_safe(base_ti);
                     } else {
-                        bhr = E_FAIL;
+                        auto rel_unk = [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); };
+                        ITypeComp *base_tc = nullptr;
+                        HRESULT bhr = E_FAIL;
+                        tt::UnwindUndo tc_u(nullptr, rel_unk);
+                        {
+                            tt::UnwindUndo ti_u(base_ti, rel_unk);
+                            if (tt_probe_com_slots(base_ti, { 4 })) { tt::AppCall app; bhr = base_ti->GetTypeComp(&base_tc); }
+                            if (bhr >= 0 && base_tc) tc_u.held(base_tc);
+                            ti_u.end();
+                            tt::com_release_safe(base_ti);
+                        }
+                        if (bhr >= 0 && base_tc) {
+                            if (tt_probe_com_slots(base_tc, { 3 })) {
+                                tt::AppCall app;
+                                bhr = base_tc->Bind(const_cast<WCHAR *>(want.c_str()), lHashVal, wFlags, ppTInfo, pDescKind, pBindPtr);
+                            } else {
+                                bhr = E_FAIL;
+                            }
+                            tc_u.end();
+                            tt::com_release_safe(base_tc);
+                            return bhr;
+                        }
+                        tc_u.end();
                     }
-                    tc_u.end();
-                    tt::com_release_safe(base_tc);
-                    return bhr;
                 }
-                tc_u.end();
             }
         }
         return S_OK;

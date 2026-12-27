@@ -1116,6 +1116,52 @@ static void test_oleaut_views_and_typecomp(void)
             if (der_ti2) ITypeInfo2_Release(der_ti2);
             ICreateTypeInfo_Release(der_cti);
         }
+
+        /* R2 #1: Cyclic TKIND_INTERFACE inheritance must not overflow stack in LiveTypeComp::Bind */
+        ICreateTypeInfo *cyc_cti = NULL;
+        if (ICreateTypeLib2_CreateTypeInfo(ctl, (LPOLESTR)L"ICycSelf", TKIND_INTERFACE, &cyc_cti) == S_OK && cyc_cti) {
+            ITypeInfo2 *cyc_ti2 = NULL;
+            ICreateTypeInfo_QueryInterface(cyc_cti, &IID_ITypeInfo2, (void **)&cyc_ti2);
+            HREFTYPE chref = 0;
+            CHK(ICreateTypeInfo_AddRefTypeInfo(cyc_cti, (ITypeInfo *)cyc_ti2, &chref) == S_OK, "ICycSelf AddRefTypeInfo");
+            CHK(ICreateTypeInfo_AddImplType(cyc_cti, 0, chref) == S_OK, "ICycSelf AddImplType");
+            ITypeComp *ctc = NULL;
+            CHK(ITypeInfo2_GetTypeComp(cyc_ti2, &ctc) == S_OK && ctc, "ICycSelf GetTypeComp");
+            if (ctc) {
+                ITypeInfo *bti = (ITypeInfo *)(ULONG_PTR)0x1; DESCKIND dk = DESCKIND_FUNCDESC; BINDPTR bp; memset(&bp, 0, sizeof(bp));
+                CHK(ITypeComp_Bind(ctc, (LPOLESTR)L"Missing", 0, INVOKE_FUNC, &bti, &dk, &bp) == S_OK &&
+                    dk == DESCKIND_NONE && bti == NULL,
+                    "R2 #1 self-cyclic TypeComp::Bind(Missing) failed dk=%d bti=%p", (int)dk, bti);
+                ITypeComp_Release(ctc);
+            }
+            if (cyc_ti2) ITypeInfo2_Release(cyc_ti2);
+            ICreateTypeInfo_Release(cyc_cti);
+        }
+        ICreateTypeInfo *cyca = NULL, *cycb = NULL;
+        if (ICreateTypeLib2_CreateTypeInfo(ctl, (LPOLESTR)L"ICycA", TKIND_INTERFACE, &cyca) == S_OK && cyca &&
+            ICreateTypeLib2_CreateTypeInfo(ctl, (LPOLESTR)L"ICycB", TKIND_INTERFACE, &cycb) == S_OK && cycb) {
+            ITypeInfo2 *ta = NULL, *tb = NULL;
+            ICreateTypeInfo_QueryInterface(cyca, &IID_ITypeInfo2, (void **)&ta);
+            ICreateTypeInfo_QueryInterface(cycb, &IID_ITypeInfo2, (void **)&tb);
+            HREFTYPE ha = 0, hb = 0;
+            CHK(ICreateTypeInfo_AddRefTypeInfo(cyca, (ITypeInfo *)tb, &hb) == S_OK && ICreateTypeInfo_AddImplType(cyca, 0, hb) == S_OK,
+                "ICycA -> ICycB");
+            CHK(ICreateTypeInfo_AddRefTypeInfo(cycb, (ITypeInfo *)ta, &ha) == S_OK && ICreateTypeInfo_AddImplType(cycb, 0, ha) == S_OK,
+                "ICycB -> ICycA");
+            ITypeComp *tc_a = NULL;
+            CHK(ITypeInfo2_GetTypeComp(ta, &tc_a) == S_OK && tc_a, "ICycA GetTypeComp");
+            if (tc_a) {
+                ITypeInfo *bti = (ITypeInfo *)(ULONG_PTR)0x1; DESCKIND dk = DESCKIND_FUNCDESC; BINDPTR bp; memset(&bp, 0, sizeof(bp));
+                CHK(ITypeComp_Bind(tc_a, (LPOLESTR)L"Missing", 0, INVOKE_FUNC, &bti, &dk, &bp) == S_OK &&
+                    dk == DESCKIND_NONE && bti == NULL,
+                    "R2 #1 mutual-cyclic TypeComp::Bind(Missing) failed dk=%d bti=%p", (int)dk, bti);
+                ITypeComp_Release(tc_a);
+            }
+            if (ta) ITypeInfo2_Release(ta);
+            if (tb) ITypeInfo2_Release(tb);
+        }
+        if (cyca) ICreateTypeInfo_Release(cyca);
+        if (cycb) ICreateTypeInfo_Release(cycb);
     }
 
     /* Create TKIND_ENUM MyEnum with VAR_CONST ValOne=42 */
