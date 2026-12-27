@@ -2008,46 +2008,72 @@ HRESULT WINAPI OleFontDispTearOff::GetIDsOfNames(const GUID &, WCHAR **names, UI
     for (const auto &e : tbl) if (names[0] && wci_eq(names[0], e.n)) { ids[0] = e.id; break; }
     return ids[0] == -1 ? DISP_E_UNKNOWNNAME : S_OK;
 }
-HRESULT WINAPI OleFontDispTearOff::Invoke(DISPID id, const GUID &riid, LCID, WORD flags, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *, UINT *)
+HRESULT WINAPI OleFontDispTearOff::Invoke(DISPID id, const GUID &riid, LCID, WORD flags, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *ei, UINT *argerr)
 {
     static const GUID null_iid = {};
     const GUID *piid = tt_refiid_ptr(riid);
-    if (!piid || *piid != null_iid) return (HRESULT)0x80020001;   /* DISP_E_UNKNOWNINTERFACE */
+    GUID giid{};
+    if (!piid || !tt_peek_copy(&giid, piid, sizeof giid)) return E_POINTER;
+    if (giid != null_iid) return (HRESULT)0x80020001;   /* DISP_E_UNKNOWNINTERFACE */
+    if (ei && !tt_poke_zero(ei, sizeof *ei)) return E_POINTER;
+    if (argerr && !tt_probe_write_obj(argerr)) return E_POINTER;
+    if (res && !tt_probe_write_obj(res)) return E_POINTER;
+    DISPPARAMS dpl{};
+    if (dp) {
+        if (!tt_peek_copy(&dpl, dp, sizeof dpl)) return E_INVALIDARG;
+        if (dpl.cNamedArgs > dpl.cArgs || (dpl.cArgs && !dpl.rgvarg) || (dpl.cNamedArgs && !dpl.rgdispidNamedArgs))
+            return E_INVALIDARG;
+        if ((dpl.cArgs && !tt_probe_read_array(dpl.rgvarg, dpl.cArgs, sizeof(VARIANT))) ||
+            (dpl.cNamedArgs && !tt_probe_read_array(dpl.rgdispidNamedArgs, dpl.cNamedArgs, sizeof(DISPID))))
+            return E_INVALIDARG;
+    }
     if (flags & 2 /* DISPATCH_PROPERTYGET */) {
         if (!res) return (HRESULT)0x8002000F;   /* DISP_E_PARAMNOTOPTIONAL */
-        tt_VariantInit(res);
+        VARIANT out; tt_VariantInit(&out);
+        if (!tt_poke_copy(res, &out, sizeof out)) return E_POINTER;
+        HRESULT hr = DISP_E_MEMBERNOTFOUND;
         switch (id) {
-        case 0: { BSTR b = nullptr; HRESULT hr = o->get_Name(&b); if (hr >= 0) { res->vt = VT_BSTR; res->bstrVal = b; } return hr; }
-        case 2: { CY_ c = {}; HRESULT hr = o->get_Size(&c); if (hr >= 0) { res->vt = VT_CY; res->cyVal = c; } return hr; }
-        case 3: { BOOL b = 0; HRESULT hr = o->get_Bold(&b); if (hr >= 0) { res->vt = VT_BOOL; res->boolVal = b ? VARIANT_TRUE : VARIANT_FALSE; } return hr; }
-        case 4: { BOOL b = 0; HRESULT hr = o->get_Italic(&b); if (hr >= 0) { res->vt = VT_BOOL; res->boolVal = b ? VARIANT_TRUE : VARIANT_FALSE; } return hr; }
-        case 5: { BOOL b = 0; HRESULT hr = o->get_Underline(&b); if (hr >= 0) { res->vt = VT_BOOL; res->boolVal = b ? VARIANT_TRUE : VARIANT_FALSE; } return hr; }
-        case 6: { BOOL b = 0; HRESULT hr = o->get_Strikethrough(&b); if (hr >= 0) { res->vt = VT_BOOL; res->boolVal = b ? VARIANT_TRUE : VARIANT_FALSE; } return hr; }
-        case 7: { SHORT w = 0; HRESULT hr = o->get_Weight(&w); if (hr >= 0) { res->vt = VT_I2; res->iVal = w; } return hr; }
-        case 8: { SHORT c = 0; HRESULT hr = o->get_Charset(&c); if (hr >= 0) { res->vt = VT_I2; res->iVal = c; } return hr; }
+        case 0: { BSTR b = nullptr; hr = o->get_Name(&b); if (hr >= 0) { out.vt = VT_BSTR; out.bstrVal = b; } break; }
+        case 2: { CY_ c = {}; hr = o->get_Size(&c); if (hr >= 0) { out.vt = VT_CY; out.cyVal = c; } break; }
+        case 3: { BOOL b = 0; hr = o->get_Bold(&b); if (hr >= 0) { out.vt = VT_BOOL; out.boolVal = b ? VARIANT_TRUE : VARIANT_FALSE; } break; }
+        case 4: { BOOL b = 0; hr = o->get_Italic(&b); if (hr >= 0) { out.vt = VT_BOOL; out.boolVal = b ? VARIANT_TRUE : VARIANT_FALSE; } break; }
+        case 5: { BOOL b = 0; hr = o->get_Underline(&b); if (hr >= 0) { out.vt = VT_BOOL; out.boolVal = b ? VARIANT_TRUE : VARIANT_FALSE; } break; }
+        case 6: { BOOL b = 0; hr = o->get_Strikethrough(&b); if (hr >= 0) { out.vt = VT_BOOL; out.boolVal = b ? VARIANT_TRUE : VARIANT_FALSE; } break; }
+        case 7: { SHORT w = 0; hr = o->get_Weight(&w); if (hr >= 0) { out.vt = VT_I2; out.iVal = w; } break; }
+        case 8: { SHORT c = 0; hr = o->get_Charset(&c); if (hr >= 0) { out.vt = VT_I2; out.iVal = c; } break; }
         default: return DISP_E_MEMBERNOTFOUND;
         }
+        if (hr >= 0 && !tt_poke_copy(res, &out, sizeof out)) { tt_VariantClear(&out); return E_POINTER; }
+        return hr;
     }
     if (flags & 4 /* DISPATCH_PROPERTYPUT */) {
         if (!dp) return (HRESULT)0x8002000F;   /* DISP_E_PARAMNOTOPTIONAL */
-        if (dp->cArgs != 1 || !dp->rgvarg) return (HRESULT)0x8002000E;   /* DISP_E_BADPARAMCOUNT */
+        if (dpl.cArgs != 1) return (HRESULT)0x8002000E;   /* DISP_E_BADPARAMCOUNT */
+        VARIANT arg0;
+        if (!tt_peek_copy(&arg0, &dpl.rgvarg[0], sizeof arg0)) return E_INVALIDARG;
         VARIANT v; tt_VariantInit(&v);
         switch (id) {
-        case 0: if (tt_VariantChangeType(&v, &dp->rgvarg[0], 0, VT_BSTR) < 0) return DISP_E_TYPEMISMATCH;
-                { HRESULT hr = o->put_Name(v.bstrVal); tt_VariantClear(&v); return hr; }
-        case 2: if (tt_VariantChangeType(&v, &dp->rgvarg[0], 0, VT_CY) < 0) return DISP_E_TYPEMISMATCH;
+        case 0: if (tt_VariantChangeType(&v, &arg0, 0, VT_BSTR) < 0) return DISP_E_TYPEMISMATCH;
+                {
+                    tt::UnwindUndo b_undo(v.bstrVal, [](void *p) { tt_SysFreeString((BSTR)p); });
+                    HRESULT hr = o->put_Name(v.bstrVal);
+                    b_undo.end();
+                    tt_VariantClear(&v);
+                    return hr;
+                }
+        case 2: if (tt_VariantChangeType(&v, &arg0, 0, VT_CY) < 0) return DISP_E_TYPEMISMATCH;
                 return o->put_Size(v.cyVal);
-        case 3: if (tt_VariantChangeType(&v, &dp->rgvarg[0], 0, VT_BOOL) < 0) return DISP_E_TYPEMISMATCH;
+        case 3: if (tt_VariantChangeType(&v, &arg0, 0, VT_BOOL) < 0) return DISP_E_TYPEMISMATCH;
                 return o->put_Bold(v.boolVal != 0);
-        case 4: if (tt_VariantChangeType(&v, &dp->rgvarg[0], 0, VT_BOOL) < 0) return DISP_E_TYPEMISMATCH;
+        case 4: if (tt_VariantChangeType(&v, &arg0, 0, VT_BOOL) < 0) return DISP_E_TYPEMISMATCH;
                 return o->put_Italic(v.boolVal != 0);
-        case 5: if (tt_VariantChangeType(&v, &dp->rgvarg[0], 0, VT_BOOL) < 0) return DISP_E_TYPEMISMATCH;
+        case 5: if (tt_VariantChangeType(&v, &arg0, 0, VT_BOOL) < 0) return DISP_E_TYPEMISMATCH;
                 return o->put_Underline(v.boolVal != 0);
-        case 6: if (tt_VariantChangeType(&v, &dp->rgvarg[0], 0, VT_BOOL) < 0) return DISP_E_TYPEMISMATCH;
+        case 6: if (tt_VariantChangeType(&v, &arg0, 0, VT_BOOL) < 0) return DISP_E_TYPEMISMATCH;
                 return o->put_Strikethrough(v.boolVal != 0);
-        case 7: if (tt_VariantChangeType(&v, &dp->rgvarg[0], 0, VT_I2) < 0) return DISP_E_TYPEMISMATCH;
+        case 7: if (tt_VariantChangeType(&v, &arg0, 0, VT_I2) < 0) return DISP_E_TYPEMISMATCH;
                 return o->put_Weight(v.iVal);
-        case 8: if (tt_VariantChangeType(&v, &dp->rgvarg[0], 0, VT_I2) < 0) return DISP_E_TYPEMISMATCH;
+        case 8: if (tt_VariantChangeType(&v, &arg0, 0, VT_I2) < 0) return DISP_E_TYPEMISMATCH;
                 return o->put_Charset(v.iVal);
         default: return DISP_E_MEMBERNOTFOUND;
         }
@@ -2655,42 +2681,70 @@ HRESULT WINAPI OlePicDispTearOff::GetIDsOfNames(const GUID &, WCHAR **names, UIN
     for (const auto &e : tbl) if (names[0] && wci_eq(names[0], e.n)) { ids[0] = e.id; break; }
     return ids[0] == -1 ? DISP_E_UNKNOWNNAME : S_OK;
 }
-HRESULT WINAPI OlePicDispTearOff::Invoke(DISPID id, const GUID &riid, LCID, WORD flags, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *, UINT *)
+HRESULT WINAPI OlePicDispTearOff::Invoke(DISPID id, const GUID &riid, LCID, WORD flags, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *ei, UINT *argerr)
 {
     static const GUID null_iid = {};
     const GUID *piid = tt_refiid_ptr(riid);
-    if (!piid || *piid != null_iid) return DISP_E_UNKNOWNNAME;
+    GUID giid{};
+    if (!piid || !tt_peek_copy(&giid, piid, sizeof giid)) return E_POINTER;
+    if (giid != null_iid) return DISP_E_UNKNOWNNAME;
+    if (ei && !tt_poke_zero(ei, sizeof *ei)) return E_POINTER;
+    if (argerr && !tt_probe_write_obj(argerr)) return E_POINTER;
+    if (res && !tt_probe_write_obj(res)) return E_POINTER;
     if (!dp) return (HRESULT)0x8002000F;   /* DISP_E_PARAMNOTOPTIONAL */
+    DISPPARAMS dpl{};
+    if (!tt_peek_copy(&dpl, dp, sizeof dpl)) return E_INVALIDARG;
+    if (dpl.cNamedArgs > dpl.cArgs || (dpl.cArgs && !dpl.rgvarg) || (dpl.cNamedArgs && !dpl.rgdispidNamedArgs))
+        return E_INVALIDARG;
+    if ((dpl.cArgs && !tt_probe_read_array(dpl.rgvarg, dpl.cArgs, sizeof(VARIANT))) ||
+        (dpl.cNamedArgs && !tt_probe_read_array(dpl.rgdispidNamedArgs, dpl.cNamedArgs, sizeof(DISPID))))
+        return E_INVALIDARG;
     if (flags & 2 /* DISPATCH_PROPERTYGET */) {
-        if (dp->cArgs) return (HRESULT)0x8002000E;   /* DISP_E_BADPARAMCOUNT */
+        if (dpl.cArgs) return (HRESULT)0x8002000E;   /* DISP_E_BADPARAMCOUNT */
         if (!res) return (HRESULT)0x8002000F;
-    } else if (flags & 4 /* DISPATCH_PROPERTYPUT */) {
-        if (dp->cArgs != 1 || !dp->rgvarg) return (HRESULT)0x8002000E;
-    }
-    if (flags & 2) {
-        tt_VariantInit(res);
+        VARIANT out; tt_VariantInit(&out);
+        if (!tt_poke_copy(res, &out, sizeof out)) return E_POINTER;
+        HRESULT hr = DISP_E_MEMBERNOTFOUND;
         switch (id) {
-        case 0: { UINT h = 0; HRESULT hr = o->get_Handle(&h); if (hr >= 0) { res->vt = VT_I4; res->lVal = (LONG)h; } return hr; }
-        case 2: { UINT h = 0; HRESULT hr = o->get_hPal(&h); if (hr >= 0) { res->vt = VT_I4; res->lVal = (LONG)h; } return hr; }
-        case 3: { SHORT t = 0; HRESULT hr = o->get_Type(&t); if (hr >= 0) { res->vt = VT_I2; res->iVal = t; } return hr; }
-        case 4: { LONG w = 0; HRESULT hr = o->get_Width(&w); if (hr >= 0) { res->vt = VT_I4; res->lVal = w; } return hr; }
-        case 5: { LONG h = 0; HRESULT hr = o->get_Height(&h); if (hr >= 0) { res->vt = VT_I4; res->lVal = h; } return hr; }
+        case 0: { UINT h = 0; hr = o->get_Handle(&h); if (hr >= 0) { out.vt = VT_I4; out.lVal = (LONG)h; } break; }
+        case 2: { UINT h = 0; hr = o->get_hPal(&h); if (hr >= 0) { out.vt = VT_I4; out.lVal = (LONG)h; } break; }
+        case 3: { SHORT t = 0; hr = o->get_Type(&t); if (hr >= 0) { out.vt = VT_I2; out.iVal = t; } break; }
+        case 4: { LONG w = 0; hr = o->get_Width(&w); if (hr >= 0) { out.vt = VT_I4; out.lVal = w; } break; }
+        case 5: { LONG h = 0; hr = o->get_Height(&h); if (hr >= 0) { out.vt = VT_I4; out.lVal = h; } break; }
         default: return DISP_E_MEMBERNOTFOUND;
         }
+        if (hr >= 0 && !tt_poke_copy(res, &out, sizeof out)) return E_POINTER;
+        return hr;
     }
-    if ((flags & 4) && id == 2) {
+    if ((flags & 4 /* DISPATCH_PROPERTYPUT */) && id == 2) {
+        if (dpl.cArgs != 1) return (HRESULT)0x8002000E;
+        VARIANT arg0;
+        if (!tt_peek_copy(&arg0, &dpl.rgvarg[0], sizeof arg0)) return E_INVALIDARG;
         VARIANT v; tt_VariantInit(&v);
-        if (tt_VariantChangeType(&v, &dp->rgvarg[0], 0, VT_I4) < 0) return DISP_E_TYPEMISMATCH;
+        if (tt_VariantChangeType(&v, &arg0, 0, VT_I4) < 0) return DISP_E_TYPEMISMATCH;
         return o->set_hPal((UINT)v.lVal);
     }
     if ((flags & 1 /* DISPATCH_METHOD */) && id == 6 /* DISPID_PICT_RENDER */) {
-        /* hdc, x, y, cx, cy, xSrc, ySrc, cxSrc, cySrc, bounds in reverse order, all VT_I4 (on 64-bit too, so the
-           bounds pointer cannot be passed: Render gets NULL) */
-        if (dp->cArgs != 10 || !dp->rgvarg) return (HRESULT)0x8002000E;
-        const VARIANT *a = dp->rgvarg;
-        for (UINT i = 0; i < 10; i++) if (a[i].vt != VT_I4) return DISP_E_TYPEMISMATCH;
-        return o->Render((HANDLE)(intptr_t)a[9].lVal, a[8].lVal, a[7].lVal, a[6].lVal, a[5].lVal,
-                         a[4].lVal, a[3].lVal, a[2].lVal, a[1].lVal, nullptr);
+        /* hdc, x, y, cx, cy, xSrc, ySrc, cxSrc, cySrc, bounds in reverse order, coerced to VT_I4 (on 64-bit too, so
+           the bounds pointer cannot be passed: Render gets NULL) */
+        if (dpl.cArgs != 10) return (HRESULT)0x8002000E;
+        VARIANT a[10];
+        if (!tt_peek_copy(a, dpl.rgvarg, sizeof a)) return E_INVALIDARG;
+        LONG vals[10];
+        for (UINT i = 0; i < 10; i++) {
+            VARIANT tmp; tt_VariantInit(&tmp);
+            HRESULT chr = tt_VariantChangeType(&tmp, &a[i], 0, VT_I4);
+            if (chr < 0) {
+                if (argerr) tt_poke(argerr, i);
+                return chr;
+            }
+            vals[i] = tmp.lVal;
+        }
+        return o->Render((HANDLE)(intptr_t)vals[9], vals[8], vals[7], vals[6], vals[5],
+                         vals[4], vals[3], vals[2], vals[1], nullptr);
+    }
+    if (flags & 4) {
+        if (dpl.cArgs != 1) return (HRESULT)0x8002000E;
     }
     return DISP_E_MEMBERNOTFOUND;
 }
@@ -3472,15 +3526,21 @@ struct DispTypeInfoImpl final : ITypeInfo {
                           VARIANT *pVarResult, EXCEPINFO *ei, UINT *puArgErr) override
     {
         if (iface) return iface->Invoke(pvInstance, memid, wFlags, pDispParams, pVarResult, ei, puArgErr);
+        if (ei && !tt_poke_zero(ei, sizeof *ei)) return E_POINTER;
         if (!pvInstance || !pDispParams) return E_INVALIDARG;
-        if (pDispParams->cArgs && !pDispParams->rgvarg) return E_INVALIDARG;
+        DISPPARAMS dpl{};
+        if (!tt_peek_copy(&dpl, pDispParams, sizeof dpl)) return E_INVALIDARG;
+        if (dpl.cNamedArgs > dpl.cArgs || (dpl.cArgs && !dpl.rgvarg) || (dpl.cNamedArgs && !dpl.rgdispidNamedArgs))
+            return E_INVALIDARG;
+        if ((dpl.cArgs && !tt_probe_read_array(dpl.rgvarg, dpl.cArgs, sizeof(VARIANT))) ||
+            (dpl.cNamedArgs && !tt_probe_read_array(dpl.rgdispidNamedArgs, dpl.cNamedArgs, sizeof(DISPID))))
+            return E_INVALIDARG;
+        if ((pVarResult && !tt_probe_write_obj(pVarResult)) || (puArgErr && !tt_probe_write_obj(puArgErr)))
+            return E_POINTER;
         for (const auto &m : methods) {
             if (m.dispid == memid && (m.wFlags & wFlags)) {
                 UINT n = (UINT)m.params.size();
-                if (pDispParams->cArgs != n) return (HRESULT)0x8002000E; /* DISP_E_BADPARAMCOUNT */
-                size_t rg_bytes = 0;
-                if (n && (!tt::checked_mul((size_t)n, sizeof(VARIANT), &rg_bytes) || !tt_mem_readable(pDispParams->rgvarg, rg_bytes)))
-                    return E_INVALIDARG;
+                if (dpl.cArgs != n) return (HRESULT)0x8002000E; /* DISP_E_BADPARAMCOUNT */
                 struct DispInvokeState {
                     std::vector<VARIANT> coerced;
                     std::vector<VARIANT> pass;
@@ -3515,7 +3575,12 @@ struct DispTypeInfoImpl final : ITypeInfo {
                 std::vector<VARTYPE> &vts = dst->vts;
                 for (UINT i = 0; i < n; i++) {
                     /* DISPPARAMS::rgvarg is in reverse order */
-                    VARIANT &src = pDispParams->rgvarg[n - 1 - i];
+                    VARIANT *src_ptr = &dpl.rgvarg[n - 1 - i];
+                    VARIANT src;
+                    if (!tt_peek_copy(&src, src_ptr, sizeof src)) {
+                        if (puArgErr) tt_poke(puArgErr, (UINT)(n - 1 - i));
+                        return E_INVALIDARG;
+                    }
                     VARIANT src_deref;
                     const VARIANT *src_eff = &src;
                     VARTYPE target = m.params[i].vt;
@@ -3533,20 +3598,24 @@ struct DispTypeInfoImpl final : ITypeInfo {
                         target != VT_ERROR && target != (VT_BYREF | VT_ERROR)) {
                         hr = (HRESULT)0x8002000F; /* DISP_E_PARAMNOTOPTIONAL */
                     } else if (target == VT_VARIANT) {
-                        hr = tt_VariantCopy(&coerced[i], src_eff);
-                        argp[i] = &coerced[i];
-                        vts[i] = VT_VARIANT;
+                        if (src.vt == (VT_BYREF | VT_VARIANT) && (!src.pvarVal || src_deref.vt == (VT_BYREF | VT_VARIANT))) {
+                            hr = E_INVALIDARG;
+                        } else {
+                            hr = tt_VariantCopy(&coerced[i], src_eff);
+                            argp[i] = &coerced[i];
+                            vts[i] = VT_VARIANT;
+                        }
                     } else if (target & VT_BYREF) {
                         VARTYPE base = (VARTYPE)(target & ~VT_BYREF);
                         pass[i].vt = target;
                         if (base == VT_VARIANT) {
-                            pass[i].byref = (src.vt == (VT_BYREF | VT_VARIANT)) ? (void *)src.pvarVal : (void *)&src;
+                            pass[i].byref = (src.vt == (VT_BYREF | VT_VARIANT)) ? (void *)src.pvarVal : (void *)src_ptr;
                         } else if (src.vt == target) {
                             pass[i].byref = src.byref;
                         } else if (src.vt == (VT_BYREF | VT_VARIANT) && src.pvarVal && src_deref.vt == base) {
                             pass[i].byref = (base == VT_DECIMAL) ? (void *)&src.pvarVal->decVal : (void *)&src.pvarVal->llVal;
                         } else if ((base & VT_ARRAY) && src.vt == base) {
-                            pass[i].byref = (void *)&src.parray;
+                            pass[i].byref = (void *)&src_ptr->parray;
                         } else if ((base & VT_ARRAY) || base == VT_RECORD || base == VT_CARRAY || base == VT_PTR || base == VT_USERDEFINED) {
                             hr = DISP_E_TYPEMISMATCH;
                         } else {

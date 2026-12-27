@@ -1273,11 +1273,10 @@ static WINAPI BOOL tt_WritePrivateProfileStructW(LPCWSTR sec, LPCWSTR key, const
     if (size && !tt_mem_readable(data, size)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     static const char16_t hx[] = u"0123456789ABCDEF";
     size_t nch = (size_t)size * 2u + 2u, hbytes = 0;
-    if (!tt::checked_mul(nch, sizeof(char16_t), &hbytes)) { tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */); return FALSE; }
-    /* Probe alloc availability before constructing ws to avoid aborting on OOM without doubling peak RAM */
-    void *probe = malloc(hbytes);
-    if (!probe) { tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */); return FALSE; }
-    free(probe);
+    if (nch > ws().max_size() || !tt::checked_mul(nch + 1u, sizeof(char16_t), &hbytes) || !tt::try_alloc_probe(hbytes)) {
+        tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */);
+        return FALSE;
+    }
     ws v(nch, u'\0');
     BYTE sum = 0;
     for (UINT i = 0; i < size; i++) {
