@@ -461,6 +461,7 @@ NTSTATUS_ set_akey_property(cng_akey *k, const WCHAR *prop, const BYTE *in, ULON
 NTSTATUS_ set_alg_property(cng_alg *a, const WCHAR *prop, const BYTE *in, ULONG cb)
 {
     const alg_desc *d = a->d;
+    if (d->cls == CLS_HASH) return ST_INVALID_HANDLE;   /* Win11 26100: hash algorithm handles reject BCryptSetProperty */
     if (is(prop, "ChainingMode")) {
         if (d->cls != CLS_CIPHER) return ST_NOT_SUPPORTED;
         int m = in ? mode_from(prop_str(in, cb)) : -1;

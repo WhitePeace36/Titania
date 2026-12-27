@@ -1630,7 +1630,7 @@ static std::string full_path_str(const char *in);
 static pthread_mutex_t set_cwd_lock = PTHREAD_MUTEX_INITIALIZER;   /* the host's directory and the string for it change together; only who changes them waits here */
 static BOOL u8_SetCurrentDirectory(LPCSTR p)
 {
-    if (!p || !*p) { tt_set_last_error(p ? ERROR_PATH_NOT_FOUND : ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!p || !*p) { tt_set_last_error(p ? ERROR_INVALID_NAME : ERROR_INVALID_PARAMETER); return FALSE; }
     char root[4] = {};
     if (((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':' && p[2] == '\0') {
         int drv = (p[0] >= 'a' ? p[0] - 'a' : p[0] - 'A');

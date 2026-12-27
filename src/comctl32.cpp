@@ -623,9 +623,34 @@ struct rebar_state : tt::ctl_base {
     std::vector<rebar_band> bands;
 };
 
+static constexpr UINT kRbBandMinSize = (UINT)(offsetof(REBARBANDINFO_RAW_, fMask) + sizeof(UINT));
 static constexpr UINT kRbBandV3Size = (UINT)(offsetof(REBARBANDINFO_RAW_, wID) + sizeof(UINT));
 static constexpr UINT kRbBandV6Size = (UINT)(offsetof(REBARBANDINFO_RAW_, cxHeader) + sizeof(UINT));
 static constexpr UINT kRbFixedHeaderStyle = 0x40000000u;
+
+/* Win11 26100 accepts small cbSize (e.g. 12 with fMask=0) when every field requested by fMask fits;
+ * structs >= kRbBandV3Size keep accepting V6 mask bits with V6 fields gated on cb >= kRbBandV6Size. */
+static bool rebar_cb_fits_mask(UINT cb, UINT mask)
+{
+    if (cb >= kRbBandV3Size) return true;
+    UINT need = kRbBandMinSize;
+    auto req = [&](UINT bit, UINT end) { if ((mask & bit) && end > need) need = end; };
+    req(0x0001u, (UINT)(offsetof(REBARBANDINFO_RAW_, fStyle) + sizeof(UINT)));
+    req(0x0002u, (UINT)(offsetof(REBARBANDINFO_RAW_, clrBack) + sizeof(COLORREF)));
+    req(0x0004u, (UINT)(offsetof(REBARBANDINFO_RAW_, cch) + sizeof(UINT)));
+    req(0x0008u, (UINT)(offsetof(REBARBANDINFO_RAW_, iImage) + sizeof(int)));
+    req(0x0010u, (UINT)(offsetof(REBARBANDINFO_RAW_, hwndChild) + sizeof(HWND)));
+    req(0x0020u, (UINT)(offsetof(REBARBANDINFO_RAW_, cyMinChild) + sizeof(UINT)));
+    req(0x0040u, (UINT)(offsetof(REBARBANDINFO_RAW_, cx) + sizeof(UINT)));
+    req(0x0080u, (UINT)(offsetof(REBARBANDINFO_RAW_, hbmBack) + sizeof(HANDLE)));
+    req(0x0100u, kRbBandV3Size);
+    req(0x0200u, (UINT)(offsetof(REBARBANDINFO_RAW_, cxIdeal) + sizeof(UINT)));
+    req(0x0400u, (UINT)(offsetof(REBARBANDINFO_RAW_, lParam) + sizeof(LPARAM)));
+    req(0x0800u, kRbBandV6Size);
+    req(0x1000u, (UINT)(offsetof(REBARBANDINFO_RAW_, rcChevronLocation) + sizeof(RECT)));
+    req(0x2000u, (UINT)(offsetof(REBARBANDINFO_RAW_, uChevronState) + sizeof(UINT)));
+    return cb >= need;
+}
 
 static HWND rebar_notify_target(HWND h, rebar_state *rs, HWND (WINAPI *pGp)(HWND))
 {
@@ -1140,12 +1165,13 @@ static LRESULT WINAPI rebar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         auto *bi = (const REBARBANDINFO_RAW_ *)lp;
         NTSTATUS pst = 0;
         UINT cb = 0;
-        if (!rs || !bi || !tt_probe_read_val(&bi->cbSize, &cb, &pst) || cb < kRbBandV3Size ||
+        if (!rs || !bi || !tt_probe_read_val(&bi->cbSize, &cb, &pst) || cb < kRbBandMinSize ||
             cb > sizeof(REBARBANDINFO_RAW_) || !tt_probe_read_range(bi, cb, &pst))
             return FALSE;
         REBARBANDINFO_RAW_ snap = {};
         memcpy(&snap, bi, cb);
         snap.cbSize = cb;
+        if (!rebar_cb_fits_mask(cb, snap.fMask)) return FALSE;
         rebar_band b;
         b.clrFore = 0;
         b.clrBack = pGsc ? pGsc(15 /* COLOR_3DFACE */) : 0x00f0f0f0u;
@@ -1194,11 +1220,12 @@ static LRESULT WINAPI rebar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         NTSTATUS pst = 0;
         UINT cb = 0;
         if (!rs || (size_t)wp >= rs->bands.size() || !bi || !tt_probe_read_val(&bi->cbSize, &cb, &pst) ||
-            cb < kRbBandV3Size || cb > sizeof(REBARBANDINFO_RAW_) || !tt_probe_read_range(bi, cb, &pst))
+            cb < kRbBandMinSize || cb > sizeof(REBARBANDINFO_RAW_) || !tt_probe_read_range(bi, cb, &pst))
             return FALSE;
         REBARBANDINFO_RAW_ snap = {};
         memcpy(&snap, bi, cb);
         snap.cbSize = cb;
+        if (!rebar_cb_fits_mask(cb, snap.fMask)) return FALSE;
         rebar_apply_band(rs->bands[(size_t)wp], &snap, m == 0x040B);
         rebar_layout(h, rs, true, true);
         return TRUE;
@@ -1246,12 +1273,13 @@ static LRESULT WINAPI rebar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         NTSTATUS pst = 0;
         UINT cb = 0;
         if (!rs || (size_t)wp >= rs->bands.size() || !bi || !tt_probe_read_val(&bi->cbSize, &cb, &pst) ||
-            cb < kRbBandV3Size || cb > sizeof(REBARBANDINFO_RAW_) ||
+            cb < kRbBandMinSize || cb > sizeof(REBARBANDINFO_RAW_) ||
             !tt_probe_read_range(bi, cb, &pst) || !tt_probe_write_range(bi, cb, &pst))
             return FALSE;
         REBARBANDINFO_RAW_ snap = {};
         memcpy(&snap, bi, cb);
         snap.cbSize = cb;
+        if (!rebar_cb_fits_mask(cb, snap.fMask)) return FALSE;
         const rebar_band &b = rs->bands[(size_t)wp];
         UINT mask = snap.fMask;
         if (mask & 0x0001u) snap.fStyle = b.fStyle;

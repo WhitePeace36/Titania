@@ -17224,3 +17224,10 @@ src/p2_web_script_classes.cpp        ^test_s126_w3_post158_1440\b
 src/user32_display.cpp               ^test_s126_w3_post158_1440\b
 src/msi_db.cpp                       ^test_s126_w3_post158_1440\b
 tests/test_s126_w3_post158_1440.c    ^test_s126_w3_post158_1440\b
+# Sweep 127 Wave 1 (S127-OPEN-3/4/5/7/8: Rebar cbSize, InternetCrackUrl, SetCurrentDirectory, BCryptSetProperty hash, VarParseNumFromStr cDig)
+src/comctl32.cpp                     ^test_s127_w1_1440\b
+src/wininet.cpp                      ^test_s127_w1_1440\b
+src/file_path.cpp                    ^test_s127_w1_1440\b
+src/crypto_cng_props.inc             ^test_s127_w1_1440\b
+src/oleaut32_var.cpp                 ^test_s127_w1_1440\b
+tests/test_s127_w1_1440.c            ^test_s127_w1_1440\b

@@ -303,7 +303,7 @@ static void crack_tests(void)
     SetLastError(0);
     CHECK(!InternetCrackUrlW(L"http://", 0, 0, &nh) && GetLastError() == ERROR_INTERNET_UNRECOGNIZED_SCHEME &&
           nh.nScheme == 0 && nh.nPort == 0 && nh.dwHostNameLength == 1 && nh.dwUrlPathLength == 1, "no host");
-    CHECK(!InternetCrackUrlW(L"http:///path", 0, 0, &nh) && GetLastError() == ERROR_INTERNET_UNRECOGNIZED_SCHEME, "empty host");
+    CHECK(!InternetCrackUrlW(L"http:///path", 0, 0, &nh) && GetLastError() == ERROR_INTERNET_INVALID_URL, "empty host");
     CHECK(InternetCrackUrlW(L"ftp://h/", 0, 0, &nh) && nh.nScheme == INTERNET_SCHEME_FTP && nh.nPort == 21, "ftp default port");
 
     /* InternetCreateUrlW: *len in characters on input and on success (without the NUL), the size it asks for

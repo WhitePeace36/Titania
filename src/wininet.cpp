@@ -3505,10 +3505,13 @@ template <class C> static DWORD crack_url_impl(const C *url, DWORD n, DWORD flag
     }
     int sid = scheme_id(scheme, winhttp);
     if (winhttp && !sid) return 12006;   /* ERROR_WINHTTP_UNRECOGNIZED_SCHEME */
-    /* a scheme that names a server, without one ("http://", "http:///x"): a failure that writes nothing */
+    /* a scheme that names a server, without one: bare "http://" -> UNRECOGNIZED_SCHEME (12006),
+     * empty host with trailing path/port/extra ("http:///path") -> INVALID_URL (12005) (Win11 26100) */
     bool needs_host = scheme == "http" || scheme == "https" || scheme == "ftp" || scheme == "gopher";
-    if ((winhttp || needs_host) && (!p.authority || p.host[1] == p.host[0]))
-        return winhttp ? 12005 /* ERROR_WINHTTP_INVALID_URL */ : ERROR_INTERNET_UNRECOGNIZED_SCHEME;
+    if ((winhttp || needs_host) && (!p.authority || p.host[1] == p.host[0])) {
+        bool has_tail = p.authority && (p.path[1] > p.path[0] || p.extra[1] > p.extra[0] || p.port[1] > p.port[0]);
+        return (winhttp || has_tail) ? 12005 /* ERROR_INTERNET_INVALID_URL */ : ERROR_INTERNET_UNRECOGNIZED_SCHEME;
+    }
     /* WinHTTP ICU_REJECT_USERPWD: a user name or password in the URL is invalid, before any buffer check (Win11 26100) */
     if (winhttp && (flags & 0x4000u) && (p.user[1] > p.user[0] || p.pass[1] > p.pass[0])) return 12005;
     /* WinINet "file://...": no host; the path is all after "file://" (pointers), or a DOS/UNC path in a buffer */

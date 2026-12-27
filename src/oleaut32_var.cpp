@@ -655,6 +655,8 @@ static WINAPI HRESULT parse_num_from_str_core(const WCHAR *strIn, LCID lcid, ULO
 {
     ULONG inFlags = pnumprs->dwInFlags;
     ULONG outFlags = 0;
+    int max_dig = pnumprs->cDig;
+    pnumprs->cDig = 0;
     pnumprs->dwOutFlags = 0;
     pnumprs->cchUsed = 0;
     pnumprs->nBaseShift = 0;
@@ -769,7 +771,6 @@ static WINAPI HRESULT parse_num_from_str_core(const WCHAR *strIn, LCID lcid, ULO
         }
     }
 
-    int max_dig = pnumprs->cDig;
     int ndig = 0;
     int pwr10 = 0;
     bool seen_digit = false;
