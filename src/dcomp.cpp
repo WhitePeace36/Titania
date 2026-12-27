@@ -455,6 +455,7 @@ using namespace tt_dcomp;
 
 constexpr UINT MAX_D3D11_TEX = 16384u;
 constexpr UINT MAX_VIRT_SURFACE = 16777216u; /* Win11 IDCompositionVirtualSurface max dimension */
+constexpr UINT VIRT_TILE = 512u;             /* fixed-size sparse tile grid cell */
 template <class T> inline const T *dcomp_ref_ptr(const T &r)
 {
     const T *p = &r;
@@ -2104,13 +2105,27 @@ struct RectClip final : Obj<IDCompRectClip, DCompKind::RectClip> {
 #undef TT_CLIPPROP
 };
 
-struct SurfaceTile { RECT rc; void *tex; };
+struct TileNode { UINT gx, gy; void *tex; TileNode *next; };
+static void free_tiles(TileNode *head)
+{
+    while (head) {
+        TileNode *nx = head->next;
+        rel(head->tex);
+        delete head;
+        head = nx;
+    }
+}
+static TileNode *find_tile(TileNode *head, UINT gx, UINT gy)
+{
+    for (TileNode *p = head; p; p = p->next) if (p->gx == gx && p->gy == gy) return p;
+    return NULL;
+}
 
 struct Surface final : Obj<IDCompVirtualSurface, DCompKind::Surface> {
     void *d3d = NULL, *tex = NULL;   /* referenced: the ID3D11Device that draws it, and its single D3D11Texture2D (non-sparse) */
     void *draw_tex = NULL;           /* in-flight BeginDraw sub-region texture (sparse virtual surface) */
     RECT draw_rc = {};               /* in-flight BeginDraw sub-region rect (sparse virtual surface) */
-    std::vector<SurfaceTile> tiles;  /* committed sparse tiles in painter's order (when virt && (w > 16384 || h > 16384)) */
+    TileNode *tiles = NULL;          /* committed sparse 512x512 grid tiles (when virt && (w > 16384 || h > 16384)) */
     UINT w = 0, h = 0, fmt = 0, alpha = 0;
     bool virt = false, drawing = false, busy = false;
     bool sparse() const { return virt && (w > MAX_D3D11_TEX || h > MAX_D3D11_TEX); }
@@ -2118,8 +2133,8 @@ struct Surface final : Obj<IDCompVirtualSurface, DCompKind::Surface> {
     void destroy() override
     {
         rel(draw_tex);
-        for (SurfaceTile &tl : tiles) rel(tl.tex);
-        tiles.clear();
+        free_tiles(tiles);
+        tiles = NULL;
         rel(tex);
         rel(d3d);
         delete this;
@@ -2133,32 +2148,7 @@ struct Surface final : Obj<IDCompVirtualSurface, DCompKind::Surface> {
         return answer_gid(gid, out, { &IID_IDCompositionSurface, &IID_IDCompositionVirtualSurface });
     }
     HRESULT WINAPI BeginDraw(const RECT *r, const GUID &iid, void **out, POINT *offset) override;
-    HRESULT WINAPI EndDraw() override
-    {
-        std::vector<void *> drop;
-        {
-            Lock l;
-            touch();
-            if (!drawing) return DCOMPOSITION_ERROR_SURFACE_NOT_BEING_RENDERED;
-            drawing = false;
-            if (draw_tex) {
-                for (size_t i = 0; i < tiles.size(); ) {
-                    const RECT &rc = tiles[i].rc;
-                    if (rc.left >= draw_rc.left && rc.top >= draw_rc.top &&
-                        rc.right <= draw_rc.right && rc.bottom <= draw_rc.bottom) {
-                        drop.push_back(tiles[i].tex);
-                        tiles.erase(tiles.begin() + (ptrdiff_t)i);
-                    } else {
-                        i++;
-                    }
-                }
-                tiles.push_back({ draw_rc, draw_tex });
-                draw_tex = NULL;
-            }
-        }
-        for (void *p : drop) rel(p);
-        return S_OK;
-    }
+    HRESULT WINAPI EndDraw() override;
     HRESULT WINAPI SuspendDraw() override { Lock l; touch(); return drawing ? S_OK : DCOMPOSITION_ERROR_SURFACE_NOT_BEING_RENDERED; }
     HRESULT WINAPI ResumeDraw() override { Lock l; touch(); return drawing ? S_OK : DCOMPOSITION_ERROR_SURFACE_NOT_BEING_RENDERED; }
     HRESULT WINAPI Scroll(const RECT *scroll, const RECT *clip, int dx, int dy) override;
@@ -2221,8 +2211,12 @@ HRESULT WINAPI Surface::BeginDraw(const RECT *r, const GUID &iid, void **out, PO
         }
     }
     if (use_sparse) {
-        Ctx c(d3d);
-        void *dt = make_texture(d3d, c.ctx, (UINT)(u.right - u.left), (UINT)(u.bottom - u.top), cur_fmt, NULL);
+        void *dt = NULL;
+        {
+            /* Keep Ctx (ID3D11Multithread::Enter) strictly off qi_guest so guest SEH unwind cannot deadlock D3D11. */
+            Ctx c(d3d);
+            dt = make_texture(d3d, c.ctx, (UINT)(u.right - u.left), (UINT)(u.bottom - u.top), cur_fmt, NULL);
+        }
         if (!dt) {
             Lock l;
             busy = false;
@@ -2240,7 +2234,7 @@ HRESULT WINAPI Surface::BeginDraw(const RECT *r, const GUID &iid, void **out, PO
             clear_state.end();
             return hr;
         }
-        POINT pt = { 0, 0 };   /* sparse tile texture covers u directly */
+        POINT pt = { 0, 0 };   /* sparse draw texture covers u directly */
         if (!tt_poke(out, res) || !tt_poke_copy(offset, &pt, sizeof pt)) {
             (void)tt_poke(out, (void *)NULL);
             if (res && dcomp_vtable_ok(res)) { tt::AppCall app; rel(res); }
@@ -2286,6 +2280,85 @@ HRESULT WINAPI Surface::BeginDraw(const RECT *r, const GUID &iid, void **out, PO
     clear_state.end();
     return S_OK;
 }
+HRESULT WINAPI Surface::EndDraw()
+{
+    SelfPin<Surface> pin(this);
+    void *dt = NULL;
+    RECT rc{};
+    UINT cur_fmt = 0;
+    tt::UnwindUndo clear_busy(nullptr, [](void *p) {
+        if (!p) return;
+        Lock l;
+        static_cast<Surface *>(p)->busy = false;
+    });
+    {
+        Lock l;
+        touch();
+        if (!drawing) return DCOMPOSITION_ERROR_SURFACE_NOT_BEING_RENDERED;
+        drawing = false;
+        if (!draw_tex) return S_OK;
+        dt = draw_tex;
+        rc = draw_rc;
+        cur_fmt = fmt;
+        draw_tex = NULL;
+        busy = true;
+        clear_busy.held(this);
+    }
+    tt::UnwindUndo drop_dt(dt, [](void *p) { rel(p); });
+    TileNode *added = NULL;
+    tt::UnwindUndo drop_added(&added, [](void *p) { free_tiles(*(TileNode **)p); });
+    HRESULT hr = S_OK;
+    {
+        Ctx c(d3d);
+        auto copy = c.ctx ? vf<void (WINAPI *)(void *, void *, UINT, UINT, UINT, UINT, void *, UINT, const Box *)>(c.ctx, CTX_CopySubresourceRegion) : NULL;
+        UINT gx0 = (UINT)rc.left / VIRT_TILE, gx1 = (UINT)(rc.right - 1) / VIRT_TILE;
+        UINT gy0 = (UINT)rc.top / VIRT_TILE, gy1 = (UINT)(rc.bottom - 1) / VIRT_TILE;
+        for (UINT gy = gy0; gy <= gy1 && hr == S_OK; gy++) {
+            for (UINT gx = gx0; gx <= gx1; gx++) {
+                TileNode *ex = find_tile(tiles, gx, gy);
+                void *dst = ex ? ex->tex : NULL;
+                if (!dst) {
+                    TileNode *nd = new (std::nothrow) TileNode{ gx, gy, NULL, added };
+                    if (!nd) { hr = E_OUTOFMEMORY; break; }
+                    dst = make_texture(d3d, c.ctx, VIRT_TILE, VIRT_TILE, cur_fmt, NULL);
+                    if (!dst) { delete nd; hr = E_OUTOFMEMORY; break; }
+                    nd->tex = dst;
+                    added = nd;
+                }
+                if (copy) {
+                    UINT cx0 = gx * VIRT_TILE, cy0 = gy * VIRT_TILE;
+                    UINT il = std::max<UINT>((UINT)rc.left, cx0), it = std::max<UINT>((UINT)rc.top, cy0);
+                    UINT ir = std::min<UINT>((UINT)rc.right, cx0 + VIRT_TILE), ib = std::min<UINT>((UINT)rc.bottom, cy0 + VIRT_TILE);
+                    Box b = { il - (UINT)rc.left, it - (UINT)rc.top, 0, ir - (UINT)rc.left, ib - (UINT)rc.top, 1 };
+                    copy(c.ctx, dst, 0, il - cx0, it - cy0, 0, dt, 0, &b);
+                }
+            }
+        }
+    }
+    TileNode *drop = NULL;
+    {
+        Lock l;
+        if (hr == S_OK) {
+            while (added) {
+                TileNode *nx = added->next;
+                added->next = tiles;
+                tiles = added;
+                added = nx;
+            }
+            touch();
+        } else {
+            drop = added;
+            added = NULL;
+        }
+        busy = false;
+        clear_busy.end();
+    }
+    drop_added.end();
+    drop_dt.end();
+    free_tiles(drop);
+    rel(dt);
+    return hr;
+}
 HRESULT WINAPI Surface::Trim(const RECT *rects, UINT n)
 {
     if (!rects && n) return E_INVALIDARG;
@@ -2294,29 +2367,33 @@ HRESULT WINAPI Surface::Trim(const RECT *rects, UINT n)
     std::unique_ptr<RECT[], decltype(&free)> keep(n ? (RECT *)malloc(rbytes) : NULL, free);
     if (n && !keep) return E_OUTOFMEMORY;
     if (n && !dcomp_copy_in(keep.get(), rects, rbytes)) return E_INVALIDARG;
-    std::vector<void *> drop;
+    TileNode *drop = NULL;
     {
         Lock l;
-        if (!tiles.empty()) {
+        if (tiles) {
             if (drawing || busy) return DCOMPOSITION_ERROR_SURFACE_BEING_RENDERED;
             if (n == 0) {
-                for (SurfaceTile &tl : tiles) drop.push_back(tl.tex);
-                tiles.clear();
+                drop = tiles;
+                tiles = NULL;
                 touch();
             } else {
-                for (size_t i = 0; i < tiles.size(); ) {
+                for (TileNode **pp = &tiles; *pp; ) {
+                    TileNode *tl = *pp;
+                    LONG cl = (LONG)(tl->gx * VIRT_TILE), ct = (LONG)(tl->gy * VIRT_TILE);
+                    LONG cr = (LONG)std::min<uint64_t>((uint64_t)cl + VIRT_TILE, w);
+                    LONG cb = (LONG)std::min<uint64_t>((uint64_t)ct + VIRT_TILE, h);
                     bool hit = false;
                     for (UINT k = 0; k < n && !hit; k++)
-                        if (tiles[i].rc.left < keep[k].right && tiles[i].rc.right > keep[k].left &&
-                            tiles[i].rc.top < keep[k].bottom && tiles[i].rc.bottom > keep[k].top)
+                        if (keep[k].left < keep[k].right && keep[k].top < keep[k].bottom &&
+                            cl < keep[k].right && cr > keep[k].left && ct < keep[k].bottom && cb > keep[k].top)
                             hit = true;
-                    if (!hit) { drop.push_back(tiles[i].tex); tiles.erase(tiles.begin() + (ptrdiff_t)i); touch(); }
-                    else i++;
+                    if (!hit) { *pp = tl->next; tl->next = drop; drop = tl; touch(); }
+                    else pp = &tl->next;
                 }
             }
         }
     }
-    for (void *p : drop) rel(p);
+    free_tiles(drop);
     return S_OK;
 }
 /* the pixels of scroll (NULL: all) moved by dx, dy, as far as they land in clip (NULL: the surface); the others stay */
@@ -2329,7 +2406,7 @@ HRESULT WINAPI Surface::Scroll(const RECT *scroll, const RECT *clip, int dx, int
     Ctx c(d3d);
     void *ctx = c.ctx;
     void *t = NULL;
-    UINT cw = 0, ch = 0, cur_fmt = 0, cur_w = 0, cur_h = 0;
+    UINT cw = 0, ch = 0, cur_fmt = 0;
     int64_t l0 = 0, t0 = 0, r0 = 0, b0 = 0;
     bool use_sparse = false;
     tt::UnwindUndo clear_busy(nullptr, [](void *p) {
@@ -2347,9 +2424,10 @@ HRESULT WINAPI Surface::Scroll(const RECT *scroll, const RECT *clip, int dx, int
         if (clip) { l0 = std::max<int64_t>(l0, cr.left); t0 = std::max<int64_t>(t0, cr.top); r0 = std::min<int64_t>(r0, cr.right); b0 = std::min<int64_t>(b0, cr.bottom); }
         if (l0 >= r0 || t0 >= b0 || (!dx && !dy)) return S_OK;
         if (sparse()) {
-            if (tiles.empty()) return S_OK;
+            if (!tiles) return S_OK;
+            if (!ctx) return DXGI_ERROR_INVALID_CALL_;
             use_sparse = true;
-            cur_fmt = fmt; cur_w = w; cur_h = h;
+            cur_fmt = fmt;
             busy = true;
             clear_busy.held(this);
         } else {
@@ -2363,42 +2441,84 @@ HRESULT WINAPI Surface::Scroll(const RECT *scroll, const RECT *clip, int dx, int
         }
     }
     if (use_sparse) {
-        std::vector<SurfaceTile> next_tiles;
+        TileNode *built = NULL;
+        tt::UnwindUndo drop_built(&built, [](void *p) { free_tiles(*(TileNode **)p); });
+        auto copy = vf<void (WINAPI *)(void *, void *, UINT, UINT, UINT, UINT, void *, UINT, const Box *)>(ctx, CTX_CopySubresourceRegion);
         HRESULT hr = S_OK;
-        bool full_surface = !scroll && !clip;
-        for (const SurfaceTile &tl : tiles) {
-            if (!full_surface) { ref(tl.tex); next_tiles.push_back(tl); }
-            int64_t dl = std::max<int64_t>(l0, (int64_t)tl.rc.left + dx);
-            int64_t dt = std::max<int64_t>(t0, (int64_t)tl.rc.top + dy);
-            int64_t dr = std::min<int64_t>(r0, (int64_t)tl.rc.right + dx);
-            int64_t db = std::min<int64_t>(b0, (int64_t)tl.rc.bottom + dy);
-            if (dl >= dr || dt >= db) continue;
-            RECT nrc = { (LONG)dl, (LONG)dt, (LONG)dr, (LONG)db };
-            if ((int64_t)tl.rc.left + dx == dl && (int64_t)tl.rc.top + dy == dt &&
-                (int64_t)tl.rc.right + dx == dr && (int64_t)tl.rc.bottom + dy == db) {
-                ref(tl.tex);
-                next_tiles.push_back({ nrc, tl.tex });
-            } else {
-                if (!ctx) { hr = DXGI_ERROR_INVALID_CALL_; break; }
-                UINT tw = (UINT)(dr - dl), th = (UINT)(db - dt);
-                void *nt = sc_texture(d3d, tw, th, cur_fmt, 0);
-                if (!nt) { hr = E_OUTOFMEMORY; break; }
-                Box fb = { (UINT)(dl - dx - tl.rc.left), (UINT)(dt - dy - tl.rc.top), 0,
-                           (UINT)(dr - dx - tl.rc.left), (UINT)(db - dy - tl.rc.top), 1 };
-                vf<void (WINAPI *)(void *, void *, UINT, UINT, UINT, UINT, void *, UINT, const Box *)>(ctx, CTX_CopySubresourceRegion)(ctx, nt, 0, 0, 0, 0, tl.tex, 0, &fb);
-                next_tiles.push_back({ nrc, nt });
+        auto rebuild_cell = [&](UINT gx, UINT gy) {
+            if (hr != S_OK || find_tile(built, gx, gy)) return;
+            TileNode *nd = new (std::nothrow) TileNode{ gx, gy, NULL, built };
+            if (!nd) { hr = E_OUTOFMEMORY; return; }
+            void *nt = make_texture(d3d, ctx, VIRT_TILE, VIRT_TILE, cur_fmt, NULL);
+            if (!nt) { delete nd; hr = E_OUTOFMEMORY; return; }
+            nd->tex = nt;
+            built = nd;
+            int64_t cx0 = (int64_t)gx * VIRT_TILE, cy0 = (int64_t)gy * VIRT_TILE;
+            int64_t cx1 = cx0 + VIRT_TILE, cy1 = cy0 + VIRT_TILE;
+            int64_t il = std::max(cx0, l0), it = std::max(cy0, t0), ir = std::min(cx1, r0), ib = std::min(cy1, b0);
+            /* Preserve pixels of existing destination tile outside the scroll landing rect [l0,t0,r0,b0]. */
+            if (TileNode *old = find_tile(tiles, gx, gy)) {
+                struct Strip { int64_t x0, y0, x1, y1; } strips[4] = {
+                    { cx0, cy0, cx1, it }, { cx0, ib, cx1, cy1 }, { cx0, it, il, ib }, { ir, it, cx1, ib }
+                };
+                for (const Strip &s : strips) {
+                    if (s.x0 >= s.x1 || s.y0 >= s.y1) continue;
+                    Box b = { (UINT)(s.x0 - cx0), (UINT)(s.y0 - cy0), 0, (UINT)(s.x1 - cx0), (UINT)(s.y1 - cy0), 1 };
+                    copy(ctx, nt, 0, (UINT)(s.x0 - cx0), (UINT)(s.y0 - cy0), 0, old->tex, 0, &b);
+                }
+            }
+            /* Composite shifted pixels from every overlapping source tile into [il,it,ir,ib]. */
+            for (TileNode *st = tiles; st; st = st->next) {
+                int64_t sx0 = (int64_t)st->gx * VIRT_TILE, sy0 = (int64_t)st->gy * VIRT_TILE;
+                int64_t dl = std::max(il, sx0 + dx), dt = std::max(it, sy0 + dy);
+                int64_t dr = std::min(ir, sx0 + VIRT_TILE + dx), db = std::min(ib, sy0 + VIRT_TILE + dy);
+                if (dl >= dr || dt >= db) continue;
+                Box b = { (UINT)(dl - dx - sx0), (UINT)(dt - dy - sy0), 0, (UINT)(dr - dx - sx0), (UINT)(db - dy - sy0), 1 };
+                copy(ctx, nt, 0, (UINT)(dl - cx0), (UINT)(dt - cy0), 0, st->tex, 0, &b);
+            }
+        };
+        for (TileNode *tl = tiles; tl && hr == S_OK; tl = tl->next) {
+            int64_t cx0 = (int64_t)tl->gx * VIRT_TILE, cy0 = (int64_t)tl->gy * VIRT_TILE;
+            if (cx0 < r0 && cx0 + VIRT_TILE > l0 && cy0 < b0 && cy0 + VIRT_TILE > t0)
+                rebuild_cell(tl->gx, tl->gy);
+            int64_t dl = std::max(l0, cx0 + dx), dt = std::max(t0, cy0 + dy);
+            int64_t dr = std::min(r0, cx0 + VIRT_TILE + dx), db = std::min(b0, cy0 + VIRT_TILE + dy);
+            if (dl < dr && dt < db) {
+                UINT gx0 = (UINT)(dl / VIRT_TILE), gx1 = (UINT)((dr - 1) / VIRT_TILE);
+                UINT gy0 = (UINT)(dt / VIRT_TILE), gy1 = (UINT)((db - 1) / VIRT_TILE);
+                for (UINT gy = gy0; gy <= gy1 && hr == S_OK; gy++)
+                    for (UINT gx = gx0; gx <= gx1 && hr == S_OK; gx++)
+                        rebuild_cell(gx, gy);
             }
         }
-        (void)cur_w; (void)cur_h;
-        std::vector<SurfaceTile> drop;
+        TileNode *drop = NULL;
         {
             Lock l;
-            if (hr == S_OK) { drop.swap(tiles); tiles.swap(next_tiles); touch(); }
-            else drop.swap(next_tiles);
+            if (hr == S_OK) {
+                while (built) {
+                    TileNode *bn = built;
+                    built = bn->next;
+                    if (TileNode *ex = find_tile(tiles, bn->gx, bn->gy)) {
+                        void *ot = ex->tex;
+                        ex->tex = bn->tex;
+                        bn->tex = ot;
+                        bn->next = drop;
+                        drop = bn;
+                    } else {
+                        bn->next = tiles;
+                        tiles = bn;
+                    }
+                }
+                touch();
+            } else {
+                drop = built;
+                built = NULL;
+            }
             busy = false;
             clear_busy.end();
         }
-        for (SurfaceTile &tl : drop) rel(tl.tex);
+        drop_built.end();
+        free_tiles(drop);
         return hr;
     }
     /* D3D11 has no copy within one texture whose parts overlap: over another one, off dcomp::lock */
@@ -2453,44 +2573,55 @@ HRESULT WINAPI Surface::Resize(UINT nw, UINT nh)
     if (nw > MAX_VIRT_SURFACE || nh > MAX_VIRT_SURFACE) return E_INVALIDARG;
     SelfPin<Surface> pin(this);
     bool want_sparse = nw > MAX_D3D11_TEX || nh > MAX_D3D11_TEX;
-    if (want_sparse || !nw || !nh) {
-        std::vector<void *> drop;
+    if (!nw || !nh) {
+        void *drop_tex = NULL;
+        TileNode *drop_tiles = NULL;
         {
             Lock l;
             if (drawing || busy) return DCOMPOSITION_ERROR_SURFACE_BEING_RENDERED;
             if (nw == w && nh == h) { touch(); return S_OK; }
-            if (!nw || !nh) {
-                if (tex) { drop.push_back(tex); tex = NULL; }
-                for (SurfaceTile &tl : tiles) drop.push_back(tl.tex);
-                tiles.clear();
-            } else {
-                if (tex) {
-                    RECT rc = { 0, 0, (LONG)std::min(w, nw), (LONG)std::min(h, nh) };
-                    if (rc.right > 0 && rc.bottom > 0) tiles.push_back({ rc, tex });
-                    else drop.push_back(tex);
-                    tex = NULL;
-                } else {
-                    for (size_t i = 0; i < tiles.size(); ) {
-                        tiles[i].rc.right = std::min(tiles[i].rc.right, (LONG)nw);
-                        tiles[i].rc.bottom = std::min(tiles[i].rc.bottom, (LONG)nh);
-                        if (tiles[i].rc.left >= tiles[i].rc.right || tiles[i].rc.top >= tiles[i].rc.bottom) {
-                            drop.push_back(tiles[i].tex);
-                            tiles.erase(tiles.begin() + (ptrdiff_t)i);
-                        } else {
-                            i++;
-                        }
-                    }
-                }
-            }
+            drop_tex = tex; tex = NULL;
+            drop_tiles = tiles; tiles = NULL;
             w = nw; h = nh;
             touch();
         }
-        for (void *p : drop) rel(p);
+        rel(drop_tex);
+        free_tiles(drop_tiles);
         return S_OK;
+    }
+    if (want_sparse) {
+        TileNode *fast_drop = NULL;
+        bool fast_done = false;
+        {
+            Lock l;
+            if (drawing || busy) return DCOMPOSITION_ERROR_SURFACE_BEING_RENDERED;
+            if (nw == w && nh == h) { touch(); return S_OK; }
+            if (!tex) {
+                bool has_clipped_edge = false;
+                for (TileNode *tl = tiles; tl; tl = tl->next) {
+                    UINT cx0 = tl->gx * VIRT_TILE, cy0 = tl->gy * VIRT_TILE;
+                    if (cx0 < nw && cy0 < nh && ((nw < w && cx0 + VIRT_TILE > nw) || (nh < h && cy0 + VIRT_TILE > nh))) {
+                        has_clipped_edge = true;
+                        break;
+                    }
+                }
+                if (!has_clipped_edge) {
+                    for (TileNode **pp = &tiles; *pp; ) {
+                        TileNode *tl = *pp;
+                        if (tl->gx * VIRT_TILE >= nw || tl->gy * VIRT_TILE >= nh) { *pp = tl->next; tl->next = fast_drop; fast_drop = tl; }
+                        else pp = &tl->next;
+                    }
+                    w = nw; h = nh;
+                    touch();
+                    fast_done = true;
+                }
+            }
+        }
+        if (fast_done) { free_tiles(fast_drop); return S_OK; }
     }
     Ctx c(d3d);
     void *old_tex = NULL;
-    UINT cur_fmt = 0;
+    UINT cur_fmt = 0, old_w = 0, old_h = 0;
     tt::UnwindUndo clear_busy(nullptr, [](void *p) {
         if (!p) return;
         Lock l;
@@ -2501,9 +2632,85 @@ HRESULT WINAPI Surface::Resize(UINT nw, UINT nh)
         if (drawing || busy) return DCOMPOSITION_ERROR_SURFACE_BEING_RENDERED;
         if (nw == w && nh == h) { touch(); return S_OK; }
         old_tex = tex;
+        old_w = w; old_h = h;
         cur_fmt = fmt;
         busy = true;
         clear_busy.held(this);
+    }
+    if (want_sparse) {
+        TileNode *built = NULL;
+        tt::UnwindUndo drop_built(&built, [](void *p) { free_tiles(*(TileNode **)p); });
+        auto copy = c.ctx ? vf<void (WINAPI *)(void *, void *, UINT, UINT, UINT, UINT, void *, UINT, const Box *)>(c.ctx, CTX_CopySubresourceRegion) : NULL;
+        HRESULT hr = S_OK;
+        if (old_tex) {
+            UINT kw = std::min(old_w, nw), kh = std::min(old_h, nh);
+            UINT gx1 = (kw - 1) / VIRT_TILE, gy1 = (kh - 1) / VIRT_TILE;
+            for (UINT gy = 0; gy <= gy1 && hr == S_OK; gy++) {
+                for (UINT gx = 0; gx <= gx1; gx++) {
+                    TileNode *nd = new (std::nothrow) TileNode{ gx, gy, NULL, built };
+                    if (!nd) { hr = E_OUTOFMEMORY; break; }
+                    void *nt = make_texture(d3d, c.ctx, VIRT_TILE, VIRT_TILE, cur_fmt, NULL);
+                    if (!nt) { delete nd; hr = E_OUTOFMEMORY; break; }
+                    nd->tex = nt;
+                    built = nd;
+                    if (copy) {
+                        UINT cx0 = gx * VIRT_TILE, cy0 = gy * VIRT_TILE;
+                        Box b = { cx0, cy0, 0, std::min(cx0 + VIRT_TILE, kw), std::min(cy0 + VIRT_TILE, kh), 1 };
+                        copy(c.ctx, nt, 0, 0, 0, 0, old_tex, 0, &b);
+                    }
+                }
+            }
+        } else {
+            for (TileNode *tl = tiles; tl && hr == S_OK; tl = tl->next) {
+                UINT cx0 = tl->gx * VIRT_TILE, cy0 = tl->gy * VIRT_TILE;
+                if (cx0 >= nw || cy0 >= nh) continue;
+                if (!((nw < old_w && cx0 + VIRT_TILE > nw) || (nh < old_h && cy0 + VIRT_TILE > nh))) continue;
+                TileNode *nd = new (std::nothrow) TileNode{ tl->gx, tl->gy, NULL, built };
+                if (!nd) { hr = E_OUTOFMEMORY; break; }
+                void *nt = make_texture(d3d, c.ctx, VIRT_TILE, VIRT_TILE, cur_fmt, NULL);
+                if (!nt) { delete nd; hr = E_OUTOFMEMORY; break; }
+                nd->tex = nt;
+                built = nd;
+                if (copy) {
+                    Box b = { 0, 0, 0, std::min(VIRT_TILE, nw - cx0), std::min(VIRT_TILE, nh - cy0), 1 };
+                    copy(c.ctx, nt, 0, 0, 0, 0, tl->tex, 0, &b);
+                }
+            }
+        }
+        void *drop_tex = NULL;
+        TileNode *drop_tiles = NULL;
+        {
+            Lock l;
+            if (hr == S_OK) {
+                if (old_tex) {
+                    drop_tex = tex; tex = NULL;
+                    drop_tiles = tiles; tiles = built; built = NULL;
+                } else {
+                    for (TileNode **pp = &tiles; *pp; ) {
+                        TileNode *tl = *pp;
+                        if (tl->gx * VIRT_TILE >= nw || tl->gy * VIRT_TILE >= nh) { *pp = tl->next; tl->next = drop_tiles; drop_tiles = tl; }
+                        else pp = &tl->next;
+                    }
+                    while (built) {
+                        TileNode *bn = built; built = bn->next;
+                        if (TileNode *ex = find_tile(tiles, bn->gx, bn->gy)) {
+                            void *ot = ex->tex; ex->tex = bn->tex; bn->tex = ot;
+                            bn->next = drop_tiles; drop_tiles = bn;
+                        } else { bn->next = tiles; tiles = bn; }
+                    }
+                }
+                w = nw; h = nh;
+                touch();
+            } else {
+                drop_tiles = built; built = NULL;
+            }
+            busy = false;
+            clear_busy.end();
+        }
+        drop_built.end();
+        rel(drop_tex);
+        free_tiles(drop_tiles);
+        return hr;
     }
     void *t = make_texture(d3d, c.ctx, nw, nh, cur_fmt, old_tex);
     if (!t) {
@@ -2512,28 +2719,32 @@ HRESULT WINAPI Surface::Resize(UINT nw, UINT nh)
         clear_busy.end();
         return E_OUTOFMEMORY;
     }
-    if (!old_tex && !tiles.empty() && c.ctx) {
+    tt::UnwindUndo drop_t(t, [](void *p) { rel(p); });
+    if (!old_tex && tiles && c.ctx) {
         auto copy = vf<void (WINAPI *)(void *, void *, UINT, UINT, UINT, UINT, void *, UINT, const Box *)>(c.ctx, CTX_CopySubresourceRegion);
-        for (const SurfaceTile &tl : tiles) {
-            LONG rl = std::max<LONG>(tl.rc.left, 0), rt = std::max<LONG>(tl.rc.top, 0);
-            LONG rr = std::min<LONG>(tl.rc.right, (LONG)nw), rb = std::min<LONG>(tl.rc.bottom, (LONG)nh);
-            if (rl >= rr || rt >= rb) continue;
-            Box b = { (UINT)(rl - tl.rc.left), (UINT)(rt - tl.rc.top), 0, (UINT)(rr - tl.rc.left), (UINT)(rb - tl.rc.top), 1 };
-            copy(c.ctx, t, 0, (UINT)rl, (UINT)rt, 0, tl.tex, 0, &b);
+        for (TileNode *tl = tiles; tl; tl = tl->next) {
+            UINT cx0 = tl->gx * VIRT_TILE, cy0 = tl->gy * VIRT_TILE;
+            if (cx0 >= nw || cy0 >= nh) continue;
+            UINT cw = std::min(VIRT_TILE, nw - cx0), ch = std::min(VIRT_TILE, nh - cy0);
+            Box b = { 0, 0, 0, cw, ch, 1 };
+            copy(c.ctx, t, 0, cx0, cy0, 0, tl->tex, 0, &b);
         }
     }
-    std::vector<void *> drop;
+    void *drop_tex = NULL;
+    TileNode *drop_tiles = NULL;
     {
         Lock l;
-        if (tex) drop.push_back(tex);
-        for (SurfaceTile &tl : tiles) drop.push_back(tl.tex);
-        tiles.clear();
+        drop_tex = tex;
+        drop_tiles = tiles;
+        tiles = NULL;
         tex = t; w = nw; h = nh;
         busy = false;
         clear_busy.end();
         touch();
     }
-    for (void *p : drop) rel(p);
+    drop_t.end();
+    rel(drop_tex);
+    free_tiles(drop_tiles);
     return S_OK;
 }
 
@@ -3133,16 +3344,17 @@ void collect(const Scene &s, std::vector<Item> &out, void **dev, bool *busy)
             Surface *f = static_cast<Surface *>(static_cast<IDCompVirtualSurface *>(n.content));
             if (f && (f->drawing || f->busy)) *busy = true;
             else if (f && f->tex) { tex = f->tex; d = f->d3d; opaque = f->alpha != 1 /* PREMULTIPLIED; UNSPECIFIED means IGNORE */; w = f->w; h = f->h; }
-            else if (f && !f->tiles.empty()) {
+            else if (f && f->tiles) {
                 d = f->d3d; opaque = f->alpha != 1;
                 if (d && (!*dev || *dev == d)) {
                     if (!*dev) { *dev = d; ref(d); }
-                    for (const SurfaceTile &tl : f->tiles) {
-                        if (!tl.tex || tl.rc.right <= tl.rc.left || tl.rc.bottom <= tl.rc.top) continue;
-                        ref(tl.tex);
-                        Hom tm = then(affine(1, 0, 0, 1, (float)tl.rc.left, (float)tl.rc.top), m);
-                        Item it = { tl.tex, tm, n.cut, {}, n.ncuts, n.layer, n.alpha, opaque,
-                                    (UINT)(tl.rc.right - tl.rc.left), (UINT)(tl.rc.bottom - tl.rc.top) };
+                    for (TileNode *tl = f->tiles; tl; tl = tl->next) {
+                        UINT x0 = tl->gx * VIRT_TILE, y0 = tl->gy * VIRT_TILE;
+                        if (!tl->tex || x0 >= f->w || y0 >= f->h) continue;
+                        ref(tl->tex);
+                        Hom tm = then(affine(1, 0, 0, 1, (float)x0, (float)y0), m);
+                        Item it = { tl->tex, tm, n.cut, {}, n.ncuts, n.layer, n.alpha, opaque,
+                                    std::min(VIRT_TILE, f->w - x0), std::min(VIRT_TILE, f->h - y0) };
                         for (int k = 0; k < n.ncuts && k < max_cuts; k++) it.cuts[k] = n.cuts[k];
                         out.push_back(it);
                     }

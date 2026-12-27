@@ -236,10 +236,15 @@ struct HeapBytes {
 template <typename T>
 static bool try_resize_vec(std::vector<T> &v, size_t n)
 {
+    if (n > v.max_size()) return false;
     size_t bytes = 0;
     if (!tt::checked_mul(n, sizeof(T), &bytes)) return false;
-    if (n > v.capacity() && !tt::try_alloc_probe(bytes)) return false;
-    v.resize(n);
+    std::vector<T>().swap(v);
+    if (n) {
+        if (!tt::try_alloc_probe(bytes)) return false;
+        v.reserve(n);
+        v.resize(n);
+    }
     return true;
 }
 
@@ -743,7 +748,7 @@ bool emit_obj_image(GpMeta *m, GpImage *img, UINT *out_id)
         UINT bw = snap.w, bh = snap.h;
         uint64_t row64 = (uint64_t)bw * 4u;
         size_t img_bytes = 0;
-        if (!px || st == 0 || !bw || !bh || row64 > 0x7FFFFFFFu || !wic_alloc_size(bw, bh, 4, &img_bytes) || img_bytes > (256u << 20) - 28u)
+        if (!px || st == 0 || !bw || !bh || row64 > 0x7FFFFFFFu || !wic_alloc_size(bw, bh, 4, &img_bytes) || img_bytes > 0xFFFFFFECu - 28u)
             return false;
         size_t row = (size_t)row64;
         uint64_t abs_st = st < 0 ? (uint64_t)(-(int64_t)st) : (uint64_t)st;
@@ -769,7 +774,7 @@ bool emit_obj_image(GpMeta *m, GpImage *img, UINT *out_id)
     static const BYTE zeros[3] = {};
     size_t pad = (4u - (b.size() & 3u)) & 3u;
     if (pad && !b.append(zeros, pad)) return false;
-    if (b.size() > (256u << 20)) return false;
+    if (b.size() > 0xFFFFFFECu) return false;
     UINT id = alloc_obj_id(m);
     if (!emit_ep(m, EmfPlusObject, (WORD)((ObjImage << 8) | id), b.data(), (UINT)b.size())) return false;
     *out_id = id;

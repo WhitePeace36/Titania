@@ -33,6 +33,7 @@
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
 #include "util/mem_block.h"
+#include "util/try_alloc.h"
 #define TT_NOSP __attribute__((no_stack_protector))
 #include "util/com_slots.h"
 #include "util/code_ptr.h"
@@ -4133,8 +4134,12 @@ HRESULT SurfIface::SetSurfaceDesc(DDSD2 *d, DWORD flags)
     Fmt f = s->fmt;
     DDPIXELFORMAT pf = s->desc.pf;
     if (req.dwFlags & DDSD_PIXELFORMAT) { if (!fmt_from_pf(req.pf, &f)) return DDERR_INVALIDPIXELFORMAT; pf = req.pf; }
+    LONG min_pitch = fmt_pitch(f, w);
     LONG pitch = req.dwFlags & DDSD_PITCH ? req.lPitch : s->st->pitch;
-    if (pitch <= 0 || (pitch & 3) || (uint64_t)pitch * fmt_rows(f, h) > 0x7FFFFFFFull) return DDERR_INVALIDPARAMS;
+    uint64_t rows = fmt_rows(f, h);
+    uint64_t span = rows ? (rows - 1u) * (uint64_t)pitch + (uint64_t)min_pitch : 0;
+    if (!min_pitch || pitch <= 0 || (pitch & 3) || (uint64_t)pitch * rows > 0x7FFFFFFFull || span > 0x7FFFFFFFull)
+        return DDERR_INVALIDPARAMS;
     Storage *st = new (std::nothrow) Storage();
     if (!st) return E_OUTOFMEMORY;
     st->bits = (uint8_t *)req.lpSurface; st->pitch = pitch; st->size = (size_t)pitch * fmt_rows(f, h); st->client = true;
@@ -5950,13 +5955,18 @@ HRESULT Clipper::SetClipList(void *rgn, DWORD flags)
         if (!tt_mem_readable(rgn, sizeof(RGNDATAHEADER))) return DDERR_INVALIDCLIPLIST;
         RGNDATAHEADER h;
         memcpy(&h, rgn, sizeof h);
-        if (h.dwSize != sizeof h || h.iType != 1 || h.nCount > 65536) {
+        if (h.dwSize != sizeof h || h.iType != 1) {
             bad_rgn = true;
         } else if (h.nCount) {
-            size_t bytes = (size_t)h.nCount * sizeof(RECT);
-            if (!tt_mem_readable((const uint8_t *)rgn + sizeof(RGNDATAHEADER), bytes)) return DDERR_INVALIDCLIPLIST;
+            size_t bytes = 0;
+            if (!tt::checked_mul((size_t)h.nCount, sizeof(RECT), &bytes) ||
+                !tt_mem_readable((const uint8_t *)rgn + sizeof(RGNDATAHEADER), bytes))
+                return DDERR_INVALIDCLIPLIST;
+            if (h.nCount > tmp.max_size() || !tt::try_alloc_probe(bytes)) return E_OUTOFMEMORY;
+            tmp.reserve(h.nCount);
+            tmp.resize(h.nCount);
             const RECT *r = (const RECT *)((const uint8_t *)rgn + sizeof(RGNDATAHEADER));
-            tmp.assign(r, r + h.nCount);
+            if (!tt_peek_copy(tmp.data(), r, bytes)) return DDERR_INVALIDCLIPLIST;
         }
     }
     Guard g;

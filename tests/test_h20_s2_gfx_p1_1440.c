@@ -17,6 +17,53 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <setjmp.h>
+
+struct h20_seh_node { volatile DWORD code; volatile LONG caught; };
+#ifdef __x86_64__
+int h20_seh_call(void (*fn)(void *), void *arg, struct h20_seh_node *n);
+extern char h20_seh_land[];
+__asm__(
+    ".text\n.globl h20_seh_call\n.def h20_seh_call; .scl 2; .type 32; .endef\n.seh_proc h20_seh_call\nh20_seh_call:\n"
+    "\tsubq $56, %rsp\n\t.seh_stackalloc 56\n\t.seh_endprologue\n\t.seh_handler h20_seh_handler, @except, @unwind\n"
+    "\tmovq %r8, 32(%rsp)\n\tmovq %rcx, %rax\n\tmovq %rdx, %rcx\n\tcall *%rax\n\txorl %eax, %eax\n"
+    ".globl h20_seh_land\nh20_seh_land:\n\taddq $56, %rsp\n\tretq\n.seh_endproc\n");
+__attribute__((used)) EXCEPTION_DISPOSITION h20_seh_handler(
+    EXCEPTION_RECORD *r, void *frame, CONTEXT *c, DISPATCHER_CONTEXT *d)
+{
+    struct h20_seh_node *n = *(struct h20_seh_node **)((char *)frame + 32);
+    if (r->ExceptionFlags & 0x66) return ExceptionContinueSearch;
+    n->code = r->ExceptionCode;
+    n->caught = 1;
+    RtlUnwindEx(frame, h20_seh_land, r, (void *)1, c, d->HistoryTable);
+    return ExceptionContinueSearch;
+}
+#else
+struct h20_seh_frame { struct h20_seh_frame *prev; void *handler; struct h20_seh_node *n; jmp_buf jb; };
+static EXCEPTION_DISPOSITION __cdecl h20_seh_handler(
+    EXCEPTION_RECORD *r, struct h20_seh_frame *f, CONTEXT *c, void *d)
+{
+    (void)c; (void)d;
+    if (r->ExceptionFlags & 6) return ExceptionContinueSearch;
+    f->n->code = r->ExceptionCode;
+    f->n->caught = 1;
+    RtlUnwind(f, NULL, r, 0);
+    longjmp(f->jb, 1);
+}
+static __attribute__((noinline)) int h20_seh_call(void (*fn)(void *), void *arg, struct h20_seh_node *n)
+{
+    volatile int caught = 0;
+    volatile struct h20_seh_frame f;
+    f.prev = (struct h20_seh_frame *)__readfsdword(0);
+    f.handler = (void *)h20_seh_handler;
+    f.n = n;
+    __writefsdword(0, (DWORD)&f);
+    if (!setjmp(*(jmp_buf *)&f.jb)) fn(arg);
+    else caught = 1;
+    __writefsdword(0, (DWORD)f.prev);
+    return caught;
+}
+#endif
 
 static int fails = 0;
 #define CHECK(cond, fmt, ...) do { \
@@ -469,6 +516,16 @@ static void test_ddraw(void)
         hr = IDirectDrawSurface7_SetPrivateData(surf, &G_PrivTag, (void *)(uintptr_t)0x10000, 0x70000000u, 0);
         CHECK(hr == DDERR_INVALIDPARAMS, "H20-S2-05 SetPrivateData unmapped hr=%#lx", (unsigned long)hr);
 
+        /* Overflowing width with small lPitch in SetSurfaceDesc must be rejected (review #3) */
+        DDSURFACEDESC2 bad_sd;
+        memset(&bad_sd, 0, sizeof(bad_sd));
+        bad_sd.dwSize = sizeof(bad_sd);
+        bad_sd.dwFlags = DDSD_LPSURFACE | DDSD_WIDTH | DDSD_HEIGHT | DDSD_PITCH;
+        bad_sd.dwWidth = 0x40000000u; bad_sd.dwHeight = 1; bad_sd.lPitch = 4;
+        bad_sd.lpSurface = &bad_sd;
+        hr = IDirectDrawSurface7_SetSurfaceDesc(surf, &bad_sd, 0);
+        CHECK(hr == DDERR_INVALIDPARAMS, "H20-S2-05 SetSurfaceDesc w=0x40000000 pitch=4 hr=%#lx", (unsigned long)hr);
+
         /* H20-S2-05b: SetSurfaceDesc with width 16500 (> 16384 cap) */
         const DWORD w = 16500, h = 4, pitch = w * 4;
         uint8_t *cmem = (uint8_t *)VirtualAlloc(NULL, (size_t)pitch * h, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
@@ -511,6 +568,33 @@ static void test_ddraw(void)
     hr = IDirectDraw7_CreateSurface(dd, &sd, &ovf, NULL);
     CHECK(FAILED(hr) && ovf == NULL, "H20-S2-05 CreateSurface overflow rejected hr=%#lx", (unsigned long)hr);
 
+    /* Clipper::SetClipList with 70000 rects (> old 65536 artificial cap, review #3) */
+    {
+        IDirectDrawClipper *clip = NULL;
+        hr = IDirectDraw7_CreateClipper(dd, 0, &clip, NULL);
+        CHECK(hr == DD_OK && clip != NULL, "CreateClipper hr=%#lx", (unsigned long)hr);
+        if (clip) {
+            const DWORD cnt = 70000;
+            size_t rsz = sizeof(RGNDATAHEADER) + (size_t)cnt * sizeof(RECT);
+            RGNDATA *rd = (RGNDATA *)calloc(1, rsz);
+            if (rd) {
+                rd->rdh.dwSize = sizeof(RGNDATAHEADER);
+                rd->rdh.iType = RDH_RECTANGLES;
+                rd->rdh.nCount = cnt;
+                rd->rdh.nRgnSize = cnt * sizeof(RECT);
+                RECT *rs = (RECT *)rd->Buffer;
+                for (DWORD i = 0; i < cnt; i++) { rs[i].left = (LONG)i; rs[i].top = 0; rs[i].right = (LONG)i + 1; rs[i].bottom = 1; }
+                hr = IDirectDrawClipper_SetClipList(clip, rd, 0);
+                CHECK(hr == DD_OK, "H20-S2-05 Clipper::SetClipList 70000 rects hr=%#lx", (unsigned long)hr);
+                DWORD qsz = 0;
+                hr = IDirectDrawClipper_GetClipList(clip, NULL, NULL, &qsz);
+                CHECK(hr == DD_OK && qsz == (DWORD)rsz, "H20-S2-05 Clipper::GetClipList 70000 sz=%lu", (unsigned long)qsz);
+                free(rd);
+            }
+            IDirectDrawClipper_Release(clip);
+        }
+    }
+
     IDirectDraw7_Release(dd);
 }
 
@@ -520,22 +604,41 @@ static void test_ddraw(void)
 static const GUID G_IUnknown = { 0x00000000, 0x0000, 0x0000, { 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
 static const GUID G_ID3D11Device = { 0xdb6f6ddb, 0xac77, 0x4e88, { 0x82, 0x53, 0x81, 0x9d, 0xf9, 0xbb, 0xf1, 0x40 } };
 static const GUID G_IDCompDevice1 = { 0xc37ea93a, 0xe7aa, 0x450d, { 0xb1, 0x6f, 0x97, 0x46, 0xcb, 0x04, 0x07, 0xf3 } };
+static const GUID G_ID3D11Multithread = { 0x9b7e4e00, 0x342c, 0x4106, { 0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0 } };
 
 typedef struct { UINT w, h, mips, array, format, count_s, qual_s, usage, bind, cpu, misc; } MockTexDesc;
 typedef struct { UINT l, t, f, r, b, bk; } MockBox;
 typedef struct { void **vtbl; LONG refs; UINT w, h, fmt; } MockTex;
 typedef struct { void **vtbl; LONG refs; } MockCtx;
+typedef struct { void **vtbl; LONG refs; } MockMt;
 typedef struct { void **vtbl; LONG refs; } MockDev;
 
 static volatile LONG g_live_tex = 0;
 static volatile LONG g_last_tex_w = 0, g_last_tex_h = 0;
+static volatile LONG g_copy_count = 0;
+static volatile LONG g_throw_in_qi = 0;
+static volatile LONG g_throw_in_copy = 0;
+static volatile LONG g_mt_depth = 0;
+static volatile LONG g_qi_mt_depth = -1;
 static void *g_mtex_vt[16];
 static void *g_mctx_vt[64];
+static void *g_mmt_vt[8];
 static void *g_mdev_vt[64];
+static MockMt g_mmt = { g_mmt_vt, 1 };
 static MockCtx g_mctx = { g_mctx_vt, 1 };
+
+static HRESULT WINAPI mmt_qi(void *s, const GUID *g, void **o) { (void)s; (void)g; if (o) *o = NULL; return E_NOINTERFACE; }
+static ULONG WINAPI mmt_ar(void *s) { return (ULONG)InterlockedIncrement(&((MockMt *)s)->refs); }
+static ULONG WINAPI mmt_rl(void *s) { return (ULONG)InterlockedDecrement(&((MockMt *)s)->refs); }
+static void WINAPI mmt_enter(void *s) { (void)s; InterlockedIncrement(&g_mt_depth); }
+static void WINAPI mmt_leave(void *s) { (void)s; InterlockedDecrement(&g_mt_depth); }
+static BOOL WINAPI mmt_set(void *s, BOOL b) { (void)s; (void)b; return TRUE; }
+static BOOL WINAPI mmt_get(void *s) { (void)s; return TRUE; }
 
 static HRESULT WINAPI mtex_qi(void *s, const GUID *g, void **o)
 {
+    g_qi_mt_depth = g_mt_depth;
+    if (InterlockedExchange(&g_throw_in_qi, 0)) RaiseException(0xE0002006u, 0, 0, NULL);
     if (!o) return E_POINTER;
     if (memcmp(g, &G_IUnknown, sizeof(GUID)) == 0) {
         InterlockedIncrement(&((MockTex *)s)->refs);
@@ -558,12 +661,37 @@ static void WINAPI mtex_desc(void *s, MockTexDesc *d)
     memset(d, 0, sizeof(*d));
     d->w = t->w; d->h = t->h; d->format = t->fmt; d->mips = 1; d->array = 1; d->count_s = 1;
 }
-static HRESULT WINAPI mctx_qi(void *s, const GUID *g, void **o) { (void)s; (void)g; if (o) *o = NULL; return E_NOINTERFACE; }
+static HRESULT WINAPI mctx_qi(void *s, const GUID *g, void **o)
+{
+    (void)s;
+    if (o && memcmp(g, &G_ID3D11Multithread, sizeof(GUID)) == 0) {
+        InterlockedIncrement(&g_mmt.refs);
+        *o = &g_mmt;
+        return S_OK;
+    }
+    if (o) *o = NULL;
+    return E_NOINTERFACE;
+}
 static ULONG WINAPI mctx_ar(void *s) { return (ULONG)InterlockedIncrement(&((MockCtx *)s)->refs); }
 static ULONG WINAPI mctx_rl(void *s) { return (ULONG)InterlockedDecrement(&((MockCtx *)s)->refs); }
 static void WINAPI mctx_copy(void *s, void *d, UINT ds, UINT x, UINT y, UINT z, void *sr, UINT ss, const MockBox *b)
-{ (void)s; (void)d; (void)ds; (void)x; (void)y; (void)z; (void)sr; (void)ss; (void)b; }
+{
+    (void)s; (void)d; (void)ds; (void)x; (void)y; (void)z; (void)sr; (void)ss; (void)b;
+    InterlockedIncrement(&g_copy_count);
+    if (InterlockedExchange(&g_throw_in_copy, 0)) RaiseException(0xE0002007u, 0, 0, NULL);
+}
 static void WINAPI mctx_clear(void *s, void *rtv, const float *col) { (void)s; (void)rtv; (void)col; }
+
+static void seh_begindraw_cb(void *vs)
+{
+    RECT ur = { 20000, 0, 20032, 32 };
+    void *tex = NULL; POINT off = { 0, 0 };
+    ((HRESULT (WINAPI *)(void *, const RECT *, const GUID *, void **, POINT *))VT(vs)[3])(vs, &ur, &G_IUnknown, &tex, &off);
+}
+static void seh_resize_small_cb(void *vs)
+{
+    ((HRESULT (WINAPI *)(void *, UINT, UINT))VT(vs)[8])(vs, 32, 32);
+}
 
 static HRESULT WINAPI mdev_qi(void *s, const GUID *g, void **o)
 {
@@ -598,6 +726,8 @@ static void test_dcomp_virtual_surface(void)
 {
     g_mtex_vt[0] = (void *)mtex_qi; g_mtex_vt[1] = (void *)mtex_ar; g_mtex_vt[2] = (void *)mtex_rl;
     g_mtex_vt[10] = (void *)mtex_desc;
+    g_mmt_vt[0] = (void *)mmt_qi; g_mmt_vt[1] = (void *)mmt_ar; g_mmt_vt[2] = (void *)mmt_rl;
+    g_mmt_vt[3] = (void *)mmt_enter; g_mmt_vt[4] = (void *)mmt_leave; g_mmt_vt[5] = (void *)mmt_set; g_mmt_vt[6] = (void *)mmt_get;
     g_mctx_vt[0] = (void *)mctx_qi; g_mctx_vt[1] = (void *)mctx_ar; g_mctx_vt[2] = (void *)mctx_rl;
     g_mctx_vt[46] = (void *)mctx_copy; g_mctx_vt[50] = (void *)mctx_clear;
     g_mdev_vt[0] = (void *)mdev_qi; g_mdev_vt[1] = (void *)mdev_ar; g_mdev_vt[2] = (void *)mdev_rl;
@@ -653,6 +783,23 @@ static void test_dcomp_virtual_surface(void)
         hr = ((pfn_EndDraw)VT(vs)[4])(vs);
         CHECK(hr == S_OK && g_live_tex == 1, "H20-S2-06 sparse EndDraw hr=%#lx live=%ld", (unsigned long)hr, (long)g_live_tex);
 
+        /* Overlapping partial BeginDraw/EndDraw overwrites existing grid tile (no tile leak / bleed-through, review #2) */
+        RECT ur_part = { 20010, 0, 20040, 32 };
+        tex = NULL;
+        hr = ((pfn_BeginDraw)VT(vs)[3])(vs, &ur_part, &G_IUnknown, &tex, &off);
+        CHECK(hr == S_OK && tex != NULL, "H20-S2-06 partial overlap BeginDraw hr=%#lx", (unsigned long)hr);
+        if (tex) ((ULONG (WINAPI *)(void *))VT(tex)[2])(tex);
+        CHECK(((pfn_EndDraw)VT(vs)[4])(vs) == S_OK && g_live_tex == 1,
+              "H20-S2-06 partial overlap EndDraw keeps 1 grid tile live=%ld", (long)g_live_tex);
+
+        /* Repeated Scroll(&rc, &rc, 1, 0) 25 times must NOT double tiles (review #1) */
+        RECT src_rc = { 20000, 0, 20064, 64 };
+        g_copy_count = 0;
+        for (int s = 0; s < 25; s++)
+            CHECK(((pfn_Scroll)VT(vs)[7])(vs, &src_rc, &src_rc, 1, 0) == S_OK, "H20-S2-06 repeated clipped Scroll %d", s);
+        CHECK(g_live_tex == 1 && g_copy_count >= 25,
+              "H20-S2-06 repeated Scroll bounded tiles live=%ld copies=%ld", (long)g_live_tex, (long)g_copy_count);
+
         /* Update rect wider than 16384 rejected cleanly */
         RECT too_wide = { 0, 0, 20000, 64 };
         tex = NULL;
@@ -668,7 +815,8 @@ static void test_dcomp_virtual_surface(void)
         hr = ((pfn_BeginDraw)VT(vs)[3])(vs, &ur2, &G_IUnknown, &tex, &off);
         CHECK(hr == S_OK && tex != NULL && off.x == 0 && off.y == 0, "H20-S2-06 far BeginDraw hr=%#lx", (unsigned long)hr);
         if (tex) ((ULONG (WINAPI *)(void *))VT(tex)[2])(tex);
-        CHECK(((pfn_EndDraw)VT(vs)[4])(vs) == S_OK && g_live_tex == 2, "H20-S2-06 far EndDraw live=%ld", (long)g_live_tex);
+        /* [150000..150032] straddles 293*512=150016 -> 2 new grid tiles (total 3 with tile (39,0)) */
+        CHECK(((pfn_EndDraw)VT(vs)[4])(vs) == S_OK && g_live_tex == 3, "H20-S2-06 far EndDraw live=%ld", (long)g_live_tex);
 
         /* Scroll sparse tiles */
         CHECK(((pfn_Scroll)VT(vs)[7])(vs, NULL, NULL, 10, 5) == S_OK, "H20-S2-06 sparse Scroll");
@@ -677,6 +825,10 @@ static void test_dcomp_virtual_surface(void)
         RECT keep = { 20000, 0, 20100, 100 };
         CHECK(((pfn_Trim)VT(vs)[9])(vs, &keep, 1) == S_OK && g_live_tex == 1,
               "H20-S2-06 Trim partial live=%ld", (long)g_live_tex);
+        /* Inverted/empty Trim rect must NOT retain any tile (review #2) */
+        RECT inv_keep = { 20100, 100, 20000, 0 };
+        CHECK(((pfn_Trim)VT(vs)[9])(vs, &inv_keep, 1) == S_OK && g_live_tex == 0,
+              "H20-S2-06 Trim inverted rect drops tiles live=%ld", (long)g_live_tex);
         /* Trim(NULL, 0) drops all tiles */
         CHECK(((pfn_Trim)VT(vs)[9])(vs, NULL, 0) == S_OK && g_live_tex == 0,
               "H20-S2-06 Trim all live=%ld", (long)g_live_tex);
@@ -688,6 +840,34 @@ static void test_dcomp_virtual_surface(void)
               "H20-S2-06 Resize small->large promotes tile live=%ld", (long)g_live_tex);
         CHECK(((pfn_Resize)VT(vs)[8])(vs, 16777217, 32) == E_INVALIDARG,
               "H20-S2-06 Resize >16M rejected");
+
+        /* SEH unwind inside qi_guest during sparse BeginDraw must NOT hold Ctx or leak dt (review #2) */
+        {
+            struct h20_seh_node sn = { 0, 0 };
+            g_mt_depth = 0; g_qi_mt_depth = -1;
+            g_throw_in_qi = 1;
+            h20_seh_call(seh_begindraw_cb, vs, &sn);
+            CHECK(sn.caught == 1 && sn.code == 0xE0002006u, "H20-S2-06 BeginDraw qi_guest SEH caught");
+            CHECK(g_qi_mt_depth == 0 && g_mt_depth == 0 && g_live_tex == 1,
+                  "H20-S2-06 BeginDraw Ctx off qi_guest & no leak mt=%ld/%ld live=%ld",
+                  (long)g_qi_mt_depth, (long)g_mt_depth, (long)g_live_tex);
+        }
+
+        /* SEH unwind inside CTX_CopySubresourceRegion during sparse->dense Resize must NOT leak t (review #2) */
+        {
+            struct h20_seh_node sn = { 0, 0 };
+            g_throw_in_copy = 1;
+            h20_seh_call(seh_resize_small_cb, vs, &sn);
+            CHECK(sn.caught == 1 && sn.code == 0xE0002007u && g_live_tex == 1,
+                  "H20-S2-06 Resize sparse->dense unwind no leak caught=%ld live=%ld", (long)sn.caught, (long)g_live_tex);
+            /* Reset g_mt_depth after synthetic throw inside host-side D3D11 copy */
+            g_mt_depth = 0;
+            /* Surface must NOT be wedged: Resize(32, 32) succeeds */
+            CHECK(((pfn_Resize)VT(vs)[8])(vs, 32, 32) == S_OK && g_live_tex == 1,
+                  "H20-S2-06 Resize after unwind succeeds live=%ld", (long)g_live_tex);
+            CHECK(((pfn_Resize)VT(vs)[8])(vs, 32768, 32) == S_OK && g_live_tex == 1,
+                  "H20-S2-06 Resize small->large promotes tile live=%ld", (long)g_live_tex);
+        }
 
         ((ULONG (WINAPI *)(void *))VT(vs)[2])(vs);
         CHECK(g_live_tex == 0, "H20-S2-06 Surface destroy releases all tiles live=%ld", (long)g_live_tex);
@@ -753,6 +933,11 @@ static BOOL WINAPI gp_enum_cb(INT type, UINT flags, UINT size, const BYTE *data,
             wr_le32(b + 48, n);
             GpStatus st = g_pPlayRec(mf, 0x4008, (1u << 8) | 0u, (UINT)sz, b);
             CHECK(st == 0, "H20-S2-07 ObjBrush n=65540 (>65536 cap) st=%d", st);
+            /* Reuse same slot 0 with smaller then larger preset count (review #4 try_resize_vec swap+reserve) */
+            wr_le32(b + 48, 8);
+            CHECK(g_pPlayRec(mf, 0x4008, (1u << 8) | 0u, 52 + 8 * 8, b) == 0, "H20-S2-07 ObjBrush slot reuse shrink");
+            wr_le32(b + 48, 200);
+            CHECK(g_pPlayRec(mf, 0x4008, (1u << 8) | 0u, 52 + 200 * 8, b) == 0, "H20-S2-07 ObjBrush slot reuse grow");
             free(b);
         }
     }
