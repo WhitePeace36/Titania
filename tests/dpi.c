@@ -222,13 +222,14 @@ static void test_dpi_window(void)
         CHECK(hwnd != NULL);
         CHECK(GetAwarenessFromDpiAwarenessContext(GetWindowDpiAwarenessContext(hwnd)) == (DPI_AWARENESS)i);
         CHECK(GetDpiForWindow(hwnd) == (i == DPI_AWARENESS_UNAWARE ? 96 : real_dpi));
-        /* EnableNonClientDpiScaling: per-monitor top-level windows only; succeeds only at 96 DPI, where not scaling
-         * the non-client area is the same as scaling it */
+        /* EnableNonClientDpiScaling: per-monitor top-level windows succeed at any DPI */
         SetLastError(0xdeadbeef);
         BOOL nc = EnableNonClientDpiScaling(hwnd);
         if (i != DPI_AWARENESS_PER_MONITOR_AWARE) CHECK(!nc && GetLastError() == ERROR_INVALID_PARAMETER);
-        else if (real_dpi == 96) CHECK(nc);
-        else CHECK(!nc && GetLastError() == ERROR_NOT_SUPPORTED);
+        else {
+            CHECK(nc);
+            CHECK(EnableNonClientDpiScaling(hwnd));
+        }
         {
             HWND c = CreateWindowW(L"DpiTest", L"nc", WS_CHILD, 0, 0, 10, 10, hwnd, 0, GetModuleHandleW(NULL), NULL);
             SetLastError(0xdeadbeef);
@@ -606,7 +607,7 @@ static void test_wayland(UINT scale, const char *how)
     CHECK(wr.right - wr.left == 300 && wr.bottom - wr.top == 200);
     CHECK(GetDpiForWindow(h) == d);
     if (GetAwarenessFromDpiAwarenessContext(GetWindowDpiAwarenessContext(h)) == DPI_AWARENESS_PER_MONITOR_AWARE)
-        CHECK(EnableNonClientDpiScaling(h) == (d == 96));                       /* the non-client area is not scaled */
+        CHECK(EnableNonClientDpiScaling(h));
     POINT pt = { wr.left + 10, wr.top + 10 };
     CHECK(pLogicalToPhysicalPointForPerMonitorDPI(h, &pt) && pt.x == (aware ? wr.left + 10 : (LONG)((wr.left + 10) * scale)));
     /* the pointer, as the compositor hands it to Titania (window coordinates): the cursor and the

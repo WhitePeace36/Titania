@@ -7,6 +7,7 @@
  * Status codes follow Windows as Wine's tests record them (brush.c, pen.c, matrix.c, graphics.c, image.c).
  */
 #include "gdiplus_draw.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/read_once.h"
 #include "util/try_shared.h"
@@ -35,10 +36,17 @@ INT round_i(REAL v) { return to_int(floor((double)v + 0.5)); }
 GpStatus set_blend(GpBrush *b, const REAL *f, const REAL *p, INT n)
 {
     if (!f || !p || n <= 0) return InvalidParameter;
-    if ((uint64_t)(UINT)n * sizeof(*f) > UINT32_MAX) return OutOfMemory;
-    if (!tt_probe_read_array(f, (size_t)n, sizeof(*f)) || !tt_probe_read_array(p, (size_t)n, sizeof(*p)) ||
-        (n >= 2 && (p[0] != 0 || p[n - 1] != 1))) return InvalidParameter;
-    b->blend_f.assign(f, f + n); b->blend_p.assign(p, p + n);
+    size_t bytes = 0, total = 0;
+    if (!tt::checked_mul((size_t)n, sizeof(*f), &bytes) || bytes > UINT32_MAX ||
+        !tt::checked_mul(bytes, (size_t)2, &total))
+        return OutOfMemory;
+    if (!tt_probe_read_array(f, (size_t)n, sizeof(*f)) || !tt_probe_read_array(p, (size_t)n, sizeof(*p)))
+        return InvalidParameter;
+    if (!tt::try_alloc_probe(total)) return OutOfMemory;
+    std::vector<REAL> sf((size_t)n), sp((size_t)n);
+    if (!tt_peek_copy(sf.data(), f, bytes) || !tt_peek_copy(sp.data(), p, bytes)) return InvalidParameter;
+    if (n >= 2 && (sp[0] != 0 || sp[n - 1] != 1)) return InvalidParameter;
+    b->blend_f.swap(sf); b->blend_p.swap(sp);
     return Ok;
 }
 GpStatus get_blend(const GpBrush *b, REAL *f, REAL *p, INT n)
@@ -88,9 +96,18 @@ GpStatus linear_blend(GpBrush *b, REAL focus, REAL scale)
 GpStatus set_preset(GpBrush *b, const ARGB *c, const REAL *p, INT n)
 {
     if (!c || !p || n < 2) return InvalidParameter;
-    if ((uint64_t)(UINT)n * sizeof(*c) > UINT32_MAX) return OutOfMemory;
-    if (!tt_probe_read_array(c, (size_t)n, sizeof(*c)) || !tt_probe_read_array(p, (size_t)n, sizeof(*p)) || p[0] != 0 || p[n - 1] != 1) return InvalidParameter;
-    b->preset_c.assign(c, c + n); b->preset_p.assign(p, p + n);
+    size_t cbytes = 0, pbytes = 0, total = 0;
+    if (!tt::checked_mul((size_t)n, sizeof(*c), &cbytes) || cbytes > UINT32_MAX ||
+        !tt::checked_mul((size_t)n, sizeof(*p), &pbytes) || !tt::checked_add(cbytes, pbytes, &total))
+        return OutOfMemory;
+    if (!tt_probe_read_array(c, (size_t)n, sizeof(*c)) || !tt_probe_read_array(p, (size_t)n, sizeof(*p)))
+        return InvalidParameter;
+    if (!tt::try_alloc_probe(total)) return OutOfMemory;
+    std::vector<ARGB> sc((size_t)n);
+    std::vector<REAL> sp((size_t)n);
+    if (!tt_peek_copy(sc.data(), c, cbytes) || !tt_peek_copy(sp.data(), p, pbytes)) return InvalidParameter;
+    if (sp[0] != 0 || sp[n - 1] != 1) return InvalidParameter;
+    b->preset_c.swap(sc); b->preset_p.swap(sp);
     return Ok;
 }
 GpStatus get_preset(const GpBrush *b, ARGB *c, REAL *p, INT n)
@@ -322,11 +339,15 @@ static WINAPI GpStatus tt_GdipRotatePenTransform(GpPen *p, REAL a, INT order) { 
 static WINAPI GpStatus tt_GdipSetPenCompoundArray(GpPen *p, const REAL *a, INT n)
 {
     if (!gp_obj_valid(p, GP_KIND_PEN) || !a || n < 2 || (n & 1)) return InvalidParameter;
-    if ((uint64_t)(UINT)n * sizeof(*a) > UINT32_MAX) return OutOfMemory;
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)n, sizeof(*a), &bytes) || bytes > UINT32_MAX) return OutOfMemory;
     if (!tt_probe_read_array(a, (size_t)n, sizeof(*a))) return InvalidParameter;
+    if (!tt::try_alloc_probe(bytes)) return OutOfMemory;
+    std::vector<REAL> snap((size_t)n);
+    if (!tt_peek_copy(snap.data(), a, bytes)) return InvalidParameter;
     for (INT i = 0; i < n; i++)
-        if (!(a[i] >= 0 && a[i] <= 1) || (i && a[i] < a[i - 1])) return InvalidParameter;
-    p->compound.assign(a, a + n);
+        if (!(snap[i] >= 0 && snap[i] <= 1) || (i && snap[i] < snap[i - 1])) return InvalidParameter;
+    p->compound.swap(snap);
     return Ok;
 }
 static WINAPI GpStatus tt_GdipGetPenCompoundCount(GpPen *p, INT *n) { if (!gp_obj_valid(p, GP_KIND_PEN) || !n) return InvalidParameter; *n = (INT)p->compound.size(); return Ok; }

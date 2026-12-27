@@ -16,6 +16,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/read_once.h"
+#include "util/try_alloc.h"
 #include <new>
 
 namespace {
@@ -34,11 +35,20 @@ enum : UINT {
     PropertyTagExifUserComment = 0x9286,
 };
 
-void add_prop(std::vector<GpProp> &out, UINT id, WORD type, const void *p, size_t n)
+bool add_prop(std::vector<GpProp> &out, UINT id, WORD type, const void *p, size_t n)
 {
     GpProp g{ id, type, {} };
-    g.v.assign((const BYTE *)p, (const BYTE *)p + n);
+    if (n) {
+        if (!tt::try_alloc_probe(n)) return false;
+        g.v.assign((const BYTE *)p, (const BYTE *)p + n);
+    }
+    if (out.size() == out.capacity()) {
+        size_t need = 0;
+        size_t ncap = out.capacity() ? (out.capacity() <= SIZE_MAX / 2 ? out.capacity() * 2 : out.size() + 1) : 4;
+        if (!tt::checked_mul(ncap, sizeof(GpProp), &need) || !tt::try_alloc_probe(need)) return false;
+    }
     out.push_back(std::move(g));
+    return true;
 }
 
 /* a metadata value as a property item: the PROPVARIANT types of Titania's IFD readers */
@@ -429,13 +439,16 @@ static WINAPI GpStatus tt_GdipSetPropertyItem(GpImage *img, const PropertyItem_ 
     if (snap.type < PropertyTagTypeByte || snap.type > PropertyTagTypeDouble) return InvalidParameter;
     GpProp np{ snap.id, snap.type, {} };
     if (snap.length) {
-        void *chk = malloc(snap.length);
-        __asm__ volatile("" : "+r"(chk) :: "memory");
-        if (!chk) return OutOfMemory;
-        free(chk);
-        np.v.assign((const BYTE *)snap.value, (const BYTE *)snap.value + snap.length);
+        if (!tt::try_alloc_probe(snap.length)) return OutOfMemory;
+        np.v.resize(snap.length);
+        if (!tt_peek_copy(np.v.data(), snap.value, snap.length)) return InvalidParameter;
     }
     for (GpProp &p : img->props) if (p.id == snap.id) { p = std::move(np); return Ok; }
+    if (img->props.size() == img->props.capacity()) {
+        size_t need = 0;
+        size_t ncap = img->props.capacity() ? (img->props.capacity() <= SIZE_MAX / 2 ? img->props.capacity() * 2 : img->props.size() + 1) : 4;
+        if (!tt::checked_mul(ncap, sizeof(GpProp), &need) || !tt::try_alloc_probe(need)) return OutOfMemory;
+    }
     img->props.push_back(std::move(np));
     return Ok;
 }

@@ -560,7 +560,8 @@ static void test_draw_dib(void)
     EXPECT(GdipDrawImageRectRectI(g, (GpImage *)src, 6, 6, 1, 1, 1, 1, 1, 1, UnitPixel, NULL, NULL, NULL), Ok);
     GdiFlush();
     CHECK((bits[6 * 8 + 6] & 0xffffff) == 0);
-    EXPECT(GdipDrawImageRectRectI(g, (GpImage *)src, 6, 6, 1, 1, 0, 0, 1, 1, UnitInch, NULL, NULL, NULL), NotImplemented);
+    /* Win11 26100 (own-tests/classified.tsv:4710) converts non-pixel source units (UnitInch -> Ok) */
+    EXPECT(GdipDrawImageRectRectI(g, (GpImage *)src, 6, 6, 1, 1, 0, 0, 1, 1, UnitInch, NULL, NULL, NULL), Ok);
     EXPECT(GdipSetCompositingMode(g, CompositingModeSourceOver), Ok);
     /* DrawImage at a point honours the image DPI: 192 dpi on a 96 dpi DC is half size */
     GpBitmap *big = new_bitmap(4, 4, PixelFormat24bppRGB);

@@ -1165,22 +1165,152 @@ static WINAPI BOOL tt_MaskBlt(HDC hd, int x, int y, int w, int h, HDC hs, int sx
 }
 static WINAPI BOOL tt_PlgBlt(HDC hd, const POINT *pts, HDC hs, int sx, int sy, int w, int h, HGDIOBJ mask, int mx, int my)
 {
-    (void)mask; (void)mx; (void)my;
     POINT p[3];   /* the program's points, read once */
     if (!pts || !tt_peek_copy(p, pts, sizeof p)) return FALSE;
-    pts = p;
+    auto fits32 = [](long long v) { return v >= INT_MIN && v <= INT_MAX; };
+    long long e1lx = (long long)p[1].x - p[0].x, e1ly = (long long)p[1].y - p[0].y;
+    long long e2lx = (long long)p[2].x - p[0].x, e2ly = (long long)p[2].y - p[0].y;
+    long long p3lx = (long long)p[1].x + e2lx, p3ly = (long long)p[1].y + e2ly;
+    if (!fits32(e1lx) || !fits32(e1ly) || !fits32(e2lx) || !fits32(e2ly) || !fits32(p3lx) || !fits32(p3ly)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    bool axis_fast = false;
     {
         gdi_guard g;
         gdi_dc *dc = gdi_get_dc(hd);
         if (!dc || !gdi_get_dc(hs)) return FALSE;
-        if (dc->mf && dc->type == G_ENHMETADC) return tt_mf_plgblt(dc, pts, hs, sx, sy, w, h, mask, mx, my) ? TRUE : FALSE;
+        if (dc->mf && dc->type == G_ENHMETADC) return tt_mf_plgblt(dc, p, hs, sx, sy, w, h, mask, mx, my) ? TRUE : FALSE;
+        if (!mask && p[0].y == p[1].y && p[0].x == p[2].x && dc->s.world.m12 == 0.0f && dc->s.world.m21 == 0.0f)
+            axis_fast = true;
     }
-    /* the axis-aligned case; rotated parallelograms are not supported */
-    auto sat = [](long long v) { return (int)std::max<long long>(INT_MIN, std::min<long long>(INT_MAX, v)); };
-    if (pts[0].y == pts[1].y && pts[0].x == pts[2].x)
-        return tt_StretchBlt(hd, pts[0].x, pts[0].y, sat((long long)pts[1].x - pts[0].x), sat((long long)pts[2].y - pts[0].y), hs, sx, sy, w, h, 0xCC0020);
-    TT_FIXME("PlgBlt with rotation\n");
-    return FALSE;
+    if (axis_fast)
+        return tt_StretchBlt(hd, p[0].x, p[0].y, (int)e1lx, (int)e2ly, hs, sx, sy, w, h, 0xCC0020);
+
+    gdi_held_present present(hd);
+    gdi_guard g;
+    gdi_dc *dc = gdi_get_dc(hd), *sdc = gdi_get_dc(hs);
+    if (!dc || !sdc) return FALSE;
+    gdi_bitmap *m = nullptr;
+    if (mask) {
+        m = static_cast<gdi_bitmap *>(gdi_get(mask, G_BITMAP));
+        if (!m || m->bpp != 1 || !m->top) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+    }
+    src_info si;
+    if (sdc->mf || !source_of(dc, sdc, &si)) return FALSE;
+    if (w == 0 || h == 0 || !dc->surface || dc_no_draw(dc) || !dc->surface->top || dc->surface->w <= 0 || dc->surface->h <= 0)
+        return TRUE;
+
+    double dp[3][2];
+    for (int i = 0; i < 3; i++) {
+        gdi_lp_to_dp(dc, p[i].x, p[i].y, &dp[i][0], &dp[i][1]);
+        dp[i][0] += dc->origin.x;
+        dp[i][1] += dc->origin.y;
+    }
+    double e1x = dp[1][0] - dp[0][0], e1y = dp[1][1] - dp[0][1];
+    double e2x = dp[2][0] - dp[0][0], e2y = dp[2][1] - dp[0][1];
+    double det = e1x * e2y - e1y * e2x;
+    if (!std::isfinite(det) || fabs(det) < 1e-12) return TRUE;   /* degenerate zero-area parallelogram */
+    double inv_det = 1.0 / det;
+
+    double p3x = dp[1][0] + e2x, p3y = dp[1][1] + e2y;
+    double minx = std::min({ dp[0][0], dp[1][0], dp[2][0], p3x });
+    double maxx = std::max({ dp[0][0], dp[1][0], dp[2][0], p3x });
+    double miny = std::min({ dp[0][1], dp[1][1], dp[2][1], p3y });
+    double maxy = std::max({ dp[0][1], dp[1][1], dp[2][1], p3y });
+    if (!std::isfinite(minx) || !std::isfinite(maxx) || !std::isfinite(miny) || !std::isfinite(maxy)) return TRUE;
+
+    pixman_region32_t clip;
+    gdi_clip_region(dc, &clip);
+    pixman_box32_t *ce = pixman_region32_extents(&clip);
+    double ax0d = std::max(floor(minx), (double)ce->x1), ay0d = std::max(floor(miny), (double)ce->y1);
+    double ax1d = std::min(ceil(maxx), (double)ce->x2), ay1d = std::min(ceil(maxy), (double)ce->y2);
+    if (ax0d >= ax1d || ay0d >= ay1d) { pixman_region32_fini(&clip); return TRUE; }
+    RECT area = { (LONG)ax0d, (LONG)ay0d, (LONG)ax1d, (LONG)ay1d };
+
+    double sx0, sy0, sx1, sy1;
+    gdi_lp_to_dp(sdc, sx, sy, &sx0, &sy0);
+    gdi_lp_to_dp(sdc, (double)sx + w, (double)sy + h, &sx1, &sy1);
+    if (sdc->s.layout & 1 /* LAYOUT_RTL */) { sx0 += 1.0; sx1 += 1.0; }
+    sx0 += si.ox; sy0 += si.oy; sx1 += si.ox; sy1 += si.oy;
+    double sdw = sx1 - sx0, sdh = sy1 - sy0;
+
+    int sc0 = (int)std::max(0.0, std::min((double)si.b->w, floor(std::min(sx0, sx1))));
+    int sc1 = (int)std::max(0.0, std::min((double)si.b->w, ceil(std::max(sx0, sx1))));
+    int sr0 = (int)std::max(0.0, std::min((double)si.b->h, floor(std::min(sy0, sy1))));
+    int sr1 = (int)std::max(0.0, std::min((double)si.b->h, ceil(std::max(sy0, sy1))));
+    if (sc0 >= sc1 || sr0 >= sr1) { pixman_region32_fini(&clip); return TRUE; }
+
+    gdi_bitmap *db = dc->surface;
+    bool overlap = (si.b == db) ||
+        (si.b->kmt && bitmap_overlaps(db, si.b->pitch < 0 ? si.b->top + (ptrdiff_t)(si.b->h - 1) * si.b->pitch : si.b->top,
+                                      (size_t)(si.b->h - 1) * (size_t)std::abs(si.b->pitch) + (size_t)si.b->stride));
+    bool need_snap = overlap || !si.b->argb() || si.b->kmt;
+    TryPix<uint32_t> src_snap;
+    int sw_snap = sc1 - sc0, sh_snap = sr1 - sr0;
+    if (need_snap) {
+        size_t npix = 0;
+        if (!tt::checked_mul((size_t)sw_snap, (size_t)sh_snap, &npix) || !src_snap.try_resize(npix)) {
+            pixman_region32_fini(&clip);
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        if (!bitmap_to32(si.b, sc0, sr0, sw_snap, sh_snap, src_snap.data(), sw_snap)) {
+            pixman_region32_fini(&clip);
+            return FALSE;
+        }
+    }
+
+    gdi_view v;
+    if (!gdi_begin(dc, &v, &area)) { pixman_region32_fini(&clip); return TRUE; }
+    int nb = 0;
+    pixman_box32_t *bx = pixman_region32_rectangles(&clip, &nb);
+    double ds_dx = e2y * inv_det, dt_dx = -e1y * inv_det;
+    for (int i = 0; i < nb; i++) {
+        int x0 = std::max<int>(area.left, bx[i].x1), y0 = std::max<int>(area.top, bx[i].y1);
+        int x1 = std::min<int>(area.right, bx[i].x2), y1 = std::min<int>(area.bottom, bx[i].y2);
+        if (x0 >= x1 || y0 >= y1) continue;
+        for (int py = y0; py < y1; py++) {
+            double dy = (py + 0.5) - dp[0][1];
+            double dx0 = (x0 + 0.5) - dp[0][0];
+            double s = (dx0 * e2y - dy * e2x) * inv_det;
+            double t = (-dx0 * e1y + dy * e1x) * inv_det;
+            uint32_t *drow = v.px + (long)py * v.pitch;
+            for (int px = x0; px < x1; px++, s += ds_dx, t += dt_dx) {
+                if (s < 0.0 || s >= 1.0 || t < 0.0 || t >= 1.0) continue;
+                double fx = floor(sx0 + s * sdw), fy = floor(sy0 + t * sdh);
+                if (!(fx >= (double)sc0 && fx < (double)sc1 && fy >= (double)sr0 && fy < (double)sr1)) continue;
+                int ux = (int)fx, uy = (int)fy;
+                if (m) {
+                    double fux = (double)mx + floor(s * (double)w);
+                    double fuy = (double)my + floor(t * (double)h);
+                    if (fux >= 0.0 && fuy >= 0.0 && fux < (double)m->w && fuy < (double)m->h) {
+                        long long mux = (long long)fux, muy = (long long)fuy;
+                        uint8_t mb = 0;
+                        if (__builtin_expect(m->kmt, 0)) {
+                            if (!tt_peek_u8(m->top + (long)muy * m->pitch + (mux >> 3), &mb)) continue;
+                        } else {
+                            mb = m->top[(long)muy * m->pitch + (mux >> 3)];
+                        }
+                        if (!((mb >> (7 - (int)(mux & 7))) & 1)) continue;
+                    }
+                }
+                uint32_t pix = need_snap
+                    ? src_snap[(size_t)(uy - sr0) * (size_t)sw_snap + (size_t)(ux - sc0)]
+                    : ((const uint32_t *)(si.b->top + (long)uy * si.b->pitch))[ux];
+                if (si.mono_ddb) pix = (pix & 0xFFFFFFu) ? si.bk : si.text;
+                else if (si.to_mono) pix = ((pix & 0xFFFFFFu) == (si.src_bk & 0xFFFFFFu)) ? 0xFFFFFFu : 0u;
+                drow[px] = pix;
+            }
+        }
+    }
+    pixman_region32_fini(&clip);
+    gdi_end(dc, &area);
+    present.arm(gdi_get_dc_locked(hd));
+    return TRUE;
 }
 typedef struct { BYTE BlendOp, BlendFlags, SourceConstantAlpha, AlphaFormat; } BLENDFUNCTION_;
 /* normalised device-space source rectangle (handles Y-up mapping modes, scaling, and LAYOUT_RTL) */

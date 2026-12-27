@@ -420,6 +420,7 @@ static void gl_sb_set_read(GLenum mode);
 static void gl_set_pending_error(GLenum err);
 static GLenum gl_take_pending_error();
 static void gl_present_single_buf();
+static void gl_drain_cross_swap_if_pending();
 static GLsync gl_sync_add(GLsync real_s);
 static GLsync gl_sync_lookup(GLsync guest_s, bool erase);
 
@@ -602,6 +603,7 @@ static void wrap_glGetUnsignedBytei_vEXT(GLenum target, GLuint index, GLubyte *p
 
 static void wrap_glClear(GLbitfield mask)
 {
+    if (cur_ctx) gl_drain_cross_swap_if_pending();
     __atomic_load_n(&real_glClear, __ATOMIC_ACQUIRE)(mask);
     if (cur_ctx) gl_bmp_mark_dirty();
 }
@@ -612,6 +614,7 @@ static void wrap_glFinish(void)
     if (cur_ctx) {
         gl_bmp_on_flush();
         gl_present_single_buf();
+        gl_drain_cross_swap_if_pending();
     }
 }
 static void wrap_glFlush(void)
@@ -620,6 +623,7 @@ static void wrap_glFlush(void)
     if (cur_ctx) {
         gl_bmp_on_flush();
         gl_present_single_buf();
+        gl_drain_cross_swap_if_pending();
     }
 }
 static void wrap_glReadPixels(GLint x, GLint y, GLsizei w, GLsizei h, GLenum fmt, GLenum type, GLvoid *px)
@@ -1163,6 +1167,8 @@ struct glsurf {   /* never freed: a pending frame callback may still increment f
     bool peer_skipped = false;     /* the picture was not saved, peer_px is older: there was no second context */
     bool peer_waited = false;
     int64_t peer_ns = 0;           /* the last wglMakeCurrent of the context that was current on it already (tt_vblank_now) */
+    uint32_t cross_swap_pending = 0;   /* cross-thread SwapBuffers queued while another thread owns surf */
+    pid_t bound_tid = 0;               /* thread that currently has surf bound in EGL (0: none) */
 };
 static std::unordered_map<HWND, glsurf *> surfaces;
 
@@ -2474,28 +2480,90 @@ static inline EGLSurface ctx_cur_surf(glctx *c, glsurf *s)
     return c->is_bitmap ? c->bmp_surf : c->is_peer ? c->peer_surf : egl_surf(s);
 }
 
-/* drop the calling thread's current context and surfaces (gl_lock held) */
-static void release_current_locked()
+static void gl_drain_cross_swap(glsurf *s)
 {
+    if (!s || !cur_ctx || cur_ctx->is_peer || cur_draw != s) return;
+    if (!__atomic_exchange_n(&s->cross_swap_pending, 0, __ATOMIC_ACQ_REL)) return;
+    gl_sync_peer_if_needed();
+    pthread_mutex_lock(&gl_lock);
+    if (s->dead || !s->wayland || s->surf == EGL_NO_SURFACE) {
+        pthread_mutex_unlock(&gl_lock);
+        return;
+    }
+    EGLSurface surf = s->surf;
+    HWND hw = s->hwnd;
+    glsurf_ref_locked(s);
+    s->in_swap++;
+    pthread_mutex_unlock(&gl_lock);
+    const bool gamma_on = __builtin_expect(__atomic_load_n(&tt_gamma_on, __ATOMIC_ACQUIRE), 0) != 0;
+    BOOL swapped = gamma_on ? egl_swap_surface(s, surf, hw) : h_eglSwapBuffers(cur_ctx->edpy, surf);
+    if (swapped) tt_milestone(TT_MS_FRAME_GL, "frame (OpenGL)");
+    pthread_mutex_lock(&gl_lock);
+    if (--s->in_swap == 0 && s->destroy_waiters > 0) pthread_cond_broadcast(&gl_cond);
+    track_size(s);
+    glsurf_unref_locked(s);
+    pthread_mutex_unlock(&gl_lock);
+}
+static void gl_drain_cross_swap_if_pending()
+{
+    if (__builtin_expect(cur_draw && cur_ctx && !cur_ctx->is_peer &&
+                         __atomic_load_n(&cur_draw->cross_swap_pending, __ATOMIC_ACQUIRE) != 0, 0))
+        gl_drain_cross_swap(cur_draw);
+}
+static void gl_claim_late_swap_locked(glsurf *s, glsurf **out_s, EGLSurface *out_surf, HWND *out_hw)
+{
+    *out_s = nullptr; *out_surf = EGL_NO_SURFACE; *out_hw = nullptr;
+    if (!s) return;
+    /* Full-barrier Dekker pair with egl_swap_surface(): clear bound_tid before consuming cross_swap_pending
+     * via xchg so at most one thread claims the swap and neither thread can miss the other. */
+    __atomic_exchange_n(&s->bound_tid, (pid_t)0, __ATOMIC_SEQ_CST);
+    if (!s->dead && s->wayland && s->surf != EGL_NO_SURFACE &&
+        __atomic_exchange_n(&s->cross_swap_pending, 0u, __ATOMIC_SEQ_CST) != 0u) {
+        glsurf_ref_locked(s);
+        s->in_swap++;
+        *out_s = s;
+        *out_surf = s->surf;
+        *out_hw = s->hwnd;
+    }
+}
+static void gl_finish_late_swap(glsurf *s, EGLSurface surf, HWND hw)
+{
+    if (!s) return;
+    if (egl_swap_surface(s, surf, hw)) tt_milestone(TT_MS_FRAME_GL, "frame (OpenGL)");
+    pthread_mutex_lock(&gl_lock);
+    if (--s->in_swap == 0 && s->destroy_waiters > 0) pthread_cond_broadcast(&gl_cond);
+    glsurf_unref_locked(s);
+    pthread_mutex_unlock(&gl_lock);
+}
+/* drop the calling thread's current context and surfaces (gl_lock held; caller must finish *late_s off lock) */
+static void release_current_locked(glsurf **late_s = nullptr, EGLSurface *late_surf = nullptr, HWND *late_hw = nullptr)
+{
+    if (late_s) *late_s = nullptr;
+    if (late_surf) *late_surf = EGL_NO_SURFACE;
+    if (late_hw) *late_hw = nullptr;
+    glsurf *od = cur_draw, *or_ = cur_read;
+    glsurf *was_bound = (cur_ctx && !cur_ctx->is_peer) ? od : nullptr;
     if (cur_ctx) {
         h_eglBindAPI(cur_ctx->api);
         h_eglMakeCurrent(cur_ctx->edpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
         cur_ctx->owner = 0;
     }
-    glsurf *od = cur_draw, *or_ = cur_read;
     cur_ctx = nullptr; cur_dc = cur_rdc = nullptr; cur_draw = cur_read = nullptr;
+    if (was_bound) {
+        if (late_s && late_surf && late_hw) gl_claim_late_swap_locked(was_bound, late_s, late_surf, late_hw);
+        else __atomic_exchange_n(&was_bound->bound_tid, (pid_t)0, __ATOMIC_SEQ_CST);
+    }
     glsurf_unref_locked(od);
     glsurf_unref_locked(or_);
 }
+static void drop_current(void);
 /* process.cpp: the calling thread ends (before its handle is signalled). Its current context is released, as
  * opengl32 does at thread detach (bug: the context stayed owned by the dead thread id: wglDeleteContext and
  * wglMakeCurrent elsewhere failed with ERROR_BUSY for good). No SetLastError: the TEB may be going. */
 void tt_gl_thread_exit(void)
 {
     if (!cur_ctx) return;
-    pthread_mutex_lock(&gl_lock);
-    release_current_locked();
-    pthread_mutex_unlock(&gl_lock);
+    drop_current();
 }
 static bool valid_dc(HDC dc);
 static bool fmts_compatible(int fa, int fb)
@@ -2509,17 +2577,24 @@ static bool fmts_compatible(int fa, int fb)
 static void drop_current(void)
 {
     if (cur_ctx && cur_ctx->is_peer) gl_flush_peer_to_surf();
+    if (cur_ctx && !cur_ctx->is_peer && cur_draw) gl_drain_cross_swap_if_pending();
+    glsurf *was_bound = (cur_ctx && !cur_ctx->is_peer) ? cur_draw : nullptr;
     if (cur_ctx) {
         h_eglBindAPI(cur_ctx->api);
         h_eglMakeCurrent(cur_ctx->edpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
     }
+    glsurf *late_swap = nullptr;
+    EGLSurface late_surf = EGL_NO_SURFACE;
+    HWND late_hw = nullptr;
     pthread_mutex_lock(&gl_lock);
     if (cur_ctx) cur_ctx->owner = 0;
     glsurf *od = cur_draw, *or_ = cur_read;
     cur_ctx = nullptr; cur_dc = cur_rdc = nullptr; cur_draw = cur_read = nullptr;
+    gl_claim_late_swap_locked(was_bound, &late_swap, &late_surf, &late_hw);
     glsurf_unref_locked(od);
     glsurf_unref_locked(or_);
     pthread_mutex_unlock(&gl_lock);
+    gl_finish_late_swap(late_swap, late_surf, late_hw);
 }
 /* What fails after the DCs were found good (a bad context, a pixel format that is not the context's) leaves no
  * context current; a bad DC, one without a format or of a destroyed window keeps the old one (recorded, sweep112 wgl.*) */
@@ -2689,6 +2764,7 @@ static void drop_current(void)
     pthread_mutex_unlock(&gl_lock);
     if (old_mig_ctx != EGL_NO_CONTEXT) h_eglDestroyContext(old_mig_edpy, old_mig_ctx);
 
+    if (cur_ctx && !cur_ctx->is_peer && cur_draw && cur_draw != ds) gl_drain_cross_swap_if_pending();
     bool unbound_prev = (prev_edpy != EGL_NO_DISPLAY && (prev_edpy != edpy || prev_api != api));
     if (unbound_prev) {
         if (cur_ctx && cur_ctx->is_peer) gl_flush_peer_to_surf();
@@ -2745,6 +2821,12 @@ static void drop_current(void)
     if (ok) {
         if (need_interval && ds) ds->interval_applied = true;
         glsurf *od = cur_draw, *or_ = cur_read;
+        glsurf *late_swap = nullptr;
+        EGLSurface late_surf = EGL_NO_SURFACE;
+        HWND late_hw = nullptr;
+        if (cur_ctx && !cur_ctx->is_peer && od && od != ds)
+            gl_claim_late_swap_locked(od, &late_swap, &late_surf, &late_hw);
+        if (!c->is_peer && !c->is_bitmap && ds) __atomic_store_n(&ds->bound_tid, me, __ATOMIC_RELEASE);
         if (cur_ctx && cur_ctx != c) cur_ctx->owner = 0;
         c->used = true;
         bool apply_st = c->has_pending_state;
@@ -2756,6 +2838,7 @@ static void drop_current(void)
         glsurf_unref_locked(od);
         glsurf_unref_locked(or_);
         pthread_mutex_unlock(&gl_lock);
+        gl_finish_late_swap(late_swap, late_surf, late_hw);
         if (apply_st) apply_gl_state(st, no_compat, is_es);
         gl_detect_swrast_once();
         if (became_peer) gl_load_peer_from_surf();
@@ -2842,8 +2925,10 @@ static void arm_pacing_locked(glsurf *s, int pace)
 static void *gl_gamma_proc(const char *name) { return (void *)h_eglGetProcAddress(name); }
 static BOOL egl_swap_surface(glsurf *s, EGLSurface surf, HWND hw)
 {
+    if (cur_ctx && cur_ctx->is_peer && cur_draw == s) gl_flush_peer_to_surf();
     const bool gamma_on = __builtin_expect(__atomic_load_n(&tt_gamma_on, __ATOMIC_ACQUIRE), 0) != 0;
     if (!gamma_on && cur_ctx && !cur_ctx->is_peer && cur_ctx->edpy == dpy && cur_draw == s) {
+        __atomic_store_n(&s->cross_swap_pending, 0, __ATOMIC_RELEASE);
         BOOL ok = h_eglSwapBuffers(dpy, surf);
         if (!ok && __builtin_expect(tt_debug, 0)) {
             static unsigned nerr;
@@ -2885,7 +2970,8 @@ static BOOL egl_swap_surface(glsurf *s, EGLSurface surf, HWND hw)
             h_eglMakeCurrent(pedpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
         }
         if (switch_unbind || prev_api != EGL_OPENGL_API) h_eglBindAPI(EGL_OPENGL_API);
-        if (h_eglMakeCurrent(dpy, surf, surf, sctx)) {
+        auto do_temp_swap = [&]() -> bool {
+            if (!h_eglMakeCurrent(dpy, surf, surf, sctx)) return false;
             if (need_iv) {
                 h_eglSwapInterval(dpy, 0);
                 pthread_mutex_lock(&gl_lock);
@@ -2897,6 +2983,7 @@ static BOOL egl_swap_surface(glsurf *s, EGLSurface surf, HWND hw)
                 if (h_eglQuerySurface && h_eglQuerySurface(dpy, surf, EGL_WIDTH, &sw) && h_eglQuerySurface(dpy, surf, EGL_HEIGHT, &sh))
                     tt_gl_gamma_draw(&s->gamma, gl_gamma_proc, sw, sh);
             }
+            __atomic_store_n(&s->cross_swap_pending, 0, __ATOMIC_RELEASE);
             attempted_swap = true;
             ok = h_eglSwapBuffers(dpy, surf);
             if (!ok && __builtin_expect(tt_debug, 0)) {
@@ -2911,20 +2998,45 @@ static BOOL egl_swap_surface(glsurf *s, EGLSurface surf, HWND hw)
                 h_eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
                 if (prev_api != EGL_OPENGL_API && prev_api != EGL_NONE) h_eglBindAPI(prev_api);
             }
-        } else {
+            return true;
+        };
+        if (!do_temp_swap()) {
             EGLint err = h_eglGetError();
-            if (switch_unbind) {
-                h_eglBindAPI(papi);
-                h_eglMakeCurrent(pedpy, pds, prs, pctx);
-            } else if (prev_api != EGL_OPENGL_API && prev_api != EGL_NONE) {
-                h_eglBindAPI(prev_api);
-            }
-            /* shortcut: no hand-over of the swap to the thread that has the surface current; the frame is dropped
-             * (said once, as it was silent). Upgrade when a program needs SwapBuffers from a non-rendering thread. */
-            if (err == 0x3002 /* EGL_BAD_ACCESS */) TT_FIXME("OpenGL: SwapBuffers(%p) from a thread other than the one with the window's context current: frame dropped\n", hw);
-            if (__builtin_expect(tt_debug, 0)) {
-                static unsigned nerr;
-                gl_log_capped(&nerr, "eglSwapBuffers(%p) temp eglMakeCurrent failed: %#x", hw, err);
+            if (err == 0x3002 /* EGL_BAD_ACCESS */) {
+                /* Another thread holds surf current in EGL. Full-barrier Dekker pair with gl_claim_late_swap_locked():
+                 * increment pending before reading bound_tid; if the owner already unbound, claim single-consumer token
+                 * via xchg before retrying so neither double-swap nor lost swap can occur. */
+                __atomic_add_fetch(&s->cross_swap_pending, 1u, __ATOMIC_SEQ_CST);
+                bool retried_ok = false;
+                if (__atomic_load_n(&s->bound_tid, __ATOMIC_SEQ_CST) == 0 &&
+                    __atomic_exchange_n(&s->cross_swap_pending, 0u, __ATOMIC_SEQ_CST) != 0u) {
+                    if (do_temp_swap()) {
+                        retried_ok = true;
+                    } else if (h_eglGetError() == 0x3002 /* EGL_BAD_ACCESS */) {
+                        /* A third thread bound surf in the meantime; hand the token back to it. */
+                        __atomic_add_fetch(&s->cross_swap_pending, 1u, __ATOMIC_SEQ_CST);
+                    }
+                }
+                if (!retried_ok) {
+                    if (switch_unbind) {
+                        h_eglBindAPI(papi);
+                        h_eglMakeCurrent(pedpy, pds, prs, pctx);
+                    } else if (prev_api != EGL_OPENGL_API && prev_api != EGL_NONE) {
+                        h_eglBindAPI(prev_api);
+                    }
+                    ok = TRUE;
+                }
+            } else {
+                if (switch_unbind) {
+                    h_eglBindAPI(papi);
+                    h_eglMakeCurrent(pedpy, pds, prs, pctx);
+                } else if (prev_api != EGL_OPENGL_API && prev_api != EGL_NONE) {
+                    h_eglBindAPI(prev_api);
+                }
+                if (__builtin_expect(tt_debug, 0)) {
+                    static unsigned nerr;
+                    gl_log_capped(&nerr, "eglSwapBuffers(%p) temp eglMakeCurrent failed: %#x", hw, err);
+                }
             }
         }
     }
@@ -3698,16 +3810,25 @@ static WINAPI BOOL tt_wglDeleteContext(void *h)
         dbg_slots.erase(dit);
     }
     pthread_mutex_unlock(&dbg_lock);
+    glsurf *late_swap = nullptr;
+    EGLSurface late_surf = EGL_NO_SURFACE;
+    HWND late_hw = nullptr;
     if (cur_ctx == c) {
         if (c->is_peer) {
             pthread_mutex_unlock(&gl_lock);
             gl_flush_peer_to_surf();
             pthread_mutex_lock(&gl_lock);
+        } else if (cur_draw && __atomic_load_n(&cur_draw->cross_swap_pending, __ATOMIC_ACQUIRE) != 0u) {
+            pthread_mutex_unlock(&gl_lock);
+            gl_drain_cross_swap_if_pending();
+            pthread_mutex_lock(&gl_lock);
         }
-        if (clr_core && p_glDebugMessageCallback) p_glDebugMessageCallback(nullptr, nullptr);
-        if (clr_arb && p_glDebugMessageCallbackARB) p_glDebugMessageCallbackARB(nullptr, nullptr);
-        if (clr_amd && p_glDebugMessageCallbackAMD) p_glDebugMessageCallbackAMD(nullptr, nullptr);
-        release_current_locked();
+        if (cur_ctx == c) {
+            if (clr_core && p_glDebugMessageCallback) p_glDebugMessageCallback(nullptr, nullptr);
+            if (clr_arb && p_glDebugMessageCallbackARB) p_glDebugMessageCallbackARB(nullptr, nullptr);
+            if (clr_amd && p_glDebugMessageCallbackAMD) p_glDebugMessageCallbackAMD(nullptr, nullptr);
+            release_current_locked(&late_swap, &late_surf, &late_hw);
+        }
     }
     contexts.erase(h);
     EGLDisplay edpy = c->edpy;
@@ -3715,6 +3836,7 @@ static WINAPI BOOL tt_wglDeleteContext(void *h)
     EGLSurface bsurf = c->bmp_surf;
     EGLSurface psurf = c->peer_surf;
     pthread_mutex_unlock(&gl_lock);
+    gl_finish_late_swap(late_swap, late_surf, late_hw);
     if (bsurf != EGL_NO_SURFACE) h_eglDestroySurface(edpy, bsurf);
     if (psurf != EGL_NO_SURFACE) h_eglDestroySurface(edpy, psurf);
     destroy_ectx(c->group.get(), edpy, ectx);
@@ -4337,9 +4459,515 @@ static BOOL use_font_bitmaps(HDC dc, DWORD first, DWORD count, DWORD base)
 }
 static WINAPI BOOL tt_wglUseFontBitmapsW(HDC dc, DWORD first, DWORD count, DWORD base) { return use_font_bitmaps(dc, first, count, base); }
 static WINAPI BOOL tt_wglUseFontBitmapsA(HDC dc, DWORD first, DWORD count, DWORD base) { return use_font_bitmaps(dc, first, count, base); }
-static WINAPI BOOL tt_wglUseFontOutlinesW(HDC dc, DWORD a, DWORD b, DWORD c, float d, float e, int f, void *g)
-{ (void)dc; (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; TT_FIXME("wglUseFontOutlines\n"); tt_set_last_error(ERROR_INVALID_OPERATION_); return FALSE; }
-static WINAPI BOOL tt_wglUseFontOutlinesA(HDC dc, DWORD a, DWORD b, DWORD c, float d, float e, int f, void *g) { return tt_wglUseFontOutlinesW(dc, a, b, c, d, e, f, g); }
+struct POINTFLOAT_ { float x, y; };
+struct GLYPHMETRICSFLOAT_ { float gmfBlackBoxX, gmfBlackBoxY; POINTFLOAT_ gmfptGlyphOrigin; float gmfCellIncX, gmfCellIncY; };
+static_assert(sizeof(GLYPHMETRICSFLOAT_) == 24, "GLYPHMETRICSFLOAT");
+
+namespace {
+struct OutlinePt { float x, y; };
+
+template <typename T>
+static bool try_vec_reserve(std::vector<T> &v, size_t need)
+{
+    if (need <= v.capacity()) return true;
+    size_t bytes = 0;
+    if (need > v.max_size() || !tt::checked_mul(need, sizeof(T), &bytes) || !tt::try_alloc_probe(bytes))
+        return false;
+    v.reserve(need);
+    return true;
+}
+template <typename T>
+static bool try_vec_push(std::vector<T> &v, const T &val)
+{
+    if (v.size() == v.capacity()) {
+        size_t ncap = v.capacity() ? (v.capacity() <= SIZE_MAX / 2 ? v.capacity() * 2 : v.size() + 1) : 16;
+        if (!try_vec_reserve(v, ncap) && !try_vec_reserve(v, v.size() + 1)) return false;
+    }
+    v.push_back(val);
+    return true;
+}
+template <typename T>
+static bool try_vec_push(std::vector<T> &v, T &&val)
+{
+    if (v.size() == v.capacity()) {
+        size_t ncap = v.capacity() ? (v.capacity() <= SIZE_MAX / 2 ? v.capacity() * 2 : v.size() + 1) : 16;
+        if (!try_vec_reserve(v, ncap) && !try_vec_reserve(v, v.size() + 1)) return false;
+    }
+    v.push_back(std::move(val));
+    return true;
+}
+
+static bool flatten_qbezier(OutlinePt p0, OutlinePt p1, OutlinePt p2, float tol2, int depth, std::vector<OutlinePt> &out)
+{
+    if (depth >= 10) return try_vec_push(out, p2);
+    float mx = 0.5f * (p0.x + p2.x), my = 0.5f * (p0.y + p2.y);
+    float dx = p1.x - mx, dy = p1.y - my;
+    if (dx * dx + dy * dy <= tol2) return try_vec_push(out, p2);
+    OutlinePt q0 = { 0.5f * (p0.x + p1.x), 0.5f * (p0.y + p1.y) };
+    OutlinePt q1 = { 0.5f * (p1.x + p2.x), 0.5f * (p1.y + p2.y) };
+    OutlinePt m = { 0.5f * (q0.x + q1.x), 0.5f * (q0.y + q1.y) };
+    return flatten_qbezier(p0, q0, m, tol2, depth + 1, out) && flatten_qbezier(m, q1, p2, tol2, depth + 1, out);
+}
+
+static bool flatten_cbezier(OutlinePt p0, OutlinePt p1, OutlinePt p2, OutlinePt p3, float tol2, int depth, std::vector<OutlinePt> &out)
+{
+    if (depth >= 10) return try_vec_push(out, p3);
+    float ux = 3.f * p1.x - 2.f * p0.x - p3.x, uy = 3.f * p1.y - 2.f * p0.y - p3.y;
+    float vx = 3.f * p2.x - 2.f * p3.x - p0.x, vy = 3.f * p2.y - 2.f * p3.y - p0.y;
+    if (std::max(ux * ux, vx * vx) + std::max(uy * uy, vy * vy) <= 16.f * tol2) return try_vec_push(out, p3);
+    OutlinePt a = { 0.5f * (p0.x + p1.x), 0.5f * (p0.y + p1.y) };
+    OutlinePt b = { 0.5f * (p1.x + p2.x), 0.5f * (p1.y + p2.y) };
+    OutlinePt c = { 0.5f * (p2.x + p3.x), 0.5f * (p2.y + p3.y) };
+    OutlinePt d = { 0.5f * (a.x + b.x), 0.5f * (a.y + b.y) };
+    OutlinePt e = { 0.5f * (b.x + c.x), 0.5f * (b.y + c.y) };
+    OutlinePt m = { 0.5f * (d.x + e.x), 0.5f * (d.y + e.y) };
+    return flatten_cbezier(p0, a, d, m, tol2, depth + 1, out) && flatten_cbezier(m, e, c, p3, tol2, depth + 1, out);
+}
+
+static float ring_area2(const std::vector<OutlinePt> &r)
+{
+    double a = 0.0;
+    size_t n = r.size();
+    for (size_t i = 0; i < n; i++) {
+        const OutlinePt &p = r[i], &q = r[(i + 1) % n];
+        a += (double)p.x * q.y - (double)q.x * p.y;
+    }
+    return (float)a;
+}
+
+static bool pt_in_ring(OutlinePt p, const std::vector<OutlinePt> &r)
+{
+    bool inside = false;
+    size_t n = r.size();
+    for (size_t i = 0, j = n - 1; i < n; j = i++) {
+        float yi = r[i].y, yj = r[j].y;
+        if (((yi > p.y) != (yj > p.y)) &&
+            (p.x < (r[j].x - r[i].x) * (p.y - yi) / (yj - yi) + r[i].x))
+            inside = !inside;
+    }
+    return inside;
+}
+
+static float cross2(OutlinePt a, OutlinePt b, OutlinePt c)
+{
+    return (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+}
+
+static bool pt_in_tri(OutlinePt p, OutlinePt a, OutlinePt b, OutlinePt c)
+{
+    float c1 = cross2(a, b, p), c2 = cross2(b, c, p), c3 = cross2(c, a, p);
+    return c1 >= -1e-7f && c2 >= -1e-7f && c3 >= -1e-7f;
+}
+
+static bool segs_properly_intersect(OutlinePt a, OutlinePt b, OutlinePt c, OutlinePt d)
+{
+    float d1 = cross2(a, b, c), d2 = cross2(a, b, d);
+    float d3 = cross2(c, d, a), d4 = cross2(c, d, b);
+    return ((d1 > 1e-7f && d2 < -1e-7f) || (d1 < -1e-7f && d2 > 1e-7f)) &&
+           ((d3 > 1e-7f && d4 < -1e-7f) || (d3 < -1e-7f && d4 > 1e-7f));
+}
+
+static bool bridge_clear(OutlinePt m, size_t vi, const std::vector<OutlinePt> &poly)
+{
+    size_t n = poly.size();
+    OutlinePt p = poly[vi];
+    for (size_t i = 0; i < n; i++) {
+        size_t j = (i + 1) % n;
+        if (i == vi || j == vi) continue;
+        if (segs_properly_intersect(m, p, poly[i], poly[j])) return false;
+    }
+    return true;
+}
+
+/* Eberly's +X ray-cast + reflex-vertex rule for hole-to-outer bridge selection (verified against edges). */
+static size_t pick_hole_bridge(OutlinePt m, const std::vector<OutlinePt> &poly)
+{
+    size_t n = poly.size();
+    float best_ix = 1e30f;
+    size_t hit_i = n;
+    for (size_t i = 0; i < n; i++) {
+        OutlinePt a = poly[i], b = poly[(i + 1) % n];
+        if ((a.y <= m.y && b.y > m.y) || (b.y <= m.y && a.y > m.y)) {
+            float t = (m.y - a.y) / (b.y - a.y);
+            float ix = a.x + t * (b.x - a.x);
+            if (ix >= m.x - 1e-6f && ix < best_ix) { best_ix = ix; hit_i = i; }
+        }
+    }
+    if (hit_i < n) {
+        size_t a_i = hit_i, b_i = (hit_i + 1) % n;
+        size_t p_i = (poly[a_i].x >= poly[b_i].x) ? a_i : b_i;
+        OutlinePt I = { best_ix, m.y }, P = poly[p_i];
+        bool ccw_tri = cross2(m, I, P) >= 0.f;
+        size_t best_r = p_i;
+        float best_cos = -2.f, best_d2 = 1e30f;
+        bool have_reflex = false;
+        for (size_t i = 0; i < n; i++) {
+            if (i == p_i) continue;
+            OutlinePt prev = poly[(i + n - 1) % n], cur = poly[i], next = poly[(i + 1) % n];
+            if (cross2(prev, cur, next) >= 0.f) continue;   /* only reflex vertices can obstruct M->P */
+            if (cur.x < m.x - 1e-6f) continue;
+            bool in = ccw_tri ? pt_in_tri(cur, m, I, P) : pt_in_tri(cur, m, P, I);
+            if (!in) continue;
+            float dx = cur.x - m.x, dy = cur.y - m.y;
+            float d2 = dx * dx + dy * dy;
+            float c = d2 > 1e-12f ? dx / sqrtf(d2) : 1.f;
+            if (!have_reflex || c > best_cos + 1e-6f || (fabsf(c - best_cos) <= 1e-6f && d2 < best_d2)) {
+                have_reflex = true; best_cos = c; best_d2 = d2; best_r = i;
+            }
+        }
+        if (bridge_clear(m, best_r, poly)) return best_r;
+    }
+    size_t best_o = 0;
+    float best_d2 = 1e30f;
+    for (size_t i = 0; i < n; i++) {
+        float dx = poly[i].x - m.x, dy = poly[i].y - m.y;
+        float d2 = dx * dx + dy * dy;
+        if (d2 < best_d2 && bridge_clear(m, i, poly)) { best_d2 = d2; best_o = i; }
+    }
+    if (best_d2 < 1e29f) return best_o;
+    for (size_t i = 0; i < n; i++) {
+        float dx = poly[i].x - m.x, dy = poly[i].y - m.y;
+        float d2 = dx * dx + dy * dy;
+        if (d2 < best_d2) { best_d2 = d2; best_o = i; }
+    }
+    return best_o;
+}
+
+static bool ear_clip_ccw(std::vector<OutlinePt> poly, std::vector<OutlinePt> &tris)
+{
+    size_t guard = poly.size() * 4u + 8u;
+    while (poly.size() >= 3 && guard--) {
+        size_t n = poly.size();
+        size_t best = n;
+        float best_area = -1.f;
+        for (size_t i = 0; i < n; i++) {
+            OutlinePt a = poly[(i + n - 1) % n], b = poly[i], c = poly[(i + 1) % n];
+            float cr = cross2(a, b, c);
+            if (cr <= 1e-9f) continue;
+            bool blocked = false;
+            for (size_t k = 0; k < n; k++) {
+                if (k == i || k == (i + n - 1) % n || k == (i + 1) % n) continue;
+                OutlinePt p = poly[k];
+                if ((p.x == a.x && p.y == a.y) || (p.x == b.x && p.y == b.y) || (p.x == c.x && p.y == c.y)) continue;
+                if (pt_in_tri(p, a, b, c)) { blocked = true; break; }
+            }
+            if (!blocked) { best = i; break; }
+        }
+        if (best == n) {
+            for (size_t i = 0; i < n; i++) {
+                float cr = fabsf(cross2(poly[(i + n - 1) % n], poly[i], poly[(i + 1) % n]));
+                if (cr > best_area) { best_area = cr; best = i; }
+            }
+        }
+        if (best == n) break;
+        OutlinePt a = poly[(best + n - 1) % n], b = poly[best], c = poly[(best + 1) % n];
+        if (fabsf(cross2(a, b, c)) > 1e-10f) {
+            if (!try_vec_push(tris, a) || !try_vec_push(tris, b) || !try_vec_push(tris, c)) return false;
+        }
+        poly.erase(poly.begin() + (ptrdiff_t)best);
+    }
+    return true;
+}
+
+/* Classify outer vs hole contours by nesting parity (handles both TrueType CW-outer and CFF/OTF CCW-outer),
+ * orient outer rings CCW and holes CW (returned in oriented_rings for side-wall extrusion), and triangulate. */
+static bool triangulate_contours(const std::vector<std::vector<OutlinePt>> &rings,
+                                 std::vector<OutlinePt> &tris,
+                                 std::vector<std::vector<OutlinePt>> &oriented_rings)
+{
+    struct ValidRing { size_t idx; float abs_area; int depth; };
+    std::vector<ValidRing> valid;
+    if (!try_vec_reserve(valid, rings.size())) return false;
+    for (size_t i = 0; i < rings.size(); i++) {
+        if (rings[i].size() < 3) continue;
+        float a = fabsf(ring_area2(rings[i]));
+        if (a < 1e-9f) continue;
+        valid.push_back({ i, a, 0 });
+    }
+    for (size_t a = 0; a < valid.size(); a++) {
+        int d = 0;
+        OutlinePt sample = rings[valid[a].idx][0];
+        for (size_t b = 0; b < valid.size(); b++) {
+            if (a != b && valid[b].abs_area > valid[a].abs_area && pt_in_ring(sample, rings[valid[b].idx])) d++;
+        }
+        valid[a].depth = d;
+    }
+    struct Ring { std::vector<OutlinePt> pts; float abs_area; };
+    std::vector<Ring> outers, holes;
+    for (const auto &vr : valid) {
+        std::vector<OutlinePt> r;
+        if (!try_vec_reserve(r, rings[vr.idx].size())) return false;
+        r.assign(rings[vr.idx].begin(), rings[vr.idx].end());
+        float a = ring_area2(r);
+        bool is_outer = (vr.depth & 1) == 0;
+        if ((is_outer && a < 0.f) || (!is_outer && a > 0.f)) std::reverse(r.begin(), r.end());
+        if (!try_vec_push(oriented_rings, r)) return false;
+        if (is_outer) {
+            if (!try_vec_push(outers, Ring{ std::move(r), vr.abs_area })) return false;
+        } else {
+            if (!try_vec_push(holes, Ring{ std::move(r), vr.abs_area })) return false;
+        }
+    }
+    std::vector<std::vector<size_t>> children;
+    if (!try_vec_reserve(children, outers.size())) return false;
+    children.resize(outers.size());
+    for (size_t hi = 0; hi < holes.size(); hi++) {
+        size_t owner = outers.size();
+        float best_a = 1e30f;
+        for (size_t oi = 0; oi < outers.size(); oi++) {
+            if (outers[oi].abs_area > holes[hi].abs_area && outers[oi].abs_area < best_a &&
+                pt_in_ring(holes[hi].pts[0], outers[oi].pts)) {
+                best_a = outers[oi].abs_area;
+                owner = oi;
+            }
+        }
+        if (owner < outers.size() && !try_vec_push(children[owner], hi)) return false;
+    }
+    for (size_t oi = 0; oi < outers.size(); oi++) {
+        std::vector<OutlinePt> poly = std::move(outers[oi].pts);
+        auto &ch = children[oi];
+        /* Merge holes from rightmost max-X to leftmost so bridge segments stay clear of remaining holes. */
+        std::sort(ch.begin(), ch.end(), [&](size_t a, size_t b) {
+            float ma = -1e30f, mb = -1e30f;
+            for (const auto &p : holes[a].pts) ma = std::max(ma, p.x);
+            for (const auto &p : holes[b].pts) mb = std::max(mb, p.x);
+            return ma > mb;
+        });
+        for (size_t hi : ch) {
+            const auto &h = holes[hi].pts;
+            size_t h_idx = 0;
+            for (size_t i = 1; i < h.size(); i++)
+                if (h[i].x > h[h_idx].x || (h[i].x == h[h_idx].x && h[i].y > h[h_idx].y)) h_idx = i;
+            size_t best_o = pick_hole_bridge(h[h_idx], poly);
+            std::vector<OutlinePt> merged;
+            if (!try_vec_reserve(merged, poly.size() + h.size() + 2u)) return false;
+            for (size_t i = 0; i <= best_o; i++) merged.push_back(poly[i]);
+            for (size_t i = 0; i < h.size(); i++) merged.push_back(h[(h_idx + i) % h.size()]);
+            merged.push_back(h[h_idx]);
+            merged.push_back(poly[best_o]);
+            for (size_t i = best_o + 1; i < poly.size(); i++) merged.push_back(poly[i]);
+            poly.swap(merged);
+        }
+        if (!ear_clip_ccw(std::move(poly), tris)) return false;
+    }
+    return true;
+}
+} // namespace
+
+static BOOL use_font_outlines(HDC dc, DWORD first, DWORD count, DWORD base, float deviation, float extrusion,
+                              int format, GLYPHMETRICSFLOAT_ *lpgmf, bool ansi)
+{
+    if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!cur_ctx || cur_ctx->is_core || cur_ctx->api == EGL_OPENGL_ES_API ||
+        !p_glNewList || !p_glEndList || !p_glBegin || !p_glEnd || !p_glVertex3f || !p_glNormal3f || !p_glTranslatef) {
+        tt_set_last_error(ERROR_INVALID_OPERATION_);
+        return FALSE;
+    }
+    if ((format != 0 /* WGL_FONT_LINES */ && format != 1 /* WGL_FONT_POLYGONS */) ||
+        !std::isfinite(deviation) || deviation < 0.0f ||
+        !std::isfinite(extrusion) || extrusion < 0.0f) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    size_t gmf_bytes = 0;
+    if (lpgmf && count) {
+        if (!tt::checked_mul((size_t)count, sizeof(GLYPHMETRICSFLOAT_), &gmf_bytes) || !tt_mem_writable(lpgmf, gmf_bytes)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+    }
+    struct TM_W { LONG tmHeight, tmAscent, tmDescent, tmInternalLeading, tmExternalLeading, tmAveCharWidth, tmMaxCharWidth, tmWeight;
+                  LONG tmOverhang, tmDigitizedAspectX, tmDigitizedAspectY; WCHAR tmFirstChar, tmLastChar, tmDefaultChar, tmBreakChar;
+                  BYTE tmItalic, tmUnderlined, tmStruckOut, tmPitchAndFamily, tmCharSet; };
+    auto pGetTM = (BOOL (WINAPI *)(HDC, TM_W *))tt_builtin_lookup("gdi32", "GetTextMetricsW");
+    TM_W tm{};
+    if (!pGetTM || !pGetTM(dc, &tm)) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    if (!count) return TRUE;
+    int em = (int)(tm.tmHeight - tm.tmInternalLeading);
+    if (em <= 0) em = tm.tmHeight > 0 ? (int)tm.tmHeight : 1;
+    float scale = 1.0f / (float)em;
+    float tol = deviation > 0.0f ? std::max(deviation, 1e-4f) : std::max(scale * 0.5f, 0.002f);
+    float tol2 = tol * tol;
+    static const struct { WORD f; short v; } mat[4] = { { 0, 1 }, { 0, 0 }, { 0, 0 }, { 0, 1 } };
+    struct FreeRaw { uint8_t *p = nullptr; size_t cap = 0; ~FreeRaw() { free(p); } } buf;
+
+    for (DWORD i = 0; i < count; i++) {
+        UINT ch = first + i;
+        if (ansi && ch >= 0x80u && ch <= 0xFFu) {
+            char c1 = (char)ch;
+            WCHAR w1 = 0;
+            if (tt_acp_to_utf16(&c1, 1, &w1, 1) == 1) ch = w1;
+        }
+        GLYPHMETRICS_ gm{};
+        DWORD n = tt_gdi_glyph_outline(dc, ch, 2 /* GGO_NATIVE */, &gm, 0, nullptr, mat);
+        if (n == 0xFFFFFFFFu) {
+            tt_set_last_error(ERROR_INVALID_FUNCTION);
+            return FALSE;
+        }
+        DWORD n2 = 0;
+        if (n) {
+            if (n > buf.cap) {
+                uint8_t *np = (uint8_t *)realloc(buf.p, n);
+                if (!np) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+                buf.p = np; buf.cap = n;
+            }
+            memset(buf.p, 0, n);
+            n2 = tt_gdi_glyph_outline(dc, ch, 2 /* GGO_NATIVE */, &gm, n, buf.p, mat);
+            if (n2 == 0xFFFFFFFFu || n2 > n) {
+                tt_set_last_error(ERROR_INVALID_FUNCTION);
+                return FALSE;
+            }
+        }
+        GLYPHMETRICSFLOAT_ gmf{};
+        gmf.gmfBlackBoxX = (float)gm.gmBlackBoxX * scale;
+        gmf.gmfBlackBoxY = (float)gm.gmBlackBoxY * scale;
+        gmf.gmfptGlyphOrigin.x = (float)gm.gmptGlyphOrigin.x * scale;
+        gmf.gmfptGlyphOrigin.y = (float)gm.gmptGlyphOrigin.y * scale;
+        gmf.gmfCellIncX = (float)gm.gmCellIncX * scale;
+        gmf.gmfCellIncY = (float)gm.gmCellIncY * scale;
+
+        std::vector<std::vector<OutlinePt>> rings;
+        auto fx = [scale](const uint8_t *q) { int32_t v; memcpy(&v, q, 4); return (float)v * (scale / 65536.f); };
+        auto rpt = [&](const uint8_t *q) { return OutlinePt{ fx(q), fx(q + 4) }; };
+        size_t o = 0;
+        while (o + 16 <= n2) {
+            DWORD cb = 0;
+            memcpy(&cb, buf.p + o, 4);
+            if (cb < 16 || o + cb > n2) break;
+            std::vector<OutlinePt> ring;
+            OutlinePt start = rpt(buf.p + o + 8);
+            if (!try_vec_push(ring, start)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            OutlinePt cur = start;
+            size_t c = o + 16;
+            while (c + 4 <= o + cb) {
+                WORD type = 0, cpfx = 0;
+                memcpy(&type, buf.p + c, 2);
+                memcpy(&cpfx, buf.p + c + 2, 2);
+                const uint8_t *q = buf.p + c + 4;
+                if (c + 4 + 8 * (size_t)cpfx > o + cb) break;
+                if (type == 1 /* TT_PRIM_LINE */) {
+                    for (WORD k = 0; k < cpfx; k++) {
+                        cur = rpt(q + 8 * k);
+                        if (!try_vec_push(ring, cur)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+                    }
+                } else if (type == 2 /* TT_PRIM_QSPLINE */) {
+                    for (WORD k = 0; k + 1 < cpfx; k++) {
+                        OutlinePt ctl = rpt(q + 8 * k), nxt = rpt(q + 8 * (k + 1));
+                        OutlinePt end = (k + 2 < cpfx) ? OutlinePt{ 0.5f * (ctl.x + nxt.x), 0.5f * (ctl.y + nxt.y) } : nxt;
+                        if (!flatten_qbezier(cur, ctl, end, tol2, 0, ring)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+                        cur = end;
+                    }
+                } else if (type == 3 /* TT_PRIM_CSPLINE */) {
+                    for (WORD k = 0; k + 2 < cpfx; k += 3) {
+                        OutlinePt p1 = rpt(q + 8 * k), p2 = rpt(q + 8 * (k + 1)), p3 = rpt(q + 8 * (k + 2));
+                        if (!flatten_cbezier(cur, p1, p2, p3, tol2, 0, ring)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+                        cur = p3;
+                    }
+                }
+                c += 4 + 8 * (size_t)cpfx;
+            }
+            /* Deduplicate consecutive/closing coincident points */
+            std::vector<OutlinePt> clean;
+            if (!try_vec_reserve(clean, ring.size())) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            for (const auto &pt : ring) {
+                if (clean.empty() || fabsf(pt.x - clean.back().x) > 1e-6f || fabsf(pt.y - clean.back().y) > 1e-6f)
+                    clean.push_back(pt);
+            }
+            if (clean.size() > 1 && fabsf(clean.front().x - clean.back().x) <= 1e-6f &&
+                fabsf(clean.front().y - clean.back().y) <= 1e-6f)
+                clean.pop_back();
+            if (clean.size() >= 2 && !try_vec_push(rings, std::move(clean))) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
+            o += cb;
+        }
+
+        /* Triangulate BEFORE glNewList so any OOM fails cleanly without leaving a display list open. */
+        std::vector<OutlinePt> tris;
+        std::vector<std::vector<OutlinePt>> oriented_rings;
+        if (format != 0 && !rings.empty()) {
+            if (!triangulate_contours(rings, tris, oriented_rings)) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
+        }
+
+        p_glNewList(base + i, GL_COMPILE);
+        if (!rings.empty()) {
+            if (format == 0 /* WGL_FONT_LINES */) {
+                for (const auto &r : rings) {
+                    p_glBegin(GL_LINE_LOOP);
+                    for (const auto &pt : r) p_glVertex3f(pt.x, pt.y, 0.0f);
+                    p_glEnd();
+                    if (extrusion > 0.0f) {
+                        p_glBegin(GL_LINE_LOOP);
+                        for (const auto &pt : r) p_glVertex3f(pt.x, pt.y, -extrusion);
+                        p_glEnd();
+                        p_glBegin(GL_LINES);
+                        for (const auto &pt : r) {
+                            p_glVertex3f(pt.x, pt.y, 0.0f);
+                            p_glVertex3f(pt.x, pt.y, -extrusion);
+                        }
+                        p_glEnd();
+                    }
+                }
+            } else {
+                if (!tris.empty()) {
+                    p_glNormal3f(0.0f, 0.0f, 1.0f);
+                    p_glBegin(GL_TRIANGLES);
+                    for (const auto &pt : tris) p_glVertex3f(pt.x, pt.y, 0.0f);
+                    p_glEnd();
+                    if (extrusion > 0.0f) {
+                        p_glNormal3f(0.0f, 0.0f, -1.0f);
+                        p_glBegin(GL_TRIANGLES);
+                        for (size_t t = 0; t + 2 < tris.size(); t += 3) {
+                            p_glVertex3f(tris[t].x, tris[t].y, -extrusion);
+                            p_glVertex3f(tris[t + 2].x, tris[t + 2].y, -extrusion);
+                            p_glVertex3f(tris[t + 1].x, tris[t + 1].y, -extrusion);
+                        }
+                        p_glEnd();
+                    }
+                }
+                if (extrusion > 0.0f) {
+                    p_glBegin(GL_TRIANGLES);
+                    for (const auto &orng : oriented_rings) {
+                        size_t rn = orng.size();
+                        for (size_t k = 0; k < rn; k++) {
+                            /* orng is CCW for outer contours and CW for holes -> right-hand normal points outward */
+                            OutlinePt p0 = orng[k], p1 = orng[(k + 1) % rn];
+                            float dx = p1.x - p0.x, dy = p1.y - p0.y;
+                            float len = sqrtf(dx * dx + dy * dy);
+                            if (len > 1e-7f) p_glNormal3f(dy / len, -dx / len, 0.0f);
+                            p_glVertex3f(p0.x, p0.y, 0.0f);
+                            p_glVertex3f(p0.x, p0.y, -extrusion);
+                            p_glVertex3f(p1.x, p1.y, -extrusion);
+                            p_glVertex3f(p0.x, p0.y, 0.0f);
+                            p_glVertex3f(p1.x, p1.y, -extrusion);
+                            p_glVertex3f(p1.x, p1.y, 0.0f);
+                        }
+                    }
+                    p_glEnd();
+                }
+            }
+        }
+        p_glTranslatef(gmf.gmfCellIncX, gmf.gmfCellIncY, 0.0f);
+        p_glEndList();
+
+        if (lpgmf && !tt_poke_copy(lpgmf + i, &gmf, sizeof(gmf))) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+static WINAPI BOOL tt_wglUseFontOutlinesW(HDC dc, DWORD first, DWORD count, DWORD base, float dev, float ext, int fmt, void *gmf)
+{ return use_font_outlines(dc, first, count, base, dev, ext, fmt, (GLYPHMETRICSFLOAT_ *)gmf, false); }
+static WINAPI BOOL tt_wglUseFontOutlinesA(HDC dc, DWORD first, DWORD count, DWORD base, float dev, float ext, int fmt, void *gmf)
+{ return use_font_outlines(dc, first, count, base, dev, ext, fmt, (GLYPHMETRICSFLOAT_ *)gmf, true); }
 
 /* Layer planes: describe() reports none (bReserved 0: EGL configs have no overlay or underlay planes), so
  * every plane call fails as an ICD without overlays does: no plane to describe, no palette (0 entries).
