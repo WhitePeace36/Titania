@@ -16687,3 +16687,7 @@ src/shell_ext.cpp            ^test_sib_disp_byref_b4_1440\b
 src/taskschd.cpp             ^test_sib_disp_byref_b4_1440\b
 src/p2_web_ifaces.cpp        ^test_sib_disp_byref_b4_1440\b
 tests/test_sib_disp_byref_b4_1440.c ^test_sib_disp_byref_b4_1440\b
+
+# test_gdi_text_clobber_1440: GDI text page-straddling partial-write clobber regression
+src/gdi_text.cpp                     ^test_gdi_text_clobber_1440\b
+tests/test_gdi_text_clobber_1440.c   ^test_gdi_text_clobber_1440\b

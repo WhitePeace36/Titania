@@ -225,6 +225,7 @@ static void test_s119_open_2_gui_ptm(void)
  * ========================================================================= */
 typedef struct {
     HANDLE done;
+    HANDLE thread;
     HRESULT apt_hr;
     int apt_type;
     int apt_qual;
@@ -245,6 +246,7 @@ static DWORD WINAPI sh_worker_proc(void *p)
     pfn_OleSetClip fn_set = ho ? (pfn_OleSetClip)(void *)GetProcAddress(ho, "OleSetClipboard") : NULL;
     r->ole_set = fn_set ? fn_set(NULL) : E_NOTIMPL;
     r->is_gui = IsGUIThread(FALSE);
+    DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &r->thread, SYNCHRONIZE, FALSE, 0);
     if (r->done) SetEvent(r->done);
     return 0x42;
 }
@@ -292,6 +294,10 @@ static void test_s119_open_4_shcreatethread(void)
                 DWORD ec = 0;
                 CHECK(GetExitCodeThread(th, &ec) && ec == 0x42, "SHCreateThreadWithHandle[%s] exit=%#lx", cases[i].name, (unsigned long)ec);
                 CloseHandle(th);
+            }
+            if (r.thread) {
+                CHECK(WaitForSingleObject(r.thread, 4000) == WAIT_OBJECT_0, "SHCreateThread[%d/%s] thread exit wait", api, cases[i].name);
+                CloseHandle(r.thread);
             }
             CloseHandle(r.done);
             CHECK(r.apt_hr == cases[i].exp_apt_hr, "SHCT[%d/%s] apt_hr=%#lx (want %#lx)", api, cases[i].name, (unsigned long)r.apt_hr, (unsigned long)cases[i].exp_apt_hr);
