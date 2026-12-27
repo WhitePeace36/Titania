@@ -206,6 +206,36 @@ static void test_user32_ui_ext_unlimited(void)
     /* Re-restore original color cleanly */
     int idx0 = 0;
     SetSysColors(1, &idx0, &orig);
+
+    /* DelegateInput / UndelegateInput past 4096 live entries: no eviction and O(1) amortized insert */
+    typedef BOOL (WINAPI *del_t)(void *, void *, void *, void *, void *, void *);
+    typedef BOOL (WINAPI *undel_t)(void *, void *);
+    del_t pDel = (del_t)(void *)GetProcAddress(u32, "DelegateInput");
+    undel_t pUndel = (undel_t)(void *)GetProcAddress(u32, "UndelegateInput");
+    if (pDel && pUndel) {
+        enum { ND = 4120 };
+        HWND dst = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, 8, 8, NULL, NULL, NULL, NULL);
+        HWND *srcs = (HWND *)calloc(ND, sizeof(HWND));
+        CHECK(dst != NULL && srcs != NULL, "alloc 4120 DelegateInput HWNDs");
+        if (dst && srcs) {
+            int del_ok = 1;
+            for (int i = 0; i < ND; i++) {
+                srcs[i] = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, 4, 4, NULL, NULL, NULL, NULL);
+                if (!srcs[i] || !pDel(srcs[i], dst, NULL, NULL, NULL, NULL)) { del_ok = 0; break; }
+            }
+            CHECK(del_ok, "H20-S3-16 DelegateInput 4120 live windows");
+            /* Oldest entry #0 must still be present (not evicted at 4096) */
+            CHECK(pUndel(srcs[0], dst) == TRUE, "H20-S3-16 DelegateInput oldest #0 NOT evicted past 4096");
+            for (int i = 1; i < ND; i++) {
+                if (srcs[i]) pUndel(srcs[i], dst);
+            }
+            for (int i = 0; i < ND; i++) {
+                if (srcs[i]) DestroyWindow(srcs[i]);
+            }
+        }
+        free(srcs);
+        if (dst) DestroyWindow(dst);
+    }
 }
 
 /* ---- H20-S3-17: GetDCompositionHwndBitmap > 4096 px ---- */
@@ -235,22 +265,43 @@ static void test_dcomp_hwnd_bitmap_wide(void)
     DestroyWindow(hw);
 }
 
-/* ---- H20-S3-18: shlwapi_ext WrapperStream Read/Write stack & heap paths ---- */
+/* ---- H20-S3-18: shlwapi_ext WrapperStream Read/Write stack (<=1024 B) & heap (>1024 B) paths ---- */
 static void test_shlwapi_stream_rw(void)
 {
-    /* SHCreateMemStream exercises Stream::Read/Write; also check small & large (>1024 B) round-trip */
+    HMODULE hShl = LoadLibraryA("shlwapi.dll");
+    CHECK(hShl != NULL, "LoadLibrary shlwapi");
+    if (!hShl) return;
+    typedef HRESULT (WINAPI *csw_t)(BYTE *, DWORD, DWORD, IStream **);
+    csw_t pCreateWrap = (csw_t)(void *)GetProcAddress(hShl, "SHCreateStreamWrapper");
+    CHECK(pCreateWrap != NULL, "SHCreateStreamWrapper exported");
+    if (!pCreateWrap) return;
+
     uint8_t src[4096], dst[4096];
     for (size_t i = 0; i < sizeof(src); i++) src[i] = (uint8_t)((i * 37u + 11u) & 0xFFu);
-    IStream *stm = SHCreateMemStream(src, sizeof(src));
-    CHECK(stm != NULL, "SHCreateMemStream");
+
+    IStream *stm = NULL;
+    HRESULT hr = pCreateWrap(NULL, 0, 0, &stm);
+    CHECK(hr == S_OK && stm != NULL, "SHCreateStreamWrapper empty (hr=0x%lx)", (unsigned long)hr);
     if (!stm) return;
 
-    ULONG got = 0;
+    ULONG wrote = 0, got = 0;
+    /* Small write (<= 1024 B stack fast path) + large write (> 1024 B heap fallback) */
+    hr = stm->lpVtbl->Write(stm, src, 256, &wrote);
+    CHECK(hr == S_OK && wrote == 256, "H20-S3-18 WrapperStream::Write 256 B (hr=0x%lx w=%lu)", (unsigned long)hr, (unsigned long)wrote);
+    hr = stm->lpVtbl->Write(stm, src + 256, 3840, &wrote);
+    CHECK(hr == S_OK && wrote == 3840, "H20-S3-18 WrapperStream::Write 3840 B (hr=0x%lx w=%lu)", (unsigned long)hr, (unsigned long)wrote);
+
+    LARGE_INTEGER zero;
+    zero.QuadPart = 0;
+    hr = stm->lpVtbl->Seek(stm, zero, STREAM_SEEK_SET, NULL);
+    CHECK(hr == S_OK, "WrapperStream::Seek(0)");
+
     memset(dst, 0, sizeof(dst));
-    HRESULT hr = stm->lpVtbl->Read(stm, dst, 256, &got);
-    CHECK(hr == S_OK && got == 256 && memcmp(dst, src, 256) == 0, "IStream::Read 256 B");
+    /* Small read (<= 1024 B stack fast path) + large read (> 1024 B heap fallback) */
+    hr = stm->lpVtbl->Read(stm, dst, 256, &got);
+    CHECK(hr == S_OK && got == 256 && memcmp(dst, src, 256) == 0, "H20-S3-18 WrapperStream::Read 256 B");
     hr = stm->lpVtbl->Read(stm, dst + 256, 3840, &got);
-    CHECK(hr == S_OK && got == 3840 && memcmp(dst + 256, src + 256, 3840) == 0, "IStream::Read 3840 B");
+    CHECK(hr == S_OK && got == 3840 && memcmp(dst + 256, src + 256, 3840) == 0, "H20-S3-18 WrapperStream::Read 3840 B");
     stm->lpVtbl->Release(stm);
 }
 

@@ -58,9 +58,11 @@ std::vector<legacy_hook_rec> g_legacy_hooks;
 bool g_user_api_hook_set = false;
 std::vector<uint8_t> g_user_api_hook_bytes;
 std::unordered_map<HWND, HWND> g_delegated_input;
+size_t g_delegated_input_prune_at = 4096;
 std::unordered_map<DWORD, DWORD> g_sys_thread_flags;
 std::unordered_map<DWORD, int> g_msg_queue_size;
 std::unordered_map<DWORD, DWORD> g_launch_fg_policy;
+size_t g_launch_fg_policy_prune_at = 4096;
 std::map<ULONG_PTR, std::vector<DWORD>> g_saved_sys_colors;
 ULONG_PTR g_next_syscolor_handle = 1;
 DWORD g_app_compat_flags = 0;
@@ -1489,13 +1491,15 @@ static WINAPI BOOL tt_DelegateInput(void *a, void *b, void *c, void *d, void *e,
         existing->second = dst;
         return TRUE;
     }
-    if (g_delegated_input.size() >= 4096) {
+    if (g_delegated_input.size() >= g_delegated_input_prune_at) {
         for (auto it = g_delegated_input.begin(); it != g_delegated_input.end();) {
             if (!tt_window_get(it->first) || !tt_window_get(it->second))
                 it = g_delegated_input.erase(it);
             else
                 ++it;
         }
+        size_t sz = g_delegated_input.size();
+        g_delegated_input_prune_at = std::max<size_t>(4096, sz <= SIZE_MAX / 2 ? sz * 2 : SIZE_MAX);
     }
     g_delegated_input.emplace(src, dst);
     uext_sync_hwnd_live_locked();
@@ -1786,9 +1790,12 @@ static WINAPI BOOL tt_SetProcessLaunchForegroundPolicy(DWORD pid, DWORD policy)
         g_launch_fg_policy.erase(pid);
         return TRUE;
     }
-    if (g_launch_fg_policy.size() >= 4096 && g_launch_fg_policy.find(pid) == g_launch_fg_policy.end()) {
+    if (g_launch_fg_policy.size() >= g_launch_fg_policy_prune_at &&
+        g_launch_fg_policy.find(pid) == g_launch_fg_policy.end()) {
         for (auto it = g_launch_fg_policy.begin(); it != g_launch_fg_policy.end(); )
             it = !tt_process_scope(tt_linux_id(it->first)) ? g_launch_fg_policy.erase(it) : std::next(it);
+        size_t sz = g_launch_fg_policy.size();
+        g_launch_fg_policy_prune_at = std::max<size_t>(4096, sz <= SIZE_MAX / 2 ? sz * 2 : SIZE_MAX);
     }
     g_launch_fg_policy[pid] = policy;
     return TRUE;
