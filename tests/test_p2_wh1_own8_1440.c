@@ -175,11 +175,11 @@ static void test_wh1_nesting_and_unwind(void)
     CHECK(WinHttpSetOption(con, WINHTTP_OPTION_CONTEXT_VALUE, &pctx, sizeof pctx), "set ctx");
     WinHttpSetStatusCallback(con, wh1_cb, WINHTTP_CALLBACK_FLAG_HANDLES, 0);
 
-    /* Recursive HANDLE_CREATED nesting must stop at the WinHTTP callback depth cap (32) */
+    /* Recursive HANDLE_CREATED nesting is no longer artificially capped at 32: all 64 opens succeed */
     HINTERNET root = WinHttpOpenRequest(con, L"GET", L"/ok", NULL, NULL, NULL, 0);
     CHECK(root != NULL, "root OpenRequest");
-    CHECK(ctx.max_depth == 32 && ctx.calls == 32 && ctx.opened == 32,
-          "nesting cap: max_depth=%d calls=%d opened=%d (want 32/32/32)",
+    CHECK(ctx.max_depth == 65 && ctx.calls == 65 && ctx.opened == 64,
+          "nesting uncapped: max_depth=%d calls=%d opened=%d (want 65/65/64)",
           ctx.max_depth, ctx.calls, ctx.opened);
     CHECK(ctx.depth == 0, "depth unwound to 0 (got %d)", ctx.depth);
     WinHttpSetStatusCallback(con, NULL, 0, 0);
@@ -207,7 +207,7 @@ static void test_wh1_nesting_and_unwind(void)
     }
     CHECK(ctx.calls == 40, "longjmp calls=%d (want 40 — depth leaked if <40)", ctx.calls);
 
-    /* After 40 longjmps, full nesting depth 32 must still be available (0 leaked depth) */
+    /* After 40 longjmps, full 64-open nesting must still succeed (0 leaked depth) */
     ctx.jump_mode = 0;
     ctx.opened = 0;
     ctx.depth = 0;
@@ -216,8 +216,8 @@ static void test_wh1_nesting_and_unwind(void)
     memset(ctx.handles, 0, sizeof ctx.handles);
     root = WinHttpOpenRequest(con, L"GET", L"/ok", NULL, NULL, NULL, 0);
     CHECK(root != NULL, "post-longjmp root OpenRequest");
-    CHECK(ctx.max_depth == 32 && ctx.calls == 32 && ctx.opened == 32,
-          "post-longjmp cap: max_depth=%d calls=%d opened=%d (want 32/32/32)",
+    CHECK(ctx.max_depth == 65 && ctx.calls == 65 && ctx.opened == 64,
+          "post-longjmp uncapped: max_depth=%d calls=%d opened=%d (want 65/65/64)",
           ctx.max_depth, ctx.calls, ctx.opened);
     WinHttpSetStatusCallback(con, NULL, 0, 0);
     for (int i = ctx.opened - 1; i >= 0; i--) {

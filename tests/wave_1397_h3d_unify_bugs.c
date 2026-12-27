@@ -404,15 +404,21 @@ static void test_winhttp_probe(void)
     CHECK(!WinHttpGetProxyForUrl(h, (LPCWSTR)(ULONG_PTR)0x1234, &opts, &info) &&
           GetLastError() == ERROR_INVALID_PARAMETER, "WinHttpGetProxyForUrl bad ptr");
 
-    /* Over-cap (>32768 WCHAR) URL must cleanly return ERROR_INVALID_PARAMETER */
+    /* Uncapped (>32768 WCHAR) URL must NOT be rejected with ERROR_INVALID_PARAMETER;
+     * it proceeds to PAC download and fails cleanly with ERROR_WINHTTP_UNABLE_TO_DOWNLOAD_SCRIPT (12167). */
     WCHAR *huge = (WCHAR *)malloc(33000 * sizeof(WCHAR));
+    CHECK(huge != NULL, "malloc huge URL");
     if (huge) {
         memcpy(huge, L"http://example.invalid/", 23 * sizeof(WCHAR));
         for (int i = 23; i < 32900; i++) huge[i] = L'a';
         huge[32900] = 0;
         SetLastError(0);
-        CHECK(!WinHttpGetProxyForUrl(h, huge, &opts, &info) &&
-              GetLastError() == ERROR_INVALID_PARAMETER, "WinHttpGetProxyForUrl >32K URL rejected");
+        BOOL ok = WinHttpGetProxyForUrl(h, huge, &opts, &info);
+        DWORD gle = GetLastError();
+        CHECK(!ok && gle == ERROR_WINHTTP_UNABLE_TO_DOWNLOAD_SCRIPT,
+              "WinHttpGetProxyForUrl >32K URL proceeds to PAC download (ok=%d gle=%lu)", ok, (unsigned long)gle);
+        if (info.lpszProxy) GlobalFree(info.lpszProxy);
+        if (info.lpszProxyBypass) GlobalFree(info.lpszProxyBypass);
         free(huge);
     }
     WinHttpCloseHandle(h);

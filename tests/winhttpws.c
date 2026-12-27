@@ -8,7 +8,7 @@
 #include <string.h>
 #include <stdlib.h>
 #ifndef WINHTTP_HANDLE_TYPE_WEBSOCKET
-#define WINHTTP_HANDLE_TYPE_WEBSOCKET 4
+#define WINHTTP_HANDLE_TYPE_WEBSOCKET 5   /* Win11 26100 (classified.tsv:23723) */
 #endif
 
 static int fails;
