@@ -2832,31 +2832,45 @@ static WINAPI UINT tt_GetOutlineTextMetricsW(HDC h, UINT n, OTM_ *out)
     gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
     if (!dc_font(h, &dc, &font, &f)) return 0;
     if (out && n && !tt_mem_writable(out, std::min<size_t>(n, sizeof *out))) return unwritable();
-    if (raster_font(font)) return 0;
+    bool is_sys = false;
+    if (raster_font(font)) {
+        size_t flen = 0;
+        while (flen < 32 && font->lf.lfFaceName[flen]) flen++;
+        is_sys = tt_u16_ascii_ieq(font->lf.lfFaceName, flen, "System");
+        if (!is_sys) return 0;
+    }
     gdi_face_impl &m = f->main;
-    tt::U16 fam(m.family.c_str()), sty(m.style.c_str());
-    std::u16string family = (const char16_t *)fam.c_str(), style = (const char16_t *)sty.c_str();
-    std::u16string face_name = family, unique_id = family + u" " + style;
-    {
-        tt::ScopedLock fl(m.file->mu);
-        sfnt_name_u16(m.face, 1 /* TT_NAME_ID_FONT_FAMILY */, &family);
-        sfnt_name_u16(m.face, 2 /* TT_NAME_ID_FONT_SUBFAMILY */, &style);
-        if (!sfnt_name_u16(m.face, 4 /* TT_NAME_ID_FULL_NAME */, &face_name)) face_name = family;
-        sfnt_name_u16(m.face, 3 /* TT_NAME_ID_UNIQUE_ID */, &unique_id);
-    }
-    if (!m.alias_family.empty()) {
-        tt::U16 af(m.alias_family.c_str()), as(m.alias_style.c_str());
-        family = (const char16_t *)af.c_str();
-        style = (const char16_t *)as.c_str();
-        face_name = (m.alias_style == "Regular") ? family : (family + u" " + style);
-    }
-    if (font->lf.lfFaceName[0] == u'@') {
-        family.insert(family.begin(), u'@');
-        face_name.insert(face_name.begin(), u'@');
+    std::u16string family, style, face_name, unique_id;
+    if (is_sys) {
+        /* Win11 26100 returns sizeof(OUTLINETEXTMETRICW) + 32 (264 x64 / 248 x86) for stock SYSTEM_FONT */
+        family = u"System";
+        face_name = u"System";
+    } else {
+        tt::U16 fam(m.family.c_str()), sty(m.style.c_str());
+        family = (const char16_t *)fam.c_str();
+        style = (const char16_t *)sty.c_str();
+        face_name = family;
+        unique_id = family + u" " + style;
+        {
+            tt::ScopedLock fl(m.file->mu);
+            sfnt_name_u16(m.face, 1 /* TT_NAME_ID_FONT_FAMILY */, &family);
+            sfnt_name_u16(m.face, 2 /* TT_NAME_ID_FONT_SUBFAMILY */, &style);
+            if (!sfnt_name_u16(m.face, 4 /* TT_NAME_ID_FULL_NAME */, &face_name)) face_name = family;
+            sfnt_name_u16(m.face, 3 /* TT_NAME_ID_UNIQUE_ID */, &unique_id);
+        }
+        if (!m.alias_family.empty()) {
+            tt::U16 af(m.alias_family.c_str()), as(m.alias_style.c_str());
+            family = (const char16_t *)af.c_str();
+            style = (const char16_t *)as.c_str();
+            face_name = (m.alias_style == "Regular") ? family : (family + u" " + style);
+        }
+        if (font->lf.lfFaceName[0] == u'@') {
+            family.insert(family.begin(), u'@');
+            face_name.insert(face_name.begin(), u'@');
+        }
     }
     UINT need = (UINT)(sizeof(OTM_) + (family.size() + 1 + face_name.size() + 1 + style.size() + 1 + unique_id.size() + 1) * 2);
-    if (!out) return need;
-    if (!n) return 0;
+    if (!out || !n) return need;
     if (!tt_mem_writable(out, std::min<size_t>(n, need))) return unwritable();
     OTM_ o = {};
     UINT ret = std::min<UINT>(n, need);
@@ -5321,8 +5335,7 @@ static WINAPI UINT tt_GetOutlineTextMetricsA(HDC h, UINT n, void *out)
     std::string names[4] = { str(w->otmpFamilyName), str(w->otmpFaceName), str(w->otmpStyleName), str(w->otmpFullName) };   /* with their terminators */
     UINT need = (UINT)sizeof(OTMA_);
     for (auto &s : names) need += (UINT)std::max<size_t>(s.size(), 1);
-    if (!out) return need;
-    if (!n) return 0;
+    if (!out || !n) return need;
     if (!tt_mem_writable(out, std::min<size_t>(n, need))) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     OTMA_ a = {};
     UINT ret = std::min<UINT>(n, need);

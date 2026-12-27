@@ -7652,6 +7652,7 @@ run "test_s122_nls_msi_1440 (Sweep-122 Wave B: S122-OPEN-3/4/11/12/15/16/17 NLS,
 run "test_s122_u32_comctl_1440 (Sweep-122 Wave C: S122-OPEN-5/6/7/8/9/20/21/22/28 user32/comctl32 Win11 26100 parity)" "TEST_S122_U32_COMCTL_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_s122_u32_comctl_1440.exe
 run "test_s122_gdip_wic_1440 (Sweep-122 Wave D: S122-OPEN-10/23/24/25/26 Win11 26100 GDI+ LockBits/Pen/WorldBounds/MeasureString & WIC Clipper/FlipRotator)" "TEST_S122_GDIP_WIC_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_s122_gdip_wic_1440.exe
 run "test_s123_w1_reg_1440 (Sweep-123 Wave 1 Registry: NFP-30/21/22/27/24/25 Win11 26100 parity)" "TEST_S123_W1_REG_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_s123_w1_reg_1440.exe
+run "test_s123_w4_sh_gdi_1440 (Sweep 123 Wave 4: CMS-02/09/16/57/59/60 shell/url/memstream/gdi_text/clipboard/atom Win11 26100 parity)" "TEST_S123_W4_SH_GDI_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_s123_w4_sh_gdi_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

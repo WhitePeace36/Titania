@@ -516,15 +516,14 @@ static void test_sh_assoc_uri(void)
     CHECK(hr == S_OK && wcscmp(buf, L"http://ftp.example.com/x") == 0,
           "UrlApplySchemeW(0) hr=0x%08lx buf='%ls'", (unsigned long)hr, buf);
 
-    /* UrlEscapeW SPACES_ONLY | DONT_ESCAPE_EXTRA_INFO stops before ? and #,
-     * whereas UrlCanonicalizeW ignores DONT_ESCAPE_EXTRA_INFO when SPACES_ONLY is set */
+    /* Both UrlEscapeW and UrlCanonicalizeW honor URL_DONT_ESCAPE_EXTRA_INFO with URL_ESCAPE_SPACES_ONLY (Win11 26100) */
     n = 300;
     hr = UrlEscapeW(L"http://a b/c d?e f#g h", buf, &n, URL_ESCAPE_SPACES_ONLY | URL_DONT_ESCAPE_EXTRA_INFO);
     CHECK(hr == S_OK && wcscmp(buf, L"http://a%20b/c%20d?e f#g h") == 0,
           "UrlEscapeW SPACES_ONLY|DONT_ESCAPE_EXTRA_INFO hr=0x%08lx buf='%ls'", (unsigned long)hr, buf);
     n = 300;
     hr = UrlCanonicalizeW(L"http://a b/c d?e f", buf, &n, URL_ESCAPE_SPACES_ONLY | URL_DONT_ESCAPE_EXTRA_INFO);
-    CHECK(hr == S_OK && wcscmp(buf, L"http://a%20b/c%20d?e%20f") == 0,
+    CHECK(hr == S_OK && wcscmp(buf, L"http://a%20b/c%20d?e f") == 0,
           "UrlCanonicalizeW SPACES_ONLY|DONT_ESCAPE_EXTRA_INFO hr=0x%08lx buf='%ls'", (unsigned long)hr, buf);
 
     /* UrlCombineW on opaque about:blank */

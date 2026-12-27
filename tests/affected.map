@@ -16837,3 +16837,12 @@ tests/test_s122_gdip_wic_1440.c      ^test_s122_gdip_wic_1440\b
 # Sweep-123 Wave 1 Registry (NFP-30/21/22/27/24/25 Win11 26100 parity)
 src/registry.cpp                   ^test_s123_w1_reg_1440\b
 tests/test_s123_w1_reg_1440.c      ^test_s123_w1_reg_1440\b
+# Sweep 123 Wave 4: CMS-02/09/16/57/59/60
+src/shell32_folder.cpp             ^test_s123_w4_sh_gdi_1440\b
+src/shlwapi.cpp                    ^test_s123_w4_sh_gdi_1440\b
+src/shlwapi_url.cpp                ^test_s123_w4_sh_gdi_1440\b
+src/urlmon.cpp                     ^test_s123_w4_sh_gdi_1440\b
+src/gdi_text.cpp                   ^test_s123_w4_sh_gdi_1440\b
+src/clipboard.cpp                  ^test_s123_w4_sh_gdi_1440\b
+src/atom.cpp                       ^test_s123_w4_sh_gdi_1440\b
+tests/test_s123_w4_sh_gdi_1440.c   ^test_s123_w4_sh_gdi_1440\b

@@ -534,8 +534,10 @@ static void test_gdi32_font(void)
         CHECK(dgtm.tmHeight == 13, "DEFAULT_GUI_FONT tmHeight=%ld expected 13", dgtm.tmHeight);
         SelectObject(hdc, oldf);
 
-        /* Default System raster font: GetOutlineTextMetrics returns 0, GdiRealizationInfo flags == 1, GetCharWidthInfo == {0,0,0} */
-        CHECK(GetOutlineTextMetricsW(hdc, 0, NULL) == 0, "GetOutlineTextMetricsW on System raster font should return 0");
+        /* Default System font: Win11 26100 GetOutlineTextMetrics returns sizeof(OUTLINETEXTMETRICW)+32 (264 x64 / 248 x86), GdiRealizationInfo flags == 1, GetCharWidthInfo == {0,0,0} */
+        CHECK(GetOutlineTextMetricsW(hdc, 0, NULL) == sizeof(OUTLINETEXTMETRICW) + 32,
+              "GetOutlineTextMetricsW on System font=%u expected %u",
+              GetOutlineTextMetricsW(hdc, 0, NULL), (unsigned)(sizeof(OUTLINETEXTMETRICW) + 32));
         typedef BOOL (WINAPI *pGdiReal_t)(HDC, DWORD *);
         typedef BOOL (WINAPI *pGetFontReal_t)(HDC, void *);
         typedef BOOL (WINAPI *pGetCWI_t)(HDC, int[3]);

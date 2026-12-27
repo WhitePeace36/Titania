@@ -191,7 +191,8 @@ static void test_pidls_items(void)
     CoTaskMemFree(s);
     CHECK(IShellItem_GetDisplayName(si, SIGDN_NORMALDISPLAY, &s) == S_OK && !wcscmp(s, L"fdtest"));
     CoTaskMemFree(s);
-    CHECK(IShellItem_GetDisplayName(si, 0x12345, &s) == E_INVALIDARG);
+    CHECK(IShellItem_GetDisplayName(si, 0x12345, &s) == S_OK && s != NULL);
+    CoTaskMemFree(s);
     SFGAOF a = 0;
     CHECK(IShellItem_GetAttributes(si, SFGAO_FOLDER | SFGAO_FILESYSTEM, &a) == S_OK && a == (SFGAO_FOLDER | SFGAO_FILESYSTEM));
     CHECK(IShellItem_GetAttributes(si, SFGAO_STREAM, &a) == S_FALSE && a == 0);

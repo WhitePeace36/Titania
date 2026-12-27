@@ -11009,7 +11009,7 @@ static HRESULT parse_iuri(IUri_ *pIUri, DWORD ParseAction, DWORD dwFlags, WCHAR 
                           DWORD cchResult, DWORD *pcchResult, ULONG_PTR dwReserved, bool from_parse_iuri = false)
 {
     if (!pcchResult || !tt_mem_writable(pcchResult, sizeof(DWORD))) return E_POINTER;
-    *pcchResult = 0;
+    if (from_parse_iuri) *pcchResult = 0;
     if (!pIUri || !tt_probe_com_slots(pIUri, { 3, 24 }, false) || dwReserved != 0) return E_INVALIDARG_;
 
     if (from_parse_iuri) {
@@ -11287,11 +11287,32 @@ static WINAPI HRESULT tt_CoInternetParseUrl(const WCHAR *pwzUrl, DWORD ParseActi
         return E_FAIL_;
     }
 
+    if (ParseAction == 10 /* PARSE_URL_FROM_PATH */) {
+        auto fn = TT_BUILTIN_FN("shlwapi", UrlCreateFromPathW, HRESULT, const WCHAR *, WCHAR *, DWORD *, DWORD);
+        if (!fn) return E_FAIL_;
+        size_t cap = 0;
+        if (!tt::checked_mul(raw.size(), (size_t)3, &cap) || cap > (size_t)UINT32_MAX - 64) return E_OUTOFMEMORY_;
+        cap += 32;
+        if (cap < 64) cap = 64;
+        std::vector<WCHAR> tmp(cap);
+        DWORD n = (DWORD)tmp.size();
+        DWORD saved_gle = tt_get_last_error();
+        HRESULT hr = fn((const WCHAR *)raw.c_str(), tmp.data(), &n, 0);
+        if (hr == E_POINTER && n > tmp.size()) {
+            if (n >= UINT32_MAX) { tt_set_last_error(saved_gle); return E_OUTOFMEMORY_; }
+            tmp.resize((size_t)n + 1);
+            n = (DWORD)tmp.size();
+            hr = fn((const WCHAR *)raw.c_str(), tmp.data(), &n, 0);
+        }
+        tt_set_last_error(saved_gle);
+        if (FAILED(hr)) return hr;
+        std::u16string res((const char16_t *)tmp.data(), n);
+        HRESULT chr = copy_wstr_result(res, pszResult, cchResult, pcchResult);
+        return FAILED(chr) ? chr : hr;
+    }
+
     DWORD cflags = (dwFlags & URL_DONT_SIMPLIFY_) ? Uri_CREATE_NO_CANONICALIZE_ : Uri_CREATE_CANONICALIZE_;
-    if (ParseAction == 10 /* PARSE_URL_FROM_PATH */)
-        cflags |= Uri_CREATE_ALLOW_IMPLICIT_FILE_SCHEME_;
-    else
-        cflags |= Uri_CREATE_ALLOW_RELATIVE_;
+    cflags |= Uri_CREATE_ALLOW_RELATIVE_;
 
     IUri_ *uri = nullptr;
     DWORD saved_gle = tt_get_last_error();

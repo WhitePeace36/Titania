@@ -3250,11 +3250,13 @@ static WINAPI int tt_GetClipboardFormatNameW(UINT fmt, LPWSTR buf, int n)
         len = (int)clen;
         from_class = true;
     }
-    if (!buf || n <= 1) {
-        if (buf) tt_set_last_error(122 /* ERROR_INSUFFICIENT_BUFFER */);
+    if (!buf) {
+        if (n != 0) tt_set_last_error(998 /* ERROR_NOACCESS */);
         else if (from_class) tt_set_last_error(saved_err);
         return 0;
     }
+    if (n < 0) { tt_set_last_error(998 /* ERROR_NOACCESS */); return 0; }
+    if (n <= 1) { tt_set_last_error(122 /* ERROR_INSUFFICIENT_BUFFER */); return 0; }
     if (from_class) tt_set_last_error(saved_err);
     int copy = len < n - 1 ? len : n - 1;
     tmp[copy] = 0;
@@ -3266,7 +3268,9 @@ static WINAPI int tt_GetClipboardFormatNameA(UINT fmt, LPSTR buf, int n)
     WCHAR w[256];
     int wlen = tt_GetClipboardFormatNameW(fmt, w, 256);
     if (!wlen) return 0;
-    if (!buf || n <= 1) { tt_set_last_error(122 /* ERROR_INSUFFICIENT_BUFFER */); return 0; }
+    if (n < 0) { tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */); return 0; }
+    if (n <= 1) { tt_set_last_error(122 /* ERROR_INSUFFICIENT_BUFFER */); return 0; }
+    if (!buf) { tt_set_last_error(998 /* ERROR_NOACCESS */); return 0; }
     char tmp[1024];
     size_t cap = (size_t)n < sizeof(tmp) ? (size_t)n : sizeof(tmp);
     tt_utf16_to_acp_cut(w, (size_t)wlen, tmp, cap);

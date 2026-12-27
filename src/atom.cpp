@@ -94,8 +94,8 @@ static uint32_t name_hash(const char16_t *s, size_t n)
     return h | 1;   /* never 0: 0 marks an unused hash slot */
 }
 
-/* ntdll's is_integral_atom: MAKEINTATOM(n) or "#digits" is an integer atom (1..0xBFFF; the
- * value is computed in 16 bits like Windows'), anything else up to 255 characters a string atom */
+/* ntdll's is_integral_atom: MAKEINTATOM(n) or "#digits" is an integer atom (1..0xBFFF;
+ * values >= 0xC000 are rejected without 16-bit wraparound on Win11 26100), anything else up to 255 characters a string atom */
 static NTST classify(const WCHAR *name, size_t len, ATOM_ *atom)
 {
     ATOM_ a;
@@ -106,14 +106,19 @@ static NTST classify(const WCHAR *name, size_t len, ATOM_ *atom)
         if (len > MAX_ATOM_LEN) return ST_INVALID_PARAMETER;
         const WCHAR *p = name;
         if (*p++ == '#') {
-            a = 0;
-            while (p < name + len && *p >= '0' && *p <= '9') a = (ATOM_)(a * 10 + (*p++ - '0'));
-            if (p > name + 1 && p == name + len) goto done;
+            uint32_t v = 0;
+            while (p < name + len && *p >= '0' && *p <= '9') {
+                v = v * 10u + (uint32_t)(*p++ - '0');
+                if (v >= MAXINTATOM_) v = MAXINTATOM_;
+            }
+            if (p > name + 1 && p == name + len) {
+                if (v == 0 || v >= MAXINTATOM_) { *atom = 0; return ST_INVALID_PARAMETER; }
+                *atom = (ATOM_)v;
+                return ST_SUCCESS;
+            }
         }
         return ST_MORE_ENTRIES;
     }
-done:
-    if (a >= MAXINTATOM_) a = 0;
     if (!(*atom = a)) return ST_INVALID_PARAMETER;
     return ST_SUCCESS;
 }

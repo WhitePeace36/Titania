@@ -632,12 +632,11 @@ HRESULT display_name(const void *abs, DWORD sigdn, wstr &out)
         out = b.data();
         return S_OK;
     }
-    case 0: case 0x80018001: case 0x80028000: case 0x80031001: case 0x8004c000: case 0x8007c001: case 0x80080001: case 0x80094001:
+    default:
         out = last_name(l, abs, sigdn & 0xFFFF);
         if ((sigdn & 0xFFFF) == 0x1001 && l.kind == Ns::Fs) out = last_name(l, abs, SHGDN_FORPARSING | SHGDN_INFOLDER);
         return S_OK;
     }
-    return E_INVALIDARG;
 }
 
 DWORD attributes(const Loc &l, DWORD wanted)

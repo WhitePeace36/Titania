@@ -924,7 +924,7 @@ struct Stream final : IStream_ {
         return hr < 0 ? hr : S_OK;
     }
     HRESULT WINAPI Commit(DWORD) override { return S_OK; }
-    HRESULT WINAPI Revert() override { return S_OK; }
+    HRESULT WINAPI Revert() override { return mb->is_hglobal ? S_OK : E_NOTIMPL; }
     HRESULT WINAPI LockRegion(uint64_t, uint64_t, DWORD) override { return (HRESULT)0x80030001; /* STG_E_INVALIDFUNCTION-ish */ }
     HRESULT WINAPI UnlockRegion(uint64_t, uint64_t, DWORD) override { return (HRESULT)0x80030001; }
     HRESULT WINAPI Stat(STATSTG_ *st, DWORD flags) override
@@ -932,6 +932,7 @@ struct Stream final : IStream_ {
         if (!st || !tt_mem_writable(st, sizeof *st)) return E_INVALIDARG;
         memset(st, 0, sizeof *st);
         st->type = 2 /* STGTY_STREAM */; st->cbSize = size();
+        if (!mb->is_hglobal) st->grfMode = 2 /* STGM_READWRITE */;
         if (!(flags & 1 /* STATFLAG_NONAME */) && !name.empty()) {
             WCHAR *n = (WCHAR *)tt_CoTaskMemAlloc((name.size() + 1) * 2);
             if (!n) { memset(st, 0, sizeof *st); return E_OUTOFMEMORY; }

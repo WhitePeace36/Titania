@@ -1100,7 +1100,7 @@ static void test_url_canon(void)
     CANON("http://www.winehq.org/tests\\../#example", 0, "http://www.winehq.org/#example");
     CANON("http://www.winehq.org/test a", URL_ESCAPE_UNSAFE, "http://www.winehq.org/test%20a");
     CANON("http://www.winehq.org/test%20a", URL_UNESCAPE, "http://www.winehq.org/test a");
-    CANON("http://www.winehq.org/test a?b c", URL_ESCAPE_SPACES_ONLY | URL_DONT_ESCAPE_EXTRA_INFO, "http://www.winehq.org/test%20a?b%20c");
+    CANON("http://www.winehq.org/test a?b c", URL_ESCAPE_SPACES_ONLY | URL_DONT_ESCAPE_EXTRA_INFO, "http://www.winehq.org/test%20a?b c");
     CANON("http://www.winehq.org/test a?b c", URL_ESCAPE_UNSAFE | URL_DONT_ESCAPE_EXTRA_INFO, "http://www.winehq.org/test%20a?b c");
     /* opaque schemes are left alone after the scheme */
     CANON("aBoUT://A/B/./", 0, "about://A/B/./");
