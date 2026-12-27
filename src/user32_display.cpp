@@ -2189,6 +2189,9 @@ static WINAPI LONG tt_GetDpiForMonitor(HMONITOR h, int t, UINT *x, UINT *y)
 int tt_user32::MulDiv_(int a, int b, int c)
 {
     if (!c) return -1;
+#ifndef __x86_64__
+    if (c == INT32_MIN) return -1;
+#endif
     int64_t p = (int64_t)a * b;
     bool neg = (p < 0) != (c < 0);
     uint64_t up = p < 0 ? (uint64_t)-p : (uint64_t)p;
@@ -2197,7 +2200,7 @@ int tt_user32::MulDiv_(int a, int b, int c)
     if ((uint32_t)(num >> 32) >= uc) return -1;
     uint32_t rem;
     uint32_t q = (uint32_t)tt_div64_32(num, uc, &rem);
-    if (q > (uint32_t)INT32_MAX + (neg ? 1u : 0u)) return -1;
+    if (q > (uint32_t)INT32_MAX) return -1;
     return neg ? (int)(0u - q) : (int)q;
 }
 /* points between a window's logical coordinates and the physical pixels of its monitor: with an

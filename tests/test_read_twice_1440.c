@@ -954,15 +954,22 @@ static void expand(void)
         DWORD n = ExpandEnvironmentStringsA("%TT_RT%", ea, sizeof ea); size_t l = strlen(ea);
         if (!n || !(l == 5 ? !strcmp(ea, "short") : l == 3000 && ea[0] == 'L')) { printf("n %lu length %lu\n", n, (unsigned long)l); CHECK(!"one of both values"); break; }
     }
-    /* a buffer that only the short value fits: that value or an error */
-    BOOL (WINAPI *user)(HANDLE, const WCHAR *, WCHAR *, DWORD) = (void *)GetProcAddress(LoadLibraryA("userenv.dll"), "ExpandEnvironmentStringsForUserW");
+    /* a buffer that only the short value fits: that value or the full required length */
     static WCHAR ew[1000];
-    CHECK(user); if (!user) return;
     RACE(variable, 300) {
-        if (!user(NULL, L"%TT_RT%", ew, 1000)) { if (GetLastError() != ERROR_INSUFFICIENT_BUFFER) { CHECK(!"ERROR_INSUFFICIENT_BUFFER"); break; } }
-        else if (wcscmp(ew, L"short")) { CHECK(!"the short value"); break; }
+        DWORD n = ExpandEnvironmentStringsW(L"%TT_RT%", ew, 1000);
+        if (!n) { CHECK(!"ExpandEnvironmentStringsW failed"); break; }
+        if (n <= 1000 ? (n != 6 || wcscmp(ew, L"short")) : n != 3001) { printf("n %lu\n", n); CHECK(!"the short value or long length"); break; }
     }
-    CHECK(user(NULL, L"%TT_RT%", ew, 1000) && !wcscmp(ew, L"short"));
+    CHECK(ExpandEnvironmentStringsW(L"%TT_RT%", ew, 1000) == 6 && !wcscmp(ew, L"short"));
+    /* ExpandEnvironmentStringsForUserW expands against CreateEnvironmentBlock(token, FALSE) (Win11 26100 S125-RP-05):
+     * process-only vars stay literal with ERROR_ENVVAR_NOT_FOUND; undersized buffer fails with ERROR_INSUFFICIENT_BUFFER */
+    BOOL (WINAPI *user)(HANDLE, const WCHAR *, WCHAR *, DWORD) = (void *)GetProcAddress(LoadLibraryA("userenv.dll"), "ExpandEnvironmentStringsForUserW");
+    CHECK(user); if (!user) return;
+    SetLastError(0);
+    CHECK(user(NULL, L"%TT_RT%", ew, 1000) && !wcscmp(ew, L"%TT_RT%") && GetLastError() == ERROR_ENVVAR_NOT_FOUND);
+    SetLastError(0);
+    CHECK(!user(NULL, L"%SystemRoot%", ew, 4) && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
 }
 
 /* a string that never has the same length twice: the call ends all the same */

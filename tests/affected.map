@@ -17028,3 +17028,8 @@ src/credman.cpp                      ^test_h20_s5_cry_p2_1440\b
 src/dhcpcsvc.cpp                     ^test_h20_s5_cry_p2_1440\b
 src/wevtapi.cpp                      ^test_h20_s5_cry_p2_1440\b
 tests/test_h20_s5_cry_p2_1440.c      ^test_h20_s5_cry_p2_1440\b
+# Sweep-125 Wave 5 (S125-OPEN-2/9/18/23 + avifil32 RIFF 256-stream bound)
+src/kernel32_ext.cpp                 ^test_s125_w5_k32e_dpi_1440\b
+src/user32_display.cpp               ^test_s125_w5_k32e_dpi_1440\b
+src/avifil32.cpp                     ^test_s125_w5_k32e_dpi_1440\b
+tests/test_s125_w5_k32e_dpi_1440.c   ^test_s125_w5_k32e_dpi_1440\b

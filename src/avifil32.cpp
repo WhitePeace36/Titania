@@ -6514,7 +6514,7 @@ static HRESULT avi_save_vw_core(const WCHAR *szFile, GUID *pclsidHandler, AVISAV
 static HRESULT WINAPI tt_AVISaveVW(const WCHAR *szFile, GUID *pclsidHandler, AVISAVECALLBACK_ lpfnCallback,
                                    int nStreams, IAVIStream_ **ppavi, AVICOMPRESSOPTIONS_ **plpOptions)
 {
-    if (nStreams < 0)
+    if (nStreams < 0 || (size_t)nStreams > AVI_RIFF_MAX_STREAMS)
         return AVIERR_INTERNAL_;
     if (pclsidHandler && !avi_clsid_is_known_file(pclsidHandler)) {
         tt_set_last_error(0x36b7u);
@@ -6547,7 +6547,7 @@ static HRESULT WINAPI tt_AVISaveVW(const WCHAR *szFile, GUID *pclsidHandler, AVI
 static HRESULT WINAPI tt_AVISaveVA(const char *szFile, GUID *pclsidHandler, AVISAVECALLBACK_ lpfnCallback,
                                    int nStreams, IAVIStream_ **ppavi, AVICOMPRESSOPTIONS_ **plpOptions)
 {
-    if (nStreams < 0)
+    if (nStreams < 0 || (size_t)nStreams > AVI_RIFF_MAX_STREAMS)
         return AVIERR_INTERNAL_;
     if (pclsidHandler && !avi_clsid_is_known_file(pclsidHandler)) {
         tt_set_last_error(0x36b7u);
@@ -6571,6 +6571,8 @@ static HRESULT WINAPI tt_AVISaveVA(const char *szFile, GUID *pclsidHandler, AVIS
 static HRESULT CDECL tt_AVISaveW(const WCHAR *szFile, GUID *pclsidHandler, AVISAVECALLBACK_ lpfnCallback,
                                  int nStreams, IAVIStream_ *pavi, AVICOMPRESSOPTIONS_ *lpOptions, ...)
 {
+    if (nStreams < 0 || (size_t)nStreams > AVI_RIFF_MAX_STREAMS)
+        return AVIERR_INTERNAL_;
     size_t flen = 0;
     if (!szFile || !tt_safe_cwcsnlen(szFile, 32768, &flen) || flen == 0 || nStreams <= 0)
         return AVIERR_BADPARAM_;
@@ -6601,6 +6603,8 @@ static HRESULT CDECL tt_AVISaveW(const WCHAR *szFile, GUID *pclsidHandler, AVISA
 static HRESULT CDECL tt_AVISaveA(const char *szFile, GUID *pclsidHandler, AVISAVECALLBACK_ lpfnCallback,
                                  int nStreams, IAVIStream_ *pavi, AVICOMPRESSOPTIONS_ *lpOptions, ...)
 {
+    if (nStreams < 0 || (size_t)nStreams > AVI_RIFF_MAX_STREAMS)
+        return AVIERR_INTERNAL_;
     size_t flen = 0;
     if (!szFile || !tt_safe_cstrnlen(szFile, 32768, &flen) || flen == 0 || nStreams <= 0)
         return AVIERR_BADPARAM_;

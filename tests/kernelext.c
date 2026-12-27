@@ -3676,20 +3676,27 @@ static void test_expand_for_user(void)
     fa_t fa = ue ? (fa_t)GetProcAddress(ue, "ExpandEnvironmentStringsForUserA") : NULL;
     if (!fw || !fa) { printf("FAIL ExpandEnvironmentStringsForUser missing\n"); fails++; return; }
     SetEnvironmentVariableW(L"TTXENV", L"abc");
-    WCHAR w[64]; char a[64];
-    CHECK(fw(NULL, L"x%TTXENV%y", w, 64) && !wcscmp(w, L"xabcy"));
-    CHECK(fw(NULL, L"%TTXNOSUCH%", w, 64) && !wcscmp(w, L"%TTXNOSUCH%"));   /* unknown names stay */
+    WCHAR w[MAX_PATH]; char a[MAX_PATH];
+    /* Win11 26100 (S125-RP-05): expands against CreateEnvironmentBlock(token, FALSE); process-only vars stay literal */
     SetLastError(0xdeadbeef);
-    CHECK(!fw(NULL, L"x%TTXENV%y", w, 5) && GetLastError() == ERROR_INSUFFICIENT_BUFFER);   /* 6 with the NUL */
-    CHECK(fw(NULL, L"x%TTXENV%y", w, 6) && !wcscmp(w, L"xabcy"));
+    CHECK(fw(NULL, L"x%TTXENV%y", w, MAX_PATH) && !wcscmp(w, L"x%TTXENV%y") && GetLastError() == ERROR_ENVVAR_NOT_FOUND);
     SetLastError(0xdeadbeef);
-    CHECK(!fw(NULL, NULL, w, 64) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(fw(NULL, L"%SystemRoot%", w, MAX_PATH) && w[0] && w[0] != L'%' && GetLastError() == ERROR_ENVVAR_NOT_FOUND);
+    CHECK(fw(NULL, L"%TTXNOSUCH%", w, MAX_PATH) && !wcscmp(w, L"%TTXNOSUCH%"));   /* unknown names stay */
     SetLastError(0xdeadbeef);
-    CHECK(!fw(NULL, L"x", NULL, 64) && GetLastError() == ERROR_INVALID_PARAMETER);
-    CHECK(fa(NULL, "x%TTXENV%y", a, 64) && !strcmp(a, "xabcy"));
+    CHECK(!fw(NULL, L"xabcy", w, 5) && GetLastError() == ERROR_INSUFFICIENT_BUFFER);   /* 6 with the NUL */
+    CHECK(fw(NULL, L"xabcy", w, 6) && !wcscmp(w, L"xabcy"));
     SetLastError(0xdeadbeef);
-    CHECK(!fa(NULL, "x%TTXENV%y", a, 5) && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
-    CHECK(fa(NULL, "x%TTXENV%y", a, 6) && !strcmp(a, "xabcy"));
+    CHECK(!fw(NULL, NULL, w, MAX_PATH) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(!fw(NULL, L"x", NULL, MAX_PATH) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(fa(NULL, "x%TTXENV%y", a, MAX_PATH) && !strcmp(a, "x%TTXENV%y") && GetLastError() == ERROR_ENVVAR_NOT_FOUND);
+    SetLastError(0xdeadbeef);
+    CHECK(fa(NULL, "%SystemRoot%", a, MAX_PATH) && a[0] && a[0] != '%' && GetLastError() == ERROR_ENVVAR_NOT_FOUND);
+    SetLastError(0xdeadbeef);
+    CHECK(!fa(NULL, "xabcy", a, 5) && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
+    CHECK(fa(NULL, "xabcy", a, 6) && !strcmp(a, "xabcy"));
     SetEnvironmentVariableW(L"TTXENV", NULL);
 }
 

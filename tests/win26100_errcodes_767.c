@@ -1082,11 +1082,14 @@ static void test_group6_winrt(void)
             DQOpts bad = { 0, 1, 0 };
             void *ctrl = NULL;
             CHECK(pCDQC(bad, &ctrl) == HR_INVALIDARG, "CDQC(dwSize=0) -> E_INVALIDARG");
-            DQOpts good = { sizeof(DQOpts), 1 /* DQTYPE_THREAD_DEDICATED */, 0 /* DQTAT_COM_NONE */ };
+            DQOpts good = { sizeof(DQOpts), 1 /* DQTYPE_THREAD_DEDICATED */, 2 /* DQTAT_COM_STA */ };
             CHECK(pCDQC(good, NULL) == HR_POINTER, "CDQC(NULL out) -> E_POINTER");
             DQOpts bad_tt = { sizeof(DQOpts), 99, 0 };
             ctrl = NULL;
             CHECK(pCDQC(bad_tt, &ctrl) == HR_INVALIDARG, "CDQC(bad threadType) -> E_INVALIDARG");
+            DQOpts bad_at = { sizeof(DQOpts), 1, 0 };
+            ctrl = NULL;
+            CHECK(pCDQC(bad_at, &ctrl) == HR_INVALIDARG, "CDQC(dedicated+DQTAT_COM_NONE) -> E_INVALIDARG");
 
             ctrl = NULL;
             if (pCDQC(good, &ctrl) == HR_OK && ctrl) {

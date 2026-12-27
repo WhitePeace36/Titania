@@ -99,6 +99,9 @@ int put_wide(const WCHAR *s, size_t n, WCHAR *buf, int len)
 static WINAPI int tt_MulDiv(int a, int b, int c)
 {
     if (!c) return -1;
+#ifndef __x86_64__
+    if (c == INT32_MIN) return -1;
+#endif
     int64_t p = (int64_t)a * b;
     bool neg = (p < 0) != (c < 0);
     uint64_t up = p < 0 ? (uint64_t)-p : (uint64_t)p;
@@ -107,7 +110,7 @@ static WINAPI int tt_MulDiv(int a, int b, int c)
     if ((uint32_t)(num >> 32) >= uc) return -1;
     uint32_t rem;
     uint32_t q = (uint32_t)tt_div64_32(num, uc, &rem);
-    if (q > (uint32_t)INT32_MAX + (neg ? 1u : 0u)) return -1;
+    if (q > (uint32_t)INT32_MAX) return -1;
     return neg ? (int)(0u - q) : (int)q;
 }
 static WINAPI __attribute__((noinline, cold)) void get_thread_stack_limits_slow(ULONG_PTR *low, ULONG_PTR *high)
@@ -2019,7 +2022,7 @@ static WINAPI BOOL tt_Module32NextW(HANDLE h, MODULEENTRY32W_ *me)
     tt::Ref r; snapshot *s = snap(h, r);
     if (!s) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
     if (!me) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    if (me->dwSize < sizeof *me) return set_error_ret(ERROR_BAD_LENGTH, FALSE);
+    if (me->dwSize != sizeof *me) return set_error_ret(ERROR_BAD_LENGTH, FALSE);
     if (s->mi >= s->nmods) return set_error_ret(ERROR_NO_MORE_FILES, FALSE);
     *me = s->mods[s->mi++];
     return TRUE;
@@ -2030,7 +2033,7 @@ static WINAPI BOOL tt_Module32Next(HANDLE h, MODULEENTRY32_ *me)
     tt::Ref r; snapshot *s = snap(h, r);
     if (!s) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
     if (!me) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    if (me->dwSize < sizeof *me) return set_error_ret(ERROR_BAD_LENGTH, FALSE);
+    if (me->dwSize != sizeof *me) return set_error_ret(ERROR_BAD_LENGTH, FALSE);
     MODULEENTRY32W_ w; w.dwSize = sizeof w;
     if (!tt_Module32NextW(h, &w)) return FALSE;
     memcpy(me, &w, offsetof(MODULEENTRY32W_, szModule)); me->dwSize = sizeof *me;
@@ -2044,7 +2047,7 @@ static WINAPI BOOL tt_Thread32Next(HANDLE h, THREADENTRY32_ *te)
     tt::Ref r; snapshot *s = snap(h, r);
     if (!s) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
     if (!te) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    if (te->dwSize < sizeof *te) return set_error_ret(ERROR_BAD_LENGTH, FALSE);
+    if (te->dwSize != sizeof *te) return set_error_ret(ERROR_BAD_LENGTH, FALSE);
     if (s->ti >= s->nthreads) return set_error_ret(ERROR_NO_MORE_FILES, FALSE);
     *te = s->threads[s->ti++];
     return TRUE;
@@ -2056,7 +2059,7 @@ static WINAPI BOOL tt_Heap32ListNext(HANDLE h, HEAPLIST32_ *hl)
     tt::Ref r; snapshot *s = snap(h, r);
     if (!s) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
     if (!hl) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    if (hl->dwSize < sizeof *hl) return set_error_ret(ERROR_BAD_LENGTH, FALSE);
+    if (hl->dwSize != sizeof *hl) return set_error_ret(ERROR_BAD_LENGTH, FALSE);
     if (s->hi >= s->nheaps) return set_error_ret(ERROR_NO_MORE_FILES, FALSE);
     *hl = s->heaps[s->hi++];
     return TRUE;
@@ -5089,21 +5092,26 @@ static WINAPI HANDLE tt_CreateMemoryResourceNotification(int type)
     if (type != 0 && type != 1) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     tt_object *o = mem_event_get(type);
     HANDLE h = NULL;
-    if (o && !(h = tt_handle_alloc_access(o, 0x001F0003u | 0x00800000u))) tt_object_release(o);   /* (as CreateEvent) */
+    /* SYNCHRONIZE | READ_CONTROL | EVENT_QUERY_STATE (no EVENT_MODIFY_STATE: SetEvent fails with ERROR_ACCESS_DENIED) */
+    if (o && !(h = tt_handle_alloc_access(o, 0x00120001u | 0x00800000u))) tt_object_release(o);
     if (!h) tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
     return h;
 }
 static WINAPI BOOL tt_QueryMemoryResourceNotification(HANDLE h, BOOL *state)
 {
-    if (!h || !state) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (!h || h == INVALID_HANDLE_VALUE || !state) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (!tt_mem_writable(state, sizeof(*state))) return set_error_ret(ERROR_NOACCESS, FALSE);
     if (tt::Ref o = tt::handle(h, TT_OBJ_EVENT))
-        for (int t = 0; t < 2; t++) if (o.get() == __atomic_load_n(&mem_event[t], __ATOMIC_ACQUIRE)) { *state = memory_state() == t; return TRUE; }
+        for (int t = 0; t < 2; t++) if (o.get() == __atomic_load_n(&mem_event[t], __ATOMIC_ACQUIRE)) {
+            BOOL v = memory_state() == t;
+            return tt_poke_copy(state, &v, sizeof v) ? TRUE : set_error_ret(ERROR_NOACCESS, FALSE);
+        }
     typedef DWORD (WINAPI *wfso_t)(HANDLE, DWORD);
     static void *w_slot_; wfso_t const w = (wfso_t)tt_cached_builtin(&w_slot_, "kernel32", "WaitForSingleObject");
     const DWORD r = w(h, 0);   /* (another process's object) */
     if (r == 0xFFFFFFFFu) return FALSE;
-    *state = r == 0;
-    return TRUE;
+    BOOL v = r == 0;
+    return tt_poke_copy(state, &v, sizeof v) ? TRUE : set_error_ret(ERROR_NOACCESS, FALSE);
 }
 
 /* ------------------------------------------------------------------ extended processor state (XState) */
@@ -6073,37 +6081,131 @@ static WINAPI BOOL tt_DestroyEnvironmentBlock(void *env)
     tt_heap_free(env);
     return TRUE;
 }
-/* ExpandEnvironmentStringsForUser: %VAR% expanded against the user's environment, which is the environment
- * CreateEnvironmentBlock gives (one user per prefix); TRUE when it fits dst (dwSize characters with the NUL),
- * else ERROR_INSUFFICIENT_BUFFER. EdgeUpdate's downloader delay-loads the W function. */
+/* ExpandEnvironmentStringsForUser: %VAR% expanded against CreateEnvironmentBlock(token, FALSE)
+ * (user/system block only — process-local vars stay literal and LastError stays ERROR_ENVVAR_NOT_FOUND). */
+static int snapshot_guest_str(const void *src, size_t unit, tt::TryBuf &out)   /* 0=ok, 1=fault, 2=oom */
+{
+    constexpr size_t CHUNK_UNITS = 32768u;   /* <= 64 KiB heap chunk, zero artificial length cap */
+    void *tmp = malloc(CHUNK_UNITS * unit);
+    if (!tmp) return 2;
+    size_t off = 0;
+    int rc = 0;
+    for (;;) {
+        size_t n = 0;
+        if (!tt_safe_strnlen((const char *)src + off * unit, unit, CHUNK_UNITS, &n)) { rc = 1; break; }
+        bool ended = n < CHUNK_UNITS;
+        if (n) {
+            if (!tt_peek_copy(tmp, (const char *)src + off * unit, n * unit)) { rc = 1; break; }
+            if (unit == 1) {
+                if (const void *z = memchr(tmp, 0, n)) { n = (size_t)((const char *)z - (const char *)tmp); ended = true; }
+            } else {
+                const WCHAR *w = (const WCHAR *)tmp;
+                for (size_t i = 0; i < n; i++) if (!w[i]) { n = i; ended = true; break; }
+            }
+            if (n && !out.append(tmp, n * unit)) { rc = 2; break; }
+        }
+        if (ended) break;
+        off += n;
+    }
+    free(tmp);
+    return rc;
+}
+static bool expand_env_block_w(const WCHAR *env, const WCHAR *src, size_t n, tt::TryBuf &out)
+{
+    auto eq_ci = [](const WCHAR *a, const WCHAR *b, size_t k) {
+        for (size_t i = 0; i < k; i++) if (tt_upcase16(a[i]) != tt_upcase16(b[i])) return false;
+        return true;
+    };
+    auto find_var = [&](const WCHAR *name, size_t nl, const WCHAR **val, size_t *vl) -> bool {
+        if (!env || !nl) return false;
+        for (const WCHAR *p = env; *p; ) {
+            size_t len = tt_wcslen(p);
+            if (len > nl && p[nl] == '=' && eq_ci(p, name, nl)) {
+                *val = p + nl + 1;
+                *vl = len - nl - 1;
+                return true;
+            }
+            p += len + 1;
+        }
+        return false;
+    };
+    for (size_t i = 0; i < n; ) {
+        size_t j = i + 1;
+        if (src[i] != '%') {
+            while (j < n && src[j] != '%') j++;
+            if (!out.append(src + i, (j - i) * sizeof(WCHAR))) return false;
+            i = j;
+            continue;
+        }
+        while (j < n && src[j] != '%') j++;
+        if (j >= n) {
+            if (!out.append(src + i, (n - i) * sizeof(WCHAR))) return false;
+            break;
+        }
+        const WCHAR *val = nullptr; size_t vl = 0;
+        if (j > i + 1 && find_var(src + i + 1, j - i - 1, &val, &vl)) {
+            if (!out.append(val, vl * sizeof(WCHAR))) return false;
+            i = j + 1;
+            continue;
+        }
+        if (!out.append(src + i, (j - i) * sizeof(WCHAR))) return false;
+        i = j;   /* keep "%name"; the closing % may open the next variable */
+    }
+    static const WCHAR nul = 0;
+    return out.append(&nul, sizeof(WCHAR));
+}
 static WINAPI BOOL tt_ExpandEnvironmentStringsForUserW(HANDLE token, const WCHAR *src, WCHAR *dst, DWORD size)
 {
     if (!src || !dst) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    if (!userenv_token_ok(token)) return FALSE;
-    typedef DWORD (WINAPI *exp_t)(const WCHAR *, WCHAR *, DWORD);
-    static void *ex_slot_; exp_t const ex = (exp_t)tt_cached_builtin(&ex_slot_, "kernel32", "ExpandEnvironmentStringsW");
-    DWORD need = ex(src, NULL, 0);
-    if (!need) return FALSE;
-    if (need > size) return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE);
-    need = ex(src, dst, size);   /* (a variable may have got longer since) */
-    if (need > size) return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE);
-    return need ? TRUE : FALSE;
+    void *env = nullptr;
+    if (!tt_CreateEnvironmentBlock(&env, token, FALSE)) return FALSE;
+    tt::TryBuf in_buf, out_buf;
+    int rc = snapshot_guest_str(src, sizeof(WCHAR), in_buf);
+    if (rc) {
+        tt_DestroyEnvironmentBlock(env);
+        return set_error_ret(rc == 1 ? ERROR_NOACCESS : ERROR_NOT_ENOUGH_MEMORY, FALSE);
+    }
+    bool ok = expand_env_block_w((const WCHAR *)env, (const WCHAR *)in_buf.data(), in_buf.size() / sizeof(WCHAR), out_buf);
+    tt_DestroyEnvironmentBlock(env);
+    if (!ok) return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, FALSE);
+    if (out_buf.size() / sizeof(WCHAR) > (size_t)size) return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE);
+    if (!tt_poke_copy(dst, out_buf.data(), out_buf.size())) return set_error_ret(ERROR_NOACCESS, FALSE);
+    return TRUE;
 }
 static WINAPI BOOL tt_ExpandEnvironmentStringsForUserA(HANDLE token, const char *src, char *dst, DWORD size)
 {
     if (!src || !dst) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    if (!userenv_token_ok(token)) return FALSE;
-    typedef DWORD (WINAPI *exp_t)(const char *, char *, DWORD);
-    static void *ex_slot_; exp_t const ex = (exp_t)tt_cached_builtin(&ex_slot_, "kernel32", "ExpandEnvironmentStringsA");
-    DWORD need = ex(src, NULL, 0);   /* the A function counts one more than it needs */
-    if (!need) return FALSE;
-    if (need - 1 > size) return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE);
-    std::vector<char> tmp(need);
-    if (ex(src, tmp.data(), need) > need) return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE);   /* (longer since) */
-    size_t n = strlen(tmp.data());
-    if (n + 1 > size) return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE);
-    memcpy(dst, tmp.data(), n + 1);
-    return TRUE;
+    void *env = nullptr;
+    if (!tt_CreateEnvironmentBlock(&env, token, FALSE)) return FALSE;
+    tt::TryBuf in_buf, out_buf;
+    int rc = snapshot_guest_str(src, 1, in_buf);
+    if (rc) {
+        tt_DestroyEnvironmentBlock(env);
+        return set_error_ret(rc == 1 ? ERROR_NOACCESS : ERROR_NOT_ENOUGH_MEMORY, FALSE);
+    }
+    static const char nul = 0;
+    if (in_buf.size() > (size_t)INT_MAX || !in_buf.append(&nul, 1)) {
+        tt_DestroyEnvironmentBlock(env);
+        return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, FALSE);
+    }
+    WCHAR *wsrc = tt_acp2w(in_buf.data(), (int)(in_buf.size() - 1));
+    if (!wsrc) {
+        tt_DestroyEnvironmentBlock(env);
+        return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, FALSE);
+    }
+    bool ok = expand_env_block_w((const WCHAR *)env, wsrc, tt_wcslen(wsrc), out_buf);
+    free(wsrc);
+    tt_DestroyEnvironmentBlock(env);
+    if (!ok) return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, FALSE);
+    size_t wchars = out_buf.size() / sizeof(WCHAR) - 1;
+    if (wchars > (size_t)INT_MAX) return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, FALSE);
+    char *aout = tt_w2acp((const WCHAR *)out_buf.data(), (int)wchars);
+    if (!aout) return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, FALSE);
+    size_t alen = strlen(aout);
+    if (alen + 1 > (size_t)size) { free(aout); return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE); }
+    bool copied = tt_poke_copy(dst, aout, alen + 1);
+    free(aout);
+    return copied ? TRUE : set_error_ret(ERROR_NOACCESS, FALSE);
 }
 /* userenv's policy functions are kernelbase's *Internal ones (kernelbase_state_ext.cpp), as on Windows: one critical
  * policy section per side (machine/user) that really excludes, one GPO list allocator, one force-sync state */

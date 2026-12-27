@@ -6,8 +6,9 @@
  *      - array_window() bounds CAPS_HAS_MORE walk at end of caps so a trailing CAPS_HAS_MORE button
  *        array entry abutting PAGE_NOACCESS does not OOB-read/crash in HidP_GetUsages/SetUsages/GetData.
  *   2. DirectInput8 hardening:
- *      - SetDataFormat caps dwDataSize <= 1 MiB & dwNumObjs <= 65536 (DIERR_INVALIDPARAM, no abort)
- *        and rejects PAGE_NOACCESS pointers without leaking dv->lock.
+ *      - SetDataFormat imposes no artificial dwDataSize/dwNumObjs caps: rejects unaligned dwDataSize,
+ *        accepts valid >1 MiB formats, uses fallible allocation (E_OUTOFMEMORY without abort), and
+ *        range-probes rgodf / PAGE_NOACCESS pointers cleanly without leaking dv->lock.
  *      - GetProperty / SetProperty (including unterminated DIPROP_INSTANCENAME abutting PAGE_NOACCESS)
  *        and GetDeviceState / GetDeviceData handle bad pointers without leaking dv->lock; verified
  *        via cross-thread post-fault liveness.
@@ -315,15 +316,38 @@ static void test_dinput(void *noaccess, void *readonly)
     CHECK(SUCCEEDED(hr) && dev != NULL, "CreateDevice kbd hr=0x%08lx", (unsigned long)hr);
     if (!dev) { com_release(di); return; }
 
-    /* 2a. SetDataFormat huge dwDataSize & dwNumObjs rejected cleanly without abort */
+    /* 2a. SetDataFormat unaligned dwDataSize, valid >1 MiB format, fallible alloc & rgodf range-probe */
     W997_DIOBJECTDATAFORMAT one_obj = { NULL, 0, W997_DIDFT_BUTTON | 0x00FFFF00u | W997_DIDFT_OPTIONAL, 0 };
-    W997_DIDATAFORMAT huge_sz = { sizeof(W997_DIDATAFORMAT), sizeof(W997_DIOBJECTDATAFORMAT), 0, 0x20000000u, 1, &one_obj };
-    hr = COM_FN(fn_Dev_SetFmt, dev, 11)(dev, &huge_sz);
-    CHECK(hr == E_INVALIDARG, "SetDataFormat huge dwDataSize -> 0x%08lx", (unsigned long)hr);
+    W997_DIDATAFORMAT unaligned_sz = { sizeof(W997_DIDATAFORMAT), sizeof(W997_DIOBJECTDATAFORMAT), 0, 257u, 1, &one_obj };
+    hr = COM_FN(fn_Dev_SetFmt, dev, 11)(dev, &unaligned_sz);
+    CHECK(hr == E_INVALIDARG, "SetDataFormat unaligned dwDataSize -> 0x%08lx", (unsigned long)hr);
 
-    W997_DIDATAFORMAT huge_cnt = { sizeof(W997_DIDATAFORMAT), sizeof(W997_DIOBJECTDATAFORMAT), 0, 256, 100000u, &one_obj };
-    hr = COM_FN(fn_Dev_SetFmt, dev, 11)(dev, &huge_cnt);
-    CHECK(hr == E_INVALIDARG, "SetDataFormat huge dwNumObjs -> 0x%08lx", (unsigned long)hr);
+    W997_DIDATAFORMAT big_ok_sz = { sizeof(W997_DIDATAFORMAT), sizeof(W997_DIOBJECTDATAFORMAT), 0, 2u * 1024u * 1024u, 1, &one_obj };
+    hr = COM_FN(fn_Dev_SetFmt, dev, 11)(dev, &big_ok_sz);
+    CHECK(hr == S_OK, "SetDataFormat 2 MiB dwDataSize -> 0x%08lx", (unsigned long)hr);
+
+#ifndef _WIN64
+    W997_DIDATAFORMAT oom_sz = { sizeof(W997_DIDATAFORMAT), sizeof(W997_DIOBJECTDATAFORMAT), 0, 0xFFFFFFFCu, 1, &one_obj };
+    hr = COM_FN(fn_Dev_SetFmt, dev, 11)(dev, &oom_sz);
+    CHECK(hr == E_OUTOFMEMORY, "SetDataFormat 32-bit OOM dwDataSize -> 0x%08lx", (unsigned long)hr);
+#endif
+
+    void *guard_pair = VirtualAlloc(NULL, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    CHECK(guard_pair != NULL, "VirtualAlloc rgodf guard_pair");
+    if (guard_pair) {
+        DWORD oldp = 0;
+        CHECK(VirtualProtect((BYTE *)guard_pair + 4096, 4096, PAGE_NOACCESS, &oldp) != 0, "VirtualProtect PAGE_NOACCESS");
+        W997_DIOBJECTDATAFORMAT *edge_obj = (W997_DIOBJECTDATAFORMAT *)((BYTE *)guard_pair + 4096 - sizeof(W997_DIOBJECTDATAFORMAT));
+        *edge_obj = one_obj;
+        W997_DIDATAFORMAT huge_cnt = { sizeof(W997_DIDATAFORMAT), sizeof(W997_DIOBJECTDATAFORMAT), 0, 256, 100000u, edge_obj };
+        hr = COM_FN(fn_Dev_SetFmt, dev, 11)(dev, &huge_cnt);
+        CHECK(hr == E_POINTER, "SetDataFormat rgodf abutting PAGE_NOACCESS -> 0x%08lx", (unsigned long)hr);
+
+        W997_DIDATAFORMAT ovf_cnt = { sizeof(W997_DIDATAFORMAT), sizeof(W997_DIOBJECTDATAFORMAT), 0, 256, 0x40000001u, edge_obj };
+        hr = COM_FN(fn_Dev_SetFmt, dev, 11)(dev, &ovf_cnt);
+        CHECK(hr == E_POINTER, "SetDataFormat overflow dwNumObjs -> 0x%08lx", (unsigned long)hr);
+        VirtualFree(guard_pair, 0, MEM_RELEASE);
+    }
 
     hr = COM_FN(fn_Dev_SetFmt, dev, 11)(dev, (const W997_DIDATAFORMAT *)noaccess);
     CHECK(FAILED(hr), "SetDataFormat PAGE_NOACCESS -> 0x%08lx", (unsigned long)hr);
