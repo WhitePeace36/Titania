@@ -782,7 +782,7 @@ struct Stream final : IStream_ {
             return (HRESULT)0x80030009;
         }
         if (got && !tt_poke(got, (ULONG)0)) return (HRESULT)0x80030009;
-        BYTE stack_tmp[4096];
+        BYTE stack_tmp[1024];
         BYTE *heap_tmp = nullptr;
         BYTE *tmp = stack_tmp;
         ULONG r = 0;
@@ -827,7 +827,7 @@ struct Stream final : IStream_ {
             return mb->is_hglobal && pos > mb->len() && !mb->resize(pos) ? E_OUTOFMEMORY : S_OK;
         }
         if (!b || !tt_mem_readable(b, n)) return (HRESULT)0x80030009;   /* STG_E_INVALIDPOINTER */
-        tt::guest_array<BYTE, 4096> tmp(n);
+        tt::guest_array<BYTE, 1024> tmp(n);
         if (!tmp.p) return E_OUTOFMEMORY;
         if (!tmp.read(b, n)) return (HRESULT)0x80030009;
         bool is_hg = false;

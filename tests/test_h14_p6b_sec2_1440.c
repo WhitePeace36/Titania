@@ -180,15 +180,16 @@ static void test_samlib(void)
                         if (names) fnFree(names);
                         if (uses) fnFree(uses);
 
-                        /* Batch of 1200 * 65536 = ~78 MiB > 64 MiB cap must return STATUS_NO_MEMORY (0xC0000017) */
+                        /* Batch of 1200 * 65536 = ~78 MiB succeeds uncapped (91101443b removed 64 MiB SamBufBuilder cap) */
                         ULONG *rids = (ULONG *)malloc(1200 * sizeof(ULONG));
                         if (rids) {
                             for (int i = 0; i < 1200; i++) rids[i] = rid;
                             names = NULL;
                             uses = NULL;
                             st = fnLookupIds(hDom, 1200, rids, &names, &uses);
-                            CHECK(st == (LONG)0xC0000017L && names == NULL && uses == NULL,
-                                  "SamLookupIdsInDomain(1200 x 64K) expected STATUS_NO_MEMORY, got %#lx",
+                            CHECK(st == 0 && names != NULL && uses != NULL &&
+                                  names[0].Length == 32765 * 2 && names[1199].Length == 32765 * 2,
+                                  "SamLookupIdsInDomain(1200 x 64K) expected uncapped success, got %#lx",
                                   (unsigned long)st);
                             if (names) fnFree(names);
                             if (uses) fnFree(uses);

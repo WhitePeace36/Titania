@@ -421,11 +421,47 @@ static void test_s125_open20_21_compressapi(void)
     FreeLibrary(cab);
 }
 
+static void test_h20_s3_18_stream_rw(void)
+{
+    typedef IStream *(WINAPI *SHCreateMemStream_t)(const BYTE *, UINT);
+    HMODULE sh = LoadLibraryA("shlwapi.dll");
+    SHCreateMemStream_t pCreate = sh ? (SHCreateMemStream_t)(void *)GetProcAddress(sh, "SHCreateMemStream") : NULL;
+    CHECK(pCreate != NULL, "SHCreateMemStream export");
+    if (!pCreate) { if (sh) FreeLibrary(sh); return; }
+
+    static const ULONG sizes[] = { 512, 1024, 1025, 8192 };
+    BYTE *src = (BYTE *)malloc(8192);
+    BYTE *dst = (BYTE *)malloc(8192);
+    CHECK(src && dst, "malloc");
+    if (src && dst) {
+        for (ULONG i = 0; i < 8192; i++) src[i] = (BYTE)((i * 37u + 13u) & 0xFFu);
+        for (size_t k = 0; k < sizeof(sizes) / sizeof(sizes[0]); k++) {
+            ULONG sz = sizes[k];
+            IStream *st = pCreate(NULL, 0);
+            CHECK(st != NULL, "SHCreateMemStream sz=%lu", (unsigned long)sz);
+            if (!st) continue;
+            ULONG put = 0, got = 0;
+            LARGE_INTEGER zero = { { 0, 0 } };
+            memset(dst, 0xCC, sz);
+            CHECK(st->lpVtbl->Write(st, src, sz, &put) == S_OK && put == sz,
+                  "Stream::Write sz=%lu put=%lu", (unsigned long)sz, (unsigned long)put);
+            CHECK(st->lpVtbl->Seek(st, zero, STREAM_SEEK_SET, NULL) == S_OK, "Stream::Seek sz=%lu", (unsigned long)sz);
+            CHECK(st->lpVtbl->Read(st, dst, sz, &got) == S_OK && got == sz && memcmp(src, dst, sz) == 0,
+                  "Stream::Read sz=%lu got=%lu", (unsigned long)sz, (unsigned long)got);
+            st->lpVtbl->Release(st);
+        }
+    }
+    free(src);
+    free(dst);
+    FreeLibrary(sh);
+}
+
 int main(void)
 {
     test_s125_open8_fci();
     test_s125_open19_wsprintf();
     test_s125_open20_21_compressapi();
+    test_h20_s3_18_stream_rw();
     printf(g_fails ? "%d FAILED\n" : "TEST_S125_W2_SH_CAB_1440 OK\n", g_fails);
     return g_fails != 0;
 }

@@ -583,7 +583,7 @@ static void test_h7p14_lzms(void)
     CHECK(pCreateD(COMPRESS_ALGORITHM_LZMS_ | COMPRESS_RAW_, NULL, &hd) && hd);
     if (!hc || !hd) return;
 
-    /* 1. Round-trip parity on 64 KiB patterned + x86-like data at both level 0 and level 1 */
+    /* 1. Round-trip parity on 64 KiB patterned + x86-like data; Win11 26100 LZMS rejects LEVEL with ERROR_UNSUPPORTED_TYPE (1630) */
     const size_t n = 65536;
     BYTE *src = (BYTE *)malloc(n), *cmp = (BYTE *)malloc(n * 2), *dst = (BYTE *)malloc(n);
     CHECK(src && cmp && dst);
@@ -592,7 +592,9 @@ static void test_h7p14_lzms(void)
             src[i] = (i % 64 == 0) ? 0xE8 : (BYTE)((i / 3 + (i & 15)) & 0xFF);
         }
         for (DWORD lvl = 0; lvl <= 1; lvl++) {
-            CHECK(pSetInfo(hc, 2 /* COMPRESS_INFORMATION_CLASS_LEVEL */, &lvl, sizeof lvl));
+            SetLastError(0);
+            CHECK(!pSetInfo(hc, 2 /* COMPRESS_INFORMATION_CLASS_LEVEL */, &lvl, sizeof lvl) &&
+                  GetLastError() == 1630 /* ERROR_UNSUPPORTED_TYPE */);
             SIZE_T csz = 0, dsz = 0;
             CHECK(pComp(hc, src, n, cmp, n * 2, &csz) && csz > 0 && csz < n);
             memset(dst, 0, n);
@@ -612,12 +614,12 @@ static void test_h7p14_lzms(void)
     }
     free(src); free(cmp); free(dst);
 
-    /* 2. Oversize check (> COMP_MAX_IO_SIZE) fails cleanly with ERROR_NOT_ENOUGH_MEMORY */
+    /* 2. Unmapped-range check (tiny[16] with 256 MiB + 16 size) fails guest probing with ERROR_NOACCESS */
     SIZE_T dummy_out = 0;
     BYTE tiny[16] = { 0 };
     SetLastError(0);
     CHECK(!pComp(hc, tiny, (SIZE_T)(256u * 1024u * 1024u + 16u), NULL, 0, &dummy_out) &&
-          GetLastError() == ERROR_NOT_ENOUGH_MEMORY);
+          GetLastError() == ERROR_NOACCESS);
 
 #ifndef _WIN64
     /* 3. i386 VA-pressure OOM test: reserve remaining VA so tt_lzms_compress's 32 MiB internal
