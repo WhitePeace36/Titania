@@ -104,7 +104,7 @@ struct LocChunk {
 };
 LocChunk locs_head;
 LocChunk *locs_tail = &locs_head;
-std::atomic<const tt_nls_locale *> user_loc, invariant_loc, ui_loc;
+std::atomic<const tt_nls_locale *> user_loc, invariant_loc, mathan_loc, ui_loc;
 
 bool ieq(const WCHAR *a, const WCHAR *b)
 {
@@ -263,6 +263,11 @@ const tt_nls_locale *make_invariant()
     WCHAR empty[1] = { 0 };
     return add_locale("en_US_POSIX", empty, 0x7F, false, true);
 }
+const tt_nls_locale *make_invariant_mathan()
+{
+    static const WCHAR nm[] = { 'x', '-', 'i', 'v', '_', 'm', 'a', 't', 'h', 'a', 'n', 0 };
+    return add_locale("en_US_POSIX", nm, 0x0001007F, false, true);
+}
 
 const tt_nls_locale *from_icu(const char *icu, DWORD lcid_hint)
 {
@@ -349,12 +354,19 @@ const tt_nls_locale *tt_nls_invariant(void)
     if (!l) { l = make_invariant(); invariant_loc.store(l, std::memory_order_release); }
     return l;
 }
+static const tt_nls_locale *tt_nls_invariant_mathan(void)
+{
+    const tt_nls_locale *l = mathan_loc.load(std::memory_order_acquire);
+    if (!l) { l = make_invariant_mathan(); mathan_loc.store(l, std::memory_order_release); }
+    return l;
+}
 
 const tt_nls_locale *tt_nls_from_lcid(DWORD lcid)
 {
     switch (lcid) {
     case 0: case 0x400: case 0x800: case 0xC00: case 0x1400: return tt_nls_user();
     case 0x7F: return tt_nls_invariant();
+    case 0x0001007F: return tt_nls_invariant_mathan();
     case 0x1000: return nullptr;
     }
     if (lcid_cache.lcid == lcid && lcid_cache.l) return lcid_cache.l;
@@ -375,6 +387,9 @@ const tt_nls_locale *tt_nls_from_name(const WCHAR *name)
 {
     if (!name) return tt_nls_user();
     if (!name[0]) return tt_nls_invariant();
+    static const WCHAR iv_mathan[] = { 'x', '-', 'i', 'v', '_', 'm', 'a', 't', 'h', 'a', 'n', 0 };
+    static const WCHAR iv_mathan_h[] = { 'x', '-', 'i', 'v', '-', 'm', 'a', 't', 'h', 'a', 'n', 0 };
+    if (ieq(name, iv_mathan) || ieq(name, iv_mathan_h)) return tt_nls_invariant_mathan();
     static const WCHAR sysdef[] = { '!', 'x', '-', 's', 'y', 's', '-', 'd', 'e', 'f', 'a', 'u', 'l', 't', '-', 'l', 'o', 'c', 'a', 'l', 'e', 0 };
     if (ieq(name, sysdef)) return tt_nls_user();
     if (tt_nls_locale *l = lookup_name(name)) return l;
@@ -673,7 +688,10 @@ ustr cached(const tt_nls_locale *L, DWORD t)
 ustr compute(const tt_nls_locale *L, DWORD t, bool gen, bool *ok)
 {
     *ok = true;
-    if (L->invariant) if (const char16_t *v = invariant_value(t)) return v;
+    if (L->invariant) {
+        if (t == 0x5c) return ustr((const char16_t *)L->name);
+        if (const char16_t *v = invariant_value(t)) return v;
+    }
     /* a transient locale of a language ICU does not know ("xx-XX") formats dates and times like the invariant one (Win11 26100) */
     if (L->transient && (t == 0x1f || t == 0x20 || t == 0x1003 || t == 0x79 || t == 0x1006) && !known_language(L)) return invariant_value(t);
     const char *icu = L->icu;
@@ -1932,12 +1950,6 @@ static int lcmap(const tt_nls_locale *L, DWORD flags, const WCHAR *s, int sl, WC
 static const tt_nls_locale *lcid_or_fail(DWORD lcid)
 {
     const tt_nls_locale *l = tt_nls_from_lcid(lcid);
-    if (!l) tt_set_last_error(ERROR_INVALID_PARAMETER);
-    return l;
-}
-static const tt_nls_locale *name_or_fail(const WCHAR *name)
-{
-    const tt_nls_locale *l = tt_nls_from_name(name);
     if (!l) tt_set_last_error(ERROR_INVALID_PARAMETER);
     return l;
 }
@@ -3202,7 +3214,7 @@ static WINAPI BOOL tt_EnumCalendarInfoExEx(CALINFO_ENUMPROCEXEX_ p, const WCHAR 
 {
     (void)reserved;
     if (!tt_code_callable((const void *)p)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    return enum_calendar(name_or_fail(loc), calid, type, [&](WCHAR *s, DWORD c) { tt::AppCall app; return p(s, c, nullptr, lp) != 0; });
+    return enum_calendar(name_or_transient(loc), calid, type, [&](WCHAR *s, DWORD c) { tt::AppCall app; return p(s, c, nullptr, lp) != 0; });
 }
 
 typedef BOOL (WINAPI *DATEFMT_ENUMPROCW_)(WCHAR *);
@@ -3246,7 +3258,7 @@ static WINAPI BOOL tt_EnumDateFormatsExA(DATEFMT_ENUMPROCEXA_ p, DWORD lcid, DWO
 static WINAPI BOOL tt_EnumDateFormatsExEx(DATEFMT_ENUMPROCEXEX_ p, const WCHAR *loc, DWORD flags, LPARAM lp)
 {
     if (!tt_code_callable((const void *)p)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    return enum_formats(name_or_fail(loc), true, false, flags, [&](WCHAR *s) { tt::AppCall app; return p(s, CAL_GREGORIAN, lp) != 0; });
+    return enum_formats(name_or_transient(loc), true, false, flags, [&](WCHAR *s) { tt::AppCall app; return p(s, CAL_GREGORIAN, lp) != 0; });
 }
 static WINAPI BOOL tt_EnumTimeFormatsW(DATEFMT_ENUMPROCW_ p, DWORD lcid, DWORD flags)
 {
@@ -3269,7 +3281,7 @@ static WINAPI BOOL tt_EnumTimeFormatsA(DATEFMT_ENUMPROCA_ p, DWORD lcid, DWORD f
 static WINAPI BOOL tt_EnumTimeFormatsEx(TIMEFMT_ENUMPROCEX_ p, const WCHAR *loc, DWORD flags, LPARAM lp)
 {
     if (!tt_code_callable((const void *)p)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    return enum_formats(name_or_fail(loc), true, true, flags, [&](WCHAR *s) { tt::AppCall app; return p(s, lp) != 0; });
+    return enum_formats(name_or_transient(loc), true, true, flags, [&](WCHAR *s) { tt::AppCall app; return p(s, lp) != 0; });
 }
 
 static WINAPI BOOL tt_IsValidLanguageGroup(DWORD id, DWORD flags)

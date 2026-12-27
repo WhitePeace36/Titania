@@ -26,6 +26,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <openssl/bn.h>
 #include <openssl/core_names.h>
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
@@ -75,6 +76,16 @@ constexpr DWORD WA_MAX_CLIENT_DATA_LEN = 1024u * 1024u;
 constexpr DWORD WA_MAX_LIST_ITEMS = 64;
 
 constexpr LONG WA_COSE_ES256 = -7;
+constexpr LONG WA_COSE_EDDSA = -8;
+constexpr LONG WA_COSE_ES384 = -35;
+constexpr LONG WA_COSE_ES512 = -36;
+constexpr LONG WA_COSE_RS256 = -257;
+
+constexpr bool is_supported_cose_alg(LONG alg)
+{
+    return alg == WA_COSE_ES256 || alg == WA_COSE_ES384 || alg == WA_COSE_ES512 ||
+           alg == WA_COSE_RS256 || alg == WA_COSE_EDDSA;
+}
 
 constexpr DWORD WA_TRANSPORT_USB = 0x00000001u;
 constexpr DWORD WA_TRANSPORT_INTERNAL = 0x00000010u;
@@ -442,18 +453,118 @@ void cbor_tstr(std::vector<BYTE> &o, const char *s)
     o.insert(o.end(), (const BYTE *)s, (const BYTE *)s + n);
 }
 
-/* Canonical CTAP2 COSE_Key for ECDSA P-256 (ES256): {1: 2, 3: -7, -1: 1, -2: x[32], -3: y[32]} */
-std::vector<BYTE> encode_cose_p256(const BYTE x[32], const BYTE y[32])
+/* Canonical CTAP2 COSE_Key encoders (keys sorted in CTAP2 canonical order: 1, 3, -1, -2, -3) */
+std::vector<BYTE> encode_cose_ec(LONG alg, uint64_t crv, const BYTE *x, const BYTE *y, size_t coord_len)
 {
     std::vector<BYTE> o;
-    o.reserve(80);
+    o.reserve(16 + coord_len * 2);
     cbor_head(o, 5, 5);   /* map(5) */
-    cbor_uint(o, 1);  cbor_uint(o, 2);       /* kty: EC2 */
-    cbor_uint(o, 3);  cbor_nint(o, -7);      /* alg: ES256 */
-    cbor_nint(o, -1); cbor_uint(o, 1);       /* crv: P-256 */
-    cbor_nint(o, -2); cbor_bstr(o, x, 32);   /* x */
-    cbor_nint(o, -3); cbor_bstr(o, y, 32);   /* y */
+    cbor_uint(o, 1);  cbor_uint(o, 2);              /* kty: EC2 */
+    cbor_uint(o, 3);  cbor_nint(o, alg);            /* alg */
+    cbor_nint(o, -1); cbor_uint(o, crv);            /* crv */
+    cbor_nint(o, -2); cbor_bstr(o, x, coord_len);   /* x */
+    cbor_nint(o, -3); cbor_bstr(o, y, coord_len);   /* y */
     return o;
+}
+
+std::vector<BYTE> encode_cose_rsa(LONG alg, const std::vector<BYTE> &n, const std::vector<BYTE> &e)
+{
+    std::vector<BYTE> o;
+    o.reserve(16 + n.size() + e.size());
+    cbor_head(o, 5, 4);   /* map(4) */
+    cbor_uint(o, 1);  cbor_uint(o, 3);                          /* kty: RSA */
+    cbor_uint(o, 3);  cbor_nint(o, alg);                        /* alg */
+    cbor_nint(o, -1); cbor_bstr(o, n.data(), n.size());         /* n */
+    cbor_nint(o, -2); cbor_bstr(o, e.data(), e.size());         /* e */
+    return o;
+}
+
+std::vector<BYTE> encode_cose_okp(LONG alg, uint64_t crv, const BYTE *x, size_t x_len)
+{
+    std::vector<BYTE> o;
+    o.reserve(16 + x_len);
+    cbor_head(o, 5, 4);   /* map(4) */
+    cbor_uint(o, 1);  cbor_uint(o, 1);          /* kty: OKP */
+    cbor_uint(o, 3);  cbor_nint(o, alg);        /* alg */
+    cbor_nint(o, -1); cbor_uint(o, crv);        /* crv */
+    cbor_nint(o, -2); cbor_bstr(o, x, x_len);   /* x */
+    return o;
+}
+
+bool keygen_and_cose(LONG alg, std::vector<BYTE> &cose_out, std::vector<BYTE> &pkcs8_out)
+{
+    cose_out.clear();
+    pkcs8_out.clear();
+    EVP_PKEY *pkey = nullptr;
+    switch (alg) {
+    case WA_COSE_ES256: pkey = EVP_PKEY_Q_keygen(nullptr, nullptr, "EC", "P-256"); break;
+    case WA_COSE_ES384: pkey = EVP_PKEY_Q_keygen(nullptr, nullptr, "EC", "P-384"); break;
+    case WA_COSE_ES512: pkey = EVP_PKEY_Q_keygen(nullptr, nullptr, "EC", "P-521"); break;
+    case WA_COSE_RS256: pkey = EVP_PKEY_Q_keygen(nullptr, nullptr, "RSA", (size_t)2048); break;
+    case WA_COSE_EDDSA: pkey = EVP_PKEY_Q_keygen(nullptr, nullptr, "ED25519"); break;
+    default: return false;
+    }
+    if (!pkey) return false;
+
+    bool ok = false;
+    if (alg == WA_COSE_ES256 || alg == WA_COSE_ES384 || alg == WA_COSE_ES512) {
+        size_t coord = (alg == WA_COSE_ES256) ? 32 : (alg == WA_COSE_ES384) ? 48 : 66;
+        uint64_t crv = (alg == WA_COSE_ES256) ? 1 : (alg == WA_COSE_ES384) ? 2 : 3;
+        BYTE pub[133] = {};
+        size_t pub_len = sizeof pub;
+        if (EVP_PKEY_get_octet_string_param(pkey, OSSL_PKEY_PARAM_PUB_KEY, pub, sizeof pub, &pub_len) == 1 &&
+            pub_len == 1 + coord * 2 && pub[0] == 0x04) {
+            cose_out = encode_cose_ec(alg, crv, pub + 1, pub + 1 + coord, coord);
+            ok = true;
+        }
+    } else if (alg == WA_COSE_RS256) {
+        BIGNUM *bn_n = nullptr, *bn_e = nullptr;
+        if (EVP_PKEY_get_bn_param(pkey, OSSL_PKEY_PARAM_RSA_N, &bn_n) == 1 &&
+            EVP_PKEY_get_bn_param(pkey, OSSL_PKEY_PARAM_RSA_E, &bn_e) == 1 && bn_n && bn_e) {
+            int nl = BN_num_bytes(bn_n), el = BN_num_bytes(bn_e);
+            if (nl > 0 && el > 0) {
+                std::vector<BYTE> n_b((size_t)nl), e_b((size_t)el);
+                BN_bn2bin(bn_n, n_b.data());
+                BN_bn2bin(bn_e, e_b.data());
+                cose_out = encode_cose_rsa(alg, n_b, e_b);
+                ok = true;
+            }
+        }
+        BN_free(bn_n);
+        BN_free(bn_e);
+    } else if (alg == WA_COSE_EDDSA) {
+        BYTE pub[32] = {};
+        size_t pub_len = sizeof pub;
+        if (EVP_PKEY_get_octet_string_param(pkey, OSSL_PKEY_PARAM_PUB_KEY, pub, sizeof pub, &pub_len) == 1 &&
+            pub_len == 32) {
+            cose_out = encode_cose_okp(alg, 6 /* Ed25519 */, pub, 32);
+            ok = true;
+        }
+    }
+
+    if (ok) {
+        PKCS8_PRIV_KEY_INFO *p8 = EVP_PKEY2PKCS8(pkey);
+        if (p8) {
+            int dlen = i2d_PKCS8_PRIV_KEY_INFO(p8, nullptr);
+            if (dlen > 0) {
+                pkcs8_out.resize((size_t)dlen);
+                unsigned char *dp = pkcs8_out.data();
+                if (i2d_PKCS8_PRIV_KEY_INFO(p8, &dp) != dlen) ok = false;
+            } else {
+                ok = false;
+            }
+            PKCS8_PRIV_KEY_INFO_free(p8);
+        } else {
+            ok = false;
+        }
+    }
+    EVP_PKEY_free(pkey);
+    if (!ok) {
+        if (!pkcs8_out.empty()) OPENSSL_cleanse(pkcs8_out.data(), pkcs8_out.size());
+        pkcs8_out.clear();
+        cose_out.clear();
+    }
+    return ok;
 }
 
 /* Canonical CBOR attestationObject: {"fmt": "none", "attStmt": {}, "authData": bstr(authData)} */
@@ -565,7 +676,6 @@ bool vault_load(const std::string &path, std::vector<stored_cred> &out)
     if (!tt_dpapi_open(enc.data() + 4, enc.size() - 4, plain, kVaultMagic, 4)) return false;
     buf_rd rd{ plain.data(), plain.size() };
     uint32_t cnt = rd.u32();
-    if (cnt > 1024) { OPENSSL_cleanse(plain.data(), plain.size()); return false; }
     for (uint32_t i = 0; i < cnt && rd.ok; i++) {
         stored_cred c;
         c.cred_id = rd.bytes(WA_MAX_CRED_ID_LEN);
@@ -575,7 +685,7 @@ bool vault_load(const std::string &path, std::vector<stored_cred> &out)
         c.user_name = rd.u16s(512);
         c.user_display = rd.u16s(512);
         c.sign_count = rd.u32();
-        c.pkcs8_der = rd.bytes(4096);
+        c.pkcs8_der = rd.bytes(65536);
         c.rp_id_lower = tt_ascii_lower_str(tt_u16_to_utf8(c.rp_id.data(), c.rp_id.size()));
         if (rd.ok) out.push_back(std::move(c));
         else cleanse_cred(c);
@@ -831,7 +941,7 @@ static WINAPI DWORD tt_WebAuthNGetApiVersionNumber(void)
 
 static WINAPI HRESULT tt_WebAuthNIsUserVerifyingPlatformAuthenticatorAvailable(BOOL *pbAvailable)
 {
-    if (!pbAvailable) return HR_E_INVALIDARG_;
+    if (!pbAvailable) return HR_OK_; /* Win11 26100 (S144-OPEN-3 / S144-RP-18): NULL returns S_OK */
     if (!tt_mem_writable(pbAvailable, sizeof(BOOL))) return HR_NOACCESS_;
     *pbAvailable = platform_auth_enabled() ? TRUE : FALSE;
     return HR_OK_;
@@ -990,7 +1100,7 @@ static WINAPI HRESULT tt_WebAuthNAuthenticatorMakeCredential(
         return HR_E_INVALIDARG_;
     if (!tt_mem_readable(params.pCredentialParameters, (size_t)params.cCredentialParameters * sizeof(WA_COSE_PARAM)))
         return HR_NOACCESS_;
-    bool want_es256 = false;
+    LONG chosen_alg = 0;
     for (DWORD i = 0; i < params.cCredentialParameters; i++) {
         WA_COSE_PARAM cp = {};
         memcpy(&cp, &params.pCredentialParameters[i], sizeof cp);
@@ -998,8 +1108,8 @@ static WINAPI HRESULT tt_WebAuthNAuthenticatorMakeCredential(
         if (cp.dwVersion != 1) return HR_E_INVALIDARG_;
         std::u16string ctype;
         if (!probe_wstr(cp.pwszCredentialType, 64, ctype, true, &err)) return err;
-        if (tt_u16_ascii_ieq(ctype, "public-key") && cp.lAlg == WA_COSE_ES256)
-            want_es256 = true;
+        if (!chosen_alg && tt_u16_ascii_ieq(ctype, "public-key") && is_supported_cose_alg(cp.lAlg))
+            chosen_alg = cp.lAlg;
     }
 
     DWORD attachment = 0;
@@ -1027,12 +1137,12 @@ static WINAPI HRESULT tt_WebAuthNAuthenticatorMakeCredential(
         if (!probe_cred_ids(opts.CredentialList, ex_list, exclude_ids, &err)) return err;
     }
 
-    if (!want_es256) return HR_NTE_NOT_SUPPORTED_;
+    if (!chosen_alg) return HR_NTE_NOT_SUPPORTED_;
 
     std::string rp_id_u8 = tt_u16_to_utf8(rp_id.data(), rp_id.size());
     std::string rp_id_low = tt_ascii_lower_str(rp_id_u8);
 
-    /* Path 1: Opt-in software platform authenticator (DPAPI-persisted ES256 passkeys) */
+    /* Path 1: Opt-in software platform authenticator (DPAPI-persisted ES256/ES384/ES512/RS256/EdDSA passkeys) */
     if (platform_auth_enabled() && attachment != WA_ATTACH_CROSS_PLATFORM) {
         std::string vp = vault_path();
         vault_lock vl(vp);
@@ -1049,41 +1159,10 @@ static WINAPI HRESULT tt_WebAuthNAuthenticatorMakeCredential(
                 }
             }
         }
-        if (recs.size() >= 1024) {
-            for (auto &x : recs) cleanse_cred(x);
-            return HR_NTE_TOKEN_FULL_;
-        }
 
-        EVP_PKEY *pkey = EVP_PKEY_Q_keygen(nullptr, nullptr, "EC", "P-256");
-        if (!pkey) {
-            for (auto &r : recs) cleanse_cred(r);
-            return HR_E_FAIL_;
-        }
-        BYTE pub[65] = {};
-        size_t pub_len = sizeof pub;
-        bool key_ok = EVP_PKEY_get_octet_string_param(pkey, OSSL_PKEY_PARAM_PUB_KEY, pub, sizeof pub, &pub_len) == 1 &&
-                      pub_len == 65 && pub[0] == 0x04;
-        std::vector<BYTE> pkcs8_der;
-        if (key_ok) {
-            PKCS8_PRIV_KEY_INFO *p8 = EVP_PKEY2PKCS8(pkey);
-            if (p8) {
-                int dlen = i2d_PKCS8_PRIV_KEY_INFO(p8, nullptr);
-                if (dlen > 0) {
-                    pkcs8_der.resize((size_t)dlen);
-                    unsigned char *dp = pkcs8_der.data();
-                    if (i2d_PKCS8_PRIV_KEY_INFO(p8, &dp) != dlen) key_ok = false;
-                } else {
-                    key_ok = false;
-                }
-                PKCS8_PRIV_KEY_INFO_free(p8);
-            } else {
-                key_ok = false;
-            }
-        }
-        EVP_PKEY_free(pkey);
-
+        std::vector<BYTE> cose_key, pkcs8_der;
         std::vector<BYTE> cred_id(32);
-        if (!key_ok || !tt_getrandom_full(cred_id.data(), cred_id.size())) {
+        if (!keygen_and_cose(chosen_alg, cose_key, pkcs8_der) || !tt_getrandom_full(cred_id.data(), cred_id.size())) {
             if (!pkcs8_der.empty()) OPENSSL_cleanse(pkcs8_der.data(), pkcs8_der.size());
             for (auto &r : recs) cleanse_cred(r);
             return HR_E_FAIL_;
@@ -1091,7 +1170,6 @@ static WINAPI HRESULT tt_WebAuthNAuthenticatorMakeCredential(
 
         BYTE rp_hash[32];
         SHA256((const unsigned char *)rp_id_u8.data(), rp_id_u8.size(), rp_hash);
-        std::vector<BYTE> cose_key = encode_cose_p256(pub + 1, pub + 33);
 
         /* CTAP2 authenticatorData: rpIdHash(32) | flags(1) | signCount(4) | aaguid(16) | credIdLen(2) | credId | coseKey */
         static const BYTE kTitaniaAaguid[16] = {
@@ -1147,7 +1225,7 @@ static WINAPI HRESULT tt_WebAuthNAuthenticatorMakeCredential(
             std::string rp_name_u8 = tt_u16_to_utf8(rp_name.data(), rp_name.size());
             std::string u_name_u8 = tt_u16_to_utf8(user_name.data(), user_name.size());
             std::string u_disp_u8 = tt_u16_to_utf8(user_display.data(), user_display.size());
-            g_fido.cred_set_type(cred, WA_COSE_ES256);
+            g_fido.cred_set_type(cred, chosen_alg);
             g_fido.cred_set_clientdata_hash(cred, client_hash.data(), client_hash.size());
             g_fido.cred_set_rp(cred, rp_id_u8.c_str(), rp_name_u8.empty() ? nullptr : rp_name_u8.c_str());
             g_fido.cred_set_user(cred, user_id.data(), user_id.size(),
@@ -1300,13 +1378,27 @@ static WINAPI HRESULT tt_WebAuthNAuthenticatorGetAssertion(
         tbs.insert(tbs.end(), auth_data.begin(), auth_data.end());
         tbs.insert(tbs.end(), client_hash.begin(), client_hash.end());
 
-        EVP_MD_CTX *mctx = EVP_MD_CTX_new();
+        const EVP_MD *sign_md = nullptr;
+        bool alg_ok = false;
+        if (EVP_PKEY_is_a(pkey, "ED25519")) {
+            sign_md = nullptr;
+            alg_ok = true;
+        } else if (EVP_PKEY_is_a(pkey, "RSA")) {
+            sign_md = EVP_sha256();
+            alg_ok = true;
+        } else if (EVP_PKEY_is_a(pkey, "EC")) {
+            int bits = EVP_PKEY_get_bits(pkey);
+            sign_md = (bits > 384) ? EVP_sha512() : (bits > 256) ? EVP_sha384() : EVP_sha256();
+            alg_ok = true;
+        }
+
+        EVP_MD_CTX *mctx = alg_ok ? EVP_MD_CTX_new() : nullptr;
         size_t sig_len = 0;
         std::vector<BYTE> sig;
         bool sig_ok = mctx &&
-                      EVP_DigestSignInit(mctx, nullptr, EVP_sha256(), nullptr, pkey) == 1 &&
+                      EVP_DigestSignInit(mctx, nullptr, sign_md, nullptr, pkey) == 1 &&
                       EVP_DigestSign(mctx, nullptr, &sig_len, tbs.data(), tbs.size()) == 1 &&
-                      sig_len > 0 && sig_len <= 256;
+                      sig_len > 0;
         if (sig_ok) {
             sig.resize(sig_len);
             sig_ok = EVP_DigestSign(mctx, sig.data(), &sig_len, tbs.data(), tbs.size()) == 1;

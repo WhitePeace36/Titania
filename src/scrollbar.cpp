@@ -571,7 +571,7 @@ static BOOL get_info(HWND h, int bar, SCROLLINFO_ *si)
     DWORD hdr[2];
     memcpy(hdr, si, sizeof hdr);
     UINT cb = hdr[0], mask = hdr[1];
-    if ((!local && (bar < 0 || bar > 1)) || (mask & ~(SIF_ALL | SIF_DISABLENOSCROLL | SIF_RETURNPREV))) {
+    if ((bar < 0 || bar > (local ? SB_CTL : SB_VERT)) || (mask & ~(SIF_ALL | SIF_DISABLENOSCROLL | SIF_RETURNPREV))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
     }
     size_t need_write = 0;

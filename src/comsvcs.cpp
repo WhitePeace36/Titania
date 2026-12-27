@@ -7,10 +7,14 @@
 #include "titania.h"
 #include "com.h"
 #include "util/com_slots.h"
+#include "util/guest_probe.h"
+#include "util/sid.h"
 #include "util/unwind_undo.h"
 #include <cstring>
 #include <new>
 #include <string>
+#include <unordered_set>
+#include <vector>
 
 #define COMSVCS_API(dll, name, ret, ...) TT_BUILTIN_FN(dll, name, ret __VA_OPT__(,) __VA_ARGS__)
 
@@ -23,6 +27,8 @@ TT_GUID(IID_IContextState_,         0x3c05e54b, 0xa42a, 0x11d2, 0xaf, 0xc4, 0x00
 TT_GUID(IID_ITransactionStatus_,    0x594be71a, 0x4bc4, 0x438b, 0x91, 0x97, 0xcf, 0xd1, 0x76, 0x24, 0x8b, 0x09);
 TT_GUID(IID_IServiceCall_,          0xbd3e2e12, 0x42dd, 0x40f4, 0xa0, 0x9a, 0x95, 0xa5, 0x0c, 0x58, 0x30, 0x4b);
 TT_GUID(IID_IServiceActivity_,      0x67532e0c, 0x9e2f, 0x4450, 0xa3, 0x54, 0x03, 0x56, 0x33, 0x94, 0x4e, 0x17);
+TT_GUID(IID_IServiceTransactionConfigBase_, 0x772b3fbe, 0x6ffd, 0x42fb, 0xb5, 0xf8, 0x8f, 0x9b, 0x26, 0x0f, 0x38, 0x10);
+TT_GUID(IID_IServiceTransactionConfig_,     0x59f4c2a3, 0xd3d7, 0x4a31, 0xb6, 0xe4, 0x6a, 0xb3, 0x17, 0x7c, 0x50, 0xb9);
 
 constexpr HRESULT CONTEXT_E_ABORTED_   = (HRESULT)0x8004E002u;
 constexpr HRESULT CONTEXT_E_NOCONTEXT_ = (HRESULT)0x8004E004u;
@@ -75,12 +81,25 @@ struct IContextState_ : tt::IUnknown {
     virtual HRESULT WINAPI GetMyTransactionVote(int *ptxVote) = 0;
 };
 
+struct IServiceTransactionConfigBase_ : tt::IUnknown {
+    virtual HRESULT WINAPI ConfigureTransaction(int cscConfig) = 0;
+    virtual HRESULT WINAPI IsolationLevel(int isoLevel) = 0;
+    virtual HRESULT WINAPI TransactionTimeout(ULONG ulTimeout) = 0;
+    virtual HRESULT WINAPI BringYourOwnTransaction(const WCHAR *szTipURL) = 0;
+    virtual HRESULT WINAPI NewTransactionDescription(const WCHAR *szTxDesc) = 0;
+};
+
+struct IServiceTransactionConfig_ : IServiceTransactionConfigBase_ {
+    virtual HRESULT WINAPI ConfigureBYOT(tt::IUnknown *pITxByot) = 0;
+};
+
 struct ServiceDomainFrame {
     ServiceDomainFrame *prev = nullptr;
     tt::IUnknown       *config = nullptr;
     ULONG_PTR           id = 0;
     int                 tx_vote = 0;      /* 0 = TxCommit, 1 = TxAbort */
     SHORT               deactivate = 0;
+    bool                in_transaction = false;
 };
 
 static ULONG g_next_domain_id = 1;
@@ -104,19 +123,82 @@ struct ServiceDomainTls {
 /* Single pointer in static TLS (8 bytes on x64, 4 bytes on i386). */
 static thread_local ServiceDomainTls g_domain_tls;
 
-struct ServiceConfigObj final : tt::Com<ServiceConfigObj, tt::IUnknown> {
+static pthread_mutex_t g_sc_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_set<const void *> g_sc_objs;
+
+struct ServiceConfigObj final : tt::Com<ServiceConfigObj, IServiceTransactionConfig_> {
+    int   tx_config_ = 0;  /* 0=NoTx, 1=IfContainerIsTx, 2=CreateIfNecessary, 3=NewTx */
+    int   iso_level_ = 0;
+    ULONG tx_timeout_ = 0;
+
+    ServiceConfigObj()
+    {
+        tt::ScopedLock lk(g_sc_lock);
+        g_sc_objs.insert(static_cast<const void *>(this));
+    }
+    ~ServiceConfigObj()
+    {
+        tt::ScopedLock lk(g_sc_lock);
+        g_sc_objs.erase(static_cast<const void *>(this));
+    }
+
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        if (*piid == IID_IUnknown) {
+        if (*piid == IID_IUnknown || *piid == IID_IServiceTransactionConfigBase_ ||
+            *piid == IID_IServiceTransactionConfig_) {
             AddRef();
-            *out = static_cast<tt::IUnknown *>(this);
+            *out = static_cast<IServiceTransactionConfig_ *>(this);
             return S_OK;
         }
         return E_NOINTERFACE;
+    }
+
+    HRESULT WINAPI ConfigureTransaction(int cscConfig) override
+    {
+        if (cscConfig < 0 || cscConfig > 3) return E_INVALIDARG;
+        __atomic_store_n(&tx_config_, cscConfig, __ATOMIC_RELEASE);
+        return S_OK;
+    }
+
+    HRESULT WINAPI IsolationLevel(int isoLevel) override
+    {
+        if (isoLevel < 0 || isoLevel > 4) return E_INVALIDARG;
+        __atomic_store_n(&iso_level_, isoLevel, __ATOMIC_RELEASE);
+        return S_OK;
+    }
+
+    HRESULT WINAPI TransactionTimeout(ULONG ulTimeout) override
+    {
+        __atomic_store_n(&tx_timeout_, ulTimeout, __ATOMIC_RELEASE);
+        return S_OK;
+    }
+
+    HRESULT WINAPI BringYourOwnTransaction(const WCHAR *szTipURL) override
+    {
+        if (szTipURL) {
+            size_t n = 0;
+            if (!tt_safe_cwcsnlen(szTipURL, 65536, &n)) return E_INVALIDARG;
+        }
+        return S_OK;
+    }
+
+    HRESULT WINAPI NewTransactionDescription(const WCHAR *szTxDesc) override
+    {
+        if (szTxDesc) {
+            size_t n = 0;
+            if (!tt_safe_cwcsnlen(szTxDesc, 65536, &n)) return E_INVALIDARG;
+        }
+        return S_OK;
+    }
+
+    HRESULT WINAPI ConfigureBYOT(tt::IUnknown *pITxByot) override
+    {
+        if (pITxByot && !tt_probe_com_slots(pITxByot, {}, true)) return E_INVALIDARG;
+        return S_OK;
     }
 };
 
@@ -138,6 +220,9 @@ struct ObjectContextObj final : tt::Com<ObjectContextObj, IObjectContext_> {
     ContextStateTearOff state_iface_{ this };
     int   local_tx_vote_ = 0;
     SHORT local_deactivate_ = 0;
+    bool  local_in_transaction_ = false;
+
+    ObjectContextObj() : local_in_transaction_(g_domain_tls.top ? g_domain_tls.top->in_transaction : false) {}
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -203,17 +288,76 @@ struct ObjectContextObj final : tt::Com<ObjectContextObj, IObjectContext_> {
         return S_OK;
     }
 
-    BOOL WINAPI IsInTransaction() override { return FALSE; }
-    BOOL WINAPI IsSecurityEnabled() override { return FALSE; }
+    BOOL WINAPI IsInTransaction() override
+    {
+        bool in_tx = g_domain_tls.top ? g_domain_tls.top->in_transaction : local_in_transaction_;
+        return in_tx ? TRUE : FALSE;
+    }
+
+    static HANDLE open_impersonation_token()
+    {
+        DWORD saved = tt_get_last_error();
+        auto gct = COMSVCS_API("kernel32", GetCurrentThread, HANDLE);
+        auto ott = COMSVCS_API("advapi32", OpenThreadToken, BOOL, HANDLE, DWORD, BOOL, HANDLE *);
+        HANDLE htok = nullptr;
+        if (gct && ott) {
+            if (!ott(gct(), 0x8u /* TOKEN_QUERY */, TRUE, &htok)) htok = nullptr;
+        }
+        tt_set_last_error(saved);
+        return htok;
+    }
+
+    BOOL WINAPI IsSecurityEnabled() override
+    {
+        HANDLE htok = open_impersonation_token();
+        if (!htok) return FALSE;
+        DWORD saved = tt_get_last_error();
+        auto ch = COMSVCS_API("kernel32", CloseHandle, BOOL, HANDLE);
+        if (ch) ch(htok);
+        tt_set_last_error(saved);
+        return TRUE;
+    }
 
     HRESULT WINAPI IsCallerInRole(WCHAR *bstrRole, BOOL *pfIsInRole) override
     {
         if (!pfIsInRole || !tt_mem_writable(pfIsInRole, sizeof(*pfIsInRole))) return E_POINTER;
         *pfIsInRole = FALSE;
+        std::u16string role;
         if (bstrRole) {
-            size_t n = 0;
-            if (!tt_safe_wcsnlen(bstrRole, 1024, &n)) return E_INVALIDARG;
+            if (!tt_probe_copy_wstr(bstrRole, role)) return E_INVALIDARG;
         }
+        if (role.empty()) return S_OK;
+        /* Only evaluate caller token membership when COM+ / thread impersonation security is active. */
+        HANDLE htok = open_impersonation_token();
+        if (!htok) return S_OK;
+        DWORD saved = tt_get_last_error();
+        auto ch = COMSVCS_API("kernel32", CloseHandle, BOOL, HANDLE);
+        auto ctm = COMSVCS_API("advapi32", CheckTokenMembership, BOOL, HANDLE, const void *, BOOL *);
+        auto lan = COMSVCS_API("advapi32", LookupAccountNameW, BOOL, const WCHAR *, const WCHAR *,
+                               void *, DWORD *, WCHAR *, DWORD *, DWORD *);
+        uint8_t parsed_sid[68] = {};
+        size_t parsed_len = 0;
+        const void *sid_ptr = nullptr;
+        std::vector<uint8_t> looked_sid;
+        if (tt_sid_parse_w(role.data(), role.size(), parsed_sid, &parsed_len)) {
+            sid_ptr = parsed_sid;
+        } else if (lan) {
+            DWORD sid_sz = 0, dom_sz = 0, use = 0;
+            lan(nullptr, reinterpret_cast<const WCHAR *>(role.c_str()), nullptr, &sid_sz, nullptr, &dom_sz, &use);
+            if (sid_sz > 0) {
+                looked_sid.resize(sid_sz);
+                std::vector<WCHAR> dom(dom_sz ? dom_sz : 1u);
+                DWORD ds = dom_sz ? dom_sz : 1u;
+                if (lan(nullptr, reinterpret_cast<const WCHAR *>(role.c_str()), looked_sid.data(), &sid_sz, dom.data(), &ds, &use))
+                    sid_ptr = looked_sid.data();
+            }
+        }
+        if (sid_ptr && ctm) {
+            BOOL member = FALSE;
+            if (ctm(htok, sid_ptr, &member)) *pfIsInRole = member ? TRUE : FALSE;
+        }
+        if (ch) ch(htok);
+        tt_set_last_error(saved);
         return S_OK;
     }
 };
@@ -285,6 +429,14 @@ static HRESULT push_service_domain(tt::IUnknown *config)
     if (config) {
         tt::UnwindUndo undo_f(frame, [](void *p) { delete static_cast<ServiceDomainFrame *>(p); });
         { tt::AppCall app; config->AddRef(); }
+        int tx_cfg = 0;
+        {
+            tt::ScopedLock lk(g_sc_lock);
+            if (g_sc_objs.count(static_cast<const void *>(config)))
+                tx_cfg = __atomic_load_n(&static_cast<const ServiceConfigObj *>(config)->tx_config_, __ATOMIC_ACQUIRE);
+        }
+        if (tx_cfg == 2 || tx_cfg == 3) frame->in_transaction = true;
+        else if (tx_cfg == 1) frame->in_transaction = (frame->prev && frame->prev->in_transaction);
         undo_f.end();
     }
     g_domain_tls.top = frame;

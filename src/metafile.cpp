@@ -1590,9 +1590,9 @@ static WINAPI UINT tt_GetEnhMetaFileHeader(HGDIOBJ h, UINT n, void *out)
     mf_obj *m = get_mf(h, G_ENHMETAFILE);
     if (!m) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
     UINT hs = get32(&m->data[4]);
-    if (hs > 108u) hs = 108u;                                 /* ENHMETAHEADER struct size (excludes description/pixelformat tail) */
     if (hs > m->data.size()) hs = (UINT)m->data.size();      /* a header claiming more than the file */
-    if (!out) return hs;
+    if (!out) return hs;                                      /* Win11 26100 (S145-WO-49): full EMR_HEADER::nSize incl. description */
+    if (hs > 108u) hs = 108u;                                 /* ENHMETAHEADER struct copy limit */
     UINT min_hdr = hs < 88u ? hs : 88u;                      /* Win11: reject < ENHMETAHEADER v1 (88B); allow 88/100/108B callers */
     if (n < min_hdr) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
     UINT cap = n >= 108u ? 108u : (n >= 100u ? 100u : (n >= 88u ? 88u : n));

@@ -3816,10 +3816,11 @@ static void test_dup_null_target(void)
     DWORD info = 0;
     CHECK(ev && DuplicateHandle(self_p, ev, self_p, NULL, 0, FALSE, DUPLICATE_SAME_ACCESS));
     CHECK(GetHandleInformation(ev, &info));
-    /* DUPLICATE_CLOSE_SOURCE: closed */
+    /* Win11 26100 (S144-OPEN-6 / S145-OPEN-1 + own-tests/table.tsv): same-process DUPLICATE_CLOSE_SOURCE
+     * with lpTargetHandle == NULL replaces in place, keeping ev alive (only hTargetProcess == NULL closes it). */
     CHECK(DuplicateHandle(self_p, ev, self_p, NULL, 0, FALSE, DUPLICATE_SAME_ACCESS | DUPLICATE_CLOSE_SOURCE));
-    SetLastError(0);
-    CHECK(!GetHandleInformation(ev, &info) && GetLastError() == ERROR_INVALID_HANDLE);
+    CHECK(GetHandleInformation(ev, &info));
+    CHECK(CloseHandle(ev));
     /* no target process: only closing works; else ERROR_INVALID_PARAMETER (NtDuplicateObject's STATUS_INVALID_PARAMETER,
      * Win11 26100 Sweep 54 fuzz.xproc_ipc dup_invalid:2) */
     ev = CreateEventW(NULL, TRUE, FALSE, NULL);

@@ -32,6 +32,7 @@
 #include "util/call_refs.h"
 #include "util/code_ptr.h"
 #include "util/com_box.h"
+#include "util/com_slots.h"
 #include "util/try_alloc.h"
 #include "com.h"
 #include "com_server.h"
@@ -171,6 +172,27 @@ struct IOleObject_ : tt::IUnknown {
     virtual HRESULT WINAPI GetClientSite(IOleClientSite_ **ppClientSite) = 0;
     virtual HRESULT WINAPI SetHostNames(const WCHAR *szContainerApp, const WCHAR *szContainerObj) = 0;
     virtual HRESULT WINAPI Close(DWORD dwSaveOption) = 0;
+    virtual HRESULT WINAPI SetMoniker(DWORD dwWhichMoniker, void *pmk) = 0;
+    virtual HRESULT WINAPI GetMoniker(DWORD dwAssign, DWORD dwWhichMoniker, void **ppmk) = 0;
+    virtual HRESULT WINAPI InitFromData(void *pDataObject, BOOL fCreation, DWORD dwReserved) = 0;
+    virtual HRESULT WINAPI GetClipboardData(DWORD dwReserved, void **ppDataObject) = 0;
+    virtual HRESULT WINAPI DoVerb(LONG iVerb, void *lpmsg, IOleClientSite_ *pActiveSite, LONG lindex, HWND hwndParent, const void *lprcPosRect) = 0;
+    virtual HRESULT WINAPI EnumVerbs(void **ppEnumOleVerb) = 0;
+    virtual HRESULT WINAPI Update() = 0;
+    virtual HRESULT WINAPI IsUpToDate() = 0;
+    virtual HRESULT WINAPI GetUserClassID(GUID *pClsid) = 0;
+    virtual HRESULT WINAPI GetUserType(DWORD dwFormOfType, WCHAR **pszUserType) = 0;
+    virtual HRESULT WINAPI SetExtent(DWORD dwDrawAspect, void *psizel) = 0;
+    virtual HRESULT WINAPI GetExtent(DWORD dwDrawAspect, void *psizel) = 0;
+};
+
+struct IOleInPlaceObject_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetWindow(HWND *phwnd) = 0;
+    virtual HRESULT WINAPI ContextSensitiveHelp(BOOL fEnterMode) = 0;
+    virtual HRESULT WINAPI InPlaceDeactivate() = 0;
+    virtual HRESULT WINAPI UIDeactivate() = 0;
+    virtual HRESULT WINAPI SetObjectRects(const void *lprcPosRect, const void *lprcClipRect) = 0;
+    virtual HRESULT WINAPI ReactivateAndUndo() = 0;
 };
 
 struct ICreateErrorInfo_ : tt::IUnknown {
@@ -200,6 +222,7 @@ TT_GUID(IID_IProvideClassInfo_,       0xB196B283, 0xBAB4, 0x101A, 0xB6, 0x9C, 0x
 TT_GUID(IID_IDispatch_,               0x00020400, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IPersistStreamInit_,      0x7FD52380, 0x4E07, 0x101B, 0xAE, 0x2D, 0x08, 0x00, 0x2B, 0x2E, 0xC7, 0x13);
 TT_GUID(IID_IOleObject_,              0x00000112, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IOleInPlaceObject_,       0x00000113, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IOleClientSite_,          0x00000118, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IAxWinHostWindow_,        0xB6EA2050, 0x048A, 0x11D1, 0x82, 0xB9, 0x00, 0xC0, 0x4F, 0xB9, 0x94, 0x2E);
 TT_GUID(CLSID_StdComponentCategoriesMgr_, 0x0002E005, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
@@ -251,6 +274,29 @@ static_assert(sizeof(ATL_CS) == (TT_64 ? 40 : 24));
 
 struct SIZEL_ { LONG cx, cy; };
 struct RECT_  { LONG left, top, right, bottom; };
+
+void himetric_to_pixel(const SIZEL_ *in_hm, SIZEL_ *out_px)
+{
+    typedef HDC (WINAPI *gdc_t)(HWND);
+    typedef int (WINAPI *rdc_t)(HWND, HDC);
+    typedef int (WINAPI *gdcaps_t)(HDC, int);
+    static void *gdc_s, *rdc_s, *caps_s;
+    auto gdc  = (gdc_t)tt_cached_builtin(&gdc_s, "user32", "GetDC");
+    auto rdc  = (rdc_t)tt_cached_builtin(&rdc_s, "user32", "ReleaseDC");
+    auto caps = (gdcaps_t)tt_cached_builtin(&caps_s, "gdi32", "GetDeviceCaps");
+    int dpi_x = 96, dpi_y = 96;
+    if (gdc && caps) {
+        HDC hdc = gdc(nullptr);
+        if (hdc) {
+            int x = caps(hdc, 88 /* LOGPIXELSX */), y = caps(hdc, 90 /* LOGPIXELSY */);
+            if (x > 0) dpi_x = x;
+            if (y > 0) dpi_y = y;
+            if (rdc) rdc(nullptr, hdc);
+        }
+    }
+    out_px->cx = (LONG)(((int64_t)in_hm->cx * dpi_x + (in_hm->cx >= 0 ? 1270 : -1270)) / 2540);
+    out_px->cy = (LONG)(((int64_t)in_hm->cy * dpi_y + (in_hm->cy >= 0 ? 1270 : -1270)) / 2540);
+}
 struct POINT_ { LONG x, y; };
 struct MSG_   { HWND hwnd; UINT message; WPARAM wParam; LPARAM lParam; DWORD time; POINT_ pt; };
 
@@ -865,7 +911,7 @@ struct AxHostRecord {
 };
 std::map<HWND, AxHostRecord> g_ax_hosts;
 uint32_t g_ax_hosts_live = 0;
-bool g_ax_win_inited = false;
+WORD g_ax_win_atom = 0;
 
 static void release_ax_node(void *x)
 {
@@ -896,7 +942,10 @@ class AxHostWindow final : public tt::Com<AxHostWindow, IAxWinHostWindow_> {
         }
         HRESULT WINAPI ShowObject() override { return S_OK; }
         HRESULT WINAPI OnShowWindow(BOOL) override { return S_OK; }
-        HRESULT WINAPI RequestNewObjectLayout() override { return E_NOTIMPL; }
+        HRESULT WINAPI RequestNewObjectLayout() override
+        {
+            return owner_->request_new_object_layout();
+        }
     };
 
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
@@ -935,6 +984,82 @@ public:
         tt::ComBoxNode<tt::IUnknown> *old = nullptr;
         { tt::ScopedLock lk(mu_); old = control_; control_ = next; }
         if (old) old->release();
+        return S_OK;
+    }
+    HRESULT request_new_object_layout()
+    {
+        AddRef();
+        SelfRef self_ref{this};
+        tt::UnwindUndo self_u(this, release_host);
+        tt::ComBoxNode<tt::IUnknown> *c = nullptr;
+        HWND hwnd = nullptr;
+        {
+            tt::ScopedLock lk(mu_);
+            c = control_;
+            hwnd = hwnd_;
+            if (c) c->pin();
+        }
+        if (!c) return S_OK;
+        tt::UnwindUndo c_u(c, release_ax_node);
+
+        struct LayoutStage {
+            SIZEL_ hm;
+            SIZEL_ px;
+            RECT_  pos;
+            RECT_  clip;
+        };
+        auto *st = (LayoutStage *)tt_heap_alloc(sizeof(LayoutStage), true);
+        if (!st) { c_u.end(); c->release(); return E_OUTOFMEMORY; }
+        tt::UnwindUndo st_u(st, tt_heap_free);
+
+        bool have_extent = false;
+        if (tt_probe_com_iface(c->ptr, 3, true)) {
+            IOleObject_ *ole = nullptr;
+            HRESULT qhr = E_NOINTERFACE;
+            { tt::AppCall app; qhr = c->ptr->QueryInterface(StackGuid(IID_IOleObject_), (void **)&ole); }
+            if (qhr == S_OK && ole) {
+                tt::UnwindUndo ole_u(ole, [](void *x) { tt::com_release_safe(static_cast<IOleObject_ *>(x)); });
+                if (tt_probe_com_slots(ole, {18}, true)) {
+                    HRESULT ehr = E_FAIL;
+                    { tt::AppCall app; ehr = ole->GetExtent(1 /* DVASPECT_CONTENT */, &st->hm); }
+                    if (ehr >= 0 && st->hm.cx > 0 && st->hm.cy > 0) {
+                        himetric_to_pixel(&st->hm, &st->px);
+                        st->pos = { 0, 0, st->px.cx, st->px.cy };
+                        have_extent = true;
+                    }
+                }
+                ole_u.end();
+                tt::com_release_safe(ole);
+            }
+        }
+
+        typedef BOOL (WINAPI *gcr_t)(HWND, RECT_ *);
+        static void *gcr_s;
+        auto gcr = (gcr_t)tt_cached_builtin(&gcr_s, "user32", "GetClientRect");
+        bool have_client = hwnd && gcr && gcr(hwnd, &st->clip);
+        if (!have_extent && have_client) st->pos = st->clip;
+        if (!have_client || (st->clip.right <= st->clip.left && st->clip.bottom <= st->clip.top))
+            st->clip = st->pos;
+
+        if (tt_probe_com_iface(c->ptr, 3, true)) {
+            IOleInPlaceObject_ *ipo = nullptr;
+            HRESULT qhr = E_NOINTERFACE;
+            { tt::AppCall app; qhr = c->ptr->QueryInterface(StackGuid(IID_IOleInPlaceObject_), (void **)&ipo); }
+            if (qhr == S_OK && ipo) {
+                tt::UnwindUndo ipo_u(ipo, [](void *x) { tt::com_release_safe(static_cast<IOleInPlaceObject_ *>(x)); });
+                if (tt_probe_com_slots(ipo, {7}, true)) {
+                    tt::AppCall app;
+                    ipo->SetObjectRects(&st->pos, &st->clip);
+                }
+                ipo_u.end();
+                tt::com_release_safe(ipo);
+            }
+        }
+
+        st_u.end();
+        tt_heap_free(st);
+        c_u.end();
+        c->release();
         return S_OK;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -1436,25 +1561,7 @@ static WINAPI DWORD tt_AtlGetVersion(void *pReserved)
 static WINAPI void tt_AtlHiMetricToPixel(const SIZEL_ *in_hm, SIZEL_ *out_px)
 {
     if (!in_hm || !out_px || !tt_mem_readable(in_hm, sizeof(*in_hm)) || !tt_mem_writable(out_px, sizeof(*out_px))) return;
-    typedef HDC (WINAPI *gdc_t)(HWND);
-    typedef int (WINAPI *rdc_t)(HWND, HDC);
-    typedef int (WINAPI *gdcaps_t)(HDC, int);
-    static void *gdc_s, *rdc_s, *caps_s;
-    auto gdc  = (gdc_t)tt_cached_builtin(&gdc_s, "user32", "GetDC");
-    auto rdc  = (rdc_t)tt_cached_builtin(&rdc_s, "user32", "ReleaseDC");
-    auto caps = (gdcaps_t)tt_cached_builtin(&caps_s, "gdi32", "GetDeviceCaps");
-    int dpi_x = 96, dpi_y = 96;
-    if (gdc && caps) {
-        HDC hdc = gdc(nullptr);
-        if (hdc) {
-            int x = caps(hdc, 88 /* LOGPIXELSX */), y = caps(hdc, 90 /* LOGPIXELSY */);
-            if (x > 0) dpi_x = x;
-            if (y > 0) dpi_y = y;
-            if (rdc) rdc(nullptr, hdc);
-        }
-    }
-    out_px->cx = (LONG)(((int64_t)in_hm->cx * dpi_x + (in_hm->cx >= 0 ? 1270 : -1270)) / 2540);
-    out_px->cy = (LONG)(((int64_t)in_hm->cy * dpi_y + (in_hm->cy >= 0 ? 1270 : -1270)) / 2540);
+    himetric_to_pixel(in_hm, out_px);
 }
 
 static WINAPI void tt_AtlPixelToHiMetric(const SIZEL_ *in_px, SIZEL_ *out_hm)
@@ -2498,9 +2605,10 @@ static WINAPI WORD tt_AtlModuleRegisterWndClassInfoA(ATL_MODULEW_ *pm, ATL_WNDCL
 static WINAPI BOOL tt_AtlAxWinInit(void)
 {
     tt::ScopedLock lk(g_ax_lock);
-    if (g_ax_win_inited) return TRUE;
+    if (g_ax_win_atom) return (BOOL)g_ax_win_atom;
     typedef WORD (WINAPI *rcx_t)(const WNDCLASSEXW_ *);
-    static void *s;
+    typedef BOOL (WINAPI *gci_t)(HINSTANCE, const WCHAR *, WNDCLASSEXW_ *);
+    static void *s, *s_gci;
     auto rcx = (rcx_t)tt_cached_builtin(&s, "user32", "RegisterClassExW");
     if (!rcx) return FALSE;
     static const WCHAR cls1[] = { 'A','t','l','A','x','W','i','n',0 };
@@ -2511,12 +2619,18 @@ static WINAPI BOOL tt_AtlAxWinInit(void)
     wc.lpfnWndProc = atl_ax_wndproc;
     wc.hbrBackground = (HBRUSH)(ULONG_PTR)6 /* COLOR_WINDOW + 1 */;
     wc.lpszClassName = cls1;
-    rcx(&wc);
+    WORD atom = rcx(&wc);
+    if (!atom) {
+        auto gci = (gci_t)tt_cached_builtin(&s_gci, "user32", "GetClassInfoExW");
+        WNDCLASSEXW_ cur = {};
+        cur.cbSize = sizeof(cur);
+        if (gci) atom = (WORD)gci(nullptr, cls1, &cur);
+    }
     wc.lpszClassName = cls2;
-    rcx(&wc);
+    WORD atom2 = rcx(&wc);
     ensure_atl_msgs();
-    g_ax_win_inited = true;
-    return TRUE;
+    g_ax_win_atom = atom ? atom : (atom2 ? atom2 : (WORD)1);
+    return (BOOL)g_ax_win_atom;
 }
 
 static BOOL atl_is_window(HWND hWnd)

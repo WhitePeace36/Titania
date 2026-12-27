@@ -18004,3 +18004,15 @@ src/ole32_storage.cpp                ^test_stubs_p2_w7_1440\b
 src/oleclip.cpp                      ^test_stubs_p2_w7_1440\b
 src/oledrag.cpp                      ^test_stubs_p2_w7_1440\b
 tests/test_stubs_p2_w7_1440.c        ^test_stubs_p2_w7_1440\b
+# Slice 4 P2 Stubs Wave 8 (#68-#72) + S144/S145 Core Fixes
+src/winrt_net.cpp                    ^test_stubs_p2_w8_1440\b
+src/atl.cpp                          ^test_stubs_p2_w8_1440\b
+src/p123_com_classes.cpp             ^test_stubs_p2_w8_1440\b
+src/comsvcs.cpp                      ^test_stubs_p2_w8_1440\b
+src/webauthn.cpp                     ^test_stubs_p2_w8_1440\b
+src/nls.cpp                          ^test_stubs_p2_w8_1440\b
+src/sync.cpp                         ^test_stubs_p2_w8_1440\b
+src/scrollbar.cpp                    ^test_stubs_p2_w8_1440\b
+src/gdi_text.cpp                     ^test_stubs_p2_w8_1440\b
+src/metafile.cpp                     ^test_stubs_p2_w8_1440\b
+tests/test_stubs_p2_w8_1440.c        ^test_stubs_p2_w8_1440\b

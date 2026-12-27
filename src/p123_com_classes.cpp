@@ -7350,10 +7350,109 @@ static HRESULT enum_atomic_moniker_p123(void **ppenumMoniker)
     return S_OK;
 }
 
+struct IStorage_Pkg_ : IUnknown {
+    virtual HRESULT WINAPI CreateStream(const WCHAR *, DWORD, DWORD, DWORD, void **) = 0;
+    virtual HRESULT WINAPI OpenStream(const WCHAR *, void *, DWORD, DWORD, void **) = 0;
+};
+
+static HRESULT p123_stream_write_all(ISequentialStream_ *ss, const void *data, size_t n)
+{
+    if (n == 0) return S_OK;
+    struct WrStage { ULONG written; uint8_t buf[65536]; };
+    auto *st = (WrStage *)tt_heap_alloc(sizeof(WrStage), false);
+    if (!st) return E_OUTOFMEMORY;
+    tt::UnwindUndo st_undo(st, tt_heap_free);
+    const uint8_t *p = static_cast<const uint8_t *>(data);
+    size_t rem = n;
+    HRESULT hr = S_OK;
+    while (rem > 0) {
+        ULONG chunk = (rem > sizeof(st->buf)) ? (ULONG)sizeof(st->buf) : (ULONG)rem;
+        memcpy(st->buf, p, chunk);
+        st->written = 0;
+        { tt::AppCall app; hr = ss->Write(st->buf, chunk, &st->written); }
+        if (hr < 0) break;
+        ULONG wr = st->written;
+        if (wr > chunk) wr = chunk;
+        if (wr == 0) { hr = (HRESULT)0x8003001Du /* STG_E_WRITEFAULT */; break; }
+        p += wr;
+        rem -= wr;
+    }
+    st_undo.end();
+    tt_heap_free(st);
+    return hr;
+}
+
+static HRESULT p123_stream_read_exact(ISequentialStream_ *ss, void *out, size_t n, size_t *got_out)
+{
+    *got_out = 0;
+    if (n == 0) return S_OK;
+    struct RdStage { ULONG got; uint8_t buf[65536]; };
+    auto *st = (RdStage *)tt_heap_alloc(sizeof(RdStage), false);
+    if (!st) return E_OUTOFMEMORY;
+    tt::UnwindUndo st_undo(st, tt_heap_free);
+    uint8_t *p = static_cast<uint8_t *>(out);
+    size_t total = 0;
+    HRESULT hr = S_OK;
+    while (total < n) {
+        size_t rem = n - total;
+        ULONG chunk = (rem > sizeof(st->buf)) ? (ULONG)sizeof(st->buf) : (ULONG)rem;
+        st->got = 0;
+        { tt::AppCall app; hr = ss->Read(st->buf, chunk, &st->got); }
+        if (hr < 0) break;
+        ULONG g = st->got;
+        if (g > chunk) g = chunk;
+        if (g == 0) break;
+        memcpy(p + total, st->buf, g);
+        total += g;
+        if (hr == S_FALSE && g < chunk) break;
+    }
+    st_undo.end();
+    tt_heap_free(st);
+    *got_out = total;
+    return hr < 0 ? hr : S_OK;
+}
+
+static HRESULT p123_stream_read_u16_exact(ISequentialStream_ *ss, uint32_t wchars, std::u16string *out)
+{
+    out->clear();
+    if (wchars == 0) return S_OK;
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)wchars, sizeof(char16_t), &bytes)) return E_OUTOFMEMORY;
+    struct RdStage { ULONG got; uint8_t buf[65536]; };
+    auto *st = (RdStage *)tt_heap_alloc(sizeof(RdStage), false);
+    if (!st) return E_OUTOFMEMORY;
+    tt::UnwindUndo st_undo(st, tt_heap_free);
+    UnwindBox<tt::TryBuf> tb(new (std::nothrow) tt::TryBuf());
+    if (!tb) { st_undo.end(); tt_heap_free(st); return E_OUTOFMEMORY; }
+    HRESULT hr = S_OK;
+    while (tb->size() < bytes) {
+        size_t rem = bytes - tb->size();
+        ULONG chunk = (rem > sizeof(st->buf)) ? (ULONG)sizeof(st->buf) : (ULONG)rem;
+        st->got = 0;
+        { tt::AppCall app; hr = ss->Read(st->buf, chunk, &st->got); }
+        if (hr < 0) break;
+        ULONG g = st->got;
+        if (g > chunk) g = chunk;
+        if (g == 0) break;
+        if (!tb->append(st->buf, g)) { hr = E_OUTOFMEMORY; break; }
+        if (hr == S_FALSE && g < chunk) break;
+    }
+    st_undo.end();
+    tt_heap_free(st);
+    if (hr < 0) return hr;
+    if (tb->size() != bytes) return (HRESULT)0x8003001Eu /* STG_E_READFAULT */;
+    if (!tt::try_str_reset_resize(*out, (size_t)wchars)) return E_OUTOFMEMORY;
+    memcpy(out->data(), tb->data(), bytes);
+    return S_OK;
+}
+
 class PackagerMonikerObj final : public IMoniker_ {
     LONG refs_ = 1;
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     std::u16string name_;
+    bool dirty_ = false;
 public:
+    ~PackagerMonikerObj() { pthread_mutex_destroy(&mu_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         return safe_qi_single(this, tt_refiid_ptr(iid), out, { &IID_IPersistStream_, &IID_IMoniker_ });
@@ -7371,13 +7470,77 @@ public:
         *pClassID = CLSID_PackagerMoniker_;
         return S_OK;
     }
-    HRESULT WINAPI IsDirty() override { return S_FALSE; }
-    HRESULT WINAPI Load(IUnknown *) override { return S_OK; }
-    HRESULT WINAPI Save(IUnknown *, BOOL) override { return S_OK; }
+    HRESULT WINAPI IsDirty() override
+    {
+        tt::ScopedLock lk(mu_);
+        return dirty_ ? S_OK : S_FALSE;
+    }
+    HRESULT WINAPI Load(IUnknown *pStm) override
+    {
+        if (!pStm || !tt_probe_com_iface(pStm, 3, true)) return E_INVALIDARG;
+        SelfPin pin(this);
+        ISequentialStream_ *ss = nullptr;
+        HRESULT hr = p123_qi_guest(pStm, IID_ISequentialStream_, &ss);
+        if (hr < 0 || !ss) hr = p123_qi_guest(pStm, IID_IStream_, &ss);
+        if (hr < 0 || !ss) return hr < 0 ? hr : E_NOINTERFACE;
+        if (!tt_probe_com_iface(ss, 5, true)) { tt::com_release_safe(ss); return E_INVALIDARG; }
+        tt::UnwindUndo ss_undo(static_cast<void *>(ss), [](void *p) { tt::com_release_safe(static_cast<ISequentialStream_ *>(p)); });
+        uint32_t wchars = 0;
+        size_t got = 0;
+        hr = p123_stream_read_exact(ss, &wchars, sizeof(wchars), &got);
+        if (hr >= 0 && got == 0) {
+            tt::ScopedLock lk(mu_);
+            name_.clear();
+            dirty_ = false;
+        } else if (hr >= 0 && got < sizeof(wchars)) {
+            hr = (HRESULT)0x8003001Eu /* STG_E_READFAULT */;
+        } else if (hr >= 0) {
+            std::u16string nm;
+            hr = p123_stream_read_u16_exact(ss, wchars, &nm);
+            if (hr >= 0) {
+                tt::ScopedLock lk(mu_);
+                name_ = std::move(nm);
+                dirty_ = false;
+            }
+        }
+        ss_undo.end();
+        tt::com_release_safe(ss);
+        return hr;
+    }
+    HRESULT WINAPI Save(IUnknown *pStm, BOOL fClearDirty) override
+    {
+        if (!pStm || !tt_probe_com_iface(pStm, 3, true)) return E_INVALIDARG;
+        SelfPin pin(this);
+        ISequentialStream_ *ss = nullptr;
+        HRESULT hr = p123_qi_guest(pStm, IID_ISequentialStream_, &ss);
+        if (hr < 0 || !ss) hr = p123_qi_guest(pStm, IID_IStream_, &ss);
+        if (hr < 0 || !ss) return hr < 0 ? hr : E_NOINTERFACE;
+        if (!tt_probe_com_iface(ss, 5, true)) { tt::com_release_safe(ss); return E_INVALIDARG; }
+        tt::UnwindUndo ss_undo(static_cast<void *>(ss), [](void *p) { tt::com_release_safe(static_cast<ISequentialStream_ *>(p)); });
+        std::u16string nm;
+        { tt::ScopedLock lk(mu_); nm = name_; }
+        if (nm.size() > 0xFFFFFFFFu) {
+            hr = E_OUTOFMEMORY;
+        } else {
+            uint32_t wchars = (uint32_t)nm.size();
+            hr = p123_stream_write_all(ss, &wchars, sizeof(wchars));
+            if (hr >= 0 && wchars > 0)
+                hr = p123_stream_write_all(ss, nm.data(), (size_t)wchars * sizeof(char16_t));
+            if (hr >= 0 && fClearDirty) {
+                tt::ScopedLock lk(mu_);
+                dirty_ = false;
+            }
+        }
+        ss_undo.end();
+        tt::com_release_safe(ss);
+        return hr;
+    }
     HRESULT WINAPI GetSizeMax(uint64_t *pcbSize) override
     {
         if (!pcbSize || !tt_mem_writable(pcbSize, sizeof(uint64_t))) return E_POINTER;
-        *pcbSize = 16;
+        uint64_t sz = 0;
+        { tt::ScopedLock lk(mu_); sz = 4ull + (uint64_t)name_.size() * 2ull; }
+        *pcbSize = sz;
         return S_OK;
     }
     HRESULT WINAPI BindToObject(IUnknown *, IMoniker_ *, const GUID &riidResult, void **ppvResult) override
@@ -7454,7 +7617,9 @@ public:
     HRESULT WINAPI GetDisplayName(IUnknown *, IMoniker_ *, WCHAR **ppszDisplayName) override
     {
         if (!ppszDisplayName || !tt_mem_writable(ppszDisplayName, sizeof(WCHAR *))) return E_POINTER;
-        *ppszDisplayName = alloc_co_wstr(name_.empty() ? u"Package" : name_);
+        std::u16string nm;
+        { tt::ScopedLock lk(mu_); nm = name_; }
+        *ppszDisplayName = alloc_co_wstr(nm.empty() ? u"Package" : nm);
         return *ppszDisplayName ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI ParseDisplayName(IUnknown *, IMoniker_ *, WCHAR *, ULONG *pchEaten, IMoniker_ **ppmkOut) override
@@ -7503,6 +7668,7 @@ class StdOleLinkObj final : public IOleObject_ {
             if (dwUpdateOpt != 1 && dwUpdateOpt != 3) return E_INVALIDARG;
             tt::ScopedLock lk(owner_->mu_);
             owner_->update_opt_ = dwUpdateOpt;
+            owner_->dirty_ = true;
             return S_OK;
         }
         HRESULT WINAPI GetUpdateOptions(DWORD *pdwUpdateOpt) override
@@ -7528,12 +7694,17 @@ class StdOleLinkObj final : public IOleObject_ {
                 if (!nb) { tt::com_release_safe(pmk); return E_OUTOFMEMORY; }
             }
             GuestRef<IUnknown> *old = nullptr;
+            GuestRef<IUnknown> *old_bound = nullptr;
             {
                 tt::ScopedLock lk(owner_->mu_);
                 old = owner_->src_moniker_;
                 owner_->src_moniker_ = nb;
+                old_bound = owner_->bound_src_;
+                owner_->bound_src_ = nullptr;
                 owner_->src_clsid_ = clsid;
+                owner_->dirty_ = true;
             }
+            if (old_bound) old_bound->drop();
             if (old) old->drop();
             return S_OK;
         }
@@ -7559,6 +7730,7 @@ class StdOleLinkObj final : public IOleObject_ {
             if (!safe_read_wstr(pszStatusText, &s)) return E_INVALIDARG;
             tt::ScopedLock lk(owner_->mu_);
             owner_->src_display_ = std::move(s);
+            owner_->dirty_ = true;
             return S_OK;
         }
         HRESULT WINAPI GetSourceDisplayName(WCHAR **ppszDisplayName) override
@@ -7571,16 +7743,156 @@ class StdOleLinkObj final : public IOleObject_ {
             *ppszDisplayName = alloc_co_wstr(s);
             return *ppszDisplayName ? S_OK : E_OUTOFMEMORY;
         }
-        HRESULT WINAPI BindToSource(DWORD, IUnknown *) override { return OLE_E_CANT_BINDTOSOURCE_; }
-        HRESULT WINAPI BindIfRunning() override { return S_OK; }
+        HRESULT WINAPI BindToSource(DWORD bindflags, IUnknown *pbc) override
+        {
+            (void)bindflags;
+            if (pbc && !tt_probe_com_iface(pbc, 3, true)) return E_INVALIDARG;
+            SelfPin pin(owner_);
+            GuestRef<IUnknown> *mk_ref = nullptr;
+            {
+                tt::ScopedLock lk(owner_->mu_);
+                if (owner_->bound_src_) return S_OK;
+                mk_ref = owner_->src_moniker_;
+                if (mk_ref) mk_ref->grab();
+            }
+            if (!mk_ref) return OLE_E_CANT_BINDTOSOURCE_;
+            GuestRefPin mk_pin(mk_ref);
+
+            IMonikerBind_p123_ *mk = nullptr;
+            HRESULT hr = p123_qi_guest(mk_ref->ptr_, IID_IMoniker_, &mk);
+            if (hr < 0 || !mk) return OLE_E_CANT_BINDTOSOURCE_;
+            if (!tt_probe_com_slots(mk, {8}, true)) {
+                tt::com_release_safe(mk);
+                return OLE_E_CANT_BINDTOSOURCE_;
+            }
+            tt::UnwindUndo mk_undo(mk, [](void *p) { tt::com_release_safe(static_cast<IMonikerBind_p123_ *>(p)); });
+
+            IUnknown *own_bc = nullptr;
+            IUnknown *use_bc = pbc;
+            if (!use_bc) {
+                auto cbc = api_fn<HRESULT (WINAPI *)(DWORD, IUnknown **)>("ole32", "CreateBindCtx");
+                if (cbc && cbc(0, &own_bc) >= 0 && own_bc) use_bc = own_bc;
+            }
+            tt::UnwindUndo bc_undo(own_bc, [](void *p) { if (p) tt::com_release_safe(static_cast<IUnknown *>(p)); });
+
+            struct BindStage { GUID iid; void *out; };
+            auto *bs = (BindStage *)tt_heap_alloc(sizeof(BindStage), true);
+            if (!bs) {
+                bc_undo.end(); if (own_bc) tt::com_release_safe(own_bc);
+                mk_undo.end(); tt::com_release_safe(mk);
+                return E_OUTOFMEMORY;
+            }
+            tt::UnwindUndo bs_undo(bs, tt_heap_free);
+            bs->iid = IID_IUnknown;
+            { tt::AppCall app; hr = mk->BindToObject(use_bc, nullptr, bs->iid, &bs->out); }
+            IUnknown *bound = static_cast<IUnknown *>(bs->out);
+            bool bound_valid = (hr >= 0 && bound && tt_probe_com_iface(bound, 3, true));
+            tt::UnwindUndo bound_undo(bound_valid ? bound : nullptr, [](void *p) {
+                if (p) tt::com_release_safe(static_cast<IUnknown *>(p));
+            });
+            bs_undo.end();
+            tt_heap_free(bs);
+            bc_undo.end();
+            if (own_bc) tt::com_release_safe(own_bc);
+            mk_undo.end();
+            tt::com_release_safe(mk);
+
+            if (!bound_valid) {
+                bound_undo.end();
+                return hr < 0 ? hr : OLE_E_CANT_BINDTOSOURCE_;
+            }
+            auto *nb = new (std::nothrow) GuestRef<IUnknown>(bound);
+            bound_undo.end();
+            if (!nb) { tt::com_release_safe(bound); return E_OUTOFMEMORY; }
+            bool stale = false;
+            GuestRef<IUnknown> *old_bound = nullptr;
+            {
+                tt::ScopedLock lk(owner_->mu_);
+                if (owner_->src_moniker_ != mk_ref) {
+                    stale = true;
+                } else {
+                    old_bound = owner_->bound_src_;
+                    owner_->bound_src_ = nb;
+                }
+            }
+            if (stale) {
+                nb->drop();
+                return OLE_E_CANT_BINDTOSOURCE_;
+            }
+            if (old_bound) old_bound->drop();
+            return S_OK;
+        }
+        HRESULT WINAPI BindIfRunning() override
+        {
+            SelfPin pin(owner_);
+            GuestRef<IUnknown> *mk_ref = nullptr;
+            {
+                tt::ScopedLock lk(owner_->mu_);
+                if (owner_->bound_src_) return S_OK;
+                mk_ref = owner_->src_moniker_;
+                if (mk_ref) mk_ref->grab();
+            }
+            if (!mk_ref) return S_OK;
+            GuestRefPin mk_pin(mk_ref);
+            IMoniker_ *mk = nullptr;
+            HRESULT hr = p123_qi_guest(mk_ref->ptr_, IID_IMoniker_, &mk);
+            if (hr < 0 || !mk) return S_OK;
+            if (!tt_probe_com_slots(mk, {15}, true)) { tt::com_release_safe(mk); return S_OK; }
+            tt::UnwindUndo mk_undo(mk, [](void *p) { tt::com_release_safe(static_cast<IMoniker_ *>(p)); });
+            IUnknown *bc = nullptr;
+            auto cbc = api_fn<HRESULT (WINAPI *)(DWORD, IUnknown **)>("ole32", "CreateBindCtx");
+            if (cbc) cbc(0, &bc);
+            tt::UnwindUndo bc_undo(bc, [](void *p) { if (p) tt::com_release_safe(static_cast<IUnknown *>(p)); });
+            HRESULT running = S_FALSE;
+            { tt::AppCall app; running = mk->IsRunning(bc, nullptr, nullptr); }
+            mk_undo.end();
+            tt::com_release_safe(mk);
+            if (running == S_OK) BindToSource(0, bc);
+            bc_undo.end();
+            if (bc) tt::com_release_safe(bc);
+            return S_OK;
+        }
         HRESULT WINAPI GetBoundSource(IUnknown **ppunk) override
         {
             if (!ppunk || !tt_mem_writable(ppunk, sizeof(void *))) return E_POINTER;
             *ppunk = nullptr;
-            return E_FAIL;
+            GuestRef<IUnknown> *b = nullptr;
+            {
+                tt::ScopedLock lk(owner_->mu_);
+                b = owner_->bound_src_;
+                if (b) b->grab();
+            }
+            if (!b) return E_FAIL;
+            GuestRefPin b_pin(b);
+            if (!tt::com_addref_safe(b->ptr_)) return E_FAIL;
+            if (!tt_poke(ppunk, b->ptr_)) { tt::com_release_safe(b->ptr_); return E_POINTER; }
+            return S_OK;
         }
-        HRESULT WINAPI UnbindSource() override { return S_OK; }
-        HRESULT WINAPI Update(IUnknown *) override { return S_OK; }
+        HRESULT WINAPI UnbindSource() override
+        {
+            SelfPin pin(owner_);
+            GuestRef<IUnknown> *old = nullptr;
+            {
+                tt::ScopedLock lk(owner_->mu_);
+                old = owner_->bound_src_;
+                owner_->bound_src_ = nullptr;
+            }
+            if (old) old->drop();
+            return S_OK;
+        }
+        HRESULT WINAPI Update(IUnknown *pbc) override
+        {
+            if (pbc && !tt_probe_com_iface(pbc, 3, true)) return E_INVALIDARG;
+            SelfPin pin(owner_);
+            bool has_mk = false, has_bound = false;
+            {
+                tt::ScopedLock lk(owner_->mu_);
+                has_mk = owner_->src_moniker_ != nullptr;
+                has_bound = owner_->bound_src_ != nullptr;
+            }
+            if (!has_bound && has_mk) return BindToSource(0, pbc);
+            return S_OK;
+        }
     };
 
     struct PersistStgTearOff final : IPersistStorage_ {
@@ -7595,11 +7907,205 @@ class StdOleLinkObj final : public IOleObject_ {
             *pClassID = CLSID_StdOleLink_;
             return S_OK;
         }
-        HRESULT WINAPI IsDirty() override { return S_FALSE; }
-        HRESULT WINAPI InitNew(IUnknown *) override { return S_OK; }
-        HRESULT WINAPI Load(IUnknown *) override { return S_OK; }
-        HRESULT WINAPI Save(IUnknown *, BOOL) override { return S_OK; }
-        HRESULT WINAPI SaveCompleted(IUnknown *) override { return S_OK; }
+        HRESULT WINAPI IsDirty() override
+        {
+            tt::ScopedLock lk(owner_->mu_);
+            return owner_->dirty_ ? S_OK : S_FALSE;
+        }
+        HRESULT WINAPI InitNew(IUnknown *pStg) override
+        {
+            if (pStg && !tt_probe_com_iface(pStg, 3, true)) return E_INVALIDARG;
+            SelfPin pin(owner_);
+            GuestRef<IUnknown> *old_mk = nullptr, *old_bound = nullptr;
+            {
+                tt::ScopedLock lk(owner_->mu_);
+                old_mk = owner_->src_moniker_; owner_->src_moniker_ = nullptr;
+                old_bound = owner_->bound_src_; owner_->bound_src_ = nullptr;
+                owner_->src_clsid_ = CLSID_NULL_;
+                owner_->src_display_.clear();
+                owner_->update_opt_ = 1;
+                owner_->dirty_ = true;
+            }
+            if (old_bound) old_bound->drop();
+            if (old_mk) old_mk->drop();
+            return S_OK;
+        }
+        HRESULT WINAPI Load(IUnknown *pStg) override
+        {
+            if (!pStg || !tt_probe_com_iface(pStg, 3, true)) return E_INVALIDARG;
+            SelfPin pin(owner_);
+            IStorage_Pkg_ *stg = nullptr;
+            HRESULT hr = p123_qi_guest(pStg, IID_IStorage_, &stg);
+            if (hr < 0 || !stg) return hr < 0 ? hr : E_NOINTERFACE;
+            if (!tt_probe_com_iface(stg, 5, true)) { tt::com_release_safe(stg); return E_INVALIDARG; }
+            tt::UnwindUndo stg_undo(stg, [](void *p) { tt::com_release_safe(static_cast<IStorage_Pkg_ *>(p)); });
+
+            static const WCHAR kOleStream[] = { 1, 'O', 'l', 'e', 0 };
+            struct OpenStage { WCHAR name[8]; void *stm_raw; };
+            auto *os = (OpenStage *)tt_heap_alloc(sizeof(OpenStage), true);
+            if (!os) { stg_undo.end(); tt::com_release_safe(stg); return E_OUTOFMEMORY; }
+            memcpy(os->name, kOleStream, sizeof(kOleStream));
+            {
+                tt::UnwindUndo os_undo(os, tt_heap_free);
+                tt::AppCall app;
+                hr = stg->OpenStream(os->name, nullptr, 0x10u /* STGM_READ | STGM_SHARE_EXCLUSIVE */, 0, &os->stm_raw);
+                os_undo.end();
+            }
+            void *stm_raw = os->stm_raw;
+            tt_heap_free(os);
+            stg_undo.end();
+            tt::com_release_safe(stg);
+            if (hr < 0 || !stm_raw) return S_OK; /* empty storage without \1Ole */
+            if (!tt_probe_com_iface(stm_raw, 5, true)) { tt::com_release_safe(reinterpret_cast<IUnknown *>(stm_raw)); return E_INVALIDARG; }
+            auto *stm = reinterpret_cast<ISequentialStream_ *>(stm_raw);
+            tt::UnwindUndo stm_undo(static_cast<void *>(stm), [](void *p) { tt::com_release_safe(static_cast<ISequentialStream_ *>(p)); });
+
+            struct OleLinkHdr {
+                uint32_t ver, flags, upd, res0, res1;
+                GUID     clsid;
+                uint32_t disp_chars;
+            };
+            OleLinkHdr hdr{};
+            size_t got = 0;
+            hr = p123_stream_read_exact(stm, &hdr, sizeof(hdr), &got);
+            if (hr < 0 || got < sizeof(hdr) || hdr.ver != 0x02000001u) {
+                stm_undo.end();
+                tt::com_release_safe(stm);
+                return hr < 0 ? hr : S_OK;
+            }
+            std::u16string disp;
+            hr = p123_stream_read_u16_exact(stm, hdr.disp_chars, &disp);
+            if (hr < 0) {
+                stm_undo.end();
+                tt::com_release_safe(stm);
+                return hr;
+            }
+            uint32_t has_mk = 0;
+            size_t got_m = 0;
+            hr = p123_stream_read_exact(stm, &has_mk, sizeof(has_mk), &got_m);
+            IUnknown *loaded_mk = nullptr;
+            if (hr >= 0 && got_m == sizeof(has_mk) && has_mk == 1u) {
+                auto olfs = api_fn<HRESULT (WINAPI *)(IUnknown *, const GUID *, void **)>("ole32", "OleLoadFromStream");
+                if (olfs) {
+                    void *mk_out = nullptr;
+                    HRESULT lhr = olfs(stm, &IID_IMoniker_, &mk_out);
+                    if (lhr >= 0 && mk_out && tt_probe_com_iface(mk_out, 3, true))
+                        loaded_mk = static_cast<IUnknown *>(mk_out);
+                }
+            }
+            tt::UnwindUndo lmk_undo(loaded_mk, [](void *p) {
+                if (p) tt::com_release_safe(static_cast<IUnknown *>(p));
+            });
+            stm_undo.end();
+            tt::com_release_safe(stm);
+
+            GuestRef<IUnknown> *nb = nullptr;
+            if (loaded_mk) {
+                nb = new (std::nothrow) GuestRef<IUnknown>(loaded_mk);
+                lmk_undo.end();
+                if (!nb) { tt::com_release_safe(loaded_mk); return E_OUTOFMEMORY; }
+            } else {
+                lmk_undo.end();
+            }
+            GuestRef<IUnknown> *old_mk = nullptr, *old_bound = nullptr;
+            {
+                tt::ScopedLock lk(owner_->mu_);
+                if (hdr.upd == 1 || hdr.upd == 3) owner_->update_opt_ = hdr.upd;
+                owner_->src_clsid_ = hdr.clsid;
+                owner_->src_display_ = std::move(disp);
+                old_mk = owner_->src_moniker_; owner_->src_moniker_ = nb;
+                old_bound = owner_->bound_src_; owner_->bound_src_ = nullptr;
+                owner_->dirty_ = false;
+            }
+            if (old_bound) old_bound->drop();
+            if (old_mk) old_mk->drop();
+            return S_OK;
+        }
+        HRESULT WINAPI Save(IUnknown *pStgSave, BOOL fSameAsLoad) override
+        {
+            (void)fSameAsLoad;
+            if (!pStgSave || !tt_probe_com_iface(pStgSave, 3, true)) return E_INVALIDARG;
+            SelfPin pin(owner_);
+            IStorage_Pkg_ *stg = nullptr;
+            HRESULT hr = p123_qi_guest(pStgSave, IID_IStorage_, &stg);
+            if (hr < 0 || !stg) return hr < 0 ? hr : E_NOINTERFACE;
+            if (!tt_probe_com_iface(stg, 5, true)) { tt::com_release_safe(stg); return E_INVALIDARG; }
+            tt::UnwindUndo stg_undo(stg, [](void *p) { tt::com_release_safe(static_cast<IStorage_Pkg_ *>(p)); });
+
+            DWORD upd = 1;
+            GUID clsid = CLSID_NULL_;
+            std::u16string disp;
+            GuestRef<IUnknown> *mk_ref = nullptr;
+            {
+                tt::ScopedLock lk(owner_->mu_);
+                upd = owner_->update_opt_;
+                clsid = owner_->src_clsid_;
+                disp = owner_->src_display_;
+                mk_ref = owner_->src_moniker_;
+                if (mk_ref) mk_ref->grab();
+            }
+            GuestRefPin mk_pin(mk_ref);
+
+            static const WCHAR kOleStream[] = { 1, 'O', 'l', 'e', 0 };
+            struct CreateStage { WCHAR name[8]; void *stm_raw; };
+            auto *cs = (CreateStage *)tt_heap_alloc(sizeof(CreateStage), true);
+            if (!cs) { stg_undo.end(); tt::com_release_safe(stg); return E_OUTOFMEMORY; }
+            memcpy(cs->name, kOleStream, sizeof(kOleStream));
+            {
+                tt::UnwindUndo cs_undo(cs, tt_heap_free);
+                tt::AppCall app;
+                hr = stg->CreateStream(cs->name, 0x1012u /* STGM_READWRITE | STGM_SHARE_EXCLUSIVE | STGM_CREATE */, 0, 0, &cs->stm_raw);
+                cs_undo.end();
+            }
+            void *stm_raw = cs->stm_raw;
+            tt_heap_free(cs);
+            stg_undo.end();
+            tt::com_release_safe(stg);
+            if (hr < 0 || !stm_raw) return hr < 0 ? hr : E_FAIL;
+            if (!tt_probe_com_iface(stm_raw, 5, true)) { tt::com_release_safe(reinterpret_cast<IUnknown *>(stm_raw)); return E_INVALIDARG; }
+            auto *stm = reinterpret_cast<ISequentialStream_ *>(stm_raw);
+            tt::UnwindUndo stm_undo(static_cast<void *>(stm), [](void *p) { tt::com_release_safe(static_cast<ISequentialStream_ *>(p)); });
+
+            IUnknown *mk_ps = nullptr;
+            if (mk_ref && mk_ref->ptr_) {
+                if (p123_qi_guest(mk_ref->ptr_, IID_IPersistStream_, &mk_ps) < 0) mk_ps = nullptr;
+            }
+            tt::UnwindUndo ps_undo(mk_ps, [](void *p) { if (p) tt::com_release_safe(static_cast<IUnknown *>(p)); });
+
+            struct OleLinkHdr {
+                uint32_t ver, flags, upd, res0, res1;
+                GUID     clsid;
+                uint32_t disp_chars;
+            };
+            if (disp.size() > 0xFFFFFFFFu) {
+                hr = E_OUTOFMEMORY;
+            } else {
+                OleLinkHdr hdr = { 0x02000001u, 1u, upd, 0u, 0u, clsid, (uint32_t)disp.size() };
+                hr = p123_stream_write_all(stm, &hdr, sizeof(hdr));
+                if (hr >= 0 && hdr.disp_chars > 0)
+                    hr = p123_stream_write_all(stm, disp.data(), (size_t)hdr.disp_chars * sizeof(char16_t));
+                uint32_t has_mk = mk_ps ? 1u : 0u;
+                if (hr >= 0) hr = p123_stream_write_all(stm, &has_mk, sizeof(has_mk));
+                if (hr >= 0 && mk_ps) {
+                    auto osts = api_fn<HRESULT (WINAPI *)(IUnknown *, IUnknown *)>("ole32", "OleSaveToStream");
+                    if (osts) hr = osts(mk_ps, stm);
+                }
+            }
+            ps_undo.end();
+            if (mk_ps) tt::com_release_safe(mk_ps);
+            stm_undo.end();
+            tt::com_release_safe(stm);
+            if (hr >= 0) {
+                tt::ScopedLock lk(owner_->mu_);
+                owner_->dirty_ = false;
+            }
+            return hr;
+        }
+        HRESULT WINAPI SaveCompleted(IUnknown *pStgNew) override
+        {
+            if (pStgNew && !tt_probe_com_iface(pStgNew, 3, true)) return E_INVALIDARG;
+            return S_OK;
+        }
         HRESULT WINAPI HandsOffStorage() override { return S_OK; }
     };
 
@@ -7609,9 +8115,11 @@ class StdOleLinkObj final : public IOleObject_ {
     PersistStgTearOff persist_;
     GuestRef<IUnknown> *site_ = nullptr;
     GuestRef<IUnknown> *src_moniker_ = nullptr;
+    GuestRef<IUnknown> *bound_src_ = nullptr;
     GUID src_clsid_ = CLSID_NULL_;
     std::u16string src_display_;
     DWORD update_opt_ = 1; /* OLEUPDATE_ALWAYS */
+    bool dirty_ = false;
     GuestRef<IOleAdviseHolder_p123_> *adv_holder_ = nullptr;
     SIZEL_p123_ extent_ = { 0, 0 };
     bool has_extent_ = false;
@@ -7641,6 +8149,7 @@ public:
     {
         if (adv_holder_) adv_holder_->drop();
         if (site_) site_->drop();
+        if (bound_src_) bound_src_->drop();
         if (src_moniker_) src_moniker_->drop();
         pthread_mutex_destroy(&mu_);
     }
@@ -9139,11 +9648,6 @@ public:
 /* ==================================================================
  * GROUP 11: packager — Package (2 CLSIDs: Package + Package_Alt)
  * ================================================================== */
-
-struct IStorage_Pkg_ : IUnknown {
-    virtual HRESULT WINAPI CreateStream(const WCHAR *, DWORD, DWORD, DWORD, void **) = 0;
-    virtual HRESULT WINAPI OpenStream(const WCHAR *, void *, DWORD, DWORD, void **) = 0;
-};
 
 class PackageObj final : public IOleObject_ {
     struct PersistStgTearOff final : IPersistStorage_ {

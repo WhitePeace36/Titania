@@ -1465,14 +1465,19 @@ bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst,
 
     /* DUPLICATE_SAME_ATTRIBUTES: the source's inherit and protect-from-close flags (local or cross-process) */
     uint8_t flags = (opts & 4) ? src_flags : (inherit ? 1 : 0);
-    if ((!dst && tpid == me) || !tpid) drop_o();
+    if (!tpid) drop_o();
     else if (tpid == me) {
         HANDLE nh = nullptr;
-        /* DUPLICATE_CLOSE_SOURCE in our own process: the copy takes the source's canonical value (Windows) */
+        /* DUPLICATE_CLOSE_SOURCE in our own process: the copy takes the source's canonical value (Windows),
+         * even when lpTargetHandle == NULL (Win11 26100 S144-WO-09, S145-RP-04). */
         if (close_src && spid == me && src_hold && handle_replace(src, src_hold.get(), o, flags, want, pinned)) { close_src = false; nh = (HANDLE)((uintptr_t)src & ~(uintptr_t)3); }
-        if (!nh) nh = handle_alloc_flags_access(o, flags, want, pinned);
-        if (!nh) { tt_object_release(o); return fail(ERROR_NOT_ENOUGH_MEMORY); }
-        memcpy(dst, &nh, sizeof nh);
+        if (!dst) {
+            if (!nh) drop_o();
+        } else {
+            if (!nh) nh = handle_alloc_flags_access(o, flags, want, pinned);
+            if (!nh) { tt_object_release(o); return fail(ERROR_NOT_ENOUGH_MEMORY); }
+            memcpy(dst, &nh, sizeof nh);
+        }
     } else {   /* into another process: through a temporary handle of ours */
         if (tp_ref && tt_spawn_obj_ended(tp_ref.get())) {
             drop_o();

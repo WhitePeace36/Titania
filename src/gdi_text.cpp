@@ -2378,7 +2378,7 @@ static WINAPI BOOL tt_GetCharABCWidthsFloatW(HDC h, UINT first, UINT last, ABCFL
 static bool glyph_indices(HDC h, const WCHAR *s, int n, WORD *out, DWORD flags);
 static DWORD get_glyph_indices_w(HDC h, LPCWSTR s, int n, WORD *out, DWORD flags)
 {
-    if (!s || !out || n < 0) return 0xFFFFFFFF;
+    if (!s || !out || n <= 0) return 0xFFFFFFFF;
     size_t bytes = 0;
     /* Win11: probe before allocating so huge/unmapped n fails cleanly without clobbering LastError (sweep112) */
     if (!tt::checked_mul((size_t)n, sizeof(WCHAR), &bytes) ||
@@ -2425,10 +2425,13 @@ static WINAPI DWORD tt_GetGlyphIndicesW(HDC h, LPCWSTR s, int n, WORD *out, DWOR
 static WINAPI DWORD tt_GetGlyphIndicesA(HDC h, LPCSTR s, int n, WORD *out, DWORD flags)
 {
     if (n < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0xFFFFFFFF; }
+    if (n == 0) return (s && out && gdi_has_dc(h, false)) ? 0 : 0xFFFFFFFF;
     if (n > 0 && (!s || !tt_mem_readable(s, (size_t)n))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return 0xFFFFFFFF;
     }
+    if (!out) return 0xFFFFFFFF; /* Win11 26100 (S146-RP-13): NULL out -> GDI_ERROR/kept */
+    if (!gdi_has_dc(h, false)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0xFFFFFFFF; } /* Win11 26100 (S146-OPEN-10): invalid/NULL HDC -> 87 */
     /* convert using the selected font's charset code page (not only ACP) */
     UINT cp = font_cp_of(h);
     size_t wlen = (size_t)n + 1u, wbytes = 0;
@@ -3714,9 +3717,10 @@ static WINAPI DWORD tt_GetCharacterPlacementW(HDC h, LPCWSTR s, int n, int max, 
             if (snap.lpOrder) snap.lpOrder[i] = (UINT)i;
             if (snap.lpOutString) snap.lpOutString[i] = s[i];
         }
-        if (snap.lpGlyphs) get_glyph_indices_w(h, s, cnt, (WORD *)snap.lpGlyphs, 0);
+        if (snap.lpGlyphs && cnt > 0) get_glyph_indices_w(h, s, cnt, (WORD *)snap.lpGlyphs, 0);
         r->nGlyphs = (UINT)cnt; r->nMaxFit = fit;
     }
+    tt_set_last_error(0);
     return (DWORD)(sz.cx | (sz.cy << 16));
 }
 

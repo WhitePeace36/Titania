@@ -703,7 +703,8 @@ static void test_webauthn_default(void)
 
     BOOL avail = TRUE;
     CHECK(pUvpa(&avail) == S_OK && avail == FALSE, "UVPA default FALSE");
-    CHECK(pUvpa(NULL) == E_INVALIDARG, "UVPA NULL");
+    /* Win11 26100 (S144-OPEN-3 / S144-RP-18 + own-tests/table.tsv): NULL pbAvailable returns S_OK */
+    CHECK(pUvpa(NULL) == S_OK, "UVPA NULL");
     CHECK(pUvpa((BOOL *)(uintptr_t)0x1000) == (HRESULT)0x800703E6u, "UVPA bad ptr");
 
     CHECK(wcscmp(pErrName(S_OK), L"Success") == 0, "GetErrorName S_OK");

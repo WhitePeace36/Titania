@@ -232,7 +232,9 @@ static void test_cms52_53_metafile(void)
     UINT sz = GetEnhMetaFileBits(hemf, 0, NULL);
     UINT hsz = GetEnhMetaFileHeader(hemf, 0, NULL);
     CHECK(sz > 100, "GetEnhMetaFileBits query size=%u", sz);
-    CHECK(hsz == sizeof(ENHMETAHEADER), "GetEnhMetaFileHeader query size=%u want=%u", hsz, (unsigned)sizeof(ENHMETAHEADER));
+    /* Win11 26100 (S145-OPEN-14 / S145-WO-49): GetEnhMetaFileHeader(hemf, 0, NULL) returns full EMR_HEADER::nSize
+     * including the 11-WCHAR description L"App\0Title\0" (108 + ((11*2 + 3) & ~3) = 132). */
+    CHECK(hsz == sizeof(ENHMETAHEADER) + 24, "GetEnhMetaFileHeader query size=%u want=%u", hsz, (unsigned)(sizeof(ENHMETAHEADER) + 24));
 
     BYTE *buf = (BYTE *)malloc(sz + 64);
     CHECK(buf != NULL, "malloc bits buf");
