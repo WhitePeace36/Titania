@@ -2033,7 +2033,7 @@ extern "C" WINAPI USHORT tt_backtrace_from(void *ctxp, ULONG skip, ULONG n, void
         ebp = (ULONG_PTR)next_w;
     }
 #endif
-    if (hash) {
+    if (hash && got) {   /* Win11 26100: leave *BackTraceHash untouched when 0 frames are captured */
         NTSTATUS pst = 0;
         (void)tt_probe_write_val(hash, sum, &pst);
     }

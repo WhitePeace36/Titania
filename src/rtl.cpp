@@ -1227,13 +1227,13 @@ static WINAPI NTSTATUS tt_RtlIpv4StringToAddressExW(const WCHAR *s, BOOLEAN stri
 }
 template <class C> static NTSTATUS ipv4_to_string_ex(const void *addr, USHORT port, C *buf, ULONG *len)
 {
-    if (!addr || !buf || !len) return ST_INVALID_PARAMETER;
+    if (!addr || !len) return ST_INVALID_PARAMETER;
     char t[32];
     const BYTE *a = (const BYTE *)addr;
     int n = snprintf(t, sizeof t, "%u.%u.%u.%u", a[0], a[1], a[2], a[3]);
     if (port) n += snprintf(t + n, sizeof t - (size_t)n, ":%u", __builtin_bswap16(port));
     ULONG need = (ULONG)n + 1;
-    if (*len < need) { *len = need; return ST_INVALID_PARAMETER; }
+    if (!buf || *len < need) { *len = need; return ST_INVALID_PARAMETER; }
     for (ULONG i = 0; i < need; i++) buf[i] = (C)t[i];
     *len = need;
     return ST_SUCCESS;

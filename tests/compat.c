@@ -954,11 +954,15 @@ static void test_topology(void)
         CHECK((DWORD)__builtin_popcountll(bits) == cpus);
         free(buf);
     }
-    /* unknown relationships: ERROR_GEN_FAILURE; the 64-bit kernelbase reports an empty length, the 32-bit one keeps it */
+    /* unknown relationships: ERROR_GEN_FAILURE (64-bit reports empty length, 32-bit keeps it);
+     * x64 Win11 26100 probes (buf, *len) first when *len > 0 -> ERROR_NOACCESS with *len preserved */
     LOGICAL_PROCESSOR_RELATIONSHIP bad[] = { 8, 0x1234, -1 };
+    BYTE scratch[8];
     for (int i = 0; i < 3; i++) {
         len = 5; SetLastError(0);
-        CHECK(!GetLogicalProcessorInformationEx(bad[i], NULL, &len) && GetLastError() == ERROR_GEN_FAILURE && len == (sizeof(void *) == 8 ? 0 : 5));
+        CHECK(!GetLogicalProcessorInformationEx(bad[i], (void *)scratch, &len) && GetLastError() == ERROR_GEN_FAILURE && len == (sizeof(void *) == 8 ? 0 : 5));
+        len = 5; SetLastError(0);
+        CHECK(!GetLogicalProcessorInformationEx(bad[i], NULL, &len) && GetLastError() == (DWORD)(sizeof(void *) == 8 ? ERROR_NOACCESS : ERROR_GEN_FAILURE) && len == 5);
     }
     /* processor groups: only group 0 (and ALL_PROCESSOR_GROUPS) */
     SetLastError(0); CHECK(GetActiveProcessorCount(0) == cpus && GetLastError() == 0);

@@ -579,6 +579,9 @@ static WINAPI BOOL tt_GetLogicalProcessorInformation(void *buf, DWORD *len)
 static WINAPI BOOL tt_GetLogicalProcessorInformationEx(int rel, void *buf, DWORD *len)
 {
     if (!len || !tt_mem_writable(len, sizeof(DWORD))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    DWORD in_len = tt_rd32_le(len);
+    /* Win11 26100 x64 probes (buf, *len) before checking rel, leaving *len untouched on ERROR_NOACCESS. */
+    if (TT_64 && in_len > 0 && (!buf || !tt_mem_writable(buf, in_len))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     if ((unsigned)rel > 7 && rel != 0xFFFF) {   /* past RelationProcessorModule: ERROR_GEN_FAILURE, an empty length (32-bit: kept) */
         if (TT_64) tt_wr32_le(len, 0);
         tt_set_last_error(31 /* ERROR_GEN_FAILURE */);
@@ -629,8 +632,7 @@ static WINAPI BOOL tt_GetLogicalProcessorInformationEx(int rel, void *buf, DWORD
         memcpy(&out[o + 32 + 40], &m, sizeof m);
     }
     DWORD need = (DWORD)out.size();
-    DWORD cur_len = tt_rd32_le(len);
-    if (!buf || cur_len < need) { tt_wr32_le(len, need); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (!buf || in_len < need) { tt_wr32_le(len, need); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     if (!tt_mem_writable(buf, need)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     memcpy(buf, out.data(), need);
     tt_wr32_le(len, need);

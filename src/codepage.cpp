@@ -1412,9 +1412,14 @@ static WINAPI UINT tt_GetConsoleOutputCP(void)
     if (tt_console_cp_io(true, &cp, nullptr) && cp) return cp;
     return console_out_cp;
 }
+static bool cp_is_valid(UINT cp)
+{
+    /* the pseudo code pages CP_ACP etc. are not code pages */
+    return cp == 65001 || cp == 65000 || tt_cp_find(cp) != nullptr;   /* CP_SYMBOL converts but is no installed code page (bug: TRUE) */
+}
 static WINAPI BOOL tt_SetConsoleCP(UINT cp)
 {
-    if (cp != 65001 && !tt_cp_find(cp)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!cp_is_valid(cp)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!tt_console_attached()) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     console_cp = cp;
     tt_console_cp_io(false, nullptr, &cp);
@@ -1422,7 +1427,7 @@ static WINAPI BOOL tt_SetConsoleCP(UINT cp)
 }
 static WINAPI BOOL tt_SetConsoleOutputCP(UINT cp)
 {
-    if (cp != 65001 && !tt_cp_find(cp)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!cp_is_valid(cp)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!tt_console_attached()) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     console_out_cp = cp;
     tt_console_cp_io(true, nullptr, &cp);
@@ -1436,8 +1441,7 @@ unsigned tt_console_cp(bool output)
 }
 static WINAPI BOOL tt_IsValidCodePage(UINT cp)
 {
-    /* the pseudo code pages CP_ACP etc. are not code pages */
-    return cp == 65001 || cp == 65000 || tt_cp_find(cp) != nullptr;   /* CP_SYMBOL converts but is no installed code page (bug: TRUE) */
+    return cp_is_valid(cp);
 }
 static WINAPI BOOL tt_GetCPInfo(UINT cp, CPINFO_ *out)
 {
