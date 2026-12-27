@@ -1871,12 +1871,15 @@ HRESULT create_docfile(const WCHAR *name, DWORD mode, int version, IStorage **ou
 {
     HRESULT hr = check_create_mode(mode);
     if (hr < 0) return hr;
-    WCHAR tmp[1024];
+    std::unique_ptr<WCHAR[]> tmp_buf;
     if (!name) {
         /* a temporary compound file with a unique name, gone after the last Release */
+        tmp_buf.reset(new (std::nothrow) WCHAR[2048]);
+        if (!tmp_buf) return cfb::STG_E_INSUFFICIENTMEMORY;
+        WCHAR *tmp = tmp_buf.get();
+        WCHAR *dir = tmp + 1024;
         K32(GetTempPathW, DWORD (WINAPI *)(DWORD, WCHAR *));
         K32(GetTempFileNameW, UINT (WINAPI *)(const WCHAR *, const WCHAR *, UINT, WCHAR *));
-        WCHAR dir[1024];
         static const WCHAR pfx[] = { 'S', 'T', 'O', 0 };
         DWORD n = GetTempPathW_(1024, dir);
         if (!n || n >= 1024 || !GetTempFileNameW_(dir, pfx, 0, tmp)) return cfb::STG_E_INSUFFICIENTMEMORY;

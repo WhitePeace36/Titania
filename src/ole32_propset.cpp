@@ -1224,12 +1224,22 @@ public:
         bool has_name = false;
         ustr name;
     };
+    template <class T>
+    static bool try_resize_vec(std::vector<T> &v, size_t n)
+    {
+        if (!n) { v.clear(); return true; }
+        size_t bytes = 0;
+        if (n > v.max_size() || !tt::checked_mul(n, sizeof(T), &bytes)) return false;
+        if (n > v.capacity() && !tt::try_alloc_probe(bytes)) return false;
+        v.resize(n);
+        return true;
+    }
     static HRESULT stage_specs(ULONG n, const PROPSPEC_ *spec, std::vector<StagedSpec> &out)
     {
         size_t bytes = 0;
         if (!tt::checked_mul((size_t)n, sizeof(PROPSPEC_), &bytes) || !tt_mem_readable(spec, bytes))
             return E_POINTER;
-        out.resize(n);
+        if (!try_resize_vec(out, n)) return E_OUTOFMEMORY;
         for (ULONG i = 0; i < n; i++) {
             PROPSPEC_ ps{};
             memcpy(&ps, &spec[i], sizeof ps);
@@ -1237,11 +1247,12 @@ public:
             if (ps.ulKind == PRSPEC_PROPID) {
                 out[i].propid = ps.propid;
             } else if (ps.ulKind == PRSPEC_LPWSTR && ps.lpwstr) {
-                size_t wlen = 0;
+                size_t wlen = 0, wbytes = 0;
                 if (!tt_peek_len(ps.lpwstr, &wlen)) return E_POINTER;
+                if (!tt::checked_mul(wlen, sizeof(WCHAR), &wbytes)) return E_OUTOFMEMORY;
                 out[i].has_name = true;
-                out[i].name.resize(wlen);
-                if (wlen && !tt_peek_copy(&out[i].name[0], ps.lpwstr, wlen * sizeof(WCHAR))) return E_POINTER;
+                if (!tt_probe_try_resize_str(out[i].name, wlen)) return E_OUTOFMEMORY;
+                if (wlen && !tt_peek_copy(&out[i].name[0], ps.lpwstr, wbytes)) return E_POINTER;
             }
         }
         return S_OK;
@@ -1282,8 +1293,10 @@ public:
         };
         auto *rb = new (std::nothrow) ReadBatch();
         if (!rb) return E_OUTOFMEMORY;
-        rb->plan.resize(n);
-        rb->staged_out.resize(n);
+        if (!try_resize_vec(rb->plan, n) || !try_resize_vec(rb->staged_out, n)) {
+            delete rb;
+            return E_OUTOFMEMORY;
+        }
         tt::UnwindUndo rb_u(rb, [](void *p) { delete static_cast<ReadBatch *>(p); });
         HRESULT hr = S_OK;
         {
@@ -1351,10 +1364,9 @@ public:
         tt::UnwindUndo wb_u(wb, [](void *p) { delete static_cast<WriteBatch *>(p); });
         HRESULT shr = stage_specs(n, spec, wb->specs);
         if (shr < 0) { wb_u.end(); delete wb; self_u.end(); Release(); return shr; }
-        wb->in_snap.resize(n);
+        if (!try_resize_vec(wb->in_snap, n)) { wb_u.end(); delete wb; self_u.end(); Release(); return E_OUTOFMEMORY; }
         if (!tt_peek_copy(wb->in_snap.data(), in, ib)) { wb_u.end(); delete wb; self_u.end(); Release(); return E_POINTER; }
-        wb->staged_objs.resize(n);
-        wb->raw_vts.resize(n);
+        if (!try_resize_vec(wb->staged_objs, n) || !try_resize_vec(wb->raw_vts, n)) { wb_u.end(); delete wb; self_u.end(); Release(); return E_OUTOFMEMORY; }
         for (ULONG i = 0; i < n; i++) {
             PV v = wb->in_snap[i];
             PV ref{};
@@ -1464,8 +1476,10 @@ public:
         if (!tt::checked_mul((size_t)n, sizeof(ULONG), &idb) || !tt_mem_readable(ids, idb) ||
             !tt::checked_mul((size_t)n, sizeof(WCHAR *), &ob) || !tt_mem_writable(out, ob))
             return E_POINTER;
-        std::vector<ULONG> klist(ids, ids + n);
-        std::vector<std::pair<bool, ustr>> snap(n);
+        std::vector<ULONG> klist;
+        std::vector<std::pair<bool, ustr>> snap;
+        if (!try_resize_vec(klist, n) || !try_resize_vec(snap, n)) return E_OUTOFMEMORY;
+        if (!tt_peek_copy(klist.data(), ids, idb)) return E_POINTER;
         {
             tt::CallLock l(&lock);
             if (reverted()) return cfb::STG_E_REVERTED;
@@ -1489,17 +1503,24 @@ public:
         if (!tt::checked_mul((size_t)n, sizeof(ULONG), &idb) || !tt_mem_readable(ids, idb) ||
             !tt::checked_mul((size_t)n, sizeof(WCHAR *), &nmb) || !tt_mem_readable(nm, nmb))
             return E_POINTER;
-        std::vector<ULONG> klist(ids, ids + n);
-        std::vector<cfb::ustr> nlist(n);
-        std::vector<bool> has_nm(n, false);
+        std::vector<ULONG> klist;
+        std::vector<const WCHAR *> nm_ptrs;
+        std::vector<cfb::ustr> nlist;
+        std::vector<uint8_t> has_nm;
+        if (!try_resize_vec(klist, n) || !try_resize_vec(nm_ptrs, n) ||
+            !try_resize_vec(nlist, n) || !try_resize_vec(has_nm, n))
+            return E_OUTOFMEMORY;
+        if (!tt_peek_copy(klist.data(), ids, idb) || !tt_peek_copy(nm_ptrs.data(), nm, nmb))
+            return E_POINTER;
         for (ULONG i = 0; i < n; i++) {
             if (klist[i] == PID_DICTIONARY) continue;
-            if (nm[i]) {
-                size_t wlen = 0;
-                if (!tt_peek_len(nm[i], &wlen)) return E_POINTER;
-                has_nm[i] = true;
-                nlist[i].resize(wlen);
-                if (wlen && !tt_peek_copy(&nlist[i][0], nm[i], wlen * sizeof(WCHAR))) return E_POINTER;
+            if (nm_ptrs[i]) {
+                size_t wlen = 0, wbytes = 0;
+                if (!tt_peek_len(nm_ptrs[i], &wlen)) return E_POINTER;
+                if (!tt::checked_mul(wlen, sizeof(WCHAR), &wbytes)) return E_OUTOFMEMORY;
+                has_nm[i] = 1;
+                if (!tt_probe_try_resize_str(nlist[i], wlen)) return E_OUTOFMEMORY;
+                if (wlen && !tt_peek_copy(&nlist[i][0], nm_ptrs[i], wbytes)) return E_POINTER;
             }
         }
         tt::CallLock l(&lock);
@@ -1520,7 +1541,9 @@ public:
         if (!ids) return E_INVALIDARG;
         size_t idb = 0;
         if (!tt::checked_mul((size_t)n, sizeof(ULONG), &idb) || !tt_mem_readable(ids, idb)) return E_POINTER;
-        std::vector<ULONG> klist(ids, ids + n);
+        std::vector<ULONG> klist;
+        if (!try_resize_vec(klist, n)) return E_OUTOFMEMORY;
+        if (!tt_peek_copy(klist.data(), ids, idb)) return E_POINTER;
         tt::CallLock l(&lock);
         if (reverted()) return cfb::STG_E_REVERTED;
         if (!writable()) return cfb::STG_E_ACCESSDENIED;

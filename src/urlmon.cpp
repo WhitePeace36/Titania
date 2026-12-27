@@ -2625,6 +2625,27 @@ HRESULT parse_uri(const std::u16string &input, DWORD dwFlags, ParsedUri &u, unsi
 }
 
 static bool com_vtbl_ok(const void *obj, size_t nslots);
+static bool read_guest_bstr_um(BSTR b, std::u16string &out)
+{
+    out.clear();
+    if (!b) return false;
+    if ((uintptr_t)b < 4 || !tt_mem_readable((const uint8_t *)b - 4, 4 + sizeof(WCHAR))) return false;
+    uint32_t bytes = 0;
+    if (!tt_probe_peek_copy(&bytes, (const uint8_t *)b - 4, 4)) return false;
+    size_t len = bytes / 2;
+    if (len) {
+        size_t nbytes = 0;
+        if (!tt::checked_mul(len, sizeof(WCHAR), &nbytes) || !tt_mem_readable(b, nbytes)) return false;
+        if (!tt_probe_try_resize_str(out, len)) return false;
+        if (!tt_probe_peek_copy(&out[0], b, nbytes)) { out.clear(); return false; }
+    }
+    return true;
+}
+static void free_guest_bstr_um(BSTR b)
+{
+    if (b && (uintptr_t)b >= 4 && tt_mem_readable((const uint8_t *)b - 4, 4 + sizeof(WCHAR)))
+        tt_SysFreeString(b);
+}
 
 class UriObj final : public tt::Com<UriObj, IUriPriv_> {
     class PersistStreamTearOff final : public IPersistStream_um {
@@ -3167,53 +3188,75 @@ public:
         BOOL eq = FALSE;
         if (!pUri) { memcpy(pfEqual, &eq, sizeof eq); return S_OK; }
         if (pUri == static_cast<IUri_ *>(this)) { eq = TRUE; memcpy(pfEqual, &eq, sizeof eq); return S_OK; }
-        if (!com_vtbl_ok(pUri, 25)) return E_INVALIDARG_;
+        if (!tt_probe_com_slots(pUri, { 7, 9, 18, 24 }, true)) return E_INVALIDARG_;
+
+        AddRef();
+        tt::UnwindUndo self_u(static_cast<IUri_ *>(this), [](void *x) { static_cast<IUri_ *>(x)->Release(); });
 
         /* Canonicalize both URIs to default canonical form for Win11 IsEqual parity
          * (handles NO_CANONICALIZE, FILE_USE_DOS_PATH, default port, and file: case insensitivity). */
-        auto canon_str = [](IUri_ *u_if, DWORD &scheme_out) -> std::pair<bool, std::u16string> {
+        auto canon_str = [](IUri_ *u_if, DWORD &scheme_out, bool guest) -> std::pair<bool, std::u16string> {
             scheme_out = URL_SCHEME_UNKNOWN_;
-            u_if->GetScheme(&scheme_out);
+            if (guest) { tt::AppCall app; u_if->GetScheme(&scheme_out); }
+            else u_if->GetScheme(&scheme_out);
             BSTR raw = nullptr;
-            std::u16string s;
-            if (u_if->GetRawUri(&raw) == S_OK && raw) {
-                s.assign((const char16_t *)raw, tt_SysStringLen(raw));
-                tt_SysFreeString(raw);
-                ParsedUri cp;
-                if (SUCCEEDED(parse_uri(s, Uri_CREATE_CANONICALIZE_ | Uri_CREATE_ALLOW_RELATIVE_ | Uri_CREATE_ALLOW_IMPLICIT_FILE_SCHEME_, cp))) {
-                    if (cp.has(Uri_PROPERTY_SCHEME_)) scheme_out = cp.dw[Uri_PROPERTY_SCHEME_ - 15];
-                    if (cp.has(Uri_PROPERTY_ABSOLUTE_URI_)) return { true, cp.str[Uri_PROPERTY_ABSOLUTE_URI_] };
-                    if (cp.has(Uri_PROPERTY_DISPLAY_URI_)) return { true, cp.str[Uri_PROPERTY_DISPLAY_URI_] };
+            HRESULT hr = E_FAIL_;
+            if (guest) { tt::AppCall app; hr = u_if->GetRawUri(&raw); }
+            else hr = u_if->GetRawUri(&raw);
+            if (hr == S_OK && raw) {
+                std::u16string s;
+                bool ok = read_guest_bstr_um(raw, s);
+                free_guest_bstr_um(raw);
+                if (ok) {
+                    ParsedUri cp;
+                    if (SUCCEEDED(parse_uri(s, Uri_CREATE_CANONICALIZE_ | Uri_CREATE_ALLOW_RELATIVE_ | Uri_CREATE_ALLOW_IMPLICIT_FILE_SCHEME_, cp))) {
+                        if (cp.has(Uri_PROPERTY_SCHEME_)) scheme_out = cp.dw[Uri_PROPERTY_SCHEME_ - 15];
+                        if (cp.has(Uri_PROPERTY_ABSOLUTE_URI_)) return { true, cp.str[Uri_PROPERTY_ABSOLUTE_URI_] };
+                        if (cp.has(Uri_PROPERTY_DISPLAY_URI_)) return { true, cp.str[Uri_PROPERTY_DISPLAY_URI_] };
+                    }
                 }
             } else if (raw) {
-                tt_SysFreeString(raw);
+                free_guest_bstr_um(raw);
             }
             BSTR b = nullptr;
-            if (u_if->GetAbsoluteUri(&b) == S_OK && b) {
-                s.assign((const char16_t *)b, tt_SysStringLen(b));
-                tt_SysFreeString(b);
-                return { true, s };
+            hr = E_FAIL_;
+            if (guest) { tt::AppCall app; hr = u_if->GetAbsoluteUri(&b); }
+            else hr = u_if->GetAbsoluteUri(&b);
+            if (hr == S_OK && b) {
+                std::u16string s;
+                bool ok = read_guest_bstr_um(b, s);
+                free_guest_bstr_um(b);
+                if (ok) return { true, std::move(s) };
+            } else if (b) {
+                free_guest_bstr_um(b);
             }
-            if (b) { tt_SysFreeString(b); b = nullptr; }
-            if (u_if->GetDisplayUri(&b) == S_OK && b) {
-                s.assign((const char16_t *)b, tt_SysStringLen(b));
-                tt_SysFreeString(b);
-                return { true, s };
+            b = nullptr;
+            hr = E_FAIL_;
+            if (guest) { tt::AppCall app; hr = u_if->GetDisplayUri(&b); }
+            else hr = u_if->GetDisplayUri(&b);
+            if (hr == S_OK && b) {
+                std::u16string s;
+                bool ok = read_guest_bstr_um(b, s);
+                free_guest_bstr_um(b);
+                if (ok) return { true, std::move(s) };
+            } else if (b) {
+                free_guest_bstr_um(b);
             }
-            if (b) tt_SysFreeString(b);
             return { false, {} };
         };
+        /* Call guest pUri first while no host std::u16string is live on the stack across AppCall */
         DWORD sa = URL_SCHEME_UNKNOWN_, sb = URL_SCHEME_UNKNOWN_;
-        auto ca = canon_str(static_cast<IUri_ *>(this), sa);
-        auto cb = canon_str(pUri, sb);
+        auto cb = canon_str(pUri, sb, true);
+        auto ca = canon_str(static_cast<IUri_ *>(this), sa, false);
         if (ca.first && cb.first) {
             if (sa == URL_SCHEME_FILE_ && sb == URL_SCHEME_FILE_)
                 eq = (tt_u16_ascii_lower(ca.second) == tt_u16_ascii_lower(cb.second)) ? TRUE : FALSE;
             else
                 eq = (ca.second == cb.second) ? TRUE : FALSE;
         }
-        memcpy(pfEqual, &eq, sizeof eq);
-        return S_OK;
+        self_u.end();
+        Release();
+        return tt_poke(pfEqual, eq) ? S_OK : E_POINTER;
     }
 
     HRESULT WINAPI GetPropertyRaw(DWORD uriProp, const WCHAR **ppwzProperty, DWORD *pcchProperty, DWORD dwFlags) override
@@ -3292,16 +3335,16 @@ static bool com_vtbl_ok(const void *obj, size_t nslots)
 
 bool iuri_get_str(IUri_ *uri, DWORD prop, std::u16string &out)
 {
-    if (!com_vtbl_ok(uri, 4)) { out.clear(); return false; }
+    if (!tt_probe_com_slots(uri, { 3 }, true)) { out.clear(); return false; }
     BSTR b = nullptr;
     HRESULT hr = E_FAIL_;
     { tt::AppCall app; hr = uri->GetPropertyBSTR(prop, &b, 0); }
     if (hr == S_OK && b) {
-        out.assign((const char16_t *)b, tt_SysStringLen(b));
-        tt_SysFreeString(b);
-        return true;
+        bool ok = read_guest_bstr_um(b, out);
+        free_guest_bstr_um(b);
+        return ok;
     }
-    if (b) tt_SysFreeString(b);
+    if (b) free_guest_bstr_um(b);
     out.clear();
     return false;
 }
@@ -12108,8 +12151,9 @@ class BindStatusCallbackHolder final : public IBindStatusCallbackHolder_um {
             HRESULT hr = S_OK;
             IHttpNegotiate_um *hn = nullptr;
             if (SUCCEEDED(p->query_target(IID_IHttpNegotiate_um, IID_IHttpNegotiate_um, (void **)&hn)) && hn) {
+                tt::CallRefs refs;
+                refs.hold(hn, [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); });
                 if (tt_probe_com_slots(hn, { 3 }, false)) { tt::AppCall app; hr = hn->BeginningTransaction(szURL, szHeaders, dwReserved, &local_hdrs); }
-                if (tt_probe_com_slots(hn, { 2 }, false)) { tt::AppCall app; hn->Release(); }
             }
             if (!pszAdditionalHeaders || !tt_poke(pszAdditionalHeaders, local_hdrs)) {
                 if (local_hdrs) tt_CoTaskMemFree(local_hdrs);
@@ -12122,8 +12166,9 @@ class BindStatusCallbackHolder final : public IBindStatusCallbackHolder_um {
             HRESULT hr = S_OK;
             IHttpNegotiate_um *hn = nullptr;
             if (SUCCEEDED(p->query_target(IID_IHttpNegotiate_um, IID_IHttpNegotiate_um, (void **)&hn)) && hn) {
+                tt::CallRefs refs;
+                refs.hold(hn, [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); });
                 if (tt_probe_com_slots(hn, { 4 }, false)) { tt::AppCall app; hr = hn->OnResponse(dwResponseCode, szResponseHeaders, szRequestHeaders, &local_hdrs); }
-                if (tt_probe_com_slots(hn, { 2 }, false)) { tt::AppCall app; hn->Release(); }
             }
             if (!pszAdditionalRequestHeaders || !tt_poke(pszAdditionalRequestHeaders, local_hdrs)) {
                 if (local_hdrs) tt_CoTaskMemFree(local_hdrs);
@@ -12134,9 +12179,10 @@ class BindStatusCallbackHolder final : public IBindStatusCallbackHolder_um {
         {
             IHttpNegotiate2_um *hn2 = nullptr;
             if (SUCCEEDED(p->query_target(IID_IHttpNegotiate2_um, IID_IHttpNegotiate2_um, (void **)&hn2)) && hn2) {
+                tt::CallRefs refs;
+                refs.hold(hn2, [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); });
                 HRESULT hr = E_NOTIMPL;
                 if (tt_probe_com_slots(hn2, { 5 }, false)) { tt::AppCall app; hr = hn2->GetRootSecurityId(pbSecurityId, pcbSecurityId, dwReserved); }
-                if (tt_probe_com_slots(hn2, { 2 }, false)) { tt::AppCall app; hn2->Release(); }
                 return hr;
             }
             return E_NOTIMPL;
@@ -12153,9 +12199,10 @@ class BindStatusCallbackHolder final : public IBindStatusCallbackHolder_um {
         {
             IAuthenticate_um *au = nullptr;
             if (SUCCEEDED(p->query_target(IID_IAuthenticate_um, IID_IAuthenticate_um, (void **)&au)) && au) {
+                tt::CallRefs refs;
+                refs.hold(au, [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); });
                 HRESULT hr = E_FAIL_;
                 if (tt_probe_com_slots(au, { 3 }, false)) { tt::AppCall app; hr = au->Authenticate(phwnd, pszUsername, pszPassword); }
-                if (tt_probe_com_slots(au, { 2 }, false)) { tt::AppCall app; au->Release(); }
                 return hr;
             }
             return E_FAIL_;

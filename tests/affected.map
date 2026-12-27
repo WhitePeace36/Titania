@@ -17453,3 +17453,13 @@ src/oleaut32.cpp                     ^test_h21_s4_p1_rodata_1440\b
 tests/test_h21_s4_p1_rodata_1440.c   ^test_h21_s4_p1_rodata_1440\b
 src/wininet.cpp                      ^(test_p4story_wininet_seek_1440|WinINet)\b
 tests/test_p4story_wininet_seek_1440.c ^test_p4story_wininet_seek_1440\b
+src/msxml.cpp                        ^test_h21_s4_p0_com_1440\b
+src/ole32_ext.cpp                    ^test_h21_s4_p0_com_1440\b
+src/urlmon.cpp                       ^test_h21_s4_p0_com_1440\b
+src/ole32_storage.cpp                ^test_h21_s4_p0_com_1440\b
+src/usrmarshal.cpp                   ^test_h21_s4_p0_com_1440\b
+src/ole32_propset.cpp                ^test_h21_s4_p0_com_1440\b
+src/orpc.cpp                         ^test_h21_s4_p0_com_1440\b
+src/rpcproxy.cpp                     ^test_h21_s4_p0_com_1440\b
+src/ole32_ole.cpp                    ^test_h21_s4_p0_com_1440\b
+tests/test_h21_s4_p0_com_1440.c      ^test_h21_s4_p0_com_1440\b

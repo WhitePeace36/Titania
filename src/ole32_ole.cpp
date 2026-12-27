@@ -208,12 +208,14 @@ bool builtin_class(const GUID &c) { return c == CLSID_StdFont_ole || c == CLSID_
 
 static WINAPI HRESULT tt_OleRegGetUserType(const GUID *clsid, DWORD form, WCHAR **out)
 {
-    if (!clsid || !out) return E_INVALIDARG_;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG_;
     *out = nullptr;
+    GUID c;
+    if (!tt_probe_read_guid(clsid, &c)) return E_INVALIDARG_;
     HKEY k;
-    if (open_clsid_key(*clsid, nullptr, 0x20019 /* KEY_READ */, &k)) {
-        if (!builtin_class(*clsid)) return REGDB_E_CLASSNOTREG;
-        *out = co_strdup((const WCHAR *)(*clsid == CLSID_StdFont_ole ? u"Standard Font" : u"Standard Picture"));
+    if (open_clsid_key(c, nullptr, 0x20019 /* KEY_READ */, &k)) {
+        if (!builtin_class(c)) return REGDB_E_CLASSNOTREG;
+        *out = co_strdup((const WCHAR *)(c == CLSID_StdFont_ole ? u"Standard Font" : u"Standard Picture"));
         return *out ? S_OK : E_OUTOFMEMORY_;
     }
     std::u16string v; bool ok = false;
@@ -226,18 +228,20 @@ static WINAPI HRESULT tt_OleRegGetUserType(const GUID *clsid, DWORD form, WCHAR 
 }
 static WINAPI HRESULT tt_OleRegGetMiscStatus(const GUID *clsid, DWORD aspect, DWORD *status)
 {
-    if (!clsid || !status) return E_INVALIDARG_;
+    if (!status || !tt_mem_writable(status, sizeof(*status))) return E_INVALIDARG_;
     *status = 0;
+    GUID c_in;
+    if (!tt_probe_read_guid(clsid, &c_in)) return E_INVALIDARG_;
     tt_sxs_class c;
-    if (tt_sxs_com_class(*clsid, &c)) {   /* registration-free COM: an activation context's manifest comes first */
+    if (tt_sxs_com_class(c_in, &c)) {   /* registration-free COM: an activation context's manifest comes first */
         unsigned i = aspect == 4 /* DVASPECT_ICON */ ? 1 : aspect == 1 /* CONTENT */ ? 2 : aspect == 2 /* THUMBNAIL */ ? 3 : aspect == 8 /* DOCPRINT */ ? 4 : 0;
         *status = c.misc[c.misc_mask >> i & 1 ? i : 0];
         return S_OK;
     }
     HKEY k;
-    if (open_clsid_key(*clsid, nullptr, 0x20019, &k)) return builtin_class(*clsid) ? S_OK : REGDB_E_CLASSNOTREG;
+    if (open_clsid_key(c_in, nullptr, 0x20019, &k)) return builtin_class(c_in) ? S_OK : REGDB_E_CLASSNOTREG;
     close_key(k);
-    if (open_clsid_key(*clsid, "MiscStatus", 0x20019, &k)) return S_OK;      /* no MiscStatus: 0 */
+    if (open_clsid_key(c_in, "MiscStatus", 0x20019, &k)) return S_OK;      /* no MiscStatus: 0 */
     std::u16string v;
     char sub[16]; snprintf(sub, sizeof sub, "%u", (unsigned)aspect);
     if ((key_default(k, sub, &v) && !v.empty()) || key_default(k, nullptr, &v)) {
@@ -347,36 +351,42 @@ static HRESULT set_clsid_value(const GUID &clsid, const char *sub, const GUID *v
 }
 static WINAPI HRESULT tt_CoGetTreatAsClass(const GUID *old, GUID *out)
 {
-    if (!old || !out) return E_INVALIDARG_;
-    *out = *old;
+    GUID o;
+    if (!tt_probe_read_guid(old, &o) || !out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG_;
+    *out = o;
     GUID g;
-    if (get_clsid_value(*old, "TreatAs", &g) < 0) return S_FALSE;
+    if (get_clsid_value(o, "TreatAs", &g) < 0) return S_FALSE;
     *out = g;
     return S_OK;
 }
 /* clsidNew == CLSID_NULL (or the old one) removes TreatAs, putting AutoTreatAs back when there is one */
 static WINAPI HRESULT tt_CoTreatAsClass(const GUID *old, const GUID *nw)
 {
-    if (!old || !nw) return E_INVALIDARG_;
-    if (tt_guid_eq(*nw, CLSID_NULL_) || tt_guid_eq(*nw, *old)) {
+    GUID o, n;
+    if (!tt_probe_read_guid(old, &o) || !tt_probe_read_guid(nw, &n)) return E_INVALIDARG_;
+    if (tt_guid_eq(n, CLSID_NULL_) || tt_guid_eq(n, o)) {
         GUID a;
-        if (get_clsid_value(*old, "AutoTreatAs", &a) >= 0 && !tt_guid_eq(a, *old)) return set_clsid_value(*old, "TreatAs", &a);
-        if (tt_guid_eq(*nw, *old) && get_clsid_value(*old, "TreatAs", &a) < 0) return (HRESULT)0x80040151; /* REGDB_E_WRITEREGDB */
-        return set_clsid_value(*old, "TreatAs", nullptr);
+        if (get_clsid_value(o, "AutoTreatAs", &a) >= 0 && !tt_guid_eq(a, o)) return set_clsid_value(o, "TreatAs", &a);
+        if (tt_guid_eq(n, o) && get_clsid_value(o, "TreatAs", &a) < 0) return (HRESULT)0x80040151; /* REGDB_E_WRITEREGDB */
+        return set_clsid_value(o, "TreatAs", nullptr);
     }
-    return set_clsid_value(*old, "TreatAs", nw);
+    return set_clsid_value(o, "TreatAs", &n);
 }
 static WINAPI HRESULT tt_OleGetAutoConvert(const GUID *old, GUID *out)
 {
-    if (!old || !out) return E_INVALIDARG_;
-    HRESULT hr = get_clsid_value(*old, "AutoConvertTo", out);
-    if (hr < 0) *out = CLSID_NULL_;
+    GUID o;
+    if (!tt_probe_read_guid(old, &o) || !out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG_;
+    GUID g;
+    HRESULT hr = get_clsid_value(o, "AutoConvertTo", &g);
+    *out = hr < 0 ? CLSID_NULL_ : g;
     return hr;
 }
 static WINAPI HRESULT tt_OleSetAutoConvert(const GUID *old, const GUID *nw)
 {
-    if (!old) return E_INVALIDARG_;
-    return set_clsid_value(*old, "AutoConvertTo", nw);
+    GUID o, n;
+    if (!tt_probe_read_guid(old, &o)) return E_INVALIDARG_;
+    if (nw && !tt_probe_read_guid(nw, &n)) return E_INVALIDARG_;
+    return set_clsid_value(o, "AutoConvertTo", nw ? &n : nullptr);
 }
 
 /* ------------------------------------------------------------------ storage helpers */
@@ -1050,13 +1060,13 @@ public:
 }
 static WINAPI HRESULT tt_CreateDataAdviseHolder(IDataAdviseHolder_ **out)
 {
-    if (!out) return E_INVALIDARG_;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG_;
     *out = new (std::nothrow) DataAdviseHolder();
     return *out ? S_OK : E_OUTOFMEMORY_;
 }
 static WINAPI HRESULT tt_CreateOleAdviseHolder(IOleAdviseHolder_ **out)
 {
-    if (!out) return E_INVALIDARG_;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG_;
     *out = new (std::nothrow) OleAdviseHolder();
     return *out ? S_OK : E_OUTOFMEMORY_;
 }

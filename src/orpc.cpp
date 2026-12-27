@@ -435,7 +435,9 @@ Apt *sta_here(void)
         if (tt_load_library("ole32.dll", nullptr))
             __atomic_store_n(&ole32_loaded, true, __ATOMIC_RELEASE);
     }
-    Apt *a = new Apt{ id, nullptr, eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK), PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, {}, false, 0, 0, false, 0 };
+    int efd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    Apt *a = new (std::nothrow) Apt{ id, nullptr, efd, PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, {}, false, 0, 0, false, 0 };
+    if (!a) { if (efd >= 0) close(efd); return nullptr; }
     static const WCHAR cls[] = { 'O','l','e','M','a','i','n','T','h','r','e','a','d','W','n','d','C','l','a','s','s',0 };
     static const WCHAR name[] = { 'O','l','e','M','a','i','n','T','h','r','e','a','d','W','n','d','N','a','m','e',0 };
     struct WNDCLASSW_ { UINT style; void *proc; int cbc, cbw; HINSTANCE inst; HICON icon; HCURSOR cur; HBRUSH bg; const WCHAR *menu, *name; } wc = {};
@@ -506,7 +508,8 @@ bool run_async(long apt, void (*f)(void *), void *arg, void (*fail)(void *) = nu
     if (!a) return false;
     post_t post = __atomic_load_n(&post_message, __ATOMIC_ACQUIRE);
     if (!post) { post = fn<post_t>("user32", "PostMessageW"); __atomic_store_n(&post_message, post, __ATOMIC_RELEASE); }
-    Job *j = new Job{ f, arg, fail, 0, 1, 0, true };
+    Job *j = new (std::nothrow) Job{ f, arg, fail, 0, 1, 0, true };
+    if (!j) { apt_leave(a); return false; }
     pthread_mutex_lock(&a->lock);
     bool dead = a->dead;
     if (!dead) { j->seq = ++a->seq; a->q.push_back(j); }
@@ -531,7 +534,8 @@ HRESULT run_in(long apt, void (*f)(void *), void *arg, void (*fail)(void *) = nu
     post_t post = __atomic_load_n(&post_message, __ATOMIC_ACQUIRE);
     if (!post) { post = fn<post_t>("user32", "PostMessageW"); __atomic_store_n(&post_message, post, __ATOMIC_RELEASE); }
     /* Heap-allocated refcounted Job: survives TerminateThread on the caller without stack UAF or a->users deadlock. */
-    Job *j = new Job{ f, arg, fail, 0, 2, 0, false };
+    Job *j = new (std::nothrow) Job{ f, arg, fail, 0, 2, 0, false };
+    if (!j) { apt_leave(a); return E_OUTOFMEMORY; }
     pthread_mutex_lock(&a->lock);
     bool dead = a->dead;
     if (!dead) { j->seq = ++a->seq; a->q.push_back(j); }
@@ -751,15 +755,19 @@ bool export_itf_add(Export *e, const GUID &iid, HRESULT *hr, bool extconn = true
         }
         if (!have && !e->disconnected) {
             bool reuse_id = (iid == IID_IUnknown && itf == e->identity);
-            e->itfs.push_back(new ExportItf{ iid, reuse_id ? e->identity : itf, d, nullptr, !reuse_id, extconn });
-            if (!reuse_id) dup = nullptr;
-            added = true;
+            ExportItf *ei = new (std::nothrow) ExportItf{ iid, reuse_id ? e->identity : itf, d, nullptr, !reuse_id, extconn };
+            if (!ei) { *hr = E_OUTOFMEMORY; }
+            else {
+                e->itfs.push_back(ei);
+                if (!reuse_id) dup = nullptr;
+                added = true;
+            }
         }
     }
     if (extconn && !added) tt_extconn_release(id, iid);
     if (dup) { tt::AppCall app; dup->Release(); }
     { tt::AppCall app; id->Release(); }
-    return true;
+    return *hr >= 0;
 }
 
 /* ------------------------------------------------------------------ the server side: listener and dispatchers */
@@ -909,13 +917,14 @@ TConns *tconns_here(void)
 {
     pthread_once(&tconn_once, tconn_init);
     TConns *t = (TConns *)pthread_getspecific(tconn_key);
-    if (!t) { t = new TConns; pthread_setspecific(tconn_key, t); }
+    if (!t) { t = new (std::nothrow) TConns; if (t) pthread_setspecific(tconn_key, t); }
     return t;
 }
 TConn *conn_to(DWORD pid)
 {
     if (!com_ok()) return nullptr;
     TConns *t = tconns_here();
+    if (!t) return nullptr;
     for (TConn *c : t->v) if (c->pid == pid && !c->busy) return c;
     struct sockaddr_un sa;
     if (!sock_addr(pid, &sa)) return nullptr;
@@ -926,7 +935,8 @@ TConn *conn_to(DWORD pid)
     if (cr_conn < 0) { close(fd); return nullptr; }
     struct ucred cr; socklen_t cl = sizeof cr;
     if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cr, &cl) || cr.uid != getuid()) { close(fd); return nullptr; }
-    TConn *c = new TConn{ pid, {} };
+    TConn *c = new (std::nothrow) TConn{ pid, {} };
+    if (!c) { close(fd); return nullptr; }
     c->c.fd = fd;
     t->v.push_back(c);
     return c;
@@ -1260,7 +1270,8 @@ void **vtbl_for(const Iface *d)
     tt::ScopedLock l(vtbl_lock);
     if (d->vtbl) return d->vtbl;
     uint32_t n = d->nmethods < 1024 ? d->nmethods : 1024;
-    void **v = new void *[n < 3 ? 3 : n];
+    void **v = new (std::nothrow) void *[n < 3 ? 3 : n];
+    if (!v) return nullptr;
     v[0] = (void *)pitf_qi; v[1] = (void *)pitf_addref; v[2] = (void *)pitf_release;
     for (uint32_t i = 3; i < n; i++) v[i] = tt_orpc_thunks + 16 * i;
     const_cast<Iface *>(d)->vtbl = v;
@@ -1295,7 +1306,7 @@ HRESULT mgr_qi(ProxyMgr *m, const GUID &iid, void **out)
         tt::ScopedLock l(m->lock);
         for (ProxyItf *x : m->itfs) if (x->iid == g) p = x;
         if (!p) {
-            p = new (std::nothrow) ProxyItf{ vtbl_for(d), m, d, g };
+            if (void **vt = vtbl_for(d)) p = new (std::nothrow) ProxyItf{ vt, m, d, g };
             if (p) {
                 m->itfs.push_back(p);
                 tt::ScopedLock pl(proxy_ptr_lock);
@@ -1509,7 +1520,18 @@ void exec_call(void *arg)
      * reply used size_is while the allocation had the count the message claimed) */
     uint32_t cbuf[32];
     std::vector<uint32_t> cvec;
-    uint32_t *cnt = m.n <= 32 ? cbuf : (cvec.resize(m.n), cvec.data());
+    uint32_t *cnt = cbuf;
+    if (m.n > 32) {
+        size_t cbytes = 0;
+        if (!tt::checked_mul((size_t)m.n, sizeof(uint32_t), &cbytes) || !tt::try_alloc_probe(cbytes)) {
+            if (frame != stackbuf) tt_heap_free(frame);
+            safe_release(call_itf);
+            j.st = E_OUTOFMEMORY;
+            return;
+        }
+        cvec.resize(m.n);
+        cnt = cvec.data();
+    }
     memset(cnt, 0, sizeof *cnt * m.n);
     for (uint16_t i = 0; i < m.n && r.err >= 0; i++) {
         const Param &p = m.p[i];
@@ -2247,7 +2269,10 @@ HRESULT orpc::export_itf(tt::IUnknown *itf, const GUID &iid, DWORD dest, ObjRef 
     if (apt > 0 && apt == tt_com_apartment()) sta_here();
     pthread_mutex_lock(&exp_lock);
     if (!exports) {
-        exports = new std::unordered_map<uint64_t, Export *>; by_identity = new std::unordered_map<tt::IUnknown *, uint64_t>;
+        auto *ex = new (std::nothrow) std::unordered_map<uint64_t, Export *>;
+        auto *bi = new (std::nothrow) std::unordered_map<tt::IUnknown *, uint64_t>;
+        if (!ex || !bi) { delete ex; delete bi; pthread_mutex_unlock(&exp_lock); safe_release(id); return E_OUTOFMEMORY; }
+        exports = ex; by_identity = bi;
         uint64_t r = 0;
         if (!tt_getrandom_full(&r, sizeof r))
             r = ((uint64_t)getpid() << 32) ^ (uint64_t)tt_monotonic_100ns();
@@ -2258,7 +2283,8 @@ HRESULT orpc::export_itf(tt::IUnknown *itf, const GUID &iid, DWORD dest, ObjRef 
     auto it = by_identity->find(id);
     if (it != by_identity->end()) { e = (*exports)[it->second]; drop_id = id; }
     else {
-        e = new Export{ next_oid++, id, apt, {}, {}, 0, 0, false, false };   /* keeps the identity's reference */
+        e = new (std::nothrow) Export{ next_oid++, id, apt, {}, {}, 0, 0, false, false };   /* keeps the identity's reference */
+        if (!e) { pthread_mutex_unlock(&exp_lock); safe_release(id); return E_OUTOFMEMORY; }
         if (!next_oid) next_oid = 1;
         (*exports)[e->oid] = e; (*by_identity)[id] = e->oid;
     }
@@ -2323,22 +2349,26 @@ HRESULT orpc::import_itf(const ObjRef &ref, const GUID &iid, void **out, DWORD f
         }
         pthread_mutex_unlock(&exp_lock);
     }
-    ProxyMgr *m;
-    bool fresh = false;
+    ProxyMgr *m = nullptr;
+    bool fresh = false, oom = false;
     {
         tt::ScopedLock l(prox_lock);
         m = find_proxy_locked(ref.pid, ref.oid, cur_apt);
         if (m) mgr_addref(m);
         else if (!(ref.flags & REF_NOREF)) {
-            m = new ProxyMgr{ ident_vtbl, 1, ref.pid, ref.oid, cur_apt, PTHREAD_MUTEX_INITIALIZER, {} };
-            proxies[ProxyKey{ ref.pid, ref.oid, cur_apt }] = m;
-            {
-                tt::ScopedLock pl(proxy_ptr_lock);
-                live_proxy_ptrs[m] = m;
+            m = new (std::nothrow) ProxyMgr{ ident_vtbl, 1, ref.pid, ref.oid, cur_apt, PTHREAD_MUTEX_INITIALIZER, {} };
+            if (!m) { oom = true; }
+            else {
+                proxies[ProxyKey{ ref.pid, ref.oid, cur_apt }] = m;
+                {
+                    tt::ScopedLock pl(proxy_ptr_lock);
+                    live_proxy_ptrs[m] = m;
+                }
+                fresh = true;
             }
-            fresh = true;
         }
     }
+    if (oom) return E_OUTOFMEMORY;
     if (!m) return CO_E_OBJNOTCONNECTED_;
     if (fresh && (ref.flags & (REF_UNCLAIMED | REF_TABLE | REF_SENDER))) {   /* marshal data's reference becomes ours (table data, another process's: a new one) */
         Wr w; msg_start(w); Hdr h; Rd r;

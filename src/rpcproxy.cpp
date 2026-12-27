@@ -13,12 +13,14 @@
 #include "util/code_ptr.h"
 #include "util/com_alloc.h"
 #include "util/com_slots.h"
+#include <climits>
 #include <new>
 #include <pthread.h>
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/reg_list.h"
 #include "util/guest_copy.h"
+#include "util/peek_len.h"
 #include "util/unwind_undo.h"
 
 static inline bool rpc_probe_slot(const void *obj, size_t slot)
@@ -287,14 +289,14 @@ WINAPI IRpcStubBuffer_ *tt_rpc_cstd_buf_IsIIDSupported(IRpcStubBuffer_ *This, co
 }
 WINAPI ULONG tt_rpc_cstd_buf_CountRefs(IRpcStubBuffer_ *This)
 {
-    if (!This) return 0;
+    if (!This || !tt_mem_readable(This, sizeof(CStdStubBuffer_))) return 0;
     return (ULONG)__atomic_load_n(&((CStdStubBuffer_ *)This)->RefCount, __ATOMIC_ACQUIRE);
 }
 WINAPI HRESULT tt_rpc_cstd_buf_DebugServerQueryInterface(IRpcStubBuffer_ *This, void **out)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
-    if (!This) return E_INVALIDARG;
+    if (!This || !tt_mem_readable(This, sizeof(CStdStubBuffer_))) return E_INVALIDARG;
     *out = __atomic_load_n(&((CStdStubBuffer_ *)This)->pvServerObject, __ATOMIC_ACQUIRE);
     return *out ? S_OK : (HRESULT)0x800401FD /* CO_E_OBJNOTCONNECTED */;
 }
@@ -1048,17 +1050,26 @@ static void init_factory(CStdPSFactoryBuffer_ *f, const ProxyFileInfo_ **list)
 static WINAPI HRESULT tt_NdrDllGetClassObject(const GUID *clsid, const GUID *iid, void **out, const ProxyFileInfo_ **list, const GUID *dll_clsid,
                                               CStdPSFactoryBuffer_ *factory)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
-    if (!clsid || !iid || !list || !factory) return E_INVALIDARG;
+    GUID cg, ig, dg;
+    /* non-null bad list must raise guest AV in unlocked init_factory/find_interface (Win11 contract) */
+    if (!tt_probe_read_guid(clsid, &cg) || !tt_probe_read_guid(iid, &ig) || !list ||
+        !factory || !tt_mem_writable(factory, sizeof(*factory)))
+        return E_INVALIDARG;
+    if (dll_clsid && !tt_probe_read_guid(dll_clsid, &dg)) return E_INVALIDARG;
     if (!__atomic_load_n(&factory->lpVtbl, __ATOMIC_ACQUIRE)) init_factory(factory, list);
     const ProxyFileInfo_ *info; int index;
     /* the DLL's CLSID, or (without PROXY_CLSID) the IID of one of its interfaces */
-    if ((dll_clsid && *clsid == *dll_clsid) || find_interface(list, *clsid, &info, &index))
-        return psf_qi((IPSFactoryBuffer_ *)factory, *iid, out);
+    if ((dll_clsid && cg == dg) || find_interface(list, cg, &info, &index))
+        return psf_qi((IPSFactoryBuffer_ *)factory, ig, out);
     return CLASS_E_CLASSNOTAVAILABLE_;
 }
-static WINAPI HRESULT tt_NdrDllCanUnloadNow(CStdPSFactoryBuffer_ *factory) { return factory && factory->RefCount ? S_FALSE : S_OK; }
+static WINAPI HRESULT tt_NdrDllCanUnloadNow(CStdPSFactoryBuffer_ *factory)
+{
+    if (!factory || !tt_mem_readable(factory, sizeof(*factory))) return S_OK;
+    return factory->RefCount ? S_FALSE : S_OK;
+}
 
 typedef LONG (WINAPI *regcreate_t)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *);
 typedef LONG (WINAPI *regset_t)(HANDLE, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD);
@@ -1076,12 +1087,27 @@ static HANDLE create_key(HANDLE root, const WCHAR *path)
     if (((regcreate_t)tt_builtin_lookup("advapi32", "RegCreateKeyExW"))(root, path, 0, nullptr, 0, 0x20006 /* KEY_WRITE */, nullptr, &k, nullptr)) return nullptr;
     return k;
 }
+static bool probe_stub_hdr(const ProxyFileInfo_ &f, int i, CInterfaceStubHeader_ *hdr_out, GUID *iid_out)
+{
+    if (!f.pStubVtblList || !tt_mem_readable(f.pStubVtblList + i, sizeof(void *))) return false;
+    const CInterfaceStubVtbl_ *v = nullptr;
+    if (!tt_probe_peek_copy(&v, f.pStubVtblList + i, sizeof v) || !v) return false;
+    if (!tt_mem_readable(v, sizeof(CInterfaceStubHeader_))) return false;
+    CInterfaceStubHeader_ h{};
+    if (!tt_probe_peek_copy(&h, &v->header, sizeof h)) return false;
+    if (!tt_probe_read_guid(h.piid, iid_out)) return false;
+    if (hdr_out) *hdr_out = h;
+    return true;
+}
 static bool dll_clsid_of(const ProxyFileInfo_ **list, const GUID *clsid, GUID *out)
 {
-    if (clsid) { *out = *clsid; return true; }
-    if (!*list || !(*list)->TableSize) return false;
-    *out = *(*list)->pStubVtblList[0]->header.piid;   /* GET_DLL_CLSID */
-    return true;
+    if (clsid) return tt_probe_read_guid(clsid, out);
+    const ProxyFileInfo_ *fptr = nullptr;
+    if (!list || !tt_mem_readable(list, sizeof(*list)) || !tt_probe_peek_copy(&fptr, list, sizeof fptr) || !fptr) return false;
+    ProxyFileInfo_ f{};
+    if (!tt_mem_readable(fptr, sizeof f) || !tt_probe_peek_copy(&f, fptr, sizeof f)) return false;
+    if (!f.TableSize || !tt_probe_read_array(f.pStubVtblList, f.TableSize, sizeof(void *))) return false;
+    return probe_stub_hdr(f, 0, nullptr, out);   /* GET_DLL_CLSID */
 }
 static WINAPI HRESULT tt_NdrDllRegisterProxy(HMODULE dll, const ProxyFileInfo_ **list, const GUID *clsid)
 {
@@ -1092,25 +1118,37 @@ static WINAPI HRESULT tt_NdrDllRegisterProxy(HMODULE dll, const ProxyFileInfo_ *
         DWORD e = tt_get_last_error();
         return e ? (HRESULT)(0x80070000u | (e & 0xFFFFu)) : E_HANDLE_;
     }
-    if (!list || !*list) return E_NOINTERFACE;
+    const ProxyFileInfo_ *first = nullptr;
+    if (!list || !tt_mem_readable(list, sizeof(*list)) || !tt_probe_peek_copy(&first, list, sizeof first) || !first) return E_NOINTERFACE;
     GUID dc;
-    if (!dll_clsid_of(list, clsid, &dc)) return E_NOINTERFACE;
+    if (!dll_clsid_of(list, clsid, &dc)) return clsid ? E_POINTER : E_NOINTERFACE;
     WCHAR cs[40], path[64];
     guid_text(dc, cs);
     regclose_t closek = (regclose_t)tt_builtin_lookup("advapi32", "RegCloseKey");
-    for (const ProxyFileInfo_ **l = list; *l; l++)
-        for (int i = 0; i < (*l)->TableSize; i++) {
-            const CInterfaceStubHeader_ &h = (*l)->pStubVtblList[i]->header;
+    for (const ProxyFileInfo_ **l = list; ; l++) {
+        const ProxyFileInfo_ *fptr = nullptr;
+        if (!tt_mem_readable(l, sizeof(*l)) || !tt_probe_peek_copy(&fptr, l, sizeof fptr)) return E_POINTER;
+        if (!fptr) break;
+        ProxyFileInfo_ f{};
+        if (!tt_mem_readable(fptr, sizeof f) || !tt_probe_peek_copy(&f, fptr, sizeof f)) return E_POINTER;
+        if (f.TableSize && !tt_probe_read_array(f.pStubVtblList, f.TableSize, sizeof(void *))) return E_POINTER;
+        for (int i = 0; i < f.TableSize; i++) {
+            CInterfaceStubHeader_ h{};
+            GUID iid{};
+            if (!probe_stub_hdr(f, i, &h, &iid)) return E_POINTER;
             WCHAR is[40];
-            guid_text(*h.piid, is);
+            guid_text(iid, is);
             tt_utf8_to_utf16("Interface\\", -1, path, 64);
             memcpy(path + 10, is, sizeof is);
             HANDLE k = create_key(HKCR, path);
             if (!k) return (HRESULT)0x80070005;
-            if ((*l)->pNamesArray && (*l)->pNamesArray[i]) {
-                WCHAR *name = tt_u2w((*l)->pNamesArray[i], -1);
-                set_sz(k, nullptr, name);
-                free(name);
+            if (f.pNamesArray && tt_mem_readable(f.pNamesArray + i, sizeof(void *))) {
+                const char *nm = nullptr;
+                std::string nstr;
+                if (tt_probe_peek_copy(&nm, f.pNamesArray + i, sizeof nm) && nm && tt_read_guest_astr(nm, nstr) && nstr.size() <= (size_t)INT_MAX) {
+                    WCHAR *name = tt_u2w(nstr.c_str(), (int)nstr.size());
+                    if (name) { set_sz(k, nullptr, name); free(name); }
+                }
             }
             WCHAR num[16];
             char nb[16];
@@ -1122,6 +1160,7 @@ static WINAPI HRESULT tt_NdrDllRegisterProxy(HMODULE dll, const ProxyFileInfo_ *
             if (nm) { set_sz(nm, nullptr, num); closek(nm); }
             closek(k);
         }
+    }
     tt_utf8_to_utf16("CLSID\\", -1, path, 64);
     memcpy(path + 6, cs, sizeof cs);
     HANDLE k = create_key(HKCR, path);
@@ -1141,17 +1180,27 @@ static WINAPI HRESULT tt_NdrDllUnregisterProxy(HMODULE dll, const ProxyFileInfo_
         DWORD e = tt_get_last_error();
         return e ? (HRESULT)(0x80070000u | (e & 0xFFFFu)) : E_HANDLE_;
     }
-    if (!list || !*list) return E_NOINTERFACE;
+    const ProxyFileInfo_ *first = nullptr;
+    if (!list || !tt_mem_readable(list, sizeof(*list)) || !tt_probe_peek_copy(&first, list, sizeof first) || !first) return E_NOINTERFACE;
     GUID dc;
-    if (!dll_clsid_of(list, clsid, &dc)) return E_NOINTERFACE;
+    if (!dll_clsid_of(list, clsid, &dc)) return clsid ? E_POINTER : E_NOINTERFACE;
     WCHAR path[64], g[40];
-    for (const ProxyFileInfo_ **l = list; *l; l++)
-        for (int i = 0; i < (*l)->TableSize; i++) {
-            guid_text(*(*l)->pStubVtblList[i]->header.piid, g);
+    for (const ProxyFileInfo_ **l = list; ; l++) {
+        const ProxyFileInfo_ *fptr = nullptr;
+        if (!tt_mem_readable(l, sizeof(*l)) || !tt_probe_peek_copy(&fptr, l, sizeof fptr)) return E_POINTER;
+        if (!fptr) break;
+        ProxyFileInfo_ f{};
+        if (!tt_mem_readable(fptr, sizeof f) || !tt_probe_peek_copy(&f, fptr, sizeof f)) return E_POINTER;
+        if (f.TableSize && !tt_probe_read_array(f.pStubVtblList, f.TableSize, sizeof(void *))) return E_POINTER;
+        for (int i = 0; i < f.TableSize; i++) {
+            GUID iid{};
+            if (!probe_stub_hdr(f, i, nullptr, &iid)) return E_POINTER;
+            guid_text(iid, g);
             tt_utf8_to_utf16("Interface\\", -1, path, 64);
             memcpy(path + 10, g, sizeof g);
             tt_reg_delete_tree(HKCR, (const char16_t *)path);
         }
+    }
     guid_text(dc, g);
     tt_utf8_to_utf16("CLSID\\", -1, path, 64);
     memcpy(path + 6, g, sizeof g);

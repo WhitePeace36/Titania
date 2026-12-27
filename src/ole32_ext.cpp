@@ -633,6 +633,7 @@ public:
         if (!out) return E_POINTER;
         *out = nullptr;
         if (!right || !tt_probe_com_iface(right, 23, true)) return E_INVALIDARG;
+        ComSelfPin pin(static_cast<IMoniker *>(this));
         DWORD sys = 0;
         HRESULT shr = E_FAIL;
         { tt::AppCall app; shr = right->IsSystemMoniker(&sys); }
@@ -648,6 +649,7 @@ public:
     HRESULT WINAPI IsEqual(IMoniker *other) override
     {
         if (!other || !tt_probe_com_iface(other, 23, true)) return E_INVALIDARG;
+        ComSelfPin pin(static_cast<IMoniker *>(this));
         DWORD sys = 0;
         HRESULT shr = E_FAIL;
         { tt::AppCall app; shr = other->IsSystemMoniker(&sys); }
@@ -659,8 +661,11 @@ public:
         IStream *s1 = nullptr, *s2 = nullptr;
         typedef HRESULT (WINAPI *csh_t)(HANDLE, BOOL, IStream **);
         csh_t csh = api<csh_t>("ole32", "CreateStreamOnHGlobal");
-        if (csh(nullptr, TRUE, &s1) < 0) return S_FALSE;
-        if (csh(nullptr, TRUE, &s2) < 0) { s1->Release(); return S_FALSE; }
+        tt::CallRefs refs;
+        if (csh(nullptr, TRUE, &s1) < 0 || !s1) return S_FALSE;
+        refs.hold(s1);
+        if (csh(nullptr, TRUE, &s2) < 0 || !s2) return S_FALSE;
+        refs.hold(s2);
         Save(s1, FALSE);
         { tt::AppCall app; other->Save(s2, FALSE); }
         s1->Seek(0, 0, nullptr);
@@ -668,7 +673,6 @@ public:
         GUID g1 = {}, g2 = {}; ULONG r1 = 0, r2 = 0;
         s1->Read(&g1, 16, &r1);
         s2->Read(&g2, 16, &r2);
-        s1->Release(); s2->Release();
         return (r1 == 16 && r2 == 16 && g1 == g2) ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Hash(DWORD *out) override
@@ -2182,12 +2186,13 @@ public:
             }
         }
         if (!found) return OLE_E_NOCONNECTION_;
+        tt::CallRefs refs;
+        if (drop) refs.hold(drop, [](void *p) { static_cast<MedBox *>(p)->release(); });
         if (run_box) {
+            refs.hold(run_box, [](void *p) { static_cast<UnkBox *>(p)->release(); });
             IDataObject_ *run_d = static_cast<IDataObject_ *>(run_box->ptr);
             if (tt_probe_com_iface(run_d, 11, true)) { tt::AppCall app; run_d->DUnadvise(dconn); }
-            run_box->release();
         }
-        if (drop) drop->release();
         return S_OK;
     }
     HRESULT WINAPI EnumCache(IEnumSTATDATA_ **out) override
@@ -3156,21 +3161,26 @@ public:
     HRESULT WINAPI OnStop() override
     {
         UnkBox *old_box = nullptr;
-        std::vector<DWORD> conns;
+        auto *conns = new (std::nothrow) std::vector<DWORD>();
         {
             tt::ScopedLock l(lock_);
             old_box = running_data_;
             running_data_ = nullptr;
             for (auto &s : slots_) {
-                if (s.dadvise_conn) { conns.push_back(s.dadvise_conn); s.dadvise_conn = 0; }
+                if (s.dadvise_conn) {
+                    if (conns) conns->push_back(s.dadvise_conn);
+                    s.dadvise_conn = 0;
+                }
             }
         }
+        tt::CallRefs refs;
+        if (conns) refs.hold(conns, [](void *p) { delete static_cast<std::vector<DWORD> *>(p); });
         if (old_box) {
+            refs.hold(old_box, [](void *p) { static_cast<UnkBox *>(p)->release(); });
             IDataObject_ *d = static_cast<IDataObject_ *>(old_box->ptr);
-            if (tt_probe_com_iface(d, 11, true)) {
-                for (DWORD c : conns) { tt::AppCall app; d->DUnadvise(c); }
+            if (conns && tt_probe_com_iface(d, 11, true)) {
+                for (DWORD c : *conns) { tt::AppCall app; d->DUnadvise(c); }
             }
-            old_box->release();
         }
         return S_OK;
     }
@@ -3305,6 +3315,7 @@ class DefaultHandler final : public IOleObject_, public IRunnableObject_, public
     }
     HRESULT forward_advise(IDataObject_ *srv, FORMATETC_ *f, DWORD advf, tt::IUnknown *sink, DWORD held)
     {
+        ComSelfPin pin(static_cast<IOleObject_ *>(this));
         DWORD remote = 0;
         HRESULT hr = E_FAIL;
         { tt::AppCall app; hr = srv->DAdvise(f, advf, sink, &remote); }
@@ -3318,32 +3329,40 @@ class DefaultHandler final : public IOleObject_, public IRunnableObject_, public
     void connect_data(UnkBox *server)
     {
         IDataAdviseHolder_e *h = data_holder(false);
+        tt::CallRefs refs;
         IDataObject_ *srv = h ? data_of(server) : nullptr;
+        if (!srv) return;
+        refs.hold(srv, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
         IEnumSTATDATA_ *e = nullptr;
-        if (srv && h->EnumAdvise((void **)&e) >= 0 && e) {
+        if (h->EnumAdvise((void **)&e) >= 0 && e) {
+            refs.hold(e);
             for (STATDATA_ sd = {}; e->Next(1, &sd, nullptr) == S_OK; sd = {}) {
+                if (sd.formatetc.ptd) refs.hold(sd.formatetc.ptd, [](void *p) { co_free(p); });
+                if (sd.pAdvSink) refs.hold(sd.pAdvSink, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
                 if (sd.pAdvSink) forward_advise(srv, &sd.formatetc, sd.advf, sd.pAdvSink, sd.dwConnection);
-                co_free(sd.formatetc.ptd);
-                if (sd.pAdvSink && tt_probe_com_iface(sd.pAdvSink, 3, true)) { tt::AppCall app; sd.pAdvSink->Release(); }
+                if (sd.pAdvSink) refs.undo(sd.pAdvSink);
+                if (sd.formatetc.ptd) refs.undo(sd.formatetc.ptd);
             }
-            e->Release();
         }
-        if (srv && tt_probe_com_iface(srv, 3, true)) { tt::AppCall app; srv->Release(); }
     }
     /* Close and destruction: the server lets go of the sinks; the holder keeps them for the next Run */
     void disconnect_data(UnkBox *server)
     {
-        std::vector<Forwarded> gone;
+        auto *gone = new (std::nothrow) std::vector<Forwarded>();
+        if (!gone) return;
         {
             tt::ScopedLock l(lock_);
-            gone.swap(forwarded_);
+            gone->swap(forwarded_);
         }
-        IDataObject_ *srv = gone.empty() ? nullptr : data_of(server);
+        if (gone->empty()) { delete gone; return; }
+        tt::CallRefs refs;
+        refs.hold(gone, [](void *p) { delete static_cast<std::vector<Forwarded> *>(p); });
+        IDataObject_ *srv = data_of(server);
         if (!srv) return;
+        refs.hold(srv, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
         if (tt_probe_com_iface(srv, 11, true)) {
-            for (const Forwarded &g : gone) { tt::AppCall app; srv->DUnadvise(g.remote); }
+            for (const Forwarded &g : *gone) { tt::AppCall app; srv->DUnadvise(g.remote); }
         }
-        if (tt_probe_com_iface(srv, 3, true)) { tt::AppCall app; srv->Release(); }
     }
 
     IDataAdviseHolder_e *data_holder(bool create)
@@ -3451,7 +3470,11 @@ public:
             old = delegate_;
             delegate_ = nullptr;
         }
-        if (old) { disconnect_data(old); old->release(); }
+        if (old) {
+            tt::CallRefs refs;
+            refs.hold(old, [](void *p) { static_cast<UnkBox *>(p)->release(); });
+            disconnect_data(old);
+        }
         return S_OK;
     }
     HRESULT WINAPI SetMoniker(DWORD, IMoniker *) override { return S_OK; }
@@ -3666,6 +3689,7 @@ public:
     HRESULT WINAPI DAdvise(FORMATETC_ *f, DWORD a, tt::IUnknown *s, DWORD *c) override
     {
         if (!f || !s || !c) return E_INVALIDARG;
+        ComSelfPin pin(static_cast<IOleObject_ *>(this));
         IDataAdviseHolder_e *h = data_holder(true);
         if (!h) return E_OUTOFMEMORY;
         tt::CallRefs refs;
@@ -3692,12 +3716,13 @@ public:
                 if (forwarded_[i].held == c) { remote = forwarded_[i].remote; forwarded_.erase(forwarded_.begin() + (long)i); found = true; }
         }
         if (found) {
+            tt::CallRefs refs;
             UnkBox *d = snap_box(delegate_);
+            if (d) refs.hold(d, [](void *p) { static_cast<UnkBox *>(p)->release(); });
             if (IDataObject_ *srv = data_of(d)) {
+                refs.hold(srv, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
                 if (tt_probe_com_iface(srv, 11, true)) { tt::AppCall app; srv->DUnadvise(remote); }
-                if (tt_probe_com_iface(srv, 3, true)) { tt::AppCall app; srv->Release(); }
             }
-            if (d) d->release();
         }
         return hr;
     }
@@ -3960,7 +3985,7 @@ static WINAPI HRESULT tt_CoFileTimeNow(FILETIME *ft)
 
 static WINAPI HRESULT tt_CoGetCallerTID(DWORD *tid)
 {
-    if (!tid) return E_INVALIDARG;
+    if (!tid || !tt_mem_writable(tid, sizeof(*tid))) return E_INVALIDARG;
     *tid = 0;
     return S_OK; /* Win11 26100: S_OK with *tid = 0 when no active cross-apartment call */
 }
@@ -3977,7 +4002,7 @@ GUID &tt_com_logical_tid(void)
 }
 static WINAPI HRESULT tt_CoGetCurrentLogicalThreadId(GUID *id)
 {
-    if (!id) return E_INVALIDARG;
+    if (!id || !tt_mem_writable(id, sizeof(*id))) return E_INVALIDARG;
     *id = tt_com_logical_tid();
     return S_OK;
 }
@@ -3996,9 +4021,10 @@ static WINAPI HRESULT tt_CoGetDefaultContext(int apt_type, const GUID *iid, void
     if (!tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     *out = nullptr;
     if (tt_com_apartment() < 0) return (HRESULT)0x800401F0;   /* CO_E_NOTINITIALIZED */
-    if (!iid) return E_INVALIDARG;
+    GUID ig;
+    if (!tt_probe_read_guid(iid, &ig)) return E_INVALIDARG;
     if (apt_type < -1 || apt_type > 3) return E_INVALIDARG;
-    return api<HRESULT (WINAPI *)(const GUID &, void **)>("ole32", "CoGetObjectContext")(*iid, out);
+    return api<HRESULT (WINAPI *)(const GUID &, void **)>("ole32", "CoGetObjectContext")(ig, out);
 }
 
 static WINAPI HRESULT tt_CoGetInstanceFromFile(void *server_info, GUID *clsid, tt::IUnknown *outer, DWORD ctx, DWORD mode,
@@ -4141,9 +4167,10 @@ static WINAPI BOOL tt_CoIsHandlerConnected(tt::IUnknown *unk)
 
 static WINAPI BOOL tt_CoIsOle1Class(const GUID *clsid)
 {
-    if (!clsid) return FALSE;
+    GUID cg;
+    if (!tt_probe_read_guid(clsid, &cg)) return FALSE;
     char key[96], g[40];
-    tt_guid_format_a(*clsid, g, sizeof g, true, true);
+    tt_guid_format_a(cg, g, sizeof g, true, true);
     snprintf(key, sizeof key, "CLSID\\%s\\Ole1Class", g);
     HANDLE hk = nullptr;
     if (api<LONG (WINAPI *)(HANDLE, const char *, DWORD, DWORD, HANDLE *)>("advapi32", "RegOpenKeyExA")(
@@ -4376,7 +4403,7 @@ static WINAPI HRESULT tt_CoSwitchCallContext(tt::IUnknown *new_obj, tt::IUnknown
 static WINAPI HRESULT tt_CoGetActivationState(GUID guid, DWORD arg2, DWORD *arg3)
 {
     (void)guid; (void)arg2;
-    if (!arg3) return E_INVALIDARG;
+    if (!arg3 || !tt_mem_writable(arg3, sizeof(*arg3))) return E_INVALIDARG;
     *arg3 = 0;
     return S_OK;
 }
@@ -4439,9 +4466,11 @@ static WINAPI BOOL tt_IsValidInterface(tt::IUnknown *u)
 }
 static WINAPI HRESULT tt_Ole32DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
 {
-    if (!clsid || !iid || !out) return E_INVALIDARG;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     *out = nullptr;
-    return tt_com_builtin_class_object(*clsid, *iid, out);
+    GUID cg, ig;
+    if (!tt_probe_read_guid(clsid, &cg) || !tt_probe_read_guid(iid, &ig)) return E_INVALIDARG;
+    return tt_com_builtin_class_object(cg, ig, out);
 }
 static WINAPI HRESULT tt_OleInitializeWOW(DWORD x, DWORD y)
 {
@@ -4637,31 +4666,33 @@ static WINAPI HRESULT tt_CreateDataCache(tt::IUnknown *outer, const GUID *clsid,
 
 static WINAPI HRESULT tt_OleCreateDefaultHandler(const GUID *clsid, tt::IUnknown *outer, const GUID *iid, void **out)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
-    if (!clsid || !iid) return E_INVALIDARG;
-    if (outer && !(*iid == IID_IUnknown_e)) return CLASS_E_NOAGGREGATION_;
-    DefaultHandler *h = DefaultHandler::create(*clsid, nullptr);
+    GUID cg, ig;
+    if (!tt_probe_read_guid(clsid, &cg) || !tt_probe_read_guid(iid, &ig)) return E_INVALIDARG;
+    if (outer && !(ig == IID_IUnknown_e)) return CLASS_E_NOAGGREGATION_;
+    DefaultHandler *h = DefaultHandler::create(cg, nullptr);
     if (!h) return E_OUTOFMEMORY;
-    HRESULT hr = h->QueryInterface(*iid, out);
+    HRESULT hr = h->QueryInterface(ig, out);
     h->Release();
     return hr;
 }
 
 static WINAPI HRESULT tt_OleCreateEmbeddingHelper(const GUID *clsid, tt::IUnknown *outer, DWORD flags, IClassFactory *cf, const GUID *iid, void **out)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
-    if (!clsid || !iid) return E_INVALIDARG;
+    GUID cg, ig;
+    if (!tt_probe_read_guid(clsid, &cg) || !tt_probe_read_guid(iid, &ig)) return E_INVALIDARG;
     if (cf && !tt_probe_com_iface(cf, 4, true)) return E_INVALIDARG;
-    if (outer && !(*iid == IID_IUnknown_e)) return CLASS_E_NOAGGREGATION_;
-    DefaultHandler *h = DefaultHandler::create(*clsid, cf);
+    if (outer && !(ig == IID_IUnknown_e)) return CLASS_E_NOAGGREGATION_;
+    DefaultHandler *h = DefaultHandler::create(cg, cf);
     if (!h) return E_OUTOFMEMORY;
     if (cf && !(flags & 0x00010000u /* EMBDHLP_DELAYCREATE */)) {
         HRESULT rhr = h->Run(nullptr);
         if (rhr < 0) { h->Release(); return rhr; }
     }
-    HRESULT hr = h->QueryInterface(*iid, out);
+    HRESULT hr = h->QueryInterface(ig, out);
     h->Release();
     return hr;
 }
@@ -4684,9 +4715,10 @@ static HRESULT handler_from_data(IDataObject_ *src, const GUID *iid, DWORD rende
 static WINAPI HRESULT tt_OleCreateFromData(IDataObject_ *src, const GUID *iid, DWORD render, FORMATETC_ *fmt,
                                            tt::IUnknown *site, IStorage *stg, void **out)
 {
-    if (!out) return E_INVALIDARG;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     *out = nullptr;
-    if (!src || !iid || !stg || !tt_probe_com_iface(src, 6, true)) return E_INVALIDARG;
+    GUID ig;
+    if (!src || !tt_probe_read_guid(iid, &ig) || !stg || !tt_probe_com_iface(src, 6, true)) return E_INVALIDARG;
     /* Win11: OleCreateFromData only creates embedded objects from OLE embedding formats (not raw DIB/EMF). */
     auto reg_cf = api<UINT (WINAPI *)(const char *)>("user32", "RegisterClipboardFormatA");
     static const char *const emb_names[] = { "Embed Source", "Embedded Object", "FileNameW", "FileName" };
@@ -4702,7 +4734,7 @@ static WINAPI HRESULT tt_OleCreateFromData(IDataObject_ *src, const GUID *iid, D
         }
     }
     if (!has_embed) return DV_E_FORMATETC_;
-    return handler_from_data(src, iid, render, fmt, site, stg, out);
+    return handler_from_data(src, &ig, render, fmt, site, stg, out);
 }
 static WINAPI HRESULT tt_OleCreateFromDataEx(IDataObject_ *src, const GUID *iid, DWORD flags, DWORD render, ULONG nfmts,
                                              DWORD *advf, FORMATETC_ *fmts, tt::IUnknown *sink, DWORD *conns,
@@ -4721,9 +4753,10 @@ static WINAPI HRESULT tt_OleCreateFromFileEx(const GUID *clsid, const WCHAR *fil
 }
 static WINAPI HRESULT tt_OleCreateLink(IMoniker *mk, const GUID *iid, DWORD render, FORMATETC_ *fmt, tt::IUnknown *site, IStorage *stg, void **out)
 {
-    if (!out) return E_INVALIDARG;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     *out = nullptr;
-    if (!mk || !iid || !stg) return E_INVALIDARG;
+    GUID ig;
+    if (!mk || !tt_probe_read_guid(iid, &ig) || !stg) return E_INVALIDARG;
     DefaultHandler *h = DefaultHandler::create(CLSID_NULL_e, nullptr);
     if (!h) return E_OUTOFMEMORY;
     HRESULT hr = h->InitNew(stg);
@@ -4731,7 +4764,7 @@ static WINAPI HRESULT tt_OleCreateLink(IMoniker *mk, const GUID *iid, DWORD rend
     if (hr >= 0) {
         h->SetMoniker(1 /* OLEWHICHMK_OBJFULL */, mk);
         if (render == 2 && fmt) { DWORD c = 0; h->Cache(fmt, 0, &c); }
-        hr = h->QueryInterface(*iid, out);
+        hr = h->QueryInterface(ig, out);
     }
     h->Release();
     return hr;
@@ -4740,37 +4773,41 @@ static WINAPI HRESULT tt_OleCreateLink(IMoniker *mk, const GUID *iid, DWORD rend
  * shortcut: no "Link Source" moniker is read from src, upgrade when a program needs the link bound to it */
 static WINAPI HRESULT tt_OleCreateLinkFromData(IDataObject_ *src, const GUID *iid, DWORD render, FORMATETC_ *fmt, tt::IUnknown *site, IStorage *stg, void **out)
 {
-    if (!out) return E_INVALIDARG;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     *out = nullptr;
-    if (!src || !iid || !stg) return E_INVALIDARG;
-    return handler_from_data(src, iid, render, fmt, site, stg, out);
+    GUID ig;
+    if (!src || !tt_probe_read_guid(iid, &ig) || !stg) return E_INVALIDARG;
+    return handler_from_data(src, &ig, render, fmt, site, stg, out);
 }
 static WINAPI HRESULT tt_OleCreateLinkToFile(const WCHAR *file, const GUID *iid, DWORD render, FORMATETC_ *fmt, tt::IUnknown *site, IStorage *stg, void **out)
 {
-    if (!out) return E_INVALIDARG;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     *out = nullptr;
-    if (!file || !iid || !stg) return E_INVALIDARG;
+    GUID ig;
+    size_t flen = 0;
+    if (!file || !tt_peek_len(file, &flen) || !tt_probe_read_guid(iid, &ig) || !stg) return E_INVALIDARG;
     IMoniker *mk = nullptr;
     HRESULT hr = api<HRESULT (WINAPI *)(const WCHAR *, IMoniker **)>("ole32", "CreateFileMoniker")(file, &mk);
     if (hr < 0) return hr;
-    hr = tt_OleCreateLink(mk, iid, render, fmt, site, stg, out);
+    hr = tt_OleCreateLink(mk, &ig, render, fmt, site, stg, out);
     mk->Release();
     return hr;
 }
 static WINAPI HRESULT tt_OleCreateStaticFromData(IDataObject_ *src, const GUID *iid, DWORD render, FORMATETC_ *fmt, tt::IUnknown *site, IStorage *stg, void **out)
 {
-    if (!out) return E_INVALIDARG;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     *out = nullptr;
-    if (!src || !iid || !stg || !tt_probe_com_iface(src, 6, true)) return E_INVALIDARG;
-    if (render == 2 /* OLERENDER_FORMAT */ && !fmt) return E_INVALIDARG;
+    GUID ig;
+    if (!src || !tt_probe_read_guid(iid, &ig) || !stg || !tt_probe_com_iface(src, 6, true)) return E_INVALIDARG;
+    if (render == 2 /* OLERENDER_FORMAT */ && (!fmt || !tt_mem_readable(fmt, sizeof(*fmt)))) return E_INVALIDARG;
     FORMATETC_ chosen{};
     GUID clsid = CLSID_NULL_e;
     if (render == 2 && fmt) {
-        if (fmt->cfFormat == 3 /* CF_METAFILEPICT */) clsid = CLSID_Picture_Metafile_;
-        else if (fmt->cfFormat == 14 /* CF_ENHMETAFILE */) clsid = CLSID_Picture_EnhMetafile_;
-        else if (fmt->cfFormat == 8 /* CF_DIB */ || fmt->cfFormat == 2 /* CF_BITMAP */) clsid = CLSID_Picture_Dib_;
+        if (!tt_probe_peek_copy(&chosen, fmt, sizeof chosen)) return E_INVALIDARG;
+        if (chosen.cfFormat == 3 /* CF_METAFILEPICT */) clsid = CLSID_Picture_Metafile_;
+        else if (chosen.cfFormat == 14 /* CF_ENHMETAFILE */) clsid = CLSID_Picture_EnhMetafile_;
+        else if (chosen.cfFormat == 8 /* CF_DIB */ || chosen.cfFormat == 2 /* CF_BITMAP */) clsid = CLSID_Picture_Dib_;
         else return DV_E_CLIPFORMAT_;
-        chosen = *fmt;
     } else {
         static const struct { WORD cf; DWORD ty; const GUID *cid; } probes[] = {
             { 3, 32, &CLSID_Picture_Metafile_ },
@@ -4803,7 +4840,7 @@ static WINAPI HRESULT tt_OleCreateStaticFromData(IDataObject_ *src, const GUID *
             h->SaveCompleted(nullptr);
             api<HRESULT (WINAPI *)(IStorage *, WORD, const WCHAR *)>("ole32", "WriteFmtUserTypeStg")(stg, chosen.cfFormat, nullptr);
             api<HRESULT (WINAPI *)(IStorage *, BOOL)>("ole32", "SetConvertStg")(stg, FALSE);
-            hr = h->QueryInterface(*iid, out);
+            hr = h->QueryInterface(ig, out);
         }
     }
     h->Release();
@@ -4856,11 +4893,13 @@ static WINAPI HANDLE tt_OleMetafilePictFromIconAndLabel(HANDLE hicon, const WCHA
 {
     (void)src_file; (void)icon_idx;
     if (!hicon) return nullptr;
+    size_t llen = 0;
+    if (label && !tt_peek_len(label, &llen)) return nullptr;
     HDC mf = api<HDC (WINAPI *)(const WCHAR *)>("gdi32", "CreateMetaFileW")(nullptr);
     if (!mf) return nullptr;
     api<BOOL (WINAPI *)(HDC, int, int, HANDLE)>("user32", "DrawIcon")(mf, 0, 0, hicon);
-    if (label && *label) {
-        api<BOOL (WINAPI *)(HDC, int, int, const WCHAR *, int)>("gdi32", "TextOutW")(mf, 0, 36, label, (int)tt_wcslen(label));
+    if (label && llen) {
+        api<BOOL (WINAPI *)(HDC, int, int, const WCHAR *, int)>("gdi32", "TextOutW")(mf, 0, 36, label, (int)(llen > (size_t)INT_MAX ? (size_t)INT_MAX : llen));
     }
     HANDLE hmf = api<HANDLE (WINAPI *)(HDC)>("gdi32", "CloseMetaFile")(mf);
     if (!hmf) return nullptr;
@@ -4902,11 +4941,12 @@ static WINAPI HANDLE tt_OleGetIconOfFile(const WCHAR *path, BOOL use_file_as_lab
 
 static WINAPI HRESULT tt_OleRegEnumFormatEtc(const GUID *clsid, DWORD dir, IEnumFORMATETC_ **out)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
-    if (!clsid) return E_INVALIDARG;
+    GUID cg;
+    if (!tt_probe_read_guid(clsid, &cg)) return E_INVALIDARG;
     char key[128], g[40];
-    tt_guid_format_a(*clsid, g, sizeof g, true, true);
+    tt_guid_format_a(cg, g, sizeof g, true, true);
     snprintf(key, sizeof key, "CLSID\\%s\\DataFormats\\GetSet", g);
     HANDLE hk = nullptr;
     if (api<LONG (WINAPI *)(HANDLE, const char *, DWORD, DWORD, HANDLE *)>("advapi32", "RegOpenKeyExA")(

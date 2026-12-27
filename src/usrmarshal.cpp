@@ -274,16 +274,28 @@ extern "C" WINAPI void tt_WdtpInterfacePointer_UserFree(tt::IUnknown *unk) { tt:
 
 /* ================================================================== BSTR */
 
-static UINT bstr_bytes(BSTR b) { return b ? tt_SysStringByteLen(b) : 0; }
+static bool bstr_probe_bytes(BSTR b, DWORD *bytes_out)
+{
+    if (!b) { *bytes_out = 0; return true; }
+    if ((uintptr_t)b < 4 || !tt_mem_readable((const uint8_t *)b - 4, 4 + sizeof(WCHAR))) return false;
+    DWORD len = 0;
+    if (!tt_probe_peek_copy(&len, (const uint8_t *)b - 4, 4)) return false;
+    *bytes_out = len;
+    return true;
+}
 
 static ULONG bstr_size_e(ULONG *flags, ULONG start, BSTR *s, DWORD *err)
 {
     (void)flags;
     if (*err) return start;
     if (!s) { *err = RPC_X_NULL_REF_POINTER; return start; }
+    if (!tt_mem_readable(s, sizeof(*s))) { *err = STATUS_ACCESS_VIOLATION_; return start; }
+    BSTR b = nullptr;
+    tt_read_once(b, s);
+    DWORD bytes = 0;
+    if (!bstr_probe_bytes(b, &bytes)) { *err = STATUS_ACCESS_VIOLATION_; return start; }
     ULONG sz = align_len_checked(start, 3, err);
-    uint64_t bytes = bstr_bytes(*s);
-    return add_len_checked(sz, 12ull + ((bytes + 1ull) & ~1ull), err);
+    return add_len_checked(sz, 12ull + (((uint64_t)bytes + 1ull) & ~1ull), err);
 }
 extern "C" WINAPI ULONG tt_BSTR_UserSize(ULONG *flags, ULONG start, BSTR *s)
 {
@@ -297,15 +309,21 @@ static void bstr_marshal_w(WireWrite &ww, BSTR *s)
 {
     if (ww.failed) return;
     if (!s) { ww.fail(RPC_X_NULL_REF_POINTER); return; }
+    if (!tt_mem_readable(s, sizeof(*s))) { ww.fail(STATUS_ACCESS_VIOLATION_); return; }
+    BSTR b = nullptr;
+    tt_read_once(b, s);
+    DWORD bytes_dw = 0;
+    if (!bstr_probe_bytes(b, &bytes_dw)) { ww.fail(STATUS_ACCESS_VIOLATION_); return; }
     if (!ww.align(3)) return;
-    uint64_t bytes = bstr_bytes(*s);
+    uint64_t bytes = bytes_dw;
     uint64_t chars = (bytes + 1ull) / 2ull;
     uint64_t wire_bytes = chars * 2ull;
     if (bytes == 0xFFFFFFFFu || wire_bytes > 0xFFFFFFFEull || wire_bytes > SIZE_MAX) { ww.fail(RPC_S_INVALID_BOUND); return; }
+    if (wire_bytes && (!b || !tt_mem_readable(b, (size_t)wire_bytes))) { ww.fail(STATUS_ACCESS_VIOLATION_); return; }
     if (!ww.put<DWORD>((DWORD)chars)) return;                        /* FLAGGED_WORD_BLOB: max count, */
-    if (!ww.put<DWORD>(*s ? (DWORD)bytes : 0xFFFFFFFFu)) return;     /* byte length (all ones: a null BSTR), */
+    if (!ww.put<DWORD>(b ? (DWORD)bytes : 0xFFFFFFFFu)) return;      /* byte length (all ones: a null BSTR), */
     if (!ww.put<DWORD>((DWORD)chars)) return;                        /* count, the characters */
-    if (wire_bytes) ww.write(*s, (size_t)wire_bytes);                /* an odd byte count ends in the BSTR's terminator */
+    if (wire_bytes) ww.write(b, (size_t)wire_bytes);                 /* an odd byte count ends in the BSTR's terminator */
 }
 extern "C" WINAPI unsigned char *tt_BSTR_UserMarshal(ULONG *flags, unsigned char *buf, BSTR *s)
 {
@@ -318,6 +336,13 @@ extern "C" WINAPI unsigned char *tt_BSTR_UserMarshal(ULONG *flags, unsigned char
 static void bstr_unmarshal_w(Wire &w, BSTR *s)
 {
     if (!s) { w.fail(RPC_X_NULL_REF_POINTER); return; }
+    if (!tt_mem_writable(s, sizeof(*s))) { w.fail(STATUS_ACCESS_VIOLATION_); return; }
+    BSTR old = nullptr;
+    tt_read_once(old, s);
+    if (old && ((uintptr_t)old < 4 || !tt_mem_readable((const uint8_t *)old - 4, 4 + sizeof(WCHAR)))) {
+        w.fail(STATUS_ACCESS_VIOLATION_);
+        return;
+    }
     if (!w.align(3)) return;
     DWORD chars = 0, bytes = 0, chars2 = 0;
     if (!w.get(chars) || !w.get(bytes) || !w.get(chars2)) return;
@@ -328,12 +353,12 @@ static void bstr_unmarshal_w(Wire &w, BSTR *s)
     }
     if (!w.need((size_t)wire_bytes)) return;
     if (bytes == 0xFFFFFFFFu) {
-        tt_SysFreeString(*s);
+        if (old) tt_SysFreeString(old);
         *s = nullptr;
     } else {
         BSTR nb = tt_SysAllocStringByteLen((const char *)w.p, bytes);
         if (!nb) { w.fail(RPC_X_NO_MEMORY); return; }
-        tt_SysFreeString(*s);
+        if (old) tt_SysFreeString(old);
         *s = nb;
     }
     w.p += (size_t)wire_bytes;
@@ -349,7 +374,16 @@ extern "C" WINAPI void tt_BSTR_UserFree(ULONG *flags, BSTR *s)
 {
     (void)flags;
     if (!s) return;
-    tt_SysFreeString(*s);
+    if (!tt_mem_writable(s, sizeof(*s))) { raise_av(s); return; }
+    BSTR b = nullptr;
+    tt_read_once(b, s);
+    if (b) {
+        if ((uintptr_t)b < 4 || !tt_mem_readable((const uint8_t *)b - 4, 4 + sizeof(WCHAR))) {
+            raise_av((const uint8_t *)b - 4);
+            return;
+        }
+        tt_SysFreeString(b);
+    }
     *s = nullptr;
 }
 

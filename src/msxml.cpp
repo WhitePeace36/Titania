@@ -36,6 +36,8 @@
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include <algorithm>
 #include <cmath>
+#include <locale.h>
+#include <stdarg.h>
 #include <string_view>
 #include <fcntl.h>
 #include <unistd.h>
@@ -870,6 +872,44 @@ static bool safe_utf8(const WCHAR *w, std::string *out)
     out->assign(u);
     free(u);
     return true;
+}
+static bool read_guest_bstr(BSTR d, std::u16string &out, bool *oom = nullptr)
+{
+    out.clear();
+    if (oom) *oom = false;
+    if (!d) return true;
+    if ((uintptr_t)d < 4 || !tt_mem_readable((const uint8_t *)d - 4, 4 + sizeof(WCHAR))) return false;
+    uint32_t bytes = 0;
+    if (!tt_probe_peek_copy(&bytes, (const uint8_t *)d - 4, 4)) return false;
+    size_t len = bytes / 2;
+    if (len) {
+        size_t nbytes = 0;
+        if (!tt::checked_mul(len, sizeof(WCHAR), &nbytes) || !tt_mem_readable(d, nbytes)) return false;
+        if (!tt_probe_try_resize_str(out, len)) { if (oom) *oom = true; return false; }
+        if (!tt_probe_peek_copy(&out[0], d, nbytes)) { out.clear(); return false; }
+    }
+    return true;
+}
+static locale_t c_num_locale()
+{
+    static const locale_t loc = newlocale(LC_NUMERIC_MASK, "C", (locale_t)0);
+    return loc;
+}
+static double c_strtod(const char *s, char **end)
+{
+    locale_t loc = c_num_locale();
+    return loc ? strtod_l(s, end, loc) : strtod(s, end);
+}
+static int c_snprintf(char *buf, size_t sz, const char *fmt, ...)
+{
+    locale_t loc = c_num_locale();
+    locale_t prev = loc ? uselocale(loc) : (locale_t)0;
+    va_list ap;
+    va_start(ap, fmt);
+    int r = vsnprintf(buf, sz, fmt, ap);
+    va_end(ap);
+    if (prev) uselocale(prev);
+    return r;
 }
 static bool probe_com_slots3(const void *p)
 {
@@ -3443,13 +3483,21 @@ template <class I> struct CharDataImpl : NodeImpl<I> {
     }
     HRESULT WINAPI put_data(BSTR d) override
     {
+        std::string raw;
+        if (!safe_utf8(d, &raw)) return E_INVALIDARG;
+        std::string s = normalize_xml_lf(raw);
         LOCK;
-        std::string s = normalize_xml_lf(utf8(d));
         if (ends_markup(this->node->type, s)) return E_INVALIDARG;
         xmlNodeSetContent(this->node, X(s));
         return S_OK;
     }
-    HRESULT WINAPI get_length(LONG *n) override { LOCK; if (!n) return E_INVALIDARG; *n = (LONG)data16().size(); return S_OK; }
+    HRESULT WINAPI get_length(LONG *n) override
+    {
+        if (!n || !tt_mem_writable(n, sizeof(LONG))) return E_INVALIDARG;
+        LONG len = 0;
+        { LOCK; len = (LONG)data16().size(); }
+        return tt_poke(n, len) ? S_OK : E_INVALIDARG;
+    }
     HRESULT WINAPI substringData(LONG off, LONG cnt, BSTR *out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(BSTR))) return E_INVALIDARG;
@@ -3465,14 +3513,29 @@ template <class I> struct CharDataImpl : NodeImpl<I> {
         *out = tt_SysAllocStringLen((const WCHAR *)r.data(), (UINT)r.size());
         return S_OK;
     }
-    HRESULT WINAPI appendData(BSTR d) override { LOCK; std::u16string s = data16(); if (d) s.append((const char16_t *)d, tt_SysStringLen(d)); set16(s); return S_OK; }
+    HRESULT WINAPI appendData(BSTR d) override
+    {
+        std::u16string add;
+        bool oom = false;
+        if (!read_guest_bstr(d, add, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+        LOCK;
+        std::u16string s = data16();
+        if (!add.empty()) s.append(add);
+        set16(s);
+        return S_OK;
+    }
     HRESULT WINAPI insertData(LONG off, BSTR d) override
     {
-        if (!d || !tt_SysStringLen(d)) return S_OK;   /* nothing to insert: Windows ignores the offset */
-        LOCK; std::u16string s = data16();
+        std::u16string ins;
+        bool oom = false;
+        if (!read_guest_bstr(d, ins, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+        if (ins.empty()) return S_OK;   /* nothing to insert: Windows ignores the offset */
+        LOCK;
+        std::u16string s = data16();
         if (off < 0 || (size_t)off > s.size()) return E_INVALIDARG;
-        if (d) s.insert((size_t)off, (const char16_t *)d, tt_SysStringLen(d));
-        set16(s); return S_OK;
+        s.insert((size_t)off, ins);
+        set16(s);
+        return S_OK;
     }
     HRESULT WINAPI deleteData(LONG off, LONG cnt) override
     {
@@ -3480,7 +3543,19 @@ template <class I> struct CharDataImpl : NodeImpl<I> {
         if (off < 0 || cnt < 0 || (size_t)off > s.size()) return E_INVALIDARG;
         s.erase((size_t)off, (size_t)cnt); set16(s); return S_OK;
     }
-    HRESULT WINAPI replaceData(LONG off, LONG cnt, BSTR d) override { HRESULT hr = deleteData(off, cnt); return hr < 0 ? hr : insertData(off, d); }
+    HRESULT WINAPI replaceData(LONG off, LONG cnt, BSTR d) override
+    {
+        std::u16string rep;
+        bool oom = false;
+        if (!read_guest_bstr(d, rep, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+        LOCK;
+        std::u16string s = data16();
+        if (off < 0 || cnt < 0 || (size_t)off > s.size()) return E_INVALIDARG;
+        s.erase((size_t)off, (size_t)cnt);
+        if (!rep.empty()) s.insert((size_t)off, rep);
+        set16(s);
+        return S_OK;
+    }
 };
 template <class I> struct TextImpl : CharDataImpl<I> {
     using CharDataImpl<I>::CharDataImpl;
@@ -6226,8 +6301,8 @@ struct XtlRuntimeTearOff final : IXTLRuntime {
             for (size_t i = dot + 1; i < fmt.size(); i++) if (fmt[i] == '0' || fmt[i] == '#') prec++;
         }
         char buf[64];
-        if (dot != std::string::npos) snprintf(buf, sizeof buf, "%.*f", prec, dblNumber);
-        else snprintf(buf, sizeof buf, "%.15g", dblNumber);
+        if (dot != std::string::npos) c_snprintf(buf, sizeof buf, "%.*f", prec, dblNumber);
+        else c_snprintf(buf, sizeof buf, "%.15g", dblNumber);
         *pbstr = bstr8n(buf);
         return S_OK;
     }
@@ -7036,8 +7111,8 @@ static void xsl_cmp_fn(xmlXPathParserContextPtr ctxt, int nargs)
             c = strcasecmp(a.c_str(), b.c_str());
         } else {
             char *ea = nullptr, *eb = nullptr;
-            double da = (!a.empty()) ? strtod(a.c_str(), &ea) : NAN;
-            double db = (!b.empty()) ? strtod(b.c_str(), &eb) : NAN;
+            double da = (!a.empty()) ? c_strtod(a.c_str(), &ea) : NAN;
+            double db = (!b.empty()) ? c_strtod(b.c_str(), &eb) : NAN;
             if (ea && *ea == '\0' && eb && *eb == '\0' && std::isfinite(da) && std::isfinite(db)) {
                 c = (da < db) ? -1 : (da > db ? 1 : 0);
             } else {
@@ -7314,14 +7389,14 @@ static std::string xsl_pattern_to_xpath(const std::string &e, const std::string 
             size_t num_e = k;
             while (k < e.size() && isspace((unsigned char)e[k])) k++;
             if (has_digit && k < e.size() && e[k] == ']') {
-                double nv = strtod(e.substr(num_s, num_e - num_s).c_str(), nullptr);
+                double nv = c_strtod(e.substr(num_s, num_e - num_s).c_str(), nullptr);
                 double pos = nv + 1.0;
                 if (!std::isfinite(pos)) { if (bad) *bad = true; return ""; }
                 char nb[128];
                 if (pos == floor(pos) && pos >= 0.0 && pos < 1e15) {
-                    snprintf(nb, sizeof nb, "[position()=%.0f]", pos);
+                    c_snprintf(nb, sizeof nb, "[position()=%.0f]", pos);
                 } else {
-                    snprintf(nb, sizeof nb, "[position()=%.12f]", pos);
+                    c_snprintf(nb, sizeof nb, "[position()=%.12f]", pos);
                     char *dot = strchr(nb, '.');
                     if (dot) {
                         char *br = strchr(dot, ']');
@@ -7861,7 +7936,7 @@ static bool xpath_literal(const VARIANT &v, std::string &expr)
     case VT_I1: case VT_I2: case VT_I4: case VT_INT: case VT_UI1: case VT_UI2: case VT_UI4: case VT_UINT: case VT_I8: case VT_UI8: case VT_R4: case VT_R8: case VT_DECIMAL: case VT_CY: {
         VARIANT r; tt_VariantInit(&r);
         if (tt_VariantChangeType(&r, &v, 0, VT_R8) < 0) return false;
-        snprintf(buf, sizeof buf, "%.17g", r.dblVal);
+        c_snprintf(buf, sizeof buf, "%.17g", r.dblVal);
         expr = buf; return true;
     }
     case VT_BSTR: {
