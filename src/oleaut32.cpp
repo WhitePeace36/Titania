@@ -227,8 +227,14 @@ static WINAPI INT tt_SysReAllocStringLen(BSTR *old, const WCHAR *s, UINT n)
 }
 static WINAPI INT tt_SysReAllocString(BSTR *old, const WCHAR *s)
 {
+    if (!old) return FALSE;
+    if (!s) {
+        tt_SysFreeString(*old);
+        *old = nullptr;
+        return TRUE;
+    }
     size_t n = 0;
-    if (s) while (s[n]) n++;
+    while (s[n]) n++;
     return tt_SysReAllocStringLen(old, s, (UINT)n);
 }
 static WINAPI HRESULT tt_SysAddRefString(BSTR s)
@@ -2147,7 +2153,10 @@ static WINAPI HRESULT tt_SafeArrayRedim(SAFEARRAY *psa, SAFEARRAYBOUND *nb)
         if (held) old_bytes = 0;
         if ((c.feat & FADF_VARIANT) && c.cb >= sizeof(VARIANT)) while (gone.n && ((VARIANT *)gone.pv)[gone.n - 1].vt < VT_BSTR) gone.n--;   /* numbers just go */
         fresh = held || gone.n;
-    } else if (gone.n) { sa_clear_cells(gone); gone.n = 0; }
+    } else if (gone.n) {
+        /* FADF_BSTR shrink: keep old BSTRs intact until allocation succeeds, then free them */
+        fresh = true;
+    }
     if (c.pv && g_sa_pin_count.load(std::memory_order_acquire) != 0) {
         auto &st = sa_ref_state();
         tt::ScopedLock l(st.lock);

@@ -83,11 +83,13 @@ constexpr UINT CP_UNICODE = 1200;
 namespace tt_propset_com {
 
 struct CLIPDATA_ { ULONG cbSize; LONG ulClipFmt; BYTE *pClipData; };
+struct VERSIONEDSTREAM_ { GUID guidVersion; void *pStream; };
+static_assert(sizeof(VERSIONEDSTREAM_) == 16 + sizeof(void *));
 struct PV {
     USHORT vt, r1, r2, r3;
     union {
         char cVal; BYTE bVal; short iVal; USHORT uiVal; LONG lVal; ULONG ulVal; int64_t hVal; uint64_t uhVal;
-        float fltVal; double dblVal; char *pszVal; WCHAR *pwszVal; GUID *puuid; CLIPDATA_ *pclipdata; void *punk; void *parray;
+        float fltVal; double dblVal; char *pszVal; WCHAR *pwszVal; GUID *puuid; CLIPDATA_ *pclipdata; VERSIONEDSTREAM_ *pVersionedStream; void *punk; void *parray;
         struct { ULONG n; void *p; } ca;
         struct { ULONG cb; BYTE *p; } blob;
     };
@@ -215,7 +217,7 @@ bool pv_type_ok(USHORT vt)
                b == VT_LPSTR || b == VT_LPWSTR || b == VT_FILETIME_ || b == VT_CF_ || b == VT_CLSID;
     if (f == VT_ARRAY || f == VT_BYREF || f == (VT_ARRAY | VT_BYREF)) return automation;
     if (f) return false;
-    return automation || b == VT_EMPTY || b == VT_NULL || b == VT_LPSTR || b == VT_LPWSTR || (b >= VT_FILETIME_ && b <= VT_CLSID);
+    return automation || b == VT_EMPTY || b == VT_NULL || b == VT_LPSTR || b == VT_LPWSTR || (b >= VT_FILETIME_ && b <= VT_VERSIONED_STREAM_);
 }
 
 constexpr int PV_MAX_DEPTH = 16;
@@ -224,9 +226,15 @@ HRESULT pv_clear(PV *p, int depth = 0);
 bool pv_depth_ok(const PV *p, int depth)
 {
     if (depth > PV_MAX_DEPTH) return false;
-    if (p->vt != (VT_VECTOR | VT_VARIANT) || !p->ca.p) return true;
-    for (ULONG i = 0; i < p->ca.n; i++)
-        if (!pv_depth_ok(static_cast<const PV *>(p->ca.p) + i, depth + 1)) return false;
+    if (!tt_mem_readable(p, sizeof(PV))) return false;
+    PV snap;
+    memcpy(&snap, p, sizeof(snap));
+    if (snap.vt != (VT_VECTOR | VT_VARIANT) || !snap.ca.p) return true;
+    size_t total = 0;
+    if (!tt::checked_mul((size_t)snap.ca.n, sizeof(PV), &total) || total > (size_t)PTRDIFF_MAX / 2) return false;
+    if (total && !tt_mem_readable(snap.ca.p, total)) return false;
+    for (ULONG i = 0; i < snap.ca.n; i++)
+        if (!pv_depth_ok(static_cast<const PV *>(snap.ca.p) + i, depth + 1)) return false;
     return true;
 }
 /* frees what one element owns */
@@ -246,6 +254,7 @@ HRESULT pv_clear(PV *p, int depth)
 {
     if (!p) return S_OK;
     if (depth > PV_MAX_DEPTH) return cfb::STG_E_INVALIDPARAMETER;
+    if (!tt_mem_writable(p, sizeof(PV))) return E_POINTER;
     USHORT vt = p->vt;
     if (!pv_type_ok(vt)) { memset(p, 0, sizeof *p); return cfb::STG_E_INVALIDPARAMETER; }
     if (vt == (VT_VECTOR | VT_VARIANT) && depth == 0 && !pv_depth_ok(p, 0))
@@ -256,6 +265,14 @@ HRESULT pv_clear(PV *p, int depth)
         USHORT b = vt & ~VT_VECTOR;
         size_t es = elem_size(b);
         if (snap.ca.p) {
+            if (snap.ca.n && es) {
+                size_t total = 0;
+                if (!tt::checked_mul((size_t)snap.ca.n, es, &total) || total > (size_t)PTRDIFF_MAX / 2 ||
+                    !tt_mem_writable(snap.ca.p, total)) {
+                    *p = snap;
+                    return cfb::STG_E_INVALIDPARAMETER;
+                }
+            }
             HRESULT hr = S_OK;
             for (ULONG i = 0; i < snap.ca.n; i++) {
                 HRESULT ehr = elem_clear(b, (uint8_t *)snap.ca.p + i * es, depth + 1);
@@ -271,7 +288,28 @@ HRESULT pv_clear(PV *p, int depth)
     case VT_BSTR: bstr_free(snap.pwszVal); break;
     case VT_CLSID: co_free(snap.puuid); break;
     case VT_BLOB: case 70 /* VT_BLOB_OBJECT */: co_free(snap.blob.p); break;
-    case VT_CF_: if (snap.pclipdata) { BYTE *cd = snap.pclipdata->pClipData; snap.pclipdata->pClipData = nullptr; co_free(cd); co_free(snap.pclipdata); } break;
+    case VT_CF_:
+        if (snap.pclipdata) {
+            if (tt_mem_readable(snap.pclipdata, sizeof(CLIPDATA_))) {
+                BYTE *cd = snap.pclipdata->pClipData;
+                if (tt_mem_writable(&snap.pclipdata->pClipData, sizeof(cd)))
+                    snap.pclipdata->pClipData = nullptr;
+                co_free(cd);
+            }
+            co_free(snap.pclipdata);
+        }
+        break;
+    case VT_VERSIONED_STREAM_:
+        if (snap.pVersionedStream) {
+            if (tt_mem_readable(snap.pVersionedStream, sizeof(VERSIONEDSTREAM_))) {
+                void *stm = snap.pVersionedStream->pStream;
+                if (tt_mem_writable(&snap.pVersionedStream->pStream, sizeof(stm)))
+                    snap.pVersionedStream->pStream = nullptr;
+                if (stm) tt::com_release_safe((tt::IUnknown *)stm);
+            }
+            co_free(snap.pVersionedStream);
+        }
+        break;
     case VT_UNKNOWN: case VT_DISPATCH: case VT_STREAM_: case VT_STORAGE_: case 68 /* STREAMED_OBJECT */: case 69 /* STORED_OBJECT */:
         if (snap.punk) tt::com_release_safe((tt::IUnknown *)snap.punk);
         break;
@@ -336,6 +374,8 @@ bool pv_probe_readable(const PV &s, int depth)
     case VT_CF_:
         if (!s.pclipdata) return true;
         return tt_mem_readable(s.pclipdata, sizeof(CLIPDATA_)) && elem_probe_readable(VT_CF_, s.pclipdata, depth);
+    case VT_VERSIONED_STREAM_:
+        return !s.pVersionedStream || tt_mem_readable(s.pVersionedStream, sizeof(VERSIONEDSTREAM_));
     default: return true;
     }
 }
@@ -388,6 +428,7 @@ HRESULT elem_copy(USHORT vt, void *d, const void *s, int depth)
 HRESULT pv_copy(PV *d, const PV *s, int depth)
 {
     if (depth > PV_MAX_DEPTH) return E_INVALIDARG;
+    if (!tt_mem_readable(s, sizeof(PV)) || !tt_mem_writable(d, sizeof(PV))) return E_POINTER;
     PV t;
     memcpy(&t, s, sizeof(t));
     USHORT vt = t.vt;
@@ -445,6 +486,20 @@ HRESULT pv_copy(PV *d, const PV *s, int depth)
             if (!(t.pclipdata = (CLIPDATA_ *)co_alloc(sizeof(CLIPDATA_)))) return E_OUTOFMEMORY;
             hr = elem_copy(VT_CF_, t.pclipdata, src_cf);
             if (hr < 0) { co_free(t.pclipdata); return hr; }
+        }
+        break;
+    case VT_VERSIONED_STREAM_:
+        if (t.pVersionedStream) {
+            const VERSIONEDSTREAM_ *src_vs = t.pVersionedStream;
+            if (!tt_mem_readable(src_vs, sizeof(VERSIONEDSTREAM_))) return E_INVALIDARG;
+            VERSIONEDSTREAM_ snap_vs;
+            memcpy(&snap_vs, src_vs, sizeof(snap_vs));
+            if (!(t.pVersionedStream = (VERSIONEDSTREAM_ *)co_alloc(sizeof(VERSIONEDSTREAM_)))) return E_OUTOFMEMORY;
+            memcpy(t.pVersionedStream, &snap_vs, sizeof(snap_vs));
+            if (snap_vs.pStream && !tt::com_addref_safe((tt::IUnknown *)snap_vs.pStream)) {
+                co_free(t.pVersionedStream);
+                return E_POINTER;
+            }
         }
         break;
     case VT_UNKNOWN: case VT_DISPATCH: case VT_STREAM_: case VT_STORAGE_: case 68: case 69:
@@ -2128,8 +2183,10 @@ static WINAPI HRESULT tt_StgOpenPropStg(tt::IUnknown *unk, const GUID *fmtid, DW
 static WINAPI HRESULT tt_FmtIdToPropStgName(const GUID *fmtid, WCHAR *name)
 {
     if (!fmtid || !name) { tt_set_last_error(0); return E_INVALIDARG; }
-    ustr n = fmtid_name(*fmtid);
-    memcpy(name, n.c_str(), (n.size() + 1) * 2);
+    GUID g;
+    if (!tt_peek_copy(&g, fmtid, sizeof(g))) return E_POINTER;
+    ustr n = fmtid_name(g);
+    if (!tt_poke_copy(name, n.c_str(), (n.size() + 1) * 2)) return E_POINTER;
     return S_OK;
 }
 
@@ -2137,7 +2194,14 @@ static WINAPI HRESULT tt_PropStgNameToFmtId(const WCHAR *name, GUID *fmtid)
 {
     if (!fmtid) return E_INVALIDARG;
     if (!name) return cfb::STG_E_INVALIDNAME;
-    if (name_fmtid(wz(name), fmtid) < 0) memset(fmtid, 0, sizeof *fmtid);   /* any other name: S_OK too (Win11 26100) */
+    if (!tt_mem_writable(fmtid, sizeof(GUID))) return E_POINTER;
+    size_t nlen = 0;
+    if (!tt_peek_len(name, &nlen)) return cfb::STG_E_INVALIDNAME;
+    ustr s(nlen, 0);
+    if (nlen && !tt_peek_copy(&s[0], name, nlen * sizeof(WCHAR))) return cfb::STG_E_INVALIDNAME;
+    GUID g{};
+    if (name_fmtid(s, &g) < 0) memset(&g, 0, sizeof g);   /* any other name: S_OK too (Win11 26100) */
+    if (!tt_poke_copy(fmtid, &g, sizeof g)) return E_POINTER;
     return S_OK;
 }
 
@@ -2159,10 +2223,10 @@ extern "C" WINAPI __attribute__((no_stack_protector)) HRESULT tt_PropVariantClea
 {
     if (!p) return S_OK;
     USHORT vt = 0;
-    memcpy(&vt, p, sizeof vt);
+    if (__builtin_expect(!tt_peek_copy(&vt, p, sizeof vt), 0)) return E_POINTER;
     if (__builtin_expect(pv_is_scalar_fast(vt), 1)) {
         PV z{};
-        memcpy(p, &z, sizeof z);
+        if (__builtin_expect(!tt_poke_copy(p, &z, sizeof z), 0)) return E_POINTER;
         return S_OK;
     }
     return pv_clear_slow((PV *)p);
@@ -2171,11 +2235,10 @@ extern "C" WINAPI __attribute__((no_stack_protector)) HRESULT tt_PropVariantCopy
 {
     if (!d || !s) return E_INVALIDARG;
     USHORT vt = 0;
-    memcpy(&vt, s, sizeof vt);
+    if (__builtin_expect(!tt_peek_copy(&vt, s, sizeof vt), 0)) return E_POINTER;
     if (__builtin_expect(pv_is_scalar_fast(vt), 1)) {
         PV t;
-        memcpy(&t, s, sizeof t);
-        memcpy(d, &t, sizeof t);
+        if (__builtin_expect(!tt_peek_copy(&t, s, sizeof t) || !tt_poke_copy(d, &t, sizeof t), 0)) return E_POINTER;
         return S_OK;
     }
     return pv_copy_slow((PV *)d, (const PV *)s);
@@ -2184,6 +2247,8 @@ static WINAPI HRESULT tt_FreePropVariantArray(ULONG n, PV *v)
 {
     if (!n) return S_OK;
     if (!v) return E_INVALIDARG;
+    size_t total = 0;
+    if (!tt::checked_mul((size_t)n, sizeof(PV), &total) || !tt_mem_writable(v, total)) return E_POINTER;
     for (ULONG i = 0; i < n; i++) pv_clear(&v[i]);
     return S_OK;
 }

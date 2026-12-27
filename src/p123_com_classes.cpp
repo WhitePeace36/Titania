@@ -25,6 +25,9 @@
 #include "util/unwind_undo.h"
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
+#include "util/peek_len.h"
+#include "util/try_alloc.h"
+#include "util/try_shared.h"
 #include "util/locked_copy.h"
 #include "util/guid.h"
 #include "util/str_conv.h"
@@ -135,10 +138,6 @@ static constexpr WORD DISPATCH_METHOD_         = 0x1;
 static constexpr WORD DISPATCH_PROPERTYGET_    = 0x2;
 static constexpr WORD DISPATCH_PROPERTYPUT_    = 0x4;
 static constexpr WORD DISPATCH_PROPERTYPUTREF_ = 0x8;
-
-static constexpr size_t kMaxGuestStr   = 1u << 20;  /* 1M WCHARs */
-static constexpr size_t kMaxHttpBody   = 64u << 20; /* 64 MiB HTTP response cap */
-static constexpr size_t kMaxXmlBytes   = 64u << 20; /* 64 MiB XML cap */
 
 /* ================================================================== CLSIDs (all 29) */
 
@@ -290,12 +289,12 @@ struct ISequentialStream_ : IUnknown {
     virtual HRESULT WINAPI Write(const void *pv, ULONG cb, ULONG *pcbWritten) = 0;
 };
 
-/* Bounded stream reader: probes vtables, enforces got <= chunk, caps bytes BEFORE buffering unbounded data */
-static HRESULT read_stream_capped(IUnknown *pStm, std::string *out, size_t max_bytes)
+/* Stream reader: probes vtables, enforces got <= chunk, uses fallible TryBuf (OOM-bounded) */
+static HRESULT read_stream_all(IUnknown *pStm, tt::TryBuf *out)
 {
-    out->clear();
+    *out = tt::TryBuf{};
     if (!tt_probe_com_iface(pStm, 3, true)) return E_INVALIDARG;
-    constexpr size_t kChunk = 16384;
+    constexpr size_t kChunk = 65536;
     struct ReadStage {
         uint8_t chunk[kChunk];
         GUID iid_seq;
@@ -325,19 +324,18 @@ static HRESULT read_stream_capped(IUnknown *pStm, std::string *out, size_t max_b
         if (hr < 0) {
             ss_undo.end(); tt::com_release_safe(ss);
             rs_undo.end(); tt_heap_free(rs);
-            out->clear();
+            *out = tt::TryBuf{};
             return hr;
         }
         ULONG got = rs->got;
         if (got > (ULONG)kChunk) got = (ULONG)kChunk;
         if (got == 0) break;
-        if (got > max_bytes || out->size() > max_bytes - got) {
+        if (!out->append(rs->chunk, got)) {
             ss_undo.end(); tt::com_release_safe(ss);
             rs_undo.end(); tt_heap_free(rs);
-            out->clear();
+            *out = tt::TryBuf{};
             return E_OUTOFMEMORY;
         }
-        out->append((const char *)rs->chunk, got);
         if (hr == S_FALSE) break;
     }
     ss_undo.end();
@@ -364,7 +362,6 @@ static bool probe_safearray(const SAFEARRAY *psa, bool require_1d_byte, size_t *
     }
     size_t bytes = 0;
     if (!tt::checked_mul(elems, (size_t)psa->cbElements, &bytes)) return false;
-    if (bytes > kMaxHttpBody) return false;
     if (bytes > 0 && (!psa->pvData || !tt_mem_readable(psa->pvData, bytes))) return false;
     if (out_bytes) *out_bytes = bytes;
     return true;
@@ -459,7 +456,21 @@ template <class F> static inline F api_fn(const char *dll, const char *name)
     return (F)tt_builtin_lookup(dll, name);
 }
 
-static bool safe_read_wstr(const WCHAR *p, std::u16string *out, size_t max_chars = kMaxGuestStr) { return out && tt_read_guest_wstr(p, *out, max_chars, true); }
+static bool safe_read_wstr(const WCHAR *p, std::u16string *out, size_t max_chars = SIZE_MAX)
+{
+    if (!out) return false;
+    out->clear();
+    if (!p) return true;
+    size_t len = 0;
+    if (!tt_peek_len(p, &len)) return false;
+    if (len > max_chars) return false;
+    if (!len) return true;
+    size_t bytes = 0;
+    if (!tt::checked_mul(len, sizeof(WCHAR), &bytes) || !tt::try_alloc_probe(bytes + sizeof(WCHAR))) return false;
+    out->resize(len);
+    if (!tt_peek_copy(&(*out)[0], p, bytes)) { out->clear(); return false; }
+    return true;
+}
 
 static bool safe_read_bstr_utf8(BSTR b, std::string *out)
 {
@@ -1949,7 +1960,7 @@ public:
                 if (bval.vt == VT_BSTR) {
                     std::string s;
                     if (!safe_read_bstr_utf8(bval.bstrVal, &s)) return E_INVALIDARG;
-                    if (s.size() > kMaxHttpBody) return E_OUTOFMEMORY;
+                    if (s.size() && !tt::try_alloc_probe(s.size())) return E_OUTOFMEMORY;
                     req_body.assign(s.begin(), s.end());
                 } else if (bval.vt == (VT_ARRAY | VT_UI1)) {
                     if (!bval.parray || !probe_safearray(bval.parray, true)) return E_INVALIDARG;
@@ -1965,7 +1976,7 @@ public:
                     if (h2 < 0) return h2;
                     if (ub >= lb) {
                         int64_t diff = (int64_t)ub - (int64_t)lb + 1;
-                        if (diff < 0 || (uint64_t)diff > kMaxHttpBody) return E_OUTOFMEMORY;
+                        if (diff < 0 || (uint64_t)diff > SIZE_MAX) return E_OUTOFMEMORY;
                         size_t cnt = (size_t)diff;
                         void *pv = nullptr;
                         HRESULT ha = sa_access(bval.parray, &pv);
@@ -1974,22 +1985,27 @@ public:
                             sa_unaccess(bval.parray);
                             return E_INVALIDARG;
                         }
+                        if (cnt && !tt::try_alloc_probe(cnt)) {
+                            sa_unaccess(bval.parray);
+                            return E_OUTOFMEMORY;
+                        }
                         req_body.assign((const uint8_t *)pv, (const uint8_t *)pv + cnt);
                         sa_unaccess(bval.parray);
                     }
                 } else if (bval.vt == VT_UNKNOWN) {
                     if (!bval.punkVal) return E_INVALIDARG;
-                    UnwindBox<std::string> sb(new (std::nothrow) std::string());
+                    UnwindBox<tt::TryBuf> sb(new (std::nothrow) tt::TryBuf());
                     if (!sb) return E_OUTOFMEMORY;
-                    HRESULT hrs = read_stream_capped(bval.punkVal, &*sb, kMaxHttpBody);
+                    HRESULT hrs = read_stream_all(bval.punkVal, &*sb);
                     if (hrs < 0) return hrs;
-                    req_body.assign(sb->begin(), sb->end());
+                    if (sb->size() && !tt::try_alloc_probe(sb->size())) return E_OUTOFMEMORY;
+                    if (sb->size()) req_body.assign(reinterpret_cast<const uint8_t *>(sb->data()), reinterpret_cast<const uint8_t *>(sb->data()) + sb->size());
                 } else {
                     std::u16string u16;
                     HRESULT hrb = variant_to_bstr(bval, &u16);
                     if (hrb < 0) return hrb;
                     std::string s = tt_u16_to_utf8(u16);
-                    if (s.size() > kMaxHttpBody) return E_OUTOFMEMORY;
+                    if (s.size() && !tt::try_alloc_probe(s.size())) return E_OUTOFMEMORY;
                     req_body.assign(s.begin(), s.end());
                 }
             }
@@ -2207,8 +2223,11 @@ public:
             }
         }
 
-        /* Read body with strict got <= avail clamp and explicit E_OUTOFMEMORY on cap overflow */
-        std::vector<uint8_t> rbody;
+        /* Read body with strict got <= avail clamp and fallible OOM-bounded growth */
+        tt::TryBuf rbody_buf;
+        constexpr size_t kRespChunk = 65536;
+        auto rchunk = tt::try_make_unique<uint8_t[]>(kRespChunk);
+        if (!rchunk) return E_OUTOFMEMORY;
         for (;;) {
             {
                 tt::ScopedLock lk(mu_);
@@ -2216,17 +2235,17 @@ public:
             }
             DWORD avail = 0;
             if (!wh_qdata(hrq, &avail) || avail == 0) break;
-            if (avail > (1u << 20)) avail = (1u << 20);
-            if (avail > kMaxHttpBody || rbody.size() > kMaxHttpBody - avail) return E_OUTOFMEMORY;
-            size_t old_sz = rbody.size();
-            rbody.resize(old_sz + avail);
+            if (avail > kRespChunk) avail = (DWORD)kRespChunk;
             DWORD got = 0;
-            if (!wh_read(hrq, rbody.data() + old_sz, avail, &got) || got == 0) {
-                rbody.resize(old_sz);
-                break;
-            }
+            if (!wh_read(hrq, rchunk.get(), avail, &got) || got == 0) break;
             if (got > avail) got = avail;
-            rbody.resize(old_sz + got);
+            if (!rbody_buf.append(rchunk.get(), got)) return E_OUTOFMEMORY;
+        }
+        std::vector<uint8_t> rbody;
+        if (rbody_buf.size()) {
+            if (!tt::try_alloc_probe(rbody_buf.size())) return E_OUTOFMEMORY;
+            rbody.assign(reinterpret_cast<const uint8_t *>(rbody_buf.data()),
+                         reinterpret_cast<const uint8_t *>(rbody_buf.data()) + rbody_buf.size());
         }
 
         std::vector<std::pair<std::u16string, std::u16string>> parsed_hdrs;
@@ -2570,7 +2589,6 @@ class DirectPlay8ThreadPoolObj final : public IDirectPlay8ThreadPool_ {
     LONG refs_ = 1;
 
     static constexpr DWORD kAllProcs = 0xFFFFFFFFu;
-    static constexpr DWORD kMaxThreadsPerProc = 64u;
     static constexpr HRESULT DPNERR_NOTREADY_ = (HRESULT)0x80158540;
 public:
     DirectPlay8ThreadPoolObj() = default;
@@ -2663,7 +2681,6 @@ public:
     HRESULT WINAPI SetThreadCount(DWORD dwProcessorNum, DWORD dwNumThreads, DWORD dwFlags) override
     {
         if (dwFlags != 0) return DPNERR_INVALIDFLAGS_;
-        if (dwNumThreads > kMaxThreadsPerProc) return DPNERR_INVALIDPARAM_;
         auto &st = dp8_tp_state();
         struct Delta { DWORD proc_id; DWORD old_n; DWORD new_n; };
         UnwindBox<std::vector<Delta>> deltas(new (std::nothrow) std::vector<Delta>());
@@ -3730,69 +3747,85 @@ HRESULT WINAPI XmlElemCollectionObj::item(VARIANT var1, VARIANT var2, IDispatch 
     return S_OK;
 }
 
-static std::shared_ptr<XmlNode> build_xml_elem(xmlNodePtr node)
+static std::shared_ptr<XmlNode> build_xml_elem(xmlNodePtr root_node)
 {
-    if (!node) return nullptr;
-    if (node->type == XML_ELEMENT_NODE) {
-        std::u16string tag = node->name ? ascii_upper_u16(tt_utf8_to_u16((const char *)node->name, strlen((const char *)node->name))) : u"";
-        auto el = try_shared<XmlNode>(0 /* XMLELEMTYPE_ELEMENT */, std::move(tag));
-        if (!el) return nullptr;
-        for (xmlAttrPtr a = node->properties; a; a = a->next) {
-            if (!a->name) continue;
-            std::u16string ak = ascii_upper_u16(tt_utf8_to_u16((const char *)a->name, strlen((const char *)a->name)));
-            xmlChar *av = xmlNodeListGetString(node->doc, a->children, 1);
-            std::u16string av16 = av ? tt_utf8_to_u16((const char *)av, strlen((const char *)av)) : u"";
-            if (av) xmlFree(av);
-            el->set_attr_direct(ak, av16);
+    if (!root_node) return nullptr;
+    auto make_leaf = [](xmlNodePtr node) -> std::shared_ptr<XmlNode> {
+        if (node->type == XML_ELEMENT_NODE) {
+            std::u16string tag = node->name ? ascii_upper_u16(tt_utf8_to_u16((const char *)node->name, strlen((const char *)node->name))) : u"";
+            auto el = try_shared<XmlNode>(0 /* XMLELEMTYPE_ELEMENT */, std::move(tag));
+            if (!el) return nullptr;
+            for (xmlAttrPtr a = node->properties; a; a = a->next) {
+                if (!a->name) continue;
+                std::u16string ak = ascii_upper_u16(tt_utf8_to_u16((const char *)a->name, strlen((const char *)a->name)));
+                xmlChar *av = xmlNodeListGetString(node->doc, a->children, 1);
+                std::u16string av16 = av ? tt_utf8_to_u16((const char *)av, strlen((const char *)av)) : u"";
+                if (av) xmlFree(av);
+                el->set_attr_direct(ak, av16);
+            }
+            return el;
         }
-        for (xmlNodePtr c = node->children; c; c = c->next) {
-            if (c->type == XML_PI_NODE) {
-                std::u16string ptag = c->name ? ascii_upper_u16(tt_utf8_to_u16((const char *)c->name, strlen((const char *)c->name))) : u"";
-                auto pi = try_shared<XmlNode>(5 /* XMLELEMTYPE_PI */, std::move(ptag));
-                if (pi) el->append_child_node(pi);
-                if (c->content && c->content[0]) {
-                    std::u16string ptxt = tt_utf8_to_u16((const char *)c->content, strlen((const char *)c->content));
-                    auto tx = try_shared<XmlNode>(1 /* XMLELEMTYPE_TEXT */, u"");
-                    if (tx) { tx->set_text_direct(ptxt); el->append_child_node(tx); }
+        if (node->type == XML_TEXT_NODE || node->type == XML_CDATA_SECTION_NODE) {
+            if (!node->content) return nullptr;
+            std::u16string txt = tt_utf8_to_u16((const char *)node->content, strlen((const char *)node->content));
+            if (node->type == XML_TEXT_NODE) {
+                bool all_ws = true;
+                for (char16_t ch : txt) {
+                    if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n') { all_ws = false; break; }
                 }
-                continue;
+                if (all_ws) return nullptr;
             }
-            auto ce = build_xml_elem(c);
-            if (ce) el->append_child_node(ce);
+            auto el = try_shared<XmlNode>(1 /* XMLELEMTYPE_TEXT */, u"");
+            if (!el) return nullptr;
+            el->set_text_direct(txt);
+            return el;
         }
-        return el;
-    }
-    if (node->type == XML_TEXT_NODE || node->type == XML_CDATA_SECTION_NODE) {
-        if (!node->content) return nullptr;
-        std::u16string txt = tt_utf8_to_u16((const char *)node->content, strlen((const char *)node->content));
-        if (node->type == XML_TEXT_NODE) {
-            bool all_ws = true;
-            for (char16_t ch : txt) {
-                if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n') { all_ws = false; break; }
+        if (node->type == XML_COMMENT_NODE) {
+            std::u16string txt = node->content ? tt_utf8_to_u16((const char *)node->content, strlen((const char *)node->content)) : u"";
+            auto el = try_shared<XmlNode>(2 /* XMLELEMTYPE_COMMENT */, u"");
+            if (!el) return nullptr;
+            el->set_text_direct(txt);
+            return el;
+        }
+        if (node->type == XML_PI_NODE) {
+            std::u16string tag = node->name ? ascii_upper_u16(tt_utf8_to_u16((const char *)node->name, strlen((const char *)node->name))) : u"";
+            std::u16string txt = node->content ? tt_utf8_to_u16((const char *)node->content, strlen((const char *)node->content)) : u"";
+            auto el = try_shared<XmlNode>(5 /* XMLELEMTYPE_PI */, std::move(tag));
+            if (!el) return nullptr;
+            el->set_text_direct(txt);
+            return el;
+        }
+        return nullptr;
+    };
+    auto root_el = make_leaf(root_node);
+    if (!root_el || root_node->type != XML_ELEMENT_NODE) return root_el;
+    struct Frame { xmlNodePtr next_child; std::shared_ptr<XmlNode> parent; };
+    std::vector<Frame> stk;
+    stk.push_back({ root_node->children, root_el });
+    while (!stk.empty()) {
+        xmlNodePtr c = stk.back().next_child;
+        if (!c) { stk.pop_back(); continue; }
+        stk.back().next_child = c->next;
+        auto parent = stk.back().parent;
+        if (c->type == XML_PI_NODE) {
+            std::u16string ptag = c->name ? ascii_upper_u16(tt_utf8_to_u16((const char *)c->name, strlen((const char *)c->name))) : u"";
+            auto pi = try_shared<XmlNode>(5 /* XMLELEMTYPE_PI */, std::move(ptag));
+            if (pi) parent->append_child_node(pi);
+            if (c->content && c->content[0]) {
+                std::u16string ptxt = tt_utf8_to_u16((const char *)c->content, strlen((const char *)c->content));
+                auto tx = try_shared<XmlNode>(1 /* XMLELEMTYPE_TEXT */, u"");
+                if (tx) { tx->set_text_direct(ptxt); parent->append_child_node(tx); }
             }
-            if (all_ws) return nullptr;
+            continue;
         }
-        auto el = try_shared<XmlNode>(1 /* XMLELEMTYPE_TEXT */, u"");
-        if (!el) return nullptr;
-        el->set_text_direct(txt);
-        return el;
+        auto ce = make_leaf(c);
+        if (ce) {
+            parent->append_child_node(ce);
+            if (c->type == XML_ELEMENT_NODE && c->children)
+                stk.push_back({ c->children, std::move(ce) });
+        }
     }
-    if (node->type == XML_COMMENT_NODE) {
-        std::u16string txt = node->content ? tt_utf8_to_u16((const char *)node->content, strlen((const char *)node->content)) : u"";
-        auto el = try_shared<XmlNode>(2 /* XMLELEMTYPE_COMMENT */, u"");
-        if (!el) return nullptr;
-        el->set_text_direct(txt);
-        return el;
-    }
-    if (node->type == XML_PI_NODE) {
-        std::u16string tag = node->name ? ascii_upper_u16(tt_utf8_to_u16((const char *)node->name, strlen((const char *)node->name))) : u"";
-        std::u16string txt = node->content ? tt_utf8_to_u16((const char *)node->content, strlen((const char *)node->content)) : u"";
-        auto el = try_shared<XmlNode>(5 /* XMLELEMTYPE_PI */, std::move(tag));
-        if (!el) return nullptr;
-        el->set_text_direct(txt);
-        return el;
-    }
-    return nullptr;
+    return root_el;
 }
 
 class XmlDocumentObj final : public IXMLDocument_ {
@@ -4160,11 +4193,13 @@ public:
     {
         if (!tt_probe_com_iface(pStm, 3, true)) return E_INVALIDARG;
         SelfPin pin(this);
-        UnwindBox<std::string> xml(new (std::nothrow) std::string());
-        if (!xml) return E_OUTOFMEMORY;
-        HRESULT hr = read_stream_capped(pStm, &*xml, kMaxXmlBytes);
+        UnwindBox<tt::TryBuf> xml_buf(new (std::nothrow) tt::TryBuf());
+        if (!xml_buf) return E_OUTOFMEMORY;
+        HRESULT hr = read_stream_all(pStm, &*xml_buf);
         if (hr < 0) return hr;
-        return parse_xml_bytes(*xml);
+        if (xml_buf->size() && !tt::try_alloc_probe(xml_buf->size() + 1)) return E_OUTOFMEMORY;
+        std::string xml(xml_buf->data(), xml_buf->size());
+        return parse_xml_bytes(xml);
     }
 
     HRESULT save_to_stream(IUnknown *pStm)
@@ -4380,15 +4415,19 @@ public:
         if (!gfs || !read_f || !close_h) return E_FAIL;
         HANDLE hf = tt_open_local_url_file(s, false);
         if (hf == (HANDLE)(LONG_PTR)-1) return (HRESULT)0x800C0005 /* INET_E_RESOURCE_NOT_FOUND */;
-        DWORD hi = 0;
-        DWORD lo = gfs(hf, &hi);
-        if (hi != 0 || lo > kMaxXmlBytes) { close_h(hf); return E_OUTOFMEMORY; }
-        std::string xml(lo, '\0');
-        DWORD got = 0;
-        BOOL ok = (lo == 0) ? TRUE : read_f(hf, xml.data(), lo, &got, nullptr);
+        tt::TryBuf xml_buf;
+        constexpr size_t kXmlChunk = 65536;
+        auto chunk = tt::try_make_unique<uint8_t[]>(kXmlChunk);
+        if (!chunk) { close_h(hf); return E_OUTOFMEMORY; }
+        for (;;) {
+            DWORD got = 0;
+            if (!read_f(hf, chunk.get(), (DWORD)kXmlChunk, &got, nullptr)) { close_h(hf); return E_FAIL; }
+            if (got == 0) break;
+            if (!xml_buf.append(chunk.get(), got)) { close_h(hf); return E_OUTOFMEMORY; }
+        }
         close_h(hf);
-        if (!ok) return E_FAIL;
-        xml.resize(got);
+        if (xml_buf.size() && !tt::try_alloc_probe(xml_buf.size() + 1)) return E_OUTOFMEMORY;
+        std::string xml(xml_buf.data(), xml_buf.size());
         return parse_xml_bytes(xml);
     }
     HRESULT WINAPI get_mimeType(BSTR *p) override
@@ -5396,17 +5435,21 @@ class MsiInstallerObj final : public IDispatch {
             if (!rqv) { rclose(hk); return E_FAIL; }
             DWORD type = 0, cb = 0;
             lr = rqv(hk, is_null ? nullptr : reinterpret_cast<const WCHAR *>(vname.c_str()), nullptr, &type, nullptr, &cb);
-            if (lr != 0 || cb > kMaxXmlBytes) { rclose(hk); return DISP_E_BADINDEX; }
-            std::vector<BYTE> data((size_t)cb + 4, 0);
+            if (lr != 0) { rclose(hk); return DISP_E_BADINDEX; }
+            size_t alloc_sz = 0;
+            if (!tt::checked_add((size_t)cb, (size_t)4, &alloc_sz)) { rclose(hk); return E_OUTOFMEMORY; }
+            auto data = tt::try_make_unique<BYTE[]>(alloc_sz);
+            if (!data) { rclose(hk); return E_OUTOFMEMORY; }
+            memset(data.get(), 0, alloc_sz);
             DWORD cb2 = cb + 2;
-            lr = rqv(hk, is_null ? nullptr : reinterpret_cast<const WCHAR *>(vname.c_str()), nullptr, &type, data.data(), &cb2);
+            lr = rqv(hk, is_null ? nullptr : reinterpret_cast<const WCHAR *>(vname.c_str()), nullptr, &type, data.get(), &cb2);
             rclose(hk);
             if (lr != 0) return DISP_E_BADINDEX;
             if (!res) return S_OK;
             switch (type) {
             case 1 /* REG_SZ */: {
                 size_t wc = cb2 / 2;
-                const WCHAR *ws = reinterpret_cast<const WCHAR *>(data.data());
+                const WCHAR *ws = reinterpret_cast<const WCHAR *>(data.get());
                 while (wc > 0 && ws[wc - 1] == 0) wc--;
                 res->vt = VT_BSTR;
                 res->bstrVal = tt_SysAllocStringLen(ws, (UINT)wc);
@@ -5414,14 +5457,17 @@ class MsiInstallerObj final : public IDispatch {
             }
             case 2 /* REG_EXPAND_SZ */: {
                 auto ees = api_fn<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD)>("kernel32", "ExpandEnvironmentStringsW");
-                const WCHAR *ws = reinterpret_cast<const WCHAR *>(data.data());
+                const WCHAR *ws = reinterpret_cast<const WCHAR *>(data.get());
                 DWORD need = ees ? ees(ws, nullptr, 0) : 0;
-                if (need > 0 && need <= kMaxGuestStr) {
-                    std::vector<WCHAR> exp((size_t)need + 1, 0);
-                    DWORD got = ees(ws, exp.data(), need + 1);
+                size_t exp_cnt = 0;
+                if (need > 0 && tt::checked_add((size_t)need, (size_t)1, &exp_cnt)) {
+                    auto exp = tt::try_make_unique<WCHAR[]>(exp_cnt);
+                    if (!exp) return E_OUTOFMEMORY;
+                    memset(exp.get(), 0, exp_cnt * sizeof(WCHAR));
+                    DWORD got = ees(ws, exp.get(), need + 1);
                     UINT len = (got > 0) ? (UINT)(got <= need + 1 ? got - 1 : need) : 0u;
                     res->vt = VT_BSTR;
-                    res->bstrVal = tt_SysAllocStringLen(exp.data(), len);
+                    res->bstrVal = tt_SysAllocStringLen(exp.get(), len);
                 } else {
                     res->vt = VT_BSTR; res->bstrVal = alloc_bstr_u16(u"");
                 }
@@ -5429,7 +5475,7 @@ class MsiInstallerObj final : public IDispatch {
             }
             case 7 /* REG_MULTI_SZ */: {
                 size_t wc = cb2 / 2;
-                const WCHAR *ws = reinterpret_cast<const WCHAR *>(data.data());
+                const WCHAR *ws = reinterpret_cast<const WCHAR *>(data.get());
                 std::u16string joined;
                 size_t i = 0;
                 while (i < wc && ws[i] != 0) {
@@ -5443,7 +5489,7 @@ class MsiInstallerObj final : public IDispatch {
             }
             case 4 /* REG_DWORD */: {
                 DWORD dv = 0;
-                if (cb2 >= 4) memcpy(&dv, data.data(), 4);
+                if (cb2 >= 4) memcpy(&dv, data.get(), 4);
                 res->vt = VT_I4; res->lVal = (LONG)dv;
                 break;
             }
@@ -9142,10 +9188,9 @@ class PackageObj final : public IOleObject_ {
             auto *rs = (PkgReadStage *)tt_heap_alloc(sizeof(PkgReadStage), true);
             if (!rs) { stm_undo.end(); tt::com_release_safe(stm); return E_OUTOFMEMORY; }
             tt::UnwindUndo rs_undo(rs, tt_heap_free);
-            UnwindBox<std::vector<uint8_t>> buf_box(new (std::nothrow) std::vector<uint8_t>());
+            UnwindBox<tt::TryBuf> buf_box(new (std::nothrow) tt::TryBuf());
             if (!buf_box) { rs_undo.end(); tt_heap_free(rs); stm_undo.end(); tt::com_release_safe(stm); return E_OUTOFMEMORY; }
-            std::vector<uint8_t> &buf = *buf_box;
-            constexpr size_t kMaxPkg = 16u * 1024u * 1024u;
+            tt::TryBuf &buf = *buf_box;
             for (;;) {
                 rs->got = 0;
                 { tt::AppCall app; hr = stm->Read(rs->chunk, (ULONG)sizeof(rs->chunk), &rs->got); }
@@ -9153,8 +9198,7 @@ class PackageObj final : public IOleObject_ {
                 ULONG got = rs->got;
                 if (got > (ULONG)sizeof(rs->chunk)) got = (ULONG)sizeof(rs->chunk);
                 if (got == 0) break;
-                if (got > kMaxPkg - buf.size()) { rs_undo.end(); tt_heap_free(rs); stm_undo.end(); tt::com_release_safe(stm); return E_OUTOFMEMORY; }
-                buf.insert(buf.end(), rs->chunk, rs->chunk + got);
+                if (!buf.append(rs->chunk, got)) { rs_undo.end(); tt_heap_free(rs); stm_undo.end(); tt::com_release_safe(stm); return E_OUTOFMEMORY; }
                 if (hr == S_FALSE) break;
             }
             rs_undo.end();
@@ -9163,50 +9207,52 @@ class PackageObj final : public IOleObject_ {
             tt::com_release_safe(stm);
 
             /* Parse OLE 1.0 Native embedded file header with explicit bounds checks */
+            const uint8_t *bdata = reinterpret_cast<const uint8_t *>(buf.data());
+            size_t bsize = buf.size();
             size_t pos = 0;
-            if (buf.size() < 6) return S_OK;
+            if (bsize < 6) return S_OK;
             pos += 4; /* total_size */
             uint16_t fmt = 0;
-            memcpy(&fmt, buf.data() + pos, 2); pos += 2;
+            memcpy(&fmt, bdata + pos, 2); pos += 2;
             if (fmt != 2) return S_OK;
             auto skip_cstr = [&](std::string *out_s) -> bool {
                 size_t start = pos;
-                while (pos < buf.size() && buf[pos] != 0) pos++;
-                if (pos >= buf.size()) return false;
-                if (out_s) out_s->assign((const char *)buf.data() + start, pos - start);
+                while (pos < bsize && bdata[pos] != 0) pos++;
+                if (pos >= bsize) return false;
+                if (out_s) out_s->assign((const char *)bdata + start, pos - start);
                 pos++;
                 return true;
             };
             std::string label, orig_name;
             if (!skip_cstr(&label) || !skip_cstr(&orig_name)) return S_OK;
-            if (pos + 4 > buf.size()) return S_OK;
+            if (pos + 4 > bsize) return S_OK;
             pos += 2; /* flags1 */
             uint16_t type_id = 0;
-            memcpy(&type_id, buf.data() + pos, 2); pos += 2;
+            memcpy(&type_id, bdata + pos, 2); pos += 2;
             if (type_id != 3) return S_OK;
-            if (pos + 4 > buf.size()) return S_OK;
+            if (pos + 4 > bsize) return S_OK;
             uint32_t ascii_len = 0;
-            memcpy(&ascii_len, buf.data() + pos, 4); pos += 4;
-            if (ascii_len > buf.size() - pos) return S_OK;
-            std::string ascii_path((const char *)buf.data() + pos, ascii_len);
+            memcpy(&ascii_len, bdata + pos, 4); pos += 4;
+            if (ascii_len > bsize - pos) return S_OK;
+            std::string ascii_path((const char *)bdata + pos, ascii_len);
             ascii_path.resize(strnlen(ascii_path.data(), ascii_path.size())); /* stop at the first NUL */
             pos += ascii_len;
-            if (pos + 4 > buf.size()) return S_OK;
+            if (pos + 4 > bsize) return S_OK;
             uint32_t payload_len = 0;
-            memcpy(&payload_len, buf.data() + pos, 4); pos += 4;
-            if (payload_len > buf.size() - pos) return S_OK;
-            const uint8_t *payload = buf.data() + pos;
+            memcpy(&payload_len, bdata + pos, 4); pos += 4;
+            if (payload_len > bsize - pos) return S_OK;
+            const uint8_t *payload = bdata + pos;
             pos += payload_len;
 
             /* Optional extended Unicode filename */
             std::u16string wpath;
-            if (pos + 4 <= buf.size()) {
+            if (pos + 4 <= bsize) {
                 uint32_t wchars = 0;
-                memcpy(&wchars, buf.data() + pos, 4); pos += 4;
+                memcpy(&wchars, bdata + pos, 4); pos += 4;
                 size_t wbytes = 0;
-                if (tt::checked_mul((size_t)wchars, (size_t)2, &wbytes) && wbytes <= buf.size() - pos) {
+                if (tt::checked_mul((size_t)wchars, (size_t)2, &wbytes) && wbytes <= bsize - pos) {
                     wpath.resize(wchars);
-                    if (wbytes) memcpy(&wpath[0], buf.data() + pos, wbytes);
+                    if (wbytes) memcpy(&wpath[0], bdata + pos, wbytes);
                     size_t z = wpath.find(u'\0'); /* stop at the first NUL: no truncation inside CreateFileW */
                     if (z != std::u16string::npos) wpath.resize(z);
                 }

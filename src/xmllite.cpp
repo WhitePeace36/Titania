@@ -21,6 +21,7 @@
 #include "util/peek_len.h"
 #include "util/mb_tail.h"
 #include "util/try_alloc.h"
+#include "util/try_shared.h"
 #include "util/com_slots.h"
 #include "util/unwind_undo.h"
 #include "util/call_refs.h"
@@ -368,95 +369,135 @@ std::u16string codepage_to_encoding_name(UINT cp)
     }
 }
 
-bool decode_bytes_to_u16(const uint8_t *data, size_t len, UINT cp, std::u16string &out, bool strip_bom = true)
+HRESULT decode_bytes_to_u16(const uint8_t *data, size_t len, UINT cp, tt::TryBuf &out, bool strip_bom = true)
 {
-    out.clear();
-    if (len == 0) return true;
+    out = tt::TryBuf{};
+    if (len == 0) return S_OK;
 
-    if (cp == 1200) { /* UTF-16LE */
-        if (strip_bom && len >= 2 && data[0] == 0xFF && data[1] == 0xFE) { data += 2; len -= 2; }
-        if ((len & 1) != 0) return false;
+    if (cp == 1200 || cp == 1201) { /* UTF-16LE / UTF-16BE */
+        if (strip_bom && len >= 2) {
+            if (cp == 1200 && data[0] == 0xFF && data[1] == 0xFE) { data += 2; len -= 2; }
+            else if (cp == 1201 && data[0] == 0xFE && data[1] == 0xFF) { data += 2; len -= 2; }
+        }
+        if ((len & 1) != 0) return MX_E_ENCODING_;
         size_t n = len / 2;
-        out.resize(n);
-        for (size_t i = 0; i < n; i++)
-            out[i] = (char16_t)(data[2 * i] | ((uint16_t)data[2 * i + 1] << 8));
-        return true;
-    }
-    if (cp == 1201) { /* UTF-16BE */
-        if (strip_bom && len >= 2 && data[0] == 0xFE && data[1] == 0xFF) { data += 2; len -= 2; }
-        if ((len & 1) != 0) return false;
-        size_t n = len / 2;
-        out.resize(n);
-        for (size_t i = 0; i < n; i++)
-            out[i] = (char16_t)(((uint16_t)data[2 * i] << 8) | data[2 * i + 1]);
-        return true;
+        char16_t tmp[1024];
+        size_t off = 0;
+        while (off < n) {
+            size_t chunk = (n - off > 1024u) ? 1024u : (n - off);
+            if (cp == 1200) {
+                for (size_t i = 0; i < chunk; i++) {
+                    size_t k = off + i;
+                    tmp[i] = (char16_t)(data[2 * k] | ((uint16_t)data[2 * k + 1] << 8));
+                }
+            } else {
+                for (size_t i = 0; i < chunk; i++) {
+                    size_t k = off + i;
+                    tmp[i] = (char16_t)(((uint16_t)data[2 * k] << 8) | data[2 * k + 1]);
+                }
+            }
+            if (!out.append(tmp, chunk * sizeof(char16_t))) return E_OUTOFMEMORY_;
+            off += chunk;
+        }
+        return S_OK;
     }
     if (cp == 65001) {
         if (strip_bom && len >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF) { data += 3; len -= 3; }
-        return tt_utf8_to_u16_strict(data, len, out);
+        size_t off = 0;
+        std::u16string tmp;
+        while (off < len) {
+            size_t rem = len - off;
+            size_t chunk = rem > 65536u ? 65536u : rem;
+            if (chunk < rem) chunk -= tt_mb_tail(65001, (const char *)(data + off), chunk);
+            if (!chunk) return MX_E_ENCODING_;
+            tmp.clear();
+            if (!tt_utf8_to_u16_strict(data + off, chunk, tmp)) return MX_E_ENCODING_;
+            if (!tmp.empty() && !out.append(tmp.data(), tmp.size() * sizeof(char16_t))) return E_OUTOFMEMORY_;
+            off += chunk;
+        }
+        return S_OK;
     }
 
     auto mb2wc = api_xl<int (WINAPI *)(UINT, DWORD, const char *, int, WCHAR *, int)>("kernel32", "MultiByteToWideChar");
-    if (!mb2wc) return false;
+    if (!mb2wc) return MX_E_ENCODING_;
     size_t off = 0;
     while (off < len) {
         size_t rem = len - off;
-        size_t chunk = rem > 0x100000u ? 0x100000u : rem;
+        size_t chunk = rem > 65536u ? 65536u : rem;
         if (chunk < rem) chunk -= tt_mb_tail(cp, (const char *)(data + off), chunk);
-        if (!chunk) return false;
+        if (!chunk) return MX_E_ENCODING_;
         int need = mb2wc(cp, 0, (const char *)(data + off), (int)chunk, nullptr, 0);
-        if (need <= 0) return false;
-        size_t old_sz = out.size();
-        out.resize(old_sz + (size_t)need);
-        if (mb2wc(cp, 0, (const char *)(data + off), (int)chunk, (WCHAR *)out.data() + old_sz, need) <= 0)
-            return false;
+        if (need <= 0) return MX_E_ENCODING_;
+        auto wbuf = tt::try_make_unique<WCHAR[]>((size_t)need);
+        if (!wbuf) return E_OUTOFMEMORY_;
+        if (mb2wc(cp, 0, (const char *)(data + off), (int)chunk, wbuf.get(), need) <= 0)
+            return MX_E_ENCODING_;
+        if (!out.append(wbuf.get(), (size_t)need * sizeof(WCHAR))) return E_OUTOFMEMORY_;
         off += chunk;
     }
-    return true;
+    return S_OK;
 }
 
-bool encode_u16_to_bytes(const std::u16string &in, UINT cp, std::vector<uint8_t> &out)
+HRESULT encode_u16_to_bytes(const std::u16string &in, UINT cp, tt::TryBuf &out)
 {
-    if (in.empty()) return true;
-    if (cp == 1200) { /* UTF-16LE */
-        out.reserve(out.size() + in.size() * 2);
-        for (char16_t c : in) {
-            out.push_back((uint8_t)(c & 0xFF));
-            out.push_back((uint8_t)((c >> 8) & 0xFF));
+    if (in.empty()) return S_OK;
+    if (cp == 1200 || cp == 1201) { /* UTF-16LE / UTF-16BE */
+        uint8_t tmp[2048];
+        size_t off = 0;
+        while (off < in.size()) {
+            size_t chunk = (in.size() - off > 1024u) ? 1024u : (in.size() - off);
+            if (cp == 1200) {
+                for (size_t i = 0; i < chunk; i++) {
+                    char16_t c = in[off + i];
+                    tmp[2 * i] = (uint8_t)(c & 0xFF);
+                    tmp[2 * i + 1] = (uint8_t)((c >> 8) & 0xFF);
+                }
+            } else {
+                for (size_t i = 0; i < chunk; i++) {
+                    char16_t c = in[off + i];
+                    tmp[2 * i] = (uint8_t)((c >> 8) & 0xFF);
+                    tmp[2 * i + 1] = (uint8_t)(c & 0xFF);
+                }
+            }
+            if (!out.append(tmp, chunk * 2u)) return E_OUTOFMEMORY_;
+            off += chunk;
         }
-        return true;
-    }
-    if (cp == 1201) { /* UTF-16BE */
-        out.reserve(out.size() + in.size() * 2);
-        for (char16_t c : in) {
-            out.push_back((uint8_t)((c >> 8) & 0xFF));
-            out.push_back((uint8_t)(c & 0xFF));
-        }
-        return true;
+        return S_OK;
     }
     if (cp == 65001 || cp == 0) {
+        size_t off = 0;
         std::string u8;
-        if (!tt_u16_to_utf8_strict(in, u8)) return false;
-        out.insert(out.end(), u8.begin(), u8.end());
-        return true;
+        while (off < in.size()) {
+            size_t rem = in.size() - off;
+            size_t chunk = rem > 32768u ? 32768u : rem;
+            if (chunk < rem && in[off + chunk - 1] >= 0xD800 && in[off + chunk - 1] <= 0xDBFF) chunk--;
+            if (!chunk) return E_FAIL_;
+            u8.clear();
+            if (!tt_u16_to_utf8_strict(in.substr(off, chunk), u8)) return E_FAIL_;
+            if (!u8.empty() && !out.append(u8.data(), u8.size())) return E_OUTOFMEMORY_;
+            off += chunk;
+        }
+        return S_OK;
     }
 
     auto wc2mb = api_xl<int (WINAPI *)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *)>("kernel32", "WideCharToMultiByte");
-    if (!wc2mb) return false;
+    if (!wc2mb) return E_FAIL_;
     size_t off = 0;
     while (off < in.size()) {
         size_t rem = in.size() - off;
-        size_t chunk = rem > 0x100000u ? 0x100000u : rem;
+        size_t chunk = rem > 65536u ? 65536u : rem;
         if (chunk < rem && in[off + chunk - 1] >= 0xD800 && in[off + chunk - 1] <= 0xDBFF) chunk--;
+        if (!chunk) return E_FAIL_;
         int need = wc2mb(cp, 0, (const WCHAR *)(in.data() + off), (int)chunk, nullptr, 0, nullptr, nullptr);
-        if (need <= 0) return false;
-        size_t old_sz = out.size();
-        out.resize(old_sz + (size_t)need);
-        if (wc2mb(cp, 0, (const WCHAR *)(in.data() + off), (int)chunk, (char *)out.data() + old_sz, need, nullptr, nullptr) <= 0)
-            return false;
+        if (need <= 0) return E_FAIL_;
+        auto cbuf = tt::try_make_unique<char[]>((size_t)need);
+        if (!cbuf) return E_OUTOFMEMORY_;
+        if (wc2mb(cp, 0, (const WCHAR *)(in.data() + off), (int)chunk, cbuf.get(), need, nullptr, nullptr) <= 0)
+            return E_FAIL_;
+        if (!out.append(cbuf.get(), (size_t)need)) return E_OUTOFMEMORY_;
         off += chunk;
     }
-    return true;
+    return S_OK;
 }
 
 /* ================================================================== IXmlReaderInput / IXmlWriterOutput */
@@ -1286,41 +1327,47 @@ class XmlReaderObj final : public tt::Com<XmlReaderObj, IXmlReader_> {
         }
         if (!take) return S_OK;
 
-        std::u16string decoded;
-        if (!decode_bytes_to_u16((const uint8_t *)raw_bytes_.data(), take, cp_, decoded, false))
-            return MX_E_ENCODING_;
+        tt::TryBuf decoded;
+        HRESULT dhr = decode_bytes_to_u16((const uint8_t *)raw_bytes_.data(), take, cp_, decoded, false);
+        if (FAILED(dhr)) return dhr;
         raw_bytes_.drop_front(take);
 
+        const char16_t *dp = reinterpret_cast<const char16_t *>(decoded.data());
+        size_t dn = decoded.size() / sizeof(char16_t);
         /* Normalize CRLF and CR to LF per XML 1.0 section 2.11 (tracking cross-chunk CR) */
         bool has_cr = pending_cr_;
         if (!has_cr) {
-            for (char16_t c : decoded) { if (c == '\r') { has_cr = true; break; } }
+            for (size_t i = 0; i < dn; i++) { if (dp[i] == '\r') { has_cr = true; break; } }
         }
         if (!has_cr) {
-            if (!decoded.empty() && !u16_buf_.append(decoded.data(), decoded.size() * sizeof(char16_t)))
+            if (dn && !u16_buf_.append(dp, dn * sizeof(char16_t)))
                 return E_OUTOFMEMORY_;
             return S_OK;
         }
-        std::u16string norm;
-        norm.reserve(decoded.size());
-        for (size_t i = 0; i < decoded.size(); i++) {
-            char16_t c = decoded[i];
+        char16_t ntmp[1024];
+        size_t ncnt = 0;
+        for (size_t i = 0; i < dn; i++) {
+            char16_t c = dp[i];
             if (pending_cr_) {
                 pending_cr_ = false;
                 if (c == '\n') continue;
             }
             if (c == '\r') {
-                norm.push_back('\n');
-                if (i + 1 < decoded.size()) {
-                    if (decoded[i + 1] == '\n') i++;
+                ntmp[ncnt++] = '\n';
+                if (i + 1 < dn) {
+                    if (dp[i + 1] == '\n') i++;
                 } else {
                     pending_cr_ = true;
                 }
             } else {
-                norm.push_back(c);
+                ntmp[ncnt++] = c;
+            }
+            if (ncnt == 1024u) {
+                if (!u16_buf_.append(ntmp, ncnt * sizeof(char16_t))) return E_OUTOFMEMORY_;
+                ncnt = 0;
             }
         }
-        if (!norm.empty() && !u16_buf_.append(norm.data(), norm.size() * sizeof(char16_t)))
+        if (ncnt && !u16_buf_.append(ntmp, ncnt * sizeof(char16_t)))
             return E_OUTOFMEMORY_;
         return S_OK;
     }
@@ -2645,11 +2692,11 @@ class XmlWriterObj final : public tt::Com<XmlWriterObj, IXmlWriter_> {
         return false;
     }
 
-    static HRESULT write_bytes_to_stream(ISequentialStream_xl *stm, const std::vector<uint8_t> &bytes,
+    static HRESULT write_bytes_to_stream(ISequentialStream_xl *stm, const tt::TryBuf &bytes,
                                          ISequentialStream_xl *const *live_slot)
     {
         tt::CallRefs refs;
-        if (bytes.empty()) {
+        if (bytes.size() == 0) {
             uint8_t *zero = (uint8_t *)tt_heap_alloc(1, true);
             if (!zero) return E_OUTOFMEMORY_;
             refs.hold(zero, tt_heap_free);
@@ -2684,18 +2731,24 @@ class XmlWriterObj final : public tt::Com<XmlWriterObj, IXmlWriter_> {
         ISequentialStream_xl *stm = stream_;
         if (!stm || encoding_invalid_) return S_OK;
         if (!out_buf_.empty()) wrote_any_ = true;
-        auto *bytes = new (std::nothrow) std::vector<uint8_t>();
+        auto *bytes = new (std::nothrow) tt::TryBuf();
         if (!bytes) return E_OUTOFMEMORY_;
         tt::CallRefs refs;
-        refs.hold(bytes, [](void *p) { delete static_cast<std::vector<uint8_t> *>(p); });
+        refs.hold(bytes, [](void *p) { delete static_cast<tt::TryBuf *>(p); });
         if (!bom_written_) {
             bom_written_ = true;
             if (bom_) {
-                if (codepage_ == 1200) { bytes->push_back(0xFF); bytes->push_back(0xFE); }
-                else if (codepage_ == 1201) { bytes->push_back(0xFE); bytes->push_back(0xFF); }
+                if (codepage_ == 1200) {
+                    const uint8_t b[2] = { 0xFF, 0xFE };
+                    if (!bytes->append(b, 2)) return E_OUTOFMEMORY_;
+                } else if (codepage_ == 1201) {
+                    const uint8_t b[2] = { 0xFE, 0xFF };
+                    if (!bytes->append(b, 2)) return E_OUTOFMEMORY_;
+                }
             }
         }
-        if (!encode_u16_to_bytes(out_buf_, codepage_, *bytes)) return E_FAIL_;
+        HRESULT ehr = encode_u16_to_bytes(out_buf_, codepage_, *bytes);
+        if (FAILED(ehr)) return ehr;
         out_buf_.clear();
         if (tt_probe_com_iface(stm, 3, true)) {
             { tt::AppCall app; stm->AddRef(); }
@@ -2728,24 +2781,30 @@ public:
     {
         LONG r = __atomic_sub_fetch(&live_refs_, 1, __ATOMIC_ACQ_REL);
         if (!r) {
-            std::vector<uint8_t> *flush_bytes = nullptr;
+            tt::TryBuf *flush_bytes = nullptr;
             bool do_flush = false;
             if (stream_) {
                 while (!stack_.empty()) {
                     if (FAILED(WriteEndElement())) break;
                 }
                 if (!encoding_invalid_) {
-                    flush_bytes = new (std::nothrow) std::vector<uint8_t>();
+                    flush_bytes = new (std::nothrow) tt::TryBuf();
                     if (flush_bytes) {
                         if (!out_buf_.empty()) wrote_any_ = true;
+                        bool bom_ok = true;
                         if (!bom_written_) {
                             bom_written_ = true;
                             if (bom_) {
-                                if (codepage_ == 1200) { flush_bytes->push_back(0xFF); flush_bytes->push_back(0xFE); }
-                                else if (codepage_ == 1201) { flush_bytes->push_back(0xFE); flush_bytes->push_back(0xFF); }
+                                if (codepage_ == 1200) {
+                                    const uint8_t b[2] = { 0xFF, 0xFE };
+                                    bom_ok = flush_bytes->append(b, 2);
+                                } else if (codepage_ == 1201) {
+                                    const uint8_t b[2] = { 0xFE, 0xFF };
+                                    bom_ok = flush_bytes->append(b, 2);
+                                }
                             }
                         }
-                        do_flush = encode_u16_to_bytes(out_buf_, codepage_, *flush_bytes);
+                        do_flush = bom_ok && SUCCEEDED(encode_u16_to_bytes(out_buf_, codepage_, *flush_bytes));
                         out_buf_.clear();
                     }
                 }
@@ -2756,7 +2815,7 @@ public:
             IMalloc_xl *mal = malloc_; malloc_ = nullptr;
             delete this;
             tt::CallRefs refs;
-            if (flush_bytes) refs.hold(flush_bytes, [](void *p) { delete static_cast<std::vector<uint8_t> *>(p); });
+            if (flush_bytes) refs.hold(flush_bytes, [](void *p) { delete static_cast<tt::TryBuf *>(p); });
             if (mal) refs.hold(mal, [](void *p) { release_xl((tt::IUnknown *)p); });
             if (ml) refs.hold(ml, [](void *p) { release_xl((tt::IUnknown *)p); });
             if (out_obj) refs.hold(out_obj, [](void *p) { static_cast<XmlWriterOutputObj *>(p)->Release(); });

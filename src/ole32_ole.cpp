@@ -426,9 +426,9 @@ bool put32(OleBuf &b, DWORD v)
 bool utf16_to_utf8_try(const WCHAR *s, size_t len, tt::TryBuf &out)
 {
     size_t i = 0;
-    char tmp[2048 * 3 + 4];
+    char tmp[512 * 3 + 4];
     while (i < len) {
-        size_t chunk = std::min<size_t>(len - i, 2048);
+        size_t chunk = std::min<size_t>(len - i, 512);
         if (chunk < len - i && s[i + chunk - 1] >= 0xD800 && s[i + chunk - 1] <= 0xDBFF)
             chunk++;
         int n = tt_utf16_to_utf8(s + i, (int)chunk, tmp, (int)sizeof(tmp));
@@ -440,9 +440,9 @@ bool utf16_to_utf8_try(const WCHAR *s, size_t len, tt::TryBuf &out)
 bool utf8_to_utf16_try(const char *s, size_t len, tt::TryBuf &out)
 {
     size_t i = 0;
-    WCHAR tmp[2048 + 4];
+    WCHAR tmp[1020 + 4];
     while (i < len) {
-        size_t chunk = std::min<size_t>(len - i, 2048);
+        size_t chunk = std::min<size_t>(len - i, 1020);
         if (i + chunk < len) {
             size_t back = 0;
             while (back < 3 && chunk > 1 && (((uint8_t)s[i + chunk] & 0xC0) == 0x80)) { chunk--; back++; }
@@ -549,7 +549,7 @@ HRESULT read_stream(IStorage_ *stg, const WCHAR *name, OleBuf *out)
     HRESULT shr = E_FAIL;
     { tt::AppCall app; shr = s->Stat(&st, 1 /* STATFLAG_NONAME */); }
     uint64_t left = shr >= 0 ? st.cbSize : ~0ull;
-    uint8_t buf[4096]; ULONG got = 0;
+    uint8_t buf[2048]; ULONG got = 0;
     HRESULT res = S_OK;
     while (left) {
         ULONG want = left < sizeof buf ? (ULONG)left : (ULONG)sizeof buf;
@@ -576,7 +576,7 @@ HRESULT write_stream(IStorage_ *stg, const WCHAR *name, const uint8_t *data, siz
     if (hr < 0 || !s) return hr < 0 ? hr : E_FAIL;
     if (!tt_probe_com_iface(s, 5, true)) { if (tt_probe_com_iface(s, 3, true)) { tt::AppCall app; s->Release(); } return E_INVALIDARG_; }
     tt::UnwindUndo s_u(s, [](void *p) { if (tt_probe_com_iface(p, 3, true)) { tt::AppCall app; static_cast<IStream_ *>(p)->Release(); } });
-    uint8_t chunk[4096];
+    uint8_t chunk[2048];
     size_t off = 0;
     do {
         ULONG step = len - off < sizeof(chunk) ? (ULONG)(len - off) : (ULONG)sizeof(chunk);

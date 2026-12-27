@@ -2507,7 +2507,7 @@ class FileTextStreamObj final : public ITextStream_ {
         rpos_ = 0;
         auto rf = lookup_fn<BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *)>("kernel32", "ReadFile");
         if (!rf) { eof_ = true; return false; }
-        uint8_t tmp[4096];
+        uint8_t tmp[2048];
         DWORD got = 0;
         if (!rf(h_, tmp, sizeof tmp, &got, nullptr) || got == 0) {
             eof_ = true;
@@ -37983,25 +37983,43 @@ public:
     {
         if (pcbRead && !tt_mem_writable(pcbRead, sizeof(ULONG))) return E_POINTER;
         if (cb > 0 && (!pv || !tt_mem_writable(pv, cb))) return E_POINTER;
-        std::vector<uint8_t> tmp;
-        pthread_mutex_lock(&mu_);
-        if (!started_) {
+        uint8_t chunk[2048];
+        ULONG total = 0;
+        bool at_eof = false;
+        while (total < cb) {
+            ULONG step = 0;
+            pthread_mutex_lock(&mu_);
+            if (!started_) {
+                pthread_mutex_unlock(&mu_);
+                return (HRESULT)0x800C0007u /* INET_E_DATA_NOT_AVAILABLE */;
+            }
+            if (pos_ >= data_.size()) {
+                at_eof = (total == 0);
+                pthread_mutex_unlock(&mu_);
+                break;
+            }
+            size_t avail = data_.size() - pos_;
+            size_t want = (size_t)(cb - total);
+            if (want > avail) want = avail;
+            if (want > sizeof(chunk)) want = sizeof(chunk);
+            step = (ULONG)want;
+            memcpy(chunk, data_.data() + pos_, step);
+            pos_ += step;
             pthread_mutex_unlock(&mu_);
-            return (HRESULT)0x800C0007u /* INET_E_DATA_NOT_AVAILABLE */;
+            if (!tt_poke_copy((uint8_t *)pv + total, chunk, step)) return E_POINTER;
+            total += step;
         }
-        if (pos_ >= data_.size()) {
+        if (cb == 0) {
+            pthread_mutex_lock(&mu_);
+            if (!started_) {
+                pthread_mutex_unlock(&mu_);
+                return (HRESULT)0x800C0007u /* INET_E_DATA_NOT_AVAILABLE */;
+            }
+            at_eof = (pos_ >= data_.size());
             pthread_mutex_unlock(&mu_);
-            if (pcbRead) *pcbRead = 0;
-            return S_FALSE;
         }
-        ULONG avail = (ULONG)(data_.size() - pos_);
-        ULONG n = cb < avail ? cb : avail;
-        if (n > 0) tmp.assign(data_.data() + pos_, data_.data() + pos_ + n);
-        pos_ += n;
-        pthread_mutex_unlock(&mu_);
-        if (n > 0) memcpy(pv, tmp.data(), n);
-        if (pcbRead) *pcbRead = n;
-        return S_OK;
+        if (pcbRead) *pcbRead = total;
+        return at_eof ? S_FALSE : S_OK;
     }
     HRESULT WINAPI Seek(int64_t dlibMove, DWORD dwOrigin, uint64_t *plibNewPosition) override
     {

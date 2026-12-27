@@ -1538,9 +1538,9 @@ static bool read_written(BSTR b, std::u16string &out)
     if (!tt::checked_mul(len, sizeof(WCHAR), &bytes)) return false;
     tt::TryBuf tmp;
     size_t off = 0;
-    WCHAR chunk[4096];
+    WCHAR chunk[1024];
     while (off < len) {
-        size_t take = std::min<size_t>(len - off, 4096u);
+        size_t take = std::min<size_t>(len - off, 1024u);
         if (!tt_peek_copy(chunk, (const WCHAR *)b + off, take * sizeof(WCHAR))) return false;
         if (!tmp.append(chunk, take * sizeof(WCHAR))) return false;
         off += take;
@@ -6701,11 +6701,13 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
             hqinfo(hReq, 19 /* STATUS_CODE */ | 0x20000000u /* NUMBER */, &status, &ssz, &idx);
 
             if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
-                WCHAR loc_buf[2048] = {};
-                DWORD lsz = sizeof(loc_buf);
+                DWORD lsz = 0;
                 idx = 0;
-                if (hqinfo(hReq, 33 /* LOCATION */, loc_buf, &lsz, &idx) && loc_buf[0]) {
-                    std::u16string loc((const char16_t *)loc_buf);
+                hqinfo(hReq, 33 /* LOCATION */, nullptr, &lsz, &idx);
+                auto loc_buf = lsz ? tt::try_make_unique<WCHAR[]>(lsz / sizeof(WCHAR) + 2) : nullptr;
+                idx = 0;
+                if (loc_buf && hqinfo(hReq, 33 /* LOCATION */, loc_buf.get(), &lsz, &idx) && loc_buf[0]) {
+                    std::u16string loc((const char16_t *)loc_buf.get());
                     if (!starts_with_ci(loc, u"http://") && !starts_with_ci(loc, u"https://")) {
                         std::u16string bhost = (host.find(u':') != std::u16string::npos) ? (u"[" + host + u"]") : host;
                         std::u16string base = (is_https ? u"https://" : u"http://") + bhost;
@@ -6765,7 +6767,7 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
             bool eof_now = false;
             size_t chunk_cap = sync_mode ? SIZE_MAX : 2048u;
             while (first_chunk.size() < chunk_cap && !is_aborted()) {
-                uint8_t tmp[4096];
+                uint8_t tmp[2048];
                 size_t rem = chunk_cap - first_chunk.size();
                 DWORD want = (DWORD)(rem < sizeof(tmp) ? rem : sizeof(tmp));
                 DWORD got = 0;
@@ -6879,7 +6881,7 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
 
                 tt::TryBuf more;
                 while (more.size() < 16384 && !is_aborted()) {
-                    uint8_t tmp[4096];
+                    uint8_t tmp[2048];
                     DWORD want = (DWORD)std::min<size_t>(sizeof(tmp), 16384 - more.size());
                     DWORD got = 0;
                     if (!iread(hReq, tmp, want, &got)) { eof_now = true; break; }
@@ -6892,8 +6894,7 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
                     wf(cache_hf, more.data(), (DWORD)more.size(), &wr, nullptr);
                 }
                 pthread_mutex_lock(&mu_);
-                if (data_.size() + more.size() <= 64u * 1024u * 1024u &&
-                    data_.append(more.data(), more.size())) {
+                if (data_.append(more.data(), more.size())) {
                     /* appended */
                 } else {
                     eof_now = true;
@@ -6992,7 +6993,7 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
                         HRESULT rhr = E_FAIL;
                         { tt::AppCall ac; rhr = pstm->Read(buf, 0x20000, &got); }
                         if (err_hr(rhr) || got == 0) break;
-                        if (got > 0x20000 || body->size() + got > 64u * 1024u * 1024u) break;
+                        if (got > 0x20000) break;
                         if (!body->append(buf, got)) break;
                         if (rhr == S_FALSE) break;
                     }
@@ -7119,7 +7120,6 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
                         if (tt_global_size(bi.stgmedData.hGlobal, &gsz)) {
                             size_t want = bi.cbstgmedData;
                             if (want > gsz) want = gsz;
-                            if (want > 64u * 1024u * 1024u) want = 64u * 1024u * 1024u;
                             void *ptr = tt_global_lock(bi.stgmedData.hGlobal);
                             if (ptr && want > 0 && tt_mem_readable(ptr, want)) {
                                 if (!post_body->append(ptr, want)) body_oom = true;
@@ -7475,14 +7475,14 @@ public:
                 return INET_E_RESOURCE_NOT_FOUND_m;
             }
             tt::TryBuf body;
-            uint8_t chunk[16384];
-            bool ok = true, oom = false;
-            for (;;) {
+            constexpr size_t kFileChunk = 65536;
+            auto chunk = tt::try_make_unique<uint8_t[]>(kFileChunk);
+            bool ok = (chunk != nullptr), oom = !chunk;
+            while (ok) {
                 DWORD got = 0;
-                if (!rf(hf, chunk, sizeof chunk, &got, nullptr)) { ok = false; break; }
+                if (!rf(hf, chunk.get(), (DWORD)kFileChunk, &got, nullptr)) { ok = false; break; }
                 if (got == 0) break;
-                if (body.size() + got > 64u * 1024u * 1024u) { ok = false; break; }
-                if (!body.append(chunk, got)) { ok = false; oom = true; break; }
+                if (!body.append(chunk.get(), got)) { ok = false; oom = true; break; }
             }
             ch(hf);
             if (!ok) {
@@ -7635,17 +7635,24 @@ public:
                             if (!err_hr(bhr) && stm) {
                                 tt::UnwindUndo stm_u(stm, [](void *x) { tt::com_release_safe(static_cast<IStream_m *>(x)); });
                                 if (tt_probe_com_slots(stm, {3})) {
-                                    uint8_t chunk[16384];
-                                    ok = true;
-                                    for (;;) {
-                                        ULONG got = 0;
-                                        HRESULT rhr = E_FAIL;
-                                        { tt::AppCall ac; rhr = stm->Read(chunk, sizeof chunk, &got); }
-                                        if (err_hr(rhr)) { ok = false; break; }
-                                        if (got == 0) break;
-                                        if (got > sizeof chunk || body->size() + got > 64u * 1024u * 1024u) { ok = false; break; }
-                                        if (!body->append(chunk, got)) { ok = false; oom = true; break; }
-                                        if (rhr == S_FALSE) break;
+                                    constexpr size_t kMkChunk = 65536;
+                                    void *chunk = tt_heap_alloc(kMkChunk, false);
+                                    if (!chunk) {
+                                        oom = true;
+                                    } else {
+                                        mk_refs.hold(chunk, free_guest_heap_m);
+                                        ok = true;
+                                        for (;;) {
+                                            ULONG got = 0;
+                                            HRESULT rhr = E_FAIL;
+                                            { tt::AppCall ac; rhr = stm->Read(chunk, (ULONG)kMkChunk, &got); }
+                                            if (err_hr(rhr)) { ok = false; break; }
+                                            if (got == 0) break;
+                                            if (got > kMkChunk) { ok = false; break; }
+                                            if (!body->append(chunk, got)) { ok = false; oom = true; break; }
+                                            if (rhr == S_FALSE) break;
+                                        }
+                                        mk_refs.undo(chunk);
                                     }
                                 }
                                 stm_u.end();
@@ -7724,14 +7731,14 @@ public:
             return INET_E_CANNOT_CONNECT_m;
         }
         tt::TryBuf body;
-        uint8_t chunk[16384];
-        bool ok = true, oom = false;
-        for (;;) {
+        constexpr size_t kNetChunk = 65536;
+        auto chunk = tt::try_make_unique<uint8_t[]>(kNetChunk);
+        bool ok = (chunk != nullptr), oom = !chunk;
+        while (ok) {
             DWORD got = 0;
-            if (!iread(hUrl, chunk, sizeof chunk, &got)) { ok = false; break; }
+            if (!iread(hUrl, chunk.get(), (DWORD)kNetChunk, &got)) { ok = false; break; }
             if (got == 0) break;
-            if (body.size() + got > 64u * 1024u * 1024u) { ok = false; break; }
-            if (!body.append(chunk, got)) { ok = false; oom = true; break; }
+            if (!body.append(chunk.get(), got)) { ok = false; oom = true; break; }
         }
         iclose(hUrl);
         iclose(hInet);

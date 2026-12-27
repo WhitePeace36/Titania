@@ -350,8 +350,9 @@ static void hstring_unmarshal_w(Wire &w, bool inproc, HSTRING *ph, bool wide)
         if (!w.need(2 * ptr - 4)) return;
         memcpy(&raw, w.p + ptr - 4, ptr);
         if ((uint64_t)(uintptr_t)raw != raw) { w.fail(ndr::RPC_X_BAD_STUB_DATA); return; }   /* a 64-bit handle in a 32-bit process */
-        w.p += 2 * ptr - 4;
         out = (HSTRING)(uintptr_t)raw;   /* the reference the marshaller took */
+        if (out && !probe_hstring_valid(out, true)) { w.fail(ndr::RPC_X_BAD_STUB_DATA); return; }
+        w.p += 2 * ptr - 4;
     } else {
         if (!w.get(bytes)) return;
         if ((bytes & 1) || !w.need(bytes)) { w.fail(ndr::RPC_X_BAD_STUB_DATA); return; }

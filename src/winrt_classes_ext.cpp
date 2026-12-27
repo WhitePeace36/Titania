@@ -5407,7 +5407,7 @@ class JsonObjectImpl final : public IJsonObject_ {
             readers_--;
             if (readers_ == 0 && !retired_.empty()) drain.swap(retired_);
         }
-        for (auto *p : drain) if (p) { tt::AppCall app; p->Release(); }
+        for (auto *p : drain) if (p) tt::com_release_safe(p);
     }
     /* Returns an AddRef'd value (caller must Release), never calling AddRef/Release under mu_ */
     static void end_read_cb(void *p) { static_cast<JsonObjectImpl *>(p)->end_read_and_drain(); }
@@ -5416,6 +5416,7 @@ class JsonObjectImpl final : public IJsonObject_ {
         *out = nullptr;
         std::u16string k;
         if (!read_hstring_u16(name, k)) return E_INVALIDARG;
+        SelfPin self_pin(static_cast<IJsonObject_ *>(this));
         IJsonValue_ *found = nullptr;
         {
             tt::ScopedLock l(mu_);
@@ -5424,19 +5425,24 @@ class JsonObjectImpl final : public IJsonObject_ {
             if (found) readers_++;
         }
         if (!found) return WEB_E_JSON_VALUE_NOT_FOUND_;
+        bool addref_ok = false;
         {
             tt::UnwindUndo r_undo(this, end_read_cb);
-            { tt::AppCall app; found->AddRef(); }
+            if (tt_probe_com_iface(found, 3, true)) {
+                { tt::AppCall app; found->AddRef(); }
+                addref_ok = true;
+            }
             r_undo.end();
         }
         end_read_and_drain();
+        if (!addref_ok) return E_FAIL;
         *out = found;
         return S_OK;
     }
     ~JsonObjectImpl()
     {
-        for (auto &e : entries_) if (e.second) { tt::AppCall app; e.second->Release(); }
-        for (auto *p : retired_) if (p) { tt::AppCall app; p->Release(); }
+        for (auto &e : entries_) if (e.second) tt::com_release_safe(e.second);
+        for (auto *p : retired_) if (p) tt::com_release_safe(p);
         pthread_mutex_destroy(&mu_);
     }
 public:
@@ -5447,6 +5453,7 @@ public:
         *v = nullptr;
         JsonDepthGuard dg;
         if (!dg.ok) return E_FAIL;
+        SelfPin self_pin(static_cast<IJsonObject_ *>(this));
         std::vector<std::pair<std::u16string, IJsonValue_ *>> snap;
         {
             tt::ScopedLock l(mu_);
@@ -5457,9 +5464,11 @@ public:
         {
             tt::UnwindUndo r_undo(this, end_read_cb);
             for (auto &e : snap) {
-                if (e.second) {
+                if (e.second && tt_probe_com_iface(e.second, 3, true)) {
                     { tt::AppCall app; e.second->AddRef(); }
                     refs.hold(e.second, [](void *p) { tt::com_release_safe(static_cast<IJsonValue_ *>(p)); });
+                } else {
+                    e.second = nullptr;
                 }
             }
             r_undo.end();
@@ -5472,6 +5481,7 @@ public:
             std::u16string ek = json_escape_u16(snap[i].first);
             std::u16string ev = u"null";
             if (snap[i].second) {
+                if (!tt_probe_com_iface(snap[i].second, 13, true)) { hr = E_FAIL; break; }
                 HSTRING sv = nullptr;
                 { tt::AppCall app; hr = snap[i].second->Stringify(&sv); }
                 if (hr < 0) break;
@@ -5569,7 +5579,8 @@ public:
         HRESULT hr = find_key_addref(name, &e);
         if (hr < 0) return hr;
         tt::UnwindUndo e_undo(e, [](void *p) { tt::com_release_safe(static_cast<IJsonValue_ *>(p)); });
-        { tt::AppCall app; hr = e->GetObject(v); }
+        if (!tt_probe_com_iface(e, 13, true)) hr = E_FAIL;
+        else { tt::AppCall app; hr = e->GetObject(v); }
         e_undo.end();
         tt::com_release_safe(e);
         return hr;
@@ -5581,7 +5592,8 @@ public:
         HRESULT hr = find_key_addref(name, &e);
         if (hr < 0) return hr;
         tt::UnwindUndo e_undo(e, [](void *p) { tt::com_release_safe(static_cast<IJsonValue_ *>(p)); });
-        { tt::AppCall app; hr = e->GetArray(v); }
+        if (!tt_probe_com_iface(e, 13, true)) hr = E_FAIL;
+        else { tt::AppCall app; hr = e->GetArray(v); }
         e_undo.end();
         tt::com_release_safe(e);
         return hr;
@@ -5594,7 +5606,8 @@ public:
         HRESULT hr = find_key_addref(name, &e);
         if (hr < 0) return hr;
         tt::UnwindUndo e_undo(e, [](void *p) { tt::com_release_safe(static_cast<IJsonValue_ *>(p)); });
-        { tt::AppCall app; hr = e->GetString(v); }
+        if (!tt_probe_com_iface(e, 13, true)) hr = E_FAIL;
+        else { tt::AppCall app; hr = e->GetString(v); }
         e_undo.end();
         tt::com_release_safe(e);
         return hr;
@@ -5606,7 +5619,8 @@ public:
         HRESULT hr = find_key_addref(name, &e);
         if (hr < 0) return hr;
         tt::UnwindUndo e_undo(e, [](void *p) { tt::com_release_safe(static_cast<IJsonValue_ *>(p)); });
-        { tt::AppCall app; hr = e->GetNumber(v); }
+        if (!tt_probe_com_iface(e, 13, true)) hr = E_FAIL;
+        else { tt::AppCall app; hr = e->GetNumber(v); }
         e_undo.end();
         tt::com_release_safe(e);
         return hr;
@@ -5618,7 +5632,8 @@ public:
         HRESULT hr = find_key_addref(name, &e);
         if (hr < 0) return hr;
         tt::UnwindUndo e_undo(e, [](void *p) { tt::com_release_safe(static_cast<IJsonValue_ *>(p)); });
-        { tt::AppCall app; hr = e->GetBoolean(v); }
+        if (!tt_probe_com_iface(e, 13, true)) hr = E_FAIL;
+        else { tt::AppCall app; hr = e->GetBoolean(v); }
         e_undo.end();
         tt::com_release_safe(e);
         return hr;
@@ -5656,7 +5671,22 @@ class JsonArrayImpl final : public IJsonArray_ {
     };
     ValueTearOff val_;
     StringableTearOff strable_;
-    ~JsonArrayImpl() { for (auto *i : items_) if (i) i->Release(); }
+    ~JsonArrayImpl() { for (auto *i : items_) if (i) tt::com_release_safe(i); }
+    template <class Fn>
+    HRESULT call_item_at(uint32_t idx, Fn &&fn)
+    {
+        SelfPin self_pin(static_cast<IJsonArray_ *>(this));
+        if (idx >= items_.size() || !items_[idx]) return E_BOUNDS;
+        IJsonValue_ *e = items_[idx];
+        if (!tt_probe_com_iface(e, 13, true)) return E_FAIL;
+        { tt::AppCall app; e->AddRef(); }
+        tt::UnwindUndo e_undo(e, [](void *p) { tt::com_release_safe(static_cast<IJsonValue_ *>(p)); });
+        HRESULT hr = E_FAIL;
+        { tt::AppCall app; hr = fn(e); }
+        e_undo.end();
+        tt::com_release_safe(e);
+        return hr;
+    }
 public:
     JsonArrayImpl() { val_.outer = this; strable_.outer = this; }
     HRESULT stringify_impl(HSTRING *v)
@@ -5665,14 +5695,26 @@ public:
         *v = nullptr;
         JsonDepthGuard dg;
         if (!dg.ok) return E_FAIL;
+        SelfPin self_pin(static_cast<IJsonArray_ *>(this));
+        std::vector<IJsonValue_ *> snap = items_;
+        tt::CallRefs refs;
+        for (auto *&e : snap) {
+            if (e && tt_probe_com_iface(e, 13, true)) {
+                { tt::AppCall app; e->AddRef(); }
+                refs.hold(e, [](void *p) { tt::com_release_safe(static_cast<IJsonValue_ *>(p)); });
+            } else {
+                e = nullptr;
+            }
+        }
         std::u16string out = u"[";
-        for (size_t i = 0; i < items_.size(); ++i) {
+        for (size_t i = 0; i < snap.size(); ++i) {
             if (i > 0) out.push_back(u',');
             std::u16string ev = u"null";
-            if (items_[i]) {
+            if (snap[i]) {
+                if (!tt_probe_com_iface(snap[i], 13, true)) return E_FAIL;
                 HSTRING sv = nullptr;
                 HRESULT hr;
-                { tt::AppCall app; hr = items_[i]->Stringify(&sv); }
+                { tt::AppCall app; hr = snap[i]->Stringify(&sv); }
                 if (hr < 0) return hr;
                 if (!read_hstring_u16(sv, ev)) { tt_hstring_delete(sv); return E_FAIL; }
                 tt_hstring_delete(sv);
@@ -5704,11 +5746,11 @@ public:
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Data.Json.JsonArray", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
 
-    HRESULT WINAPI GetObjectAt(uint32_t idx, IJsonObject_ **v) override { if (!v) return E_INVALIDARG; if (!tt_probe_out_ptr((void **)v)) return E_POINTER; *v = nullptr; if (idx >= items_.size() || !items_[idx]) return E_BOUNDS; return items_[idx]->GetObject(v); }
-    HRESULT WINAPI GetArrayAt(uint32_t idx, IJsonArray_ **v) override { if (!v) return E_INVALIDARG; if (!tt_probe_out_ptr((void **)v)) return E_POINTER; *v = nullptr; if (idx >= items_.size() || !items_[idx]) return E_BOUNDS; return items_[idx]->GetArray(v); }
-    HRESULT WINAPI GetStringAt(uint32_t idx, HSTRING *v) override { if (!v) return E_INVALIDARG; if (!tt_probe_write_obj(v)) return E_POINTER; *v = nullptr; if (idx >= items_.size() || !items_[idx]) return E_BOUNDS; return items_[idx]->GetString(v); }
-    HRESULT WINAPI GetNumberAt(uint32_t idx, double *v) override { if (!v) return E_INVALIDARG; if (!tt_probe_write_obj(v)) return E_POINTER; if (idx >= items_.size() || !items_[idx]) return E_BOUNDS; return items_[idx]->GetNumber(v); }
-    HRESULT WINAPI GetBooleanAt(uint32_t idx, uint8_t *v) override { if (!v) return E_INVALIDARG; if (!tt_probe_write_obj(v)) return E_POINTER; if (idx >= items_.size() || !items_[idx]) return E_BOUNDS; return items_[idx]->GetBoolean(v); }
+    HRESULT WINAPI GetObjectAt(uint32_t idx, IJsonObject_ **v) override { if (!v) return E_INVALIDARG; if (!tt_probe_out_ptr((void **)v)) return E_POINTER; *v = nullptr; return call_item_at(idx, [&](IJsonValue_ *e) { return e->GetObject(v); }); }
+    HRESULT WINAPI GetArrayAt(uint32_t idx, IJsonArray_ **v) override { if (!v) return E_INVALIDARG; if (!tt_probe_out_ptr((void **)v)) return E_POINTER; *v = nullptr; return call_item_at(idx, [&](IJsonValue_ *e) { return e->GetArray(v); }); }
+    HRESULT WINAPI GetStringAt(uint32_t idx, HSTRING *v) override { if (!v) return E_INVALIDARG; if (!tt_probe_write_obj(v)) return E_POINTER; *v = nullptr; return call_item_at(idx, [&](IJsonValue_ *e) { return e->GetString(v); }); }
+    HRESULT WINAPI GetNumberAt(uint32_t idx, double *v) override { if (!v) return E_INVALIDARG; if (!tt_probe_write_obj(v)) return E_POINTER; return call_item_at(idx, [&](IJsonValue_ *e) { return e->GetNumber(v); }); }
+    HRESULT WINAPI GetBooleanAt(uint32_t idx, uint8_t *v) override { if (!v) return E_INVALIDARG; if (!tt_probe_write_obj(v)) return E_POINTER; return call_item_at(idx, [&](IJsonValue_ *e) { return e->GetBoolean(v); }); }
     HRESULT push_item_steal(IJsonValue_ *v)
     {
         if (!v) return E_INVALIDARG;
@@ -11977,15 +12019,16 @@ static bool parse_dev_manifest(const std::u16string &uri_raw, RegisteredPkgInfo 
     if (fd < 0) return false;
     struct stat st = {};
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return false; }
-    std::string xml;
-    char buf[4096];
-    while (xml.size() < (1u << 20)) {
-        ssize_t n = tt_read_some_fd(fd, buf, std::min(sizeof buf, (size_t)((1u << 20) - xml.size())));
+    tt::TryBuf xml_buf;
+    char buf[2048];
+    for (;;) {
+        ssize_t n = tt_read_some_fd(fd, buf, sizeof buf);
         if (n < 0) { close(fd); return false; }
         if (n == 0) break;
-        xml.append(buf, (size_t)n);
+        if (!xml_buf.append(buf, (size_t)n)) { close(fd); return false; }
     }
     close(fd);
+    std::string xml(xml_buf.data(), xml_buf.size());
     std::string name = xml_attr_val(xml, "<Identity", "Name");
     std::string pub = xml_attr_val(xml, "<Identity", "Publisher");
     std::string ver = xml_attr_val(xml, "<Identity", "Version");

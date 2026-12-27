@@ -991,7 +991,7 @@ static HRESULT read_byte_safearray(SAFEARRAY *sa_in, tt::TryBuf *out)
     size_t n = sa.rgsabound[0].cElements;
     if (!n) return S_OK;
     if (!sa.pvData || !tt_mem_readable(sa.pvData, n)) return E_INVALIDARG;
-    char chunk[8192];
+    char chunk[2048];
     const char *src = static_cast<const char *>(sa.pvData);
     for (size_t off = 0; off < n; ) {
         size_t take = n - off < sizeof(chunk) ? (n - off) : sizeof(chunk);
@@ -1028,9 +1028,26 @@ void wrapper_add(const void *w, NodeUnk *u, Document *d)
 void wrapper_remove(const void *w) { tt::ScopedWrLock wl(wrappers_lock); if (wrappers) wrappers->erase(w); }
 bool is_wrapper(const void *w) { tt::ScopedRdLock rl(wrappers_lock); return wrappers && wrappers->count(w); }
 /* tree links without libxml2's text-node merging (xmlAddChild & co. free a merged node) */
-void set_doc(xmlNodePtr n, xmlDocPtr d) { if (n->doc == d) return; n->doc = d; for (xmlNodePtr c = n->children; c; c = c->next) set_doc(c, d); if (n->type == XML_ELEMENT_NODE) for (xmlAttrPtr a = n->properties; a; a = a->next) set_doc((xmlNodePtr)a, d); }
+void set_doc(xmlNodePtr root, xmlDocPtr d)
+{
+    if (!root || root->doc == d) return;
+    std::vector<xmlNodePtr> stk;
+    stk.push_back(root);
+    while (!stk.empty()) {
+        xmlNodePtr n = stk.back();
+        stk.pop_back();
+        if (!n || n->doc == d) continue;
+        n->doc = d;
+        for (xmlNodePtr c = n->children; c; c = c->next)
+            if (c->doc != d) stk.push_back(c);
+        if (n->type == XML_ELEMENT_NODE)
+            for (xmlAttrPtr a = n->properties; a; a = a->next)
+                if (a->doc != d) stk.push_back((xmlNodePtr)a);
+    }
+}
 void link_before(xmlNodePtr parent, xmlNodePtr child, xmlNodePtr before)
 {
+    if (child == before) return;
     child->parent = parent; set_doc(child, parent->doc);
     if (before) {
         xmlNodePtr prev = before->prev;
@@ -1586,7 +1603,7 @@ template <class I> struct NodeImpl : I {
     HRESULT WINAPI insertBefore(IXMLDOMNode *child, VARIANT ref, IXMLDOMNode **out) override
     {
         if (!child) return E_INVALIDARG;   /* Windows: NULL child leaves *out untouched */
-        if (out) *out = NULL;              /* Windows: NULL on subsequent failure */
+        if (out && !tt_poke_zero(out, sizeof(*out))) return E_POINTER; /* Windows: NULL on subsequent failure */
         SelfPin self_pin(this);
         bool has_ref = (ref.vt == VT_UNKNOWN || ref.vt == VT_DISPATCH) && ref.punkVal != NULL;
         NodeProbe rp(has_ref ? ref.punkVal : NULL);
@@ -1611,7 +1628,7 @@ template <class I> struct NodeImpl : I {
     HRESULT WINAPI replaceChild(IXMLDOMNode *nw, IXMLDOMNode *old, IXMLDOMNode **out) override
     {
         if (!nw || !old) return E_INVALIDARG;   /* Windows: NULL arg leaves *out untouched */
-        if (out) *out = NULL;
+        if (out && !tt_poke_zero(out, sizeof(*out))) return E_POINTER;
         SelfPin self_pin(this);
         NodeProbe np(nw), op(old);
         {
@@ -1620,7 +1637,7 @@ template <class I> struct NodeImpl : I {
             if (!o || o->parent != node) return E_INVALIDARG;
             HRESULT hr = insert_locked(np.ptr, o);
             if (hr < 0) return hr;
-            detach(o);
+            if (unwrap_locked(np.ptr) != o) detach(o);
         }
         if (out) {
             addref_com_safe(old);
@@ -1631,7 +1648,7 @@ template <class I> struct NodeImpl : I {
     HRESULT WINAPI removeChild(IXMLDOMNode *child, IXMLDOMNode **out) override
     {
         if (!child) return E_INVALIDARG;   /* Windows: NULL child leaves *out untouched */
-        if (out) *out = NULL;
+        if (out && !tt_poke_zero(out, sizeof(*out))) return E_POINTER;
         SelfPin self_pin(this);
         NodeProbe cp(child);
         {
@@ -1650,7 +1667,7 @@ template <class I> struct NodeImpl : I {
     HRESULT WINAPI appendChild(IXMLDOMNode *child, IXMLDOMNode **out) override
     {
         if (!child) return E_INVALIDARG;
-        if (out) *out = NULL;
+        if (out && !tt_poke_zero(out, sizeof(*out))) return E_POINTER;
         SelfPin self_pin(this);
         NodeProbe cp(child);
         HRESULT hr;
@@ -6329,6 +6346,7 @@ template <class I> HRESULT NodeImpl<I>::insert_locked(IXMLDOMNode *child_probed,
     if (c->type == XML_ATTRIBUTE_NODE || c->type == XML_DOCUMENT_NODE) return E_FAIL;
     for (xmlNodePtr p = node; p; p = p->parent) if (p == c) return E_FAIL;   /* no cycles */
     if (node->type == XML_DOCUMENT_NODE && c->type == XML_ELEMENT_NODE && xmlDocGetRootElement((xmlDocPtr)node) && c->parent != node) return E_FAIL;
+    if (c == before) return S_OK;   /* inserting a node before itself is a no-op; avoids self-cycle */
     Document *d = cur_doc();
     Document *src_doc = unwrap_doc_locked(child_probed);
     std::vector<Document *> old_docs;

@@ -999,7 +999,8 @@ bool vt_supported(VARTYPE vt)
     if (base == VT_RECORD) return false;
     if (vt & VT_ARRAY) return true;
     switch (base) {
-    case VT_EMPTY: case VT_NULL: case VT_I1: case VT_UI1: case VT_I2: case VT_UI2: case VT_BOOL: case VT_I4: case VT_UI4: case VT_HRESULT:
+    case VT_EMPTY: case VT_NULL: return (vt & VT_BYREF) == 0;
+    case VT_I1: case VT_UI1: case VT_I2: case VT_UI2: case VT_BOOL: case VT_I4: case VT_UI4: case VT_HRESULT:
     case VT_INT: case VT_UINT: case VT_R4: case VT_ERROR: case VT_I8: case VT_UI8: case VT_R8: case VT_DATE: case VT_CY: case VT_DECIMAL:
     case VT_BSTR: case VT_UNKNOWN: case VT_DISPATCH: return true;
     case VT_VARIANT: return (vt & VT_BYREF) != 0;
@@ -1013,23 +1014,39 @@ static ULONG variant_size_d(ULONG *flags, ULONG start, VARIANT *v, int depth, DW
     if (*err) return start;
     if (depth >= MAX_WIRE_DEPTH) { *err = RPC_X_BAD_STUB_DATA; return start; }
     if (!v) { *err = RPC_X_NULL_REF_POINTER; return start; }
-    VARTYPE vt = v->vt;
+    VARIANT sv{};
+    if (!tt_peek_copy(&sv, v, sizeof(sv))) { *err = STATUS_ACCESS_VIOLATION_; return start; }
+    VARTYPE vt = sv.vt;
     if (!vt_supported(vt)) { *err = vt == VT_RECORD || (vt & VT_TYPEMASK) == VT_RECORD ? RPC_S_CANNOT_SUPPORT : (DWORD)DISP_E_BADVARTYPE; return start; }
-    if ((vt & VT_BYREF) && !v->byref) { *err = RPC_X_NULL_REF_POINTER; return start; }
+    if (vt & VT_BYREF) {
+        if (!sv.byref) { *err = RPC_X_NULL_REF_POINTER; return start; }
+        VARTYPE base = vt & VT_TYPEMASK;
+        size_t need_byref = ((vt & VT_ARRAY) || base == VT_BSTR || base == VT_UNKNOWN || base == VT_DISPATCH)
+                                ? sizeof(void *) : (base == VT_VARIANT ? sizeof(VARIANT) : type_size(vt));
+        if (need_byref && !tt_mem_readable(sv.byref, need_byref)) { *err = STATUS_ACCESS_VIOLATION_; return start; }
+    }
     ULONG size = add_len_checked(align_len_checked(start, 7, err), VARIANT_WIRE_HEADER, err);
     if (vt & VT_BYREF) size = add_len_checked(size, 4, err);
     size = align_len_checked(size, type_align(vt), err);
     size = add_len_checked(size, vt == (VT_VARIANT | VT_BYREF) ? 4 : type_size(vt), err);
     if (*err) return size;
-    if (vt & VT_ARRAY) return safearray_size_d(flags, size, vt & VT_BYREF ? (SAFEARRAY **)v->byref : &v->parray, depth + 1, err);
+    if (vt & VT_ARRAY) return safearray_size_d(flags, size, vt & VT_BYREF ? (SAFEARRAY **)sv.byref : &sv.parray, depth + 1, err);
     switch (vt) {
-    case VT_BSTR: return bstr_size_e(flags, size, &v->bstrVal, err);
-    case VT_BSTR | VT_BYREF: return bstr_size_e(flags, size, v->pbstrVal, err);
-    case VT_VARIANT | VT_BYREF: return variant_size_d(flags, size, v->pvarVal, depth + 1, err);
-    case VT_UNKNOWN: return iface_size_e(flags, size, IID_IUnknown, v->punkVal, err);
-    case VT_UNKNOWN | VT_BYREF: return iface_size_e(flags, size, IID_IUnknown, *(tt::IUnknown **)v->byref, err);
-    case VT_DISPATCH: return iface_size_e(flags, size, IID_IDispatch_, (tt::IUnknown *)v->pdispVal, err);
-    case VT_DISPATCH | VT_BYREF: return iface_size_e(flags, size, IID_IDispatch_, *(tt::IUnknown **)v->byref, err);
+    case VT_BSTR: return bstr_size_e(flags, size, &sv.bstrVal, err);
+    case VT_BSTR | VT_BYREF: return bstr_size_e(flags, size, sv.pbstrVal, err);
+    case VT_VARIANT | VT_BYREF: return variant_size_d(flags, size, sv.pvarVal, depth + 1, err);
+    case VT_UNKNOWN: return iface_size_e(flags, size, IID_IUnknown, sv.punkVal, err);
+    case VT_UNKNOWN | VT_BYREF: {
+        tt::IUnknown *u = nullptr;
+        if (!tt_peek_copy(&u, sv.byref, sizeof(u))) { *err = STATUS_ACCESS_VIOLATION_; return start; }
+        return iface_size_e(flags, size, IID_IUnknown, u, err);
+    }
+    case VT_DISPATCH: return iface_size_e(flags, size, IID_IDispatch_, (tt::IUnknown *)sv.pdispVal, err);
+    case VT_DISPATCH | VT_BYREF: {
+        tt::IUnknown *u = nullptr;
+        if (!tt_peek_copy(&u, sv.byref, sizeof(u))) { *err = STATUS_ACCESS_VIOLATION_; return start; }
+        return iface_size_e(flags, size, IID_IDispatch_, u, err);
+    }
     default: return size;
     }
 }
@@ -1046,13 +1063,15 @@ static void variant_marshal_w(ULONG *flags, WireWrite &ww, VARIANT *v)
     if (ww.failed) return;
     if (ww.depth >= MAX_WIRE_DEPTH) { ww.fail(RPC_X_BAD_STUB_DATA); return; }
     if (!v) { ww.fail(RPC_X_NULL_REF_POINTER); return; }
-    VARTYPE vt = v->vt;
+    VARIANT sv{};
+    if (!tt_peek_copy(&sv, v, sizeof(sv))) { ww.fail(STATUS_ACCESS_VIOLATION_); return; }
+    VARTYPE vt = sv.vt;
     if (!ww.align(7)) return;
     if (!vt_supported(vt)) { ww.fail((vt & VT_TYPEMASK) == VT_RECORD ? RPC_S_CANNOT_SUPPORT : (DWORD)DISP_E_BADVARTYPE); return; }
-    if ((vt & VT_BYREF) && !v->byref) { ww.fail(RPC_X_NULL_REF_POINTER); return; }
+    if ((vt & VT_BYREF) && !sv.byref) { ww.fail(RPC_X_NULL_REF_POINTER); return; }
     unsigned char *start = ww.p;
-    if (!ww.put<DWORD>(0) || !ww.put<DWORD>(0) || !ww.put<USHORT>(vt) || !ww.put<USHORT>(v->wReserved1) ||
-        !ww.put<USHORT>(v->wReserved2) || !ww.put<USHORT>(v->wReserved3) ||
+    if (!ww.put<DWORD>(0) || !ww.put<DWORD>(0) || !ww.put<USHORT>(vt) || !ww.put<USHORT>(sv.wReserved1) ||
+        !ww.put<USHORT>(sv.wReserved2) || !ww.put<USHORT>(sv.wReserved3) ||
         !ww.put<DWORD>(vt & VT_ARRAY ? (DWORD)(vt & ~VT_TYPEMASK) : (DWORD)vt)) return;   /* the union arm */
     ULONG size = type_size(vt);
     if (!ww.align(type_align(vt))) return;   /* L2: zero-fills 4-byte alignment padding for 8-byte arms */
@@ -1062,29 +1081,43 @@ static void variant_marshal_w(ULONG *flags, WireWrite &ww, VARIANT *v)
         if (base == VT_VARIANT) {
             if (!ww.put<DWORD>('U' | 's' << 8 | 'e' << 16 | 'r' << 24)) return;   /* a referent ID */
         } else if ((vt & VT_ARRAY) || base == VT_BSTR) {
-            if (!ww.put<DWORD>(ref_id(*(void *const *)v->byref))) return;   /* H8: never leak raw host pointer bits */
+            void *refp = nullptr;
+            if (!tt_peek_copy(&refp, sv.byref, sizeof(refp))) { ww.fail(STATUS_ACCESS_VIOLATION_); return; }
+            if (!ww.put<DWORD>(ref_id(refp))) return;   /* H8: never leak raw host pointer bits */
         } else if (size) {
-            if (!ww.write(v->byref, size)) return;
+            uint8_t val_buf[16];
+            if (size > sizeof(val_buf) || !tt_peek_copy(val_buf, sv.byref, size)) { ww.fail(STATUS_ACCESS_VIOLATION_); return; }
+            if (!ww.write(val_buf, size)) return;
         }
     } else {
         if ((vt & VT_TYPEMASK) == VT_DECIMAL) {
-            if (!ww.write(v, size)) return;   /* DECIMAL overlays the whole VARIANT */
+            if (!ww.write(&sv, size)) return;   /* DECIMAL overlays the whole VARIANT */
         } else if ((vt & VT_ARRAY) || vt == VT_BSTR) {
-            if (!ww.put<DWORD>(ref_id(v->byref))) return;   /* H8: never leak raw host pointer bits */
+            if (!ww.put<DWORD>(ref_id(sv.byref))) return;   /* H8: never leak raw host pointer bits */
         } else if (size) {
-            if (!ww.write(&v->ullVal, size)) return;
+            if (!ww.write(&sv.ullVal, size)) return;
         }
     }
     ww.depth++;
-    if (vt & VT_ARRAY) safearray_marshal_w(flags, ww, vt & VT_BYREF ? (SAFEARRAY **)v->byref : &v->parray);
+    if (vt & VT_ARRAY) safearray_marshal_w(flags, ww, vt & VT_BYREF ? (SAFEARRAY **)sv.byref : &sv.parray);
     else switch (vt) {
-    case VT_BSTR: bstr_marshal_w(ww, &v->bstrVal); break;
-    case VT_BSTR | VT_BYREF: bstr_marshal_w(ww, v->pbstrVal); break;
-    case VT_VARIANT | VT_BYREF: variant_marshal_w(flags, ww, v->pvarVal); break;
-    case VT_UNKNOWN: iface_marshal_w(flags, ww, IID_IUnknown, v->punkVal); break;
-    case VT_UNKNOWN | VT_BYREF: iface_marshal_w(flags, ww, IID_IUnknown, *(tt::IUnknown **)v->byref); break;
-    case VT_DISPATCH: iface_marshal_w(flags, ww, IID_IDispatch_, (tt::IUnknown *)v->pdispVal); break;
-    case VT_DISPATCH | VT_BYREF: iface_marshal_w(flags, ww, IID_IDispatch_, *(tt::IUnknown **)v->byref); break;
+    case VT_BSTR: bstr_marshal_w(ww, &sv.bstrVal); break;
+    case VT_BSTR | VT_BYREF: bstr_marshal_w(ww, sv.pbstrVal); break;
+    case VT_VARIANT | VT_BYREF: variant_marshal_w(flags, ww, sv.pvarVal); break;
+    case VT_UNKNOWN: iface_marshal_w(flags, ww, IID_IUnknown, sv.punkVal); break;
+    case VT_UNKNOWN | VT_BYREF: {
+        tt::IUnknown *u = nullptr;
+        if (!tt_peek_copy(&u, sv.byref, sizeof(u))) { ww.fail(STATUS_ACCESS_VIOLATION_); break; }
+        iface_marshal_w(flags, ww, IID_IUnknown, u);
+        break;
+    }
+    case VT_DISPATCH: iface_marshal_w(flags, ww, IID_IDispatch_, (tt::IUnknown *)sv.pdispVal); break;
+    case VT_DISPATCH | VT_BYREF: {
+        tt::IUnknown *u = nullptr;
+        if (!tt_peek_copy(&u, sv.byref, sizeof(u))) { ww.fail(STATUS_ACCESS_VIOLATION_); break; }
+        iface_marshal_w(flags, ww, IID_IDispatch_, u);
+        break;
+    }
     }
     ww.depth--;
     if (ww.failed) return;
@@ -1102,6 +1135,7 @@ extern "C" WINAPI unsigned char *tt_VARIANT_UserMarshal(ULONG *flags, unsigned c
 static void variant_unmarshal_w(ULONG *flags, Wire &w, VARIANT *v)
 {
     if (!v) { w.fail(RPC_X_NULL_REF_POINTER); return; }
+    if (!tt_mem_writable(v, sizeof(VARIANT))) { w.fail(STATUS_ACCESS_VIOLATION_); return; }
     if (w.depth >= MAX_WIRE_DEPTH) { w.fail(RPC_X_BAD_STUB_DATA); return; }
     if (!w.align(7)) return;
     unsigned char *var_start = w.p;
@@ -1134,6 +1168,7 @@ static void variant_unmarshal_w(ULONG *flags, Wire &w, VARIANT *v)
             v->byref = byref_alloc(mem);
         }
         if (!v->byref) { w.fail(RPC_X_NO_MEMORY); return; }
+        if (mem && !tt_mem_writable(v->byref, mem)) { w.fail(STATUS_ACCESS_VIOLATION_); return; }
         if (!(vt & VT_ARRAY) && base != VT_BSTR && base != VT_VARIANT && base != VT_UNKNOWN && base != VT_DISPATCH) {
             memcpy(v->byref, w.p, size);
             if (base == VT_DECIMAL) { USHORT zero = 0; memcpy(v->byref, &zero, sizeof(zero)); }   /* Win11 zeroes DECIMAL::wReserved on BYREF unmarshal */
@@ -1173,7 +1208,7 @@ extern "C" WINAPI unsigned char *tt_VARIANT_UserUnmarshal(ULONG *flags, unsigned
 }
 static void variant_free_d(ULONG *flags, VARIANT *v, int depth)
 {
-    if (!v || depth >= MAX_WIRE_DEPTH) return;
+    if (!v || depth >= MAX_WIRE_DEPTH || !tt_mem_writable(v, sizeof(VARIANT))) return;
     VARTYPE vt = v->vt;
     void *ref = vt & VT_BYREF ? v->byref : nullptr;
     tt_VariantClear(v);   /* clears values; by-reference contents are freed only if allocated by the unmarshaller */

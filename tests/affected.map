@@ -16974,3 +16974,16 @@ src/devenum.cpp                      ^test_h20_s6_media_p0_1440\b
 src/xaudio2_codec.cpp                ^test_h20_s6_media_p0_1440\b
 src/xaudio2_voice.cpp                ^test_h20_s6_media_p0_1440\b
 tests/test_h20_s6_media_p0_1440.c    ^test_h20_s6_media_p0_1440\b
+# Bug Hunt 20 Slice 4 COM/OLE/WinRT/XML P0+P1
+src/msxml.cpp                        ^test_h20_s4_com_p0_1440\b
+src/winrt_classes_ext.cpp            ^test_h20_s4_com_p0_1440\b
+src/usrmarshal.cpp                   ^test_h20_s4_com_p0_1440\b
+src/oleaut32.cpp                     ^test_h20_s4_com_p0_1440\b
+src/combase_ext.cpp                  ^test_h20_s4_com_p0_1440\b
+src/ole32_propset.cpp                ^test_h20_s4_com_p0_1440\b
+src/p2_web_mshtml_classes.cpp        ^test_h20_s4_com_p0_1440\b
+src/ole32_ole.cpp                    ^test_h20_s4_com_p0_1440\b
+src/p123_com_classes.cpp             ^test_h20_s4_com_p0_1440\b
+src/p2_web_script_classes.cpp        ^test_h20_s4_com_p0_1440\b
+src/xmllite.cpp                      ^test_h20_s4_com_p0_1440\b
+tests/test_h20_s4_com_p0_1440.c      ^test_h20_s4_com_p0_1440\b
