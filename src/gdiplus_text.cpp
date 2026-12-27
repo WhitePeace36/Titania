@@ -10,6 +10,8 @@
 #include "gdiplus_draw.h"
 #include "util/endian.h"
 #include "util/guest_array.h"
+#include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include <algorithm>
 #include <map>
 #include <memory>
@@ -379,9 +381,13 @@ static WINAPI GpStatus tt_GdipGetFontCollectionFamilyList(GpFontCollection *c, I
         INT n = std::min(want, (INT)c->listed.size());
         size_t cb = 0, probe_n = (size_t)(n > 0 ? n : (want > 0 ? 1 : 0));
         if (probe_n && (!tt::checked_mul(probe_n, sizeof(*list), &cb) || !tt_mem_writable(list, cb))) return InvalidParameter;
-        for (INT i = 0; i < n; i++) list[i] = &c->listed[(size_t)i];
-        *found = n;
-        return Ok;
+        GpFontFamily *batch[64];
+        for (INT off = 0; off < n; off += 64) {
+            INT k = std::min<INT>(64, n - off);
+            for (INT i = 0; i < k; i++) batch[i] = &c->listed[(size_t)(off + i)];
+            if (!tt_poke_copy(list + off, batch, (size_t)k * sizeof(*list))) return InvalidParameter;
+        }
+        return tt_poke(found, n) ? Ok : InvalidParameter;
     }
     std::vector<std::u16string> names;
     {
@@ -391,16 +397,20 @@ static WINAPI GpStatus tt_GdipGetFontCollectionFamilyList(GpFontCollection *c, I
     INT n = (INT)names.size();
     size_t cb = 0, probe_n = (size_t)(n > 0 ? n : (want > 0 ? 1 : 0));
     if (probe_n && (!tt::checked_mul(probe_n, sizeof(*list), &cb) || !tt_mem_writable(list, cb))) return InvalidParameter;
+    std::vector<GpFontFamily *> out((size_t)n);
     for (INT i = 0; i < n; i++) {
         WCHAR name[32] = {};
         for (size_t k = 0; k < 31 && k < names[i].size(); k++) name[k] = names[i][k];
-        if (!(list[i] = gp_collection_family(c, name))) {
-            for (INT j = 0; j < i; j++) { gp_family_release(list[j]); list[j] = nullptr; }
-            *found = 0;
+        if (!(out[(size_t)i] = gp_collection_family(c, name))) {
+            for (INT j = 0; j < i; j++) gp_family_release(out[(size_t)j]);
+            tt_poke(found, (INT)0);
             return OutOfMemory;
         }
     }
-    *found = n;
+    if ((n && !tt_poke_copy(list, out.data(), (size_t)n * sizeof(*list))) || !tt_poke(found, n)) {
+        for (INT j = 0; j < n; j++) gp_family_release(out[(size_t)j]);
+        return InvalidParameter;
+    }
     return Ok;
 }
 
@@ -458,14 +468,16 @@ static WINAPI GpStatus tt_GdipGetFontHeightGivenDPI(const GpFont *font, REAL dpi
 }
 static WINAPI GpStatus tt_GdipGetLogFontA(GpFont *font, GpGraphics *g, LOGFONTA_ *lf)
 {
-    if (!font || !g || !lf || !gp_obj_valid(font, GP_KIND_FONT) || !gp_obj_valid(g, GP_KIND_GRAPHICS)) return InvalidParameter;
+    if (!font || !g || !lf || !gp_obj_valid(font, GP_KIND_FONT) || !gp_obj_valid(g, GP_KIND_GRAPHICS) ||
+        !tt_mem_writable(lf, sizeof(*lf))) return InvalidParameter;
     LOGFONTW_ w;
     GpStatus st = ((GpStatus (WINAPI *)(GpFont *, GpGraphics *, LOGFONTW_ *))gp_api("gdiplus", "GdipGetLogFontW"))(font, g, &w);
     if (st != Ok) return st;
-    memcpy(lf, &w, offsetof(LOGFONTW_, lfFaceName));
-    memset(lf->lfFaceName, 0, sizeof lf->lfFaceName);
-    gdi().WideCharToMultiByte(0 /* CP_ACP */, 0, w.lfFaceName, -1, lf->lfFaceName, 32, nullptr, nullptr);
-    lf->lfFaceName[31] = 0;
+    LOGFONTA_ out = {};
+    memcpy(&out, &w, offsetof(LOGFONTW_, lfFaceName));
+    gdi().WideCharToMultiByte(0 /* CP_ACP */, 0, w.lfFaceName, -1, out.lfFaceName, 32, nullptr, nullptr);
+    out.lfFaceName[31] = 0;
+    if (!tt_poke_copy(lf, &out, sizeof(out))) return InvalidParameter;
     return Ok;
 }
 
@@ -478,9 +490,9 @@ static WINAPI GpStatus tt_GdipSetStringFormatDigitSubstitution(GpStringFormat *f
 }
 static WINAPI GpStatus tt_GdipGetStringFormatDigitSubstitution(const GpStringFormat *f, WORD *lang, INT *sub)
 {
-    if (!f) return InvalidParameter;
-    if (lang) *lang = f->digit_lang;
-    if (sub) *sub = f->digit_sub;
+    if (!f || (lang && !tt_mem_writable(lang, sizeof(*lang))) || (sub && !tt_mem_writable(sub, sizeof(*sub)))) return InvalidParameter;
+    if (lang && !tt_poke_copy(lang, &f->digit_lang, sizeof(*lang))) return InvalidParameter;
+    if (sub && !tt_poke(sub, f->digit_sub)) return InvalidParameter;
     return Ok;
 }
 static WINAPI GpStatus tt_GdipSetStringFormatTabStops(GpStringFormat *f, REAL first, INT n, const REAL *tabs)
@@ -499,9 +511,12 @@ static WINAPI GpStatus tt_GdipGetStringFormatTabStopCount(const GpStringFormat *
 static WINAPI GpStatus tt_GdipGetStringFormatTabStops(const GpStringFormat *f, INT n, REAL *first, REAL *tabs)
 {
     if (!f || !first || !tabs || n < 0) return InvalidParameter;
-    memcpy(tabs, f->tabs.data(), std::min((size_t)n, f->tabs.size()) * sizeof(REAL));
-    for (INT i = (INT)f->tabs.size(); i < n; i++) tabs[i] = 0;
-    *first = f->tab_first;
+    if (!tt_mem_writable(first, sizeof(*first)) || (n && !tt_probe_write_array(tabs, (size_t)n, sizeof(*tabs))))
+        return InvalidParameter;
+    size_t copy_n = std::min((size_t)n, f->tabs.size());
+    if (copy_n && !tt_poke_copy(tabs, f->tabs.data(), copy_n * sizeof(REAL))) return InvalidParameter;
+    if ((size_t)n > copy_n && !tt_poke_zero(tabs + copy_n, ((size_t)n - copy_n) * sizeof(REAL))) return InvalidParameter;
+    if (!tt_poke_copy(first, &f->tab_first, sizeof(*first))) return InvalidParameter;
     return Ok;
 }
 static WINAPI GpStatus tt_GdipSetStringFormatMeasurableCharacterRanges(GpStringFormat *f, INT n, const INT *ranges)
@@ -661,8 +676,7 @@ enum { DriverStringOptionsCmapLookup = 1, DriverStringOptionsVertical = 2, Drive
 static WINAPI GpStatus tt_GdipMeasureDriverString(GpGraphics *g, const WORD *text, INT n, const GpFont *font, const GpPointF *pos,
                                                   INT flags, const GpMatrix *m, GpRectF *box)
 {
-    if (!g || !text || !font || !pos || !box) return InvalidParameter;
-    GP_LOCK(g);
+    if (!g || !text || !font || !pos || !box || !tt_mem_writable(box, sizeof(*box))) return InvalidParameter;
     if (!gp_obj_valid(font, GP_KIND_FONT)) return InvalidParameter;
     if (n == -1) {
         size_t slen = 0;
@@ -670,55 +684,60 @@ static WINAPI GpStatus tt_GdipMeasureDriverString(GpGraphics *g, const WORD *tex
         n = (INT)slen;
     }
     if (n < 0 || n > 65536) return InvalidParameter;   /* Windows ignores unknown option bits (0x10, 0x100) */
-    if (!n) { *box = GpRectF{ 0, 0, 0, 0 }; return Ok; }
-    /* RealizedAdvance: only the first position is read */
-    if (!tt_mem_readable(text, (size_t)n * sizeof(WORD)) ||
-        !tt_mem_readable(pos, (flags & DriverStringOptionsRealizedAdvance) ? sizeof(GpPointF) : (size_t)n * sizeof(GpPointF))) return InvalidParameter;
-    bool vert = (flags & DriverStringOptionsVertical) != 0;
-    REAL page_px = unit_px(g->st.page_unit, g->dpiy) * (g->st.page_scale > 0 ? g->st.page_scale : 1.f);
-    REAL em_world = (font->unit == UnitWorld) ? font->size : (font->size * unit_px(font->unit, g->dpiy) / (page_px > 0 ? page_px : 1.f));
-    UINT dm_m[4];
-    bool have_dm = gp_design_metrics(&font->family, font->style, dm_m);
-    REAL ref_em = have_dm ? (REAL)dm_m[0] : (em_world > 1.f ? em_world : 1.f);
-    FontDC fd(font->family.name, ref_em, font->style);
-    if (!fd.ok()) return OutOfMemory;
-    REAL ascent = em_world, descent = em_world * 0.2f;
-    if (have_dm) {
-        ascent = em_world * dm_m[1] / dm_m[0];
-        descent = em_world * dm_m[2] / dm_m[0];
-    } else {
-        TEXTMETRICW_ tm = {};
-        gdi().GetTextMetricsW(fd.dc, &tm);
-        ascent = (REAL)tm.tmAscent * em_world / ref_em; descent = (REAL)tm.tmDescent * em_world / ref_em;
-    }
-    REAL adv_scale = em_world / ref_em;
-    REAL minx = 1e30f, maxx = -1e30f, miny = 1e30f, maxy = -1e30f;
-    REAL x = pos[0].X, y = pos[0].Y;
-    for (INT i = 0; i < n; i++) {
-        SIZE_ sz{};
-        int fit = 0, a = 0;
-        if (flags & DriverStringOptionsCmapLookup) gdi().GetTextExtentExPointW(fd.dc, (const WCHAR *)text + i, 1, 0, &fit, &a, &sz);
-        else gdi().GetTextExtentExPointI(fd.dc, text + i, 1, 0, &fit, &a, &sz);
-        REAL adv = (REAL)sz.cx * adv_scale;
-        if (!(flags & DriverStringOptionsRealizedAdvance) || i == 0) { x = pos[i].X; y = pos[i].Y; }
-        if (vert) {
-            minx = std::min(minx, x - ascent); maxx = std::max(maxx, x + descent);
-            miny = std::min(miny, y); maxy = std::max(maxy, y + adv);
-            y += adv;
-        } else {
-            minx = std::min(minx, x); maxx = std::max(maxx, x + adv);
-            miny = std::min(miny, y - ascent); maxy = std::max(maxy, y + descent);
-            x += adv;
+    if (n && (!tt_mem_readable(text, (size_t)n * sizeof(WORD)) ||
+              !tt_mem_readable(pos, (flags & DriverStringOptionsRealizedAdvance) ? sizeof(GpPointF) : (size_t)n * sizeof(GpPointF))))
+        return InvalidParameter;
+    GpRectF r{};
+    {
+        GP_LOCK(g);
+        if (n) {
+            bool vert = (flags & DriverStringOptionsVertical) != 0;
+            REAL page_px = unit_px(g->st.page_unit, g->dpiy) * (g->st.page_scale > 0 ? g->st.page_scale : 1.f);
+            REAL em_world = (font->unit == UnitWorld) ? font->size : (font->size * unit_px(font->unit, g->dpiy) / (page_px > 0 ? page_px : 1.f));
+            UINT dm_m[4];
+            bool have_dm = gp_design_metrics(&font->family, font->style, dm_m);
+            REAL ref_em = have_dm ? (REAL)dm_m[0] : (em_world > 1.f ? em_world : 1.f);
+            FontDC fd(font->family.name, ref_em, font->style);
+            if (!fd.ok()) return OutOfMemory;
+            REAL ascent = em_world, descent = em_world * 0.2f;
+            if (have_dm) {
+                ascent = em_world * dm_m[1] / dm_m[0];
+                descent = em_world * dm_m[2] / dm_m[0];
+            } else {
+                TEXTMETRICW_ tm = {};
+                gdi().GetTextMetricsW(fd.dc, &tm);
+                ascent = (REAL)tm.tmAscent * em_world / ref_em; descent = (REAL)tm.tmDescent * em_world / ref_em;
+            }
+            REAL adv_scale = em_world / ref_em;
+            REAL minx = 1e30f, maxx = -1e30f, miny = 1e30f, maxy = -1e30f;
+            REAL x = pos[0].X, y = pos[0].Y;
+            for (INT i = 0; i < n; i++) {
+                SIZE_ sz{};
+                int fit = 0, a = 0;
+                if (flags & DriverStringOptionsCmapLookup) gdi().GetTextExtentExPointW(fd.dc, (const WCHAR *)text + i, 1, 0, &fit, &a, &sz);
+                else gdi().GetTextExtentExPointI(fd.dc, text + i, 1, 0, &fit, &a, &sz);
+                REAL adv = (REAL)sz.cx * adv_scale;
+                if (!(flags & DriverStringOptionsRealizedAdvance) || i == 0) { x = pos[i].X; y = pos[i].Y; }
+                if (vert) {
+                    minx = std::min(minx, x - ascent); maxx = std::max(maxx, x + descent);
+                    miny = std::min(miny, y); maxy = std::max(maxy, y + adv);
+                    y += adv;
+                } else {
+                    minx = std::min(minx, x); maxx = std::max(maxx, x + adv);
+                    miny = std::min(miny, y - ascent); maxy = std::max(maxy, y + descent);
+                    x += adv;
+                }
+            }
+            r = GpRectF{ minx, miny, maxx - minx, maxy - miny };
+            if (m && !is_identity(*m)) {
+                GpPointF c[4] = { xf(*m, r.X, r.Y), xf(*m, r.X + r.Width, r.Y), xf(*m, r.X, r.Y + r.Height), xf(*m, r.X + r.Width, r.Y + r.Height) };
+                REAL x0 = std::min({ c[0].X, c[1].X, c[2].X, c[3].X }), x1 = std::max({ c[0].X, c[1].X, c[2].X, c[3].X });
+                REAL y0 = std::min({ c[0].Y, c[1].Y, c[2].Y, c[3].Y }), y1 = std::max({ c[0].Y, c[1].Y, c[2].Y, c[3].Y });
+                r = GpRectF{ x0, y0, x1 - x0, y1 - y0 };
+            }
         }
     }
-    GpRectF r{ minx, miny, maxx - minx, maxy - miny };
-    if (m && !is_identity(*m)) {
-        GpPointF c[4] = { xf(*m, r.X, r.Y), xf(*m, r.X + r.Width, r.Y), xf(*m, r.X, r.Y + r.Height), xf(*m, r.X + r.Width, r.Y + r.Height) };
-        REAL x0 = std::min({ c[0].X, c[1].X, c[2].X, c[3].X }), x1 = std::max({ c[0].X, c[1].X, c[2].X, c[3].X });
-        REAL y0 = std::min({ c[0].Y, c[1].Y, c[2].Y, c[3].Y }), y1 = std::max({ c[0].Y, c[1].Y, c[2].Y, c[3].Y });
-        r = GpRectF{ x0, y0, x1 - x0, y1 - y0 };
-    }
-    *box = r;
+    if (!tt_poke_copy(box, &r, sizeof(r))) return InvalidParameter;
     return Ok;
 }
 

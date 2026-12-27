@@ -16791,3 +16791,10 @@ src/gdi_misc.cpp                   ^test_gdi_s120_s121_1440\b
 src/metafile.cpp                   ^test_gdi_s120_s121_1440\b
 src/user32_geom.cpp                ^test_gdi_s120_s121_1440\b
 tests/test_gdi_s120_s121_1440.c    ^test_gdi_s120_s121_1440\b
+# SIB-PARTIAL-WRITE final 5 gdiplus*.cpp files
+src/gdiplus.cpp                    ^(test_sib_partial_gdip_1440|gdiplus|gdiplusext)\b
+src/gdiplus_region.cpp             ^(test_sib_partial_gdip_1440|gdiplus|gdiplusext)\b
+src/gdiplus_path.cpp               ^(test_sib_partial_gdip_1440|gdiplus|gdiplusext)\b
+src/gdiplus_draw.cpp               ^(test_sib_partial_gdip_1440|gdiplus|gdiplusext)\b
+src/gdiplus_text.cpp               ^(test_sib_partial_gdip_1440|gdiplus|gdiplusext)\b
+tests/test_sib_partial_gdip_1440.c ^test_sib_partial_gdip_1440\b

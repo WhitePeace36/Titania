@@ -13,6 +13,8 @@
  */
 #include "gdiplus_draw.h"
 #include "util/crc32.h"
+#include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/try_shared.h"
 
 using namespace gp;
@@ -691,16 +693,26 @@ static bool region_bounds(const RTree &t, GpRectF *r)
 /* Windows ignores the Graphics' transforms for the bounds */
 static WINAPI GpStatus tt_GdipGetRegionBounds(GpRegion *r, GpGraphics *g, GpRectF *out)
 {
-    if (!r || !g || !out) return InvalidParameter; GP_LOCK(g);
-    if (!region_bounds(r->t, out)) *out = {};
+    if (!r || !g || !out || !tt_mem_writable(out, sizeof(*out))) return InvalidParameter;
+    GpRectF rc{};
+    {
+        GP_LOCK(g);
+        if (!region_bounds(r->t, &rc)) rc = {};
+    }
+    if (!tt_poke_copy(out, &rc, sizeof(rc))) return InvalidParameter;
     return Ok;
 }
 static WINAPI GpStatus tt_GdipGetRegionBoundsI(GpRegion *r, GpGraphics *g, GpRect *out)
 {
-    if (!r || !g || !out) return InvalidParameter; GP_LOCK(g);
-    GpRectF f;
-    if (!region_bounds(r->t, &f)) { *out = {}; return Ok; }
-    *out = { to_int(floor(f.X)), to_int(floor(f.Y)), to_int(ceil((double)(f.X + f.Width)) - floor(f.X)), to_int(ceil((double)(f.Y + f.Height)) - floor(f.Y)) };
+    if (!r || !g || !out || !tt_mem_writable(out, sizeof(*out))) return InvalidParameter;
+    GpRect rc{};
+    {
+        GP_LOCK(g);
+        GpRectF f;
+        if (region_bounds(r->t, &f))
+            rc = { to_int(floor(f.X)), to_int(floor(f.Y)), to_int(ceil((double)(f.X + f.Width)) - floor(f.X)), to_int(ceil((double)(f.Y + f.Height)) - floor(f.Y)) };
+    }
+    if (!tt_poke_copy(out, &rc, sizeof(rc))) return InvalidParameter;
     return Ok;
 }
 static WINAPI GpStatus tt_GdipIsEmptyRegion(GpRegion *r, GpGraphics *g, BOOL *res)
@@ -767,18 +779,29 @@ static WINAPI GpStatus tt_GdipGetRegionScansCount(GpRegion *r, UINT *n, GpMatrix
 }
 template<class R> static GpStatus scans(GpRegion *r, R *out, INT *n, GpMatrix *m)
 {
-    if (!r || !n || !m) return InvalidParameter;
+    if (!r || !n || !m || !tt_mem_writable(n, sizeof(*n))) return InvalidParameter;
     Bands b;
     rasterise(r->t, *m, inf_win, b);
-    INT c = 0;
-    for (const Bands::Band &bd : b.b)
-        for (UINT i = 0; i < bd.n; i++, c++)
-            if (out) {
+    size_t total = 0;
+    for (const Bands::Band &bd : b.b) total += bd.n;
+    if (total > (size_t)INT_MAX) return OutOfMemory;
+    if (out && total && !tt_probe_write_array(out, total, sizeof(*out))) return InvalidParameter;
+    if (out && total) {
+        R batch[64];
+        size_t written = 0, k = 0;
+        for (const Bands::Band &bd : b.b)
+            for (UINT i = 0; i < bd.n; i++) {
                 INT x0 = b.xs[bd.first + 2 * i], x1 = b.xs[bd.first + 2 * i + 1];
-                out[c].X = (decltype(out[c].X))x0; out[c].Y = (decltype(out[c].Y))bd.y0;
-                out[c].Width = (decltype(out[c].X))(x1 - x0); out[c].Height = (decltype(out[c].X))(bd.y1 - bd.y0);
+                batch[k].X = (decltype(batch[k].X))x0; batch[k].Y = (decltype(batch[k].Y))bd.y0;
+                batch[k].Width = (decltype(batch[k].X))(x1 - x0); batch[k].Height = (decltype(batch[k].X))(bd.y1 - bd.y0);
+                if (++k == 64) {
+                    if (!tt_poke_copy(out + written, batch, k * sizeof(R))) return InvalidParameter;
+                    written += k; k = 0;
+                }
             }
-    *n = c;
+        if (k && !tt_poke_copy(out + written, batch, k * sizeof(R))) return InvalidParameter;
+    }
+    if (!tt_poke(n, (INT)total)) return InvalidParameter;
     return Ok;
 }
 static WINAPI GpStatus tt_GdipGetRegionScans(GpRegion *r, GpRectF *out, INT *n, GpMatrix *m) { return scans(r, out, n, m); }
@@ -842,8 +865,40 @@ uint64_t region_data_size(const RTree &t, DWORD *children)
     if (children) *children = ch;
     return sz;
 }
-void put32(BYTE *&w, DWORD v) { memcpy(w, &v, 4); w += 4; }
-void putf(BYTE *&w, REAL v) { memcpy(w, &v, 4); w += 4; }
+struct RgnWriter {
+    BYTE *chunk = nullptr;
+    size_t cap = 0, used = 0, dst_off = 0;
+    BYTE *dst = nullptr;
+    DWORD crc = 0;
+    bool emit = false, hash = false, ok = true;
+    void flush()
+    {
+        if (!used) return;
+        if (hash) crc = tt_crc32_update(crc, chunk, used);
+        if (emit && ok) {
+            if (!tt_poke_copy(dst + dst_off, chunk, used)) ok = false;
+            else dst_off += used;
+        }
+        used = 0;
+    }
+    void bytes(const void *p, size_t n)
+    {
+        const BYTE *s = (const BYTE *)p;
+        while (n && ok) {
+            size_t take = std::min(n, cap - used);
+            memcpy(chunk + used, s, take);
+            used += take; s += take; n -= take;
+            if (used == cap && (emit || hash)) flush();
+        }
+    }
+    void zeros(size_t n)
+    {
+        static const BYTE z[16] = {};
+        while (n && ok) { size_t take = std::min(n, sizeof(z)); bytes(z, take); n -= take; }
+    }
+    void u32(DWORD v) { bytes(&v, 4); }
+    void f32(REAL v) { bytes(&v, 4); }
+};
 }
 static WINAPI GpStatus tt_GdipGetRegionDataSize(GpRegion *r, UINT *size)
 {
@@ -856,41 +911,67 @@ static WINAPI GpStatus tt_GdipGetRegionDataSize(GpRegion *r, UINT *size)
 static WINAPI GpStatus tt_GdipGetRegionData(GpRegion *r, BYTE *buf, UINT size, UINT *needed)
 {
     if (!r || !buf || !size) return InvalidParameter;
+    if (needed && !tt_mem_writable(needed, sizeof(*needed))) return InvalidParameter;
     DWORD children = 0;
     uint64_t sz = region_data_size(r->t, &children);
     if (!sz) return OutOfMemory;
-    if (size < sz) { if (needed) *needed = size; return InsufficientBuffer; }   /* Windows reports the size given */
-    BYTE *w = buf;
-    put32(w, (DWORD)sz - 8); put32(w, 0); put32(w, RGN_VERSION); put32(w, children);
-    prefix_walk(r->t, [&](const RNode *n) {
-        switch (n->kind) {
-        case RN_COMBINE: put32(w, (DWORD)(!n->swapped ? n->op : n->op == CombineModeExclude ? CombineModeComplement :
-                                            n->op == CombineModeComplement ? CombineModeExclude : n->op)); break;
-        case RN_RECT: put32(w, RGNDATA_RECT); putf(w, n->rc.X); putf(w, n->rc.Y); putf(w, n->rc.Width); putf(w, n->rc.Height); break;
-        case RN_EMPTY: put32(w, RGNDATA_EMPTY); break;
-        case RN_INFINITE: put32(w, RGNDATA_INFINITE); break;
-        case RN_PATH: {
-            const GpPath &p = n->path;
-            DWORD cnt = (DWORD)p.pts.size(), psz = (DWORD)path_data_size(p);
-            bool c16 = int16_path(p);
-            BYTE *start = w + 8;
-            put32(w, RGNDATA_PATH); put32(w, psz);
-            put32(w, RGN_VERSION); put32(w, cnt);
-            put32(w, (c16 ? (DWORD)PATH_COMPRESSED : 0) | (p.fill == FillModeWinding ? (DWORD)PATH_WINDING : 0));
-            for (const GpPointF &q : p.pts) {
-                if (c16) { int16_t xy[2] = { (int16_t)q.X, (int16_t)q.Y }; memcpy(w, xy, 4); w += 4; }
-                else { putf(w, q.X); putf(w, q.Y); }
+    if (size < sz) {
+        if (needed && !tt_poke(needed, size)) return InvalidParameter;
+        return InsufficientBuffer;   /* Windows reports the size given */
+    }
+    if (!tt_mem_writable(buf, (size_t)sz)) return InvalidParameter;
+    size_t cap = (size_t)std::min<uint64_t>(sz, 65536u);
+    BYTE *chunk = (BYTE *)malloc(cap);
+    if (!chunk) return OutOfMemory;
+    auto emit_body = [&](RgnWriter &w) {
+        w.u32(RGN_VERSION); w.u32(children);
+        prefix_walk(r->t, [&](const RNode *n) {
+            if (!w.ok) return;
+            switch (n->kind) {
+            case RN_COMBINE: w.u32((DWORD)(!n->swapped ? n->op : n->op == CombineModeExclude ? CombineModeComplement :
+                                           n->op == CombineModeComplement ? CombineModeExclude : n->op)); break;
+            case RN_RECT: w.u32(RGNDATA_RECT); w.f32(n->rc.X); w.f32(n->rc.Y); w.f32(n->rc.Width); w.f32(n->rc.Height); break;
+            case RN_EMPTY: w.u32(RGNDATA_EMPTY); break;
+            case RN_INFINITE: w.u32(RGNDATA_INFINITE); break;
+            case RN_PATH: {
+                const GpPath &p = n->path;
+                DWORD cnt = (DWORD)p.pts.size(), psz = (DWORD)path_data_size(p);
+                bool c16 = int16_path(p);
+                w.u32(RGNDATA_PATH); w.u32(psz);
+                w.u32(RGN_VERSION); w.u32(cnt);
+                w.u32((c16 ? (DWORD)PATH_COMPRESSED : 0) | (p.fill == FillModeWinding ? (DWORD)PATH_WINDING : 0));
+                for (const GpPointF &q : p.pts) {
+                    if (c16) { int16_t xy[2] = { (int16_t)q.X, (int16_t)q.Y }; w.bytes(xy, 4); }
+                    else { w.f32(q.X); w.f32(q.Y); }
+                }
+                if (cnt) w.bytes(p.types.data(), cnt);
+                size_t written_p = 12 + (size_t)cnt * (c16 ? 4 : 8) + cnt;
+                if (psz > written_p) w.zeros(psz - written_p);
+                break;
             }
-            if (cnt) memcpy(w, p.types.data(), cnt);
-            w += cnt;
-            while (w < start + psz) *w++ = 0;
-            break;
-        }
-        }
-    });
-    DWORD crc = tt_crc32(buf + 8, (size_t)sz - 8);
-    memcpy(buf + 4, &crc, 4);
-    if (needed) *needed = (UINT)sz;
+            }
+        });
+        if (w.emit || w.hash) w.flush();
+    };
+    bool write_ok = true;
+    if (sz <= 65536u) {
+        RgnWriter w; w.chunk = chunk; w.cap = cap;
+        w.u32((DWORD)sz - 8); w.u32(0);
+        emit_body(w);
+        DWORD crc = tt_crc32(chunk + 8, (size_t)sz - 8);
+        memcpy(chunk + 4, &crc, 4);
+        write_ok = tt_poke_copy(buf, chunk, (size_t)sz);
+    } else {
+        RgnWriter h; h.chunk = chunk; h.cap = cap; h.hash = true;
+        emit_body(h);
+        RgnWriter w; w.chunk = chunk; w.cap = cap; w.dst = buf; w.emit = true;
+        w.u32((DWORD)sz - 8); w.u32(h.crc);
+        emit_body(w);
+        write_ok = w.ok;
+    }
+    free(chunk);
+    if (!write_ok) return InvalidParameter;
+    if (needed && !tt_poke(needed, (UINT)sz)) return InvalidParameter;
     return Ok;
 }
 /* parses Windows' region data (iteratively: the data decides the depth) */
@@ -975,28 +1056,36 @@ static WINAPI GpStatus tt_GdipCreateRegionRgnData(const BYTE *d, INT size, GpReg
 }
 static WINAPI GpStatus tt_GdipGetRegionHRgn(GpRegion *r, GpGraphics *g, HANDLE *out)
 {
-    if (!r || !out) return InvalidParameter; GP_LOCK(g);
-    if (!r->t) return OutOfMemory;
-    if (r->t->kind == RN_INFINITE) { *out = nullptr; return Ok; }   /* Windows: an infinite region has no HRGN */
-    Bands b;
-    rasterise(r->t, graphics_matrix(g), inf_win, b);
-    std::vector<RECT_> rects;
-    RECT_ bound = { 0, 0, 0, 0 };
-    for (const Bands::Band &bd : b.b)
-        for (UINT i = 0; i < bd.n; i++) {
-            RECT_ rc = { b.xs[bd.first + 2 * i], bd.y0, b.xs[bd.first + 2 * i + 1], bd.y1 };
-            if (rects.empty()) bound = rc;
-            else { bound.left = std::min(bound.left, rc.left); bound.top = std::min(bound.top, rc.top); bound.right = std::max(bound.right, rc.right); bound.bottom = std::max(bound.bottom, rc.bottom); }
-            rects.push_back(rc);
+    if (!r || !out || !tt_mem_writable(out, sizeof(*out))) return InvalidParameter;
+    HANDLE h = nullptr;
+    {
+        GP_LOCK(g);
+        if (!r->t) return OutOfMemory;
+        if (r->t->kind != RN_INFINITE) {   /* Windows: an infinite region has no HRGN */
+            Bands b;
+            rasterise(r->t, graphics_matrix(g), inf_win, b);
+            std::vector<RECT_> rects;
+            RECT_ bound = { 0, 0, 0, 0 };
+            for (const Bands::Band &bd : b.b)
+                for (UINT i = 0; i < bd.n; i++) {
+                    RECT_ rc = { b.xs[bd.first + 2 * i], bd.y0, b.xs[bd.first + 2 * i + 1], bd.y1 };
+                    if (rects.empty()) bound = rc;
+                    else { bound.left = std::min(bound.left, rc.left); bound.top = std::min(bound.top, rc.top); bound.right = std::max(bound.right, rc.right); bound.bottom = std::max(bound.bottom, rc.bottom); }
+                    rects.push_back(rc);
+                }
+            std::vector<BYTE> buf(sizeof(RgnHdr) + rects.size() * sizeof(RECT_));
+            RgnHdr hdr = { sizeof(RgnHdr), 1 /* RDH_RECTANGLES */, (DWORD)rects.size(), (DWORD)(rects.size() * sizeof(RECT_)), bound };
+            memcpy(buf.data(), &hdr, sizeof hdr);
+            if (!rects.empty()) memcpy(buf.data() + sizeof hdr, rects.data(), rects.size() * sizeof(RECT_));
+            const RgnApi &f = rgn_api();
+            h = f.ExtCreateRegion ? f.ExtCreateRegion(nullptr, (DWORD)buf.size(), buf.data()) : nullptr;
+            if (!h) return OutOfMemory;
         }
-    std::vector<BYTE> buf(sizeof(RgnHdr) + rects.size() * sizeof(RECT_));
-    RgnHdr hdr = { sizeof(RgnHdr), 1 /* RDH_RECTANGLES */, (DWORD)rects.size(), (DWORD)(rects.size() * sizeof(RECT_)), bound };
-    memcpy(buf.data(), &hdr, sizeof hdr);
-    if (!rects.empty()) memcpy(buf.data() + sizeof hdr, rects.data(), rects.size() * sizeof(RECT_));
-    const RgnApi &f = rgn_api();
-    HANDLE h = f.ExtCreateRegion ? f.ExtCreateRegion(nullptr, (DWORD)buf.size(), buf.data()) : nullptr;
-    if (!h) return OutOfMemory;
-    *out = h;
+    }
+    if (!tt_poke(out, h)) {
+        if (h) ((BOOL (WINAPI *)(HANDLE))gp_api("gdi32", "DeleteObject"))(h);
+        return InvalidParameter;
+    }
     return Ok;
 }
 static WINAPI GpStatus tt_GdipTransformRegion(GpRegion *r, GpMatrix *m)
@@ -1113,55 +1202,72 @@ static WINAPI GpStatus tt_GdipGetClip(GpGraphics *g, GpRegion *r)
 }
 static WINAPI GpStatus tt_GdipGetClipBounds(GpGraphics *g, GpRectF *out)
 {
-    if (!g || !out) return InvalidParameter;
-    GP_LOCK(g);
-    RTree t = world_clip(g);
-    if (!t) return OutOfMemory;
-    if (!rn_bounds(t, out)) *out = {};
+    if (!g || !out || !tt_mem_writable(out, sizeof(*out))) return InvalidParameter;
+    GpRectF rc{};
+    {
+        GP_LOCK(g);
+        RTree t = world_clip(g);
+        if (!t) return OutOfMemory;
+        if (!rn_bounds(t, &rc)) rc = {};
+    }
+    if (!tt_poke_copy(out, &rc, sizeof(rc))) return InvalidParameter;
     return Ok;
 }
 static WINAPI GpStatus tt_GdipGetClipBoundsI(GpGraphics *g, GpRect *out)
 {
-    if (!out) return InvalidParameter;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return InvalidParameter;
     GpRectF f;
     GpStatus st = tt_GdipGetClipBounds(g, &f);
-    if (st == Ok) *out = { to_int(nearbyint(f.X)), to_int(nearbyint(f.Y)), to_int(nearbyint(f.Width)), to_int(nearbyint(f.Height)) };
+    if (st == Ok) {
+        GpRect rc = { to_int(nearbyint(f.X)), to_int(nearbyint(f.Y)), to_int(nearbyint(f.Width)), to_int(nearbyint(f.Height)) };
+        if (!tt_poke_copy(out, &rc, sizeof(rc))) return InvalidParameter;
+    }
     return st;
 }
 /* the target rectangle intersected with the clip, in world coordinates */
 static WINAPI GpStatus tt_GdipGetVisibleClipBounds(GpGraphics *g, GpRectF *out)
 {
-    if (!g || !out) return InvalidParameter;
-    GP_LOCK(g);
-    *out = {};
-    if (meta_is_recording(g)) {
-        if (!g->st.clip) { *out = { (REAL)RGN_INF_MIN, (REAL)RGN_INF_MIN, (REAL)(RGN_INF_MAX - RGN_INF_MIN), (REAL)(RGN_INF_MAX - RGN_INF_MIN) }; return Ok; }
-        RTree wc = world_clip(g);
-        if (!wc) return OutOfMemory;
-        if (!rn_bounds(wc, out)) *out = {};
-        return Ok;
+    if (!g || !out || !tt_mem_writable(out, sizeof(*out))) return InvalidParameter;
+    GpRectF rc{};
+    {
+        GP_LOCK(g);
+        if (meta_is_recording(g)) {
+            if (!g->st.clip) {
+                rc = { (REAL)RGN_INF_MIN, (REAL)RGN_INF_MIN, (REAL)(RGN_INF_MAX - RGN_INF_MIN), (REAL)(RGN_INF_MAX - RGN_INF_MIN) };
+            } else {
+                RTree wc = world_clip(g);
+                if (!wc) return OutOfMemory;
+                if (!rn_bounds(wc, &rc)) rc = {};
+            }
+        } else {
+            INT win[4];
+            if (target_rect(g, win)) {
+                RTree t = rn_combine(rn_rect((REAL)win[0], (REAL)win[1], (REAL)(win[2] - win[0]), (REAL)(win[3] - win[1])),
+                                     g->st.clip ? g->st.clip : rn_infinite(), CombineModeIntersect);
+                if (!t) return OutOfMemory;
+                GpRectF d;
+                GpMatrix inv;
+                if (rn_bounds(t, &d) && invert(device_matrix(g), inv)) {
+                    GpPointF c[4] = { xf(inv, d.X, d.Y), xf(inv, d.X + d.Width, d.Y), xf(inv, d.X, d.Y + d.Height), xf(inv, d.X + d.Width, d.Y + d.Height) };
+                    REAL x0 = c[0].X, y0 = c[0].Y, x1 = x0, y1 = y0;
+                    for (const GpPointF &p : c) { x0 = std::min(x0, p.X); y0 = std::min(y0, p.Y); x1 = std::max(x1, p.X); y1 = std::max(y1, p.Y); }
+                    rc = { x0, y0, x1 - x0, y1 - y0 };
+                }
+            }
+        }
     }
-    INT win[4];
-    if (!target_rect(g, win)) return Ok;
-    RTree t = rn_combine(rn_rect((REAL)win[0], (REAL)win[1], (REAL)(win[2] - win[0]), (REAL)(win[3] - win[1])),
-                         g->st.clip ? g->st.clip : rn_infinite(), CombineModeIntersect);
-    if (!t) return OutOfMemory;
-    GpRectF d;
-    if (!rn_bounds(t, &d)) return Ok;
-    GpMatrix inv;
-    if (!invert(device_matrix(g), inv)) return Ok;
-    GpPointF c[4] = { xf(inv, d.X, d.Y), xf(inv, d.X + d.Width, d.Y), xf(inv, d.X, d.Y + d.Height), xf(inv, d.X + d.Width, d.Y + d.Height) };
-    REAL x0 = c[0].X, y0 = c[0].Y, x1 = x0, y1 = y0;
-    for (const GpPointF &p : c) { x0 = std::min(x0, p.X); y0 = std::min(y0, p.Y); x1 = std::max(x1, p.X); y1 = std::max(y1, p.Y); }
-    *out = { x0, y0, x1 - x0, y1 - y0 };
+    if (!tt_poke_copy(out, &rc, sizeof(rc))) return InvalidParameter;
     return Ok;
 }
 static WINAPI GpStatus tt_GdipGetVisibleClipBoundsI(GpGraphics *g, GpRect *out)
 {
-    if (!out) return InvalidParameter;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return InvalidParameter;
     GpRectF f;
     GpStatus st = tt_GdipGetVisibleClipBounds(g, &f);
-    if (st == Ok) *out = { to_int(nearbyint(f.X)), to_int(nearbyint(f.Y)), to_int(nearbyint(f.Width)), to_int(nearbyint(f.Height)) };
+    if (st == Ok) {
+        GpRect rc = { to_int(nearbyint(f.X)), to_int(nearbyint(f.Y)), to_int(nearbyint(f.Width)), to_int(nearbyint(f.Height)) };
+        if (!tt_poke_copy(out, &rc, sizeof(rc))) return InvalidParameter;
+    }
     return st;
 }
 static WINAPI GpStatus tt_GdipIsClipEmpty(GpGraphics *g, BOOL *res)

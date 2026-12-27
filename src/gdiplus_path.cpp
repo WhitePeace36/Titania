@@ -11,6 +11,7 @@
  */
 #include "gdiplus_draw.h"
 #include "util/fp_mask.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include <new>
 
@@ -264,37 +265,57 @@ static WINAPI GpStatus tt_GdipSetPathFillMode(GpPath *p, INT f)
 static WINAPI GpStatus tt_GdipGetPathPoints(GpPath *p, GpPointF *pts, INT n)
 {
     if (!gp_obj_valid(p, GP_KIND_PATH) || !pts || n <= 0) return InvalidParameter;
-    if ((size_t)n < p->pts.size()) return InsufficientBuffer;
-    std::copy(p->pts.begin(), p->pts.end(), pts);
+    size_t cnt = p->pts.size();
+    if ((size_t)n < cnt) return InsufficientBuffer;
+    if (cnt && (!tt_probe_write_array(pts, cnt, sizeof(*pts)) || !tt_poke_copy(pts, p->pts.data(), cnt * sizeof(*pts))))
+        return InvalidParameter;
     return Ok;
 }
 static WINAPI GpStatus tt_GdipGetPathPointsI(GpPath *p, GpPoint *pts, INT n)
 {
     if (!gp_obj_valid(p, GP_KIND_PATH) || !pts || n <= 0) return InvalidParameter;
-    if ((size_t)n < p->pts.size()) return InsufficientBuffer;
-    for (size_t i = 0; i < p->pts.size(); i++) pts[i] = { to_int(nearbyint(p->pts[i].X)), to_int(nearbyint(p->pts[i].Y)) };
+    size_t cnt = p->pts.size();
+    if ((size_t)n < cnt) return InsufficientBuffer;
+    if (cnt && !tt_probe_write_array(pts, cnt, sizeof(*pts))) return InvalidParameter;
+    GpPoint batch[64];
+    for (size_t off = 0; off < cnt; off += 64) {
+        size_t k = std::min<size_t>(64, cnt - off);
+        for (size_t i = 0; i < k; i++)
+            batch[i] = { to_int(nearbyint(p->pts[off + i].X)), to_int(nearbyint(p->pts[off + i].Y)) };
+        if (!tt_poke_copy(pts + off, batch, k * sizeof(*pts))) return InvalidParameter;
+    }
     return Ok;
 }
 static WINAPI GpStatus tt_GdipGetPathTypes(GpPath *p, BYTE *t, INT n)
 {
     if (!gp_obj_valid(p, GP_KIND_PATH) || !t || n <= 0) return InvalidParameter;
-    if ((size_t)n < p->types.size()) return InsufficientBuffer;
-    std::copy(p->types.begin(), p->types.end(), t);
+    size_t cnt = p->types.size();
+    if ((size_t)n < cnt) return InsufficientBuffer;
+    if (cnt && (!tt_probe_write_array(t, cnt, sizeof(*t)) || !tt_poke_copy(t, p->types.data(), cnt)))
+        return InvalidParameter;
     return Ok;
 }
 static WINAPI GpStatus tt_GdipGetPathData(GpPath *p, GpPathData_ *d)
 {
-    if (!gp_obj_valid(p, GP_KIND_PATH) || !d || !d->Points || !d->Types) return InvalidParameter;
-    if ((size_t)d->Count < p->pts.size() || d->Count < 0) return OutOfMemory;   /* Windows */
-    std::copy(p->pts.begin(), p->pts.end(), d->Points);
-    std::copy(p->types.begin(), p->types.end(), d->Types);
-    d->Count = (INT)p->pts.size();
+    if (!gp_obj_valid(p, GP_KIND_PATH) || !d || !tt_mem_readable(d, sizeof(*d)) || !tt_mem_writable(d, sizeof(*d)))
+        return InvalidParameter;
+    GpPathData_ snap{};
+    memcpy(&snap, d, sizeof(snap));
+    if (!snap.Points || !snap.Types) return InvalidParameter;
+    size_t cnt = p->pts.size();
+    if (snap.Count < 0 || (size_t)snap.Count < cnt) return OutOfMemory;   /* Windows */
+    if (cnt && (!tt_probe_write_array(snap.Points, cnt, sizeof(*snap.Points)) || !tt_probe_write_array(snap.Types, cnt, sizeof(*snap.Types))))
+        return InvalidParameter;
+    if (cnt && (!tt_poke_copy(snap.Points, p->pts.data(), cnt * sizeof(*snap.Points)) || !tt_poke_copy(snap.Types, p->types.data(), cnt)))
+        return InvalidParameter;
+    if (!tt_poke(&d->Count, (INT)cnt)) return InvalidParameter;
     return Ok;
 }
 static WINAPI GpStatus tt_GdipGetPathLastPoint(GpPath *p, GpPointF *pt)
 {
-    if (!gp_obj_valid(p, GP_KIND_PATH) || !pt) return InvalidParameter;
-    *pt = p->pts.empty() ? GpPointF{ 0, 0 } : p->pts.back();
+    if (!gp_obj_valid(p, GP_KIND_PATH) || !pt || !tt_mem_writable(pt, sizeof(*pt))) return InvalidParameter;
+    GpPointF v = p->pts.empty() ? GpPointF{ 0, 0 } : p->pts.back();
+    if (!tt_poke_copy(pt, &v, sizeof(v))) return InvalidParameter;
     return Ok;
 }
 static WINAPI GpStatus tt_GdipStartPathFigure(GpPath *p) { if (!gp_obj_valid(p, GP_KIND_PATH)) return InvalidParameter; p->newfig = true; return Ok; }
@@ -857,10 +878,14 @@ static WINAPI GpStatus tt_GdipWidenPath(GpPath *p, GpPen *pen, GpMatrix *m, REAL
 
 static WINAPI GpStatus tt_GdipGetPathWorldBounds(GpPath *p, GpRectF *r, const GpMatrix *m, const GpPen *pen)
 {
-    if (!p || !r) return InvalidParameter;
+    if (!p || !r || !tt_mem_writable(r, sizeof(*r))) return InvalidParameter;
     tt_fp_mask fp_guard;
-    if (p->pts.size() < 2) { *r = {}; return Ok; }   /* Windows: a single point has empty bounds, also with a pen */
-    if (!path_bounds(*p, m, r)) return Ok;
+    GpRectF rc{};
+    if (p->pts.size() < 2) {   /* Windows: a single point has empty bounds, also with a pen */
+        if (!tt_poke_copy(r, &rc, sizeof(rc))) return InvalidParameter;
+        return Ok;
+    }
+    if (!path_bounds(*p, m, &rc)) return Ok;
     if (pen) {
         /* Windows' conservative margin, not the outline's bounds: UnitWorld pens scale by the matrix's
          * maximum singular value (spectral norm) while UnitPixel pens do not scale; a miter may reach
@@ -877,16 +902,20 @@ static WINAPI GpStatus tt_GdipGetPathWorldBounds(GpPath *p, GpRectF *r, const Gp
         if (p->pts.size() > 2) hw = std::max(hw, w * pen->miter_limit / 2);
         if (pen->end_cap & 0x10 /* LineCapNoAnchor and the other anchors */)
             hw = std::max(hw, 2.0f * w + 4.0f);
-        r->X -= hw; r->Y -= hw; r->Width += 2 * hw; r->Height += 2 * hw;
+        rc.X -= hw; rc.Y -= hw; rc.Width += 2 * hw; rc.Height += 2 * hw;
     }
+    if (!tt_poke_copy(r, &rc, sizeof(rc))) return InvalidParameter;
     return Ok;
 }
 static WINAPI GpStatus tt_GdipGetPathWorldBoundsI(GpPath *p, GpRect *r, const GpMatrix *m, const GpPen *pen)
 {
-    if (!r) return InvalidParameter;
+    if (!r || !tt_mem_writable(r, sizeof(*r))) return InvalidParameter;
     GpRectF f;
     GpStatus st = tt_GdipGetPathWorldBounds(p, &f, m, pen);
-    if (st == Ok) *r = { to_int(floor(f.X)), to_int(floor(f.Y)), to_int(ceil(f.Width)), to_int(ceil(f.Height)) };
+    if (st == Ok) {
+        GpRect ri = { to_int(floor(f.X)), to_int(floor(f.Y)), to_int(ceil(f.Width)), to_int(ceil(f.Height)) };
+        if (!tt_poke_copy(r, &ri, sizeof(ri))) return InvalidParameter;
+    }
     return st;
 }
 
@@ -1164,13 +1193,21 @@ static WINAPI GpStatus tt_GdipPathIterRewind(GpPathIterator *it)
 static WINAPI GpStatus tt_GdipPathIterNextSubpath(GpPathIterator *it, INT *res, INT *start, INT *end, BOOL *closed)
 {
     if (!gp_obj_valid(it, GP_KIND_PATHITER) || !res || !start || !end || !closed) return InvalidParameter;
+    if (!tt_mem_writable(res, sizeof(*res)) || !tt_mem_writable(start, sizeof(*start)) ||
+        !tt_mem_writable(end, sizeof(*end)) || !tt_mem_writable(closed, sizeof(*closed))) return InvalidParameter;
     INT n = it->count();
-    if (!n) { *res = 0; return Ok; }   /* Windows: only the count for an empty iterator */
-    if (it->sub_pos >= n) { *res = *start = *end = 0; *closed = TRUE; it->cur_start = it->cur_end = -1; return Ok; }
+    if (!n) { return tt_poke(res, (INT)0) ? Ok : InvalidParameter; }   /* Windows: only the count for an empty iterator */
+    if (it->sub_pos >= n) {
+        if (!tt_poke(res, (INT)0) || !tt_poke(start, (INT)0) || !tt_poke(end, (INT)0) || !tt_poke(closed, (BOOL)TRUE))
+            return InvalidParameter;
+        it->cur_start = it->cur_end = -1;
+        return Ok;
+    }
     INT s = it->sub_pos, i = s + 1;
     while (i < n && (it->types[i] & PathPointTypePathTypeMask) != PathPointTypeStart) i++;
-    *start = s; *end = i - 1; *res = i - s;
-    *closed = (it->types[i - 1] & PathPointTypeCloseSubpath) != 0;
+    BOOL cl = (it->types[i - 1] & PathPointTypeCloseSubpath) != 0;
+    if (!tt_poke(start, s) || !tt_poke(end, i - 1) || !tt_poke(res, i - s) || !tt_poke(closed, cl))
+        return InvalidParameter;
     it->sub_pos = i;
     it->cur_start = s; it->cur_end = i - 1; it->type_pos = s;
     return Ok;
@@ -1185,26 +1222,37 @@ static void copy_range(const GpPathIterator *it, INT s, INT e, GpPath *p)
 static WINAPI GpStatus tt_GdipPathIterNextSubpathPath(GpPathIterator *it, INT *res, GpPath *p, BOOL *closed)
 {
     if (!gp_obj_valid(it, GP_KIND_PATHITER) || !res || !closed || (p && !gp_obj_valid(p, GP_KIND_PATH))) return InvalidParameter;
-    INT s = 0, e = 0;
-    GpStatus st = tt_GdipPathIterNextSubpath(it, res, &s, &e, closed);
-    if (st == Ok && *res > 0 && p) copy_range(it, s, e, p);   /* the path is optional */
-    return st;
+    if (!tt_mem_writable(res, sizeof(*res)) || !tt_mem_writable(closed, sizeof(*closed))) return InvalidParameter;
+    INT rv = 0, s = 0, e = 0;
+    BOOL cl = FALSE;
+    bool empty = it->count() == 0;
+    GpStatus st = tt_GdipPathIterNextSubpath(it, &rv, &s, &e, &cl);
+    if (st != Ok) return st;
+    if (!tt_poke(res, rv) || (!empty && !tt_poke(closed, cl))) return InvalidParameter;
+    if (rv > 0 && p) copy_range(it, s, e, p);   /* the path is optional */
+    return Ok;
 }
 /* the next run of one point type in the current subpath: from the point before the run to its last point */
 static WINAPI GpStatus tt_GdipPathIterNextPathType(GpPathIterator *it, INT *res, BYTE *type, INT *start, INT *end)
 {
     if (!gp_obj_valid(it, GP_KIND_PATHITER) || !res || !type || !start || !end) return InvalidParameter;
+    if (!tt_mem_writable(res, sizeof(*res)) || !tt_mem_writable(type, sizeof(*type)) ||
+        !tt_mem_writable(start, sizeof(*start)) || !tt_mem_writable(end, sizeof(*end))) return InvalidParameter;
     INT s = it->type_pos;
-    if (it->cur_end < 0 || s > it->cur_end) { *res = 0; return Ok; }
+    if (it->cur_end < 0 || s > it->cur_end) { return tt_poke(res, (INT)0) ? Ok : InvalidParameter; }
     if (s == it->cur_end) {
-        if (s == it->cur_start) { *start = s; *end = s; *res = 1; it->type_pos = s + 1; return Ok; }
-        *res = 0;
-        return Ok;
+        if (s == it->cur_start) {
+            if (!tt_poke(start, s) || !tt_poke(end, s) || !tt_poke(res, (INT)1)) return InvalidParameter;
+            it->type_pos = s + 1;
+            return Ok;
+        }
+        return tt_poke(res, (INT)0) ? Ok : InvalidParameter;
     }
     BYTE t = it->types[s + 1] & PathPointTypePathTypeMask;
     INT e = s + 1;
     while (e < it->cur_end && (it->types[e + 1] & PathPointTypePathTypeMask) == t) e++;
-    *type = t; *start = s; *end = e; *res = e - s + 1;
+    if (!tt_poke_copy(type, &t, sizeof(t)) || !tt_poke(start, s) || !tt_poke(end, e) || !tt_poke(res, e - s + 1))
+        return InvalidParameter;
     it->type_pos = e;
     return Ok;
 }
@@ -1219,36 +1267,43 @@ static bool next_marker(GpPathIterator *it, INT *s, INT *e)
 static WINAPI GpStatus tt_GdipPathIterNextMarker(GpPathIterator *it, INT *res, INT *start, INT *end)
 {
     if (!gp_obj_valid(it, GP_KIND_PATHITER) || !res || !start || !end) return InvalidParameter;
+    if (!tt_mem_writable(res, sizeof(*res)) || !tt_mem_writable(start, sizeof(*start)) || !tt_mem_writable(end, sizeof(*end)))
+        return InvalidParameter;
     INT s, e;
-    if (!next_marker(it, &s, &e)) { *res = 0; return Ok; }
-    *start = s; *end = e; *res = e - s + 1;
+    if (!next_marker(it, &s, &e)) { return tt_poke(res, (INT)0) ? Ok : InvalidParameter; }
+    if (!tt_poke(start, s) || !tt_poke(end, e) || !tt_poke(res, e - s + 1)) return InvalidParameter;
     return Ok;
 }
 static WINAPI GpStatus tt_GdipPathIterNextMarkerPath(GpPathIterator *it, INT *res, GpPath *p)
 {
-    if (!gp_obj_valid(it, GP_KIND_PATHITER) || !res || (p && !gp_obj_valid(p, GP_KIND_PATH))) return InvalidParameter;
+    if (!gp_obj_valid(it, GP_KIND_PATHITER) || !res || !tt_mem_writable(res, sizeof(*res)) || (p && !gp_obj_valid(p, GP_KIND_PATH)))
+        return InvalidParameter;
     INT s, e;
-    if (!next_marker(it, &s, &e)) { *res = 0; return Ok; }
+    if (!next_marker(it, &s, &e)) { return tt_poke(res, (INT)0) ? Ok : InvalidParameter; }
     if (p) copy_range(it, s, e, p);
-    *res = e - s + 1;
-    return Ok;
+    return tt_poke(res, e - s + 1) ? Ok : InvalidParameter;
 }
 /* points and types start..end (inclusive); a range outside the data copies nothing (Windows: Ok, count 0) */
 static WINAPI GpStatus tt_GdipPathIterCopyData(GpPathIterator *it, INT *res, GpPointF *pts, BYTE *types, INT start, INT end)
 {
-    if (!gp_obj_valid(it, GP_KIND_PATHITER) || !res || !pts || !types) return InvalidParameter;
-    if (start < 0 || end < start || end >= it->count()) { *res = 0; return Ok; }
-    INT c = end - start + 1;
-    memcpy(pts, it->pts.data() + start, (size_t)c * sizeof *pts);
-    memcpy(types, it->types.data() + start, (size_t)c);
-    *res = c;
+    if (!gp_obj_valid(it, GP_KIND_PATHITER) || !res || !pts || !types || !tt_mem_writable(res, sizeof(*res)))
+        return InvalidParameter;
+    if (start < 0 || end < start || end >= it->count()) { return tt_poke(res, (INT)0) ? Ok : InvalidParameter; }
+    size_t c = (size_t)(end - start) + 1;
+    if (!tt_probe_write_array(pts, c, sizeof(*pts)) || !tt_probe_write_array(types, c, sizeof(*types)))
+        return InvalidParameter;
+    if (!tt_poke_copy(pts, it->pts.data() + start, c * sizeof(*pts)) ||
+        !tt_poke_copy(types, it->types.data() + start, c) ||
+        !tt_poke(res, (INT)c))
+        return InvalidParameter;
     return Ok;
 }
 /* the first count points (fewer when the path has fewer) */
 static WINAPI GpStatus tt_GdipPathIterEnumerate(GpPathIterator *it, INT *res, GpPointF *pts, BYTE *types, INT count)
 {
-    if (!gp_obj_valid(it, GP_KIND_PATHITER) || !res || !pts || !types) return InvalidParameter;
-    if (count <= 0 || !it->count()) { *res = 0; return Ok; }
+    if (!gp_obj_valid(it, GP_KIND_PATHITER) || !res || !pts || !types || !tt_mem_writable(res, sizeof(*res)))
+        return InvalidParameter;
+    if (count <= 0 || !it->count()) { return tt_poke(res, (INT)0) ? Ok : InvalidParameter; }
     return tt_GdipPathIterCopyData(it, res, pts, types, 0, std::min(count, it->count()) - 1);
 }
 
