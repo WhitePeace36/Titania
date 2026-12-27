@@ -1113,7 +1113,7 @@ static WINAPI BOOL tt_CryptSIPRemoveSignedDataMsg(SIP_SUBJECTINFO_ *pSubjectInfo
         cur += adv;
     }
     if (!err && !rm_len) err = E_NO_MATCH;
-    unsigned char buf[4096];   /* moves down through a copy: the source is the file being written */
+    unsigned char buf[2048];   /* moves down through a copy: the source is the file being written */
     for (uint64_t src = rm + rm_len, dst = rm; !err && src < end; src += sizeof buf, dst += sizeof buf) {
         size_t n = (size_t)std::min<uint64_t>(end - src, sizeof buf);
         if (!tt_pread_all(sf.fd, buf, n, src) || !write_at(h, dst, buf, n)) err = ERROR_ACCESS_DENIED;

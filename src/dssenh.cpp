@@ -1763,6 +1763,25 @@ struct WipedBuf {
     WipedBuf &operator=(const WipedBuf &) = delete;
 };
 
+bool evp_cipher_update_chunked(EVP_CIPHER_CTX *ctx, bool encrypt, BYTE *out, size_t out_cap,
+                               size_t *out_len, const BYTE *in, size_t in_len)
+{
+    /* Chunk <= INT_MAX (multiple of all block sizes) so single calls >2 GiB never truncate int length. */
+    constexpr size_t kChunk = 16u * 1024u * 1024u;
+    size_t pos = 0, out_pos = 0;
+    while (pos < in_len) {
+        int step = (int)std::min<size_t>(in_len - pos, kChunk);
+        int wrote = 0;
+        int ok = encrypt ? EVP_EncryptUpdate(ctx, out + out_pos, &wrote, in + pos, step)
+                         : EVP_DecryptUpdate(ctx, out + out_pos, &wrote, in + pos, step);
+        if (ok != 1 || wrote < 0 || (size_t)wrote > out_cap - out_pos) return false;
+        out_pos += (size_t)wrote;
+        pos += (size_t)step;
+    }
+    *out_len = out_pos;
+    return true;
+}
+
 static WINAPI BOOL tt_CPEncrypt(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR hHash, BOOL Final, DWORD dwFlags,
                                 BYTE *pbData, DWORD *pdwDataLen, DWORD dwBufLen)
 {
@@ -1779,44 +1798,42 @@ static WINAPI BOOL tt_CPEncrypt(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR hHash
     if (!pdwDataLen || !tt_mem_writable(pdwDataLen, sizeof(DWORD))) return fail(ERROR_INVALID_PARAMETER);
 
     DWORD in_len = 0;
-    memcpy(&in_len, pdwDataLen, sizeof(DWORD));
-    if (in_len > 0x3FFFFFFFu) return fail(NTE_BAD_LEN_);
+    if (!tt_peek_copy(&in_len, pdwDataLen, sizeof(DWORD))) return fail(ERROR_INVALID_PARAMETER);
 
-    auto calc_need = [&]() -> DWORD {
-        if (!is_sym_alg(k->algid) || k->raw_key.empty()) { fail(NTE_BAD_KEY_); return 0xFFFFFFFFu; }
+    auto calc_need = [&](DWORD *out_sz) -> bool {
+        if (!is_sym_alg(k->algid) || k->raw_key.empty()) { fail(NTE_BAD_KEY_); return false; }
         DWORD blk = sym_block_bytes(k->algid);
-        size_t total_in = 0;
-        if (!tt::checked_add(k->enc_buffered, (size_t)in_len, &total_in)) { fail(NTE_BAD_LEN_); return 0xFFFFFFFFu; }
-        size_t out_need_sz = (size_t)in_len;
+        uint64_t total_in = (uint64_t)k->enc_buffered + (uint64_t)in_len;
+        uint64_t out_need_sz = (uint64_t)in_len;
         if (blk > 0) {
             if (Final) {
                 if (k->padding == 0) {
-                    if ((total_in % blk) != 0) { fail(NTE_BAD_DATA_); return 0xFFFFFFFFu; }
+                    if ((total_in % blk) != 0) { fail(NTE_BAD_DATA_); return false; }
                     out_need_sz = total_in;
                 } else {
-                    out_need_sz = ((total_in / blk) + 1u) * (size_t)blk;
+                    out_need_sz = ((total_in / blk) + 1ull) * (uint64_t)blk;
                 }
             } else {
-                out_need_sz = (total_in / blk) * (size_t)blk;
+                out_need_sz = (total_in / blk) * (uint64_t)blk;
             }
         }
-        if (out_need_sz > 0x7FFFFFFFu) { fail(NTE_BAD_LEN_); return 0xFFFFFFFFu; }
-        return (DWORD)out_need_sz;
+        if (out_need_sz > (uint64_t)UINT32_MAX) { fail(NTE_BAD_LEN_); return false; }
+        *out_sz = (DWORD)out_need_sz;
+        return true;
     };
 
     DWORD out_need = 0;
     {
         tt::CallLock klk(&k->mtx);
-        out_need = calc_need();
-        if (out_need == 0xFFFFFFFFu) return FALSE;
+        if (!calc_need(&out_need)) return FALSE;
     }
 
     if (!pbData) {
-        memcpy(pdwDataLen, &out_need, sizeof(DWORD));
+        if (!tt_poke_copy(pdwDataLen, &out_need, sizeof(DWORD))) return fail(ERROR_INVALID_PARAMETER);
         return TRUE;
     }
     if (dwBufLen < out_need) {
-        memcpy(pdwDataLen, &out_need, sizeof(DWORD));
+        if (!tt_poke_copy(pdwDataLen, &out_need, sizeof(DWORD))) return fail(ERROR_INVALID_PARAMETER);
         return fail(ERR_MORE_DATA_);
     }
     if (in_len > 0 && !tt_mem_readable(pbData, in_len)) return fail(ERROR_INVALID_PARAMETER);
@@ -1836,14 +1853,13 @@ static WINAPI BOOL tt_CPEncrypt(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR hHash
         tt::CallLock hlk(h ? &h->mtx : nullptr);
         tt::CallLock klk(&k->mtx);
 
-        out_need = calc_need();
-        if (out_need == 0xFFFFFFFFu) return FALSE;
+        if (!calc_need(&out_need)) return FALSE;
         if (dwBufLen < out_need) {
             total = out_need;
             more_data = true;
         } else {
             DWORD blk = sym_block_bytes(k->algid);
-            size_t total_in = k->enc_buffered + (size_t)in_len;
+            uint64_t total_in = (uint64_t)k->enc_buffered + (uint64_t)in_len;
             size_t buf_sz = 0;
             if (!tt::checked_add((size_t)out_need, (size_t)blk + 16u, &buf_sz)) return fail(NTE_BAD_LEN_);
             if (!out.alloc(buf_sz)) return fail(NTE_NO_MEMORY_);
@@ -1884,18 +1900,22 @@ static WINAPI BOOL tt_CPEncrypt(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR hHash
             /* Optional hash before encryption (only after cipher init succeeds so hHash stays clean on error) */
             if (h && in_len > 0 && !hash_update(*h, in_buf.p, in_len)) return fail_ossl(NTE_FAIL_);
 
-            int len1 = 0, len2 = 0;
+            size_t len1 = 0;
+            int len2 = 0;
             bool ok = true;
-            if (in_len > 0) ok = EVP_EncryptUpdate(k->enc_ctx, out.p, &len1, in_buf.p, (int)in_len) == 1;
+            if (in_len > 0) ok = evp_cipher_update_chunked(k->enc_ctx, true, out.p, buf_sz, &len1, in_buf.p, in_len);
             if (ok && Final) {
-                ok = EVP_EncryptFinal_ex(k->enc_ctx, out.p + len1, &len2) == 1;
+                ok = EVP_EncryptFinal_ex(k->enc_ctx, out.p + len1, &len2) == 1 &&
+                     len2 >= 0 && (size_t)len2 <= buf_sz - len1;
                 k->enc_active = false;
                 k->enc_buffered = 0;
             } else if (ok) {
-                k->enc_buffered = blk ? (total_in % blk) : 0;
+                k->enc_buffered = blk ? (size_t)(total_in % blk) : 0;
             }
             if (!ok) return fail_ossl(NTE_FAIL_);
-            total = (DWORD)(len1 + len2);
+            size_t total_sz = len1 + (size_t)len2;
+            if (total_sz > (size_t)UINT32_MAX) return fail(NTE_BAD_LEN_);
+            total = (DWORD)total_sz;
             if (total > dwBufLen) more_data = true;
         }
     }
@@ -1927,7 +1947,6 @@ static WINAPI BOOL tt_CPDecrypt(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR hHash
 
     DWORD in_len = 0;
     if (!tt_peek_copy(&in_len, pdwDataLen, sizeof(DWORD))) return fail(ERROR_INVALID_PARAMETER);
-    if (in_len > 0x3FFFFFFFu) return fail(NTE_BAD_LEN_);
     if (in_len > 0 && !tt_mem_writable(pbData, in_len)) return fail(ERROR_INVALID_PARAMETER);
 
     WipedBuf in_buf;
@@ -1983,15 +2002,17 @@ static WINAPI BOOL tt_CPDecrypt(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR hHash
             k->dec_active = true;
         }
 
-        int len1 = 0, len2 = 0;
+        size_t len1 = 0;
+        int len2 = 0;
         bool ok = true;
-        if (in_len > 0) ok = EVP_DecryptUpdate(k->dec_ctx, out.p, &len1, in_buf.p, (int)in_len) == 1;
+        if (in_len > 0) ok = evp_cipher_update_chunked(k->dec_ctx, false, out.p, buf_sz, &len1, in_buf.p, in_len);
         if (ok && Final) {
-            ok = EVP_DecryptFinal_ex(k->dec_ctx, out.p + len1, &len2) == 1;
+            ok = EVP_DecryptFinal_ex(k->dec_ctx, out.p + len1, &len2) == 1 &&
+                 len2 >= 0 && (size_t)len2 <= buf_sz - len1;
             k->dec_active = false;
         }
-        if (!ok || (DWORD)(len1 + len2) > in_len) return fail_ossl(NTE_BAD_DATA_);
-        total = (DWORD)(len1 + len2);
+        if (!ok || len1 + (size_t)len2 > (size_t)in_len) return fail_ossl(NTE_BAD_DATA_);
+        total = (DWORD)(len1 + (size_t)len2);
         if (Final && blk > 0 && k->padding != 0) {
             if (total < blk) return fail(NTE_BAD_DATA_);
             BYTE pad = out.p[total - 1];

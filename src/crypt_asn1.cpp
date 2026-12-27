@@ -2533,7 +2533,7 @@ static WINAPI BOOL tt_CryptDecodeObjectEx(DWORD enc, const char *type, const BYT
     if (!n || (!d && !(cd->id >= 2 && cd->id <= 4))) { if (len) *len = 0; return fail(E_ASN1_EOD); }
     if (!d || !tt_mem_readable(d, n)) { if (len) *len = 0; return fail(E_ACCESS_VIOLATION); }
     /* Snapshot guest input bytes before pass 1 when NOCOPY is clear so pass 2 cannot diverge on concurrent mutation. */
-    BYTE stack_snap[4096];
+    BYTE stack_snap[2048];
     std::unique_ptr<BYTE[]> heap_snap;
     const BYTE *src = d;
     if (!(flags & 1 /* CRYPT_DECODE_NOCOPY_FLAG */)) {
@@ -3656,27 +3656,46 @@ static WINAPI BOOL tt_CryptInstallOIDFunctionAddress(HMODULE mod, DWORD enc, con
 {
     size_t nlen = 0;
     if (!name || !tt_safe_strnlen(name, 1, 512, &nlen) || nlen == 0 || nlen >= 512) return fail(E_INVALIDARG_);
-    if (n && (!entries || n > 4096 || !tt_mem_readable(entries, (size_t)n * sizeof(OID_FUNC_ENTRY_)))) return fail(E_INVALIDARG_);
+    size_t entries_bytes = 0;
+    if (n && (!entries || !tt::checked_mul((size_t)n, sizeof(OID_FUNC_ENTRY_), &entries_bytes) ||
+              !tt_mem_readable(entries, entries_bytes)))
+        return fail(E_INVALIDARG_);
     std::vector<oid_func> staged;
-    staged.reserve(n);
+    if (n) {
+        size_t staged_bytes = 0;
+        if (!tt::checked_mul((size_t)n, sizeof(oid_func), &staged_bytes) || !tt::try_alloc_probe(staged_bytes))
+            return fail(ERROR_NOT_ENOUGH_MEMORY);
+        staged.reserve(n);
+    }
     for (DWORD i = 0; i < n; i++) {
+        OID_FUNC_ENTRY_ ent{};
+        if (!tt_peek_copy(&ent, entries + i, sizeof ent)) return fail(E_INVALIDARG_);
         oid_func f{};
-        f.enc = enc; f.fn = entries[i].pvFuncAddr; f.id = 0; f.mod = mod;
-        if ((uintptr_t)entries[i].pszOID >> 16) {
+        f.enc = enc; f.fn = ent.pvFuncAddr; f.id = 0; f.mod = mod;
+        if ((uintptr_t)ent.pszOID >> 16) {
             size_t olen = 0;
-            if (!tt_safe_strnlen(entries[i].pszOID, 1, 512, &olen) || olen >= 512) return fail(E_INVALIDARG_);
-            f.oid.assign(entries[i].pszOID, olen);
+            if (!tt_safe_strnlen(ent.pszOID, 1, 512, &olen) || olen >= 512) return fail(E_INVALIDARG_);
+            f.oid.assign(ent.pszOID, olen);
         } else {
-            f.id = (uintptr_t)entries[i].pszOID;
+            f.id = (uintptr_t)ent.pszOID;
         }
         staged.push_back(std::move(f));
     }
     oid_set *s = find_set(name, true);
     if (!s) return fail(ERROR_NOT_ENOUGH_MEMORY);
+    if (flags & 1 /* CRYPT_INSTALL_OID_FUNC_BEFORE_FLAG */) std::reverse(staged.begin(), staged.end());
     tt::ScopedWrLock l(oid_lock);
-    for (auto &f : staged) {
-        if (flags & 1 /* CRYPT_INSTALL_OID_FUNC_BEFORE_FLAG */) s->funcs.insert(s->funcs.begin(), std::move(f));
-        else s->funcs.push_back(std::move(f));
+    if (!staged.empty()) {
+        size_t new_cnt = 0, new_bytes = 0;
+        if (!tt::checked_add(s->funcs.size(), staged.size(), &new_cnt) ||
+            !tt::checked_mul(new_cnt, sizeof(oid_func), &new_bytes))
+            return fail(ERROR_NOT_ENOUGH_MEMORY);
+        if (new_cnt > s->funcs.capacity()) {
+            if (!tt::try_alloc_probe(new_bytes)) return fail(ERROR_NOT_ENOUGH_MEMORY);
+            s->funcs.reserve(new_cnt);
+        }
+        auto pos = (flags & 1 /* CRYPT_INSTALL_OID_FUNC_BEFORE_FLAG */) ? s->funcs.begin() : s->funcs.end();
+        s->funcs.insert(pos, std::make_move_iterator(staged.begin()), std::make_move_iterator(staged.end()));
     }
     return TRUE;
 }

@@ -408,12 +408,25 @@ static void log_write(bool raw, const char *text)
 }
 void Package::log(const char *fmt, ...)
 {
-    char b[4096];
-    va_list a;
+    char sb[1024];
+    std::unique_ptr<char[]> hb;
+    const char *msg = sb;
+    va_list a, a2;
     va_start(a, fmt);
-    vsnprintf(b, sizeof b, fmt, a);
+    va_copy(a2, a);
+    int need = vsnprintf(sb, sizeof sb, fmt, a);
     va_end(a);
-    TT_TRACE("msi: %s\n", b);
+    if (need >= (int)sizeof sb) {
+        hb.reset(new (std::nothrow) char[(size_t)need + 1u]);
+        if (hb) {
+            vsnprintf(hb.get(), (size_t)need + 1u, fmt, a2);
+            msg = hb.get();
+        }
+    } else if (need < 0) {
+        sb[0] = '\0';
+    }
+    va_end(a2);
+    TT_TRACE("msi: %s\n", msg);
     std::string path;
     uint32_t gen;
     {
@@ -430,7 +443,7 @@ void Package::log(const char *fmt, ...)
             /* Stale ui.log_gen snapshot: keep newer log_file state intact */
             if (log_file.fp) {
                 struct tm tm = msi_now_local();
-                fprintf(log_file.fp, "MSI (s) [%02d:%02d:%02d]: %s\n", tm.tm_hour, tm.tm_min, tm.tm_sec, b);
+                fprintf(log_file.fp, "MSI (s) [%02d:%02d:%02d]: %s\n", tm.tm_hour, tm.tm_min, tm.tm_sec, msg);
                 fflush(log_file.fp);
             }
             return;
@@ -483,7 +496,7 @@ void Package::log(const char *fmt, ...)
         }
         if (log_file.fp) {
             struct tm tm = msi_now_local();
-            fprintf(log_file.fp, "MSI (s) [%02d:%02d:%02d]: %s\n", tm.tm_hour, tm.tm_min, tm.tm_sec, b);
+            fprintf(log_file.fp, "MSI (s) [%02d:%02d:%02d]: %s\n", tm.tm_hour, tm.tm_min, tm.tm_sec, msg);
             /* every line out now: the frame lines (log_write), nested runs and custom actions write the file
              * through their own streams, and programs read the log while the package is open */
             fflush(log_file.fp);
@@ -3251,7 +3264,7 @@ static UINT act_ini(Package *p, bool remove)
         if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return; }
         { int fl = fcntl(fd, F_GETFL); if (fl >= 0 && (fl & O_NONBLOCK)) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK); }
         if (st.st_size == 0) { close(fd); unlink(up.c_str()); return; }
-        char buf[4096];
+        char buf[2048];
         bool any_nonws = false;
         for (;;) {
             ssize_t r;

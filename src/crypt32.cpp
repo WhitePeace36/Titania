@@ -1338,7 +1338,7 @@ bool read_unix(const std::string &path, tt::TryBuf &out, bool regular_only)
     if (!S_ISREG(st.st_mode)) { close(fd); errno = ENXIO; return false; }
     if (st.st_size < 0) { close(fd); errno = EINVAL; return false; }
     { int fl = fcntl(fd, F_GETFL); if (fl >= 0 && (fl & O_NONBLOCK)) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK); }
-    BYTE buf[4096];
+    BYTE buf[2048];
     for (;;) {
         ssize_t r = read(fd, buf, sizeof buf);
         if (r < 0) {
@@ -1367,7 +1367,7 @@ typedef BOOL (WINAPI *handle_t)(HANDLE);
 [[nodiscard]] DWORD read_handle(HANDLE h, tt::TryBuf &out)
 {
     out = tt::TryBuf{};
-    BYTE buf[4096];
+    BYTE buf[2048];
     DWORD got = 0;
     for (;;) {
         if (!api<rw_t>("kernel32", "ReadFile")(h, buf, sizeof buf, &got, nullptr)) {

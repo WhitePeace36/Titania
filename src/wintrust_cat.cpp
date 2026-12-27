@@ -660,9 +660,10 @@ bool catroot_paths(const GUID_ &sub, std::string &unix_dir, std::string &win_dir
 {
     std::string g = guid_to_braced_upper(sub);
     win_dir = "C:\\Windows\\System32\\CatRoot\\" + g;
-    char base[4096];
+    std::unique_ptr<char[]> base(new (std::nothrow) char[4096]);
+    if (!base) return false;
     std::string rel = "drive_c/windows/system32/CatRoot/" + g;
-    const char *dir = tt_prefix_path(base, sizeof base, nullptr, rel.c_str());
+    const char *dir = tt_prefix_path(base.get(), 4096, nullptr, rel.c_str());
     if (!dir || !*dir) return false;
     unix_dir = dir;
     return true;
@@ -670,10 +671,11 @@ bool catroot_paths(const GUID_ &sub, std::string &unix_dir, std::string &win_dir
 void ensure_catroot_dirs(const GUID_ &sub)
 {
     std::string g = guid_to_braced_upper(sub);
-    char base[4096];
-    const char *d1 = tt_prefix_path(base, sizeof base, nullptr, ("drive_c/windows/system32/CatRoot/" + g).c_str());
+    std::unique_ptr<char[]> base(new (std::nothrow) char[4096]);
+    if (!base) return;
+    const char *d1 = tt_prefix_path(base.get(), 4096, nullptr, ("drive_c/windows/system32/CatRoot/" + g).c_str());
     if (d1 && *d1) ensure_dir_unix_nofollow(d1, 0755);
-    const char *d2 = tt_prefix_path(base, sizeof base, nullptr, ("drive_c/windows/system32/CatRoot2/" + g).c_str());
+    const char *d2 = tt_prefix_path(base.get(), 4096, nullptr, ("drive_c/windows/system32/CatRoot2/" + g).c_str());
     if (d2 && *d2) ensure_dir_unix_nofollow(d2, 0755);
 }
 

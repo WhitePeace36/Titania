@@ -831,15 +831,16 @@ std::unordered_map<std::string, DbLockCounts> g_db_locks;
 std::string canonical_db_key(const std::string &unix_path)
 {
     std::string key;
-    char resolved[PATH_MAX];
-    if (realpath(unix_path.c_str(), resolved)) {
+    if (char *resolved = realpath(unix_path.c_str(), nullptr)) {
         key = resolved;
+        free(resolved);
     } else {
         size_t slash = unix_path.rfind('/');
         std::string dir = (slash == std::string::npos) ? "." : (slash == 0 ? "/" : unix_path.substr(0, slash));
         std::string base = (slash == std::string::npos) ? unix_path : unix_path.substr(slash + 1);
-        if (realpath(dir.c_str(), resolved)) {
+        if (char *resolved = realpath(dir.c_str(), nullptr)) {
             key = resolved;
+            free(resolved);
             if (!key.empty() && key.back() != '/') key += '/';
             key += base;
         } else {

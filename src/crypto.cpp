@@ -2706,7 +2706,7 @@ NTSTATUS_ mem_crypt_run(void *memory, ULONG length, ULONG flags, bool enc)
               EVP_CIPHER_CTX_set_padding(ctx, 0) == 1;
     OPENSSL_cleanse(&k, sizeof k);
     BYTE *p = (BYTE *)memory;
-    BYTE buf[4096];   /* a multiple of both block sizes: CBC chains across chunks */
+    BYTE buf[2048];   /* a multiple of both block sizes: CBC chains across chunks */
     ULONG off = 0;
     while (ok && off < length) {
         ULONG chunk = length - off;
@@ -3056,7 +3056,7 @@ static WINAPI NTSTATUS_ tt_BCryptProcessMultiOperations(void *hHash, ULONG opTyp
 
     const ULONG count = cbOperations / (ULONG)sizeof(BCRYPT_MULTI_HASH_OPERATION_);
     const auto *ops_guest = (const BCRYPT_MULTI_HASH_OPERATION_ *)pOperations;
-    BYTE chunk[4096];
+    BYTE chunk[2048];
     struct WipeChunk { BYTE *p; size_t n; ~WipeChunk() { explicit_bzero(p, n); } } wipe{ chunk, sizeof chunk };
     for (ULONG i = 0; i < count; i++) {
         BCRYPT_MULTI_HASH_OPERATION_ op{};

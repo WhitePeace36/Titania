@@ -5214,7 +5214,7 @@ static WINAPI SECURITY_STATUS tt_SslGetServerIdentity(const BYTE *ClientHello, D
         return SEC_E_INVALID_TOKEN;
     }
     if (snap_len > ClientHelloSize) return SEC_E_INCOMPLETE_MESSAGE;
-    BYTE stack_buf[4096];
+    BYTE stack_buf[2048];
     std::unique_ptr<BYTE[]> heap_buf;
     BYTE *buf = stack_buf;
     if (snap_len > sizeof stack_buf) {

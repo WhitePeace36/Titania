@@ -17046,3 +17046,14 @@ src/wmi.cpp                          ^test_s125_w3b_s4a_1440\b
 src/wbemdisp.cpp                     ^test_s125_w3b_s4a_1440\b
 src/jsproxy.cpp                      ^test_s125_w3b_s4a_1440\b
 tests/test_s125_w3b_s4a_1440.c       ^test_s125_w3b_s4a_1440\b
+# Bug Hunt 20 Slice 5 Crypto/MSI P2 (H20-S5-22..30)
+src/crypt32.cpp                      ^test_h20_s5_sec_p2_1440\b
+src/crypt_asn1.cpp                   ^test_h20_s5_sec_p2_1440\b
+src/crypt_sip.cpp                    ^test_h20_s5_sec_p2_1440\b
+src/crypto.cpp                       ^test_h20_s5_sec_p2_1440\b
+src/wintrust_cat.cpp                 ^test_h20_s5_sec_p2_1440\b
+src/schannel.cpp                     ^test_h20_s5_sec_p2_1440\b
+src/dssenh.cpp                       ^test_h20_s5_sec_p2_1440\b
+src/msi_db.cpp                       ^test_h20_s5_sec_p2_1440\b
+src/msi_package.cpp                  ^test_h20_s5_sec_p2_1440\b
+tests/test_h20_s5_sec_p2_1440.c      ^test_h20_s5_sec_p2_1440\b

@@ -795,15 +795,24 @@ static void test_h13s4_dssenh(void)
     CHECK(pDec(prov, key, 0, TRUE, 0, data, &dlen) && dlen == 22 && memcmp(data, "dssenh-h13s4-plaintext", 22) == 0,
           "CPDecrypt normal dlen=%lu err=0x%lx", (unsigned long)dlen, (unsigned long)GetLastError());
 
-    /* Oversized length rejected cleanly */
+    /* H20-S5-28 (coordinator-cleared): uncapped 1 GiB size query succeeds; genuine DWORD overflow -> NTE_BAD_LEN;
+     * short stack buffer with 1 GiB length -> ERROR_INVALID_PARAMETER */
     DWORD huge_len = 0x40000000u;
     SetLastError(0);
-    CHECK(!pEnc(prov, key, 0, TRUE, 0, data, &huge_len, 0x40000010u) && GetLastError() == (DWORD)NTE_BAD_LEN,
-          "CPEncrypt >1GiB NTE_BAD_LEN err=0x%lx", (unsigned long)GetLastError());
+    CHECK(pEnc(prov, key, 0, TRUE, 0, NULL, &huge_len, 0) && huge_len == 0x40000008u,
+          "CPEncrypt 1GiB size query sz=0x%lx err=0x%lx", (unsigned long)huge_len, (unsigned long)GetLastError());
+    huge_len = 0xFFFFFFF8u;
+    SetLastError(0);
+    CHECK(!pEnc(prov, key, 0, TRUE, 0, NULL, &huge_len, 0) && GetLastError() == (DWORD)NTE_BAD_LEN,
+          "CPEncrypt DWORD overflow NTE_BAD_LEN err=0x%lx", (unsigned long)GetLastError());
     huge_len = 0x40000000u;
     SetLastError(0);
-    CHECK(!pDec(prov, key, 0, TRUE, 0, data, &huge_len) && GetLastError() == (DWORD)NTE_BAD_LEN,
-          "CPDecrypt >1GiB NTE_BAD_LEN err=0x%lx", (unsigned long)GetLastError());
+    CHECK(!pEnc(prov, key, 0, TRUE, 0, data, &huge_len, 0x40000010u) && GetLastError() == ERROR_INVALID_PARAMETER,
+          "CPEncrypt short buf 1GiB ERROR_INVALID_PARAMETER err=0x%lx", (unsigned long)GetLastError());
+    huge_len = 0x40000000u;
+    SetLastError(0);
+    CHECK(!pDec(prov, key, 0, TRUE, 0, data, &huge_len) && GetLastError() == ERROR_INVALID_PARAMETER,
+          "CPDecrypt short buf 1GiB ERROR_INVALID_PARAMETER err=0x%lx", (unsigned long)GetLastError());
 
     /* Concurrent VirtualProtect(PAGE_NOACCESS) race on CPDecrypt & CPEncrypt -> no fatal fault / no leak / key usable */
     BYTE *page = (BYTE *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
