@@ -926,7 +926,8 @@ static void test_dwrite_number_substitution(void)
     const UINT32 ascii_cps[3]  = { '1', '2', '3' };
     const UINT32 arabic_cps[3] = { 0x0661, 0x0662, 0x0663 };
 
-    /* 1. ar-SA layout: digits must be substituted to Arabic-Indic U+0661..U+0663 */
+    /* 1. ar-SA layout: Win11 26100 (p8s3/dw_numsubst) preserves ASCII digits in IDWriteTextLayout
+     * without explicit IDWriteNumberSubstitution. */
     void *fmt_ar = NULL, *lay_ar = NULL;
     hr = ((fn_ctf_t)fv[15])(fac, L"DejaVu Sans", NULL, 400, 0, 5, 16.0f, L"ar-SA", &fmt_ar);
     CHECK(hr == S_OK && fmt_ar != NULL, "CreateTextFormat(ar-SA) hr=0x%08lx", (unsigned long)hr);
@@ -945,10 +946,10 @@ static void test_dwrite_number_substitution(void)
                 CHECK(pGgi(r.digit_face, arabic_cps, 3, g_arab) == S_OK, "GetGlyphIndices arabic");
                 CHECK(g_arab[0] != 0 && g_arab[0] != g_ascii[0],
                       "font has distinct Arabic-Indic digits (ascii=%u arab=%u)", g_ascii[0], g_arab[0]);
-                CHECK(r.got_glyphs[0] == g_arab[0] && r.got_glyphs[1] == g_arab[1] && r.got_glyphs[2] == g_arab[2],
-                      "ar-SA digits not substituted: got=(%u,%u,%u) expected arab=(%u,%u,%u) ascii=(%u,%u,%u)",
+                CHECK(r.got_glyphs[0] == g_ascii[0] && r.got_glyphs[1] == g_ascii[1] && r.got_glyphs[2] == g_ascii[2],
+                      "ar-SA layout digits should stay ASCII on Win11 26100: got=(%u,%u,%u) expected ascii=(%u,%u,%u)",
                       r.got_glyphs[0], r.got_glyphs[1], r.got_glyphs[2],
-                      g_arab[0], g_arab[1], g_arab[2], g_ascii[0], g_ascii[1], g_ascii[2]);
+                      g_ascii[0], g_ascii[1], g_ascii[2]);
                 IUnknown_Release((IUnknown *)r.digit_face);
             }
             IUnknown_Release((IUnknown *)lay_ar);
@@ -983,7 +984,7 @@ static void test_dwrite_number_substitution(void)
         IUnknown_Release((IUnknown *)fmt_en);
     }
 
-    /* 3. R1 review #4: BCP-47 tag with script subtag ("ar-Arab-SA") must match NumberSubst::zero() */
+    /* 3. BCP-47 tag with script subtag ("ar-Arab-SA") also preserves ASCII digits in IDWriteTextLayout */
     void *fmt_bcp = NULL, *lay_bcp = NULL;
     hr = ((fn_ctf_t)fv[15])(fac, L"DejaVu Sans", NULL, 400, 0, 5, 16.0f, L"ar-Arab-SA", &fmt_bcp);
     CHECK(hr == S_OK && fmt_bcp != NULL, "CreateTextFormat(ar-Arab-SA) hr=0x%08lx", (unsigned long)hr);
@@ -995,12 +996,12 @@ static void test_dwrite_number_substitution(void)
             hr = ((fn_draw_t)(*(void ***)lay_bcp)[58])(lay_bcp, NULL, &r, 0.0f, 0.0f);
             CHECK(hr == S_OK && r.digit_runs >= 1 && r.digit_face != NULL, "Draw(ar-Arab-SA)");
             if (r.digit_face) {
-                UINT16 g_arab[3] = { 0 };
+                UINT16 g_ascii[3] = { 0 };
                 fn_ggi_t pGgi = (fn_ggi_t)(*(void ***)r.digit_face)[11];
-                CHECK(pGgi(r.digit_face, arabic_cps, 3, g_arab) == S_OK &&
-                      r.got_glyphs[0] == g_arab[0] && r.got_glyphs[1] == g_arab[1] && r.got_glyphs[2] == g_arab[2],
+                CHECK(pGgi(r.digit_face, ascii_cps, 3, g_ascii) == S_OK &&
+                      r.got_glyphs[0] == g_ascii[0] && r.got_glyphs[1] == g_ascii[1] && r.got_glyphs[2] == g_ascii[2],
                       "ar-Arab-SA digits got=(%u,%u,%u) expected=(%u,%u,%u)",
-                      r.got_glyphs[0], r.got_glyphs[1], r.got_glyphs[2], g_arab[0], g_arab[1], g_arab[2]);
+                      r.got_glyphs[0], r.got_glyphs[1], r.got_glyphs[2], g_ascii[0], g_ascii[1], g_ascii[2]);
                 IUnknown_Release((IUnknown *)r.digit_face);
             }
             IUnknown_Release((IUnknown *)lay_bcp);

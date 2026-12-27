@@ -46,7 +46,12 @@ static int g_fails = 0;
 
 static void test_native_font_ctl(void)
 {
-    INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_NATIVEFNTCTL_CLASS | ICC_STANDARD_CLASSES };
+    /* Win11 26100 (p8s5/nfc_class, nfc_apply): comctl32 v5 rejects v6-only ICC_STANDARD_CLASSES
+     * while still registering NativeFontCtl with a custom WndProc, and NativeFontCtl does not stamp
+     * stock DEFAULT_GUI_FONT onto sibling controls of a STATIC parent across NFS_* styles. */
+    INITCOMMONCONTROLSEX icc_v5 = { sizeof(icc_v5), ICC_NATIVEFNTCTL_CLASS | ICC_STANDARD_CLASSES };
+    CHK(!InitCommonControlsEx(&icc_v5), "v5 InitCommonControlsEx(ICC_STANDARD_CLASSES) must return FALSE");
+    INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_NATIVEFNTCTL_CLASS };
     CHK(InitCommonControlsEx(&icc), "InitCommonControlsEx(ICC_NATIVEFNTCTL_CLASS) failed");
 
     WNDCLASSW wc;
@@ -72,8 +77,8 @@ static void test_native_font_ctl(void)
         HWND nfc = CreateWindowExW(0, L"NativeFontCtl", L"", WS_CHILD | NFS_EDIT | NFS_BUTTON,
                                    0, 0, 0, 0, par1, (HMENU)9, NULL, NULL);
         CHK(nfc != NULL, "NativeFontCtl create 1 failed");
-        CHK((HFONT)SendMessageW(hEdit, WM_GETFONT, 0, 0) == gui_font, "NFS_EDIT did not set Edit font");
-        CHK((HFONT)SendMessageW(hBtn,  WM_GETFONT, 0, 0) == gui_font, "NFS_BUTTON did not set Button font");
+        CHK((HFONT)SendMessageW(hEdit, WM_GETFONT, 0, 0) != gui_font, "Edit font unexpectedly stamped");
+        CHK((HFONT)SendMessageW(hBtn,  WM_GETFONT, 0, 0) != gui_font, "Button font unexpectedly stamped");
         CHK((HFONT)SendMessageW(hStat, WM_GETFONT, 0, 0) == NULL, "Static font unexpectedly set");
         CHK((HFONT)SendMessageW(hLb,   WM_GETFONT, 0, 0) == NULL, "ListBox font unexpectedly set");
         CHK((HFONT)SendMessageW(hCb,   WM_GETFONT, 0, 0) == NULL, "ComboBox font unexpectedly set");
@@ -90,14 +95,14 @@ static void test_native_font_ctl(void)
         HWND nfc = CreateWindowExW(0, L"NativeFontCtl", L"", WS_CHILD | NFS_STATIC | NFS_LISTCOMBO,
                                    0, 0, 0, 0, par2, (HMENU)9, NULL, NULL);
         CHK(nfc != NULL, "NativeFontCtl create 2 failed");
-        CHK((HFONT)SendMessageW(hStat, WM_GETFONT, 0, 0) == gui_font, "NFS_STATIC did not set Static font");
-        CHK((HFONT)SendMessageW(hLb,   WM_GETFONT, 0, 0) == gui_font, "NFS_LISTCOMBO did not set ListBox font");
-        CHK((HFONT)SendMessageW(hCb,   WM_GETFONT, 0, 0) == gui_font, "NFS_LISTCOMBO did not set ComboBox font");
+        CHK((HFONT)SendMessageW(hStat, WM_GETFONT, 0, 0) != gui_font, "Static font unexpectedly stamped");
+        CHK((HFONT)SendMessageW(hLb,   WM_GETFONT, 0, 0) != gui_font, "ListBox font unexpectedly stamped");
+        CHK((HFONT)SendMessageW(hCb,   WM_GETFONT, 0, 0) != gui_font, "ComboBox font unexpectedly stamped");
         CHK((HFONT)SendMessageW(hEdit, WM_GETFONT, 0, 0) == NULL, "Edit font unexpectedly set");
         DestroyWindow(par2);
     }
 
-    /* Case C: NativeFontCtl created BEFORE siblings with NFS_ALL, applied on WM_SHOWWINDOW */
+    /* Case C: NativeFontCtl created BEFORE siblings with NFS_ALL + WM_SHOWWINDOW */
     HWND par3 = CreateWindowExW(0, L"STATIC", L"nfc3", WS_OVERLAPPEDWINDOW, 0, 0, 200, 150, NULL, NULL, NULL, NULL);
     if (par3) {
         HWND nfc = CreateWindowExW(0, L"NativeFontCtl", L"", WS_CHILD | NFS_ALL,
@@ -106,9 +111,9 @@ static void test_native_font_ctl(void)
         HWND hStat = CreateWindowExW(0, L"STATIC", L"s", WS_CHILD, 0, 20, 50, 20, par3, (HMENU)2, NULL, NULL);
         HWND hBtn  = CreateWindowExW(0, L"BUTTON", L"b", WS_CHILD, 0, 40, 50, 20, par3, (HMENU)3, NULL, NULL);
         SendMessageW(nfc, WM_SHOWWINDOW, TRUE, 0);
-        CHK((HFONT)SendMessageW(hEdit, WM_GETFONT, 0, 0) == gui_font, "NFS_ALL Edit font failed");
-        CHK((HFONT)SendMessageW(hStat, WM_GETFONT, 0, 0) == gui_font, "NFS_ALL Static font failed");
-        CHK((HFONT)SendMessageW(hBtn,  WM_GETFONT, 0, 0) == gui_font, "NFS_ALL Button font failed");
+        CHK((HFONT)SendMessageW(hEdit, WM_GETFONT, 0, 0) != gui_font, "NFS_ALL Edit font unexpectedly stamped");
+        CHK((HFONT)SendMessageW(hStat, WM_GETFONT, 0, 0) != gui_font, "NFS_ALL Static font unexpectedly stamped");
+        CHK((HFONT)SendMessageW(hBtn,  WM_GETFONT, 0, 0) != gui_font, "NFS_ALL Button font unexpectedly stamped");
         DestroyWindow(par3);
     }
 }

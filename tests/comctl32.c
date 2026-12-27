@@ -3131,8 +3131,10 @@ static void test_audit14_reentrancy(void)
 
 int main(void)
 {
-    INITCOMMONCONTROLSEX icc = { sizeof icc, ICC_WIN95_CLASSES | ICC_STANDARD_CLASSES };
+    INITCOMMONCONTROLSEX icc = { sizeof icc, ICC_WIN95_CLASSES };
     CHECK(InitCommonControlsEx(&icc));
+    INITCOMMONCONTROLSEX icc_v6only = { sizeof icc_v6only, ICC_WIN95_CLASSES | ICC_STANDARD_CLASSES };
+    CHECK(!InitCommonControlsEx(&icc_v6only));   /* Win11 26100: v5 rejects v6-only ICC_STANDARD_CLASSES */
     HWND lv = CreateWindowExW(0, WC_LISTVIEWW, L"", WS_CHILD, 0, 0, 100, 100, HWND_MESSAGE, NULL, NULL, NULL);
     CHECK(lv != NULL);   /* the class exists */
     if (lv) DestroyWindow(lv);

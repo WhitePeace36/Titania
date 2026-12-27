@@ -1754,54 +1754,6 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
         return true;
     }
 
-    static bool dw_gunzip(const uint8_t *src, size_t srclen, std::vector<uint8_t> &out)
-    {
-        z_stream zs = {};
-        if (inflateInit2(&zs, 16 + MAX_WBITS) != Z_OK) return false;
-        zs.next_in = const_cast<Bytef *>(src);
-        zs.avail_in = (uInt)std::min<size_t>(srclen, UINT_MAX);
-        size_t in_pos = zs.avail_in;
-        uint8_t tmp[2048];
-        out.clear();
-        int ret = Z_OK;
-        while (ret != Z_STREAM_END) {
-            if (zs.avail_in == 0 && in_pos < srclen) {
-                size_t rem = srclen - in_pos;
-                zs.next_in = const_cast<Bytef *>(src + in_pos);
-                zs.avail_in = (uInt)std::min<size_t>(rem, UINT_MAX);
-                in_pos += zs.avail_in;
-            }
-            zs.next_out = tmp;
-            zs.avail_out = sizeof(tmp);
-            ret = inflate(&zs, Z_NO_FLUSH);
-            if (ret != Z_OK && ret != Z_STREAM_END) { inflateEnd(&zs); out.clear(); return false; }
-            size_t have = sizeof(tmp) - zs.avail_out;
-            if (have > 0) {
-                size_t next_sz = 0;
-                if (!tt::checked_add(out.size(), have, &next_sz) || next_sz > out.max_size()) { inflateEnd(&zs); out.clear(); return false; }
-                if (next_sz > out.capacity()) {
-                    size_t cap = out.capacity() ? out.capacity() : 4096u;
-                    while (cap < next_sz) {
-                        if (__builtin_mul_overflow(cap, (size_t)2, &cap) || cap > out.max_size()) { cap = next_sz; break; }
-                    }
-                    if (!tt::try_alloc_probe(cap)) {
-                        cap = next_sz;
-                        if (!tt::try_alloc_probe(cap)) { inflateEnd(&zs); out.clear(); return false; }
-                    }
-                    out.reserve(cap);
-                }
-                out.insert(out.end(), tmp, tmp + have);
-            }
-            if (ret == Z_OK && zs.avail_in == 0 && in_pos >= srclen && have == 0) {
-                inflateEnd(&zs);
-                out.clear();
-                return false;
-            }
-        }
-        inflateEnd(&zs);
-        return !out.empty();
-    }
-
     static bool dw_svg_glyph(FT_Face face, UINT16 glyph, std::vector<uint8_t> *out_bytes, UINT32 *out_uid)
     {
         std::vector<uint8_t> tbl;
@@ -1819,13 +1771,10 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
             uint64_t abs_off = (uint64_t)list_off + (uint64_t)doff;
             if (dlen == 0 || abs_off > tbl.size() || (uint64_t)dlen > tbl.size() - abs_off) return false;
             if (!out_bytes) return true;
+            /* Win11 26100 (p8s3/dw_glyph_data): return raw SVG table slice (including gzip 0x1F 0x8B). */
             const uint8_t *doc = tbl.data() + abs_off;
-            if (dlen >= 2 && doc[0] == 0x1F && doc[1] == 0x8B) {
-                if (!dw_gunzip(doc, dlen, *out_bytes)) return false;
-            } else {
-                if ((size_t)dlen > out_bytes->max_size() || !tt::try_alloc_probe(dlen)) return false;
-                out_bytes->assign(doc, doc + dlen);
-            }
+            if ((size_t)dlen > out_bytes->max_size() || !tt::try_alloc_probe(dlen)) return false;
+            out_bytes->assign(doc, doc + dlen);
             if (out_uid) *out_uid = (UINT32)i + 1u;
             return true;
         }
@@ -2066,9 +2015,9 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
             return E_POINTER;
         }
         *formats = DWRITE_GLYPH_IMAGE_FORMATS_NONE_;
-        if (ppem_first > ppem_last) return S_OK;
-        /* Win11 26100 (S139-RP-01): 4-arg GetGlyphImageFormats reports only image/color glyph formats
-         * (COLR/SVG/PNG/JPEG/TIFF/BGRA), returning NONE (0) for monochrome TrueType/CFF outline glyphs. */
+        /* Win11 26100 (S139-RP-01, p8s3/dw_glyph_fmts): 4-arg GetGlyphImageFormats reports only image/color glyph
+         * formats (COLR/SVG/PNG/JPEG/TIFF/BGRA), returning NONE (0) for monochrome TrueType/CFF outline glyphs.
+         * Vector formats (COLR/SVG) are ppem-independent; inverted ppem ranges only skip bitmap strikes. */
         int fmts = (int)dwrite_glyph_image_formats(data.get(), glyph) &
                    ~(DWRITE_GLYPH_IMAGE_FORMATS_TRUETYPE_ | DWRITE_GLYPH_IMAGE_FORMATS_CFF_);
         {
@@ -2076,8 +2025,10 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
             if (glyph < (UINT32)data->face->num_glyphs) {
                 if (dw_svg_glyph(data->face, glyph, nullptr, nullptr))
                     fmts |= DWRITE_GLYPH_IMAGE_FORMATS_SVG_;
-                dw_sbix_glyph(data->face, glyph, ppem_first, ppem_last, 0, nullptr, nullptr, &fmts);
-                dw_cbdt_glyph(data->face, glyph, ppem_first, ppem_last, 0, nullptr, nullptr, &fmts);
+                if (ppem_first <= ppem_last) {
+                    dw_sbix_glyph(data->face, glyph, ppem_first, ppem_last, 0, nullptr, nullptr, &fmts);
+                    dw_cbdt_glyph(data->face, glyph, ppem_first, ppem_last, 0, nullptr, nullptr, &fmts);
+                }
             }
         }
         *formats = (DWRITE_GLYPH_IMAGE_FORMATS_)fmts;

@@ -900,13 +900,14 @@ static void test_dwrite_glyph_image_data(void)
         CHECK(get_fmts(ff4, 1, 0, 0xFFFFFFFFu, &fmts) == S_OK, "GetGlyphImageFormats(1)");
         CHECK((fmts & 0x08) && (fmts & 0x10) && !(fmts & 0x03),
               "glyph 1 formats 0x%x should include SVG|PNG without TRUETYPE/CFF", fmts);
-        /* S139-OPEN-1: monochrome glyph 0 and inverted ppem range return S_OK + 0 */
+        /* Win11 26100 (p8s3/dw_glyph_fmts): monochrome glyph 0 returns 0; inverted ppem skips bitmap
+         * strikes (sbix/CBDT) while still reporting ppem-independent vector formats (SVG = 0x08). */
         fmts = 0xFF;
         CHECK(get_fmts(ff4, 0, 8, 64, &fmts) == S_OK && fmts == 0,
               "GetGlyphImageFormats(mono glyph 0) got 0x%x (want 0)", fmts);
         fmts = 0xFF;
-        CHECK(get_fmts(ff4, 1, 64, 8, &fmts) == S_OK && fmts == 0,
-              "GetGlyphImageFormats(inverted ppem) got 0x%x (want 0)", fmts);
+        CHECK(get_fmts(ff4, 1, 64, 8, &fmts) == S_OK && fmts == 0x08,
+              "GetGlyphImageFormats(inverted ppem) got 0x%x (want 0x08 SVG)", fmts);
 
         /* SVG raw */
         DW_GLYPH_IMG_DATA_L d = {0};
@@ -919,14 +920,21 @@ static void test_dwrite_glyph_image_data(void)
             CHECK(memcmp(d.imageData, svg1, strlen(svg1)) == 0, "SVG raw payload mismatch");
         rel_img(ff4, ctx);
 
-        /* SVG gzip */
+        /* SVG gzip: Win11 26100 (p8s3/dw_glyph_data) returns raw SVG table slice without gunzipping */
+        uint8_t expect_gz[sizeof(k_svg2_gz)];
+        memcpy(expect_gz, k_svg2_gz, sizeof(expect_gz));
+        uint32_t expect_crc = calc_crc32((const uint8_t *)svg2, strlen(svg2));
+        expect_gz[sizeof(expect_gz) - 8] = (uint8_t)(expect_crc);
+        expect_gz[sizeof(expect_gz) - 7] = (uint8_t)(expect_crc >> 8);
+        expect_gz[sizeof(expect_gz) - 6] = (uint8_t)(expect_crc >> 16);
+        expect_gz[sizeof(expect_gz) - 5] = (uint8_t)(expect_crc >> 24);
         memset(&d, 0, sizeof(d)); ctx = NULL;
         hr = get_img(ff4, 2, 64, 0x08 /* SVG */, &d, &ctx);
-        CHECK(hr == S_OK && d.imageData != NULL && d.imageDataSize == strlen(svg2) && ctx != NULL,
+        CHECK(hr == S_OK && d.imageData != NULL && d.imageDataSize == sizeof(expect_gz) && ctx != NULL,
               "GetGlyphImageData(SVG gz): hr=0x%08lx ptr=%p sz=%u ctx=%p",
               (unsigned long)hr, d.imageData, d.imageDataSize, ctx);
-        if (d.imageData && d.imageDataSize == strlen(svg2))
-            CHECK(memcmp(d.imageData, svg2, strlen(svg2)) == 0, "SVG gz payload mismatch");
+        if (d.imageData && d.imageDataSize == sizeof(expect_gz))
+            CHECK(memcmp(d.imageData, expect_gz, sizeof(expect_gz)) == 0, "SVG gz raw payload mismatch");
         rel_img(ff4, ctx);
 
         /* sbix PNG */

@@ -41,8 +41,6 @@
 #include <string>
 #include <algorithm>
 #include <unicode/ubrk.h>
-#include <unicode/uloc.h>
-#include <unicode/unumsys.h>
 
 TT_GUID(IID_IDWriteTextFormat, 0x9c906818, 0x31d7, 0x4fd3, 0xa1, 0x51, 0x7c, 0x5e, 0x22, 0x5d, 0xb5, 0x5a);
 TT_GUID(IID_IDWriteTextLayout, 0x53737037, 0x6d14, 0x410b, 0x9b, 0xfe, 0x0b, 0x18, 0x2b, 0xb7, 0x09, 0x61);
@@ -780,7 +778,6 @@ struct Run {
     UINT32 start, len;
     int props;                                /* index into the spans */
     AppPtr<IDWriteFontFace> face;
-    AppPtr<IDWriteNumberSubstitution> subst;
     DWRITE_SCRIPT_ANALYSIS_ sa;
     UINT8 level;                              /* for reordering (upright runs of vertical text: even) */
     bool rtl = false;                         /* shaped right to left */
@@ -817,43 +814,14 @@ struct Line {
     std::vector<Seg> segs;
 };
 
-/* native decimal zero digit for a locale (matching NumberSubst::zero() in dwrite_text.cpp via uloc_forLanguageTag) */
-char16_t locale_native_zero(const ws &loc_u16)
-{
-    if (loc_u16.empty()) return 0;
-    std::string tag;
-    tag.reserve(loc_u16.size());
-    for (char16_t c : loc_u16) tag.push_back(c < 0x80 ? (char)c : '?');
-    char icu[ULOC_FULLNAME_CAPACITY];
-    UErrorCode err = U_ZERO_ERROR;
-    int32_t parsed = 0;
-    uloc_forLanguageTag(tag.c_str(), icu, sizeof icu, &parsed, &err);
-    if (U_FAILURE(err) || !icu[0]) return 0;
-    std::string loc = std::string(icu) + "@numbers=native";
-    UNumberingSystem *ns = unumsys_open(loc.c_str(), &err);
-    if (U_FAILURE(err) || !ns) return 0;
-    char16_t z = 0;
-    if (!unumsys_isAlgorithmic(ns) && unumsys_getRadix(ns) == 10) {
-        UChar desc[16]; err = U_ZERO_ERROR;
-        int32_t len = unumsys_getDescription(ns, desc, 16, &err);
-        if (U_SUCCESS(err) && len >= 10 && !U16_IS_SURROGATE(desc[0]) && desc[0] != u'0') z = desc[0];
-    }
-    unumsys_close(ns);
-    return z;
-}
-
 /* the analyzer's source and sink over the layout's text */
 struct Analysis final : IDWriteTextAnalysisSource1 {
     const ws *text; UINT32 para_dir; const ws *locale; int vorient = 0;
-    const std::vector<Span> *spans = nullptr;
     WCHAR *guest_text = nullptr;
     WCHAR *guest_locale = nullptr;
     std::vector<DWRITE_SCRIPT_ANALYSIS_> script;
     std::vector<UINT8> level;
     std::vector<DWRITE_LINE_BREAKPOINT_> breaks;
-    std::vector<AppPtr<IDWriteNumberSubstitution>> span_subst;
-    std::vector<uint8_t> span_subst_init;
-    std::vector<AppPtr<IDWriteNumberSubstitution>> subst;
     std::vector<uint8_t> rtl, side, angle;   /* from AnalyzeVerticalGlyphOrientation (vertical text) */
     ~Analysis() { if (guest_text) tt_heap_free(guest_text); if (guest_locale) tt_heap_free(guest_locale); }
     void ensure_guest_buffers()
@@ -880,39 +848,12 @@ struct Analysis final : IDWriteTextAnalysisSource1 {
     HRESULT WINAPI GetLocaleName(UINT32 pos, UINT32 *n, const WCHAR **l) override { *n = (UINT32)text->size() - std::min<UINT32>(pos, (UINT32)text->size()); *l = guest_locale ? guest_locale : (const WCHAR *)locale->c_str(); return S_OK; }
     HRESULT WINAPI GetNumberSubstitution(UINT32 pos, UINT32 *n, IDWriteNumberSubstitution **s) override
     {
+        /* Win11 26100 (p8s3/dw_numsubst): IDWriteTextLayout does not auto-synthesize locale number substitution. */
         if (!n || !s || !tt_mem_writable(n, sizeof *n) || !tt_mem_writable(s, sizeof *s)) return E_INVALIDARG;
         *s = NULL;
         UINT32 tlen = text ? (UINT32)text->size() : 0;
-        IDWriteNumberSubstitution *out_s = NULL;
-        UINT32 out_n = 0;
-        if (pos < tlen) {
-            if (spans && !spans->empty()) {
-                size_t lo = 0, hi = spans->size();
-                while (lo + 1 < hi) {
-                    size_t mid = lo + (hi - lo) / 2;
-                    if ((*spans)[mid].start <= pos) lo = mid;
-                    else hi = mid;
-                }
-                UINT32 end = lo + 1 < spans->size() ? std::min((*spans)[lo + 1].start, tlen) : tlen;
-                out_n = end > pos ? end - pos : 1;
-                if (lo < span_subst_init.size() && !span_subst_init[lo]) {
-                    span_subst_init[lo] = 1;
-                    const ws &loc = (*spans)[lo].p.locale;
-                    if (!loc.empty()) {
-                        void *raw = NULL;
-                        if (dwrite_create_number_substitution(0 /* FROM_CULTURE */, (const WCHAR *)loc.c_str(), FALSE, &raw) >= 0 && raw)
-                            span_subst[lo] = AppPtr<IDWriteNumberSubstitution>(static_cast<IDWriteNumberSubstitution *>(raw));
-                    }
-                }
-                if (lo < span_subst.size() && span_subst[lo]) out_s = addref(span_subst[lo].get());
-            } else {
-                out_n = tlen - pos;
-            }
-        }
-        if (!tt_poke(n, out_n) || !tt_poke(s, out_s)) {
-            if (out_s) release(out_s);
-            return E_INVALIDARG;
-        }
+        UINT32 out_n = pos < tlen ? tlen - pos : 0;
+        if (!tt_poke(n, out_n) || !tt_poke(s, (IDWriteNumberSubstitution *)NULL)) return E_INVALIDARG;
         return S_OK;
     }
     /* the format's orientation over runs of one bidi level */
@@ -932,14 +873,7 @@ struct AnalysisSink final : IDWriteTextAnalysisSink1 {
     HRESULT WINAPI SetScriptAnalysis(UINT32 pos, UINT32 len, const DWRITE_SCRIPT_ANALYSIS_ *sa) override { for (UINT32 i = 0; i < len; i++) a->script[pos + i] = *sa; return S_OK; }
     HRESULT WINAPI SetLineBreakpoints(UINT32 pos, UINT32 len, const DWRITE_LINE_BREAKPOINT_ *bp) override { if (len && bp && pos < a->breaks.size()) memcpy(a->breaks.data() + pos, bp, std::min<size_t>(len, a->breaks.size() - pos)); return S_OK; }
     HRESULT WINAPI SetBidiLevel(UINT32 pos, UINT32 len, UINT8, UINT8 r) override { for (UINT32 i = 0; i < len; i++) a->level[pos + i] = r; return S_OK; }
-    HRESULT WINAPI SetNumberSubstitution(UINT32 pos, UINT32 len, IDWriteNumberSubstitution *s) override
-    {
-        if (!a || pos >= a->subst.size() || !len) return S_OK;
-        UINT32 end = (len > a->subst.size() - pos) ? (UINT32)a->subst.size() : pos + len;
-        AppPtr<IDWriteNumberSubstitution> held = ref(s);
-        for (UINT32 i = pos; i < end; i++) a->subst[i] = held;
-        return S_OK;
-    }
+    HRESULT WINAPI SetNumberSubstitution(UINT32, UINT32, IDWriteNumberSubstitution *) override { return S_OK; }
     HRESULT WINAPI SetGlyphOrientation(UINT32 pos, UINT32 len, int angle, UINT8 level, BOOL side, BOOL rtl) override
     {
         for (UINT32 i = pos; i < pos + len && i < a->level.size(); i++) { a->level[i] = level; a->rtl[i] = rtl != 0; a->side[i] = side != 0; a->angle[i] = (uint8_t)angle; }
@@ -1406,7 +1340,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         HRESULT hr;
         for (;;) {
             if (!r.glyphs.try_resize(max) || !r.gprops.try_resize(max)) return E_OUTOFMEMORY;
-            hr = an->GetGlyphs(s, r.len, r.face.get(), r.side, r.rtl, &r.sa, (const WCHAR *)p.locale.c_str(), r.subst.get(), nf ? &tfp : NULL, nf ? &tlen : NULL, nf,
+            hr = an->GetGlyphs(s, r.len, r.face.get(), r.side, r.rtl, &r.sa, (const WCHAR *)p.locale.c_str(), NULL, nf ? &tfp : NULL, nf ? &tlen : NULL, nf,
                                max, r.clusters.data(), tprops, r.glyphs.data(), r.gprops.data(), &count);
             if (hr != E_NOT_SUFFICIENT_BUFFER_ || max >= UINT32_MAX) break;
             max = max > UINT32_MAX / 2 ? UINT32_MAX : max * 2;
@@ -1442,7 +1376,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
                 if (UBreakIterator *bi = dwrite_char_breaks((const WCHAR *)text.data() + r.start, r.len)) { int32_t b = ubrk_preceding(bi, (int32_t)max + 1); if (b > 0) cut = (UINT32)b; }
             }
             if (!cut) cut = max - (text[r.start + max] >= 0xDC00 && text[r.start + max] < 0xE000 ? 1 : 0);   /* one huge grapheme */
-            Run tail; tail.start = r.start + cut; tail.len = r.len - cut; tail.props = r.props; tail.face = r.face; tail.subst = r.subst; tail.sa = r.sa; tail.level = r.level;
+            Run tail; tail.start = r.start + cut; tail.len = r.len - cut; tail.props = r.props; tail.face = r.face; tail.sa = r.sa; tail.level = r.level;
             tail.rtl = r.rtl; tail.side = r.side; tail.angle = r.angle; tail.em = r.em;
             L->runs[ri].len = cut;
             L->runs.insert(L->runs.begin() + (long)ri + 1, std::move(tail));
@@ -1571,9 +1505,8 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         UINT32 n = len();
         Analysis &a = wk->a; AnalysisSink sink; sink.a = &a;
         /* the analyzer's bidi takes BOTTOM_TO_TOP as RTL; a layout's bottom-to-top lines are LTR text turned (rtl_para) */
-        a.text = &text; a.para_dir = rtl_para() ? 1 : 0; a.locale = &fd.locale; a.spans = &L->spans;
+        a.text = &text; a.para_dir = rtl_para() ? 1 : 0; a.locale = &fd.locale;
         a.script.assign(n, { 0, 0 }); a.level.assign(n, rtl_para() ? 1 : 0); a.breaks.assign(n, {});
-        a.span_subst.resize(L->spans.size()); a.span_subst_init.assign(L->spans.size(), 0); a.subst.resize(n);
         IDWriteTextAnalyzer *an = NULL;
         if (FAILED(dwrite_create_text_analyzer((void **)&an)) || !an) return E_OUTOFMEMORY;
         wk->an_ref = tt::ComPtr<IDWriteTextAnalyzer>(an);
@@ -1581,7 +1514,6 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
             an->AnalyzeScript(&a, 0, n, &sink);
             an->AnalyzeBidi(&a, 0, n, &sink);
             an->AnalyzeLineBreakpoints(&a, 0, n, &sink);
-            an->AnalyzeNumberSubstitution(&a, 0, n, &sink);
         }
         a.rtl.resize(n); a.side.assign(n, 0); a.angle.assign(n, 0);
         for (UINT32 i = 0; i < n; i++) a.rtl[i] = a.level[i] & 1;
@@ -1636,14 +1568,12 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
             auto &fb_face = wk->fb_face;   /* the format fallback's last answer, good up to fb_end */
             fb_face = AppPtr<IDWriteFontFace>();
             FLOAT fb_em = 0; UINT32 fb_end = s0;
-            const char16_t span_zero = locale_native_zero(p.locale);
             for (UINT32 i = s0; i < s1;) {
                 /* the face for the character at i (marks and joiners stay with their base) */
                 UINT32 cp = cp_at(text, i);
-                UINT32 glyph_cp = (cp >= '0' && cp <= '9' && a.subst[i] && span_zero) ? (UINT32)(span_zero + (cp - '0')) : cp;
                 IDWriteFontFace *face = primary.get();
                 FLOAT em = p.size;
-                UINT16 g = face ? glyph_of(face, glyph_cp) : 0;
+                UINT16 g = face ? glyph_of(face, cp) : 0;
                 bool control = cp < 0x20 || (cp >= 0x7F && cp < 0xA0) || cp == 0x2028 || cp == 0x2029;
                 bool fallback = !g && !control && !(cp >= 0x200B && cp <= 0x200F) && !(cp >= 0xFE00 && cp <= 0xFE0F);
                 if (fallback && own_fallback && tt_probe_com_slots(own_fallback.get(), { 3 })) {   /* the format's fallback replaces the system's */
@@ -1681,19 +1611,19 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
                     }
                     if (fb_face) { face = fb_face.get(); em = fb_em; }
                 }
-                if (fallback && std::find(missing.begin(), missing.end(), glyph_cp) == missing.end()) {
+                if (fallback && std::find(missing.begin(), missing.end(), cp) == missing.end()) {
                     face = NULL;
                     for (size_t k = 0; k < mru.size(); k++) {   /* a fallback face this layout already uses */
-                        if (!same_req(*mru[k].p, p) || !glyph_of(mru[k].face.get(), glyph_cp)) continue;
+                        if (!same_req(*mru[k].p, p) || !glyph_of(mru[k].face.get(), cp)) continue;
                         face = mru[k].face.get();
                         std::rotate(mru.begin(), mru.begin() + (long)k, mru.begin() + (long)k + 1);
                         break;
                     }
                     if (!face) {
-                        IDWriteFontFace *raw_f = face_for(coll, p.family, p.weight, p.style, p.stretch, glyph_cp, p.locale);
+                        IDWriteFontFace *raw_f = face_for(coll, p.family, p.weight, p.style, p.stretch, cp, p.locale);
                         if (raw_f) {
                             tt::UnwindUndo raw_undo(raw_f, [](void *x) { release(static_cast<IDWriteFontFace *>(x)); });
-                            UINT16 fg = glyph_of(raw_f, glyph_cp);
+                            UINT16 fg = glyph_of(raw_f, cp);
                             raw_undo.end();
                             if (fg) {
                                 face = raw_f;   /* mru keeps it */
@@ -1701,9 +1631,9 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
                                 if (mru.size() > 8) mru.pop_back();
                             } else {
                                 release(raw_f);
-                                if (missing.size() < 64) missing.push_back(glyph_cp);
+                                if (missing.size() < 64) missing.push_back(cp);
                             }
-                        } else if (missing.size() < 64) missing.push_back(glyph_cp);
+                        } else if (missing.size() < 64) missing.push_back(cp);
                     }
                     if (!face) face = primary.get();
                 }
@@ -1712,14 +1642,14 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
                 Run *last = L->runs.empty() ? NULL : &L->runs.back();
                 bool same = last && last->start + last->len == i && last->props == (int)si && last->sa.script == a.script[i].script &&
                             last->sa.shapes == a.script[i].shapes && last->level == a.level[i] && last->rtl == (a.rtl[i] != 0) &&
-                            last->side == (a.side[i] != 0) && last->angle == a.angle[i] && last->subst.get() == a.subst[i].get();
+                            last->side == (a.side[i] != 0) && last->angle == a.angle[i];
                 bool joins = same && ((last->face.get() == face && last->em == em) || (control && last->face));
                 /* combining marks and joiners keep their base's face */
                 if (!joins && same && (cp == 0x200D || cp == 0x200C || (cp >= 0x300 && cp < 0x370) || (cp >= 0xFE00 && cp <= 0xFE0F)))
                     joins = true;
                 if (joins) last->len += step;
                 else {
-                    Run r; r.start = i; r.len = step; r.props = (int)si; r.face = ref(face); r.subst = a.subst[i]; r.sa = a.script[i]; r.level = a.level[i];
+                    Run r; r.start = i; r.len = step; r.props = (int)si; r.face = ref(face); r.sa = a.script[i]; r.level = a.level[i];
                     r.rtl = a.rtl[i]; r.side = a.side[i]; r.angle = a.angle[i]; r.em = em;
                     L->runs.push_back(std::move(r));
                 }
