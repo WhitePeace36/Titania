@@ -18033,3 +18033,8 @@ src/cryptnet.cpp                     ^test_s147_w1_1440\b
 src/msi_product.cpp                  ^test_s147_w1_1440\b
 src/bcryptprimitives.cpp             ^test_s147_w1_1440\b
 tests/test_s147_w1_1440.c            ^test_s147_w1_1440\b
+src/d3dkmt.cpp                       ^test_battlebit_menu_1440\b
+src/mfdxgi.cpp                       ^test_battlebit_menu_1440\b
+src/mfbuffer.cpp                     ^test_battlebit_menu_1440\b
+src/mfreader.cpp                     ^test_battlebit_menu_1440\b
+tests/test_battlebit_menu_1440.c     ^test_battlebit_menu_1440\b

@@ -40,12 +40,166 @@
 #include <new>
 
 constexpr DWORD FIRST_VIDEO = 0xFFFFFFFC, FIRST_AUDIO = 0xFFFFFFFD, ALL_STREAMS = 0xFFFFFFFE, MEDIASOURCE = 0xFFFFFFFF;
+TT_GUID(MF_SA_D3D11_SHARED, 0x7b8f32c3, 0x6d96, 0x4b89, 0x92, 0x03, 0xdd, 0x38, 0xb6, 0x14, 0x14, 0xf3);
+TT_GUID(MF_SA_D3D11_SHARED_WITHOUT_MUTEX, 0x39dbd44d, 0x2e44, 0x4931, 0xa4, 0xc8, 0x35, 0x2d, 0x3d, 0xc4, 0x21, 0x15);
+constexpr UINT D3D11_RESOURCE_MISC_SHARED_ = 0x2u;
+constexpr UINT D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX_ = 0x100u;
+constexpr HRESULT MF_E_REVERSE_UNSUPPORTED_ = (HRESULT)0xC00D36D2;
+extern HRESULT tt_mf_texture_pool_buffer_ex(TtTexturePool *p, void *device, UINT w, UINT h, UINT format, UINT bind, UINT misc,
+                                            const BYTE *data, UINT pitch, IMFMediaBuffer_ **out);
 
 namespace {
 struct StackGuid {
     GUID g;
     __attribute__((always_inline)) StackGuid(const GUID &src) : g(src) { asm volatile("" : "+m"(g)); }
     __attribute__((always_inline)) operator const GUID &() const { return g; }
+};
+
+static bool read_d3d11_shared_misc(IMFAttributes_ *a, UINT *misc_out)
+{
+    if (!a) return false;
+    UINT32 sh_nm = 0, sh = 0;
+    HRESULT hr_nm, hr_sh;
+    {
+        tt::AppCall app;
+        hr_nm = a->GetUINT32(StackGuid(MF_SA_D3D11_SHARED_WITHOUT_MUTEX), &sh_nm);
+        hr_sh = a->GetUINT32(StackGuid(MF_SA_D3D11_SHARED), &sh);
+    }
+    if (hr_nm < 0 && hr_sh < 0) return false;
+    if (hr_nm >= 0 && sh_nm) *misc_out = D3D11_RESOURCE_MISC_SHARED_;
+    else if (hr_sh >= 0 && sh) *misc_out = D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX_;
+    else *misc_out = 0;
+    return true;
+}
+
+template <class R>
+class ReaderRateControl final : public tt::Com<ReaderRateControl<R>, IMFRateControl_> {
+    R *r_;
+public:
+    explicit ReaderRateControl(R *r) : r_(r) { r_->AddRef(); }
+    ~ReaderRateControl() { r_->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        return this->qi(*piid, out, { &IID_IMFRateControl });
+    }
+    HRESULT WINAPI SetRate(BOOL thin, float rate) override
+    {
+        if (!(rate == rate)) return MF_E_UNSUPPORTED_RATE;
+        if (rate < 0.0f) return MF_E_REVERSE_UNSUPPORTED_;
+        if (rate > 16.0f) return MF_E_UNSUPPORTED_RATE;
+        tt::ScopedLock l(r_->lock_);
+        r_->thin_ = (thin != 0);
+        r_->rate_ = rate;
+        return S_OK;
+    }
+    HRESULT WINAPI GetRate(BOOL *thin, float *rate) override
+    {
+        if (!rate || !tt_mem_writable(rate, sizeof(*rate))) return E_POINTER;
+        if (thin && !tt_mem_writable(thin, sizeof(*thin))) return E_POINTER;
+        bool t = false;
+        float v = 1.0f;
+        {
+            tt::ScopedLock l(r_->lock_);
+            t = r_->thin_;
+            v = r_->rate_;
+        }
+        if (thin) *thin = t ? TRUE : FALSE;
+        *rate = v;
+        return S_OK;
+    }
+};
+
+template <class R>
+class ReaderRateSupport final : public tt::Com<ReaderRateSupport<R>, IMFRateSupport_> {
+    R *r_;
+public:
+    explicit ReaderRateSupport(R *r) : r_(r) { r_->AddRef(); }
+    ~ReaderRateSupport() { r_->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        return this->qi(*piid, out, { &IID_IMFRateSupport });
+    }
+    HRESULT WINAPI GetSlowestRate(int dir, BOOL thin, float *rate) override
+    {
+        (void)thin;
+        if (!rate || !tt_mem_writable(rate, sizeof(*rate))) return E_POINTER;
+        *rate = 0.0f;
+        return dir ? MF_E_REVERSE_UNSUPPORTED_ : S_OK;
+    }
+    HRESULT WINAPI GetFastestRate(int dir, BOOL thin, float *rate) override
+    {
+        (void)thin;
+        if (!rate || !tt_mem_writable(rate, sizeof(*rate))) return E_POINTER;
+        *rate = 0.0f;
+        if (dir) return MF_E_REVERSE_UNSUPPORTED_;
+        *rate = 16.0f;
+        return S_OK;
+    }
+    HRESULT WINAPI IsRateSupported(BOOL thin, float rate, float *nearest) override
+    {
+        (void)thin;
+        if (!(rate == rate)) {
+            if (nearest && tt_mem_writable(nearest, sizeof(*nearest))) *nearest = 1.0f;
+            return MF_E_UNSUPPORTED_RATE;
+        }
+        if (nearest && tt_mem_writable(nearest, sizeof(*nearest))) *nearest = rate < 0.0f ? 0.0f : (rate > 16.0f ? 16.0f : rate);
+        if (rate < 0.0f) return MF_E_REVERSE_UNSUPPORTED_;
+        return rate > 16.0f ? MF_E_UNSUPPORTED_RATE : S_OK;
+    }
+};
+
+template <class R>
+static HRESULT reader_rate_service(R *r, const GUID &iid_g, void **out)
+{
+    if (tt_guid_eq(iid_g, IID_IMFRateControl)) {
+        auto *rc = new (std::nothrow) ReaderRateControl<R>(r);
+        if (!rc) return E_OUTOFMEMORY;
+        *out = static_cast<IMFRateControl_ *>(rc);
+        return S_OK;
+    }
+    if (tt_guid_eq(iid_g, IID_IMFRateSupport)) {
+        auto *rs = new (std::nothrow) ReaderRateSupport<R>(r);
+        if (!rs) return E_OUTOFMEMORY;
+        *out = static_cast<IMFRateSupport_ *>(rs);
+        return S_OK;
+    }
+    return E_NOINTERFACE;
+}
+
+template <class R>
+class ReaderGetService final : public tt::Com<ReaderGetService<R>, IMFGetService_> {
+    R *r_;
+public:
+    explicit ReaderGetService(R *r) : r_(r) { r_->AddRef(); }
+    ~ReaderGetService() { r_->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        return this->qi(*piid, out, { &IID_IMFGetService });
+    }
+    HRESULT WINAPI GetService(const GUID &service, const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *psvc = tt_refiid_ptr(service), *piid = tt_refiid_ptr(iid);
+        if (!psvc || !tt_mem_readable(psvc, sizeof(GUID)) || !piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        GUID svc_g, iid_g;
+        memcpy(&svc_g, psvc, sizeof svc_g);
+        memcpy(&iid_g, piid, sizeof iid_g);
+        if (tt_guid_eq(svc_g, MF_RATE_CONTROL_SERVICE)) return reader_rate_service(r_, iid_g, out);
+        return MF_E_UNSUPPORTED_SERVICE;
+    }
 };
 }
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
@@ -173,9 +327,14 @@ class SourceReader final : public tt::Com<SourceReader, tt_mf_ifaces::IMFSourceR
     IMFDXGIDeviceManager_ *dxgi_ = nullptr;          /* MF_SOURCE_READER_D3D_MANAGER: video into D3D11 textures */
     TtTexturePool *pool_ = nullptr;
     UINT bind_extra_ = 0;                            /* MF_SA_D3D11_BINDFLAGS */
-    struct TexSpec { AVPixelFormat pix; int w, h; UINT bind; bool want; };
+    UINT misc_flags_ = 0;                            /* MF_SA_D3D11_SHARED / MF_SA_D3D11_SHARED_WITHOUT_MUTEX */
+    float rate_ = 1.0f;
+    bool thin_ = false;
+    struct TexSpec { AVPixelFormat pix; int w, h; UINT bind, misc; bool want; };
     AVFrame *frame_ = nullptr;                       /* persistent reusable decode frame */
     std::vector<uint8_t> nal_tmp_;                   /* persistent scratch for Annex B conversion */
+    friend class ReaderRateControl<SourceReader>;
+    friend class ReaderRateSupport<SourceReader>;
 
     Stream *stream(DWORD i)
     {
@@ -257,7 +416,7 @@ class SourceReader final : public tt::Com<SourceReader, tt_mf_ifaces::IMFSourceR
             av.av_frame_unref(frame_);
             av.av_packet_free(&p);
             if (!got) continue;
-            if (hr >= 0 && dxgi_ && s.out->video && tex) *tex = { s.out->pix, s.out->w, s.out->h, bind_extra_, true };
+            if (hr >= 0 && dxgi_ && s.out->video && tex) *tex = { s.out->pix, s.out->w, s.out->h, bind_extra_, misc_flags_, true };
             return hr;
         }
         for (;;) {
@@ -266,7 +425,7 @@ class SourceReader final : public tt::Com<SourceReader, tt_mf_ifaces::IMFSourceR
             if (r == 0) {
                 HRESULT hr = tt_av_convert(*s.out, frame_, s.st->time_base, fps(s), out);
                 av.av_frame_unref(frame_);
-                if (hr >= 0 && dxgi_ && s.out->video && tex) *tex = { s.out->pix, s.out->w, s.out->h, bind_extra_, true };
+                if (hr >= 0 && dxgi_ && s.out->video && tex) *tex = { s.out->pix, s.out->w, s.out->h, bind_extra_, misc_flags_, true };
                 return hr;
             }
             if (r == AVERROR_EOF) { s.eos = true; return S_FALSE; }
@@ -354,7 +513,7 @@ class SourceReader final : public tt::Com<SourceReader, tt_mf_ifaces::IMFSourceR
             }
             if (pool) {
                 tt::AppCall app;   /* the program's device */
-                tt_mf_texture_pool_buffer(pool, ds->dev, (UINT)o.w, (UINT)o.h, fmt, bind, p, pitch, &tex);
+                tt_mf_texture_pool_buffer_ex(pool, ds->dev, (UINT)o.w, (UINT)o.h, fmt, bind, o.misc, p, pitch, &tex);
             }
         }
         if (tex) refs.hold(tex);
@@ -392,16 +551,16 @@ class SourceReader final : public tt::Com<SourceReader, tt_mf_ifaces::IMFSourceR
         return S_OK;
     }
 
-    HRESULT read_one(DWORD index, DWORD flags, DWORD *actual, DWORD *sflags, LONGLONG *ts, IMFSample_ **sample)
+    HRESULT read_one(DWORD index, DWORD flags, DWORD *actual, DWORD *sflags, LONGLONG *ts, IMFSample_ **sample, bool want_tex = true)
     {
         TexSpec tex = {};
         HRESULT hr;
         {
             UnwindLock l(lock_);   /* reads the program's byte stream, uses its decoder */
             tt::AppCall app;
-            hr = read_locked(index, flags, actual, sflags, ts, sample, &tex);
+            hr = read_locked(index, flags, actual, sflags, ts, sample, want_tex ? &tex : nullptr);
         }
-        if (hr >= 0 && tex.want && *sample) to_texture(tex, *sample);
+        if (hr >= 0 && want_tex && tex.want && *sample) to_texture(tex, *sample);
         return hr;
     }
     template <class R> friend void async_worker(void *);
@@ -471,7 +630,9 @@ public:
             UINT32 bind = bind_extra_;
             { tt::AppCall app; attrs->GetUINT32(k_bind, &bind); }
             bind_extra_ = bind;
-        }   /* the textures' bind flags (default: shader resource, + render target for RGB) */
+            UINT misc = misc_flags_;
+            if (read_d3d11_shared_misc(attrs, &misc)) misc_flags_ = misc;
+        }   /* the textures' bind/shared flags (default: shader resource, + render target for RGB) */
         if (bs) { { tt::AppCall app; bs->AddRef(); } bytes_ = bs; }
         HRESULT hr;
         { tt::AppCall app; hr = tt_av_open(url, bs, &fmt_, &io_); }
@@ -494,7 +655,7 @@ public:
             s.current = s.native;
         }
         if (streams_.empty()) return MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
-        if (fmt_->iformat && fmt_->iformat->name && strstr(fmt_->iformat->name, "mp4")) {
+        if (tt_av_is_mp4_format(fmt_)) {
             std::stable_sort(streams_.begin(), streams_.end(), [](const Stream &a, const Stream &b) {
                 return !a.video && b.video;
             });
@@ -585,10 +746,15 @@ public:
             s->native->GetGUID(MF_MT_MAJOR_TYPE, &nmajor);
             s->native->GetGUID(MF_MT_SUBTYPE, &nsub);
             if (!tt_guid_eq(major, nmajor)) return MF_E_INVALIDMEDIATYPE;
-            UINT bind = 0;
-            {
-                tt::AppCall app;
-                if (dxgi_ && tt_guid_eq(major, MFMediaType_Video) && type->GetUINT32(StackGuid(MF_SA_D3D11_BINDFLAGS), &bind) >= 0 && bind) bind_extra_ = bind;   /* on the output type too */
+            UINT bind = 0, misc = 0;
+            bool has_bind = false, has_misc = false;
+            if (dxgi_ && tt_guid_eq(major, MFMediaType_Video)) {
+                UINT32 b32 = 0;
+                {
+                    tt::AppCall app;
+                    if (type->GetUINT32(StackGuid(MF_SA_D3D11_BINDFLAGS), &b32) >= 0 && b32) { bind = b32; has_bind = true; }
+                }
+                has_misc = read_d3d11_shared_misc(type, &misc);
             }
             IMFMediaType_ *t = nullptr;
             if (tt_guid_eq(sub, nsub)) {   /* the native type */
@@ -627,6 +793,8 @@ public:
                 }
             }
             if (res >= 0) {
+                if (has_bind) bind_extra_ = bind;
+                if (has_misc) misc_flags_ = misc;
                 drop = s->current;
                 s->current = t;
                 if (t) refs.give(t);
@@ -711,22 +879,23 @@ public:
             if (kick) tt_mf_queue_work(async_worker<SourceReader>, this);
             return S_OK;
         }
-        if (!sflags || !sample) return E_POINTER;
+        if (!sflags) return E_POINTER;
         /* Touch non-NULL out-pointers off-lock before SelfPin/read_one so bad pointers raise C0000005 cleanly. */
         *sflags = 0;
         if (actual) *actual = 0;
         if (ts) *ts = 0;
-        *sample = nullptr;
+        if (sample) *sample = nullptr;
         SelfPin<SourceReader> self_pin(this);
         DWORD a = 0, sf = 0; LONGLONG t = 0; IMFSample_ *sp = nullptr;
-        HRESULT hr = read_one(index, flags, &a, &sf, &t, &sp);
+        HRESULT hr = read_one(index, flags, &a, &sf, &t, &sp, sample != nullptr);
         if (!tt_poke(sflags, sf) ||
             (actual && !tt_poke(actual, a)) ||
             (ts && !tt_poke_copy(ts, &t, sizeof(t))) ||
-            !tt_poke(sample, sp)) {
+            (sample && !tt_poke(sample, sp))) {
             if (sp) sp->Release();
             return E_POINTER;
         }
+        if (!sample && sp) sp->Release();
         return hr;
     }
     void flush_locked(DWORD index)
@@ -777,6 +946,12 @@ public:
             *out = nullptr;
             const GUID *piid = tt_refiid_ptr(iid);
             if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+            if (tt_guid_eq(*piid, IID_IMFGetService)) {
+                auto *sv = new (std::nothrow) ReaderGetService<SourceReader>(r_);
+                if (!sv) return E_OUTOFMEMORY;
+                *out = static_cast<IMFGetService_ *>(sv);
+                return S_OK;
+            }
             return qi(*piid, out, { &IID_IMFMediaSource, &IID_IMFMediaEventGenerator });
         }
         HRESULT WINAPI GetEvent(DWORD f, IMFMediaEvent_ **ev) override { return q_ ? q_->GetEvent(f, ev) : E_FAIL; }
@@ -794,7 +969,76 @@ public:
         {
             if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
             *out = nullptr;
-            return E_NOTIMPL;
+            struct StreamSnap { DWORD id; bool selected; IMFMediaType_ *mt; };
+            std::vector<StreamSnap> snaps;
+            bool has_dur = false;
+            ULONGLONG dur = 0;
+            std::string mime;
+            HRESULT hr = S_OK;
+            {
+                tt::ScopedLock l(r_->lock_);
+                bool ids_ok = !r_->streams_.empty();
+                for (size_t i = 0; i < r_->streams_.size() && ids_ok; i++) {
+                    if (!r_->streams_[i].st || r_->streams_[i].st->id <= 0) { ids_ok = false; break; }
+                    for (size_t j = 0; j < i; j++)
+                        if (r_->streams_[j].st->id == r_->streams_[i].st->id) { ids_ok = false; break; }
+                }
+                snaps.reserve(r_->streams_.size());
+                for (size_t i = 0; i < r_->streams_.size(); i++) {
+                    const Stream &s = r_->streams_[i];
+                    if (!s.native) continue;
+                    /* Clone under lock_ so concurrent SetNativeMediaType cannot free s.native,
+                     * without calling COM AddRef/Release while holding lock_. */
+                    IMFMediaType_ *mt = nullptr;
+                    hr = tt_mf_create_media_type(&mt);
+                    if (hr < 0 || !mt) { hr = hr < 0 ? hr : E_OUTOFMEMORY; break; }
+                    s.native->CopyAllItems(mt);
+                    snaps.push_back({ ids_ok ? (DWORD)s.st->id : (DWORD)i, s.selected, mt });
+                }
+                if (hr >= 0 && r_->fmt_) {
+                    if (r_->fmt_->duration != AV_NOPTS_VALUE) { has_dur = true; dur = (ULONGLONG)r_->fmt_->duration * 10; }
+                    if (r_->fmt_->iformat && r_->fmt_->iformat->mime_type) {
+                        mime = r_->fmt_->iformat->mime_type;
+                        mime = mime.substr(0, mime.find(','));
+                    }
+                }
+            }
+            if (hr < 0) {
+                for (auto &sn : snaps) sn.mt->Release();
+                return hr;
+            }
+            if (snaps.empty()) return MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
+            std::vector<IMFStreamDescriptor_ *> sds;
+            sds.reserve(snaps.size());
+            for (auto &sn : snaps) {
+                IMFStreamDescriptor_ *sd = nullptr;
+                hr = tt_mf_create_stream_descriptor(sn.id, 1, &sn.mt, &sd);
+                if (hr >= 0 && sd) {
+                    IMFMediaTypeHandler_ *h = nullptr;
+                    if (sd->GetMediaTypeHandler(&h) >= 0 && h) {
+                        h->SetCurrentMediaType(sn.mt);
+                        h->Release();
+                    }
+                    sds.push_back(sd);
+                }
+                if (hr < 0) break;
+            }
+            for (auto &sn : snaps) sn.mt->Release();
+            IMFPresentationDescriptor_ *pd = nullptr;
+            if (hr >= 0) hr = tt_mf_create_presentation_descriptor((DWORD)sds.size(), sds.data(), &pd);
+            for (auto *sd : sds) sd->Release();
+            if (hr < 0 || !pd) return hr < 0 ? hr : E_OUTOFMEMORY;
+            for (size_t i = 0; i < snaps.size(); i++)
+                if (snaps[i].selected) pd->SelectStream((DWORD)i);
+            if (has_dur) pd->SetUINT64(MF_PD_DURATION, dur);
+            if (!mime.empty()) {
+                if (WCHAR *w = tt_u2w(mime.c_str(), -1)) {
+                    pd->SetString(MF_PD_MIME_TYPE, w);
+                    free(w);
+                }
+            }
+            if (!tt_poke(out, pd)) { pd->Release(); return E_POINTER; }
+            return S_OK;
         }
         HRESULT WINAPI Start(IMFPresentationDescriptor_ *, const GUID *, const PROPVARIANT *) override { return S_OK; }
         HRESULT WINAPI Stop() override { return S_OK; }
@@ -812,12 +1056,17 @@ public:
         memcpy(&svc_g, psvc, sizeof svc_g);
         memcpy(&iid_g, piid, sizeof iid_g);
         static const GUID GUID_NULL_r = {};
-        if (index == MEDIASOURCE && tt_guid_eq(svc_g, GUID_NULL_r)) {
-            ReaderMediaSource *ms = new (std::nothrow) ReaderMediaSource(this);
-            if (!ms) return E_OUTOFMEMORY;
-            HRESULT hr = ms->QueryInterface(iid_g, out);
-            ms->Release();
-            return hr;
+        if (index == MEDIASOURCE) {
+            if (tt_guid_eq(svc_g, GUID_NULL_r)) {
+                ReaderMediaSource *ms = new (std::nothrow) ReaderMediaSource(this);
+                if (!ms) return E_OUTOFMEMORY;
+                HRESULT hr = ms->QueryInterface(iid_g, out);
+                ms->Release();
+                return hr;
+            }
+            if (tt_guid_eq(svc_g, MF_RATE_CONTROL_SERVICE))
+                return reader_rate_service(this, iid_g, out);
+            return MF_E_UNSUPPORTED_SERVICE;
         }
         if (index != MEDIASOURCE) {
             tt_mf_ifaces::ComRef<IMFTransform_> *ref = nullptr;
@@ -1051,6 +1300,10 @@ class WavSourceReader final : public tt::Com<WavSourceReader, IMFSourceReader_> 
     size_t pos_ = 0;
     UINT32 block_align_ = 1, avg_bps_ = 1;
     bool selected_ = true;
+    float rate_ = 1.0f;
+    bool thin_ = false;
+    friend class ReaderRateControl<WavSourceReader>;
+    friend class ReaderRateSupport<WavSourceReader>;
 public:
     ~WavSourceReader()
     {
@@ -1227,11 +1480,11 @@ public:
     }
     HRESULT WINAPI ReadSample(DWORD idx, DWORD, DWORD *actual, DWORD *sflags, LONGLONG *ts, IMFSample_ **sample) override
     {
-        if (!sflags || !sample) return E_POINTER;
+        if (!sflags) return E_POINTER;
         if (actual) *actual = idx;
         *sflags = 0;
         if (ts) *ts = 0;
-        *sample = nullptr;
+        if (sample) *sample = nullptr;
         if (idx != ALL_STREAMS && !match_stream(idx)) { *sflags = RF_ERROR; return MF_E_INVALIDSTREAMNUMBER; }
         size_t off = 0, chunk = 0;
         bool selected;
@@ -1247,6 +1500,9 @@ public:
         if (!selected) { *sflags = RF_ERROR; return MF_E_INVALIDREQUEST; }
         if (actual) *actual = 0;
         if (!chunk) { *sflags = RF_ENDOFSTREAM; return S_OK; }
+        LONGLONG t = (LONGLONG)((uint64_t)off * 10000000ull / avg_bps_);
+        if (ts) *ts = t;
+        if (!sample) return S_OK;
         IMFSample_ *smp = nullptr;
         IMFMediaBuffer_ *mb = nullptr;
         if (tt_mf_create_sample(&smp) < 0 || tt_mf_create_memory_buffer((DWORD)chunk, &mb) < 0) {
@@ -1259,13 +1515,11 @@ public:
             mb->Unlock();
             mb->SetCurrentLength((DWORD)chunk);
         }
-        LONGLONG t = (LONGLONG)((uint64_t)off * 10000000ull / avg_bps_);
         LONGLONG d = (LONGLONG)((uint64_t)chunk * 10000000ull / avg_bps_);
         smp->AddBuffer(mb);
         mb->Release();
         smp->SetSampleTime(t);
         smp->SetSampleDuration(d);
-        if (ts) *ts = t;
         *sample = smp;
         return S_OK;
     }
@@ -1286,6 +1540,12 @@ public:
             *out = nullptr;
             const GUID *piid = tt_refiid_ptr(iid);
             if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+            if (tt_guid_eq(*piid, IID_IMFGetService)) {
+                auto *sv = new (std::nothrow) ReaderGetService<WavSourceReader>(r_);
+                if (!sv) return E_OUTOFMEMORY;
+                *out = static_cast<IMFGetService_ *>(sv);
+                return S_OK;
+            }
             return qi(*piid, out, { &IID_IMFMediaSource, &IID_IMFMediaEventGenerator });
         }
         HRESULT WINAPI GetEvent(DWORD f, IMFMediaEvent_ **ev) override { return q_ ? q_->GetEvent(f, ev) : E_FAIL; }
@@ -1293,7 +1553,41 @@ public:
         HRESULT WINAPI EndGetEvent(IMFAsyncResult_ *res, IMFMediaEvent_ **ev) override { return q_ ? q_->EndGetEvent(res, ev) : E_FAIL; }
         HRESULT WINAPI QueueEvent(DWORD t, const GUID &ext, HRESULT st, const PROPVARIANT *v) override { return q_ ? q_->QueueEventParamVar(t, ext, st, v) : E_FAIL; }
         HRESULT WINAPI GetCharacteristics(DWORD *caps) override { if (!caps) return E_POINTER; *caps = 0x6 /* CAN_SEEK | CAN_PAUSE */; return S_OK; }
-        HRESULT WINAPI CreatePresentationDescriptor(IMFPresentationDescriptor_ **out) override { if (out) *out = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI CreatePresentationDescriptor(IMFPresentationDescriptor_ **out) override
+        {
+            if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+            *out = nullptr;
+            IMFMediaType_ *mt = nullptr;
+            HRESULT hr = tt_mf_create_media_type(&mt);
+            if (hr < 0 || !mt) return hr < 0 ? hr : E_OUTOFMEMORY;
+            bool selected = true;
+            ULONGLONG dur = 0;
+            {
+                tt::ScopedLock l(r_->lock_);
+                if (r_->native_) r_->native_->CopyAllItems(mt);
+                selected = r_->selected_;
+                dur = (ULONGLONG)r_->data_.size() * 10000000ull / r_->avg_bps_;
+            }
+            IMFStreamDescriptor_ *sd = nullptr;
+            hr = tt_mf_create_stream_descriptor(0, 1, &mt, &sd);
+            if (hr >= 0 && sd) {
+                IMFMediaTypeHandler_ *h = nullptr;
+                if (sd->GetMediaTypeHandler(&h) >= 0 && h) {
+                    h->SetCurrentMediaType(mt);
+                    h->Release();
+                }
+            }
+            mt->Release();
+            if (hr < 0 || !sd) return hr < 0 ? hr : E_OUTOFMEMORY;
+            IMFPresentationDescriptor_ *pd = nullptr;
+            hr = tt_mf_create_presentation_descriptor(1, &sd, &pd);
+            sd->Release();
+            if (hr < 0 || !pd) return hr < 0 ? hr : E_OUTOFMEMORY;
+            if (selected) pd->SelectStream(0);
+            pd->SetUINT64(MF_PD_DURATION, dur);
+            if (!tt_poke(out, pd)) { pd->Release(); return E_POINTER; }
+            return S_OK;
+        }
         HRESULT WINAPI Start(IMFPresentationDescriptor_ *, const GUID *, const PROPVARIANT *) override { return S_OK; }
         HRESULT WINAPI Stop() override { return S_OK; }
         HRESULT WINAPI Pause() override { return S_OK; }
@@ -1305,13 +1599,20 @@ public:
         *out = nullptr;
         const GUID *psvc = tt_refiid_ptr(service), *piid = tt_refiid_ptr(iid);
         if (!psvc || !tt_mem_readable(psvc, sizeof(GUID)) || !piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        GUID svc_g, iid_g;
+        memcpy(&svc_g, psvc, sizeof svc_g);
+        memcpy(&iid_g, piid, sizeof iid_g);
         static const GUID null_guid = {};
-        if (idx == MEDIASOURCE && tt_guid_eq(*psvc, null_guid)) {
-            WavMediaSource *ms = new (std::nothrow) WavMediaSource(this);
-            if (!ms) return E_OUTOFMEMORY;
-            HRESULT hr = ms->QueryInterface(*piid, out);
-            ms->Release();
-            return hr;
+        if (idx == MEDIASOURCE) {
+            if (tt_guid_eq(svc_g, null_guid)) {
+                WavMediaSource *ms = new (std::nothrow) WavMediaSource(this);
+                if (!ms) return E_OUTOFMEMORY;
+                HRESULT hr = ms->QueryInterface(iid_g, out);
+                ms->Release();
+                return hr;
+            }
+            if (tt_guid_eq(svc_g, MF_RATE_CONTROL_SERVICE))
+                return reader_rate_service(this, iid_g, out);
         }
         return MF_E_UNSUPPORTED_SERVICE;
     }
@@ -1527,6 +1828,8 @@ class GenericSourceReader final : public tt::Com<GenericSourceReader, tt_mf_ifac
     IMFPresentationDescriptor_ *pd_ = nullptr;
     IMFAttributes_ *attrs_ = nullptr;
     tt::IUnknown *d3d_mgr_ = nullptr;
+    UINT bind_extra_ = 0;
+    UINT misc_flags_ = 0;
     bool enable_vp_ = false;
     bool enable_adv_vp_ = false;
     bool flush_sticky_ = false;
@@ -1755,6 +2058,10 @@ public:
                 if (tt_probe_com_iface(dm, 3, true)) d3d_mgr_ = dm;
                 else tt::com_release_safe(dm);
             }
+            UINT32 bind = 0;
+            { tt::AppCall app; if (attrs->GetUINT32(StackGuid(MF_SA_D3D11_BINDFLAGS), &bind) >= 0 && bind) bind_extra_ = bind; }
+            UINT misc = 0;
+            if (read_d3d11_shared_misc(attrs, &misc)) misc_flags_ = misc;
             IMFSourceReaderCallback_ *cb = nullptr;
             GUID k_cb = MF_SOURCE_READER_ASYNC_CALLBACK, iid_cb = IID_IMFSourceReaderCallback;
             HRESULT cbhr;
@@ -1972,6 +2279,8 @@ public:
         GUID nmajor_saved = {}, nsub_saved = {}, major_saved = {}, sub_saved = {};
         bool want_dec_mft = false;
         bool nat_raw_vid = false;
+        UINT bind_upd = 0, misc_upd = 0;
+        bool has_bind_upd = false, has_misc_upd = false;
         if (nat) {
             GUID major = {}, sub = {}, nmajor = {}, nsub = {};
             GUID k_maj = MF_MT_MAJOR_TYPE, k_sub = MF_MT_SUBTYPE;
@@ -1981,6 +2290,14 @@ public:
                 return E_INVALIDARG;
             { tt::AppCall app; nat->GetGUID(k_maj, &nmajor); nat->GetGUID(k_sub, &nsub); }
             if (!tt_guid_eq(major, nmajor)) return MF_E_INVALIDMEDIATYPE;
+            if (d3d_mgr_ && tt_guid_eq(major, MFMediaType_Video)) {
+                UINT32 b32 = 0;
+                {
+                    tt::AppCall app;
+                    if (type->GetUINT32(StackGuid(MF_SA_D3D11_BINDFLAGS), &b32) >= 0 && b32) { bind_upd = b32; has_bind_upd = true; }
+                }
+                has_misc_upd = read_d3d11_shared_misc(type, &misc_upd);
+            }
             bool same_native = tt_guid_eq(sub, nsub);
             if (same_native && tt_guid_eq(major, MFMediaType_Audio)) {
                 UINT32 nb = 0, rb = 0, nc = 0, rc = 0, ns = 0, rs = 0;
@@ -2262,6 +2579,8 @@ public:
                 if (vp_ref) vp_ref->drop();
                 return MF_E_INVALIDSTREAMNUMBER;
             }
+            if (has_bind_upd) bind_extra_ = bind_upd;
+            if (has_misc_upd) misc_flags_ = misc_upd;
             old = s->current;
             s->current = next;
             old_mft = s->dec_mft;
@@ -2552,13 +2871,22 @@ public:
                                                     { tt::AppCall app; va->SetUINT32(StackGuid(min_out_k), 6); }
                                                     mrefs.undo(va);
                                                 }
+                                                UINT bind_cur = 0, misc_cur = 0;
+                                                { tt::ScopedLock l(lock_); bind_cur = bind_extra_; misc_cur = misc_flags_; }
                                                 IMFAttributes_ *osa = nullptr;
                                                 { tt::AppCall app; ahr = t_mft->GetOutputStreamAttributes(0, &osa); }
                                                 if (ahr >= 0 && osa) {
                                                     mrefs.hold(osa, [](void *p) { tt::com_release_safe(static_cast<IMFAttributes_ *>(p)); });
                                                     GUID bind_k = MF_SA_D3D11_BINDFLAGS;
                                                     asm volatile("" : "+m"(bind_k));
-                                                    { tt::AppCall app; osa->SetUINT32(bind_k, 1024u); }
+                                                    {
+                                                        tt::AppCall app;
+                                                        osa->SetUINT32(bind_k, bind_cur ? bind_cur : 1024u);
+                                                        if (misc_cur == D3D11_RESOURCE_MISC_SHARED_)
+                                                            osa->SetUINT32(StackGuid(MF_SA_D3D11_SHARED_WITHOUT_MUTEX), 1);
+                                                        else if (misc_cur == D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX_)
+                                                            osa->SetUINT32(StackGuid(MF_SA_D3D11_SHARED), 1);
+                                                    }
                                                     mrefs.undo(osa);
                                                 }
                                                 UINT dxgi_fmt = tt_guid_eq(sub, MFVideoFormat_ARGB32) ? (UINT)DXGI_B8G8R8A8_UNORM_
@@ -2612,8 +2940,9 @@ public:
                                                                     td.Width = w; td.Height = h; td.MipLevels = 1; td.ArraySize = 1;
                                                                     td.Format = dxgi_fmt;
                                                                     td.SampleCount = 1; td.Usage = D3D11_USAGE_DEFAULT_;
-                                                                    td.BindFlags = D3D11_BIND_SHADER_RESOURCE_ |
-                                                                        ((dxgi_fmt == DXGI_NV12_ || dxgi_fmt == DXGI_YUY2_) ? 0u : (UINT)D3D11_BIND_RENDER_TARGET_);
+                                                                    td.BindFlags = bind_cur ? bind_cur : (D3D11_BIND_SHADER_RESOURCE_ |
+                                                                        ((dxgi_fmt == DXGI_NV12_ || dxgi_fmt == DXGI_YUY2_) ? 0u : (UINT)D3D11_BIND_RENDER_TARGET_));
+                                                                    td.MiscFlags = misc_cur;
                                                                     void *tex = nullptr;
                                                                     if (tt_d3d::create_tex2d(ds->dev, &td, &tex) >= 0 && tex) {
                                                                         mrefs.hold(tex, [](void *p) { tt::com_release_safe(tt_d3d::unk(p)); });

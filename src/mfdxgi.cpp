@@ -1348,14 +1348,14 @@ HRESULT tt_mf_create_d3d12_buffer(tt::IUnknown *resource, UINT sub, UINT w, UINT
     return S_OK;
 }
 
-HRESULT tt_mf_texture_pool_buffer(TtTexturePool *p, void *device, UINT w, UINT h, UINT format, UINT bind,
-                                  const BYTE *data, UINT pitch, IMFMediaBuffer_ **out)
+HRESULT tt_mf_texture_pool_buffer_ex(TtTexturePool *p, void *device, UINT w, UINT h, UINT format, UINT bind, UINT misc,
+                                     const BYTE *data, UINT pitch, IMFMediaBuffer_ **out)
 {
     if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
     if (!p) return E_OUTOFMEMORY;
     UINT row_bytes = 0, rows = 0;
     if (!tt_mf_dxgi_layout(format, w, h, &row_bytes, &rows)) return MF_E_INVALIDMEDIATYPE;
-    D3D11_TEXTURE2D_DESC_ d = { w, h, 1, 1, format, 1, 0, D3D11_USAGE_DEFAULT_, bind, 0, 0 };
+    D3D11_TEXTURE2D_DESC_ d = { w, h, 1, 1, format, 1, 0, D3D11_USAGE_DEFAULT_, bind, 0, misc };
     void *tex = nullptr;
     std::vector<void *> stale;
     {
@@ -1383,6 +1383,12 @@ HRESULT tt_mf_texture_pool_buffer(TtTexturePool *p, void *device, UINT w, UINT h
     b->pool_ = p;
     if (!tt_poke(out, static_cast<IMFMediaBuffer_ *>(b))) { b->Release(); return E_POINTER; }
     return S_OK;
+}
+
+HRESULT tt_mf_texture_pool_buffer(TtTexturePool *p, void *device, UINT w, UINT h, UINT format, UINT bind,
+                                  const BYTE *data, UINT pitch, IMFMediaBuffer_ **out)
+{
+    return tt_mf_texture_pool_buffer_ex(p, device, w, h, format, bind, 0, data, pitch, out);
 }
 
 static HRESULT create_d3d12_surface_buffer(tt::IUnknown *surface, UINT sub, IMFMediaBuffer_ **out)

@@ -1554,6 +1554,7 @@ struct kmt_vec {
 struct kmt_resource_obj {
     bool shared = false;
     bool nt_shared = false;
+    bool escape_rt_data = false;
     UINT global_handle = 0;
     KMT_LUID adapter_luid = {};
     int opaque_fd = -1;
@@ -6005,17 +6006,21 @@ static NTSTATUS kmt_open_resource_common(UINT hDevice, const std::shared_ptr<kmt
     if (arr_bytes && !kmt_probe_write(open_alloc_ptr, arr_bytes, &pst)) return pst;
 
     kmt_blob rt_copy;
+    bool escape_rt = false;
     {
         kmt_state *st = kmt();
         if (!st) return KMT_STATUS_NO_MEMORY;
         tt::ScopedRdLock l(st->lock);
         if (!rt_copy.copy_from(res->private_runtime_data)) return KMT_STATUS_NO_MEMORY;
+        escape_rt = res->escape_rt_data;
     }
     UINT need_rt = (UINT)rt_copy.size();
     UINT need_res_drv = (UINT)res->resource_driver_data.size();
     UINT need_tot_drv = kmt_resource_total_drv_size(*res);
 
-    if (*rt_sz != need_rt || (need_rt && !pRt)) return KMT_STATUS_INVALID_PARAMETER;
+    /* DXVK opens Wine-escape-annotated Vulkan shared resources with PrivateRuntimeDataSize == 0. */
+    bool skip_rt = escape_rt && *rt_sz == 0;
+    if (!skip_rt && (*rt_sz != need_rt || (need_rt && !pRt))) return KMT_STATUS_INVALID_PARAMETER;
     if (*res_drv_sz != need_res_drv || (need_res_drv && !pResDrv)) return KMT_STATUS_INVALID_PARAMETER;
     if (need_tot_drv && !pTotDrv) return KMT_STATUS_INVALID_PARAMETER;
     if (*tot_drv_sz && !pTotDrv) return KMT_STATUS_INVALID_PARAMETER;
@@ -6024,7 +6029,7 @@ static NTSTATUS kmt_open_resource_common(UINT hDevice, const std::shared_ptr<kmt
         return from_nt ? KMT_STATUS_NO_MEMORY : KMT_STATUS_BUFFER_TOO_SMALL;
     }
 
-    if (pRt && need_rt && !kmt_probe_write(pRt, need_rt, &pst)) return pst;
+    if (!skip_rt && pRt && need_rt && !kmt_probe_write(pRt, need_rt, &pst)) return pst;
     if (pResDrv && need_res_drv && !kmt_probe_write(pResDrv, need_res_drv, &pst)) return pst;
     if (pTotDrv && need_tot_drv && !kmt_probe_write(pTotDrv, need_tot_drv, &pst)) return pst;
 
@@ -6095,8 +6100,8 @@ static NTSTATUS kmt_open_resource_common(UINT hDevice, const std::shared_ptr<kmt
         st->resources[h_res].allocations = std::move(res_allocs);
     }
 
-    if (pRt && need_rt) memcpy(pRt, rt_copy.data(), need_rt);
-    *rt_sz = need_rt;
+    if (!skip_rt && pRt && need_rt) memcpy(pRt, rt_copy.data(), need_rt);
+    *rt_sz = skip_rt ? 0 : need_rt;
     if (pResDrv && need_res_drv) memcpy(pResDrv, res->resource_driver_data.data(), need_res_drv);
     *res_drv_sz = need_res_drv;
 
@@ -6321,6 +6326,7 @@ static WINAPI NTSTATUS tt_D3DKMTEscape(void *p)
     if (rit == st->resources.end() || !rit->second.obj) return KMT_STATUS_INVALID_PARAMETER;
     if (d.hDevice && rit->second.device != d.hDevice) return KMT_STATUS_INVALID_PARAMETER;
     rit->second.obj->private_runtime_data = std::move(data);
+    rit->second.obj->escape_rt_data = !rit->second.obj->private_runtime_data.empty();
     /* When DXGI/D3D10/D3D11 attaches dxgi_runtime_desc with a global keyed mutex handle,
      * bind the resource's keyed_mutex to that global mutex so Vulkan VK_KHR_win32_keyed_mutex
      * imports and D3DKMTOpenKeyedMutex(desc->mutex_handle) operate on the same shm object. */
@@ -7115,6 +7121,8 @@ tt_object *tt_kmt_nt_bundle_import(int bundle_fd, uint32_t flags)
         res->private_runtime_data = std::move(res_priv_rt);
         res->resource_driver_data = std::move(res_drv);
         res->alloc_driver_data = std::move(res_allocs);
+        /* Vulkan external-memory resources only gain private_runtime_data via Wine D3DKMTEscape. */
+        res->escape_rt_data = (res->opaque_fd >= 0 && !res->private_runtime_data.empty());
         if (res_has_km) {
             if (res_km_same) {
                 res->keyed_mutex = km;
