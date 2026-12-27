@@ -10,6 +10,7 @@
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/peek_len.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include <float.h>
 
@@ -136,19 +137,33 @@ HRESULT CommandList::glyphs(D2D1_POINT_2F origin, const DWRITE_GLYPH_RUN *run, c
     if (!tt_probe_com_slots(face, { 8, 10, 14 }, true)) return E_INVALIDARG;
     /* the runs and their arrays in one block, the arrays by falling alignment */
     struct Block { DWRITE_GLYPH_RUN run; DWRITE_GLYPH_RUN_DESCRIPTION desc; };
-    size_t n = run->glyphCount, chars = desc && desc->string ? desc->stringLength : 0, map = desc && desc->clusterMap ? desc->stringLength : 0, loc = 0;
-    if (desc && desc->localeName) {
-        size_t slen = 0;
-        if (!tt_peek_len(desc->localeName, &slen)) return E_INVALIDARG;
-        loc = slen + 1;
+    size_t n = run->glyphCount, chars = 0, map = 0, loc = 0;
+    DWRITE_GLYPH_RUN_DESCRIPTION dsnap = {};
+    if (desc) {
+        if (!tt_peek_copy(&dsnap, desc, sizeof dsnap)) return E_INVALIDARG;
+        chars = dsnap.string ? dsnap.stringLength : 0;
+        map = dsnap.clusterMap ? dsnap.stringLength : 0;
+        if (dsnap.localeName) {
+            size_t slen = 0;
+            if (!tt_peek_len(dsnap.localeName, &slen)) return E_INVALIDARG;
+            loc = slen + 1;
+        }
     }
+    size_t idx_bytes = 0, adv_bytes = 0, off_bytes = 0, str_bytes = 0, map_bytes = 0;
+    if (!tt::checked_mul(n, sizeof(UINT16), &idx_bytes) || !tt_mem_readable(run->glyphIndices, idx_bytes) ||
+        (run->glyphAdvances && (!tt::checked_mul(n, sizeof(FLOAT), &adv_bytes) || !tt_mem_readable(run->glyphAdvances, adv_bytes))) ||
+        (run->glyphOffsets && (!tt::checked_mul(n, sizeof(DWRITE_GLYPH_OFFSET), &off_bytes) || !tt_mem_readable(run->glyphOffsets, off_bytes))) ||
+        (chars && (!tt::checked_mul(chars, sizeof(WCHAR), &str_bytes) || !tt_mem_readable(dsnap.string, str_bytes))) ||
+        (map && (!tt::checked_mul(map, sizeof(UINT16), &map_bytes) || !tt_mem_readable(dsnap.clusterMap, map_bytes))))
+        return E_INVALIDARG;
     size_t per_glyph = sizeof(DWRITE_GLYPH_OFFSET) + sizeof(FLOAT) + sizeof(UINT16);
     size_t glyph_bytes = 0, text_units = 0, text_bytes = 0, size_total = 0;
     if (!tt::checked_mul(n, per_glyph, &glyph_bytes) ||
         !tt::checked_add(chars, map, &text_units) || !tt::checked_add(text_units, loc, &text_units) ||
         !tt::checked_mul(text_units, sizeof(WCHAR), &text_bytes) ||
         !tt::checked_add(sizeof(Block), glyph_bytes, &size_total) ||
-        !tt::checked_add(size_total, text_bytes, &size_total))
+        !tt::checked_add(size_total, text_bytes, &size_total) ||
+        !tt::can_alloc_hw(size_total))
         return E_OUTOFMEMORY;
     uint8_t *raw = (uint8_t *)malloc(size_total);
     if (!raw) return E_OUTOFMEMORY;
@@ -166,7 +181,7 @@ HRESULT CommandList::glyphs(D2D1_POINT_2F origin, const DWRITE_GLYPH_RUN *run, c
     k->run = *run;
     bool ok = copy(k->run.glyphOffsets, n) && copy(k->run.glyphAdvances, n) && copy(k->run.glyphIndices, n);
     if (ok && desc) {
-        k->desc = *desc;
+        k->desc = dsnap;
         ok = copy(k->desc.clusterMap, map) && copy(k->desc.string, chars) && copy(k->desc.localeName, loc);
         if (ok && loc) ((WCHAR *)k->desc.localeName)[loc - 1] = 0;
     }

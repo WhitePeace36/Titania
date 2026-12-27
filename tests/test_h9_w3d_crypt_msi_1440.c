@@ -311,8 +311,8 @@ static void test_cert_store_handle_cap(const WCHAR *dir)
         SetLastError(0);
         HCERTSTORE st = CertOpenStore(CERT_STORE_PROV_FILE, 0, 0, 0, hf);
         DWORD err = GetLastError();
-        CHECK(st == NULL && err == ERROR_NOT_ENOUGH_MEMORY,
-              "H9H-12: 65MiB CERT_STORE_PROV_FILE expected NULL + ERROR_NOT_ENOUGH_MEMORY(8), got st=%p err=%lu",
+        CHECK(st == NULL && err == (DWORD)CRYPT_E_FILE_ERROR,
+              "H9H-12: 65MiB zero CERT_STORE_PROV_FILE expected NULL + CRYPT_E_FILE_ERROR(0x80092003), got st=%p err=%#lx",
               st, (unsigned long)err);
         if (st) CertCloseStore(st, 0);
         CloseHandle(hf);

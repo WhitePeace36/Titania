@@ -845,10 +845,13 @@ struct RT {
         if (!tt_peek_copy(&gr, run, sizeof gr)) { set_error(E_INVALIDARG); return; }
         if (!gr.fontFace || !gr.glyphCount) return;
         if (!gr.glyphIndices || !tt_probe_com_slots(gr.fontFace, { 8, 10, 14 }, true)) { set_error(E_INVALIDARG); return; }
-        if (gr.glyphCount > (1u << 24)) { set_error(E_OUTOFMEMORY); return; }
-        if (!tt_mem_readable(gr.glyphIndices, (size_t)gr.glyphCount * sizeof(UINT16)) ||
-            (gr.glyphAdvances && !tt_mem_readable(gr.glyphAdvances, (size_t)gr.glyphCount * sizeof(float))) ||
-            (gr.glyphOffsets && !tt_mem_readable(gr.glyphOffsets, (size_t)gr.glyphCount * sizeof(*gr.glyphOffsets)))) {
+        size_t idx_bytes = 0, adv_bytes = 0, off_bytes = 0;
+        if (!tt::checked_mul((size_t)gr.glyphCount, sizeof(UINT16), &idx_bytes) ||
+            !tt_mem_readable(gr.glyphIndices, idx_bytes) ||
+            (gr.glyphAdvances && (!tt::checked_mul((size_t)gr.glyphCount, sizeof(float), &adv_bytes) ||
+                                  !tt_mem_readable(gr.glyphAdvances, adv_bytes))) ||
+            (gr.glyphOffsets && (!tt::checked_mul((size_t)gr.glyphCount, sizeof(*gr.glyphOffsets), &off_bytes) ||
+                                 !tt_mem_readable(gr.glyphOffsets, off_bytes)))) {
             set_error(E_INVALIDARG);
             return;
         }

@@ -2,12 +2,31 @@
  * container ends the process then (no exceptions), and in a 32-bit program one block of 100 MB is often not to be had. */
 #pragma once
 #include <stddef.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/sysinfo.h>
 
 namespace tt {
+/* Guard against Linux vm.overcommit_memory=1 lazily granting impossible multi-GiB requests. */
+static inline bool can_alloc_hw(size_t bytes) noexcept {
+    if (bytes > (size_t)PTRDIFF_MAX) return false;
+    if (bytes >= (16u << 20)) {
+        struct sysinfo si;
+        if (!sysinfo(&si) && si.mem_unit) {
+            uint64_t units = 0, total_mem = 0;
+            if (!__builtin_add_overflow((uint64_t)si.totalram, (uint64_t)si.totalswap, &units) &&
+                !__builtin_mul_overflow(units, (uint64_t)si.mem_unit, &total_mem) &&
+                total_mem && (uint64_t)bytes > total_mem)
+                return false;
+        }
+    }
+    return true;
+}
+
 /* Non-elidable OOM probe before throwing STL container allocations (-fno-exceptions). */
 static inline bool try_alloc_probe(size_t bytes) noexcept {
+    if (!can_alloc_hw(bytes)) return false;
     void *p = malloc(bytes ? bytes : 1);
     __asm__ volatile("" : "+r"(p) :: "memory");
     if (!p) return false;

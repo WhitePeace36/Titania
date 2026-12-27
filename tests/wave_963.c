@@ -166,9 +166,42 @@ static void test_wmi(void)
             BSTR q = SysAllocString(qbuf);
             IEnumWbemClassObject *en = NULL;
             hr = IWbemServices_ExecQuery(svc, wql, q, 0, NULL, &en);
-            CHECK(hr == WBEM_E_INVALID_QUERY && en == NULL, "WQL 5000-clause AND hr=%#lx", (unsigned long)hr);
-            if (en) IEnumWbemClassObject_Release(en);
+            CHECK(hr == S_OK && en != NULL, "WQL 5000-clause AND hr=%#lx", (unsigned long)hr);
+            if (en) {
+                IWbemClassObject *row = NULL;
+                ULONG got = 0;
+                hr = IEnumWbemClassObject_Next(en, WBEM_INFINITE, 1, &row, &got);
+                CHECK(hr == S_OK && got == 1 && row != NULL, "WQL 5000-clause Next hr=%#lx got=%lu", (unsigned long)hr, (unsigned long)got);
+                if (row) IWbemClassObject_Release(row);
+                IEnumWbemClassObject_Release(en);
+            }
             SysFreeString(q);
+
+            /* Deeply nested (((...))) WQL query must reject cleanly via tt_stack_ends without stack overflow */
+            {
+                const int DEPTH = 20000;
+                const wchar_t *npref = L"SELECT * FROM Win32_LogicalDisk WHERE ";
+                const wchar_t *npred = L"DeviceID='C:'";
+                size_t nlen = wcslen(npref) + (size_t)DEPTH * 2 + wcslen(npred) + 1;
+                WCHAR *nbuf = (WCHAR *)malloc(nlen * sizeof(WCHAR));
+                CHECK(nbuf != NULL, "malloc wql nested");
+                if (nbuf) {
+                    WCHAR *np = nbuf;
+                    size_t pl = wcslen(npref), rl = wcslen(npred);
+                    memcpy(np, npref, pl * sizeof(WCHAR)); np += pl;
+                    for (int i = 0; i < DEPTH; i++) *np++ = L'(';
+                    memcpy(np, npred, rl * sizeof(WCHAR)); np += rl;
+                    for (int i = 0; i < DEPTH; i++) *np++ = L')';
+                    *np = 0;
+                    BSTR nq = SysAllocString(nbuf);
+                    en = NULL;
+                    hr = IWbemServices_ExecQuery(svc, wql, nq, 0, NULL, &en);
+                    CHECK(hr == WBEM_E_INVALID_QUERY && en == NULL, "WQL deep nested parens hr=%#lx", (unsigned long)hr);
+                    if (en) IEnumWbemClassObject_Release(en);
+                    SysFreeString(nq);
+                    free(nbuf);
+                }
+            }
 
             /* Moderate 500-clause flat AND chain (under 4096 nodes) must succeed cleanly */
             p = qbuf + wcslen(prefix);
@@ -387,17 +420,17 @@ static void test_d2d1(void)
             hr = ID2D1RenderTarget_EndDraw((ID2D1RenderTarget *)dc, NULL, NULL);
             CHECK(hr == E_INVALIDARG, "CommandList DrawGlyphRun bad localeName hr=%#lx", (unsigned long)hr);
 
-            /* Huge glyphCount on CommandList -> E_OUTOFMEMORY without allocating */
+            /* Huge glyphCount with 2-byte &gid on CommandList -> E_INVALIDARG without huge alloc */
             ID2D1RenderTarget_BeginDraw((ID2D1RenderTarget *)dc);
             run.glyphCount = (1u << 24) + 1u;
             dc->lpVtbl->DrawGlyphRun(dc, org, &run, NULL, (ID2D1Brush *)br, DWRITE_MEASURING_MODE_NATURAL);
             hr = ID2D1RenderTarget_EndDraw((ID2D1RenderTarget *)dc, NULL, NULL);
-            CHECK(hr == E_OUTOFMEMORY, "CommandList DrawGlyphRun huge glyphCount hr=%#lx", (unsigned long)hr);
+            CHECK(hr == E_INVALIDARG, "CommandList DrawGlyphRun huge glyphCount hr=%#lx", (unsigned long)hr);
 
             ((HRESULT (WINAPI *)(void *))(*(void ***)cl)[5])(cl);
             ID2D1DeviceContext_SetTarget(dc, NULL);
 
-            /* Direct RT DrawGlyphRun with huge glyphCount -> E_OUTOFMEMORY without allocating */
+            /* Direct RT DrawGlyphRun with huge glyphCount and 2-byte &gid -> E_INVALIDARG */
             ID2D1Bitmap1 *bmp = NULL;
             D2D1_SIZE_U bsz = { 32, 32 };
             D2D1_BITMAP_PROPERTIES1 bp;
@@ -414,7 +447,7 @@ static void test_d2d1(void)
                 run.glyphCount = (1u << 24) + 1u;
                 ID2D1RenderTarget_DrawGlyphRun((ID2D1RenderTarget *)dc, org, &run, (ID2D1Brush *)br, DWRITE_MEASURING_MODE_NATURAL);
                 hr = ID2D1RenderTarget_EndDraw((ID2D1RenderTarget *)dc, NULL, NULL);
-                CHECK(hr == E_OUTOFMEMORY, "Direct DrawGlyphRun huge glyphCount hr=%#lx", (unsigned long)hr);
+                CHECK(hr == E_INVALIDARG, "Direct DrawGlyphRun huge glyphCount hr=%#lx", (unsigned long)hr);
                 ID2D1DeviceContext_SetTarget(dc, NULL);
                 IUnknown_Release((IUnknown *)bmp);
             }
@@ -472,8 +505,36 @@ static void test_msi(void)
 
             v = 0;
             r = MsiDatabaseOpenViewW(db, qbuf, &v);
-            CHECK(r == ERROR_BAD_QUERY_SYNTAX && v == 0, "MSI SQL 5000-clause AND r=%u", r);
-            if (v) MsiCloseHandle(v);
+            CHECK(r == ERROR_SUCCESS && v != 0, "MSI SQL 5000-clause AND r=%u", r);
+            if (v) {
+                CHECK(MsiViewExecute(v, 0) == ERROR_SUCCESS, "MSI SQL 5000-clause execute");
+                MsiViewClose(v);
+                MsiCloseHandle(v);
+            }
+
+            /* Deeply nested (((...))) MSI SQL query rejects cleanly via tt_stack_ends without stack overflow */
+            {
+                const int DEPTH = 20000;
+                const wchar_t *npref = L"SELECT `K` FROM `T` WHERE ";
+                const wchar_t *npred = L"`V`=1";
+                size_t nlen = wcslen(npref) + (size_t)DEPTH * 2 + wcslen(npred) + 1;
+                WCHAR *nbuf = (WCHAR *)malloc(nlen * sizeof(WCHAR));
+                CHECK(nbuf != NULL, "malloc msi sql nested");
+                if (nbuf) {
+                    WCHAR *np = nbuf;
+                    size_t pl = wcslen(npref), rl = wcslen(npred);
+                    memcpy(np, npref, pl * sizeof(WCHAR)); np += pl;
+                    for (int i = 0; i < DEPTH; i++) *np++ = L'(';
+                    memcpy(np, npred, rl * sizeof(WCHAR)); np += rl;
+                    for (int i = 0; i < DEPTH; i++) *np++ = L')';
+                    *np = 0;
+                    v = 0;
+                    r = MsiDatabaseOpenViewW(db, nbuf, &v);
+                    CHECK(r == ERROR_BAD_QUERY_SYNTAX && v == 0, "MSI SQL deep nested parens r=%u", r);
+                    if (v) MsiCloseHandle(v);
+                    free(nbuf);
+                }
+            }
 
             /* Moderate 50-clause AND chain succeeds */
             p = qbuf + wcslen(prefix);

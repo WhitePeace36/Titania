@@ -37,6 +37,8 @@
 
 namespace d3drm_impl {
 
+template <class T> static bool d3drm_vec_ready(std::vector<T> &v, size_t add = 1);
+
 template <typename T>
 struct ComHolder {
     LONG refs = 1;
@@ -386,13 +388,13 @@ public:
         size_t c = need;
         if (cap_ && need < cap_ + cap_ / 2) c = cap_ + cap_ / 2;
         size_t bytes = 0;
-        if (!tt::checked_mul(c, sizeof(T), &bytes)) {
+        if (!tt::checked_mul(c, sizeof(T), &bytes) || !tt::can_alloc_hw(bytes)) {
             c = need;
-            if (!tt::checked_mul(c, sizeof(T), &bytes)) return false;
+            if (!tt::checked_mul(c, sizeof(T), &bytes) || !tt::can_alloc_hw(bytes)) return false;
         }
         T *q = (T *)realloc(p_, bytes);
         if (!q && c > need) {
-            if (!tt::checked_mul(need, sizeof(T), &bytes)) return false;
+            if (!tt::checked_mul(need, sizeof(T), &bytes) || !tt::can_alloc_hw(bytes)) return false;
             c = need;
             q = (T *)realloc(p_, bytes);
         }
@@ -1788,24 +1790,34 @@ public:
     HRESULT WINAPI AddGroup(unsigned vc, unsigned fc, unsigned vpf, unsigned *fdata, D3DRMGROUPINDEX *ret) override
     {
         if (!ret || !tt_mem_writable(ret, sizeof *ret)) return E_INVALIDARG;
-        if (vc > 0x1000000u || fc > 0x1000000u) return E_OUTOFMEMORY;
+        size_t vbytes = 0;
+        if (!tt::checked_mul((size_t)vc, sizeof(D3DRMVERTEX_), &vbytes) ||
+            (vbytes && !tt::can_alloc_hw(vbytes)))
+            return E_OUTOFMEMORY;
         Group g;
         if (!g.verts.try_resize(vc)) return E_OUTOFMEMORY;
         if (fc && fdata) {
             if (vpf) {
-                uint64_t total = (uint64_t)fc * vpf;
-                if (total > 0x1000000u) return E_OUTOFMEMORY;
-                if (!tt_probe_read_array(fdata, (size_t)total, sizeof(unsigned))) return E_INVALIDARG;
-                if (!g.face_data.try_assign(fdata, (size_t)total)) return E_OUTOFMEMORY;
+                size_t total = 0, fbytes = 0, combined = 0;
+                if (!tt::checked_mul((size_t)fc, (size_t)vpf, &total) ||
+                    !tt::checked_mul(total, sizeof(unsigned), &fbytes) ||
+                    !tt::checked_add(vbytes, fbytes, &combined))
+                    return E_OUTOFMEMORY;
+                if (!tt_probe_read_array(fdata, total, sizeof(unsigned))) return E_INVALIDARG;
+                if (!tt::can_alloc_hw(combined)) return E_OUTOFMEMORY;
+                if (!g.face_data.try_assign(fdata, total)) return E_OUTOFMEMORY;
             } else {
                 size_t idx = 0;
                 for (unsigned f = 0; f < fc; f++) {
                     if (!tt_mem_readable(fdata + idx, sizeof(unsigned))) return E_INVALIDARG;
                     unsigned n = fdata[idx];
-                    if (n > 0x100000u || idx + 1 + n > 0x1000000u) return D3DRMERR_BADVALUE_;
-                    if (!tt_probe_read_array(fdata + idx, (size_t)(1 + n), sizeof(unsigned))) return E_INVALIDARG;
-                    if (!g.face_data.try_append(fdata + idx, (size_t)(1 + n))) return E_OUTOFMEMORY;
-                    idx += 1 + n;
+                    size_t cnt = 0, next_idx = 0;
+                    if (!tt::checked_add((size_t)n, (size_t)1, &cnt) ||
+                        !tt::checked_add(idx, cnt, &next_idx))
+                        return E_OUTOFMEMORY;
+                    if (!tt_probe_read_array(fdata + idx, cnt, sizeof(unsigned))) return E_INVALIDARG;
+                    if (!g.face_data.try_append(fdata + idx, cnt)) return E_OUTOFMEMORY;
+                    idx = next_idx;
                 }
             }
         }
@@ -1814,6 +1826,7 @@ public:
         D3DRMGROUPINDEX gid = 0;
         {
             tt::ScopedLock l(st_.mu);
+            if (!d3drm_vec_ready(groups_)) return E_OUTOFMEMORY;
             gid = (D3DRMGROUPINDEX)groups_.size();
             groups_.push_back(std::move(g));
         }
@@ -2137,10 +2150,10 @@ static HRESULT xfile_read_source(void *source, D3DRMLOADOPTIONS flags, XBuf &out
 static bool x_is_ident0(unsigned char c) { return isalpha(c) || c == '_'; }
 static bool x_is_ident(unsigned char c) { return isalnum(c) || c == '_' || c == '-'; }
 
-template <class T> static bool d3drm_vec_ready(std::vector<T> &v, size_t add = 1)
+template <class T> static bool d3drm_vec_ready(std::vector<T> &v, size_t add)
 {
     size_t need = 0;
-    if (!tt::checked_add(v.size(), add, &need)) return false;
+    if (!tt::checked_add(v.size(), add, &need) || need > v.max_size()) return false;
     if (need <= v.capacity()) return true;
     size_t cap = v.capacity() ? v.capacity() : 16;
     while (cap < need) {
@@ -2148,6 +2161,7 @@ template <class T> static bool d3drm_vec_ready(std::vector<T> &v, size_t add = 1
         if (!tt::checked_mul(cap, (size_t)2, &dbl)) { cap = need; break; }
         cap = dbl;
     }
+    if (cap > v.max_size()) cap = v.max_size();
     size_t bytes = 0;
     if (!tt::checked_mul(cap, sizeof(T), &bytes) || !tt::try_alloc_probe(bytes)) {
         if (cap == need) return false;
@@ -2855,8 +2869,7 @@ public:
     {
         const auto &nums = node.nums;
         size_t nverts = 0;
-        if (nums.size() < 2 || !x_to_count(nums[0], 0x100000u, nverts)) return D3DRMERR_BADFILE_;
-        if (nverts > (nums.size() - 2u) / 3u) return D3DRMERR_BADFILE_;
+        if (nums.size() < 2 || !x_to_count(nums[0], (nums.size() - 2u) / 3u, nverts)) return D3DRMERR_BADFILE_;
         struct LoadXState {
             std::vector<D3DVECTOR_> verts;
             std::vector<LoadedFace> lfaces;
@@ -2884,19 +2897,23 @@ public:
             delete xs;
             return r;
         };
+        if (!d3drm_vec_ready(verts, nverts)) return finish(E_OUTOFMEMORY);
         verts.resize(nverts);
         for (size_t i = 0; i < nverts; i++) {
             verts[i] = { (D3DVALUE)nums[1u + i * 3u], (D3DVALUE)nums[1u + i * 3u + 1u], (D3DVALUE)nums[1u + i * 3u + 2u] };
         }
         size_t pos = 1u + nverts * 3u;
         size_t nfaces = 0;
-        if (pos >= nums.size() || !x_to_count(nums[pos++], 0x100000u, nfaces)) return finish(D3DRMERR_BADFILE_);
-        if (nfaces > nums.size() - pos) return finish(D3DRMERR_BADFILE_);
+        if (pos >= nums.size()) return finish(D3DRMERR_BADFILE_);
+        if (!x_to_count(nums[pos], nums.size() - pos - 1u, nfaces)) return finish(D3DRMERR_BADFILE_);
+        pos++;
+        if (!d3drm_vec_ready(lfaces, nfaces)) return finish(E_OUTOFMEMORY);
         lfaces.resize(nfaces);
         for (size_t f = 0; f < nfaces; f++) {
             size_t nv = 0;
-            if (pos >= nums.size() || !x_to_count(nums[pos++], 0x10000u, nv)) return finish(D3DRMERR_BADFILE_);
-            if (nv > nums.size() - pos) return finish(D3DRMERR_BADFILE_);
+            if (pos >= nums.size() || !x_to_count(nums[pos], nums.size() - pos - 1u, nv)) return finish(D3DRMERR_BADFILE_);
+            pos++;
+            if (!d3drm_vec_ready(lfaces[f].vidx, nv)) return finish(E_OUTOFMEMORY);
             lfaces[f].vidx.resize(nv);
             for (size_t k = 0; k < nv; k++) {
                 DWORD vi = 0;
@@ -2905,22 +2922,26 @@ public:
         }
         /* Optional child blocks: MeshNormals, MeshTextureCoords, MeshMaterialList */
         bool has_norms = false;
+        if (!d3drm_vec_ready(uvs, nverts)) return finish(E_OUTOFMEMORY);
         uvs.assign(nverts, { 0.0f, 0.0f });
         for (const auto &ch : node.children) {
             if (ch.is_ref) continue;
             if (strcasecmp(ch.type.c_str(), "MeshNormals") == 0) {
                 const auto &cn = ch.nums;
                 size_t nn = 0;
-                if (cn.size() >= 2 && x_to_count(cn[0], 0x100000u, nn) && nn <= (cn.size() - 2u) / 3u) {
+                if (cn.size() >= 2 && x_to_count(cn[0], (cn.size() - 2u) / 3u, nn)) {
+                    if (!d3drm_vec_ready(norms, nn)) return finish(E_OUTOFMEMORY);
                     norms.resize(nn);
                     for (size_t i = 0; i < nn; i++)
                         norms[i] = { (D3DVALUE)cn[1u + i * 3u], (D3DVALUE)cn[1u + i * 3u + 1u], (D3DVALUE)cn[1u + i * 3u + 2u] };
                     size_t np = 1u + nn * 3u;
                     size_t nfn = 0;
-                    if (np < cn.size() && x_to_count(cn[np++], 0x100000u, nfn)) {
+                    if (np < cn.size() && x_to_count(cn[np++], (size_t)UINT32_MAX, nfn)) {
                         for (size_t f = 0; f < nfn && f < nfaces && np < cn.size(); f++) {
                             size_t nv = 0;
-                            if (!x_to_count(cn[np++], 0x10000u, nv) || nv > cn.size() - np) break;
+                            if (!x_to_count(cn[np], cn.size() - np - 1u, nv)) break;
+                            np++;
+                            if (!d3drm_vec_ready(lfaces[f].nidx, nv)) return finish(E_OUTOFMEMORY);
                             lfaces[f].nidx.resize(nv);
                             for (size_t k = 0; k < nv; k++) {
                                 DWORD ni = 0;
@@ -2933,7 +2954,7 @@ public:
             } else if (strcasecmp(ch.type.c_str(), "MeshTextureCoords") == 0) {
                 const auto &cn = ch.nums;
                 size_t nuv = 0;
-                if (!cn.empty() && x_to_count(cn[0], 0x100000u, nuv)) {
+                if (!cn.empty() && x_to_count(cn[0], (size_t)UINT32_MAX, nuv)) {
                     size_t cap = std::min(nuv, std::min(nverts, (cn.size() - 1u) / 2u));
                     for (size_t i = 0; i < cap; i++)
                         uvs[i] = { (D3DVALUE)cn[1u + i * 2u], (D3DVALUE)cn[1u + i * 2u + 1u] };
@@ -2941,7 +2962,7 @@ public:
             } else if (strcasecmp(ch.type.c_str(), "MeshMaterialList") == 0) {
                 const auto &cn = ch.nums;
                 size_t nm = 0, nfi = 0;
-                if (cn.size() >= 2 && x_to_count(cn[0], 0x10000u, nm) && x_to_count(cn[1], 0x100000u, nfi)) {
+                if (cn.size() >= 2 && x_to_count(cn[0], (size_t)UINT32_MAX, nm) && x_to_count(cn[1], (size_t)UINT32_MAX, nfi)) {
                     for (const auto &mc : ch.children) {
                         if (mc.is_ref || strcasecmp(mc.type.c_str(), "Material") != 0) continue;
                         if (lmats.size() >= nm) break;
@@ -2978,6 +2999,11 @@ public:
                                 }
                             }
                         }
+                        if (!d3drm_vec_ready(lmats)) {
+                            if (lm.mat) lm.mat->Release();
+                            if (lm.tex) lm.tex->dec();
+                            return finish(E_OUTOFMEMORY);
+                        }
                         lmats.push_back(lm);
                     }
                     if (!lmats.empty()) {
@@ -2996,7 +3022,10 @@ public:
         }
         /* Generate smooth vertex normals in double precision when MeshNormals is absent */
         if (!has_norms) {
-            std::vector<double> nx(nverts, 0.0), ny(nverts, 0.0), nz(nverts, 0.0);
+            std::vector<double> nx, ny, nz;
+            if (!d3drm_vec_ready(nx, nverts) || !d3drm_vec_ready(ny, nverts) || !d3drm_vec_ready(nz, nverts))
+                return finish(E_OUTOFMEMORY);
+            nx.assign(nverts, 0.0); ny.assign(nverts, 0.0); nz.assign(nverts, 0.0);
             for (const auto &lf : lfaces) {
                 if (lf.vidx.size() >= 3) {
                     DWORD i0 = lf.vidx[0], i1 = lf.vidx[1], i2 = lf.vidx[2];
@@ -3020,21 +3049,28 @@ public:
                     }
                 }
             }
+            if (!d3drm_vec_ready(norms, nverts)) return finish(E_OUTOFMEMORY);
             norms.assign(nverts, { 0.0f, 0.0f, 0.0f });
             for (size_t i = 0; i < nverts; i++) {
                 double len = sqrt(nx[i] * nx[i] + ny[i] * ny[i] + nz[i] * nz[i]);
                 if (isfinite(len) && len > 0.0)
                     norms[i] = { (D3DVALUE)(nx[i] / len), (D3DVALUE)(ny[i] / len), (D3DVALUE)(nz[i] / len) };
             }
-            for (auto &lf : lfaces) lf.nidx = lf.vidx;
+            for (auto &lf : lfaces) {
+                if (!d3drm_vec_ready(lf.nidx, lf.vidx.size())) return finish(E_OUTOFMEMORY);
+                lf.nidx = lf.vidx;
+            }
         } else {
             for (auto &lf : lfaces) {
-                if (lf.nidx.size() != lf.vidx.size()) lf.nidx = lf.vidx;
+                if (lf.nidx.size() != lf.vidx.size()) {
+                    if (!d3drm_vec_ready(lf.nidx, lf.vidx.size())) return finish(E_OUTOFMEMORY);
+                    lf.nidx = lf.vidx;
+                }
             }
         }
         /* Build D3DRMFace objects (carrying copied vertex/normal data) */
         std::vector<ID3DRMFace2 *> new_faces;
-        new_faces.reserve(nfaces);
+        if (!d3drm_vec_ready(new_faces, nfaces)) return finish(E_OUTOFMEMORY);
         for (const auto &lf : lfaces) {
             auto *face = new (std::nothrow) D3DRMFace();
             if (!face) {
@@ -3059,9 +3095,8 @@ public:
 
         /* Append consistently across all geometry arrays (matches Windows D3DRM Load semantics) */
         std::vector<ComBox<ID3DRMFace2>> new_face_boxes;
-        new_face_boxes.reserve(new_faces.size());
-        bool oom = false;
-        for (size_t i = 0; i < new_faces.size(); i++) {
+        bool oom = !d3drm_vec_ready(new_face_boxes, new_faces.size());
+        for (size_t i = 0; !oom && i < new_faces.size(); i++) {
             ComBox<ID3DRMFace2> fb = adopt_com(new_faces[i]);
             new_faces[i] = nullptr;
             if (!fb) { oom = true; break; }
@@ -3069,8 +3104,14 @@ public:
         }
         if (!oom) {
             tt::ScopedLock l(st_.mu);
-            if (verts.size() > 0x100000u - verts_.size() || norms.size() > 0x100000u - norms_.size() ||
-                lfaces.size() > 0x100000u - loaded_faces_.size() || lmats.size() > 0x10000u - loaded_mats_.size()) {
+            size_t tv = 0, tn = 0, tf = 0, tm = 0;
+            if (!tt::checked_add(verts_.size(), verts.size(), &tv) || tv > UINT32_MAX ||
+                !tt::checked_add(norms_.size(), norms.size(), &tn) || tn > UINT32_MAX ||
+                !tt::checked_add(loaded_faces_.size(), lfaces.size(), &tf) || tf > UINT32_MAX ||
+                !tt::checked_add(loaded_mats_.size(), lmats.size(), &tm) || tm > (size_t)INT32_MAX ||
+                !d3drm_vec_ready(loaded_faces_, lfaces.size()) ||
+                !d3drm_vec_ready(loaded_mats_, lmats.size()) ||
+                !d3drm_vec_ready(faces_, new_face_boxes.size())) {
                 oom = true;
             } else {
                 DWORD vbase = (DWORD)verts_.size();
@@ -3407,19 +3448,20 @@ public:
         HRESULT WINAPI AddFaces(DWORD vc, D3DVECTOR_ *v, DWORD nc, D3DVECTOR_ *n, DWORD *fd, ID3DRMArray **arr) override { return b->add_faces_impl(vc, v, nc, n, fd, arr); }
         HRESULT WINAPI ReserveSpace(DWORD vc, DWORD nc, DWORD fc) override
         {
+            size_t vbytes = 0, nbytes = 0, fbytes = 0, total = 0;
+            if (!tt::checked_mul((size_t)vc, sizeof(D3DVECTOR_) + sizeof(UvPair) + sizeof(D3DCOLOR), &vbytes) ||
+                !tt::checked_mul((size_t)nc, sizeof(D3DVECTOR_), &nbytes) ||
+                !tt::checked_mul((size_t)fc, sizeof(ComBox<ID3DRMFace2>), &fbytes) ||
+                !tt::checked_add(vbytes, nbytes, &total) ||
+                !tt::checked_add(total, fbytes, &total) ||
+                (total && !tt::can_alloc_hw(total)))
+                return E_OUTOFMEMORY;
             TryVec<D3DVECTOR_> nv, nn;
             TryVec<UvPair> nuv;
             TryVec<D3DCOLOR> ncol;
             if (vc && (!nv.try_reserve(vc) || !nuv.try_reserve(vc) || !ncol.try_reserve(vc))) return E_OUTOFMEMORY;
             if (nc && !nn.try_reserve(nc)) return E_OUTOFMEMORY;
-            if (fc) {
-                size_t fbytes = 0;
-                if (!tt::checked_mul((size_t)fc, sizeof(ComBox<ID3DRMFace2>), &fbytes)) return E_OUTOFMEMORY;
-                void *fp = malloc(fbytes);
-                asm volatile("" : "+r"(fp) :: "memory");
-                if (!fp) return E_OUTOFMEMORY;
-                free(fp);
-            }
+            if (fbytes && !tt::try_alloc_probe(fbytes)) return E_OUTOFMEMORY;
             {
                 tt::ScopedLock l(b->st_.mu);
                 if (vc > b->verts_.capacity() && nv.capacity() >= b->verts_.size()) { nv.try_copy_from(b->verts_); b->verts_.swap(nv); }
@@ -7751,18 +7793,27 @@ public:
     {
         if (!p) { tt::ScopedLock l(mu_); search_path_.clear(); return D3DRM_OK_; }
         size_t n = 0;
-        if (!tt_safe_strnlen(p, 1, 4096, &n) || n >= 4096) return E_INVALIDARG;
-        std::string tmp(p, n);
+        if (!tt_peek_len(p, &n)) return E_INVALIDARG;
+        std::string tmp;
+        if (!tt_probe_try_resize_str(tmp, n)) return E_OUTOFMEMORY;
+        if (n && !tt_peek_copy(tmp.data(), p, n)) return E_INVALIDARG;
         tt::ScopedLock l(mu_); search_path_.swap(tmp); return D3DRM_OK_;
     }
     HRESULT add_search_path(const char *p)
     {
         if (!p) return D3DRMERR_BADVALUE_;
         size_t n = 0;
-        if (!tt_safe_strnlen(p, 1, 4096, &n) || n >= 4096) return E_INVALIDARG;
-        std::string tmp(p, n);
+        if (!tt_peek_len(p, &n)) return E_INVALIDARG;
+        std::string tmp;
+        if (!tt_probe_try_resize_str(tmp, n)) return E_OUTOFMEMORY;
+        if (n && !tt_peek_copy(tmp.data(), p, n)) return E_INVALIDARG;
         tt::ScopedLock l(mu_);
-        if (!search_path_.empty()) search_path_.push_back(';');
+        size_t sep = search_path_.empty() ? 0u : 1u, need = 0;
+        if (!tt::checked_add(search_path_.size(), sep, &need) ||
+            !tt::checked_add(need, n, &need) ||
+            !tt::try_str_reserve(search_path_, need))
+            return E_OUTOFMEMORY;
+        if (sep) search_path_.push_back(';');
         search_path_.append(tmp);
         return D3DRM_OK_;
     }

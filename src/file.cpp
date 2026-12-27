@@ -2750,6 +2750,7 @@ static WINAPI BOOL tt_WriteFileGather(HANDLE h, FILE_SEGMENT_ELEMENT_ *seg, DWOR
  * GetFileInformationByHandle reports */
 static WINAPI BOOL tt_GetVolumeInformationByHandleW(HANDLE h, WCHAR *name, DWORD nl, DWORD *serial, DWORD *maxc, DWORD *flags, WCHAR *fs, DWORD fl)
 {
+    if (!name && !serial && !maxc && !flags && !fs) return TRUE;   /* Win11 26100 (S132-WO-18): fast-return preserving LastError */
     tt::Ref o = file_handle(h); int fd = o ? o->u.file.fd : -1;
     if (fd < 0) { if (o) tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     struct stat st;
@@ -4271,8 +4272,8 @@ static WINAPI BOOL tt_SetFileInformationByHandle(HANDLE h, int cls, void *buf, D
         /* FILE_RENAME_INFO: flags, RootDirectory at P, FileNameLength at 2P, FileName at 2P+4. The name is an ordinary DOS path up to
          * its NUL, FileNameLength and size do not count (sweep205 rename.*; bug: a length in characters moved the file to half of its
          * path). Every value is read once: another thread may write there, and the memory may end behind the NUL. */
-        const size_t P = sizeof(void *), at = 2 * P + 4;
-        if (size < at) { tt_set_last_error(ERROR_BAD_LENGTH); return FALSE; }
+        const size_t P = sizeof(void *), at = 2 * P + 4, min_sz = 2 * P + 8;
+        if (size < min_sz) { tt_set_last_error(ERROR_BAD_LENGTH); return FALSE; }   /* sizeof(FILE_RENAME_INFO): 24 x64, 16 i386 (Win11 26100 S131-WO-04) */
         const uint8_t *b = (const uint8_t *)buf;
         uint32_t flags = 0;
         void *root = nullptr;
@@ -4284,7 +4285,7 @@ static WINAPI BOOL tt_SetFileInformationByHandle(HANDLE h, int cls, void *buf, D
         static void *s_d2n;
         auto d2n = (NTSTATUS (WINAPI *)(const WCHAR *, UNICODE_STRING *, WCHAR **, void *))tt_cached_builtin(&s_d2n, "ntdll", "RtlDosPathNameToNtPathName_U_WithStatus");
         UNICODE_STRING un = {};
-        const bool stream = name[0] == u':';   /* ":x": the new name of the handle's stream, no path (sweep215 setname.-x) */
+        const bool stream = !name.empty() && name[0] == u':';   /* ":x": the new name of the handle's stream, no path (sweep215 setname.-x) */
         if (stream) { un.Buffer = (WCHAR *)name.data(); un.Length = (USHORT)(name.size() * 2); }
         st = name.size() == 0x7FFF ? (NTSTATUS)0xC0000106 /* NAME_TOO_LONG */ : stream ? 0 : d2n((const WCHAR *)name.c_str(), &un, nullptr, nullptr);
         if (st) { set_file_err(nt_error(st), st); return FALSE; }

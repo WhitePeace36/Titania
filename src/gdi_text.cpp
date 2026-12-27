@@ -2883,7 +2883,7 @@ static WINAPI UINT tt_GetOutlineTextMetricsW(HDC h, UINT n, OTM_ *out)
     if (!tt_mem_writable(out, std::min<size_t>(n, need))) return unwritable();
     OTM_ o = {};
     UINT ret = std::min<UINT>(n, need);
-    o.otmSize = ret;
+    o.otmSize = need;   /* Win11 26100 (S131-WO-58): otmSize always reports full required size */
     fill_metrics(dc, font, f, &o.otmTextMetrics);
     {
         tt::ScopedLock fl(m.file->mu);
@@ -4845,8 +4845,8 @@ static WINAPI BOOL tt_RemoveFontResourceExA(LPCSTR name, DWORD flags, void *res)
 /* private to the process and never enumerated */
 static WINAPI HANDLE tt_AddFontMemResourceEx(void *data, DWORD size, void *res, DWORD *count)
 {
-    (void)res;
     if (!data || !size || !count) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    if (res) return nullptr;   /* Win11 26100 (S132-WO-37): non-NULL pReserved fails preserving LastError */
     if (!tt_mem_readable(data, size) || !tt_mem_writable(count, sizeof(DWORD))) {
         tt_set_last_error(ERROR_INVALID_DATA);
         return nullptr;
@@ -5351,7 +5351,7 @@ static WINAPI UINT tt_GetOutlineTextMetricsA(HDC h, UINT n, void *out)
     if (!tt_mem_writable(out, std::min<size_t>(n, need))) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     OTMA_ a = {};
     UINT ret = std::min<UINT>(n, need);
-    a.otmSize = ret;
+    a.otmSize = need;   /* Win11 26100 (S131-WO-58): otmSize always reports full required size */
     memcpy(&a.otmTextMetrics, &w->otmTextMetrics, 44);
     uint8_t tma[56] = {};
     if (tt_GetTextMetricsA(h, tma)) memcpy(&a.otmTextMetrics, tma, sizeof tma);

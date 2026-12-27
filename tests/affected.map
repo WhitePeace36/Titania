@@ -17612,3 +17612,13 @@ src/comm.cpp                         ^test_h21_s2s4_s133w1_1440\b
 src/stdctrls.cpp                     ^test_h21_s2s4_s133w1_1440\b
 src/console_input.cpp                ^test_h21_s2s4_s133w1_1440\b
 tests/test_h21_s2s4_s133w1_1440.c    ^test_h21_s2s4_s133w1_1440\b
+# Sweep 131 W2+W3, Sweep 132 W3, Push 165 Golden Reds S2/S3/S4, H21-S2-21
+src/util/try_alloc.h                 ^test_s131_s132_golden_1440\b
+src/file.cpp                         ^test_s131_s132_golden_1440\b
+src/registry.cpp                     ^test_s131_s132_golden_1440\b
+src/gdi_text.cpp                     ^test_s131_s132_golden_1440\b
+src/nls.cpp                          ^test_s131_s132_golden_1440\b
+src/d3drm.cpp                        ^test_s131_s132_golden_1440\b
+src/d2d1_target.cpp                  ^test_s131_s132_golden_1440\b
+src/d2d1_list.cpp                    ^test_s131_s132_golden_1440\b
+tests/test_s131_s132_golden_1440.c   ^test_s131_s132_golden_1440\b

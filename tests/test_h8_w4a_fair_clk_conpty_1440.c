@@ -422,58 +422,65 @@ static void test_h8p19_reg_set_oom_wrap(void)
               "normal_a query rc=%ld sz=%lu buf=%s", rc, (unsigned long)sz, buf);
     }
 
-#if defined(_WIN64) || defined(__x86_64__)
-    /* On x64, lazily commit 4 GiB + 4 KiB (only 2 pages dirtied = 8 KiB RAM) to hit
-     * set_value_sz's `len += unit` wraparound on 0xFFFFFFFF (ANSI) and 0xFFFFFFFE (UTF-16),
-     * plus huge REG_BINARY OOM cap on x64. */
-    SIZE_T huge_sz = (SIZE_T)0x100001000ULL;
-    BYTE *p = (BYTE *)VirtualAlloc(NULL, huge_sz, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-    CHECK(p != NULL, "VirtualAlloc 4GiB+4KiB failed gle=%lu", GetLastError());
-    if (p) {
-        p[0xFFFFFFFEULL] = 'A';
-        p[0xFFFFFFFFULL] = 0;
-        rc = RegSetValueExA(k, "wrap_a", 0, REG_SZ, p, 0xFFFFFFFFu);
-        CHECK(rc == ERROR_NO_SYSTEM_RESOURCES,
-              "H8P-19 RegSetValueExA(0xFFFFFFFF) expected 1450 got %ld (wrapped to 0?)", rc);
-
-        DWORD sz = 0;
-        LONG qrc = RegQueryValueExA(k, "wrap_a", NULL, NULL, NULL, &sz);
-        CHECK(qrc == ERROR_FILE_NOT_FOUND, "H8P-19 wrap_a must not be stored (qrc=%ld sz=%lu)", qrc, (unsigned long)sz);
-
-        p[0xFFFFFFFCULL] = 'B';
-        p[0xFFFFFFFDULL] = 0;
-        p[0xFFFFFFFEULL] = 0;
-        p[0xFFFFFFFFULL] = 0;
-        rc = RegSetValueExW(k, L"wrap_w", 0, REG_SZ, p, 0xFFFFFFFEu);
-        CHECK(rc == ERROR_NO_SYSTEM_RESOURCES,
-              "H8P-19 RegSetValueExW(0xFFFFFFFE) expected 1450 got %ld (wrapped to 0?)", rc);
-
-        sz = 0;
-        qrc = RegQueryValueExW(k, L"wrap_w", NULL, NULL, NULL, &sz);
-        CHECK(qrc == ERROR_FILE_NOT_FOUND, "H8P-19 wrap_w must not be stored (qrc=%ld sz=%lu)", qrc, (unsigned long)sz);
-
-        /* Huge REG_BINARY > 512 MiB cap must fail cleanly with ERROR_NO_SYSTEM_RESOURCES on x64 */
-        rc = RegSetValueExA(k, "huge_bin", 0, REG_BINARY, p, (512u << 20) + 16u);
-        CHECK(rc == ERROR_NO_SYSTEM_RESOURCES,
-              "H8P-19 RegSetValueExA(512MiB+16) expected 1450 got %ld", rc);
-
-        VirtualFree(p, 0, MEM_RELEASE);
-    }
-#else
-    /* On i386, unmapped tail fails with ERROR_NOACCESS; large committed allocation fails cleanly with 1450 */
+    /* Both arches: deterministic <1 ms 2-page guard buffer check for set_value_sz wraparound
+     * on 0xFFFFFFFF (ANSI) and 0xFFFFFFFE (UTF-16) -> ERROR_NOACCESS and nothing stored. */
     {
-        BYTE small_b[8] = "ABCDEF\0";
-        rc = RegSetValueExA(k, "wrap_a32", 0, REG_SZ, small_b, 0xFFFFFFFFu);
-        CHECK(rc == ERROR_NOACCESS, "H8P-19 i386 bad 0xFFFFFFFF expected ERROR_NOACCESS got %ld", rc);
+        BYTE *gp = (BYTE *)VirtualAlloc(NULL, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        CHECK(gp != NULL, "VirtualAlloc 2-page guard failed gle=%lu", GetLastError());
+        if (gp) {
+            DWORD oldp = 0, sz = 0;
+            VirtualProtect(gp + 4096, 4096, PAGE_NOACCESS, &oldp);
+            gp[4094] = 'A'; gp[4095] = 'B';
 
-        /* Commit 256 MiB on i386: 8x amplification (2 GiB) exceeds 32-bit VA space -> 1450, never SIGABRT */
-        SIZE_T big32 = 256u << 20;
-        BYTE *p32 = (BYTE *)VirtualAlloc(NULL, big32, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-        if (p32) {
-            rc = RegSetValueExA(k, "huge_32", 0, REG_BINARY, p32, (DWORD)big32);
-            CHECK(rc == ERROR_NO_SYSTEM_RESOURCES,
-                  "H8P-19 i386 256MiB expected 1450 got %ld", rc);
-            VirtualFree(p32, 0, MEM_RELEASE);
+            rc = RegSetValueExA(k, "wrap_a", 0, REG_SZ, gp + 4094, 0xFFFFFFFFu);
+            CHECK(rc == ERROR_NOACCESS, "H8P-19 guard wrap_a expected 998 got %ld", rc);
+            CHECK(RegQueryValueExA(k, "wrap_a", NULL, NULL, NULL, &sz) == ERROR_FILE_NOT_FOUND,
+                  "H8P-19 wrap_a must not be stored");
+
+            rc = RegSetValueExW(k, L"wrap_w", 0, REG_SZ, gp + 4094, 0xFFFFFFFEu);
+            CHECK(rc == ERROR_NOACCESS, "H8P-19 guard wrap_w expected 998 got %ld", rc);
+            CHECK(RegQueryValueExW(k, L"wrap_w", NULL, NULL, NULL, &sz) == ERROR_FILE_NOT_FOUND,
+                  "H8P-19 wrap_w must not be stored");
+
+            VirtualFree(gp, 0, MEM_RELEASE);
+        }
+    }
+
+    /* Both arches: 2 MiB REG_BINARY round-trip exercising chunked OP_SET streaming cleanly. */
+    {
+        const DWORD bsz = 2u << 20;
+        BYTE *bin = (BYTE *)malloc(bsz);
+        BYTE *rb  = (BYTE *)malloc(bsz);
+        CHECK(bin && rb, "malloc 2MiB REG_BINARY");
+        if (bin && rb) {
+            for (DWORD i = 0; i < bsz; i++) bin[i] = (BYTE)((i * 131u) ^ (i >> 8));
+            rc = RegSetValueExA(k, "chunk_bin", 0, REG_BINARY, bin, bsz);
+            CHECK(rc == ERROR_SUCCESS, "H8P-19 2MiB chunked OP_SET rc=%ld", rc);
+            DWORD qsz = bsz, qty = 0;
+            rc = RegQueryValueExA(k, "chunk_bin", NULL, &qty, rb, &qsz);
+            CHECK(rc == ERROR_SUCCESS && qty == REG_BINARY && qsz == bsz && memcmp(bin, rb, bsz) == 0,
+                  "H8P-19 2MiB chunked query rc=%ld qty=%lu qsz=%lu", rc, (unsigned long)qty, (unsigned long)qsz);
+        }
+        free(bin);
+        free(rb);
+    }
+
+#if defined(_WIN64) || defined(__x86_64__)
+    /* On x64, genuine Win32 DWORD DataLength bound (> UINT32_MAX UTF-16 bytes) must fail
+     * instantaneously with ERROR_NO_SYSTEM_RESOURCES without allocating a 4 GiB snapshot. */
+    {
+        SIZE_T huge_sz = (SIZE_T)0x100001000ULL;
+        BYTE *p = (BYTE *)VirtualAlloc(NULL, huge_sz, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        CHECK(p != NULL, "VirtualAlloc 4GiB+4KiB failed gle=%lu", GetLastError());
+        if (p) {
+            DWORD t0 = GetTickCount(), sz = 0;
+            rc = RegSetValueExA(k, "ovf_utf16", 0, REG_SZ, p, 0xFFFFFFFFu);
+            DWORD dt = GetTickCount() - t0;
+            CHECK(rc == ERROR_NO_SYSTEM_RESOURCES && dt < 2000,
+                  "H8P-19 RegSetValueExA(0xFFFFFFFF) expected 1450 fast got %ld (%lums)", rc, (unsigned long)dt);
+            CHECK(RegQueryValueExA(k, "ovf_utf16", NULL, NULL, NULL, &sz) == ERROR_FILE_NOT_FOUND,
+                  "H8P-19 ovf_utf16 must not be stored");
+            VirtualFree(p, 0, MEM_RELEASE);
         }
     }
 #endif

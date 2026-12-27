@@ -1910,7 +1910,9 @@ static int lcmap(const tt_nls_locale *L, DWORD flags, const WCHAR *s, int sl, WC
         if (U_SUCCESS(e)) r.assign((const char16_t *)t.get(), (size_t)n);
     } else if (casef) case_map((flags & LCMAP_LINGUISTIC_CASING) ? L : nullptr, casef == LCMAP_UPPERCASE, (WCHAR *)r.data(), (int)r.size());
     if (flags & LCMAP_BYTEREV) for (auto &c : r) c = (char16_t)((c >> 8) | (c << 8));
-    return put_out(r, d, dl);
+    int ret = put_out(r, d, dl);
+    if (ret > 0 && casef == (LCMAP_LOWERCASE | LCMAP_UPPERCASE)) tt_set_last_error(0);   /* Win11 26100 (S131-WO-40) */
+    return ret;
 }
 
 /* ================================================================== exports */

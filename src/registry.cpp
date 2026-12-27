@@ -34,6 +34,7 @@
 #include "util/crc32.h"
 #include "util/drive_links.h"
 #include "util/guest_copy.h"
+#include "util/mb_tail.h"
 #include "util/try_alloc.h"
 #include "util/display_guid.h"
 #include "util/gpu_name.h"
@@ -5440,43 +5441,75 @@ LONG from_ansi_try(const BYTE *d, DWORD len, std::vector<uint8_t> &out)
 {
     out.clear();
     if (!len) return ERROR_SUCCESS;
-    std::unique_ptr<char[]> snap(new (std::nothrow) char[len]);
-    if (!snap) return ERROR_NO_SYSTEM_RESOURCES;
-    if (!tt_peek_copy(snap.get(), d, len)) return ERROR_NOACCESS;
-    const char *src = snap.get();
-    size_t total_u16 = 0;
-    if (len <= (DWORD)INT_MAX) {
-        int need = tt_acp_to_utf16(src, (int)len, nullptr, 0);
-        if (need < 0) return ERROR_NO_SYSTEM_RESOURCES;
-        total_u16 = (size_t)need;
-    } else {
-        constexpr DWORD CHUNK = 16u << 20;
-        for (DWORD off = 0; off < len; ) {
-            DWORD take = (len - off) < CHUNK ? (len - off) : CHUNK;
-            int need = tt_acp_to_utf16(src + off, (int)take, nullptr, 0);
-            if (need < 0 || !tt::checked_add<size_t>(total_u16, (size_t)need, &total_u16)) return ERROR_NO_SYSTEM_RESOURCES;
-            off += take;
-        }
-    }
-    size_t bytes = 0;
-    if (!tt::checked_mul<size_t>(total_u16, 2u, &bytes)) return ERROR_NO_SYSTEM_RESOURCES;
-    if (bytes > out.max_size() || !tt::try_alloc_probe(bytes)) return ERROR_NO_SYSTEM_RESOURCES;
-    out.resize(bytes);
-    if (len <= (DWORD)INT_MAX) {
-        tt_acp_to_utf16(src, (int)len, (WCHAR *)out.data(), (int)total_u16);
-    } else {
-        constexpr DWORD CHUNK = 16u << 20;
+    const unsigned cp = tt_acp;
+    const cp_table *cpt = (cp == 65001) ? nullptr : tt_cp_find(cp);
+    const bool sbcs = cpt && cpt->maxchar == 1;
+    /* Genuine Win32/NT DWORD DataLength bound: UTF-16 byte count must fit in UINT32_MAX.
+     * Pre-check minimum possible UTF-16 output size before touching multi-GiB guest buffers. */
+    uint64_t min_bytes = sbcs ? (uint64_t)len * 2u
+                       : (cp == 65001) ? ((uint64_t)len / 3u) * 2u
+                       : (cpt && cpt->maxchar == 2) ? (uint64_t)len : 0u;
+    if (min_bytes > UINT32_MAX || min_bytes > out.max_size() || (min_bytes && !tt::can_alloc_hw((size_t)min_bytes)))
+        return ERROR_NO_SYSTEM_RESOURCES;
+    constexpr size_t CHUNK = 256u << 10;
+    size_t buf_cap = len < CHUNK ? (size_t)len : CHUNK;
+    std::unique_ptr<char[]> chunk(new (std::nothrow) char[buf_cap + 4]);
+    if (!chunk) return ERROR_NO_SYSTEM_RESOURCES;
+    if (sbcs) {
+        size_t bytes = (size_t)len * 2u;
+        if (!tt::try_alloc_probe(bytes)) return ERROR_NO_SYSTEM_RESOURCES;
+        out.resize(bytes);
         size_t wpos = 0;
         for (DWORD off = 0; off < len; ) {
-            DWORD take = (len - off) < CHUNK ? (len - off) : CHUNK;
-            size_t rem = total_u16 - wpos;
-            int need = tt_acp_to_utf16(src + off, (int)take, (WCHAR *)(out.data() + wpos * 2),
-                                       (int)(rem < (size_t)INT_MAX ? rem : (size_t)INT_MAX));
-            if (need < 0) { out.clear(); return ERROR_NO_SYSTEM_RESOURCES; }
+            DWORD take = (len - off) < CHUNK ? (len - off) : (DWORD)CHUNK;
+            if (!tt_peek_copy(chunk.get(), d + off, take)) { out.clear(); return ERROR_NOACCESS; }
+            int need = tt_mb_to_utf16(cp, chunk.get(), (int)take, (WCHAR *)(out.data() + wpos * 2u), (int)(len - wpos));
+            if (need < 0 || (size_t)need > len - wpos) { out.clear(); return ERROR_NO_SYSTEM_RESOURCES; }
             wpos += (size_t)need;
             off += take;
         }
+        out.resize(wpos * 2u);
+        return ERROR_SUCCESS;
     }
+    size_t carry = 0, wpos = 0;
+    for (DWORD off = 0; off < len; ) {
+        DWORD take = (len - off) < CHUNK ? (len - off) : (DWORD)CHUNK;
+        if (!tt_peek_copy(chunk.get() + carry, d + off, take)) { out.clear(); return ERROR_NOACCESS; }
+        off += take;
+        size_t avail = carry + (size_t)take;
+        size_t tail = (off < len) ? tt_mb_tail(cp, chunk.get(), avail) : 0;
+        size_t conv = avail - tail;
+        if (conv) {
+            int need = tt_mb_to_utf16(cp, chunk.get(), (int)conv, nullptr, 0);
+            if (need < 0) { out.clear(); return ERROR_NO_SYSTEM_RESOURCES; }
+            size_t new_u16 = 0, new_bytes = 0;
+            if (!tt::checked_add<size_t>(wpos, (size_t)need, &new_u16) ||
+                !tt::checked_mul<size_t>(new_u16, 2u, &new_bytes) ||
+                new_bytes > UINT32_MAX || new_bytes > out.max_size()) {
+                out.clear();
+                return ERROR_NO_SYSTEM_RESOURCES;
+            }
+            if (new_bytes > out.capacity()) {
+                size_t cap = out.capacity() ? out.capacity() + out.capacity() / 2
+                           : (size_t)(len < (1u << 20) ? (uint64_t)len * 2u : new_bytes);
+                if (cap < new_bytes) cap = new_bytes;
+                if (cap > UINT32_MAX) cap = UINT32_MAX;
+                if (cap > out.max_size()) cap = out.max_size();
+                if (!tt::try_alloc_probe(cap)) {
+                    cap = new_bytes;
+                    if (!tt::try_alloc_probe(cap)) { out.clear(); return ERROR_NO_SYSTEM_RESOURCES; }
+                }
+                out.reserve(cap);
+            }
+            out.resize(new_bytes);
+            int wrote = tt_mb_to_utf16(cp, chunk.get(), (int)conv, (WCHAR *)(out.data() + wpos * 2u), need);
+            if (wrote < 0 || (size_t)wrote > (size_t)need) { out.clear(); return ERROR_NO_SYSTEM_RESOURCES; }
+            wpos += (size_t)wrote;
+        }
+        if (tail) memmove(chunk.get(), chunk.get() + conv, tail);
+        carry = tail;
+    }
+    out.resize(wpos * 2u);
     return ERROR_SUCCESS;
 }
 
@@ -7615,6 +7648,17 @@ LONG save_key(HANDLE h, const char16_t *file, const void *sa, DWORD format = TT_
     const bool nul = lower(full_path(file)) == u"\\\\.\\nul";
     std::string path = host_path(file);
     if (path.empty() && !nul) return ERROR_PATH_NOT_FOUND;
+    if (!nul) {
+        /* Win11 26100 (S131-WO-39): target path parent is checked before format flags. */
+        size_t slash = path.rfind('/');
+        if (slash != std::string::npos) {
+            struct stat pst;
+            std::string dir = slash ? path.substr(0, slash) : std::string("/");
+            if (stat(dir.c_str(), &pst) != 0) return save_file_error(path, errno);
+            if (!S_ISDIR(pst.st_mode)) return ERROR_PATH_NOT_FOUND;
+        }
+    }
+    if (format != 1 && format != 2 && format != 4) return ERROR_INVALID_PARAMETER;
     std::vector<uint8_t> buf;
     if (LONG e = key_bytes(h, format, buf, nul ? nullptr : path.c_str())) return e;
     if (nul) return ERROR_INVALID_FUNCTION;   /* q1440.nul.RegSaveKeyW.NUL */
@@ -7906,7 +7950,9 @@ LONG load_app_key(const char16_t *file, HANDLE *out, DWORD sam, DWORD options, D
     FileId id = file_id(path);
     bool saw_sd = false, saw_link = false;
     LONG r = load_tree(path, root, &saw_sd, &saw_link);
-    if (r == ERROR_FILE_NOT_FOUND) {   /* a new hive file */
+    struct stat empty_st;
+    if (r == ERROR_FILE_NOT_FOUND ||
+        (r == 1009 /* ERROR_BADDB */ && stat(path.c_str(), &empty_st) == 0 && S_ISREG(empty_st.st_mode) && empty_st.st_size == 0)) {   /* new or pre-created 0-byte hive file (Win11 26100 S132-WO-84) */
         int e = reg.hv[0].lock_err;   /* (without the lock it could be another process's new file by now) */
         if (e || (!save_tree(root, path, true) && (e = errno))) { if (file_lfd >= 0) close(file_lfd); delete root; return e == ENOENT || e == ENOTDIR ? ERROR_PATH_NOT_FOUND : save_error(e); }
         id = file_id(path);
@@ -9611,9 +9657,9 @@ static WINAPI LONG tt_RegSaveKeyW(HANDLE k, LPCWSTR file, void *sa) { Str sfile(
 static WINAPI LONG tt_RegSaveKeyA(HANDLE k, LPCSTR file, void *sa) { StrA sfile(file); TT_REG_CALL_ARGS(sfile.ok); return save_key(k, sfile.s, sa); }
 /* REG_STANDARD_FORMAT 1, REG_LATEST_FORMAT 2, REG_NO_COMPRESSION 4: one format here */
 static WINAPI LONG tt_RegSaveKeyExW(HANDLE k, LPCWSTR file, void *sa, DWORD flags)
-{ Str sfile(file); TT_REG_CALL_ARGS(sfile.ok); if (flags != 1 && flags != 2 && flags != 4) return ERROR_INVALID_PARAMETER; return save_key(k, sfile.s, sa, flags); }
+{ Str sfile(file); TT_REG_CALL_ARGS(sfile.ok); return save_key(k, sfile.s, sa, flags); }
 static WINAPI LONG tt_RegSaveKeyExA(HANDLE k, LPCSTR file, void *sa, DWORD flags)
-{ StrA sfile(file); TT_REG_CALL_ARGS(sfile.ok); if (flags != 1 && flags != 2 && flags != 4) return ERROR_INVALID_PARAMETER; return save_key(k, sfile.s, sa, flags); }
+{ StrA sfile(file); TT_REG_CALL_ARGS(sfile.ok); return save_key(k, sfile.s, sa, flags); }
 static WINAPI LONG tt_RegRestoreKeyW(HANDLE k, LPCWSTR file, DWORD flags) { Str sfile(file); TT_REG_CALL_ARGS(sfile.ok); return restore_key(k, sfile.s, flags); }
 static WINAPI LONG tt_RegRestoreKeyA(HANDLE k, LPCSTR file, DWORD flags) { StrA sfile(file); TT_REG_CALL_ARGS(sfile.ok); return restore_key(k, sfile.s, flags); }
 static WINAPI LONG tt_RegLoadKeyW(HANDLE k, LPCWSTR sub, LPCWSTR file) { Str ssub(sub); Str sfile(file); TT_REG_CALL_ARGS(ssub.ok && sfile.ok); return load_key(k, ssub.s, sfile.s); }

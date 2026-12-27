@@ -429,15 +429,24 @@ static void test_open36_actctx_cookie_tag(void)
         CHECK(s121_guarded(do_deact) && seen_code == 0xC015000F && !(seen_flags & EXCEPTION_NONCONTINUABLE),
               "early force exc=%08lx fl=%lx", (unsigned long)seen_code, (unsigned long)seen_flags);
 
-        /* Cleanly deactivate c2 then c1 */
-        CHECK(DeactivateActCtx(0, c2) && DeactivateActCtx(0, c1), "clean deactivate c2,c1");
+        /* Deactivate c2 leaving c1 active (act_depth == 1), then re-deactivate stale tagged c2 -> 0xC0150010 */
+        CHECK(DeactivateActCtx(0, c2), "clean deactivate c2");
 
-        /* Already-deactivated real (tagged!) cookie -> STATUS_SXS_INVALID_DEACTIVATION (0xC0150010) */
+        g_deact_flags = 0;
+        g_deact_cookie = c2;
+        seen_code = seen_flags = 0;
+        CHECK(s121_guarded(do_deact) && seen_code == 0xC0150010 && (seen_flags & EXCEPTION_NONCONTINUABLE),
+              "stale tagged cookie non-empty stack exc=%08lx fl=%lx", (unsigned long)seen_code, (unsigned long)seen_flags);
+
+        /* Cleanly deactivate c1 (stack now empty: act_depth == 0); Win11 26100 S126-WO-03 empty-stack
+         * DeactivateActCtx with valid-format cookie returns TRUE, keeps LastError, raises no exception. */
+        CHECK(DeactivateActCtx(0, c1), "clean deactivate c1");
+        SetLastError(0x13572468u);
         g_deact_flags = 0;
         g_deact_cookie = c1;
         seen_code = seen_flags = 0;
-        CHECK(s121_guarded(do_deact) && seen_code == 0xC0150010 && (seen_flags & EXCEPTION_NONCONTINUABLE),
-              "stale tagged cookie exc=%08lx fl=%lx", (unsigned long)seen_code, (unsigned long)seen_flags);
+        CHECK(!s121_guarded(do_deact) && seen_code == 0 && GetLastError() == 0x13572468u,
+              "empty-stack tagged cookie exc=%08lx gle=%#lx", (unsigned long)seen_code, (unsigned long)GetLastError());
 
         CHECK(DeactivateActCtx(0, 0), "cookie 0 is no-op");
         ReleaseActCtx(h);

@@ -76,35 +76,32 @@ static void test_rpc_ep_inq(void)
         }
     }
 
-    /* Cap behavior: open 256 simultaneously, 257th must return RPC_S_OUT_OF_MEMORY (14) without evicting [0] */
-    void *ctxs[256];
+    /* Uncapped ep inq handles (P167-WAVE884-CAP): open 257 simultaneously, all stay valid and close cleanly */
+    void *ctxs[257];
     memset(ctxs, 0, sizeof ctxs);
     int opened = 0;
-    for (int i = 0; i < 256; i++) {
+    for (int i = 0; i < 257; i++) {
         LONG st = fnBegin(NULL, 0, NULL, 0, NULL, &ctxs[i]);
         if (st != 0 || !ctxs[i]) {
-            CHECK(0, "cap open %d failed st=%ld", i, (long)st);
+            CHECK(0, "open %d failed st=%ld", i, (long)st);
             break;
         }
         opened++;
     }
-    CHECK(opened == 256, "opened 256 ep inq handles (got %d)", opened);
+    CHECK(opened == 257, "opened 257 ep inq handles uncapped (got %d)", opened);
 
-    void *extra = (void *)(uintptr_t)0xdeadbeef;
-    LONG st_cap = fnBegin(NULL, 0, NULL, 0, NULL, &extra);
-    CHECK(st_cap == 14 /* RPC_S_OUT_OF_MEMORY */ && extra == NULL,
-          "257th Begin expected OOM(14) & NULL, got st=%ld ctx=%p", (long)st_cap, extra);
-
-    /* Handle 0 must still be live (not evicted/deleted!) */
-    if (opened > 0) {
+    /* Both handle 0 and handle 256 must be live (not evicted/deleted!) */
+    if (opened == 257) {
         LONG st0 = fnNextW(ctxs[0], NULL, NULL, NULL, NULL);
-        CHECK(st0 == 1772, "handle 0 still valid at cap, NextW st=%ld", (long)st0);
+        LONG st256 = fnNextW(ctxs[256], NULL, NULL, NULL, NULL);
+        CHECK(st0 == 1772, "handle 0 still valid with 257 open, NextW st=%ld", (long)st0);
+        CHECK(st256 == 1772, "handle 256 valid, NextW st=%ld", (long)st256);
     }
 
     for (int i = 0; i < opened; i++) {
         LONG st = fnDone(&ctxs[i]);
         if (st != 0 || ctxs[i] != NULL) {
-            CHECK(0, "cap close %d failed st=%ld", i, (long)st);
+            CHECK(0, "close %d failed st=%ld", i, (long)st);
             break;
         }
     }
