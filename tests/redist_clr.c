@@ -85,6 +85,21 @@ int main(int argc, char **argv)
         if (pm) printf("mscoree path loaded\n"); else printf("mscoree path missing %lu\n", GetLastError());
         return 0;
     }
+    if (argc > 1 && !strcmp(argv[1], "com")) {
+        clr_classes();
+        fflush(stdout);
+        return 0;
+    }
+    if (argc > 1 && !strcmp(argv[1], "non_sys")) {
+        HMODULE pm = LoadLibraryA("C:\\app\\bin\\mscoree.dll");
+        if (pm) printf("non_sys loaded\n"); else printf("non_sys missing %lu\n", GetLastError());
+        return 0;
+    }
+    if (argc > 1 && !strcmp(argv[1], "sys_appdir")) {
+        HMODULE pm = LoadLibraryExA("C:\\windows\\system32\\mscoree.dll", NULL, 0x00000200 /* LOAD_LIBRARY_SEARCH_APPLICATION_DIR */);
+        if (pm) printf("mscoree sys_appdir loaded\n"); else printf("mscoree sys_appdir missing %lu\n", GetLastError());
+        return 0;
+    }
     HMODULE m = LoadLibraryA("mscoree.dll");
     if (!m) { printf("mscoree missing %lu\n", GetLastError()); return 3; }
     int (WINAPI *f)(void) = (int (WINAPI *)(void))GetProcAddress(m, "_CorExeMain");

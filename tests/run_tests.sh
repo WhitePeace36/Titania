@@ -461,6 +461,7 @@ if [ "$B" = build ]; then
     run "vcredist pins (another file than the pinned one is refused, for each older runtime)" "VCREDIST OK" sh ../../tests/vcredist.sh "$PWD/$B" pins
     run "vcredist imports (a program importing msvcp100.dll: the runtime is installed first; TITANIA_VCREDIST=0, --imports)" "VCREDIST OK" sh ../../tests/vcredist.sh "$PWD/$B" imports
     run "vcredist loads (LoadLibrary of mfc120.dll waits for the install; a full path that does not exist starts none)" "VCREDIST OK" sh ../../tests/vcredist.sh "$PWD/$B" loads
+    run "vcredist syspath (LoadLibrary of system32\\mfc120.dll installs the runtime; non-system full paths do not)" "VCREDIST OK" sh ../../tests/vcredist.sh "$PWD/$B" syspath
     run "vcredist slow (LoadLibrary waits for an install that takes 3 s)" "VCREDIST OK" sh ../../tests/vcredist.sh "$PWD/$B" slow
     run "vcredist limit (the install at a program's start goes on in the background after the limit)" "VCREDIST OK" sh ../../tests/vcredist.sh "$PWD/$B" limit
     run_serial "vcredist locked (the limit while another install holds the prefix: no second install beside it)" "VCREDIST OK" sh ../../tests/vcredist.sh "$PWD/$B" locked
@@ -509,6 +510,13 @@ if [ "$B" = build ]; then
     run "redist dotnet48 killed (the tree of a killed install is removed, not what a link in it names; fixtures)" "REDIST DOTNET OK" sh ../../tests/redist_dotnet.sh "$PWD/$B" killed
     run "redist dotnet48 missing (without the framework: what a .NET program and LoadLibrary say; fixtures)" "REDIST DOTNET OK" sh ../../tests/redist_dotnet.sh "$PWD/$B" missing
     run "redist dotnet48 failed_start (a failed install at the start; fixtures)" "REDIST DOTNET OK" sh ../../tests/redist_dotnet.sh "$PWD/$B" failed_start
+    run "redist dotnet48 x86_start (fresh-prefix direct i386 clr_x86.exe triggers dotnet48; fixtures)" "REDIST DOTNET OK" sh ../../tests/redist_dotnet.sh "$PWD/$B" x86_start
+    run "redist dotnet48 x86_handoff (fresh-prefix x64->i386 handoff clr_x86.exe triggers dotnet48; fixtures)" "REDIST DOTNET OK" sh ../../tests/redist_dotnet.sh "$PWD/$B" x86_handoff
+    run "redist dotnet48 x86_host (fresh-prefix 32-bit CLR host bare/non-system loads; fixtures)" "REDIST DOTNET OK" sh ../../tests/redist_dotnet.sh "$PWD/$B" x86_host
+    run "redist dotnet48 x86_syspath (fresh-prefix 32-bit system32\\mscoree.dll load triggers dotnet48; fixtures)" "REDIST DOTNET OK" sh ../../tests/redist_dotnet.sh "$PWD/$B" x86_syspath
+    run "redist dotnet48 com_syspath (fresh-prefix 64-bit CoCreateInstance(CorRuntimeHost) triggers dotnet48; fixtures)" "REDIST DOTNET OK" sh ../../tests/redist_dotnet.sh "$PWD/$B" com_syspath
+    run "redist dotnet48 sys_appdir (fresh-prefix LoadLibraryEx(system32\\mscoree.dll, SEARCH_APPLICATION_DIR) triggers dotnet48; fixtures)" "REDIST DOTNET OK" sh ../../tests/redist_dotnet.sh "$PWD/$B" sys_appdir
+    run "redist dotnet48 com_syspath_x86 (fresh-prefix 32-bit CoCreateInstance(CorRuntimeHost) triggers dotnet48; fixtures)" "REDIST DOTNET OK" sh ../../tests/redist_dotnet.sh "$PWD/$B" com_syspath_x86
     run "redist gameinput (GameInput entry: installer out of a pinned NuGet package, its pin, the package's signed file, MSI service install, gameinput.dll forwarder; fixtures)" "REDIST GAMEINPUT OK" sh ../../tests/redist_gameinput.sh "$PWD/$B"
     run "detach (the background vcredist install and ShellExecute's xdg-open hold no terminal or pipe of the program: | cat ends with it)" "DETACH OK" sh ../../tests/detach.sh "$PWD/$B"
     run "redist netcore policy (the framework and the roll-forward policy of an apphost's runtimeconfig.json pick the major; fixtures)" "REDIST NETCORE OK" sh ../../tests/redist_netcore.sh "$PWD/$B" "$PWD/build32" policy
@@ -7782,6 +7790,7 @@ run "test_stubs_p1_w13_1440 (P1 Stubs Wave 13: webservices namedpipe/SSPI/RST, A
 run "test_stubs_p2_w3_1440 (P2 Stubs Wave 3: ALPC CL/zone/Tp, rpcrt4 Ndrp/Mes3/DefSD/SysHandle, dcomp EffectDesc, d3drm math/pick/render, GDI DDI Eng*, dwmapi shared surface, NLS norm tables)" "TEST_STUBS_P2_W3_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_stubs_p2_w3_1440.exe
 run "test_stubs_p2_w4_1440 (P2 Stubs Wave 4: wsdapi factories/faults, tbs/virtdisk/cldapi/wofutil, drvstore/mfperfhelper/gamemode/mdm, mfplay neg rate, launcher UI/ActiveIMM/IRunnableTask, explorer GetItemObject/MenusSB, shcore LockRegion, feclient, rasapi32 >8192 pbk & inotify)" "TEST_STUBS_P2_W4_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_stubs_p2_w4_1440.exe
 run "test_stubs_p2_w5_1440 (P2 Stubs Wave 5: davclnt/msv1_0, winmm SND_LOOP cleanup, audio MMDevices hotplug sync, qmgr ranged resume & notify retry, tdh WEVT_TEMPLATE, winscard pcscd/control, wlanapi hostednet/opcodes, cryptui NoDS/LocalEnroll, mpr SaveConn/notify/prop, powrprof DevicePower/StandbyDiag)" "TEST_STUBS_P2_W5_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_TEST_HOOKS=1 TITANIA_TEST_BITS_SECOND_MS=20 TITANIA_STRICT=1 prlimit --core=1 ../titania test_stubs_p2_w5_1440.exe
+run "test_ntdll_body_jmp_1440 (tt_ntdll_hooked_slow validates E8/FF 25 target at NT_BODY_JMP +24)" "TEST_NTDLL_BODY_JMP_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_ntdll_body_jmp_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

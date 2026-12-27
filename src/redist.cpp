@@ -871,7 +871,7 @@ const Entry ENTRIES[] = {
         { CHK_PATH, "windows/microsoft.net/framework64/v4.0.30319/mscoreei.dll", nullptr }, { CHK_PATH, "windows/microsoft.net/framework64/v4.0.30319/clr.dll", nullptr },
         { CHK_PATH, "windows/microsoft.net/framework/v4.0.30319/mscoreei.dll", nullptr }, { CHK_PATH, "windows/microsoft.net/framework/v4.0.30319/clr.dll", nullptr } },
       "ndp48", "redist-dotnet48", ".NET Framework programs cannot run without it", "titania --install-redist dotnet48", nullptr, false,
-      "redist-dotnet48", "netfx_Full_x64.msi /qn /norestart", nullptr, nullptr, "netfx_Full_x64.msi netfx_Full.mzz", true },
+      "redist-dotnet48", "netfx_Full_x64.msi /qn /norestart", nullptr, nullptr, "netfx_Full_x64.msi netfx_Full.mzz", true, true },
     /* .NET 6/8/9/10 (review N3): Microsoft's runtime installers (WiX Burn bundles of Windows Installer packages: dotnet.exe,
      * hostfxr, the shared frameworks), pinned to the last patch of each major (releases.json of 2026-11-10), one entry per
      * architecture: a program gets its own architecture's runtime only (C:\Program Files\dotnet, or Program Files (x86)

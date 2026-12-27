@@ -8,7 +8,7 @@
 # case: all). Prints REDIST DOTNET OK.
 . "$(dirname "$0")/in_sandbox.sh"
 cd "$(dirname "$0")/.." || exit 1
-CASES="programs install refused failed killed missing failed_start"
+CASES="programs install refused failed killed missing failed_start x86_start x86_handoff x86_host x86_syspath com_syspath sys_appdir com_syspath_x86"
 B=${1:-build}; [ $# = 0 ] || shift
 R=$(cd "$B" && pwd)/titania
 command -v openssl >/dev/null || { echo "SKIP: no openssl command"; exit 0; }
@@ -47,6 +47,22 @@ sys() { [ -f "$1/$FW/Framework64/v4.0.30319/mscoreei.dll" ] && [ -f "$1/$FW/Fram
 oldp() { old_prefix "$@"; }   # PREFIX [hosts]. The cases install and programs run beside the service hosts, as for the user
 has() { printf "%s\n" "$out" | tr -d "\r" | grep -q "$1"; }
 runp() { _p=$1; shift; (cd "$B/tests/redist_clr" && TITANIA_PREFIX=$_p "$R" "$@" 2>"$T/err"); }
+R32=$PWD/build32/titania
+runp32() { _p=$1; shift; (cd "$B/tests/redist_clr" && TITANIA_PREFIX=$_p "$R32" "$@" 2>"$T/err"); }
+# a NULL out pointer is E_INVALIDARG on Windows 26100 (golden ole32.CoCreateInstance.null_ppv, both arches)
+clr_com_checks() {
+ck "$1: the CLR's COM classes (CorRuntimeHost, CLRRuntimeHost, CorMetaDataDispenser...) go to system32\\mscoree.dll, then mscoreei.dll; others are not registered" '
+    all=1; for c in "cb2f6723 3e" "90f1a06e 02" "90f1a06e 01" "e5cb7a31 d8" "1ec2de53 0c"; do
+        has "^fake DllGetClassObject $c$" && has "^CoCreateInstance $c 80040111 null$" || all=0; done
+    [ $all = 1 ] && has "^CoCreateInstance cb2f6723 3f 80040154 null$" && has "^CoCreateInstance null out 80070057$" || { echo "rc=$rc $out"; cat "$T/err"; false; }'
+}
+# the shim's thunks pass arguments, stack and result untouched; the CLR's COM classes reach mscoreei.dll through mscoree.dll ($1: 64-bit/32-bit)
+fwd_checks() {
+ck "$1: forwarded exports get every argument and give back the result: CorBindToRuntimeHost (8 arguments), GetCORVersion; _CorImageUnloading returns" '
+    has "^CorBindToRuntimeHost 00000001 5a5a 80070057 80004003$" && has "^GetCORVersion 00000000 v4.0.30319 11 8007007a 11 80004003$" &&
+    has "^_CorImageUnloading returned$" || { echo "rc=$rc $out"; false; }'
+clr_com_checks "$1"
+}
 
 # Titania's builtin image/stub DLL (src/builtin_programs.cpp): no marker (the DOS header's reserved words zero, no
 # "Titania"), has .rsrc, and was not replaced by the installer's fake mscoree.dll
@@ -113,17 +129,6 @@ ck "the next start installs nothing" '[ $rc -eq 42 ] && ! grep -q "Framework" "$
 out=$(runp "$P" ../redist_clr.exe); rc=$?
 ck "a native CLR host loads mscoree.dll (the builtin shim, forwarding to the installed mscoreei.dll)" '[ $rc -eq 42 ] && has "^mscoree loaded" && has "fake _CorExeMain" &&
     has "^_CorValidateImage 00000000 80070057 80070057$" || { echo "rc=$rc $out"; false; }'
-# the shim's thunks pass arguments, stack and result untouched; the CLR's COM classes reach mscoreei.dll through mscoree.dll ($1: 64-bit/32-bit)
-fwd_checks() {
-ck "$1: forwarded exports get every argument and give back the result: CorBindToRuntimeHost (8 arguments), GetCORVersion; _CorImageUnloading returns" '
-    has "^CorBindToRuntimeHost 00000001 5a5a 80070057 80004003$" && has "^GetCORVersion 00000000 v4.0.30319 11 8007007a 11 80004003$" &&
-    has "^_CorImageUnloading returned$" || { echo "rc=$rc $out"; false; }'
-# a NULL out pointer is E_INVALIDARG on Windows 26100 (golden ole32.CoCreateInstance.null_ppv, both arches)
-ck "$1: the CLR's COM classes (CorRuntimeHost, CLRRuntimeHost, CorMetaDataDispenser...) go to system32\\mscoree.dll, then mscoreei.dll; others are not registered" '
-    all=1; for c in "cb2f6723 3e" "90f1a06e 02" "90f1a06e 01" "e5cb7a31 d8" "1ec2de53 0c"; do
-        has "^fake DllGetClassObject $c$" && has "^CoCreateInstance $c 80040111 null$" || all=0; done
-    [ $all = 1 ] && has "^CoCreateInstance cb2f6723 3f 80040154 null$" && has "^CoCreateInstance null out 80070057$" || { echo "rc=$rc $out"; false; }'
-}
 fwd_checks 64-bit
 ck "an export the installed mscoreei.dll lacks fails with CLR_E_SHIM_RUNTIMELOAD (64-bit)" 'file -L "$B/tests/redist_clr.exe" | grep -q "PE32 " || has "^CLRCreateInstance 80131700$"'
 if [ $HAVE32 = 1 ] && [ -x build32/titania ]; then
@@ -157,6 +162,67 @@ P=$T/t3; oldp "$P"
 out=$(VCFAKE_EXIT=1603 runp "$P" clr_any.exe); rc=$?
 ck "a failed install: the program does not run and the reason is said" '[ $rc -eq 53 ] && lstate "$P" failed && grep -q "was not installed: x64 installer failed" "$T/err" &&
     grep -q "the .NET Framework is not installed in this prefix" "$T/err"'
+}
+x86_start() { cache
+# DayZ regression: a 32-bit .NET Framework executable starting directly in i386 titania on a fresh prefix lacking dotnet48
+[ $HAVE32 = 1 ] && [ -x "$R32" ] || return 0
+P=$T/tx1; oldp "$P"
+out=$(runp32 "$P" clr_x86.exe); rc=$?
+ck "fresh prefix direct i386 clr_x86.exe installs dotnet48 and runs in 32-bit _CorExeMain" '[ $rc -eq 42 ] && has "^fake _CorExeMain: 32-bit, clr_x86.exe$" &&
+    grep -q "mscoree.dll is not in this prefix: installing Microsoft.s .NET Framework 4.8 now" "$T/err" && lstate "$P" installed || { echo "rc=$rc"; cat "$T/err"; printf "%s\n" "$out"; false; }'
+}
+x86_handoff() { cache
+# DayZ Steam flow: x64 titania hands off 32-bit clr_x86.exe to i386 titania on a fresh prefix lacking dotnet48
+[ $HAVE32 = 1 ] && [ -x "$R32" ] || return 0
+P=$T/tx2; oldp "$P"
+out=$(runp "$P" clr_x86.exe); rc=$?
+ck "fresh prefix x64->i386 handoff clr_x86.exe installs dotnet48 and runs in 32-bit _CorExeMain" '[ $rc -eq 42 ] && has "^fake _CorExeMain: 32-bit, clr_x86.exe$" &&
+    lstate "$P" installed || { echo "rc=$rc"; cat "$T/err"; printf "%s\n" "$out"; false; }'
+}
+x86_host() { cache
+# Fresh-prefix 32-bit native CLR host: non-system path starts no install, bare LoadLibrary("mscoree.dll") installs dotnet48
+[ $HAVE32 = 1 ] && [ -x "$R32" ] || return 0
+P=$T/tx3; oldp "$P"
+out=$(runp32 "$P" "$PWD/build32/tests/redist_clr.exe" non_sys); rc=$?
+ck "32-bit non-system path C:\\app\\bin\\mscoree.dll starts no install" '[ $rc -eq 0 ] && has "^non_sys missing 126$" &&
+    ! grep -q "Framework" "$T/err" && [ ! -e "$P/redist-dotnet48.state" ] || { echo "rc=$rc $out"; cat "$T/err"; false; }'
+out=$(runp32 "$P" "$PWD/build32/tests/redist_clr.exe"); rc=$?
+ck "fresh prefix 32-bit CLR host LoadLibrary(mscoree.dll) installs dotnet48 and loads 32-bit shim" '[ $rc -eq 42 ] && has "^mscoree loaded$" &&
+    has "^fake _CorExeMain: 32-bit, redist_clr.exe$" && lstate "$P" installed || { echo "rc=$rc $out"; cat "$T/err"; false; }'
+fwd_checks 32-bit
+}
+x86_syspath() { cache
+# Sibling S1 (i386): explicit LoadLibrary("C:\\windows\\system32\\mscoree.dll") on a fresh prefix triggers dotnet48
+[ $HAVE32 = 1 ] && [ -x "$R32" ] || return 0
+P=$T/tx4; oldp "$P"
+out=$(runp32 "$P" "$PWD/build32/tests/redist_clr.exe" file); rc=$?
+ck "fresh prefix 32-bit LoadLibrary(C:\\windows\\system32\\mscoree.dll) installs dotnet48 and loads 32-bit shim" '[ $rc -eq 0 ] && has "^mscoree file 6.2$" &&
+    has "^mscoree path loaded$" && lstate "$P" installed || { echo "rc=$rc $out"; cat "$T/err"; false; }'
+}
+com_syspath() { cache
+# Sibling S1 (x64): non-system full path starts no install (review 73b L6); CoCreateInstance(CLSID_CorRuntimeHost) triggers dotnet48
+P=$T/tc1; oldp "$P"
+out=$(runp "$P" ../redist_clr.exe non_sys); rc=$?
+ck "64-bit non-system path C:\\app\\bin\\mscoree.dll starts no install" '[ $rc -eq 0 ] && has "^non_sys missing 126$" &&
+    ! grep -q "Framework" "$T/err" && [ ! -e "$P/redist-dotnet48.state" ] || { echo "rc=$rc $out"; cat "$T/err"; false; }'
+out=$(runp "$P" ../redist_clr.exe com); rc=$?
+ck "fresh prefix 64-bit CoCreateInstance(CLSID_CorRuntimeHost) installs dotnet48" '[ $rc -eq 0 ] && lstate "$P" installed || { echo "rc=$rc $out"; cat "$T/err"; false; }'
+clr_com_checks 64-bit
+}
+sys_appdir() { cache
+# Sibling S1: explicit system32 path with LOAD_LIBRARY_SEARCH_APPLICATION_DIR still triggers dotnet48
+P=$T/tc2; oldp "$P"
+out=$(runp "$P" ../redist_clr.exe sys_appdir); rc=$?
+ck "fresh prefix 64-bit LoadLibraryEx(system32\\mscoree.dll, SEARCH_APPLICATION_DIR) installs dotnet48" '[ $rc -eq 0 ] && has "^mscoree sys_appdir loaded$" &&
+    lstate "$P" installed || { echo "rc=$rc $out"; cat "$T/err"; false; }'
+}
+com_syspath_x86() { cache
+# Sibling S1 (i386): CoCreateInstance(CLSID_CorRuntimeHost) on a fresh prefix triggers dotnet48
+[ $HAVE32 = 1 ] && [ -x "$R32" ] || return 0
+P=$T/tc3; oldp "$P"
+out=$(runp32 "$P" "$PWD/build32/tests/redist_clr.exe" com); rc=$?
+ck "fresh prefix 32-bit CoCreateInstance(CLSID_CorRuntimeHost) installs dotnet48" '[ $rc -eq 0 ] && lstate "$P" installed || { echo "rc=$rc $out"; cat "$T/err"; false; }'
+clr_com_checks 32-bit
 }
 cases "$@"
 

@@ -2002,8 +2002,7 @@ __attribute__((noinline, no_stack_protector)) WINAPI void *tt_ntdll_hooked_slow(
         }
     }
     const uint8_t *b = (const uint8_t *)fn;
-    if (is_builtin_thunk_head(b) && (b[NT_BODY_JMP] == 0xE8 || (b[NT_BODY_JMP] == 0xFF && b[NT_BODY_JMP + 1] == 0x25)))
-        return nullptr;
+    if (tt_code_is_titania(tt_builtin_thunk_target(fn))) return nullptr;
 #else
     const uint8_t *b = (const uint8_t *)fn;
     if (is_wow64_qip_stub(b)) return nullptr;
@@ -2013,9 +2012,9 @@ __attribute__((noinline, no_stack_protector)) WINAPI void *tt_ntdll_hooked_slow(
         uint32_t target = 0;
         memcpy(&target, b + 6, 4);
         if (!sc || target == (uint32_t)(uintptr_t)sc) return nullptr;
-    }
-    if (is_builtin_thunk_head(b) && b[NT_BODY_JMP] == 0xFF && b[NT_BODY_JMP + 1] == 0x25)
+    } else if (tt_code_is_titania(tt_builtin_thunk_target(fn))) {
         return nullptr;
+    }
 #endif
     if (__builtin_expect(tt_debug, 0)) trace_hooked_route(slot, name, is_builtin_thunk_head(b) ? b + NT_BODY_JMP : b);   /* the body's jmp, or the head */
     return fn;
@@ -7563,9 +7562,9 @@ static void scan_closure(tt_module *exe, std::vector<std::pair<std::string, int>
             sxs_importer = prev;
             if (there && builtin_group(lname) && ovr != OVR_NATIVE_ONLY && other_arch_image(found)) there = false;   /* the load takes the builtin (LSR-1) */
         }
+        if (there && in_system_dir(found) && tt_builtin_stub_file(found)) there = false;
         scan_hits->push_back({ imp, low, there ? found : "", cached });
         if (there) {
-            if (in_system_dir(found) && tt_builtin_stub_file(found)) continue;
             char *rp = realpath(found, nullptr);
             std::string key = rp ? rp : found;
             free(rp);
@@ -7972,8 +7971,9 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
         bool has_builtin = builtin_group(lname) && ovr != OVR_NATIVE_ONLY;
         if (have_file && has_builtin && !by_path && allow_sys_builtin && other_arch_image(path)) have_file = false;   /* the builtin is what system32 has */
         /* a load from outside a scan (a LoadLibrary; the program's start has its own, redist_start_scan): the import
-         * closure of the file found, or the name itself (a bare name: a full path that does not exist is a missing
-         * file, not a missing runtime, review 73b L6), installed before anything maps, without the loader lock */
+         * closure of the file found, or the name itself (a bare name or system-directory path; a non-system full path
+         * that does not exist is a missing file, not a missing runtime, review 73b L6), installed before anything maps,
+         * without the loader lock */
         /* (not for a game's amd_ags DLL: the builtin stands in, the file never maps) */
         if (!tt_list_imports && !scan_hits && !loading_exe_imports && loader_lock_depth() == 1 && !(ags && ovr != OVR_NATIVE_ONLY) && tt_redist_automatic()) {
             std::vector<std::string> missing;
@@ -7990,7 +7990,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
                     file_scan(path, imps, files[0].manifest);
                     for (const std::string &n : imps) todo.push_back({ n, 0 });
                     scan_closure(nullptr, todo, files, missing);
-                } else if (!by_path && !has_builtin && tt_redist_is_trigger(lname)) missing.push_back(lname);
+                } else if ((!by_path || sys_path) && !has_builtin && tt_redist_is_trigger(lname)) missing.push_back(lname);
                 if (!missing.empty()) {
                     bool installed = scan_install(missing, false);
                     /* the lock was free: another thread may have loaded it meanwhile, also when nothing was installed (a
@@ -8000,9 +8000,11 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
                     if (m && !module_dying(m)) return take(m);
                     m = NULL;
                     if (installed && !have_file) {
+                        has_builtin = builtin_group(lname) && ovr != OVR_NATIVE_ONLY;
                         char bn[tt::module_name_max]; base_name_lower(name, bn, sizeof bn, false);
                         have_file = (sys_only_disk ? (allow_sys_builtin && search_dll(bn, path, sizeof path, true))
-                                                   : find_dll(name, path, sizeof path)) &&
+                                                   : sys_path ? search_dll(bn, path, sizeof path, true)
+                                                              : find_dll(name, path, sizeof path)) &&
                                     !(in_system_dir(path) && tt_builtin_stub_file(path));
                     }
                 }
@@ -8010,10 +8012,11 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
         }
         /* not found: the runtime that has it installs in the background (a nested load must not wait under the loader
          * lock), or an install this process did not wait for put it on the Path (1: search again) */
-        if (!have_file && !by_path && !has_builtin && !tt_list_imports && tt_redist_dll_missing(lname, loading_exe_imports)) {
+        if (!have_file && (!by_path || sys_path) && !has_builtin && !tt_list_imports && tt_redist_dll_missing(lname, loading_exe_imports)) {
             char bn[tt::module_name_max]; base_name_lower(name, bn, sizeof bn, false);
             have_file = (sys_only_disk ? (allow_sys_builtin && search_dll(bn, path, sizeof path, true))
-                                       : find_dll(name, path, sizeof path)) &&
+                                       : sys_path ? search_dll(bn, path, sizeof path, true)
+                                                  : find_dll(name, path, sizeof path)) &&
                         !(in_system_dir(path) && tt_builtin_stub_file(path));
         }
     }

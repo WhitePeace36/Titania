@@ -52,7 +52,7 @@ cache() { export XDG_CACHE_HOME=$T/cache; C=$XDG_CACHE_HOME/titania/redist; }
 cleaned() { _n=$1; out=$("$R" --clean-cache 2>&1); rc=$?
     ck "--clean-cache" '[ $rc -eq 0 ] && printf "%s" "$out" | grep -q "removed $_n cached redistributable installer" && [ ! -e "$C" ]'; }
 
-CASES="base wine cached table refused failing newpfx states older sxsless pins imports loads slow limit locked ctrlc failed vc90 directx dxtrig dxwine wow none env1 physx all"
+CASES="base wine cached table refused failing newpfx states older sxsless pins imports loads syspath slow limit locked ctrlc failed vc90 directx dxtrig dxwine wow none env1 physx all"
 
 base() { cache
 # download, verify, cache, install both architectures
@@ -340,6 +340,17 @@ ck "LoadLibrary(mfc120u.dll) fails when the runtime's installer does not bring i
 # review 73b L6: a full path that does not exist is a missing file, not a missing runtime
 out=$(runp "$P" redist_load.exe 'C:\app\bin\mfc100.dll')
 ck "LoadLibrary of a full path that does not exist starts no install" 'printf "%s" "$out" | grep -q "^FAILED .*mfc100.dll 126" && ! grep -q "Visual C++" "$T/err" && [ ! -e "$P/redist-vc2010.state" ]'
+}
+
+syspath() { trig
+# Sibling S1: an explicit system-directory path for a native redist trigger installs the runtime and loads the installed file,
+# while a non-system path still starts no install
+P=$T/trig3s; old_prefix "$P"
+out=$(runp "$P" redist_load.exe 'C:\app\bin\mfc120.dll')
+ck "LoadLibrary of non-system full path C:\\app\\bin\\mfc120.dll starts no install" 'printf "%s" "$out" | grep -q "^FAILED .*mfc120.dll 126" && ! grep -q "Visual C++" "$T/err" && [ ! -e "$P/redist-vc2013.state" ]'
+out=$(runp "$P" redist_load.exe 'C:\windows\system32\mfc120.dll' redist_p)
+ck "LoadLibrary(C:\\windows\\system32\\mfc120.dll): waits for install, then loads installed native file" 'printf "%s" "$out" | grep -qi "^LOADED C:.windows.system32.mfc120.dll native C:.windows.$ARCHDIR.mfc120.dll" &&
+    printf "%s" "$out" | grep -q "redist_p=101" && lstate "$P" vc2013 installed || { printf "%s\n" "$out"; cat "$T/err"; false; }'
 }
 
 # waits SECONDS FILE PROGRAM...: $out of a program whose installer (it runs when FILE is there) goes on after SECONDS; $w: the program was still waiting

@@ -17964,3 +17964,7 @@ src/cryptui.cpp                     ^test_stubs_p2_w5_1440\b
 src/mpr.cpp                         ^test_stubs_p2_w5_1440\b
 src/powrprof.cpp                    ^test_stubs_p2_w5_1440\b
 tests/test_stubs_p2_w5_1440.c       ^test_stubs_p2_w5_1440\b
+src/loader.cpp                       ^test_ntdll_body_jmp_1440\b
+tests/test_ntdll_body_jmp_1440.c     ^test_ntdll_body_jmp_1440\b
+src/redist.cpp                       ^vcredist syspath\b
+src/loader.cpp                       ^(redist dotnet48 |vcredist (loads|syspath) )
