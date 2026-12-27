@@ -20,14 +20,19 @@
  *                  NormalizeFileForPatchSignature
  */
 #include "titania.h"
+#include "cab.h"
+#include "util/ascii.h"
+#include "util/code_ptr.h"
 #include "util/com_alloc.h"
 #include "util/crc32.h"
+#include "util/endian.h"
 #include "util/fd_io.h"
 #include "util/file_save.h"
 #include "util/filetime.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/peek_len.h"
+#include "util/readdir.h"
 #include "util/com_slots.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
@@ -714,12 +719,75 @@ static uint64_t wim_reshdr_size(const WIM_RESHDR_DISK_SHORT_ &r)
     return v;
 }
 
+static void wim_set_reshdr_size(WIM_RESHDR_DISK_SHORT_ &r, uint64_t sz)
+{
+    for (int i = 0; i < 7; i++) r.Size[i] = (BYTE)((sz >> (i * 8)) & 0xFFu);
+}
+
+#pragma pack(push, 1)
+struct WIM_RESHDR_DISK_LONG_ {
+    WIM_RESHDR_DISK_SHORT_ rh;
+    uint16_t usPartNumber;
+    uint32_t dwRefCount;
+    uint8_t  bHash[20];
+};
+static_assert(sizeof(WIM_RESHDR_DISK_LONG_) == 50, "WIM_RESHDR_DISK_LONG ABI size");
+
+struct WIM_DIRENTRY_ {
+    uint64_t liLength;
+    uint32_t dwAttributes;
+    uint32_t dwSecurityId;
+    uint64_t liSubdirOffset;
+    uint64_t liUnused1;
+    uint64_t liUnused2;
+    uint64_t liCreationTime;
+    uint64_t liLastAccessTime;
+    uint64_t liLastWriteTime;
+    uint8_t  bHash[20];
+    uint32_t dwUnused3;
+    uint32_t dwReparseTag;
+    uint32_t dwReparseReserved;
+    uint16_t wStreams;
+    uint16_t wShortNameLength;
+    uint16_t wFileNameLength;
+};
+static_assert(sizeof(WIM_DIRENTRY_) == 102, "WIM_DIRENTRY ABI size");
+#pragma pack(pop)
+
+struct WIM_FIND_DATA_ {
+    DWORD dwFileAttributes;
+    FILETIME_ ftCreationTime, ftLastAccessTime, ftLastWriteTime;
+    DWORD nFileSizeHigh, nFileSizeLow, dwReserved0, dwReserved1;
+    WCHAR cFileName[MAX_PATH];
+    WCHAR cAlternateFileName[14];
+};
+static_assert(sizeof(WIM_FIND_DATA_) == 592, "WIM_FIND_DATA ABI size");
+
+constexpr BYTE  WIM_RESHDR_FREE_       = 0x01u;
+constexpr BYTE  WIM_RESHDR_METADATA_   = 0x02u;
+constexpr BYTE  WIM_RESHDR_COMPRESSED_ = 0x04u;
+constexpr BYTE  WIM_RESHDR_SPANNED_    = 0x08u;
+constexpr DWORD WIM_MSG_PROCESS_       = 0x9402u;
+constexpr DWORD WIM_MSG_PROGRESS_      = 0x9403u;
+constexpr DWORD WIM_MSG_SUCCESS_       = 0u;
+constexpr DWORD WIM_MSG_ABORT_IMAGE_   = 0xFFFFFFFFu;
+
 struct WimCallbackEntry {
     void *fn = nullptr;
     void *ctx = nullptr;
 };
 
-struct WimHandleObj {
+struct WimEntry {
+    u16str rel_path;           /* relative path with '\' separators, no leading '\' */
+    u16str name;
+    DWORD attrs = 0;
+    uint64_t ctime = 0, atime = 0, mtime = 0;
+    uint64_t size = 0;
+    uint8_t hash[20] = {};
+    bool is_dir() const { return (attrs & 0x10u /* FILE_ATTRIBUTE_DIRECTORY */) != 0; }
+};
+
+struct WimArchive {
     u16str path;
     std::string unix_path;
     u16str temp_path;
@@ -732,7 +800,23 @@ struct WimHandleObj {
     std::unique_ptr<uint8_t[]> custom_xml;
     size_t custom_xml_sz = 0;
     std::vector<u16str> ref_files;
-    ~WimHandleObj() { if (fd >= 0) close(fd); }
+    std::vector<WIM_RESHDR_DISK_LONG_> lookup;
+    bool lookup_loaded = false;
+    std::vector<u16str> image_xmls; /* 0-based for image 1..N */
+    uint64_t data_end = sizeof(WIM_HEADER_);
+    ~WimArchive() { if (fd >= 0) close(fd); }
+};
+
+struct WimHandleObj {
+    enum Kind { FILE_H, IMAGE_H, FIND_H, IMGFILE_H } kind = FILE_H;
+    std::shared_ptr<WimArchive> arch;
+    DWORD image_index = 0;              /* 1-based for IMAGE_H */
+    std::vector<WimEntry> entries;      /* parsed directory tree for IMAGE_H / matches for FIND_H */
+    size_t find_pos = 0;                /* cursor for FIND_H */
+    tt::TryBuf file_data;               /* opened stream for IMGFILE_H */
+    size_t file_pos = 0;
+    std::unique_ptr<uint8_t[]> img_xml; /* custom per-image XML */
+    size_t img_xml_sz = 0;
 };
 
 struct WIM_INFO_ {
@@ -756,6 +840,569 @@ uintptr_t wim_next_handle = 0x57494D01u; /* 'WIM\x01' */
 constexpr DWORD WIM_INVALID_CB = 0xFFFFFFFFu;
 constexpr DWORD WIM_CREATED_NEW_ = 0;
 constexpr DWORD WIM_OPENED_EXISTING_ = 1;
+
+static bool wim_hash_is_zero(const uint8_t h[20])
+{
+    for (int i = 0; i < 20; i++) if (h[i]) return false;
+    return true;
+}
+
+static bool wim_sha1(const uint8_t *data, size_t len, uint8_t out[20])
+{
+    unsigned int hlen = 0;
+    return EVP_Digest(data, len, out, &hlen, EVP_sha1(), nullptr) == 1 && hlen == 20;
+}
+
+static DWORD wim_dispatch_callbacks(const std::vector<WimCallbackEntry> &cbs, DWORD msg_id, uintptr_t wparam, uintptr_t lparam)
+{
+    typedef DWORD (WINAPI *cb_t)(DWORD, uintptr_t, uintptr_t, void *);
+    for (const auto &c : cbs) {
+        if (!c.fn || !tt_code_callable(c.fn)) continue;
+        DWORD r;
+        { tt::AppCall app; r = ((cb_t)c.fn)(msg_id, wparam, lparam, c.ctx); }
+        if (r == WIM_MSG_ABORT_IMAGE_) return r;
+    }
+    return WIM_MSG_SUCCESS_;
+}
+
+static std::vector<WimCallbackEntry> wim_snapshot_callbacks_locked(const WimArchive *a)
+{
+    std::vector<WimCallbackEntry> out;
+    out.reserve(wim_global_callbacks.size() + (a ? a->callbacks.size() : 0));
+    out.insert(out.end(), wim_global_callbacks.begin(), wim_global_callbacks.end());
+    if (a) out.insert(out.end(), a->callbacks.begin(), a->callbacks.end());
+    return out;
+}
+
+static bool wim_decompress_resource(int fd, const WIM_HEADER_ &hdr, const WIM_RESHDR_DISK_SHORT_ &rh, tt::TryBuf &out)
+{
+    out = tt::TryBuf();
+    uint64_t comp_sz = wim_reshdr_size(rh);
+    uint64_t orig_sz = rh.OriginalSize;
+    if (orig_sz == 0) return true;
+    if (orig_sz > SIZE_MAX || comp_sz > SIZE_MAX ||
+        rh.Offset > (uint64_t)INT64_MAX || comp_sz > (uint64_t)INT64_MAX - rh.Offset)
+        return false;
+    if (!(rh.Flags & WIM_RESHDR_COMPRESSED_)) {
+        if (comp_sz < orig_sz) return false;
+        std::unique_ptr<uint8_t[]> buf(new (std::nothrow) uint8_t[(size_t)orig_sz]);
+        if (!buf) return false;
+        if (!tt_pread_all(fd, buf.get(), (size_t)orig_sz, (off_t)rh.Offset)) return false;
+        return out.append(buf.get(), (size_t)orig_sz);
+    }
+    uint32_t chunk_sz = hdr.dwCompressionSize ? hdr.dwCompressionSize : 32768u;
+    if (chunk_sz < 4096u || chunk_sz > (1u << 26)) chunk_sz = 32768u;
+    uint64_t nchunks = (orig_sz / chunk_sz) + ((orig_sz % chunk_sz) != 0u ? 1u : 0u);
+    if (nchunks == 0 || nchunks > (1ULL << 26)) return false;
+    size_t entry_w = (orig_sz >= (1ULL << 32)) ? 8u : 4u;
+    uint64_t tab_bytes = (nchunks > 1u) ? (nchunks - 1u) * entry_w : 0u;
+    if (tab_bytes > comp_sz) return false;
+    std::vector<uint64_t> ends;
+    size_t ends_bytes = 0;
+    if ((size_t)nchunks > ends.max_size() ||
+        !tt::checked_mul((size_t)nchunks, sizeof(uint64_t), &ends_bytes) ||
+        !tt::try_alloc_probe(ends_bytes))
+        return false;
+    ends.resize((size_t)nchunks, 0);
+    if (nchunks > 1u) {
+        std::unique_ptr<uint8_t[]> tbuf(new (std::nothrow) uint8_t[(size_t)tab_bytes]);
+        if (!tbuf || !tt_pread_all(fd, tbuf.get(), (size_t)tab_bytes, (off_t)rh.Offset)) return false;
+        for (size_t i = 0; i + 1 < (size_t)nchunks; i++) {
+            ends[i] = (entry_w == 8u) ? tt_rd64_le(tbuf.get() + i * 8u) : tt_rd32_le(tbuf.get() + i * 4u);
+            if (ends[i] > comp_sz - tab_bytes || (i > 0 && ends[i] < ends[i - 1])) return false;
+        }
+    }
+    ends[(size_t)nchunks - 1] = comp_sz - tab_bytes;
+
+    std::unique_ptr<uint8_t[]> dst(new (std::nothrow) uint8_t[(size_t)orig_sz]);
+    if (!dst) return false;
+    uint64_t data_base = rh.Offset + tab_bytes;
+    int comp_alg = 0;
+    if (hdr.dwFlags & 0x00100000u) comp_alg = 3;      /* LZMS */
+    else if (hdr.dwFlags & 0x00040000u) comp_alg = 2; /* LZX */
+    else if (hdr.dwFlags & 0x00020000u) comp_alg = 1; /* XPRESS */
+    int lzx_bits = 15;
+    while ((1u << lzx_bits) < chunk_sz && lzx_bits < 21) lzx_bits++;
+
+    std::vector<uint8_t> cbuf;
+    uint64_t prev_end = 0;
+    uint64_t out_off = 0;
+    for (size_t i = 0; i < (size_t)nchunks; i++) {
+        uint64_t csz = ends[i] - prev_end;
+        uint64_t usz = std::min<uint64_t>(chunk_sz, orig_sz - out_off);
+        if (csz == 0 || csz > usz || prev_end > (uint64_t)INT64_MAX - data_base ||
+            csz > (uint64_t)INT64_MAX - (data_base + prev_end))
+            return false;
+        if (cbuf.size() < (size_t)csz) {
+            if ((size_t)csz > cbuf.max_size() || !tt::try_alloc_probe((size_t)csz)) return false;
+            cbuf.resize((size_t)csz);
+        }
+        if (!tt_pread_all(fd, cbuf.data(), (size_t)csz, (off_t)(data_base + prev_end))) return false;
+        if (csz == usz) {
+            memcpy(dst.get() + out_off, cbuf.data(), (size_t)usz);
+        } else if (comp_alg == 1) {
+            size_t prod = 0;
+            if (tt_xca_decompress(4 /* XPRESS_HUFF */, cbuf.data(), (size_t)csz, dst.get() + out_off, (size_t)usz, &prod) != TT_XCA_OK || prod != usz) {
+                prod = 0;
+                if (tt_xca_decompress(3 /* XPRESS */, cbuf.data(), (size_t)csz, dst.get() + out_off, (size_t)usz, &prod) != TT_XCA_OK || prod != usz)
+                    return false;
+            }
+        } else if (comp_alg == 2) {
+            tt_lzx lzx;
+            if (!lzx.init(lzx_bits) || !lzx.frame(cbuf.data(), (size_t)csz, dst.get() + out_off, (size_t)usz))
+                return false;
+        } else if (comp_alg == 3) {
+            if (!tt_lzms_decompress(cbuf.data(), (size_t)csz, dst.get() + out_off, (size_t)usz))
+                return false;
+        } else {
+            return false;
+        }
+        prev_end = ends[i];
+        out_off += usz;
+    }
+    return out.append(dst.get(), (size_t)orig_sz);
+}
+
+static bool wim_write_resource(WimArchive &a, const uint8_t *data, size_t len, BYTE base_flags,
+                               WIM_RESHDR_DISK_SHORT_ &rh_out)
+{
+    rh_out = {};
+    rh_out.OriginalSize = len;
+    rh_out.Offset = a.data_end;
+    rh_out.Flags = base_flags;
+    if (len == 0) {
+        wim_set_reshdr_size(rh_out, 0);
+        return true;
+    }
+    bool try_comp = (a.compression == 1 || a.compression == 3) && len >= 64;
+    if (try_comp) {
+        uint32_t chunk_sz = a.hdr.dwCompressionSize ? a.hdr.dwCompressionSize : 32768u;
+        size_t nchunks = (len / chunk_sz) + ((len % chunk_sz) != 0u ? 1u : 0u);
+        size_t entry_w = ((uint64_t)len >= (1ULL << 32)) ? 8u : 4u;
+        std::vector<uint64_t> ends;
+        size_t ends_bytes = 0;
+        bool ok = nchunks <= ends.max_size() && tt::checked_mul(nchunks, sizeof(uint64_t), &ends_bytes) &&
+                  tt::try_alloc_probe(ends_bytes);
+        if (ok) ends.reserve(nchunks);
+        tt::TryBuf chunks_buf;
+        for (size_t i = 0; i < nchunks && ok; i++) {
+            size_t off = i * chunk_sz;
+            size_t usz = std::min<size_t>(chunk_sz, len - off);
+            if (a.compression == 1) {
+                std::vector<uint8_t> comp;
+                if (tt_xca_compress(4 /* XPRESS_HUFF */, data + off, usz, false, comp) && !comp.empty() && comp.size() < usz) {
+                    ok = chunks_buf.append(comp.data(), comp.size());
+                } else {
+                    ok = chunks_buf.append(data + off, usz);
+                }
+            } else {
+                tt::TryBuf comp;
+                if (tt_lzms_compress(data + off, usz, false, comp) && comp.size() > 0 && comp.size() < usz) {
+                    ok = chunks_buf.append(comp.data(), comp.size());
+                } else {
+                    ok = chunks_buf.append(data + off, usz);
+                }
+            }
+            ends.push_back(chunks_buf.size());
+        }
+        size_t tab_bytes = (nchunks > 1) ? (nchunks - 1) * entry_w : 0;
+        if (ok && tab_bytes + chunks_buf.size() < len) {
+            tt::TryBuf full;
+            if (tab_bytes) {
+                std::unique_ptr<uint8_t[]> tbuf(new (std::nothrow) uint8_t[tab_bytes]);
+                if (!tbuf) ok = false;
+                if (ok) {
+                    memset(tbuf.get(), 0, tab_bytes);
+                    for (size_t i = 0; i + 1 < nchunks; i++) {
+                        if (entry_w == 8u) tt_wr64_le(tbuf.get() + i * 8u, ends[i]);
+                        else tt_wr32_le(tbuf.get() + i * 4u, (uint32_t)ends[i]);
+                    }
+                    ok = full.append(tbuf.get(), tab_bytes);
+                }
+            }
+            if (ok) ok = full.append(chunks_buf.data(), chunks_buf.size());
+            if (ok && tt_pwrite_all(a.fd, full.data(), full.size(), (off_t)a.data_end)) {
+                rh_out.Flags = (BYTE)(base_flags | WIM_RESHDR_COMPRESSED_);
+                wim_set_reshdr_size(rh_out, full.size());
+                a.data_end += full.size();
+                return true;
+            }
+        }
+    }
+    if (!tt_pwrite_all(a.fd, data, len, (off_t)a.data_end)) return false;
+    wim_set_reshdr_size(rh_out, len);
+    a.data_end += len;
+    return true;
+}
+
+static bool wim_load_lookup_locked(WimArchive &a)
+{
+    if (a.lookup_loaded) return true;
+    a.lookup.clear();
+    uint64_t lsz = wim_reshdr_size(a.hdr.rhOffsetTable);
+    if (lsz > 0 && a.hdr.rhOffsetTable.Offset >= sizeof(WIM_HEADER_)) {
+        tt::TryBuf raw;
+        if (!wim_decompress_resource(a.fd, a.hdr, a.hdr.rhOffsetTable, raw)) return false;
+        size_t count = raw.size() / sizeof(WIM_RESHDR_DISK_LONG_);
+        if (count && !tt::try_alloc_probe(count * sizeof(WIM_RESHDR_DISK_LONG_))) return false;
+        a.lookup.resize(count);
+        for (size_t i = 0; i < count; i++)
+            memcpy(&a.lookup[i], reinterpret_cast<const uint8_t *>(raw.data()) + i * sizeof(WIM_RESHDR_DISK_LONG_), sizeof(WIM_RESHDR_DISK_LONG_));
+    }
+    /* Compute data_end past all existing non-trailer resources */
+    a.data_end = sizeof(WIM_HEADER_);
+    for (const auto &e : a.lookup) {
+        uint64_t end = e.rh.Offset + wim_reshdr_size(e.rh);
+        if (end > a.data_end) a.data_end = end;
+    }
+    /* Parse existing <IMAGE>...</IMAGE> blocks from rhXmlData so appending preserves prior image XML */
+    if (a.image_xmls.empty() && wim_reshdr_size(a.hdr.rhXmlData) >= 2 && a.hdr.rhXmlData.Offset >= sizeof(WIM_HEADER_)) {
+        tt::TryBuf xraw;
+        if (wim_decompress_resource(a.fd, a.hdr, a.hdr.rhXmlData, xraw) && xraw.size() >= 2) {
+            size_t nchars = xraw.size() / 2u;
+            u16str xstr;
+            if (nchars <= xstr.max_size() && tt::try_alloc_probe(nchars * 2u)) {
+                xstr.resize(nchars);
+                memcpy(xstr.data(), xraw.data(), nchars * 2u);
+                const u16str open_tag = u"<IMAGE";
+                const u16str close_tag = u"</IMAGE>";
+                size_t p = 0;
+                while (true) {
+                    size_t s = xstr.find(open_tag, p);
+                    if (s == u16str::npos) break;
+                    size_t e = xstr.find(close_tag, s);
+                    if (e == u16str::npos) break;
+                    e += close_tag.size();
+                    a.image_xmls.push_back(xstr.substr(s, e - s));
+                    p = e;
+                }
+            }
+        }
+    }
+    a.lookup_loaded = true;
+    return true;
+}
+
+static u16str wim_build_full_xml(const WimArchive &a)
+{
+    if (a.custom_xml && a.custom_xml_sz >= 2) {
+        return u16str(reinterpret_cast<const char16_t *>(a.custom_xml.get()), a.custom_xml_sz / 2u);
+    }
+    u16str xml;
+    xml.push_back((char16_t)0xFEFF);
+    xml += u"<WIM>";
+    uint64_t total_bytes = 0;
+    for (const auto &e : a.lookup) if (!(e.rh.Flags & WIM_RESHDR_METADATA_)) total_bytes += e.rh.OriginalSize;
+    char tb[64];
+    snprintf(tb, sizeof tb, "<TOTALBYTES>%llu</TOTALBYTES>", (unsigned long long)total_bytes);
+    for (const char *p = tb; *p; p++) xml.push_back((char16_t)(unsigned char)*p);
+    for (size_t i = 0; i < a.hdr.dwImageCount; i++) {
+        if (i < a.image_xmls.size() && !a.image_xmls[i].empty()) {
+            xml += a.image_xmls[i];
+        } else {
+            char ib[96];
+            snprintf(ib, sizeof ib, "<IMAGE INDEX=\"%u\"><NAME>Image %u</NAME></IMAGE>", (unsigned)(i + 1), (unsigned)(i + 1));
+            for (const char *p = ib; *p; p++) xml.push_back((char16_t)(unsigned char)*p);
+        }
+    }
+    xml += u"</WIM>";
+    return xml;
+}
+
+static bool wim_flush_archive_locked(WimArchive &a)
+{
+    /* Write lookup table right after resource data */
+    a.hdr.rhOffsetTable = {};
+    if (!a.lookup.empty()) {
+        size_t lbytes = a.lookup.size() * sizeof(WIM_RESHDR_DISK_LONG_);
+        if (!tt_pwrite_all(a.fd, a.lookup.data(), lbytes, (off_t)a.data_end)) return false;
+        a.hdr.rhOffsetTable.Offset = a.data_end;
+        a.hdr.rhOffsetTable.OriginalSize = lbytes;
+        wim_set_reshdr_size(a.hdr.rhOffsetTable, lbytes);
+        a.data_end += lbytes;
+    }
+    /* Write XML data */
+    u16str xml = wim_build_full_xml(a);
+    size_t xbytes = xml.size() * sizeof(char16_t);
+    a.hdr.rhXmlData = {};
+    if (xbytes) {
+        if (!tt_pwrite_all(a.fd, xml.data(), xbytes, (off_t)a.data_end)) return false;
+        a.hdr.rhXmlData.Offset = a.data_end;
+        a.hdr.rhXmlData.OriginalSize = xbytes;
+        wim_set_reshdr_size(a.hdr.rhXmlData, xbytes);
+        a.data_end += xbytes;
+    }
+    /* Update boot metadata if boot index set */
+    a.hdr.rhBootMetadata = {};
+    if (a.hdr.dwBootIndex > 0) {
+        DWORD m_idx = 0;
+        for (const auto &e : a.lookup) {
+            if (e.rh.Flags & WIM_RESHDR_METADATA_) {
+                if (++m_idx == a.hdr.dwBootIndex) { a.hdr.rhBootMetadata = e.rh; break; }
+            }
+        }
+    }
+    (void)ftruncate(a.fd, (off_t)a.data_end);
+    /* Write updated 208-byte WIM_HEADER_ at offset 0 */
+    if (!tt_pwrite_all(a.fd, &a.hdr, sizeof(a.hdr), 0)) return false;
+    /* Rewind data_end to before lookup table so future captures overwrite the old trailer cleanly */
+    if (a.hdr.rhOffsetTable.Offset >= sizeof(WIM_HEADER_))
+        a.data_end = a.hdr.rhOffsetTable.Offset;
+    else if (a.hdr.rhXmlData.Offset >= sizeof(WIM_HEADER_))
+        a.data_end = a.hdr.rhXmlData.Offset;
+    return true;
+}
+
+static bool wim_valid_component(const u16str &s)
+{
+    if (s.empty() || s == u"." || s == u"..") return false;
+    for (char16_t ch : s) {
+        if (ch == 0 || ch == u'/' || ch == u'\\' || ch == u':') return false;
+    }
+    return true;
+}
+
+static bool wim_valid_rel_path(const u16str &rel)
+{
+    if (rel.empty()) return false;
+    size_t start = 0;
+    while (start <= rel.size()) {
+        size_t sep = rel.find(u'\\', start);
+        size_t end = (sep == u16str::npos) ? rel.size() : sep;
+        if (!wim_valid_component(rel.substr(start, end - start))) return false;
+        if (sep == u16str::npos) break;
+        start = sep + 1;
+    }
+    return true;
+}
+
+static bool wim_parse_metadata(const uint8_t *meta, size_t mlen, std::vector<WimEntry> &out)
+{
+    out.clear();
+    if (mlen < 8) return false;
+    uint32_t sec_len = tt_rd32_le(meta);
+    if ((uint64_t)sec_len > mlen) return false;
+    size_t root_off = sec_len ? (((size_t)sec_len + 7u) & ~7u) : 8u;
+    if (root_off < (size_t)sec_len || root_off > mlen || sizeof(WIM_DIRENTRY_) > mlen - root_off) return false;
+
+    /* Read root entry to find first child dir offset */
+    WIM_DIRENTRY_ root{};
+    memcpy(&root, meta + root_off, sizeof root);
+    if (root.liLength == 0 || root.liSubdirOffset == 0) return true; /* empty image */
+
+    struct WalkItem { uint64_t dir_off; u16str prefix; };
+    std::vector<WalkItem> stack;
+    std::unordered_set<uint64_t> visited;
+    stack.push_back({ root.liSubdirOffset, u"" });
+    visited.insert(root.liSubdirOffset);
+
+    while (!stack.empty()) {
+        WalkItem cur = std::move(stack.back());
+        stack.pop_back();
+        uint64_t off = cur.dir_off;
+        while (off + 8u <= mlen) {
+            uint64_t elen = tt_rd64_le(meta + off);
+            if (elen == 0) break;
+            if (elen < sizeof(WIM_DIRENTRY_) || elen > mlen - off) return false;
+            WIM_DIRENTRY_ de{};
+            memcpy(&de, meta + off, sizeof de);
+            u16str fname;
+            if (de.wFileNameLength > 0) {
+                if ((de.wFileNameLength & 1u) != 0 || sizeof(WIM_DIRENTRY_) + de.wFileNameLength > elen)
+                    return false;
+                fname.resize(de.wFileNameLength / 2u);
+                memcpy(fname.data(), meta + off + sizeof(WIM_DIRENTRY_), de.wFileNameLength);
+                if (!wim_valid_component(fname)) return false;
+            }
+            if (!fname.empty()) {
+                WimEntry e{};
+                e.name = fname;
+                e.rel_path = cur.prefix.empty() ? fname : (cur.prefix + u"\\" + fname);
+                e.attrs = de.dwAttributes;
+                e.ctime = de.liCreationTime;
+                e.atime = de.liLastAccessTime;
+                e.mtime = de.liLastWriteTime;
+                memcpy(e.hash, de.bHash, 20);
+                out.push_back(e);
+                if (e.is_dir() && de.liSubdirOffset != 0 && de.liSubdirOffset < mlen &&
+                    visited.insert(de.liSubdirOffset).second) {
+                    stack.push_back({ de.liSubdirOffset, e.rel_path });
+                }
+            }
+            off += elen;
+        }
+    }
+    return true;
+}
+
+static bool wim_build_metadata(const std::vector<WimEntry> &entries, std::vector<uint8_t> &meta_out)
+{
+    meta_out.clear();
+    /* Build directory tree by parent path */
+    struct Node {
+        const WimEntry *entry = nullptr;
+        std::vector<size_t> children;
+        size_t dirent_off = 0;
+    };
+    std::vector<Node> nodes(1); /* node 0 = root */
+    std::map<u16str, size_t> dir_map;
+    dir_map[u""] = 0;
+    for (const auto &e : entries) {
+        size_t sep = e.rel_path.rfind(u'\\');
+        u16str par = (sep == u16str::npos) ? u"" : e.rel_path.substr(0, sep);
+        auto pit = dir_map.find(par);
+        size_t p_idx = (pit != dir_map.end()) ? pit->second : 0;
+        size_t idx = nodes.size();
+        nodes.push_back({ &e, {}, 0 });
+        nodes[p_idx].children.push_back(idx);
+        if (e.is_dir()) dir_map[e.rel_path] = idx;
+    }
+
+    auto append_bytes = [&](const void *p, size_t n) -> bool {
+        if (!n) return true;
+        const auto *b = static_cast<const uint8_t *>(p);
+        meta_out.insert(meta_out.end(), b, b + n);
+        return true;
+    };
+    auto append_zeros = [&](size_t n) -> bool {
+        meta_out.insert(meta_out.end(), n, 0);
+        return true;
+    };
+    auto append_dirent = [&](const WimEntry *e, size_t &off_out) -> bool {
+        off_out = meta_out.size();
+        size_t fn_bytes = (e && !e->name.empty()) ? (e->name.size() * 2u) : 0u;
+        size_t raw_sz = sizeof(WIM_DIRENTRY_) + (fn_bytes ? (fn_bytes + 2u) : 0u);
+        size_t aligned_sz = (raw_sz + 7u) & ~7u;
+        WIM_DIRENTRY_ de{};
+        de.liLength = aligned_sz;
+        de.dwAttributes = e ? e->attrs : 0x10u /* FILE_ATTRIBUTE_DIRECTORY */;
+        de.dwSecurityId = 0xFFFFFFFFu;
+        if (e) {
+            de.liCreationTime = e->ctime;
+            de.liLastAccessTime = e->atime;
+            de.liLastWriteTime = e->mtime;
+            memcpy(de.bHash, e->hash, 20);
+        }
+        de.wFileNameLength = (uint16_t)fn_bytes;
+        append_bytes(&de, sizeof de);
+        if (fn_bytes) {
+            append_bytes(e->name.data(), fn_bytes);
+            uint16_t nul = 0;
+            append_bytes(&nul, 2);
+        }
+        return append_zeros(aligned_sz - raw_sz);
+    };
+
+    /* 8-byte empty SECURITYBLOCK_DISK */
+    append_zeros(8);
+    /* Root DIRENTRY + end-of-list 8-byte zero */
+    append_dirent(nullptr, nodes[0].dirent_off);
+    append_zeros(8);
+
+    /* BFS write every directory's child list and patch parent liSubdirOffset */
+    std::vector<size_t> queue = { 0 };
+    for (size_t qi = 0; qi < queue.size(); qi++) {
+        size_t ni = queue[qi];
+        if (nodes[ni].children.empty()) continue;
+        uint64_t sub_off = meta_out.size();
+        tt_wr64_le(meta_out.data() + nodes[ni].dirent_off + offsetof(WIM_DIRENTRY_, liSubdirOffset), sub_off);
+        for (size_t ci : nodes[ni].children) {
+            append_dirent(nodes[ci].entry, nodes[ci].dirent_off);
+            if (nodes[ci].entry->is_dir()) queue.push_back(ci);
+        }
+        append_zeros(8);
+    }
+    return true;
+}
+
+static bool wim_find_resource(WimArchive &a, const uint8_t hash[20], int &fd_out, WIM_HEADER_ &hdr_out, WIM_RESHDR_DISK_SHORT_ &rh_out)
+{
+    for (const auto &e : a.lookup) {
+        if (!(e.rh.Flags & WIM_RESHDR_METADATA_) && memcmp(e.bHash, hash, 20) == 0) {
+            fd_out = a.fd; hdr_out = a.hdr; rh_out = e.rh;
+            return true;
+        }
+    }
+    /* Search reference WIM/SWM files */
+    for (const auto &rp : a.ref_files) {
+        std::string up = win_to_unix_u16(rp);
+        if (up.empty()) continue;
+        int rfd = tt_open_regular_ro(up.c_str(), nullptr, true);
+        if (rfd < 0) continue;
+        WIM_HEADER_ rhdr{};
+        bool found = false;
+        if (tt_pread_all(rfd, &rhdr, sizeof rhdr, 0) && memcmp(rhdr.ImageTag, "MSWIM\0\0\0", 8) == 0) {
+            tt::TryBuf lraw;
+            if (wim_decompress_resource(rfd, rhdr, rhdr.rhOffsetTable, lraw)) {
+                size_t cnt = lraw.size() / sizeof(WIM_RESHDR_DISK_LONG_);
+                for (size_t i = 0; i < cnt; i++) {
+                    WIM_RESHDR_DISK_LONG_ le{};
+                    memcpy(&le, reinterpret_cast<const uint8_t *>(lraw.data()) + i * sizeof le, sizeof le);
+                    if (!(le.rh.Flags & WIM_RESHDR_METADATA_) && memcmp(le.bHash, hash, 20) == 0) {
+                        fd_out = rfd; hdr_out = rhdr; rh_out = le.rh;
+                        found = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (found) return true;
+        close(rfd);
+    }
+    return false;
+}
+
+static bool wim_mkdirs_unix(const std::string &path)
+{
+    if (path.empty()) return false;
+    struct stat st{};
+    if (stat(path.c_str(), &st) == 0) return S_ISDIR(st.st_mode);
+    size_t pos = path.find('/', 1);
+    while (pos != std::string::npos) {
+        std::string sub = path.substr(0, pos);
+        if (!sub.empty()) (void)mkdir(sub.c_str(), 0755);
+        pos = path.find('/', pos + 1);
+    }
+    if (mkdir(path.c_str(), 0755) != 0 && errno != EEXIST) return false;
+    return stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+static u16str wim_norm_rel_path(const u16str &in)
+{
+    u16str s = in;
+    for (char16_t &c : s) if (c == u'/') c = u'\\';
+    size_t start = 0;
+    while (start < s.size() && s[start] == u'\\') start++;
+    size_t end = s.size();
+    while (end > start && s[end - 1] == u'\\') end--;
+    return s.substr(start, end - start);
+}
+
+static bool wim_ieq_u16(const u16str &a, const u16str &b)
+{
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); i++) {
+        char16_t ca = a[i], cb = b[i];
+        if (ca >= 'A' && ca <= 'Z') ca += 32;
+        if (cb >= 'A' && cb <= 'Z') cb += 32;
+        if (ca != cb) return false;
+    }
+    return true;
+}
+
+static void wim_fill_find_data(const WimEntry &e, WIM_FIND_DATA_ &fd)
+{
+    memset(&fd, 0, sizeof fd);
+    fd.dwFileAttributes = e.attrs ? e.attrs : 0x80u;
+    fd.ftCreationTime = { (DWORD)e.ctime, (DWORD)(e.ctime >> 32) };
+    fd.ftLastAccessTime = { (DWORD)e.atime, (DWORD)(e.atime >> 32) };
+    fd.ftLastWriteTime = { (DWORD)e.mtime, (DWORD)(e.mtime >> 32) };
+    fd.nFileSizeLow = (DWORD)e.size;
+    fd.nFileSizeHigh = (DWORD)(e.size >> 32);
+    size_t n = std::min<size_t>(e.name.size(), MAX_PATH - 1);
+    if (n) memcpy(fd.cFileName, e.name.data(), n * sizeof(WCHAR));
+    fd.cFileName[n] = 0;
+}
 
 static WINAPI HANDLE tt_WIMCreateFile(const WCHAR *path, DWORD desired_access, DWORD creation_disp,
                                       DWORD flags_and_attrs, DWORD compression_type, DWORD *creation_result)
@@ -852,49 +1499,57 @@ static WINAPI HANDLE tt_WIMCreateFile(const WCHAR *path, DWORD desired_access, D
     int fl = fcntl(fd, F_GETFL);
     if (fl >= 0 && (fl & O_NONBLOCK)) fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
 
+    std::shared_ptr<WimArchive> arch(new (std::nothrow) WimArchive());
     std::unique_ptr<WimHandleObj> obj(new (std::nothrow) WimHandleObj());
-    if (!obj) {
+    if (!arch || !obj) {
         close(fd);
         if (newly_created) unlink(upath.c_str());
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return nullptr;
     }
-    obj->path = pw;
-    obj->unix_path = upath;
-    obj->fd = fd;
-    obj->access = desired_access;
-    obj->flags = flags_and_attrs;
-    obj->compression = compression_type;
+    arch->path = pw;
+    arch->unix_path = upath;
+    arch->fd = fd;
+    arch->access = desired_access;
+    arch->flags = flags_and_attrs;
+    arch->compression = compression_type;
 
     if (created) {
-        memcpy(obj->hdr.ImageTag, "MSWIM\0\0\0", 8);
-        obj->hdr.cbSize = sizeof(WIM_HEADER_);
-        obj->hdr.dwVersion = 0x00010D00u;
-        obj->hdr.dwCompressionSize = 32768u;
-        obj->hdr.usPartNumber = 1;
-        obj->hdr.usTotalParts = 1;
-        obj->hdr.dwImageCount = 0;
-        if (compression_type == 1) obj->hdr.dwFlags = 0x00020002u; /* XPRESS */
-        else if (compression_type == 2) obj->hdr.dwFlags = 0x00040002u; /* LZX */
-        else if (compression_type == 3) obj->hdr.dwFlags = 0x00100002u; /* LZMS */
+        memcpy(arch->hdr.ImageTag, "MSWIM\0\0\0", 8);
+        arch->hdr.cbSize = sizeof(WIM_HEADER_);
+        arch->hdr.dwVersion = 0x00010D00u;
+        arch->hdr.dwCompressionSize = 32768u;
+        arch->hdr.usPartNumber = 1;
+        arch->hdr.usTotalParts = 1;
+        arch->hdr.dwImageCount = 0;
+        if (compression_type == 1) arch->hdr.dwFlags = 0x00020002u; /* XPRESS */
+        else if (compression_type == 2) arch->hdr.dwFlags = 0x00040002u; /* LZX */
+        else if (compression_type == 3) arch->hdr.dwFlags = 0x00100002u; /* LZMS */
+        arch->lookup_loaded = true;
         ssize_t wn;
-        do { wn = pwrite(fd, &obj->hdr, sizeof(obj->hdr), 0); } while (wn < 0 && errno == EINTR);
-        if (wn != (ssize_t)sizeof(obj->hdr)) {
-            obj.reset();
+        do { wn = pwrite(fd, &arch->hdr, sizeof(arch->hdr), 0); } while (wn < 0 && errno == EINTR);
+        if (wn != (ssize_t)sizeof(arch->hdr)) {
+            arch.reset();
             if (newly_created) unlink(upath.c_str());
             tt_set_last_error(ERROR_WRITE_FAULT_);
             return nullptr;
         }
     } else {
         ssize_t rn;
-        do { rn = pread(fd, &obj->hdr, sizeof(obj->hdr), 0); } while (rn < 0 && errno == EINTR);
-        if (rn != (ssize_t)sizeof(obj->hdr) ||
-            memcmp(obj->hdr.ImageTag, "MSWIM\0\0\0", 8) != 0 ||
-            obj->hdr.cbSize < sizeof(WIM_HEADER_)) {
+        do { rn = pread(fd, &arch->hdr, sizeof(arch->hdr), 0); } while (rn < 0 && errno == EINTR);
+        if (rn != (ssize_t)sizeof(arch->hdr) ||
+            memcmp(arch->hdr.ImageTag, "MSWIM\0\0\0", 8) != 0 ||
+            arch->hdr.cbSize < sizeof(WIM_HEADER_)) {
             tt_set_last_error(11 /* ERROR_BAD_FORMAT */);
             return nullptr;
         }
+        if (arch->hdr.dwFlags & 0x00100000u) arch->compression = 3;
+        else if (arch->hdr.dwFlags & 0x00040000u) arch->compression = 2;
+        else if (arch->hdr.dwFlags & 0x00020000u) arch->compression = 1;
+        else arch->compression = 0;
     }
+    obj->kind = WimHandleObj::FILE_H;
+    obj->arch = std::move(arch);
 
     if (creation_result) *creation_result = created ? WIM_CREATED_NEW_ : WIM_OPENED_EXISTING_;
     tt::ScopedLock l(wim_lock);
@@ -928,11 +1583,11 @@ static WINAPI DWORD tt_WIMRegisterMessageCallback(HANDLE wim, void *callback, vo
     std::vector<WimCallbackEntry> *vec = &wim_global_callbacks;
     if (wim) {
         auto it = wim_handles.find((uintptr_t)wim);
-        if (it == wim_handles.end()) {
+        if (it == wim_handles.end() || !it->second->arch) {
             tt_set_last_error(ERROR_INVALID_HANDLE);
             return WIM_INVALID_CB;
         }
-        vec = &it->second->callbacks;
+        vec = &it->second->arch->callbacks;
     }
     for (size_t i = 0; i < vec->size(); i++) {
         if ((*vec)[i].fn == callback) {
@@ -951,11 +1606,11 @@ static WINAPI BOOL tt_WIMUnregisterMessageCallback(HANDLE wim, void *callback)
     std::vector<WimCallbackEntry> *vec = &wim_global_callbacks;
     if (wim) {
         auto it = wim_handles.find((uintptr_t)wim);
-        if (it == wim_handles.end()) {
+        if (it == wim_handles.end() || !it->second->arch) {
             tt_set_last_error(ERROR_INVALID_HANDLE);
             return FALSE;
         }
-        vec = &it->second->callbacks;
+        vec = &it->second->arch->callbacks;
     }
     if (!callback) {
         vec->clear();
@@ -976,11 +1631,11 @@ static WINAPI DWORD tt_WIMGetMessageCallbackCount(HANDLE wim)
     tt::ScopedLock l(wim_lock);
     if (!wim) return (DWORD)wim_global_callbacks.size();
     auto it = wim_handles.find((uintptr_t)wim);
-    if (it == wim_handles.end()) {
+    if (it == wim_handles.end() || !it->second->arch) {
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return 0;
     }
-    return (DWORD)it->second->callbacks.size();
+    return (DWORD)it->second->arch->callbacks.size();
 }
 
 static WINAPI BOOL tt_WIMGetMountedImages(WIM_MOUNT_LIST_ *list, DWORD *length)
@@ -1003,12 +1658,12 @@ static WINAPI DWORD tt_WIMGetImageCount(HANDLE wim)
 {
     tt::ScopedLock l(wim_lock);
     auto it = wim_handles.find((uintptr_t)wim);
-    if (it == wim_handles.end()) {
+    if (it == wim_handles.end() || !it->second->arch) {
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return 0;
     }
     tt_set_last_error(0);
-    return it->second->hdr.dwImageCount;
+    return it->second->arch->hdr.dwImageCount;
 }
 
 static WINAPI BOOL tt_WIMGetImageInformation(HANDLE wim, void **pp_info, DWORD *p_size)
@@ -1025,21 +1680,31 @@ static WINAPI BOOL tt_WIMGetImageInformation(HANDLE wim, void **pp_info, DWORD *
     {
         tt::ScopedLock l(wim_lock);
         auto it = wim_handles.find((uintptr_t)wim);
-        if (it == wim_handles.end()) {
+        if (it == wim_handles.end() || !it->second->arch) {
             tt_set_last_error(ERROR_INVALID_HANDLE);
             return FALSE;
         }
-        const WIM_HEADER_ &h = it->second->hdr;
-        if (it->second->custom_xml && it->second->custom_xml_sz > 0) {
-            size_t sz = it->second->custom_xml_sz;
+        WimHandleObj &obj = *it->second;
+        WimArchive &arch = *obj.arch;
+        if (obj.kind == WimHandleObj::IMAGE_H && obj.img_xml && obj.img_xml_sz > 0) {
+            size_t sz = obj.img_xml_sz;
+            if (sz > (size_t)UINT32_MAX - 2u || sz > SIZE_MAX - 2u) oom = true;
+            else {
+                xml.reset(new (std::nothrow) uint8_t[sz + 2u]);
+                if (!xml) oom = true;
+                else { memcpy(xml.get(), obj.img_xml.get(), sz); xml_sz = sz; }
+            }
+        } else if (arch.custom_xml && arch.custom_xml_sz > 0) {
+            size_t sz = arch.custom_xml_sz;
             if (sz > (size_t)UINT32_MAX - 2u || sz > SIZE_MAX - 2u) {
                 oom = true;
             } else {
                 xml.reset(new (std::nothrow) uint8_t[sz + 2u]);
                 if (!xml) oom = true;
-                else { memcpy(xml.get(), it->second->custom_xml.get(), sz); xml_sz = sz; }
+                else { memcpy(xml.get(), arch.custom_xml.get(), sz); xml_sz = sz; }
             }
         } else {
+            const WIM_HEADER_ &h = arch.hdr;
             uint64_t xsz = wim_reshdr_size(h.rhXmlData);
             if (xsz > 0 && h.rhXmlData.Offset >= sizeof(WIM_HEADER_) && h.rhXmlData.Offset <= (uint64_t)INT64_MAX - xsz) {
                 if (xsz > (uint64_t)UINT32_MAX - 2u || xsz > (uint64_t)SIZE_MAX - 2u) {
@@ -1048,7 +1713,7 @@ static WINAPI BOOL tt_WIMGetImageInformation(HANDLE wim, void **pp_info, DWORD *
                     xml.reset(new (std::nothrow) uint8_t[(size_t)xsz + 2u]);
                     if (!xml) {
                         oom = true;
-                    } else if (tt_pread_all(it->second->fd, xml.get(), (size_t)xsz, h.rhXmlData.Offset)) {
+                    } else if (tt_pread_all(arch.fd, xml.get(), (size_t)xsz, h.rhXmlData.Offset)) {
                         xml_sz = (size_t)xsz;
                     } else {
                         xml.reset();
@@ -1086,24 +1751,17 @@ static WINAPI BOOL tt_WIMSetTemporaryPath(HANDLE wim, const WCHAR *path)
     }
     tt::ScopedLock l(wim_lock);
     auto it = wim_handles.find((uintptr_t)wim);
-    if (it == wim_handles.end()) {
+    if (it == wim_handles.end() || !it->second->arch) {
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return FALSE;
     }
-    it->second->temp_path = pw;
+    it->second->arch->temp_path = pw;
     return TRUE;
 }
 
 static WINAPI BOOL tt_WIMSetTemporaryFile(HANDLE wim, const WCHAR *path)
 {
     return tt_WIMSetTemporaryPath(wim, path);
-}
-
-static bool wim_handle_exists(HANDLE h)
-{
-    if (!h) return false;
-    tt::ScopedLock l(wim_lock);
-    return wim_handles.find((uintptr_t)h) != wim_handles.end();
 }
 
 static WINAPI BOOL tt_WIMGetAttributes(HANDLE wim, WIM_INFO_ *info, DWORD cb_info)
@@ -1116,21 +1774,22 @@ static WINAPI BOOL tt_WIMGetAttributes(HANDLE wim, WIM_INFO_ *info, DWORD cb_inf
     {
         tt::ScopedLock l(wim_lock);
         auto it = wim_handles.find((uintptr_t)wim);
-        if (it == wim_handles.end()) {
+        if (it == wim_handles.end() || !it->second->arch) {
             tt_set_last_error(ERROR_INVALID_HANDLE);
             return FALSE;
         }
-        size_t n = std::min<size_t>(it->second->path.size(), MAX_PATH - 1);
-        if (n) memcpy(out.WimPath, it->second->path.data(), n * sizeof(WCHAR));
+        const WimArchive &a = *it->second->arch;
+        size_t n = std::min<size_t>(a.path.size(), MAX_PATH - 1);
+        if (n) memcpy(out.WimPath, a.path.data(), n * sizeof(WCHAR));
         out.WimPath[n] = 0;
-        out.Guid = it->second->hdr.gWIMGuid;
-        out.ImageCount = it->second->hdr.dwImageCount;
-        out.CompressionType = it->second->compression;
-        out.PartNumber = it->second->hdr.usPartNumber;
-        out.TotalParts = it->second->hdr.usTotalParts;
-        out.BootIndex = it->second->hdr.dwBootIndex;
-        out.WimAttributes = it->second->hdr.dwFlags;
-        out.WimFlagsAndAttr = it->second->flags;
+        out.Guid = a.hdr.gWIMGuid;
+        out.ImageCount = a.hdr.dwImageCount;
+        out.CompressionType = a.compression;
+        out.PartNumber = a.hdr.usPartNumber;
+        out.TotalParts = a.hdr.usTotalParts;
+        out.BootIndex = a.hdr.dwBootIndex;
+        out.WimAttributes = a.hdr.dwFlags;
+        out.WimFlagsAndAttr = a.flags;
     }
     memcpy(info, &out, sizeof(out));
     tt_set_last_error(0);
@@ -1158,12 +1817,34 @@ static WINAPI BOOL tt_WIMSetImageInformation(HANDLE wim, void *info, DWORD cb_in
     }
     tt::ScopedLock l(wim_lock);
     auto it = wim_handles.find((uintptr_t)wim);
-    if (it == wim_handles.end()) {
+    if (it == wim_handles.end() || !it->second->arch) {
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return FALSE;
     }
-    it->second->custom_xml = std::move(xml);
-    it->second->custom_xml_sz = cb_info;
+    if (it->second->kind == WimHandleObj::IMAGE_H) {
+        it->second->img_xml = std::move(xml);
+        it->second->img_xml_sz = cb_info;
+        WimArchive &a = *it->second->arch;
+        if (it->second->image_index >= 1) {
+            if (a.image_xmls.size() < it->second->image_index) a.image_xmls.resize(it->second->image_index);
+            size_t chars = cb_info / 2u;
+            const char16_t *p = reinterpret_cast<const char16_t *>(it->second->img_xml.get());
+            while (chars > 0 && p[chars - 1] == 0) chars--;
+            if (chars > 0 && p[0] == 0xFEFF) { p++; chars--; }
+            a.image_xmls[it->second->image_index - 1].assign(p, chars);
+            if (a.access & 0x40000000u) {
+                wim_load_lookup_locked(a);
+                wim_flush_archive_locked(a);
+            }
+        }
+    } else {
+        it->second->arch->custom_xml = std::move(xml);
+        it->second->arch->custom_xml_sz = cb_info;
+        if (it->second->arch->access & 0x40000000u) {
+            wim_load_lookup_locked(*it->second->arch);
+            wim_flush_archive_locked(*it->second->arch);
+        }
+    }
     return TRUE;
 }
 
@@ -1177,11 +1858,11 @@ static WINAPI BOOL tt_WIMSetReferenceFile(HANDLE wim, const WCHAR *path, DWORD f
     }
     tt::ScopedLock l(wim_lock);
     auto it = wim_handles.find((uintptr_t)wim);
-    if (it == wim_handles.end()) {
+    if (it == wim_handles.end() || !it->second->arch) {
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return FALSE;
     }
-    it->second->ref_files.push_back(std::move(pw));
+    it->second->arch->ref_files.push_back(std::move(pw));
     return TRUE;
 }
 
@@ -1189,32 +1870,95 @@ static WINAPI BOOL tt_WIMSetBootImage(HANDLE wim, DWORD index)
 {
     tt::ScopedLock l(wim_lock);
     auto it = wim_handles.find((uintptr_t)wim);
-    if (it == wim_handles.end()) {
+    if (it == wim_handles.end() || !it->second->arch) {
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return FALSE;
     }
-    if (index > it->second->hdr.dwImageCount) {
+    WimArchive &a = *it->second->arch;
+    if (index > a.hdr.dwImageCount) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    it->second->hdr.dwBootIndex = index;
+    a.hdr.dwBootIndex = index;
+    if (a.access & 0x40000000u) {
+        wim_load_lookup_locked(a);
+        wim_flush_archive_locked(a);
+    }
     return TRUE;
 }
 
 static WINAPI HANDLE tt_WIMLoadImage(HANDLE wim, DWORD index)
 {
+    std::shared_ptr<WimArchive> arch;
+    WIM_RESHDR_DISK_SHORT_ meta_rh{};
+    std::vector<WimEntry> entries;
+    u16str snapped_xml;
+    {
+        tt::ScopedLock l(wim_lock);
+        auto it = wim_handles.find((uintptr_t)wim);
+        if (it == wim_handles.end() || !it->second->arch || it->second->kind != WimHandleObj::FILE_H) {
+            tt_set_last_error(ERROR_INVALID_HANDLE);
+            return nullptr;
+        }
+        arch = it->second->arch;
+        if (index == 0 || index > arch->hdr.dwImageCount) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return nullptr;
+        }
+        if (!wim_load_lookup_locked(*arch)) {
+            tt_set_last_error(11 /* ERROR_BAD_FORMAT */);
+            return nullptr;
+        }
+        DWORD m_idx = 0;
+        bool found = false;
+        for (const auto &e : arch->lookup) {
+            if (e.rh.Flags & WIM_RESHDR_METADATA_) {
+                if (++m_idx == index) { meta_rh = e.rh; found = true; break; }
+            }
+        }
+        if (!found) {
+            tt_set_last_error(11 /* ERROR_BAD_FORMAT */);
+            return nullptr;
+        }
+        tt::TryBuf meta;
+        if (!wim_decompress_resource(arch->fd, arch->hdr, meta_rh, meta) ||
+            !wim_parse_metadata(reinterpret_cast<const uint8_t *>(meta.data()), meta.size(), entries)) {
+            tt_set_last_error(11 /* ERROR_BAD_FORMAT */);
+            return nullptr;
+        }
+        /* Populate file sizes from lookup table */
+        for (auto &ent : entries) {
+            if (ent.is_dir() || wim_hash_is_zero(ent.hash)) continue;
+            for (const auto &le : arch->lookup) {
+                if (!(le.rh.Flags & WIM_RESHDR_METADATA_) && memcmp(le.bHash, ent.hash, 20) == 0) {
+                    ent.size = le.rh.OriginalSize;
+                    break;
+                }
+            }
+        }
+        if (index <= arch->image_xmls.size()) snapped_xml = arch->image_xmls[index - 1];
+    }
+    std::unique_ptr<WimHandleObj> img(new (std::nothrow) WimHandleObj());
+    if (!img) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    img->kind = WimHandleObj::IMAGE_H;
+    img->arch = std::move(arch);
+    img->image_index = index;
+    img->entries = std::move(entries);
+    if (!snapped_xml.empty()) {
+        size_t sz = (snapped_xml.size() + 1u) * 2u;
+        img->img_xml.reset(new (std::nothrow) uint8_t[sz]);
+        if (img->img_xml) {
+            tt_wr16_le(img->img_xml.get(), 0xFEFFu);
+            memcpy(img->img_xml.get() + 2, snapped_xml.data(), snapped_xml.size() * 2u);
+            img->img_xml_sz = sz;
+        }
+    }
     tt::ScopedLock l(wim_lock);
-    auto it = wim_handles.find((uintptr_t)wim);
-    if (it == wim_handles.end()) {
-        tt_set_last_error(ERROR_INVALID_HANDLE);
-        return nullptr;
-    }
-    if (index == 0 || index > it->second->hdr.dwImageCount) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return nullptr;
-    }
-    tt_set_last_error(ERROR_NOT_SUPPORTED);
-    return nullptr;
+    uintptr_t hval = wim_next_handle++;
+    while (!hval || wim_handles.count(hval)) hval = wim_next_handle++;
+    wim_handles[hval] = std::move(img);
+    tt_set_last_error(0);
+    return (HANDLE)hval;
 }
 
 static WINAPI BOOL tt_WIMApplyImage(HANDLE image, const WCHAR *path, DWORD flags)
@@ -1222,9 +1966,155 @@ static WINAPI BOOL tt_WIMApplyImage(HANDLE image, const WCHAR *path, DWORD flags
     (void)flags;
     u16str pw;
     if (!probe_wstr(path, pw) || pw.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!wim_handle_exists(image)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    tt_set_last_error(ERROR_NOT_SUPPORTED);
-    return FALSE;
+    std::string dst_root = win_to_unix_u16(pw);
+    if (dst_root.empty()) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
+    std::shared_ptr<WimArchive> arch;
+    std::vector<WimEntry> entries;
+    std::vector<WimCallbackEntry> cbs;
+    {
+        tt::ScopedLock l(wim_lock);
+        auto it = wim_handles.find((uintptr_t)image);
+        if (it == wim_handles.end() || !it->second->arch || it->second->kind != WimHandleObj::IMAGE_H) {
+            tt_set_last_error(ERROR_INVALID_HANDLE);
+            return FALSE;
+        }
+        arch = it->second->arch;
+        entries = it->second->entries;
+        cbs = wim_snapshot_callbacks_locked(arch.get());
+    }
+    if (!wim_mkdirs_unix(dst_root)) {
+        tt_set_last_error(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    size_t total = entries.size();
+    for (size_t i = 0; i < total; i++) {
+        const WimEntry &e = entries[i];
+        u16str win_dst = pw;
+        if (!win_dst.empty() && win_dst.back() != u'\\' && win_dst.back() != u'/') win_dst.push_back(u'\\');
+        win_dst += e.rel_path;
+        BOOL apply_flag = TRUE;
+        if (!cbs.empty()) {
+            if (wim_dispatch_callbacks(cbs, WIM_MSG_PROCESS_, (uintptr_t)win_dst.c_str(), (uintptr_t)&apply_flag) == WIM_MSG_ABORT_IMAGE_) {
+                tt_set_last_error(1223 /* ERROR_CANCELLED */);
+                return FALSE;
+            }
+            if (!apply_flag) continue;
+        }
+        if (!wim_valid_rel_path(e.rel_path)) {
+            tt_set_last_error(11 /* ERROR_BAD_FORMAT */);
+            return FALSE;
+        }
+        size_t u8cap = 0;
+        if (!tt::checked_mul(e.rel_path.size(), (size_t)3u, &u8cap) || !tt::checked_add(u8cap, (size_t)4u, &u8cap)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        std::unique_ptr<char[]> u8buf(new (std::nothrow) char[u8cap]);
+        if (!u8buf) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        int u8n = tt_utf16_to_utf8(reinterpret_cast<const WCHAR *>(e.rel_path.data()), (int)e.rel_path.size(), u8buf.get(), (int)u8cap);
+        if (u8n <= 0) { tt_set_last_error(11 /* ERROR_BAD_FORMAT */); return FALSE; }
+        std::string urel(u8buf.get(), (size_t)u8n);
+        for (char &c : urel) if (c == '\\') c = '/';
+        std::string upath = dst_root;
+        if (!upath.empty() && upath.back() != '/') upath.push_back('/');
+        upath += urel;
+        if (e.is_dir()) {
+            if (!wim_mkdirs_unix(upath)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+        } else {
+            size_t slash = upath.rfind('/');
+            if (slash != std::string::npos && slash > 0) wim_mkdirs_unix(upath.substr(0, slash));
+            tt::TryBuf fdata;
+            if (!wim_hash_is_zero(e.hash)) {
+                int rfd = -1; WIM_HEADER_ rhdr{}; WIM_RESHDR_DISK_SHORT_ rsh{};
+                bool found = false;
+                {
+                    tt::ScopedLock l(wim_lock);
+                    found = wim_find_resource(*arch, e.hash, rfd, rhdr, rsh);
+                }
+                if (!found) { tt_set_last_error(11 /* ERROR_BAD_FORMAT */); return FALSE; }
+                bool dec_ok = wim_decompress_resource(rfd, rhdr, rsh, fdata);
+                if (rfd != arch->fd) close(rfd);
+                if (!dec_ok) { tt_set_last_error(11 /* ERROR_BAD_FORMAT */); return FALSE; }
+            }
+            int out_fd = -1;
+            do { out_fd = open(upath.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644); } while (out_fd < 0 && errno == EINTR);
+            if (out_fd < 0) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+            bool wok = !fdata.size() || tt_write_all_fd(out_fd, fdata.data(), fdata.size());
+            if (wok && e.mtime) {
+                struct timespec ts[2] = { tt_ft100_to_unix_timespec(e.atime ? e.atime : e.mtime), tt_ft100_to_unix_timespec(e.mtime) };
+                (void)futimens(out_fd, ts);
+            }
+            close(out_fd);
+            if (!wok) { tt_set_last_error(ERROR_WRITE_FAULT_); return FALSE; }
+        }
+        if (!cbs.empty() && total > 0) {
+            DWORD pct = (DWORD)(((i + 1) * 100u) / total);
+            wim_dispatch_callbacks(cbs, WIM_MSG_PROGRESS_, pct, 0);
+        }
+    }
+    tt_set_last_error(0);
+    return TRUE;
+}
+
+static bool wim_scan_walk(const std::string &root_unix, const u16str &win_root,
+                          const std::string &sub_unix, const u16str &rel_u16,
+                          const std::vector<WimCallbackEntry> &cbs,
+                          std::vector<std::pair<WimEntry, std::string>> &scanned, DWORD &err_out)
+{
+    std::string dir_path = sub_unix.empty() ? root_unix : (root_unix + "/" + sub_unix);
+    DIR *dp = opendir(dir_path.c_str());
+    if (!dp) { err_out = ERROR_PATH_NOT_FOUND; return false; }
+    struct DirClose { DIR *d; ~DirClose() { if (d) closedir(d); } } dc{ dp };
+    std::vector<std::string> names;
+    struct dirent *de = nullptr;
+    while ((de = tt_readdir(dp)) != nullptr) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        names.emplace_back(de->d_name);
+    }
+    std::sort(names.begin(), names.end());
+    for (const auto &nm : names) {
+        std::string child_unix = dir_path + "/" + nm;
+        std::string child_sub = sub_unix.empty() ? nm : (sub_unix + "/" + nm);
+        struct stat st{};
+        if (lstat(child_unix.c_str(), &st) != 0) continue;
+        if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) continue;
+        u16str nm_u16;
+        if (!nm.empty()) {
+            std::vector<WCHAR> wtmp(nm.size() * 2 + 2, 0);
+            int wn = tt_utf8_to_utf16(nm.c_str(), (int)nm.size(), wtmp.data(), (int)wtmp.size() - 1);
+            if (wn > 0) nm_u16.assign(reinterpret_cast<const char16_t *>(wtmp.data()), (size_t)wn);
+        }
+        if (nm_u16.empty()) continue;
+        u16str child_rel = rel_u16.empty() ? nm_u16 : (rel_u16 + u"\\" + nm_u16);
+        u16str full_win = win_root;
+        if (!full_win.empty() && full_win.back() != u'\\' && full_win.back() != u'/') full_win.push_back(u'\\');
+        full_win += child_rel;
+        BOOL cap_flag = TRUE;
+        if (!cbs.empty()) {
+            if (wim_dispatch_callbacks(cbs, WIM_MSG_PROCESS_, (uintptr_t)full_win.c_str(), (uintptr_t)&cap_flag) == WIM_MSG_ABORT_IMAGE_) {
+                err_out = 1223 /* ERROR_CANCELLED */;
+                return false;
+            }
+            if (!cap_flag) continue;
+        }
+        WimEntry ent{};
+        ent.name = nm_u16;
+        ent.rel_path = child_rel;
+        ent.ctime = tt_unix_timespec_to_ft100(st.st_ctim);
+        ent.atime = tt_unix_timespec_to_ft100(st.st_atim);
+        ent.mtime = tt_unix_timespec_to_ft100(st.st_mtim);
+        if (S_ISDIR(st.st_mode)) {
+            ent.attrs = 0x10u /* FILE_ATTRIBUTE_DIRECTORY */;
+            scanned.push_back({ std::move(ent), "" });
+            if (!wim_scan_walk(root_unix, win_root, child_sub, child_rel, cbs, scanned, err_out))
+                return false;
+        } else {
+            ent.attrs = 0x20u /* FILE_ATTRIBUTE_ARCHIVE */;
+            ent.size = (uint64_t)st.st_size;
+            scanned.push_back({ std::move(ent), child_unix });
+        }
+    }
+    return true;
 }
 
 static WINAPI HANDLE tt_WIMCaptureImage(HANDLE wim, const WCHAR *path, DWORD flags)
@@ -1232,9 +2122,164 @@ static WINAPI HANDLE tt_WIMCaptureImage(HANDLE wim, const WCHAR *path, DWORD fla
     (void)flags;
     u16str pw;
     if (!probe_wstr(path, pw) || pw.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-    if (!wim_handle_exists(wim)) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
-    tt_set_last_error(ERROR_NOT_SUPPORTED);
-    return nullptr;
+    std::string src_unix = win_to_unix_u16(pw);
+    struct stat st{};
+    if (src_unix.empty() || stat(src_unix.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) {
+        tt_set_last_error(ERROR_PATH_NOT_FOUND);
+        return nullptr;
+    }
+    std::shared_ptr<WimArchive> arch;
+    std::vector<WimCallbackEntry> cbs;
+    {
+        tt::ScopedLock l(wim_lock);
+        auto it = wim_handles.find((uintptr_t)wim);
+        if (it == wim_handles.end() || !it->second->arch || it->second->kind != WimHandleObj::FILE_H) {
+            tt_set_last_error(ERROR_INVALID_HANDLE);
+            return nullptr;
+        }
+        arch = it->second->arch;
+        if (!(arch->access & 0x40000000u)) {
+            tt_set_last_error(ERROR_ACCESS_DENIED);
+            return nullptr;
+        }
+        if (!wim_load_lookup_locked(*arch)) {
+            tt_set_last_error(11 /* ERROR_BAD_FORMAT */);
+            return nullptr;
+        }
+        cbs = wim_snapshot_callbacks_locked(arch.get());
+    }
+    /* Walk source tree and invoke guest WIM_MSG_PROCESS callbacks strictly off-lock */
+    std::vector<std::pair<WimEntry, std::string>> scanned;
+    DWORD err = 0;
+    if (!wim_scan_walk(src_unix, pw, "", u"", cbs, scanned, err)) {
+        tt_set_last_error(err ? err : ERROR_PATH_NOT_FOUND);
+        return nullptr;
+    }
+    std::vector<WimEntry> entries;
+    entries.reserve(scanned.size());
+    uint64_t total_bytes = 0;
+    DWORD file_cnt = 0, dir_cnt = 0;
+    {
+        tt::ScopedLock l(wim_lock);
+        auto saved_lookup = arch->lookup;
+        uint64_t saved_data_end = arch->data_end;
+        WIM_HEADER_ saved_hdr = arch->hdr;
+        auto saved_xmls = arch->image_xmls;
+        bool committed = false;
+        struct CapRollback {
+            WimArchive *a;
+            std::vector<WIM_RESHDR_DISK_LONG_> &lk;
+            uint64_t de;
+            WIM_HEADER_ &hd;
+            std::vector<u16str> &xm;
+            bool &ok;
+            ~CapRollback() {
+                if (!ok) {
+                    a->lookup = std::move(lk);
+                    a->data_end = de;
+                    a->hdr = hd;
+                    a->image_xmls = std::move(xm);
+                }
+            }
+        } rb{ arch.get(), saved_lookup, saved_data_end, saved_hdr, saved_xmls, committed };
+        for (auto &item : scanned) {
+            WimEntry &ent = item.first;
+            if (ent.is_dir()) {
+                entries.push_back(std::move(ent));
+                dir_cnt++;
+                continue;
+            }
+            int rfd = tt_open_regular_ro(item.second.c_str(), nullptr, true);
+            if (rfd < 0) continue;
+            struct stat fst{};
+            if (fstat(rfd, &fst) != 0) { close(rfd); continue; }
+            uint64_t fsz = (uint64_t)fst.st_size;
+            ent.size = fsz;
+            if (fsz > 0) {
+                if (fsz > SIZE_MAX || !tt::try_alloc_probe((size_t)fsz)) {
+                    close(rfd); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr;
+                }
+                std::vector<uint8_t> fbytes((size_t)fsz);
+                bool rok = tt_read_all_fd(rfd, fbytes.data(), (size_t)fsz);
+                close(rfd);
+                if (!rok) { tt_set_last_error(ERROR_ACCESS_DENIED); return nullptr; }
+                if (!wim_sha1(fbytes.data(), fbytes.size(), ent.hash)) { tt_set_last_error(1359 /* ERROR_INTERNAL_ERROR */); return nullptr; }
+                total_bytes += fbytes.size();
+                bool dup = false;
+                for (auto &le : arch->lookup) {
+                    if (!(le.rh.Flags & WIM_RESHDR_METADATA_) && memcmp(le.bHash, ent.hash, 20) == 0) {
+                        le.dwRefCount++;
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    WIM_RESHDR_DISK_LONG_ le{};
+                    if (!wim_write_resource(*arch, fbytes.data(), fbytes.size(), 0, le.rh)) {
+                        tt_set_last_error(ERROR_WRITE_FAULT_);
+                        return nullptr;
+                    }
+                    le.usPartNumber = arch->hdr.usPartNumber;
+                    le.dwRefCount = 1;
+                    memcpy(le.bHash, ent.hash, 20);
+                    arch->lookup.push_back(le);
+                }
+            } else {
+                close(rfd);
+            }
+            entries.push_back(std::move(ent));
+            file_cnt++;
+        }
+        std::vector<uint8_t> meta;
+        if (!wim_build_metadata(entries, meta)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return nullptr;
+        }
+        WIM_RESHDR_DISK_LONG_ mle{};
+        if (!wim_write_resource(*arch, meta.data(), meta.size(), WIM_RESHDR_METADATA_, mle.rh)) {
+            tt_set_last_error(ERROR_WRITE_FAULT_);
+            return nullptr;
+        }
+        mle.usPartNumber = arch->hdr.usPartNumber;
+        mle.dwRefCount = 1;
+        wim_sha1(meta.data(), meta.size(), mle.bHash);
+        arch->lookup.push_back(mle);
+        arch->hdr.dwImageCount++;
+        DWORD idx = arch->hdr.dwImageCount;
+        char xbuf[256];
+        snprintf(xbuf, sizeof xbuf,
+                 "<IMAGE INDEX=\"%u\"><DIRCOUNT>%u</DIRCOUNT><FILECOUNT>%u</FILECOUNT><TOTALBYTES>%llu</TOTALBYTES><NAME>Image %u</NAME></IMAGE>",
+                 (unsigned)idx, (unsigned)dir_cnt, (unsigned)file_cnt, (unsigned long long)total_bytes, (unsigned)idx);
+        u16str ixml;
+        for (const char *p = xbuf; *p; p++) ixml.push_back((char16_t)(unsigned char)*p);
+        if (arch->image_xmls.size() < idx) arch->image_xmls.resize(idx);
+        arch->image_xmls[idx - 1] = ixml;
+        arch->custom_xml.reset();
+        arch->custom_xml_sz = 0;
+        if (!wim_flush_archive_locked(*arch)) {
+            tt_set_last_error(ERROR_WRITE_FAULT_);
+            return nullptr;
+        }
+        std::unique_ptr<WimHandleObj> img(new (std::nothrow) WimHandleObj());
+        if (!img) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+        img->kind = WimHandleObj::IMAGE_H;
+        img->arch = arch;
+        img->image_index = idx;
+        img->entries = std::move(entries);
+        size_t sz = (ixml.size() + 1u) * 2u;
+        img->img_xml.reset(new (std::nothrow) uint8_t[sz]);
+        if (img->img_xml) {
+            tt_wr16_le(img->img_xml.get(), 0xFEFFu);
+            memcpy(img->img_xml.get() + 2, ixml.data(), ixml.size() * 2u);
+            img->img_xml_sz = sz;
+        }
+        uintptr_t hval = wim_next_handle++;
+        while (!hval || wim_handles.count(hval)) hval = wim_next_handle++;
+        wim_handles[hval] = std::move(img);
+        committed = true;
+        tt_set_last_error(0);
+        return (HANDLE)hval;
+    }
 }
 
 static WINAPI BOOL tt_WIMCommitImageHandle(HANDLE image, DWORD flags, HANDLE *new_image)
@@ -1244,14 +2289,22 @@ static WINAPI BOOL tt_WIMCommitImageHandle(HANDLE image, DWORD flags, HANDLE *ne
         if (!tt_mem_writable(new_image, sizeof(HANDLE))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         *new_image = nullptr;
     }
-    if (!wim_handle_exists(image)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    tt_set_last_error(ERROR_NOT_SUPPORTED);
-    return FALSE;
+    tt::ScopedLock l(wim_lock);
+    auto it = wim_handles.find((uintptr_t)image);
+    if (it == wim_handles.end() || !it->second->arch || it->second->kind != WimHandleObj::IMAGE_H) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    WimArchive &a = *it->second->arch;
+    if (!(a.access & 0x40000000u)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    if (!wim_flush_archive_locked(a)) { tt_set_last_error(ERROR_WRITE_FAULT_); return FALSE; }
+    tt_set_last_error(0);
+    return TRUE;
 }
 
 static WINAPI BOOL tt_WIMCopyFile(const WCHAR *existing, const WCHAR *dest, void *cb, void *data, BOOL *cancel, DWORD flags)
 {
-    (void)cb; (void)data; (void)flags;
+    (void)flags;
     u16str s, d;
     if (!probe_wstr(existing, s) || s.empty() || !probe_wstr(dest, d) || d.empty()) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -1261,26 +2314,117 @@ static WINAPI BOOL tt_WIMCopyFile(const WCHAR *existing, const WCHAR *dest, void
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    tt_set_last_error(ERROR_NOT_SUPPORTED);
-    return FALSE;
+    std::string us = win_to_unix_u16(s), ud = win_to_unix_u16(d);
+    if (us.empty() || ud.empty()) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
+    int sfd = tt_open_regular_ro(us.c_str(), nullptr, true);
+    if (sfd < 0) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
+    struct stat st{};
+    if (fstat(sfd, &st) != 0) { close(sfd); tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    int dfd = -1;
+    do { dfd = open(ud.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644); } while (dfd < 0 && errno == EINTR);
+    if (dfd < 0) { close(sfd); tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    std::unique_ptr<uint8_t[]> buf(new (std::nothrow) uint8_t[65536]);
+    if (!buf) { close(sfd); close(dfd); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    uint64_t total = (uint64_t)st.st_size, copied = 0;
+    bool ok = true;
+    while (true) {
+        if (cancel && *cancel) { ok = false; tt_set_last_error(1223 /* ERROR_CANCELLED */); break; }
+        ssize_t n;
+        do { n = read(sfd, buf.get(), 65536); } while (n < 0 && errno == EINTR);
+        if (n < 0) { ok = false; tt_set_last_error(ERROR_ACCESS_DENIED); break; }
+        if (n == 0) break;
+        if (!tt_write_all_fd(dfd, buf.get(), (size_t)n)) { ok = false; tt_set_last_error(ERROR_WRITE_FAULT_); break; }
+        copied += (uint64_t)n;
+        if (cb && tt_code_callable(cb)) {
+            typedef DWORD (WINAPI *pcb_t)(int64_t, int64_t, int64_t, int64_t, DWORD, DWORD, HANDLE, HANDLE, void *);
+            DWORD r;
+            { tt::AppCall app; r = ((pcb_t)cb)((int64_t)total, (int64_t)copied, (int64_t)total, (int64_t)copied, 1, 0, nullptr, nullptr, data); }
+            if (r == 1 /* PROGRESS_CANCEL */) { ok = false; tt_set_last_error(1223); break; }
+        }
+    }
+    close(sfd);
+    close(dfd);
+    if (!ok) unlink(ud.c_str());
+    return ok ? TRUE : FALSE;
 }
 
-static WINAPI BOOL tt_WIMCreateImageFile(HANDLE wim, const WCHAR *file_path, DWORD desired_access, DWORD creation_disp, DWORD flags)
+static WINAPI HANDLE tt_WIMCreateImageFile(HANDLE wim, const WCHAR *file_path, DWORD desired_access, DWORD creation_disp, DWORD flags)
 {
     (void)desired_access; (void)creation_disp; (void)flags;
     u16str pw;
-    if (!probe_wstr(file_path, pw) || pw.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!wim_handle_exists(wim)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    tt_set_last_error(ERROR_NOT_SUPPORTED);
-    return FALSE;
+    if (!probe_wstr(file_path, pw) || pw.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    u16str norm = wim_norm_rel_path(pw);
+    std::shared_ptr<WimArchive> arch;
+    WimEntry found_ent{};
+    bool found = false;
+    {
+        tt::ScopedLock l(wim_lock);
+        auto it = wim_handles.find((uintptr_t)wim);
+        if (it == wim_handles.end() || !it->second->arch || it->second->kind != WimHandleObj::IMAGE_H) {
+            tt_set_last_error(ERROR_INVALID_HANDLE);
+            return nullptr;
+        }
+        arch = it->second->arch;
+        for (const auto &e : it->second->entries) {
+            if (!e.is_dir() && wim_ieq_u16(e.rel_path, norm)) { found_ent = e; found = true; break; }
+        }
+    }
+    if (!found) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return nullptr; }
+    tt::TryBuf fdata;
+    if (!wim_hash_is_zero(found_ent.hash)) {
+        int rfd = -1; WIM_HEADER_ rhdr{}; WIM_RESHDR_DISK_SHORT_ rsh{};
+        bool rfound = false;
+        {
+            tt::ScopedLock l(wim_lock);
+            rfound = wim_find_resource(*arch, found_ent.hash, rfd, rhdr, rsh);
+        }
+        if (!rfound) { tt_set_last_error(11 /* ERROR_BAD_FORMAT */); return nullptr; }
+        bool dec_ok = wim_decompress_resource(rfd, rhdr, rsh, fdata);
+        if (rfd != arch->fd) close(rfd);
+        if (!dec_ok) { tt_set_last_error(11 /* ERROR_BAD_FORMAT */); return nullptr; }
+    }
+    std::unique_ptr<WimHandleObj> fh(new (std::nothrow) WimHandleObj());
+    if (!fh) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    fh->kind = WimHandleObj::IMGFILE_H;
+    fh->arch = std::move(arch);
+    fh->file_data = std::move(fdata);
+    fh->file_pos = 0;
+    tt::ScopedLock l(wim_lock);
+    uintptr_t hval = wim_next_handle++;
+    while (!hval || wim_handles.count(hval)) hval = wim_next_handle++;
+    wim_handles[hval] = std::move(fh);
+    tt_set_last_error(0);
+    return (HANDLE)hval;
 }
 
 static WINAPI BOOL tt_WIMDeleteImage(HANDLE wim, DWORD index)
 {
-    if (!wim_handle_exists(wim)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!index) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    tt_set_last_error(ERROR_NOT_SUPPORTED);
-    return FALSE;
+    tt::ScopedLock l(wim_lock);
+    auto it = wim_handles.find((uintptr_t)wim);
+    if (it == wim_handles.end() || !it->second->arch || it->second->kind != WimHandleObj::FILE_H) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    WimArchive &a = *it->second->arch;
+    if (!(a.access & 0x40000000u)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    if (index > a.hdr.dwImageCount) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!wim_load_lookup_locked(a)) { tt_set_last_error(11); return FALSE; }
+    DWORD m_idx = 0;
+    for (auto lit = a.lookup.begin(); lit != a.lookup.end(); ++lit) {
+        if (lit->rh.Flags & WIM_RESHDR_METADATA_) {
+            if (++m_idx == index) { a.lookup.erase(lit); break; }
+        }
+    }
+    if (index <= a.image_xmls.size()) a.image_xmls.erase(a.image_xmls.begin() + (index - 1));
+    a.hdr.dwImageCount--;
+    if (a.hdr.dwBootIndex == index) a.hdr.dwBootIndex = 0;
+    else if (a.hdr.dwBootIndex > index) a.hdr.dwBootIndex--;
+    a.custom_xml.reset();
+    a.custom_xml_sz = 0;
+    if (!wim_flush_archive_locked(a)) { tt_set_last_error(ERROR_WRITE_FAULT_); return FALSE; }
+    tt_set_last_error(0);
+    return TRUE;
 }
 
 /* WIM_DELETE_MOUNTS_ALL (1) also removes active mounts; 0 only stale ones. WIMMountImage* never mounts here, so
@@ -1294,22 +2438,122 @@ static WINAPI BOOL tt_WIMDeleteImageMounts(DWORD flags)
 
 static WINAPI BOOL tt_WIMEnumImageFiles(HANDLE image, void *enum_file, void *cb, void *data)
 {
-    (void)enum_file; (void)data;
-    if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!wim_handle_exists(image)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    tt_set_last_error(ERROR_NOT_SUPPORTED);
-    return FALSE;
+    if (!cb || !tt_code_callable(cb)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    std::vector<WimEntry> entries;
+    {
+        tt::ScopedLock l(wim_lock);
+        auto it = wim_handles.find((uintptr_t)image);
+        if (it == wim_handles.end() || !it->second->arch || it->second->kind != WimHandleObj::IMAGE_H) {
+            tt_set_last_error(ERROR_INVALID_HANDLE);
+            return FALSE;
+        }
+        entries = it->second->entries;
+    }
+    u16str filter;
+    if (enum_file) {
+        struct EnumFileHdr { DWORD cbSize; const WCHAR *pwszFileName; };
+        EnumFileHdr eh{};
+        if (tt_peek_copy(&eh, enum_file, sizeof eh) && eh.pwszFileName) probe_wstr(eh.pwszFileName, filter);
+        filter = wim_norm_rel_path(filter);
+    }
+    typedef BOOL (WINAPI *enum_cb_t)(void *, void *);
+    for (const auto &e : entries) {
+        if (!filter.empty() && !wim_ieq_u16(e.rel_path, filter)) {
+            if (e.rel_path.size() <= filter.size() || !wim_ieq_u16(e.rel_path.substr(0, filter.size()), filter) || e.rel_path[filter.size()] != u'\\')
+                continue;
+        }
+        WIM_FIND_DATA_ fd{};
+        wim_fill_find_data(e, fd);
+        BOOL cont;
+        { tt::AppCall app; cont = ((enum_cb_t)cb)(&fd, data); }
+        if (!cont) break;
+    }
+    tt_set_last_error(0);
+    return TRUE;
 }
 
 static WINAPI BOOL tt_WIMExportImage(HANDLE image, HANDLE dst_wim, DWORD flags)
 {
     (void)flags;
-    if (!wim_handle_exists(image) || !wim_handle_exists(dst_wim)) {
-        tt_set_last_error(ERROR_INVALID_HANDLE);
+    std::shared_ptr<WimArchive> src_arch, dst_arch;
+    DWORD img_idx = 0;
+    std::vector<WimEntry> entries;
+    u16str img_xml;
+    {
+        tt::ScopedLock l(wim_lock);
+        auto it_s = wim_handles.find((uintptr_t)image);
+        auto it_d = wim_handles.find((uintptr_t)dst_wim);
+        if (it_s == wim_handles.end() || !it_s->second->arch || it_s->second->kind != WimHandleObj::IMAGE_H ||
+            it_d == wim_handles.end() || !it_d->second->arch || it_d->second->kind != WimHandleObj::FILE_H) {
+            tt_set_last_error(ERROR_INVALID_HANDLE);
+            return FALSE;
+        }
+        src_arch = it_s->second->arch;
+        dst_arch = it_d->second->arch;
+        if (!(dst_arch->access & 0x40000000u)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+        img_idx = it_s->second->image_index;
+        entries = it_s->second->entries;
+        if (img_idx >= 1 && img_idx <= src_arch->image_xmls.size()) img_xml = src_arch->image_xmls[img_idx - 1];
+        if (!wim_load_lookup_locked(*src_arch) || !wim_load_lookup_locked(*dst_arch)) {
+            tt_set_last_error(11);
+            return FALSE;
+        }
+    }
+    tt::ScopedLock l(wim_lock);
+    for (const auto &e : entries) {
+        if (e.is_dir() || wim_hash_is_zero(e.hash)) continue;
+        bool dup = false;
+        for (auto &le : dst_arch->lookup) {
+            if (!(le.rh.Flags & WIM_RESHDR_METADATA_) && memcmp(le.bHash, e.hash, 20) == 0) {
+                le.dwRefCount++;
+                dup = true;
+                break;
+            }
+        }
+        if (dup) continue;
+        int rfd = -1; WIM_HEADER_ rhdr{}; WIM_RESHDR_DISK_SHORT_ rsh{};
+        if (!wim_find_resource(*src_arch, e.hash, rfd, rhdr, rsh)) { tt_set_last_error(11); return FALSE; }
+        tt::TryBuf fdata;
+        bool ok = wim_decompress_resource(rfd, rhdr, rsh, fdata);
+        if (rfd != src_arch->fd) close(rfd);
+        if (!ok) { tt_set_last_error(11); return FALSE; }
+        WIM_RESHDR_DISK_LONG_ le{};
+        if (!wim_write_resource(*dst_arch, reinterpret_cast<const uint8_t *>(fdata.data()), fdata.size(), 0, le.rh)) {
+            tt_set_last_error(ERROR_WRITE_FAULT_);
+            return FALSE;
+        }
+        le.usPartNumber = dst_arch->hdr.usPartNumber;
+        le.dwRefCount = 1;
+        memcpy(le.bHash, e.hash, 20);
+        dst_arch->lookup.push_back(le);
+    }
+    std::vector<uint8_t> meta;
+    if (!wim_build_metadata(entries, meta)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    WIM_RESHDR_DISK_LONG_ mle{};
+    if (!wim_write_resource(*dst_arch, meta.data(), meta.size(), WIM_RESHDR_METADATA_, mle.rh)) {
+        tt_set_last_error(ERROR_WRITE_FAULT_);
         return FALSE;
     }
-    tt_set_last_error(ERROR_NOT_SUPPORTED);
-    return FALSE;
+    mle.usPartNumber = dst_arch->hdr.usPartNumber;
+    mle.dwRefCount = 1;
+    wim_sha1(meta.data(), meta.size(), mle.bHash);
+    dst_arch->lookup.push_back(mle);
+    dst_arch->hdr.dwImageCount++;
+    DWORD new_idx = dst_arch->hdr.dwImageCount;
+    if (dst_arch->image_xmls.size() < new_idx) dst_arch->image_xmls.resize(new_idx);
+    if (!img_xml.empty()) {
+        dst_arch->image_xmls[new_idx - 1] = img_xml;
+    } else {
+        char ib[96];
+        snprintf(ib, sizeof ib, "<IMAGE INDEX=\"%u\"><NAME>Image %u</NAME></IMAGE>", (unsigned)new_idx, (unsigned)new_idx);
+        u16str ix; for (const char *p = ib; *p; p++) ix.push_back((char16_t)(unsigned char)*p);
+        dst_arch->image_xmls[new_idx - 1] = std::move(ix);
+    }
+    dst_arch->custom_xml.reset();
+    dst_arch->custom_xml_sz = 0;
+    if (!wim_flush_archive_locked(*dst_arch)) { tt_set_last_error(ERROR_WRITE_FAULT_); return FALSE; }
+    tt_set_last_error(0);
+    return TRUE;
 }
 
 static WINAPI BOOL tt_WIMExtractImagePath(HANDLE image, const WCHAR *image_path, const WCHAR *dest_path, DWORD flags)
@@ -1320,31 +2564,115 @@ static WINAPI BOOL tt_WIMExtractImagePath(HANDLE image, const WCHAR *image_path,
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!wim_handle_exists(image)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    tt_set_last_error(ERROR_NOT_SUPPORTED);
-    return FALSE;
+    u16str norm = wim_norm_rel_path(ip);
+    std::string udst = win_to_unix_u16(dp);
+    if (udst.empty()) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
+    std::shared_ptr<WimArchive> arch;
+    WimEntry target{};
+    bool found = false;
+    {
+        tt::ScopedLock l(wim_lock);
+        auto it = wim_handles.find((uintptr_t)image);
+        if (it == wim_handles.end() || !it->second->arch || it->second->kind != WimHandleObj::IMAGE_H) {
+            tt_set_last_error(ERROR_INVALID_HANDLE);
+            return FALSE;
+        }
+        arch = it->second->arch;
+        for (const auto &e : it->second->entries) {
+            if (!e.is_dir() && wim_ieq_u16(e.rel_path, norm)) { target = e; found = true; break; }
+        }
+    }
+    if (!found) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
+    tt::TryBuf fdata;
+    if (!wim_hash_is_zero(target.hash)) {
+        int rfd = -1; WIM_HEADER_ rhdr{}; WIM_RESHDR_DISK_SHORT_ rsh{};
+        bool rfound = false;
+        {
+            tt::ScopedLock l(wim_lock);
+            rfound = wim_find_resource(*arch, target.hash, rfd, rhdr, rsh);
+        }
+        if (!rfound) { tt_set_last_error(11 /* ERROR_BAD_FORMAT */); return FALSE; }
+        bool ok = wim_decompress_resource(rfd, rhdr, rsh, fdata);
+        if (rfd != arch->fd) close(rfd);
+        if (!ok) { tt_set_last_error(11); return FALSE; }
+    }
+    size_t slash = udst.rfind('/');
+    if (slash != std::string::npos && slash > 0) wim_mkdirs_unix(udst.substr(0, slash));
+    int out_fd = -1;
+    do { out_fd = open(udst.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644); } while (out_fd < 0 && errno == EINTR);
+    if (out_fd < 0) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    bool wok = !fdata.size() || tt_write_all_fd(out_fd, fdata.data(), fdata.size());
+    close(out_fd);
+    if (!wok) { tt_set_last_error(ERROR_WRITE_FAULT_); return FALSE; }
+    tt_set_last_error(0);
+    return TRUE;
 }
 
 static WINAPI HANDLE tt_WIMFindFirstImageFile(HANDLE image, const WCHAR *file_path, void *find_data)
 {
     u16str fp;
-    if (!probe_wstr(file_path, fp) || !find_data || !tt_mem_writable(find_data, sizeof(DWORD) * 4)) {
+    if (!probe_wstr(file_path, fp) || !find_data || !tt_mem_writable(find_data, sizeof(WIM_FIND_DATA_))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
-    if (!wim_handle_exists(image)) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
-    tt_set_last_error(ERROR_FILE_NOT_FOUND);
-    return nullptr;
+    u16str norm = wim_norm_rel_path(fp);
+    bool wild_all = (norm.empty() || norm == u"*");
+    std::vector<WimEntry> matches;
+    std::shared_ptr<WimArchive> arch;
+    {
+        tt::ScopedLock l(wim_lock);
+        auto it = wim_handles.find((uintptr_t)image);
+        if (it == wim_handles.end() || !it->second->arch || it->second->kind != WimHandleObj::IMAGE_H) {
+            tt_set_last_error(ERROR_INVALID_HANDLE);
+            return nullptr;
+        }
+        arch = it->second->arch;
+        for (const auto &e : it->second->entries) {
+            if (wild_all || wim_ieq_u16(e.rel_path, norm) || wim_ieq_u16(e.name, norm))
+                matches.push_back(e);
+        }
+    }
+    if (matches.empty()) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return nullptr; }
+    WIM_FIND_DATA_ fd{};
+    wim_fill_find_data(matches[0], fd);
+    memcpy(find_data, &fd, sizeof fd);
+    std::unique_ptr<WimHandleObj> fh(new (std::nothrow) WimHandleObj());
+    if (!fh) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    fh->kind = WimHandleObj::FIND_H;
+    fh->arch = std::move(arch);
+    fh->entries = std::move(matches);
+    fh->find_pos = 1;
+    tt::ScopedLock l(wim_lock);
+    uintptr_t hval = wim_next_handle++;
+    while (!hval || wim_handles.count(hval)) hval = wim_next_handle++;
+    wim_handles[hval] = std::move(fh);
+    tt_set_last_error(0);
+    return (HANDLE)hval;
 }
 
 static WINAPI BOOL tt_WIMFindNextImageFile(HANDLE find_handle, void *find_data)
 {
-    if (!find_handle || !find_data || !tt_mem_writable(find_data, sizeof(DWORD) * 4)) {
+    if (!find_handle || !find_data || !tt_mem_writable(find_data, sizeof(WIM_FIND_DATA_))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    tt_set_last_error(18 /* ERROR_NO_MORE_FILES */);
-    return FALSE;
+    WIM_FIND_DATA_ fd{};
+    {
+        tt::ScopedLock l(wim_lock);
+        auto it = wim_handles.find((uintptr_t)find_handle);
+        if (it == wim_handles.end() || it->second->kind != WimHandleObj::FIND_H) {
+            tt_set_last_error(ERROR_INVALID_HANDLE);
+            return FALSE;
+        }
+        if (it->second->find_pos >= it->second->entries.size()) {
+            tt_set_last_error(18 /* ERROR_NO_MORE_FILES */);
+            return FALSE;
+        }
+        wim_fill_find_data(it->second->entries[it->second->find_pos++], fd);
+    }
+    memcpy(find_data, &fd, sizeof fd);
+    tt_set_last_error(0);
+    return TRUE;
 }
 
 static WINAPI BOOL tt_WIMGetMountedImageHandle(const WCHAR *mount_path, DWORD flags, HANDLE *ph_wim, HANDLE *ph_image)
@@ -1417,6 +2745,13 @@ static WINAPI BOOL tt_WIMSetFileIOCallbackTemporaryPath(const WCHAR *path)
     return TRUE;
 }
 
+static bool wim_handle_exists(HANDLE h)
+{
+    if (!h) return false;
+    tt::ScopedLock l(wim_lock);
+    return wim_handles.find((uintptr_t)h) != wim_handles.end();
+}
+
 static WINAPI BOOL tt_WIMMountImage(const WCHAR *mount_path, const WCHAR *wim_file, DWORD index, const WCHAR *temp_path)
 {
     u16str mp, wf, tp;
@@ -1481,9 +2816,19 @@ static WINAPI BOOL tt_WIMReadImageFile(HANDLE file, void *buf, DWORD to_read, DW
         return FALSE;
     }
     *read_out = 0;
-    if (!wim_handle_exists(file)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    tt_set_last_error(ERROR_NOT_SUPPORTED);
-    return FALSE;
+    tt::ScopedLock l(wim_lock);
+    auto it = wim_handles.find((uintptr_t)file);
+    if (it == wim_handles.end()) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (it->second->kind != WimHandleObj::IMGFILE_H) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    size_t avail = it->second->file_data.size() - it->second->file_pos;
+    size_t take = std::min<size_t>(avail, to_read);
+    if (take) {
+        memcpy(buf, reinterpret_cast<const uint8_t *>(it->second->file_data.data()) + it->second->file_pos, take);
+        it->second->file_pos += take;
+    }
+    *read_out = (DWORD)take;
+    tt_set_last_error(0);
+    return TRUE;
 }
 
 static WINAPI BOOL tt_WIMRegisterLogFile(const WCHAR *log_file, DWORD flags)
@@ -1509,9 +2854,132 @@ static WINAPI BOOL tt_WIMSplitFile(HANDLE wim, const WCHAR *part_path, int64_t *
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!wim_handle_exists(wim)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    tt_set_last_error(ERROR_NOT_SUPPORTED);
-    return FALSE;
+    int64_t limit = *part_size;
+    std::shared_ptr<WimArchive> arch;
+    WIM_HEADER_ shdr{};
+    std::vector<WIM_RESHDR_DISK_LONG_> slook;
+    u16str xml;
+    {
+        tt::ScopedLock l(wim_lock);
+        auto it = wim_handles.find((uintptr_t)wim);
+        if (it == wim_handles.end() || !it->second->arch || it->second->kind != WimHandleObj::FILE_H) {
+            tt_set_last_error(ERROR_INVALID_HANDLE);
+            return FALSE;
+        }
+        arch = it->second->arch;
+        if (!wim_load_lookup_locked(*arch)) { tt_set_last_error(11); return FALSE; }
+        shdr = arch->hdr;
+        slook = arch->lookup;
+        xml = wim_build_full_xml(*arch);
+    }
+    struct stat st{};
+    if (fstat(arch->fd, &st) != 0) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    if (limit <= 0) {
+        *part_size = (int64_t)st.st_size;
+        tt_set_last_error(0);
+        return TRUE;
+    }
+    std::string base_unix = win_to_unix_u16(pp);
+    if (base_unix.empty()) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
+    std::string stem = base_unix, ext;
+    size_t dot = base_unix.rfind('.');
+    size_t slash = base_unix.rfind('/');
+    if (dot != std::string::npos && (slash == std::string::npos || dot > slash)) {
+        stem = base_unix.substr(0, dot);
+        ext = base_unix.substr(dot);
+    }
+    /* Partition lookup entries across parts respecting part_size (metadata entries go into part 1) */
+    std::vector<std::vector<size_t>> parts(1);
+    int64_t cur_sz = (int64_t)sizeof(WIM_HEADER_) + 4096;
+    for (size_t i = 0; i < slook.size(); i++) {
+        if (slook[i].rh.Flags & WIM_RESHDR_METADATA_) {
+            parts[0].push_back(i);
+            cur_sz += (int64_t)wim_reshdr_size(slook[i].rh);
+        }
+    }
+    for (size_t i = 0; i < slook.size(); i++) {
+        if (slook[i].rh.Flags & WIM_RESHDR_METADATA_) continue;
+        int64_t rsz = (int64_t)wim_reshdr_size(slook[i].rh);
+        if (parts.back().size() > 0 && cur_sz + rsz > limit) {
+            parts.emplace_back();
+            cur_sz = (int64_t)sizeof(WIM_HEADER_) + 4096;
+        }
+        parts.back().push_back(i);
+        cur_sz += rsz;
+    }
+    if (parts.size() > 65535u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    USHORT total_parts = (USHORT)parts.size();
+    size_t xbytes = xml.size() * sizeof(char16_t);
+    std::unique_ptr<uint8_t[]> sbuf(new (std::nothrow) uint8_t[65536]);
+    if (!sbuf) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    for (USHORT p = 0; p < total_parts; p++) {
+        std::string ppath = (p == 0) ? base_unix : (stem + std::to_string(p + 1) + ext);
+        int pfd = -1;
+        do { pfd = open(ppath.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644); } while (pfd < 0 && errno == EINTR);
+        if (pfd < 0) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+        WIM_HEADER_ phdr = shdr;
+        phdr.usPartNumber = (USHORT)(p + 1);
+        phdr.usTotalParts = total_parts;
+        phdr.dwFlags |= 0x08u /* WIM_FLAG_SPANNED */;
+        phdr.rhOffsetTable = {};
+        phdr.rhXmlData = {};
+        if (p > 0) phdr.rhBootMetadata = {};
+        uint64_t off = sizeof(WIM_HEADER_);
+        std::vector<WIM_RESHDR_DISK_LONG_> plook;
+        bool wok = true;
+        for (size_t idx : parts[p]) {
+            WIM_RESHDR_DISK_LONG_ le = slook[idx];
+            uint64_t rsz = wim_reshdr_size(le.rh);
+            if (rsz > 0) {
+                if (le.rh.Offset > (uint64_t)INT64_MAX || rsz > (uint64_t)INT64_MAX - le.rh.Offset ||
+                    off > (uint64_t)INT64_MAX || rsz > (uint64_t)INT64_MAX - off) {
+                    wok = false;
+                    break;
+                }
+                uint64_t rem = rsz, soff = le.rh.Offset, doff = off;
+                while (rem > 0) {
+                    size_t chunk = (size_t)std::min<uint64_t>(rem, 65536u);
+                    if (!tt_pread_all(arch->fd, sbuf.get(), chunk, (off_t)soff) ||
+                        !tt_pwrite_all(pfd, sbuf.get(), chunk, (off_t)doff)) {
+                        wok = false;
+                        break;
+                    }
+                    soff += chunk;
+                    doff += chunk;
+                    rem -= chunk;
+                }
+                if (!wok) break;
+            }
+            le.rh.Offset = off;
+            le.usPartNumber = (USHORT)(p + 1);
+            off += rsz;
+            plook.push_back(le);
+        }
+        if (wok && !plook.empty()) {
+            size_t lbytes = plook.size() * sizeof(WIM_RESHDR_DISK_LONG_);
+            if (!tt_pwrite_all(pfd, plook.data(), lbytes, (off_t)off)) wok = false;
+            else {
+                phdr.rhOffsetTable.Offset = off;
+                phdr.rhOffsetTable.OriginalSize = lbytes;
+                wim_set_reshdr_size(phdr.rhOffsetTable, lbytes);
+                off += lbytes;
+            }
+        }
+        if (wok && xbytes) {
+            if (!tt_pwrite_all(pfd, xml.data(), xbytes, (off_t)off)) wok = false;
+            else {
+                phdr.rhXmlData.Offset = off;
+                phdr.rhXmlData.OriginalSize = xbytes;
+                wim_set_reshdr_size(phdr.rhXmlData, xbytes);
+                off += xbytes;
+            }
+        }
+        if (wok) wok = tt_pwrite_all(pfd, &phdr, sizeof phdr, 0);
+        close(pfd);
+        if (!wok) { tt_set_last_error(ERROR_WRITE_FAULT_); return FALSE; }
+    }
+    tt_set_last_error(0);
+    return TRUE;
 }
 
 /* ==================================================================

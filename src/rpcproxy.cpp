@@ -432,10 +432,56 @@ asm(".text\n.p2align 4\n.globl tt_ndr_fwd_thunks\ntt_ndr_fwd_thunks:\n"
 static void *tt_ndr_fwd_thunk(unsigned i) { return i < 1024 ? tt_ndr_fwd_thunks + 16 * i : nullptr; }
 
 namespace {
-/* raised by stubless proxy methods: the NDR engine that marshals their arguments is not implemented */
+/* last-resort fallback only when a proxy vtable has neither MIDL_STUBLESS_PROXY_INFO nor MIDL_SERVER_INFO (or slot >= 1024) */
 WINAPI void stubless_unsupported(void)
 {
     ((void (WINAPI *)(DWORD, DWORD, DWORD, const ULONG_PTR *))tt_builtin_lookup("kernel32", "RaiseException"))(RPC_S_CANNOT_SUPPORT, 0, 0, nullptr);
+}
+
+/* Synthesize a stubless proxy vtable [MIDL_STUBLESS_PROXY_INFO*, piid, methods[0..count-1]] backed by
+ * CInterfaceStubHeader::pServerInfo when the proxy vtable lacks its own MIDL_STUBLESS_PROXY_INFO (TableVersion 1 or null vt[-1]). */
+void **build_synth_stubless_vtbl(void **methods, ULONG count, const GUID *piid, const void *server_info_raw,
+                                 bool delegated, void *qi_exp, void *ar_exp, void *rel_exp)
+{
+    if (!methods || count < 3 || !server_info_raw || !tt_mem_readable(server_info_raw, sizeof(MIDL_SERVER_INFO_)))
+        return nullptr;
+    MIDL_SERVER_INFO_ si{};
+    if (!tt_probe_peek_copy(&si, server_info_raw, sizeof si)) return nullptr;
+    if (!si.pStubDesc || !((si.ProcString && si.FmtStringOffset) || (si.pSyntaxInfo && si.nCount)))
+        return nullptr;
+    size_t nslots = 0, slot_bytes = 0, total = 0;
+    if (!tt::checked_add((size_t)count, (size_t)2u, &nslots) ||
+        !tt::checked_mul(nslots, sizeof(void *), &slot_bytes) ||
+        !tt::checked_add(slot_bytes, sizeof(MIDL_STUBLESS_PROXY_INFO_) + alignof(MIDL_STUBLESS_PROXY_INFO_), &total))
+        return nullptr;
+    uint8_t *raw = (uint8_t *)calloc(1, total);
+    if (!raw) return nullptr;
+    size_t info_off = (slot_bytes + alignof(MIDL_STUBLESS_PROXY_INFO_) - 1u) & ~(alignof(MIDL_STUBLESS_PROXY_INFO_) - 1u);
+    auto *pinfo = reinterpret_cast<MIDL_STUBLESS_PROXY_INFO_ *>(raw + info_off);
+    pinfo->pStubDesc = si.pStubDesc;
+    pinfo->ProcFormatString = si.ProcString;
+    pinfo->FormatStringOffset = si.FmtStringOffset;
+    pinfo->pTransferSyntax = si.pTransferSyntax;
+    pinfo->nCount = si.nCount;
+    pinfo->pSyntaxInfo = si.pSyntaxInfo;
+    void **vt = reinterpret_cast<void **>(raw);
+    vt[0] = (void *)pinfo;
+    vt[1] = (void *)piid;
+    void *iunk[3] = { qi_exp, ar_exp, rel_exp };
+    for (ULONG i = 0; i < count; i++) {
+        void *f = __atomic_load_n(&methods[i], __ATOMIC_ACQUIRE);
+        if (i < 3) {
+            vt[2 + i] = (delegated || !f || f == (void *)(LONG_PTR)-1) ? iunk[i] : f;
+        } else if (f == (void *)(LONG_PTR)-1 || f == (void *)stubless_unsupported) {
+            vt[2 + i] = i < 1024 ? tt_ndr_thunk(i) : (void *)stubless_unsupported;
+        } else if (!f) {
+            vt[2 + i] = delegated ? (i < 1024 ? tt_ndr_fwd_thunk(i) : (void *)stubless_unsupported)
+                                  : (i < 1024 ? tt_ndr_thunk(i) : (void *)stubless_unsupported);
+        } else {
+            vt[2 + i] = f;
+        }
+    }
+    return vt;
 }
 static pthread_mutex_t vtbl_patch_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -898,28 +944,50 @@ static WINAPI HRESULT psf_create_proxy(IPSFactoryBuffer_ *This, tt::IUnknown *ou
     if (outer && !tt::com_outer_slot_ok(outer, 1)) return E_FAIL;
     ULONG count = info->pStubVtblList[index]->header.DispatchTableCount;
     bool delegated = info->pDelegatedIIDs && info->pDelegatedIIDs[index];
+    bool has_info = info->TableVersion > 1;
+    bool has_proxy_info = has_info && vt[-1] != nullptr;
     bool needs_patch = false;
+    bool needs_synth = false;
     for (ULONG i = 0; i < count; i++) {
         void *m = __atomic_load_n(&methods[i], __ATOMIC_ACQUIRE);
-        if (m == (void *)(LONG_PTR)-1 || !m) { needs_patch = true; break; }
+        if (m == (void *)(LONG_PTR)-1 || !m) {
+            needs_patch = true;
+            if (i >= 3 && !has_proxy_info) needs_synth = true;
+        } else if (i >= 3 && m == (void *)stubless_unsupported && !has_proxy_info) {
+            needs_synth = true;
+        }
     }
-    if (needs_patch) {
+    void *qi_exp = (void *)tt_IUnknown_QueryInterface_Proxy;
+    void *ar_exp = (void *)tt_IUnknown_AddRef_Proxy;
+    void *rel_exp = (void *)tt_IUnknown_Release_Proxy;
+    if (needs_patch || needs_synth) {
         typedef HMODULE (WINAPI *gmha_t)(const char *);
         typedef void *(WINAPI *gpa_t)(HMODULE, const char *);
         HMODULE hm = ((gmha_t)tt_builtin_lookup("kernel32", "GetModuleHandleA"))("rpcrt4.dll");
         gpa_t gpa = (gpa_t)tt_builtin_lookup("kernel32", "GetProcAddress");
         auto exp = [&](const char *n, void *fb) -> void * { void *r = (hm && gpa) ? gpa(hm, n) : nullptr; return r ? r : fb; };
-        void *qi_exp  = exp("IUnknown_QueryInterface_Proxy", (void *)tt_IUnknown_QueryInterface_Proxy);
-        void *ar_exp  = exp("IUnknown_AddRef_Proxy", (void *)tt_IUnknown_AddRef_Proxy);
-        void *rel_exp = exp("IUnknown_Release_Proxy", (void *)tt_IUnknown_Release_Proxy);
-        tt::ScopedLock lk(vtbl_patch_lock);
-        patch_proxy_vtbl_locked(vt, count, info->TableVersion > 1, delegated, qi_exp, ar_exp, rel_exp);
+        qi_exp  = exp("IUnknown_QueryInterface_Proxy", (void *)tt_IUnknown_QueryInterface_Proxy);
+        ar_exp  = exp("IUnknown_AddRef_Proxy", (void *)tt_IUnknown_AddRef_Proxy);
+        rel_exp = exp("IUnknown_Release_Proxy", (void *)tt_IUnknown_Release_Proxy);
+        if (needs_patch && !needs_synth) {
+            tt::ScopedLock lk(vtbl_patch_lock);
+            patch_proxy_vtbl_locked(vt, count, has_info, delegated, qi_exp, ar_exp, rel_exp);
+        }
+    }
+    void **owned_vt = nullptr;
+    if (needs_synth) {
+        owned_vt = build_synth_stubless_vtbl(methods, count, piid, info->pStubVtblList[index]->header.pServerInfo,
+                                             delegated, qi_exp, ar_exp, rel_exp);
+        if (!owned_vt && needs_patch) {
+            tt::ScopedLock lk(vtbl_patch_lock);
+            patch_proxy_vtbl_locked(vt, count, has_info, delegated, qi_exp, ar_exp, rel_exp);
+        }
     }
     StdProxy *p = (StdProxy *)calloc(1, sizeof *p);
-    if (!p) return E_OUTOFMEMORY;
+    if (!p) { free(owned_vt); return E_OUTOFMEMORY; }
     p->lpVtbl = &proxy_vtbl;
-    p->PVtbl = methods;
-    p->owned_vtbl = nullptr;
+    p->PVtbl = owned_vt ? &owned_vt[2] : methods;
+    p->owned_vtbl = owned_vt;
     p->refs = 1;
     p->piid = piid;
     p->outer = outer ? outer : (tt::IUnknown *)p;
@@ -928,6 +996,7 @@ static WINAPI HRESULT psf_create_proxy(IPSFactoryBuffer_ *This, tt::IUnknown *ou
         auto *sp = static_cast<StdProxy *>(arg);
         tt::IUnknown *bo = sp->base_object;
         void *bp = sp->base_proxy;
+        free(sp->owned_vtbl);
         free(sp);
         if (bo) { tt::AppCall app; tt_com_safe_release(bo); }
         if (bp) { tt::AppCall app; tt_com_safe_release(bp); }

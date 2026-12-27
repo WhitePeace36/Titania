@@ -17791,3 +17791,10 @@ src/qwave.cpp                        ^test_stubs_p1_w4_1440\b
 src/etw.cpp                          ^test_stubs_p1_w4_1440\b
 src/setupapi_inf.cpp                 ^test_stubs_p1_w4_1440\b
 tests/test_stubs_p1_w4_1440.c        ^test_stubs_p1_w4_1440\b
+# P0 Stubs Wave 5: schannel / rpcproxy / oleaut32_typelib / wimgapi / msdelta
+src/schannel.cpp                     ^test_stubs_p0_w5_1440\b
+src/rpcproxy.cpp                     ^test_stubs_p0_w5_1440\b
+src/oleaut32_typelib.cpp             ^test_stubs_p0_w5_1440\b
+src/p2_inst_ext.cpp                  ^test_stubs_p0_w5_1440\b
+src/p3_zero_empty.cpp                ^test_stubs_p0_w5_1440\b
+tests/test_stubs_p0_w5_1440.c        ^test_stubs_p0_w5_1440\b

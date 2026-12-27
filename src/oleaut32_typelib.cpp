@@ -23,6 +23,8 @@
 #include "util/guid.h"
 #include "util/reg_list.h"
 #include "util/com_alloc.h"
+#include "util/k32_alloc.h"
+#include "util/oleaut_decl.h"
 #include "util/com_box.h"
 #include "util/call_refs.h"
 #include "util/com_slots.h"
@@ -3122,7 +3124,31 @@ static WINAPI HRESULT tt_CreateStdDispatch(tt::IUnknown *outer, void *self, ITyp
 }
 
 /* ---- Automation typelib proxy/stub factory (CLSID_PSOAInterface / CLSID_PSDispatch) ---- */
+extern "C" uintptr_t WINAPI tt_orpc_invoke(void *fn, const void *slots, size_t n); /* src/orpc.cpp */
+
 namespace tt_oleaut_psoa {
+struct RPCOLEMESSAGE_oa {
+    void *reserved1;
+    ULONG dataRepresentation;
+    void *Buffer;
+    ULONG cbBuffer;
+    ULONG iMethod;
+    void *reserved2[5];
+    ULONG rpcFlags;
+};
+static_assert(sizeof(RPCOLEMESSAGE_oa) == (TT_64 ? 80 : 44), "RPCOLEMESSAGE ABI");
+
+struct IRpcChannelBuffer_oa : tt::IUnknown {
+    virtual HRESULT WINAPI GetBuffer(RPCOLEMESSAGE_oa *msg, const GUID &iid) = 0;
+    virtual HRESULT WINAPI SendReceive(RPCOLEMESSAGE_oa *msg, ULONG *status) = 0;
+    virtual HRESULT WINAPI FreeBuffer(RPCOLEMESSAGE_oa *msg) = 0;
+    virtual HRESULT WINAPI GetDestCtx(DWORD *ctx, void **pv) = 0;
+    virtual HRESULT WINAPI IsConnected() = 0;
+};
+struct IRpcProxyBuffer_oa : tt::IUnknown {
+    virtual HRESULT WINAPI Connect(tt::IUnknown *channel) = 0;
+    virtual void WINAPI Disconnect() = 0;
+};
 struct IRpcStubBuffer_oa : tt::IUnknown {
     virtual HRESULT WINAPI Connect(tt::IUnknown *server) = 0;
     virtual void WINAPI Disconnect() = 0;
@@ -3136,15 +3162,92 @@ struct IPSFactoryBuffer_oa : tt::IUnknown {
     virtual HRESULT WINAPI CreateProxy(tt::IUnknown *outer, const GUID &iid, void **proxy, void **ppv) = 0;
     virtual HRESULT WINAPI CreateStub(const GUID &iid, tt::IUnknown *server, void **stub) = 0;
 };
+struct IStream_oa : tt::IUnknown {
+    virtual HRESULT WINAPI Read(void *pv, ULONG cb, ULONG *pcbRead) = 0;
+    virtual HRESULT WINAPI Write(const void *pv, ULONG cb, ULONG *pcbWritten) = 0;
+    virtual HRESULT WINAPI Seek(int64_t move, DWORD origin, uint64_t *newPos) = 0;
+};
 } // namespace tt_oleaut_psoa
+
+extern "C" char tt_psoa_thunks[];
+#if TT_64
+asm(".text\n.p2align 4\n.globl tt_psoa_thunks\ntt_psoa_thunks:\n"
+    ".set i, 0\n.rept 1024\n.p2align 4\nmovl $i, %eax\njmp tt_psoa_proxy_entry\n.set i, i+1\n.endr\n"
+    ".p2align 4\ntt_psoa_proxy_entry:\n"
+    "movq %rcx, 8(%rsp)\nmovq %rdx, 16(%rsp)\nmovq %r8, 24(%rsp)\nmovq %r9, 32(%rsp)\n"
+    "pushq %rbp\nmovq %rsp, %rbp\nsubq $64, %rsp\nandq $-16, %rsp\n"
+    "movq %xmm0, -32(%rbp)\nmovq %xmm1, -24(%rbp)\nmovq %xmm2, -16(%rbp)\nmovq %xmm3, -8(%rbp)\n"
+    "movl %eax, %ecx\nleaq 16(%rbp), %rdx\nleaq -32(%rbp), %r8\n"
+    "call tt_psoa_proxy_call\nleave\nret\n");
+#else
+asm(".text\n.p2align 4\n.globl tt_psoa_thunks\ntt_psoa_thunks:\n"
+    ".set i, 0\n.rept 1024\n.p2align 4\nmovl $i, %eax\njmp tt_psoa_proxy_entry\n.set i, i+1\n.endr\n"
+    ".p2align 4\ntt_psoa_proxy_entry:\n"
+    "pushl %ebp\nmovl %esp, %ebp\nsubl $8, %esp\nandl $-16, %esp\nsubl $4, %esp\n"
+    "leal -4(%ebp), %ecx\npushl %ecx\nleal 8(%ebp), %ecx\npushl %ecx\npushl %eax\n"
+    "call tt_psoa_proxy_call32\naddl $12, %esp\n"
+    "movl -4(%ebp), %ecx\nleave\npopl %edx\naddl %ecx, %esp\njmp *%edx\n");
+#endif
 
 namespace {
 using namespace tt_oleaut_psoa;
 TT_GUID(IID_IPSFactoryBuffer_oa, 0xD5F569D0, 0x593B, 0x101A, 0xB5, 0x69, 0x08, 0x00, 0x2B, 0x2D, 0xBF, 0x7A);
+TT_GUID(IID_IRpcProxyBuffer_oa,  0xD5F56A34, 0x593B, 0x101A, 0xB5, 0x69, 0x08, 0x00, 0x2B, 0x2D, 0xBF, 0x7A);
 TT_GUID(IID_IRpcStubBuffer_oa,   0xD5F56AFC, 0x593B, 0x101A, 0xB5, 0x69, 0x08, 0x00, 0x2B, 0x2D, 0xBF, 0x7A);
+TT_GUID(IID_IRpcChannelBuffer_oa,0xD5F56B60, 0x593B, 0x101A, 0xB5, 0x69, 0x08, 0x00, 0x2B, 0x2D, 0xBF, 0x7A);
+constexpr HRESULT RPC_E_DISCONNECTED_OA = (HRESULT)0x80010108;
+constexpr HRESULT RPC_E_SERVERFAULT_OA  = (HRESULT)0x80010105;
+constexpr HRESULT E_UNEXPECTED_OA       = (HRESULT)0x8000FFFF;
 
-static HRESULT psoa_verify_interface(const GUID &iid)
+struct PsoaParam {
+    VARTYPE vt = VT_EMPTY;
+    bool is_ptr = false;
+    bool is_in = false;
+    bool is_out = false;
+    bool is_retval = false;
+    GUID iface_iid{};
+};
+struct PsoaMethod {
+    uint32_t slot = 0;
+    uint32_t stack_pop = sizeof(void *);
+    VARTYPE ret_vt = VT_HRESULT;
+    std::vector<PsoaParam> params;
+};
+struct PsoaIfaceInfo {
+    GUID iid{};
+    bool is_dispatch_based = false;
+    uint32_t nmethods = 3;
+    std::vector<PsoaMethod> methods;
+};
+
+static uint32_t psoa_vt_stack_bytes(VARTYPE vt, bool is_ptr)
 {
+    if (is_ptr) return (uint32_t)sizeof(void *);
+    if (TT_64) return 8u; /* x64 passes >8B structs (VARIANT/DECIMAL) by pointer in an 8-byte slot */
+    switch (vt) {
+    case VT_I8: case VT_UI8: case VT_R8: case VT_DATE: case VT_CY: return 8u;
+    case VT_VARIANT: case VT_DECIMAL: return 16u;
+    default: return 4u;
+    }
+}
+
+static size_t psoa_vt_pointee_size(VARTYPE vt)
+{
+    switch (vt) {
+    case VT_I1: case VT_UI1: return 1;
+    case VT_I2: case VT_UI2: case VT_BOOL: return 2;
+    case VT_I4: case VT_UI4: case VT_INT: case VT_UINT: case VT_ERROR: case VT_HRESULT: case VT_R4: return 4;
+    case VT_I8: case VT_UI8: case VT_R8: case VT_DATE: case VT_CY: return 8;
+    case VT_BSTR: case VT_UNKNOWN: case VT_DISPATCH: case VT_LPSTR: case VT_LPWSTR: return sizeof(void *);
+    case VT_VARIANT: return sizeof(VARIANT);
+    case VT_DECIMAL: return sizeof(DECIMAL_);
+    default: return (vt & VT_ARRAY) ? sizeof(void *) : sizeof(void *);
+    }
+}
+
+static HRESULT psoa_load_typeinfo_by_iid(const GUID &iid, ITypeInfo **ti_out)
+{
+    *ti_out = nullptr;
     if (iid == IID_IUnknown || iid == IID_IDispatch_) return S_OK;
     char ig[40], key[96];
     gstr(iid, ig);
@@ -3176,19 +3279,1112 @@ static HRESULT psoa_verify_interface(const GUID &iid)
     HRESULT hr = load_reg_typelib(lib_id, ma, mi, 0, &tl);
     if (hr < 0 || !tl) return hr < 0 ? hr : TYPE_E_LIBNOTREGISTERED;
     ITypeInfo *ti = nullptr;
-    hr = tl->GetTypeInfoOfGuid(iid, &ti);
-    if (ti) ti->Release();
-    tl->Release();
+    GUID giid = iid;
+    { tt::AppCall app; hr = tl->GetTypeInfoOfGuid(giid, &ti); }
+    { tt::AppCall app; tl->Release(); }
+    if (hr < 0 || !ti) return hr < 0 ? hr : TYPE_E_ELEMENTNOTFOUND;
+    *ti_out = ti;
+    return S_OK;
+}
+
+static void psoa_resolve_tdesc(ITypeInfo *ti, const TYPEDESC &td, PsoaParam &out, int depth = 0)
+{
+    if (depth > 8) { out.vt = VT_I4; return; }
+    if (td.vt == VT_PTR && td.lptdesc) {
+        if (!out.is_ptr) {
+            /* Single pointer level: check if pointee is an interface (USERDEFINED/DISPATCH/UNKNOWN) */
+            if (td.lptdesc->vt == VT_USERDEFINED && ti) {
+                ITypeInfo *rti = nullptr;
+                HRESULT hr;
+                { tt::AppCall app; hr = ti->GetRefTypeInfo(td.lptdesc->hreftype, &rti); }
+                if (hr >= 0 && rti) {
+                    TYPEATTR *rta = nullptr;
+                    { tt::AppCall app; hr = rti->GetTypeAttr(&rta); }
+                    if (hr >= 0 && rta) {
+                        if (rta->typekind == TKIND_INTERFACE || rta->typekind == TKIND_DISPATCH) {
+                            out.vt = (rta->typekind == TKIND_DISPATCH && !(rta->wTypeFlags & TYPEFLAG_FDUAL)) ? VT_DISPATCH : VT_UNKNOWN;
+                            out.iface_iid = rta->guid;
+                            { tt::AppCall app; rti->ReleaseTypeAttr(rta); rti->Release(); }
+                            return;
+                        }
+                        if (rta->typekind == TKIND_ENUM) {
+                            out.is_ptr = true; out.vt = VT_I4;
+                            { tt::AppCall app; rti->ReleaseTypeAttr(rta); rti->Release(); }
+                            return;
+                        }
+                        if (rta->typekind == TKIND_ALIAS) {
+                            TYPEDESC al = rta->tdescAlias;
+                            { tt::AppCall app; rti->ReleaseTypeAttr(rta); }
+                            out.is_ptr = true;
+                            psoa_resolve_tdesc(rti, al, out, depth + 1);
+                            { tt::AppCall app; rti->Release(); }
+                            return;
+                        }
+                        { tt::AppCall app; rti->ReleaseTypeAttr(rta); }
+                    }
+                    { tt::AppCall app; rti->Release(); }
+                }
+            }
+            out.is_ptr = true;
+            psoa_resolve_tdesc(ti, *td.lptdesc, out, depth + 1);
+            return;
+        }
+        /* Pointer to interface pointer (e.g. IFoo** [out]) */
+        PsoaParam inner{};
+        psoa_resolve_tdesc(ti, *td.lptdesc, inner, depth + 1);
+        out.vt = inner.vt;
+        out.iface_iid = inner.iface_iid;
+        return;
+    }
+    if (td.vt == VT_SAFEARRAY && td.lptdesc) {
+        PsoaParam elem{};
+        psoa_resolve_tdesc(ti, *td.lptdesc, elem, depth + 1);
+        out.vt = (VARTYPE)(VT_ARRAY | (elem.vt & 0x0FFFu));
+        return;
+    }
+    if (td.vt == VT_USERDEFINED && ti) {
+        ITypeInfo *rti = nullptr;
+        HRESULT hr;
+        { tt::AppCall app; hr = ti->GetRefTypeInfo(td.hreftype, &rti); }
+        if (hr >= 0 && rti) {
+            TYPEATTR *rta = nullptr;
+            { tt::AppCall app; hr = rti->GetTypeAttr(&rta); }
+            if (hr >= 0 && rta) {
+                if (rta->typekind == TKIND_ENUM) out.vt = VT_I4;
+                else if (rta->typekind == TKIND_ALIAS) {
+                    TYPEDESC al = rta->tdescAlias;
+                    { tt::AppCall app; rti->ReleaseTypeAttr(rta); }
+                    psoa_resolve_tdesc(rti, al, out, depth + 1);
+                    { tt::AppCall app; rti->Release(); }
+                    return;
+                } else if (rta->typekind == TKIND_INTERFACE || rta->typekind == TKIND_DISPATCH) {
+                    out.vt = (rta->typekind == TKIND_DISPATCH) ? VT_DISPATCH : VT_UNKNOWN;
+                    out.iface_iid = rta->guid;
+                } else {
+                    out.vt = VT_I4;
+                }
+                { tt::AppCall app; rti->ReleaseTypeAttr(rta); }
+            }
+            { tt::AppCall app; rti->Release(); }
+        }
+        return;
+    }
+    out.vt = td.vt;
+}
+
+static HRESULT psoa_collect_iface(ITypeInfo *ti, PsoaIfaceInfo &info, int depth = 0)
+{
+    if (!ti || depth > 16) return S_OK;
+    TYPEATTR *ta = nullptr;
+    HRESULT hr;
+    { tt::AppCall app; hr = ti->GetTypeAttr(&ta); }
+    if (hr < 0 || !ta) return hr < 0 ? hr : E_FAIL;
+    if (ta->guid == IID_IUnknown) {
+        { tt::AppCall app; ti->ReleaseTypeAttr(ta); }
+        return S_OK;
+    }
+    if (ta->guid == IID_IDispatch_) {
+        info.is_dispatch_based = true;
+        if (info.nmethods < 7) info.nmethods = 7;
+        { tt::AppCall app; ti->ReleaseTypeAttr(ta); }
+        return S_OK;
+    }
+    if (ta->typekind == TKIND_DISPATCH && (ta->wTypeFlags & TYPEFLAG_FDUAL)) {
+        HREFTYPE href = 0;
+        { tt::AppCall app; hr = ti->GetRefTypeOfImplType((UINT)-1, &href); }
+        { tt::AppCall app; ti->ReleaseTypeAttr(ta); }
+        if (hr >= 0) {
+            ITypeInfo *iti = nullptr;
+            { tt::AppCall app; hr = ti->GetRefTypeInfo(href, &iti); }
+            if (hr >= 0 && iti) {
+                hr = psoa_collect_iface(iti, info, depth + 1);
+                { tt::AppCall app; iti->Release(); }
+                return hr;
+            }
+        }
+        info.is_dispatch_based = true;
+        if (info.nmethods < 7) info.nmethods = 7;
+        return S_OK;
+    }
+    if (ta->typekind == TKIND_DISPATCH) {
+        info.is_dispatch_based = true;
+        if (info.nmethods < 7) info.nmethods = 7;
+        { tt::AppCall app; ti->ReleaseTypeAttr(ta); }
+        return S_OK;
+    }
+    WORD cImpl = ta->cImplTypes;
+    WORD cFuncs = ta->cFuncs;
+    WORD vft_slots = (WORD)(ta->cbSizeVft / sizeof(void *));
+    if (vft_slots > info.nmethods) info.nmethods = vft_slots;
+    { tt::AppCall app; ti->ReleaseTypeAttr(ta); }
+
+    for (WORD b = 0; b < cImpl; b++) {
+        HREFTYPE href = 0;
+        { tt::AppCall app; hr = ti->GetRefTypeOfImplType(b, &href); }
+        if (hr >= 0) {
+            ITypeInfo *bti = nullptr;
+            { tt::AppCall app; hr = ti->GetRefTypeInfo(href, &bti); }
+            if (hr >= 0 && bti) {
+                psoa_collect_iface(bti, info, depth + 1);
+                { tt::AppCall app; bti->Release(); }
+            }
+        }
+    }
+    for (WORD i = 0; i < cFuncs; i++) {
+        FUNCDESC *fd = nullptr;
+        { tt::AppCall app; hr = ti->GetFuncDesc(i, &fd); }
+        if (hr < 0 || !fd) continue;
+        if (fd->oVft >= (SHORT)(3 * sizeof(void *))) {
+            uint32_t slot = (uint32_t)fd->oVft / (uint32_t)sizeof(void *);
+            if (slot < 1024 && slot >= (info.is_dispatch_based ? 7u : 3u)) {
+                PsoaMethod pm{};
+                pm.slot = slot;
+                pm.ret_vt = fd->elemdescFunc.tdesc.vt;
+                pm.stack_pop = (uint32_t)sizeof(void *);
+                for (SHORT p = 0; p < fd->cParams; p++) {
+                    PsoaParam pp{};
+                    USHORT pf = fd->lprgelemdescParam[p].paramdesc.wParamFlags;
+                    psoa_resolve_tdesc(ti, fd->lprgelemdescParam[p].tdesc, pp);
+                    pp.is_in = (pf & PARAMFLAG_FIN) != 0;
+                    pp.is_out = (pf & PARAMFLAG_FOUT) != 0;
+                    pp.is_retval = (pf & PARAMFLAG_FRETVAL) != 0;
+                    if (!pp.is_in && !pp.is_out) pp.is_in = true;
+                    pm.stack_pop += psoa_vt_stack_bytes(pp.vt, pp.is_ptr);
+                    pm.params.push_back(pp);
+                }
+                if (slot + 1 > info.nmethods) info.nmethods = slot + 1;
+                bool dup = false;
+                for (auto &ex : info.methods) if (ex.slot == slot) { ex = std::move(pm); dup = true; break; }
+                if (!dup) info.methods.push_back(std::move(pm));
+            }
+        }
+        { tt::AppCall app; ti->ReleaseFuncDesc(fd); }
+    }
+    return S_OK;
+}
+
+static HRESULT psoa_build_info(const GUID &iid, PsoaIfaceInfo &info)
+{
+    info = PsoaIfaceInfo{};
+    info.iid = iid;
+    if (iid == IID_IUnknown) { info.nmethods = 3; return S_OK; }
+    if (iid == IID_IDispatch_) { info.is_dispatch_based = true; info.nmethods = 7; return S_OK; }
+    ITypeInfo *ti = nullptr;
+    HRESULT hr = psoa_load_typeinfo_by_iid(iid, &ti);
+    if (hr < 0) return hr;
+    if (ti) {
+        hr = psoa_collect_iface(ti, info);
+        { tt::AppCall app; ti->Release(); }
+    }
     return hr;
 }
 
+/* ---- Compact binary serializer/deserializer for PSOAInterface / PSDispatch over IRpcChannelBuffer ---- */
+struct PsoaWr {
+    tt::TryBuf buf;
+    bool ok = true;
+    void bytes(const void *p, size_t n) { if (ok && n && !buf.append(p, n)) ok = false; }
+    void u8(uint8_t v) { bytes(&v, 1); }
+    void u16(uint16_t v) { bytes(&v, 2); }
+    void u32(uint32_t v) { bytes(&v, 4); }
+    void u64(uint64_t v) { bytes(&v, 8); }
+    void guid(const GUID &g) { bytes(&g, sizeof g); }
+    void bstr(BSTR s)
+    {
+        if (!s) { u8(0); return; }
+        UINT blen = tt_SysStringByteLen(s);
+        u8(1); u32(blen);
+        if (blen) bytes(s, blen);
+    }
+    void wstr(const WCHAR *s)
+    {
+        if (!s) { u8(0); return; }
+        size_t n = 0, nb = 0;
+        if (!tt_peek_len(s, &n) || n > UINT32_MAX / 2u || !tt::checked_mul(n, sizeof(WCHAR), &nb)) { ok = false; return; }
+        u8(1); u32((uint32_t)n);
+        if (n) {
+            std::unique_ptr<WCHAR[]> tmp(new (std::nothrow) WCHAR[n]);
+            if (!tmp || !tt_peek_copy(tmp.get(), s, nb)) { ok = false; return; }
+            bytes(tmp.get(), nb);
+        }
+    }
+    void iface(tt::IUnknown *unk, const GUID &iid)
+    {
+        if (!unk) { u32(0); return; }
+        typedef HRESULT (WINAPI *csoh_t)(void *, BOOL, IStream_oa **);
+        typedef HRESULT (WINAPI *cmi_t)(IStream_oa *, const GUID &, tt::IUnknown *, DWORD, void *, DWORD);
+        typedef HRESULT (WINAPI *ghfs_t)(IStream_oa *, void **);
+        auto csoh = fn<csoh_t>("ole32", "CreateStreamOnHGlobal");
+        auto cmi = fn<cmi_t>("ole32", "CoMarshalInterface");
+        auto ghfs = fn<ghfs_t>("ole32", "GetHGlobalFromStream");
+        if (!csoh || !cmi || !ghfs) { ok = false; return; }
+        IStream_oa *stm = nullptr;
+        HRESULT hr = csoh(nullptr, TRUE, &stm);
+        if (hr < 0 || !stm) { ok = false; return; }
+        tt::CallRefs refs;
+        refs.hold(stm);
+        GUID giid = iid;
+        { tt::AppCall app; hr = cmi(stm, giid, unk, 3 /* MSHCTX_INPROC */, nullptr, 0 /* MSHLFLAGS_NORMAL */); }
+        if (hr < 0) { ok = false; return; }
+        void *hg = nullptr;
+        if (ghfs(stm, &hg) < 0 || !hg) { ok = false; return; }
+        SIZE_T sz = tt_GlobalSize(hg);
+        void *p = tt_GlobalLock(hg);
+        if (!p || sz > UINT32_MAX) { if (p) tt_GlobalUnlock(hg); ok = false; return; }
+        u32((uint32_t)sz);
+        bytes(p, (size_t)sz);
+        tt_GlobalUnlock(hg);
+    }
+    void safearray(SAFEARRAY *sa, int depth)
+    {
+        if (!sa || depth > 8) { u8(0); return; }
+        if (!tt_mem_readable(sa, sizeof(SAFEARRAY))) { ok = false; return; }
+        USHORT dims = sa->cDims;
+        USHORT feat = sa->fFeatures;
+        ULONG cb = sa->cbElements;
+        if (!dims || dims > 64) { ok = false; return; }
+        size_t hdr_sz = sizeof(SAFEARRAY) + (size_t)(dims - 1) * sizeof(SAFEARRAYBOUND);
+        if (!tt_mem_readable(sa, hdr_sz)) { ok = false; return; }
+        typedef HRESULT (WINAPI *sagvt_t)(SAFEARRAY *, VARTYPE *);
+        VARTYPE elem_vt = VT_UI1;
+        auto sagvt = fn<sagvt_t>("oleaut32", "SafeArrayGetVartype");
+        if (sagvt) sagvt(sa, &elem_vt);
+        u8(1); u16(dims); u16(feat); u16(elem_vt); u32(cb);
+        size_t total = 1;
+        for (USHORT d = 0; d < dims; d++) {
+            u32(sa->rgsabound[d].cElements);
+            u32((uint32_t)sa->rgsabound[d].lLbound);
+            if (!tt::checked_mul(total, (size_t)sa->rgsabound[d].cElements, &total)) { ok = false; return; }
+        }
+        size_t data_bytes = 0;
+        if (!tt::checked_mul(total, (size_t)cb, &data_bytes)) { ok = false; return; }
+        if (!data_bytes) return;
+        if (!sa->pvData || !tt_mem_readable(sa->pvData, data_bytes)) { ok = false; return; }
+        if (feat & FADF_BSTR) {
+            auto *arr = static_cast<BSTR *>(sa->pvData);
+            for (size_t i = 0; i < total && ok; i++) bstr(arr[i]);
+        } else if (feat & FADF_VARIANT) {
+            auto *arr = static_cast<VARIANT *>(sa->pvData);
+            for (size_t i = 0; i < total && ok; i++) variant(arr[i], depth + 1);
+        } else if (feat & (FADF_UNKNOWN | FADF_DISPATCH)) {
+            auto *arr = static_cast<tt::IUnknown **>(sa->pvData);
+            GUID giid = (feat & FADF_DISPATCH) ? IID_IDispatch_ : IID_IUnknown;
+            for (size_t i = 0; i < total && ok; i++) iface(arr[i], giid);
+        } else {
+            bytes(sa->pvData, data_bytes);
+        }
+    }
+    void variant(const VARIANT &v, int depth = 0)
+    {
+        if (depth > 16) { ok = false; return; }
+        VARTYPE vt = v.vt;
+        u16(vt);
+        if (vt & VT_BYREF) {
+            VARTYPE base = (VARTYPE)(vt & ~VT_BYREF);
+            if (!v.byref) { u8(0); return; }
+            u8(1);
+            if (base == VT_VARIANT) {
+                VARIANT inner{};
+                if (!tt_peek_copy(&inner, v.pvarVal, sizeof inner)) { ok = false; return; }
+                variant(inner, depth + 1);
+                return;
+            }
+            if (base & VT_ARRAY) {
+                SAFEARRAY *sa = nullptr;
+                if (!tt_peek_copy(&sa, v.byref, sizeof sa)) { ok = false; return; }
+                safearray(sa, depth + 1);
+                return;
+            }
+            VARIANT tmp{};
+            tmp.vt = base;
+            size_t psz = psoa_vt_pointee_size(base);
+            if (base == VT_DECIMAL) {
+                if (!tt_peek_copy(&tmp.decVal, v.byref, sizeof(DECIMAL_))) { ok = false; return; }
+            } else if (psz <= 8) {
+                if (!tt_peek_copy(&tmp.llVal, v.byref, psz)) { ok = false; return; }
+            } else { ok = false; return; }
+            variant_payload(tmp, depth + 1);
+            return;
+        }
+        variant_payload(v, depth);
+    }
+    void variant_payload(const VARIANT &v, int depth)
+    {
+        VARTYPE vt = v.vt;
+        if (vt & VT_ARRAY) { safearray(v.parray, depth + 1); return; }
+        switch (vt) {
+        case VT_EMPTY: case VT_NULL: break;
+        case VT_I1: case VT_UI1: u8(v.bVal); break;
+        case VT_I2: case VT_UI2: case VT_BOOL: u16(v.uiVal); break;
+        case VT_I4: case VT_UI4: case VT_INT: case VT_UINT: case VT_ERROR: case VT_HRESULT: case VT_R4: u32(v.ulVal); break;
+        case VT_I8: case VT_UI8: case VT_R8: case VT_DATE: case VT_CY: u64(v.ullVal); break;
+        case VT_DECIMAL: bytes(&v.decVal, sizeof(DECIMAL_)); break;
+        case VT_BSTR: bstr(v.bstrVal); break;
+        case VT_UNKNOWN: iface(v.punkVal, IID_IUnknown); break;
+        case VT_DISPATCH: iface(v.pdispVal, IID_IDispatch_); break;
+        default: ok = false; break;
+        }
+    }
+};
+
+struct PsoaRd {
+    const uint8_t *p = nullptr;
+    size_t len = 0, pos = 0;
+    bool ok = true;
+    PsoaRd(const void *data, size_t n) : p(static_cast<const uint8_t *>(data)), len(n) {}
+    void bytes(void *dst, size_t n)
+    {
+        if (!ok || n > len - pos) { ok = false; return; }
+        if (n) memcpy(dst, p + pos, n);
+        pos += n;
+    }
+    uint8_t u8() { uint8_t v = 0; bytes(&v, 1); return v; }
+    uint16_t u16() { uint16_t v = 0; bytes(&v, 2); return v; }
+    uint32_t u32() { uint32_t v = 0; bytes(&v, 4); return v; }
+    uint64_t u64() { uint64_t v = 0; bytes(&v, 8); return v; }
+    GUID guid() { GUID g{}; bytes(&g, sizeof g); return g; }
+    BSTR bstr()
+    {
+        uint8_t pres = u8();
+        if (!ok || !pres) return nullptr;
+        uint32_t blen = u32();
+        if (!ok || blen > len - pos) { ok = false; return nullptr; }
+        BSTR s = tt_SysAllocStringByteLen(reinterpret_cast<const char *>(p + pos), blen);
+        if (!s) { ok = false; return nullptr; }
+        pos += blen;
+        return s;
+    }
+    std::u16string wstr_u16(bool *present_out = nullptr)
+    {
+        std::u16string out;
+        uint8_t pres = u8();
+        if (present_out) *present_out = (pres != 0);
+        if (!ok || !pres) return out;
+        uint32_t n = u32();
+        size_t nb = 0;
+        if (!ok || !tt::checked_mul((size_t)n, sizeof(char16_t), &nb) || nb > len - pos) { ok = false; return out; }
+        if (!tt::try_alloc_probe(nb + 2u)) { ok = false; return out; }
+        out.resize(n);
+        if (nb) memcpy(out.data(), p + pos, nb);
+        pos += nb;
+        return out;
+    }
+    WCHAR *wstr_cotask()
+    {
+        bool pres = false;
+        std::u16string s = wstr_u16(&pres);
+        if (!ok || !pres) return nullptr;
+        typedef void *(WINAPI *cta_t)(size_t);
+        auto cta = fn<cta_t>("ole32", "CoTaskMemAlloc");
+        size_t nb = 0;
+        if (!cta || !tt::checked_mul(s.size() + 1u, sizeof(WCHAR), &nb)) { ok = false; return nullptr; }
+        WCHAR *buf = static_cast<WCHAR *>(cta(nb));
+        if (!buf) { ok = false; return nullptr; }
+        if (!s.empty()) memcpy(buf, s.data(), s.size() * sizeof(WCHAR));
+        buf[s.size()] = 0;
+        return buf;
+    }
+    tt::IUnknown *iface(const GUID &iid)
+    {
+        uint32_t sz = u32();
+        if (!ok || !sz) return nullptr;
+        if (sz > len - pos) { ok = false; return nullptr; }
+        typedef HRESULT (WINAPI *csoh_t)(void *, BOOL, IStream_oa **);
+        typedef HRESULT (WINAPI *cui_t)(IStream_oa *, const GUID &, void **);
+        auto csoh = fn<csoh_t>("ole32", "CreateStreamOnHGlobal");
+        auto cui = fn<cui_t>("ole32", "CoUnmarshalInterface");
+        if (!csoh || !cui) { ok = false; return nullptr; }
+        void *hg = tt_GlobalAlloc(0x2 /* GMEM_MOVEABLE */, sz);
+        if (!hg) { ok = false; return nullptr; }
+        void *mp = tt_GlobalLock(hg);
+        if (!mp) { tt_GlobalFree(hg); ok = false; return nullptr; }
+        memcpy(mp, p + pos, sz);
+        tt_GlobalUnlock(hg);
+        pos += sz;
+        IStream_oa *stm = nullptr;
+        if (csoh(hg, TRUE, &stm) < 0 || !stm) { tt_GlobalFree(hg); ok = false; return nullptr; }
+        tt::CallRefs refs;
+        refs.hold(stm);
+        void *obj = nullptr;
+        GUID giid = iid;
+        HRESULT hr;
+        { tt::AppCall app; hr = cui(stm, giid, &obj); }
+        if (hr < 0) { ok = false; return nullptr; }
+        return static_cast<tt::IUnknown *>(obj);
+    }
+    SAFEARRAY *safearray(int depth)
+    {
+        uint8_t pres = u8();
+        if (!ok || !pres || depth > 8) return nullptr;
+        USHORT dims = u16(), feat = u16();
+        VARTYPE elem_vt = u16();
+        ULONG cb = u32();
+        if (!ok || !dims || dims > 64) { ok = false; return nullptr; }
+        SAFEARRAYBOUND bounds[64];
+        size_t total = 1;
+        for (USHORT d = 0; d < dims; d++) {
+            bounds[d].cElements = u32();
+            bounds[d].lLbound = (LONG)u32();
+            if (!tt::checked_mul(total, (size_t)bounds[d].cElements, &total)) { ok = false; return nullptr; }
+        }
+        if (!ok) return nullptr;
+        typedef SAFEARRAY *(WINAPI *sac_t)(VARTYPE, UINT, SAFEARRAYBOUND *);
+        typedef HRESULT (WINAPI *sad_t)(SAFEARRAY *);
+        auto sac = fn<sac_t>("oleaut32", "SafeArrayCreate");
+        auto sad = fn<sad_t>("oleaut32", "SafeArrayDestroy");
+        if (!sac || !sad) { ok = false; return nullptr; }
+        /* SafeArrayCreate expects bounds in reverse order relative to rgsabound */
+        SAFEARRAYBOUND cbounds[64];
+        for (USHORT d = 0; d < dims; d++) cbounds[d] = bounds[dims - 1 - d];
+        SAFEARRAY *sa = sac(elem_vt, dims, cbounds);
+        if (!sa) { ok = false; return nullptr; }
+        constexpr USHORT SA_TYPE_MASK = FADF_BSTR | FADF_VARIANT | FADF_UNKNOWN | FADF_DISPATCH;
+        if ((sa->fFeatures & SA_TYPE_MASK) != (feat & SA_TYPE_MASK)) { sad(sa); ok = false; return nullptr; }
+        size_t data_bytes = 0;
+        if (!tt::checked_mul(total, (size_t)sa->cbElements, &data_bytes)) { sad(sa); ok = false; return nullptr; }
+        if (data_bytes && sa->pvData) {
+            if (sa->fFeatures & FADF_BSTR) {
+                auto *arr = static_cast<BSTR *>(sa->pvData);
+                for (size_t i = 0; i < total && ok; i++) arr[i] = bstr();
+            } else if (sa->fFeatures & FADF_VARIANT) {
+                auto *arr = static_cast<VARIANT *>(sa->pvData);
+                for (size_t i = 0; i < total && ok; i++) variant(arr[i], depth + 1);
+            } else if (sa->fFeatures & (FADF_UNKNOWN | FADF_DISPATCH)) {
+                auto *arr = static_cast<tt::IUnknown **>(sa->pvData);
+                GUID giid = (sa->fFeatures & FADF_DISPATCH) ? IID_IDispatch_ : IID_IUnknown;
+                for (size_t i = 0; i < total && ok; i++) arr[i] = iface(giid);
+            } else {
+                if (cb != sa->cbElements || data_bytes > len - pos) ok = false;
+                else bytes(sa->pvData, data_bytes);
+            }
+        }
+        if (!ok) { sad(sa); return nullptr; }
+        return sa;
+    }
+    void variant(VARIANT &v, int depth = 0)
+    {
+        tt_VariantInit(&v);
+        if (depth > 16) { ok = false; return; }
+        VARTYPE vt = u16();
+        if (!ok) return;
+        if (vt & VT_BYREF) {
+            /* Decode byref payload into value variant (caller maps back to byref storage) */
+            VARTYPE base = (VARTYPE)(vt & ~VT_BYREF);
+            uint8_t pres = u8();
+            if (!ok || !pres) { v.vt = VT_EMPTY; return; }
+            if (base == VT_VARIANT) { variant(v, depth + 1); return; }
+            v.vt = base;
+            variant_payload(v, depth + 1);
+            return;
+        }
+        v.vt = vt;
+        variant_payload(v, depth);
+    }
+    void variant_payload(VARIANT &v, int depth)
+    {
+        VARTYPE vt = v.vt;
+        if (vt & VT_ARRAY) { v.parray = safearray(depth + 1); return; }
+        switch (vt) {
+        case VT_EMPTY: case VT_NULL: break;
+        case VT_I1: case VT_UI1: v.bVal = u8(); break;
+        case VT_I2: case VT_UI2: case VT_BOOL: v.uiVal = u16(); break;
+        case VT_I4: case VT_UI4: case VT_INT: case VT_UINT: case VT_ERROR: case VT_HRESULT: case VT_R4: v.ulVal = u32(); break;
+        case VT_I8: case VT_UI8: case VT_R8: case VT_DATE: case VT_CY: v.ullVal = u64(); break;
+        case VT_DECIMAL: bytes(&v.decVal, sizeof(DECIMAL_)); v.vt = VT_DECIMAL; break;
+        case VT_BSTR: v.bstrVal = bstr(); break;
+        case VT_UNKNOWN: v.punkVal = iface(IID_IUnknown); break;
+        case VT_DISPATCH: v.pdispVal = static_cast<IDispatch *>(iface(IID_IDispatch_)); break;
+        default: ok = false; break;
+        }
+    }
+};
+
+static void psoa_marshal_val(PsoaWr &w, VARTYPE vt, const GUID &iid, const void *ptr)
+{
+    if (!ptr) { w.ok = false; return; }
+    if (vt & VT_ARRAY) { SAFEARRAY *sa = nullptr; memcpy(&sa, ptr, sizeof sa); w.safearray(sa, 0); return; }
+    switch (vt) {
+    case VT_I1: case VT_UI1: { uint8_t v = 0; memcpy(&v, ptr, 1); w.u8(v); break; }
+    case VT_I2: case VT_UI2: case VT_BOOL: { uint16_t v = 0; memcpy(&v, ptr, 2); w.u16(v); break; }
+    case VT_I4: case VT_UI4: case VT_INT: case VT_UINT: case VT_ERROR: case VT_HRESULT: case VT_R4: { uint32_t v = 0; memcpy(&v, ptr, 4); w.u32(v); break; }
+    case VT_I8: case VT_UI8: case VT_R8: case VT_DATE: case VT_CY: { uint64_t v = 0; memcpy(&v, ptr, 8); w.u64(v); break; }
+    case VT_BSTR: { BSTR s = nullptr; memcpy(&s, ptr, sizeof s); w.bstr(s); break; }
+    case VT_VARIANT: { VARIANT v{}; memcpy(&v, ptr, sizeof v); w.variant(v); break; }
+    case VT_DECIMAL: { DECIMAL_ d{}; memcpy(&d, ptr, sizeof d); w.bytes(&d, sizeof d); break; }
+    case VT_UNKNOWN: case VT_DISPATCH: {
+        tt::IUnknown *u = nullptr; memcpy(&u, ptr, sizeof u);
+        GUID giid = (iid == GUID{}) ? (vt == VT_DISPATCH ? IID_IDispatch_ : IID_IUnknown) : iid;
+        w.iface(u, giid);
+        break;
+    }
+    case VT_LPWSTR: { const WCHAR *s = nullptr; memcpy(&s, ptr, sizeof s); w.wstr(s); break; }
+    default: w.ok = false; break;
+    }
+}
+
+static void psoa_unmarshal_val(PsoaRd &r, VARTYPE vt, const GUID &iid, void *dst)
+{
+    if (!dst) { r.ok = false; return; }
+    if (vt & VT_ARRAY) { SAFEARRAY *sa = r.safearray(0); if (r.ok) memcpy(dst, &sa, sizeof sa); return; }
+    switch (vt) {
+    case VT_I1: case VT_UI1: { uint8_t v = r.u8(); if (r.ok) memcpy(dst, &v, 1); break; }
+    case VT_I2: case VT_UI2: case VT_BOOL: { uint16_t v = r.u16(); if (r.ok) memcpy(dst, &v, 2); break; }
+    case VT_I4: case VT_UI4: case VT_INT: case VT_UINT: case VT_ERROR: case VT_HRESULT: case VT_R4: { uint32_t v = r.u32(); if (r.ok) memcpy(dst, &v, 4); break; }
+    case VT_I8: case VT_UI8: case VT_R8: case VT_DATE: case VT_CY: { uint64_t v = r.u64(); if (r.ok) memcpy(dst, &v, 8); break; }
+    case VT_BSTR: { BSTR s = r.bstr(); if (r.ok) memcpy(dst, &s, sizeof s); break; }
+    case VT_VARIANT: { VARIANT v{}; r.variant(v); if (r.ok) memcpy(dst, &v, sizeof v); else tt_VariantClear(&v); break; }
+    case VT_DECIMAL: { DECIMAL_ d{}; r.bytes(&d, sizeof d); if (r.ok) memcpy(dst, &d, sizeof d); break; }
+    case VT_UNKNOWN: case VT_DISPATCH: {
+        GUID giid = (iid == GUID{}) ? (vt == VT_DISPATCH ? IID_IDispatch_ : IID_IUnknown) : iid;
+        tt::IUnknown *u = r.iface(giid);
+        if (r.ok) memcpy(dst, &u, sizeof u);
+        break;
+    }
+    case VT_LPWSTR: {
+        WCHAR *s = r.wstr_cotask();
+        if (r.ok) memcpy(dst, &s, sizeof s);
+        break;
+    }
+    default: r.ok = false; break;
+    }
+}
+
+static void psoa_free_val(VARTYPE vt, void *ptr)
+{
+    if (!ptr) return;
+    if (vt & VT_ARRAY) {
+        SAFEARRAY *sa = nullptr; memcpy(&sa, ptr, sizeof sa);
+        typedef HRESULT (WINAPI *sad_t)(SAFEARRAY *);
+        if (sa) if (auto sad = fn<sad_t>("oleaut32", "SafeArrayDestroy")) sad(sa);
+        return;
+    }
+    switch (vt) {
+    case VT_BSTR: { BSTR s = nullptr; memcpy(&s, ptr, sizeof s); if (s) tt_SysFreeString(s); break; }
+    case VT_VARIANT: { VARIANT v{}; memcpy(&v, ptr, sizeof v); tt_VariantClear(&v); break; }
+    case VT_UNKNOWN: case VT_DISPATCH: {
+        tt::IUnknown *u = nullptr; memcpy(&u, ptr, sizeof u);
+        if (u) tt::com_release_safe(u);
+        break;
+    }
+    case VT_LPWSTR: {
+        WCHAR *s = nullptr; memcpy(&s, ptr, sizeof s);
+        typedef void (WINAPI *ctf_t)(void *);
+        if (s) if (auto ctf = fn<ctf_t>("ole32", "CoTaskMemFree")) ctf(s);
+        break;
+    }
+    default: break;
+    }
+}
+
+/* ---- PSOAProxyBuffer ---- */
+class PSOAProxyBuffer final : public tt::Com<PSOAProxyBuffer, IRpcProxyBuffer_oa> {
+public:
+    struct ItfSub { void *const *vtbl; PSOAProxyBuffer *owner; };
+    ItfSub itf_sub = { nullptr, this }; /* interface pointer handed to caller is &itf_sub */
+private:
+    PsoaIfaceInfo info_;
+    std::vector<void *> vtbl_;
+    tt::IUnknown *outer_ = nullptr;
+    tt::ComBoxNode<IRpcChannelBuffer_oa> *chan_ = nullptr;
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    static void release_ch(void *p) { static_cast<tt::ComBoxNode<IRpcChannelBuffer_oa> *>(p)->release(); }
+
+    static PSOAProxyBuffer *from_itf(void *itf)
+    {
+        return static_cast<ItfSub *>(itf)->owner;
+    }
+    static HRESULT WINAPI itf_qi(void *itf, const GUID &iid, void **out)
+    {
+        PSOAProxyBuffer *self = from_itf(itf);
+        if (self->outer_ && tt_probe_com_slots(self->outer_, { 0 }, false)) {
+            GUID g{};
+            const GUID *p = tt_refiid_ptr(iid);
+            if (!p || !tt_mem_readable(p, sizeof g)) return E_POINTER;
+            memcpy(&g, p, sizeof g);
+            tt::AppCall app;
+            return self->outer_->QueryInterface(g, out);
+        }
+        return self->QueryInterface(iid, out);
+    }
+    static ULONG WINAPI itf_addref(void *itf)
+    {
+        PSOAProxyBuffer *self = from_itf(itf);
+        if (self->outer_ && tt_probe_com_slots(self->outer_, { 1 }, false)) { tt::AppCall app; return self->outer_->AddRef(); }
+        return self->AddRef();
+    }
+    static ULONG WINAPI itf_release(void *itf)
+    {
+        PSOAProxyBuffer *self = from_itf(itf);
+        if (self->outer_ && tt_probe_com_slots(self->outer_, { 2 }, false)) { tt::AppCall app; return self->outer_->Release(); }
+        return self->Release();
+    }
+
+    HRESULT send_call(uint32_t slot, const PsoaWr &req, tt::TryBuf &rep)
+    {
+        if (!req.ok) return E_OUTOFMEMORY;
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
+        tt::ComBoxNode<IRpcChannelBuffer_oa> *keep = nullptr;
+        {
+            tt::ScopedLock l(mu_);
+            keep = chan_;
+            if (keep) keep->pin();
+        }
+        if (!keep) return RPC_E_DISCONNECTED_OA;
+        refs.hold(keep, release_ch);
+        IRpcChannelBuffer_oa *ch = keep->ptr;
+        if (!ch || !tt_probe_com_slots(ch, { 3, 4, 5 }, true)) return RPC_E_DISCONNECTED_OA;
+        RPCOLEMESSAGE_oa msg{};
+        msg.dataRepresentation = 0x00000010u; /* NDR_LOCAL_DATA_REPRESENTATION */
+        msg.cbBuffer = (ULONG)req.buf.size();
+        msg.iMethod = slot;
+        GUID giid = info_.iid;
+        HRESULT hr;
+        { tt::AppCall app; hr = ch->GetBuffer(&msg, giid); }
+        if (hr < 0) return hr;
+        struct BufGuard {
+            IRpcChannelBuffer_oa *ch;
+            RPCOLEMESSAGE_oa *msg;
+            bool active = true;
+            ~BufGuard() { if (active && ch && msg->Buffer) { tt::AppCall app; ch->FreeBuffer(msg); } }
+        } bg{ ch, &msg };
+        if (req.buf.size()) {
+            if (!msg.Buffer || !tt_poke_copy(msg.Buffer, req.buf.data(), req.buf.size())) return E_OUTOFMEMORY;
+        }
+        ULONG status = 0;
+        { tt::AppCall app; hr = ch->SendReceive(&msg, &status); }
+        if (hr < 0) return hr;
+        if (msg.cbBuffer) {
+            if (!msg.Buffer || !tt_mem_readable(msg.Buffer, msg.cbBuffer)) return E_UNEXPECTED_OA;
+            if (!rep.append(msg.Buffer, msg.cbBuffer)) return E_OUTOFMEMORY;
+        }
+        return S_OK;
+    }
+
+    HRESULT invoke_dispatch(uint32_t slot, uint8_t *args, uint32_t *pop)
+    {
+        if (slot == 3) {
+            *pop = (uint32_t)(2 * sizeof(void *));
+            UINT *pct = nullptr;
+            memcpy(&pct, args + sizeof(void *), sizeof pct);
+            if (!pct || !tt_mem_writable(pct, sizeof *pct)) return E_POINTER;
+            PsoaWr w; tt::TryBuf rep;
+            HRESULT hr = send_call(3, w, rep);
+            if (hr < 0) return hr;
+            PsoaRd r(rep.data(), rep.size());
+            uint32_t cnt = r.u32();
+            HRESULT rhr = (HRESULT)r.u32();
+            if (!r.ok) return E_UNEXPECTED_OA;
+            *pct = cnt;
+            return rhr;
+        }
+        if (slot == 4) {
+            *pop = (uint32_t)(4 * sizeof(void *));
+            UINT iTInfo = 0; LCID lcid = 0; ITypeInfo **pp = nullptr;
+            memcpy(&iTInfo, args + sizeof(void *), sizeof iTInfo);
+            memcpy(&lcid, args + 2 * sizeof(void *), sizeof lcid);
+            memcpy(&pp, args + 3 * sizeof(void *), sizeof pp);
+            if (!pp || !tt_mem_writable(pp, sizeof *pp)) return E_POINTER;
+            *pp = nullptr;
+            PsoaWr w; w.u32(iTInfo); w.u32(lcid);
+            tt::TryBuf rep;
+            HRESULT hr = send_call(4, w, rep);
+            if (hr < 0) return hr;
+            PsoaRd r(rep.data(), rep.size());
+            ITypeInfo *ti = static_cast<ITypeInfo *>(r.iface(IID_ITypeInfo));
+            HRESULT rhr = (HRESULT)r.u32();
+            if (!r.ok) { if (ti) tt::com_release_safe(ti); return E_UNEXPECTED_OA; }
+            *pp = ti;
+            return rhr;
+        }
+        if (slot == 5) {
+            *pop = (uint32_t)(6 * sizeof(void *));
+            const GUID *riid = nullptr; WCHAR **names = nullptr; UINT cNames = 0; LCID lcid = 0; DISPID *rgDispId = nullptr;
+            memcpy(&riid, args + sizeof(void *), sizeof riid);
+            memcpy(&names, args + 2 * sizeof(void *), sizeof names);
+            memcpy(&cNames, args + 3 * sizeof(void *), sizeof cNames);
+            memcpy(&lcid, args + 4 * sizeof(void *), sizeof lcid);
+            memcpy(&rgDispId, args + 5 * sizeof(void *), sizeof rgDispId);
+            GUID g{};
+            if (!riid || !tt_peek_copy(&g, riid, sizeof g)) return E_POINTER;
+            size_t nb = 0, ib = 0;
+            if (cNames && (!names || !rgDispId ||
+                           !tt::checked_mul((size_t)cNames, sizeof(WCHAR *), &nb) || !tt_mem_readable(names, nb) ||
+                           !tt::checked_mul((size_t)cNames, sizeof(DISPID), &ib) || !tt_mem_writable(rgDispId, ib)))
+                return E_POINTER;
+            PsoaWr w; w.guid(g); w.u32(lcid); w.u32(cNames);
+            for (UINT i = 0; i < cNames && w.ok; i++) w.wstr(names[i]);
+            tt::TryBuf rep;
+            HRESULT hr = send_call(5, w, rep);
+            if (hr < 0) return hr;
+            PsoaRd r(rep.data(), rep.size());
+            for (UINT i = 0; i < cNames && r.ok; i++) rgDispId[i] = (DISPID)r.u32();
+            HRESULT rhr = (HRESULT)r.u32();
+            return r.ok ? rhr : E_UNEXPECTED_OA;
+        }
+        if (slot == 6) {
+            *pop = (uint32_t)(9 * sizeof(void *));
+            DISPID dispId = 0; const GUID *riid = nullptr; LCID lcid = 0; WORD wFlags = 0;
+            DISPPARAMS *dp = nullptr; VARIANT *res = nullptr; EXCEPINFO *ei = nullptr; UINT *argerr = nullptr;
+            memcpy(&dispId, args + sizeof(void *), sizeof dispId);
+            memcpy(&riid, args + 2 * sizeof(void *), sizeof riid);
+            memcpy(&lcid, args + 3 * sizeof(void *), sizeof lcid);
+            memcpy(&wFlags, args + 4 * sizeof(void *), sizeof wFlags);
+            memcpy(&dp, args + 5 * sizeof(void *), sizeof dp);
+            memcpy(&res, args + 6 * sizeof(void *), sizeof res);
+            memcpy(&ei, args + 7 * sizeof(void *), sizeof ei);
+            memcpy(&argerr, args + 8 * sizeof(void *), sizeof argerr);
+            GUID g{};
+            if (!riid || !tt_peek_copy(&g, riid, sizeof g)) return E_POINTER;
+            if (!dp || !tt_mem_readable(dp, sizeof *dp)) return E_INVALIDARG;
+            DISPPARAMS dpc{};
+            memcpy(&dpc, dp, sizeof dpc);
+            size_t ab = 0, nab = 0;
+            if (dpc.cArgs && (!dpc.rgvarg || !tt::checked_mul((size_t)dpc.cArgs, sizeof(VARIANT), &ab) || !tt_mem_readable(dpc.rgvarg, ab)))
+                return E_INVALIDARG;
+            if (dpc.cNamedArgs && (!dpc.rgdispidNamedArgs || !tt::checked_mul((size_t)dpc.cNamedArgs, sizeof(DISPID), &nab) || !tt_mem_readable(dpc.rgdispidNamedArgs, nab)))
+                return E_INVALIDARG;
+            PsoaWr w;
+            w.u32((uint32_t)dispId); w.guid(g); w.u32(lcid); w.u16(wFlags);
+            w.u8(res ? 1 : 0); w.u8(ei ? 1 : 0); w.u8(argerr ? 1 : 0);
+            w.u32(dpc.cArgs); w.u32(dpc.cNamedArgs);
+            for (UINT i = 0; i < dpc.cNamedArgs && w.ok; i++) w.u32((uint32_t)dpc.rgdispidNamedArgs[i]);
+            for (UINT i = 0; i < dpc.cArgs && w.ok; i++) w.variant(dpc.rgvarg[i]);
+            tt::TryBuf rep;
+            HRESULT hr = send_call(6, w, rep);
+            if (hr < 0) return hr;
+            PsoaRd r(rep.data(), rep.size());
+            uint8_t has_res = r.u8();
+            if (has_res) {
+                VARIANT rv{}; r.variant(rv);
+                if (r.ok && res && tt_mem_writable(res, sizeof *res)) memcpy(res, &rv, sizeof rv);
+                else tt_VariantClear(&rv);
+            }
+            uint8_t has_ei = r.u8();
+            if (has_ei) {
+                EXCEPINFO e{};
+                e.wCode = r.u16(); e.bstrSource = r.bstr(); e.bstrDescription = r.bstr();
+                e.bstrHelpFile = r.bstr(); e.dwHelpContext = r.u32(); e.scode = (SCODE)r.u32();
+                if (r.ok && ei && tt_mem_writable(ei, sizeof *ei)) memcpy(ei, &e, sizeof e);
+                else { tt_SysFreeString(e.bstrSource); tt_SysFreeString(e.bstrDescription); tt_SysFreeString(e.bstrHelpFile); }
+            }
+            uint8_t has_ae = r.u8();
+            uint32_t ae = has_ae ? r.u32() : 0;
+            if (r.ok && has_ae && argerr && tt_mem_writable(argerr, sizeof *argerr)) *argerr = ae;
+            HRESULT rhr = (HRESULT)r.u32();
+            return r.ok ? rhr : E_UNEXPECTED_OA;
+        }
+        return E_NOTIMPL;
+    }
+
+public:
+    PSOAProxyBuffer(PsoaIfaceInfo &&info, tt::IUnknown *outer)
+        : info_(std::move(info)), outer_(outer)
+    {
+        uint32_t n = std::min<uint32_t>(std::max<uint32_t>(info_.nmethods, 3u), 1024u);
+        vtbl_.resize(n, nullptr);
+        vtbl_[0] = (void *)itf_qi;
+        vtbl_[1] = (void *)itf_addref;
+        vtbl_[2] = (void *)itf_release;
+        for (uint32_t i = 3; i < n; i++) vtbl_[i] = tt_psoa_thunks + 16 * i;
+        itf_sub.vtbl = vtbl_.data();
+    }
+    ~PSOAProxyBuffer()
+    {
+        Disconnect();
+        pthread_mutex_destroy(&mu_);
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
+        *out = nullptr;
+        const GUID *p = tt_refiid_ptr(iid);
+        if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_POINTER;
+        if (*p == IID_IUnknown || *p == IID_IRpcProxyBuffer_oa) { AddRef(); *out = static_cast<IRpcProxyBuffer_oa *>(this); return S_OK; }
+        if (*p == info_.iid) {
+            if (outer_) {
+                if (!tt_probe_com_slots(outer_, { 1 }, false)) return E_FAIL;
+                tt::AppCall app; outer_->AddRef();
+            } else { AddRef(); }
+            *out = &itf_sub;
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI Connect(tt::IUnknown *channel) override
+    {
+        if (!channel) return E_INVALIDARG;
+        if (!tt_probe_com_slots(channel, { 0, 1, 2 }, false)) return E_FAIL;
+        void *ch_raw = nullptr;
+        GUID ch_iid = IID_IRpcChannelBuffer_oa;
+        HRESULT hr;
+        { tt::AppCall app; hr = channel->QueryInterface(ch_iid, &ch_raw); }
+        if (hr < 0 || !ch_raw) return hr < 0 ? hr : E_NOINTERFACE;
+        auto *next = tt::ComBoxNode<IRpcChannelBuffer_oa>::adopt(static_cast<IRpcChannelBuffer_oa *>(ch_raw));
+        if (!next) { tt::com_release_safe(static_cast<tt::IUnknown *>(ch_raw)); return E_OUTOFMEMORY; }
+        tt::ComBoxNode<IRpcChannelBuffer_oa> *old = nullptr;
+        {
+            tt::ScopedLock l(mu_);
+            old = chan_;
+            chan_ = next;
+        }
+        if (old) old->release();
+        return S_OK;
+    }
+    void WINAPI Disconnect() override
+    {
+        tt::ComBoxNode<IRpcChannelBuffer_oa> *old = nullptr;
+        {
+            tt::ScopedLock l(mu_);
+            old = chan_;
+            chan_ = nullptr;
+        }
+        if (old) old->release();
+    }
+
+    uint64_t dispatch_call(uint32_t slot, uint8_t *args, const uint64_t *fregs, uint32_t *pop)
+    {
+        *pop = (uint32_t)sizeof(void *);
+        if (info_.is_dispatch_based && slot >= 3 && slot <= 6)
+            return (uint64_t)(int64_t)invoke_dispatch(slot, args, pop);
+        const PsoaMethod *pm = nullptr;
+        for (const auto &m : info_.methods) if (m.slot == slot) { pm = &m; break; }
+        if (!pm) return (uint64_t)(int64_t)E_NOTIMPL;
+        *pop = pm->stack_pop;
+        PsoaWr w;
+        size_t aoff = sizeof(void *);
+        std::vector<void *> out_ptrs(pm->params.size(), nullptr);
+        for (size_t i = 0; i < pm->params.size() && w.ok; i++) {
+            const PsoaParam &pp = pm->params[i];
+            uint32_t sb = psoa_vt_stack_bytes(pp.vt, pp.is_ptr);
+            uint8_t *ap = args + aoff;
+            if (TT_64 && fregs && !pp.is_ptr && (pp.vt == VT_R4 || pp.vt == VT_R8 || pp.vt == VT_DATE) && aoff <= 24)
+                memcpy(ap, &fregs[aoff / 8], 8);
+            if (pp.is_ptr) {
+                void *ptr = nullptr;
+                memcpy(&ptr, ap, sizeof ptr);
+                out_ptrs[i] = ptr;
+                if (pp.is_in) {
+                    w.u8(ptr ? 1 : 0);
+                    if (ptr) {
+                        size_t psz = psoa_vt_pointee_size(pp.vt);
+                        if (!tt_mem_readable(ptr, psz)) return (uint64_t)(int64_t)E_POINTER;
+                        psoa_marshal_val(w, pp.vt, pp.iface_iid, ptr);
+                    }
+                } else if (pp.is_out) {
+                    w.u8(ptr ? 1 : 0);
+                }
+            } else {
+                const void *vptr = ap;
+                if (TT_64 && (pp.vt == VT_VARIANT || pp.vt == VT_DECIMAL)) {
+                    memcpy(&vptr, ap, sizeof vptr);
+                    if (!vptr || !tt_mem_readable(vptr, psoa_vt_pointee_size(pp.vt))) return (uint64_t)(int64_t)E_POINTER;
+                }
+                if (pp.is_in) psoa_marshal_val(w, pp.vt, pp.iface_iid, vptr);
+            }
+            aoff += sb;
+        }
+        tt::TryBuf rep;
+        HRESULT hr = send_call(slot, w, rep);
+        if (hr < 0) return (uint64_t)(int64_t)hr;
+        PsoaRd r(rep.data(), rep.size());
+        for (size_t i = 0; i < pm->params.size() && r.ok; i++) {
+            const PsoaParam &pp = pm->params[i];
+            if (!pp.is_out || !pp.is_ptr) continue;
+            uint8_t pres = r.u8();
+            if (!pres) continue;
+            void *dst = out_ptrs[i];
+            size_t psz = psoa_vt_pointee_size(pp.vt);
+            uint8_t tmp[32] = {};
+            psoa_unmarshal_val(r, pp.vt, pp.iface_iid, tmp);
+            if (r.ok) {
+                if (dst && tt_mem_writable(dst, psz)) {
+                    if (pp.is_in) psoa_free_val(pp.vt, dst);
+                    memcpy(dst, tmp, psz);
+                } else {
+                    psoa_free_val(pp.vt, tmp);
+                    r.ok = false;
+                }
+            }
+        }
+        uint64_t ret = r.u64();
+        return r.ok ? ret : (uint64_t)(int64_t)E_UNEXPECTED_OA;
+    }
+
+    static uint64_t thunk_call(uint32_t slot, uint8_t *args, const uint64_t *fregs, uint32_t *pop)
+    {
+        void *itf = nullptr;
+        memcpy(&itf, args, sizeof itf);
+        if (!itf) { *pop = (uint32_t)sizeof(void *); return (uint64_t)(int64_t)E_INVALIDARG; }
+        return from_itf(itf)->dispatch_call(slot, args, fregs, pop);
+    }
+};
+} // namespace
+
+extern "C" {
+#if TT_64
+WINAPI uint64_t tt_psoa_proxy_call(uint32_t slot, uint8_t *args, uint64_t *fregs)
+{
+    uint32_t pop = 0;
+    return PSOAProxyBuffer::thunk_call(slot, args, fregs, &pop);
+}
+#else
+__attribute__((cdecl, used)) uint32_t tt_psoa_proxy_call32(uint32_t slot, uint8_t *args, uint32_t *pop)
+{
+    uint32_t n = 4;
+    uint32_t r = (uint32_t)PSOAProxyBuffer::thunk_call(slot, args, nullptr, &n);
+    *pop = n ? n : 4;
+    return r;
+}
+#endif
+}
+
+namespace {
 class PSOAStubBuffer final : public tt::Com<PSOAStubBuffer, IRpcStubBuffer_oa> {
     GUID iid_;
+    PsoaIfaceInfo info_;
     tt::ComBoxNode<tt::IUnknown> *server_ = nullptr;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     static void release_box(void *p) { static_cast<tt::ComBoxNode<tt::IUnknown> *>(p)->release(); }
+
+    HRESULT send_reply(RPCOLEMESSAGE_oa *msg, IRpcChannelBuffer_oa *ch, const PsoaWr &w)
+    {
+        if (!w.ok) return E_OUTOFMEMORY;
+        msg->cbBuffer = (ULONG)w.buf.size();
+        GUID giid = iid_;
+        HRESULT hr;
+        { tt::AppCall app; hr = ch->GetBuffer(msg, giid); }
+        if (hr < 0) return hr;
+        if (w.buf.size()) {
+            if (!msg->Buffer || !tt_poke_copy(msg->Buffer, w.buf.data(), w.buf.size())) return E_OUTOFMEMORY;
+        }
+        return S_OK;
+    }
+
+    HRESULT invoke_dispatch_stub(tt::IUnknown *srv, RPCOLEMESSAGE_oa *msg, IRpcChannelBuffer_oa *ch)
+    {
+        if (!tt_probe_com_slots(srv, { 3, 4, 5, 6 }, true)) return E_NOINTERFACE;
+        auto *disp = static_cast<IDispatch *>(srv);
+        PsoaRd r(msg->Buffer, msg->cbBuffer);
+        PsoaWr w;
+        if (msg->iMethod == 3) {
+            UINT cnt = 0;
+            HRESULT hr = S_OK;
+            struct A { IDispatch *d; UINT *c; HRESULT hr; } a{ disp, &cnt, S_OK };
+            DWORD code = 0;
+            bool ok;
+            { tt::AppCall app; ok = tt_seh_guard([](void *p) { auto *x = (A *)p; x->hr = x->d->GetTypeInfoCount(x->c); }, &a, nullptr, nullptr, &code); }
+            if (!ok) return RPC_E_SERVERFAULT_OA;
+            hr = a.hr;
+            w.u32(cnt); w.u32((uint32_t)hr);
+            return send_reply(msg, ch, w);
+        }
+        if (msg->iMethod == 4) {
+            UINT it = r.u32(); LCID lcid = r.u32();
+            if (!r.ok) return E_INVALIDARG;
+            ITypeInfo *ti = nullptr;
+            struct A { IDispatch *d; UINT i; LCID l; ITypeInfo **t; HRESULT hr; } a{ disp, it, lcid, &ti, S_OK };
+            DWORD code = 0;
+            bool ok;
+            { tt::AppCall app; ok = tt_seh_guard([](void *p) { auto *x = (A *)p; x->hr = x->d->GetTypeInfo(x->i, x->l, x->t); }, &a, nullptr, nullptr, &code); }
+            if (!ok) return RPC_E_SERVERFAULT_OA;
+            w.iface(ti, IID_ITypeInfo);
+            if (ti) tt::com_release_safe(ti);
+            w.u32((uint32_t)a.hr);
+            return send_reply(msg, ch, w);
+        }
+        if (msg->iMethod == 5) {
+            GUID giid = r.guid(); LCID lcid = r.u32(); UINT cNames = r.u32();
+            if (!r.ok || (size_t)cNames > (r.len - r.pos)) return E_INVALIDARG;
+            std::vector<std::u16string> sbuf;
+            std::vector<WCHAR *> ptrs;
+            std::vector<DISPID> ids;
+            if (cNames) {
+                size_t sb = 0, pb = 0, ib = 0;
+                if ((size_t)cNames > sbuf.max_size() || (size_t)cNames > ptrs.max_size() || (size_t)cNames > ids.max_size() ||
+                    !tt::checked_mul((size_t)cNames, sizeof(std::u16string), &sb) || !tt::try_alloc_probe(sb) ||
+                    !tt::checked_mul((size_t)cNames, sizeof(WCHAR *), &pb) || !tt::try_alloc_probe(pb) ||
+                    !tt::checked_mul((size_t)cNames, sizeof(DISPID), &ib) || !tt::try_alloc_probe(ib))
+                    return E_OUTOFMEMORY;
+                sbuf.resize(cNames);
+                ptrs.resize(cNames, nullptr);
+                ids.resize(cNames, MEMBERID_NIL);
+            }
+            for (UINT i = 0; i < cNames && r.ok; i++) {
+                bool pres = false;
+                sbuf[i] = r.wstr_u16(&pres);
+                ptrs[i] = pres ? (WCHAR *)sbuf[i].c_str() : nullptr;
+            }
+            if (!r.ok) return E_INVALIDARG;
+            struct A { IDispatch *d; GUID g; WCHAR **n; UINT c; LCID l; DISPID *id; HRESULT hr; } a{ disp, giid, ptrs.data(), cNames, lcid, ids.data(), S_OK };
+            DWORD code = 0;
+            bool ok;
+            { tt::AppCall app; ok = tt_seh_guard([](void *p) { auto *x = (A *)p; x->hr = x->d->GetIDsOfNames(x->g, x->n, x->c, x->l, x->id); }, &a, nullptr, nullptr, &code); }
+            if (!ok) return RPC_E_SERVERFAULT_OA;
+            for (UINT i = 0; i < cNames; i++) w.u32((uint32_t)ids[i]);
+            w.u32((uint32_t)a.hr);
+            return send_reply(msg, ch, w);
+        }
+        if (msg->iMethod == 6) {
+            DISPID dispId = (DISPID)r.u32(); GUID giid = r.guid(); LCID lcid = r.u32(); WORD wFlags = r.u16();
+            uint8_t want_res = r.u8(), want_ei = r.u8(), want_ae = r.u8();
+            UINT cArgs = r.u32(), cNamed = r.u32();
+            if (!r.ok || cNamed > cArgs || (size_t)cNamed > (r.len - r.pos) / 4u ||
+                (size_t)cArgs > (r.len - r.pos - (size_t)cNamed * 4u) / 2u) return E_INVALIDARG;
+            std::vector<DISPID> named;
+            std::vector<VARIANT> vargs;
+            if (cNamed) {
+                size_t nb = 0;
+                if ((size_t)cNamed > named.max_size() || !tt::checked_mul((size_t)cNamed, sizeof(DISPID), &nb) || !tt::try_alloc_probe(nb))
+                    return E_OUTOFMEMORY;
+                named.resize(cNamed);
+            }
+            for (UINT i = 0; i < cNamed && r.ok; i++) named[i] = (DISPID)r.u32();
+            if (cArgs) {
+                size_t vb = 0;
+                if ((size_t)cArgs > vargs.max_size() || !tt::checked_mul((size_t)cArgs, sizeof(VARIANT), &vb) || !tt::try_alloc_probe(vb))
+                    return E_OUTOFMEMORY;
+                vargs.resize(cArgs);
+            }
+            for (UINT i = 0; i < cArgs; i++) tt_VariantInit(&vargs[i]);
+            struct ClearArgs { std::vector<VARIANT> &v; ~ClearArgs() { for (auto &x : v) tt_VariantClear(&x); } } ca{ vargs };
+            for (UINT i = 0; i < cArgs && r.ok; i++) r.variant(vargs[i]);
+            if (!r.ok) return E_INVALIDARG;
+            DISPPARAMS dp{ cArgs ? vargs.data() : nullptr, cNamed ? named.data() : nullptr, cArgs, cNamed };
+            VARIANT res{}; tt_VariantInit(&res);
+            EXCEPINFO ei{};
+            UINT ae = 0;
+            struct A { IDispatch *d; DISPID id; GUID g; LCID l; WORD fl; DISPPARAMS *dp; VARIANT *res; EXCEPINFO *ei; UINT *ae; HRESULT hr; }
+                a{ disp, dispId, giid, lcid, wFlags, &dp, want_res ? &res : nullptr, want_ei ? &ei : nullptr, want_ae ? &ae : nullptr, S_OK };
+            DWORD code = 0;
+            bool ok;
+            { tt::AppCall app; ok = tt_seh_guard([](void *p) { auto *x = (A *)p; x->hr = x->d->Invoke(x->id, x->g, x->l, x->fl, x->dp, x->res, x->ei, x->ae); }, &a, nullptr, nullptr, &code); }
+            if (!ok) {
+                tt_VariantClear(&res);
+                tt_SysFreeString(ei.bstrSource); tt_SysFreeString(ei.bstrDescription); tt_SysFreeString(ei.bstrHelpFile);
+                return RPC_E_SERVERFAULT_OA;
+            }
+            w.u8(want_res ? 1 : 0);
+            if (want_res) w.variant(res);
+            tt_VariantClear(&res);
+            w.u8(want_ei ? 1 : 0);
+            if (want_ei) {
+                if (ei.pfnDeferredFillIn && tt_code_callable((void *)ei.pfnDeferredFillIn)) { tt::AppCall app; ei.pfnDeferredFillIn(&ei); }
+                w.u16(ei.wCode); w.bstr(ei.bstrSource); w.bstr(ei.bstrDescription); w.bstr(ei.bstrHelpFile);
+                w.u32(ei.dwHelpContext); w.u32((uint32_t)ei.scode);
+            }
+            tt_SysFreeString(ei.bstrSource); tt_SysFreeString(ei.bstrDescription); tt_SysFreeString(ei.bstrHelpFile);
+            w.u8(want_ae ? 1 : 0);
+            if (want_ae) w.u32(ae);
+            w.u32((uint32_t)a.hr);
+            return send_reply(msg, ch, w);
+        }
+        return E_NOTIMPL;
+    }
+
 public:
-    explicit PSOAStubBuffer(const GUID &iid) : iid_(iid) {}
+    explicit PSOAStubBuffer(const GUID &iid, PsoaIfaceInfo &&info) : iid_(iid), info_(std::move(info)) {}
     ~PSOAStubBuffer()
     {
         Disconnect();
@@ -3236,7 +4432,109 @@ public:
         pthread_mutex_unlock(&mu_);
         if (old) old->release();
     }
-    HRESULT WINAPI Invoke(void *, tt::IUnknown *) override { return E_NOTIMPL; }
+    HRESULT WINAPI Invoke(void *msg_raw, tt::IUnknown *chan_raw) override
+    {
+        if (!msg_raw || !chan_raw || !tt_mem_writable(msg_raw, sizeof(RPCOLEMESSAGE_oa))) return E_INVALIDARG;
+        if (!tt_probe_com_slots(chan_raw, { 0, 1, 2 }, false)) return E_INVALIDARG;
+        auto *msg = static_cast<RPCOLEMESSAGE_oa *>(msg_raw);
+        if (msg->cbBuffer && (!msg->Buffer || !tt_mem_readable(msg->Buffer, msg->cbBuffer))) return E_INVALIDARG;
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
+        tt::ComBoxNode<tt::IUnknown> *keep = nullptr;
+        {
+            tt::ScopedLock l(mu_);
+            keep = server_;
+            if (keep) keep->pin();
+        }
+        if (!keep || !keep->ptr) return RPC_E_DISCONNECTED_OA;
+        refs.hold(keep, release_box);
+        void *ch_qi = nullptr;
+        GUID chiid = IID_IRpcChannelBuffer_oa;
+        HRESULT hr;
+        { tt::AppCall app; hr = chan_raw->QueryInterface(chiid, &ch_qi); }
+        IRpcChannelBuffer_oa *ch = (hr >= 0 && ch_qi) ? static_cast<IRpcChannelBuffer_oa *>(ch_qi)
+                                                      : static_cast<IRpcChannelBuffer_oa *>(chan_raw);
+        if (hr >= 0 && ch_qi) refs.hold(ch);
+        if (!tt_probe_com_slots(ch, { 3 }, true)) return E_INVALIDARG;
+
+        if (info_.is_dispatch_based && msg->iMethod >= 3 && msg->iMethod <= 6)
+            return invoke_dispatch_stub(keep->ptr, msg, ch);
+
+        const PsoaMethod *pm = nullptr;
+        for (const auto &m : info_.methods) if (m.slot == msg->iMethod) { pm = &m; break; }
+        if (!pm) return E_NOTIMPL;
+        if (!tt_probe_com_slots(keep->ptr, { pm->slot }, true)) return E_NOINTERFACE;
+        void *fn_ptr = (*reinterpret_cast<void *const *const *>(keep->ptr))[pm->slot];
+        if (!tt_code_callable(fn_ptr)) return E_FAIL;
+
+        PsoaRd r(msg->Buffer, msg->cbBuffer);
+        struct ParamStore { uint8_t buf[32] = {}; bool present = false; bool allocated = false; };
+        std::vector<ParamStore> pstore(pm->params.size());
+        struct StoreClean {
+            const std::vector<PsoaParam> &params;
+            std::vector<ParamStore> &st;
+            ~StoreClean() {
+                for (size_t i = 0; i < params.size(); i++)
+                    if (st[i].allocated) psoa_free_val(params[i].vt, st[i].buf);
+            }
+        } sc{ pm->params, pstore };
+
+        std::vector<uintptr_t> slots;
+        slots.push_back(reinterpret_cast<uintptr_t>(keep->ptr));
+        for (size_t i = 0; i < pm->params.size() && r.ok; i++) {
+            const PsoaParam &pp = pm->params[i];
+            if (pp.is_ptr) {
+                uint8_t pres = r.u8();
+                pstore[i].present = (pres != 0);
+                if (pres && pp.is_in) {
+                    psoa_unmarshal_val(r, pp.vt, pp.iface_iid, pstore[i].buf);
+                    if (r.ok) pstore[i].allocated = true;
+                }
+                slots.push_back(pres ? reinterpret_cast<uintptr_t>(pstore[i].buf) : 0);
+            } else {
+                if (pp.is_in) {
+                    psoa_unmarshal_val(r, pp.vt, pp.iface_iid, pstore[i].buf);
+                    if (r.ok) pstore[i].allocated = true;
+                }
+                if (TT_64) {
+                    if (pp.vt == VT_VARIANT || pp.vt == VT_DECIMAL) {
+                        slots.push_back(reinterpret_cast<uintptr_t>(pstore[i].buf));
+                    } else {
+                        uintptr_t v = 0;
+                        memcpy(&v, pstore[i].buf, std::min<size_t>(psoa_vt_pointee_size(pp.vt), sizeof v));
+                        slots.push_back(v);
+                    }
+                } else {
+                    uint32_t sb = psoa_vt_stack_bytes(pp.vt, false);
+                    for (uint32_t k = 0; k < sb; k += 4) {
+                        uintptr_t v = 0;
+                        memcpy(&v, pstore[i].buf + k, 4);
+                        slots.push_back(v);
+                    }
+                }
+            }
+        }
+        if (!r.ok) return E_INVALIDARG;
+
+        struct InvArg { void *fn; const uintptr_t *sl; size_t n; uintptr_t ret; } ia{ fn_ptr, slots.data(), slots.size(), 0 };
+        DWORD code = 0;
+        bool ok;
+        { tt::AppCall app; ok = tt_seh_guard([](void *p) { auto *a = (InvArg *)p; a->ret = tt_orpc_invoke(a->fn, a->sl, a->n); }, &ia, nullptr, nullptr, &code); }
+        for (size_t i = 0; i < pm->params.size(); i++)
+            if (pm->params[i].is_ptr && pm->params[i].is_out && pstore[i].present) pstore[i].allocated = true;
+        if (!ok) return RPC_E_SERVERFAULT_OA;
+
+        PsoaWr w;
+        for (size_t i = 0; i < pm->params.size() && w.ok; i++) {
+            const PsoaParam &pp = pm->params[i];
+            if (!pp.is_out || !pp.is_ptr) continue;
+            w.u8(pstore[i].present ? 1 : 0);
+            if (pstore[i].present) psoa_marshal_val(w, pp.vt, pp.iface_iid, pstore[i].buf);
+        }
+        w.u64((uint64_t)(int64_t)(intptr_t)ia.ret);
+        return send_reply(msg, ch, w);
+    }
     IRpcStubBuffer_oa *WINAPI IsIIDSupported(const GUID &iid) override
     {
         const GUID *p = tt_refiid_ptr(iid);
@@ -3282,14 +4580,38 @@ public:
     {
         return qi(iid, out, { &IID_IPSFactoryBuffer_oa });
     }
-    HRESULT WINAPI CreateProxy(tt::IUnknown *, const GUID &iid, void **proxy, void **ppv) override
+    HRESULT WINAPI CreateProxy(tt::IUnknown *outer, const GUID &iid, void **proxy, void **ppv) override
     {
-        if (proxy && tt_mem_writable(proxy, sizeof(void *))) *proxy = nullptr;
-        if (ppv && tt_mem_writable(ppv, sizeof(void *))) *ppv = nullptr;
+        if (!proxy || !ppv || !tt_mem_writable(proxy, sizeof(void *)) || !tt_mem_writable(ppv, sizeof(void *)))
+            return E_POINTER;
+        *proxy = nullptr;
+        *ppv = nullptr;
         const GUID *p = tt_refiid_ptr(iid);
         if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_INVALIDARG;
-        HRESULT hr = psoa_verify_interface(*p);
-        return hr < 0 ? hr : E_NOTIMPL;
+        GUID g{};
+        memcpy(&g, p, sizeof g);
+        if (outer && !tt_probe_com_slots(outer, { 0, 1, 2 }, false)) return E_INVALIDARG;
+        PsoaIfaceInfo info;
+        HRESULT hr = psoa_build_info(g, info);
+        if (hr < 0) return hr;
+        auto *pb = new (std::nothrow) PSOAProxyBuffer(std::move(info), outer);
+        if (!pb) return E_OUTOFMEMORY;
+        if (outer) {
+            tt::UnwindUndo pb_u(pb, [](void *x) { static_cast<PSOAProxyBuffer *>(x)->Release(); });
+            { tt::AppCall app; outer->AddRef(); }
+            pb_u.end();
+        } else {
+            pb->AddRef();
+        }
+        if (!tt_poke(proxy, static_cast<void *>(static_cast<IRpcProxyBuffer_oa *>(pb))) ||
+            !tt_poke(ppv, static_cast<void *>(&pb->itf_sub))) {
+            tt_poke(proxy, static_cast<void *>(nullptr));
+            if (outer) { tt::AppCall app; tt::com_release_safe(outer); }
+            else pb->Release();
+            pb->Release();
+            return E_POINTER;
+        }
+        return S_OK;
     }
     HRESULT WINAPI CreateStub(const GUID &iid, tt::IUnknown *server, void **stub) override
     {
@@ -3299,9 +4621,10 @@ public:
         if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_INVALIDARG;
         GUID g{};
         memcpy(&g, p, sizeof g);
-        HRESULT hr = psoa_verify_interface(g);
+        PsoaIfaceInfo info;
+        HRESULT hr = psoa_build_info(g, info);
         if (hr < 0) return hr;
-        auto *sb = new (std::nothrow) PSOAStubBuffer(g);
+        auto *sb = new (std::nothrow) PSOAStubBuffer(g, std::move(info));
         if (!sb) return E_OUTOFMEMORY;
         tt::UnwindUndo sb_u(sb, [](void *x) { static_cast<PSOAStubBuffer *>(x)->Release(); });
         if (server) {
