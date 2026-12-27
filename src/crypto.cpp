@@ -572,7 +572,7 @@ static WINAPI BOOL tt_CryptGenRandom(ULONG_PTR h, DWORD n, BYTE *buf)
 {
     auto p = as_prov(h);
     if (!p) return fail(ERROR_INVALID_PARAMETER);
-    if (n && (!buf || !tt_mem_writable(buf, n))) return fail(ERROR_INVALID_PARAMETER);
+    if (!buf || (n && !tt_mem_writable(buf, n))) return fail(ERROR_INVALID_PARAMETER);
     if (!tt_getrandom_full(buf, n)) return fail(0x80090020u /* NTE_FAIL */);
     return TRUE;
 }

@@ -512,7 +512,11 @@ static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *o
         if (r.s->family == AF_INET || r.s->family == AF_INET6) udp_recverr(r.fd, r.s->family, on);
         return done(0, true);
     }
-    case 0x9800000F: case 0x98000010: case 0x98000011: case 0x98000018:   /* UDP_NETRESET, LOOPBACK_FAST_PATH, TCP_INITIAL_RTO, SET_PRIORITY_HINT */
+    case 0x98000010:   /* SIO_LOOPBACK_FAST_PATH: TCP only, takes a 4-byte int/BOOL */
+        if (r.s->type != SOCK_STREAM) return keep_fail(WSAEOPNOTSUPP);
+        if (!in || inl < sizeof(int) || !user_readable(in, sizeof(int))) return keep_fail(WSAEFAULT);
+        return done(0);
+    case 0x9800000F: case 0x98000011: case 0x98000018:   /* UDP_NETRESET, TCP_INITIAL_RTO, SET_PRIORITY_HINT */
     case 0x28000002:   /* SIO_ENABLE_CIRCULAR_QUEUEING */
         return done(0);
     case 0x48000005: {   /* SIO_GET_BROADCAST_ADDRESS: the limited broadcast address */
@@ -1085,6 +1089,7 @@ WINAPI int tt_ws2::tt_WSADuplicateSocketW(SOCKET h, DWORD pid, WSAPROTOCOL_INFOW
         set_wsa(WSAEFAULT);
         return SOCKET_ERROR;
     }
+    set_wsa(0);
     return 0;
 }
 

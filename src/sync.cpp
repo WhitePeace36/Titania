@@ -7154,12 +7154,13 @@ TT_COLD_FN static uintptr_t init_once_slow(uintptr_t a, uintptr_t)   /* not done
 /* (no stack protector: its check would be a call; the struct is only read by the callee) */
 __attribute__((no_stack_protector)) static WINAPI BOOL tt_InitOnceExecuteOnce(INIT_ONCE *once, init_once_fn fn, void *param, void **ctx)
 {
-    if (__builtin_expect(!once || !fn, 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (__builtin_expect(!once, 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     uintptr_t v = __atomic_load_n((uintptr_t *)&once->Ptr, __ATOMIC_ACQUIRE);
     if ((v & 3) == 2) {   /* done: the common case, a leaf (TT_COLD_CALL) */
         if (ctx) *ctx = (void *)(v & ~(uintptr_t)3);
         return TRUE;
     }
+    if (__builtin_expect(!fn, 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     init_once_call c = { once, fn, param, ctx };
     return (BOOL)TT_COLD_CALL(init_once_slow, &c, 0);
 }

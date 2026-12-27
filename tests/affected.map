@@ -16803,3 +16803,12 @@ src/util/peek_len.h                ^test_golden_reds_p0_1440\b
 src/file_lock.cpp                  ^test_golden_reds_p0_1440\b
 src/msvcrt_printf.cpp              ^test_golden_reds_p0_1440\b
 tests/test_golden_reds_p0_1440.c   ^test_golden_reds_p0_1440\b
+# test_s122_net_cry_1440: Sweep-122 Wave A (S122-OPEN-1/2/13/14/18/19/27)
+src/ws2_32_ext.cpp                   ^test_s122_net_cry_1440\b
+src/ws2_32_sock.cpp                  ^test_s122_net_cry_1440\b
+src/ws2_32_dns.cpp                   ^test_s122_net_cry_1440\b
+src/crypto.cpp                       ^test_s122_net_cry_1440\b
+src/crypto_cng.inc                   ^test_s122_net_cry_1440\b
+src/crypt_asn1.cpp                   ^test_s122_net_cry_1440\b
+src/sync.cpp                         ^test_s122_net_cry_1440\b
+tests/test_s122_net_cry_1440.c       ^test_s122_net_cry_1440\b

@@ -1556,6 +1556,7 @@ static WINAPI int tt_WSAAddressToStringW(const void *sa, DWORD len, void *info, 
     if (!user_writable(out, (size_t)need * sizeof(WCHAR))) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     for (DWORD i = 0; i < need; i++) out[i] = (WCHAR)(unsigned char)buf[i];
     *outlen = need;
+    set_wsa(0);
     return 0;
 }
 static WINAPI int tt_WSAAddressToStringA(const void *sa, DWORD len, void *info, char *out, DWORD *outlen)
@@ -1571,6 +1572,7 @@ static WINAPI int tt_WSAAddressToStringA(const void *sa, DWORD len, void *info, 
     if (!user_writable(out, need)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     memcpy(out, buf, need);
     *outlen = need;
+    set_wsa(0);
     return 0;
 }
 /* RtlIpv4StringToAddressExA (not strict) / RtlIpv6StringToAddressExA, as on Windows: the sockaddr is

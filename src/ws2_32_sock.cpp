@@ -83,6 +83,7 @@ static WINAPI SOCKET tt_WSASocketW(int af, int type, int proto, WSAPROTOCOL_INFO
             info->dwProviderReserved = 0;
         wsa_handle_register(h);
         if (r.s->type == SOCK_DGRAM && unbound(r.s, r.fd)) dup_unbound_mark(h);
+        wsa_ok(0);
         return h;
     }
     if (info) { if (af == -1 || !af) af = info->iAddressFamily; if (type == -1 || !type) type = info->iSocketType; if (proto == -1 || !proto) proto = info->iProtocol; }

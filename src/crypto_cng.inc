@@ -643,9 +643,9 @@ static NTSTATUS_ hash_update(cng_hash *x, const BYTE *in, ULONG n)
 }
 static WINAPI NTSTATUS_ tt_BCryptHashData(void *h, BYTE *in, ULONG n, ULONG flags)
 {
-    (void)flags;
     ref<cng_hash> x(hash_get(h));
     if (!x) return ST_INVALID_HANDLE;
+    if (flags) return ST_INVALID_PARAMETER;
     obj_lock l(x.get());
     return hash_update(x.get(), in, n);
 }
@@ -666,9 +666,9 @@ static NTSTATUS_ hash_finish(cng_hash *x, BYTE *out, ULONG cb)
 }
 static WINAPI NTSTATUS_ tt_BCryptFinishHash(void *h, BYTE *out, ULONG cb, ULONG flags)
 {
-    (void)flags;
     ref<cng_hash> x(hash_get(h));
     if (!x) return ST_INVALID_HANDLE;
+    if (flags) return ST_INVALID_PARAMETER;
     obj_lock l(x.get());
     return hash_finish(x.get(), out, cb);
 }
@@ -676,9 +676,9 @@ static WINAPI NTSTATUS_ tt_BCryptFinishHash(void *h, BYTE *out, ULONG cb, ULONG 
 static WINAPI NTSTATUS_ tt_BCryptDestroyHash(void *h) { return obj_destroy<cng_hash>(h, MAGIC_HASH) ? ST_OK : ST_INVALID_PARAMETER; }
 static WINAPI NTSTATUS_ tt_BCryptDuplicateHash(void *h, void **out, BYTE *obj, ULONG cbobj, ULONG flags)
 {
-    (void)flags;
     ref<cng_hash> x(hash_get(h));
     if (!x) return ST_INVALID_HANDLE;
+    if (flags) return ST_INVALID_PARAMETER;
     if (!out || !tt_mem_writable(out, sizeof(void *))) return ST_INVALID_PARAMETER;
     if (obj && cbobj < x->d->object_len) return ST_BUFFER_TOO_SMALL;
     obj_lock l(x.get());

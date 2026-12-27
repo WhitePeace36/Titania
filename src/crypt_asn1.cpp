@@ -3314,7 +3314,10 @@ static WINAPI BOOL tt_CertStrToNameA(DWORD enc, const char *x500, DWORD type, vo
     (void)res;
     if (err && !tt_mem_writable(err, sizeof(*err))) return fail(ERROR_INVALID_PARAMETER);
     if (err) *err = nullptr;
-    if (!x500) return fail(ERROR_INVALID_PARAMETER);
+    if (!x500) {
+        if (len && tt_mem_writable(len, sizeof(*len))) *len = 0;
+        return FALSE;
+    }
     size_t an = 0;
     if (!tt_peek_len(x500, &an)) return fail(E_ACCESS_VIOLATION);
     if (an > (size_t)INT_MAX) return fail(ERROR_NOT_ENOUGH_MEMORY);
