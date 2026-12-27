@@ -588,7 +588,7 @@ TT_GUID(IID_IDXGIFactory1, 0x770aae78, 0xf26f, 0x4dba, 0xa8, 0x29, 0x25, 0x3c, 0
 /* live-instance registry: validates guest-supplied COM pointers without calling guest QI */
 enum class DCompKind : uint8_t {
     None = 0, SwapChain, Animation, Xform, EffectGroup, RectClip,
-    Surface, SurfaceFactory, SurfaceHandle, FilterEffect, Visual, Target
+    Surface, SurfaceFactory, SurfaceHandle, HwndSurface, FilterEffect, Visual, Target
 };
 struct DCompLiveEntry {
     void *obj;
@@ -1926,6 +1926,7 @@ HRESULT core_surface_factory(Core *c, tt::IUnknown *dev, void **out);
 HRESULT core_clip(Core *c, IDCompRectClip **out);
 HRESULT core_target(Core *c, HWND h, BOOL topmost, IDCompTarget **out);
 HRESULT core_surface_from_handle(Core *c, HANDLE h, tt::IUnknown **out);
+HRESULT core_surface_from_hwnd(Core *c, HWND h, tt::IUnknown **out);
 enum XKind { X_TRANSLATE, X_SCALE, X_ROTATE, X_SKEW, X_MATRIX, X_GROUP };
 enum FilterKind {
     F_GAUSSIAN_BLUR, F_BRIGHTNESS, F_COLOR_MATRIX, F_SHADOW,
@@ -1939,12 +1940,6 @@ HRESULT core_effect_group(Core *c, void **out);
 HRESULT core_filter_effect(Core *c, FilterKind kind, void **out);
 HRESULT core_xform(Core *c, XKind kind, bool d3, void **out);
 HRESULT core_xform_group(Core *c, tt::IUnknown **in, UINT n, bool d3, void **out);
-HRESULT nimpl(void **out)
-{
-    if (out && !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
-    if (out) *out = NULL;
-    return E_NOTIMPL;
-}
 
 #define TT_DEV2_COMMON \
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&core->refs, 1, __ATOMIC_ACQ_REL); } \
@@ -1977,7 +1972,7 @@ struct DeviceDesktop final : IDCompDesktopDevice {
     HRESULT WINAPI CreateSurfaceFactory(tt::IUnknown *dev, void **out) override { return core_surface_factory(core, dev, out); }
     HRESULT WINAPI CreateTargetForHwnd(HWND h, BOOL top, IDCompTarget **out) override { return core_target(core, h, top, out); }
     HRESULT WINAPI CreateSurfaceFromHandle(HANDLE h, tt::IUnknown **out) override { return core_surface_from_handle(core, h, out); }
-    HRESULT WINAPI CreateSurfaceFromHwnd(HWND, tt::IUnknown **out) override { return nimpl((void **)out); }
+    HRESULT WINAPI CreateSurfaceFromHwnd(HWND h, tt::IUnknown **out) override { return core_surface_from_hwnd(core, h, out); }
 };
 struct DeviceV3 final : IDCompDevice3 {
     Core *core;
@@ -2004,7 +1999,7 @@ struct DeviceV1 final : IDCompDevice1 {
     HRESULT WINAPI CreateVisual(IDCompVisual **out) override { return core_visual(core, out); }
     HRESULT WINAPI CreateTargetForHwnd(HWND h, BOOL top, IDCompTarget **out) override { return core_target(core, h, top, out); }
     HRESULT WINAPI CreateSurfaceFromHandle(HANDLE h, tt::IUnknown **out) override { return core_surface_from_handle(core, h, out); }
-    HRESULT WINAPI CreateSurfaceFromHwnd(HWND, tt::IUnknown **out) override { return nimpl((void **)out); }
+    HRESULT WINAPI CreateSurfaceFromHwnd(HWND h, tt::IUnknown **out) override { return core_surface_from_hwnd(core, h, out); }
     HRESULT WINAPI CheckDeviceState(BOOL *valid) override
     {
         if (!valid || !tt_mem_writable(valid, sizeof(*valid))) return E_INVALIDARG;
@@ -2777,11 +2772,23 @@ Surface *as_surface_ref(tt::IUnknown *p, Core *owner)
     if (s && s->core != owner) { s->Release(); return NULL; }
     return s;
 }
+struct HwndSurfaceContent final : Obj<tt::IUnknown, DCompKind::HwndSurface> {
+    HWND hwnd = NULL;
+    HwndSurfaceContent(Core *c, HWND h) : Obj(c), hwnd(h) {}
+    void destroy() override { delete this; }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return answer(iid, out, {}); }
+};
 SurfaceHandleContent *as_surface_handle_ref(tt::IUnknown *p, Core *owner)
 {
     SurfaceHandleContent *hc = static_cast<SurfaceHandleContent *>(dcomp_live_ref<tt::IUnknown>(p, DCompKind::SurfaceHandle));
     if (hc && hc->core != owner) { hc->Release(); return NULL; }
     return hc;
+}
+HwndSurfaceContent *as_hwnd_surface_ref(tt::IUnknown *p, Core *owner)
+{
+    HwndSurfaceContent *hs = static_cast<HwndSurfaceContent *>(dcomp_live_ref<tt::IUnknown>(p, DCompKind::HwndSurface));
+    if (hs && hs->core != owner) { hs->Release(); return NULL; }
+    return hs;
 }
 
 #include "dcomp_effects.inc"
@@ -2798,6 +2805,8 @@ struct Visual final : Obj<IDCompVisual, DCompKind::Visual> {
     tt::IUnknown *content = NULL; bool content_sc = false, content_handle = false;   /* a composition swapchain, surface, or surface handle */
     Visual *parent = NULL;
     std::vector<Visual *> kids;   /* bottom to top; each holds a reference */
+    Visual *transform_parent = NULL;          /* non-owning; cleared on destroy */
+    std::vector<Visual *> transform_kids;     /* non-owning backlinks for destroy cleanup */
     Target *target = NULL;        /* the root of this target */
     bool visible = true;
     using Obj::Obj;
@@ -2826,7 +2835,7 @@ struct Visual final : Obj<IDCompVisual, DCompKind::Visual> {
         if (old) old->self->Release();
         return S_OK;
     }
-    HRESULT WINAPI SetTransformParent(IDCompVisual *) override { return S_OK; }
+    HRESULT WINAPI SetTransformParent(IDCompVisual *v) override;
     HRESULT WINAPI SetEffect(tt::IUnknown *e) override
     {
         EffectGroup *g = e ? as_effect_group_ref(e, core) : NULL;
@@ -2904,6 +2913,7 @@ struct Cut { Hom inv; float v[12]; };   /* a clip the target's pixel grid cannot
 constexpr int max_cuts = 4;   /* such clips on one visual (gen/gen_dcomp_shaders.py); further ones count as their bounds */
 struct Node {
     int parent;                  /* its index, -1: the root */
+    int transform_parent;        /* override index for transform inheritance, -1: use parent */
     Hom m; bool turned;          /* the visual's space to its parent's; turned: it shows its back there */
     bool multiply, hide_back;    /* DCOMPOSITION_OPACITY_MODE_MULTIPLY, DCOMPOSITION_BACKFACE_VISIBILITY_HIDDEN */
     bool visible, has_clip; float clip[12];   /* as RectClip::v */
@@ -3071,6 +3081,13 @@ void Visual::destroy()
         Lock l;
         k.swap(kids);
         for (Visual *x : k) x->parent = NULL;
+        if (transform_parent) {
+            auto &tk = transform_parent->transform_kids;
+            tk.erase(std::remove(tk.begin(), tk.end(), this), tk.end());
+            transform_parent = NULL;
+        }
+        for (Visual *x : transform_kids) x->transform_parent = NULL;
+        transform_kids.clear();
     }
     for (Visual *x : k) x->Release();
     if (clipobj) clipobj->Release();
@@ -3102,6 +3119,9 @@ HRESULT WINAPI Visual::SetContent(tt::IUnknown *c)
         } else if (SurfaceHandleContent *hc = as_surface_handle_ref(c, core)) {
             nc = static_cast<tt::IUnknown *>(hc);
             sh = true;
+        } else if (HwndSurfaceContent *hs = as_hwnd_surface_ref(c, core)) {
+            nc = static_cast<tt::IUnknown *>(hs);
+            sh = true;
         } else if (SwapChain *sw = as_swapchain_ref(c)) {
             nc = static_cast<IDXGISwapChain4_ *>(sw);
             sc = true;
@@ -3126,6 +3146,39 @@ HRESULT WINAPI Visual::SetContent(tt::IUnknown *c)
     return S_OK;
 }
 bool is_ancestor(Visual *a, Visual *v) { for (int d = 0; v && d < 4096; d++, v = v->parent) if (v == a) return true; return false; }
+bool is_xform_ancestor(Visual *a, Visual *v)
+{
+    for (int d = 0; v && d < 4096; d++) {
+        if (v == a) return true;
+        v = v->transform_parent ? v->transform_parent : v->parent;
+    }
+    return false;
+}
+HRESULT WINAPI Visual::SetTransformParent(IDCompVisual *v)
+{
+    Visual *tp = v ? as_visual_ref(v) : NULL;
+    if (v && (!tp || tp->core != core)) {
+        if (tp) tp->Release();
+        return E_INVALIDARG;
+    }
+    bool ok = true;
+    {
+        Lock l;
+        if (tp && (tp == this || is_xform_ancestor(this, tp))) {
+            ok = false;
+        } else if (tp != transform_parent) {
+            if (transform_parent) {
+                auto &tk = transform_parent->transform_kids;
+                tk.erase(std::remove(tk.begin(), tk.end(), this), tk.end());
+            }
+            transform_parent = tp;
+            if (tp) tp->transform_kids.push_back(this);
+            touch();
+        }
+    }
+    if (tp) tp->Release();
+    return ok ? S_OK : E_INVALIDARG;
+}
 HRESULT WINAPI Visual::AddVisual(IDCompVisual *v, BOOL above, IDCompVisual *refv)
 {
     Visual *nv = as_visual_ref(v), *rv = refv ? as_visual_ref(refv) : NULL;
@@ -3137,7 +3190,7 @@ HRESULT WINAPI Visual::AddVisual(IDCompVisual *v, BOOL above, IDCompVisual *refv
     bool ok = false;
     {
         Lock l; touch();
-        if ((!rv || rv->parent == this) && !nv->parent && !nv->target && !is_ancestor(nv, this)) {   /* not already in a tree, nor a loop */
+        if ((!rv || rv->parent == this) && !nv->parent && !nv->target && !is_ancestor(nv, this) && !is_xform_ancestor(nv, this)) {   /* not already in a tree, nor a loop */
             size_t at;
             /* with no reference: FALSE puts it on top of its siblings, TRUE at the bottom (as documented) */
             if (!rv) at = above ? 0 : kids.size();
@@ -3236,13 +3289,15 @@ void sample(const Scene &s, Node &n, const Source &o, int64_t t)
     for (int i = 0; i < 12; i++) n.clip[i] = i < 4 ? std::max(-8388608.0f, std::min(8388608.0f, o.clip[i].at(t))) : std::max(0.0f, o.clip[i].at(t));   /* (FLT_MAX as "no limit" would overflow) */
 }
 /* the tree under v as it is now (under the lock); id: this snapshot's number (Xform) */
-void snapshot(Scene &s, Visual *v, int parent, uint64_t id, Begin &begin, int depth)
+void snapshot(Scene &s, Visual *v, int parent, uint64_t id, Begin &begin, int depth,
+              std::vector<Visual *> &vis_order)
 {
     if (depth > 256) return;
     Node n = {};
     Source o = {};
     o.node = (int)s.nodes.size();
     n.parent = parent;
+    n.transform_parent = -1;
     n.visible = v->visible;
     n.has_clip = v->has_clip || v->clipobj;
     n.content = v->content; n.content_sc = v->content_sc; n.content_handle = v->content_handle;
@@ -3274,7 +3329,18 @@ void snapshot(Scene &s, Visual *v, int parent, uint64_t id, Begin &begin, int de
     if (moves) { s.sources.push_back(o); s.next = begin.get(); }
     else sample(s, n, o, 0);
     s.nodes.push_back(n);
-    for (Visual *k : v->kids) snapshot(s, k, o.node, id, begin, depth + 1);
+    vis_order.push_back(v);
+    for (Visual *k : v->kids) snapshot(s, k, o.node, id, begin, depth + 1, vis_order);
+}
+void resolve_transform_parents(Scene &s, const std::vector<Visual *> &vis_order)
+{
+    for (size_t i = 0; i < vis_order.size(); i++) {
+        Visual *tp = vis_order[i]->transform_parent;
+        if (!tp) continue;
+        for (size_t j = 0; j < vis_order.size(); j++) {
+            if (vis_order[j] == tp) { s.nodes[i].transform_parent = (int)j; break; }
+        }
+    }
 }
 /* n's clip: its bounds in the target, and as a Cut if it is not just that (round corners, a rotated visual) */
 void place_clip(Scene &s, Node &n)
@@ -3304,13 +3370,41 @@ void place_clip(Scene &s, Node &n)
 void place(Scene &s)
 {
     s.cuts.clear(); s.layers.clear();
+    const size_t N = s.nodes.size();
+    /* Resolve global transform n.g / n.back honoring transform_parent overrides in arbitrary DAG order */
+    std::vector<uint8_t> state(N, 0); /* 0=unvisited, 1=visiting, 2=done */
+    std::vector<size_t> stk;
+    for (size_t i = 0; i < N; i++) {
+        if (state[i] == 2) continue;
+        stk.clear();
+        size_t cur = i;
+        while (state[cur] == 0) {
+            state[cur] = 1;
+            stk.push_back(cur);
+            int tp = s.nodes[cur].transform_parent >= 0 ? s.nodes[cur].transform_parent : s.nodes[cur].parent;
+            if (tp < 0 || (size_t)tp >= N) break;
+            cur = (size_t)tp;
+        }
+        for (size_t k = stk.size(); k-- > 0;) {
+            size_t idx = stk[k];
+            Node &n = s.nodes[idx];
+            int tp = n.transform_parent >= 0 ? n.transform_parent : n.parent;
+            if (tp >= 0 && (size_t)tp < N && state[(size_t)tp] == 2) {
+                const Node &t = s.nodes[(size_t)tp];
+                n.g = then(n.m, t.g);
+                n.back = t.back != n.turned;
+            } else {
+                n.g = n.m;
+                n.back = n.turned;
+            }
+            state[idx] = 2;
+        }
+    }
     for (Node &n : s.nodes) {
         const Node *p = n.parent >= 0 ? &s.nodes[(size_t)n.parent] : NULL;
-        n.g = p ? then(n.m, p->g) : n.m;
         n.cut = p ? p->cut : everything;
         n.ncuts = p ? p->ncuts : 0;
         if (p) memcpy(n.cuts, p->cuts, sizeof n.cuts);
-        n.back = (p && p->back) != n.turned;
         n.layer = p ? p->layer : -1;
         n.alpha = n.visible ? (p ? p->alpha : 1.0f) * n.opacity : 0;
         int depth = n.layer >= 0 ? s.layers[(size_t)n.layer].depth + 1 : 0;
@@ -4304,7 +4398,12 @@ HRESULT core_commit(Core *c)
             if (t->core != c || t->scene_gen == c->gen) continue;
             Scene s;
             s.nodes.reserve(t->scene.nodes.size());
-            if (t->root) snapshot(s, t->root, -1, ++snapshots, begin, 0);
+            if (t->root) {
+                std::vector<Visual *> vis_order;
+                vis_order.reserve(t->scene.nodes.size());
+                snapshot(s, t->root, -1, ++snapshots, begin, 0, vis_order);
+                resolve_transform_parents(s, vis_order);
+            }
             if (s.next == never) place(s);
             else advance(s, s.next);
             if (!any) old0 = std::move(t->scene);
@@ -4427,6 +4526,21 @@ HRESULT core_surface_from_handle(Core *c, HANDLE h, tt::IUnknown **out)
     o.release();   /* ownership of the object reference transferred to hc */
     hc->publish();
     *out = hc;
+    return S_OK;
+}
+HRESULT core_surface_from_hwnd(Core *c, HWND h, tt::IUnknown **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
+    *out = NULL;
+    tt_window *w = tt_window_get(h);
+    if (!h || !w || w->destroyed) return h && tt_xwin_owner(h, NULL) ? E_ACCESSDENIED_ : E_INVALIDARG;
+    HwndSurfaceContent *hs = new (std::nothrow) HwndSurfaceContent(c, h);
+    if (!hs) return E_OUTOFMEMORY;
+    hs->publish();
+    if (!tt_poke(out, static_cast<tt::IUnknown *>(hs))) {
+        hs->Release();
+        return E_INVALIDARG;
+    }
     return S_OK;
 }
 

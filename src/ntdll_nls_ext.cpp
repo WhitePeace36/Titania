@@ -1519,8 +1519,91 @@ static WINAPI const WCHAR *tt_RtlGetNtSystemRoot(void)
 static WINAPI NTSTATUS tt_RtlReplaceSystemDirectoryInPath(UNICODE_STRING *path, USHORT machine, USHORT native_machine,
                                                          ULONG flags)
 {
-    (void)machine; (void)native_machine; (void)flags;
+    (void)flags;
+    NTSTATUS pst = ST_SUCCESS;
     if (!path) return ST_INVALID_PARAMETER;
+    UNICODE_STRING u{};
+    if (!tt_probe_read_val(path, &u, &pst)) return pst;
+    if (!tt_probe_write_range(path, sizeof u, &pst)) return pst;
+    if ((u.Length & 1u) || (u.MaximumLength & 1u) || u.Length > u.MaximumLength)
+        return ST_INVALID_PARAMETER;
+    if (!u.Length) return ST_SUCCESS;
+    if (!u.Buffer) return ST_INVALID_PARAMETER;
+    if (!tt_probe_read_range(u.Buffer, u.Length, &pst)) return pst;
+
+    size_t n = u.Length / 2u;
+    NlsScratch<WCHAR, 260> cur;
+    if (!cur.alloc(n)) return ST_NO_MEMORY;
+    memcpy(cur.ptr, u.Buffer, u.Length);
+
+    auto is_sep = [](WCHAR c) { return c == u'\\' || c == u'/'; };
+    auto ieq_at = [&](size_t pos, const WCHAR *lit, size_t len) -> bool {
+        if (pos + len > n) return false;
+        for (size_t i = 0; i < len; i++) {
+            WCHAR a = cur.ptr[pos + i], b = lit[i];
+            if (is_sep(a) && is_sep(b)) continue;
+            if (upcase_w(a) != upcase_w(b)) return false;
+        }
+        return true;
+    };
+
+    /* Match prefix before the system subdirectory:
+     *   \??\<SystemRoot>\   or \\?\<SystemRoot>\  or <SystemRoot>\  or \SystemRoot\ */
+    const WCHAR *sroot = tt_RtlGetNtSystemRoot();
+    size_t sr_len = 0;
+    while (sroot[sr_len] && sr_len < 260) sr_len++;
+    while (sr_len > 0 && is_sep(sroot[sr_len - 1])) sr_len--;
+
+    size_t dir_pos = (size_t)-1;
+    static const WCHAR kNtPref[] = { '\\','?','?','\\',0 };
+    static const WCHAR kDosPref[] = { '\\','\\','?','\\',0 };
+    static const WCHAR kSymRoot[] = { '\\','S','y','s','t','e','m','R','o','o','t',0 };
+    if (ieq_at(0, kSymRoot, 11) && n > 11 && is_sep(cur.ptr[11])) {
+        dir_pos = 12;
+    } else {
+        size_t base = 0;
+        if (ieq_at(0, kNtPref, 4) || ieq_at(0, kDosPref, 4)) base = 4;
+        if (sr_len > 0 && ieq_at(base, sroot, sr_len) && base + sr_len < n && is_sep(cur.ptr[base + sr_len]))
+            dir_pos = base + sr_len + 1;
+    }
+    if (dir_pos == (size_t)-1) return ST_SUCCESS;
+
+    /* Match existing system directory component (System32 / SysWOW64 / SysArm32) at component boundary */
+    static const WCHAR kSys32[] = { 'S','y','s','t','e','m','3','2',0 };
+    static const WCHAR kSysWow[] = { 'S','y','s','W','O','W','6','4',0 };
+    static const WCHAR kSysArm[] = { 'S','y','s','A','r','m','3','2',0 };
+    size_t old_len = 0;
+    if ((ieq_at(dir_pos, kSys32, 8) || ieq_at(dir_pos, kSysWow, 8) || ieq_at(dir_pos, kSysArm, 8)) &&
+        (dir_pos + 8 == n || is_sep(cur.ptr[dir_pos + 8]))) {
+        old_len = 8;
+    } else {
+        return ST_SUCCESS;
+    }
+
+    /* Choose replacement directory for (machine, native_machine) */
+    const WCHAR *rep = kSys32;
+    size_t rep_len = 8;
+    if (machine == 0x014Cu /* I386 */ && (native_machine == 0x8664u /* AMD64 */ || native_machine == 0xAA64u /* ARM64 */)) {
+        rep = kSysWow;
+    } else if (machine == 0x01C4u /* ARMNT */ && native_machine == 0xAA64u /* ARM64 */) {
+        rep = kSysArm;
+    }
+    if (old_len == rep_len && ieq_at(dir_pos, rep, rep_len)) return ST_SUCCESS;
+
+    size_t tail_len = n - (dir_pos + old_len);
+    size_t new_chars = dir_pos + rep_len + tail_len;
+    if (new_chars > 0x7FFFu) return ST_BUFFER_TOO_SMALL;
+    USHORT new_bytes = (USHORT)(new_chars * 2u);
+    if (new_bytes > u.MaximumLength) return ST_BUFFER_TOO_SMALL;
+    if (!tt_probe_write_range(u.Buffer, new_bytes, &pst)) return pst;
+
+    if (rep_len != old_len && tail_len)
+        memmove(u.Buffer + dir_pos + rep_len, cur.ptr + dir_pos + old_len, tail_len * sizeof(WCHAR));
+    memcpy(u.Buffer + dir_pos, rep, rep_len * sizeof(WCHAR));
+    if ((size_t)new_bytes + 2u <= u.MaximumLength && tt_probe_write_range(u.Buffer + new_chars, 2, &pst))
+        u.Buffer[new_chars] = 0;
+    u.Length = new_bytes;
+    memcpy(path, &u, sizeof u);
     return ST_SUCCESS;
 }
 

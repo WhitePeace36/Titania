@@ -21,6 +21,8 @@
  */
 #include "security_internal.h"
 #include "util/handle_rights.h"
+#include "util/try_alloc.h"
+#include <algorithm>
 #include <memory>
 #include <unordered_map>
 
@@ -957,14 +959,439 @@ static WINAPI NTSTATUS_S tt_RtlAddAccessFilterAce(ACL_ *acl, ULONG ace_rev, ULON
     return append_typed_ace(acl, ace_rev, ace_flags, mask, sid, ace_type ? ace_type : 0x15, cond, cond_len);
 }
 
-static WINAPI NTSTATUS_S tt_RtlAddResourceAttributeAce(ACL_ *acl, ULONG ace_rev, ULONG ace_flags,
-                                                       DWORD mask, const void *sid, const void *attrs, ULONG *ret_len)
+/* ---- Claim / Resource Security Attribute serialization helpers ---- */
+struct CLAIM_ATTR_V1_S {
+    const WCHAR *Name;
+    USHORT ValueType;
+    USHORT Reserved;
+    ULONG Flags;
+    ULONG ValueCount;
+    const void *Values;
+};
+static_assert(sizeof(CLAIM_ATTR_V1_S) == (TT_64 ? 32 : 20), "CLAIM_SECURITY_ATTRIBUTE_V1 ABI size");
+
+struct TOK_SEC_ATTR_V1_S {
+    UNICODE_STRING Name;
+    USHORT ValueType;
+    USHORT Reserved;
+    ULONG Flags;
+    ULONG ValueCount;
+    const void *Values;
+};
+static_assert(sizeof(TOK_SEC_ATTR_V1_S) == (TT_64 ? 40 : 24), "TOKEN_SECURITY_ATTRIBUTE_V1 ABI size");
+
+struct CLAIM_FQBN_V1_S {
+    alignas(8) uint64_t Version;
+    const WCHAR *Name;
+};
+static_assert(sizeof(CLAIM_FQBN_V1_S) == 16, "CLAIM_SECURITY_ATTRIBUTE_FQBN_VALUE ABI size");
+struct TOK_FQBN_V1_S {
+    alignas(8) uint64_t Version;
+    UNICODE_STRING Name;
+};
+static_assert(sizeof(TOK_FQBN_V1_S) == (TT_64 ? 24 : 16), "TOKEN_SECURITY_ATTRIBUTE_FQBN_VALUE ABI size");
+struct CLAIM_OCTET_V1_S {
+    const void *pValue;
+    ULONG ValueLength;
+};
+static_assert(sizeof(CLAIM_OCTET_V1_S) == (TT_64 ? 16 : 8), "CLAIM_SECURITY_ATTRIBUTE_OCTET_STRING_VALUE ABI size");
+
+struct ParsedSecAttr {
+    std::u16string name;
+    USHORT value_type = 0;
+    ULONG flags = 0;
+    std::vector<uint64_t> nums;
+    std::vector<std::u16string> strs;
+    std::vector<std::pair<uint64_t, std::u16string>> fqbns;
+    std::vector<std::vector<BYTE>> octets;
+};
+
+static NTSTATUS_S probe_c_wstr_sec(const WCHAR *p, std::u16string &out)
 {
-    (void)attrs;
+    out.clear();
+    if (!p) return ST_INVALID_PARAMETER;
+    NTSTATUS pst = 0;
+    size_t len = 0;
+    for (;;) {
+        WCHAR ch = 0;
+        if (!tt_probe_read_val(p + len, &ch, &pst)) return (NTSTATUS_S)pst;
+        if (!ch) break;
+        if (len >= 0x7FFEu) return ST_INVALID_PARAMETER;
+        out.push_back((char16_t)ch);
+        len++;
+    }
+    return ST_OK;
+}
+
+static NTSTATUS_S probe_us_val_sec(const UNICODE_STRING &u, std::u16string &out)
+{
+    out.clear();
+    if ((u.Length & 1u) || u.Length > u.MaximumLength || u.Length > 0xFFFCu)
+        return ST_INVALID_PARAMETER;
+    if (!u.Length) return ST_OK;
+    if (!u.Buffer) return ST_INVALID_PARAMETER;
+    NTSTATUS pst = 0;
+    if (!tt_probe_read_range(u.Buffer, u.Length, &pst)) return (NTSTATUS_S)pst;
+    if (!tt::try_alloc_probe(u.Length)) return ST_NO_MEMORY_S;
+    out.resize(u.Length / 2u);
+    memcpy(out.data(), u.Buffer, u.Length);
+    return ST_OK;
+}
+
+/* Parse either CLAIM_SECURITY_ATTRIBUTE_V1 (is_token == false) or TOKEN_SECURITY_ATTRIBUTE_V1 (is_token == true) */
+static NTSTATUS_S parse_one_sec_attr(const void *attr_ptr, bool is_token, ParsedSecAttr &out)
+{
+    NTSTATUS pst = 0;
+    out = {};
+    USHORT vtype = 0, res = 0;
+    ULONG flags = 0, vcount = 0;
+    const void *vals = nullptr;
+    if (is_token) {
+        TOK_SEC_ATTR_V1_S a{};
+        if (!tt_probe_read_val((const TOK_SEC_ATTR_V1_S *)attr_ptr, &a, &pst)) return (NTSTATUS_S)pst;
+        if (NTSTATUS_S st = probe_us_val_sec(a.Name, out.name)) return st;
+        vtype = a.ValueType; res = a.Reserved; flags = a.Flags; vcount = a.ValueCount; vals = a.Values;
+    } else {
+        CLAIM_ATTR_V1_S a{};
+        if (!tt_probe_read_val((const CLAIM_ATTR_V1_S *)attr_ptr, &a, &pst)) return (NTSTATUS_S)pst;
+        if (NTSTATUS_S st = probe_c_wstr_sec(a.Name, out.name)) return st;
+        vtype = a.ValueType; res = a.Reserved; flags = a.Flags; vcount = a.ValueCount; vals = a.Values;
+    }
+    if (res != 0 || out.name.empty() || !vcount || !vals) return ST_INVALID_PARAMETER;
+    out.value_type = vtype;
+    out.flags = flags;
+    size_t bytes = 0;
+    switch (vtype) {
+    case 1: /* INT64 */
+    case 2: /* UINT64 */
+    case 6: /* BOOLEAN */
+        if (!tt::checked_mul((size_t)vcount, sizeof(uint64_t), &bytes) ||
+            !tt_probe_read_range(vals, bytes, &pst)) return pst ? (NTSTATUS_S)pst : ST_INVALID_PARAMETER;
+        if (!tt::try_alloc_probe(bytes)) return ST_NO_MEMORY_S;
+        out.nums.resize(vcount);
+        memcpy(out.nums.data(), vals, bytes);
+        return ST_OK;
+    case 3: /* STRING */
+        if (is_token) {
+            size_t vec_bytes = 0;
+            if (!tt::checked_mul((size_t)vcount, sizeof(UNICODE_STRING), &bytes) ||
+                !tt_probe_read_range(vals, bytes, &pst)) return pst ? (NTSTATUS_S)pst : ST_INVALID_PARAMETER;
+            if (!tt::checked_mul((size_t)vcount, sizeof(std::u16string), &vec_bytes) ||
+                !tt::try_alloc_probe(vec_bytes)) return ST_NO_MEMORY_S;
+            out.strs.reserve(vcount);
+            for (ULONG i = 0; i < vcount; i++) {
+                UNICODE_STRING us{};
+                if (!tt_probe_read_val((const UNICODE_STRING *)vals + i, &us, &pst)) return (NTSTATUS_S)pst;
+                std::u16string s;
+                if (NTSTATUS_S st = probe_us_val_sec(us, s)) return st;
+                out.strs.push_back(std::move(s));
+            }
+        } else {
+            size_t vec_bytes = 0;
+            if (!tt::checked_mul((size_t)vcount, sizeof(const WCHAR *), &bytes) ||
+                !tt_probe_read_range(vals, bytes, &pst)) return pst ? (NTSTATUS_S)pst : ST_INVALID_PARAMETER;
+            if (!tt::checked_mul((size_t)vcount, sizeof(std::u16string), &vec_bytes) ||
+                !tt::try_alloc_probe(vec_bytes)) return ST_NO_MEMORY_S;
+            out.strs.reserve(vcount);
+            for (ULONG i = 0; i < vcount; i++) {
+                const WCHAR *sp = nullptr;
+                if (!tt_probe_read_val((const WCHAR *const *)vals + i, &sp, &pst)) return (NTSTATUS_S)pst;
+                std::u16string s;
+                if (NTSTATUS_S st = probe_c_wstr_sec(sp, s)) return st;
+                out.strs.push_back(std::move(s));
+            }
+        }
+        return ST_OK;
+    case 4: /* FQBN */
+        if (is_token) {
+            size_t vec_bytes = 0;
+            if (!tt::checked_mul((size_t)vcount, sizeof(TOK_FQBN_V1_S), &bytes) ||
+                !tt_probe_read_range(vals, bytes, &pst)) return pst ? (NTSTATUS_S)pst : ST_INVALID_PARAMETER;
+            if (!tt::checked_mul((size_t)vcount, sizeof(std::pair<uint64_t, std::u16string>), &vec_bytes) ||
+                !tt::try_alloc_probe(vec_bytes)) return ST_NO_MEMORY_S;
+            out.fqbns.reserve(vcount);
+            for (ULONG i = 0; i < vcount; i++) {
+                TOK_FQBN_V1_S f{};
+                if (!tt_probe_read_val((const TOK_FQBN_V1_S *)vals + i, &f, &pst)) return (NTSTATUS_S)pst;
+                std::u16string s;
+                if (NTSTATUS_S st = probe_us_val_sec(f.Name, s)) return st;
+                out.fqbns.emplace_back(f.Version, std::move(s));
+            }
+        } else {
+            size_t vec_bytes = 0;
+            if (!tt::checked_mul((size_t)vcount, sizeof(CLAIM_FQBN_V1_S), &bytes) ||
+                !tt_probe_read_range(vals, bytes, &pst)) return pst ? (NTSTATUS_S)pst : ST_INVALID_PARAMETER;
+            if (!tt::checked_mul((size_t)vcount, sizeof(std::pair<uint64_t, std::u16string>), &vec_bytes) ||
+                !tt::try_alloc_probe(vec_bytes)) return ST_NO_MEMORY_S;
+            out.fqbns.reserve(vcount);
+            for (ULONG i = 0; i < vcount; i++) {
+                CLAIM_FQBN_V1_S f{};
+                if (!tt_probe_read_val((const CLAIM_FQBN_V1_S *)vals + i, &f, &pst)) return (NTSTATUS_S)pst;
+                std::u16string s;
+                if (NTSTATUS_S st = probe_c_wstr_sec(f.Name, s)) return st;
+                out.fqbns.emplace_back(f.Version, std::move(s));
+            }
+        }
+        return ST_OK;
+    case 5: /* SID */
+    case 0x10: /* OCTET_STRING */ {
+        size_t vec_bytes = 0;
+        if (!tt::checked_mul((size_t)vcount, sizeof(CLAIM_OCTET_V1_S), &bytes) ||
+            !tt_probe_read_range(vals, bytes, &pst)) return pst ? (NTSTATUS_S)pst : ST_INVALID_PARAMETER;
+        if (!tt::checked_mul((size_t)vcount, sizeof(std::vector<BYTE>), &vec_bytes) ||
+            !tt::try_alloc_probe(vec_bytes)) return ST_NO_MEMORY_S;
+        out.octets.reserve(vcount);
+        for (ULONG i = 0; i < vcount; i++) {
+            CLAIM_OCTET_V1_S o{};
+            if (!tt_probe_read_val((const CLAIM_OCTET_V1_S *)vals + i, &o, &pst)) return (NTSTATUS_S)pst;
+            if (o.ValueLength && (!o.pValue || !tt_probe_read_range(o.pValue, o.ValueLength, &pst)))
+                return pst ? (NTSTATUS_S)pst : ST_INVALID_PARAMETER;
+            if (o.ValueLength && !tt::try_alloc_probe(o.ValueLength)) return ST_NO_MEMORY_S;
+            std::vector<BYTE> b(o.ValueLength);
+            if (o.ValueLength) memcpy(b.data(), o.pValue, o.ValueLength);
+            out.octets.push_back(std::move(b));
+        }
+        return ST_OK;
+    }
+    default:
+        return ST_INVALID_PARAMETER;
+    }
+}
+
+/* Serialize one ParsedSecAttr into CLAIM_SECURITY_ATTRIBUTE_RELATIVE_V1 format */
+static NTSTATUS_S serialize_sec_attr_rel(const ParsedSecAttr &a, std::vector<BYTE> &out, size_t max_sz)
+{
+    out.clear();
+    ULONG vcount = 0;
+    if (a.value_type == 1 || a.value_type == 2 || a.value_type == 6) vcount = (ULONG)a.nums.size();
+    else if (a.value_type == 3) vcount = (ULONG)a.strs.size();
+    else if (a.value_type == 4) vcount = (ULONG)a.fqbns.size();
+    else if (a.value_type == 5 || a.value_type == 0x10) vcount = (ULONG)a.octets.size();
+    else return ST_INVALID_PARAMETER;
+    if (!vcount) return ST_INVALID_PARAMETER;
+
+    size_t hdr_sz = 0;
+    if (!tt::checked_mul((size_t)vcount, sizeof(DWORD), &hdr_sz) || !tt::checked_add((size_t)16u, hdr_sz, &hdr_sz))
+        return ST_INVALID_PARAMETER;
+    if (hdr_sz > max_sz) return ST_BUFFER_TOO_SMALL;
+    if (!tt::try_alloc_probe(hdr_sz)) return ST_NO_MEMORY_S;
+    out.assign(hdr_sz, 0);
+
+    auto grow_by = [&](size_t add, size_t *off_out) -> NTSTATUS_S {
+        size_t pad = (4u - (out.size() & 3u)) & 3u;
+        size_t off = 0, nsz = 0;
+        if (!tt::checked_add(out.size(), pad, &off) || !tt::checked_add(off, add, &nsz))
+            return ST_BUFFER_TOO_SMALL;
+        if (nsz > max_sz) return ST_BUFFER_TOO_SMALL;
+        if (nsz > out.capacity()) {
+            size_t cap = std::max(nsz, out.capacity() <= max_sz / 2u ? out.capacity() * 2u : max_sz);
+            if (!tt::try_alloc_probe(cap)) {
+                if (!tt::try_alloc_probe(nsz)) return ST_NO_MEMORY_S;
+                cap = nsz;
+            }
+            out.reserve(cap);
+        }
+        out.resize(nsz, 0);
+        if (off_out) *off_out = off;
+        return ST_OK;
+    };
+    auto append_wstr = [&](const std::u16string &s, DWORD *off_out) -> NTSTATUS_S {
+        size_t nb = 0, off = 0;
+        if (!tt::checked_add(s.size(), (size_t)1u, &nb) || !tt::checked_mul(nb, (size_t)2u, &nb))
+            return ST_INVALID_PARAMETER;
+        if (NTSTATUS_S st = grow_by(nb, &off)) return st;
+        if (!s.empty()) memcpy(out.data() + off, s.data(), s.size() * 2u);
+        *off_out = (DWORD)off;
+        return ST_OK;
+    };
+
+    DWORD name_off = 0;
+    if (NTSTATUS_S st = append_wstr(a.name, &name_off)) return st;
+    tt_wr32_le(out.data() + 0, name_off);
+    tt_wr16_le(out.data() + 4, a.value_type);
+    tt_wr16_le(out.data() + 6, 0);
+    tt_wr32_le(out.data() + 8, a.flags);
+    tt_wr32_le(out.data() + 12, vcount);
+
+    for (ULONG i = 0; i < vcount; i++) {
+        DWORD voff = 0;
+        if (a.value_type == 1 || a.value_type == 2 || a.value_type == 6) {
+            size_t off = 0;
+            if (NTSTATUS_S st = grow_by(8u, &off)) return st;
+            voff = (DWORD)off;
+            tt_wr64_le(out.data() + voff, a.nums[i]);
+        } else if (a.value_type == 3) {
+            if (NTSTATUS_S st = append_wstr(a.strs[i], &voff)) return st;
+        } else if (a.value_type == 4) {
+            size_t off = 0;
+            if (NTSTATUS_S st = grow_by(12u, &off)) return st;
+            voff = (DWORD)off;
+            DWORD fn_off = 0;
+            if (NTSTATUS_S st = append_wstr(a.fqbns[i].second, &fn_off)) return st;
+            tt_wr64_le(out.data() + voff, a.fqbns[i].first);
+            tt_wr32_le(out.data() + voff + 8, fn_off);
+        } else {
+            size_t blen = a.octets[i].size(), need = 0, off = 0;
+            if (blen > 0xFFFFFFFFu || !tt::checked_add((size_t)4u, blen, &need)) return ST_BUFFER_TOO_SMALL;
+            if (NTSTATUS_S st = grow_by(need, &off)) return st;
+            voff = (DWORD)off;
+            tt_wr32_le(out.data() + voff, (DWORD)blen);
+            if (blen) memcpy(out.data() + voff + 4, a.octets[i].data(), blen);
+        }
+        tt_wr32_le(out.data() + 16u + (size_t)i * 4u, voff);
+    }
+    return grow_by(0, nullptr);
+}
+
+static bool rel_ptr_checked(const BYTE *base, size_t off, size_t min_off, size_t need_bytes, const BYTE **out_p)
+{
+    if (off < min_off) return false;
+    size_t end_off = 0;
+    if (!tt::checked_add(off, need_bytes, &end_off)) return false;
+    uintptr_t b = (uintptr_t)base;
+    if (end_off > (uintptr_t)-1 - b) return false;
+    *out_p = base + off;
+    return true;
+}
+
+static NTSTATUS_S deserialize_sec_attr_rel(const BYTE *base, ParsedSecAttr &out)
+{
+    NTSTATUS pst = 0;
+    out = {};
+    BYTE ah[16] = {};
+    if (!tt_probe_read_range(base, sizeof ah, &pst)) return (NTSTATUS_S)pst;
+    memcpy(ah, base, sizeof ah);
+    DWORD name_off = tt_rd32_le(ah + 0);
+    USHORT vtype = tt_rd16_le(ah + 4);
+    USHORT res = tt_rd16_le(ah + 6);
+    ULONG flags = tt_rd32_le(ah + 8);
+    ULONG vcount = tt_rd32_le(ah + 12);
+    if (res != 0 || !vcount) return ST_INVALID_PARAMETER;
+    size_t hdr_sz = 0;
+    if (!tt::checked_mul((size_t)vcount, 4u, &hdr_sz) || !tt::checked_add((size_t)16u, hdr_sz, &hdr_sz))
+        return ST_INVALID_PARAMETER;
+    if (!tt_probe_read_range(base, hdr_sz, &pst)) return (NTSTATUS_S)pst;
+    auto read_wstr = [&](DWORD off, std::u16string &dst) -> NTSTATUS_S {
+        const BYTE *p = nullptr;
+        if ((off & 1u) || !rel_ptr_checked(base, off, hdr_sz, 2u, &p)) return ST_INVALID_PARAMETER;
+        return probe_c_wstr_sec((const WCHAR *)p, dst);
+    };
+    if (NTSTATUS_S st = read_wstr(name_off, out.name)) return st;
+    if (out.name.empty()) return ST_INVALID_PARAMETER;
+    out.value_type = vtype;
+    out.flags = flags;
+    size_t vec_bytes = 0;
+    if (vtype == 1 || vtype == 2 || vtype == 6) {
+        if (!tt::checked_mul((size_t)vcount, sizeof(uint64_t), &vec_bytes) || !tt::try_alloc_probe(vec_bytes))
+            return ST_NO_MEMORY_S;
+        out.nums.reserve(vcount);
+    } else if (vtype == 3) {
+        if (!tt::checked_mul((size_t)vcount, sizeof(std::u16string), &vec_bytes) || !tt::try_alloc_probe(vec_bytes))
+            return ST_NO_MEMORY_S;
+        out.strs.reserve(vcount);
+    } else if (vtype == 4) {
+        if (!tt::checked_mul((size_t)vcount, sizeof(std::pair<uint64_t, std::u16string>), &vec_bytes) ||
+            !tt::try_alloc_probe(vec_bytes))
+            return ST_NO_MEMORY_S;
+        out.fqbns.reserve(vcount);
+    } else if (vtype == 5 || vtype == 0x10) {
+        if (!tt::checked_mul((size_t)vcount, sizeof(std::vector<BYTE>), &vec_bytes) || !tt::try_alloc_probe(vec_bytes))
+            return ST_NO_MEMORY_S;
+        out.octets.reserve(vcount);
+    } else {
+        return ST_INVALID_PARAMETER;
+    }
+    for (ULONG i = 0; i < vcount; i++) {
+        DWORD voff = tt_rd32_le(base + 16u + (size_t)i * 4u);
+        if (vtype == 1 || vtype == 2 || vtype == 6) {
+            const BYTE *vp = nullptr;
+            if (!rel_ptr_checked(base, voff, hdr_sz, 8u, &vp)) return ST_INVALID_PARAMETER;
+            BYTE nb[8] = {};
+            if (!tt_probe_read_range(vp, sizeof nb, &pst)) return (NTSTATUS_S)pst;
+            memcpy(nb, vp, sizeof nb);
+            out.nums.push_back(tt_rd64_le(nb));
+        } else if (vtype == 3) {
+            std::u16string s;
+            if (NTSTATUS_S st = read_wstr(voff, s)) return st;
+            out.strs.push_back(std::move(s));
+        } else if (vtype == 4) {
+            const BYTE *vp = nullptr;
+            if (!rel_ptr_checked(base, voff, hdr_sz, 12u, &vp)) return ST_INVALID_PARAMETER;
+            BYTE fb[12] = {};
+            if (!tt_probe_read_range(vp, sizeof fb, &pst)) return (NTSTATUS_S)pst;
+            memcpy(fb, vp, sizeof fb);
+            uint64_t ver = tt_rd64_le(fb);
+            DWORD noff = tt_rd32_le(fb + 8);
+            std::u16string s;
+            if (NTSTATUS_S st = read_wstr(noff, s)) return st;
+            out.fqbns.emplace_back(ver, std::move(s));
+        } else {
+            const BYTE *vp = nullptr;
+            if (!rel_ptr_checked(base, voff, hdr_sz, 4u, &vp)) return ST_INVALID_PARAMETER;
+            BYTE lb[4] = {};
+            if (!tt_probe_read_range(vp, sizeof lb, &pst)) return (NTSTATUS_S)pst;
+            memcpy(lb, vp, sizeof lb);
+            DWORD blen = tt_rd32_le(lb);
+            const BYTE *dp = nullptr;
+            size_t total_o = 0;
+            if (!tt::checked_add((size_t)4u, (size_t)blen, &total_o) ||
+                !rel_ptr_checked(base, voff, hdr_sz, total_o, &dp))
+                return ST_INVALID_PARAMETER;
+            if (blen && !tt_probe_read_range(dp + 4u, blen, &pst)) return (NTSTATUS_S)pst;
+            if (blen && !tt::try_alloc_probe(blen)) return ST_NO_MEMORY_S;
+            std::vector<BYTE> b(blen);
+            if (blen) memcpy(b.data(), dp + 4u, blen);
+            out.octets.push_back(std::move(b));
+        }
+    }
+    return ST_OK;
+}
+
+static NTSTATUS_S tt_RtlAddResourceAttributeAce_impl(ACL_ *acl, ULONG ace_rev, ULONG ace_flags,
+                                                     DWORD mask, const void *sid, const void *attrs, ULONG *ret_len)
+{
     NTSTATUS pst = 0;
     if (ret_len && !tt_probe_write_range(ret_len, sizeof *ret_len, &pst)) return (NTSTATUS_S)pst;
     if (ret_len) *ret_len = 0;
-    return append_typed_ace(acl, ace_rev, ace_flags, mask, sid, 0x12 /* SYSTEM_RESOURCE_ATTRIBUTE_ACE_TYPE */, nullptr, 0);
+    if (!acl || !sid || !attrs) return ST_INVALID_PARAMETER;
+    if (ace_rev < 2 || ace_rev > 4) return (NTSTATUS_S)0xC0000059; /* STATUS_REVISION_MISMATCH */
+
+    ACL_ hdr{};
+    if (!acl_header(acl, hdr, &pst)) return (NTSTATUS_S)pst;
+    std::vector<BYTE> s;
+    if (!sid_read_checked(sid, s, &pst)) return (NTSTATUS_S)pst;
+
+    TOKEN_SEC_ATTRS_INFO_ ainfo{};
+    if (!tt_probe_read_val((const TOKEN_SEC_ATTRS_INFO_ *)attrs, &ainfo, &pst)) return (NTSTATUS_S)pst;
+    if (ainfo.Version != 1 || ainfo.Reserved != 0 || ainfo.AttributeCount != 1 || !ainfo.pAttributeV1)
+        return ST_INVALID_PARAMETER;
+
+    ParsedSecAttr pa;
+    if (NTSTATUS_S st = parse_one_sec_attr(ainfo.pAttributeV1, /*is_token=*/false, pa)) return st;
+    std::vector<BYTE> rel;
+    if (NTSTATUS_S st = serialize_sec_attr_rel(pa, rel, 0xFFFFu)) return st;
+
+    size_t pos = sizeof(ACL_);
+    for (WORD i = 0; i < hdr.AceCount; i++) {
+        if (pos + 4 > hdr.AclSize) return ST_INVALID_ACL_S;
+        WORD sz = 0;
+        tt_read_once(sz, (const BYTE *)acl + pos + 2);
+        if (sz < 4 || pos + sz > hdr.AclSize) return ST_INVALID_ACL_S;
+        pos += sz;
+    }
+    size_t raw_sz = 8u + s.size() + rel.size();
+    size_t ace_sz = (raw_sz + 3u) & ~3u;
+    if (ace_sz > 0xFFFFu) return ST_BUFFER_TOO_SMALL;
+    if (ret_len) *ret_len = (ULONG)(pos + ace_sz);
+    if (pos + ace_sz > hdr.AclSize) return ST_BUFFER_TOO_SMALL;
+    return append_typed_ace(acl, ace_rev, ace_flags, mask, sid, 0x12 /* SYSTEM_RESOURCE_ATTRIBUTE_ACE_TYPE */,
+                            rel.data(), (ULONG)rel.size());
+}
+
+static WINAPI NTSTATUS_S tt_RtlAddResourceAttributeAce(ACL_ *acl, ULONG ace_rev, ULONG ace_flags,
+                                                       DWORD mask, const void *sid, const void *attrs, ULONG *ret_len)
+{
+    return tt_RtlAddResourceAttributeAce_impl(acl, ace_rev, ace_flags, mask, sid, attrs, ret_len);
 }
 
 static WINAPI NTSTATUS_S tt_RtlAddScopedPolicyIDAce(ACL_ *acl, ULONG ace_rev, ULONG ace_flags,
@@ -1021,21 +1448,192 @@ static WINAPI NTSTATUS_S tt_RtlGetAcesBufferSize(const ACL_ *acl, ULONG *size)
 static WINAPI BOOLEAN tt_RtlOwnerAcesPresent(const SD_ *sd)
 {
     NTSTATUS pst = 0;
-    if (!sd || !probe_sd_read(sd, &pst)) return FALSE;
+    if (!sd) return FALSE;
+    sd_snap snap;
+    if (!sd_copy(snap, sd, &pst) || !snap.part[3]) return FALSE;
+    const ACL_ *dacl = (const ACL_ *)snap.part[3];
+    sid_buf owner_rights = make_sid(3, { 4 }); /* S-1-3-4 OWNER_RIGHTS */
+    const BYTE *p = (const BYTE *)(dacl + 1);
+    const BYTE *end = (const BYTE *)dacl + dacl->AclSize;
+    for (WORD i = 0; i < dacl->AceCount; i++) {
+        if (p + 4 > end) break;
+        WORD sz = tt_rd16_le(p + 2);
+        if (sz < 4 || p + sz > end) break;
+        size_t off = ace_sid_at(p);
+        if (off > 0 && off + 8u <= sz && sid_valid(p + off) && off + sid_len(p + off) <= sz &&
+            sid_eq(p + off, owner_rights.b))
+            return TRUE;
+        p += sz;
+    }
     return FALSE;
+}
+
+/* Pack an ACL tightly, optionally deduplicating exact duplicate ALLOW ACEs (types 0, 5) */
+static std::vector<BYTE> normalize_acl_copy(const ACL_ *acl, bool dedup_allow)
+{
+    std::vector<BYTE> aces;
+    WORD count = 0;
+    std::vector<std::pair<size_t, size_t>> seen_allow;
+    const BYTE *p = (const BYTE *)(acl + 1);
+    const BYTE *end = (const BYTE *)acl + acl->AclSize;
+    for (WORD i = 0; i < acl->AceCount; i++) {
+        if (p + 4 > end) break;
+        WORD sz = tt_rd16_le(p + 2);
+        if (sz < 4 || p + sz > end) break;
+        bool dup = false;
+        if (dedup_allow && (p[0] == 0 || p[0] == 5)) {
+            for (const auto &s : seen_allow) {
+                if (s.second == sz && memcmp(aces.data() + s.first, p, sz) == 0) { dup = true; break; }
+            }
+            if (!dup) seen_allow.emplace_back(aces.size(), sz);
+        }
+        if (!dup) {
+            aces.insert(aces.end(), p, p + sz);
+            count++;
+        }
+        p += sz;
+    }
+    return make_acl(aces, count, acl->AclRevision);
 }
 
 static WINAPI BOOLEAN tt_RtlNormalizeSecurityDescriptor(SD_ **sd, ULONG len, SD_ **new_sd,
                                                         ULONG *new_len, BOOLEAN check_only)
 {
-    (void)len; (void)check_only;
     NTSTATUS pst = 0;
-    if (!sd) return FALSE;
+    if (!sd || len < 20u) return FALSE;
     SD_ *cur = nullptr;
     if (!tt_probe_read_val(sd, &cur, &pst) || !cur) return FALSE;
-    if (new_sd && tt_probe_write_range(new_sd, sizeof *new_sd, &pst)) *new_sd = cur;
-    if (new_len && tt_probe_write_range(new_len, sizeof *new_len, &pst)) *new_len = len;
+    if (new_sd && !tt_probe_write_range(new_sd, sizeof *new_sd, &pst)) return FALSE;
+    if (new_len && !tt_probe_write_range(new_len, sizeof *new_len, &pst)) return FALSE;
+    if (!tt_probe_read_range(cur, len, &pst)) return FALSE;
+
+    sd_snap snap;
+    if (!sd_copy(snap, cur, &pst) || !(snap.ctrl & 0x8000u)) return FALSE;
+    /* Verify every present self-relative offset lies within [0, len) */
+    const BYTE *raw = (const BYTE *)cur;
+    for (int i = 0; i < 4; i++) {
+        DWORD off = tt_rd32_le(raw + 4 + 4 * i);
+        if (!off || !snap.part[i]) continue;
+        if (off < 20u || off >= len) return FALSE;
+        size_t plen = (i < 2) ? sid_len(snap.part[i]) : ((const ACL_ *)snap.part[i])->AclSize;
+        if (plen > len - off) return FALSE;
+    }
+
+    WORD ctrl = (WORD)(snap.ctrl | 0x8000u);
+    std::vector<BYTE> sacl_norm, dacl_norm;
+    const BYTE *parts[4] = { snap.part[0], snap.part[1], snap.part[2], snap.part[3] };
+    /* Empty SACL (0 ACEs) is stripped by normalization */
+    if (parts[2]) {
+        const ACL_ *sa = (const ACL_ *)parts[2];
+        if (sa->AceCount == 0) {
+            parts[2] = nullptr;
+            ctrl &= (WORD)~(0x0010u /* SE_SACL_PRESENT */ | 0x0020u /* SE_SACL_DEFAULTED */);
+        } else {
+            sacl_norm = normalize_acl_copy(sa, true);
+            parts[2] = sacl_norm.data();
+        }
+    }
+    if (parts[3]) {
+        dacl_norm = normalize_acl_copy((const ACL_ *)parts[3], true);
+        parts[3] = dacl_norm.data();
+    }
+
+    /* Canonical NTFS $SDS order: Header (20B) -> SACL -> DACL -> Owner -> Group (4-byte aligned) */
+    std::vector<BYTE> out(20, 0);
+    out[0] = 1;
+    out[1] = 0;
+    tt_wr16_le(out.data() + 2, ctrl);
+    static const int order[4] = { 2 /* SACL */, 3 /* DACL */, 0 /* Owner */, 1 /* Group */ };
+    for (int idx : order) {
+        const BYTE *p = parts[idx];
+        if (!p) continue;
+        while (out.size() & 3u) out.push_back(0);
+        size_t plen = (idx < 2) ? sid_len(p) : ((const ACL_ *)p)->AclSize;
+        tt_wr32_le(out.data() + 4 + 4 * idx, (DWORD)out.size());
+        out.insert(out.end(), p, p + plen);
+    }
+    while (out.size() & 3u) out.push_back(0);
+
+    bool changed = (out.size() != len) || (memcmp(out.data(), cur, len) != 0);
+    if (!changed) return FALSE;
+    if (check_only) {
+        if (new_len) *new_len = (ULONG)out.size();
+        return TRUE;
+    }
+
+    if (new_sd) {
+        SD_ *dst = nullptr;
+        if (!tt_probe_read_val(new_sd, &dst, &pst)) return FALSE;
+        if (dst) {
+            ULONG cap = 0;
+            if (!new_len || !tt_probe_read_val(new_len, &cap, &pst)) return FALSE;
+            if (cap < out.size()) { *new_len = (ULONG)out.size(); return FALSE; }
+            if (!tt_probe_write_range(dst, out.size(), &pst)) return FALSE;
+            memcpy(dst, out.data(), out.size());
+            *new_len = (ULONG)out.size();
+            return TRUE;
+        }
+        BYTE *alloc_buf = (BYTE *)nt_heap_alloc(out.size());
+        if (!alloc_buf) return FALSE;
+        memcpy(alloc_buf, out.data(), out.size());
+        *new_sd = (SD_ *)alloc_buf;
+        if (new_len) *new_len = (ULONG)out.size();
+        return TRUE;
+    }
+
+    if (out.size() <= len && tt_probe_write_range(cur, out.size(), &pst)) {
+        memcpy(cur, out.data(), out.size());
+        if (new_len) *new_len = (ULONG)out.size();
+        return TRUE;
+    }
+    if (!tt_probe_write_range(sd, sizeof *sd, &pst)) return FALSE;
+    BYTE *alloc_buf = (BYTE *)nt_heap_alloc(out.size());
+    if (!alloc_buf) return FALSE;
+    memcpy(alloc_buf, out.data(), out.size());
+    *sd = (SD_ *)alloc_buf;
+    if (new_len) *new_len = (ULONG)out.size();
     return TRUE;
+}
+
+static NTSTATUS_S replace_sid_in_acl_copy(const ACL_ *src, const std::vector<BYTE> &os,
+                                          const std::vector<BYTE> &ns, std::vector<BYTE> &out_acl,
+                                          ULONG &replaced_cnt, bool preserve_cap)
+{
+    std::vector<BYTE> aces;
+    const BYTE *p = (const BYTE *)(src + 1);
+    const BYTE *end = (const BYTE *)src + src->AclSize;
+    for (WORD i = 0; i < src->AceCount; i++) {
+        if (p + 4 > end) return ST_INVALID_ACL_S;
+        WORD sz = tt_rd16_le(p + 2);
+        if (sz < 4 || p + sz > end) return ST_INVALID_ACL_S;
+        size_t off = ace_sid_at(p);
+        if (off > 0 && off + os.size() <= sz && sid_valid(p + off) &&
+            sid_len(p + off) == os.size() && memcmp(p + off, os.data(), os.size()) == 0) {
+            size_t tail = sz - (off + os.size());
+            size_t nsz = (off + ns.size() + tail + 3u) & ~3u;
+            if (nsz > 0xFFFFu) return ST_BUFFER_TOO_SMALL;
+            size_t base = aces.size();
+            aces.resize(base + nsz, 0);
+            memcpy(aces.data() + base, p, off);
+            tt_wr16_le(aces.data() + base + 2, (WORD)nsz);
+            memcpy(aces.data() + base + off, ns.data(), ns.size());
+            if (tail) memcpy(aces.data() + base + off + ns.size(), p + off + os.size(), tail);
+            replaced_cnt++;
+        } else {
+            aces.insert(aces.end(), p, p + sz);
+        }
+        p += sz;
+    }
+    size_t total = sizeof(ACL_) + aces.size();
+    if (total > 0xFFFFu) return ST_BUFFER_TOO_SMALL;
+    if (preserve_cap && total > src->AclSize) return ST_BUFFER_TOO_SMALL;
+    size_t out_sz = preserve_cap ? src->AclSize : total;
+    out_acl.assign(out_sz, 0);
+    ACL_ nh = *src;
+    nh.AclSize = (WORD)out_sz;
+    memcpy(out_acl.data(), &nh, sizeof nh);
+    if (!aces.empty()) memcpy(out_acl.data() + sizeof(ACL_), aces.data(), aces.size());
+    return ST_OK;
 }
 
 static WINAPI NTSTATUS_S tt_RtlReplaceSidInSd(SD_ *sd, const void *old_sid, const void *new_sid, ULONG *replaced)
@@ -1044,10 +1642,79 @@ static WINAPI NTSTATUS_S tt_RtlReplaceSidInSd(SD_ *sd, const void *old_sid, cons
     if (!sd || !old_sid || !new_sid) return ST_INVALID_PARAMETER;
     if (replaced && !tt_probe_write_range(replaced, sizeof *replaced, &pst)) return (NTSTATUS_S)pst;
     if (replaced) *replaced = 0;
-    if (!probe_sd_read(sd, &pst)) return (NTSTATUS_S)pst;
+    sd_snap snap;
+    if (!sd_copy(snap, sd, &pst)) return pst ? (NTSTATUS_S)pst : (NTSTATUS_S)0xC0000079; /* STATUS_INVALID_SECURITY_DESCR */
     std::vector<BYTE> os, ns;
     if (!sid_read_checked(old_sid, os, &pst)) return (NTSTATUS_S)pst;
     if (!sid_read_checked(new_sid, ns, &pst)) return (NTSTATUS_S)pst;
+
+    ULONG cnt = 0;
+    if (snap.ctrl & 0x8000u) {
+        /* Self-relative SD: compute total byte span, replace in all 4 parts, repack if it fits */
+        const BYTE *raw = (const BYTE *)sd;
+        size_t orig_len = 20u;
+        for (int i = 0; i < 4; i++) {
+            DWORD off = tt_rd32_le(raw + 4 + 4 * i);
+            if (!off || !snap.part[i]) continue;
+            size_t plen = (i < 2) ? sid_len(snap.part[i]) : ((const ACL_ *)snap.part[i])->AclSize;
+            if ((size_t)off + plen > orig_len) orig_len = (size_t)off + plen;
+        }
+        sd_view nv = snap;
+        if (nv.part[0] && sid_len(nv.part[0]) == os.size() && memcmp(nv.part[0], os.data(), os.size()) == 0) {
+            nv.part[0] = ns.data();
+            cnt++;
+        }
+        if (nv.part[1] && sid_len(nv.part[1]) == os.size() && memcmp(nv.part[1], os.data(), os.size()) == 0) {
+            nv.part[1] = ns.data();
+            cnt++;
+        }
+        std::vector<BYTE> new_sacl, new_dacl;
+        if (nv.part[2]) {
+            if (NTSTATUS_S st = replace_sid_in_acl_copy((const ACL_ *)nv.part[2], os, ns, new_sacl, cnt, false))
+                return st;
+            nv.part[2] = new_sacl.data();
+        }
+        if (nv.part[3]) {
+            if (NTSTATUS_S st = replace_sid_in_acl_copy((const ACL_ *)nv.part[3], os, ns, new_dacl, cnt, false))
+                return st;
+            nv.part[3] = new_dacl.data();
+        }
+        if (!cnt) return ST_OK;
+        std::vector<BYTE> rebuilt = build_sd(nv, 1 | 2 | 4 | 8);
+        if (rebuilt.size() > orig_len) return ST_BUFFER_TOO_SMALL;
+        if (!tt_probe_write_range(sd, orig_len, &pst)) return (NTSTATUS_S)pst;
+        memcpy(sd, rebuilt.data(), rebuilt.size());
+        if (rebuilt.size() < orig_len) memset((BYTE *)sd + rebuilt.size(), 0, orig_len - rebuilt.size());
+        if (replaced) *replaced = cnt;
+        return ST_OK;
+    }
+
+    /* Absolute SD: validate all replacements and writability before mutating anything */
+    void *parts[4] = {};
+    sd_parts(sd, &parts[0], &parts[1], &parts[2], &parts[3]);
+    bool repl_owner = snap.part[0] && sid_len(snap.part[0]) == os.size() && memcmp(snap.part[0], os.data(), os.size()) == 0;
+    bool repl_group = snap.part[1] && sid_len(snap.part[1]) == os.size() && memcmp(snap.part[1], os.data(), os.size()) == 0;
+    if ((repl_owner || repl_group) && ns.size() > os.size()) return ST_BUFFER_TOO_SMALL;
+    if (repl_owner && !tt_probe_write_range(parts[0], ns.size(), &pst)) return (NTSTATUS_S)pst;
+    if (repl_group && !tt_probe_write_range(parts[1], ns.size(), &pst)) return (NTSTATUS_S)pst;
+
+    std::vector<BYTE> new_sacl, new_dacl;
+    ULONG sacl_cnt = 0, dacl_cnt = 0;
+    if (snap.part[2]) {
+        if (NTSTATUS_S st = replace_sid_in_acl_copy((const ACL_ *)snap.part[2], os, ns, new_sacl, sacl_cnt, true))
+            return st;
+        if (sacl_cnt && !tt_probe_write_range(parts[2], new_sacl.size(), &pst)) return (NTSTATUS_S)pst;
+    }
+    if (snap.part[3]) {
+        if (NTSTATUS_S st = replace_sid_in_acl_copy((const ACL_ *)snap.part[3], os, ns, new_dacl, dacl_cnt, true))
+            return st;
+        if (dacl_cnt && !tt_probe_write_range(parts[3], new_dacl.size(), &pst)) return (NTSTATUS_S)pst;
+    }
+    if (repl_owner) { memcpy(parts[0], ns.data(), ns.size()); cnt++; }
+    if (repl_group) { memcpy(parts[1], ns.data(), ns.size()); cnt++; }
+    if (sacl_cnt) { memcpy(parts[2], new_sacl.data(), new_sacl.size()); cnt += sacl_cnt; }
+    if (dacl_cnt) { memcpy(parts[3], new_dacl.data(), new_dacl.size()); cnt += dacl_cnt; }
+    if (replaced) *replaced = cnt;
     return ST_OK;
 }
 
@@ -1139,12 +1806,25 @@ static WINAPI NTSTATUS_S tt_RtlCheckSandboxedToken(HANDLE tok, BOOLEAN *is_sandb
     if (!is_sandboxed) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(is_sandboxed, sizeof *is_sandboxed, &pst)) return (NTSTATUS_S)pst;
     *is_sandboxed = FALSE;
+    token *k = nullptr;
     if (tok) {
         DWORD err = 0;
-        token *k = token_of(tok, 0x8u, &err);
+        k = token_of(tok, 0x8u /* TOKEN_QUERY */, &err);
         if (!k) return token_err_to_nt_ext(tok, err);
+    } else {
+        k = tt_thread_has_teb() ? thread_token(tt_current()) : nullptr;
+        if (!k) { k = process_token(); if (k) token_ref(k); }
+    }
+    bool sb = false;
+    if (k) {
+        {
+            tt::ScopedLock l(k->lock);
+            sb = k->appcontainer || !k->restrict_sids.empty() || k->nrestrict > 0 ||
+                 k->write_restricted || (k->filtered && !k->lua) || token_il(k) < 0x2000u;
+        }
         token_unref(k);
     }
+    *is_sandboxed = sb ? TRUE : FALSE;
     return ST_OK;
 }
 
@@ -1169,9 +1849,30 @@ static WINAPI NTSTATUS_S tt_RtlRemovePrivileges(HANDLE tok, const ULONG *keep_pr
     if (keep_count && (!keep_privs || !tt::checked_mul((size_t)keep_count, sizeof(ULONG), &bytes) ||
                        !tt_probe_read_range(keep_privs, bytes, &pst)))
         return pst ? (NTSTATUS_S)pst : ST_INVALID_PARAMETER;
+    std::vector<ULONG> keep;
+    if (keep_count) {
+        if (!tt::try_alloc_probe(bytes)) return ST_NO_MEMORY_S;
+        keep.resize(keep_count);
+        memcpy(keep.data(), keep_privs, bytes);
+    }
     DWORD err = 0;
     token *k = token_of(tok, 0x20u /* TOKEN_ADJUST_PRIVILEGES */, &err);
     if (!k) return token_err_to_nt_ext(tok, err);
+    {
+        tt::ScopedLock l(k->lock);
+        int out_n = 0;
+        for (int i = 0; i < k->nprivs; i++) {
+            bool found = false;
+            for (ULONG id : keep) {
+                if (k->p[i].luid == id) { found = true; break; }
+            }
+            if (found) k->p[out_n++] = k->p[i];
+        }
+        if (out_n != k->nprivs) {
+            k->nprivs = out_n;
+            token_changed(k);
+        }
+    }
     token_unref(k);
     return ST_OK;
 }
@@ -1356,21 +2057,75 @@ static WINAPI BOOLEAN tt_RtlTestProtectedAccess(BYTE src, BYTE dst)
     return src_signer >= dst_signer ? TRUE : FALSE;
 }
 
+static NTSTATUS_S parse_sec_attrs_list(const void *abs_attr, std::vector<ParsedSecAttr> &out)
+{
+    NTSTATUS pst = 0;
+    TOKEN_SEC_ATTRS_INFO_ hdr{};
+    if (!tt_probe_read_val((const TOKEN_SEC_ATTRS_INFO_ *)abs_attr, &hdr, &pst)) return (NTSTATUS_S)pst;
+    if (hdr.Version != 1 || hdr.Reserved != 0) return ST_INVALID_PARAMETER;
+    if (hdr.AttributeCount && !hdr.pAttributeV1) return ST_INVALID_PARAMETER;
+    size_t arr_bytes = 0;
+    if (hdr.AttributeCount && (!tt::checked_mul((size_t)hdr.AttributeCount, sizeof(TOK_SEC_ATTR_V1_S), &arr_bytes) ||
+                               !tt_probe_read_range(hdr.pAttributeV1, arr_bytes, &pst)))
+        return pst ? (NTSTATUS_S)pst : ST_INVALID_PARAMETER;
+    for (ULONG i = 0; i < hdr.AttributeCount; i++) {
+        ParsedSecAttr pa;
+        if (NTSTATUS_S st = parse_one_sec_attr((const TOK_SEC_ATTR_V1_S *)hdr.pAttributeV1 + i, /*is_token=*/true, pa))
+            return st;
+        out.push_back(std::move(pa));
+    }
+    return ST_OK;
+}
+
+static NTSTATUS_S encode_rel_sec_attrs(const std::vector<ParsedSecAttr> &attrs, void *rel_buf, ULONG *rel_len)
+{
+    NTSTATUS pst = 0;
+    /* Relative container: USHORT Version(1), USHORT Reserved(0), ULONG AttributeCount, DWORD AttrOffsets[count] */
+    size_t hdr_sz = 0;
+    if (!tt::checked_mul(attrs.size(), sizeof(DWORD), &hdr_sz) || !tt::checked_add((size_t)8u, hdr_sz, &hdr_sz))
+        return ST_INVALID_PARAMETER;
+    if (hdr_sz < 16u) hdr_sz = 16u;
+    if (!tt::try_alloc_probe(hdr_sz)) return ST_NO_MEMORY_S;
+    std::vector<BYTE> blob(hdr_sz, 0);
+    tt_wr16_le(blob.data() + 0, 1);
+    tt_wr32_le(blob.data() + 4, (ULONG)attrs.size());
+    for (size_t i = 0; i < attrs.size(); i++) {
+        std::vector<BYTE> one;
+        if (NTSTATUS_S st = serialize_sec_attr_rel(attrs[i], one, 0x7FFFFFFFu)) return st;
+        size_t pad = (4u - (blob.size() & 3u)) & 3u;
+        size_t off = 0, nsz = 0;
+        if (!tt::checked_add(blob.size(), pad, &off) || !tt::checked_add(off, one.size(), &nsz) ||
+            nsz > 0x7FFFFFFFu)
+            return ST_BUFFER_TOO_SMALL;
+        if (nsz > blob.capacity()) {
+            size_t cap = std::max(nsz, blob.capacity() <= 0x3FFFFFFFu ? blob.capacity() * 2u : (size_t)0x7FFFFFFFu);
+            if (!tt::try_alloc_probe(cap)) {
+                if (!tt::try_alloc_probe(nsz)) return ST_NO_MEMORY_S;
+                cap = nsz;
+            }
+            blob.reserve(cap);
+        }
+        blob.resize(off, 0);
+        tt_wr32_le(blob.data() + 8u + i * 4u, (DWORD)off);
+        blob.insert(blob.end(), one.begin(), one.end());
+    }
+    ULONG need = (ULONG)blob.size();
+    if (!rel_buf || *rel_len < need) { *rel_len = need; return ST_BUFFER_TOO_SMALL; }
+    if (!tt_probe_write_range(rel_buf, need, &pst)) return (NTSTATUS_S)pst;
+    memcpy(rel_buf, blob.data(), need);
+    *rel_len = need;
+    return ST_OK;
+}
+
 static WINAPI NTSTATUS_S tt_RtlpConvertAbsoluteToRelativeSecurityAttribute(const void *abs_attr, void *rel_buf,
                                                                           ULONG *rel_len)
 {
     NTSTATUS pst = 0;
     if (!abs_attr || !rel_len) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(rel_len, sizeof *rel_len, &pst)) return (NTSTATUS_S)pst;
-    if (!tt_probe_read_range(abs_attr, sizeof(TOKEN_SEC_ATTRS_INFO_), &pst)) return (NTSTATUS_S)pst;
-    ULONG need = 16u;
-    if (!rel_buf || *rel_len < need) { *rel_len = need; return ST_BUFFER_TOO_SMALL; }
-    if (!tt_probe_write_range(rel_buf, need, &pst)) return (NTSTATUS_S)pst;
-    memset(rel_buf, 0, need);
-    USHORT ver = 1;
-    memcpy(rel_buf, &ver, 2);
-    *rel_len = need;
-    return ST_OK;
+    std::vector<ParsedSecAttr> attrs;
+    if (NTSTATUS_S st = parse_sec_attrs_list(abs_attr, attrs)) return st;
+    return encode_rel_sec_attrs(attrs, rel_buf, rel_len);
 }
 
 static WINAPI NTSTATUS_S tt_RtlpConvertRelativeToAbsoluteSecurityAttribute(const void *rel_attr, void *abs_buf,
@@ -1380,22 +2135,177 @@ static WINAPI NTSTATUS_S tt_RtlpConvertRelativeToAbsoluteSecurityAttribute(const
     NTSTATUS pst = 0;
     if (!rel_attr || !abs_len) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(abs_len, sizeof *abs_len, &pst)) return (NTSTATUS_S)pst;
-    if (!tt_probe_read_range(rel_attr, 8, &pst)) return (NTSTATUS_S)pst;
-    ULONG need = (ULONG)sizeof(TOKEN_SEC_ATTRS_INFO_);
-    if (!abs_buf || *abs_len < need) { *abs_len = need; return ST_BUFFER_TOO_SMALL; }
+    BYTE hdr8[8] = {};
+    if (!tt_probe_read_range(rel_attr, sizeof hdr8, &pst)) return (NTSTATUS_S)pst;
+    memcpy(hdr8, rel_attr, sizeof hdr8);
+    USHORT ver = tt_rd16_le(hdr8);
+    ULONG count = tt_rd32_le(hdr8 + 4);
+    if (ver != 1) return ST_INVALID_PARAMETER;
+    size_t offs_end = 0;
+    if (!tt::checked_mul((size_t)count, 4u, &offs_end) || !tt::checked_add((size_t)8u, offs_end, &offs_end))
+        return ST_INVALID_PARAMETER;
+    if (count && !tt_probe_read_range(rel_attr, offs_end, &pst)) return (NTSTATUS_S)pst;
+    size_t offs_bytes = 0, attrs_bytes = 0;
+    if (!tt::checked_mul((size_t)count, sizeof(DWORD), &offs_bytes) ||
+        !tt::checked_mul((size_t)count, sizeof(ParsedSecAttr), &attrs_bytes) ||
+        (count && (!tt::try_alloc_probe(offs_bytes) || !tt::try_alloc_probe(attrs_bytes))))
+        return ST_NO_MEMORY_S;
+    std::vector<DWORD> offs(count);
+    for (ULONG i = 0; i < count; i++) offs[i] = tt_rd32_le((const BYTE *)rel_attr + 8u + (size_t)i * 4u);
+
+    /* Probe and decode each relative attribute entry */
+    std::vector<ParsedSecAttr> attrs;
+    attrs.reserve(count);
+    for (ULONG i = 0; i < count; i++) {
+        DWORD off = offs[i];
+        const BYTE *ap = nullptr;
+        if (!rel_ptr_checked((const BYTE *)rel_attr, off, offs_end, 16u, &ap)) return ST_INVALID_PARAMETER;
+        ParsedSecAttr pa;
+        if (NTSTATUS_S st = deserialize_sec_attr_rel(ap, pa)) return st;
+        attrs.push_back(std::move(pa));
+    }
+
+    /* Compute required contiguous size for TOKEN_SECURITY_ATTRIBUTES_INFORMATION + arrays + payloads */
+    auto align8 = [](size_t v) { return (v + 7u) & ~7u; };
+    auto add_need = [&](size_t &acc, size_t extra) -> bool {
+        size_t s = 0, a = 0;
+        if (!tt::checked_add(acc, extra, &s) || !tt::checked_add(s, (size_t)7u, &a)) return false;
+        a &= ~(size_t)7u;
+        if (a > 0xFFFFFFFFu) return false;
+        acc = a;
+        return true;
+    };
+    size_t need = align8(sizeof(TOKEN_SEC_ATTRS_INFO_));
+    size_t tmp_sz = 0;
+    if (count && (!tt::checked_mul((size_t)count, sizeof(TOK_SEC_ATTR_V1_S), &tmp_sz) || !add_need(need, tmp_sz)))
+        return ST_BUFFER_TOO_SMALL;
+    for (const auto &a : attrs) {
+        if (!add_need(need, (a.name.size() + 1u) * 2u)) return ST_BUFFER_TOO_SMALL;
+        if (a.value_type == 1 || a.value_type == 2 || a.value_type == 6) {
+            if (!tt::checked_mul(a.nums.size(), (size_t)8u, &tmp_sz) || !add_need(need, tmp_sz))
+                return ST_BUFFER_TOO_SMALL;
+        } else if (a.value_type == 3) {
+            if (!tt::checked_mul(a.strs.size(), sizeof(UNICODE_STRING), &tmp_sz) || !add_need(need, tmp_sz))
+                return ST_BUFFER_TOO_SMALL;
+            for (const auto &s : a.strs) {
+                if (!add_need(need, (s.size() + 1u) * 2u)) return ST_BUFFER_TOO_SMALL;
+            }
+        } else if (a.value_type == 4) {
+            if (!tt::checked_mul(a.fqbns.size(), sizeof(TOK_FQBN_V1_S), &tmp_sz) || !add_need(need, tmp_sz))
+                return ST_BUFFER_TOO_SMALL;
+            for (const auto &f : a.fqbns) {
+                if (!add_need(need, (f.second.size() + 1u) * 2u)) return ST_BUFFER_TOO_SMALL;
+            }
+        } else {
+            if (!tt::checked_mul(a.octets.size(), sizeof(CLAIM_OCTET_V1_S), &tmp_sz) || !add_need(need, tmp_sz))
+                return ST_BUFFER_TOO_SMALL;
+            for (const auto &o : a.octets) {
+                if (!add_need(need, o.size())) return ST_BUFFER_TOO_SMALL;
+            }
+        }
+    }
+    if (!abs_buf || *abs_len < need) { *abs_len = (ULONG)need; return ST_BUFFER_TOO_SMALL; }
     if (!tt_probe_write_range(abs_buf, need, &pst)) return (NTSTATUS_S)pst;
-    memset(abs_buf, 0, need);
-    USHORT ver = 1;
-    memcpy(abs_buf, &ver, 2);
-    *abs_len = need;
+
+    BYTE *dst = (BYTE *)abs_buf;
+    memset(dst, 0, need);
+    size_t cur = align8(sizeof(TOKEN_SEC_ATTRS_INFO_));
+    TOK_SEC_ATTR_V1_S *arr = count ? (TOK_SEC_ATTR_V1_S *)(dst + cur) : nullptr;
+    if (count) cur = align8(cur + (size_t)count * sizeof(TOK_SEC_ATTR_V1_S));
+
+    TOKEN_SEC_ATTRS_INFO_ out_hdr = { 1, 0, count, arr };
+    memcpy(dst, &out_hdr, sizeof out_hdr);
+
+    auto place_us = [&](const std::u16string &s) -> UNICODE_STRING {
+        WCHAR *p = (WCHAR *)(dst + cur);
+        if (!s.empty()) memcpy(p, s.data(), s.size() * 2u);
+        p[s.size()] = 0;
+        cur = align8(cur + (s.size() + 1u) * 2u);
+        UNICODE_STRING u{};
+        u.Length = (USHORT)(s.size() * 2u);
+        u.MaximumLength = (USHORT)((s.size() + 1u) * 2u);
+        u.Buffer = p;
+        return u;
+    };
+
+    for (ULONG i = 0; i < count; i++) {
+        const ParsedSecAttr &a = attrs[i];
+        TOK_SEC_ATTR_V1_S e{};
+        e.Name = place_us(a.name);
+        e.ValueType = a.value_type;
+        e.Flags = a.flags;
+        if (a.value_type == 1 || a.value_type == 2 || a.value_type == 6) {
+            e.ValueCount = (ULONG)a.nums.size();
+            e.Values = dst + cur;
+            memcpy(dst + cur, a.nums.data(), a.nums.size() * 8u);
+            cur = align8(cur + a.nums.size() * 8u);
+        } else if (a.value_type == 3) {
+            e.ValueCount = (ULONG)a.strs.size();
+            UNICODE_STRING *sa = (UNICODE_STRING *)(dst + cur);
+            e.Values = sa;
+            cur = align8(cur + a.strs.size() * sizeof(UNICODE_STRING));
+            for (size_t k = 0; k < a.strs.size(); k++) sa[k] = place_us(a.strs[k]);
+        } else if (a.value_type == 4) {
+            e.ValueCount = (ULONG)a.fqbns.size();
+            TOK_FQBN_V1_S *fa = (TOK_FQBN_V1_S *)(dst + cur);
+            e.Values = fa;
+            cur = align8(cur + a.fqbns.size() * sizeof(TOK_FQBN_V1_S));
+            for (size_t k = 0; k < a.fqbns.size(); k++) {
+                fa[k].Version = a.fqbns[k].first;
+                fa[k].Name = place_us(a.fqbns[k].second);
+            }
+        } else {
+            e.ValueCount = (ULONG)a.octets.size();
+            CLAIM_OCTET_V1_S *oa = (CLAIM_OCTET_V1_S *)(dst + cur);
+            e.Values = oa;
+            cur = align8(cur + a.octets.size() * sizeof(CLAIM_OCTET_V1_S));
+            for (size_t k = 0; k < a.octets.size(); k++) {
+                oa[k].ValueLength = (ULONG)a.octets[k].size();
+                oa[k].pValue = a.octets[k].empty() ? nullptr : (dst + cur);
+                if (!a.octets[k].empty()) {
+                    memcpy(dst + cur, a.octets[k].data(), a.octets[k].size());
+                    cur = align8(cur + a.octets[k].size());
+                }
+            }
+        }
+        arr[i] = e;
+    }
+    *abs_len = (ULONG)need;
     return ST_OK;
 }
 
 static WINAPI NTSTATUS_S tt_RtlpMergeSecurityAttributeInformation(const void *a, const void *b,
                                                                   void *out, ULONG *out_len)
 {
-    (void)b;
-    return tt_RtlpConvertAbsoluteToRelativeSecurityAttribute(a, out, out_len);
+    NTSTATUS pst = 0;
+    if (!out_len || (!a && !b)) return ST_INVALID_PARAMETER;
+    if (!tt_probe_write_range(out_len, sizeof *out_len, &pst)) return (NTSTATUS_S)pst;
+    std::vector<ParsedSecAttr> merged;
+    if (a) {
+        if (NTSTATUS_S st = parse_sec_attrs_list(a, merged)) return st;
+    }
+    if (b) {
+        std::vector<ParsedSecAttr> second;
+        if (NTSTATUS_S st = parse_sec_attrs_list(b, second)) return st;
+        auto u16_ieq = [](const std::u16string &x, const std::u16string &y) -> bool {
+            if (x.size() != y.size()) return false;
+            for (size_t k = 0; k < x.size(); k++) {
+                char16_t cx = x[k], cy = y[k];
+                if (cx >= u'a' && cx <= u'z') cx = (char16_t)(cx - 32);
+                if (cy >= u'a' && cy <= u'z') cy = (char16_t)(cy - 32);
+                if (cx != cy) return false;
+            }
+            return true;
+        };
+        for (auto &item : second) {
+            auto it = std::find_if(merged.begin(), merged.end(), [&](const ParsedSecAttr &x) {
+                return u16_ieq(x.name, item.name);
+            });
+            if (it != merged.end()) *it = std::move(item);
+            else merged.push_back(std::move(item));
+        }
+    }
+    return encode_rel_sec_attrs(merged, out, out_len);
 }
 
 #define SEC_NTZW(n) TT_X(Nt##n), { "Zw" #n, (void *)tt_Nt##n }

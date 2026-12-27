@@ -3233,26 +3233,194 @@ static WINAPI BOOL tt_AreShortNamesEnabled(HANDLE hFile, BOOL *enabled)
     return TRUE;
 }
 
+struct KB_OA_W705 {
+    ULONG Length;
+    HANDLE RootDirectory;
+    UNICODE_STRING *ObjectName;
+    ULONG Attributes;
+    void *SecurityDescriptor;
+    void *SecurityQualityOfService;
+};
+struct KB_IOSB_W705 {
+    union { LONG Status; void *Pointer; };
+    ULONG_PTR Information;
+};
+struct KB_SA_W705 {
+    DWORD nLength;
+    void *lpSecurityDescriptor;
+    BOOL bInheritHandle;
+};
+
+static DWORD kb_ntstatus_to_win32(LONG st)
+{
+    static void *s_fn;
+    auto fn = (ULONG (WINAPI *)(LONG))tt_cached_builtin(&s_fn, "ntdll", "RtlNtStatusToDosError");
+    return fn ? (DWORD)fn(st) : ERROR_ACCESS_DENIED;
+}
+
+static bool kb_copy_astr_to_guest_wstr(const char *path, WCHAR **out_buf)
+{
+    *out_buf = nullptr;
+    if (!path) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return false; }
+    std::string a;
+    DWORD err = 0;
+    if (!tt_probe_copy_astr_err(path, a, 32767u /* Win11 UNICODE_STRING path limit */, &err)) {
+        tt_set_last_error(err ? err : ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    std::u16string w = tt_acp_to_u16(a);
+    size_t chars = 0, bytes = 0;
+    if (!tt::checked_add(w.size(), (size_t)1, &chars) || !tt::checked_mul(chars, sizeof(WCHAR), &bytes)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return false;
+    }
+    WCHAR *buf = (WCHAR *)tt_heap_alloc(bytes, false);
+    if (!buf) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
+    if (!w.empty()) memcpy(buf, w.data(), w.size() * sizeof(WCHAR));
+    buf[w.size()] = 0;
+    *out_buf = buf;
+    return true;
+}
+
+static HANDLE kb_create_directory2_w(const WCHAR *path, DWORD desiredAccess, DWORD shareMode, DWORD dirFlags, void *sa)
+{
+    /* Win11 26100 DIRECTORY_FLAGS: 0 = NONE, 1 = DIRECTORY_FLAGS_DISALLOW_PATH_REDIRECTS */
+    if (dirFlags & ~1u) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return (HANDLE)(uintptr_t)-1;
+    }
+    if (!path) {
+        tt_set_last_error(ERROR_PATH_NOT_FOUND);
+        return (HANDLE)(uintptr_t)-1;
+    }
+    KB_SA_W705 sa_copy{};
+    bool has_sa = false;
+    if (sa) {
+        if (!tt_peek_copy(&sa_copy, sa, sizeof(sa_copy)) || sa_copy.nLength < sizeof(sa_copy)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return (HANDLE)(uintptr_t)-1;
+        }
+        has_sa = true;
+    }
+    static void *s_dos2nt, *s_free_us, *s_create;
+    auto pDos2Nt = (LONG (WINAPI *)(const WCHAR *, UNICODE_STRING *, WCHAR **, void *))
+        tt_cached_builtin(&s_dos2nt, "ntdll", "RtlDosPathNameToNtPathName_U_WithStatus");
+    auto pFreeUs = (void (WINAPI *)(UNICODE_STRING *))tt_cached_builtin(&s_free_us, "ntdll", "RtlFreeUnicodeString");
+    auto pCreate = (LONG (WINAPI *)(HANDLE *, DWORD, KB_OA_W705 *, KB_IOSB_W705 *, void *, ULONG, ULONG, ULONG, ULONG, void *, ULONG))
+        tt_cached_builtin(&s_create, "ntdll", "NtCreateFile");
+    if (!pDos2Nt || !pFreeUs || !pCreate) {
+        tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED);
+        return (HANDLE)(uintptr_t)-1;
+    }
+    struct cd2_sc_t {
+        UNICODE_STRING nt_path;
+        KB_OA_W705 oa;
+        KB_IOSB_W705 iosb;
+        HANDLE h;
+    };
+    tt::GuestScratch<cd2_sc_t> sc;
+    if (!sc.ptr) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return (HANDLE)(uintptr_t)-1; }
+    LONG st = pDos2Nt(path, &sc->nt_path, nullptr, nullptr);
+    if (st < 0) {
+        tt_set_last_error(kb_ntstatus_to_win32(st));
+        return (HANDLE)(uintptr_t)-1;
+    }
+    sc->oa.Length = sizeof(KB_OA_W705);
+    sc->oa.RootDirectory = nullptr;
+    sc->oa.ObjectName = &sc->nt_path;
+    sc->oa.Attributes = 0x40u /* OBJ_CASE_INSENSITIVE */ |
+                        ((has_sa && sa_copy.bInheritHandle) ? 0x2u /* OBJ_INHERIT */ : 0u) |
+                        ((dirFlags & 1u) ? 0x1000u /* OBJ_DONT_REPARSE */ : 0u);
+    sc->oa.SecurityDescriptor = has_sa ? sa_copy.lpSecurityDescriptor : nullptr;
+    sc->oa.SecurityQualityOfService = nullptr;
+    sc->h = nullptr;
+    DWORD eff_access = desiredAccess | 0x00100000u /* SYNCHRONIZE */;
+    st = pCreate(&sc->h, eff_access, &sc->oa, &sc->iosb, nullptr,
+                 0x10u /* FILE_ATTRIBUTE_DIRECTORY */, shareMode, 2u /* FILE_CREATE */,
+                 0x00000021u /* FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT */, nullptr, 0);
+    pFreeUs(&sc->nt_path);
+    if (st < 0) {
+        tt_set_last_error(kb_ntstatus_to_win32(st));
+        return (HANDLE)(uintptr_t)-1;
+    }
+    return sc->h;
+}
+
+static BOOL kb_delete_no_redirect_w(const WCHAR *path, bool is_dir)
+{
+    if (!path) {
+        tt_set_last_error(ERROR_PATH_NOT_FOUND);
+        return FALSE;
+    }
+    static void *s_dos2nt, *s_free_us, *s_open, *s_setinfo, *s_close;
+    auto pDos2Nt = (LONG (WINAPI *)(const WCHAR *, UNICODE_STRING *, WCHAR **, void *))
+        tt_cached_builtin(&s_dos2nt, "ntdll", "RtlDosPathNameToNtPathName_U_WithStatus");
+    auto pFreeUs = (void (WINAPI *)(UNICODE_STRING *))tt_cached_builtin(&s_free_us, "ntdll", "RtlFreeUnicodeString");
+    auto pOpen = (LONG (WINAPI *)(HANDLE *, DWORD, KB_OA_W705 *, KB_IOSB_W705 *, ULONG, ULONG))
+        tt_cached_builtin(&s_open, "ntdll", "NtOpenFile");
+    auto pSetInfo = (LONG (WINAPI *)(HANDLE, KB_IOSB_W705 *, void *, ULONG, ULONG))
+        tt_cached_builtin(&s_setinfo, "ntdll", "NtSetInformationFile");
+    auto pClose = (LONG (WINAPI *)(HANDLE))tt_cached_builtin(&s_close, "ntdll", "NtClose");
+    if (!pDos2Nt || !pFreeUs || !pOpen || !pSetInfo || !pClose) {
+        tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED);
+        return FALSE;
+    }
+    struct del2_sc_t {
+        UNICODE_STRING nt_path;
+        KB_OA_W705 oa;
+        KB_IOSB_W705 iosb;
+        HANDLE h;
+        BYTE disp;
+    };
+    tt::GuestScratch<del2_sc_t> sc;
+    if (!sc.ptr) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    LONG st = pDos2Nt(path, &sc->nt_path, nullptr, nullptr);
+    if (st < 0) {
+        tt_set_last_error(kb_ntstatus_to_win32(st));
+        return FALSE;
+    }
+    sc->oa.Length = sizeof(KB_OA_W705);
+    sc->oa.RootDirectory = nullptr;
+    sc->oa.ObjectName = &sc->nt_path;
+    sc->oa.Attributes = 0x1040u /* OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE */;
+    sc->oa.SecurityDescriptor = nullptr;
+    sc->oa.SecurityQualityOfService = nullptr;
+    sc->h = nullptr;
+    ULONG opts = (is_dir ? 0x00000001u /* FILE_DIRECTORY_FILE */ : 0x00000040u /* FILE_NON_DIRECTORY_FILE */) |
+                 0x00200000u /* FILE_OPEN_REPARSE_POINT */ |
+                 0x00000020u /* FILE_SYNCHRONOUS_IO_NONALERT */;
+    st = pOpen(&sc->h, 0x00110000u /* DELETE | SYNCHRONIZE */, &sc->oa, &sc->iosb, 7u /* SHARE_R|W|D */, opts);
+    pFreeUs(&sc->nt_path);
+    if (st < 0) {
+        tt_set_last_error(kb_ntstatus_to_win32(st));
+        return FALSE;
+    }
+    sc->disp = 1;
+    st = pSetInfo(sc->h, &sc->iosb, &sc->disp, 1, 13u /* FileDispositionInformation */);
+    pClose(sc->h);
+    if (st < 0) {
+        tt_set_last_error(kb_ntstatus_to_win32(st));
+        return FALSE;
+    }
+    tt_set_last_error(0);
+    return TRUE;
+}
+
 static WINAPI HANDLE tt_CreateDirectory2A(const char *path, DWORD desiredAccess, DWORD shareMode, DWORD dirFlags, void *sa)
 {
-    (void)dirFlags;
-    static void *cd_s_, *cf_s_;
-    auto pCD = (BOOL (WINAPI *)(const char *, void *))tt_cached_builtin(&cd_s_, "kernel32", "CreateDirectoryA");
-    auto pCF = (HANDLE (WINAPI *)(const char *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE))tt_cached_builtin(&cf_s_, "kernel32", "CreateFileA");
-    if (!pCD || !pCF) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return (HANDLE)(uintptr_t)-1; }
-    if (!pCD(path, sa)) return (HANDLE)(uintptr_t)-1;
-    return pCF(path, desiredAccess, shareMode, sa, 3 /* OPEN_EXISTING */, 0x02000000 /* FILE_FLAG_BACKUP_SEMANTICS */, nullptr);
+    if (dirFlags & ~1u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (HANDLE)(uintptr_t)-1; }
+    WCHAR *w = nullptr;
+    if (!kb_copy_astr_to_guest_wstr(path, &w)) return (HANDLE)(uintptr_t)-1;
+    HANDLE h = kb_create_directory2_w(w, desiredAccess, shareMode, dirFlags, sa);
+    DWORD saved = tt_get_last_error();
+    tt_heap_free(w);
+    tt_set_last_error(saved);
+    return h;
 }
 
 static WINAPI HANDLE tt_CreateDirectory2W(const WCHAR *path, DWORD desiredAccess, DWORD shareMode, DWORD dirFlags, void *sa)
 {
-    (void)dirFlags;
-    static void *cd_s_, *cf_s_;
-    auto pCD = (BOOL (WINAPI *)(const WCHAR *, void *))tt_cached_builtin(&cd_s_, "kernel32", "CreateDirectoryW");
-    auto pCF = (HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE))tt_cached_builtin(&cf_s_, "kernel32", "CreateFileW");
-    if (!pCD || !pCF) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return (HANDLE)(uintptr_t)-1; }
-    if (!pCD(path, sa)) return (HANDLE)(uintptr_t)-1;
-    return pCF(path, desiredAccess, shareMode, sa, 3 /* OPEN_EXISTING */, 0x02000000 /* FILE_FLAG_BACKUP_SEMANTICS */, nullptr);
+    return kb_create_directory2_w(path, desiredAccess, shareMode, dirFlags, sa);
 }
 
 static WINAPI HANDLE tt_CreateFile3(const WCHAR *name, DWORD access, DWORD share, DWORD disp, void *extParams)
@@ -3264,32 +3432,51 @@ static WINAPI HANDLE tt_CreateFile3(const WCHAR *name, DWORD access, DWORD share
     return (HANDLE)(uintptr_t)-1;
 }
 
-static WINAPI BOOL tt_DeleteFile2A(const char *path, DWORD flags)
+static WINAPI BOOL tt_DeleteFile2W(const WCHAR *path, DWORD flags)
 {
-    if (flags & ~0x3u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    static void *s_; auto fn = (BOOL (WINAPI *)(const char *))tt_cached_builtin(&s_, "kernel32", "DeleteFileA");
+    /* Win11 26100 DeleteFile2W (S137-RP-02): FILE_FLAG_DISALLOW_PATH_REDIRECTS (0x00010000) -> OBJ_DONT_REPARSE
+     * + LastError=0 on success; other flags delegate to DeleteFileW (accepts 0x1, returns ERROR_ACCESS_DENIED on RO+0x2) */
+    if (flags & 0x00010000u) return kb_delete_no_redirect_w(path, false);
+    static void *s_; auto fn = (BOOL (WINAPI *)(const WCHAR *))tt_cached_builtin(&s_, "kernel32", "DeleteFileW");
     return fn ? fn(path) : FALSE;
 }
 
-static WINAPI BOOL tt_DeleteFile2W(const WCHAR *path, DWORD flags)
+static WINAPI BOOL tt_DeleteFile2A(const char *path, DWORD flags)
 {
-    if (flags & ~0x3u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    static void *s_; auto fn = (BOOL (WINAPI *)(const WCHAR *))tt_cached_builtin(&s_, "kernel32", "DeleteFileW");
+    if (!(flags & 0x00010000u)) {
+        static void *s_; auto fn = (BOOL (WINAPI *)(const char *))tt_cached_builtin(&s_, "kernel32", "DeleteFileA");
+        return fn ? fn(path) : FALSE;
+    }
+    WCHAR *w = nullptr;
+    if (!kb_copy_astr_to_guest_wstr(path, &w)) return FALSE;
+    BOOL ok = kb_delete_no_redirect_w(w, false);
+    DWORD saved = tt_get_last_error();
+    tt_heap_free(w);
+    tt_set_last_error(saved);
+    return ok;
+}
+
+static WINAPI BOOL tt_RemoveDirectory2W(const WCHAR *path, DWORD flags)
+{
+    /* Win11 26100 DIRECTORY_FLAGS (S137-RP-02): 1 = DIRECTORY_FLAGS_DISALLOW_PATH_REDIRECTS */
+    if (flags & 1u) return kb_delete_no_redirect_w(path, true);
+    static void *s_; auto fn = (BOOL (WINAPI *)(const WCHAR *))tt_cached_builtin(&s_, "kernel32", "RemoveDirectoryW");
     return fn ? fn(path) : FALSE;
 }
 
 static WINAPI BOOL tt_RemoveDirectory2A(const char *path, DWORD flags)
 {
-    if (flags & ~0x3u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    static void *s_; auto fn = (BOOL (WINAPI *)(const char *))tt_cached_builtin(&s_, "kernel32", "RemoveDirectoryA");
-    return fn ? fn(path) : FALSE;
-}
-
-static WINAPI BOOL tt_RemoveDirectory2W(const WCHAR *path, DWORD flags)
-{
-    if (flags & ~0x3u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    static void *s_; auto fn = (BOOL (WINAPI *)(const WCHAR *))tt_cached_builtin(&s_, "kernel32", "RemoveDirectoryW");
-    return fn ? fn(path) : FALSE;
+    if (!(flags & 1u)) {
+        static void *s_; auto fn = (BOOL (WINAPI *)(const char *))tt_cached_builtin(&s_, "kernel32", "RemoveDirectoryA");
+        return fn ? fn(path) : FALSE;
+    }
+    WCHAR *w = nullptr;
+    if (!kb_copy_astr_to_guest_wstr(path, &w)) return FALSE;
+    BOOL ok = kb_delete_no_redirect_w(w, true);
+    DWORD saved = tt_get_last_error();
+    tt_heap_free(w);
+    tt_set_last_error(saved);
+    return ok;
 }
 
 struct FILE_STAT_INFO_W705 {

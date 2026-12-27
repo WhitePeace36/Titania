@@ -3362,24 +3362,41 @@ static WINAPI NTSTATUS tt_RtlWow64GetThreadSelectorEntry(HANDLE thread_h, THREAD
  * a 64-bit process (the x64 runtime) has its real ones. */
 struct PBI64_ { LONG ExitStatus; alignas(8) ULONG64 PebBaseAddress; alignas(8) ULONG64 AffinityMask; LONG BasePriority; alignas(8) ULONG64 UniqueProcessId, InheritedFromUniqueProcessId; };
 static_assert(sizeof(PBI64_) == 48 && __builtin_offsetof(PBI64_, PebBaseAddress) == 8 && __builtin_offsetof(PBI64_, UniqueProcessId) == 32, "PROCESS_BASIC_INFORMATION64");
+struct QL64_ {
+    alignas(8) ULONG64 PagedPoolLimit, NonPagedPoolLimit, MinimumWorkingSetSize, MaximumWorkingSetSize, PagefileLimit;
+    alignas(8) int64_t TimeLimit;
+};
+static_assert(sizeof(QL64_) == 48, "QUOTA_LIMITS64");
+struct VMC64_EX2_ {
+    alignas(8) ULONG64 PeakVirtualSize, VirtualSize;
+    ULONG PageFaultCount;
+    alignas(8) ULONG64 PeakWorkingSetSize, WorkingSetSize;
+    alignas(8) ULONG64 QuotaPeakPagedPoolUsage, QuotaPagedPoolUsage;
+    alignas(8) ULONG64 QuotaPeakNonPagedPoolUsage, QuotaNonPagedPoolUsage;
+    alignas(8) ULONG64 PagefileUsage, PeakPagefileUsage;
+    alignas(8) ULONG64 PrivateUsage;
+    alignas(8) ULONG64 PrivateWorkingSetSize;
+    alignas(8) ULONG64 SharedCommitUsage;
+};
+static_assert(sizeof(VMC64_EX2_) == 112 && __builtin_offsetof(VMC64_EX2_, PeakWorkingSetSize) == 24 && __builtin_offsetof(VMC64_EX2_, PrivateUsage) == 88, "VM_COUNTERS_EX2_64");
+
 static WINAPI NTSTATUS tt_NtWow64QueryInformationProcess64(HANDLE h, ULONG cls, void *buf, ULONG len, ULONG *ret)
 {
     NTSTATUS st = 0;
     if (ret && !probe_wr(ret, sizeof *ret, &st)) return st;
+    auto qip32 = [&](ULONG c, void *b, ULONG l, ULONG *r) -> NTSTATUS {
+        NTSTATUS res = 0;
+        if (!::tt_ntdll_hooked_qip(h, c, b, l, r, &res))
+            res = tt_nt_query_info_process_internal(h, (int)c, b, l, r);
+        return res;
+    };
     if (cls == 27 /* ProcessImageFileName */ || cls == 43 /* ProcessImageFileNameWin32 */ || cls == 60 /* ProcessCommandLineInformation */) {
         std::vector<uint8_t> tmp(512, 0);
         ULONG r32 = 0;
-        NTSTATUS e = 0;
-        auto qip32 = [&](void *b, ULONG l, ULONG *r) -> NTSTATUS {
-            NTSTATUS res = 0;
-            if (!::tt_ntdll_hooked_qip(h, cls, b, l, r, &res))
-                res = tt_nt_query_info_process_internal(h, cls, b, l, r);
-            return res;
-        };
-        e = qip32(tmp.data(), (ULONG)tmp.size(), &r32);
-        if ((e == ST_INFO_LENGTH_MISMATCH || e == ST_BUFFER_TOO_SMALL) && r32 > tmp.size() && r32 <= (1u << 20)) {
+        NTSTATUS e = qip32(cls, tmp.data(), (ULONG)tmp.size(), &r32);
+        if ((e == ST_INFO_LENGTH_MISMATCH || e == ST_BUFFER_TOO_SMALL) && r32 > tmp.size() && tt::try_alloc_probe(r32)) {
             tmp.assign(r32, 0);
-            e = qip32(tmp.data(), r32, &r32);
+            e = qip32(cls, tmp.data(), r32, &r32);
         }
         if (e) {
             if ((e == ST_INFO_LENGTH_MISMATCH || e == ST_BUFFER_TOO_SMALL) && ret && r32 >= 8u) {
@@ -3404,17 +3421,166 @@ static WINAPI NTSTATUS tt_NtWow64QueryInformationProcess64(HANDLE h, ULONG cls, 
         if (str_bytes) memcpy((uint8_t *)buf + 16, tmp.data() + 8, str_bytes);
         return ST_OK;
     }
-    /* shortcut: ProcessBasicInformation + string classes above; widen others when one is needed */
-    if (cls != 0) return ST_NOT_IMPLEMENTED;
-    ULONG need = sizeof(PBI64_);
-    if (ret) memcpy(ret, &need, sizeof need);
-    if (len != need) return ST_INFO_LENGTH_MISMATCH;
+    /* Size-invariant classes: identical layout on 32-bit and 64-bit */
+    switch (cls) {
+    case 2:  /* ProcessIoCounters (48B) */
+    case 4:  /* ProcessTimes (32B) */
+    case 12: /* ProcessDefaultHardErrorMode (4B) */
+    case 18: /* ProcessPriorityClass (2B) */
+    case 20: /* ProcessHandleCount (4B/8B) */
+    case 22: /* ProcessPriorityBoost (4B) */
+    case 24: /* ProcessSessionInformation (4B) */
+    case 29: /* ProcessBreakOnTermination (4B) */
+    case 31: /* ProcessDebugFlags (4B) */
+    case 33: /* ProcessIoPriority (4B) */
+    case 34: /* ProcessExecuteFlags (4B) */
+    case 36: /* ProcessCookie (4B) */
+    case 38: /* ProcessCycleTime (16B) */
+    case 39: /* ProcessPagePriority (4B) */
+    case 47: /* ProcessGroupInformation (USHORT[]) */
+    case 52: /* ProcessMitigationPolicy (8B in/out) */
+    case 61: /* ProcessProtectionInformation (1B) */
+    case 64: /* ProcessTelemetryIdInformation (96B) */
+    case 77: /* ProcessPowerThrottlingState (12B) */
+    case 97: /* ProcessLeapSecondInformation (8B) */ {
+        if (len && !probe_wr(buf, len, &st)) return st;
+        ULONG rl = 0;
+        NTSTATUS e = qip32(cls, buf, len, ret ? &rl : nullptr);
+        if (ret && (e == ST_OK || e == ST_INFO_LENGTH_MISMATCH || e == ST_BUFFER_TOO_SMALL))
+            memcpy(ret, &rl, sizeof rl);
+        return e;
+    }
+    case 75: /* ProcessSubsystemInformation (4B, x64-native class) */ {
+        ULONG need = 4u;
+        if (len != need) return ST_INFO_LENGTH_MISMATCH;
+        if (!probe_wr(buf, need, &st)) return st;
+        /* Validate handle & query rights using class 24 */
+        ULONG dummy = 0;
+        NTSTATUS e = qip32(24, &dummy, sizeof dummy, nullptr);
+        if (e) return e;
+        ULONG subsys = 0; /* SubsystemInformationTypeWin32 */
+        memcpy(buf, &subsys, sizeof subsys);
+        if (ret) memcpy(ret, &need, sizeof need);
+        return ST_OK;
+    }
+    case 1: /* ProcessQuotaLimits -> QUOTA_LIMITS64 (48B) */ {
+        ULONG need = sizeof(QL64_);
+        if (ret) memcpy(ret, &need, sizeof need);
+        if (len != need) return ST_INFO_LENGTH_MISMATCH;
+        if (!probe_wr(buf, need, &st)) return st;
+        struct { ULONG Paged, NonPaged, MinWs, MaxWs, Pagefile; alignas(8) int64_t TimeLimit; } q32{};
+        static_assert(sizeof q32 == 32, "QUOTA_LIMITS32");
+        NTSTATUS e = qip32(1, &q32, sizeof q32, nullptr);
+        if (e) return e;
+        auto ext = [](ULONG v) -> ULONG64 { return v == ~0u ? ~0ull : (ULONG64)v; };
+        QL64_ q64 = { ext(q32.Paged), ext(q32.NonPaged), q32.MinWs, q32.MaxWs, ext(q32.Pagefile), q32.TimeLimit };
+        memcpy(buf, &q64, sizeof q64);
+        return ST_OK;
+    }
+    case 3: /* ProcessVmCounters -> VM_COUNTERS64 (88B / 96B / 112B) */ {
+        if (len != 88u && len != 96u && len != 112u) {
+            ULONG need = 88u;
+            if (ret) memcpy(ret, &need, sizeof need);
+            return ST_INFO_LENGTH_MISMATCH;
+        }
+        if (!probe_wr(buf, len, &st)) return st;
+        struct {
+            ULONG PeakVirtualSize, VirtualSize, PageFaultCount, PeakWorkingSetSize, WorkingSetSize;
+            ULONG QuotaPeakPagedPoolUsage, QuotaPagedPoolUsage, QuotaPeakNonPagedPoolUsage, QuotaNonPagedPoolUsage;
+            ULONG PagefileUsage, PeakPagefileUsage, PrivateUsage, PrivateWorkingSetSize;
+            alignas(8) ULONG64 SharedCommitUsage;
+        } v32{};
+        static_assert(sizeof v32 == 64, "VM_COUNTERS_EX2_32");
+        NTSTATUS e = qip32(3, &v32, sizeof v32, nullptr);
+        if (e) return e;
+        VMC64_EX2_ v64 = {};
+        v64.PeakVirtualSize = v32.PeakVirtualSize;
+        v64.VirtualSize = v32.VirtualSize;
+        v64.PageFaultCount = v32.PageFaultCount;
+        v64.PeakWorkingSetSize = v32.PeakWorkingSetSize;
+        v64.WorkingSetSize = v32.WorkingSetSize;
+        v64.QuotaPeakPagedPoolUsage = v32.QuotaPeakPagedPoolUsage;
+        v64.QuotaPagedPoolUsage = v32.QuotaPagedPoolUsage;
+        v64.QuotaPeakNonPagedPoolUsage = v32.QuotaPeakNonPagedPoolUsage;
+        v64.QuotaNonPagedPoolUsage = v32.QuotaNonPagedPoolUsage;
+        v64.PagefileUsage = v32.PagefileUsage;
+        v64.PeakPagefileUsage = v32.PeakPagefileUsage;
+        v64.PrivateUsage = v32.PrivateUsage;
+        v64.PrivateWorkingSetSize = v32.PrivateWorkingSetSize;
+        v64.SharedCommitUsage = v32.SharedCommitUsage;
+        memcpy(buf, &v64, len);
+        if (ret) memcpy(ret, &len, sizeof len);
+        return ST_OK;
+    }
+    case 7:  /* ProcessDebugPort -> ULONG64 (8B) */
+    case 26: /* ProcessWow64Information -> ULONG64 (8B) */
+    case 30: /* ProcessDebugObjectHandle -> ULONG64 (8B) */ {
+        ULONG need = 8u;
+        if (len != need) {
+            if (ret) memcpy(ret, &need, sizeof need);
+            return ST_INFO_LENGTH_MISMATCH;
+        }
+        if (!probe_wr(buf, need, &st)) return st;
+        ULONG v32 = 0;
+        NTSTATUS e = qip32(cls, &v32, sizeof v32, nullptr);
+        if (e) return e;
+        ULONG64 v64 = (cls == 7 && v32 == ~0u) ? ~0ull : (ULONG64)v32;
+        memcpy(buf, &v64, sizeof v64);
+        if (ret) memcpy(ret, &need, sizeof need);
+        return ST_OK;
+    }
+    case 21: /* ProcessAffinityMask -> ULONG64 (8B; x64-only in qip_tbl on !TT_64) */
+    case 49: /* ProcessConsoleHostProcess -> ULONG64 (8B; x64-only in qip_tbl on !TT_64) */ {
+        ULONG need = 8u;
+        if (len != need) {
+            if (ret) memcpy(ret, &need, sizeof need);
+            return ST_INFO_LENGTH_MISMATCH;
+        }
+        if (!probe_wr(buf, need, &st)) return st;
+        /* Validate handle & PROCESS_QUERY_LIMITED_INFORMATION via class 24 */
+        ULONG dummy = 0;
+        NTSTATUS e = qip32(24, &dummy, sizeof dummy, nullptr);
+        if (e) return e;
+        ULONG64 v64 = 0;
+        if (cls == 21) {
+            extern LONG tt_process_sched_info(bool set, HANDLE h, int cls, void *buf, ULONG len, ULONG *ret);
+            ULONG_PTR mask = 0;
+            e = (NTSTATUS)tt_process_sched_info(false, h, 21, &mask, (ULONG)sizeof mask, nullptr);
+            if (e) return e;
+            v64 = (ULONG64)mask;
+        }
+        memcpy(buf, &v64, sizeof v64);
+        if (ret) memcpy(ret, &need, sizeof need);
+        return ST_OK;
+    }
+    case 14: /* ProcessPooledUsageAndLimits -> 9 * ULONG64 (72B) */ {
+        ULONG need = 72u;
+        if (len != need) {
+            if (ret) memcpy(ret, &need, sizeof need);
+            return ST_INFO_LENGTH_MISMATCH;
+        }
+        if (!probe_wr(buf, need, &st)) return st;
+        ULONG v32[9] = {};
+        NTSTATUS e = qip32(14, v32, sizeof v32, nullptr);
+        if (e) return e;
+        ULONG64 v64[9];
+        for (int i = 0; i < 9; i++) v64[i] = (v32[i] == ~0u) ? ~0ull : (ULONG64)v32[i];
+        memcpy(buf, v64, sizeof v64);
+        if (ret) memcpy(ret, &need, sizeof need);
+        return ST_OK;
+    }
+    case 0: break;
+    default: return ST_INVALID_INFO_CLASS;
+    }
+    if (len != sizeof(PBI64_) && len != 64u) {
+        ULONG need = sizeof(PBI64_);
+        if (ret) memcpy(ret, &need, sizeof need);
+        return ST_INFO_LENGTH_MISMATCH;
+    }
     if (!probe_wr(buf, len, &st)) return st;
-    struct { LONG ExitStatus; ULONG Peb, Affinity; LONG BasePriority; ULONG Pid, PPid; } b32;
+    struct { LONG ExitStatus; ULONG Peb, Affinity; LONG BasePriority; ULONG Pid, PPid; } b32{};
     static_assert(sizeof b32 == 24, "PROCESS_BASIC_INFORMATION");
-    NTSTATUS e = 0;
-    if (!::tt_ntdll_hooked_qip(h, 0, &b32, sizeof b32, nullptr, &e))
-        e = tt_nt_query_info_process_internal(h, 0, &b32, sizeof b32, nullptr);
+    NTSTATUS e = qip32(0, &b32, sizeof b32, nullptr);
     if (e) return e;
     PBI64_ o = {};
     o.ExitStatus = b32.ExitStatus; o.AffinityMask = b32.Affinity; o.BasePriority = b32.BasePriority;
@@ -3442,7 +3608,18 @@ static WINAPI NTSTATUS tt_NtWow64QueryInformationProcess64(HANDLE h, ULONG cls, 
         if (!peb) peb = tt_process_peb(tt_linux_id(b32.Pid));
         if (peb >= 0x1000u) o.PebBaseAddress = peb - 0x1000u;   /* WoW64 PEB64 at PEB32 - 0x1000 */
     }
-    memcpy(buf, &o, sizeof o);
+    if (len == 64u) {
+        uint8_t ext64[64] = {};
+        ULONG64 sz64 = 64u;
+        ULONG flags = (is32 > 0 ? 2u : 0u) | (o.ExitStatus != 0x103 ? 4u : 0u);
+        memcpy(ext64, &sz64, 8);
+        memcpy(ext64 + 8, &o, sizeof o);
+        memcpy(ext64 + 56, &flags, 4);
+        memcpy(buf, ext64, sizeof ext64);
+    } else {
+        memcpy(buf, &o, sizeof o);
+    }
+    if (ret) memcpy(ret, &len, sizeof len);
     return ST_OK;
 }
 /* memory at 64-bit addresses: below 4 GB as NtReadVirtualMemory, above it only a 64-bit process has any (read through

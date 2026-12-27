@@ -8,6 +8,7 @@
 #include "wic.h"
 #include "util/dib.h"
 #include "util/endian.h"
+#include "util/try_alloc.h"
 #include <zlib.h>
 #include <algorithm>
 #include <new>
@@ -347,7 +348,10 @@ public:
     bool le = true;
     struct Ifd {
         size_t off; UINT bps = 1, spp = 1, comp = 1, photo = 1, predictor = 1, planar = 1, extra = 0, rps = 0xffffffff;
-        std::vector<uint32_t> strips, counts; std::vector<uint16_t> cmap; bool tiled = false;
+        UINT tile_w = 0, tile_h = 0;
+        std::vector<uint32_t> strips, counts, tile_offs, tile_counts;
+        std::vector<uint16_t> cmap;
+        bool tiled = false;
     };
     std::vector<Ifd> ifds;
     uint16_t g16(const BYTE *p) const { return le ? le16(p) : (uint16_t)(p[0] << 8 | p[1]); }
@@ -390,7 +394,24 @@ public:
                 case 296: unit = val(0); break;
                 case 317: d.predictor = val(0); break;
                 case 320: d.cmap.clear(); for (uint32_t k = 0; k < c; k++) d.cmap.push_back((uint16_t)val(k)); break;
-                case 322: case 323: case 324: case 325: d.tiled = true; break;
+                case 322: d.tile_w = val(0); d.tiled = true; break;
+                case 323: d.tile_h = val(0); d.tiled = true; break;
+                case 324: {
+                    d.tiled = true; d.tile_offs.clear();
+                    size_t tb = 0;
+                    if (c && (!tt::checked_mul((size_t)c, sizeof(uint32_t), &tb) || !tt::try_alloc_probe(tb))) return E_OUTOFMEMORY;
+                    d.tile_offs.reserve(c);
+                    for (uint32_t k = 0; k < c; k++) d.tile_offs.push_back(val(k));
+                    break;
+                }
+                case 325: {
+                    d.tiled = true; d.tile_counts.clear();
+                    size_t tb = 0;
+                    if (c && (!tt::checked_mul((size_t)c, sizeof(uint32_t), &tb) || !tt::try_alloc_probe(tb))) return E_OUTOFMEMORY;
+                    d.tile_counts.reserve(c);
+                    for (uint32_t k = 0; k < c; k++) d.tile_counts.push_back(val(k));
+                    break;
+                }
                 case 338: d.extra = val(0); break;
                 }
             }
@@ -398,15 +419,15 @@ public:
             if (subfiletype & 1) { if (next <= off) break; off = next; continue; }
             if (xr > 0 && yr > 0) { if (unit == 3) { xr *= 2.54; yr *= 2.54; } f.dx = xr; f.dy = yr; }
             const GUID *fmt = nullptr;
-            if (d.photo <= 1 && d.spp == 1) fmt = d.bps == 1 ? &GUID_WICPixelFormatBlackWhite : d.bps == 4 ? &GUID_WICPixelFormat4bppGray : d.bps == 8 ? &GUID_WICPixelFormat8bppGray : d.bps == 16 ? &GUID_WICPixelFormat16bppGray : d.bps == 32 ? &GUID_WICPixelFormat32bppGrayFloat : nullptr;
+            if (d.photo <= 1 && d.spp == 1) fmt = d.bps == 1 ? &GUID_WICPixelFormatBlackWhite : d.bps == 2 ? &GUID_WICPixelFormat2bppGray : d.bps == 4 ? &GUID_WICPixelFormat4bppGray : d.bps == 8 ? &GUID_WICPixelFormat8bppGray : d.bps == 16 ? &GUID_WICPixelFormat16bppGray : d.bps == 32 ? &GUID_WICPixelFormat32bppGrayFloat : nullptr;
             else if (d.photo <= 1 && d.spp == 2 && d.bps == 8) fmt = d.extra == 1 ? &GUID_WICPixelFormat32bppPBGRA : &GUID_WICPixelFormat32bppBGRA;
-            else if (d.photo == 2 && d.spp == 3) fmt = (d.bps == 1 || d.bps == 4 || d.bps == 8) ? &GUID_WICPixelFormat24bppBGR : d.bps == 16 ? &GUID_WICPixelFormat48bppRGB : d.bps == 32 ? &GUID_WICPixelFormat96bppRGBFloat : nullptr;
-            else if (d.photo == 2 && d.spp >= 4 && d.spp <= 0x100000u) fmt = (d.bps == 1 || d.bps == 4 || d.bps == 8) ? (d.extra == 1 ? &GUID_WICPixelFormat32bppPBGRA : &GUID_WICPixelFormat32bppBGRA) : d.bps == 16 ? (d.extra == 1 ? &GUID_WICPixelFormat64bppPRGBA : &GUID_WICPixelFormat64bppRGBA) : d.bps == 32 ? (d.extra == 1 ? &GUID_WICPixelFormat128bppPRGBAFloat : &GUID_WICPixelFormat128bppRGBAFloat) : nullptr;
-            else if (d.photo == 3 && d.spp == 1 && (d.bps == 1 || d.bps == 4 || d.bps == 8)) {
-                fmt = d.bps == 1 ? &GUID_WICPixelFormat1bppIndexed : d.bps == 4 ? &GUID_WICPixelFormat4bppIndexed : &GUID_WICPixelFormat8bppIndexed;
+            else if (d.photo == 2 && d.spp == 3) fmt = (d.bps == 1 || d.bps == 2 || d.bps == 4 || d.bps == 8) ? &GUID_WICPixelFormat24bppBGR : d.bps == 16 ? &GUID_WICPixelFormat48bppRGB : d.bps == 32 ? &GUID_WICPixelFormat96bppRGBFloat : nullptr;
+            else if (d.photo == 2 && d.spp >= 4 && d.spp <= 0x100000u) fmt = (d.bps == 1 || d.bps == 2 || d.bps == 4 || d.bps == 8) ? (d.extra == 1 ? &GUID_WICPixelFormat32bppPBGRA : &GUID_WICPixelFormat32bppBGRA) : d.bps == 16 ? (d.extra == 1 ? &GUID_WICPixelFormat64bppPRGBA : &GUID_WICPixelFormat64bppRGBA) : d.bps == 32 ? (d.extra == 1 ? &GUID_WICPixelFormat128bppPRGBAFloat : &GUID_WICPixelFormat128bppRGBAFloat) : nullptr;
+            else if (d.photo == 3 && d.spp == 1 && (d.bps == 1 || d.bps == 2 || d.bps == 4 || d.bps == 8)) {
+                fmt = d.bps == 1 ? &GUID_WICPixelFormat1bppIndexed : d.bps == 2 ? &GUID_WICPixelFormat2bppIndexed : d.bps == 4 ? &GUID_WICPixelFormat4bppIndexed : &GUID_WICPixelFormat8bppIndexed;
                 unsigned nc = 1u << d.bps;
                 if (d.cmap.size() >= 3 * nc) for (unsigned k = 0; k < nc; k++) f.pal.push_back(0xff000000u | (WICColor)(d.cmap[k] >> 8) << 16 | (WICColor)(d.cmap[nc + k] >> 8) << 8 | (d.cmap[2 * nc + k] >> 8));
-                else { bool ok; f.pal = wic_predefined_palette(d.bps == 1 ? WICBitmapPaletteTypeFixedBW : d.bps == 4 ? WICBitmapPaletteTypeFixedGray16 : WICBitmapPaletteTypeFixedGray256, false, &ok); }
+                else { bool ok; f.pal = wic_predefined_palette(d.bps == 1 ? WICBitmapPaletteTypeFixedBW : d.bps == 2 ? WICBitmapPaletteTypeFixedGray4 : d.bps == 4 ? WICBitmapPaletteTypeFixedGray16 : WICBitmapPaletteTypeFixedGray256, false, &ok); }
                 f.has_pal = true;
             } else if (d.photo == 5 && d.spp == 4) fmt = d.bps == 8 ? &GUID_WICPixelFormat32bppCMYK : d.bps == 16 ? &GUID_WICPixelFormat64bppCMYK : nullptr;
             if (!f.w || !f.h || !fmt) { if (frames.empty() && ifds.empty() && !fmt && f.w) return WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT; }
@@ -465,11 +486,36 @@ public:
         *out = got;
         return true;
     }
+    static void copy_bits_row(BYTE *dst, uint64_t dst_bit, const BYTE *src, uint64_t nbits)
+    {
+        if ((dst_bit & 7u) == 0 && (nbits & 7u) == 0) {
+            memcpy(dst + (size_t)(dst_bit >> 3), src, (size_t)(nbits >> 3));
+            return;
+        }
+        for (uint64_t b = 0; b < nbits; b++) {
+            BYTE bit = (src[(size_t)(b >> 3)] >> (7u - (b & 7u))) & 1u;
+            uint64_t db = dst_bit + b;
+            BYTE mask = (BYTE)(1u << (7u - (db & 7u)));
+            if (bit) dst[(size_t)(db >> 3)] |= mask;
+            else dst[(size_t)(db >> 3)] &= (BYTE)~mask;
+        }
+    }
+    static void scatter_subbyte_plane(BYTE *dst_row, const BYTE *src_row, UINT x0, UINT copy_w, UINT bps, UINT spp, UINT c)
+    {
+        const UINT mask = (1u << bps) - 1u;
+        for (UINT x = 0; x < copy_w; x++) {
+            uint64_t sbit = (uint64_t)x * bps;
+            UINT val = (src_row[(size_t)(sbit >> 3)] >> (8u - bps - (sbit & 7u))) & mask;
+            uint64_t dbit = ((uint64_t)(x0 + x) * spp + c) * bps;
+            UINT shift = 8u - bps - (UINT)(dbit & 7u);
+            dst_row[(size_t)(dbit >> 3)] = (BYTE)((dst_row[(size_t)(dbit >> 3)] & ~(mask << shift)) | (val << shift));
+        }
+    }
     HRESULT decode(UINT i, BYTE *dst, UINT stride) override
     {
         const wic_frame_info &f = frames[i];
         const Ifd &d = ifds[i];
-        if (d.tiled || (d.planar != 1 && d.planar != 2)) return WINCODEC_ERR_UNSUPPORTEDOPERATION;
+        if (d.planar != 1 && d.planar != 2) return WINCODEC_ERR_UNSUPPORTEDOPERATION;
         const BYTE *p = data->p; size_t n = data->n;
         uint64_t bits_per_px = 0, row_bits = 0;
         if (!d.spp ||
@@ -489,80 +535,153 @@ public:
         if (!wic_alloc_size(srb, f.h, 1, &want)) return E_OUTOFMEMORY;
         if (d.spp > 256u) return WINCODEC_ERR_BADIMAGE;
         if (!raw.alloc(want)) return E_OUTOFMEMORY;
-        UINT rps = std::min<UINT>(d.rps ? d.rps : f.h, f.h);
-        auto decomp_strip = [&](uint64_t sidx, BYTE *o, size_t strip_want) -> HRESULT {
-            if (sidx >= d.strips.size()) return S_OK;
-            size_t so = d.strips[(size_t)sidx], sc = sidx < d.counts.size() ? d.counts[(size_t)sidx] : n - so;
+        auto decomp_chunk = [&](const std::vector<uint32_t> &offs, const std::vector<uint32_t> &cnts,
+                                uint64_t sidx, BYTE *o, size_t chunk_want) -> HRESULT {
+            if (sidx >= offs.size()) return S_OK;
+            size_t so = offs[(size_t)sidx], sc = sidx < cnts.size() ? cnts[(size_t)sidx] : n - so;
             if (so >= n) return S_OK;
             sc = std::min(sc, n - so);
             switch (d.comp) {
-            case 1: memcpy(o, p + so, std::min(n - so, strip_want)); return S_OK;
-            case 32773: unpackbits(p + so, sc, o, strip_want); return S_OK;
-            case 5: { size_t l; return unlzw(p + so, sc, o, strip_want, &l) ? S_OK : WINCODEC_ERR_BADIMAGE; }
+            case 1: memcpy(o, p + so, std::min(n - so, chunk_want)); return S_OK;
+            case 32773: unpackbits(p + so, sc, o, chunk_want); return S_OK;
+            case 5: { size_t l; return unlzw(p + so, sc, o, chunk_want, &l) ? S_OK : WINCODEC_ERR_BADIMAGE; }
             case 8: case 32946: {
-                uLongf len = (uLongf)strip_want;
+                uLongf len = (uLongf)chunk_want;
                 int r = uncompress(o, &len, p + so, (uLong)sc);
                 return (r != Z_OK && r != Z_BUF_ERROR) ? WINCODEC_ERR_BADIMAGE : S_OK;
             }
             default: return WINCODEC_ERR_UNSUPPORTEDOPERATION;
             }
         };
-        if (d.planar == 2) {
-            if (d.bps != 8 && d.bps != 16 && d.bps != 32) return WINCODEC_ERR_UNSUPPORTEDOPERATION;
-            UINT bpc = d.bps / 8;
-            uint64_t psrb64 = 0;
-            if (__builtin_mul_overflow((uint64_t)f.w, (uint64_t)bpc, &psrb64) || !psrb64 || psrb64 > UINT32_MAX)
+        auto swap_and_unpredict = [&](BYTE *buf, size_t buf_sz, UINT row_w, UINT row_h, UINT row_bytes, UINT row_spp) -> HRESULT {
+            if (!le && d.bps == 16) for (size_t k = 0; k + 1 < buf_sz; k += 2) std::swap(buf[k], buf[k + 1]);
+            if (!le && d.bps == 32) for (size_t k = 0; k + 3 < buf_sz; k += 4) { std::swap(buf[k], buf[k + 3]); std::swap(buf[k + 1], buf[k + 2]); }
+            if (d.predictor == 2 && (d.bps == 8 || d.bps == 16)) {
+                uint64_t samples = 0;
+                if (__builtin_mul_overflow((uint64_t)row_w, (uint64_t)row_spp, &samples) ||
+                    samples > (uint64_t)row_bytes / (d.bps / 8))
+                    return WINCODEC_ERR_BADIMAGE;
+                for (UINT y = 0; y < row_h; y++) {
+                    BYTE *r = buf + (size_t)y * row_bytes;
+                    if (d.bps == 8) for (uint64_t x = row_spp; x < samples; x++) r[x] = (BYTE)(r[x] + r[x - row_spp]);
+                    else { uint16_t *r16 = (uint16_t *)(void *)r; for (uint64_t x = row_spp; x < samples; x++) r16[x] = (uint16_t)(r16[x] + r16[x - row_spp]); }
+                }
+            }
+            return S_OK;
+        };
+
+        if (d.tiled) {
+            if (!d.tile_w || !d.tile_h || d.tile_offs.empty()) return WINCODEC_ERR_BADIMAGE;
+            uint64_t tiles_x = ((uint64_t)f.w - 1) / d.tile_w + 1;
+            uint64_t tiles_y = ((uint64_t)f.h - 1) / d.tile_h + 1;
+            uint64_t tiles_per_plane = 0;
+            if (__builtin_mul_overflow(tiles_x, tiles_y, &tiles_per_plane)) return WINCODEC_ERR_BADIMAGE;
+            UINT tile_spp = (d.planar == 2) ? 1u : d.spp;
+            uint64_t tbpp = 0, trow_bits = 0;
+            if (__builtin_mul_overflow((uint64_t)d.bps, (uint64_t)tile_spp, &tbpp) ||
+                __builtin_mul_overflow((uint64_t)d.tile_w, tbpp, &trow_bits) ||
+                __builtin_add_overflow(trow_bits, 7ull, &trow_bits))
                 return WINCODEC_ERR_BADIMAGE;
-            UINT psrb = (UINT)psrb64;
-            size_t pwant = 0;
-            if (!wic_alloc_size(psrb, f.h, 1, &pwant)) return E_OUTOFMEMORY;
-            uint64_t strips_per_plane = ((uint64_t)f.h - 1) / rps + 1;
-            for (UINT c = 0; c < d.spp; c++) {
-                wic_buf plane;
-                if (!plane.alloc(pwant)) return E_OUTOFMEMORY;
-                size_t pgot = 0;
-                for (uint64_t s = 0; s < strips_per_plane && pgot < pwant; s++) {
-                    size_t sw = std::min<size_t>((size_t)psrb * rps, pwant - pgot);
-                    HRESULT hr = decomp_strip((uint64_t)c * strips_per_plane + s, plane.p + pgot, sw);
-                    if (FAILED(hr)) return hr;
-                    pgot += sw;
-                }
-                if (!le && d.bps == 16) for (size_t k = 0; k + 1 < pwant; k += 2) std::swap(plane.p[k], plane.p[k + 1]);
-                if (!le && d.bps == 32) for (size_t k = 0; k + 3 < pwant; k += 4) { std::swap(plane.p[k], plane.p[k + 3]); std::swap(plane.p[k + 1], plane.p[k + 2]); }
-                if (d.predictor == 2) {
-                    for (UINT y = 0; y < f.h; y++) {
-                        BYTE *r = plane.p + (size_t)y * psrb;
-                        if (d.bps == 8) for (UINT x = 1; x < f.w; x++) r[x] = (BYTE)(r[x] + r[x - 1]);
-                        else if (d.bps == 16) { uint16_t *r16 = (uint16_t *)(void *)r; for (UINT x = 1; x < f.w; x++) r16[x] = (uint16_t)(r16[x] + r16[x - 1]); }
+            uint64_t trb64 = trow_bits / 8;
+            if (!trb64 || trb64 > UINT32_MAX) return WINCODEC_ERR_BADIMAGE;
+            UINT trb = (UINT)trb64;
+            size_t tile_want = 0;
+            if (!wic_alloc_size(trb, d.tile_h, 1, &tile_want)) return E_OUTOFMEMORY;
+            wic_buf tile;
+            if (!tile.alloc(tile_want)) return E_OUTOFMEMORY;
+            UINT nplanes = (d.planar == 2) ? d.spp : 1u;
+            if (d.planar == 2 && d.bps != 1 && d.bps != 2 && d.bps != 4 && d.bps != 8 && d.bps != 16 && d.bps != 32)
+                return WINCODEC_ERR_UNSUPPORTEDOPERATION;
+            bool tile_done = false;
+            for (UINT c = 0; c < nplanes && !tile_done; c++) {
+                for (uint64_t ty = 0; ty < tiles_y && !tile_done; ty++) {
+                    UINT y0 = (UINT)(ty * d.tile_h);
+                    UINT copy_h = std::min<UINT>(d.tile_h, f.h - y0);
+                    for (uint64_t tx = 0; tx < tiles_x; tx++) {
+                        UINT x0 = (UINT)(tx * d.tile_w);
+                        UINT copy_w = std::min<UINT>(d.tile_w, f.w - x0);
+                        uint64_t tidx = 0;
+                        if (__builtin_mul_overflow((uint64_t)c, tiles_per_plane, &tidx) ||
+                            __builtin_add_overflow(tidx, ty * tiles_x + tx, &tidx))
+                            return WINCODEC_ERR_BADIMAGE;
+                        if (tidx >= d.tile_offs.size()) { tile_done = true; break; }
+                        memset(tile.p, 0, tile_want);
+                        HRESULT hr = decomp_chunk(d.tile_offs, d.tile_counts, tidx, tile.p, tile_want);
+                        if (FAILED(hr)) return hr;
+                        hr = swap_and_unpredict(tile.p, tile_want, d.tile_w, d.tile_h, trb, tile_spp);
+                        if (FAILED(hr)) return hr;
+                        if (d.planar == 1) {
+                            uint64_t dst_bit = (uint64_t)x0 * bits_per_px;
+                            uint64_t copy_bits = (uint64_t)copy_w * bits_per_px;
+                            for (UINT r = 0; r < copy_h; r++)
+                                copy_bits_row(raw.p + (size_t)(y0 + r) * srb, dst_bit, tile.p + (size_t)r * trb, copy_bits);
+                        } else if (d.bps >= 8) {
+                            UINT bpc = d.bps / 8;
+                            for (UINT r = 0; r < copy_h; r++) {
+                                const BYTE *srow = tile.p + (size_t)r * trb;
+                                BYTE *drow = raw.p + (size_t)(y0 + r) * srb;
+                                for (UINT x = 0; x < copy_w; x++)
+                                    memcpy(drow + ((size_t)(x0 + x) * d.spp + c) * bpc, srow + (size_t)x * bpc, bpc);
+                            }
+                        } else {
+                            for (UINT r = 0; r < copy_h; r++)
+                                scatter_subbyte_plane(raw.p + (size_t)(y0 + r) * srb, tile.p + (size_t)r * trb,
+                                                      x0, copy_w, d.bps, d.spp, c);
+                        }
                     }
-                }
-                for (UINT y = 0; y < f.h; y++) {
-                    const BYTE *src_row = plane.p + (size_t)y * psrb;
-                    BYTE *dst_row = raw.p + (size_t)y * srb;
-                    for (UINT x = 0; x < f.w; x++)
-                        memcpy(dst_row + ((size_t)x * d.spp + c) * bpc, src_row + (size_t)x * bpc, bpc);
                 }
             }
         } else {
-            size_t got = 0;
-            for (size_t s = 0; s < d.strips.size() && got < want; s++) {
-                size_t strip_want = std::min<size_t>((size_t)srb * rps, want - got);   /* rps <= h: no overflow */
-                HRESULT hr = decomp_strip(s, raw.p + got, strip_want);
-                if (FAILED(hr)) return hr;
-                got += strip_want;   /* a short strip reads as zeros */
-            }
-            if (!le && d.bps == 16) for (size_t k = 0; k + 1 < want; k += 2) std::swap(raw.p[k], raw.p[k + 1]);
-            if (!le && d.bps == 32) for (size_t k = 0; k + 3 < want; k += 4) { std::swap(raw.p[k], raw.p[k + 3]); std::swap(raw.p[k + 1], raw.p[k + 2]); }
-            if (d.predictor == 2 && (d.bps == 8 || d.bps == 16)) {
-                uint64_t samples = 0;
-                if (__builtin_mul_overflow((uint64_t)f.w, (uint64_t)d.spp, &samples) ||
-                    samples > (uint64_t)srb / (d.bps / 8))
+            UINT rps = std::min<UINT>(d.rps ? d.rps : f.h, f.h);
+            if (d.planar == 2) {
+                if (d.bps != 1 && d.bps != 2 && d.bps != 4 && d.bps != 8 && d.bps != 16 && d.bps != 32)
+                    return WINCODEC_ERR_UNSUPPORTEDOPERATION;
+                uint64_t prow_bits = 0;
+                if (__builtin_mul_overflow((uint64_t)f.w, (uint64_t)d.bps, &prow_bits) ||
+                    __builtin_add_overflow(prow_bits, 7ull, &prow_bits))
                     return WINCODEC_ERR_BADIMAGE;
-                for (UINT y = 0; y < f.h; y++) {
-                    BYTE *r = raw.p + (size_t)y * srb;
-                    if (d.bps == 8) for (uint64_t x = d.spp; x < samples; x++) r[x] = (BYTE)(r[x] + r[x - d.spp]);
-                    else { uint16_t *r16 = (uint16_t *)(void *)r; for (uint64_t x = d.spp; x < samples; x++) r16[x] = (uint16_t)(r16[x] + r16[x - d.spp]); }
+                uint64_t psrb64 = prow_bits / 8;
+                if (!psrb64 || psrb64 > UINT32_MAX) return WINCODEC_ERR_BADIMAGE;
+                UINT psrb = (UINT)psrb64;
+                size_t pwant = 0;
+                if (!wic_alloc_size(psrb, f.h, 1, &pwant)) return E_OUTOFMEMORY;
+                uint64_t strips_per_plane = ((uint64_t)f.h - 1) / rps + 1;
+                for (UINT c = 0; c < d.spp; c++) {
+                    wic_buf plane;
+                    if (!plane.alloc(pwant)) return E_OUTOFMEMORY;
+                    size_t pgot = 0;
+                    for (uint64_t s = 0; s < strips_per_plane && pgot < pwant; s++) {
+                        size_t sw = std::min<size_t>((size_t)psrb * rps, pwant - pgot);
+                        HRESULT hr = decomp_chunk(d.strips, d.counts, (uint64_t)c * strips_per_plane + s, plane.p + pgot, sw);
+                        if (FAILED(hr)) return hr;
+                        pgot += sw;
+                    }
+                    HRESULT hr = swap_and_unpredict(plane.p, pwant, f.w, f.h, psrb, 1u);
+                    if (FAILED(hr)) return hr;
+                    if (d.bps >= 8) {
+                        UINT bpc = d.bps / 8;
+                        for (UINT y = 0; y < f.h; y++) {
+                            const BYTE *src_row = plane.p + (size_t)y * psrb;
+                            BYTE *dst_row = raw.p + (size_t)y * srb;
+                            for (UINT x = 0; x < f.w; x++)
+                                memcpy(dst_row + ((size_t)x * d.spp + c) * bpc, src_row + (size_t)x * bpc, bpc);
+                        }
+                    } else {
+                        for (UINT y = 0; y < f.h; y++)
+                            scatter_subbyte_plane(raw.p + (size_t)y * srb, plane.p + (size_t)y * psrb,
+                                                  0, f.w, d.bps, d.spp, c);
+                    }
                 }
+            } else {
+                size_t got = 0;
+                for (size_t s = 0; s < d.strips.size() && got < want; s++) {
+                    size_t strip_want = std::min<size_t>((size_t)srb * rps, want - got);   /* rps <= h: no overflow */
+                    HRESULT hr = decomp_chunk(d.strips, d.counts, s, raw.p + got, strip_want);
+                    if (FAILED(hr)) return hr;
+                    got += strip_want;   /* a short strip reads as zeros */
+                }
+                HRESULT hr = swap_and_unpredict(raw.p, want, f.w, f.h, srb, d.spp);
+                if (FAILED(hr)) return hr;
             }
         }
         const wic_pf *pf = wic_pf_find(*f.fmt);
@@ -577,9 +696,10 @@ public:
         for (UINT y = 0; y < f.h; y++) {
             const BYTE *s = raw.p + (size_t)y * srb;
             BYTE *o = dst + (size_t)y * stride;
-            if (d.photo == 2 && (d.bps == 1 || d.bps == 4)) {
+            if (d.photo == 2 && (d.bps == 1 || d.bps == 2 || d.bps == 4)) {
                 auto sample_at = [&](uint64_t idx) -> BYTE {
                     if (d.bps == 1) return ((s[(size_t)(idx >> 3)] >> (7 - (idx & 7))) & 1) ? 255 : 0;
+                    if (d.bps == 2) { UINT v = (s[(size_t)(idx >> 2)] >> (6 - 2 * (idx & 3))) & 3u; return (BYTE)(v * 0x55u); }
                     UINT nib = (s[(size_t)(idx >> 1)] >> ((idx & 1) ? 0 : 4)) & 0xf;
                     return (BYTE)(nib * 0x11u);
                 };

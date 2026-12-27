@@ -17721,3 +17721,11 @@ src/gdi_text.cpp                     ^test_s135w34_s136w1_1440\b
 src/ole32_moniker.cpp                ^test_s135w34_s136w1_1440\b
 src/ntdll_vm.cpp                     ^test_s135w34_s136w1_1440\b
 tests/test_s135w34_s136w1_1440.c     ^test_s135w34_s136w1_1440\b
+# Whole-Codebase P1 Unimplemented Stubs Wave 1
+src/kernelbase_nls_ext.cpp           ^test_stubs_p1_w1_1440\b
+src/ntdll_sec_syscalls.cpp           ^test_stubs_p1_w1_1440\b
+src/ntdll_nls_ext.cpp                ^test_stubs_p1_w1_1440\b
+src/ntdll_syscalls_ext.cpp           ^test_stubs_p1_w1_1440\b
+src/dcomp.cpp                        ^test_stubs_p1_w1_1440\b
+src/wic_formats.cpp                  ^test_stubs_p1_w1_1440\b
+tests/test_stubs_p1_w1_1440.c        ^test_stubs_p1_w1_1440\b
