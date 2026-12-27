@@ -258,7 +258,6 @@ constexpr DWORD SDB_PATH_DOS_              = 0u;
 constexpr DWORD SDB_PATH_NT_               = 1u;
 constexpr DWORD SDB_MAGIC_                 = 0x66626473u; /* 'sdbf' */
 constexpr size_t SDB_HEADER_SIZE_          = 12u;
-constexpr size_t MAX_SDB_FILE_BYTES_       = 32u * 1024u * 1024u;
 constexpr DWORD GPLK_USER_                 = 1u;
 constexpr DWORD GPLK_MACHINE_              = 2u;
 constexpr DWORD PERM_LAYER_VALID_FLAGS_    = 0x7u;
@@ -842,10 +841,29 @@ bool pdb_read_binary_locked(const PdbEntry &e, TAGID ti, BYTE *buf, DWORD buf_si
 
 /* ---- Write helpers (caller holds pdb_lock) ---- */
 
+bool pdb_reserve_fallible(std::vector<BYTE> &v, size_t need)
+{
+    if (need > UINT32_MAX) return false;
+    if (need <= v.capacity()) return true;
+    size_t cap = need;
+    if (v.capacity()) {
+        size_t half = v.capacity() / 2u;
+        size_t grown = 0;
+        if (tt::checked_add(v.capacity(), half, &grown) && grown > cap && grown <= UINT32_MAX)
+            cap = grown;
+    }
+    if (!tt::try_alloc_probe(cap)) {
+        cap = need;
+        if (!tt::try_alloc_probe(cap)) return false;
+    }
+    v.reserve(cap);
+    return true;
+}
+
 bool pdb_append_bytes(PdbEntry &e, const void *src, size_t n)
 {
     size_t next_sz = 0;
-    if (!tt::checked_add(e.data.size(), n, &next_sz) || next_sz > MAX_SDB_FILE_BYTES_)
+    if (!tt::checked_add(e.data.size(), n, &next_sz) || !pdb_reserve_fallible(e.data, next_sz))
         return false;
     if (n) {
         const BYTE *p = (const BYTE *)src;
@@ -894,7 +912,7 @@ bool pdb_flush_indexes_header_locked(PdbEntry &e)
         WORD tb = TAG_INDEX_BITS_;
         size_t bits_sz_s = 0, new_total = 0;
         if (!tt::checked_mul((size_t)ix.dwEntries, sizeof(INDEX_RECORD_), &bits_sz_s) ||
-            bits_sz_s > MAX_SDB_FILE_BYTES_) {
+            bits_sz_s > UINT32_MAX) {
             ok = false;
             break;
         }
@@ -906,7 +924,7 @@ bool pdb_flush_indexes_header_locked(PdbEntry &e)
              pdb_append_bytes(e, &tb, 2) && pdb_append_bytes(e, &bits_sz, 4);
         if (!ok) break;
         ix.bits_data_off = e.data.size();
-        if (!tt::checked_add(e.data.size(), bits_sz_s, &new_total) || new_total > MAX_SDB_FILE_BYTES_) {
+        if (!tt::checked_add(e.data.size(), bits_sz_s, &new_total) || !pdb_reserve_fallible(e.data, new_total)) {
             ok = false;
             break;
         }
@@ -936,7 +954,8 @@ bool pdb_intern_string_locked(PdbEntry &e, const std::u16string &s, TAGID *out_r
         !tt::checked_mul(byte_len_s, sizeof(WCHAR), &byte_len_s) ||
         !tt::checked_add((size_t)6u, byte_len_s, &add_sz) ||
         !tt::checked_add(old_sz, add_sz, &new_sz) ||
-        new_sz > MAX_SDB_FILE_BYTES_ || old_sz > 0xFFFFFFFFu) {
+        byte_len_s > UINT32_MAX || old_sz > UINT32_MAX ||
+        !pdb_reserve_fallible(e.strtab_bytes, new_sz)) {
         return false;
     }
     TAGID off = (TAGID)old_sz;
@@ -975,11 +994,18 @@ bool pdb_read_file_from_disk(const std::u16string &path, std::vector<BYTE> &out)
     HANDLE hf = fn_create((const WCHAR *)path.c_str(), 0x80000000u, 3u, nullptr, 3u /* OPEN_EXISTING */, 0x80u, nullptr);
     if (!hf || hf == INVALID_HANDLE_VALUE) return false;
     int64_t fsz = 0;
-    if (!fn_size(hf, &fsz) || fsz < (int64_t)SDB_HEADER_SIZE_ || (uint64_t)fsz > MAX_SDB_FILE_BYTES_) {
+    if (!fn_size(hf, &fsz) || fsz < (int64_t)SDB_HEADER_SIZE_ ||
+        (uint64_t)fsz > UINT32_MAX || (uint64_t)fsz > SIZE_MAX) {
         fn_close(hf);
         tt_set_last_error(ERROR_INVALID_DATA);
         return false;
     }
+    if (!tt::try_alloc_probe((size_t)fsz)) {
+        fn_close(hf);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return false;
+    }
+    out.reserve((size_t)fsz);
     out.resize((size_t)fsz);
     size_t got_total = 0;
     while (got_total < out.size()) {
@@ -1753,7 +1779,7 @@ static WINAPI BOOL tt_SdbReadStringTag(PDB pdb, TAGID ti, LPWSTR buf, DWORD buf_
 
 static WINAPI BOOL tt_SdbDeclareIndex(PDB pdb, TAG tWhich, TAG tKey, DWORD dwEntries, BOOL bUniqueKey, INDEXID *piiIndex)
 {
-    if (!pdb || !piiIndex || dwEntries == 0 || dwEntries > 1048576u) {
+    if (!pdb || !piiIndex || dwEntries == 0 || dwEntries > UINT32_MAX / sizeof(INDEX_RECORD_)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -1929,10 +1955,9 @@ static WINAPI BOOL tt_SdbWriteQWORDTag(PDB pdb, TAG tag, ULONGLONG val)
 static WINAPI BOOL tt_SdbWriteBinaryTag(PDB pdb, TAG tag, const BYTE *data, DWORD size)
 {
     if (!pdb || (tag & TAG_TYPE_MASK_) != TAG_TYPE_BINARY_) return FALSE;
-    if (size > MAX_SDB_FILE_BYTES_) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     BYTE *snap = nullptr;
     if (size > 0) {
-        if (!data) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+        if (!data || !tt_mem_readable(data, size)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
         snap = (BYTE *)malloc(size);
         if (!snap) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         if (!tt_peek_copy(snap, data, size)) {
@@ -1973,21 +1998,28 @@ static WINAPI BOOL tt_SdbWriteBinaryTagFromFile(PDB pdb, TAG tag, LPCWSTR path)
     HANDLE hf = fn_create((const WCHAR *)fpath.c_str(), 0x80000000u, 3u, nullptr, 3u, 0x80u, nullptr);
     if (!hf || hf == INVALID_HANDLE_VALUE) return FALSE;
     int64_t fsz = 0;
-    if (!fn_size(hf, &fsz) || fsz < 0 || (uint64_t)fsz > MAX_SDB_FILE_BYTES_) {
+    if (!fn_size(hf, &fsz) || fsz < 0 || (uint64_t)fsz > UINT32_MAX || (uint64_t)fsz > SIZE_MAX) {
         fn_close(hf);
         return FALSE;
     }
-    std::vector<BYTE> buf((size_t)fsz);
+    BYTE *buf = fsz ? (BYTE *)malloc((size_t)fsz) : nullptr;
+    if (fsz && !buf) {
+        fn_close(hf);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     size_t pos = 0;
-    while (pos < buf.size()) {
-        DWORD chunk = (DWORD)std::min<size_t>(buf.size() - pos, 65536u);
+    while (pos < (size_t)fsz) {
+        DWORD chunk = (DWORD)std::min<size_t>((size_t)fsz - pos, 65536u);
         DWORD got = 0;
-        if (!fn_read(hf, buf.data() + pos, chunk, &got, nullptr) || got == 0) break;
+        if (!fn_read(hf, buf + pos, chunk, &got, nullptr) || got == 0) break;
         pos += got;
     }
     fn_close(hf);
-    if (pos != buf.size()) return FALSE;
-    return tt_SdbWriteBinaryTag(pdb, tag, buf.empty() ? nullptr : buf.data(), (DWORD)buf.size());
+    if (pos != (size_t)fsz) { free(buf); return FALSE; }
+    BOOL ok = tt_SdbWriteBinaryTag(pdb, tag, buf, (DWORD)fsz);
+    free(buf);
+    return ok;
 }
 
 static WINAPI BOOL tt_SdbWriteStringRefTag(PDB pdb, TAG tag, TAGID tiRef)
@@ -2839,7 +2871,7 @@ static WINAPI BOOL tt_SdbResolveDatabase(HSDB hsdb, const GUID *pguidDB, DWORD *
     if (!read_guid(pguidDB, &g)) return FALSE;
     if (pdwDatabaseType && !tt_mem_writable(pdwDatabaseType, sizeof(DWORD))) return FALSE;
     size_t cap_bytes_s = 0;
-    if (!tt::checked_mul((size_t)cchDatabasePath, sizeof(WCHAR), &cap_bytes_s) || cap_bytes_s > 0x100000u)
+    if (!tt::checked_mul((size_t)cchDatabasePath, sizeof(WCHAR), &cap_bytes_s) || cap_bytes_s > UINT32_MAX)
         return FALSE;
     DWORD cap_bytes = (DWORD)cap_bytes_s;
     if (!tt_mem_writable(pszDatabasePath, cap_bytes)) return FALSE;

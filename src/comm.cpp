@@ -98,7 +98,7 @@ constexpr DWORD EV_RXCHAR = 0x1, EV_RXFLAG = 0x2, EV_TXEMPTY = 0x4, EV_CTS = 0x8
                 EV_ERR = 0x80, EV_RING = 0x100, EV_RX80FULL = 0x400, EV_ALL = 0x1FFF;
 constexpr DWORD CE_RXOVER = 1, CE_OVERRUN = 2, CE_RXPARITY = 4, CE_FRAME = 8, CE_BREAK = 0x10;
 constexpr DWORD MS_CTS_ON = 0x10, MS_DSR_ON = 0x20, MS_RING_ON = 0x40, MS_RLSD_ON = 0x80;
-constexpr DWORD DEFAULT_RXQUEUE = 4096, MAX_QUEUE = 64u << 20;
+constexpr DWORD DEFAULT_RXQUEUE = 4096;
 
 uint64_t now_ms() { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000; }
 
@@ -997,7 +997,6 @@ static WINAPI BOOL tt_SetupComm(HANDLE h, DWORD in, DWORD out)
 {
     tt::Ref r; tt_comm *c = comm_of(h, r);
     if (!c) return FALSE;
-    if (in > MAX_QUEUE || out > MAX_QUEUE) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     bool need_grow = false;
     {
         tt::ScopedLock l(c->m);

@@ -2021,7 +2021,7 @@ public:
         if (!pvData || !tt_mem_readable(pvData, 4)) return E_POINTER;
         tt::ScopedLock l(mtx_);
         if (!open_) return DMUS_E_SYNTHNOTCONFIGURED_;
-        if (downloads_.size() >= 65536) return E_OUTOFMEMORY;
+        if (!tt::try_alloc_probe(64)) return E_OUTOFMEMORY;
         if (!put_guest(phDownload, next_dl_handle_) || !put_guest(pbFree, TRUE)) return E_POINTER;
         downloads_[next_dl_handle_++] = {};
         return S_OK;
@@ -3949,20 +3949,27 @@ class DirectMusicTrackObj final : public DMComBase<DirectMusicTrackObj, IDirectM
                     uint32_t item_sz = 0;
                     memcpy(&item_sz, bytes.data() + data, 4);
                     if (item_sz >= 17 && item_sz <= 4096) {
-                        for (size_t off = 4; off + item_sz <= csz && evs.size() < 65536; off += item_sz) {
-                            DMUS_IO_SEQ_ITEM_ it = {};
-                            memcpy(&it, bytes.data() + data + off, item_sz < sizeof(it) ? item_sz : sizeof(it));
-                            MidiSegEvent ev;
-                            BYTE hi = it.bStatus & 0xF0u;
-                            ev.mt = it.mtTime;
-                            ev.pchannel = it.dwPChannel;
-                            ev.status = it.bStatus;
-                            ev.b1 = it.bByte1;
-                            ev.b2 = it.bByte2;
-                            if (hi == 0x90u) { ev.kind = MidiSegEvent::Note; ev.dur = it.mtDuration; }
-                            else if (hi == 0xC0u) { ev.kind = MidiSegEvent::Patch; }
-                            else { ev.kind = MidiSegEvent::Midi; }
-                            evs.push_back(ev);
+                        size_t cnt = (csz - 4) / item_sz;
+                        size_t need = 0, need_bytes = 0;
+                        if (cnt && tt::checked_add(evs.size(), cnt, &need) &&
+                            tt::checked_mul(need, sizeof(MidiSegEvent), &need_bytes) &&
+                            (need <= evs.capacity() || tt::try_alloc_probe(need_bytes))) {
+                            if (need > evs.capacity()) evs.reserve(need);
+                            for (size_t off = 4; off + item_sz <= csz; off += item_sz) {
+                                DMUS_IO_SEQ_ITEM_ it = {};
+                                memcpy(&it, bytes.data() + data + off, item_sz < sizeof(it) ? item_sz : sizeof(it));
+                                MidiSegEvent ev;
+                                BYTE hi = it.bStatus & 0xF0u;
+                                ev.mt = it.mtTime;
+                                ev.pchannel = it.dwPChannel;
+                                ev.status = it.bStatus;
+                                ev.b1 = it.bByte1;
+                                ev.b2 = it.bByte2;
+                                if (hi == 0x90u) { ev.kind = MidiSegEvent::Note; ev.dur = it.mtDuration; }
+                                else if (hi == 0xC0u) { ev.kind = MidiSegEvent::Patch; }
+                                else { ev.kind = MidiSegEvent::Midi; }
+                                evs.push_back(ev);
+                            }
                         }
                     }
                 }
@@ -4438,12 +4445,13 @@ public:
         if (!tt_probe_com_slots(pTool, { 3 })) return E_POINTER;
         std::vector<DWORD> pch;
         if (cPChannels > 0) {
-            if (cPChannels > 65536) return E_INVALIDARG;
             size_t bytes = 0;
             if (!tt::checked_mul((size_t)cPChannels, sizeof(DWORD), &bytes)) return E_INVALIDARG;
             if (!pdwPChannels || !tt_mem_readable(pdwPChannels, bytes)) return E_POINTER;
+            if (!tt::try_alloc_probe(bytes)) return E_OUTOFMEMORY;
+            pch.reserve(cPChannels);
             pch.resize(cPChannels);
-            memcpy(pch.data(), pdwPChannels, bytes);
+            if (!tt_peek_copy(pch.data(), pdwPChannels, bytes)) return E_POINTER;
         }
         DmSelfPin self_pin(this);
         auto *node = tt::ComBoxNode<IDirectMusicTool8_>::retain(pTool);
@@ -5335,14 +5343,15 @@ public:
     }
     HRESULT WINAPI SetPChannelsUsed(DWORD dwNumPChannels, DWORD *paPChannels) override
     {
-        if (dwNumPChannels > 65536) return E_INVALIDARG;
         std::vector<DWORD> v;
         if (dwNumPChannels > 0) {
             size_t bytes = 0;
             if (!tt::checked_mul((size_t)dwNumPChannels, sizeof(DWORD), &bytes)) return E_INVALIDARG;
             if (!paPChannels || !tt_mem_readable(paPChannels, bytes)) return E_POINTER;
+            if (!tt::try_alloc_probe(bytes)) return E_OUTOFMEMORY;
+            v.reserve(dwNumPChannels);
             v.resize(dwNumPChannels);
-            memcpy(v.data(), paPChannels, bytes);
+            if (!tt_peek_copy(v.data(), paPChannels, bytes)) return E_POINTER;
         }
         tt::ScopedLock l(mtx_);
         pchannels_.swap(v);
@@ -6690,22 +6699,18 @@ public:
     HRESULT WINAPI AllocPMsg(ULONG cb, DMUS_PMSG_ **ppPMSG) override
     {
         if (!tt_probe_out_ptr((void **)ppPMSG)) return E_POINTER;
-        if (cb < sizeof(DMUS_PMSG_) || cb > 65536u) return E_INVALIDARG;
-        {
-            tt::ScopedLock l(mtx_);
-            if (live_pmsgs_.size() >= 65536) return E_OUTOFMEMORY;
-        }
+        if (cb < sizeof(DMUS_PMSG_)) return E_INVALIDARG;
         void *mem = tt_heap_alloc(cb, true);
         if (!mem) return E_OUTOFMEMORY;
         DMUS_PMSG_ *m = (DMUS_PMSG_ *)mem;
         m->dwSize = cb;
-        bool full = false;
+        bool oom = false;
         {
             tt::ScopedLock l(mtx_);
-            if (live_pmsgs_.size() >= 65536) full = true;
+            if (!tt::try_alloc_probe(64)) oom = true;
             else live_pmsgs_[mem] = { cb, false };
         }
-        if (full) {
+        if (oom) {
             tt_heap_free(mem);
             return E_OUTOFMEMORY;
         }

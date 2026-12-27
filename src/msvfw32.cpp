@@ -26,6 +26,7 @@
 #include "util/k32_alloc.h"
 #include "util/call_refs.h"
 #include "util/guest_copy.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "util/plain_lock.h"
 #ifdef TT_HAVE_FFMPEG
@@ -38,6 +39,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -369,15 +371,12 @@ static std::u16string mb_to_u16(const char *s)
 
 /* ================================================================== Overflow-safe DIB helpers */
 
-constexpr uint32_t MAX_DIB_DIM   = 32768u;
-constexpr uint64_t MAX_DIB_BYTES = 256ull * 1024ull * 1024ull;
-
 static bool dib_stride(int32_t width, uint16_t bpp, size_t *out_stride)
 {
-    if (width <= 0 || (uint32_t)width > MAX_DIB_DIM) return false;
+    if (width <= 0) return false;
     if (bpp != 1 && bpp != 4 && bpp != 8 && bpp != 16 && bpp != 24 && bpp != 32) return false;
     uint64_t stride = 0;
-    if (!tt_dib_stride((uint64_t)(uint32_t)width, bpp, &stride) || stride == 0 || stride > (1ull << 28)) return false;
+    if (!tt_dib_stride((uint64_t)(uint32_t)width, bpp, &stride) || stride == 0 || stride > SIZE_MAX) return false;
     *out_stride = (size_t)stride;
     return true;
 }
@@ -387,12 +386,12 @@ static bool dib_dims(const BITMAPINFOHEADER_ *bi, uint32_t *out_w, uint32_t *out
     if (!bi || !tt_mem_readable(bi, sizeof(BITMAPINFOHEADER_)) || bi->biSize < sizeof(BITMAPINFOHEADER_) || bi->biSize > 65536u) return false;
     /* codecs read extradata up to biSize (ffmpeg extradata, palettes): a direct ICSendMessage caller may lie */
     if (bi->biSize > sizeof(BITMAPINFOHEADER_) && !tt_mem_readable(bi, bi->biSize)) return false;
-    if (bi->biWidth <= 0 || (uint32_t)bi->biWidth > MAX_DIB_DIM) return false;
+    if (bi->biWidth <= 0) return false;
     int64_t h64 = bi->biHeight;
     if (h64 == 0) return false;
     bool td = h64 < 0;
     uint64_t ah = td ? (uint64_t)(-h64) : (uint64_t)h64;
-    if (ah == 0 || ah > MAX_DIB_DIM) return false;
+    if (ah == 0 || ah > (uint64_t)INT32_MAX) return false;
     *out_w = (uint32_t)bi->biWidth;
     *out_h = (uint32_t)ah;
     if (out_topdown) *out_topdown = td;
@@ -407,7 +406,7 @@ static bool dib_image_bytes(const BITMAPINFOHEADER_ *bi, size_t *out_bytes, size
     size_t stride = 0;
     if (!dib_stride((int32_t)w, bi->biBitCount, &stride)) return false;
     uint64_t total = 0;
-    if (!tt_dib_bytes(stride, h, &total, MAX_DIB_BYTES) || total == 0) return false;
+    if (!tt_dib_bytes(stride, h, &total, UINT32_MAX) || total == 0) return false;
     *out_bytes = (size_t)total;
     if (out_stride) *out_stride = stride;
     if (out_w) *out_w = w;
@@ -622,8 +621,10 @@ static bool convert_uncompressed_dib(const DibSnap &src, const void *lpSrc, cons
 
 static bool decode_rle8(const uint8_t *src, size_t src_len, uint32_t w, uint32_t h, std::vector<uint8_t> &idx_buf)
 {
-    uint64_t npx = (uint64_t)w * (uint64_t)h;
-    if (npx == 0 || npx > MAX_DIB_BYTES) return false;
+    uint64_t npx = 0;
+    if (!tt::checked_mul((uint64_t)w, (uint64_t)h, &npx) || npx == 0 || npx > SIZE_MAX) return false;
+    if (!tt::try_alloc_probe((size_t)npx)) return false;
+    idx_buf.reserve((size_t)npx);
     idx_buf.assign((size_t)npx, 0);
 
     size_t pos = 0;
@@ -668,8 +669,10 @@ static bool decode_rle8(const uint8_t *src, size_t src_len, uint32_t w, uint32_t
 
 static bool decode_rle4(const uint8_t *src, size_t src_len, uint32_t w, uint32_t h, std::vector<uint8_t> &idx_buf)
 {
-    uint64_t npx = (uint64_t)w * (uint64_t)h;
-    if (npx == 0 || npx > MAX_DIB_BYTES) return false;
+    uint64_t npx = 0;
+    if (!tt::checked_mul((uint64_t)w, (uint64_t)h, &npx) || npx == 0 || npx > SIZE_MAX) return false;
+    if (!tt::try_alloc_probe((size_t)npx)) return false;
+    idx_buf.reserve((size_t)npx);
     idx_buf.assign((size_t)npx, 0);
 
     size_t pos = 0;
@@ -931,7 +934,7 @@ static WINAPI LRESULT mrle_driver_proc(DWORD_PTR id, HANDLE, UINT msg, LPARAM lp
         if (!tt_mem_writable(biOut, sizeof(BITMAPINFOHEADER_))) return ICERR_BADPARAM_;
         size_t stride = 0;
         uint64_t img_sz = 0;
-        if (!dib_stride((int32_t)iw, 24, &stride) || !tt_dib_bytes(stride, ih, &img_sz, MAX_DIB_BYTES) || img_sz == 0)
+        if (!dib_stride((int32_t)iw, 24, &stride) || !tt_dib_bytes(stride, ih, &img_sz, UINT32_MAX) || img_sz == 0)
             return ICERR_BADFORMAT_;
         memset(biOut, 0, sizeof(BITMAPINFOHEADER_));
         biOut->biSize = sizeof(BITMAPINFOHEADER_);
@@ -967,7 +970,7 @@ static WINAPI LRESULT mrle_driver_proc(DWORD_PTR id, HANDLE, UINT msg, LPARAM lp
         uint32_t iw = 0, ih = 0;
         if (!dib_dims(icd->lpbiInput, &iw, &ih)) return ICERR_BADFORMAT_;
         DWORD src_len = icd->lpbiInput->biSizeImage;
-        if (src_len == 0 || src_len > MAX_DIB_BYTES || !tt_mem_readable(icd->lpInput, src_len)) return ICERR_BADPARAM_;
+        if (src_len == 0 || !tt_mem_readable(icd->lpInput, src_len)) return ICERR_BADPARAM_;
         size_t dst_bytes = 0;
         if (!dib_image_bytes(icd->lpbiOutput, &dst_bytes)) return ICERR_BADFORMAT_;
         if (!tt_mem_writable(icd->lpOutput, dst_bytes)) return ICERR_BADPARAM_;
@@ -1002,8 +1005,12 @@ static WINAPI LRESULT mrle_driver_proc(DWORD_PTR id, HANDLE, UINT msg, LPARAM lp
         if (!dib_dims(biIn, &iw, &ih) || biIn->biCompression != BI_RGB_ || biIn->biBitCount != 8)
             return ICERR_BADFORMAT_;
         size_t hdr_sz = dib_header_bytes(biIn);
-        uint64_t max_rle = 2ull * (uint64_t)iw * (uint64_t)ih + 2ull * (uint64_t)ih + 4ull;
-        if (!hdr_sz || max_rle > MAX_DIB_BYTES) return ICERR_BADFORMAT_;
+        uint64_t px = 0, rle_body = 0, rle_eol = 0, max_rle = 0;
+        if (!hdr_sz || !tt::checked_mul((uint64_t)iw, (uint64_t)ih, &px) ||
+            !tt::checked_mul(px, 2ull, &rle_body) || !tt::checked_mul((uint64_t)ih, 2ull, &rle_eol) ||
+            !tt::checked_add(rle_body, rle_eol, &max_rle) || !tt::checked_add(max_rle, 4ull, &max_rle) ||
+            max_rle > UINT32_MAX)
+            return ICERR_BADFORMAT_;
         if (!biOut) return (LRESULT)hdr_sz;
         if (!tt_mem_readable(biIn, hdr_sz) || !tt_mem_writable(biOut, hdr_sz)) return ICERR_BADPARAM_;
         memmove(biOut, biIn, hdr_sz);
@@ -1016,8 +1023,12 @@ static WINAPI LRESULT mrle_driver_proc(DWORD_PTR id, HANDLE, UINT msg, LPARAM lp
         auto *biIn = (const BITMAPINFOHEADER_ *)lp1;
         uint32_t iw = 0, ih = 0;
         if (!dib_dims(biIn, &iw, &ih)) return 0;
-        uint64_t sz = 2ull * (uint64_t)iw * (uint64_t)ih + 2ull * (uint64_t)ih + 4ull;
-        return sz > MAX_DIB_BYTES ? 0 : (LRESULT)sz;
+        uint64_t px = 0, rle_body = 0, rle_eol = 0, sz = 0;
+        if (!tt::checked_mul((uint64_t)iw, (uint64_t)ih, &px) ||
+            !tt::checked_mul(px, 2ull, &rle_body) || !tt::checked_mul((uint64_t)ih, 2ull, &rle_eol) ||
+            !tt::checked_add(rle_body, rle_eol, &sz) || !tt::checked_add(sz, 4ull, &sz))
+            return 0;
+        return (sz > (uint64_t)std::numeric_limits<LRESULT>::max() || sz > UINT32_MAX) ? 0 : (LRESULT)sz;
     }
     case ICM_COMPRESS_BEGIN_:
         return mrle_driver_proc(id, nullptr, ICM_COMPRESS_QUERY_, lp1, lp2);
@@ -1037,8 +1048,12 @@ static WINAPI LRESULT mrle_driver_proc(DWORD_PTR id, HANDLE, UINT msg, LPARAM lp
         size_t in_bytes = 0, in_stride = 0;
         uint32_t iw = 0, ih = 0;
         if (!dib_image_bytes(icc->lpbiInput, &in_bytes, &in_stride, &iw, &ih)) return ICERR_BADFORMAT_;
-        uint64_t max_rle = 2ull * (uint64_t)iw * (uint64_t)ih + 2ull * (uint64_t)ih + 4ull;
-        if (max_rle > MAX_DIB_BYTES) return ICERR_BADFORMAT_;
+        uint64_t px = 0, rle_body = 0, rle_eol = 0, max_rle = 0;
+        if (!tt::checked_mul((uint64_t)iw, (uint64_t)ih, &px) ||
+            !tt::checked_mul(px, 2ull, &rle_body) || !tt::checked_mul((uint64_t)ih, 2ull, &rle_eol) ||
+            !tt::checked_add(rle_body, rle_eol, &max_rle) || !tt::checked_add(max_rle, 4ull, &max_rle) ||
+            max_rle > UINT32_MAX || max_rle > SIZE_MAX)
+            return ICERR_BADFORMAT_;
         if (!icc->lpOutput || !tt_mem_readable(icc->lpInput, in_bytes))
             return ICERR_BADPARAM_;
         uint8_t *tmp = (uint8_t *)malloc((size_t)max_rle);
@@ -1119,8 +1134,8 @@ static WINAPI LRESULT dib_driver_proc(DWORD_PTR, HANDLE, UINT msg, LPARAM lp1, L
         WORD out_bpp = (biIn->biBitCount == 32) ? 32 : 24;
         size_t stride = 0;
         if (!dib_stride((int32_t)iw, out_bpp, &stride)) return ICERR_BADFORMAT_;
-        uint64_t img_sz = (uint64_t)stride * (uint64_t)ih;
-        if (img_sz == 0 || img_sz > MAX_DIB_BYTES) return ICERR_BADFORMAT_;
+        uint64_t img_sz = 0;
+        if (!tt_dib_bytes(stride, ih, &img_sz, UINT32_MAX) || img_sz == 0) return ICERR_BADFORMAT_;
         memset(biOut, 0, sizeof(BITMAPINFOHEADER_));
         biOut->biSize = sizeof(BITMAPINFOHEADER_);
         biOut->biWidth = (LONG)iw;
@@ -1278,7 +1293,7 @@ static WINAPI LRESULT yuv_driver_proc(DWORD_PTR id, HANDLE, UINT msg, LPARAM lp1
         if (!tt_mem_writable(biOut, sizeof(BITMAPINFOHEADER_))) return ICERR_BADPARAM_;
         size_t stride = 0;
         uint64_t img_sz = 0;
-        if (!dib_stride((int32_t)iw, 24, &stride) || !tt_dib_bytes(stride, ih, &img_sz, MAX_DIB_BYTES) || img_sz == 0)
+        if (!dib_stride((int32_t)iw, 24, &stride) || !tt_dib_bytes(stride, ih, &img_sz, UINT32_MAX) || img_sz == 0)
             return ICERR_BADFORMAT_;
         memset(biOut, 0, sizeof(BITMAPINFOHEADER_));
         biOut->biSize = sizeof(BITMAPINFOHEADER_);
@@ -1312,8 +1327,15 @@ static WINAPI LRESULT yuv_driver_proc(DWORD_PTR id, HANDLE, UINT msg, LPARAM lp1
         if (!dib_image_bytes(icd->lpbiOutput, &dst_bytes, &dst_stride)) return ICERR_BADFORMAT_;
         bool dst_td = icd->lpbiOutput->biHeight < 0;
         DWORD fcc = fourcc_lower(icd->lpbiInput->biCompression);
-        uint64_t need = (fcc == FCC_YUY2) ? (uint64_t)w * h * 2ull : ((uint64_t)w * h * 3ull) / 2ull;
-        if (need > MAX_DIB_BYTES) return ICERR_BADFORMAT_;
+        uint64_t npx = 0, need = 0;
+        if (!tt::checked_mul((uint64_t)w, (uint64_t)h, &npx)) return ICERR_BADFORMAT_;
+        if (fcc == FCC_YUY2) {
+            if (!tt::checked_mul(npx, 2ull, &need)) return ICERR_BADFORMAT_;
+        } else {
+            if (!tt::checked_mul(npx, 3ull, &need)) return ICERR_BADFORMAT_;
+            need /= 2ull;
+        }
+        if (need == 0 || need > SIZE_MAX) return ICERR_BADFORMAT_;
         if (icd->lpbiInput->biSizeImage != 0 && (uint64_t)icd->lpbiInput->biSizeImage < need)
             return ICERR_BADPARAM_;
         if (!tt_mem_readable(icd->lpInput, (size_t)need) || !tt_mem_writable(icd->lpOutput, dst_bytes))
@@ -1414,8 +1436,9 @@ static WINAPI LRESULT yuv_driver_proc(DWORD_PTR id, HANDLE, UINT msg, LPARAM lp1
         auto *biIn = (const BITMAPINFOHEADER_ *)lp1;
         uint32_t iw = 0, ih = 0;
         if (!dib_dims(biIn, &iw, &ih)) return 0;
-        uint64_t sz = (uint64_t)iw * (uint64_t)ih * 3ull;
-        return (sz > 0 && sz <= MAX_DIB_BYTES) ? (LRESULT)sz : 0;
+        uint64_t npx = 0, sz = 0;
+        if (!tt::checked_mul((uint64_t)iw, (uint64_t)ih, &npx) || !tt::checked_mul(npx, 3ull, &sz)) return 0;
+        return (sz > 0 && sz <= (uint64_t)std::numeric_limits<LRESULT>::max() && sz <= UINT32_MAX) ? (LRESULT)sz : 0;
     }
     case ICM_COMPRESS_GET_FORMAT_: {
         if (yuv_driver_proc(id, nullptr, ICM_COMPRESS_QUERY_, lp1, 0) != ICERR_OK_) return ICERR_BADFORMAT_;
@@ -1425,8 +1448,9 @@ static WINAPI LRESULT yuv_driver_proc(DWORD_PTR id, HANDLE, UINT msg, LPARAM lp1
         if (!tt_mem_writable(biOut, sizeof(BITMAPINFOHEADER_))) return ICERR_BADPARAM_;
         uint32_t iw = 0, ih = 0;
         if (!dib_dims(biIn, &iw, &ih)) return ICERR_BADFORMAT_;
-        uint64_t sz = (uint64_t)iw * (uint64_t)ih * 3ull;
-        if (sz == 0 || sz > MAX_DIB_BYTES) return ICERR_BADFORMAT_;
+        uint64_t npx = 0, sz = 0;
+        if (!tt::checked_mul((uint64_t)iw, (uint64_t)ih, &npx) || !tt::checked_mul(npx, 3ull, &sz) ||
+            sz == 0 || sz > UINT32_MAX) return ICERR_BADFORMAT_;
         memset(biOut, 0, sizeof(BITMAPINFOHEADER_));
         biOut->biSize = sizeof(BITMAPINFOHEADER_);
         biOut->biWidth = (LONG)iw;
@@ -1458,8 +1482,11 @@ static WINAPI LRESULT yuv_driver_proc(DWORD_PTR id, HANDLE, UINT msg, LPARAM lp1
         if (!dib_dims(icc->lpbiInput, &w, &h, &in_td)) return ICERR_BADFORMAT_;
         size_t src_stride = 0, src_bytes = 0;
         if (!dib_image_bytes(icc->lpbiInput, &src_bytes, &src_stride)) return ICERR_BADFORMAT_;
-        uint64_t out_bytes = ((uint64_t)w * (uint64_t)h * 3ull) / 2ull;
-        if (out_bytes == 0 || out_bytes > MAX_DIB_BYTES) return ICERR_BADFORMAT_;
+        uint64_t npx = 0, out_bytes = 0;
+        if (!tt::checked_mul((uint64_t)w, (uint64_t)h, &npx) || !tt::checked_mul(npx, 3ull, &out_bytes))
+            return ICERR_BADFORMAT_;
+        out_bytes /= 2ull;
+        if (out_bytes == 0 || out_bytes > SIZE_MAX || out_bytes > UINT32_MAX) return ICERR_BADFORMAT_;
         if (!tt_mem_readable(icc->lpInput, src_bytes) || !tt_mem_writable(icc->lpOutput, (size_t)out_bytes))
             return ICERR_BADPARAM_;
         const uint8_t *src = (const uint8_t *)icc->lpInput;
@@ -1653,7 +1680,7 @@ static LRESULT ffmpeg_decompress(FfmpegState *st, const ICDECOMPRESS_ &ic)
     /* Always validate input and output formats (even when ctx already exists) */
     if (LRESULT r = ffmpeg_query_ok(st, &in.h, &out.h)) return r;
     const DWORD src_len = in.h.biSizeImage;
-    if (src_len == 0 || src_len > MAX_DIB_BYTES || !tt_mem_readable(ic.lpInput, src_len)) return ICERR_BADPARAM_;
+    if (src_len == 0 || src_len > (DWORD)INT_MAX || !tt_mem_readable(ic.lpInput, src_len)) return ICERR_BADPARAM_;
     size_t dst_stride = 0, dst_bytes = 0;
     uint32_t dw = 0, dh = 0;
     if (!dib_image_bytes(&out.h, &dst_bytes, &dst_stride, &dw, &dh)) return ICERR_BADFORMAT_;
@@ -1774,7 +1801,7 @@ static WINAPI LRESULT ffmpeg_driver_proc(DWORD_PTR id, HANDLE, UINT msg, LPARAM 
         if (!tt_mem_writable(biOut, sizeof(BITMAPINFOHEADER_) + pal_size)) return ICERR_BADPARAM_;
         size_t stride = 0;
         uint64_t img_sz = 0;
-        if (!dib_stride((int32_t)ow, obpp, &stride) || !tt_dib_bytes(stride, oh, &img_sz, MAX_DIB_BYTES) || img_sz == 0)
+        if (!dib_stride((int32_t)ow, obpp, &stride) || !tt_dib_bytes(stride, oh, &img_sz, UINT32_MAX) || img_sz == 0)
             return ICERR_BADFORMAT_;
         memset(biOut, 0, sizeof(BITMAPINFOHEADER_));
         biOut->biSize = sizeof(BITMAPINFOHEADER_);
@@ -2856,9 +2883,9 @@ static WINAPI HANDLE tt_ICGetDisplayFormat(HANDLE hic, BITMAPINFOHEADER_ *lpbiIn
 
     int target_w = (dx > 0 && dy > 0) ? dx : lpbiIn->biWidth;
     int target_h = (dx > 0 && dy > 0) ? dy : lpbiIn->biHeight;
-    uint32_t abs_tw = target_w < 0 ? (uint32_t)(-(int64_t)target_w) : (uint32_t)target_w;
-    uint32_t abs_th = target_h < 0 ? (uint32_t)(-(int64_t)target_h) : (uint32_t)target_h;
-    if (abs_tw == 0 || abs_tw > MAX_DIB_DIM || abs_th == 0 || abs_th > MAX_DIB_DIM) {
+    uint64_t abs_tw = target_w < 0 ? (uint64_t)(-(int64_t)target_w) : (uint64_t)target_w;
+    uint64_t abs_th = target_h < 0 ? (uint64_t)(-(int64_t)target_h) : (uint64_t)target_h;
+    if (abs_tw == 0 || abs_tw > (uint64_t)INT32_MAX || abs_th == 0 || abs_th > (uint64_t)INT32_MAX) {
         if (opened_here) tt_ICClose(hic);
         return nullptr;
     }
@@ -2869,12 +2896,13 @@ static WINAPI HANDLE tt_ICGetDisplayFormat(HANDLE hic, BITMAPINFOHEADER_ *lpbiIn
     lpbiOut->biSize = sizeof(BITMAPINFOHEADER_);
 
     auto try_one = [&](int w, int h, WORD bpp, DWORD comp) -> bool {
-        uint32_t aw = w < 0 ? (uint32_t)(-(int64_t)w) : (uint32_t)w;
-        uint32_t ah = h < 0 ? (uint32_t)(-(int64_t)h) : (uint32_t)h;
+        uint64_t aw = w < 0 ? (uint64_t)(-(int64_t)w) : (uint64_t)w;
+        uint64_t ah = h < 0 ? (uint64_t)(-(int64_t)h) : (uint64_t)h;
+        if (aw == 0 || aw > (uint64_t)INT32_MAX || ah == 0 || ah > (uint64_t)INT32_MAX) return false;
         size_t stride = 0;
         if (!dib_stride((int32_t)aw, bpp, &stride)) return false;
-        uint64_t img_sz = (uint64_t)stride * (uint64_t)ah;
-        if (img_sz == 0 || img_sz > MAX_DIB_BYTES) return false;
+        uint64_t img_sz = 0;
+        if (!tt_dib_bytes(stride, ah, &img_sz, UINT32_MAX) || img_sz == 0) return false;
         lpbiOut->biWidth = w;
         lpbiOut->biHeight = h;
         lpbiOut->biBitCount = bpp;
@@ -3047,8 +3075,8 @@ static WINAPI HANDLE tt_ICImageDecompress(HANDLE hic, UINT uiFlags, BITMAPINFO_ 
     size_t img_bytes = 0;
     if (!dib_image_bytes(out_bi, &img_bytes)) return nullptr;
     out_bi->biSizeImage = (DWORD)img_bytes;
-    uint64_t total_sz = (uint64_t)out_hdr_sz + (uint64_t)img_bytes;
-    if (total_sz > MAX_DIB_BYTES + 65536ull) return nullptr;
+    size_t total_sz = 0;
+    if (!tt::checked_add(out_hdr_sz, img_bytes, &total_sz)) return nullptr;
 
     HANDLE hmem = tt_GlobalAlloc(GMEM_MOVEABLE_ | GMEM_ZEROINIT_, (SIZE_T)total_sz);
     if (!hmem) return nullptr;
@@ -3121,10 +3149,10 @@ static WINAPI HANDLE tt_ICImageCompress(HANDLE hic, UINT uiFlags, BITMAPINFO_ *l
 
     auto *out_bi = (BITMAPINFOHEADER_ *)out_hdr_buf;
     LRESULT max_sz = tt_ICSendMessage(hic, ICM_COMPRESS_GET_SIZE_, (DWORD_PTR)in_bi, (DWORD_PTR)out_bi);
-    if (max_sz <= 0 || (uint64_t)max_sz > MAX_DIB_BYTES) return nullptr;
+    if (max_sz <= 0) return nullptr;
 
-    uint64_t total_sz = (uint64_t)out_hdr_sz + (uint64_t)max_sz;
-    if (total_sz > MAX_DIB_BYTES + 65536ull) return nullptr;
+    size_t total_sz = 0;
+    if (!tt::checked_add(out_hdr_sz, (size_t)max_sz, &total_sz)) return nullptr;
 
     HANDLE hmem = tt_GlobalAlloc(GMEM_MOVEABLE_ | GMEM_ZEROINIT_, (SIZE_T)total_sz);
     if (!hmem) return nullptr;
@@ -3203,7 +3231,7 @@ static WINAPI BOOL tt_ICSeqCompressFrameStart(COMPVARS_ *pc, BITMAPINFO_ *lpbiIn
     }
 
     LRESULT max_sz = tt_ICSendMessage(snap.hic, ICM_COMPRESS_GET_SIZE_, (DWORD_PTR)&bi_in->bmiHeader, (DWORD_PTR)&bi_out->bmiHeader);
-    if (max_sz <= 0 || (uint64_t)max_sz > MAX_DIB_BYTES) return FALSE;
+    if (max_sz <= 0) return FALSE;
 
     void *bits_out = (void *)tt_GlobalAlloc(GPTR_, (SIZE_T)max_sz);
     if (!bits_out) return FALSE;
@@ -3597,7 +3625,7 @@ static WINAPI BOOL tt_DrawDibDraw(HANDLE hdd, HDC hdc, int xDst, int yDst, int d
             if (dd->hic) {
                 /* the codec works on a copy; without a size (0) on the program's picture itself */
                 const size_t in_size = eff_bi->biSizeImage;
-                if (in_size > MAX_DIB_BYTES || !tt_mem_readable(lpBits, in_size ? in_size : 1u)) break;
+                if (!tt_mem_readable(lpBits, in_size ? in_size : 1u)) break;
                 uint8_t *data_raw = in_size ? (uint8_t *)tt_heap_alloc(in_size, false) : nullptr;
                 if (in_size && !data_raw) break;
                 if (data_raw) draw_refs.hold(data_raw, [](void *p) { tt_heap_free(p); });

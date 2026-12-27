@@ -17369,3 +17369,14 @@ src/mfsession.cpp                    ^test_h21_s6_p1_rodata_1440\b
 src/cmd_exe.cpp                      ^test_h21_s6_p1_rodata_1440\b
 src/dbghelp.cpp                      ^test_h21_s6_p1_rodata_1440\b
 tests/test_h21_s6_p1_rodata_1440.c   ^test_h21_s6_p1_rodata_1440\b
+# Bug Hunt 20 Slice 6 (H20-S6-39 artificial cap removals)
+src/mapi32.cpp                       ^test_h20_s6_caps_1440\b
+src/apphelp.cpp                      ^test_h20_s6_caps_1440\b
+src/loadperf.cpp                     ^test_h20_s6_caps_1440\b
+src/perflib.cpp                      ^test_h20_s6_caps_1440\b
+src/msvfw32.cpp                      ^test_h20_s6_caps_1440\b
+src/dmusic.cpp                       ^test_h20_s6_caps_1440\b
+src/console_output.cpp               ^test_h20_s6_caps_1440\b
+src/ansi_compat.cpp                  ^test_h20_s6_caps_1440\b
+src/comm.cpp                         ^test_h20_s6_caps_1440\b
+tests/test_h20_s6_caps_1440.c        ^test_h20_s6_caps_1440\b

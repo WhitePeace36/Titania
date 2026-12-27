@@ -17,6 +17,7 @@
 #include "util/guid.h"
 #include "util/guest_copy.h"
 #include "util/guest_raise.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "com.h"
 #include "fingerprint.h"
@@ -39,7 +40,6 @@ constexpr ULONG ERR_INVALID_NAME = 123;
 constexpr ULONG ERR_ALREADY_EXISTS = 183;
 constexpr ULONG ERR_NOACCESS = 998;
 constexpr ULONG ERR_NOT_FOUND = 1168;
-constexpr ULONG MAX_PERF_COUNTERS = 4096;
 constexpr ULONG ERR_RPC_SERVER_UNAVAILABLE = 1722;
 constexpr ULONG ERR_WMI_GUID_NOT_FOUND = 4200;
 constexpr ULONG ERR_WMI_INSTANCE_NOT_FOUND = 4201;
@@ -482,12 +482,16 @@ static WINAPI ULONG tt_PerfSetCounterSetInfo(HANDLE h, PerfCountersetInfo *tmpl,
     PerfCountersetInfo hdr;
     if (!tt_peek_copy(&hdr, tmpl, sizeof hdr)) return ERR_NOACCESS;
     uint64_t need = (uint64_t)sizeof(PerfCountersetInfo) + (uint64_t)hdr.NumCounters * sizeof(PerfCounterInfo);
-    if (hdr.NumCounters == 0 || hdr.NumCounters > MAX_PERF_COUNTERS || need > (uint64_t)size)
+    if (hdr.NumCounters == 0 || need > (uint64_t)size || need > SIZE_MAX)
         return ERR_INVALID_PARAMETER;
     if (!tt_mem_readable(tmpl, (size_t)need)) return ERR_NOACCESS;
     const BYTE *c_bytes = (const BYTE *)tmpl + sizeof(PerfCountersetInfo);
-    std::vector<PerfCounterInfo> parsed(hdr.NumCounters);
-    if (!tt_peek_copy(parsed.data(), c_bytes, (size_t)hdr.NumCounters * sizeof(PerfCounterInfo)))
+    size_t parsed_bytes = (size_t)hdr.NumCounters * sizeof(PerfCounterInfo);
+    if (!tt::try_alloc_probe(parsed_bytes)) return ERR_OUTOFMEMORY;
+    std::vector<PerfCounterInfo> parsed;
+    parsed.reserve(hdr.NumCounters);
+    parsed.resize(hdr.NumCounters);
+    if (!tt_peek_copy(parsed.data(), c_bytes, parsed_bytes))
         return ERR_NOACCESS;
     for (ULONG i = 0; i < hdr.NumCounters; i++) {
         /* an instance has one 8-byte slot per counter in the template's order, whatever Offset and Size say (Windows) */
@@ -532,7 +536,12 @@ static WINAPI PerfCountersetInstance *tt_PerfCreateInstance(HANDLE h, const GUID
         }
     }
     size_t name_size = ((nl + 1) * 2 + 7) & ~(size_t)7;
-    size_t total = sizeof(PerfCountersetInstance) + s->data_size + name_size;
+    size_t tmp_sz = 0, total = 0;
+    if (!tt::checked_add(sizeof(PerfCountersetInstance), (size_t)s->data_size, &tmp_sz) ||
+        !tt::checked_add(tmp_sz, name_size, &total) || total > UINT32_MAX) {
+        tt_set_last_error(ERR_OUTOFMEMORY);
+        return nullptr;
+    }
     PerfCountersetInstance *i = (PerfCountersetInstance *)tt_heap_alloc(total, true);
     if (!i) { tt_set_last_error(ERR_OUTOFMEMORY); return nullptr; }
     i->CounterSetGuid = set_g;

@@ -1015,7 +1015,7 @@ static void test_h13t10_perflib(void)
     bad_cs.NumCounters = 0x10000001u;
     CHECK(pSetInfo(prov, &bad_cs, sizeof(bad_cs)) == ERROR_INVALID_PARAMETER, "PerfSetCounterSetInfo(ovf)");
     bad_cs.NumCounters = 50000000u;
-    CHECK(pSetInfo(prov, &bad_cs, 0xFFFFFFFFu) == ERROR_INVALID_PARAMETER, "PerfSetCounterSetInfo(huge)");
+    CHECK(pSetInfo(prov, &bad_cs, 0xFFFFFFFFu) == ERROR_NOACCESS, "PerfSetCounterSetInfo(unreadable huge)");
 
     /* Register valid multi-instance counterset */
     struct {

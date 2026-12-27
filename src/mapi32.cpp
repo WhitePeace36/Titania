@@ -19,6 +19,7 @@
 #include "util/random.h"
 #include "util/call_refs.h"
 #include "util/stream_copy.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "nls.h"
 #include "com.h"
@@ -36,6 +37,7 @@
 #include <wctype.h>
 #include <algorithm>
 #include <atomic>
+#include <limits>
 #include <map>
 #include <memory>
 #include <new>
@@ -330,7 +332,6 @@ struct MapiAllocHdr {
 static_assert(sizeof(MapiAllocHdr) % 8 == 0, "MapiAllocHdr alignment");
 
 static constexpr uint32_t MAPI_ALLOC_MAGIC = 0x4D415049u; /* 'MAPI' */
-static constexpr size_t MAX_MAPI_STREAM_BYTES = 64u << 20; /* 64 MiB safety cap */
 static pthread_mutex_t g_alloc_mu = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_set<void *> g_live_allocs;
 
@@ -874,8 +875,6 @@ static SCODE copy_props_impl(INT cValues, const SPropValue *lpProps, LPVOID lpDs
     return S_OK;
 }
 
-static constexpr ULONG kMaxMapiTags = 65536u;
-
 static SCODE prop_copy_more_impl(SPropValue *lpDest, const SPropValue *lpSrc, PFN_ALLOCATEMORE lpAllocMore, LPVOID lpObject)
 {
     if (!lpDest || !lpSrc || !lpAllocMore) return MAPI_E_INVALID_PARAMETER;
@@ -1257,8 +1256,13 @@ struct IPropDataImpl final : IPropData_ {
         size_t bytes = 0;
         if (!checked_mul_sz(c, sizeof(ULONG), &bytes)) return MAPI_E_INVALID_PARAMETER;
         if (c && !tt_mem_readable(lpTags->aulPropTag, bytes)) return MAPI_E_INVALID_PARAMETER;
-        if (c > kMaxMapiTags) return MAPI_E_NOT_ENOUGH_MEMORY;
-        out.assign(lpTags->aulPropTag, lpTags->aulPropTag + c);
+        if (bytes && !tt::try_alloc_probe(bytes)) return MAPI_E_NOT_ENOUGH_MEMORY;
+        out.clear();
+        if (c) {
+            out.reserve(c);
+            out.resize(c);
+            if (!tt_peek_copy(out.data(), lpTags->aulPropTag, bytes)) return MAPI_E_INVALID_PARAMETER;
+        }
         return S_OK;
     }
 
@@ -1442,10 +1446,15 @@ struct IPropDataImpl final : IPropData_ {
         size_t pbytes = 0;
         if (!checked_mul_sz(cValues, sizeof(SPropValue), &pbytes)) return MAPI_E_INVALID_PARAMETER;
         if (cValues && (!lpProps || !tt_mem_readable(lpProps, pbytes))) return MAPI_E_INVALID_PARAMETER;
-        if (cValues > kMaxMapiTags) return MAPI_E_NOT_ENOUGH_MEMORY;
+        size_t sbytes = 0;
+        if (!checked_mul_sz(cValues, sizeof(SPropValue *), &sbytes) ||
+            (sbytes && !tt::try_alloc_probe(sbytes)))
+            return MAPI_E_NOT_ENOUGH_MEMORY;
 
         /* Clone incoming properties into internal MAPI buffers BEFORE acquiring mu_ */
-        std::vector<SPropValue *> staged(cValues, nullptr);
+        std::vector<SPropValue *> staged;
+        staged.reserve(cValues);
+        staged.assign(cValues, nullptr);
         std::vector<SPropProblem> probs;
         for (ULONG i = 0; i < cValues; i++) {
             USHORT pt = PROP_TYPE(lpProps[i].ulPropTag);
@@ -2050,27 +2059,43 @@ struct MapiMemoryStream final : IStream_ {
             if (pcbWritten) (void)tt_poke(pcbWritten, put);
             return hr;
         }
-        std::vector<uint8_t> bounce;
+        uint8_t *bounce = nullptr;
         if (cb) {
-            if (cb > MAX_MAPI_STREAM_BYTES) return (HRESULT)0x80030070; /* STG_E_MEDIUMFULL */
-            bounce.resize(cb);
-            if (!tt_peek_copy(bounce.data(), pv, cb)) return E_POINTER;
+            bounce = (uint8_t *)malloc(cb);
+            if (!bounce) return E_OUTOFMEMORY;
+            if (!tt_peek_copy(bounce, pv, cb)) { free(bounce); return E_POINTER; }
         }
         pthread_mutex_lock(&mu_);
         {
             size_t end = 0;
-            if (__builtin_add_overflow(pos_, (size_t)cb, &end) || end > MAX_MAPI_STREAM_BYTES) {
+            if (__builtin_add_overflow(pos_, (size_t)cb, &end)) {
                 pthread_mutex_unlock(&mu_);
+                free(bounce);
                 return (HRESULT)0x80030070; /* STG_E_MEDIUMFULL */
             }
+            if (end > data_.capacity()) {
+                size_t cap = end;
+                if (data_.capacity() && end < data_.capacity() + data_.capacity() / 2)
+                    cap = data_.capacity() + data_.capacity() / 2;
+                if (!tt::try_alloc_probe(cap)) {
+                    cap = end;
+                    if (!tt::try_alloc_probe(cap)) {
+                        pthread_mutex_unlock(&mu_);
+                        free(bounce);
+                        return E_OUTOFMEMORY;
+                    }
+                }
+                data_.reserve(cap);
+            }
             if (end > data_.size()) data_.resize(end);
-            if (cb) memcpy(data_.data() + pos_, bounce.data(), cb);
+            if (cb) memcpy(data_.data() + pos_, bounce, cb);
             pos_ = end;
             put = cb;
             rtf_dirty_ = true;
             rtf_gen_++;
         }
         pthread_mutex_unlock(&mu_);
+        free(bounce);
         if (pcbWritten) *pcbWritten = put;
         return hr;
     }
@@ -2081,8 +2106,11 @@ struct MapiMemoryStream final : IStream_ {
         if (fd_ >= 0) { struct stat st{}; if (!fstat(fd_, &st)) sz = (size_t)st.st_size; }
         int64_t base = (dwOrigin == 0) ? 0 : (dwOrigin == 1) ? (int64_t)pos_ : (dwOrigin == 2) ? (int64_t)sz : -1;
         int64_t target = 0;
+        const uint64_t max_pos = fd_ >= 0
+            ? std::min<uint64_t>((uint64_t)std::numeric_limits<off_t>::max(), (uint64_t)SIZE_MAX)
+            : (uint64_t)SIZE_MAX;
         if (base < 0 || __builtin_add_overflow(base, (int64_t)dlibMove, &target) || target < 0 ||
-            (uint64_t)target > (uint64_t)MAX_MAPI_STREAM_BYTES) {
+            (uint64_t)target > max_pos) {
             pthread_mutex_unlock(&mu_);
             return (HRESULT)0x80030019; /* STG_E_SEEKERROR */
         }
@@ -2094,15 +2122,30 @@ struct MapiMemoryStream final : IStream_ {
     }
     HRESULT WINAPI SetSize(ULONGLONG libNewSize) override {
         if (!writable_) return (HRESULT)0x80030005;
-        if (libNewSize > MAX_MAPI_STREAM_BYTES) return (HRESULT)0x80030070;
         pthread_mutex_lock(&mu_);
         HRESULT hr = S_OK;
         if (fd_ >= 0) {
+            if (libNewSize > (ULONGLONG)std::numeric_limits<off_t>::max()) {
+                pthread_mutex_unlock(&mu_);
+                return (HRESULT)0x80030070;
+            }
             int rc;
             do { rc = ftruncate(fd_, (off_t)libNewSize); } while (rc < 0 && errno == EINTR);
             if (rc < 0) hr = (HRESULT)0x8003001D;
         } else {
-            data_.resize((size_t)libNewSize);
+            if (libNewSize > (ULONGLONG)SIZE_MAX) {
+                pthread_mutex_unlock(&mu_);
+                return (HRESULT)0x80030070;
+            }
+            size_t nsz = (size_t)libNewSize;
+            if (nsz > data_.capacity()) {
+                if (!tt::try_alloc_probe(nsz)) {
+                    pthread_mutex_unlock(&mu_);
+                    return E_OUTOFMEMORY;
+                }
+                data_.reserve(nsz);
+            }
+            data_.resize(nsz);
             rtf_dirty_ = true;
             rtf_gen_++;
         }
@@ -2182,9 +2225,10 @@ static bool decompress_lzfu(const uint8_t *in, size_t in_len, std::vector<uint8_
     memcpy(&magic,     in + 8, 4);
     memcpy(&crc,       in + 12, 4);
     (void)crc;
-    if (raw_size > MAX_MAPI_STREAM_BYTES) return false;
     if (magic == 0x414C454Du) { /* 'MELA' uncompressed */
-        size_t avail = std::min<size_t>(raw_size, in_len - 16);
+        size_t avail = std::min<size_t>((size_t)raw_size, in_len - 16);
+        if (avail > out.capacity() && !tt::try_alloc_probe(avail)) return false;
+        out.reserve(avail);
         out.assign(in + 16, in + 16 + avail);
         return true;
     }
@@ -2195,32 +2239,51 @@ static bool decompress_lzfu(const uint8_t *in, size_t in_len, std::vector<uint8_
     size_t dpos = sizeof(LZFU_INIT_DICT) - 1; /* 207 */
     memcpy(dict.get(), LZFU_INIT_DICT, dpos);
     out.clear();
-    size_t max_out = std::min<size_t>(raw_size ? (size_t)raw_size : MAX_MAPI_STREAM_BYTES, MAX_MAPI_STREAM_BYTES);
-    out.reserve(std::min<size_t>(max_out, 1u << 20));
+    size_t max_out = raw_size ? (size_t)raw_size : SIZE_MAX;
+    tt::TryBuf tb;
+    uint8_t batch[256];
+    size_t bn = 0;
+    auto flush_batch = [&]() -> bool {
+        if (!bn) return true;
+        bool ok = tb.append(batch, bn);
+        bn = 0;
+        return ok;
+    };
+    auto emit_byte = [&](uint8_t c) -> bool {
+        batch[bn++] = c;
+        return bn < sizeof(batch) || flush_batch();
+    };
     size_t pos = 16;
     uint64_t comp_end = (uint64_t)comp_size + 4u;
     size_t limit = (comp_end < (uint64_t)in_len) ? (size_t)comp_end : in_len;
-    while (pos < limit && out.size() < max_out) {
+    bool done = false;
+    while (pos < limit && tb.size() + bn < max_out && !done) {
         uint8_t ctrl = in[pos++];
-        for (int bit = 0; bit < 8 && pos < limit && out.size() < max_out; bit++) {
+        for (int bit = 0; bit < 8 && pos < limit && tb.size() + bn < max_out; bit++) {
             if (ctrl & (1u << bit)) {
-                if (pos + 2 > limit) return true;
+                if (pos + 2 > limit) { done = true; break; }
                 uint16_t ref = (uint16_t)((in[pos] << 8) | in[pos + 1]);
                 pos += 2;
                 size_t offset = (ref >> 4) & 0xFFFu;
                 size_t len = (ref & 0xFu) + 2;
-                if (offset == (dpos & 0xFFFu)) return true; /* end marker */
-                for (size_t k = 0; k < len && out.size() < max_out; k++) {
+                if (offset == (dpos & 0xFFFu)) { done = true; break; } /* end marker */
+                for (size_t k = 0; k < len && tb.size() + bn < max_out; k++) {
                     uint8_t c = dict[(offset + k) & 0xFFFu];
                     dict[dpos++ & 0xFFFu] = c;
-                    out.push_back(c);
+                    if (!emit_byte(c)) return false;
                 }
             } else {
                 uint8_t c = in[pos++];
                 dict[dpos++ & 0xFFFu] = c;
-                out.push_back(c);
+                if (!emit_byte(c)) return false;
             }
         }
+    }
+    if (!flush_batch()) return false;
+    if (tb.size() > 0) {
+        if (tb.size() > out.capacity() && !tt::try_alloc_probe(tb.size())) return false;
+        out.reserve(tb.size());
+        out.assign((const uint8_t *)tb.data(), (const uint8_t *)tb.data() + tb.size());
     }
     return true;
 }
@@ -2546,9 +2609,9 @@ static WINAPI HRESULT tt_WrapCompressedRTFStream(void *lpCompressed, ULONG ulFla
     } else {
         if (!tt_probe_com_slots(src, {3}, false)) return MAPI_E_INVALID_PARAMETER;
     }
-    auto *raw = new (std::nothrow) std::vector<uint8_t>();
+    auto *raw = new (std::nothrow) tt::TryBuf();
     if (!raw) return MAPI_E_NOT_ENOUGH_MEMORY;
-    tt::UnwindUndo raw_undo(raw, [](void *p) { delete static_cast<std::vector<uint8_t> *>(p); }, true);
+    tt::UnwindUndo raw_undo(raw, [](void *p) { delete static_cast<tt::TryBuf *>(p); }, true);
     auto finish = [&](HRESULT hr) -> HRESULT { raw_undo.end(); delete raw; return hr; };
     if (!modify) {
         struct RtfReadBuf { uint8_t buf[4096]; ULONG got; };
@@ -2561,13 +2624,10 @@ static WINAPI HRESULT tt_WrapCompressedRTFStream(void *lpCompressed, ULONG ulFla
             { tt::AppCall app; hr = src->Read(rb->buf, sizeof(rb->buf), &rb->got); }
             ULONG got = rb->got;
             if (got > sizeof(rb->buf)) got = sizeof(rb->buf);
-            if (got) {
-                if (raw->size() + got > MAX_MAPI_STREAM_BYTES) {
-                    rb_undo.end();
-                    tt_heap_free(rb);
-                    return finish(MAPI_E_NOT_ENOUGH_MEMORY);
-                }
-                raw->insert(raw->end(), rb->buf, rb->buf + got);
+            if (got && !raw->append(rb->buf, got)) {
+                rb_undo.end();
+                tt_heap_free(rb);
+                return finish(MAPI_E_NOT_ENOUGH_MEMORY);
             }
             if (FAILED(hr) || got == 0) break;
         }
@@ -2583,8 +2643,8 @@ static WINAPI HRESULT tt_WrapCompressedRTFStream(void *lpCompressed, ULONG ulFla
     if (!out) return finish(MAPI_E_NOT_ENOUGH_MEMORY);
     if (modify) {
         out->rtf_backing_ = std::move(backing);
-    } else if (!raw->empty()) {
-        if (!decompress_lzfu(raw->data(), raw->size(), out->data_)) {
+    } else if (raw->size() > 0) {
+        if (!decompress_lzfu((const uint8_t *)raw->data(), raw->size(), out->data_)) {
             delete out;
             return finish(MAPI_E_CORRUPT_DATA);
         }
@@ -3807,8 +3867,13 @@ struct MapiTableViewImpl final : IMAPITable_ {
         size_t bytes = 0;
         if (!checked_mul_sz(c, sizeof(ULONG), &bytes) || (bytes && !tt_mem_readable(lpProps->aulPropTag, bytes)))
             return MAPI_E_INVALID_PARAMETER;
-        if (c > kMaxMapiTags) return MAPI_E_NOT_ENOUGH_MEMORY;
-        std::vector<ULONG> nc(lpProps->aulPropTag, lpProps->aulPropTag + c);
+        if (bytes && !tt::try_alloc_probe(bytes)) return MAPI_E_NOT_ENOUGH_MEMORY;
+        std::vector<ULONG> nc;
+        if (c) {
+            nc.reserve(c);
+            nc.resize(c);
+            if (!tt_peek_copy(nc.data(), lpProps->aulPropTag, bytes)) return MAPI_E_INVALID_PARAMETER;
+        }
         pthread_mutex_lock(&mu_);
         cols_ = std::move(nc);
         pthread_mutex_unlock(&mu_);
@@ -3818,9 +3883,21 @@ struct MapiTableViewImpl final : IMAPITable_ {
         if (!lppCols || !tt_mem_writable(lppCols, sizeof(void *))) return MAPI_E_INVALID_PARAMETER;
         *lppCols = nullptr;
         pthread_mutex_lock(&mu_);
-        std::vector<ULONG> snap = cols_;
+        size_t sbytes = cols_.size() * sizeof(ULONG);
+        if (sbytes && !tt::try_alloc_probe(sbytes)) {
+            pthread_mutex_unlock(&mu_);
+            return MAPI_E_NOT_ENOUGH_MEMORY;
+        }
+        std::vector<ULONG> snap;
+        snap.reserve(cols_.size());
+        snap.assign(cols_.begin(), cols_.end());
         pthread_mutex_unlock(&mu_);
-        ULONG cb = (ULONG)(offsetof(SPropTagArray, aulPropTag) + snap.size() * sizeof(ULONG));
+        size_t elem_bytes = 0, total_cb = 0;
+        if (!checked_mul_sz(snap.size(), sizeof(ULONG), &elem_bytes) ||
+            __builtin_add_overflow(offsetof(SPropTagArray, aulPropTag), elem_bytes, &total_cb) ||
+            total_cb > UINT32_MAX)
+            return MAPI_E_NOT_ENOUGH_MEMORY;
+        ULONG cb = (ULONG)total_cb;
         LPVOID buf = nullptr;
         SCODE sc = mapi_alloc_buffer(cb < sizeof(SPropTagArray) ? sizeof(SPropTagArray) : cb, &buf);
         if (sc != S_OK) return sc;
@@ -5469,8 +5546,12 @@ static WINAPI SCODE tt_CreateTable(const GUID *lpInterface, PFN_ALLOCATEBUFFER l
         size_t bytes = 0;
         if (!checked_mul_sz(c, sizeof(ULONG), &bytes) || (bytes && !tt_mem_readable(lpSPTAView->aulPropTag, bytes)))
             return MAPI_E_INVALID_PARAMETER;
-        if (c > kMaxMapiTags) return MAPI_E_NOT_ENOUGH_MEMORY;
-        cols.assign(lpSPTAView->aulPropTag, lpSPTAView->aulPropTag + c);
+        if (bytes && !tt::try_alloc_probe(bytes)) return MAPI_E_NOT_ENOUGH_MEMORY;
+        if (c) {
+            cols.reserve(c);
+            cols.resize(c);
+            if (!tt_peek_copy(cols.data(), lpSPTAView->aulPropTag, bytes)) return MAPI_E_INVALID_PARAMETER;
+        }
     }
     MapiTableDataImpl *tbl = new (std::nothrow) MapiTableDataImpl(ulPropTagIndexColumn, cols);
     if (!tbl) return MAPI_E_NOT_ENOUGH_MEMORY;
@@ -5513,7 +5594,7 @@ static WINAPI HRESULT tt_HrAddColumnsEx(void *lptbl, SPropTagArray *lpNewCols, P
     size_t nbytes = 0;
     if (!checked_mul_sz(nc, sizeof(ULONG), &nbytes) || (nbytes && !tt_mem_readable(lpNewCols->aulPropTag, nbytes)))
         return MAPI_E_INVALID_PARAMETER;
-    if (nc > kMaxMapiTags) return MAPI_E_NOT_ENOUGH_MEMORY;
+    if (nbytes && !tt::try_alloc_probe(nbytes)) return MAPI_E_NOT_ENOUGH_MEMORY;
     PFN_ALLOCATEBUFFER alloc_fn = lpAlloc ? lpAlloc : tt_MAPIAllocateBuffer;
     PFN_FREEBUFFER free_fn = lpFree ? lpFree : tt_MAPIFreeBuffer;
     struct AddColsState {
@@ -5535,7 +5616,11 @@ static WINAPI HRESULT tt_HrAddColumnsEx(void *lptbl, SPropTagArray *lpNewCols, P
     st->gout = (LPVOID *)tt_heap_alloc(sizeof(LPVOID), true);
     if (!st->gout) { delete st; return MAPI_E_NOT_ENOUGH_MEMORY; }
     st->free_fn = free_fn;
-    st->merged.assign(lpNewCols->aulPropTag, lpNewCols->aulPropTag + nc);
+    if (nc) {
+        st->merged.reserve(nc);
+        st->merged.resize(nc);
+        if (!tt_peek_copy(st->merged.data(), lpNewCols->aulPropTag, nbytes)) { delete st; return MAPI_E_INVALID_PARAMETER; }
+    }
     tt::UnwindUndo undo(st, [](void *p) { delete static_cast<AddColsState *>(p); });
     auto finish = [&](HRESULT hr) -> HRESULT {
         if (SPropTagArray *c = st->cur) { st->cur = nullptr; tt::AppCall app; free_fn(c); }
@@ -5554,9 +5639,14 @@ static WINAPI HRESULT tt_HrAddColumnsEx(void *lptbl, SPropTagArray *lpNewCols, P
     if (FAILED(hr)) return finish(hr);
     if (st->cur && tt_mem_readable(st->cur, sizeof(ULONG))) {
         ULONG oc = st->cur->cValues;
-        if (oc > kMaxMapiTags) return finish(MAPI_E_NOT_ENOUGH_MEMORY);
         size_t obytes = 0;
         if (checked_mul_sz(oc, sizeof(ULONG), &obytes) && (!obytes || tt_mem_readable(st->cur->aulPropTag, obytes))) {
+            size_t need_cap = 0, need_bytes = 0;
+            if (__builtin_add_overflow(st->merged.size(), (size_t)oc, &need_cap) ||
+                !checked_mul_sz(need_cap, sizeof(ULONG), &need_bytes) ||
+                (need_cap > st->merged.capacity() && !tt::try_alloc_probe(need_bytes)))
+                return finish(MAPI_E_NOT_ENOUGH_MEMORY);
+            if (need_cap > st->merged.capacity()) st->merged.reserve(need_cap);
             for (ULONG i = 0; i < oc; i++) {
                 ULONG tag = st->cur->aulPropTag[i];
                 bool dup = false;
@@ -5764,9 +5854,17 @@ static WINAPI HRESULT tt_SetAttribIMsgOnIStg(LPVOID lpObject, SPropTagArray *lpP
     if (!checked_mul_sz(c, sizeof(ULONG), &bytes)) return MAPI_E_INVALID_PARAMETER;
     if (bytes && (!tt_mem_readable(lpPropTags->aulPropTag, bytes) || !tt_mem_readable(lpPropAttrs->aPropAttr, bytes)))
         return MAPI_E_INVALID_PARAMETER;
-    if (c > kMaxMapiTags) return MAPI_E_NOT_ENOUGH_MEMORY;
-    std::vector<ULONG> tags(lpPropTags->aulPropTag, lpPropTags->aulPropTag + c);
-    std::vector<ULONG> attrs(lpPropAttrs->aPropAttr, lpPropAttrs->aPropAttr + c);
+    size_t both_bytes = 0;
+    if (bytes && (__builtin_add_overflow(bytes, bytes, &both_bytes) || !tt::try_alloc_probe(both_bytes)))
+        return MAPI_E_NOT_ENOUGH_MEMORY;
+    std::vector<ULONG> tags, attrs;
+    if (c) {
+        tags.reserve(c); tags.resize(c);
+        attrs.reserve(c); attrs.resize(c);
+        if (!tt_peek_copy(tags.data(), lpPropTags->aulPropTag, bytes) ||
+            !tt_peek_copy(attrs.data(), lpPropAttrs->aPropAttr, bytes))
+            return MAPI_E_INVALID_PARAMETER;
+    }
     pthread_mutex_lock(&g_imsg_mu);
     auto &mp = g_imsg_attrs[lpObject];
     for (ULONG i = 0; i < c; i++) mp[PROP_ID(tags[i])] = attrs[i];
@@ -5785,10 +5883,20 @@ static WINAPI HRESULT tt_GetAttribIMsgOnIStg(LPVOID lpObject, SPropTagArray *lpP
     size_t bytes = 0;
     if (!checked_mul_sz(c, sizeof(ULONG), &bytes) || (bytes && !tt_mem_readable(lpPropTags->aulPropTag, bytes)))
         return MAPI_E_INVALID_PARAMETER;
-    if (c > kMaxMapiTags) return MAPI_E_NOT_ENOUGH_MEMORY;
-    std::vector<ULONG> tags(lpPropTags->aulPropTag, lpPropTags->aulPropTag + c);
+    size_t out_elem = 0, out_total = 0;
+    if (!checked_mul_sz(c ? (size_t)c : (size_t)1u, sizeof(ULONG), &out_elem) ||
+        __builtin_add_overflow(offsetof(SPropAttrArray_, aPropAttr), out_elem, &out_total) ||
+        out_total > UINT32_MAX)
+        return MAPI_E_NOT_ENOUGH_MEMORY;
+    if (bytes && !tt::try_alloc_probe(bytes)) return MAPI_E_NOT_ENOUGH_MEMORY;
+    std::vector<ULONG> tags;
+    if (c) {
+        tags.reserve(c);
+        tags.resize(c);
+        if (!tt_peek_copy(tags.data(), lpPropTags->aulPropTag, bytes)) return MAPI_E_INVALID_PARAMETER;
+    }
     LPVOID buf = nullptr;
-    ULONG alloc_sz = (ULONG)(offsetof(SPropAttrArray_, aPropAttr) + (c ? c : 1) * sizeof(ULONG));
+    ULONG alloc_sz = (ULONG)out_total;
     SCODE sc = mapi_alloc_buffer(alloc_sz, &buf);
     if (sc != S_OK) return sc;
     SPropAttrArray_ *out = (SPropAttrArray_ *)buf;

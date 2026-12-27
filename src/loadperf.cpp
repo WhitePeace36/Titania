@@ -19,6 +19,7 @@
 #include "util/fd_io.h"
 #include "util/guest_probe.h"
 #include "util/file_save.h"
+#include "util/try_alloc.h"
 #include "fingerprint.h"
 #include <ctype.h>
 #include <errno.h>
@@ -65,8 +66,6 @@ constexpr DWORD REG_DWORD_T = 4;
 constexpr DWORD REG_MULTI_SZ_T = 7;
 constexpr DWORD KEY_READ_64 = 0x20019 | 0x100;
 constexpr DWORD KEY_ALL_64 = 0xF003F | 0x100;
-constexpr size_t MAX_INI_BYTES = 16u * 1024u * 1024u;
-constexpr size_t MAX_BACKUP_BYTES = 32u * 1024u * 1024u;
 
 static pthread_mutex_t perflib_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -163,17 +162,37 @@ std::string win_to_unix_str(const ustr &wpath)
     return r;
 }
 
-/* Read file safely: O_NOFOLLOW, O_CLOEXEC, EINTR retry, size cap (via util/fd_io.h). */
-bool read_file_safe(const std::string &unix_path, std::vector<uint8_t> &out, size_t max_bytes, DWORD &err)
+/* Read file safely: O_NOFOLLOW, O_CLOEXEC, EINTR retry, fallible growth (no artificial cap). */
+bool read_file_safe(const std::string &unix_path, std::vector<uint8_t> &out, DWORD &err)
 {
     out.clear();
     if (unix_path.empty()) { err = LP_ERR_PATH_NOT_FOUND; return false; }
-    if (!tt_read_regular_file(unix_path.c_str(), out, max_bytes, true)) {
+    struct stat st;
+    int fd = tt_open_regular_ro(unix_path.c_str(), &st, true);
+    if (fd < 0) {
         if (errno == EACCES || errno == EPERM || errno == ELOOP) err = LP_ERR_ACCESS_DENIED;
         else if (errno == ENOTDIR) err = LP_ERR_PATH_NOT_FOUND;
-        else if (errno == EFBIG || errno == EIO) err = LP_ERR_INVALID_DATA;
         else err = LP_ERR_FILE_NOT_FOUND;
         return false;
+    }
+    if (st.st_size < 0 || (uint64_t)st.st_size > SIZE_MAX) {
+        ::close(fd);
+        err = LP_ERR_OUTOFMEMORY;
+        return false;
+    }
+    tt::TryBuf tb;
+    uint8_t chunk[2048];
+    for (;;) {
+        ssize_t r = tt_read_some_fd(fd, chunk, sizeof(chunk));
+        if (r < 0) { ::close(fd); err = LP_ERR_INVALID_DATA; return false; }
+        if (r == 0) break;
+        if (!tb.append(chunk, (size_t)r)) { ::close(fd); err = LP_ERR_OUTOFMEMORY; return false; }
+    }
+    ::close(fd);
+    if (tb.size() > 0) {
+        if (!tt::try_alloc_probe(tb.size())) { err = LP_ERR_OUTOFMEMORY; return false; }
+        out.reserve(tb.size());
+        out.assign((const uint8_t *)tb.data(), (const uint8_t *)tb.data() + tb.size());
     }
     err = LP_ERR_SUCCESS;
     return true;
@@ -466,7 +485,7 @@ void parse_symbol_file(const std::string &unix_sym_path, std::map<std::string, D
 {
     std::vector<uint8_t> raw;
     DWORD err = 0;
-    if (!read_file_safe(unix_sym_path, raw, MAX_INI_BYTES, err)) return;
+    if (!read_file_safe(unix_sym_path, raw, err)) return;
     for (const std::string &raw_line : decode_text_lines(raw)) {
         std::string line = trim(raw_line);
         if (line.size() < 8 || strncmp(line.c_str(), "#define", 7) != 0) continue;
@@ -497,7 +516,7 @@ DWORD load_perf_ini_locked(const ustr &ini_win_path, bool dry_parse_only)
     std::string ini_unix = win_to_unix_str(ini_win_path);
     std::vector<uint8_t> raw;
     DWORD err = 0;
-    if (!read_file_safe(ini_unix, raw, MAX_INI_BYTES, err)) return err;
+    if (!read_file_safe(ini_unix, raw, err)) return err;
 
     std::string driver_name, symbol_file;
     std::vector<std::string> languages;
@@ -716,6 +735,8 @@ bool get_u16str(const std::vector<uint8_t> &b, size_t &off, ustr &s)
     size_t bytes = 0;
     if (__builtin_mul_overflow((size_t)n, (size_t)2, &bytes)) return false;
     if (off > b.size() || b.size() - off < bytes) return false;
+    if (bytes > 0 && !tt::try_alloc_probe(bytes)) return false;
+    s.reserve(n);
     s.resize(n);
     for (uint32_t i = 0; i < n; i++) {
         char16_t ch = (char16_t)(b[off + i * 2] | ((uint16_t)b[off + i * 2 + 1] << 8));
@@ -737,7 +758,7 @@ DWORD backup_perf_locked(const ustr &file_name, const ustr &comment)
     std::vector<ustr> all_langs = reg_enum_subkeys(PERFLIB_ROOT);
     std::vector<ustr> langs;
     for (const ustr &l : all_langs) if (is_valid_lang_id(l)) langs.push_back(l);
-    if (langs.size() > 256u) return LP_ERR_INVALID_DATA;
+    if (langs.size() > UINT32_MAX) return LP_ERR_INVALID_DATA;
 
     std::vector<uint8_t> out;
     out.insert(out.end(), BACKUP_MAGIC, BACKUP_MAGIC + 8);
@@ -749,7 +770,7 @@ DWORD backup_perf_locked(const ustr &file_name, const ustr &comment)
         ustr lang_key = PERFLIB_ROOT + u"\\" + lang;
         auto ctrs = reg_get_perf_pairs(lang_key, u"Counter");
         auto hlps = reg_get_perf_pairs(lang_key, u"Help");
-        if (ctrs.size() > 1000000u || hlps.size() > 1000000u) return LP_ERR_INVALID_DATA;
+        if (ctrs.size() > UINT32_MAX || hlps.size() > UINT32_MAX) return LP_ERR_INVALID_DATA;
         if (!put_u16str(out, lang)) return LP_ERR_INVALID_DATA;
         put_u32(out, (uint32_t)ctrs.size());
         for (const auto &p : ctrs) { put_u32(out, p.first); if (!put_u16str(out, p.second)) return LP_ERR_INVALID_DATA; }
@@ -768,33 +789,48 @@ DWORD restore_perf_locked(const ustr &file_name, const ustr &lang_filter)
     std::string upath = win_to_unix_str(file_name);
     std::vector<uint8_t> raw;
     DWORD err = 0;
-    if (!read_file_safe(upath, raw, MAX_BACKUP_BYTES, err)) return err;
+    if (!read_file_safe(upath, raw, err)) return err;
     if (raw.size() < 8 || memcmp(raw.data(), BACKUP_MAGIC, 8) != 0) return LP_ERR_BAD_FORMAT;
 
     size_t off = 8;
     ustr comment;
     uint32_t last_ctr = 0, last_hlp = 0, nlangs = 0;
     if (!get_u16str(raw, off, comment) || !get_u32(raw, off, last_ctr) ||
-        !get_u32(raw, off, last_hlp) || !get_u32(raw, off, nlangs) || nlangs > 256)
+        !get_u32(raw, off, last_hlp) || !get_u32(raw, off, nlangs) ||
+        (size_t)nlangs > (raw.size() - off) / 14u)
         return LP_ERR_BAD_FORMAT;
 
     struct LangDump { ustr lang; std::vector<std::pair<DWORD, ustr>> ctrs, hlps; };
     std::vector<LangDump> dumps;
-    dumps.reserve(nlangs);
+    size_t dumps_bytes = 0;
+    if (nlangs) {
+        if (!tt::checked_mul((size_t)nlangs, sizeof(LangDump), &dumps_bytes) || !tt::try_alloc_probe(dumps_bytes))
+            return LP_ERR_OUTOFMEMORY;
+        dumps.reserve(nlangs);
+    }
     for (uint32_t i = 0; i < nlangs; i++) {
         LangDump ld;
         uint32_t nc = 0, nh = 0;
         if (!get_u16str(raw, off, ld.lang) || !is_valid_lang_id(ld.lang) ||
-            !get_u32(raw, off, nc) || nc > 1000000u)
+            !get_u32(raw, off, nc) || (size_t)nc > (raw.size() - off) / 8u)
             return LP_ERR_BAD_FORMAT;
-        ld.ctrs.reserve(std::min<size_t>(nc, (raw.size() - off) / 8));
+        size_t pair_bytes = 0;
+        if (nc) {
+            if (!tt::checked_mul((size_t)nc, sizeof(std::pair<DWORD, ustr>), &pair_bytes) || !tt::try_alloc_probe(pair_bytes))
+                return LP_ERR_OUTOFMEMORY;
+            ld.ctrs.reserve(nc);
+        }
         for (uint32_t k = 0; k < nc; k++) {
             uint32_t idx = 0; ustr txt;
             if (!get_u32(raw, off, idx) || !get_u16str(raw, off, txt)) return LP_ERR_BAD_FORMAT;
             ld.ctrs.push_back({ idx, std::move(txt) });
         }
-        if (!get_u32(raw, off, nh) || nh > 1000000u) return LP_ERR_BAD_FORMAT;
-        ld.hlps.reserve(std::min<size_t>(nh, (raw.size() - off) / 8));
+        if (!get_u32(raw, off, nh) || (size_t)nh > (raw.size() - off) / 8u) return LP_ERR_BAD_FORMAT;
+        if (nh) {
+            if (!tt::checked_mul((size_t)nh, sizeof(std::pair<DWORD, ustr>), &pair_bytes) || !tt::try_alloc_probe(pair_bytes))
+                return LP_ERR_OUTOFMEMORY;
+            ld.hlps.reserve(nh);
+        }
         for (uint32_t k = 0; k < nh; k++) {
             uint32_t idx = 0; ustr txt;
             if (!get_u32(raw, off, idx) || !get_u16str(raw, off, txt)) return LP_ERR_BAD_FORMAT;
@@ -1028,8 +1064,8 @@ WINAPI DWORD tt_UpdatePerfNameFilesW(const WCHAR *ctr_path, const WCHAR *hlp_pat
 
     std::vector<uint8_t> craw, hraw;
     DWORD err = 0;
-    if (!read_file_safe(win_to_unix_str(cp), craw, MAX_BACKUP_BYTES, err)) return err;
-    if (hlp_path && !read_file_safe(win_to_unix_str(hp), hraw, MAX_BACKUP_BYTES, err)) return err;
+    if (!read_file_safe(win_to_unix_str(cp), craw, err)) return err;
+    if (hlp_path && !read_file_safe(win_to_unix_str(hp), hraw, err)) return err;
 
     auto ctrs = parse_name_dat(craw);
     std::vector<std::pair<DWORD, ustr>> hlps;
@@ -1076,7 +1112,7 @@ WINAPI DWORD tt_LoadMofFromInstalledServiceW(const WCHAR *service_name, const WC
     std::string mof_unix = win_to_unix_str(mof);
     std::vector<uint8_t> raw;
     DWORD err = 0;
-    if (!read_file_safe(mof_unix, raw, MAX_INI_BYTES, err)) return err;
+    if (!read_file_safe(mof_unix, raw, err)) return err;
 
     tt::ScopedLock lock(perflib_lock);
     if (!reg_key_exists(SERVICES_ROOT + svc)) return LP_ERR_FILE_NOT_FOUND;

@@ -23,6 +23,7 @@
 #include "util/guest_probe.h"
 #include "util/sa_copy.h"
 #include "util/mb_tail.h"
+#include "util/try_alloc.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -63,7 +64,6 @@ const DWORD default_colors[16] = { 0x000000, 0x800000, 0x008000, 0x808000, 0x000
                                    0x808080, 0xff0000, 0x00ff00, 0xffff00, 0x0000ff, 0xff00ff, 0x00ffff, 0xffffff };
 
 constexpr size_t MAX_CONSOLE_CELLS = 4u * 1024u * 1024u;
-constexpr size_t MAX_ANSI_CONVERT = 16u * 1024u * 1024u;
 
 using Cell = tt_console_cell;
 int rests;               /* atomic: how many buffers have Buffer::rest */
@@ -1242,17 +1242,32 @@ struct AnsiBuf {
     AnsiBuf(const AnsiBuf &) = delete;
     AnsiBuf &operator=(const AnsiBuf &) = delete;
 };
-/* non-throwing ANSI -> UTF-16 conversion; caps at MAX_ANSI_CONVERT so n == UINT32_MAX can never wrap or OOM */
+/* non-throwing ANSI -> UTF-16 conversion; chunks at INT_MAX-1 so tt_mb_to_utf16 int args never overflow */
 bool from_ansi_safe(const char *s, size_t n, AnsiBuf *out, unsigned cp = tt_console_cp(true))
 {
     out->data = nullptr; out->len = 0;
     if (!n || !s) return true;
-    if (n > MAX_ANSI_CONVERT) n = MAX_ANSI_CONVERT;
-    WCHAR *w = (WCHAR *)malloc((n + 1) * sizeof(WCHAR));
+    size_t wcap = 0, wbytes = 0;
+    if (!tt::checked_add(n, (size_t)1u, &wcap) || !tt::checked_mul(wcap, sizeof(WCHAR), &wbytes))
+        return false;
+    WCHAR *w = (WCHAR *)malloc(wbytes);
     if (!w) return false;
-    int k = tt_mb_to_utf16(cp, s, (int)n, w, (int)(n + 1));
+    size_t pos = 0, wlen = 0;
+    while (pos < n) {
+        size_t chunk = n - pos;
+        if (chunk > (size_t)INT_MAX - 1u) {
+            chunk = (size_t)INT_MAX - 1u;
+            size_t tail = tt_mb_tail(cp, s + pos, chunk);
+            if (tail < chunk) chunk -= tail;
+        }
+        size_t rem = wcap - wlen;
+        int out_cap = rem > (size_t)INT_MAX ? INT_MAX : (int)rem;
+        int k = tt_mb_to_utf16(cp, s + pos, (int)chunk, w + wlen, out_cap);
+        if (k > 0) wlen += (size_t)k;
+        pos += chunk;
+    }
     out->data = w;
-    out->len = k > 0 ? (size_t)k : 0;
+    out->len = wlen;
     return true;
 }
 
@@ -1264,7 +1279,11 @@ template <class F> bool stream_text(F find, const char *s, size_t n, AnsiBuf *ou
     if (!n || (!rest && (uint8_t)s[n - 1] < 0x80)) return from_ansi_safe(s, n, out);   /* (such a byte ends or is a character) */
     const unsigned cp = tt_console_cp(true);
     if (!rest && !tt_mb_tail(cp, s, n)) return from_ansi_safe(s, n, out, cp);
-    std::string t(s, n);                       /* (the program's memory is not read under lock) */
+    size_t probe_sz = 0;
+    if (!tt::checked_add(n, (size_t)16u, &probe_sz) || !tt::try_alloc_probe(probe_sz)) return false;
+    std::string t;
+    t.reserve(probe_sz);
+    t.assign(s, n);                       /* (the program's memory is not read under lock) */
     {
         tt::ScopedLock l(lock);
         if (Buffer *b = find()) {
@@ -1333,30 +1352,38 @@ void tt_console_written(int fd, const void *buf, size_t n)
     if (fd < 1 || fd > 2 || !buf || !n) return;
     if (tty[fd] < 0) tty[fd] = isatty(fd) ? 1 : 0;
     if (!tty[fd]) return;
-    if (n > MAX_ANSI_CONVERT) n = MAX_ANSI_CONVERT;
     extern __thread bool tt_console_raw;
-    AnsiBuf w;
-    WCHAR *raw_u = nullptr;
-    const WCHAR *wdata = nullptr;
-    size_t wlen = 0;
-    if (tt_console_raw) {
-        raw_u = tt_u2w((const char *)buf, (int)n);
-        if (!raw_u) return;
-        wdata = raw_u;
-        wlen = tt_wcslen(raw_u);
-    } else {
-        if (!stream_text([fd] { return primary(fd); }, (const char *)buf, n, &w)) return;
-        wdata = w.data;
-        wlen = w.len;
+    const char *p = (const char *)buf;
+    size_t pos = 0;
+    while (pos < n) {
+        size_t chunk = n - pos;
+        if (tt_console_raw && chunk > (size_t)INT_MAX) chunk = (size_t)INT_MAX;
+        AnsiBuf w;
+        WCHAR *raw_u = nullptr;
+        const WCHAR *wdata = nullptr;
+        size_t wlen = 0;
+        if (tt_console_raw) {
+            raw_u = tt_u2w(p + pos, (int)chunk);
+            if (!raw_u) return;
+            wdata = raw_u;
+            wlen = tt_wcslen(raw_u);
+        } else {
+            if (!stream_text([fd] { return primary(fd); }, p + pos, chunk, &w)) return;
+            wdata = w.data;
+            wlen = w.len;
+        }
+        {
+            tt::ScopedLock l(lock);
+            Buffer *b = primary(fd);
+            if (b && wdata && wlen) {
+                int x0 = b->w, y0 = b->h, x1 = -1, y1 = -1;
+                put_text(b, wdata, wlen, &x0, &y0, &x1, &y1);
+                shm_push(b);
+            }
+        }
+        free(raw_u);
+        pos += chunk;
     }
-    tt::ScopedLock l(lock);
-    Buffer *b = primary(fd);
-    if (b && wdata && wlen) {
-        int x0 = b->w, y0 = b->h, x1 = -1, y1 = -1;
-        put_text(b, wdata, wlen, &x0, &y0, &x1, &y1);
-        shm_push(b);
-    }
-    free(raw_u);
 }
 static void write_active_tty(Buffer *b, const WCHAR *s, size_t n)
 {
@@ -1378,10 +1405,9 @@ bool tt_console_buffer_write(HANDLE h, const void *buf, DWORD n, DWORD *written,
     tt::Ref o = tt::handle(h, TT_OBJ_CUSTOM);
     if (!o || (o->u.custom.kind != CSB_KIND && o->u.custom.kind != TT_CONDRV_OUT_KIND)) return false;
     if (written && !tt_mem_writable(written, sizeof *written)) { tt_set_last_error(ERROR_NOACCESS); *ok = FALSE; return true; }
-    size_t conv_n = n > MAX_ANSI_CONVERT ? MAX_ANSI_CONVERT : (size_t)n;
-    if (conv_n && (!buf || !tt_mem_readable(buf, conv_n))) { tt_set_last_error(ERROR_NOACCESS); *ok = FALSE; return true; }
+    if (n && (!buf || !tt_mem_readable(buf, n))) { tt_set_last_error(ERROR_NOACCESS); *ok = FALSE; return true; }
     AnsiBuf w;
-    if (!stream_text([h] { return buffer_of(h); }, (const char *)buf, conv_n, &w)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); *ok = FALSE; return true; }
+    if (!stream_text([h] { return buffer_of(h); }, (const char *)buf, n, &w)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); *ok = FALSE; return true; }
     {
         tt::ScopedLock l(lock);
         Buffer *b = buffer_of(h);
@@ -1397,7 +1423,7 @@ bool tt_console_buffer_write(HANDLE h, const void *buf, DWORD n, DWORD *written,
             if (x1 >= 0) draw(b, 0, y0, b->w - 1, y1);
         }
     }
-    if (written) *written = (DWORD)conv_n;
+    if (written) *written = n;
     *ok = TRUE;
     return true;
 }
@@ -1435,30 +1461,38 @@ static BOOL write_console_w_host(HANDLE h, const WCHAR *s, DWORD n, DWORD *writt
     typedef BOOL (WINAPI *wf_t)(HANDLE, const void *, DWORD, DWORD *, void *);
     static wf_t wf;
     if (!wf) wf = (wf_t)tt_builtin_lookup("kernel32", "WriteFile");
-    char *u = tt_w2u(s, (int)n);
-    if (!u) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    DWORD x;
+    DWORD done = 0;
+    BOOL ok = TRUE;
     extern __thread bool tt_console_raw;
-    tt_console_raw = true;   /* UTF-8 for the terminal as it is, whatever the console code page */
-    BOOL ok = wf(h, u, (DWORD)strlen(u), &x, nullptr);   /* WriteFile updates the model of a terminal */
-    tt_console_raw = false;
-    free(u);
-    if (ok && written) *written = n;
+    while (done < n) {
+        DWORD chunk = n - done;
+        if (chunk > (DWORD)(1u << 28)) chunk = (DWORD)(1u << 28);
+        char *u = tt_w2u(s + done, (int)chunk);
+        if (!u) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); ok = FALSE; break; }
+        DWORD x;
+        tt_console_raw = true;   /* UTF-8 for the terminal as it is, whatever the console code page */
+        ok = wf(h, u, (DWORD)strlen(u), &x, nullptr);   /* WriteFile updates the model of a terminal */
+        tt_console_raw = false;
+        free(u);
+        if (!ok) break;
+        done += chunk;
+    }
+    if (ok && written) *written = done;
     return ok;
 }
 static WINAPI BOOL tt_WriteConsoleW(HANDLE h, const WCHAR *s, DWORD n, DWORD *written, void *reserved)
 {
-    if (n && (!s || ((size_t)n <= MAX_ANSI_CONVERT / sizeof(WCHAR) && !tt_mem_readable(s, (size_t)n * sizeof(WCHAR))))) {
+    size_t bytes = 0;
+    if (n && (!s || !tt::checked_mul((size_t)n, sizeof(WCHAR), &bytes) || !tt_mem_readable(s, bytes))) {
         tt_set_last_error(ERROR_NOACCESS);   /* a bad buffer, null too, leaves the count as it was (sweep118 304, 306) */
         return FALSE;
     }
     if (written && tt_mem_writable(written, sizeof *written)) *written = 0;
     WCHAR *copy = nullptr;
     if (n) {
-        if ((size_t)n > MAX_ANSI_CONVERT / sizeof(WCHAR)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-        copy = (WCHAR *)malloc((size_t)n * sizeof(WCHAR));
+        copy = (WCHAR *)malloc(bytes);
         if (!copy) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-        memcpy(copy, s, (size_t)n * sizeof(WCHAR));
+        if (!tt_peek_copy(copy, s, bytes)) { free(copy); tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     }
     DWORD wn = 0;
     BOOL ok = write_console_w_host(h, copy ? copy : (const WCHAR *)u"", n, &wn, reserved);
@@ -1467,9 +1501,8 @@ static WINAPI BOOL tt_WriteConsoleW(HANDLE h, const WCHAR *s, DWORD n, DWORD *wr
 }
 static WINAPI BOOL tt_WriteConsoleA(HANDLE h, const char *s, DWORD n, DWORD *written, void *reserved)
 {
-    if (n && (!s || ((size_t)n <= MAX_ANSI_CONVERT && !tt_mem_readable(s, n)))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (n && (!s || !tt_mem_readable(s, n))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     if (written && tt_mem_writable(written, sizeof *written)) *written = 0;
-    if ((size_t)n > MAX_ANSI_CONVERT) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     AnsiBuf w;
     if (!stream_text([h] { return buffer_of(h); }, s, n, &w)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     DWORD wn = 0;
@@ -1732,8 +1765,8 @@ static WINAPI BOOL tt_WriteConsoleOutputCharacterA(HANDLE h, const char *s, DWOR
             avail = (size_t)b->w * b->h - ((size_t)c.Y * b->w + c.X);
     }
     if (!n || !avail) return tt_console_report(done, 0, TRUE);
-    size_t max_in = avail * 4;
-    if (max_in > MAX_ANSI_CONVERT) max_in = MAX_ANSI_CONVERT;
+    size_t max_in = 0;
+    if (!tt::checked_mul(avail, (size_t)4u, &max_in)) max_in = SIZE_MAX;
     size_t in_n = (size_t)n < max_in ? (size_t)n : max_in;
     if (!tt_mem_readable(s, in_n)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     AnsiBuf w;

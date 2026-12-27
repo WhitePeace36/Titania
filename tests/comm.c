@@ -237,8 +237,17 @@ static void test_queues(void)
     CHECK(GetCommProperties(h, &p) && p.dwCurrentRxQueue == 8192 && p.dwCurrentTxQueue == 1024);
     CHECK(SetupComm(h, 16, 16));   /* the input queue does not shrink */
     CHECK(GetCommProperties(h, &p) && p.dwCurrentRxQueue == 8192 && p.dwCurrentTxQueue == 16);
+    /* H20-S6-39: no artificial 64 MiB queue cap — >64 MiB succeeds (or fails cleanly with OOM, never ERROR_INVALID_PARAMETER) */
     SetLastError(0xdeadbeef);
-    CHECK(!SetupComm(h, 0x7FFFFFFF, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
+    if (SetupComm(h, 65u << 20, 0)) {
+        CHECK(GetCommProperties(h, &p) && p.dwCurrentRxQueue >= (65u << 20));
+    } else {
+        CHECK(GetLastError() == ERROR_NOT_ENOUGH_MEMORY);
+    }
+    CloseHandle(h);
+    h = open_port(FALSE);
+    CHECK(h != INVALID_HANDLE_VALUE);
+    CHECK(SetupComm(h, 8192, 1024));
     SetLastError(0xdeadbeef);
     CHECK(!GetCommProperties(h, NULL) && GetLastError() == ERROR_NOACCESS);
     /* data kept while the queue grows */

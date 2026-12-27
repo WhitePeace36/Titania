@@ -18,6 +18,7 @@
 #include "lnk.h"
 #include <dirent.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <pthread.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -502,22 +503,32 @@ static WINAPI DWORD tt_GetShortPathNameA(LPCSTR s, LPSTR d, DWORD n)
     auto pW = api<DWORD (WINAPI *)(LPCWSTR, LPWSTR, DWORD)>("kernel32", "GetShortPathNameW");
     DWORD need = pW(w.c_str(), nullptr, 0);
     if (!need) return 0;
-    std::vector<WCHAR> b;
+    WCHAR *b = nullptr;
+    size_t b_cap = 0;
     DWORD k = 0;
     for (int attempt = 0; attempt < 4; attempt++) {
-        if (need > 0x100000u) return 0;
-        b.resize((size_t)need + 1);
-        k = pW(w.c_str(), b.data(), need + 1);
-        if (!k) return 0;
-        if (k < b.size()) break;
+        if (need >= (DWORD)INT_MAX) { free(b); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+        size_t want = (size_t)need + 1u, bytes = 0;
+        if (!tt::checked_mul(want, sizeof(WCHAR), &bytes)) { free(b); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+        if (want > b_cap) {
+            WCHAR *nb = (WCHAR *)malloc(bytes);
+            if (!nb) { free(b); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+            free(b);
+            b = nb;
+            b_cap = want;
+        }
+        k = pW(w.c_str(), b, (DWORD)want);
+        if (!k) { free(b); return 0; }
+        if (k < b_cap) break;
         need = k;
     }
-    if (k >= b.size()) return 0;
-    int al = tt_utf16_to_acp(b.data(), (int)k, nullptr, 0);
-    if (al < 0) return 0;
-    if (!d || (DWORD)al >= n) return (DWORD)al + 1;
-    if (!tt_mem_writable(d, (size_t)al + 1)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return 0; }
-    to_ansi(b.data(), (int)k, d, al + 1);
+    if (!b || k >= b_cap) { free(b); return 0; }
+    int al = tt_utf16_to_acp(b, (int)k, nullptr, 0);
+    if (al < 0) { free(b); return 0; }
+    if (!d || (DWORD)al >= n) { free(b); return (DWORD)al + 1; }
+    if (!tt_mem_writable(d, (size_t)al + 1)) { free(b); tt_set_last_error(998 /* ERROR_NOACCESS */); return 0; }
+    to_ansi(b, (int)k, d, al + 1);
+    free(b);
     return (DWORD)al;
 }
 
