@@ -1695,7 +1695,7 @@ class DsQueue final : public IDStorageQueue2 {
 
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t cv_;
-    std::deque<Cmd> staged_;
+    std::vector<Cmd> staged_;
     std::deque<Cmd> submitted_;
     uint32_t queued_reqs_ = 0; /* staged + submitted request slots in use */
     bool closed_ = false;
@@ -2223,10 +2223,8 @@ public:
     {
         tt::ScopedLock l(lock_);
         if (closed_ || staged_.empty()) return;
-        while (!staged_.empty()) {
-            submitted_.push_back(std::move(staged_.front()));
-            staged_.pop_front();
-        }
+        for (auto &c : staged_) submitted_.push_back(std::move(c));
+        staged_.clear();
         pthread_cond_signal(&cv_);
     }
 
@@ -2245,7 +2243,7 @@ public:
 
     struct CloseState {
         DsQueue *q;
-        std::deque<Cmd> leftover;
+        std::vector<Cmd> leftover;
         size_t idx = 0;
         bool cleanup_here = false;
     };
@@ -2317,7 +2315,7 @@ public:
         });
 
         auto *cs = new (std::nothrow) CloseState{ this, {}, 0, false };
-        std::deque<Cmd> fallback_leftover;
+        std::vector<Cmd> fallback_leftover;
         bool fallback_cleanup = false;
         bool dec_global = false;
         {

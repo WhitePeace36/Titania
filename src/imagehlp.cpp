@@ -2565,12 +2565,15 @@ static WINAPI BOOL tt_SplitSymbols(char *ImageName, const char *SymbolsPath, cha
         if (rva_to_file_offset(pe.sections, li.SizeOfImage, pe.dirs[DIR_DEBUG_].VirtualAddress, dbg_off, &dbg_end)) {
             uint64_t avail = std::min<uint64_t>(pe.dirs[DIR_DEBUG_].Size, dbg_end - dbg_off);
             uint32_t cnt = (uint32_t)(avail / sizeof(IMAGE_DEBUG_DIRECTORY_));
-            size_t dirs_bytes = 0, spans_bytes = 0;
+            size_t dirs_bytes = 0, spans_bytes = 0, meta_bytes = 0;
             if (cnt && (!tt::checked_mul<size_t>(cnt, sizeof(IMAGE_DEBUG_DIRECTORY_), &dirs_bytes) ||
                         !tt::checked_mul<size_t>(cnt, sizeof(DbgSpan), &spans_bytes) ||
-                        !tt::try_alloc_probe(dirs_bytes) || !tt::try_alloc_probe(spans_bytes)))
+                        !tt::checked_add<size_t>(dirs_bytes, spans_bytes, &meta_bytes) ||
+                        !tt::try_alloc_probe(meta_bytes)))
                 return abort_unmod(ERROR_NOT_ENOUGH_MEMORY);
             dbg_dirs.reserve(cnt);
+            if (cnt && !tt::try_alloc_probe(spans_bytes))
+                return abort_unmod(ERROR_NOT_ENOUGH_MEMORY);
             dbg_spans.reserve(cnt);
             for (uint32_t i = 0; i < cnt; i++) {
                 IMAGE_DEBUG_DIRECTORY_ d;

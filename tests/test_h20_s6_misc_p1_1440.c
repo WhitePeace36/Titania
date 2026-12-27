@@ -420,7 +420,13 @@ static void test_dstorage(void)
           "H20-S6-23: Signal fence=%p val=%llu",
           er.FirstFailure.Signal.Fence, (unsigned long long)er.FirstFailure.Signal.Value);
 
+    /* Unsubmitted staged command ref-drain on Close() (H20-S6-23) */
+    MockFence unstaged_fe = { g_mock_fence_vtbl, 1, 0, NULL, S_OK };
+    q->lpVtbl->EnqueueSignal(q, &unstaged_fe, 99);
+    CHECK(unstaged_fe.refs == 2, "H20-S6-23: staged fence refs=%ld want 2", (long)unstaged_fe.refs);
+
     q->lpVtbl->Close(q);
+    CHECK(unstaged_fe.refs == 1, "H20-S6-23: Close() drained staged fence refs=%ld want 1", (long)unstaged_fe.refs);
     if (done_ev) CloseHandle(done_ev);
     if (sa) sa->lpVtbl->Release(sa);
     q->lpVtbl->Release(q);
@@ -542,6 +548,7 @@ static void test_mscms(void)
     /* 2. Profile > 64 MiB (65 MiB membuffer) must open cleanly */
     const DWORD big_prof = 65u * 1024u * 1024u;
     BYTE *mem = (BYTE *)VirtualAlloc(NULL, big_prof, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    CHECK(mem != NULL, "VirtualAlloc(65 MiB) gle=%lu", (unsigned long)GetLastError());
     if (mem) {
         wr32_be(mem, big_prof);
         memcpy(mem + 36, "acsp", 4);
@@ -550,6 +557,35 @@ static void test_mscms(void)
         CHECK(hp65 != NULL, "H20-S6-24: OpenColorProfileW(65 MiB) gle=%lu", (unsigned long)GetLastError());
         if (hp65) pClose(hp65);
         VirtualFree(mem, 0, MEM_RELEASE);
+    }
+
+    /* 3. InternalSetDeviceConfig + InternalGetDeviceConfig > 16 MiB (17 MiB) round-trip */
+    typedef BOOL (WINAPI *set_cfg_t)(LPCWSTR, LPCWSTR, DWORD, DWORD, void *, DWORD);
+    typedef BOOL (WINAPI *get_cfg_t)(LPCWSTR, LPCWSTR, DWORD, DWORD, void *, DWORD *);
+    set_cfg_t pSetCfg = (set_cfg_t)GetProcAddress(mscms, "InternalSetDeviceConfig");
+    get_cfg_t pGetCfg = (get_cfg_t)GetProcAddress(mscms, "InternalGetDeviceConfig");
+    CHECK(pSetCfg && pGetCfg, "mscms InternalSet/GetDeviceConfig exports");
+    if (pSetCfg && pGetCfg) {
+        const DWORD big_cfg = 17u * 1024u * 1024u;
+        BYTE *cfg_in = (BYTE *)VirtualAlloc(NULL, big_cfg, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        BYTE *cfg_out = (BYTE *)VirtualAlloc(NULL, big_cfg, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        CHECK(cfg_in != NULL && cfg_out != NULL, "VirtualAlloc(17 MiB) cfg");
+        if (cfg_in && cfg_out) {
+            cfg_in[0] = 0xA5;
+            cfg_in[big_cfg / 2] = 0x5A;
+            cfg_in[big_cfg - 1] = 0xC3;
+            BOOL ok_set = pSetCfg(NULL, L"H20TestDev1440", 1, 1, cfg_in, big_cfg);
+            CHECK(ok_set, "H20-S6-24: InternalSetDeviceConfig(17 MiB) gle=%lu", (unsigned long)GetLastError());
+            DWORD out_sz = big_cfg;
+            BOOL ok_get = pGetCfg(NULL, L"H20TestDev1440", 1, 1, cfg_out, &out_sz);
+            CHECK(ok_get && out_sz == big_cfg && cfg_out[0] == 0xA5 &&
+                  cfg_out[big_cfg / 2] == 0x5A && cfg_out[big_cfg - 1] == 0xC3,
+                  "H20-S6-24: InternalGetDeviceConfig(17 MiB) ok=%d sz=%lu gle=%lu",
+                  ok_get, (unsigned long)out_sz, (unsigned long)GetLastError());
+            pSetCfg(NULL, L"H20TestDev1440", 1, 1, NULL, 0);
+        }
+        if (cfg_in) VirtualFree(cfg_in, 0, MEM_RELEASE);
+        if (cfg_out) VirtualFree(cfg_out, 0, MEM_RELEASE);
     }
 }
 
@@ -860,11 +896,13 @@ static void test_cred_and_fusion(void)
 {
     /* CredProtectA / CredProtectW round-trip (eat_grouped_sat.cpp) */
     HMODULE adv = LoadLibraryA("advapi32.dll");
+    CHECK(adv != NULL, "LoadLibrary(advapi32.dll) gle=%lu", (unsigned long)GetLastError());
     if (adv) {
         typedef BOOL (WINAPI *cpa_t)(BOOL, char *, DWORD, char *, DWORD *, DWORD *);
         typedef BOOL (WINAPI *cpw_t)(BOOL, WCHAR *, DWORD, WCHAR *, DWORD *, DWORD *);
         cpa_t pA = (cpa_t)GetProcAddress(adv, "CredProtectA");
         cpw_t pW = (cpw_t)GetProcAddress(adv, "CredProtectW");
+        CHECK(pA != NULL && pW != NULL, "CredProtectA/W exports");
         if (pA && pW) {
             char credA[] = "secret-1440";
             char outA[512];
@@ -881,9 +919,11 @@ static void test_cred_and_fusion(void)
 
     /* fusion CreateAssemblyNameObject + SetProperty/GetProperty (p2_inst_ext.cpp) */
     HMODULE fus = LoadLibraryA("fusion.dll");
+    CHECK(fus != NULL, "LoadLibrary(fusion.dll) gle=%lu", (unsigned long)GetLastError());
     if (fus) {
         typedef HRESULT (WINAPI *cano_t)(void **, LPCWSTR, DWORD, void *);
         cano_t pCano = (cano_t)GetProcAddress(fus, "CreateAssemblyNameObject");
+        CHECK(pCano != NULL, "CreateAssemblyNameObject export");
         if (pCano) {
             void *nm = NULL;
             HRESULT hr = pCano(&nm, L"TestAsm, Version=1.0.0.0", 1 /* CANOF_PARSE_DISPLAY_NAME */, NULL);

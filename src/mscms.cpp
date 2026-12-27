@@ -3520,15 +3520,21 @@ static WINAPI BOOL tt_InternalGetDeviceConfig(LPCWSTR machine, LPCWSTR device, D
     DWORD cap = *size;
     DWORD need = 0;
     bool found = false;
-    std::vector<BYTE> copy;
+    bool oom = false;
+    tt::TryBuf copy;
     {
         tt::ScopedLock lk(g_cms_lock);
         auto it = g_device_configs.find(k);
         if (it != g_device_configs.end()) {
             found = true;
             need = (DWORD)it->second.size();
-            if (data && cap >= need && need > 0) copy = it->second;
+            if (data && cap >= need && need > 0 && !copy.append(it->second.data(), need))
+                oom = true;
         }
+    }
+    if (oom) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
     }
     if (!found) {
         *size = 0;
