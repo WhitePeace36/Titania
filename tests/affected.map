@@ -16961,3 +16961,16 @@ src/snmp_net_ext.cpp                 ^test_h20_s5_net_p0_1440\b
 src/wininet.cpp                      ^test_h20_s5_net_p0_1440\b
 src/cabinet.cpp                      ^test_h20_s5_net_p0_1440\b
 tests/test_h20_s5_net_p0_1440.c      ^test_h20_s5_net_p0_1440\b
+# Bug Hunt 20 Slice 6 Media/Threading P0 + P1/P2 fixes
+src/dshow_render.cpp                 ^test_h20_s6_media_p0_1440\b
+src/dshow_source.cpp                 ^test_h20_s6_media_p0_1440\b
+src/mmio.cpp                         ^test_h20_s6_media_p0_1440\b
+src/mf_ext.h                         ^test_h20_s6_media_p0_1440\b
+src/mf_ext.cpp                       ^test_h20_s6_media_p0_1440\b
+src/mfwriter.cpp                     ^test_h20_s6_media_p0_1440\b
+src/mftransform.cpp                  ^test_h20_s6_media_p0_1440\b
+src/wmvcore.cpp                      ^test_h20_s6_media_p0_1440\b
+src/devenum.cpp                      ^test_h20_s6_media_p0_1440\b
+src/xaudio2_codec.cpp                ^test_h20_s6_media_p0_1440\b
+src/xaudio2_voice.cpp                ^test_h20_s6_media_p0_1440\b
+tests/test_h20_s6_media_p0_1440.c    ^test_h20_s6_media_p0_1440\b

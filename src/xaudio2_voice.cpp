@@ -70,7 +70,9 @@ static HRESULT build_and_lock_fx(const XAUDIO2_EFFECT_CHAIN *chain, UINT32 in_ch
         if (!d.pEffect || !tt_probe_com_slots(d.pEffect, { 0 }, false) ||
             !d.OutputChannels || d.OutputChannels > XAUDIO2_MAX_AUDIO_CHANNELS) { hr = XAUDIO2_E_INVALID_CALL; break; }
         HRESULT qhr;
-        { tt_program_call prog; tt::AppCall app; qhr = d.pEffect->QueryInterface(IID_IXAPO, (void **)&f.xapo); }
+        GUID iid_xapo = IID_IXAPO;
+        asm volatile("" : "+m"(iid_xapo));
+        { tt_program_call prog; tt::AppCall app; qhr = d.pEffect->QueryInterface(iid_xapo, (void **)&f.xapo); }
         if (qhr != S_OK || !f.xapo) { hr = XAUDIO2_E_INVALID_CALL; break; }
         if (!tt_probe_com_slots(f.xapo, { 2, 3, 8, 9, 10 }, false)) {
             tt::com_release_safe(f.xapo);
@@ -96,7 +98,9 @@ static HRESULT build_and_lock_fx(const XAUDIO2_EFFECT_CHAIN *chain, UINT32 in_ch
         slot.enabled = d.InitialState;
         slot.out_ch = d.OutputChannels;
         IXAPOParameters *raw_params = nullptr;
-        { tt_program_call prog; tt::AppCall app; qhr = d.pEffect->QueryInterface(IID_IXAPOParameters, (void **)&raw_params); }
+        GUID iid_params = IID_IXAPOParameters;
+        asm volatile("" : "+m"(iid_params));
+        { tt_program_call prog; tt::AppCall app; qhr = d.pEffect->QueryInterface(iid_params, (void **)&raw_params); }
         if (qhr == S_OK && raw_params) {
             if (!tt_probe_com_slots(raw_params, { 2, 3, 4 }, false)) {
                 tt::com_release_safe(raw_params);
@@ -339,7 +343,7 @@ public:
             if (size <= sizeof sbuf) {
                 if (!tt_peek_copy(sbuf, p, size)) return XAUDIO2_E_INVALID_CALL;
             } else {
-                BYTE chunk[4096];
+                BYTE chunk[2048];
                 for (UINT32 off = 0; off < size; ) {
                     UINT32 take = size - off < (UINT32)sizeof chunk ? size - off : (UINT32)sizeof chunk;
                     if (!tt_peek_copy(chunk, (const BYTE *)p + off, take)) return XAUDIO2_E_INVALID_CALL;
@@ -777,7 +781,16 @@ public:
         if (__builtin_expect(bl.AudioBytes % blk != 0, 0)) return XAUDIO2_E_INVALID_CALL;
         if (__builtin_expect(f.tag == WAVE_FORMAT_XMA2 && (bl.PlayBegin % 128 || bl.PlayLength % 128 || bl.LoopBegin % 128 || bl.LoopLength % 128), 0))
             return XAUDIO2_E_INVALID_CALL;
-        UINT32 total = f.tag == WAVE_FORMAT_XMA2 ? 0x7FFFFFFFu : (f.tag == 2 ? bl.AudioBytes / f.block * f.spb : bl.AudioBytes / f.block);
+        UINT32 total;
+        if (f.tag == WAVE_FORMAT_XMA2) {
+            total = 0x7FFFFFFFu;
+        } else if (f.tag == 2) {
+            uint64_t tot64 = (uint64_t)(bl.AudioBytes / f.block) * (uint64_t)f.spb;
+            if (__builtin_expect(!tot64 || tot64 > 0xFFFFFFFFu, 0)) return XAUDIO2_E_INVALID_CALL;
+            total = (UINT32)tot64;
+        } else {
+            total = bl.AudioBytes / f.block;
+        }
         UINT32 play_end = bl.PlayLength ? bl.PlayBegin + bl.PlayLength : total;
         if (__builtin_expect(bl.PlayBegin >= total || play_end > total || play_end <= bl.PlayBegin, 0)) return XAUDIO2_E_INVALID_CALL;
         UINT32 loop_begin = 0, loop_end = 0;

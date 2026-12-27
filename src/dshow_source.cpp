@@ -513,7 +513,9 @@ HRESULT async_reader_load(IBaseFilter_ *f, const WCHAR *file)
     if (!f || !tt_probe_com_iface(f, 3, true)) return E_INVALIDARG;
     IFileSourceFilter_ *fs = nullptr;
     HRESULT hr;
-    { tt::AppCall app; hr = f->QueryInterface(IID_IFileSourceFilter, (void **)&fs); }
+    GUID iid_fs = IID_IFileSourceFilter;
+    asm volatile("" : "+m"(iid_fs));
+    { tt::AppCall app; hr = f->QueryInterface(iid_fs, (void **)&fs); }
     if (hr < 0 || !fs) return hr < 0 ? hr : E_NOINTERFACE;
     if (!tt_probe_com_iface(fs, 4, true)) { tt::com_release_safe(fs); return E_INVALIDARG; }
     { tt::AppCall app; hr = fs->Load(file, nullptr); }
@@ -1626,7 +1628,9 @@ HRESULT SplitIn::on_connect(IPin_ *peer)
     if (!peer || !tt_probe_com_slots(peer, {})) return E_POINTER;
     IAsyncReader_ *r = nullptr;
     HRESULT qhr = E_NOINTERFACE;
-    { tt::AppCall app; qhr = peer->QueryInterface(IID_IAsyncReader, (void **)&r); }
+    GUID iid_ar = IID_IAsyncReader;
+    asm volatile("" : "+m"(iid_ar));
+    { tt::AppCall app; qhr = peer->QueryInterface(iid_ar, (void **)&r); }
     if (qhr < 0 || !r) return E_NOINTERFACE;
     if (!tt_probe_com_slots(r, { 7, 8 })) {
         tt::com_release_safe(r);

@@ -43,6 +43,14 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+
+namespace {
+struct StackGuid {
+    GUID g;
+    __attribute__((always_inline)) StackGuid(const GUID &src) : g(src) { asm volatile("" : "+m"(g)); }
+    __attribute__((always_inline)) operator const GUID &() const { return g; }
+};
+}
 #include <algorithm>
 #include <deque>
 #include <limits>
@@ -632,7 +640,6 @@ static int wmv_open_regular_out(const char *path, int flags, mode_t mode)
 /* ================================================================== media types */
 
 struct MediaType {
-    static constexpr ULONG kMaxFmtBytes = 16u * 1024u * 1024u;
     struct Bytes {
         BYTE *p = nullptr;
         size_t n = 0;
@@ -652,8 +659,9 @@ struct MediaType {
     Bytes fmt;
     HRESULT set(const WM_MEDIA_TYPE_ &m)
     {
-        if (m.cbFormat > kMaxFmtBytes) return E_INVALIDARG;
         ULONG len = m.pbFormat ? m.cbFormat : 0;
+        DWORD total_sz = 0;
+        if (!tt::checked_add((DWORD)sizeof(WM_MEDIA_TYPE_), (DWORD)len, &total_sz)) return E_INVALIDARG;
         if (len && !tt_mem_readable(m.pbFormat, len)) return E_POINTER;
         Bytes next;
         if (len) {
@@ -672,7 +680,9 @@ struct MediaType {
     HRESULT get(WM_MEDIA_TYPE_ *out, DWORD *size) const
     {
         if (!size) return E_POINTER;
-        DWORD need = (DWORD)(sizeof(WM_MEDIA_TYPE_) + fmt.size());
+        DWORD need = 0;
+        if (fmt.size() > 0xFFFFFFFFu || !tt::checked_add((DWORD)sizeof(WM_MEDIA_TYPE_), (DWORD)fmt.size(), &need))
+            return E_OUTOFMEMORY;
         if (!out) { *size = need; return S_OK; }
         if (*size < need) { *size = need; return ASF_E_BUFFERTOOSMALL; }
         *out = mt;
@@ -969,7 +979,7 @@ public:
             refs.hold(obj, [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); });
             void *p = nullptr;
             HRESULT qhr = E_NOINTERFACE;
-            { tt::AppCall app; qhr = obj->QueryInterface(IoDone::IID_IoDone, &p); }
+            { tt::AppCall app; qhr = obj->QueryInterface(StackGuid(IoDone::IID_IoDone), &p); }
             if (qhr >= 0 && p && tt_probe_com_iface(p, 3, true)) {
                 refs.hold(p, [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); });
                 ULONG bytes = static_cast<IoDone *>(p)->bytes;
@@ -1570,7 +1580,7 @@ private:
             if (s.video) {
                 s.width = cp->width; s.height = cp->height;
                 if (s.width <= 0 || s.height <= 0 || s.width > MAX_DIM || s.height > MAX_DIM) { mf->SetStreamSelection(i, FALSE); continue; }
-                if (nextra > MediaType::kMaxFmtBytes - sizeof(VIDEOINFOHEADER_)) nextra = MediaType::kMaxFmtBytes - sizeof(VIDEOINFOHEADER_);
+                if (nextra > 0xFFFFFFFFu - sizeof(VIDEOINFOHEADER_)) nextra = 0xFFFFFFFFu - sizeof(VIDEOINFOHEADER_);
                 AVRational fr = st->avg_frame_rate.num ? st->avg_frame_rate : st->r_frame_rate;
                 s.frame_dur = fr.num && fr.den ? (LONGLONG)(1e7 * fr.den / fr.num) : 0;
                 DWORD fcc = cp->codec_tag;
@@ -3154,7 +3164,7 @@ class RefClockStub final : public TearOff<IReferenceClock_> {
         for (;;) {
             if (self->stop_req_ || tt_process_only_exiter()) break;
             if (self->items_.empty()) {
-                tt_cond_wait_look(&self->cv_, &self->lock_);
+                pthread_cond_wait(&self->cv_, &self->lock_);
                 continue;
             }
             LONGLONG now = now_100ns();
@@ -3977,7 +3987,7 @@ struct AsyncState {
             AsyncState::tl_state = w->owner;
             pthread_mutex_lock(&w->mu);
             for (;;) {
-                while (!w->has_work && !w->stop_req && !tt_process_only_exiter()) tt_cond_wait_look(&w->cv, &w->mu);
+                while (!w->has_work && !w->stop_req && !tt_process_only_exiter()) pthread_cond_wait(&w->cv, &w->mu);
                 if (!w->has_work && (w->stop_req || tt_process_only_exiter())) break;
                 auto f = w->fn; void *a = w->arg;
                 pthread_mutex_unlock(&w->mu);
@@ -4078,7 +4088,7 @@ struct AsyncState {
     }
     RpcWorker *get_out_worker(DWORD out_num)
     {
-        if (out_num >= 64) return nullptr;
+        if (out_num >= 127) return nullptr;
         if (out_num >= out_workers.size()) out_workers.resize(out_num + 1, nullptr);
         if (!out_workers[out_num]) {
             RpcWorker *w = new (std::nothrow) RpcWorker();
@@ -4245,7 +4255,7 @@ struct AsyncState {
                 if (user_clock) {
                     if (send_ontime()) continue;
                     if (tt_process_only_exiter()) break;
-                    tt_cond_wait_look(&cond, &lock);
+                    pthread_cond_wait(&cond, &lock);
                 } else {
                     struct timespec ts;
                     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -4260,7 +4270,7 @@ struct AsyncState {
             }
             if (running && eof && user_clock && send_ontime()) continue;
             if (tt_process_only_exiter()) break;
-            tt_cond_wait_look(&cond, &lock);
+            pthread_cond_wait(&cond, &lock);
         }
         /* closed: stop helper threads and close core before releasing callbacks */
         pthread_mutex_unlock(&lock);
@@ -4740,7 +4750,7 @@ public:
         IWMReaderCallbackAdvanced_ *cba = nullptr;
         {
             tt::AppCall app;
-            if (cb->QueryInterface(IID_IWMReaderCallbackAdvanced, (void **)&cba) < 0) cba = nullptr;
+            if (cb->QueryInterface(StackGuid(IID_IWMReaderCallbackAdvanced), (void **)&cba) < 0) cba = nullptr;
         }
         if (cba) {
             if (!tt_probe_com_iface(cba, 9, true)) {
@@ -5018,7 +5028,7 @@ public:
         { tt::AppCall app; prof->GetVersion(&ver); }
         IWMProfile3_ *p3 = nullptr;
         HRESULT qhr = E_NOINTERFACE;
-        { tt::AppCall app; qhr = prof->QueryInterface(IID_IWMProfile3, (void **)&p3); }
+        { tt::AppCall app; qhr = prof->QueryInterface(StackGuid(IID_IWMProfile3), (void **)&p3); }
         if (qhr >= 0 && p3 && tt_probe_com_iface(p3, 24, true)) {
             refs.hold(p3, [](void *x) { tt::com_release_safe(static_cast<IWMProfile3_ *>(x)); });
             { tt::AppCall app; p3->GetStorageFormat(&sf); }
@@ -5408,10 +5418,8 @@ class Writer final : public tt::Com<Writer, IWMWriter_> {
 
     static bool safe_copy_media_type(const WM_MEDIA_TYPE_ &m, MediaType &out)
     {
-        if (m.cbFormat > 1048576u) return false;
         if (m.cbFormat && (!m.pbFormat || !tt_mem_readable(m.pbFormat, m.cbFormat))) return false;
-        out.set(m);
-        return true;
+        return out.set(m) >= 0;
     }
 
     static bool read_stream_media_type(IWMStreamConfig_ *sc, MediaType &out, DWORD *bitrate, WORD *snum)
@@ -5424,13 +5432,13 @@ class Writer final : public tt::Com<Writer, IWMWriter_> {
         out.mt.majortype = major;
         IWMMediaProps_ *mp = nullptr;
         HRESULT hr = E_NOINTERFACE;
-        { tt::AppCall app; hr = sc->QueryInterface(IID_IWMMediaProps, (void **)&mp); }
+        { tt::AppCall app; hr = sc->QueryInterface(StackGuid(IID_IWMMediaProps), (void **)&mp); }
         if (hr >= 0 && mp) {
             tt::UnwindUndo mp_guard(mp, [](void *p) { if (p) tt::com_release_safe(static_cast<IWMMediaProps_ *>(p)); }, /*at_end=*/false);
             if (tt_probe_com_iface(mp, 6, true)) {
                 DWORD sz = 0;
                 { tt::AppCall app; hr = mp->GetMediaType(nullptr, &sz); }
-                if (hr >= 0 && sz >= sizeof(WM_MEDIA_TYPE_) && sz <= 1048576u) {
+                if (hr >= 0 && sz >= sizeof(WM_MEDIA_TYPE_)) {
                     GuardedZeroBuf raw(sz);
                     if (raw.p) {
                         DWORD sz2 = sz;
@@ -5814,14 +5822,14 @@ public:
         { tt::AppCall app; p->ptr->GetStreamCount(&cnt); }
         prof_guard.end();
         p->unpin();
-        cnt = std::min<DWORD>(cnt, 63u);
+        cnt = std::min<DWORD>(cnt, 127u);
         if (idx >= cnt) return E_INVALIDARG;
         if (!props) return S_OK;
         if (!tt_probe_com_iface(props, 6, true)) return E_INVALIDARG;
         DWORD sz = 0;
         HRESULT hr = E_FAIL;
         { tt::AppCall app; hr = props->GetMediaType(nullptr, &sz); }
-        if (hr < 0 || sz < sizeof(WM_MEDIA_TYPE_) || sz > 1048576u) return E_INVALIDARG;
+        if (hr < 0 || sz < sizeof(WM_MEDIA_TYPE_)) return E_INVALIDARG;
         GuardedZeroBuf raw(sz);
         if (!raw.p) return E_OUTOFMEMORY;
         DWORD sz2 = sz;
@@ -5879,7 +5887,7 @@ public:
         if (prof) {
             DWORD cnt = 0;
             { tt::AppCall app; prof->ptr->GetStreamCount(&cnt); }
-            cnt = std::min<DWORD>(cnt, 63u);
+            cnt = std::min<DWORD>(cnt, 127u);
             for (DWORD i = 0; i < cnt; i++) {
                 StreamDesc sd{};
                 IWMStreamConfig_ *sc = nullptr;
@@ -6007,7 +6015,7 @@ public:
         for (tt::IUnknown *s : live_sinks) {
             IWMWriterSink_ *ws = nullptr;
             HRESULT qhr = E_NOINTERFACE;
-            { tt::AppCall app; qhr = s->QueryInterface(IID_IWMWriterSink, (void **)&ws); }
+            { tt::AppCall app; qhr = s->QueryInterface(StackGuid(IID_IWMWriterSink), (void **)&ws); }
             if (qhr >= 0 && ws && tt_probe_com_iface(ws, 8, true)) {
                 sink_refs.hold(ws, [](void *x) { tt::com_release_safe(static_cast<IWMWriterSink_ *>(x)); });
                 { tt::AppCall app; ws->OnEndWriting(); }
@@ -6058,8 +6066,8 @@ public:
         HRESULT qhr = E_NOINTERFACE;
         {
             tt::AppCall app;
-            qhr = cb->QueryInterface(IID_IWMStatusCallback, (void **)&scb);
-            if (qhr < 0 || !scb) qhr = cb->QueryInterface(IID_IWMReaderCallback, (void **)&scb);
+            qhr = cb->QueryInterface(StackGuid(IID_IWMStatusCallback), (void **)&scb);
+            if (qhr < 0 || !scb) qhr = cb->QueryInterface(StackGuid(IID_IWMReaderCallback), (void **)&scb);
         }
         if (qhr >= 0 && scb && tt_probe_com_iface(scb, 4, true)) {
             tt::CallRefs refs;

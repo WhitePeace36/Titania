@@ -43,6 +43,14 @@
 #include <arpa/inet.h>
 #include <new>
 #include <string>
+
+namespace {
+struct StackGuid {
+    GUID g;
+    __attribute__((always_inline)) StackGuid(const GUID &src) : g(src) { asm volatile("" : "+m"(g)); }
+    __attribute__((always_inline)) operator const GUID &() const { return g; }
+};
+}
 #include <unordered_set>
 #include <vector>
 
@@ -117,7 +125,7 @@ HRESULT stm_contents(IStream_ *s, tt::TryBuf &out)
     hr = s->Seek(0, 0 /* STREAM_SEEK_SET */, nullptr);
     if (hr < 0) return hr;
     out = tt::TryBuf();
-    uint8_t chunk[4096];
+    uint8_t chunk[2048];
     size_t rem = (size_t)size;
     while (rem) {
         size_t take = rem < sizeof(chunk) ? rem : sizeof(chunk);
@@ -948,25 +956,26 @@ static WINAPI HRESULT tt_MFGetMFTMerit(tt::IUnknown *mft, UINT cb_verifier, cons
     if (!tt_mem_writable(merit, sizeof *merit)) return E_INVALIDARG;
     *merit = 0;
     if (!tt_probe_com_iface(mft, 3, true)) return E_INVALIDARG;
+    tt::CallRefs refs;
     IMFTransform_ *t = nullptr;
     HRESULT qhr;
-    { tt::AppCall app; qhr = mft->QueryInterface(IID_IMFTransform, (void **)&t); }
+    { tt::AppCall app; qhr = mft->QueryInterface(StackGuid(IID_IMFTransform), (void **)&t); }
     if (qhr < 0 || !t) return S_OK;
+    refs.hold(t, [](void *q) { tt::com_release_safe(static_cast<IMFTransform_ *>(q)); });
     if (tt_probe_com_iface(t, 10, true)) {
         IMFAttributes_ *a = nullptr;
         HRESULT ahr;
         { tt::AppCall app; ahr = t->GetAttributes(&a); }
         if (ahr >= 0 && a) {
+            refs.hold(a, [](void *q) { tt::com_release_safe(static_cast<IMFAttributes_ *>(q)); });
             if (tt_probe_com_iface(a, 8, true)) {
                 UINT m = 0;
                 HRESULT uhr;
-                { tt::AppCall app; uhr = a->GetUINT32(MFT_CODEC_MERIT_Attribute_mfx, &m); }
+                { tt::AppCall app; uhr = a->GetUINT32(StackGuid(MFT_CODEC_MERIT_Attribute_mfx), &m); }
                 if (uhr >= 0) *merit = m;
             }
-            tt::com_release_safe(a);
         }
     }
-    tt::com_release_safe(t);
     return S_OK;
 }
 
@@ -2289,7 +2298,7 @@ public:
         if (hr >= 0) {
             if (bsa) {
                 if (!tt_probe_com_iface(bsa->ptr, 34, true)) hr = E_INVALIDARG;
-                else { tt::AppCall app; hr = bsa->ptr->ActivateObject(IID_IMFByteStream, (void **)&bs); if (hr < 0) bs = nullptr; }
+                else { tt::AppCall app; hr = bsa->ptr->ActivateObject(StackGuid(IID_IMFByteStream), (void **)&bs); if (hr < 0) bs = nullptr; }
             }
             else if (!path.empty()) hr = tt_mf_create_file(3 /* MF_ACCESSMODE_READWRITE */, 4 /* MF_OPENMODE_DELETE_IF_EXIST */, path.data(), &bs);
             else hr = MF_E_NOT_INITIALIZED;
@@ -2322,7 +2331,7 @@ public:
     {
         struct TypeInfo { GUID major, sub; } info = { video_ ? MFMediaType_Video : MFMediaType_Audio, {} };
         HRESULT ghr;
-        { tt::AppCall app; ghr = type_->GetGUID(MF_MT_SUBTYPE, &info.sub); }
+        { tt::AppCall app; ghr = type_->GetGUID(StackGuid(MF_MT_SUBTYPE), &info.sub); }
         if (ghr < 0) return MF_E_INVALIDMEDIATYPE;
         typedef HRESULT (WINAPI *enum_t)(GUID, UINT, const TypeInfo *, const TypeInfo *, IMFActivate_ ***, UINT *);
         static const enum_t mft_enum = (enum_t)tt_mfx_fn("mfplat", "MFTEnumEx");
@@ -2340,7 +2349,7 @@ public:
         IMFTransform_ *mft = nullptr;
         if (hr >= 0 && n) {
             if (!tt_probe_com_iface(acts[0], 34, true)) hr = E_FAIL;
-            else { tt::AppCall app; hr = acts[0]->ActivateObject(IID_IMFTransform, (void **)&mft); }
+            else { tt::AppCall app; hr = acts[0]->ActivateObject(StackGuid(IID_IMFTransform), (void **)&mft); }
         }
         if (mft) hold_c(mft);
         if (hr < 0) return hr;
@@ -2350,7 +2359,7 @@ public:
         if (hr >= 0 && props_) {   /* the encoding configuration goes to the encoder's own store */
             IPropertyStore_mfx *store = nullptr;
             HRESULT qhr;
-            { tt::AppCall app; qhr = mft->QueryInterface(IID_IPropertyStore_mf, (void **)&store); }
+            { tt::AppCall app; qhr = mft->QueryInterface(StackGuid(IID_IPropertyStore_mf), (void **)&store); }
             if (qhr >= 0 && store) {
                 hold_c(store);
                 if (tt_probe_com_iface(store, 7, true)) copy_store(props_, store, false);
@@ -2404,7 +2413,7 @@ static HRESULT create_encoder_activate(IMFMediaType_ *type, IPropertyStore_mfx *
     if (props && !tt_probe_com_iface(props, 6, true)) return E_INVALIDARG;
     GUID major = {};
     HRESULT ghr;
-    { tt::AppCall app; ghr = type->GetGUID(MF_MT_MAJOR_TYPE, &major); }
+    { tt::AppCall app; ghr = type->GetGUID(StackGuid(MF_MT_MAJOR_TYPE), &major); }
     if (ghr < 0 || !guid_eq(major, video ? MFMediaType_Video : MFMediaType_Audio))
         return MF_E_INVALIDMEDIATYPE;
     auto *act = new (std::nothrow) EncoderActivate(type, props, video);
@@ -2636,7 +2645,7 @@ public:
             } else {
                 if (e) hold_c(e);
                 HRESULT qhr = E_INVALIDARG;
-                if (e && tt_probe_com_iface(e, 3, true)) { tt::AppCall app; qhr = e->QueryInterface(IID_IMFMediaSource, (void **)&raw_src); }
+                if (e && tt_probe_com_iface(e, 3, true)) { tt::AppCall app; qhr = e->QueryInterface(StackGuid(IID_IMFMediaSource), (void **)&raw_src); }
                 if (qhr < 0) { raw_src = nullptr; hr = E_INVALIDARG; }
                 else {
                     if (raw_src) hold_c(raw_src);
@@ -2658,7 +2667,7 @@ public:
             ULONGLONG d = 0;
             if (hr >= 0) {
                 HRESULT dhr;
-                { tt::AppCall app; dhr = raw_pd->GetUINT64(MF_PD_DURATION, &d); }
+                { tt::AppCall app; dhr = raw_pd->GetUINT64(StackGuid(MF_PD_DURATION), &d); }
                 if (dhr >= 0) { have_duration = true; if (d > duration) duration = d; }
             }
             if (hr >= 0) {
@@ -3214,7 +3223,7 @@ public:
         tt::UnwindUndo obj_undo(obj, [](void *p) { if (p && !tt_unwind_ending) tt::com_release_safe((tt::IUnknown *)p); });
         if (init) {   /* the object's initialisation data (IPersistStream) */
             IPersistStream_mfx *ps = nullptr;
-            { tt::AppCall app; hr = obj->QueryInterface(IID_IPersistStream_mfx, (void **)&ps); }
+            { tt::AppCall app; hr = obj->QueryInterface(StackGuid(IID_IPersistStream_mfx), (void **)&ps); }
             if (hr < 0) ps = nullptr;
             if (hr >= 0 && ps) {
                 tt::UnwindUndo ps_undo(ps, [](void *p) { if (p && !tt_unwind_ending) tt::com_release_safe((IPersistStream_mfx *)p); });
@@ -3779,7 +3788,7 @@ public:
         HANDLE ev = nullptr;
         bool seekable = false;
         struct Ov_ { ULONG_PTR Internal, InternalHigh; DWORD Offset, OffsetHigh; HANDLE hEvent; };
-        struct IoSc_ { Ov_ ov; LONGLONG ov_pos; DWORD xfer; BYTE chunk[8192]; };
+        struct IoSc_ { Ov_ ov; LONGLONG ov_pos; DWORD xfer; BYTE chunk[2048]; };
         tt::GuestScratch<IoSc_> io_sc;
         if (!io_sc) { ch(dup); return E_OUTOFMEMORY; }
         auto gor = (BOOL (WINAPI *)(HANDLE, Ov_ *, DWORD *, BOOL))tt_mfx_fn("kernel32", "GetOverlappedResult");
@@ -3879,7 +3888,7 @@ public:
         HANDLE ev = nullptr;
         bool seekable = false;
         struct Ov_ { ULONG_PTR Internal, InternalHigh; DWORD Offset, OffsetHigh; HANDLE hEvent; };
-        struct IoSc_ { Ov_ ov; LONGLONG ov_pos; DWORD xfer; BYTE chunk[8192]; };
+        struct IoSc_ { Ov_ ov; LONGLONG ov_pos; DWORD xfer; BYTE chunk[2048]; };
         tt::GuestScratch<IoSc_> io_sc;
         if (!io_sc) { ch(dup); return E_OUTOFMEMORY; }
         auto gor = (BOOL (WINAPI *)(HANDLE, Ov_ *, DWORD *, BOOL))tt_mfx_fn("kernel32", "GetOverlappedResult");
@@ -4400,7 +4409,7 @@ static WINAPI HRESULT tt_MFCreateWICBitmapBuffer(const GUID *riid, void *bmp, vo
         return E_INVALIDARG;
     tt_mfx_iface::IWICBitmapSource_mfx *src = nullptr;
     HRESULT hr;
-    { tt::AppCall app; hr = unk->QueryInterface(tt_mfx_iface::IID_IWICBitmapSource_mfx, (void **)&src); }
+    { tt::AppCall app; hr = unk->QueryInterface(StackGuid(tt_mfx_iface::IID_IWICBitmapSource_mfx), (void **)&src); }
     if (hr < 0 || !src) return hr < 0 ? hr : E_NOINTERFACE;
     if (!tt_probe_com_iface(src, 8, true)) {
         tt::com_release_safe(src);
@@ -4503,7 +4512,7 @@ static WINAPI HRESULT tt_MFCreateMediaTypeFromProperties(void *props, void **out
     if (hr < 0 || !mt) return hr < 0 ? hr : E_OUTOFMEMORY;
     hold_c(mt);
     IPropertyStore_mfx *ps = nullptr;
-    { tt::AppCall app; hr = unk->QueryInterface(IID_IPropertyStore_mf, (void **)&ps); }
+    { tt::AppCall app; hr = unk->QueryInterface(StackGuid(IID_IPropertyStore_mf), (void **)&ps); }
     if (hr >= 0 && ps) {
         hold_c(ps);
         if (tt_probe_com_iface(ps, 8, true)) {
@@ -4870,7 +4879,7 @@ static WINAPI HRESULT tt_MFCreateMuxSink(GUID guidOutputSubType, void *pOutputAt
         if (!tt_probe_com_iface(unk, 3, true)) return E_INVALIDARG;
         IMFMediaType_ *mt = nullptr;
         HRESULT qhr;
-        { tt::AppCall app; qhr = unk->QueryInterface(IID_IMFMediaType, (void **)&mt); }
+        { tt::AppCall app; qhr = unk->QueryInterface(StackGuid(IID_IMFMediaType), (void **)&mt); }
         if (qhr >= 0 && mt) {
             hold_c(mt);
             if (tt_probe_com_iface(mt, 34, true)) {

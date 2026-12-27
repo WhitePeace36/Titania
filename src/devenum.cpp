@@ -41,6 +41,7 @@
 #include "util/guid.h"
 #include "util/code_ptr.h"
 #include "util/unwind_undo.h"
+#include "util/io_threads.h"
 #include "util/plain_lock.h"
 #include <atomic>
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
@@ -8488,7 +8489,7 @@ bool remove_notif(Notif *n)
     n->refs++;
     /* wait for running callbacks, unless this is one of them */
     if ((DWORD)syscall(SYS_gettid) != __atomic_load_n(&watcher_tid, __ATOMIC_ACQUIRE))
-        while (n->busy && !tt_process_only_exiter()) pthread_cond_wait(&notif_cond, &notif_lock);
+        while (n->busy && !tt_process_only_exiter()) tt_cond_wait_look(&notif_cond, &notif_lock);
     n->refs--;
     if (!n->busy && !n->refs) { tt::kill_magic(n->magic); delete n; }
     return true;
@@ -8505,7 +8506,7 @@ bool remove_notif_by_id(uintptr_t handle_id)
     notifs.erase(it);
     n->refs++;
     if ((DWORD)syscall(SYS_gettid) != __atomic_load_n(&watcher_tid, __ATOMIC_ACQUIRE))
-        while (n->busy && !tt_process_only_exiter()) pthread_cond_wait(&notif_cond, &notif_lock);
+        while (n->busy && !tt_process_only_exiter()) tt_cond_wait_look(&notif_cond, &notif_lock);
     n->refs--;
     if (!n->busy && !n->refs) { tt::kill_magic(n->magic); delete n; }
     return true;

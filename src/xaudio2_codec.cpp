@@ -10,6 +10,8 @@
  */
 #include "titania.h"
 #include "util/endian.h"
+#include "util/try_alloc.h"
+#include <limits.h>
 #include <new>
 #include <vector>
 
@@ -57,7 +59,8 @@ struct tt_xa_codec {
     AVPacket *pkt = nullptr;
     AVFrame *frm = nullptr;
     unsigned ch = 0;
-    std::vector<uint8_t> padded;
+    uint8_t *padded = nullptr;
+    size_t padded_cap = 0;
 };
 
 static inline void put_le16(uint8_t *p, unsigned v) { tt_wr16_le(p, (uint16_t)v); }
@@ -121,10 +124,19 @@ tt_xa_codec *tt_xa_codec_open(WORD tag, unsigned ch, unsigned rate, unsigned blo
 /* decodes one packet and appends its samples (interleaved float, the voice's channels); frames added or -1 */
 int tt_xa_codec_decode(tt_xa_codec *c, const BYTE *data, unsigned len, std::vector<float> *out)
 {
+    if (!c || !out || !c->ctx || !c->pkt || !c->frm || !c->ch) return -1;
     if (data) {
-        c->padded.assign(data, data + len);
-        c->padded.resize(len + AV_INPUT_BUFFER_PADDING_SIZE, 0);
-        c->pkt->data = c->padded.data();
+        if (len > (unsigned)(INT_MAX - AV_INPUT_BUFFER_PADDING_SIZE)) return -1;
+        size_t need = (size_t)len + AV_INPUT_BUFFER_PADDING_SIZE;
+        if (need > c->padded_cap) {
+            uint8_t *nb = (uint8_t *)realloc(c->padded, need);
+            if (!nb) return -1;
+            c->padded = nb;
+            c->padded_cap = need;
+        }
+        if (len) memcpy(c->padded, data, len);
+        memset(c->padded + len, 0, AV_INPUT_BUFFER_PADDING_SIZE);
+        c->pkt->data = c->padded;
         c->pkt->size = (int)len;
     } else { c->pkt->data = nullptr; c->pkt->size = 0; }   /* drain */
     int r = xav.avcodec_send_packet(c->ctx, c->pkt);
@@ -132,13 +144,32 @@ int tt_xa_codec_decode(tt_xa_codec *c, const BYTE *data, unsigned len, std::vect
     int frames = 0;
     while (xav.avcodec_receive_frame(c->ctx, c->frm) >= 0) {
         AVFrame *f = c->frm;
+        if (f->nb_samples == 0) continue;
+        if (f->nb_samples < 0 || f->ch_layout.nb_channels <= 0 || !f->extended_data) return -1;
+        if (f->nb_samples > INT_MAX - frames) return -1;
         unsigned fch = (unsigned)f->ch_layout.nb_channels, ns = (unsigned)f->nb_samples, ch = c->ch;
-        size_t base = out->size();
-        out->resize(base + (size_t)ns * ch, 0.0f);
+        size_t base = out->size(), add_floats = 0, new_sz = 0, new_bytes = 0;
+        if (!tt::checked_mul((size_t)ns, (size_t)ch, &add_floats) ||
+            !tt::checked_add(base, add_floats, &new_sz) ||
+            !tt::checked_mul(new_sz, sizeof(float), &new_bytes))
+            return -1;
+        if (new_sz > out->capacity()) {
+            size_t cap = out->capacity();
+            size_t grow = (cap && cap <= SIZE_MAX / 2 && cap * 2 > new_sz) ? cap * 2 : new_sz;
+            size_t grow_bytes = 0;
+            if (tt::checked_mul(grow, sizeof(float), &grow_bytes) && tt::try_alloc_probe(grow_bytes))
+                out->reserve(grow);
+            else if (tt::try_alloc_probe(new_bytes))
+                out->reserve(new_sz);
+            else
+                return -1;
+        }
+        out->resize(new_sz, 0.0f);
         float *o = out->data() + base;
+        bool planar = f->format == AV_SAMPLE_FMT_FLTP || f->format == AV_SAMPLE_FMT_S16P || f->format == AV_SAMPLE_FMT_S32P;
         for (unsigned k = 0; k < ch && k < fch; k++) {
-            bool planar = f->format == AV_SAMPLE_FMT_FLTP || f->format == AV_SAMPLE_FMT_S16P || f->format == AV_SAMPLE_FMT_S32P;
             const uint8_t *src = planar ? f->extended_data[k] : f->extended_data[0];
+            if (!src) { out->resize(base); return -1; }
             for (unsigned i = 0; i < ns; i++) {
                 size_t idx = planar ? i : (size_t)i * fch + k;
                 float v;
@@ -161,6 +192,7 @@ void tt_xa_codec_flush(tt_xa_codec *c) { if (c && c->ctx) xav.avcodec_flush_buff
 void tt_xa_codec_close(tt_xa_codec *c)
 {
     if (!c) return;
+    free(c->padded);
     if (c->ctx) xav.avcodec_free_context(&c->ctx);
     if (c->pkt) xav.av_packet_free(&c->pkt);
     if (c->frm) xav.av_frame_free(&c->frm);

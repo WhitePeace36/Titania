@@ -3144,7 +3144,9 @@ public:
                             DWORD len = 0;
                             { tt::AppCall app; b->GetCurrentLength(&len); }
                             UINT32 wma_ba = 0;
-                            bool skip_wma = in_->GetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, &wma_ba) >= 0 &&
+                            GUID k_ba = MF_MT_AUDIO_BLOCK_ALIGNMENT;
+                            asm volatile("" : "+m"(k_ba));
+                            bool skip_wma = in_->GetUINT32(k_ba, &wma_ba) >= 0 &&
                                             wma_ba > 0 && (len == 0 || (len % wma_ba) != 0);
                             if (!skip_wma) refs.give(raw_ = sample);
                         }
@@ -5191,6 +5193,38 @@ std::vector<MFT_REGISTER_TYPE_INFO_> types_of(const MftInfo &m, bool in)
     return v;
 }
 
+struct MftRegBuf {
+    BYTE *p = nullptr;
+    DWORD size = 0;
+    ~MftRegBuf() { free(p); }
+    bool read(LONG (WINAPI *q)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *),
+              HANDLE hk, const WCHAR *val, DWORD *type_out)
+    {
+        free(p); p = nullptr; size = 0;
+        DWORD tp = 0, need = 0;
+        if (q(hk, val, nullptr, &tp, nullptr, &need)) return false;
+        for (int tries = 0; tries < 4; tries++) {
+            size_t alloc_sz = 0;
+            if (!tt::checked_add((size_t)need, sizeof(WCHAR), &alloc_sz)) return false;
+            BYTE *b = (BYTE *)malloc(alloc_sz);
+            if (!b) return false;
+            DWORD got = need;
+            LONG qr = q(hk, val, nullptr, &tp, b, &got);
+            if (qr == 0) {
+                if (got > need) got = need;
+                b[got] = 0; b[got + 1] = 0;
+                p = b; size = got;
+                if (type_out) *type_out = tp;
+                return true;
+            }
+            free(b);
+            if (qr != 234 /* ERROR_MORE_DATA */) return false;
+            need = got;
+        }
+        return false;
+    }
+};
+
 /* the registry entries MFTRegister wrote for a category */
 void registry_mfts(const GUID &category, std::vector<Candidate> *out)
 {
@@ -5229,15 +5263,27 @@ void registry_mfts(const GUID &category, std::vector<Candidate> *out)
         r = open((HANDLE)(ULONG_PTR)0x80000002, wt, 0, 0x20019, &k);
         free(wt);
         if (r) continue;
-        BYTE buf[4096]; DWORD type, size = sizeof buf;
-        if (!query(k, nullptr, nullptr, &type, buf, &size) && type == 1) { char *s = tt_w2u((WCHAR *)buf, -1); c.name = s; free(s); }
+        MftRegBuf rb;
+        DWORD type = 0;
+        if (rb.read(query, k, nullptr, &type) && type == 1) {
+            size_t wbytes = (rb.size / sizeof(WCHAR)) * sizeof(WCHAR);
+            rb.p[wbytes] = 0; rb.p[wbytes + 1] = 0;
+            char *s = tt_w2u((WCHAR *)rb.p, -1);
+            if (s) { c.name = s; free(s); }
+        }
         static const WCHAR in_types[] = { 'I', 'n', 'p', 'u', 't', 'T', 'y', 'p', 'e', 's', 0 }, out_types[] = { 'O', 'u', 't', 'p', 'u', 't', 'T', 'y', 'p', 'e', 's', 0 },
                            flagsv[] = { 'M', 'F', 'T', 'F', 'l', 'a', 'g', 's', 0 };
-        size = sizeof buf;
-        if (!query(k, in_types, nullptr, &type, buf, &size)) c.in.assign((MFT_REGISTER_TYPE_INFO_ *)buf, (MFT_REGISTER_TYPE_INFO_ *)(buf + size / sizeof(MFT_REGISTER_TYPE_INFO_) * sizeof(MFT_REGISTER_TYPE_INFO_)));
-        size = sizeof buf;
-        if (!query(k, out_types, nullptr, &type, buf, &size)) c.out.assign((MFT_REGISTER_TYPE_INFO_ *)buf, (MFT_REGISTER_TYPE_INFO_ *)(buf + size / sizeof(MFT_REGISTER_TYPE_INFO_) * sizeof(MFT_REGISTER_TYPE_INFO_)));
-        DWORD f = 0; size = 4;
+        if (rb.read(query, k, in_types, &type)) {
+            size_t cnt = rb.size / sizeof(MFT_REGISTER_TYPE_INFO_);
+            if (cnt && tt::try_alloc_probe(cnt * sizeof(MFT_REGISTER_TYPE_INFO_)))
+                c.in.assign((MFT_REGISTER_TYPE_INFO_ *)rb.p, (MFT_REGISTER_TYPE_INFO_ *)(rb.p + cnt * sizeof(MFT_REGISTER_TYPE_INFO_)));
+        }
+        if (rb.read(query, k, out_types, &type)) {
+            size_t cnt = rb.size / sizeof(MFT_REGISTER_TYPE_INFO_);
+            if (cnt && tt::try_alloc_probe(cnt * sizeof(MFT_REGISTER_TYPE_INFO_)))
+                c.out.assign((MFT_REGISTER_TYPE_INFO_ *)rb.p, (MFT_REGISTER_TYPE_INFO_ *)(rb.p + cnt * sizeof(MFT_REGISTER_TYPE_INFO_)));
+        }
+        DWORD f = 0, size = 4;
         if (!query(k, flagsv, nullptr, &type, (BYTE *)&f, &size) && f) c.flags = f;
         closek(k);
         out->push_back(c);
@@ -5360,24 +5406,28 @@ static bool registry_mft_by_clsid(const GUID &clsid, Candidate *out)
     Candidate c;
     c.clsid = clsid;
     c.flags = 1;
-    BYTE buf[4096]; DWORD type = 0, size = sizeof(buf) - sizeof(WCHAR);
-    if (!query(k, nullptr, nullptr, &type, buf, &size) && type == 1) {
-        DWORD wlen = (size <= sizeof(buf) - sizeof(WCHAR)) ? (size / sizeof(WCHAR)) : 0;
-        buf[wlen * sizeof(WCHAR)] = 0;
-        buf[wlen * sizeof(WCHAR) + 1] = 0;
-        char *s = tt_w2u((WCHAR *)buf, -1);
+    MftRegBuf rb;
+    DWORD type = 0;
+    if (rb.read(query, k, nullptr, &type) && type == 1) {
+        size_t wbytes = (rb.size / sizeof(WCHAR)) * sizeof(WCHAR);
+        rb.p[wbytes] = 0; rb.p[wbytes + 1] = 0;
+        char *s = tt_w2u((WCHAR *)rb.p, -1);
         if (s) { c.name = s; free(s); }
     }
     static const WCHAR in_types[] = { 'I', 'n', 'p', 'u', 't', 'T', 'y', 'p', 'e', 's', 0 };
     static const WCHAR out_types[] = { 'O', 'u', 't', 'p', 'u', 't', 'T', 'y', 'p', 'e', 's', 0 };
     static const WCHAR flagsv[] = { 'M', 'F', 'T', 'F', 'l', 'a', 'g', 's', 0 };
-    size = sizeof buf;
-    if (!query(k, in_types, nullptr, &type, buf, &size) && type == 3)
-        c.in.assign((MFT_REGISTER_TYPE_INFO_ *)buf, (MFT_REGISTER_TYPE_INFO_ *)(buf + size / sizeof(MFT_REGISTER_TYPE_INFO_) * sizeof(MFT_REGISTER_TYPE_INFO_)));
-    size = sizeof buf;
-    if (!query(k, out_types, nullptr, &type, buf, &size) && type == 3)
-        c.out.assign((MFT_REGISTER_TYPE_INFO_ *)buf, (MFT_REGISTER_TYPE_INFO_ *)(buf + size / sizeof(MFT_REGISTER_TYPE_INFO_) * sizeof(MFT_REGISTER_TYPE_INFO_)));
-    DWORD f = 0; size = 4;
+    if (rb.read(query, k, in_types, &type) && type == 3) {
+        size_t cnt = rb.size / sizeof(MFT_REGISTER_TYPE_INFO_);
+        if (cnt && tt::try_alloc_probe(cnt * sizeof(MFT_REGISTER_TYPE_INFO_)))
+            c.in.assign((MFT_REGISTER_TYPE_INFO_ *)rb.p, (MFT_REGISTER_TYPE_INFO_ *)(rb.p + cnt * sizeof(MFT_REGISTER_TYPE_INFO_)));
+    }
+    if (rb.read(query, k, out_types, &type) && type == 3) {
+        size_t cnt = rb.size / sizeof(MFT_REGISTER_TYPE_INFO_);
+        if (cnt && tt::try_alloc_probe(cnt * sizeof(MFT_REGISTER_TYPE_INFO_)))
+            c.out.assign((MFT_REGISTER_TYPE_INFO_ *)rb.p, (MFT_REGISTER_TYPE_INFO_ *)(rb.p + cnt * sizeof(MFT_REGISTER_TYPE_INFO_)));
+    }
+    DWORD f = 0, size = 4;
     if (!query(k, flagsv, nullptr, &type, (BYTE *)&f, &size) && type == 4 && size == 4 && f) c.flags = f;
     closek(k);
     *out = std::move(c);

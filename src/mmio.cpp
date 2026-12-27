@@ -12,6 +12,7 @@
  */
 #include "titania.h"
 #include "util/code_ptr.h"
+#include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include "util/ascii.h"
 #include "util/close_error.h"
@@ -262,7 +263,7 @@ static LRESULT send_locked(mmio *m, UINT msg, LPARAM a, LPARAM b)
     MMIOINFO_ before = m->info;
     *snap.get() = before;
     IOPROC proc = m->proc;
-    tt::UnwindUndo snap_undo(snap.heap ? snap.get() : nullptr, tt_heap_free, true, false);   /* preserve i386 fs:0 across MMIOPROC */
+    tt::UnwindUndo snap_undo(snap.heap ? snap.get() : nullptr, tt_heap_free, false, false);   /* preserve i386 fs:0 across MMIOPROC */
     pthread_mutex_unlock(&m->mu);
     LRESULT r = -1;
     if (tt_code_callable((const void *)proc)) { tt::AppCall app; r = proc((char *)snap.get(), msg, a, b); }
@@ -351,7 +352,7 @@ struct MmioUse {
     {
         mmio *m = (mmio *)p;
         if (!m) return;
-        if (__builtin_expect(__atomic_fetch_sub(&m->users, 1, __ATOMIC_ACQ_REL) == (mmio::CLOSED | 1), 0)) mmio_free(m);
+        if (__builtin_expect(__atomic_fetch_sub(&m->users, 1, __ATOMIC_ACQ_REL) == (mmio::CLOSED | 1), 0) && !tt_unwind_ending) mmio_free(m);
     }
     __attribute__((always_inline)) ~MmioUse()
     {
@@ -384,7 +385,7 @@ static bool flush_buf(mmio *m, bool locked = false)
         if (!tmp) return false;
         if (!tt_poke_copy(tmp, m->info.pchBuffer, (size_t)n)) { tt_heap_free(tmp); return false; }   /* the program's buffer: it may be gone */
         m->info.dwFlags &= ~MMIO_DIRTY;
-        tt::UnwindUndo tmp_undo(tmp, tt_heap_free, true, false);
+        tt::UnwindUndo tmp_undo(tmp, tt_heap_free, false, false);
         LONG wrote = dev_write(m, off, tmp, n, true, true);
         tmp_undo.end();
         tt_heap_free(tmp);
@@ -409,7 +410,7 @@ static LONG fill_buf(mmio *m)
     if (m->proc) {
         char *tmp = (char *)tt_heap_alloc((size_t)cch, false);
         if (!tmp) return 0;
-        tt::UnwindUndo tmp_undo(tmp, tt_heap_free, true, false);
+        tt::UnwindUndo tmp_undo(tmp, tt_heap_free, false, false);
         got = dev_read(m, pos, tmp, cch, true);
         if (got < 0) got = 0;
         if (!m->info.pchBuffer || m->info.cchBuffer <= 0) { tmp_undo.end(); tt_heap_free(tmp); return 0; }
@@ -612,8 +613,8 @@ static HANDLE open_impl(WCHAR *name, char *aname, bool wide_call, MMIOINFO_ *in,
         else if (wide) nm = (LPARAM)(conv = aname ? guest_acp2w(aname) : nullptr);
         else nm = (LPARAM)(conv = name ? guest_w2acp(name) : nullptr);
         tt::UnwindUndo ent_undo(ent, proc_release_plain, true);
-        tt::UnwindUndo m_undo(m, [](void *p) { mmio_free((mmio *)p); }, true);
-        tt::UnwindUndo conv_undo(conv, tt_heap_free, true);
+        tt::UnwindUndo m_undo(m, [](void *p) { mmio_free((mmio *)p); }, false);
+        tt::UnwindUndo conv_undo(conv, tt_heap_free, false);
         LRESULT r = send(m, MMIOM_OPEN, nm, 0);
         conv_undo.end();
         tt_heap_free(conv);
@@ -1151,9 +1152,9 @@ static LRESULT rename_proc(const WCHAR *wfrom, const WCHAR *wto, const char *afr
     else if (wide) { a = (LPARAM)(c1 = afrom ? guest_acp2w(afrom) : nullptr); b = (LPARAM)(c2 = ato ? guest_acp2w(ato) : nullptr); }
     else { a = (LPARAM)(c1 = wfrom ? guest_w2acp(wfrom) : nullptr); b = (LPARAM)(c2 = wto ? guest_w2acp(wto) : nullptr); }
     tt::UnwindUndo ent_undo(ent, proc_release_plain, true);
-    tt::UnwindUndo mi_undo(mi.heap ? mi.get() : nullptr, tt_heap_free, true, false);
-    tt::UnwindUndo c1_undo(c1, tt_heap_free, true);
-    tt::UnwindUndo c2_undo(c2, tt_heap_free, true);
+    tt::UnwindUndo mi_undo(mi.heap ? mi.get() : nullptr, tt_heap_free, false, false);
+    tt::UnwindUndo c1_undo(c1, tt_heap_free, false);
+    tt::UnwindUndo c2_undo(c2, tt_heap_free, false);
     LRESULT r = -1;
     if (tt_code_callable((const void *)proc)) { tt::AppCall app; r = proc((char *)mi.get(), MMIOM_RENAME, a, b); }
     c2_undo.end();

@@ -1076,7 +1076,7 @@ public:
         pthread_mutex_unlock(&lock_);
         for (;;) {
             pthread_mutex_lock(&lock_);
-            while (ops_.empty() && !quit_ && !tt_process_only_exiter()) tt_cond_wait_look(&cond_, &lock_);
+            while (ops_.empty() && !quit_ && !tt_process_only_exiter()) pthread_cond_wait(&cond_, &lock_);
             if (quit_ || ops_.empty()) {
                 exited_ = true;
                 worker_undo.end();
@@ -1352,12 +1352,24 @@ public:
             /* where this sample starts by the samples counted so far; a gap (loopback capture is silent
              * while nothing plays, ticks) or an overlap of more than a frame resyncs to its own time */
             int fs = c->frame_size > 0 ? c->frame_size : 1024;
-            int64_t diff = tin - (s->next_apts + av.av_audio_fifo_size(s->fifo) + av.swr_get_delay(s->swr, c->sample_rate));
-            if (diff > fs || (s->resync && diff > 0)) hr = fill_gap(s, tin);
-            else if (diff < -fs) {   /* already covered: drop what overlaps */
-                int64_t drop = -diff * s->in_rate / c->sample_rate;
-                if (drop >= n) n = 0;
-                else { p += drop * s->in_block; n -= (int)drop; }
+            int64_t cur = s->next_apts + av.av_audio_fifo_size(s->fifo) + av.swr_get_delay(s->swr, c->sample_rate);
+            if (tin > cur) {
+                uint64_t gap = (uint64_t)tin - (uint64_t)cur;
+                if (gap > (uint64_t)fs || s->resync) hr = fill_gap(s, tin);
+            } else if (tin < cur) {
+                uint64_t abs_diff = (uint64_t)cur - (uint64_t)tin;
+                if (abs_diff > (uint64_t)fs) {   /* already covered: drop what overlaps */
+                    uint64_t sr = c->sample_rate > 0 ? (uint64_t)c->sample_rate : 0;
+                    uint64_t ir = s->in_rate > 0 ? (uint64_t)s->in_rate : 0;
+                    uint64_t prod = 0, drop = 0;
+                    if (!sr || !ir || !tt::checked_mul(abs_diff / sr, ir, &prod) ||
+                        !tt::checked_add(prod, ((abs_diff % sr) * ir) / sr, &drop) || drop >= (uint64_t)n) {
+                        n = 0;
+                    } else {
+                        p += (size_t)drop * (size_t)s->in_block;
+                        n -= (int)drop;
+                    }
+                }
             }
         }
         s->resync = false;
@@ -1637,7 +1649,7 @@ public:
         bool video = tt_guid_eq(major, MFMediaType_Video);
         if (!video && !tt_guid_eq(major, MFMediaType_Audio)) return MF_E_INVALIDMEDIATYPE;
         UINT32 bps;
-        { tt::AppCall app; bps = get_u32(type, MF_MT_AUDIO_BITS_PER_SAMPLE, 0); }
+        { tt::AppCall app; bps = get_u32(type, StackGuid(MF_MT_AUDIO_BITS_PER_SAMPLE), 0); }
         IMFMediaType_ *target = nullptr;
         HRESULT thr = tt_mf_create_media_type(&target);
         if (thr < 0 || !target) return thr < 0 ? thr : E_OUTOFMEMORY;

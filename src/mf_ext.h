@@ -190,7 +190,7 @@ public:
             if (!gs) {
                 hr = E_OUTOFMEMORY;
             } else {
-                tt::UnwindUndo gs_undo(gs.heap ? (void *)gs.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); }, true);
+                tt::UnwindUndo gs_undo(gs.heap ? (void *)gs.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); }, false);
                 gs->iid = iid_snap;
                 gs->out = nullptr;
                 if (tt_probe_com_iface(ref->ptr, 3, true)) {

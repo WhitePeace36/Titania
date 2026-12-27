@@ -2554,7 +2554,9 @@ public:
         if (need_pres) {
             IVMRImagePresenter9_ *pr = nullptr;
             HRESULT qhr;
-            { tt::AppCall app; qhr = a9->QueryInterface(IID_IVMRImagePresenter9_, (void **)&pr); }
+            GUID iid_pres = IID_IVMRImagePresenter9_;
+            asm volatile("" : "+m"(iid_pres));
+            { tt::AppCall app; qhr = a9->QueryInterface(iid_pres, (void **)&pr); }
             if (qhr >= 0 && pr) {
                 if (!tt_probe_com_iface(pr, 6, true)) {
                     tt::com_release_safe(pr);
@@ -5783,7 +5785,7 @@ public:
                 if (stop || !buf_) return;
                 continue;
             }
-            BYTE tmp[4096];
+            BYTE tmp[2048];
             DWORD max_k = (DWORD)(sizeof(tmp) - sizeof(tmp) % wf_.nBlockAlign);
             if (!max_k) return;
             DWORD k = n < space ? n : space;
@@ -5811,7 +5813,9 @@ public:
     void write_wo(const BYTE *p, DWORD n)
     {
         reclaim(false);
-        WAVEHDR_ *h = (WAVEHDR_ *)malloc(sizeof *h + n);
+        size_t total = 0;
+        if (!tt::checked_add(sizeof(WAVEHDR_), (size_t)n, &total)) return;
+        WAVEHDR_ *h = (WAVEHDR_ *)malloc(total);
         if (!h) return;
         memset(h, 0, sizeof *h);
         h->lpData = (char *)(h + 1);
