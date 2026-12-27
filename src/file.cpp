@@ -2756,8 +2756,8 @@ static WINAPI BOOL tt_GetVolumeInformationByHandleW(HANDLE h, WCHAR *name, DWORD
     }
     const char16_t *fat = tt_fat_name(fd), *kind = fat ? fat : u"NTFS";
     const DWORD kl = fat ? 6 : 5;
-    if (fs && fl < kl) { tt_set_last_error(24 /* ERROR_BAD_LENGTH */); return FALSE; }   /* "NTFS" does not fit: nothing filled (Win11) */
-    if (name && (size_t)nl < lbl.size() + 1) { tt_set_last_error(24 /* ERROR_BAD_LENGTH */); return FALSE; }
+    if (fs && fl < kl) { tt_set_last_error(fl == 0 ? 234 /* ERROR_MORE_DATA */ : 24 /* ERROR_BAD_LENGTH */); return FALSE; }   /* "NTFS" does not fit: nothing filled (Win11) */
+    if (name && (size_t)nl < lbl.size() + 1) { tt_set_last_error(nl == 0 ? 234 /* ERROR_MORE_DATA */ : 24 /* ERROR_BAD_LENGTH */); return FALSE; }
     if (name && !tt_mem_writable(name, (lbl.size() + 1) * sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     if (fs && !tt_mem_writable(fs, kl * sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     if (serial && !tt_mem_writable(serial, sizeof *serial)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
@@ -3212,7 +3212,9 @@ static DWORD compressed_size(const char *path, DWORD *hi)
     extern int64_t tt_sparse_allocated(int fd);
     char *u = path ? tt_win_to_unix(path) : nullptr;
     struct stat st;
+    int saved_errno = ENOENT;
     bool ok = u && !stat(u, &st);
+    if (!ok && u) saved_errno = errno;
     int64_t n = ok && !S_ISDIR(st.st_mode) ? st.st_size : 0;
     if (ok && S_ISREG(st.st_mode)) {
         int fd = open_eintr(u, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
@@ -3220,10 +3222,16 @@ static DWORD compressed_size(const char *path, DWORD *hi)
         if (fd >= 0) close(fd);
         if (a >= 0) n = a;
     }
+    if (!ok) {
+        DWORD err = u ? tt_path_error(u, saved_errno) : ERROR_PATH_NOT_FOUND;
+        free(u);
+        tt_set_last_error(err);
+        return 0xFFFFFFFF;
+    }
     free(u);
-    if (!ok) { tt_set_last_error(2); if (hi) *hi = 0; return 0xFFFFFFFF; }
+    if (hi && !tt_mem_writable(hi, sizeof *hi)) { tt_set_last_error(ERROR_NOACCESS); return 0xFFFFFFFF; }
     if (hi) *hi = (DWORD)((uint64_t)n >> 32);
-    tt_set_last_error(0);
+    if ((DWORD)n == 0xFFFFFFFF) tt_set_last_error(0);
     return (DWORD)n;
 }
 static WINAPI DWORD tt_GetCompressedFileSizeW(const WCHAR *f, DWORD *hi) { char *p = f ? tt_w2u(f, -1) : nullptr; DWORD r = compressed_size(p, hi); free(p); return r; }

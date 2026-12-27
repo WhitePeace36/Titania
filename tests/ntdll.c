@@ -6892,8 +6892,9 @@ int main(int argc, char **argv)
         BYTE mv[16]; ULONG ml = sizeof mv, mr = 0;
         CHECK(NtQueryMultipleValueKey(nk, ent, 2, mv, &ml, &mr) == 0 && mr == 8 && ent[1].off == 4 && ent[1].type == REG_DWORD &&
               *(DWORD *)mv == 0x12345678 && *(DWORD *)(mv + 4) == 2);
-        ml = 4;
-        CHECK(NtQueryMultipleValueKey(nk, ent, 2, mv, &ml, &mr) == (NTSTATUS)0xC0000023 && mr == 8);
+        memset(mv, 0xCC, sizeof mv);
+        ml = 4; mr = 0;
+        CHECK(NtQueryMultipleValueKey(nk, ent, 2, mv, &ml, &mr) == (NTSTATUS)0x80000005 && ml == 4 && mr == 8 && *(DWORD *)mv == 0x12345678);
         /* NtSaveKey / NtRestoreKey through a file handle */
         WCHAR tmpd[MAX_PATH], hf[MAX_PATH]; GetTempPathW(MAX_PATH, tmpd); GetTempFileNameW(tmpd, L"hiv", 0, hf);
         HANDLE f = CreateFileW(hf, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);

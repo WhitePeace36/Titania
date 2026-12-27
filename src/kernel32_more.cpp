@@ -266,6 +266,7 @@ static WINAPI DWORD tt_QueryDosDeviceW(const WCHAR *name, WCHAR *out, DWORD n)
         size_t nlen = 0;
         if (!tt_safe_cwcsnlen(name, 32768, &nlen)) { tt_set_last_error(ERROR_NOACCESS_); return 0; }
         if (!nlen) { tt_set_last_error(ERROR_INVALID_HANDLE_); return 0; }
+        for (size_t i = 0; i < nlen; i++) if (name[i] == '\\') { tt_set_last_error(ERROR_INVALID_HANDLE_); return 0; }
         tt::U8 u(name);
         std::vector<std::string> custom;
         if (tt_query_custom_dos_devices(u.c_str(), custom)) {
@@ -662,7 +663,7 @@ std::string current_win_path(tt_object *o)
 static bool final_path(HANDLE h, DWORD flags, std::string *out)
 {
     DWORD vol = flags & 7;
-    if ((flags & ~0xFu) || (vol != 0 && vol != 1 && vol != 2 && vol != 4)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return false; }
+    if (vol != 0 && vol != 1 && vol != 2 && vol != 4) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return false; }
     tt::Ref o = data_file(h);
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE_); return false; }
     std::string w = current_win_path(o.get());

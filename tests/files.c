@@ -1404,8 +1404,11 @@ static int test_more_file_calls(void)
     RCHECK(GetFinalPathNameByHandleA(h, aout, 4, 0) == strlen(aexp) && aout[0] == 0x11);
     SetLastError(0);
     RCHECK(GetFinalPathNameByHandleW(h, out, MAX_PATH, 3) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
-    SetLastError(0);
-    RCHECK(GetFinalPathNameByHandleW(h, out, MAX_PATH, 0x10) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    swprintf(exp, MAX_PATH + 64, L"\\\\?\\%ls", full2);
+    SetLastError(0xdead);
+    RCHECK(GetFinalPathNameByHandleW(h, out, MAX_PATH, 0x10) == wcslen(exp) && !lstrcmpiW(out, exp) && GetLastError() == 0);
+    SetLastError(0xdead);
+    RCHECK(GetFinalPathNameByHandleW(h, out, MAX_PATH, 0x100) == wcslen(exp) && !lstrcmpiW(out, exp) && GetLastError() == 0);
     SetLastError(0);
     RCHECK(GetFinalPathNameByHandleW(INVALID_HANDLE_VALUE, out, MAX_PATH, 0) == 0 && GetLastError() == ERROR_INVALID_HANDLE);
     SetLastError(0);

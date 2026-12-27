@@ -16993,3 +16993,9 @@ src/rtl.cpp                          ^test_s125_w4_k32_rtl_1440\b
 src/codepage.cpp                     ^test_s125_w4_k32_rtl_1440\b
 src/kernel32_sysinfo.cpp             ^test_s125_w4_k32_rtl_1440\b
 tests/test_s125_w4_k32_rtl_1440.c    ^test_s125_w4_k32_rtl_1440\b
+# Sweep-125 Wave 6 (S125-OPEN-6/13/14/15/16 NtQueryMultipleValueKey/GetVolumeInfo/QueryDosDevice/FinalPath/CompressedFileSize)
+src/ntdll.cpp                        ^test_s125_w6_nt_file_1440\b
+src/file.cpp                         ^test_s125_w6_nt_file_1440\b
+src/file_path.cpp                    ^test_s125_w6_nt_file_1440\b
+src/kernel32_more.cpp                ^test_s125_w6_nt_file_1440\b
+tests/test_s125_w6_nt_file_1440.c    ^test_s125_w6_nt_file_1440\b

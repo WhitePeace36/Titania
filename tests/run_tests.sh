@@ -7670,6 +7670,7 @@ run "test_h20_s5_net_p0_1440 (Hunt 20 Slice 5 P0+P1: httpapi stack, WahWaitForNo
 run "test_h20_s6_media_p0_1440 (H20-S6 media/audio/threading P0+P1/P2 fixes)" "TEST_H20_S6_MEDIA_P0_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h20_s6_media_p0_1440.exe
 run "test_h20_s4_com_p0_1440 (Hunt 20 Slice 4 P0+P1: msxml self-cycle/set_doc, winrt json re-entry, usrmarshal VARIANT, oleaut32, combase HSTRING, ole32_propset, xmllite/p123_com/ole32_ole)" "TEST_H20_S4_COM_P0_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h20_s4_com_p0_1440.exe
 run "test_s125_w4_k32_rtl_1440 (Sweep-125 Wave 4: S125-OPEN-10/11/17/33 backtrace/ipv4/consolecp/lpiex Win11 26100 parity)" "TEST_S125_W4_K32_RTL_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_s125_w4_k32_rtl_1440.exe
+run "test_s125_w6_nt_file_1440 (Sweep-125 Wave 6: S125-OPEN-6/13/14/15/16 NtQueryMultipleValueKey/GetVolumeInfo/QueryDosDevice/FinalPath/CompressedFileSize Win11 26100 parity)" "TEST_S125_W6_NT_FILE_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_s125_w6_nt_file_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

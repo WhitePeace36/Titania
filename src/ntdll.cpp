@@ -8557,20 +8557,28 @@ static WINAPI NTSTATUS_ tt_NtQueryMultipleValueKey(HANDLE k, KEY_VALUE_ENTRY_ *l
     std::vector<DWORD> types;
     std::vector<std::vector<uint8_t>> data;
     if (LONG e = tt_reg_query_values(k, names, &types, &data)) return reg_status(e);
-    uint64_t total = 0;
+    uint64_t total = 0, written = 0;
+    bool overflow = false;
     for (ULONG i = 0; i < count; i++) {
         uint64_t size = data[i].size();
+        if (i) total = (total + 3u) & ~(uint64_t)3u;
         list[i].Type = types[i];
         list[i].DataLength = size <= UINT32_MAX ? (ULONG)size : UINT32_MAX;
         list[i].DataOffset = total <= UINT32_MAX ? (ULONG)total : UINT32_MAX;
-        if (buf && total <= room && size <= (uint64_t)room - total && size)
-            memcpy((BYTE *)buf + (size_t)total, data[i].data(), (size_t)size);
+        if (!overflow && total <= room && size <= (uint64_t)room - total && (buf || (!size && total == written))) {
+            if (buf && total > written) memset((BYTE *)buf + (size_t)written, 0, (size_t)(total - written));
+            if (size) memcpy((BYTE *)buf + (size_t)total, data[i].data(), (size_t)size);
+            written = total + size;
+        } else {
+            overflow = true;
+        }
         total += size;
     }
     ULONG out_total = total <= UINT32_MAX ? (ULONG)total : UINT32_MAX;
+    ULONG out_written = written <= UINT32_MAX ? (ULONG)written : UINT32_MAX;
     if (ret) memcpy(ret, &out_total, sizeof out_total);
-    memcpy(len, &out_total, sizeof out_total);
-    return total > room || (!buf && total) ? ST_BUFFER_TOO_SMALL : ST_SUCCESS;
+    memcpy(len, &out_written, sizeof out_written);
+    return overflow ? ST_BUFFER_OVERFLOW : ST_SUCCESS;
 }
 /* hive files: NtLoadKey links one below \Registry\Machine or \Registry\User, NtUnloadKey removes it */
 static NTSTATUS_ hive_target(OBJECT_ATTRIBUTES_ *key, HANDLE *root, std::u16string &sub)

@@ -118,10 +118,13 @@ static void test_h13c_8(HMODULE ntdll)
     memcpy(&o2, buf + kve[1].DataOffset, 4);
     CHECK(o1 == v1 && o2 == v2, "H13C-8: normal values mismatch %#lx/%#lx", (unsigned long)o1, (unsigned long)o2);
 
-    /* Too small buffer */
+    /* Too small buffer (Win11 26100 S125-RP-11: STATUS_BUFFER_OVERFLOW, *len = bytes written, *ret = total) */
+    memset(buf, 0xCC, sizeof(buf));
     blen = 4; rlen = 0;
     st = qmvk(hk, kve, 2, buf, &blen, &rlen);
-    CHECK(st == ST_BUFFER_TOO_SMALL && blen == 8 && rlen == 8, "H13C-8: small buf st=%#lx blen=%lu rlen=%lu", (unsigned long)st, blen, rlen);
+    memcpy(&o1, buf, 4);
+    CHECK(st == (NTSTATUS)0x80000005u && blen == 4 && rlen == 8 && o1 == v1,
+          "H13C-8: small buf st=%#lx blen=%lu rlen=%lu o1=%#lx", (unsigned long)st, blen, rlen, (unsigned long)o1);
 
     /* Count > 65536 with a valid writable mapping must return STATUS_INSUFFICIENT_RESOURCES */
     ULONG big_cnt = 65537u;
