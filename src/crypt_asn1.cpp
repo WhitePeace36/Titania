@@ -3691,8 +3691,16 @@ static WINAPI BOOL tt_CryptInstallOIDFunctionAddress(HMODULE mod, DWORD enc, con
             !tt::checked_mul(new_cnt, sizeof(oid_func), &new_bytes))
             return fail(ERROR_NOT_ENOUGH_MEMORY);
         if (new_cnt > s->funcs.capacity()) {
-            if (!tt::try_alloc_probe(new_bytes)) return fail(ERROR_NOT_ENOUGH_MEMORY);
-            s->funcs.reserve(new_cnt);
+            size_t grow_cnt = new_cnt, grow_bytes = new_bytes;
+            if (s->funcs.capacity() <= SIZE_MAX / 2u && s->funcs.capacity() * 2u > grow_cnt) {
+                size_t cand = s->funcs.capacity() * 2u, cand_bytes = 0;
+                if (tt::checked_mul(cand, sizeof(oid_func), &cand_bytes) && tt::try_alloc_probe(cand_bytes)) {
+                    grow_cnt = cand;
+                    grow_bytes = cand_bytes;
+                }
+            }
+            if (grow_cnt == new_cnt && !tt::try_alloc_probe(grow_bytes)) return fail(ERROR_NOT_ENOUGH_MEMORY);
+            s->funcs.reserve(grow_cnt);
         }
         auto pos = (flags & 1 /* CRYPT_INSTALL_OID_FUNC_BEFORE_FLAG */) ? s->funcs.begin() : s->funcs.end();
         s->funcs.insert(pos, std::make_move_iterator(staged.begin()), std::make_move_iterator(staged.end()));

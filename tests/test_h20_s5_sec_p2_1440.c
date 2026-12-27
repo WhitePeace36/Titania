@@ -219,6 +219,28 @@ static void test_h20_s5_23_crypt_asn1(void)
             if (hfa) CryptFreeOIDFunctionAddress(hfa, 0);
         }
 
+        /* R1 regression: repeated n=1 appends (>4096 calls) stay O(N) via geometric capacity growth */
+        BOOL rep_ok = TRUE;
+        for (DWORD i = 0; i < N; i++) {
+            CRYPT_OID_FUNC_ENTRY one = { oids[i], (void *)(uintptr_t)(0x300000u + i) };
+            if (!CryptInstallOIDFunctionAddress(NULL, X509_ASN_ENCODING, "H20S523_Repeat1", 1, &one, 0)) {
+                rep_ok = FALSE;
+                break;
+            }
+        }
+        CHECK(rep_ok, "H20-S5-23: 5000 repeated n=1 appends failed gle=0x%lx", (unsigned long)GetLastError());
+        HCRYPTOIDFUNCSET hset_r = CryptInitOIDFunctionSet("H20S523_Repeat1", 0);
+        if (rep_ok && hset_r) {
+            DWORD ridx[3] = { 0u, 2500u, N - 1u };
+            for (int k = 0; k < 3; k++) {
+                void *fn = NULL; HCRYPTOIDFUNCADDR hfa = NULL;
+                BOOL got = CryptGetOIDFunctionAddress(hset_r, X509_ASN_ENCODING, oids[ridx[k]], 0, &fn, &hfa);
+                CHECK(got && fn == (void *)(uintptr_t)(0x300000u + ridx[k]),
+                      "H20-S5-23: repeat1 lookup idx=%lu got=%d fn=%p", (unsigned long)ridx[k], got, fn);
+                if (hfa) CryptFreeOIDFunctionAddress(hfa, 0);
+            }
+        }
+
         /* Overflow / unreadable count must fail cleanly with E_INVALIDARG */
         SetLastError(0);
         ok = CryptInstallOIDFunctionAddress(NULL, X509_ASN_ENCODING, "H20S523_Ovf", 0x40000000u, entries, 0);

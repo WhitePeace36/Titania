@@ -1763,8 +1763,8 @@ struct WipedBuf {
     WipedBuf &operator=(const WipedBuf &) = delete;
 };
 
-bool evp_cipher_update_chunked(EVP_CIPHER_CTX *ctx, bool encrypt, BYTE *out, size_t out_cap,
-                               size_t *out_len, const BYTE *in, size_t in_len)
+static bool evp_cipher_update_chunked(EVP_CIPHER_CTX *ctx, bool encrypt, BYTE *out, size_t out_cap,
+                                      size_t *out_len, const BYTE *in, size_t in_len)
 {
     /* Chunk <= INT_MAX (multiple of all block sizes) so single calls >2 GiB never truncate int length. */
     constexpr size_t kChunk = 16u * 1024u * 1024u;
