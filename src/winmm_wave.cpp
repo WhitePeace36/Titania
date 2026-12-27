@@ -28,6 +28,7 @@
 #include "util/com_alloc.h"
 #include "util/code_ptr.h"
 #include "util/endian.h"
+#include "util/unwind_undo.h"
 #include "util/guest_copy.h"
 #include "util/guest_raise.h"
 #include "util/io_threads.h"
@@ -1774,11 +1775,45 @@ struct player {
     size_t pcm_len = 0;
     bool loop = false;
     HANDLE stop = nullptr;
-    pid_t tid = 0;             /* ps_lock: the thread that plays it (that of the caller until that one runs) */
+    HANDLE wo = nullptr;       /* ps_lock: active waveOut handle for thread-exit cleanup */
+    HANDLE done_ev = nullptr;  /* ps_lock: active completion event for thread-exit cleanup */
+    pid_t tid = 0;             /* ps_lock: the thread that plays it (0 until SND_ASYNC thread TID is known) */
+    int refs = 2;              /* ps_lock: 1 owned by ps_current slot + 1 owned by play() */
 };
 pthread_mutex_t ps_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t ps_cv = PTHREAD_COND_INITIALIZER;
 player *ps_current;
+
+/* Closes active waveOut/event handles once (idempotent under ps_lock) and releases owner ref(s).
+ * from_play == true: play() or its at_end UnwindUndo drops play()'s ref (plus ps_current's ref if still installed).
+ * from_play == false: tt_PlaySoundW already stole ps_current and drops ps_current's ref only. */
+void player_finish_cleanup(player *p, bool from_play)
+{
+    HANDLE wo = nullptr, done = nullptr, stop = nullptr;
+    bool del = false;
+    {
+        tt::ScopedLock l(ps_lock);
+        wo = p->wo; p->wo = nullptr;
+        done = p->done_ev; p->done_ev = nullptr;
+        stop = p->stop; p->stop = nullptr;
+        int drop = 1;
+        if (from_play && ps_current == p) {
+            ps_current = nullptr;
+            drop = 2;
+        }
+        p->refs -= drop;
+        del = (p->refs <= 0);
+    }
+    pthread_cond_broadcast(&ps_cv);
+    if (wo) {
+        tt_waveOutReset(wo);
+        tt_waveOutClose(wo);
+    }
+    auto close_h = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+    if (done) close_h(done);
+    if (stop) close_h(stop);
+    if (del) delete p;
+}
 
 /* finds 'fmt ' and 'data' in a RIFF WAVE image */
 bool parse_wave(player *p)
@@ -2077,11 +2112,13 @@ BOOL play(player *p)
 {
     auto create_event = api<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("kernel32", "CreateEventW");
     auto wait_multi = api<DWORD (WINAPI *)(DWORD, const HANDLE *, BOOL, DWORD)>("kernel32", "WaitForMultipleObjects");
-    auto close_h = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+    tt::UnwindUndo exit_undo(p, [](void *arg) { player_finish_cleanup((player *)arg, true); }, /*at_end=*/true);
     { tt::ScopedLock l(ps_lock); p->tid = tt_current()->tid; }
     HANDLE done = create_event(nullptr, FALSE, FALSE, nullptr), wo = nullptr;
+    { tt::ScopedLock l(ps_lock); p->done_ev = done; }
     BOOL ok = tt_waveOutOpen(&wo, WAVE_MAPPER, p->fmt, (DWORD_PTR)done, 0, CALLBACK_EVENT) == MMSYSERR_NOERROR;
     if (ok) {
+        { tt::ScopedLock l(ps_lock); p->wo = wo; }
         size_t total = p->pcm_len - p->pcm_len % p->fmt->nBlockAlign;
         HANDLE hs[2] = { done, p->stop };
         if (total <= 0x7FFFFFFFu) {
@@ -2111,16 +2148,9 @@ BOOL play(player *p)
                 }
             } while (p->loop && !stopped);
         }
-        tt_waveOutClose(wo);
     }
-    close_h(done);
-    {
-        tt::ScopedLock l(ps_lock);
-        if (ps_current == p) ps_current = nullptr;
-    }
-    pthread_cond_broadcast(&ps_cv);
-    close_h(p->stop);
-    delete p;
+    exit_undo.end();
+    player_finish_cleanup(p, true);
     return ok;
 }
 DWORD WINAPI play_thread(void *arg) { play((player *)arg); return 0; }
@@ -2148,19 +2178,24 @@ static WINAPI BOOL tt_PlaySoundW(LPCWSTR name, HMODULE mod, DWORD flags)
         p->loop = (flags & SND_LOOP) && (flags & SND_ASYNC);
         p->stop = api<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("kernel32", "CreateEventW")(nullptr, TRUE, FALSE, nullptr);
     }
+    player *orphan = nullptr;
     {
         tt::ScopedLock l(ps_lock);
         if ((flags & SND_NOSTOP) && ps_current) { l.unlock(); if (p) { api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(p->stop); delete p; } return FALSE; }
         while (ps_current) {   /* stop what plays and wait for it to go */
-            /* its thread was ended, by ExitProcess before a DLL_PROCESS_DETACH or by the program (bug: waited for good)
-             * shortcut: its waveOut handle stays open, and a loop goes on, if the program ends the thread of an SND_LOOP itself */
-            if (tt_process_only_exiter() || tt_thread_tid_stopped(ps_current->tid, false)) break;
+            /* if its thread was ended abruptly without running exit_undo (e.g. ExitProcess), reclaim its waveOut handle */
+            if (tt_process_only_exiter() || (ps_current->tid != 0 && tt_thread_tid_stopped(ps_current->tid, false))) {
+                orphan = ps_current;
+                ps_current = nullptr;
+                break;
+            }
             api<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")(ps_current->stop);
             tt_cond_wait_look(&ps_cv, &ps_lock);
         }
         ps_current = p;
-        if (p) p->tid = me;
+        if (p) p->tid = (flags & SND_ASYNC) ? 0 : me;
     }
+    if (orphan) player_finish_cleanup(orphan, false);
     if (!p) return TRUE;
     if (!(flags & SND_ASYNC)) return play(p);
     DWORD tid = 0, err = 0;
@@ -2169,7 +2204,7 @@ static WINAPI BOOL tt_PlaySoundW(LPCWSTR name, HMODULE mod, DWORD flags)
     tid = api<DWORD (WINAPI *)(HANDLE)>("kernel32", "GetThreadId")(t);
     {   /* ExitProcess may end it before it gets to run */
         tt::ScopedLock l(ps_lock);
-        if (ps_current == p && p->tid == me) p->tid = tt_linux_id(tid);
+        if (ps_current == p && p->tid == 0) p->tid = tt_linux_id(tid);
     }
     api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(t);
     return TRUE;

@@ -7,6 +7,7 @@
 #include "util/guest_copy.h"
 #include "util/guid.h"
 #include "util/str_conv.h"
+#include "util/try_alloc.h"
 #include "com.h"
 #include "etw_int.h"
 #include <errno.h>
@@ -249,8 +250,311 @@ constexpr USHORT EVENT_HEADER_FLAG_STRING_ONLY = 0x0004;
 
 /* ------------------------------------------------------------------ state & helpers */
 
+struct ManifestBlob {
+    uint32_t refs = 1;
+    std::vector<BYTE> data;
+    void addref() { __atomic_add_fetch(&refs, 1u, __ATOMIC_RELAXED); }
+    void release() { if (__atomic_sub_fetch(&refs, 1u, __ATOMIC_ACQ_REL) == 0) delete this; }
+};
+
 pthread_mutex_t tdh_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<std::string> loaded_manifests;
+std::unordered_map<std::string, ManifestBlob *> mem_manifest_blobs;
+
+struct WevtFieldEntry {
+    ULONGLONG value = 0;
+    std::u16string name;
+    std::u16string desc;
+};
+
+static bool wevt_read_string(const BYTE *d, ULONG cb, ULONG off, std::u16string &out)
+{
+    out.clear();
+    if (!off || off > cb || cb - off < 4) return false;
+    ULONG sz = 0;
+    memcpy(&sz, d + off, 4);
+    if (sz < 4 || sz > cb - off) return false;
+    ULONG nchars = (sz - 4) / 2;
+    if (nchars) {
+        out.resize(nchars);
+        memcpy(out.data(), d + off + 4, (size_t)nchars * sizeof(char16_t));
+        while (!out.empty() && out.back() == 0) out.pop_back();
+    }
+    return true;
+}
+
+static std::u16string wevt_format_msg(HMODULE hmod, DWORD msg_id)
+{
+    if (!hmod || msg_id == 0xFFFFFFFFu) return {};
+    using fmt_msg_t = DWORD (WINAPI *)(DWORD, const void *, DWORD, DWORD, WCHAR *, DWORD, void *);
+    auto pFmt = (fmt_msg_t)tt_builtin_lookup("kernel32", "FormatMessageW");
+    if (!pFmt) return {};
+    WCHAR *alloc = nullptr;
+    /* FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_HMODULE | FORMAT_MESSAGE_IGNORE_INSERTS */
+    DWORD n = pFmt(0x00000100u | 0x00000800u | 0x00000200u, hmod, msg_id, 0, (WCHAR *)&alloc, 0, nullptr);
+    if (!n || !alloc) return {};
+    std::u16string s((const char16_t *)alloc, n);
+    if (auto pFree = (HANDLE (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "LocalFree")) pFree(alloc);
+    while (!s.empty() && (s.back() == u'\r' || s.back() == u'\n' || s.back() == 0)) s.pop_back();
+    return s;
+}
+
+static bool wevt_parse_provider_fields(const BYTE *d, ULONG cb, const GUID &target, ULONG field_type,
+                                       HMODULE msg_mod, std::vector<WevtFieldEntry> &out)
+{
+    if (!d || cb < 16 || memcmp(d, "CRIM", 4) != 0) return false;
+    ULONG csz = 0, prov_n = 0;
+    memcpy(&csz, d + 4, 4);
+    memcpy(&prov_n, d + 12, 4);
+    if (csz < 16 || csz > cb || prov_n > (csz - 16) / 20) return false;
+
+    for (ULONG p = 0; p < prov_n; p++) {
+        GUID pg{};
+        ULONG wevt_off = 0;
+        memcpy(&pg, d + 16 + p * 20, 16);
+        memcpy(&wevt_off, d + 16 + p * 20 + 16, 4);
+        if (memcmp(&pg, &target, sizeof(GUID)) != 0) continue;
+        if (wevt_off < 16 + prov_n * 20 || wevt_off > csz - 20 || memcmp(d + wevt_off, "WEVT", 4) != 0)
+            return true;
+        ULONG wsz = 0, elem_n = 0;
+        memcpy(&wsz, d + wevt_off + 4, 4);
+        memcpy(&elem_n, d + wevt_off + 12, 4);
+        if (wsz < 20 || wsz > csz - wevt_off || elem_n > (wsz - 20) / 8) return true;
+
+        const char *want_sig = (field_type == 0) ? "KEYW" : (field_type == 1) ? "LEVL" : (field_type == 2) ? "CHAN" : nullptr;
+        if (!want_sig) return true;
+
+        for (ULONG e = 0; e < elem_n; e++) {
+            ULONG eoff = 0;
+            memcpy(&eoff, d + wevt_off + 20 + e * 8, 4);
+            if (eoff < 16 || eoff > csz - 12 || memcmp(d + eoff, want_sig, 4) != 0) continue;
+            ULONG esz = 0, cnt = 0;
+            memcpy(&esz, d + eoff + 4, 4);
+            memcpy(&cnt, d + eoff + 8, 4);
+            if (esz < 12 || esz > csz - eoff) continue;
+
+            if (field_type == 0 /* KEYW */) {
+                if (cnt > (esz - 12) / 16) cnt = (esz - 12) / 16;
+                for (ULONG k = 0; k < cnt; k++) {
+                    const BYTE *ent = d + eoff + 12 + k * 16;
+                    ULONGLONG val = 0;
+                    ULONG msg_id = 0xFFFFFFFFu, name_off = 0;
+                    memcpy(&val, ent, 8);
+                    memcpy(&msg_id, ent + 8, 4);
+                    memcpy(&name_off, ent + 12, 4);
+                    WevtFieldEntry fe;
+                    fe.value = val;
+                    wevt_read_string(d, csz, name_off, fe.name);
+                    fe.desc = wevt_format_msg(msg_mod, msg_id);
+                    out.push_back(std::move(fe));
+                }
+            } else if (field_type == 1 /* LEVL */) {
+                if (cnt > (esz - 12) / 12) cnt = (esz - 12) / 12;
+                for (ULONG k = 0; k < cnt; k++) {
+                    const BYTE *ent = d + eoff + 12 + k * 12;
+                    ULONG val = 0, msg_id = 0xFFFFFFFFu, name_off = 0;
+                    memcpy(&val, ent, 4);
+                    memcpy(&msg_id, ent + 4, 4);
+                    memcpy(&name_off, ent + 8, 4);
+                    WevtFieldEntry fe;
+                    fe.value = val;
+                    wevt_read_string(d, csz, name_off, fe.name);
+                    fe.desc = wevt_format_msg(msg_mod, msg_id);
+                    out.push_back(std::move(fe));
+                }
+            } else if (field_type == 2 /* CHAN */) {
+                if (cnt > (esz - 12) / 16) cnt = (esz - 12) / 16;
+                for (ULONG k = 0; k < cnt; k++) {
+                    const BYTE *ent = d + eoff + 12 + k * 16;
+                    ULONG name_off = 0, val = 0, msg_id = 0xFFFFFFFFu;
+                    memcpy(&name_off, ent + 4, 4);
+                    memcpy(&val, ent + 8, 4);
+                    memcpy(&msg_id, ent + 12, 4);
+                    WevtFieldEntry fe;
+                    fe.value = val;
+                    wevt_read_string(d, csz, name_off, fe.name);
+                    fe.desc = wevt_format_msg(msg_mod, msg_id);
+                    out.push_back(std::move(fe));
+                }
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+static bool wevt_read_reg_path(HANDLE hkey, const char16_t *val_name, std::u16string &out)
+{
+    out.clear();
+    using reg_q_t = LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
+    auto pQuery = (reg_q_t)tt_builtin_lookup("advapi32", "RegQueryValueExW");
+    if (!pQuery) return false;
+    DWORD type = 0, cb = 0;
+    if (pQuery(hkey, (const WCHAR *)val_name, nullptr, &type, nullptr, &cb) != 0 ||
+        (type != 1u /* REG_SZ */ && type != 2u /* REG_EXPAND_SZ */) || cb < sizeof(WCHAR))
+        return false;
+    std::vector<BYTE> buf(cb + sizeof(WCHAR), 0);
+    DWORD cb2 = cb;
+    if (pQuery(hkey, (const WCHAR *)val_name, nullptr, &type, buf.data(), &cb2) != 0)
+        return false;
+    std::u16string raw((const char16_t *)buf.data(), cb2 / sizeof(WCHAR));
+    while (!raw.empty() && raw.back() == 0) raw.pop_back();
+    if (raw.empty()) return false;
+    if (type == 2u /* REG_EXPAND_SZ */) {
+        using exp_t = DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD);
+        if (auto pExp = (exp_t)tt_builtin_lookup("kernel32", "ExpandEnvironmentStringsW")) {
+            DWORD need = pExp((const WCHAR *)raw.c_str(), nullptr, 0);
+            if (need > 0) {
+                std::u16string exp(need, 0);
+                DWORD got = pExp((const WCHAR *)raw.c_str(), (WCHAR *)exp.data(), need);
+                if (got > 0 && got <= need) {
+                    exp.resize(got);
+                    while (!exp.empty() && exp.back() == 0) exp.pop_back();
+                    out = std::move(exp);
+                    return !out.empty();
+                }
+            }
+        }
+    }
+    out = std::move(raw);
+    return true;
+}
+
+static bool wevt_publisher_reg_paths(const GUID &guid, std::u16string &res_path, std::u16string &msg_path)
+{
+    res_path.clear();
+    msg_path.clear();
+    using reg_open_t  = LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
+    using reg_close_t = LONG (WINAPI *)(HANDLE);
+    auto pOpen  = (reg_open_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
+    auto pClose = (reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    if (!pOpen || !pClose) return false;
+    std::u16string key_path = u"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WINEVT\\Publishers\\" +
+                              tt_utf8_to_u16(tt_guid_format_a(guid, true, true));
+    HANDLE hkey = nullptr;
+    if (pOpen((HANDLE)(uintptr_t)0x80000002u /* HKEY_LOCAL_MACHINE */, (const WCHAR *)key_path.c_str(),
+              0, 0x20019u /* KEY_READ */, &hkey) != 0 || !hkey)
+        return false;
+    wevt_read_reg_path(hkey, u"ResourceFileName", res_path);
+    wevt_read_reg_path(hkey, u"MessageFileName", msg_path);
+    pClose(hkey);
+    return true;
+}
+
+static bool tdh_collect_provider_fields(const GUID &guid, ULONG field_type, std::vector<WevtFieldEntry> &out)
+{
+    out.clear();
+    /* 1. Check manifests loaded via TdhLoadManifestFromMemory (O(1) refcount snapshot under lock) */
+    std::vector<ManifestBlob *> blobs;
+    {
+        tt::ScopedLock lock(tdh_lock);
+        if (tt::try_vec_grow(blobs, mem_manifest_blobs.size())) {
+            for (const auto &kv : mem_manifest_blobs) {
+                kv.second->addref();
+                blobs.push_back(kv.second);
+            }
+        }
+    }
+    bool found_mem = false;
+    for (ManifestBlob *b : blobs) {
+        if (!found_mem && wevt_parse_provider_fields(b->data.data(), (ULONG)b->data.size(), guid, field_type, nullptr, out))
+            found_mem = true;
+        b->release();
+    }
+    if (found_mem) return true;
+
+    /* 2. Check HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\WINEVT\Publishers\{guid} ResourceFileName */
+    std::u16string res_path, msg_path;
+    if (!wevt_publisher_reg_paths(guid, res_path, msg_path)) return false;
+    if (res_path.empty()) return true;
+
+    using load_ex_t  = HMODULE (WINAPI *)(const WCHAR *, HANDLE, DWORD);
+    using free_lib_t = BOOL (WINAPI *)(HMODULE);
+    using find_res_t = HANDLE (WINAPI *)(HMODULE, const WCHAR *, const WCHAR *);
+    using load_res_t = HANDLE (WINAPI *)(HMODULE, HANDLE);
+    using lock_res_t = void *(WINAPI *)(HANDLE);
+    using size_res_t = DWORD (WINAPI *)(HMODULE, HANDLE);
+    auto pLoadEx  = (load_ex_t)tt_builtin_lookup("kernel32", "LoadLibraryExW");
+    auto pFreeLib = (free_lib_t)tt_builtin_lookup("kernel32", "FreeLibrary");
+    auto pFindRes = (find_res_t)tt_builtin_lookup("kernel32", "FindResourceW");
+    auto pLoadRes = (load_res_t)tt_builtin_lookup("kernel32", "LoadResource");
+    auto pLockRes = (lock_res_t)tt_builtin_lookup("kernel32", "LockResource");
+    auto pSizeRes = (size_res_t)tt_builtin_lookup("kernel32", "SizeofResource");
+    if (!pLoadEx || !pFreeLib || !pFindRes || !pLoadRes || !pLockRes || !pSizeRes) return true;
+
+    HMODULE hres = pLoadEx((const WCHAR *)res_path.c_str(), nullptr, 0x00000022u /* LOAD_LIBRARY_AS_DATAFILE | IMAGE_RESOURCE */);
+    if (!hres) hres = pLoadEx((const WCHAR *)res_path.c_str(), nullptr, 0x00000002u /* LOAD_LIBRARY_AS_DATAFILE */);
+    if (!hres) return true;
+
+    HMODULE hmsg = nullptr;
+    if (!msg_path.empty() && msg_path != res_path)
+        hmsg = pLoadEx((const WCHAR *)msg_path.c_str(), nullptr, 0x00000002u);
+
+    static const char16_t kWevtType[] = u"WEVT_TEMPLATE";
+    HANDLE hrsrc = pFindRes(hres, (const WCHAR *)(uintptr_t)1, (const WCHAR *)kWevtType);
+    if (hrsrc) {
+        DWORD rsz = pSizeRes(hres, hrsrc);
+        HANDLE hglob = pLoadRes(hres, hrsrc);
+        const BYTE *rdata = hglob ? (const BYTE *)pLockRes(hglob) : nullptr;
+        if (rdata && rsz >= 16)
+            wevt_parse_provider_fields(rdata, rsz, guid, field_type, hmsg ? hmsg : hres, out);
+    }
+    if (hmsg) pFreeLib(hmsg);
+    pFreeLib(hres);
+    return true;
+}
+
+static ULONG write_field_infoarray(ULONG field_type, const std::vector<WevtFieldEntry> &fields,
+                                   tdh_provider_field_infoarray *buf, ULONG sz, ULONG *buf_size)
+{
+    size_t hdr = offsetof(tdh_provider_field_infoarray, FieldInfoArray);
+    size_t arr_sz = 0, str_sz = 0;
+    if (!tt::checked_mul(fields.size(), sizeof(tdh_provider_field_info), &arr_sz))
+        return ERROR_OUTOFMEMORY;
+    for (const auto &f : fields) {
+        if (!f.name.empty()) {
+            size_t nb = 0;
+            if (!tt::checked_mul(f.name.size() + 1, sizeof(WCHAR), &nb) || !tt::checked_add(str_sz, nb, &str_sz))
+                return ERROR_OUTOFMEMORY;
+        }
+        if (!f.desc.empty()) {
+            size_t db = 0;
+            if (!tt::checked_mul(f.desc.size() + 1, sizeof(WCHAR), &db) || !tt::checked_add(str_sz, db, &str_sz))
+                return ERROR_OUTOFMEMORY;
+        }
+    }
+    size_t total_sz = 0;
+    if (!tt::checked_add(hdr, arr_sz, &total_sz) || !tt::checked_add(total_sz, str_sz, &total_sz) || total_sz > UINT32_MAX)
+        return ERROR_OUTOFMEMORY;
+    ULONG need = (ULONG)total_sz;
+    if (!buf || sz < need) {
+        *buf_size = need;
+        return ERROR_INSUFFICIENT_BUFFER;
+    }
+    BYTE *base = (BYTE *)buf;
+    ULONG n = (ULONG)fields.size();
+    memcpy(base, &n, 4);
+    memcpy(base + 4, &field_type, 4);
+    size_t str_off = hdr + arr_sz;
+    for (size_t i = 0; i < fields.size(); i++) {
+        tdh_provider_field_info fi{};
+        fi.Value = fields[i].value;
+        if (!fields[i].name.empty()) {
+            fi.NameOffset = (ULONG)str_off;
+            size_t nb = (fields[i].name.size() + 1) * sizeof(WCHAR);
+            memcpy(base + str_off, fields[i].name.c_str(), nb);
+            str_off += nb;
+        }
+        if (!fields[i].desc.empty()) {
+            fi.DescriptionOffset = (ULONG)str_off;
+            size_t db = (fields[i].desc.size() + 1) * sizeof(WCHAR);
+            memcpy(base + str_off, fields[i].desc.c_str(), db);
+            str_off += db;
+        }
+        memcpy(base + hdr + i * sizeof(fi), &fi, sizeof(fi));
+    }
+    return ERROR_SUCCESS;   /* *buf_size stays the caller's (Win11) */
+}
 
 struct SavedPredicate {
     std::string field;
@@ -359,6 +663,28 @@ static bool tdh_find_provider(const GUID &guid, tt_etw_provider_info *out)
             return true;
         }
     }
+    {
+        tt::ScopedLock lock(tdh_lock);
+        for (const auto &kv : mem_manifest_blobs) {
+            const auto &b = kv.second->data;
+            if (b.size() < 16 || memcmp(b.data(), "CRIM", 4) != 0) continue;
+            ULONG csz = 0, n = 0;
+            memcpy(&csz, b.data() + 4, 4);
+            memcpy(&n, b.data() + 12, 4);
+            if (csz < 16 || csz > b.size() || n > (csz - 16) / 20) continue;
+            for (ULONG i = 0; i < n; i++) {
+                if (memcmp(b.data() + 16 + i * 20, &guid, sizeof(GUID)) == 0) {
+                    if (out) *out = { guid, tt_guid_format_a(guid, true, true), false };
+                    return true;
+                }
+            }
+        }
+    }
+    std::u16string rpath, mpath;
+    if (wevt_publisher_reg_paths(guid, rpath, mpath)) {
+        if (out) *out = { guid, tt_guid_format_a(guid, true, true), false };
+        return true;
+    }
     return false;
 }
 
@@ -450,29 +776,31 @@ static WINAPI ULONG tt_TdhEnumerateProviderFieldInformation(GUID *guid, ULONG fi
     if (!tdh_find_provider(g, nullptr)) return ERROR_NOT_FOUND;
     if (field_type >= 3) return ERROR_NOT_SUPPORTED;   /* tasks and opcodes are not enumerated (Win11) */
 
-    /* shortcut: the list is empty (no manifests of the built-in providers); their keywords, levels and channels
-     * would come from the providers' WEVT_TEMPLATE resources */
-    ULONG hdr = (ULONG)offsetof(tdh_provider_field_infoarray, FieldInfoArray);
-    if (!buf || sz < hdr) {
-        *buf_size = hdr;
-        return ERROR_INSUFFICIENT_BUFFER;
-    }
-    ULONG zero = 0;
-    memcpy((BYTE *)buf, &zero, 4);
-    memcpy((BYTE *)buf + 4, &field_type, 4);
-    return ERROR_SUCCESS;   /* *buf_size stays the caller's (Win11) */
+    std::vector<WevtFieldEntry> fields;
+    tdh_collect_provider_fields(g, field_type, fields);
+    return write_field_infoarray(field_type, fields, buf, sz, buf_size);
 }
 
 static WINAPI ULONG tt_TdhQueryProviderFieldInformation(GUID *guid, ULONGLONG field_val, ULONG field_type,
                                                         tdh_provider_field_infoarray *buf, ULONG *buf_size)
 {
-    (void)field_val;
     if (!guid || !tt_mem_readable(guid, sizeof(*guid)) || !buf_size || !tt_mem_writable(buf_size, sizeof(*buf_size)) || field_type >= 5)
         return ERROR_INVALID_PARAMETER;
     ULONG sz = 0;
     memcpy(&sz, buf_size, sizeof sz);
     if (sz && (!buf || !tt_mem_writable(buf, sz))) return ERROR_INVALID_PARAMETER;
-    return ERROR_NOT_FOUND;
+    GUID g{};
+    memcpy(&g, guid, sizeof g);
+    if (!tdh_find_provider(g, nullptr)) return ERROR_NOT_FOUND;
+
+    std::vector<WevtFieldEntry> all, matched;
+    tdh_collect_provider_fields(g, field_type, all);
+    for (auto &f : all) {
+        bool hit = (field_type == 0 /* Keyword */) ? ((f.value & field_val) != 0 || f.value == field_val) : (f.value == field_val);
+        if (hit) matched.push_back(std::move(f));
+    }
+    if (matched.empty()) return ERROR_NOT_FOUND;
+    return write_field_infoarray(field_type, matched, buf, sz, buf_size);
 }
 
 static WINAPI ULONG tt_TdhGetEventInformation(const tdh_event_record *ev, ULONG ctx_cnt, const tdh_context *ctx,
@@ -959,6 +1287,12 @@ static WINAPI ULONG tt_TdhLoadManifestFromMemory(const void *data, ULONG cb)
     tt::ScopedLock lock(tdh_lock);
     for (const std::string &existing : loaded_manifests)
         if (existing == key) return ERROR_SUCCESS;
+    ManifestBlob *mb = new (std::nothrow) ManifestBlob();
+    if (!mb) return ERROR_OUTOFMEMORY;
+    if (!tt::try_vec_grow(mb->data, cb)) { mb->release(); return ERROR_OUTOFMEMORY; }
+    mb->data.resize(cb);
+    memcpy(mb->data.data(), data, cb);
+    mem_manifest_blobs[key] = mb;
     loaded_manifests.push_back(std::move(key));
     return ERROR_SUCCESS;
 }
@@ -970,10 +1304,19 @@ static WINAPI ULONG tt_TdhUnloadManifestFromMemory(const void *data, ULONG cb)
     std::string key;
     if (!memory_manifest_key(data, cb, key)) return ERROR_INVALID_PARAMETER;
     if (cb >= 4 && !memcmp(data, "CRIM", 4) && !crim_valid((const BYTE *)data, cb)) return 1465 /* ERROR_XML_PARSE_ERROR */;
-    tt::ScopedLock lock(tdh_lock);
-    for (auto it = loaded_manifests.begin(); it != loaded_manifests.end(); ++it) {
-        if (*it == key) { loaded_manifests.erase(it); break; }
+    ManifestBlob *drop = nullptr;
+    {
+        tt::ScopedLock lock(tdh_lock);
+        auto mit = mem_manifest_blobs.find(key);
+        if (mit != mem_manifest_blobs.end()) {
+            drop = mit->second;
+            mem_manifest_blobs.erase(mit);
+        }
+        for (auto it = loaded_manifests.begin(); it != loaded_manifests.end(); ++it) {
+            if (*it == key) { loaded_manifests.erase(it); break; }
+        }
     }
+    if (drop) drop->release();
     return ERROR_SUCCESS;
 }
 

@@ -1840,6 +1840,46 @@ static WINAPI BOOL tt_CryptUIWizCertRequest(DWORD dwFlags, HWND hwndParent, cons
     return FALSE;
 }
 
+struct NoDsCertReq {
+    DWORD status = 2u; /* CRYPTUI_WIZ_CERT_REQUEST_STATUS_REQUEST_CREATED */
+};
+struct NoDsTracker {
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    std::unordered_map<void *, NoDsCertReq *> live;
+};
+static NoDsTracker &nods_tracker() { static NoDsTracker t; return t; }
+
+static const cr::CERT_CONTEXT *create_local_self_signed_cert(const WCHAR *friendly_cn)
+{
+    using str_to_name_t = BOOL (WINAPI *)(DWORD, const WCHAR *, DWORD, void *, BYTE *, DWORD *, const WCHAR **);
+    using self_sign_t   = const cr::CERT_CONTEXT *(WINAPI *)(ULONG_PTR, cr::BLOB *, DWORD, void *, void *, void *, void *, void *);
+    auto pStrToName = c32_fn<str_to_name_t>("CertStrToNameW");
+    auto pSelfSign  = c32_fn<self_sign_t>("CertCreateSelfSignCertificate");
+    if (!pStrToName || !pSelfSign) return nullptr;
+
+    static const char16_t kDefaultDn[] = u"CN=Titania Local Enroll";
+    std::u16string dn = u"CN=";
+    if (friendly_cn) {
+        size_t len = 0;
+        if (tt_safe_cwcsnlen(friendly_cn, 256, &len) && len > 0)
+            dn.append((const char16_t *)friendly_cn, len);
+    }
+    if (dn.size() == 3) dn = kDefaultDn;
+
+    DWORD cb = 0;
+    if (!pStrToName(X509_ASN_ENCODING_, (const WCHAR *)dn.c_str(), 3u /* CERT_X500_NAME_STR */, nullptr, nullptr, &cb, nullptr) || !cb) {
+        dn = kDefaultDn;
+        cb = 0;
+        if (!pStrToName(X509_ASN_ENCODING_, (const WCHAR *)dn.c_str(), 3u, nullptr, nullptr, &cb, nullptr) || !cb)
+            return nullptr;
+    }
+    std::vector<BYTE> encoded(cb);
+    if (!pStrToName(X509_ASN_ENCODING_, (const WCHAR *)dn.c_str(), 3u, nullptr, encoded.data(), &cb, nullptr))
+        return nullptr;
+    cr::BLOB subj{ cb, encoded.data() };
+    return pSelfSign(0, &subj, 0, nullptr, nullptr, nullptr, nullptr, nullptr);
+}
+
 static WINAPI BOOL tt_CryptUIWizCreateCertRequestNoDS(DWORD dwFlags, const void *pCertRequestInfo, void **ppRequestContext)
 {
     (void)dwFlags;
@@ -1852,8 +1892,24 @@ static WINAPI BOOL tt_CryptUIWizCreateCertRequestNoDS(DWORD dwFlags, const void 
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    tt_set_last_error(ERROR_NOT_SUPPORTED);
-    return FALSE;
+    DWORD sz = 0;
+    memcpy(&sz, pCertRequestInfo, sizeof(sz));
+    if (sz < sizeof(DWORD)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    auto *ctx = new (std::nothrow) NoDsCertReq();
+    if (!ctx) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    {
+        auto &tr = nods_tracker();
+        tt::ScopedLock lk(tr.mu);
+        tr.live[ctx] = ctx;
+    }
+    *ppRequestContext = ctx;
+    return TRUE;
 }
 
 static WINAPI BOOL tt_CryptUIWizFreeCertRequestNoDS(void *pRequestContext)
@@ -1862,6 +1918,17 @@ static WINAPI BOOL tt_CryptUIWizFreeCertRequestNoDS(void *pRequestContext)
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
+    NoDsCertReq *ctx = nullptr;
+    {
+        auto &tr = nods_tracker();
+        tt::ScopedLock lk(tr.mu);
+        auto it = tr.live.find(pRequestContext);
+        if (it != tr.live.end()) {
+            ctx = it->second;
+            tr.live.erase(it);
+        }
+    }
+    delete ctx;
     return TRUE;
 }
 
@@ -1871,9 +1938,24 @@ static WINAPI BOOL tt_CryptUIWizQueryCertRequestNoDS(void *pRequestContext, DWOR
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    *pdwStatus = 0;
-    tt_set_last_error(ERROR_NOT_SUPPORTED);
-    return FALSE;
+    DWORD st = 0;
+    bool found = false;
+    {
+        auto &tr = nods_tracker();
+        tt::ScopedLock lk(tr.mu);
+        auto it = tr.live.find(pRequestContext);
+        if (it != tr.live.end()) {
+            st = it->second->status;
+            found = true;
+        }
+    }
+    if (!found) {
+        *pdwStatus = 0;
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    *pdwStatus = st;
+    return TRUE;
 }
 
 static WINAPI BOOL tt_CryptUIWizSubmitCertRequestNoDS(void *pRequestContext, DWORD *pdwStatus, const void **ppCertContext)
@@ -1896,8 +1978,34 @@ static WINAPI BOOL tt_CryptUIWizSubmitCertRequestNoDS(void *pRequestContext, DWO
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    tt_set_last_error(ERROR_NOT_SUPPORTED);
-    return FALSE;
+    bool found = false;
+    {
+        auto &tr = nods_tracker();
+        tt::ScopedLock lk(tr.mu);
+        found = tr.live.find(pRequestContext) != tr.live.end();
+    }
+    if (!found) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    const cr::CERT_CONTEXT *cert = create_local_self_signed_cert(nullptr);
+    if (!cert) {
+        tt_set_last_error(ERROR_NOT_SUPPORTED);
+        return FALSE;
+    }
+    {
+        auto &tr = nods_tracker();
+        tt::ScopedLock lk(tr.mu);
+        auto it = tr.live.find(pRequestContext);
+        if (it != tr.live.end()) it->second->status = 1u; /* CRYPTUI_WIZ_CERT_REQUEST_STATUS_SUCCEEDED */
+    }
+    if (pdwStatus) *pdwStatus = 1u;
+    if (ppCertContext) {
+        *ppCertContext = cert;
+    } else if (auto pFree = c32_fn<BOOL (WINAPI *)(const cr::CERT_CONTEXT *)>("CertFreeCertificateContext")) {
+        pFree(cert);
+    }
+    return TRUE;
 }
 
 static WINAPI LONG tt_EnrollmentCOMObjectFactory_getInstance(const void *rclsid, const void *riid, void **ppv)
@@ -1937,12 +2045,77 @@ static WINAPI LONG tt_LocalEnroll(DWORD dwFlags, const WCHAR *pRequestString, vo
 {
     (void)dwFlags; (void)pRequestString; (void)pReserved; (void)fKeyService; (void)dwPurpose;
     (void)fConfirmation; (void)hwndParent; (void)pwszConfirmTitle; (void)idsConfirmTitle;
-    (void)pwszCALocation; (void)pwszCAName; (void)pCertBlob; (void)pHashBlob; (void)pStoreBlob;
-    (void)pExtBlob; (void)pAttrBlob; (void)pwszFriendlyName; (void)pwszDescription;
-    (void)pwszUsageOID; (void)pwszCertType; (void)pKeyProvInfo; (void)dwKeySpec;
-    (void)dwGenKeyFlags; (void)pCryptProv; (void)pwszStoreName; (void)pStore;
-    (void)pCertContext; (void)pRequestId;
-    return (LONG)0x80004001u; /* E_NOTIMPL */
+    (void)pwszCALocation; (void)pwszCAName; (void)pStoreBlob; (void)pExtBlob; (void)pAttrBlob;
+    (void)pwszDescription; (void)pwszUsageOID; (void)pwszCertType; (void)pKeyProvInfo;
+    (void)dwKeySpec; (void)dwGenKeyFlags; (void)pCryptProv; (void)pwszStoreName;
+
+    if (pCertBlob && !tt_mem_writable(pCertBlob, sizeof(cr::BLOB))) return (LONG)E_INVALIDARG_U32_;
+    if (pHashBlob && !tt_mem_writable(pHashBlob, sizeof(cr::BLOB))) return (LONG)E_INVALIDARG_U32_;
+    if (pCertContext && !tt_mem_writable(pCertContext, sizeof(const cr::CERT_CONTEXT *))) return (LONG)E_INVALIDARG_U32_;
+    if (pRequestId && !tt_mem_writable(pRequestId, sizeof(DWORD))) return (LONG)E_INVALIDARG_U32_;
+    const cr::BLOB empty_blob{ 0, nullptr };
+    const cr::CERT_CONTEXT *null_cert = nullptr;
+    const DWORD zero_rid = 0;
+    if (pCertBlob) memcpy(pCertBlob, &empty_blob, sizeof(empty_blob));
+    if (pHashBlob) memcpy(pHashBlob, &empty_blob, sizeof(empty_blob));
+    if (pCertContext) memcpy(pCertContext, &null_cert, sizeof(null_cert));
+    if (pRequestId) memcpy(pRequestId, &zero_rid, sizeof(zero_rid));
+
+    const cr::CERT_CONTEXT *cert = create_local_self_signed_cert(pwszFriendlyName);
+    if (!cert) return (LONG)0x80070032u; /* HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED) */
+
+    auto pFreeCert = c32_fn<BOOL (WINAPI *)(const cr::CERT_CONTEXT *)>("CertFreeCertificateContext");
+    auto pAddCert  = c32_fn<BOOL (WINAPI *)(void *, const cr::CERT_CONTEXT *, DWORD, const cr::CERT_CONTEXT **)>("CertAddCertificateContextToStore");
+    auto pGetProp  = c32_fn<BOOL (WINAPI *)(const cr::CERT_CONTEXT *, DWORD, void *, DWORD *)>("CertGetCertificateContextProperty");
+
+    BYTE *der = nullptr;
+    if (pCertBlob) {
+        der = (BYTE *)tt_LocalAlloc(0x0040u /* LPTR */, cert->cbCertEncoded);
+        if (!der) {
+            if (pFreeCert) pFreeCert(cert);
+            return (LONG)0x8007000Eu; /* E_OUTOFMEMORY */
+        }
+        memcpy(der, cert->pbCertEncoded, cert->cbCertEncoded);
+    }
+    BYTE *hb = nullptr;
+    DWORD hcb = 0;
+    if (pHashBlob && pGetProp) {
+        if (pGetProp(cert, 3u /* CERT_SHA1_HASH_PROP_ID */, nullptr, &hcb) && hcb > 0) {
+            hb = (BYTE *)tt_LocalAlloc(0x0040u /* LPTR */, hcb);
+            if (!hb) {
+                if (der) tt_LocalFree(der);
+                if (pFreeCert) pFreeCert(cert);
+                return (LONG)0x8007000Eu; /* E_OUTOFMEMORY */
+            }
+            if (!pGetProp(cert, 3u, hb, &hcb)) {
+                tt_LocalFree(hb);
+                if (der) tt_LocalFree(der);
+                if (pFreeCert) pFreeCert(cert);
+                return (LONG)0x80004005u; /* E_FAIL */
+            }
+        }
+    }
+
+    if (pStore && pAddCert)
+        pAddCert(pStore, cert, CERT_ADD_REPLACE_EXISTING_, nullptr);
+    if (pCertBlob && der) {
+        cr::BLOB b{ cert->cbCertEncoded, der };
+        memcpy(pCertBlob, &b, sizeof(b));
+    }
+    if (pHashBlob && hb) {
+        cr::BLOB b{ hcb, hb };
+        memcpy(pHashBlob, &b, sizeof(b));
+    }
+    if (pRequestId) {
+        DWORD rid = 1;
+        memcpy(pRequestId, &rid, sizeof(rid));
+    }
+    if (pCertContext) {
+        memcpy(pCertContext, &cert, sizeof(cert));
+    } else if (pFreeCert) {
+        pFreeCert(cert);
+    }
+    return 0; /* S_OK */
 }
 
 static WINAPI LONG tt_LocalEnrollNoDS(DWORD dwFlags, const WCHAR *pRequestString, void *pReserved,

@@ -688,6 +688,31 @@ const char *app_name()
     return tt_main_module && tt_main_module->name[0] ? tt_main_module->name : "Titania";
 }
 
+void sync_endpoint_registry(bool only_if_dirty = false);
+pthread_mutex_t g_reg_sync_mu = PTHREAD_MUTEX_INITIALIZER;
+__thread bool g_reg_sync_busy;
+bool g_reg_sync_dirty;
+bool g_reg_sync_queued;
+
+void schedule_endpoint_registry_sync()
+{
+    __atomic_store_n(&g_reg_sync_dirty, true, __ATOMIC_SEQ_CST);
+    if (__atomic_exchange_n(&g_reg_sync_queued, true, __ATOMIC_SEQ_CST)) return;
+    auto job = []() {
+        for (;;) {
+            sync_endpoint_registry(true);
+            __atomic_store_n(&g_reg_sync_queued, false, __ATOMIC_SEQ_CST);
+            if (!__atomic_load_n(&g_reg_sync_dirty, __ATOMIC_SEQ_CST)) break;
+            if (__atomic_exchange_n(&g_reg_sync_queued, true, __ATOMIC_SEQ_CST)) break;
+        }
+    };
+    if (notify_post(job)) return;
+    if (tt_thread_has_teb() && notify_start() && notify_post(job)) return;
+    /* TEB-less backend thread before any notification client started notify_main: keep g_reg_sync_dirty set
+     * so the next tt_audio_ensure_mmdevices_registry() refreshes synchronously on a TEB-bearing thread. */
+    __atomic_store_n(&g_reg_sync_queued, false, __ATOMIC_SEQ_CST);
+}
+
 } // namespace
 
 /* ---- hooks called by the backends (their native threads) */
@@ -721,7 +746,9 @@ void be_device_update(int flow, const char *name, const char *desc, uint32_t ind
         __atomic_store_n(&d->state, (DWORD)DEVICE_STATE_ACTIVE, __ATOMIC_RELEASE);
         revived = true;
     }
-    d->desc = desc && *desc ? desc : name;
+    std::string new_desc = desc && *desc ? desc : name;
+    bool desc_changed = !added && be.ready && d->desc != new_desc;
+    d->desc = std::move(new_desc);
     d->index = index;
     unsigned old_rate = d->rate, old_ch = d->channels;
     DWORD old_mask = d->mask;
@@ -745,6 +772,7 @@ void be_device_update(int flow, const char *name, const char *desc, uint32_t ind
         if (be.def[flow]) { def_id = be.def[flow]->id; new_def = be.def[flow]; }
     }
     std::string id = d->id;
+    bool do_reg_sync = be.ready && (added || revived || stand_in != nullptr || desc_changed);
     pthread_mutex_unlock(&be.lock);
     bool changed = false;
     bool have_vol = volp && volp->channels > 0;
@@ -783,12 +811,13 @@ void be_device_update(int flow, const char *name, const char *desc, uint32_t ind
     if (tell) post_device_event(2, def_id, 0, flow);
     if (fmt_changed) post_device_event(3, id, 0, flow);
     if (changed && be.ready && !added) post_volume_event(d, GUID_NULL_);
+    if (do_reg_sync) schedule_endpoint_registry_sync();
 }
 
 void be_device_removed(int flow, uint32_t index)
 {
     std::string id, def_id;
-    bool tell = false;
+    bool tell = false, do_reg_sync = false;
     Device *removed_dev = nullptr, *new_def = nullptr;
     pthread_mutex_lock(&be.lock);
     for (Device *d : be.devs[flow])
@@ -799,6 +828,7 @@ void be_device_removed(int flow, uint32_t index)
             removed_dev = d;
         }
     if (!id.empty()) {
+        do_reg_sync = be.ready;
         pick_defaults_locked();
         tell = tell_default_locked(flow);
         if (be.def[flow]) { def_id = be.def[flow]->id; new_def = be.def[flow]; }
@@ -810,6 +840,7 @@ void be_device_removed(int flow, uint32_t index)
     }
     if (!id.empty()) post_device_event(1, id, DEVICE_STATE_NOTPRESENT, flow);
     if (tell) post_device_event(2, def_id, 0, flow);
+    if (do_reg_sync) schedule_endpoint_registry_sync();
 }
 
 void be_defaults(const char *sink, const char *source)
@@ -5390,11 +5421,16 @@ public:
 /* HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\{Render,Capture}\{guid}: Windows' endpoint store
  * (Audio Endpoint Builder; Wine's mmdevapi keeps it too), which programs read without IMMDeviceEnumerator. Written
  * from the endpoint list (MMDevices is shared by both registry views since Windows 10 2004); an unchanged value is not
- * rewritten (each process start would grow the registry log otherwise). Once per process, before its first enumerator
- * or its first open of an MMDevices key (tt_audio_ensure_mmdevices_registry).
- * shortcut: later state changes are not mirrored; upgrade: post a notification-thread job from be_device_update. */
-void sync_endpoint_registry()
+ * rewritten (each process start would grow the registry log otherwise). Refreshed on startup and via notification-thread
+ * jobs posted from be_device_update / be_device_removed on hotplug and state changes. */
+void sync_endpoint_registry(bool only_if_dirty)
 {
+    if (g_reg_sync_busy) return;
+    tt::ScopedLock reg_lk(g_reg_sync_mu);
+    if (only_if_dirty && !__atomic_load_n(&g_reg_sync_dirty, __ATOMIC_SEQ_CST)) return;
+    __atomic_store_n(&g_reg_sync_dirty, false, __ATOMIC_SEQ_CST);
+    struct BusyGuard { bool &b; ~BusyGuard() { b = false; } } bg{ g_reg_sync_busy };
+    g_reg_sync_busy = true;
     tt_reg_system reg_sys_;   /* the Audio Endpoint Builder's own store, also for a filtered token (titania.h) */
     typedef LONG (WINAPI *create_t)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *);
     typedef LONG (WINAPI *query_t)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
@@ -5622,16 +5658,19 @@ HRESULT create_enumerator(const GUID &iid, void **out)
 bool tt_audio_ensure_mmdevices_registry()
 {
     static bool done;
-    static __thread bool busy;
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-    if (__atomic_load_n(&done, __ATOMIC_ACQUIRE)) return true;
-    if (busy) return false;
+    if (g_reg_sync_busy) return false;
+    if (__atomic_load_n(&done, __ATOMIC_ACQUIRE)) {
+        if (__atomic_load_n(&g_reg_sync_dirty, __ATOMIC_SEQ_CST))
+            sync_endpoint_registry(true);
+        return true;
+    }
     pthread_mutex_lock(&mu);
     if (!done) {
-        busy = true;
+        g_reg_sync_busy = true;
         backend_init();
-        sync_endpoint_registry();
-        busy = false;
+        g_reg_sync_busy = false;
+        sync_endpoint_registry(false);
         __atomic_store_n(&done, true, __ATOMIC_RELEASE);
     }
     pthread_mutex_unlock(&mu);

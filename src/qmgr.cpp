@@ -2282,12 +2282,28 @@ static TransferError transfer_http(Transfer &t, FileData &f, const std::u16strin
         has_tmp = !f.tmp.empty();
     }
     const bool ranged = !ranges.empty();
-    /* a part from before goes on where it ended if the server still has the same file.
-     * shortcut: a file of ranges starts again; go on inside the range when large ones are seen */
+    /* resume both whole-file and ranged downloads from the saved offset when the server still has the same resource */
     const bool strong = !cur_etag.empty() && cur_etag[0] == u'"';
-    bool resume = !ranged && has_tmp && done && done < cur_total && (strong || !cur_date.empty());
+    bool resume = has_tmp && done && (cur_total == BG_SIZE_UNKNOWN_ || done < cur_total) && (strong || !cur_date.empty());
+    size_t i = 0;
+    uint64_t range_off = 0;
+    if (ranged && resume) {
+        uint64_t acc = 0;
+        bool found = false;
+        for (size_t k = 0; k < ranges.size(); k++) {
+            if (ranges[k].Length == BG_LENGTH_TO_EOF_ || done - acc < ranges[k].Length) {
+                i = k;
+                range_off = done - acc;
+                found = true;
+                break;
+            }
+            acc += ranges[k].Length;
+        }
+        if (!found) { resume = false; i = 0; range_off = 0; }
+    }
     HANDLE file = open_temp(t.job, f, local, &resume, done);
     if (file == INVALID_HANDLE_VALUE) return local_error();
+    if (!resume) { i = 0; range_off = 0; }
     struct Closer { HANDLE h; ~Closer() { api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(h); } } closer{ file };
     auto set_done = [&](uint64_t n) {
         done = n;
@@ -2296,8 +2312,12 @@ static TransferError transfer_http(Transfer &t, FileData &f, const std::u16strin
     };
     if (!set_done(resume ? done : 0)) return local_error();
 
-    for (size_t i = 0; i < (ranged ? ranges.size() : 1);) {
-        const BG_FILE_RANGE_ want = ranged ? ranges[i] : BG_FILE_RANGE_{ resume ? done : 0, BG_LENGTH_TO_EOF_ };
+    for (; i < (ranged ? ranges.size() : 1);) {
+        BG_FILE_RANGE_ want = ranged ? ranges[i] : BG_FILE_RANGE_{ resume ? done : 0, BG_LENGTH_TO_EOF_ };
+        if (ranged && resume && range_off) {
+            want.InitialOffset += range_off;
+            if (want.Length != BG_LENGTH_TO_EOF_) want.Length -= range_off;
+        }
         std::u16string extra;
         if (ranged || resume)
             extra = u"Range: bytes=" + tt_utf8_to_u16(std::to_string(want.InitialOffset)) + u"-" +
@@ -2311,17 +2331,38 @@ static TransferError transfer_http(Transfer &t, FileData &f, const std::u16strin
         uint64_t length = 0, first = 0, last = 0, total = BG_SIZE_UNKNOWN_;
         if (status == 206 && (ranged || resume)) {
             if (!content_range(r.h, &first, &last, &total)) return remote_error(BG_E_INSUFFICIENT_RANGE_SUPPORT_);
-            const bool other = etag != cur_etag || date != cur_date || total != cur_total;
-            if (resume && (other || first != done || last != total - 1)) { resume = false; if (!set_done(0)) return local_error(); continue; }
+            const bool other = etag != cur_etag || date != cur_date || (!ranged && total != cur_total);
+            if (resume && !ranged && (other || first != done || last != total - 1)) {
+                resume = false;
+                if (!set_done(0)) return local_error();
+                continue;
+            }
+            if (resume && ranged && (other || first != want.InitialOffset)) {
+                resume = false; i = 0; range_off = 0;
+                if (!set_done(0)) return local_error();
+                continue;
+            }
             if (first != want.InitialOffset) return remote_error(BG_E_INVALID_SERVER_RESPONSE_);
             uint64_t end = want.Length == BG_LENGTH_TO_EOF_ ? total == BG_SIZE_UNKNOWN_ ? last : total - 1 : first + want.Length - 1;
-            if (last != end) return remote_error(last < end ? BG_E_INVALID_RANGE_ : BG_E_INVALID_SERVER_RESPONSE_);
+            if (last != end) {
+                if (resume && ranged) {
+                    resume = false; i = 0; range_off = 0;
+                    if (!set_done(0)) return local_error();
+                    continue;
+                }
+                return remote_error(last < end ? BG_E_INVALID_RANGE_ : BG_E_INVALID_SERVER_RESPONSE_);
+            }
             length = last - first + 1;
-            if (ranged && i && (etag != cur_etag || date != cur_date)) return remote_error(BG_E_INVALID_SERVER_RESPONSE_, true);   /* a new version meanwhile: all again */
+            if (ranged && i && !resume && (etag != cur_etag || date != cur_date)) return remote_error(BG_E_INVALID_SERVER_RESPONSE_, true);   /* a new version meanwhile: all again */
+        } else if (status == 416 && resume) {
+            resume = false; i = 0; range_off = 0;
+            if (!set_done(0)) return local_error();
+            continue;
         } else if (status == 416 && ranged) {
             return remote_error(BG_E_INVALID_RANGE_);
-        } else if (status == 416 && resume) {
-            resume = false;
+        } else if (status == 200 && ranged && resume) {
+            /* If-Range did not match (resource changed): restart ranged download from scratch */
+            resume = false; i = 0; range_off = 0;
             if (!set_done(0)) return local_error();
             continue;
         } else if (status == 200 && ranged) {
@@ -2370,6 +2411,8 @@ static TransferError transfer_http(Transfer &t, FileData &f, const std::u16strin
         bits_persist_job_data(t.job);
         e = copy_body(t, f, file, r.h, length, &done, max_file_bytes);
         if (e.code != S_OK) return e;
+        resume = false;
+        range_off = 0;
         i++;
     }
     if (!api<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEndOfFile")(file)) return local_error();   /* (a longer part of an older version) */
@@ -2744,15 +2787,18 @@ static HRESULT WINAPI call_interface(void *p)
     delete pin;   /* its last Release belongs on this thread too */
     return hr;
 }
+static uint32_t second_ms();
 static void notify_end(const std::shared_ptr<JobData> &job, uint32_t run)
 {
     CallbackCall *c = new (std::nothrow) CallbackCall();
     if (!c) return;
     tt::UnwindUndo c_undo(c, [](void *x) { delete static_cast<CallbackCall *>(x); });
+    DWORD expected_state = BG_JOB_STATE_TRANSFERRED_;
     {
         tt::ScopedLock l(job->mu);
         if (job->run != run) { c_undo.end(); delete c; return; }
         const bool ok = job->state == BG_JOB_STATE_TRANSFERRED_;
+        expected_state = job->state;
         if ((job->notify_flags & BG_NOTIFY_DISABLE_) || !(job->notify_flags & (ok ? BG_NOTIFY_JOB_TRANSFERRED_ : BG_NOTIFY_JOB_ERROR_))) {
             c_undo.end(); delete c; return;
         }
@@ -2792,23 +2838,62 @@ static void notify_end(const std::shared_ptr<JobData> &job, uint32_t run)
     c_undo.end();
     delete c;
     if (prog.empty()) return;
-    struct { DWORD cb; void *p[3]; DWORD d[8]; WORD w[2]; void *q[4]; } si = {};   /* STARTUPINFOW */
-    static_assert(sizeof si == (sizeof(void *) == 8 ? 104 : 68), "STARTUPINFOW");
-    struct { HANDLE process, thread; DWORD pid, tid; } pi = {};
-    si.cb = sizeof si;
-    /* shortcut: started once; Windows starts it again after the retry delay when it returns an error and the job is still there */
-    tt_spawn_no_job = true;   /* BITS' service starts it on Windows */
-    const BOOL ok = api<BOOL (WINAPI *)(LPCWSTR, LPWSTR, void *, void *, BOOL, DWORD, void *, LPCWSTR, void *, void *)>("kernel32", "CreateProcessW")(
-            (LPCWSTR)prog.c_str(), params.empty() ? nullptr : (LPWSTR)params.data(), nullptr, nullptr, FALSE, 0x10 /* CREATE_NEW_CONSOLE: a service has none */,
-            nullptr, nullptr, &si, &pi);
-    tt_spawn_no_job = false;
-    if (!ok) {
-        TT_FIXME("BITS: the notification program of a job does not start (error %u)\n", (unsigned)tt_get_last_error());
-        return;
+
+    auto create_proc = api<BOOL (WINAPI *)(LPCWSTR, LPWSTR, void *, void *, BOOL, DWORD, void *, LPCWSTR, void *, void *)>("kernel32", "CreateProcessW");
+    auto wait_single = api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject");
+    auto get_exit    = api<BOOL (WINAPI *)(HANDLE, DWORD *)>("kernel32", "GetExitCodeProcess");
+    auto wait_addr   = api<BOOL (WINAPI *)(volatile void *, void *, SIZE_T, DWORD)>("kernel32", "WaitOnAddress");
+    auto close       = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+
+    const DWORD need_flag = (expected_state == BG_JOB_STATE_TRANSFERRED_) ? BG_NOTIFY_JOB_TRANSFERRED_ : BG_NOTIFY_JOB_ERROR_;
+    for (;;) {
+        uint64_t wait_ms = 60000;
+        {
+            tt::ScopedLock l(job->mu);
+            if (job->run != run || job->state != expected_state ||
+                (job->notify_flags & BG_NOTIFY_DISABLE_) || !(job->notify_flags & need_flag))
+                return;
+            prog = job->notify_prog;
+            params = job->notify_params;
+            if (prog.empty()) return;
+            wait_ms = std::min<uint64_t>((uint64_t)job->min_retry_delay * second_ms(), 0xFFFFFFFEu);
+        }
+        struct { DWORD cb; void *p[3]; DWORD d[8]; WORD w[2]; void *q[4]; } si = {};   /* STARTUPINFOW */
+        static_assert(sizeof si == (sizeof(void *) == 8 ? 104 : 68), "STARTUPINFOW");
+        struct { HANDLE process, thread; DWORD pid, tid; } pi = {};
+        si.cb = sizeof si;
+        std::u16string cmdline = params;
+        tt_spawn_no_job = true;   /* BITS' service starts it on Windows */
+        const BOOL ok = create_proc(
+                (LPCWSTR)prog.c_str(), cmdline.empty() ? nullptr : (LPWSTR)cmdline.data(), nullptr, nullptr, FALSE,
+                0x10 /* CREATE_NEW_CONSOLE: a service has none */, nullptr, nullptr, &si, &pi);
+        tt_spawn_no_job = false;
+        if (!ok) {
+            TT_FIXME("BITS: the notification program of a job does not start (error %u)\n", (unsigned)tt_get_last_error());
+        } else {
+            close(pi.thread);
+            bool succeeded = false;
+            for (;;) {
+                DWORD wr = wait_single(pi.process, 50);
+                if (wr != 258u /* WAIT_TIMEOUT */) {
+                    if (wr == 0 /* WAIT_OBJECT_0 */) {
+                        DWORD ec = 0;
+                        succeeded = (get_exit(pi.process, &ec) && ec == 0);
+                    }
+                    break;
+                }
+                tt::ScopedLock l(job->mu);
+                if (job->run != run || job->state != expected_state ||
+                    (job->notify_flags & BG_NOTIFY_DISABLE_) || !(job->notify_flags & need_flag)) {
+                    close(pi.process);
+                    return;
+                }
+            }
+            close(pi.process);
+            if (succeeded) return;
+        }
+        wait_addr(&job->run, &run, sizeof run, (DWORD)wait_ms);
     }
-    auto close = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
-    close(pi.process);
-    close(pi.thread);
 }
 
 /* a second of the retry and time limits; shorter for the tests */
@@ -2914,8 +2999,8 @@ static HRESULT start_job(const std::shared_ptr<JobData> &job)
         if (job->state <= BG_JOB_STATE_TRANSFERRING_) return S_OK;   /* it runs */
         const bool all = std::all_of(job->files.begin(), job->files.end(), [](const auto &f) { return f->completed; });
         if (job->state == BG_JOB_STATE_TRANSFERRED_ && all) return S_OK;
-        /* local files are copied at once, but a callback never comes inside the program's own Resume */
-        now = !job->notify_iface && std::none_of(job->files.begin(), job->files.end(), [](const auto &f) { return !f->completed && is_http(f->remote_url); });
+        /* local files are copied at once, but a callback or notify command never runs synchronously inside Resume */
+        now = !job->notify_iface && job->notify_prog.empty() && std::none_of(job->files.begin(), job->files.end(), [](const auto &f) { return !f->completed && is_http(f->remote_url); });
         before = job->state;
         job->state = BG_JOB_STATE_QUEUED_;
         job->used_100ns = 0;

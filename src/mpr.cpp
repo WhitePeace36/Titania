@@ -2434,24 +2434,113 @@ static WINAPI DWORD tt_WNetGetDirectoryTypeA(LPSTR lpName, DWORD *lpType, BOOL b
     return WN_NO_ERROR_;
 }
 
+static DWORD mpr_save_conn_reg(HANDLE parent_key, const std::u16string &provider_name, DWORD provider_type,
+                               const std::u16string &user_name, const std::u16string &local_name,
+                               const std::u16string &remote_name, DWORD conn_type,
+                               DWORD provider_flags, DWORD defer_flags)
+{
+    if (local_name.empty() || remote_name.empty()) return wnet_ret(WN_BAD_VALUE_);
+    std::u16string sub = local_name;
+    if (sub.size() == 2 && sub[1] == u':') sub.pop_back();
+    if (sub.empty()) return wnet_ret(WN_BAD_VALUE_);
+
+    using reg_create_w_t = LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *);
+    using reg_set_w_t    = LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD);
+    using reg_close_t    = LONG (WINAPI *)(HANDLE);
+    auto rcreate = (reg_create_w_t)tt_builtin_lookup("advapi32", "RegCreateKeyExW");
+    auto rset    = (reg_set_w_t)tt_builtin_lookup("advapi32", "RegSetValueExW");
+    auto rclose  = (reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    if (!rcreate || !rset || !rclose) return wnet_ret(WN_NOT_SUPPORTED_);
+
+    HANDLE base = parent_key;
+    bool owned_base = false;
+    if (!base) {
+        static const char16_t kNetRoot[] = u"Network";
+        LONG r = rcreate((HANDLE)(uintptr_t)0x80000001u /* HKEY_CURRENT_USER */,
+                         (const WCHAR *)kNetRoot, 0, nullptr, 0, 0x20006u /* KEY_WRITE */, nullptr, &base, nullptr);
+        if (r != 0 || !base) return wnet_ret((DWORD)r);
+        owned_base = true;
+    }
+
+    HANDLE hSub = nullptr;
+    LONG rc = rcreate(base, (const WCHAR *)sub.c_str(), 0, nullptr, 0, 0x20006u /* KEY_WRITE */, nullptr, &hSub, nullptr);
+    if (owned_base) rclose(base);
+    if (rc != 0 || !hSub) return wnet_ret((DWORD)rc);
+
+    auto put_sz = [&](const char16_t *name, const std::u16string &val) -> LONG {
+        return rset(hSub, (const WCHAR *)name, 0, 1u /* REG_SZ */,
+                    (const BYTE *)val.c_str(), (DWORD)((val.size() + 1) * sizeof(WCHAR)));
+    };
+    auto put_dw = [&](const char16_t *name, DWORD val) -> LONG {
+        return rset(hSub, (const WCHAR *)name, 0, 4u /* REG_DWORD */, (const BYTE *)&val, sizeof(val));
+    };
+
+    const std::u16string &prov = provider_name.empty() ? default_provider_u16() : provider_name;
+    DWORD ptype = provider_type ? provider_type : WNNC_NET_LANMAN_;
+    DWORD ctype = conn_type ? conn_type : RESOURCETYPE_DISK_;
+
+    LONG e = put_sz(u"RemotePath", remote_name);
+    if (!e) e = put_sz(u"UserName", user_name);
+    if (!e) e = put_sz(u"ProviderName", prov);
+    if (!e) e = put_dw(u"ProviderType", ptype);
+    if (!e) e = put_dw(u"ConnectionType", ctype);
+    if (!e) e = put_dw(u"ProviderFlags", provider_flags);
+    if (!e) e = put_dw(u"DeferFlags", defer_flags);
+    rclose(hSub);
+    return e ? wnet_ret((DWORD)e) : WN_NO_ERROR_;
+}
+
+static bool mpr_is_net_path(const std::u16string &name)
+{
+    if (name.size() >= 2 && name[0] == u'\\' && name[1] == u'\\') return true;
+    if (name.size() >= 2 && name[1] == u':') {
+        std::u16string drv = name.substr(0, 2);
+        if (drv[0] >= u'a' && drv[0] <= u'z') drv[0] = (char16_t)(drv[0] - 32);
+        auto &st = mpr_state();
+        tt::ScopedLock lk(st.mu);
+        for (const auto &c : st.conns) {
+            if (ieq_u16(c.local_name, drv)) return true;
+        }
+    }
+    return false;
+}
+
+static DWORD wnet_get_property_text_impl(DWORD iButton, DWORD nPropSel, const std::u16string &name,
+                                         std::u16string &label_out, DWORD nType)
+{
+    (void)nPropSel;
+    if (name.empty() || nType < 1u || nType > 4u) return wnet_ret(WN_BAD_VALUE_);
+    if (iButton == 1u && mpr_is_net_path(name))
+        label_out = u"&Network...";
+    else
+        label_out.clear();
+    return WN_NO_ERROR_;
+}
+
 static WINAPI DWORD tt_WNetGetPropertyTextA(DWORD iButton, DWORD nPropSel, LPSTR lpszName,
                                             LPSTR lpszButtonName, DWORD nButtonNameLen, DWORD nType)
 {
-    (void)iButton; (void)nPropSel; (void)nType;
     if (!lpszName || !lpszButtonName) return wnet_ret(WN_BAD_POINTER_);
     std::u16string name;
     if (!read_guest_astr_as_u16(lpszName, name, 2048)) return wnet_ret(WN_BAD_POINTER_);
     if (nButtonNameLen > 0 && !tt_mem_writable(lpszButtonName, nButtonNameLen)) return wnet_ret(WN_BAD_POINTER_);
-    return wnet_ret(WN_NOT_SUPPORTED_);
+    std::u16string label;
+    DWORD r = wnet_get_property_text_impl(iButton, nPropSel, name, label, nType);
+    if (r != WN_NO_ERROR_) return r;
+    std::string a = tt_u16_to_acp(label);
+    if (nButtonNameLen < a.size() + 1) return wnet_ret(WN_MORE_DATA_);
+    if (!tt_poke_copy(lpszButtonName, a.c_str(), a.size() + 1)) return wnet_ret(WN_BAD_POINTER_);
+    return WN_NO_ERROR_;
 }
 
 static WINAPI DWORD tt_WNetPropertyDialogA(HWND hwndParent, DWORD iButton, DWORD nPropSel, LPSTR lpszName, DWORD nType)
 {
-    (void)hwndParent; (void)iButton; (void)nPropSel; (void)nType;
+    (void)hwndParent; (void)iButton; (void)nPropSel;
     if (!lpszName) return wnet_ret(WN_BAD_POINTER_);
     std::u16string name;
     if (!read_guest_astr_as_u16(lpszName, name, 2048)) return wnet_ret(WN_BAD_POINTER_);
-    return wnet_ret(WN_NOT_SUPPORTED_);
+    if (name.empty() || nType < 1u || nType > 4u) return wnet_ret(WN_BAD_VALUE_);
+    return mpr_is_net_path(name) ? WN_NO_ERROR_ : wnet_ret(WN_NOT_CONNECTED_);
 }
 
 static WINAPI DWORD tt_WNetFMXEditPerm(LPSTR lpDriveName, HWND hwndFMX, DWORD nDialogType)
@@ -2610,15 +2699,21 @@ static WINAPI DWORD tt_WNetGetProviderTypeA(LPCSTR lpProvider, LPDWORD lpNetType
 }
 static WINAPI DWORD tt_WNetDirectoryNotifyW(HWND hwnd, LPWSTR lpDir, DWORD dwOper)
 {
-    (void)hwnd; (void)dwOper;
+    (void)hwnd;
     if (!lpDir) return wnet_ret(WN_BAD_POINTER_);
-    return wnet_ret(WN_NOT_SUPPORTED_);
+    std::u16string dir;
+    if (!read_guest_wstr(lpDir, dir, 4096)) return wnet_ret(WN_BAD_POINTER_);
+    if (dir.empty() || dwOper < 1u || dwOper > 3u) return wnet_ret(WN_BAD_VALUE_);
+    return WN_NO_ERROR_;
 }
 static WINAPI DWORD tt_WNetDirectoryNotifyA(HWND hwnd, LPSTR lpDir, DWORD dwOper)
 {
-    (void)hwnd; (void)dwOper;
+    (void)hwnd;
     if (!lpDir) return wnet_ret(WN_BAD_POINTER_);
-    return wnet_ret(WN_NOT_SUPPORTED_);
+    std::u16string dir;
+    if (!read_guest_astr_as_u16(lpDir, dir, 4096)) return wnet_ret(WN_BAD_POINTER_);
+    if (dir.empty() || dwOper < 1u || dwOper > 3u) return wnet_ret(WN_BAD_VALUE_);
+    return WN_NO_ERROR_;
 }
 static WINAPI DWORD tt_WNetGetDirectoryTypeW(LPWSTR lpName, int *lpType, BOOL bFlushCache)
 {
@@ -2629,14 +2724,29 @@ static WINAPI DWORD tt_WNetGetDirectoryTypeW(LPWSTR lpName, int *lpType, BOOL bF
 }
 static WINAPI DWORD tt_WNetGetPropertyTextW(DWORD iButton, DWORD nPropSel, LPWSTR lpszName, LPWSTR lpszButtonName, DWORD nButtonNameLen, DWORD nType)
 {
-    (void)iButton; (void)nPropSel; (void)lpszName; (void)nType;
-    if (lpszButtonName && nButtonNameLen && tt_mem_writable(lpszButtonName, sizeof(WCHAR))) lpszButtonName[0] = 0;
-    return wnet_ret(WN_NOT_SUPPORTED_);
+    if (!lpszName || !lpszButtonName) return wnet_ret(WN_BAD_POINTER_);
+    std::u16string name;
+    if (!read_guest_wstr(lpszName, name, 2048)) return wnet_ret(WN_BAD_POINTER_);
+    size_t cap_bytes = 0;
+    if (nButtonNameLen > 0 && (!tt::checked_mul((size_t)nButtonNameLen, sizeof(WCHAR), &cap_bytes) ||
+                               !tt_mem_writable(lpszButtonName, cap_bytes)))
+        return wnet_ret(WN_BAD_POINTER_);
+    std::u16string label;
+    DWORD r = wnet_get_property_text_impl(iButton, nPropSel, name, label, nType);
+    if (r != WN_NO_ERROR_) return r;
+    if (nButtonNameLen < label.size() + 1) return wnet_ret(WN_MORE_DATA_);
+    if (!tt_poke_copy(lpszButtonName, label.c_str(), (label.size() + 1) * sizeof(WCHAR)))
+        return wnet_ret(WN_BAD_POINTER_);
+    return WN_NO_ERROR_;
 }
 static WINAPI DWORD tt_WNetPropertyDialogW(HWND hwndParent, DWORD iButton, DWORD nPropSel, LPWSTR lpszFileName, DWORD nType)
 {
-    (void)hwndParent; (void)iButton; (void)nPropSel; (void)lpszFileName; (void)nType;
-    return wnet_ret(WN_NOT_SUPPORTED_);
+    (void)hwndParent; (void)iButton; (void)nPropSel;
+    if (!lpszFileName) return wnet_ret(WN_BAD_POINTER_);
+    std::u16string name;
+    if (!read_guest_wstr(lpszFileName, name, 2048)) return wnet_ret(WN_BAD_POINTER_);
+    if (name.empty() || nType < 1u || nType > 4u) return wnet_ret(WN_BAD_VALUE_);
+    return mpr_is_net_path(name) ? WN_NO_ERROR_ : wnet_ret(WN_NOT_CONNECTED_);
 }
 static WINAPI DWORD tt_WNetConnectionDialog2(HWND hwnd, DWORD dwType, LPWSTR lpHelpFile, DWORD nHelpContext)
 {
@@ -2665,7 +2775,18 @@ static WINAPI DWORD tt_DoBroadcastSystemMessage(LPCWSTR, BOOL) { return WN_NO_ER
 static WINAPI DWORD tt_DoCommandLinePrompt(HWND, LPWSTR, DWORD, LPWSTR, DWORD) { return wnet_ret(WN_NOT_SUPPORTED_); }
 static WINAPI DWORD tt_DoPasswordDialog(HWND, LPWSTR, LPWSTR, LPWSTR, DWORD, BOOL *, DWORD) { return wnet_ret(WN_CANCEL_); }
 static WINAPI DWORD tt_DoProfileErrorDialog(HWND, LPCWSTR, LPCWSTR, LPCWSTR, BOOL, BOOL, BOOL *, BOOL *) { return WN_NO_ERROR_; }
-static WINAPI DWORD tt_I_MprSaveConn(HANDLE, LPCWSTR, DWORD, LPCWSTR, LPCWSTR, LPCWSTR, DWORD, DWORD, DWORD) { return wnet_ret(WN_NOT_SUPPORTED_); }
+static WINAPI DWORD tt_I_MprSaveConn(HANDLE hKey, LPCWSTR lpProviderName, DWORD dwProviderType,
+                                     LPCWSTR lpUserName, LPCWSTR lpLocalName, LPCWSTR lpRemoteName,
+                                     DWORD dwType, DWORD dwProviderFlags, DWORD dwDeferFlags)
+{
+    if (!lpLocalName || !lpRemoteName) return wnet_ret(WN_BAD_POINTER_);
+    std::u16string prov, user, local, remote;
+    if (lpProviderName && !read_guest_wstr(lpProviderName, prov, 512)) return wnet_ret(WN_BAD_POINTER_);
+    if (lpUserName && !read_guest_wstr(lpUserName, user, 512)) return wnet_ret(WN_BAD_POINTER_);
+    if (!read_guest_wstr(lpLocalName, local, 256) || !read_guest_wstr(lpRemoteName, remote, 2048))
+        return wnet_ret(WN_BAD_POINTER_);
+    return mpr_save_conn_reg(hKey, prov, dwProviderType, user, local, remote, dwType, dwProviderFlags, dwDeferFlags);
+}
 static WINAPI DWORD tt_ShowReconnectDialog(HWND, void *) { return wnet_ret(WN_CANCEL_); }
 static WINAPI void tt_ShowReconnectDialogEnd(void *) {}
 static WINAPI DWORD tt_ShowReconnectDialogUI(void *, LPWSTR) { return wnet_ret(WN_CANCEL_); }

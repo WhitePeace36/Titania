@@ -17952,3 +17952,15 @@ src/p3_nobuiltin_a.cpp               ^test_stubs_p2_w4_1440\b
 src/rasapi32_pbk.cpp                 ^test_stubs_p2_w4_1440\b
 src/rasapi32.cpp                     ^test_stubs_p2_w4_1440\b
 tests/test_stubs_p2_w4_1440.c        ^test_stubs_p2_w4_1440\b
+
+src/p2_security_ext.cpp             ^test_stubs_p2_w5_1440\b
+src/winmm_wave.cpp                  ^test_stubs_p2_w5_1440\b
+src/audio.cpp                       ^test_stubs_p2_w5_1440\b
+src/qmgr.cpp                        ^test_stubs_p2_w5_1440\b
+src/tdh.cpp                         ^test_stubs_p2_w5_1440\b
+src/winscard.cpp                    ^test_stubs_p2_w5_1440\b
+src/wlanapi.cpp                     ^test_stubs_p2_w5_1440\b
+src/cryptui.cpp                     ^test_stubs_p2_w5_1440\b
+src/mpr.cpp                         ^test_stubs_p2_w5_1440\b
+src/powrprof.cpp                    ^test_stubs_p2_w5_1440\b
+tests/test_stubs_p2_w5_1440.c       ^test_stubs_p2_w5_1440\b

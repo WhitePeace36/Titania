@@ -15,8 +15,10 @@
 #include "util/poll_eintr.h"
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
+#include "util/random.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
+#include "util/wipe.h"
 #include <new>
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include <dirent.h>
@@ -156,6 +158,8 @@ enum : DWORD {
     OP_CERT_SAFE_MODE       = 14,
     OP_HOSTED_NET_CAPABLE   = 15,
     OP_MFP_CAPABLE          = 16,
+    OP_SEC_STA_INTERFACES   = 17,
+    OP_SEC_STA_SYNC_CONN    = 18,
     OP_STATISTICS           = 0x10000101,
     OP_RSSI                 = 0x10000102,
 };
@@ -184,10 +188,13 @@ enum : DWORD {
 
 enum : DWORD {
     WLAN_HOSTED_UNAVAILABLE = 0,
+    WLAN_HOSTED_IDLE        = 1,
     WLAN_HOSTED_OP_CONN     = 0,
     WLAN_HOSTED_OP_SEC      = 1,
     WLAN_HOSTED_OP_PROFILE  = 2,
     WLAN_HOSTED_OP_ENABLE   = 3,
+    WLAN_HOSTED_REASON_SUCCESS    = 0,
+    WLAN_HOSTED_REASON_BAD_PARAMS = 4,
     WLAN_HOSTED_REASON_IF_UNAVAIL = 12,
 };
 
@@ -533,6 +540,23 @@ struct WLAN_HOSTED_NETWORK_PEER_STATE_ {
     BYTE PeerMacAddress[6];
     DWORD PeerAuthState;
 };
+struct WLAN_HOSTED_NETWORK_CONNECTION_SETTINGS_ {
+    DOT11_SSID_ hostedNetworkSSID;
+    DWORD dwMaxNumberOfPeers;
+};
+static_assert(sizeof(WLAN_HOSTED_NETWORK_CONNECTION_SETTINGS_) == 40);
+
+struct WLAN_HOSTED_NETWORK_SECURITY_SETTINGS_ {
+    DWORD dot11AuthAlgo;
+    DWORD dot11CipherAlgo;
+};
+static_assert(sizeof(WLAN_HOSTED_NETWORK_SECURITY_SETTINGS_) == 8);
+
+struct WLAN_COUNTRY_OR_REGION_STRING_LIST_ {
+    DWORD dwNumberOfItems;
+    char pCountryOrRegionStringList[1][3];
+};
+
 struct WLAN_HOSTED_NETWORK_STATUS_ {
     DWORD HostedNetworkState;
     GUID IPDeviceID;
@@ -1121,9 +1145,24 @@ struct wlan_if_state_cfg {
     BOOL autoconf = TRUE;
     BOOL bg_scan = TRUE;
     BOOL media_streaming = FALSE;
+    BOOL sec_sta_sync_conn = FALSE;
+    DWORD sw_radio_override = 0; /* 0 = query host rfkill, else DOT11_RADIO_ON/OFF */
     DWORD bss_type = DOT11_BSS_INFRA;
     DWORD op_mode = 0x00000004; /* DOT11_OPERATION_MODE_EXTENSIBLE_STATION */
     std::vector<wlan_profile> profiles;
+};
+
+struct wlan_hosted_cfg {
+    BOOL enabled = FALSE;
+    bool has_conn = false;
+    bool has_sec = false;
+    bool has_key = false;
+    WLAN_HOSTED_NETWORK_CONNECTION_SETTINGS_ conn{};
+    WLAN_HOSTED_NETWORK_SECURITY_SETTINGS_ sec{ DOT11_AUTH_RSNA_PSK, DOT11_CIPHER_CCMP };
+    std::vector<BYTE> key;
+    BOOL key_is_passphrase = TRUE;
+    BOOL key_persistent = TRUE;
+    ~wlan_hosted_cfg() { tt_wipe(key); }
 };
 
 struct wlan_state {
@@ -1144,6 +1183,9 @@ struct wlan_state {
     BOOL allow_explicit = TRUE;
     DWORD block_period = 60;
     BOOL allow_vsta = FALSE;
+
+    /* Hosted network software configuration */
+    wlan_hosted_cfg hosted;
 
     /* Per-interface mutable settings & profiles */
     std::vector<wlan_if_state_cfg> cfgs;
@@ -1701,7 +1743,8 @@ static WINAPI DWORD tt_WlanQueryInterface(HANDLE hClientHandle, const GUID *pInt
     case OP_BG_SCAN_ENABLED:
     case OP_MEDIA_STREAMING:
     case OP_BSS_TYPE:
-    case OP_CURRENT_OP_MODE: {
+    case OP_CURRENT_OP_MODE:
+    case OP_SEC_STA_SYNC_CONN: {
         DWORD val = 0;
         {
             wlan_state &st = state();
@@ -1711,6 +1754,7 @@ static WINAPI DWORD tt_WlanQueryInterface(HANDLE hClientHandle, const GUID *pInt
             else if (OpCode == OP_BG_SCAN_ENABLED) val = (DWORD)c.bg_scan;
             else if (OpCode == OP_MEDIA_STREAMING) val = (DWORD)c.media_streaming;
             else if (OpCode == OP_BSS_TYPE) val = c.bss_type;
+            else if (OpCode == OP_SEC_STA_SYNC_CONN) val = (DWORD)c.sec_sta_sync_conn;
             else val = c.op_mode;
         }
         DWORD *v = (DWORD *)wlan_alloc(sizeof(DWORD));
@@ -1730,6 +1774,12 @@ static WINAPI DWORD tt_WlanQueryInterface(HANDLE hClientHandle, const GUID *pInt
         if (rs) {
             DWORD sw = DOT11_RADIO_ON, hw = DOT11_RADIO_ON;
             read_rfkill_state(snap.ifc.name, &sw, &hw);
+            {
+                wlan_state &st = state();
+                tt::ScopedLock l(st.lock);
+                DWORD ov = cfg_locked(st, snap.guid).sw_radio_override;
+                if (ov == DOT11_RADIO_ON || ov == DOT11_RADIO_OFF) sw = ov;
+            }
             rs->dwNumberOfPhys = 1;
             rs->PhyRadioState[0].dwPhyIndex = 0;
             rs->PhyRadioState[0].dot11SoftwareRadioState = sw;
@@ -1846,6 +1896,23 @@ static WINAPI DWORD tt_WlanQueryInterface(HANDLE hClientHandle, const GUID *pInt
         }
         return finish(l, (DWORD)sz, WLAN_OPCODE_VAL_QUERY_ONLY);
     }
+    case OP_SUPP_COUNTRIES: {
+        WLAN_COUNTRY_OR_REGION_STRING_LIST_ *cl =
+            (WLAN_COUNTRY_OR_REGION_STRING_LIST_ *)wlan_alloc(sizeof(WLAN_COUNTRY_OR_REGION_STRING_LIST_));
+        if (cl) {
+            cl->dwNumberOfItems = 1;
+            std::string reg = read_trimmed("/sys/module/cfg80211/parameters/ieee80211_regdom");
+            cl->pCountryOrRegionStringList[0][0] = (reg.size() >= 2 && reg[0] != '0') ? reg[0] : 'U';
+            cl->pCountryOrRegionStringList[0][1] = (reg.size() >= 2 && reg[1] != '0') ? reg[1] : 'S';
+            cl->pCountryOrRegionStringList[0][2] = ' ';
+        }
+        return finish(cl, sizeof(WLAN_COUNTRY_OR_REGION_STRING_LIST_), WLAN_OPCODE_VAL_QUERY_ONLY);
+    }
+    case OP_SEC_STA_INTERFACES: {
+        size_t sz = offsetof(WLAN_INTERFACE_INFO_LIST_, InterfaceInfo);
+        WLAN_INTERFACE_INFO_LIST_ *l = (WLAN_INTERFACE_INFO_LIST_ *)wlan_alloc(sz);
+        return finish(l, (DWORD)sz, WLAN_OPCODE_VAL_QUERY_ONLY);
+    }
     default:
         return ERR_NOT_SUPPORTED_;
     }
@@ -1860,12 +1927,25 @@ static WINAPI DWORD tt_WlanSetInterface(HANDLE hClientHandle, const GUID *pInter
     wlan_if_snap snap;
     if (!find_wlan_if(pInterfaceGuid, &snap)) return ERR_NOT_FOUND_;
 
+    if (OpCode == OP_RADIO_STATE) {
+        if (dwDataSize != sizeof(WLAN_PHY_RADIO_STATE_)) return ERR_INVALID_PARAMETER_;
+        WLAN_PHY_RADIO_STATE_ prs{};
+        if (!tt_peek_copy(&prs, pData, sizeof(prs))) return ERR_INVALID_PARAMETER_;
+        if (prs.dot11SoftwareRadioState != DOT11_RADIO_ON && prs.dot11SoftwareRadioState != DOT11_RADIO_OFF)
+            return ERR_INVALID_PARAMETER_;
+        wlan_state &st = state();
+        tt::ScopedLock l(st.lock);
+        cfg_locked(st, snap.guid).sw_radio_override = prs.dot11SoftwareRadioState;
+        return ERR_SUCCESS_;
+    }
+
     switch (OpCode) {
     case OP_AUTOCONF_ENABLED:
     case OP_BG_SCAN_ENABLED:
     case OP_MEDIA_STREAMING:
     case OP_BSS_TYPE:
     case OP_CURRENT_OP_MODE:
+    case OP_SEC_STA_SYNC_CONN:
         break;
     default:
         return ERR_NOT_SUPPORTED_;
@@ -1881,6 +1961,7 @@ static WINAPI DWORD tt_WlanSetInterface(HANDLE hClientHandle, const GUID *pInter
     case OP_AUTOCONF_ENABLED: c.autoconf = val ? TRUE : FALSE; return ERR_SUCCESS_;
     case OP_BG_SCAN_ENABLED: c.bg_scan = val ? TRUE : FALSE; return ERR_SUCCESS_;
     case OP_MEDIA_STREAMING: c.media_streaming = val ? TRUE : FALSE; return ERR_SUCCESS_;
+    case OP_SEC_STA_SYNC_CONN: c.sec_sta_sync_conn = val ? TRUE : FALSE; return ERR_SUCCESS_;
     case OP_BSS_TYPE:
         if (val < DOT11_BSS_INFRA || val > DOT11_BSS_ANY) return ERR_INVALID_PARAMETER_;
         c.bss_type = val;
@@ -2766,34 +2847,74 @@ static WINAPI DWORD tt_WlanIhvControl(HANDLE hClientHandle, const GUID *pInterfa
 
 static WINAPI DWORD tt_WlanHostedNetworkQueryStatus(HANDLE hClientHandle, WLAN_HOSTED_NETWORK_STATUS_ **ppStatus, void *pReserved)
 {
-    if (!hClientHandle || !ppStatus || pReserved) return ERR_INVALID_PARAMETER_;
+    if (!hClientHandle || !ppStatus || pReserved || !tt_mem_writable(ppStatus, sizeof(*ppStatus)))
+        return ERR_INVALID_PARAMETER_;
     DWORD herr = check_handle(hClientHandle);
     if (herr) return herr;
+    BOOL en = FALSE;
+    {
+        wlan_state &st = state();
+        tt::ScopedLock l(st.lock);
+        en = st.hosted.enabled;
+    }
     WLAN_HOSTED_NETWORK_STATUS_ *st = (WLAN_HOSTED_NETWORK_STATUS_ *)wlan_alloc(sizeof(WLAN_HOSTED_NETWORK_STATUS_));
     if (!st) return ERR_NOT_ENOUGH_MEMORY_;
-    st->HostedNetworkState = WLAN_HOSTED_UNAVAILABLE;
+    st->HostedNetworkState = en ? WLAN_HOSTED_IDLE : WLAN_HOSTED_UNAVAILABLE;
     st->dwNumberOfPeers = 0;
-    *ppStatus = st;
+    if (!tt_poke(ppStatus, st)) { wlan_free(st); return ERR_INVALID_PARAMETER_; }
     return ERR_SUCCESS_;
 }
 
 static WINAPI DWORD tt_WlanHostedNetworkQueryProperty(HANDLE hClientHandle, DWORD OpCode, DWORD *pdwDataSize,
                                                       void **ppvData, DWORD *pWlanOpcodeValueType, void *pReserved)
 {
-    if (!hClientHandle || !pdwDataSize || !ppvData || pReserved)
+    if (!hClientHandle || !pdwDataSize || !ppvData || pReserved ||
+        !tt_mem_writable(pdwDataSize, sizeof(*pdwDataSize)) ||
+        !tt_mem_writable(ppvData, sizeof(*ppvData)) ||
+        (pWlanOpcodeValueType && !tt_mem_writable(pWlanOpcodeValueType, sizeof(*pWlanOpcodeValueType))))
         return ERR_INVALID_PARAMETER_;
     DWORD herr = check_handle(hClientHandle);
     if (herr) return herr;
+    if (OpCode > WLAN_HOSTED_OP_ENABLE) return ERR_INVALID_PARAMETER_;
+
+    wlan_state &st = state();
     if (OpCode == WLAN_HOSTED_OP_ENABLE) {
+        BOOL en = FALSE;
+        { tt::ScopedLock l(st.lock); en = st.hosted.enabled; }
         BOOL *v = (BOOL *)wlan_alloc(sizeof(BOOL));
         if (!v) return ERR_NOT_ENOUGH_MEMORY_;
-        *v = FALSE;
+        *v = en;
         *pdwDataSize = sizeof(BOOL);
+        *ppvData = v;
+        if (pWlanOpcodeValueType) *pWlanOpcodeValueType = WLAN_OPCODE_VAL_USER;
+        return ERR_SUCCESS_;
+    }
+    if (OpCode == WLAN_HOSTED_OP_CONN) {
+        WLAN_HOSTED_NETWORK_CONNECTION_SETTINGS_ cs{};
+        bool has = false;
+        { tt::ScopedLock l(st.lock); has = st.hosted.has_conn; cs = st.hosted.conn; }
+        if (!has) return ERR_BAD_CONFIGURATION_;
+        auto *v = (WLAN_HOSTED_NETWORK_CONNECTION_SETTINGS_ *)wlan_alloc(sizeof(WLAN_HOSTED_NETWORK_CONNECTION_SETTINGS_));
+        if (!v) return ERR_NOT_ENOUGH_MEMORY_;
+        *v = cs;
+        *pdwDataSize = sizeof(*v);
+        *ppvData = v;
+        if (pWlanOpcodeValueType) *pWlanOpcodeValueType = WLAN_OPCODE_VAL_USER;
+        return ERR_SUCCESS_;
+    }
+    if (OpCode == WLAN_HOSTED_OP_SEC) {
+        WLAN_HOSTED_NETWORK_SECURITY_SETTINGS_ ss{};
+        bool has = false;
+        { tt::ScopedLock l(st.lock); has = st.hosted.has_sec || st.hosted.has_conn; ss = st.hosted.sec; }
+        if (!has) return ERR_BAD_CONFIGURATION_;
+        auto *v = (WLAN_HOSTED_NETWORK_SECURITY_SETTINGS_ *)wlan_alloc(sizeof(WLAN_HOSTED_NETWORK_SECURITY_SETTINGS_));
+        if (!v) return ERR_NOT_ENOUGH_MEMORY_;
+        *v = ss;
+        *pdwDataSize = sizeof(*v);
         *ppvData = v;
         if (pWlanOpcodeValueType) *pWlanOpcodeValueType = WLAN_OPCODE_VAL_QUERY_ONLY;
         return ERR_SUCCESS_;
     }
-    if (OpCode > WLAN_HOSTED_OP_ENABLE) return ERR_INVALID_PARAMETER_;
     return ERR_BAD_CONFIGURATION_;
 }
 
@@ -2801,42 +2922,196 @@ static WINAPI DWORD tt_WlanHostedNetworkQuerySecondaryKey(HANDLE hClientHandle, 
                                                           BOOL *pbIsPassPhrase, BOOL *pbPersistent, DWORD *pFailReason,
                                                           void *pReserved)
 {
-    if (!hClientHandle || !pdwKeyLength || !ppucKeyData || !pbIsPassPhrase || !pbPersistent || pReserved)
+    if (!hClientHandle || !pdwKeyLength || !ppucKeyData || !pbIsPassPhrase || !pbPersistent || pReserved ||
+        !tt_mem_writable(pdwKeyLength, sizeof(*pdwKeyLength)) ||
+        !tt_mem_writable(ppucKeyData, sizeof(*ppucKeyData)) ||
+        !tt_mem_writable(pbIsPassPhrase, sizeof(*pbIsPassPhrase)) ||
+        !tt_mem_writable(pbPersistent, sizeof(*pbPersistent)) ||
+        (pFailReason && !tt_mem_writable(pFailReason, sizeof(*pFailReason))))
         return ERR_INVALID_PARAMETER_;
     DWORD herr = check_handle(hClientHandle);
     if (herr) return herr;
-    *pdwKeyLength = 0;
-    *ppucKeyData = nullptr;
-    *pbIsPassPhrase = FALSE;
-    *pbPersistent = FALSE;
-    if (pFailReason) *pFailReason = WLAN_HOSTED_REASON_IF_UNAVAIL;
-    return ERR_INVALID_STATE_;
+    std::vector<BYTE> key_copy;
+    BOOL is_pp = FALSE, persist = FALSE;
+    bool has_key = false;
+    {
+        wlan_state &st = state();
+        tt::ScopedLock l(st.lock);
+        has_key = st.hosted.has_key;
+        if (has_key) {
+            key_copy = st.hosted.key;
+            is_pp = st.hosted.key_is_passphrase;
+            persist = st.hosted.key_persistent;
+        }
+    }
+    if (!has_key) {
+        *pdwKeyLength = 0;
+        *ppucKeyData = nullptr;
+        *pbIsPassPhrase = FALSE;
+        *pbPersistent = FALSE;
+        if (pFailReason) *pFailReason = WLAN_HOSTED_REASON_IF_UNAVAIL;
+        return ERR_INVALID_STATE_;
+    }
+    BYTE *buf = (BYTE *)wlan_alloc(key_copy.size());
+    if (!buf) {
+        tt_wipe(key_copy);
+        return ERR_NOT_ENOUGH_MEMORY_;
+    }
+    memcpy(buf, key_copy.data(), key_copy.size());
+    tt_wipe(key_copy);
+    *pdwKeyLength = (DWORD)key_copy.size();
+    *ppucKeyData = buf;
+    *pbIsPassPhrase = is_pp;
+    *pbPersistent = persist;
+    if (pFailReason) *pFailReason = WLAN_HOSTED_REASON_SUCCESS;
+    return ERR_SUCCESS_;
 }
 
 static WINAPI DWORD tt_WlanHostedNetworkSetProperty(HANDLE hClientHandle, DWORD OpCode, DWORD dwDataSize, void *pvData,
                                                     DWORD *pFailReason, void *pReserved)
 {
-    if (!hClientHandle || !pvData || !dwDataSize || pReserved || OpCode > WLAN_HOSTED_OP_ENABLE)
+    if (!hClientHandle || !pvData || !dwDataSize || pReserved || OpCode > WLAN_HOSTED_OP_ENABLE ||
+        (pFailReason && !tt_mem_writable(pFailReason, sizeof(*pFailReason))))
         return ERR_INVALID_PARAMETER_;
     DWORD herr = check_handle(hClientHandle);
     if (herr) return herr;
-    if (pFailReason) *pFailReason = WLAN_HOSTED_REASON_IF_UNAVAIL;
-    return ERR_NOT_SUPPORTED_;
+
+    if (OpCode == WLAN_HOSTED_OP_ENABLE) {
+        if (dwDataSize != sizeof(BOOL)) {
+            if (pFailReason) *pFailReason = WLAN_HOSTED_REASON_BAD_PARAMS;
+            return ERR_INVALID_PARAMETER_;
+        }
+        BOOL val = FALSE;
+        if (!tt_peek_copy(&val, pvData, sizeof(val))) return ERR_INVALID_PARAMETER_;
+        {
+            wlan_state &st = state();
+            tt::ScopedLock l(st.lock);
+            st.hosted.enabled = val ? TRUE : FALSE;
+        }
+        if (pFailReason) *pFailReason = WLAN_HOSTED_REASON_SUCCESS;
+        return ERR_SUCCESS_;
+    }
+    if (OpCode == WLAN_HOSTED_OP_CONN) {
+        if (dwDataSize != sizeof(WLAN_HOSTED_NETWORK_CONNECTION_SETTINGS_)) {
+            if (pFailReason) *pFailReason = WLAN_HOSTED_REASON_BAD_PARAMS;
+            return ERR_INVALID_PARAMETER_;
+        }
+        WLAN_HOSTED_NETWORK_CONNECTION_SETTINGS_ cs{};
+        if (!tt_peek_copy(&cs, pvData, sizeof(cs))) return ERR_INVALID_PARAMETER_;
+        if (cs.hostedNetworkSSID.uSSIDLength == 0 || cs.hostedNetworkSSID.uSSIDLength > DOT11_SSID_MAX_LEN ||
+            cs.dwMaxNumberOfPeers == 0 || cs.dwMaxNumberOfPeers > 100u) {
+            if (pFailReason) *pFailReason = WLAN_HOSTED_REASON_BAD_PARAMS;
+            return ERR_INVALID_PARAMETER_;
+        }
+        {
+            wlan_state &st = state();
+            tt::ScopedLock l(st.lock);
+            st.hosted.conn = cs;
+            st.hosted.has_conn = true;
+            st.hosted.has_sec = true;
+        }
+        if (pFailReason) *pFailReason = WLAN_HOSTED_REASON_SUCCESS;
+        return ERR_SUCCESS_;
+    }
+    if (pFailReason) *pFailReason = WLAN_HOSTED_REASON_BAD_PARAMS;
+    return ERR_ACCESS_DENIED_;
 }
 
 static WINAPI DWORD tt_WlanHostedNetworkSetSecondaryKey(HANDLE hClientHandle, DWORD dwKeyLength, BYTE *pucKeyData,
-                                                        BOOL, BOOL, DWORD *pFailReason, void *pReserved)
+                                                        BOOL bIsPassPhrase, BOOL bPersistent, DWORD *pFailReason, void *pReserved)
 {
-    if (!hClientHandle || !dwKeyLength || !pucKeyData || pReserved) return ERR_INVALID_PARAMETER_;
+    if (!hClientHandle || !dwKeyLength || !pucKeyData || pReserved ||
+        (pFailReason && !tt_mem_writable(pFailReason, sizeof(*pFailReason))))
+        return ERR_INVALID_PARAMETER_;
     DWORD herr = check_handle(hClientHandle);
     if (herr) return herr;
-    if (pFailReason) *pFailReason = WLAN_HOSTED_REASON_IF_UNAVAIL;
-    return ERR_NOT_SUPPORTED_;
+    if (bIsPassPhrase) {
+        if (dwKeyLength < 9u || dwKeyLength > 64u) {
+            if (pFailReason) *pFailReason = WLAN_HOSTED_REASON_BAD_PARAMS;
+            return ERR_INVALID_PARAMETER_;
+        }
+    } else if (dwKeyLength != 32u) {
+        if (pFailReason) *pFailReason = WLAN_HOSTED_REASON_BAD_PARAMS;
+        return ERR_INVALID_PARAMETER_;
+    }
+    std::vector<BYTE> key(dwKeyLength);
+    if (!tt_peek_copy(key.data(), pucKeyData, dwKeyLength)) return ERR_INVALID_PARAMETER_;
+    if (bIsPassPhrase && key.back() != 0) {
+        tt_wipe(key);
+        if (pFailReason) *pFailReason = WLAN_HOSTED_REASON_BAD_PARAMS;
+        return ERR_INVALID_PARAMETER_;
+    }
+    {
+        wlan_state &st = state();
+        tt::ScopedLock l(st.lock);
+        tt_wipe(st.hosted.key);
+        st.hosted.key = std::move(key);
+        st.hosted.key_is_passphrase = bIsPassPhrase ? TRUE : FALSE;
+        st.hosted.key_persistent = bPersistent ? TRUE : FALSE;
+        st.hosted.has_key = true;
+        st.hosted.has_sec = true;
+    }
+    if (pFailReason) *pFailReason = WLAN_HOSTED_REASON_SUCCESS;
+    return ERR_SUCCESS_;
+}
+
+static DWORD hosted_init_settings_impl(HANDLE hClientHandle, DWORD *pFailReason, void *pReserved, bool force_refresh)
+{
+    if (!hClientHandle || pReserved ||
+        (pFailReason && !tt_mem_writable(pFailReason, sizeof(*pFailReason))))
+        return ERR_INVALID_PARAMETER_;
+    DWORD herr = check_handle(hClientHandle);
+    if (herr) return herr;
+    {
+        wlan_state &st = state();
+        tt::ScopedLock l(st.lock);
+        if (!st.hosted.has_conn) {
+            static const char kDefSsid[] = "TitaniaHosted";
+            st.hosted.conn.hostedNetworkSSID.uSSIDLength = (ULONG)(sizeof(kDefSsid) - 1);
+            memcpy(st.hosted.conn.hostedNetworkSSID.ucSSID, kDefSsid, sizeof(kDefSsid) - 1);
+            st.hosted.conn.dwMaxNumberOfPeers = 100;
+            st.hosted.has_conn = true;
+        }
+        st.hosted.has_sec = true;
+        if (force_refresh || !st.hosted.has_key) {
+            BYTE rnd[16]{};
+            if (tt_getrandom_full(rnd, sizeof(rnd))) {
+                static const char kAlnum[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+                std::vector<BYTE> prev = st.hosted.key;
+                tt_wipe(st.hosted.key);
+                st.hosted.key.resize(17);
+                for (size_t i = 0; i < 16; i++) st.hosted.key[i] = (BYTE)kAlnum[rnd[i] % (sizeof(kAlnum) - 1)];
+                st.hosted.key[16] = 0;
+                if (force_refresh && st.hosted.key == prev)
+                    st.hosted.key[0] = (st.hosted.key[0] == 'A') ? (BYTE)'B' : (BYTE)'A';
+                tt_wipe(prev);
+                st.hosted.key_is_passphrase = TRUE;
+                st.hosted.key_persistent = TRUE;
+                st.hosted.has_key = true;
+                explicit_bzero(rnd, sizeof(rnd));
+            }
+        }
+    }
+    if (pFailReason && !tt_poke(pFailReason, (DWORD)WLAN_HOSTED_REASON_SUCCESS))
+        return ERR_INVALID_PARAMETER_;
+    return ERR_SUCCESS_;
+}
+
+static WINAPI DWORD tt_WlanHostedNetworkInitSettings(HANDLE hClientHandle, DWORD *pFailReason, void *pReserved)
+{
+    return hosted_init_settings_impl(hClientHandle, pFailReason, pReserved, false);
+}
+
+static WINAPI DWORD tt_WlanHostedNetworkRefreshSecuritySettings(HANDLE hClientHandle, DWORD *pFailReason, void *pReserved)
+{
+    return hosted_init_settings_impl(hClientHandle, pFailReason, pReserved, true);
 }
 
 static WINAPI DWORD tt_WlanHostedNetworkAction(HANDLE hClientHandle, DWORD *pFailReason, void *pReserved)
 {
-    if (!hClientHandle || pReserved) return ERR_INVALID_PARAMETER_;
+    if (!hClientHandle || pReserved ||
+        (pFailReason && !tt_mem_writable(pFailReason, sizeof(*pFailReason))))
+        return ERR_INVALID_PARAMETER_;
     DWORD herr = check_handle(hClientHandle);
     if (herr) return herr;
     if (pFailReason) *pFailReason = WLAN_HOSTED_REASON_IF_UNAVAIL;
@@ -2863,11 +3138,11 @@ TT_EXPORTS("wlanapi", wlanapi,
     TT_X(WlanGetSecuritySettings),
     { "WlanHostedNetworkForceStart", (void *)tt_WlanHostedNetworkAction },
     { "WlanHostedNetworkForceStop", (void *)tt_WlanHostedNetworkAction },
-    { "WlanHostedNetworkInitSettings", (void *)tt_WlanHostedNetworkAction },
+    TT_X(WlanHostedNetworkInitSettings),
     TT_X(WlanHostedNetworkQueryProperty),
     TT_X(WlanHostedNetworkQuerySecondaryKey),
     TT_X(WlanHostedNetworkQueryStatus),
-    { "WlanHostedNetworkRefreshSecuritySettings", (void *)tt_WlanHostedNetworkAction },
+    TT_X(WlanHostedNetworkRefreshSecuritySettings),
     TT_X(WlanHostedNetworkSetProperty),
     TT_X(WlanHostedNetworkSetSecondaryKey),
     { "WlanHostedNetworkStartUsing", (void *)tt_WlanHostedNetworkAction },

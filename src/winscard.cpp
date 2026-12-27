@@ -17,6 +17,7 @@
 #include "com.h"
 #include <memory>
 
+#include <dlfcn.h>
 #include <errno.h>
 #include <pthread.h>
 #include <time.h>
@@ -179,6 +180,55 @@ static bool is_pnp_notification(const std::string &name)
     return name == "\\\\?PnP?\\Notification";
 }
 
+/* ================================================================== Optional libpcsclite.so.1 Bridge */
+
+/* Linux pcsclite uses native `unsigned long` / `long` (64-bit on x86-64, 32-bit on i386). */
+struct PcscBridge {
+    using ul_t = unsigned long;
+    using l_t  = long;
+    using establish_t  = l_t (*)(ul_t, const void *, const void *, ul_t *);
+    using release_t    = l_t (*)(ul_t);
+    using connect_t    = l_t (*)(ul_t, const char *, ul_t, ul_t, ul_t *, ul_t *);
+    using disconnect_t = l_t (*)(ul_t, ul_t);
+    using control_t    = l_t (*)(ul_t, ul_t, const void *, ul_t, void *, ul_t, ul_t *);
+    using get_attrib_t = l_t (*)(ul_t, ul_t, BYTE *, ul_t *);
+
+    void *so = nullptr;
+    establish_t  establish  = nullptr;
+    release_t    release    = nullptr;
+    connect_t    connect    = nullptr;
+    disconnect_t disconnect = nullptr;
+    control_t    control    = nullptr;
+    get_attrib_t get_attrib = nullptr;
+
+    bool ready() const { return establish && release && connect && disconnect && control && get_attrib; }
+};
+
+static const PcscBridge &pcsc_bridge()
+{
+    static const PcscBridge b = []() {
+        PcscBridge api{};
+        api.so = dlopen("libpcsclite.so.1", RTLD_LAZY | RTLD_LOCAL);
+        if (!api.so) return api;
+        api.establish  = (PcscBridge::establish_t)dlsym(api.so, "SCardEstablishContext");
+        api.release    = (PcscBridge::release_t)dlsym(api.so, "SCardReleaseContext");
+        api.connect    = (PcscBridge::connect_t)dlsym(api.so, "SCardConnect");
+        api.disconnect = (PcscBridge::disconnect_t)dlsym(api.so, "SCardDisconnect");
+        api.control    = (PcscBridge::control_t)dlsym(api.so, "SCardControl");
+        api.get_attrib = (PcscBridge::get_attrib_t)dlsym(api.so, "SCardGetAttrib");
+        return api;
+    }();
+    return b;
+}
+
+static unsigned long win_ctl_to_pcsc(DWORD code)
+{
+    /* Windows SCARD_CTL_CODE(n) = 0x00310000 | (n << 2); pcsclite SCARD_CTL_CODE(n) = 0x42000000 + n */
+    if ((code & 0xFFFF0003u) == 0x00310000u)
+        return 0x42000000ul + ((code >> 2) & 0x0FFFu);
+    return (unsigned long)code;
+}
+
 /* ================================================================== Resource Manager State */
 
 struct ReaderEntry {
@@ -239,6 +289,7 @@ struct CacheEntry {
 struct ContextObj {
     SCARDCONTEXT_ handle = 0;
     DWORD scope = SCARD_SCOPE_USER_;
+    uintptr_t pcsc_ctx = 0;
     bool alive = true;
     bool cancelled = false;
     uint32_t waiting = 0;
@@ -250,6 +301,7 @@ static void undo_scard_wait(void *p);
 struct CardHandleObj {
     SCARDHANDLE_ handle = 0;
     SCARDCONTEXT_ ctx = 0;
+    uintptr_t pcsc_card = 0;
     std::string reader;
     DWORD share_mode = 0;
     DWORD active_protocol = 0;
@@ -839,33 +891,53 @@ static LONG connect_impl(SCARDCONTEXT_ hContext, const std::string &reader, DWOR
         pthread_mutex_unlock(&g_scard_lock);
         return err;
     }
-    if (!g_readers.count(reader)) {
-        pthread_mutex_unlock(&g_scard_lock);
-        return SCARD_E_UNKNOWN_READER_;
-    }
-    if (dwShareMode != SCARD_SHARE_DIRECT_) {
-        pthread_mutex_unlock(&g_scard_lock);
+    bool in_db = g_readers.count(reader) != 0;
+    unsigned long pctx = g_contexts[hContext]->pcsc_ctx;
+    pthread_mutex_unlock(&g_scard_lock);
+
+    unsigned long pcard = 0, pproto = SCARD_PROTOCOL_UNDEFINED_;
+    if (!in_db) {
+        const PcscBridge &pb = pcsc_bridge();
+        if (!pctx || !pb.ready()) return SCARD_E_UNKNOWN_READER_;
+        long prc = pb.connect(pctx, reader.c_str(), dwShareMode, dwPreferredProtocols, &pcard, &pproto);
+        if (prc != 0) return (LONG)(uint32_t)prc;
+    } else if (dwShareMode != SCARD_SHARE_DIRECT_) {
         return SCARD_E_NO_SMARTCARD_;
     }
 
     CardHandleObj *card = new (std::nothrow) CardHandleObj();
     if (!card) {
-        pthread_mutex_unlock(&g_scard_lock);
+        if (pcard && pcsc_bridge().ready()) pcsc_bridge().disconnect(pcard, SCARD_LEAVE_CARD_);
         return SCARD_E_NO_MEMORY_;
+    }
+    pthread_mutex_lock(&g_scard_lock);
+    if (!context_valid_locked(hContext, false)) {
+        LONG err = context_invalid_err_locked(hContext);
+        pthread_mutex_unlock(&g_scard_lock);
+        delete card;
+        if (pcard && pcsc_bridge().ready()) pcsc_bridge().disconnect(pcard, SCARD_LEAVE_CARD_);
+        return err;
     }
     card->handle = g_next_card++;
     card->ctx = hContext;
+    card->pcsc_card = pcard;
     card->reader = reader;
     card->share_mode = dwShareMode;
-    card->active_protocol = SCARD_PROTOCOL_UNDEFINED_;
+    card->active_protocol = (DWORD)pproto;
     SCARDHANDLE_ h = card->handle;
     g_cards[h] = card;
     pthread_mutex_unlock(&g_scard_lock);
-    if (!tt_poke(phCard, h) || (pdwActiveProtocol && !tt_poke(pdwActiveProtocol, (DWORD)SCARD_PROTOCOL_UNDEFINED_))) {
+    if (!tt_poke(phCard, h) || (pdwActiveProtocol && !tt_poke(pdwActiveProtocol, (DWORD)pproto))) {
+        unsigned long disc_pcard = 0;
         pthread_mutex_lock(&g_scard_lock);
         auto it = g_cards.find(h);
-        if (it != g_cards.end()) { delete it->second; g_cards.erase(it); }
+        if (it != g_cards.end()) {
+            disc_pcard = (unsigned long)it->second->pcsc_card;
+            delete it->second;
+            g_cards.erase(it);
+        }
         pthread_mutex_unlock(&g_scard_lock);
+        if (disc_pcard && pcsc_bridge().ready()) pcsc_bridge().disconnect(disc_pcard, SCARD_LEAVE_CARD_);
         return SCARD_E_INVALID_PARAMETER_;
     }
     return SCARD_S_SUCCESS_;
@@ -977,6 +1049,10 @@ static LONG WINAPI tt_SCardEstablishContext(DWORD dwScope, const void *pvReserve
 
     ContextObj *ctx = new (std::nothrow) ContextObj();
     if (!ctx) return SCARD_E_NO_MEMORY_;
+    if (const PcscBridge &pb = pcsc_bridge(); pb.ready()) {
+        unsigned long pctx = 0;
+        if (pb.establish(dwScope, nullptr, nullptr, &pctx) == 0) ctx->pcsc_ctx = pctx;
+    }
 
     pthread_mutex_lock(&g_scard_lock);
     ensure_db_locked();
@@ -987,12 +1063,15 @@ static LONG WINAPI tt_SCardEstablishContext(DWORD dwScope, const void *pvReserve
     pthread_mutex_unlock(&g_scard_lock);
     if (!tt_poke(phContext, h)) {
         ContextObj *to_delete = nullptr;
+        unsigned long pctx_rollback = 0;
         pthread_mutex_lock(&g_scard_lock);
         auto it = g_contexts.find(h);
         if (it != g_contexts.end()) {
             ContextObj *d = it->second;
             d->alive = false;
             d->cancelled = true;
+            pctx_rollback = (unsigned long)d->pcsc_ctx;
+            d->pcsc_ctx = 0;
             g_contexts.erase(it);
             if (d->waiting > 0)
                 pthread_cond_broadcast(&d->cv);
@@ -1000,6 +1079,7 @@ static LONG WINAPI tt_SCardEstablishContext(DWORD dwScope, const void *pvReserve
                 to_delete = d;
         }
         pthread_mutex_unlock(&g_scard_lock);
+        if (pctx_rollback && pcsc_bridge().ready()) pcsc_bridge().release(pctx_rollback);
         if (to_delete) {
             pthread_cond_destroy(&to_delete->cv);
             delete to_delete;
@@ -1013,6 +1093,7 @@ static LONG WINAPI tt_SCardReleaseContext(SCARDCONTEXT_ hContext)
 {
     if (!hContext) return ERROR_INVALID_HANDLE;
     ContextObj *to_delete = nullptr;
+    unsigned long pctx_release = 0;
     std::vector<CardHandleObj *> dead_cards;
 
     pthread_mutex_lock(&g_scard_lock);
@@ -1025,6 +1106,8 @@ static LONG WINAPI tt_SCardReleaseContext(SCARDCONTEXT_ hContext)
     ContextObj *ctx = it->second;
     ctx->alive = false;
     ctx->cancelled = true;
+    pctx_release = ctx->pcsc_ctx;
+    ctx->pcsc_ctx = 0;
     g_contexts.erase(it);
     if (ctx->waiting > 0)
         pthread_cond_broadcast(&ctx->cv);
@@ -1041,7 +1124,11 @@ static LONG WINAPI tt_SCardReleaseContext(SCARDCONTEXT_ hContext)
     }
     pthread_mutex_unlock(&g_scard_lock);
 
-    for (CardHandleObj *c : dead_cards) delete c;
+    for (CardHandleObj *c : dead_cards) {
+        if (c->pcsc_card && pcsc_bridge().ready()) pcsc_bridge().disconnect(c->pcsc_card, SCARD_LEAVE_CARD_);
+        delete c;
+    }
+    if (pctx_release && pcsc_bridge().ready()) pcsc_bridge().release(pctx_release);
     if (to_delete) {
         pthread_cond_destroy(&to_delete->cv);
         delete to_delete;
@@ -1899,6 +1986,7 @@ static LONG WINAPI tt_SCardGetDeviceTypeIdW(SCARDCONTEXT_ hContext, LPCWSTR szRe
 static LONG get_reader_dev_inst_impl(SCARDCONTEXT_ hContext, const std::string &reader, std::string &dev)
 {
     if (reader.empty()) return SCARD_E_INVALID_PARAMETER_;
+    unsigned long pctx = 0;
     pthread_mutex_lock(&g_scard_lock);
     ensure_db_locked();
     if (!context_valid_locked(hContext, true)) {
@@ -1907,13 +1995,43 @@ static LONG get_reader_dev_inst_impl(SCARDCONTEXT_ hContext, const std::string &
         return err;
     }
     auto it = g_readers.find(reader);
-    if (it == g_readers.end()) {
+    if (it != g_readers.end()) {
+        dev = it->second.device_name;
         pthread_mutex_unlock(&g_scard_lock);
-        return SCARD_E_UNKNOWN_READER_;
+        return SCARD_S_SUCCESS_;
     }
-    dev = it->second.device_name;
+    if (hContext) {
+        auto cit = g_contexts.find(hContext);
+        if (cit != g_contexts.end() && cit->second) pctx = cit->second->pcsc_ctx;
+    }
     pthread_mutex_unlock(&g_scard_lock);
-    return SCARD_S_SUCCESS_;
+
+    /* Query host pcscd via libpcsclite.so.1 when available */
+    const PcscBridge &pb = pcsc_bridge();
+    if (pb.ready()) {
+        unsigned long own_ctx = 0;
+        if (!pctx) {
+            if (pb.establish(SCARD_SCOPE_SYSTEM_, nullptr, nullptr, &own_ctx) == 0) pctx = own_ctx;
+        }
+        if (pctx) {
+            unsigned long pcard = 0, proto = 0;
+            if (pb.connect(pctx, reader.c_str(), SCARD_SHARE_DIRECT_, 0, &pcard, &proto) == 0) {
+                char abuf[512] = {};
+                unsigned long alen = sizeof(abuf) - 1;
+                if (pb.get_attrib(pcard, 0x7FFF0004ul /* SCARD_ATTR_DEVICE_SYSTEM_NAME_A */, (BYTE *)abuf, &alen) == 0 && alen > 0) {
+                    size_t n = strnlen(abuf, alen);
+                    dev.assign(abuf, n);
+                } else {
+                    dev = reader;
+                }
+                pb.disconnect(pcard, SCARD_LEAVE_CARD_);
+                if (own_ctx) pb.release(own_ctx);
+                return SCARD_S_SUCCESS_;
+            }
+            if (own_ctx) pb.release(own_ctx);
+        }
+    }
+    return SCARD_E_UNKNOWN_READER_;
 }
 
 static LONG WINAPI tt_SCardGetReaderDeviceInstanceIdA(SCARDCONTEXT_ hContext, LPCSTR szReaderName,
@@ -2101,6 +2219,7 @@ static LONG WINAPI tt_SCardDisconnect(SCARDHANDLE_ hCard, DWORD dwDisposition)
     card = it->second;
     g_cards.erase(it);
     pthread_mutex_unlock(&g_scard_lock);
+    if (card->pcsc_card && pcsc_bridge().ready()) pcsc_bridge().disconnect(card->pcsc_card, dwDisposition);
     delete card;
     return SCARD_S_SUCCESS_;
 }
@@ -2285,9 +2404,14 @@ static LONG WINAPI tt_SCardControl(SCARDHANDLE_ hCard, DWORD dwControlCode,
                                    void *lpOutBuffer, DWORD nOutBufferSize,
                                    LPDWORD lpBytesReturned)
 {
-    (void)dwControlCode;
+    unsigned long pcard = 0;
+    bool valid = false;
     pthread_mutex_lock(&g_scard_lock);
-    bool valid = g_cards.count(hCard) != 0;
+    auto it = g_cards.find(hCard);
+    if (it != g_cards.end()) {
+        valid = true;
+        pcard = it->second->pcsc_card;
+    }
     pthread_mutex_unlock(&g_scard_lock);
     if (!valid) return ERROR_INVALID_HANDLE;
 
@@ -2298,6 +2422,58 @@ static LONG WINAPI tt_SCardControl(SCARDHANDLE_ hCard, DWORD dwControlCode,
     if (!lpBytesReturned || !tt_mem_writable(lpBytesReturned, sizeof(DWORD)))
         return SCARD_E_INVALID_PARAMETER_;
     *lpBytesReturned = 0;
+
+    if (pcard && pcsc_bridge().ready()) {
+        std::vector<BYTE> in_copy, out_buf;
+        if (nInBufferSize > 0) {
+            if (!tt::try_vec_grow(in_copy, nInBufferSize)) return SCARD_E_NO_MEMORY_;
+            in_copy.resize(nInBufferSize);
+            if (!tt_peek_copy(in_copy.data(), lpInBuffer, nInBufferSize)) return SCARD_E_INVALID_PARAMETER_;
+        }
+        if (nOutBufferSize > 0) {
+            if (!tt::try_vec_grow(out_buf, nOutBufferSize)) return SCARD_E_NO_MEMORY_;
+            out_buf.resize(nOutBufferSize);
+        }
+        unsigned long ret_len = 0;
+        long rc = pcsc_bridge().control(pcard, win_ctl_to_pcsc(dwControlCode),
+                                        in_copy.empty() ? nullptr : in_copy.data(), nInBufferSize,
+                                        out_buf.empty() ? nullptr : out_buf.data(), nOutBufferSize, &ret_len);
+        DWORD out_n = (DWORD)std::min<unsigned long>(ret_len, nOutBufferSize);
+        if (rc == 0 && out_n > 0 && !tt_poke_copy(lpOutBuffer, out_buf.data(), out_n))
+            return SCARD_E_INVALID_PARAMETER_;
+        *lpBytesReturned = (DWORD)ret_len;
+        return (LONG)(uint32_t)rc;
+    }
+
+    /* Virtual direct-connected reader handle (no host pcscd) */
+    if (dwControlCode == 0x00313520u /* CM_IOCTL_GET_FEATURE_REQUEST */ ||
+        dwControlCode == 0x42000D48u /* pcsclite SCARD_CTL_CODE(3400) */) {
+        *lpBytesReturned = 0;
+        return SCARD_S_SUCCESS_;
+    }
+    if (dwControlCode == 0x00310008u /* IOCTL_SMARTCARD_GET_ATTRIBUTE */) {
+        if (nInBufferSize != sizeof(DWORD)) return SCARD_E_INVALID_PARAMETER_;
+        DWORD attr_id = 0;
+        if (!tt_peek_copy(&attr_id, lpInBuffer, sizeof(attr_id))) return SCARD_E_INVALID_PARAMETER_;
+        std::vector<BYTE> val;
+        bool found = false;
+        pthread_mutex_lock(&g_scard_lock);
+        auto cit = g_cards.find(hCard);
+        if (cit != g_cards.end()) {
+            auto ait = cit->second->attribs.find(attr_id);
+            if (ait != cit->second->attribs.end()) { val = ait->second; found = true; }
+        }
+        pthread_mutex_unlock(&g_scard_lock);
+        if (!found) return SCARD_E_UNSUPPORTED_FEATURE_;
+        if (nOutBufferSize < val.size()) {
+            *lpBytesReturned = (DWORD)val.size();
+            return SCARD_E_INSUFFICIENT_BUFFER_;
+        }
+        if (!val.empty() && !tt_poke_copy(lpOutBuffer, val.data(), val.size()))
+            return SCARD_E_INVALID_PARAMETER_;
+        *lpBytesReturned = (DWORD)val.size();
+        return SCARD_S_SUCCESS_;
+    }
     return SCARD_E_UNSUPPORTED_FEATURE_;
 }
 

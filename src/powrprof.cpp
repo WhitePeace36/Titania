@@ -18,6 +18,7 @@
  */
 #include "titania.h"
 #include "power_events.h"
+#include "util/ascii.h"
 #include "util/clock_sync.h"
 #include "util/code_ptr.h"
 #include "util/guest_probe.h"
@@ -427,6 +428,7 @@ struct PwrTextMeta {
 };
 struct PwrExtState {
     bool device_power_open = false;
+    bool acpi_wake_enabled = false;
     GUID active_overlay = {};
     GUID ac_power_mode = GUID_BALANCED;
     GUID dc_power_mode = GUID_BALANCED;
@@ -1143,8 +1145,11 @@ static WINAPI DWORD tt_PowerEnumerate(HANDLE root, const GUID *scheme, const GUI
         return ERROR_INVALID_PARAMETER;
     }
     if (index >= items.size()) return ERROR_NO_MORE_ITEMS;
-    if (!buf) { *size = sizeof(GUID); return ERROR_SUCCESS; }
-    if (*size < sizeof(GUID)) { *size = sizeof(GUID); return ERROR_MORE_DATA; }
+    if (!buf || *size < sizeof(GUID)) {
+        DWORD prev = *size;
+        *size = sizeof(GUID);
+        return (!buf && prev >= sizeof(GUID)) ? ERROR_SUCCESS : ERROR_MORE_DATA;
+    }
     if (!tt_mem_writable(buf, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
     memcpy(buf, &items[index], sizeof(GUID));
     *size = sizeof(GUID);
@@ -1393,17 +1398,18 @@ static WINAPI BOOLEAN tt_DevicePowerEnumDevices(ULONG query_index, ULONG interp_
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    bool open = false;
+    bool open = false, wake_enabled = false;
     {
         tt::ScopedLock lk(g_pwr_lock);
         open = pwr_ext().device_power_open;
+        wake_enabled = pwr_ext().acpi_wake_enabled;
     }
     if (!open) {
         *buf_size = 0;
         tt_set_last_error(ERROR_FILE_NOT_FOUND);
         return FALSE;
     }
-    if ((interp_flags & 0x08000000u /* DEVICEPOWER_FILTER_WAKEENABLED */) || query_index >= 1) {
+    if (((interp_flags & 0x08000000u /* DEVICEPOWER_FILTER_WAKEENABLED */) && !wake_enabled) || query_index >= 1) {
         *buf_size = 0;
         tt_set_last_error(ERROR_NO_MORE_ITEMS);
         return FALSE;
@@ -1428,11 +1434,20 @@ static WINAPI BOOLEAN tt_DevicePowerEnumDevices(ULONG query_index, ULONG interp_
 }
 static WINAPI DWORD tt_DevicePowerSetDeviceState(const WCHAR *desc, ULONG flags, const void *data)
 {
-    (void)flags; (void)data;
+    (void)data;
     if (!desc) return ERROR_INVALID_PARAMETER;
-    size_t n = 0;
-    if (!tt_safe_wcsnlen(desc, 1024, &n) || !n) return ERROR_INVALID_PARAMETER;
-    return ERROR_NOT_SUPPORTED;
+    std::u16string s;
+    if (!tt_read_guest_wstr(desc, s, 1024) || s.empty()) return ERROR_INVALID_PARAMETER;
+    constexpr ULONG SET_WAKE   = 0x00000001u; /* DEVICEPOWER_SET_WAKEENABLED */
+    constexpr ULONG CLEAR_WAKE = 0x00000002u; /* DEVICEPOWER_CLEAR_WAKEENABLED */
+    constexpr ULONG HWID_FLAG  = 0x80000000u; /* DEVICEPOWER_HARDWAREID */
+    ULONG op = flags & ~HWID_FLAG;
+    if (op != SET_WAKE && op != CLEAR_WAKE) return ERROR_INVALID_PARAMETER;
+    if (!tt_u16_ascii_ieq(s, "System ACPI Power Device") && !tt_u16_ascii_ieq(s, "ACPI\\PNP0C0C\\0"))
+        return ERROR_FILE_NOT_FOUND;
+    tt::ScopedLock lk(g_pwr_lock);
+    pwr_ext().acpi_wake_enabled = (op == SET_WAKE);
+    return ERROR_SUCCESS;
 }
 
 static WINAPI BOOLEAN tt_ValidatePowerPolicies(GLOBAL_POWER_POLICY_ *global_pol, POWER_POLICY_ *pol)
@@ -1662,10 +1677,31 @@ static WINAPI DWORD tt_PowerSetUserConfiguredDCPowerMode(const GUID *mode)
 }
 static WINAPI DWORD tt_PowerGetAdaptiveStandbyDiagnostics(DWORD flags, void *buf, DWORD *size)
 {
-    (void)flags; (void)buf;
-    if (!size || !tt_mem_writable(size, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
-    *size = 0;
-    return ERROR_NOT_SUPPORTED;
+    (void)flags;
+    DWORD cap = 0;
+    if (!size || !tt_mem_writable(size, sizeof(DWORD)) || !tt_peek_copy(&cap, size, sizeof(DWORD)))
+        return ERROR_INVALID_PARAMETER;
+    struct AdaptiveStandbyDiag_ {
+        DWORD Version;
+        DWORD Size;
+        DWORD Flags;
+        DWORD Reserved;
+        uint64_t LastStandbyEntry100ns;
+        uint64_t LastStandbyExit100ns;
+    };
+    static_assert(sizeof(AdaptiveStandbyDiag_) == 32, "AdaptiveStandbyDiag_");
+    constexpr DWORD kNeed = sizeof(AdaptiveStandbyDiag_);
+    if (!buf) {
+        return tt_poke(size, kNeed) ? ERROR_MORE_DATA : ERROR_INVALID_PARAMETER;
+    }
+    if (cap < kNeed) {
+        return tt_poke(size, kNeed) ? ERROR_MORE_DATA : ERROR_INVALID_PARAMETER;
+    }
+    AdaptiveStandbyDiag_ diag{};
+    diag.Version = 1;
+    diag.Size = kNeed;
+    if (!tt_poke_copy(buf, &diag, kNeed)) return ERROR_INVALID_PARAMETER;
+    return tt_poke(size, kNeed) ? ERROR_SUCCESS : ERROR_INVALID_PARAMETER;
 }
 static WINAPI LONG tt_PowerInformationWithPrivileges(int level, void *in, ULONG inl, void *out, ULONG outl)
 {

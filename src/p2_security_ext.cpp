@@ -13,10 +13,12 @@
 #include "util/guest_copy.h"
 #include "util/guid.h"
 #include "util/peek_len.h"
+#include "util/random.h"
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include <arpa/inet.h>
+#include <sys/statvfs.h>
 #include <atomic>
 #include <climits>
 #include <cstdio>
@@ -3585,7 +3587,26 @@ static WINAPI DWORD tt_DavGetDiskSpaceUsage(HANDLE hFile, uint64_t *pFree, uint6
         *pTotalFree = 0;
     }
     if (!hFile || hFile == INVALID_HANDLE_VALUE) return ERROR_INVALID_HANDLE;
-    return ERR_NOT_SUPPORTED_;
+    tt::Ref obj(tt_handle_get(hFile, TT_OBJ_FILE));
+    if (!obj) return ERROR_INVALID_HANDLE;
+    int fd = obj->u.file.fd;
+    struct statvfs sv{};
+    int rc = (fd >= 0) ? fstatvfs(fd, &sv) : -1;
+    int saved_err = errno;
+    if (rc != 0) return (fd < 0) ? ERROR_INVALID_HANDLE : tt_errno_to_win(saved_err);
+    /* FUSE/WebDAV mounts that report 0 blocks: match tt_statvfs 1 TiB fallback */
+    if (!sv.f_blocks) {
+        sv.f_bsize = sv.f_frsize = 4096;
+        sv.f_blocks = sv.f_bfree = sv.f_bavail = 1u << 28;
+    }
+    uint64_t fr = sv.f_frsize ? (uint64_t)sv.f_frsize : (uint64_t)sv.f_bsize;
+    uint64_t avail = (uint64_t)sv.f_bavail * fr;
+    uint64_t total = (uint64_t)sv.f_blocks * fr;
+    uint64_t tfree = (uint64_t)sv.f_bfree * fr;
+    if (pFree && !tt_poke_copy(pFree, &avail, sizeof(avail))) return ERROR_INVALID_PARAMETER;
+    if (pTotal && !tt_poke_copy(pTotal, &total, sizeof(total))) return ERROR_INVALID_PARAMETER;
+    if (pTotalFree && !tt_poke_copy(pTotalFree, &tfree, sizeof(tfree))) return ERROR_INVALID_PARAMETER;
+    return ERROR_SUCCESS;
 }
 
 static WINAPI DWORD tt_DavGetTheLockOwnerOfTheFile(const WCHAR *fileName, WCHAR *ownerBuf, ULONG *ownerLenBytes)
@@ -4199,8 +4220,6 @@ static WINAPI NTSTATUS tt_LsaApCallPackage(void *client_req, void *submit_buf, v
                                            ULONG submit_len, void **ret_buf, ULONG *ret_len, NTSTATUS *proto_status)
 {
     (void)client_req; (void)client_buf_base;
-    if (submit_len > 0 && (!submit_buf || !tt_mem_readable(submit_buf, submit_len)))
-        return STATUS_INVALID_PARAM_;
     if (ret_buf) {
         if (!tt_mem_writable(ret_buf, sizeof(*ret_buf))) return STATUS_INVALID_PARAM_;
         *ret_buf = nullptr;
@@ -4211,8 +4230,59 @@ static WINAPI NTSTATUS tt_LsaApCallPackage(void *client_req, void *submit_buf, v
     }
     if (proto_status) {
         if (!tt_mem_writable(proto_status, sizeof(*proto_status))) return STATUS_INVALID_PARAM_;
-        *proto_status = STATUS_NOT_SUPPORTED_;
+        *proto_status = STATUS_SUCCESS_;
     }
+    if (submit_len > 0 && (!submit_buf || !tt_mem_readable(submit_buf, submit_len)))
+        return STATUS_INVALID_PARAM_;
+    if (submit_len < sizeof(ULONG) || !submit_buf) {
+        if (proto_status) *proto_status = STATUS_NOT_SUPPORTED_;
+        return STATUS_NOT_SUPPORTED_;
+    }
+
+    ULONG msg_type = 0;
+    memcpy(&msg_type, submit_buf, sizeof(msg_type));
+
+    if (msg_type == 0u /* MsV1_0Lm20ChallengeRequest */) {
+        struct MsvChalResp_ {
+            ULONG MessageType;
+            BYTE ChallengeToClient[8];
+        };
+        static_assert(sizeof(MsvChalResp_) == 12, "MSV1_0_LM20_CHALLENGE_RESPONSE");
+        MsvChalResp_ *resp = (MsvChalResp_ *)tt_heap_alloc(sizeof(*resp), true);
+        if (!resp) return (NTSTATUS)0xC0000017u; /* STATUS_NO_MEMORY */
+        resp->MessageType = 0u;
+        if (!tt_getrandom_full(resp->ChallengeToClient, sizeof(resp->ChallengeToClient))) {
+            tt_heap_free(resp);
+            return (NTSTATUS)0xC0000017u;
+        }
+        if (ret_buf) *ret_buf = resp; else tt_heap_free(resp);
+        if (ret_len) *ret_len = sizeof(*resp);
+        return STATUS_SUCCESS_;
+    }
+
+    if (msg_type == 7u /* MsV1_0GenericPassthroughMessage */) {
+        struct MsvUniStr_ { USHORT Length; USHORT MaximumLength; WCHAR *Buffer; };
+        struct MsvPassthroughReq_ {
+            ULONG MessageType;
+            MsvUniStr_ DomainName;
+            MsvUniStr_ PackageName;
+            ULONG DataLength;
+            BYTE *LogonData;
+        };
+        if (submit_len < sizeof(MsvPassthroughReq_)) return STATUS_INVALID_PARAM_;
+        MsvPassthroughReq_ req{};
+        memcpy(&req, submit_buf, sizeof(req));
+        if ((req.DomainName.Length > req.DomainName.MaximumLength) ||
+            (req.DomainName.Length > 0 && (!req.DomainName.Buffer || !tt_mem_readable(req.DomainName.Buffer, req.DomainName.Length))) ||
+            (req.PackageName.Length > req.PackageName.MaximumLength) ||
+            (req.PackageName.Length > 0 && (!req.PackageName.Buffer || !tt_mem_readable(req.PackageName.Buffer, req.PackageName.Length))) ||
+            (req.DataLength > 0 && (!req.LogonData || !tt_mem_readable(req.LogonData, req.DataLength))))
+            return STATUS_INVALID_PARAM_;
+        if (proto_status) *proto_status = (NTSTATUS)0xC000005Eu; /* STATUS_NO_LOGON_SERVERS */
+        return STATUS_SUCCESS_;
+    }
+
+    if (proto_status) *proto_status = STATUS_NOT_SUPPORTED_;
     return STATUS_NOT_SUPPORTED_;
 }
 
@@ -4261,11 +4331,25 @@ static WINAPI NTSTATUS tt_LsaApLogonUserEx2(void *client_req, ULONG logon_type, 
 
 static WINAPI NTSTATUS tt_Msv1_0ExportSubAuthenticationRoutine(ULONG logon_level, void *logon_info, ULONG flags,
                                                               void *user_all, ULONG *which_fields, ULONG *user_flags,
-                                                              BOOL *authoritative, void *logoff_time, void *kickoff_time)
+                                                              BOOLEAN *authoritative, void *logoff_time, void *kickoff_time)
 {
-    (void)logon_level; (void)logon_info; (void)flags; (void)user_all;
-    (void)which_fields; (void)user_flags; (void)authoritative; (void)logoff_time; (void)kickoff_time;
-    return STATUS_NOT_SUPPORTED_;
+    (void)flags;
+    if (logon_level < 1u || logon_level > 7u) return (NTSTATUS)0xC0000003u; /* STATUS_INVALID_INFO_CLASS */
+    if (!logon_info || !tt_mem_readable(logon_info, sizeof(void *)) ||
+        !user_all || !tt_mem_readable(user_all, sizeof(ULONG)))
+        return STATUS_INVALID_PARAM_;
+    if (which_fields && !tt_mem_writable(which_fields, sizeof(*which_fields))) return STATUS_INVALID_PARAM_;
+    if (user_flags && !tt_mem_writable(user_flags, sizeof(*user_flags))) return STATUS_INVALID_PARAM_;
+    if (authoritative && !tt_mem_writable(authoritative, sizeof(*authoritative))) return STATUS_INVALID_PARAM_;
+    if (logoff_time && !tt_mem_writable(logoff_time, sizeof(int64_t))) return STATUS_INVALID_PARAM_;
+    if (kickoff_time && !tt_mem_writable(kickoff_time, sizeof(int64_t))) return STATUS_INVALID_PARAM_;
+    if (which_fields) *which_fields = 0;
+    if (user_flags) *user_flags = 0;
+    if (authoritative) *authoritative = 1;
+    int64_t never = 0x7FFFFFFFFFFFFFFFLL;
+    if (logoff_time) memcpy(logoff_time, &never, sizeof(never));
+    if (kickoff_time) memcpy(kickoff_time, &never, sizeof(never));
+    return STATUS_SUCCESS_;
 }
 
 static WINAPI BOOL tt_Msv1_0SubAuthenticationPresent(ULONG sub_auth_pkg)
