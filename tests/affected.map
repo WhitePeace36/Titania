@@ -18482,3 +18482,9 @@ src/ntdll_vm.cpp                     ^test_stubpe_clr_1440\b
 src/kernel32_ext.cpp                 ^test_stubpe_clr_1440\b
 src/loader_api.cpp                   ^test_stubpe_clr_1440\b
 tests/test_stubpe_clr_1440.c         ^test_stubpe_clr_1440\b
+# Pass-1 Win11 26100 Differential Fuzzer Wave F7
+src/wic.cpp                          ^test_fuzz_f7_1440\b
+src/wic_meta.cpp                     ^test_fuzz_f7_1440\b
+src/wic_formats.cpp                  ^test_fuzz_f7_1440\b
+src/wic_codecs.cpp                   ^test_fuzz_f7_1440\b
+tests/test_fuzz_f7_1440.c            ^test_fuzz_f7_1440\b

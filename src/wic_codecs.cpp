@@ -1236,13 +1236,13 @@ static inline BYTE mask_val(uint32_t v, uint32_t m)
 class BmpBackend final : public wic_decoder_backend {
 public:
     bool dib = false;    /* no BITMAPFILEHEADER (ICO entries) */
-    size_t hdr = 0, bits = 0, embed_len = 0;
-    int bpp = 0, comp = 0, embed_tjpf = 0, embed_inv = 0; LONG width = 0, height = 0; bool topdown = false;
+    size_t hdr = 0, bits = 0;
+    int bpp = 0, comp = 0; LONG width = 0, height = 0; bool topdown = false;
     uint32_t masks[4] = {};
-    enum { RAW, BITFIELDS_GENERIC, RLE8, RLE4, EMBED_JPEG, EMBED_PNG } mode = RAW;
+    enum { RAW, BITFIELDS_GENERIC, RLE8, RLE4 } mode = RAW;
     HRESULT parse() override
     {
-        hdr = 0; bits = 0; embed_len = 0; bpp = 0; comp = 0; embed_tjpf = 0; embed_inv = 0; width = 0; height = 0; topdown = false;
+        hdr = 0; bits = 0; bpp = 0; comp = 0; width = 0; height = 0; topdown = false;
         memset(masks, 0, sizeof masks); mode = RAW;
         const BYTE *p = data->p; size_t n = data->n;
         size_t o = 0;
@@ -1255,14 +1255,12 @@ public:
         wic_frame_info f;
         std::vector<WICColor> pal;
         int palent;
-        uint32_t size_image = 0;
         if (hsize == 12) {   /* BITMAPCOREHEADER */
             width = le16(p + o + 4); height = (int16_t)le16(p + o + 6); bpp = le16(p + o + 10); comp = 0; palent = 3;
         } else {
             if (hsize < 40 || hsize > 124) return WINCODEC_ERR_UNKNOWNIMAGEFORMAT;   /* no BITMAPINFOHEADER..V5HEADER (Win11 26100) */
             if (hsize > n - o) return WINCODEC_ERR_BADHEADER;   /* not o + hsize: wraps in 32 bits */
             width = (LONG)le32(p + o + 4); height = (LONG)le32(p + o + 8); bpp = le16(p + o + 14); comp = (int)le32(p + o + 16);
-            size_image = le32(p + o + 20);
             LONG xppm = (LONG)le32(p + o + 24), yppm = (LONG)le32(p + o + 28);
             if (xppm > 0 && yppm > 0) { f.dx = xppm * 0.0254; f.dy = yppm * 0.0254; }
             palent = 4;
@@ -1275,31 +1273,8 @@ public:
         if (width <= 0 || !height || height == INT32_MIN) return WINCODEC_ERR_BADHEADER;
         topdown = height < 0;
         f.w = (UINT)width; f.h = (UINT)(topdown ? -height : height);
-        if (comp == 4 /* BI_JPEG */ || comp == 5 /* BI_PNG */) {
-            if (dib) bits = o + hsize;
-            if (bits >= n) return WINCODEC_ERR_BADHEADER;
-            size_t avail = n - bits;
-            embed_len = (size_image > 0 && size_image <= avail) ? (size_t)size_image : avail;
-            if (comp == 5) {
-                wic_buf tmp; UINT pw = 0, ph = 0;
-                HRESULT hr = wic_png_to_bgra(p + bits, embed_len, tmp, pw, ph);
-                if (FAILED(hr) || !pw || !ph) return FAILED(hr) ? hr : WINCODEC_ERR_BADIMAGE;
-                mode = EMBED_PNG;
-                f.w = pw; f.h = ph;
-                f.fmt = &GUID_WICPixelFormat32bppBGRA;
-            } else {
-                UINT jw = 0, jh = 0; int tjpf = 0, inv = 0;
-                if (!wic_jpeg_probe_mem(p + bits, embed_len, &jw, &jh, &tjpf, &inv)) return WINCODEC_ERR_BADIMAGE;
-                mode = EMBED_JPEG;
-                embed_tjpf = tjpf; embed_inv = inv;
-                f.w = jw; f.h = jh;
-                f.fmt = (tjpf == 6 /* TJPF_GRAY */) ? &GUID_WICPixelFormat8bppGray
-                      : (tjpf == 11 /* TJPF_CMYK */) ? &GUID_WICPixelFormat32bppCMYK
-                      : &GUID_WICPixelFormat24bppBGR;
-            }
-            frames.push_back(f);
-            return S_OK;
-        }
+        /* Win11 WIC BMP decoder does not support BI_JPEG (4) or BI_PNG (5) printer passthrough */
+        if (comp == 4 || comp == 5) return WINCODEC_ERR_UNSUPPORTEDOPERATION;
         if (bpp <= 8) {
             uint32_t used = hsize >= 40 ? le32(p + o + 32) : 0;
             uint32_t cnt = used ? std::min<uint32_t>(used, 256) : 1u << bpp;
@@ -1341,18 +1316,6 @@ public:
     {
         const wic_frame_info &f = frames[0];
         const BYTE *p = data->p; size_t n = data->n;
-        if (mode == EMBED_PNG) {
-            if (bits > n || embed_len > n - bits) return WINCODEC_ERR_BADIMAGE;
-            wic_buf tmp; UINT pw = 0, ph = 0;
-            HRESULT hr = wic_png_to_bgra(p + bits, embed_len, tmp, pw, ph);
-            if (FAILED(hr) || pw != f.w || ph != f.h) return FAILED(hr) ? hr : WINCODEC_ERR_BADIMAGE;
-            for (UINT y = 0; y < f.h; y++) memcpy(dst + (size_t)y * stride, tmp.p + (size_t)y * f.w * 4u, (size_t)f.w * 4u);
-            return S_OK;
-        }
-        if (mode == EMBED_JPEG) {
-            if (bits > n || embed_len > n - bits) return WINCODEC_ERR_BADIMAGE;
-            return wic_jpeg_decode_mem(p + bits, embed_len, dst, stride, f.w, f.h, embed_tjpf, embed_inv);
-        }
         uint64_t sstride = 0;
         if (!tt_dib_stride(f.w, (uint32_t)bpp, &sstride)) return WINCODEC_ERR_BADHEADER;
         auto row = [&](UINT y) -> BYTE * { return dst + (size_t)(topdown ? y : f.h - 1 - y) * stride; };
@@ -2176,8 +2139,6 @@ public:
     std::vector<std::shared_ptr<EncFrame>> frames;
     std::vector<WICColor> global_pal;
     bool has_global_pal = false;
-    std::vector<BYTE> encoder_icc;
-    EncThumb encoder_thumb;
     bool committed = false;
     WICDdsParameters dds_params = { 1, 1, 1, 1, 1, 77 /* DXGI_FORMAT_BC3_UNORM */, 1 /* WICDdsTexture2D */, 0 /* WICDdsAlphaModeUnknown */ };
     bool dds_bad_init = false;
@@ -2298,11 +2259,8 @@ public:
         if (count && !ctx) return E_INVALIDARG;
         if (!stream) return WINCODEC_ERR_NOTINITIALIZED;
         if (committed) return WINCODEC_ERR_WRONGSTATE;
-        if (*codec->container != GUID_ContainerFormatPng && *codec->container != GUID_ContainerFormatJpeg &&
-            *codec->container != GUID_ContainerFormatTiff)
-            return WINCODEC_ERR_UNSUPPORTEDOPERATION;
-        SelfPin self_pin(static_cast<IWICBitmapEncoder_ *>(this));
-        return wic_extract_icc_from_contexts(count, ctx, encoder_icc);
+        /* Win11 26100 native PNG/JPEG/TIFF/BMP/GIF/ICO encoders only support frame-level SetColorContexts */
+        return WINCODEC_ERR_UNSUPPORTEDOPERATION;
     }
     HRESULT WINAPI SetPalette(IWICPalette_ *p) override
     {
@@ -2321,10 +2279,8 @@ public:
         if (!s) return E_INVALIDARG;
         if (!stream) return WINCODEC_ERR_NOTINITIALIZED;
         if (committed) return WINCODEC_ERR_WRONGSTATE;
-        if (*codec->container != GUID_ContainerFormatJpeg && *codec->container != GUID_ContainerFormatTiff)
-            return WINCODEC_ERR_UNSUPPORTEDOPERATION;
-        SelfPin self_pin(static_cast<IWICBitmapEncoder_ *>(this));
-        return wic_capture_thumb_bgr24(s, encoder_thumb);
+        /* Win11 26100 native JPEG/TIFF/PNG/BMP/GIF/ICO encoders only support frame-level SetThumbnail */
+        return WINCODEC_ERR_UNSUPPORTEDOPERATION;
     }
     HRESULT WINAPI SetPreview(IWICBitmapSource_ *) override { return WINCODEC_ERR_UNSUPPORTEDOPERATION; }
     HRESULT WINAPI CreateNewFrame(IWICBitmapFrameEncode_ **out, IPropertyBag2_ **opts) override
@@ -2380,20 +2336,6 @@ public:
         auto *out = new (std::nothrow) tt::TryBuf();
         if (!out) return E_OUTOFMEMORY;
         tt::UnwindUndo out_undo(out, [](void *p) { delete (tt::TryBuf *)p; });
-        if (!encoder_icc.empty()) {
-            for (auto &fr : frames) if (fr->icc_profile.empty()) fr->icc_profile = encoder_icc;
-        }
-        if (encoder_thumb.bgr.p && !frames[0]->thumb.bgr.p) {
-            frames[0]->thumb.w = encoder_thumb.w;
-            frames[0]->thumb.h = encoder_thumb.h;
-            frames[0]->thumb.stride = encoder_thumb.stride;
-            if (!frames[0]->thumb.bgr.alloc(encoder_thumb.bgr.n)) {
-                out_undo.end();
-                delete out;
-                return E_OUTOFMEMORY;
-            }
-            memcpy(frames[0]->thumb.bgr.p, encoder_thumb.bgr.p, encoder_thumb.bgr.n);
-        }
         HRESULT hr = kind->write_multi ? kind->write_multi(*out, frames, global_pal) : kind->write(*out, *frames[0]);
         if (SUCCEEDED(hr)) hr = wic_stream_write(stream, (const BYTE *)out->data(), out->size());
         if (SUCCEEDED(hr) && *codec->container == GUID_ContainerFormatBmp) { uint64_t np = 0; tt::AppCall app; stream->Seek(0, 0, &np); }

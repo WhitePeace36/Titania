@@ -995,9 +995,16 @@ static void test_wic(void)
     CHECK(hr == WINCODEC_ERR_COMPONENTNOTFOUND && bad_qw == NULL,
           "S141-OPEN-7 CreateQueryWriter(ContainerFormatPng) hr=%#lx qw=%p", (unsigned long)hr, bad_qw);
     static const GUID GUID_MetadataFormatApp1_T = { 0x8fd3dfc3, 0xf951, 0x492b, { 0x81, 0x7f, 0x69, 0xc2, 0xe6, 0xd9, 0xa5, 0xb0 } };
-    static const BYTE app1_hdr[] = { 'E', 'x', 'i', 'f', 0, 0, 'I', 'I', 42, 0, 8, 0, 0, 0 };
-    IStream *es = make_mem_stream(app1_hdr, sizeof(app1_hdr));
+    /* Win11 26100 (p8s3_win26100_{x64,x86}.tsv:477): unframed Exif\0\0 does NOT match JPEG App1; framed FF E1 <len> Exif\0\0 matches */
+    static const BYTE app1_unframed[] = { 'E', 'x', 'i', 'f', 0, 0, 'I', 'I', 42, 0, 8, 0, 0, 0 };
+    static const BYTE app1_hdr[] = { 0xFF, 0xE1, 0x00, 0x10, 'E', 'x', 'i', 'f', 0, 0, 'I', 'I', 42, 0, 8, 0, 0, 0 };
+    IStream *eu = make_mem_stream(app1_unframed, sizeof(app1_unframed));
     GUID matched = { 0 };
+    hr = pMatchMeta(&GUID_ContainerFormatJpeg, NULL, eu, &matched);
+    CHECK(hr == WINCODEC_ERR_COMPONENTNOTFOUND,
+          "WICMatchMetadataContent JPEG unframed Exif hr=%#lx", (unsigned long)hr);
+    IStream_Release(eu);
+    IStream *es = make_mem_stream(app1_hdr, sizeof(app1_hdr));
     hr = pMatchMeta(&GUID_ContainerFormatJpeg, NULL, es, &matched);
     CHECK(hr == S_OK && IsEqualGUID(&matched, &GUID_MetadataFormatApp1_T),
           "WICMatchMetadataContent JPEG App1 hr=%#lx", (unsigned long)hr);
@@ -1042,10 +1049,11 @@ static void test_wic(void)
         CHECK(SUCCEEDED(hr), "CreateEncoder %s hr=%#lx", fnames[fi], (unsigned long)hr);
         hr = IWICBitmapEncoder_Initialize(enc, os, WICBitmapEncoderNoCache);
         CHECK(SUCCEEDED(hr), "Encoder::Init %s hr=%#lx", fnames[fi], (unsigned long)hr);
-        /* Test Encoder::SetColorContexts on PNG, FrameEncode::SetColorContexts on JPEG/TIFF */
+        /* Win11 26100 (p8s3_win26100_{x64,x86}.tsv:500,507,508): encoder-level SetColorContexts/SetThumbnail are unsupported;
+         * ICC & thumbnails are frame-level via IWICBitmapFrameEncode */
         if (fi == 0) {
             hr = IWICBitmapEncoder_SetColorContexts(enc, 1, &cc_in);
-            CHECK(SUCCEEDED(hr), "Encoder::SetColorContexts %s hr=%#lx", fnames[fi], (unsigned long)hr);
+            CHECK(hr == WINCODEC_ERR_UNSUPPORTEDOPERATION, "Encoder::SetColorContexts %s hr=%#lx", fnames[fi], (unsigned long)hr);
         }
         hr = IWICBitmapEncoder_CreateNewFrame(enc, &fe, NULL);
         CHECK(SUCCEEDED(hr), "CreateNewFrame %s", fnames[fi]);
@@ -1054,9 +1062,9 @@ static void test_wic(void)
         CHECK(SUCCEEDED(IWICBitmapFrameEncode_SetSize(fe, 4, 4)), "SetSize %s", fnames[fi]);
         WICPixelFormatGUID pf = GUID_WICPixelFormat24bppBGR;
         CHECK(SUCCEEDED(IWICBitmapFrameEncode_SetPixelFormat(fe, &pf)), "SetPixelFormat %s", fnames[fi]);
+        hr = IWICBitmapFrameEncode_SetColorContexts(fe, 1, &cc_in);
+        CHECK(SUCCEEDED(hr), "FrameEncode::SetColorContexts %s hr=%#lx", fnames[fi], (unsigned long)hr);
         if (fi != 0) {
-            hr = IWICBitmapFrameEncode_SetColorContexts(fe, 1, &cc_in);
-            CHECK(SUCCEEDED(hr), "FrameEncode::SetColorContexts %s hr=%#lx", fnames[fi], (unsigned long)hr);
             if (fi == 1) {
                 /* Review #6: hostile ColorContext returning got > sz must be rejected */
                 BadColorCtx bcc = { bcc_vtbl, 1 };
@@ -1073,9 +1081,11 @@ static void test_wic(void)
                     (void)IWICMetadataQueryWriter_SetMetadataByName(fqw, L"/app1/ifd/{ushort=270}", &pv);
                     IWICMetadataQueryWriter_Release(fqw);
                 }
-                /* Test encoder-level SetThumbnail on JPEG */
+                /* Encoder-level SetThumbnail on JPEG is unsupported on Win11; frame-level SetThumbnail roundtrips */
                 hr = IWICBitmapEncoder_SetThumbnail(enc, (IWICBitmapSource *)thumb_bmp);
-                CHECK(SUCCEEDED(hr), "Encoder::SetThumbnail JPEG hr=%#lx", (unsigned long)hr);
+                CHECK(hr == WINCODEC_ERR_UNSUPPORTEDOPERATION, "Encoder::SetThumbnail JPEG hr=%#lx", (unsigned long)hr);
+                hr = IWICBitmapFrameEncode_SetThumbnail(fe, (IWICBitmapSource *)thumb_bmp);
+                CHECK(SUCCEEDED(hr), "FrameEncode::SetThumbnail JPEG hr=%#lx", (unsigned long)hr);
             } else {
                 hr = IWICBitmapFrameEncode_SetThumbnail(fe, (IWICBitmapSource *)thumb_bmp);
                 CHECK(SUCCEEDED(hr), "FrameEncode::SetThumbnail %s hr=%#lx", fnames[fi], (unsigned long)hr);
@@ -1178,7 +1188,7 @@ static void test_wic(void)
         free(ebytes);
     }
 
-    /* 5d. BMP BI_PNG (5) and BI_JPEG (4) decoding */
+    /* 5d. Win11 26100 (p8s3_win26100_{x64,x86}.tsv:891,899,931): WICBmpDecoder rejects printer-only BI_PNG (5) and BI_JPEG (4) */
     for (int mode = 0; mode < 2; mode++) {
         const BYTE *payload = mode == 0 ? encoded_png : encoded_jpeg;
         size_t plen = mode == 0 ? encoded_png_len : encoded_jpeg_len;
@@ -1200,30 +1210,9 @@ static void test_wic(void)
         IStream *bs = make_mem_stream(bmp, total);
         IWICBitmapDecoder *dec = NULL;
         hr = IWICImagingFactory_CreateDecoderFromStream(fac, bs, NULL, 0, &dec);
-        CHECK(hr == S_OK && dec != NULL, "BMP BI_%s decode hr=%#lx", mode == 0 ? "PNG" : "JPEG", (unsigned long)hr);
-        if (dec) {
-            IWICBitmapFrameDecode *fr = NULL;
-            hr = IWICBitmapDecoder_GetFrame(dec, 0, &fr);
-            CHECK(hr == S_OK && fr != NULL, "BMP BI_%s GetFrame", mode == 0 ? "PNG" : "JPEG");
-            if (fr) {
-                UINT bw = 0, bh = 0;
-                IWICBitmapFrameDecode_GetSize(fr, &bw, &bh);
-                CHECK(bw == 4 && bh == 4, "BMP BI_%s size=%ux%u", mode == 0 ? "PNG" : "JPEG", bw, bh);
-                IWICFormatConverter *conv = NULL;
-                IWICImagingFactory_CreateFormatConverter(fac, &conv);
-                hr = IWICFormatConverter_Initialize(conv, (IWICBitmapSource *)fr, &GUID_WICPixelFormat24bppBGR,
-                                                    WICBitmapDitherTypeNone, NULL, 0.0, WICBitmapPaletteTypeCustom);
-                BYTE out_px[4 * 4 * 3] = { 0 };
-                CHECK(SUCCEEDED(hr) && SUCCEEDED(IWICFormatConverter_CopyPixels(conv, NULL, 12, sizeof(out_px), out_px)),
-                      "BMP BI_%s CopyPixels", mode == 0 ? "PNG" : "JPEG");
-                /* Red channel (index 2) ~0xE0, Blue (index 0) ~0x10 */
-                CHECK(out_px[2] > 0xB0 && out_px[0] < 0x40, "BMP BI_%s pixel B=%#x G=%#x R=%#x",
-                      mode == 0 ? "PNG" : "JPEG", out_px[0], out_px[1], out_px[2]);
-                IWICFormatConverter_Release(conv);
-                IWICBitmapFrameDecode_Release(fr);
-            }
-            IWICBitmapDecoder_Release(dec);
-        }
+        CHECK(hr == WINCODEC_ERR_UNSUPPORTEDOPERATION && dec == NULL,
+              "BMP BI_%s rejected hr=%#lx", mode == 0 ? "PNG" : "JPEG", (unsigned long)hr);
+        if (dec) IWICBitmapDecoder_Release(dec);
         IStream_Release(bs);
         free(bmp);
     }

@@ -599,9 +599,9 @@ public:
         };
         if (fmt == GUID_MetadataFormatChunktEXt) {
             const BYTE *d = p; size_t len = n;
-            if (n >= 12 && !memcmp(p + 4, "tEXt", 4)) {
+            if (n >= 8 && !memcmp(p + 4, "tEXt", 4)) {
                 uint32_t clen = be32(p);
-                if ((uint64_t)clen + 12 <= n) { d = p + 8; len = clen; }
+                if ((uint64_t)clen + 8 <= n) { d = p + 8; len = clen; }
             }
             const BYTE *z = len ? (const BYTE *)memchr(d, 0, len) : nullptr;
             if (z) {
@@ -611,16 +611,15 @@ public:
                 push_item_ref(fresh, it);
             }
         } else if (fmt == GUID_MetadataFormatChunkgAMA) {
-            const BYTE *d = (n >= 16 && !memcmp(p + 4, "gAMA", 4)) ? p + 8 : p;
+            const BYTE *d = (n >= 12 && !memcmp(p + 4, "gAMA", 4)) ? p + 8 : p;
             size_t len = (d == p) ? n : n - 8;
             if (len >= 4) add_w("ImageGamma", wic_pv_ui(VT_UI4, be32(d)));
             else init_defaults_into(fresh);
         } else if (fmt == GUID_MetadataFormatChunkhIST) {
             const BYTE *d = p; size_t len = n;
-            if (n >= 12 && !memcmp(p + 4, "hIST", 4)) {
-                size_t clen = be32(p);
-                d = p + 8;
-                len = clen <= n - 8 ? clen : n - 8;
+            if (n >= 8 && !memcmp(p + 4, "hIST", 4)) {
+                uint32_t clen = be32(p);
+                if ((uint64_t)clen + 8 <= n) { d = p + 8; len = clen; }
             }
             size_t cnt = len / 2;
             PROPVARIANT v; memset(&v, 0, sizeof v);
@@ -635,7 +634,7 @@ public:
             }
             add_w("Frequencies", v);
         } else if (fmt == GUID_MetadataFormatChunktIME) {
-            const BYTE *d = (n >= 19 && !memcmp(p + 4, "tIME", 4)) ? p + 8 : p;
+            const BYTE *d = (n >= 15 && !memcmp(p + 4, "tIME", 4)) ? p + 8 : p;
             size_t len = (d == p) ? n : n - 8;
             if (len >= 7) {
                 add_w("Year", wic_pv_ui(VT_UI2, be16(d))); add_w("Month", wic_pv_ui(VT_UI1, d[2]));
@@ -645,10 +644,9 @@ public:
         } else if (fmt == GUID_MetadataFormatChunkbKGD) {
             const BYTE *d = p;
             size_t len = n;
-            if (n >= 12 && !memcmp(p + 4, "bKGD", 4)) {
-                size_t clen = be32(p);
-                d = p + 8;
-                len = (clen <= n - 8) ? clen : (n - 8);
+            if (n >= 8 && !memcmp(p + 4, "bKGD", 4)) {
+                uint32_t clen = be32(p);
+                if ((uint64_t)clen + 8 <= n) { d = p + 8; len = clen; }
             }
             if (len == 1) {
                 add_w("BackgroundColor", wic_pv_ui(VT_UI1, d[0]));
@@ -670,11 +668,11 @@ public:
                 init_defaults_into(fresh);
             }
         } else if (fmt == GUID_MetadataFormatChunksRGB) {
-            const BYTE *d = (n >= 13 && !memcmp(p + 4, "sRGB", 4)) ? p + 8 : p;
+            const BYTE *d = (n >= 9 && !memcmp(p + 4, "sRGB", 4)) ? p + 8 : p;
             size_t len = (d == p) ? n : n - 8;
             if (len >= 1) add_w("RenderingIntent", wic_pv_ui(VT_UI1, d[0]));
         } else if (fmt == GUID_MetadataFormatChunkcHRM) {
-            const BYTE *d = (n >= 44 && !memcmp(p + 4, "cHRM", 4)) ? p + 8 : p;
+            const BYTE *d = (n >= 40 && !memcmp(p + 4, "cHRM", 4)) ? p + 8 : p;
             size_t len = (d == p) ? n : n - 8;
             if (len >= 32) {
                 static const char *const names[] = { "WhitePointX", "WhitePointY", "RedX", "RedY", "GreenX", "GreenY", "BlueX", "BlueY" };
@@ -1251,10 +1249,7 @@ public:
         }
         bu.end();
         delete buf;
-        if (SUCCEEDED(hr) && clear) {
-            tt::ScopedLock l(mu);
-            dirty = false;
-        }
+        (void)clear; /* Win11 26100 metadata writers keep IsDirty() == S_OK across SaveEx */
         return hr;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override
@@ -3073,7 +3068,8 @@ static const BYTE pat_time_b[8] = { 0, 0, 0, 0, 't', 'I', 'M', 'E' };
 static const BYTE pat_srgb_b[8] = { 0, 0, 0, 0, 's', 'R', 'G', 'B' };
 static const BYTE pat_iccp_b[8] = { 0, 0, 0, 0, 'i', 'C', 'C', 'P' };
 static const BYTE pat_bkgd_b[8] = { 0, 0, 0, 0, 'b', 'K', 'G', 'D' };
-static const BYTE pat_app0_b[5] = { 'J', 'F', 'I', 'F', 0 };
+static const BYTE pat_app0_b[9] = { 0xff, 0xe0, 0, 0, 'J', 'F', 'I', 'F', 0 };
+static const BYTE pat_app0_m[9] = { 0xff, 0xff, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff };
 static const BYTE pat_png_m[8]  = { 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff };
 static const BYTE pat_gif_lsd_b[6] = { 'G', 'I', 'F', '8', '9', 'a' };
 static const BYTE pat_gif_lsd_m[6] = { 0xff, 0xff, 0xff, 0xff, 0, 0xff };
@@ -3081,7 +3077,8 @@ static const BYTE pat_gif_imd_b[1] = { 0x2c };
 static const BYTE pat_gif_gce_b[2] = { 0x21, 0xf9 };
 static const BYTE pat_gif_ape_b[2] = { 0x21, 0xff };
 static const BYTE pat_gif_cmt_b[2] = { 0x21, 0xfe };
-static const BYTE pat_app1_b[6]    = { 'E', 'x', 'i', 'f', 0, 0 };
+static const BYTE pat_app1_b[10]   = { 0xff, 0xe1, 0, 0, 'E', 'x', 'i', 'f', 0, 0 };
+static const BYTE pat_app1_m[10]   = { 0xff, 0xff, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
 static const BYTE pat_ff_m[6]      = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
 static const BYTE pat_xmp_s_b[1]   = { 0 };
 static const BYTE pat_xmp_s_m[1]   = { 0 };
@@ -3101,13 +3098,13 @@ static const MetaPatDef p_time[] = { { &GUID_ContainerFormatPng, 0, 8, pat_time_
 static const MetaPatDef p_srgb[] = { { &GUID_ContainerFormatPng, 0, 8, pat_srgb_b, pat_png_m, 0 } };
 static const MetaPatDef p_iccp[] = { { &GUID_ContainerFormatPng, 0, 8, pat_iccp_b, pat_png_m, 0 } };
 static const MetaPatDef p_bkgd[] = { { &GUID_ContainerFormatPng, 0, 8, pat_bkgd_b, pat_png_m, 0 } };
-static const MetaPatDef p_app0[] = { { &GUID_ContainerFormatJpeg, 0, 5, pat_app0_b, pat_ff_m, 0 } };
+static const MetaPatDef p_app0[] = { { &GUID_ContainerFormatJpeg, 0, 9, pat_app0_b, pat_app0_m, 4 } };
 static const MetaPatDef p_lsd[]  = { { &GUID_ContainerFormatGif, 0, 6, pat_gif_lsd_b, pat_gif_lsd_m, 0 } };
 static const MetaPatDef p_imd[]  = { { &GUID_ContainerFormatGif, 0, 1, pat_gif_imd_b, pat_ff_m, 0 } };
 static const MetaPatDef p_gce[]  = { { &GUID_ContainerFormatGif, 0, 2, pat_gif_gce_b, pat_ff_m, 0 } };
 static const MetaPatDef p_ape[]  = { { &GUID_ContainerFormatGif, 0, 2, pat_gif_ape_b, pat_ff_m, 0 } };
 static const MetaPatDef p_cmt[]  = { { &GUID_ContainerFormatGif, 0, 2, pat_gif_cmt_b, pat_ff_m, 0 } };
-static const MetaPatDef p_app1[] = { { &GUID_ContainerFormatJpeg, 0, 6, pat_app1_b, pat_ff_m, 0 } };
+static const MetaPatDef p_app1[] = { { &GUID_ContainerFormatJpeg, 0, 10, pat_app1_b, pat_app1_m, 4 } };
 static const MetaPatDef p_xmp_struct[] = { { &GUID_MetadataFormatXMP, 0, 1, pat_xmp_s_b, pat_xmp_s_m, 0 } };
 
 static const MetaHandlerDef meta_handlers[] = {
@@ -3286,9 +3283,36 @@ public:
     }
     HRESULT WINAPI GetHeader(const GUID *container, UINT size, WICMetadataHeader *hdr, UINT *actual) override
     {
-        (void)size; (void)hdr;
-        if (!container || !actual) return E_INVALIDARG;
-        return WINCODEC_ERR_COMPONENTNOTFOUND;
+        if (!container || !tt_mem_readable(container, sizeof(*container)) || !actual || !tt_mem_writable(actual, sizeof(*actual)))
+            return E_INVALIDARG;
+        GUID cg{};
+        memcpy(&cg, container, sizeof(cg));
+        const BYTE *pat = nullptr;
+        if (cg == GUID_ContainerFormatPng) {
+            if (*h->fmt == GUID_MetadataFormatChunktEXt) pat = pat_text_b;
+            else if (*h->fmt == GUID_MetadataFormatChunkgAMA) pat = pat_gama_b;
+            else if (*h->fmt == GUID_MetadataFormatChunkcHRM) pat = pat_chrm_b;
+            else if (*h->fmt == GUID_MetadataFormatChunkhIST) pat = pat_hist_b;
+            else if (*h->fmt == GUID_MetadataFormatChunktIME) pat = pat_time_b;
+            else if (*h->fmt == GUID_MetadataFormatChunksRGB) pat = pat_srgb_b;
+            else if (*h->fmt == GUID_MetadataFormatChunkiCCP) pat = pat_iccp_b;
+            else if (*h->fmt == GUID_MetadataFormatChunkbKGD) pat = pat_bkgd_b;
+        }
+        if (!pat) return WINCODEC_ERR_COMPONENTNOTFOUND;
+        const UINT total = (UINT)(sizeof(WICMetadataHeader) + 8u);
+        if (!tt_poke(actual, total)) return E_INVALIDARG;
+        if (!hdr) return S_OK;
+        if (size < total) return WINCODEC_ERR_INSUFFICIENTBUFFER;
+        if (!tt_mem_writable(hdr, total)) return E_INVALIDARG;
+        BYTE *extra = (BYTE *)(hdr + 1);
+        WICMetadataHeader out{};
+        out.Position = 0;
+        out.Length = 8u;
+        out.Header = extra;
+        out.DataOffset = 0;
+        memcpy(hdr, &out, sizeof(out));
+        memcpy(extra, pat, 8u);
+        return S_OK;
     }
     HRESULT WINAPI CreateInstance(IWICMetadataWriter_ **w) override
     {
@@ -3420,6 +3444,7 @@ HRESULT wic_create_metadata_reader_from_container(const GUID *container, const G
     uint64_t saved = 0, np = 0;
     { tt::AppCall app; (void)s->Seek(0, 1, &saved); }
     const MetaHandlerDef *found = nullptr;
+    uint64_t data_off = 0;
     for (const auto &h : meta_handlers) {
         if (h.writer || !h.npats) continue;
         for (UINT i = 0; i < h.npats; i++) {
@@ -3435,11 +3460,12 @@ HRESULT wic_create_metadata_reader_from_container(const GUID *container, const G
             if (FAILED(hr) || got < pd.len) continue;
             bool ok = true;
             for (UINT k = 0; k < pd.len; k++) if ((buf[k] & pd.mask[k]) != (pd.pat[k] & pd.mask[k])) { ok = false; break; }
-            if (ok) { found = &h; break; }
+            if (ok) { found = &h; data_off = pd.data_off; break; }
         }
         if (found) break;
     }
-    { tt::AppCall app; (void)s->Seek((int64_t)saved, 0, &np); }
+    if (saved > (uint64_t)INT64_MAX || data_off > (uint64_t)INT64_MAX - saved) return E_INVALIDARG;
+    { tt::AppCall app; (void)s->Seek((int64_t)(saved + data_off), 0, &np); }
     if (!found) {
         if (opts & WICMetadataCreationFailUnknown) return WINCODEC_ERR_COMPONENTNOTFOUND;
         found = &meta_handlers[0];   /* Unknown */

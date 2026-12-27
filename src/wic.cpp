@@ -3308,6 +3308,73 @@ static HRESULT wic_query_persist_stream(tt::IUnknown *w, IWICPersistStream_ **ou
     return WINCODEC_ERR_UNSUPPORTEDOPERATION;
 }
 
+static bool wic_writer_header(const GUID &container, tt::IUnknown *w, IWICPersistStream_ *ps, BYTE out[64], UINT *out_len)
+{
+    *out_len = 0;
+    IWICMetadataWriter_ *mw = nullptr;
+    GUID iid = IID_IWICMetadataWriter;
+    HRESULT hr;
+    { asm volatile("" : "+m"(iid)); tt::AppCall app; hr = w->QueryInterface(iid, (void **)&mw); }
+    if (FAILED(hr) || !mw) return false;
+    tt::UnwindUndo mw_undo(mw, [](void *p) { tt::com_release_safe((IWICMetadataWriter_ *)p); });
+    tt::IUnknown *hi = nullptr;
+    if (tt_probe_com_slots(mw, { 4 })) {
+        tt::AppCall app;
+        hr = mw->GetMetadataHandlerInfo((void **)&hi);
+    } else {
+        hr = E_FAIL;
+    }
+    mw_undo.end();
+    tt::com_release_safe(mw);
+    if ((FAILED(hr) || !hi) && ps && tt_probe_com_slots(ps, { 3 })) {
+        GUID clsid = {};
+        HRESULT chr;
+        { tt::AppCall app; chr = ps->GetClassID(&clsid); }
+        if (SUCCEEDED(chr)) {
+            IWICComponentInfo_ *ci = nullptr;
+            if (SUCCEEDED(wic_create_component_info(clsid, &ci)) && ci) hi = ci;
+        }
+    }
+    if (!hi) return false;
+    if (!tt_probe_com_slots(hi, { 0 })) return false;
+    tt::UnwindUndo hi_undo(hi, [](void *p) { tt::com_release_safe((tt::IUnknown *)p); });
+    IWICMetadataWriterInfo_ *wi = nullptr;
+    iid = IID_IWICMetadataWriterInfo;
+    { asm volatile("" : "+m"(iid)); tt::AppCall app; hr = hi->QueryInterface(iid, (void **)&wi); }
+    hi_undo.end();
+    tt::com_release_safe(hi);
+    if (FAILED(hr) || !wi) return false;
+    tt::UnwindUndo wi_undo(wi, [](void *p) { tt::com_release_safe((IWICMetadataWriterInfo_ *)p); });
+    if (!tt_probe_com_slots(wi, { 18 })) { wi_undo.end(); tt::com_release_safe(wi); return false; }
+    UINT need = 0;
+    { tt::AppCall app; hr = wi->GetHeader(&container, 0, nullptr, &need); }
+    if (FAILED(hr) || need < sizeof(WICMetadataHeader) || need > 4096u) {
+        wi_undo.end();
+        tt::com_release_safe(wi);
+        return false;
+    }
+    BYTE *gbuf = (BYTE *)tt_heap_alloc(need, true);
+    if (!gbuf) { wi_undo.end(); tt::com_release_safe(wi); return false; }
+    tt::UnwindUndo gb_undo(gbuf, tt_heap_free);
+    UINT got = 0;
+    { tt::AppCall app; hr = wi->GetHeader(&container, need, (WICMetadataHeader *)gbuf, &got); }
+    bool ok = false;
+    if (SUCCEEDED(hr)) {
+        WICMetadataHeader hdr{};
+        memcpy(&hdr, gbuf, sizeof(hdr));
+        if (hdr.Length > 0 && hdr.Length <= 64u && hdr.Header && tt_mem_readable(hdr.Header, hdr.Length)) {
+            memcpy(out, hdr.Header, hdr.Length);
+            *out_len = (UINT)hdr.Length;
+            ok = true;
+        }
+    }
+    gb_undo.end();
+    tt_heap_free(gbuf);
+    wi_undo.end();
+    tt::com_release_safe(wi);
+    return ok;
+}
+
 static WINAPI HRESULT tt_WICGetMetadataContentSize(const GUID *fmt, tt::IUnknown *w, uint64_t *size)
 {
     if (!fmt || !tt_mem_readable(fmt, sizeof(*fmt)) || !size || !tt_mem_writable(size, sizeof(*size))) return E_INVALIDARG;
@@ -3322,6 +3389,18 @@ static WINAPI HRESULT tt_WICGetMetadataContentSize(const GUID *fmt, tt::IUnknown
     uint64_t sz = 0;
     if (!tt_probe_com_slots(ps, { 7 })) { ps_undo.end(); tt::com_release_safe(ps); return E_INVALIDARG; }
     { tt::AppCall app; hr = ps->GetSizeMax(&sz); }
+    if (SUCCEEDED(hr)) {
+        BYTE hdr[64];
+        UINT hdr_len = 0;
+        if (wic_writer_header(container, w, ps, hdr, &hdr_len)) {
+            if (sz > UINT64_MAX - hdr_len) {
+                ps_undo.end();
+                tt::com_release_safe(ps);
+                return WIC_E_OVERFLOW;
+            }
+            sz += hdr_len;
+        }
+    }
     ps_undo.end();
     tt::com_release_safe(ps);
     if (FAILED(hr)) return hr;
@@ -3379,16 +3458,43 @@ static WINAPI HRESULT tt_WICSerializeMetadataContent(const GUID *fmt, tt::IUnkno
 {
     if (!fmt || !tt_mem_readable(fmt, sizeof(*fmt))) return E_INVALIDARG;
     if (!tt_probe_com_iface(w, 3, true) || !tt_probe_com_iface(s, 6, true)) return E_INVALIDARG;
+    GUID container{};
+    memcpy(&container, fmt, sizeof container);
     IWICPersistStream_ *ps = nullptr;
     bool is_wic_ps = false;
     HRESULT hr = wic_query_persist_stream(w, &ps, &is_wic_ps);
     if (FAILED(hr) || !ps) return hr;
     tt::UnwindUndo ps_undo(ps, [](void *p) { tt::com_release_safe((IWICPersistStream_ *)p); });
+    if (!tt_probe_com_slots(ps, { is_wic_ps ? 9u : 6u })) { ps_undo.end(); tt::com_release_safe(ps); return E_INVALIDARG; }
+    BYTE hdr[64];
+    UINT hdr_len = 0;
+    if (wic_writer_header(container, w, ps, hdr, &hdr_len) && hdr_len > 0) {
+        if (container == GUID_ContainerFormatPng && hdr_len == 8u) {
+            if (!tt_probe_com_slots(ps, { 7 })) { ps_undo.end(); tt::com_release_safe(ps); return E_INVALIDARG; }
+            uint64_t csz = 0;
+            { tt::AppCall app; hr = ps->GetSizeMax(&csz); }
+            if (FAILED(hr)) { ps_undo.end(); tt::com_release_safe(ps); return hr; }
+            if (csz > UINT32_MAX) { ps_undo.end(); tt::com_release_safe(ps); return WIC_E_OVERFLOW; }
+            uint32_t clen = (uint32_t)csz;
+            hdr[0] = (BYTE)(clen >> 24);
+            hdr[1] = (BYTE)(clen >> 16);
+            hdr[2] = (BYTE)(clen >> 8);
+            hdr[3] = (BYTE)clen;
+        }
+        BYTE *ghdr = (BYTE *)tt_heap_alloc(hdr_len, false);
+        if (!ghdr) { ps_undo.end(); tt::com_release_safe(ps); return E_OUTOFMEMORY; }
+        memcpy(ghdr, hdr, hdr_len);
+        tt::UnwindUndo gh_undo(ghdr, tt_heap_free);
+        ULONG written = 0;
+        { tt::AppCall app; hr = s->Write(ghdr, hdr_len, &written); }
+        gh_undo.end();
+        tt_heap_free(ghdr);
+        if (FAILED(hr)) { ps_undo.end(); tt::com_release_safe(ps); return hr; }
+        if (written < hdr_len) { ps_undo.end(); tt::com_release_safe(ps); return WINCODEC_ERR_STREAMWRITE; }
+    }
     if (is_wic_ps) {
-        if (!tt_probe_com_slots(ps, { 9 })) { ps_undo.end(); tt::com_release_safe(ps); return E_INVALIDARG; }
         { tt::AppCall app; hr = ps->SaveEx(s, opt, TRUE); }
     } else {
-        if (!tt_probe_com_slots(ps, { 6 })) { ps_undo.end(); tt::com_release_safe(ps); return E_INVALIDARG; }
         { tt::AppCall app; hr = ps->Save(s, TRUE); }
     }
     ps_undo.end();

@@ -368,8 +368,9 @@ public:
             Ifd d; d.off = off;
             wic_frame_info f;
             unsigned cnt = g16(p + off);
+            if (!cnt || (uint64_t)off + 2 + 12 * (uint64_t)cnt > n) return WINCODEC_ERR_BADHEADER;
             double xr = 0, yr = 0; unsigned unit = 2; uint32_t subfiletype = 0;
-            for (unsigned i = 0; i < cnt && (uint64_t)off + 2 + 12 * (uint64_t)(i + 1) <= n; i++) {
+            for (unsigned i = 0; i < cnt; i++) {
                 const BYTE *e = p + off + 2 + 12 * i;
                 uint16_t tag = g16(e), type = g16(e + 2); uint32_t c = g32(e + 4);
                 if (((tag == 273 || tag == 279) && c > 65536u) || (tag == 320 && c > 65536u * 3u)) return WINCODEC_ERR_BADHEADER;
@@ -431,7 +432,10 @@ public:
                 f.has_pal = true;
             } else if (d.photo == 5 && d.spp == 4) fmt = d.bps == 8 ? &GUID_WICPixelFormat32bppCMYK : d.bps == 16 ? &GUID_WICPixelFormat64bppCMYK : nullptr;
             if (!f.w || !f.h || !fmt) { if (frames.empty() && ifds.empty() && !fmt && f.w) return WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT; }
-            else { f.fmt = fmt; frames.push_back(f); ifds.push_back(d); }
+            else if (d.tiled ? (!d.tile_w || !d.tile_h || d.tile_offs.empty() || d.tile_counts.empty())
+                             : d.strips.empty()) {
+                return WINCODEC_ERR_BADHEADER;
+            } else { f.fmt = fmt; frames.push_back(f); ifds.push_back(d); }
             if (next <= off) break;
             off = next;
         }

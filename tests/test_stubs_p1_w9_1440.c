@@ -342,8 +342,8 @@ static void test_wic_meta(IWICImagingFactory *wic)
                 }
                 IStream_Release(st);
             }
-            /* Finding #11: IsDirty is S_FALSE after SaveEx(clear=TRUE), then S_OK after RemoveValueByIndex */
-            CHECK(((ps_is_dirty_t)SLOT(ps, 4))(ps) == S_FALSE, "tEXt IsDirty after SaveEx(clear=TRUE)");
+            /* Win11 26100 (p8s3_win26100_{x64,x86}.tsv:479): tEXt IsDirty stays S_OK after SaveEx(clear=TRUE) */
+            CHECK(((ps_is_dirty_t)SLOT(ps, 4))(ps) == S_OK, "tEXt IsDirty after SaveEx(clear=TRUE)");
             hr = ((mw_rem_val_idx_t)SLOT(tw, 12))(tw, 0);
             CHECK(hr == S_OK, "tEXt RemoveValueByIndex(0) hr=%#lx", hr);
             CHECK(((ps_is_dirty_t)SLOT(ps, 4))(ps) == S_OK, "tEXt IsDirty after RemoveValueByIndex(0)");
