@@ -142,10 +142,12 @@ static ULONG build_min_emf(uint8_t *buf) {
     wr32_le(buf + 44, 0x10000u);
     wr32_le(buf + 48, 120);
     wr32_le(buf + 52, 2);
+    wr16_le(buf + 56, 1);       /* sHandles >= 1 required by Win11 GDI/GDI+ */
     wr32_le(buf + 72, 1920); wr32_le(buf + 76, 1080);
     wr32_le(buf + 80, 508);  wr32_le(buf + 84, 286);
     wr32_le(buf + 100, 14);     /* EMR_EOF */
     wr32_le(buf + 104, 20);
+    wr32_le(buf + 112, 16);     /* offPalEntries = 16 for 20-byte EMR_EOF */
     wr32_le(buf + 116, 20);
     return 120;
 }
@@ -1199,43 +1201,6 @@ static const GUID kCLSID_XpsOMFactory       = { 0xe974d26d, 0x3d9b, 0x4d47, { 0x
 static const GUID kIID_IXpsOMFactory        = { 0xf9b2a685, 0xa50d, 0x4fc2, { 0xb7, 0x64, 0xb5, 0x6e, 0x09, 0x3e, 0xa0, 0xca } };
 static const GUID kIID_IXpsOMFactory1       = { 0x0a91b617, 0xd612, 0x4181, { 0xbf, 0x7c, 0xbe, 0x58, 0x24, 0xe9, 0xcc, 0x8f } };
 
-/* Mock IWICPersistStream for WICGetMetadataContentSize / WICSerializeMetadataContent */
-typedef struct {
-    const void *vtbl;
-    LONG refs;
-    int got_size_max;
-    int got_save_ex;
-    DWORD last_opts;
-} MockWicPersist;
-
-static HRESULT WINAPI mwp_QI(MockWicPersist *s, REFIID iid, void **out) {
-    if (!out) return E_POINTER;
-    if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &kIID_IWICPersistStream)) {
-        InterlockedIncrement(&s->refs); *out = s; return S_OK;
-    }
-    *out = NULL; return E_NOINTERFACE;
-}
-static ULONG   WINAPI mwp_AddRef(MockWicPersist *s) { return (ULONG)InterlockedIncrement(&s->refs); }
-static ULONG   WINAPI mwp_Release(MockWicPersist *s) { return (ULONG)InterlockedDecrement(&s->refs); }
-static HRESULT WINAPI mwp_GetClassID(MockWicPersist *s, CLSID *c) { (void)s; memset(c, 0, sizeof(*c)); return S_OK; }
-static HRESULT WINAPI mwp_IsDirty(MockWicPersist *s) { (void)s; return S_FALSE; }
-static HRESULT WINAPI mwp_Load(MockWicPersist *s, IStream *st) { (void)s; (void)st; return S_OK; }
-static HRESULT WINAPI mwp_Save(MockWicPersist *s, IStream *st, BOOL c) { (void)s; (void)st; (void)c; return S_OK; }
-static HRESULT WINAPI mwp_GetSizeMax(MockWicPersist *s, ULARGE_INTEGER *sz) { s->got_size_max++; sz->QuadPart = 123; return S_OK; }
-static HRESULT WINAPI mwp_LoadEx(MockWicPersist *s, IStream *st, const GUID *v, DWORD o) { (void)s; (void)st; (void)v; (void)o; return S_OK; }
-static HRESULT WINAPI mwp_SaveEx(MockWicPersist *s, IStream *st, DWORD o, BOOL c) {
-    (void)c;
-    s->got_save_ex++;
-    s->last_opts = o;
-    ULONG w = 0;
-    return IStream_Write(st, "TESTMETA", 8, &w);
-}
-static const void *const g_mwp_vtbl[10] = {
-    (void *)mwp_QI, (void *)mwp_AddRef, (void *)mwp_Release, (void *)mwp_GetClassID,
-    (void *)mwp_IsDirty, (void *)mwp_Load, (void *)mwp_Save, (void *)mwp_GetSizeMax,
-    (void *)mwp_LoadEx, (void *)mwp_SaveEx
-};
-
 /* Hostile IWICColorContext mock returning got > cb */
 typedef struct { const void *vtbl; LONG refs; } HostileCC;
 static HRESULT WINAPI hcc_QI(HostileCC *s, REFIID iid, void **out) {
@@ -1722,11 +1687,35 @@ static void wic_dwrite_stage1(sf_config_t *cfg, WicDwCtx *c) {
 
     /* 1. WICGetMetadataContentSize / MatchMetadataContent / SerializeMetadataContent */
     if (c->GetMetaSize && c->MatchMeta && c->SerMeta) {
-        MockWicPersist mp = { g_mwp_vtbl, 1, 0, 0, 0 };
+        typedef HRESULT (WINAPI *cmw_t)(void *, const GUID *, const GUID *, DWORD, void **);
+        typedef HRESULT (WINAPI *setv_t)(void *, const PROPVARIANT *, const PROPVARIANT *, const PROPVARIANT *);
+        void *mw = NULL;
+        if (c->wic_cf && SUCCEEDED(((cmw_t)SLOT(c->wic_cf, 30))(c->wic_cf, &kFMT_ChunktEXt, NULL, 0, &mw)) && mw) {
+            PROPVARIANT id, val;
+            memset(&id, 0, sizeof(id)); memset(&val, 0, sizeof(val));
+            id.vt = VT_LPSTR; id.pszVal = (LPSTR)"Title";
+            val.vt = VT_LPSTR; val.pszVal = (LPSTR)"TESTMETA";
+            ((setv_t)SLOT(mw, 9))(mw, NULL, &id, &val);
+        }
         ULARGE_INTEGER msz; msz.QuadPart = 0;
-        HRESULT hr1 = c->GetMetaSize(&GUID_ContainerFormatJpeg, (IUnknown *)&mp, &msz);
+        volatile HRESULT hr1 = E_FAIL, hr2 = E_FAIL;
+        DWORD exc_m = 0;
+        if (mw) {
+            SF_TRY {
+                hr1 = c->GetMetaSize(&GUID_ContainerFormatPng, (IUnknown *)mw, &msz);
+            } SF_CATCH(exc_m) {
+                hr1 = (HRESULT)exc_m;
+            } SF_TRY_END;
+        }
         IStream *ms = make_mem_stream(NULL, 0);
-        HRESULT hr2 = ms ? c->SerMeta(&GUID_ContainerFormatJpeg, (IUnknown *)&mp, 0x1234, ms) : E_FAIL;
+        if (mw && ms) {
+            SF_TRY {
+                hr2 = c->SerMeta(&GUID_ContainerFormatPng, (IUnknown *)mw, 0, ms);
+            } SF_CATCH(exc_m) {
+                hr2 = (HRESULT)exc_m;
+            } SF_TRY_END;
+        }
+        REL(mw);
         size_t slen = 0;
         uint8_t *sbytes = ms ? stream_to_bytes(ms, &slen) : NULL;
         uint64_t sh = sbytes ? sf_hash_bytes(sbytes, slen) : 0;
@@ -3144,7 +3133,9 @@ static void d2d_dml_stage1(sf_config_t *cfg, D2dDmlCtx *c) {
                     "z=%d/%d,h3u=%lx,hd=%lx,h1=%lx", z2, z3, (unsigned long)h3u, (unsigned long)h2d, (unsigned long)h21);
     }
     if (c->DCompCreateEff && c->DCompCompileEff && c->DCompSerEff && c->DCompDeserEff) {
-        HRESULT hr_nul = c->DCompCreateEff(NULL, NULL);
+        volatile HRESULT hr_nul = E_FAIL;
+        DWORD exc_dc = 0;
+        SF_TRY { hr_nul = c->DCompCreateEff(NULL, NULL); } SF_CATCH(exc_dc) { hr_nul = (HRESULT)exc_dc; } SF_TRY_END;
         const char *hlsl = "float4 main(float4 pos : SV_POSITION) : SV_TARGET { return float4(1, 0, 0, 1); }";
         void *eff = NULL, *comp = NULL, *ser = NULL, *rest = NULL;
         HRESULT h1 = c->DCompCreateEff((void *)hlsl, &eff);

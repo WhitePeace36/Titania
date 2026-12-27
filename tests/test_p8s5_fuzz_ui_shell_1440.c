@@ -603,7 +603,9 @@ static void win_ui_stage1(sf_config_t *cfg) {
                         "cb=%lu,has=%d", (unsigned long)cbsW[i], dw.DeviceName[0] != 0);
         }
         sf_gle_arm();
-        BOOL rn = EnumDisplayDevicesW(NULL, 0, NULL, 0);
+        volatile BOOL rn = FALSE;
+        DWORD exc_ed = 0;
+        SF_TRY { rn = EnumDisplayDevicesW(NULL, 0, NULL, 0); } SF_CATCH(exc_ed) { (void)exc_ed; rn = -1; } SF_TRY_END;
         sf_log_step(cfg, P, 0, st++, "enum_disp_w_null", rn, sf_gle_read(), "");
 
         memset(&dw, 0, sizeof(dw)); dw.cb = sizeof(dw);
@@ -1519,14 +1521,17 @@ static void shell_shlw_stage1(sf_config_t *cfg) {
             WCHAR wpath[MAX_PATH] = L"C:\\Windows";
             if (SUCCEEDED(IShellFolder_ParseDisplayName(desk, NULL, NULL, wpath, NULL, &pidlWin, NULL)) && pidlWin) {
                 /* SHOpenFolderAndSelectItems invalid args */
-                HRESULT hsel = SHOpenFolderAndSelectItems(pidlWin, 1, NULL, 0);
+                volatile HRESULT hsel = E_FAIL;
+                DWORD exc_sh = 0;
+                SF_TRY { hsel = SHOpenFolderAndSelectItems(pidlWin, 1, NULL, 0); } SF_CATCH(exc_sh) { hsel = (HRESULT)exc_sh; } SF_TRY_END;
                 sf_log_step(cfg, P, 0, st++, "sh_ofasi_null", hsel, 0, "");
 
                 IShellFolder *fsf = NULL;
                 if (SUCCEEDED(IShellFolder_BindToObject(desk, pidlWin, NULL, &IID_IShellFolder, (void **)&fsf)) && fsf) {
                     IPersistFolder3 *pf3 = NULL;
                     if (SUCCEEDED(IShellFolder_QueryInterface(fsf, &kIID_IPersistFolder3_, (void **)&pf3)) && pf3) {
-                        HRESULT hnull = IPersistFolder3_GetFolderTargetInfo(pf3, NULL);
+                        volatile HRESULT hnull = E_FAIL;
+                        SF_TRY { hnull = IPersistFolder3_GetFolderTargetInfo(pf3, NULL); } SF_CATCH(exc_sh) { hnull = (HRESULT)exc_sh; } SF_TRY_END;
                         sf_log_step(cfg, P, 0, st++, "pf3_gfti_null", hnull, 0, "");
 
                         PERSIST_FOLDER_TARGET_INFO ti, out0;
@@ -1602,10 +1607,13 @@ static void shell_shlw_stage1(sf_config_t *cfg) {
                 HRESULT hsm = qa->lpVtbl->GetString(qa, 0, ASSOCSTR_COMMAND, L"open", tiny, &tlen);
                 sf_log_step(cfg, P, 0, st++, "assoc_smallbuf", hsm, 0, "need=%lu", (unsigned long)tlen);
 
-                HRESULT hda = qa->lpVtbl->GetData(qa, 0, 4 /* ASSOCDATA_HASPERUSERASSOC */, NULL, NULL, NULL);
+                volatile HRESULT hda = E_FAIL;
+                DWORD exc_as = 0;
+                SF_TRY { hda = qa->lpVtbl->GetData(qa, 0, 4 /* ASSOCDATA_HASPERUSERASSOC */, NULL, NULL, NULL); } SF_CATCH(exc_as) { hda = (HRESULT)exc_as; } SF_TRY_END;
                 sf_log_step(cfg, P, 0, st++, "assoc_getdata", hda, 0, "");
 
-                HRESULT he0 = qa->lpVtbl->GetEnum(qa, 0, 0, NULL, &kIID_IUnknown_, NULL);
+                volatile HRESULT he0 = E_FAIL;
+                SF_TRY { he0 = qa->lpVtbl->GetEnum(qa, 0, 0, NULL, &kIID_IUnknown_, NULL); } SF_CATCH(exc_as) { he0 = (HRESULT)exc_as; } SF_TRY_END;
                 void *enu = (void *)(uintptr_t)0x1234;
                 HRESULT he1 = qa->lpVtbl->GetEnum(qa, 0, 0, NULL, &kIID_IUnknown_, &enu);
                 sf_log_step(cfg, P, 0, st++, "assoc_getenum", he1, 0, "he0=0x%lx,zero=%d",

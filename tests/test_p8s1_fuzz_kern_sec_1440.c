@@ -914,12 +914,14 @@ static void fs_nt_stage1(sf_config_t *cfg) {
                             "p=%d,m=0x%x,l=%u,h=%016llx", p, (unsigned)kMach[m], (unsigned)us.Length, (unsigned long long)h);
             }
         }
-        /* NULL & malformed UNICODE_STRING */
+        /* NULL & malformed UNICODE_STRING (Win11 26100 AVs on NULL) */
         sf_set_ctx(cfg, pool, 0, step, "rtl_replace_sysdir_null");
-        P8_NTSTATUS st = g_api.RtlReplaceSystemDirectoryInPath(NULL, 0x014Cu, 0x8664u, 0);
+        volatile P8_NTSTATUS st = 0;
+        DWORD exc = 0;
+        SF_TRY { st = g_api.RtlReplaceSystemDirectoryInPath(NULL, 0x014Cu, 0x8664u, 0); } SF_CATCH(exc) { st = (P8_NTSTATUS)exc; } SF_TRY_END;
         sf_log_step(cfg, pool, 0, step++, "rtl_replace_sysdir_null", (int64_t)(uint32_t)st, 0, "");
         P8_UNICODE_STRING bad = { 3, 2, NULL };
-        st = g_api.RtlReplaceSystemDirectoryInPath(&bad, 0x014Cu, 0x8664u, 0);
+        SF_TRY { st = g_api.RtlReplaceSystemDirectoryInPath(&bad, 0x014Cu, 0x8664u, 0); } SF_CATCH(exc) { st = (P8_NTSTATUS)exc; } SF_TRY_END;
         sf_log_step(cfg, pool, 0, step++, "rtl_replace_sysdir_bad", (int64_t)(uint32_t)st, 0, "");
     }
 
@@ -1061,14 +1063,20 @@ static void fs_nt_stage1(sf_config_t *cfg) {
             WCHAR pbuf[MAX_PATH];
             memset(pbuf, 0, sizeof(pbuf));
             sf_set_ctx(cfg, pool, 0, step, "profapi_104");
-            HRESULT hr = g_api.ProfApi104(kFids[i], L"S-1-5-18", pbuf, MAX_PATH);
+            volatile HRESULT hr = E_FAIL;
+            DWORD exc = 0;
+            SF_TRY { hr = g_api.ProfApi104(kFids[i], L"S-1-5-18", pbuf, MAX_PATH); } SF_CATCH(exc) { hr = (HRESULT)exc; } SF_TRY_END;
             int non_empty = (SUCCEEDED(hr) && pbuf[0] != 0) ? 1 : 0;
             int has_colon = (non_empty && pbuf[1] == L':') ? 1 : 0;
             sf_log_step(cfg, pool, 0, step++, "profapi_104", (int64_t)(uint32_t)hr, 0,
                         "fid=%lu,ne=%d,drv=%d", (unsigned long)kFids[i], non_empty, has_colon);
         }
-        HRESULT hr = g_api.ProfApi104(0, NULL, NULL, 0);
-        sf_log_step(cfg, pool, 0, step++, "profapi_104_null", (int64_t)(uint32_t)hr, 0, "");
+        {
+            volatile HRESULT hr = E_FAIL;
+            DWORD exc = 0;
+            SF_TRY { hr = g_api.ProfApi104(0, NULL, NULL, 0); } SF_CATCH(exc) { hr = (HRESULT)exc; } SF_TRY_END;
+            sf_log_step(cfg, pool, 0, step++, "profapi_104_null", (int64_t)(uint32_t)hr, 0, "");
+        }
     }
 
     /* 9. reg_exe.cpp: lightweight reg.exe export on PID-unique HKCU key, then full cleanup */
@@ -1518,8 +1526,12 @@ static void rtl_sec_stage1(sf_config_t *cfg) {
             else HeapFree(GetProcessHeap(), 0, out_sd);
         }
         /* Short/NULL */
-        chg = g_api.RtlNormalizeSecurityDescriptor(NULL, 0, NULL, NULL, TRUE);
-        sf_log_step(cfg, pool, 0, step++, "rtl_norm_sd_null", chg, 0, "");
+        {
+            volatile BOOLEAN chg_n = 0;
+            DWORD exc = 0;
+            SF_TRY { chg_n = g_api.RtlNormalizeSecurityDescriptor(NULL, 0, NULL, NULL, TRUE); } SF_CATCH(exc) { (void)exc; chg_n = 0; } SF_TRY_END;
+            sf_log_step(cfg, pool, 0, step++, "rtl_norm_sd_null", chg_n, 0, "");
+        }
     }
 
     if (g_api.RtlReplaceSidInSd && sz_or > 0) {
@@ -1527,16 +1539,20 @@ static void rtl_sec_stage1(sf_config_t *cfg) {
         memcpy(sd_copy, sd_or, sz_or);
         ULONG repl = 0;
         sf_set_ctx(cfg, pool, 0, step, "rtl_replace_sid_ok");
-        P8_NTSTATUS st = g_api.RtlReplaceSidInSd(sd_copy, kSidWorld, kSidAuthUsers, &repl);
+        volatile P8_NTSTATUS st = 0;
+        DWORD exc = 0;
+        SF_TRY { st = g_api.RtlReplaceSidInSd(sd_copy, kSidWorld, kSidAuthUsers, &repl); } SF_CATCH(exc) { st = (P8_NTSTATUS)exc; } SF_TRY_END;
         sf_log_step(cfg, pool, 0, step++, "rtl_replace_sid_ok", (int64_t)(uint32_t)st, 0,
                     "repl=%lu,h=%016llx", (unsigned long)repl, (unsigned long long)sf_hash_bytes(sd_copy, sz_or));
-        st = g_api.RtlReplaceSidInSd(NULL, kSidWorld, kSidAuthUsers, &repl);
+        SF_TRY { st = g_api.RtlReplaceSidInSd(NULL, kSidWorld, kSidAuthUsers, &repl); } SF_CATCH(exc) { st = (P8_NTSTATUS)exc; } SF_TRY_END;
         sf_log_step(cfg, pool, 0, step++, "rtl_replace_sid_null", (int64_t)(uint32_t)st, 0, "");
     }
 
     if (g_api.RtlRemovePrivileges) {
         sf_set_ctx(cfg, pool, 0, step, "rtl_remove_privs_null");
-        P8_NTSTATUS st = g_api.RtlRemovePrivileges(NULL, NULL, 0);
+        volatile P8_NTSTATUS st = 0;
+        DWORD exc = 0;
+        SF_TRY { st = g_api.RtlRemovePrivileges(NULL, NULL, 0); } SF_CATCH(exc) { st = (P8_NTSTATUS)exc; } SF_TRY_END;
         sf_log_step(cfg, pool, 0, step++, "rtl_remove_privs_null", (int64_t)(uint32_t)st, 0, "");
 
         HANDLE htok = NULL, hdup = NULL;
@@ -1560,36 +1576,38 @@ static void rtl_sec_stage1(sf_config_t *cfg) {
         init_tok_attr_list(&info2, arr2, L"P8.AttrB", &v3, L"P8.AttrC", &v1);
 
         ULONG rlen = 0;
-        P8_NTSTATUS st = g_api.RtlpConvAbsToRel(&info1, NULL, &rlen);
+        volatile P8_NTSTATUS st = 0;
+        DWORD exc = 0;
+        SF_TRY { st = g_api.RtlpConvAbsToRel(&info1, NULL, &rlen); } SF_CATCH(exc) { st = (P8_NTSTATUS)exc; } SF_TRY_END;
         sf_log_step(cfg, pool, 0, step++, "rtlp_abs2rel_sz", (int64_t)(uint32_t)st, 0, "rl=%lu", (unsigned long)rlen);
 
         BYTE rbuf[512];
         memset(rbuf, 0, sizeof(rbuf));
         rlen = sizeof(rbuf);
-        st = g_api.RtlpConvAbsToRel(&info1, rbuf, &rlen);
+        SF_TRY { st = g_api.RtlpConvAbsToRel(&info1, rbuf, &rlen); } SF_CATCH(exc) { st = (P8_NTSTATUS)exc; } SF_TRY_END;
         uint64_t rh = (st == 0 && rlen <= sizeof(rbuf)) ? sf_hash_bytes(rbuf, rlen) : 0;
         sf_log_step(cfg, pool, 0, step++, "rtlp_abs2rel_ok", (int64_t)(uint32_t)st, 0,
                     "rl=%lu,h=%016llx", (unsigned long)rlen, (unsigned long long)rh);
 
         BYTE abuf[512];
         ULONG alen = 0;
-        st = g_api.RtlpConvRelToAbs(rbuf, NULL, &alen, 0);
+        SF_TRY { st = g_api.RtlpConvRelToAbs(rbuf, NULL, &alen, 0); } SF_CATCH(exc) { st = (P8_NTSTATUS)exc; } SF_TRY_END;
         sf_log_step(cfg, pool, 0, step++, "rtlp_rel2abs_sz", (int64_t)(uint32_t)st, 0, "al=%lu", (unsigned long)alen);
         memset(abuf, 0, sizeof(abuf));
         alen = sizeof(abuf);
-        st = g_api.RtlpConvRelToAbs(rbuf, abuf, &alen, 0);
+        SF_TRY { st = g_api.RtlpConvRelToAbs(rbuf, abuf, &alen, 0); } SF_CATCH(exc) { st = (P8_NTSTATUS)exc; } SF_TRY_END;
         ULONG out_cnt = (st == 0) ? ((P8_TOK_SEC_ATTRS_INFO *)abuf)->AttributeCount : 0;
         sf_log_step(cfg, pool, 0, step++, "rtlp_rel2abs_ok", (int64_t)(uint32_t)st, 0, "cnt=%lu", (unsigned long)out_cnt);
 
         BYTE mbuf[512];
         ULONG mlen = sizeof(mbuf);
         memset(mbuf, 0, sizeof(mbuf));
-        st = g_api.RtlpMergeSecAttr(&info1, &info2, mbuf, &mlen);
+        SF_TRY { st = g_api.RtlpMergeSecAttr(&info1, &info2, mbuf, &mlen); } SF_CATCH(exc) { st = (P8_NTSTATUS)exc; } SF_TRY_END;
         uint64_t mh = (st == 0 && mlen <= sizeof(mbuf)) ? sf_hash_bytes(mbuf, mlen) : 0;
         sf_log_step(cfg, pool, 0, step++, "rtlp_merge_ok", (int64_t)(uint32_t)st, 0,
                     "ml=%lu,h=%016llx", (unsigned long)mlen, (unsigned long long)mh);
 
-        st = g_api.RtlpMergeSecAttr(NULL, NULL, mbuf, &mlen);
+        SF_TRY { st = g_api.RtlpMergeSecAttr(NULL, NULL, mbuf, &mlen); } SF_CATCH(exc) { st = (P8_NTSTATUS)exc; } SF_TRY_END;
         sf_log_step(cfg, pool, 0, step++, "rtlp_merge_null", (int64_t)(uint32_t)st, 0, "");
     }
 
@@ -2261,37 +2279,40 @@ static void proc_alpc_stage1(sf_config_t *cfg) {
 
     /* 2. PowerGetAdaptiveStandbyDiagnostics */
     if (g_api.PowerGetAdaptiveStandbyDiag) {
-        DWORD sz = 0;
-        DWORD err = g_api.PowerGetAdaptiveStandbyDiag(0, NULL, NULL);
+        DWORD sz = 0, exc = 0;
+        volatile DWORD err = 0;
+        SF_TRY { err = g_api.PowerGetAdaptiveStandbyDiag(0, NULL, NULL); } SF_CATCH(exc) { err = exc; } SF_TRY_END;
         sf_log_step(cfg, pool, 0, step++, "pwr_standby_null", err, 0, "");
-        err = g_api.PowerGetAdaptiveStandbyDiag(0, NULL, &sz);
+        SF_TRY { err = g_api.PowerGetAdaptiveStandbyDiag(0, NULL, &sz); } SF_CATCH(exc) { err = exc; } SF_TRY_END;
         sf_log_step(cfg, pool, 0, step++, "pwr_standby_sz", err, 0, "sz=%lu", (unsigned long)sz);
         P8_ADAPTIVE_STANDBY_DIAG diag;
         memset(&diag, 0, sizeof(diag));
         sz = 4;
-        err = g_api.PowerGetAdaptiveStandbyDiag(0, &diag, &sz);
+        SF_TRY { err = g_api.PowerGetAdaptiveStandbyDiag(0, &diag, &sz); } SF_CATCH(exc) { err = exc; } SF_TRY_END;
         sf_log_step(cfg, pool, 0, step++, "pwr_standby_short", err, 0, "sz=%lu", (unsigned long)sz);
         sz = sizeof(diag);
-        err = g_api.PowerGetAdaptiveStandbyDiag(0, &diag, &sz);
+        SF_TRY { err = g_api.PowerGetAdaptiveStandbyDiag(0, &diag, &sz); } SF_CATCH(exc) { err = exc; } SF_TRY_END;
         sf_log_step(cfg, pool, 0, step++, "pwr_standby_ok", err, 0,
                     "sz=%lu,v=%lu,ds=%lu", (unsigned long)sz, (unsigned long)diag.Version, (unsigned long)diag.Size);
     }
 
     /* 3. WdsLogCreate / WdsLogDestroy / WdsLogRegisterProvider */
     if (g_api.WdsLogCreate && g_api.WdsLogDestroy) {
-        HRESULT hr = g_api.WdsLogCreate(NULL, 0, NULL);
+        volatile HRESULT hr = E_FAIL;
+        DWORD exc = 0;
+        SF_TRY { hr = g_api.WdsLogCreate(NULL, 0, NULL); } SF_CATCH(exc) { hr = (HRESULT)exc; } SF_TRY_END;
         sf_log_step(cfg, pool, 0, step++, "wds_create_nullout", (int64_t)(uint32_t)hr, 0, "");
         PVOID hlog = NULL;
-        hr = g_api.WdsLogCreate(NULL, 0, &hlog);
+        SF_TRY { hr = g_api.WdsLogCreate(NULL, 0, &hlog); } SF_CATCH(exc) { hr = (HRESULT)exc; } SF_TRY_END;
         sf_log_step(cfg, pool, 0, step++, "wds_create_ok", (int64_t)(uint32_t)hr, 0, "h=%d", hlog != NULL);
-        hr = g_api.WdsLogDestroy(hlog);
+        SF_TRY { hr = g_api.WdsLogDestroy(hlog); } SF_CATCH(exc) { hr = (HRESULT)exc; } SF_TRY_END;
         sf_log_step(cfg, pool, 0, step++, "wds_destroy_ok", (int64_t)(uint32_t)hr, 0, "");
-        hr = g_api.WdsLogDestroy(NULL);
+        SF_TRY { hr = g_api.WdsLogDestroy(NULL); } SF_CATCH(exc) { hr = (HRESULT)exc; } SF_TRY_END;
         sf_log_step(cfg, pool, 0, step++, "wds_destroy_null", (int64_t)(uint32_t)hr, 0, "");
         if (g_api.WdsLogRegisterProvider && g_api.WdsLogUnRegisterProvider) {
-            hr = g_api.WdsLogRegisterProvider(NULL, NULL);
+            SF_TRY { hr = g_api.WdsLogRegisterProvider(NULL, NULL); } SF_CATCH(exc) { hr = (HRESULT)exc; } SF_TRY_END;
             sf_log_step(cfg, pool, 0, step++, "wds_reg_prov_null", (int64_t)(uint32_t)hr, 0, "");
-            hr = g_api.WdsLogUnRegisterProvider(NULL);
+            SF_TRY { hr = g_api.WdsLogUnRegisterProvider(NULL); } SF_CATCH(exc) { hr = (HRESULT)exc; } SF_TRY_END;
             sf_log_step(cfg, pool, 0, step++, "wds_unreg_prov_null", (int64_t)(uint32_t)hr, 0, "");
         }
     }
@@ -2346,7 +2367,12 @@ static void proc_alpc_stage1(sf_config_t *cfg) {
             DWORD f = g_api.PssWalkMarkerFree(wm);
             sf_log_step(cfg, pool, 0, step++, "pss_wm_free", f, 0, "");
         }
-        sf_log_step(cfg, pool, 0, step++, "pss_wm_free_null", g_api.PssWalkMarkerFree(NULL), 0, "");
+        {
+            volatile DWORD fnul = 0;
+            DWORD exc = 0;
+            SF_TRY { fnul = g_api.PssWalkMarkerFree(NULL); } SF_CATCH(exc) { fnul = exc; } SF_TRY_END;
+            sf_log_step(cfg, pool, 0, step++, "pss_wm_free_null", fnul, 0, "");
+        }
     }
 
     /* 5. Rtl{Enable,Query,Read,Disable}ThreadProfiling */
@@ -2394,11 +2420,16 @@ static void proc_alpc_stage1(sf_config_t *cfg) {
         sf_log_step(cfg, pool, 0, step++, "alpc_max_msg", (int64_t)g_api.AlpcMaxAllowedMessageLength(), 0, "");
     }
     if (g_api.AlpcRegisterCompletionList) {
-        P8_NTSTATUS st = g_api.AlpcRegisterCompletionList(NULL, NULL, 0, 0, 0);
+        volatile P8_NTSTATUS st = 0;
+        DWORD exc = 0;
+        SF_TRY { st = g_api.AlpcRegisterCompletionList(NULL, NULL, 0, 0, 0); } SF_CATCH(exc) { st = (P8_NTSTATUS)exc; } SF_TRY_END;
         sf_log_step(cfg, pool, 0, step++, "alpc_regcl_null", (int64_t)(uint32_t)st, 0, "");
     }
     if (g_api.TpTimerOutstandingCallbackCount) {
-        sf_log_step(cfg, pool, 0, step++, "tp_tmr_out_null", g_api.TpTimerOutstandingCallbackCount(NULL), 0, "");
+        volatile ULONG cnull = 0;
+        DWORD exc = 0;
+        SF_TRY { cnull = g_api.TpTimerOutstandingCallbackCount(NULL); } SF_CATCH(exc) { cnull = exc; } SF_TRY_END;
+        sf_log_step(cfg, pool, 0, step++, "tp_tmr_out_null", cnull, 0, "");
         PTP_TIMER tmr = CreateThreadpoolTimer(p8_tp_timer_cb, NULL, NULL);
         if (tmr) {
             ULONG c0 = g_api.TpTimerOutstandingCallbackCount(tmr);

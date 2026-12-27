@@ -58,62 +58,12 @@ static int rpc_exc_catchable(DWORD c)
     return 0;
 }
 
-#if defined(_MSC_VER)
-static void rpc_veh_begin(void) {}
-static void rpc_veh_end(void) {}
-#define RPC_TRY do { __try {
-#define RPC_CATCH(code_var) } __except(rpc_exc_catchable(GetExceptionCode()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) { (code_var) = GetExceptionCode();
-#define RPC_TRY_END } } while (0)
-#else
-static __thread jmp_buf * volatile t_rpc_jmp = NULL;
-static __thread volatile DWORD     t_rpc_code = 0;
-static PVOID volatile              g_rpc_veh = NULL;
+static void rpc_veh_begin(void) { sf_veh_begin(); }
+static void rpc_veh_end(void)   {}
 
-static LONG CALLBACK rpc_veh_proc(EXCEPTION_POINTERS *ep)
-{
-    jmp_buf *jb = t_rpc_jmp;
-    if (jb && ep && ep->ExceptionRecord) {
-        DWORD c = ep->ExceptionRecord->ExceptionCode;
-        if (rpc_exc_catchable(c)) {
-            t_rpc_jmp = NULL;
-            t_rpc_code = c;
-            longjmp(*jb, 1);
-        }
-    }
-    return EXCEPTION_CONTINUE_SEARCH;
-}
-
-static void rpc_veh_begin(void)
-{
-    if (InterlockedCompareExchangePointer(&g_rpc_veh, NULL, NULL) != NULL) return;
-    PVOID h = AddVectoredExceptionHandler(1, rpc_veh_proc);
-    if (h && InterlockedCompareExchangePointer(&g_rpc_veh, h, NULL) != NULL)
-        RemoveVectoredExceptionHandler(h);
-}
-
-static void rpc_veh_end(void)
-{
-    PVOID h = InterlockedExchangePointer(&g_rpc_veh, NULL);
-    if (h) RemoveVectoredExceptionHandler(h);
-}
-
-#define RPC_TRY \
-    do { \
-        jmp_buf _r_jb; \
-        jmp_buf * volatile _r_prev = t_rpc_jmp; \
-        rpc_veh_begin(); \
-        t_rpc_code = 0; \
-        if (setjmp(_r_jb) == 0) { \
-            t_rpc_jmp = &_r_jb;
-#define RPC_CATCH(code_var) \
-            t_rpc_jmp = _r_prev; \
-        } else { \
-            t_rpc_jmp = _r_prev; \
-            (code_var) = t_rpc_code;
-#define RPC_TRY_END \
-        } \
-    } while (0)
-#endif
+#define RPC_TRY             SF_TRY_FILTER(rpc_exc_catchable)
+#define RPC_CATCH(code_var) SF_CATCH(code_var)
+#define RPC_TRY_END         SF_TRY_END
 
 /* =========================================================================
  * Common Helpers & Little-Endian Writers
@@ -1173,12 +1123,14 @@ static int run_com_rpc_stage1(sf_config_t *cfg, const WCHAR *tmp_dir)
             TYPEDESC td_sa; memset(&td_sa, 0, sizeof td_sa); td_sa.vt = VT_SAFEARRAY; td_sa.lptdesc = &td_b;
             ARRAYDESC ad;   memset(&ad, 0, sizeof ad); ad.tdescElem.vt = VT_UI2; ad.cDims = 1; ad.rgbounds[0].cElements = 4;
             TYPEDESC td_ca; memset(&td_ca, 0, sizeof td_ca); td_ca.vt = VT_CARRAY; td_ca.lpadesc = &ad;
-            HRESULT h1 = pVarVt(NULL, &td_i4, &vt1);
-            HRESULT h2 = pVarVt(NULL, &td_p, &vt2);
-            HRESULT h3 = pVarVt(NULL, &td_sa, &vt3);
-            HRESULT h4 = pVarVt(NULL, &td_ca, &vt4);
-            HRESULT h5 = pVarVt(NULL, NULL, &vt_bad);
-            HRESULT h6 = pVarVt(NULL, &td_i4, NULL);
+            volatile HRESULT h1 = E_FAIL, h2 = E_FAIL, h3 = E_FAIL, h4 = E_FAIL, h5 = E_FAIL, h6 = E_FAIL;
+            DWORD exc_vt = 0;
+            RPC_TRY { h1 = pVarVt(NULL, &td_i4, &vt1); } RPC_CATCH(exc_vt) { h1 = (HRESULT)exc_vt; } RPC_TRY_END;
+            RPC_TRY { h2 = pVarVt(NULL, &td_p, &vt2);  } RPC_CATCH(exc_vt) { h2 = (HRESULT)exc_vt; } RPC_TRY_END;
+            RPC_TRY { h3 = pVarVt(NULL, &td_sa, &vt3); } RPC_CATCH(exc_vt) { h3 = (HRESULT)exc_vt; } RPC_TRY_END;
+            RPC_TRY { h4 = pVarVt(NULL, &td_ca, &vt4); } RPC_CATCH(exc_vt) { h4 = (HRESULT)exc_vt; } RPC_TRY_END;
+            RPC_TRY { h5 = pVarVt(NULL, NULL, &vt_bad);} RPC_CATCH(exc_vt) { h5 = (HRESULT)exc_vt; } RPC_TRY_END;
+            RPC_TRY { h6 = pVarVt(NULL, &td_i4, NULL); } RPC_CATCH(exc_vt) { h6 = (HRESULT)exc_vt; } RPC_TRY_END;
             sf_log_step(cfg, pool, 0, step++, "ndrp_varvt", h1, 0,
                         "v=%x,%x,%x,%x,h2=0x%lx,h3=0x%lx,h4=0x%lx,n1=0x%lx,n2=0x%lx",
                         vt1, vt2, vt3, vt4, (unsigned long)h2, (unsigned long)h3,
@@ -1529,7 +1481,9 @@ static int run_com_rpc_stage1(sf_config_t *cfg, const WCHAR *tmp_dir)
             if (hs) pWds(hs);
         }
         if (pWcs && pWds && pOrig && pGrei && pSrei && pRep) {
-            HRESULT hr_null = pRep(NULL);
+            volatile HRESULT hr_null = E_FAIL;
+            DWORD exc_ro = 0;
+            SF_TRY { hr_null = pRep(NULL); } SF_CATCH(exc_ro) { hr_null = (HRESULT)exc_ro; } SF_TRY_END;
             void *hm = NULL;
             pWcs(L"p8s4_err", 8, &hm);
             pOrig(E_ACCESSDENIED, hm);

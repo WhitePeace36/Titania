@@ -144,7 +144,6 @@ jobs:
       - name: Run ${{ matrix.suite }} (${{ matrix.arch }}) on Windows 11 (2-run flaky check)
         shell: pwsh
         timeout-minutes: 20
-        continue-on-error: true
         env:
           SEEDS: ${{ github.event.inputs.seeds || '' }}
           STAGE: ${{ github.event.inputs.stage || 'all' }}
@@ -181,7 +180,7 @@ jobs:
               try { $p.WaitForExit(10000) | Out-Null } catch {}
               $dt = [int]((Get-Date) - $t0).TotalSeconds
               "$tag TIMEOUT_$($timeoutMs/1000)S elapsed=${dt}s" | Out-File -Append -Encoding utf8 $sum
-              return $false
+              return @{ Ok = $false; Rc = -1 }
             }
             $p.WaitForExit()
             $rc = $p.ExitCode
@@ -189,7 +188,7 @@ jobs:
             $lines = if (Test-Path $outPath) { [IO.File]::ReadAllLines((Resolve-Path $outPath).Path).Length } else { 0 }
             $errs  = if (Test-Path $errPath) { [IO.File]::ReadAllLines((Resolve-Path $errPath).Path).Length } else { 0 }
             "$tag rc=$rc elapsed=${dt}s lines=$lines err_lines=$errs" | Out-File -Append -Encoding utf8 $sum
-            return $true
+            return @{ Ok = $true; Rc = $rc }
           }
 
           function Read-DiffLines($path) {
@@ -197,10 +196,11 @@ jobs:
             return ,([string[]]@([IO.File]::ReadAllLines((Resolve-Path $path).Path) | Where-Object { $_.StartsWith("DIFF`t") }))
           }
 
-          $ok1 = Invoke-Fuzz $stdout $stderr "${suite}_${arch}"
-          if ($ok1) {
-            $ok2 = Invoke-Fuzz $stdout2 $stderr2 "${suite}_${arch}_run2"
-            if ($ok2) {
+          $failed = $false
+          $r1 = Invoke-Fuzz $stdout $stderr "${suite}_${arch}"
+          if ($r1.Ok) {
+            $r2 = Invoke-Fuzz $stdout2 $stderr2 "${suite}_${arch}_run2"
+            if ($r2.Ok) {
               $d1 = Read-DiffLines $stdout
               $d2 = Read-DiffLines $stdout2
               $nmax = [Math]::Max($d1.Count, $d2.Count)
@@ -213,16 +213,30 @@ jobs:
                 }
               }
               [IO.File]::WriteAllLines((Join-Path $PWD "out\flaky-${suite}-${arch}.txt"), $flaky)
-              "${suite}_${arch} flaky=$($flaky.Count)" | Out-File -Append -Encoding utf8 $sum
+              if ($r1.Rc -ne 0 -or $r2.Rc -ne 0) {
+                $failed = $true
+                "${suite}_${arch} FAIL_RC rc1=$($r1.Rc) rc2=$($r2.Rc) flaky=$($flaky.Count)" | Out-File -Append -Encoding utf8 $sum
+                Write-Host "::error::${suite} (${arch}) exited with non-zero rc (run1=$($r1.Rc), run2=$($r2.Rc))"
+              } else {
+                "${suite}_${arch} flaky=$($flaky.Count)" | Out-File -Append -Encoding utf8 $sum
+                if ($flaky.Count -gt 0) {
+                  Write-Host "::warning::${suite} (${arch}) reported $($flaky.Count) flaky lines"
+                }
+              }
             } else {
+              $failed = $true
               "run2 timed out" | Out-File -Encoding utf8 "out\flaky-${suite}-${arch}.txt"
               "${suite}_${arch} flaky=TIMEOUT" | Out-File -Append -Encoding utf8 $sum
+              Write-Host "::error::${suite} (${arch}) run2 timed out"
             }
           } else {
+            $failed = $true
             "run1 timed out" | Out-File -Encoding utf8 "out\flaky-${suite}-${arch}.txt"
             "${suite}_${arch} flaky=TIMEOUT" | Out-File -Append -Encoding utf8 $sum
+            Write-Host "::error::${suite} (${arch}) run1 timed out"
           }
           Remove-Item -Force -ErrorAction SilentlyContinue $stdout2, $stderr2
+          if ($failed) { exit 1 }
           exit 0
       - name: Ensure summary exists before upload
         if: always()

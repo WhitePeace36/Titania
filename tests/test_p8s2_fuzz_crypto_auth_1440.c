@@ -944,26 +944,26 @@ static void cng_pq_stage1(sf_config_t *cfg) {
     /* 1a. MSCryptConvertRsaPrivateBlobToFullRsaBlob */
     if (g_api.pRsaToFull) {
         ULONG need = 0;
-        NTSTATUS st;
-        DWORD gle;
+        volatile NTSTATUS st = 0;
+        DWORD gle, exc_r = 0;
         BYTE bad[32];
         memset(bad, 0x41, sizeof(bad));
 
         sf_set_ctx(cfg, P, 0, step, "rsa_full_null");
         sf_gle_arm();
-        st = g_api.pRsaToFull(NULL, 0, NULL, 0, &need);
+        SF_TRY { st = g_api.pRsaToFull(NULL, 0, NULL, 0, &need); } SF_CATCH(exc_r) { st = (NTSTATUS)exc_r; } SF_TRY_END;
         gle = sf_gle_read();
         sf_log_step(cfg, P, 0, step++, "rsa_full_null", (int64_t)(uint32_t)st, gle, "n=%lu", (unsigned long)need);
 
         sf_set_ctx(cfg, P, 0, step, "rsa_full_bad_nullres");
         sf_gle_arm();
-        st = g_api.pRsaToFull(bad, sizeof(bad), NULL, 0, NULL);
+        SF_TRY { st = g_api.pRsaToFull(bad, sizeof(bad), NULL, 0, NULL); } SF_CATCH(exc_r) { st = (NTSTATUS)exc_r; } SF_TRY_END;
         gle = sf_gle_read();
         sf_log_step(cfg, P, 0, step++, "rsa_full_bad_nullres", (int64_t)(uint32_t)st, gle, "");
 
         sf_set_ctx(cfg, P, 0, step, "rsa_full_valid_nullres");
         sf_gle_arm();
-        st = g_api.pRsaToFull(kRsa1024PrivBlob, sizeof(kRsa1024PrivBlob), NULL, 0, NULL);
+        SF_TRY { st = g_api.pRsaToFull(kRsa1024PrivBlob, sizeof(kRsa1024PrivBlob), NULL, 0, NULL); } SF_CATCH(exc_r) { st = (NTSTATUS)exc_r; } SF_TRY_END;
         gle = sf_gle_read();
         sf_log_step(cfg, P, 0, step++, "rsa_full_valid_nullres", (int64_t)(uint32_t)st, gle, "");
 
@@ -1245,9 +1245,10 @@ static void cng_pq_stage1(sf_config_t *cfg) {
 
     /* 1d. CryptExportPublicKeyInfoFromBCryptKeyHandle (deterministic fixed keys) */
     if (g_api.pExpSpkiBc) {
-        DWORD cb = 0, gle;
+        DWORD cb = 0, gle, exc_sp = 0;
+        volatile BOOL ok0 = FALSE;
         sf_gle_arm();
-        BOOL ok0 = g_api.pExpSpkiBc(NULL, X509_ASN_ENCODING, NULL, 0, NULL, NULL, &cb);
+        SF_TRY { ok0 = g_api.pExpSpkiBc(NULL, X509_ASN_ENCODING, NULL, 0, NULL, NULL, &cb); } SF_CATCH(exc_sp) { (void)exc_sp; ok0 = FALSE; } SF_TRY_END;
         gle = sf_gle_read();
         sf_log_step(cfg, P, 0, step++, "spki_bc_null", (int64_t)ok0, gle, "");
 
@@ -2089,8 +2090,10 @@ static void cert_trust_stage1(sf_config_t *cfg, PCCERT_CONTEXT cert, const WCHAR
         sf_log_step(cfg, P, 0, step++, "msisip_empty_si", (int64_t)m0, gle, "");
     }
     if (g_api.pCryptUiImp) {
+        volatile BOOL c0 = FALSE;
+        DWORD exc_cu = 0;
         sf_gle_arm();
-        BOOL c0 = g_api.pCryptUiImp(CRYPTUI_WIZ_NO_UI, NULL, NULL, NULL, NULL);
+        SF_TRY { c0 = g_api.pCryptUiImp(CRYPTUI_WIZ_NO_UI, NULL, NULL, NULL, NULL); } SF_CATCH(exc_cu) { (void)exc_cu; c0 = FALSE; } SF_TRY_END;
         gle = sf_gle_read();
         sf_log_step(cfg, P, 0, step++, "cryptui_imp_null", (int64_t)c0, gle, "");
     }
@@ -2764,7 +2767,9 @@ static void sspi_cred_stage1(sf_config_t *cfg) {
         sf_log_step(cfg, P, 0, step++, "wa_ver", ver >= 1, gle, "");
 
         sf_gle_arm();
-        HRESULT hu0 = g_api.pWaUvpa(NULL);
+        volatile HRESULT hu0 = E_FAIL;
+        DWORD exc_wa = 0;
+        SF_TRY { hu0 = g_api.pWaUvpa(NULL); } SF_CATCH(exc_wa) { hu0 = (HRESULT)exc_wa; } SF_TRY_END;
         gle = sf_gle_read();
         sf_log_step(cfg, P, 0, step++, "wa_uvpa_null", (int64_t)(uint32_t)hu0, gle, "");
 
@@ -2807,7 +2812,8 @@ static void sspi_cred_stage1(sf_config_t *cfg) {
         opts.pCancellationId = &cid_n;
         P8_WA_COSE_PARAM cp0 = { 1, L"public-key", -7 };
         P8_WA_COSE_PARAMS cps0 = { 1, &cp0 };
-        HRESULT hr_null = g_api.pWaMake(NULL, &rp, &us, &cps0, &ccd, &opts, NULL);
+        volatile HRESULT hr_null = E_FAIL;
+        SF_TRY { hr_null = g_api.pWaMake(NULL, &rp, &us, &cps0, &ccd, &opts, NULL); } SF_CATCH(exc_wa) { hr_null = (HRESULT)exc_wa; } SF_TRY_END;
         sf_log_step(cfg, P, 0, step++, "wa_make_null", (int64_t)(uint32_t)hr_null, 0, "");
     }
 
@@ -2815,8 +2821,10 @@ static void sspi_cred_stage1(sf_config_t *cfg) {
     if (g_api.pScEst && g_api.pScRel && g_api.pScIntroW && g_api.pScForgetW &&
         g_api.pScDevW && g_api.pScConnW && g_api.pScDisc && g_api.pScSetAttr && g_api.pScCtrl) {
         ULONG_PTR sc_ctx = 0;
+        volatile LONG rc_null = 0;
+        DWORD exc_sc = 0;
         sf_gle_arm();
-        LONG rc_null = g_api.pScEst(0, NULL, NULL, NULL);
+        SF_TRY { rc_null = g_api.pScEst(0, NULL, NULL, NULL); } SF_CATCH(exc_sc) { rc_null = (LONG)exc_sc; } SF_TRY_END;
         gle = sf_gle_read();
         sf_log_step(cfg, P, 0, step++, "sc_est_null", (int64_t)(uint32_t)rc_null, gle, "");
 

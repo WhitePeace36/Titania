@@ -875,9 +875,11 @@ static void media_av_stage1(sf_config_t *cfg) {
 
         sf_set_ctx(cfg, P, 0, step, "mf_wic_proxy");
         if (pWic) {
-            HRESULT hr0 = pWic(NULL, NULL, NULL, NULL, NULL, NULL);
-            IUnknown *px = NULL;
-            HRESULT hr1 = pWic(NULL, NULL, NULL, NULL, NULL, (void **)&px);
+            volatile HRESULT hr0 = E_FAIL, hr1 = E_FAIL;
+            DWORD exc_mf = 0;
+            IUnknown * volatile px = NULL;
+            SF_TRY { hr0 = pWic(NULL, NULL, NULL, NULL, NULL, NULL); } SF_CATCH(exc_mf) { hr0 = (HRESULT)exc_mf; } SF_TRY_END;
+            SF_TRY { hr1 = pWic(NULL, NULL, NULL, NULL, NULL, (void **)&px); } SF_CATCH(exc_mf) { hr1 = (HRESULT)exc_mf; px = NULL; } SF_TRY_END;
             int qi_ok = 0;
             if (SUCCEEDED(hr1) && px) {
                 IUnknown *fac = NULL;
@@ -893,16 +895,18 @@ static void media_av_stage1(sf_config_t *cfg) {
 
         sf_set_ctx(cfg, P, 0, step, "mf_staging_wrap");
         if (pStg) {
-            HRESULT hr0 = pStg(NULL, NULL, NULL);
-            void *outp = NULL;
-            HRESULT hr1 = pStg(NULL, NULL, &outp);
+            volatile HRESULT hr0 = E_FAIL, hr1 = E_FAIL, hr2 = E_FAIL;
+            DWORD exc_st = 0;
+            void * volatile outp = NULL;
+            SF_TRY { hr0 = pStg(NULL, NULL, NULL); } SF_CATCH(exc_st) { hr0 = (HRESULT)exc_st; } SF_TRY_END;
+            SF_TRY { hr1 = pStg(NULL, NULL, (void **)&outp); } SF_CATCH(exc_st) { hr1 = (HRESULT)exc_st; } SF_TRY_END;
             P8FakeTex2D tex;
             memset(&tex, 0, sizeof(tex));
             tex.v = &g_ft2d_vtbl; tex.ref = 1;
             tex.desc.Width = 16; tex.desc.Height = 8; tex.desc.MipLevels = 1; tex.desc.ArraySize = 1;
             tex.desc.Format = 87; tex.desc.Usage = 3;
-            IMFMediaBuffer *mb = NULL;
-            HRESULT hr2 = pStg(&tex, NULL, (void **)&mb);
+            IMFMediaBuffer * volatile mb = NULL;
+            SF_TRY { hr2 = pStg(&tex, NULL, (void **)&mb); } SF_CATCH(exc_st) { hr2 = (HRESULT)exc_st; mb = NULL; } SF_TRY_END;
             DWORD maxl = 0; int dx_ok = 0;
             if (SUCCEEDED(hr2) && mb) {
                 IMFMediaBuffer_GetMaxLength(mb, &maxl);
@@ -927,10 +931,11 @@ static void media_av_stage1(sf_config_t *cfg) {
 
         sf_set_ctx(cfg, P, 0, step, "mf_wrap_socket");
         if (pWs) {
-            HRESULT hr0 = pWs(NULL, NULL, NULL, NULL, NULL, NULL, NULL);
-            void *outp = NULL;
-            HRESULT hr1 = pWs((void *)(uintptr_t)INVALID_SOCKET, NULL, NULL, NULL, NULL, NULL, &outp);
-            HRESULT hr2 = E_FAIL;
+            volatile HRESULT hr0 = E_FAIL, hr1 = E_FAIL, hr2 = E_FAIL;
+            DWORD exc_ws = 0;
+            void * volatile outp = NULL;
+            SF_TRY { hr0 = pWs(NULL, NULL, NULL, NULL, NULL, NULL, NULL); } SF_CATCH(exc_ws) { hr0 = (HRESULT)exc_ws; } SF_TRY_END;
+            SF_TRY { hr1 = pWs((void *)(uintptr_t)INVALID_SOCKET, NULL, NULL, NULL, NULL, NULL, (void **)&outp); } SF_CATCH(exc_ws) { hr1 = (HRESULT)exc_ws; } SF_TRY_END;
             int io_ok = 0, qi_ok = 0;
             SOCKET srv = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
             struct sockaddr_in sa; memset(&sa, 0, sizeof(sa));
@@ -943,8 +948,8 @@ static void media_av_stage1(sf_config_t *cfg) {
                     if (connect(cli, (struct sockaddr *)&sa, sizeof(sa)) == 0) {
                         SOCKET acc = accept(srv, NULL, NULL);
                         if (acc != INVALID_SOCKET) {
-                            IMFByteStream *bs = NULL;
-                            hr2 = pWs((void *)(uintptr_t)cli, NULL, NULL, NULL, NULL, NULL, (void **)&bs);
+                            IMFByteStream * volatile bs = NULL;
+                            SF_TRY { hr2 = pWs((void *)(uintptr_t)cli, NULL, NULL, NULL, NULL, NULL, (void **)&bs); } SF_CATCH(exc_ws) { hr2 = (HRESULT)exc_ws; bs = NULL; } SF_TRY_END;
                             if (SUCCEEDED(hr2) && bs) {
                                 ULONG wr = 0, rd = 0;
                                 const char msg[] = "P8S7_WRAP!";
@@ -985,10 +990,12 @@ static void media_av_stage1(sf_config_t *cfg) {
         UINT tok = 0;
         IMFDXGIDeviceManager *dm = NULL;
         HRESULT hr0 = MFCreateDXGIDeviceManager(&tok, &dm);
-        HRESULT hr_null = MFCreateDXGIDeviceManager(NULL, NULL);
+        volatile HRESULT hr_null = E_FAIL, hr_sb0 = E_FAIL, hr_sb1 = E_FAIL;
+        DWORD exc_dx = 0;
         IMFMediaBuffer *mb = NULL;
-        HRESULT hr_sb0 = MFCreateDXGISurfaceBuffer(&kIID_ID3D11Texture2D, NULL, 0, FALSE, &mb);
-        HRESULT hr_sb1 = MFCreateDXGISurfaceBuffer(&GUID_NULL, NULL, 0, FALSE, NULL);
+        SF_TRY { hr_null = MFCreateDXGIDeviceManager(NULL, NULL); } SF_CATCH(exc_dx) { hr_null = (HRESULT)exc_dx; } SF_TRY_END;
+        SF_TRY { hr_sb0 = MFCreateDXGISurfaceBuffer(&kIID_ID3D11Texture2D, NULL, 0, FALSE, &mb); } SF_CATCH(exc_dx) { hr_sb0 = (HRESULT)exc_dx; } SF_TRY_END;
+        SF_TRY { hr_sb1 = MFCreateDXGISurfaceBuffer(&GUID_NULL, NULL, 0, FALSE, NULL); } SF_CATCH(exc_dx) { hr_sb1 = (HRESULT)exc_dx; } SF_TRY_END;
         if (dm) IMFDXGIDeviceManager_Release(dm);
         sf_log_step(cfg, P, 0, step++, "mfdxgi_params", (int64_t)(uint32_t)hr0, 0,
                     "null=0x%08lx,sb0=0x%08lx,sb1=0x%08lx",
@@ -1060,8 +1067,12 @@ static void media_av_stage1(sf_config_t *cfg) {
                 }
             }
             if (pReg) {
-                hr_reg0 = pReg(NULL, &kIID_ISampleGrabber, &GUID_NULL, 0, 0, NULL, 0, NULL);
-                hr_reg1 = pReg(NULL, &kIID_ISampleGrabber, &kIID_ISampleGrabber, 0, 0, NULL, 0, NULL);
+                volatile HRESULT r0_v = E_FAIL, r1_v = E_FAIL;
+                DWORD exc_rg = 0;
+                SF_TRY { r0_v = pReg(NULL, &kIID_ISampleGrabber, &GUID_NULL, 0, 0, NULL, 0, NULL); } SF_CATCH(exc_rg) { r0_v = (HRESULT)exc_rg; } SF_TRY_END;
+                SF_TRY { r1_v = pReg(NULL, &kIID_ISampleGrabber, &kIID_ISampleGrabber, 0, 0, NULL, 0, NULL); } SF_CATCH(exc_rg) { r1_v = (HRESULT)exc_rg; } SF_TRY_END;
+                hr_reg0 = r0_v;
+                hr_reg1 = r1_v;
             }
         }
         sf_log_step(cfg, P, 0, step++, "msdmo_enum_clone", (int64_t)(uint32_t)hr_cl, 0,
@@ -1127,7 +1138,12 @@ static void media_av_stage1(sf_config_t *cfg) {
                 IVideoWindow *vw = NULL;
                 if (IBaseFilter_QueryInterface(f, &IID_IVideoWindow, (void **)&vw) == S_OK && vw) {
                     LONG v = 99;
-                    hr_gn = IVideoWindow_get_FullScreenMode(vw, NULL);
+                    {
+                        volatile HRESULT gn_v = E_FAIL;
+                        DWORD exc_vw = 0;
+                        SF_TRY { gn_v = IVideoWindow_get_FullScreenMode(vw, NULL); } SF_CATCH(exc_vw) { gn_v = (HRESULT)exc_vw; } SF_TRY_END;
+                        hr_gn = gn_v;
+                    }
                     hr_gv = IVideoWindow_get_FullScreenMode(vw, &v);
                     hr_p0 = IVideoWindow_put_FullScreenMode(vw, 0);
                     if (i == 0) {
@@ -1993,8 +2009,11 @@ static void msi_wim_stage1(sf_config_t *cfg) {
             mv_t  pMv  = (mv_t)(void *)GetProcAddress(g_dll.cfgmgr32, "CM_Move_DevNode");
             GUID *g1 = NULL, *g2 = NULL;
             if (pDup) {
-                r_dup   = pDup(&kBalancedPowerGuid, &g1, NULL);
-                r_dup_n = pDup(NULL, NULL, NULL);
+                volatile DWORD rdn = 999;
+                DWORD exc_cm = 0;
+                r_dup = pDup(&kBalancedPowerGuid, &g1, NULL);
+                SF_TRY { rdn = pDup(NULL, NULL, NULL); } SF_CATCH(exc_cm) { rdn = exc_cm; } SF_TRY_END;
+                r_dup_n = rdn;
                 if (g1) LocalFree(g1);
             }
             if (pMv)  r_mv = pMv(0, 0, 0);
@@ -2038,7 +2057,7 @@ static void msi_wim_stage1(sf_config_t *cfg) {
                 g_bad = sf_gle_read();
                 if (hb) pClose(hb);
                 sf_gle_arm();
-                pClose(NULL);
+                { DWORD exc_ds = 0; SF_TRY { pClose(NULL); } SF_CATCH(exc_ds) { (void)exc_ds; } SF_TRY_END; }
                 g_cl = sf_gle_read();
                 HANDLE hds = pOpen(ds_root, NULL, 0, NULL);
                 if (hds) {
@@ -2950,7 +2969,10 @@ static void etw_dbg_stage1(sf_config_t *cfg) {
             gf_t pGF = (gf_t)(void *)GetProcAddress(g_dll.pdh, "PdhGetFormattedCounterValue");
             rs_t pRS = (rs_t)(void *)GetProcAddress(g_dll.pdh, "PdhResetRelogCounterValues");
             if (pOQ && pCQ && pAC && pSC && pGF && pRS) {
-                r_null = pSC(NULL, NULL, 0);
+                volatile LONG rn_v = -1;
+                DWORD exc_pd = 0;
+                SF_TRY { rn_v = pSC(NULL, NULL, 0); } SF_CATCH(exc_pd) { rn_v = (LONG)exc_pd; } SF_TRY_END;
+                r_null = rn_v;
                 HANDLE hq = NULL, hc = NULL;
                 if (pOQ(NULL, 0, &hq) == 0 && hq) {
                     if (pAC(hq, L"\\Memory\\Available Bytes", 0, &hc) == 0 && hc) {
@@ -2993,7 +3015,10 @@ static void etw_dbg_stage1(sf_config_t *cfg) {
                 np.propertyName = (LPWSTR)L"P8Key";
                 np.propertyValue.ePropertyType = 2;
                 np.propertyValue.value.propertyInt32 = 42;
-                r_null = pSJ(NULL, 999999u, &np);
+                volatile DWORD rn_v = 999;
+                DWORD exc_sp = 0;
+                SF_TRY { rn_v = pSJ(NULL, 999999u, &np); } SF_CATCH(exc_sp) { rn_v = exc_sp; } SF_TRY_END;
+                r_null = rn_v;
                 HANDLE hp = NULL;
                 if (pOP && pCP && pOP(NULL, &hp, NULL) && hp) {
                     r_set = pSJ(hp, 42, &np);
@@ -3038,7 +3063,7 @@ static void etw_dbg_stage1(sf_config_t *cfg) {
                     if (pSD && pGD && vb) {
                         P8FakeDia dia = { &g_fdia_vtbl, 1 };
                         sf_gle_arm();
-                        pSD((HANDLE)(ULONG_PTR)0xBADF00Du, vb, &dia);
+                        { DWORD exc_dh = 0; SF_TRY { pSD((HANDLE)(ULONG_PTR)0xBADF00Du, vb, &dia); } SF_CATCH(exc_dh) { (void)exc_dh; } SF_TRY_END; }
                         gle_bad = sf_gle_read();
                         void *got = NULL;
                         if (pSD(proc, vb, &dia) && pGD(proc, vb, &got) && got == &dia) {

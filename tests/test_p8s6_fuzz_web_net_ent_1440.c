@@ -1218,6 +1218,9 @@ static void http_net_stage1(sf_config_t *cfg) {
         gle = sf_gle_read();
         if (tbl) HeapFree(GetProcessHeap(), 0, tbl);
         sf_log_step(cfg, "http_net", 0, step, "iphlp_tcpex_badaf", (int64_t)r, gle, "");
+    } else {
+        sf_log_step(cfg, "http_net", 0, ++step, "iphlp_tcpex6", 0, 0, "skip=1");
+        sf_log_step(cfg, "http_net", 0, ++step, "iphlp_tcpex_badaf", 0, 0, "skip=1");
     }
     if (g_api.CaptureInterfaceHardwareCrossTimestamp) {
         uint64_t bad_luid = 0x000600FFFFFF0000ULL;
@@ -1256,9 +1259,11 @@ static void http_net_stage1(sf_config_t *cfg) {
     if (g_api.DnsQueryExW && g_api.DnsQueryExA && g_api.DnsQueryExUTF8 && g_api.DnsRecordListFree) {
         sf_set_ctx(cfg, "http_net", 0, ++step, "dns_qex1_null");
         sf_gle_arm();
-        LONG sw = g_api.DnsQueryExW(NULL);
-        LONG sa = g_api.DnsQueryExA(NULL);
-        LONG su = g_api.DnsQueryExUTF8(NULL);
+        volatile LONG sw = 0, sa = 0, su = 0;
+        DWORD exc_dns = 0;
+        SF_TRY { sw = g_api.DnsQueryExW(NULL);    } SF_CATCH(exc_dns) { sw = (LONG)exc_dns; } SF_TRY_END;
+        SF_TRY { sa = g_api.DnsQueryExA(NULL);    } SF_CATCH(exc_dns) { sa = (LONG)exc_dns; } SF_TRY_END;
+        SF_TRY { su = g_api.DnsQueryExUTF8(NULL); } SF_CATCH(exc_dns) { su = (LONG)exc_dns; } SF_TRY_END;
         DWORD gle = sf_gle_read();
         sf_log_step(cfg, "http_net", 0, step, "dns_qex1_null", sw, gle, "a=%ld,u=%ld", (long)sa, (long)su);
 
@@ -1268,7 +1273,8 @@ static void http_net_stage1(sf_config_t *cfg) {
         qi.wType = 1;
         sf_set_ctx(cfg, "http_net", 0, ++step, "dns_qexw_lo");
         sf_gle_arm();
-        LONG st = g_api.DnsQueryExW(&qi);
+        volatile LONG st = 0;
+        SF_TRY { st = g_api.DnsQueryExW(&qi); } SF_CATCH(exc_dns) { st = (LONG)exc_dns; } SF_TRY_END;
         gle = sf_gle_read();
         int is_lo = (qi.pAnswerRecords && qi.pAnswerRecords->Data.A == htonl(INADDR_LOOPBACK)) ? 1 : 0;
         if (qi.pAnswerRecords) g_api.DnsRecordListFree(qi.pAnswerRecords, 1);
@@ -1279,7 +1285,7 @@ static void http_net_stage1(sf_config_t *cfg) {
         qi.wType = 1;
         sf_set_ctx(cfg, "http_net", 0, ++step, "dns_qexa_lo");
         sf_gle_arm();
-        st = g_api.DnsQueryExA(&qi);
+        SF_TRY { st = g_api.DnsQueryExA(&qi); } SF_CATCH(exc_dns) { st = (LONG)exc_dns; } SF_TRY_END;
         gle = sf_gle_read();
         is_lo = (qi.pAnswerRecords && qi.pAnswerRecords->Data.A == htonl(INADDR_LOOPBACK)) ? 1 : 0;
         if (qi.pAnswerRecords) g_api.DnsRecordListFree(qi.pAnswerRecords, 1);
@@ -1290,7 +1296,7 @@ static void http_net_stage1(sf_config_t *cfg) {
         qi.wType = 1;
         sf_set_ctx(cfg, "http_net", 0, ++step, "dns_qexu_lo");
         sf_gle_arm();
-        st = g_api.DnsQueryExUTF8(&qi);
+        SF_TRY { st = g_api.DnsQueryExUTF8(&qi); } SF_CATCH(exc_dns) { st = (LONG)exc_dns; } SF_TRY_END;
         gle = sf_gle_read();
         is_lo = (qi.pAnswerRecords && qi.pAnswerRecords->Data.A == htonl(INADDR_LOOPBACK)) ? 1 : 0;
         if (qi.pAnswerRecords) g_api.DnsRecordListFree(qi.pAnswerRecords, 1);
@@ -1300,7 +1306,9 @@ static void http_net_stage1(sf_config_t *cfg) {
         sf_set_ctx(cfg, "http_net", 0, ++step, "dns_qraw_null");
         BYTE cancel[32] = { 0 };
         sf_gle_arm();
-        LONG st = g_api.DnsQueryRaw(NULL, cancel);
+        volatile LONG st = 0;
+        DWORD exc_qr = 0;
+        SF_TRY { st = g_api.DnsQueryRaw(NULL, cancel); } SF_CATCH(exc_qr) { st = (LONG)exc_qr; } SF_TRY_END;
         DWORD gle = sf_gle_read();
         sf_log_step(cfg, "http_net", 0, step, "dns_qraw_null", st, gle, "");
 
@@ -1371,11 +1379,13 @@ static void http_net_stage1(sf_config_t *cfg) {
         DWORD zero_ip = 0, lo_ip = htonl(INADDR_LOOPBACK);
         sf_set_ctx(cfg, "http_net", 0, ++step, "dns_val_arr");
         sf_gle_arm();
-        DWORD r1 = g_api.DnsValidateServerArray_W(0, NULL, NULL);
-        DWORD r2 = g_api.DnsValidateServerArray_W(1, &zero_ip, NULL);
-        DWORD r3 = g_api.DnsValidateServerArray_W(1, &lo_ip, NULL);
-        DWORD r4 = g_api.DnsValidateServerArray_A(1, &zero_ip, NULL);
-        DWORD r5 = g_api.DnsValidateServerArray_A(1, &lo_ip, NULL);
+        volatile DWORD r1 = 0, r2 = 0, r3 = 0, r4 = 0, r5 = 0;
+        DWORD exc_dv = 0;
+        SF_TRY { r1 = g_api.DnsValidateServerArray_W(0, NULL, NULL);     } SF_CATCH(exc_dv) { r1 = exc_dv; } SF_TRY_END;
+        SF_TRY { r2 = g_api.DnsValidateServerArray_W(1, &zero_ip, NULL); } SF_CATCH(exc_dv) { r2 = exc_dv; } SF_TRY_END;
+        SF_TRY { r3 = g_api.DnsValidateServerArray_W(1, &lo_ip, NULL);   } SF_CATCH(exc_dv) { r3 = exc_dv; } SF_TRY_END;
+        SF_TRY { r4 = g_api.DnsValidateServerArray_A(1, &zero_ip, NULL); } SF_CATCH(exc_dv) { r4 = exc_dv; } SF_TRY_END;
+        SF_TRY { r5 = g_api.DnsValidateServerArray_A(1, &lo_ip, NULL);   } SF_CATCH(exc_dv) { r5 = exc_dv; } SF_TRY_END;
         DWORD gle = sf_gle_read();
         sf_log_step(cfg, "http_net", 0, step, "dns_val_arr", (int64_t)r1, gle,
                     "z=%lu,lo=%lu,az=%lu,alo=%lu",
@@ -3005,11 +3015,16 @@ static void web_xml_stage1(sf_config_t *cfg) {
         sf_gle_arm();
         HRESULT hr = CoCreateInstance(&CLSID_FTXHR60_P8, NULL, CLSCTX_INPROC_SERVER, &IID_IXHR3_P8, &xhr);
         DWORD gle = sf_gle_read();
-        HRESULT ho = E_FAIL, hs = E_FAIL;
+        volatile HRESULT ho = E_FAIL, hs = E_FAIL;
         if (hr == S_OK && xhr) {
-            ho = VSLOT(xhr, 3, HRESULT (WINAPI *)(void *, const WCHAR *, const WCHAR *, IUnknown *, const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *))(
-                     xhr, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
-            hs = VSLOT(xhr, 4, HRESULT (WINAPI *)(void *, ISequentialStream *, ULONGLONG))(xhr, NULL, 0);
+            DWORD exc_xh = 0;
+            SF_TRY {
+                ho = VSLOT(xhr, 3, HRESULT (WINAPI *)(void *, const WCHAR *, const WCHAR *, IUnknown *, const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *))(
+                         xhr, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+            } SF_CATCH(exc_xh) { ho = (HRESULT)exc_xh; } SF_TRY_END;
+            SF_TRY {
+                hs = VSLOT(xhr, 4, HRESULT (WINAPI *)(void *, ISequentialStream *, ULONGLONG))(xhr, NULL, 0);
+            } SF_CATCH(exc_xh) { hs = (HRESULT)exc_xh; } SF_TRY_END;
             ((IUnknown *)xhr)->lpVtbl->Release((IUnknown *)xhr);
         }
         sf_log_step(cfg, "web_xml", 0, step, "xhr60_bounds", (int64_t)(uint32_t)hr, gle,
@@ -3034,7 +3049,10 @@ static void web_xml_stage1(sf_config_t *cfg) {
             }
             void *ms = NULL;
             if (((IUnknown *)doc2)->lpVtbl->QueryInterface((IUnknown *)doc2, &IID_IMarkupSvc_P8, &ms) == S_OK && ms) {
-                hmc = VSLOT(ms, 4, HRESULT (WINAPI *)(void *, void **))(ms, NULL);
+                volatile HRESULT hmc_v = E_FAIL;
+                DWORD exc_ms = 0;
+                SF_TRY { hmc_v = VSLOT(ms, 4, HRESULT (WINAPI *)(void *, void **))(ms, NULL); } SF_CATCH(exc_ms) { hmc_v = (HRESULT)exc_ms; } SF_TRY_END;
+                hmc = hmc_v;
                 ((IUnknown *)ms)->lpVtbl->Release((IUnknown *)ms);
             }
             void *mc2 = NULL;

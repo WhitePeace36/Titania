@@ -22,15 +22,13 @@
 #include <windows.h>
 
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#ifndef _MSC_VER
-#include <setjmp.h>
-#if defined(__GNUC__) && !defined(__clang__)
+#if !defined(_MSC_VER) && defined(__GNUC__) && !defined(__clang__)
 #pragma GCC diagnostic ignored "-Wclobbered"
-#endif
 #endif
 
 /* ---- Deterministic xorshift64* PRNG ---- */
@@ -239,35 +237,189 @@ static inline int sf_exc_catchable(DWORD c) {
            c == 0xC0000235UL;   /* STATUS_HANDLE_NOT_CLOSABLE */
 }
 
+typedef int (*sf_exc_filter_fn)(DWORD);
+
 #if defined(_MSC_VER)
 static inline int  sf_veh_begin(void) { return 1; }
 static inline void sf_veh_end(void)   {}
 
-#define SF_TRY \
+#define SF_TRY_FILTER(filter_fn) \
     do { \
+        sf_exc_filter_fn _sf_flt = (filter_fn); \
         __try {
 #define SF_CATCH(code_var) \
-        } __except(sf_exc_catchable(GetExceptionCode()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) { \
+        } __except(_sf_flt(GetExceptionCode()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) { \
             (code_var) = GetExceptionCode();
 #define SF_TRY_END \
         } \
     } while (0)
+#define SF_TRY SF_TRY_FILTER(sf_exc_catchable)
 #else
-static __thread jmp_buf * volatile t_sf_try_jmp = NULL;
-static __thread volatile DWORD     t_sf_try_code = 0;
-static PVOID volatile              g_sf_try_veh = NULL;
+/*
+ * Explicit CONTEXT-restore VEH instead of longjmp() inside a VEH:
+ * MinGW x64 longjmp() invokes msvcrt!longjmp -> RtlUnwindEx across
+ * KiUserExceptionDispatcher, which faults (0xC0000005) on Win11 26100.
+ * Restoring callee-saved registers directly into ep->ContextRecord and
+ * returning EXCEPTION_CONTINUE_EXECUTION works cleanly on both Win11 and Titania.
+ */
+#if defined(__x86_64__) || defined(_M_AMD64)
+typedef struct sf_try_ctx_t {
+    uint64_t rip;          /* 0x00 */
+    uint64_t rsp;          /* 0x08 */
+    uint64_t rbp;          /* 0x10 */
+    uint64_t rbx;          /* 0x18 */
+    uint64_t rdi;          /* 0x20 */
+    uint64_t rsi;          /* 0x28 */
+    uint64_t r12;          /* 0x30 */
+    uint64_t r13;          /* 0x38 */
+    uint64_t r14;          /* 0x40 */
+    uint64_t r15;          /* 0x48 */
+    uint32_t mxcsr;        /* 0x50 */
+    uint32_t _pad;         /* 0x54 */
+    uint8_t  xmm[10 * 16]; /* 0x58: xmm6..xmm15 */
+} sf_try_ctx_t;
+
+typedef char sf_try_chk_rip[(offsetof(sf_try_ctx_t, rip) == 0) ? 1 : -1] __attribute__((unused));
+typedef char sf_try_chk_rsp[(offsetof(sf_try_ctx_t, rsp) == 8) ? 1 : -1] __attribute__((unused));
+typedef char sf_try_chk_r15[(offsetof(sf_try_ctx_t, r15) == 72) ? 1 : -1] __attribute__((unused));
+typedef char sf_try_chk_mxc[(offsetof(sf_try_ctx_t, mxcsr) == 80) ? 1 : -1] __attribute__((unused));
+typedef char sf_try_chk_xmm[(offsetof(sf_try_ctx_t, xmm) == 88) ? 1 : -1] __attribute__((unused));
+typedef char sf_try_chk_cxm[(offsetof(CONTEXT, Xmm15) - offsetof(CONTEXT, Xmm6) == 9 * 16) ? 1 : -1] __attribute__((unused));
+
+extern int sf_try_save(sf_try_ctx_t *ctx) __attribute__((returns_twice));
+__asm__(
+    ".section .text$sf_try_save,\"xr\"\n\t"
+    ".linkonce discard\n\t"
+    ".globl sf_try_save\n"
+    "sf_try_save:\n\t"
+    "movq (%rsp), %rax\n\t"
+    "movq %rax, 0(%rcx)\n\t"
+    "leaq 8(%rsp), %rax\n\t"
+    "movq %rax, 8(%rcx)\n\t"
+    "movq %rbp, 16(%rcx)\n\t"
+    "movq %rbx, 24(%rcx)\n\t"
+    "movq %rdi, 32(%rcx)\n\t"
+    "movq %rsi, 40(%rcx)\n\t"
+    "movq %r12, 48(%rcx)\n\t"
+    "movq %r13, 56(%rcx)\n\t"
+    "movq %r14, 64(%rcx)\n\t"
+    "movq %r15, 72(%rcx)\n\t"
+    "stmxcsr 80(%rcx)\n\t"
+    "movups %xmm6, 88(%rcx)\n\t"
+    "movups %xmm7, 104(%rcx)\n\t"
+    "movups %xmm8, 120(%rcx)\n\t"
+    "movups %xmm9, 136(%rcx)\n\t"
+    "movups %xmm10, 152(%rcx)\n\t"
+    "movups %xmm11, 168(%rcx)\n\t"
+    "movups %xmm12, 184(%rcx)\n\t"
+    "movups %xmm13, 200(%rcx)\n\t"
+    "movups %xmm14, 216(%rcx)\n\t"
+    "movups %xmm15, 232(%rcx)\n\t"
+    "xorl %eax, %eax\n\t"
+    "ret\n\t"
+    ".text\n"
+);
+
+static inline void sf_try_restore_seh(const sf_try_ctx_t *ctx) { (void)ctx; }
+
+#elif defined(__i386__) || defined(_M_IX86)
+typedef struct sf_try_ctx_t {
+    uint32_t eip;      /* 0x00 */
+    uint32_t esp;      /* 0x04 */
+    uint32_t ebp;      /* 0x08 */
+    uint32_t ebx;      /* 0x0C */
+    uint32_t esi;      /* 0x10 */
+    uint32_t edi;      /* 0x14 */
+    uint32_t seh_head; /* 0x18: fs:0 */
+} sf_try_ctx_t;
+
+typedef char sf_try_chk_eip[(offsetof(sf_try_ctx_t, eip) == 0) ? 1 : -1] __attribute__((unused));
+typedef char sf_try_chk_esp[(offsetof(sf_try_ctx_t, esp) == 4) ? 1 : -1] __attribute__((unused));
+typedef char sf_try_chk_edi[(offsetof(sf_try_ctx_t, edi) == 20) ? 1 : -1] __attribute__((unused));
+typedef char sf_try_chk_seh[(offsetof(sf_try_ctx_t, seh_head) == 24) ? 1 : -1] __attribute__((unused));
+
+extern int __cdecl sf_try_save(sf_try_ctx_t *ctx) __attribute__((returns_twice));
+__asm__(
+    ".section .text$sf_try_save,\"xr\"\n\t"
+    ".linkonce discard\n\t"
+    ".globl _sf_try_save\n"
+    "_sf_try_save:\n\t"
+    "movl 4(%esp), %edx\n\t"
+    "movl (%esp), %eax\n\t"
+    "movl %eax, 0(%edx)\n\t"
+    "leal 4(%esp), %eax\n\t"
+    "movl %eax, 4(%edx)\n\t"
+    "movl %ebp, 8(%edx)\n\t"
+    "movl %ebx, 12(%edx)\n\t"
+    "movl %esi, 16(%edx)\n\t"
+    "movl %edi, 20(%edx)\n\t"
+    "movl %fs:0, %eax\n\t"
+    "movl %eax, 24(%edx)\n\t"
+    "xorl %eax, %eax\n\t"
+    "ret\n\t"
+    ".text\n"
+);
+
+static inline void sf_try_restore_seh(const sf_try_ctx_t *ctx) {
+    uint32_t head = ctx->seh_head;
+    __asm__ __volatile__("movl %0, %%fs:0" :: "r"(head) : "memory");
+}
+#else
+#error "SF_TRY requires x86_64 or i386"
+#endif
+
+typedef struct sf_try_frame_t {
+    sf_try_ctx_t              ctx;
+    struct sf_try_frame_t * volatile prev;
+    sf_exc_filter_fn          filter;
+    volatile DWORD            code;
+} sf_try_frame_t;
+
+static __thread sf_try_frame_t * volatile t_sf_try_frame = NULL;
+static PVOID volatile                     g_sf_try_veh   = NULL;
 
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((unused))
 #endif
 static LONG CALLBACK sf_try_veh_proc(EXCEPTION_POINTERS *ep) {
-    jmp_buf *jb = t_sf_try_jmp;
-    if (jb && ep && ep->ExceptionRecord) {
-        DWORD c = ep->ExceptionRecord->ExceptionCode;
-        if (sf_exc_catchable(c)) {
-            t_sf_try_jmp  = NULL;
-            t_sf_try_code = c;
-            longjmp(*jb, 1);
+    if (!ep || !ep->ExceptionRecord || !ep->ContextRecord)
+        return EXCEPTION_CONTINUE_SEARCH;
+    DWORD c = ep->ExceptionRecord->ExceptionCode;
+    for (sf_try_frame_t *f = t_sf_try_frame; f; f = f->prev) {
+        if (f->filter && f->filter(c)) {
+            CONTEXT *cr = ep->ContextRecord;
+            t_sf_try_frame = f->prev;
+            f->code = c;
+            ep->ExceptionRecord->ExceptionFlags &= ~EXCEPTION_NONCONTINUABLE;
+#if defined(__x86_64__) || defined(_M_AMD64)
+            cr->Rip = f->ctx.rip;
+            cr->Rsp = f->ctx.rsp;
+            cr->Rbp = f->ctx.rbp;
+            cr->Rbx = f->ctx.rbx;
+            cr->Rdi = f->ctx.rdi;
+            cr->Rsi = f->ctx.rsi;
+            cr->R12 = f->ctx.r12;
+            cr->R13 = f->ctx.r13;
+            cr->R14 = f->ctx.r14;
+            cr->R15 = f->ctx.r15;
+            cr->Rax = 1;
+            cr->EFlags &= ~0x500u; /* clear TF and DF */
+            if ((cr->ContextFlags & CONTEXT_FLOATING_POINT) == CONTEXT_FLOATING_POINT) {
+                cr->MxCsr = f->ctx.mxcsr;
+                cr->FltSave.MxCsr = f->ctx.mxcsr;
+                memcpy(&cr->Xmm6, f->ctx.xmm, sizeof(f->ctx.xmm));
+            }
+#elif defined(__i386__) || defined(_M_IX86)
+            cr->Eip = f->ctx.eip;
+            cr->Esp = f->ctx.esp;
+            cr->Ebp = f->ctx.ebp;
+            cr->Ebx = f->ctx.ebx;
+            cr->Esi = f->ctx.esi;
+            cr->Edi = f->ctx.edi;
+            cr->Eax = 1;
+            cr->EFlags &= ~0x500u; /* clear TF and DF */
+#endif
+            return EXCEPTION_CONTINUE_EXECUTION;
         }
     }
     return EXCEPTION_CONTINUE_SEARCH;
@@ -288,22 +440,28 @@ static inline void sf_veh_end(void) {
     if (h) RemoveVectoredExceptionHandler(h);
 }
 
-#define SF_TRY \
+#define SF_TRY_FILTER(filter_fn) \
     do { \
-        jmp_buf _sf_jb; \
-        jmp_buf * volatile _sf_prev = t_sf_try_jmp; \
+        sf_try_frame_t _sf_frame; \
+        _sf_frame.prev   = t_sf_try_frame; \
+        _sf_frame.filter = (filter_fn); \
+        _sf_frame.code   = 0; \
         sf_veh_begin(); \
-        t_sf_try_code = 0; \
-        if (setjmp(_sf_jb) == 0) { \
-            t_sf_try_jmp = &_sf_jb;
+        if (sf_try_save(&_sf_frame.ctx) == 0) { \
+            t_sf_try_frame = &_sf_frame; \
+            __asm__ __volatile__("" ::: "memory");
 #define SF_CATCH(code_var) \
-            t_sf_try_jmp = _sf_prev; \
+            __asm__ __volatile__("" ::: "memory"); \
+            t_sf_try_frame = _sf_frame.prev; \
         } else { \
-            t_sf_try_jmp = _sf_prev; \
-            (code_var) = t_sf_try_code;
+            __asm__ __volatile__("" ::: "memory"); \
+            sf_try_restore_seh(&_sf_frame.ctx); \
+            t_sf_try_frame = _sf_frame.prev; \
+            (code_var) = _sf_frame.code;
 #define SF_TRY_END \
         } \
     } while (0)
+#define SF_TRY SF_TRY_FILTER(sf_exc_catchable)
 #endif
 
 /* ---- Deterministic Stage 3 Binary Blob Mutator ---- */
