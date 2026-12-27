@@ -1128,7 +1128,7 @@ static std::u16string extract_html_title(const std::string &html)
 template <class Read> static std::string read_page_bytes(Read read)
 {
     std::string body;
-    char buf[4096];
+    char buf[2048];
     while (body.size() < tt_mshtml::kMaxHtml) {
         DWORD got = 0;
         if (!read(buf, (DWORD)sizeof buf, &got) || !got) break;

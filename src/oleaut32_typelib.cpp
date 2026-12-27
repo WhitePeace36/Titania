@@ -467,7 +467,7 @@ HRESULT read_file(const WCHAR *path, tt::TryBuf &out)
     int fd = tt_open_regular_ro(unix_path, &st, false);
     free(unix_path);
     if (fd < 0) return TYPE_E_CANTLOADLIBRARY;
-    uint8_t chunk[4096];
+    uint8_t chunk[2048];
     for (;;) {
         ssize_t r = tt_read_some_fd(fd, chunk, sizeof(chunk));
         if (r < 0) { close(fd); out = tt::TryBuf(); return TYPE_E_CANTLOADLIBRARY; }
@@ -2446,15 +2446,23 @@ namespace {
 bool full_path(const WCHAR *f) { return (f[0] == '\\' && f[1] == '\\') || (f[0] && f[1] == ':'); }
 /* the full path of an existing file: as given when it names a directory, else searched (program directory, system
  * directories, PATH) */
-bool find_file(const WCHAR *name, WCHAR *out, DWORD n)
+bool find_file(const WCHAR *name, std::basic_string<WCHAR> &out)
 {
     bool dir = false;
     for (const WCHAR *c = name; *c; c++) dir |= *c == '\\' || *c == '/' || *c == ':';
-    DWORD k;
-    if (dir) k = fn<DWORD (WINAPI *)(const WCHAR *, DWORD, WCHAR *, WCHAR **)>("kernel32", "GetFullPathNameW")(name, n, out, nullptr);
-    else k = fn<DWORD (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, DWORD, WCHAR *, WCHAR **)>("kernel32", "SearchPathW")(nullptr, name, nullptr, n, out, nullptr);
-    if (!k || k >= n) return false;
-    DWORD a = fn<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW")(out);
+    auto full_fn = fn<DWORD (WINAPI *)(const WCHAR *, DWORD, WCHAR *, WCHAR **)>("kernel32", "GetFullPathNameW");
+    auto search_fn = fn<DWORD (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, DWORD, WCHAR *, WCHAR **)>("kernel32", "SearchPathW");
+    DWORD need = dir ? full_fn(name, 0, nullptr, nullptr)
+                     : search_fn(nullptr, name, nullptr, 0, nullptr, nullptr);
+    if (!need) return false;
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)need, sizeof(WCHAR), &bytes) || !tt::try_alloc_probe(bytes)) return false;
+    out.resize(need);
+    DWORD k = dir ? full_fn(name, need, out.data(), nullptr)
+                  : search_fn(nullptr, name, nullptr, need, out.data(), nullptr);
+    if (!k || k >= need) { out.clear(); return false; }
+    out.resize(k);
+    DWORD a = fn<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW")(out.c_str());
     return a != 0xFFFFFFFFu && !(a & 0x10 /* FILE_ATTRIBUTE_DIRECTORY */);
 }
 HRESULT file_bytes(const WCHAR *path, int res, tt::TryBuf &d)
@@ -2540,7 +2548,6 @@ HRESULT tt_load_typelib(const WCHAR *file, DWORD regkind, ITypeLib **out)
     *out = nullptr;
     size_t n = tt_wcslen(file);
     if (!n) return (HRESULT)0x80030002;   /* STG_E_FILENOTFOUND */
-    if (n >= 1024) return TYPE_E_CANTLOADLIBRARY;
     {
         std::basic_string<WCHAR> ckey = ctl_norm_path_key(file);
         ITypeLib *live_ctl = nullptr;
@@ -2560,21 +2567,26 @@ HRESULT tt_load_typelib(const WCHAR *file, DWORD regkind, ITypeLib **out)
             return S_OK;
         }
     }
-    WCHAR name[1024], full[1024];
-    memcpy(name, file, (n + 1) * sizeof(WCHAR));
+    size_t name_bytes = 0;
+    if (!tt::checked_mul(n + 1, sizeof(WCHAR), &name_bytes) || !tt::try_alloc_probe(name_bytes))
+        return E_OUTOFMEMORY;
+    std::basic_string<WCHAR> name(file, n), full;
     int res = 1;
-    if (!find_file(name, full, 1024)) {   /* "file.dll\2": the type library resource 2 */
-        WCHAR *bs = nullptr;
-        for (WCHAR *c = name; *c; c++) if (*c == '\\') bs = c;
-        if (!bs || !bs[1]) return TYPE_E_CANTLOADLIBRARY;
+    if (!find_file(name.c_str(), full)) {   /* "file.dll\2": the type library resource 2 */
+        size_t bs = name.rfind((WCHAR)'\\');
+        if (bs == std::basic_string<WCHAR>::npos || bs + 1 >= name.size()) return TYPE_E_CANTLOADLIBRARY;
         long v = 0;
-        for (WCHAR *c = bs + 1; *c; c++) { if (*c < '0' || *c > '9' || v > 0xFFFF) return TYPE_E_CANTLOADLIBRARY; v = v * 10 + (*c - '0'); }
+        for (size_t i = bs + 1; i < name.size(); i++) {
+            WCHAR ch = name[i];
+            if (ch < '0' || ch > '9' || v > 0xFFFF) return TYPE_E_CANTLOADLIBRARY;
+            v = v * 10 + (ch - '0');
+        }
         if (!v || v > 0xFFFF) return TYPE_E_CANTLOADLIBRARY;
-        *bs = 0; res = (int)v;
-        if (!find_file(name, full, 1024)) return TYPE_E_CANTLOADLIBRARY;
+        name.resize(bs); res = (int)v;
+        if (!find_file(name.c_str(), full)) return TYPE_E_CANTLOADLIBRARY;
     }
     std::basic_string<WCHAR> key;
-    for (const WCHAR *c = full; *c; c++) key.push_back(*c >= 'a' && *c <= 'z' ? (WCHAR)(*c - 32) : *c);
+    for (WCHAR ch : full) key.push_back(ch >= 'a' && ch <= 'z' ? (WCHAR)(ch - 32) : ch);
     key.push_back('\\'); key.push_back((WCHAR)res);
     TypeLibImpl *tl = nullptr;
     {
@@ -2589,11 +2601,11 @@ HRESULT tt_load_typelib(const WCHAR *file, DWORD regkind, ITypeLib **out)
     if (!tl) {
         tl = new (std::nothrow) TypeLibImpl;
         if (!tl) return E_OUTOFMEMORY;
-        HRESULT hr = file_bytes(full, res, tl->L.d);
+        HRESULT hr = file_bytes(full.c_str(), res, tl->L.d);
         Reader rd(tl->L);
         if (hr >= 0 && !rd.parse()) {
             hr = rd.oom ? E_OUTOFMEMORY : TYPE_E_CANTLOADLIBRARY;
-            if (!rd.oom) TT_TRACE("oleaut32: %s is no type library Titania can read\n", tt::U8(full).c_str());
+            if (!rd.oom) TT_TRACE("oleaut32: %s is no type library Titania can read\n", tt::U8(full.c_str()).c_str());
         }
         if (hr < 0) { delete tl; return hr; }
         tl->L.flags |= 0x8 /* LIBFLAG_FHASDISKIMAGE */;
@@ -2604,7 +2616,7 @@ HRESULT tt_load_typelib(const WCHAR *file, DWORD regkind, ITypeLib **out)
         cache_head = tl;
     }
     if (regkind == REGKIND_REGISTER || (regkind == REGKIND_DEFAULT && !full_path(file))) {
-        HRESULT hr = register_typelib(tl, full, nullptr, per_user_registration);
+        HRESULT hr = register_typelib(tl, full.c_str(), nullptr, per_user_registration);
         if (hr < 0) { tl->Release(); return hr; }
     }
     *out = tl;

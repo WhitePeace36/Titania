@@ -333,7 +333,7 @@ static bool read_win_file(LPCWSTR path, std::string &out, size_t max_bytes)
     HANDLE h = cf(path, 0x80000000u /* GENERIC_READ */, 1 | 2 /* SHARE_READ|WRITE */, nullptr, 3 /* OPEN_EXISTING */, 0x80, nullptr);
     if (!h || h == INVALID_HANDLE_VALUE) return false;
     out.clear();
-    char buf[4096];
+    char buf[2048];
     for (;;) {
         DWORD got = 0;
         if (!rf(h, buf, sizeof(buf), &got, nullptr) || got == 0) break;

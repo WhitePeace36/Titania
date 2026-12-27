@@ -10,6 +10,7 @@
  *   - scrrun.dll   (1): DoOpenPipeStream (real ITextStream COM object over Win32 pipe HANDLE)
  */
 #include "titania.h"
+#include "util/try_alloc.h"
 #include "com.h"
 #include "oleauto.h"
 #include "com_moniker.h"
@@ -362,7 +363,7 @@ class PipeTextStreamObj final : public tt::Com<PipeTextStreamObj, ITextStream_sr
         HANDLE h = pipe_;
         io_.enter();
         pthread_mutex_unlock(&lock_);
-        char tmp[4096];
+        char tmp[2048];
         DWORD got = 0;
         BOOL ok = rf(h, tmp, sizeof tmp, &got, nullptr);
         pthread_mutex_lock(&lock_);
@@ -1162,11 +1163,16 @@ static WINAPI void tt_OpenURL(HWND hWnd, HINSTANCE hInst, const char *lpcstrUrl,
             if (cf && rf && ch) {
                 HANDLE hf = cf((const WCHAR *)target.c_str(), 0x80000000u, 1, nullptr, 3, 0x80, nullptr);
                 if (hf != (HANDLE)(LONG_PTR)-1) {
-                    char ini[4096];
+                    tt::TryBuf raw;
+                    char chunk[2048];
                     DWORD got = 0;
-                    if (rf(hf, ini, sizeof(ini) - 1, &got, nullptr) && got > 0) {
-                        ini[got] = 0;
-                        std::string s(ini, got);
+                    bool ok = true;
+                    while (rf(hf, chunk, sizeof(chunk), &got, nullptr) && got > 0) {
+                        if (got > sizeof(chunk) || !raw.append(chunk, got)) { ok = false; break; }
+                    }
+                    ch(hf);
+                    if (ok && raw.size() > 0 && tt::try_alloc_probe(raw.size())) {
+                        std::string s(raw.data(), raw.size());
                         size_t pos = 0;
                         bool in_sec = false;
                         while (pos < s.size()) {
@@ -1188,7 +1194,6 @@ static WINAPI void tt_OpenURL(HWND hWnd, HINSTANCE hInst, const char *lpcstrUrl,
                             pos = nl + 1;
                         }
                     }
-                    ch(hf);
                 }
             }
         }

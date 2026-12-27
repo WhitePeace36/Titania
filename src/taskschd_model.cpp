@@ -720,8 +720,10 @@ int64_t next_fire(Node *t, int64_t after, bool starts_only, bool disabled)
 
 std::string tasks_dir(void)
 {
-    char b[PATH_MAX];   /* the prefix's case: Wine names it system32/tasks (audit 11.1: no Tasks beside it) */
-    std::string d = tt_prefix_path(b, sizeof b, NULL, "drive_c/windows/system32/Tasks");
+    char *b = (char *)malloc(PATH_MAX);   /* the prefix's case: Wine names it system32/tasks (audit 11.1: no Tasks beside it) */
+    if (!b) return {};
+    std::string d = tt_prefix_path(b, PATH_MAX, NULL, "drive_c/windows/system32/Tasks");
+    free(b);
     if (d.empty()) return d;   /* too long: no store, never a path from the host's root (review 220 L1) */
     mkdir(d.c_str(), 0755);
     return d;

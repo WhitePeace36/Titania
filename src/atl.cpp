@@ -32,6 +32,7 @@
 #include "util/call_refs.h"
 #include "util/code_ptr.h"
 #include "util/com_box.h"
+#include "util/try_alloc.h"
 #include "com.h"
 #include "com_server.h"
 #include <algorithm>
@@ -40,6 +41,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
@@ -472,15 +474,15 @@ LONG atl_reg_del_tree(HANDLE root, const WCHAR *sub) { return tt_reg_delete_tree
 class Registrar final : public tt::Com<Registrar, IRegistrar_> {
     std::map<std::string, std::string> replacements_;
 
-    std::string expand_tokens(const std::string &in) const
+    std::string expand_tokens(std::string_view in) const
     {
         std::string out;
         out.reserve(in.size());
         for (size_t i = 0; i < in.size(); ) {
             if (in[i] == '%') {
                 size_t j = in.find('%', i + 1);
-                if (j != std::string::npos && j > i + 1) {
-                    std::string key = upper_ascii(in.substr(i + 1, j - i - 1));
+                if (j != std::string_view::npos && j > i + 1) {
+                    std::string key = upper_ascii(std::string(in.substr(i + 1, j - i - 1)));
                     auto it = replacements_.find(key);
                     if (it != replacements_.end()) {
                         out += it->second;
@@ -495,7 +497,7 @@ class Registrar final : public tt::Com<Registrar, IRegistrar_> {
     }
 
     struct Parser {
-        const std::string &src;
+        std::string_view src;
         size_t pos = 0;
         const Registrar *reg;
         bool do_register = true;
@@ -696,10 +698,11 @@ class Registrar final : public tt::Com<Registrar, IRegistrar_> {
         }
     };
 
-    HRESULT run_script(const std::string &script, bool do_register)
+    HRESULT run_script(std::string_view script, bool do_register)
     {
-        const std::string upto_nul = script.c_str();   /* a script in a file can hold a NUL: it ends there (Win11 26100) */
-        Parser p{ upto_nul, 0, this, do_register, {} };
+        size_t nul = script.find('\0');
+        if (nul != std::string_view::npos) script = script.substr(0, nul);   /* a script in a file can hold a NUL: it ends there (Win11 26100) */
+        Parser p{ script, 0, this, do_register, {} };
         return p.run();
     }
 
@@ -753,9 +756,9 @@ public:
     { return run_resource(resFileName, szID, szType, true); }
     HRESULT WINAPI ResourceUnregisterSz(const WCHAR *resFileName, const WCHAR *szID, const WCHAR *szType) override
     { return run_resource(resFileName, szID, szType, false); }
-    static HRESULT read_rgs_file(const WCHAR *fileName, std::string &out)
+    static HRESULT read_rgs_file(const WCHAR *fileName, tt::TryBuf &out)
     {
-        constexpr size_t kMaxRgsBytes = 16u * 1024u * 1024u;
+        out = tt::TryBuf();
         tt::U8 u(fileName);
         char *up = tt_win_to_unix(u.c_str());
         if (!up) return (HRESULT)0x80070002u;
@@ -767,19 +770,14 @@ public:
             ::close(fd);
             return (HRESULT)0x80070005u;
         }
-        if (st.st_size < 0 || (uint64_t)st.st_size > kMaxRgsBytes) {
-            ::close(fd);
-            return E_OUTOFMEMORY;
-        }
-        out.clear();
-        if (st.st_size > 0) out.reserve((size_t)st.st_size);
-        char buf[2048];
+        constexpr size_t kChunk = 65536;
+        std::unique_ptr<char[]> buf(new (std::nothrow) char[kChunk]);
+        if (!buf) { ::close(fd); return E_OUTOFMEMORY; }
         for (;;) {
-            ssize_t r = tt_read_some_fd(fd, buf, sizeof(buf));
+            ssize_t r = tt_read_some_fd(fd, buf.get(), kChunk);
             if (r < 0) { ::close(fd); return E_FAIL; }
             if (r == 0) break;
-            if ((size_t)r > kMaxRgsBytes - out.size()) { ::close(fd); return E_OUTOFMEMORY; }
-            out.append(buf, (size_t)r);
+            if (!out.append(buf.get(), (size_t)r)) { ::close(fd); return E_OUTOFMEMORY; }
         }
         ::close(fd);
         return S_OK;
@@ -787,18 +785,18 @@ public:
     HRESULT WINAPI FileRegister(const WCHAR *fileName) override
     {
         if (!fileName) return E_INVALIDARG;
-        std::string s;
+        tt::TryBuf s;
         HRESULT hr = read_rgs_file(fileName, s);
         if (hr < 0) return hr;
-        return run_script(s, true);
+        return run_script(std::string_view(s.data() ? s.data() : "", s.size()), true);
     }
     HRESULT WINAPI FileUnregister(const WCHAR *fileName) override
     {
         if (!fileName) return E_INVALIDARG;
-        std::string s;
+        tt::TryBuf s;
         HRESULT hr = read_rgs_file(fileName, s);
         if (hr < 0) return hr;
-        return run_script(s, false);
+        return run_script(std::string_view(s.data() ? s.data() : "", s.size()), false);
     }
     HRESULT WINAPI StringRegister(const WCHAR *data) override
     {

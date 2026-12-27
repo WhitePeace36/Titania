@@ -15,6 +15,8 @@
 #include "util/k32_alloc.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/peek_len.h"
+#include "util/try_alloc.h"
 #include "com.h"
 #include "com_server.h"
 #include "com_moniker.h"
@@ -266,8 +268,6 @@ constexpr ULONG HLSR_HOME_          = 0;
 constexpr ULONG HLSR_SEARCHPAGE_    = 1;
 constexpr ULONG HLSR_HISTORYFOLDER_ = 2;
 
-constexpr size_t MAX_HL_STR = 0x20000;
-
 template <class Fn>
 Fn api_hl(const char *dll, const char *name)
 {
@@ -285,8 +285,12 @@ bool read_guest_wstr_hl(const WCHAR *p, std::u16string &out)
 {
     if (!p) return false;
     size_t len = 0;
-    if (!tt_safe_wcsnlen(p, MAX_HL_STR + 1, &len) || len > MAX_HL_STR) return false;
-    out.assign((const char16_t *)p, len);
+    if (!tt_peek_len(p, &len)) return false;
+    size_t bytes = 0;
+    if (!tt::checked_mul(len, sizeof(WCHAR), &bytes)) return false;
+    if (bytes && !tt::try_alloc_probe(bytes)) return false;
+    out.resize(len);
+    if (bytes && !tt_peek_copy(out.data(), p, bytes)) { out.clear(); return false; }
     return true;
 }
 
@@ -1374,11 +1378,22 @@ static HRESULT read_len_str(IStream_hl *stm, std::u16string &out)
     HRESULT hr;
     { tt::AppCall app; hr = stm->Read(&len, sizeof len, &rd); }
     if (FAILED(hr) || rd != sizeof len) return FAILED(hr) ? hr : E_FAIL_;
-    if (len == 0 || len > MAX_HL_STR) return E_FAIL_;
+    size_t bytes = 0;
+    if (len == 0 || !tt::checked_mul((size_t)len, sizeof(WCHAR), &bytes) || bytes > (size_t)UINT32_MAX)
+        return E_FAIL_;
+    tt::TryBuf raw;
+    uint8_t chunk[2048];
+    while (raw.size() < bytes) {
+        size_t rem = bytes - raw.size();
+        ULONG want = (ULONG)(rem > sizeof(chunk) ? sizeof(chunk) : rem);
+        rd = 0;
+        { tt::AppCall app; hr = stm->Read(chunk, want, &rd); }
+        if (FAILED(hr) || rd == 0 || rd > want) return FAILED(hr) ? hr : E_FAIL_;
+        if (!raw.append(chunk, rd)) return E_OUTOFMEMORY_;
+    }
+    if (!tt::try_alloc_probe(bytes)) return E_OUTOFMEMORY_;
     std::u16string tmp(len, 0);
-    DWORD bytes = (DWORD)(len * sizeof(WCHAR));
-    { tt::AppCall app; hr = stm->Read(tmp.data(), bytes, &rd); }
-    if (FAILED(hr) || rd != bytes) return FAILED(hr) ? hr : E_FAIL_;
+    memcpy(tmp.data(), raw.data(), bytes);
     while (!tmp.empty() && tmp.back() == 0) tmp.pop_back();
     out = std::move(tmp);
     return S_OK;
@@ -2298,21 +2313,21 @@ static bool extract_url_from_data_object(IDataObject_hl *pDataObj, std::u16strin
                 if (ptr && sz > 0) {
                     if (cf == cf_urlw || cf == 13) {
                         size_t nchars = sz / sizeof(WCHAR);
-                        if (nchars > MAX_HL_STR) nchars = MAX_HL_STR;
                         const WCHAR *ws = (const WCHAR *)ptr;
                         size_t len = 0;
                         while (len < nchars && ws[len] != 0) len++;
-                        if (len > 0) { url_out.assign((const char16_t *)ws, len); ok = true; }
+                        if (len > 0 && tt::try_alloc_probe(len * sizeof(WCHAR))) { url_out.assign((const char16_t *)ws, len); ok = true; }
                     } else {
-                        size_t limit = sz > MAX_HL_STR ? MAX_HL_STR : (size_t)sz;
+                        size_t limit = (size_t)sz;
                         const char *as = (const char *)ptr;
                         size_t len = 0;
                         while (len < limit && as[len] != 0) len++;
-                        if (len > 0) {
+                        if (len > 0 && len <= (size_t)INT32_MAX) {
                             auto mb2wc = api_hl<int (WINAPI *)(UINT, DWORD, const char *, int, WCHAR *, int)>("kernel32", "MultiByteToWideChar");
                             if (mb2wc) {
                                 int need = mb2wc(0, 0, as, (int)len, nullptr, 0);
-                                if (need > 0) {
+                                size_t nbytes = 0;
+                                if (need > 0 && tt::checked_mul((size_t)need, sizeof(WCHAR), &nbytes) && tt::try_alloc_probe(nbytes)) {
                                     url_out.resize((size_t)need);
                                     if (mb2wc(0, 0, as, (int)len, (WCHAR *)url_out.data(), need) > 0) ok = true;
                                 }
@@ -2617,7 +2632,7 @@ static WINAPI HRESULT tt_HlinkGetSpecialReference(ULONG uReference, WCHAR **ppwz
     static const char16_t kMain[] = u"Software\\Microsoft\\Internet Explorer\\Main";
     DWORD bytes = 0;
     LONG r = regget(hkcu, (const WCHAR *)kMain, (const WCHAR *)val_name, 0x00000002 /* RRF_RT_REG_SZ */, nullptr, nullptr, &bytes);
-    if (r != 0 || bytes == 0 || bytes > MAX_HL_STR * sizeof(WCHAR)) {
+    if (r != 0 || bytes == 0) {
         *ppwzReference = co_dup_u16(u"about:blank");
         return *ppwzReference ? S_OK : E_OUTOFMEMORY_;
     }
@@ -2625,9 +2640,10 @@ static WINAPI HRESULT tt_HlinkGetSpecialReference(ULONG uReference, WCHAR **ppwz
     WCHAR *buf = nullptr;
     r = tt_sized_read(bytes, ERROR_MORE_DATA, [&](DWORD &size) {
         if (buf) co_free_hl(buf);
-        buf = size > MAX_HL_STR * sizeof(WCHAR) ? nullptr : (WCHAR *)tt_CoTaskMemAlloc(size + sizeof(WCHAR));
+        size_t alloc_sz = 0;
+        buf = tt::checked_add((size_t)size, sizeof(WCHAR), &alloc_sz) ? (WCHAR *)tt_CoTaskMemAlloc(alloc_sz) : nullptr;
         if (!buf) return (LONG)ERROR_NOT_ENOUGH_MEMORY;
-        memset(buf, 0, size + sizeof(WCHAR));
+        memset(buf, 0, alloc_sz);
         return regget(hkcu, (const WCHAR *)kMain, (const WCHAR *)val_name, 0x00000002, nullptr, buf, &size);
     });
     if (!buf) return E_OUTOFMEMORY_;
@@ -2992,12 +3008,18 @@ static WINAPI HRESULT tt_HlinkResolveShortcutToString(const WCHAR *pwzShortcutFi
         return (HRESULT)(0x80070000u | (e ? e : 2u));
     }
 
-    std::string data;
-    char chunk[4096];
+    tt::TryBuf raw;
+    char chunk[2048];
     DWORD got = 0;
-    while (data.size() < 65536 && read_file(hf, chunk, sizeof(chunk), &got, nullptr) && got > 0)
-        data.append(chunk, got);
+    while (read_file(hf, chunk, sizeof(chunk), &got, nullptr) && got > 0) {
+        if (got > sizeof(chunk) || !raw.append(chunk, got)) {
+            close_handle(hf);
+            return E_OUTOFMEMORY_;
+        }
+    }
     close_handle(hf);
+    if (raw.size() && !tt::try_alloc_probe(raw.size())) return E_OUTOFMEMORY_;
+    std::string data(raw.data() ? raw.data() : "", raw.size());
 
     std::string url_line;
     bool in_section = false;

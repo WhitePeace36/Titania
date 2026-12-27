@@ -10,6 +10,7 @@
  * InstallCustomModule, NukeDownloadedCache).
  */
 #include "titania.h"
+#include "util/try_alloc.h"
 #include "util/code_ptr.h"
 #include "util/com_box.h"
 #include "util/dir_rm.h"
@@ -413,8 +414,6 @@ struct ByteBuf {
         return len == o.len && (len == 0 || memcmp(ptr, o.ptr, len) == 0);
     }
 };
-
-static constexpr size_t kMaxPropBlobBytes = 16u * 1024u * 1024u;
 
 /* Strict single-filename-component validator for untrusted PE metadata strings
  * (meta.name, meta.culture, meta.external_files). Prevents host path traversal,
@@ -1279,10 +1278,12 @@ public:
         std::u16string key;
         if (!szName || !tt_read_guest_wstr(szName, key) || key.empty()) return E_INVALIDARG;
         if (cbValue > 0 && (!pvValue || !tt_mem_readable(pvValue, cbValue))) return E_INVALIDARG;
-        if (cbValue > kMaxPropBlobBytes) return E_OUTOFMEMORY;
 
         ByteBuf bytes;
-        if (cbValue > 0 && !bytes.assign(pvValue, cbValue)) return E_OUTOFMEMORY;
+        if (cbValue > 0) {
+            if (!bytes.alloc(cbValue)) return E_OUTOFMEMORY;
+            if (!tt_peek_copy(bytes.data(), pvValue, cbValue)) return E_INVALIDARG;
+        }
 
         pthread_mutex_lock(&lock_);
         bool found = false;
@@ -1639,7 +1640,6 @@ public:
             return S_OK;
         }
         if (val.empty() || (val.size() & 1) != 0) return FUSION_E_INVALID_NAME_;
-        if (val.size() / 2 > kMaxPropBlobBytes) return E_OUTOFMEMORY;
         for (size_t i = 0; i < val.size(); i++)
             if (!is_hex16(val[i])) return FUSION_E_INVALID_NAME_;
         ByteBuf bytes;
@@ -1664,7 +1664,6 @@ public:
             return S_OK;
         }
         if ((val.size() & 1) != 0) return FUSION_E_INVALID_NAME_;
-        if (val.size() / 2 > kMaxPropBlobBytes) return E_OUTOFMEMORY;
         for (size_t i = 0; i < val.size(); i++)
             if (!is_hex16(val[i])) return FUSION_E_INVALID_NAME_;
         ByteBuf bytes;
@@ -1796,13 +1795,13 @@ public:
 
         ByteBuf in_bytes;
         if (cbProperty > 0 && pvProperty) {
-            if (cbProperty > kMaxPropBlobBytes) {
+            if (!in_bytes.alloc(cbProperty)) {
                 pthread_mutex_lock(&lock_);
                 bool fin = finalized_;
                 pthread_mutex_unlock(&lock_);
                 return fin ? HR_UNEXPECTED : E_OUTOFMEMORY;
             }
-            if (!in_bytes.assign(pvProperty, cbProperty)) return E_OUTOFMEMORY;
+            if (!tt_peek_copy(in_bytes.data(), pvProperty, cbProperty)) return E_INVALIDARG;
         }
 
         pthread_mutex_lock(&lock_);
@@ -1839,6 +1838,9 @@ public:
         auto read_u16_prop = [&](std::u16string &dst) -> HRESULT {
             if (cbProperty < sizeof(WCHAR) || (cbProperty & 1) != 0) return E_INVALIDARG;
             size_t chars = cbProperty / sizeof(WCHAR);
+            size_t bytes = 0;
+            if (!tt::checked_mul(chars, sizeof(char16_t), &bytes) || !tt::try_alloc_probe(bytes))
+                return E_OUTOFMEMORY;
             std::u16string tmp(chars, u'\0');
             memcpy(tmp.data(), src, cbProperty);
             size_t nul = tmp.find(u'\0');
@@ -1977,7 +1979,10 @@ public:
             if (!has) return;
             if (s.size() >= (size_t)0x3ffffffeu) { oom = true; return; }
             req = (DWORD)((s.size() + 1) * sizeof(WCHAR));
-            if (pvProperty && cap >= req) u16_snap = s;
+            if (pvProperty && cap >= req) {
+                if (!tt::try_alloc_probe(req)) { oom = true; return; }
+                u16_snap = s;
+            }
         };
 
         switch (PropertyId) {

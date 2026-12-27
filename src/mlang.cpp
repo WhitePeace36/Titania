@@ -2031,7 +2031,7 @@ public:
         if (!in) return E_OUTOFMEMORY;
         tt::UnwindUndo in_undo(in, [](void *p) { delete static_cast<tt::TryBuf *>(p); }, true);
         auto free_in = [&]() { in_undo.end(); delete in; in = nullptr; };
-        uint8_t buf[4096];
+        uint8_t buf[2048];
         for (;;) {
             ULONG got = 0;
             HRESULT hr = E_FAIL;
@@ -2084,7 +2084,7 @@ public:
         tt::UnwindUndo self_undo(this, [](void *p) { static_cast<MultiLanguageObj *>(p)->Release(); });
         AddRef();
         tt::UnwindUndo buf_undo(buf, [](void *p) { delete static_cast<tt::TryBuf *>(p); }, true);
-        char chunk[4096];
+        char chunk[2048];
         HRESULT hr = S_OK;
         while (buf->size() < 65536) {
             ULONG got = 0;
@@ -2261,7 +2261,7 @@ public:
         HRESULT seek_hr = E_FAIL;
         { tt::AppCall app; seek_hr = pStrIn->Seek(0, 1 /* STREAM_SEEK_CUR */, &orig_pos); }
 
-        uint8_t chunk[4096];
+        uint8_t chunk[2048];
         HRESULT hr = S_OK;
         while (raw->size() < 65536) {
             ULONG got = 0;

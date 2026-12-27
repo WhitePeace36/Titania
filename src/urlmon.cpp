@@ -8139,7 +8139,7 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
             }
             if (bind_->is_aborted()) { aborted_ = true; return; }
         }
-        BYTE chunk[4096];
+        BYTE chunk[2048];
         HRESULT rhr = S_OK;
         bool overflow = false;
         {

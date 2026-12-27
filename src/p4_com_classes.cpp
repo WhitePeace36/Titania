@@ -1996,7 +1996,7 @@ static bool gameux_load_stats_file(const std::u16string &sfile, GameStatsData &o
                    3 /* FILE_SHARE_READ|WRITE */, nullptr, 3 /* OPEN_EXISTING */, 0x80, nullptr);
     if (!h || h == (HANDLE)(LONG_PTR)-1) return false;
     std::string raw;
-    char buf[4096];
+    char buf[2048];
     DWORD got = 0;
     while (raw.size() < (256u << 10) && pRf(h, buf, sizeof buf, &got, nullptr) && got > 0)
         raw.append(buf, got);
@@ -2340,21 +2340,22 @@ public:
     }
     HRESULT WINAPI Save(BOOL) override
     {
-        GameStatsData snap;
+        auto snap = make_shared_nothrow<GameStatsData>();
+        if (!snap) return E_OUTOFMEMORY;
         std::u16string sfile;
         pthread_mutex_lock(&g_gameux_mu);
-        snap = local_;
+        *snap = local_;
         sfile = saved_->stats_file;
         pthread_mutex_unlock(&g_gameux_mu);
         if (!sfile.empty()) {
             gameux_ensure_dirs(sfile);
-            std::string xml = gameux_serialize_stats(snap);
+            std::string xml = gameux_serialize_stats(*snap);
             DWORD err = tt_save_file((const WCHAR *)sfile.c_str(), xml.data(), xml.size(), 3, false);
             if (err) return (HRESULT)(0x80070000u | (err & 0xFFFFu));
         }
         pthread_mutex_lock(&g_gameux_mu);
-        snap.stats_file = saved_->stats_file;
-        *saved_ = std::move(snap);
+        snap->stats_file = saved_->stats_file;
+        *saved_ = std::move(*snap);
         pthread_mutex_unlock(&g_gameux_mu);
         return S_OK;
     }

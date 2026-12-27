@@ -17133,3 +17133,17 @@ src/netsh.cpp                        ^test_h20_s6_p1b_1440\b
 src/p3_zero_empty.cpp                ^test_h20_s6_p1b_1440\b
 src/p4_tail_w4.cpp                   ^test_h20_s6_p1b_1440\b
 tests/test_h20_s6_p1b_1440.c         ^test_h20_s6_p1b_1440\b
+# Bug Hunt 20 Slice 4 Final P2 (H20-S4-16 PointerMoniker + H20-S4-23..28 caps & <4K stack frames)
+src/ole32_moniker.cpp                ^test_h20_s4_p2b_1440\b
+src/atl.cpp                          ^test_h20_s4_p2b_1440\b
+src/fusion.cpp                       ^test_h20_s4_p2b_1440\b
+src/hlink.cpp                        ^test_h20_s4_p2b_1440\b
+src/mlang.cpp                        ^test_h20_s4_p2b_1440\b
+src/p2_web_ext.cpp                   ^test_h20_s4_p2b_1440\b
+src/oleaut32_typelib.cpp             ^test_h20_s4_p2b_1440\b
+src/ieframe_webbrowser.cpp           ^test_h20_s4_p2b_1440\b
+src/shdocvw.cpp                      ^test_h20_s4_p2b_1440\b
+src/urlmon.cpp                       ^test_h20_s4_p2b_1440\b
+src/taskschd_model.cpp               ^test_h20_s4_p2b_1440\b
+src/p4_com_classes.cpp               ^test_h20_s4_p2b_1440\b
+tests/test_h20_s4_p2b_1440.c         ^test_h20_s4_p2b_1440\b
