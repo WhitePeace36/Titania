@@ -694,6 +694,7 @@ static WINAPI GpStatus tt_GdipCreateBitmapFromScan0(INT w, INT h, INT stride, Pi
     *out = nullptr;
     if (w <= 0 || h <= 0) return InvalidParameter;
     if (scan0 && stride % 4) return InvalidParameter;
+    if (scan0 && fmt == 0) fmt = PF_32bppARGB;   /* Win11 26100 (S127-WO-58): PixelFormatUndefined succeeds with caller scan0 */
     if (!known_format(fmt)) return InvalidParameter;
     if (!gp_wic_format(fmt)) return NotImplemented;
     if (!scan0) return gp_bitmap_new((UINT)w, (UINT)h, fmt, out);

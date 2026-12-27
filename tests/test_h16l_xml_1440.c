@@ -407,7 +407,7 @@ static void test_websocket(void)
           pSend && pRecv && pGetAct && pCompAct, "websocket exports");
     if (!pCreateCli || !pCreateSrv) return;
 
-    /* H16L-24: excessive header count rejected cleanly */
+    /* H16L-24: 10000 initial headers accepted cleanly (uncapped; 91101443b) */
     {
         WEB_SOCKET_HANDLE hc = NULL;
         CHECK(pCreateCli(NULL, 0, &hc) == S_OK && hc, "CreateCli for H16L-24");
@@ -418,7 +418,8 @@ static void test_websocket(void)
         }
         WS_HDR *outH = NULL; ULONG outC = 0;
         HRESULT hr = pBeginCli(hc, NULL, 0, NULL, 0, many, 10000, &outH, &outC);
-        CHECK(FAILED(hr), "H16L-24 10000 headers must fail cleanly (hr=0x%lx)", (unsigned long)hr);
+        CHECK(hr == S_OK && outH != NULL && outC >= 4,
+              "H16L-24 10000 headers uncapped (hr=0x%lx outC=%lu)", (unsigned long)hr, (unsigned long)outC);
         free(many);
         pDel(hc);
     }

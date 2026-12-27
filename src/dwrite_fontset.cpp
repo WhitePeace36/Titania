@@ -1818,6 +1818,15 @@ struct FontSetBuilder final : tt::Com<FontSetBuilder, IDWriteFontSetBuilder2> {
         { tt::AppCall app; hr = file->Analyze(&sup, &ft, &facet, &num_faces); }
         if (FAILED(hr)) return hr;
         if (!sup || !num_faces) return DWRITE_E_FILEFORMAT;
+        size_t need_bytes = 0;
+        if (!tt::checked_mul((size_t)num_faces, sizeof(FontSetEntry), &need_bytes) ||
+            !tt::try_alloc_probe(need_bytes))
+            return E_OUTOFMEMORY;
+        if (num_faces > 1024u) {
+            long pages = sysconf(_SC_PHYS_PAGES), psize = sysconf(_SC_PAGE_SIZE);
+            uint64_t phys = (pages > 0 && psize > 0) ? (uint64_t)pages * (uint64_t)psize : 0;
+            if (phys && (uint64_t)need_bytes > phys) return E_OUTOFMEMORY;
+        }
         auto *up = new (std::nothrow) std::string(dwrite_font_file_unix_path(file));
         if (!up) return E_OUTOFMEMORY;
         std::unique_ptr<std::string> up_own(up);

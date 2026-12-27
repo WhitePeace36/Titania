@@ -660,6 +660,25 @@ static void test_console_output(void)
     }
 
     CloseHandle(csb);
+
+    /* S126-OPEN-5 (Win11 26100 S126-RP-05): CreateConsoleScreenBuffer accepts FILE_SHARE_DELETE (4) */
+    SetLastError(0x13572468u);
+    HANDLE csb_del = CreateConsoleScreenBuffer(GENERIC_READ | GENERIC_WRITE,
+                                               FILE_SHARE_DELETE,
+                                               NULL, CONSOLE_TEXTMODE_BUFFER, NULL);
+    CHECK(csb_del != INVALID_HANDLE_VALUE && GetLastError() == 0x13572468u,
+          "S126-OPEN-5 CreateConsoleScreenBuffer(FILE_SHARE_DELETE) h=%p gle=%lu",
+          csb_del, (unsigned long)GetLastError());
+    if (csb_del != INVALID_HANDLE_VALUE) CloseHandle(csb_del);
+
+    SetLastError(0);
+    HANDLE csb_badsh = CreateConsoleScreenBuffer(GENERIC_READ | GENERIC_WRITE,
+                                                 8u,
+                                                 NULL, CONSOLE_TEXTMODE_BUFFER, NULL);
+    CHECK(csb_badsh == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_PARAMETER,
+          "S126-OPEN-5 CreateConsoleScreenBuffer(share=8) h=%p gle=%lu",
+          csb_badsh, (unsigned long)GetLastError());
+    if (csb_badsh != INVALID_HANDLE_VALUE) CloseHandle(csb_badsh);
 }
 
 /* ================================================================== 8. ansi_compat */

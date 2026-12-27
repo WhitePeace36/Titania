@@ -304,7 +304,7 @@ static void test_p4_com_classes(void)
             if (arr) {
                 for (ULONG i = 0; i < huge_n; i++) arr[i] = &tok;
                 hr = ((addtok_t)v[10])(eb, huge_n, arr);
-                CHECK(hr == E_OUTOFMEMORY, "SIB-OOM-3 AddTokens(65537) hr=0x%lx expected=E_OUTOFMEMORY", (unsigned long)hr);
+                CHECK(hr == S_OK, "SIB-OOM-3 AddTokens(65537) uncapped hr=0x%lx", (unsigned long)hr);
                 VirtualFree(arr, 0, MEM_RELEASE);
             }
             /* NULL array must still return E_INVALIDARG */
@@ -315,7 +315,7 @@ static void test_p4_com_classes(void)
             hr = ((addtok_t)v[10])(eb, 2, two);
             CHECK(hr == S_OK, "AddTokens(2) hr=0x%lx", (unsigned long)hr);
             ULONG cnt = 0;
-            CHECK(((getcnt_t)v[8])(eb, &cnt) == S_OK && cnt == 2, "AddTokens GetCount=%lu", (unsigned long)cnt);
+            CHECK(((getcnt_t)v[8])(eb, &cnt) == S_OK && cnt == huge_n + 2, "AddTokens GetCount=%lu", (unsigned long)cnt);
             ((rel_t)v[2])(eb);
         }
     }
@@ -723,8 +723,8 @@ static void test_mapi32(void)
             pv[0].ulPropTag = 0x30010003u; /* PT_LONG */
             pv[0].Value.l = 42;
             hr = ((setprops_t)v[8])(prop, huge_n, pv, NULL);
-            CHECK(hr == kMapiENotEnoughMem, "SIB-OOM-3 SetProps(65537) hr=0x%lx expected=0x%lx",
-                  (unsigned long)hr, (unsigned long)kMapiENotEnoughMem);
+            CHECK(hr == S_OK, "SIB-OOM-3 SetProps(65537) uncapped hr=0x%lx",
+                  (unsigned long)hr);
             /* Normal SetProps(1) still works */
             hr = ((setprops_t)v[8])(prop, 1, pv, NULL);
             CHECK(hr == S_OK, "SetProps(1) hr=0x%lx", (unsigned long)hr);
@@ -810,7 +810,7 @@ static void test_mapi32(void)
         hr = pPropCopyMore(&dst_pv, &src_pv, (allocm_t)(void *)nx, NULL);
         CHECK(hr == kMapiEInvalidParam, "R1 #2 PropCopyMore(NX more) hr=0x%lx", (unsigned long)hr);
 
-        /* 5) R1 #3: SPropTagArray count > 65536 rejected with MAPI_E_NOT_ENOUGH_MEMORY */
+        /* 5) R1 #3: SPropTagArray count > 65536 succeeds cleanly (uncapped; H20-S6-39) */
         const ULONG huge_tags = 65537u;
         MapiPropTagArray *hta = (MapiPropTagArray *)VirtualAlloc(NULL, sizeof(ULONG) * ((size_t)huge_tags + 1u),
                                                                  MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
@@ -819,7 +819,8 @@ static void test_mapi32(void)
             hta->cValues = huge_tags;
             void *td2 = NULL;
             hr = pCreateTbl(&kIID_ITableData, pAlloc, pAllocMore, pFree, NULL, 2, 0x3E000003u, hta, &td2);
-            CHECK(hr == kMapiENotEnoughMem && td2 == NULL, "R1 #3 CreateTable(65537) hr=0x%lx", (unsigned long)hr);
+            CHECK(hr == S_OK && td2 != NULL, "R1 #3 CreateTable(65537) uncapped hr=0x%lx", (unsigned long)hr);
+            if (td2) { ((IUnknown *)td2)->lpVtbl->Release((IUnknown *)td2); td2 = NULL; }
 
             hr = pCreateTbl(&kIID_ITableData, pAlloc, pAllocMore, pFree, NULL, 2, 0x3E000003u, NULL, &td2);
             if (hr == S_OK && td2) {
@@ -830,9 +831,9 @@ static void test_mapi32(void)
                 if (((hrgetview_t)tv[3])(td2, NULL, NULL, 0, &v2) == S_OK && v2) {
                     void **vv = *(void ***)v2;
                     hr = ((setcols_t)vv[7])(v2, hta, 0);
-                    CHECK(hr == kMapiENotEnoughMem, "R1 #3 SetColumns(65537) hr=0x%lx", (unsigned long)hr);
+                    CHECK(hr == S_OK, "R1 #3 SetColumns(65537) uncapped hr=0x%lx", (unsigned long)hr);
                     hr = pAddColsEx(v2, hta, NULL, NULL, NULL);
-                    CHECK(hr == kMapiENotEnoughMem, "R1 #3 HrAddColumnsEx(65537) hr=0x%lx", (unsigned long)hr);
+                    CHECK(hr == S_OK, "R1 #3 HrAddColumnsEx(65537) uncapped hr=0x%lx", (unsigned long)hr);
                     ((IUnknown *)v2)->lpVtbl->Release((IUnknown *)v2);
                 }
                 ((IUnknown *)td2)->lpVtbl->Release((IUnknown *)td2);

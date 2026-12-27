@@ -660,7 +660,7 @@ struct TensorInfo {
     bool                 present = false;
     UINT32               dtype = DML_TENSOR_DATA_TYPE_UNKNOWN;
     std::vector<UINT32>  sizes;
-    std::vector<UINT64>  strides;
+    std::vector<uint64_t> strides;
     UINT64               total_bytes = 0;
     UINT64               elem_count = 0;
     UINT64               required_elems = 0;

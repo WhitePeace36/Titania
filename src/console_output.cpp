@@ -1979,7 +1979,7 @@ static WINAPI HANDLE tt_CreateConsoleScreenBuffer(DWORD access, DWORD share, con
     extern bool tt_console_attached(void);
     if (!tt_console_attached()) { tt_set_last_error(ERROR_INVALID_HANDLE); return INVALID_HANDLE_VALUE; }
     /* every other flag value makes a text buffer (Windows takes 0 too); conhost has no graphics buffers */
-    if ((share & ~3u) || (flags & 2 /* CONSOLE_GRAPHICS_BUFFER */)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
+    if ((share & ~7u) || (flags & 2 /* CONSOLE_GRAPHICS_BUFFER */)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     /* the console object does not grant GENERIC_ALL (Win11 26100: ERROR_ACCESS_DENIED) */
     if (access & 0x10000000u /* GENERIC_ALL */) { tt_set_last_error(ERROR_ACCESS_DENIED); return INVALID_HANDLE_VALUE; }
     struct sec_attr_probe { DWORD n; void *sd; BOOL inh; };

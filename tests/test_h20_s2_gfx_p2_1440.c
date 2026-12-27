@@ -110,6 +110,22 @@ static void test_gdiplus_caps(void)
     void *bmp = NULL;
     CHECK(fnBmp(W, H, W * 4, 0x0026200A /* PixelFormat32bppARGB */, px, &bmp) == 0 && bmp, "GdipCreateBitmapFromScan0");
 
+    /* S127-OPEN-6 (Win11 26100 S127-WO-58): GdipCreateBitmapFromScan0 accepts PixelFormatUndefined (0) */
+    {
+        BYTE buf0[64];
+        memset(buf0, 0x33, sizeof buf0);
+        void *bmp0 = NULL, *bmp0_null = NULL, *bmp_bad = NULL;
+        CHECK(fnBmp(4, 4, 16, 0, buf0, &bmp0) == 0 && bmp0 != NULL,
+              "S127-OPEN-6: GdipCreateBitmapFromScan0(fmt=0, scan0) -> Ok");
+        if (bmp0) fnDisp(bmp0);
+        CHECK(fnBmp(4, 4, 0, 0, NULL, &bmp0_null) == 2 /* InvalidParameter */ && bmp0_null == NULL,
+              "S127-OPEN-6: GdipCreateBitmapFromScan0(fmt=0, NULL) -> InvalidParameter");
+        if (bmp0_null) fnDisp(bmp0_null);
+        CHECK(fnBmp(4, 4, 16, 0xdead, buf0, &bmp_bad) == 2 /* InvalidParameter */ && bmp_bad == NULL,
+              "S127-OPEN-6: GdipCreateBitmapFromScan0(fmt=0xdead) -> InvalidParameter");
+        if (bmp_bad) fnDisp(bmp_bad);
+    }
+
     /* H20-S2-27a: EncoderParameters::Count = 1025 (> 1024 cap) with EncoderQuality at index 1024 */
     size_t ep_sz = sizeof(GpEncParams_) + 1024 * sizeof(GpEncParam_);
     GpEncParams_ *ep = (GpEncParams_ *)calloc(1, ep_sz);
