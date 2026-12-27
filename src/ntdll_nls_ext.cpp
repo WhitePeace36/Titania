@@ -9,6 +9,7 @@
 #include "util/clock_sync.h"
 #include "util/dos_wild.h"
 #include "util/guest_copy.h"
+#include "util/peek_len.h"
 #include "util/sid.h"
 #include "nt_internal.h"
 #include "codepage.h"
@@ -477,10 +478,21 @@ static bool locale_is_neutral(const tt_nls_locale *loc)
 
 static uint8_t *g_peb_nls_base = nullptr;
 
+static constexpr size_t NLS_CP_SLOT_BYTES = 0x32000;   /* 200 KiB: fits 126-lead DBCS sub-tables + 128 KiB WideCharTable */
+static constexpr size_t NLS_CASE_OFF      = 2 * NLS_CP_SLOT_BYTES;
+static constexpr size_t NLS_TOTAL_BYTES   = NLS_CASE_OFF + 0x1000;
+
 static void fill_nls_cp_table(USHORT *ptr, unsigned cp)
 {
-    memset(ptr, 0, 0x11000);
     const cp_table *t = (cp == 65001) ? nullptr : tt_cp_find(cp);
+    bool is_dbcs = (t && t->maxchar > 1 && t->mb != nullptr);
+    USHORT dbcs_cnt = 0;
+    if (is_dbcs) {
+        for (int lb = 0; lb < 256; lb++) if (tt_cp_lead(t, (unsigned char)lb)) dbcs_cnt++;
+        if (dbcs_cnt == 0 || (528u + 65536u + (size_t)dbcs_cnt * 256u) * sizeof(USHORT) > NLS_CP_SLOT_BYTES)
+            is_dbcs = false;
+    }
+    memset(ptr, 0, is_dbcs ? NLS_CP_SLOT_BYTES : 0x11000);
     ptr[0] = 13;
     ptr[1] = (USHORT)cp;
     ptr[2] = (cp == 65001) ? 4 : (t ? t->maxchar : 1);
@@ -490,14 +502,56 @@ static void fill_nls_cp_table(USHORT *ptr, unsigned cp)
     ptr[6] = (cp == 65001) ? '?' : (t ? t->trans_defwc : '?');
     if (t) memcpy(ptr + 7, t->lead, 12);
     USHORT *p = ptr + 13;
-    p[0] = 260;   /* WideCharTable at p + 261 = ptr + 274 (byte offset 548) */
     for (int i = 0; i < 256; i++) p[1 + i] = (t && t->mb) ? t->mb[i] : (USHORT)i;
     p[257] = 0;   /* no OEM glyph table */
-    p[258] = 0;   /* shortcut: DBCS sub-tables omitted in minimal PEB NLS image */
-    UCHAR *wc = (UCHAR *)(p + 261);
-    UCHAR defb = (UCHAR)(t ? (t->defmb & 0xFF) : '?');
-    memset(wc, defb, 65536);
-    for (int i = 255; i >= 0; i--) wc[p[1 + i]] = (UCHAR)i;
+    if (!is_dbcs) {
+        p[0] = 260;   /* WideCharTable at p + 261 = ptr + 274 (byte offset 548) */
+        p[258] = 0;
+        UCHAR *wc = (UCHAR *)(p + 261);
+        UCHAR defb = (UCHAR)(t ? (t->defmb & 0xFF) : '?');
+        memset(wc, defb, 65536);
+        for (int i = 255; i >= 0; i--) wc[p[1 + i]] = (UCHAR)i;
+        if (t && t->over) {
+            for (unsigned u = 0; u < t->nover; u++)
+                for (unsigned k = 0; k < t->over[u].n; k++)
+                    wc[(USHORT)(t->over[u].wc + k)] = (UCHAR)(t->over[u].mb + k);
+        }
+        return;
+    }
+    /* DBCS layout: p[258] = dbcs_cnt, p[259..514] = DBCSOffsets[256], p[515..] = dbcs_cnt*256 sub-tables,
+     * followed by 65536-USHORT WideCharTable at p + p[0] + 1. */
+    p[0] = (USHORT)(514u + (unsigned)dbcs_cnt * 256u);
+    p[258] = dbcs_cnt;
+    USHORT *dbcs_off = p + 259;
+    USHORT k = 0;
+    for (int lb = 0; lb < 256; lb++) {
+        if (!tt_cp_lead(t, (unsigned char)lb)) continue;
+        USHORT off = (USHORT)(256u + (unsigned)k * 256u);
+        dbcs_off[lb] = off;
+        USHORT *sub = dbcs_off + off;
+        sub[0] = t->defwc;
+        for (int tb = 1; tb < 256; tb++) {
+            char pair[2] = { (char)(unsigned char)lb, (char)(unsigned char)tb };
+            WCHAR w = t->defwc;
+            tt_cp_mbstowcs(t, 0, pair, 2, &w, 1);
+            sub[tb] = (USHORT)w;
+        }
+        k++;
+    }
+    USHORT *wc16 = p + p[0] + 1;
+    for (unsigned i = 0; i < 65536u; i++) wc16[i] = t->defmb;
+    for (int lb = 255; lb >= 0; lb--) {
+        if (!dbcs_off[lb]) continue;
+        const USHORT *sub = dbcs_off + dbcs_off[lb];
+        for (int tb = 255; tb >= 1; tb--) wc16[sub[tb]] = (USHORT)((lb << 8) | tb);
+    }
+    for (int i = 255; i >= 0; i--)
+        if (!tt_cp_lead(t, (unsigned char)i)) wc16[p[1 + i]] = (USHORT)i;
+    if (t->over) {
+        for (unsigned u = 0; u < t->nover; u++)
+            for (unsigned j = 0; j < t->over[u].n; j++)
+                wc16[(USHORT)(t->over[u].wc + j)] = (USHORT)(t->over[u].mb + j);
+    }
 }
 
 static void fill_nls_case_table(USHORT *ct)
@@ -533,24 +587,24 @@ void tt_nls_codepage_sync(void)
     g_NlsMbOemCodePageTag = (ot && ot->maxchar > 1) ? 1 : 0;
     if (tt_peb) {
         if (!g_peb_nls_base) {
-            uint8_t *p = (uint8_t *)tt_vm_mmap_user(0x23000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            uint8_t *p = (uint8_t *)tt_vm_mmap_user(NLS_TOTAL_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
             if (p && p != MAP_FAILED) {
-                fill_nls_case_table((USHORT *)(p + 0x22000));
+                fill_nls_case_table((USHORT *)(p + NLS_CASE_OFF));
                 g_peb_nls_base = p;
             }
         }
         if (g_peb_nls_base) {
-            mprotect(g_peb_nls_base, 0x22000, PROT_READ | PROT_WRITE);
-            fill_nls_cp_table((USHORT *)(g_peb_nls_base + 0x00000), tt_acp);
-            fill_nls_cp_table((USHORT *)(g_peb_nls_base + 0x11000), tt_oemcp);
-            mprotect(g_peb_nls_base, 0x23000, PROT_READ);
+            mprotect(g_peb_nls_base, NLS_CASE_OFF, PROT_READ | PROT_WRITE);
+            fill_nls_cp_table((USHORT *)(g_peb_nls_base + 0), tt_acp);
+            fill_nls_cp_table((USHORT *)(g_peb_nls_base + NLS_CP_SLOT_BYTES), tt_oemcp);
+            mprotect(g_peb_nls_base, NLS_TOTAL_BYTES, PROT_READ);
             *(void **)(tt_peb + PEB_AnsiCodePageData) = g_peb_nls_base;
-            *(void **)(tt_peb + PEB_OemCodePageData) = g_peb_nls_base + 0x11000;
-            *(void **)(tt_peb + PEB_UnicodeCaseTableData) = g_peb_nls_base + 0x22000;
+            *(void **)(tt_peb + PEB_OemCodePageData) = g_peb_nls_base + NLS_CP_SLOT_BYTES;
+            *(void **)(tt_peb + PEB_UnicodeCaseTableData) = g_peb_nls_base + NLS_CASE_OFF;
 #if !TT_64
             tt_peb64_store_ptr(PEB64_AnsiCodePageData, g_peb_nls_base);
-            tt_peb64_store_ptr(PEB64_OemCodePageData, g_peb_nls_base + 0x11000);
-            tt_peb64_store_ptr(PEB64_UnicodeCaseTableData, g_peb_nls_base + 0x22000);
+            tt_peb64_store_ptr(PEB64_OemCodePageData, g_peb_nls_base + NLS_CP_SLOT_BYTES);
+            tt_peb64_store_ptr(PEB64_UnicodeCaseTableData, g_peb_nls_base + NLS_CASE_OFF);
 #endif
         }
         *(USHORT *)(tt_peb + PEB_ActiveCodePage) = (USHORT)tt_acp;
@@ -1993,13 +2047,69 @@ static WINAPI void tt_RtlCleanUpTEBLangLists(void) {}
 static WINAPI NTSTATUS tt_RtlpCleanupRegistryKeys(void) { return ST_SUCCESS; }
 static WINAPI NTSTATUS tt_RtlpConvertCultureNamesToLCIDs(const WCHAR *names, ULONG *lcids)
 {
-    (void)names; (void)lcids;
-    return ST_SUCCESS;
+    if (!names || !lcids) return ST_INVALID_PARAMETER;
+    NTSTATUS st = ST_SUCCESS;
+    uintptr_t p_addr = (uintptr_t)names;
+    uintptr_t out_addr = (uintptr_t)lcids;
+    for (;;) {
+        WCHAR ch = 0;
+        if (!tt_probe_read_val((const WCHAR *)p_addr, &ch, &st)) return st ? st : ST_ACCESS_VIOLATION;
+        if (ch == 0) {
+            ULONG z = 0;
+            if (!nls_poke_val((ULONG *)out_addr, z, &st)) return st ? st : ST_ACCESS_VIOLATION;
+            return ST_SUCCESS;
+        }
+        size_t seg_len = 0;
+        if (!tt_peek_len((const WCHAR *)p_addr, &seg_len)) return ST_ACCESS_VIOLATION;
+        if (seg_len >= 128u) return ST_INVALID_PARAMETER_1;
+        WCHAR seg[128] = {};
+        if (!tt_peek_copy(seg, (const WCHAR *)p_addr, seg_len * sizeof(WCHAR))) return ST_ACCESS_VIOLATION;
+        seg[seg_len] = 0;
+        DWORD lcid = 0;
+        NTSTATUS cvt = tt_RtlLocaleNameToLcid(seg, &lcid, 2u /* LOCALE_ALLOW_NEUTRAL_NAMES */);
+        if (cvt != ST_SUCCESS) return cvt;
+        if (!nls_poke_val((ULONG *)out_addr, (ULONG)lcid, &st)) return st ? st : ST_ACCESS_VIOLATION;
+        size_t step_bytes = (seg_len + 1u) * sizeof(WCHAR);
+        if (__builtin_add_overflow(p_addr, step_bytes, &p_addr) ||
+            __builtin_add_overflow(out_addr, sizeof(ULONG), &out_addr))
+            return ST_ACCESS_VIOLATION;
+    }
 }
 static WINAPI NTSTATUS tt_RtlpConvertLCIDsToCultureNames(const ULONG *lcids, WCHAR *names)
 {
-    (void)lcids; (void)names;
-    return ST_SUCCESS;
+    if (!lcids || !names) return ST_INVALID_PARAMETER;
+    NTSTATUS st = ST_SUCCESS;
+    uintptr_t in_addr = (uintptr_t)lcids;
+    uintptr_t out_addr = (uintptr_t)names;
+    bool wrote_any = false;
+    for (;;) {
+        ULONG lcid = 0;
+        if (!tt_probe_read_val((const ULONG *)in_addr, &lcid, &st)) return st ? st : ST_ACCESS_VIOLATION;
+        if (lcid == 0) {
+            WCHAR z = 0;
+            if (!nls_poke_val((WCHAR *)out_addr, z, &st)) return st ? st : ST_ACCESS_VIOLATION;
+            if (!wrote_any) {
+                uintptr_t next_z = 0;
+                if (__builtin_add_overflow(out_addr, sizeof(WCHAR), &next_z) ||
+                    !nls_poke_val((WCHAR *)next_z, z, &st))
+                    return st ? st : ST_ACCESS_VIOLATION;
+            }
+            return ST_SUCCESS;
+        }
+        WCHAR tmp[128] = {};
+        UNICODE_STRING us = {};
+        us.MaximumLength = (USHORT)sizeof(tmp);
+        us.Buffer = tmp;
+        NTSTATUS cvt = tt_RtlLcidToLocaleName((DWORD)lcid, &us, 2u /* LOCALE_ALLOW_NEUTRAL_NAMES */, FALSE);
+        if (cvt != ST_SUCCESS) return cvt;
+        size_t bytes = ((size_t)us.Length / sizeof(WCHAR) + 1u) * sizeof(WCHAR);
+        if (!tt_probe_write_range((void *)out_addr, bytes, &st)) return st ? st : ST_ACCESS_VIOLATION;
+        if (!tt_poke_copy((void *)out_addr, tmp, bytes)) return ST_ACCESS_VIOLATION;
+        wrote_any = true;
+        if (__builtin_add_overflow(out_addr, bytes, &out_addr) ||
+            __builtin_add_overflow(in_addr, sizeof(ULONG), &in_addr))
+            return ST_ACCESS_VIOLATION;
+    }
 }
 static WINAPI NTSTATUS tt_RtlpCreateProcessRegistryInfo(void **info)
 {

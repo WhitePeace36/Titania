@@ -744,12 +744,12 @@ static void test_registry_paths(void)
         }
     }
 
-    /* 4. RegCreateKeyExW/A(hKey, NULL, ...) -> ERROR_INVALID_PARAMETER (out checked first -> ERROR_BADKEY) */
+    /* 4. RegCreateKeyExW/A(hKey, NULL, ...) -> ERROR_BADKEY (Win11 26100 S142-WO-45 & classified.tsv:19334-19335) */
     {
         HKEY hout = (HKEY)(uintptr_t)0xdead;
-        CHECK(RegCreateKeyExW(HKEY_CURRENT_USER, NULL, 0, NULL, 0, KEY_READ, NULL, &hout, NULL) == ERROR_INVALID_PARAMETER,
+        CHECK(RegCreateKeyExW(HKEY_CURRENT_USER, NULL, 0, NULL, 0, KEY_READ, NULL, &hout, NULL) == ERROR_BADKEY,
               "RegCreateKeyExW(NULL sub)");
-        CHECK(RegCreateKeyExA(HKEY_CURRENT_USER, NULL, 0, NULL, 0, KEY_READ, NULL, &hout, NULL) == ERROR_INVALID_PARAMETER,
+        CHECK(RegCreateKeyExA(HKEY_CURRENT_USER, NULL, 0, NULL, 0, KEY_READ, NULL, &hout, NULL) == ERROR_BADKEY,
               "RegCreateKeyExA(NULL sub)");
         CHECK(RegCreateKeyExW(HKEY_CURRENT_USER, NULL, 0, NULL, 0, KEY_READ, NULL, NULL, NULL) == ERROR_BADKEY,
               "RegCreateKeyExW(NULL out) -> ERROR_BADKEY");

@@ -45,6 +45,7 @@ extern ssize_t tt_pipe_raw_read(int fd, void *buf, size_t n, bool *rest);
 #include "util/fnv1a.h"
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
+#include "util/peek_len.h"
 #include "util/host_move.h"
 #include "util/known_wait.h"
 #include "util/poll_eintr.h"
@@ -6150,9 +6151,111 @@ TT_EXPORTS("userenv", userenv_win26100_ord,
     { "#218", (void *)TT_TAKES(tt_userenv_ord_stub, 3) }, { "#219", (void *)TT_TAKES(tt_userenv_ord_stub, 4) })
 
 static WINAPI HRESULT tt_profapi_ord_stub(void) { return (HRESULT)0x80004001u; /* E_NOTIMPL */ }
+
+/* profapi #104: GetBasicProfileFolderPath(folder_id, pszSid, pszPath, cchPath) */
+static WINAPI HRESULT tt_profapi_GetBasicProfileFolderPath(ULONG folder_id, const WCHAR *sid, WCHAR *path, size_t cch)
+{
+    if (!path || !cch || cch > (SIZE_MAX / sizeof(WCHAR))) return (HRESULT)0x80070057u; /* E_INVALIDARG */
+    std::u16string sid_str;
+    if (sid) {
+        size_t slen = 0;
+        if (!tt_peek_len(sid, &slen)) return (HRESULT)0x80070057u;
+        if (slen && !tt_read_guest_wstr_n(sid, slen, sid_str)) return (HRESULT)0x80070057u;
+    }
+    auto get_env_u16 = [](const WCHAR *var, std::u16string &out) -> bool {
+        typedef DWORD (WINAPI *gev_t)(const WCHAR *, WCHAR *, DWORD);
+        static void *gev_slot_;
+        gev_t const gev = (gev_t)tt_cached_builtin(&gev_slot_, "kernel32", "GetEnvironmentVariableW");
+        if (!gev) return false;
+        DWORD saved = tt_get_last_error();
+        WCHAR buf[MAX_PATH];
+        DWORD n = gev(var, buf, MAX_PATH);
+        if (!n) { tt_set_last_error(saved); return false; }
+        if (n < MAX_PATH) { out.assign((const char16_t *)buf, n); tt_set_last_error(saved); return true; }
+        std::vector<WCHAR> big;
+        if (!tt::try_vec_grow(big, n)) { tt_set_last_error(saved); return false; }
+        big.resize(n);
+        DWORD n2 = gev(var, big.data(), n);
+        tt_set_last_error(saved);
+        if (!n2 || n2 >= n) return false;
+        out.assign((const char16_t *)big.data(), n2);
+        return true;
+    };
+    auto user_root = [&]() -> std::u16string {
+        const char *svc_tail = nullptr;
+        if (tt_u16_ascii_ieq(sid_str, "S-1-5-18")) svc_tail = "\\system32\\config\\systemprofile";
+        else if (tt_u16_ascii_ieq(sid_str, "S-1-5-19")) svc_tail = "\\ServiceProfiles\\LocalService";
+        else if (tt_u16_ascii_ieq(sid_str, "S-1-5-20")) svc_tail = "\\ServiceProfiles\\NetworkService";
+        if (svc_tail) {
+            typedef UINT (WINAPI *gswd_t)(WCHAR *, UINT);
+            static void *gswd_slot_;
+            gswd_t const gswd = (gswd_t)tt_cached_builtin(&gswd_slot_, "kernel32", "GetSystemWindowsDirectoryW");
+            WCHAR wd[MAX_PATH] = {};
+            DWORD saved = tt_get_last_error();
+            UINT wn = gswd ? gswd(wd, MAX_PATH) : 0;
+            tt_set_last_error(saved);
+            std::u16string r = (wn && wn < MAX_PATH) ? std::u16string((const char16_t *)wd, wn) : std::u16string(u"C:\\windows");
+            while (r.size() > 3 && (r.back() == u'\\' || r.back() == u'/')) r.pop_back();
+            for (const char *p = svc_tail; *p; p++) r.push_back((char16_t)(unsigned char)*p);
+            return r;
+        }
+        std::u16string prof;
+        static const WCHAR v_up[] = { 'U','S','E','R','P','R','O','F','I','L','E',0 };
+        if (get_env_u16(v_up, prof) && !prof.empty()) {
+            while (prof.size() > 3 && (prof.back() == u'\\' || prof.back() == u'/')) prof.pop_back();
+            return prof;
+        }
+        return u"C:\\users\\user";
+    };
+    auto call_userenv_dir = [](const char *fn_name, const char16_t *fallback) -> std::u16string {
+        typedef BOOL (WINAPI *udir_t)(WCHAR *, DWORD *);
+        udir_t fn = (udir_t)tt_builtin_lookup("userenv", fn_name);
+        if (fn) {
+            DWORD saved = tt_get_last_error();
+            WCHAR buf[MAX_PATH];
+            DWORD sz = MAX_PATH;
+            if (fn(buf, &sz) && sz > 1) { tt_set_last_error(saved); return std::u16string((const char16_t *)buf, sz - 1); }
+            if (sz > MAX_PATH) {
+                std::vector<WCHAR> big;
+                if (tt::try_vec_grow(big, sz)) {
+                    big.resize(sz);
+                    if (fn(big.data(), &sz) && sz > 1) { tt_set_last_error(saved); return std::u16string((const char16_t *)big.data(), sz - 1); }
+                }
+            }
+            tt_set_last_error(saved);
+        }
+        return std::u16string(fallback);
+    };
+    std::u16string res;
+    switch (folder_id) {
+    case 1: res = call_userenv_dir("GetProfilesDirectoryW", u"C:\\Users"); break;
+    case 2: res = call_userenv_dir("GetDefaultUserProfileDirectoryW", u"C:\\Users\\Default"); break;
+    case 3: {
+        static const WCHAR v_pub[] = { 'P','U','B','L','I','C',0 };
+        if (!get_env_u16(v_pub, res) || res.empty()) res = u"C:\\Users\\Public";
+        break;
+    }
+    case 4: res = call_userenv_dir("GetAllUsersProfileDirectoryW", u"C:\\ProgramData"); break;
+    case 5: res = user_root(); break;
+    case 6: res = user_root() + u"\\AppData\\Roaming"; break;
+    case 7: res = user_root() + u"\\AppData\\Local"; break;
+    case 8: res = user_root() + u"\\AppData\\LocalLow"; break;
+    case 9: res = user_root() + u"\\AppData\\Local\\Temp"; break;
+    default: return (HRESULT)0x80070057u; /* E_INVALIDARG */
+    }
+    size_t need = res.size() + 1;
+    if (cch < need) return (HRESULT)0x8007007Au; /* HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) */
+    if (!tt_mem_writable(path, need * sizeof(WCHAR))) return (HRESULT)0x80070057u;
+    WCHAR z = 0;
+    if ((res.size() && !tt_poke_copy(path, res.data(), res.size() * sizeof(WCHAR))) ||
+        !tt_poke_copy(path + res.size(), &z, sizeof(z)))
+        return (HRESULT)0x80070057u;
+    return 0;
+}
+
 TT_EXPORTS("profapi", profapi_win26100_ord,
     { "#101", (void *)tt_profapi_ord_stub }, { "#102", (void *)tt_profapi_ord_stub }, { "#103", (void *)tt_profapi_ord_stub },
-    { "#104", (void *)tt_profapi_ord_stub }, { "#105", (void *)tt_profapi_ord_stub }, { "#106", (void *)tt_profapi_ord_stub },
+    { "#104", (void *)tt_profapi_GetBasicProfileFolderPath }, { "#105", (void *)tt_profapi_ord_stub }, { "#106", (void *)tt_profapi_ord_stub },
     { "#107", (void *)tt_profapi_ord_stub }, { "#108", (void *)tt_profapi_ord_stub }, { "#109", (void *)tt_profapi_ord_stub },
     { "#110", (void *)tt_profapi_ord_stub }, { "#111", (void *)tt_profapi_ord_stub }, { "#112", (void *)tt_profapi_ord_stub },
     { "#113", (void *)tt_profapi_ord_stub }, { "#114", (void *)tt_profapi_ord_stub }, { "#115", (void *)tt_profapi_ord_stub },

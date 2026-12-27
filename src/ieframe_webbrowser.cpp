@@ -5622,6 +5622,7 @@ public:
         std::shared_ptr<NavFetchJob> old_fetch;
         {
             tt::ScopedLock lk(mu_);
+            if (!is_ie_ && !site_ && !has_doc_ && !nav_pending_ && !active_fetch_) return E_UNEXPECTED_ie;
             nav_pending_ = false;
             nav_seq_++;
             busy_ = false;

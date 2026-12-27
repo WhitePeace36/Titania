@@ -9131,9 +9131,9 @@ static LONG create_key_sa(HANDLE k, const char16_t *sub, const u16 &cls, DWORD o
     return r;
 }
 static WINAPI LONG tt_RegCreateKeyExW(HANDLE k, LPCWSTR sub, DWORD r, LPWSTR cls, DWORD opt, DWORD sam, void *sa, HANDLE *out, DWORD *disp)
-{ Str ssub(sub), c(cls); TT_REG_CALL_ARGS(ssub.ok && c.ok && sa_ok(sa) && out_ok(out) && out_ok(disp)); (void)r; if (!out) return 1010 /* ERROR_BADKEY */; if (!sub || (opt & ~0x1Fu)) return ERROR_INVALID_PARAMETER; return create_key_sa(k, ssub.s, c.s ? c.s : u"", opt, sam, sa, out, disp, true); }
+{ Str ssub(sub), c(cls); TT_REG_CALL_ARGS(ssub.ok && c.ok && sa_ok(sa) && out_ok(out) && out_ok(disp)); (void)r; if (!out || !sub) return 1010 /* ERROR_BADKEY */; if (opt & ~0x1Fu) return ERROR_INVALID_PARAMETER; return create_key_sa(k, ssub.s, c.s ? c.s : u"", opt, sam, sa, out, disp, true); }
 static WINAPI LONG tt_RegCreateKeyExA(HANDLE k, LPCSTR sub, DWORD r, LPSTR cls, DWORD opt, DWORD sam, void *sa, HANDLE *out, DWORD *disp)
-{ StrA ssub(sub), c(cls); TT_REG_CALL_ARGS(ssub.ok && c.ok && sa_ok(sa) && out_ok(out) && out_ok(disp)); (void)r; if (!out) return 1010; if (!sub || (opt & ~0x1Fu)) return ERROR_INVALID_PARAMETER; return create_key_sa(k, ssub.s, c.s ? u16(c.s) : u16(), opt, sam, sa, out, disp, true); }
+{ StrA ssub(sub), c(cls); TT_REG_CALL_ARGS(ssub.ok && c.ok && sa_ok(sa) && out_ok(out) && out_ok(disp)); (void)r; if (!out || !sub) return 1010; if (opt & ~0x1Fu) return ERROR_INVALID_PARAMETER; return create_key_sa(k, ssub.s, c.s ? u16(c.s) : u16(), opt, sam, sa, out, disp, true); }
 static WINAPI LONG tt_RegCreateKeyW(HANDLE k, LPCWSTR sub, HANDLE *out) { Str ssub(sub); TT_REG_CALL_ARGS(ssub.ok && out_ok(out)); return open_key(k, ssub.s, true, out, nullptr, false, 0x02000000 /* MAXIMUM_ALLOWED */); }
 static WINAPI LONG tt_RegCreateKeyA(HANDLE k, LPCSTR sub, HANDLE *out) { StrA ssub(sub); TT_REG_CALL_ARGS(ssub.ok && out_ok(out)); return open_key(k, ssub.s, true, out, nullptr, false, 0x02000000); }
 static WINAPI LONG tt_RegCloseKey(HANDLE k)

@@ -222,7 +222,7 @@ static WINAPI int tt_SetDIBitsToDevice(HDC hd, int x, int y, DWORD w, DWORD h, i
 static WINAPI COLORREF tt_GetPixel(HDC h, int x, int y)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
-    if (!dc || !dc->surface || dc->print) return 0xFFFFFFFF;
+    if (!dc || !dc->surface || dc->surface == default_bitmap || dc->print) return 0xFFFFFFFF;
     double dx, dy; gdi_lp_to_dp(dc, x, y, &dx, &dy);
     int px = (int)rnd(dx), py = (int)rnd(dy);
     if (px < dc->vis.left || py < dc->vis.top || px >= dc->vis.right || py >= dc->vis.bottom) return 0xFFFFFFFF;
@@ -262,6 +262,8 @@ static WINAPI COLORREF tt_SetPixel(HDC h, int x, int y, COLORREF c)
         tt_mf_pixel(dc, x, y, c);
         return dc->type == G_METADC ? 1u : 0xFFFFFFFFu;
     }
+    /* Win11 26100 (S142-WO-31): default 1x1 stock mono bitmap on a fresh memory DC rejects pixel ops */
+    if (!dc->surface || dc->surface == default_bitmap) return 0xFFFFFFFF;
     double dx, dy; gdi_lp_to_dp(dc, x, y, &dx, &dy);
     int px = (int)rnd(dx) + dc->origin.x, py = (int)rnd(dy) + dc->origin.y;
     RECT ch = { px, py, px + 1, py + 1 };

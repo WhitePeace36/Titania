@@ -144,16 +144,24 @@ static void test_group1_ordinals_uxtheme(void)
         FreeLibrary(ux);
     }
 
-    /* profapi.dll ordinals #101..#117 */
+    /* profapi.dll ordinals #101..#117 (#104 = GetBasicProfileFolderPath implemented) */
     HMODULE prof = LoadLibraryA("profapi.dll");
     CHECK(prof != NULL, "LoadLibrary(profapi.dll)");
     if (prof) {
         typedef HRESULT (WINAPI *ord_hr0_t)(void);
-        const WORD ords[] = { 101, 104, 110, 117 };
+        typedef HRESULT (WINAPI *pfn_gbpfp_t)(ULONG, LPCWSTR, LPWSTR, size_t);
+        const WORD ords[] = { 101, 110, 117 };
         for (size_t i = 0; i < sizeof(ords) / sizeof(ords[0]); i++) {
             ord_hr0_t fn = (ord_hr0_t)gpa_ord(prof, ords[i]);
             CHECK(fn != NULL, "profapi #%u missing", ords[i]);
             if (fn) CHECK(fn() == HR_NOTIMPL, "profapi #%u -> %#lx", ords[i], (unsigned long)fn());
+        }
+        pfn_gbpfp_t p104 = (pfn_gbpfp_t)gpa_ord(prof, 104);
+        CHECK(p104 != NULL, "profapi #104 missing");
+        if (p104) {
+            WCHAR pbuf[MAX_PATH] = { 0 };
+            HRESULT hr104 = p104(1, NULL, pbuf, MAX_PATH);
+            CHECK(hr104 == S_OK && pbuf[0] != 0, "profapi #104 -> %#lx", (unsigned long)hr104);
         }
         FreeLibrary(prof);
     }

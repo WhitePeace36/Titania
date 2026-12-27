@@ -112,7 +112,7 @@ bool range_is(const RTL_BITMAP *b, ULONG start, ULONG count, bool on)
 ULONG find_run(const RTL_BITMAP *b, ULONG count, ULONG hint, bool on)
 {
     ULONG size = b->SizeOfBitMap;
-    if (!count || count > size) return count ? ~0u : (hint < size ? hint : 0);
+    if (!count || count > size) return count ? ~0u : 0;   /* Win11 26100 (S142-WO-20): count==0 returns 0, ignoring hint */
     if (hint >= size) hint = 0;
     auto scan = [&](ULONG from, ULONG to) -> ULONG {   /* run start in [from, to) */
         if (from >= to) return ~0u;

@@ -17902,3 +17902,13 @@ src/oledlg.cpp                       ^test_p0_final_s141_1440\b
 src/rtl_ext.cpp                      ^test_p0_final_s141_1440\b
 src/user32_display.cpp               ^test_p0_final_s141_1440\b
 tests/test_p0_final_s141_1440.c      ^test_p0_final_s141_1440\b
+src/crypt_msg.cpp                    ^test_stubs_p2_w1_1440\b
+src/ieframe_webbrowser.cpp           ^test_stubs_p2_w1_1440\b
+src/rtl.cpp                          ^test_stubs_p2_w1_1440\b
+src/gdi_region.cpp                   ^test_stubs_p2_w1_1440\b
+src/gdi_misc.cpp                     ^test_stubs_p2_w1_1440\b
+src/registry.cpp                     ^test_stubs_p2_w1_1440\b
+src/kernel32_ext.cpp                 ^test_stubs_p2_w1_1440\b
+src/kernel32_p3_ext.cpp              ^test_stubs_p2_w1_1440\b
+src/ntdll_nls_ext.cpp                ^test_stubs_p2_w1_1440\b
+tests/test_stubs_p2_w1_1440.c        ^test_stubs_p2_w1_1440\b

@@ -1275,7 +1275,6 @@ static WINAPI TT_NOSP HDC tt_GetDCEx(HWND h, HGDIOBJ clip, DWORD flags)
 static void refresh_held_dirty_locked(void);
 static WINAPI __attribute__((noinline)) int release_dc_impl(HWND hwnd, HDC h)
 {
-    (void)hwnd;
     std::vector<pending_present> jobs;
     int ret = 0;
     bool recorder = false;
@@ -1287,7 +1286,11 @@ static WINAPI __attribute__((noinline)) int release_dc_impl(HWND hwnd, HDC h)
             tt_set_last_error(1425 /* ERROR_DC_NOT_FOUND */);
             recorder = dc && dc->type == G_ENHMETADC;
         }
-        if (!dc) return 0;
+        if (!dc) {
+            /* Win11 26100 (S142-WO-26): ReleaseDC(NULL, invalid_hdc) sets ERROR_DC_NOT_FOUND */
+            if (!hwnd) tt_set_last_error(1425 /* ERROR_DC_NOT_FOUND */);
+            return 0;
+        }
         bool was_dirty = dc->has_dirty;
         collect_present_locked(dc, jobs);
         if (was_dirty) refresh_held_dirty_locked();

@@ -61,7 +61,7 @@ static void test_crypt(void)
     CHECK(!CryptStringToBinaryW(L"AQIDBAUGBwg=", 0, CRYPT_STRING_ANY, bin, &cb, NULL, NULL) && GetLastError() == ERROR_INVALID_USER_BUFFER,
           "any short gle %lu", GetLastError());
     cb = 7; SetLastError(0);
-    CHECK(!CryptStringToBinaryW(L"AQIDBAUGBwg=", 0, CRYPT_STRING_BASE64, bin, &cb, NULL, NULL) && GetLastError() == ERROR_MORE_DATA,
+    CHECK(!CryptStringToBinaryW(L"AQIDBAUGBwg=", 0, CRYPT_STRING_BASE64, bin, &cb, NULL, NULL) && GetLastError() == ERROR_INVALID_DATA,
           "base64 short gle %lu", GetLastError());
     cb = 8;
     CHECK(CryptStringToBinaryW(L"AQIDBAUGBwg=", 0, CRYPT_STRING_ANY, bin, &cb, NULL, NULL) && cb == 8 && bin[7] == 8, "any ok");

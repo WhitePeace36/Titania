@@ -31,6 +31,8 @@
 #include "util/win_path.h"
 #include "util/win_id.h"
 #include "util/muldiv64.h"
+#include "util/run_dir.h"
+#include "util/fd_io.h"
 #include "proclist.h"
 #include "nt_internal.h"
 #include "nt_hook_call.h"
@@ -50,6 +52,11 @@
 #include <deque>
 #include <algorithm>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <ifaddrs.h>
+#include <memory>
 #include <locale.h>
 #include <wctype.h>
 #include <dirent.h>
@@ -57,6 +64,10 @@
 #include <sys/sysinfo.h>
 #include <sys/uio.h>
 extern "C" bool tt_lazy_export_dir(const void *addr, size_t len);   /* loader.cpp */
+extern uint32_t tt_hbroker_put(pid_t pid, HANDLE h, DWORD access, bool inherit, DWORD *err);
+extern tt_object *tt_hbroker_get(pid_t pid, uint32_t handle, bool close_source, DWORD *access, DWORD *err, uint8_t *hflags);
+extern bool tt_hbroker_close(pid_t pid, uint32_t handle, DWORD *err);
+extern uint64_t tt_proc_start(pid_t pid);
 #include <sys/mman.h>
 #include <time.h>
 #include <wctype.h>
@@ -1080,10 +1091,199 @@ static void pss_snapshot_destroy(void *p)
     if (s->va_clone && s->va_clone != (HANDLE)(LONG_PTR)-1) tt_handle_close(s->va_clone);
     delete s;
 }
-static pss_snapshot *pss_snap(HANDLE h, tt::Ref &r)
+
+struct pss_wire_hdr {
+    char magic[8];
+    uint64_t snap_id;
+    uint32_t ptr_bits, flags, pid, has_thread_ctx;
+    uint32_t n_threads, n_handles, n_va, reserved;
+};
+constexpr char PSS_WIRE_MAGIC[8] = { 'T','T','P','S','S','0','1','\0' };
+uint64_t pss_wire_seq;
+struct pss_imp_key {
+    uintptr_t obj;
+    uint64_t snap_id;
+    bool operator==(const pss_imp_key &o) const { return obj == o.obj && snap_id == o.snap_id; }
+};
+struct pss_imp_hash {
+    size_t operator()(const pss_imp_key &k) const { return (size_t)((uint64_t)k.obj ^ (k.snap_id * 0x9E3779B97F4A7C15ULL)); }
+};
+pthread_mutex_t pss_imp_lock = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_map<pss_imp_key, std::shared_ptr<pss_snapshot>, pss_imp_hash> *pss_imp_map;
+
+int pss_serialize_to_memfd(const pss_snapshot *s)
 {
+    int fd = memfd_create("titania-pss", MFD_CLOEXEC);
+    if (fd < 0) return -1;
+    pss_wire_hdr h = {};
+    memcpy(h.magic, PSS_WIRE_MAGIC, 8);
+    uint64_t seq = __atomic_add_fetch(&pss_wire_seq, 1, __ATOMIC_RELAXED);
+    h.snap_id = (((uint64_t)tt_self_pid() << 32) ^ (tt_monotonic_100ns() << 16) ^ seq) | 1ULL;
+    h.ptr_bits = TT_64 ? 64u : 32u;
+    h.flags = s->flags & ~PSS_CAPTURE_VA_CLONE_;
+    h.pid = s->pid;
+    h.has_thread_ctx = s->has_thread_ctx ? 1u : 0u;
+    h.n_threads = (uint32_t)s->threads.size();
+    h.n_handles = (uint32_t)s->handles.size();
+    h.n_va = (uint32_t)s->va_regions.size();
+    auto wr = [&](const void *buf, size_t n) -> bool { return !n || tt_write_all_fd(fd, buf, n); };
+    if (!wr(&h, sizeof h) || !wr(&s->proc, sizeof s->proc) || !wr(&s->perf, sizeof s->perf)) { close(fd); return -1; }
+    for (const auto &t : s->threads) {
+        PSS_THREAD_ENTRY_ te = t;
+        uint8_t has_c = te.ContextRecord ? 1u : 0u;
+        te.ContextRecord = nullptr;
+        if (!wr(&te, sizeof te) || !wr(&has_c, 1) || (has_c && !wr(t.ContextRecord, sizeof(CONTEXT)))) { close(fd); return -1; }
+    }
+    for (const auto &he : s->handles) {
+        PSS_HANDLE_ENTRY_ hc = he;
+        uint16_t tl = hc.TypeName ? hc.TypeNameLength : 0;
+        uint16_t ol = hc.ObjectName ? hc.ObjectNameLength : 0;
+        hc.TypeName = nullptr; hc.ObjectName = nullptr;
+        hc.TypeNameLength = tl; hc.ObjectNameLength = ol;
+        if (!wr(&hc, sizeof hc) || (tl && !wr(he.TypeName, tl)) || (ol && !wr(he.ObjectName, ol))) { close(fd); return -1; }
+    }
+    for (const auto &ve : s->va_regions) {
+        PSS_VA_SPACE_ENTRY_ vc = ve;
+        uint16_t ml = vc.MappedFileName ? vc.MappedFileNameLength : 0;
+        vc.MappedFileName = nullptr;
+        vc.MappedFileNameLength = ml;
+        if (!wr(&vc, sizeof vc) || (ml && !wr(ve.MappedFileName, ml))) { close(fd); return -1; }
+    }
+    return fd;
+}
+
+bool pss_is_wire_obj(const tt_object *o, uint64_t *out_snap_id = nullptr)
+{
+    if (!o || o->type != TT_OBJ_FILE || o->u.file.fd < 0 ||
+        o->u.file.pipe || o->u.file.sock || o->u.file.is_dir || o->u.file.path)
+        return false;
+    pss_wire_hdr h = {};
+    if (!tt_pread_all(o->u.file.fd, &h, sizeof h, 0) ||
+        memcmp(h.magic, PSS_WIRE_MAGIC, 8) != 0 || h.snap_id == 0)
+        return false;
+    if (out_snap_id) *out_snap_id = h.snap_id;
+    return true;
+}
+
+void pss_imp_evict_if_last(tt_object *o, uint64_t snap_id)
+{
+    if (!o || o->type != TT_OBJ_FILE || !snap_id) return;
+    if (__atomic_load_n(&o->handles, __ATOMIC_ACQUIRE) != 0) return;
+    tt::ScopedLock lk(pss_imp_lock);
+    if (pss_imp_map) pss_imp_map->erase({ (uintptr_t)o, snap_id });
+}
+
+pss_snapshot *pss_deserialize_from_fd(int fd)
+{
+    off_t off = 0;
+    auto rd = [&](void *buf, size_t n) -> bool {
+        if (!n) return true;
+        if (!tt_pread_all(fd, buf, n, off)) return false;
+        if (!tt_fd_off_add(off, n, &off)) return false;
+        return true;
+    };
+    pss_wire_hdr h = {};
+    if (!rd(&h, sizeof h) || memcmp(h.magic, PSS_WIRE_MAGIC, 8) != 0 || h.snap_id == 0 ||
+        h.ptr_bits != (TT_64 ? 64u : 32u)) return nullptr;
+    pss_snapshot *s = new (std::nothrow) pss_snapshot();
+    if (!s) return nullptr;
+    s->flags = h.flags;
+    s->pid = h.pid;
+    s->has_thread_ctx = h.has_thread_ctx != 0;
+    if (!rd(&s->proc, sizeof s->proc) || !rd(&s->perf, sizeof s->perf)) { pss_snapshot_destroy(s); return nullptr; }
+    auto read_wstr = [&](uint16_t blen, WORD *out_len) -> const WCHAR * {
+        *out_len = 0;
+        if (!blen || (blen & 1u)) return nullptr;
+        WCHAR *p = (WCHAR *)s->arena.alloc((size_t)blen + sizeof(WCHAR), sizeof(WCHAR));
+        if (!p || !rd(p, blen)) return nullptr;
+        p[blen / sizeof(WCHAR)] = 0;
+        *out_len = blen;
+        return p;
+    };
+    if (h.n_threads) {
+        if (!tt::try_vec_grow(s->threads, h.n_threads)) { pss_snapshot_destroy(s); return nullptr; }
+        for (uint32_t i = 0; i < h.n_threads; i++) {
+            PSS_THREAD_ENTRY_ te = {}; uint8_t has_c = 0;
+            if (!rd(&te, sizeof te) || !rd(&has_c, 1)) { pss_snapshot_destroy(s); return nullptr; }
+            te.ContextRecord = nullptr;
+            if (has_c) {
+                CONTEXT *cp = (CONTEXT *)s->arena.alloc(sizeof(CONTEXT), alignof(CONTEXT));
+                if (!cp || !rd(cp, sizeof(CONTEXT))) { pss_snapshot_destroy(s); return nullptr; }
+                te.ContextRecord = cp;
+            }
+            s->threads.push_back(te);
+        }
+    }
+    if (h.n_handles) {
+        if (!tt::try_vec_grow(s->handles, h.n_handles)) { pss_snapshot_destroy(s); return nullptr; }
+        for (uint32_t i = 0; i < h.n_handles; i++) {
+            PSS_HANDLE_ENTRY_ he = {};
+            if (!rd(&he, sizeof he)) { pss_snapshot_destroy(s); return nullptr; }
+            uint16_t tl = he.TypeNameLength, ol = he.ObjectNameLength;
+            he.TypeName = nullptr; he.ObjectName = nullptr;
+            he.TypeNameLength = 0; he.ObjectNameLength = 0;
+            if (tl) { he.TypeName = read_wstr(tl, &he.TypeNameLength); if (!he.TypeName) { pss_snapshot_destroy(s); return nullptr; } }
+            if (ol) { he.ObjectName = read_wstr(ol, &he.ObjectNameLength); if (!he.ObjectName) { pss_snapshot_destroy(s); return nullptr; } }
+            s->handles.push_back(he);
+        }
+    }
+    if (h.n_va) {
+        if (!tt::try_vec_grow(s->va_regions, h.n_va)) { pss_snapshot_destroy(s); return nullptr; }
+        for (uint32_t i = 0; i < h.n_va; i++) {
+            PSS_VA_SPACE_ENTRY_ ve = {};
+            if (!rd(&ve, sizeof ve)) { pss_snapshot_destroy(s); return nullptr; }
+            uint16_t ml = ve.MappedFileNameLength;
+            ve.MappedFileName = nullptr; ve.MappedFileNameLength = 0;
+            if (ml) { ve.MappedFileName = read_wstr(ml, &ve.MappedFileNameLength); if (!ve.MappedFileName) { pss_snapshot_destroy(s); return nullptr; } }
+            s->va_regions.push_back(ve);
+        }
+    }
+    return s;
+}
+
+static pss_snapshot *pss_snap(HANDLE h, tt::Ref &r, std::shared_ptr<pss_snapshot> &hold, uint64_t *out_snap_id = nullptr)
+{
+    if (out_snap_id) *out_snap_id = 0;
     r = tt::handle(h, TT_OBJ_CUSTOM);
-    return r && r->u.custom.kind == PSS_SNAP_KIND ? (pss_snapshot *)r->u.custom.data : nullptr;
+    if (r && r->u.custom.kind == PSS_SNAP_KIND) return (pss_snapshot *)r->u.custom.data;
+    r = tt::handle(h, TT_OBJ_FILE);
+    uint64_t snap_id = 0;
+    if (!pss_is_wire_obj(r.get(), &snap_id)) return nullptr;
+    if (out_snap_id) *out_snap_id = snap_id;
+    pss_imp_key key = { (uintptr_t)r.get(), snap_id };
+    {
+        tt::ScopedLock lk(pss_imp_lock);
+        if (pss_imp_map) {
+            auto it = pss_imp_map->find(key);
+            if (it != pss_imp_map->end()) { hold = it->second; return hold.get(); }
+        }
+    }
+    pss_snapshot *s = pss_deserialize_from_fd(r->u.file.fd);
+    if (!s) return nullptr;
+    std::shared_ptr<pss_snapshot> sp(s, pss_snapshot_destroy);
+    tt::ScopedLock lk(pss_imp_lock);
+    if (!pss_imp_map) pss_imp_map = new (std::nothrow) std::unordered_map<pss_imp_key, std::shared_ptr<pss_snapshot>, pss_imp_hash>;
+    if (pss_imp_map) {
+        auto [it, ins] = pss_imp_map->emplace(key, sp);
+        hold = it->second;
+    } else {
+        hold = sp;
+    }
+    return hold.get();
+}
+
+DWORD pss_validate_dup_proc(HANDLE hp, DWORD *out_pid, bool *out_self)
+{
+    if (hp == (HANDLE)(LONG_PTR)-1) { *out_pid = tt_self_pid(); *out_self = true; return ERROR_SUCCESS; }
+    DWORD rights = 0;
+    tt::Ref pr = tt_ref_rights(hp, TT_OBJ_PROCESS, &rights);
+    if (!pr) return ERROR_INVALID_HANDLE;
+    bool self = tt_process_is_self(pr.get());
+    DWORD need = self ? (0x0040u | 0x0400u | 0x1000u) : 0x0040u /* PROCESS_DUP_HANDLE */;
+    if (!tt_rights_any(rights, need) || (!self && pr->u.process.host)) return ERROR_ACCESS_DENIED;
+    *out_pid = (DWORD)pr->u.process.pid;
+    *out_self = self;
+    return ERROR_SUCCESS;
 }
 static FILETIME_ pss_now_ft(void)
 {
@@ -1494,7 +1694,8 @@ static WINAPI DWORD tt_PssCaptureSnapshot(HANDLE hp, DWORD flags, DWORD ctx_flag
 static WINAPI DWORD tt_PssQuerySnapshot(HANDLE hsnap, DWORD info_class, void *buf, DWORD len)
 {
     tt::Ref r;
-    pss_snapshot *s = pss_snap(hsnap, r);
+    std::shared_ptr<pss_snapshot> hold;
+    pss_snapshot *s = pss_snap(hsnap, r, hold);
     if (!s) return ERROR_INVALID_HANDLE;
     if (!buf) return ERROR_INVALID_PARAMETER;
     auto copy_out = [&](const void *src, DWORD need) -> DWORD {
@@ -1534,7 +1735,8 @@ static WINAPI DWORD tt_PssQuerySnapshot(HANDLE hsnap, DWORD info_class, void *bu
 static WINAPI DWORD tt_PssWalkSnapshot(HANDLE hsnap, DWORD info_class, pss_marker *m, void *buf, DWORD len)
 {
     tt::Ref r;
-    pss_snapshot *s = pss_snap(hsnap, r);
+    std::shared_ptr<pss_snapshot> hold;
+    pss_snapshot *s = pss_snap(hsnap, r, hold);
     if (!s) return ERROR_INVALID_HANDLE;
     if (!m || !buf || !tt_mem_writable(m, sizeof(*m))) return ERROR_INVALID_PARAMETER;
     ULONG_PTR pos = 0;
@@ -1574,27 +1776,98 @@ static WINAPI DWORD tt_PssDuplicateSnapshot(HANDLE src_proc, HANDLE hsnap, HANDL
     *dst_snap = NULL;
     if (flags & ~1u /* PSS_DUPLICATE_CLOSE_SOURCE */) return ERROR_INVALID_PARAMETER;
     DWORD spid = 0, dpid = 0; bool sself = false, dself = false;
-    if (DWORD err = pss_validate_proc(src_proc, &spid, &sself)) return err;
-    if (DWORD err = pss_validate_proc(dst_proc, &dpid, &dself)) return err;
-    tt::Ref r;
-    if (!pss_snap(hsnap, r)) return ERROR_INVALID_HANDLE;
-    if (!sself || !dself) return ERROR_NOT_SUPPORTED;
-    __atomic_add_fetch(&r->refs, 1, __ATOMIC_ACQ_REL);
-    HANDLE dup = tt_handle_alloc(r.get());
-    if (!dup) { tt_object_release(r.get()); return ERROR_NOT_ENOUGH_MEMORY; }
-    *dst_snap = dup;
-    if (flags & 1u) tt_handle_close_if(hsnap, r.get());
+    if (DWORD err = pss_validate_dup_proc(src_proc, &spid, &sself)) return err;
+    if (DWORD err = pss_validate_dup_proc(dst_proc, &dpid, &dself)) return err;
+    if (sself && dself) {
+        tt::Ref r; std::shared_ptr<pss_snapshot> hold; uint64_t sid = 0;
+        if (!pss_snap(hsnap, r, hold, &sid)) return ERROR_INVALID_HANDLE;
+        __atomic_add_fetch(&r->refs, 1, __ATOMIC_ACQ_REL);
+        HANDLE dup = tt_handle_alloc(r.get());
+        if (!dup) { tt_object_release(r.get()); return ERROR_NOT_ENOUGH_MEMORY; }
+        *dst_snap = dup;
+        if (flags & 1u) { tt_handle_close_if(hsnap, r.get()); pss_imp_evict_if_last(r.get(), sid); }
+        return ERROR_SUCCESS;
+    }
+    if (sself && !dself) {
+        tt::Ref r; std::shared_ptr<pss_snapshot> hold; uint64_t sid = 0;
+        pss_snapshot *s = pss_snap(hsnap, r, hold, &sid);
+        if (!s) return ERROR_INVALID_HANDLE;
+        DWORD err = 0;
+        uint32_t rh = 0;
+        if (r->type == TT_OBJ_FILE) {
+            rh = tt_hbroker_put((pid_t)dpid, hsnap, 0x001F01FFu, false, &err);
+        } else {
+            int mfd = pss_serialize_to_memfd(s);
+            if (mfd < 0) return ERROR_NOT_ENOUGH_MEMORY;
+            tt_object *fo = tt_object_new(TT_OBJ_FILE);
+            if (!fo) { close(mfd); return ERROR_NOT_ENOUGH_MEMORY; }
+            fo->u.file.fd = mfd;
+            fo->u.file.access = 0x001F01FFu;
+            HANDLE tmp = tt_handle_alloc(fo);
+            if (!tmp) { tt_object_release(fo); return ERROR_NOT_ENOUGH_MEMORY; }
+            rh = tt_hbroker_put((pid_t)dpid, tmp, 0x001F01FFu, false, &err);
+            tt_handle_close(tmp);
+        }
+        if (!rh) return err ? err : ERROR_ACCESS_DENIED;
+        *dst_snap = (HANDLE)(uintptr_t)rh;
+        if (flags & 1u) { tt_handle_close_if(hsnap, r.get()); pss_imp_evict_if_last(r.get(), sid); }
+        return ERROR_SUCCESS;
+    }
+    /* Source is a remote process: fetch without closing first so invalid handles or failures never destroy source. */
+    DWORD acc = 0, err = 0; uint8_t hfl = 0;
+    tt_object *o = tt_hbroker_get((pid_t)spid, (uint32_t)(uintptr_t)hsnap, false, &acc, &err, &hfl);
+    if (!o) return err ? err : ERROR_INVALID_HANDLE;
+    if (!pss_is_wire_obj(o)) {
+        tt_object_release(o);
+        return ERROR_INVALID_HANDLE;
+    }
+    if (dself) {
+        pss_snapshot *s = pss_deserialize_from_fd(o->u.file.fd);
+        tt_object_release(o);
+        if (!s) return ERROR_INVALID_HANDLE;
+        tt_object *co = tt_object_new(TT_OBJ_CUSTOM);
+        if (!co) { pss_snapshot_destroy(s); return ERROR_NOT_ENOUGH_MEMORY; }
+        co->u.custom.kind = PSS_SNAP_KIND;
+        co->u.custom.data = s;
+        co->u.custom.destroy = pss_snapshot_destroy;
+        HANDLE dup = tt_handle_alloc(co);
+        if (!dup) { tt_object_release(co); return ERROR_NOT_ENOUGH_MEMORY; }
+        *dst_snap = dup;
+        if (flags & 1u) { DWORD cerr = 0; tt_hbroker_close((pid_t)spid, (uint32_t)(uintptr_t)hsnap, &cerr); }
+        return ERROR_SUCCESS;
+    }
+    /* Remote -> remote: wrap fetched memfd temporarily and push to dpid */
+    HANDLE tmp = tt_handle_alloc(o);
+    if (!tmp) { tt_object_release(o); return ERROR_NOT_ENOUGH_MEMORY; }
+    uint32_t rh = tt_hbroker_put((pid_t)dpid, tmp, 0x001F01FFu, false, &err);
+    tt_handle_close(tmp);
+    if (!rh) return err ? err : ERROR_ACCESS_DENIED;
+    *dst_snap = (HANDLE)(uintptr_t)rh;
+    if (flags & 1u) { DWORD cerr = 0; tt_hbroker_close((pid_t)spid, (uint32_t)(uintptr_t)hsnap, &cerr); }
     return ERROR_SUCCESS;
 }
 
 static WINAPI DWORD tt_PssFreeSnapshot(HANDLE hp, HANDLE hsnap)
 {
     DWORD pid = 0; bool is_self = false;
-    if (DWORD err = pss_validate_proc(hp, &pid, &is_self)) return err;
-    if (!is_self) return ERROR_NOT_SUPPORTED;
-    tt::Ref r;
-    if (!pss_snap(hsnap, r)) return ERROR_INVALID_HANDLE;
-    return tt_handle_close_if(hsnap, r.get()) ? ERROR_SUCCESS : ERROR_INVALID_HANDLE;
+    if (DWORD err = pss_validate_dup_proc(hp, &pid, &is_self)) return err;
+    if (!is_self) {
+        if (!hsnap || hsnap == INVALID_HANDLE_VALUE) return ERROR_INVALID_HANDLE;
+        DWORD acc = 0, err = 0; uint8_t hfl = 0;
+        tt_object *o = tt_hbroker_get((pid_t)pid, (uint32_t)(uintptr_t)hsnap, false, &acc, &err, &hfl);
+        if (!o) return err ? err : ERROR_INVALID_HANDLE;
+        bool is_pss = pss_is_wire_obj(o);
+        tt_object_release(o);
+        if (!is_pss) return ERROR_INVALID_HANDLE;
+        if (!tt_hbroker_close((pid_t)pid, (uint32_t)(uintptr_t)hsnap, &err))
+            return err == (DWORD)0xC0000235u ? ERROR_INVALID_HANDLE : (err ? err : ERROR_INVALID_HANDLE);
+        return ERROR_SUCCESS;
+    }
+    tt::Ref r; std::shared_ptr<pss_snapshot> hold; uint64_t sid = 0;
+    if (!pss_snap(hsnap, r, hold, &sid)) return ERROR_INVALID_HANDLE;
+    if (!tt_handle_close_if(hsnap, r.get())) return ERROR_INVALID_HANDLE;
+    pss_imp_evict_if_last(r.get(), sid);
+    return ERROR_SUCCESS;
 }
 
 /* ------------------------------------------------------------------ toolhelp32 */
@@ -4914,11 +5187,28 @@ static BOOL numa_map(int cls, void *map, ULONG len, ULONG *ret)
 }
 static WINAPI BOOL tt_GetNumaProcessorMap(void *map, ULONG len, ULONG *ret) { return numa_map(55 /* SystemNumaProcessorMap */, map, len, ret); }
 static WINAPI BOOL tt_GetNumaAvailableMemory(void *map, ULONG len, ULONG *ret) { return numa_map(60 /* SystemNumaAvailableMemory */, map, len, ret); }
+static bool sysfs_read_numa_node(const char *path, USHORT *out)
+{
+    int fd;
+    do { fd = open(path, O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+    if (fd < 0) return false;
+    char buf[32] = {};
+    ssize_t n = tt_read_some_fd(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return false;
+    buf[n] = 0;
+    char *end = nullptr;
+    long v = strtol(buf, &end, 10);
+    if (end == buf || v < 0 || (ULONG)v > tt_numa_highest()) return false;
+    *out = (USHORT)v;
+    return true;
+}
 static WINAPI BOOL tt_GetNumaProximityNodeEx(ULONG prox, USHORT *node)
 {
     if (!node || !tt_mem_writable(node, sizeof *node)) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    *node = 0;
-    return prox == 0 ? TRUE : set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (prox > tt_numa_highest()) { *node = 0; return set_error_ret(ERROR_INVALID_PARAMETER, FALSE); }
+    *node = (USHORT)prox;
+    return TRUE;
 }
 static WINAPI BOOL tt_GetNumaProximityNode(ULONG prox, UCHAR *node)
 {
@@ -4928,14 +5218,60 @@ static WINAPI BOOL tt_GetNumaProximityNode(ULONG prox, UCHAR *node)
     *node = (UCHAR)n;
     return r;
 }
-/* the node of a file's or socket's device. shortcut: always node 0, which exists everywhere; the device's numa_node in
- * sysfs when a program places its buffers by it */
 static WINAPI BOOL tt_GetNumaNodeNumberFromHandle(HANDLE h, USHORT *node)
 {
     tt::Ref o = h && h != INVALID_HANDLE_VALUE ? tt::handle(h, 0) : tt::Ref();
     if (!o || (o->type != TT_OBJ_FILE && o->type != TT_OBJ_SOCKET)) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
-    if (!node) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    *node = 0;
+    if (!node || !tt_mem_writable(node, sizeof *node)) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    USHORT found = 0;
+    bool is_sock = (o->type == TT_OBJ_SOCKET || (o->type == TT_OBJ_FILE && o->u.file.sock != nullptr));
+    if (!is_sock && o->u.file.fd >= 0) {
+        struct stat st = {};
+        if (fstat(o->u.file.fd, &st) == 0) {
+            dev_t d = (S_ISBLK(st.st_mode) || S_ISCHR(st.st_mode)) ? st.st_rdev : st.st_dev;
+            unsigned maj = major(d), min = minor(d);
+            char p[128];
+            snprintf(p, sizeof p, "/sys/dev/block/%u:%u/device/numa_node", maj, min);
+            if (!sysfs_read_numa_node(p, &found)) {
+                snprintf(p, sizeof p, "/sys/dev/block/%u:%u/../device/numa_node", maj, min);
+                if (!sysfs_read_numa_node(p, &found)) {
+                    snprintf(p, sizeof p, "/sys/dev/char/%u:%u/device/numa_node", maj, min);
+                    sysfs_read_numa_node(p, &found);
+                }
+            }
+        }
+    } else if (is_sock && o->u.file.fd >= 0) {
+        char ifname[64] = {};
+        socklen_t iflen = sizeof(ifname) - 1;
+        if (getsockopt(o->u.file.fd, SOL_SOCKET, SO_BINDTODEVICE, ifname, &iflen) == 0 && ifname[0]) {
+            char p[128];
+            snprintf(p, sizeof p, "/sys/class/net/%s/device/numa_node", ifname);
+            sysfs_read_numa_node(p, &found);
+        } else {
+            struct sockaddr_storage ss = {};
+            socklen_t slen = sizeof ss;
+            if (getsockname(o->u.file.fd, (struct sockaddr *)&ss, &slen) == 0 &&
+                (ss.ss_family == AF_INET || ss.ss_family == AF_INET6)) {
+                struct ifaddrs *ifa = nullptr;
+                if (getifaddrs(&ifa) == 0) {
+                    for (struct ifaddrs *it = ifa; it; it = it->ifa_next) {
+                        if (!it->ifa_addr || !it->ifa_name || it->ifa_addr->sa_family != ss.ss_family) continue;
+                        bool match = ss.ss_family == AF_INET
+                            ? memcmp(&((struct sockaddr_in *)it->ifa_addr)->sin_addr, &((struct sockaddr_in *)&ss)->sin_addr, 4) == 0
+                            : memcmp(&((struct sockaddr_in6 *)it->ifa_addr)->sin6_addr, &((struct sockaddr_in6 *)&ss)->sin6_addr, 16) == 0;
+                        if (match) {
+                            char p[128];
+                            snprintf(p, sizeof p, "/sys/class/net/%s/device/numa_node", it->ifa_name);
+                            sysfs_read_numa_node(p, &found);
+                            break;
+                        }
+                    }
+                    freeifaddrs(ifa);
+                }
+            }
+        }
+    }
+    *node = found;
     return TRUE;
 }
 bool tt_numa_node_ok(DWORD node);   /* kernel32_sysinfo.cpp */
@@ -4999,18 +5335,68 @@ static WINAPI LONG tt_WerUnregisterRuntimeExceptionModule(const WCHAR *dll, void
     if (!dll || !tt_safe_cwcsnlen(dll, 32768, &len)) return wer_invalidarg;
     return wer_remove(wer_modules, { nullptr, 0, std::u16string((const char16_t *)dll, len), ctx }, wer_same_module);
 }
-static WINAPI LONG tt_WerSetFlags(DWORD f) { __atomic_store_n(&wer_flags, f, __ATOMIC_RELAXED); return 0; }
-/* the calling process only: another process's flags live in its own memory */
+struct wer_shared_rec { uint64_t start_time; uint32_t flags, pad; };
+static bool wer_flags_file(pid_t pid, char *out, size_t n)
+{
+    char dir[256];
+    if (!tt_shared_run_dir("titania-wer", dir, sizeof dir)) return false;
+    int r = snprintf(out, n, "%s/%d.bin", dir, (int)pid);
+    return r > 0 && (size_t)r < n;
+}
+static WINAPI LONG tt_WerSetFlags(DWORD f)
+{
+    tt::ScopedLock lk(wer_lock);
+    __atomic_store_n(&wer_flags, f, __ATOMIC_RELAXED);
+    char path[300], tmp[320];
+    pid_t self = (pid_t)tt_self_pid();
+    if (wer_flags_file(self, path, sizeof path)) {
+        uint64_t st = tt_proc_start(self);
+        int tr = st ? snprintf(tmp, sizeof tmp, "%s.tmp.%d", path, (int)gettid()) : -1;
+        if (tr > 0 && (size_t)tr < sizeof tmp) {
+            wer_shared_rec rec = { st, f, 0 };
+            int fd;
+            do { fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600); } while (fd < 0 && errno == EINTR);
+            if (fd >= 0) {
+                bool ok = tt_write_all_fd(fd, &rec, sizeof rec);
+                close(fd);
+                if (!ok || rename(tmp, path) != 0) unlink(tmp);
+            }
+        }
+    }
+    return 0;
+}
 static WINAPI LONG tt_WerGetFlags(HANDLE p, DWORD *f)
 {
     if (!p || !f || !tt_mem_writable(f, sizeof(*f))) return wer_invalidarg;
-    if (p != (HANDLE)(LONG_PTR)-1) {
-        extern DWORD tt_spawn_pid(HANDLE h);   /* (PROCESS_VM_READ is enough: not GetProcessId) */
-        DWORD pid = tt_spawn_pid(p);
-        if (!pid) return TT_64 ? (LONG)0x80070006 /* E_HANDLE */ : (LONG)0xD0000008 /* HRESULT_FROM_NT(STATUS_INVALID_HANDLE) */;
-        if (pid != tt_self_pid()) return (LONG)0x80070032;   /* (ERROR_NOT_SUPPORTED) */
+    if (p == (HANDLE)(LONG_PTR)-1) {
+        *f = __atomic_load_n(&wer_flags, __ATOMIC_RELAXED);
+        return 0;
     }
-    *f = __atomic_load_n(&wer_flags, __ATOMIC_RELAXED);
+    DWORD rights = 0;
+    tt::Ref pr = tt_ref_rights(p, TT_OBJ_PROCESS, &rights);
+    if (!pr) return TT_64 ? (LONG)0x80070006 /* E_HANDLE */ : (LONG)0xD0000008 /* HRESULT_FROM_NT(STATUS_INVALID_HANDLE) */;
+    if (tt_process_is_self(pr.get())) {
+        if (!tt_rights_any(rights, 0x0010u | 0x0400u | 0x1000u)) return (LONG)0x80070005u /* E_ACCESSDENIED */;
+        *f = __atomic_load_n(&wer_flags, __ATOMIC_RELAXED);
+        return 0;
+    }
+    if (pr->u.process.host || !tt_rights_all(rights, 0x0010u /* PROCESS_VM_READ */))
+        return (LONG)0x80070005u /* E_ACCESSDENIED */;
+    DWORD out = 0;
+    char path[300];
+    pid_t pid = pr->u.process.pid;
+    if (pid > 0 && wer_flags_file(pid, path, sizeof path)) {
+        uint64_t st = tt_proc_start(pid);
+        int fd;
+        do { fd = open(path, O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+        if (fd >= 0) {
+            wer_shared_rec rec = {};
+            if (tt_pread_all(fd, &rec, sizeof rec, 0) && st && rec.start_time == st)
+                out = rec.flags;
+            close(fd);
+        }
+    }
+    *f = out;
     return 0;
 }
 static WINAPI LONG tt_WerRegisterMemoryBlock(void *p, DWORD n)
