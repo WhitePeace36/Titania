@@ -509,7 +509,7 @@ WINAPI INT_PTR cpsui_page_dlgproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (!tt_mem_readable((const void *)lp, sizeof(DWORD))) return FALSE;
         memcpy(&total_sz, (const void *)lp, sizeof(total_sz));
         constexpr size_t extra = sizeof(PSPINFO_) + sizeof(CpsuiPageTrailer);
-        if (total_sz < PSP_V1_SIZE_CPSUI + extra || total_sz > 65536 + extra) return FALSE;
+        if ((size_t)total_sz < PSP_V1_SIZE_CPSUI + extra) return FALSE;
         if (!tt_mem_readable((const void *)lp, total_sz)) return FALSE;
         CpsuiPageTrailer tr = {};
         memcpy(&tr, (const BYTE *)lp + total_sz - sizeof(tr), sizeof(tr));
@@ -607,13 +607,18 @@ WINAPI LONG_PTR cpsui_com_proc(HANDLE hComPropSheet, UINT func, LPARAM lp1, LPAR
         if (!lp1 || !tt_mem_readable((const void *)lp1, sizeof(DWORD))) return 0;
         DWORD orig_sz = 0;
         memcpy(&orig_sz, (const void *)lp1, sizeof(orig_sz));
-        if (orig_sz < PSP_V1_SIZE_CPSUI || orig_sz > 65536 || !tt_mem_readable((const void *)lp1, orig_sz)) return 0;
+        constexpr size_t extra = sizeof(PSPINFO_) + sizeof(CpsuiPageTrailer);
+        size_t total_sz = 0;
+        if (orig_sz < PSP_V1_SIZE_CPSUI || !tt::checked_add((size_t)orig_sz, extra, &total_sz) ||
+            total_sz > UINT32_MAX || !tt_mem_readable((const void *)lp1, orig_sz))
+            return 0;
+        std::unique_ptr<BYTE, decltype(&free)> buf((BYTE *)calloc(1, total_sz), free);
+        if (!buf) return 0;
         HANDLE page_id = (HANDLE)(ctx->next_id++);
-        std::vector<BYTE> buf(orig_sz + sizeof(PSPINFO_) + sizeof(CpsuiPageTrailer), 0);
-        memcpy(buf.data(), (const void *)lp1, orig_sz);
-        auto *psp = (PROPSHEETPAGE_cpsui *)buf.data();
+        memcpy(buf.get(), (const void *)lp1, orig_sz);
+        auto *psp = (PROPSHEETPAGE_cpsui *)buf.get();
         void *orig_dlgproc = psp->pfnDlgProc;
-        psp->dwSize = (DWORD)buf.size();
+        psp->dwSize = (DWORD)total_sz;
         psp->pfnDlgProc = (void *)cpsui_page_dlgproc;
         PSPINFO_ pi = {};
         pi.cbSize = sizeof(PSPINFO_);
@@ -621,16 +626,16 @@ WINAPI LONG_PTR cpsui_com_proc(HANDLE hComPropSheet, UINT func, LPARAM lp1, LPAR
         pi.hComPropSheet = hComPropSheet;
         pi.hCPSUIPage = page_id;
         pi.pfnComPropSheet = (void *)cpsui_com_proc;
-        memcpy(buf.data() + orig_sz, &pi, sizeof(pi));
+        memcpy(buf.get() + orig_sz, &pi, sizeof(pi));
         CpsuiPageTrailer tr = { orig_sz, orig_dlgproc };
-        memcpy(buf.data() + orig_sz + sizeof(pi), &tr, sizeof(tr));
+        memcpy(buf.get() + orig_sz + sizeof(pi), &tr, sizeof(tr));
         HANDLE hp = nullptr;
         if (func == CPSFUNC_ADD_PROPSHEETPAGEW_) {
             UI("comctl32", CreatePropertySheetPageW, HANDLE (WINAPI *)(const void *));
-            if (CreatePropertySheetPageW_) hp = CreatePropertySheetPageW_(buf.data());
+            if (CreatePropertySheetPageW_) hp = CreatePropertySheetPageW_(buf.get());
         } else {
             UI("comctl32", CreatePropertySheetPageA, HANDLE (WINAPI *)(const void *));
-            if (CreatePropertySheetPageA_) hp = CreatePropertySheetPageA_(buf.data());
+            if (CreatePropertySheetPageA_) hp = CreatePropertySheetPageA_(buf.get());
         }
         if (!hp) return 0;
         ctx->hpages.push_back(hp);

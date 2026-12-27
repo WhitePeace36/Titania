@@ -32,6 +32,7 @@
  * ISP/VPN clients and MFC/Delphi "connect to the internet" code import the dial and phonebook functions statically.
  */
 #include "rasapi32_pbk.h"
+#include "util/try_alloc.h"
 #include <arpa/inet.h>
 #include <climits>
 #include <pthread.h>
@@ -352,22 +353,31 @@ bool num(const std::string *s, DWORD *v)
     *v = (DWORD)r;
     return true;
 }
-std::string hex(const BYTE *p, size_t n)
+bool hex_try(const BYTE *p, size_t n, std::string *out)
 {
     static const char d[] = "0123456789ABCDEF";
+    size_t hlen = 0;
+    if (!tt::checked_mul(n, (size_t)2, &hlen) || !tt::try_str_reset_resize(*out, hlen)) return false;
+    char *dst = out->data();
+    for (size_t i = 0; i < n; i++) { dst[i * 2] = d[p[i] >> 4]; dst[i * 2 + 1] = d[p[i] & 15]; }
+    return true;
+}
+std::string hex(const BYTE *p, size_t n)
+{
     std::string r;
-    for (size_t i = 0; i < n; i++) { r += d[p[i] >> 4]; r += d[p[i] & 15]; }
+    (void)hex_try(p, n, &r);
     return r;
 }
 int hexval(char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; }
 bool unhex(const std::string &s, std::string *out)
 {
     if (s.size() % 2) return false;
-    out->clear();
+    if (!tt::try_str_reset_resize(*out, s.size() / 2)) return false;
+    char *dst = out->data();
     for (size_t i = 0; i < s.size(); i += 2) {
         int a = hexval(s[i]), b = hexval(s[i + 1]);
-        if (a < 0 || b < 0) return false;
-        *out += (char)(a << 4 | b);
+        if (a < 0 || b < 0) { out->clear(); return false; }
+        dst[i / 2] = (char)(a << 4 | b);
     }
     return true;
 }
@@ -1458,12 +1468,11 @@ static WINAPI DWORD tt_RasGetSubEntryPropertiesW(const WCHAR *b, const WCHAR *e,
 static WINAPI DWORD tt_RasGetSubEntryPropertiesA(const char *b, const char *e, DWORD s, rassubentry<char> *p, DWORD *cbp, BYTE *d, DWORD *cbd) { return get_subentry_props(b, e, s, p, cbp, d, cbd); }
 
 /* custom authentication data: the entry's, in its phonebook (CustomAuthData, hexadecimal) */
-constexpr DWORD AUTH_DATA_MAX = 1u << 20;   /* EAP configurations are a few KiB */
 static DWORD set_custom_auth(const wstr &book, const wstr &entry, const BYTE *data, DWORD cb)
 {
     if (book.invalid || entry.invalid || !entry.w || !*entry.w || (cb && (!data || !readable(data, cb)))) return ERROR_INVALID_PARAMETER;
-    if (cb > AUTH_DATA_MAX) return ERROR_INVALID_PARAMETER;
-    std::string h = hex(data, cb);
+    std::string h;
+    if (cb && !hex_try(data, cb, &h)) return ERROR_NOT_ENOUGH_MEMORY;
     return change_entry(book, entry, [&](pbk::file &f, int s) -> DWORD {
         std::vector<pbk::line> &l = f.lines(s);
         pbk::span eb = pbk::entry_block(l);
@@ -1921,16 +1930,22 @@ template <typename C> static DWORD set_eap_user_data(HANDLE token, const C *book
 {
     (void)token;
     if (cb && (!buf || !readable(buf, cb))) return ERROR_INVALID_PARAMETER;
-    if (cb > AUTH_DATA_MAX) return ERROR_INVALID_PARAMETER;
     wstr wb(book), we(entry);
     if (wb.invalid || we.invalid) return ERROR_INVALID_PARAMETER;
     if (DWORD e = book_check(wb)) return e;
     if (!we.w || !*we.w) return ERROR_INVALID_PARAMETER;
-    return update_secret(wb, we, false, [&](pbk::secret &sec) {
+    std::string snap;
+    if (cb) {
+        if (!tt::try_str_reset_resize(snap, cb)) return ERROR_NOT_ENOUGH_MEMORY;
+        memcpy(snap.data(), buf, cb);
+    }
+    DWORD r = update_secret(wb, we, false, [&](pbk::secret &sec) {
         pbk::wipe(sec.eap);
-        sec.eap.assign((const char *)buf, cb);
+        sec.eap = std::move(snap);
         sec.have = cb ? sec.have | pbk::S_EAP : sec.have & ~(DWORD)pbk::S_EAP;
     });
+    pbk::wipe(snap);
+    return r;
 }
 
 static WINAPI DWORD tt_RasSetEapUserDataW(HANDLE tok, const WCHAR *book, const WCHAR *entry, BYTE *buf, DWORD cb) { return set_eap_user_data(tok, book, entry, buf, cb); }
@@ -2494,14 +2509,31 @@ static WINAPI DWORD tt_RasScriptSend(void *h, const BYTE *buf, DWORD cb)
     if (!h) return ERROR_INVALID_HANDLE;
     std::vector<BYTE> tmp;
     if (cb > 0) {
-        if (cb > 65536u) return ERROR_INVALID_PARAMETER;
+        if ((size_t)cb > tmp.max_size() || !tt::try_alloc_probe(cb)) return ERROR_NOT_ENOUGH_MEMORY;
         tmp.assign(buf, buf + cb);
     }
     tt::ScopedLock lk(ras_conn_lock);
     auto it = g_ras_scripts.find(h);
     if (it == g_ras_scripts.end()) return ERROR_INVALID_HANDLE;
-    if (!tmp.empty() && it->second.tx.size() + tmp.size() <= 65536u)
+    if (!tmp.empty()) {
+        size_t need = 0, ms = it->second.tx.max_size();
+        if (!tt::checked_add(it->second.tx.size(), tmp.size(), &need) || need > ms) return ERROR_NOT_ENOUGH_MEMORY;
+        if (need > it->second.tx.capacity()) {
+            size_t cap = it->second.tx.capacity();
+            size_t want = need;
+            if (cap) {
+                size_t doubled = cap <= ms / 2u ? cap * 2u : ms;
+                if (doubled > want) want = doubled;
+            }
+            if (!tt::try_alloc_probe(want)) {
+                if (want == need || !tt::try_alloc_probe(need))
+                    return ERROR_NOT_ENOUGH_MEMORY;
+                want = need;
+            }
+            it->second.tx.reserve(want);
+        }
         it->second.tx.insert(it->second.tx.end(), tmp.begin(), tmp.end());
+    }
     return 0;
 }
 static WINAPI DWORD tt_RasScriptTerm(void *h)

@@ -12,8 +12,10 @@
 #include "util/fd_io.h"
 #include "util/flock_ns.h"
 #include "util/time64.h"
+#include "util/try_alloc.h"
 #include <dirent.h>
 #include <fcntl.h>
+#include <locale.h>
 #include <sys/stat.h>
 #include <sys/file.h>
 #include <openssl/sha.h>
@@ -29,13 +31,51 @@ pthread_mutex_t tree_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* ------------------------------------------------------------------ the tree */
 
+namespace {
+template <typename V>
+bool try_vec_grow(V &v)
+{
+    if (v.size() < v.capacity()) return true;
+    size_t nc = v.capacity() ? v.capacity() * 2 : 8;
+    size_t nb = 0;
+    if (nc > v.max_size() || !tt::checked_mul(nc, sizeof(typename V::value_type), &nb) || !tt::try_alloc_probe(nb))
+        return false;
+    v.reserve(nc);
+    return true;
+}
+void node_delete_zero(Node *n)
+{
+    for (Node *k : n->kids) {
+        k->parent = nullptr;
+        if (__atomic_sub_fetch(&k->refs, 1, __ATOMIC_ACQ_REL) == 0)
+            node_delete_zero(k);
+    }
+    delete n;
+}
+} // namespace
+
 Node *node_new(const std::string &name) { Node *n = new (std::nothrow) Node; if (!n) return nullptr; n->name = name; return n; }
 void node_ref(Node *n) { if (n) __atomic_add_fetch(&n->refs, 1, __ATOMIC_ACQ_REL); }
 void node_unref(Node *n)
 {
     if (!n || __atomic_sub_fetch(&n->refs, 1, __ATOMIC_ACQ_REL)) return;
-    for (Node *k : n->kids) { k->parent = nullptr; node_unref(k); }
-    delete n;
+    std::vector<Node *> stack;
+    Node *cur = n;
+    for (;;) {
+        for (Node *k : cur->kids) {
+            k->parent = nullptr;
+            if (__atomic_sub_fetch(&k->refs, 1, __ATOMIC_ACQ_REL) == 0) {
+                if (try_vec_grow(stack))
+                    stack.push_back(k);
+                else
+                    node_delete_zero(k);
+            }
+        }
+        delete cur;
+        if (stack.empty()) break;
+        cur = stack.back();
+        stack.pop_back();
+    }
 }
 Node *node_clone(const Node *n)
 {
@@ -155,47 +195,59 @@ void set_attr(Node *n, const char *name, const std::string &v)
 /* ------------------------------------------------------------------ XML */
 
 namespace {
-/* H4: hostile task files (an installer may write anything into system32\Tasks, and the scheduler parses the store at
- * every start): Windows task XML is a few KB and at most about 8 elements deep, so these bound the parse (and the
- * recursion of the parser and the schema check) far above any real task */
-constexpr int MAX_DEPTH = 32, MAX_ATTRS = 32, MAX_NODES = 8192;
+/* Nesting depth bound (keeps schema/hostile-XML 40-deep rejection); attribute/node counts are unbounded and fallibly allocated. */
+constexpr int MAX_DEPTH = 32;
 struct Parser {
-    const std::string &s; size_t i = 0; int depth = 0, nodes = 0;
+    const std::string &s; size_t i = 0; bool oom = false;
     explicit Parser(const std::string &x) : s(x) {}
     bool eof() const { return i >= s.size(); }
     void ws() { while (!eof() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) i++; }
     bool starts(const char *p) const { return !s.compare(i, strlen(p), p); }
     bool skip_to(const char *end) { size_t e = s.find(end, i); if (e == std::string::npos) return false; i = e + strlen(end); return true; }
     static bool name_char(char c) { return isalnum((unsigned char)c) || c == '_' || c == ':' || c == '-' || c == '.' || (unsigned char)c >= 0x80; }
-    std::string name()
+    bool read_name(std::string *out)
     {
         size_t b = i;
-        if (eof() || !(isalpha((unsigned char)s[i]) || s[i] == '_' || s[i] == ':' || (unsigned char)s[i] >= 0x80)) return "";
+        if (eof() || !(isalpha((unsigned char)s[i]) || s[i] == '_' || s[i] == ':' || (unsigned char)s[i] >= 0x80)) return false;
         while (!eof() && name_char(s[i])) i++;
-        return s.substr(b, i - b);
+        size_t len = i - b;
+        if (!tt::try_str_reset_resize(*out, len)) { oom = true; return false; }
+        memcpy(out->data(), s.data() + b, len);
+        return true;
     }
-    /* entity references in text and attribute values */
-    bool unescape(const std::string &in, std::string *out)
+    /* entity references in text and attribute values (appends into fallible TryBuf) */
+    bool unescape_append(size_t b, size_t end, tt::TryBuf *out)
     {
-        out->clear();
-        for (size_t k = 0; k < in.size(); k++) {
-            if (in[k] == '<') return false;
-            if (in[k] != '&') { *out += in[k]; continue; }
-            size_t e = in.find(';', k);
-            if (e == std::string::npos) return false;
-            std::string ent = in.substr(k + 1, e - k - 1);
-            if (ent == "lt") *out += '<'; else if (ent == "gt") *out += '>'; else if (ent == "amp") *out += '&';
-            else if (ent == "quot") *out += '"'; else if (ent == "apos") *out += '\'';
-            else if (ent.size() > 1 && ent[0] == '#') {
-                char *end; unsigned long c = ent[1] == 'x' ? strtoul(ent.c_str() + 2, &end, 16) : strtoul(ent.c_str() + 1, &end, 10);
-                if (*end || !c || c > 0x10FFFF || (c >= 0xD800 && c <= 0xDFFF)) return false;   /* (a surrogate is no character) */
-                char u[5] = {};
-                if (c < 0x80) u[0] = (char)c;
-                else if (c < 0x800) { u[0] = (char)(0xC0 | c >> 6); u[1] = (char)(0x80 | (c & 63)); }
-                else if (c < 0x10000) { u[0] = (char)(0xE0 | c >> 12); u[1] = (char)(0x80 | ((c >> 6) & 63)); u[2] = (char)(0x80 | (c & 63)); }
-                else { u[0] = (char)(0xF0 | c >> 18); u[1] = (char)(0x80 | ((c >> 12) & 63)); u[2] = (char)(0x80 | ((c >> 6) & 63)); u[3] = (char)(0x80 | (c & 63)); }
-                *out += u;
+        for (size_t k = b; k < end; k++) {
+            if (s[k] == '<') return false;
+            if (s[k] != '&') {
+                size_t run = k + 1;
+                while (run < end && s[run] != '&' && s[run] != '<') run++;
+                if (!out->append(s.data() + k, run - k)) { oom = true; return false; }
+                k = run - 1;
+                continue;
+            }
+            size_t e = s.find(';', k);
+            if (e == std::string::npos || e >= end) return false;
+            size_t elen = e - (k + 1);
+            const char *ep = s.data() + k + 1;
+            char lit[5]; size_t llen = 0;
+            if (elen == 2 && !memcmp(ep, "lt", 2)) { lit[0] = '<'; llen = 1; }
+            else if (elen == 2 && !memcmp(ep, "gt", 2)) { lit[0] = '>'; llen = 1; }
+            else if (elen == 3 && !memcmp(ep, "amp", 3)) { lit[0] = '&'; llen = 1; }
+            else if (elen == 4 && !memcmp(ep, "quot", 4)) { lit[0] = '"'; llen = 1; }
+            else if (elen == 4 && !memcmp(ep, "apos", 4)) { lit[0] = '\''; llen = 1; }
+            else if (elen > 1 && ep[0] == '#' && elen < 16) {
+                char tmp[16]; memcpy(tmp, ep, elen); tmp[elen] = 0;
+                char *endp;
+                unsigned long c = tmp[1] == 'x' ? strtoul(tmp + 2, &endp, 16) : strtoul(tmp + 1, &endp, 10);
+                if (*endp || !c || c > 0x10FFFF || (c >= 0xD800 && c <= 0xDFFF)) return false;   /* (a surrogate is no character) */
+                if (c < 0x80) { lit[0] = (char)c; llen = 1; }
+                else if (c < 0x800) { lit[0] = (char)(0xC0 | c >> 6); lit[1] = (char)(0x80 | (c & 63)); llen = 2; }
+                else if (c < 0x10000) { lit[0] = (char)(0xE0 | c >> 12); lit[1] = (char)(0x80 | ((c >> 6) & 63)); lit[2] = (char)(0x80 | (c & 63)); llen = 3; }
+                else { lit[0] = (char)(0xF0 | c >> 18); lit[1] = (char)(0x80 | ((c >> 12) & 63)); lit[2] = (char)(0x80 | ((c >> 6) & 63)); lit[3] = (char)(0x80 | (c & 63)); llen = 4; }
             } else return false;
+            if (!out->append(lit, llen)) { oom = true; return false; }
             k = e;
         }
         return true;
@@ -211,127 +263,228 @@ struct Parser {
             else return true;
         }
     }
-    Node *element()
+    /* Iterative element parser: no C++ recursion, fallible OOM checks, unbounded attrs/nodes. */
+    Node *parse_root()
     {
-        if (eof() || s[i] != '<') return nullptr;
-        i++;
-        std::string n = name();
-        if (n.empty() || depth >= MAX_DEPTH || ++nodes > MAX_NODES) return nullptr;
-        Node *e = node_new(n);
-        if (!e) return nullptr;
-        for (;;) {
-            ws();
-            if (eof()) { node_unref(e); return nullptr; }
-            if (starts("/>")) { i += 2; return e; }
-            if (s[i] == '>') { i++; break; }
-            std::string an = name();
-            ws();
-            if (an.empty() || eof() || s[i] != '=') { node_unref(e); return nullptr; }
-            i++; ws();
-            if (eof() || (s[i] != '"' && s[i] != '\'')) { node_unref(e); return nullptr; }
-            char q = s[i++];
-            size_t end = s.find(q, i);
-            std::string v;
-            if (end == std::string::npos || e->attrs.size() >= MAX_ATTRS || !unescape(s.substr(i, end - i), &v) || attr(e, an.c_str())) { node_unref(e); return nullptr; }
-            e->attrs.emplace_back(an, v);
-            i = end + 1;
-        }
-        std::string txt;
-        for (;;) {
-            if (eof()) { node_unref(e); return nullptr; }
+        struct Frame { Node *e; tt::TryBuf txt; };
+        std::vector<Frame> frames;
+        Node *root = nullptr;
+        auto fail = [&]() -> Node * { if (root) node_unref(root); return nullptr; };
+        auto open_elem = [&]() -> bool {
+            if (eof() || s[i] != '<') return false;
+            if ((int)frames.size() >= MAX_DEPTH) return false;
+            i++;
+            std::string n;
+            if (!read_name(&n) || n.empty()) return false;
+            Node *e = new (std::nothrow) Node;
+            if (!e) { oom = true; return false; }
+            e->name = std::move(n);
+            bool self_close = false;
+            for (;;) {
+                ws();
+                if (eof()) { node_unref(e); return false; }
+                if (starts("/>")) { i += 2; self_close = true; break; }
+                if (s[i] == '>') { i++; break; }
+                std::string an;
+                if (!read_name(&an) || an.empty()) { node_unref(e); return false; }
+                ws();
+                if (eof() || s[i] != '=') { node_unref(e); return false; }
+                i++; ws();
+                if (eof() || (s[i] != '"' && s[i] != '\'')) { node_unref(e); return false; }
+                char q = s[i++];
+                size_t end = s.find(q, i);
+                if (end == std::string::npos || attr(e, an.c_str())) { node_unref(e); return false; }
+                tt::TryBuf vb;
+                if (!unescape_append(i, end, &vb)) { node_unref(e); return false; }
+                std::string v;
+                if (!tt::try_str_reset_resize(v, vb.size())) { oom = true; node_unref(e); return false; }
+                if (vb.size()) memcpy(v.data(), vb.data(), vb.size());
+                if (!try_vec_grow(e->attrs)) { oom = true; node_unref(e); return false; }
+                e->attrs.emplace_back(std::move(an), std::move(v));
+                i = end + 1;
+            }
+            if (!root) {
+                root = e;
+            } else {
+                Node *par = frames.back().e;
+                if (!try_vec_grow(par->kids)) { oom = true; node_unref(e); return false; }
+                e->parent = par;
+                par->kids.push_back(e);
+            }
+            if (!self_close) {
+                if (!try_vec_grow(frames)) { oom = true; return false; }
+                frames.push_back(Frame{ e, tt::TryBuf() });
+            }
+            return true;
+        };
+        if (!open_elem()) return fail();
+        while (!frames.empty()) {
+            if (eof()) return fail();
             if (starts("</")) {
                 i += 2;
-                std::string close = name();
+                std::string close;
+                if (!read_name(&close)) return fail();
                 ws();
-                if (close != n || eof() || s[i] != '>') { node_unref(e); return nullptr; }
+                Frame &top = frames.back();
+                if (close != top.e->name || eof() || s[i] != '>') return fail();
                 i++;
-                break;
+                if (top.e->kids.empty() && top.txt.size()) {
+                    if (!tt::try_str_reset_resize(top.e->text, top.txt.size())) { oom = true; return fail(); }
+                    memcpy(top.e->text.data(), top.txt.data(), top.txt.size());
+                }
+                frames.pop_back();
+                continue;
             }
-            if (starts("<!--")) { if (!skip_to("-->")) { node_unref(e); return nullptr; } continue; }
-            if (starts("<?")) { if (!skip_to("?>")) { node_unref(e); return nullptr; } continue; }
+            if (starts("<!--")) { if (!skip_to("-->")) return fail(); continue; }
+            if (starts("<?")) { if (!skip_to("?>")) return fail(); continue; }
             if (starts("<![CDATA[")) {
                 size_t b = i + 9, end = s.find("]]>", b);
-                if (end == std::string::npos) { node_unref(e); return nullptr; }
-                txt += s.substr(b, end - b); i = end + 3; continue;
+                if (end == std::string::npos) return fail();
+                if (!frames.back().txt.append(s.data() + b, end - b)) { oom = true; return fail(); }
+                i = end + 3;
+                continue;
             }
             if (s[i] == '<') {
-                depth++;
-                Node *k = element();
-                depth--;
-                if (!k) { node_unref(e); return nullptr; }
-                k->parent = e; e->kids.push_back(k);
+                if (!open_elem()) return fail();
                 continue;
             }
             size_t end = s.find('<', i);
-            if (end == std::string::npos) { node_unref(e); return nullptr; }
-            std::string v;
-            if (!unescape(s.substr(i, end - i), &v)) { node_unref(e); return nullptr; }
-            txt += v; i = end;
+            if (end == std::string::npos) return fail();
+            if (!unescape_append(i, end, &frames.back().txt)) return fail();
+            i = end;
         }
-        if (e->kids.empty()) e->text = txt;   /* whitespace between child elements is not content */
-        return e;
+        return root;
     }
 };
 
-void escape(std::string &o, const std::string &v, bool in_attr)
+bool escape(tt::TryBuf &o, const std::string &v, bool in_attr)
 {
     for (char c : v) {
-        if (c == '&') o += "&amp;"; else if (c == '<') o += "&lt;"; else if (c == '>') o += "&gt;";
-        else if (in_attr && c == '"') o += "&quot;"; else o += c;
+        bool ok;
+        if (c == '&') ok = o.append("&amp;", 5);
+        else if (c == '<') ok = o.append("&lt;", 4);
+        else if (c == '>') ok = o.append("&gt;", 4);
+        else if (in_attr && c == '"') ok = o.append("&quot;", 6);
+        else ok = o.append(&c, 1);
+        if (!ok) return false;
     }
+    return true;
 }
-void write_node(std::string &o, const Node *n, int depth)
+bool write_node(tt::TryBuf &o, const Node *root)
 {
-    o.append((size_t)depth * 2, ' ');
-    o += '<'; o += n->name;
-    for (auto &a : n->attrs) { o += ' '; o += a.first; o += "=\""; escape(o, a.second, true); o += '"'; }
-    if (n->kids.empty() && n->text.empty()) { o += " />\r\n"; return; }
-    o += '>';
-    if (n->kids.empty()) escape(o, n->text, false);
-    else {
-        o += "\r\n";
-        for (const Node *k : n->kids) write_node(o, k, depth + 1);
-        o.append((size_t)depth * 2, ' ');
+    struct WFrame { const Node *n; size_t idx; int depth; bool opened; };
+    std::vector<WFrame> st;
+    if (!try_vec_grow(st)) return false;
+    st.push_back(WFrame{ root, 0, 0, false });
+    auto indent = [&](int d) -> bool {
+        static const char sp[32] = "                               ";
+        int rem = d * 2;
+        while (rem > 0) { int k = rem > 31 ? 31 : rem; if (!o.append(sp, (size_t)k)) return false; rem -= k; }
+        return true;
+    };
+    while (!st.empty()) {
+        WFrame &f = st.back();
+        const Node *n = f.n;
+        if (!f.opened) {
+            f.opened = true;
+            if (!indent(f.depth) || !o.append("<", 1) || !o.append(n->name.data(), n->name.size())) return false;
+            for (auto &a : n->attrs) {
+                if (!o.append(" ", 1) || !o.append(a.first.data(), a.first.size()) ||
+                    !o.append("=\"", 2) || !escape(o, a.second, true) || !o.append("\"", 1))
+                    return false;
+            }
+            if (n->kids.empty() && n->text.empty()) {
+                if (!o.append(" />\r\n", 5)) return false;
+                st.pop_back();
+                continue;
+            }
+            if (!o.append(">", 1)) return false;
+            if (n->kids.empty()) {
+                if (!escape(o, n->text, false) || !o.append("</", 2) ||
+                    !o.append(n->name.data(), n->name.size()) || !o.append(">\r\n", 3))
+                    return false;
+                st.pop_back();
+                continue;
+            }
+            if (!o.append("\r\n", 2)) return false;
+        }
+        if (f.idx < n->kids.size()) {
+            const Node *kid = n->kids[f.idx++];
+            int nd = f.depth + 1;
+            if (!try_vec_grow(st)) return false;
+            st.push_back(WFrame{ kid, 0, nd, false });
+            continue;
+        }
+        if (!indent(f.depth) || !o.append("</", 2) ||
+            !o.append(n->name.data(), n->name.size()) || !o.append(">\r\n", 3))
+            return false;
+        st.pop_back();
     }
-    o += "</"; o += n->name; o += ">\r\n";
+    return true;
 }
 } // namespace
 
-static Node *parse_doc(const std::string &xml)
+static HRESULT parse_doc(const std::string &xml, Node **out)
 {
-    if (xml.size() > MAX_TASK_FILE) return nullptr;
+    *out = nullptr;
     Parser p(xml);
     if (p.starts("\xEF\xBB\xBF")) p.i = 3;
-    if (!p.misc()) return nullptr;
-    Node *root = p.element();
-    if (!root) return nullptr;
-    if (!p.misc() || !p.eof()) { node_unref(root); return nullptr; }
-    return root;
+    if (!p.misc()) return SCHED_E_MALFORMEDXML;
+    Node *root = p.parse_root();
+    if (!root) return p.oom ? E_OUTOFMEMORY : SCHED_E_MALFORMEDXML;
+    if (!p.misc() || !p.eof()) { node_unref(root); return SCHED_E_MALFORMEDXML; }
+    *out = root;
+    return S_OK;
 }
 
 std::string write_xml(const Node *n, bool decl)
 {
-    std::string o = decl ? "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n" : "";
-    write_node(o, n, 0);
-    return o;
+    tt::TryBuf o;
+    if (decl && !o.append("<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n", 41)) return "";
+    if (!write_node(o, n)) return "";
+    std::string r;
+    if (!o.size() || !tt::try_str_reset_resize(r, o.size())) return "";
+    memcpy(r.data(), o.data(), o.size());
+    return r;
 }
 
-std::string utf16_file_to_utf8(const std::vector<uint8_t> &b)
+bool utf16_file_to_utf8(const std::vector<uint8_t> &b, std::string *out)
 {
+    out->clear();
     if (b.size() >= 2 && ((b[0] == 0xFF && b[1] == 0xFE) || (b[0] == 0xFE && b[1] == 0xFF) || (b.size() >= 4 && b[1] == 0 && b[0] == '<') ||
                           (b.size() >= 4 && b[0] == 0 && b[1] == '<'))) {   /* (UTF-16BE without a BOM, too) */
         bool be = b[0] == 0xFE || b[0] == 0;
         size_t start = (b[0] == 0xFF || b[0] == 0xFE) ? 2 : 0;
-        std::vector<WCHAR> w;
-        for (size_t i = start; i + 1 < b.size(); i += 2) w.push_back(be ? (WCHAR)(b[i] << 8 | b[i + 1]) : (WCHAR)(b[i] | b[i + 1] << 8));
-        w.push_back(0);
-        char *u = tt_w2u(w.data(), -1);
-        std::string r = u ? u : "";
+        size_t nchars = (b.size() - start) / 2;
+        size_t wbytes = 0;
+        if (!tt::checked_mul(nchars + 1, sizeof(WCHAR), &wbytes)) return false;
+        WCHAR *w = (WCHAR *)malloc(wbytes);
+        if (!w) return false;
+        for (size_t i = 0; i < nchars; i++) {
+            size_t off = start + i * 2;
+            w[i] = be ? (WCHAR)(b[off] << 8 | b[off + 1]) : (WCHAR)(b[off] | b[off + 1] << 8);
+        }
+        w[nchars] = 0;
+        char *u = tt_w2u(w, -1);
+        free(w);
+        if (!u) return false;
+        size_t ulen = strlen(u);
+        if (!tt::try_str_reset_resize(*out, ulen)) { free(u); return false; }
+        if (ulen) memcpy(out->data(), u, ulen);
         free(u);
-        return r;
+        return true;
     }
-    std::string r(b.begin(), b.end());
-    if (!r.compare(0, 3, "\xEF\xBB\xBF")) r.erase(0, 3);
+    size_t off = (b.size() >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF) ? 3 : 0;
+    size_t n = b.size() - off;
+    if (!tt::try_str_reset_resize(*out, n)) return false;
+    if (n) memcpy(out->data(), b.data() + off, n);
+    return true;
+}
+
+std::string utf16_file_to_utf8(const std::vector<uint8_t> &b)
+{
+    std::string r;
+    (void)utf16_file_to_utf8(b, &r);
     return r;
 }
 
@@ -356,7 +509,12 @@ bool parse_duration(const std::string &s, int64_t *secs)
         if (i == b || i >= s.size() || i - b > 18 || dots > 1 || s[b] == '.' || s[i - 1] == '.') return false;
         char u = s[i++];
         if (dots && !(in_time && u == 'S')) return false;
-        double v = strtod(s.substr(b, i - 1 - b).c_str(), nullptr);
+        static const locale_t c_num = newlocale(LC_NUMERIC_MASK, "C", (locale_t)0);
+        char nb[24];
+        size_t nlen = i - 1 - b;
+        memcpy(nb, s.data() + b, nlen);
+        nb[nlen] = '\0';
+        double v = c_num ? strtod_l(nb, nullptr, c_num) : strtod(nb, nullptr);
         int64_t mul;
         if (!in_time) mul = u == 'Y' ? 365 * 86400LL : u == 'M' ? 30 * 86400LL : u == 'W' ? 7 * 86400LL : u == 'D' ? 86400 : -1;
         else mul = u == 'H' ? 3600 : u == 'M' ? 60 : u == 'S' ? 1 : -1;
@@ -524,16 +682,16 @@ HRESULT check_task(Node *task)
 
 HRESULT parse_task(const std::string &xml, Node **out)
 {
-    Node *root = parse_doc(xml);
-    if (!root) return SCHED_E_MALFORMEDXML;
+    Node *root = nullptr;
+    if (HRESULT hr = parse_doc(xml, &root)) return hr;
     if (HRESULT hr = check_task(root)) { node_unref(root); return hr; }
     *out = root;
     return S_OK;
 }
 HRESULT parse_fragment(const std::string &xml, const char *root_name, Node **out)
 {
-    Node *root = parse_doc(xml);
-    if (!root) return SCHED_E_MALFORMEDXML;
+    Node *root = nullptr;
+    if (HRESULT hr = parse_doc(xml, &root)) return hr;
     if (root->name != root_name) { node_unref(root); return SCHED_E_UNEXPECTEDNODE; }
     if (HRESULT hr = check_leaves(root, false)) { node_unref(root); return hr; }
     *out = root;
@@ -797,10 +955,10 @@ static int open_eintr(const char *path, int flags, mode_t mode = 0)
     do { fd = open(path, flags | O_CLOEXEC, mode); } while (fd < 0 && errno == EINTR);
     return fd;
 }
-/* a regular file of at most `cap` bytes, not through a symlink (H4/H5; a FIFO would block) */
-static bool read_all(const std::string &p, std::vector<uint8_t> *out, size_t cap = MAX_TASK_FILE)
+/* a regular file, not through a symlink (H5; a FIFO would block) */
+static bool read_all(const std::string &p, std::vector<uint8_t> *out)
 {
-    return tt_read_regular_file(p.c_str(), *out, cap, true);
+    return tt_read_regular_file(p.c_str(), *out, SIZE_MAX, true);
 }
 static bool write_atomic(const std::string &path, const void *data, size_t n)
 {
@@ -831,8 +989,8 @@ HRESULT load_task(const std::string &host, Node **out)
     std::vector<uint8_t> b;
     struct stat st;
     if (lstat(host.c_str(), &st)) return TS_HR_WIN32(2);
-    HRESULT hr = !S_ISREG(st.st_mode) || (size_t)st.st_size > MAX_TASK_FILE ? SCHED_E_MALFORMEDXML : S_OK;
-    if (!hr && !read_all(host, &b)) return TS_HR_WIN32(2);
+    HRESULT hr = !S_ISREG(st.st_mode) ? SCHED_E_MALFORMEDXML : S_OK;
+    if (!hr && !read_all(host, &b)) return errno == ENOMEM ? E_OUTOFMEMORY : TS_HR_WIN32(2);
     /* as Windows: a task whose file was changed outside the scheduler (its hash is not the one recorded when it was
      * registered or changed) is refused, SCHED_E_INVALID_TASK_HASH, and never runs (nor elevated) */
     if (!hr) {
@@ -840,8 +998,12 @@ HRESULT load_task(const std::string &host, Node **out)
         std::string have = hash_bytes(b);
         if (!st.hash.empty() && st.hash != have && st.hash_prev != have) hr = SCHED_E_INVALID_TASK_HASH;
     }
-    Node *root = hr ? nullptr : parse_doc(utf16_file_to_utf8(b));
-    if (!hr && !root) hr = SCHED_E_MALFORMEDXML;
+    Node *root = nullptr;
+    if (!hr) {
+        std::string xml;
+        if (!utf16_file_to_utf8(b, &xml)) return E_OUTOFMEMORY;
+        hr = parse_doc(xml, &root);
+    }
     if (!hr && (hr = check_task(root))) { node_unref(root); root = nullptr; }
     if (hr) {
         static pthread_mutex_t l = PTHREAD_MUTEX_INITIALIZER;
@@ -860,10 +1022,19 @@ HRESULT load_task(const std::string &host, Node **out)
 bool save_task(const std::string &host, Node *task)
 {
     std::string x = write_xml(task);
+    if (x.empty()) return false;
     WCHAR *w = tt_u2w(x.c_str(), -1);
     if (!w) return false;
     size_t n = tt_wcslen(w);
-    std::vector<uint8_t> b = { 0xFF, 0xFE };
+    size_t bsz = 0;
+    std::vector<uint8_t> b;
+    if (!tt::checked_mul(n, (size_t)2, &bsz) || !tt::checked_add(bsz, (size_t)2, &bsz) ||
+        bsz > b.max_size() || !tt::try_alloc_probe(bsz)) {
+        free(w);
+        return false;
+    }
+    b.reserve(bsz);
+    b.push_back(0xFF); b.push_back(0xFE);
     for (size_t i = 0; i < n; i++) { b.push_back((uint8_t)(w[i] & 0xFF)); b.push_back((uint8_t)(w[i] >> 8)); }
     free(w);
     /* its hash (load_task refuses a file changed elsewhere), written first with the old one kept beside it: a crash or

@@ -31,7 +31,6 @@
 namespace ts {
 
 constexpr const char *TASK_NS = "http://schemas.microsoft.com/windows/2004/02/mit/task";
-constexpr size_t MAX_TASK_FILE = 1 << 20;   /* H4: task XML is a few KB; larger files and strings are refused */
 
 /* an XML element; text is the content of a leaf. Shared between a definition and the COM objects
  * that look at its parts (reference counted; parent is weak and cleared when the parent goes). */
@@ -66,6 +65,7 @@ HRESULT parse_fragment(const std::string &xml, const char *root, Node **out);   
 HRESULT check_task(Node *task);
 std::string write_xml(const Node *n, bool decl = true);
 std::string utf16_file_to_utf8(const std::vector<uint8_t> &b);   /* BOM / encoding of a file */
+bool utf16_file_to_utf8(const std::vector<uint8_t> &b, std::string *out);
 
 /* values */
 bool parse_bool(const std::string &s, bool *v);

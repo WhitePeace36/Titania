@@ -738,7 +738,7 @@ static WINAPI int tt_WTQueueSizeGet(HCTX hCtx)
 
 static WINAPI BOOL tt_WTQueueSizeSet(HCTX hCtx, int nPkts)
 {
-    if (nPkts <= 0 || nPkts > 16384) return FALSE;
+    if (nPkts <= 0) return FALSE;
     pthread_mutex_lock(&g_wt_mu);
     ContextState *st = find_ctx_locked(hCtx);
     if (!st) { pthread_mutex_unlock(&g_wt_mu); return FALSE; }

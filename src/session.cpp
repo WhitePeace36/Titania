@@ -2121,12 +2121,27 @@ BOOL wts_query_user_config_impl(const C *srv, const C *user, DWORD cls, C **out,
         if (it != wts_user_cfgs.end()) cfg = it->second;
     }
     auto ret_str = [&](const std::string &s) -> BOOL {
-        auto enc = wts_encode_str<C>(s);
-        size_t nb = enc.size() * sizeof(C);
-        C *p = (C *)wts_alloc(nb, WtsAllocKind::Generic);
-        if (!p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-        memcpy(p, enc.data(), nb);
-        *out = p; *bytes = (DWORD)nb; return TRUE;
+        if constexpr (std::is_same_v<C, WCHAR>) {
+            WCHAR *w = tt_u2w(s.c_str(), -1);
+            if (!w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            size_t n = tt_wcslen(w) + 1, nb = 0;
+            if (!tt::checked_mul(n, sizeof(WCHAR), &nb) || nb > UINT32_MAX) { free(w); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            C *p = (C *)wts_alloc(nb, WtsAllocKind::Generic);
+            if (!p) { free(w); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            memcpy(p, w, nb);
+            free(w);
+            *out = p; *bytes = (DWORD)nb; return TRUE;
+        } else {
+            char *a = tt_u2a(s.c_str(), -1, tt_acp);
+            if (!a) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            size_t nb = strlen(a) + 1;
+            if (nb > UINT32_MAX) { free(a); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            C *p = (C *)wts_alloc(nb, WtsAllocKind::Generic);
+            if (!p) { free(a); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            memcpy(p, a, nb);
+            free(a);
+            *out = p; *bytes = (DWORD)nb; return TRUE;
+        }
     };
     auto ret_dw = [&](DWORD v) -> BOOL {
         DWORD *p = (DWORD *)wts_alloc(sizeof(DWORD), WtsAllocKind::Generic);
@@ -2216,22 +2231,35 @@ BOOL wts_set_user_config_impl(const C *srv, const C *user, DWORD cls, const C *b
         return true;
     };
     /* Per MSDN, DataLength is TCHAR count (WCHARs for W, CHARs for A) for string classes */
+    DWORD read_err = ERROR_INVALID_PARAMETER;
     auto read_str = [&](std::string *s) -> bool {
-        if (len > 4096) return false;
-        size_t bytes = (size_t)len * sizeof(C);
+        size_t bytes = 0;
+        if (!tt::checked_mul((size_t)len, sizeof(C), &bytes)) return false;
         if (bytes && !tt_mem_readable(buf, bytes)) return false;
         if constexpr (std::is_same_v<C, WCHAR>) {
-            std::u16string w((const char16_t *)buf, (size_t)len);
+            std::u16string w;
+            if (!tt::try_str_reset_resize(w, (size_t)len)) { read_err = ERROR_NOT_ENOUGH_MEMORY; return false; }
+            if (bytes) memcpy(w.data(), buf, bytes);
             size_t z = w.find(u'\0');
             if (z != std::u16string::npos) w.resize(z);
-            tt::U8 u8((const WCHAR *)w.c_str());
-            *s = u8.c_str() ? u8.c_str() : "";
+            char *u = tt_w2u((const WCHAR *)w.c_str(), -1);
+            if (!u) { read_err = ERROR_NOT_ENOUGH_MEMORY; return false; }
+            size_t ulen = strlen(u);
+            if (!tt::try_str_reset_resize(*s, ulen)) { free(u); read_err = ERROR_NOT_ENOUGH_MEMORY; return false; }
+            if (ulen) memcpy(s->data(), u, ulen);
+            free(u);
         } else {
-            std::string t(buf, (size_t)len);
+            std::string t;
+            if (!tt::try_str_reset_resize(t, (size_t)len)) { read_err = ERROR_NOT_ENOUGH_MEMORY; return false; }
+            if (bytes) memcpy(t.data(), buf, bytes);
             size_t z = t.find('\0');
             if (z != std::string::npos) t.resize(z);
-            tt::AU au(t.c_str());
-            *s = au.c_str() ? au.c_str() : "";
+            char *u = tt_a2u(t.c_str(), -1, tt_acp);
+            if (!u) { read_err = ERROR_NOT_ENOUGH_MEMORY; return false; }
+            size_t ulen = strlen(u);
+            if (!tt::try_str_reset_resize(*s, ulen)) { free(u); read_err = ERROR_NOT_ENOUGH_MEMORY; return false; }
+            if (ulen) memcpy(s->data(), u, ulen);
+            free(u);
         }
         return true;
     };
@@ -2246,7 +2274,7 @@ BOOL wts_set_user_config_impl(const C *srv, const C *user, DWORD cls, const C *b
     DWORD dv = 0;
     std::string sv;
     if (is_str_cls ? !read_str(&sv) : !read_dw(&dv)) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        tt_set_last_error(is_str_cls ? read_err : ERROR_INVALID_PARAMETER);
         return FALSE;
     }
     tt::ScopedLock l(wts_srv_lock);

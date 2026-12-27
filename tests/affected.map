@@ -17580,3 +17580,12 @@ tests/nw_own_sym_test.cpp            ^test_newworld_frametrace_1440\b
 src/kernel32_vm.cpp                  ^test_newworld_vm_perf_1440\b
 src/writewatch.cpp                   ^test_newworld_vm_perf_1440\b
 tests/test_newworld_vm_perf_1440.c   ^test_newworld_vm_perf_1440\b
+src/taskschd.h                       ^test_h21_s4s6_tail_1440\b
+src/taskschd_engine.cpp              ^test_h21_s4s6_tail_1440\b
+src/taskschd_model.cpp               ^test_h21_s4s6_tail_1440\b
+src/session.cpp                      ^test_h21_s4s6_tail_1440\b
+src/toolbar.cpp                      ^test_h21_s4s6_tail_1440\b
+src/wintab32.cpp                     ^test_h21_s4s6_tail_1440\b
+src/ui_satellites.cpp                ^test_h21_s4s6_tail_1440\b
+src/rasapi32.cpp                     ^test_h21_s4s6_tail_1440\b
+tests/test_h21_s4s6_tail_1440.c      ^test_h21_s4s6_tail_1440\b

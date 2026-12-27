@@ -31,7 +31,10 @@
 #include "util/endian.h"
 #include "util/guest_probe.h"
 #include "util/take_msg.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
+#include <algorithm>
+#include <limits.h>
 #include <new>
 #include <vector>
 
@@ -596,11 +599,31 @@ int tb_text_out(const std::u16string &s, void *buf, int n, bool ansi)
 
 bool add_buttons(toolbar *t, int at, int n, const BYTE *src, bool ansi)
 {
-    if (!src || n < 0 || n > 65536 || t->buttons.size() + (size_t)n > 65536) return false;
-    if (at < 0 || at > (int)t->buttons.size()) at = (int)t->buttons.size();
+    if (!src || n < 0) return false;
+    size_t old_cnt = t->buttons.size(), new_cnt = 0;
+    if (!tt::checked_add(old_cnt, (size_t)n, &new_cnt) || new_cnt > (size_t)INT_MAX) return false;
+    if (at < 0 || at > (int)old_cnt) at = (int)old_cnt;
     UINT step = t->struct_size >= offsetof(TBBUTTON_, dwData) ? t->struct_size : sizeof(TBBUTTON_);
     size_t total = 0;
-    if (!tt::checked_mul((size_t)n, (size_t)step, &total) || total > (16u << 20) || (total && !tt_mem_readable(src, total))) return false;
+    if (!tt::checked_mul((size_t)n, (size_t)step, &total) || (total && !tt_mem_readable(src, total))) return false;
+    if (new_cnt > t->buttons.capacity()) {
+        size_t max_c = std::min<size_t>((size_t)INT_MAX, t->buttons.max_size());
+        if (new_cnt > max_c) return false;
+        size_t cap = t->buttons.capacity();
+        size_t want = new_cnt;
+        if (cap) {
+            size_t doubled = cap <= max_c / 2u ? cap * 2u : max_c;
+            if (doubled > want) want = doubled;
+        }
+        size_t vec_bytes = 0;
+        if (!tt::checked_mul(want, sizeof(button), &vec_bytes) || !tt::try_alloc_probe(vec_bytes)) {
+            if (want == new_cnt || !tt::checked_mul(new_cnt, sizeof(button), &vec_bytes) ||
+                !tt::try_alloc_probe(vec_bytes))
+                return false;
+            want = new_cnt;
+        }
+        t->buttons.reserve(want);
+    }
     bool need_recalc = !t->strings.empty();
     for (int k = 0; k < n; k++) {
         TBBUTTON_ tb = {};
@@ -616,13 +639,15 @@ bool add_buttons(toolbar *t, int at, int n, const BYTE *src, bool ansi)
             b.str = -1;
         } else if (tb.iString != -1 && (ULONG_PTR)tb.iString >= 0x10000) {
             std::unique_ptr<std::u16string> txt(new (std::nothrow) std::u16string(tb_text_in((const void *)tb.iString, ansi)));
-            if (!txt) { t->buttons.erase(t->buttons.begin() + at, t->buttons.begin() + at + k); return false; }
+            if (!txt) { t->buttons.resize(old_cnt); return false; }
             b.text = std::move(txt);
             need_recalc = true;
         }
         else { b.str = tb.iString; }
-        t->buttons.insert(t->buttons.begin() + at + k, std::move(b));
+        t->buttons.push_back(std::move(b));
     }
+    if ((size_t)at < old_cnt && n > 0)
+        std::rotate(t->buttons.begin() + at, t->buttons.begin() + (ptrdiff_t)old_cnt, t->buttons.end());
     if (t->hot >= at) t->hot += n;
     if (t->tips) for (int k = 0; k < n && !t->dead && (size_t)(at + k) < t->buttons.size(); k++) tooltip_add(t, t->buttons[(size_t)(at + k)]);
     if (t->dead) return true;

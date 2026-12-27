@@ -1183,16 +1183,16 @@ static void test_hostile_values(void)
     for (int i = 0; i < 40; i++) wcscat(deep, L"</a>");
     swprintf(x, 8192, L"%ls<Data>%ls</Data>%ls", head, deep, act);
     reg(L"\\Titania\\Bad", x, TASK_CREATE, SCHED_E_MALFORMEDXML);
-    /* H4: an element with very many attributes, a surrogate as a character reference, a DTD with an internal subset */
+    /* H21-S4-31: >32 attributes are accepted (no artificial MAX_ATTRS cap); surrogate & DTD internal subset stay refused */
     wcscpy(x, head); wcscat(x, L"<Data><a");
     for (int i = 0; i < 40; i++) { WCHAR b[16]; swprintf(b, 16, L" a%d=\"1\"", i); wcscat(x, b); }
     wcscat(x, L"/></Data>"); wcscat(x, act);
-    reg(L"\\Titania\\Bad", x, TASK_CREATE, SCHED_E_MALFORMEDXML);
+    { IRegisteredTask *t = reg(L"\\Titania\\GoodAttrs", x, TASK_CREATE, S_OK); if (t) IRegisteredTask_Release(t); del(L"\\Titania\\GoodAttrs"); }
     swprintf(x, 8192, L"%ls<RegistrationInfo><Description>&#xD800;</Description></RegistrationInfo>%ls", head, act);
     reg(L"\\Titania\\Bad", x, TASK_CREATE, SCHED_E_MALFORMEDXML);
     swprintf(x, 8192, L"<!DOCTYPE Task [<!ENTITY e \"x\">]>%ls%ls", head, act);
     reg(L"\\Titania\\Bad", x, TASK_CREATE, SCHED_E_MALFORMEDXML);
-    /* H4: more than 1 MiB */
+    /* H21-S4-31: >1 MiB task XML is accepted (no artificial MAX_TASK_FILE cap) */
     size_t big = 1100000;
     WCHAR *h = (WCHAR *)malloc((big + 4096) * sizeof(WCHAR));
     swprintf(h, 4096, L"%ls<RegistrationInfo><Description>", head);
@@ -1200,7 +1200,7 @@ static void test_hostile_values(void)
     for (size_t i = 0; i < big; i++) h[at + i] = L'x';
     h[at + big] = 0;
     wcscat(h, L"</Description></RegistrationInfo>"); wcscat(h, act);
-    reg(L"\\Titania\\Bad", h, TASK_CREATE, SCHED_E_MALFORMEDXML);
+    { IRegisteredTask *t = reg(L"\\Titania\\GoodBig", h, TASK_CREATE, S_OK); if (t) IRegisteredTask_Release(t); del(L"\\Titania\\GoodBig"); }
     free(h);
     /* M6: values */
     static const WCHAR *const bad[] = {
@@ -1552,10 +1552,11 @@ static void test_hostile_store(void)
         if (fc) { HR(ITaskFolderCollection_get_Count(fc, &c), S_OK); CHECK(c == 0); ITaskFolderCollection_Release(fc); }
         c = -1;
         HR(ITaskFolder_GetTasks(ev, TASK_ENUM_HIDDEN, &tc), S_OK);
-        if (tc) { HR(IRegisteredTaskCollection_get_Count(tc, &c), S_OK); CHECK(c == 0); IRegisteredTaskCollection_Release(tc); }
+        if (tc) { HR(IRegisteredTaskCollection_get_Count(tc, &c), S_OK); CHECK(c == 1); IRegisteredTaskCollection_Release(tc); }
         ITaskFolder_Release(ev);
     }
-    static const WCHAR *const none[] = { L"\\Evil\\Linked", L"\\Evil\\Root", L"\\Evil\\Loop\\Linked", L"\\Evil\\Bomb", L"\\Evil\\Huge", L"\\Evil\\NoNs" };
+    CHECK(task_exists(L"\\Evil\\Huge"));
+    static const WCHAR *const none[] = { L"\\Evil\\Linked", L"\\Evil\\Root", L"\\Evil\\Loop\\Linked", L"\\Evil\\Bomb", L"\\Evil\\NoNs" };
     for (size_t i = 0; i < sizeof none / sizeof none[0]; i++) if (task_exists(none[i])) printf("FAIL %ls is a task\n", none[i]), fails++;
     CHECK(run_io(L"schtasks /Query", NULL, got, sizeof got) == 0);
     CHECK(!strstr(got, "Linked"));

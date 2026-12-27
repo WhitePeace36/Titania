@@ -27,6 +27,7 @@
 #include "util/random.h"
 #include "util/sid.h"
 #include "util/time64.h"
+#include "util/try_alloc.h"
 #include "util/win_id.h"
 #include "util/wipe.h"
 #include <dirent.h>
@@ -134,8 +135,11 @@ bool read_line(int fd, std::string *out, int timeout_ms)
         do n = read(fd, &c, 1); while (n < 0 && errno == EINTR);
         if (n <= 0) return false;
         if (c == '\n') return true;
+        if (out->size() == out->capacity()) {
+            size_t grow = out->capacity() ? out->capacity() * 2 : 256;
+            if (!tt::try_str_reserve(*out, grow)) return false;
+        }
         *out += c;
-        if (out->size() > 65536) return false;
     }
 }
 bool write_all(int fd, const std::string &s)
@@ -274,14 +278,51 @@ std::string expand(const std::string &s)
     e(w.c_str(), b.data(), n + 1);
     return u8(b.data());
 }
-/* $(Arg0) ... $(Arg31): the parameters Run was given (single forward pass, output capped to prevent OOM amplification) */
-std::string substitute(const std::string &s, const std::vector<std::string> &args)
+/* $(Arg0) ... $(Arg31): single forward pass into fallible TryBuf. Enforces Win11's explicit
+ * CreateProcessW UNICODE_STRING command-line limit (32766 WCHARs, src/spawn.cpp) without silent truncation. */
+enum class SubRes { Ok, TooLong, Oom };
+static inline size_t utf8_u16_step(unsigned char c)
 {
-    constexpr size_t MAX_SUB_OUT = 128 * 1024;
-    std::string out;
-    out.reserve(s.size() < MAX_SUB_OUT ? s.size() : MAX_SUB_OUT);
+    if ((c & 0xC0u) == 0x80u) return 0;   /* UTF-8 continuation byte */
+    return (c & 0xF8u) == 0xF0u ? 2u : 1u; /* 4-byte lead => surrogate pair */
+}
+SubRes substitute(const std::string &s, const std::vector<std::string> &args,
+                  std::string *res, bool trim_trailing_ws, size_t max_u16, size_t *u16_out)
+{
+    res->clear();
+    tt::TryBuf out, pending_ws;
+    size_t out_u16 = 0, ws_u16 = 0;
+    bool ws_overflow = false;
+    auto push_bytes = [&](const char *p, size_t len) -> SubRes {
+        for (size_t k = 0; k < len; k++) {
+            unsigned char c = (unsigned char)p[k];
+            if (trim_trailing_ws && isspace(c)) {
+                if (!ws_overflow) {
+                    if (out_u16 + ws_u16 + 1u > max_u16) ws_overflow = true;
+                    else {
+                        if (!pending_ws.append(&c, 1)) return SubRes::Oom;
+                        ws_u16++;
+                    }
+                }
+                continue;
+            }
+            if (ws_overflow) return SubRes::TooLong;
+            if (pending_ws.size()) {
+                if (out_u16 + ws_u16 > max_u16) return SubRes::TooLong;
+                if (!out.append(pending_ws.data(), pending_ws.size())) return SubRes::Oom;
+                out_u16 += ws_u16;
+                pending_ws.drop_front(pending_ws.size());
+                ws_u16 = 0;
+            }
+            size_t step = utf8_u16_step(c);
+            if (out_u16 + step > max_u16) return SubRes::TooLong;
+            if (!out.append(&c, 1)) return SubRes::Oom;
+            out_u16 += step;
+        }
+        return SubRes::Ok;
+    };
     size_t i = 0, n = s.size();
-    while (i < n && out.size() < MAX_SUB_OUT) {
+    while (i < n) {
         if (s[i] == '$' && i + 6 < n && !s.compare(i, 5, "$(Arg")) {
             size_t j = i + 5;
             if (j < n && s[j] >= '0' && s[j] <= '9') {
@@ -293,18 +334,21 @@ std::string substitute(const std::string &s, const std::vector<std::string> &arg
                 }
                 if (k < n && s[k] == ')' && idx < 32) {
                     if (idx < args.size()) {
-                        size_t rem = MAX_SUB_OUT - out.size();
-                        size_t take = args[idx].size() < rem ? args[idx].size() : rem;
-                        out.append(args[idx], 0, take);
+                        SubRes sr = push_bytes(args[idx].data(), args[idx].size());
+                        if (sr != SubRes::Ok) return sr;
                     }
                     i = k + 1;
                     continue;
                 }
             }
         }
-        out += s[i++];
+        SubRes sr = push_bytes(&s[i++], 1);
+        if (sr != SubRes::Ok) return sr;
     }
-    return out;
+    if (!tt::try_str_reset_resize(*res, out.size())) return SubRes::Oom;
+    if (out.size()) memcpy(res->data(), out.data(), out.size());
+    if (u16_out) *u16_out = out_u16;
+    return SubRes::Ok;
 }
 void close_handle(HANDLE h) { if (h) fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(h); }
 bool is_local_domain(const std::string &dom)
@@ -380,18 +424,35 @@ bool start_action(Inst *in)
             continue;
         }
         /* as Windows: the definition's environment variables first, then the parameters of Run ($(Arg0)..) as given */
-        std::string cmd = substitute(expand(text(a, "Command")), in->args);
-        while (!cmd.empty() && isspace((unsigned char)cmd.back())) cmd.pop_back();
+        constexpr size_t kWinCmdMaxWchars = 32766u;   /* Win11 CreateProcessW UNICODE_STRING limit (src/spawn.cpp) */
+        std::string cmd, args;
+        size_t cmd_u16 = 0, args_u16 = 0;
+        SubRes csr = substitute(expand(text(a, "Command")), in->args, &cmd, true, kWinCmdMaxWchars, &cmd_u16);
+        if (csr != SubRes::Ok) {
+            in->result = csr == SubRes::Oom ? E_OUTOFMEMORY : TS_HR_WIN32(206 /* ERROR_FILENAME_EXCED_RANGE */);
+            return false;
+        }
         std::string line = cmd.size() && cmd[0] == '"' ? cmd : "\"" + cmd + "\"";
+        size_t line_u16 = cmd_u16 + (cmd.size() && cmd[0] == '"' ? 0u : 2u);
+        if (line_u16 > kWinCmdMaxWchars) {
+            in->result = TS_HR_WIN32(206 /* ERROR_FILENAME_EXCED_RANGE */);
+            return false;
+        }
         /* environment variables in Arguments too, as in Command and WorkingDirectory: those of the definition, expanded at
          * run time in the scheduler's (the task user's) environment; the parameters of Run go in as given (same order) */
-        std::string args = substitute(expand(text(a, "Arguments")), in->args);
+        SubRes asr = substitute(expand(text(a, "Arguments")), in->args, &args, false, kWinCmdMaxWchars, &args_u16);
+        if (asr != SubRes::Ok || (!args.empty() && line_u16 + 1u + args_u16 > kWinCmdMaxWchars)) {
+            in->result = asr == SubRes::Oom ? E_OUTOFMEMORY : TS_HR_WIN32(206 /* ERROR_FILENAME_EXCED_RANGE */);
+            return false;
+        }
         if (!args.empty()) line += " " + args;
         std::string dir = expand(text(a, "WorkingDirectory"));
         if (dir.size() > 1 && dir[0] == '"' && dir.back() == '"') dir = dir.substr(1, dir.size() - 2);
         if (dir.empty()) dir = expand("%windir%\\system32");   /* Windows' default (M2: was the scheduler's, whoever started it) */
-        tt::U16 wl(line.c_str()), wd(dir.c_str());
-        std::vector<WCHAR> cl(wl.c_str(), wl.c_str() + tt_wcslen(wl.c_str()) + 1);
+        WCHAR *cl_raw = tt_u2w(line.c_str(), -1);
+        if (!cl_raw) { in->result = E_OUTOFMEMORY; return false; }
+        std::unique_ptr<WCHAR, decltype(&free)> cl_guard(cl_raw, free);
+        tt::U16 wd(dir.c_str());
         STARTUPINFOW_ si = {}; si.cb = sizeof si;
         PROCINFO_ pi = {};
         /* the principal in Titania's elevation model (src/security.cpp). H2/H3: the elevated token only for a task a full
@@ -431,9 +492,9 @@ bool start_action(Inst *in)
         typedef BOOL (WINAPI *cp_t)(const WCHAR *, WCHAR *, void *, void *, BOOL, DWORD, void *, const WCHAR *, void *, void *);
         typedef BOOL (WINAPI *cpau_t)(HANDLE, const WCHAR *, WCHAR *, void *, void *, BOOL, DWORD, void *, const WCHAR *, void *, void *);
         BOOL ok = svc_tok
-            ? fn<cpau_t>("advapi32", "CreateProcessAsUserW")(svc_tok, nullptr, cl.data(), nullptr, nullptr, FALSE, cflags, nullptr,
+            ? fn<cpau_t>("advapi32", "CreateProcessAsUserW")(svc_tok, nullptr, cl_raw, nullptr, nullptr, FALSE, cflags, nullptr,
                                                              dir.empty() ? nullptr : wd.c_str(), &si, &pi)
-            : fn<cp_t>("kernel32", "CreateProcessW")(nullptr, cl.data(), nullptr, nullptr, FALSE, cflags, nullptr,
+            : fn<cp_t>("kernel32", "CreateProcessW")(nullptr, cl_raw, nullptr, nullptr, FALSE, cflags, nullptr,
                                                      dir.empty() ? nullptr : wd.c_str(), &si, &pi);
         close_handle(svc_tok);
         tt_spawn_elevate = tt_spawn_deelevate = false;
@@ -2459,17 +2520,19 @@ int sch_create(std::map<std::string, std::string> &o)
     Node *t = nullptr;
     if (o.count("/xml")) {
         char *u = tt_win_to_unix(o["/xml"].c_str());
-        int fd = -1;
-        if (u) do { fd = open(u, O_RDONLY | O_CLOEXEC | O_NONBLOCK); } while (fd < 0 && errno == EINTR);
+        if (!u) return fail("The system cannot find the file specified.", TS_HR_WIN32(2));
+        std::vector<uint8_t> b;
+        bool rd_ok = tt_read_regular_file(u, b, SIZE_MAX, false);
+        int rerr = errno;
         free(u);
-        struct stat st;
-        if (fd < 0) return fail("The system cannot find the file specified.", TS_HR_WIN32(2));
-        if (fstat(fd, &st) || !S_ISREG(st.st_mode) || (size_t)st.st_size > MAX_TASK_FILE) { close(fd); return fail_hr(SCHED_E_MALFORMEDXML); }   /* H4 */
-        std::vector<uint8_t> b; uint8_t buf[2048]; ssize_t n = 0;
-        while (b.size() <= MAX_TASK_FILE && (n = tt_read_some_fd(fd, buf, sizeof buf)) > 0) b.insert(b.end(), buf, buf + n);
-        close(fd);
-        if (n < 0) return fail_hr(SCHED_E_MALFORMEDXML);
-        if (HRESULT hr = parse_task(utf16_file_to_utf8(b), &t)) return fail_hr(hr);
+        if (!rd_ok) {
+            if (rerr == ENOENT || rerr == ENOTDIR) return fail("The system cannot find the file specified.", TS_HR_WIN32(2));
+            if (rerr == ENOMEM) return fail("Out of memory.", E_OUTOFMEMORY);
+            return fail_hr(SCHED_E_MALFORMEDXML);
+        }
+        std::string xml;
+        if (!utf16_file_to_utf8(b, &xml)) return fail("Out of memory.", E_OUTOFMEMORY);
+        if (HRESULT hr = parse_task(xml, &t)) return fail_hr(hr);
         if (is_grp) {
             Node *pr = find(t, "Principals/Principal", true);
             if (!attr(pr, "id")) set_attr(pr, "id", "Author");
