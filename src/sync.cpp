@@ -5325,12 +5325,14 @@ static TT_TRACE_NI WINAPI HANDLE tt_CreateWaitableTimerExA(void *sa, LPCSTR name
 }
 
 /* due: 100 ns units, negative = relative, positive = absolute UTC FILETIME; period in ms */
-static WINAPI BOOL tt_SetWaitableTimer(HANDLE h, const LONGLONG *due, LONG period, void *cb, void *arg, BOOL resume)
+static BOOL set_waitable_timer_impl(HANDLE h, const LONGLONG *due, LONG period, void *cb, void *arg, BOOL resume, bool has_wc)
 {
     tt::Ref o = tt::handle(h, TT_OBJ_TIMER);
     if (!o) { tt_set_last_nt_error((NTSTATUS)0xC0000008); return FALSE; }
     if (!handle_has_right(h, 0x2u /* TIMER_MODIFY_STATE */)) { tt_set_last_nt_error((NTSTATUS)0xC0000022); return FALSE; }
     if (!due || period < 0) { tt_set_last_nt_error((NTSTATUS)0xC000000D); return FALSE; }
+    /* Win11 26100: high-res IRTimer rejects APC completion routines and resume/wake contexts. */
+    if (o->u.timer.is_ir_timer && (cb || resume || has_wc)) { tt_set_last_nt_error((NTSTATUS)0xC000000D); return FALSE; }
     /* saturating (bug, audit2 9.10: `now + (-*due) * 100` negated INT64_MIN and wrapped for due times past ~29 years
      * or a FILETIME past ~2630, so "never" fired at once); INT64_MAX: never due */
     uint32_t seq = tt_clock_set_seq();
@@ -5377,6 +5379,8 @@ static WINAPI BOOL tt_SetWaitableTimer(HANDLE h, const LONGLONG *due, LONG perio
     tt_set_last_error(resume ? ERROR_NOT_SUPPORTED : 0);   /* Windows reports ERROR_SUCCESS; no wake from suspend: still TRUE */
     return TRUE;
 }
+static WINAPI BOOL tt_SetWaitableTimer(HANDLE h, const LONGLONG *due, LONG period, void *cb, void *arg, BOOL resume)
+{ return set_waitable_timer_impl(h, due, period, cb, arg, resume, false); }
 static WINAPI BOOL tt_SetWaitableTimerEx(HANDLE h, const LONGLONG *due, LONG period, void *cb, void *arg, void *wc, ULONG delay)
 {
     (void)delay;
@@ -5389,7 +5393,7 @@ static WINAPI BOOL tt_SetWaitableTimerEx(HANDLE h, const LONGLONG *due, LONG per
         /* POWER_REQUEST_CONTEXT_VERSION == 0; valid flags are SIMPLE_STRING (1) or DETAILED_STRING (2). */
         if (ver != 0 || (fl != 1u && fl != 2u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     }
-    return tt_SetWaitableTimer(h, due, period, cb, arg, FALSE);
+    return set_waitable_timer_impl(h, due, period, cb, arg, FALSE, wc != NULL);
 }
 /* disarms it and takes back a due routine that has not run; the signaled state stays as it is. The state NtCancelTimer
  * reports: signaled, but not for a running periodic timer with a routine, whatever it had expired (sweep114
@@ -5430,6 +5434,7 @@ static WINAPI TT_NOSP BOOL tt_CancelWaitableTimer(HANDLE h)
 /* ---- Timer2 / IRTimer helpers (ntdll_obj.cpp) ---- */
 static HANDLE timer2_create(void *sa, bool manual, LPCWSTR name, DWORD access, bool high_res)
 {
+    if (high_res && name && *name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     tt_object *o = tt_object_new(TT_OBJ_TIMER);
     if (!o) { tt_set_last_nt_error((NTSTATUS)0xC0000017); return NULL; }   /* STATUS_NO_MEMORY */
     o->u.timer.st.manual = manual;
@@ -5833,7 +5838,8 @@ static WINAPI TT_NOSP BOOL tt_InitializeCriticalSectionAndSpinCount(CRITICAL_SEC
     TT_LEAF();
     if (!cs) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     memset(cs, 0, sizeof *cs); cs->LockCount = -1; cs->DebugInfo = (void *)(LONG_PTR)-1;
-    cs->SpinCount = spin ? (spin & 0x00FFFFFF) : 4000;
+    DWORD low = spin & 0x00FFFFFFu;
+    cs->SpinCount = low ? low : 0x020007D0u;   /* Win11 26100: 2000 | RTL_CRITICAL_SECTION_FLAG_DYNAMIC_SPIN */
     return TRUE;
 }
 /* RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO: a real RTL_CRITICAL_SECTION_DEBUG block (Wine's DLLs name
@@ -5850,7 +5856,7 @@ static WINAPI TT_NOSP BOOL tt_InitializeCriticalSectionEx(CRITICAL_SECTION *cs, 
 {
     /* the spin count's high byte holds the RTL_CRITICAL_SECTION_FLAG_* bits: Ex takes them only in flags (Win11 26100) */
     if (!cs || (spin & 0xFF000000u) || (flags & 0xE0000000u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    tt_InitializeCriticalSectionAndSpinCount(cs, spin ? spin : 4000);
+    tt_InitializeCriticalSectionAndSpinCount(cs, spin);
     if (flags & 0x10000000) TT_COLD_CALL(cs_debug_info_slow, cs, 0);   /* tt_heap_alloc: a SysV call would save xmm6-15 on every call (H9A-12) */
     return TRUE;
 }
@@ -6839,7 +6845,7 @@ static WINAPI TT_NOSP BOOL tt_SleepConditionVariableSRW(CONDITION_VARIABLE *cv, 
         ts.tv_nsec = (long)(ms % 1000) * 1000000L;
         prel = &ts;
     }
-    if (cv_sleep_slow(cv, l, kind, prel)) return TRUE;
+    if (cv_sleep_slow(cv, l, kind, prel)) { tt_set_last_error(0); return TRUE; }
     tt_set_last_error(ERROR_TIMEOUT);
     return FALSE;
 }
@@ -6852,7 +6858,7 @@ static WINAPI TT_NOSP BOOL tt_SleepConditionVariableCS(CONDITION_VARIABLE *cv, C
         ts.tv_nsec = (long)(ms % 1000) * 1000000L;
         prel = &ts;
     }
-    if (cv_sleep_slow(cv, cs, CV_CS, prel)) return TRUE;
+    if (cv_sleep_slow(cv, cs, CV_CS, prel)) { tt_set_last_error(0); return TRUE; }
     tt_set_last_error(ERROR_TIMEOUT);
     return FALSE;
 }

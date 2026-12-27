@@ -259,10 +259,16 @@ static void test_orders(void)
         /* its last handle is closed during the wait */
         HANDLE t2 = timer(manual, high); set(t2, 20, 0); a = W(.h = { t2 }); th = start(&a); CloseHandle(t2); ended(th, &a, 0, what);
 
-        /* with a routine: it runs on this thread, and the wait ends too */
+        /* with a routine: regular timers run it on this thread; high-res IRTimer rejects APC routines
+         * (Win11 26100 sweep121_win26100_{x64,x86}.tsv S121-OSS-16: apc=0/87). */
         LARGE_INTEGER due = { .QuadPart = -50000 }; routines = 0;
-        CHECK(SetWaitableTimer(t, &due, 0, routine, NULL, FALSE), "routine");
-        CHECK(WaitForSingleObject(t, LONG_MS) == WAIT_OBJECT_0 && routines == 0 && SleepEx(0, TRUE) == WAIT_IO_COMPLETION && routines == 1, "%s: %ld routines", what, routines);
+        if (high) {
+            SetLastError(0);
+            CHECK(!SetWaitableTimer(t, &due, 0, routine, NULL, FALSE) && GetLastError() == ERROR_INVALID_PARAMETER, "%s: routine rejected", what);
+        } else {
+            CHECK(SetWaitableTimer(t, &due, 0, routine, NULL, FALSE), "routine");
+            CHECK(WaitForSingleObject(t, LONG_MS) == WAIT_OBJECT_0 && routines == 0 && SleepEx(0, TRUE) == WAIT_IO_COMPLETION && routines == 1, "%s: %ld routines", what, routines);
+        }
         CloseHandle(t); CloseHandle(ev);
     }
 }

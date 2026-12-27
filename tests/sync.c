@@ -2740,11 +2740,11 @@ static void test_topic365_pacing_qpc_locks(void)
         CHECK(qpc_back == 0 && tick_back == 0);
     }
 
-    /* 3. InitializeCriticalSectionAndSpinCount(cs, 0) defaults to Win10 spin count (4000) */
+    /* 3. InitializeCriticalSectionAndSpinCount(cs, 0) defaults to Win11 26100 spin count (0x020007D0: 2000 | DYNAMIC_SPIN; sweep121_win26100_{x64,x86}.tsv S121-LC-40) */
     {
         CRITICAL_SECTION cs;
         CHECK(InitializeCriticalSectionAndSpinCount(&cs, 0));
-        CHECK((cs.SpinCount & 0x00FFFFFF) == 4000);
+        CHECK(cs.SpinCount == 0x020007D0u);
         EnterCriticalSection(&cs);
         LeaveCriticalSection(&cs);
         DeleteCriticalSection(&cs);

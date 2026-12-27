@@ -22,7 +22,7 @@ static void test_getnameinfo(void)
     ret = getnameinfo( (struct sockaddr *)&addr6, sizeof(addr6), host, sizeof(host), NULL, 0, NI_NUMERICHOST );
     ok( !ret && !strcmp( host, "::1" ), "got %d, %s\n", ret, host );
     ret = getnameinfo( (struct sockaddr *)&addr, sizeof(addr), NULL, 0, NULL, 0, 0 );
-    ok( ret == EAI_NONAME, "got %d\n", ret );
+    ok( !ret, "got %d\n", ret );
     ret = getnameinfo( NULL, sizeof(addr), host, sizeof(host), NULL, 0, NI_NUMERICHOST );
     ok( ret == WSAEFAULT, "got %d\n", ret );
     ret = getnameinfo( (struct sockaddr *)&addr, 4, host, sizeof(host), NULL, 0, NI_NUMERICHOST );

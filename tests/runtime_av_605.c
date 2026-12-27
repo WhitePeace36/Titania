@@ -353,7 +353,7 @@ static void test_ws2_32_names(void)
     r = getnameinfo((struct sockaddr *)&sin, 4, host, sizeof(host), NULL, 0, NI_NUMERICHOST);
     CHECK(r == WSAEFAULT, "getnameinfo(short) got=%d", r);
     r = getnameinfo((struct sockaddr *)&sin, sizeof(sin), NULL, 0, NULL, 0, 0);
-    CHECK(r == EAI_NONAME, "getnameinfo(no out) got=%d", r);
+    CHECK(r == 0, "getnameinfo(no out) got=%d", r);
 
     WSACleanup();
 }

@@ -588,19 +588,17 @@ WINAPI int tt_ws2::tt_getnameinfo(const void *sa, int salen, char *host, DWORD h
         (af == 23 /* AF_INET6 */ && salen < (int)sizeof(sockaddr_in6))) {
         set_wsa(WSAEFAULT); return WSAEFAULT;
     }
-    if ((!host || !hl) && (!serv || !sl)) {
-        set_wsa(WSAHOST_NOT_FOUND); return WSAHOST_NOT_FOUND;
-    }
     if ((host && hl && !user_writable(host, hl)) || (serv && sl && !user_writable(serv, sl))) {
         set_wsa(WSAEFAULT); return WSAEFAULT;
     }
     sockaddr_storage ss; socklen_t n = addr_in(sa, salen, &ss);
     if (!n) { set_wsa(WSAEAFNOSUPPORT); return WSAEAFNOSUPPORT; }
+    bool want_h = host && hl, want_s = serv && sl;
+    if (!want_h && !want_s) { set_wsa(0); return 0; }
     int f = 0;
     if (flags & 0x01) f |= NI_NOFQDN; if (flags & 0x02) f |= NI_NUMERICHOST; if (flags & 0x04) f |= NI_NAMEREQD;
     if (flags & 0x10) f |= NI_DGRAM;
     f |= NI_NUMERICSERV;
-    bool want_h = host && hl, want_s = serv && sl;
     bool db_serv = want_s && !(flags & 0x08);   /* a service name comes from Windows' services database below, not the host's */
     char h[NI_MAXHOST], sv[NI_MAXSERV];
     if (want_h || !db_serv)

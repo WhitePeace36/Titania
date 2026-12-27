@@ -1292,8 +1292,9 @@ static __attribute__((noinline, cold)) void trace_data(const char *what, SOCKET 
 static inline __attribute__((always_inline)) int send_work(SOCKET h, const char *b, int len, int flags, const bool traced)
 {
     sref r; if (!r.get(h)) return SOCKET_ERROR;
+    if (len < 0) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     if (__atomic_load_n(&r.s->wr_shut, __ATOMIC_ACQUIRE)) { set_wsa(WSAESHUTDOWN); return SOCKET_ERROR; }
-    iovec v = { (void *)b, (size_t)(len > 0 ? len : 0) };
+    iovec v = { (void *)b, (size_t)len };
     ssize_t k = do_sendmsg(r, &v, 1, nullptr, 0, flags);
     if (traced) {
         static unsigned send_n[64];
@@ -1353,10 +1354,11 @@ WINAPI int tt_ws2::tt_recv(SOCKET h, char *b, int len, int flags)
 static WINAPI int tt_sendto(SOCKET h, const char *b, int len, int flags, const void *a, int alen)
 {
     sref r; if (!r.get(h)) return SOCKET_ERROR;
+    if (len < 0) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     if (__atomic_load_n(&r.s->wr_shut, __ATOMIC_ACQUIRE)) { set_wsa(WSAESHUTDOWN); return SOCKET_ERROR; }
     sockaddr_storage ss; socklen_t n = 0;
     if (a && alen) { n = addr_in(a, alen, &ss); if (!n) return fault(); }
-    iovec v = { (void *)b, (size_t)(len > 0 ? len : 0) };
+    iovec v = { (void *)b, (size_t)len };
     ssize_t k = do_sendmsg(r, &v, 1, n ? (sockaddr *)&ss : nullptr, n, flags);
     return k < 0 ? fail() : wsa_ok((int)k);
 }
@@ -1365,9 +1367,17 @@ static WINAPI int tt_recvfrom(SOCKET h, char *b, int len, int flags, void *a, in
 {
     sref r; if (!r.get(h)) return SOCKET_ERROR;
     if (!from_ok(r.s, a, alen)) return SOCKET_ERROR;
+    if (len < 0) {
+        pthread_mutex_lock(&r.s->m);
+        bool async_sel = r.s->hwnd != nullptr;
+        pthread_mutex_unlock(&r.s->m);
+        if (async_sel) reenable(r.s, WS_FD_READ, true);
+        set_wsa(WSAEFAULT);
+        return SOCKET_ERROR;
+    }
     if (int e = recv_refused(r.s, r.fd, h)) { set_wsa(e); return SOCKET_ERROR; }
     if (r.s->type == SOCK_STREAM) a = nullptr, alen = nullptr;   /* ignored, left untouched */
-    size_t got = 0, want = len > 0 ? (size_t)len : 0;
+    size_t got = 0, want = (size_t)len;
     sockaddr_storage ss;
     msghdr m = {};
     bool late = false;
@@ -2284,6 +2294,9 @@ WINAPI int tt_ws2::tt_ioctlsocket(SOCKET h, LONG cmd, ULONG *arg)
         set_wsa(0);
         return 0;
     case FIONREAD_W: {
+        if (r.s->type == SOCK_STREAM && __atomic_load_n(&r.s->state, __ATOMIC_ACQUIRE) == ST_LISTENING) {
+            *arg = 0; set_wsa(0); return 0;
+        }
         int n = 0, rb = 0, extra = 0, ghosts = 0;
         bool urg_at_zero = false;
         if (r.s->type == SOCK_STREAM && (__atomic_load_n(&r.s->oob_used, __ATOMIC_RELAXED) || __atomic_load_n(&r.s->oob_q_len, __ATOMIC_ACQUIRE))) {
@@ -2389,7 +2402,11 @@ WINAPI int tt_ws2::tt_ioctlsocket(SOCKET h, LONG cmd, ULONG *arg)
                     r.s->udp_peek_single_len = (pkts == 1 && sum > 0 && !next_maybe_empty) ? (size_t)sum : 0;
                 }
             }
-        } else if (ioctl(r.fd, FIONREAD, &n)) return fail();
+        } else if (ioctl(r.fd, FIONREAD, &n)) {
+            int e = errno, acc = 0; socklen_t al = sizeof acc;
+            if (e == EINVAL && r.s->type == SOCK_STREAM && !getsockopt(r.fd, SOL_SOCKET, SO_ACCEPTCONN, &acc, &al) && acc) n = 0;
+            else { errno = e; return fail(); }
+        }
         if (n == 0 && urg_at_zero) {
             /* Linux SIOCINQ returns urg_seq - copied_seq (= 0) while TCP_URG_READ sits at offset 0
              * even when normal bytes follow it; peek to report those readable normal bytes. */
