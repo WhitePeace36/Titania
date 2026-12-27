@@ -3282,7 +3282,8 @@ int main(void)
                 BYTE *tb = pg + 0x1000 - cut[i];
                 void *tv = (void *)1; UINT tl = 99;
                 SetLastError(0xdeadbeef);
-                CHECK(cut[i] < raw_len && !GetFileVersionInfoW(self, 0, cut[i], tb) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && *(WORD *)tb <= cut[i]);
+                CHECK(cut[i] < raw_len && !GetFileVersionInfoW(self, 0, cut[i], tb) &&
+                      GetLastError() == (cut[i] < 92 ? ERROR_INSUFFICIENT_BUFFER : ERROR_INVALID_DATA) && *(WORD *)tb <= cut[i]);
                 CHECK(!VerQueryValueW(tb, L"\\StringFileInfo\\040904b0\\ProductName", &tv, &tl) && tv == (void *)1 && !tl);
                 if (VerQueryValueW(tb, L"\\", &tv, &tl)) CHECK((BYTE *)tv >= tb && (BYTE *)tv + tl <= pg + 0x1000);
             }

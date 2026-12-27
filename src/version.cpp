@@ -711,8 +711,8 @@ static BOOL version_info(LPCWSTR file, DWORD n, void *data, const tt_version3 *t
     uint16_t total = 0;
     if (n >= 2) memcpy(&total, data, 2);
     if (total > copied) { total = (uint16_t)copied; memcpy(data, &total, 2); }
-    /* Windows 26100 (oracle p13.res.ver.info_len64): a buffer smaller than the block fails */
-    if (n < raw) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    /* Windows 26100 (sweep123 NFP-49): n < 92 -> ERROR_INSUFFICIENT_BUFFER (122, above); 92 <= n < raw -> ERROR_INVALID_DATA (13) */
+    if (n < raw) { tt_set_last_error(13 /* ERROR_INVALID_DATA */); return FALSE; }
     if (n < raw * 2 + 4) return TRUE;
     memcpy((uint8_t *)data + raw, "FE2X", 4);
     return TRUE;

@@ -6958,6 +6958,7 @@ static WINAPI BOOL tt_GetNamedPipeInfo(HANDLE h, DWORD *flags, DWORD *out_size, 
     if (max_inst) *max_inst = p && p->n ? std::min<DWORD>(p->n->pg->max_inst, 255) : 1;
     return TRUE;
 }
+int tt_pipe_client_imp_level(tt_object *o, void **tok_out);
 static BOOL handle_state(HANDLE h, DWORD *state, DWORD *cur, DWORD *max_coll, DWORD *timeout, bool want_user, std::string *user)
 {
     if (!state && !cur && !max_coll && !timeout && !want_user) return TRUE;   /* Win11: all-NULL outputs perform no query */
@@ -6966,16 +6967,24 @@ static BOOL handle_state(HANDLE h, DWORD *state, DWORD *cur, DWORD *max_coll, DW
     tt_pipe *p = ref->u.file.pipe;
     if (p && p->dir) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!p && !anon_pipe(ref.get())) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    /* the collection count and timeout exist only for the client end of a remote pipe; the user
-     * name only for a server end */
-    if (max_coll || timeout || (want_user && !(p && p->server))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    /* the collection count and timeout exist only for the client end of a remote pipe */
+    if (max_coll || timeout) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (state) *state = p ? (p->read_mode | (p->nowait ? 1 : 0)) : anon_nowait(ref.get());
     if (cur) {
         DWORD live = 1;
         if (p && p->n) { guard(p->n); live = (DWORD)live_count(p->n); unguard(p->n); }
         *cur = live;
     }
-    if (want_user) *user = tt_user_name();   /* the client is this user */
+    if (want_user) {
+        /* Win11 queries state/cur before FSCTL_PIPE_IMPERSONATE: client -> ERROR_INVALID_FUNCTION (1),
+         * server without client read/static SQOS -> ERROR_CANNOT_IMPERSONATE (1368). */
+        if (!(p && p->server)) { tt_set_last_error(ERROR_INVALID_FUNCTION_); return FALSE; }
+        if (tt_pipe_client_imp_level(ref.get(), nullptr) < 0) {
+            tt_set_last_error(1368 /* ERROR_CANNOT_IMPERSONATE */);
+            return FALSE;
+        }
+        *user = tt_user_name();   /* the client is this user */
+    }
     return TRUE;
 }
 static WINAPI BOOL tt_GetNamedPipeHandleStateW(HANDLE h, DWORD *state, DWORD *cur, DWORD *max_coll, DWORD *timeout, WCHAR *user, DWORD user_len)

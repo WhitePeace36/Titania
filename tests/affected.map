@@ -16852,3 +16852,10 @@ src/mfplat.cpp                     ^test_s123_w6_mf_path_1440\b
 src/metafile.cpp                   ^test_s123_w6_mf_path_1440\b
 src/clipboard.cpp                  ^test_s123_w6_mf_path_1440\b
 tests/test_s123_w6_mf_path_1440.c  ^test_s123_w6_mf_path_1440\b
+# Sweep-123 Wave 3 (S123-NFP-16/34/44/45/46/49 pipe/kernel32_ext/formatmsg/version/loader_api Win11 26100 parity)
+src/pipe.cpp                         ^test_s123_w3_pipe_k32_1440\b
+src/kernel32_ext.cpp                 ^test_s123_w3_pipe_k32_1440\b
+src/formatmsg.cpp                    ^test_s123_w3_pipe_k32_1440\b
+src/version.cpp                      ^test_s123_w3_pipe_k32_1440\b
+src/loader_api.cpp                   ^test_s123_w3_pipe_k32_1440\b
+tests/test_s123_w3_pipe_k32_1440.c   ^test_s123_w3_pipe_k32_1440\b

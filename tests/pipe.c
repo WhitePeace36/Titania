@@ -854,9 +854,12 @@ static void test_states(void)
     DWORD coll = 0, to = 0; WCHAR user[64];
     SetLastError(0);
     CHECK(!GetNamedPipeHandleStateW(s, &state, NULL, &coll, &to, NULL, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0);
+    CHECK(!GetNamedPipeHandleStateW(s, NULL, NULL, NULL, NULL, user, 64) && GetLastError() == ERROR_CANNOT_IMPERSONATE);
+    CHECK(WriteFile(c, "u", 1, &n, NULL) && ReadFile(s, b, 1, &n, NULL) && n == 1);
     CHECK(GetNamedPipeHandleStateW(s, NULL, NULL, NULL, NULL, user, 64) && user[0]);
     SetLastError(0);
-    CHECK(!GetNamedPipeHandleStateW(c, NULL, NULL, NULL, NULL, user, 64) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(!GetNamedPipeHandleStateW(c, NULL, NULL, NULL, NULL, user, 64) && GetLastError() == ERROR_INVALID_FUNCTION);
     CloseHandle(c); CloseHandle(s);
 }
 

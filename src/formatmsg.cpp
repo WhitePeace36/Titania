@@ -679,6 +679,7 @@ bool format(const std::u16string &msg, DWORD flags, args_t *a, bool narrow, std:
             em.hard(u"\r\n"); p += 2; continue;
         }
         if (d == u'r') { em.hard(u"\r"); p += 2; continue; }
+        if (d == u'b') { em.ch(u' ', false); p += 2; continue; }
         if (d == u't') {
             if (em.width && ((em.line.size() + 8u) & ~7u) >= em.width) em.hard(u"\r\n");
             else em.ch(u'\t');

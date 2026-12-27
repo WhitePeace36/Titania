@@ -569,7 +569,7 @@ static WINAPI DWORD tt_SearchPathW(const WCHAR *path, const WCHAR *file, const W
         cand.append((const char16_t *)file, fl);
         if (el) cand.append((const char16_t *)ext, el);
         DWORD a = gfa ? gfa((const WCHAR *)cand.c_str()) : (DWORD)-1;
-        if (a == (DWORD)-1 || (a & 0x10 /* directory */)) return 0;
+        if (a == (DWORD)-1) return 0;
         tt_set_last_error(err);   /* (not that of a directory searched before) */
         return gfpn ? gfpn((const WCHAR *)cand.c_str(), len, buf, part) : 0;
     };
@@ -694,7 +694,10 @@ static WINAPI BOOL tt_NeedCurrentDirectoryForExePathW(const WCHAR *name)
     if (name) for (const WCHAR *p = name; *p; p++) if (*p == '\\') return TRUE;
     static const WCHAR var[] = { 'N','o','D','e','f','a','u','l','t','C','u','r','r','e','n','t','D','i','r','e','c','t','o','r','y','I','n','E','x','e','P','a','t','h',0 };
     WCHAR one[1];
-    return !(gev && gev(var, one, 0));
+    DWORD saved_err = tt_get_last_error();
+    BOOL need = !(gev && gev(var, one, 0));
+    tt_set_last_error(saved_err);
+    return need;
 }
 static WINAPI BOOL tt_NeedCurrentDirectoryForExePathA(const char *name)
 {
