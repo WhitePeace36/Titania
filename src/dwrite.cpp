@@ -28,6 +28,7 @@
 #include "util/fd_io.h"
 #include "util/filetime.h"
 #include "util/guest_array.h"
+#include "util/guest_probe.h"
 #include "util/guest_raise.h"
 #include "util/try_shared.h"
 #include "util/read_once.h"
@@ -79,8 +80,16 @@ ws W(const WCHAR *s) { return s ? ws((const char16_t *)s) : ws(); }
 bool ieq(const ws &a, const ws &b) { return tt_u16_ieq(a, b); }
 HRESULT copy_out(const ws &s, WCHAR *buf, UINT32 size)
 {
-    if (!buf || size < s.size() + 1) { if (buf && size) buf[0] = 0; return E_NOT_SUFFICIENT_BUFFER_; }
-    memcpy(buf, s.c_str(), (s.size() + 1) * 2);
+    if (!buf || size < s.size() + 1) {
+        if (buf && size) {
+            if (!tt_mem_writable(buf, sizeof(WCHAR))) return E_INVALIDARG;
+            buf[0] = 0;
+        }
+        return E_NOT_SUFFICIENT_BUFFER_;
+    }
+    size_t cb = (s.size() + 1) * sizeof(WCHAR);
+    if (!tt_mem_writable(buf, cb)) return E_INVALIDARG;
+    memcpy(buf, s.c_str(), cb);
     return S_OK;
 }
 
@@ -1320,11 +1329,14 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
     HRESULT WINAPI GetFiles(UINT32 *n, IDWriteFontFile **out) override
     {
         if (!n || !tt_mem_writable(n, sizeof *n)) return E_INVALIDARG;
+        UINT32 cap = 0;
+        tt_read_once(cap, n);
         if (out) {
-            if (*n < files.size()) return E_INVALIDARG;
+            if (cap < files.size()) return E_INVALIDARG;
             if (!files.empty()) {
-                if (!tt_mem_writable(out, files.size() * sizeof(*out))) return E_INVALIDARG;
-                memset(out, 0, files.size() * sizeof(*out));
+                size_t ob = files.size() * sizeof(*out);
+                if (!tt_mem_writable(out, ob)) return E_INVALIDARG;
+                memset(out, 0, ob);
                 tt::CallRefs held;
                 std::vector<IDWriteFontFile *> tmp;
                 tmp.reserve(files.size());
@@ -1334,13 +1346,14 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
                     held.hold(fp, [](void *q) { dwrite_release_safe((IDWriteFontFile *)q); });
                     tmp.push_back(fp);
                 }
-                for (size_t i = 0; i < tmp.size(); i++) {
-                    held.give(tmp[i]);
-                    out[i] = tmp[i];
-                }
+                if (!tt_mem_writable(out, ob) || !tt_mem_writable(n, sizeof *n) ||
+                    !tt_poke_copy(out, tmp.data(), ob) || !tt_poke(n, (UINT32)files.size()))
+                    return E_INVALIDARG;
+                for (size_t i = 0; i < tmp.size(); i++) held.give(tmp[i]);
+                return S_OK;
             }
         }
-        *n = (UINT32)files.size();
+        if (!tt_poke(n, (UINT32)files.size())) return E_INVALIDARG;
         return S_OK;
     }
     UINT32 WINAPI GetIndex() override { return index; }
@@ -1353,6 +1366,7 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
         (void)sideways;   /* the vertical fields are always filled; sideways only matters to oblique simulation */
         if (!glyphs || !m) return E_INVALIDARG;
         if (!n) return S_OK;
+        if (!tt_probe_read_array(glyphs, n, sizeof(UINT16)) || !tt_probe_write_array(m, n, sizeof(DWRITE_GLYPH_METRICS_))) return E_INVALIDARG;
         DWRITE_FONT_METRICS_ fm; GetMetrics(&fm);
         constexpr UINT32 CHUNK = 128;
         UINT16 gin[CHUNK];
@@ -1393,6 +1407,7 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
             return E_INVALIDARG;
         }
         if (!n) return S_OK;
+        if (!tt_probe_read_array(cps, n, sizeof(UINT32)) || !tt_probe_write_array(glyphs, n, sizeof(UINT16))) return E_INVALIDARG;
         constexpr UINT32 CHUNK = 256;
         UINT32 cpin[CHUNK];
         UINT16 gout[CHUNK];
@@ -1477,7 +1492,7 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
     }
     HRESULT WINAPI GetGdiCompatibleMetrics(FLOAT em, FLOAT ppd, const DWRITE_MATRIX_ *t, DWRITE_FONT_METRICS_ *m) override
     {
-        if (!m) return E_INVALIDARG;
+        if (!m || !tt_mem_writable(m, sizeof *m)) return E_INVALIDARG;
         DWRITE_FONT_METRICS1_ m1;
         HRESULT hr = GetGdiCompatibleMetrics(em, ppd, t, &m1);
         *m = m1.base;
@@ -1486,7 +1501,7 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
     /* GDI's metrics are whole pixels at this size; in design units */
     HRESULT WINAPI GetGdiCompatibleMetrics(FLOAT em, FLOAT ppd, const DWRITE_MATRIX_ *t, DWRITE_FONT_METRICS1_ *m) override
     {
-        if (!m) return E_INVALIDARG;
+        if (!m || !tt_mem_writable(m, sizeof *m)) return E_INVALIDARG;
         memset(m, 0, sizeof *m);
         double ppem = em * (t ? axis_scale(ppd, t->m21, t->m22) : ppd);
         if (!(em > 0) || !(ppd > 0) || !isfinite(ppem)) return E_INVALIDARG;
@@ -1532,6 +1547,7 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
     {
         if (!n) return S_OK;
         if (!glyphs || !advances) return E_INVALIDARG;
+        if (!tt_probe_read_array(glyphs, n, sizeof(UINT16)) || !tt_probe_write_array(advances, n, sizeof(INT32))) return E_INVALIDARG;
         DWRITE_FONT_METRICS_ fm; GetMetrics(&fm);
         constexpr UINT32 CHUNK = 256;
         UINT16 gin[CHUNK];
@@ -1557,6 +1573,7 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
     {
         if (!n) return S_OK;
         if (!glyphs || !advances) return E_INVALIDARG;
+        if (!tt_probe_read_array(glyphs, n, sizeof(UINT16)) || !tt_probe_write_array(advances, n, sizeof(INT32))) return E_INVALIDARG;
         for (UINT32 i = 0; i < n; i++) advances[i] = 0;
         GdiWidth gdi;
         if (!gdi.init(this, em, ppd, t, natural)) return E_INVALIDARG;
@@ -1568,15 +1585,18 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
     HRESULT WINAPI GetKerningPairAdjustments(UINT32 n, const UINT16 *glyphs, INT32 *adjustments) override
     {
         if (!n) return S_OK;
-        if (!adjustments) return E_INVALIDARG;
-        if (!glyphs) { for (UINT32 i = 0; i < n; i++) adjustments[i] = 0; return E_INVALIDARG; }
+        if (!adjustments || !tt_probe_write_array(adjustments, n, sizeof(INT32))) return E_INVALIDARG;
+        if (!glyphs) { memset(adjustments, 0, (size_t)n * sizeof(INT32)); return E_INVALIDARG; }
+        if (!tt_probe_read_array(glyphs, n, sizeof(UINT16))) return E_INVALIDARG;
         dwrite_kerning(data.get(), glyphs, n, adjustments);
         return S_OK;
     }
     BOOL WINAPI HasKerningPairs() override { return dwrite_has_kerning(data.get()); }
     HRESULT WINAPI GetVerticalGlyphVariants(UINT32 n, const UINT16 *nominal, UINT16 *vertical) override
     {
-        if (n && (!nominal || !vertical)) return E_INVALIDARG;
+        if (!n) return S_OK;
+        if (!nominal || !vertical || !tt_probe_read_array(nominal, n, sizeof(UINT16)) ||
+            !tt_probe_write_array(vertical, n, sizeof(UINT16))) return E_INVALIDARG;
         dwrite_vertical_glyphs(data.get(), nominal, n, vertical);
         return S_OK;
     }
@@ -1697,6 +1717,8 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
     HRESULT WINAPI GetGlyphImageData(UINT16 glyph, UINT32 ppem, DWRITE_GLYPH_IMAGE_FORMATS_ format, DWRITE_GLYPH_IMAGE_DATA_ *out_data, void **context) override
     {
         (void)glyph; (void)ppem;
+        if ((out_data && !tt_mem_writable(out_data, sizeof *out_data)) ||
+            (context && !tt_mem_writable(context, sizeof *context))) return E_INVALIDARG;
         if (out_data) memset(out_data, 0, sizeof *out_data);
         if (context) *context = NULL;
         if (!out_data || !context) return E_INVALIDARG;
@@ -2643,7 +2665,7 @@ struct GlyphRunAnalysis final : tt::Com<GlyphRunAnalysis, IDWriteGlyphRunAnalysi
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDWriteGlyphRunAnalysis }); }
     HRESULT WINAPI GetAlphaTextureBounds(int type, RECT_ *b) override
     {
-        if (!b) return E_INVALIDARG;
+        if (!b || !tt_mem_writable(b, sizeof *b)) return E_INVALIDARG;
         *b = type == texture ? bounds : RECT_{ 0, 0, 0, 0 };
         return type == 0 || type == 1 ? S_OK : E_INVALIDARG;
     }
@@ -2659,6 +2681,7 @@ struct GlyphRunAnalysis final : tt::Com<GlyphRunAnalysis, IDWriteGlyphRunAnalysi
         if (w64 > INT_MAX || h64 > INT_MAX) return E_NOT_SUFFICIENT_BUFFER_;
         uint64_t need = (uint64_t)w64 * (uint64_t)h64;
         if (need > UINT64_MAX / (uint64_t)bpp || need * (uint64_t)bpp > size) return E_NOT_SUFFICIENT_BUFFER_;
+        if (!tt_mem_writable(out, (size_t)(need * (uint64_t)bpp))) return E_INVALIDARG;
         int w = (int)w64, h = (int)h64;
         memset(out, 0, (size_t)(need * (uint64_t)bpp));
         if (type != texture) return S_OK;
@@ -2981,7 +3004,7 @@ struct BitmapRenderTarget final : tt::Com<BitmapRenderTarget, IDWriteBitmapRende
     {
         if (blackbox) {
             RECT_ zero = { 0, 0, 0, 0 };
-            if (!tt_poke_copy(blackbox, &zero, sizeof zero)) return E_INVALIDARG;
+            if (!tt_mem_writable(blackbox, sizeof zero) || !tt_poke_copy(blackbox, &zero, sizeof zero)) return E_INVALIDARG;
         }
         /* Windows returns S_OK early on a zero-sized render target before validating params/measuring */
         if (sz.cx == 0 || sz.cy == 0 || !bits) return S_OK;
@@ -2996,7 +3019,7 @@ struct BitmapRenderTarget final : tt::Com<BitmapRenderTarget, IDWriteBitmapRende
         if (FAILED(hr)) return hr;
         tt::ComPtr<IDWriteGlyphRunAnalysis> analysis_own(analysis);
         auto *a = static_cast<GlyphRunAnalysis *>(analysis);
-        if (blackbox && !tt_poke_copy(blackbox, &a->bounds, sizeof a->bounds)) return E_INVALIDARG;
+        if (blackbox && (!tt_mem_writable(blackbox, sizeof a->bounds) || !tt_poke_copy(blackbox, &a->bounds, sizeof a->bounds))) return E_INVALIDARG;
         if (sz.cx <= 0 || sz.cy <= 0 || !bits) return S_OK;
         uint32_t sr = color & 0xFF, sg = (color >> 8) & 0xFF, sb = (color >> 16) & 0xFF;
         for (const GlyphBitmap &g : a->glyphs) {
@@ -3032,7 +3055,7 @@ struct BitmapRenderTarget final : tt::Com<BitmapRenderTarget, IDWriteBitmapRende
     }
     HRESULT WINAPI GetCurrentTransform(DWRITE_MATRIX_ *t) override
     {
-        if (!t) return E_INVALIDARG;
+        if (!t || !tt_mem_writable(t, sizeof *t)) return E_INVALIDARG;
         *t = xform;
         return S_OK;
     }
@@ -3043,7 +3066,7 @@ struct BitmapRenderTarget final : tt::Com<BitmapRenderTarget, IDWriteBitmapRende
     }
     HRESULT WINAPI GetSize(SIZE_ *s) override
     {
-        if (!s) return E_INVALIDARG;
+        if (!s || !tt_mem_writable(s, sizeof *s)) return E_INVALIDARG;
         *s = sz;
         return S_OK;
     }
@@ -3063,7 +3086,7 @@ struct BitmapRenderTarget final : tt::Com<BitmapRenderTarget, IDWriteBitmapRende
     /* ---- IDWriteBitmapRenderTarget2 */
     HRESULT WINAPI GetBitmapData(DWRITE_BITMAP_DATA_BGRA32_ *bitmap_data) override
     {
-        if (!bitmap_data) return E_INVALIDARG;
+        if (!bitmap_data || !tt_mem_writable(bitmap_data, sizeof *bitmap_data)) return E_INVALIDARG;
         bitmap_data->width = (UINT32)sz.cx;
         bitmap_data->height = (UINT32)sz.cy;
         bitmap_data->pixels = bits;
@@ -3076,7 +3099,7 @@ struct BitmapRenderTarget final : tt::Com<BitmapRenderTarget, IDWriteBitmapRende
     {
         if (black_box) {
             RECT_ zero = { 0, 0, 0, 0 };
-            if (!tt_poke_copy(black_box, &zero, sizeof zero)) return E_INVALIDARG;
+            if (!tt_mem_writable(black_box, sizeof zero) || !tt_poke_copy(black_box, &zero, sizeof zero)) return E_INVALIDARG;
         }
         if (sz.cx == 0 || sz.cy == 0 || !bits) return S_OK;
         if (!run || measuring < 0 || measuring > 2) return E_INVALIDARG;
@@ -3095,7 +3118,7 @@ struct BitmapRenderTarget final : tt::Com<BitmapRenderTarget, IDWriteBitmapRende
     {
         if (black_box) {
             RECT_ zero = { 0, 0, 0, 0 };
-            if (!tt_poke_copy(black_box, &zero, sizeof zero)) return E_INVALIDARG;
+            if (!tt_mem_writable(black_box, sizeof zero) || !tt_poke_copy(black_box, &zero, sizeof zero)) return E_INVALIDARG;
         }
         if (sz.cx == 0 || sz.cy == 0 || !bits) return S_OK;
         if (!run || !params || measuring < 0 || measuring > 2) return E_INVALIDARG;
@@ -3138,7 +3161,7 @@ struct BitmapRenderTarget final : tt::Com<BitmapRenderTarget, IDWriteBitmapRende
                 en_undo.end();
                 en->Release();
                 if (FAILED(draw_hr)) return draw_hr;
-                if (black_box && have_box && !tt_poke_copy(black_box, &total, sizeof total)) return E_INVALIDARG;
+                if (black_box && have_box && (!tt_mem_writable(black_box, sizeof total) || !tt_poke_copy(black_box, &total, sizeof total))) return E_INVALIDARG;
                 return S_OK;
             }
         }
@@ -3221,6 +3244,7 @@ struct GdiInterop final : tt::Com<GdiInterop, IDWriteGdiInterop1> {
     }
     HRESULT WINAPI ConvertFontToLOGFONT(IDWriteFont *font, LOGFONTW_ *lf, BOOL *system) override
     {
+        if ((lf && !tt_mem_writable(lf, sizeof *lf)) || (system && !tt_mem_writable(system, sizeof *system))) return E_INVALIDARG;
         if (lf) memset(lf, 0, sizeof *lf);
         if (system) *system = FALSE;
         if (!font || !lf || !system) return E_INVALIDARG;
@@ -3233,6 +3257,7 @@ struct GdiInterop final : tt::Com<GdiInterop, IDWriteGdiInterop1> {
     }
     HRESULT WINAPI ConvertFontFaceToLOGFONT(IDWriteFontFace *face, LOGFONTW_ *lf) override
     {
+        if (lf && !tt_mem_writable(lf, sizeof *lf)) return E_INVALIDARG;
         if (lf) memset(lf, 0, sizeof *lf);
         if (!face || !lf) return E_INVALIDARG;
         auto ff = as_font_face(face);
@@ -3336,20 +3361,22 @@ struct GdiInterop final : tt::Com<GdiInterop, IDWriteGdiInterop1> {
         /* OpenType 'OS/2' tag in little-endian: 0x322F534F */
         HRESULT thr;
         { tt::CallOut app; thr = face->TryGetFontTable(0x322F534Fu, &tbl, &sz, &ctx, &exists); }
+        FONTSIGNATURE_ out = {};
         if (!FAILED(thr) && exists && tbl) {
             auto be16 = [](const uint8_t *p) -> UINT16 { return (UINT16)(((unsigned)p[0] << 8) | p[1]); };
             auto be32 = [](const uint8_t *p) -> DWORD { return ((DWORD)p[0] << 24) | ((DWORD)p[1] << 16) | ((DWORD)p[2] << 8) | p[3]; };
             const uint8_t *b = (const uint8_t *)tbl;
             if (sz >= 58 && tt_mem_readable(b, sz >= 86 ? 86 : 58)) {
-                for (int k = 0; k < 4; k++) sig->fsUsb[k] = be32(b + 42 + k * 4);
+                for (int k = 0; k < 4; k++) out.fsUsb[k] = be32(b + 42 + k * 4);
                 UINT16 ver = be16(b);
                 if (ver >= 1 && sz >= 86) {
-                    sig->fsCsb[0] = be32(b + 78);
-                    sig->fsCsb[1] = be32(b + 82);
+                    out.fsCsb[0] = be32(b + 78);
+                    out.fsCsb[1] = be32(b + 82);
                 }
             }
             { tt::CallOut app; face->ReleaseFontTable(ctx); }
         }
+        if (!tt_mem_writable(sig, sizeof *sig) || !tt_poke_copy(sig, &out, sizeof out)) return E_INVALIDARG;
         return S_OK;
     }
     HRESULT WINAPI GetFontSignature(IDWriteFont *font, FONTSIGNATURE_ *sig) override

@@ -2040,18 +2040,18 @@ static WINAPI GpStatus tt_GdipGetMetafileDownLevelRasterizationLimit(GpImage *im
 static WINAPI GpStatus tt_GdipGetMetafileHeaderFromMetafile(GpImage *img, MetafileHeader_ *h)
 {
     GpMeta *m = meta_of(img);
-    if (!m || !h) return InvalidParameter;
+    if (!m || !h || !tt_mem_writable(h, sizeof(*h))) return InvalidParameter;
     *h = m->hdr;
     return Ok;
 }
 static WINAPI GpStatus tt_GdipGetMetafileHeaderFromEmf(HANDLE emf, MetafileHeader_ *h)
 {
-    if (!emf || !h) return InvalidParameter;
+    if (!emf || !h || !tt_mem_writable(h, sizeof(*h))) return InvalidParameter;
     return emf_header(emf, *h) ? Ok : InvalidParameter;
 }
 static WINAPI GpStatus tt_GdipGetMetafileHeaderFromWmf(HANDLE wmf, const WmfPlaceable_ *pl, MetafileHeader_ *h)
 {
-    if (!wmf || !pl || !h) return InvalidParameter;
+    if (!wmf || !pl || !h || !tt_mem_writable(h, sizeof(*h))) return InvalidParameter;
     if (!gp_initialized()) return InvalidParameter;
     GpBitmap *b = nullptr;
     GpStatus st = tt_GdipCreateMetafileFromWmf(wmf, FALSE, pl, &b);
@@ -2062,7 +2062,7 @@ static WINAPI GpStatus tt_GdipGetMetafileHeaderFromWmf(HANDLE wmf, const WmfPlac
 }
 static WINAPI GpStatus tt_GdipGetMetafileHeaderFromFile(const WCHAR *file, MetafileHeader_ *h)
 {
-    if (!file || !h) return InvalidParameter;
+    if (!file || !h || !tt_mem_writable(h, sizeof(*h))) return InvalidParameter;
     if (!gp_initialized()) { tt_set_last_error(3); return InvalidParameter; }
     GpBitmap *b = nullptr;
     GpStatus st = tt_GdipCreateMetafileFromFile(file, &b);
@@ -2073,12 +2073,13 @@ static WINAPI GpStatus tt_GdipGetMetafileHeaderFromFile(const WCHAR *file, Metaf
 }
 static WINAPI GpStatus tt_GdipGetMetafileHeaderFromStream(IStream_ *s, MetafileHeader_ *h)
 {
-    if (!s || !h) return InvalidParameter;
+    if (!s || !h || !tt_mem_writable(h, sizeof(*h))) return InvalidParameter;
     GpBitmap *b = nullptr;
     GpStatus st = tt_GdipCreateMetafileFromStream(s, &b);
     if (st != Ok) return st;
-    *h = b->meta->hdr;
+    MetafileHeader_ hdr = b->meta->hdr;
     delete b;
+    if (!tt_mem_writable(h, sizeof(*h)) || !tt_poke_copy(h, &hdr, sizeof(*h))) return InvalidParameter;
     return Ok;
 }
 static WINAPI GpStatus tt_GdipGetHemfFromMetafile(GpImage *img, HANDLE *out)
@@ -2097,9 +2098,11 @@ static WINAPI UINT tt_GdipEmfToWmfBits(HANDLE emf, UINT size, BYTE *out, INT map
     UINT n = g.GetWinMetaFileBits(emf, 0, nullptr, mapmode, nullptr);
     if (!n) { tt_set_last_error(prev); return 0; }
     bool pl = flags & 2;
-    UINT total = n + (pl ? 22 : 0);
+    if (pl && n > UINT32_MAX - 22u) return 0;
+    UINT total = n + (pl ? 22u : 0u);
     if (!out) return total;
-    if (size < total) return 0;
+    if (size < total || !tt_mem_writable(out, total)) return 0;
+    if (g.GetWinMetaFileBits(emf, n, out + (pl ? 22 : 0), mapmode, nullptr) != n) return 0;
     if (pl) {
         BYTE eh[88];
         g.GetEnhMetaFileHeader(emf, sizeof eh, eh);
@@ -2112,9 +2115,8 @@ static WINAPI UINT tt_GdipEmfToWmfBits(HANDLE emf, UINT size, BYTE *out, INT map
         WORD sum = 0;
         for (int i = 0; i < 10; i++) sum ^= w[i];
         p.Checksum = (short)sum;
-        memcpy(out, &p, 22);
+        if (!tt_poke_copy(out, &p, 22)) return 0;
     }
-    if (g.GetWinMetaFileBits(emf, n, out + (pl ? 22 : 0), mapmode, nullptr) != n) return 0;
     return total;
 }
 static GpStatus convert(GpImage *img, INT *failed, INT type, const WCHAR *desc, GpBitmap **out)

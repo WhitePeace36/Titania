@@ -16748,3 +16748,12 @@ src/oleaut32.cpp                ^test_s120_d_ole_re_1440\b
 src/richedit.cpp                ^test_s120_d_ole_re_1440\b
 src/p2_web_script_classes.cpp   ^test_script_limits_1440\b
 tests/test_s120_d_ole_re_1440.c ^test_s120_d_ole_re_1440\b
+
+# test_sib_partial_p2_1440: P2 SIB-PARTIAL-WRITE (gdiplus_metafile/brush/image, usp10, dwrite, menu)
+src/gdiplus_metafile.cpp             ^test_sib_partial_p2_1440\b
+src/gdiplus_brush.cpp                ^test_sib_partial_p2_1440\b
+src/gdiplus_image.cpp                ^test_sib_partial_p2_1440\b
+src/usp10.cpp                        ^test_sib_partial_p2_1440\b
+src/dwrite.cpp                       ^test_sib_partial_p2_1440\b
+src/menu.cpp                         ^test_sib_partial_p2_1440\b
+tests/test_sib_partial_p2_1440.c     ^test_sib_partial_p2_1440\b

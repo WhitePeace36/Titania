@@ -42,7 +42,7 @@
 #include <unicode/ushape.h>
 #include "harfbuzz.h"
 #include "util/fnv1a.h"
-#include "util/guest_array.h"
+#include "util/guest_raise.h"
 #include <new>
 #ifdef TT_HAVE_HARFBUZZ
 #define USP_HB 1
@@ -1497,7 +1497,7 @@ bool usp_buf_w(void *p, int n, size_t elem)
 /* the common part of ScriptShape and ScriptShapeOpenType (guest I/O stays off c->lock) */
 HRESULT shape(HDC hdc, void **psc, SCRIPT_ANALYSIS_ *psa, ULONG script_tag, ULONG lang_tag, const std::vector<range_features> &ranges,
               const WCHAR *chars_local, int n, int max, WORD *out, WORD *logclust, SCRIPT_VISATTR_ *va_guest,
-              std::vector<SCRIPT_VISATTR_> *va_local_out, int *count)
+              std::vector<SCRIPT_VISATTR_> *va_local_out, int *count, void *gp_guest = nullptr, size_t gp_elem = 0)
 {
     usp_cache *c;
     HRESULT hr = get_cache(hdc, psc, &c);
@@ -1569,10 +1569,11 @@ HRESULT shape(HDC hdc, void **psc, SCRIPT_ANALYSIS_ *psa, ULONG script_tag, ULON
             c->runs.erase(key); c->runs_old.erase(key);
         }
     }
-    *psa = sa_local;
     if (!usp_buf_w(out, ng, sizeof(WORD)) || !usp_buf_w(logclust, n, sizeof(WORD)) ||
-        (va_guest && !usp_buf_w(va_guest, ng, sizeof(*va_guest))))
+        (va_guest && !usp_buf_w(va_guest, ng, sizeof(*va_guest))) ||
+        (gp_guest && !usp_buf_w(gp_guest, ng, gp_elem)))
         return E_INVALIDARG;
+    *psa = sa_local;
     if (ng) memcpy(out, local_out.data(), (size_t)ng * sizeof(WORD));
     if (n) memcpy(logclust, local_logclust.data(), (size_t)n * sizeof(WORD));
     if (va_guest && ng) memcpy(va_guest, local_va.data(), (size_t)ng * sizeof(*va_guest));
@@ -1697,9 +1698,8 @@ static WINAPI HRESULT tt_ScriptShapeOpenType(HDC hdc, void **psc, SCRIPT_ANALYSI
     memcpy(in_chars.p, chars, (size_t)n * sizeof(WCHAR));
     std::vector<SCRIPT_VISATTR_> va;
     int ng = 0;
-    HRESULT hr = shape(hdc, psc, psa, tag_script, tag_lang, ranges, in_chars.p, n, max, out, logclust, nullptr, &va, &ng);
+    HRESULT hr = shape(hdc, psc, psa, tag_script, tag_lang, ranges, in_chars.p, n, max, out, logclust, nullptr, &va, &ng, glyph_props, sizeof(*glyph_props));
     if (hr != S_OK) return hr;
-    if (!usp_buf_w(glyph_props, ng, sizeof(*glyph_props))) return E_INVALIDARG;
     for (int k = 0; k < ng; k++) { glyph_props[k].sva = va[(size_t)k]; glyph_props[k].reserved = 0; }
     /* Windows marks the spaces of complex scripts (outside Arabic) as able to stand alone */
     SCRIPT_ANALYSIS_ sa_cur = {};
@@ -1751,6 +1751,7 @@ static WINAPI HRESULT tt_ScriptCacheGetHeight(HDC hdc, void **psc, LONG *height)
     usp_cache *c;
     HRESULT hr = get_cache(hdc, psc, &c);
     if (hr != S_OK) return hr;
+    tt_guest_touch(height, sizeof *height);
     *height = c->tm.tmHeight;
     return S_OK;
 }
@@ -1760,7 +1761,10 @@ static WINAPI HRESULT tt_ScriptGetFontProperties(HDC hdc, void **psc, SCRIPT_FON
     usp_cache *c;
     HRESULT hr = get_cache(hdc, psc, &c);
     if (hr != S_OK) return hr;
-    if (fp->cBytes != (int)sizeof *fp) return E_INVALIDARG;
+    int cb = 0;
+    tt_guest_read(&cb, &fp->cBytes, sizeof cb);
+    if (cb != (int)sizeof *fp) return E_INVALIDARG;
+    tt_guest_touch(fp, sizeof *fp);
     *fp = c->fp;
     return S_OK;
 }
@@ -1772,7 +1776,10 @@ static WINAPI HRESULT tt_ScriptGetGlyphABCWidth(HDC hdc, void **psc, WORD glyph,
     if (hr != S_OK) return hr;
     ABC_ got;   /* the program's memory only without the lock */
     { tt::ScopedLock l(c->lock); hr = glyph_abcs(hdc, c, &glyph, 1, &got); }
-    if (hr == S_OK) *abc = got;
+    if (hr == S_OK) {
+        tt_guest_touch(abc, sizeof *abc);
+        *abc = got;
+    }
     return hr;
 }
 /* the font's own mapping, no shaping and no special cases for control characters */

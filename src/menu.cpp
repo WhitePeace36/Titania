@@ -527,7 +527,7 @@ static WINAPI BOOL tt_CheckMenuRadioItem(HMENU h, UINT first, UINT last, UINT ch
 /* failure (Win11): an empty buffer, ERROR_INVALID_PARAMETER for a bad menu, ERROR_MENU_ITEM_NOT_FOUND for a bad item */
 template <class C> static int menu_string_fail(C *buf, int n, DWORD err)
 {
-    if (buf && n > 0) { C z = 0; tt_poke_copy(buf, &z, sizeof z); }
+    if (buf && n > 0 && tt_mem_writable(buf, sizeof(C))) { C z = 0; tt_poke_copy(buf, &z, sizeof z); }
     tt_set_last_error(err);
     return 0;
 }
@@ -547,7 +547,8 @@ static WINAPI int tt_GetMenuStringW(HMENU h, UINT pos, LPWSTR buf, int n, UINT f
     if (!buf || n <= 0) return len;
     if (len > n - 1) len = n - 1;
     WCHAR nul = 0;
-    if ((len && !tt_poke_copy(buf, text.data(), (size_t)len * 2)) || !tt_poke_copy(buf + len, &nul, sizeof nul)) {
+    if (!tt_mem_writable(buf, ((size_t)len + 1) * sizeof(WCHAR)) ||
+        (len && !tt_poke_copy(buf, text.data(), (size_t)len * 2)) || !tt_poke_copy(buf + len, &nul, sizeof nul)) {
         tt_set_last_error(ERROR_NOACCESS);
         return 0;
     }
@@ -786,7 +787,7 @@ static bool get_info(const item *i, MII *mi, bool ansi)
         if (!i->has_text) {
             if (buf) {
                 if (ansi) { char z = 0; if (!tt_poke_copy(mi->dwTypeData, &z, sizeof z)) { tt_set_last_error(ERROR_NOACCESS); return false; } }
-                else { WCHAR z = 0; if (!tt_poke_copy(mi->dwTypeData, &z, sizeof z)) { tt_set_last_error(ERROR_NOACCESS); return false; } }
+                else { WCHAR z = 0; if (!tt_mem_writable(mi->dwTypeData, sizeof z) || !tt_poke_copy(mi->dwTypeData, &z, sizeof z)) { tt_set_last_error(ERROR_NOACCESS); return false; } }
             }
             mi->cch = 0;
         } else {
@@ -798,12 +799,13 @@ static bool get_info(const item *i, MII *mi, bool ansi)
                     std::string tmp(cap, '\0');
                     tt_utf16_to_acp_cut((const WCHAR *)i->text.data(), i->text.size(), tmp.data(), cap);
                     size_t n = strlen(tmp.c_str());
-                    if (!tt_poke_copy(mi->dwTypeData, tmp.c_str(), n + 1)) { tt_set_last_error(ERROR_NOACCESS); return false; }
+                    if (!tt_mem_writable(mi->dwTypeData, n + 1) || !tt_poke_copy(mi->dwTypeData, tmp.c_str(), n + 1)) { tt_set_last_error(ERROR_NOACCESS); return false; }
                     mi->cch = (UINT)n;
                 } else {
                     UINT n = len < mi->cch - 1 ? len : mi->cch - 1;
                     WCHAR nul = 0;
-                    if ((n && !tt_poke_copy(mi->dwTypeData, i->text.data(), (size_t)n * 2)) ||
+                    if (!tt_mem_writable(mi->dwTypeData, ((size_t)n + 1) * sizeof(WCHAR)) ||
+                        (n && !tt_poke_copy(mi->dwTypeData, i->text.data(), (size_t)n * 2)) ||
                         !tt_poke_copy(mi->dwTypeData + n, &nul, sizeof nul)) {
                         tt_set_last_error(ERROR_NOACCESS); return false;
                     }
@@ -857,9 +859,10 @@ static BOOL mii_get(HMENU h, UINT pos, BOOL bypos, MII *mi, bool ansi)
         snap = *i;
         snap.sub_ref = nullptr;
     }
+    if (!tt_mem_writable(mi, cb)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     if (!get_info(&snap, &t, ansi)) return FALSE;
     t.cbSize = cb;
-    if (!tt_poke_copy(mi, &t, cb)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (!tt_mem_writable(mi, cb) || !tt_poke_copy(mi, &t, cb)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }
 static BOOL mii_insert(HMENU h, UINT pos, BOOL bypos, const MII *mi, bool ansi)
@@ -927,7 +930,7 @@ static WINAPI BOOL tt_GetMenuInfo(HMENU h, MENUINFO_ *mi)
     if (snap.fMask & 0x02) snap.hbrBack = back;           /* MIM_BACKGROUND */
     if (snap.fMask & 0x04) snap.dwContextHelpID = help;   /* MIM_HELPID */
     if (snap.fMask & 0x08) snap.dwMenuData = mdata;       /* MIM_MENUDATA */
-    if (!tt_poke_copy(mi, &snap, sizeof snap)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (!tt_mem_writable(mi, sizeof snap) || !tt_poke_copy(mi, &snap, sizeof snap)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }
 static WINAPI BOOL tt_SetMenuInfo(HMENU h, const MENUINFO_ *mi)
@@ -2565,7 +2568,7 @@ static WINAPI BOOL tt_GetMenuItemRect(HWND h, HMENU hm, UINT pos, RECT *r)
     bool ok = item_screen_rect(h, m.get(), (int)pos, &out);
     menu_aborted = prev || (cur && menu_aborted);
     if (!ok) return FALSE;
-    if (!tt_poke_copy(r, &out, sizeof out)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (!tt_mem_writable(r, sizeof out) || !tt_poke_copy(r, &out, sizeof out)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }
 static WINAPI int tt_MenuItemFromPoint(HWND h, HMENU hm, POINT pt)
@@ -2651,7 +2654,7 @@ static WINAPI BOOL tt_GetMenuBarInfo(HWND h, LONG obj, LONG id, MENUBARINFO_ *mb
         bool item_focus = (id == 0) ? bar_focus
                                     : (bar_focus && has_mi && (mi.state & MFS_HILITE_));
         out_mbi.fFocused = (bar_focus ? 1 : 0) | (item_focus ? 2 : 0);
-        if (!tt_poke_copy(mbi, &out_mbi, sizeof out_mbi)) { tt_set_last_error(ERROR_NOACCESS); goto out; }
+        if (!tt_mem_writable(mbi, sizeof out_mbi) || !tt_poke_copy(mbi, &out_mbi, sizeof out_mbi)) { tt_set_last_error(ERROR_NOACCESS); goto out; }
         ret = TRUE;
     }
 out:
@@ -2716,7 +2719,7 @@ static WINAPI int tt_GetMenuStringA(HMENU h, UINT pos, LPSTR buf, int n, UINT fl
     std::string tmp(cap, '\0');
     tt_utf16_to_acp_cut((const WCHAR *)text.data(), text.size(), tmp.data(), cap);
     size_t len = strlen(tmp.c_str());
-    if (!tt_poke_copy(buf, tmp.c_str(), len + 1)) {
+    if (!tt_mem_writable(buf, len + 1) || !tt_poke_copy(buf, tmp.c_str(), len + 1)) {
         tt_set_last_error(ERROR_NOACCESS);
         return 0;
     }

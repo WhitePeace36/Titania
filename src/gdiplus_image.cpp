@@ -14,6 +14,8 @@
 #include "util/dib.h"
 #include "util/endian.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
+#include "util/read_once.h"
 #include <new>
 
 namespace {
@@ -365,6 +367,7 @@ static WINAPI GpStatus tt_GdipGetPropertyIdList(GpImage *img, UINT n, UINT *list
     if (!img || !list) return InvalidParameter;
     if (img->type != ImageTypeBitmap) return NotImplemented;
     if (n != img->props.size()) return InvalidParameter;
+    if (n && !tt_probe_write_array(list, n, sizeof(UINT))) return InvalidParameter;
     for (UINT i = 0; i < n; i++) list[i] = img->props[i].id;
     return Ok;
 }
@@ -384,6 +387,7 @@ static WINAPI GpStatus tt_GdipGetPropertyItem(GpImage *img, UINT id, UINT size, 
     const GpProp *p = find_prop(img, id);
     if (!p) return PropertyNotFound;
     if (size != sizeof(PropertyItem_) + p->v.size()) return GenericError;
+    if (!tt_mem_writable(item, size)) return InvalidParameter;
     item->id = p->id; item->length = (ULONG)p->v.size(); item->type = p->type;
     item->value = item + 1;
     if (!p->v.empty()) memcpy(item + 1, p->v.data(), p->v.size());
@@ -403,6 +407,7 @@ static WINAPI GpStatus tt_GdipGetAllPropertyItems(GpImage *img, UINT size, UINT 
     if (img->type != ImageTypeBitmap) return NotImplemented;
     if (n != img->props.size() || size != props_total(img)) return InvalidParameter;
     if (!n) return GenericError;   /* Windows: nothing to return */
+    if (!tt_mem_writable(items, size)) return InvalidParameter;
     BYTE *val = (BYTE *)(items + n);
     for (UINT i = 0; i < n; i++) {
         const GpProp &p = img->props[i];
@@ -594,7 +599,7 @@ static WINAPI GpStatus tt_GdipGetEncoderParameterList(GpImage *img, const GUID *
     if (!c) return FileNotFound;
     UINT n = enc_param_count(*c);
     if (!n) return NotImplemented;
-    if (size != enc_param_size(n)) return InvalidParameter;
+    if (size != enc_param_size(n) || !tt_mem_writable(out, size)) return InvalidParameter;
     memset(out, 0, size);
     out->Count = n;
     out->Parameter[n - 1] = EncParam{ EncoderImageItems, 0, EncoderParameterValueTypePointer, nullptr };
@@ -781,7 +786,7 @@ static WINAPI GpStatus tt_GdipCreateBitmapFromDirectDrawSurface(tt::IUnknown *su
         }
         refs.undo(s);   /* Unlock */
         if (b) {
-            if (tt_poke_copy(out, &b, sizeof(b))) refs.give(b);
+            if (tt_mem_writable(out, sizeof(b)) && tt_poke(out, b)) refs.give(b);
             else { refs.undo(b); st = InvalidParameter; }
         }
     }
@@ -853,8 +858,10 @@ static WINAPI GpStatus tt_GdipInitializePalette(UINT *pal, INT type, INT desired
     switch (type) {
     case PaletteTypeCustom: return Ok;
     case PaletteTypeOptimal: {
-        if (!b) return InvalidParameter;
-        if (desired < 0 || pal[1] < (UINT)desired) return GenericError;
+        if (!b || !tt_mem_writable(pal, 2 * sizeof(UINT))) return InvalidParameter;
+        UINT cap = 0;
+        tt_read_once(cap, pal + 1);
+        if (desired < 0 || cap < (UINT)desired) return GenericError;
         if (b->locked) return WrongState;
         /* an optimal palette of desired colours from the bitmap (WIC's median cut) */
         uint64_t s64 = 0;   /* a 1 bpp bitmap's 24 bpp copy can outgrow an INT */
@@ -873,8 +880,12 @@ static WINAPI GpStatus tt_GdipInitializePalette(UINT *pal, INT type, INT desired
         if (SUCCEEDED(hr)) hr = p->InitializeFromBitmap((IWICBitmapSource_ *)wb, (UINT)desired, transparent);
         if (SUCCEEDED(hr)) {
             std::vector<WICColor> c = wic_palette_get(p);
-            pal[0] = 0; pal[1] = (UINT)c.size();
-            memcpy(pal + 2, c.data(), c.size() * 4);
+            if (c.size() > cap) hr = E_FAIL;
+            else if (!tt_probe_write_array(pal, 2 + c.size(), sizeof(UINT))) hr = E_INVALIDARG;
+            else {
+                pal[0] = 0; pal[1] = (UINT)c.size();
+                if (!c.empty()) memcpy(pal + 2, c.data(), c.size() * 4);
+            }
         }
         if (p) p->Release();
         if (wb) wb->Release();
@@ -883,15 +894,20 @@ static WINAPI GpStatus tt_GdipInitializePalette(UINT *pal, INT type, INT desired
     case PaletteTypeFixedBW: case PaletteTypeFixedHalftone8: case PaletteTypeFixedHalftone27: case PaletteTypeFixedHalftone64:
     case PaletteTypeFixedHalftone125: case PaletteTypeFixedHalftone216: case PaletteTypeFixedHalftone252:
     case PaletteTypeFixedHalftone256: {
+        if (!tt_mem_writable(pal, 2 * sizeof(UINT))) return InvalidParameter;
+        UINT cap = 0;
+        tt_read_once(cap, pal + 1);
         bool ok;
         std::vector<WICColor> c = wic_predefined_palette((DWORD)type, false, &ok);
         if (!ok) return OutOfMemory;
-        if (pal[1] < c.size() + (transparent ? 1 : 0)) return GenericError;
+        size_t total = c.size() + (transparent ? 1 : 0);
+        if (cap < total) return GenericError;
+        if (!tt_probe_write_array(pal, 2 + total, sizeof(UINT))) return InvalidParameter;
         /* Windows (Wine's test_GdipInitializePalette): the palette type in the flags' second byte */
         pal[0] = (UINT)type << 8;
-        pal[1] = (UINT)c.size();
+        pal[1] = (UINT)total;
         memcpy(pal + 2, c.data(), c.size() * 4);
-        if (transparent) pal[2 + pal[1]++] = 0;
+        if (transparent) pal[2 + c.size()] = 0;
         return Ok;
     }
     }
@@ -921,9 +937,10 @@ static WINAPI GpStatus tt_GdipBitmapGetHistogram(GpBitmap *b, INT format, UINT n
     /* exactly the channels of the format (a pointer more or less is InvalidParameter) */
     for (int i = 0; i < 4; i++) if ((i < need) != (ch[i] != nullptr)) return InvalidParameter;
     if (b->locked) return WrongState;
-    for (int i = 0; i < need; i++) memset(ch[i], 0, 256 * sizeof(UINT));
+    for (int i = 0; i < need; i++) if (!tt_mem_writable(ch[i], 256 * sizeof(UINT))) return InvalidParameter;
     wic_buf row;   /* malloc + INT stride cap: a wide 1 bpp bitmap's 32 bpp row is OutOfMemory, not a wrapped size */
     if (b->w > 0x1fffffff || !row.alloc((size_t)b->w * 4)) return OutOfMemory;
+    for (int i = 0; i < need; i++) memset(ch[i], 0, 256 * sizeof(UINT));
     const wic_pf *pf = wic_pf_find(format == HistogramFormatPARGB ? GUID_WICPixelFormat32bppPBGRA : GUID_WICPixelFormat32bppBGRA);
     for (UINT y = 0; y < b->h; y++) {
         GpStatus st = gp_bitmap_read(b, GpRect{ 0, (INT)y, (INT)b->w, 1 }, pf, row.p, (INT)row.n);
@@ -1288,9 +1305,11 @@ static WINAPI GpStatus tt_GdipGetEffectParameterSize(Effect *e, UINT *size)
 }
 static WINAPI GpStatus tt_GdipGetEffectParameters(Effect *e, UINT *size, void *params)
 {
-    if (!e || !size || !params) return InvalidParameter;
+    if (!e || !size || !params || !tt_mem_writable(size, sizeof(*size))) return InvalidParameter;
     UINT n = effect_size(e->type);
-    if (*size < n) return InvalidParameter;
+    UINT cap = 0;
+    tt_read_once(cap, size);
+    if (cap < n || !tt_mem_writable(params, n)) return InvalidParameter;
     *size = n;
     memcpy(params, e->params, n);
     return Ok;
@@ -1343,7 +1362,9 @@ static WINAPI GpStatus tt_GdipBitmapApplyEffect(GpBitmap *b, Effect *e, const IN
 }
 static WINAPI GpStatus tt_GdipBitmapCreateApplyEffect(GpBitmap **inputs, INT n, Effect *e, const INT *roi, INT *outrc, GpBitmap **out, BOOL aux_flag, void **aux, INT *auxsize)
 {
-    if (!inputs || n != 1 || !inputs[0] || !e || !out) return InvalidParameter;
+    if (!inputs || n != 1 || !tt_mem_readable(inputs, sizeof(*inputs)) || !inputs[0] || !e || !out ||
+        !tt_mem_writable(out, sizeof(*out)) || (outrc && !tt_mem_writable(outrc, 4 * sizeof(INT))) ||
+        (roi && !tt_mem_readable(roi, 4 * sizeof(INT)))) return InvalidParameter;
     GpBitmap *src = inputs[0];
     GpRect rc{ 0, 0, (INT)src->w, (INT)src->h };
     if (roi) {
