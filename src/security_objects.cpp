@@ -554,7 +554,7 @@ void tt_object_sd_set_raw(tt_object *o, const BYTE *data, size_t len)
  * DuplicateHandle. Inline as base64 when that fits `room` (hb_msg::path[1024]); a longer one spills to a mode-0600
  * file in tt_rt_dir() referenced on the wire as "@sd:<basename>" and unlinked on import. One that cannot be sent or
  * read back ("@sd:" alone) is one that refuses everybody at the receiver, never none. */
-static bool sd_spill_path(const char *tag, char out[PATH_MAX])
+static bool sd_spill_path(const char *tag, std::string &out)
 {
     if (!tag || strncmp(tag, "@sd:", 4) != 0) return false;
     const char *bn = tag + 4;
@@ -568,8 +568,10 @@ static bool sd_spill_path(const char *tag, char out[PATH_MAX])
     extern const char *tt_rt_dir(void);
     const char *dir = tt_rt_dir();
     if (!dir || !*dir) return false;
-    int n = snprintf(out, PATH_MAX, "%s/%s", dir, bn);
-    return n > 0 && (size_t)n < PATH_MAX;
+    out.assign(dir);
+    out.push_back('/');
+    out.append(bn);
+    return true;
 }
 bool tt_object_sd_export(tt_object *o, std::string *out, size_t room)
 {
@@ -585,19 +587,18 @@ bool tt_object_sd_export(tt_object *o, std::string *out, size_t room)
     const char *dir = tt_rt_dir();
     if (!dir || !*dir) return true;
     static uint32_t sd_seq;
-    char bn[64], p[PATH_MAX];
+    char bn[64];
     snprintf(bn, sizeof bn, "sd-%u-%u", (unsigned)getpid(), __atomic_add_fetch(&sd_seq, 1u, __ATOMIC_RELAXED));
-    int n = snprintf(p, sizeof p, "%s/%s", dir, bn);
-    if (n <= 0 || (size_t)n >= sizeof p) return true;
+    std::string p = std::string(dir) + "/" + bn;
     int fd;
-    do { fd = open(p, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600); } while (fd < 0 && errno == EINTR);
+    do { fd = open(p.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600); } while (fd < 0 && errno == EINTR);
     if (fd < 0) return true;
     size_t off = 0;
     while (off < st.size()) {
         ssize_t w = write(fd, st.data() + off, st.size() - off);
         if (w <= 0) {
             if (w < 0 && errno == EINTR) continue;
-            close(fd); unlink(p); return true;
+            close(fd); unlink(p.c_str()); return true;
         }
         off += (size_t)w;
     }
@@ -612,25 +613,27 @@ void tt_object_sd_discard(const char *s)
     const char *tag = !strncmp(s, "@sd:", 4) ? s : strstr(s, "\nSD:@sd:");
     if (!tag) return;
     if (*tag == '\n') tag += 4;
-    char p[PATH_MAX];
+    std::string p;
     if (!sd_spill_path(tag, p)) return;
     struct stat st;
-    if (!lstat(p, &st) && S_ISREG(st.st_mode) && st.st_uid == geteuid())
-        unlink(p);
+    if (!lstat(p.c_str(), &st) && S_ISREG(st.st_mode) && st.st_uid == geteuid())
+        unlink(p.c_str());
 }
 void tt_object_sd_import(tt_object *o, const char *b64)
 {
     if (!o || !b64 || !*b64) return;
     std::vector<uint8_t> raw;
     if (!strncmp(b64, "@sd:", 4)) {
-        char p[PATH_MAX];
+        std::string p;
         int fd = -1;
         if (sd_spill_path(b64, p)) {
-            do { fd = open(p, O_RDONLY | O_NOFOLLOW | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+            do { fd = open(p.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK); } while (fd < 0 && errno == EINTR);
         }
         struct stat st;
         if (fd >= 0 && !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == geteuid()) {
-            unlink(p);
+            unlink(p.c_str());
+            int fl = fcntl(fd, F_GETFL, 0);
+            if (fl >= 0 && (fl & O_NONBLOCK)) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
             if (st.st_size >= 20 && (size_t)st.st_size <= TT_SD_MAX) {
                 raw.resize((size_t)st.st_size);
                 size_t off = 0;
@@ -1324,16 +1327,21 @@ static tt_object *open_named_kernel_obj(const char *n, DWORD need, DWORD *err)
     if (!o) {
         tt_named_sec s; DWORD se = 0;
         if (tt_named_section_open(nm, -1, 0, 0, false, &s, &se)) {
-            o = tt_object_new(TT_OBJ_MAPPING);
+            char *name_copy = strdup(nm);
+            o = name_copy ? tt_object_new(TT_OBJ_MAPPING) : nullptr;
             if (o) {
                 o->u.mapping.fd = s.fd; o->u.mapping.size = s.size; o->u.mapping.prot = s.prot;
-                o->name = strdup(nm); o->handles = 1;
+                o->name = name_copy; o->handles = 1;
                 if (s.hold >= 0) { o->u.mapping.hold = s.hold; o->u.mapping.slot = s.slot; o->u.mapping.held = true; }
             } else {
+                free(name_copy);
                 extern void tt_named_section_release(int fd, const char *name);
                 if (s.hold >= 0) { tt_named_section_unhold(s.hold, s.slot, nm); close(s.hold); }
                 else tt_named_section_release(s.fd, nm);
                 close(s.fd);
+                free(pn);
+                *err = ERROR_NOT_ENOUGH_MEMORY;
+                return nullptr;
             }
         }
     }

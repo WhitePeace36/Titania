@@ -1768,7 +1768,6 @@ constexpr int COMP_INFO_INVALID    = 0;
 constexpr int COMP_INFO_BLOCK_SIZE = 1;
 constexpr int COMP_INFO_LEVEL      = 2;
 
-constexpr size_t COMP_MAX_IO_SIZE = 256u * 1024u * 1024u;
 constexpr uint32_t MSZIP_BLOCK_SIZE = 32768u;
 constexpr uint32_t XPRESS_DEFAULT_BLOCK_SIZE = 65536u;
 constexpr size_t COMP_BUFMODE_HDR_SIZE = 24;
@@ -1912,8 +1911,8 @@ bool xpress_compress_raw(const uint8_t *in, size_t in_size, uint32_t level, std:
     constexpr size_t HASH_SIZE = 8192;
     constexpr size_t MAX_DIST = 8192;
     constexpr size_t WIN_MASK = MAX_DIST - 1;
-    std::vector<int32_t> head(HASH_SIZE, -1);
-    std::vector<int32_t> prev(MAX_DIST, -1);
+    std::vector<int64_t> head(HASH_SIZE, -1);
+    std::vector<int64_t> prev(MAX_DIST, -1);
     int max_chain = level ? 16 : 4;
 
     uint32_t flags = 0;
@@ -1943,9 +1942,9 @@ bool xpress_compress_raw(const uint8_t *in, size_t in_size, uint32_t level, std:
         size_t best_dist = 0;
         if (in_size - pos >= 3) {
             uint32_t h = lz77_hash3(in + pos);
-            int32_t cand = head[h];
+            int64_t cand = head[h];
             prev[pos & WIN_MASK] = cand;
-            head[h] = (int32_t)pos;
+            head[h] = (int64_t)pos;
             int steps = 0;
             while (cand >= 0 && steps < max_chain) {
                 if ((size_t)cand >= pos) break;
@@ -1963,7 +1962,7 @@ bool xpress_compress_raw(const uint8_t *in, size_t in_size, uint32_t level, std:
                         if (best_len >= 279) break;
                     }
                 }
-                int32_t next_cand = prev[(size_t)cand & WIN_MASK];
+                int64_t next_cand = prev[(size_t)cand & WIN_MASK];
                 if (next_cand >= cand) break;
                 cand = next_cand;
                 steps++;
@@ -2007,7 +2006,7 @@ bool xpress_compress_raw(const uint8_t *in, size_t in_size, uint32_t level, std:
                 if (in_size - p2 >= 3) {
                     uint32_t h2 = lz77_hash3(in + p2);
                     prev[p2 & WIN_MASK] = head[h2];
-                    head[h2] = (int32_t)p2;
+                    head[h2] = (int64_t)p2;
                 }
             }
             pos += best_len;
@@ -2598,7 +2597,12 @@ bool compress_buffer_mode(DWORD algo, uint32_t block_size, uint32_t level, const
 {
     out.clear();
     uint32_t eff_bs = block_size ? block_size : (algo == COMP_ALG_MSZIP ? MSZIP_BLOCK_SIZE : XPRESS_DEFAULT_BLOCK_SIZE);
-    uint32_t nblocks = in_size ? (uint32_t)((in_size + eff_bs - 1) / eff_bs) : 0;
+    uint32_t nblocks = 0;
+    if (in_size) {
+        uint64_t nb = ((uint64_t)in_size - 1u) / (uint64_t)eff_bs + 1u;
+        if (nb > UINT32_MAX) return false;
+        nblocks = (uint32_t)nb;
+    }
 
     out.insert(out.end(), COMP_BUFMODE_MAGIC, COMP_BUFMODE_MAGIC + 4);
     wr_le16(out, (uint16_t)COMP_BUFMODE_HDR_SIZE);
@@ -2640,7 +2644,7 @@ bool decompress_buffer_mode(DWORD algo, const uint8_t *in, size_t in_size, uint8
     uint32_t block_size   = rd_le32(in + 16);
     uint32_t nblocks      = rd_le32(in + 20);
 
-    if (total_uncomp > (uint64_t)COMP_MAX_IO_SIZE) {
+    if (total_uncomp > (uint64_t)SIZE_MAX) {
         *err = COMP_ERR_NOT_ENOUGH_MEMORY;
         return false;
     }
@@ -3016,7 +3020,6 @@ static WINAPI BOOL tt_Compress(void *CompressorHandle, const void *UncompressedD
     if (!tt_mem_writable(CompressedDataSize, sizeof(SIZE_T))) { tt_set_last_error(COMP_ERR_NOACCESS); return FALSE; }
     if (UncompressedDataSize > 0 && !UncompressedData) { tt_set_last_error(COMP_ERR_INVALID_PARAMETER); return FALSE; }
     if (CompressedBufferSize > 0 && !CompressedBuffer) { tt_set_last_error(COMP_ERR_INVALID_PARAMETER); return FALSE; }
-    if (UncompressedDataSize > COMP_MAX_IO_SIZE) { tt_set_last_error(COMP_ERR_NOT_ENOUGH_MEMORY); return FALSE; }
     if (UncompressedDataSize > 0 && !tt_mem_readable(UncompressedData, (size_t)UncompressedDataSize)) {
         tt_set_last_error(COMP_ERR_NOACCESS);
         return FALSE;
@@ -3127,8 +3130,7 @@ static BOOL decompress_body(CompObj *co, const void *CompressedData, SIZE_T Comp
     /* raw LZMS decodes exactly UncompressedBufferSize bytes (the caller keeps the original size), in place */
     if (co->raw && co->algo == COMP_ALG_LZMS) {
         DWORD lerr = 0;
-        if (UncompressedBufferSize > COMP_MAX_IO_SIZE) lerr = COMP_ERR_NOT_ENOUGH_MEMORY;
-        else if (UncompressedBufferSize && !tt_mem_writable(UncompressedBuffer, (size_t)UncompressedBufferSize)) lerr = COMP_ERR_NOACCESS;
+        if (UncompressedBufferSize && !tt_mem_writable(UncompressedBuffer, (size_t)UncompressedBufferSize)) lerr = COMP_ERR_NOACCESS;
         else if (!tt_lzms_decompress((const uint8_t *)CompressedData, (size_t)CompressedDataSize, (uint8_t *)UncompressedBuffer,
                                      (size_t)UncompressedBufferSize)) lerr = COMP_ERR_BAD_BUFFER;
         else if (!UncompressedBuffer) { *UncompressedDataSize = 0; lerr = COMP_ERR_INSUFFICIENT_BUF; }
@@ -3154,9 +3156,8 @@ static BOOL decompress_body(CompObj *co, const void *CompressedData, SIZE_T Comp
          * below its final o.n), so untouched pages stay unfaulted, as on Windows */
         size_t probe = (size_t)UncompressedBufferSize;
         if (probe > 1024 * 1024) {
-            OutBuf c{nullptr, 0, probe < COMP_MAX_IO_SIZE ? probe : COMP_MAX_IO_SIZE};
+            OutBuf c{nullptr, 0, probe};
             DWORD cerr = 0;
-            /* output reaching the count cap (> 256 MiB) may run past it in the real decode: probe all */
             if (decompress_raw_algo(co->algo, in, (size_t)CompressedDataSize, c, &cerr) ||
                 cerr != COMP_ERR_NOT_ENOUGH_MEMORY) probe = c.n;
         }
@@ -3171,7 +3172,7 @@ static BOOL decompress_body(CompObj *co, const void *CompressedData, SIZE_T Comp
         }
         if (err != COMP_ERR_NOT_ENOUGH_MEMORY) { tt_set_last_error(err); return FALSE; }
     }
-    OutBuf count{nullptr, 0, COMP_MAX_IO_SIZE};
+    OutBuf count{nullptr, 0, SIZE_MAX};
     if (decompress_raw_algo(co->algo, in, (size_t)CompressedDataSize, count, &err)) {
         *UncompressedDataSize = count.n;
         err = COMP_ERR_INSUFFICIENT_BUF;
@@ -3190,7 +3191,6 @@ static WINAPI BOOL tt_Decompress(void *DecompressorHandle, const void *Compresse
     if (CompressedDataSize > 0 && !CompressedData) { tt_set_last_error(COMP_ERR_INVALID_PARAMETER); return FALSE; }
     if (UncompressedBufferSize > 0 && !UncompressedBuffer) { tt_set_last_error(COMP_ERR_INVALID_PARAMETER); return FALSE; }
     if (CompressedDataSize == 0) { tt_set_last_error(COMP_ERR_BAD_BUFFER); return FALSE; }
-    if (CompressedDataSize > COMP_MAX_IO_SIZE) { tt_set_last_error(COMP_ERR_NOT_ENOUGH_MEMORY); return FALSE; }
     if (!tt_mem_readable(CompressedData, (size_t)CompressedDataSize)) {
         tt_set_last_error(COMP_ERR_NOACCESS);
         return FALSE;

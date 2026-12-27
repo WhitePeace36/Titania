@@ -3271,16 +3271,19 @@ static bool ber_parse_oid(const BYTE *val, size_t vlen, std::vector<uint32_t> &o
     if (vlen == 0) return true;
     size_t i = 0;
     uint64_t first = 0;
+    bool first_ended = false;
     while (i < vlen) {
         BYTE b = val[i++];
         first = (first << 7) | (b & 0x7Fu);
-        if ((b & 0x80) == 0) break;
-        if (first > 0xFFFFFFFFull) return false;
+        if (first > 0xFFFFFFFFull + 80ull) return false;
+        if ((b & 0x80) == 0) { first_ended = true; break; }
     }
+    if (!first_ended) return false;
     if (first < 40) { out.push_back(0); out.push_back((uint32_t)first); }
     else if (first < 80) { out.push_back(1); out.push_back((uint32_t)(first - 40)); }
     else { out.push_back(2); out.push_back((uint32_t)(first - 80)); }
-    while (i < vlen && out.size() < 128) {
+    while (i < vlen) {
+        if (out.size() >= 128) return false; /* RFC 2578 / MAXOBJIDSIZE: max 128 sub-identifiers */
         uint64_t sub = 0;
         bool ended = false;
         while (i < vlen) {
@@ -4665,13 +4668,21 @@ static WINAPI DWORD tt_SnmpDecodeMsg(HANDLE sess, HANDLE *pSrc, HANDLE *pDst, HA
             !ber_read_tlv(bv, bl, bpos, vt, vv, vl))
             break;
         WinSnmpVb item;
-        if (!ber_parse_oid(ov, ol, item.oid)) break;
+        if (!ber_parse_oid(ov, ol, item.oid)) {
+            auto &st = wsnmp_state(); tt::ScopedLock lk(st.mu); wsnmp_set_err_locked(st, sess, SNMPAPI_MESSAGE_INVALID_);
+            return SNMPAPI_FAILURE_;
+        }
         item.syntax = vt;
         if (vt == 0x02) { int64_t iv = 0; if (ber_parse_int(vv, vl, iv)) item.snum = (int32_t)iv; }
         else if (vt == 0x41 || vt == 0x42 || vt == 0x43 || vt == 0x47) { int64_t uv = 0; if (ber_parse_int(vv, vl, uv)) item.unum = (uint32_t)uv; }
         else if (vt == 0x46) { int64_t uv = 0; if (ber_parse_int(vv, vl, uv)) { item.c64.hipart = (uint32_t)((uint64_t)uv >> 32); item.c64.lopart = (uint32_t)uv; } }
         else if (vt == 0x03 || vt == 0x04 || vt == 0x40 || vt == 0x44 || vt == 0x45) item.octets.assign(vv, vv + vl);
-        else if (vt == 0x06) ber_parse_oid(vv, vl, item.val_oid);
+        else if (vt == 0x06) {
+            if (!ber_parse_oid(vv, vl, item.val_oid)) {
+                auto &st = wsnmp_state(); tt::ScopedLock lk(st.mu); wsnmp_set_err_locked(st, sess, SNMPAPI_MESSAGE_INVALID_);
+                return SNMPAPI_FAILURE_;
+            }
+        }
         pdu.vbs.push_back(std::move(item));
     }
 

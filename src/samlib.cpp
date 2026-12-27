@@ -623,13 +623,10 @@ struct SamBufBuilder {
     void add_oem(size_t os_offset, const std::string &s) { oem_fields.push_back({ os_offset, s }); }
     void add_raw(size_t ptr_offset, const std::vector<BYTE> &b) { raw_fields.push_back({ ptr_offset, b }); }
 
-    static constexpr size_t kSamMaxBuildBytes_ = 64u * 1024u * 1024u;
-
     static bool add_aligned(size_t cur, size_t nb, size_t *out) {
         size_t s = 0;
         if (!tt::checked_add(cur, nb, &s) || !tt::checked_add(s, (size_t)7u, &s)) return false;
         s &= ~size_t(7u);
-        if (s > kSamMaxBuildBytes_) return false;
         *out = s;
         return true;
     }

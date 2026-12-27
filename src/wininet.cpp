@@ -5171,7 +5171,7 @@ BOOL ftp_get_file_impl(HANDLE c, const std::string &remote, const std::string &l
     int oflags = O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK | (fail_if_exists ? O_EXCL : 0);
     std::string beside;   /* the old file stays until the new one is whole */
     int lfd = fail_if_exists ? -1 : tt_save_beside(local_unix, beside);
-    if (lfd < 0) lfd = open(local_unix.c_str(), oflags, 0644);
+    if (lfd < 0) do { lfd = open(local_unix.c_str(), oflags, 0644); } while (lfd < 0 && errno == EINTR);
     if (lfd < 0) {
         int saved_errno = errno;
         tt_InternetCloseHandle(fh);
@@ -5185,6 +5185,8 @@ BOOL ftp_get_file_impl(HANDLE c, const std::string &remote, const std::string &l
         tt_set_last_error(ERROR_ACCESS_DENIED);
         return FALSE;
     }
+    int lfl = fcntl(lfd, F_GETFL, 0);
+    if (lfl >= 0 && (lfl & O_NONBLOCK)) (void)fcntl(lfd, F_SETFL, lfl & ~O_NONBLOCK);
 
     std::unique_ptr<char[]> heap(new (std::nothrow) char[65536]);
     char stk[2048];
@@ -5243,7 +5245,8 @@ BOOL ftp_put_file_impl(HANDLE c, const std::string &local_win, const std::string
     std::string local_unix = u;
     free(u);
 
-    int lfd = open(local_unix.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    int lfd;
+    do { lfd = open(local_unix.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC); } while (lfd < 0 && errno == EINTR);
     if (lfd < 0) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
     struct stat st;
     if (fstat(lfd, &st) != 0 || !S_ISREG(st.st_mode)) {
@@ -6869,8 +6872,8 @@ template <class C> BOOL cache_create_entry(const std::string &url, DWORD expecte
 
     std::string content_unix = g_cache_dir_unix + "/Content";
     std::string content_win = g_cache_dir_win + "\\Content";
+    pthread_mutex_unlock(&g_cache_mu);
     if (!ensure_dir_p(content_unix)) {
-        pthread_mutex_unlock(&g_cache_mu);
         tt_set_last_error(ERROR_PATH_NOT_FOUND);
         return FALSE;
     }
@@ -6885,7 +6888,6 @@ template <class C> BOOL cache_create_entry(const std::string &url, DWORD expecte
                        ? (MAX_PATH - 1 - content_win.size() - 1 - suffix_len)
                        : 0;
     if (avail == 0) {
-        pthread_mutex_unlock(&g_cache_mu);
         tt_set_last_error(ERROR_PATH_NOT_FOUND);
         return FALSE;
     }
@@ -6896,14 +6898,14 @@ template <class C> BOOL cache_create_entry(const std::string &url, DWORD expecte
     unsigned pid_mix = ((unsigned)getpid() ^ (unsigned)(tt_qpc_100ns() & 0xFFFFu)) & 0xFFFFu;
     int fd = -1;
     for (int tries = 0; tries < 64; tries++) {
-        DWORD seq = ++g_cache_file_seq;
+        DWORD seq = __atomic_add_fetch(&g_cache_file_seq, 1u, __ATOMIC_RELAXED);
         char fname[128];
         if (!safe_ext.empty())
             snprintf(fname, sizeof fname, "%s_%08x_%04x_%x.%s", stem.c_str(), (unsigned)(h & 0xFFFFFFFFu), pid_mix, seq, safe_ext.c_str());
         else
             snprintf(fname, sizeof fname, "%s_%08x_%04x_%x", stem.c_str(), (unsigned)(h & 0xFFFFFFFFu), pid_mix, seq);
         std::string u_path = content_unix + "/" + fname;
-        fd = open(u_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+        do { fd = open(u_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644); } while (fd < 0 && errno == EINTR);
         if (fd >= 0) {
             close(fd);
             created_unix = std::move(u_path);
@@ -6912,7 +6914,6 @@ template <class C> BOOL cache_create_entry(const std::string &url, DWORD expecte
         }
         if (errno != EEXIST) break;
     }
-    pthread_mutex_unlock(&g_cache_mu);
 
     if (fd < 0 || win_path.empty()) {
         tt_set_last_error(ERROR_ACCESS_DENIED);
@@ -7372,7 +7373,8 @@ template <class C> HANDLE cache_retrieve_stream(const std::string &url, void *in
     }
 
     int open_flags = O_RDONLY | O_NONBLOCK | O_CLOEXEC | (owned_file ? O_NOFOLLOW : 0);
-    int fd = open(local_path.c_str(), open_flags);
+    int fd;
+    do { fd = open(local_path.c_str(), open_flags); } while (fd < 0 && errno == EINTR);
     if (fd < 0) {
         pthread_mutex_lock(&g_cache_mu);
         cache_unpin_entry_unlock(url, entry_id);
@@ -9059,6 +9061,7 @@ struct UrlCacheEntryHandleObj {
     std::string url;
     int fd = -1;
     int refs = 1;
+    uint64_t entry_id = 0;
 };
 struct Uc2Blob {
     uint32_t refs;
@@ -9141,7 +9144,8 @@ void uc2_handle_release(UrlCacheEntryHandleObj *obj)
     pthread_mutex_unlock(&g_uc2_mu);
     if (destroy) {
         if (obj->fd >= 0) close(obj->fd);
-        cache_unlock_file(obj->url, 0);
+        pthread_mutex_lock(&g_cache_mu);
+        cache_unpin_entry_unlock(obj->url, obj->entry_id);
         delete obj;
     }
 }
@@ -9653,16 +9657,17 @@ static WINAPI DWORD tt_UrlCacheRetrieveEntryFile(void *h_appcache, const WCHAR *
     ensure_cache_init_locked();
     auto it = g_cache_entries->find(u);
     if (it == g_cache_entries->end()) { pthread_mutex_unlock(&g_cache_mu); return ERROR_FILE_NOT_FOUND; }
-    if (out_h) it->second.lock_count++;
+    uint64_t entry_id = 0;
+    if (out_h) { it->second.lock_count++; entry_id = it->second.id; }
     CacheEntry copy = it->second;
     pthread_mutex_unlock(&g_cache_mu);
     uc2_build_entry_info(copy, info);
     if (out_h) {
-        auto *obj = new (std::nothrow) UrlCacheEntryHandleObj{ u, -1, 1 };
-        if (!obj) { cache_unlock_file(u, 0); tt_UrlCacheFreeEntryInfo(info); return ERROR_NOT_ENOUGH_MEMORY; }
+        auto *obj = new (std::nothrow) UrlCacheEntryHandleObj{ u, -1, 1, entry_id };
+        if (!obj) { pthread_mutex_lock(&g_cache_mu); cache_unpin_entry_unlock(u, entry_id); tt_UrlCacheFreeEntryInfo(info); return ERROR_NOT_ENOUGH_MEMORY; }
         pthread_mutex_lock(&g_uc2_mu);
         if (!g_uc2_handles) g_uc2_handles = new (std::nothrow) std::map<uintptr_t, UrlCacheEntryHandleObj *>;
-        if (!g_uc2_handles) { pthread_mutex_unlock(&g_uc2_mu); delete obj; cache_unlock_file(u, 0); tt_UrlCacheFreeEntryInfo(info); return ERROR_NOT_ENOUGH_MEMORY; }
+        if (!g_uc2_handles) { pthread_mutex_unlock(&g_uc2_mu); delete obj; pthread_mutex_lock(&g_cache_mu); cache_unpin_entry_unlock(u, entry_id); tt_UrlCacheFreeEntryInfo(info); return ERROR_NOT_ENOUGH_MEMORY; }
         uintptr_t id = g_uc2_next++;
         (*g_uc2_handles)[id] = obj;
         pthread_mutex_unlock(&g_uc2_mu);
@@ -9689,7 +9694,8 @@ static WINAPI DWORD tt_UrlCacheRetrieveEntryStream(void *h_appcache, const WCHAR
     std::string local_path = it->second.local_file_unix;
     CacheEntry copy = it->second;
     pthread_mutex_unlock(&g_cache_mu);
-    int fd = open(local_path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    int fd;
+    do { fd = open(local_path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK); } while (fd < 0 && errno == EINTR);
     struct stat st;
     if (fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
         if (fd >= 0) close(fd);
@@ -9697,11 +9703,13 @@ static WINAPI DWORD tt_UrlCacheRetrieveEntryStream(void *h_appcache, const WCHAR
         cache_unpin_entry_unlock(u, entry_id);
         return ERROR_FILE_NOT_FOUND;
     }
-    auto *obj = new (std::nothrow) UrlCacheEntryHandleObj{ u, fd, 1 };
-    if (!obj) { close(fd); cache_unlock_file(u, 0); return ERROR_NOT_ENOUGH_MEMORY; }
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0 && (fl & O_NONBLOCK)) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
+    auto *obj = new (std::nothrow) UrlCacheEntryHandleObj{ u, fd, 1, entry_id };
+    if (!obj) { close(fd); pthread_mutex_lock(&g_cache_mu); cache_unpin_entry_unlock(u, entry_id); return ERROR_NOT_ENOUGH_MEMORY; }
     pthread_mutex_lock(&g_uc2_mu);
     if (!g_uc2_handles) g_uc2_handles = new (std::nothrow) std::map<uintptr_t, UrlCacheEntryHandleObj *>;
-    if (!g_uc2_handles) { pthread_mutex_unlock(&g_uc2_mu); close(fd); delete obj; cache_unlock_file(u, 0); return ERROR_NOT_ENOUGH_MEMORY; }
+    if (!g_uc2_handles) { pthread_mutex_unlock(&g_uc2_mu); close(fd); delete obj; pthread_mutex_lock(&g_cache_mu); cache_unpin_entry_unlock(u, entry_id); return ERROR_NOT_ENOUGH_MEMORY; }
     uintptr_t id = g_uc2_next++;
     (*g_uc2_handles)[id] = obj;
     pthread_mutex_unlock(&g_uc2_mu);

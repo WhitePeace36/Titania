@@ -112,6 +112,21 @@ static int open_eintr(const char *path, int flags, mode_t mode = 0)
     do { fd = open(path, flags | O_CLOEXEC, mode); } while (fd < 0 && errno == EINTR);
     return fd;
 }
+/* Non-blocking regular-file open: avoids FIFO hangs under locks (H20-S5-15). */
+static int open_reg_eintr(const char *path, int flags, mode_t mode = 0)
+{
+    int fd = open_eintr(path, flags | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC, mode);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        errno = EINVAL;
+        return -1;
+    }
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0 && (fl & O_NONBLOCK)) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
+    return fd;
+}
 namespace {
 FILE *fopen_regular_ro(const char *path)
 {
@@ -738,7 +753,7 @@ DWORD write_status(const std::string &name, const status &s)
     std::string p = state_path(name);
     DWORD err = write_atomic(p, std::string(b, SIZE));
     if (!err || p.empty()) return err;
-    int fd = open_eintr(p.c_str(), O_WRONLY | O_NOFOLLOW | O_CLOEXEC);
+    int fd = open_reg_eintr(p.c_str(), O_WRONLY);
     if (fd < 0) return err;
     ssize_t w;
     do { w = pwrite(fd, b, SIZE, 0); } while (w < 0 && errno == EINTR);
@@ -1589,7 +1604,7 @@ static WINAPI BOOL tt_DeleteService(HANDLE h)
         if (!lk.ok) return FALSE;
         config c;
         if (!load_config(s.name, c) || c.deleted) { tt_set_last_error(ERROR_SERVICE_MARKED_FOR_DELETE); return FALSE; }
-        const int fd = open_eintr(conf_path(s.name).c_str(), O_WRONLY | O_APPEND | O_CLOEXEC | O_NOFOLLOW);   /* (a line more: hardly ever needs room on a full disk) */
+        const int fd = open_reg_eintr(conf_path(s.name).c_str(), O_WRONLY | O_APPEND);   /* (a line more: hardly ever needs room on a full disk) */
         const bool ok = fd >= 0 && tt_write_all_fd(fd, DELETED, sizeof DELETED - 1);
         const DWORD err = ok ? 0 : tt_errno_to_win(errno);
         if (fd >= 0) close(fd);
@@ -2524,7 +2539,7 @@ static void record_started_service(DWORD pid, uint64_t start)
     char line[96];
     int n = snprintf(line, sizeof line, "%llu %u %llu\n", (unsigned long long)cookie, (unsigned)pid, (unsigned long long)start);
     if (n <= 0 || n >= (int)sizeof line) return;
-    int fd = in_dir([] { return open_eintr(started_path().c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600); });
+    int fd = in_dir([] { return open_reg_eintr(started_path().c_str(), O_WRONLY | O_CREAT | O_APPEND, 0600); });
     if (fd < 0) return;
     (void)tt_write_all_fd(fd, line, (size_t)n);
     close(fd);
@@ -4541,11 +4556,18 @@ void deliver(tt_object *th, SERVICE_NOTIFY_2W_ *n, void *cb, const Sight &r, con
             if (list) memcpy(list, a.data(), a.size());
         }
     }
-    n->dwNotificationStatus = 0;
-    memcpy(n->ServiceStatus, r.st, sizeof r.st);
-    n->dwNotificationTriggered = r.bit;
-    n->pszServiceNames = list;
-    if (!tt_queue_apc(th->u.thread.t, (void (WINAPI *)(ULONG_PTR))cb, (ULONG_PTR)n) && list) tt_heap_free(list);
+    bool poked = tt_poke(&n->dwNotificationStatus, (DWORD)0) &&
+                 tt_poke_copy(n->ServiceStatus, r.st, sizeof r.st) &&
+                 tt_poke(&n->dwNotificationTriggered, r.bit) &&
+                 tt_poke(&n->pszServiceNames, list);
+    if (!poked) {
+        if (list) tt_heap_free(list);
+        return;
+    }
+    if (!tt_queue_apc(th->u.thread.t, (void (WINAPI *)(ULONG_PTR))cb, (ULONG_PTR)n) && list) {
+        tt_poke(&n->pszServiceNames, (WCHAR *)nullptr);
+        tt_heap_free(list);
+    }
 }
 
 /* Sleeps until a file below <prefix>/services changes, a watched service's process ends or kick_watches() (bug: woke

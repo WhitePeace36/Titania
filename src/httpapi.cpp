@@ -2650,6 +2650,11 @@ void *io_thread_main(void *)
     std::vector<int> pfd_kind;       /* 0 = wake, 1 = listener, 2 = conn */
     std::vector<uint64_t> pfd_id;    /* monotonic listener->id / conn->conn_id (H6) */
     std::vector<AsyncDone> done;
+    /* Reusable heap I/O buffer keeps io_thread_main() stack frame < 4 KiB (H20-S5-01). */
+    std::unique_ptr<char[]> io_heap(new (std::nothrow) char[FILE_STREAM_CHUNK]);
+    char io_fallback[2048];
+    char *io_buf = io_heap ? io_heap.get() : io_fallback;
+    const size_t io_buf_sz = io_heap ? FILE_STREAM_CHUNK : sizeof(io_fallback);
 
     for (;;) {
         pfds.clear();
@@ -2690,12 +2695,11 @@ void *io_thread_main(void *)
                 HttpConn *c = kv.second;
                 if (!c->tx_error && !c->closing && c->tx_needs_file_refill()) {
                     const TxSegment &seg = c->tx_segs.front();
-                    size_t want = (size_t)std::min<uint64_t>(seg.file_rem, FILE_STREAM_CHUNK);
+                    size_t want = (size_t)std::min<uint64_t>(seg.file_rem, io_buf_sz);
                     refills.push_back({ c->conn_id, c->fd, seg.fd, seg.file_off, want });
                 }
             }
             if (!refills.empty()) {
-                char chunk[FILE_STREAM_CHUNK];
                 bool flushed_done = false;
                 for (int burst = 0; burst < 8 && !refills.empty(); burst++) {
                     pthread_mutex_unlock(&g_mu);
@@ -2704,8 +2708,8 @@ void *io_thread_main(void *)
                     results.reserve(refills.size());
                     for (const auto &rf : refills) {
                         RefillRes res{ rf.cid, rf.cfd, rf.ffd, rf.off, -1, tt::TryBuf() };
-                        ssize_t got = tt_pread_some(rf.ffd, chunk, rf.want, rf.off);
-                        if (got > 0 && res.data.append(chunk, (size_t)got)) res.got = got;
+                        ssize_t got = tt_pread_some(rf.ffd, io_buf, rf.want, rf.off);
+                        if (got > 0 && res.data.append(io_buf, (size_t)got)) res.got = got;
                         else res.got = -1;
                         results.push_back(std::move(res));
                     }
@@ -2727,7 +2731,7 @@ void *io_thread_main(void *)
                         FlushRes fr = flush_tx_locked(c, done);
                         if (fr == FlushRes::Pending && c->tx_needs_file_refill()) {
                             const TxSegment &ns = c->tx_segs.front();
-                            size_t want = (size_t)std::min<uint64_t>(ns.file_rem, FILE_STREAM_CHUNK);
+                            size_t want = (size_t)std::min<uint64_t>(ns.file_rem, io_buf_sz);
                             refills.push_back({ c->conn_id, c->fd, ns.fd, ns.file_off, want });
                         }
                     }
@@ -2867,12 +2871,12 @@ void *io_thread_main(void *)
                 }
 
                 if (rev & (POLLIN | POLLHUP | POLLERR)) {
-                    char tmp[16384];
+                    const size_t recv_cap = std::min<size_t>(io_buf_sz, 16384);
                     for (;;) {
                         ssize_t r;
-                        do r = recv(c->fd, tmp, sizeof tmp, 0); while (r < 0 && errno == EINTR);
+                        do r = recv(c->fd, io_buf, recv_cap, 0); while (r < 0 && errno == EINTR);
                         if (r > 0) {
-                            c->rx_buf.append(tmp, (size_t)r);
+                            c->rx_buf.append(io_buf, (size_t)r);
                             process_conn_rx_locked(c, done);
                             if (!find_conn_by_id_fd_locked(cid, cfd)) break;
                             if (c->rx_avail() >= MAX_READ_BUF || c->decoded_avail() >= MAX_READ_BUF) break;
@@ -2902,10 +2906,10 @@ void *io_thread_main(void *)
                 if (idx >= g_draining_fds.size()) continue;
                 bool done_drain = (rev & (POLLNVAL | POLLERR)) != 0;
                 if (!done_drain && (rev & (POLLIN | POLLHUP))) {
-                    char discard[4096];
+                    const size_t drain_cap = std::min<size_t>(io_buf_sz, 4096);
                     for (int it = 0; it < MAX_DRAIN_ITERS_PER_TICK; it++) {
                         ssize_t r;
-                        do r = recv(dfd, discard, sizeof discard, 0); while (r < 0 && errno == EINTR);
+                        do r = recv(dfd, io_buf, drain_cap, 0); while (r < 0 && errno == EINTR);
                         if (r > 0) {
                             g_draining_fds[idx].drained += (size_t)r;
                             if (g_draining_fds[idx].drained >= MAX_DRAIN_BYTES) {

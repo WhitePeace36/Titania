@@ -2039,13 +2039,25 @@ static WINAPI ULONG tt_FlushTraceA(ULONG64 h, const char *name, void *props) { r
 
 static ULONG query_all_traces_impl(void **props, ULONG count, ULONG *ret, bool wide)
 {
-    if (!ret || !tt_mem_writable(ret, sizeof(*ret)) || count > MAX_SESSIONS || (count && !props))
+    if (!ret || !tt_mem_writable(ret, sizeof(*ret)) || (count && !props))
         return ERROR_INVALID_PARAMETER;
+    size_t arr_bytes = 0;
+    if (count && !tt::checked_mul<size_t>(count, sizeof *props, &arr_bytes))
+        return ERROR_NOACCESS;
     void *copy[MAX_SESSIONS];
-    if (!tt_peek_copy(copy, props, count * sizeof *props)) return ERROR_NOACCESS;
+    ULONG staged = count < MAX_SESSIONS ? count : (ULONG)MAX_SESSIONS;
+    if (staged && !tt_peek_copy(copy, props, staged * sizeof *props)) return ERROR_NOACCESS;
+    for (ULONG i = 0; i < staged; i++)
+        if (!copy[i]) return ERROR_INVALID_PARAMETER;
+    for (ULONG base = staged; base < count; ) {
+        ULONG chunk = (count - base) < MAX_SESSIONS ? (count - base) : (ULONG)MAX_SESSIONS;
+        void *tmp[MAX_SESSIONS];
+        if (!tt_peek_copy(tmp, props + base, chunk * sizeof *props)) return ERROR_NOACCESS;
+        for (ULONG i = 0; i < chunk; i++)
+            if (!tmp[i]) return ERROR_INVALID_PARAMETER;
+        base += chunk;
+    }
     props = copy;
-    for (ULONG i = 0; i < count; i++)
-        if (!props[i]) return ERROR_INVALID_PARAMETER;
     tt::ScopedLock lock(etw_lock);
     ensure_system_sessions_locked();
     if (!count) {
@@ -2058,7 +2070,7 @@ static ULONG query_all_traces_impl(void **props, ULONG count, ULONG *ret, bool w
     ULONG written = 0, total = 0;
     for (ULONG i = 0; i < MAX_SESSIONS; i++) {
         if (!sessions[i].active) continue;
-        if (written < count) {
+        if (written < staged) {
             if (trace_props_check(props[written]) != ERROR_SUCCESS) continue;
             ULONG we = write_session_props(sessions[i], props[written], wide);
             if (we == ERROR_BAD_LENGTH) continue;

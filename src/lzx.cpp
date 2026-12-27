@@ -54,17 +54,18 @@ struct Tree {
 };
 
 struct Bits {
-    const uint8_t *p, *end;
+    const uint8_t *in, *p, *end;
     uint32_t buf = 0;
     int n = 0;
     int pad = 0;   /* 16-bit words taken from beyond the end (zeros): a frame's last symbol may look ahead */
-    Bits(const uint8_t *d, size_t len) : p(d), end(d + len) {}
+    bool odd_tail = false; /* last real word was a 1-byte odd tail (end - p == 1) */
+    Bits(const uint8_t *d, size_t len) : in(d), p(d), end(d + len) {}
     void need(int k)
     {
         while (n < k) {
             uint32_t w = 0;
             if (end - p >= 2) { w = (uint32_t)(p[0] | p[1] << 8); p += 2; }
-            else if (end - p == 1) { w = p[0]; p = end; }
+            else if (end - p == 1) { w = p[0]; p = end; odd_tail = true; }
             else pad++;
             buf |= w << (16 - n);
             n += 16;
@@ -78,9 +79,13 @@ struct Bits {
     {
         int whole = n / 16, rem = n % 16;
         while (whole > 0 && pad > 0) { whole--; pad--; }   /* words from beyond the end were never there */
-        p -= 2 * whole;
-        if (!rem && skip_word_if_aligned) p += 2;
-        n = 0; buf = 0;
+        if (whole > 0) {
+            size_t back = (size_t)(2 * whole - (odd_tail ? 1 : 0));
+            size_t avail = (size_t)(p - in);
+            p -= back <= avail ? back : avail;
+        }
+        if (!rem && skip_word_if_aligned) p = (end - p >= 2) ? p + 2 : end;
+        n = 0; buf = 0; pad = 0; odd_tail = false;
     }
 };
 } // namespace

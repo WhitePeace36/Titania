@@ -11,6 +11,7 @@
 #include "util/ascii.h"
 #include "util/base64.h"
 #include "util/guest_copy.h"
+#include "util/peek_len.h"
 #include "util/random.h"
 #include "util/try_alloc.h"
 #include <openssl/evp.h>
@@ -129,10 +130,7 @@ constexpr const char *WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 constexpr ULONG WS_PROTOCOL_VERSION = 13;
 constexpr ULONG WS_DEFAULT_BUF_SIZE = 4096;
 constexpr ULONG WS_MIN_BUF_SIZE     = 16;
-constexpr ULONG WS_MAX_BUF_SIZE     = 64u * 1024u * 1024u;
 constexpr ULONG WS_DEFAULT_KEEPALIVE_MS = 30000;
-constexpr size_t WS_MAX_QUEUE_DEPTH = 4096;
-constexpr size_t WS_MAX_FRAME_PAYLOAD = 256u * 1024u * 1024u;
 
 enum {
     OP_CONT   = 0,
@@ -495,7 +493,7 @@ HRESULT parse_properties(ParsedWsProps &out, const WEB_SOCKET_PROPERTY *props, U
             ULONG v = 0;
             if (!p.pvValue || p.ulValueSize != sizeof(ULONG) || !tt_peek_copy(&v, p.pvValue, sizeof v))
                 return WS_E_INVALIDARG;
-            if (v < WS_MIN_BUF_SIZE || v > WS_MAX_BUF_SIZE) return WS_E_INVALIDARG;
+            if (v < WS_MIN_BUF_SIZE) return WS_E_INVALIDARG;
             out.recv_buf_size = v;
             break;
         }
@@ -503,7 +501,7 @@ HRESULT parse_properties(ParsedWsProps &out, const WEB_SOCKET_PROPERTY *props, U
             ULONG v = 0;
             if (!p.pvValue || p.ulValueSize != sizeof(ULONG) || !tt_peek_copy(&v, p.pvValue, sizeof v))
                 return WS_E_INVALIDARG;
-            if (v < WS_MIN_BUF_SIZE || v > WS_MAX_BUF_SIZE) return WS_E_INVALIDARG;
+            if (v < WS_MIN_BUF_SIZE) return WS_E_INVALIDARG;
             out.send_buf_size = v;
             break;
         }
@@ -617,10 +615,10 @@ size_t ws_max_rx_raw()
         if (getenv("TITANIA_TEST_HOOKS")) {
             if (const char *s = getenv("TITANIA_TEST_WS_RX_MAX")) {
                 unsigned long long v = strtoull(s, nullptr, 10);
-                if (v > 0 && v < WS_MAX_BUF_SIZE) return (size_t)v;
+                if (v > 0 && v < SIZE_MAX) return (size_t)v;
             }
         }
-        return WS_MAX_BUF_SIZE;
+        return SIZE_MAX;
     }();
     return cap;
 }
@@ -992,12 +990,9 @@ HRESULT emit_recv_action(WsHandle *h, bool allow_send_fallback,
 static bool snap_ws_headers(const WEB_SOCKET_HTTP_HEADER *hdrs, ULONG count,
                             std::vector<std::pair<std::string, std::string>> &out, bool &bad_content)
 {
-    constexpr ULONG kMaxWsHeaders = 4096;
-    constexpr size_t kMaxWsHeaderTotalBytes = 4u * 1024u * 1024u;
     bad_content = false;
     out.clear();
     if (!count) return true;
-    if (count > kMaxWsHeaders) return false;
     size_t bytes = 0;
     if (!hdrs || !tt::checked_mul<size_t>(count, sizeof *hdrs, &bytes) || !tt_mem_readable(hdrs, bytes))
         return false;
@@ -1013,11 +1008,9 @@ static bool snap_ws_headers(const WEB_SOCKET_HTTP_HEADER *hdrs, ULONG count,
             bad_content = true;
             return true;
         }
-        if (h.ulNameLength > (1u << 20) || h.ulValueLength > (1u << 20)) return false;
         size_t next_tot = 0;
         if (!tt::checked_add<size_t>(total_bytes, h.ulNameLength, &next_tot) ||
-            !tt::checked_add<size_t>(next_tot, h.ulValueLength, &next_tot) ||
-            next_tot > kMaxWsHeaderTotalBytes)
+            !tt::checked_add<size_t>(next_tot, h.ulValueLength, &next_tot))
             return false;
         if (!tt_mem_readable(h.pcName, h.ulNameLength) ||
             (h.ulValueLength > 0 && !tt_mem_readable(h.pcValue, h.ulValueLength)))
@@ -1039,12 +1032,9 @@ static bool snap_ws_headers(const WEB_SOCKET_HTTP_HEADER *hdrs, ULONG count,
 
 static bool snap_ws_cstrs(const char **arr, ULONG count, std::vector<std::string> &out, bool &bad_content)
 {
-    constexpr ULONG kMaxWsListItems = 1024;
-    constexpr size_t kMaxWsListTotalBytes = 1u * 1024u * 1024u;
     bad_content = false;
     out.clear();
     if (!count) return true;
-    if (count > kMaxWsListItems) return false;
     size_t bytes = 0;
     if (!arr || !tt::checked_mul<size_t>(count, sizeof *arr, &bytes) || !tt_mem_readable(arr, bytes))
         return false;
@@ -1055,11 +1045,13 @@ static bool snap_ws_cstrs(const char **arr, ULONG count, std::vector<std::string
         if (!tt_peek_copy(&s, &arr[i], sizeof s)) return false;
         if (!s) { bad_content = true; return true; }
         size_t n = 0;
-        if (!tt_safe_cstrnlen(s, 4096, &n)) return false;
+        if (!tt_peek_len(s, &n)) return false;
         size_t next_tot = 0;
-        if (!tt::checked_add<size_t>(total_bytes, n, &next_tot) || next_tot > kMaxWsListTotalBytes)
+        if (!tt::checked_add<size_t>(total_bytes, n, &next_tot))
             return false;
-        out.emplace_back(s, n);
+        tt::TryBuf tmp;
+        if (n && !tmp.append(s, n)) return false;
+        out.emplace_back(n ? std::string(tmp.data(), n) : std::string());
         total_bytes = next_tot;
     }
     return true;
@@ -1513,9 +1505,9 @@ static WINAPI HRESULT tt_WebSocketSend(WEB_SOCKET_HANDLE hWebSocket,
             BufferType == WEB_SOCKET_UTF8_FRAGMENT_BUFFER_TYPE ||
             BufferType == WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE ||
             BufferType == WEB_SOCKET_BINARY_FRAGMENT_BUFFER_TYPE) {
+            /* WEB_SOCKET_BUFFER::Data.ulBufferLength is 32-bit ULONG; framed wire buffer adds up to 14 header bytes. */
             if (bsnap.Data.ulBufferLength > 0 && bsnap.Data.pbBuffer &&
-                (size_t)bsnap.Data.ulBufferLength <= WS_MAX_FRAME_PAYLOAD &&
-                (size_t)bsnap.Data.ulBufferLength <= SIZE_MAX - 14) {
+                (size_t)bsnap.Data.ulBufferLength <= (size_t)UINT32_MAX - 14) {
                 if (!tt_mem_readable(bsnap.Data.pbBuffer, bsnap.Data.ulBufferLength))
                     return WS_E_INVALIDARG;
                 if (!payload_copy.append(bsnap.Data.pbBuffer, bsnap.Data.ulBufferLength))
@@ -1535,7 +1527,6 @@ static WINAPI HRESULT tt_WebSocketSend(WEB_SOCKET_HANDLE hWebSocket,
     tt::ScopedLock lk(h->mu);
     if (h->state != WS_OPEN || h->aborted) return WS_E_ILLEGAL_METHOD_CALL;
     if (h->close_sent) return WS_E_INVALID_PROTOCOL_OPERATION;
-    if (h->send_queue.size() >= WS_MAX_QUEUE_DEPTH) return WS_E_OUTOFMEMORY;
 
     int wire_op = 0;
     bool fin = true;
@@ -1561,8 +1552,7 @@ static WINAPI HRESULT tt_WebSocketSend(WEB_SOCKET_HANDLE hWebSocket,
         if (has_buf) {
             if (bsnap.Data.ulBufferLength > 0 && !bsnap.Data.pbBuffer)
                 return WS_E_INVALIDARG;
-            if ((size_t)bsnap.Data.ulBufferLength > WS_MAX_FRAME_PAYLOAD ||
-                (size_t)bsnap.Data.ulBufferLength > SIZE_MAX - 14)
+            if ((size_t)bsnap.Data.ulBufferLength > (size_t)UINT32_MAX - 14)
                 return WS_E_OUTOFMEMORY;
             payload = (const BYTE *)payload_copy.data();
             plen = payload_copy.size();
@@ -1649,8 +1639,6 @@ static WINAPI HRESULT tt_WebSocketReceive(WEB_SOCKET_HANDLE hWebSocket,
         return WS_E_INVALIDARG;
     if (h->rx_close_received || h->rx_close_delivered)
         return WS_E_INVALID_PROTOCOL_OPERATION;
-    if (h->recv_queue.size() >= WS_MAX_QUEUE_DEPTH)
-        return WS_E_OUTOFMEMORY;
 
     RecvReq req;
     if (pBuffer) {
