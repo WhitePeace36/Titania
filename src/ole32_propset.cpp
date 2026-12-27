@@ -886,6 +886,8 @@ public:
     DWORD flags, mode, osver = 0x00020A00;
     UINT cp = CP_UNICODE;
     bool have_locale = false, dirty = false, found = false;   /* found: load() saw our section */
+    bool have_ctime = false, have_atime = false, have_mtime = false;
+    FILETIME_ ctime = {}, atime = {}, mtime = {};
     ULONG locale = 0;
     std::map<ULONG, std::shared_ptr<OwnedPV>> props;
     std::map<ULONG, ustr> names;
@@ -969,12 +971,13 @@ public:
     bool writable() const { return (mode & 3) != STGM_READ; }
     /* the set's stream is gone (IPropertySetStorage::Delete or Create over it, its storage reverted or released):
      * Windows then fails every call with STG_E_REVERTED */
-    bool reverted()
+    bool reverted(STATSTG *st_out = nullptr)
     {
         if (!stm || !tt_probe_com_slots(stm, {12}, false)) return true;
         STATSTG st = {};
         HRESULT hr;
         { tt::CallOut app; hr = stm->Stat(&st, STATFLAG_NONAME); }
+        if (st_out && hr >= 0) *st_out = st;
         return hr == cfb::STG_E_REVERTED;
     }
     void clear(std::vector<std::shared_ptr<OwnedPV>> *defer = nullptr)
@@ -1576,6 +1579,8 @@ public:
             tt::CallLock l(&lock);
             if (reverted()) return cfb::STG_E_REVERTED;
             dirty = false;
+            have_ctime = have_atime = have_mtime = false;
+            ctime = atime = mtime = {};
             hr = load(&to_clear);
         }
         to_clear.clear();
@@ -1603,7 +1608,32 @@ public:
         *out = e;
         return S_OK;
     }
-    HRESULT WINAPI SetTimes(const FILETIME_ *, const FILETIME_ *, const FILETIME_ *) override { return S_OK; }
+    HRESULT WINAPI SetTimes(const FILETIME_ *c, const FILETIME_ *a, const FILETIME_ *m) override
+    {
+        FILETIME_ cv = {}, av = {}, mv = {};
+        if (c && (!tt_mem_readable(c, sizeof(*c)) || !tt_peek_copy(&cv, c, sizeof cv))) return E_POINTER;
+        if (a && (!tt_mem_readable(a, sizeof(*a)) || !tt_peek_copy(&av, a, sizeof av))) return E_POINTER;
+        if (m && (!tt_mem_readable(m, sizeof(*m)) || !tt_peek_copy(&mv, m, sizeof mv))) return E_POINTER;
+        tt::CallLock l(&lock);
+        if (reverted()) return cfb::STG_E_REVERTED;
+        if (!writable()) return cfb::STG_E_ACCESSDENIED;
+        if (holder && (c || a || m)) {
+            if (!tt_probe_com_slots(holder, {14}, false)) return E_POINTER;
+            FILETIME_ *gft = (FILETIME_ *)tt_heap_alloc(3 * sizeof(FILETIME_), false);
+            if (!gft) return E_OUTOFMEMORY;
+            gft[0] = cv; gft[1] = av; gft[2] = mv;
+            tt::UnwindUndo gft_u(gft, tt_heap_free);
+            HRESULT hr;
+            { tt::CallOut app; hr = holder->SetElementTimes(nullptr, c ? &gft[0] : nullptr, a ? &gft[1] : nullptr, m ? &gft[2] : nullptr); }
+            gft_u.end();
+            tt_heap_free(gft);
+            if (hr < 0) return hr;
+        }
+        if (c) { ctime = cv; have_ctime = true; }
+        if (a) { atime = av; have_atime = true; }
+        if (m) { mtime = mv; have_mtime = true; }
+        return S_OK;
+    }
     HRESULT WINAPI SetClass(const GUID &c) override
     {
         const GUID *pc = tt_refiid_ptr(c);
@@ -1622,10 +1652,22 @@ public:
         STATPROPSETSTG_ local = {};
         {
             tt::CallLock l(&lock);
-            if (reverted()) return cfb::STG_E_REVERTED;
+            STATSTG sst = {};
+            if (reverted(&sst)) return cfb::STG_E_REVERTED;
             local.fmtid = fmtid; local.clsid = clsid;
             local.grfFlags = (cp == CP_UNICODE ? 0u : (DWORD)PROPSETFLAG_ANSI) | (flags & (PROPSETFLAG_NONSIMPLE | PROPSETFLAG_CASE_SENSITIVE));
             local.dwOSVersion = osver;
+            if (holder && tt_probe_com_slots(holder, {17}, false)) {
+                STATSTG hst = {};
+                HRESULT hhr;
+                { tt::CallOut app; hhr = holder->Stat(&hst, STATFLAG_NONAME); }
+                if (hhr >= 0) { local.ctime = hst.ctime; local.atime = hst.atime; local.mtime = hst.mtime; }
+            } else {
+                local.ctime = sst.ctime; local.atime = sst.atime; local.mtime = sst.mtime;
+            }
+            if (have_ctime) local.ctime = ctime;
+            if (have_atime) local.atime = atime;
+            if (have_mtime) local.mtime = mtime;
         }
         *st = local;
         return S_OK;

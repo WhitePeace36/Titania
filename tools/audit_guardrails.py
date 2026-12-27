@@ -6056,7 +6056,7 @@ SHARED_LAYOUTS: Tuple[str, ...] = (
     'token of a child | src/security_access.cpp | TOK_BLOB_MAGIC=0x424B5454 | tok_blob TB_* | 5e3efcc55af0',
     'jobs, file | src/spawn.cpp | JOB_SHM_MAGIC=0x544A4F42u | job_shm | 51da2370b56d',
     'jobs, messages | src/spawn.cpp | JOB_WIRE_MAGIC=0x31424F4Au | job_wire_state JOB_IN JOB_SERVE_* | 941cda8f23b0',
-    'handle broker | src/hbroker.cpp | - | hb_msg hb_tt hb_apc hb_vm hb_vm_map tt_vm_region tt_rthread_info HB_* TTX_* TT_VM_* VM_TOKEN JOB_LIFELINE addr_of | 32f8957c6ab3',
+    'handle broker | src/hbroker.cpp | - | hb_msg hb_tt hb_apc hb_vm hb_vm_map tt_vm_region tt_rthread_info HB_* TTX_* TT_VM_* VM_TOKEN JOB_LIFELINE addr_of | b9b799329ba6',
     'debugger channel | src/debugapi.cpp | - | dbg_msg DBGM_* HD_* | 097c6d6db22a',
     'named pipes | src/pipe.cpp | NS_MAGIC=0x54504E37 | ns_page S_FREE SQOS_* rioc_msg PIPE_SD_OFF_ | e567d40cb172',
     'RPC | src/rpc_rt.cpp | - | T_HELLO Hello ReqHdr RepHdr | 93803709c592',

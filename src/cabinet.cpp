@@ -216,7 +216,7 @@ static CDECL BOOL tt_FDIIsCabinet(void *h, INT_PTR hf, FDICABINETINFO_ *info)
     DWORD saved_err = tt_get_last_error();
     LONG base;
     { tt::AppCall ac; base = sk(hf, 0, 1 /* SEEK_CUR */); }
-    if (base < 0) { set_erf(f, FDIERROR_NOT_A_CABINET); return FALSE; }
+    if (base < 0) { tt_set_last_error(saved_err); return FALSE; }   /* Win11 26100 (S146-WO-34): bad seek leaves ERF untouched */
     tt_cab c;
     cab_on_handle(c, sk, rd, hf, base);
     bool ok = c.open();

@@ -61,6 +61,11 @@ extern tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char
 extern DWORD tt_kmt_serve_broker(uint32_t is_global, uint32_t handle, uint32_t want_kind, uint64_t prefix_hash,
                                  const char *canon_name, int *out_fd, uint32_t *out_bflags, std::string *sd_path);
 extern tt_object *tt_kmt_nt_bundle_import(int bundle_fd, uint32_t flags);
+extern DWORD tt_user_object_hb_serve(uint32_t flags, uint32_t handle, uint32_t access, const void *in_buf, size_t in_len,
+                                     int in_fd, void *out_buf, size_t out_cap, int *out_fd, uint32_t *out_handle,
+                                     uint32_t *out_access, uint32_t *out_flags, uint64_t *out_gen);
+extern void tt_user_object_hb_undo_put(uint32_t handle, uint64_t expected_gen);
+extern void tt_user_object_hb_undo_get(uint32_t handle, uint32_t access, uint32_t hflags, const void *buf, size_t len, int in_fd);
 extern void tt_sock_mark_shared(tt_object *o);   /* ws2_32_sock.cpp */
 extern bool tt_xwin_serve_info(uint32_t hwnd, void *out, size_t n);   /* xwindow.cpp */
 extern uint32_t tt_user_queue_focus(uint32_t hwnd);   /* user32_geom.cpp */
@@ -98,7 +103,7 @@ uint32_t tt_virtual_query_batch(const void *, tt_vm_mbi *, uint32_t, uint32_t *,
 
 int tt_hb_test_winask_delay;   /* test hook (TitaniaXembedTest -5): ms our listener waits before answering HB_WINASK */
 namespace {
-enum { HB_PUT = 1, HB_GET = 2, HB_CLOSE = 3, HB_WININFO = 4, HB_WINPRESENT = 5, HB_WINMSG = 6, HB_THREAD = 7, HB_WINEMBED = 8, HB_VM = 9, HB_WINASK = 10, HB_TTHREAD = 11, HB_DEBUG = 12, HB_JOB = 13, HB_CONSOLE = 14, HB_KMT = 15 };
+enum { HB_PUT = 1, HB_GET = 2, HB_CLOSE = 3, HB_WININFO = 4, HB_WINPRESENT = 5, HB_WINMSG = 6, HB_THREAD = 7, HB_WINEMBED = 8, HB_VM = 9, HB_WINASK = 10, HB_TTHREAD = 11, HB_DEBUG = 12, HB_JOB = 13, HB_CONSOLE = 14, HB_KMT = 15, HB_USEROBJ = 16 };
 /* HB_TTHREAD: m.handle the call (TT_MT_*), m.flags the thread id, m.access the CONTEXT's machine; hb_tt in m.path (the answer:
  * INFO's tt_rthread_info, LIST's entries with their count in r.handle). TTX_THREAD_GET/SET (remote_thread.h): hb_tt.arg the
  * value, which follows the message in the same record, both ways */
@@ -550,7 +555,7 @@ bool thread_job_start(int c, const hb_msg &m, const tt_ctx_ymm<CONTEXT> &ctx, si
     return ok;
 }
 /* what serve did for a caller that gave up meanwhile (recv_answer): it was told that it failed */
-void undo(const hb_msg &m, const hb_msg &r, tt::Ref &made, tt::Ref &moved, DWORD moved_access)
+void undo(const hb_msg &m, const hb_msg &r, tt::Ref &made, tt::Ref &moved, DWORD moved_access, uint64_t uo_put_gen, int out_fd)
 {
     if (made) {
         const HANDLE h = (HANDLE)(uintptr_t)r.handle;
@@ -561,6 +566,11 @@ void undo(const hb_msg &m, const hb_msg &r, tt::Ref &made, tt::Ref &moved, DWORD
         __atomic_add_fetch(&moved->refs, 1, __ATOMIC_ACQ_REL);   /* (the handle's) */
         if (tt_handle_install(h, moved.get(), (uint8_t)(r.flags & 3u))) tt_handle_set_access(h, moved_access);
         else tt_object_release(moved.get());   /* (the value is in use again) */
+    }
+    if (m.op == HB_USEROBJ) {
+        if (!(m.flags & 1u) && r.handle) tt_user_object_hb_undo_put(r.handle, uo_put_gen);
+        else if ((m.flags & 3u) == 3u) tt_user_object_hb_undo_get(m.handle, r.access, r.flags, r.path, sizeof r.path, out_fd);
+        return;
     }
     if (m.op != HB_VM) return;
     hb_vm q, a; memcpy(&q, m.path, sizeof q); memcpy(&a, r.path, sizeof a);
@@ -629,10 +639,11 @@ void refuse_thread_op(int c, const hb_msg &m)
     std::string extra_reply;
     tt::Ref made, moved;   /* HB_PUT's new handle's object; HB_GET's when its source was closed (its last close waits for the answer) */
     DWORD moved_access = 0;
+    uint64_t uo_put_gen = 0;
     /* a request whose caller gave up (we were stopped from Linux) is not carried out late: it has been told it failed
      * (review 145 F5; bug: only memory calls were dropped, a NtSuspendProcess that had failed still suspended us and a
      * DuplicateHandle that had failed still left a handle here). HB_VM below: not for its queries */
-    if ((m.op == HB_PUT || m.op == HB_GET || m.op == HB_CLOSE || m.op == HB_THREAD || m.op == HB_TTHREAD || m.op == HB_DEBUG || m.op == HB_JOB) &&
+    if ((m.op == HB_PUT || m.op == HB_GET || m.op == HB_CLOSE || m.op == HB_THREAD || m.op == HB_TTHREAD || m.op == HB_DEBUG || m.op == HB_JOB || m.op == HB_USEROBJ) &&
         !(m.op == HB_TTHREAD && ttx_anyway(m.handle)) && !(m.op == HB_JOB && m.flags == JOB_LIFELINE) && gave_up(c)) {
         if (fd >= 0) close(fd);
         if (m.op == HB_PUT && m.path[0]) tt_object_sd_discard(m.path);
@@ -1092,6 +1103,11 @@ void refuse_thread_op(int c, const hb_msg &m)
         if (!sd_path.empty()) snprintf(r.path, sizeof r.path, "%s", sd_path.c_str());
         break;
     }
+    case HB_USEROBJ: {
+        r.status = (int32_t)tt_user_object_hb_serve(m.flags, m.handle, m.access, m.path, sizeof m.path, fd,
+                                                    r.path, sizeof r.path, &out_fd, &r.handle, &r.access, &r.flags, &uo_put_gen);
+        break;
+    }
     default: r.status = ERROR_INVALID_PARAMETER;
     }
     if (fd >= 0) close(fd);
@@ -1101,8 +1117,8 @@ void refuse_thread_op(int c, const hb_msg &m)
     if (!sent && (m.op == HB_GET || m.op == HB_KMT) && r.path[0]) tt_object_sd_discard(r.path);
     if (sent && (m.op == HB_PUT || m.op == HB_GET)) sent_delay();
     if (sent && m.op == HB_DEBUG && !r.status) tt_dbg_answered((int)m.handle);
+    if (!sent && !r.status) undo(m, r, made, moved, moved_access, uo_put_gen, out_fd);
     if (out_fd >= 0) close(out_fd);   /* (what is still held here ends with the connection: the caller waits for that, wait_end) */
-    if (!sent && !r.status) undo(m, r, made, moved, moved_access);
     if (moved) tt_object_handle_unpin(moved.get());
     return sent && keep ? SV_KEEP : SV_CLOSE;
 }
@@ -1423,7 +1439,7 @@ int call(pid_t pid, const hb_msg &m, int fd, hb_msg *reply, int *reply_fd, int *
                  : recv_answer(s, pid, start, reply, reply_fd, extra, extra_len, extra_got);
     }
     int io_err = ok ? 0 : errno;
-    if (ok && (m.op == HB_PUT || m.op == HB_GET || m.op == HB_KMT || m.op == HB_DEBUG)) wait_end(s, pid, start);
+    if (ok && (m.op == HB_PUT || m.op == HB_GET || m.op == HB_KMT || m.op == HB_DEBUG || m.op == HB_USEROBJ)) wait_end(s, pid, start);
     if (keep && ok && !reply->status) { set_timeouts(s, 0); *keep = s; }
     else if (ask && ok) idle_put(pid, start, s);
     else close(s);
@@ -1829,6 +1845,50 @@ bool tt_hbroker_close(pid_t pid, uint32_t handle, DWORD *err)
         errno = saved_errno;
     }
     return !*err;
+}
+bool tt_hbroker_userobj_put(pid_t pid, uint32_t access, uint32_t hflags, const void *wire, size_t wire_len,
+                            int sd_fd, uint32_t *out_handle, DWORD *err)
+{
+    tt_hb_peer_dead = false;
+    if (wire_len > sizeof(hb_msg::path)) { *err = ERROR_INVALID_PARAMETER; return false; }
+    hb_msg m = {};
+    m.op = HB_USEROBJ;
+    m.flags = (hflags & 3u) << 1;
+    m.access = access;
+    if (wire && wire_len) memcpy(m.path, wire, wire_len);
+    hb_msg r = {}; int rfd = -1; bool terr = false;
+    *err = (DWORD)call(pid, m, sd_fd, &r, &rfd, NULL, &terr);
+    tt_hb_peer_dead = peer_dead_on_err(pid, terr);
+    if (terr) *err = ERROR_ACCESS_DENIED;
+    if (rfd >= 0) close(rfd);
+    if (*err) return false;
+    if (out_handle) *out_handle = r.handle;
+    return true;
+}
+bool tt_hbroker_userobj_get(pid_t pid, uint32_t handle, bool close_source, void *wire_out, size_t wire_cap,
+                            int *sd_fd_out, uint32_t *out_access, uint32_t *out_hflags, DWORD *err)
+{
+    tt_hb_peer_dead = false;
+    if (sd_fd_out) *sd_fd_out = -1;
+    hb_msg m = {};
+    m.op = HB_USEROBJ;
+    m.handle = handle;
+    m.flags = 1u | (close_source ? 2u : 0u);
+    hb_msg r = {}; int rfd = -1; bool terr = false;
+    *err = (DWORD)call(pid, m, -1, &r, &rfd, NULL, &terr);
+    tt_hb_peer_dead = peer_dead_on_err(pid, terr);
+    if (terr) *err = ERROR_ACCESS_DENIED;
+    if (*err) {
+        if (rfd >= 0) close(rfd);
+        return false;
+    }
+    size_t n = wire_cap < sizeof(r.path) ? wire_cap : sizeof(r.path);
+    if (wire_out && n) memcpy(wire_out, r.path, n);
+    if (sd_fd_out) *sd_fd_out = rfd;
+    else if (rfd >= 0) close(rfd);
+    if (out_access) *out_access = r.access;
+    if (out_hflags) *out_hflags = r.flags & 3u;
+    return true;
 }
 
 /* windows of other processes (xwindow.cpp): a fixed-size answer about one window, or a channel to

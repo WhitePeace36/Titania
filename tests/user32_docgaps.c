@@ -620,7 +620,7 @@ int main(int argc, char **argv)
     MSGSRC src = { 7, 7 };
     CHECK(pGetCIMSSM(&src) && src.deviceType == 0 && src.originId == 0);
     FAILS_WITH(pGetCIMSSM(NULL), ERROR_INVALID_PARAMETER);
-    CHECK(pSoundSentry());
+    FAILS_WITH(pSoundSentry(), ERROR_NOT_SUPPORTED);   /* Win11 26100 (S145-RP-14): ss=0/50 */
     FAILS_WITH(pSetProcessRestrictionExemption(TRUE), ERROR_ACCESS_DENIED);
 
     test_endtask(argv[0]);

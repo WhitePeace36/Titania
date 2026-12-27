@@ -96,7 +96,7 @@ struct FileStream final : IStream_ {
         if (newpos && !tt_mem_writable(newpos, sizeof(*newpos))) return STG_E_INVALIDPOINTER_;
         if (origin > 2) return E_INVALIDARG;
         int64_t np = 0;
-        if (!K32(SetFilePointerEx, BOOL, HANDLE, int64_t, int64_t *, DWORD)(h, off, &np, origin)) return STG_E_INVALIDFUNCTION_;
+        if (!K32(SetFilePointerEx, BOOL, HANDLE, int64_t, int64_t *, DWORD)(h, off, &np, origin)) return hr_last();
         if (newpos) {
             uint64_t upos = (uint64_t)np;
             if (!tt_poke_copy(newpos, &upos, sizeof upos)) return STG_E_INVALIDPOINTER_;

@@ -18016,3 +18016,11 @@ src/scrollbar.cpp                    ^test_stubs_p2_w8_1440\b
 src/gdi_text.cpp                     ^test_stubs_p2_w8_1440\b
 src/metafile.cpp                     ^test_stubs_p2_w8_1440\b
 tests/test_stubs_p2_w8_1440.c        ^test_stubs_p2_w8_1440\b
+src/user32_misc.cpp                  ^test_stubs_p2_w9_1440\b
+src/hbroker.cpp                      ^test_stubs_p2_w9_1440\b
+src/sync.cpp                         ^test_stubs_p2_w9_1440\b
+src/ole32_propset.cpp                ^test_stubs_p2_w9_1440\b
+src/registry.cpp                     ^test_stubs_p2_w9_1440\b
+src/shlwapi_stream.cpp               ^test_stubs_p2_w9_1440\b
+src/cabinet.cpp                      ^test_stubs_p2_w9_1440\b
+tests/test_stubs_p2_w9_1440.c        ^test_stubs_p2_w9_1440\b

@@ -520,7 +520,7 @@ tt_object *tt_handle_get(HANDLE h, int type)
 
 /* User object handles (0x4E00..0x4E3F, user32_misc.cpp): window stations & desktops */
 extern NTSTATUS tt_user_object_close_handle(HANDLE h);
-extern bool tt_user_object_dup_handle(HANDLE src, bool same_proc, bool has_target, HANDLE *dst, DWORD access, BOOL inherit, DWORD opts);
+extern bool tt_user_object_dup_handle(pid_t spid, HANDLE src, pid_t tpid, HANDLE *dst, DWORD access, BOOL inherit, DWORD opts, pid_t *dead_pid_out);
 extern bool tt_user_object_get_flags(HANDLE h, DWORD *flags_out);
 extern bool tt_user_object_set_flags(HANDLE h, uint8_t mask, uint8_t value);
 
@@ -1416,10 +1416,23 @@ bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst,
         o = handle_get_access_flags(src, &granted, &src_flags, &pinned);
         if (!o) {
             if ((uintptr_t)src - 0x4E00u < 64u) {
+                if (tpid && tpid != me && tp_ref && tt_spawn_obj_ended(tp_ref.get())) {
+                    tt_spawn_sync_exited(tp, false);
+                    tt_hb_peer_dead = true;
+                    if (close_src && tt_user_object_close_handle(src) == (NTSTATUS)0xC0000235) {
+                        tt_dup_not_closable = true;
+                        tt_set_last_error(ERROR_INVALID_HANDLE);
+                        return false;
+                    }
+                    tt_set_last_error(ERROR_ACCESS_DENIED);
+                    return false;
+                }
                 bool has_teb = tt_thread_has_teb();
                 NTSTATUS prev_nt = has_teb ? TEB_FIELD(NTSTATUS, TT_64 ? 0x1250 : 0xBF4) : 0;
                 if (has_teb) TEB_FIELD(NTSTATUS, TT_64 ? 0x1250 : 0xBF4) = 0;
-                bool uok = tt_user_object_dup_handle(src, tpid == me, tpid != 0, dst, access, inherit, opts);
+                pid_t dead_pid = 0;
+                bool uok = tt_user_object_dup_handle(me, src, tpid, dst, access, inherit, opts, &dead_pid);
+                if (!uok && dead_pid && dead_pid == tpid && tp_ref) tt_spawn_sync_exited(tp, true);
                 if (has_teb) {
                     if (!uok && TEB_FIELD(NTSTATUS, TT_64 ? 0x1250 : 0xBF4) == (NTSTATUS)0xC0000235)
                         tt_dup_not_closable = true;
@@ -1443,6 +1456,39 @@ bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst,
         }
         return true;
     } else {
+        if ((uintptr_t)src - 0x4E00u < 64u) {
+            if (tpid != me && tp_ref && tt_spawn_obj_ended(tp_ref.get())) {
+                tt_spawn_sync_exited(tp, false);
+                tt_hb_peer_dead = true;
+                if (close_src) {
+                    DWORD cerr = 0;
+                    tt_hbroker_close(spid, (uint32_t)(uintptr_t)src, &cerr);
+                    tt_hb_peer_dead = true;
+                    if (cerr == 0xC0000235u) {
+                        tt_dup_not_closable = true;
+                        tt_set_last_error(ERROR_INVALID_HANDLE);
+                        return false;
+                    }
+                }
+                tt_set_last_error(ERROR_ACCESS_DENIED);
+                return false;
+            }
+            bool has_teb = tt_thread_has_teb();
+            NTSTATUS prev_nt = has_teb ? TEB_FIELD(NTSTATUS, TT_64 ? 0x1250 : 0xBF4) : 0;
+            if (has_teb) TEB_FIELD(NTSTATUS, TT_64 ? 0x1250 : 0xBF4) = 0;
+            pid_t dead_pid = 0;
+            bool uok = tt_user_object_dup_handle(spid, src, tpid, dst, access, inherit, opts, &dead_pid);
+            if (!uok && dead_pid) {
+                if (dead_pid == spid && sp_ref) tt_spawn_sync_exited(sp, true);
+                if (dead_pid == tpid && tp_ref) tt_spawn_sync_exited(tp, true);
+            }
+            if (has_teb) {
+                if (!uok && TEB_FIELD(NTSTATUS, TT_64 ? 0x1250 : 0xBF4) == (NTSTATUS)0xC0000235)
+                    tt_dup_not_closable = true;
+                if (uok) TEB_FIELD(NTSTATUS, TT_64 ? 0x1250 : 0xBF4) = prev_nt;
+            }
+            return uok;
+        }
         o = tt_hbroker_get(spid, (uint32_t)(uintptr_t)src, close_src, &granted, &err, &src_flags);
         if (!o) {
             if (tt_hb_peer_dead) tt_spawn_sync_exited(sp, true);

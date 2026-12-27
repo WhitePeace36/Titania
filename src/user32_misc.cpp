@@ -139,7 +139,7 @@ static WINAPI BOOL tt_LockSetForegroundWindow(UINT code)
  * (handles are small pseudo values 0x4E00 + slot recognized by security_objects.cpp & ntdll.cpp). */
 namespace {
 struct user_object { char name[128]; bool desktop; bool used; bool builtin; bool interactive; int winsta_id; int refs; };
-struct user_handle { bool used; int obj; uint8_t flags; DWORD access; };
+struct user_handle { bool used; int obj; uint8_t flags; DWORD access; uint64_t gen; };
 user_object user_objects[128] = {
     { "WinSta0", false, true, true, true, -1, 1 },
     { "Default", true, true, true, false, 0, 1 },
@@ -148,9 +148,10 @@ std::vector<BYTE> user_object_sds[128];
 static const GENERIC_MAPPING_ winsta_mapping = { 0x00020303u, 0x0002001Cu, 0x00020060u, 0x000F037Fu };
 static const GENERIC_MAPPING_ desktop_mapping = { 0x00020041u, 0x000200BEu, 0x00020100u, 0x000F01FFu };
 user_handle user_handles[64] = {
-    { true, 0, 0, 0x000F037Fu },
-    { true, 1, 0, 0x000F01FFu },
+    { true, 0, 0, 0x000F037Fu, 1 },
+    { true, 1, 0, 0x000F01FFu, 2 },
 };
+uint64_t user_handle_gen_seq = 2;
 pthread_rwlock_t user_objects_lock = PTHREAD_RWLOCK_INITIALIZER;
 pthread_once_t user_objects_once = PTHREAD_ONCE_INIT;
 HANDLE process_winsta = (HANDLE)(uintptr_t)0x4E00;   /* cannot be closed: its object stays */
@@ -254,7 +255,7 @@ user_object *user_obj_locked(HANDLE h)
     user_handle *uh = user_handle_locked(h);
     return uh ? &user_objects[uh->obj] : NULL;
 }
-HANDLE alloc_user_handle_locked(int obj_idx, uint8_t flags, DWORD access)
+HANDLE alloc_user_handle_locked(int obj_idx, uint8_t flags, DWORD access, uint64_t *gen_out = nullptr)
 {
     for (int i = 0; i < 64; i++) {
         if (!user_handles[i].used) {
@@ -262,6 +263,8 @@ HANDLE alloc_user_handle_locked(int obj_idx, uint8_t flags, DWORD access)
             user_handles[i].obj = obj_idx;
             user_handles[i].flags = (uint8_t)(flags & 3u);
             user_handles[i].access = access;
+            user_handles[i].gen = ++user_handle_gen_seq;
+            if (gen_out) *gen_out = user_handles[i].gen;
             user_objects[obj_idx].refs++;
             return (HANDLE)(uintptr_t)(0x4E00 + i);
         }
@@ -1034,7 +1037,8 @@ bool tt_user_object_set_flags(HANDLE h, uint8_t mask, uint8_t value)
 }
 NTSTATUS tt_user_object_close_handle(HANDLE h)
 {
-    ensure_user_objects_init();
+    /* May run on TEB-less tt-hbroker thread via HB_CLOSE: only init from Win32 threads. */
+    if (tt_thread_has_teb()) ensure_user_objects_init();
     tt::ScopedWrLock l(user_objects_lock);
     user_handle *uh = user_handle_locked(h);
     if (!uh) return (NTSTATUS)0xC0000008;
@@ -1042,86 +1046,468 @@ NTSTATUS tt_user_object_close_handle(HANDLE h)
     if (r == 2) return (NTSTATUS)0xC0000235;   /* STATUS_HANDLE_NOT_CLOSABLE */
     return r == 0 ? 0 : (NTSTATUS)0xC0000008;
 }
-bool tt_user_object_dup_handle(HANDLE src, bool same_proc, bool has_target, HANDLE *dst, DWORD access, BOOL inherit, DWORD opts)
+extern bool tt_hbroker_userobj_put(pid_t pid, uint32_t access, uint32_t hflags, const void *wire, size_t wire_len,
+                                   int sd_fd, uint32_t *out_handle, DWORD *err);
+extern bool tt_hbroker_userobj_get(pid_t pid, uint32_t handle, bool close_source, void *wire_out, size_t wire_cap,
+                                   int *sd_fd_out, uint32_t *out_access, uint32_t *out_hflags, DWORD *err);
+extern bool tt_hbroker_close(pid_t pid, uint32_t handle, DWORD *err);
+
+namespace {
+struct userobj_wire {
+    uint32_t kind;     /* bit 0: desktop, bit 1: interactive, bit 2: winsta_interactive, bit 3: sd in fd */
+    uint32_t sd_len;
+    char name[128];
+    char winsta[128];
+};
+static_assert(sizeof(userobj_wire) == 264 && sizeof(userobj_wire) <= 1024, "32/64 fixed wire layout");
+
+DWORD userobj_pack(const userobj_wire &hdr, const std::vector<BYTE> &sd, void *buf, size_t cap, size_t *len_out, int *fd_out)
 {
-    ensure_user_objects_init();
-    tt::ScopedWrLock l(user_objects_lock);
-    user_handle *uh = user_handle_locked(src);
-    if (!uh) { tt_set_last_error(ERROR_INVALID_HANDLE); return false; }
-    bool close_src = (opts & 1 /* DUPLICATE_CLOSE_SOURCE */) != 0;
-    auto fail = [&](DWORD err) -> bool {
-        if (close_src && release_user_handle_locked(src, uh, true) == 2) {
-            tt_set_last_nt_error((NTSTATUS)0xC0000235 /* STATUS_HANDLE_NOT_CLOSABLE */);
-            return false;
+    *len_out = 0;
+    *fd_out = -1;
+    if (cap < sizeof(userobj_wire)) return ERROR_INVALID_PARAMETER;
+    userobj_wire w = hdr;
+    w.sd_len = (uint32_t)sd.size();
+    if (sd.size() > (size_t)UINT32_MAX) return ERROR_NOT_ENOUGH_MEMORY;
+    const size_t inline_cap = cap - sizeof(userobj_wire);
+    if (sd.empty()) {
+        w.kind &= ~8u;
+        memcpy(buf, &w, sizeof w);
+        *len_out = sizeof w;
+        return 0;
+    }
+    if (sd.size() <= inline_cap) {
+        w.kind &= ~8u;
+        memcpy(buf, &w, sizeof w);
+        memcpy((uint8_t *)buf + sizeof w, sd.data(), sd.size());
+        *len_out = sizeof w + sd.size();
+        return 0;
+    }
+    int fd = (int)syscall(SYS_memfd_create, "tt-uosd", MFD_CLOEXEC);
+    if (fd < 0) return ERROR_NOT_ENOUGH_MEMORY;
+    if (!tt_fd_fill(fd, sd.size()) || !tt_pwrite_all(fd, sd.data(), sd.size(), 0)) {
+        close(fd);
+        return ERROR_NOT_ENOUGH_MEMORY;
+    }
+    w.kind |= 8u;
+    memcpy(buf, &w, sizeof w);
+    *len_out = sizeof w;
+    *fd_out = fd;
+    return 0;
+}
+
+DWORD userobj_unpack(const void *buf, size_t len, int in_fd, userobj_wire *hdr_out, std::vector<BYTE> *sd_out)
+{
+    sd_out->clear();
+    if (len < sizeof(userobj_wire)) return ERROR_INVALID_HANDLE;
+    userobj_wire w = {};
+    memcpy(&w, buf, sizeof w);
+    w.name[sizeof(w.name) - 1] = 0;
+    w.winsta[sizeof(w.winsta) - 1] = 0;
+    if (!w.name[0]) return ERROR_INVALID_HANDLE;
+    if (w.sd_len) {
+        if (w.kind & 8u) {
+            struct stat st = {};
+            if (in_fd < 0 || fstat(in_fd, &st) != 0 || st.st_size < 0 || (uint64_t)w.sd_len > (uint64_t)st.st_size)
+                return ERROR_INVALID_HANDLE;
+            if (!tt::try_vec_grow(*sd_out, w.sd_len)) return ERROR_NOT_ENOUGH_MEMORY;
+            sd_out->resize(w.sd_len);
+            if (!tt_pread_all(in_fd, sd_out->data(), w.sd_len, 0)) { sd_out->clear(); return ERROR_INVALID_HANDLE; }
+        } else {
+            if (w.sd_len > len - sizeof(userobj_wire)) return ERROR_INVALID_HANDLE;
+            if (!tt::try_vec_grow(*sd_out, w.sd_len)) return ERROR_NOT_ENOUGH_MEMORY;
+            sd_out->assign((const BYTE *)buf + sizeof(userobj_wire), (const BYTE *)buf + sizeof(userobj_wire) + w.sd_len);
         }
-        tt_set_last_error(err);
-        return false;
-    };
-    if (!has_target) {
+    }
+    *hdr_out = w;
+    return 0;
+}
+
+DWORD user_obj_dup_access(bool desk, DWORD src_acc, const std::vector<BYTE> &sd, DWORD access, DWORD opts, DWORD *want_out)
+{
+    DWORD want_acc = src_acc;
+    if (!(opts & 2 /* DUPLICATE_SAME_ACCESS */)) {
+        DWORD sacl_bit = access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */;
+        if (sacl_bit && !(src_acc & sacl_bit) && !priv_enabled(8 /* SeSecurityPrivilege */))
+            return ERROR_PRIVILEGE_NOT_HELD;
+        DWORD mapped = desk ? map_desktop_access(access) : map_winsta_access(access);
+        if (access != 0 && !mapped && !sacl_bit)
+            return ERROR_ACCESS_DENIED;
+        if (access & 0x02000000u /* MAXIMUM_ALLOWED */) {
+            DWORD explicit_req = desk ? map_desktop_access(access & ~0x02000000u) : map_winsta_access(access & ~0x02000000u);
+            if (!sd.empty()) {
+                DWORD granted_sd = 0;
+                DWORD e = user_obj_check_access(sd, desk, access & ~0x01000000u, mapped, &granted_sd);
+                if (!e) want_acc = granted_sd | src_acc | sacl_bit;
+                else if (!(explicit_req & ~src_acc) && src_acc) want_acc = src_acc | sacl_bit;
+                else return e;
+            } else {
+                want_acc = mapped | src_acc | sacl_bit;
+            }
+        } else {
+            want_acc = mapped | sacl_bit;
+            if ((mapped & ~src_acc) && !sd.empty()) {
+                DWORD granted_sd = 0;
+                DWORD e = user_obj_check_access(sd, desk, access & ~0x01000000u, mapped, &granted_sd);
+                if (e) return e;
+                want_acc = granted_sd | sacl_bit;
+            }
+        }
+    }
+    *want_out = want_acc;
+    return 0;
+}
+
+void user_obj_snapshot_locked(const user_handle *uh, userobj_wire *hdr, std::vector<BYTE> *sd)
+{
+    int oi = uh->obj;
+    const user_object &o = user_objects[oi];
+    memset(hdr, 0, sizeof *hdr);
+    if (o.desktop) hdr->kind |= 1u;
+    if (o.interactive) hdr->kind |= 2u;
+    snprintf(hdr->name, sizeof hdr->name, "%s", o.name);
+    if (o.desktop) {
+        int ws = o.winsta_id;
+        if (ws < 0 || ws >= 128 || !user_objects[ws].used || user_objects[ws].desktop) ws = 0;
+        snprintf(hdr->winsta, sizeof hdr->winsta, "%s", user_objects[ws].name);
+        if (user_objects[ws].interactive) hdr->kind |= 4u;
+    }
+    *sd = user_object_sds[oi];
+}
+
+int user_obj_closable_locked(HANDLE h, const user_handle *uh)
+{
+    int oi = uh->obj;
+    if (uh->flags & 2u) return 2;
+    if (user_objects[oi].desktop) {
+        if (h == (HANDLE)(uintptr_t)0x4E01) return 1;
+        for (const auto &e : thread_desktops) if (e.second == h) return 1;
+    } else if (h == process_winsta) {
+        return 1;
+    }
+    return 0;
+}
+
+HANDLE user_obj_install_locked(const userobj_wire &w, const std::vector<BYTE> &sd, uint8_t fl, DWORD access,
+                               uint64_t *gen_out = nullptr, int preferred_slot = -1)
+{
+    bool desk = (w.kind & 1u) != 0;
+    int ws_idx = -1;
+    bool made_ws = false;
+    if (desk) {
+        const char *wn = w.winsta[0] ? w.winsta : user_objects[0].name;
+        int free_ws = -1;
+        for (int i = 0; i < 128; i++) {
+            if (user_objects[i].used && !user_objects[i].desktop && !strcasecmp(user_objects[i].name, wn)) {
+                ws_idx = i;
+                break;
+            }
+            if (!user_objects[i].used && free_ws < 0) free_ws = i;
+        }
+        if (ws_idx < 0) {
+            if (free_ws < 0) return NULL;
+            ws_idx = free_ws;
+            snprintf(user_objects[ws_idx].name, sizeof user_objects[ws_idx].name, "%s", wn);
+            user_objects[ws_idx].desktop = false;
+            user_objects[ws_idx].used = true;
+            user_objects[ws_idx].builtin = false;
+            user_objects[ws_idx].interactive = (w.kind & 4u) != 0;
+            user_objects[ws_idx].winsta_id = -1;
+            user_objects[ws_idx].refs = 0;
+            user_object_sds[ws_idx].clear();
+            made_ws = true;
+        }
+    }
+    int oi = -1, free_obj = -1;
+    for (int i = 0; i < 128; i++) {
+        if (user_objects[i].used && user_objects[i].desktop == desk &&
+            (!desk || user_objects[i].winsta_id == ws_idx) &&
+            !strcasecmp(user_objects[i].name, w.name)) {
+            oi = i;
+            break;
+        }
+        if (!user_objects[i].used && free_obj < 0) free_obj = i;
+    }
+    bool made_obj = false;
+    if (oi < 0) {
+        if (free_obj < 0) {
+            if (made_ws) user_objects[ws_idx].used = false;
+            return NULL;
+        }
+        oi = free_obj;
+        snprintf(user_objects[oi].name, sizeof user_objects[oi].name, "%s", w.name);
+        user_objects[oi].desktop = desk;
+        user_objects[oi].used = true;
+        user_objects[oi].builtin = false;
+        user_objects[oi].interactive = !desk && ((w.kind & 2u) != 0);
+        user_objects[oi].winsta_id = desk ? ws_idx : -1;
+        user_objects[oi].refs = 0;
+        user_object_sds[oi] = sd;
+        made_obj = true;
+    } else if (user_object_sds[oi].empty() && !sd.empty()) {
+        user_object_sds[oi] = sd;
+    }
+    HANDLE nh = NULL;
+    if (preferred_slot >= 0) {
+        if (preferred_slot < 64 && !user_handles[preferred_slot].used) {
+            user_handles[preferred_slot].used = true;
+            user_handles[preferred_slot].obj = oi;
+            user_handles[preferred_slot].flags = (uint8_t)(fl & 3u);
+            user_handles[preferred_slot].access = access;
+            user_handles[preferred_slot].gen = ++user_handle_gen_seq;
+            if (gen_out) *gen_out = user_handles[preferred_slot].gen;
+            user_objects[oi].refs++;
+            nh = (HANDLE)(uintptr_t)(0x4E00 + preferred_slot);
+        }
+    } else {
+        nh = alloc_user_handle_locked(oi, (uint8_t)(fl & 3u), access, gen_out);
+    }
+    if (!nh) {
+        if (made_obj) { user_objects[oi].used = false; user_object_sds[oi].clear(); }
+        if (made_ws) user_objects[ws_idx].used = false;
+        return NULL;
+    }
+    if (desk && oi != 1) __atomic_store_n(&has_custom_desktop, true, __ATOMIC_RELEASE);
+    return nh;
+}
+} // namespace
+
+/* Runs on TEB-less tt-hbroker thread: must NOT call ensure_user_objects_init() or touch TEB/LastError. */
+DWORD tt_user_object_hb_serve(uint32_t flags, uint32_t handle, uint32_t access, const void *in_buf, size_t in_len,
+                              int in_fd, void *out_buf, size_t out_cap, int *out_fd, uint32_t *out_handle,
+                              uint32_t *out_access, uint32_t *out_flags, uint64_t *out_gen)
+{
+    *out_fd = -1;
+    *out_handle = 0;
+    *out_access = 0;
+    *out_flags = 0;
+    if (out_gen) *out_gen = 0;
+    if (flags & 1u) {   /* UO_GET */
+        bool close_src = (flags & 2u) != 0;
+        userobj_wire hdr = {};
+        std::vector<BYTE> sd;
+        DWORD src_acc = 0;
+        uint8_t src_fl = 0;
+        uint64_t src_gen = 0;
+        {
+            tt::ScopedRdLock l(user_objects_lock);
+            HANDLE h = (HANDLE)(uintptr_t)handle;
+            user_handle *uh = user_handle_locked(h);
+            if (!uh) return ERROR_INVALID_HANDLE;
+            if (close_src) {
+                int c = user_obj_closable_locked(h, uh);
+                if (c == 2) return 0xC0000235u;   /* STATUS_HANDLE_NOT_CLOSABLE */
+                if (c != 0) return ERROR_INVALID_HANDLE;
+            }
+            src_acc = uh->access;
+            src_fl = uh->flags & 3u;
+            src_gen = uh->gen;
+            user_obj_snapshot_locked(uh, &hdr, &sd);
+        }
+        size_t wlen = 0;
+        DWORD pe = userobj_pack(hdr, sd, out_buf, out_cap, &wlen, out_fd);
+        if (pe) return pe;
         if (close_src) {
-            int r = release_user_handle_locked(src, uh, true);
-            if (r == 2) {
+            tt::ScopedWrLock l(user_objects_lock);
+            HANDLE h = (HANDLE)(uintptr_t)handle;
+            user_handle *uh = user_handle_locked(h);
+            int c = (!uh || uh->gen != src_gen) ? -1 : user_obj_closable_locked(h, uh);
+            if (c != 0) {
+                if (*out_fd >= 0) { close(*out_fd); *out_fd = -1; }
+                return c == 2 ? 0xC0000235u : ERROR_INVALID_HANDLE;
+            }
+            release_user_handle_locked(h, uh, true);
+        }
+        *out_access = src_acc;
+        *out_flags = src_fl;
+        return 0;
+    }
+    /* UO_PUT */
+    userobj_wire hdr = {};
+    std::vector<BYTE> sd;
+    if (DWORD ue = userobj_unpack(in_buf, in_len, in_fd, &hdr, &sd)) return ue;
+    tt::ScopedWrLock l(user_objects_lock);
+    uint64_t gen = 0;
+    HANDLE nh = user_obj_install_locked(hdr, sd, (uint8_t)((flags >> 1) & 3u), access, &gen);
+    if (!nh) return ERROR_NOT_ENOUGH_MEMORY;
+    *out_handle = (uint32_t)(uintptr_t)nh;
+    if (out_gen) *out_gen = gen;
+    return 0;
+}
+
+void tt_user_object_hb_undo_put(uint32_t handle, uint64_t expected_gen)
+{
+    tt::ScopedWrLock l(user_objects_lock);
+    HANDLE h = (HANDLE)(uintptr_t)handle;
+    user_handle *uh = user_handle_locked(h);
+    if (uh && uh->gen == expected_gen) release_user_handle_locked(h, uh, false);
+}
+
+void tt_user_object_hb_undo_get(uint32_t handle, uint32_t access, uint32_t hflags, const void *buf, size_t len, int in_fd)
+{
+    if (handle < 0x4E00u || handle - 0x4E00u >= 64u) return;
+    userobj_wire hdr = {};
+    std::vector<BYTE> sd;
+    if (userobj_unpack(buf, len, in_fd, &hdr, &sd) != 0) return;
+    tt::ScopedWrLock l(user_objects_lock);
+    (void)user_obj_install_locked(hdr, sd, (uint8_t)(hflags & 3u), access, nullptr, (int)(handle - 0x4E00u));
+}
+
+bool tt_user_object_dup_handle(pid_t spid, HANDLE src, pid_t tpid, HANDLE *dst, DWORD access, BOOL inherit, DWORD opts, pid_t *dead_pid_out)
+{
+    extern __thread bool tt_hb_peer_dead;
+    if (dead_pid_out) *dead_pid_out = 0;
+    ensure_user_objects_init();
+    pid_t me = (pid_t)tt_self_pid();
+    bool close_src = (opts & 1 /* DUPLICATE_CLOSE_SOURCE */) != 0;
+
+    if (spid == me && (!tpid || tpid == me)) {
+        tt::ScopedWrLock l(user_objects_lock);
+        user_handle *uh = user_handle_locked(src);
+        if (!uh) { tt_set_last_error(ERROR_INVALID_HANDLE); return false; }
+        auto fail = [&](DWORD err) -> bool {
+            if (close_src && release_user_handle_locked(src, uh, true) == 2) {
                 tt_set_last_nt_error((NTSTATUS)0xC0000235 /* STATUS_HANDLE_NOT_CLOSABLE */);
                 return false;
             }
+            tt_set_last_error(err);
+            return false;
+        };
+        if (!tpid) {
+            if (close_src) {
+                int r = release_user_handle_locked(src, uh, true);
+                if (r == 2) { tt_set_last_nt_error((NTSTATUS)0xC0000235); return false; }
+                if (r != 0) { tt_set_last_error(ERROR_INVALID_HANDLE); return false; }
+            }
+            return true;
+        }
+        HANDLE nh = NULL;
+        if (dst) {
+            int oi = uh->obj;
+            DWORD want_acc = 0;
+            if (DWORD e = user_obj_dup_access(user_objects[oi].desktop, uh->access, user_object_sds[oi], access, opts, &want_acc))
+                return fail(e);
+            uint8_t fl = (opts & 4 /* DUPLICATE_SAME_ATTRIBUTES */) ? (uint8_t)(uh->flags & 3u) : (uint8_t)(inherit ? 1u : 0u);
+            nh = alloc_user_handle_locked(oi, fl, want_acc);
+            if (!nh) return fail(ERROR_NOT_ENOUGH_MEMORY);
+            memcpy(dst, &nh, sizeof nh);
+        }
+        if (close_src) {
+            int r = release_user_handle_locked(src, uh, true);
             if (r != 0) {
-                tt_set_last_error(ERROR_INVALID_HANDLE);
+                if (nh) {
+                    if (user_handle *nuh = user_handle_locked(nh)) release_user_handle_locked(nh, nuh, false);
+                    HANDLE zero = NULL;
+                    memcpy(dst, &zero, sizeof zero);
+                }
+                if (r == 2) tt_set_last_nt_error((NTSTATUS)0xC0000235);
+                else tt_set_last_error(ERROR_INVALID_HANDLE);
                 return false;
             }
         }
         return true;
     }
-    if (!same_proc) return fail(ERROR_NOT_SUPPORTED);
-    HANDLE nh = NULL;
-    if (dst) {
-        int oi = uh->obj;
-        bool desk = user_objects[oi].desktop;
-        DWORD want_acc = uh->access;
-        if (!(opts & 2 /* DUPLICATE_SAME_ACCESS */)) {
-            DWORD sacl_bit = access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */;
-            if (sacl_bit && !(uh->access & sacl_bit) && !priv_enabled(8 /* SeSecurityPrivilege */))
-                return fail(ERROR_PRIVILEGE_NOT_HELD);
-            DWORD mapped = desk ? map_desktop_access(access) : map_winsta_access(access);
-            if (access != 0 && !mapped && !sacl_bit)
-                return fail(ERROR_ACCESS_DENIED);
-            if (access & 0x02000000u /* MAXIMUM_ALLOWED */) {
-                DWORD explicit_req = desk ? map_desktop_access(access & ~0x02000000u) : map_winsta_access(access & ~0x02000000u);
-                if (!user_object_sds[oi].empty()) {
-                    DWORD granted_sd = 0;
-                    DWORD e = user_obj_check_access(user_object_sds[oi], desk, access & ~0x01000000u, mapped, &granted_sd);
-                    if (!e) want_acc = granted_sd | uh->access | sacl_bit;
-                    else if (!(explicit_req & ~uh->access) && uh->access) want_acc = uh->access | sacl_bit;
-                    else return fail(e);
-                } else {
-                    want_acc = mapped | uh->access | sacl_bit;
-                }
-            } else {
-                want_acc = mapped | sacl_bit;
-                if ((mapped & ~uh->access) && !user_object_sds[oi].empty()) {
-                    DWORD granted_sd = 0;
-                    DWORD e = user_obj_check_access(user_object_sds[oi], desk, access & ~0x01000000u, mapped, &granted_sd);
-                    if (e) return fail(e);
-                    want_acc = granted_sd | sacl_bit;
-                }
+
+    /* Cross-process duplication via hbroker (me -> peer, peer -> me, peerA -> peerB). */
+    userobj_wire hdr = {};
+    std::vector<BYTE> sd;
+    uint8_t wire_buf[1024];
+    DWORD src_acc = 0;
+    uint8_t src_fl = 0;
+    uint64_t src_gen = 0;
+    bool local_src = (spid == me);
+    auto close_local_on_fail = [&](DWORD err) -> bool {
+        if (local_src && close_src) {
+            tt::ScopedWrLock l(user_objects_lock);
+            user_handle *uh = user_handle_locked(src);
+            if (uh && uh->gen == src_gen && release_user_handle_locked(src, uh, true) == 2) {
+                tt_set_last_nt_error((NTSTATUS)0xC0000235);
+                return false;
             }
         }
-        uint8_t fl = (opts & 4 /* DUPLICATE_SAME_ATTRIBUTES */) ? (uint8_t)(uh->flags & 3u) : (uint8_t)(inherit ? 1u : 0u);
-        nh = alloc_user_handle_locked(oi, fl, want_acc);
-        if (!nh) return fail(ERROR_NOT_ENOUGH_MEMORY);
-        memcpy(dst, &nh, sizeof nh);
+        tt_set_last_error(err);
+        return false;
+    };
+
+    if (local_src) {
+        tt::ScopedRdLock l(user_objects_lock);
+        user_handle *uh = user_handle_locked(src);
+        if (!uh) { tt_set_last_error(ERROR_INVALID_HANDLE); return false; }
+        src_acc = uh->access;
+        src_fl = uh->flags & 3u;
+        src_gen = uh->gen;
+        user_obj_snapshot_locked(uh, &hdr, &sd);
+    } else {
+        int sd_fd = -1;
+        uint32_t r_acc = 0, r_fl = 0;
+        DWORD err = 0;
+        bool ok = tt_hbroker_userobj_get(spid, (uint32_t)(uintptr_t)src, close_src, wire_buf, sizeof wire_buf, &sd_fd, &r_acc, &r_fl, &err);
+        if (!ok) {
+            if (tt_hb_peer_dead && dead_pid_out) *dead_pid_out = spid;
+            if (err == 0xC0000235u) { tt_set_last_nt_error((NTSTATUS)0xC0000235); return false; }
+            tt_set_last_error(err);
+            return false;
+        }
+        DWORD ue = userobj_unpack(wire_buf, sizeof wire_buf, sd_fd, &hdr, &sd);
+        if (sd_fd >= 0) close(sd_fd);
+        if (ue) { tt_set_last_error(ue); return false; }
+        src_acc = r_acc;
+        src_fl = (uint8_t)(r_fl & 3u);
     }
-    if (close_src) {
-        int r = release_user_handle_locked(src, uh, true);
+
+    DWORD want_acc = 0;
+    if (DWORD e = user_obj_dup_access((hdr.kind & 1u) != 0, src_acc, sd, access, opts, &want_acc))
+        return close_local_on_fail(e);
+    uint8_t fl = (opts & 4 /* DUPLICATE_SAME_ATTRIBUTES */) ? src_fl : (uint8_t)(inherit ? 1u : 0u);
+
+    if (tpid == me) {
+        if (dst) {
+            tt::ScopedWrLock l(user_objects_lock);
+            HANDLE nh = user_obj_install_locked(hdr, sd, fl, want_acc);
+            if (!nh) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
+            memcpy(dst, &nh, sizeof nh);
+        }
+        return true;
+    }
+
+    if (local_src && close_src) {
+        tt::ScopedRdLock l(user_objects_lock);
+        user_handle *uh = user_handle_locked(src);
+        if (!uh || uh->gen != src_gen) { tt_set_last_error(ERROR_INVALID_HANDLE); return false; }
+        int c = user_obj_closable_locked(src, uh);
+        if (c == 2) { tt_set_last_nt_error((NTSTATUS)0xC0000235); return false; }
+        if (c != 0) { tt_set_last_error(ERROR_INVALID_HANDLE); return false; }
+    }
+
+    size_t wlen = 0;
+    int sd_fd = -1;
+    if (DWORD pe = userobj_pack(hdr, sd, wire_buf, sizeof wire_buf, &wlen, &sd_fd))
+        return close_local_on_fail(pe);
+    uint32_t out_h = 0;
+    DWORD err = 0;
+    bool pok = tt_hbroker_userobj_put(tpid, want_acc, fl, wire_buf, wlen, sd_fd, &out_h, &err);
+    if (sd_fd >= 0) close(sd_fd);
+    if (!pok) {
+        if (tt_hb_peer_dead && dead_pid_out) *dead_pid_out = tpid;
+        return close_local_on_fail(err);
+    }
+
+    if (local_src && close_src) {
+        tt::ScopedWrLock l(user_objects_lock);
+        user_handle *uh = user_handle_locked(src);
+        int r = (uh && uh->gen == src_gen) ? release_user_handle_locked(src, uh, true) : -1;
         if (r != 0) {
-            if (nh) {
-                if (user_handle *nuh = user_handle_locked(nh)) release_user_handle_locked(nh, nuh, false);
-                HANDLE zero = NULL;
-                memcpy(dst, &zero, sizeof zero);
-            }
-            if (r == 2) tt_set_last_nt_error((NTSTATUS)0xC0000235 /* STATUS_HANDLE_NOT_CLOSABLE */);
+            l.unlock();
+            DWORD cerr = 0;
+            tt_hbroker_close(tpid, out_h, &cerr);
+            if (r == 2) tt_set_last_nt_error((NTSTATUS)0xC0000235);
             else tt_set_last_error(ERROR_INVALID_HANDLE);
             return false;
         }
+    }
+    if (dst) {
+        HANDLE nh = (HANDLE)(uintptr_t)out_h;
+        memcpy(dst, &nh, sizeof nh);
     }
     return true;
 }
@@ -3845,8 +4231,12 @@ static WINAPI BOOL tt_CalculatePopupWindowPosition(const POINT *anchor, const SI
     memcpy(out, &res, sizeof res);
     return TRUE;
 }
-/* SoundSentry shows its visual signal only while SPI_GETSOUNDSENTRY says it is on. It is always off here: nothing to show */
-static WINAPI BOOL tt_SoundSentry(void) { return TRUE; }
+/* SoundSentry shows its visual signal only while SPI_GETSOUNDSENTRY is on; Win11 26100 (S145-RP-14) fails ERROR_NOT_SUPPORTED. */
+static WINAPI BOOL tt_SoundSentry(void)
+{
+    tt_set_last_error(ERROR_NOT_SUPPORTED);
+    return FALSE;
+}
 /* Per-process restriction exemption (Windows 10+ Developer Mode gated policy state). */
 extern bool tt_kernelbase_developer_mode_enabled(void); /* src/kernelbase_win10_sec.cpp */
 static uint32_t g_proc_restriction_exemption = 0;
