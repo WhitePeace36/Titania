@@ -47,6 +47,8 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <errno.h>
+#include <locale.h>
+#include <stdarg.h>
 #include <arpa/inet.h>
 #include <ifaddrs.h>
 #include <net/if.h>
@@ -2488,13 +2490,31 @@ static bool wql_parse_u64(const std::string &val, unsigned long long &out)
     out = v;
     return true;
 }
+static locale_t wmi_c_num_loc() noexcept
+{
+    static const locale_t loc = newlocale(LC_NUMERIC_MASK, "C", (locale_t)0);
+    return loc;
+}
+__attribute__((format(printf, 3, 4)))
+static int wmi_c_snprintf(char *buf, size_t sz, const char *fmt, ...) noexcept
+{
+    locale_t c = wmi_c_num_loc();
+    locale_t prev = c ? uselocale(c) : (locale_t)0;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sz, fmt, ap);
+    va_end(ap);
+    if (c && prev) uselocale(prev);
+    return n;
+}
 static bool wql_parse_f64(const std::string &val, double &out)
 {
     if (val.empty()) return false;
     const char *s = val.c_str();
+    locale_t c = wmi_c_num_loc();
     errno = 0;
     char *ep = nullptr;
-    double v = strtod(s, &ep);
+    double v = c ? strtod_l(s, &ep, c) : strtod(s, &ep);
     if (!ep || ep == s || *ep != '\0' || errno == ERANGE) return false;
     out = v;
     return true;
@@ -2530,7 +2550,7 @@ static bool eval_cmp(const object &o, const expr *e)
     }
     if (p->cim == CIM_REAL32 || p->cim == CIM_REAL64) {
         if (e->op == "LIKE") {
-            char nb[64]; snprintf(nb, sizeof nb, "%.15g", p->d);
+            char nb[64]; wmi_c_snprintf(nb, sizeof nb, "%.15g", p->d);
             return like(nb, e->value);
         }
         double rv = 0.0;
@@ -3553,7 +3573,7 @@ public:
             else if (p.cim == CIM_BOOLEAN) s += p.n ? "TRUE" : "FALSE";
             else if (p.cim == CIM_REAL32 || p.cim == CIM_REAL64) {
                 char buf[64];
-                snprintf(buf, sizeof buf, "%.15g", p.cim == CIM_REAL32 ? (double)(float)p.d : p.d);
+                wmi_c_snprintf(buf, sizeof buf, "%.15g", p.cim == CIM_REAL32 ? (double)(float)p.d : p.d);
                 s += buf;
             }
             else s += std::to_string(p.n);

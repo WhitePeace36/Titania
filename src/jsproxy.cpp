@@ -30,6 +30,7 @@
 #include <netdb.h>
 #include <new>
 #include <pthread.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -576,10 +577,29 @@ int parse_weekday_name(std::string_view s) noexcept
 
 /* ---- Lightweight PAC JavaScript Tokenizer & Evaluator ---- */
 
+static locale_t c_num_locale() noexcept
+{
+    static const locale_t loc = newlocale(LC_NUMERIC_MASK, "C", (locale_t)0);
+    return loc;
+}
+
 static double parse_c_double(const char *s) noexcept
 {
-    static const locale_t c_num = newlocale(LC_NUMERIC_MASK, "C", (locale_t)0);
-    return c_num ? strtod_l(s, nullptr, c_num) : strtod(s, nullptr);
+    locale_t c = c_num_locale();
+    return c ? strtod_l(s, nullptr, c) : strtod(s, nullptr);
+}
+
+__attribute__((format(printf, 3, 4)))
+static int c_snprintf(char *buf, size_t sz, const char *fmt, ...) noexcept
+{
+    locale_t c = c_num_locale();
+    locale_t prev = c ? uselocale(c) : (locale_t)0;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sz, fmt, ap);
+    va_end(ap);
+    if (c && prev) uselocale(prev);
+    return n;
 }
 
 enum class ValKind { Undef, Null, Bool, Num, Str };
@@ -625,9 +645,7 @@ struct JsVal {
                 (double)(long long)num == num)
                 len = snprintf(buf, sizeof buf, "%lld", (long long)num);
             else {
-                len = snprintf(buf, sizeof buf, "%g", num);
-                for (int j = 0; j < len && (size_t)j < sizeof buf; j++)
-                    if (buf[j] == ',') buf[j] = '.';
+                len = c_snprintf(buf, sizeof buf, "%g", num);
             }
             if (len < 0) len = 0;
             if ((size_t)len >= sizeof buf) len = (int)(sizeof buf - 1);

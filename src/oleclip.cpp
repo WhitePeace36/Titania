@@ -961,7 +961,7 @@ static WINAPI HRESULT tt_OleIsCurrentClipboard(IDataObject_ *data)
 static WINAPI HRESULT tt_OleGetClipboard(IDataObject_ **out)
 {
     if (!out) return E_INVALIDARG;
-    *out = nullptr;
+    if (!tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, static_cast<IDataObject_ *>(nullptr))) return E_POINTER;
     U32(GetClipboardSequenceNumber, DWORD (WINAPI *)(void));
     U32(CloseClipboard, BOOL (WINAPI *)(void));
     /* Windows reuses its last snapshot without opening the clipboard while the contents are unchanged
@@ -979,7 +979,7 @@ static WINAPI HRESULT tt_OleGetClipboard(IDataObject_ **out)
     if (cached_clip_data && cached_clip_seq == seq && cached_clip_data->try_addref()) {
         ClipData *cd = cached_clip_data;
         pthread_mutex_unlock(&clip_lock);
-        *out = cd;
+        if (!tt_poke(out, static_cast<IDataObject_ *>(cd))) { cd->Release(); return E_POINTER; }
         return S_OK;
     }
     ClipData *cd = new (std::nothrow) ClipData();
@@ -988,7 +988,7 @@ static WINAPI HRESULT tt_OleGetClipboard(IDataObject_ **out)
     cached_clip_seq = seq;
     cached_clip_seq_valid = true;
     pthread_mutex_unlock(&clip_lock);
-    *out = cd;
+    if (!tt_poke(out, static_cast<IDataObject_ *>(cd))) { cd->Release(); return E_POINTER; }
     return S_OK;
 }
 

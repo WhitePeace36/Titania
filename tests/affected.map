@@ -17531,3 +17531,20 @@ src/vfw_codecs.cpp                   ^test_h21_s6_p1_caps_1440\b
 src/winmm_mci.cpp                    ^test_h21_s6_p1_caps_1440\b
 src/wmvcore.cpp                      ^test_h21_s6_p1_caps_1440\b
 tests/test_h21_s6_p1_caps_1440.c     ^test_h21_s6_p1_caps_1440\b
+# Bug Hunt 21 Slice 4 P2: unprobed STL/ptrs, >256/>1024 caps, C-locale float parse/format
+src/xmllite.cpp                      ^test_h21_s4_p2_locale_1440\b
+src/wmiutils.cpp                     ^test_h21_s4_p2_locale_1440\b
+src/p4_com_classes.cpp               ^test_h21_s4_p2_locale_1440\b
+src/oleaut32_typelib.cpp             ^test_h21_s4_p2_locale_1440\b
+src/oleclip.cpp                      ^test_h21_s4_p2_locale_1440\b
+src/combase_winrt_co_ext.cpp         ^test_h21_s4_p2_locale_1440\b
+src/winrt.cpp                        ^test_h21_s4_p2_locale_1440\b
+src/webservices_xml.cpp              ^test_h21_s4_p2_locale_1440\b
+src/mshtml_style.cpp                 ^test_h21_s4_p2_locale_1440\b
+src/jsproxy.cpp                      ^test_h21_s4_p2_locale_1440\b
+src/wmi.cpp                          ^test_h21_s4_p2_locale_1440\b
+src/oleaut32_ext.cpp                 ^test_h21_s4_p2_locale_1440\b
+src/oleaut32_num.cpp                 ^test_h21_s4_p2_locale_1440\b
+src/oleaut32_var.cpp                 ^test_h21_s4_p2_locale_1440\b
+tests/test_h21_s4_p2_locale_1440.c   ^test_h21_s4_p2_locale_1440\b
+tests/force_comma_locale.c           ^test_h21_s4_p2_locale_1440\b

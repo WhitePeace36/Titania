@@ -67,7 +67,9 @@ extern bool tt_process_only_exiter(void);
 #include <unistd.h>
 #include <ctype.h>
 #include <limits.h>
+#include <locale.h>
 #include <math.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -85,6 +87,31 @@ extern HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, v
 extern "C" volatile int tt_process_exiting;
 
 namespace tt_p4_com {
+
+static locale_t p4_c_num_loc() noexcept
+{
+    static const locale_t loc = newlocale(LC_NUMERIC_MASK, "C", (locale_t)0);
+    return loc;
+}
+
+static double p4_c_strtod(const char *s, char **end) noexcept
+{
+    locale_t c = p4_c_num_loc();
+    return c ? strtod_l(s, end, c) : strtod(s, end);
+}
+
+__attribute__((format(printf, 3, 4)))
+static int p4_c_snprintf(char *buf, size_t sz, const char *fmt, ...) noexcept
+{
+    locale_t c = p4_c_num_loc();
+    locale_t prev = c ? uselocale(c) : (locale_t)0;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sz, fmt, ap);
+    va_end(ap);
+    if (c && prev) uselocale(prev);
+    return n;
+}
 
 using tt::IUnknown;
 
@@ -9772,7 +9799,10 @@ public:
                     }
                 } else {
                     size_t want = (size == -1) ? avail_chars : std::min(avail_chars, (size_t)size);
-                    result.resize(want);
+                    if (!tt::try_str_reset_resize(result, want)) {
+                        pthread_mutex_unlock(&mu_);
+                        return E_OUTOFMEMORY;
+                    }
                     if (want > 0) memcpy(&result[0], buf_.data() + pos_, want * 2);
                     pos_ += want * 2;
                 }
@@ -10842,8 +10872,8 @@ class DataConvertObj final : public tt::Com<DataConvertObj, IDataConvert_> {
         case 18: { uint16_t v; if (!pSrc || !tt_mem_readable(pSrc, 2)) return E_INVALIDARG; memcpy(&v, pSrc, 2); snprintf(buf, sizeof buf, "%u", (unsigned)v); return set_ascii(buf); }
         case 19: { uint32_t v; if (!pSrc || !tt_mem_readable(pSrc, 4)) return E_INVALIDARG; memcpy(&v, pSrc, 4); snprintf(buf, sizeof buf, "%u", v); return set_ascii(buf); }
         case 21: { uint64_t v; if (!pSrc || !tt_mem_readable(pSrc, 8)) return E_INVALIDARG; memcpy(&v, pSrc, 8); snprintf(buf, sizeof buf, "%llu", (unsigned long long)v); return set_ascii(buf); }
-        case 4:  { float v; if (!pSrc || !tt_mem_readable(pSrc, 4)) return E_INVALIDARG; memcpy(&v, pSrc, 4); snprintf(buf, sizeof buf, "%.7g", (double)v); return set_ascii(buf); }
-        case 5:  { double v; if (!pSrc || !tt_mem_readable(pSrc, 8)) return E_INVALIDARG; memcpy(&v, pSrc, 8); snprintf(buf, sizeof buf, "%.15g", v); return set_ascii(buf); }
+        case 4:  { float v; if (!pSrc || !tt_mem_readable(pSrc, 4)) return E_INVALIDARG; memcpy(&v, pSrc, 4); p4_c_snprintf(buf, sizeof buf, "%.7g", (double)v); return set_ascii(buf); }
+        case 5:  { double v; if (!pSrc || !tt_mem_readable(pSrc, 8)) return E_INVALIDARG; memcpy(&v, pSrc, 8); p4_c_snprintf(buf, sizeof buf, "%.15g", v); return set_ascii(buf); }
         case 6: { /* DBTYPE_CY */
             int64_t v; if (!pSrc || !tt_mem_readable(pSrc, 8)) return E_INVALIDARG;
             memcpy(&v, pSrc, 8);
@@ -10919,8 +10949,8 @@ class DataConvertObj final : public tt::Com<DataConvertObj, IDataConvert_> {
                      (unsigned)ts.hour, (unsigned)ts.minute, (unsigned)ts.second);
             return set_ascii(buf);
         }
-        case 14: { DECIMAL_ d; if (!pSrc || !tt_mem_readable(pSrc, sizeof(d))) return E_INVALIDARG; memcpy(&d, pSrc, sizeof(d)); snprintf(buf, sizeof buf, "%.15g", dec_to_double(d)); return set_ascii(buf); }
-        case 131: { DbNum_ n; if (!pSrc || !tt_mem_readable(pSrc, sizeof(n))) return E_INVALIDARG; memcpy(&n, pSrc, sizeof(n)); snprintf(buf, sizeof buf, "%.15g", num_to_double(n)); return set_ascii(buf); }
+        case 14: { DECIMAL_ d; if (!pSrc || !tt_mem_readable(pSrc, sizeof(d))) return E_INVALIDARG; memcpy(&d, pSrc, sizeof(d)); p4_c_snprintf(buf, sizeof buf, "%.15g", dec_to_double(d)); return set_ascii(buf); }
+        case 131: { DbNum_ n; if (!pSrc || !tt_mem_readable(pSrc, sizeof(n))) return E_INVALIDARG; memcpy(&n, pSrc, sizeof(n)); p4_c_snprintf(buf, sizeof buf, "%.15g", num_to_double(n)); return set_ascii(buf); }
         default: break;
         }
         return (HRESULT)0x80040E1D;
@@ -10968,7 +10998,7 @@ class DataConvertObj final : public tt::Com<DataConvertObj, IDataConvert_> {
             if (!*p) return (HRESULT)0x80020005;
             char *ep = nullptr;
             errno = 0;
-            double dv = strtod(p, &ep);
+            double dv = p4_c_strtod(p, &ep);
             if (ep == p) return (HRESULT)0x80020005;
             while (*ep == ' ' || *ep == '\t') ep++;
             if (*ep) return (HRESULT)0x80020005;
@@ -18823,7 +18853,7 @@ static void sp_apply_prosody_rate(const std::u16string &val, SPVSTATE_ *st)
     bool pct = (!v.empty() && v.back() == '%');
     if (pct) v.pop_back();
     char *end = nullptr;
-    double num = strtod(v.c_str(), &end);
+    double num = p4_c_strtod(v.c_str(), &end);
     if (!end || end == v.c_str() || !isfinite(num)) return;
     double mult = pct ? (1.0 + num / 100.0) : num;
     if (!pct && num < 0.0) return; /* negative absolute rates ignored */
@@ -18845,7 +18875,7 @@ static void sp_apply_prosody_volume(const std::u16string &val, SPVSTATE_ *st)
     bool rel_sign = (!v.empty() && (v[0] == '+' || v[0] == '-'));
     if (pct) v.pop_back();
     char *end = nullptr;
-    double num = strtod(v.c_str(), &end);
+    double num = p4_c_strtod(v.c_str(), &end);
     if (!end || end == v.c_str() || !isfinite(num)) return;
     double cur = (double)st->Volume;
     double nv = cur;
@@ -18872,7 +18902,7 @@ static void sp_apply_prosody_pitch(const std::u16string &val, SPVSTATE_ *st)
     if (v.back() == '%') {
         v.pop_back();
         char *end = nullptr;
-        double num = strtod(v.c_str(), &end);
+        double num = p4_c_strtod(v.c_str(), &end);
         if (!end || end == v.c_str() || !isfinite(num)) return;
         double mult = 1.0 + num / 100.0;
         if (num <= -99.0 || mult <= 0.01) { st->PitchAdj.MiddleAdj = -10; return; }
@@ -21592,7 +21622,7 @@ public:
         char buf[128];
         snprintf(buf, sizeof(buf), "%zu;\r\n", vs.size()); x += buf;
         for (size_t i = 0; i < vs.size(); i++) {
-            snprintf(buf, sizeof(buf), " %.6f;%.6f;%.6f;%s\r\n", vs[i].x, vs[i].y, vs[i].z, i + 1 < vs.size() ? "," : ";");
+            p4_c_snprintf(buf, sizeof(buf), " %.6f;%.6f;%.6f;%s\r\n", vs[i].x, vs[i].y, vs[i].z, i + 1 < vs.size() ? "," : ";");
             x += buf;
         }
         size_t nf = idx.size() / 3;

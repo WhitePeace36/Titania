@@ -26,8 +26,10 @@
 #include "util/call_refs.h"
 #include "util/try_shared.h"
 #include "util/unwind_undo.h"
+#include <locale.h>
 #include <math.h>
 #include <pthread.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -322,15 +324,28 @@ static WINAPI HRESULT tt_GetAltMonthNames(LCID lcid, WCHAR ***prgp)
 
 namespace {
 
+__attribute__((format(printf, 3, 4)))
+int oa_ext_c_snprintf(char *buf, size_t sz, const char *fmt, ...) noexcept
+{
+    static const locale_t loc = newlocale(LC_NUMERIC_MASK, "C", (locale_t)0);
+    locale_t prev = loc ? uselocale(loc) : (locale_t)0;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sz, fmt, ap);
+    va_end(ap);
+    if (loc && prev) uselocale(prev);
+    return n;
+}
+
 /* Dynamic %.*f formatter supporting full IEEE-754 double range without truncation (H2) */
 std::string fmt_fixed_double(double v, int prec)
 {
     if (prec < 0) prec = 0;
     if (prec > 99) prec = 99;
-    int need = snprintf(nullptr, 0, "%.*f", prec, v);
+    int need = oa_ext_c_snprintf(nullptr, 0, "%.*f", prec, v);
     if (need <= 0 || need > 1024) return "0";
     std::string out((size_t)need + 1, '\0');
-    snprintf(&out[0], out.size(), "%.*f", prec, v);
+    oa_ext_c_snprintf(&out[0], out.size(), "%.*f", prec, v);
     out.resize((size_t)need);
     return out;
 }
@@ -342,7 +357,7 @@ static std::string fmt_fixed_r8(double v, int prec)
     if (prec < 0) prec = 0;
     if (prec > 99) prec = 99;
     char e15[40];
-    snprintf(e15, sizeof e15, "%.14e", v);
+    oa_ext_c_snprintf(e15, sizeof e15, "%.14e", v);
     const char *ep = strchr(e15, 'e');
     if (!ep || !isfinite(v)) return fmt_fixed_double(v, prec);
     long ex = strtol(ep + 1, nullptr, 10);   /* the place of d[0]: 10^ex */

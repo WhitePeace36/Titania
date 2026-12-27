@@ -12,6 +12,8 @@
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/oleaut_decl.h"
+#include "util/peek_len.h"
+#include "util/try_alloc.h"
 #include <algorithm>
 #include <atomic>
 #include <memory>
@@ -726,6 +728,18 @@ HRESULT elements_sig_u16(const RoLocator *loc, UINT32 n, const std::u16string *e
     HRESULT hr = type_sig(c, out);
     return SUCCEEDED_(hr) && c.at != n ? E_INVALIDARG : hr;
 }
+static HRESULT read_ro_wstr(const WCHAR *p, std::u16string &out)
+{
+    out.clear();
+    if (!p) return E_INVALIDARG;
+    size_t len = 0;
+    if (!tt_peek_len(p, &len) || !len) return E_INVALIDARG;
+    size_t bytes = 0;
+    if (!tt::checked_mul(len, sizeof(WCHAR), &bytes)) return E_OUTOFMEMORY;
+    if (!tt::try_str_reset_resize(out, len)) return E_OUTOFMEMORY;
+    if (!tt_peek_copy(&out[0], p, bytes)) { out.clear(); return E_INVALIDARG; }
+    return S_OK;
+}
 thread_local RoBuilderState *pending;
 /* the builder's methods: validate self + args first, commit + set only on success */
 #define RB(self) if (!pending || !(self) || (self) != pending->builder) return E_INVALIDARG; RoBuilderState *b = pending; if (b->set) return E_UNEXPECTED
@@ -737,7 +751,8 @@ WINAPI HRESULT rb_ig_simple(RoBuilder *self, const WCHAR *name, const WCHAR *dna
     RB(self);
     std::u16string nm;
     GUID g{};
-    if (!tt_read_guest_wstr(name, nm, 1024) || nm.empty() || !tt_probe_read_guid(diid, &g)) return E_INVALIDARG;
+    if (HRESULT hr = read_ro_wstr(name, nm); FAILED_(hr)) return hr;
+    if (!tt_probe_read_guid(diid, &g)) return E_INVALIDARG;
     b->sig = "ig(" + u8((const WCHAR *)nm.c_str()) + ";" + guid_sig(g) + ")";
     b->set = true;
     return S_OK;
@@ -748,7 +763,8 @@ WINAPI HRESULT rb_rc_simple(RoBuilder *self, const WCHAR *name, const WCHAR *dna
     RB(self);
     std::u16string nm;
     GUID g{};
-    if (!tt_read_guest_wstr(name, nm, 1024) || nm.empty() || !tt_probe_read_guid(diid, &g)) return E_INVALIDARG;
+    if (HRESULT hr = read_ro_wstr(name, nm); FAILED_(hr)) return hr;
+    if (!tt_probe_read_guid(diid, &g)) return E_INVALIDARG;
     b->sig = "rc(" + u8((const WCHAR *)nm.c_str()) + ";" + guid_sig(g) + ")";
     b->set = true;
     return S_OK;
@@ -757,14 +773,17 @@ WINAPI HRESULT rb_pdefault(RoBuilder *self, const char *kind, const WCHAR *name,
 {
     RB(self);
     std::u16string nm;
-    if (!tt_read_guest_wstr(name, nm, 1024) || nm.empty() || !n || n > 1024u || !el ||
-        !tt_probe_read_array(el, n, sizeof(const WCHAR *)))
+    if (HRESULT hr = read_ro_wstr(name, nm); FAILED_(hr)) return hr;
+    if (!n || !el || !tt_probe_read_array(el, n, sizeof(const WCHAR *)))
         return E_INVALIDARG;
+    size_t elem_bytes = 0;
+    if (!tt::checked_mul((size_t)n, sizeof(std::u16string), &elem_bytes) || !tt::try_alloc_probe(elem_bytes))
+        return E_OUTOFMEMORY;
     std::vector<std::u16string> elems;
     elems.reserve(n);
     for (UINT32 i = 0; i < n; i++) {
         std::u16string elem;
-        if (!tt_read_guest_wstr(el[i], elem, 1024) || elem.empty()) return E_INVALIDARG;
+        if (HRESULT hr = read_ro_wstr(el[i], elem); FAILED_(hr)) return hr;
         elems.push_back(std::move(elem));
     }
     b->kind = kind;
@@ -780,13 +799,19 @@ WINAPI HRESULT rb_struct(RoBuilder *self, const WCHAR *name, UINT32 n, const WCH
 {
     RB(self);
     std::u16string nm;
-    if (!tt_read_guest_wstr(name, nm, 1024) || nm.empty() || n > 1024u || (n && !tt_probe_read_array(fields, n, sizeof(const WCHAR *))))
+    if (HRESULT hr = read_ro_wstr(name, nm); FAILED_(hr)) return hr;
+    if (n && !tt_probe_read_array(fields, n, sizeof(const WCHAR *)))
         return E_INVALIDARG;
     std::vector<std::u16string> flds;
-    flds.reserve(n);
+    if (n) {
+        size_t fld_bytes = 0;
+        if (!tt::checked_mul((size_t)n, sizeof(std::u16string), &fld_bytes) || !tt::try_alloc_probe(fld_bytes))
+            return E_OUTOFMEMORY;
+        flds.reserve(n);
+    }
     for (UINT32 i = 0; i < n; i++) {
         std::u16string fld;
-        if (!tt_read_guest_wstr(fields[i], fld, 1024) || fld.empty()) return E_INVALIDARG;
+        if (HRESULT hr = read_ro_wstr(fields[i], fld); FAILED_(hr)) return hr;
         flds.push_back(std::move(fld));
     }
     b->sig = "struct(" + u8((const WCHAR *)nm.c_str());   /* the fields' types are resolved by the caller */
@@ -798,7 +823,8 @@ WINAPI HRESULT rb_enum(RoBuilder *self, const WCHAR *name, const WCHAR *base)
 {
     RB(self);
     std::u16string nm, bstr_u16;
-    if (!tt_read_guest_wstr(name, nm, 1024) || nm.empty() || !tt_read_guest_wstr(base, bstr_u16, 64)) return E_INVALIDARG;
+    if (HRESULT hr = read_ro_wstr(name, nm); FAILED_(hr)) return hr;
+    if (HRESULT hr = read_ro_wstr(base, bstr_u16); FAILED_(hr)) return hr;
     std::string bt = u8((const WCHAR *)bstr_u16.c_str());
     if (bt != "Int32" && bt != "UInt32") return E_INVALIDARG;
     b->sig = "enum(" + u8((const WCHAR *)nm.c_str()) + ";" + (bt == "Int32" ? "i4" : "u4") + ")";
@@ -847,6 +873,7 @@ struct RoTopState {
 HRESULT type_sig(SigCtx &c, std::string &out)
 {
     if (c.at >= c.n || ++c.depth > 64) return E_INVALIDARG;
+    struct DepthGuard { int &d; ~DepthGuard() { d--; } } depth_guard{c.depth};
     decltype(c.loc->vt) vt = nullptr;
     decltype(vt->Locate) locate_fn = nullptr;
     RoGuestCallBuf *gbuf = nullptr;
@@ -857,7 +884,7 @@ HRESULT type_sig(SigCtx &c, std::string &out)
             if (wname.empty()) return E_INVALIDARG;
         } else {
             const WCHAR *p = c.el_ptrs[c.at++];
-            if (!p || !tt_read_guest_wstr(p, wname, 1024) || wname.empty()) return E_INVALIDARG;
+            if (HRESULT hr_r = read_ro_wstr(p, wname); FAILED_(hr_r)) return hr_r;
         }
         std::string name = u8((const WCHAR *)wname.c_str());
         for (auto &f : fundamentals) if (name == f.name) { out = f.sig; return S_OK; }
@@ -867,7 +894,12 @@ HRESULT type_sig(SigCtx &c, std::string &out)
             return E_INVALIDARG;
         const RoBuilderVtbl *gvt = guest_rb_vtbl();
         if (!gvt) return E_OUTOFMEMORY;
-        gbuf = static_cast<RoGuestCallBuf *>(tt_heap_alloc(offsetof(RoGuestCallBuf, name) + (wname.size() + 1) * sizeof(WCHAR), false));
+        size_t name_units = 0, name_bytes = 0, total_bytes = 0;
+        if (!tt::checked_add(wname.size(), (size_t)1, &name_units) ||
+            !tt::checked_mul(name_units, sizeof(WCHAR), &name_bytes) ||
+            !tt::checked_add(offsetof(RoGuestCallBuf, name), name_bytes, &total_bytes))
+            return E_OUTOFMEMORY;
+        gbuf = static_cast<RoGuestCallBuf *>(tt_heap_alloc(total_bytes, false));
         if (!gbuf) return E_OUTOFMEMORY;
         gbuf->b.vt = gvt;
         memcpy(gbuf->name, wname.data(), wname.size() * sizeof(WCHAR));
@@ -932,9 +964,12 @@ static WINAPI HRESULT tt_RoGetParameterizedTypeInstanceIID(UINT32 n, const WCHAR
     if (!iid) return E_INVALIDARG;
     if (!tt_mem_writable(iid, sizeof *iid)) return E_POINTER;
     if (extra && !tt_mem_writable(extra, sizeof *extra)) return E_POINTER;
-    if (!n || n > 1024u || !el || !loc || !tt_probe_read_array(el, n, sizeof(const WCHAR *))) return E_INVALIDARG;
+    if (!n || !el || !loc || !tt_probe_read_array(el, n, sizeof(const WCHAR *))) return E_INVALIDARG;
     memset(iid, 0, sizeof *iid);   /* bad arguments leave both outputs alone */
     if (extra) *extra = nullptr;
+    size_t el_bytes = 0;
+    if (!tt::checked_mul((size_t)n, sizeof(const WCHAR *), &el_bytes) || !tt::try_alloc_probe(el_bytes))
+        return E_OUTOFMEMORY;
     auto *top = new (std::nothrow) RoTopState();
     if (!top) return E_OUTOFMEMORY;
     top->el.resize(n);

@@ -2990,10 +2990,22 @@ static WINAPI HRESULT tt_UnRegisterTypeLibForUser(const GUID *g, WORD ma, WORD m
 static WINAPI void tt_OaEnablePerUserTLibRegistration(void) { per_user_registration = true; }
 static WINAPI void tt_ClearCustData(CUSTDATA *c)
 {
-    if (!c) return;
-    for (DWORD i = 0; i < c->cCustData && c->prgCustData; i++) tt_VariantClear(&c->prgCustData[i].varValue);
-    tt_CoTaskMemFree(c->prgCustData);
-    c->prgCustData = nullptr; c->cCustData = 0;
+    CUSTDATA cd{};
+    if (!c || !tt_mem_writable(c, sizeof(*c)) || !tt_peek_copy(&cd, c, sizeof(cd))) return;
+    if (cd.prgCustData) {
+        size_t bytes = 0;
+        if (cd.cCustData) {
+            if (tt::checked_mul((size_t)cd.cCustData, sizeof(CUSTDATAITEM), &bytes) &&
+                tt_mem_writable(cd.prgCustData, bytes)) {
+                for (DWORD i = 0; i < cd.cCustData; i++) tt_VariantClear(&cd.prgCustData[i].varValue);
+                tt_CoTaskMemFree(cd.prgCustData);
+            }
+        } else if (tt_mem_readable(cd.prgCustData, 1)) {
+            tt_CoTaskMemFree(cd.prgCustData);
+        }
+    }
+    cd.prgCustData = nullptr; cd.cCustData = 0;
+    tt_poke_copy(c, &cd, sizeof(cd));
 }
 static WINAPI HRESULT tt_DispGetIDsOfNames(ITypeInfo *ti, WCHAR **names, UINT n, DISPID *ids)
 {

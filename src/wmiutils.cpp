@@ -7,6 +7,7 @@
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
 #include "util/peek_len.h"
+#include "util/try_alloc.h"
 #include <errno.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -30,7 +31,7 @@ static bool read_wstr_unbounded(const WCHAR *p, std::u16string &out)
     if (!tt_peek_len(p, &len)) return false;
     size_t bytes = 0;
     if (!tt::checked_mul(len, sizeof(WCHAR), &bytes)) return false;
-    out.resize(len);
+    if (!tt::try_str_reset_resize(out, len)) return false;
     if (len && !tt_peek_copy(&out[0], p, bytes)) { out.clear(); return false; }
     return true;
 }

@@ -16,10 +16,36 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <locale.h>
 #include <new>
+#include <stdarg.h>
 #include <unordered_map>
 
 namespace {
+static locale_t css_c_num_loc() noexcept
+{
+    static const locale_t loc = newlocale(LC_NUMERIC_MASK, "C", (locale_t)0);
+    return loc;
+}
+
+static double css_c_strtod(const char *s, char **end) noexcept
+{
+    locale_t c = css_c_num_loc();
+    return c ? strtod_l(s, end, c) : std::strtod(s, end);
+}
+
+__attribute__((format(printf, 3, 4)))
+static int css_c_snprintf(char *buf, size_t sz, const char *fmt, ...) noexcept
+{
+    locale_t c = css_c_num_loc();
+    locale_t prev = c ? uselocale(c) : (locale_t)0;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sz, fmt, ap);
+    va_end(ap);
+    if (c && prev) uselocale(prev);
+    return n;
+}
 template <class U>
 struct TrySharedAlloc {
     using value_type = U;
@@ -134,7 +160,7 @@ static std::u16string format_double_u16(double d)
         return ascii_to_u16(buf);
     }
     char buf[48];
-    std::snprintf(buf, sizeof(buf), "%.6g", d);
+    css_c_snprintf(buf, sizeof(buf), "%.6g", d);
     return ascii_to_u16(buf);
 }
 
@@ -258,7 +284,7 @@ static bool parse_number_prefix(const std::u16string &s, double &val, size_t &en
     if (a[p] == '0' && p + 1 < a.size() && (a[p + 1] == 'x' || a[p + 1] == 'X'))
         return false;
     char *ep = nullptr;
-    double v = std::strtod(a.c_str(), &ep);
+    double v = css_c_strtod(a.c_str(), &ep);
     if (!ep || ep == a.c_str() || !std::isfinite(v)) return false;
     val = v;
     end_pos = (size_t)(ep - a.c_str());

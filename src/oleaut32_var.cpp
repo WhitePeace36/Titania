@@ -17,7 +17,9 @@
 #include "util/decimal_digits.h"
 #include "util/unwind_undo.h"
 #include <new>
+#include <locale.h>
 #include <math.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -38,6 +40,26 @@
 #ifndef VARIANT_ALPHABOOL
 #define VARIANT_ALPHABOOL   0x0002
 #endif
+
+namespace {
+static locale_t oa_var_c_num_loc() noexcept
+{
+    static const locale_t loc = newlocale(LC_NUMERIC_MASK, "C", (locale_t)0);
+    return loc;
+}
+__attribute__((format(printf, 3, 4)))
+static int oa_var_c_snprintf(char *buf, size_t sz, const char *fmt, ...) noexcept
+{
+    locale_t c = oa_var_c_num_loc();
+    locale_t prev = c ? uselocale(c) : (locale_t)0;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sz, fmt, ap);
+    va_end(ap);
+    if (c && prev) uselocale(prev);
+    return n;
+}
+}
 #ifndef VARIANT_LOCALBOOL
 #define VARIANT_LOCALBOOL   0x0010
 #endif
@@ -1049,7 +1071,8 @@ static WINAPI HRESULT tt_VarNumFromParseNum(NUMPARSE *pnumprs, BYTE *rgbDig, ULO
             snprintf(eb, sizeof eb, "e%d", adj_pwr);
             s += eb;
         }
-        return strtod(s.c_str(), nullptr);
+        locale_t c = oa_var_c_num_loc();
+        return c ? strtod_l(s.c_str(), nullptr, c) : strtod(s.c_str(), nullptr);
     };
 
     /* Build DECIMAL_ value */
@@ -2018,7 +2041,7 @@ static WINAPI HRESULT tt_VarBstrFromR4(float v, LCID lcid, ULONG flags, BSTR *o)
     double d = (double)v;
     /* Windows VarBstrFromR4: 7 significant digits, half-away-from-zero (e.g. 654322.25f -> "654322.3"),
      * fixed-point down to 1e-6 when all digits fit in 7 significant digits (0.000005 -> "0.000005"). */
-    if (!isfinite(d)) { snprintf(buf, sizeof buf, "%.7g", d); }
+    if (!isfinite(d)) { oa_var_c_snprintf(buf, sizeof buf, "%.7g", d); }
     else if (d == 0.0) { strcpy(buf, "0"); }
     else {
         bool neg = d < 0.0;

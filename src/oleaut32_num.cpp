@@ -10,11 +10,26 @@
 #include "oleauto.h"
 #include "nls.h"
 #include "util/filetime.h"
+#include <locale.h>
 #include <math.h>
+#include <stdarg.h>
+#include <stdio.h>
 #include <string>
 #include <wctype.h>
 
 namespace {
+__attribute__((format(printf, 3, 4)))
+static int oa_num_c_snprintf(char *buf, size_t sz, const char *fmt, ...) noexcept
+{
+    static const locale_t loc = newlocale(LC_NUMERIC_MASK, "C", (locale_t)0);
+    locale_t prev = loc ? uselocale(loc) : (locale_t)0;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sz, fmt, ap);
+    va_end(ap);
+    if (loc && prev) uselocale(prev);
+    return n;
+}
 struct SYSTEMTIME_ { WORD wYear, wMonth, wDayOfWeek, wDay, wHour, wMinute, wSecond, wMilliseconds; };
 /* a 128-bit unsigned integer with what decimal arithmetic needs (i386 GCC has no __int128):
  * multiply by a small factor, add, divide by 10, compare */
@@ -175,7 +190,7 @@ HRESULT to_scaled_int(const dec &d, int k, int64_t *out)
 dec from_cy(int64_t c) { dec d; d.neg = c < 0; d.m = c < 0 ? u128(0 - (uint64_t)c) : u128((uint64_t)c); d.scale = 4; if (!c) d.neg = false; return d; }
 dec from_double(double v)
 {
-    char b[64]; snprintf(b, sizeof b, "%.14E", v);      /* 15 significant digits, as Windows converts */
+    char b[64]; oa_num_c_snprintf(b, sizeof b, "%.14E", v);      /* 15 significant digits, as Windows converts */
     bool neg = b[0] == '-';
     const char *p = b + (neg ? 1 : 0);
     std::string digits; int exp10 = 0;
@@ -480,7 +495,7 @@ static WINAPI HRESULT tt_VarDecFromR4(float v, DECIMAL_ *out)
 {
     if (!out) return E_INVALIDARG;
     if (!isfinite(v)) return DISP_E_OVERFLOW;
-    char b[32]; snprintf(b, sizeof b, "%.7G", (double)v);
+    char b[32]; oa_num_c_snprintf(b, sizeof b, "%.7G", (double)v);
     WCHAR w[32]; for (int i = 0; ; i++) { w[i] = (WCHAR)(unsigned char)b[i]; if (!b[i]) break; }
     dec d; HRESULT hr = parse_number(w, 0x409, &d);
     return hr < 0 ? hr : to_decimal(d, out);

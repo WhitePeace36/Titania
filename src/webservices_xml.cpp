@@ -21,10 +21,43 @@
 #include <cstring>
 #include <ctime>
 #include <limits>
+#include <locale.h>
 #include <map>
+#include <stdarg.h>
 #include <sstream>
 
 namespace ws {
+
+static locale_t ws_c_num_loc() noexcept
+{
+    static const locale_t loc = newlocale(LC_NUMERIC_MASK, "C", (locale_t)0);
+    return loc;
+}
+
+static float ws_c_strtof(const char *s, char **end) noexcept
+{
+    locale_t c = ws_c_num_loc();
+    return c ? strtof_l(s, end, c) : strtof(s, end);
+}
+
+static double ws_c_strtod(const char *s, char **end) noexcept
+{
+    locale_t c = ws_c_num_loc();
+    return c ? strtod_l(s, end, c) : strtod(s, end);
+}
+
+__attribute__((format(printf, 3, 4)))
+static int ws_c_snprintf(char *buf, size_t sz, const char *fmt, ...) noexcept
+{
+    locale_t c = ws_c_num_loc();
+    locale_t prev = c ? uselocale(c) : (locale_t)0;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sz, fmt, ap);
+    va_end(ap);
+    if (c && prev) uselocale(prev);
+    return n;
+}
 
 /* =========================================================================
  * Constants & Limits
@@ -712,8 +745,8 @@ static std::string xml_text_to_utf8(const WS_XML_TEXT *t, int depth = 0) {
             if (std::isnan(v)) return "NaN";
             if (std::isinf(v)) return v < 0 ? "-INF" : "INF";
             char buf[64];
-            snprintf(buf, sizeof(buf), "%.7G", (double)v);
-            if (strtof(buf, nullptr) != v) snprintf(buf, sizeof(buf), "%.9G", (double)v);
+            ws_c_snprintf(buf, sizeof(buf), "%.7G", (double)v);
+            if (ws_c_strtof(buf, nullptr) != v) ws_c_snprintf(buf, sizeof(buf), "%.9G", (double)v);
             return buf;
         }
         case WS_XML_TEXT_TYPE_DOUBLE: {
@@ -722,8 +755,8 @@ static std::string xml_text_to_utf8(const WS_XML_TEXT *t, int depth = 0) {
             if (std::isinf(v)) return v < 0 ? "-INF" : "INF";
             char buf[64];
             if (v != 0.0 && std::fabs(v) < 0.1) {
-                snprintf(buf, sizeof(buf), "%.14E", v);
-                if (strtod(buf, nullptr) != v) snprintf(buf, sizeof(buf), "%.16E", v);
+                ws_c_snprintf(buf, sizeof(buf), "%.14E", v);
+                if (ws_c_strtod(buf, nullptr) != v) ws_c_snprintf(buf, sizeof(buf), "%.16E", v);
                 /* Strip trailing zeros in mantissa and leading zero in exponent (1.00E-02 -> 1E-2) */
                 std::string s(buf);
                 size_t epos = s.find('E');
@@ -741,8 +774,8 @@ static std::string xml_text_to_utf8(const WS_XML_TEXT *t, int depth = 0) {
                 }
                 return s;
             }
-            snprintf(buf, sizeof(buf), "%.15G", v);
-            if (strtod(buf, nullptr) != v) snprintf(buf, sizeof(buf), "%.17G", v);
+            ws_c_snprintf(buf, sizeof(buf), "%.15G", v);
+            if (ws_c_strtod(buf, nullptr) != v) ws_c_snprintf(buf, sizeof(buf), "%.17G", v);
             return buf;
         }
         case WS_XML_TEXT_TYPE_DECIMAL:
@@ -3369,7 +3402,7 @@ static HRESULT parse_value_from_text(WS_VALUE_TYPE vt, const std::string &raw, v
                 else if (!isSpecialZero) {
                     if (!is_valid_xsd_float(s)) return WS_E_INVALID_FORMAT;
                     char *end = nullptr;
-                    f = strtof(s.c_str(), &end);
+                    f = ws_c_strtof(s.c_str(), &end);
                     if (!end || *end != '\0') return WS_E_INVALID_FORMAT;
                 }
                 memcpy(value, &f, sizeof(f));
@@ -3381,7 +3414,7 @@ static HRESULT parse_value_from_text(WS_VALUE_TYPE vt, const std::string &raw, v
                 else if (!isSpecialZero) {
                     if (!is_valid_xsd_float(s)) return WS_E_INVALID_FORMAT;
                     char *end = nullptr;
-                    d = strtod(s.c_str(), &end);
+                    d = ws_c_strtod(s.c_str(), &end);
                     if (!end || *end != '\0') return WS_E_INVALID_FORMAT;
                 }
                 memcpy(value, &d, sizeof(d));

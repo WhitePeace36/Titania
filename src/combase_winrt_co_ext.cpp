@@ -244,25 +244,10 @@ struct IComCatalogSCM_ : tt::IUnknown {
 
 struct MatchingRestrictedError;
 
-struct RefErrorEntry {
-    std::u16string key;
-    MatchingRestrictedError *obj;
-};
-
 static pthread_mutex_t g_ref_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::vector<RefErrorEntry> g_ref_errors;
-static uint64_t g_next_ref_id = 1;
-constexpr size_t MAX_REF_ERRORS = 256;
-
-static std::u16string make_ref_token(void)
-{
-    uint64_t id = __atomic_fetch_add(&g_next_ref_id, 1, __ATOMIC_RELAXED);
-    char buf[64];
-    int n = snprintf(buf, sizeof buf, "TitaniaRestrictedErrorRef#%llu", (unsigned long long)id);
-    std::u16string out;
-    for (int i = 0; i < n; i++) out.push_back((char16_t)(unsigned char)buf[i]);
-    return out;
-}
+static MatchingRestrictedError **g_ref_slots = nullptr;
+static size_t g_ref_count = 0;
+static size_t g_ref_cap = 0;
 
 struct MatchingRestrictedTearOff final : IRestrictedErrorInfo_ {
     MatchingRestrictedError *outer = nullptr;
@@ -369,30 +354,54 @@ HRESULT WINAPI MatchingRestrictedTearOff::GetReference(BSTR *ref)
 
 static void register_ref_error(MatchingRestrictedError *e)
 {
-    if (!e || e->ref_token.empty()) return;
-    MatchingRestrictedError *evicted = nullptr;
-    e->AddRef();
-    {
-        tt::ScopedLock l(g_ref_lock);
-        if (g_ref_errors.size() >= MAX_REF_ERRORS) {
-            evicted = g_ref_errors.front().obj;
-            g_ref_errors.erase(g_ref_errors.begin());
+    if (!e) return;
+    tt::ScopedLock l(g_ref_lock);
+    if (g_ref_count == g_ref_cap) {
+        size_t next_cap = g_ref_cap ? g_ref_cap : 64;
+        if (g_ref_cap && !tt::checked_mul(g_ref_cap, (size_t)2, &next_cap)) next_cap = g_ref_count + 1;
+        if (next_cap <= g_ref_count) return;
+        size_t bytes = 0;
+        MatchingRestrictedError **grown = nullptr;
+        if (tt::checked_mul(next_cap, sizeof(*grown), &bytes))
+            grown = static_cast<MatchingRestrictedError **>(realloc(g_ref_slots, bytes));
+        if (!grown && next_cap > g_ref_count + 1) {
+            next_cap = g_ref_count + 1;
+            if (tt::checked_mul(next_cap, sizeof(*grown), &bytes))
+                grown = static_cast<MatchingRestrictedError **>(realloc(g_ref_slots, bytes));
         }
-        g_ref_errors.push_back({ e->ref_token, e });
+        if (!grown) return;
+        g_ref_slots = grown;
+        g_ref_cap = next_cap;
     }
-    if (evicted) evicted->Release();
+    uint64_t id = (uint64_t)g_ref_count + 1;
+    char buf[64];
+    int n = snprintf(buf, sizeof buf, "TitaniaRestrictedErrorRef#%llu", (unsigned long long)id);
+    if (n <= 0 || !tt::try_str_reset_resize(e->ref_token, (size_t)n)) return;
+    for (int i = 0; i < n; i++) e->ref_token[(size_t)i] = (char16_t)(unsigned char)buf[i];
+    e->addref_internal();
+    g_ref_slots[g_ref_count++] = e;
 }
 
 static MatchingRestrictedError *lookup_ref_error(const std::u16string &key)
 {
-    tt::ScopedLock l(g_ref_lock);
-    for (auto &it : g_ref_errors) {
-        if (it.key == key) {
-            it.obj->addref_internal();
-            return it.obj;
-        }
+    static constexpr char16_t kPrefix[] = u"TitaniaRestrictedErrorRef#";
+    static constexpr size_t kPrefixLen = sizeof(kPrefix) / sizeof(kPrefix[0]) - 1;
+    if (key.size() <= kPrefixLen || key.compare(0, kPrefixLen, kPrefix, kPrefixLen) != 0)
+        return nullptr;
+    if (key[kPrefixLen] < u'1' || key[kPrefixLen] > u'9') return nullptr;
+    uint64_t id = 0;
+    for (size_t i = kPrefixLen; i < key.size(); i++) {
+        char16_t c = key[i];
+        if (c < u'0' || c > u'9') return nullptr;
+        uint64_t d = (uint64_t)(c - u'0');
+        if (id > (UINT64_MAX - d) / 10) return nullptr;
+        id = id * 10 + d;
     }
-    return nullptr;
+    tt::ScopedLock l(g_ref_lock);
+    if (id == 0 || id > g_ref_count) return nullptr;
+    MatchingRestrictedError *obj = g_ref_slots[(size_t)(id - 1)];
+    if (obj) obj->addref_internal();
+    return obj;
 }
 
 /* ---- ActivatableClassRegistration + IDllServerActivatableClassRegistration ---- */
@@ -1617,7 +1626,6 @@ static WINAPI HRESULT tt_RoGetMatchingRestrictedErrorInfo(HRESULT hrIn, void **p
     e->hr = hrIn;
     e->desc = format_hr_desc(hrIn);
     e->restricted = e->desc;
-    e->ref_token = make_ref_token();
     register_ref_error(e);
 
     /* Originate into the thread error slot so subsequent queries observe the matching error */
@@ -1737,7 +1745,6 @@ static WINAPI HRESULT tt_RoReportCapabilityCheckFailure(HRESULT error, UINT32 cc
     e->desc = format_hr_desc(error);
     e->restricted = msg_u16.empty() ? e->desc : msg_u16;
     e->capability_sid = cap_u16;
-    e->ref_token = make_ref_token();
     register_ref_error(e);
 
     auto set_rei = cb_api<HRESULT (WINAPI *)(IRestrictedErrorInfo_ *)>("combase", "SetRestrictedErrorInfo");

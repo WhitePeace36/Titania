@@ -2885,7 +2885,7 @@ public:
         size_t bytes = 0;
         if (!p || !tt::checked_mul((size_t)n, sizeof(WCHAR), &bytes) || !tt_mem_readable(p, bytes))
             return E_INVALIDARG_;
-        out.resize(n);
+        if (!tt::try_str_reset_resize(out, n)) return E_OUTOFMEMORY_;
         if (!tt_peek_copy(out.data(), p, bytes)) { out.clear(); return E_INVALIDARG_; }
         return S_OK;
     }
@@ -2900,7 +2900,7 @@ public:
         if (HRESULT hr_out = check_output(); FAILED(hr_out)) return hr_out;
         if (!pwszQName || !cwszQName) return E_INVALIDARG_;
         std::u16string qname;
-        if (!read_counted_wstr(pwszQName, cwszQName, qname)) return E_INVALIDARG_;
+        if (HRESULT hr_r = read_counted_wstr_hr(pwszQName, cwszQName, qname); FAILED(hr_r)) return hr_r;
         if (HRESULT hr_out = check_writable(); FAILED(hr_out)) return hr_out;
         if (!stack_.empty()) {
             close_start_tag_if_open();
@@ -2924,8 +2924,10 @@ public:
         if (HRESULT hr_out = check_output(); FAILED(hr_out)) return hr_out;
         if (!pwszQName || !cwszQName) return E_INVALIDARG_;
         std::u16string qname, val;
-        if (!read_counted_wstr(pwszQName, cwszQName, qname)) return E_INVALIDARG_;
-        if (cwszValue && !read_counted_wstr(pwszValue, cwszValue, val)) return E_INVALIDARG_;
+        if (HRESULT hr_r = read_counted_wstr_hr(pwszQName, cwszQName, qname); FAILED(hr_r)) return hr_r;
+        if (cwszValue) {
+            if (HRESULT hr_r = read_counted_wstr_hr(pwszValue, cwszValue, val); FAILED(hr_r)) return hr_r;
+        }
         if (HRESULT hr_out = check_writable(); FAILED(hr_out)) return hr_out;
         if (!start_tag_open_) return fail_action();
         out_buf_.push_back(' ');
@@ -2941,7 +2943,7 @@ public:
         if (HRESULT hr_out = check_output(); FAILED(hr_out)) return hr_out;
         if (!pwszQName || !cwszQName) return E_INVALIDARG_;
         std::u16string qname;
-        if (!read_counted_wstr(pwszQName, cwszQName, qname)) return E_INVALIDARG_;
+        if (HRESULT hr_r = read_counted_wstr_hr(pwszQName, cwszQName, qname); FAILED(hr_r)) return hr_r;
         if (HRESULT hr_out = check_writable(); FAILED(hr_out)) return hr_out;
         if (!stack_.empty()) {
             Elem e = std::move(stack_.back());
@@ -2975,7 +2977,7 @@ public:
         if (HRESULT hr_out = check_output(); FAILED(hr_out)) return hr_out;
         if (!pwszQName || !cwszQName) return E_INVALIDARG_;
         std::u16string qname;
-        if (!read_counted_wstr(pwszQName, cwszQName, qname)) return E_INVALIDARG_;
+        if (HRESULT hr_r = read_counted_wstr_hr(pwszQName, cwszQName, qname); FAILED(hr_r)) return hr_r;
         if (HRESULT hr_out = check_writable(); FAILED(hr_out)) return hr_out;
         close_start_tag_if_open();
         if (!stack_.empty()) {
