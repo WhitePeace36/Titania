@@ -6872,7 +6872,7 @@ static WINAPI BOOL tt_SetNamedPipeHandleState(HANDLE h, DWORD *mode, DWORD *max_
     if (mode) {
         /* anonymous pipes accept the call; a file or another device fails it as a query for pipe information (bug:
          * TRUE for a disk file, so libuv took a file for a pipe: pipe_connect_to_file) */
-        if (!p) { if (!anon_pipe(ref.get())) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } anon_set_nowait(ref.get(), mv & 1); return TRUE; }
+        if (!p) { if (!anon_pipe(ref.get()) || (mv & 2)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } anon_set_nowait(ref.get(), mv & 1); return TRUE; }
         if ((mv & 2) && !p->message) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* message reads need a message pipe */
         p->read_mode = mv & 2;
         p->nowait = mv & 1;

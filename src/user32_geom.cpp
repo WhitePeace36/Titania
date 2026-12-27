@@ -628,9 +628,18 @@ static BOOL set_window_pos_core(HWND h, HWND after, int x, int y, int cx, int cy
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
+        /* Win11 26100 (S129-WO-51): non-special invalid hWndInsertAfter fails with
+         * ERROR_INVALID_WINDOW_HANDLE even when SWP_NOZORDER is set. */
+        if (after != (HWND)0 && after != (HWND)1 &&
+            after != (HWND)(LONG_PTR)-1 && after != (HWND)(LONG_PTR)-2 &&
+            after != h && after != tt_GetDesktopWindow() &&
+            !tt_window_get(after) && !tt_xwin_owner(after, NULL)) {
+            tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+            return FALSE;
+        }
         /* Validate hwndInsertAfter when changing z-order (Win11):
          * - HWND_TOPMOST/HWND_NOTOPMOST on a child or message-only window does nothing and returns TRUE.
-         * - Cross-parent or invalid window handle for hwndInsertAfter does nothing and returns TRUE.
+         * - Cross-parent window handle for hwndInsertAfter does nothing and returns TRUE.
          * - hwndInsertAfter == hwnd suppresses z-order change (and skips WM_WINDOWPOSCHANGING if nothing else changes). */
         if (!(flags & SWP_NOZORDER)) {
             if (after == (HWND)(LONG_PTR)-1 || after == (HWND)(LONG_PTR)-2) {
@@ -2719,6 +2728,10 @@ WINAPI BOOL tt_user32::tt_RedrawWindow(HWND h, const RECT *r, void *rgn, UINT f)
 static WINAPI BOOL tt_InvalidateRect(HWND h, const RECT *r, BOOL e)
 {
     if (!h) return tt_RedrawWindow(NULL, NULL, NULL, RDW_INVALIDATE_ | RDW_ERASE_ | RDW_ALLCHILDREN_ | RDW_ERASENOW_ | RDW_FRAME_);
+    if (h != tt_GetDesktopWindow() && !tt_window_get(h)) {
+        tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return TRUE;   /* Win11 26100 (S128-WO-30): invalid HWND sets GLE=1400 and returns TRUE */
+    }
     return tt_RedrawWindow(h, r, NULL, RDW_INVALIDATE_ | (e ? RDW_ERASE_ : 0));
 }
 static WINAPI BOOL tt_ValidateRect(HWND h, const RECT *r)

@@ -232,10 +232,10 @@ static void test_process_and_thread_rights(void)
     SetLastError(0); CHECK(!SetPriorityClass(hProcSync, NORMAL_PRIORITY_CLASS) && GetLastError() == ERROR_ACCESS_DENIED, "SetPriorityClass denied");
     SetLastError(0); CHECK(!OpenProcessToken(hProcSync, TOKEN_QUERY, &tok) && GetLastError() == ERROR_ACCESS_DENIED, "OpenProcessToken denied");
     SetLastError(0); CHECK(!IsWow64Process(hProcSync, &bval) && GetLastError() == ERROR_ACCESS_DENIED, "IsWow64Process denied");
-    /* Win11 26100 oracle (win26100_{x64,x86}.tsv p10.wow64.IsWow64Process.null_handle): NULL succeeds with LastError unchanged */
+    /* Win11 26100 oracle (sweep129_win26100_{x64,x86}.tsv S129-WO-08): NULL succeeds with LastError unchanged and writes 0 on both arches */
     bval = (BOOL)0x1234;
     SetLastError(12345);
-    CHECK(IsWow64Process(NULL, &bval) && GetLastError() == 12345 && bval == (sizeof(void *) == 4 ? TRUE : FALSE),
+    CHECK(IsWow64Process(NULL, &bval) && GetLastError() == 12345 && bval == FALSE,
           "IsWow64Process(NULL): bval=%d err=%lu", (int)bval, GetLastError());
     if (IsWow64Process2_) {
         USHORT pmach = 0xFFFF, nmach = 0xFFFF;
@@ -243,7 +243,7 @@ static void test_process_and_thread_rights(void)
         CHECK(!IsWow64Process2_(hProcSync, &pmach, &nmach) && GetLastError() == ERROR_ACCESS_DENIED, "IsWow64Process2 denied");
         SetLastError(12345);
         CHECK(IsWow64Process2_(NULL, &pmach, &nmach) && GetLastError() == 12345 &&
-              pmach == (sizeof(void *) == 4 ? 0x014C : 0) && nmach == 0x8664,
+              pmach == 0 && nmach == 0x8664,
               "IsWow64Process2(NULL): pm=0x%x nm=0x%x err=%lu", pmach, nmach, GetLastError());
     }
     len = MAX_PATH;

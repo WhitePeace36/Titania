@@ -305,7 +305,7 @@ static void test_update_region(void)
     CHECK(erases == 0 && EqualRect(&last_paint, &r) && px(top, 30, 40) == blue);
     /* failures: no such window, no region handle */
     SetLastError(0);
-    CHECK(!InvalidateRect((HWND)0xdead0, &r, TRUE) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+    CHECK(InvalidateRect((HWND)0xdead0, &r, TRUE) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
     SetLastError(0);
     CHECK(!GetUpdateRect((HWND)0xdead0, &u, FALSE) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
     CHECK(GetUpdateRgn(top, (HRGN)0xdead0, FALSE) == ERROR);

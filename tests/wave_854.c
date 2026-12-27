@@ -236,9 +236,9 @@ static void test_user32(void)
         v = GetDlgItemInt(hdlg, 101, &tr, TRUE);
         CHECK(!tr && v == 0, "GetDlgItemInt signed underflow -> tr=0 v=0");
         SetDlgItemTextW(hdlg, 101, L"-2147483648");
-        tr = FALSE;
+        tr = TRUE;
         v = GetDlgItemInt(hdlg, 101, &tr, TRUE);
-        CHECK(tr && (int)v == (-2147483647 - 1), "GetDlgItemInt INT_MIN -> tr=1");
+        CHECK(!tr && v == 0x80000000u, "GetDlgItemInt INT_MIN -> tr=0 v=0x80000000");
         SetDlgItemTextW(hdlg, 101, L"-5");
         tr = TRUE;
         v = GetDlgItemInt(hdlg, 101, &tr, FALSE);

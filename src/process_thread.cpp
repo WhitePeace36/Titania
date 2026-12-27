@@ -1338,10 +1338,15 @@ static __attribute__((noinline)) BOOL is_wow64_proc_via_nt(void *fn, HANDLE h, B
 }
 static WINAPI BOOL tt_IsWow64Process(HANDLE h, BOOL *w)
 {
+    if (!h) {
+        if (!w) { ULONG_PTR info[2] = { 1, 0 }; tt_RaiseException(0xC0000005u, 0, 2, info); return FALSE; }
+        *w = FALSE;   /* Win11 26100 (S129-WO-08): NULL handle succeeds with FALSE on both x64 and x86 */
+        return TRUE;
+    }
     static void *s_qip;
     if (void *fn = tt_ntdll_hooked(&s_qip, "NtQueryInformationProcess")) return is_wow64_proc_via_nt(fn, h, w);
     int r;
-    if (h == (HANDLE)(LONG_PTR)-1 || !h) {
+    if (h == (HANDLE)(LONG_PTR)-1) {
         r = TT_64 ? 0 : 1;
     } else {
         DWORD rights = 0;

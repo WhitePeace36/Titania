@@ -667,7 +667,12 @@ static bool final_path(HANDLE h, DWORD flags, std::string *out)
     tt::Ref o = data_file(h);
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE_); return false; }
     std::string w = current_win_path(o.get());
-    if (w.size() < 3 || w[1] != ':') { tt_set_last_error(ERROR_FILE_NOT_FOUND_); return false; }
+    if (w.size() < 3 || w[1] != ':') {
+        struct stat st;
+        tt_set_last_error(!fstat(o->u.file.fd, &st) && S_ISFIFO(st.st_mode)
+                              ? 161u /* ERROR_BAD_PATHNAME */ : ERROR_FILE_NOT_FOUND_);
+        return false;
+    }
     char d = (char)toupper((unsigned char)w[0]);
     std::string rest = w.substr(2);                         /* "\dir\file" */
     switch (vol) {

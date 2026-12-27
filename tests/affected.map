@@ -17298,3 +17298,12 @@ src/util/http_url.h                  ^test_sib_util_p2_1440\b
 src/util/dir_sort.h                  ^test_sib_util_p2_1440\b
 src/util/ascii.h                     ^test_sib_util_p2_1440\b
 tests/test_sib_util_p2_1440.c        ^test_sib_util_p2_1440\b
+src/user32_geom.cpp                  ^test_s128_s129_w1_1440\b
+src/security.cpp                     ^test_s128_s129_w1_1440\b
+src/shell_fileop.cpp                 ^test_s128_s129_w1_1440\b
+src/pipe.cpp                         ^test_s128_s129_w1_1440\b
+src/process_thread.cpp               ^test_s128_s129_w1_1440\b
+src/kernel32_ext.cpp                 ^test_s128_s129_w1_1440\b
+src/kernel32_more.cpp                ^test_s128_s129_w1_1440\b
+src/shell_ext.cpp                    ^test_s128_s129_w1_1440\b
+tests/test_s128_s129_w1_1440.c       ^test_s128_s129_w1_1440\b

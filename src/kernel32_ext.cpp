@@ -4772,12 +4772,18 @@ static __attribute__((noinline)) BOOL is_wow64_proc2_via_nt(void *fn, HANDLE p, 
 }
 static WINAPI BOOL tt_IsWow64Process2(HANDLE p, USHORT *proc_machine, USHORT *native_machine)
 {
+    if (!p) {
+        if (!proc_machine) { ULONG_PTR info[2] = { 1, 0 }; tt_RaiseException(0xC0000005u, 0, 2, info); return FALSE; }
+        *proc_machine = 0;   /* Win11 26100 (S129-WO-08): NULL handle succeeds with IMAGE_FILE_MACHINE_UNKNOWN */
+        if (native_machine) *native_machine = 0x8664;
+        return TRUE;
+    }
     static void *s_qip;
     if (void *fn = tt_ntdll_hooked(&s_qip, "NtQueryInformationProcess"))
         return is_wow64_proc2_via_nt(fn, p, proc_machine, native_machine);
     extern int tt_process_obj_is_32bit(tt_object *o);
     int r;
-    if (p == (HANDLE)(LONG_PTR)-1 || !p) {
+    if (p == (HANDLE)(LONG_PTR)-1) {
         r = TT_64 ? 0 : 1;
     } else {
         DWORD rights = 0;

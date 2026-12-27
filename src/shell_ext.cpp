@@ -2396,7 +2396,7 @@ static WINAPI HRESULT tt_SHGetStockIconInfo(int id, UINT flags, void *info)
     o->icon = nullptr;
     o->sys_index = o->index = -1;
     o->path[0] = 0;
-    if (id < 0 || id >= 181 /* SIID_MAX_ICONS */) return E_INVALIDARG_;
+    if (id < 0 || id >= 181 /* SIID_MAX_ICONS */ || (flags & ~0x0001C105u)) return E_INVALIDARG_;
     auto dir = TT_BUILTIN_FN("kernel32", GetSystemDirectoryW, UINT, WCHAR *, UINT);
     size_t n = dir ? dir(o->path, 240) : 0;
     /* the message box icons: those are in imageres.dll, and here the system's own */

@@ -1662,6 +1662,7 @@ static WINAPI BOOL tt_SetTokenInformation(HANDLE t, int cls, void *info, DWORD l
  * handle must be an impersonation token, as on Windows. Deny-only groups are no membership. */
 static BOOL check_token_membership(HANDLE t, const void *sid, DWORD flags, BOOL *is)
 {
+    if (!sid) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (is) {
         if (!tt_mem_writable(is, sizeof *is)) {
             ULONG_PTR info[2] = { 1u, (ULONG_PTR)is };
@@ -1676,7 +1677,7 @@ static BOOL check_token_membership(HANDLE t, const void *sid, DWORD flags, BOOL 
     else if (!(k = thread_token(tt_current()))) k = process_token();   /* checked as its impersonation copy would be (no copy made) */
     struct Unref { token *k; ~Unref() { token_unref(k); } } u = { k };
     if (t && !token_type_imp(k)) { tt_set_last_error(ERROR_NO_IMPERSONATION_TOKEN_); return FALSE; }
-    if (!is || !sid) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!is) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     NTSTATUS pst = 0;
     sid_buf local_sid;
     if (!sid_copy(local_sid, sid, &pst)) { tt_set_last_error(pst ? 998 /* ERROR_NOACCESS */ : ERROR_INVALID_PARAMETER); return FALSE; }

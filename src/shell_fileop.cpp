@@ -106,7 +106,7 @@ static WINAPI UINT tt_GetDlgItemInt(HWND dlg, int id, BOOL *ok, BOOL sign)
         p++;
     }
     UINT val = sign && neg ? (UINT)(-(int64_t)acc) : (UINT)acc;
-    if (*p) return val;
+    if (*p || (sign && neg && acc == 0x80000000ull)) return val;
     BOOL t = TRUE;
     if (ok && !tt_poke_copy(ok, &t, sizeof t)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return 0; }
     return val;
