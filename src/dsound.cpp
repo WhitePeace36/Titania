@@ -1681,7 +1681,7 @@ HRESULT WINAPI Buffer::SetFX(DWORD count, DSEFFECTDESC *desc, DWORD *results)
                 tt::checked_mul(grow, sizeof(dev->fx_jobs[0]), &bytes) &&
                 tt::try_alloc_probe(bytes)) {
                 dev->fx_jobs.reserve(grow);
-            } else if (k <= dev->fx_jobs.max_size() &&
+            } else if (grow > k && k <= dev->fx_jobs.max_size() &&
                        tt::checked_mul(k, sizeof(dev->fx_jobs[0]), &exact_bytes) &&
                        tt::try_alloc_probe(exact_bytes)) {
                 dev->fx_jobs.reserve(k);

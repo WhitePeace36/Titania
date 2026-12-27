@@ -681,8 +681,57 @@ static void test_opcservices(void)
 /* ============================================================================
  * 9. src/dsound.cpp — Buffer::SetFX geometric dev->fx_jobs growth (64 buffers)
  * ============================================================================ */
-static const GUID MY_IID_IDirectSoundBuffer8 = { 0x6825a449, 0x7524, 0x4d82, { 0x92, 0x0f, 0x50, 0xe3, 0x6a, 0xb3, 0xab, 0x1e } };
-static const GUID MY_GUID_DSFX_GARGLE        = { 0xdafd8210, 0x5711, 0x4b91, { 0x9f, 0xe3, 0xf7, 0x5b, 0x7a, 0xe2, 0x79, 0xbf } };
+static const GUID MY_IID_IDirectSoundBuffer8  = { 0x6825a449, 0x7524, 0x4d82, { 0x92, 0x0f, 0x50, 0xe3, 0x6a, 0xb3, 0xab, 0x1e } };
+static const GUID MY_IID_IMediaObjectInPlace  = { 0x651b9ad0, 0x0fc7, 0x4aa9, { 0x95, 0x38, 0xd8, 0x99, 0x31, 0x01, 0x07, 0x41 } };
+static const GUID MY_CLSID_TestAppFx          = { 0x1440d501, 0x1440, 0x4f01, { 0x81, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77 } };
+
+static volatile LONG g_appfx_in_type_calls = 0;
+
+static HRESULT STDMETHODCALLTYPE appfx_qi(void *p, REFIID iid, void **out);
+static ULONG   STDMETHODCALLTYPE appfx_ref(void *p) { (void)p; return 2; }
+static HRESULT STDMETHODCALLTYPE appfx_set_type(void *p, DWORD idx, const void *pmt, DWORD flags)
+{
+    (void)p; (void)idx; (void)pmt; (void)flags;
+    InterlockedIncrement(&g_appfx_in_type_calls);
+    return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE appfx_flush(void *p) { (void)p; return S_OK; }
+static HRESULT STDMETHODCALLTYPE appfx_process(void *p, ULONG n, BYTE *d, LONGLONG t, DWORD f)
+{
+    (void)p; (void)n; (void)d; (void)t; (void)f;
+    return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE appfx_create(void *p, IUnknown *o, REFIID iid, void **out)
+{
+    (void)o;
+    return appfx_qi(p, iid, out);
+}
+static HRESULT STDMETHODCALLTYPE appfx_lock(void *p, BOOL f) { (void)p; (void)f; return S_OK; }
+
+static const void *const g_appfx_mo_vtbl[24] = {
+    [0] = (const void *)appfx_qi,  [1] = (const void *)appfx_ref, [2] = (const void *)appfx_ref,
+    [8] = (const void *)appfx_set_type, [9] = (const void *)appfx_set_type,
+    [17] = (const void *)appfx_flush
+};
+static const void *const g_appfx_ip_vtbl[6] = {
+    [0] = (const void *)appfx_qi, [1] = (const void *)appfx_ref, [2] = (const void *)appfx_ref,
+    [3] = (const void *)appfx_process
+};
+static const void *const g_appfx_cf_vtbl[5] = {
+    [0] = (const void *)appfx_qi, [1] = (const void *)appfx_ref, [2] = (const void *)appfx_ref,
+    [3] = (const void *)appfx_create, [4] = (const void *)appfx_lock
+};
+static struct { const void *const *mo, *const *ip, *const *cf; } g_appfx = {
+    g_appfx_mo_vtbl, g_appfx_ip_vtbl, g_appfx_cf_vtbl
+};
+static HRESULT STDMETHODCALLTYPE appfx_qi(void *p, REFIID iid, void **out)
+{
+    (void)p;
+    if (IsEqualGUID(iid, &MY_IID_IMediaObjectInPlace)) *out = (void *)&g_appfx.ip;
+    else if (IsEqualGUID(iid, &IID_IClassFactory))     *out = (void *)&g_appfx.cf;
+    else                                               *out = (void *)&g_appfx.mo;
+    return S_OK;
+}
 
 static void test_dsound_setfx(void)
 {
@@ -694,10 +743,16 @@ static void test_dsound_setfx(void)
     CHECK(fnCreate8 != NULL, "DirectSoundCreate8 export");
     if (!fnCreate8) return;
 
+    DWORD reg_cookie = 0;
+    HRESULT hr = CoRegisterClassObject(&MY_CLSID_TestAppFx, (IUnknown *)&g_appfx.cf,
+                                       CLSCTX_INPROC_SERVER, REGCLS_MULTIPLEUSE, &reg_cookie);
+    CHECK(hr == S_OK, "CoRegisterClassObject(TestAppFx) hr=0x%08lx", (unsigned long)hr);
+    if (hr != S_OK) return;
+
     IDirectSound8 *ds = NULL;
-    HRESULT hr = fnCreate8(NULL, &ds, NULL);
+    hr = fnCreate8(NULL, &ds, NULL);
     CHECK(hr == DS_OK && ds != NULL, "DirectSoundCreate8 hr=0x%08lx", (unsigned long)hr);
-    if (!ds) return;
+    if (!ds) { CoRevokeClassObject(reg_cookie); return; }
     IDirectSound8_SetCooperativeLevel(ds, GetDesktopWindow(), DSSCL_PRIORITY);
 
     WAVEFORMATEX wf;
@@ -719,9 +774,11 @@ static void test_dsound_setfx(void)
     DSEFFECTDESC ed;
     memset(&ed, 0, sizeof(ed));
     ed.dwSize = sizeof(ed);
-    ed.guidDSFXClass = MY_GUID_DSFX_GARGLE;
+    ed.guidDSFXClass = MY_CLSID_TestAppFx;
 
+    /* Application DMO sets inplace != NULL -> allocates fxdata and grows dev->fx_jobs for k = 1..NBUF */
     enum { NBUF = 64 };
+    InterlockedExchange(&g_appfx_in_type_calls, 0);
     IDirectSoundBuffer8 *bufs[NBUF];
     memset(bufs, 0, sizeof(bufs));
     int ok_cnt = 0;
@@ -747,7 +804,8 @@ static void test_dsound_setfx(void)
             break;
         }
     }
-    CHECK(ok_cnt == NBUF, "SetFX succeeded on %d/%d buffers", ok_cnt, (int)NBUF);
+    CHECK(ok_cnt == NBUF, "SetFX(app DMO) succeeded on %d/%d buffers", ok_cnt, (int)NBUF);
+    CHECK(g_appfx_in_type_calls >= NBUF * 2, "app DMO SetInput/OutputType called %ld times", (long)g_appfx_in_type_calls);
 
     for (int i = 0; i < NBUF; i++) {
         if (bufs[i]) {
@@ -756,6 +814,7 @@ static void test_dsound_setfx(void)
         }
     }
     IDirectSound8_Release(ds);
+    CoRevokeClassObject(reg_cookie);
 }
 
 int main(void)
