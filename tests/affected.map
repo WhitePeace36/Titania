@@ -17746,3 +17746,11 @@ src/wevtapi.cpp                      ^test_sib_try_alloc_o2_1440\b
 src/wldap32.cpp                      ^test_sib_try_alloc_o2_1440\b
 src/file_path.cpp                    ^test_sib_try_alloc_o2_1440\b
 tests/test_sib_try_alloc_o2_1440.c   ^test_sib_try_alloc_o2_1440\b
+src/ntdll.cpp                        ^test_teb_shell_reds_1440\b
+src/kernel32_vm.cpp                  ^test_teb_shell_reds_1440\b
+src/process_suspend.cpp              ^test_teb_shell_reds_1440\b
+src/process.cpp                      ^test_teb_shell_reds_1440\b
+src/fiber.cpp                        ^test_teb_shell_reds_1440\b
+src/shell32_pidl.cpp                 ^test_teb_shell_reds_1440\b
+src/shell32_menu.cpp                 ^test_teb_shell_reds_1440\b
+tests/test_teb_shell_reds_1440.c     ^test_teb_shell_reds_1440\b

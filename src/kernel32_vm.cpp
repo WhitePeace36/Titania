@@ -7771,6 +7771,25 @@ static WINAPI TT_NOSP BOOL tt_VirtualProtectEx(HANDLE p, void *a, SIZE_T s, DWOR
  * takes the end of the region around its stack pointer for the stack's base reads past the stack into the neighbour
  * (the Boehm collector of Unity's Mono: it faulted in an unmapped page beyond the stack on every collection and never
  * finished the first one, so Unity games hung at start) */
+static inline bool thread_live_stack_bounds(const tt_thread *t, uintptr_t *slo_out, uintptr_t *shi_out, uintptr_t *slim_out = nullptr)
+{
+    uint8_t *teb = __atomic_load_n(&t->teb, __ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) || !teb) return false;
+    void *v = nullptr;
+    uintptr_t slo = (tt_peek_ptr(teb + TEB_DeallocationStack, &v) && v) ? ((uintptr_t)v & ~(uintptr_t)0xFFF) : 0;
+    uintptr_t raw_hi = (tt_peek_ptr(teb + TEB_StackBase, &v) && v) ? (uintptr_t)v : (uintptr_t)__atomic_load_n(&t->stack_base, __ATOMIC_ACQUIRE);
+    if (!slo || !raw_hi) return false;
+    uintptr_t shi = raw_hi > ~(uintptr_t)0 - 0xFFF ? (~(uintptr_t)0 & ~(uintptr_t)0xFFF) : ((raw_hi + 0xFFF) & ~(uintptr_t)0xFFF);
+    if (slo >= shi) return false;
+    *slo_out = slo;
+    *shi_out = shi;
+    if (slim_out) {
+        uintptr_t lim = (tt_peek_ptr(teb + TEB_StackLimit, &v) && v) ? (uintptr_t)v : (uintptr_t)__atomic_load_n(&t->stack_limit, __ATOMIC_ACQUIRE);
+        *slim_out = lim & ~(uintptr_t)0xFFF;
+    }
+    return true;
+}
+
 static void host_private(const void *a, uintptr_t lo, uintptr_t hi, uintptr_t limit, DWORD wp, MEMORY_BASIC_INFORMATION *mbi)
 {
     uintptr_t page = (uintptr_t)a & ~(uintptr_t)0xFFF;
@@ -7779,20 +7798,15 @@ static void host_private(const void *a, uintptr_t lo, uintptr_t hi, uintptr_t li
     {
         tt::ScopedRdLock rlk(tt_threads_lock);
         for (tt_thread *t = tt_threads; t; t = t->next) {
-            uint8_t *teb = __atomic_load_n(&t->teb, __ATOMIC_ACQUIRE);
-            void *sbase = __atomic_load_n(&t->stack_base, __ATOMIC_ACQUIRE);
-            if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) || !teb || !sbase) continue;
-            uintptr_t slo = *(uintptr_t *)(teb + TEB_DeallocationStack) & ~(uintptr_t)0xFFF;
-            uintptr_t raw_hi = (uintptr_t)sbase;
-            uintptr_t shi = raw_hi > ~(uintptr_t)0 - 0xFFF ? (~(uintptr_t)0 & ~(uintptr_t)0xFFF) : ((raw_hi + 0xFFF) & ~(uintptr_t)0xFFF);
-            if (!slo || slo >= shi || shi <= lo || slo >= hi) continue;
+            uintptr_t slo = 0, shi = 0, slim = 0;
+            if (!thread_live_stack_bounds(t, &slo, &shi, &slim) || shi <= lo || slo >= hi) continue;
             if (page >= slo && page < shi) {
                 if (lo < slo) lo = slo;
                 if (hi > shi) hi = shi;
-                abase = slo; stack_lo = slo; stack_hi = shi;
-                stack_lim = *(uintptr_t *)(teb + TEB_StackLimit) & ~(uintptr_t)0xFFF;
-                guard_armed = (__atomic_load_n(&t->stack_guard, __ATOMIC_ACQUIRE) != nullptr &&
-                               (uintptr_t)__atomic_load_n(&t->stack_guard_end, __ATOMIC_ACQUIRE) >= stack_lim);
+                abase = slo; stack_lo = slo; stack_hi = shi; stack_lim = slim;
+                uintptr_t sg = (uintptr_t)__atomic_load_n(&t->stack_guard, __ATOMIC_ACQUIRE);
+                uintptr_t sge = (uintptr_t)__atomic_load_n(&t->stack_guard_end, __ATOMIC_ACQUIRE);
+                guard_armed = (sg != 0 && sg >= stack_lo && sg < stack_hi && sge >= stack_lim);
                 in_stack = true;
                 break;
             }
@@ -7855,13 +7869,8 @@ static bool overlaps_guest_stack(uintptr_t lo, uintptr_t hi)
     bool hit = false;
     tt::ScopedRdLock rlk(tt_threads_lock);
     for (tt_thread *t = tt_threads; t; t = t->next) {
-        uint8_t *teb = __atomic_load_n(&t->teb, __ATOMIC_ACQUIRE);
-        void *sbase = __atomic_load_n(&t->stack_base, __ATOMIC_ACQUIRE);
-        if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) || !teb || !sbase) continue;
-        uintptr_t slo = *(uintptr_t *)(teb + TEB_DeallocationStack) & ~(uintptr_t)0xFFF;
-        uintptr_t raw_hi = (uintptr_t)sbase;
-        uintptr_t shi = raw_hi > ~(uintptr_t)0 - 0xFFF ? (~(uintptr_t)0 & ~(uintptr_t)0xFFF) : ((raw_hi + 0xFFF) & ~(uintptr_t)0xFFF);
-        if (slo && slo < shi && shi > lo && slo < hi) { hit = true; break; }
+        uintptr_t slo = 0, shi = 0;
+        if (thread_live_stack_bounds(t, &slo, &shi) && shi > lo && slo < hi) { hit = true; break; }
     }
     return hit;
 }

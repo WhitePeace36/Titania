@@ -7,6 +7,8 @@
 #include "nls.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/peek_len.h"
+#include "util/try_alloc.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
@@ -16,6 +18,7 @@
 #include "util/copy_over.h"
 
 #include <ctype.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -36,6 +39,25 @@ namespace {
 void *sh_alloc_mem(size_t n) { return tt_CoTaskMemAlloc(n); }
 void sh_free_mem(void *p) { if (p) tt_CoTaskMemFree(p); }
 void rel_com_safe(void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); }
+template <class T>
+bool sh_vec_grow(std::vector<T> &v, size_t add)
+{
+    size_t need = 0;
+    if (!tt::checked_add(v.size(), add, &need) || need > v.max_size()) return false;
+    if (need <= v.capacity()) return true;
+    size_t cap = v.capacity();
+    size_t want = (cap && cap <= v.max_size() - cap) ? std::max(need, cap * 2) : need;
+    auto probe = [](size_t n) {
+        size_t bytes = 0;
+        return tt::checked_mul(n, sizeof(T), &bytes) && tt::try_alloc_probe(bytes);
+    };
+    if (!probe(want)) {
+        if (want == need || !probe(need)) return false;
+        want = need;
+    }
+    v.reserve(want);
+    return true;
+}
 WCHAR *co_dup_wstr(const wstr &s)
 {
     size_t bytes = 0;
@@ -589,7 +611,10 @@ class TransferStub_s32 final : public ITransferSource_s32, public ITransferDesti
         HRESULT hr = E_FAIL;
         { tt::AppCall app; hr = item->GetDisplayName(sigdn, &ws); }
         if (hr < 0 || !ws) return hr < 0 ? hr : E_FAIL;
-        bool ok = read_wstr_safe(ws, out, 32768);
+        size_t len = 0, bytes = 0;
+        bool ok = tt_peek_len(ws, &len) && tt::checked_mul(len, sizeof(WCHAR), &bytes) &&
+                  tt::try_str_reset_resize(out, len) && (!len || tt_peek_copy(&out[0], ws, bytes));
+        if (!ok) out.clear();
         tt_CoTaskMemFree(ws);
         return ok && !out.empty() ? S_OK : E_FAIL;
     }
@@ -1581,7 +1606,7 @@ class EnumShellItemsImpl final : public tt::Com<EnumShellItemsImpl, IEnumShellIt
     std::vector<IShellItem_s32 *> items_;
     size_t idx_ = 0;
 public:
-    explicit EnumShellItemsImpl(const std::vector<IShellItem_s32 *> &items) : items_(items)
+    explicit EnumShellItemsImpl(std::vector<IShellItem_s32 *> &&items) noexcept : items_(std::move(items))
     {
         for (auto *it : items_) if (it) it->AddRef();
     }
@@ -1625,16 +1650,17 @@ public:
 };
 static IEnumShellItems_s32 *new_enum_shell_items(const std::vector<IShellItem_s32 *> &items)
 {
-    return new (std::nothrow) EnumShellItemsImpl(items);
+    std::vector<IShellItem_s32 *> copy;
+    if (!sh_vec_grow(copy, items.size())) return nullptr;
+    copy.assign(items.begin(), items.end());
+    return new (std::nothrow) EnumShellItemsImpl(std::move(copy));
 }
 
 class ShellItemArrayImpl final : public tt::Com<ShellItemArrayImpl, IShellItemArray_s32> {
     std::vector<IShellItem_s32 *> items_;
 public:
-    explicit ShellItemArrayImpl(std::vector<IShellItem_s32 *> items) : items_(std::move(items))
-    {
-        for (auto *it : items_) if (it) it->AddRef();
-    }
+    /* Adopts caller's existing item references without copying the vector. */
+    explicit ShellItemArrayImpl(std::vector<IShellItem_s32 *> &&items) noexcept : items_(std::move(items)) {}
     ~ShellItemArrayImpl() { for (auto *it : items_) if (it) it->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IShellItemArray_s32 }); }
     HRESULT WINAPI BindToHandler(void *pbc, const GUID &bhid, const GUID &riid, void **ppv) override
@@ -1670,7 +1696,10 @@ public:
             });
             for (auto *it : items_) {
                 void *pidl = nullptr;
-                if (it && tt_SHGetIDListFromObject(it, &pidl) >= 0 && pidl) raw_pidls->push_back(pidl);
+                if (it && tt_SHGetIDListFromObject(it, &pidl) >= 0 && pidl) {
+                    if (!sh_vec_grow(*raw_pidls, 1)) { sh_free_mem(pidl); return E_OUTOFMEMORY; }
+                    raw_pidls->push_back(pidl);
+                }
             }
             if (!raw_pidls->empty()) {
                 auto scdo = TT_BUILTIN_FN("shell32", SHCreateDataObject, HRESULT, const void *, UINT, const void *const *, void *, const GUID *, void **);
@@ -1770,7 +1799,7 @@ public:
     HRESULT WINAPI EnumItems(IEnumShellItems_s32 **ppenum) override
     {
         if (!ppenum || !tt_shell::can_write(ppenum, sizeof(*ppenum))) return E_POINTER;
-        *ppenum = new (std::nothrow) EnumShellItemsImpl(items_);
+        *ppenum = new_enum_shell_items(items_);
         return *ppenum ? S_OK : E_OUTOFMEMORY;
     }
 };
@@ -1810,7 +1839,10 @@ public:
     HRESULT WINAPI Clone(IEnumFORMATETC_s32 **ppenum) override
     {
         if (!ppenum || !tt_shell::can_write(ppenum, sizeof(*ppenum))) return E_POINTER;
-        *ppenum = new (std::nothrow) StdEnumFormatEtc(fmts_);   /* from the start, as on Windows */
+        std::vector<FORMATETC_s32> copy;
+        if (!sh_vec_grow(copy, fmts_.size())) return E_OUTOFMEMORY;
+        copy.assign(fmts_.begin(), fmts_.end());
+        *ppenum = new (std::nothrow) StdEnumFormatEtc(std::move(copy));   /* from the start, as on Windows */
         return *ppenum ? S_OK : E_OUTOFMEMORY;
     }
 };
@@ -1848,11 +1880,17 @@ public:
         memset(med, 0, sizeof(*med));
         if (fcopy.tymed & 1 /* TYMED_HGLOBAL */) {
             std::vector<uint8_t> hit;
-            bool found = false;
+            bool found = false, oom = false;
             {
                 tt::ScopedLock g(lock_);
-                for (const Extra &e : extra_) if (e.cf == fcopy.cfFormat) { hit = e.data; found = true; break; }
+                for (const Extra &e : extra_) if (e.cf == fcopy.cfFormat) {
+                    if (!sh_vec_grow(hit, e.data.size())) { oom = true; break; }
+                    hit.assign(e.data.begin(), e.data.end());
+                    found = true;
+                    break;
+                }
             }
+            if (oom) return E_OUTOFMEMORY;
             if (found) return to_medium(hit, med);
         }
         std::vector<uint8_t> out;
@@ -1870,11 +1908,17 @@ public:
         if ((mcopy.tymed != 1u /* TYMED_HGLOBAL */ && mcopy.tymed != 4u /* TYMED_ISTREAM */) || !(fcopy.tymed & mcopy.tymed))
             return (HRESULT)0x80040069 /* DV_E_TYMED */;
         std::vector<uint8_t> out;
-        bool found = false;
+        bool found = false, oom = false;
         {
             tt::ScopedLock g(lock_);
-            for (const Extra &e : extra_) if (e.cf == fcopy.cfFormat) { out = e.data; found = true; break; }
+            for (const Extra &e : extra_) if (e.cf == fcopy.cfFormat) {
+                if (!sh_vec_grow(out, e.data.size())) { oom = true; break; }
+                out.assign(e.data.begin(), e.data.end());
+                found = true;
+                break;
+            }
         }
+        if (oom) return E_OUTOFMEMORY;
         if (!found) {
             if (!has(fcopy.cfFormat)) return (HRESULT)0x80040064 /* DV_E_FORMATETC */;
             if (!(fcopy.cfFormat == cf_ida_ ? id_list_array(out) : file_names(fcopy.cfFormat, out)))
@@ -1930,14 +1974,23 @@ public:
         auto relmed  = TT_BUILTIN_FN("ole32", ReleaseStgMedium, void, STGMEDIUM_s32 *);
         const uint8_t *src = mcopy.hGlobal ? (const uint8_t *)tt_GlobalLock(mcopy.hGlobal) : nullptr;
         if (!src) return E_INVALIDARG;
-        std::vector<uint8_t> data(src, src + tt_GlobalSize(mcopy.hGlobal));
+        SIZE_T gsz = tt_GlobalSize(mcopy.hGlobal);
+        std::vector<uint8_t> data;
+        if (gsz > 0) {
+            if (!sh_vec_grow(data, gsz)) { tt_GlobalUnlock(mcopy.hGlobal); return E_OUTOFMEMORY; }
+            data.resize(gsz);
+            if (!tt_peek_copy(data.data(), src, gsz)) { tt_GlobalUnlock(mcopy.hGlobal); return E_INVALIDARG; }
+        }
         tt_GlobalUnlock(mcopy.hGlobal);
         {
             tt::ScopedLock g(lock_);
             Extra *slot = nullptr;
             for (Extra &e : extra_) if (e.cf == fcopy.cfFormat) slot = &e;
             if (slot) slot->data = std::move(data);
-            else extra_.push_back({ fcopy.cfFormat, std::move(data) });
+            else {
+                if (!sh_vec_grow(extra_, 1)) return E_OUTOFMEMORY;
+                extra_.push_back({ fcopy.cfFormat, std::move(data) });
+            }
         }
         if (relmed) relmed(med);   /* it is ours now */
         return S_OK;
@@ -1951,11 +2004,17 @@ public:
         std::vector<FORMATETC_s32> all;
         std::vector<WORD> own{ cf_ida_ };
         if (!paths().empty()) own.insert(own.end(), { CF_HDROP_, cf_name_, cf_namew_ });
-        for (WORD cf : own) { f.cfFormat = cf; all.push_back(f); }
+        for (WORD cf : own) {
+            if (!sh_vec_grow(all, 1)) return E_OUTOFMEMORY;
+            f.cfFormat = cf; all.push_back(f);
+        }
         {
             tt::ScopedLock g(lock_);
             for (const Extra &e : extra_)
-                if (std::find(own.begin(), own.end(), e.cf) == own.end()) { f.cfFormat = e.cf; all.push_back(f); }
+                if (std::find(own.begin(), own.end(), e.cf) == own.end()) {
+                    if (!sh_vec_grow(all, 1)) return E_OUTOFMEMORY;
+                    f.cfFormat = e.cf; all.push_back(f);
+                }
         }
         *ppenum = new (std::nothrow) StdEnumFormatEtc(std::move(all));
         return *ppenum ? S_OK : E_OUTOFMEMORY;
@@ -1974,7 +2033,8 @@ private:
         for (const auto &it : item_pidls_) {
             tt_shell::Loc l = tt_shell::walk(at, it.data());
             if (l.kind != tt_shell::Ns::Fs) return {};
-            all.push_back(l.path);
+            if (!sh_vec_grow(all, 1)) return {};
+            all.push_back(std::move(l.path));
         }
         return all;
     }
@@ -1985,31 +2045,56 @@ private:
     /* CF_HDROP with all paths, FileName and FileNameW with the first */
     bool file_names(WORD cf, std::vector<uint8_t> &out) const
     {
+        const std::vector<wstr> ps = paths();
+        size_t total_chars = 0;
+        for (const wstr &p : ps) {
+            if (!total_chars || cf == CF_HDROP_) {
+                if (!tt::checked_add(total_chars, p.size() + 1, &total_chars)) return false;
+            }
+        }
+        if (cf == CF_HDROP_ && !tt::checked_add(total_chars, (size_t)1, &total_chars)) return false;
         wstr text;
-        for (const wstr &p : paths()) { if (text.empty() || cf == CF_HDROP_) text.append(p.c_str(), p.size() + 1); }
+        if (total_chars && !tt::try_str_reserve(text, total_chars)) return false;
+        for (const wstr &p : ps) {
+            if (text.empty() || cf == CF_HDROP_) text.append(p.c_str(), p.size() + 1);
+        }
         if (cf == cf_name_) {
-            std::vector<char> a(text.size() * 4);
+            size_t cap = 0;
+            if (!tt::checked_mul(text.size(), (size_t)4, &cap) || text.size() > (size_t)INT_MAX || cap > (size_t)INT_MAX) return false;
+            std::vector<char> a;
+            if (cap && !sh_vec_grow(a, cap)) return false;
+            a.resize(cap);
             auto conv = TT_BUILTIN_FN("kernel32", WideCharToMultiByte, int, UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *);
-            int n = conv ? conv(0, 0, text.data(), (int)text.size(), a.data(), (int)a.size(), nullptr, nullptr) : 0;
-            out.assign(a.begin(), a.begin() + (n > 0 ? n : 0));
-            return n > 0;
+            int n = conv && !text.empty() ? conv(0, 0, text.data(), (int)text.size(), a.data(), (int)a.size(), nullptr, nullptr) : 0;
+            out.clear();
+            if (n <= 0 || !sh_vec_grow(out, (size_t)n)) return false;
+            out.assign(a.begin(), a.begin() + n);
+            return true;
         }
         struct { DWORD files; LONG x, y; BOOL nc, wide; } drop = { sizeof drop, 0, 0, FALSE, TRUE };
         static_assert(sizeof drop == 20);
-        if (cf == CF_HDROP_) { out.assign((uint8_t *)&drop, (uint8_t *)(&drop + 1)); text += u'\0'; }
+        out.clear();
+        if (cf == CF_HDROP_) text += u'\0';
+        size_t text_bytes = 0, total_bytes = 0;
+        if (!tt::checked_mul(text.size(), sizeof(WCHAR), &text_bytes) ||
+            !tt::checked_add(cf == CF_HDROP_ ? sizeof drop : (size_t)0, text_bytes, &total_bytes) ||
+            !sh_vec_grow(out, total_bytes))
+            return false;
+        if (cf == CF_HDROP_) out.assign((uint8_t *)&drop, (uint8_t *)(&drop + 1));
         out.insert(out.end(), (const uint8_t *)text.data(), (const uint8_t *)(text.data() + text.size()));
         return true;
     }
     /* "Shell IDList Array": a CIDA */
     bool id_list_array(std::vector<uint8_t> &out) const
     {
-        size_t hdr_bytes = 0, total = 0;
-        if (!tt::checked_mul(item_pidls_.size() + 1, sizeof(UINT), &hdr_bytes) ||
+        size_t count_plus1 = 0, hdr_bytes = 0, total = 0;
+        if (!tt::checked_add(item_pidls_.size(), (size_t)1, &count_plus1) ||
+            !tt::checked_mul(count_plus1, sizeof(UINT), &hdr_bytes) ||
             !tt::checked_add(sizeof(UINT), hdr_bytes, &total))
             return false;
         size_t off_cur = total;
         std::vector<UINT> offsets;
-        offsets.reserve(item_pidls_.size() + 1);
+        if (!sh_vec_grow(offsets, count_plus1)) return false;
         if (off_cur > UINT32_MAX) return false;
         offsets.push_back((UINT)off_cur);
         if (!tt::checked_add(off_cur, folder_pidl_.size(), &off_cur) || off_cur > UINT32_MAX) return false;
@@ -2017,6 +2102,8 @@ private:
             offsets.push_back((UINT)off_cur);
             if (!tt::checked_add(off_cur, it.size(), &off_cur) || off_cur > UINT32_MAX) return false;
         }
+        out.clear();
+        if (!sh_vec_grow(out, off_cur)) return false;
         out.resize(off_cur);
         uint8_t *dst = out.data();
         UINT cidl = (UINT)item_pidls_.size();
@@ -2089,9 +2176,16 @@ void *tt_shell32_array_for_paths(const std::vector<wstr> &paths)
     std::vector<IShellItem_s32 *> items;
     for (const wstr &p : paths) {
         void *it = nullptr;
-        if (tt_shell32_create_item_for_path(p.c_str(), IID_IShellItem_s32, &it) >= 0) items.push_back((IShellItem_s32 *)it);
+        if (tt_shell32_create_item_for_path(p.c_str(), IID_IShellItem_s32, &it) >= 0 && it) {
+            if (!sh_vec_grow(items, 1)) {
+                static_cast<IShellItem_s32 *>(it)->Release();
+                for (auto *i : items) i->Release();
+                return nullptr;
+            }
+            items.push_back((IShellItem_s32 *)it);
+        }
     }
-    auto *a = static_cast<IShellItemArray_s32 *>(new (std::nothrow) ShellItemArrayImpl(items));
+    auto *a = static_cast<IShellItemArray_s32 *>(new (std::nothrow) ShellItemArrayImpl(std::move(items)));
     for (auto *i : items) i->Release();
     return a;
 }
@@ -2705,9 +2799,11 @@ static WINAPI HRESULT tt_SHGetDataFromIDListW(IShellFolder_s32 *psf, const void 
                 sh_free_mem(str);
             }
         } else if (sr.uType == 0 && sr.pOleStr) {
-            size_t len = 0;
-            if (tt_safe_cwcsnlen(sr.pOleStr, 32768, &len)) {
-                full.assign(sr.pOleStr, len);
+            size_t len = 0, bytes = 0;
+            if (tt_peek_len(sr.pOleStr, &len)) {
+                if (tt::checked_mul(len, sizeof(WCHAR), &bytes) && tt::try_str_reset_resize(full, len) &&
+                    len && !tt_peek_copy(&full[0], sr.pOleStr, bytes))
+                    full.clear();
                 sh_free_mem(sr.pOleStr);
             }
         }
@@ -3135,16 +3231,19 @@ static WINAPI HRESULT tt_SHCreateShellItemArray(const void *pidlParent, IShellFo
     if (!tt::checked_mul((size_t)cidl, sizeof(void *), &arr_bytes) || !tt_shell::can_read(ppidl, arr_bytes)) return E_INVALIDARG;
 
     std::vector<IShellItem_s32 *> items;
-    items.reserve(std::min<UINT>(cidl, 64u));
+    if (!sh_vec_grow(items, std::min<size_t>((size_t)cidl, 64u))) return E_OUTOFMEMORY;
     HRESULT hr = S_OK;
     for (UINT i = 0; i < cidl; i++) {
+        void *el = nullptr;
+        if (!tt_peek_ptr(ppidl + i, &el)) { hr = E_INVALIDARG; break; }
         IShellItem_s32 *it = nullptr;
-        hr = tt_SHCreateShellItem(pidlParent, psf, ppidl[i], &it);
+        hr = tt_SHCreateShellItem(pidlParent, psf, el, &it);
         if (hr < 0 || !it) break;
+        if (!sh_vec_grow(items, 1)) { it->Release(); hr = E_OUTOFMEMORY; break; }
         items.push_back(it);
     }
     if (hr >= 0) {
-        *ppsiItemArray = new (std::nothrow) ShellItemArrayImpl(items);
+        *ppsiItemArray = new (std::nothrow) ShellItemArrayImpl(std::move(items));
         if (!*ppsiItemArray) hr = E_OUTOFMEMORY;
     }
     for (auto *it : items) it->Release();
@@ -3163,8 +3262,11 @@ static WINAPI HRESULT tt_SHCreateShellItemArrayFromShellItem(IShellItem_s32 *psi
     if (hr >= 0) hr = create_item_from_abs_pidl(pidl, IID_IShellItem_s32, (void **)&item);
     sh_free_mem(pidl);
     if (hr < 0) return hr;
-    auto *arr = new (std::nothrow) ShellItemArrayImpl({ item });
-    item->Release();
+    std::vector<IShellItem_s32 *> one;
+    if (!sh_vec_grow(one, 1)) { item->Release(); return E_OUTOFMEMORY; }
+    one.push_back(item);
+    auto *arr = new (std::nothrow) ShellItemArrayImpl(std::move(one));
+    for (auto *it : one) it->Release();
     if (!arr) return E_OUTOFMEMORY;
     hr = arr->QueryInterface(*riid, ppv);
     arr->Release();
@@ -3178,19 +3280,24 @@ static WINAPI HRESULT tt_SHCreateShellItemArrayFromIDLists(UINT cidl, const void
     if (!cidl || !rgpidl) return E_INVALIDARG;
     size_t arr_bytes = 0;
     if (!tt::checked_mul((size_t)cidl, sizeof(void *), &arr_bytes) || !tt_shell::can_read(rgpidl, arr_bytes)) return E_INVALIDARG;
-    if (!rgpidl[0]) return E_OUTOFMEMORY;
+    void *first = nullptr;
+    if (!tt_peek_ptr(rgpidl, &first)) return E_INVALIDARG;
+    if (!first) return E_OUTOFMEMORY;
     std::vector<IShellItem_s32 *> items;
-    items.reserve(std::min<UINT>(cidl, 64u));
+    if (!sh_vec_grow(items, std::min<size_t>((size_t)cidl, 64u))) return E_OUTOFMEMORY;
     HRESULT hr = S_OK;
     const tt_shell::Pidl desktop = tt_shell::pidl_desktop();
     for (UINT i = 0; i < cidl; i++) {
+        void *el = nullptr;
+        if (!tt_peek_ptr(rgpidl + i, &el)) { hr = E_INVALIDARG; break; }
         IShellItem_s32 *it = nullptr;
-        hr = create_item_from_abs_pidl(rgpidl[i] ? rgpidl[i] : desktop.data(), IID_IShellItem_s32, (void **)&it);
+        hr = create_item_from_abs_pidl(el ? el : desktop.data(), IID_IShellItem_s32, (void **)&it);
         if (hr < 0 || !it) break;
+        if (!sh_vec_grow(items, 1)) { it->Release(); hr = E_OUTOFMEMORY; break; }
         items.push_back(it);
     }
     if (hr >= 0) {
-        *ppsiItemArray = new (std::nothrow) ShellItemArrayImpl(items);
+        *ppsiItemArray = new (std::nothrow) ShellItemArrayImpl(std::move(items));
         if (!*ppsiItemArray) hr = E_OUTOFMEMORY;
     }
     for (auto *it : items) it->Release();
@@ -3242,6 +3349,7 @@ static HRESULT items_from_data_object(IDataObject_s32 *pdo, std::vector<IShellIt
         IShellItem_s32 *it = nullptr;
         hr = tt_SHCreateShellItem(parent_pidl, nullptr, base + off, &it);
         if (hr < 0 || !it) break;
+        if (!sh_vec_grow(items, 1)) { it->Release(); hr = E_OUTOFMEMORY; break; }
         items.push_back(it);
     }
     tt_GlobalUnlock(med.hGlobal);
@@ -3261,7 +3369,7 @@ static WINAPI HRESULT tt_SHCreateShellItemArrayFromDataObject(IDataObject_s32 *p
     std::vector<IShellItem_s32 *> items;
     HRESULT hr = items_from_data_object(pdo, items);
     if (hr < 0) return hr;
-    auto *arr = new (std::nothrow) ShellItemArrayImpl(items);
+    auto *arr = new (std::nothrow) ShellItemArrayImpl(std::move(items));
     for (auto *it : items) it->Release();
     if (!arr) return E_OUTOFMEMORY;
     hr = arr->QueryInterface(*riid, ppv);
@@ -3324,15 +3432,17 @@ static WINAPI HRESULT tt_SHCreateStdEnumFmtEtc(DWORD cfmt, const FORMATETC_s32 *
 {
     if (!ppenumFormatEtc || !tt_shell::can_write(ppenumFormatEtc, sizeof(*ppenumFormatEtc))) return E_POINTER;
     *ppenumFormatEtc = nullptr;
-    if (cfmt > (1u << 20)) { tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */); return E_OUTOFMEMORY; }
+    size_t bytes = 0;
     if (cfmt > 0) {
-        size_t bytes = 0;
         if (!afmt || !tt::checked_mul((size_t)cfmt, sizeof(FORMATETC_s32), &bytes) || !tt_shell::can_read(afmt, bytes))
             return E_INVALIDARG;
     }
     std::vector<FORMATETC_s32> fmts;
-    fmts.reserve(cfmt);
-    for (DWORD i = 0; i < cfmt; i++) fmts.push_back(afmt[i]);
+    if (cfmt > 0) {
+        if (!sh_vec_grow(fmts, (size_t)cfmt)) { tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */); return E_OUTOFMEMORY; }
+        fmts.resize((size_t)cfmt);
+        if (!tt_peek_copy(fmts.data(), afmt, bytes)) return E_INVALIDARG;
+    }
     *ppenumFormatEtc = new (std::nothrow) StdEnumFormatEtc(std::move(fmts));
     return *ppenumFormatEtc ? S_OK : E_OUTOFMEMORY;
 }
@@ -3342,7 +3452,6 @@ static WINAPI HRESULT tt_CIDLData_CreateFromIDArray(const void *pidlFolder, UINT
     if (!ppdtobj || !tt_shell::can_write(ppdtobj, sizeof(*ppdtobj))) return E_POINTER;
     *ppdtobj = nullptr;
     if (cidl > 0 && !apidl) return E_INVALIDARG;
-    if (cidl > (1u << 20)) return E_OUTOFMEMORY;
     if (cidl > 0) {
         size_t bytes = 0;
         if (!tt::checked_mul((size_t)cidl, sizeof(void *), &bytes) || !tt_shell::can_read(apidl, bytes))
@@ -3353,16 +3462,28 @@ static WINAPI HRESULT tt_CIDLData_CreateFromIDArray(const void *pidlFolder, UINT
     if (pidlFolder) {
         size_t sz = safe_pidl_size(pidlFolder);
         if (!sz) return E_INVALIDARG;
-        folder.assign((const uint8_t *)pidlFolder, (const uint8_t *)pidlFolder + sz);
+        if (!sh_vec_grow(folder, sz)) return E_OUTOFMEMORY;
+        folder.resize(sz);
+        if (!tt_peek_copy(folder.data(), pidlFolder, sz) || safe_pidl_size_bounded(folder.data(), sz) != sz)
+            return E_INVALIDARG;
     } else {
-        folder = { 0, 0 };
+        if (!sh_vec_grow(folder, 2)) return E_OUTOFMEMORY;
+        folder.resize(2, 0);
     }
     std::vector<std::vector<uint8_t>> items;
-    items.reserve(std::min<UINT>(cidl, 64u));
+    if (cidl > 0 && !sh_vec_grow(items, std::min<size_t>((size_t)cidl, 64u))) return E_OUTOFMEMORY;
     for (UINT i = 0; i < cidl; i++) {
-        size_t sz = safe_pidl_size(apidl[i]);
+        void *el = nullptr;
+        if (!tt_peek_ptr(apidl + i, &el)) return E_INVALIDARG;
+        size_t sz = safe_pidl_size(el);
         if (!sz) return E_INVALIDARG;
-        items.emplace_back((const uint8_t *)apidl[i], (const uint8_t *)apidl[i] + sz);
+        std::vector<uint8_t> buf;
+        if (!sh_vec_grow(buf, sz)) return E_OUTOFMEMORY;
+        buf.resize(sz);
+        if (!tt_peek_copy(buf.data(), el, sz) || safe_pidl_size_bounded(buf.data(), sz) != sz)
+            return E_INVALIDARG;
+        if (!sh_vec_grow(items, 1)) return E_OUTOFMEMORY;
+        items.push_back(std::move(buf));
     }
     *ppdtobj = new (std::nothrow) CIDLDataObject(std::move(folder), std::move(items));
     return *ppdtobj ? S_OK : E_OUTOFMEMORY;
@@ -3484,8 +3605,14 @@ static WINAPI HRESULT tt_SHSetFolderPathW(int csidl, HANDLE hToken, DWORD, const
 static WINAPI HRESULT tt_SHSetFolderPathA(int csidl, HANDLE hToken, DWORD dwFlags, const char *pszPath)
 {
     size_t n = 0;
-    if (!pszPath || !tt_safe_strnlen(pszPath, 1, 32768, &n) || n >= 32768) return E_INVALIDARG;
-    WCHAR *w = tt_acp2w(pszPath, -1);
+    if (!pszPath || !tt_peek_len(pszPath, &n)) return E_INVALIDARG;
+    if (n > (size_t)INT_MAX) return E_OUTOFMEMORY;
+    std::string snap;
+    if (n > 0) {
+        if (!tt::try_str_reset_resize(snap, n)) return E_OUTOFMEMORY;
+        if (!tt_peek_copy(&snap[0], pszPath, n)) return E_INVALIDARG;
+    }
+    WCHAR *w = tt_acp2w(snap.c_str(), -1);
     if (!w) return E_OUTOFMEMORY;
     HRESULT hr = tt_SHSetFolderPathW(csidl, hToken, dwFlags, w);
     free(w);

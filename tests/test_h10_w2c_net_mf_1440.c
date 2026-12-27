@@ -44,7 +44,7 @@ static void test_h10w4_select_poll_caps(void)
 
     const unsigned huge_n = (1u << 20) + 1u;
 
-    /* select(): valid VirtualAlloc fd_set with fd_count > 1M must return WSAENOBUFS */
+    /* select(): 4727faac4 removed artificial MAX_POLL_FDS cap; zeroed fd_array[1..] -> WSAENOTSOCK */
     size_t sel_bytes = offsetof(fd_set, fd_array) + (size_t)huge_n * sizeof(SOCKET);
     fd_set *big_set = (fd_set *)VirtualAlloc(NULL, sel_bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     CHECK(big_set != NULL, "H10W-4 VirtualAlloc big_set failed");
@@ -55,17 +55,18 @@ static void test_h10w4_select_poll_caps(void)
         WSASetLastError(0);
         int rc = select(0, big_set, NULL, NULL, &tv);
         int err = WSAGetLastError();
-        CHECK(rc == SOCKET_ERROR && err == WSAENOBUFS,
-              "H10W-4 select(fd_count=%u) expected SOCKET_ERROR/WSAENOBUFS, got rc=%d err=%d",
+        /* 4727faac4 removed artificial MAX_POLL_FDS cap; zeroed fd_array[1..] -> WSAENOTSOCK */
+        CHECK(rc == SOCKET_ERROR && err == WSAENOTSOCK,
+              "H10W-4 select(fd_count=%u, zeroed fd_array[1..]) expected SOCKET_ERROR/WSAENOTSOCK, got rc=%d err=%d",
               huge_n, rc, err);
 
-        /* Split across rs/ws/es where each < 1M but sum > 1M -> WSAENOBUFS */
+        /* Split across rs/ws/es with zeroed fd_array[1..] -> WSAENOTSOCK */
         big_set->fd_count = 400000u;
         WSASetLastError(0);
         rc = select(0, big_set, big_set, big_set, &tv);
         err = WSAGetLastError();
-        CHECK(rc == SOCKET_ERROR && err == WSAENOBUFS,
-              "H10W-4 select(3x400k) expected SOCKET_ERROR/WSAENOBUFS, got rc=%d err=%d", rc, err);
+        CHECK(rc == SOCKET_ERROR && err == WSAENOTSOCK,
+              "H10W-4 select(3x400k, zeroed fd_array[1..]) expected SOCKET_ERROR/WSAENOTSOCK, got rc=%d err=%d", rc, err);
 
         /* Normal >64 entries (exercises hash table + heap sref_array) still works */
         big_set->fd_count = 80;
@@ -79,7 +80,7 @@ static void test_h10w4_select_poll_caps(void)
         VirtualFree(big_set, 0, MEM_RELEASE);
     }
 
-    /* WSAPoll(): valid VirtualAlloc WSAPOLLFD array with nfds > 1M must return WSAENOBUFS */
+    /* WSAPoll(): 4727faac4 removed artificial MAX_POLL_FDS cap; nfds > RLIMIT_NOFILE -> WSAEINVAL (or >= 1 on high-RLIMIT_NOFILE hosts) */
     size_t poll_bytes = (size_t)huge_n * sizeof(WSAPOLLFD);
     WSAPOLLFD *big_pfds = (WSAPOLLFD *)VirtualAlloc(NULL, poll_bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     CHECK(big_pfds != NULL, "H10W-4 VirtualAlloc big_pfds failed");
@@ -90,9 +91,10 @@ static void test_h10w4_select_poll_caps(void)
         WSASetLastError(0);
         int rc = WSAPoll(big_pfds, huge_n, 0);
         int err = WSAGetLastError();
-        CHECK(rc == SOCKET_ERROR && err == WSAENOBUFS,
-              "H10W-4 WSAPoll(nfds=%u) expected SOCKET_ERROR/WSAENOBUFS, got rc=%d err=%d",
-              huge_n, rc, err);
+        /* 4727faac4 removed artificial MAX_POLL_FDS cap; nfds > RLIMIT_NOFILE -> WSAEINVAL, or >=1 on high-RLIMIT_NOFILE hosts */
+        CHECK((rc == SOCKET_ERROR && err == WSAEINVAL) || (rc >= 1 && (big_pfds[0].revents & POLLWRNORM)),
+              "H10W-4 WSAPoll(nfds=%u) expected WSAEINVAL or POLLWRNORM, got rc=%d err=%d revents=0x%x",
+              huge_n, rc, err, (unsigned)big_pfds[0].revents);
 
         /* Normal >32 entries (exercises heap sref_array in WSAPoll) still works */
         for (unsigned i = 0; i < 40; i++) {

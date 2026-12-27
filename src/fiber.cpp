@@ -797,7 +797,8 @@ static WINAPI __attribute__((no_stack_protector)) void tt_SwitchToFiber(void *ta
     from->dealloc = TEB_FIELD(void *, TEB_DeallocationStack);
     TEB_FIELD(void *, TEB_StackBase) = to->stack_base; TEB_FIELD(void *, TEB_StackLimit) = to->stack_limit;
     TEB_FIELD(void *, TEB_DeallocationStack) = to->dealloc;
-    t->stack_base = to->stack_base; t->stack_limit = to->stack_limit;
+    __atomic_store_n(&t->stack_base, to->stack_base, __ATOMIC_RELEASE);
+    __atomic_store_n(&t->stack_limit, to->stack_limit, __ATOMIC_RELEASE);
     from->so_slot = t->so_slot; from->so_ret = t->so_ret; from->so_addr = t->so_addr;
     t->so_ret = to->so_ret; t->so_addr = to->so_addr; t->so_slot = to->so_slot;
     /* (the first touch below the stack may come under mem_lock, where nothing can be looked up: bug, SKV-3) */

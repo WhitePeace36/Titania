@@ -34,6 +34,9 @@ static int g_fail = 0;
 #ifndef STATUS_INVALID_PARAMETER
 #define STATUS_INVALID_PARAMETER ((NTSTATUS)0xC000000DL)
 #endif
+#ifndef STATUS_INVALID_HANDLE
+#define STATUS_INVALID_HANDLE ((NTSTATUS)0xC0000008L)
+#endif
 #ifndef STATUS_NOT_SUPPORTED
 #define STATUS_NOT_SUPPORTED ((NTSTATUS)0xC00000BBL)
 #endif
@@ -90,8 +93,8 @@ static void test_crypt(void)
               "mode kept after the bogus set");
         BCryptCloseAlgorithmProvider(aes, 0);
     }
-    if (BCryptOpenAlgorithmProvider(&sha, BCRYPT_SHA256_ALGORITHM, NULL, 0) == 0 && sha) {   /* not a cipher: not supported */
-        CHECK(BCryptSetProperty(sha, BCRYPT_CHAINING_MODE, (PUCHAR)L"ChainingModeNope", sizeof(L"ChainingModeNope"), 0) == STATUS_NOT_SUPPORTED,
+    if (BCryptOpenAlgorithmProvider(&sha, BCRYPT_SHA256_ALGORITHM, NULL, 0) == 0 && sha) {   /* Win11 26100 S127-OPEN-7 (7f86dd424): hash handles reject BCryptSetProperty with STATUS_INVALID_HANDLE */
+        CHECK(BCryptSetProperty(sha, BCRYPT_CHAINING_MODE, (PUCHAR)L"ChainingModeNope", sizeof(L"ChainingModeNope"), 0) == STATUS_INVALID_HANDLE,
               "hash chaining mode");
         BCryptCloseAlgorithmProvider(sha, 0);
     }

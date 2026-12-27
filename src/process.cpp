@@ -1818,9 +1818,18 @@ extern "C" __attribute__((used, noinline)) uintptr_t tt_guest_thread_take_host_r
         uintptr_t ws = (uintptr_t)tt_win_stack_of(t)->base;
         if (cur_sp < ws || cur_sp >= ws + tt_win_stack_of(t)->size)
             tt_ExitThread(code);
-    } else if (t && t->stack_limit && t->stack_base &&   /* (sp itself lies above the program's part) */
-               (t->init_sp < (uintptr_t)t->stack_limit || t->init_sp >= (uintptr_t)t->stack_base)) {
-        tt_ExitThread(code);
+    } else if (t) {
+        uintptr_t lo = 0, hi = 0;
+        uint8_t *teb = __atomic_load_n(&t->teb, __ATOMIC_ACQUIRE);
+        if (teb) {
+            void *v = nullptr;
+            if (tt_peek_ptr(teb + TEB_StackLimit, &v)) lo = (uintptr_t)v;
+            if (tt_peek_ptr(teb + TEB_StackBase, &v)) hi = (uintptr_t)v;
+        }
+        if (!lo) lo = (uintptr_t)__atomic_load_n(&t->stack_limit, __ATOMIC_ACQUIRE);
+        if (!hi) hi = (uintptr_t)__atomic_load_n(&t->stack_base, __ATOMIC_ACQUIRE);
+        if (lo && hi && (t->init_sp < lo || t->init_sp >= hi))   /* (sp itself lies above the program's part) */
+            tt_ExitThread(code);
     }
     return sp;
 }

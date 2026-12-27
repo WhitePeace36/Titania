@@ -378,7 +378,7 @@ static void test_h10u4_menu(HMODULE sh32)
     HRESULT hr = pSHCreateDefaultContextMenu(&dcm, &kIID_IContextMenu, &cm_out);
     CHECK(hr == E_INVALIDARG && cm_out == NULL, "H10U-4 bad psf vtable rejected hr=0x%lx", (unsigned long)hr);
 
-    /* 2. Uncapped n in make_menu (> 1<<20) must be rejected cleanly with E_INVALIDARG */
+    /* 2. Uncapped n in make_menu (> 1<<20) must succeed cleanly without crash/leak (no artificial 1<<20 cap) */
     UINT big_n = (1u << 20) + 1u;
     const void **big_arr = (const void **)VirtualAlloc(NULL, (size_t)big_n * sizeof(void *), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     CHECK(big_arr != NULL, "H10U-4 alloc big_arr");
@@ -387,7 +387,7 @@ static void test_h10u4_menu(HMODULE sh32)
         for (UINT i = 0; i < big_n; i++) big_arr[i] = &empty_pidl;
         cm_out = NULL;
         hr = pCDefFolderMenu_Create2(NULL, NULL, big_n, big_arr, NULL, NULL, 0, NULL, &cm_out);
-        CHECK(hr == E_INVALIDARG && cm_out == NULL, "H10U-4 n>(1<<20) rejected hr=0x%lx", (unsigned long)hr);
+        CHECK(hr == S_OK && cm_out != NULL, "H10U-4 n>(1<<20) accepted hr=0x%lx", (unsigned long)hr);
         if (cm_out) ((const UnkVtbl *)((UnkObj *)cm_out)->lpVtbl)->Release(cm_out);
         VirtualFree(big_arr, 0, MEM_RELEASE);
     }

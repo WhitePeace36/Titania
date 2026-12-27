@@ -625,16 +625,17 @@ static void test_h7p_13(void)
     if (big) {
         big[0] = (LPCITEMIDLIST)child_pidl;
 
+        /* 757fef333 + W4 removed artificial 1u<<20 cap: big[1]==NULL now returns E_INVALIDARG */
         IShellItemArray *sia = (IShellItemArray *)(uintptr_t)0x1234;
         HRESULT hr1 = fn_sia((LPCITEMIDLIST)empty_pidl, NULL, over_cap, big, &sia);
-        CHECK(hr1 == E_OUTOFMEMORY && sia == NULL,
-              "SHCreateShellItemArray(over_cap) hr=0x%08lx sia=%p (want E_OUTOFMEMORY/NULL)",
+        CHECK(hr1 == E_INVALIDARG && sia == NULL,
+              "SHCreateShellItemArray(over_cap, big[1]==NULL) hr=0x%08lx sia=%p (want E_INVALIDARG/NULL)",
               (unsigned long)hr1, sia);
 
         IDataObject *dto = (IDataObject *)(uintptr_t)0x1234;
         HRESULT hr2 = fn_cidl((LPCITEMIDLIST)empty_pidl, over_cap, big, &dto);
-        CHECK(hr2 == E_OUTOFMEMORY && dto == NULL,
-              "CIDLData_CreateFromIDArray(over_cap) hr=0x%08lx dto=%p (want E_OUTOFMEMORY/NULL)",
+        CHECK(hr2 == E_INVALIDARG && dto == NULL,
+              "CIDLData_CreateFromIDArray(over_cap, big[1]==NULL) hr=0x%08lx dto=%p (want E_INVALIDARG/NULL)",
               (unsigned long)hr2, dto);
 
         /* NULL apidl with over_cap must still fail with E_INVALIDARG (NULL check before cap) */

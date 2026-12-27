@@ -3511,14 +3511,15 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
                     if (!w32) w32 = (void *)t->start;
                     if (w32 && tt_code_is_titania(w32)) w32 = tt_ntdll_svc_thread_start() ?: fallback_start;
                     if (!w32 && tt_is_main_thread(t)) w32 = (tt_main_module && tt_main_module->entry) ? tt_main_module->entry : fallback_start;
-                    void *sb = __atomic_load_n(&t->stack_base, __ATOMIC_ACQUIRE);
-                    void *sl = __atomic_load_n(&t->stack_limit, __ATOMIC_ACQUIRE);
+                    void *sb = nullptr, *sl = nullptr;
                     uint8_t *teb = __atomic_load_n(&t->teb, __ATOMIC_ACQUIRE);
                     if (teb) {
                         void *v = nullptr;
-                        if (!sb && tt_peek_ptr(teb + TEB_StackBase, &v)) sb = v;
-                        if (!sl && tt_peek_ptr(teb + TEB_StackLimit, &v)) sl = v;
+                        if (tt_peek_ptr(teb + TEB_StackBase, &v)) sb = v;
+                        if (tt_peek_ptr(teb + TEB_StackLimit, &v)) sl = v;
                     }
+                    if (!sb) sb = __atomic_load_n(&t->stack_base, __ATOMIC_ACQUIRE);
+                    if (!sl) sl = __atomic_load_n(&t->stack_limit, __ATOMIC_ACQUIRE);
                     void *teb_rep = (TT_64 || !teb) ? (void *)teb : (void *)(teb - 0x2000u);   /* WoW64 reports TEB64 */
                     self_p.threads.push_back({ (DWORD)t->tid, fallback_start, w32, teb_rep, sb, sl, ct, tt_thread_get_nt_priority(t) });
                 }
@@ -3679,6 +3680,7 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
             if (read_proc(pbuf, sbuf, sizeof sbuf) && sscanf(sbuf, "%*u %*u %llu", &ran) == 1 && ran) sti.ContextSwitches = (ULONG)ran;
         };
         memset(b, 0, total);
+        uint8_t *self_eti = nullptr;
         ULONG pos = 0;
         for (size_t i = 0; i < procs.size(); i++) {
             const proc_rec &pr = procs[i];
@@ -3741,12 +3743,26 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
                     eti.StackLimit = pr.threads[j].stack_limit;
                     eti.Win32StartAddress = pr.threads[j].win32_start;
                     eti.TebBase = pr.threads[j].teb;
-                    memcpy(ep + sizeof(SYS_PROC_INFO_) + j * sizeof(SYS_EXT_THREAD_INFO_), &eti, sizeof eti);
+                    uint8_t *eti_dst = ep + sizeof(SYS_PROC_INFO_) + j * sizeof(SYS_EXT_THREAD_INFO_);
+                    memcpy(eti_dst, &eti, sizeof eti);
+                    if (pr.pid == self_pid && pr.threads[j].tid == self_tid) self_eti = eti_dst;
                 } else {
                     memcpy(ep + sizeof(SYS_PROC_INFO_) + j * sizeof(SYS_THREAD_INFO_), &sti, sizeof sti);
                 }
             }
             pos += entry_sizes[i];
+        }
+        if (self_eti && tt_thread_has_teb()) {
+            /* Refresh after fill_proc_stats/fill_thread_stats: host calls on the guest stack
+             * can grow TEB.StackLimit via guard-page fault mid-call (wave_1372). */
+            uint8_t *teb = __atomic_load_n(&tt_current()->teb, __ATOMIC_ACQUIRE);
+            if (teb) {
+                void *v = nullptr;
+                if (tt_peek_ptr(teb + TEB_StackBase, &v) && v)
+                    memcpy(self_eti + offsetof(SYS_EXT_THREAD_INFO_, StackBase), &v, sizeof v);
+                if (tt_peek_ptr(teb + TEB_StackLimit, &v) && v)
+                    memcpy(self_eti + offsetof(SYS_EXT_THREAD_INFO_, StackLimit), &v, sizeof v);
+            }
         }
         return ST_SUCCESS;
     }

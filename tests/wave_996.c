@@ -160,10 +160,11 @@ static void test_ddraw(void *noaccess, void *readonly)
     hr = IDirectDrawSurface7_Blt(s, &rdst, s, &rsrc, DDBLT_WAIT, NULL);
     CHECK(hr == DD_OK, "self-overlapping Blt hr=0x%08lx", (unsigned long)hr);
 
-    /* 1c. SetPrivateData > 64 MiB rejected with E_OUTOFMEMORY */
+    /* 1c. SetPrivateData with unreadable 65 MiB span over 4-byte stack var -> DDERR_INVALIDPARAMS
+     * (commit ad713391e removed artificial 64 MiB cap; tt_mem_readable rejects unreadable span) */
     DWORD dummy = 0x12345678u;
     hr = IDirectDrawSurface7_SetPrivateData(s, &TEST_TAG, &dummy, 65u * 1024u * 1024u, 0);
-    CHECK(hr == E_OUTOFMEMORY, "SetPrivateData 65 MiB -> E_OUTOFMEMORY (got 0x%08lx)", (unsigned long)hr);
+    CHECK(hr == DDERR_INVALIDPARAMS, "SetPrivateData unreadable 65 MiB -> DDERR_INVALIDPARAMS (got 0x%08lx)", (unsigned long)hr);
 
     /* 1d. Bad pointers to SetPrivateData / GetPrivateData / Lock / Clipper::SetClipList / GetClipList */
     hr = IDirectDrawSurface7_SetPrivateData(s, &TEST_TAG, noaccess, 16, 0);

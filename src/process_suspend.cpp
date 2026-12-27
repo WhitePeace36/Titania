@@ -1262,11 +1262,27 @@ static uintptr_t pe_at(const tt_thread *t, const uintptr_t *slot, const CONTEXT 
 /* a record for a new Set pending at slot, taken (state 1; *gen: its state). Records of returns that cannot come any
  * more are freed first: the same slot (its call was left another way), slots of this stack below where it stopped
  * (sp); when none is free, slots that no longer hold tt_pe_ret_tramp or are gone (read under the guard). */
+struct live_stack_range { uintptr_t lo, hi; };
+static __attribute__((noinline)) live_stack_range thread_live_stack(const tt_thread *t)
+{
+    uintptr_t lo = 0, hi = 0;
+    uint8_t *teb = t ? __atomic_load_n(&t->teb, __ATOMIC_ACQUIRE) : nullptr;
+    if (teb) {
+        void *v = nullptr;
+        if (tt_peek_ptr(teb + TEB_StackLimit, &v)) lo = (uintptr_t)v;
+        if (tt_peek_ptr(teb + TEB_StackBase, &v)) hi = (uintptr_t)v;
+    }
+    if (!lo && t) lo = (uintptr_t)__atomic_load_n(&t->stack_limit, __ATOMIC_ACQUIRE);
+    if (!hi && t) hi = (uintptr_t)__atomic_load_n(&t->stack_base, __ATOMIC_ACQUIRE);
+    return { lo, hi };
+}
+
 static pe_rec *pe_rec_claim(tt_thread *t, uintptr_t *slot, uintptr_t sp, uint32_t *gen, bool apc = false)
 {
     pe_rec *tab = __atomic_load_n(&pe_recs, __ATOMIC_ACQUIRE);
     if (!tab) return NULL;
-    uintptr_t lo = (uintptr_t)t->stack_limit, hi = (uintptr_t)t->stack_base;
+    const live_stack_range stk = thread_live_stack(t);
+    const uintptr_t lo = stk.lo, hi = stk.hi;
     bool own = lo && sp >= lo && sp < hi;
     for (int pass = 0; pass < 2; pass++) {
         for (int i = 0; i < PE_ALL; i++) {
@@ -1325,7 +1341,12 @@ extern "C" void tt_pe_stack_gone(const void *lo, const void *hi)
 void tt_process::pe_thread_gone(tt_thread *t)
 {
     pe_unreserve(t);
-    tt_pe_stack_gone(t->stack_limit, t->stack_base);
+    const live_stack_range stk = thread_live_stack(t);
+    if (stk.lo && stk.hi > stk.lo) tt_pe_stack_gone((const void *)stk.lo, (const void *)stk.hi);
+    void *slo = __atomic_load_n(&t->stack_limit, __ATOMIC_ACQUIRE);
+    void *shi = __atomic_load_n(&t->stack_base, __ATOMIC_ACQUIRE);
+    if (slo && shi > slo && ((uintptr_t)slo != stk.lo || (uintptr_t)shi != stk.hi))
+        tt_pe_stack_gone(slo, shi);
 }
 #ifdef __x86_64__
 /* syscall.cpp, the program's own way into a system call: it returns to the program, whatever memory that lies in.
@@ -1540,7 +1561,8 @@ static stop_view mask_host_context(tt_thread *t, void *ucv, CONTEXT *c)
         uintptr_t mpc = (ws && !is_host_elf_pc((uintptr_t)ws)) ? (uintptr_t)ws : (uintptr_t)tt_ntdll_svc_thread_start();
         if (mpc) CTX_PC(c) = mpc;
     }
-    uintptr_t lo = (uintptr_t)t->stack_limit, hi = (uintptr_t)t->stack_base;
+    const live_stack_range stk = thread_live_stack(t);
+    const uintptr_t lo = stk.lo, hi = stk.hi;
     if (lo && hi > lo && (CTX_SP(c) < lo || CTX_SP(c) >= hi))
         CTX_SP(c) = (hi - lo >= 128) ? ((hi - 64) & ~(uintptr_t)15) : lo;
     return VIEW_MASKED;
@@ -1789,7 +1811,8 @@ extern "C" bool tt_pe_ret_apply(void *uc)
     if (!tab) return false;
     uintptr_t sp = UC_SP(uc);
     tt_thread *t = tt_thread_has_teb() ? tt_current() : NULL;
-    uintptr_t lo = t && t->stack_limit ? (uintptr_t)t->stack_limit : sp - sizeof(void *);
+    const live_stack_range stk = thread_live_stack(t);
+    uintptr_t lo = stk.lo ? stk.lo : sp - sizeof(void *);
     int best = -1;
     uint32_t bv = 0;
     for (int i = 0; i < PE_ALL; i++) {

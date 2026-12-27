@@ -14,7 +14,11 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/k32_alloc.h"
+#include "util/peek_len.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
+#include <algorithm>
+#include <limits.h>
 #include <new>
 
 #include <pthread.h>
@@ -104,6 +108,38 @@ namespace {
 using tt_shell::Pidl;
 using tt_shell::Loc;
 using tt_shell::Ns;
+
+template <class T>
+bool sh_vec_grow(std::vector<T> &v, size_t add)
+{
+    size_t need = 0;
+    if (!tt::checked_add(v.size(), add, &need) || need > v.max_size()) return false;
+    if (need <= v.capacity()) return true;
+    size_t cap = v.capacity();
+    size_t want = (cap && cap <= v.max_size() - cap) ? std::max(need, cap * 2) : need;
+    auto probe = [](size_t k) {
+        size_t bytes = 0;
+        return tt::checked_mul(k, sizeof(T), &bytes) && tt::try_alloc_probe(bytes);
+    };
+    if (!probe(want)) {
+        if (want == need || !probe(need)) return false;
+        want = need;
+    }
+    v.reserve(want);
+    return true;
+}
+
+template <class S>
+bool sh_str_grow(S &s, size_t add)
+{
+    size_t need = 0;
+    if (!tt::checked_add(s.size(), add, &need) || need > s.max_size()) return false;
+    if (need <= s.capacity()) return true;
+    size_t cap = s.capacity();
+    size_t want = (cap && cap <= s.max_size() - cap) ? std::max(need, cap * 2) : need;
+    if (tt::try_str_reserve(s, want)) return true;
+    return want != need && tt::try_str_reserve(s, need);
+}
 
 enum : UINT { ID_OPEN = 0, ID_DELETE = 17, ID_PROPERTIES = 19, ID_CUT = 24, ID_COPY = 25, ID_PASTE = 26, ID_CALLBACK = 64, ID_NONE = ~0u };
 enum : DWORD { EFFECT_COPY = 1, EFFECT_MOVE = 2, EFFECT_LINK = 4 };
@@ -527,20 +563,26 @@ private:
     static wstr ansi(const char *s)
     {
         size_t n = 0;
-        if (!s || !tt_safe_cstrnlen(s, 32768, &n)) return wstr();
-        std::string tmp(n, '\0');
+        if (!s || !tt_peek_len(s, &n) || n > (size_t)INT_MAX) return wstr();
+        std::string tmp;
+        if (!tt::try_str_reset_resize(tmp, n)) return wstr();
         if (n && !tt_peek_copy(&tmp[0], s, n)) return wstr();
         WCHAR *w = tt_acp2w(tmp.c_str(), -1);
-        wstr r = w ? wstr(w) : wstr();
+        std::string().swap(tmp);
+        if (!w) return wstr();
+        size_t wn = tt_wcslen(w);
+        wstr r;
+        if (tt::try_str_reserve(r, wn)) r.assign(w, wn);
         free(w);
         return r;
     }
     static wstr wide(const WCHAR *s)
     {
-        size_t n = 0;
-        if (!s || !tt_safe_wcsnlen(s, 32768, &n)) return wstr();
-        wstr r(n, 0);
-        if (n && !tt_peek_copy(&r[0], s, n * sizeof(WCHAR))) return wstr();
+        size_t n = 0, bytes = 0;
+        if (!s || !tt_peek_len(s, &n) || !tt::checked_mul(n, sizeof(WCHAR), &bytes)) return wstr();
+        wstr r;
+        if (!tt::try_str_reset_resize(r, n)) return wstr();
+        if (n && !tt_peek_copy(&r[0], s, bytes)) return wstr();
         return r;
     }
     HRESULT open(HWND hwnd, const CMINVOKECOMMANDINFO_ &ci, const wstr &params, const wstr &dir)
@@ -610,7 +652,7 @@ private:
         if (!tt_probe_com_slots(d, { 3 }, false)) { tt::com_release_safe(d); return E_FAIL; }
         FORMATETC_s32 f = format_of(CF_HDROP_);
         STGMEDIUM_s32 m = {};
-        bool good = true;
+        bool good = true, oom = false;
         DWORD effect = EFFECT_COPY;
         {
             tt::UnwindUndo undo_d(d, [](void *x) { tt::com_release_safe(static_cast<IDataObject_s32 *>(x)); });
@@ -619,21 +661,34 @@ private:
             if (ghr >= 0) {
                 std::vector<WCHAR> name;
                 UINT n = m.tymed == 1 /* TYMED_HGLOBAL */ ? query(m.hGlobal, ~0u, nullptr, 0) : 0;
-                if (n == ~0u || n > (1u << 20)) n = 0;
+                if (n == ~0u) n = 0;
                 for (UINT i = 0; i < n; i++) {
                     UINT len = query(m.hGlobal, i, nullptr, 0);
-                    if (len == 0 || len == ~0u || len > 32768) continue;
-                    name.assign((size_t)len + 1, 0);
+                    if (len == 0 || len == ~0u) continue;
+                    size_t need = 0;
+                    if (!tt::checked_add((size_t)len, (size_t)1, &need) || need > UINT32_MAX) { oom = true; break; }
+                    name.clear();
+                    if (!sh_vec_grow(name, need)) { oom = true; break; }
+                    name.assign(need, 0);
                     query(m.hGlobal, i, name.data(), (UINT)name.size());
-                    wstr file(name.data());
-                    if (file.empty()) continue;
+                    size_t flen = tt_wcslen(name.data());
+                    if (!flen) continue;
+                    wstr file;
+                    if (!tt::try_str_reserve(file, flen)) { oom = true; break; }
+                    file.assign(name.data(), flen);
                     good &= means_itself(file);
-                    if (from.empty()) source = file.substr(0, file.find_last_of(u'\\'));
+                    if (from.empty()) {
+                        size_t slash = file.find_last_of(u'\\');
+                        size_t slen = slash == wstr::npos ? file.size() : slash;
+                        if (!tt::try_str_reserve(source, slen)) { oom = true; break; }
+                        source.assign(file, 0, slen);
+                    }
+                    if (!sh_str_grow(from, file.size() + 1)) { oom = true; break; }
                     from.append(file.c_str(), file.size() + 1);
                 }
                 release(&m);
             }
-            if (good && !from.empty()) {
+            if (!oom && good && !from.empty()) {
                 f = format_of(drop_effect_format());
                 m = {};
                 { tt::AppCall app; ghr = d->GetData(&f, &m); }
@@ -646,12 +701,18 @@ private:
             undo_d.end();
         }
         tt::com_release_safe(d);
+        if (oom) return E_OUTOFMEMORY;
         if (!good) return E_FAIL;
         if (from.empty()) return S_OK;   /* nothing to paste */
+        if (!sh_str_grow(from, 1)) return E_OUTOFMEMORY;
         from += u'\0';
         const bool move = (effect & EFFECT_MOVE) && !(effect & EFFECT_COPY);
-        if (source.size() == 2) source += u'\\';   /* a drive */
+        if (source.size() == 2) {
+            if (!sh_str_grow(source, 1)) return E_OUTOFMEMORY;
+            source += u'\\';   /* a drive */
+        }
         const bool same = !move && compare && !compare(source.c_str(), to.c_str());   /* "x - Copy" */
+        if (!sh_str_grow(to, 1)) return E_OUTOFMEMORY;
         to += u'\0';
         SHFILEOPSTRUCTW_ o = {};
         o.hwnd = hwnd;
@@ -694,15 +755,19 @@ HRESULT make_menu(HWND hwnd, const void *folder, UINT n, const void **pidls, ISh
     if (psf && !tt_probe_com_slots(psf, { 9, 10 }, true)) return E_INVALIDARG;
     if (fn && !tt_code_callable((const void *)fn)) return E_INVALIDARG;
     if (cb && !tt_probe_com_slots(cb, { 1, 2, 3 }, false)) return E_INVALIDARG;
-    if (n > (1u << 20)) return E_INVALIDARG;
     Pidl dir = tt_shell::pidl_copy(folder);
     if (folder && dir.empty()) return E_INVALIDARG;
     size_t bytes = 0;
     if (n && (!pidls || !tt::checked_mul((size_t)n, sizeof(void *), &bytes) || !tt_shell::can_read(pidls, bytes))) return E_INVALIDARG;
     std::vector<Pidl> items;
+    if (n && !sh_vec_grow(items, std::min<size_t>((size_t)n, 64u))) return E_OUTOFMEMORY;
     for (UINT i = 0; i < n; i++) {
-        items.push_back(tt_shell::pidl_copy(pidls[i]));
-        if (items.back().empty()) return E_INVALIDARG;
+        void *el = nullptr;
+        if (!tt_peek_ptr(pidls + i, &el)) return E_INVALIDARG;
+        Pidl p = tt_shell::pidl_copy(el);
+        if (p.empty()) return E_INVALIDARG;
+        if (!sh_vec_grow(items, 1)) return E_OUTOFMEMORY;
+        items.push_back(std::move(p));
     }
     auto *m = new (std::nothrow) ContextMenu(hwnd, psf, std::move(dir), std::move(items), fn, cb);
     if (!m) return E_OUTOFMEMORY;
