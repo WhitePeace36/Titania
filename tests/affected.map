@@ -17155,3 +17155,17 @@ src/gdi_dc.cpp                       ^test_s125_w1_gdi_1440\b
 src/gdi_draw.cpp                     ^test_s125_w1_gdi_1440\b
 src/gdi.cpp                          ^test_s125_w1_gdi_1440\b
 tests/test_s125_w1_gdi_1440.c        ^test_s125_w1_gdi_1440\b
+# Hunt 20 Slice 2 (H20-S2-12..25 vblank/display/wayland/vulkan/amd/gdi P2 fixes)
+src/vblank.cpp                       ^test_h20_s2_wl_disp_1440\b
+src/display.cpp                      ^test_h20_s2_wl_disp_1440\b
+src/wayland_popup.cpp                ^test_h20_s2_wl_disp_1440\b
+src/wayland_surface.cpp              ^test_h20_s2_wl_disp_1440\b
+src/wayland_foreign.cpp              ^test_h20_s2_wl_disp_1440\b
+src/vulkan.cpp                       ^test_h20_s2_wl_disp_1440\b
+src/amd_gpu.cpp                      ^test_h20_s2_wl_disp_1440\b
+src/amd_adl.cpp                      ^test_h20_s2_wl_disp_1440\b
+src/amd_ags.cpp                      ^test_h20_s2_wl_disp_1440\b
+src/gdi_opm_icm_dpi.cpp              ^test_h20_s2_wl_disp_1440\b
+src/gdi_region.cpp                   ^test_h20_s2_wl_disp_1440\b
+src/gdi_font_emf_ext.cpp             ^test_h20_s2_wl_disp_1440\b
+tests/test_h20_s2_wl_disp_1440.c     ^test_h20_s2_wl_disp_1440\b

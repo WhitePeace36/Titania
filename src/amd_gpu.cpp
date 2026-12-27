@@ -356,26 +356,33 @@ int tt_vk_device_count(void)
 static int vk_present = -1;   /* tt_vk_has_device: 0 no, 1 yes or unknown */
 /* A yes counts for all processes of the prefix until the next boot: an empty file in its runtime directory (all that --sandbox lets a program
  * write there), for each architecture and choice of drivers. Never a no: a driver may be installed at any time. */
-static bool vk_yes_file(char *out, size_t n)
+static std::string vk_yes_file(void)
 {
     extern char **environ;
     const char *dir = tt_prefix_run_dir();
+    if (!dir || !*dir) return {};
     uint64_t h = TT_FNV1A_64_OFFSET;
     for (char **e = environ; e && *e; e++)
         if (!strncmp(*e, "VK_", 3) || !strncmp(*e, "LD_", 3) || !strncmp(*e, "XDG_DATA_", 9)) h = tt_fnv1a_64_update(h, *e, strlen(*e) + 1);
-    return *dir && (size_t)snprintf(out, n, "%s/vulkan%d-%016llx", dir, TT_64 ? 64 : 32, (unsigned long long)h) < n;
+    char suffix[40];
+    snprintf(suffix, sizeof suffix, "/vulkan%d-%016llx", TT_64 ? 64 : 32, (unsigned long long)h);
+    return std::string(dir) + suffix;
 }
 bool tt_vk_seen_device(void)
 {
-    char p[PATH_MAX];
-    if (__atomic_load_n(&vk_present, __ATOMIC_ACQUIRE) < 0 && vk_yes_file(p, sizeof p) && !access(p, F_OK))
-        __atomic_store_n(&vk_present, 1, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&vk_present, __ATOMIC_ACQUIRE) < 0) {
+        std::string p = vk_yes_file();
+        if (!p.empty() && !access(p.c_str(), F_OK))
+            __atomic_store_n(&vk_present, 1, __ATOMIC_RELEASE);
+    }
     return __atomic_load_n(&vk_present, __ATOMIC_ACQUIRE) > 0;
 }
 void tt_vk_failed(int r)
 {
-    char p[PATH_MAX];
-    if (vk_says_none(r) && vk_yes_file(p, sizeof p)) unlink(p);
+    if (vk_says_none(r)) {
+        std::string p = vk_yes_file();
+        if (!p.empty()) unlink(p.c_str());
+    }
 }
 /* Asked in another process (titania --vk-devices, src/process.cpp): the caller holds the loader lock (src/proton.cpp's
  * DLL search), and a Vulkan instance there hung with Mesa's device-select layer, which connects to the Wayland display.
@@ -430,8 +437,8 @@ bool tt_vk_has_device(void)
             __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--; tt_nosuspend_leave();
             if (eof && n && buf[0] >= '0' && buf[0] <= '9') {
                 c = atoi(buf) > 0;
-                char p[PATH_MAX];
-                int f = c && vk_yes_file(p, sizeof p) ? open(p, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600) : -1;
+                std::string p = c ? vk_yes_file() : std::string();
+                int f = !p.empty() ? open(p.c_str(), O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600) : -1;
                 if (f >= 0) close(f);
             }
             TT_TRACE("d7vk: titania --vk-devices said \"%.*s\"%s\n", (int)strcspn(buf, "\n"), buf, eof ? "" : " (no answer in 10 s)");

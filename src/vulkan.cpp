@@ -285,9 +285,9 @@ static void tt_wrap_vkDestroyImage(VkDevice dev, VkImage img, const VkAllocation
     PFN_vkCmdCopyImageToBuffer fn, VkCommandBuffer cb, VkImage src, VkImageLayout layout,
     VkBuffer dst, uint32_t count, const VkBufferImageCopy *regions)
 {
-    constexpr uint32_t kStack = 16u, kMaxRegions = 65536u;
+    constexpr uint32_t kStack = 16u;
     size_t bytes = 0;
-    if (!regions || !count || count > kMaxRegions ||
+    if (!regions || !count ||
         !tt::checked_mul((size_t)count, sizeof(VkBufferImageCopy), &bytes) ||
         !vk_can_read(regions, bytes))
         return;
@@ -321,11 +321,11 @@ static void tt_wrap_vkCmdCopyImageToBuffer(VkCommandBuffer cb, VkImage src, VkIm
 [[gnu::noinline, gnu::cold]] static void copy_img_to_buf2_filtered(
     PFN_vkCmdCopyImageToBuffer2 fn, VkCommandBuffer cb, const VkCopyImageToBufferInfo2 *info)
 {
-    constexpr uint32_t kStack = 16u, kMaxRegions = 65536u;
+    constexpr uint32_t kStack = 16u;
     uint32_t count = info->regionCount;
     const VkBufferImageCopy2 *regions = info->pRegions;
     size_t bytes = 0;
-    if (!regions || !count || count > kMaxRegions ||
+    if (!regions || !count ||
         !tt::checked_mul((size_t)count, sizeof(VkBufferImageCopy2), &bytes) ||
         !vk_can_read(regions, bytes))
         return;

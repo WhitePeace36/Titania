@@ -39,6 +39,7 @@
 #include <limits.h>
 #include <time.h>
 #include <pthread.h>
+#include <new>
 
 extern "C" WINAPI uint64_t tt_awake_fast_100ns(void);
 
@@ -62,7 +63,11 @@ struct slot {
     uint64_t presents;             /* feedback events taken */
 };
 
-slot slots[17];                    /* 16 monitors (wayland.cpp) + the headless one */
+struct slot_block {
+    slot items[17];                /* first 16 monitors + headless in static block; extra blocks allocated on demand */
+    slot_block *next;
+};
+slot_block first_slots;
 pthread_mutex_t write_lock = PTHREAD_MUTEX_INITIALIZER;
 uint32_t wake_word;                /* bumped (and futex-woken) by every feedback event and mode change */
 uint32_t vblank_waiters;           /* threads currently blocked in tt_vblank_wait (Dekker-ordered with wake_word) */
@@ -94,8 +99,9 @@ int64_t mhz_period(int mhz) { return (1000000000000LL + mhz / 2) / mhz; }
 
 slot *find_slot(void *output)
 {
-    for (auto &s : slots)
-        if (__atomic_load_n(&s.used, __ATOMIC_ACQUIRE) && __atomic_load_n(&s.output, __ATOMIC_RELAXED) == output) return &s;
+    for (slot_block *b = &first_slots; b; b = __atomic_load_n(&b->next, __ATOMIC_ACQUIRE))
+        for (auto &s : b->items)
+            if (__atomic_load_n(&s.used, __ATOMIC_ACQUIRE) && __atomic_load_n(&s.output, __ATOMIC_RELAXED) == output) return &s;
     return nullptr;
 }
 void write_begin(slot *s) { __atomic_store_n(&s->seq, s->seq + 1, __ATOMIC_RELAXED); __atomic_thread_fence(__ATOMIC_RELEASE); }
@@ -103,19 +109,30 @@ void write_end(slot *s) { __atomic_store_n(&s->seq, s->seq + 1, __ATOMIC_RELEASE
 /* under write_lock: a new slot is the mode's grid at phase zero, counting from CLOCK_MONOTONIC zero */
 slot *claim_slot(void *output, int mhz)
 {
-    for (auto &s : slots) {
-        if (s.used) continue;
-        write_begin(&s);
-        s.output = output;
-        s.anchored = s.vsync_seen = false;
-        s.anchor_ns = 0; s.anchor_count = s.floor_count = s.anchor_msc = 0;
-        s.frac_ns = 0; s.present_ns = 0; s.presents = 0;
-        s.period_ns = mhz_period(mhz); s.mode_mhz = mhz;
-        __atomic_store_n(&s.used, true, __ATOMIC_RELEASE);
-        write_end(&s);
-        return &s;
+    slot_block *tail = &first_slots;
+    for (slot_block *b = &first_slots; b; b = b->next) {
+        tail = b;
+        for (auto &s : b->items) {
+            if (s.used) continue;
+            write_begin(&s);
+            __atomic_store_n(&s.output, output, __ATOMIC_RELAXED);
+            s.anchored = s.vsync_seen = false;
+            s.anchor_ns = 0; s.anchor_count = s.floor_count = s.anchor_msc = 0;
+            s.frac_ns = 0; s.present_ns = 0; s.presents = 0;
+            s.period_ns = mhz_period(mhz); s.mode_mhz = mhz;
+            __atomic_store_n(&s.used, true, __ATOMIC_RELEASE);
+            write_end(&s);
+            return &s;
+        }
     }
-    return nullptr;
+    slot_block *blk = new (std::nothrow) slot_block{};
+    if (!blk) return nullptr;
+    slot &s = blk->items[0];
+    s.output = output;
+    s.period_ns = mhz_period(mhz); s.mode_mhz = mhz;
+    s.used = true;
+    __atomic_store_n(&tail->next, blk, __ATOMIC_RELEASE);
+    return &s;
 }
 
 struct snapshot { bool anchored; int64_t anchor_ns; uint64_t anchor_count, floor_count; int64_t period_ns; int mode_mhz; int64_t present_ns; uint64_t presents; };

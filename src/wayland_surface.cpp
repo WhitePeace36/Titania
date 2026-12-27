@@ -16,8 +16,7 @@ static inline int clamp_i32_d(double v, int lo, int hi)
 
 static struct wl_buffer *solid_buffer(uint32_t argb, int w, int h)
 {
-    /* window sizes are not capped from above; 16384 per side keeps stride * h (1 GiB at most) in wl_shm's int32 */
-    if (w <= 0 || h <= 0 || w > 16384 || h > 16384) return NULL;
+    if (w <= 0 || h <= 0) return NULL;
     if (w == 1 && h == 1) {
         /* 1x1 viewport background: pwrite avoids mmap/munmap TLB shootdowns while holding tt_wl_lock(). */
         int fd = memfd_create("titania-bg", MFD_CLOEXEC);
@@ -31,8 +30,11 @@ static struct wl_buffer *solid_buffer(uint32_t argb, int w, int h)
         close(fd);
         return b;
     }
-    int stride = w * 4;
-    size_t size = (size_t)stride * (size_t)h;
+    size_t stride_sz = 0, size = 0;
+    if (!tt::checked_mul((size_t)w, (size_t)4u, &stride_sz) || stride_sz > (size_t)INT32_MAX ||
+        !tt::checked_mul(stride_sz, (size_t)h, &size) || size > (size_t)INT32_MAX)
+        return NULL;
+    int stride = (int)stride_sz;
     int fd = memfd_create("titania-bg", MFD_CLOEXEC);
     if (fd < 0 || !tt_fd_fill(fd, size)) { if (fd >= 0) close(fd); return NULL; }
     uint32_t *px = ((uint32_t*)mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));

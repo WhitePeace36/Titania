@@ -1970,23 +1970,24 @@ void tt_wl_vulkan_presented(struct tt_wl_window *ww, void *wls)
     if (!ww || !wls) return;
     tt_wl_lock();
     struct wl_surface *top = ww->vk_extras ? top_content(ww) : (struct wl_surface *)wls;
-    bool raise = top != wls && (ww->vk_surface || ww->vk_extras);   /* (not on a destroyed window) */
-    if (raise) {
+    bool raised = false;
+    if (top != wls && (ww->vk_surface || ww->vk_extras)) {   /* (not on a destroyed window) */
         struct wl_subsurface *sub = NULL;
-        if (wls == ww->vk_surface) { sub = ww->vk_sub; ww->vk_z = ++ww->vk_z_next; }
-        else for (auto *x = ww->vk_extras; x; x = x->next) if (x->s == wls) { sub = x->sub; x->z = ++ww->vk_z_next; }
+        if (wls == ww->vk_surface) { sub = ww->vk_sub; if (sub) ww->vk_z = ++ww->vk_z_next; }
+        else for (auto *x = ww->vk_extras; x; x = x->next) if (x->s == wls) { sub = x->sub; if (sub) x->z = ++ww->vk_z_next; break; }
         if (sub) {
-            wl_subsurface_place_above(sub, top);
+            if (top) wl_subsurface_place_above(sub, top);
             for (auto *c = ww->gl_children; c; c = c->next) if (c->sub) wl_subsurface_place_above(c->sub, (struct wl_surface *)wls);
+            /* the vblank feedback follows the presenter: one pending on the surface below never fires (fb_finish ignores it) */
+            if (ww->fb_content && ww->fb_content->s != wls) ww->fb_content = NULL;
+            pres_request(ww, true);
+            if (ww->configured && ww->shown && ww->surface) wl_surface_commit(ww->surface);
+            TT_TRACE("wayland: window %p: content wl_surface@%u presents: raised\n", ww->win ? ww->win->hwnd : NULL, wl_proxy_get_id((struct wl_proxy *)wls));
+            raised = true;
         }
-        /* the vblank feedback follows the presenter: one pending on the surface below never fires (fb_finish ignores it) */
-        if (ww->fb_content && ww->fb_content->s != wls) ww->fb_content = NULL;
-        pres_request(ww, true);
-        if (sub && ww->configured && ww->shown && ww->surface) wl_surface_commit(ww->surface);
-        TT_TRACE("wayland: window %p: content wl_surface@%u presents: raised\n", ww->win ? ww->win->hwnd : NULL, wl_proxy_get_id((struct wl_proxy *)wls));
     }
     tt_wl_unlock();
-    if (raise) flush();
+    if (raised) flush();
 }
 /* Declare/clear the opaque region on a Vulkan content subsurface (VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR)
  * without committing wls (Mesa WSI owns its commits and applies the double-buffered state on present). */

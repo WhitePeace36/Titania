@@ -199,7 +199,7 @@ struct wl_buffer *tt_wl_dmabuf_create(int fd, int w, int h, uint32_t format, uin
      * error that ends our whole Wayland connection: refuse what the compositor would refuse instead. */
     struct statfs fs;
     off_t len = fstatfs(fd, &fs) == 0 && fs.f_type == DMA_BUF_MAGIC ? lseek(fd, 0, SEEK_END) : -1;
-    if (len < 0 || w < 1 || h < 1 || w > 16384 || h > 16384 || stride < (uint32_t)w
+    if (len < 0 || w < 1 || h < 1 || stride < (uint32_t)w
         || (uint64_t)offset + (uint64_t)stride * (uint32_t)h > (uint64_t)len) return NULL;
     tt_wl_lock();
     /* a (format, modifier) pair the compositor never offered; no list yet: nothing to judge by (the presenter had none either) */
@@ -690,7 +690,7 @@ void tt_wl_embed_forget(struct tt_wl_embed *e, struct wl_buffer *b)
 }
 struct wl_buffer *tt_wl_shm_create(int fd, int w, int h, int stride, uint32_t format, void (*release)(void *), void *data)
 {
-    if (!tt_wl_available() || !wl.shm || fd < 0 || w <= 0 || h <= 0 || w > 16384 || h > 16384 || stride <= 0 || (uint64_t)stride < (uint64_t)w * 4u) return NULL;
+    if (!tt_wl_available() || !wl.shm || fd < 0 || w <= 0 || h <= 0 || stride <= 0 || (uint64_t)stride < (uint64_t)w * 4u) return NULL;
     struct stat st;
     uint64_t bytes = (uint64_t)stride * (uint64_t)h;
     if (fstat(fd, &st) || st.st_size < 0 || (uint64_t)st.st_size < bytes || bytes > INT32_MAX) return NULL;   /* the compositor would kill our connection */

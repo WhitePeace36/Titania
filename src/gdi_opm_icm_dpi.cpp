@@ -1226,7 +1226,7 @@ static HGDIOBJ create_dx_surface_bitmap_common(HDC hdc, UINT uiWidth, UINT uiHei
                                                DWORD Format, DWORD SubResourceIndex,
                                                DWORD Flags, HANDLE hDxSharedSurface)
 {
-    if (uiWidth == 0 || uiHeight == 0 || uiWidth > 32768u || uiHeight > 32768u ||
+    if (uiWidth == 0 || uiHeight == 0 || uiWidth > 0x7FFFFFFu || uiHeight > 0x7FFFFFFu ||
         Format >= 0x10000u || SubResourceIndex >= 64u) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return nullptr;
@@ -1241,10 +1241,7 @@ static HGDIOBJ create_dx_surface_bitmap_common(HDC hdc, UINT uiWidth, UINT uiHei
             return nullptr;
         }
         gdi_bitmap *b = new_bitmap((int)uiWidth, (int)uiHeight, 32);
-        if (!b) {
-            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-            return nullptr;
-        }
+        if (!b) return nullptr;   /* new_bitmap sets ERROR_INVALID_PARAMETER or ERROR_NOT_ENOUGH_MEMORY */
         hb = gdi_add(b);
         if (!hb) return nullptr;   /* gdi_add freed b, ERROR_NOT_ENOUGH_MEMORY */
         bm_obj = b;
@@ -1593,7 +1590,7 @@ static WINAPI HGDIOBJ tt_CreateScaledCompatibleBitmap(HDC hdc, int cx, int cy, U
     }
     int64_t sw = (int64_t)cx * (int64_t)eff_scale;
     int64_t sh = (int64_t)cy * (int64_t)eff_scale;
-    if (sw <= 0 || sh <= 0 || sw > 32768 || sh > 32768) {
+    if (sw <= 0 || sh <= 0 || sw > 0x7FFFFFF || sh > 0x7FFFFFF) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
@@ -1657,7 +1654,8 @@ static WINAPI HGDIOBJ tt_CreateDPIScaledDIBSection(HDC hdc, const BIH *pbmi, UIN
         int64_t sw = (int64_t)w * (int64_t)eff_scale;
         int64_t sh = (int64_t)h * (int64_t)eff_scale;
         int64_t ash = sh < 0 ? -sh : sh;
-        if (sw <= 0 || sw > 32768 || ash <= 0 || ash > 32768) {
+        int64_t max_dim = is_core ? 65535 : 0x7FFFFFF;
+        if (sw <= 0 || sw > max_dim || ash <= 0 || ash > max_dim) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return nullptr;
         }

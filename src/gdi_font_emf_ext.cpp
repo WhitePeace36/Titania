@@ -2334,7 +2334,7 @@ static WINAPI BOOL tt_GdiAddGlsRecord(HDC hdc, DWORD cb, const BYTE *pb, const R
             tt_set_last_error(probe_err(st));
             return FALSE;
         }
-        uint8_t buf[4096];
+        uint8_t buf[2048];
         size_t off = 0;
         while (off < cb) {
             size_t k = std::min<size_t>(sizeof(buf), (size_t)cb - off);

@@ -118,12 +118,20 @@ static ADLContextImpl *build(adl_malloc_t alloc)
 {
     const tt_gpu *g;
     int n = tt_gpu_list(&g);
-    tt_gpu_display d[16];
-    int nd = tt_gpu_displays(d, 16, true);
+    int cap = tt_wl_monitor_count();
+    if (cap < 1) cap = 1;
+    size_t dbytes = 0;
+    if (!tt::checked_mul((size_t)cap, sizeof(tt_gpu_display), &dbytes)) return nullptr;
+    tt_gpu_display *d = (tt_gpu_display *)malloc(dbytes);
+    if (!d) return nullptr;
+    tt::UnwindUndo d_undo(d, free, true);
+    int nd = tt_gpu_displays(d, cap, true);
     ADLContextImpl *c = new (std::nothrow) ADLContextImpl();
-    if (!c) return nullptr;
+    if (!c) { d_undo.end(); free(d); return nullptr; }
     c->alloc = alloc;
     c->displays.assign(d, d + nd);
+    d_undo.end();
+    free(d);
     std::vector<tt_display_adapter> adapters;
     tt_display_adapters(adapters);
     for (int i = 0; i < n; i++) {
@@ -147,7 +155,7 @@ static ADLContextImpl *build(adl_malloc_t alloc)
             memset(&a, 0, sizeof a);
             a.gpu = i;
             a.display = i == 0 && nd ? k : -1;
-            if (a.display >= 0) snprintf(a.gdi, sizeof a.gdi, "%s", d[k].gdi);
+            if (a.display >= 0) snprintf(a.gdi, sizeof a.gdi, "%s", c->displays[(size_t)k].gdi);
             if (k) snprintf(a.pnp, sizeof a.pnp, "%s&%02d", pnp, k + 1);
             else snprintf(a.pnp, sizeof a.pnp, "%s", pnp);
             c->adapters.push_back(a);

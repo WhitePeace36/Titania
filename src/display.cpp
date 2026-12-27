@@ -31,6 +31,7 @@
 #include <drm/amdgpu_drm.h>
 #include <math.h>
 #include <atomic>
+#include <new>
 #include <vector>
 #include <algorithm>
 
@@ -115,8 +116,8 @@ static int amdgpu_is_fusion(const std::string &dev_dir)
     }
     int r = amdgpu_is_fusion_uncached(dev_dir);
     tt::ScopedLock l(mu);
-    if (!memo) memo = new std::vector<std::pair<std::string, int>>();
-    memo->emplace_back(dev_dir, r);
+    if (!memo) memo = new (std::nothrow) std::vector<std::pair<std::string, int>>();
+    if (memo) memo->emplace_back(dev_dir, r);
     return r;
 }
 static int amdgpu_is_fusion_uncached(const std::string &dev_dir)
@@ -406,11 +407,12 @@ void tt_display_monitor(int i, tt_display_mon *m)
     if (same && now - k->at.load(std::memory_order_relaxed) < 10000000) { *m = k->mon; return; }
     read_monitor(i, m, same ? &k->mon : nullptr);
     if (!k || memcmp(&k->mon, m, sizeof *m)) {   /* the old one stays (someone may be copying it): 1 KB per change of a monitor */
-        k = new known();
-        memcpy(&k->mon, m, sizeof *m);
-        k->at.store(now, std::memory_order_relaxed);
-        k->topo.store(topo, std::memory_order_relaxed);
-        list[i].store(k, std::memory_order_release);
+        known *nk = new (std::nothrow) known();
+        if (!nk) return;
+        memcpy(&nk->mon, m, sizeof *m);
+        nk->at.store(now, std::memory_order_relaxed);
+        nk->topo.store(topo, std::memory_order_relaxed);
+        list[i].store(nk, std::memory_order_release);
         return;
     }
     k->at.store(now, std::memory_order_relaxed);
@@ -421,8 +423,8 @@ void tt_display_monitor(int i, tt_display_mon *m)
  * keyed by stable monitor identity (Wayland output id + connector hash) so hot-plug/reordering never transfers overrides. */
 struct hdr_override_entry { uint64_t key; int mode; };
 static pthread_mutex_t hdr_override_lock = PTHREAD_MUTEX_INITIALIZER;
-static hdr_override_entry hdr_mode_override[16];
-static unsigned hdr_override_next = 0;
+static hdr_override_entry *hdr_mode_override = nullptr;
+static size_t hdr_override_len = 0, hdr_override_cap = 0;
 
 static uint64_t hdr_override_key(int i, const tt_monitor *wm, const tt_display_mon *dm)
 {
@@ -432,24 +434,30 @@ static uint64_t hdr_override_key(int i, const tt_monitor *wm, const tt_display_m
 
 void tt_display_set_hdr_override(int i, int mode)
 {
-    if (i < 0 || i >= 16) return;
+    if (i < 0) return;
     tt_monitor *wm = tt_wl_monitor(i);
     tt_display_mon dm;
     tt_display_monitor(i, &dm);
     uint64_t key = hdr_override_key(i, wm, &dm);
     tt::ScopedLock l(hdr_override_lock);
-    int free_slot = -1;
-    for (int k = 0; k < 16; k++) {
+    for (size_t k = 0; k < hdr_override_len; k++) {
         if (hdr_mode_override[k].key == key) {
-            if (mode < 0) hdr_mode_override[k] = { 0, -1 };
+            if (mode < 0) hdr_mode_override[k] = hdr_mode_override[--hdr_override_len];
             else hdr_mode_override[k].mode = mode;
             return;
         }
-        if (free_slot < 0 && hdr_mode_override[k].key == 0) free_slot = k;
     }
     if (mode < 0) return;
-    int slot = free_slot >= 0 ? free_slot : (int)(hdr_override_next++ & 15u);
-    hdr_mode_override[slot] = { key, mode };
+    if (hdr_override_len == hdr_override_cap) {
+        size_t ncap = hdr_override_cap ? hdr_override_cap * 2u : 16u;
+        size_t bytes = 0;
+        if (ncap < hdr_override_cap || !tt::checked_mul(ncap, sizeof(hdr_override_entry), &bytes)) return;
+        auto *p = (hdr_override_entry *)realloc(hdr_mode_override, bytes);
+        if (!p) return;
+        hdr_mode_override = p;
+        hdr_override_cap = ncap;
+    }
+    hdr_mode_override[hdr_override_len++] = { key, mode };
 }
 
 void tt_display_monitor_hdr(int i, tt_display_hdr_info *out)
@@ -538,10 +546,10 @@ void tt_display_monitor_hdr(int i, tt_display_hdr_info *out)
 
     /* 4. Per-monitor user override via DisplayConfigSetDeviceInfo */
     int ov = -1;
-    if (i >= 0 && i < 16) {
+    if (i >= 0) {
         uint64_t key = hdr_override_key(i, wm, &dm);
         tt::ScopedLock l(hdr_override_lock);
-        for (int k = 0; k < 16; k++) {
+        for (size_t k = 0; k < hdr_override_len; k++) {
             if (hdr_mode_override[k].key == key) { ov = hdr_mode_override[k].mode; break; }
         }
     }
@@ -706,7 +714,7 @@ uint64_t tt_display_adapter_vram_used(const tt_display_adapter &a)
             }
         }
     }
-    char path[PATH_MAX];
+    char path[sizeof(a.sysfs_dev) + 32];
     int n = snprintf(path, sizeof path, "%s/mem_info_vram_used", a.sysfs_dev);
     if (n <= 0 || (size_t)n >= sizeof path) return 0;
     uint64_t used = read_u64_path(path, 0);
@@ -1048,21 +1056,23 @@ static void probe_vk_gpu_names_child(std::vector<vk_gpu_name_rec> &out)
     env.push_back(nods); env.push_back(nowl); env.push_back(nullptr);
     char a0[] = "titania", a1[] = "--vk-gpu-names";
     char *argv[] = { a0, a1, nullptr };
+    constexpr size_t buf_cap = sizeof(vk_gpu_pipe_hdr) + 32 * sizeof(vk_gpu_name_rec) + 1;
+    uint8_t *buf = (uint8_t *)malloc(buf_cap);
+    if (!buf) return;
     int fd[2];
-    if (pipe2(fd, O_CLOEXEC)) return;
+    if (pipe2(fd, O_CLOEXEC)) { free(buf); return; }
     posix_spawn_file_actions_t fa;
     posix_spawn_file_actions_init(&fa);
     posix_spawn_file_actions_adddup2(&fa, fd[1], 1);
     pid_t pid = -1;
     if (!posix_spawn(&pid, "/proc/self/exe", &fa, nullptr, argv, env.data())) {
         close(fd[1]); fd[1] = -1;
-        uint8_t buf[sizeof(vk_gpu_pipe_hdr) + 32 * sizeof(vk_gpu_name_rec) + 1];
         size_t n = 0;
         bool eof = false;
         struct timespec ts;
         clock_gettime(CLOCK_MONOTONIC, &ts);
         uint64_t dl_ns = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec + 10000000000ull;
-        while (n < sizeof buf) {
+        while (n < buf_cap) {
             clock_gettime(CLOCK_MONOTONIC, &ts);
             uint64_t now_ns = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
             if (now_ns >= dl_ns) break;
@@ -1074,7 +1084,7 @@ static void probe_vk_gpu_names_child(std::vector<vk_gpu_name_rec> &out)
             if (pr <= 0) break;
             ssize_t r;
             tt_nosuspend_enter(); tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
-            do { r = read(fd[0], buf + n, sizeof buf - n); } while (r < 0 && errno == EINTR);
+            do { r = read(fd[0], buf + n, buf_cap - n); } while (r < 0 && errno == EINTR);
             __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--; tt_nosuspend_leave();
             if (r == 0) { eof = true; break; }
             if (r < 0) break;
@@ -1098,16 +1108,19 @@ static void probe_vk_gpu_names_child(std::vector<vk_gpu_name_rec> &out)
     posix_spawn_file_actions_destroy(&fa);
     close(fd[0]);
     if (fd[1] >= 0) close(fd[1]);
+    free(buf);
 }
 
 static const std::vector<vk_gpu_name_rec> &vk_gpu_names_cached(void)
 {
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     static std::vector<vk_gpu_name_rec> *cached;
+    static const std::vector<vk_gpu_name_rec> empty;
     if (__atomic_load_n(&cached, __ATOMIC_ACQUIRE)) return *cached;
     tt::ScopedLock l(mu);
     if (cached) return *cached;
-    auto *list = new std::vector<vk_gpu_name_rec>();
+    auto *list = new (std::nothrow) std::vector<vk_gpu_name_rec>();
+    if (!list) return empty;
     char bid[37] = {};
     bool have_bid = tt_boot_id(bid);
     uint64_t eh = vk_gpu_env_hash();
@@ -1222,9 +1235,11 @@ void tt_display_adapters(std::vector<tt_display_adapter> &out)
     }
     scan_adapters(out);
     tt::ScopedLock l(mu);
-    if (!cache) cache = new std::vector<tt_display_adapter>();
-    *cache = out;
-    cache_topo = topo;
+    if (!cache) cache = new (std::nothrow) std::vector<tt_display_adapter>();
+    if (cache) {
+        *cache = out;
+        cache_topo = topo;
+    }
 }
 static void scan_adapters(std::vector<tt_display_adapter> &out)
 {

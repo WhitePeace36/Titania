@@ -536,13 +536,19 @@ CtxRef create(Ver v, unsigned pub, int *err)
     const tt_gpu *g;
     int n = tt_gpu_list(&g);
     if (!tt_gpu_amd_count()) { *err = rc(v, NO_AMD_DRIVER); return CtxRef(); }
-    tt_gpu_display disp[16];
-    int nd = tt_gpu_displays(disp, 16, v != V403);   /* before allocations so DXGI SEH unwind leaks nothing */
+    int cap = std::max(1, tt_wl_monitor_count());
+    size_t dbytes = 0;
+    if (!tt::checked_mul((size_t)cap, sizeof(tt_gpu_display), &dbytes)) { *err = rc(v, OUT_OF_MEMORY); return CtxRef(); }
+    tt_gpu_display *disp = (tt_gpu_display *)malloc(dbytes);
+    if (!disp) { *err = rc(v, OUT_OF_MEMORY); return CtxRef(); }
+    tt::UnwindUndo disp_undo(disp, free, true);
+    auto free_disp = [&]() { disp_undo.end(); free(disp); };
+    int nd = tt_gpu_displays(disp, cap, v != V403);   /* before allocations so DXGI SEH unwind leaks nothing */
     AGSContext *c = new (std::nothrow) AGSContext();
-    if (!c) { *err = rc(v, OUT_OF_MEMORY); return CtxRef(); }
+    if (!c) { free_disp(); *err = rc(v, OUT_OF_MEMORY); return CtxRef(); }
     c->ver = v; c->refs = 2; c->pub = pub; c->ndev = n;
     c->devices = calloc((size_t)n, dev_size(v));
-    if (!c->devices) { destroy(c); *err = rc(v, OUT_OF_MEMORY); return CtxRef(); }
+    if (!c->devices) { free_disp(); destroy(c); *err = rc(v, OUT_OF_MEMORY); return CtxRef(); }
     int adl = 0;   /* ADL adapter indices: the first AMD GPU has one per monitor (at least one), the others one */
     bool first_amd = true;
     for (int i = 0; i < n; i++) {
@@ -550,13 +556,14 @@ CtxRef create(Ver v, unsigned pub, int *err)
         if (i == 0 && nd) {   /* Titania composites on one GPU: the first, which DXGI also lists first */
             size_t ds = v >= V600 ? sizeof(Display600) : sizeof(Display511);
             void *arr = calloc((size_t)nd, ds);
-            if (!arr) { destroy(c); *err = rc(v, OUT_OF_MEMORY); return CtxRef(); }
+            if (!arr) { free_disp(); destroy(c); *err = rc(v, OUT_OF_MEMORY); return CtxRef(); }
             for (int k = 0; k < nd; k++) fill_display(v, (uint8_t *)arr + ds * (size_t)k, disp[k], k, adl + (tt_gpu_is_amd(g[i]) ? k : 0));
             c->displays.push_back(arr);
             set_displays(c, i, nd, arr);
         }
         if (tt_gpu_is_amd(g[i])) { adl += first_amd && i == 0 && nd ? nd : 1; first_amd = false; }
     }
+    free_disp();
     *err = 0;
     {
         AgsLock l;
