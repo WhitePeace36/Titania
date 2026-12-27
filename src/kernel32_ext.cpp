@@ -4231,10 +4231,14 @@ static int date_format(const tt_nls_locale *loc, DWORD flags, const SYSTEMTIME_ 
     if (!date_format_buf(loc, flags, date, fmt, out)) return 0;
     return put_wide(out.data(), out.n, buf, len);
 }
+static bool time_flags_bad(DWORD flags, bool fmt)
+{
+    return (flags & ~0x8000000Fu) || (fmt && (flags & 0x80000000u));
+}
 static bool time_format_buf(const tt_nls_locale *loc, DWORD flags, const SYSTEMTIME_ *time, const WCHAR *fmt, wbuf &out)
 {
     if (!loc) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
-    if (fmt && (flags & 0x80000000u)) { tt_set_last_error(ERROR_INVALID_FLAGS); return false; }   /* NOUSEROVERRIDE with a picture (Win11 26100) */
+    if (time_flags_bad(flags, fmt != nullptr)) { tt_set_last_error(ERROR_INVALID_FLAGS); return false; }
     if (time && !tt_mem_readable(time, sizeof *time)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
     if (fmt && !tt_mem_readable(fmt, sizeof(WCHAR))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
     SYSTEMTIME_ st;
@@ -4289,7 +4293,7 @@ static bool time_format_buf(const tt_nls_locale *loc, DWORD flags, const SYSTEMT
 static int time_format(const tt_nls_locale *loc, DWORD flags, const SYSTEMTIME_ *time, const WCHAR *fmt, WCHAR *buf, int len)
 {
     if (!loc) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
-    if (fmt && (flags & 0x80000000u)) return (int)set_error_ret(ERROR_INVALID_FLAGS, 0);
+    if (time_flags_bad(flags, fmt != nullptr)) return (int)set_error_ret(ERROR_INVALID_FLAGS, 0);
     if (len < 0 || (len && !buf)) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
     wbuf out;
     if (!time_format_buf(loc, flags, time, fmt, out)) return 0;
@@ -4371,7 +4375,7 @@ static WINAPI int tt_GetTimeFormatA(DWORD lcid, DWORD flags, const SYSTEMTIME_ *
         }
     }
     wbuf out;
-    if (!time_format_buf(loc, flags, t, fp, out)) return 0;
+    if (!time_format_buf(loc, flags & ~0x40000000u, t, fp, out)) return 0;
     out.finish();
     if (out.oom) return (int)set_error_ret(ERROR_NOT_ENOUGH_MEMORY, 0);
     return fmt_wide_to_cp(cp, out.data(), (int)out.n, buf, len);

@@ -7648,6 +7648,7 @@ run "test_gdi_s120_s121_1440 (GDI/Geom S120+S121: GetDIBits 44B guard, S121-OPEN
 run "test_sib_partial_gdip_1440 (SIB-PARTIAL-WRITE final 5 gdiplus*.cpp files: zero partial clobber on RW->NA/RO straddling buffers)" "TEST_SIB_PARTIAL_GDIP_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_sib_partial_gdip_1440.exe
 run "test_golden_reds_p0_1440 (Golden reds P0/P1: tt_peek_len NULL out, NtLock/UnlockFile handle-before-probe, msvcrt_printf store_limit)" "TEST_GOLDEN_REDS_P0_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_golden_reds_p0_1440.exe
 run "test_s122_net_cry_1440 (Sweep-122 Wave A: S122-OPEN-1/2/13/14/18/19/27 Win11 26100 ws2/crypto/bcrypt/crypt32/sync parity)" "TEST_S122_NET_CRY_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_s122_net_cry_1440.exe
+run "test_s122_nls_msi_1440 (Sweep-122 Wave B: S122-OPEN-3/4/11/12/15/16/17 NLS, TimeFormat, MSI, OleAut32 Win11 26100 parity)" "TEST_S122_NLS_MSI_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_s122_nls_msi_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

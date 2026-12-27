@@ -1850,12 +1850,10 @@ static int lcmap(const tt_nls_locale *L, DWORD flags, const WCHAR *s, int sl, WC
     default:
         tt_set_last_error(ERROR_INVALID_FLAGS); return 0;
     }
-    if (casef == (LCMAP_LOWERCASE | LCMAP_UPPERCASE)) {      /* LCMAP_TITLECASE; the invariant locale leaves the text (Win11 26100) */
-        if (!L->invariant) {
-            UErrorCode e = U_ZERO_ERROR; std::vector<UChar> t(r.size() * 3 + 4);
-            int32_t n = u_strToTitle(t.data(), (int32_t)t.size(), (const UChar *)r.data(), (int32_t)r.size(), nullptr, L->icu, &e);
-            if (U_SUCCESS(e)) r.assign((const char16_t *)t.data(), (size_t)n);
-        }
+    if (casef == (LCMAP_LOWERCASE | LCMAP_UPPERCASE)) {      /* LCMAP_TITLECASE (Win11 26100 title-cases invariant locale too) */
+        UErrorCode e = U_ZERO_ERROR; std::vector<UChar> t(r.size() * 3 + 4);
+        int32_t n = u_strToTitle(t.data(), (int32_t)t.size(), (const UChar *)r.data(), (int32_t)r.size(), nullptr, L->icu, &e);
+        if (U_SUCCESS(e)) r.assign((const char16_t *)t.data(), (size_t)n);
     } else if (casef) case_map((flags & LCMAP_LINGUISTIC_CASING) ? L : nullptr, casef == LCMAP_UPPERCASE, (WCHAR *)r.data(), (int)r.size());
     if (flags & LCMAP_BYTEREV) for (auto &c : r) c = (char16_t)((c >> 8) | (c << 8));
     return put_out(r, d, dl);
@@ -2310,7 +2308,7 @@ static int find_nls(const tt_nls_locale *l, DWORD flags, const WCHAR *src, int s
 {
     constexpr DWORD STARTS = 0x100000, ENDS = 0x200000, FROMSTART = 0x400000, FROMEND = 0x800000;
     DWORD mode = flags & (STARTS | ENDS | FROMSTART | FROMEND);
-    if (!src || !val || !sl || !vl || sl < -1 || vl < -1) { tt_set_last_error(ERROR_INVALID_PARAMETER); return -1; }
+    if (!src || !val || !sl || sl < -1 || vl < -1) { tt_set_last_error(ERROR_INVALID_PARAMETER); return -1; }
     if ((mode & (mode - 1)) || (flags & ~(COMPARE_FLAGS | STARTS | ENDS | FROMSTART | FROMEND))) { tt_set_last_error(ERROR_INVALID_FLAGS); return -1; }
     if (sl < 0) sl = (int)tt_wcslen(src);
     if (vl < 0) vl = (int)tt_wcslen(val);
@@ -2320,7 +2318,7 @@ static int find_nls(const tt_nls_locale *l, DWORD flags, const WCHAR *src, int s
     UCollator *c = collator(l, cflags, &native);
     if (!c) { tt_set_last_error(ERROR_INVALID_PARAMETER); return -1; }
     /* an empty or all-ignorable search value matches the empty prefix/suffix without touching LastError */
-    if (ucol_strcoll(c, U(src), 0, U(val), vl) == UCOL_EQUAL) {
+    if (vl == 0 || ucol_strcoll(c, U(src), 0, U(val), vl) == UCOL_EQUAL) {
         if (found) *found = 0;
         return (mode == ENDS || mode == FROMEND) ? sl : 0;
     }
@@ -2377,11 +2375,11 @@ static WINAPI int tt_FindNLSStringEx(const WCHAR *loc, DWORD flags, const WCHAR 
         if (sz != 12 && sz != 32) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return -1; }
     }
     if (loc && !tt_mem_readable(loc, sizeof(WCHAR))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return -1; }
-    if (!src || !val || !tt_mem_readable(src, sizeof(WCHAR)) || !tt_mem_readable(val, sizeof(WCHAR))) {
+    if (!src || !val || !tt_mem_readable(src, sizeof(WCHAR)) || (vl != 0 && !tt_mem_readable(val, sizeof(WCHAR)))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return -1;
     }
-    const tt_nls_locale *l = name_or_fail(loc);
+    const tt_nls_locale *l = name_or_transient(loc);
     return l ? find_nls(l, flags, src, sl, val, vl, found) : -1;
 }
 static WINAPI int tt_FindNLSString(DWORD lcid, DWORD flags, const WCHAR *src, int sl, const WCHAR *val, int vl, int *found)
@@ -2750,7 +2748,18 @@ static WINAPI __attribute__((no_stack_protector)) BOOL tt_GetStringTypeW(DWORD t
     return TRUE;
 }
 WORD tt_ctype1(WCHAR c) { return c < 0x80 ? ascii_ctype1[c] : U16_IS_SURROGATE(c) ? 0 : ctype1(c); }
-static WINAPI BOOL tt_GetStringTypeExW(DWORD lcid, DWORD type, const WCHAR *s, int n, WORD *out) { (void)lcid; return tt_GetStringTypeW(type, s, n, out); }
+static WINAPI __attribute__((noinline, cold)) BOOL get_string_type_ex_w_lcid_ms(DWORD lcid)
+{
+    return lcid_or_fail(lcid) != nullptr;
+}
+static WINAPI __attribute__((no_stack_protector)) BOOL tt_GetStringTypeExW(DWORD lcid, DWORD type, const WCHAR *s, int n, WORD *out)
+{
+    if (__builtin_expect(lcid != 0 && lcid != 0x400 && lcid != 0x800 && lcid != 0xC00 && lcid != 0x1400 && lcid != 0x7F &&
+                         !(lcid_cache.lcid == lcid && lcid_cache.l), 0)) {
+        if (!get_string_type_ex_w_lcid_ms(lcid)) return FALSE;
+    }
+    return tt_GetStringTypeW(type, s, n, out);
+}
 
 /* GetStringTypeA / GetStringTypeExA: convert from lcid's ANSI code page to UTF-16 and delegate to GetStringTypeW
  * (1 WORD per UTF-16 code unit / character, never per input byte) */

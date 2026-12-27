@@ -16812,3 +16812,10 @@ src/crypto_cng.inc                   ^test_s122_net_cry_1440\b
 src/crypt_asn1.cpp                   ^test_s122_net_cry_1440\b
 src/sync.cpp                         ^test_s122_net_cry_1440\b
 tests/test_s122_net_cry_1440.c       ^test_s122_net_cry_1440\b
+# Sweep-122 Wave B (S122-OPEN-3, 4, 11, 12, 15, 16, 17)
+src/rtl.cpp                          ^test_s122_nls_msi_1440\b
+src/nls.cpp                          ^test_s122_nls_msi_1440\b
+src/kernel32_ext.cpp                 ^test_s122_nls_msi_1440\b
+src/msi_package.cpp                  ^test_s122_nls_msi_1440\b
+src/oleaut32_ext.cpp                 ^test_s122_nls_msi_1440\b
+tests/test_s122_nls_msi_1440.c       ^test_s122_nls_msi_1440\b

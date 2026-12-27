@@ -199,7 +199,7 @@ static void test_nls(void)
     CHECK(CompareStringEx(L"en-US", 0x80000000, L"a", 1, L"b", 1, NULL, NULL, 0) == 0 && GetLastError() == ERROR_INVALID_FLAGS, "bad flags");
 
     WCHAR b[64];
-    CHECK(LCMapStringEx(L"", LCMAP_TITLECASE, L"hello wORLD", -1, b, 64, NULL, NULL, 0) == 12 && !wcscmp(b, L"hello wORLD"), "invariant titlecase leaves the text: %ls", b);
+    CHECK(LCMapStringEx(L"", LCMAP_TITLECASE, L"hello wORLD", -1, b, 64, NULL, NULL, 0) == 12 && !wcscmp(b, L"Hello World"), "invariant titlecase: %ls", b);
     CHECK(LCMapStringEx(L"en-US", LCMAP_TITLECASE, L"hello world", -1, b, 64, NULL, NULL, 0) == 12 && !wcscmp(b, L"Hello World"), "en-US titlecase");
 
     int r;

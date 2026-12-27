@@ -117,17 +117,6 @@ std::u16string utf8_to_u16(const char *s)
     return r;
 }
 
-double bank_round_ext(double v)
-{
-    double ip = trunc(v);
-    double fr = v - ip;
-    if (fr > 0.5) return ip + 1.0;
-    if (fr < -0.5) return ip - 1.0;
-    if (fr == 0.5) return fmod(ip, 2.0) != 0.0 ? ip + 1.0 : ip;
-    if (fr == -0.5) return fmod(ip, 2.0) != 0.0 ? ip - 1.0 : ip;
-    return ip;
-}
-
 } // namespace
 
 /* ================================================================== UDATE & Month/Weekday Names (6 exports) */
@@ -404,7 +393,7 @@ HRESULT format_number_core(double val, LCID lcid, int num_dig, int inc_lead, int
         double scale = pow(10.0, num_dig);
         double scaled = aval * scale;
         if (isfinite(scaled) && scaled < 4503599627370496.0 /* 2^52 */) {
-            rounded = bank_round_ext(scaled) / scale;
+            rounded = round(scaled) / scale;
         }
     }
     if (rounded == 0.0) neg = false;
@@ -813,11 +802,7 @@ static HRESULT var_format_num_common(VARIANT *pvarIn, int iNumDig, int iIncLead,
         return E_INVALIDARG;
     }
     *pbstrOut = nullptr;
-    if (pvarIn->vt == VT_EMPTY) return S_OK;
-    if (pvarIn->vt == VT_NULL) {
-        *pbstrOut = tt_SysAllocStringLen(nullptr, 0);
-        return *pbstrOut ? S_OK : E_OUTOFMEMORY;
-    }
+    if (pvarIn->vt == VT_EMPTY || pvarIn->vt == VT_NULL) return S_OK;
     VARIANT r; tt_VariantInit(&r);
     HRESULT hr = tt_VariantChangeTypeEx(&r, pvarIn, 0x0400, 0, VT_R8);
     if (hr < 0) return hr;

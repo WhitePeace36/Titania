@@ -3489,7 +3489,8 @@ int main(int argc, char **argv)
         EXPECT_STR(pGetNumberFormatW(us_, 0, L"-2353.119", NULL, b, 64), L"-2,353.12");
         EXPECT_STR(pGetNumberFormatW(us_, 0, L"9.999", NULL, b, 64), L"10.00");
         EXPECT_STR(pGetNumberFormatEx(L"en-US", 0, L".5", NULL, b, 64), L"0.50");
-        EXPECT_ERR(pGetNumberFormatEx(L"xx-YY", 0, L"1", NULL, b, 64), ERROR_INVALID_PARAMETER);
+        EXPECT_STR(pGetNumberFormatEx(L"xx-YY", 0, L"1", NULL, b, 64), L"1.00");
+        EXPECT_ERR(pGetNumberFormatEx(L"zz-INVALID-999", 0, L"1", NULL, b, 64), ERROR_INVALID_PARAMETER);
         NUMBERFMTW nf = { 0 };
         EXPECT_ERR(pGetNumberFormatW(us_, LOCALE_NOUSEROVERRIDE, L"1", &nf, b, 64), ERROR_INVALID_FLAGS);
         EXPECT_ERR(pGetNumberFormatW(us_, 0, L"1", &nf, b, 64), ERROR_INVALID_PARAMETER);          /* no separators */
@@ -3520,7 +3521,8 @@ int main(int argc, char **argv)
         EXPECT_ERR(pGetCurrencyFormatW(us_, 0, L"-1", &cf, b, 64), ERROR_INVALID_PARAMETER);
         cf.NegativeOrder = 0; cf.PositiveOrder = 3;
         EXPECT_STR(pGetCurrencyFormatEx(L"en-US", 0, L"1", &cf, b, 64), L"1.0 $");
-        EXPECT_ERR(pGetCurrencyFormatEx(L"xx-YY", 0, L"1", &cf, b, 64), ERROR_INVALID_PARAMETER);
+        EXPECT_STR(pGetCurrencyFormatEx(L"xx-YY", 0, L"1", &cf, b, 64), L"1.0 $");
+        EXPECT_ERR(pGetCurrencyFormatEx(L"zz-INVALID-999", 0, L"1", &cf, b, 64), ERROR_INVALID_PARAMETER);
         EXPECT_STR(pGetCurrencyFormatEx(L"de-DE", 0, L"1234.5", NULL, b, 64), L"1.234,50 \x20ac");     /* ICURRENCY 3 */
         EXPECT_STR(pGetCurrencyFormatEx(L"de-DE", 0, L"-1234.5", NULL, b, 64), L"-1.234,50 \x20ac");   /* INEGCURR 8 */
         EXPECT_STR(pGetCurrencyFormatEx(L"ja-JP", 0, L"-1234.5", NULL, b, 64), L"-\xffe5" L"1,235");        /* no fraction digits */

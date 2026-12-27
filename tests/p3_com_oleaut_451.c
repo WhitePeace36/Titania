@@ -1171,7 +1171,7 @@ static void test_round2_regressions(void)
         SysFreeString(out); out = NULL;
 
         v.vt = VT_NULL;
-        CHECK(VarFormatNumber(&v, 2, -1, 0, 0, 0, &out) == S_OK && out && out[0] == 0, "M5 VarFormatNumber(VT_NULL)");
+        CHECK(VarFormatNumber(&v, 2, -1, 0, 0, 0, &out) == S_OK && out == NULL, "M5 VarFormatNumber(VT_NULL)");
         SysFreeString(out); out = NULL;
 
         v.vt = VT_I4; v.lVal = 42;

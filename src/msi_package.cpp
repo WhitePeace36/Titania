@@ -817,7 +817,7 @@ struct Formatter {
                 }
                 int nest = 0; size_t j = i;
                 for (; j < s.size(); j++) {
-                    if (pkg_pass && s[j] == u'\\' && j + 1 < s.size() && j > i && s[j - 1] == u'[') { j++; continue; }
+                    if (s[j] == u'\\' && j + 1 < s.size() && j > i && s[j - 1] == u'[') { j++; continue; }
                     if (s[j] == u'[') nest++;
                     else if (s[j] == u']' && !--nest) break;
                 }

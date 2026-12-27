@@ -1463,11 +1463,17 @@ static WINAPI BOOL tt_GetProcessWorkingSetSize(HANDLE h, SIZE_T *mn, SIZE_T *mx)
 static WINAPI int tt_GetNumberFormatW(DWORD lcid, DWORD flags, const WCHAR *v, const NUMBERFMTW_ *f, WCHAR *out, int n)
 { return number_format(tt_nls_from_lcid(lcid), flags, v, f, out, n); }
 static WINAPI int tt_GetNumberFormatEx(const WCHAR *loc, DWORD flags, const WCHAR *v, const NUMBERFMTW_ *f, WCHAR *out, int n)
-{ return number_format(tt_nls_from_name(loc), flags, v, f, out, n); }
+{
+    if (loc && !tt_safe_cwcsnlen(loc, 100, nullptr)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    return number_format(tt_nls_from_name_any(loc), flags, v, f, out, n);
+}
 static WINAPI int tt_GetCurrencyFormatW(DWORD lcid, DWORD flags, const WCHAR *v, const CURRENCYFMTW_ *f, WCHAR *out, int n)
 { return currency_format(tt_nls_from_lcid(lcid), flags, v, f, out, n); }
 static WINAPI int tt_GetCurrencyFormatEx(const WCHAR *loc, DWORD flags, const WCHAR *v, const CURRENCYFMTW_ *f, WCHAR *out, int n)
-{ return currency_format(tt_nls_from_name(loc), flags, v, f, out, n); }
+{
+    if (loc && !tt_safe_cwcsnlen(loc, 100, nullptr)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    return currency_format(tt_nls_from_name_any(loc), flags, v, f, out, n);
+}
 /* the A forms: UTF-8 in and out (the ANSI page), separators in the format converted too */
 struct NUMBERFMTA_ { UINT NumDigits, LeadingZero, Grouping; char *lpDecimalSep, *lpThousandSep; UINT NegativeOrder; };
 struct CURRENCYFMTA_ { UINT NumDigits, LeadingZero, Grouping; char *lpDecimalSep, *lpThousandSep; UINT NegativeOrder, PositiveOrder; char *lpCurrencySymbol; };
