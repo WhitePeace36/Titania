@@ -384,8 +384,9 @@ int64_t pool_now_ns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &
 std::vector<tp_pool *> *live_pools;   /* private pools (pools_lock): the injector scans them and the default pool */
 tp_pool *default_pool_get(void)
 {
+    alignas(tp_pool) static unsigned char buf[sizeof(tp_pool)];
     static tp_pool *d = [] {
-        tp_pool *p = new tp_pool();
+        tp_pool *p = new (buf) tp_pool();
         p->is_default = true;   /* max: 512, as a new pool's */
         return p;
     }();
@@ -1288,7 +1289,12 @@ void timer_arm(timer_entry *t, int64_t due_ns, DWORD period, bool armed, int64_t
         if (queued) jobs_dropped(t->owner, queued);
         return;
     }
-    if (!timers) timers = new std::vector<timer_entry *>();
+    if (!timers) timers = new (std::nothrow) std::vector<timer_entry *>();
+    if (!timers) {
+        pthread_mutex_unlock(&t_lock);
+        if (queued) jobs_dropped(t->owner, queued);
+        return;
+    }
     int64_t old_root = timers->empty() ? INT64_MAX : (*timers)[0]->due_ns;
     t->due_ns = due_ns; t->period_ms = period; t->armed = true; t->is_set = true; t->due_ft = due_ft;
     /* absolute: converted again under t_lock, where timer_clock_set cannot miss it (a set between the caller's
@@ -1627,7 +1633,13 @@ bool wait_set(wait_state *w, bool arm, HANDLE h = nullptr, int64_t deadline = IN
         if (h) ch(h);
         return was;
     }
-    if (!waiters) waiters = new std::vector<waiter *>();
+    if (!waiters) waiters = new (std::nothrow) std::vector<waiter *>();
+    if (!waiters) {
+        waiter_fence_locked(waiter_remove_locked(w));
+        pthread_mutex_unlock(&wq_lock);
+        if (h) ch(h);
+        return was;
+    }
     waiter *t = w->wt, *fence = nullptr;
     if (t) {
         fence = waiter_remove_locked(w);   /* reuse w's existing waiter directly (now has n < WAITER_MAX) */
@@ -2379,7 +2391,8 @@ static DWORD io_bind(HANDLE h, io_binding b, uint64_t *id_out)
         tt::ScopedWrLock wl(io_lock);
         if (!io_port) io_port = tt_iocp_new_sink(io_sink, io_unbind);
         if (!io_port) return ERROR_NOT_ENOUGH_MEMORY;   /* the next bind tries again */
-        if (!io_bindings) io_bindings = new std::unordered_map<uint64_t, io_binding>();
+        if (!io_bindings) io_bindings = new (std::nothrow) std::unordered_map<uint64_t, io_binding>();
+        if (!io_bindings) return ERROR_NOT_ENOUGH_MEMORY;
         id = io_next_id++;
         (*io_bindings)[id] = b;   /* before the bind: a completion may come at once */
     }
@@ -2900,7 +2913,8 @@ static WINAPI NTSTATUS tt_TpAllocIoCompletion(tp_io **out, HANDLE h, TP_NATIVE_I
     if (!out || !tt_mem_writable(out, sizeof(*out))) return STATUS_INVALID_PARAMETER;
     DWORD err;
     tp_io *io = io_alloc(h, (void *)cb, true, ctx, env, &err);
-    if (!io) return err == ERROR_INVALID_HANDLE ? STATUS_INVALID_HANDLE : STATUS_INVALID_PARAMETER;   /* io_bind's two errors */
+    if (!io) return err == ERROR_INVALID_HANDLE ? STATUS_INVALID_HANDLE
+                  : err == ERROR_NOT_ENOUGH_MEMORY ? STATUS_NO_MEMORY : STATUS_INVALID_PARAMETER;
     *out = io;
     return 0;
 }
@@ -2979,14 +2993,15 @@ TT_EXPORTS("ntdll", threadpool_ntdll,
  * flag was ignored, callbacks written without a lock ran on several threads at once) */
 static tp_pool *timer_thread_pool(void)
 {
+    alignas(tp_pool) static unsigned char buf[sizeof(tp_pool)];
     static tp_pool *d = [] {
-        tp_pool *p = new tp_pool();
+        tp_pool *p = new (buf) tp_pool();
         p->is_default = true;   /* never freed, keeps its thread */
         p->max = 1;
         tp_reg(p, TP_KIND_POOL);
         tt::ScopedLock l(pools_lock);
-        if (!live_pools) live_pools = new std::vector<tp_pool *>();
-        live_pools->push_back(p);
+        if (!live_pools) live_pools = new (std::nothrow) std::vector<tp_pool *>();
+        if (live_pools) live_pools->push_back(p);
         return p;
     }();
     return d;

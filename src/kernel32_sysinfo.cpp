@@ -13,6 +13,8 @@
 #include "nt_hook_call.h"
 #include "thread_times.h"
 #include <limits.h>
+#include <memory>
+#include <new>
 #include <sys/auxv.h>
 
 /* ------------------------------------------------------------------ system information */
@@ -458,22 +460,26 @@ void tt_affinity_snapshot(void)   /* main(), single-threaded, once the process a
 {
     if (sched_getaffinity(0, sizeof startup_aff, &startup_aff) || !CPU_COUNT(&startup_aff)) return;
     __atomic_store_n(&startup_aff_ok, 1, __ATOMIC_RELEASE);
-    __atomic_store_n(&topo_cur, topo_build(), __ATOMIC_RELEASE);   /* a topology from before (environment setup) is left alone */
+    if (topo *nt = topo_build()) __atomic_store_n(&topo_cur, nt, __ATOMIC_RELEASE);   /* a topology from before (environment setup) is left alone */
 }
 const cpu_set_t *tt_startup_affinity(void) { return __atomic_load_n(&startup_aff_ok, __ATOMIC_ACQUIRE) ? &startup_aff : nullptr; }
 static const topo &get_topo(void)
 {
     if (topo *t = __atomic_load_n(&topo_cur, __ATOMIC_ACQUIRE)) return *t;
-    topo *nt = topo_build(), *expected = NULL;
+    topo *nt = topo_build();
+    if (!nt) { static const topo empty_topo; return empty_topo; }
+    topo *expected = NULL;
     if (!__atomic_compare_exchange_n(&topo_cur, &expected, nt, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { delete nt; return *expected; }
     return *nt;
 }
-static int topo_count(void) { return get_topo().n; }
+static int topo_count(void) { int n = get_topo().n; return n > 0 ? n : 1; }
 static const std::vector<uint64_t> &get_nodes(void)
 {
     topo &t = const_cast<topo &>(get_topo());
     if (auto *v = __atomic_load_n(&t.nodes, __ATOMIC_ACQUIRE)) return *v;
-    std::vector<uint64_t> *nv = new std::vector<uint64_t>(tt_topo_nodes(tt_fp::host_path(""), t.ids)), *expected = NULL;
+    std::vector<uint64_t> *nv = new (std::nothrow) std::vector<uint64_t>(tt_topo_nodes(tt_fp::host_path(""), t.ids));
+    if (!nv) { static const std::vector<uint64_t> empty_nodes; return empty_nodes; }
+    std::vector<uint64_t> *expected = NULL;
     if (!__atomic_compare_exchange_n(&t.nodes, &expected, nv, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { delete nv; return *expected; }
     return *nv;
 }
@@ -485,8 +491,10 @@ static const tt_cpu_topo &get_topo_full(void)
 {
     topo &t = const_cast<topo &>(get_topo());
     if (tt_cpu_topo *f = __atomic_load_n(&t.full, __ATOMIC_ACQUIRE)) return *f;
-    tt_cpu_topo *nf = tt_cpu_topo_read(tt_fp::host_path(""), t.ids), *expected = NULL;
+    tt_cpu_topo *nf = tt_cpu_topo_read(tt_fp::host_path(""), t.ids);
+    if (!nf) { static const tt_cpu_topo empty_full; return empty_full; }
     nf->nodes = get_nodes();
+    tt_cpu_topo *expected = NULL;
     if (!__atomic_compare_exchange_n(&t.full, &expected, nf, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { delete nf; return *expected; }
     return *nf;
 }
@@ -494,8 +502,8 @@ static const tt_cpu_topo &get_topo_full(void)
  * NUMA_NO_PREFERRED_NODE */
 bool tt_numa_node_ok(DWORD node) { return node == 0xFFFFFFFF || node < get_nodes().size(); }
 /* the same nodes for the GetNuma* queries and SystemNumaProcessorMap (bug: they knew one node, the records several) */
-ULONG tt_numa_highest(void) { return (ULONG)get_nodes().size() - 1; }
-ULONGLONG tt_numa_mask(ULONG node) { return get_nodes()[node]; }   /* node <= tt_numa_highest() */
+ULONG tt_numa_highest(void) { size_t n = get_nodes().size(); return n ? (ULONG)(n - 1) : 0; }
+ULONGLONG tt_numa_mask(ULONG node) { const auto &ns = get_nodes(); return node < ns.size() ? ns[node] : 1; }   /* node <= tt_numa_highest() */
 /* a node's free memory; of the only one what GlobalMemoryStatusEx calls available */
 ULONGLONG tt_numa_avail(ULONG node)
 {
@@ -525,23 +533,32 @@ unsigned tt_topo_cache_kb(int level)
 extern "C" { BYTE tt_cpu_index[4096]; }
 static topo *topo_build(void)
 {
-    topo *nt = new topo();
+    topo *nt = new (std::nothrow) topo();
+    if (!nt) return nullptr;
     char buf[1024];
     std::vector<int> ids;
     if (tt_topo_str(tt_fp::host_path("/sys/devices/system/cpu/online"), buf, sizeof buf)) ids = tt_parse_cpulist(buf);
     if (ids.empty()) for (int i = 0; i < get_nprocs(); i++) ids.push_back(i);
+    if (ids.empty()) ids.push_back(0);
     {
         cpu_set_t aff; const cpu_set_t *a = tt_startup_affinity();
         if (!a && !sched_getaffinity(0, sizeof aff, &aff)) a = &aff;
-        if (a) { std::vector<int> k; for (int c : ids) if (c < CPU_SETSIZE && CPU_ISSET(c, a)) k.push_back(c); if (!k.empty()) ids.swap(k); }
+        if (a) { std::vector<int> k; for (int c : ids) if (c >= 0 && c < CPU_SETSIZE && CPU_ISSET(c, a)) k.push_back(c); if (!k.empty()) ids.swap(k); }
     }
     if (ids.size() > 8 * sizeof(ULONG_PTR)) ids.resize(8 * sizeof(ULONG_PTR));
     nt->n = (int)ids.size();
     nt->ids = ids;
-    BYTE index[sizeof tt_cpu_index];
-    for (size_t c = 0; c < sizeof index; c++) index[c] = (BYTE)(c % ids.size());
-    for (size_t i = 0; i < ids.size(); i++) if (ids[i] < (int)sizeof index) index[ids[i]] = (BYTE)i;
-    memcpy(tt_cpu_index, index, sizeof index);
+    if (std::unique_ptr<BYTE[]> index{ new (std::nothrow) BYTE[sizeof tt_cpu_index] }) {
+        for (size_t c = 0; c < sizeof tt_cpu_index; c++) index[c] = (BYTE)(c % ids.size());
+        for (size_t i = 0; i < ids.size(); i++) if (ids[i] >= 0 && ids[i] < (int)sizeof tt_cpu_index) index[ids[i]] = (BYTE)i;
+        memcpy(tt_cpu_index, index.get(), sizeof tt_cpu_index);
+    } else {
+        for (size_t c = 0; c < sizeof tt_cpu_index; c++) {
+            BYTE v = (BYTE)(c % ids.size());
+            for (size_t i = 0; i < ids.size(); i++) if (ids[i] == (int)c) { v = (BYTE)i; break; }
+            __atomic_store_n(&tt_cpu_index[c], v, __ATOMIC_RELAXED);
+        }
+    }
     return nt;
 }
 /* SYSTEM_LOGICAL_PROCESSOR_INFORMATION: { ULONG_PTR mask; DWORD relationship; union (16 bytes, 8-aligned) } */

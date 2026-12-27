@@ -43,6 +43,8 @@ extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD ac
 #include "thread_times.h"
 #include "nt_internal.h"
 #include "util/dos_wild.h"
+#include "util/try_alloc.h"
+#include <memory>
 #include "seh_diag.h"
 #include "util/sa_copy.h"
 #include "util/share_map.h"
@@ -1316,7 +1318,7 @@ static NTSTATUS_ query_attributes_by_name(OBJECT_ATTRIBUTES_ *oa, void *info, UL
     if ((!istarts(path, "\\\\") || is_verbatim_local) && !tt_path_device(w8, dev)) {
         extern DWORD tt_ads_resolve_unix_ex(const char *wpath, char *sbo_buf, size_t sbo_cap, char **out_unix,
                                             char **out_base_unix, bool *is_ads, struct stat *out_st, int *out_state);
-        char u_sbo[PATH_MAX], *up = nullptr;
+        char u_sbo[1024], *up = nullptr;
         struct stat sb;
         int res_state = 0;
         if (DWORD aerr = tt_ads_resolve_unix_ex(w8, u_sbo, sizeof u_sbo, &up, nullptr, nullptr, &sb, &res_state)) {
@@ -1402,7 +1404,7 @@ static WINAPI NTSTATUS_ tt_NtQueryInformationByName(OBJECT_ATTRIBUTES_ *oa, IOSB
     if ((!istarts(path, "\\\\") || is_verbatim_local) && !tt_path_device(w8, dev)) {
         extern DWORD tt_ads_resolve_unix_ex(const char *wpath, char *sbo_buf, size_t sbo_cap, char **out_unix,
                                             char **out_base_unix, bool *is_ads, struct stat *out_st, int *out_state);
-        char u_sbo[PATH_MAX], *up = nullptr;
+        char u_sbo[1024], *up = nullptr;
         struct stat sb;
         int res_state = 0;
         if (DWORD aerr = tt_ads_resolve_unix_ex(w8, u_sbo, sizeof u_sbo, &up, nullptr, nullptr, &sb, &res_state)) {
@@ -1522,21 +1524,20 @@ static WINAPI NTSTATUS_ tt_NtDeleteFile(OBJECT_ATTRIBUTES_ *oa)
         return ST_CANNOT_DELETE;
     }
     bool is_dir = S_ISDIR(sb.st_mode);
-    std::string del_target;
+    tt::Malloc<char> resolved(S_ISLNK(sb.st_mode) ? realpath(up, nullptr) : nullptr);
     const char *del_path = up;
     if (S_ISLNK(sb.st_mode)) {
         /* Win11 NtDeleteFile opens without FILE_OPEN_REPARSE_POINT: when the link resolves to an existing target,
          * delete the target rather than the symlink itself (ntdll:file:7263). */
-        char resolved[PATH_MAX];
+        if (!resolved && errno == ENOMEM) { free(up); return ST_NO_MEMORY; }
         struct stat tgt;
-        if (realpath(up, resolved) && !lstat(resolved, &tgt)) {
-            if (!resolved[0] || (resolved[0] == '/' && !resolved[1]) || tt_drive_root_path(resolved) ||
-                (!S_ISDIR(tgt.st_mode) && (tt_file_attributes(&tgt, resolved) & 1 /* FILE_ATTRIBUTE_READONLY */))) {
+        if (resolved && !lstat(resolved.get(), &tgt)) {
+            if (!resolved[0] || (resolved[0] == '/' && !resolved[1]) || tt_drive_root_path(resolved.get()) ||
+                (!S_ISDIR(tgt.st_mode) && (tt_file_attributes(&tgt, resolved.get()) & 1 /* FILE_ATTRIBUTE_READONLY */))) {
                 free(up);
                 return ST_CANNOT_DELETE;
             }
-            del_target = resolved;
-            del_path = del_target.c_str();
+            del_path = resolved.get();
             is_dir = S_ISDIR(tgt.st_mode);
             sb = tgt;
         } else {
@@ -8545,17 +8546,23 @@ static WINAPI NTSTATUS_ tt_NtQueryMultipleValueKey(HANDLE k, KEY_VALUE_ENTRY_ *l
     if (NTSTATUS_ st = key_ref(k)) return st;
     if (!len) return ST_INVALID_PARAMETER;
     if (count && !list) return ST_INVALID_PARAMETER;
-    if (count > 65536u) return (NTSTATUS_)0xC000009A;   /* STATUS_INSUFFICIENT_RESOURCES */
-    std::vector<std::u16string> names(count);
+    size_t nbytes = 0, rbytes = 0;
+    if (count && (tt::mul_overflow((size_t)count, sizeof(std::u16string), &nbytes) ||
+                  tt::mul_overflow((size_t)count, sizeof(DWORD) + sizeof(std::vector<uint8_t>), &rbytes) ||
+                  !tt::try_alloc_probe(nbytes) || !tt::try_alloc_probe(rbytes)))
+        return ST_NO_MEMORY;
+    std::vector<std::u16string> names;
+    names.resize(count);
     for (ULONG i = 0; i < count; i++) {
         UNICODE_STRING *vn = NULL;
-        memcpy(&vn, &list[i].ValueName, sizeof vn);
+        if (!tt_peek_copy(&vn, &list[i].ValueName, sizeof vn)) return ST_ACCESS_VIOLATION;
         if (vn && !tt_probe_unicode_string(vn, names[i], &pst)) return (NTSTATUS_)pst;
         tt_reg_counted_name(&names[i]);
     }
     extern LONG tt_reg_query_values(HANDLE h, const std::vector<std::u16string> &names, std::vector<DWORD> *types, std::vector<std::vector<uint8_t>> *data);
     std::vector<DWORD> types;
     std::vector<std::vector<uint8_t>> data;
+    if (count) { types.reserve(count); data.reserve(count); }
     if (LONG e = tt_reg_query_values(k, names, &types, &data)) return reg_status(e);
     uint64_t total = 0, written = 0;
     bool overflow = false;
@@ -9472,7 +9479,7 @@ static bool md5_resume(md5_resume_state *st)
         [[fallthrough]];
 
     case MD5_PH_UPD_DATA: {
-        uint8_t chunk[4096];
+        uint8_t chunk[2048];
         while (st->len) {
             uint32_t take = st->len < sizeof chunk ? st->len : (uint32_t)sizeof chunk;
             bool ok = md5_copy_user(chunk, st->data, take, false, &done, &st->flt);
@@ -9563,7 +9570,7 @@ extern "C" __attribute__((used)) WINAPI md5_resume_state *tt_md5_update_inner(vo
         return &md5_pending_state;
     }
     if (!len) return nullptr;
-    uint8_t chunk[4096];
+    uint8_t chunk[2048];
     while (len) {
         uint32_t take = len < sizeof chunk ? len : (uint32_t)sizeof chunk;
         bool ok = md5_copy_user(chunk, data, take, false, &done, &flt);
@@ -9790,7 +9797,7 @@ static size_t pp_round(size_t n) { constexpr size_t a = sizeof(void *); return (
 
 struct pp_ustr_snap {
     UNICODE_STRING u = {};
-    std::vector<WCHAR> data;
+    std::unique_ptr<WCHAR[]> data;
 };
 
 static bool pp_snap_ustr(const UNICODE_STRING *src, pp_ustr_snap &out, NTSTATUS_ *pst)
@@ -9803,10 +9810,12 @@ static bool pp_snap_ustr(const UNICODE_STRING *src, pp_ustr_snap &out, NTSTATUS_
     if (!out.u.Buffer) { *pst = ST_INVALID_PARAMETER; return false; }
     USHORT clen = out.u.Length > 0xFFFCu ? 0xFFFCu : out.u.Length;
     if (!tt_probe_read_range(out.u.Buffer, clen, &st)) { *pst = (NTSTATUS_)st; return false; }
-    out.data.resize((clen + 1u) / sizeof(WCHAR) + 1u, 0);
-    memcpy(out.data.data(), out.u.Buffer, clen);
+    size_t wcnt = (clen + 1u) / sizeof(WCHAR) + 1u;
+    out.data.reset(new (std::nothrow) WCHAR[wcnt]());
+    if (!out.data) { *pst = ST_NO_MEMORY; return false; }
+    if (!tt_peek_copy(out.data.get(), out.u.Buffer, clen)) { *pst = ST_ACCESS_VIOLATION; return false; }
     out.u.Length = clen;
-    out.u.Buffer = out.data.data();
+    out.u.Buffer = out.data.get();
     return true;
 }
 
@@ -9834,24 +9843,28 @@ static void pp_append_ustr(uint8_t **cursor, const UNICODE_STRING &src, UNICODE_
 }
 
 /* Probe and snapshot a double-NUL-terminated UTF-16 environment block in one pass (no TOCTOU / host fault). */
-static bool pp_snap_env(const WCHAR *env, std::vector<WCHAR> &out, NTSTATUS_ *pst)
+[[gnu::noinline]] static bool pp_snap_env(const WCHAR *env, tt::TryBuf &out, NTSTATUS_ *pst)
 {
-    out.clear();
-    constexpr size_t MAX_ENV_CHARS = 4u * 1024u * 1024u;
     const WCHAR *p = env;
+    WCHAR chunk[256];
     for (;;) {
-        size_t left = MAX_ENV_CHARS - out.size();
-        if (left == 0) { *pst = (NTSTATUS_)0xC0000017u; return false; }
         size_t n = 0;
-        if (!tt_safe_cwcsnlen(p, left, &n)) { *pst = ST_ACCESS_VIOLATION; return false; }
+        if (!tt_safe_cwcsnlen(p, SIZE_MAX / sizeof(WCHAR), &n)) { *pst = ST_ACCESS_VIOLATION; return false; }
         if (n == 0) break;
-        size_t old = out.size();
-        out.resize(old + n + 1);
-        memcpy(out.data() + old, p, n * sizeof(WCHAR));
-        out[old + n] = 0;
+        size_t off = 0;
+        while (off < n) {
+            size_t take = n - off;
+            if (take > 256) take = 256;
+            if (!tt_peek_copy(chunk, p + off, take * sizeof(WCHAR))) { *pst = ST_ACCESS_VIOLATION; return false; }
+            if (!out.append(chunk, take * sizeof(WCHAR))) { *pst = ST_NO_MEMORY; return false; }
+            off += take;
+        }
+        WCHAR nul = 0;
+        if (!out.append(&nul, sizeof nul)) { *pst = ST_NO_MEMORY; return false; }
         p += n + 1;
     }
-    out.push_back(0);
+    WCHAR nul = 0;
+    if (!out.append(&nul, sizeof nul)) { *pst = ST_NO_MEMORY; return false; }
     return true;
 }
 
@@ -9916,11 +9929,13 @@ static WINAPI NTSTATUS_ tt_RtlCreateProcessParametersEx(
         }
         if (raw_cd.Length && raw_cd.Buffer && tt_mem_readable(raw_cd.Buffer, raw_cd.Length)) {
             USHORT clen = raw_cd.Length > 0xFFFCu ? 0xFFFCu : raw_cd.Length;
-            s_curdir_peb.data.resize((clen + 1u) / sizeof(WCHAR) + 1u, 0);
-            memcpy(s_curdir_peb.data.data(), raw_cd.Buffer, clen);
-            curdir_src = raw_cd;
-            curdir_src.Length = clen;
-            curdir_src.Buffer = s_curdir_peb.data.data();
+            size_t wcnt = (clen + 1u) / sizeof(WCHAR) + 1u;
+            s_curdir_peb.data.reset(new (std::nothrow) WCHAR[wcnt]());
+            if (s_curdir_peb.data && tt_peek_copy(s_curdir_peb.data.get(), raw_cd.Buffer, clen)) {
+                curdir_src = raw_cd;
+                curdir_src.Length = clen;
+                curdir_src.Buffer = s_curdir_peb.data.get();
+            }
         }
     } else {
         KeepLastError keep;
@@ -9970,12 +9985,12 @@ static WINAPI NTSTATUS_ tt_RtlCreateProcessParametersEx(
             if (free_env) free_env(env_owned);
         }
     };
-    std::vector<WCHAR> env_snap;
+    tt::TryBuf env_snap;
     if (env_src && !pp_snap_env(env_src, env_snap, &st)) {
         cleanup_tmp();
         return st;
     }
-    size_t env_bytes = env_snap.size() * sizeof(WCHAR);
+    size_t env_bytes = env_snap.size();
 
     size_t size = sizeof(TT_RTL_USER_PROCESS_PARAMETERS)
         + pp_round(u_curdir.MaximumLength)
@@ -10017,7 +10032,7 @@ static WINAPI NTSTATUS_ tt_RtlCreateProcessParametersEx(
     pp_append_ustr(&cursor, u_desktop, &params->DesktopInfo);
     pp_append_ustr(&cursor, u_shell,   &params->ShellInfo);
     pp_append_ustr(&cursor, u_runtime, &params->RuntimeData);
-    if (!env_snap.empty()) {
+    if (env_snap.size()) {
         params->Environment = cursor;
         memcpy(cursor, env_snap.data(), env_bytes);
     }

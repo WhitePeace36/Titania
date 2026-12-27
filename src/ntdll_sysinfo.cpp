@@ -320,9 +320,9 @@ ULONG kmod_checksum(const char *sysroot_path)
     int n = snprintf(rel, sizeof rel, "drive_c/windows/%s", sysroot_path + 12);
     if (n <= 0 || n >= (int)sizeof rel) return 0;
     for (int i = 0; i < n; i++) if (rel[i] == '\\') rel[i] = '/';
-    char upath[4096];
-    if (!*tt_prefix_path(upath, sizeof upath, nullptr, rel)) return 0;
-    int fd = tt_open_regular_ro(upath);
+    tt::Malloc<char> upath((char *)malloc(4096));
+    if (!upath || !*tt_prefix_path(upath.get(), 4096, nullptr, rel)) return 0;
+    int fd = tt_open_regular_ro(upath.get());
     if (fd < 0) return 0;
     uint8_t hdr[0x400];
     ssize_t r;

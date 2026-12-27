@@ -1571,29 +1571,29 @@ static WINAPI BOOL tt_CharToOemBuffA(LPCSTR s, LPSTR d, DWORD n) { return oem_co
 static WINAPI BOOL tt_CharToOemA(LPCSTR s, LPSTR d)
 {
     size_t len = 0;
-    if (!s || !tt_safe_cstrnlen(s, 0x1000000, &len)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    return oem_conv(s, d, (DWORD)len + 1, true, false);
+    if (!s || !tt_safe_cstrnlen(s, SIZE_MAX, &len) || len >= UINT32_MAX) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return oem_conv(s, d, (DWORD)(len + 1), true, false);
 }
 static WINAPI BOOL tt_CharToOemBuffW(LPCWSTR s, LPSTR d, DWORD n) { return oem_conv(s, d, n, true, true); }
 static WINAPI BOOL tt_CharToOemW(LPCWSTR s, LPSTR d)
 {
     size_t len = 0;
-    if (!s || !tt_safe_cwcsnlen(s, 0x1000000, &len)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    return oem_conv(s, d, (DWORD)len + 1, true, true);
+    if (!s || !tt_safe_cwcsnlen(s, SIZE_MAX / sizeof(WCHAR), &len) || len >= UINT32_MAX) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return oem_conv(s, d, (DWORD)(len + 1), true, true);
 }
 static WINAPI BOOL tt_OemToCharBuffA(LPCSTR s, LPSTR d, DWORD n) { return oem_conv(s, d, n, false, false); }
 static WINAPI BOOL tt_OemToCharA(LPCSTR s, LPSTR d)
 {
     size_t len = 0;
-    if (!s || !tt_safe_cstrnlen(s, 0x1000000, &len)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    return oem_conv(s, d, (DWORD)len + 1, false, false);
+    if (!s || !tt_safe_cstrnlen(s, SIZE_MAX, &len) || len >= UINT32_MAX) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return oem_conv(s, d, (DWORD)(len + 1), false, false);
 }
 static WINAPI BOOL tt_OemToCharBuffW(LPCSTR s, LPWSTR d, DWORD n) { return oem_conv(s, d, n, false, true); }
 static WINAPI BOOL tt_OemToCharW(LPCSTR s, LPWSTR d)
 {
     size_t len = 0;
-    if (!s || !tt_safe_cstrnlen(s, 0x1000000, &len)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    return oem_conv(s, d, (DWORD)len + 1, false, true);
+    if (!s || !tt_safe_cstrnlen(s, SIZE_MAX, &len) || len >= UINT32_MAX) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return oem_conv(s, d, (DWORD)(len + 1), false, true);
 }
 
 TT_EXPORTS("user32", codepage_user32, TT_X(CharNextA), TT_X(CharPrevA), TT_X(CharNextExA), TT_X(CharPrevExA),

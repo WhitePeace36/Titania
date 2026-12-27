@@ -216,7 +216,7 @@ static void fl_wait_other(tt_flocks *l, tt_object *o, fl_kwait &w, struct flock 
             uint32_t g = __atomic_load_n(&l->wait_gen, __ATOMIC_SEQ_CST);
             fl_unlock(l);
             char p[48]; snprintf(p, sizeof p, "/proc/self/fd/%d", o->u.file.fd);
-            fd = open(p, O_RDONLY | O_CLOEXEC | O_NOCTTY);
+            do fd = open(p, O_RDONLY | O_CLOEXEC | O_NOCTTY); while (fd < 0 && errno == EINTR);
             fl_lock(l);
             if (g != __atomic_load_n(&l->wait_gen, __ATOMIC_SEQ_CST)) { if (fd >= 0) close(fd); return; }
         }
@@ -364,7 +364,11 @@ static bool fill_small(int fd, const struct stat &st, size_t size)
 {
     struct statfs sf;
     if (st.st_blksize <= 4096 || size >= (size_t)st.st_blksize || fstatfs(fd, &sf) || sf.f_type != TMPFS_MAGIC) return false;
-    if (st.st_size < (off_t)size && ftruncate(fd, (off_t)size)) return false;
+    if (st.st_size < (off_t)size) {
+        int tr;
+        do tr = ftruncate(fd, (off_t)size); while (tr < 0 && errno == EINTR);
+        if (tr) return false;
+    }
     void *p = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (p == MAP_FAILED) return false;
     madvise(p, size, MADV_NOHUGEPAGE);   /* (kernels before about 6.11 look at this only, not at the size of the mapping) */
@@ -468,7 +472,7 @@ static void hint_init_once(void)   /* called outside flocks_m via pthread_once *
     }
     hint_fd = fd;
     char pfd[48]; snprintf(pfd, sizeof pfd, "/proc/self/fd/%d", fd);
-    hint_sweep_fd = open(pfd, O_RDWR | O_CLOEXEC);
+    do hint_sweep_fd = open(pfd, O_RDWR | O_CLOEXEC); while (hint_sweep_fd < 0 && errno == EINTR);
     __atomic_store_n(&hint_page, (volatile uint32_t *)p, __ATOMIC_RELEASE);
     __atomic_store_n(&flocks_any, (const volatile uint32_t *)p, __ATOMIC_RELEASE);
 }
@@ -1034,8 +1038,9 @@ static BOOL lock_range(HANDLE h, uint64_t off, uint64_t len, bool excl, bool wai
             /* Open the private OFD outside flocks_map_m (which is a tt_nosuspend lock) */
             pthread_mutex_unlock(&flocks_map_m);
             char p[48]; snprintf(p, sizeof p, "/proc/self/fd/%d", o->u.file.fd);
-            int kfd = open(p, O_RDWR | O_CLOEXEC | O_NOCTTY);
-            if (kfd < 0) kfd = open(p, O_RDONLY | O_CLOEXEC | O_NOCTTY);
+            int kfd;
+            do kfd = open(p, O_RDWR | O_CLOEXEC | O_NOCTTY); while (kfd < 0 && errno == EINTR);
+            if (kfd < 0) do kfd = open(p, O_RDONLY | O_CLOEXEC | O_NOCTTY); while (kfd < 0 && errno == EINTR);
             pthread_mutex_lock(&flocks_map_m);
             l = o->u.file.locks;
             if (!l) {

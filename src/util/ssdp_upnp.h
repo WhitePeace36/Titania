@@ -11,6 +11,7 @@
 #include "titania.h"
 #include "ascii.h"
 #include "poll_eintr.h"
+#include "try_alloc.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -341,7 +342,7 @@ static inline void tt_ssdp_msearch(const std::vector<std::string> &targets, int 
 
     int cap_ms = timeout_ms < 20 ? 20 : (timeout_ms > 1500 ? 1500 : timeout_ms);
     int64_t deadline = tt_upnp_mono_ms() + cap_ms;
-    char buf[4096];
+    char buf[2048];
     while (hits.size() < 64) {
         int64_t rem = deadline - tt_upnp_mono_ms();
         if (rem <= 0) break;
@@ -404,7 +405,7 @@ static inline bool tt_upnp_http_exchange(const tt_upnp_url &url, const char *met
 
     int cr = connect(fd, (const sockaddr *)&sa, sizeof sa);
     if (cr < 0) {
-        if (errno != EINPROGRESS) { close(fd); return false; }
+        if (errno != EINPROGRESS && errno != EINTR) { close(fd); return false; }
         int64_t rem = deadline - tt_upnp_mono_ms();
         if (rem <= 0) { close(fd); return false; }
         pollfd pfd{ fd, POLLOUT, 0 };
@@ -440,10 +441,9 @@ static inline bool tt_upnp_http_exchange(const tt_upnp_url &url, const char *met
         return false;
     }
 
-    constexpr size_t MAX_RESP = 262144;
-    std::string raw;
-    char buf[4096];
-    while (raw.size() < MAX_RESP) {
+    tt::TryBuf raw;
+    char buf[2048];
+    for (;;) {
         int64_t rem = deadline - tt_upnp_mono_ms();
         if (rem <= 0) break;
         pollfd pfd{ fd, POLLIN, 0 };
@@ -451,9 +451,7 @@ static inline bool tt_upnp_http_exchange(const tt_upnp_url &url, const char *met
         if (pr <= 0) break;
         ssize_t n = recv(fd, buf, sizeof buf, MSG_DONTWAIT);
         if (n > 0) {
-            size_t take = (size_t)n;
-            if (raw.size() + take > MAX_RESP) take = MAX_RESP - raw.size();
-            raw.append(buf, take);
+            if (!raw.append(buf, (size_t)n)) { close(fd); return false; }
             continue;
         }
         if (n == 0) break;
@@ -462,15 +460,16 @@ static inline bool tt_upnp_http_exchange(const tt_upnp_url &url, const char *met
     }
     close(fd);
 
-    size_t hdr_end = raw.find("\r\n\r\n");
+    std::string_view raw_sv(raw.data() ? raw.data() : "", raw.size());
+    size_t hdr_end = raw_sv.find("\r\n\r\n");
     size_t sep_len = 4;
-    if (hdr_end == std::string::npos) {
-        hdr_end = raw.find("\n\n");
+    if (hdr_end == std::string_view::npos) {
+        hdr_end = raw_sv.find("\n\n");
         sep_len = 2;
     }
-    if (hdr_end == std::string::npos) return false;
+    if (hdr_end == std::string_view::npos) return false;
 
-    std::string_view hdrs(raw.data(), hdr_end);
+    std::string_view hdrs = raw_sv.substr(0, hdr_end);
     size_t fl_end = hdrs.find('\n');
     std::string_view fl = (fl_end == std::string_view::npos) ? hdrs : hdrs.substr(0, fl_end);
     size_t sp = fl.find(' ');
@@ -478,7 +477,7 @@ static inline bool tt_upnp_http_exchange(const tt_upnp_url &url, const char *met
     http_status = atoi(std::string(tt_upnp_trim(fl.substr(sp + 1))).c_str());
     if (http_status < 100 || http_status > 599) return false;
 
-    std::string_view body(raw.data() + hdr_end + sep_len, raw.size() - hdr_end - sep_len);
+    std::string_view body = raw_sv.substr(hdr_end + sep_len);
     bool chunked = false;
     for (size_t p = (fl_end == std::string_view::npos) ? hdrs.size() : fl_end + 1; p < hdrs.size(); ) {
         size_t nl = hdrs.find('\n', p);
@@ -491,8 +490,9 @@ static inline bool tt_upnp_http_exchange(const tt_upnp_url &url, const char *met
         }
     }
     if (chunked) {
+        tt::TryBuf dec;
         size_t off = 0;
-        while (off < body.size() && resp_body.size() < MAX_RESP) {
+        while (off < body.size()) {
             size_t nl = body.find('\n', off);
             if (nl == std::string_view::npos) break;
             std::string_view sz_s = tt_upnp_trim(body.substr(off, nl - off));
@@ -502,13 +502,17 @@ static inline bool tt_upnp_http_exchange(const tt_upnp_url &url, const char *met
             off = nl + 1;
             if (csz == 0) break;
             if (csz > body.size() - off) csz = body.size() - off;
-            if (resp_body.size() + csz > MAX_RESP) csz = MAX_RESP - resp_body.size();
-            resp_body.append(body.data() + off, csz);
+            if (!dec.append(body.data() + off, csz)) return false;
             off += csz;
             if (off < body.size() && body[off] == '\r') off++;
             if (off < body.size() && body[off] == '\n') off++;
         }
-    } else {
+        if (dec.size()) {
+            if (!tt::try_alloc_probe(dec.size() + 1)) return false;
+            resp_body.assign(dec.data(), dec.size());
+        }
+    } else if (!body.empty()) {
+        if (!tt::try_alloc_probe(body.size() + 1)) return false;
         resp_body.assign(body.data(), body.size());
     }
     return true;

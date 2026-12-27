@@ -17079,3 +17079,19 @@ src/ntdll_rtl_ext.cpp                ^test_h20_s1_core_b_1440\b
 src/registry.cpp                     ^test_h20_s1_core_b_1440\b
 src/kernelbase_nls_ext.cpp           ^test_h20_s1_core_b_1440\b
 tests/test_h20_s1_core_b_1440.c      ^test_h20_s1_core_b_1440\b
+# Bug Hunt 20 Slice 1 Batch C (H20-S1-12/14/15/16/19/20/24/39/40/41/42/43/45)
+src/ntdll.cpp                        ^test_h20_s1_core_c_1440\b
+src/kernel32_sysinfo.cpp             ^test_h20_s1_core_c_1440\b
+src/util/cpu_topo.h                  ^test_h20_s1_core_c_1440\b
+src/util/ssdp_upnp.h                 ^test_h20_s1_core_c_1440\b
+src/ntdll_propset.cpp                ^test_h20_s1_core_c_1440\b
+src/ntdll_sysinfo.cpp                ^test_h20_s1_core_c_1440\b
+src/codepage.cpp                     ^test_h20_s1_core_c_1440\b
+src/kernel32.cpp                     ^test_h20_s1_core_c_1440\b
+src/file_lock.cpp                    ^test_h20_s1_core_c_1440\b
+src/crt_locale.cpp                   ^test_h20_s1_core_c_1440\b
+src/threadpool.cpp                   ^test_h20_s1_core_c_1440\b
+src/anticheat.cpp                    ^test_h20_s1_core_c_1440\b
+src/actctx.cpp                       ^test_h20_s1_core_c_1440\b
+src/util/steam_input_filter.h        ^test_h20_s1_core_c_1440\b
+tests/test_h20_s1_core_c_1440.c      ^test_h20_s1_core_c_1440\b

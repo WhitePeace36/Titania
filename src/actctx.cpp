@@ -37,6 +37,7 @@
 #include "util/guid_hash.h"
 #include "util/rwlock.h"
 #include "util/pe_view.h"
+#include "util/try_alloc.h"
 #include "util/fd_io.h"
 #include "util/file_sources.h"
 #include "util/guest_copy.h"
@@ -125,8 +126,7 @@ struct act_frame { actctx *ctx; ULONG_PTR cookie; RTL_ACTCTX_FRAME_ rtl; RTL_ACT
 #define ACTCTX_MAGIC 0x58544341u   /* "ACTX" */
 /* one per thread (act_own), and one per fiber CreateFiber made, as on Windows: act_cur is the running fiber's, NULL
  * for the thread's own (bug: a fiber's activations stayed active in the fiber switched to) */
-#define ACT_FRAMES_MAX (1 << 20)   /* Windows: unbounded (recorded up to 20000, sweep439 many.*); a cap keeps a loop that never deactivates from eating the heap */
-struct act_state { act_frame *stack; int depth, cap; ACTCTX_STACK_ teb; };   /* stack: allocated by the first activation, which few threads and fibers make; grows */
+struct act_state { act_frame *stack; int depth, cap; ACTCTX_STACK_ teb; };   /* stack: allocated by the first activation, which few threads and fibers make; grows dynamically */
 static __thread act_state act_own, *act_cur, *act_thread_heap;
 static inline act_state &act(void) { return act_cur ? *act_cur : act_own; }
 #define act_stack (act().stack)
@@ -152,8 +152,17 @@ static ULONG_PTR act_push(actctx *c)
 {
     act_state &s = act();
     if (s.depth == s.cap) {
-        int ncap = s.cap ? s.cap * 2 : 16;
-        act_frame *n = ncap <= ACT_FRAMES_MAX ? (act_frame *)malloc((size_t)ncap * sizeof *n) : nullptr;
+        int ncap = 0;
+        if (!s.cap) ncap = 16;
+        else if (s.cap <= INT_MAX / 2) ncap = s.cap * 2;
+        else if (s.cap < INT_MAX) ncap = INT_MAX;
+        else { ctx_release(c); return 0; }
+        size_t nbytes = 0;
+        act_frame *n = !tt::mul_overflow((size_t)ncap, sizeof *n, &nbytes) ? (act_frame *)malloc(nbytes) : nullptr;
+        if (!n && ncap > s.depth + 1) {
+            ncap = s.depth + 1;
+            if (!tt::mul_overflow((size_t)ncap, sizeof *n, &nbytes)) n = (act_frame *)malloc(nbytes);
+        }
         if (!n) { ctx_release(c); return 0; }
         /* the frames' own rtl move: rebase the chain's pointers to them (a caller's UnsafeFast frame stays, its Previous is rebased) */
         uintptr_t lo = (uintptr_t)s.stack, hi = lo + (size_t)s.depth * sizeof *n;
@@ -901,16 +910,32 @@ static bool dll_manifest_smallest_id(const std::string &unix_path, std::string &
     if (st.st_size < 0x40) { close(fd); return false; }
     uint64_t fsize = (uint64_t)st.st_size;
     size_t hdr_len = fsize < 65536u ? (size_t)fsize : 65536u;
-    std::vector<uint8_t> hdr(hdr_len);
-    if (!tt_pread_all(fd, hdr.data(), hdr_len, 0)) { close(fd); return false; }
+    std::unique_ptr<uint8_t[]> hdr(new (std::nothrow) uint8_t[hdr_len]);
+    if (!hdr || !tt_pread_all(fd, hdr.get(), hdr_len, 0)) { close(fd); return false; }
     tt_pe_view pv{};
-    if (!tt_pe_parse(hdr.data(), hdr_len, &pv, false)) { close(fd); return false; }
-    if (!pv.sections_in_buf) {
+    if (!tt_pe_parse(hdr.get(), hdr_len, &pv, false)) {
+        if (hdr[0] != 'M' || hdr[1] != 'Z') { close(fd); return false; }
+        uint32_t e_lfanew = tt_pe_rd32(hdr.get() + 0x3Cu);
+        uint8_t coff[24];
+        size_t need_hdr = 0;
+        if (e_lfanew < 0x40u || (uint64_t)e_lfanew + 24u > fsize || !tt_pread_all(fd, coff, sizeof coff, e_lfanew)) {
+            close(fd); return false;
+        }
+        uint16_t num_sec = tt_pe_rd16(coff + 6u);
+        uint16_t opt_sz = tt_pe_rd16(coff + 20u);
+        if (__builtin_add_overflow((size_t)e_lfanew, (size_t)24u + opt_sz, &need_hdr) ||
+            __builtin_add_overflow(need_hdr, (size_t)num_sec * 40u, &need_hdr) ||
+            (uint64_t)need_hdr > fsize) { close(fd); return false; }
+        hdr.reset(new (std::nothrow) uint8_t[need_hdr]);
+        if (!hdr || !tt_pread_all(fd, hdr.get(), need_hdr, 0) || !tt_pe_parse(hdr.get(), need_hdr, &pv, true)) {
+            close(fd); return false;
+        }
+    } else if (!pv.sections_in_buf) {
         size_t need_hdr = 0;
         if (__builtin_add_overflow(pv.sections_off, (size_t)pv.num_sections * 40u, &need_hdr) ||
-            need_hdr > fsize || need_hdr > (1u << 20)) { close(fd); return false; }
-        hdr.resize(need_hdr);
-        if (!tt_pread_all(fd, hdr.data(), need_hdr, 0) || !tt_pe_parse(hdr.data(), need_hdr, &pv, true)) {
+            (uint64_t)need_hdr > fsize) { close(fd); return false; }
+        hdr.reset(new (std::nothrow) uint8_t[need_hdr]);
+        if (!hdr || !tt_pread_all(fd, hdr.get(), need_hdr, 0) || !tt_pe_parse(hdr.get(), need_hdr, &pv, true)) {
             close(fd); return false;
         }
     }
@@ -1025,9 +1050,10 @@ static bool dll_manifest_smallest_id(const std::string &unix_path, std::string &
     if (!tt_pread_all(fd, data_ent, sizeof data_ent, rsrc_off + data_ent_off)) { close(fd); return false; }
     uint32_t data_rva = tt_pe_rd32(data_ent);
     uint32_t data_sz  = tt_pe_rd32(data_ent + 4u);
-    if (!data_sz || data_sz > 16u * 1024u * 1024u) { close(fd); return false; }
+    if (!data_sz) { close(fd); return false; }
     uint64_t data_foff = 0;
     if (!rva_to_off64(data_rva, data_sz, &data_foff)) { close(fd); return false; }
+    if (!tt::try_alloc_probe((size_t)data_sz + 1u)) { close(fd); return false; }
     xml_out.resize(data_sz);
     bool ok = tt_pread_all(fd, &xml_out[0], data_sz, data_foff);
     close(fd);

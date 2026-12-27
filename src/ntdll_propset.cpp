@@ -1641,7 +1641,7 @@ static NTSTATUS rxact_add_common(RTL_RXACT_CONTEXT_ *Context, ULONG Operation,
         if (NewKeyValueLength > 0) {
             if (!NewKeyValue) return ST_INVALID_PARAMETER;
             if (!tt_probe_read_range(NewKeyValue, NewKeyValueLength, &pst)) return pst;
-            BYTE chunk[4096];
+            BYTE chunk[2048];
             for (ULONG off = 0; off < NewKeyValueLength; ) {
                 ULONG take = std::min<ULONG>(NewKeyValueLength - off, (ULONG)sizeof(chunk));
                 if (!tt_peek_copy(chunk, static_cast<const BYTE *>(NewKeyValue) + off, take))

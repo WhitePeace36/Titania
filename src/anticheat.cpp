@@ -383,10 +383,14 @@ int tt_anticheat_launcher(const char *unix_exe)
     const char *base = strrchr(unix_exe, '/');
     base = base ? base + 1 : unix_exe;
     if (eac && !strcasecmp(base, "start_protected_game.exe")) return 2;
-    /* a directory beside the program, by a path on the stack (no allocation per program start) */
-    char p[PATH_MAX];
+    /* a directory beside the program: SBO on stack (< 4 KiB frame) with heap fallback for long paths */
+    char p_sbo[512];
     size_t dl = (size_t)(base - unix_exe);
-    if (!dl) { p[0] = '.'; p[1] = '/'; dl = 2; } else if (dl < sizeof p - 16) memcpy(p, unix_exe, dl); else return 0;
+    size_t need = (dl ? dl : 2) + 16;
+    tt::Malloc<char> p_heap(need > sizeof p_sbo ? (char *)malloc(need) : nullptr);
+    if (need > sizeof p_sbo && !p_heap) return 0;
+    char *p = p_heap ? p_heap.get() : p_sbo;
+    if (!dl) { p[0] = '.'; p[1] = '/'; dl = 2; } else memcpy(p, unix_exe, dl);
     auto beside = [&](const char *name) { struct stat st; strcpy(p + dl, name); return !stat(p, &st) && S_ISDIR(st.st_mode); };
     bool eac_dir = eac && beside("EasyAntiCheat");
     bool be_dir = false;

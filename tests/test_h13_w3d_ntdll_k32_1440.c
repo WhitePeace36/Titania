@@ -126,7 +126,9 @@ static void test_h13c_8(HMODULE ntdll)
     CHECK(st == (NTSTATUS)0x80000005u && blen == 4 && rlen == 8 && o1 == v1,
           "H13C-8: small buf st=%#lx blen=%lu rlen=%lu o1=%#lx", (unsigned long)st, blen, rlen, (unsigned long)o1);
 
-    /* Count > 65536 with a valid writable mapping must return STATUS_INSUFFICIENT_RESOURCES */
+    /* H20-S1-16 (No Artificial Limits): count > 65536 must not be artificially capped.
+     * Zeroed entries look up default value "" (v0, set above -> STATUS_BUFFER_OVERFLOW with total = 65537*4);
+     * missing value name returns STATUS_OBJECT_NAME_NOT_FOUND; valid v1 entries succeed. */
     ULONG big_cnt = 65537u;
     SIZE_T arr_sz = (SIZE_T)big_cnt * sizeof(KEY_VALUE_ENTRY_);
     KEY_VALUE_ENTRY_ *big_list = (KEY_VALUE_ENTRY_ *)VirtualAlloc(NULL, arr_sz, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
@@ -134,8 +136,26 @@ static void test_h13c_8(HMODULE ntdll)
     if (big_list) {
         blen = sizeof(buf); rlen = 0;
         st = qmvk(hk, big_list, big_cnt, buf, &blen, &rlen);
-        CHECK(st == ST_INSUFFICIENT_RESOURCES, "H13C-8: count=65537 got %#lx expected STATUS_INSUFFICIENT_RESOURCES (%#lx)",
-              (unsigned long)st, (unsigned long)ST_INSUFFICIENT_RESOURCES);
+        DWORD first_v = 0;
+        memcpy(&first_v, buf, sizeof(first_v));
+        CHECK(st == (NTSTATUS)0x80000005u && rlen == big_cnt * 4u && blen == sizeof(buf) && first_v == v0,
+              "H13C-8: zeroed count=65537 got st=%#lx blen=%lu rlen=%lu v=%#lx (want v0=%#lx)",
+              (unsigned long)st, blen, rlen, (unsigned long)first_v, (unsigned long)v0);
+
+        UNICODE_STRING_ umiss = { 14, 16, (WCHAR *)L"missing" };
+        big_list[big_cnt - 1].ValueName = &umiss;
+        blen = sizeof(buf); rlen = 0;
+        st = qmvk(hk, big_list, big_cnt, buf, &blen, &rlen);
+        CHECK(st == (NTSTATUS)0xC0000034u, "H13C-8: missing tail count=65537 got %#lx expected STATUS_OBJECT_NAME_NOT_FOUND",
+              (unsigned long)st);
+
+        for (ULONG i = 0; i < big_cnt; i++) big_list[i].ValueName = &u1;
+        blen = sizeof(buf); rlen = 0;
+        st = qmvk(hk, big_list, big_cnt, buf, &blen, &rlen);
+        memcpy(&first_v, buf, sizeof(first_v));
+        CHECK(st == (NTSTATUS)0x80000005u && rlen == big_cnt * 4u && blen == sizeof(buf) && first_v == v1,
+              "H13C-8: valid count=65537 got st=%#lx blen=%lu rlen=%lu v=%#lx",
+              (unsigned long)st, blen, rlen, (unsigned long)first_v);
         VirtualFree(big_list, 0, MEM_RELEASE);
     }
 

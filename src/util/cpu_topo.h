@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <new>
 #include <string>
 #include <utility>
 #include <vector>
@@ -72,7 +73,8 @@ static inline std::vector<uint64_t> tt_topo_nodes(const std::string &root, const
 }
 static inline tt_cpu_topo *tt_cpu_topo_read(const std::string &root, const std::vector<int> &ids)
 {
-    tt_cpu_topo *nt = new tt_cpu_topo();
+    tt_cpu_topo *nt = new (std::nothrow) tt_cpu_topo();
+    if (!nt) return nullptr;
     char buf[1024];
     nt->n = (int)ids.size();
     nt->ids = ids;

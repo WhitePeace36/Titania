@@ -7679,6 +7679,16 @@ run "test_s125_w3b_s4a_1440 (Sweep-125 W3B S125-OPEN-22 RegExp EXCEPINFO + Hunt-
 run "test_h20_s5_sec_p2_1440 (Hunt 20 Slice 5 P2: H20-S5-22..30 crypt32/crypt_asn1/crypt_sip/crypto/wintrust_cat/schannel/dssenh/msi_db/msi_package stack frames & caps)" "TEST_H20_S5_SEC_P2_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h20_s5_sec_p2_1440.exe
 run "test_h20_s5_net_p2_1440 (Bug Hunt 20 Slice 5 Final P2: H20-S5-33..37 no artificial caps across activeds/cfgmgr32_ext/fwpuclnt/wldap32/wlanapi/security_access/netapi32/netapi32_ext/winscard)" "TEST_H20_S5_NET_P2_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h20_s5_net_p2_1440.exe
 run "test_h20_s1_core_b_1440 (Bug Hunt 20 Slice 1 Batch B: ntdll_nls_ext/call_refs/guest_probe/ntdll_vm/msvcrt_io/wnf/ntdll_rtl_ext/registry/kernelbase_nls_ext)" "TEST_H20_S1_CORE_B_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h20_s1_core_b_1440.exe
+run "test_h20_s1_core_c_1440 (Bug Hunt 20 Slice 1 Batch C: H20-S1-12/14/15/16/19/20/24/39/40/41/42/43 stack frames, caps, EINTR, nothrow)" "TEST_H20_S1_CORE_C_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_TEST_HOOKS=1 TITANIA_STRICT=1 prlimit --core=1 ../titania test_h20_s1_core_c_1440.exe
+run "test_h20_s1_core_c_1440 vdf (Bug Hunt 20 Slice 1 Batch C: H20-S1-45 SteamVirtualGamepadInfo >65536B VDF file)" "TEST_H20_S1_CORE_C_1440 VDF OK" sh -c '
+  D=$(mktemp -d) || exit 1
+  VDF="$D/big_vg.vdf"
+  python3 -I -c "import sys; f=open(sys.argv[1],\"w\"); f.write(\"// \" + \"x\"*68000 + \"\n\\\"controller_map\\\"\n{\n  \\\"0\\\" { \\\"VID\\\" \\\"0x054c\\\" \\\"PID\\\" \\\"0x0ce6\\\" }\n}\n\"); f.close()" "$VDF"
+  python3 -I ../../tests/fake_steam_pads.py "$D" 30 >"$D/srv.log" 2>&1 &
+  SP=$!; trap "kill $SP 2>/dev/null; wait $SP 2>/dev/null || true; command rm -rf \"$D\"" EXIT
+  i=0; while ! grep -q "FAKE STEAM PADS READY" "$D/srv.log" 2>/dev/null && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done
+  WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_INPUT_DIR="$D" SteamVirtualGamepadInfo="$VDF" ../titania test_h20_s1_core_c_1440.exe --vdf
+'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

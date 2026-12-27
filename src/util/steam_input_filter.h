@@ -16,6 +16,7 @@
 #pragma once
 #include "titania.h"
 #include "ascii.h"
+#include "try_alloc.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -262,23 +263,21 @@ static inline bool tt_si_parse_virtual_gamepad_info(const char *val,
                                                     std::vector<tt_vid_pid> &virt_out)
 {
     if (!val || !*val) return false;
-    int fd = open(val, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    int fd;
+    do { fd = open(val, O_RDONLY | O_CLOEXEC | O_NONBLOCK); } while (fd < 0 && errno == EINTR);
     if (fd >= 0) {
         struct stat st;
         if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
-            constexpr size_t MAX_VG_FILE = 65536;
-            std::string buf;
-            char tmp[4096];
-            while (buf.size() < MAX_VG_FILE) {
-                size_t want = MAX_VG_FILE - buf.size();
-                if (want > sizeof(tmp)) want = sizeof(tmp);
+            tt::TryBuf buf;
+            char tmp[2048];
+            for (;;) {
                 ssize_t r;
-                do { r = read(fd, tmp, want); } while (r < 0 && errno == EINTR);
+                do { r = read(fd, tmp, sizeof(tmp)); } while (r < 0 && errno == EINTR);
                 if (r <= 0) break;
-                buf.append(tmp, (size_t)r);
+                if (!buf.append(tmp, (size_t)r)) { close(fd); return false; }
             }
             close(fd);
-            tt_si_parse_vg_text(buf.data(), buf.size(), phys_out, virt_out);
+            if (buf.size()) tt_si_parse_vg_text(buf.data(), buf.size(), phys_out, virt_out);
             return true;
         }
         close(fd);

@@ -276,7 +276,8 @@ crt_locinfo *intern(const cat_spec *spec)   /* spec[1..5] */
     for (int i = 1; i < 6; i++) { key += spec[i].name; key += '\n'; }
     tt::ScopedLock l(intern_lock);
     for (crt_locinfo *li : interned) if (key == li->key) return li;
-    crt_locinfo *li = new crt_locinfo();
+    crt_locinfo *li = new (std::nothrow) crt_locinfo();
+    if (!li) return nullptr;
     li->key = keep(key);
     li->refcount = 1;
     bool same = true;
@@ -409,6 +410,7 @@ crt_locinfo *c_locale()
     if (!li) {
         cat_spec spec[6];
         li = intern(spec);
+        if (!li) return nullptr;
         c_locinfo.store(li, std::memory_order_release);
         if (!loc_state[0].global_locinfo.load(std::memory_order_acquire)) sync_legacy_globals(li);
         pctype_fast_refresh(false);
@@ -527,12 +529,15 @@ bool is_bcp47_like(const std::string &base)
 {
     size_t dash = base.find('-');
     if (dash != 2 && dash != 3) return false;
-    for (size_t i = 0; i < dash; i++) if (!isalpha((unsigned char)base[i])) return false;
+    for (size_t i = 0; i < dash; i++) {
+        unsigned char c = (unsigned char)base[i];
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))) return false;
+    }
     size_t rest = base.size() - dash - 1;
     if (rest < 2) return false;
     for (size_t i = dash + 1; i < base.size(); i++) {
         unsigned char c = (unsigned char)base[i];
-        if (!isalnum(c) && c != '-') return false;
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) && c != '-') return false;
     }
     return true;
 }
@@ -641,6 +646,10 @@ template <crt_dll D> static char *setlocale_(int cat, const char *s, bool ucrt)
         return nullptr;
     }
     crt_locinfo *li = intern(spec);
+    if (!li) {
+        __atomic_sub_fetch(&crt_setlc_active[u], 1, __ATOMIC_ACQ_REL);
+        return nullptr;
+    }
     if (li != c_locale()) loc_state[u].locale_ever_changed.store(true, std::memory_order_release);
     set_current(ucrt, li);
     __atomic_sub_fetch(&crt_setlc_active[u], 1, __ATOMIC_ACQ_REL);
@@ -692,7 +701,9 @@ static crt_locale_struct *make_locale(int cat, const char *s, bool ucrt)
     if (!apply(cat, s, spec, ucrt)) return nullptr;
     crt_locale_struct *l = (crt_locale_struct *)tt_heap_alloc(sizeof *l, false);
     if (!l) return nullptr;
-    l->locinfo = intern(spec); l->mbcinfo = &utf8_mbc;
+    crt_locinfo *li = intern(spec);
+    if (!li) { tt_heap_free(l); errno = ENOMEM; return nullptr; }
+    l->locinfo = li; l->mbcinfo = &utf8_mbc;
     return l;
 }
 /* msvcrt.dll's: the same object with its own view of the locale data */
