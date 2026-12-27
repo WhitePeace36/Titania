@@ -3110,7 +3110,7 @@ static WINAPI HANDLE tt_CreateTimerQueue(void)
 }
 static WINAPI BOOL tt_CreateTimerQueueTimer(HANDLE *out, HANDLE queue, WAITORTIMER cb, void *ctx, DWORD due, DWORD period, ULONG flags)
 {
-    if (!out || !cb || !tt_code_callable((const void *)cb) || !tt_mem_writable(out, sizeof(HANDLE))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!out || (cb && !tt_code_callable((const void *)cb)) || !tt_mem_writable(out, sizeof(HANDLE))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     timer_queue *q = queue ? tp_pin_tqueue(queue) : &default_queue;
     if (!q) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     legacy_timer *l = new (std::nothrow) legacy_timer{ 0, nullptr, cb, ctx, q, false, (uint8_t)(period == 0 ? 1 : 0), flags, 1 };
