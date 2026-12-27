@@ -117,7 +117,7 @@ static void iconv_decode_with(iconv_t cd, const char *s, size_t n, std::u16strin
     iconv(cd, nullptr, nullptr, nullptr, nullptr);
     char *in = (char *)s;
     size_t il = n;
-    char chunk[4096];
+    char chunk[1024];
     while (il) {
         char *o = chunk;
         size_t ol = sizeof(chunk);
@@ -217,7 +217,7 @@ std::string cp_encode(unsigned cp, const std::u16string &s)
     char nb[16];
     iconv_t cd = iconv_open(iconv_name(cp, nb, sizeof nb), "UTF-16LE");
     if (cd == (iconv_t)-1) return cp_encode(1252, s);
-    char chunk[4096];
+    char chunk[1024];
     char *in = (char *)s.data();
     size_t il = s.size() * 2;
     while (il >= 2) {

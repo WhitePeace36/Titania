@@ -16942,6 +16942,7 @@ src/dde.cpp                          ^test_h20_s3_ui_p0_1440\b
 src/menu.cpp                         ^test_h20_s3_ui_p0_1440\b
 src/comctl32.cpp                     ^test_h20_s3_ui_p0_1440\b
 src/richedit.cpp                     ^test_h20_s3_ui_p0_1440\b
+src/richedit_rtf.cpp                 ^test_h20_s3_ui_p0_1440\b
 src/uiautomation.cpp                 ^test_h20_s3_ui_p0_1440\b
 src/uia_patterns.inc                 ^test_h20_s3_ui_p0_1440\b
 src/shell32_pidl.cpp                 ^test_h20_s3_ui_p0_1440\b

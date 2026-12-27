@@ -2991,7 +2991,7 @@ bool tt_ctl_attach_extra(tt_window *w, void *s, const ctl_ops *ops)
     pthread_mutex_unlock(&win_lock);
     return ok;
 }
-void *tt_ctl_pin_xthread(HWND h)
+void *tt_ctl_pin_xthread(HWND h, const ctl_ops *expected_ops)
 {
     pthread_mutex_lock(&win_lock);
     tt_window *w = tt_window_get(h);
@@ -3000,7 +3000,7 @@ void *tt_ctl_pin_xthread(HWND h)
         memcpy(&s, w->extra, sizeof s);
         if (s) {
             auto it = g_ctl_ops.find(w);
-            if (it != g_ctl_ops.end() && it->second) it->second->addref(s);
+            if (it != g_ctl_ops.end() && it->second && it->second == expected_ops) it->second->addref(s);
             else s = nullptr;
         }
     }

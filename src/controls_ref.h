@@ -87,7 +87,7 @@ struct CtlRef {
 
 bool tt_ctl_extra_xthread(tt_window *w, void **out);                         /* user32_geom.cpp: w->extra under win_lock */
 bool tt_ctl_attach_extra(tt_window *w, void *s, const ctl_ops *ops);         /* user32_geom.cpp: publish slot 0 + ctl_attached under win_lock */
-void *tt_ctl_pin_xthread(HWND h);                                            /* user32_geom.cpp: resolve h + read slot 0 + addref under win_lock */
+void *tt_ctl_pin_xthread(HWND h, const ctl_ops *expected_ops);               /* user32_geom.cpp: resolve h + type-check + addref under win_lock */
 void *tt_ctl_detach_extra(tt_window *w, const ctl_ops **ops_out);            /* user32_geom.cpp: take + clear slot 0 under win_lock */
 void tt_ctl_destroy_locked(tt_window *w, void **s_out, const ctl_ops **ops_out); /* user32_geom.cpp: caller holds win_lock */
 
@@ -111,7 +111,7 @@ inline CtlRef<T> ctl_pin(HWND h)
         if (!w->extra || !__atomic_load_n(&w->ctl_attached, __ATOMIC_ACQUIRE)) return CtlRef<T>();
         return CtlRef<T>(*(T **)w->extra);
     }
-    return CtlRef<T>(static_cast<T *>(tt_ctl_pin_xthread(h)), typename CtlRef<T>::adopt_t{});
+    return CtlRef<T>(static_cast<T *>(tt_ctl_pin_xthread(h, ctl_ops_for<T>())), typename CtlRef<T>::adopt_t{});
 }
 
 template <class T>

@@ -20,6 +20,8 @@
 #include "util/oleaut_decl.h"
 #include <pthread.h>
 #include <atomic>
+#include <memory>
+#include <new>
 #include <vector>
 
 using namespace tt_ui;
@@ -253,14 +255,15 @@ void fill_item(syslink *s, int i, LITEM_ *it)
 }
 void send_notify(syslink *s, int i, int code)
 {
-    NMLINK_ nm = {};
+    std::unique_ptr<NMLINK_> nm(new (std::nothrow) NMLINK_{});
+    if (!nm) return;
     {
         tt::ScopedLock lk(s->mu);
         if (i < 0 || i >= (int)s->links.size()) return;
-        nm.item.mask = LIF_ITEMINDEX | LIF_STATE | LIF_ITEMID | LIF_URL;
-        fill_item(s, i, &nm.item);
+        nm->item.mask = LIF_ITEMINDEX | LIF_STATE | LIF_ITEMID | LIF_URL;
+        fill_item(s, i, &nm->item);
     }
-    notify(s->hwnd, &nm.hdr, (UINT)code);
+    notify(s->hwnd, &nm->hdr, (UINT)code);
 }
 /* the link an LITEM names: by index, else by id */
 int find(syslink *s, const LITEM_ *it)
@@ -330,11 +333,16 @@ LRESULT WINAPI syslink_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     case 0x0030: { { tt::ScopedLock lk(s->mu); s->font = (HANDLE)wp; } relayout(s); if (lp) invalidate(h); return 0; }
     case 0x0031: { tt::ScopedLock lk(s->mu); return (LRESULT)s->font; }
-    case 0x0007:   /* WM_SETFOCUS: the first link (Shift+Tab: the last) */
+    case 0x0007: {   /* WM_SETFOCUS: the first link (Shift+Tab: the last) */
         s->focused = true;
-        if (s->focus < 0) s->focus = key_down(0x10) ? next_link(s, (int)s->links.size(), -1) : next_link(s, -1, 1);
+        bool shift = key_down(0x10);
+        {
+            tt::ScopedLock lk(s->mu);
+            if (s->focus < 0) s->focus = shift ? next_link(s, (int)s->links.size(), -1) : next_link(s, -1, 1);
+        }
         invalidate(h);
         return 0;
+    }
     case 0x0008: s->focused = false; invalidate(h); return 0;
     case 0x0087: {   /* WM_GETDLGCODE: Tab stays inside while there are more links that way */
         LRESULT r = 0x80;   /* DLGC_WANTCHARS */
@@ -344,15 +352,33 @@ LRESULT WINAPI syslink_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return r;
     }
     case 0x0100:   /* WM_KEYDOWN */
-        if (wp == 0x09) { int n = next_link(s, s->focus, key_down(0x10) ? -1 : 1); if (n >= 0) { s->focus = n; invalidate(h); } return 0; }
+        if (wp == 0x09) {
+            bool shift = key_down(0x10);
+            bool moved = false;
+            {
+                tt::ScopedLock lk(s->mu);
+                int n = next_link(s, s->focus, shift ? -1 : 1);
+                if (n >= 0) { s->focus = n; moved = true; }
+            }
+            if (moved) invalidate(h);
+            return 0;
+        }
         if (wp == 0x0D && !(style_of(h) & LWS_IGNORERETURN)) { send_notify(s, s->focus, NM_RETURN); return 0; }
         if (wp == 0x20) { send_notify(s, s->focus, NM_CLICK); return 0; }
         return 0;
     case 0x0201: {   /* WM_LBUTTONDOWN */
         POINT p = { (short)UI_LOWORD(lp), (short)UI_HIWORD(lp) };
         int i = hit(s, p);
-        if (i >= 0 && (s->links[(size_t)i].state & LIS_ENABLED)) {
-            s->focus = i; s->pressed = i;
+        bool en = false;
+        if (i >= 0) {
+            tt::ScopedLock lk(s->mu);
+            if ((size_t)i < s->links.size() && (s->links[(size_t)i].state & LIS_ENABLED)) {
+                s->focus = i;
+                en = true;
+            }
+        }
+        if (en) {
+            s->pressed = i;
             set_focus(h);
             if (!ref.alive()) return 0;
             set_capture(h);
@@ -412,45 +438,45 @@ LRESULT WINAPI syslink_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return height;
     }
     case 0x0400 + 0x302: {   /* LM_SETITEM */
-        LITEM_ it_copy = {};
-        if (!lp || !tt_peek_copy(&it_copy, (const void *)lp, sizeof it_copy)) return FALSE;
+        std::unique_ptr<LITEM_> it_copy(new (std::nothrow) LITEM_{});
+        if (!lp || !it_copy || !tt_peek_copy(it_copy.get(), (const void *)lp, sizeof *it_copy)) return FALSE;
         {
             tt::ScopedLock lk(s->mu);
-            int i = find(s, &it_copy);
+            int i = find(s, it_copy.get());
             if (i < 0) return FALSE;
             link &l = s->links[(size_t)i];
-            if (it_copy.mask & LIF_STATE) {
-                UINT st = (l.state | (i == s->focus ? LIS_FOCUSED : 0)) & ~it_copy.stateMask;
-                st |= it_copy.state & it_copy.stateMask;
+            if (it_copy->mask & LIF_STATE) {
+                UINT st = (l.state | (i == s->focus ? LIS_FOCUSED : 0)) & ~it_copy->stateMask;
+                st |= it_copy->state & it_copy->stateMask;
                 if (st & LIS_FOCUSED) s->focus = i; else if (s->focus == i) s->focus = -1;
                 l.state = st & ~(UINT)LIS_FOCUSED;
             }
-            if ((it_copy.mask & LIF_ITEMID) && (it_copy.mask & LIF_ITEMINDEX)) {
+            if ((it_copy->mask & LIF_ITEMID) && (it_copy->mask & LIF_ITEMINDEX)) {
                 size_t n = 0;
-                if (tt_safe_wcsnlen(it_copy.szID, MAX_LINKID_TEXT, &n)) l.id.assign((const char16_t *)it_copy.szID, n);
+                if (tt_safe_wcsnlen(it_copy->szID, MAX_LINKID_TEXT, &n)) l.id.assign((const char16_t *)it_copy->szID, n);
             }
-            if (it_copy.mask & LIF_URL) {
+            if (it_copy->mask & LIF_URL) {
                 size_t n = 0;
-                if (tt_safe_wcsnlen(it_copy.szUrl, L_MAX_URL_LENGTH, &n)) l.url.assign((const char16_t *)it_copy.szUrl, n);
+                if (tt_safe_wcsnlen(it_copy->szUrl, L_MAX_URL_LENGTH, &n)) l.url.assign((const char16_t *)it_copy->szUrl, n);
             }
         }
         invalidate(h);
         return TRUE;
     }
     case 0x0400 + 0x303: {   /* LM_GETITEM */
-        LITEM_ it_copy = {};
-        if (!lp || !tt_peek_copy(&it_copy, (const void *)lp, sizeof it_copy)) return FALSE;
+        std::unique_ptr<LITEM_> it_copy(new (std::nothrow) LITEM_{});
+        if (!lp || !it_copy || !tt_peek_copy(it_copy.get(), (const void *)lp, sizeof *it_copy)) return FALSE;
         {
             tt::ScopedLock lk(s->mu);
-            int i = find(s, &it_copy);
+            int i = find(s, it_copy.get());
             if (i < 0) return FALSE;
             link &l = s->links[(size_t)i];
-            if (it_copy.mask & LIF_STATE) it_copy.state = (l.state | (i == s->focus ? LIS_FOCUSED : 0)) & it_copy.stateMask;
-            if (it_copy.mask & LIF_ITEMID) text_out(l.id, it_copy.szID, MAX_LINKID_TEXT, false);
-            if (it_copy.mask & LIF_URL) text_out(l.url, it_copy.szUrl, L_MAX_URL_LENGTH, false);
-            if (it_copy.mask & LIF_ITEMINDEX) it_copy.iLink = i;
+            if (it_copy->mask & LIF_STATE) it_copy->state = (l.state | (i == s->focus ? LIS_FOCUSED : 0)) & it_copy->stateMask;
+            if (it_copy->mask & LIF_ITEMID) text_out(l.id, it_copy->szID, MAX_LINKID_TEXT, false);
+            if (it_copy->mask & LIF_URL) text_out(l.url, it_copy->szUrl, L_MAX_URL_LENGTH, false);
+            if (it_copy->mask & LIF_ITEMINDEX) it_copy->iLink = i;
         }
-        return tt_poke_copy((void *)lp, &it_copy, sizeof it_copy) ? TRUE : FALSE;
+        return tt_poke_copy((void *)lp, it_copy.get(), sizeof *it_copy) ? TRUE : FALSE;
     }
     }
     return defproc(h, m, wp, lp);

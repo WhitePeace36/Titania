@@ -191,20 +191,50 @@ static DWORD WINAPI leak_worker_thread(LPVOID param)
     return 0;
 }
 
+typedef struct {
+    HWND volatile hcombo;
+    volatile LONG stop;
+    volatile LONG ops;
+} ComboRaceCtx;
+
+static DWORD WINAPI combo_info_racer(LPVOID param)
+{
+    ComboRaceCtx *ctx = (ComboRaceCtx *)param;
+    while (!InterlockedCompareExchange(&ctx->stop, 0, 0)) {
+        HWND h = (HWND)InterlockedCompareExchangePointer((PVOID volatile *)&ctx->hcombo, NULL, NULL);
+        if (!h) { SwitchToThread(); continue; }
+        COMBOBOXINFO ci;
+        memset(&ci, 0, sizeof ci);
+        ci.cbSize = sizeof ci;
+        GetComboBoxInfo(h, &ci);
+        InterlockedIncrement(&ctx->ops);
+    }
+    return 0;
+}
+
 static void test_ctl_lifecycle_cleanup(void)
 {
     HWND parent = CreateWindowExW(0, L"STATIC", L"p", WS_OVERLAPPEDWINDOW, 0, 0, 200, 100, NULL, NULL, GetModuleHandleW(NULL), NULL);
     CHECK(parent != NULL, "H20-S3-03 parent");
     if (parent) {
-        for (int i = 0; i < 8; i++) {
+        /* Concurrent GetComboBoxInfo racing swallowed-WM_NCDESTROY DestroyWindow (review finding #1) */
+        ComboRaceCtx cctx = { NULL, 0, 0 };
+        HANDLE cth = CreateThread(NULL, 0, combo_info_racer, &cctx, 0, NULL);
+        for (int i = 0; i < 40; i++) {
             HWND cb = CreateWindowExW(0, L"ComboBox", L"", WS_CHILD | CBS_DROPDOWNLIST,
-                                      0, 0, 100, 80, parent, (HMENU)(INT_PTR)(100 + i), GetModuleHandleW(NULL), NULL);
+                                      0, 0, 100, 80, parent, (HMENU)(INT_PTR)(100 + (i & 7)), GetModuleHandleW(NULL), NULL);
             if (cb) {
                 g_swallow_orig = (WNDPROC)SetWindowLongPtrW(cb, GWLP_WNDPROC, (LONG_PTR)swallow_ncdestroy_proc);
+                InterlockedExchangePointer((PVOID volatile *)&cctx.hcombo, cb);
+                SwitchToThread();
                 DestroyWindow(cb);
+                InterlockedExchangePointer((PVOID volatile *)&cctx.hcombo, NULL);
                 CHECK(!IsWindow(cb), "H20-S3-03 swallowed WM_NCDESTROY ComboBox destroyed");
             }
         }
+        InterlockedExchange(&cctx.stop, 1);
+        if (cth) { WaitForSingleObject(cth, 5000); CloseHandle(cth); }
+        CHECK(cctx.ops > 0, "H20-S3-03 concurrent GetComboBoxInfo ran %ld ops", (long)cctx.ops);
         DestroyWindow(parent);
     }
     for (int i = 0; i < 4; i++) {
@@ -353,6 +383,23 @@ static void test_syslink_xthread_races(void)
                 InterlockedExchange(&ctx.stop, 1);
                 if (th) { WaitForSingleObject(th, 5000); CloseHandle(th); }
                 CHECK(ctx.ops > 0, "H20-S3-02 reader ran %ld ops", (long)ctx.ops);
+                /* Verify heap-allocated LM_SETITEM / LM_GETITEM roundtrip (review finding #2) */
+                LITEM li;
+                memset(&li, 0, sizeof li);
+                li.mask = LIF_ITEMINDEX | LIF_URL | LIF_STATE;
+                li.iLink = 0;
+                li.state = LIS_ENABLED | LIS_VISITED;
+                li.stateMask = LIS_ENABLED | LIS_VISITED;
+                lstrcpyW(li.szUrl, L"https://updated.example");
+                CHECK(SendMessageW(sl, LM_SETITEM, 0, (LPARAM)&li) == TRUE, "H20-S3-02 LM_SETITEM");
+                memset(&li, 0, sizeof li);
+                li.mask = LIF_ITEMINDEX | LIF_URL | LIF_STATE;
+                li.iLink = 0;
+                li.stateMask = LIS_ENABLED | LIS_VISITED;
+                CHECK(SendMessageW(sl, LM_GETITEM, 0, (LPARAM)&li) == TRUE &&
+                      lstrcmpW(li.szUrl, L"https://updated.example") == 0 &&
+                      (li.state & LIS_VISITED) != 0,
+                      "H20-S3-02 LM_GETITEM roundtrip");
                 IUnknown_Release(acc);
             }
             DestroyWindow(sl);
@@ -658,6 +705,8 @@ struct MockFrag {
 };
 static MockFrag g_uia_root;
 static MockFrag g_uia_children[UIA_N_CHILDREN];
+static MockFrag g_cyc_root;
+static MockFrag g_cyc_child;
 
 static MockFrag *frag_from_simple(void *s) { return (MockFrag *)s; }
 static MockFrag *frag_from_frag(void *s) { return (MockFrag *)((char *)s - offsetof(MockFrag, frag_vtbl)); }
@@ -746,6 +795,34 @@ static const void *const g_mff_vtbl[] = {
     (const void *)mff_nav, (const void *)mff_rtid, (const void *)mff_rect,
     (const void *)mff_roots, (const void *)mff_focus, (const void *)mff_root
 };
+
+static HRESULT WINAPI cyc_nav(void *s, int dir, void **out)
+{
+    MockFrag *m = frag_from_frag(s);
+    MockFrag *tgt = NULL;
+    if (m == &g_cyc_root) {
+        if (dir == 3 /* FirstChild */ || dir == 4 /* LastChild */) tgt = &g_cyc_child;
+    } else if (m == &g_cyc_child) {
+        if (dir == 0 /* Parent */) tgt = &g_cyc_root;
+        else if (dir == 3 /* FirstChild */) tgt = &g_cyc_root; /* cycle: root -> child -> root! */
+    }
+    if (tgt) { InterlockedIncrement(&tgt->refs); *out = &tgt->frag_vtbl; }
+    else *out = NULL;
+    return S_OK;
+}
+static const void *const g_cyc_f_vtbl[] = {
+    (const void *)mff_qi, (const void *)mff_addref, (const void *)mff_rel,
+    (const void *)cyc_nav, (const void *)mff_rtid, (const void *)mff_rect,
+    (const void *)mff_roots, (const void *)mff_focus, (const void *)mff_root
+};
+typedef LRESULT (WINAPI *FnUiaReturnRaw)(HWND, WPARAM, LPARAM, void *);
+static FnUiaReturnRaw g_pUiaReturnRaw = NULL;
+static LRESULT CALLBACK cyc_wnd_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    if (m == WM_GETOBJECT && (LONG)lp == -25 /* UiaRootObjectId */ && g_pUiaReturnRaw)
+        return g_pUiaReturnRaw(h, wp, lp, &g_cyc_root.simple_vtbl);
+    return DefWindowProcW(h, m, wp, lp);
+}
 
 typedef struct {
     int Scope;
@@ -859,6 +936,50 @@ static void test_uia_no_512_caps(void)
             }
             VT(uia, 41, FnRemAll)(uia);
             VT(root_el, 2, FnRel)(root_el);
+        }
+
+        /* 3. Cyclic provider tree root -> child -> root must not emit duplicate root in FindAll (review finding #5) */
+        g_pUiaReturnRaw = (FnUiaReturnRaw)GetProcAddress(uiamod, "UiaReturnRawElementProvider");
+        if (g_pUiaReturnRaw) {
+            g_cyc_root.simple_vtbl = g_mfs_vtbl;
+            g_cyc_root.frag_vtbl = g_cyc_f_vtbl;
+            g_cyc_root.refs = 1;
+            g_cyc_root.idx = -1;
+            g_cyc_child.simple_vtbl = g_mfs_vtbl;
+            g_cyc_child.frag_vtbl = g_cyc_f_vtbl;
+            g_cyc_child.refs = 1;
+            g_cyc_child.idx = 0;
+
+            WNDCLASSW wc = { 0 };
+            wc.lpfnWndProc = cyc_wnd_proc;
+            wc.hInstance = GetModuleHandleW(NULL);
+            wc.lpszClassName = L"H20S311CycWnd";
+            RegisterClassW(&wc);
+            HWND cw = CreateWindowExW(0, L"H20S311CycWnd", L"", WS_OVERLAPPEDWINDOW,
+                                      0, 0, 50, 50, NULL, NULL, wc.hInstance, NULL);
+            if (cw) {
+                typedef HRESULT (WINAPI *FnElFromHwnd)(void *, HWND, void **);
+                typedef HRESULT (WINAPI *FnCreateTrue)(void *, void **);
+                typedef HRESULT (WINAPI *FnFindAll)(void *, int, void *, void **);
+                typedef HRESULT (WINAPI *FnGetLen)(void *, int *);
+                void *cel = NULL, *tcond = NULL, *arr = NULL;
+                /* ElementFromHandle is slot 6, CreateTrueCondition is slot 21 in IUIAutomation;
+                 * FindAll is slot 6 in IUIAutomationElement; get_Length is slot 3 in IUIAutomationElementArray */
+                if (VT(uia, 6, FnElFromHwnd)(uia, cw, &cel) == S_OK && cel &&
+                    VT(uia, 21, FnCreateTrue)(uia, &tcond) == S_OK && tcond) {
+                    hr = VT(cel, 6, FnFindAll)(cel, 1 | 4 /* TreeScope_Element | TreeScope_Descendants */, tcond, &arr);
+                    int len = -1;
+                    if (hr == S_OK && arr) VT(arr, 3, FnGetLen)(arr, &len);
+                    CHECK(hr == S_OK && len == 2,
+                          "H20-S3-11 cyclic FindAll(Element|Descendants) len=%d (want 2, no dup root) hr=0x%08lx",
+                          len, (unsigned long)hr);
+                    if (arr) VT(arr, 2, FnRel)(arr);
+                }
+                if (tcond) VT(tcond, 2, FnRel)(tcond);
+                if (cel) VT(cel, 2, FnRel)(cel);
+                DestroyWindow(cw);
+            }
+            UnregisterClassW(L"H20S311CycWnd", wc.hInstance);
         }
         VT(uia, 2, FnRel)(uia);
     }

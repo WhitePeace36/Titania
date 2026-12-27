@@ -2867,7 +2867,8 @@ static UiaNodeKey uia_node_key(void *h)
     UiaNode *u = acquire_node(h);
     if (!u) return { 0, 0 };
     pthread_mutex_lock(&g_uia_lock);
-    UiaNodeKey k{ u->prov_holder ? (uintptr_t)u->prov_holder->prov : 0, (uintptr_t)u->hwnd };
+    uintptr_t prov = (!u->prov_is_base_hwnd && u->prov_holder) ? (uintptr_t)u->prov_holder->prov : 0;
+    UiaNodeKey k{ prov, prov ? 0 : (uintptr_t)u->hwnd };
     pthread_mutex_unlock(&g_uia_lock);
     tt_UiaNodeRelease(u);
     return k;
@@ -4275,8 +4276,6 @@ class ComElement final : public tt::Com<ComElement, IUIAutomationElement9_> {
                              std::vector<IUIAutomationElement_ *> &out)
     {
         if (tt_stack_ends(65536) || (first_only && !out.empty())) return;
-        UiaNodeKey ck = uia_node_key(cur);
-        if ((ck.prov || ck.hwnd) && !seen.insert(ck).second) return;
         if ((scope & Scope_Element) && depth == 0) {
             if (eval_com_condition(cur, cond, 0)) {
                 out.push_back(make_com_element_from_node(cur, is_v8_));
@@ -4285,10 +4284,9 @@ class ComElement final : public tt::Com<ComElement, IUIAutomationElement9_> {
         }
         if ((scope & Scope_Children) || (scope & Scope_Descendants)) {
             void *ch = navigate_one_step(cur, Nav_FirstChild);
-            std::unordered_set<UiaNodeKey, UiaNodeKeyHash> sib_seen;
             while (ch) {
                 UiaNodeKey k = uia_node_key(ch);
-                if ((k.prov || k.hwnd) && !sib_seen.insert(k).second) { tt_UiaNodeRelease(ch); ch = nullptr; break; }
+                if ((k.prov || k.hwnd) && !seen.insert(k).second) { tt_UiaNodeRelease(ch); ch = nullptr; break; }
                 if (eval_com_condition(ch, cond, 0)) {
                     out.push_back(make_com_element_from_node(ch, is_v8_));
                     if (first_only) { tt_UiaNodeRelease(ch); return; }
@@ -4308,6 +4306,8 @@ class ComElement final : public tt::Com<ComElement, IUIAutomationElement9_> {
                          int depth, std::vector<IUIAutomationElement_ *> &out)
     {
         std::unordered_set<UiaNodeKey, UiaNodeKeyHash> seen;
+        UiaNodeKey rk = uia_node_key(cur);
+        if (rk.prov || rk.hwnd) seen.insert(rk);
         collect_matches_rec(cur, scope, cond, first_only, depth, seen, out);
     }
 

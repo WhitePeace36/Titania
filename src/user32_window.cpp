@@ -2058,7 +2058,8 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
     tt_dialog_forget(h);
     if (__builtin_expect(__atomic_load_n(&tt_richedit_dirty_scroll_count, __ATOMIC_ACQUIRE) != 0, 0))
         tt_richedit_window_destroyed(w);
-    if (!messages) { tt_listbox_forget(h); tt_combo_forget(h); }   /* no WM_NCDESTROY told them */
+    tt_listbox_forget(h);   /* also covers subclass-swallowed WM_NCDESTROY (ListBox/MDI) */
+    if (!messages) tt_combo_forget(h);   /* no WM_NCDESTROY told it */
     if (uncover) redraw_parent_area(w, tt_rect_load(&w->rect));   /* its place shows the parent again */
     pthread_mutex_lock(&upd_lock);
     if (w->update) { pixman_region32_fini(w->update); delete w->update; w->update = NULL; }
@@ -2170,7 +2171,10 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
     tt::tt_ctl_destroy_locked(w, &orphan_ctl, &orphan_ops);
     __atomic_store_n(&w->extra, (uint8_t *)NULL, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&win_lock);
-    if (orphan_ctl && orphan_ops) orphan_ops->detach(orphan_ctl);
+    if (orphan_ctl && orphan_ops) {
+        tt_combo_forget(h);   /* unlink before dropping last ref so find_combo cannot bump refs 0->1 */
+        orphan_ops->detach(orphan_ctl);
+    }
     free(extra);
     tt_xwin_free(h);
     tt_imm_window_destroyed(how == DESTROY_THREAD_END);
