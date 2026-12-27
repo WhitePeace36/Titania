@@ -197,8 +197,9 @@ static DWORD WINAPI race_mutator_proc(LPVOID arg)
             /* Alternate between DeleteObject-while-selected (doomed) and normal deselect+delete */
             HGDIOBJ cur_bmp = GetCurrentObject(prev_dc, OBJ_BITMAP);
             if (iter & 2) {
-                if (cur_bmp) DeleteObject(cur_bmp);   /* doom while selected! */
-                DeleteDC(prev_dc);                    /* frees doomed bitmap on detach */
+                if (cur_bmp) DeleteObject(cur_bmp);   /* Win11 26100 (S120-GSA-12): selected bitmap survives DeleteObject */
+                DeleteDC(prev_dc);
+                if (cur_bmp) DeleteObject(cur_bmp);   /* free bitmap once deselected */
             } else {
                 DeleteDC(prev_dc);
                 if (cur_bmp) DeleteObject(cur_bmp);
@@ -428,18 +429,20 @@ static void test_peak_doomed_and_ddb_parity(void)
     for (DWORD i = 0; i < need + 2; i++) if (pens[i]) DeleteObject(pens[i]);
     free(pens);
 
-    /* (b) SelectObject replacing a doomed bitmap destroys it cleanly without losing the new bitmap */
+    /* (b) Win11 26100 (sweep120_win26100_{x64,x86}.tsv S120-GSA-12): DeleteObject on a selected bitmap
+     * returns TRUE without defer-deleting it; it survives deselect and is destroyed once deleted unselected */
     uint32_t *b1 = NULL, *b2 = NULL;
     HBITMAP hb1 = make_dib(16, -16, &b1);
     HBITMAP hb2 = make_dib(16, -16, &b2);
     HDC dc = CreateCompatibleDC(NULL);
     HGDIOBJ def = SelectObject(dc, hb1);
-    CHECK(def != NULL && DeleteObject(hb1), "doom selected hb1");
-    CHECK(GetObjectType(hb1) == OBJ_BITMAP, "doomed hb1 stays alive while selected");
-    CHECK(SelectObject(dc, hb2) == hb1, "SelectObject over doomed hb1 succeeds");
-    CHECK(GetObjectType(hb1) == 0, "doomed hb1 destroyed upon deselect");
+    CHECK(def != NULL && DeleteObject(hb1), "DeleteObject on selected hb1 returns TRUE");
+    CHECK(GetObjectType(hb1) == OBJ_BITMAP, "selected hb1 stays alive while selected");
+    CHECK(SelectObject(dc, hb2) == hb1, "SelectObject over hb1 succeeds");
+    CHECK(GetObjectType(hb1) == OBJ_BITMAP, "hb1 survives deselect (Win11 26100 S120-GSA-12)");
+    CHECK(DeleteObject(hb1) && GetObjectType(hb1) == 0, "hb1 destroyed by DeleteObject after deselect");
     CHECK(SelectObject(dc, def) == hb2, "deselect hb2");
-    CHECK(DeleteDC(dc) && DeleteObject(hb2), "cleanup doomed test");
+    CHECK(DeleteDC(dc) && DeleteObject(hb2), "cleanup bitmap test");
 
     /* (c) Non-DIB 32bpp vs 16bpp DDB SelectObject depth compatibility + 32bpp DDB BitBlt */
     HBITMAP ddb32 = CreateBitmap(16, 16, 1, 32, NULL);

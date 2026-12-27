@@ -2042,7 +2042,13 @@ static void wmf_enum_cleanup(void *p)
     const gdi_fns &g = fns();
     for (HGDIOBJ o : s->before) if (o) g.SelectObject(s->h, o);
     if (s->table) {
-        for (UINT i = 0; i < s->table_n; i++) if (s->table[i]) g.DeleteObject(s->table[i]);
+        for (UINT i = 0; i < s->table_n; i++) {
+            HGDIOBJ obj = s->table[i];
+            if (!obj) continue;
+            g.DeleteObject(obj);
+            gdi_guard gg;
+            if (gdi_obj *o = gdi_get(obj); o && !o->stock && o->selected) o->doomed = true;
+        }
         tt_heap_free(s->table);
     }
     if (s->d) tt_heap_free(s->d);
@@ -2461,18 +2467,39 @@ struct emf_enum_state {
     HGDIOBJ *table = nullptr;
     UINT table_n = 0;
     HDC h = nullptr;
+    HGDIOBJ before[3] = {};   /* pen, brush, font: deselected on SEH unwind so table objects can be freed */
     int saved = 0;
     emf_play_state st{};
     bool pushed = false;
+    bool restored = false;
 };
 /* On SEH unwind, Win11 keeps dc_playing incremented and SaveDC un-restored (callback_exceptions_1440),
- * so unwind only deletes table objects (marking selected ones doomed) and frees heap buffers. */
+ * so unwind only deselects table-owned objects (leaving SaveDC intact), deletes table objects
+ * (marking any still-pinned nested-SaveDC object doomed), and frees heap buffers. */
 static void emf_enum_unwind(void *p)
 {
     auto *s = (emf_enum_state *)p;
     const gdi_fns &g = fns();
     if (s->table) {
-        for (UINT i = 0; i < s->table_n; i++) if (s->table[i]) g.DeleteObject(s->table[i]);
+        if (s->h && !s->restored) {
+            static const UINT types[3] = { 1 /* OBJ_PEN */, 2 /* OBJ_BRUSH */, 6 /* OBJ_FONT */ };
+            for (int k = 0; k < 3; k++) {
+                if (!s->before[k]) continue;
+                HGDIOBJ cur = g.GetCurrentObject(s->h, types[k]);
+                if (!cur || cur == s->before[k]) continue;
+                for (UINT i = 0; i < s->table_n; i++)
+                    if (s->table[i] == cur) { g.SelectObject(s->h, s->before[k]); break; }
+            }
+        }
+        for (UINT i = 0; i < s->table_n; i++) {
+            HGDIOBJ obj = s->table[i];
+            if (!obj) continue;
+            g.DeleteObject(obj);
+            /* Selected HPEN/HBITMAP survive DeleteObject on Win11 (S120-GSA-12); mark doomed if still
+             * pinned in a nested SaveDC level after SEH unwind so RestoreDC/DeleteDC frees it. */
+            gdi_guard gg;
+            if (gdi_obj *o = gdi_get(obj); o && !o->stock && o->selected) o->doomed = true;
+        }
         tt_heap_free(s->table);
     }
     if (s->d) tt_heap_free(s->d);
@@ -2505,6 +2532,7 @@ static BOOL enum_emf(HDC h, HGDIOBJ hemf, emfenumproc_t fn, LPARAM lp, const REC
     s->h = h;
     const gdi_fns &g = fns();
     if (h) {
+        for (int i = 0; i < 3; i++) s->before[i] = g.GetCurrentObject(h, i < 2 ? i + 1 : 6 /* OBJ_FONT */);
         s->saved = g.SaveDC(h);
         g.SetTextAlign(h, 0);
         g.SetBkColor(h, 0xFFFFFF);
@@ -2542,7 +2570,7 @@ static BOOL enum_emf(HDC h, HGDIOBJ hemf, emfenumproc_t fn, LPARAM lp, const REC
     }
     dc_playing(h, -1);
     if (s->pushed) emf_cur = s->st.prev;
-    if (h) g.RestoreDC(h, s->saved);
+    if (h) { g.RestoreDC(h, s->saved); s->restored = true; }
     emf_enum_unwind(s);
     return ok;
 }

@@ -1351,6 +1351,7 @@ static WINAPI LONG tt_GetBitmapBits(HGDIOBJ h, LONG n, void *out)
     blit_pin pin;
     if (can_unlock) pin.pin(b, nullptr, nullptr);
     gdi_unlock_scope unlock(can_unlock);
+    if (want && !tt_mem_writable(out, want)) return 0;   /* the last error stays (sweep112); avoid partial clobber */
     for (int y = 0; y < bh && done < want; y++) {
         DWORD c = std::min<DWORD>((DWORD)ws, want - done);
         if (!tt_copy_short((uint8_t *)out + done, top + (long)y * pitch, (size_t)c)) return 0;   /* the last error stays (sweep112) */
@@ -1746,7 +1747,8 @@ static WINAPI int tt_GetDIBits(HDC hdc, HGDIOBJ hb, UINT start, UINT n, void *bi
             else if (core) { t[i * 3] = (uint8_t)c; t[i * 3 + 1] = (uint8_t)(c >> 8); t[i * 3 + 2] = (uint8_t)(c >> 16); }
             else { t[i * 4] = (uint8_t)c; t[i * 4 + 1] = (uint8_t)(c >> 8); t[i * 4 + 2] = (uint8_t)(c >> 16); t[i * 4 + 3] = 0; }
         }
-        if (!tt_poke_copy((uint8_t *)bi + bsz, t, (size_t)nc * (size_t)entry)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+        size_t ctsz = (size_t)nc * (size_t)entry;
+        if (!tt_mem_writable((uint8_t *)bi + bsz, ctsz) || !tt_poke_copy((uint8_t *)bi + bsz, t, ctsz)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
         if (!core) hdr.biClrUsed = 0;
     } else if (comp == 3 || comp == 6) {
         size_t msz = (comp == 6 || bsz >= 56) ? 16 : 12;
@@ -1758,7 +1760,7 @@ static WINAPI int tt_GetDIBits(HDC hdc, HGDIOBJ hb, UINT start, UINT n, void *bi
                 if (b->bpp == (int)bpp && b->bitfields && b->masks[3]) memcpy(m, b->masks, 16);
                 else if (bpp == 32) { m[0] = 0xFF0000; m[1] = 0x00FF00; m[2] = 0x0000FF; m[3] = 0xFF000000; }
                 else return 0;
-                tt_poke_copy((uint8_t *)bi + 40, m, 16);
+                if (!tt_mem_writable((uint8_t *)bi + 40, 16) || !tt_poke_copy((uint8_t *)bi + 40, m, 16)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
             } else if (!m[0] || !m[1] || !m[2] || !m[3] ||
                        (bpp == 16 && (m[0] | m[1] | m[2] | m[3]) > 0xFFFFu) ||
                        (m[0] & (m[1] | m[2] | m[3])) || (m[1] & (m[2] | m[3])) || (m[2] & m[3])) {
@@ -1773,7 +1775,7 @@ static WINAPI int tt_GetDIBits(HDC hdc, HGDIOBJ hb, UINT start, UINT n, void *bi
                 if (b->bpp == (int)bpp && b->bitfields) memcpy(m, b->masks, msz);
                 else if (bpp == 32) { m[0] = 0xFF0000; m[1] = 0x00FF00; m[2] = 0x0000FF; }
                 else { m[0] = 0x7C00; m[1] = 0x03E0; m[2] = 0x001F; }
-                tt_poke_copy((uint8_t *)bi + 40, m, msz);
+                if (!tt_mem_writable((uint8_t *)bi + 40, msz) || !tt_poke_copy((uint8_t *)bi + 40, m, msz)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
             }
         }
         memcpy(out.masks, m, 16);
@@ -2112,7 +2114,7 @@ static WINAPI __attribute__((noinline)) int get_object(HGDIOBJ h, int n, void *o
     }
     /* what cannot be written: 0, with ERROR_NOACCESS for a 32-bit program only (sweep112, gdiptr.GetObjectW.out; own test gdi.c:678 on
      * Windows) and for a font that GetObjectA converts */
-    auto put = [out, ansi, o](const void *from, size_t len) { bool ok = tt_poke_copy(out, from, len); if (!ok && (!TT_64 || (ansi && o->type == G_FONT))) tt_set_last_error(ERROR_NOACCESS); return ok; };
+    auto put = [out, ansi, o](const void *from, size_t len) { bool ok = tt_mem_writable(out, len) && tt_poke_copy(out, from, len); if (!ok && (!TT_64 || (ansi && o->type == G_FONT))) tt_set_last_error(ERROR_NOACCESS); return ok; };
     uint32_t un = (uint32_t)n;   /* Win11 treats cb as unsigned (own test wave_951:122, sweep298 values.GetObject*.size_-1) */
     switch (o->type) {
     case G_PEN: {
@@ -2276,6 +2278,12 @@ WINAPI BOOL tt_gdi::tt_DeleteObject(HGDIOBJ h)
             fh = tt_mf_detach_fh(o);
             dc_free(static_cast<gdi_dc *>(o), &late);
         } else {
+            /* Win11 26100 (S120-GSA-12): DeleteObject on a selected HBITMAP or HPEN returns TRUE without
+             * defer-deleting it; HBRUSH/HFONT/HPALETTE/HRGN stay doomed. Keep doomed when a deselected
+             * bitmap is only transiently pinned by an unlocked blit (in_dc == nullptr). */
+            if ((o->type == G_BITMAP && static_cast<gdi_bitmap *>(o)->in_dc != nullptr) ||
+                ((o->type == G_PEN || o->type == G_EXTPEN) && o->selected))
+                return TRUE;
             tt_mf_object_deleted(o->handle);
             if (o->selected) { o->doomed = true; return TRUE; }   /* freed when deselected */
             fh = tt_mf_detach_fh(o);

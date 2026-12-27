@@ -760,8 +760,9 @@ static void test_ui_part_b(void)
     CHECK(!SetForegroundWindow(w_msg), "SIB5A-8: SetForegroundWindow(message_only) must fail");
     CHECK(SetActiveWindow(w_dis) == NULL, "SIB5A-8: SetActiveWindow(WS_DISABLED) must return NULL");
     CHECK(SetActiveWindow(w_msg) == NULL, "SIB5A-8: SetActiveWindow(message_only) must return NULL");
+    /* Win11 26100 (sweep120_win26100_{x64,x86}.tsv S120-GSA-09): SetActiveWindow(child) returns NULL without activating parent */
     HWND prev_a = SetActiveWindow(w_child);
-    CHECK(prev_a == w2 && GetActiveWindow() == w1, "SIB5A-8: SetActiveWindow(child) must walk to root w1 (prev=%p act=%p)", prev_a, GetActiveWindow());
+    CHECK(prev_a == NULL && GetActiveWindow() == w2, "SIB5A-8: SetActiveWindow(child) must return NULL and keep w2 (prev=%p act=%p)", prev_a, GetActiveWindow());
     CHECK(SetFocus(w_dis) == NULL, "SIB5A-8: SetFocus(WS_DISABLED) must fail");
     CHECK(SetFocus(w_msg) == NULL, "SIB5A-8: SetFocus(message_only) must fail");
 

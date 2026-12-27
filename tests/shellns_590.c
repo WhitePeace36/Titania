@@ -850,7 +850,9 @@ static void links(void)
     DWORD t0 = GetTickCount();
     CHECK(IPersistFile_Load(pf, in_dir(L"r.lnk"), 0) == S_OK && IShellLinkW_GetPath(sl, path, MAX_PATH, NULL, 0) == S_OK && !lstrcmpiW(path, L"C:\\windows"), "load %ls", path);
     CHECK(GetTickCount() - t0 < 2000, "in %lu ms", GetTickCount() - t0);
-    CHECK(IShellLinkDataList_CopyDataBlock(dl, 0xB0000000 + 129999, &block) == E_FAIL, "its last block");
+    block = NULL;
+    CHECK(IShellLinkDataList_CopyDataBlock(dl, 0xB0000000 + 129999, &block) == S_OK && block && ((DWORD *)block)[0] == 8 && ((DWORD *)block)[1] == 0xB0000000 + 129999, "its last block");
+    if (block) LocalFree(block);
     IPersistFile_Release(pf); IShellLinkDataList_Release(dl); IShellLinkW_Release(sl);
     DeleteFileW(in_dir(L"r.lnk"));
 }

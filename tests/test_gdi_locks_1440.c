@@ -110,7 +110,7 @@ static void part_bits(void)
             HGDIOBJ old = NULL;
             CHECK(dc && b);
             if (px) memset(px, 1, W * H * 4); else CHECK(SetBitmapBits(b, W * H * 4, buf) == W * H * 4);
-            if (c >= 4) { CHECK((old = SelectObject(dc, b)) != NULL); CHECK(DeleteObject(b)); }   /* freed when it leaves the DC */
+            if (c >= 4) { CHECK((old = SelectObject(dc, b)) != NULL); CHECK(DeleteObject(b)); }   /* Win11 26100 (S120-GSA-12): selected HBITMAP survives DeleteObject */
             LONG n = ready;
             while (ready - n < 3) Sleep(0);
             worst = 0; busy = 1;
@@ -118,8 +118,18 @@ static void part_bits(void)
             if (c < 2) CHECK(DeleteObject(b));
             else if (c == 2) CHECK(SetBitmapBits(b, W * H * 4, buf) == W * H * 4);
             else if (c == 3) CHECK(GetBitmapBits(b, W * H * 4, buf) == W * H * 4);
-            else if (c == 4) CHECK(DeleteDC(dc));
-            else CHECK(SelectObject(dc, old) == b);
+            else if (c == 4) {
+                /* Win11 26100 (S120-GSA-12: bmp=1/7/7): selected HBITMAP survives DeleteDC until post-deselect DeleteObject */
+                CHECK(DeleteDC(dc));
+                CHECK(GetObjectType(b) == OBJ_BITMAP);
+                if (i == 0) { MEMORY_BASIC_INFORMATION m0; CHECK(VirtualQuery(px, &m0, sizeof m0) && m0.State == MEM_COMMIT); }
+                CHECK(DeleteObject(b));
+            } else {
+                CHECK(SelectObject(dc, old) == b);
+                CHECK(GetObjectType(b) == OBJ_BITMAP);
+                if (i == 0) { MEMORY_BASIC_INFORMATION m0; CHECK(VirtualQuery(px, &m0, sizeof m0) && m0.State == MEM_COMMIT); }
+                CHECK(DeleteObject(b));
+            }
             t = (LONGLONG)__rdtsc() - t;
             busy = 0;
             n = ready;

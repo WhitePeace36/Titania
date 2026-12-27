@@ -2501,8 +2501,9 @@ static WINAPI BOOL tt_InitCommonControlsEx(const DWORD *icc)
 {
     if (!icc || !tt_mem_readable(icc, 8) || icc[0] != 8) return FALSE;
     register_classes();
-    DWORD valid = comctl_v6_active() ? 0x0000FFFFu : 0x00007FFFu;
-    return (icc[1] & ~valid) == 0 ? TRUE : FALSE;
+    /* Win11 26100 (S120-GSA-16, p14.ctrl.init.bad_class): v5 rejects ICC_LINK_CLASS (0x8000) but ignores bits >= 0x10000 */
+    if (!comctl_v6_active() && (icc[1] & 0x00008000u)) return FALSE;
+    return TRUE;
 }
 static WORD mui_lang;
 static WINAPI void tt_InitMUILanguage(WORD lang) { __atomic_store_n(&mui_lang, lang, __ATOMIC_RELEASE); }

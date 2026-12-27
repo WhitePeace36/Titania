@@ -904,7 +904,7 @@ static WINAPI BOOL tt_PatBlt(HDC h, int x, int y, int w, int hh, DWORD rop)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc) return FALSE;
-    if (rop_uses_src(rop)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (rop_uses_src(rop)) return FALSE;   /* Win11 26100 (S120-GSA-15): preserves LastError */
     if (dc->mf) { tt_mf_patblt(dc, x, y, w, hh, rop); return TRUE; }
     return blit(dc, x, y, w, hh, nullptr, 0, 0, 0, 0, rop, 0);
 }

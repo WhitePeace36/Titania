@@ -49,16 +49,19 @@ static void test_restoredc_busy_bitmap_and_ic(void)
     int saved = SaveDC(dc1);
     CHECK(saved > 0, "SaveDC failed");
 
-    /* Deselect bm from dc1 and select it into dc2 */
+    /* Win11 26100 (sweep120_win26100_{x64,x86}.tsv S120-GSA-13): SaveDC pins bm to dc1,
+     * so dc2 cannot steal bm while it is on dc1's SaveDC stack and RestoreDC brings bm back. */
     CHECK(SelectObject(dc1, def1) == bm, "deselect bm from dc1 failed");
-    HGDIOBJ def2 = SelectObject(dc2, bm);
-    CHECK(def2 != NULL, "SelectObject dc2 failed");
+    CHECK(SelectObject(dc2, bm) == NULL, "SelectObject dc2 must fail while bm is pinned on dc1 SaveDC stack");
 
-    /* RestoreDC must not steal bm from dc2 */
     CHECK(RestoreDC(dc1, -1), "RestoreDC failed");
-    CHECK(GetCurrentObject(dc2, OBJ_BITMAP) == bm, "RestoreDC stole bitmap from dc2");
-    CHECK(GetCurrentObject(dc1, OBJ_BITMAP) == def1, "RestoreDC left stale bitmap handle in dc1");
+    CHECK(GetCurrentObject(dc1, OBJ_BITMAP) == bm, "RestoreDC must restore pinned bm into dc1");
+    CHECK(GetCurrentObject(dc2, OBJ_BITMAP) != bm, "dc2 must not hold bm");
 
+    /* Once deselected with an empty SaveDC stack, bm can be selected into dc2 cleanly */
+    CHECK(SelectObject(dc1, def1) == bm, "deselect bm after RestoreDC failed");
+    HGDIOBJ def2 = SelectObject(dc2, bm);
+    CHECK(def2 != NULL && GetCurrentObject(dc2, OBJ_BITMAP) == bm, "SelectObject dc2 failed after unpin");
     SelectObject(dc2, def2);
     DeleteObject(bm);
     DeleteDC(dc2);

@@ -355,7 +355,7 @@ WINAPI UINT tt_gdi::tt_GetDIBColorTable(HDC h, UINT start, UINT n, uint8_t *out)
     UINT c = start < (UINT)dc->surface->ncolors ? std::min<UINT>(n, (UINT)dc->surface->ncolors - start) : 0;
     uint32_t table[256];   /* 0x00RRGGBB is an RGBQUAD */
     for (UINT i = 0; i < c; i++) table[i] = dc->surface->pal[start + i] & 0xFFFFFF;
-    if (!tt_poke_copy(out, table, (size_t)c * 4)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+    if (c && (!tt_mem_writable(out, (size_t)c * 4) || !tt_poke_copy(out, table, (size_t)c * 4))) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     return c;
 }
 WINAPI UINT tt_gdi::tt_SetDIBColorTable(HDC h, UINT start, UINT n, const uint8_t *in)

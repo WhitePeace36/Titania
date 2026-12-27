@@ -2101,14 +2101,7 @@ static WINAPI HWND tt_SetActiveWindow(HWND h)
     if (h == tt_GetDesktopWindow()) return NULL;
     tt_window *w = tt_window_get(h);
     if (!w) { if (!tt_xwin_owner(h, NULL)) tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return NULL; }
-    if (tt_is_child(w)) {
-        for (int d = 0; d < 64 && w && tt_is_child(w); d++) {
-            if (!w->parent) return prev;
-            w = tt_window_get(w->parent);
-        }
-        if (!w || w->destroyed || tt_is_child(w)) return prev;
-        h = w->hwnd;
-    }
+    if (tt_is_child(w)) return NULL;   /* Win11 26100 (S120-GSA-09): child windows are rejected, not walked to parent */
     if (!w->enabled || (w->style & WS_DISABLED) || w->message_only) return NULL;
     if (!own_input_queue(w)) return NULL;
     if (hooked(WH_CBT_) && h != prev && cbt_refuses_activation(h, false)) return NULL;

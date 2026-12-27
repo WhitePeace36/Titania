@@ -16775,3 +16775,12 @@ src/user32_window.cpp                ^test_s121_u32_misc_1440\b
 src/user32_input.cpp                 ^test_s121_u32_misc_1440\b
 src/stdctrls.cpp                     ^test_s121_u32_misc_1440\b
 tests/test_s121_u32_misc_1440.c      ^test_s121_u32_misc_1440\b
+# Sweep-120 Wave B (S120-OPEN-2/3/13/14/24/25 + SIB-PARTIAL-WRITE + EMF SEH unwind)
+src/user32_geom.cpp              ^test_s120_gdi_ui_ctl_1440\b
+src/gdi.cpp                      ^test_s120_gdi_ui_ctl_1440\b
+src/gdi_dc.cpp                   ^test_s120_gdi_ui_ctl_1440\b
+src/gdi_blit.cpp                 ^test_s120_gdi_ui_ctl_1440\b
+src/gdi_misc.cpp                 ^test_s120_gdi_ui_ctl_1440\b
+src/metafile.cpp                 ^test_s120_gdi_ui_ctl_1440\b
+src/comctl32.cpp                 ^test_s120_gdi_ui_ctl_1440\b
+tests/test_s120_gdi_ui_ctl_1440.c ^test_s120_gdi_ui_ctl_1440\b
