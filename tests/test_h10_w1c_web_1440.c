@@ -573,7 +573,7 @@ static void test_h10w6_msxml_http(void)
         VariantInit(&vAsync); vAsync.vt = VT_BOOL; vAsync.boolVal = VARIANT_FALSE;
         VariantInit(&vEmpty);
 
-        /* Oversized SAFEARRAY (> 256 MiB TT_HTTP_UPLOAD_MAX) must fail cleanly with E_OUTOFMEMORY */
+        /* Oversized SAFEARRAY with unmapped tail past "x" must fail cleanly with E_INVALIDARG (no crash or artificial cap) */
         hr = IXMLHTTPRequest_open(req, bMethod, bUrl, vAsync, vEmpty, vEmpty);
         CHECK(hr == S_OK, "H10W-6 open(1) failed: 0x%08lx", (unsigned long)hr);
         SAFEARRAY fakeSa;
@@ -587,7 +587,7 @@ static void test_h10w6_msxml_http(void)
         vBig.vt = VT_ARRAY | VT_UI1;
         vBig.parray = &fakeSa;
         hr = IXMLHTTPRequest_send(req, vBig);
-        CHECK(hr == E_OUTOFMEMORY, "H10W-6 >256MiB SAFEARRAY expected E_OUTOFMEMORY, got 0x%08lx", (unsigned long)hr);
+        CHECK(hr == E_INVALIDARG, "H10W-6 >256MiB unmapped SAFEARRAY expected E_INVALIDARG, got 0x%08lx", (unsigned long)hr);
 
         /* Valid small SAFEARRAY POST succeeds end-to-end via tt_http_write-before-start */
         hr = IXMLHTTPRequest_open(req, bMethod, bUrl, vAsync, vEmpty, vEmpty);

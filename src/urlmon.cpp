@@ -5354,7 +5354,7 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
     static constexpr DWORD BSCF_DATAFULLYAVAIL_ = 0x00000008u;
     static constexpr HRESULT INET_E_REDIRECT_FAILED_ = (HRESULT)0x800C0014u;
     static constexpr DWORD BINDINFO_OPTIONS_DISABLEAUTOREDIRECTS_ = 0x40000000u;
-    static constexpr int MAX_REDIRECTS_ = 10;
+    static constexpr int MAX_REDIRECTS_ = 10; /* Win11 urlmon default redirect limit (pinned by wave_1306_urlmon_closure) */
 
     /* Separate COM object handed to a MIME filter as both pfd.pProtocol and pOIProtSink.
      * Does NOT hold a permanent ref on BindProtocolObj (avoiding cycles); detached under mu_
@@ -7486,6 +7486,56 @@ static IStream_um *open_file_stream(const std::u16string &path, std::shared_ptr<
     return stm;
 }
 
+/* Create a unique temp file in GetTempPathW without MAX_PATH (260) stack limits so long Z: paths work. */
+static bool create_temp_file_u16(const char16_t *prefix, DWORD attrs, std::u16string &out_path, HANDLE *out_handle)
+{
+    static std::atomic<unsigned> g_tmp_seq{ 0 };
+    auto gtp = api<DWORD (WINAPI *)(DWORD, WCHAR *)>("kernel32", "GetTempPathW");
+    auto cf = api<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
+    auto ch = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+    if (!gtp || !cf || (!out_handle && !ch)) return false;
+    std::u16string dir;
+    bool got_dir = false;
+    for (int tries = 0; tries < 4; tries++) {
+        DWORD need = gtp(0, nullptr);
+        if (!need || need == UINT32_MAX) return false;
+        if (!tt::try_str_reset_resize(dir, (size_t)need + 1)) return false;
+        DWORD got = gtp(need + 1, (WCHAR *)dir.data());
+        if (!got) return false;
+        if (got <= need) { dir.resize(got); got_dir = true; break; }
+    }
+    if (!got_dir || dir.empty()) return false;
+    if (dir.back() != u'\\' && dir.back() != u'/') {
+        if (!tt::try_str_reserve(dir, dir.size() + 1)) return false;
+        dir.push_back(u'\\');
+    }
+    unsigned pid = (unsigned)getpid();
+    for (int tries = 0; tries < 256; tries++) {
+        unsigned seq = g_tmp_seq.fetch_add(1, std::memory_order_relaxed);
+        char tail[48];
+        int tl = snprintf(tail, sizeof tail, "%x_%x.tmp", pid, seq);
+        if (tl <= 0) return false;
+        std::u16string cand;
+        size_t pfx_len = 0;
+        while (prefix && prefix[pfx_len]) pfx_len++;
+        if (!tt::try_str_reserve(cand, dir.size() + pfx_len + (size_t)tl)) return false;
+        cand.assign(dir);
+        if (pfx_len) cand.append(prefix, pfx_len);
+        for (int i = 0; i < tl; i++) cand.push_back((char16_t)(unsigned char)tail[i]);
+        HANDLE h = cf((const WCHAR *)cand.c_str(), 0x40000000u /* GENERIC_WRITE */, 1 /* FILE_SHARE_READ */,
+                      nullptr, 1 /* CREATE_NEW */, attrs, nullptr);
+        if (h != (HANDLE)(LONG_PTR)-1) {
+            out_path = std::move(cand);
+            if (out_handle) *out_handle = h;
+            else if (ch) ch(h);
+            return true;
+        }
+        DWORD err = tt_get_last_error();
+        if (err != 80u /* ERROR_FILE_EXISTS */ && err != 183u /* ERROR_ALREADY_EXISTS */) return false;
+    }
+    return false;
+}
+
 /* A download body: in memory up to 16 MiB, then in a temp file (Windows also streams downloads from a file),
    so a large download is neither truncated nor held in memory */
 class SpillBody {
@@ -7506,20 +7556,17 @@ class SpillBody {
     }
     bool spill()
     {
-        auto gtp = api<DWORD (WINAPI *)(DWORD, WCHAR *)>("kernel32", "GetTempPathW");
-        auto gtf = api<UINT (WINAPI *)(const WCHAR *, const WCHAR *, UINT, WCHAR *)>("kernel32", "GetTempFileNameW");
-        auto cf = api<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
-        WCHAR dir[260], name[260];
-        DWORD n = gtp ? gtp(260, dir) : 0;
-        if (!n || n >= 260 || !gtf || !cf || !gtf(dir, (const WCHAR *)u"url", 0, name)) return false;
+        std::u16string path;
+        HANDLE h = (HANDLE)(LONG_PTR)-1;
+        if (!create_temp_file_u16(u"url", 0x100 /* FILE_ATTRIBUTE_TEMPORARY */, path, &h)) return false;
         auto f = tt::try_make_shared<SpillFile>();
         if (!f) {
-            if (auto df = api<BOOL (WINAPI *)(const WCHAR *)>("kernel32", "DeleteFileW")) df(name);
+            if (auto ch = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")) ch(h);
+            if (auto df = api<BOOL (WINAPI *)(const WCHAR *)>("kernel32", "DeleteFileW")) df((const WCHAR *)path.c_str());
             return false;
         }
-        f->path = (const char16_t *)name;   /* GetTempFileNameW created it: ~SpillFile deletes it */
-        h_ = cf(name, 0x40000000u /* GENERIC_WRITE */, 1 /* FILE_SHARE_READ */, nullptr, 2 /* CREATE_ALWAYS */, 0x100 /* FILE_ATTRIBUTE_TEMPORARY */, nullptr);
-        if (h_ == (HANDLE)(LONG_PTR)-1) return false;
+        f->path = std::move(path);   /* create_temp_file_u16 created it: ~SpillFile deletes it */
+        h_ = h;
         file_ = std::move(f);
         if (!write(mem_.data(), mem_.size())) { close(); file_.reset(); return false; }
         std::vector<BYTE>().swap(mem_);
@@ -14108,7 +14155,18 @@ static WINAPI BOOL tt_WriteHitLogging(const HIT_LOGGING_INFO_ *lpLogginginfo)
         }
     }
     pthread_mutex_lock(&g_urlmon_ext_lock);
-    if (g_hit_log_urls.size() >= 64) g_hit_log_urls.erase(g_hit_log_urls.begin());
+    if (g_hit_log_urls.size() == g_hit_log_urls.capacity()) {
+        size_t next_cap = g_hit_log_urls.capacity() ? g_hit_log_urls.capacity() * 2 : 16;
+        size_t bytes = 0;
+        if (next_cap < g_hit_log_urls.size() + 1 ||
+            !tt::checked_mul(next_cap, sizeof(std::string), &bytes) ||
+            !tt::try_alloc_probe(bytes)) {
+            pthread_mutex_unlock(&g_urlmon_ext_lock);
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        g_hit_log_urls.reserve(next_cap);
+    }
     g_hit_log_urls.push_back(std::move(url));
     pthread_mutex_unlock(&g_urlmon_ext_lock);
     return TRUE;
@@ -14240,17 +14298,10 @@ static WINAPI HRESULT tt_URLDownloadToFileA(tt::IUnknown *pCaller, const char *s
     return tt_URLDownloadToFileW(pCaller, (const WCHAR *)wurl.c_str(), (const WCHAR *)wfile.c_str(), dwReserved, lpfnCB);
 }
 
-static WINAPI HRESULT tt_URLDownloadToCacheFileW(tt::IUnknown *pCaller, const WCHAR *szURL, WCHAR *szFileName,
-                                                 DWORD cchFileName, DWORD dwReserved, IBindStatusCallback_ *lpfnCB)
+static HRESULT url_download_to_cache_file_u16(tt::IUnknown *pCaller, const std::u16string &url_s,
+                                              std::u16string &out_path, bool *out_cached, DWORD dwReserved, IBindStatusCallback_ *lpfnCB)
 {
-    if (!szURL || !szFileName || cchFileName == 0) return E_INVALIDARG_;
-    size_t out_bytes = 0;
-    if (!tt::checked_mul((size_t)cchFileName, sizeof(WCHAR), &out_bytes) || !tt_mem_writable(szFileName, out_bytes))
-        return E_POINTER;
-
-    std::u16string url_s;
-    if (!read_guest_wstr(szURL, url_s) || url_s.empty()) return E_INVALIDARG_;
-
+    if (out_cached) *out_cached = false;
     auto create_cache = api<BOOL (WINAPI *)(const WCHAR *, DWORD, const WCHAR *, WCHAR *, DWORD)>("wininet", "CreateUrlCacheEntryW");
     auto commit_cache = api<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, FILETIME, FILETIME, DWORD, WCHAR *, DWORD, const WCHAR *, const WCHAR *)>("wininet", "CommitUrlCacheEntryW");
     auto df = api<BOOL (WINAPI *)(const WCHAR *)>("kernel32", "DeleteFileW");
@@ -14266,35 +14317,68 @@ static WINAPI HRESULT tt_URLDownloadToCacheFileW(tt::IUnknown *pCaller, const WC
     if (dot != std::u16string::npos && (sep == std::u16string::npos || dot > sep) && dot + 1 < endp && endp - dot <= 16)
         ext = url_s.substr(dot + 1, endp - dot - 1);
 
-    WCHAR cache_path[1024] = {};
+    std::u16string cache_path;
     bool have_cache = false;
-    if (create_cache && create_cache((const WCHAR *)url_s.c_str(), 0, ext.empty() ? nullptr : (const WCHAR *)ext.c_str(), cache_path, 0))
-        have_cache = true;
+    if (create_cache) {
+        std::unique_ptr<WCHAR[]> buf(new (std::nothrow) WCHAR[4096]);
+        if (!buf) return E_OUTOFMEMORY_;
+        buf[0] = 0;
+        if (create_cache((const WCHAR *)url_s.c_str(), 0, ext.empty() ? nullptr : (const WCHAR *)ext.c_str(), buf.get(), 0)) {
+            size_t clen = tt_wcslen(buf.get());
+            if (!tt::try_str_reset_resize(cache_path, clen)) {
+                if (df) df(buf.get());
+                return E_OUTOFMEMORY_;
+            }
+            memcpy(cache_path.data(), buf.get(), clen * sizeof(WCHAR));
+            have_cache = true;
+        }
+    }
     if (!have_cache) {
-        auto gtp = api<DWORD (WINAPI *)(DWORD, WCHAR *)>("kernel32", "GetTempPathW");
-        auto gtfn = api<UINT (WINAPI *)(const WCHAR *, const WCHAR *, UINT, WCHAR *)>("kernel32", "GetTempFileNameW");
-        WCHAR tmpdir[512] = {};
-        if (!gtp || !gtfn) return E_FAIL_;
-        DWORD tlen = gtp(512, tmpdir);
-        if (tlen == 0 || tlen >= 512 || !gtfn(tmpdir, (const WCHAR *)u"url", 0, cache_path))
+        if (!create_temp_file_u16(u"url", 0x80 /* FILE_ATTRIBUTE_NORMAL */, cache_path, nullptr))
             return E_FAIL_;
     }
 
-    HRESULT hr = tt_URLDownloadToFileW(pCaller, (const WCHAR *)url_s.c_str(), cache_path, dwReserved, lpfnCB);
+    HRESULT hr = tt_URLDownloadToFileW(pCaller, (const WCHAR *)url_s.c_str(), (const WCHAR *)cache_path.c_str(), dwReserved, lpfnCB);
     if (FAILED(hr)) {
-        if (df) df(cache_path);
+        if (df) df((const WCHAR *)cache_path.c_str());
         return hr;
     }
 
     if (have_cache && commit_cache) {
         FILETIME z = {};
         WCHAR hdr[] = { 'H','T','T','P','/','1','.','0',' ','2','0','0',' ','O','K','\r','\n','\r','\n',0 };
-        commit_cache((const WCHAR *)url_s.c_str(), cache_path, z, z, 1 /* NORMAL_CACHE_ENTRY */, hdr, 19, nullptr, nullptr);
+        commit_cache((const WCHAR *)url_s.c_str(), (const WCHAR *)cache_path.c_str(), z, z, 1 /* NORMAL_CACHE_ENTRY */, hdr, 19, nullptr, nullptr);
     }
 
-    size_t len = tt_wcslen(cache_path);
-    if (len + 1 > (size_t)cchFileName) return HRESULT_INSUF_BUF_;
-    memcpy(szFileName, cache_path, (len + 1) * sizeof(WCHAR));
+    out_path = std::move(cache_path);
+    if (out_cached) *out_cached = have_cache;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_URLDownloadToCacheFileW(tt::IUnknown *pCaller, const WCHAR *szURL, WCHAR *szFileName,
+                                                 DWORD cchFileName, DWORD dwReserved, IBindStatusCallback_ *lpfnCB)
+{
+    if (!szURL || !szFileName || cchFileName == 0) return E_INVALIDARG_;
+    size_t out_bytes = 0;
+    if (!tt::checked_mul((size_t)cchFileName, sizeof(WCHAR), &out_bytes) || !tt_mem_writable(szFileName, out_bytes))
+        return E_POINTER;
+
+    std::u16string url_s;
+    if (!read_guest_wstr(szURL, url_s) || url_s.empty()) return E_INVALIDARG_;
+
+    std::u16string cache_path;
+    bool cached = false;
+    HRESULT hr = url_download_to_cache_file_u16(pCaller, url_s, cache_path, &cached, dwReserved, lpfnCB);
+    if (FAILED(hr)) return hr;
+
+    if (cache_path.size() + 1 > (size_t)cchFileName) {
+        if (!cached) {
+            if (auto df = api<BOOL (WINAPI *)(const WCHAR *)>("kernel32", "DeleteFileW"))
+                df((const WCHAR *)cache_path.c_str());
+        }
+        return HRESULT_INSUF_BUF_;
+    }
+    memcpy(szFileName, cache_path.c_str(), (cache_path.size() + 1) * sizeof(WCHAR));
     return S_OK;
 }
 
@@ -14304,15 +14388,22 @@ static WINAPI HRESULT tt_URLDownloadToCacheFileA(tt::IUnknown *pCaller, const ch
     if (!szURL || !szFileName || cchFileName == 0) return E_INVALIDARG_;
     if (!tt_mem_writable(szFileName, cchFileName)) return E_POINTER;
     std::u16string wurl;
-    if (!acp_to_u16_um(szURL, wurl)) return E_INVALIDARG_;
-    WCHAR wpath[1024] = {};
-    HRESULT hr = tt_URLDownloadToCacheFileW(pCaller, (const WCHAR *)wurl.c_str(), wpath, 1024, dwReserved, lpfnCB);
+    if (!acp_to_u16_um(szURL, wurl) || wurl.empty()) return E_INVALIDARG_;
+    std::u16string wpath;
+    bool cached = false;
+    HRESULT hr = url_download_to_cache_file_u16(pCaller, wurl, wpath, &cached, dwReserved, lpfnCB);
     if (FAILED(hr)) return hr;
+    auto drop_temp = [&]() {
+        if (!cached) {
+            if (auto df = api<BOOL (WINAPI *)(const WCHAR *)>("kernel32", "DeleteFileW"))
+                df((const WCHAR *)wpath.c_str());
+        }
+    };
     auto wc2mb = api<int (WINAPI *)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *)>("kernel32", "WideCharToMultiByte");
-    if (!wc2mb) return E_FAIL_;
-    int need = wc2mb(0 /* CP_ACP */, 0, wpath, -1, nullptr, 0, nullptr, nullptr);
-    if (need <= 0 || (DWORD)need > cchFileName) return HRESULT_INSUF_BUF_;
-    if (wc2mb(0, 0, wpath, -1, szFileName, (int)cchFileName, nullptr, nullptr) <= 0) return E_FAIL_;
+    if (!wc2mb) { drop_temp(); return E_FAIL_; }
+    int need = wc2mb(0 /* CP_ACP */, 0, (const WCHAR *)wpath.c_str(), -1, nullptr, 0, nullptr, nullptr);
+    if (need <= 0 || (DWORD)need > cchFileName) { drop_temp(); return HRESULT_INSUF_BUF_; }
+    if (wc2mb(0, 0, (const WCHAR *)wpath.c_str(), -1, szFileName, need, nullptr, nullptr) <= 0) { drop_temp(); return E_FAIL_; }
     return S_OK;
 }
 

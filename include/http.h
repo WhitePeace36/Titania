@@ -51,7 +51,6 @@ struct tt_http_conn_info {
     int local_port = 0, remote_port = 0;
 };
 
-constexpr size_t TT_HTTP_UPLOAD_MAX = 256u << 20;
 constexpr size_t TT_HTTP_UPLOAD_WAIT = 4u << 20;             /* so much of a body in pieces may lie here unsent, then the writer waits */
 
 enum { TT_HTTP_DECOMP_GZIP = 1u, TT_HTTP_DECOMP_DEFLATE = 2u };
@@ -76,11 +75,12 @@ struct tt_http_req {
     bool chunked_upload = false;                              /* streaming upload without known Content-Length (Transfer-Encoding: chunked) */
     long max_redirects = 30;                                  /* CURLOPT_MAXREDIRS */
     DWORD secure_protocols = 0;                               /* WINHTTP_FLAG_SECURE_PROTOCOL_* (0: default) */
-    size_t max_resp_hdr = 1u << 20;                           /* cap on raw response header bytes (1 MiB default) */
+    size_t max_resp_hdr = 0;                                  /* 0: unlimited; cap on raw response header bytes when non-zero */
     bool want_tls = false;                                    /* capture the TLS peer (tt_http_tls_peer); off: no cost */
     bool check_revocation = false;                            /* no request to an https server whose certificates may be revoked */
     bool revocation_offline_ok = false;                       /* ... but a list that cannot be fetched is no reason */
     bool hold_send = false;                                   /* connected: wait for tt_http_send_go before sending */
+    std::string client_cert_der, client_key_der;              /* optional mTLS client cert + private key (DER; key wiped on clear/dtor) */
 
     /* transfer state, under mu */
     pthread_mutex_t start_mu;                                 /* serializes concurrent start() mutations on a handle */
@@ -105,7 +105,7 @@ struct tt_http_req {
     uint64_t last_data_ms = 0;
     uint64_t up_moved = 0; bool up_ask = false;                /* a writer that waits: the server took something then; asks the transfer to look */
     bool websocket = false;                                   /* WinHTTP upgrade: ws/wss handshake, the connection is kept */
-    void *ws_curl = nullptr; void *ws_hdrs = nullptr;          /* after a 101: the libcurl handle (tt_ws_take moves it out) */
+    void *ws_curl = nullptr; void *ws_hdrs = nullptr; void *ws_multi = nullptr;  /* after a 101: libcurl handles (tt_ws_take moves them out) */
     tt_http_share *xfer_share = nullptr;                       /* pinned ref for the active transfer thread */
     tt_http_share *ws_share = nullptr;                         /* pinned ref for ws_curl until tt_ws_take / cleanup */
     tt_http_share_box *ws_box = nullptr;                       /* pinned CURLSH box for ws_curl until tt_ws_take / cleanup */
@@ -122,13 +122,22 @@ inline bool tt_http_headers_done(tt_http_req *r) { pthread_mutex_lock(&r->mu); b
 inline bool tt_http_is_done(tt_http_req *r) { pthread_mutex_lock(&r->mu); bool d = r->done; pthread_mutex_unlock(&r->mu); return d; }
 inline bool tt_http_is_started(tt_http_req *r) { pthread_mutex_lock(&r->mu); bool s = r->started; pthread_mutex_unlock(&r->mu); return s; }
 inline long tt_http_status(tt_http_req *r) { pthread_mutex_lock(&r->mu); long s = r->status; pthread_mutex_unlock(&r->mu); return s; }
+inline void tt_http_set_upload_size(tt_http_req *r, uint64_t total, bool chunked = false)
+{
+    if (!r) return;
+    r->upload_total = chunked ? 0 : total;
+    r->chunked_upload = chunked;
+}
 inline void tt_http_end_upload(tt_http_req *r) { pthread_mutex_lock(&r->mu); r->upload_eof = true; pthread_cond_broadcast(&r->cv); pthread_mutex_unlock(&r->mu); }
+/* Attach (or clear when cert_len == 0 && key_len == 0) DER-encoded client cert + private key for mTLS (OpenSSL libcurl). */
+bool tt_http_set_client_cert(tt_http_req *r, const uint8_t *cert_der, size_t cert_len,
+                             const uint8_t *key_der, size_t key_len);
 
 bool tt_http_available(void);                          /* libcurl could be loaded */
 bool tt_http_start(tt_http_req *r);                    /* false: TT_HTTP_NOLIB (r->err set) */
-/* A piece of the body. send_ms < 0: never waits, up to TT_HTTP_UPLOAD_MAX lie here. Else the call waits for the network, at most
+/* A piece of the body. send_ms < 0: never waits (buffered until OOM). Else the call waits for the network, at most
  * send_ms while the server takes nothing (0: no limit). Once the server has answered with 300 or more the call does not
- * wait: up to TT_HTTP_UPLOAD_MAX are kept until the transfer is over, only then the rest is dropped: true, as if it were sent.
+ * wait, buffering until the transfer ends and dropping the rest afterwards: true, as if it were sent.
  * false: *why, TT_HTTP_OK for no memory or a buffer that cannot be read */
 bool tt_http_write(tt_http_req *r, const void *p, size_t n, long send_ms = -1, tt_http_err *why = nullptr);
 bool tt_http_write_waits(tt_http_req *r, size_t n);    /* a write of n bytes would have to wait now */

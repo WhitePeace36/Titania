@@ -93,6 +93,7 @@ struct IServerXMLHTTPRequest2 : IXMLHTTPRequest {
     M setProxy(int, VARIANT, VARIANT) = 0; M setProxyCredentials(BSTR, BSTR) = 0;
 };
 struct ISequentialStream_ : IUnknown { M Read(void *, ULONG, ULONG *) = 0; M Write(const void *, ULONG, ULONG *) = 0; };
+struct IStream_ : ISequentialStream_ { M Seek(int64_t, DWORD, uint64_t *) = 0; };
 struct IObjectSafety_ : IUnknown {
     M GetInterfaceSafetyOptions(const GUID &, DWORD *, DWORD *) = 0;
     M SetInterfaceSafetyOptions(const GUID &, DWORD, DWORD) = 0;
@@ -151,7 +152,18 @@ static std::string url_origin(const std::string &u)
 }
 
 bool same(const GUID &a, const GUID &b) { return !memcmp(&a, &b, sizeof a); }
-std::string utf8(const WCHAR *w) { if (!w) return ""; char *u = tt_w2u(w, -1); std::string s(u); free(u); return s; }
+std::string utf8(const WCHAR *w) { if (!w) return ""; char *u = tt_w2u(w, -1); if (!u) return ""; std::string s(u); free(u); return s; }
+bool try_utf8(const WCHAR *w, std::string &out)
+{
+    if (!w) { out.clear(); return true; }
+    char *u = tt_w2u(w, -1);
+    if (!u) return false;
+    size_t len = strlen(u);
+    bool ok = tt::try_str_reset_resize(out, len);
+    if (ok && len) memcpy(out.data(), u, len);
+    free(u);
+    return ok;
+}
 BSTR bstr_n(const char *s, size_t n)
 {
     if (n > (size_t)INT_MAX) return NULL;
@@ -295,7 +307,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
     long status = 0; std::string status_text, raw_headers;
     tt::TryBuf body;
     std::vector<std::pair<std::string, std::string>> resp;
-    long timeout_connect = 60000, timeout_recv = 30000;
+    long timeout_connect = 60000, timeout_send = 30000, timeout_recv = 30000;
     LONG cert_flags = 0;               /* SXH_OPTION_IGNORE_SERVER_SSL_CERT_ERROR_FLAGS */
     LONG url_codepage = 65001;         /* SXH_OPTION_URL_CODEPAGE */
     bool escape_percent = false;       /* SXH_OPTION_ESCAPE_PERCENT_IN_URL */
@@ -816,10 +828,40 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         *v = bstr(raw);
         return *v ? S_OK : E_OUTOFMEMORY;
     }
-    /* the request body: text (UTF-8), bytes, one of our documents, or a stream */
-    static HRESULT body_bytes(const VARIANT &in, std::string &out, bool *is_text = NULL)
+    struct BodySource {
+        enum Kind { EMPTY, BYTES, SAFEARRAY_VIEW, STREAM } kind = EMPTY;
+        std::string bytes;                  /* BYTES: full text/xml body; STREAM (chunked): initial <=64 KiB chunk */
+        const char *sa_ptr = nullptr;       /* SAFEARRAY_VIEW: guest pvData */
+        size_t sa_len = 0;                  /* SAFEARRAY_VIEW: total length */
+        ISequentialStream_ *stm = nullptr;  /* STREAM: AddRef'd stream (released via CallRefs) */
+        uint64_t stm_left = ~0ull;          /* STREAM: exact remaining bytes if stm_exact */
+        bool stm_exact = false;
+        bool is_text = false;
+        bool chunked = false;
+        uint64_t known_size() const
+        {
+            if (kind == BYTES) return bytes.size();
+            if (kind == SAFEARRAY_VIEW) return sa_len;
+            if (kind == STREAM && stm_exact) return stm_left;
+            return 0;
+        }
+        bool has_body() const
+        {
+            return kind == BYTES ? !bytes.empty()
+                 : kind == SAFEARRAY_VIEW ? sa_len > 0
+                 : kind == STREAM ? (stm_exact ? stm_left > 0 : (!bytes.empty() || stm != nullptr))
+                 : false;
+        }
+        bool needs_streaming() const
+        {
+            return kind == STREAM || (kind == SAFEARRAY_VIEW && sa_len > 65536u) || (kind == BYTES && bytes.size() > 65536u);
+        }
+    };
+    /* Prepare request body without buffering large SAFEARRAY/IStream uploads into RAM.
+     * Any acquired COM stream is pinned onto `refs` so guest SEH unwind releases it cleanly. */
+    static HRESULT prepare_body(const VARIANT &in, BodySource &src, tt::CallRefs &refs)
     {
-        if (is_text) *is_text = false;
+        src = BodySource{};
         VARIANT v = in;
         if (v.vt == (VT_VARIANT | VT_BYREF)) {
             if (!v.pvarVal || !tt_peek_copy(&v, v.pvarVal, sizeof(v))) return E_INVALIDARG;
@@ -840,7 +882,10 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         case VT_BSTR: {
             size_t blen = 0;
             if (v.bstrVal && !tt_peek_len(v.bstrVal, &blen)) return E_INVALIDARG;
-            out = utf8(v.bstrVal); if (is_text) *is_text = true; return S_OK;
+            if (!try_utf8(v.bstrVal, src.bytes)) return E_OUTOFMEMORY;
+            src.is_text = true;
+            if (!src.bytes.empty()) src.kind = BodySource::BYTES;
+            return S_OK;
         }
         case VT_ARRAY | VT_UI1: case VT_ARRAY | VT_I1:
             if (v.parray) {
@@ -849,25 +894,156 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
                 memcpy(&sa, v.parray, sizeof(sa));
                 if (sa.cDims < 1) return E_INVALIDARG;
                 ULONG n = sa.rgsabound[0].cElements;
-                if (n > TT_HTTP_UPLOAD_MAX) return E_OUTOFMEMORY;
                 const void *pv = sa.pvData;
                 if (n && (!pv || !tt_mem_readable(pv, n))) return E_INVALIDARG;
-                if (n) out.assign((const char *)pv, n);
+                if (n) {
+                    src.kind = BodySource::SAFEARRAY_VIEW;
+                    src.sa_ptr = (const char *)pv;
+                    src.sa_len = n;
+                }
             }
             return S_OK;
         case VT_UNKNOWN: case VT_DISPATCH: {
             if (!v.punkVal) return S_OK;
-            if (tt_msxml_doc_bytes(v.punkVal, &out)) return S_OK;
-            return tt_msxml_read_stream(v.punkVal, &out);
+            if (tt_msxml_doc_bytes(v.punkVal, &src.bytes)) {
+                if (!src.bytes.empty()) src.kind = BodySource::BYTES;
+                return S_OK;
+            }
+            if (!tt_probe_com_iface(v.punkVal, 3, true)) return E_INVALIDARG;
+            auto safe_rel = [](void *p) {
+                if (p && tt_probe_com_iface(p, 3, true)) { tt::AppCall app; static_cast<IUnknown *>(p)->Release(); }
+            };
+            IStream_ *is = nullptr;
+            ISequentialStream_ *st = nullptr;
+            HRESULT qhr;
+            { GUID g = IID_IStream_; asm volatile("" : "+m"(g)); tt::AppCall app; qhr = v.punkVal->QueryInterface(g, (void **)&is); }
+            if (qhr >= 0 && is) {
+                st = is;
+            } else {
+                { GUID g = IID_ISequentialStream_; asm volatile("" : "+m"(g)); tt::AppCall app; qhr = v.punkVal->QueryInterface(g, (void **)&st); }
+                if (qhr < 0 || !st) return E_INVALIDARG;
+            }
+            refs.hold(st, safe_rel);
+            if (!tt_probe_com_iface(st, 4, true)) return E_INVALIDARG;
+            /* Check if seekable so we know exact Content-Length without reading past EOF */
+            if (is && tt_probe_com_iface(is, 6, true)) {
+                uint64_t pos = 0, end = 0, np = 0;
+                HRESULT shr, ehr = E_FAIL;
+                { tt::AppCall app; shr = is->Seek(0, 1 /* STREAM_SEEK_CUR */, &pos); }
+                if (shr >= 0) {
+                    { tt::AppCall app; ehr = is->Seek(0, 2 /* STREAM_SEEK_END */, &end); }
+                    if (ehr >= 0) {
+                        HRESULT hr;
+                        { tt::AppCall app; hr = is->Seek((int64_t)pos, 0 /* STREAM_SEEK_SET */, &np); }
+                        if (hr < 0 && end >= pos) { tt::AppCall app; hr = is->Seek(-(int64_t)(end - pos), 1 /* STREAM_SEEK_CUR */, &np); }
+                        if (hr < 0) return hr;
+                        uint64_t rem = end > pos ? end - pos : 0;
+                        if (rem == 0) return S_OK;
+                        src.kind = BodySource::STREAM;
+                        src.stm = st;
+                        src.stm_left = rem;
+                        src.stm_exact = true;
+                        src.chunked = false;
+                        return S_OK;
+                    }
+                }
+            }
+            /* Forward-only stream: read up to 64 KiB first so small streams still send exact Content-Length,
+             * while larger streams switch to Transfer-Encoding: chunked without buffering the whole body. */
+            char *buf = (char *)tt_heap_alloc(65536, false);
+            if (!buf) return E_OUTOFMEMORY;
+            refs.hold(buf, tt_heap_free);
+            size_t filled = 0;
+            bool eof = false;
+            while (filled < 65536u) {
+                ULONG want = (ULONG)(65536u - filled), got = 0;
+                HRESULT rhr;
+                { tt::AppCall app; rhr = st->Read(buf + filled, want, &got); }
+                if (rhr < 0 || !got) { eof = true; break; }
+                if (got > want) got = want;
+                filled += got;
+                if (rhr == S_FALSE) { eof = true; break; }
+            }
+            if (filled > 0) {
+                if (!tt::try_str_reset_resize(src.bytes, filled)) { refs.undo(buf); return E_OUTOFMEMORY; }
+                memcpy(src.bytes.data(), buf, filled);
+            }
+            refs.undo(buf);
+            if (eof) {
+                if (!src.bytes.empty()) src.kind = BodySource::BYTES;
+            } else {
+                src.kind = BodySource::STREAM;
+                src.stm = st;
+                src.stm_exact = false;
+                src.chunked = true;
+            }
+            return S_OK;
         }
         default: {
             VARIANT c; tt_VariantInit(&c);
             if (tt_VariantChangeType(&c, &v, 0, VT_BSTR) < 0) return E_INVALIDARG;
-            out = utf8(c.bstrVal); tt_VariantClear(&c);
-            if (is_text) *is_text = true;
+            bool ok = try_utf8(c.bstrVal, src.bytes);
+            tt_VariantClear(&c);
+            if (!ok) return E_OUTOFMEMORY;
+            src.is_text = true;
+            if (!src.bytes.empty()) src.kind = BodySource::BYTES;
             return S_OK;
         }
         }
+    }
+    /* Stream request body in 64 KiB chunks into a running tt_http_req with backpressure. */
+    HRESULT stream_body(tt_http_req *r, const BodySource &src, long send_ms)
+    {
+        constexpr size_t CHUNK = 65536u;
+        auto write_piece = [&](const void *p, size_t n) -> HRESULT {
+            tt_http_err why = TT_HTTP_OK;
+            if (!tt_http_write(r, p, n, send_ms, &why))
+                return why != TT_HTTP_OK ? send_error(why) : E_OUTOFMEMORY;
+            return S_OK;
+        };
+        if (src.kind == BodySource::BYTES) {
+            for (size_t off = 0; off < src.bytes.size(); off += CHUNK) {
+                size_t n = std::min(CHUNK, src.bytes.size() - off);
+                HRESULT hr = write_piece(src.bytes.data() + off, n);
+                if (hr < 0) return hr;
+            }
+            tt_http_end_upload(r);
+            return S_OK;
+        }
+        if (src.kind == BodySource::SAFEARRAY_VIEW) {
+            for (size_t off = 0; off < src.sa_len; off += CHUNK) {
+                size_t n = std::min(CHUNK, src.sa_len - off);
+                HRESULT hr = write_piece(src.sa_ptr + off, n);
+                if (hr < 0) return hr;
+            }
+            tt_http_end_upload(r);
+            return S_OK;
+        }
+        if (src.kind == BodySource::STREAM) {
+            if (!src.bytes.empty()) {
+                HRESULT hr = write_piece(src.bytes.data(), src.bytes.size());
+                if (hr < 0) return hr;
+            }
+            tt::CallRefs buf_ref;
+            char *buf = (char *)tt_heap_alloc(CHUNK, false);
+            if (!buf) { tt_http_end_upload(r); return E_OUTOFMEMORY; }
+            buf_ref.hold(buf, tt_heap_free);
+            uint64_t left = src.stm_exact ? src.stm_left : ~0ull;
+            while (left) {
+                ULONG want = left < CHUNK ? (ULONG)left : (ULONG)CHUNK, got = 0;
+                HRESULT rhr;
+                { tt::AppCall app; rhr = src.stm->Read(buf, want, &got); }
+                if (rhr < 0 || !got) break;
+                if (got > want) got = want;
+                HRESULT whr = write_piece(buf, got);
+                if (whr < 0) { tt_http_end_upload(r); return whr; }
+                if (rhr == S_FALSE) break;
+                if (src.stm_exact) left -= got;
+            }
+            tt_http_end_upload(r);
+            return S_OK;
+        }
+        return S_OK;
     }
     /* stop the asynchronous transfer of this request (its worker finishes on its own) and drop its
      * undelivered changes; mu held */
@@ -881,11 +1057,10 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         pthread_cond_broadcast(&done_cv);
     }
     /* the transfer for the request set up by open(); mu held */
-    HRESULT start_locked(const std::string &data, bool body_is_text, tt_http_req **out)
+    HRESULT start_locked(const BodySource &src, tt_http_req **out)
     {
         *out = NULL;
         if (state != LOADING || !xfer_done) return E_FAIL;
-        if (data.size() > TT_HTTP_UPLOAD_MAX) return E_OUTOFMEMORY;
         tt_http_req *r = new (std::nothrow) tt_http_req();
         if (!r) return E_OUTOFMEMORY;
         r->method = method; r->url = url; r->user = user; r->pass = pass;
@@ -896,24 +1071,33 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         };
         if (!site_url.empty() && site_url.find_first_of("\r\n") == std::string::npos && !has_hdr("Referer"))
             r->headers.push_back({ "Referer", site_url });
-        if (body_is_text && !data.empty() && !has_hdr("Content-Type"))
+        if (src.is_text && src.has_body() && !has_hdr("Content-Type"))
             r->headers.push_back({ "Content-Type", "text/plain;charset=UTF-8" });
         r->agent = "Mozilla/4.0 (compatible; Win32; WinHttp.WinHttpRequest.5)";
-        r->connect_ms = timeout_connect; r->recv_ms = timeout_recv;
+        r->connect_ms = timeout_connect; r->send_ms = timeout_send; r->recv_ms = timeout_recv;
         /* SXH_SERVER_CERT_IGNORE_*: each flag drops one check, the default verifies everything */
         tt_http_apply_sec_flags(r, cert_flags);
         r->proxy = proxy; r->proxy_user = proxy_user; r->proxy_pass = proxy_pass;
         r->decompress = true;
-        /* Drop caller-supplied Content-Length so wire framing matches data.size() and never conflicts with TE (SIB-H14C-2). */
+        /* Drop caller-supplied Content-Length so wire framing matches actual body and never conflicts with TE (SIB-H14C-2). */
         for (auto it = r->headers.begin(); it != r->headers.end(); ) {
             if (!strcasecmp(it->first.c_str(), "Content-Length")) it = r->headers.erase(it);
             else ++it;
         }
-        if (!data.empty() || method == "POST" || method == "PUT") {
-            r->upload_total = data.size();
-            if (!r->upload_total && !has_hdr("Transfer-Encoding")) r->headers.push_back({ "Content-Length", "0" });
+        if (src.chunked) {
+            tt_http_set_upload_size(r, 0, true);
+        } else if (src.has_body() || method == "POST" || method == "PUT") {
+            uint64_t total = src.known_size();
+            tt_http_set_upload_size(r, total, false);
+            if (!total && !has_hdr("Transfer-Encoding")) r->headers.push_back({ "Content-Length", "0" });
         }
-        if (!data.empty() && !tt_http_write(r, data.data(), data.size())) { delete r; return E_OUTOFMEMORY; }
+        if (!src.needs_streaming()) {
+            if (src.kind == BodySource::BYTES && !src.bytes.empty()) {
+                if (!tt_http_write(r, src.bytes.data(), src.bytes.size())) { delete r; return E_OUTOFMEMORY; }
+            } else if (src.kind == BodySource::SAFEARRAY_VIEW && src.sa_len > 0) {
+                if (!tt_http_write(r, src.sa_ptr, src.sa_len)) { delete r; return E_OUTOFMEMORY; }
+            }
+        }
         if (!tt_http_start(r)) { HRESULT hr = send_error(tt_http_get_err(r)); delete r; return hr; }
         *out = r;
         return S_OK;
@@ -972,15 +1156,16 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
             if (state != LOADING || !xfer_done) return version >= 6 ? (HRESULT)0xc00c023e : E_FAIL;
             as = async_mode;
         }
-        /* read the request body and ensure the message window outside mu: body_bytes may invoke
+        /* prepare the request body and ensure the message window outside mu: prepare_body may invoke
          * guest IStream/IDispatch/MSXML methods and thread_window calls CreateWindowExW */
-        std::string data;
-        bool body_is_text = false;
-        HRESULT hr_body = body_bytes(b, data, &body_is_text);
+        tt::CallRefs body_refs;
+        BodySource src;
+        HRESULT hr_body = prepare_body(b, src, body_refs);
         if (hr_body < 0) return hr_body;
         HWND w = as ? thread_window() : NULL;
         tt_http_req *r = NULL;
         unsigned g = 0;
+        long send_tmo = 0;
         for (;;) {
             bool need_wnd = false;
             {
@@ -989,10 +1174,11 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
                 if (async_mode && !w) {
                     need_wnd = true;
                 } else {
-                    HRESULT hr = start_locked(data, body_is_text, &r);
+                    HRESULT hr = start_locked(src, &r);
                     if (hr < 0) return hr;
                     as = async_mode;
-                    if (as) {
+                    send_tmo = timeout_send;
+                    if (as && !src.needs_streaming()) {
                         pthread_t th;
                         Job *j = w ? new (std::nothrow) Job{ this, r, gen, w } : NULL;
                         AddRef();   /* the worker's reference, handed back to this thread with its last change */
@@ -1007,8 +1193,9 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
                         tt_http_stop(r); delete r;
                         return E_OUTOFMEMORY;
                     }
-                    /* synchronous: register cur/xfer_done/g atomically under the same lock as start_locked() */
+                    /* sync or async-with-streaming: register cur/xfer_done/g atomically under the same lock as start_locked() */
                     cur = r; xfer_done = false; g = gen;
+                    if (as) sender = pthread_self();
                     break;
                 }
             }
@@ -1017,7 +1204,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
                 if (!w) return E_OUTOFMEMORY;
             }
         }
-        /* synchronous: guard cur/xfer_done/r against guest SEH unwind in onreadystatechange */
+        /* guard cur/xfer_done/r against guest SEH unwind in IStream::Read or onreadystatechange */
         struct SyncSendGuard {
             HttpRequest *self;
             tt_http_req *req;
@@ -1073,23 +1260,65 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
             }
         }, /*at_end=*/false);
 
-        /* synchronous: abort() or open() from another thread (or a callback) cancels the transfer through
-         * `cur` and bumps the generation; nothing of this request is stored after that */
         auto live = [&] { return gen == g; };   /* mu held */
         HRESULT hr = S_OK;
-        if (!tt_http_wait_headers(r)) hr = send_error(tt_http_get_err(r));
-        else {
-            HeaderSnap hs = snapshot_headers(r);
-            bool go;
-            { tt::ScopedLock l(mu); go = live(); if (go) apply_headers_locked(hs); }
-            if (go) set_state(LOADED);
-            { tt::ScopedLock l(mu); go = live(); }
-            if (go) set_state(INTERACTIVE);
-            tt::TryBuf rdata;
-            { tt::ScopedLock l(mu); go = live(); }
-            if (go) hr = read_body(r, rdata);
-            tt::ScopedLock l(mu);
-            if (live() && hr >= 0) body.swap(rdata);
+        if (src.needs_streaming())
+            hr = stream_body(r, src, send_tmo);
+
+        if (as) {
+            /* Async streaming upload finished on the caller's thread: hand off response waiting to worker */
+            if (hr >= 0) {
+                tt::ScopedLock l(mu);
+                if (!live()) {
+                    hr = transfer_error(TT_HTTP_CANCELLED);
+                } else {
+                    pthread_t th;
+                    Job *j = w ? new (std::nothrow) Job{ this, r, g, w } : NULL;
+                    AddRef();
+                    if (j && !pthread_create(&th, NULL, worker, j)) {
+                        pthread_detach(th);
+                        sg->cleared = true;
+                        sg->req = nullptr;
+                        l.unlock();
+                        send_stop_undo.end();
+                        send_end_undo.end();
+                        delete sg;
+                        return S_OK;
+                    }
+                    __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
+                    delete j;
+                    hr = E_OUTOFMEMORY;
+                }
+            }
+            send_stop_undo.end();
+            send_end_undo.end();
+            delete sg;
+            {
+                tt::ScopedLock l(mu);
+                if (live()) { cur = NULL; xfer_done = true; completed = false; state = UNINITIALIZED; body = tt::TryBuf(); pthread_cond_broadcast(&done_cv); }
+            }
+            tt_http_stop(r);
+            delete r;
+            return hr;
+        }
+
+        /* synchronous: abort() or open() from another thread (or a callback) cancels the transfer through
+         * `cur` and bumps the generation; nothing of this request is stored after that */
+        if (hr >= 0) {
+            if (!tt_http_wait_headers(r)) hr = send_error(tt_http_get_err(r));
+            else {
+                HeaderSnap hs = snapshot_headers(r);
+                bool go;
+                { tt::ScopedLock l(mu); go = live(); if (go) apply_headers_locked(hs); }
+                if (go) set_state(LOADED);
+                { tt::ScopedLock l(mu); go = live(); }
+                if (go) set_state(INTERACTIVE);
+                tt::TryBuf rdata;
+                { tt::ScopedLock l(mu); go = live(); }
+                if (go) hr = read_body(r, rdata);
+                tt::ScopedLock l(mu);
+                if (live() && hr >= 0) body.swap(rdata);
+            }
         }
         send_stop_undo.end();
         send_end_undo.end();
@@ -1459,6 +1688,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         tt::ScopedLock l(mu);
         int64_t c = (resolve > 0 && connect > 0) ? (int64_t)resolve + (int64_t)connect : (int64_t)connect;   /* curl's connect time includes the lookup */
         timeout_connect = c <= 0 ? 0 : (c > (int64_t)INT32_MAX ? (long)INT32_MAX : (long)c);
+        timeout_send = send_ms <= 0 ? 0 : send_ms;
         timeout_recv = recv <= 0 ? 0 : recv;
         return S_OK;
     }

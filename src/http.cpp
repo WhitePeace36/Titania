@@ -17,6 +17,7 @@
 #include "util/plain_lock.h"
 #include "util/random.h"
 #include "util/url_pct.h"
+#include "util/wipe.h"
 unsigned tt_tls_trust_generation(void);                                                                  /* src/crypt32.cpp */
 DWORD tt_tls_revocation(const std::vector<std::string> &ders);   /* src/crypt_chain.cpp */
 unsigned tt_tls_get_trust_ders(std::vector<std::string> &roots, std::vector<std::string> &disallowed);   /* src/crypt32.cpp */
@@ -126,7 +127,11 @@ struct {
     int (*add1_reject)(void *, const void *);                                                  /* X509_add1_reject_object */
     void *(*obj_txt2obj)(const char *, int); void (*obj_free)(void *);                         /* OBJ_txt2obj, ASN1_OBJECT_free */
     void (*err_clear_error)(void);                                                             /* ERR_clear_error */
+    void *(*d2i_auto_pkey)(void *, const unsigned char **, long); void (*pkey_free)(void *);   /* d2i_AutoPrivateKey, EVP_PKEY_free */
+    int (*ctx_use_cert)(void *, void *); int (*ctx_use_pkey)(void *, void *);                  /* SSL_CTX_use_certificate, SSL_CTX_use_PrivateKey */
+    int (*ctx_check_pkey)(const void *);                                                       /* SSL_CTX_check_private_key */
     bool ok;
+    bool client_cert;
     /* the peer of a connection (tt_http_tls): SSL_get1_peer_certificate, SSL_get_peer_cert_chain, OPENSSL_sk_num/_value,
      * i2d_X509, SSL_version, SSL_get_current_cipher, SSL_CIPHER_get_bits; the suite id and name need 1.1.1 */
     void *(*peer_cert)(const void *); void *(*peer_chain)(const void *);
@@ -193,8 +198,15 @@ void ossl_load(void)
     *(void **)&ossl.obj_free = dlsym(cu.lib, "ASN1_OBJECT_free");
     *(void **)&ossl.err_clear_error = dlsym(cu.lib, "ERR_clear_error");
     *(void **)&ossl.i2d_x509 = dlsym(cu.lib, "i2d_X509");
+    *(void **)&ossl.d2i_auto_pkey = dlsym(cu.lib, "d2i_AutoPrivateKey");
+    *(void **)&ossl.pkey_free = dlsym(cu.lib, "EVP_PKEY_free");
+    *(void **)&ossl.ctx_use_cert = dlsym(cu.lib, "SSL_CTX_use_certificate");
+    *(void **)&ossl.ctx_use_pkey = dlsym(cu.lib, "SSL_CTX_use_PrivateKey");
+    *(void **)&ossl.ctx_check_pkey = dlsym(cu.lib, "SSL_CTX_check_private_key");
     ossl.ok = ossl.ctx_set_verify && ossl.get_error && ossl.set_error && ossl.get_current_cert && ossl.i2d_x509 &&
               ossl.get_cert_store && ossl.d2i_x509 && ossl.store_add_cert && ossl.x509_free;
+    ossl.client_cert = ossl.d2i_x509 && ossl.x509_free && ossl.d2i_auto_pkey && ossl.pkey_free &&
+                       ossl.ctx_use_cert && ossl.ctx_use_pkey && ossl.ctx_check_pkey;
     *(void **)&ossl.peer_cert = dlsym(cu.lib, "SSL_get1_peer_certificate");   /* 3.0; before: the same under the old name */
     if (!ossl.peer_cert) *(void **)&ossl.peer_cert = dlsym(cu.lib, "SSL_get_peer_certificate");
     *(void **)&ossl.peer_chain = dlsym(cu.lib, "SSL_get_peer_cert_chain");
@@ -265,21 +277,65 @@ template <unsigned F> int ossl_verify(int ok, void *store)
     }
     return 1;
 }
+struct OsslCtxParm {
+    unsigned verify_chain = 0;
+    tt_http_req *r = nullptr;
+};
 CURLcode ossl_ctx_fn(CURL *, void *ctx, void *parm)
 {
     static int (*const cbs[8])(int, void *) = { ossl_verify<0>, ossl_verify<1>, ossl_verify<2>, ossl_verify<3>,
                                                 ossl_verify<4>, ossl_verify<5>, ossl_verify<6>, ossl_verify<7> };
-    /* Unified Windows Root + Disallowed snapshot from crypt32 (refreshed on Windows thread in tt_http_start). */
-    OsslTrust *t = ossl_trust_acquire();
-    if (t) {
-        if (void *st = ossl.get_cert_store(ctx)) {
-            for (void *x : t->roots) ossl.store_add_cert(st, x);
-            for (void *x : t->rejected_roots) ossl.store_add_cert(st, x);
-            if (ossl.err_clear_error) ossl.err_clear_error();
+    const OsslCtxParm *op = (const OsslCtxParm *)parm;
+    tt_http_req *r = op ? op->r : nullptr;
+    if (!r || r->verify) {
+        /* Unified Windows Root + Disallowed snapshot from crypt32 (refreshed on Windows thread in tt_http_start). */
+        OsslTrust *t = ossl_trust_acquire();
+        if (t) {
+            if (void *st = ossl.get_cert_store(ctx)) {
+                for (void *x : t->roots) ossl.store_add_cert(st, x);
+                for (void *x : t->rejected_roots) ossl.store_add_cert(st, x);
+                if (ossl.err_clear_error) ossl.err_clear_error();
+            }
+        }
+        ossl.ctx_set_verify(ctx, 1 /* SSL_VERIFY_PEER */, cbs[(op ? op->verify_chain : 0u) & 7u]);
+        ossl_trust_release(t);
+    }
+    if (r) {
+        void *cert = nullptr, *pkey = nullptr;
+        bool want = false, parse_ok = false;
+        pthread_mutex_lock(&r->mu);
+        if (!r->client_cert_der.empty()) {
+            want = true;
+            if (ossl.client_cert && !r->client_key_der.empty() &&
+                r->client_cert_der.size() <= (size_t)LONG_MAX && r->client_key_der.size() <= (size_t)LONG_MAX) {
+                const unsigned char *cp = (const unsigned char *)r->client_cert_der.data();
+                cert = ossl.d2i_x509(nullptr, &cp, (long)r->client_cert_der.size());
+                if (cert) {
+                    const unsigned char *kp = (const unsigned char *)r->client_key_der.data();
+                    pkey = ossl.d2i_auto_pkey(nullptr, &kp, (long)r->client_key_der.size());
+                    if (pkey) parse_ok = true;
+                }
+            }
+        }
+        pthread_mutex_unlock(&r->mu);
+        if (want) {
+            if (!parse_ok) {
+                if (cert) ossl.x509_free(cert);
+                if (pkey) ossl.pkey_free(pkey);
+                if (ossl.err_clear_error) ossl.err_clear_error();
+                return CURLE_SSL_CERTPROBLEM;
+            }
+            bool ok = ossl.ctx_use_cert(ctx, cert) == 1 &&
+                      ossl.ctx_use_pkey(ctx, pkey) == 1 &&
+                      ossl.ctx_check_pkey(ctx) == 1;
+            ossl.x509_free(cert);
+            ossl.pkey_free(pkey);
+            if (!ok) {
+                if (ossl.err_clear_error) ossl.err_clear_error();
+                return CURLE_SSL_CERTPROBLEM;
+            }
         }
     }
-    ossl.ctx_set_verify(ctx, 1 /* SSL_VERIFY_PEER */, cbs[(uintptr_t)parm & 7]);
-    ossl_trust_release(t);
     return CURLE_OK;
 }
 
@@ -353,7 +409,7 @@ struct tt_http_share {
     pthread_mutex_t sh_mu = PTHREAD_MUTEX_INITIALIZER;
     tt_http_share_box *box = nullptr;
     pthread_mutex_t chain_mu = PTHREAD_MUTEX_INITIALIZER;
-    std::vector<std::vector<std::string>> chains;   /* full handshakes' peer chains (want_tls only), see share_chain */
+    std::unordered_map<std::string, std::vector<std::string>> chains;   /* leaf DER -> full peer chain (want_tls only), see share_chain */
 };
 static void share_lock(CURL *, curl_lock_data d, curl_lock_access, void *p)
 {
@@ -474,6 +530,35 @@ static void share_unref(tt_http_share *s)
 }
 void tt_http_share_free(tt_http_share *s) { share_unref(s); }
 
+bool tt_http_set_client_cert(tt_http_req *r, const uint8_t *cert_der, size_t cert_len,
+                             const uint8_t *key_der, size_t key_len)
+{
+    if (!r) return false;
+    if ((!cert_der && cert_len) || (!key_der && key_len)) return false;
+    if ((cert_len == 0) != (key_len == 0)) return false;
+    if (cert_len == 0) {
+        pthread_mutex_lock(&r->mu);
+        std::string().swap(r->client_cert_der);
+        tt_wipe(r->client_key_der);
+        std::string().swap(r->client_key_der);
+        pthread_mutex_unlock(&r->mu);
+        return true;
+    }
+    std::string cert_copy, key_copy;
+    if (!tt::try_str_reset_resize(cert_copy, cert_len) || !tt::try_str_reset_resize(key_copy, key_len)) {
+        tt_wipe(key_copy);
+        return false;
+    }
+    memcpy(cert_copy.data(), cert_der, cert_len);
+    memcpy(key_copy.data(), key_der, key_len);
+    pthread_mutex_lock(&r->mu);
+    r->client_cert_der.swap(cert_copy);
+    tt_wipe(r->client_key_der);
+    r->client_key_der.swap(key_copy);
+    pthread_mutex_unlock(&r->mu);
+    tt_wipe(key_copy);
+    return true;
+}
 void tt_http_apply_sec_flags(tt_http_req *r, DWORD flags)
 {
     r->verify = (flags & 0x3300u) != 0x3300u;
@@ -818,13 +903,15 @@ std::string tt_http_get_cookies(tt_http_share *s, const char *url, bool httponly
 }
 
 /* ---- request ---- */
-static void ws_curl_cleanup(CURL *h)
+static void ws_curl_cleanup(CURL *h, CURLM *m = nullptr)
 {
     cu.easy_setopt(h, CURLOPT_FORBID_REUSE, 1L);
     curl_socket_t s = CURL_SOCKET_BAD;
     if (cu.easy_getinfo(h, CURLINFO_ACTIVESOCKET, &s) == CURLE_OK && s != CURL_SOCKET_BAD)
         shutdown(s, SHUT_RDWR);
+    if (m) cu.multi_remove_handle(m, h);
     cu.easy_cleanup(h);
+    if (m) cu.multi_cleanup(m);
 }
 namespace {
 struct ChunkTrack {
@@ -983,7 +1070,10 @@ tt_http_req::~tt_http_req()
     chunk_track().reset(this);
     resp_tmo().erase(this);
     http_proto().erase(this);
-    if (ws_curl) { ws_curl_cleanup((CURL *)ws_curl); cu.slist_free_all((curl_slist *)ws_hdrs); }   /* an upgrade nobody completed */
+    if (ws_curl) { ws_curl_cleanup((CURL *)ws_curl, (CURLM *)ws_multi); cu.slist_free_all((curl_slist *)ws_hdrs); }   /* an upgrade nobody completed */
+    else if (ws_multi) cu.multi_cleanup((CURLM *)ws_multi);
+    ws_curl = nullptr; ws_hdrs = nullptr; ws_multi = nullptr;
+    tt_wipe(client_key_der);
     box_unref(ws_box); ws_box = nullptr;
     share_unref(ws_share); ws_share = nullptr;
     share_unref(xfer_share); xfer_share = nullptr;
@@ -991,6 +1081,16 @@ tt_http_req::~tt_http_req()
 }
 
 bool tt_http_available(void) { return cu_ready(); }
+
+static bool try_str_grow(std::string &s, size_t need)
+{
+    if (need <= s.capacity()) return true;
+    const size_t max_sz = s.max_size();
+    if (need > max_sz) return false;
+    const size_t cap = s.capacity();
+    const size_t dbl = cap <= max_sz / 2 ? cap * 2 : max_sz;
+    return tt::try_str_reserve(s, std::max(need, dbl)) || tt::try_str_reserve(s, need);
+}
 
 namespace {
 struct xfer {
@@ -1203,14 +1303,21 @@ size_t on_header(char *p, size_t sz, size_t n, void *u)
         pthread_mutex_unlock(&r->mu);
         return 0;
     }
-    size_t cap = r->max_resp_hdr ? r->max_resp_hdr : (1u << 20);
+    const size_t cap = r->max_resp_hdr;   /* 0: unbounded */
     bool is_status = len >= 5 && !memcmp(p, "HTTP/", 5);
     bool is_blank = (len == 2 && p[0] == '\r' && p[1] == '\n') || (len == 1 && p[0] == '\n');
     size_t cur_raw = is_status ? 0 : r->raw.size();
     size_t add_len = is_blank ? 2 : len;
-    if (add_len > cap || cur_raw > cap - add_len) {
+    if (cap && (add_len > cap || cur_raw > cap - add_len)) {
         r->err = TT_HTTP_PROTOCOL;
         r->errtext = "response headers exceed limit";
+        pthread_mutex_unlock(&r->mu);
+        return 0;
+    }
+    size_t need_raw = 0;
+    if (__builtin_add_overflow(cur_raw, add_len, &need_raw) || !try_str_grow(r->raw, need_raw)) {
+        r->err = TT_HTTP_OTHER;
+        r->errtext = "out of memory";
         pthread_mutex_unlock(&r->mu);
         return 0;
     }
@@ -1350,26 +1457,58 @@ size_t on_header(char *p, size_t sz, size_t n, void *u)
         if (c != std::string::npos) {   /* raw lines are rebuilt as "Name: value" (Windows: "A  :   b" reads "A: b") */
             std::string nm = trim(line.substr(0, c)), vl = trim(line.substr(c + 1));
             size_t norm_len = nm.size() + 2 + vl.size() + 2;
-            if (norm_len > cap || r->raw.size() > cap - norm_len) {
+            if (cap && (norm_len > cap || r->raw.size() > cap - norm_len)) {
                 r->err = TT_HTTP_PROTOCOL;
                 r->errtext = "response headers exceed limit";
                 pthread_mutex_unlock(&r->mu);
                 return 0;
             }
+            size_t next_raw = 0;
+            if (__builtin_add_overflow(r->raw.size(), norm_len, &next_raw) || !try_str_grow(r->raw, next_raw)) {
+                r->err = TT_HTTP_OTHER;
+                r->errtext = "out of memory";
+                pthread_mutex_unlock(&r->mu);
+                return 0;
+            }
+            if (r->resp.size() == r->resp.capacity()) {
+                size_t next_cap = r->resp.capacity() ? r->resp.capacity() * 2 : 16;
+                size_t vbytes = 0;
+                if (next_cap < r->resp.size() + 1 ||
+                    __builtin_mul_overflow(next_cap, sizeof(r->resp[0]), &vbytes) ||
+                    !tt::try_alloc_probe(vbytes)) {
+                    r->err = TT_HTTP_OTHER;
+                    r->errtext = "out of memory";
+                    pthread_mutex_unlock(&r->mu);
+                    return 0;
+                }
+                r->resp.reserve(next_cap);
+            }
             r->resp.emplace_back(std::move(nm), std::move(vl));
-            r->raw += r->resp.back().first + ": " + r->resp.back().second + "\r\n";
+            r->raw += r->resp.back().first;
+            r->raw += ": ";
+            r->raw += r->resp.back().second;
+            r->raw += "\r\n";
             if (r->cookies && x->sh && x->in_head /* no trailer */ && ieq(r->resp.back().first, "Set-Cookie"))
                 sc_val = r->resp.back().second;
         } else {
             if (!r->resp.empty() && (line[0] == ' ' || line[0] == '\t')) {
                 std::string t = trim(line);
-                if (1 + t.size() > cap || r->resp.back().second.size() > cap - (1 + t.size())) {
+                if (cap && (1 + t.size() > cap || r->resp.back().second.size() > cap - (1 + t.size()))) {
                     r->err = TT_HTTP_PROTOCOL;
                     r->errtext = "response headers exceed limit";
                     pthread_mutex_unlock(&r->mu);
                     return 0;
                 }
-                r->resp.back().second += " " + t;   /* folded */
+                size_t next_val = 0;
+                if (__builtin_add_overflow(r->resp.back().second.size(), 1 + t.size(), &next_val) ||
+                    !try_str_grow(r->resp.back().second, next_val)) {
+                    r->err = TT_HTTP_OTHER;
+                    r->errtext = "out of memory";
+                    pthread_mutex_unlock(&r->mu);
+                    return 0;
+                }
+                r->resp.back().second += ' ';
+                r->resp.back().second += t;   /* folded */
             }
             r->raw += line;
         }
@@ -1667,17 +1806,36 @@ int on_progress(void *u, curl_off_t, curl_off_t dlnow, curl_off_t ultotal, curl_
  * the full handshake sent, as Schannel keeps the chain with its session */
 void share_chain(tt_http_share *s, std::vector<std::string> &certs)
 {
-    if (!s) return;
+    if (!s || certs.empty()) return;
     pthread_mutex_lock(&s->chain_mu);
     auto &c = s->chains;
-    auto it = std::find_if(c.begin(), c.end(), [&](const std::vector<std::string> &v) { return v[0] == certs[0]; });
+    auto it = c.find(certs[0]);
     if (certs.size() > 1) {
-        if (it != c.end()) *it = certs;
-        else {
-            if (c.size() >= 16) c.erase(c.begin());   /* shortcut: 16 servers FIFO per share, enough for one app's endpoints; LRU when one talks to more */
-            c.push_back(certs);
+        if (it == c.end() || it->second != certs) {
+            size_t need = certs[0].size() + 128;
+            bool ok = !__builtin_mul_overflow(certs.size(), sizeof(std::string), &need) &&
+                      !__builtin_add_overflow(need, certs[0].size() + 128, &need);
+            for (size_t i = 0; ok && i < certs.size(); i++)
+                ok = !__builtin_add_overflow(need, certs[i].size() + 32, &need);
+            if (ok && it == c.end()) {
+                size_t nb = std::max<size_t>(c.bucket_count() * 2, 16);
+                size_t bbytes = 0;
+                if (c.size() + 1 >= (size_t)(c.bucket_count() * c.max_load_factor()))
+                    ok = !__builtin_mul_overflow(nb, sizeof(void *), &bbytes) &&
+                         !__builtin_add_overflow(need, bbytes, &need);
+            }
+            if (ok && tt::try_alloc_probe(need)) {
+                if (it != c.end()) it->second = certs;
+                else c.emplace(certs[0], certs);
+            }
         }
-    } else if (it != c.end()) certs = *it;
+    } else if (it != c.end()) {
+        size_t need = 0;
+        bool ok = !__builtin_mul_overflow(it->second.size(), sizeof(std::string), &need);
+        for (size_t i = 0; ok && i < it->second.size(); i++)
+            ok = !__builtin_add_overflow(need, it->second[i].size() + 32, &need);
+        if (ok && tt::try_alloc_probe(need)) certs = it->second;
+    }
     pthread_mutex_unlock(&s->chain_mu);
 }
 bool same_origin(const std::string &a, const std::string &b)
@@ -1778,7 +1936,7 @@ tt_http_err map_error(CURLcode c, tt_http_req *r)
     case CURLE_COULDNT_CONNECT: return TT_HTTP_CONNECT;
     case CURLE_OPERATION_TIMEDOUT: return TT_HTTP_TIMEOUT;
     case CURLE_SSL_CONNECT_ERROR: case CURLE_SSL_ENGINE_NOTFOUND: case CURLE_SSL_CIPHER: return TT_HTTP_TLS;
-    case CURLE_PEER_FAILED_VERIFICATION: case CURLE_SSL_CACERT_BADFILE: case CURLE_SSL_ISSUER_ERROR: return TT_HTTP_CERT;
+    case CURLE_PEER_FAILED_VERIFICATION: case CURLE_SSL_CACERT_BADFILE: case CURLE_SSL_ISSUER_ERROR: case CURLE_SSL_CERTPROBLEM: return TT_HTTP_CERT;
     case CURLE_SEND_ERROR: case CURLE_RECV_ERROR: case CURLE_GOT_NOTHING: case CURLE_PARTIAL_FILE: return TT_HTTP_RESET;
     case CURLE_WEIRD_SERVER_REPLY: case CURLE_HTTP2: case CURLE_BAD_CONTENT_ENCODING: return TT_HTTP_PROTOCOL;
     case CURLE_TOO_MANY_REDIRECTS: return TT_HTTP_REDIRECT;
@@ -1913,12 +2071,12 @@ unsigned ossl_sync_trust()
 }
 
 /* the transfer on its own multi handle, which tt_http_cancel wakes (curl_multi_wakeup); with b, one of the box's idle
- * multis, given back before the request is marked done if it kept the connection. A WebSocket upgrade keeps
- * curl_easy_perform: its connection must outlive the transfer, and a cleaned-up multi handle closes it. */
-/* shortcut: a cancel during a WebSocket upgrade handshake waits for curl_easy_perform's progress poll (up to 1 s);
- * keep the multi handle alive past the transfer if that delay matters. */
-CURLcode perform(tt_http_req *r, CURL *h, tt_http_share_box *b, xfer *x)
+ * multis, given back before the request is marked done if it kept the connection. A WebSocket upgrade uses its own
+ * dedicated multi handle so cancel wakes immediately; on 101 that multi handle is handed out via *ws_multi_out so the
+ * upgraded connection stays alive until tt_ws_free / ~tt_http_req. */
+CURLcode perform(tt_http_req *r, CURL *h, tt_http_share_box *b, xfer *x, CURLM **ws_multi_out)
 {
+    if (ws_multi_out) *ws_multi_out = nullptr;
     size_t sch = r->url.find("://");
     std::string origin = r->url.substr(0, sch == std::string::npos ? sch : r->url.find_first_of("/?#", sch + 3));
     bool slotted = r->max_conns > 0 && !origin.empty();
@@ -1931,7 +2089,7 @@ CURLcode perform(tt_http_req *r, CURL *h, tt_http_share_box *b, xfer *x)
     x->start_ms = now_ms();
     x->resp_hdr_ms = resp_tmo().get(r);
     CURLM *m = nullptr;
-    if (cu.multi_init && !r->websocket) m = b ? box_take_multi(b, origin) : multi_new();
+    if (cu.multi_init) m = (!r->websocket && b) ? box_take_multi(b, origin) : multi_new();
     if (m && cu.multi_add_handle(m, h) != CURLM_OK) { cu.multi_cleanup(m); m = nullptr; }
     if (!m) {
         CURLcode ec = cu.easy_perform(h);
@@ -1968,9 +2126,15 @@ CURLcode perform(tt_http_req *r, CURL *h, tt_http_share_box *b, xfer *x)
     }
     pthread_mutex_lock(&r->mu);
     r->multi = nullptr;
+    bool keep_ws = r->websocket && c == CURLE_OK && r->status == 101 && !r->cancel;
     pthread_mutex_unlock(&r->mu);
+    if (keep_ws && ws_multi_out) {
+        *ws_multi_out = m;
+        if (slotted) host_slots().release(origin);
+        return c;
+    }
     curl_socket_t s = CURL_SOCKET_BAD;   /* stays bad when the connection was closed: nothing to keep */
-    bool kept = b && c == CURLE_OK && cu.easy_getinfo(h, CURLINFO_ACTIVESOCKET, &s) == CURLE_OK && s != CURL_SOCKET_BAD;
+    bool kept = !r->websocket && b && c == CURLE_OK && cu.easy_getinfo(h, CURLINFO_ACTIVESOCKET, &s) == CURLE_OK && s != CURL_SOCKET_BAD;
     cu.multi_remove_handle(m, h);
     if (kept) box_put_multi(b, origin, m);
     else cu.multi_cleanup(m);
@@ -1992,6 +2156,7 @@ void transfer_one(tt_http_req *r)
     pthread_mutex_lock(&r->mu);
     tt_http_share *sh = r->xfer_share;
     unsigned trust_gen = r->trust_gen;
+    bool has_client_cert = !r->client_cert_der.empty() && !r->client_key_der.empty();
     r->xfer_share = nullptr;
     if (r->cancel) {
         r->err = TT_HTTP_CANCELLED;
@@ -2015,7 +2180,7 @@ void transfer_one(tt_http_req *r)
      * immediately while full pooling continues afterward. */
     bool has_app_ck_hdr = false;
     for (auto &kv : r->headers) if (ieq(kv.first, "Cookie")) { has_app_ck_hdr = true; break; }
-    bool lax = !r->verify || r->ignore_cert;
+    bool lax = !r->verify || r->ignore_cert || has_client_cert;
     bool manual_ck = has_app_ck_hdr && r->cookies && sh;
     tt_http_share_box *box = sh ? share_box_for(sh, trust_gen) : nullptr;
     bool strict_shared = !lax && box && box->sh;
@@ -2188,13 +2353,16 @@ void transfer_one(tt_http_req *r)
         }
     }
     if (!r->verify) { cu.easy_setopt(h, CURLOPT_SSL_VERIFYPEER, 0L); cu.easy_setopt(h, CURLOPT_SSL_VERIFYHOST, 0L); }
-    else {
-        if (r->ignore_cert & TT_CERT_IGNORE_CN) cu.easy_setopt(h, CURLOPT_SSL_VERIFYHOST, 0L);
-        unsigned chain = r->ignore_cert & (TT_CERT_IGNORE_UNKNOWN_CA | TT_CERT_IGNORE_DATE | TT_CERT_IGNORE_WRONG_USAGE);
-        /* every verified request: Microsoft's roots next to the host's bundle (ossl_ctx_fn), and the ignored chain errors */
+    else if (r->ignore_cert & TT_CERT_IGNORE_CN) cu.easy_setopt(h, CURLOPT_SSL_VERIFYHOST, 0L);
+    OsslCtxParm ossl_parm{ r->ignore_cert & (TT_CERT_IGNORE_UNKNOWN_CA | TT_CERT_IGNORE_DATE | TT_CERT_IGNORE_WRONG_USAGE), r };
+    if (r->verify || has_client_cert) {
+        /* every verified or mTLS request: Windows trust store + optional client cert/key via ossl_ctx_fn */
         if (ossl_ready()) {
             cu.easy_setopt(h, CURLOPT_SSL_CTX_FUNCTION, ossl_ctx_fn);
-            cu.easy_setopt(h, CURLOPT_SSL_CTX_DATA, (void *)(uintptr_t)chain);
+            cu.easy_setopt(h, CURLOPT_SSL_CTX_DATA, &ossl_parm);
+        } else if (has_client_cert && early_err == TT_HTTP_OK) {
+            early_err = TT_HTTP_CERT;
+            early_text = "client certificate requires libcurl on OpenSSL";
         }
     }
     cu.easy_setopt(h, CURLOPT_CONNECTTIMEOUT_MS, r->connect_ms > 0 ? r->connect_ms : 0L);
@@ -2247,7 +2415,8 @@ void transfer_one(tt_http_req *r)
         if (m != "POST") cu.easy_setopt(h, CURLOPT_CUSTOMREQUEST, m.c_str());
     } else if (m != "GET") cu.easy_setopt(h, CURLOPT_CUSTOMREQUEST, m.c_str());
 
-    CURLcode c = early_err != TT_HTTP_OK ? CURLE_ABORTED_BY_CALLBACK : perform(r, h, strict_shared ? box : nullptr, &x);
+    CURLM *ws_m = nullptr;
+    CURLcode c = early_err != TT_HTTP_OK ? CURLE_ABORTED_BY_CALLBACK : perform(r, h, strict_shared ? box : nullptr, &x, &ws_m);
     if (x.hop_hl) cu.easy_setopt(h, CURLOPT_HTTPHEADER, hl);
     cu.slist_free_all(x.hop_hl);
     char *eff = nullptr;
@@ -2289,7 +2458,7 @@ void transfer_one(tt_http_req *r)
         tr_errtext = r->errtext;
     }
     if (keep) {
-        r->ws_curl = h; r->ws_hdrs = hl; r->ws_share = sh; r->ws_box = box;
+        r->ws_curl = h; r->ws_hdrs = hl; r->ws_multi = ws_m; r->ws_share = sh; r->ws_box = box;
         r->joined = true;
     }
     r->done = true; r->sent = true;
@@ -2301,7 +2470,7 @@ void transfer_one(tt_http_req *r)
     }
     if (keep) return;
     if (is_ws) {
-        ws_curl_cleanup(h);
+        ws_curl_cleanup(h, ws_m);
     } else {
         unsigned cur_eff = ossl_trust_eff_gen.load(std::memory_order_acquire);
         bool reusable = (c == CURLE_OK) && poolable && (!cur_eff || trust_gen == cur_eff);
@@ -2405,7 +2574,7 @@ static constexpr DWORD WS_ERR_INVAL_OP_ = 4317u;
 static constexpr DWORD WS_ERR_INVAL_BUF_ = 1784u;
 
 struct tt_ws_conn {
-    CURL *h; curl_slist *hl; tt_http_share *share = nullptr; tt_http_share_box *box = nullptr; int fd, wake;
+    CURL *h; curl_slist *hl; CURLM *multi = nullptr; tt_http_share *share = nullptr; tt_http_share_box *box = nullptr; int fd, wake;
     pthread_mutex_t io = PTHREAD_MUTEX_INITIALIZER;   /* libcurl calls, never held while waiting */
     std::atomic<bool> cancelled{ false };
     std::atomic<int> senders{ 0 };   /* that are about to take io */
@@ -2472,15 +2641,15 @@ tt_ws_conn *tt_ws_take(tt_http_req *r)
     pthread_mutex_unlock(&r->mu);
     tt_http_stop(r);
     pthread_mutex_lock(&r->mu);
-    CURL *h = (CURL *)r->ws_curl; curl_slist *hl = (curl_slist *)r->ws_hdrs; tt_http_share *sh = r->ws_share; tt_http_share_box *bx = r->ws_box;
-    r->ws_curl = r->ws_hdrs = nullptr; r->ws_share = nullptr; r->ws_box = nullptr;
+    CURL *h = (CURL *)r->ws_curl; curl_slist *hl = (curl_slist *)r->ws_hdrs; CURLM *wm = (CURLM *)r->ws_multi; tt_http_share *sh = r->ws_share; tt_http_share_box *bx = r->ws_box;
+    r->ws_curl = r->ws_hdrs = r->ws_multi = nullptr; r->ws_share = nullptr; r->ws_box = nullptr;
     pthread_mutex_unlock(&r->mu);
-    if (!h) { box_unref(bx); share_unref(sh); return nullptr; }
+    if (!h) { if (wm) cu.multi_cleanup(wm); box_unref(bx); share_unref(sh); return nullptr; }
     curl_socket_t fd = CURL_SOCKET_BAD;
-    if (cu.easy_getinfo(h, CURLINFO_ACTIVESOCKET, &fd) != CURLE_OK || fd == CURL_SOCKET_BAD) { ws_curl_cleanup(h); cu.slist_free_all(hl); box_unref(bx); share_unref(sh); return nullptr; }
+    if (cu.easy_getinfo(h, CURLINFO_ACTIVESOCKET, &fd) != CURLE_OK || fd == CURL_SOCKET_BAD) { ws_curl_cleanup(h, wm); cu.slist_free_all(hl); box_unref(bx); share_unref(sh); return nullptr; }
     tt_ws_conn *c = new (std::nothrow) tt_ws_conn;
-    if (!c) { ws_curl_cleanup(h); cu.slist_free_all(hl); box_unref(bx); share_unref(sh); return nullptr; }
-    c->h = h; c->hl = hl; c->share = sh; c->box = bx; c->fd = fd; c->wake = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    if (!c) { ws_curl_cleanup(h, wm); cu.slist_free_all(hl); box_unref(bx); share_unref(sh); return nullptr; }
+    c->h = h; c->hl = hl; c->multi = wm; c->share = sh; c->box = bx; c->fd = fd; c->wake = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     ws_own_bios(c, r->proxy);
     return c;
 }
@@ -2587,7 +2756,9 @@ void tt_ws_free(tt_ws_conn *c)
     if (!c) return;
     cu.easy_setopt(c->h, CURLOPT_FORBID_REUSE, 1L);
     shutdown(c->fd, SHUT_RDWR);   /* the connection ends with the WebSocket */
+    if (c->multi) cu.multi_remove_handle(c->multi, c->h);
     cu.easy_cleanup(c->h);
+    if (c->multi) cu.multi_cleanup(c->multi);
     cu.slist_free_all(c->hl);
     box_unref(c->box);
     share_unref(c->share);
@@ -2910,7 +3081,18 @@ void tt_http_set_upload_size(tt_http_req *r, uint64_t optlen, DWORD total, bool 
 bool tt_http_start(tt_http_req *r)
 {
     tt_http_stop(r);
-    if (r->ws_curl) { ws_curl_cleanup((CURL *)r->ws_curl); cu.slist_free_all((curl_slist *)r->ws_hdrs); box_unref(r->ws_box); share_unref(r->ws_share); r->ws_curl = r->ws_hdrs = nullptr; r->ws_box = nullptr; r->ws_share = nullptr; }
+    if (r->ws_curl) {
+        ws_curl_cleanup((CURL *)r->ws_curl, (CURLM *)r->ws_multi);
+        cu.slist_free_all((curl_slist *)r->ws_hdrs);
+        box_unref(r->ws_box);
+        share_unref(r->ws_share);
+        r->ws_curl = r->ws_hdrs = r->ws_multi = nullptr;
+        r->ws_box = nullptr;
+        r->ws_share = nullptr;
+    } else if (r->ws_multi) {
+        cu.multi_cleanup((CURLM *)r->ws_multi);
+        r->ws_multi = nullptr;
+    }
     bool ready = cu_ready();
     unsigned tgen = ready ? ossl_sync_trust() : 0;
     pthread_mutex_lock(&r->mu);
@@ -3365,19 +3547,11 @@ static bool try_str_from_sv(std::string &out, std::string_view sv)
 }
 static bool try_str_coalesce_sv(std::string &dst, const char *sep, std::string_view sv)
 {
-    size_t slen = strlen(sep), total = 0, need = 0;
+    size_t slen = strlen(sep), total = 0;
     if (!tt::checked_add(dst.size(), slen, &total) || !tt::checked_add(total, sv.size(), &total)) return false;
-    if (total <= dst.capacity()) {
-        dst.append(sep, slen);
-        dst.append(sv.data(), sv.size());
-        return true;
-    }
-    if (total > dst.max_size() || !tt::checked_add(total, (size_t)1, &need) || !try_alloc_probe_http(need)) return false;
-    std::string nv(total, '\0');
-    if (!dst.empty()) memcpy(nv.data(), dst.data(), dst.size());
-    if (slen) memcpy(nv.data() + dst.size(), sep, slen);
-    if (!sv.empty()) memcpy(nv.data() + dst.size() + slen, sv.data(), sv.size());
-    dst.swap(nv);
+    if (total > dst.max_size() || !try_str_grow(dst, total)) return false;
+    if (slen) dst.append(sep, slen);
+    if (!sv.empty()) dst.append(sv.data(), sv.size());
     return true;
 }
 static bool try_hv_room(std::vector<std::pair<std::string, std::string>> &hv)
@@ -3385,7 +3559,7 @@ static bool try_hv_room(std::vector<std::pair<std::string, std::string>> &hv)
     if (hv.size() < hv.capacity()) return true;
     size_t next = hv.capacity() ? hv.capacity() * 2 : 4;
     size_t need = 0;
-    if (next < hv.capacity() || !tt::checked_mul(next, sizeof(hv[0]), &need) || !try_alloc_probe_http(need)) return false;
+    if (next < hv.capacity() || next > hv.max_size() || !tt::checked_mul(next, sizeof(hv[0]), &need) || !try_alloc_probe_http(need)) return false;
     return true;
 }
 int tt_http_add_headers_sv(std::vector<std::pair<std::string, std::string>> &hv, const char *data, size_t len, DWORD flags, bool keep_trailing)

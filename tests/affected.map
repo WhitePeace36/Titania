@@ -17691,3 +17691,11 @@ src/util/proc_table.h                ^test_h21_final_ft_msi_1440\b
 src/util/stale_temp.h                ^test_h21_final_ft_msi_1440\b
 src/util/own_symbols.h               ^test_h21_final_ft_msi_1440\b
 tests/test_h21_final_ft_msi_1440.c   ^test_h21_final_ft_msi_1440\b
+
+# Wave 3 sib-http-urlmon (P0 #3, P1 #3/#4/#7/#9/#11, P2 #7/#8)
+include/http.h                  ^test_sib_http_urlmon_1440\b
+src/http.cpp                    ^test_sib_http_urlmon_1440\b
+src/msxml_http.cpp              ^test_sib_http_urlmon_1440\b
+src/urlmon.cpp                  ^test_sib_http_urlmon_1440\b
+tests/sib_http_tls_1440.py      ^test_sib_http_urlmon_1440\b
+tests/test_sib_http_urlmon_1440.c ^test_sib_http_urlmon_1440\b
