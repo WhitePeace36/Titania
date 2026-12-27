@@ -876,44 +876,28 @@ static void test_ncrypt_wrapped_notify_ifaces_pcp(void)
         }
     }
 
-    /* 7c. GetKeyStorageInterface & GetSChannelInterface */
+    /* 7c. GetKeyStorageInterface & GetSChannelInterface on ncrypt.dll -> 0x8007007F (Win11 26100 S148-RP-20) */
     typedef SECURITY_STATUS (WINAPI *get_iface_t)(LPCWSTR, void **, DWORD);
     get_iface_t pGetKsp = (get_iface_t)(void *)GetProcAddress(nc, "GetKeyStorageInterface");
     get_iface_t pGetSsl = (get_iface_t)(void *)GetProcAddress(nc, "GetSChannelInterface");
     CHECK(pGetKsp != NULL && pGetSsl != NULL, "7c: GetKeyStorageInterface/GetSChannelInterface exports");
     if (pGetKsp) {
-        TT_KSP_TABLE *kt = NULL;
-        CHECK(pGetKsp(MS_KEY_STORAGE_PROVIDER, (void **)&kt, 0) == ERROR_SUCCESS && kt != NULL,
-              "7c: GetKeyStorageInterface(KSP)");
-        if (kt) {
-            CHECK(kt->Version.MajorVersion >= 1 && kt->OpenProvider != NULL && kt->FreeProvider != NULL,
-                  "7c: KSP table populated");
-            NCRYPT_PROV_HANDLE p2 = 0;
-            CHECK(kt->OpenProvider(&p2, MS_KEY_STORAGE_PROVIDER, 0) == ERROR_SUCCESS && p2 != 0 &&
-                  kt->FreeProvider(p2) == ERROR_SUCCESS,
-                  "7c: invoke KSP table OpenProvider/FreeProvider");
-        }
-        void *bad = NULL;
-        CHECK(pGetKsp(L"NoSuchProvider1440", &bad, 0) == NTE_NOT_FOUND && bad == NULL,
-              "7c: GetKeyStorageInterface(unknown) -> NTE_NOT_FOUND");
-        CHECK(pGetKsp(MS_KEY_STORAGE_PROVIDER, NULL, 0) == NTE_INVALID_PARAMETER,
-              "7c: GetKeyStorageInterface(NULL out) -> NTE_INVALID_PARAMETER");
+        TT_KSP_TABLE *kt = (TT_KSP_TABLE *)(uintptr_t)1;
+        CHECK(pGetKsp(MS_KEY_STORAGE_PROVIDER, (void **)&kt, 0) == (SECURITY_STATUS)0x8007007Fu && kt == NULL,
+              "7c: GetKeyStorageInterface(KSP) -> 0x8007007F");
+        void *bad = (void *)(uintptr_t)1;
+        CHECK(pGetKsp(L"NoSuchProvider1440", &bad, 0) == (SECURITY_STATUS)0x8007007Fu && bad == NULL,
+              "7c: GetKeyStorageInterface(unknown) -> 0x8007007F");
+        CHECK(pGetKsp(MS_KEY_STORAGE_PROVIDER, NULL, 0) == (SECURITY_STATUS)0x8007007Fu,
+              "7c: GetKeyStorageInterface(NULL out) -> 0x8007007F");
     }
     if (pGetSsl) {
-        TT_SSL_TABLE *st = NULL;
-        CHECK(pGetSsl(L"Microsoft SSL Protocol Provider", (void **)&st, 0) == ERROR_SUCCESS && st != NULL,
-              "7c: GetSChannelInterface");
-        if (st) {
-            CHECK(st->Version.MajorVersion >= 1 && st->OpenProvider != NULL && st->FreeObject != NULL,
-                  "7c: SSL table populated");
-            NCRYPT_PROV_HANDLE sp = 0;
-            CHECK(st->OpenProvider(&sp, L"Microsoft SSL Protocol Provider", 0) == ERROR_SUCCESS && sp != 0 &&
-                  st->FreeObject(sp, 0) == ERROR_SUCCESS,
-                  "7c: invoke SSL table OpenProvider/FreeObject");
-        }
-        void *bad = NULL;
-        CHECK(pGetSsl(L"NoSuchSslProvider1440", &bad, 0) == NTE_NOT_FOUND && bad == NULL,
-              "7c: GetSChannelInterface(unknown) -> NTE_NOT_FOUND");
+        TT_SSL_TABLE *st = (TT_SSL_TABLE *)(uintptr_t)1;
+        CHECK(pGetSsl(L"Microsoft SSL Protocol Provider", (void **)&st, 0) == (SECURITY_STATUS)0x8007007Fu && st == NULL,
+              "7c: GetSChannelInterface -> 0x8007007F");
+        void *bad = (void *)(uintptr_t)1;
+        CHECK(pGetSsl(L"NoSuchSslProvider1440", &bad, 0) == (SECURITY_STATUS)0x8007007Fu && bad == NULL,
+              "7c: GetSChannelInterface(unknown) -> 0x8007007F");
     }
 
     /* 7d. PCP provider sanity */

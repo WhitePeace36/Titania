@@ -1683,14 +1683,15 @@ static WINAPI LONG tt_NCryptNotifyChangeKey(ULONG_PTR prov, HANDLE *event, DWORD
 {
     nc_ref<nc_prov> p(as_ncprov(prov));
     if (!p) return NTE_INVALID_HANDLE__;
-    if (!event) return RPC_NULL_REF;
+    if (flags & ~(1u | 2u | NCRYPT_MACHINE_KEY | NCRYPT_SILENT) || !(flags & 3u)) return NTE_INVALID_PARAMETER__;
+    if ((flags & 3u) == 3u) return NTE_NOT_FOUND__;
+    if (!event) return (flags & 1u) ? NTE_NOT_FOUND__ : NTE_INVALID_PARAMETER__;
     if (!tt_mem_writable(event, sizeof(*event))) return NTE_INVALID_PARAMETER__;
-    if (flags & ~(1u | 2u | NCRYPT_MACHINE_KEY | NCRYPT_SILENT) || !(flags & 3) || (flags & 3) == 3) return NTE_BAD_FLAGS__;
 
     if (flags & 2u /* NCRYPT_UNREGISTER_NOTIFY_FLAG */) {
         HANDLE h = nullptr;
         memcpy(&h, event, sizeof h);
-        if (!h) return NTE_INVALID_HANDLE__;
+        if (!h) return NTE_INVALID_PARAMETER__;
         NcNotifyReg *reg = nullptr;
         {
             tt::ScopedLock lk(nc_notify_lock);
@@ -2998,19 +2999,16 @@ static LONG nc_get_iface(const WCHAR *prov, void **tbl, ULONG flags)
 static WINAPI LONG tt_GetIsolationServerInterface(const WCHAR *prov, void **tbl, ULONG flags) { return nc_get_iface(prov, tbl, flags); }
 static WINAPI LONG tt_GetKeyStorageInterface(const WCHAR *prov, void **tbl, ULONG flags)
 {
-    (void)flags;
-    if (!tbl || !tt_mem_writable(tbl, sizeof(*tbl))) return NTE_INVALID_PARAMETER__;
-    *tbl = nullptr;
-    if (prov) {
-        std::string ps;
-        if (!cng_read_wstr(prov, ps)) return NTE_INVALID_PARAMETER__;
-        if (!ps.empty() && strcasecmp(ps.c_str(), KSP) != 0 && strcasecmp(ps.c_str(), PCP) != 0)
-            return NTE_NOT_FOUND__;
-    }
-    *tbl = (void *)&ksp_func_table;
-    return 0;
+    (void)prov; (void)flags; (void)&ksp_func_table;
+    if (tbl && tt_mem_writable(tbl, sizeof(*tbl))) *tbl = nullptr;
+    return (LONG)0x8007007Fu; /* HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND): provider-DLL export, not ncrypt.dll */
 }
-static WINAPI LONG tt_GetSChannelInterface(const WCHAR *prov, void **tbl, ULONG flags) { return nc_get_schannel_iface(prov, tbl, flags); }
+static WINAPI LONG tt_GetSChannelInterface(const WCHAR *prov, void **tbl, ULONG flags)
+{
+    (void)prov; (void)flags; (void)&nc_get_schannel_iface;
+    if (tbl && tt_mem_writable(tbl, sizeof(*tbl))) *tbl = nullptr;
+    return (LONG)0x8007007Fu; /* HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND): provider-DLL export, not ncrypt.dll */
+}
 static WINAPI LONG tt_NCryptSetAuditingInterface(void *iface)
 {
     if (!iface || !tt_mem_readable(iface, sizeof(void *))) return NTE_INVALID_PARAMETER__;

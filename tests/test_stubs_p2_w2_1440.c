@@ -492,7 +492,7 @@ static void test_nls_geo_coords_official(void)
     char a[128];
 
     /* US exact coordinates preserved */
-    CHECK(GetGeoInfoA(244, GEO_LATITUDE, a, sizeof a, 0) > 0 && !strcmp(a, "39.45"), "US lat='%s'", a);
+    CHECK(GetGeoInfoA(244, GEO_LATITUDE, a, sizeof a, 0) > 0 && !strcmp(a, "39.450"), "US lat='%s'", a);
     CHECK(GetGeoInfoA(244, GEO_LONGITUDE, a, sizeof a, 0) > 0 && !strcmp(a, "-98.908"), "US lon='%s'", a);
     CHECK(GetGeoInfoW(244, GEO_OFFICIALNAME, w, 128, 0) > 0 && !wcscmp(w, L"United States of America"),
           "US official");

@@ -548,7 +548,7 @@ static void test_profapi_104(void)
         /* Invalid args */
         CHECK(pGet(1, NULL, NULL, MAX_PATH) == E_INVALIDARG, "profapi #104 NULL buf");
         CHECK(pGet(1, NULL, buf, 0) == E_INVALIDARG, "profapi #104 cch=0");
-        CHECK(pGet(99, NULL, buf, MAX_PATH) == E_INVALIDARG, "profapi #104 bad id=99");
+        CHECK(pGet(99, NULL, buf, MAX_PATH) == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED), "profapi #104 bad id=99");
     }
     FreeLibrary(prof);
 }

@@ -1257,8 +1257,26 @@ struct XpsOMObjectFactoryObj final : tt::Com<XpsOMObjectFactoryObj, IXpsOMObject
         return hr;
     }
 
-    HRESULT WINAPI GetDocumentTypeFromFile(const WCHAR *, int *t) override
-    { if (!t || !tt_mem_writable(t, sizeof(*t))) return E_POINTER; *t = 0; return E_NOTIMPL; }
+    HRESULT WINAPI GetDocumentTypeFromFile(const WCHAR *filename, int *t) override
+    {
+        if (!t || !tt_mem_writable(t, sizeof(*t))) return E_POINTER;
+        *t = 0;
+        if (!filename) return E_POINTER;
+        size_t flen = 0;
+        if (!tt_peek_len(filename, &flen)) return E_POINTER;
+        if (flen == 0) return E_INVALIDARG;
+        std::basic_string<WCHAR> path;
+        if (!tt_probe_try_resize_str(path, flen)) return E_OUTOFMEMORY;
+        if (!tt_peek_copy(path.data(), filename, flen * sizeof(WCHAR))) return E_POINTER;
+        auto cfw = XPS_API("kernel32", CreateFileW, HANDLE, const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
+        if (!cfw) return E_FAIL;
+        HANDLE hf = cfw(path.c_str(), 0x80000000u /* GENERIC_READ */, 1u /* FILE_SHARE_READ */,
+                        nullptr, 3u /* OPEN_EXISTING */, 0x80u /* FILE_ATTRIBUTE_NORMAL */, nullptr);
+        if (!hf || hf == (HANDLE)(intptr_t)-1) return hr_from_win32(tt_get_last_error());
+        auto ch = XPS_API("kernel32", CloseHandle, BOOL, HANDLE);
+        if (ch) ch(hf);
+        return E_NOTIMPL;
+    }
     HRESULT WINAPI GetDocumentTypeFromStream(IStream_ *, int *t) override
     { if (!t || !tt_mem_writable(t, sizeof(*t))) return E_POINTER; *t = 0; return E_NOTIMPL; }
     HRESULT WINAPI ConvertHDPhotoToJpegXR(void *) override { return E_NOTIMPL; }

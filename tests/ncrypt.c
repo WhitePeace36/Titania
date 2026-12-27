@@ -1226,7 +1226,7 @@ static void test_provider(void)
     CHECKST(NCryptKeyDerivation(0, NULL, sig, sizeof sig, &n, 0), NTE_INVALID_HANDLE);
     NCryptFreeObject(key);
     HANDLE ev = NULL;
-    CHECKST(NCryptNotifyChangeKey(prov, &ev, 0), NTE_BAD_FLAGS);
+    CHECKST(NCryptNotifyChangeKey(prov, &ev, 0), NTE_INVALID_PARAMETER);
     CHECKST(NCryptNotifyChangeKey(0, &ev, NCRYPT_REGISTER_NOTIFY_FLAG), NTE_INVALID_HANDLE);
     NCryptFreeObject(prov);
 }

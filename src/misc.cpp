@@ -1296,9 +1296,10 @@ struct ComContext final : IComThreadingInfo_, IContextCallback_, IObjContext_ {
     long apt;      /* the STA's thread; 0: the MTA */
     LONG refs;     /* the thread's slot (the MTA's: for ever) counts too, but is not reported, as on Windows */
     bool in_slot;
+    bool frozen;   /* apartment default context is frozen on Win11: SetProperty/RemoveProperty return E_FAIL */
     pthread_mutex_t prop_mtx = PTHREAD_MUTEX_INITIALIZER;
     std::vector<CtxPropEntry> props;
-    explicit ComContext(long a) : apt(a), refs(1), in_slot(true) {}
+    explicit ComContext(long a) : apt(a), refs(1), in_slot(true), frozen(true) {}
     ~ComContext() { props.clear(); pthread_mutex_destroy(&prop_mtx); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -1329,6 +1330,7 @@ struct ComContext final : IComThreadingInfo_, IContextCallback_, IObjContext_ {
         const GUID *pid = tt_refiid_ptr(rPolicyId);
         if (!pid || !tt_mem_readable(pid, sizeof(GUID))) return E_POINTER;
         if (!pUnk || !tt_probe_com_slots(pUnk, { 0, 1, 2 })) return E_INVALIDARG;
+        if (frozen) return E_FAIL;
         GUID g{};
         memcpy(&g, pid, sizeof(g));
         auto *node = tt::ComBoxNode<tt::IUnknown>::retain(pUnk);
@@ -1355,6 +1357,7 @@ struct ComContext final : IComThreadingInfo_, IContextCallback_, IObjContext_ {
     {
         const GUID *pid = tt_refiid_ptr(rPolicyId);
         if (!pid || !tt_mem_readable(pid, sizeof(GUID))) return E_POINTER;
+        if (frozen) return E_FAIL;
         GUID g{};
         memcpy(&g, pid, sizeof(g));
         tt::ComBox<tt::IUnknown> removed;

@@ -921,9 +921,10 @@ static void test_coremessaging_p1(void)
           "CoreUI exports present");
     if (!pCreate || !pCreateEx || !pOpen || !pStream) return;
 
-    /* Before creation, CoreUIOpenExisting fails cleanly (not S_OK) */
-    void *s0 = (void *)1;
-    CHECK(FAILED(pOpen(&s0)) && s0 == NULL, "CoreUIOpenExisting before create");
+    /* Before creation, CoreUIOpenExisting succeeds on Win11 26100 (S148-RP-13) */
+    IUnknown *s0 = NULL;
+    CHECK(pOpen((void **)&s0) == S_OK && s0 != NULL, "CoreUIOpenExisting before create");
+    if (s0) s0->lpVtbl->Release(s0);
 
     /* CoreUICreate -> S_OK, CoreUIOpenExisting -> S_OK */
     IUnknown *sess = NULL, *sess2 = NULL;

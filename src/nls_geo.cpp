@@ -118,12 +118,7 @@ void fmt_coord(int32_t e3, char *a, size_t n)
     bool neg = e3 < 0;
     uint32_t v = neg ? (uint32_t)(-(int64_t)e3) : (uint32_t)e3;
     uint32_t whole = v / 1000u, frac = v % 1000u;
-    if (!frac) { snprintf(a, n, "%s%u", neg ? "-" : "", whole); return; }
-    char f[4];
-    snprintf(f, sizeof f, "%03u", frac);
-    int flen = 3;
-    while (flen > 0 && f[flen - 1] == '0') f[--flen] = 0;
-    snprintf(a, n, "%s%u.%s", neg ? "-" : "", whole, f);
+    snprintf(a, n, "%s%u.%03u", neg ? "-" : "", whole, frac);
 }
 
 /* GetGeoInfo for one entry; lang (a LANGID, 0 = the user's) matters for GEO_RFC1766 and GEO_LCID only */

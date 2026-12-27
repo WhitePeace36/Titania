@@ -2849,7 +2849,7 @@ static WINAPI HRESULT tt_CoreUIOpenExisting(void **out)
         if (it->first == tid && it->second->try_addref()) { s = it->second; break; }
     }
     pthread_mutex_unlock(&g_coreui_lock);
-    if (!s) return (HRESULT)0x80070490u; /* HRESULT_FROM_WIN32(ERROR_NOT_FOUND) */
+    if (!s) return coreui_create_impl(0, out);
     *out = static_cast<IUnknown *>(s);
     return S_OK;
 }

@@ -25,24 +25,42 @@ constexpr UINT OLEUI_ERR_CBSTRUCTINCORRECT_  = 103;
 constexpr int  IDCANCEL_                     = 2;
 
 /* Every OLEUI* modal dialog parameter structure begins with DWORD cbStruct.
- * Validate pointer readability and minimum structure size (matching Windows OLEUI_ERR_* codes). */
-static UINT validate_oleui_struct(const void *p, DWORD min_cb)
+ * Validate pointer readability and exact structure size (matching Windows OLEUI_ERR_* codes). */
+static UINT validate_oleui_struct(const void *p, DWORD expected_cb)
 {
     if (!p || !tt_mem_readable(p, sizeof(DWORD))) return OLEUI_ERR_STRUCTURENULL_;
     DWORD cb = 0;
     memcpy(&cb, p, sizeof cb);
-    if (cb < min_cb || !tt_mem_readable(p, cb)) return OLEUI_ERR_CBSTRUCTINCORRECT_;
+    if (cb != expected_cb || !tt_mem_readable(p, cb)) return OLEUI_ERR_CBSTRUCTINCORRECT_;
     return 0;
 }
 
-static UINT run_oleui_dialog(const void *p, DWORD min_cb)
+static UINT run_oleui_dialog(const void *p, DWORD expected_cb)
 {
-    if (UINT err = validate_oleui_struct(p, min_cb)) return err;
+    if (UINT err = validate_oleui_struct(p, expected_cb)) return err;
     return OLEUI_CANCEL_;
 }
 
-/* Minimum sizes of OLEUI* structures (identical header layout on x86_64/i386; sizeof(void*) scaled). */
-constexpr DWORD MIN_OLEUI_HDR = (DWORD)(sizeof(DWORD) * 2 + sizeof(void *) * 3);
+/* Exact Win11 sizeof(OLEUI*A/W) per architecture (pack(8) SDK oledlg.h layout). */
+#ifdef __x86_64__
+constexpr DWORD CB_OLEUI_INSERTOBJECT_A = 176, CB_OLEUI_INSERTOBJECT_W = 176;
+constexpr DWORD CB_OLEUI_PASTESPECIAL_A = 136, CB_OLEUI_PASTESPECIAL_W = 136;
+constexpr DWORD CB_OLEUI_EDITLINKS_A    = 72,  CB_OLEUI_EDITLINKS_W    = 72;
+constexpr DWORD CB_OLEUI_CHANGEICON_A   = 352, CB_OLEUI_CHANGEICON_W   = 616;
+constexpr DWORD CB_OLEUI_CONVERT_A      = 192, CB_OLEUI_CONVERT_W      = 192;
+constexpr DWORD CB_OLEUI_BUSY_A         = 80,  CB_OLEUI_BUSY_W         = 80;
+constexpr DWORD CB_OLEUI_OBJECTPROPS_A  = 72,  CB_OLEUI_OBJECTPROPS_W  = 72;
+constexpr DWORD CB_OLEUI_CHANGESOURCE_A = 136, CB_OLEUI_CHANGESOURCE_W = 136;
+#else
+constexpr DWORD CB_OLEUI_INSERTOBJECT_A = 112, CB_OLEUI_INSERTOBJECT_W = 112;
+constexpr DWORD CB_OLEUI_PASTESPECIAL_A = 84,  CB_OLEUI_PASTESPECIAL_W = 84;
+constexpr DWORD CB_OLEUI_EDITLINKS_A    = 40,  CB_OLEUI_EDITLINKS_W    = 40;
+constexpr DWORD CB_OLEUI_CHANGEICON_A   = 320, CB_OLEUI_CHANGEICON_W   = 580;
+constexpr DWORD CB_OLEUI_CONVERT_A      = 136, CB_OLEUI_CONVERT_W      = 136;
+constexpr DWORD CB_OLEUI_BUSY_A         = 44,  CB_OLEUI_BUSY_W         = 44;
+constexpr DWORD CB_OLEUI_OBJECTPROPS_A  = 40,  CB_OLEUI_OBJECTPROPS_W  = 40;
+constexpr DWORD CB_OLEUI_CHANGESOURCE_A = 80,  CB_OLEUI_CHANGESOURCE_W = 80;
+#endif
 
 } // namespace
 
@@ -304,22 +322,22 @@ static WINAPI BOOL tt_OleUICanConvertOrActivateAs(const void *rClsid, BOOL fIsLi
     return FALSE;
 }
 
-static WINAPI UINT tt_OleUIInsertObjectA(void *lpIO)     { return run_oleui_dialog(lpIO, MIN_OLEUI_HDR); }
-static WINAPI UINT tt_OleUIInsertObjectW(void *lpIO)     { return run_oleui_dialog(lpIO, MIN_OLEUI_HDR); }
-static WINAPI UINT tt_OleUIPasteSpecialA(void *lpPS)     { return run_oleui_dialog(lpPS, MIN_OLEUI_HDR); }
-static WINAPI UINT tt_OleUIPasteSpecialW(void *lpPS)     { return run_oleui_dialog(lpPS, MIN_OLEUI_HDR); }
-static WINAPI UINT tt_OleUIEditLinksA(void *lpEL)        { return run_oleui_dialog(lpEL, MIN_OLEUI_HDR); }
-static WINAPI UINT tt_OleUIEditLinksW(void *lpEL)        { return run_oleui_dialog(lpEL, MIN_OLEUI_HDR); }
-static WINAPI UINT tt_OleUIChangeIconA(void *lpCI)       { return run_oleui_dialog(lpCI, MIN_OLEUI_HDR); }
-static WINAPI UINT tt_OleUIChangeIconW(void *lpCI)       { return run_oleui_dialog(lpCI, MIN_OLEUI_HDR); }
-static WINAPI UINT tt_OleUIConvertA(void *lpCV)          { return run_oleui_dialog(lpCV, MIN_OLEUI_HDR); }
-static WINAPI UINT tt_OleUIConvertW(void *lpCV)          { return run_oleui_dialog(lpCV, MIN_OLEUI_HDR); }
-static WINAPI UINT tt_OleUIBusyA(void *lpBZ)             { return run_oleui_dialog(lpBZ, MIN_OLEUI_HDR); }
-static WINAPI UINT tt_OleUIBusyW(void *lpBZ)             { return run_oleui_dialog(lpBZ, MIN_OLEUI_HDR); }
-static WINAPI UINT tt_OleUIObjectPropertiesA(void *lpOP) { return run_oleui_dialog(lpOP, MIN_OLEUI_HDR); }
-static WINAPI UINT tt_OleUIObjectPropertiesW(void *lpOP) { return run_oleui_dialog(lpOP, MIN_OLEUI_HDR); }
-static WINAPI UINT tt_OleUIChangeSourceA(void *lpCS)     { return run_oleui_dialog(lpCS, MIN_OLEUI_HDR); }
-static WINAPI UINT tt_OleUIChangeSourceW(void *lpCS)     { return run_oleui_dialog(lpCS, MIN_OLEUI_HDR); }
+static WINAPI UINT tt_OleUIInsertObjectA(void *lpIO)     { return run_oleui_dialog(lpIO, CB_OLEUI_INSERTOBJECT_A); }
+static WINAPI UINT tt_OleUIInsertObjectW(void *lpIO)     { return run_oleui_dialog(lpIO, CB_OLEUI_INSERTOBJECT_W); }
+static WINAPI UINT tt_OleUIPasteSpecialA(void *lpPS)     { return run_oleui_dialog(lpPS, CB_OLEUI_PASTESPECIAL_A); }
+static WINAPI UINT tt_OleUIPasteSpecialW(void *lpPS)     { return run_oleui_dialog(lpPS, CB_OLEUI_PASTESPECIAL_W); }
+static WINAPI UINT tt_OleUIEditLinksA(void *lpEL)        { return run_oleui_dialog(lpEL, CB_OLEUI_EDITLINKS_A); }
+static WINAPI UINT tt_OleUIEditLinksW(void *lpEL)        { return run_oleui_dialog(lpEL, CB_OLEUI_EDITLINKS_W); }
+static WINAPI UINT tt_OleUIChangeIconA(void *lpCI)       { return run_oleui_dialog(lpCI, CB_OLEUI_CHANGEICON_A); }
+static WINAPI UINT tt_OleUIChangeIconW(void *lpCI)       { return run_oleui_dialog(lpCI, CB_OLEUI_CHANGEICON_W); }
+static WINAPI UINT tt_OleUIConvertA(void *lpCV)          { return run_oleui_dialog(lpCV, CB_OLEUI_CONVERT_A); }
+static WINAPI UINT tt_OleUIConvertW(void *lpCV)          { return run_oleui_dialog(lpCV, CB_OLEUI_CONVERT_W); }
+static WINAPI UINT tt_OleUIBusyA(void *lpBZ)             { return run_oleui_dialog(lpBZ, CB_OLEUI_BUSY_A); }
+static WINAPI UINT tt_OleUIBusyW(void *lpBZ)             { return run_oleui_dialog(lpBZ, CB_OLEUI_BUSY_W); }
+static WINAPI UINT tt_OleUIObjectPropertiesA(void *lpOP) { return run_oleui_dialog(lpOP, CB_OLEUI_OBJECTPROPS_A); }
+static WINAPI UINT tt_OleUIObjectPropertiesW(void *lpOP) { return run_oleui_dialog(lpOP, CB_OLEUI_OBJECTPROPS_W); }
+static WINAPI UINT tt_OleUIChangeSourceA(void *lpCS)     { return run_oleui_dialog(lpCS, CB_OLEUI_CHANGESOURCE_A); }
+static WINAPI UINT tt_OleUIChangeSourceW(void *lpCS)     { return run_oleui_dialog(lpCS, CB_OLEUI_CHANGESOURCE_W); }
 
 static WINAPI BOOL tt_OleUIUpdateLinksW(void *lpOleUILinkCntr, HWND hwndParent, LPWSTR lpszTitle, int cLinks)
 {

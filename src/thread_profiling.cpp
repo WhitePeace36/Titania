@@ -226,11 +226,12 @@ WINAPI NTSTATUS tt_RtlQueryThreadProfiling(HANDLE thread, BOOLEAN *enabled)
 WINAPI NTSTATUS tt_RtlReadThreadProfilingData(HANDLE h, ULONG flags, PERF_DATA *d)
 {
     if (tt_is_pseudo_handle(h)) return ST_INVALID_HANDLE;
-    if (flags & ~3u || !d) return ST_INVALID_PARAMETER;
+    if (flags & ~3u) return ST_INVALID_PARAMETER_2;
+    if (!d) return ST_INVALID_PARAMETER_3;
     uint32_t head;   /* Size, Version, HwCountersCount */
     if (!tt_peek_u32((const uint32_t *)d, &head)) { tt_raise_av(false, d); return ST_ACCESS_VIOLATION; }
     if ((uint16_t)head != sizeof *d) return ST_INVALID_BUFFER_SIZE;
-    if ((uint8_t)(head >> 16) != 1) return ST_INVALID_PARAMETER;
+    if ((uint8_t)(head >> 16) != 1) return ST_INVALID_PARAMETER_3;
     if (!h) {   /* Windows' handle is an address, read after the first store */
         const uint64_t none = 0;
         tt_poke_copy(&d->WaitReasonBitMap, &none, sizeof none);

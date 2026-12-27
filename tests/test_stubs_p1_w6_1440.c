@@ -885,46 +885,37 @@ static void test_misc(void)
             static const GUID kProp2 = { 0x44444444, 0x5555, 0x6666, { 8,7,6,5,4,3,2,1 } };
             DummyUnk u1 = { g_dummy_vtbl, 1 }, u2 = { g_dummy_vtbl, 1 };
 
-            CHECK(ctx->v->SetProperty(ctx, &kProp1, 0x10, &u1) == S_OK && u1.refs == 2,
-                  "IContext::SetProperty 1 (refs=%ld)", (long)u1.refs);
-            CHECK(ctx->v->SetProperty(ctx, &kProp2, 0x20, &u2) == S_OK && u2.refs == 2,
-                  "IContext::SetProperty 2 (refs=%ld)", (long)u2.refs);
+            /* Win11 26100 (S148-RP-14): apartment default IContext is frozen -> SetProperty/RemoveProperty return E_FAIL */
+            CHECK(ctx->v->SetProperty(ctx, &kProp1, 0x10, &u1) == E_FAIL && u1.refs == 1,
+                  "IContext::SetProperty frozen default -> E_FAIL (refs=%ld)", (long)u1.refs);
+            CHECK(ctx->v->SetProperty(ctx, &kProp2, 0x20, &u2) == E_FAIL && u2.refs == 1,
+                  "IContext::SetProperty 2 frozen default -> E_FAIL (refs=%ld)", (long)u2.refs);
 
-            DWORD gf = 0; void *gu = NULL;
-            CHECK(ctx->v->GetProperty(ctx, &kProp1, &gf, &gu) == S_OK && gf == 0x10 && gu == &u1 && u1.refs == 3,
-                  "IContext::GetProperty 1 (gf=0x%lx gu=%p refs=%ld)", (unsigned long)gf, gu, (long)u1.refs);
-            if (gu) dummy_release(gu);
+            DWORD gf = 99; void *gu = (void *)1;
+            CHECK(ctx->v->GetProperty(ctx, &kProp1, &gf, &gu) == S_OK && gu == NULL,
+                  "IContext::GetProperty on frozen default (gf=0x%lx gu=%p)", (unsigned long)gf, gu);
 
             IEnumContextProps_ *en = NULL;
             CHECK(ctx->v->EnumContextProps(ctx, (void **)&en) == S_OK && en != NULL, "EnumContextProps");
             if (en) {
-                ULONG cnt = 0;
-                CHECK(en->v->Count(en, &cnt) == S_OK && cnt == 2, "EnumContextProps Count=%lu", (unsigned long)cnt);
-                ContextProperty_ items[4];
+                ULONG cnt = 99;
+                CHECK(en->v->Count(en, &cnt) == S_OK && cnt == 0, "EnumContextProps Count=%lu", (unsigned long)cnt);
+                ContextProperty_ items[2];
                 memset(items, 0, sizeof items);
-                ULONG fetched = 0;
-                CHECK(en->v->Next(en, 4, items, &fetched) == S_FALSE && fetched == 2,
+                ULONG fetched = 99;
+                CHECK(en->v->Next(en, 2, items, &fetched) == S_FALSE && fetched == 0,
                       "EnumContextProps Next fetched=%lu", (unsigned long)fetched);
-                for (ULONG k = 0; k < fetched; k++) if (items[k].pUnk) dummy_release(items[k].pUnk);
-                CHECK(en->v->Reset(en) == S_OK && en->v->Skip(en, 1) == S_OK, "EnumContextProps Reset+Skip");
+                CHECK(en->v->Reset(en) == S_OK, "EnumContextProps Reset");
                 IEnumContextProps_ *cl = NULL;
                 CHECK(en->v->Clone(en, (void **)&cl) == S_OK && cl != NULL, "EnumContextProps Clone");
-                if (cl) {
-                    fetched = 0;
-                    CHECK(cl->v->Next(cl, 2, items, &fetched) == S_FALSE && fetched == 1, "Clone Next fetched=%lu", (unsigned long)fetched);
-                    for (ULONG k = 0; k < fetched; k++) if (items[k].pUnk) dummy_release(items[k].pUnk);
-                    cl->v->Release(cl);
-                }
+                if (cl) cl->v->Release(cl);
                 en->v->Release(en);
             }
 
-            CHECK(ctx->v->RemoveProperty(ctx, &kProp1) == S_OK && u1.refs == 1,
-                  "RemoveProperty 1 (refs=%ld)", (long)u1.refs);
-            CHECK(ctx->v->RemoveProperty(ctx, &kProp2) == S_OK && u2.refs == 1,
-                  "RemoveProperty 2 (refs=%ld)", (long)u2.refs);
-            gf = 99; gu = (void *)1;
-            CHECK(ctx->v->GetProperty(ctx, &kProp1, &gf, &gu) == S_OK && gu == NULL,
-                  "GetProperty after remove returns S_OK + NULL");
+            CHECK(ctx->v->RemoveProperty(ctx, &kProp1) == E_FAIL && u1.refs == 1,
+                  "RemoveProperty frozen default -> E_FAIL (refs=%ld)", (long)u1.refs);
+            CHECK(ctx->v->RemoveProperty(ctx, &kProp2) == E_FAIL && u2.refs == 1,
+                  "RemoveProperty 2 frozen default -> E_FAIL (refs=%ld)", (long)u2.refs);
             ctx->v->Release(ctx);
         }
         pCoUninit();

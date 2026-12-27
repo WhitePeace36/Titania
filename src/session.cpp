@@ -825,8 +825,8 @@ static WINAPI LONG tt_LsaLogonUser(HANDLE h, void *origin, int type, ULONG pkg, 
     if (plen && tt_mem_writable(plen, sizeof *plen)) *plen = 0;
     if (tok && tt_mem_writable(tok, sizeof *tok)) *tok = nullptr;
 
-    if (!lsa_valid_handle(h)) return ST_INVALID_HANDLE_;
-    if (!lsa_valid_pkg(pkg)) return ST_NO_SUCH_PACKAGE_;
+    if (!lsa_valid_handle(h)) return (LONG)0xC0030005u; /* RPC_NT_INVALID_BINDING */
+    if (!lsa_valid_pkg(pkg)) return ST_NOT_SUPPORTED_;
     if (!origin || !info || len < sizeof(ULONG) || !src || !prof || !plen || !luid || !tok)
         return ST_INVALID_PARAMETER_;
     if (!tt_mem_readable(origin, sizeof(LsaAnsiString)) || !tt_mem_readable(info, len) ||
@@ -836,14 +836,14 @@ static WINAPI LONG tt_LsaLogonUser(HANDLE h, void *origin, int type, ULONG pkg, 
         (quotas && !tt_mem_writable(quotas, sizeof(QuotaLimits))) ||
         (sub && !tt_mem_writable(sub, sizeof *sub)))
         return ST_ACCESS_VIOLATION_;
-    if (type < 2 || type > 12) return ST_INVALID_PARAMETER_;
+    if (type < 2 || type > 12) return (LONG)0xC000010Bu; /* STATUS_INVALID_LOGON_TYPE */
 
     ULONG msg_type = 0;
     memcpy(&msg_type, info, sizeof msg_type);
     /* Support MsV1_0InteractiveLogon (2), MsV1_0NetworkLogon (3), MsV1_0WorkstationUnlockLogon (7), MsV1_0S4ULogon (12) */
     if (msg_type != 2u && msg_type != 3u && msg_type != 7u && msg_type != 12u) {
-        if (sub) *sub = ST_NOT_SUPPORTED_;
-        return ST_NOT_SUPPORTED_;
+        if (sub) *sub = ST_INVALID_PARAMETER_;
+        return ST_INVALID_PARAMETER_;
     }
 
     auto read_ustr = [](const LsaUnicodeString &us, std::u16string &out) -> bool {

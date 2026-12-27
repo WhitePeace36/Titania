@@ -6241,7 +6241,7 @@ static WINAPI HRESULT tt_profapi_GetBasicProfileFolderPath(ULONG folder_id, cons
     case 7: res = user_root() + u"\\AppData\\Local"; break;
     case 8: res = user_root() + u"\\AppData\\LocalLow"; break;
     case 9: res = user_root() + u"\\AppData\\Local\\Temp"; break;
-    default: return (HRESULT)0x80070057u; /* E_INVALIDARG */
+    default: return (HRESULT)0x80070032u; /* HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED) */
     }
     size_t need = res.size() + 1;
     if (cch < need) return (HRESULT)0x8007007Au; /* HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) */

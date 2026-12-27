@@ -873,7 +873,7 @@ static WINAPI DWORD tt_PssWalkMarkerCreate(const pss_allocator *a, pss_marker **
 }
 static WINAPI DWORD tt_PssWalkMarkerFree(pss_marker *m)
 {
-    if (!m) return ERROR_INVALID_PARAMETER;
+    if (!m) return ERROR_INVALID_HANDLE;
     bool own = false;
     pss_allocator a = {};
     {
@@ -928,7 +928,7 @@ constexpr DWORD PSS_CAPTURE_VA_CLONE_ = 0x00000001u, PSS_CAPTURE_HANDLES_ = 0x00
     PSS_CAPTURE_THREADS_ = 0x00000080u, PSS_CAPTURE_THREAD_CTX_ = 0x00000100u,
     PSS_CAPTURE_VA_SPACE_ = 0x00000800u, PSS_CAPTURE_VA_SPACE_SEC_ = 0x00001000u,
     PSS_CREATE_MEASURE_PERF_ = 0x40000000u;
-constexpr DWORD PSS_CAPTURE_RESERVED_MASK_ = 0x00000002u | 0x00000400u | 0x00004000u | 0x03FF8000u;
+constexpr DWORD PSS_CAPTURE_RESERVED_MASK_ = 0x00000002u | 0x00000400u | 0x03FF8000u;
 
 struct PSS_PROCESS_INFORMATION_ {
     DWORD ExitStatus;
@@ -1699,7 +1699,7 @@ static WINAPI DWORD tt_PssQuerySnapshot(HANDLE hsnap, DWORD info_class, void *bu
     if (!s) return ERROR_INVALID_HANDLE;
     if (!buf) return ERROR_INVALID_PARAMETER;
     auto copy_out = [&](const void *src, DWORD need) -> DWORD {
-        if (len < need) return ERROR_BAD_LENGTH;
+        if (len != need) return ERROR_BAD_LENGTH;
         if (!tt_mem_writable(buf, need)) return ERROR_INVALID_PARAMETER;
         memcpy(buf, src, need);
         return ERROR_SUCCESS;
@@ -1708,23 +1708,29 @@ static WINAPI DWORD tt_PssQuerySnapshot(HANDLE hsnap, DWORD info_class, void *bu
     case 0: /* PSS_QUERY_PROCESS_INFORMATION */
         return copy_out(&s->proc, sizeof s->proc);
     case 1: /* PSS_QUERY_VA_CLONE_INFORMATION */
+        if (len != sizeof(PSS_VA_CLONE_INFORMATION_)) return ERROR_BAD_LENGTH;
         if (!(s->flags & PSS_CAPTURE_VA_CLONE_)) return ERROR_NOT_FOUND_;
         { PSS_VA_CLONE_INFORMATION_ v = { s->va_clone }; return copy_out(&v, sizeof v); }
     case 2: /* PSS_QUERY_AUXILIARY_PAGES_INFORMATION */
         { PSS_AUXILIARY_PAGES_INFORMATION_ v = { 0 }; return copy_out(&v, sizeof v); }
     case 3: /* PSS_QUERY_VA_SPACE_INFORMATION */
+        if (len != sizeof(PSS_VA_SPACE_INFORMATION_)) return ERROR_BAD_LENGTH;
         if (!(s->flags & PSS_CAPTURE_VA_SPACE_)) return ERROR_NOT_FOUND_;
         { PSS_VA_SPACE_INFORMATION_ v = { (DWORD)s->va_regions.size() }; return copy_out(&v, sizeof v); }
     case 4: /* PSS_QUERY_HANDLE_INFORMATION */
+        if (len != sizeof(PSS_HANDLE_INFORMATION_)) return ERROR_BAD_LENGTH;
         if (!(s->flags & PSS_CAPTURE_HANDLES_)) return ERROR_NOT_FOUND_;
         { PSS_HANDLE_INFORMATION_ v = { (DWORD)s->handles.size() }; return copy_out(&v, sizeof v); }
     case 5: /* PSS_QUERY_THREAD_INFORMATION */
+        if (len != sizeof(PSS_THREAD_INFORMATION_)) return ERROR_BAD_LENGTH;
         if (!(s->flags & PSS_CAPTURE_THREADS_)) return ERROR_NOT_FOUND_;
         { PSS_THREAD_INFORMATION_ v = { (DWORD)s->threads.size(), s->has_thread_ctx ? (DWORD)sizeof(CONTEXT) : 0u }; return copy_out(&v, sizeof v); }
     case 6: /* PSS_QUERY_HANDLE_TRACE_INFORMATION */
+        if (len != sizeof(PSS_HANDLE_TRACE_INFORMATION_)) return ERROR_BAD_LENGTH;
         if (!(s->flags & PSS_CAPTURE_HANDLE_TRACE_)) return ERROR_NOT_FOUND_;
         { PSS_HANDLE_TRACE_INFORMATION_ v = { NULL, 0 }; return copy_out(&v, sizeof v); }
     case 7: /* PSS_QUERY_PERFORMANCE_COUNTERS */
+        if (len != sizeof s->perf) return ERROR_BAD_LENGTH;
         if (!(s->flags & PSS_CREATE_MEASURE_PERF_)) return ERROR_NOT_FOUND_;
         return copy_out(&s->perf, sizeof s->perf);
     default:
@@ -1774,7 +1780,6 @@ static WINAPI DWORD tt_PssDuplicateSnapshot(HANDLE src_proc, HANDLE hsnap, HANDL
 {
     if (!dst_snap || !tt_mem_writable(dst_snap, sizeof *dst_snap)) return ERROR_INVALID_PARAMETER;
     *dst_snap = NULL;
-    if (flags & ~1u /* PSS_DUPLICATE_CLOSE_SOURCE */) return ERROR_INVALID_PARAMETER;
     DWORD spid = 0, dpid = 0; bool sself = false, dself = false;
     if (DWORD err = pss_validate_dup_proc(src_proc, &spid, &sself)) return err;
     if (DWORD err = pss_validate_dup_proc(dst_proc, &dpid, &dself)) return err;

@@ -5451,7 +5451,7 @@ static void test_gap_pss(void)
     /* bad arguments */
     CHECK(pCreate(NULL, NULL) == ERROR_INVALID_PARAMETER);
     CHECK(pGet(NULL, &pos) == ERROR_INVALID_PARAMETER && pSet(NULL, 1) == ERROR_INVALID_PARAMETER && pSeek(NULL) == ERROR_INVALID_PARAMETER);
-    CHECK(pFree(NULL) == ERROR_INVALID_PARAMETER);
+    CHECK(pFree(NULL) == ERROR_INVALID_HANDLE);
     CHECK(pCreate(NULL, &m) == ERROR_SUCCESS && pGet(m, NULL) == ERROR_INVALID_PARAMETER && pFree(m) == ERROR_SUCCESS);
 
     /* Process snapshot capture / query / walk / duplicate / free on both kernel32 and kernelbase (topic 318) */
@@ -5790,7 +5790,7 @@ static void test_geo(void)
     CHECK(GetGeoInfoA(94, GEO_CURRENCYCODE, a, 64, 0) == 4 && !strcmp(a, "EUR"));
     CHECK(GetGeoInfoW(94, GEO_CURRENCYSYMBOL, w, 64, 0) == 2 && w[0] == 0x20AC);
     CHECK(GetGeoInfoW(244, GEO_CURRENCYSYMBOL, w, 64, 0) == 2 && w[0] == '$');
-    CHECK(GetGeoInfoA(244, GEO_LATITUDE, a, 64, 0) && !strcmp(a, "39.45"));
+    CHECK(GetGeoInfoA(244, GEO_LATITUDE, a, 64, 0) && !strcmp(a, "39.450"));
     SetLastError(0xdead);
     CHECK(GetGeoInfoA(203, GEO_ID + 1, NULL, 0, 0) == 0 && GetLastError() == ERROR_INVALID_FLAGS);
     CHECK(GetGeoInfoA(203, 0, NULL, 0, 0) == 0 && GetLastError() == ERROR_INVALID_FLAGS);

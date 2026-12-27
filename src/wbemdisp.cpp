@@ -3218,11 +3218,14 @@ public:
 
 HRESULT WINAPI SWbemServices::ExecNotificationQuery(BSTR q, BSTR lang, LONG flags, IDispatch *nvs, ISWbemEventSource **es)
 {
-    if (!es || !tt_mem_writable(es, sizeof(void *))) return E_POINTER;
+    if (!es) return (HRESULT)0x800706F4u; /* HRESULT_FROM_WIN32(RPC_X_NULL_REF_POINTER) */
+    if (!tt_mem_writable(es, sizeof(void *))) return E_POINTER;
     *es = nullptr;
     std::u16string sq, sl;
-    if (!q || !probe_bstr_copy(q, &sq) || sq.empty() || !probe_bstr_copy(lang, &sl))
+    if ((q && !probe_bstr_copy(q, &sq)) || !probe_bstr_copy(lang, &sl))
         return WBEM_E_INVALID_PARAMETER;
+    if (!q || sq.empty())
+        return (HRESULT)0x80041058u; /* WBEM_E_UNPARSABLE_QUERY */
     BSTR q_safe = tt_SysAllocStringLen((const WCHAR *)sq.c_str(), (UINT)sq.size());
     BSTR wql = sl.empty() ? tt_SysAllocString((const WCHAR *)u"WQL")
                           : tt_SysAllocStringLen((const WCHAR *)sl.c_str(), (UINT)sl.size());
@@ -3232,6 +3235,7 @@ HRESULT WINAPI SWbemServices::ExecNotificationQuery(BSTR q, BSTR lang, LONG flag
     HRESULT hr = svc_->ExecNotificationQuery(wql, q_safe, flags, ctx.p, &en);
     tt_SysFreeString(wql);
     tt_SysFreeString(q_safe);
+    if (hr == (HRESULT)0x80041017u /* WBEM_E_INVALID_QUERY */) return (HRESULT)0x80041058u; /* WBEM_E_UNPARSABLE_QUERY */
     if (FAILED(hr) && hr != E_NOTIMPL) return hr;
     *es = new (std::nothrow) SWbemEventSource(en, svc_);
     if (en) en->Release();
