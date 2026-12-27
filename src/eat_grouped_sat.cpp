@@ -88,6 +88,7 @@ constexpr LONG SEC_BUFFER_TOO_SMALL_     = (LONG)0x80090321;
 constexpr LONG SEC_INVALID_PARAM_        = (LONG)0x8009035D;
 
 constexpr DWORD ERR_OK_                  = 0;
+constexpr DWORD ERR_ACCESS_DENIED_       = 5;
 constexpr DWORD ERR_INVALID_HANDLE_      = 6;
 constexpr DWORD ERR_OUTOFMEMORY_         = 14;
 constexpr DWORD ERR_NOT_SUPPORTED_       = 50;
@@ -2688,9 +2689,28 @@ static bool append_wstr_tb(tt::TryBuf &b, const WCHAR *w)
 
 static WINAPI BOOL tt_CredBackupCredentials(HANDLE tok, const WCHAR *path, void *key, DWORD cb_key, DWORD flags)
 {
-    (void)tok; (void)flags;
+    (void)flags;
     std::u16string p;
-    if (!read_full_wstr(path, p) || p.empty() || (cb_key > 0 && (!key || !tt_mem_readable(key, cb_key)))) {
+    if (!read_full_wstr(path, p)) {
+        tt_set_last_error(ERR_INVALID_PARAM_);
+        return FALSE;
+    }
+    /* Win11 26100 (S148-RP-22): NULL token with any non-NULL path fails ERROR_ACCESS_DENIED (5)
+     * before empty-path or key-buffer validation. */
+    if (!tok) {
+        tt_set_last_error(ERR_ACCESS_DENIED_);
+        return FALSE;
+    }
+    if (tok != (HANDLE)(intptr_t)-4 && tok != (HANDLE)(intptr_t)-5 && tok != (HANDLE)(intptr_t)-6) {
+        auto gti = SAT_API("advapi32", GetTokenInformation, BOOL, HANDLE, DWORD, void *, DWORD, DWORD *);
+        DWORD tok_type = 0, ret_len = 0;
+        if (gti && !gti(tok, 8u /* TokenType */, &tok_type, sizeof(tok_type), &ret_len)) {
+            DWORD err = tt_get_last_error();
+            tt_set_last_error(err ? err : ERR_INVALID_HANDLE_);
+            return FALSE;
+        }
+    }
+    if (p.empty() || (cb_key > 0 && (!key || !tt_mem_readable(key, cb_key)))) {
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
     }
@@ -3120,13 +3140,20 @@ static WINAPI void tt_FreeTransientObjectSecurityDescriptor(void *p_sd)
     if (p_sd) tt_LocalFree(p_sd);
 }
 
-static WINAPI DWORD tt_LocalGetConditionForString(const WCHAR *str, BYTE **out, ULONG *out_len)
+/* Win11 26100 sechost!LocalGetConditionForString (@36 = 9 args). */
+static WINAPI DWORD tt_LocalGetConditionForString(const WCHAR *str, DWORD flags, const WCHAR **end_out,
+                                                  BYTE **out, ULONG *out_len,
+                                                  void *domain_sid, void *root_domain_sid, DWORD a8, DWORD a9)
 {
+    (void)flags; (void)domain_sid; (void)root_domain_sid; (void)a8; (void)a9;
     std::u16string s;
     if (!out || !out_len || !tt_mem_writable(out, sizeof(*out)) || !tt_mem_writable(out_len, sizeof(*out_len)))
         return ERR_INVALID_PARAM_;
+    if (end_out && !tt_mem_writable(end_out, sizeof(*end_out)))
+        return ERR_INVALID_PARAM_;
     *out = nullptr;
     *out_len = 0;
+    if (end_out) *end_out = nullptr;
     if (!read_full_wstr(str, s) || s.empty()) return ERR_INVALID_PARAM_;
     auto fn = SAT_API("advapi32", ConvertStringSecurityDescriptorToSecurityDescriptorW, BOOL,
                       const WCHAR *, DWORD, void **, ULONG *);
@@ -3169,13 +3196,20 @@ static WINAPI DWORD tt_LocalGetConditionForString(const WCHAR *str, BYTE **out, 
     memcpy(res, ace + 8u + sid_len, cond_len);
     *out = res;
     *out_len = (ULONG)cond_len;
+    if (end_out) *end_out = str + s.size();
     return ERR_OK_;
 }
 
-static WINAPI DWORD tt_LocalGetStringForCondition(const BYTE *cond, ULONG len, WCHAR **out)
+/* Win11 26100 sechost!LocalGetStringForCondition (@28 = 7 args). */
+static WINAPI DWORD tt_LocalGetStringForCondition(const BYTE *cond, ULONG len, DWORD flags,
+                                                  WCHAR **out, ULONG *out_len,
+                                                  void *domain_sid, void *root_domain_sid)
 {
+    (void)flags; (void)domain_sid; (void)root_domain_sid;
     if (!out || !tt_mem_writable(out, sizeof(*out))) return ERR_INVALID_PARAM_;
+    if (out_len && !tt_mem_writable(out_len, sizeof(*out_len))) return ERR_INVALID_PARAM_;
     *out = nullptr;
+    if (out_len) *out_len = 0;
     if (len < 4 || !cond || !tt_mem_readable(cond, len)) return ERR_INVALID_PARAM_;
     auto fn = SAT_API("advapi32", ConvertSecurityDescriptorToStringSecurityDescriptorW, BOOL,
                       void *, DWORD, DWORD, WCHAR **, ULONG *);
@@ -3229,6 +3263,7 @@ static WINAPI DWORD tt_LocalGetStringForCondition(const BYTE *cond, ULONG len, W
     if (clen) memcpy(res, sddl + cond_start, clen * sizeof(WCHAR));
     res[clen] = 0;
     *out = res;
+    if (out_len) *out_len = (ULONG)clen;
     return ERR_OK_;
 }
 
@@ -4290,10 +4325,16 @@ static WINAPI DWORD tt_LocalGetSidForString(const WCHAR *str, void **sid, DWORD 
     return ERR_OK_;
 }
 
-static WINAPI DWORD tt_LocalGetStringForRelativeAttribute(const WCHAR *prefix, const WCHAR *attr, WCHAR **out)
+/* Win11 26100 sechost!LocalGetStringForRelativeAttribute (@28 = 7 args). */
+static WINAPI DWORD tt_LocalGetStringForRelativeAttribute(const WCHAR *prefix, const WCHAR *attr, DWORD flags,
+                                                          WCHAR **out, ULONG *out_len,
+                                                          void *domain_sid, void *root_domain_sid)
 {
+    (void)flags; (void)domain_sid; (void)root_domain_sid;
     if (!out || !tt_mem_writable(out, sizeof *out)) return ERR_INVALID_PARAM_;
+    if (out_len && !tt_mem_writable(out_len, sizeof *out_len)) return ERR_INVALID_PARAM_;
     *out = nullptr;
+    if (out_len) *out_len = 0;
     std::u16string p, a;
     if (!read_wstr(attr, 512, a) || a.empty()) return ERR_INVALID_PARAM_;
     if (prefix && !read_wstr(prefix, 256, p)) return ERR_INVALID_PARAM_;
@@ -4303,6 +4344,7 @@ static WINAPI DWORD tt_LocalGetStringForRelativeAttribute(const WCHAR *prefix, c
     memcpy(buf, full.data(), full.size() * sizeof(WCHAR));
     buf[full.size()] = 0;
     *out = buf;
+    if (out_len) *out_len = (ULONG)full.size();
     return ERR_OK_;
 }
 

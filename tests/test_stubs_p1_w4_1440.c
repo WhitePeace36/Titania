@@ -771,7 +771,8 @@ static void test_ws2_ws1(void)
         comp.Parameters.WindowMessage.uMsg = WM_USER + 7;
         DWORD ret = 0;
         int r = WSANSPIoctl(lh, 0x88000019u, NULL, 0, NULL, 0, &ret, &comp);
-        CHECK(r == SOCKET_ERROR && WSAGetLastError() == WSAEINVAL, "WSANSPIoctl(HWND=NULL) err=%d", WSAGetLastError());
+        /* Win11 26100 (S148-RP-16): NSP_NOTIFY_HWND with hWnd=NULL returns WSA_IO_PENDING (997). */
+        CHECK(r == SOCKET_ERROR && WSAGetLastError() == WSA_IO_PENDING, "WSANSPIoctl(HWND=NULL) r=%d err=%d", r, WSAGetLastError());
         comp.Parameters.WindowMessage.hWnd = (HWND)(uintptr_t)0x123456;
         r = WSANSPIoctl(lh, 0x88000019u, NULL, 0, NULL, 0, &ret, &comp);
         CHECK(r == SOCKET_ERROR && WSAGetLastError() == WSA_IO_PENDING, "WSANSPIoctl(HWND) r=%d err=%d", r, WSAGetLastError());

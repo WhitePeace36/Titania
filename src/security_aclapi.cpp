@@ -289,6 +289,7 @@ struct parser {
     bool deeper() { if (++depth > 128) { fail = true; return false; } return true; }
     void sp() { while (p < e && (*p == ' ' || *p == '\t')) p++; }
     bool lit(const char *s) { size_t l = strlen(s); sp(); if ((size_t)(e - p) >= l && !strncmp(p, s, l)) { p += l; return true; } return false; }
+    bool ilit(const char *s) { size_t l = strlen(s); sp(); if ((size_t)(e - p) >= l && !strncasecmp(p, s, l)) { p += l; return true; } return false; }
     bool word(const char *s)   /* a keyword not followed by a name character */
     {
         size_t l = strlen(s); sp();
@@ -373,7 +374,7 @@ struct parser {
     {
         sp();
         BYTE tok = 0xf8;
-        if (lit("@User.")) tok = 0xf9; else if (lit("@Resource.")) tok = 0xfa; else if (lit("@Device.")) tok = 0xfb;
+        if (ilit("@User.")) tok = 0xf9; else if (ilit("@Resource.")) tok = 0xfa; else if (ilit("@Device.")) tok = 0xfb;
         else if (p < e && *p == '@') return false;
         const char *q = p;
         while (p < e && (isalnum((unsigned char)*p) || strchr("_:./%", *p))) p++;

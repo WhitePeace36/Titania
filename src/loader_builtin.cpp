@@ -184,7 +184,7 @@ static constexpr struct { const char *name; const char *group; } builtins[] = {
     { "xinput1_2", "xinput1_2" }, { "xinput1_3", "xinput1_3" }, { "xinput1_4", "xinput1_4" }, { "xinput9_1_0", "xinput9_1_0" }, { "xinputuap", "xinputuap" },
     { "gamingtcui", "gamingtcui" },
     /* network and web */
-    { "ws2_32", "ws2_32" }, { "wsock32", "ws2_32" }, { "mswsock", "mswsock" }, { "iphlpapi", "iphlpapi" }, { "firewallapi", "iphlpapi" }, { "nsi", "nsi" }, { "winnsi", "winnsi" }, { "icmp", "iphlpapi" }, { "sensapi", "sensapi" }, { "qwave", "qwave" }, { "rasapi32", "rasapi32" }, { "tapi32", "tapi32" }, { "winhttp", "winhttp" },
+    { "ws2_32", "ws2_32" }, { "wsock32", "ws2_32" }, { "mswsock", "mswsock" }, { "wshtcpip", "wshtcpip" }, { "iphlpapi", "iphlpapi" }, { "firewallapi", "iphlpapi" }, { "nsi", "nsi" }, { "winnsi", "winnsi" }, { "icmp", "iphlpapi" }, { "sensapi", "sensapi" }, { "qwave", "qwave" }, { "rasapi32", "rasapi32" }, { "tapi32", "tapi32" }, { "winhttp", "winhttp" },
     { "wininet", "wininet" }, { "urlmon", "urlmon" }, { "url", "url" }, { "rpcrt4", "rpcrt4" },
     { "hlink", "hlink" }, { "iertutil", "iertutil" }, { "ieframe", "ieframe" },
     { "mshtml", "mshtml" }, { "npmshtml", "npmshtml" }, { "scrrun", "scrrun" }, { "bcp47langs", "bcp47langs" },

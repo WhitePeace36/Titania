@@ -972,7 +972,8 @@ static void catalogue_admin(void)
     CHECK(WSAGetServiceClassNameByClassIdW(&tcp80, name, &nl) == 0 && !wcscmp(name, L"http"));
     nl = 2;
     CHECK(WSAGetServiceClassNameByClassIdW(&tcp80, name, &nl) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT && nl == 10);
-    CHECK(WSAGetServiceClassNameByClassIdW(&id, name, &nl) == SOCKET_ERROR && WSAGetLastError() == WSATYPE_NOT_FOUND);
+    /* Win11 26100 (S148-RP-33): unknown service-class GUID fails WSAEHOSTUNREACH (10065). */
+    CHECK(WSAGetServiceClassNameByClassIdW(&id, name, &nl) == SOCKET_ERROR && WSAGetLastError() == WSAEHOSTUNREACH);
     /* WSAProviderConfigChange: a handle, then a change that stays pending */
     HANDLE ch = NULL; WSAOVERLAPPED ov = { 0 };
     CHECK(WSAProviderConfigChange(&ch, NULL, NULL) == 0 && ch);

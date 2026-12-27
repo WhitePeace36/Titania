@@ -1,6 +1,7 @@
 /* ws2_32_ws1.cpp: Winsock 1.1 leftovers, A variants, wsock32, catalogue administration (split from ws2_32.cpp) */
 #include "ws2_32_internal.h"
 #include "util/apc_hold.h"
+#include "util/ascii.h"
 #include "util/code_ptr.h"
 #include "util/completing.h"
 #include "util/guest_copy.h"
@@ -1319,14 +1320,13 @@ static WINAPI int tt_WSANSPIoctl(HANDLE h, DWORD code, void *in, DWORD inl, void
         return SOCKET_ERROR;
     }
     if (comp.Type != 1 /* NSP_NOTIFY_HWND */ && comp.Type != 3 /* NSP_NOTIFY_PORT */ && comp.Type != 4 /* NSP_NOTIFY_APC */) {
-        set_wsa(WSAEINVAL);
+        set_wsa(WSAEOPNOTSUPP);
         return SOCKET_ERROR;
     }
     nsp_waiter *w = new (std::nothrow) nsp_waiter();
     if (!w) { set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
     w->type = comp.Type;
     if (comp.Type == 1 /* NSP_NOTIFY_HWND */) {
-        if (!comp.Parameters.WindowMessage.hWnd) { delete w; set_wsa(WSAEINVAL); return SOCKET_ERROR; }
         w->hwnd = comp.Parameters.WindowMessage.hWnd;
         w->umsg = comp.Parameters.WindowMessage.uMsg;
         w->wctx = comp.Parameters.WindowMessage.context;
@@ -1654,7 +1654,7 @@ static int class_name(const WS_GUID *id, DWORD *len, void *name, bool wide)
     std::string s;
     if (tt_guid_eq(id, &svcid_hostname) || tt_guid_eq(id, &svcid_inet_hostaddrbyname)) s = "HostName";
     else if (tt_guid_eq(id, &nla_service_class)) s = "NLA";
-    else { int k = svcid_kind(id); if ((k != 9 && k != 10) || name_by_type(id, s)) { set_wsa(WSATYPE_NOT_FOUND); return SOCKET_ERROR; } }
+    else { int k = svcid_kind(id); if ((k != 9 && k != 10) || name_by_type(id, s)) { set_wsa(WSAEHOSTUNREACH); return SOCKET_ERROR; } }
     DWORD need = (DWORD)((s.size() + 1) * (wide ? 2 : 1));
     DWORD have = 0;
     tt_read_once(have, len);
@@ -2303,10 +2303,17 @@ int wsh_get_wildcard(void *ctx, void *sa, int *len)
 template <bool V6>
 int wsh_get_provider_guid(const WCHAR *name, WS_GUID *out)
 {
-    (void)name;
     static const WS_GUID g4 = { 0xE70F1AA0, 0xAB8B, 0x11CF, { 0x8C, 0xA3, 0x00, 0x80, 0x5F, 0x48, 0xA1, 0x92 } };
     static const WS_GUID g6 = { 0xF9EAB0C0, 0x26D4, 0x11D0, { 0xBB, 0xBF, 0x00, 0xAA, 0x00, 0x6C, 0x34, 0xE4 } };
     if (!out || !user_writable(out, sizeof *out)) return WSAEFAULT;
+    if (!name) return WSAEINVAL;
+    size_t nlen = 0;
+    if (!tt_peek_len(name, &nlen)) return WSAEFAULT;
+    constexpr std::string_view want = V6 ? "Tcpip6" : "Tcpip";
+    if (nlen != want.size()) return WSAEINVAL;
+    WCHAR buf[8] = {};
+    if (!tt_peek_copy(buf, name, nlen * sizeof(WCHAR))) return WSAEFAULT;
+    if (!tt_u16_ascii_ieq(buf, nlen, want)) return WSAEINVAL;
     *out = V6 ? g6 : g4;
     return 0;
 }
@@ -2315,7 +2322,7 @@ int wsh_get_sockaddr_type(const void *sa, DWORD len, WshSockaddrInfo *info)
 {
     if (!sa || !info || !user_writable(info, sizeof *info)) return WSAEFAULT;
     DWORD need = V6 ? (DWORD)sizeof(struct sockaddr_in6) : (DWORD)sizeof(struct sockaddr_in);
-    if (len < need || !user_readable(sa, need)) return WSAEINVAL;
+    if (len < need || !user_readable(sa, need)) return WSAEFAULT;
     if constexpr (!V6) {
         struct sockaddr_in s4; memcpy(&s4, sa, sizeof s4);
         if (s4.sin_family != AF_INET) return WSAEAFNOSUPPORT;
@@ -2604,6 +2611,24 @@ TT_EXPORTS("mswsock", mswsock_ws1, TT_X(EnumProtocolsA), TT_X(EnumProtocolsW), T
     TT_X(Tcpip6_WSHGetSocketInformation), TT_X(Tcpip6_WSHGetWSAProtocolInfo), TT_X(Tcpip6_WSHGetWildcardSockaddr), TT_X(Tcpip6_WSHGetWinsockMapping),
     TT_X(Tcpip6_WSHIoctl), TT_X(Tcpip6_WSHJoinLeaf), TT_X(Tcpip6_WSHNotify), TT_X(Tcpip6_WSHOpenSocket), TT_X(Tcpip6_WSHOpenSocket2),
     TT_X(Tcpip6_WSHSetSocketInformation), TT_X(Tcpip6_WSHStringToAddress))
+/* wshtcpip: WinSock Helper DLL for TCP/IP (S148-RP-17) */
+TT_EXPORTS("wshtcpip", wshtcpip_wsh,
+    { "WSHAddressToString", (void *)tt_Tcpip4_WSHAddressToString },
+    { "WSHEnumProtocols", (void *)tt_Tcpip4_WSHEnumProtocols },
+    { "WSHGetBroadcastSockaddr", (void *)tt_Tcpip4_WSHGetBroadcastSockaddr },
+    { "WSHGetProviderGuid", (void *)tt_Tcpip4_WSHGetProviderGuid },
+    { "WSHGetSockaddrType", (void *)tt_Tcpip4_WSHGetSockaddrType },
+    { "WSHGetSocketInformation", (void *)tt_Tcpip4_WSHGetSocketInformation },
+    { "WSHGetWSAProtocolInfo", (void *)tt_Tcpip4_WSHGetWSAProtocolInfo },
+    { "WSHGetWildcardSockaddr", (void *)tt_Tcpip4_WSHGetWildcardSockaddr },
+    { "WSHGetWinsockMapping", (void *)tt_Tcpip4_WSHGetWinsockMapping },
+    { "WSHIoctl", (void *)tt_Tcpip4_WSHIoctl },
+    { "WSHJoinLeaf", (void *)tt_Tcpip4_WSHJoinLeaf },
+    { "WSHNotify", (void *)tt_Tcpip4_WSHNotify },
+    { "WSHOpenSocket", (void *)tt_Tcpip4_WSHOpenSocket },
+    { "WSHOpenSocket2", (void *)tt_Tcpip4_WSHOpenSocket2 },
+    { "WSHSetSocketInformation", (void *)tt_Tcpip4_WSHSetSocketInformation },
+    { "WSHStringToAddress", (void *)tt_Tcpip4_WSHStringToAddress })
 /* wsock32: Winsock 1.1 overrides plus all wsock32 RNR/BSD exports (matching wsock32.spec & ordinals #1100-#1142) */
 TT_EXPORTS("wsock32", wsock32_ws1,
     { "setsockopt", (void *)tt_ws1_setsockopt }, { "getsockopt", (void *)tt_ws1_getsockopt }, TT_X(WsControl),

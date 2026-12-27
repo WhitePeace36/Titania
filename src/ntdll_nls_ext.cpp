@@ -2045,71 +2045,123 @@ static WINAPI void tt_RtlCleanUpTEBLangLists(void) {}
 /* RtlSetThreadPreferredUILanguages2 / RtlRestoreThreadPreferredUILanguages: kernel32_ext.cpp */
 
 static WINAPI NTSTATUS tt_RtlpCleanupRegistryKeys(void) { return ST_SUCCESS; }
-static WINAPI NTSTATUS tt_RtlpConvertCultureNamesToLCIDs(const WCHAR *names, ULONG *lcids)
+/* Win11 26100 (S148-RP-04): both RtlpConvertCultureNamesToLCIDs and RtlpConvertLCIDsToCultureNames
+ * take (PCUNICODE_STRING in, PUNICODE_STRING out) holding NUL-separated multi-SZ culture names
+ * ("en-US\0de-DE\0") <-> 4-hex-digit LCID strings ("0409\00407\0"). Raw non-UNICODE_STRING pointers
+ * fail STATUS_INVALID_PARAMETER (0xC000000D) without modifying out. */
+static bool validate_us_pair(const UNICODE_STRING *in, UNICODE_STRING *out,
+                             UNICODE_STRING *in_snap, UNICODE_STRING *out_snap, NTSTATUS *err)
 {
-    if (!names || !lcids) return ST_INVALID_PARAMETER;
+    if (!in || !out) { *err = ST_INVALID_PARAMETER; return false; }
     NTSTATUS st = ST_SUCCESS;
-    uintptr_t p_addr = (uintptr_t)names;
-    uintptr_t out_addr = (uintptr_t)lcids;
-    for (;;) {
-        WCHAR ch = 0;
-        if (!tt_probe_read_val((const WCHAR *)p_addr, &ch, &st)) return st ? st : ST_ACCESS_VIOLATION;
-        if (ch == 0) {
-            ULONG z = 0;
-            if (!nls_poke_val((ULONG *)out_addr, z, &st)) return st ? st : ST_ACCESS_VIOLATION;
-            return ST_SUCCESS;
-        }
-        size_t seg_len = 0;
-        if (!tt_peek_len((const WCHAR *)p_addr, &seg_len)) return ST_ACCESS_VIOLATION;
-        if (seg_len >= 128u) return ST_INVALID_PARAMETER_1;
+    if (!tt_probe_read_val(in, in_snap, &st)) { *err = st ? st : ST_ACCESS_VIOLATION; return false; }
+    if (!tt_probe_read_val(out, out_snap, &st)) { *err = st ? st : ST_ACCESS_VIOLATION; return false; }
+    if (in_snap->Length == 0 || (in_snap->Length & 1u) || (in_snap->MaximumLength & 1u) ||
+        in_snap->Length > in_snap->MaximumLength || !in_snap->Buffer) {
+        *err = ST_INVALID_PARAMETER; return false;
+    }
+    if ((out_snap->Length & 1u) || (out_snap->MaximumLength & 1u) ||
+        out_snap->Length > out_snap->MaximumLength || !out_snap->Buffer || out_snap->MaximumLength == 0) {
+        *err = ST_INVALID_PARAMETER; return false;
+    }
+    if (!tt_probe_write_range(out, sizeof(*out), &st)) { *err = st ? st : ST_ACCESS_VIOLATION; return false; }
+    if (!tt_probe_read_range(in_snap->Buffer, in_snap->Length, &st)) { *err = st ? st : ST_ACCESS_VIOLATION; return false; }
+    return true;
+}
+
+static WINAPI NTSTATUS tt_RtlpConvertCultureNamesToLCIDs(const UNICODE_STRING *names, UNICODE_STRING *lcids)
+{
+    UNICODE_STRING in_u = {}, out_u = {};
+    NTSTATUS st = ST_SUCCESS;
+    if (!validate_us_pair(names, lcids, &in_u, &out_u, &st)) return st;
+
+    size_t in_wchars = (size_t)in_u.Length / sizeof(WCHAR);
+    NlsScratch<WCHAR, 256> in_buf;
+    if (!in_buf.alloc(in_wchars)) return ST_NO_MEMORY;
+    if (!tt_peek_copy(in_buf.ptr, in_u.Buffer, in_u.Length)) return ST_ACCESS_VIOLATION;
+
+    std::vector<WCHAR> out_w;
+    size_t pos = 0;
+    while (pos < in_wchars) {
+        if (in_buf.ptr[pos] == 0) break;
+        size_t end = pos;
+        while (end < in_wchars && in_buf.ptr[end] != 0) end++;
+        size_t seg_len = end - pos;
+        if (seg_len >= 128u) return ST_INVALID_PARAMETER;
         WCHAR seg[128] = {};
-        if (!tt_peek_copy(seg, (const WCHAR *)p_addr, seg_len * sizeof(WCHAR))) return ST_ACCESS_VIOLATION;
+        memcpy(seg, in_buf.ptr + pos, seg_len * sizeof(WCHAR));
         seg[seg_len] = 0;
         DWORD lcid = 0;
         NTSTATUS cvt = tt_RtlLocaleNameToLcid(seg, &lcid, 2u /* LOCALE_ALLOW_NEUTRAL_NAMES */);
         if (cvt != ST_SUCCESS) return cvt;
-        if (!nls_poke_val((ULONG *)out_addr, (ULONG)lcid, &st)) return st ? st : ST_ACCESS_VIOLATION;
-        size_t step_bytes = (seg_len + 1u) * sizeof(WCHAR);
-        if (__builtin_add_overflow(p_addr, step_bytes, &p_addr) ||
-            __builtin_add_overflow(out_addr, sizeof(ULONG), &out_addr))
-            return ST_ACCESS_VIOLATION;
+        char hex[12];
+        int hlen = snprintf(hex, sizeof hex, "%04X", (unsigned)(lcid & 0xFFFFu));
+        for (int i = 0; i < hlen; i++) out_w.push_back((WCHAR)(unsigned char)hex[i]);
+        out_w.push_back(0);
+        pos = end < in_wchars ? end + 1u : end;
     }
+    if (out_w.empty()) out_w.push_back(0);
+    out_w.push_back(0);
+
+    size_t need_bytes = out_w.size() * sizeof(WCHAR);
+    if (need_bytes > (size_t)out_u.MaximumLength) return ST_BUFFER_TOO_SMALL;
+    if (!tt_probe_write_range(out_u.Buffer, need_bytes, &st)) return st ? st : ST_ACCESS_VIOLATION;
+    if (!tt_poke_copy(out_u.Buffer, out_w.data(), need_bytes)) return ST_ACCESS_VIOLATION;
+    USHORT out_len = (USHORT)need_bytes;
+    if (!nls_poke_val(&lcids->Length, out_len, &st)) return st ? st : ST_ACCESS_VIOLATION;
+    return ST_SUCCESS;
 }
-static WINAPI NTSTATUS tt_RtlpConvertLCIDsToCultureNames(const ULONG *lcids, WCHAR *names)
+
+static WINAPI NTSTATUS tt_RtlpConvertLCIDsToCultureNames(const UNICODE_STRING *lcids, UNICODE_STRING *names)
 {
-    if (!lcids || !names) return ST_INVALID_PARAMETER;
+    UNICODE_STRING in_u = {}, out_u = {};
     NTSTATUS st = ST_SUCCESS;
-    uintptr_t in_addr = (uintptr_t)lcids;
-    uintptr_t out_addr = (uintptr_t)names;
-    bool wrote_any = false;
-    for (;;) {
-        ULONG lcid = 0;
-        if (!tt_probe_read_val((const ULONG *)in_addr, &lcid, &st)) return st ? st : ST_ACCESS_VIOLATION;
-        if (lcid == 0) {
-            WCHAR z = 0;
-            if (!nls_poke_val((WCHAR *)out_addr, z, &st)) return st ? st : ST_ACCESS_VIOLATION;
-            if (!wrote_any) {
-                uintptr_t next_z = 0;
-                if (__builtin_add_overflow(out_addr, sizeof(WCHAR), &next_z) ||
-                    !nls_poke_val((WCHAR *)next_z, z, &st))
-                    return st ? st : ST_ACCESS_VIOLATION;
-            }
-            return ST_SUCCESS;
+    if (!validate_us_pair(lcids, names, &in_u, &out_u, &st)) return st;
+
+    size_t in_wchars = (size_t)in_u.Length / sizeof(WCHAR);
+    NlsScratch<WCHAR, 256> in_buf;
+    if (!in_buf.alloc(in_wchars)) return ST_NO_MEMORY;
+    if (!tt_peek_copy(in_buf.ptr, in_u.Buffer, in_u.Length)) return ST_ACCESS_VIOLATION;
+
+    std::vector<WCHAR> out_w;
+    size_t pos = 0;
+    while (pos < in_wchars) {
+        if (in_buf.ptr[pos] == 0) break;
+        size_t end = pos;
+        while (end < in_wchars && in_buf.ptr[end] != 0) end++;
+        size_t seg_len = end - pos;
+        if (seg_len == 0 || seg_len > 8u) return ST_INVALID_PARAMETER;
+        DWORD lcid = 0;
+        for (size_t i = 0; i < seg_len; i++) {
+            WCHAR c = in_buf.ptr[pos + i];
+            DWORD d = 0;
+            if (c >= u'0' && c <= u'9') d = (DWORD)(c - u'0');
+            else if (c >= u'a' && c <= u'f') d = (DWORD)(c - u'a' + 10);
+            else if (c >= u'A' && c <= u'F') d = (DWORD)(c - u'A' + 10);
+            else return ST_INVALID_PARAMETER;
+            lcid = (lcid << 4) | d;
         }
         WCHAR tmp[128] = {};
         UNICODE_STRING us = {};
         us.MaximumLength = (USHORT)sizeof(tmp);
         us.Buffer = tmp;
-        NTSTATUS cvt = tt_RtlLcidToLocaleName((DWORD)lcid, &us, 2u /* LOCALE_ALLOW_NEUTRAL_NAMES */, FALSE);
+        NTSTATUS cvt = tt_RtlLcidToLocaleName(lcid, &us, 2u /* LOCALE_ALLOW_NEUTRAL_NAMES */, FALSE);
         if (cvt != ST_SUCCESS) return cvt;
-        size_t bytes = ((size_t)us.Length / sizeof(WCHAR) + 1u) * sizeof(WCHAR);
-        if (!tt_probe_write_range((void *)out_addr, bytes, &st)) return st ? st : ST_ACCESS_VIOLATION;
-        if (!tt_poke_copy((void *)out_addr, tmp, bytes)) return ST_ACCESS_VIOLATION;
-        wrote_any = true;
-        if (__builtin_add_overflow(out_addr, bytes, &out_addr) ||
-            __builtin_add_overflow(in_addr, sizeof(ULONG), &in_addr))
-            return ST_ACCESS_VIOLATION;
+        size_t nchars = (size_t)us.Length / sizeof(WCHAR);
+        out_w.insert(out_w.end(), tmp, tmp + nchars);
+        out_w.push_back(0);
+        pos = end < in_wchars ? end + 1u : end;
     }
+    if (out_w.empty()) out_w.push_back(0);
+    out_w.push_back(0);
+
+    size_t need_bytes = out_w.size() * sizeof(WCHAR);
+    if (need_bytes > (size_t)out_u.MaximumLength) return ST_BUFFER_TOO_SMALL;
+    if (!tt_probe_write_range(out_u.Buffer, need_bytes, &st)) return st ? st : ST_ACCESS_VIOLATION;
+    if (!tt_poke_copy(out_u.Buffer, out_w.data(), need_bytes)) return ST_ACCESS_VIOLATION;
+    USHORT out_len = (USHORT)need_bytes;
+    if (!nls_poke_val(&names->Length, out_len, &st)) return st ? st : ST_ACCESS_VIOLATION;
+    return ST_SUCCESS;
 }
 static WINAPI NTSTATUS tt_RtlpCreateProcessRegistryInfo(void **info)
 {

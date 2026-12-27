@@ -566,8 +566,9 @@ typedef struct {
 typedef void (WINAPI *pfn_RtlInitCP)(USHORT *, CPTABLEINFO_ *);
 typedef LONG (WINAPI *pfn_RtlCustomToUni)(CPTABLEINFO_ *, WCHAR *, ULONG, ULONG *, const char *, ULONG);
 typedef LONG (WINAPI *pfn_RtlUniToCustom)(CPTABLEINFO_ *, char *, ULONG, ULONG *, const WCHAR *, ULONG);
-typedef LONG (WINAPI *pfn_NamesToLcids)(const WCHAR *, ULONG *);
-typedef LONG (WINAPI *pfn_LcidsToNames)(const ULONG *, WCHAR *);
+typedef struct { USHORT Length; USHORT MaximumLength; WCHAR *Buffer; } US_NLS_;
+typedef LONG (WINAPI *pfn_NamesToLcids)(const US_NLS_ *, US_NLS_ *);
+typedef LONG (WINAPI *pfn_LcidsToNames)(const US_NLS_ *, US_NLS_ *);
 
 static int run_child_dbcs(USHORT want_cp, unsigned char lb, unsigned char tb, WCHAR want_wc)
 {
@@ -625,45 +626,57 @@ static void test_ntdll_nls_convert(void)
     pfn_NamesToLcids pN2L = (pfn_NamesToLcids)GetProcAddress(nt, "RtlpConvertCultureNamesToLCIDs");
     pfn_LcidsToNames pL2N = (pfn_LcidsToNames)GetProcAddress(nt, "RtlpConvertLCIDsToCultureNames");
     CHECK(pN2L && pL2N, "RtlpConvert* exports present");
+    /* Win11 26100 (S148-RP-04): both take (PCUNICODE_STRING, PUNICODE_STRING) */
     if (pN2L && pL2N) {
-        const WCHAR names[] = L"en-US\0de-DE\0ja-JP\0";
-        ULONG lcids[8] = { 0xDEAD, 0xDEAD, 0xDEAD, 0xDEAD, 0xDEAD };
-        LONG st = pN2L(names, lcids);
-        CHECK(st == 0 && lcids[0] == 0x0409 && lcids[1] == 0x0407 && lcids[2] == 0x0411 && lcids[3] == 0,
-              "NamesToLCIDs st=0x%08lx [%04lx,%04lx,%04lx,%04lx]", (unsigned long)st,
-              (unsigned long)lcids[0], (unsigned long)lcids[1], (unsigned long)lcids[2], (unsigned long)lcids[3]);
+        static const WCHAR names[] = L"en-US\0de-DE\0ja-JP\0";
+        US_NLS_ in_n = { (USHORT)sizeof(names), (USHORT)sizeof(names), (WCHAR *)names };
+        WCHAR lcid_buf[64];
+        memset(lcid_buf, 0xCC, sizeof lcid_buf);
+        US_NLS_ out_l = { 0, (USHORT)sizeof(lcid_buf), lcid_buf };
+        LONG st = pN2L(&in_n, &out_l);
+        CHECK(st == 0 && out_l.Length == 16 * sizeof(WCHAR) &&
+              wcscmp(lcid_buf, L"0409") == 0 &&
+              wcscmp(lcid_buf + 5, L"0407") == 0 &&
+              wcscmp(lcid_buf + 10, L"0411") == 0 &&
+              lcid_buf[15] == 0,
+              "NamesToLCIDs st=0x%08lx len=%u first='%ls'", (unsigned long)st, out_l.Length, lcid_buf);
 
         WCHAR out_names[128];
         memset(out_names, 0xCC, sizeof out_names);
-        st = pL2N(lcids, out_names);
+        US_NLS_ out_n = { 0, (USHORT)sizeof(out_names), out_names };
+        st = pL2N(&out_l, &out_n);
         CHECK(st == 0 && wcscmp(out_names, L"en-US") == 0 &&
               wcscmp(out_names + 6, L"de-DE") == 0 &&
               wcscmp(out_names + 12, L"ja-JP") == 0 &&
               out_names[18] == 0,
               "LCIDsToNames st=0x%08lx first='%ls'", (unsigned long)st, out_names);
 
-        /* Empty list */
-        const WCHAR empty_names[] = L"\0";
-        lcids[0] = 0xDEAD;
-        CHECK(pN2L(empty_names, lcids) == 0 && lcids[0] == 0, "NamesToLCIDs empty");
+        /* Empty multi-SZ UNICODE_STRING */
+        static const WCHAR empty_w[2] = { 0, 0 };
+        US_NLS_ in_em = { (USHORT)sizeof(empty_w), (USHORT)sizeof(empty_w), (WCHAR *)empty_w };
+        lcid_buf[0] = L'X'; lcid_buf[1] = L'Y';
+        out_l.Length = 0;
+        CHECK(pN2L(&in_em, &out_l) == 0 && lcid_buf[0] == 0 && lcid_buf[1] == 0, "NamesToLCIDs empty");
         out_names[0] = L'X'; out_names[1] = L'Y';
-        CHECK(pL2N(lcids, out_names) == 0 && out_names[0] == 0 && out_names[1] == 0, "LCIDsToNames empty");
+        out_n.Length = 0;
+        CHECK(pL2N(&out_l, &out_n) == 0 && out_names[0] == 0 && out_names[1] == 0, "LCIDsToNames empty");
 
-        /* NULL / invalid inputs must fail */
-        CHECK(pN2L(NULL, lcids) != 0, "NamesToLCIDs(NULL, ...) fails");
-        CHECK(pN2L(names, NULL) != 0, "NamesToLCIDs(..., NULL) fails");
-        CHECK(pL2N(NULL, out_names) != 0, "LCIDsToNames(NULL, ...) fails");
-        CHECK(pL2N(lcids, NULL) != 0, "LCIDsToNames(..., NULL) fails");
-        const WCHAR bad_names[] = L"zz-INVALID-999\0";
-        CHECK(pN2L(bad_names, lcids) != 0, "NamesToLCIDs(invalid) fails");
-        /* Review #7: >255-char non-locale segment must return STATUS_INVALID_PARAMETER_1 (0xC00000EF), not ACCESS_VIOLATION */
+        /* NULL / invalid / raw-pointer inputs must fail */
+        CHECK((ULONG)pN2L(NULL, &out_l) == 0xC000000Du, "NamesToLCIDs(NULL, ...) fails 0xC000000D");
+        CHECK((ULONG)pN2L(&in_n, NULL) == 0xC000000Du, "NamesToLCIDs(..., NULL) fails 0xC000000D");
+        CHECK((ULONG)pL2N(NULL, &out_n) == 0xC000000Du, "LCIDsToNames(NULL, ...) fails 0xC000000D");
+        CHECK((ULONG)pL2N(&out_l, NULL) == 0xC000000Du, "LCIDsToNames(..., NULL) fails 0xC000000D");
+        static const WCHAR bad_names[] = L"zz-INVALID-999\0";
+        US_NLS_ in_bad = { (USHORT)sizeof(bad_names), (USHORT)sizeof(bad_names), (WCHAR *)bad_names };
+        CHECK(pN2L(&in_bad, &out_l) != 0, "NamesToLCIDs(invalid) fails");
         WCHAR long_name[304];
         for (int i = 0; i < 300; i++) long_name[i] = L'a';
         long_name[300] = 0; long_name[301] = 0;
-        LONG st_long = pN2L(long_name, lcids);
-        CHECK((ULONG)st_long == 0xC00000EFu, "NamesToLCIDs(300-char) st=0x%08lx want 0xC00000EF", (unsigned long)st_long);
-        const ULONG bad_lcids[] = { 0x9999, 0 };
-        CHECK(pL2N(bad_lcids, out_names) != 0, "LCIDsToNames(invalid) fails");
+        US_NLS_ in_long = { (USHORT)(302 * sizeof(WCHAR)), (USHORT)(302 * sizeof(WCHAR)), long_name };
+        CHECK((ULONG)pN2L(&in_long, &out_l) == 0xC000000Du, "NamesToLCIDs(300-char) fails 0xC000000D");
+        static const WCHAR bad_lcid[] = L"9999\0";
+        US_NLS_ in_bl = { (USHORT)sizeof(bad_lcid), (USHORT)sizeof(bad_lcid), (WCHAR *)bad_lcid };
+        CHECK(pL2N(&in_bl, &out_n) != 0, "LCIDsToNames(invalid) fails");
     }
 }
 

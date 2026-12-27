@@ -236,10 +236,7 @@ sechost	I_ScRpcBindA	4	8	prototype not known, Windows by a walk
 sechost	I_ScRpcBindW	4	8	prototype not known, Windows by a walk
 sechost	I_ScSendPnPMessage	28	24	import library: 24
 sechost	I_ScValidatePnPService	16	12	import library: 12
-sechost	LocalGetConditionForString	36	12	prototype not known, Windows by a walk
 sechost	LocalGetSidForString	32	12	prototype not known, Windows by a walk
-sechost	LocalGetStringForCondition	28	12	prototype not known, Windows by a walk
-sechost	LocalGetStringForRelativeAttribute	28	12	prototype not known, Windows by a walk
 sechost	LocalRpcBindingCreateWithSecurity	20	16	prototype not known, Windows by a walk
 sechost	LocalRpcBindingSetAuthInfoEx	8	24	prototype not known, Windows by a walk
 sechost	LsaIOpenPolicyWithCreds	24	20	prototype not known, Windows by a walk

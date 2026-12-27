@@ -147,7 +147,11 @@ static int socket_triple(int *af, int *type, int *proto)
     if (!*af && !*proto) return WSAEINVAL;
     if ((unsigned)*type > 5 /* SOCK_SEQPACKET */) return WSAESOCKTNOSUPPORT;
     if (!*af) *af = AF_INET;
-    if (*af == 1 /* AF_UNIX */ && *proto != 0) return WSAEPROTONOSUPPORT;
+    if (*af == 1 /* AF_UNIX */) {
+        if (*proto != 0) return WSAEPROTONOSUPPORT;
+        if (!*type) *type = SOCK_STREAM;
+        else if (*type != SOCK_STREAM) return WSAEAFNOSUPPORT;   /* Win11 afunix.sys supports SOCK_STREAM only (S148-RP-15) */
+    }
     if (*af != AF_INET /* 2 on Windows too */ && *af != WS_AF_INET6) return 0;
     if ((unsigned)*proto > 255) return WSAEPROTONOSUPPORT;   /* (the host: EINVAL) */
     if (!*type) {
@@ -1534,7 +1538,13 @@ static WINAPI int tt_getsockname(SOCKET h, void *a, int *len)
         ((ss.ss_family == AF_INET && n >= 4 && !((sockaddr_in *)&ss)->sin_port) || (ss.ss_family == AF_INET6 && n >= 4 && !((sockaddr_in6 *)&ss)->sin6_port))) {
         set_wsa(WSAEINVAL); return SOCKET_ERROR;
     }
-    if (ss.ss_family == AF_UNIX && n <= (socklen_t)offsetof(sockaddr_un, sun_path)) n = sizeof(sockaddr_un);
+    if (ss.ss_family == AF_UNIX && n <= (socklen_t)offsetof(sockaddr_un, sun_path)) {
+        if (__atomic_load_n(&r.s->state, __ATOMIC_ACQUIRE) == ST_FRESH &&
+            __atomic_load_n(&r.s->bound_fd, __ATOMIC_ACQUIRE) != r.fd) {
+            set_wsa(WSAEINVAL); return SOCKET_ERROR;
+        }
+        n = sizeof(sockaddr_un);
+    }
     addr_out(&ss, n, a, len, &r.s->un_name);
     return wsa_ok(0);
 }
