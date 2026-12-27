@@ -2171,7 +2171,11 @@ static WINAPI DWORD tt_WlanGetProfileList(HANDLE hClientHandle, const GUID *pInt
         for (const auto &p : c.profiles) items.push_back({ p.name, p.flags });
     }
     size_t n = items.empty() ? 1 : items.size();
-    size_t bytes = offsetof(WLAN_PROFILE_INFO_LIST_, ProfileInfo) + n * sizeof(WLAN_PROFILE_INFO_);
+    size_t arr_bytes = 0, bytes = 0;
+    if (items.size() > UINT32_MAX ||
+        !tt::checked_mul(n, sizeof(WLAN_PROFILE_INFO_), &arr_bytes) ||
+        !tt::checked_add(offsetof(WLAN_PROFILE_INFO_LIST_, ProfileInfo), arr_bytes, &bytes))
+        return ERR_NOT_ENOUGH_MEMORY_;
     WLAN_PROFILE_INFO_LIST_ *list = (WLAN_PROFILE_INFO_LIST_ *)wlan_alloc(bytes);
     if (!list) return ERR_NOT_ENOUGH_MEMORY_;
     list->dwNumberOfItems = (DWORD)items.size();
@@ -2393,12 +2397,17 @@ static WINAPI DWORD tt_WlanSetProfileCustomUserData(HANDLE hClientHandle, const 
 static WINAPI DWORD tt_WlanSetProfileList(HANDLE hClientHandle, const GUID *pInterfaceGuid, DWORD dwItems,
                                           const WCHAR **strProfileNames, void *pReserved)
 {
-    if (!hClientHandle || !pInterfaceGuid || pReserved || (dwItems && !strProfileNames) || dwItems > 4096)
+    if (!hClientHandle || !pInterfaceGuid || pReserved || (dwItems && !strProfileNames))
         return ERR_INVALID_PARAMETER_;
     std::vector<std::u16string> names;
     if (dwItems) {
-        if (!tt_mem_readable(strProfileNames, (size_t)dwItems * sizeof(const WCHAR *)))
+        size_t ptr_bytes = 0, vec_bytes = 0;
+        if (!tt::checked_mul((size_t)dwItems, sizeof(const WCHAR *), &ptr_bytes) ||
+            !tt_mem_readable(strProfileNames, ptr_bytes))
             return ERR_INVALID_PARAMETER_;
+        if (!tt::checked_mul((size_t)dwItems, sizeof(std::u16string), &vec_bytes) ||
+            !tt::try_alloc_probe(vec_bytes))
+            return ERR_NOT_ENOUGH_MEMORY_;
         names.reserve(dwItems);
         for (DWORD i = 0; i < dwItems; i++) {
             const WCHAR *p = strProfileNames[i];
@@ -2591,7 +2600,11 @@ static WINAPI DWORD tt_WlanGetFilterList(HANDLE hClientHandle, DWORD wlanFilterL
         *ppNetworkList = nullptr;
         return ERR_SUCCESS_;
     }
-    size_t bytes = offsetof(DOT11_NETWORK_LIST_, Network) + copy.size() * sizeof(DOT11_NETWORK_);
+    size_t arr_bytes = 0, bytes = 0;
+    if (copy.size() > UINT32_MAX ||
+        !tt::checked_mul(copy.size(), sizeof(DOT11_NETWORK_), &arr_bytes) ||
+        !tt::checked_add(offsetof(DOT11_NETWORK_LIST_, Network), arr_bytes, &bytes))
+        return ERR_NOT_ENOUGH_MEMORY_;
     DOT11_NETWORK_LIST_ *list = (DOT11_NETWORK_LIST_ *)wlan_alloc(bytes);
     if (!list) return ERR_NOT_ENOUGH_MEMORY_;
     list->dwNumberOfItems = (DWORD)copy.size();

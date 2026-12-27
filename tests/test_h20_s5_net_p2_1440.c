@@ -330,6 +330,29 @@ static void test_h20_s5_35_fwpuclnt(void)
     typedef void  (WINAPI *pFree)(void **);
     typedef DWORD (WINAPI *pNeCreate)(HANDLE, const T_FWPM_NE_TMPL0 *, HANDLE *);
     typedef DWORD (WINAPI *pNeDestroy)(HANDLE, HANDLE);
+    typedef struct { BYTE raw[28]; } T_IKE_PROP0;
+    typedef struct {
+        UINT32 softExpirationTime;
+        UINT32 numAuthenticationMethods;
+        void *authenticationMethods;
+        UINT32 initiatorImpersonationType;
+        UINT32 numIkeProposals;
+        T_IKE_PROP0 *ikeProposals;
+        UINT32 flags;
+        UINT32 maxDynamicFilters;
+    } T_IKE_POL0;
+    typedef struct {
+        GUID providerContextKey;
+        T_FWP_DISP displayData;
+        UINT32 flags;
+        GUID *providerKey;
+        T_FWP_BLOB providerData;
+        UINT32 type;
+        T_IKE_POL0 *ikeMmPolicy;
+        UINT64 providerContextId;
+    } T_FWPM_PC0;
+    typedef DWORD (WINAPI *pPcAdd)(HANDLE, const T_FWPM_PC0 *, void *, UINT64 *);
+    typedef DWORD (WINAPI *pPcDel)(HANDLE, const GUID *);
 
     pOpen      fnOpen      = (pOpen)(void *)GetProcAddress(fwp, "FwpmEngineOpen0");
     pClose     fnClose     = (pClose)(void *)GetProcAddress(fwp, "FwpmEngineClose0");
@@ -339,7 +362,9 @@ static void test_h20_s5_35_fwpuclnt(void)
     pFree      fnFree      = (pFree)(void *)GetProcAddress(fwp, "FwpmFreeMemory0");
     pNeCreate  fnNeCreate  = (pNeCreate)(void *)GetProcAddress(fwp, "FwpmNetEventCreateEnumHandle0");
     pNeDestroy fnNeDestroy = (pNeDestroy)(void *)GetProcAddress(fwp, "FwpmNetEventDestroyEnumHandle0");
-    CHECK(fnOpen && fnClose && fnAdd && fnGet && fnDel && fnFree && fnNeCreate && fnNeDestroy, "fwpuclnt exports");
+    pPcAdd     fnPcAdd     = (pPcAdd)(void *)GetProcAddress(fwp, "FwpmProviderContextAdd0");
+    pPcDel     fnPcDel     = (pPcDel)(void *)GetProcAddress(fwp, "FwpmProviderContextDeleteByKey0");
+    CHECK(fnOpen && fnClose && fnAdd && fnGet && fnDel && fnFree && fnNeCreate && fnNeDestroy && fnPcAdd && fnPcDel, "fwpuclnt exports");
     if (!fnOpen || !fnClose || !fnAdd || !fnGet || !fnDel || !fnFree) return;
 
     T_FWPM_SESSION0 sess;
@@ -427,6 +452,30 @@ static void test_h20_s5_35_fwpuclnt(void)
         CHECK(rc == 0x80320035u, "FwpmFilterAdd0(overflow conds) rc=0x%08lx (want FWP_E_INVALID_PARAMETER)", (unsigned long)rc);
 
         VirtualFree(conds, 0, MEM_RELEASE);
+    }
+
+    /* 3c (R1 #5): FwpmProviderContextAdd0 IKE MM with numIkeProposals = 257 (> old 256 cap) */
+    if (fnPcAdd && fnPcDel) {
+        T_IKE_PROP0 *props = (T_IKE_PROP0 *)calloc(257, sizeof(T_IKE_PROP0));
+        CHECK(props != NULL, "calloc 257 IKE proposals");
+        if (props) {
+            T_IKE_POL0 pol;
+            memset(&pol, 0, sizeof(pol));
+            pol.numIkeProposals = 257u;
+            pol.ikeProposals = props;
+            GUID pckey = { 0x20350003, 0x1440, 0x4000, { 0x80, 0, 0, 0, 0, 0, 0, 3 } };
+            T_FWPM_PC0 pc;
+            memset(&pc, 0, sizeof(pc));
+            pc.providerContextKey = pckey;
+            pc.displayData.name = (WCHAR *)L"H20S535IkeMM";
+            pc.type = 5u; /* FWPM_IPSEC_IKE_MM_CONTEXT */
+            pc.ikeMmPolicy = &pol;
+            UINT64 pcid = 0;
+            rc = fnPcAdd(eng, &pc, NULL, &pcid);
+            CHECK(rc == 0 && pcid != 0, "R1 #5 FwpmProviderContextAdd0(257 IKE proposals) rc=0x%08lx", (unsigned long)rc);
+            if (rc == 0) fnPcDel(eng, &pckey);
+            free(props);
+        }
     }
 
     fnClose(eng);
@@ -551,15 +600,17 @@ static void test_h20_s5_37_wlanapi(void)
     typedef DWORD (WINAPI *pSetSec)(HANDLE, DWORD, const WCHAR *);
     typedef DWORD (WINAPI *pGetSec)(HANDLE, DWORD, DWORD *, WCHAR **, DWORD *);
     typedef DWORD (WINAPI *pSetFlt)(HANDLE, DWORD, const T_DOT11_NET_LIST *, void *);
+    typedef DWORD (WINAPI *pSetProfList)(HANDLE, const GUID *, DWORD, const WCHAR **, void *);
 
-    pOpen    fnOpen    = (pOpen)(void *)GetProcAddress(hw, "WlanOpenHandle");
-    pClose   fnClose   = (pClose)(void *)GetProcAddress(hw, "WlanCloseHandle");
-    pFree    fnFree    = (pFree)(void *)GetProcAddress(hw, "WlanFreeMemory");
-    pExtract fnExtract = (pExtract)(void *)GetProcAddress(hw, "WlanExtractPsdIEDataList");
-    pSetSec  fnSetSec  = (pSetSec)(void *)GetProcAddress(hw, "WlanSetSecuritySettings");
-    pGetSec  fnGetSec  = (pGetSec)(void *)GetProcAddress(hw, "WlanGetSecuritySettings");
-    pSetFlt  fnSetFlt  = (pSetFlt)(void *)GetProcAddress(hw, "WlanSetFilterList");
-    CHECK(fnOpen && fnClose && fnFree && fnExtract && fnSetSec && fnGetSec && fnSetFlt, "wlanapi exports");
+    pOpen        fnOpen        = (pOpen)(void *)GetProcAddress(hw, "WlanOpenHandle");
+    pClose       fnClose       = (pClose)(void *)GetProcAddress(hw, "WlanCloseHandle");
+    pFree        fnFree        = (pFree)(void *)GetProcAddress(hw, "WlanFreeMemory");
+    pExtract     fnExtract     = (pExtract)(void *)GetProcAddress(hw, "WlanExtractPsdIEDataList");
+    pSetSec      fnSetSec      = (pSetSec)(void *)GetProcAddress(hw, "WlanSetSecuritySettings");
+    pGetSec      fnGetSec      = (pGetSec)(void *)GetProcAddress(hw, "WlanGetSecuritySettings");
+    pSetFlt      fnSetFlt      = (pSetFlt)(void *)GetProcAddress(hw, "WlanSetFilterList");
+    pSetProfList fnSetProfList = (pSetProfList)(void *)GetProcAddress(hw, "WlanSetProfileList");
+    CHECK(fnOpen && fnClose && fnFree && fnExtract && fnSetSec && fnGetSec && fnSetFlt && fnSetProfList, "wlanapi exports");
     if (!fnOpen || !fnClose || !fnFree) return;
 
     DWORD neg = 0;
@@ -624,6 +675,20 @@ static void test_h20_s5_37_wlanapi(void)
         CHECK(rc == 0, "H20-S5-37 WlanSetFilterList(4097) rc=%lu", (unsigned long)rc);
         fnSetFlt(cli, 0, NULL, NULL);
         VirtualFree(fl, 0, MEM_RELEASE);
+    }
+
+    /* 5d (R1 #5): WlanSetProfileList with dwItems = 4097 (> old 4096 cap) reaches interface lookup (ERROR_NOT_FOUND), not ERROR_INVALID_PARAMETER */
+    if (fnSetProfList) {
+        const DWORD np = 4097u;
+        const WCHAR **pnames = (const WCHAR **)VirtualAlloc(NULL, (SIZE_T)np * sizeof(WCHAR *), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        CHECK(pnames != NULL, "VirtualAlloc 4097 profile names");
+        if (pnames) {
+            for (DWORD i = 0; i < np; i++) pnames[i] = L"Prof";
+            GUID bogus = { 0xdeadbeef, 0x1440, 0x4000, { 0x80, 0, 0, 0, 0, 0, 0, 5 } };
+            DWORD rc = fnSetProfList(cli, &bogus, np, pnames, NULL);
+            CHECK(rc == ERROR_NOT_FOUND, "R1 #5 WlanSetProfileList(4097) rc=%lu (want ERROR_NOT_FOUND=1168)", (unsigned long)rc);
+            VirtualFree(pnames, 0, MEM_RELEASE);
+        }
     }
 
     fnClose(cli, NULL);

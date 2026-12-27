@@ -690,7 +690,7 @@ static void ber_encode_int_bytes(std::vector<uint8_t> &out, int64_t v)
 static bool ber_write_tlv(std::vector<uint8_t> &out, ULONG tag, const void *data, size_t len)
 {
     size_t need = 0;
-    if ((len && !data) || !tt::checked_add(len, (size_t)10, &need)) return false;
+    if (len > UINT32_MAX || (len && !data) || !tt::checked_add(len, (size_t)10, &need)) return false;
     if (!ber_check_capacity(out, need)) return false;
     ber_append_tag(out, tag);
     ber_append_len(out, len);
@@ -723,7 +723,7 @@ static bool ber_write_octets(std::vector<uint8_t> &out, ULONG tag, const std::st
 static bool ber_wrap_constructed(std::vector<uint8_t> &out, ULONG tag, const std::vector<uint8_t> &inner)
 {
     size_t need = 0;
-    if (!tt::checked_add(inner.size(), (size_t)10, &need) || !ber_check_capacity(out, need)) return false;
+    if (inner.size() > UINT32_MAX || !tt::checked_add(inner.size(), (size_t)10, &need) || !ber_check_capacity(out, need)) return false;
     ber_append_tag(out, tag);
     ber_append_len(out, inner.size());
     out.insert(out.end(), inner.begin(), inner.end());
@@ -1713,10 +1713,8 @@ static ULONG session_fill_locked(LdapSession *s, short *events)
     size_t old = s->in.size(), need = 0, want = s->use_udp ? 65535 : 16384;
     if (!s->use_udp && !s->ssl && ldap_message_need(s->in.data(), old, &need) == LDAP_SUCCESS && need > old + want)
         want = std::min<size_t>(need - old, 262144);
-    size_t next_sz = 0;
-    if (!tt::checked_add(old, want, &next_sz) || (next_sz > s->in.capacity() && !tt::try_alloc_probe(next_sz)))
-        return LDAP_NO_MEMORY;
-    s->in.resize(next_sz);
+    if (!ber_check_capacity(s->in, want)) return LDAP_NO_MEMORY;
+    s->in.resize(old + want);
     ssize_t n;
     for (;;) {
         *events = POLLIN;
@@ -1903,12 +1901,13 @@ static bool wrap_ldap_message(ULONG msgid, ULONG op_tag, const std::vector<uint8
                               const std::vector<ParsedControl> &ctrls, std::vector<uint8_t> &msg_out)
 {
     std::vector<uint8_t> head, tail;
-    if (!ber_write_int(head, 0x02, (int64_t)msgid) || !append_controls_ber(tail, ctrls)) return false;
+    if (op_body.size() > UINT32_MAX || !ber_write_int(head, 0x02, (int64_t)msgid) || !append_controls_ber(tail, ctrls)) return false;
     ber_append_tag(head, op_tag);
     ber_append_len(head, op_body.size());
     size_t size = 0, need = 0;
     if (!tt::checked_add(head.size(), op_body.size(), &size) ||
         !tt::checked_add(size, tail.size(), &size) ||
+        size > UINT32_MAX ||
         !tt::checked_add(size, (size_t)10, &need))
         return false;
     msg_out.clear();
@@ -3081,7 +3080,7 @@ static CDECL BerElement_ *tt_ber_alloc_t(INT options)
 static CDECL BerElement_ *tt_ber_init(BERVAL_ *bv)
 {
     BERVAL_ v;
-    if (!berval_read(bv, v) || !v.bv_len) return nullptr;
+    if (!berval_read(bv, v) || !v.bv_len || !tt::try_alloc_probe(v.bv_len)) return nullptr;
     std::vector<uint8_t> buf((const uint8_t *)v.bv_val, (const uint8_t *)v.bv_val + v.bv_len);
     ULONG tag = 0;
     size_t elen = 0, vpos = 0;
@@ -4471,7 +4470,10 @@ static bool cmp_val_a(const char *v, const BERVAL_ *bv, std::vector<uint8_t> &ou
     if (bv) {
         BERVAL_ b;
         if (!berval_read(bv, b)) return false;
-        if (b.bv_len) out.assign((const uint8_t *)b.bv_val, (const uint8_t *)b.bv_val + b.bv_len);
+        if (b.bv_len) {
+            if (!tt::try_alloc_probe(b.bv_len)) return false;
+            out.assign((const uint8_t *)b.bv_val, (const uint8_t *)b.bv_val + b.bv_len);
+        }
         return true;
     }
     bool ok = true;
@@ -4487,7 +4489,10 @@ static bool cmp_val_w(const WCHAR *v, const BERVAL_ *bv, std::vector<uint8_t> &o
     if (bv) {
         BERVAL_ b;
         if (!berval_read(bv, b)) return false;
-        if (b.bv_len) out.assign((const uint8_t *)b.bv_val, (const uint8_t *)b.bv_val + b.bv_len);
+        if (b.bv_len) {
+            if (!tt::try_alloc_probe(b.bv_len)) return false;
+            out.assign((const uint8_t *)b.bv_val, (const uint8_t *)b.bv_val + b.bv_len);
+        }
         return true;
     }
     bool ok = true;

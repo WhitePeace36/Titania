@@ -1765,13 +1765,16 @@ static WINAPI LONG tt_LsaEnumerateAccountRights(HANDLE pol, void *sid, void **ri
             return ST_LSA_OBJECT_NAME_NOT_FOUND_;
     }
 
-    size_t arr_bytes = cur.size() * sizeof(LSA_UNICODE_STRING_);
-    size_t str_bytes = 0;
+    size_t arr_bytes = 0, str_bytes = 0, total = 0;
+    if (cur.size() > UINT32_MAX || !tt::checked_mul(cur.size(), sizeof(LSA_UNICODE_STRING_), &arr_bytes))
+        return ST_LSA_INSUFFICIENT_RESOURCES_;
     for (const auto &s : cur) {
         if (s.size() > 32766) return ST_LSA_INSUFFICIENT_RESOURCES_;
-        str_bytes += (s.size() + 1) * sizeof(WCHAR);
+        size_t one = (s.size() + 1) * sizeof(WCHAR);
+        if (!tt::checked_add(str_bytes, one, &str_bytes)) return ST_LSA_INSUFFICIENT_RESOURCES_;
     }
-    BYTE *buf = (BYTE *)tt_heap_alloc(arr_bytes + str_bytes, true);
+    if (!tt::checked_add(arr_bytes, str_bytes, &total)) return ST_LSA_INSUFFICIENT_RESOURCES_;
+    BYTE *buf = (BYTE *)tt_heap_alloc(total, true);
     if (!buf) return ST_LSA_INSUFFICIENT_RESOURCES_;
 
     auto *arr = (LSA_UNICODE_STRING_ *)buf;

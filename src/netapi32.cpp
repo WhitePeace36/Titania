@@ -3528,7 +3528,7 @@ static WINAPI DWORD tt_NetUserSetGroups(LPCWSTR servername, LPCWSTR username, DW
             return ERROR_NOT_ENOUGH_MEMORY;
     }
     std::vector<std::u16string> desired;
-    desired.reserve(std::min<DWORD>(num_entries, 1024u));
+    desired.reserve(num_entries);
     const auto *arr = (const GROUP_USERS_INFO_0_ *)buf;
     for (DWORD i = 0; i < num_entries; i++) {
         LPWSTR nm = arr[i].grui0_name;
@@ -4122,7 +4122,7 @@ static WINAPI DWORD tt_NetGroupSetUsers(LPCWSTR servername, LPCWSTR groupname, D
             return ERROR_NOT_ENOUGH_MEMORY;
     }
     std::vector<std::u16string> members;
-    members.reserve(std::min<DWORD>(totalentries, 1024u));
+    members.reserve(totalentries);
     for (DWORD i = 0; i < totalentries; i++) {
         LPWSTR un = (level == 0)
             ? ((const GROUP_USERS_INFO_0_ *)buf)[i].grui0_name
@@ -4532,7 +4532,7 @@ static void stage_member_inputs(DWORD level, LPBYTE buf, DWORD totalentries, Sta
     }
 
     if (level == 0) {
-        in.sids.reserve(std::min<DWORD>(totalentries, 1024u));
+        in.sids.reserve(totalentries);
         for (DWORD i = 0; i < totalentries; i++) {
             tt_sec::sid_buf sid{};
             void *psid = ((const LOCALGROUP_MEMBERS_INFO_0_ *)buf)[i].lgrmi0_sid;
@@ -4540,7 +4540,7 @@ static void stage_member_inputs(DWORD level, LPBYTE buf, DWORD totalentries, Sta
             in.sids.push_back(sid);
         }
     } else {
-        in.names.reserve(std::min<DWORD>(totalentries, 1024u));
+        in.names.reserve(totalentries);
         for (DWORD i = 0; i < totalentries; i++) {
             LPCWSTR nm = ((const LOCALGROUP_MEMBERS_INFO_3_ *)buf)[i].lgrmi3_domainandname;
             std::u16string s;

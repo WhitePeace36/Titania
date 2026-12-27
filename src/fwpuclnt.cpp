@@ -2720,12 +2720,12 @@ DWORD copy_provider_context_in(const FWPM_PROVIDER_CONTEXT0_W *src_ptr, const vo
             return FWP_E_INCOMPATIBLE_AUTH_METHOD_;
         }
         if (mp.numIkeProposals > 0 && !mp.ikeProposals) return FWP_E_NULL_POINTER_;
-        if (mp.numIkeProposals > 256) return FWP_E_INVALID_PARAMETER_;
         if (mp.numIkeProposals > 0) {
             size_t pbytes = 0;
             if (__builtin_mul_overflow((size_t)mp.numIkeProposals, sizeof(IKEEXT_PROPOSAL0_W), &pbytes))
                 return FWP_E_INVALID_PARAMETER_;
             if (!tt_mem_readable(mp.ikeProposals, pbytes)) return FWP_E_INVALID_PARAMETER_;
+            if (!tt::try_alloc_probe(pbytes)) return 8 /* ERROR_NOT_ENOUGH_MEMORY */;
             rec.ike_policy.proposals.resize(mp.numIkeProposals);
             memcpy(rec.ike_policy.proposals.data(), mp.ikeProposals, pbytes);
         }
