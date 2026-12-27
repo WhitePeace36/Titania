@@ -1787,7 +1787,7 @@ public:
             tn->SetUINT32(MF_TOPONODE_MARKOUT_HERE_, 1);
         } else if (!have_clsid && in_type) {
             GUID maj = {};
-            if (in_type->GetGUID(MF_MT_MAJOR_TYPE, &maj) >= 0) {
+            if (in_type->GetGUID(StackGuid(MF_MT_MAJOR_TYPE), &maj) >= 0) {
                 if (guid_eq(maj, MFMediaType_Audio)) tn->SetGUID(MF_TOPONODE_TRANSFORM_OBJECTID, CLSID_CResamplerMediaObject);
                 else if (guid_eq(maj, MFMediaType_Video)) tn->SetGUID(MF_TOPONODE_TRANSFORM_OBJECTID, CLSID_CColorConvertDMO);
             }
@@ -1971,9 +1971,9 @@ public:
             if (hr < 0) break;
             IMFPresentationDescriptor_ *pd = nullptr;
             IMFStreamDescriptor_ *sd = nullptr;
-            if (n->GetUnknown(MF_TOPONODE_PRESENTATION_DESCRIPTOR, IID_IMFPresentationDescriptor, (void **)&pd) < 0 || !pd) { hr = MF_E_TOPO_MISSING_PRESENTATION_DESCRIPTOR; break; }
+            if (n->GetUnknown(MF_TOPONODE_PRESENTATION_DESCRIPTOR, StackGuid(IID_IMFPresentationDescriptor), (void **)&pd) < 0 || !pd) { hr = MF_E_TOPO_MISSING_PRESENTATION_DESCRIPTOR; break; }
             tt::com_release_safe(pd);
-            if (n->GetUnknown(MF_TOPONODE_STREAM_DESCRIPTOR, IID_IMFStreamDescriptor, (void **)&sd) < 0 || !sd) { hr = MF_E_TOPO_MISSING_STREAM_DESCRIPTOR; break; }
+            if (n->GetUnknown(MF_TOPONODE_STREAM_DESCRIPTOR, StackGuid(IID_IMFStreamDescriptor), (void **)&sd) < 0 || !sd) { hr = MF_E_TOPO_MISSING_STREAM_DESCRIPTOR; break; }
             UINT64 mstart = 0;
             if (n->GetUINT64(MF_TOPONODE_MEDIASTART, &mstart) < 0)
                 n->SetUINT64(MF_TOPONODE_MEDIASTART, 0);
@@ -3616,13 +3616,13 @@ public:
             Branch b;
             b.source_node = n;
             IMFMediaSource_ *src = nullptr;
-            HRESULT shr = n->GetUnknown(MF_TOPONODE_SOURCE, IID_IMFMediaSource, (void **)&src);
+            HRESULT shr = n->GetUnknown(MF_TOPONODE_SOURCE, StackGuid(IID_IMFMediaSource), (void **)&src);
             if (shr < 0 || !src || !tt_probe_com_iface(src, 13, true)) {
                 if (shr >= 0 && src) tt::com_release_safe(src);
                 return MF_E_TOPO_MISSING_SOURCE;
             }
             IMFStreamDescriptor_ *sd = nullptr;
-            HRESULT sdhr = n->GetUnknown(MF_TOPONODE_STREAM_DESCRIPTOR, IID_IMFStreamDescriptor, (void **)&sd);
+            HRESULT sdhr = n->GetUnknown(MF_TOPONODE_STREAM_DESCRIPTOR, StackGuid(IID_IMFStreamDescriptor), (void **)&sd);
             if (sdhr < 0 || !sd || !tt_probe_com_iface(sd, 35, true)) {
                 if (sdhr >= 0 && sd) tt::com_release_safe(sd);
                 tt::com_release_safe(src);
@@ -3671,7 +3671,7 @@ public:
                     } else if (qhr >= 0 && tt_probe_com_iface(tr, 3, true)) { tt::AppCall app; tr->Release(); }
                 } else if (cur->type_ == MF_TOPOLOGY_OUTPUT_NODE) {
                     IMFActivate_ *act = nullptr;
-                    if (cur->GetUnknown(TT_TOPONODE_ACTIVATE, IID_IMFActivate, (void **)&act) >= 0 && act) {
+                    if (cur->GetUnknown(TT_TOPONODE_ACTIVATE, StackGuid(IID_IMFActivate), (void **)&act) >= 0 && act) {
                         remember_activate(act);
                         { tt::AppCall app; act->Release(); }
                     }
@@ -4427,10 +4427,10 @@ public:
         pending_count_ = (int)sources_.size();
         for (const auto &s : sources_) {
             IMFPresentationDescriptor_ *pd = nullptr;
-            for (auto &b : branches_) if (b.source == s.get() && !pd) b.source_node->GetUnknown(MF_TOPONODE_PRESENTATION_DESCRIPTOR, IID_IMFPresentationDescriptor, (void **)&pd);
-            static const GUID null_fmt = {};
+            for (auto &b : branches_) if (b.source == s.get() && !pd) b.source_node->GetUnknown(MF_TOPONODE_PRESENTATION_DESCRIPTOR, StackGuid(IID_IMFPresentationDescriptor), (void **)&pd);
+            StackGuid null_fmt(GUID{});
             HRESULT hr = MF_E_TOPO_MISSING_PRESENTATION_DESCRIPTOR;
-            if (pd) { tt::AppCall app; hr = s.get()->Start(pd, &null_fmt, &pos); pd->Release(); }
+            if (pd) { tt::AppCall app; hr = s.get()->Start(pd, &null_fmt.g, &pos); pd->Release(); }
             if (hr < 0) {
                 pending_ = P_NONE;
                 if (hr == MF_E_SHUTDOWN) hr = seek_ ? S_OK : MF_E_INVALIDREQUEST;
@@ -4774,7 +4774,7 @@ public:
                 for (const auto &s : sources_) {
                     IMFPresentationDescriptor_ *pd = nullptr;
                     for (auto &b : branches_) if (b.source == s.get() && !pd) {
-                        if (b.source_node->GetUnknown(MF_TOPONODE_PRESENTATION_DESCRIPTOR, IID_IMFPresentationDescriptor, (void **)&pd) < 0) pd = nullptr;
+                        if (b.source_node->GetUnknown(MF_TOPONODE_PRESENTATION_DESCRIPTOR, StackGuid(IID_IMFPresentationDescriptor), (void **)&pd) < 0) pd = nullptr;
                     }
                     if (pd) {
                         DWORD nsd = 0;
@@ -5012,16 +5012,16 @@ public:
             tt::IUnknown *u = nullptr;
             IMFPresentationDescriptor_ *pd = nullptr;
             IMFStreamDescriptor_ *sd = nullptr;
-            HRESULT uhr = n->GetUnknown(MF_TOPONODE_SOURCE, IID_IMFMediaSource, (void **)&u);
+            HRESULT uhr = n->GetUnknown(MF_TOPONODE_SOURCE, StackGuid(IID_IMFMediaSource), (void **)&u);
             if (uhr >= 0 && u) irefs.hold(u, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
             if (uhr < 0 || !u || !tt_probe_com_iface(u, 13, true))
                 return MF_E_TOPO_MISSING_SOURCE;
             irefs.undo(u);
-            HRESULT pdhr = n->GetUnknown(MF_TOPONODE_PRESENTATION_DESCRIPTOR, IID_IMFPresentationDescriptor, (void **)&pd);
+            HRESULT pdhr = n->GetUnknown(MF_TOPONODE_PRESENTATION_DESCRIPTOR, StackGuid(IID_IMFPresentationDescriptor), (void **)&pd);
             if (pdhr >= 0 && pd) irefs.hold(pd, [](void *p) { tt::com_release_safe(static_cast<IMFPresentationDescriptor_ *>(p)); });
             if (pdhr < 0 || !pd || !tt_probe_com_iface(pd, 38, true))
                 return MF_E_TOPO_MISSING_PRESENTATION_DESCRIPTOR;
-            HRESULT sdhr = n->GetUnknown(MF_TOPONODE_STREAM_DESCRIPTOR, IID_IMFStreamDescriptor, (void **)&sd);
+            HRESULT sdhr = n->GetUnknown(MF_TOPONODE_STREAM_DESCRIPTOR, StackGuid(IID_IMFStreamDescriptor), (void **)&sd);
             if (sdhr >= 0 && sd) irefs.hold(sd, [](void *p) { tt::com_release_safe(static_cast<IMFStreamDescriptor_ *>(p)); });
             if (sdhr < 0 || !sd || !tt_probe_com_iface(sd, 35, true))
                 return MF_E_TOPO_MISSING_STREAM_DESCRIPTOR;
@@ -5859,9 +5859,9 @@ HRESULT WINAPI WebcamMediaSource::Start(IMFPresentationDescriptor_ *pd, const GU
             IMFMediaType_ *cmt = nullptr;
             if (th->GetCurrentMediaType(&cmt) >= 0 && cmt) {
                 GUID sub = {};
-                if (cmt->GetGUID(MF_MT_SUBTYPE, &sub) >= 0) want_fmt = cam_fmt_of(sub);
+                if (cmt->GetGUID(StackGuid(MF_MT_SUBTYPE), &sub) >= 0) want_fmt = cam_fmt_of(sub);
                 ULONGLONG fs = 0;
-                if (cmt->GetUINT64(MF_MT_FRAME_SIZE, &fs) >= 0 && (UINT32)(fs >> 32) && (UINT32)fs) {
+                if (cmt->GetUINT64(StackGuid(MF_MT_FRAME_SIZE), &fs) >= 0 && (UINT32)(fs >> 32) && (UINT32)fs) {
                     want_w = (UINT32)(fs >> 32);
                     want_h = (UINT32)fs;
                 }

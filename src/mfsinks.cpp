@@ -3761,7 +3761,7 @@ public:
         GUID major = {}, sub = {};
         if (mt->GetGUID(StackGuid(MF_MT_MAJOR_TYPE), &major) < 0 || mt->GetGUID(StackGuid(MF_MT_SUBTYPE), &sub) < 0)
             return MF_E_INVALIDMEDIATYPE;
-        UINT bits = archive_u32(mt, StackGuid(MF_MT_AUDIO_BITS_PER_SAMPLE), 0);
+        UINT bits = archive_u32(mt, MF_MT_AUDIO_BITS_PER_SAMPLE, 0);
         if (bits > (UINT)INT_MAX) return MF_E_INVALIDMEDIATYPE;
         AVCodecParameters *cp = st->codecpar;
         cp->codec_type = s->video_ ? AVMEDIA_TYPE_VIDEO : AVMEDIA_TYPE_AUDIO;

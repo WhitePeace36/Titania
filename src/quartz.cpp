@@ -3288,7 +3288,8 @@ HRESULT Seeking::SetTimeFormat(const GUID *fmt)
     const GUID target = (*fmt == GUID_NULL_) ? TIME_FORMAT_MEDIA_TIME : *fmt;
     if (target == TIME_FORMAT_MEDIA_TIME) {
         std::vector<IMediaSeeking_ *> s = g->seekers();
-        for (auto *x : s) x->SetTimeFormat(&TIME_FORMAT_MEDIA_TIME);
+        StackGuid fmt_mt(TIME_FORMAT_MEDIA_TIME);
+        for (auto *x : s) x->SetTimeFormat(&fmt_mt.g);
         for (auto *x : s) x->Release();
         tt::CallLock l(&g->lock_);
         g->time_format_ = TIME_FORMAT_MEDIA_TIME;
@@ -3301,15 +3302,17 @@ HRESULT Seeking::SetTimeFormat(const GUID *fmt)
     std::vector<IMediaSeeking_ *> s = g->seekers();
     if (s.empty()) return E_NOTIMPL;
     size_t winner = s.size();
+    StackGuid fmt_target(target);
     for (size_t i = 0; i < s.size(); ++i) {
-        if (s[i]->SetTimeFormat(&target) == S_OK) { winner = i; break; }
+        if (s[i]->SetTimeFormat(&fmt_target.g) == S_OK) { winner = i; break; }
     }
     if (winner == s.size()) {
         for (auto *x : s) x->Release();
         return E_FAIL;
     }
+    StackGuid fmt_mt(TIME_FORMAT_MEDIA_TIME);
     for (size_t i = 0; i < s.size(); ++i) {
-        if (i != winner) s[i]->SetTimeFormat(&TIME_FORMAT_MEDIA_TIME);
+        if (i != winner) s[i]->SetTimeFormat(&fmt_mt.g);
     }
     for (auto *x : s) x->Release();
     tt::CallLock l(&g->lock_);

@@ -113,12 +113,30 @@ static const GUID G_MFMediaType_Video =
     { 0x73646976, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
 static const GUID G_MFAudioFormat_PCM =
     { 0x00000001, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
+static const GUID G_MFAudioFormat_Float =
+    { 0x00000003, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
 static const GUID G_MFVideoFormat_RGB32 =
     { 0x00000016, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
 static const GUID G_MFVideoFormat_NV12 =
     { 0x3231564e, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
 static const GUID G_MFVideoFormat_H264 =
     { 0x34363248, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
+static const GUID G_IID_IMediaSeeking =
+    { 0x36b73880, 0xc2c8, 0x11cf, { 0x8b, 0x46, 0x00, 0x80, 0x5f, 0x6c, 0xef, 0x60 } };
+static const GUID G_IID_IAMFilterMiscFlags =
+    { 0x2dd74950, 0xa890, 0x11d1, { 0xab, 0xe8, 0x00, 0xa0, 0xc9, 0x05, 0xf3, 0x75 } };
+static const GUID G_TIME_FORMAT_MEDIA_TIME =
+    { 0x7b785574, 0x8c82, 0x11cf, { 0xbc, 0x0c, 0x00, 0xaa, 0x00, 0xac, 0x74, 0xf6 } };
+static const GUID G_IID_IMFMediaSource =
+    { 0x279a808d, 0xaec7, 0x40c8, { 0x9c, 0x6b, 0xa6, 0xb4, 0x92, 0xc7, 0x8a, 0x66 } };
+static const GUID G_MF_TOPONODE_SOURCE =
+    { 0x835c58ec, 0xe075, 0x4bc7, { 0xbc, 0xba, 0x4d, 0xe0, 0x00, 0xdf, 0x9a, 0xe6 } };
+static const GUID G_MF_TOPONODE_PRESENTATION_DESCRIPTOR =
+    { 0x835c58ed, 0xe075, 0x4bc7, { 0xbc, 0xba, 0x4d, 0xe0, 0x00, 0xdf, 0x9a, 0xe6 } };
+static const GUID G_MF_TOPONODE_STREAM_DESCRIPTOR =
+    { 0x835c58ee, 0xe075, 0x4bc7, { 0xbc, 0xba, 0x4d, 0xe0, 0x00, 0xdf, 0x9a, 0xe6 } };
+static const GUID G_GUID_NULL =
+    { 0x00000000, 0x0000, 0x0000, { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 } };
 
 /* ==================================================================
  * 1. H20-S2-42 + H20-S6-38 (dxva2.cpp)
@@ -956,6 +974,310 @@ static void test_com_dshow_mf_rest(void)
     }
 }
 
+/* ==================================================================
+ * 6. R1 Review Regression: quartz IMediaSeeking::SetTimeFormat + mfsession GetUnknown/Start
+ * ================================================================== */
+typedef struct MockSeekFilter MockSeekFilter;
+typedef struct { void **vtbl; MockSeekFilter *owner; } SubIface;
+struct MockSeekFilter {
+    void **vtbl;
+    SubIface seek_iface;
+    SubIface misc_iface;
+    LONG refs;
+    int qi_calls;
+    int qi_all_on_stack;
+    int fmt_calls;
+    int fmt_all_on_stack;
+};
+
+static HRESULT WINAPI msf_qi(MockSeekFilter *self, const GUID *riid, void **ppv)
+{
+    self->qi_calls++;
+    if (!riid || !ptr_on_current_stack(riid)) self->qi_all_on_stack = 0;
+    if (!ppv) return E_POINTER;
+    *ppv = NULL;
+    if (!riid) return E_INVALIDARG;
+    if (memcmp(riid, &G_IID_IUnknown, sizeof(GUID)) == 0 ||
+        memcmp(riid, &G_IID_IBaseFilter, sizeof(GUID)) == 0) {
+        *ppv = self; InterlockedIncrement(&self->refs); return S_OK;
+    }
+    if (memcmp(riid, &G_IID_IMediaSeeking, sizeof(GUID)) == 0) {
+        *ppv = &self->seek_iface; InterlockedIncrement(&self->refs); return S_OK;
+    }
+    if (memcmp(riid, &G_IID_IAMFilterMiscFlags, sizeof(GUID)) == 0) {
+        *ppv = &self->misc_iface; InterlockedIncrement(&self->refs); return S_OK;
+    }
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI msf_addref(MockSeekFilter *self) { return (ULONG)InterlockedIncrement(&self->refs); }
+static ULONG WINAPI msf_release(MockSeekFilter *self) { return (ULONG)InterlockedDecrement(&self->refs); }
+static HRESULT WINAPI msf_join(MockSeekFilter *self, void *g, LPCWSTR n) { (void)self; (void)g; (void)n; return S_OK; }
+static HRESULT WINAPI msf_stub(MockSeekFilter *self) { (void)self; return S_OK; }
+
+static HRESULT WINAPI sub_qi(SubIface *s, const GUID *riid, void **ppv) { return msf_qi(s->owner, riid, ppv); }
+static ULONG WINAPI sub_addref(SubIface *s) { return msf_addref(s->owner); }
+static ULONG WINAPI sub_release(SubIface *s) { return msf_release(s->owner); }
+static ULONG WINAPI sub_misc_flags(SubIface *s) { (void)s; return 1; /* AM_FILTER_MISC_FLAGS_IS_RENDERER */ }
+static HRESULT WINAPI sub_is_fmt(SubIface *s, const GUID *fmt)
+{
+    s->owner->fmt_calls++;
+    if (!fmt || !ptr_on_current_stack(fmt)) s->owner->fmt_all_on_stack = 0;
+    return S_OK;
+}
+static HRESULT WINAPI sub_set_fmt(SubIface *s, const GUID *fmt)
+{
+    s->owner->fmt_calls++;
+    if (!fmt || !ptr_on_current_stack(fmt)) s->owner->fmt_all_on_stack = 0;
+    return S_OK;
+}
+static HRESULT WINAPI sub_stub(SubIface *s) { (void)s; return E_NOTIMPL; }
+
+static void *kMockSeekFilterVtbl[16];
+static void *kMockSeekIfaceVtbl[20];
+static void *kMockMiscIfaceVtbl[4];
+
+typedef struct {
+    void **vtbl;
+    LONG refs;
+    void *q;
+    int qi_calls;
+    int qi_all_on_stack;
+    int start_calls;
+    int start_fmt_on_stack;
+    HANDLE start_ev;
+} MockMediaSrc;
+
+static HRESULT WINAPI mms_qi(MockMediaSrc *self, const GUID *riid, void **ppv)
+{
+    self->qi_calls++;
+    if (!riid || !ptr_on_current_stack(riid)) self->qi_all_on_stack = 0;
+    if (!ppv) return E_POINTER;
+    *ppv = NULL;
+    if (riid && (memcmp(riid, &G_IID_IUnknown, sizeof(GUID)) == 0 ||
+                 memcmp(riid, &G_IID_IMFMediaSource, sizeof(GUID)) == 0)) {
+        *ppv = self; InterlockedIncrement(&self->refs); return S_OK;
+    }
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI mms_addref(MockMediaSrc *self) { return (ULONG)InterlockedIncrement(&self->refs); }
+static ULONG WINAPI mms_release(MockMediaSrc *self) { return (ULONG)InterlockedDecrement(&self->refs); }
+static HRESULT WINAPI mms_get_ev(MockMediaSrc *self, DWORD fl, void **ev)
+{
+    void **vt = *(void ***)self->q;
+    return ((HRESULT (WINAPI *)(void *, DWORD, void **))vt[3])(self->q, fl, ev);
+}
+static HRESULT WINAPI mms_begin_ev(MockMediaSrc *self, void *cb, void *st)
+{
+    void **vt = *(void ***)self->q;
+    return ((HRESULT (WINAPI *)(void *, void *, void *))vt[4])(self->q, cb, st);
+}
+static HRESULT WINAPI mms_end_ev(MockMediaSrc *self, void *res, void **ev)
+{
+    void **vt = *(void ***)self->q;
+    return ((HRESULT (WINAPI *)(void *, void *, void **))vt[5])(self->q, res, ev);
+}
+static HRESULT WINAPI mms_queue_ev(MockMediaSrc *self, DWORD t, const GUID *ext, HRESULT hr, const void *v)
+{
+    void **vt = *(void ***)self->q;
+    return ((HRESULT (WINAPI *)(void *, DWORD, const GUID *, HRESULT, const void *))vt[6])(self->q, t, ext, hr, v);
+}
+static HRESULT WINAPI mms_get_chars(MockMediaSrc *self, DWORD *c) { (void)self; if (c) *c = 0; return S_OK; }
+static HRESULT WINAPI mms_create_pd(MockMediaSrc *self, void **out) { (void)self; if (out) *out = NULL; return E_NOTIMPL; }
+static HRESULT WINAPI mms_start(MockMediaSrc *self, void *pd, const GUID *fmt, const void *pos)
+{
+    (void)pd; (void)pos;
+    self->start_calls++;
+    if (!fmt || !ptr_on_current_stack(fmt)) self->start_fmt_on_stack = 0;
+    if (self->start_ev) SetEvent(self->start_ev);
+    return E_FAIL;
+}
+static HRESULT WINAPI mms_stop(MockMediaSrc *self) { (void)self; return S_OK; }
+static HRESULT WINAPI mms_pause(MockMediaSrc *self) { (void)self; return S_OK; }
+static HRESULT WINAPI mms_shutdown(MockMediaSrc *self) { (void)self; return S_OK; }
+
+static void *kMockMediaSrcVtbl[13] = {
+    (void *)mms_qi, (void *)mms_addref, (void *)mms_release,
+    (void *)mms_get_ev, (void *)mms_begin_ev, (void *)mms_end_ev, (void *)mms_queue_ev,
+    (void *)mms_get_chars, (void *)mms_create_pd, (void *)mms_start,
+    (void *)mms_stop, (void *)mms_pause, (void *)mms_shutdown
+};
+
+static void test_quartz_seeking_and_mfsession_start(void)
+{
+    /* 6a. quartz.cpp: IMediaSeeking::SetTimeFormat(&TIME_FORMAT_MEDIA_TIME) */
+    for (int i = 0; i < 16; i++) kMockSeekFilterVtbl[i] = (void *)msf_stub;
+    kMockSeekFilterVtbl[0] = (void *)msf_qi;
+    kMockSeekFilterVtbl[1] = (void *)msf_addref;
+    kMockSeekFilterVtbl[2] = (void *)msf_release;
+    kMockSeekFilterVtbl[13] = (void *)msf_join;
+
+    for (int i = 0; i < 20; i++) kMockSeekIfaceVtbl[i] = (void *)sub_stub;
+    kMockSeekIfaceVtbl[0] = (void *)sub_qi;
+    kMockSeekIfaceVtbl[1] = (void *)sub_addref;
+    kMockSeekIfaceVtbl[2] = (void *)sub_release;
+    kMockSeekIfaceVtbl[5] = (void *)sub_is_fmt;
+    kMockSeekIfaceVtbl[9] = (void *)sub_set_fmt;
+
+    kMockMiscIfaceVtbl[0] = (void *)sub_qi;
+    kMockMiscIfaceVtbl[1] = (void *)sub_addref;
+    kMockMiscIfaceVtbl[2] = (void *)sub_release;
+    kMockMiscIfaceVtbl[3] = (void *)sub_misc_flags;
+
+    void *fg2 = NULL;
+    HRESULT hr = CoCreateInstance(&G_CLSID_FilterGraph, NULL, CLSCTX_INPROC_SERVER, &G_IID_IFilterGraph2, &fg2);
+    CHECK(hr == S_OK && fg2 != NULL, "quartz seek CoCreateInstance(FilterGraph)");
+    if (fg2) {
+        MockSeekFilter flt;
+        memset(&flt, 0, sizeof(flt));
+        flt.vtbl = kMockSeekFilterVtbl;
+        flt.seek_iface.vtbl = kMockSeekIfaceVtbl;
+        flt.seek_iface.owner = &flt;
+        flt.misc_iface.vtbl = kMockMiscIfaceVtbl;
+        flt.misc_iface.owner = &flt;
+        flt.refs = 1;
+        flt.qi_all_on_stack = 1;
+        flt.fmt_all_on_stack = 1;
+
+        void **fvt = *(void ***)fg2;
+        typedef HRESULT (WINAPI *fn_add_flt)(void *, void *, LPCWSTR);
+        typedef HRESULT (WINAPI *fn_rem_flt)(void *, void *);
+        typedef HRESULT (WINAPI *fn_qi)(void *, const GUID *, void **);
+        CHECK(((fn_add_flt)fvt[3])(fg2, &flt, L"guest_rnd") == S_OK, "AddFilter(guest_rnd)");
+
+        void *ms = NULL;
+        CHECK(((fn_qi)fvt[0])(fg2, &G_IID_IMediaSeeking, &ms) == S_OK && ms != NULL, "QI(IMediaSeeking)");
+        if (ms) {
+            void **svt = *(void ***)ms;
+            typedef HRESULT (WINAPI *fn_set_tf)(void *, const GUID *);
+            hr = ((fn_set_tf)svt[9])(ms, &G_TIME_FORMAT_MEDIA_TIME);
+            CHECK(hr == S_OK, "Graph::SetTimeFormat(MEDIA_TIME) hr=0x%08lx", (unsigned long)hr);
+            CHECK(flt.qi_calls >= 2 && flt.qi_all_on_stack,
+                  "quartz seeking QI iids on stack (calls=%d ok=%d)", flt.qi_calls, flt.qi_all_on_stack);
+            CHECK(flt.fmt_calls >= 2 && flt.fmt_all_on_stack,
+                  "quartz IsFormatSupported+SetTimeFormat GUIDs on stack (calls=%d ok=%d)",
+                  flt.fmt_calls, flt.fmt_all_on_stack);
+            ((ULONG (WINAPI *)(void *))svt[2])(ms);
+        }
+        ((fn_rem_flt)fvt[4])(fg2, &flt);
+        ((ULONG (WINAPI *)(void *))fvt[2])(fg2);
+    }
+
+    /* 6b. mfsession.cpp: Node::GetUnknown QI + Session::start_sources Start(&null_fmt) */
+    HMODULE hmf = LoadLibraryA("mf.dll");
+    HMODULE hmfp = LoadLibraryA("mfplat.dll");
+    CHECK(hmf && hmfp, "LoadLibrary(mf.dll, mfplat.dll)");
+    if (hmf && hmfp) {
+        typedef HRESULT (WINAPI *fn_startup)(ULONG, DWORD);
+        typedef HRESULT (WINAPI *fn_shutdown)(void);
+        typedef HRESULT (WINAPI *fn_create_eq)(void **);
+        typedef HRESULT (WINAPI *fn_create_mt)(void **);
+        typedef HRESULT (WINAPI *fn_create_sd)(DWORD, DWORD, void **, void **);
+        typedef HRESULT (WINAPI *fn_create_pd)(DWORD, void **, void **);
+        typedef HRESULT (WINAPI *fn_create_sess)(void *, void **);
+        typedef HRESULT (WINAPI *fn_create_topo)(void **);
+        typedef HRESULT (WINAPI *fn_create_node)(DWORD, void **);
+        typedef HRESULT (WINAPI *fn_create_ar)(void *, void **);
+
+        fn_startup pStartup = (fn_startup)GetProcAddress(hmfp, "MFStartup");
+        fn_shutdown pShutdown = (fn_shutdown)GetProcAddress(hmfp, "MFShutdown");
+        fn_create_eq pCreateEQ = (fn_create_eq)GetProcAddress(hmfp, "MFCreateEventQueue");
+        fn_create_mt pCreateMT = (fn_create_mt)GetProcAddress(hmfp, "MFCreateMediaType");
+        fn_create_sd pCreateSD = (fn_create_sd)GetProcAddress(hmfp, "MFCreateStreamDescriptor");
+        fn_create_pd pCreatePD = (fn_create_pd)GetProcAddress(hmfp, "MFCreatePresentationDescriptor");
+        fn_create_sess pCreateSess = (fn_create_sess)GetProcAddress(hmf, "MFCreateMediaSession");
+        fn_create_topo pCreateTopo = (fn_create_topo)GetProcAddress(hmf, "MFCreateTopology");
+        fn_create_node pCreateNode = (fn_create_node)GetProcAddress(hmf, "MFCreateTopologyNode");
+        fn_create_ar pCreateAR = (fn_create_ar)GetProcAddress(hmf, "MFCreateAudioRenderer");
+
+        if (pStartup && pShutdown && pCreateEQ && pCreateMT && pCreateSD && pCreatePD &&
+            pCreateSess && pCreateTopo && pCreateNode && pCreateAR && pStartup(0x00020070u, 0) == S_OK) {
+            void *eq = NULL, *mt = NULL, *sd = NULL, *pd = NULL, *sink = NULL, *ss = NULL;
+            void *sess = NULL, *topo = NULL, *snode = NULL, *onode = NULL;
+            if (pCreateEQ(&eq) == S_OK && pCreateMT(&mt) == S_OK) {
+                void **mtvt = *(void ***)mt;
+                ((HRESULT (WINAPI *)(void *, const GUID *, const GUID *))mtvt[24])(mt, &G_MF_MT_MAJOR_TYPE, &G_MFMediaType_Audio);
+                ((HRESULT (WINAPI *)(void *, const GUID *, const GUID *))mtvt[24])(mt, &G_MF_MT_SUBTYPE, &G_MFAudioFormat_Float);
+                ((HRESULT (WINAPI *)(void *, const GUID *, UINT32))mtvt[21])(mt, &G_MF_MT_AUDIO_NUM_CHANNELS, 2);
+                ((HRESULT (WINAPI *)(void *, const GUID *, UINT32))mtvt[21])(mt, &G_MF_MT_AUDIO_SAMPLES_PER_SECOND, 48000);
+                ((HRESULT (WINAPI *)(void *, const GUID *, UINT32))mtvt[21])(mt, &G_MF_MT_AUDIO_BITS_PER_SAMPLE, 32);
+                ((HRESULT (WINAPI *)(void *, const GUID *, UINT32))mtvt[21])(mt, &G_MF_MT_AUDIO_BLOCK_ALIGNMENT, 8);
+                ((HRESULT (WINAPI *)(void *, const GUID *, UINT32))mtvt[21])(mt, &G_MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 384000);
+                if (pCreateSD(0, 1, &mt, &sd) == S_OK && pCreatePD(1, &sd, &pd) == S_OK &&
+                    pCreateAR(NULL, &sink) == S_OK && pCreateSess(NULL, &sess) == S_OK &&
+                    pCreateTopo(&topo) == S_OK && pCreateNode(1 /* SOURCESTREAM */, &snode) == S_OK &&
+                    pCreateNode(0 /* OUTPUT */, &onode) == S_OK) {
+                    /* Select stream 0 on PD (slot 35) */
+                    ((HRESULT (WINAPI *)(void *, DWORD))(*(void ***)pd)[35])(pd, 0);
+                    /* GetStreamSinkByIndex(0) (slot 7) and set its current media type (slot 9 = GetMediaTypeHandler, slot 6 = SetCurrentMediaType) */
+                    ((HRESULT (WINAPI *)(void *, DWORD, void **))(*(void ***)sink)[7])(sink, 0, &ss);
+                    if (ss) {
+                        void *th = NULL;
+                        if (((HRESULT (WINAPI *)(void *, void **))(*(void ***)ss)[9])(ss, &th) == S_OK && th) {
+                            ((HRESULT (WINAPI *)(void *, void *))(*(void ***)th)[6])(th, mt);
+                            ((ULONG (WINAPI *)(void *))(*(void ***)th)[2])(th);
+                        }
+                    }
+
+                    MockMediaSrc src;
+                    memset(&src, 0, sizeof(src));
+                    src.vtbl = kMockMediaSrcVtbl;
+                    src.refs = 1;
+                    src.q = eq;
+                    src.qi_all_on_stack = 1;
+                    src.start_fmt_on_stack = 1;
+                    src.start_ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+
+                    void **snvt = *(void ***)snode;
+                    void **onvt = *(void ***)onode;
+                    void **tvt = *(void ***)topo;
+                    void **svt = *(void ***)sess;
+                    ((HRESULT (WINAPI *)(void *, const GUID *, void *))snvt[27])(snode, &G_MF_TOPONODE_SOURCE, &src);
+                    ((HRESULT (WINAPI *)(void *, const GUID *, void *))snvt[27])(snode, &G_MF_TOPONODE_PRESENTATION_DESCRIPTOR, pd);
+                    ((HRESULT (WINAPI *)(void *, const GUID *, void *))snvt[27])(snode, &G_MF_TOPONODE_STREAM_DESCRIPTOR, sd);
+                    ((HRESULT (WINAPI *)(void *, void *))onvt[33])(onode, ss); /* SetObject */
+                    ((HRESULT (WINAPI *)(void *, void *))tvt[34])(topo, snode); /* AddNode */
+                    ((HRESULT (WINAPI *)(void *, void *))tvt[34])(topo, onode); /* AddNode */
+                    ((HRESULT (WINAPI *)(void *, DWORD, void *, DWORD))snvt[40])(snode, 0, onode, 0); /* ConnectOutput */
+
+                    hr = ((HRESULT (WINAPI *)(void *, DWORD, void *))svt[7])(sess, 4 /* NORESOLUTION */, topo);
+                    CHECK(hr == S_OK, "Session::SetTopology hr=0x%08lx", (unsigned long)hr);
+                    /* Wait for MESessionTopologySet so topology is attached before Start */
+                    void *ev = NULL;
+                    if (((HRESULT (WINAPI *)(void *, DWORD, void **))svt[3])(sess, 0, &ev) == S_OK && ev)
+                        ((ULONG (WINAPI *)(void *))(*(void ***)ev)[2])(ev);
+
+                    PROPVARIANT pv;
+                    PropVariantInit(&pv);
+                    hr = ((HRESULT (WINAPI *)(void *, const GUID *, const PROPVARIANT *))svt[9])(sess, &G_GUID_NULL, &pv);
+                    CHECK(hr == S_OK, "Session::Start hr=0x%08lx", (unsigned long)hr);
+                    CHECK(WaitForSingleObject(src.start_ev, 3000) == WAIT_OBJECT_0, "MockMediaSrc::Start invoked");
+                    CHECK(src.qi_calls >= 1 && src.qi_all_on_stack,
+                          "mfsession GetUnknown QI(IID_IMFMediaSource) on stack (calls=%d ok=%d)",
+                          src.qi_calls, src.qi_all_on_stack);
+                    CHECK(src.start_calls >= 1 && src.start_fmt_on_stack,
+                          "mfsession Start(&null_fmt) GUID on stack (calls=%d ok=%d)",
+                          src.start_calls, src.start_fmt_on_stack);
+
+                    ((HRESULT (WINAPI *)(void *))svt[13])(sess); /* Shutdown */
+                    ((HRESULT (WINAPI *)(void *))(*(void ***)eq)[9])(eq); /* Queue Shutdown */
+                    CloseHandle(src.start_ev);
+                }
+            }
+            if (onode) ((ULONG (WINAPI *)(void *))(*(void ***)onode)[2])(onode);
+            if (snode) ((ULONG (WINAPI *)(void *))(*(void ***)snode)[2])(snode);
+            if (topo) ((ULONG (WINAPI *)(void *))(*(void ***)topo)[2])(topo);
+            if (sess) ((ULONG (WINAPI *)(void *))(*(void ***)sess)[2])(sess);
+            if (ss) ((ULONG (WINAPI *)(void *))(*(void ***)ss)[2])(ss);
+            if (sink) { ((HRESULT (WINAPI *)(void *))(*(void ***)sink)[11])(sink); ((ULONG (WINAPI *)(void *))(*(void ***)sink)[2])(sink); }
+            if (pd) ((ULONG (WINAPI *)(void *))(*(void ***)pd)[2])(pd);
+            if (sd) ((ULONG (WINAPI *)(void *))(*(void ***)sd)[2])(sd);
+            if (mt) ((ULONG (WINAPI *)(void *))(*(void ***)mt)[2])(mt);
+            if (eq) ((ULONG (WINAPI *)(void *))(*(void ***)eq)[2])(eq);
+            pShutdown();
+        }
+    }
+}
+
 int main(void)
 {
     HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
@@ -967,6 +1289,7 @@ int main(void)
     test_dxva2();
     test_mfplat_mfbuffer_mfdxgi();
     test_com_dshow_mf_rest();
+    test_quartz_seeking_and_mfsession_start();
 
     CoUninitialize();
 
