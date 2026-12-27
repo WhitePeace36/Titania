@@ -249,7 +249,6 @@ sechost	ReparseServiceConfig	12	8	prototype not known, Windows by a walk
 sechost	RpcClientCapabilityCheck	4	12	prototype not known, Windows by a walk
 sechost	ScSendSynchronousPowerMessage	20	16	prototype not known, Windows by a walk
 setupapi	pSetupDiCrimsonLogDeviceInstall	28	24	import library: 24
-setupapi	pSetupGetSourceInfFilename	4	16	prototype not known, Windows by a walk
 setupapi	pSetupGetUniqueServiceName	16	12	prototype not known, Windows by a walk
 setupapi	pSetupScanFileQueue	36	24	prototype not known, Windows by a walk
 shell32	#200	4	8	ordinal: Windows has another argument than Titania knows, or fewer

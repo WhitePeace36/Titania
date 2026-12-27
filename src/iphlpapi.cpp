@@ -20,9 +20,15 @@
 #include "util/completing.h"
 #include "util/io_threads.h"
 #include "util/known_wait.h"
+#include "util/clock_sync.h"
 #include "util/k32_alloc.h"
 #include <climits>
+#include <fcntl.h>
+#include <linux/ethtool.h>
+#include <linux/ptp_clock.h>
+#include <linux/sockios.h>
 #include <memory>
+#include <sys/ioctl.h>
 #include <linux/futex.h>
 #include <sys/syscall.h>
 
@@ -2787,7 +2793,8 @@ static WINAPI DWORD tt_AllocateAndGetUdpTableFromStack(void **t, BOOL order, HAN
 { return alloc_from_heap(t, heap, flags, [&](void *b, DWORD *s) { return tt_GetUdpTable(b, s, order); }); }
 static WINAPI DWORD tt_AllocateAndGetTcpExTableFromStack(void **t, BOOL order, HANDLE heap, DWORD flags, DWORD family)
 {
-    if (family == WS_AF_INET6) return ERR_NOT_SUPPORTED;
+    if (!t || !tt_mem_writable(t, sizeof *t)) return ERR_INVALID_PARAMETER;
+    if (family != AF_INET && family != WS_AF_INET6) return ERR_INVALID_PARAMETER;
     return alloc_from_heap(t, heap, flags, [&](void *b, DWORD *s) { return tt_GetExtendedTcpTable(b, s, order, family, 5 /* TCP_TABLE_OWNER_PID_ALL */, 0); });
 }
 
@@ -5466,11 +5473,73 @@ static WINAPI DWORD tt_GetInterfaceActiveTimestampCapabilities(const uint64_t *l
 static WINAPI DWORD tt_GetInterfaceCurrentTimestampCapabilities(const uint64_t *luid, void *caps) { return fill_ts_caps(luid, caps); }
 static WINAPI DWORD tt_GetInterfaceHardwareTimestampCapabilities(const uint64_t *luid, void *caps) { return fill_ts_caps(luid, caps); }
 static WINAPI DWORD tt_GetInterfaceSupportedTimestampCapabilities(const uint64_t *luid, void *caps) { return fill_ts_caps(luid, caps); }
+struct InterfaceHwCrossTimestamp_ {
+    alignas(8) uint64_t SystemTimestamp1;
+    alignas(8) uint64_t HardwareClockTimestamp;
+    alignas(8) uint64_t SystemTimestamp2;
+};
+static_assert(sizeof(InterfaceHwCrossTimestamp_) == 24, "INTERFACE_HARDWARE_CROSSTIMESTAMP layout");
+
 static WINAPI DWORD tt_CaptureInterfaceHardwareCrossTimestamp(const uint64_t *luid, void *xts)
 {
-    if (!luid || !tt_mem_readable(luid, sizeof *luid) || !xts || !tt_mem_writable(xts, 24))
+    if (!luid || !tt_mem_readable(luid, sizeof *luid) || !xts || !tt_mem_writable(xts, sizeof(InterfaceHwCrossTimestamp_)))
         return ERR_INVALID_PARAMETER;
-    return ERR_NOT_SUPPORTED;
+    uint64_t lv = 0;
+    memcpy(&lv, luid, sizeof lv);
+    std::vector<ifc> list = interfaces();
+    const ifc *nic = nullptr;
+    if (!find_if(list, lv, 0, &nic) || !nic) return ERR_FILE_NOT_FOUND;
+    int s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (s < 0) return ERR_NOT_SUPPORTED;
+    struct ethtool_ts_info tsi = {};
+    tsi.cmd = ETHTOOL_GET_TS_INFO;
+    struct ifreq ifr = {};
+    snprintf(ifr.ifr_name, sizeof ifr.ifr_name, "%s", nic->name.c_str());
+    ifr.ifr_data = (char *)&tsi;
+    int rc;
+    do rc = ioctl(s, SIOCETHTOOL, &ifr); while (rc < 0 && errno == EINTR);
+    close(s);
+    if (rc < 0 || tsi.phc_index < 0) return ERR_NOT_SUPPORTED;
+    char dev[64];
+    snprintf(dev, sizeof dev, "/dev/ptp%d", tsi.phc_index);
+    int pfd;
+    do pfd = open(dev, O_RDONLY | O_CLOEXEC); while (pfd < 0 && errno == EINTR);
+    if (pfd < 0) return ERR_NOT_SUPPORTED;
+    InterfaceHwCrossTimestamp_ out = {};
+    bool ok = false;
+#ifdef PTP_SYS_OFFSET_PRECISE
+    {
+        struct ptp_sys_offset_precise po = {};
+        int pr;
+        do pr = ioctl(pfd, PTP_SYS_OFFSET_PRECISE, &po); while (pr < 0 && errno == EINTR);
+        if (pr == 0) {
+            uint64_t sys_mono_100ns = (uint64_t)po.sys_monoraw.sec * 10000000ull + (uint64_t)po.sys_monoraw.nsec / 100ull;
+            uint64_t dev_ns = (uint64_t)po.device.sec * 1000000000ull + (uint64_t)po.device.nsec;
+            out.SystemTimestamp1 = sys_mono_100ns;
+            out.HardwareClockTimestamp = dev_ns;
+            out.SystemTimestamp2 = sys_mono_100ns;
+            ok = true;
+        }
+    }
+#endif
+    if (!ok) {
+        /* Fallback: bracket PHC clock_gettime with QPC reads */
+        clockid_t clkid = (clockid_t)((~(unsigned int)pfd << 3) | 3u);
+        struct timespec pts = {};
+        uint64_t q1 = tt_qpc_fast_100ns();
+        int gr = clock_gettime(clkid, &pts);
+        uint64_t q2 = tt_qpc_fast_100ns();
+        if (gr == 0) {
+            out.SystemTimestamp1 = q1;
+            out.HardwareClockTimestamp = (uint64_t)pts.tv_sec * 1000000000ull + (uint64_t)pts.tv_nsec;
+            out.SystemTimestamp2 = q2 >= q1 ? q2 : q1;
+            ok = true;
+        }
+    }
+    close(pfd);
+    if (!ok) return ERR_NOT_SUPPORTED;
+    if (!tt_poke_copy(xts, &out, sizeof out)) return ERR_INVALID_PARAMETER;
+    return NO_ERROR_;
 }
 static WINAPI DWORD tt_RegisterInterfaceTimestampConfigChange(void (WINAPI *cb)(void *), void *ctx, HANDLE *nh)
 {

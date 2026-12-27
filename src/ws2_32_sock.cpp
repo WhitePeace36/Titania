@@ -10,12 +10,130 @@
 #include "util/runtime_exe.h"
 #include <linux/icmp.h>
 #include <linux/sockios.h>
+#include <netinet/tcp.h>
 #include <spawn.h>
 #include <sys/mman.h>
 #include <netinet/icmp6.h>
+#include <atomic>
+#include <deque>
 #include <memory>
 #include <new>
 #include <sys/un.h>
+#include <unordered_map>
+
+#ifndef SO_MAX_PACING_RATE
+#define SO_MAX_PACING_RATE 47
+#endif
+
+/* Dynamic per-listening-socket overflow queue for WSAAccept CF_DEFER connections.
+ * tt_sock::deferred_fd keeps the FIFO head so ws2_32.cpp / ws2_32_afd.cpp / ws2_32_ext.cpp
+ * continue observing s->deferred_fd >= 0 without header/TU changes; additional concurrent
+ * deferred connections queue here keyed by tt_sock::serial (no artificial cap, ABA-free). */
+namespace {
+pthread_mutex_t g_deferred_mu = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_map<uint64_t, std::deque<int>> g_deferred_q;
+std::atomic<size_t> g_deferred_overflow{ 0 };
+
+void deferred_push(tt_sock *s, int fd)
+{
+    tt::ScopedLock lk(g_deferred_mu);
+    int expected = -1;
+    if (__atomic_compare_exchange_n(&s->deferred_fd, &expected, fd, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+        return;
+    g_deferred_q[s->serial].push_back(fd);
+    g_deferred_overflow.fetch_add(1, std::memory_order_release);
+}
+
+int deferred_pop(tt_sock *s)
+{
+    if (__builtin_expect(__atomic_load_n(&s->deferred_fd, __ATOMIC_ACQUIRE) < 0 &&
+                         g_deferred_overflow.load(std::memory_order_acquire) == 0, 1))
+        return -1;
+    tt::ScopedLock lk(g_deferred_mu);
+    int fd = __atomic_exchange_n(&s->deferred_fd, -1, __ATOMIC_ACQ_REL);
+    auto it = g_deferred_q.find(s->serial);
+    if (it != g_deferred_q.end()) {
+        std::deque<int> &dq = it->second;
+        if (fd < 0 && !dq.empty()) {
+            fd = dq.front();
+            dq.pop_front();
+            g_deferred_overflow.fetch_sub(1, std::memory_order_release);
+        }
+        if (!dq.empty()) {
+            int next = dq.front();
+            int expected = -1;
+            if (__atomic_compare_exchange_n(&s->deferred_fd, &expected, next, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                dq.pop_front();
+                g_deferred_overflow.fetch_sub(1, std::memory_order_release);
+            }
+        }
+        if (dq.empty()) g_deferred_q.erase(it);
+    }
+    return fd;
+}
+
+bool deferred_has_any(tt_sock *s)
+{
+    if (__atomic_load_n(&s->deferred_fd, __ATOMIC_ACQUIRE) >= 0) return true;
+    if (__builtin_expect(g_deferred_overflow.load(std::memory_order_acquire) == 0, 1)) return false;
+    tt::ScopedLock lk(g_deferred_mu);
+    auto it = g_deferred_q.find(s->serial);
+    return it != g_deferred_q.end() && !it->second.empty();
+}
+
+void deferred_close_all(tt_sock *s)
+{
+    int head_fd = -1;
+    std::deque<int> victim;
+    {
+        tt::ScopedLock lk(g_deferred_mu);
+        head_fd = __atomic_exchange_n(&s->deferred_fd, -1, __ATOMIC_ACQ_REL);
+        auto it = g_deferred_q.find(s->serial);
+        if (it != g_deferred_q.end()) {
+            victim = std::move(it->second);
+            g_deferred_overflow.fetch_sub(victim.size(), std::memory_order_release);
+            g_deferred_q.erase(it);
+        }
+    }
+    if (head_fd >= 0) close(head_fd);
+    for (int fd : victim) if (fd >= 0) close(fd);
+}
+} // namespace
+
+/* qwave.cpp helper: set/restore SO_MAX_PACING_RATE and query TCP_INFO RTT & pacing rate */
+int tt_sock_qos_info(SOCKET h, uint64_t want, uint64_t *pacing_bps, bool set_pacing,
+                     uint32_t *rtt_us, uint64_t *tcp_pacing_bps)
+{
+    sref r;
+    if (!r.get(h)) return wsa_error;
+    if (want && r.s->serial != want) return WSAENOTSOCK;
+    if (set_pacing && pacing_bps) {
+        uint64_t bps = *pacing_bps;
+        uint32_t rate_bytes = ~0u; /* Linux unlimited */
+        if (bps > 0) {
+            uint64_t bytes_s = (bps + 7u) / 8u;
+            if (bytes_s == 0) bytes_s = 1;
+            rate_bytes = bytes_s >= (uint64_t)(~0u - 1u) ? (~0u - 1u) : (uint32_t)bytes_s;
+        }
+        (void)setsockopt(r.fd, SOL_SOCKET, SO_MAX_PACING_RATE, &rate_bytes, sizeof rate_bytes);
+    }
+    if (rtt_us) *rtt_us = 0;
+    if (tcp_pacing_bps) *tcp_pacing_bps = 0;
+    if ((rtt_us || tcp_pacing_bps) && r.s->type == SOCK_STREAM) {
+        struct tcp_info ti = {};
+        socklen_t tl = sizeof ti;
+        if (getsockopt(r.fd, IPPROTO_TCP, TCP_INFO, &ti, &tl) == 0 && tl >= offsetof(struct tcp_info, tcpi_rtt) + sizeof(ti.tcpi_rtt)) {
+            if (rtt_us) *rtt_us = ti.tcpi_rtt;
+#if defined(__linux__)
+            if (tcp_pacing_bps && tl >= offsetof(struct tcp_info, tcpi_pacing_rate) + sizeof(ti.tcpi_pacing_rate)) {
+                uint64_t pr = ti.tcpi_pacing_rate;
+                if (pr && pr != ~0ull) *tcp_pacing_bps = pr > (~0ull / 8u) ? ~0ull : pr * 8u;
+            }
+#endif
+        }
+    }
+    return 0;
+}
 
 /* ---- the BSD-style API */
 
@@ -688,8 +806,8 @@ static void sock_teardown(tt_object *o)
     if (tail_fd >= 0) snd_rest_start({ tail_fd, tail_buf, tail_len, tail_off, tail_linger, 0, 0, false });
     else free(tail_buf);
     if (close_hwnd) post_msg(close_hwnd, close_msg, (WPARAM)close_wp, (LPARAM)WS_FD_CLOSE);
-    /* a connection WSAAccept deferred goes with the listener, not with the last reference to it */
-    if (int dfd = __atomic_exchange_n(&s->deferred_fd, -1, __ATOMIC_ACQ_REL); dfd >= 0) close(dfd);
+    /* connections WSAAccept deferred go with the listener, not with the last reference to it */
+    deferred_close_all(s);
     if (fin) {
         /* Win11 afd.sys aborts pending connected-TCP recv/send/xmit on closesocket with
          * STATUS_CONNECTION_ABORTED (0xC0000241 -> ERROR_CONNECTION_ABORTED 1236), while
@@ -1050,10 +1168,10 @@ static WINAPI SOCKET accept_common(SOCKET h, void *a, int *len, accept_cond_t co
     if (cond && !tt_code_callable((const void *)cond)) { set_wsa(WSAEFAULT); return INVALID_SOCKET; }
     sockaddr_storage ss; socklen_t n;
     int fd = -1;
-    if (__builtin_expect(__atomic_load_n(&r.s->deferred_fd, __ATOMIC_RELAXED) >= 0, 0)) {   /* a deferred connection is still the first in line */
-        fd = __atomic_exchange_n(&r.s->deferred_fd, -1, __ATOMIC_ACQ_REL);
+    while ((fd = deferred_pop(r.s)) >= 0) {   /* deferred connections stay first in FIFO order */
         n = sizeof ss;
-        if (fd >= 0 && getpeername(fd, (sockaddr *)&ss, &n)) { close(fd); fd = -1; }   /* it went away meanwhile: the next one */
+        if (!getpeername(fd, (sockaddr *)&ss, &n)) break;
+        close(fd); fd = -1;   /* it went away meanwhile: try the next deferred one */
     }
     while (fd < 0) {
         n = sizeof ss;
@@ -1073,16 +1191,16 @@ static WINAPI SOCKET accept_common(SOCKET h, void *a, int *len, accept_cond_t co
         if (!tt_code_callable((const void *)cond)) { close(fd); set_wsa(WSAEFAULT); return INVALID_SOCKET; }
         int verdict = accept_condition(cond, data, fd, &ss, n);
         if (verdict == 2 /* CF_DEFER */) {
-            /* On Windows the connection stays in the listen queue; here it is parked in one slot that accept,
-             * WSAAccept and AcceptEx take first, that makes the listener readable (select, WSAPoll) and that
-             * FD_ACCEPT is reported for again.
-             * shortcut: one slot, two threads deferring at once close the older connection (Windows keeps both);
-             * a queue when a program defers more than one connection at a time */
-            int old = __atomic_exchange_n(&r.s->deferred_fd, fd, __ATOMIC_ACQ_REL);
-            if (old >= 0) close(old);
+            /* On Windows the connection stays in the listen queue; park it in the listener's
+             * deferred queue (head in deferred_fd, overflow in g_deferred_q) so concurrent
+             * deferred accepts are never dropped and select/WSAPoll/FD_ACCEPT stay readable. */
+            deferred_push(r.s, fd);
+            bool closed_now = false;
             pthread_mutex_lock(&r.s->m);
-            post_events(r.s, WS_FD_ACCEPT);   /* (enabled again by the reenable above) */
+            closed_now = r.s->closed;
+            if (!closed_now) post_events(r.s, WS_FD_ACCEPT);   /* (enabled again by the reenable above) */
             pthread_mutex_unlock(&r.s->m);
+            if (closed_now) deferred_close_all(r.s);
             set_wsa(WSATRY_AGAIN);
             return INVALID_SOCKET;
         }
@@ -2471,7 +2589,7 @@ static int poll_sockets(pollfd *p, sref *refs, size_t n, int64_t timeout_ns, boo
        not readable while recv failed) */
     /* likewise a connection a WSAAccept condition deferred: still in the listen queue on Windows */
     auto pending_in = [](tt_sock *s) {
-        return (is_udp(s) && udp_readable_pending(s)) || __atomic_load_n(&s->deferred_fd, __ATOMIC_RELAXED) >= 0 ||
+        return (is_udp(s) && udp_readable_pending(s)) || deferred_has_any(s) ||
                (s->type == SOCK_STREAM && __atomic_load_n(&s->oob_inline, __ATOMIC_ACQUIRE) && __atomic_load_n(&s->oob_q_len, __ATOMIC_ACQUIRE) > 0);
     };
     auto pending_pri = [](tt_sock *s) {

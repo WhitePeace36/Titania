@@ -30,6 +30,7 @@
 #include <netdb.h>
 #include <deque>
 #include <errno.h>
+#include <fcntl.h>
 #include <memory>
 #include <new>
 #include <poll.h>
@@ -1398,6 +1399,12 @@ static WINAPI LONG tt_DnsQueryEx(DNS_QUERY_REQUEST_ *req, DNS_QUERY_RESULT_ *res
     if (rq.pDnsServerList && !extract_dns_addr_servers(rq.pDnsServerList, servers)) return ERROR_INVALID_PARAMETER;
     std::u16string wname((const char16_t *)rq.QueryName, wn);
     res->QueryStatus = 0; res->QueryOptions = rq.QueryOptions; res->pQueryRecords = nullptr; res->Reserved = nullptr;
+    /* Win11 26100 (S138-OPEN-4): empty QueryName with DNS_QUERY_NO_WIRE_QUERY succeeds with 0 records. */
+    if (wn == 0 && (rq.QueryOptions & DNS_QUERY_NO_WIRE_QUERY_)) {
+        if (!rq.pQueryCompletionCallback) return 0;
+        if (cancel) memset(cancel, 0, sizeof *cancel);
+        return 0;
+    }
     std::string name = tt::U8((const WCHAR *)wname.c_str()).c_str();
     DWORD opts = (DWORD)rq.QueryOptions;
     if (!rq.pQueryCompletionCallback) {
@@ -7051,17 +7058,510 @@ static WINAPI void tt_Dns_SetRecordsTtl(DNS_RECORD_ *list, DWORD ttl)
 }
 
 /* 2. QueryEx A/W/UTF8, QueryRaw, DDR, Cache, Validation, Resolver (26) */
-static WINAPI LONG tt_DnsQueryExW(void *req) { (void)req; return ERROR_INVALID_PARAMETER; }
-static WINAPI LONG tt_DnsQueryExA(void *req) { (void)req; return ERROR_INVALID_PARAMETER; }
-static WINAPI LONG tt_DnsQueryExUTF8(void *req) { (void)req; return ERROR_INVALID_PARAMETER; }
+namespace {
+struct DNS_QUERY_INFO_ {
+    const void *pName;
+    WORD wType;
+    WORD wPad;
+    DWORD Flags;
+    DWORD Status;
+    DNS_RECORD_ *pAnswerRecords;
+    DNS_RECORD_ *pAliasRecords;
+    DNS_RECORD_ *pAdditionalRecords;
+    DNS_RECORD_ *pAuthorityRecords;
+    void *pServerList;
+};
+
+struct DNS_CUSTOM_SERVER_ {
+    DWORD dwServerType;
+    alignas(8) ULONG64 ullFlags;
+    void *pwszTemplate;
+    alignas(4) BYTE MaxSa[32];
+};
+struct DNS_QUERY_RAW_RESULT_ {
+    ULONG version;
+    LONG queryStatus;
+    alignas(8) ULONG64 queryOptions;
+    alignas(8) ULONG64 queryRawOptions;
+    alignas(8) ULONG64 responseFlags;
+    ULONG queryRawResponseSize;
+    BYTE *queryRawResponse;
+    DNS_RECORD_ *queryRecords;
+    ULONG protocol;
+    alignas(4) BYTE maxSa[32];
+};
+typedef void (WINAPI *dns_raw_cb_t)(void *ctx, DNS_QUERY_RAW_RESULT_ *res);
+struct DNS_QUERY_RAW_REQUEST_ {
+    ULONG version;
+    ULONG resultsVersion;
+    ULONG dnsQueryRawSize;
+    BYTE *dnsQueryRaw;
+    WCHAR *dnsQueryName;
+    USHORT dnsQueryType;
+    alignas(8) ULONG64 queryOptions;
+    ULONG interfaceIndex;
+    dns_raw_cb_t queryCompletionCallback;
+    void *queryContext;
+    alignas(8) ULONG64 queryRawOptions;
+    ULONG customServersSize;
+    DNS_CUSTOM_SERVER_ *customServers;
+    ULONG protocol;
+    alignas(4) BYTE maxSa[32];
+};
+static_assert(sizeof(DNS_CUSTOM_SERVER_) == 56, "DNS_CUSTOM_SERVER layout");
+#ifdef __x86_64__
+static_assert(sizeof(DNS_QUERY_RAW_RESULT_) == 96, "DNS_QUERY_RAW_RESULT x64 layout");
+static_assert(sizeof(DNS_QUERY_RAW_REQUEST_) == 136, "DNS_QUERY_RAW_REQUEST x64 layout");
+#else
+static_assert(sizeof(DNS_QUERY_RAW_RESULT_) == 80, "DNS_QUERY_RAW_RESULT x86 layout");
+static_assert(sizeof(DNS_QUERY_RAW_REQUEST_) == 104, "DNS_QUERY_RAW_REQUEST x86 layout");
+#endif
+
+struct dns_raw_job {
+    uint64_t id = 0;
+    std::vector<BYTE> wire_q;
+    std::vector<sockaddr_storage> servers;
+    ULONG results_ver = 1;
+    ULONG64 qopts = 0;
+    ULONG64 qraw_opts = 0;
+    ULONG req_proto = 0;
+    dns_raw_cb_t cb = nullptr;
+    void *ctx = nullptr;
+    std::atomic<int> state{ 0 };
+    std::atomic<int> refs{ 2 };
+};
+pthread_mutex_t g_raw_mu = PTHREAD_MUTEX_INITIALIZER;
+std::vector<dns_raw_job *> g_raw_jobs;
+std::unordered_set<void *> g_raw_results;
+uint64_t g_raw_next_id = 1;
+constexpr uint32_t RAW_CANCEL_MAGIC = 0x52415751u; /* "QWAR" */
+
+void raw_job_release(dns_raw_job *j) { if (j && --j->refs == 0) delete j; }
+void raw_job_release_undo(void *p) { raw_job_release((dns_raw_job *)p); }
+void raw_job_unlist(dns_raw_job *j)
+{
+    tt::ScopedLock lk(g_raw_mu);
+    for (size_t i = 0; i < g_raw_jobs.size(); i++) {
+        if (g_raw_jobs[i] == j) {
+            g_raw_jobs.erase(g_raw_jobs.begin() + (long)i);
+            lk.unlock();
+            raw_job_release(j);
+            return;
+        }
+    }
+}
+
+bool dns_sockaddr_from_win(const void *sa, sockaddr_storage &out, socklen_t &out_len, WORD def_port = 53)
+{
+    if (!sa || !tt_mem_readable(sa, sizeof(WORD))) return false;
+    WORD fam = 0;
+    memcpy(&fam, sa, sizeof fam);
+    memset(&out, 0, sizeof out);
+    if (fam == 2 /* AF_INET */ && tt_mem_readable(sa, sizeof(sockaddr_in))) {
+        sockaddr_in a;
+        memcpy(&a, sa, sizeof a);
+        a.sin_family = AF_INET;
+        if (!a.sin_port) a.sin_port = htons(def_port);
+        memcpy(&out, &a, sizeof a);
+        out_len = sizeof a;
+        return true;
+    }
+    if (fam == 23 /* WS_AF_INET6 */ && tt_mem_readable(sa, sizeof(sockaddr_in6))) {
+        sockaddr_in6 a;
+        memcpy(&a, sa, sizeof a);
+        a.sin6_family = AF_INET6;
+        if (!a.sin6_port) a.sin6_port = htons(def_port);
+        memcpy(&out, &a, sizeof a);
+        out_len = sizeof a;
+        return true;
+    }
+    return false;
+}
+
+void dns_sockaddr_to_win(const sockaddr_storage &ss, BYTE out[32])
+{
+    memset(out, 0, 32);
+    if (ss.ss_family == AF_INET) {
+        sockaddr_in a;
+        memcpy(&a, &ss, sizeof a);
+        a.sin_family = 2;
+        memcpy(out, &a, sizeof a);
+    } else if (ss.ss_family == AF_INET6) {
+        sockaddr_in6 a;
+        memcpy(&a, &ss, sizeof a);
+        a.sin6_family = 23;
+        memcpy(out, &a, sizeof a);
+    }
+}
+
+bool dns_recv_all_timeout(int fd, BYTE *dst, size_t need, int timeout_ms)
+{
+    int64_t end = sd_now_ms() + timeout_ms;
+    size_t got = 0;
+    while (got < need) {
+        int64_t left = end - sd_now_ms();
+        if (left <= 0) return false;
+        int pr = tt_poll_fd_eintr(fd, POLLIN, (int)left);
+        if (pr <= 0) return false;
+        ssize_t n;
+        do n = recv(fd, dst + got, need - got, 0); while (n < 0 && errno == EINTR);
+        if (n <= 0) return false;
+        got += (size_t)n;
+    }
+    return true;
+}
+
+bool dns_send_all_timeout(int fd, const BYTE *src, size_t len, int timeout_ms)
+{
+    int64_t end = sd_now_ms() + timeout_ms;
+    size_t sent = 0;
+    while (sent < len) {
+        int64_t left = end - sd_now_ms();
+        if (left <= 0) return false;
+        int pr = tt_poll_fd_eintr(fd, POLLOUT, (int)left);
+        if (pr <= 0) return false;
+        ssize_t n;
+        do n = send(fd, src + sent, len - sent, MSG_NOSIGNAL); while (n < 0 && errno == EINTR);
+        if (n <= 0) return false;
+        sent += (size_t)n;
+    }
+    return true;
+}
+
+DWORD dns_wire_tcp_one(const sockaddr_storage &ss, const BYTE *q, size_t qlen, std::vector<BYTE> &reply, int timeout_ms)
+{
+    if (qlen < 12 || qlen > 65535) return ERROR_INVALID_PARAMETER;
+    socklen_t sl = ss.ss_family == AF_INET6 ? sizeof(sockaddr_in6) : sizeof(sockaddr_in);
+    int fd = socket(ss.ss_family, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (fd < 0) return ERROR_TIMEOUT_;
+    int cr = connect(fd, (const sockaddr *)&ss, sl);
+    if (cr < 0 && errno != EINPROGRESS) { close(fd); return ERROR_TIMEOUT_; }
+    if (cr < 0) {
+        int pr = tt_poll_fd_eintr(fd, POLLOUT, timeout_ms);
+        if (pr <= 0) { close(fd); return ERROR_TIMEOUT_; }
+        int soerr = 0; socklen_t sel = sizeof soerr;
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &sel) < 0 || soerr != 0) { close(fd); return ERROR_TIMEOUT_; }
+    }
+    BYTE len_hdr[2] = { (BYTE)(qlen >> 8), (BYTE)(qlen & 0xFF) };
+    if (!dns_send_all_timeout(fd, len_hdr, 2, timeout_ms) || !dns_send_all_timeout(fd, q, qlen, timeout_ms)) {
+        close(fd); return ERROR_TIMEOUT_;
+    }
+    BYTE rhdr[2] = {};
+    if (!dns_recv_all_timeout(fd, rhdr, 2, timeout_ms)) { close(fd); return ERROR_TIMEOUT_; }
+    WORD rlen = (WORD)((rhdr[0] << 8) | rhdr[1]);
+    if (rlen < 12) { close(fd); return DNS_ERROR_BAD_PACKET_; }
+    reply.resize(rlen);
+    if (!dns_recv_all_timeout(fd, reply.data(), rlen, timeout_ms)) { reply.clear(); close(fd); return ERROR_TIMEOUT_; }
+    close(fd);
+    return 0;
+}
+
+DWORD dns_wire_udp_one(const sockaddr_storage &ss, const BYTE *q, size_t qlen, std::vector<BYTE> &reply, bool &truncated, int timeout_ms)
+{
+    truncated = false;
+    if (qlen < 12 || qlen > 65535) return ERROR_INVALID_PARAMETER;
+    socklen_t sl = ss.ss_family == AF_INET6 ? sizeof(sockaddr_in6) : sizeof(sockaddr_in);
+    int fd = socket(ss.ss_family, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (fd < 0) return ERROR_TIMEOUT_;
+    if (connect(fd, (const sockaddr *)&ss, sl) < 0) { close(fd); return ERROR_TIMEOUT_; }
+    WORD xid = 0;
+    memcpy(&xid, q, 2);
+    ssize_t sn;
+    do sn = send(fd, q, qlen, MSG_NOSIGNAL); while (sn < 0 && errno == EINTR);
+    if (sn < 0) { close(fd); return ERROR_TIMEOUT_; }
+    std::vector<BYTE> buf(4096);
+    int64_t end = sd_now_ms() + timeout_ms;
+    DWORD st = ERROR_TIMEOUT_;
+    while (true) {
+        int64_t left = end - sd_now_ms();
+        if (left <= 0) break;
+        int pr = tt_poll_fd_eintr(fd, POLLIN, (int)left);
+        if (pr <= 0) break;
+        ssize_t rn;
+        do rn = recv(fd, buf.data(), buf.size(), 0); while (rn < 0 && errno == EINTR);
+        if (rn < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
+            break;
+        }
+        if ((size_t)rn < 12) continue;
+        WORD rxid = 0;
+        memcpy(&rxid, buf.data(), 2);
+        if (rxid != xid || !(buf[2] & 0x80)) continue;
+        truncated = (buf[2] & 0x02) != 0;
+        reply.assign(buf.begin(), buf.begin() + rn);
+        st = 0;
+        break;
+    }
+    close(fd);
+    return st;
+}
+
+void dns_default_servers(std::vector<sockaddr_storage> &out)
+{
+    struct __res_state st = {};
+    if (res_ninit(&st) != 0) return;
+    if (has_test_dns_server()) test_server(&st);
+    for (int i = 0; i < st.nscount && i < MAXNS; i++) {
+        sockaddr_storage ss = {};
+        if (st.nsaddr_list[i].sin_family == AF_INET) {
+            memcpy(&ss, &st.nsaddr_list[i], sizeof(sockaddr_in));
+            out.push_back(ss);
+        }
+#ifdef _EXT
+        else if (st._u._ext.nsaddrs[i] && st._u._ext.nsaddrs[i]->sin6_family == AF_INET6) {
+            memcpy(&ss, st._u._ext.nsaddrs[i], sizeof(sockaddr_in6));
+            out.push_back(ss);
+        }
+#endif
+    }
+    res_nclose(&st);
+}
+
+void raw_deliver(dns_raw_job *j, LONG status, const std::vector<BYTE> &reply, ULONG proto, const sockaddr_storage *src)
+{
+    auto *res = (DNS_QUERY_RAW_RESULT_ *)tt_DnsApiAllocZero(sizeof(DNS_QUERY_RAW_RESULT_));
+    if (res) {
+        res->version = j->results_ver;
+        res->queryStatus = status;
+        res->queryOptions = j->qopts;
+        res->queryRawOptions = j->qraw_opts;
+        res->protocol = proto;
+        if (src) dns_sockaddr_to_win(*src, res->maxSa);
+        if (!reply.empty()) {
+            BYTE *raw_copy = (BYTE *)tt_DnsApiAllocZero((DWORD)reply.size());
+            if (raw_copy) {
+                memcpy(raw_copy, reply.data(), reply.size());
+                res->queryRawResponse = raw_copy;
+                res->queryRawResponseSize = (ULONG)reply.size();
+            }
+            DNS_RECORD_ *recs = nullptr;
+            if (parse_answer(reply.data(), reply.size(), CS_UNICODE, &recs) == 0)
+                res->queryRecords = recs;
+        }
+        tt::ScopedLock lk(g_raw_mu);
+        g_raw_results.insert(res);
+    }
+    if (j->cb && tt_code_callable((const void *)j->cb)) {
+        tt::AppCall app;
+        j->cb(j->ctx, res);
+    }
+}
+
+WINAPI DWORD raw_job_thread(void *p)
+{
+    dns_raw_job *j = (dns_raw_job *)p;
+    tt::UnwindUndo rel_undo(j, raw_job_release_undo);
+    std::vector<BYTE> reply;
+    sockaddr_storage used_srv = {};
+    bool have_srv = false;
+    ULONG used_proto = (j->req_proto == 2 || (j->qopts & DNS_QUERY_USE_TCP_ONLY_)) ? 2u : 1u;
+    DWORD st = ERROR_TIMEOUT_;
+    bool force_tcp = (used_proto == 2u);
+    for (const sockaddr_storage &ss : j->servers) {
+        if (j->state.load(std::memory_order_acquire) != 0) { st = 1223 /* ERROR_CANCELLED */; break; }
+        if (force_tcp) {
+            st = dns_wire_tcp_one(ss, j->wire_q.data(), j->wire_q.size(), reply, 2000);
+            used_proto = 2u;
+        } else {
+            bool trunc = false;
+            st = dns_wire_udp_one(ss, j->wire_q.data(), j->wire_q.size(), reply, trunc, 2000);
+            used_proto = 1u;
+            if (st == 0 && trunc) {
+                std::vector<BYTE> tcp_rep;
+                if (dns_wire_tcp_one(ss, j->wire_q.data(), j->wire_q.size(), tcp_rep, 2000) == 0) {
+                    reply = std::move(tcp_rep);
+                    used_proto = 2u;
+                }
+            }
+        }
+        if (st == 0) { used_srv = ss; have_srv = true; break; }
+    }
+    if (st == 0 && reply.size() >= 12) {
+        int rc = reply[3] & 0x0F;
+        if (rc != 0) st = rcode_error(rc);
+    }
+    raw_job_unlist(j);
+    int run = 0;
+    if (j->state.compare_exchange_strong(run, 1))
+        raw_deliver(j, (LONG)st, reply, used_proto, have_srv ? &used_srv : nullptr);
+    rel_undo.end();
+    raw_job_release(j);
+    return 0;
+}
+
+WINAPI DWORD raw_job_cancelled(void *p)
+{
+    dns_raw_job *j = (dns_raw_job *)p;
+    tt::UnwindUndo rel_undo(j, raw_job_release_undo);
+    std::vector<BYTE> empty;
+    raw_deliver(j, 1223 /* ERROR_CANCELLED */, empty, 0, nullptr);
+    rel_undo.end();
+    raw_job_release(j);
+    return 0;
+}
+
+LONG query_ex1_impl(void *req, int cs)
+{
+    if (!req || !tt_mem_writable(req, offsetof(DNS_QUERY_INFO_, pAnswerRecords) + sizeof(void *)))
+        return ERROR_INVALID_PARAMETER;
+    DNS_QUERY_INFO_ qi = {};
+    size_t copy_sz = tt_mem_readable(req, sizeof qi) ? sizeof qi : (offsetof(DNS_QUERY_INFO_, pAnswerRecords) + sizeof(void *));
+    memcpy(&qi, req, copy_sz);
+    if (!qi.pName) return ERROR_INVALID_PARAMETER;
+    std::string name;
+    if (cs == CS_UNICODE) {
+        size_t wn = 0;
+        if (!tt_safe_cwcsnlen((const WCHAR *)qi.pName, 512, &wn)) return ERROR_INVALID_PARAMETER;
+        std::u16string w((const char16_t *)qi.pName, wn);
+        name = tt::U8((const WCHAR *)w.c_str()).c_str();
+    } else if (cs == CS_ANSI) {
+        size_t an = 0;
+        if (!tt_safe_cstrnlen((const char *)qi.pName, 512, &an)) return ERROR_INVALID_PARAMETER;
+        std::string a((const char *)qi.pName, an);
+        name = tt::AU(a.c_str()).c_str();
+    } else {
+        size_t un = 0;
+        if (!tt_safe_cstrnlen((const char *)qi.pName, 512, &un)) return ERROR_INVALID_PARAMETER;
+        name.assign((const char *)qi.pName, un);
+    }
+    std::vector<sockaddr_storage> servers;
+    if (copy_sz >= sizeof qi && qi.pServerList && !extract_ip4_servers(qi.pServerList, servers))
+        return ERROR_INVALID_PARAMETER;
+    DNS_RECORD_ *recs = nullptr;
+    DWORD st = query(name.c_str(), qi.wType, qi.Flags, cs, &recs, servers.empty() ? nullptr : &servers);
+    auto *out = (DNS_QUERY_INFO_ *)req;
+    if (!tt_poke_copy(&out->Status, &st, sizeof st) || !tt_poke_copy(&out->pAnswerRecords, &recs, sizeof recs)) {
+        free_list(recs);
+        return ERROR_INVALID_PARAMETER;
+    }
+    if (copy_sz >= sizeof qi && tt_mem_writable(req, sizeof qi)) {
+        DNS_RECORD_ *null_r = nullptr;
+        (void)tt_poke_copy(&out->pAliasRecords, &null_r, sizeof null_r);
+        (void)tt_poke_copy(&out->pAdditionalRecords, &null_r, sizeof null_r);
+        (void)tt_poke_copy(&out->pAuthorityRecords, &null_r, sizeof null_r);
+    }
+    return (LONG)st;
+}
+} // namespace
+
+static WINAPI LONG tt_DnsQueryExW(void *req) { return query_ex1_impl(req, CS_UNICODE); }
+static WINAPI LONG tt_DnsQueryExA(void *req) { return query_ex1_impl(req, CS_ANSI); }
+static WINAPI LONG tt_DnsQueryExUTF8(void *req) { return query_ex1_impl(req, CS_UTF8); }
 static WINAPI LONG tt_DnsQueryRaw(const void *req, void *cancel)
 {
-    if (!req || !tt_mem_readable(req, 16)) return ERROR_INVALID_PARAMETER;
-    if (cancel && tt_mem_writable(cancel, 32)) memset(cancel, 0, 32);
-    return ERROR_NOT_SUPPORTED;
+    if (!req || !tt_mem_readable(req, sizeof(DNS_QUERY_RAW_REQUEST_))) return ERROR_INVALID_PARAMETER;
+    if (cancel && !tt_mem_writable(cancel, 32)) return ERROR_INVALID_PARAMETER;
+    DNS_QUERY_RAW_REQUEST_ rq = {};
+    memcpy(&rq, req, sizeof rq);
+    if (rq.version != 1 || rq.resultsVersion != 1) return ERROR_INVALID_PARAMETER;
+    if (!rq.queryCompletionCallback || !tt_code_callable((const void *)rq.queryCompletionCallback))
+        return ERROR_INVALID_PARAMETER;
+    std::vector<BYTE> wire_q;
+    if (rq.dnsQueryRaw && rq.dnsQueryRawSize > 0) {
+        if (rq.dnsQueryRawSize < 12 || rq.dnsQueryRawSize > 65535 || !tt_mem_readable(rq.dnsQueryRaw, rq.dnsQueryRawSize))
+            return ERROR_INVALID_PARAMETER;
+        wire_q.resize(rq.dnsQueryRawSize);
+        if (!tt_peek_copy(wire_q.data(), rq.dnsQueryRaw, rq.dnsQueryRawSize)) return ERROR_INVALID_PARAMETER;
+    } else if (rq.dnsQueryName) {
+        size_t wn = 0;
+        if (!tt_safe_cwcsnlen(rq.dnsQueryName, 512, &wn) || !wn) return ERROR_INVALID_PARAMETER;
+        std::u16string w((const char16_t *)rq.dnsQueryName, wn);
+        std::string nm = to8((const WCHAR *)w.c_str(), CS_UNICODE);
+        BYTE qbuf[1472];
+        DWORD qlen = sizeof qbuf;
+        WORD xid = 0;
+        if (!tt_getrandom_full(&xid, sizeof xid)) xid = g_dns_xid_seq.fetch_add(1, std::memory_order_relaxed);
+        DWORD keep = tt_get_last_error();
+        BOOL ok = write_question(qbuf, &qlen, nm, rq.dnsQueryType ? rq.dnsQueryType : (WORD)T_A_, xid, TRUE);
+        tt_set_last_error(keep);
+        if (!ok) return ERROR_INVALID_PARAMETER;
+        wire_q.assign(qbuf, qbuf + qlen);
+    } else {
+        return ERROR_INVALID_PARAMETER;
+    }
+    std::vector<sockaddr_storage> servers;
+    if (rq.customServersSize > 0) {
+        size_t cbytes = 0;
+        if (!rq.customServers || !tt::checked_mul((size_t)rq.customServersSize, sizeof(DNS_CUSTOM_SERVER_), &cbytes) ||
+            !tt_mem_readable(rq.customServers, cbytes))
+            return ERROR_INVALID_PARAMETER;
+        for (ULONG i = 0; i < rq.customServersSize; i++) {
+            DNS_CUSTOM_SERVER_ cs = {};
+            if (!tt_peek_copy(&cs, &rq.customServers[i], sizeof cs)) return ERROR_INVALID_PARAMETER;
+            sockaddr_storage ss = {};
+            socklen_t sl = 0;
+            if (dns_sockaddr_from_win(cs.MaxSa, ss, sl, 53)) servers.push_back(ss);
+        }
+        if (servers.empty()) return ERROR_INVALID_PARAMETER;
+    } else {
+        dns_default_servers(servers);
+    }
+    auto *job = new (std::nothrow) dns_raw_job;
+    if (!job) return ERROR_NOT_ENOUGH_MEMORY;
+    job->wire_q = std::move(wire_q);
+    job->servers = std::move(servers);
+    job->results_ver = rq.resultsVersion;
+    job->qopts = rq.queryOptions;
+    job->qraw_opts = rq.queryRawOptions;
+    job->req_proto = rq.protocol;
+    job->cb = rq.queryCompletionCallback;
+    job->ctx = rq.queryContext;
+    {
+        tt::ScopedLock lk(g_raw_mu);
+        job->id = g_raw_next_id++;
+        g_raw_jobs.push_back(job);
+    }
+    if (cancel) {
+        memset(cancel, 0, 32);
+        memcpy(cancel, &RAW_CANCEL_MAGIC, 4);
+        memcpy((BYTE *)cancel + 8, &job->id, 8);
+    }
+    if (!spawn(raw_job_thread, job)) {
+        if (cancel) memset(cancel, 0, 32);
+        raw_job_unlist(job);
+        raw_job_release(job);
+        return ERROR_NOT_ENOUGH_MEMORY;
+    }
+    return DNS_REQUEST_PENDING_;
 }
-static WINAPI LONG tt_DnsCancelQueryRaw(void *cancel) { return (cancel && tt_mem_readable(cancel, 8)) ? 0 : ERROR_INVALID_PARAMETER; }
-static WINAPI void tt_DnsQueryRawResultFree(void *res) { tt_DnsApiFree(res); }
+static WINAPI LONG tt_DnsCancelQueryRaw(void *cancel)
+{
+    if (!cancel || !tt_mem_readable(cancel, 32)) return ERROR_INVALID_PARAMETER;
+    uint32_t magic = 0; uint64_t id = 0;
+    memcpy(&magic, cancel, 4); memcpy(&id, (const BYTE *)cancel + 8, 8);
+    if (magic != RAW_CANCEL_MAGIC) return 0;
+    dns_raw_job *job = nullptr;
+    {
+        tt::ScopedLock lk(g_raw_mu);
+        for (size_t i = 0; i < g_raw_jobs.size(); i++) {
+            if (g_raw_jobs[i]->id == id) {
+                job = g_raw_jobs[i];
+                g_raw_jobs.erase(g_raw_jobs.begin() + (long)i);
+                break;
+            }
+        }
+    }
+    if (!job) return 0;
+    int run = 0;
+    if (!job->state.compare_exchange_strong(run, 1)) { raw_job_release(job); return 0; }
+    if (!spawn(raw_job_cancelled, job)) raw_job_cancelled(job);
+    return 0;
+}
+static WINAPI void tt_DnsQueryRawResultFree(void *res)
+{
+    if (!res) return;
+    bool is_raw = false;
+    {
+        tt::ScopedLock lk(g_raw_mu);
+        is_raw = g_raw_results.erase(res) > 0;
+    }
+    if (is_raw) {
+        auto *r = (DNS_QUERY_RAW_RESULT_ *)res;
+        if (r->queryRawResponse) tt_DnsApiFree(r->queryRawResponse);
+        if (r->queryRecords) free_list(r->queryRecords);
+    }
+    tt_DnsApiFree(res);
+}
 static WINAPI DWORD tt_DnsGetDdrInfo(const void *req, void *res, void *cancel)
 {
     (void)req; (void)res;
@@ -7169,16 +7669,64 @@ static DWORD validate_server_ip4(const DWORD *ip, DWORD *status)
 }
 static WINAPI DWORD tt_DnsValidateServer_W(const DWORD *ip, const WCHAR *query, DWORD *status) { (void)query; return validate_server_ip4(ip, status); }
 static WINAPI DWORD tt_DnsValidateServer_A(const DWORD *ip, const char *query, DWORD *status) { (void)query; return validate_server_ip4(ip, status); }
-static WINAPI DWORD tt_DnsValidateServerArray_W(DWORD cnt, const DWORD *ips, const WCHAR *query)
+static DWORD validate_server_array_u8(DWORD cnt, const DWORD *ips, const std::string *query_u8)
 {
-    (void)query;
     size_t bytes = 0;
-    if (cnt && (!ips || __builtin_mul_overflow((size_t)cnt, sizeof(DWORD), &bytes) || !tt_mem_readable(ips, bytes)))
+    if (!cnt || !ips || !tt::checked_mul((size_t)cnt, sizeof(DWORD), &bytes) || !tt_mem_readable(ips, bytes))
         return ERROR_INVALID_PARAMETER;
+    BYTE q[1472];
+    DWORD qlen = sizeof q;
+    bool do_probe = query_u8 && !query_u8->empty();
+    if (do_probe) {
+        WORD xid = 0;
+        if (!tt_getrandom_full(&xid, sizeof xid)) xid = g_dns_xid_seq.fetch_add(1, std::memory_order_relaxed);
+        DWORD keep = tt_get_last_error();
+        BOOL ok = write_question(q, &qlen, *query_u8, T_SOA_, xid, TRUE);
+        tt_set_last_error(keep);
+        if (!ok) return VALSVR_INVALID_NAME_;
+    }
+    for (DWORD i = 0; i < cnt; i++) {
+        DWORD ip_net = 0;
+        if (!tt_peek_copy(&ip_net, ips + i, sizeof ip_net)) return ERROR_INVALID_PARAMETER;
+        uint32_t ip = ntohl(ip_net);
+        if (ip == 0 || (ip >> 28) == 0xE) return ERROR_INVALID_PARAMETER;
+        if (ip == 0xFFFFFFFFu) return VALSVR_NO_RESPONSE_;
+        if (do_probe) {
+            sockaddr_storage ss = {};
+            sockaddr_in a = {};
+            a.sin_family = AF_INET;
+            a.sin_addr.s_addr = ip_net;
+            a.sin_port = htons(53);
+            memcpy(&ss, &a, sizeof a);
+            DWORD st = validate_server_probe(ss, sizeof a, q, qlen);
+            if (st != VALSVR_OK_) return st;
+        }
+    }
     return 0;
 }
+static WINAPI DWORD tt_DnsValidateServerArray_W(DWORD cnt, const DWORD *ips, const WCHAR *query)
+{
+    std::string q8;
+    if (query) {
+        size_t qn = 0;
+        if (!tt_safe_cwcsnlen(query, 1024, &qn)) return ERROR_INVALID_PARAMETER;
+        if (qn) {
+            std::u16string w((const char16_t *)query, qn);
+            q8 = to8((const WCHAR *)w.c_str(), CS_UNICODE);
+        }
+    }
+    return validate_server_array_u8(cnt, ips, query ? &q8 : nullptr);
+}
 static WINAPI DWORD tt_DnsValidateServerArray_A(DWORD cnt, const DWORD *ips, const char *query)
-{ (void)query; return tt_DnsValidateServerArray_W(cnt, ips, nullptr); }
+{
+    std::string q8;
+    if (query) {
+        size_t qn = 0;
+        if (!tt_safe_cstrnlen(query, 1024, &qn)) return ERROR_INVALID_PARAMETER;
+        if (qn) q8.assign(query, qn);
+    }
+    return validate_server_array_u8(cnt, ips, query ? &q8 : nullptr);
+}
 static WINAPI DWORD tt_DnsResolverOp(DWORD op, void *in, void *out) { (void)op; (void)in; (void)out; return 0; }
 static WINAPI DWORD tt_DnsResolverQueryHvsi(const WCHAR *name, WORD type, DWORD opts, DNS_RECORD_ **out,
                                             void *a5, void *a6, void *a7, void *a8)
@@ -8042,7 +8590,46 @@ static WINAPI BYTE *tt_Dns_WriteRecordStructureToPacketEx(BYTE *pos, WORD type, 
     return pos + 10;
 }
 static WINAPI DWORD tt_Dns_ParsePacketRecord(const BYTE *hdr, const BYTE *pos, void *rr)
-{ (void)hdr; (void)pos; (void)rr; return 0; }
+{
+    if (!hdr || !pos || !rr || pos < hdr || !tt_mem_readable(hdr, 12) || !tt_mem_writable(rr, sizeof(DNS_RECORD_ *)))
+        return ERROR_INVALID_PARAMETER;
+    *(DNS_RECORD_ **)rr = nullptr;
+    /* Determine readable span up to max DNS UDP/TCP packet size (65535) without faulting */
+    size_t off = (size_t)(pos - hdr);
+    if (off >= 65535) return DNS_ERROR_BAD_PACKET_;
+    const BYTE *scan = pos;
+    size_t limit = 65535 - off;
+    size_t name_len = 0;
+    /* Walk owner name wire length */
+    while (name_len < limit) {
+        BYTE b = 0;
+        if (!tt_peek_copy(&b, scan + name_len, 1)) return DNS_ERROR_BAD_PACKET_;
+        if (b == 0) { name_len++; break; }
+        if ((b & 0xC0u) == 0xC0u) {
+            if (name_len + 2 > limit) return DNS_ERROR_BAD_PACKET_;
+            name_len += 2;
+            break;
+        }
+        if (b & 0xC0u) return DNS_ERROR_BAD_PACKET_;
+        name_len += 1u + b;
+    }
+    if (name_len > limit || limit - name_len < 10u) return DNS_ERROR_BAD_PACKET_;
+    BYTE rh[10] = {};
+    if (!tt_peek_copy(rh, scan + name_len, 10)) return DNS_ERROR_BAD_PACKET_;
+    WORD type = get16(rh), cls = get16(rh + 2);
+    DWORD ttl = get32(rh + 4);
+    WORD rdlen = get16(rh + 8);
+    size_t pkt_len = off + name_len + 10u + (size_t)rdlen;
+    if (pkt_len > 65535 || !tt_mem_readable(hdr, pkt_len)) return DNS_ERROR_BAD_PACKET_;
+    wire w{ hdr, pkt_len };
+    std::string owner;
+    int gn = get_name(w, off, owner);
+    if (gn < 0) return DNS_ERROR_BAD_PACKET_;
+    DNS_RECORD_ *rec = cls == 1 ? wire_record(CS_UNICODE, w, owner, type, ttl, off + name_len + 10u, rdlen, true) : nullptr;
+    if (!rec) return DNS_ERROR_BAD_PACKET_;
+    if (!tt_poke_copy(rr, &rec, sizeof rec)) { free_list(rec); return ERROR_INVALID_PARAMETER; }
+    return 0;
+}
 static WINAPI DWORD tt_Dns_ExtractRecordsFromMessage(DnsMsgBuf_ *m, DWORD cs, DNS_RECORD_ **out)
 {
     if (!out || !tt_mem_writable(out, sizeof *out)) return ERROR_INVALID_PARAMETER;
@@ -8059,7 +8646,94 @@ static WINAPI DWORD tt_Dns_ParseMessage(DNS_RECORD_ **out, DnsMsgBuf_ *m, WORD t
 static WINAPI BOOL tt_Dns_BuildPacket(DnsMsgBuf_ *m, const char *name, WORD type, DWORD flags, void *a5, void *a6, void *a7)
 { (void)flags; (void)a5; (void)a6; (void)a7; return tt_Dns_WriteQuestionToMessage(m, name, type, FALSE); }
 static WINAPI DWORD tt_Dns_AddRecordsToMessage(DnsMsgBuf_ *m, const DNS_RECORD_ *rec, BOOL update)
-{ (void)m; (void)rec; (void)update; return 0; }
+{
+    if (!m || !rec || !tt_mem_writable(m, offsetof(DnsMsgBuf_, MessageBody)))
+        return ERROR_INVALID_PARAMETER;
+    WORD buf_len = m->BufferLength;
+    WORD msg_len = m->MessageLength;
+    if (buf_len == 0 || buf_len > 0xFFFFu - 12u || msg_len < 12 || msg_len > 12u + buf_len ||
+        !tt_mem_writable(m->MessageHead, 12u + buf_len))
+        return ERROR_INVALID_PARAMETER;
+    BYTE *end = m->MessageBody + buf_len;
+    BYTE *cur = m->MessageHead + msg_len;
+    DWORD add_cnt[3] = { 0, 0, 0 }; /* offsets 6 (AN), 8 (NS), 10 (AR) */
+    for (const DNS_RECORD_ *r = rec; r; r = r->pNext) {
+        if (!tt_mem_readable(r, offsetof(DNS_RECORD_, Data))) return ERROR_INVALID_PARAMETER;
+        int cs = (int)((r->Flags >> 3) & 3u);
+        if (cs < CS_UNICODE || cs > CS_ANSI) cs = CS_UNICODE;
+        std::string owner;
+        if (r->pName) {
+            std::u16string w;
+            if (!safe_to16(r->pName, cs, w)) return ERROR_INVALID_PARAMETER;
+            owner = dns26_u16_to_u8(w);
+        }
+        std::vector<BYTE> rd;
+        auto enc_name_field = [&](const void *p) -> bool {
+            if (!p) return false;
+            std::u16string w;
+            if (!safe_to16(p, cs, w)) return false;
+            return encode_wire_name(rd, dns26_u16_to_u8(w));
+        };
+        WORD t = r->wType;
+        if (t == T_A_) {
+            if (!tt_mem_readable(&r->Data.A, 4)) return ERROR_INVALID_PARAMETER;
+            const BYTE *b = (const BYTE *)&r->Data.A;
+            rd.insert(rd.end(), b, b + 4);
+        } else if (t == T_AAAA_) {
+            if (!tt_mem_readable(r->Data.AAAA, 16)) return ERROR_INVALID_PARAMETER;
+            rd.insert(rd.end(), r->Data.AAAA, r->Data.AAAA + 16);
+        } else if (t == T_PTR_ || t == T_CNAME_ || t == T_NS_) {
+            if (!tt_mem_readable(&r->Data.PTR, sizeof r->Data.PTR) || !enc_name_field(r->Data.PTR.pNameHost))
+                return ERROR_INVALID_PARAMETER;
+        } else if (t == T_MX_) {
+            if (!tt_mem_readable(&r->Data.MX, sizeof r->Data.MX)) return ERROR_INVALID_PARAMETER;
+            WORD pref = htons(r->Data.MX.wPreference);
+            rd.push_back((BYTE)(pref & 0xFF)); rd.push_back((BYTE)(pref >> 8));
+            if (!enc_name_field(r->Data.MX.pNameExchange)) return ERROR_INVALID_PARAMETER;
+        } else if (t == T_TXT_) {
+            if (!tt_mem_readable(&r->Data.TXT, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+            DWORD sc = r->Data.TXT.dwStringCount;
+            size_t arr_bytes = 0;
+            if (sc > 0 && (!tt::checked_mul((size_t)sc, sizeof(void *), &arr_bytes) ||
+                           !tt_mem_readable(r->Data.TXT.pStringArray, arr_bytes)))
+                return ERROR_INVALID_PARAMETER;
+            for (DWORD i = 0; i < sc; i++) {
+                std::u16string w;
+                if (!safe_to16(r->Data.TXT.pStringArray[i], cs, w)) return ERROR_INVALID_PARAMETER;
+                std::string s = dns26_u16_to_u8(w);
+                if (s.size() > 255) return ERROR_INVALID_PARAMETER;
+                rd.push_back((BYTE)s.size());
+                rd.insert(rd.end(), s.begin(), s.end());
+            }
+        } else if (r->wDataLength > 0) {
+            if (!tt_mem_readable(r->Data.raw, r->wDataLength)) return ERROR_INVALID_PARAMETER;
+            rd.insert(rd.end(), r->Data.raw, r->Data.raw + r->wDataLength);
+        }
+        if (rd.size() > 65535) return ERROR_MORE_DATA_;
+        BYTE *after_name = tt_Dns_WriteDottedNameToPacket(cur, end, owner.c_str(), nullptr);
+        if (!after_name || (size_t)(end - after_name) < 10u + rd.size()) return ERROR_MORE_DATA_;
+        BYTE *after_hdr = tt_Dns_WriteRecordStructureToPacketEx(after_name, t, 1 /* IN */, r->dwTtl, (WORD)rd.size());
+        if (!after_hdr) return ERROR_MORE_DATA_;
+        if (!rd.empty()) memcpy(after_hdr, rd.data(), rd.size());
+        cur = after_hdr + rd.size();
+        DWORD sec = r->Flags & 3u;
+        size_t idx = (update || sec == 2) ? 1u : (sec == 3 ? 2u : 0u);
+        add_cnt[idx]++;
+    }
+    static constexpr size_t cnt_offs[3] = { 6u, 8u, 10u };
+    for (size_t i = 0; i < 3; i++) {
+        if (!add_cnt[i]) continue;
+        DWORD cur_cnt = get16(m->MessageHead + cnt_offs[i]);
+        if (cur_cnt + add_cnt[i] > 0xFFFFu) return ERROR_MORE_DATA_;
+    }
+    for (size_t i = 0; i < 3; i++) {
+        if (!add_cnt[i]) continue;
+        WORD be_cnt = htons((WORD)(get16(m->MessageHead + cnt_offs[i]) + add_cnt[i]));
+        memcpy(m->MessageHead + cnt_offs[i], &be_cnt, 2);
+    }
+    m->MessageLength = (WORD)(cur - m->MessageHead);
+    return 0;
+}
 static WINAPI DWORD tt_Dns_InitializeWinsock(void) { return 0; }
 static WINAPI void tt_Dns_CleanupWinsock(void) {}
 static WINAPI int tt_Dns_CreateSocketEx(int af, int type, const void *sa, DWORD flags, void *a5)
@@ -8091,13 +8765,127 @@ static WINAPI void tt_Dns_CloseSocket(int s)
     if (owned) close(s);
 }
 static WINAPI void tt_Dns_CloseConnection(int s) { tt_Dns_CloseSocket(s); }
+static bool dns26_sock_owned(int s);
 static WINAPI DWORD tt_Dns_SendEx(DnsMsgBuf_ *m, const void *sa, BOOL udp)
-{ (void)m; (void)sa; (void)udp; return ERROR_TIMEOUT_; }
-static WINAPI DWORD tt_Dns_RecvTcp(DnsMsgBuf_ *m) { (void)m; return ERROR_TIMEOUT_; }
+{
+    if (!m || !tt_mem_readable(m, offsetof(DnsMsgBuf_, MessageBody))) return ERROR_INVALID_PARAMETER;
+    WORD mlen = m->MessageLength;
+    if (mlen < 12 || !tt_mem_readable(m->MessageHead, mlen)) return ERROR_INVALID_PARAMETER;
+    sockaddr_storage ss = {}; socklen_t sl = 0;
+    const void *target = sa ? sa : (const void *)m->RemoteAddr;
+    bool has_addr = dns_sockaddr_from_win(target, ss, sl, 53);
+    int fd = m->Socket;
+    bool temp = false;
+    if (!dns26_sock_owned(fd)) {
+        if (!has_addr) return ERROR_INVALID_PARAMETER;
+        fd = socket(ss.ss_family, (udp ? SOCK_DGRAM : SOCK_STREAM) | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+        if (fd < 0) return ERROR_TIMEOUT_;
+        temp = true;
+        if (!udp) {
+            int cr = connect(fd, (const sockaddr *)&ss, sl);
+            if (cr < 0 && errno != EINPROGRESS) { close(fd); return ERROR_TIMEOUT_; }
+            if (cr < 0) {
+                int pr = tt_poll_fd_eintr(fd, POLLOUT, 2000);
+                int soerr = 0; socklen_t sel = sizeof soerr;
+                if (pr <= 0 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &sel) < 0 || soerr != 0) { close(fd); return ERROR_TIMEOUT_; }
+            }
+        }
+    }
+    DWORD st = 0;
+    if (udp && !m->fTcp) {
+        ssize_t sn;
+        do {
+            sn = has_addr ? sendto(fd, m->MessageHead, mlen, MSG_NOSIGNAL, (const sockaddr *)&ss, sl)
+                          : send(fd, m->MessageHead, mlen, MSG_NOSIGNAL);
+        } while (sn < 0 && errno == EINTR);
+        if (sn < 0) st = ERROR_TIMEOUT_;
+    } else {
+        BYTE lh[2] = { (BYTE)(mlen >> 8), (BYTE)(mlen & 0xFF) };
+        if (!dns_send_all_timeout(fd, lh, 2, 2000) || !dns_send_all_timeout(fd, m->MessageHead, mlen, 2000))
+            st = ERROR_TIMEOUT_;
+    }
+    if (temp) close(fd);
+    return st;
+}
+static WINAPI DWORD tt_Dns_RecvTcp(DnsMsgBuf_ *m)
+{
+    if (!m || !tt_mem_writable(m, offsetof(DnsMsgBuf_, MessageBody))) return ERROR_INVALID_PARAMETER;
+    if (!dns26_sock_owned(m->Socket)) return ERROR_INVALID_PARAMETER;
+    WORD cap = m->BufferLength;
+    if (cap == 0 || !tt_mem_writable(m->MessageHead, 12u + cap)) return ERROR_INVALID_PARAMETER;
+    BYTE lh[2] = {};
+    if (!dns_recv_all_timeout(m->Socket, lh, 2, 2000)) return ERROR_TIMEOUT_;
+    WORD rlen = (WORD)((lh[0] << 8) | lh[1]);
+    if (rlen < 12) return DNS_ERROR_BAD_PACKET_;
+    if (rlen > 12u + cap) return ERROR_MORE_DATA_;
+    if (!dns_recv_all_timeout(m->Socket, m->MessageHead, rlen, 2000)) return ERROR_TIMEOUT_;
+    m->MessageLength = rlen;
+    return 0;
+}
 static WINAPI DWORD tt_Dns_OpenTcpConnectionAndSend(DnsMsgBuf_ *m, const void *sa, BOOL block)
-{ (void)m; (void)sa; (void)block; return ERROR_TIMEOUT_; }
+{
+    (void)block;
+    if (!m || !tt_mem_writable(m, offsetof(DnsMsgBuf_, MessageBody))) return ERROR_INVALID_PARAMETER;
+    WORD mlen = m->MessageLength;
+    if (mlen < 12 || !tt_mem_readable(m->MessageHead, mlen)) return ERROR_INVALID_PARAMETER;
+    sockaddr_storage ss = {}; socklen_t sl = 0;
+    if (!dns_sockaddr_from_win(sa ? sa : (const void *)m->RemoteAddr, ss, sl, 53)) return ERROR_INVALID_PARAMETER;
+    int s = tt_Dns_CreateSocketEx(ss.ss_family == AF_INET6 ? 23 : AF_INET, SOCK_STREAM, nullptr, 0, nullptr);
+    if (s < 0) return ERROR_TIMEOUT_;
+    fcntl(s, F_SETFL, fcntl(s, F_GETFL, 0) | O_NONBLOCK);
+    int cr = connect(s, (const sockaddr *)&ss, sl);
+    if (cr < 0 && errno != EINPROGRESS) { tt_Dns_CloseSocket(s); return ERROR_TIMEOUT_; }
+    if (cr < 0) {
+        int pr = tt_poll_fd_eintr(s, POLLOUT, 2000);
+        int soerr = 0; socklen_t sel = sizeof soerr;
+        if (pr <= 0 || getsockopt(s, SOL_SOCKET, SO_ERROR, &soerr, &sel) < 0 || soerr != 0) {
+            tt_Dns_CloseSocket(s); return ERROR_TIMEOUT_;
+        }
+    }
+    BYTE lh[2] = { (BYTE)(mlen >> 8), (BYTE)(mlen & 0xFF) };
+    if (!dns_send_all_timeout(s, lh, 2, 2000) || !dns_send_all_timeout(s, m->MessageHead, mlen, 2000)) {
+        tt_Dns_CloseSocket(s);
+        return ERROR_TIMEOUT_;
+    }
+    m->Socket = s;
+    m->fTcp = 1;
+    return 0;
+}
 static WINAPI DWORD tt_Dns_SendAndRecvUdp(DnsMsgBuf_ *send_m, DnsMsgBuf_ *recv_m, DWORD flags, const void *servers, void *info)
-{ (void)send_m; (void)recv_m; (void)flags; (void)servers; (void)info; return ERROR_TIMEOUT_; }
+{
+    (void)flags; (void)info;
+    if (!send_m || !recv_m || !tt_mem_readable(send_m, offsetof(DnsMsgBuf_, MessageBody)) ||
+        !tt_mem_writable(recv_m, offsetof(DnsMsgBuf_, MessageBody)))
+        return ERROR_INVALID_PARAMETER;
+    WORD mlen = send_m->MessageLength;
+    WORD rcap = recv_m->BufferLength;
+    if (mlen < 12 || !tt_mem_readable(send_m->MessageHead, mlen) || !rcap || !tt_mem_writable(recv_m->MessageHead, 12u + rcap))
+        return ERROR_INVALID_PARAMETER;
+    std::vector<sockaddr_storage> list;
+    if (servers) {
+        if (!extract_dns_addr_servers(servers, list)) {
+            sockaddr_storage ss = {}; socklen_t sl = 0;
+            if (dns_sockaddr_from_win(servers, ss, sl, 53)) list.push_back(ss);
+            else extract_ip4_servers(servers, list);
+        }
+    }
+    if (list.empty()) {
+        sockaddr_storage ss = {}; socklen_t sl = 0;
+        if (dns_sockaddr_from_win(send_m->RemoteAddr, ss, sl, 53)) list.push_back(ss);
+        else dns_default_servers(list);
+    }
+    std::vector<BYTE> reply;
+    for (const sockaddr_storage &ss : list) {
+        bool trunc = false;
+        if (dns_wire_udp_one(ss, send_m->MessageHead, mlen, reply, trunc, 2000) == 0) {
+            if (reply.size() > 12u + rcap) return ERROR_MORE_DATA_;
+            memcpy(recv_m->MessageHead, reply.data(), reply.size());
+            recv_m->MessageLength = (WORD)reply.size();
+            return 0;
+        }
+    }
+    return ERROR_TIMEOUT_;
+}
 static WINAPI DWORD tt_Dns_PingAdapterServers(const void *adapter) { (void)adapter; return 0; }
 static WINAPI DWORD tt_Dns_CacheServiceInit(void) { return 0; }
 static WINAPI DWORD tt_Dns_CacheServiceInitEx(DWORD flags) { (void)flags; return 0; }

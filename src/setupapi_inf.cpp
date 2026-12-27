@@ -3032,26 +3032,162 @@ BOOL ini2reg_line(INFCONTEXT *c, HKEY def_root, std::set<ustr> &made)
     if (take && (flags & 1) && !k32<wpps_t>("WritePrivateProfileStringW")(wc(sec), key.empty() ? nullptr : wc(key), nullptr, wc(file))) return refuse(last_error());
     return TRUE;
 }
-/* root, [subkey], value, [flags: 1 set the bits, else clear them], mask, index of the byte. The value must be there */
+/* root, [subkey], value, [flags: 1 set the bits, else clear them], mask, [index of the byte]. The value must be there */
 BOOL bitreg_line(INFCONTEXT *c, HKEY def_root)
 {
-    INT flags = 0, mask = 0, at = -1;
+    INT flags = 0, mask = 0, at = 0;
     if (!tt_SetupGetIntField(c, 4, &flags)) flags = 0;
     HKEY root = root_key(inf_field(c, 1), def_root), k;
-    if (!root || !tt_SetupGetIntField(c, 5, &mask) || !tt_SetupGetIntField(c, 6, &at) || mask < 0 || mask > 0xFF || at < 0) return refuse(ERR_INVALID_DATA);
+    bool has_at = tt_SetupGetIntField(c, 6, &at) != FALSE;
+    if (!root || !tt_SetupGetIntField(c, 5, &mask) || at < 0) return refuse(ERR_INVALID_DATA);
     if (LONG e = adv<LONG (WINAPI *)(HKEY, const WCHAR *, DWORD, DWORD, HKEY *)>("RegOpenKeyExW")(root, wc(inf_field(c, 2)), 0, 3 /* KEY_QUERY_VALUE | KEY_SET_VALUE */ | flg_view(flags), &k))
         return refuse((DWORD)e);
     const ustr name = inf_field(c, 3);
     std::vector<uint8_t> d;
     DWORD type = 0;
     LONG e = tt_reg_nt_query_value(k, name, &type, &d, nullptr);
-    if (!e && (type != 3 /* REG_BINARY */ || (size_t)at >= d.size())) e = ERR_INVALID_DATA;
     if (!e) {
-        d[(size_t)at] = (uint8_t)(flags & 1 ? d[(size_t)at] | mask : d[(size_t)at] & ~mask);
-        e = adv<LONG (WINAPI *)(HKEY, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD)>("RegSetValueExW")(k, wc(name), 0, type, d.data(), (DWORD)d.size());
+        if (type == 3 /* REG_BINARY */) {
+            if (!has_at || mask < 0 || mask > 0xFF || (size_t)at >= d.size()) e = ERR_INVALID_DATA;
+            else d[(size_t)at] = (uint8_t)(flags & 1 ? d[(size_t)at] | (uint8_t)mask : d[(size_t)at] & ~(uint8_t)mask);
+        } else if (type == 4 /* REG_DWORD */ && d.size() == 4) {
+            if (has_at && (size_t)at < 4u && mask >= 0 && mask <= 0xFF) {
+                d[(size_t)at] = (uint8_t)(flags & 1 ? d[(size_t)at] | (uint8_t)mask : d[(size_t)at] & ~(uint8_t)mask);
+            } else if (!has_at) {
+                uint32_t v = 0;
+                memcpy(&v, d.data(), 4);
+                v = (flags & 1) ? (v | (uint32_t)mask) : (v & ~(uint32_t)mask);
+                memcpy(d.data(), &v, 4);
+            } else {
+                e = ERR_INVALID_DATA;
+            }
+        } else {
+            e = ERR_INVALID_DATA;
+        }
     }
+    if (!e)
+        e = adv<LONG (WINAPI *)(HKEY, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD)>("RegSetValueExW")(k, wc(name), 0, type, d.data(), (DWORD)d.size());
     adv<LONG (WINAPI *)(HKEY)>("RegCloseKey")(k);
     return !e || refuse((DWORD)e);
+}
+
+bool ini_wild_match(const ustr &pat, const ustr &str)
+{
+    size_t pi = 0, si = 0, star = ustr::npos, sm = 0;
+    while (si < str.size()) {
+        if (pi < pat.size() && (pat[pi] == u'*')) { star = pi++; sm = si; }
+        else if (pi < pat.size() && tt_ascii_tolower((unsigned char)(pat[pi] < 128 ? pat[pi] : 0)) == tt_ascii_tolower((unsigned char)(str[si] < 128 ? str[si] : 0)) &&
+                 (pat[pi] < 128 ? str[si] < 128 : pat[pi] == str[si])) { pi++; si++; }
+        else if (star != ustr::npos) { pi = star + 1; si = ++sm; }
+        else return false;
+    }
+    while (pi < pat.size() && pat[pi] == u'*') pi++;
+    return pi == pat.size();
+}
+
+/* UpdateInis line: ini-file, ini-section [, old-ini-entry] [, new-ini-entry] [, flags] */
+BOOL update_ini_line(INFCONTEXT *c)
+{
+    ustr file = inf_field(c, 1), sec = inf_field(c, 2), old_e = inf_field(c, 3), new_e = inf_field(c, 4);
+    INT flags = 0;
+    if (!tt_SetupGetIntField(c, 5, &flags)) flags = 0;
+    if (file.empty() || sec.empty()) return refuse(ERR_INVALID_DATA);
+    if (!ini_file(file, true)) return FALSE;
+    bool wild = (flags & 1) != 0;
+    auto matches_old = [&](const ustr &line) -> bool {
+        if (old_e.empty()) return false;
+        size_t oeq = old_e.find(u'=');
+        if (oeq != ustr::npos) {
+            ustr ok = ini_trim(old_e.substr(0, oeq)), ov = ini_trim(old_e.substr(oeq + 1));
+            ustr lk = ini_key(line), lv = ini_value(line);
+            return ieq(lk, ok) && (wild ? ini_wild_match(ov, lv) : ieq(lv, ov));
+        }
+        return wild ? ini_wild_match(old_e, ini_key(line)) : ieq(ini_key(line), old_e);
+    };
+    std::vector<ustr> lines;
+    ini_lines(file, sec, lines);
+    if (!old_e.empty()) {
+        for (const ustr &l : lines) {
+            if (matches_old(l)) {
+                ustr k = ini_key(l);
+                if (!k.empty()) k32<wpps_t>("WritePrivateProfileStringW")(wc(sec), wc(k), nullptr, wc(file));
+            }
+        }
+    }
+    if (!new_e.empty()) {
+        size_t neq = new_e.find(u'=');
+        if (neq != ustr::npos) {
+            ustr nk = ini_trim(new_e.substr(0, neq)), nv = ini_trim(new_e.substr(neq + 1));
+            if (!nk.empty() && !k32<wpps_t>("WritePrivateProfileStringW")(wc(sec), wc(nk), wc(nv), wc(file)))
+                return refuse(last_error());
+        }
+    }
+    return TRUE;
+}
+
+/* UpdateIniFields line: ini-file, ini-section, profile-name [, old-field] [, new-field] [, flags] */
+BOOL update_ini_fields_line(INFCONTEXT *c)
+{
+    ustr file = inf_field(c, 1), sec = inf_field(c, 2), key = inf_field(c, 3), old_f = inf_field(c, 4), new_f = inf_field(c, 5);
+    INT flags = 0;
+    if (!tt_SetupGetIntField(c, 6, &flags)) flags = 0;
+    if (file.empty() || sec.empty() || key.empty() || (old_f.empty() && new_f.empty())) return refuse(ERR_INVALID_DATA);
+    if (!ini_file(file, true)) return FALSE;
+    std::vector<WCHAR> buf;
+    DWORD n = 0, sz = 1024;
+    for (;;) {
+        size_t next = 0, bytes = 0;
+        if (!tt::checked_mul((size_t)sz, (size_t)4, &next) || next > 0x7FFFFFFFu ||
+            !tt::checked_mul(next, sizeof(WCHAR), &bytes) || !tt::try_alloc_probe(bytes))
+            return refuse(8 /* ERROR_NOT_ENOUGH_MEMORY */);
+        sz = (DWORD)next;
+        buf.assign(sz, 0);
+        n = k32<DWORD (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, WCHAR *, DWORD, const WCHAR *)>("GetPrivateProfileStringW")(
+            wc(sec), wc(key), W(u""), buf.data(), sz, wc(file));
+        if (n + 1 < sz) break;
+    }
+    ustr cur(buf.begin(), buf.begin() + n);
+    size_t semi = cur.find(u';');
+    if (semi != ustr::npos) cur.resize(semi);
+    cur = ini_trim(cur);
+
+    bool wild = (flags & 1) != 0;
+    bool comma = (flags & 2) != 0;
+    char16_t delim = comma ? u',' : u' ';
+
+    std::vector<ustr> fields;
+    for (size_t i = 0; i < cur.size(); ) {
+        while (i < cur.size() && (cur[i] == u' ' || cur[i] == u'\t' || (comma && cur[i] == u','))) i++;
+        if (i >= cur.size()) break;
+        size_t j = i;
+        while (j < cur.size() && cur[j] != u' ' && cur[j] != u'\t' && (!comma || cur[j] != u',')) j++;
+        fields.push_back(cur.substr(i, j - i));
+        i = j;
+    }
+
+    if (old_f.empty()) {
+        fields.push_back(new_f);
+    } else {
+        std::vector<ustr> out;
+        for (const ustr &f : fields) {
+            bool m = wild ? ini_wild_match(old_f, f) : ieq(f, old_f);
+            if (m) {
+                if (!new_f.empty()) out.push_back(new_f);
+            } else {
+                out.push_back(f);
+            }
+        }
+        fields = std::move(out);
+    }
+
+    ustr joined;
+    for (size_t i = 0; i < fields.size(); i++) {
+        if (i) joined.push_back(delim);
+        joined += fields[i];
+    }
+    if (!k32<wpps_t>("WritePrivateProfileStringW")(wc(sec), wc(key), wc(joined), wc(file)))
+        return refuse(last_error());
+    return TRUE;
 }
 /* an entry or a group of the start menu */
 BOOL profile_item(Inf *h, const ustr &sec)
@@ -3138,6 +3274,10 @@ BOOL install_section(HANDLE owner, void *hinf, const ustr &section, UINT flags, 
         each_value(h, section, key, [&](const ustr &v) { each_line(h, v, [&](INFCONTEXT *c) { note(fn(c)); }); return TRUE; });
     };
     std::set<ustr> made;
+    if (flags & SPINST_INIFILES) {
+        lines(u"UpdateInis", [&](INFCONTEXT *c) { return update_ini_line(c); });
+        lines(u"UpdateIniFields", [&](INFCONTEXT *c) { return update_ini_fields_line(c); });
+    }
     if (flags & SPINST_INI2REG) lines(u"Ini2Reg", [&](INFCONTEXT *c) { return ini2reg_line(c, key_root, made); });
     if (flags & SPINST_REGISTRY) {
         if (!each_value(h, section, u"DelReg", [&](const ustr &v) { return registry_section(h, v, key_root, true); })) return FALSE;
@@ -3155,12 +3295,9 @@ BOOL install_section(HANDLE owner, void *hinf, const ustr &section, UINT flags, 
             note(stays_below(v) ? tt_SetupCopyOEMInfW(wc(join(dir, v)), wc(dir), SPOST_PATH, 0, nullptr, 0, nullptr, nullptr) : refuse(ERR_INVALID_PARAMETER));
             return TRUE;
         });
-    if (flags & (SPINST_INIFILES | SPINST_INI2REG | SPINST_LOGCONFIG | SPINST_BITREG | SPINST_COPYINF)) {
-        static const char16_t *const keys[] = { u"UpdateInis", u"UpdateIniFields", u"LogConf" };
-        for (const char16_t *k : keys) {
-            INFCONTEXT c; ustr key = k;
-            if (find_first(h, section, &key, &c)) TT_FIXME("setupapi: %s directives are not carried out\n", u8(key).c_str());
-        }
+    if (flags & SPINST_LOGCONFIG) {
+        INFCONTEXT c; ustr key = u"LogConf";
+        if (find_first(h, section, &key, &c)) TT_FIXME("setupapi: LogConf directives are not carried out\n");
     }
     set_error(first);
     return !first;
@@ -9483,11 +9620,32 @@ static WINAPI BOOL tt_SetupDiGetActualModelsSectionA(void *ctx, void *alt, char 
 }
 static WINAPI BOOL tt_SetupDiLoadDeviceIcon(void *devinfo, void *devdata, UINT cx, UINT cy, DWORD flags, HICON *icon_out)
 {
-    (void)devinfo; (void)devdata; (void)cx; (void)cy; (void)flags;
+    (void)flags;
     if (!icon_out || !tt_mem_writable(icon_out, sizeof(HICON))) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     *icon_out = nullptr;
-    set_error(ERROR_NOT_SUPPORTED);
-    return FALSE;
+    if (!devinfo || devinfo == (void *)(intptr_t)-1 || !devdata || !tt_mem_readable(devdata, 28)) {
+        set_error(ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    DWORD cb = 0;
+    memcpy(&cb, devdata, sizeof cb);
+    if (cb < 28) { set_error(ERR_INVALID_USER_BUFFER); return FALSE; }
+    GUID cls = {};
+    memcpy(&cls, (const BYTE *)devdata + 4, sizeof cls);
+    auto load_cls = (BOOL (WINAPI *)(const GUID *, HANDLE *, INT *))tt_builtin_lookup("setupapi", "SetupDiLoadClassIcon");
+    if (!load_cls) { set_error(ERROR_NOT_SUPPORTED); return FALSE; }
+    HANDLE hico = nullptr;
+    if (!load_cls(&cls, &hico, nullptr) || !hico) return FALSE;
+    if (cx && cy && (cx != 32 || cy != 32)) {
+        auto copy_img = (HANDLE (WINAPI *)(HANDLE, UINT, int, int, UINT))tt_builtin_lookup("user32", "CopyImage");
+        if (copy_img) {
+            if (HANDLE resized = copy_img(hico, 1 /* IMAGE_ICON */, (int)cx, (int)cy, 0x8 /* LR_COPYDELETEORG */))
+                hico = resized;
+        }
+    }
+    *icon_out = (HICON)hico;
+    set_error(0);
+    return TRUE;
 }
 static WINAPI BOOL tt_SetupDiReportAdditionalSoftwareRequested(void *devinfo, void *devdata, DWORD flags)
 { (void)devinfo; (void)devdata; (void)flags; set_error(0); return TRUE; }
@@ -9755,21 +9913,86 @@ static WINAPI BOOL tt_pSetupDoLastKnownGoodBackup(const WCHAR *path, DWORD flags
     if (!s_lkg_checked.exchange(true, std::memory_order_acq_rel)) set_error(1150u /* ERROR_OLD_WIN_VERSION */);
     return FALSE;
 }
+static bool find_driver_ver_ctx(void *hinf, const WCHAR *sec, INFCONTEXT &ctx)
+{
+    auto hsp = inf_of(hinf);
+    Inf *h = hsp.get();
+    if (!h) { set_error(ERR_INVALID_HANDLE); return false; }
+    ustr s;
+    if (!probe_opt_wstr(sec, s)) { set_error(ERR_INVALID_PARAMETER); return false; }
+    ustr key = u"DriverVer";
+    if (!s.empty() && find_first(h, s, &key, &ctx)) return true;
+    ustr ver = u"Version";
+    if (find_first(h, ver, &key, &ctx)) return true;
+    set_error(2u /* ERROR_FILE_NOT_FOUND */);
+    return false;
+}
+
+static bool parse_u16_dec(const char *&p, unsigned &out)
+{
+    if (*p < '0' || *p > '9') return false;
+    unsigned v = 0;
+    while (*p >= '0' && *p <= '9') {
+        v = v * 10u + (unsigned)(*p - '0');
+        if (v > 65535u) return false;
+        p++;
+    }
+    out = v;
+    return true;
+}
+
 static WINAPI BOOL tt_pSetupGetDriverDate(void *hinf, const WCHAR *sec, void *ft_out)
 {
-    (void)hinf; (void)sec;
     if (!ft_out || !tt_mem_writable(ft_out, 8)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     memset(ft_out, 0, 8);
-    set_error(2u);
-    return FALSE;
+    INFCONTEXT ctx = {};
+    if (!find_driver_ver_ctx(hinf, sec, ctx)) return FALSE;
+    std::string s8 = u8(ini_trim(inf_field(&ctx, 1)));
+    const char *p = s8.c_str();
+    unsigned m = 0, d = 0, y = 0;
+    char sep1 = 0, sep2 = 0;
+    bool ok = parse_u16_dec(p, m);
+    if (ok) { sep1 = *p++; ok = (sep1 == '/' || sep1 == '-') && parse_u16_dec(p, d); }
+    if (ok) { sep2 = *p++; ok = (sep2 == sep1) && parse_u16_dec(p, y) && *p == '\0'; }
+    if (!ok || m < 1 || m > 12 || d < 1 || d > 31 || y < 1601 || y > 9999) {
+        set_error(ERR_INVALID_DATA);
+        return FALSE;
+    }
+    struct { WORD y, m, dow, d, h, min, s, ms; } st = { (WORD)y, (WORD)m, 0, (WORD)d, 0, 0, 0, 0 };
+    uint64_t ft = 0;
+    auto st2ft = k32<BOOL (WINAPI *)(const void *, uint64_t *)>("SystemTimeToFileTime");
+    if (!st2ft || !st2ft(&st, &ft)) { set_error(ERR_INVALID_DATA); return FALSE; }
+    memcpy(ft_out, &ft, 8);
+    set_error(0);
+    return TRUE;
 }
 static WINAPI BOOL tt_pSetupGetDriverVersion(void *hinf, const WCHAR *sec, uint64_t *ver_out)
 {
-    (void)hinf; (void)sec;
     if (!ver_out || !tt_mem_writable(ver_out, sizeof(uint64_t))) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     *ver_out = 0;
-    set_error(2u);
-    return FALSE;
+    INFCONTEXT ctx = {};
+    if (!find_driver_ver_ctx(hinf, sec, ctx)) return FALSE;
+    ustr vs = ini_trim(inf_field(&ctx, 2));
+    if (vs.empty()) { set_error(2u); return FALSE; }
+    std::string s8 = u8(vs);
+    const char *p = s8.c_str();
+    unsigned parts[4] = {};
+    int cnt = 0;
+    for (; cnt < 4; ) {
+        if (!parse_u16_dec(p, parts[cnt])) { cnt = 0; break; }
+        cnt++;
+        if (*p == '\0') break;
+        if (*p != '.' || cnt == 4) { cnt = 0; break; }
+        p++;
+    }
+    if (cnt < 1 || *p != '\0') {
+        set_error(ERR_INVALID_DATA);
+        return FALSE;
+    }
+    uint64_t ver = ((uint64_t)parts[0] << 48) | ((uint64_t)parts[1] << 32) | ((uint64_t)parts[2] << 16) | (uint64_t)parts[3];
+    *ver_out = ver;
+    set_error(0);
+    return TRUE;
 }
 static WINAPI BOOL tt_pSetupGetIndirectStringsFromDriverInfo(void *devinfo, void *devdata, void *drv_data, void *out, void *a5, void *a6, void *a7)
 { (void)devinfo; (void)devdata; (void)drv_data; (void)out; (void)a5; (void)a6; (void)a7; set_error(ERROR_NOT_SUPPORTED); return FALSE; }
@@ -9779,14 +10002,21 @@ static WINAPI void tt_pSetupGetRealSystemTime(void *st_out)
     auto fn = (void (WINAPI *)(void *))tt_builtin_lookup("kernel32", "GetSystemTime");
     if (fn) fn(st_out);
 }
-static WINAPI BOOL tt_pSetupGetSourceInfFilename(const WCHAR *oem_inf, WCHAR *out, DWORD out_cch, DWORD *req)
+static WINAPI WCHAR *tt_pSetupGetSourceInfFilename(const WCHAR *oem_inf)
 {
     ustr s;
-    if (!oem_inf || !probe_wstr_in(oem_inf, s) || s.empty()) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
-    if (req && tt_mem_writable(req, sizeof(DWORD))) *req = 0;
-    if (out && out_cch && tt_mem_writable(out, sizeof(WCHAR))) out[0] = 0;
-    set_error(2u);
-    return FALSE;
+    if (!oem_inf || !probe_wstr_in(oem_inf, s) || s.empty()) { set_error(ERR_INVALID_PARAMETER); return nullptr; }
+    ustr orig;
+    {
+        tt::ScopedLock lk(g_oem_orig_mu);
+        auto it = g_oem_orig_inf.find(u8(fold(base_of(s))));
+        if (it != g_oem_orig_inf.end()) orig = it->second;
+    }
+    if (orig.empty()) { set_error(2u /* ERROR_FILE_NOT_FOUND */); return nullptr; }
+    WCHAR *dup = tt_DuplicateString(wc(orig));
+    if (!dup) { set_error(ERR_NOT_ENOUGH_MEMORY); return nullptr; }
+    set_error(0);
+    return dup;
 }
 static WINAPI BOOL tt_pSetupGetUniqueServiceName(const WCHAR *base, WCHAR *out, DWORD out_cch)
 {

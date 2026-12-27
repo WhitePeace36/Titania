@@ -1,6 +1,8 @@
 /* ws2_32_ws1.cpp: Winsock 1.1 leftovers, A variants, wsock32, catalogue administration (split from ws2_32.cpp) */
 #include "ws2_32_internal.h"
+#include "util/apc_hold.h"
 #include "util/code_ptr.h"
+#include "util/completing.h"
 #include "util/guest_copy.h"
 #include "util/guid.h"
 #include "util/peek_len.h"
@@ -8,6 +10,8 @@
 #include "util/svc_main.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
+#include "nt_io.h"
+#include <atomic>
 #include <new>
 #include "fingerprint.h"
 #include "netlist.h"
@@ -962,10 +966,71 @@ typedef struct { DWORD dwSize; void *lpszServiceInstanceName; WS_GUID *lpService
 TT_ASSERT64(sizeof(WS_QUERYSET) == 120, "WSAQUERYSET layout");
 struct WS_BLOB { ULONG cbSize; BYTE *pBlobData; };
 namespace {
+struct nsp_waiter {
+    int type = 0; /* 1=HWND, 3=PORT, 4=APC */
+    WSAOV *ov = nullptr;
+    HWND hwnd = nullptr;
+    UINT umsg = 0;
+    WPARAM wctx = 0;
+    tt::Ref port;
+    ULONG_PTR key = 0;
+    tt_thread *issuer = nullptr;
+    ws_cb apc = nullptr;
+    std::atomic<int> done{ 0 };
+    std::atomic<int> refs{ 1 };
+    ~nsp_waiter() { if (issuer) { tt_thread_unref(issuer); issuer = nullptr; } }
+};
 struct rnr_result { std::string name; WS_GUID cls; DWORD ns; std::vector<sockaddr_storage> addrs; std::vector<char> blob; };
-struct rnr_lookup { uint32_t magic = 0x524e5221; DWORD flags = 0; std::vector<rnr_result> results; size_t next = 0; };
+struct rnr_lookup { uint32_t magic = 0x524e5221; DWORD flags = 0; std::vector<rnr_result> results; size_t next = 0; std::vector<nsp_waiter *> waiters; };
 std::vector<rnr_lookup *> rnr_live;
 pthread_mutex_t rnr_lock = PTHREAD_MUTEX_INITIALIZER;
+pthread_cond_t rnr_cv = PTHREAD_COND_INITIALIZER;
+tt_completing g_nsp_completing;
+
+void nsp_waiter_release(nsp_waiter *w)
+{
+    if (w && w->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete w;
+}
+void nsp_waiter_complete(nsp_waiter *w, DWORD status, DWORD wsa_err)
+{
+    {
+        tt::ScopedLock lk(rnr_lock);
+        int expected = 0;
+        if (!w->done.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) return;
+        g_nsp_completing.begin();
+    }
+    if (w->type == 1 /* NSP_NOTIFY_HWND */) {
+        if (status == 0 && w->hwnd) post_msg(w->hwnd, w->umsg, w->wctx, 0);
+    } else if (w->type == 3 /* NSP_NOTIFY_PORT */) {
+        tt_poke(&w->ov->InternalHigh, (ULONG_PTR)0);
+        tt_poke<true>(&w->ov->Internal, (ULONG_PTR)status);
+        tt_ov_wake_if_needed(w->ov);
+        if (w->port) tt_iocp_post(w->port.get(), w->key, w->ov, status, 0);
+    } else if (w->type == 4 /* NSP_NOTIFY_APC */) {
+        if (w->apc && w->issuer) {
+            tt_apc *a = tt_apc_hold(w->issuer, apc_tramp, apc_args{ w->apc, wsa_err, 0, w->ov });
+            tt_poke(&w->ov->InternalHigh, (ULONG_PTR)0);
+            tt_poke<true>(&w->ov->Internal, (ULONG_PTR)status);
+            tt_ov_wake_if_needed(w->ov);
+            tt_apc_let_go(w->issuer, a);
+        } else {
+            tt_poke(&w->ov->InternalHigh, (ULONG_PTR)0);
+            tt_poke<true>(&w->ov->Internal, (ULONG_PTR)status);
+            tt_ov_wake_if_needed(w->ov);
+        }
+    }
+    {
+        tt::ScopedLock lk(rnr_lock);
+        g_nsp_completing.end(&rnr_cv);
+    }
+}
+void nsp_addr_changed(void *ctx)
+{
+    nsp_waiter *w = (nsp_waiter *)ctx;
+    tt_iphlp_off_addr_change(nsp_addr_changed, w);
+    nsp_waiter_complete(w, 0, 0);
+    nsp_waiter_release(w);
+}
 }
 /* hostent with offsets from its start instead of pointers (what the DNS provider puts in lpBlob) */
 static std::vector<char> hostent_blob(const std::string &name, const std::vector<sockaddr_storage> &addrs)
@@ -1185,15 +1250,46 @@ static WINAPI int tt_WSALookupServiceNextA(HANDLE h, DWORD flags, DWORD *len, vo
 static WINAPI int tt_WSALookupServiceEnd(HANDLE h)
 {
     if (not_started()) return SOCKET_ERROR;
-    tt::ScopedLock lk(rnr_lock);
-    for (size_t i = 0; i < rnr_live.size(); i++)
-        if ((HANDLE)rnr_live[i] == h) { delete rnr_live[i]; rnr_live.erase(rnr_live.begin() + (long)i); return 0; }
-    set_wsa(WSA_INVALID_HANDLE);
-    return SOCKET_ERROR;
+    rnr_lookup *victim = nullptr;
+    std::vector<nsp_waiter *> waiters;
+    {
+        tt::ScopedLock lk(rnr_lock);
+        for (size_t i = 0; i < rnr_live.size(); i++) {
+            if ((HANDLE)rnr_live[i] == h) {
+                victim = rnr_live[i];
+                waiters = std::move(victim->waiters);
+                rnr_live.erase(rnr_live.begin() + (long)i);
+                break;
+            }
+        }
+    }
+    if (!victim) {
+        set_wsa(WSA_INVALID_HANDLE);
+        return SOCKET_ERROR;
+    }
+    for (nsp_waiter *w : waiters) {
+        if (tt_iphlp_off_addr_change(nsp_addr_changed, w)) nsp_waiter_release(w);
+        nsp_waiter_complete(w, S_CANCELLED, WSA_OPERATION_ABORTED);
+        nsp_waiter_release(w);
+    }
+    {
+        tt::ScopedLock lk(rnr_lock);
+        g_nsp_completing.wait(&rnr_cv, &rnr_lock);
+    }
+    delete victim;
+    return 0;
 }
-/* WSANSPIoctl(SIO_NSP_NOTIFY_CHANGE): the lookup's results changed -- for NLA, an address change */
-typedef struct { int Type; union { struct { WSAOV *lpOverlapped; } Event; struct { WSAOV *lpOverlapped; void *lpfnCompletionProc; } Apc;
-                                  struct { WSAOV *lpOverlapped; HWND hWnd; UINT uMsg; WPARAM context; } WindowMessage; struct { WSAOV *lpOverlapped; HANDLE hPort; ULONG_PTR Key; } Port; } Parameters; } WS_COMPLETION;
+/* WSANSPIoctl(SIO_NSP_NOTIFY_CHANGE): the lookup's results changed -- for NLA, an address change.
+ * Exact winsock2.h WSACOMPLETION layout (WindowMessage has NO lpOverlapped). */
+typedef struct {
+    int Type;
+    union {
+        struct { HWND hWnd; UINT uMsg; WPARAM context; } WindowMessage;
+        struct { WSAOV *lpOverlapped; } Event;
+        struct { WSAOV *lpOverlapped; void *lpfnCompletionProc; } Apc;
+        struct { WSAOV *lpOverlapped; HANDLE hPort; ULONG_PTR Key; } Port;
+    } Parameters;
+} WS_COMPLETION;
 static WINAPI int tt_WSANSPIoctl(HANDLE h, DWORD code, void *in, DWORD inl, void *out, DWORD outl, DWORD *ret, WS_COMPLETION *c)
 {
     (void)in; (void)inl; (void)out; (void)outl;
@@ -1213,11 +1309,82 @@ static WINAPI int tt_WSANSPIoctl(HANDLE h, DWORD code, void *in, DWORD inl, void
         if (r) { set_wsa((int)r); return SOCKET_ERROR; }
         return 0;
     }
-    if (comp.Type != 2 /* NSP_NOTIFY_EVENT */ || !comp.Parameters.Event.lpOverlapped) { set_wsa(WSAEOPNOTSUPP); return SOCKET_ERROR; }
-    if (!user_writable(comp.Parameters.Event.lpOverlapped, sizeof(WSAOV))) return fault();
-    HANDLE hh = nullptr;
-    DWORD r = notify(&hh, comp.Parameters.Event.lpOverlapped);
-    if (r != WSA_IO_PENDING) { set_wsa((int)r); return SOCKET_ERROR; }
+    if (comp.Type == 2 /* NSP_NOTIFY_EVENT */) {
+        if (!comp.Parameters.Event.lpOverlapped) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+        if (!user_writable(comp.Parameters.Event.lpOverlapped, sizeof(WSAOV))) return fault();
+        HANDLE hh = nullptr;
+        DWORD r = notify(&hh, comp.Parameters.Event.lpOverlapped);
+        if (r != WSA_IO_PENDING) { set_wsa((int)r); return SOCKET_ERROR; }
+        set_wsa(WSA_IO_PENDING);
+        return SOCKET_ERROR;
+    }
+    if (comp.Type != 1 /* NSP_NOTIFY_HWND */ && comp.Type != 3 /* NSP_NOTIFY_PORT */ && comp.Type != 4 /* NSP_NOTIFY_APC */) {
+        set_wsa(WSAEINVAL);
+        return SOCKET_ERROR;
+    }
+    nsp_waiter *w = new (std::nothrow) nsp_waiter();
+    if (!w) { set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
+    w->type = comp.Type;
+    if (comp.Type == 1 /* NSP_NOTIFY_HWND */) {
+        if (!comp.Parameters.WindowMessage.hWnd) { delete w; set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+        w->hwnd = comp.Parameters.WindowMessage.hWnd;
+        w->umsg = comp.Parameters.WindowMessage.uMsg;
+        w->wctx = comp.Parameters.WindowMessage.context;
+    } else if (comp.Type == 3 /* NSP_NOTIFY_PORT */) {
+        WSAOV *ov = comp.Parameters.Port.lpOverlapped;
+        if (!ov) { delete w; set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+        if (!user_writable(ov, sizeof(WSAOV))) { delete w; return fault(); }
+        tt_object *po = tt_handle_get(comp.Parameters.Port.hPort, TT_OBJ_IOCP);
+        if (!po) { delete w; set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+        tt_overlapped_start(ov);
+        tt_ov_store(ov, S_PENDING, 0);
+        w->ov = ov;
+        w->port = tt::Ref(po);
+        w->key = comp.Parameters.Port.Key;
+    } else { /* NSP_NOTIFY_APC */
+        WSAOV *ov = comp.Parameters.Apc.lpOverlapped;
+        void *cb = comp.Parameters.Apc.lpfnCompletionProc;
+        if (!ov || !cb) { delete w; set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+        if (!user_writable(ov, sizeof(WSAOV)) || !tt_code_callable(cb)) { delete w; return fault(); }
+        tt_thread *cur = tt_current();
+        if (!cur) { delete w; set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+        tt_thread_ref(cur);
+        tt_overlapped_start(ov);
+        tt_ov_store(ov, S_PENDING, 0);
+        w->ov = ov;
+        w->issuer = cur;
+        w->apc = (ws_cb)cb;
+    }
+    /* Refs: (1) rnr_lookup::waiters, (2) iphlpapi addr-change hook, (3) local registration scope */
+    w->refs.store(3, std::memory_order_relaxed);
+    std::vector<nsp_waiter *> dead;
+    bool attached = false;
+    {
+        tt::ScopedLock lk(rnr_lock);
+        if (rnr_lookup *l = rnr_get(h)) {
+            for (size_t i = l->waiters.size(); i-- > 0; ) {
+                if (l->waiters[i]->done.load(std::memory_order_acquire) != 0) {
+                    dead.push_back(l->waiters[i]);
+                    l->waiters.erase(l->waiters.begin() + (long)i);
+                }
+            }
+            l->waiters.push_back(w);
+            attached = true;
+        }
+    }
+    for (nsp_waiter *p : dead) nsp_waiter_release(p);
+    if (!attached) {
+        w->refs.store(1, std::memory_order_relaxed);
+        nsp_waiter_release(w);
+        set_wsa(WSA_INVALID_HANDLE);
+        return SOCKET_ERROR;
+    }
+    tt_iphlp_on_addr_change(nsp_addr_changed, w);
+    /* If WSALookupServiceEnd cancelled w before tt_iphlp_on_addr_change registered it, remove & drop hook ref */
+    if (w->done.load(std::memory_order_acquire) != 0) {
+        if (tt_iphlp_off_addr_change(nsp_addr_changed, w)) nsp_waiter_release(w);
+    }
+    nsp_waiter_release(w);
     set_wsa(WSA_IO_PENDING);
     return SOCKET_ERROR;
 }
@@ -2251,6 +2418,103 @@ int wsh_notify(void *ctx, SOCKET s, HANDLE tdi_addr, HANDLE tdi_conn, DWORD ev)
     }
     return 0;
 }
+template <bool V6>
+int wsh_get_sock_info(void *ctx, SOCKET s, HANDLE a, HANDLE cn, int lv, int opt, char *v, int *l)
+{
+    (void)a; (void)cn;
+    if (!l || !user_writable(l, sizeof *l)) return WSAEFAULT;
+    int cap = 0;
+    tt_read_once(cap, l);
+    if (cap < 0) return WSAEFAULT;
+    if (cap > 0 && (!v || !user_writable(v, (size_t)cap))) return WSAEFAULT;
+    if (lv == 0xFFFF /* SOL_SOCKET */ && opt == 0x700B /* SO_CONTEXT */) {
+        if (cap < 12) { *l = 12; return WSAENOBUFS; }
+        int triple[3] = { V6 ? WS_AF_INET6 : AF_INET, SOCK_STREAM, IPPROTO_TCP };
+        if (ctx) {
+            pthread_mutex_lock(&g_wsh_ctx_mu);
+            if (g_wsh_ctxs) {
+                for (WshOpenCtx *e : *g_wsh_ctxs) {
+                    if (e == ctx) { triple[0] = e->af; triple[1] = e->type; triple[2] = e->proto; break; }
+                }
+            }
+            pthread_mutex_unlock(&g_wsh_ctx_mu);
+        }
+        memcpy(v, triple, 12);
+        *l = 12;
+        return 0;
+    }
+    typedef int (WINAPI *fn_t)(SOCKET, int, int, char *, int *);
+    static void *slot;
+    auto fn = (fn_t)tt_cached_builtin(&slot, "ws2_32", "getsockopt");
+    if (!fn) return WSAENOPROTOOPT;
+    int prev = wsa_error;
+    int rc = fn(s, lv, opt, v, l);
+    int err = rc == 0 ? 0 : (wsa_error ? wsa_error : WSAENOPROTOOPT);
+    wsa_error = prev;
+    return err;
+}
+template <bool V6>
+int wsh_set_sock_info(void *ctx, SOCKET s, HANDLE a, HANDLE cn, int lv, int opt, char *v, int l)
+{
+    (void)a; (void)cn;
+    if (l < 0 || (l > 0 && (!v || !user_readable(v, (size_t)l)))) return WSAEFAULT;
+    if (lv == 0xFFFF /* SOL_SOCKET */ && opt == 0x700B /* SO_CONTEXT */) {
+        if (l < 12) return WSAEINVAL;
+        int triple[3] = {};
+        memcpy(triple, v, 12);
+        if (ctx) {
+            pthread_mutex_lock(&g_wsh_ctx_mu);
+            if (g_wsh_ctxs) {
+                for (WshOpenCtx *e : *g_wsh_ctxs) {
+                    if (e == ctx) { e->af = triple[0]; e->type = triple[1]; e->proto = triple[2]; break; }
+                }
+            }
+            pthread_mutex_unlock(&g_wsh_ctx_mu);
+        }
+        return 0;
+    }
+    typedef int (WINAPI *fn_t)(SOCKET, int, int, const char *, int);
+    static void *slot;
+    auto fn = (fn_t)tt_cached_builtin(&slot, "ws2_32", "setsockopt");
+    if (!fn) return WSAENOPROTOOPT;
+    int prev = wsa_error;
+    int rc = fn(s, lv, opt, v, l);
+    int err = rc == 0 ? 0 : (wsa_error ? wsa_error : WSAENOPROTOOPT);
+    wsa_error = prev;
+    return err;
+}
+template <bool V6>
+int wsh_ioctl(void *ctx, SOCKET s, HANDLE a, HANDLE cn, DWORD code, void *in, DWORD inl, void *out, DWORD outl, DWORD *ret, WSAOV *ov, void *cb, int *comp)
+{
+    (void)ctx; (void)a; (void)cn;
+    if (comp && !user_writable(comp, sizeof *comp)) return WSAEFAULT;
+    if (comp) *comp = 1;
+    typedef int (WINAPI *fn_t)(SOCKET, DWORD, void *, DWORD, void *, DWORD, DWORD *, WSAOV *, void *);
+    static void *slot;
+    auto fn = (fn_t)tt_cached_builtin(&slot, "ws2_32", "WSAIoctl");
+    if (!fn) return WSAEOPNOTSUPP;
+    int prev = wsa_error;
+    int rc = fn(s, code, in, inl, out, outl, ret, ov, cb);
+    int err = rc == 0 ? 0 : (wsa_error ? wsa_error : WSAEOPNOTSUPP);
+    wsa_error = prev;
+    if (err == WSA_IO_PENDING && comp) *comp = 0;
+    return err;
+}
+template <bool V6>
+int wsh_join_leaf(void *ctx, SOCKET s, HANDLE a, HANDLE cn, void *lc, SOCKET ls, void *sa, DWORD sl, void *cd, void *ced, void *sq, void *gq, DWORD fl)
+{
+    (void)ctx; (void)a; (void)cn; (void)lc; (void)ls;
+    DWORD need = V6 ? (DWORD)sizeof(struct sockaddr_in6) : (DWORD)sizeof(struct sockaddr_in);
+    if (!sa || sl < need || !user_readable(sa, need)) return WSAEFAULT;
+    uint16_t fam = 0;
+    memcpy(&fam, sa, sizeof fam);
+    if (fam != (V6 ? (uint16_t)WS_AF_INET6 : (uint16_t)AF_INET)) return WSAEAFNOSUPPORT;
+    int prev = wsa_error;
+    SOCKET rc = tt_WSAJoinLeaf(s, sa, (int)sl, cd, ced, sq, gq, fl);
+    int err = (rc != INVALID_SOCKET) ? 0 : (wsa_error ? wsa_error : WSAEOPNOTSUPP);
+    wsa_error = prev;
+    return err;
+}
 } // namespace
 
 static WINAPI int tt_Tcpip4_WSHAddressToString(void *a, DWORD l, void *p, WCHAR *s, DWORD *sl) { return wsh_addr_to_str<false>(a, l, p, s, sl); }
@@ -2269,19 +2533,19 @@ static WINAPI int tt_Tcpip4_WSHGetBroadcastSockaddr(void *ctx, void *sa, int *le
 static WINAPI int tt_Tcpip4_WSHGetProviderGuid(const WCHAR *n, WS_GUID *g) { return wsh_get_provider_guid<false>(n, g); }
 static WINAPI int tt_Tcpip4_WSHGetSockaddrType(const void *a, DWORD l, WshSockaddrInfo *i) { return wsh_get_sockaddr_type<false>(a, l, i); }
 static WINAPI int tt_Tcpip4_WSHGetSocketInformation(void *c, SOCKET s, HANDLE a, HANDLE cn, int lv, int opt, char *v, int *l)
-{ (void)c; (void)s; (void)a; (void)cn; (void)lv; (void)opt; (void)v; (void)l; return WSAENOPROTOOPT; }
+{ return wsh_get_sock_info<false>(c, s, a, cn, lv, opt, v, l); }
 static WINAPI int tt_Tcpip4_WSHGetWSAProtocolInfo(const WCHAR *n, WSAPROTOCOL_INFOW_ **i, DWORD *c) { return wsh_get_wsa_protocol_info<false>(n, i, c); }
 static WINAPI int tt_Tcpip4_WSHGetWildcardSockaddr(void *c, void *a, int *l) { return wsh_get_wildcard<false>(c, a, l); }
 static WINAPI DWORD tt_Tcpip4_WSHGetWinsockMapping(WshMapping *b, DWORD l) { return wsh_get_mapping<false>(b, l); }
 static WINAPI int tt_Tcpip4_WSHIoctl(void *c, SOCKET s, HANDLE a, HANDLE cn, DWORD code, void *in, DWORD inl, void *out, DWORD outl, DWORD *ret, WSAOV *ov, void *cb, int *comp)
-{ (void)c; (void)s; (void)a; (void)cn; (void)code; (void)in; (void)inl; (void)out; (void)outl; (void)ret; (void)ov; (void)cb; if (comp && user_writable(comp, sizeof *comp)) *comp = 1; return WSAEOPNOTSUPP; }
+{ return wsh_ioctl<false>(c, s, a, cn, code, in, inl, out, outl, ret, ov, cb, comp); }
 static WINAPI int tt_Tcpip4_WSHJoinLeaf(void *c, SOCKET s, HANDLE a, HANDLE cn, void *lc, SOCKET ls, void *sa, DWORD sl, void *cd, void *ced, void *sq, void *gq, DWORD fl)
-{ (void)c; (void)s; (void)a; (void)cn; (void)lc; (void)ls; (void)sa; (void)sl; (void)cd; (void)ced; (void)sq; (void)gq; (void)fl; return WSAEOPNOTSUPP; }
+{ return wsh_join_leaf<false>(c, s, a, cn, lc, ls, sa, sl, cd, ced, sq, gq, fl); }
 static WINAPI int tt_Tcpip4_WSHNotify(void *c, SOCKET s, HANDLE a, HANDLE cn, DWORD ev) { return wsh_notify<false>(c, s, a, cn, ev); }
 static WINAPI int tt_Tcpip4_WSHOpenSocket(int *af, int *t, int *p, WshUnicodeString *d, void **c, DWORD *ev) { return wsh_open_socket2<false>(af, t, p, 0, 0, d, c, ev); }
 static WINAPI int tt_Tcpip4_WSHOpenSocket2(int *af, int *t, int *p, DWORD g, DWORD f, WshUnicodeString *d, void **c, DWORD *ev) { return wsh_open_socket2<false>(af, t, p, g, f, d, c, ev); }
 static WINAPI int tt_Tcpip4_WSHSetSocketInformation(void *c, SOCKET s, HANDLE a, HANDLE cn, int lv, int opt, char *v, int l)
-{ (void)c; (void)s; (void)a; (void)cn; (void)lv; (void)opt; (void)v; (void)l; return WSAENOPROTOOPT; }
+{ return wsh_set_sock_info<false>(c, s, a, cn, lv, opt, v, l); }
 static WINAPI int tt_Tcpip4_WSHStringToAddress(WCHAR *s, DWORD af, void *p, void *a, int *l) { return wsh_str_to_addr<false>(s, af, p, a, l); }
 
 static WINAPI int tt_Tcpip6_WSHAddressToString(void *a, DWORD l, void *p, WCHAR *s, DWORD *sl) { return wsh_addr_to_str<true>(a, l, p, s, sl); }
@@ -2289,19 +2553,19 @@ static WINAPI int tt_Tcpip6_WSHEnumProtocols(const int *p, void *k, void *b, DWO
 static WINAPI int tt_Tcpip6_WSHGetProviderGuid(const WCHAR *n, WS_GUID *g) { return wsh_get_provider_guid<true>(n, g); }
 static WINAPI int tt_Tcpip6_WSHGetSockaddrType(const void *a, DWORD l, WshSockaddrInfo *i) { return wsh_get_sockaddr_type<true>(a, l, i); }
 static WINAPI int tt_Tcpip6_WSHGetSocketInformation(void *c, SOCKET s, HANDLE a, HANDLE cn, int lv, int opt, char *v, int *l)
-{ (void)c; (void)s; (void)a; (void)cn; (void)lv; (void)opt; (void)v; (void)l; return WSAENOPROTOOPT; }
+{ return wsh_get_sock_info<true>(c, s, a, cn, lv, opt, v, l); }
 static WINAPI int tt_Tcpip6_WSHGetWSAProtocolInfo(const WCHAR *n, WSAPROTOCOL_INFOW_ **i, DWORD *c) { return wsh_get_wsa_protocol_info<true>(n, i, c); }
 static WINAPI int tt_Tcpip6_WSHGetWildcardSockaddr(void *c, void *a, int *l) { return wsh_get_wildcard<true>(c, a, l); }
 static WINAPI DWORD tt_Tcpip6_WSHGetWinsockMapping(WshMapping *b, DWORD l) { return wsh_get_mapping<true>(b, l); }
 static WINAPI int tt_Tcpip6_WSHIoctl(void *c, SOCKET s, HANDLE a, HANDLE cn, DWORD code, void *in, DWORD inl, void *out, DWORD outl, DWORD *ret, WSAOV *ov, void *cb, int *comp)
-{ (void)c; (void)s; (void)a; (void)cn; (void)code; (void)in; (void)inl; (void)out; (void)outl; (void)ret; (void)ov; (void)cb; if (comp && user_writable(comp, sizeof *comp)) *comp = 1; return WSAEOPNOTSUPP; }
+{ return wsh_ioctl<true>(c, s, a, cn, code, in, inl, out, outl, ret, ov, cb, comp); }
 static WINAPI int tt_Tcpip6_WSHJoinLeaf(void *c, SOCKET s, HANDLE a, HANDLE cn, void *lc, SOCKET ls, void *sa, DWORD sl, void *cd, void *ced, void *sq, void *gq, DWORD fl)
-{ (void)c; (void)s; (void)a; (void)cn; (void)lc; (void)ls; (void)sa; (void)sl; (void)cd; (void)ced; (void)sq; (void)gq; (void)fl; return WSAEOPNOTSUPP; }
+{ return wsh_join_leaf<true>(c, s, a, cn, lc, ls, sa, sl, cd, ced, sq, gq, fl); }
 static WINAPI int tt_Tcpip6_WSHNotify(void *c, SOCKET s, HANDLE a, HANDLE cn, DWORD ev) { return wsh_notify<true>(c, s, a, cn, ev); }
 static WINAPI int tt_Tcpip6_WSHOpenSocket(int *af, int *t, int *p, WshUnicodeString *d, void **c, DWORD *ev) { return wsh_open_socket2<true>(af, t, p, 0, 0, d, c, ev); }
 static WINAPI int tt_Tcpip6_WSHOpenSocket2(int *af, int *t, int *p, DWORD g, DWORD f, WshUnicodeString *d, void **c, DWORD *ev) { return wsh_open_socket2<true>(af, t, p, g, f, d, c, ev); }
 static WINAPI int tt_Tcpip6_WSHSetSocketInformation(void *c, SOCKET s, HANDLE a, HANDLE cn, int lv, int opt, char *v, int l)
-{ (void)c; (void)s; (void)a; (void)cn; (void)lv; (void)opt; (void)v; (void)l; return WSAENOPROTOOPT; }
+{ return wsh_set_sock_info<true>(c, s, a, cn, lv, opt, v, l); }
 static WINAPI int tt_Tcpip6_WSHStringToAddress(WCHAR *s, DWORD af, void *p, void *a, int *l) { return wsh_str_to_addr<true>(s, af, p, a, l); }
 
 TT_EXPORTS("ws2_32", ws2_32_ws1, TT_X(WSALookupServiceBeginW), TT_X(WSALookupServiceNextW), TT_X(WSALookupServiceEnd),
