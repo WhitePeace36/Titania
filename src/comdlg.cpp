@@ -4,12 +4,15 @@
  * (CLSID_FileOpenDialog / CLSID_FileSaveDialog: IFileOpenDialog, IFileSaveDialog), whose shell items come from
  * shell32_pidl.cpp; and the simple functions for item ID lists (ILCreateFromPath, SHGetPathFromIDList, ILClone, ...).
  *
- * Hooks and dialog templates of OPENFILENAME cannot apply to the portal's dialog and are ignored.
+ * Hooks and dialog templates of OPENFILENAME route to the in-process dialog instead of the portal.
  */
 #include "portal.h"
 #include "nls.h"
 #include "com.h"
+#include "util/call_refs.h"
 #include "util/com_alloc.h"
+#include "util/com_box.h"
+#include "util/com_slots.h"
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
 #include "util/peek_len.h"
@@ -389,6 +392,20 @@ static bool ends_with_ext_ci(const wstr &name, const wstr &ext)
 
 /* Named external-linkage namespace (avoids GCC -O2 IPA devirtualization on COM vtables). */
 namespace comdlg_shell {
+struct PROPERTYKEY_cd { GUID fmtid; DWORD pid; };
+struct IPropertyStore_cd : tt::IUnknown {
+    virtual HRESULT WINAPI GetCount(DWORD *cProps) = 0;
+    virtual HRESULT WINAPI GetAt(DWORD iProp, PROPERTYKEY_cd *pkey) = 0;
+    virtual HRESULT WINAPI GetValue(const PROPERTYKEY_cd *key, PROPVARIANT *pv) = 0;
+    virtual HRESULT WINAPI SetValue(const PROPERTYKEY_cd *key, const PROPVARIANT *propvar) = 0;
+    virtual HRESULT WINAPI Commit() = 0;
+};
+struct IShellItem2_cd : IShellItem_ {
+    virtual HRESULT WINAPI GetPropertyStore(DWORD flags, const GUID &riid, void **ppv) = 0;
+};
+static constexpr GUID IID_IPropertyStore_cd = { 0x886D8EEB, 0x8CF2, 0x4446, { 0x8D, 0x02, 0xCD, 0xBA, 0x1D, 0xBD, 0xCF, 0x99 } };
+static constexpr GUID IID_IShellItem2_cd    = { 0x7E9FB0D3, 0x919F, 0x4307, { 0xAB, 0x2E, 0x9B, 0x18, 0x60, 0x31, 0x0C, 0x93 } };
+
 struct MinFolderView2_cd;
 struct MinShellView_cd final : public tt::IUnknown {
     LONG refs = 1;
@@ -1215,20 +1232,21 @@ BOOL file_dialog_headless(OFN *o, const OFN &snap, DWORD struct_sz, bool save, b
 
     HWND child = nullptr;
     bool custom_tmpl = false;
+    void *hook_fn = (snap.Flags & OFN_ENABLEHOOK) ? snap.lpfnHook : nullptr;
     if ((snap.Flags & OFN_ENABLETEMPLATEHANDLE) && snap.hInstance) {
         if (auto fn = (cdip_t)tt_builtin_lookup("user32", wide ? "CreateDialogIndirectParamW" : "CreateDialogIndirectParamA"))
-            child = fn(nullptr, (const void *)snap.hInstance, w, snap.lpfnHook, (LPARAM)o);
+            child = fn(nullptr, (const void *)snap.hInstance, w, hook_fn, (LPARAM)o);
         custom_tmpl = (child != nullptr);
     } else if ((snap.Flags & OFN_ENABLETEMPLATE) && snap.hInstance && snap.lpTemplateName) {
         if (auto fn = (cdp_t)tt_builtin_lookup("user32", wide ? "CreateDialogParamW" : "CreateDialogParamA"))
-            child = fn(snap.hInstance, snap.lpTemplateName, w, snap.lpfnHook, (LPARAM)o);
+            child = fn(snap.hInstance, snap.lpTemplateName, w, hook_fn, (LPARAM)o);
         custom_tmpl = (child != nullptr);
     }
     if (!child) {
         struct alignas(4) MinDlgTmpl { DWORD style, ex; WORD cdit; short x, y, cx, cy; WORD menu, cls, title; };
         MinDlgTmpl tmpl = { 0x40000400u /* WS_CHILD|DS_CONTROL */, 0, 0, 0, 0, 100, 40, 0, 0, 0 };
         if (auto fn = (cdip_t)tt_builtin_lookup("user32", wide ? "CreateDialogIndirectParamW" : "CreateDialogIndirectParamA"))
-            child = fn(nullptr, &tmpl, w, snap.lpfnHook, (LPARAM)o);
+            child = fn(nullptr, &tmpl, w, hook_fn, (LPARAM)o);
     }
     if (custom_tmpl && child) {
         struct RectCd { LONG left, top, right, bottom; };
@@ -1407,8 +1425,16 @@ BOOL file_dialog(OFN *o, bool save, bool wide)
     OFN snap = {};
     memcpy(&snap, o, struct_sz);
     bool has_hook = (snap.Flags & OFN_ENABLEHOOK) && snap.lpfnHook;
-    if ((!snap.lpstrFile || !snap.nMaxFile) && !has_hook) { dlg_error = CDERR_INITIALIZATION; return FALSE; }
-    if ((snap.Flags & (OFN_ENABLEHOOK | OFN_ENABLETEMPLATE)) && !has_hook) TT_FIXME("file dialog hooks/templates are not supported by the portal dialog\n");
+    bool has_tmpl = false;
+    if (snap.Flags & OFN_ENABLETEMPLATEHANDLE) {
+        if (!snap.hInstance) { dlg_error = 0x0004 /* CDERR_NOHINSTANCE */; return FALSE; }
+        has_tmpl = true;
+    } else if (snap.Flags & OFN_ENABLETEMPLATE) {
+        if (!snap.hInstance) { dlg_error = 0x0004 /* CDERR_NOHINSTANCE */; return FALSE; }
+        if (!snap.lpTemplateName) { dlg_error = 0x0003 /* CDERR_NOTEMPLATE */; return FALSE; }
+        has_tmpl = true;
+    }
+    if ((!snap.lpstrFile || !snap.nMaxFile) && !has_hook && !has_tmpl) { dlg_error = CDERR_INITIALIZATION; return FALSE; }
     auto pairs = filter_pairs(snap.lpstrFilter, wide);
     /* the starting folder and name: lpstrFile may hold a path */
     wstr initial = (snap.lpstrFile && snap.nMaxFile) ? str_in(snap.lpstrFile, wide) : wstr();
@@ -1423,7 +1449,7 @@ BOOL file_dialog(OFN *o, bool save, bool wide)
         DWORD n = ((DWORD (WINAPI *)(DWORD, WCHAR *))tt_builtin_lookup("kernel32", "GetCurrentDirectoryW"))(1024, cwd);
         if (n && n < 1024) dir = cwd;
     }
-    if (has_hook) return file_dialog_headless(o, snap, struct_sz, save, wide, pairs, dir, initial);
+    if (has_hook || has_tmpl) return file_dialog_headless(o, snap, struct_sz, save, wide, pairs, dir, initial);
 
     tt_portal_request req;
     req.kind = save ? tt_portal_request::SAVE : tt_portal_request::OPEN;
@@ -3248,6 +3274,7 @@ public:
     HRESULT WINAPI GetSelectedItems(IShellItemArray_ **out) override { return GetResults(out); }
 };
 class SaveDialog final : public DialogBase<SaveDialog, IFileSaveDialog_> {
+    tt::ComBox<comdlg_shell::IPropertyStore_cd> props_;
 public:
     SaveDialog() : DialogBase(true) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi_common(iid, out, IID_IFileSaveDialog); }
@@ -3276,19 +3303,140 @@ public:
         Release();
         return hr;
     }
-    HRESULT WINAPI SetProperties(void *) override { return S_OK; }
-    HRESULT WINAPI SetCollectedProperties(void *, BOOL) override { return S_OK; }
-    HRESULT WINAPI GetProperties(void **) override { return E_UNEXPECTED; }
+    HRESULT WINAPI SetProperties(void *pStore) override
+    {
+        tt_undo_left();
+        if (!pStore) { props_.reset(); return S_OK; }
+        if (!tt_probe_com_slots(pStore, { 0, 1, 2 }, false)) return E_INVALIDARG;
+        tt::UnwindUndo self_undo(static_cast<IFileSaveDialog_ *>(this), [](void *p) { static_cast<IFileSaveDialog_ *>(p)->Release(); });
+        AddRef();
+        GUID g = comdlg_shell::IID_IPropertyStore_cd;
+        asm volatile("" : "+m"(g));
+        comdlg_shell::IPropertyStore_cd *ps = nullptr;
+        HRESULT hr = E_NOINTERFACE;
+        {
+            tt::AppCall app;
+            hr = static_cast<tt::IUnknown *>(pStore)->QueryInterface(g, (void **)&ps);
+        }
+        HRESULT ret = S_OK;
+        if (hr < 0 || !ps) {
+            ret = hr < 0 ? hr : E_NOINTERFACE;
+        } else {
+            /* ComBox::adopt already releases ps on allocation failure. */
+            auto box = tt::ComBox<comdlg_shell::IPropertyStore_cd>::adopt(ps);
+            if (!box) ret = E_OUTOFMEMORY;
+            else props_ = std::move(box);
+        }
+        self_undo.end();
+        Release();
+        return ret;
+    }
+    HRESULT WINAPI SetCollectedProperties(void *pList, BOOL) override
+    {
+        tt_undo_left();
+        if (pList && !tt_probe_com_slots(pList, { 0, 1, 2 }, false)) return E_INVALIDARG;
+        if (!props_) {
+            typedef HRESULT (WINAPI *pscmps_t)(const GUID *, void **);
+            auto fn = (pscmps_t)tt_builtin_lookup("propsys", "PSCreateMemoryPropertyStore");
+            if (!fn) return E_OUTOFMEMORY;
+            GUID g = comdlg_shell::IID_IPropertyStore_cd;
+            asm volatile("" : "+m"(g));
+            comdlg_shell::IPropertyStore_cd *ps = nullptr;
+            HRESULT hr = fn(&g, (void **)&ps);
+            if (hr < 0 || !ps) return hr < 0 ? hr : E_OUTOFMEMORY;
+            auto box = tt::ComBox<comdlg_shell::IPropertyStore_cd>::adopt(ps);
+            if (!box) return E_OUTOFMEMORY;
+            props_ = std::move(box);
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI GetProperties(void **ppStore) override
+    {
+        tt_undo_left();
+        comdlg_shell::IPropertyStore_cd *ps = props_.get();
+        if (!ps) return E_UNEXPECTED; /* Win11 26100 leaves *ppStore untouched */
+        if (!ppStore || !tt_mem_writable(ppStore, sizeof(*ppStore))) return E_POINTER;
+        tt::UnwindUndo self_undo(static_cast<IFileSaveDialog_ *>(this), [](void *p) { static_cast<IFileSaveDialog_ *>(p)->Release(); });
+        AddRef();
+        if (tt_probe_com_slots(ps, { 1 }, false)) { tt::AppCall app; ps->AddRef(); }
+        *ppStore = ps;
+        self_undo.end();
+        Release();
+        return S_OK;
+    }
     HRESULT WINAPI ApplyProperties(IShellItem_ *psi, void *pStore, HWND, void *) override
     {
-        auto vtbl_ok = [](const void *p) -> bool {
-            if (!p || !tt_mem_readable(p, sizeof(void *))) return false;
-            const void *vt = nullptr;
-            memcpy(&vt, p, sizeof vt);
-            return vt && tt_mem_readable(vt, sizeof(void *) * 3);
-        };
-        if (!vtbl_ok(psi) || !vtbl_ok(pStore)) return E_INVALIDARG;
-        return S_OK;
+        tt_undo_left();
+        if (!tt_probe_com_slots(psi, { 0, 1, 2 }, false) || !tt_probe_com_slots(pStore, { 0, 1, 2 }, false))
+            return E_INVALIDARG;
+        tt::UnwindUndo self_undo(static_cast<IFileSaveDialog_ *>(this), [](void *p) { static_cast<IFileSaveDialog_ *>(p)->Release(); });
+        AddRef();
+        HRESULT ret = S_OK;
+        {
+            tt::CallRefs refs;
+            GUID g_ps = comdlg_shell::IID_IPropertyStore_cd;
+            GUID g_si2 = comdlg_shell::IID_IShellItem2_cd;
+            asm volatile("" : "+m"(g_ps), "+m"(g_si2));
+            comdlg_shell::IPropertyStore_cd *src_ps = nullptr;
+            comdlg_shell::IShellItem2_cd *si2 = nullptr;
+            HRESULT q1 = E_NOINTERFACE, q2 = E_NOINTERFACE;
+            { tt::AppCall app; q1 = static_cast<tt::IUnknown *>(pStore)->QueryInterface(g_ps, (void **)&src_ps); }
+            if (q1 >= 0 && src_ps) refs.hold(src_ps);
+            { tt::AppCall app; q2 = psi->QueryInterface(g_si2, (void **)&si2); }
+            if (q2 >= 0 && si2) refs.hold(si2);
+            if (q1 < 0 && q1 != E_NOINTERFACE) {
+                ret = q1;
+            } else if (q2 < 0 && q2 != E_NOINTERFACE) {
+                ret = q2;
+            } else if (q1 >= 0 && src_ps && q2 >= 0 && si2) {
+                if (!tt_probe_com_slots(src_ps, { 3, 4, 5 }, false) || !tt_probe_com_slots(si2, { 8 }, false)) {
+                    ret = E_INVALIDARG;
+                } else {
+                    comdlg_shell::IPropertyStore_cd *dst_ps = nullptr;
+                    HRESULT ghr = E_FAIL;
+                    { tt::AppCall app; ghr = si2->GetPropertyStore(2 /* GPS_READWRITE */, g_ps, (void **)&dst_ps); }
+                    if (ghr < 0 || !dst_ps) {
+                        ret = ghr < 0 ? ghr : E_FAIL;
+                    } else {
+                        refs.hold(dst_ps);
+                        if (!tt_probe_com_slots(dst_ps, { 6, 7 }, false)) {
+                            ret = E_INVALIDARG;
+                        } else {
+                            DWORD cnt = 0;
+                            HRESULT chr = E_FAIL;
+                            { tt::AppCall app; chr = src_ps->GetCount(&cnt); }
+                            if (chr < 0) {
+                                ret = chr;
+                            } else {
+                                for (DWORD i = 0; i < cnt && ret >= 0; ++i) {
+                                    comdlg_shell::PROPERTYKEY_cd pk = {};
+                                    PROPVARIANT pv = {};
+                                    HRESULT ahr = E_FAIL, vhr = E_FAIL;
+                                    { tt::AppCall app; ahr = src_ps->GetAt(i, &pk); }
+                                    if (ahr < 0) { ret = ahr; break; }
+                                    { tt::AppCall app; vhr = src_ps->GetValue(&pk, &pv); }
+                                    if (vhr < 0) { ret = vhr; break; }
+                                    tt::UnwindUndo pv_undo(&pv, [](void *p) { tt_PropVariantClear((PROPVARIANT *)p); });
+                                    HRESULT shr = S_OK;
+                                    { tt::AppCall app; shr = dst_ps->SetValue(&pk, &pv); }
+                                    pv_undo.end();
+                                    tt_PropVariantClear(&pv);
+                                    if (shr < 0) { ret = shr; break; }
+                                }
+                                if (ret >= 0) {
+                                    HRESULT cmhr = S_OK;
+                                    { tt::AppCall app; cmhr = dst_ps->Commit(); }
+                                    if (cmhr < 0) ret = cmhr;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self_undo.end();
+        Release();
+        return ret;
     }
 };
 

@@ -3,7 +3,10 @@
  * key-prov discovery, key identifier properties, I_CertUpdateStore, and I_Crypt* internal helpers.
  */
 #include "crypt_int.h"
+#include "http.h"
 #include "util/code_ptr.h"
+#include "util/endian.h"
+#include "util/filetime.h"
 #include "util/guest_copy.h"
 #include "util/peek_len.h"
 #include "util/try_alloc.h"
@@ -13,11 +16,15 @@
 #include "util/reg_set.h"
 #include "util/unwind_undo.h"
 #include "util/io_threads.h"
+#include "util/wipe.h"
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include <algorithm>
+#include <atomic>
 #include <climits>
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
+#include <openssl/ocsp.h>
+#include <openssl/x509v3.h>
 #include <pthread.h>
 #include <string.h>
 #include <map>
@@ -2366,10 +2373,22 @@ struct ObjLocator {
     std::vector<BYTE> id;
     bool changed = false;
 };
+struct CERT_SERVER_OCSP_RESPONSE_CONTEXT_ {
+    DWORD cbSize;
+    BYTE *pbEncodedOcspResponse;
+    DWORD cbEncodedOcspResponse;
+};
+struct OcspRespCtxObj {
+    CERT_SERVER_OCSP_RESPONSE_CONTEXT_ pub{};
+    std::atomic<int> refs{1};
+    std::vector<BYTE> der;
+};
 struct ServerOcspObj {
     DWORD magic = 0x5053434Fu;
     int refs = 1;
-    const CERT_CONTEXT *cert = nullptr;
+    const CERT_CONTEXT *leaf = nullptr;
+    const CERT_CONTEXT *issuer = nullptr;
+    OcspRespCtxObj *cached = nullptr;
 };
 struct DefCtxObj {
     DWORD magic = 0x58544344u;
@@ -2380,6 +2399,7 @@ struct DefCtxObj {
 pthread_mutex_t g_cr26_mu = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_map<uintptr_t, ObjLocator *> g_locators;
 std::unordered_map<uintptr_t, ServerOcspObj *> g_ocsp_objs;
+std::unordered_map<uintptr_t, OcspRespCtxObj *> g_ocsp_ctxs;
 std::unordered_map<uintptr_t, DefCtxObj *> g_def_ctxs;
 std::unordered_map<uintptr_t, std::vector<const CERT_CONTEXT *>> g_scard_stores;
 uintptr_t g_cr26_next = 0x91000;
@@ -2466,12 +2486,101 @@ static WINAPI BOOL tt_CryptObjectLocatorIsChanged(void *h)
 }
 
 /* Server OCSP Response (6) */
+static bool cr26_http_url_ok(const std::string &url)
+{
+    if (url.size() < 8) return false;
+    bool http = tt_ascii_strncasecmp(url.c_str(), "http://", 7) == 0;
+    bool https = !http && tt_ascii_strncasecmp(url.c_str(), "https://", 8) == 0;
+    if (!http && !https) return false;
+    for (unsigned char ch : url) {
+        if (ch == 0 || ch == '\r' || ch == '\n') return false;
+    }
+    return true;
+}
+
+static bool cr26_http_post(const std::string &url, const char *ctype, const char *accept,
+                           const BYTE *req, size_t req_len, DWORD timeout_ms, tt::TryBuf &out)
+{
+    if (!tt_http_available() || !cr26_http_url_ok(url) || !req || !req_len) return false;
+    auto *r = new (std::nothrow) tt_http_req();
+    if (!r) return false;
+    tt::UnwindUndo r_undo(r, [](void *p) { auto *q = (tt_http_req *)p; tt_http_stop(q); delete q; });
+    auto finish = [&]() { r_undo.end(); tt_http_stop(r); delete r; };
+    r->method = "POST";
+    r->url = url;
+    r->agent = "Microsoft-CryptoAPI/10.0";
+    r->cookies = false;
+    r->headers.push_back({ "Content-Type", ctype });
+    r->headers.push_back({ "Accept", accept });
+    r->headers.push_back({ "Cache-Control", "no-cache" });
+    r->upload_total = req_len;
+    r->connect_ms = timeout_ms ? (long)timeout_ms : 15000;
+    r->recv_ms = r->connect_ms;
+    r->total_ms = r->connect_ms;
+    if (!tt_http_start(r)) { finish(); return false; }
+    if (!tt_http_write(r, req, req_len) || !tt_http_wait_headers(r)) { finish(); return false; }
+    if (tt_http_status(r) != 200) { finish(); return false; }
+    std::vector<BYTE> chunk(16384u);
+    for (;;) {
+        ssize_t got = tt_http_read(r, chunk.data(), chunk.size(), false);
+        if (got < 0) { finish(); return false; }
+        if (got == 0) break;
+        if (!out.append(chunk.data(), (size_t)got)) { finish(); return false; }
+    }
+    bool ok = tt_http_get_err(r) == TT_HTTP_OK && out.size() > 0;
+    finish();
+    return ok;
+}
+
+static void ocsp_ctx_release_by_key(uintptr_t key)
+{
+    if (!key) return;
+    OcspRespCtxObj *del_obj = nullptr;
+    pthread_mutex_lock(&g_cr26_mu);
+    auto it = g_ocsp_ctxs.find(key);
+    if (it != g_ocsp_ctxs.end()) {
+        if (it->second->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            del_obj = it->second;
+            g_ocsp_ctxs.erase(it);
+        }
+    }
+    pthread_mutex_unlock(&g_cr26_mu);
+    delete del_obj;
+}
+
 static WINAPI void *tt_CertOpenServerOcspResponse(const void *chain_ctx, DWORD flags, void *reserved)
 {
     (void)flags; (void)reserved;
     if (!chain_ctx || !tt_mem_readable(chain_ctx, sizeof(DWORD))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     auto *obj = new (std::nothrow) ServerOcspObj;
     if (!obj) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    /* Extract leaf (and optional issuer) CERT_CONTEXT from PCCERT_CHAIN_CONTEXT */
+    struct CHAIN_ELEM_ { DWORD cbSize; const CERT_CONTEXT *pCertContext; };
+    struct SIMPLE_CHAIN_ { DWORD cbSize; DWORD err, info; DWORD cElement; CHAIN_ELEM_ **rgpElement; };
+    struct CHAIN_CTX_ { DWORD cbSize; DWORD err, info; DWORD cChain; SIMPLE_CHAIN_ **rgpChain; };
+    CHAIN_CTX_ cc{};
+    auto dup_fn = api<const CERT_CONTEXT *(WINAPI *)(const CERT_CONTEXT *)>("crypt32", "CertDuplicateCertificateContext");
+    if (dup_fn && tt_peek_copy(&cc, chain_ctx, sizeof(cc)) && cc.cbSize >= sizeof(cc) && cc.cChain > 0 && cc.rgpChain) {
+        SIMPLE_CHAIN_ *sc_ptr = nullptr;
+        SIMPLE_CHAIN_ sc{};
+        if (tt_peek_copy(&sc_ptr, cc.rgpChain, sizeof(sc_ptr)) && sc_ptr &&
+            tt_peek_copy(&sc, sc_ptr, sizeof(sc)) && sc.cElement > 0 && sc.rgpElement) {
+            CHAIN_ELEM_ *e0_ptr = nullptr;
+            CHAIN_ELEM_ e0{};
+            if (tt_peek_copy(&e0_ptr, sc.rgpElement, sizeof(e0_ptr)) && e0_ptr &&
+                tt_peek_copy(&e0, e0_ptr, sizeof(e0)) && e0.pCertContext && cert_is(e0.pCertContext)) {
+                obj->leaf = dup_fn(e0.pCertContext);
+            }
+            if (sc.cElement >= 2) {
+                CHAIN_ELEM_ *e1_ptr = nullptr;
+                CHAIN_ELEM_ e1{};
+                if (tt_peek_copy(&e1_ptr, sc.rgpElement + 1, sizeof(e1_ptr)) && e1_ptr &&
+                    tt_peek_copy(&e1, e1_ptr, sizeof(e1)) && e1.pCertContext && cert_is(e1.pCertContext)) {
+                    obj->issuer = dup_fn(e1.pCertContext);
+                }
+            }
+        }
+    }
     pthread_mutex_lock(&g_cr26_mu);
     uintptr_t id = g_cr26_next++;
     g_ocsp_objs[id] = obj;
@@ -2495,19 +2604,143 @@ static WINAPI void tt_CertCloseServerOcspResponse(void *h, DWORD flags)
         if (--it->second->refs <= 0) { obj = it->second; g_ocsp_objs.erase(it); }
     }
     pthread_mutex_unlock(&g_cr26_mu);
-    if (obj) { obj->magic = 0; delete obj; }
+    if (obj) {
+        if (obj->cached) ocsp_ctx_release_by_key((uintptr_t)&obj->cached->pub);
+        if (obj->leaf) cert_free(obj->leaf);
+        if (obj->issuer) cert_free(obj->issuer);
+        obj->magic = 0;
+        delete obj;
+    }
 }
 static WINAPI const void *tt_CertGetServerOcspResponseContext(void *h, DWORD flags, void *reserved)
 {
     (void)flags; (void)reserved;
+    auto dup_fn = api<const CERT_CONTEXT *(WINAPI *)(const CERT_CONTEXT *)>("crypt32", "CertDuplicateCertificateContext");
+    const CERT_CONTEXT *leaf = nullptr;
+    const CERT_CONTEXT *issuer = nullptr;
+    OcspRespCtxObj *cached = nullptr;
+    bool found = false;
     pthread_mutex_lock(&g_cr26_mu);
-    bool ok = g_ocsp_objs.count((uintptr_t)h) > 0;
+    auto it = g_ocsp_objs.find((uintptr_t)h);
+    if (it != g_ocsp_objs.end()) {
+        found = true;
+        if (it->second->cached) {
+            cached = it->second->cached;
+            cached->refs.fetch_add(1, std::memory_order_relaxed);
+        } else if (dup_fn && it->second->leaf) {
+            leaf = dup_fn(it->second->leaf);
+            if (it->second->issuer) issuer = dup_fn(it->second->issuer);
+        }
+    }
     pthread_mutex_unlock(&g_cr26_mu);
-    tt_set_last_error(ok ? E_NOT_FOUND : ERROR_INVALID_HANDLE);
-    return nullptr;
+    if (!found) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
+    if (cached) return &cached->pub;
+    if (!leaf) { tt_set_last_error(E_NOT_FOUND); return nullptr; }
+
+    /* Collect OCSP AIA URLs from the leaf certificate */
+    std::vector<std::string> urls;
+    X509 *xc = cert_x509(leaf);
+    X509 *xi = issuer ? cert_x509(issuer) : xc;
+    if (xc) {
+        AUTHORITY_INFO_ACCESS *aia = (AUTHORITY_INFO_ACCESS *)X509_get_ext_d2i(xc, NID_info_access, nullptr, nullptr);
+        if (aia) {
+            for (int i = 0; i < sk_ACCESS_DESCRIPTION_num(aia); ++i) {
+                ACCESS_DESCRIPTION *ad = sk_ACCESS_DESCRIPTION_value(aia, i);
+                if (ad && OBJ_obj2nid(ad->method) == NID_ad_OCSP &&
+                    ad->location && ad->location->type == GEN_URI && ad->location->d.uniformResourceIdentifier) {
+                    const char *s = (const char *)ASN1_STRING_get0_data(ad->location->d.uniformResourceIdentifier);
+                    int slen = ASN1_STRING_get_length(ad->location->d.uniformResourceIdentifier);
+                    if (s && slen > 0) urls.emplace_back(s, (size_t)slen);
+                }
+            }
+            AUTHORITY_INFO_ACCESS_free(aia);
+        }
+    }
+
+    std::vector<BYTE> req_der;
+    if (xc && xi && !urls.empty()) {
+        OCSP_CERTID *cid = OCSP_cert_to_id(EVP_sha1(), xc, xi);
+        OCSP_REQUEST *req = cid ? OCSP_REQUEST_new() : nullptr;
+        if (req && OCSP_request_add0_id(req, cid)) {
+            cid = nullptr;
+            int len = i2d_OCSP_REQUEST(req, nullptr);
+            if (len > 0 && tt::try_alloc_probe((size_t)len)) {
+                req_der.resize((size_t)len);
+                unsigned char *p = req_der.data();
+                if (i2d_OCSP_REQUEST(req, &p) != len) req_der.clear();
+            }
+        }
+        if (cid) OCSP_CERTID_free(cid);
+        if (req) OCSP_REQUEST_free(req);
+    }
+    cert_free(leaf);
+    if (issuer) cert_free(issuer);
+
+    tt::TryBuf resp_der;
+    bool got_ok = false;
+    if (!req_der.empty()) {
+        for (const std::string &u : urls) {
+            resp_der = tt::TryBuf();
+            if (cr26_http_post(u, "application/ocsp-request", "application/ocsp-response",
+                               req_der.data(), req_der.size(), 10000, resp_der)) {
+                const unsigned char *p = (const unsigned char *)resp_der.data();
+                OCSP_RESPONSE *r = d2i_OCSP_RESPONSE(nullptr, &p, (long)resp_der.size());
+                if (r) {
+                    OCSP_RESPONSE_free(r);
+                    got_ok = true;
+                    break;
+                }
+            }
+        }
+    }
+    if (!got_ok || resp_der.size() == 0 || resp_der.size() > 0xFFFFFFFFu) {
+        tt_set_last_error(E_NOT_FOUND);
+        return nullptr;
+    }
+    auto *ctx = new (std::nothrow) OcspRespCtxObj();
+    if (!ctx || !tt::try_alloc_probe(resp_der.size())) {
+        delete ctx;
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
+    ctx->der.assign(resp_der.data(), resp_der.data() + resp_der.size());
+    ctx->pub.cbSize = sizeof(CERT_SERVER_OCSP_RESPONSE_CONTEXT_);
+    ctx->pub.pbEncodedOcspResponse = ctx->der.data();
+    ctx->pub.cbEncodedOcspResponse = (DWORD)ctx->der.size();
+
+    OcspRespCtxObj *ret = ctx;
+    bool discard_new = false;
+    pthread_mutex_lock(&g_cr26_mu);
+    auto it2 = g_ocsp_objs.find((uintptr_t)h);
+    if (it2 != g_ocsp_objs.end()) {
+        if (it2->second->cached) {
+            ret = it2->second->cached;
+            ret->refs.fetch_add(1, std::memory_order_relaxed);
+            discard_new = true;
+        } else {
+            g_ocsp_ctxs[(uintptr_t)&ctx->pub] = ctx;
+            ctx->refs.fetch_add(1, std::memory_order_relaxed); /* one for cache, one for caller */
+            it2->second->cached = ctx;
+        }
+    } else {
+        g_ocsp_ctxs[(uintptr_t)&ctx->pub] = ctx; /* caller owns the sole ref */
+    }
+    pthread_mutex_unlock(&g_cr26_mu);
+    if (discard_new) delete ctx;
+    return &ret->pub;
 }
-static WINAPI void tt_CertAddRefServerOcspResponseContext(const void *ctx) { (void)ctx; }
-static WINAPI void tt_CertFreeServerOcspResponseContext(const void *ctx) { (void)ctx; }
+static WINAPI void tt_CertAddRefServerOcspResponseContext(const void *ctx)
+{
+    if (!ctx) return;
+    pthread_mutex_lock(&g_cr26_mu);
+    auto it = g_ocsp_ctxs.find((uintptr_t)ctx);
+    if (it != g_ocsp_ctxs.end()) it->second->refs.fetch_add(1, std::memory_order_relaxed);
+    pthread_mutex_unlock(&g_cr26_mu);
+}
+static WINAPI void tt_CertFreeServerOcspResponseContext(const void *ctx)
+{
+    ocsp_ctx_release_by_key((uintptr_t)ctx);
+}
 
 /* Key Identifier Properties (3) */
 static WINAPI BOOL tt_CryptGetKeyIdentifierProperty(const BLOB *key_id, DWORD prop_id, DWORD flags,
@@ -2874,9 +3107,133 @@ static WINAPI BOOL tt_CertRetrieveLogoOrBiometricInfo(const CERT_CONTEXT *cert, 
 static WINAPI BOOL tt_CryptExportPublicKeyInfoFromBCryptKeyHandle(HANDLE key, DWORD enc, const char *oid, DWORD flags,
                                                                   void *aux, void *info, DWORD *cb)
 {
-    (void)enc; (void)oid; (void)flags; (void)aux; (void)info;
-    if (!key || !cb || !tt_mem_writable(cb, sizeof *cb)) return fail(ERROR_INVALID_PARAMETER);
-    return fail(ERROR_NOT_SUPPORTED);
+    (void)flags; (void)aux;
+    if (!key) return fail(0xC0000008u /* STATUS_INVALID_HANDLE */);
+    if ((enc & 0xFFFFu) == 0) return fail(ERROR_FILE_NOT_FOUND);
+    if (!cb || !tt_mem_writable(cb, sizeof *cb)) return fail(ERROR_INVALID_PARAMETER);
+    std::string caller_oid;
+    if (oid) {
+        size_t n = 0;
+        if (!tt_peek_len(oid, &n)) return fail(ERROR_INVALID_PARAMETER);
+        if (n > 0) caller_oid.assign(oid, n);
+    }
+    typedef LONG (WINAPI *exp_fn_t)(HANDLE, HANDLE, const WCHAR *, BYTE *, ULONG, ULONG *, ULONG);
+    auto pExport = api<exp_fn_t>("bcrypt", "BCryptExportKey");
+    if (!pExport) return fail(ERROR_NOT_SUPPORTED);
+    ULONG blen = 0;
+    LONG st = pExport(key, nullptr, (const WCHAR *)u"PUBLICBLOB", nullptr, 0, &blen, 0);
+    if (st != 0 || blen < 8) return fail(ERROR_INVALID_PARAMETER);
+    if (!tt::try_alloc_probe(blen)) return fail(ERROR_NOT_ENOUGH_MEMORY);
+    std::vector<BYTE> blob(blen);
+    if (pExport(key, nullptr, (const WCHAR *)u"PUBLICBLOB", blob.data(), blen, &blen, 0) != 0 || blen < 8)
+        return fail(ERROR_INVALID_PARAMETER);
+    blob.resize(blen);
+
+    std::string alg_oid;
+    std::vector<BYTE> alg_params;
+    std::vector<BYTE> pub_bits;
+    DWORD magic = tt_rd32_le(blob.data());
+
+    if (magic == 0x31415352u /* BCRYPT_RSAPUBLIC_MAGIC "RSA1" */) {
+        if (blob.size() < 24) return fail(ERROR_INVALID_DATA);
+        DWORD cb_exp = tt_rd32_le(blob.data() + 8);
+        DWORD cb_mod = tt_rd32_le(blob.data() + 12);
+        size_t need = 24u;
+        if (!tt::checked_add(need, (size_t)cb_exp, &need) || !tt::checked_add(need, (size_t)cb_mod, &need) ||
+            need > blob.size() || !cb_exp || !cb_mod)
+            return fail(ERROR_INVALID_DATA);
+        const BYTE *p_exp = blob.data() + 24;
+        const BYTE *p_mod = p_exp + cb_exp;
+        std::vector<BYTE> seq;
+        append(seq, der_uint_be(p_mod, cb_mod));
+        append(seq, der_uint_be(p_exp, cb_exp));
+        pub_bits = der_wrap(0x30, seq);
+        alg_oid = caller_oid.empty() ? "1.2.840.113549.1.1.1" : caller_oid;
+        alg_params = { 0x05, 0x00 }; /* ASN.1 NULL */
+    } else if (magic == 0x31534345u || magic == 0x314B4345u || /* ECS1/ECK1 P-256 */
+               magic == 0x33534345u || magic == 0x334B4345u || /* ECS3/ECK3 P-384 */
+               magic == 0x35534345u || magic == 0x354B4345u || /* ECS5/ECK5 P-521 */
+               magic == 0x50444345u || magic == 0x504B4345u) { /* ECDP/ECKP generic */
+        DWORD cb_key = tt_rd32_le(blob.data() + 4);
+        size_t xy = 0, need = 0;
+        if (!cb_key || !tt::checked_mul((size_t)cb_key, (size_t)2u, &xy) ||
+            !tt::checked_add((size_t)8u, xy, &need) || need > blob.size())
+            return fail(ERROR_INVALID_DATA);
+        const char *curve_oid = nullptr;
+        if (magic == 0x31534345u || magic == 0x314B4345u) {
+            if (cb_key == 32) curve_oid = "1.2.840.10045.3.1.7";
+        } else if (magic == 0x33534345u || magic == 0x334B4345u) {
+            if (cb_key == 48) curve_oid = "1.3.132.0.34";
+        } else if (magic == 0x35534345u || magic == 0x354B4345u) {
+            if (cb_key == 66) curve_oid = "1.3.132.0.35";
+        } else {
+            /* Generic ECC magic (ECDP/ECKP): query ECCCurveName so Curve25519 is not mislabeled as NIST P-256. */
+            typedef LONG (WINAPI *getp_fn_t)(HANDLE, const WCHAR *, BYTE *, ULONG, ULONG *, ULONG);
+            auto pGetProp = api<getp_fn_t>("bcrypt", "BCryptGetProperty");
+            WCHAR cname[64] = {};
+            ULONG clen = 0;
+            if (pGetProp && pGetProp(key, (const WCHAR *)u"ECCCurveName", (BYTE *)cname, sizeof(cname) - 2, &clen, 0) == 0) {
+                std::string cn;
+                for (size_t i = 0; i < clen / 2 && cname[i]; ++i) cn.push_back((char)cname[i]);
+                if ((cn == "nistP256" || cn == "secP256r1") && cb_key == 32) curve_oid = "1.2.840.10045.3.1.7";
+                else if ((cn == "nistP384" || cn == "secP384r1") && cb_key == 48) curve_oid = "1.3.132.0.34";
+                else if ((cn == "nistP521" || cn == "secP521r1") && cb_key == 66) curve_oid = "1.3.132.0.35";
+            }
+        }
+        if (!curve_oid) return fail(ERROR_NOT_SUPPORTED);
+        alg_oid = caller_oid.empty() ? "1.2.840.10045.2.1" : caller_oid;
+        alg_params = der_oid(curve_oid);
+        pub_bits.reserve(1u + xy);
+        pub_bits.push_back(0x04); /* uncompressed EC point */
+        pub_bits.insert(pub_bits.end(), blob.data() + 8, blob.data() + 8 + xy);
+    } else if (magic == 0x42505344u /* DSPB v1 */ || magic == 0x32425044u /* DPB2 v2 */) {
+        DWORD cb_key = tt_rd32_le(blob.data() + 4);
+        size_t q_off = 0, q_len = 0, p_off = 0;
+        if (magic == 0x42505344u) {
+            q_off = 32; q_len = 20; p_off = 52;
+        } else {
+            if (blob.size() < 28) return fail(ERROR_INVALID_DATA);
+            DWORD cb_seed = tt_rd32_le(blob.data() + 16);
+            DWORD cb_grp = tt_rd32_le(blob.data() + 20);
+            q_len = cb_grp;
+            if (!tt::checked_add((size_t)28u, (size_t)cb_seed, &q_off) ||
+                !tt::checked_add(q_off, q_len, &p_off))
+                return fail(ERROR_INVALID_DATA);
+        }
+        size_t k3 = 0, need = 0;
+        if (!cb_key || !q_len || !tt::checked_mul((size_t)cb_key, (size_t)3u, &k3) ||
+            !tt::checked_add(p_off, k3, &need) || need > blob.size())
+            return fail(ERROR_INVALID_DATA);
+        const BYTE *q_ptr = blob.data() + q_off;
+        const BYTE *p_ptr = blob.data() + p_off;
+        const BYTE *g_ptr = p_ptr + cb_key;
+        const BYTE *y_ptr = g_ptr + cb_key;
+        std::vector<BYTE> dss_p;
+        append(dss_p, der_uint_be(p_ptr, cb_key));
+        append(dss_p, der_uint_be(q_ptr, q_len));
+        append(dss_p, der_uint_be(g_ptr, cb_key));
+        alg_params = der_wrap(0x30, dss_p);
+        pub_bits = der_uint_be(y_ptr, cb_key);
+        alg_oid = caller_oid.empty() ? "1.2.840.10040.4.1" : caller_oid;
+    } else {
+        return fail(ERROR_NOT_SUPPORTED);
+    }
+
+    return fill_out(info, cb, [&](packer &pk) -> size_t {
+        SPKI *spki = pk.alloc<SPKI>();
+        char *oid_p = pk.str(alg_oid);
+        BYTE *prm_p = alg_params.empty() ? nullptr : pk.bytes(alg_params.data(), alg_params.size());
+        BYTE *key_p = pub_bits.empty() ? nullptr : pk.bytes(pub_bits.data(), pub_bits.size());
+        if (spki) {
+            spki->Algorithm.pszObjId = oid_p;
+            spki->Algorithm.Parameters.cbData = (DWORD)alg_params.size();
+            spki->Algorithm.Parameters.pbData = prm_p;
+            spki->PublicKey.cbData = (DWORD)pub_bits.size();
+            spki->PublicKey.pbData = key_p;
+            spki->PublicKey.cUnusedBits = 0;
+        }
+        return pk.pos;
+    });
 }
 static WINAPI BOOL tt_CryptInstallDefaultContext(ULONG_PTR prov, DWORD type, const void *param, DWORD flags, void *res, void **out)
 {
@@ -2904,29 +3261,421 @@ static WINAPI BOOL tt_CryptUninstallDefaultContext(void *ctx, DWORD flags, void 
     obj->magic = 0; delete obj;
     return TRUE;
 }
+
+namespace {
+struct CRYPT_TIMESTAMP_PARA_ {
+    const char *pszTSAPolicyId;
+    BOOL fRequestCerts;
+    BLOB Nonce;
+    DWORD cExtension;
+    EXT *rgExtension;
+};
+struct CRYPT_TIMESTAMP_ACCURACY_ { DWORD dwSeconds, dwMillis, dwMicros; };
+struct CRYPT_TIMESTAMP_INFO_ {
+    DWORD dwVersion;
+    char *pszTSAPolicyId;
+    ALGID HashAlgorithm;
+    BLOB HashedMessage;
+    BLOB SerialNumber;
+    FT ftTime;
+    CRYPT_TIMESTAMP_ACCURACY_ *pvAccuracy;
+    BOOL fOrdering;
+    BLOB Nonce;
+    BLOB Tsa;
+    DWORD cExtension;
+    EXT *rgExtension;
+};
+struct CRYPT_TIMESTAMP_CONTEXT_ {
+    DWORD cbEncoded;
+    BYTE *pbEncoded;
+    CRYPT_TIMESTAMP_INFO_ *pTimeStamp;
+};
+
+static bool parse_gentime_ft(const BYTE *s, size_t n, FT &out)
+{
+    if (n < 15 || s[n - 1] != 'Z') return false;
+    auto dig = [&](size_t off, size_t len, int &v) -> bool {
+        v = 0;
+        for (size_t i = 0; i < len; ++i) {
+            if (off + i >= n || s[off + i] < '0' || s[off + i] > '9') return false;
+            v = v * 10 + (s[off + i] - '0');
+        }
+        return true;
+    };
+    int yr, mo, dy, hr, mn, sc;
+    if (!dig(0, 4, yr) || !dig(4, 2, mo) || !dig(6, 2, dy) ||
+        !dig(8, 2, hr) || !dig(10, 2, mn) || !dig(12, 2, sc))
+        return false;
+    int max_day = tt_days_in_month(yr, mo);
+    if (max_day == 0 || dy < 1 || dy > max_day || hr > 23 || mn > 59 || sc > 60) return false;
+    uint64_t frac_100ns = 0;
+    if (n > 15) {
+        if (s[14] != '.' || n < 17) return false;
+        uint64_t scale = 1000000ULL; /* first fractional digit = 0.1s = 10^6 ticks of 100ns */
+        for (size_t i = 15; i < n - 1; ++i) {
+            if (s[i] < '0' || s[i] > '9') return false;
+            if (scale > 0) {
+                frac_100ns += (uint64_t)(s[i] - '0') * scale;
+                scale /= 10ULL;
+            }
+        }
+    }
+    int64_t days = tt_days_from_civil(yr, mo, dy);
+    int64_t unix_sec = days * 86400ll + (int64_t)hr * 3600ll + (int64_t)mn * 60ll + (int64_t)sc;
+    uint64_t ft100 = tt_unix_sec_to_ft100(unix_sec);
+    if (ft100 <= (uint64_t)INT64_MAX - frac_100ns) ft100 += frac_100ns;
+    out = ft_of(ft100);
+    return true;
+}
+
+static const CERT_CONTEXT *WINAPI ts_get_signer_cert_cb(void *pvGetArg, DWORD enc, CERT_INFO *pCertId, void *hMsgStore)
+{
+    auto pFind = api<const CERT_CONTEXT *(WINAPI *)(void *, DWORD, const void *)>("crypt32", "CertGetSubjectCertificateFromStore");
+    if (!pFind) return nullptr;
+    const CERT_CONTEXT *c = hMsgStore ? pFind(hMsgStore, enc, pCertId) : nullptr;
+    if (!c && pvGetArg) c = pFind(pvGetArg, enc, pCertId);
+    return c;
+}
+
+static BOOL verify_cms_timestamp_sig(const BYTE *tok_der, size_t tok_len, void *add_store, const CERT_CONTEXT **out_signer)
+{
+    if (tok_len > 0xFFFFFFFFu) return fail(ERROR_INVALID_PARAMETER);
+    struct VERIFY_PARA_ {
+        DWORD cbSize;
+        DWORD dwMsgAndCertEncodingType;
+        ULONG_PTR hCryptProv;
+        const CERT_CONTEXT *(WINAPI *pfnGetSignerCertificate)(void *, DWORD, CERT_INFO *, void *);
+        void *pvGetArg;
+    };
+    typedef BOOL (WINAPI *vms_t)(VERIFY_PARA_ *, DWORD, const BYTE *, DWORD, BYTE *, DWORD *, const CERT_CONTEXT **);
+    auto pVerify = api<vms_t>("crypt32", "CryptVerifyMessageSignature");
+    if (!pVerify) return fail(ERROR_NOT_SUPPORTED);
+    VERIFY_PARA_ vp{};
+    vp.cbSize = sizeof(vp);
+    vp.dwMsgAndCertEncodingType = 0x10001u /* X509_ASN_ENCODING | PKCS_7_ASN_ENCODING */;
+    vp.pfnGetSignerCertificate = ts_get_signer_cert_cb;
+    vp.pvGetArg = add_store;
+    DWORD dec_len = 0;
+    const CERT_CONTEXT *signer = nullptr;
+    if (!pVerify(&vp, 0, tok_der, (DWORD)tok_len, nullptr, &dec_len, out_signer ? &signer : nullptr))
+        return FALSE;
+    if (out_signer) *out_signer = signer;
+    return TRUE;
+}
+
+static BOOL parse_tst_token_into_ctx(const BYTE *tok_der, size_t tok_len,
+                                     const BYTE *exp_hash, size_t exp_hash_len,
+                                     const BYTE *exp_nonce, size_t exp_nonce_len,
+                                     void **out_ctx, const CERT_CONTEXT **out_tsa, void **out_store)
+{
+    tlv t_ci, t_oid, t_c0, t_sd, t_ver, t_algs, t_eci, t_eoid, t_ec0, t_oct, t_tst;
+    DWORD derr = 0;
+    if (!der_read(tok_der, tok_len, t_ci, &derr) || t_ci.tag != 0x30) return fail(E_ASN1_BADTAG);
+    der_reader r_ci(t_ci.v, t_ci.len);
+    if (!r_ci.expect(0x06, t_oid) || !r_ci.expect(0xA0, t_c0)) return fail(E_ASN1_BADTAG);
+    if (oid_decode(t_oid.v, t_oid.len) != "1.2.840.113549.1.7.2") return fail(E_ASN1_CORRUPT);
+
+    der_reader r_c0(t_c0.v, t_c0.len);
+    if (!r_c0.expect(0x30, t_sd)) return fail(E_ASN1_BADTAG);
+    der_reader r_sd(t_sd.v, t_sd.len);
+    if (!r_sd.expect(0x02, t_ver) || !r_sd.expect(0x31, t_algs) || !r_sd.expect(0x30, t_eci))
+        return fail(E_ASN1_BADTAG);
+
+    /* Optional [0] certificates */
+    std::vector<std::pair<const BYTE *, size_t>> embedded_certs;
+    tlv t_opt;
+    if (r_sd.opt(0xA0, t_opt)) {
+        der_reader r_certs(t_opt.v, t_opt.len);
+        tlv tc;
+        while (r_certs.more() && r_certs.next(tc)) {
+            if (tc.tag == 0x30) embedded_certs.push_back({ tc.start, tc.total });
+        }
+    }
+
+    der_reader r_eci(t_eci.v, t_eci.len);
+    if (!r_eci.expect(0x06, t_eoid) || !r_eci.expect(0xA0, t_ec0)) return fail(E_ASN1_BADTAG);
+    if (oid_decode(t_eoid.v, t_eoid.len) != "1.2.840.113549.1.9.16.1.4") return fail(E_ASN1_CORRUPT);
+    der_reader r_ec0(t_ec0.v, t_ec0.len);
+    if (r_ec0.opt(0x04, t_oct)) {
+        if (!der_read(t_oct.v, t_oct.len, t_tst, &derr) || t_tst.tag != 0x30) return fail(E_ASN1_BADTAG);
+    } else if (!r_ec0.expect(0x30, t_tst)) {
+        return fail(E_ASN1_BADTAG);
+    }
+
+    /* Decode TSTInfo */
+    der_reader r_t(t_tst.v, t_tst.len);
+    tlv t_tver, t_pol, t_mi, t_ser, t_gtm;
+    if (!r_t.expect(0x02, t_tver) || !r_t.expect(0x06, t_pol) || !r_t.expect(0x30, t_mi) ||
+        !r_t.expect(0x02, t_ser) || !r_t.expect(0x18, t_gtm))
+        return fail(E_ASN1_BADTAG);
+
+    DWORD tst_ver = 0;
+    for (size_t i = 0; i < t_tver.len; ++i) tst_ver = (tst_ver << 8) | t_tver.v[i];
+    std::string policy_oid = oid_decode(t_pol.v, t_pol.len);
+
+    der_reader r_mi(t_mi.v, t_mi.len);
+    tlv t_halg, t_hmsg, t_hoid, t_hprm;
+    if (!r_mi.expect(0x30, t_halg) || !r_mi.expect(0x04, t_hmsg)) return fail(E_ASN1_BADTAG);
+    der_reader r_ha(t_halg.v, t_halg.len);
+    if (!r_ha.expect(0x06, t_hoid)) return fail(E_ASN1_BADTAG);
+    std::string hash_oid_str = oid_decode(t_hoid.v, t_hoid.len);
+    const BYTE *hprm_p = nullptr; size_t hprm_n = 0;
+    if (r_ha.more() && r_ha.next(t_hprm)) { hprm_p = t_hprm.start; hprm_n = t_hprm.total; }
+
+    if (exp_hash && exp_hash_len > 0) {
+        if (t_hmsg.len != exp_hash_len || memcmp(t_hmsg.v, exp_hash, exp_hash_len) != 0)
+            return fail(E_NO_MATCH);
+    }
+
+    FT gen_ft{};
+    if (!parse_gentime_ft(t_gtm.v, t_gtm.len, gen_ft)) return fail(E_ASN1_CORRUPT);
+
+    bool have_acc = false;
+    CRYPT_TIMESTAMP_ACCURACY_ acc{};
+    BOOL ordering = FALSE;
+    const BYTE *nonce_p = nullptr; size_t nonce_n = 0;
+    const BYTE *tsa_p = nullptr; size_t tsa_n = 0;
+    while (r_t.more()) {
+        tlv opt;
+        if (!r_t.next(opt)) return fail(E_ASN1_CORRUPT);
+        if (opt.tag == 0x30 && !have_acc) {
+            have_acc = true;
+            der_reader ra(opt.v, opt.len);
+            tlv f;
+            while (ra.more() && ra.next(f)) {
+                DWORD v = 0;
+                for (size_t i = 0; i < f.len; ++i) v = (v << 8) | f.v[i];
+                if (f.tag == 0x02) acc.dwSeconds = v;
+                else if (f.tag == 0x80) acc.dwMillis = v;
+                else if (f.tag == 0x81) acc.dwMicros = v;
+            }
+        } else if (opt.tag == 0x01) {
+            ordering = (opt.len > 0 && opt.v[0] != 0) ? TRUE : FALSE;
+        } else if (opt.tag == 0x02) {
+            nonce_p = opt.v; nonce_n = opt.len;
+        } else if (opt.tag == 0xA0) {
+            tsa_p = opt.v; tsa_n = opt.len;
+        }
+    }
+
+    if (exp_nonce && exp_nonce_len > 0) {
+        const BYTE *np = nonce_p; size_t nn = nonce_n;
+        if (nn > 1 && np[0] == 0) { np++; nn--; } /* strip DER sign pad */
+        const BYTE *ep = exp_nonce; size_t en = exp_nonce_len;
+        if (en > 1 && ep[0] == 0) { ep++; en--; }
+        if (nn != en || (nn && memcmp(np, ep, nn) != 0)) return fail(E_NO_MATCH);
+    }
+
+    if (out_ctx) {
+        auto build = [&](packer &pk) -> size_t {
+            auto *ctx = pk.alloc<CRYPT_TIMESTAMP_CONTEXT_>();
+            auto *tsi = pk.alloc<CRYPT_TIMESTAMP_INFO_>();
+            BYTE *enc_p = pk.bytes(tok_der, tok_len);
+            char *pol_p = pk.str(policy_oid);
+            char *hoid_p = pk.str(hash_oid_str);
+            BYTE *hp_p = hprm_n ? pk.bytes(hprm_p, hprm_n) : nullptr;
+            BYTE *hm_p = t_hmsg.len ? pk.bytes(t_hmsg.v, t_hmsg.len) : nullptr;
+            BYTE *ser_p = t_ser.len ? pk.bytes(t_ser.v, t_ser.len) : nullptr;
+            auto *acc_p = have_acc ? pk.alloc<CRYPT_TIMESTAMP_ACCURACY_>() : nullptr;
+            BYTE *nc_p = nonce_n ? pk.bytes(nonce_p, nonce_n) : nullptr;
+            BYTE *ts_p = tsa_n ? pk.bytes(tsa_p, tsa_n) : nullptr;
+            if (ctx && tsi) {
+                ctx->cbEncoded = (DWORD)tok_len;
+                ctx->pbEncoded = enc_p;
+                ctx->pTimeStamp = tsi;
+                tsi->dwVersion = tst_ver;
+                tsi->pszTSAPolicyId = pol_p;
+                tsi->HashAlgorithm.pszObjId = hoid_p;
+                tsi->HashAlgorithm.Parameters.cbData = (DWORD)hprm_n;
+                tsi->HashAlgorithm.Parameters.pbData = hp_p;
+                tsi->HashedMessage.cbData = (DWORD)t_hmsg.len;
+                tsi->HashedMessage.pbData = hm_p;
+                tsi->SerialNumber.cbData = (DWORD)t_ser.len;
+                tsi->SerialNumber.pbData = ser_p;
+                tsi->ftTime = gen_ft;
+                if (acc_p) { *acc_p = acc; tsi->pvAccuracy = acc_p; }
+                tsi->fOrdering = ordering;
+                tsi->Nonce.cbData = (DWORD)nonce_n;
+                tsi->Nonce.pbData = nc_p;
+                tsi->Tsa.cbData = (DWORD)tsa_n;
+                tsi->Tsa.pbData = ts_p;
+            }
+            return pk.pos;
+        };
+        packer sz{ nullptr, 0 };
+        size_t need = build(sz);
+        if (sz.overflow || need > 0xFFFFFFFFu) return fail(ERROR_NOT_ENOUGH_MEMORY);
+        BYTE *mem = (BYTE *)tt_LocalAlloc(0x0040u /* LPTR */, need);
+        if (!mem) return fail(ERROR_NOT_ENOUGH_MEMORY);
+        packer pk{ mem, need };
+        build(pk);
+        *out_ctx = mem;
+    }
+
+    if (out_store && !embedded_certs.empty()) {
+        void *st = store_new_memory();
+        if (st) {
+            for (const auto &c : embedded_certs) store_add_der(st, c.first, c.second);
+            *out_store = st;
+        }
+    }
+    if (out_tsa && !embedded_certs.empty()) {
+        *out_tsa = cert_create(embedded_certs[0].first, embedded_certs[0].second);
+    }
+    return TRUE;
+}
+} // namespace
+
 static WINAPI BOOL tt_CryptRetrieveTimeStamp(const WCHAR *url, DWORD flags, DWORD timeout, const char *hash_oid,
                                              const void *para, const BYTE *data, DWORD data_len,
                                              void **ctx, const CERT_CONTEXT **tsa, void **store)
 {
-    (void)flags; (void)timeout; (void)hash_oid; (void)para;
-    if (ctx && tt_mem_writable(ctx, sizeof *ctx)) *ctx = nullptr;
-    if (tsa && tt_mem_writable(tsa, sizeof *tsa)) *tsa = nullptr;
-    if (store && tt_mem_writable(store, sizeof *store)) *store = nullptr;
+    if (ctx) { if (!tt_mem_writable(ctx, sizeof *ctx)) return fail(ERROR_INVALID_PARAMETER); *ctx = nullptr; }
+    if (tsa) { if (!tt_mem_writable(tsa, sizeof *tsa)) return fail(ERROR_INVALID_PARAMETER); *tsa = nullptr; }
+    if (store) { if (!tt_mem_writable(store, sizeof *store)) return fail(ERROR_INVALID_PARAMETER); *store = nullptr; }
     size_t ulen = 0;
     if (!url || !tt_peek_len(url, &ulen) || !ulen) return fail(ERROR_INVALID_PARAMETER);
     if (data_len && (!data || !tt_mem_readable(data, data_len))) return fail(ERROR_INVALID_PARAMETER);
-    return fail(E_NOT_FOUND);
+
+    std::string use_oid = "1.3.14.3.2.26"; /* SHA-1 default per MSDN */
+    if (hash_oid) {
+        size_t olen = 0;
+        if (!tt_peek_len(hash_oid, &olen) || !olen) return fail(ERROR_INVALID_PARAMETER);
+        use_oid.assign(hash_oid, olen);
+    }
+    const EVP_MD *md = md_of_oid(use_oid.c_str());
+    if (!md) return fail(ERROR_INVALID_PARAMETER);
+
+    std::vector<BYTE> digest;
+    if (flags & 0x00000001u /* TIMESTAMP_DONT_HASH_DATA */) {
+        if (!data_len) return fail(ERROR_INVALID_PARAMETER);
+        if (!tt::try_alloc_probe(data_len)) return fail(ERROR_NOT_ENOUGH_MEMORY);
+        digest.assign(data, data + data_len);
+    } else {
+        BYTE dbuf[64];
+        unsigned int dlen = 0;
+        static const BYTE empty_b = 0;
+        if (!EVP_Digest(data_len ? data : &empty_b, data_len, dbuf, &dlen, md, nullptr))
+            return fail(E_BAD_ENCODE);
+        digest.assign(dbuf, dbuf + dlen);
+    }
+
+    std::string req_policy;
+    std::vector<BYTE> req_policy_der;
+    std::vector<BYTE> req_nonce;
+    BOOL req_certs = FALSE;
+    if (para) {
+        if (!tt_mem_readable(para, sizeof(CRYPT_TIMESTAMP_PARA_))) return fail(ERROR_INVALID_PARAMETER);
+        CRYPT_TIMESTAMP_PARA_ ps{};
+        memcpy(&ps, para, sizeof(ps));
+        req_certs = ps.fRequestCerts;
+        if (ps.pszTSAPolicyId) {
+            size_t plen = 0;
+            if (!tt_peek_len(ps.pszTSAPolicyId, &plen)) return fail(ERROR_INVALID_PARAMETER);
+            if (plen) {
+                req_policy.assign(ps.pszTSAPolicyId, plen);
+                if (!oid_encode(req_policy.c_str(), req_policy_der)) return fail(ERROR_INVALID_PARAMETER);
+            }
+        }
+        if (ps.Nonce.cbData) {
+            if (!ps.Nonce.pbData || !tt_mem_readable(ps.Nonce.pbData, ps.Nonce.cbData))
+                return fail(ERROR_INVALID_PARAMETER);
+            if (!tt::try_alloc_probe(ps.Nonce.cbData)) return fail(ERROR_NOT_ENOUGH_MEMORY);
+            req_nonce.assign(ps.Nonce.pbData, ps.Nonce.pbData + ps.Nonce.cbData);
+        }
+    }
+
+    /* Build RFC 3161 TimeStampReq DER */
+    std::vector<BYTE> alg_body = der_oid(use_oid.c_str());
+    alg_body.push_back(0x05); alg_body.push_back(0x00);
+    std::vector<BYTE> mi_body = der_wrap(0x30, alg_body);
+    der_put(mi_body, 0x04, digest);
+    std::vector<BYTE> req_body = der_int(1);
+    append(req_body, der_wrap(0x30, mi_body));
+    if (!req_policy_der.empty()) der_put(req_body, 0x06, req_policy_der);
+    if (!req_nonce.empty()) append(req_body, der_uint_be(req_nonce.data(), req_nonce.size()));
+    if (req_certs) {
+        BYTE btrue = 0xFF;
+        der_put(req_body, 0x01, &btrue, 1);
+    }
+    std::vector<BYTE> req_der = der_wrap(0x30, req_body);
+
+    tt::TryBuf resp_der;
+    if (!cr26_http_post(w2u(url), "application/timestamp-query", "application/timestamp-reply",
+                        req_der.data(), req_der.size(), timeout ? timeout : 15000, resp_der))
+        return fail(E_NOT_FOUND);
+
+    /* Parse TimeStampResp ::= SEQUENCE { status PKIStatusInfo, timeStampToken ContentInfo OPTIONAL } */
+    tlv t_resp, t_psi, t_st, t_tok;
+    DWORD derr = 0;
+    if (!der_read((const BYTE *)resp_der.data(), resp_der.size(), t_resp, &derr) || t_resp.tag != 0x30)
+        return fail(E_ASN1_BADTAG);
+    der_reader rr(t_resp.v, t_resp.len);
+    if (!rr.expect(0x30, t_psi)) return fail(E_ASN1_BADTAG);
+    der_reader rp(t_psi.v, t_psi.len);
+    if (!rp.expect(0x02, t_st) || t_st.len == 0) return fail(E_ASN1_BADTAG);
+    DWORD pki_status = 0;
+    for (size_t i = 0; i < t_st.len; ++i) pki_status = (pki_status << 8) | t_st.v[i];
+    if (pki_status != 0 && pki_status != 1) return fail(E_NO_MATCH);
+    if (!rr.expect(0x30, t_tok)) return fail(E_NOT_FOUND);
+
+    const CERT_CONTEXT *verified_signer = nullptr;
+    if (flags & 0x00000020u /* TIMESTAMP_VERIFY_CONTEXT_SIGNATURE */) {
+        if (!verify_cms_timestamp_sig(t_tok.start, t_tok.total, nullptr, tsa ? &verified_signer : nullptr))
+            return FALSE;
+    }
+    BOOL ok = parse_tst_token_into_ctx(t_tok.start, t_tok.total,
+                                       digest.data(), digest.size(),
+                                       req_nonce.empty() ? nullptr : req_nonce.data(), req_nonce.size(),
+                                       ctx, verified_signer ? nullptr : tsa, store);
+    if (!ok) {
+        if (verified_signer) cert_free(verified_signer);
+        return FALSE;
+    }
+    if (verified_signer && tsa) *tsa = verified_signer;
+    return TRUE;
 }
 static WINAPI BOOL tt_CryptVerifyTimeStampSignature(const BYTE *ts_enc, DWORD ts_len, const BYTE *data, DWORD data_len,
                                                     void *add_store, void **ctx, const CERT_CONTEXT **tsa, void **store)
 {
-    (void)add_store;
-    if (ctx && tt_mem_writable(ctx, sizeof *ctx)) *ctx = nullptr;
-    if (tsa && tt_mem_writable(tsa, sizeof *tsa)) *tsa = nullptr;
-    if (store && tt_mem_writable(store, sizeof *store)) *store = nullptr;
+    if (ctx) { if (!tt_mem_writable(ctx, sizeof *ctx)) return fail(ERROR_INVALID_PARAMETER); *ctx = nullptr; }
+    if (tsa) { if (!tt_mem_writable(tsa, sizeof *tsa)) return fail(ERROR_INVALID_PARAMETER); *tsa = nullptr; }
+    if (store) { if (!tt_mem_writable(store, sizeof *store)) return fail(ERROR_INVALID_PARAMETER); *store = nullptr; }
     if (!ts_enc || !ts_len || !tt_mem_readable(ts_enc, ts_len)) return fail(ERROR_INVALID_PARAMETER);
     if (data_len && (!data || !tt_mem_readable(data, data_len))) return fail(ERROR_INVALID_PARAMETER);
-    return fail(E_ASN1_BADTAG);
+    if (!tt::try_alloc_probe(ts_len)) return fail(ERROR_NOT_ENOUGH_MEMORY);
+    std::vector<BYTE> snap(ts_enc, ts_enc + ts_len);
+
+    const CERT_CONTEXT *signer = nullptr;
+    if (!verify_cms_timestamp_sig(snap.data(), snap.size(), add_store, tsa ? &signer : nullptr))
+        return FALSE;
+
+    void *parsed = nullptr;
+    if (!parse_tst_token_into_ctx(snap.data(), snap.size(), nullptr, 0, nullptr, 0, &parsed, nullptr, store)) {
+        if (signer) cert_free(signer);
+        return FALSE;
+    }
+    if (data && parsed) {
+        auto *tc = (CRYPT_TIMESTAMP_CONTEXT_ *)parsed;
+        if (tc->pTimeStamp && tc->pTimeStamp->HashAlgorithm.pszObjId) {
+            const EVP_MD *md = md_of_oid(tc->pTimeStamp->HashAlgorithm.pszObjId);
+            BYTE dbuf[64];
+            unsigned int dlen = 0;
+            static const BYTE empty_b = 0;
+            if (!md || !EVP_Digest(data_len ? data : &empty_b, data_len, dbuf, &dlen, md, nullptr) ||
+                dlen != tc->pTimeStamp->HashedMessage.cbData ||
+                memcmp(dbuf, tc->pTimeStamp->HashedMessage.pbData, dlen) != 0) {
+                tt_LocalFree(parsed);
+                if (signer) cert_free(signer);
+                if (store && *store) { store_close(*store); *store = nullptr; }
+                return fail(E_NO_MATCH);
+            }
+        }
+    }
+    if (tsa) *tsa = signer;
+    if (ctx) *ctx = parsed;
+    else if (parsed) tt_LocalFree(parsed);
+    return TRUE;
 }
 static WINAPI BOOL tt_CryptSIPGetSealedDigest(void *info, const BYTE *sig, DWORD sig_len, BYTE *digest, DWORD *digest_len)
 {
@@ -3114,9 +3863,63 @@ static WINAPI BOOL tt_PFXExportCertStore2(void *store, BLOB *pfx, const WCHAR *p
 static WINAPI BOOL tt_I_PFXDecrypt(const BYTE *key, DWORD key_len, const BYTE *iv, DWORD iv_len,
                                    const BYTE *in, DWORD in_len, BYTE *out, DWORD *out_len)
 {
-    (void)key; (void)key_len; (void)iv; (void)iv_len; (void)in; (void)in_len; (void)out;
-    if (out_len && tt_mem_writable(out_len, sizeof *out_len)) *out_len = 0;
-    return fail(ERROR_NOT_SUPPORTED);
+    if (!out_len || !tt_mem_writable(out_len, sizeof *out_len)) return fail(ERROR_INVALID_PARAMETER);
+    if (!key || !key_len || !tt_mem_readable(key, key_len)) return fail(ERROR_INVALID_PARAMETER);
+    if (iv_len && (!iv || !tt_mem_readable(iv, iv_len))) return fail(ERROR_INVALID_PARAMETER);
+    if (in_len && (!in || !tt_mem_readable(in, in_len))) return fail(ERROR_INVALID_PARAMETER);
+    if (in_len > (DWORD)INT_MAX - 32u) return fail(ERROR_INVALID_PARAMETER);
+
+    EVP_CIPHER *fetched = nullptr;
+    const EVP_CIPHER *cipher = nullptr;
+    if (iv_len == 16) {
+        if (key_len == 16) cipher = EVP_aes_128_cbc();
+        else if (key_len == 24) cipher = EVP_aes_192_cbc();
+        else if (key_len == 32) cipher = EVP_aes_256_cbc();
+    } else if (iv_len == 8) {
+        if (key_len == 24) cipher = EVP_des_ede3_cbc();
+        else if (key_len == 16) cipher = EVP_des_ede_cbc();
+        else if (key_len == 8) { fetched = cipher_fetch("DES-CBC"); cipher = fetched; }
+    } else if (iv_len == 0 && key_len > 0 && key_len <= 256) {
+        fetched = cipher_fetch("RC4"); cipher = fetched;
+    }
+    if (!cipher) return fail(ERROR_INVALID_PARAMETER);
+
+    EVP_CIPHER_CTX *cctx = EVP_CIPHER_CTX_new();
+    if (!cctx) { if (fetched) EVP_CIPHER_free(fetched); return fail(ERROR_NOT_ENOUGH_MEMORY); }
+
+    std::vector<BYTE> kcopy(key, key + key_len);
+    std::vector<BYTE> icopy(iv_len ? iv : nullptr, iv_len ? iv + iv_len : nullptr);
+    tt_wipe_on_exit w_k{ kcopy };
+    tt_wipe_on_exit w_i{ icopy };
+
+    bool ok = false;
+    std::vector<BYTE> plain;
+    tt_wipe_on_exit w_p{ plain };
+    size_t max_out = (size_t)in_len + 32u;
+    if (tt::try_alloc_probe(max_out)) {
+        plain.resize(max_out);
+        ok = EVP_DecryptInit_ex(cctx, cipher, nullptr, nullptr, nullptr) == 1;
+        if (ok && iv_len == 0) ok = EVP_CIPHER_CTX_set_key_length(cctx, (int)key_len) == 1;
+        if (ok) ok = EVP_DecryptInit_ex(cctx, nullptr, nullptr, kcopy.data(), iv_len ? icopy.data() : nullptr) == 1;
+        int len1 = 0, len2 = 0;
+        if (ok && in_len > 0) ok = EVP_DecryptUpdate(cctx, plain.data(), &len1, in, (int)in_len) == 1;
+        if (ok) ok = EVP_DecryptFinal_ex(cctx, plain.data() + len1, &len2) == 1;
+        if (ok) plain.resize((size_t)len1 + (size_t)len2);
+    }
+    EVP_CIPHER_CTX_free(cctx);
+    if (fetched) EVP_CIPHER_free(fetched);
+    if (!ok) return fail(NTE_BAD_DATA__);
+
+    DWORD need = (DWORD)plain.size();
+    DWORD have = *out_len;
+    *out_len = need;
+    if (!out) return TRUE;
+    if (have < need) return fail(ERROR_MORE_DATA);
+    if (need > 0) {
+        if (!tt_mem_writable(out, need)) return fail(ERROR_INVALID_PARAMETER);
+        memcpy(out, plain.data(), need);
+    }
+    return TRUE;
 }
 static WINAPI BOOL tt_I_PFXHMAC(const BYTE *key, DWORD key_len, const BYTE *data, DWORD data_len, BYTE *mac, DWORD *mac_len)
 {

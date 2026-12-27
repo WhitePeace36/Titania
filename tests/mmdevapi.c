@@ -220,7 +220,7 @@ static void test_activate(Statics *st)
     hr = activate(L"", &IID_IAudioClient, &unk, "empty path");
     CHECK(FAILED(hr) && !unk, "empty path -> %08lx", hr);
     hr = activate(L"VAD\\Process_Loopback", &IID_IAudioClient, &unk, "process loopback");
-    CHECK(hr == E_NOTIMPL && !unk, "process loopback (not implemented) -> %08lx", hr);
+    CHECK(hr == E_INVALIDARG && !unk, "process loopback (NULL params) -> %08lx", hr);
     hr = activate(render_cls, &IID_IMMDevice, &unk, "unsupported interface");
     CHECK(hr == E_NOINTERFACE && !unk, "IMMDevice through Activate -> %08lx", hr);
 

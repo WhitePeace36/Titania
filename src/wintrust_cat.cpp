@@ -14,6 +14,7 @@
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/k32_alloc.h"
+#include "util/pe_view.h"
 #include "util/reg_set.h"
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
@@ -6302,11 +6303,38 @@ static WINAPI BOOL tt_WTHelperCheckCertUsage(const void *pCertContext, const cha
 
 static WINAPI BOOL tt_WTHelperGetAgencyInfo(const void *pCertContext, DWORD *pcbAgencyInfo, void *pAgencyInfo)
 {
-    if (!pCertContext || !tt_mem_readable(pCertContext, sizeof(DWORD)) ||
+    if (!pCertContext || !tt_mem_readable(pCertContext, sizeof(CERT_CONTEXT)) ||
         !pcbAgencyInfo || !tt_mem_writable(pcbAgencyInfo, sizeof(DWORD)))
         return fail(ERROR_INVALID_PARAMETER);
-    if (pAgencyInfo && *pcbAgencyInfo > 0 && !tt_mem_writable(pAgencyInfo, *pcbAgencyInfo))
+    DWORD have = *pcbAgencyInfo;
+    if (pAgencyInfo && have > 0 && !tt_mem_writable(pAgencyInfo, have))
         return fail(ERROR_INVALID_PARAMETER);
+    CERT_CONTEXT cc{};
+    memcpy(&cc, pCertContext, sizeof(cc));
+    if (!cc.pCertInfo || !tt_mem_readable(cc.pCertInfo, sizeof(CERT_INFO))) {
+        *pcbAgencyInfo = 0;
+        return fail(0x80092004u /* CRYPT_E_NOT_FOUND */);
+    }
+    CERT_INFO ci{};
+    memcpy(&ci, cc.pCertInfo, sizeof(ci));
+    if (ci.cExtension > 0 && ci.rgExtension) {
+        size_t ext_bytes = 0;
+        if (tt::checked_mul((size_t)ci.cExtension, sizeof(EXT), &ext_bytes) &&
+            tt_mem_readable(ci.rgExtension, ext_bytes)) {
+            for (DWORD i = 0; i < ci.cExtension; ++i) {
+                EXT ext{};
+                memcpy(&ext, &ci.rgExtension[i], sizeof(ext));
+                size_t oid_len = 0;
+                if (ext.pszObjId && tt_safe_strnlen(ext.pszObjId, 1, 128, &oid_len) &&
+                    oid_len == 22 && memcmp(ext.pszObjId, "1.3.6.1.4.1.311.2.1.10", 22) == 0 &&
+                    ext.Value.cbData > 0 && ext.Value.pbData) {
+                    return tt_WVTAsn1SpcSpAgencyInfoDecode(1 /* X509_ASN_ENCODING */, nullptr,
+                                                          ext.Value.pbData, ext.Value.cbData,
+                                                          0, pAgencyInfo, pcbAgencyInfo);
+                }
+            }
+        }
+    }
     *pcbAgencyInfo = 0;
     return fail(0x80092004u /* CRYPT_E_NOT_FOUND */);
 }
@@ -6381,27 +6409,101 @@ static WINAPI LONG tt_WTHelperGetFileHash(const WCHAR *pwszFilename, DWORD dwFla
 
 static WINAPI BOOL tt_WTHelperIsChainedToMicrosoft(const void *pCertContext, void *pvReserved, BOOL fCheckTestRoots)
 {
-    (void)pvReserved; (void)fCheckTestRoots;
-    if (!pCertContext || !tt_mem_readable(pCertContext, sizeof(DWORD))) return fail(ERROR_INVALID_PARAMETER);
+    (void)pvReserved;
+    if (!pCertContext || !tt_mem_readable(pCertContext, sizeof(CERT_CONTEXT))) return fail(ERROR_INVALID_PARAMETER);
+    struct CHAIN_PARA_ { DWORD cbSize; DWORD req_type; DWORD req_cnt; char **req_oids; };
+    struct POLICY_PARA_ { DWORD cbSize; DWORD dwFlags; void *pvExtra; };
+    struct POLICY_STATUS_ { DWORD cbSize; DWORD dwError; LONG lChainIndex; LONG lElementIndex; void *pvExtra; };
+    typedef BOOL (WINAPI *get_chain_t)(void *, const void *, void *, void *, const void *, DWORD, void *, const void **);
+    typedef BOOL (WINAPI *verify_pol_t)(const char *, const void *, const void *, void *);
+    typedef void (WINAPI *free_chain_t)(const void *);
+    auto pGetChain = (get_chain_t)tt_builtin_lookup("crypt32", "CertGetCertificateChain");
+    auto pVerifyPol = (verify_pol_t)tt_builtin_lookup("crypt32", "CertVerifyCertificateChainPolicy");
+    auto pFreeChain = (free_chain_t)tt_builtin_lookup("crypt32", "CertFreeCertificateChain");
+    if (!pGetChain || !pVerifyPol || !pFreeChain) return FALSE;
+    CHAIN_PARA_ cp = {};
+    cp.cbSize = sizeof(cp);
+    const void *chain = nullptr;
+    if (!pGetChain(nullptr, pCertContext, nullptr, nullptr, &cp, 0, nullptr, &chain) || !chain)
+        return FALSE;
+    POLICY_PARA_ pp = {};
+    pp.cbSize = sizeof(pp);
+    pp.dwFlags = fCheckTestRoots ? 0x10000u /* MICROSOFT_ROOT_CERT_CHAIN_POLICY_ENABLE_TEST_ROOT_FLAG */ : 0u;
+    POLICY_STATUS_ ps = {};
+    ps.cbSize = sizeof(ps);
+    BOOL ok = pVerifyPol((const char *)(uintptr_t)7 /* CERT_CHAIN_POLICY_MICROSOFT_ROOT */, chain, &pp, &ps);
+    pFreeChain(chain);
+    if (ok && ps.dwError == 0) return TRUE;
+    if (ps.dwError) tt_set_last_error(ps.dwError);
     return FALSE;
 }
 
 static WINAPI BOOL tt_WTHelperIsChainedToMicrosoftFromStateData(HANDLE hWVTStateData, BOOL fCheckTestRoots)
 {
-    (void)fCheckTestRoots;
     if (!hWVTStateData) return fail(ERROR_INVALID_PARAMETER);
-    return FALSE;
+    typedef void *(WINAPI *prov_data_t)(HANDLE);
+    typedef void *(WINAPI *get_sgnr_t)(void *, DWORD, BOOL, DWORD);
+    typedef void *(WINAPI *get_cert_t)(void *, DWORD);
+    auto pProvData = (prov_data_t)tt_builtin_lookup("wintrust", "WTHelperProvDataFromStateData");
+    auto pGetSgnr = (get_sgnr_t)tt_builtin_lookup("wintrust", "WTHelperGetProvSignerFromChain");
+    auto pGetCert = (get_cert_t)tt_builtin_lookup("wintrust", "WTHelperGetProvCertFromChain");
+    if (!pProvData || !pGetSgnr || !pGetCert) return FALSE;
+    void *pd = pProvData(hWVTStateData);
+    if (!pd) return fail(ERROR_INVALID_PARAMETER);
+    void *sgnr = pGetSgnr(pd, 0, FALSE, 0);
+    if (!sgnr) return FALSE;
+    void *pcert_info = pGetCert(sgnr, 0);
+    if (!pcert_info || !tt_mem_readable(pcert_info, sizeof(PROV_CERT))) return FALSE;
+    PROV_CERT pc{};
+    memcpy(&pc, pcert_info, sizeof(pc));
+    if (!pc.pCert) return FALSE;
+    return tt_WTHelperIsChainedToMicrosoft(pc.pCert, nullptr, fCheckTestRoots);
 }
 
 static WINAPI BOOL tt_TrustDecode(void *pfnAlloc, DWORD dwEncoding, const char *lpszStructType,
                                   const BYTE *pbEncoded, DWORD cbEncoded, DWORD dwFlags,
                                   void **ppvStructInfo, DWORD *pcbStructInfo, DWORD dwReserved)
 {
-    (void)pfnAlloc; (void)dwEncoding; (void)lpszStructType; (void)dwFlags; (void)dwReserved;
-    if (ppvStructInfo && tt_mem_writable(ppvStructInfo, sizeof(void *))) *ppvStructInfo = nullptr;
-    if (pcbStructInfo && tt_mem_writable(pcbStructInfo, sizeof(DWORD))) *pcbStructInfo = 0;
+    (void)dwReserved;
+    if (ppvStructInfo) {
+        if (!tt_mem_writable(ppvStructInfo, sizeof(void *))) return fail(ERROR_INVALID_PARAMETER);
+        *ppvStructInfo = nullptr;
+    }
+    if (pcbStructInfo) {
+        if (!tt_mem_writable(pcbStructInfo, sizeof(DWORD))) return fail(ERROR_INVALID_PARAMETER);
+        *pcbStructInfo = 0;
+    }
     if (!pbEncoded || !cbEncoded || !tt_mem_readable(pbEncoded, cbEncoded)) return fail(ERROR_INVALID_PARAMETER);
-    return fail(ERROR_NOT_SUPPORTED);
+    if (pfnAlloc && !tt_code_callable(pfnAlloc)) return fail(ERROR_INVALID_PARAMETER);
+    typedef BOOL (WINAPI *dec_ex_t)(DWORD, const char *, const BYTE *, DWORD, DWORD, void *, void *, DWORD *);
+    auto pDec = (dec_ex_t)tt_builtin_lookup("crypt32", "CryptDecodeObjectEx");
+    if (!pDec) return fail(ERROR_NOT_SUPPORTED);
+    DWORD dec_flags = dwFlags & ~0x8000u /* strip CRYPT_DECODE_ALLOC_FLAG */;
+    DWORD need = 0;
+    if (!pDec(dwEncoding, lpszStructType, pbEncoded, cbEncoded, dec_flags, nullptr, nullptr, &need) || need == 0)
+        return FALSE;
+    if (!ppvStructInfo) {
+        if (pcbStructInfo) *pcbStructInfo = need;
+        return TRUE;
+    }
+    void *buf = nullptr;
+    if (pfnAlloc) {
+        typedef void *(WINAPI *alloc_fn_t)(DWORD);
+        tt::AppCall app;
+        buf = ((alloc_fn_t)pfnAlloc)(need);
+    } else {
+        buf = tt_LocalAlloc(0x0040u /* LPTR */, need);
+    }
+    if (!buf) return fail(ERROR_NOT_ENOUGH_MEMORY);
+    DWORD out_cb = need;
+    if (!pDec(dwEncoding, lpszStructType, pbEncoded, cbEncoded, dec_flags, nullptr, buf, &out_cb)) {
+        DWORD err = tt_get_last_error();
+        if (!pfnAlloc) tt_LocalFree(buf);
+        return fail(err);
+    }
+    *ppvStructInfo = buf;
+    if (pcbStructInfo) *pcbStructInfo = out_cb;
+    return TRUE;
 }
 
 static WINAPI void tt_TrustFreeDecode(void *pfnFree, void *pvStructInfo)
@@ -6419,14 +6521,36 @@ static WINAPI void tt_TrustFreeDecode(void *pfnFree, void *pvStructInfo)
 
 static WINAPI BOOL tt_TrustOpenStores(void *hProv, DWORD *pdwStores, void **pahStores, DWORD dwFlags)
 {
-    (void)hProv; (void)dwFlags;
+    (void)dwFlags;
     if (!pdwStores || !tt_mem_writable(pdwStores, sizeof(DWORD))) return fail(ERROR_INVALID_PARAMETER);
-    if (pahStores && *pdwStores > 0) {
+    DWORD cap = *pdwStores;
+    if (pahStores && cap > 0) {
         size_t bytes = 0;
-        if (!tt::checked_mul((size_t)*pdwStores, sizeof(void *), &bytes) || !tt_mem_writable(pahStores, bytes))
+        if (!tt::checked_mul((size_t)cap, sizeof(void *), &bytes) || !tt_mem_writable(pahStores, bytes))
             return fail(ERROR_INVALID_PARAMETER);
     }
-    *pdwStores = 0;
+    typedef void *(WINAPI *open_sys_t)(ULONG_PTR, const WCHAR *);
+    typedef BOOL (WINAPI *close_st_t)(void *, DWORD);
+    auto pOpenSys = (open_sys_t)tt_builtin_lookup("crypt32", "CertOpenSystemStoreW");
+    auto pCloseSt = (close_st_t)tt_builtin_lookup("crypt32", "CertCloseStore");
+    if (!pOpenSys || !pCloseSt) { *pdwStores = 0; return TRUE; }
+    static const char16_t *const kStoreNames[] = { u"ROOT", u"TRUST", u"CA", u"MY" };
+    void *opened[4] = {};
+    DWORD count = 0;
+    for (const char16_t *name : kStoreNames) {
+        void *st = pOpenSys((ULONG_PTR)hProv, (const WCHAR *)name);
+        if (st) opened[count++] = st;
+    }
+    *pdwStores = count;
+    if (!pahStores) {
+        for (DWORD i = 0; i < count; ++i) pCloseSt(opened[i], 0);
+        return TRUE;
+    }
+    if (cap < count) {
+        for (DWORD i = 0; i < count; ++i) pCloseSt(opened[i], 0);
+        return fail(ERROR_INSUFFICIENT_BUFFER_);
+    }
+    for (DWORD i = 0; i < count; ++i) pahStores[i] = opened[i];
     return TRUE;
 }
 
@@ -6444,8 +6568,97 @@ static WINAPI BOOL tt_ComputeFirstPageHash(const WCHAR *alg_id, const WCHAR *fil
     size_t n = 0;
     if (alg_id && !tt_safe_wcsnlen(alg_id, 64, &n)) return fail(ERROR_INVALID_PARAMETER);
     if (!tt_safe_wcsnlen(filename, 32768, &n) || !n) return fail(ERROR_INVALID_PARAMETER);
-    if (hash_buf && *hash_size > 0 && !tt_mem_writable(hash_buf, *hash_size)) return fail(ERROR_INVALID_PARAMETER);
-    return fail(ERROR_NOT_SUPPORTED);
+    DWORD caller_sz = *hash_size;
+    if (hash_buf && caller_sz > 0 && !tt_mem_writable(hash_buf, caller_sz)) return fail(ERROR_INVALID_PARAMETER);
+
+    const EVP_MD *md = EVP_sha256();
+    DWORD need = 32u;
+    if (alg_id && alg_id[0]) {
+        std::string aname = w2u(alg_id);
+        for (char &c : aname) c = (char)tt_ascii_toupper((unsigned char)c);
+        if (aname == "SHA1" || aname == "SHA-1") { md = EVP_sha1(); need = 20u; }
+        else if (aname == "SHA256" || aname == "SHA-256") { md = EVP_sha256(); need = 32u; }
+        else if (aname == "SHA384" || aname == "SHA-384") { md = EVP_sha384(); need = 48u; }
+        else if (aname == "SHA512" || aname == "SHA-512") { md = EVP_sha512(); need = 64u; }
+        else return fail(ERROR_INVALID_PARAMETER);
+    }
+
+    typedef HANDLE (WINAPI *cfw_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
+    typedef BOOL (WINAPI *rf_t)(HANDLE, void *, DWORD, DWORD *, void *);
+    typedef BOOL (WINAPI *ch_t)(HANDLE);
+    auto pCreateFileW = (cfw_t)tt_builtin_lookup("kernel32", "CreateFileW");
+    auto pReadFile = (rf_t)tt_builtin_lookup("kernel32", "ReadFile");
+    auto pCloseHandle = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle");
+    if (!pCreateFileW || !pReadFile || !pCloseHandle) return fail(ERROR_NOT_SUPPORTED_);
+
+    HANDLE hf = pCreateFileW(filename, 0x80000000u /* GENERIC_READ */, 7u /* FILE_SHARE_RWD */,
+                             nullptr, 3u /* OPEN_EXISTING */, 0, nullptr);
+    if (hf == INVALID_HANDLE_VALUE) return FALSE;
+
+    if (!hash_buf || caller_sz < need) {
+        pCloseHandle(hf);
+        *hash_size = need;
+        return fail(ERROR_INSUFFICIENT_BUFFER_);
+    }
+
+    /* Heap-allocated 4 KiB page buffer keeps guest stack frame small (< 4 KiB). */
+    std::vector<BYTE> page(4096u, 0);
+    DWORD got = 0;
+    BOOL rok = pReadFile(hf, page.data(), 4096u, &got, nullptr);
+    pCloseHandle(hf);
+    if (!rok) return FALSE;
+
+    size_t hash_len = got;
+    tt_pe_view pv{};
+    if (got >= 64 && tt_pe_parse(page.data(), got, &pv)) {
+        /* Authenticode PE first-page hash: hash header bytes up to min(SizeOfHeaders, 4096),
+         * omitting the 4-byte CheckSum and 8-byte Certificate Table directory entry. */
+        DWORD sz_hdrs = (pv.opt_off + 64 <= got) ? tt_pe_rd32(page.data() + pv.opt_off + 60) : got;
+        size_t hdr_end = std::min<size_t>(std::min<size_t>(sz_hdrs ? sz_hdrs : got, got), 4096u);
+        size_t csum_off = pv.opt_off + 64u;
+        size_t cert_off = pv.dirs_off + 4u * 8u;
+        EVP_MD_CTX *mctx = EVP_MD_CTX_new();
+        if (!mctx) return fail(ERROR_NOT_ENOUGH_MEMORY);
+        bool ok = EVP_DigestInit_ex(mctx, md, nullptr) == 1;
+        size_t pos = 0, fed = 0;
+        auto feed_bytes = [&](const BYTE *src, size_t len) {
+            if (ok && len > 0) {
+                ok = EVP_DigestUpdate(mctx, src, len) == 1;
+                fed += len;
+            }
+        };
+        auto feed_skip = [&](size_t skip_off, size_t skip_len) {
+            if (ok && skip_off >= pos && skip_off < hdr_end) {
+                feed_bytes(page.data() + pos, skip_off - pos);
+                pos = std::min(hdr_end, skip_off + skip_len);
+            }
+        };
+        if (csum_off + 4u <= hdr_end) feed_skip(csum_off, 4u);
+        if (pv.num_dirs > 4u && cert_off + 8u <= hdr_end) feed_skip(cert_off, 8u);
+        if (ok && pos < hdr_end) feed_bytes(page.data() + pos, hdr_end - pos);
+        /* Authenticode PE page-0 hash zero-pads header bytes to a 4096-byte page boundary. */
+        if (ok && fed < 4096u) {
+            BYTE zeros[256] = {};
+            size_t rem = 4096u - fed;
+            while (ok && rem > 0) {
+                size_t chunk = std::min(rem, sizeof(zeros));
+                ok = EVP_DigestUpdate(mctx, zeros, chunk) == 1;
+                rem -= chunk;
+            }
+        }
+        unsigned int out_len = 0;
+        if (ok) ok = EVP_DigestFinal_ex(mctx, hash_buf, &out_len) == 1;
+        EVP_MD_CTX_free(mctx);
+        if (!ok) return fail(ERROR_INVALID_DATA_);
+        *hash_size = out_len;
+        return TRUE;
+    }
+
+    unsigned int out_len = 0;
+    if (!EVP_Digest(page.data(), hash_len, hash_buf, &out_len, md, nullptr))
+        return fail(ERROR_INVALID_DATA_);
+    *hash_size = out_len;
+    return TRUE;
 }
 
 static WINAPI DWORD tt_GetAuthenticodeSha256Hash(HANDLE hFile, BYTE *pbHash, DWORD *pcbHash)
@@ -6578,14 +6791,47 @@ static WINAPI void tt_WTConfigCiFreePrivateData(void *pPrivateData)
 
 static WINAPI BOOL tt_WTConvertCertCtxToChainInfo(const void *pCert, void *pChainInfo, DWORD dwFlags)
 {
-    (void)dwFlags;
-    if (!pCert || !tt_mem_readable(pCert, sizeof(DWORD)) ||
+    if (!pCert || !tt_mem_readable(pCert, sizeof(CERT_CONTEXT)) ||
         !pChainInfo || !tt_mem_writable(pChainInfo, sizeof(DWORD))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    tt_set_last_error(ERROR_NOT_SUPPORTED);
-    return FALSE;
+    struct CHAIN_PARA_ { DWORD cbSize; DWORD req_type; DWORD req_cnt; char **req_oids; };
+    typedef BOOL (WINAPI *get_chain_t)(void *, const void *, void *, void *, const void *, DWORD, void *, const void **);
+    typedef void (WINAPI *free_chain_t)(const void *);
+    typedef const CERT_CONTEXT *(WINAPI *dup_cert_t)(const CERT_CONTEXT *);
+    auto pGetChain = (get_chain_t)tt_builtin_lookup("crypt32", "CertGetCertificateChain");
+    auto pFreeChain = (free_chain_t)tt_builtin_lookup("crypt32", "CertFreeCertificateChain");
+    auto pDupCert = (dup_cert_t)tt_builtin_lookup("crypt32", "CertDuplicateCertificateContext");
+    if (!pGetChain || !pFreeChain) {
+        tt_set_last_error(ERROR_NOT_SUPPORTED_);
+        return FALSE;
+    }
+    CHAIN_PARA_ cp = {};
+    cp.cbSize = sizeof(cp);
+    const void *chain = nullptr;
+    if (!pGetChain(nullptr, pCert, nullptr, nullptr, &cp, dwFlags, nullptr, &chain) || !chain)
+        return FALSE;
+
+    DWORD first_dw = 0;
+    memcpy(&first_dw, pChainInfo, sizeof(first_dw));
+    if (first_dw == sizeof(PROV_CERT) && tt_mem_writable(pChainInfo, sizeof(PROV_CERT))) {
+        PROV_CERT pc = {};
+        pc.cbStruct = sizeof(PROV_CERT);
+        pc.pCert = pDupCert ? pDupCert((const CERT_CONTEXT *)pCert) : (const CERT_CONTEXT *)pCert;
+        pc.fSelfSigned = tt_WTHelperCertIsSelfSigned(1 /* X509_ASN_ENCODING */, ((const CERT_CONTEXT *)pCert)->pCertInfo);
+        pc.dwConfidence = 0x01111000u; /* CERT_CONFIDENCE_SIG | TIME | TIMENEST | HYGIENE */
+        memcpy(pChainInfo, &pc, sizeof(pc));
+        pFreeChain(chain);
+        return TRUE;
+    }
+    if (!tt_mem_writable(pChainInfo, sizeof(void *))) {
+        pFreeChain(chain);
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    memcpy(pChainInfo, &chain, sizeof(chain));
+    return TRUE;
 }
 
 static WINAPI WVT_HRESULT_ tt_WTLogConfigCiScriptEvent2(const void *pEvent, DWORD dwFlags, const WCHAR *pwszPath,

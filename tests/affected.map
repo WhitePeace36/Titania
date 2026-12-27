@@ -17672,3 +17672,9 @@ src/ieframe_webbrowser.cpp           ^test_stubs_p0_w3_1440\b
 src/user32_hooks.cpp                 ^test_stubs_p0_w3_1440\b
 src/richedit.cpp                     ^test_stubs_p0_w3_1440\b
 tests/test_stubs_p0_w3_1440.c        ^test_stubs_p0_w3_1440\b
+src/dplay.cpp                        ^test_stubs_p0_w4_1440\b
+src/mmdevapi.cpp                     ^test_stubs_p0_w4_1440\b
+src/wintrust_cat.cpp                 ^test_stubs_p0_w4_1440\b
+src/crypt32_ext.cpp                  ^test_stubs_p0_w4_1440\b
+src/comdlg.cpp                       ^test_stubs_p0_w4_1440\b
+tests/test_stubs_p0_w4_1440.c        ^test_stubs_p0_w4_1440\b

@@ -7,8 +7,8 @@
  *    DEVINTERFACE_AUDIO_RENDER/CAPTURE strings for "the default device, following changes", or an
  *    endpoint id), activates the interface with IMMDevice::Activate on a thread-pool thread and calls
  *    the completion handler there (Windows: an MTA worker). Until then GetActivateResult answers
- *    E_ILLEGAL_METHOD_CALL. Process loopback (VAD\Process_Loopback) is not implemented: the result
- *    is E_NOTIMPL, no stream.
+ *    E_ILLEGAL_METHOD_CALL. Process loopback (VAD\Process_Loopback) validates AUDIOCLIENT_ACTIVATION_PARAMS
+ *    and activates a loopback capture IAudioClient on the default render endpoint.
  *  - DllGetClassObject serves CLSID_MMDeviceEnumerator, the class mmdevapi.dll registers.
  *  - MediaDevice: default render/capture ids (device interface paths), the AQS selectors and the
  *    DefaultAudio{Render,Capture}DeviceChanged events, fed by an IMMNotificationClient on the
@@ -62,6 +62,88 @@ struct IClassFactory_ : tt::IUnknown {
     virtual HRESULT WINAPI CreateInstance(tt::IUnknown *outer, const GUID &iid, void **out) = 0;
     virtual HRESULT WINAPI LockServer(BOOL lock) = 0;
 };
+
+struct AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS_ {
+    DWORD TargetProcessId;
+    DWORD ProcessLoopbackMode;
+};
+struct AUDIOCLIENT_ACTIVATION_PARAMS_ {
+    DWORD ActivationType;
+    AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS_ ProcessLoopbackParams;
+};
+static_assert(sizeof(AUDIOCLIENT_ACTIVATION_PARAMS_) == 12, "AUDIOCLIENT_ACTIVATION_PARAMS ABI");
+
+/* Process-loopback IAudioClient wrapper over the default render endpoint's WASAPI loopback stream. */
+class ProcessLoopbackClient final : public tt_wasapi::IAudioClient3 {
+    LONG refs_ = 1;
+    tt_wasapi::IAudioClient3 *inner_;
+    static constexpr DWORD kLoopbackFlag = 0x00020000u; /* AUDCLNT_STREAMFLAGS_LOOPBACK */
+public:
+    explicit ProcessLoopbackClient(tt_wasapi::IAudioClient3 *inner) : inner_(inner) {}
+    ~ProcessLoopbackClient() { if (inner_) inner_->Release(); }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) delete this;
+        return (ULONG)r;
+    }
+    HRESULT WINAPI QueryInterface(const GUID &i, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(i);
+        if (!piid) return E_POINTER;
+        if (*piid == IID_IUnknown || *piid == tt_wasapi::IID_IAudioClient ||
+            *piid == tt_wasapi::IID_IAudioClient2 || *piid == tt_wasapi::IID_IAudioClient3 ||
+            *piid == IID_IAgileObject) {
+            AddRef();
+            *out = this;
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI Initialize(int mode, DWORD flags, REFERENCE_TIME dur, REFERENCE_TIME period,
+                              const tt_wasapi::WAVEFORMATEX *fmt, const GUID *session) override
+    {
+        return inner_->Initialize(mode, flags | kLoopbackFlag, dur, period, fmt, session);
+    }
+    HRESULT WINAPI GetBufferSize(UINT32 *frames) override { return inner_->GetBufferSize(frames); }
+    HRESULT WINAPI GetStreamLatency(REFERENCE_TIME *lat) override { return inner_->GetStreamLatency(lat); }
+    HRESULT WINAPI GetCurrentPadding(UINT32 *frames) override { return inner_->GetCurrentPadding(frames); }
+    HRESULT WINAPI IsFormatSupported(int mode, const tt_wasapi::WAVEFORMATEX *fmt, tt_wasapi::WAVEFORMATEX **closest) override
+    {
+        return inner_->IsFormatSupported(mode, fmt, closest);
+    }
+    HRESULT WINAPI GetMixFormat(tt_wasapi::WAVEFORMATEX **fmt) override { return inner_->GetMixFormat(fmt); }
+    HRESULT WINAPI GetDevicePeriod(REFERENCE_TIME *def, REFERENCE_TIME *min) override
+    {
+        return inner_->GetDevicePeriod(def, min);
+    }
+    HRESULT WINAPI Start() override { return inner_->Start(); }
+    HRESULT WINAPI Stop() override { return inner_->Stop(); }
+    HRESULT WINAPI Reset() override { return inner_->Reset(); }
+    HRESULT WINAPI SetEventHandle(HANDLE ev) override { return inner_->SetEventHandle(ev); }
+    HRESULT WINAPI GetService(const GUID &iid, void **out) override { return inner_->GetService(iid, out); }
+    HRESULT WINAPI IsOffloadCapable(int category, BOOL *capable) override { return inner_->IsOffloadCapable(category, capable); }
+    HRESULT WINAPI SetClientProperties(const void *props) override { return inner_->SetClientProperties(props); }
+    HRESULT WINAPI GetBufferSizeLimits(const tt_wasapi::WAVEFORMATEX *fmt, BOOL event, REFERENCE_TIME *min, REFERENCE_TIME *max) override
+    {
+        return inner_->GetBufferSizeLimits(fmt, event, min, max);
+    }
+    HRESULT WINAPI GetSharedModeEnginePeriod(const tt_wasapi::WAVEFORMATEX *fmt, UINT32 *def, UINT32 *fund, UINT32 *min, UINT32 *max) override
+    {
+        return inner_->GetSharedModeEnginePeriod(fmt, def, fund, min, max);
+    }
+    HRESULT WINAPI GetCurrentSharedModeEnginePeriod(tt_wasapi::WAVEFORMATEX **fmt, UINT32 *period) override
+    {
+        return inner_->GetCurrentSharedModeEnginePeriod(fmt, period);
+    }
+    HRESULT WINAPI InitializeSharedAudioStream(DWORD flags, UINT32 period, const tt_wasapi::WAVEFORMATEX *fmt, const GUID *session) override
+    {
+        return inner_->InitializeSharedAudioStream(flags | kLoopbackFlag, period, fmt, session);
+    }
+};
 } // namespace tt_mmdev
 
 namespace {
@@ -96,7 +178,40 @@ bool ieq(const WCHAR *a, const char16_t *b)
     return tt_wasapi::wstr_ieq(a, b);
 }
 
-/* the endpoint a device interface path names: "{DEVINTERFACE_AUDIO_RENDER}" (the default render
+HRESULT activate_process_loopback(const GUID &iid, const PROPVARIANT *params, tt::IUnknown **out)
+{
+    *out = nullptr;
+    if (!params || params->vt != VT_BLOB ||
+        params->blob.cbSize < sizeof(AUDIOCLIENT_ACTIVATION_PARAMS_) || !params->blob.pBlobData)
+        return E_INVALIDARG;
+    AUDIOCLIENT_ACTIVATION_PARAMS_ ap = {};
+    memcpy(&ap, params->blob.pBlobData, sizeof(ap));
+    if (ap.ActivationType != 1u /* AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK */ ||
+        ap.ProcessLoopbackParams.ProcessLoopbackMode > 1u)
+        return E_INVALIDARG;
+    if (!(iid == IID_IUnknown || iid == tt_wasapi::IID_IAudioClient ||
+          iid == tt_wasapi::IID_IAudioClient2 || iid == tt_wasapi::IID_IAudioClient3))
+        return E_NOINTERFACE;
+    IMMDeviceEnumerator_ *en = enumerator();
+    if (!en) return E_OUTOFMEMORY;
+    IMMDevice_ *dev = nullptr;
+    HRESULT hr = en->GetDefaultAudioEndpoint(eRender, 0 /* eConsole */, &dev);
+    en->Release();
+    if (hr != S_OK || !dev) return hr != S_OK ? hr : E_FAIL;
+    void *raw_ac = nullptr;
+    hr = dev->Activate(tt_wasapi::IID_IAudioClient3, 1 /* CLSCTX_INPROC_SERVER */, nullptr, &raw_ac);
+    dev->Release();
+    if (hr != S_OK || !raw_ac) return hr != S_OK ? hr : E_FAIL;
+    auto *wrap = new (std::nothrow) ProcessLoopbackClient((tt_wasapi::IAudioClient3 *)raw_ac);
+    if (!wrap) { ((tt_wasapi::IAudioClient3 *)raw_ac)->Release(); return E_OUTOFMEMORY; }
+    void *qi_out = nullptr;
+    hr = wrap->QueryInterface(iid, &qi_out);
+    wrap->Release();
+    if (hr == S_OK) *out = (tt::IUnknown *)qi_out;
+    return hr;
+}
+
+    /* the endpoint a device interface path names: "{DEVINTERFACE_AUDIO_RENDER}" (the default render
  * endpoint, following the user's default) or "\\?\SWD#MMDEVAPI#<endpoint id>#{interface class}"
  * (with optional "{N}." prefix; MediaDevice's ids, DeviceInformation.Id) */
 HRESULT resolve(const WCHAR *path, IMMDevice_ **out)
@@ -108,7 +223,7 @@ HRESULT resolve(const WCHAR *path, IMMDevice_ **out)
     if (ieq(path, iface_class[eRender]) || ieq(path, iface_class[eCapture]))
         hr = en->GetDefaultAudioEndpoint(ieq(path, iface_class[eRender]) ? eRender : eCapture, 0 /* eConsole */, out);
     else if (ieq(path, u"VAD\\Process_Loopback"))
-        hr = E_NOTIMPL;   /* process loopback capture: not implemented */
+        hr = E_INVALIDARG; /* handled directly by AsyncOp::run with activationParams */
     else {
         const WCHAR *id_begin = nullptr, *cls = nullptr;
         size_t id_len = 0;
@@ -186,13 +301,17 @@ public:
     }
     void run()
     {
-        IMMDevice_ *dev = nullptr;
-        result = resolve((const WCHAR *)path.c_str(), &dev);
-        if (result == S_OK) {
-            void *o = nullptr;
-            result = dev->Activate(iid, 1 /* CLSCTX_INPROC_SERVER */, params_p, &o);
-            iface = result == S_OK ? (tt::IUnknown *)o : nullptr;
-            dev->Release();
+        if (ieq((const WCHAR *)path.c_str(), u"VAD\\Process_Loopback")) {
+            result = activate_process_loopback(iid, params_p, &iface);
+        } else {
+            IMMDevice_ *dev = nullptr;
+            result = resolve((const WCHAR *)path.c_str(), &dev);
+            if (result == S_OK) {
+                void *o = nullptr;
+                result = dev->Activate(iid, 1 /* CLSCTX_INPROC_SERVER */, params_p, &o);
+                iface = result == S_OK ? (tt::IUnknown *)o : nullptr;
+                dev->Release();
+            }
         }
         __atomic_store_n(&done, 1, __ATOMIC_RELEASE);
         if (IActivateAudioInterfaceCompletionHandler *h = handler.get(); h && tt_probe_com_slots(h, { 3 }, false)) {
