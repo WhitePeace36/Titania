@@ -20,6 +20,7 @@
 #include <urlmon.h>
 #include <stdio.h>
 #include <string.h>
+#include <setjmp.h>
 
 static int g_fails = 0;
 #define CHK(cond, fmt, ...) do { \
@@ -698,14 +699,94 @@ typedef struct {
     ULONG   (WINAPI *AddRef)(ICalcMock *);
     ULONG   (WINAPI *Release)(ICalcMock *);
     HRESULT (WINAPI *Add)(ICalcMock *, LONG a, LONG b, LONG *out);
+    HRESULT (WINAPI *Sub)(ICalcMock *, LONG a, LONG b, LONG *out);
+    HRESULT (WINAPI *MakeVar)(ICalcMock *, VARIANT *inVar, VARIANT *outVar);
+    HRESULT (WINAPI *MakeDec)(ICalcMock *, DECIMAL *outDec);
+    HRESULT (WINAPI *FailHr)(ICalcMock *);
+    HRESULT (WINAPI *OkVoid)(ICalcMock *);
+    HRESULT (WINAPI *PutProp)(ICalcMock *, LONG val);
 } ICalcMockVtbl;
-struct ICalcMock { const ICalcMockVtbl *lpVtbl; };
+struct ICalcMock { const ICalcMockVtbl *lpVtbl; LONG last_prop; };
 
 static HRESULT WINAPI calc_qi(ICalcMock *s, REFIID r, void **o) { (void)s; (void)r; *o = NULL; return E_NOINTERFACE; }
 static ULONG WINAPI calc_ar(ICalcMock *s) { (void)s; return 1; }
 static ULONG WINAPI calc_rl(ICalcMock *s) { (void)s; return 1; }
 static HRESULT WINAPI calc_add(ICalcMock *s, LONG a, LONG b, LONG *out) { (void)s; if (!out) return E_POINTER; *out = a + b; return S_OK; }
-static const ICalcMockVtbl g_calc_vtbl = { calc_qi, calc_ar, calc_rl, calc_add };
+static HRESULT WINAPI calc_sub(ICalcMock *s, LONG a, LONG b, LONG *out) { (void)s; if (!out) return E_POINTER; *out = a - b; return S_OK; }
+static HRESULT WINAPI calc_makevar(ICalcMock *s, VARIANT *inVar, VARIANT *outVar)
+{
+    (void)s;
+    if (!inVar || !outVar) return E_POINTER;
+    VariantInit(outVar);
+    V_VT(outVar) = VT_I4;
+    V_I4(outVar) = (V_VT(inVar) == VT_I4) ? V_I4(inVar) + 100 : -1;
+    return S_OK;
+}
+static HRESULT WINAPI calc_makedec(ICalcMock *s, DECIMAL *outDec)
+{
+    (void)s;
+    if (!outDec) return E_POINTER;
+    memset(outDec, 0, sizeof(*outDec)); /* wReserved = 0 overwrites VARIANT::vt if callee isn't guarded! */
+    outDec->Lo32 = 12345;
+    outDec->scale = 2;
+    return S_OK;
+}
+static HRESULT WINAPI calc_failhr(ICalcMock *s) { (void)s; return E_FAIL; }
+static HRESULT WINAPI calc_okvoid(ICalcMock *s) { (void)s; return S_OK; }
+static HRESULT WINAPI calc_putprop(ICalcMock *s, LONG val) { s->last_prop = val; return S_OK; }
+static const ICalcMockVtbl g_calc_vtbl = {
+    calc_qi, calc_ar, calc_rl, calc_add, calc_sub, calc_makevar, calc_makedec, calc_failhr, calc_okvoid, calc_putprop
+};
+
+typedef struct {
+    IUnknown unk;
+    LONG refs;
+    ITypeInfo *reenter_ti;
+    int reentered;
+    int throw_on_addref;
+} ReenterCustUnk;
+
+static HRESULT WINAPI rcu_qi(IUnknown *iface, REFIID riid, void **ppv)
+{
+    if (!ppv) return E_POINTER;
+    if (IsEqualIID(riid, &IID_IUnknown)) { *ppv = iface; IUnknown_AddRef(iface); return S_OK; }
+    *ppv = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI rcu_addref(IUnknown *iface)
+{
+    ReenterCustUnk *s = (ReenterCustUnk *)iface;
+    if (s->throw_on_addref) RaiseException(0xE0001440u, 0, 0, NULL);
+    return InterlockedIncrement(&s->refs);
+}
+static ULONG WINAPI rcu_release(IUnknown *iface)
+{
+    ReenterCustUnk *s = (ReenterCustUnk *)iface;
+    LONG r = InterlockedDecrement(&s->refs);
+    if (r == 1 && s->reenter_ti) {
+        TYPEATTR *ta = NULL;
+        if (ITypeInfo_GetTypeAttr(s->reenter_ti, &ta) == S_OK && ta) {
+            ITypeInfo_ReleaseTypeAttr(s->reenter_ti, ta);
+            s->reentered++;
+        }
+    }
+    return (ULONG)r;
+}
+static jmp_buf g_seh_jmp;
+static DWORD g_seh_tid = 0;
+static DWORD g_seh_want = 0;
+static DWORD g_seh_got = 0;
+static LONG CALLBACK w12_veh(PEXCEPTION_POINTERS ep)
+{
+    if (GetCurrentThreadId() == g_seh_tid && g_seh_want && ep->ExceptionRecord->ExceptionCode == g_seh_want) {
+        g_seh_got = g_seh_want;
+        g_seh_want = 0;
+        longjmp(g_seh_jmp, 1);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+static IUnknownVtbl g_rcu_vtbl = { rcu_qi, rcu_addref, rcu_release };
 
 typedef struct {
     void *vtbl;
@@ -842,7 +923,7 @@ static void test_oleaut_views_and_typecomp(void)
         }
 
         /* Test CreateTypeInfoView::Invoke */
-        ICalcMock calc = { &g_calc_vtbl };
+        ICalcMock calc = { &g_calc_vtbl, 0 };
         VARIANT args[2];
         VariantInit(&args[0]); V_VT(&args[0]) = VT_I4; V_I4(&args[0]) = 20; /* b (reverse order) */
         VariantInit(&args[1]); V_VT(&args[1]) = VT_I4; V_I4(&args[1]) = 10; /* a */
@@ -852,6 +933,189 @@ static void test_oleaut_views_and_typecomp(void)
         CHK(ihr == S_OK && V_VT(&res) == VT_I4 && V_I4(&res) == 30,
             "CreateTypeInfoView::Invoke hr=0x%08lx vt=%u val=%ld", ihr, V_VT(&res), V_I4(&res));
         VariantClear(&res);
+
+        /* R1 #2a/#2b/#2c/#2d: Add Sub, MakeVar(VARIANT*, [out,retval]VARIANT*), MakeDec([out,retval]DECIMAL*), FailHr, OkVoid, PutProp */
+        FUNCDESC fd2;
+        memset(&fd2, 0, sizeof(fd2));
+        fd2.memid = 101; fd2.lprgelemdescParam = params; fd2.funckind = FUNC_PUREVIRTUAL;
+        fd2.invkind = INVOKE_FUNC; fd2.callconv = CC_STDCALL; fd2.cParams = 3;
+        fd2.oVft = (SHORT)(4 * sizeof(void *)); fd2.elemdescFunc.tdesc.vt = VT_HRESULT;
+        CHK(ICreateTypeInfo_AddFuncDesc(cti, 1, &fd2) == S_OK, "AddFuncDesc(Sub) failed");
+        LPOLESTR snames[4] = { (LPOLESTR)L"Sub", (LPOLESTR)L"a", (LPOLESTR)L"b", (LPOLESTR)L"ret" };
+        ICreateTypeInfo_SetFuncAndParamNames(cti, 1, snames, 4);
+
+        /* Named args out-of-order: b=3 (slot 1), a=10 (slot 0) => 10 - 3 = 7 */
+        VARIANT nargs[2]; DISPID ndids[2] = { 1, 0 };
+        VariantInit(&nargs[0]); V_VT(&nargs[0]) = VT_I4; V_I4(&nargs[0]) = 3;
+        VariantInit(&nargs[1]); V_VT(&nargs[1]) = VT_I4; V_I4(&nargs[1]) = 10;
+        DISPPARAMS ndp = { nargs, ndids, 2, 2 };
+        VariantInit(&res);
+        ihr = ITypeInfo2_Invoke(ti2, &calc, 101, DISPATCH_METHOD, &ndp, &res, NULL, NULL);
+        CHK(ihr == S_OK && V_VT(&res) == VT_I4 && V_I4(&res) == 7,
+            "R1 #2d named-args Sub hr=0x%08lx val=%ld", ihr, V_I4(&res));
+        VariantClear(&res);
+        DISPID bad_did[2] = { 99, 0 };
+        DISPPARAMS bdp = { nargs, bad_did, 2, 2 };
+        CHK(ITypeInfo2_Invoke(ti2, &calc, 101, DISPATCH_METHOD, &bdp, &res, NULL, NULL) == DISP_E_PARAMNOTFOUND,
+            "R1 #2d unknown named arg must return DISP_E_PARAMNOTFOUND");
+        DISPID dup_did[2] = { 0, 0 };
+        DISPPARAMS ddp = { nargs, dup_did, 2, 2 };
+        CHK(ITypeInfo2_Invoke(ti2, &calc, 101, DISPATCH_METHOD, &ddp, &res, NULL, NULL) == E_INVALIDARG,
+            "R1 #2d duplicate named arg must return E_INVALIDARG");
+
+        /* MakeVar(VARIANT *inVar, [out,retval] VARIANT *outVar) */
+        TYPEDESC td_var; memset(&td_var, 0, sizeof(td_var)); td_var.vt = VT_VARIANT;
+        ELEMDESC mv_params[2]; memset(mv_params, 0, sizeof(mv_params));
+        mv_params[0].tdesc.vt = VT_PTR; mv_params[0].tdesc.lptdesc = &td_var; mv_params[0].paramdesc.wParamFlags = PARAMFLAG_FIN;
+        mv_params[1].tdesc.vt = VT_PTR; mv_params[1].tdesc.lptdesc = &td_var; mv_params[1].paramdesc.wParamFlags = PARAMFLAG_FOUT | PARAMFLAG_FRETVAL;
+        FUNCDESC fd3; memset(&fd3, 0, sizeof(fd3));
+        fd3.memid = 102; fd3.lprgelemdescParam = mv_params; fd3.funckind = FUNC_PUREVIRTUAL;
+        fd3.invkind = INVOKE_FUNC; fd3.callconv = CC_STDCALL; fd3.cParams = 2;
+        fd3.oVft = (SHORT)(5 * sizeof(void *)); fd3.elemdescFunc.tdesc.vt = VT_HRESULT;
+        CHK(ICreateTypeInfo_AddFuncDesc(cti, 2, &fd3) == S_OK, "AddFuncDesc(MakeVar) failed");
+        VARIANT vin; VariantInit(&vin); V_VT(&vin) = VT_I4; V_I4(&vin) = 23;
+        DISPPARAMS mvdp = { &vin, NULL, 1, 0 };
+        VariantInit(&res);
+        ihr = ITypeInfo2_Invoke(ti2, &calc, 102, DISPATCH_METHOD, &mvdp, &res, NULL, NULL);
+        CHK(ihr == S_OK && V_VT(&res) == VT_I4 && V_I4(&res) == 123,
+            "R1 #2a/#2b MakeVar(VARIANT*, [out,retval]VARIANT*) hr=0x%08lx vt=%u val=%ld", ihr, V_VT(&res), V_I4(&res));
+        VariantClear(&res);
+
+        /* MakeDec([out,retval] DECIMAL *outDec) */
+        TYPEDESC td_dec; memset(&td_dec, 0, sizeof(td_dec)); td_dec.vt = VT_DECIMAL;
+        ELEMDESC md_param; memset(&md_param, 0, sizeof(md_param));
+        md_param.tdesc.vt = VT_PTR; md_param.tdesc.lptdesc = &td_dec; md_param.paramdesc.wParamFlags = PARAMFLAG_FOUT | PARAMFLAG_FRETVAL;
+        FUNCDESC fd4; memset(&fd4, 0, sizeof(fd4));
+        fd4.memid = 103; fd4.lprgelemdescParam = &md_param; fd4.funckind = FUNC_PUREVIRTUAL;
+        fd4.invkind = INVOKE_FUNC; fd4.callconv = CC_STDCALL; fd4.cParams = 1;
+        fd4.oVft = (SHORT)(6 * sizeof(void *)); fd4.elemdescFunc.tdesc.vt = VT_HRESULT;
+        CHK(ICreateTypeInfo_AddFuncDesc(cti, 3, &fd4) == S_OK, "AddFuncDesc(MakeDec) failed");
+        DISPPARAMS mddp = { NULL, NULL, 0, 0 };
+        VariantInit(&res);
+        ihr = ITypeInfo2_Invoke(ti2, &calc, 103, DISPATCH_METHOD, &mddp, &res, NULL, NULL);
+        CHK(ihr == S_OK && V_VT(&res) == VT_DECIMAL && res.decVal.Lo32 == 12345 && res.decVal.scale == 2,
+            "R1 #2a MakeDec([out,retval]DECIMAL*) hr=0x%08lx vt=%u lo=%lu", ihr, V_VT(&res), res.decVal.Lo32);
+        VariantClear(&res);
+
+        /* FailHr() -> DISP_E_EXCEPTION + ei.scode == E_FAIL; OkVoid() -> S_OK, pVarResult stays VT_EMPTY */
+        FUNCDESC fd5; memset(&fd5, 0, sizeof(fd5));
+        fd5.memid = 104; fd5.funckind = FUNC_PUREVIRTUAL; fd5.invkind = INVOKE_FUNC;
+        fd5.callconv = CC_STDCALL; fd5.cParams = 0; fd5.oVft = (SHORT)(7 * sizeof(void *)); fd5.elemdescFunc.tdesc.vt = VT_HRESULT;
+        CHK(ICreateTypeInfo_AddFuncDesc(cti, 4, &fd5) == S_OK, "AddFuncDesc(FailHr) failed");
+        EXCEPINFO ei; memset(&ei, 0, sizeof(ei));
+        ihr = ITypeInfo2_Invoke(ti2, &calc, 104, DISPATCH_METHOD, &mddp, &res, &ei, NULL);
+        CHK(ihr == DISP_E_EXCEPTION && ei.scode == E_FAIL,
+            "R1 #2c FailHr hr=0x%08lx ei.scode=0x%08lx", ihr, ei.scode);
+
+        FUNCDESC fd6; memset(&fd6, 0, sizeof(fd6));
+        fd6.memid = 105; fd6.funckind = FUNC_PUREVIRTUAL; fd6.invkind = INVOKE_FUNC;
+        fd6.callconv = CC_STDCALL; fd6.cParams = 0; fd6.oVft = (SHORT)(8 * sizeof(void *)); fd6.elemdescFunc.tdesc.vt = VT_HRESULT;
+        CHK(ICreateTypeInfo_AddFuncDesc(cti, 5, &fd6) == S_OK, "AddFuncDesc(OkVoid) failed");
+        VariantInit(&res);
+        ihr = ITypeInfo2_Invoke(ti2, &calc, 105, DISPATCH_METHOD, &mddp, &res, NULL, NULL);
+        CHK(ihr == S_OK && V_VT(&res) == VT_EMPTY, "R1 #2c OkVoid hr=0x%08lx vt=%u", ihr, V_VT(&res));
+
+        /* PutProp(LONG val) requires DISPID_PROPERTYPUT */
+        ELEMDESC pp_param; memset(&pp_param, 0, sizeof(pp_param));
+        pp_param.tdesc.vt = VT_I4; pp_param.paramdesc.wParamFlags = PARAMFLAG_FIN;
+        FUNCDESC fd7; memset(&fd7, 0, sizeof(fd7));
+        fd7.memid = 106; fd7.lprgelemdescParam = &pp_param; fd7.funckind = FUNC_PUREVIRTUAL;
+        fd7.invkind = INVOKE_PROPERTYPUT; fd7.callconv = CC_STDCALL; fd7.cParams = 1;
+        fd7.oVft = (SHORT)(9 * sizeof(void *)); fd7.elemdescFunc.tdesc.vt = VT_HRESULT;
+        CHK(ICreateTypeInfo_AddFuncDesc(cti, 6, &fd7) == S_OK, "AddFuncDesc(PutProp) failed");
+        VARIANT pv; VariantInit(&pv); V_VT(&pv) = VT_I4; V_I4(&pv) = 77;
+        DISPPARAMS pp_no_did = { &pv, NULL, 1, 0 };
+        CHK(ITypeInfo2_Invoke(ti2, &calc, 106, DISPATCH_PROPERTYPUT, &pp_no_did, NULL, NULL, NULL) == DISP_E_PARAMNOTFOUND,
+            "R1 #2d PROPERTYPUT without DISPID_PROPERTYPUT must fail");
+        DISPID pp_did = DISPID_PROPERTYPUT;
+        DISPPARAMS pp_ok = { &pv, &pp_did, 1, 1 };
+        CHK(ITypeInfo2_Invoke(ti2, &calc, 106, DISPATCH_PROPERTYPUT, &pp_ok, NULL, NULL, NULL) == S_OK && calc.last_prop == 77,
+            "R1 #2d PROPERTYPUT with DISPID_PROPERTYPUT failed prop=%ld", calc.last_prop);
+
+        /* R1 #4: GetAll*CustData checks NULL p BEFORE OOB index -> E_INVALIDARG, and SEH unwind releases partial items */
+        CHK(ITypeInfo2_GetAllFuncCustData(ti2, 99, NULL) == E_INVALIDARG, "R1 #4 GetAllFuncCustData(99, NULL) != E_INVALIDARG");
+        CHK(ITypeInfo2_GetAllParamCustData(ti2, 99, 0, NULL) == E_INVALIDARG, "R1 #4 GetAllParamCustData(99, 0, NULL) != E_INVALIDARG");
+        CHK(ITypeInfo2_GetAllVarCustData(ti2, 99, NULL) == E_INVALIDARG, "R1 #4 GetAllVarCustData(99, NULL) != E_INVALIDARG");
+        CHK(ITypeInfo2_GetAllImplTypeCustData(ti2, 99, NULL) == E_INVALIDARG, "R1 #4 GetAllImplTypeCustData(99, NULL) != E_INVALIDARG");
+        {
+            ICreateTypeInfo *seh_cti = NULL;
+            if (ICreateTypeLib2_CreateTypeInfo(ctl, (LPOLESTR)L"ISehCust", TKIND_INTERFACE, &seh_cti) == S_OK && seh_cti) {
+                ICreateTypeInfo2 *seh_cti2 = NULL;
+                ITypeInfo2 *seh_ti2 = NULL;
+                ICreateTypeInfo_QueryInterface(seh_cti, &IID_ICreateTypeInfo2, (void **)&seh_cti2);
+                ICreateTypeInfo_QueryInterface(seh_cti, &IID_ITypeInfo2, (void **)&seh_ti2);
+                ReenterCustUnk keep_u = { { &g_rcu_vtbl }, 1, NULL, 0, 0 };
+                ReenterCustUnk boom_u = { { &g_rcu_vtbl }, 1, NULL, 0, 0 };
+                VARIANT vk, vb;
+                VariantInit(&vk); V_VT(&vk) = VT_UNKNOWN; V_UNKNOWN(&vk) = &keep_u.unk;
+                VariantInit(&vb); V_VT(&vb) = VT_UNKNOWN; V_UNKNOWN(&vb) = &boom_u.unk;
+                CHK(ICreateTypeInfo2_SetCustData(seh_cti2, &kGuidType, &vk) == S_OK, "SEH SetCustData keep");
+                CHK(ICreateTypeInfo2_SetCustData(seh_cti2, &kGuidFunc, &vb) == S_OK, "SEH SetCustData boom");
+                LONG refs_before = keep_u.refs;
+                boom_u.throw_on_addref = 1;
+                PVOID vh = AddVectoredExceptionHandler(1, w12_veh);
+                g_seh_got = 0; g_seh_tid = GetCurrentThreadId(); g_seh_want = 0xE0001440u;
+                CUSTDATA scd = { 0, NULL };
+                if (setjmp(g_seh_jmp) == 0) {
+                    ITypeInfo2_GetAllCustData(seh_ti2, &scd);
+                }
+                g_seh_want = 0;
+                RemoveVectoredExceptionHandler(vh);
+                boom_u.throw_on_addref = 0;
+                CHK(g_seh_got == 0xE0001440u, "R1 #4 GetAllCustData SEH not raised (got=0x%lx)", g_seh_got);
+                CHK(keep_u.refs == refs_before, "R1 #4 GetAllCustData SEH leaked item[0] ref (%ld vs %ld)", keep_u.refs, refs_before);
+                if (seh_ti2) ITypeInfo2_Release(seh_ti2);
+                if (seh_cti2) ICreateTypeInfo2_Release(seh_cti2);
+                ICreateTypeInfo_Release(seh_cti);
+            }
+        }
+
+        /* R1 #3: Auto-assigned MEMBERID_NIL function looked up BEFORE LayOut() */
+        ICreateTypeInfo *auto_cti = NULL;
+        if (ICreateTypeLib2_CreateTypeInfo(ctl, (LPOLESTR)L"IAutoMemId", TKIND_INTERFACE, &auto_cti) == S_OK && auto_cti) {
+            ITypeInfo2 *auto_ti2 = NULL;
+            ICreateTypeInfo_QueryInterface(auto_cti, &IID_ITypeInfo2, (void **)&auto_ti2);
+            FUNCDESC afd; memset(&afd, 0, sizeof(afd));
+            afd.memid = MEMBERID_NIL; afd.funckind = FUNC_PUREVIRTUAL; afd.invkind = INVOKE_FUNC;
+            afd.callconv = CC_STDCALL; afd.elemdescFunc.tdesc.vt = VT_HRESULT;
+            CHK(ICreateTypeInfo_AddFuncDesc(auto_cti, 0, &afd) == S_OK, "AutoMemId AddFuncDesc");
+            LPOLESTR aname = (LPOLESTR)L"AutoFn";
+            ICreateTypeInfo_SetFuncAndParamNames(auto_cti, 0, &aname, 1);
+            UINT aidx = 99;
+            CHK(ITypeInfo2_GetFuncIndexOfMemId(auto_ti2, 0x60000000, INVOKE_FUNC, &aidx) == S_OK && aidx == 0,
+                "R1 #3 GetFuncIndexOfMemId(0x60000000) before LayOut failed idx=%u", aidx);
+            BSTR ab = NULL; UINT ac = 0;
+            CHK(ITypeInfo2_GetNames(auto_ti2, 0x60000000, &ab, 1, &ac) == S_OK && ac == 1 && ab && wcscmp(ab, L"AutoFn") == 0,
+                "R1 #3 GetNames(0x60000000) before LayOut failed");
+            if (ab) SysFreeString(ab);
+            CHK(ITypeInfo2_GetNames(auto_ti2, MEMBERID_NIL, &ab, 1, &ac) == TYPE_E_ELEMENTNOTFOUND,
+                "R1 #3 GetNames(MEMBERID_NIL) must not match laid-out func");
+            if (auto_ti2) ITypeInfo2_Release(auto_ti2);
+            ICreateTypeInfo_Release(auto_cti);
+        }
+
+        /* R1 #5: Inherited interface ITypeComp::Bind resolves base interface member */
+        ICreateTypeInfo *der_cti = NULL;
+        if (ICreateTypeLib2_CreateTypeInfo(ctl, (LPOLESTR)L"IFooDerived", TKIND_INTERFACE, &der_cti) == S_OK && der_cti) {
+            ITypeInfo2 *der_ti2 = NULL;
+            ICreateTypeInfo_QueryInterface(der_cti, &IID_ITypeInfo2, (void **)&der_ti2);
+            HREFTYPE bhref = 0;
+            CHK(ICreateTypeInfo_AddRefTypeInfo(der_cti, (ITypeInfo *)ti2, &bhref) == S_OK, "IFooDerived AddRefTypeInfo");
+            CHK(ICreateTypeInfo_AddImplType(der_cti, 0, bhref) == S_OK, "IFooDerived AddImplType");
+            ITypeComp *dtc2 = NULL;
+            CHK(ITypeInfo2_GetTypeComp(der_ti2, &dtc2) == S_OK && dtc2, "IFooDerived GetTypeComp");
+            if (dtc2) {
+                ITypeInfo *bti = NULL; DESCKIND dk = DESCKIND_NONE; BINDPTR bp; memset(&bp, 0, sizeof(bp));
+                CHK(ITypeComp_Bind(dtc2, (LPOLESTR)L"Add", 0, INVOKE_FUNC, &bti, &dk, &bp) == S_OK &&
+                    dk == DESCKIND_FUNCDESC && bti != NULL && bp.lpfuncdesc && bp.lpfuncdesc->memid == 100,
+                    "R1 #5 inherited TypeComp::Bind(Add) failed dk=%d", (int)dk);
+                if (bti && bp.lpfuncdesc) ITypeInfo_ReleaseFuncDesc(bti, bp.lpfuncdesc);
+                if (bti) ITypeInfo_Release(bti);
+                ITypeComp_Release(dtc2);
+            }
+            if (der_ti2) ITypeInfo2_Release(der_ti2);
+            ICreateTypeInfo_Release(der_cti);
+        }
     }
 
     /* Create TKIND_ENUM MyEnum with VAR_CONST ValOne=42 */
@@ -890,6 +1154,26 @@ static void test_oleaut_views_and_typecomp(void)
         CHK(ITypeInfo2_GetAllVarCustData(eti2, 0, &cd) == S_OK && cd.cCustData == 1 && V_I4(&cd.prgCustData[0].varValue) == 555,
             "GetAllVarCustData failed");
         ClearCustData(&cd);
+
+        /* R1 #1: DeleteVarDesc & DeleteVarDescByMemId must release VarCustData COM objects OFF-LOCK */
+        VARDESC vd2; memset(&vd2, 0, sizeof(vd2));
+        vd2.memid = 201; vd2.varkind = VAR_CONST; vd2.elemdescVar.tdesc.vt = VT_I4; vd2.lpvarValue = &vVal;
+        CHK(ICreateTypeInfo_AddVarDesc(ecti, 1, &vd2) == S_OK, "AddVarDesc(201)");
+        VARDESC vd3; memset(&vd3, 0, sizeof(vd3));
+        vd3.memid = 202; vd3.varkind = VAR_CONST; vd3.elemdescVar.tdesc.vt = VT_I4; vd3.lpvarValue = &vVal;
+        CHK(ICreateTypeInfo_AddVarDesc(ecti, 2, &vd3) == S_OK, "AddVarDesc(202)");
+
+        ReenterCustUnk rcu1 = { { &g_rcu_vtbl }, 1, (ITypeInfo *)eti2, 0, 0 };
+        ReenterCustUnk rcu2 = { { &g_rcu_vtbl }, 1, (ITypeInfo *)eti2, 0, 0 };
+        VARIANT vu1, vu2;
+        VariantInit(&vu1); V_VT(&vu1) = VT_UNKNOWN; V_UNKNOWN(&vu1) = &rcu1.unk;
+        VariantInit(&vu2); V_VT(&vu2) = VT_UNKNOWN; V_UNKNOWN(&vu2) = &rcu2.unk;
+        CHK(ICreateTypeInfo2_SetVarCustData(ecti2, 1, &kGuidVar, &vu1) == S_OK && rcu1.refs == 2, "SetVarCustData(rcu1)");
+        CHK(ICreateTypeInfo2_SetVarCustData(ecti2, 2, &kGuidVar, &vu2) == S_OK && rcu2.refs == 2, "SetVarCustData(rcu2)");
+        CHK(ICreateTypeInfo2_DeleteVarDesc(ecti2, 1) == S_OK && rcu1.refs == 1 && rcu1.reentered == 1,
+            "R1 #1 DeleteVarDesc off-lock release failed refs=%ld reentered=%d", rcu1.refs, rcu1.reentered);
+        CHK(ICreateTypeInfo2_DeleteVarDescByMemId(ecti2, 202) == S_OK && rcu2.refs == 1 && rcu2.reentered == 1,
+            "R1 #1 DeleteVarDescByMemId off-lock release failed refs=%ld reentered=%d", rcu2.refs, rcu2.reentered);
 
         if (eti2) ITypeInfo2_Release(eti2);
         if (ecti2) ICreateTypeInfo2_Release(ecti2);

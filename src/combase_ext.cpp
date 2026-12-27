@@ -13,7 +13,6 @@
  *    InternalTlsAllocData, InternalIsProcessInitialized, InternalCoStdMarshalObject, InternalIrot*)
  */
 #include "titania.h"
-#include "util/call_refs.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/guest_copy.h"
@@ -568,14 +567,7 @@ static WINAPI HRESULT tt_RoReportUnhandledError(tt::IUnknown *err_info)
 }
 static void ro_failfast_with_record(HRESULT hr, ULONG count, void *info, void *ret_addr)
 {
-    struct ExRec_ {
-        DWORD ExceptionCode;
-        DWORD ExceptionFlags;
-        void *ExceptionRecord;
-        void *ExceptionAddress;
-        DWORD NumberParameters;
-        ULONG_PTR ExceptionInformation[15];
-    } rec{};
+    EXCEPTION_RECORD rec{};
     rec.ExceptionCode = hr ? (DWORD)hr : 0xC000027Bu /* STATUS_STOWED_EXCEPTION */;
     rec.ExceptionFlags = 1u; /* EXCEPTION_NONCONTINUABLE */
     rec.ExceptionAddress = ret_addr;
