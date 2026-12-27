@@ -36,6 +36,14 @@
 #include <new>
 
 using namespace tt_mfattr;
+
+namespace {
+struct StackGuid {
+    GUID g;
+    __attribute__((always_inline)) StackGuid(const GUID &src) : g(src) { asm volatile("" : "+m"(g)); }
+    __attribute__((always_inline)) operator const GUID &() const { return g; }
+};
+}
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 
 /* ---- MFPlay GUIDs (mfplay.h) ---- */
@@ -1413,7 +1421,7 @@ public:
         if (obj) {
             /* 1. Already an IMFMediaSource */
             HRESULT qhr;
-            { tt::AppCall app; qhr = obj->QueryInterface(IID_IMFMediaSource, (void **)out_src); }
+            { tt::AppCall app; qhr = obj->QueryInterface(StackGuid(IID_IMFMediaSource), (void **)out_src); }
             if (qhr >= 0 && *out_src) {
                 if (!tt_probe_com_iface(*out_src, 13, true)) {
                     tt::com_release_safe(*out_src);
@@ -1424,7 +1432,7 @@ public:
             }
             /* 2. IMFByteStream via IMFSourceResolver */
             IMFByteStream_ *bs = nullptr;
-            { tt::AppCall app; qhr = obj->QueryInterface(IID_IMFByteStream, (void **)&bs); }
+            { tt::AppCall app; qhr = obj->QueryInterface(StackGuid(IID_IMFByteStream), (void **)&bs); }
             if (qhr < 0 || !bs)
                 return E_INVALIDARG;
             if (!tt_probe_com_iface(bs, 10, true)) {
@@ -1444,7 +1452,7 @@ public:
                 if (hr >= 0 && unk) {
                     refs.hold(unk, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
                     if (tt_probe_com_iface(unk, 3, true)) {
-                        { tt::AppCall app; hr = unk->QueryInterface(IID_IMFMediaSource, (void **)out_src); }
+                        { tt::AppCall app; hr = unk->QueryInterface(StackGuid(IID_IMFMediaSource), (void **)out_src); }
                     } else {
                         hr = E_INVALIDARG;
                     }
@@ -1476,7 +1484,7 @@ public:
         if (hr >= 0 && unk) {
             refs.hold(unk, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
             if (tt_probe_com_iface(unk, 3, true)) {
-                { tt::AppCall app; hr = unk->QueryInterface(IID_IMFMediaSource, (void **)out_src); }
+                { tt::AppCall app; hr = unk->QueryInterface(StackGuid(IID_IMFMediaSource), (void **)out_src); }
             } else {
                 hr = E_INVALIDARG;
             }
@@ -1692,7 +1700,7 @@ public:
             if (i < custom_sink_count && custom_sinks[i]) {
                 IMFMediaSink_ *ms = nullptr;
                 HRESULT qhr;
-                { tt::AppCall app; qhr = custom_sinks[i].get()->QueryInterface(IID_IMFMediaSink, (void **)&ms); }
+                { tt::AppCall app; qhr = custom_sinks[i].get()->QueryInterface(StackGuid(IID_IMFMediaSink), (void **)&ms); }
                 if (qhr >= 0 && ms) {
                     refs.hold(ms, [](void *p) { tt::com_release_safe(static_cast<IMFMediaSink_ *>(p)); });
                     if (tt_probe_com_iface(ms, 8, true)) {
@@ -2999,7 +3007,7 @@ bool MediaItem::init(tt::IUnknown *orig_obj, IMFMediaSource_ *src, IMFPresentati
     ULONGLONG dur = 0;
     if (pd_) {
         HRESULT dhr;
-        { tt::AppCall app; dhr = pd_.get()->GetUINT64(MF_PD_DURATION, &dur); }
+        { tt::AppCall app; dhr = pd_.get()->GetUINT64(StackGuid(MF_PD_DURATION), &dur); }
         if (dhr >= 0) duration_ = (LONGLONG)dur;
     }
 
@@ -3039,12 +3047,12 @@ bool MediaItem::init(tt::IUnknown *orig_obj, IMFMediaSource_ *src, IMFPresentati
                             if (tt_probe_com_iface(mt, 11, true)) {
                                 ULONGLONG fs = 0, par = 0;
                                 HRESULT fhr, phr;
-                                { tt::AppCall app; fhr = mt->GetUINT64(MF_MT_FRAME_SIZE, &fs); }
+                                { tt::AppCall app; fhr = mt->GetUINT64(StackGuid(MF_MT_FRAME_SIZE), &fs); }
                                 if (fhr >= 0) {
                                     vw_ = (UINT)(fs >> 32);
                                     vh_ = (UINT)fs;
                                 }
-                                { tt::AppCall app; phr = mt->GetUINT64(MF_MT_PIXEL_ASPECT_RATIO, &par); }
+                                { tt::AppCall app; phr = mt->GetUINT64(StackGuid(MF_MT_PIXEL_ASPECT_RATIO), &par); }
                                 if (phr >= 0 && (UINT)par && (UINT)(par >> 32)) {
                                     par_n_ = (UINT)(par >> 32);
                                     par_d_ = (UINT)par;
@@ -3077,7 +3085,7 @@ MediaItem::~MediaItem()
         if (orig_obj_) {
             IMFMediaSource_ *ms = nullptr;
             HRESULT qhr;
-            { tt::AppCall app; qhr = orig_obj_.get()->QueryInterface(IID_IMFMediaSource, (void **)&ms); }
+            { tt::AppCall app; qhr = orig_obj_.get()->QueryInterface(StackGuid(IID_IMFMediaSource), (void **)&ms); }
             if (qhr >= 0 && ms) {
                 caller_source = (ms == source_.get());
                 tt::com_release_safe(ms);

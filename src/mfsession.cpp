@@ -1110,7 +1110,7 @@ public:
         if (prefer_sub) {
             for (size_t k = 0; k < sinks.size(); k++) {
                 GUID s = {};
-                if (sinks[k]->GetGUID(MF_MT_SUBTYPE, &s) >= 0 && guid_eq(s, *prefer_sub)) ord.push_back(k);
+                if (sinks[k]->GetGUID(StackGuid(MF_MT_SUBTYPE), &s) >= 0 && guid_eq(s, *prefer_sub)) ord.push_back(k);
             }
         }
         for (size_t k = 0; k < sinks.size(); k++) {
@@ -1149,8 +1149,8 @@ public:
         if (final_type_out) *final_type_out = nullptr;
 
         GUID maj = {}, sub = {};
-        type->GetGUID(MF_MT_MAJOR_TYPE, &maj);
-        type->GetGUID(MF_MT_SUBTYPE, &sub);
+        type->GetGUID(StackGuid(MF_MT_MAJOR_TYPE), &maj);
+        type->GetGUID(StackGuid(MF_MT_SUBTYPE), &sub);
         bool is_video = guid_eq(maj, MFMediaType_Video);
         BOOL compressed = FALSE;
         if (!is_video) {
@@ -1246,7 +1246,7 @@ public:
                     rrefs.hold(dec_out, [](void *p) { tt::com_release_safe(static_cast<IMFMediaType_ *>(p)); });
 
                     GUID dec_out_sub = {};
-                    dec_out->GetGUID(MF_MT_SUBTYPE, &dec_out_sub);
+                    dec_out->GetGUID(StackGuid(MF_MT_SUBTYPE), &dec_out_sub);
 
                     GUID conv_clsid = {};
                     IMFTransform_ *conv = nullptr;
@@ -3868,7 +3868,9 @@ public:
                         HRESULT ghr;
                         { tt::AppCall app; ghr = t->GetOutputAvailableType(0, i, &avail); }
                         if (ghr < 0 || !avail) break;
-                        if (avail->GetGUID(MF_MT_SUBTYPE, &sub) >= 0 && (guid_eq(sub, want) || guid_eq(want, GUID{}))) {
+                        HRESULT shr;
+                        { tt::AppCall app; shr = avail->GetGUID(StackGuid(MF_MT_SUBTYPE), &sub); }
+                        if (shr >= 0 && (guid_eq(sub, want) || guid_eq(want, GUID{}))) {
                             { tt::AppCall app; set = t->SetOutputType(0, avail, 0) >= 0; }
                             if (set && h) {
                                 IMFMediaType_ *full = nullptr;

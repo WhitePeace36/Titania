@@ -28,6 +28,14 @@ extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 
 using namespace tt_mfattr;
 
+namespace {
+struct StackGuid {
+    GUID g;
+    __attribute__((always_inline)) StackGuid(const GUID &src) : g(src) { asm volatile("" : "+m"(g)); }
+    __attribute__((always_inline)) operator const GUID &() const { return g; }
+};
+}
+
 /* ================================================================== the DXGI device manager */
 
 static void unwind_d3d_release(void *p);
@@ -99,10 +107,10 @@ public:
         SelfPin<DeviceManager> self_pin(this);
         tt::IUnknown *d = nullptr;
         HRESULT hr = E_NOINTERFACE;
-        { tt::AppCall app; hr = device->QueryInterface(IID_ID3D11Device, (void **)&d); }
+        { tt::AppCall app; hr = device->QueryInterface(StackGuid(IID_ID3D11Device), (void **)&d); }
         if (hr < 0 || !d) {
             d = nullptr;
-            { tt::AppCall app; hr = device->QueryInterface(IID_ID3D12Device, (void **)&d); }
+            { tt::AppCall app; hr = device->QueryInterface(StackGuid(IID_ID3D12Device), (void **)&d); }
         }
         if (hr < 0 || !d) return E_INVALIDARG;
         h_.reset(d);
@@ -987,7 +995,7 @@ HRESULT tt_mf_create_dxgi_buffer(tt::IUnknown *surface, UINT sub, bool bottom_up
     if (!surface || !tt_probe_com_iface(surface, 3, true)) return E_INVALIDARG;
     void *tex = nullptr;
     HRESULT hr;
-    { tt::AppCall app; hr = surface->QueryInterface(IID_ID3D11Texture2D, &tex); }
+    { tt::AppCall app; hr = surface->QueryInterface(StackGuid(IID_ID3D11Texture2D), &tex); }
     if (hr < 0 || !tex) return hr < 0 ? hr : E_NOINTERFACE;
     tt::UnwindUndo tex_undo(tex, unwind_d3d_release);
     if (!tt_probe_com_iface(tex, 11, false) || !tt_probe_com_iface(tex, 3, true)) { tex_undo.end(); tt::com_release_safe(tt_d3d::unk(tex)); return E_INVALIDARG; }
@@ -1021,7 +1029,7 @@ HRESULT tt_mf_create_d3d12_buffer(tt::IUnknown *resource, UINT sub, UINT w, UINT
     if (!tt_mf_dxgi_layout(format, w, h, &row_bytes, &rows)) return MF_E_INVALIDMEDIATYPE;
     void *res = nullptr;
     HRESULT hr;
-    { tt::AppCall app; hr = resource->QueryInterface(IID_ID3D12Resource, &res); }
+    { tt::AppCall app; hr = resource->QueryInterface(StackGuid(IID_ID3D12Resource), &res); }
     if (hr < 0 || !res) return hr < 0 ? hr : E_NOINTERFACE;
     if (!tt_probe_com_iface(res, 3, true)) return E_NOINTERFACE;
     tt::UnwindUndo res_undo(res, unwind_d3d_release);

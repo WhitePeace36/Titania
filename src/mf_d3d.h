@@ -68,7 +68,9 @@ inline void protect(void *dev)
     if (!dev) return;
     void *mt = nullptr;
     HRESULT hr;
-    { tt::AppCall app; hr = unk(dev)->QueryInterface(IID_ID3D10Multithread, &mt); }
+    GUID iid = IID_ID3D10Multithread;
+    asm volatile("" : "+m"(iid));
+    { tt::AppCall app; hr = unk(dev)->QueryInterface(iid, &mt); }
     if (hr < 0 || !mt) return;
     if (!call<BOOL>(mt, 6)) call<BOOL>(mt, 5, (BOOL)TRUE);
     release(mt);

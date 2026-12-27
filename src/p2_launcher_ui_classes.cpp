@@ -6083,8 +6083,10 @@ private:
         IEnumShellItems_nstc_ *es = nullptr;
         HRESULT bhr = E_FAIL;
         if (guest_com_ok(parent_item, 4)) {
+            GUID bhid = BHID_EnumItems_nstc_, iid = IID_IEnumShellItems_nstc_;
+            asm volatile("" : "+m"(bhid), "+m"(iid));
             tt::AppCall app;
-            bhr = parent_item->BindToHandler(nullptr, BHID_EnumItems_nstc_, IID_IEnumShellItems_nstc_, (void **)&es);
+            bhr = parent_item->BindToHandler(nullptr, bhid, iid, (void **)&es);
         }
         if (bhr == S_OK && es) {
             GuestRef es_g(es);

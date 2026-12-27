@@ -57,6 +57,12 @@ using namespace tt_mfattr;
 
 namespace {
 
+struct StackGuid {
+    GUID g;
+    __attribute__((always_inline)) StackGuid(const GUID &src) : g(src) { asm volatile("" : "+m"(g)); }
+    __attribute__((always_inline)) operator const GUID &() const { return g; }
+};
+
 class AttributeStore final : public Attributes<AttributeStore, IMFAttributes_> {
 public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFAttributes }); }
@@ -106,12 +112,12 @@ public:
         if (!tt_probe_com_iface(other, 32, true)) return E_INVALIDARG;
         *flags = 0;
         HRESULT ghr;
-        { tt::AppCall app; ghr = other->GetGUID(MF_MT_MAJOR_TYPE, &b); }
+        { tt::AppCall app; ghr = other->GetGUID(StackGuid(MF_MT_MAJOR_TYPE), &b); }
         if (ghr < 0) return E_INVALIDARG;
         if (guid_eq(a, b)) *flags |= 1;   /* MF_MEDIATYPE_EQUAL_MAJOR_TYPES */
         bool sa = GetGUID(MF_MT_SUBTYPE, &a) >= 0;
         bool sb;
-        { tt::AppCall app; sb = other->GetGUID(MF_MT_SUBTYPE, &b) >= 0; }
+        { tt::AppCall app; sb = other->GetGUID(StackGuid(MF_MT_SUBTYPE), &b) >= 0; }
         if (sa == sb && (!sa || guid_eq(a, b))) *flags |= 2;   /* FORMAT_TYPES */
         /* format data: the items (except major/subtype/user-data/independence) of one type are a subset of the other's */
         auto data_match = [&](IMFAttributes_ *x, IMFAttributes_ *y) {
@@ -133,7 +139,7 @@ public:
         UINT la = 0, lb = 0;
         bool ua = GetBlobSize(MF_MT_USER_DATA, &la) >= 0;
         bool ub;
-        { tt::AppCall app; ub = other->GetBlobSize(MF_MT_USER_DATA, &lb) >= 0; }
+        { tt::AppCall app; ub = other->GetBlobSize(StackGuid(MF_MT_USER_DATA), &lb) >= 0; }
         if (ua == ub) {
             bool same = !ua;
             if (ua && la == lb) {
@@ -143,7 +149,7 @@ public:
                 tt::UnwindUndo x_undo(x, tt_heap_free, false);
                 tt::UnwindUndo y_undo(y, tt_heap_free, false);
                 GetBlob(MF_MT_USER_DATA, x, la, nullptr);
-                { tt::AppCall app; other->GetBlob(MF_MT_USER_DATA, y, lb, nullptr); }
+                { tt::AppCall app; other->GetBlob(StackGuid(MF_MT_USER_DATA), y, lb, nullptr); }
                 same = !memcmp(x, y, la);
                 y_undo.end();
                 x_undo.end();
@@ -1032,7 +1038,7 @@ public:
         if (!tt_probe_com_iface(o, 3, true)) return E_FAIL;
         IMFMediaEvent_ *qi_ev = nullptr;
         HRESULT hr;
-        { tt::AppCall app; hr = o->QueryInterface(IID_IMFMediaEvent, (void **)&qi_ev); }
+        { tt::AppCall app; hr = o->QueryInterface(StackGuid(IID_IMFMediaEvent), (void **)&qi_ev); }
         tt::com_release_safe(o);
         if (hr >= 0 && !tt_poke(ev, qi_ev)) {
             tt::com_release_safe(qi_ev);
@@ -1378,22 +1384,22 @@ static WINAPI HRESULT tt_MFInitMediaTypeFromWaveFormatEx(IMFMediaType_ *type, co
     {
         tt::AppCall app;
         type->DeleteAllItems();
-        type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
-        type->SetGUID(MF_MT_SUBTYPE, sub);
-        type->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, wfx_s.nChannels);
-        type->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, wfx_s.nSamplesPerSec);
+        type->SetGUID(StackGuid(MF_MT_MAJOR_TYPE), StackGuid(MFMediaType_Audio));
+        type->SetGUID(StackGuid(MF_MT_SUBTYPE), StackGuid(sub));
+        type->SetUINT32(StackGuid(MF_MT_AUDIO_NUM_CHANNELS), wfx_s.nChannels);
+        type->SetUINT32(StackGuid(MF_MT_AUDIO_SAMPLES_PER_SECOND), wfx_s.nSamplesPerSec);
         /* zero rates, alignments and sizes and valid bits equal to the sample size are left out (Win11 26100) */
-        if (wfx_s.nAvgBytesPerSec) type->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, wfx_s.nAvgBytesPerSec);
-        if (wfx_s.nBlockAlign) type->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, wfx_s.nBlockAlign);
-        if (wfx_s.wBitsPerSample) type->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, wfx_s.wBitsPerSample);
+        if (wfx_s.nAvgBytesPerSec) type->SetUINT32(StackGuid(MF_MT_AUDIO_AVG_BYTES_PER_SECOND), wfx_s.nAvgBytesPerSec);
+        if (wfx_s.nBlockAlign) type->SetUINT32(StackGuid(MF_MT_AUDIO_BLOCK_ALIGNMENT), wfx_s.nBlockAlign);
+        if (wfx_s.wBitsPerSample) type->SetUINT32(StackGuid(MF_MT_AUDIO_BITS_PER_SAMPLE), wfx_s.wBitsPerSample);
         if (ext) {
             if (ext_s.wValidBitsPerSample && ext_s.wValidBitsPerSample != wfx_s.wBitsPerSample)
-                type->SetUINT32(MF_MT_AUDIO_VALID_BITS_PER_SAMPLE, ext_s.wValidBitsPerSample);
-            type->SetUINT32(MF_MT_AUDIO_CHANNEL_MASK, ext_s.dwChannelMask);
-        } else type->SetUINT32(MF_MT_AUDIO_PREFER_WAVEFORMATEX, 1);
-        if (guid_eq(sub, MFAudioFormat_PCM) || guid_eq(sub, MFAudioFormat_Float)) type->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
+                type->SetUINT32(StackGuid(MF_MT_AUDIO_VALID_BITS_PER_SAMPLE), ext_s.wValidBitsPerSample);
+            type->SetUINT32(StackGuid(MF_MT_AUDIO_CHANNEL_MASK), ext_s.dwChannelMask);
+        } else type->SetUINT32(StackGuid(MF_MT_AUDIO_PREFER_WAVEFORMATEX), 1);
+        if (guid_eq(sub, MFAudioFormat_PCM) || guid_eq(sub, MFAudioFormat_Float)) type->SetUINT32(StackGuid(MF_MT_ALL_SAMPLES_INDEPENDENT), 1);
         size_t extra = ext ? 0 : cb_extra;
-        if (extra && tt_mem_readable((const BYTE *)(wfx + 1), extra)) type->SetBlob(MF_MT_USER_DATA, (const BYTE *)(wfx + 1), (UINT)extra);
+        if (extra && tt_mem_readable((const BYTE *)(wfx + 1), extra)) type->SetBlob(StackGuid(MF_MT_USER_DATA), (const BYTE *)(wfx + 1), (UINT)extra);
     }
     return S_OK;
 }
@@ -1404,25 +1410,25 @@ static WINAPI HRESULT tt_MFCreateWaveFormatExFromMFMediaType(IMFMediaType_ *type
     if (!tt_probe_com_iface(type, 16, true)) return E_INVALIDARG;
     GUID major, sub;
     HRESULT hr;
-    { tt::AppCall app; hr = type->GetGUID(MF_MT_MAJOR_TYPE, &major); }
+    { tt::AppCall app; hr = type->GetGUID(StackGuid(MF_MT_MAJOR_TYPE), &major); }
     if (hr < 0) return hr;
     if (!guid_eq(major, MFMediaType_Audio)) return E_INVALIDARG;
-    { tt::AppCall app; hr = type->GetGUID(MF_MT_SUBTYPE, &sub); }
+    { tt::AppCall app; hr = type->GetGUID(StackGuid(MF_MT_SUBTYPE), &sub); }
     if (hr < 0) return hr;
     UINT ch = 0, rate = 0, bits = 0, align = 0, bytes = 0, mask = 0, valid = 0;
     bool has_mask = false, has_valid = false;
     UINT user = 0;
     {
         tt::AppCall app;
-        type->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &ch);
-        type->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &rate);
-        type->GetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, &bits);
+        type->GetUINT32(StackGuid(MF_MT_AUDIO_NUM_CHANNELS), &ch);
+        type->GetUINT32(StackGuid(MF_MT_AUDIO_SAMPLES_PER_SECOND), &rate);
+        type->GetUINT32(StackGuid(MF_MT_AUDIO_BITS_PER_SAMPLE), &bits);
         /* absent alignment / byte rate stay 0 (Win11 26100) */
-        type->GetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, &align);
-        type->GetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, &bytes);
-        has_mask = type->GetUINT32(MF_MT_AUDIO_CHANNEL_MASK, &mask) >= 0;
-        has_valid = type->GetUINT32(MF_MT_AUDIO_VALID_BITS_PER_SAMPLE, &valid) >= 0;
-        type->GetBlobSize(MF_MT_USER_DATA, &user);
+        type->GetUINT32(StackGuid(MF_MT_AUDIO_BLOCK_ALIGNMENT), &align);
+        type->GetUINT32(StackGuid(MF_MT_AUDIO_AVG_BYTES_PER_SECOND), &bytes);
+        has_mask = type->GetUINT32(StackGuid(MF_MT_AUDIO_CHANNEL_MASK), &mask) >= 0;
+        has_valid = type->GetUINT32(StackGuid(MF_MT_AUDIO_VALID_BITS_PER_SAMPLE), &valid) >= 0;
+        type->GetBlobSize(StackGuid(MF_MT_USER_DATA), &user);
     }
     /* WAVEFORMATEXTENSIBLE only when asked or needed: more than two channels, a mask other than the plain
      * mono/stereo one, or valid bits other than the sample size (Win11 26100: a stereo PCM type is a WAVEFORMATEX) */
@@ -1447,7 +1453,7 @@ static WINAPI HRESULT tt_MFCreateWaveFormatExFromMFMediaType(IMFMediaType_ *type
         w->cbSize = (WORD)user;
         if (user) {
             tt::UnwindUndo w_undo(w, [](void *p) { tt_CoTaskMemFree(p); });
-            { tt::AppCall app; type->GetBlob(MF_MT_USER_DATA, (BYTE *)(w + 1), user, nullptr); }
+            { tt::AppCall app; type->GetBlob(StackGuid(MF_MT_USER_DATA), (BYTE *)(w + 1), user, nullptr); }
             w_undo.end();
         }
     }
@@ -2697,7 +2703,11 @@ TT_GUID(IID_ID3D12Fence_, 0x0a753dcf, 0xc4d8, 0x4b91, 0xad, 0xf6, 0xbe, 0x5a, 0x
 /* ID3D12Device::CreateFence = slot 36, ID3D12CommandQueue::Signal = 14, Wait = 15,
  * ID3D12Fence::GetCompletedValue = 8, SetEventOnCompletion = 9 */
 inline HRESULT d3d12_create_fence(void *dev, UINT64 init, UINT flags, void **out)
-{ tt::AppCall app; return tt_d3d::call<HRESULT>(dev, 36, init, flags, &IID_ID3D12Fence_, out); }
+{
+    StackGuid iid(IID_ID3D12Fence_);
+    tt::AppCall app;
+    return tt_d3d::call<HRESULT>(dev, 36, init, flags, &iid.g, out);
+}
 inline HRESULT d3d12_queue_signal(void *q, void *fence, UINT64 val)
 { tt::AppCall app; return tt_d3d::call<HRESULT>(q, 14, fence, val); }
 inline HRESULT d3d12_queue_wait(void *q, void *fence, UINT64 val)
@@ -2852,7 +2862,7 @@ static WINAPI HRESULT tt_MFCreateD3D12SynchronizationObject(tt::IUnknown *device
     tt::CallRefs refs;
     void *d3d12_dev = nullptr;
     HRESULT hr;
-    { tt::AppCall app; hr = device->QueryInterface(IID_ID3D12Device, &d3d12_dev); }
+    { tt::AppCall app; hr = device->QueryInterface(StackGuid(IID_ID3D12Device), &d3d12_dev); }
     if (hr < 0 || !d3d12_dev) return hr < 0 ? hr : E_NOINTERFACE;
     refs.hold(d3d12_dev, [](void *p) { tt::com_release_safe(tt_d3d::unk(p)); });
     if (!tt_probe_com_slots(d3d12_dev, { 36 }, false)) return E_INVALIDARG;

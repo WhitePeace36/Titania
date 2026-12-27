@@ -1532,7 +1532,12 @@ HRESULT app_dmo_create(const GUID &clsid, const BYTE *wfx, size_t n, tt::IUnknow
         hr = mo->SetOutputType(0, &mt, 0);
     }
     IMediaObjectInPlace *ip = nullptr;
-    if (hr >= 0) { tt::AppCall a; hr = mo->QueryInterface(IID_IMediaObjectInPlace_, (void **)&ip); }
+    if (hr >= 0) {
+        GUID iid = IID_IMediaObjectInPlace_;
+        asm volatile("" : "+m"(iid));
+        tt::AppCall a;
+        hr = mo->QueryInterface(iid, (void **)&ip);
+    }
     if (hr < 0 || !ip || !tt_probe_com_slots(ip, { 2, 3 }, false)) return hr < 0 ? hr : E_NOINTERFACE;
     refs.give(mo);
     *mo_out = mo;

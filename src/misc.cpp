@@ -854,7 +854,9 @@ static WINAPI HRESULT tt_CoRegisterInitializeSpy(tt::IUnknown *spy, uint64_t *co
     if (!tt_probe_com_iface(spy, 3, true)) return E_INVALIDARG;
     IInitializeSpy *s = nullptr;
     HRESULT hr;
-    { tt::AppCall app; hr = spy->QueryInterface(IID_IInitializeSpy, (void **)&s); }
+    GUID iid = IID_IInitializeSpy;
+    asm volatile("" : "+m"(iid));
+    { tt::AppCall app; hr = spy->QueryInterface(iid, (void **)&s); }
     if (hr < 0 || !s) return hr < 0 ? hr : E_NOINTERFACE;
     if (!tt_probe_com_iface(s, 3, true)) { tt::com_release_safe(s); return E_NOINTERFACE; }
     DWORD id = 0;   /* the lowest free one */
@@ -2046,7 +2048,9 @@ static WINAPI LONG tt_OleLockRunning(tt::IUnknown *obj, BOOL lock, BOOL last)
     if (!tt_probe_com_slots(obj, {})) return E_POINTER;
     IRunnableObject_ *r = NULL;
     LONG qi_hr;
-    { tt::AppCall app; qi_hr = obj->QueryInterface(IID_IRunnableObject_, (void **)&r); }
+    GUID iid = IID_IRunnableObject_;
+    asm volatile("" : "+m"(iid));
+    { tt::AppCall app; qi_hr = obj->QueryInterface(iid, (void **)&r); }
     if (qi_hr < 0 || !r) return S_OK;
     if (!tt_probe_com_slots(r, { 6 })) {
         if (tt_probe_com_slots(r, { 2 }, false)) { tt::AppCall app; r->Release(); }

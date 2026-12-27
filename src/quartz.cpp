@@ -40,6 +40,12 @@ extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 
 namespace ds {
 
+struct StackGuid {
+    GUID g;
+    __attribute__((always_inline)) StackGuid(const GUID &src) : g(src) { asm volatile("" : "+m"(g)); }
+    __attribute__((always_inline)) operator const GUID &() const { return g; }
+};
+
 TT_GUID(IID_IObjectWithSite_, 0xfc4801a3, 0x2ba9, 0x11cf, 0xa2, 0x29, 0x00, 0xaa, 0x00, 0x3d, 0x73, 0x52);
 TT_GUID(IID_IGraphVersion_,   0x56a868ab, 0x0ad4, 0x11ce, 0xb0, 0x3a, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70);
 TT_GUID(IID_IVideoFrameStep_, 0xe46a9787, 0x2b71, 0x444d, 0xa4, 0xb5, 0x1f, 0xab, 0x7b, 0x70, 0x8d, 0x6a);
@@ -1224,7 +1230,7 @@ public:
             LONG ver = 0;
             snapshot_filter_boxes(boxes.v, &ver);
             for (size_t i = boxes.v.size(); i-- > 0; ) {
-                if (boxes.v[i]->f->QueryInterface(IID_IReferenceClock, (void **)&c) >= 0 && c) break;
+                if (boxes.v[i]->f->QueryInterface(StackGuid(IID_IReferenceClock), (void **)&c) >= 0 && c) break;
                 c = nullptr;
             }
         }
@@ -1450,7 +1456,7 @@ public:
             mrefs.hold(mk, release_com_safe_undo);
             IBaseFilter_ *f = nullptr;
             HRESULT bhr = E_FAIL;
-            if (tt_probe_com_slots(mk, { 8 })) { tt::AppCall app; bhr = mk->BindToObject(nullptr, nullptr, IID_IBaseFilter, (void **)&f); }
+            if (tt_probe_com_slots(mk, { 8 })) { tt::AppCall app; bhr = mk->BindToObject(nullptr, nullptr, StackGuid(IID_IBaseFilter), (void **)&f); }
             if (bhr >= 0 && f) {
                 mrefs.hold(f, release_com_safe_undo);
                 GUID clsid = {};
@@ -1505,7 +1511,7 @@ public:
         ULONG got = 0;
         for (int tried = 0; !linked && tried < 32 && em->Next(1, &mk, &got) == S_OK && got == 1 && mk; ++tried) {
             IBaseFilter_ *f = nullptr;
-            if (mk->BindToObject(nullptr, nullptr, IID_IBaseFilter, (void **)&f) >= 0 && f) {
+            if (mk->BindToObject(nullptr, nullptr, StackGuid(IID_IBaseFilter), (void **)&f) >= 0 && f) {
                 GUID clsid = {};
                 bool skip = f->GetClassID(&clsid) >= 0 && is_stub_mapper_clsid(clsid);
                 if (!skip && AddFilter(f, nullptr) >= 0) {
@@ -2028,7 +2034,7 @@ public:
         refs.hold(f, release_com_safe_undo);
         if (!tt_probe_com_iface(f, 3, true)) return E_POINTER;
         IFileSourceFilter_ *fs = nullptr;
-        { tt::AppCall app; hr = f->QueryInterface(IID_IFileSourceFilter, (void **)&fs); }
+        { tt::AppCall app; hr = f->QueryInterface(StackGuid(IID_IFileSourceFilter), (void **)&fs); }
         if (hr < 0 || !fs) return hr < 0 ? hr : E_NOINTERFACE;
         refs.hold(fs, release_com_safe_undo);
         if (!tt_probe_com_slots(fs, { 3 })) return E_POINTER;
@@ -2080,12 +2086,12 @@ public:
         tt::CallRefs refs;
         IMoniker_q *mk = nullptr;
         HRESULT hr = E_NOINTERFACE;
-        { tt::AppCall ac; hr = moniker->QueryInterface(IID_IMoniker_q, (void **)&mk); }
+        { tt::AppCall ac; hr = moniker->QueryInterface(StackGuid(IID_IMoniker_q), (void **)&mk); }
         if (hr < 0 || !mk) return hr < 0 ? hr : E_NOINTERFACE;
         refs.hold(mk, release_com_safe_undo);
         if (!tt_probe_com_iface(mk, 9, true)) return E_FAIL;
         IBaseFilter_ *flt = nullptr;
-        { tt::AppCall ac; hr = mk->BindToObject(ctx, nullptr, IID_IBaseFilter, (void **)&flt); }
+        { tt::AppCall ac; hr = mk->BindToObject(ctx, nullptr, StackGuid(IID_IBaseFilter), (void **)&flt); }
         refs.undo(mk);
         if (hr < 0 || !flt) return hr < 0 ? hr : E_FAIL;
         refs.hold(flt, release_com_safe_undo);
@@ -2149,8 +2155,9 @@ public:
         }
         if (cached) return cached;
         IMediaSeeking_ *s = nullptr;
-        if (f->QueryInterface(IID_IMediaSeeking, (void **)&s) < 0 || !s) return nullptr;
-        if (s->IsFormatSupported(&TIME_FORMAT_MEDIA_TIME) != S_OK) { s->Release(); return nullptr; }
+        if (f->QueryInterface(StackGuid(IID_IMediaSeeking), (void **)&s) < 0 || !s) return nullptr;
+        StackGuid fmt_mt(TIME_FORMAT_MEDIA_TIME);
+        if (s->IsFormatSupported(&fmt_mt.g) != S_OK) { s->Release(); return nullptr; }
         ComBoxQ *nb = new (std::nothrow) ComBoxQ(s);
         if (!nb) { s->Release(); return nullptr; }
         ComBoxQ *ret = nb;
@@ -2193,7 +2200,7 @@ public:
     bool is_renderer_filter(IBaseFilter_ *f)
     {
         IAMFilterMiscFlags_ *m = nullptr;
-        if (f->QueryInterface(IID_IAMFilterMiscFlags, (void **)&m) >= 0 && m) {
+        if (f->QueryInterface(StackGuid(IID_IAMFilterMiscFlags), (void **)&m) >= 0 && m) {
             ULONG fl = m->GetMiscFlags();
             m->Release();
             return (fl & 1) != 0;
@@ -2207,7 +2214,7 @@ public:
         if (has_out) return false;
         if (seeks) return true;
         IMediaPosition_ *mp = nullptr;
-        if (f->QueryInterface(IID_IMediaPosition, (void **)&mp) >= 0 && mp) {
+        if (f->QueryInterface(StackGuid(IID_IMediaPosition), (void **)&mp) >= 0 && mp) {
             mp->Release();
             return true;
         }
@@ -3668,20 +3675,20 @@ HRESULT VideoWindow::put_FullScreenMode(LONG v)
     }
     if (already) return S_FALSE;
     IBasicVideo_ *bv = nullptr;
-    if (vw->QueryInterface(IID_IBasicVideo, (void **)&bv) >= 0 && bv) refs.hold(bv, release_com_safe_undo);
+    if (vw->QueryInterface(StackGuid(IID_IBasicVideo), (void **)&bv) >= 0 && bv) refs.hold(bv, release_com_safe_undo);
     else bv = nullptr;
     IOverlayQ_ *ov = nullptr;
-    if (vw->QueryInterface(IID_IOverlayQ_, (void **)&ov) >= 0 && ov) refs.hold(ov, release_com_safe_undo);
+    if (vw->QueryInterface(StackGuid(IID_IOverlayQ_), (void **)&ov) >= 0 && ov) refs.hold(ov, release_com_safe_undo);
     else ov = nullptr;
     if (!ov) {
         IBaseFilter_ *rf = nullptr;
-        if (vw->QueryInterface(IID_IBaseFilter, (void **)&rf) >= 0 && rf) {
+        if (vw->QueryInterface(StackGuid(IID_IBaseFilter), (void **)&rf) >= 0 && rf) {
             refs.hold(rf, release_com_safe_undo);
             std::vector<IPin_ *> ins = filter_pins(rf, PINDIR_INPUT);
             for (auto *ip : ins) refs.hold(ip, release_com_safe_undo);
             for (auto *ip : ins) {
                 IOverlayQ_ *cand = nullptr;
-                if (ip->QueryInterface(IID_IOverlayQ_, (void **)&cand) >= 0 && cand) {
+                if (ip->QueryInterface(StackGuid(IID_IOverlayQ_), (void **)&cand) >= 0 && cand) {
                     ov = cand;
                     refs.hold(ov, release_com_safe_undo);
                     break;
@@ -3947,7 +3954,7 @@ public:
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         IFileSourceFilter_ *fs = nullptr;
         HRESULT hr = E_NOINTERFACE;
-        if (f_) { tt::AppCall ac; hr = f_->QueryInterface(IID_IFileSourceFilter, (void **)&fs); }
+        if (f_) { tt::AppCall ac; hr = f_->QueryInterface(StackGuid(IID_IFileSourceFilter), (void **)&fs); }
         bool is_src = (hr >= 0 && fs != nullptr);
         if (is_src) tt::com_release_safe(fs);
         LONG val = is_src ? -1 : 0;
@@ -3960,7 +3967,7 @@ public:
         if (!f_) return E_NOINTERFACE;
         IFileSourceFilter_ *fs = nullptr;
         HRESULT hr = E_NOINTERFACE;
-        { tt::AppCall ac; hr = f_->QueryInterface(IID_IFileSourceFilter, (void **)&fs); }
+        { tt::AppCall ac; hr = f_->QueryInterface(StackGuid(IID_IFileSourceFilter), (void **)&fs); }
         if (hr < 0 || !fs || !tt_probe_com_iface(fs, 5, true)) { if (hr >= 0 && fs) tt::com_release_safe(fs); return E_NOINTERFACE; }
         tt::CallRefs refs;
         refs.hold(fs, release_com_safe_undo);
@@ -3988,7 +3995,7 @@ public:
         if (!f_) return E_NOINTERFACE;
         IFileSourceFilter_ *fs = nullptr;
         HRESULT hr = E_NOINTERFACE;
-        { tt::AppCall ac; hr = f_->QueryInterface(IID_IFileSourceFilter, (void **)&fs); }
+        { tt::AppCall ac; hr = f_->QueryInterface(StackGuid(IID_IFileSourceFilter), (void **)&fs); }
         if (hr < 0 || !fs || !tt_probe_com_iface(fs, 5, true)) { if (hr >= 0 && fs) tt::com_release_safe(fs); return E_NOINTERFACE; }
         tt::CallRefs refs;
         refs.hold(fs, release_com_safe_undo);
@@ -4308,7 +4315,7 @@ HRESULT GraphConfigImpl::PushThroughData(IPin_ *pOut, void *pConn, HANDLE hAbort
         if (tt_probe_com_iface(pConn, 5, true)) pc = static_cast<IPinConnection_q *>(pConn);
     } else {
         HRESULT qhr = E_NOINTERFACE;
-        { tt::AppCall ac; qhr = peer->QueryInterface(IID_IPinConnection_q, (void **)&pc); }
+        { tt::AppCall ac; qhr = peer->QueryInterface(StackGuid(IID_IPinConnection_q), (void **)&pc); }
         if (qhr >= 0 && pc) {
             refs.hold(pc, release_com_safe_undo);
             if (tt_probe_com_iface(pc, 5, true)) owned_pc = true;

@@ -17187,3 +17187,22 @@ src/ntdll_trace_ext.cpp              ^test_h20_s1_core_d_1440\b
 src/ntdll_ktm_syscalls.cpp           ^test_h20_s1_core_d_1440\b
 src/vcruntime.cpp                    ^test_h20_s1_core_d_1440\b
 tests/test_h20_s1_core_d_1440.c      ^test_h20_s1_core_d_1440\b
+# Bug Hunt 20 Slice 6+2 (H20-S6-38 .rodata GUID staging + H20-S2-42 DXVA2 caps)
+src/dxva2.cpp                        ^test_h20_s6_rodata_1440\b
+src/mfbuffer.cpp                     ^test_h20_s6_rodata_1440\b
+src/mfplat.cpp                       ^test_h20_s6_rodata_1440\b
+src/mf_video_classes.cpp             ^test_h20_s6_rodata_1440\b
+src/mfplay.cpp                       ^test_h20_s6_rodata_1440\b
+src/quartz.cpp                       ^test_h20_s6_rodata_1440\b
+src/mfsession.cpp                    ^test_h20_s6_rodata_1440\b
+src/mfav.cpp                         ^test_h20_s6_rodata_1440\b
+src/mfdxgi.cpp                       ^test_h20_s6_rodata_1440\b
+src/mfengine.cpp                     ^test_h20_s6_rodata_1440\b
+src/dshow_base.cpp                   ^test_h20_s6_rodata_1440\b
+src/mfreader.cpp                     ^test_h20_s6_rodata_1440\b
+src/misc.cpp                         ^test_h20_s6_rodata_1440\b
+src/dsound_fx.cpp                    ^test_h20_s6_rodata_1440\b
+src/mf_d3d.h                         ^test_h20_s6_rodata_1440\b
+src/mfsinks.cpp                      ^test_h20_s6_rodata_1440\b
+src/p2_launcher_ui_classes.cpp       ^test_h20_s6_rodata_1440\b
+tests/test_h20_s6_rodata_1440.c      ^test_h20_s6_rodata_1440\b

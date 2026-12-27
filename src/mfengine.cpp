@@ -47,6 +47,14 @@
 #include <vector>
 
 using namespace tt_mfattr;
+
+namespace {
+struct StackGuid {
+    GUID g;
+    __attribute__((always_inline)) StackGuid(const GUID &src) : g(src) { asm volatile("" : "+m"(g)); }
+    __attribute__((always_inline)) operator const GUID &() const { return g; }
+};
+}
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp: the other threads are ended */
 
 TT_GUID(CLSID_MFMediaEngineClassFactory, 0xb44392da, 0x499b, 0x446b, 0xa4, 0xcb, 0x00, 0x5f, 0xea, 0xd0, 0xe6, 0xd5);
@@ -1055,7 +1063,7 @@ public:
         res->Release();
         if (hr < 0) return hr;
         IMFMediaSource_ *src = nullptr;
-        hr = unk->QueryInterface(IID_IMFMediaSource, (void **)&src);
+        hr = unk->QueryInterface(StackGuid(IID_IMFMediaSource), (void **)&src);
         unk->Release();
         if (hr < 0) return hr;
         IMFPresentationDescriptor_ *pd = nullptr;
@@ -2437,14 +2445,14 @@ public:
         tt::CallRefs refs;
         void *tex = nullptr;
         HRESULT qhr;
-        { tt::AppCall app; qhr = surface->QueryInterface(IID_ID3D11Texture2D, &tex); }
+        { tt::AppCall app; qhr = surface->QueryInterface(StackGuid(IID_ID3D11Texture2D), &tex); }
         if (qhr >= 0 && tex) {
             refs.hold(tex, [](void *p) { tt::com_release_safe(tt_d3d::unk(p)); });
             return to_texture(tex, src, dst, border);
         }
         IWICBitmap_ *bmp = nullptr;
         if (dxgi) return E_NOINTERFACE;   /* no WIC with a DXGI manager, as Windows */
-        { tt::AppCall app; qhr = surface->QueryInterface(IID_IWICBitmap, (void **)&bmp); }
+        { tt::AppCall app; qhr = surface->QueryInterface(StackGuid(IID_IWICBitmap), (void **)&bmp); }
         if (qhr < 0 || !bmp) return E_NOINTERFACE;
         refs.hold(bmp, [](void *p) { tt::com_release_safe(static_cast<IWICBitmap_ *>(p)); });
         return to_wic(bmp, src, dst, border);

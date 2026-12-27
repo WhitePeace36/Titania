@@ -21,6 +21,7 @@
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
+#include "util/guest_array.h"
 #include "util/guest_copy.h"
 #include "util/read_once.h"
 #include "util/unwind_undo.h"
@@ -51,6 +52,12 @@ enum : DWORD { DXVA2_VideoDecoderRenderTarget = 0, DXVA2_VideoProcessorRenderTar
 
 /* the IDirect3DDevice9 methods used here, by vtable slot (d3d9.h order) */
 namespace {
+struct StackGuid {
+    GUID g;
+    __attribute__((always_inline)) StackGuid(const GUID &src) : g(src) { asm volatile("" : "+m"(g)); }
+    __attribute__((always_inline)) operator const GUID &() const { return g; }
+};
+
 void dxva2_release_undo(void *p) { if (p) tt::com_release_safe(static_cast<tt::IUnknown *>(p)); }
 
 struct StagedSurfaces {
@@ -324,14 +331,13 @@ inline bool fill_filter_range(UINT setting, DXVA2_ValueRange_ *r)
 }
 
 constexpr UINT DXVA2_MAX_BUFFER_TYPE_ = 7;
-constexpr UINT DXVA2_MAX_RENDER_TARGETS_ = 128;
 
 class VideoDecoder final : public tt::Com<VideoDecoder, IDirectXVideoDecoder_> {
     IDirectXVideoDecoderService_ *service_;
     GUID guid_;
     DXVA2_VideoDesc_ desc_;
     DXVA2_ConfigPictureDecode_ cfg_;
-    std::vector<void *> rts_;
+    StagedSurfaces *rts_;
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     bool in_frame_ = false;
     void *cur_rt_ = nullptr;
@@ -339,14 +345,14 @@ class VideoDecoder final : public tt::Com<VideoDecoder, IDirectXVideoDecoder_> {
     Buf bufs_[DXVA2_MAX_BUFFER_TYPE_ + 1];
 public:
     VideoDecoder(IDirectXVideoDecoderService_ *svc, const GUID &g, const DXVA2_VideoDesc_ &desc,
-                 const DXVA2_ConfigPictureDecode_ &cfg, std::vector<void *> &&rts)
-        : service_(svc), guid_(g), desc_(desc), cfg_(cfg), rts_(std::move(rts))
+                 const DXVA2_ConfigPictureDecode_ &cfg, StagedSurfaces *rts)
+        : service_(svc), guid_(g), desc_(desc), cfg_(cfg), rts_(rts)
     {
         service_->AddRef();
     }
     ~VideoDecoder()
     {
-        for (void *s : rts_) tt::com_release_safe(tt_d3d::unk(s));
+        dxva2_free_staged(rts_);
         service_->Release();
         pthread_mutex_destroy(&lock_);
     }
@@ -379,7 +385,7 @@ public:
 
         tt::CallRefs self; AddRef(); self.hold(this);
         void **arr = nullptr;
-        UINT n = (UINT)rts_.size();
+        UINT n = rts_ ? rts_->count : 0;
         auto free_arr = [](void *p) {
             if (!p) return;
             void **a = static_cast<void **>(p);
@@ -388,13 +394,17 @@ public:
         };
         if (pDecoderRenderTargets && n > 0) {
             /* Zero-terminated sentinel (n + 1 slots) so free_arr stops cleanly even when all n slots are populated. */
-            arr = (void **)tt_CoTaskMemAlloc(((size_t)n + 1) * sizeof(void *));
+            size_t n1 = 0, alloc_bytes = 0;
+            if (!tt::checked_add((size_t)n, (size_t)1, &n1) ||
+                !tt::checked_mul(n1, sizeof(void *), &alloc_bytes))
+                return E_OUTOFMEMORY;
+            arr = (void **)tt_CoTaskMemAlloc(alloc_bytes);
             if (!arr) return E_OUTOFMEMORY;
-            memset(arr, 0, ((size_t)n + 1) * sizeof(void *));
+            memset(arr, 0, alloc_bytes);
             tt::UnwindUndo undo(arr, free_arr);
             for (UINT i = 0; i < n; i++) {
-                { tt::AppCall app; tt_d3d::unk(rts_[i])->AddRef(); }
-                arr[i] = rts_[i];
+                { tt::AppCall app; tt_d3d::unk(rts_->items[i])->AddRef(); }
+                arr[i] = rts_->items[i];
             }
             undo.end();
         }
@@ -473,15 +483,16 @@ public:
         if (!tt_mem_readable(pExecuteParams, sizeof(*pExecuteParams))) return E_POINTER;
         DXVA2_DecodeExecuteParams_ params = {};
         memcpy(&params, pExecuteParams, sizeof(params));
-        if (params.NumCompBuffers > 64) return E_INVALIDARG;
-        DXVA2_DecodeBufferDesc_ descs[64];
+        size_t desc_bytes = 0;
         if (params.NumCompBuffers) {
-            if (!params.pCompressedBuffers ||
-                !tt_mem_readable(params.pCompressedBuffers,
-                                 (size_t)params.NumCompBuffers * sizeof(DXVA2_DecodeBufferDesc_)))
+            if (!tt::checked_mul((size_t)params.NumCompBuffers, sizeof(DXVA2_DecodeBufferDesc_), &desc_bytes) ||
+                !params.pCompressedBuffers || !tt_mem_readable(params.pCompressedBuffers, desc_bytes))
                 return E_INVALIDARG;
-            memcpy(descs, params.pCompressedBuffers,
-                   (size_t)params.NumCompBuffers * sizeof(DXVA2_DecodeBufferDesc_));
+        }
+        tt::guest_array<DXVA2_DecodeBufferDesc_, 16> descs(params.NumCompBuffers);
+        if (params.NumCompBuffers) {
+            if (!descs.p) return E_OUTOFMEMORY;
+            if (!descs.read(params.pCompressedBuffers, params.NumCompBuffers)) return E_INVALIDARG;
         }
         if (params.pExtensionData &&
             !tt_mem_readable(params.pExtensionData, sizeof(DXVA2_DecodeExtensionData_)))
@@ -489,7 +500,7 @@ public:
         tt::ScopedLock l(lock_);
         if (!in_frame_) return E_FAIL;
         for (UINT i = 0; i < params.NumCompBuffers; i++) {
-            if (descs[i].CompressedBufferType > DXVA2_MAX_BUFFER_TYPE_)
+            if (descs.p[i].CompressedBufferType > DXVA2_MAX_BUFFER_TYPE_)
                 return E_INVALIDARG;
         }
         return S_OK;
@@ -570,15 +581,18 @@ public:
         if (!pRenderTarget || !pBltParams) return E_POINTER;
         if (!probe_com_unk(pRenderTarget)) return E_INVALIDARG;
         if (!tt_mem_readable(pBltParams, sizeof(*pBltParams))) return E_POINTER;
-        if (NumSamples > 64) return E_INVALIDARG;
-        if (NumSamples && (!pSamples || !tt_mem_readable(pSamples, (size_t)NumSamples * sizeof(*pSamples))))
-            return E_POINTER;
-        if (NumSamples > max_substreams_ + 1) return E_INVALIDARG;
+        size_t sample_bytes = 0;
+        if (NumSamples) {
+            if (!pSamples) return E_POINTER;
+            if ((uint64_t)NumSamples > (uint64_t)max_substreams_ + 1u) return E_INVALIDARG;
+            if (!tt::checked_mul((size_t)NumSamples, sizeof(*pSamples), &sample_bytes)) return E_OUTOFMEMORY;
+            if (!tt_mem_readable(pSamples, sample_bytes)) return E_POINTER;
+        }
         if (!NumSamples) return S_OK;
-        DXVA2_VideoSample_ *samples = (DXVA2_VideoSample_ *)malloc((size_t)NumSamples * sizeof(*pSamples));
+        DXVA2_VideoSample_ *samples = (DXVA2_VideoSample_ *)malloc(sample_bytes);
         if (!samples) return E_OUTOFMEMORY;
         tt::UnwindUndo samples_undo(samples, free);
-        memcpy(samples, pSamples, (size_t)NumSamples * sizeof(*pSamples));
+        memcpy(samples, pSamples, sample_bytes);
         for (UINT i = 0; i < NumSamples; i++) {
             if (!samples[i].SrcSurface || !probe_com_unk(samples[i].SrcSurface)) {
                 samples_undo.end();
@@ -711,19 +725,22 @@ public:
         if (!decoder || !tt_mem_writable(decoder, sizeof(*decoder))) return E_POINTER;
         *decoder = nullptr;
         const GUID *pg = tt_refiid_ptr(g);
-        if (!pg || !tt_mem_readable(pg, sizeof(GUID)) || !desc || !config || !rts || !n || n > tt_dxva2::DXVA2_MAX_RENDER_TARGETS_)
+        if (!pg || !tt_mem_readable(pg, sizeof(GUID)) || !desc || !config || !rts || !n)
             return E_INVALIDARG;
+        size_t rts_bytes = 0, staged_bytes = 0;
+        if (!tt::checked_mul((size_t)n, sizeof(void *), &rts_bytes)) return E_POINTER;
         if (!tt_mem_readable(desc, sizeof(tt_dxva2::DXVA2_VideoDesc_)) ||
             !tt_mem_readable(config, sizeof(tt_dxva2::DXVA2_ConfigPictureDecode_)) ||
-            !tt_mem_readable(rts, n * sizeof(void *)))
+            !tt_mem_readable(rts, rts_bytes))
             return E_POINTER;
         tt_dxva2::DXVA2_VideoDesc_ vd = {};
         tt_dxva2::DXVA2_ConfigPictureDecode_ cfg = {};
         memcpy(&vd, desc, sizeof(vd));
         memcpy(&cfg, config, sizeof(cfg));
         if (!vd.SampleWidth || !vd.SampleHeight || !vd.Format) return E_INVALIDARG;
+        if (!tt::checked_add(sizeof(StagedSurfaces), rts_bytes, &staged_bytes)) return E_OUTOFMEMORY;
         tt::CallRefs self; AddRef(); self.hold(this);
-        auto *staged = static_cast<StagedSurfaces *>(calloc(1, sizeof(StagedSurfaces) + (size_t)n * sizeof(void *)));
+        auto *staged = static_cast<StagedSurfaces *>(calloc(1, staged_bytes));
         if (!staged) return E_OUTOFMEMORY;
         tt::UnwindUndo staged_undo(staged, dxva2_free_staged);
         for (UINT i = 0; i < n; i++) {
@@ -736,11 +753,9 @@ public:
             }
             staged->items[staged->count++] = s;
         }
-        std::vector<void *> targets(staged->items, staged->items + staged->count);
-        auto *d = new (std::nothrow) tt_dxva2::VideoDecoder(this, *pg, vd, cfg, std::move(targets));
+        auto *d = new (std::nothrow) tt_dxva2::VideoDecoder(this, *pg, vd, cfg, staged);
         staged_undo.end();
         if (!d) { dxva2_free_staged(staged); return E_OUTOFMEMORY; }
-        free(staged);
         void *res = static_cast<tt_dxva2::IDirectXVideoDecoder_ *>(d);
         if (!tt_poke_copy(decoder, &res, sizeof(res))) { d->Release(); return E_POINTER; }
         return S_OK;
@@ -983,7 +998,7 @@ public:
         tt::CallRefs self; AddRef(); self.hold(this);
         void *d = nullptr;
         HRESULT hr;
-        { tt::AppCall app; hr = device->QueryInterface(IID_IDirect3DDevice9_, &d); }
+        { tt::AppCall app; hr = device->QueryInterface(StackGuid(IID_IDirect3DDevice9_), &d); }
         if (hr < 0 || !d) return E_INVALIDARG;
         h_.reset((tt::IUnknown *)d);
         clear_services();
@@ -2024,7 +2039,7 @@ static WINAPI HRESULT tt_DXVAHD_CreateDevice(tt::IUnknown *d3d_dev, const DXVAHD
 
     void *d = nullptr;
     HRESULT hr;
-    { tt::AppCall app; hr = d3d_dev->QueryInterface(IID_IDirect3DDevice9Ex_, &d); }
+    { tt::AppCall app; hr = d3d_dev->QueryInterface(StackGuid(IID_IDirect3DDevice9Ex_), &d); }
     if (hr < 0 || !d) return hr < 0 ? hr : E_NOINTERFACE;
     tt::UnwindUndo d_undo(d, dxva2_release_undo);
 
@@ -2097,7 +2112,7 @@ static WINAPI HRESULT tt_OPMGetVideoOutputsFromIDirect3DDevice9Object(tt::IUnkno
     if (!tt_probe_com_slots(dev, {})) return E_INVALIDARG;
     void *d3d9 = nullptr;
     HRESULT hr;
-    { tt::AppCall app; hr = dev->QueryInterface(IID_IDirect3DDevice9_, &d3d9); }
+    { tt::AppCall app; hr = dev->QueryInterface(StackGuid(IID_IDirect3DDevice9_), &d3d9); }
     if (hr < 0 || !d3d9) return hr < 0 ? hr : E_NOINTERFACE;
     tt::UnwindUndo d3d9_undo(d3d9, dxva2_release_undo);
     HMONITOR m = device_monitor((tt::IUnknown *)d3d9);

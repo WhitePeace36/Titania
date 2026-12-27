@@ -29,6 +29,12 @@ extern HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);   /* 
 
 namespace ds {
 
+struct StackGuid {
+    GUID g;
+    __attribute__((always_inline)) StackGuid(const GUID &src) : g(src) { asm volatile("" : "+m"(g)); }
+    __attribute__((always_inline)) operator const GUID &() const { return g; }
+};
+
 namespace {
 struct FilterPin {
     BaseFilter *f;
@@ -972,7 +978,7 @@ HRESULT BasePin::qc_notify(IBaseFilter_ *, Quality_ q)
             IPin_ *peer = nullptr;
             if (in_pin->ConnectedTo(&peer) >= 0 && peer) {
                 IQualityControl_ *up = nullptr;
-                HRESULT hr = peer->QueryInterface(IID_IQualityControl, (void **)&up);
+                HRESULT hr = peer->QueryInterface(StackGuid(IID_IQualityControl), (void **)&up);
                 peer->Release();
                 if (hr >= 0 && up) {
                     hr = up->Notify(filter_, q);
@@ -1779,7 +1785,7 @@ HRESULT BaseFilter::JoinFilterGraph(IFilterGraph_ *graph, const WCHAR *name)
     IMediaEventSink_ *sink = nullptr;
     if (graph && tt_probe_com_slots(graph, { 0 })) {
         tt::AppCall app;
-        if (graph->QueryInterface(IID_IMediaEventSink, (void **)&sink) < 0) sink = nullptr;
+        if (graph->QueryInterface(StackGuid(IID_IMediaEventSink), (void **)&sink) < 0) sink = nullptr;
     }
     bool had_prev = false, had_prev_sink = false;
     {

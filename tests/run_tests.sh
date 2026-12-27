@@ -7696,6 +7696,7 @@ run "test_s125_w1_gdi_1440 (Sweep-125 Wave 1: S125-OPEN-4/5/7/24/25..32 GDI/Meta
 run "test_h20_s2_wl_disp_1440 (Hunt 20 Slice 2: H20-S2-12..25 vblank/display/wayland/vulkan/amd/gdi P2 fixes)" "TEST_H20_S2_WL_DISP_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h20_s2_wl_disp_1440.exe
 run "test_s125_w2_sh_cab_1440 (Sweep 125 Wave 2: S125-OPEN-8/19/20/21 FCIAddFile LZX, wsprintf float/1024, CompressAPI raw/info/0-byte)" "TEST_S125_W2_SH_CAB_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_s125_w2_sh_cab_1440.exe
 run "test_h20_s1_core_d_1440 (Bug Hunt 20 Slice 1 Final P2: H20-S1-27..29,31..38 uncapped tables/sizes & OOM/TOCTOU safety)" "TEST_H20_S1_CORE_D_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h20_s1_core_d_1440.exe
+run "test_h20_s6_rodata_1440 (Bug Hunt 20 Slice 6+2: H20-S6-38 .rodata GUID staging across MF/DShow/DXVA2/COM + H20-S2-42 DXVA2 caps)" "TEST_H20_S6_RODATA_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h20_s6_rodata_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

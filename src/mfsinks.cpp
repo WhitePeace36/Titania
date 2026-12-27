@@ -2184,9 +2184,11 @@ public:
     HRESULT open(IMFAttributes_ *attrs)
     {
         UINT role = 1 /* eMultimedia */;
-        bool has_role = attrs && attrs->GetUINT32(MF_AUDIO_RENDERER_ATTRIBUTE_ENDPOINT_ROLE, &role) >= 0;
+        bool has_role = false;
+        if (attrs) { tt::AppCall app; has_role = attrs->GetUINT32(StackGuid(MF_AUDIO_RENDERER_ATTRIBUTE_ENDPOINT_ROLE), &role) >= 0; }
         WCHAR *id = nullptr; UINT len = 0;
-        bool has_id = attrs && attrs->GetAllocatedString(MF_AUDIO_RENDERER_ATTRIBUTE_ENDPOINT_ID, &id, &len) >= 0;
+        bool has_id = false;
+        if (attrs) { tt::AppCall app; has_id = attrs->GetAllocatedString(StackGuid(MF_AUDIO_RENDERER_ATTRIBUTE_ENDPOINT_ID), &id, &len) >= 0; }
         if (has_role && has_id) { tt_CoTaskMemFree(id); return E_INVALIDARG; }
         IMMDeviceEnumerator_ *en = nullptr;
         if (tt_com_create(CLSID_MMDeviceEnumerator_mf, IID_IMMDeviceEnumerator_mf, (void **)&en) < 0 || !en) {
@@ -2224,7 +2226,9 @@ public:
         spec.dur = 10000000;   /* 1 s */
         spec.fmt = f;
         spec.rests = true;
-        if (attrs && attrs->GetGUID(MF_AUDIO_RENDERER_ATTRIBUTE_SESSION_ID, &spec.session) < 0) spec.session = GUID{};
+        HRESULT shr = E_FAIL;
+        if (attrs) { tt::AppCall app; shr = attrs->GetGUID(StackGuid(MF_AUDIO_RENDERER_ATTRIBUTE_SESSION_ID), &spec.session); }
+        if (shr < 0) spec.session = GUID{};
         hr = client_->Initialize(0 /* shared */, spec.flags, spec.dur, 0, &f.Format, &spec.session);
         if (hr >= 0) tt_audio_client_rests(client_);
         if (hr >= 0) hr = client_->GetBufferSize(&bufsize_);
@@ -3755,9 +3759,9 @@ public:
     {
         if (!mt) return MF_E_INVALIDMEDIATYPE;
         GUID major = {}, sub = {};
-        if (mt->GetGUID(MF_MT_MAJOR_TYPE, &major) < 0 || mt->GetGUID(MF_MT_SUBTYPE, &sub) < 0)
+        if (mt->GetGUID(StackGuid(MF_MT_MAJOR_TYPE), &major) < 0 || mt->GetGUID(StackGuid(MF_MT_SUBTYPE), &sub) < 0)
             return MF_E_INVALIDMEDIATYPE;
-        UINT bits = archive_u32(mt, MF_MT_AUDIO_BITS_PER_SAMPLE, 0);
+        UINT bits = archive_u32(mt, StackGuid(MF_MT_AUDIO_BITS_PER_SAMPLE), 0);
         if (bits > (UINT)INT_MAX) return MF_E_INVALIDMEDIATYPE;
         AVCodecParameters *cp = st->codecpar;
         cp->codec_type = s->video_ ? AVMEDIA_TYPE_VIDEO : AVMEDIA_TYPE_AUDIO;
@@ -3765,8 +3769,8 @@ public:
         if (cp->codec_id == AV_CODEC_ID_NONE) return MF_E_INVALIDMEDIATYPE;
 
         UINT32 size = 0;
-        const GUID &key = s->video_ && (cp->codec_id == AV_CODEC_ID_H264 || cp->codec_id == AV_CODEC_ID_HEVC)
-                        ? MF_MT_MPEG_SEQUENCE_HEADER : MF_MT_USER_DATA;
+        StackGuid key(s->video_ && (cp->codec_id == AV_CODEC_ID_H264 || cp->codec_id == AV_CODEC_ID_HEVC)
+                      ? MF_MT_MPEG_SEQUENCE_HEADER : MF_MT_USER_DATA);
         if (mt->GetBlobSize(key, &size) >= 0 && size && size <= 16u * 1024u * 1024u) {
             std::unique_ptr<BYTE[]> blob(new (std::nothrow) BYTE[size]);
             if (!blob) return E_OUTOFMEMORY;
@@ -3782,12 +3786,12 @@ public:
         }
         if (s->video_) {
             ULONGLONG fs = 0, fr = 0;
-            mt->GetUINT64(MF_MT_FRAME_SIZE, &fs);
+            mt->GetUINT64(StackGuid(MF_MT_FRAME_SIZE), &fs);
             UINT w = (UINT)(fs >> 32), h = (UINT)fs;
             if (w > (UINT)INT_MAX || h > (UINT)INT_MAX) return MF_E_INVALIDMEDIATYPE;
             cp->width = (int)w;
             cp->height = (int)h;
-            if (mt->GetUINT64(MF_MT_FRAME_RATE, &fr) >= 0 && (UINT)fr && (fr >> 32)) {
+            if (mt->GetUINT64(StackGuid(MF_MT_FRAME_RATE), &fr) >= 0 && (UINT)fr && (fr >> 32)) {
                 UINT fn = (UINT)(fr >> 32), fd = (UINT)fr;
                 if (fn > (UINT)INT_MAX || fd > (UINT)INT_MAX) return MF_E_INVALIDMEDIATYPE;
                 st->avg_frame_rate = AVRational{ (int)fn, (int)fd };

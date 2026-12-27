@@ -19,6 +19,14 @@ std::string tt_bundled_path(const char *sub);   /* proton.cpp: Titania's own cop
 #define STR_(x) #x
 #define STR(x) STR_(x)
 
+namespace {
+struct StackGuid {
+    GUID g;
+    __attribute__((always_inline)) StackGuid(const GUID &src) : g(src) { asm volatile("" : "+m"(g)); }
+    __attribute__((always_inline)) operator const GUID &() const { return g; }
+};
+}
+
 /* ---- the libraries ---- */
 /* dependency order: each one's DT_NEEDED are open before it (and found by soname) */
 static const char *const av_sonames[TT_AV_NLIBS] = {
@@ -823,8 +831,8 @@ HRESULT tt_av_output_type(IMFMediaType_ *want, IMFMediaType_ *native, TtAvOut *o
     GUID major{}, sub{}, nmajor{};
     {
         tt::AppCall app;
-        if (want->GetGUID(MF_MT_MAJOR_TYPE, &major) < 0 || want->GetGUID(MF_MT_SUBTYPE, &sub) < 0) return MF_E_INVALIDMEDIATYPE;
-        if (native->GetGUID(MF_MT_MAJOR_TYPE, &nmajor) < 0 || !tt_guid_eq(major, nmajor)) return MF_E_INVALIDMEDIATYPE;
+        if (want->GetGUID(StackGuid(MF_MT_MAJOR_TYPE), &major) < 0 || want->GetGUID(StackGuid(MF_MT_SUBTYPE), &sub) < 0) return MF_E_INVALIDMEDIATYPE;
+        if (native->GetGUID(StackGuid(MF_MT_MAJOR_TYPE), &nmajor) < 0 || !tt_guid_eq(major, nmajor)) return MF_E_INVALIDMEDIATYPE;
     }
     IMFMediaType_ *t = nullptr;
     if (tt_mf_create_media_type(&t) < 0 || !t) return E_OUTOFMEMORY;
@@ -838,14 +846,14 @@ HRESULT tt_av_output_type(IMFMediaType_ *want, IMFMediaType_ *native, TtAvOut *o
         ULONGLONG fs = 0, v = 0;
         if (t->GetUINT64(MF_MT_FRAME_SIZE, &fs) < 0 || !fs) {
             HRESULT ghr = E_FAIL;
-            { tt::AppCall app; ghr = native->GetUINT64(MF_MT_FRAME_SIZE, &fs); }
+            { tt::AppCall app; ghr = native->GetUINT64(StackGuid(MF_MT_FRAME_SIZE), &fs); }
             if (ghr >= 0) t->SetUINT64(MF_MT_FRAME_SIZE, fs);
         }
         UINT w = (UINT)(fs >> 32), h = (UINT)fs;
         if (!w || !h) { t_unwind.end(); t->Release(); return MF_E_INVALIDMEDIATYPE; }
         if (t->GetUINT64(MF_MT_FRAME_RATE, &v) < 0) {
             HRESULT ghr = E_FAIL;
-            { tt::AppCall app; ghr = native->GetUINT64(MF_MT_FRAME_RATE, &v); }
+            { tt::AppCall app; ghr = native->GetUINT64(StackGuid(MF_MT_FRAME_RATE), &v); }
             if (ghr >= 0) t->SetUINT64(MF_MT_FRAME_RATE, v);
         }
         if (t->GetUINT64(MF_MT_PIXEL_ASPECT_RATIO, &v) < 0) t->SetUINT64(MF_MT_PIXEL_ASPECT_RATIO, (ULONGLONG)1 << 32 | 1);
@@ -870,8 +878,8 @@ HRESULT tt_av_output_type(IMFMediaType_ *want, IMFMediaType_ *native, TtAvOut *o
         AVSampleFormat sfmt = fl ? (bits == 64 ? AV_SAMPLE_FMT_DBL : bits == 32 ? AV_SAMPLE_FMT_FLT : AV_SAMPLE_FMT_NONE)
                                  : bits == 8 ? AV_SAMPLE_FMT_U8 : bits == 32 ? AV_SAMPLE_FMT_S32 : bits == 16 ? AV_SAMPLE_FMT_S16 : AV_SAMPLE_FMT_NONE;
         if (sfmt == AV_SAMPLE_FMT_NONE) { t_unwind.end(); t->Release(); return MF_E_INVALIDMEDIATYPE; }
-        if (t->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &ch) < 0 || !ch) { tt::AppCall app; native->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &ch); }
-        if (t->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &rate) < 0 || !rate) { tt::AppCall app; native->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &rate); }
+        if (t->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &ch) < 0 || !ch) { tt::AppCall app; native->GetUINT32(StackGuid(MF_MT_AUDIO_NUM_CHANNELS), &ch); }
+        if (t->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &rate) < 0 || !rate) { tt::AppCall app; native->GetUINT32(StackGuid(MF_MT_AUDIO_SAMPLES_PER_SECOND), &rate); }
         if (!ch || !rate || ch > 64) { t_unwind.end(); t->Release(); return MF_E_INVALIDMEDIATYPE; }
         uint64_t ba = (uint64_t)(bits / 8) * ch;
         uint64_t avg = ba * rate;
