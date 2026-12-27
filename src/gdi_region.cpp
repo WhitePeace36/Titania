@@ -506,17 +506,15 @@ static int clip_rect_op(HDC h, int l, int t, int r, int b, bool exclude)
         if (exclude)
             pixman_region32_init_rect(&dc->s.clip->r, dc->vis.left, dc->vis.top, (unsigned)(dc->vis.right - dc->vis.left), (unsigned)(dc->vis.bottom - dc->vis.top));
     }
-    pixman_box32_t prev = *pixman_region32_extents(&dc->s.clip->r);
-    bool was_rect = had_clip && pixman_region32_n_rects(&dc->s.clip->r) == 1;
+    bool was_rect = !had_clip || pixman_region32_n_rects(&dc->s.clip->r) == 1;
     if (exclude) pixman_region32_subtract(&dc->s.clip->r, &dc->s.clip->r, &tmp.r);
     else if (!had_clip) pixman_region32_copy(&dc->s.clip->r, &tmp.r);
     else pixman_region32_intersect(&dc->s.clip->r, &dc->s.clip->r, &tmp.r);
     /* the type of the clip region itself (a part off the surface still counts) */
     dc_fast_publish(dc);
     int type = region_type(&dc->s.clip->r);
-    /* Win11: emptying a one-rectangle clip with a non-empty rect starting above its bottom still reports COMPLEXREGION
-     * (a complex clip emptied so, or a rect below the clip, is NULLREGION) */
-    if (type == 1 && !exclude && axis && was_rect && d.right > d.left && d.bottom > d.top && d.top < prev.y2) return 3;
+    /* Win11 26100: IntersectClipRect emptying a non-empty 1-rect (or unset) clip reports COMPLEXREGION */
+    if (type == 1 && !exclude && axis && was_rect) return 3;
     return type == 2 ? 3 : type;   /* Windows reports one rectangle as complex here */
 }
 static WINAPI int tt_IntersectClipRect(HDC h, int l, int t, int r, int b) { return clip_rect_op(h, l, t, r, b, false); }

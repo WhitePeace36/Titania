@@ -79,7 +79,7 @@ static void test_gdi(void)
     CHECK(bmp && SelectObject(dc, bmp));
     CHECK(SelectClipRgn(dc, a) == SIMPLEREGION && IntersectClipRect(dc, 5, 5, 25, 25) == COMPLEXREGION && GetClipBox(dc, &r) == SIMPLEREGION);
     CHECK(r.left == 5 && r.top == 5 && r.right == 20 && r.bottom == 20);
-    CHECK(IntersectClipRect(dc, 50, 50, 60, 60) == NULLREGION);
+    CHECK(IntersectClipRect(dc, 50, 50, 60, 60) == COMPLEXREGION);
     DWORD err = sizeof(void *) == 8 ? ERROR_INVALID_PARAMETER : 0xdeadbeef;   /* WOW64 leaves it alone */
     CHECK_ERR(CombineRgn(b, a, a, 99), 0, err);
     CHECK_ERR(RestoreDC(dc, 99), FALSE, err);

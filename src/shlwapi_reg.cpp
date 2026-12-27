@@ -19,7 +19,7 @@ namespace {
 #define HKCR_ ((HANDLE)(ULONG_PTR)0x80000000)
 #define HKCU_ ((HANDLE)(ULONG_PTR)0x80000001)
 #define HKLM_ ((HANDLE)(ULONG_PTR)0x80000002)
-constexpr LONG ERROR_FILE_NOT_FOUND_ = 2, ERROR_INVALID_PARAMETER_ = 87, ERROR_MORE_DATA_ = 234, ERROR_KEY_HAS_CHILDREN_ = 1020,
+constexpr LONG ERROR_FILE_NOT_FOUND_ = 2, ERROR_INVALID_PARAMETER_ = 87, ERROR_DIR_NOT_EMPTY_ = 145, ERROR_MORE_DATA_ = 234, ERROR_KEY_HAS_CHILDREN_ = 1020,
                ERROR_OUTOFMEMORY_ = 14;
 constexpr DWORD REG_SZ_ = 1, REG_EXPAND_SZ_ = 2, REG_MULTI_SZ_ = 7, KEY_READ_ = 0x20019, KEY_ALL_ = 0xF003F, MAXIMUM_ALLOWED_ = 0x02000000;
 constexpr DWORD SRRF_RT_REG_EXPAND_SZ = 4, SRRF_RT_ANY = 0xFFFF, SRRF_NOEXPAND = 0x10000000;
@@ -183,7 +183,7 @@ LONG delete_empty_key(HANDLE k, const WCHAR *sub, bool orphan)
     if (orphan) {   /* SHDeleteOrphanKey: no subkeys and no default value */
         DWORD t, n = 0;
         if (subs || reg_query(key.h, nullptr, &t, nullptr, &n) == ERROR_SUCCESS) return ERROR_KEY_HAS_CHILDREN_;
-    } else if (subs || vals) return ERROR_KEY_HAS_CHILDREN_;
+    } else if (subs || vals) return ERROR_DIR_NOT_EMPTY_;
     reg_close(key.h); key.h = nullptr;
     return ADV(RegDeleteKeyW, LONG, HANDLE, const WCHAR *)(k, sub ? sub : (const WCHAR *)u"");
 }

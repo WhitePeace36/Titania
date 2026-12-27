@@ -179,13 +179,13 @@ static void test_gdi_xform(void)
     CHECK(t == SIMPLEREGION, "OffsetClipRgn off-surface -> %d", t);
     CHECK(GetClipBox(dc, &box) == NULLREGION, "clip box off-surface is empty");
 
-    /* an empty rectangle (zero height or width) empties the clip as NULLREGION, not the overlap quirk's 3 */
+    /* an empty rectangle (zero height or width) on an unset clip reports COMPLEXREGION on Win11 26100 (classified.tsv) */
     SelectClipRgn(dc, NULL);
     t = IntersectClipRect(dc, 0, 5, 10, 5);
-    CHECK(t == NULLREGION, "IntersectClipRect zero height -> %d", t);
+    CHECK(t == COMPLEXREGION, "IntersectClipRect zero height -> %d", t);
     SelectClipRgn(dc, NULL);
     t = IntersectClipRect(dc, 5, 0, 5, 10);
-    CHECK(t == NULLREGION, "IntersectClipRect zero width -> %d", t);
+    CHECK(t == COMPLEXREGION, "IntersectClipRect zero width -> %d", t);
 
     SelectObject(dc, old);
     DeleteObject(bm);

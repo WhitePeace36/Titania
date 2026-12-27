@@ -40,7 +40,7 @@ static void cp932(void)
     CHECK(PathRelativePathToA(o, "C:\\" HYO "a", FILE_ATTRIBUTE_DIRECTORY, "C:\\" HYO "b", FILE_ATTRIBUTE_DIRECTORY), "fails"); IS(o, "..\\" HYO "b");
     CHECK(PathMatchSpecA(HYO ".txt", "?.TXT"), "'?' is one character"); CHECK(!PathMatchSpecA(A_ ".txt", DI ".txt"), "two different characters");
     CHECK(!PathMatchSpecA(JI A_, "*A"), "half a character"); CHECK(PathMatchSpecA("C:\\" HYO JI ".dat", "*.sav;*" JI ".DAT"), "the second one");
-    CHECK(PathMatchSpecExA(A_ "x", DI "?;" A_ "?", PMSF_MULTIPLE) == S_OK, "the second one"); CHECK(PathMatchSpecExA(A_, "??", PMSF_NORMAL) == S_FALSE, "one character");
+    CHECK(PathMatchSpecExA(A_ "x", DI "?;" A_ "?", PMSF_MULTIPLE) == S_OK, "the second one"); CHECK(PathMatchSpecExA(A_ "x", "??x", PMSF_NORMAL) == S_FALSE, "one character"); CHECK(PathMatchSpecExA(A_, "??", PMSF_NORMAL) == S_OK, "trailing ? matches EOF");
     suf[0] = "A.txt"; CHECK(!PathFindSuffixArrayA(A_ ".txt", suf, 1), "half a character"); CHECK(PathFindSuffixArrayA(JI "A.txt", suf, 1) == suf[0], "the suffix");
     strcpy(o, ZE "1].txt"); PathUndecorateA(o); IS(o, ZE "1].txt"); strcpy(o, ZE "[1].txt"); PathUndecorateA(o); IS(o, ZE ".txt");
 

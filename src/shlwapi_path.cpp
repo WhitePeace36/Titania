@@ -314,9 +314,9 @@ template <class C> static BOOL WINAPI is_same_root(const C *a, const C *b)
 }
 /* PathCanonicalize: drop "." components and let ".." remove the previous one, never the root or a
  * UNC server name. Only '\' separates components; empty components ("a\\b") stay. A ".." that
- * climbs out of a relative path, or removes its first component, leaves it rooted ("..\a" -> "\a",
- * "b\..\c" -> "\c"). As PathCchCanonicalize (Windows 10+): a "\\?\" prefix goes, and so does one
- * trailing dot of the last component ("C:\a\b." -> "C:\a\b"). */
+ * removes the first component of a relative path leaves it rooted ("b\..\c" -> "\c"), while a
+ * leading ".." with nothing before it does not ("..\a" -> "a", Win11 26100). As PathCchCanonicalize
+ * (Windows 10+): a "\\?\" prefix goes, and so does one trailing dot of the last component. */
 template <class C> static BOOL WINAPI canonicalize(C *out, const C *in)
 {
     if (!out || !in) { if (out) *out = 0; tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
@@ -342,8 +342,10 @@ template <class C> static BOOL WINAPI canonicalize(C *out, const C *in)
             std::basic_string<C> seg(b, (size_t)(e - b));
             bool dot = seg.size() == 1 && seg[0] == '.', dotdot = seg.size() == 2 && seg[0] == '.' && seg[1] == '.';
             if (dotdot) {
-                if (segs.size() > keep) segs.pop_back();
-                if (segs.empty() && root.empty()) root = L<C>("\\");
+                if (segs.size() > keep) {
+                    segs.pop_back();
+                    if (segs.empty() && root.empty()) root = L<C>("\\");
+                }
             } else if (!dot) {
                 segs.push_back(seg);
                 if (unc && segs.size() == 1) keep = 1;
@@ -465,6 +467,9 @@ template <class C> static bool WINAPI match_one(const C *name, const C *mask, co
             const C *m = mask;
             while (m < mend && *m == '*') m++;
             if (m == mend) return true;
+            m = mask;
+            while (m < mend && *m == '?') m++;
+            if (m == mend) return true;
         }
         if (star0) {
             if (*back0) { mask = star0; name = ++back0; skip_space = false; continue; }
@@ -488,7 +493,6 @@ template <class C> static HRESULT WINAPI match_spec_ex(const C *name, const C *s
 {
     if (!name && !spec) return S_FALSE;
     if (!name || !spec) return E_INVALIDARG;
-    if (flags & ~(DWORD)(PMSF_MULTIPLE | PMSF_DONT_STRIP_SPACES)) return S_FALSE;   /* unknown flags match nothing (Win11 26100) */
     if (!*spec) return S_FALSE;   /* Win11 26100: empty spec does not match in PathMatchSpecEx */
     if (!(flags & PMSF_MULTIPLE)) {
         if (!(flags & PMSF_DONT_STRIP_SPACES)) while (*spec == ' ') spec++;
@@ -786,9 +790,13 @@ template <class C> static BOOL compact_path_ex(C *out, const C *src, UINT max, D
     const C *file = find_file_name(src);
     size_t fl = slen(file);
     std::basic_string<C> r;
-    if (file > src && fl + 4 < max) {                /* start + "...\" + file */
-        size_t k = max - 1 - 4 - fl;
-        r.assign(src, k); r += L<C>("...\\"); r += file;
+    if (file > src) {
+        if (fl + 4 < max) {                          /* start + "...\" + file */
+            size_t k = max - 1 - 4 - fl;
+            r.assign(src, k); r += L<C>("...\\"); r += file;
+        } else if (max >= 8) {                       /* "...\" + file start + "..." (Win11 26100) */
+            r = L<C>("...\\"); r.append(file, max - 8); r += L<C>("...");
+        } else r.assign(L<C>("...\\...").c_str(), max - 1);
     } else if (max > 3) {                            /* file name start + "..." */
         r.assign(file, max - 4 < fl ? max - 4 : fl); r += L<C>("...");
     } else r.assign(L<C>("...").c_str(), max - 1);

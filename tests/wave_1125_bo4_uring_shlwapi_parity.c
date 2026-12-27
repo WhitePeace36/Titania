@@ -186,33 +186,33 @@ static void test_path_match_spec(void)
     CHECK(pW && pA && pExW && pExA);
     if (!pW || !pA || !pExW || !pExA) return;
 
-    /* Trailing '?' does NOT match end-of-string on Win11 26100 */
-    CHECK(!pW(L"a", L"a?"));
+    /* Trailing '?' matches end-of-string on Win11 26100 (S134-WO-23, own-tests/classified.tsv); a*? and a?* remain FALSE */
+    CHECK(pW(L"a", L"a?"));
     CHECK(pW(L"ab", L"a?"));
     CHECK(!pW(L"abc", L"a?"));
     CHECK(pW(L"a", L"a*"));
-    CHECK(!pW(L"", L"?"));
+    CHECK(pW(L"", L"?"));
     CHECK(pW(L"", L"*"));
     CHECK(!pW(L"a", L"a*?"));
     CHECK(pW(L"ab", L"a*?"));
     CHECK(!pW(L"a", L"a?*"));
     CHECK(pW(L"a", L"*?"));
 
-    CHECK(!pA("a", "a?"));
+    CHECK(pA("a", "a?"));
     CHECK(pA("ab", "a?"));
     CHECK(!pA("abc", "a?"));
     CHECK(pA("a", "a*"));
-    CHECK(!pA("", "?"));
+    CHECK(pA("", "?"));
     CHECK(pA("", "*"));
 
-    CHECK(pExW(L"a", L"a?", PMSF_NORMAL_) == S_FALSE);
-    CHECK(pExW(L"a", L"a?", PMSF_MULTIPLE_) == S_FALSE);
+    CHECK(pExW(L"a", L"a?", PMSF_NORMAL_) == S_OK);
+    CHECK(pExW(L"a", L"a?", PMSF_MULTIPLE_) == S_OK);
     CHECK(pExW(L"ab", L"a?", PMSF_NORMAL_) == S_OK);
     CHECK(pExW(L"a", L"a*", PMSF_NORMAL_) == S_OK);
     CHECK(pExW(L"a", L"a?;a*", PMSF_MULTIPLE_) == S_OK);
 
-    CHECK(pExA("a", "a?", PMSF_NORMAL_) == S_FALSE);
-    CHECK(pExA("a", "a?", PMSF_MULTIPLE_) == S_FALSE);
+    CHECK(pExA("a", "a?", PMSF_NORMAL_) == S_OK);
+    CHECK(pExA("a", "a?", PMSF_MULTIPLE_) == S_OK);
     CHECK(pExA("ab", "a?", PMSF_NORMAL_) == S_OK);
     CHECK(pExA("a", "a*", PMSF_NORMAL_) == S_OK);
 }

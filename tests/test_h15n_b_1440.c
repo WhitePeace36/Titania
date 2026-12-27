@@ -130,8 +130,8 @@ static void test_h15n4_updown(void)
     CHECK(SendMessageW(ud, UDM_SETACCEL, 1, (LPARAM)acc1) == TRUE, "H15N-4 UDM_SETACCEL(1)");
     SendMessageW(ud, WM_TIMER, 2, 0);
 
-    /* Clear accel table to 0 entries while spinning, then fire TIMER_ACCEL */
-    CHECK(SendMessageW(ud, UDM_SETACCEL, 0, 0) == TRUE, "H15N-4 UDM_SETACCEL(0)");
+    /* UDM_SETACCEL(0, 0) returns FALSE on Win11 26100 (S134-WO-01) */
+    CHECK(SendMessageW(ud, UDM_SETACCEL, 0, 0) == FALSE, "H15N-4 UDM_SETACCEL(0)");
     SendMessageW(ud, WM_TIMER, 2, 0);
 
     /* WM_MOUSEMOVE outside arrow while accel is empty must keep accel_index == -1 */

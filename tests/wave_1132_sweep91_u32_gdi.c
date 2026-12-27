@@ -131,7 +131,7 @@ static void test_gdi(void)
         SelectClipRgn(dc, r2);
         DeleteObject(r2);
         int rb = IntersectClipRect(dc, 50, 50, 60, 60);
-        CHECK(rb == NULLREGION, "IntersectClipRect emptying 1-rect clip below bottom ret=%d (want 1)", rb);
+        CHECK(rb == COMPLEXREGION, "IntersectClipRect emptying 1-rect clip below bottom ret=%d (want 3)", rb);
         SelectClipRgn(dc, NULL);
     }
 

@@ -235,7 +235,7 @@ static void test_path_strings(void)
     CHECK(PathCanonicalizeA(a, "c:\\one/.\\..\\two/three\\..\\four/.five") && AEQ(a, "c:\\four/.five"));
     CHECK(PathCanonicalizeA(a, "c:\\..\\..") && AEQ(a, "c:\\") && PathCanonicalizeA(a, "c:") && AEQ(a, "c:\\"));
     CHECK(PathCanonicalizeA(a, "") && AEQ(a, "\\") && PathCanonicalizeA(a, "a\\b\\") && AEQ(a, "a\\b\\"));
-    CHECK(PathCanonicalizeA(a, "..\\x") && AEQ(a, "\\x") && PathCanonicalizeA(a, "a\\\\b") && AEQ(a, "a\\\\b"));
+    CHECK(PathCanonicalizeA(a, "..\\x") && AEQ(a, "x") && PathCanonicalizeA(a, "a\\\\b") && AEQ(a, "a\\\\b"));
     CHECK(PathCanonicalizeA(a, "\\\\srv\\share\\..\\..\\x") && AEQ(a, "\\\\srv\\x"));   /* the server stays */
     SetLastError(0xdeadbeef); strcpy(a, "keep");
     CHECK(!PathCanonicalizeA(a, NULL) && GetLastError() == ERROR_INVALID_PARAMETER && !a[0]);   /* Vista+: emptied */
@@ -326,7 +326,7 @@ static void test_path_strings(void)
     /* PathCompactPathEx: at most max-1 characters */
     CHECK(PathCompactPathExA(a, "c:\\dir\\sub\\file.txt", 15, 0) && AEQ(a, "c:...\\file.txt"));
     CHECK(PathCompactPathExA(a, "c:\\x.txt", 9, 0) && AEQ(a, "c:\\x.txt"));
-    CHECK(PathCompactPathExA(a, "c:\\dir\\longfilename.txt", 8, 0) && AEQ(a, "long...") && strlen(a) == 7);
+    CHECK(PathCompactPathExA(a, "c:\\dir\\longfilename.txt", 8, 0) && AEQ(a, "...\\...") && strlen(a) == 7);
     CHECK(!PathCompactPathExA(a, "c:\\x", 0, 0) && !PathCompactPathExA(NULL, "c:\\x", 9, 0) && PathCompactPathExW(w, L"c:\\x", 9, 1));
     CHECK(PathCompactPathExW(w, L"abcdef", 3, 0) && WEQ(w, L".."));
     CHECK(AEQ(pSkipSlashes("//host/x"), "host/x") && AEQ(pSkipSlashes("/x"), "/x") && pSkipSlashes(NULL) == NULL);
@@ -723,7 +723,7 @@ static void test_reg_helpers(void)
 
     /* SHDeleteEmptyKey / SHDeleteOrphanKey / SHDeleteKey */
     CHECK(!RegCreateKeyA(k, "Empty", &k2)); RegCloseKey(k2);
-    CHECK(pEmptyA(k, "New") == ERROR_KEY_HAS_CHILDREN && pEmptyA(k, "Empty") == 0 && pEmptyA(k, "Empty") == ERROR_FILE_NOT_FOUND);
+    CHECK(pEmptyA(k, "New") == ERROR_DIR_NOT_EMPTY && pEmptyA(k, "Empty") == 0 && pEmptyA(k, "Empty") == ERROR_FILE_NOT_FOUND);
     CHECK(!RegCreateKeyA(k, "Orphan", &k2)); RegSetValueExA(k2, "named", 0, REG_SZ, (const BYTE *)"x", 2);
     CHECK(pOrphanW(k, L"Orphan") == 0);                 /* named values do not keep it */
     CHECK(!RegCreateKeyA(k, "Orphan", &k2)); RegSetValueExA(k2, NULL, 0, REG_SZ, (const BYTE *)"x", 2); RegCloseKey(k2);

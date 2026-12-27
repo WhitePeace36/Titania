@@ -413,9 +413,8 @@ LRESULT WINAPI updown_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return (LRESULT)u->accel.size();
     }
     case 0x0400 + 107: {   /* UDM_SETACCEL */
-        if (!wp) { u->accel.clear(); u->accel_index = -1; return TRUE; }
         size_t bytes = 0;
-        if (!lp || wp > 4096 || !tt::checked_mul((size_t)wp, sizeof(UDACCEL_), &bytes) ||
+        if (!wp || !lp || wp > 4096 || !tt::checked_mul((size_t)wp, sizeof(UDACCEL_), &bytes) ||
             !tt_mem_readable((const void *)lp, bytes))
             return FALSE;
         u->accel.assign((const UDACCEL_ *)lp, (const UDACCEL_ *)lp + wp);

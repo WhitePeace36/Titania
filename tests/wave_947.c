@@ -276,8 +276,8 @@ static void test_shlwapi(void)
     cch = 64;
     CHECK(pGetPart(L"https://host/p", out, &cch, 99, 0) == E_UNEXPECTED, "UrlGetPart INVALID");
 
-    /* PathMatchSpecW trailing '?' requires a character on Win11 26100 */
-    CHECK(!pMatch(L"a", L"a?"), "PathMatchSpecW a vs a?");
+    /* PathMatchSpecW trailing '?' matches end-of-string on Win11 26100 (S134-WO-23, own-tests/classified.tsv) */
+    CHECK(pMatch(L"a", L"a?"), "PathMatchSpecW a vs a?");
     CHECK(pMatch(L"ab", L"a?"), "PathMatchSpecW ab vs a?");
     CHECK(!pMatch(L"abc", L"a?"), "PathMatchSpecW abc vs a?");
 
