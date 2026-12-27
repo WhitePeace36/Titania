@@ -614,7 +614,8 @@ static void test_dbghelp_uncapped(const char *tmp)
 
             HANDLE hp = (HANDLE)(uintptr_t)0x54321;
             if (pInit(hp, NULL, FALSE)) {
-                DWORD64 base = pLoad(hp, NULL, "dummy_bigsrc.dll", NULL, 0x40000000ULL, 0x10000, NULL, 0);
+                /* Win11 26100 S143-RP-01: dummy nonexistent module without SYMOPT_DEFERRED_LOADS requires SLMFLAG_VIRTUAL (1) */
+                DWORD64 base = pLoad(hp, NULL, "dummy_bigsrc.dll", NULL, 0x40000000ULL, 0x10000, NULL, 1u /* SLMFLAG_VIRTUAL */);
                 CHECK(base != 0, "SIB-ALIM-7: SymLoadModuleEx dummy module");
                 if (base) {
                     BOOL aok = pAddSrc(hp, base, src_path, NULL, 0);

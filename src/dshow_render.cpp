@@ -1203,6 +1203,10 @@ public:
     VrwState *wstate_ = nullptr;
     pthread_mutex_t wlock_ = PTHREAD_MUTEX_INITIALIZER;   /* window lifecycle */
     LONG autoshow_ = -1, palette_ = 0, cursor_hidden_ = 0;
+    bool fullscreen_ = false;
+    LONG fs_style_ = 0, fs_exstyle_ = 0;
+    RECT fs_rect_ = {};
+    HWND fs_owner_ = nullptr;
     /* windowless */
     HWND clip_ = nullptr;
     /* renderless */
@@ -2242,6 +2246,8 @@ public:
             hwnd_ = nullptr;
             wtid_ = 0;
             wstate_ = nullptr;
+            fullscreen_ = false;
+            fs_owner_ = nullptr;
         }
         DWORD self_tid = w32.GetCurrentThreadId();
         if (st) {
@@ -3553,8 +3559,90 @@ HRESULT BasicVideoImpl::Invoke(DISPID id, const GUID &iid, LCID, WORD flags, DIS
     }
 }
 
-HRESULT VideoWindowImpl::get_FullScreenMode(LONG *v) { if (!v) return E_POINTER; return E_NOTIMPL; }
-HRESULT VideoWindowImpl::put_FullScreenMode(LONG) { return E_NOTIMPL; }
+HRESULT VideoWindowImpl::get_FullScreenMode(LONG *v)
+{
+    if (!r->connected_()) return VFW_E_NOT_CONNECTED;
+    if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
+    tt::ScopedLock l(r->wlock_);
+    *v = r->fullscreen_ ? -1 : 0;
+    return S_OK;
+}
+HRESULT VideoWindowImpl::put_FullScreenMode(LONG v)
+{
+    if (!r->connected_()) return E_NOTIMPL;
+    if (!r->hwnd_) return VFW_E_NOT_CONNECTED;
+    if (v != 0 && v != -1) return E_INVALIDARG;
+    HWND hwnd = r->hwnd_;
+    if (v == -1) {
+        {
+            tt::ScopedLock l(r->wlock_);
+            if (r->fullscreen_) return S_OK;
+        }
+        LONG st = (LONG)w32.GetWindowLongPtrW(hwnd, GWL_STYLE_);
+        LONG ex = (LONG)w32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE_);
+        RECT rc = window_rect(hwnd);
+        HWND own = w32.GetParent(hwnd);
+        RECT mon = { 0, 0, w32.GetSystemMetrics(0), w32.GetSystemMetrics(1) };
+        static void *s_mfw, *s_gmi;
+        auto p_mfw = (HMONITOR (WINAPI *)(HWND, DWORD))tt_cached_builtin(&s_mfw, "user32", "MonitorFromWindow");
+        auto p_gmi = (BOOL (WINAPI *)(HMONITOR, void *))tt_cached_builtin(&s_gmi, "user32", "GetMonitorInfoW");
+        if (p_mfw && p_gmi) {
+            HMONITOR hm = p_mfw(own ? own : hwnd, 2 /* MONITOR_DEFAULTTONEAREST */);
+            struct { DWORD cbSize; RECT rcMonitor, rcWork; DWORD dwFlags; } mi{};
+            mi.cbSize = sizeof(mi);
+            if (hm && p_gmi(hm, &mi) && mi.rcMonitor.right > mi.rcMonitor.left && mi.rcMonitor.bottom > mi.rcMonitor.top)
+                mon = mi.rcMonitor;
+        }
+        if (mon.right <= mon.left) mon.right = 1920;
+        if (mon.bottom <= mon.top) mon.bottom = 1080;
+        {
+            tt::ScopedLock l(r->wlock_);
+            if (r->fullscreen_) return S_OK;
+            r->fs_style_ = st;
+            r->fs_exstyle_ = ex;
+            r->fs_rect_ = rc;
+            r->fs_owner_ = own;
+            r->fullscreen_ = true;
+        }
+        if (own) {
+            w32.SetParent(hwnd, nullptr);
+            st &= ~WS_CHILD_;
+        }
+        LONG new_st = (st & ~WS_OVERLAPPEDWINDOW_) | WS_POPUP_ | WS_VISIBLE_;
+        w32.SetWindowLongPtrW(hwnd, GWL_STYLE_, (LONG_PTR)(ULONG)new_st);
+        w32.SetWindowLongPtrW(hwnd, GWL_EXSTYLE_, (LONG_PTR)(ULONG)(ex | 0x8 /* WS_EX_TOPMOST */));
+        w32.SetWindowPos(hwnd, (HWND)(INT_PTR)-1 /* HWND_TOPMOST */, mon.left, mon.top,
+                         mon.right - mon.left, mon.bottom - mon.top, SWP_FRAMECHANGED_ | 0x40 /* SWP_SHOWWINDOW */);
+    } else {
+        LONG st = 0, ex = 0;
+        RECT rc = {};
+        HWND own = nullptr;
+        {
+            tt::ScopedLock l(r->wlock_);
+            if (!r->fullscreen_) return S_OK;
+            st = r->fs_style_;
+            ex = r->fs_exstyle_;
+            rc = r->fs_rect_;
+            own = r->fs_owner_;
+            r->fullscreen_ = false;
+            r->fs_owner_ = nullptr;
+        }
+        w32.SetWindowLongPtrW(hwnd, GWL_EXSTYLE_, (LONG_PTR)(ULONG)ex);
+        w32.SetWindowPos(hwnd, (HWND)(INT_PTR)-2 /* HWND_NOTOPMOST */, 0, 0, 0, 0,
+                         SWP_NOMOVE_ | SWP_NOSIZE_ | SWP_NOACTIVATE_ | SWP_FRAMECHANGED_);
+        if (own && w32.IsWindow(own)) {
+            w32.ShowWindow(hwnd, 0 /* SW_HIDE */);
+            w32.SetWindowLongPtrW(hwnd, GWL_STYLE_, (LONG_PTR)(ULONG)st);
+            w32.SetParent(hwnd, own);
+        } else {
+            w32.SetWindowLongPtrW(hwnd, GWL_STYLE_, (LONG_PTR)(ULONG)st);
+        }
+        w32.SetWindowPos(hwnd, nullptr, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top,
+                         SWP_NOZORDER_ | SWP_NOACTIVATE_ | SWP_FRAMECHANGED_);
+        if (st & WS_VISIBLE_) w32.ShowWindow(hwnd, 5 /* SW_SHOW */);
+    }
+    return S_OK;
+}
 HRESULT VideoWindowImpl::SetWindowForeground(LONG focus)
 {
     if (!r->hwnd_ || !r->connected_()) return VFW_E_NOT_CONNECTED;

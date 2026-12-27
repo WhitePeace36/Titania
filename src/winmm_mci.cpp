@@ -25,6 +25,7 @@
 #include "com.h"
 #include "util/code_ptr.h"
 #include "util/dib.h"
+#include "util/endian.h"
 #include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
@@ -93,7 +94,12 @@ constexpr DWORD MCI_NOTIFY = 1, MCI_WAIT = 2, MCI_FROM = 4, MCI_TO = 8, MCI_TRAC
     MCI_WAVE_SET_CHANNELS = 0x20000, MCI_WAVE_SET_SAMPLESPERSEC = 0x40000, MCI_WAVE_SET_AVGBYTESPERSEC = 0x80000,
     MCI_WAVE_SET_BLOCKALIGN = 0x100000, MCI_WAVE_SET_BITSPERSAMPLE = 0x200000, MCI_WAVE_INPUT = 0x400000, MCI_WAVE_OUTPUT = 0x800000,
     MCI_WAVE_SET_ALL = 0x3F0000, MCI_DGV_SETAUDIO_LEFT = 0x200000, MCI_DGV_SETAUDIO_RIGHT = 0x400000, MCI_DGV_SETAUDIO_ITEM = 0x800000,
-    MCI_DGV_SETAUDIO_VALUE = 0x1000000, MCI_DGV_SETAUDIO_VOLUME = 0x4002;
+    MCI_DGV_SETAUDIO_VALUE = 0x1000000,
+    MCI_DGV_SETAUDIO_BASS = 0x4000, MCI_DGV_SETAUDIO_TREBLE = 0x4001, MCI_DGV_SETAUDIO_VOLUME = 0x4002,
+    MCI_DGV_SETAUDIO_STREAM = 0x4003, MCI_DGV_SETAUDIO_SOURCE = 0x4004,
+    MCI_DGV_SETAUDIO_SOURCE_STEREO = 0x4000, MCI_DGV_SETAUDIO_SOURCE_LEFT = 0x4001,
+    MCI_DGV_SETAUDIO_SOURCE_RIGHT = 0x4002, MCI_DGV_SETAUDIO_SOURCE_AVERAGE = 0x4003,
+    MCI_SAVE_FILE = 0x100;
 constexpr DWORD MCI_STATUS_LENGTH = 1, MCI_STATUS_POSITION = 2, MCI_STATUS_NUMBER_OF_TRACKS = 3, MCI_STATUS_MODE = 4,
     MCI_STATUS_MEDIA_PRESENT = 5, MCI_STATUS_TIME_FORMAT = 6, MCI_STATUS_READY = 7, MCI_STATUS_CURRENT_TRACK = 8,
     MCI_WAVE_STATUS_FORMATTAG = 0x4001, MCI_WAVE_STATUS_CHANNELS = 0x4002, MCI_WAVE_STATUS_SAMPLESPERSEC = 0x4003,
@@ -127,6 +133,7 @@ struct SEQ_SET_PARMS { DWORD_PTR dwCallback; DWORD dwTimeFormat, dwAudio, dwTemp
 struct WAVE_SET_PARMS { DWORD_PTR dwCallback; DWORD dwTimeFormat, dwAudio, dwInput, dwOutput; WORD wFormatTag, wReserved2, nChannels, wReserved3;
                         DWORD nSamplesPerSec, nAvgBytesPerSec; WORD nBlockAlign, wReserved4, wBitsPerSample, wReserved5; };
 struct RECORD_PARMS { DWORD_PTR dwCallback; DWORD dwFrom, dwTo; };
+struct SAVE_PARMS { DWORD_PTR dwCallback; const void *lpfilename; };
 struct SETAUDIO_PARMS { DWORD_PTR dwCallback; DWORD dwItem, dwValue, dwOver; const void *lpstrAlgorithm, *lpstrQuality; };
 struct SOUND_PARMS { DWORD_PTR dwCallback; const void *lpstrSoundName; };
 struct WAVEFORMATEX_ { WORD wFormatTag, nChannels; DWORD nSamplesPerSec, nAvgBytesPerSec; WORD nBlockAlign, wBitsPerSample, cbSize; };
@@ -235,6 +242,22 @@ struct WavSource : Source {
 struct SilentSource : Source {
     bool seek(uint64_t) override { return true; }
     uint32_t read(BYTE *dst, uint32_t n) override { memset(dst, 0, n); return n; }
+};
+/* in-memory PCM buffer produced by MCI_RECORD */
+struct MemPcmSource : Source {
+    std::vector<BYTE> data;
+    uint64_t pos = 0;
+    explicit MemPcmSource(std::vector<BYTE> d) : data(std::move(d)) {}
+    bool seek(uint64_t byte) override { pos = byte < data.size() ? byte : data.size(); return true; }
+    uint32_t read(BYTE *dst, uint32_t n) override
+    {
+        if (pos >= data.size()) return 0;
+        uint64_t avail = data.size() - pos;
+        if (n > avail) n = (uint32_t)avail;
+        if (n) memcpy(dst, data.data() + pos, n);
+        pos += n;
+        return n;
+    }
 };
 #ifdef TT_HAVE_FFMPEG
 /* the audio stream of a media file, decoded on demand to 16-bit PCM (stereo at most) */
@@ -709,12 +732,16 @@ struct Device {
     /* audio: set audio on/off and setaudio volume, applied by the player while it plays */
     std::atomic<bool> muted{false};
     std::atomic<DWORD> vol_l{1000}, vol_r{1000};
-    /* playback: a player thread owns the output device while it runs */
+    std::atomic<DWORD> treble{1000}, bass{1000}, audio_source{MCI_DGV_SETAUDIO_SOURCE_STEREO}, audio_stream{1};
+    std::atomic<DWORD> cur_level{0};
+    /* playback & recording: a player/recorder thread owns the device while it runs */
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t cv;
     HANDLE thread = nullptr;
-    HANDLE out = nullptr, out_event = nullptr;   /* the waveOut/midiOut handle, opened before the thread starts */
-    bool stop_req = false, running = false, paused = false, repeat = false;
+    HANDLE out = nullptr, out_event = nullptr;   /* the waveOut/midiOut/waveIn handle, opened before the thread starts */
+    bool stop_req = false, running = false, recording = false, paused = false, repeat = false;
+    std::vector<BYTE> rec_buf;
+    double rec_limit_ms = 0;
     double pos_ms = 0, from_ms = 0, to_ms = 0;
     uint64_t started_at = 0;      /* 100 ns clock when the thread started playing at pos_ms */
     HWND notify_hwnd = nullptr;   /* a pending play notification */
@@ -767,6 +794,7 @@ struct Device {
         tt::ScopedLock l(lock);
         if (running && !paused) {
             double p = pos_ms + (double)(tt_monotonic_100ns() - started_at) / 10000.0 * speed();
+            if (recording && rec_limit_ms <= 0.0) return p;
             return p < to_ms ? p : to_ms;
         }
         return pos_ms;
@@ -1067,6 +1095,7 @@ MCIERROR load_midi(Device *d)
 /* ------------------------------------------------------------------ playback */
 auto wapi = [](const char *n) { return tt_builtin_lookup("winmm", n); };
 typedef UINT (WINAPI *HDRFN)(HANDLE, WAVEHDR_ *, UINT);
+static DWORD calc_pcm_level(const BYTE *buf, DWORD bytes, const WAVEFORMATEX_ *f);
 
 /* the output device, opened on the commanding thread so a failure is the command's error (bug: the
  * player thread failed silently and the play "succeeded" with a notification) */
@@ -1144,6 +1173,7 @@ void wave_play(Device *d)
             if (!n) { cur = end; continue; }   /* the decoder ended before the reported length */
             h = {};
             h.lpData = (char *)mem + (size_t)chunk * i; h.dwBufferLength = n;
+            d->cur_level = calc_pcm_level((const BYTE *)h.lpData, n, f);
             wprep(wo, &h, sizeof h);
             wwrite(wo, &h, sizeof h);
             cur += n;
@@ -1249,6 +1279,226 @@ DWORD WINAPI player(void *arg)
     return 0;
 }
 
+static DWORD calc_pcm_level(const BYTE *buf, DWORD bytes, const WAVEFORMATEX_ *f)
+{
+    if (!buf || !bytes || !f || f->wFormatTag != 1) return 0;
+    WORD ch = f->nChannels ? f->nChannels : 1;
+    if (f->wBitsPerSample == 8) {
+        DWORD max_l = 0, max_r = 0;
+        for (DWORD i = 0; i + ch <= bytes; i += ch) {
+            DWORD l = (DWORD)abs((int)buf[i] - 128);
+            if (l > max_l) max_l = l;
+            if (ch >= 2) {
+                DWORD r = (DWORD)abs((int)buf[i + 1] - 128);
+                if (r > max_r) max_r = r;
+            }
+        }
+        return ch >= 2 ? ((max_l & 0xFFFFu) | ((max_r & 0xFFFFu) << 16)) : max_l;
+    }
+    if (f->wBitsPerSample == 16) {
+        DWORD max_l = 0, max_r = 0;
+        DWORD step = (DWORD)ch * 2u;
+        for (DWORD i = 0; i + step <= bytes; i += step) {
+            int16_t s0 = (int16_t)tt_rd16_le(buf + i);
+            DWORD l = (DWORD)(s0 == -32768 ? 32767 : abs((int)s0));
+            if (l > max_l) max_l = l;
+            if (ch >= 2) {
+                int16_t s1 = (int16_t)tt_rd16_le(buf + i + 2);
+                DWORD r = (DWORD)(s1 == -32768 ? 32767 : abs((int)s1));
+                if (r > max_r) max_r = r;
+            }
+        }
+        return ch >= 2 ? ((max_l & 0xFFFFu) | ((max_r & 0xFFFFu) << 16)) : max_l;
+    }
+    return 0;
+}
+
+DWORD WINAPI recorder_thread(void *arg)
+{
+    Device *d = (Device *)arg;
+    const WAVEFORMATEX_ *f = d->wfx();
+    HANDLE wi = d->out, ev = d->out_event;
+    auto wprep = (HDRFN)wapi("waveInPrepareHeader");
+    auto wunprep = (HDRFN)wapi("waveInUnprepareHeader");
+    auto wadd = (HDRFN)wapi("waveInAddBuffer");
+    auto wstart = (UINT (WINAPI *)(HANDLE))wapi("waveInStart");
+    auto wstop = (UINT (WINAPI *)(HANDLE))wapi("waveInStop");
+    auto wreset = (UINT (WINAPI *)(HANDLE))wapi("waveInReset");
+    auto wclose = (UINT (WINAPI *)(HANDLE))wapi("waveInClose");
+    auto wait = K32(DWORD (WINAPI *)(HANDLE, DWORD), "WaitForSingleObject");
+    const DWORD align = (f && f->nBlockAlign) ? f->nBlockAlign : 2;
+    const DWORD chunk = std::max<DWORD>((f && f->nAvgBytesPerSec ? f->nAvgBytesPerSec / 10 : 1600) / align, 1) * align;
+    BYTE *mem = (BYTE *)malloc((size_t)chunk * 3);
+    WAVEHDR_ hdr[3] = {};
+    uint64_t limit_bytes = 0;
+    {
+        tt::ScopedLock l(d->lock);
+        if (d->rec_limit_ms > 0 && f && f->nAvgBytesPerSec)
+            limit_bytes = (uint64_t)(d->rec_limit_ms * f->nAvgBytesPerSec / 1000.0);
+    }
+    if (mem && wprep && wadd && wstart) {
+        for (int i = 0; i < 3; i++) {
+            hdr[i].lpData = (char *)mem + (size_t)chunk * i;
+            hdr[i].dwBufferLength = chunk;
+            wprep(wi, &hdr[i], sizeof(hdr[i]));
+            wadd(wi, &hdr[i], sizeof(hdr[i]));
+        }
+        wstart(wi);
+        for (;;) {
+            bool stop = false;
+            { tt::ScopedLock l(d->lock); stop = d->stop_req; }
+            if (stop) break;
+            wait(ev, 50);
+            bool hit_limit = false;
+            for (int i = 0; i < 3; i++) {
+                if (!(hdr[i].dwFlags & 1 /* WHDR_DONE */)) continue;
+                DWORD got = hdr[i].dwBytesRecorded;
+                if (got) {
+                    d->cur_level = calc_pcm_level((const BYTE *)hdr[i].lpData, got, f);
+                    tt::ScopedLock l(d->lock);
+                    size_t old = d->rec_buf.size(), need = 0;
+                    if (tt::checked_add<size_t>(old, got, &need) &&
+                        (need <= d->rec_buf.capacity() || tt::try_alloc_probe(need))) {
+                        d->rec_buf.resize(need);
+                        memcpy(d->rec_buf.data() + old, hdr[i].lpData, got);
+                        d->data_len = d->rec_buf.size();
+                    }
+                    if (limit_bytes && d->rec_buf.size() >= limit_bytes) { hit_limit = true; break; }
+                }
+                hdr[i].dwBytesRecorded = 0;
+                hdr[i].dwFlags &= ~1u;
+                wadd(wi, &hdr[i], sizeof(hdr[i]));
+            }
+            if (hit_limit) break;
+        }
+        if (wstop) wstop(wi);
+        if (wreset) wreset(wi);
+        for (int i = 0; i < 3; i++) {
+            if (hdr[i].dwFlags & 2 /* WHDR_PREPARED */) wunprep(wi, &hdr[i], sizeof(hdr[i]));
+        }
+    }
+    free(mem);
+    if (wclose && wi) wclose(wi);
+    if (ev) K32(BOOL (WINAPI *)(HANDLE), "CloseHandle")(ev);
+    d->cur_level = 0;
+    HWND notify = nullptr;
+    {
+        tt::ScopedLock l(d->lock);
+        d->out = d->out_event = nullptr;
+        d->running = false;
+        d->recording = false;
+        if (!d->stop_req) {
+            if (f && f->nAvgBytesPerSec) d->pos_ms = (double)d->rec_buf.size() * 1000.0 / f->nAvgBytesPerSec;
+            if (d->notify_pending) { notify = d->notify_hwnd; d->notify_pending = false; }
+        }
+        if (!d->rec_buf.empty()) {
+            delete d->src;
+            d->src = new (std::nothrow) MemPcmSource(d->rec_buf);
+            d->data_len = d->rec_buf.size();
+        }
+    }
+    pthread_cond_broadcast(&d->cv);
+    if (notify) post_notify(notify, MCI_NOTIFY_SUCCESSFUL, d->id);
+    return 0;
+}
+
+MCIERROR start_recorder(Device *d, double limit_ms)
+{
+    if (tt_process_only_exiter()) return MCIERR_DRIVER_INTERNAL;
+    if (!d->wfx()) return MCIERR_WAVE_INPUTSUNSUITABLE;
+    HANDLE ev = K32(HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *), "CreateEventW")(nullptr, FALSE, FALSE, nullptr);
+    if (!ev) return MCIERR_OUT_OF_MEMORY;
+    HANDLE wi = nullptr;
+    auto wopen = (UINT (WINAPI *)(HANDLE *, UINT, const void *, DWORD_PTR, DWORD_PTR, DWORD))wapi("waveInOpen");
+    if (!wopen || wopen(&wi, 0xFFFFFFFFu /* WAVE_MAPPER */, d->wfx(), (DWORD_PTR)ev, 0, 0x50000 /* CALLBACK_EVENT */)) {
+        K32(BOOL (WINAPI *)(HANDLE), "CloseHandle")(ev);
+        return MCIERR_WAVE_INPUTSUNSUITABLE;
+    }
+    tt::ScopedLock l(d->lock);
+    d->out = wi;
+    d->out_event = ev;
+    d->running = true;
+    d->recording = true;
+    d->paused = false;
+    d->stop_req = false;
+    d->rec_limit_ms = limit_ms;
+    d->to_ms = limit_ms > 0.0 ? limit_ms : 1e15;
+    d->started_at = tt_monotonic_100ns();
+    d->play_gen++;
+    pthread_cond_broadcast(&d->cv);
+    DWORD err;
+    d->thread = tt_thread_create_native((void *)recorder_thread, d, &err);
+    if (!d->thread) {
+        d->running = false;
+        d->recording = false;
+        ((UINT (WINAPI *)(HANDLE))wapi("waveInClose"))(wi);
+        K32(BOOL (WINAPI *)(HANDLE), "CloseHandle")(ev);
+        d->out = d->out_event = nullptr;
+        return MCIERR_OUT_OF_MEMORY;
+    }
+    return 0;
+}
+
+MCIERROR save_wave_file(Device *d, const str &path)
+{
+    const WAVEFORMATEX_ *f = d->wfx();
+    if (!f || path.empty()) return MCIERR_FILE_NOT_SAVED;
+    std::vector<WCHAR> wp = to_w(path);
+    auto cf = K32(HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE), "CreateFileW");
+    auto wf = K32(BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *), "WriteFile");
+    auto ch = K32(BOOL (WINAPI *)(HANDLE), "CloseHandle");
+    if (!cf || !wf || !ch) return MCIERR_FILE_NOT_SAVED;
+    HANDLE hf = cf(wp.data(), 0x40000000u /* GENERIC_WRITE */, 0, nullptr, 2 /* CREATE_ALWAYS */, 0x80 /* FILE_ATTRIBUTE_NORMAL */, nullptr);
+    if (hf == INVALID_HANDLE_VALUE) return MCIERR_FILE_NOT_SAVED;
+    auto write_all = [&](const void *buf, DWORD len) -> bool {
+        const BYTE *p = (const BYTE *)buf;
+        while (len > 0) {
+            DWORD w = 0;
+            if (!wf(hf, p, len, &w, nullptr) || w == 0) return false;
+            p += w; len -= w;
+        }
+        return true;
+    };
+    DWORD fmt_sz = (f->wFormatTag == 1) ? 16u : (DWORD)(18u + f->cbSize);
+    if (fmt_sz > (DWORD)d->fmt.size()) fmt_sz = (DWORD)d->fmt.size();
+    DWORD pad_sz = fmt_sz & 1u;
+    uint64_t pcm_bytes = !d->rec_buf.empty() ? (uint64_t)d->rec_buf.size() : (d->src ? d->data_len : 0u);
+    if (pcm_bytes > 0xFFFFFFFFu - (20u + fmt_sz + pad_sz)) { ch(hf); return MCIERR_FILE_NOT_SAVED; } /* RIFF32 wire-format limit */
+    DWORD data_sz = (DWORD)pcm_bytes;
+    DWORD riff_sz = 4u + 8u + fmt_sz + pad_sz + 8u + data_sz;
+    BYTE hdr[20];
+    memcpy(hdr, "RIFF", 4); tt_wr32_le(hdr + 4, riff_sz);
+    memcpy(hdr + 8, "WAVEfmt ", 8); tt_wr32_le(hdr + 16, fmt_sz);
+    BYTE dhdr[8];
+    memcpy(dhdr, "data", 4); tt_wr32_le(dhdr + 4, data_sz);
+    BYTE pad = 0;
+    bool ok = write_all(hdr, 20) && write_all(d->fmt.data(), fmt_sz) &&
+              (!pad_sz || write_all(&pad, 1)) && write_all(dhdr, 8);
+    if (ok && data_sz > 0) {
+        if (!d->rec_buf.empty()) {
+            size_t off = 0;
+            while (off < data_sz) {
+                DWORD chunk = (DWORD)std::min<size_t>(65536u, data_sz - off);
+                if (!write_all(d->rec_buf.data() + off, chunk)) { ok = false; break; }
+                off += chunk;
+            }
+        } else if (d->src) {
+            d->src->seek(0);
+            std::vector<BYTE> buf(65536u);
+            DWORD rem = data_sz;
+            while (rem > 0) {
+                DWORD want = std::min<DWORD>((DWORD)buf.size(), rem);
+                DWORD got = d->src->read(buf.data(), want);
+                if (!got) { ok = false; break; }
+                if (!write_all(buf.data(), got)) { ok = false; break; }
+                rem -= got;
+            }
+        }
+    }
+    ch(hf);
+    return ok ? (MCIERROR)0 : MCIERR_FILE_NOT_SAVED;
+}
+
 /* ends playback (the position stays where it got to); a pending play notification is aborted.
  * Returns false if ExitProcess prevented joining the player thread (caller must not free d). */
 bool stop_player(Device *d, bool abort_notify = true)
@@ -1257,7 +1507,10 @@ bool stop_player(Device *d, bool abort_notify = true)
     {
         tt::ScopedLock l(d->lock);
         if (!d->thread) return true;
-        if (d->running && !d->paused) d->pos_ms = std::min(d->to_ms, d->pos_ms + (double)(tt_monotonic_100ns() - d->started_at) / 10000.0 * d->speed());
+        if (d->running && !d->paused) {
+            double p = d->pos_ms + (double)(tt_monotonic_100ns() - d->started_at) / 10000.0 * d->speed();
+            d->pos_ms = (d->recording && d->rec_limit_ms <= 0.0) ? p : std::min(d->to_ms, p);
+        }
         d->stop_req = true;
         t = d->thread;
     }
@@ -1265,6 +1518,7 @@ bool stop_player(Device *d, bool abort_notify = true)
     if (tt_process_only_exiter()) {
         tt::ScopedLock l(d->lock);
         d->running = false;
+        d->recording = false;
         d->stop_req = false;
         if (abort_notify && d->notify_pending) { post_notify(d->notify_hwnd, MCI_NOTIFY_ABORTED, d->id); d->notify_pending = false; }
         return false;
@@ -1274,6 +1528,7 @@ bool stop_player(Device *d, bool abort_notify = true)
     tt::ScopedLock l(d->lock);
     d->thread = nullptr;
     d->running = false;
+    d->recording = false;
     d->stop_req = false;
     if (abort_notify && d->notify_pending) { post_notify(d->notify_hwnd, MCI_NOTIFY_ABORTED, d->id); d->notify_pending = false; }
     return true;
@@ -1762,13 +2017,94 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
     case MCI_CUE:
         if (needs_media) return MCIERR_UNSUPPORTED_FUNCTION;
         break;
-    case MCI_RECORD:
+    case MCI_RECORD: {
         if (d->devtype != MCI_DEVTYPE_WAVEFORM_AUDIO) return MCIERR_UNSUPPORTED_FUNCTION;
         if (!api<UINT (WINAPI *)(void)>("winmm", "waveInGetNumDevs")()) return MCIERR_WAVE_INPUTSUNSUITABLE;
-        return MCIERR_UNSUPPORTED_FUNCTION;   /* recording into a file: not yet */
-    case MCI_SAVE:
+        const RECORD_PARMS *p = (const RECORD_PARMS *)param;
+        if (!p && (flags & (MCI_FROM | MCI_TO))) return MCIERR_NULL_PARAMETER_BLOCK;
+        double limit_ms = 0;
+        if (flags & MCI_TO) limit_ms = to_ms(d, p->dwTo);
+        stop_player(d);
+        d->rec_buf.clear();
+        d->data_len = 0;
+        d->pos_ms = 0;
+        if (flags & MCI_NOTIFY) {
+            tt::ScopedLock l(d->lock);
+            d->notify_hwnd = p ? (HWND)p->dwCallback : nullptr;
+            d->notify_pending = d->notify_hwnd != nullptr;
+        }
+        if (MCIERROR r2 = start_recorder(d, limit_ms)) return r2;
+        if (flags & MCI_WAIT) {
+            tt::UnwindUndo wait_undo(nullptr, [](void *p) {
+                Device *dev = (Device *)p;
+                if (!dev) return;
+                bool orphan = false;
+                {
+                    tt::PlainLock l(dev->lock);
+                    dev->waiters--;
+                    orphan = dev->closed && dev->waiters == 0;
+                }
+                if (orphan) {
+                    tt::PlainLock ol(orphan_lock);
+                    closed_orphans.push_back(dev);
+                }
+            }, /*at_end=*/true);
+            uint64_t my_gen;
+            {
+                tt::ScopedLock l(d->lock);
+                d->waiters++;
+                my_gen = d->play_gen;
+                wait_undo.held(d);
+            }
+            {
+                CmdUnlock u(cx.lk);
+                tt::ScopedLock l(d->lock);
+                while (!d->closed && d->play_gen == my_gen && d->running && !tt_process_only_exiter())
+                    pthread_cond_wait(&d->cv, &d->lock);
+            }
+            bool is_closed, last_waiter, superseded;
+            {
+                tt::ScopedLock l(d->lock);
+                wait_undo.end();
+                d->waiters--;
+                is_closed = d->closed;
+                last_waiter = (d->waiters == 0);
+                superseded = (d->play_gen != my_gen);
+            }
+            if (is_closed) {
+                if (last_waiter) {
+                    HWND vh = d->video_hwnd, ch = d->child_hwnd;
+                    d->video_hwnd = d->ext_hwnd = d->child_hwnd = nullptr;
+                    delete d;
+                    destroy_video_hwnds(vh, ch, cx.lk);
+                }
+                return 0;
+            }
+            if (superseded) return 0;
+            bool z, paused;
+            { tt::ScopedLock l(d->lock); z = d->zombie; paused = d->paused; }
+            if (!paused) stop_player(d, false);
+            if (z) destroy(d, cx.lk);
+        }
+        return 0;
+    }
+    case MCI_SAVE: {
         if (d->devtype != MCI_DEVTYPE_WAVEFORM_AUDIO) return MCIERR_UNSUPPORTED_FUNCTION;
-        return MCIERR_FILE_NOT_SAVED;
+        const SAVE_PARMS *p = (const SAVE_PARMS *)param;
+        str path;
+        if (flags & MCI_SAVE_FILE) {
+            if (!p || !p->lpfilename) return MCIERR_FILENAME_REQUIRED;
+            path = cx.wide ? from_w((const WCHAR *)p->lpfilename) : from_a((const char *)p->lpfilename);
+        } else {
+            path = d->element;
+        }
+        if (path.empty()) return MCIERR_UNNAMED_RESOURCE;
+        stop_player(d);
+        if (MCIERROR r2 = save_wave_file(d, path)) return r2;
+        d->element = path;
+        d->is_new = false;
+        break;
+    }
     case MCI_STATUS: {
         STATUS_PARMS *p = (STATUS_PARMS *)param;
         if (!(flags & MCI_STATUS_ITEM)) return d->devtype == MCI_DEVTYPE_DIGITAL_VIDEO ? MCIERR_UNSUPPORTED_FUNCTION : MCIERR_MISSING_PARAMETER;
@@ -1785,7 +2121,7 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
         case MCI_STATUS_CURRENT_TRACK: v = 1; break;
         case MCI_STATUS_MODE: {
             tt::ScopedLock l(d->lock);
-            v = !media && d->devtype != MCI_DEVTYPE_WAVEFORM_AUDIO ? MCI_MODE_STOP : d->paused ? MCI_MODE_PAUSE : d->running ? MCI_MODE_PLAY : MCI_MODE_STOP;
+            v = !media && d->devtype != MCI_DEVTYPE_WAVEFORM_AUDIO ? MCI_MODE_STOP : d->paused ? MCI_MODE_PAUSE : d->recording ? MCI_MODE_RECORD : d->running ? MCI_MODE_PLAY : MCI_MODE_STOP;
             break;
         }
         case MCI_STATUS_MEDIA_PRESENT: v = 1; break;
@@ -1801,7 +2137,14 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
                 case MCI_WAVE_STATUS_AVGBYTESPERSEC: v = f->nAvgBytesPerSec; break;
                 case MCI_WAVE_STATUS_BLOCKALIGN: v = f->nBlockAlign; break;
                 case MCI_WAVE_STATUS_BITSPERSAMPLE: v = f->wBitsPerSample; break;
-                case MCI_WAVE_STATUS_LEVEL: return MCIERR_UNSUPPORTED_FUNCTION;
+                case MCI_WAVE_STATUS_LEVEL: {
+                    bool active = false;
+                    { tt::ScopedLock l(d->lock); active = d->running; }
+                    if (!active && !api<UINT (WINAPI *)(void)>("winmm", "waveInGetNumDevs")())
+                        return MCIERR_WAVE_INPUTSUNSUITABLE;
+                    v = d->cur_level.load();
+                    break;
+                }
                 default: return MCIERR_UNRECOGNIZED_KEYWORD;
                 }
             } else if (d->devtype == MCI_DEVTYPE_SEQUENCER) {
@@ -1821,6 +2164,14 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
                 v = d->video_fps > 0.0 ? (DWORD_PTR)(d->video_fps * 1000.0 + 0.5) : 0;
             } else if (d->devtype == MCI_DEVTYPE_DIGITAL_VIDEO && p->dwItem == 0x4019 /* MCI_DGV_STATUS_VOLUME */) {
                 v = flags & 0x80000 /* LEFT */ ? d->vol_l.load() : flags & 0x100000 /* RIGHT */ ? d->vol_r.load() : (d->vol_l + d->vol_r) / 2;
+            } else if (d->devtype == MCI_DEVTYPE_DIGITAL_VIDEO && p->dwItem == 0x401A /* MCI_DGV_STATUS_BASS */) {
+                v = d->bass.load();
+            } else if (d->devtype == MCI_DEVTYPE_DIGITAL_VIDEO && p->dwItem == 0x401B /* MCI_DGV_STATUS_TREBLE */) {
+                v = d->treble.load();
+            } else if (d->devtype == MCI_DEVTYPE_DIGITAL_VIDEO && p->dwItem == 0x401D /* MCI_DGV_STATUS_AUDIO_STREAM */) {
+                v = d->audio_stream.load();
+            } else if (d->devtype == MCI_DEVTYPE_DIGITAL_VIDEO && p->dwItem == 0x401E /* MCI_DGV_STATUS_AUDIO_SOURCE */) {
+                v = d->audio_source.load();
             } else return MCIERR_UNRECOGNIZED_KEYWORD;
         }
         }
@@ -1917,12 +2268,34 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
         if ((flags & MCI_SET_ON) && (flags & MCI_SET_OFF)) return MCIERR_FLAGS_NOT_COMPATIBLE;
         if (!(flags & (MCI_DGV_SETAUDIO_ITEM | MCI_SET_ON | MCI_SET_OFF))) return MCIERR_MISSING_PARAMETER;
         if (flags & MCI_DGV_SETAUDIO_ITEM) {
-            if (p->dwItem != MCI_DGV_SETAUDIO_VOLUME) return MCIERR_UNSUPPORTED_FUNCTION;   /* treble, bass, sources */
             if (!(flags & MCI_DGV_SETAUDIO_VALUE)) return MCIERR_MISSING_PARAMETER;
-            if (p->dwValue > 1000) return MCIERR_OUTOFRANGE;
-            bool l = !(flags & MCI_DGV_SETAUDIO_RIGHT) || (flags & MCI_DGV_SETAUDIO_LEFT), r = !(flags & MCI_DGV_SETAUDIO_LEFT) || (flags & MCI_DGV_SETAUDIO_RIGHT);
-            if (l) d->vol_l = p->dwValue;
-            if (r) d->vol_r = p->dwValue;
+            switch (p->dwItem) {
+            case MCI_DGV_SETAUDIO_VOLUME: {
+                if (p->dwValue > 1000) return MCIERR_OUTOFRANGE;
+                bool l = !(flags & MCI_DGV_SETAUDIO_RIGHT) || (flags & MCI_DGV_SETAUDIO_LEFT), r = !(flags & MCI_DGV_SETAUDIO_LEFT) || (flags & MCI_DGV_SETAUDIO_RIGHT);
+                if (l) d->vol_l = p->dwValue;
+                if (r) d->vol_r = p->dwValue;
+                break;
+            }
+            case MCI_DGV_SETAUDIO_BASS:
+                if (p->dwValue > 1000) return MCIERR_OUTOFRANGE;
+                d->bass = p->dwValue;
+                break;
+            case MCI_DGV_SETAUDIO_TREBLE:
+                if (p->dwValue > 1000) return MCIERR_OUTOFRANGE;
+                d->treble = p->dwValue;
+                break;
+            case MCI_DGV_SETAUDIO_SOURCE:
+                if (p->dwValue < MCI_DGV_SETAUDIO_SOURCE_STEREO || p->dwValue > MCI_DGV_SETAUDIO_SOURCE_AVERAGE) return MCIERR_OUTOFRANGE;
+                d->audio_source = p->dwValue;
+                break;
+            case MCI_DGV_SETAUDIO_STREAM:
+                if (p->dwValue == 0) return MCIERR_OUTOFRANGE;
+                d->audio_stream = p->dwValue;
+                break;
+            default:
+                return MCIERR_UNSUPPORTED_FUNCTION;
+            }
         }
         if (flags & (MCI_SET_ON | MCI_SET_OFF)) d->muted = flags & MCI_SET_OFF;
         break;
@@ -2364,7 +2737,7 @@ MCIERROR send_string(const str &cmd, str *result, HWND cb)
     if (!msg) return MCIERR_UNRECOGNIZED_COMMAND;
     union { GENERIC_PARMS gen; OPEN_PARMS open; DGV_OPEN_PARMS dgv_open; DGV_RECT_PARMS rect; DGV_WINDOW_PARMS win;
             PLAY_PARMS play; SEEK_PARMS seek; STATUS_PARMS status; INFO_PARMS info; GETDEVCAPS_PARMS caps;
-            SYSINFO_PARMS sys; SEQ_SET_PARMS set; WAVE_SET_PARMS wset; RECORD_PARMS rec; SETAUDIO_PARMS sa; SOUND_PARMS sound; DGV_STEP_PARMS step; } pb;
+            SYSINFO_PARMS sys; SEQ_SET_PARMS set; WAVE_SET_PARMS wset; RECORD_PARMS rec; SAVE_PARMS save; SETAUDIO_PARMS sa; SOUND_PARMS sound; DGV_STEP_PARMS step; } pb;
     memset(&pb, 0, sizeof pb);
     pb.gen.dwCallback = (DWORD_PTR)cb;
     DWORD flags = 0;
@@ -2471,7 +2844,7 @@ MCIERROR send_string(const str &cmd, str *result, HWND cb)
         return 0;
     };
     enum { R_NONE, R_INT, R_BOOL, R_MODE, R_FORMAT, R_DEVTYPE, R_STR, R_RECT } rtype = R_NONE;
-    std::vector<WCHAR> win_text;
+    std::vector<WCHAR> win_text, save_path;
     while (ps.more() && !r) {
         if (ps.is("notify")) { flags |= MCI_NOTIFY; ps.i++; continue; }
         if (ps.is("wait")) { if (flags & MCI_WAIT) { r = MCIERR_DUPLICATE_FLAGS; break; } flags |= MCI_WAIT; ps.i++; continue; }
@@ -2502,6 +2875,10 @@ MCIERROR send_string(const str &cmd, str *result, HWND cb)
                 { "port", nullptr, nullptr, MCI_SEQ_STATUS_PORT, R_INT, 0 }, { "volume", nullptr, nullptr, 0x4019, R_INT, 0 },
                 { "window", "handle", nullptr, 0x4001, R_INT, MCI_DEVTYPE_DIGITAL_VIDEO },
                 { "frame", "rate", nullptr, MCI_DGV_STATUS_FRAME_RATE, R_INT, MCI_DEVTYPE_DIGITAL_VIDEO },
+                { "bass", nullptr, nullptr, 0x401A, R_INT, MCI_DEVTYPE_DIGITAL_VIDEO },
+                { "treble", nullptr, nullptr, 0x401B, R_INT, MCI_DEVTYPE_DIGITAL_VIDEO },
+                { "audio", "stream", nullptr, 0x401D, R_INT, MCI_DEVTYPE_DIGITAL_VIDEO },
+                { "audio", "source", nullptr, 0x401E, R_INT, MCI_DEVTYPE_DIGITAL_VIDEO },
             };
             if (ps.is("track")) { if ((r = num_arg(&pb.status.dwTrack))) break; flags |= MCI_TRACK; break; }
             if (ps.is("start")) { flags |= MCI_STATUS_START; ps.i++; break; }
@@ -2614,7 +2991,29 @@ MCIERROR send_string(const str &cmd, str *result, HWND cb)
             else if (ps.is("on")) { flags |= MCI_SET_ON; ps.i++; }
             else if (ps.is("off")) { flags |= MCI_SET_OFF; ps.i++; }
             else if (ps.is("over")) { if ((r = num_arg(&pb.sa.dwOver))) break; flags |= 0x10000; }
-            else if (ps.is("treble") || ps.is("bass")) { ps.i++; if (ps.is("to")) ps.i++; if (ps.more()) ps.i++; pb.sa.dwItem = 1; flags |= MCI_DGV_SETAUDIO_ITEM | MCI_DGV_SETAUDIO_VALUE; }
+            else if (ps.is("treble")) {
+                ps.i++; if (ps.is("to")) ps.i++;
+                if (!ps.more() || !parse_int(ps.t[ps.i].s, &pb.sa.dwValue)) { r = MCIERR_BAD_INTEGER; break; }
+                ps.i++; pb.sa.dwItem = MCI_DGV_SETAUDIO_TREBLE; flags |= MCI_DGV_SETAUDIO_ITEM | MCI_DGV_SETAUDIO_VALUE;
+            } else if (ps.is("bass")) {
+                ps.i++; if (ps.is("to")) ps.i++;
+                if (!ps.more() || !parse_int(ps.t[ps.i].s, &pb.sa.dwValue)) { r = MCIERR_BAD_INTEGER; break; }
+                ps.i++; pb.sa.dwItem = MCI_DGV_SETAUDIO_BASS; flags |= MCI_DGV_SETAUDIO_ITEM | MCI_DGV_SETAUDIO_VALUE;
+            } else if (ps.is("source")) {
+                ps.i++; if (ps.is("to")) ps.i++;
+                if (!ps.more()) { r = MCIERR_MISSING_PARAMETER; break; }
+                str sv = lower(ps.t[ps.i].s);
+                if (sv == "stereo") pb.sa.dwValue = MCI_DGV_SETAUDIO_SOURCE_STEREO;
+                else if (sv == "left") pb.sa.dwValue = MCI_DGV_SETAUDIO_SOURCE_LEFT;
+                else if (sv == "right") pb.sa.dwValue = MCI_DGV_SETAUDIO_SOURCE_RIGHT;
+                else if (sv == "average") pb.sa.dwValue = MCI_DGV_SETAUDIO_SOURCE_AVERAGE;
+                else if (!parse_int(sv, &pb.sa.dwValue)) { r = MCIERR_BAD_CONSTANT; break; }
+                ps.i++; pb.sa.dwItem = MCI_DGV_SETAUDIO_SOURCE; flags |= MCI_DGV_SETAUDIO_ITEM | MCI_DGV_SETAUDIO_VALUE;
+            } else if (ps.is("stream")) {
+                ps.i++; if (ps.is("to")) ps.i++;
+                if (!ps.more() || !parse_int(ps.t[ps.i].s, &pb.sa.dwValue)) { r = MCIERR_BAD_INTEGER; break; }
+                ps.i++; pb.sa.dwItem = MCI_DGV_SETAUDIO_STREAM; flags |= MCI_DGV_SETAUDIO_ITEM | MCI_DGV_SETAUDIO_VALUE;
+            }
             else r = MCIERR_UNRECOGNIZED_KEYWORD;
             break;
         case MCI_RECORD:
@@ -2622,6 +3021,14 @@ MCIERROR send_string(const str &cmd, str *result, HWND cb)
             else if (ps.is("to")) { if ((r = num_arg(&pb.rec.dwTo))) break; flags |= MCI_TO; }
             else if (ps.is("insert") || ps.is("overwrite")) ps.i++;
             else r = MCIERR_UNRECOGNIZED_KEYWORD;
+            break;
+        case MCI_SAVE:
+            if (!(flags & MCI_SAVE_FILE)) {
+                save_path = to_w(ps.t[ps.i].s);
+                pb.save.lpfilename = save_path.data();
+                flags |= MCI_SAVE_FILE;
+                ps.i++;
+            } else r = MCIERR_UNRECOGNIZED_KEYWORD;
             break;
         case MCI_STEP:
             if (ps.is("by")) { if ((r = num_arg(&pb.step.dwFrames))) break; flags |= MCI_DGV_STEP_FRAMES; }

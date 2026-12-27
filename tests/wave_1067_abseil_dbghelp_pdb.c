@@ -227,17 +227,17 @@ static void test_symbols(const char *exe, BOOL undname)
     CHECK(!strcmp(name_at(g_proc, BASE + 0x10C0), stdpub), "stdcall public: %s", name_at(g_proc, BASE + 0x10C0));
     CHECK(!strcmp(name_at(g_proc, BASE + 0x2010), undname ? "gdata" : "?gdata@@3HA"), "data public: %s", name_at(g_proc, BASE + 0x2010));
 
-    /* MaxNameLen: the name is cut to MaxNameLen - 1 characters and terminated, nothing written after it */
+    /* MaxNameLen (Win11 26100 S139-RP-02): NameLen clamped to MaxNameLen, copies MaxNameLen chars + NUL */
     si = from_addr(g_proc, BASE + 0x1010, &disp, 5);
-    CHECK(si && !strcmp(NAME, "nons") && (BYTE)NAME[5] == 0xcc, "MaxNameLen 5: %s", si ? NAME : "(fail)");
+    CHECK(si && !strcmp(NAME, "nonst") && si->NameLen == 5 && (BYTE)NAME[6] == 0xcc, "MaxNameLen 5: %s", si ? NAME : "(fail)");
     si = from_addr(g_proc, BASE + 0x1010, &disp, 1);
-    CHECK(si && !NAME[0] && (BYTE)NAME[1] == 0xcc, "MaxNameLen 1");
-    /* the wide form terminates a cut name too (bug: MaxNameLen characters were written without a terminator) */
+    CHECK(si && !strcmp(NAME, "n") && si->NameLen == 1 && (BYTE)NAME[2] == 0xcc, "MaxNameLen 1");
+    /* the wide form terminates a cut name too */
     struct { SYMBOL_INFOW si; WCHAR more[16]; } wb;
     WCHAR *wname = (WCHAR *)((char *)&wb + offsetof(SYMBOL_INFOW, Name));
     memset(&wb, 0xcc, sizeof wb);
     wb.si.SizeOfStruct = sizeof(SYMBOL_INFOW); wb.si.MaxNameLen = 5;
-    CHECK(SymFromAddrW(g_proc, BASE + 0x1010, &disp, &wb.si) && !wcscmp(wname, L"nons") && wname[5] == 0xcccc,
+    CHECK(SymFromAddrW(g_proc, BASE + 0x1010, &disp, &wb.si) && !wcscmp(wname, L"nonst") && wb.si.NameLen == 5 && wname[6] == 0xcccc,
           "SymFromAddrW MaxNameLen 5: %lu", GetLastError());
 
     /* SYMOPT_UNDNAME switched after the PDB is loaded applies at once (bug: publics were undecorated at load) */

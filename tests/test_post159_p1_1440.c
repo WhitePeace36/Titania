@@ -888,9 +888,12 @@ static void test_dbghelp_uncapped_cv(void)
     if (mem_pe) {
         fill_pe_70_cv5000(mem_pe, TRUE, good_guid, 7u, pdb_path);
         DWORD64 base = (DWORD64)(ULONG_PTR)mem_pe;
-        /* Image name differs from pdb_path, so ONLY RSDS entry #69 (5000B) can locate pdb_path! */
+        /* Image name differs from pdb_path, so ONLY RSDS entry #69 (5000B) can locate pdb_path!
+         * Win11 26100 S143-RP-01: non-virtual missing image name requires SYMOPT_DEFERRED_LOADS (4). */
+        fnSetOpt((old_opt & ~0x00000040u) | 0x00000004u /* SYMOPT_DEFERRED_LOADS */);
         CHECK(fnLoad(proc, NULL, "p159_inmem_unrelated.dll", "p159_mem", base, 0x5000, NULL, 0) == base,
               "dbghelp: SymLoadModuleEx in-memory");
+        fnSetOpt(old_opt & ~(0x00000040u /* SYMOPT_LOAD_ANYTHING */ | 0x00000004u /* SYMOPT_DEFERRED_LOADS */));
         memset(sbuf, 0, sizeof sbuf); si->SizeOfStruct = sizeof(T_SYM_INFO); si->MaxNameLen = 128;
         CHECK(fnName(proc, "Post159SymFunc", si) && si->Address == base + 0x1120,
               "H20-S6-28-SIB: in-memory load_pdb entry #69 (5000B RSDS) failed to load symbol");

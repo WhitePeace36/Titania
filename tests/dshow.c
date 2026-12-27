@@ -2209,8 +2209,8 @@ static void test_msdmo(void)
     fn_unreg(&dmo_b, &guid_null);
     fn_unreg(&dmo_c, &guid_null);
 
-    /* Validation and absent-DMO behavior */
-    CHECK_HR(fn_reg(NULL, &dmo_a, &cat1, 0, 0, NULL, 0, NULL), E_POINTER);
+    /* Validation and absent-DMO behavior (Win11 26100 S140-RP-08: DMORegister(NULL, ...) -> E_INVALIDARG) */
+    CHECK_HR(fn_reg(NULL, &dmo_a, &cat1, 0, 0, NULL, 0, NULL), E_INVALIDARG);
     CHECK_HR(fn_reg(L"bad", NULL, &cat1, 0, 0, NULL, 0, NULL), E_POINTER);
     CHECK_HR(fn_reg(L"bad", &dmo_a, NULL, 0, 0, NULL, 0, NULL), E_POINTER);
     CHECK_HR(fn_reg(L"bad", &dmo_a, &guid_null, 0, 0, NULL, 0, NULL), E_INVALIDARG);

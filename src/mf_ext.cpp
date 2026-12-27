@@ -3283,6 +3283,11 @@ TT_GUID(IID_IMFSignedLibrary_mfx, 0x4a724aa9, 0xadda, 0x48b4, 0xa3, 0xc8, 0x91, 
 TT_GUID(IID_IMFSystemId_mfx,  0xfff4af3a, 0x1fc1, 0x4ef9, 0xa2, 0x9b, 0xd2, 0x6c, 0x49, 0xe2, 0xf3, 0x1a);
 TT_GUID(IID_IWICBitmapSource_mfx, 0x00000120, 0xa8f2, 0x4877, 0xba, 0x0a, 0xfd, 0x2b, 0x66, 0x45, 0xfb, 0x94);
 TT_GUID(IID_IWICBitmap_mfx,   0x00000121, 0xa8f2, 0x4877, 0xba, 0x0a, 0xfd, 0x2b, 0x66, 0x45, 0xfb, 0x94);
+TT_GUID(IID_IWICImagingFactory_mfx,  0xec5ec8a9, 0xc395, 0x4314, 0x9c, 0x77, 0x54, 0xd7, 0xa9, 0x35, 0xff, 0x70);
+TT_GUID(IID_IWICImagingFactory2_mfx, 0x7b816b45, 0x1996, 0x4476, 0xb1, 0x32, 0xde, 0x9e, 0x24, 0x7c, 0x8a, 0xf0);
+TT_GUID(IID_ID3D11Texture2D_mfx,     0x6f15aaf2, 0xd208, 0x4e89, 0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c);
+TT_GUID(IID_IDXGISurface_mfx,        0xcafcb56c, 0x6ac3, 0x4889, 0xbf, 0x47, 0x9e, 0x23, 0xbb, 0xd2, 0x60, 0xec);
+TT_GUID(IID_IMFDXGIBuffer_mfx,       0xe7174cfa, 0x1c9e, 0x48b1, 0x88, 0x66, 0x62, 0x62, 0x26, 0xbf, 0xc2, 0x58);
 TT_GUID(WICPixelFormat32bppBGRA_mfx,  0x6fddc324, 0x4e03, 0x4bfe, 0xb1, 0x85, 0x3d, 0x77, 0x76, 0x8d, 0xc9, 0x0f);
 TT_GUID(WICPixelFormat32bppBGR_mfx,   0x6fddc324, 0x4e03, 0x4bfe, 0xb1, 0x85, 0x3d, 0x77, 0x76, 0x8d, 0xc9, 0x0e);
 TT_GUID(WICPixelFormat32bppPBGRA_mfx, 0x6fddc324, 0x4e03, 0x4bfe, 0xb1, 0x85, 0x3d, 0x77, 0x76, 0x8d, 0xc9, 0x10);
@@ -3321,6 +3326,30 @@ struct IWICBitmapSource_mfx : tt::IUnknown {
     virtual HRESULT WINAPI GetResolution(double *dpiX, double *dpiY) = 0;
     virtual HRESULT WINAPI CopyPalette(tt::IUnknown *pal) = 0;
     virtual HRESULT WINAPI CopyPixels(const void *rc, UINT stride, UINT cb, BYTE *buf) = 0;
+};
+
+struct D3D11_TEXTURE2D_DESC_mfx {
+    UINT Width, Height, MipLevels, ArraySize, Format;
+    UINT SampleCount, SampleQuality;
+    UINT Usage, BindFlags, CPUAccessFlags, MiscFlags;
+};
+
+struct ID3D11Texture2D_mfx : tt::IUnknown {
+    virtual void WINAPI GetDevice(void **ppDevice) = 0;
+    virtual HRESULT WINAPI GetPrivateData(const GUID &guid, UINT *pDataSize, void *pData) = 0;
+    virtual HRESULT WINAPI SetPrivateData(const GUID &guid, UINT DataSize, const void *pData) = 0;
+    virtual HRESULT WINAPI SetPrivateDataInterface(const GUID &guid, const tt::IUnknown *pData) = 0;
+    virtual void WINAPI GetType(UINT *pResourceDimension) = 0;
+    virtual void WINAPI SetEvictionPriority(UINT EvictionPriority) = 0;
+    virtual UINT WINAPI GetEvictionPriority() = 0;
+    virtual void WINAPI GetDesc(D3D11_TEXTURE2D_DESC_mfx *pDesc) = 0;
+};
+
+struct IMFDXGIBuffer_mfx : tt::IUnknown {
+    virtual HRESULT WINAPI GetResource(const GUID &riid, void **ppvObject) = 0;
+    virtual HRESULT WINAPI GetSubresourceIndex(UINT *puSubresource) = 0;
+    virtual HRESULT WINAPI GetUnknown(const GUID &guid, const GUID &riid, void **ppvObject) = 0;
+    virtual HRESULT WINAPI SetUnknown(const GUID &guid, tt::IUnknown *pUnkData) = 0;
 };
 
 } /* namespace tt_mfx_iface */
@@ -4462,8 +4491,455 @@ static WINAPI HRESULT tt_MFCreateWICBitmapBuffer(const GUID *riid, void *bmp, vo
     return S_OK;
 }
 
+class WicDecoderProxyObj final : public Attributes<WicDecoderProxyObj, IMFAttributes_> {
+    GuestObjRef<tt::IUnknown> *fac_;
+public:
+    explicit WicDecoderProxyObj(GuestObjRef<tt::IUnknown> *f) : fac_(f) {}
+    ~WicDecoderProxyObj() { if (fac_) fac_->drop(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof *piid)) return E_INVALIDARG;
+        if (*piid == tt_mfx_iface::IID_IWICImagingFactory_mfx || *piid == tt_mfx_iface::IID_IWICImagingFactory2_mfx) {
+            if (!fac_) return E_NOINTERFACE;
+            tt::CallRefs refs;
+            fac_->grab();
+            refs.hold(fac_, [](void *q) { static_cast<GuestObjRef<tt::IUnknown> *>(q)->drop(); });
+            HRESULT hr;
+            { tt::AppCall app; hr = fac_->ptr->QueryInterface(StackGuid(*piid), out); }
+            return hr;
+        }
+        return qi(*piid, out, { &IID_IMFAttributes });
+    }
+};
+
+class StagingSurfaceWrapperObj final : public tt::Com<StagingSurfaceWrapperObj, IMFMediaBuffer_> {
+    struct TwoD final : tt_mfx_iface::IMF2DBuffer_mfx {
+        StagingSurfaceWrapperObj *o;
+        explicit TwoD(StagingSurfaceWrapperObj *owner) : o(owner) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return o->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return o->AddRef(); }
+        ULONG WINAPI Release() override { return o->Release(); }
+        HRESULT WINAPI Lock2D(BYTE **scan0, LONG *pitch) override { return o->lock_2d(scan0, pitch); }
+        HRESULT WINAPI Unlock2D() override { return o->Unlock(); }
+        HRESULT WINAPI GetScanline0AndPitch(BYTE **scan0, LONG *pitch) override { return o->lock_2d(scan0, pitch); }
+        HRESULT WINAPI IsContiguousFormat(BOOL *c) override { if (!c || !tt_mem_writable(c, sizeof *c)) return E_POINTER; *c = TRUE; return S_OK; }
+        HRESULT WINAPI GetContiguousLength(DWORD *len) override { return o->GetMaxLength(len); }
+        HRESULT WINAPI ContiguousCopyTo(BYTE *dst, DWORD len) override
+        {
+            if (!dst) return E_POINTER;
+            if (len < o->max_len_) return E_INVALIDARG;
+            if (o->max_len_ && !tt_mem_writable(dst, o->max_len_)) return E_POINTER;
+            BYTE *m = nullptr;
+            {
+                tt::ScopedLock l(o->lock_);
+                if (!o->ensure_buf_locked()) return E_OUTOFMEMORY;
+                m = o->mem_;
+            }
+            if (o->max_len_ && m) memcpy(dst, m, o->max_len_);
+            return S_OK;
+        }
+        HRESULT WINAPI ContiguousCopyFrom(const BYTE *src, DWORD len) override
+        {
+            if (!src) return E_POINTER;
+            DWORD n = std::min(len, o->max_len_);
+            if (n && !tt_mem_readable(src, n)) return E_POINTER;
+            BYTE *m = nullptr;
+            {
+                tt::ScopedLock l(o->lock_);
+                if (!o->ensure_buf_locked()) return E_OUTOFMEMORY;
+                m = o->mem_;
+            }
+            if (n && m) memcpy(m, src, n);
+            {
+                tt::ScopedLock l(o->lock_);
+                o->cur_len_ = n;
+            }
+            return S_OK;
+        }
+    };
+    struct Dxgi final : tt_mfx_iface::IMFDXGIBuffer_mfx {
+        StagingSurfaceWrapperObj *o;
+        explicit Dxgi(StagingSurfaceWrapperObj *owner) : o(owner) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return o->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return o->AddRef(); }
+        ULONG WINAPI Release() override { return o->Release(); }
+        HRESULT WINAPI GetResource(const GUID &riid, void **ppv) override
+        {
+            if (!ppv || !tt_mem_writable(ppv, sizeof *ppv)) return E_POINTER;
+            *ppv = nullptr;
+            const GUID *piid = tt_refiid_ptr(riid);
+            if (!piid || !tt_mem_readable(piid, sizeof *piid)) return E_INVALIDARG;
+            if (!o->res_) return E_NOINTERFACE;
+            tt::CallRefs refs;
+            o->res_->grab();
+            refs.hold(o->res_, [](void *q) { static_cast<GuestObjRef<tt::IUnknown> *>(q)->drop(); });
+            HRESULT hr;
+            { tt::AppCall app; hr = o->res_->ptr->QueryInterface(StackGuid(*piid), ppv); }
+            return hr;
+        }
+        HRESULT WINAPI GetSubresourceIndex(UINT *idx) override
+        {
+            if (!idx || !tt_mem_writable(idx, sizeof *idx)) return E_POINTER;
+            *idx = 0;
+            return S_OK;
+        }
+        HRESULT WINAPI GetUnknown(const GUID &guid, const GUID &riid, void **ppv) override
+        {
+            if (!ppv || !tt_mem_writable(ppv, sizeof *ppv)) return E_POINTER;
+            *ppv = nullptr;
+            const GUID *pg = tt_refiid_ptr(guid), *pr = tt_refiid_ptr(riid);
+            if (!pg || !pr || !tt_mem_readable(pg, sizeof *pg) || !tt_mem_readable(pr, sizeof *pr)) return E_INVALIDARG;
+            GUID g, r;
+            memcpy(&g, pg, sizeof g);
+            memcpy(&r, pr, sizeof r);
+            GuestObjRef<tt::IUnknown> *found = nullptr;
+            {
+                tt::ScopedLock l(o->lock_);
+                for (auto &kv : o->unk_map_) {
+                    if (kv.first == g) { found = kv.second; found->grab(); break; }
+                }
+            }
+            if (!found) return MF_E_NOT_FOUND;
+            tt::CallRefs refs;
+            refs.hold(found, [](void *q) { static_cast<GuestObjRef<tt::IUnknown> *>(q)->drop(); });
+            HRESULT hr;
+            { tt::AppCall app; hr = found->ptr->QueryInterface(StackGuid(r), ppv); }
+            return hr;
+        }
+        HRESULT WINAPI SetUnknown(const GUID &guid, tt::IUnknown *u) override
+        {
+            const GUID *pg = tt_refiid_ptr(guid);
+            if (!pg || !tt_mem_readable(pg, sizeof *pg)) return E_INVALIDARG;
+            GUID g;
+            memcpy(&g, pg, sizeof g);
+            GuestObjRef<tt::IUnknown> *nr = nullptr;
+            if (u) {
+                if (!tt_probe_com_iface(u, 3, true)) return E_INVALIDARG;
+                { tt::AppCall app; u->AddRef(); }
+                nr = new (std::nothrow) GuestObjRef<tt::IUnknown>(u);
+                if (!nr) { tt::com_release_safe(u); return E_OUTOFMEMORY; }
+            }
+            GuestObjRef<tt::IUnknown> *old = nullptr;
+            {
+                tt::ScopedLock l(o->lock_);
+                for (auto it = o->unk_map_.begin(); it != o->unk_map_.end(); ++it) {
+                    if (it->first == g) {
+                        old = it->second;
+                        if (nr) it->second = nr; else o->unk_map_.erase(it);
+                        nr = nullptr;
+                        break;
+                    }
+                }
+                if (nr) o->unk_map_.push_back({ g, nr });
+            }
+            if (old) old->drop();
+            return S_OK;
+        }
+    };
+    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
+    GuestObjRef<tt::IUnknown> *res_;
+    DWORD stride_, height_, max_len_, cur_len_ = 0;
+    BYTE *mem_ = nullptr;
+    std::vector<std::pair<GUID, GuestObjRef<tt::IUnknown> *>> unk_map_;
+    TwoD twod_{ this };
+    Dxgi dxgi_{ this };
+    bool ensure_buf_locked()
+    {
+        if (mem_ || !max_len_) return true;
+        if (!tt::can_alloc_hw(max_len_)) return false;
+        mem_ = (BYTE *)calloc(1, max_len_);
+        return mem_ != nullptr;
+    }
+public:
+    StagingSurfaceWrapperObj(GuestObjRef<tt::IUnknown> *res, DWORD stride, DWORD height, DWORD max_len)
+        : res_(res), stride_(stride), height_(height), max_len_(max_len) {}
+    ~StagingSurfaceWrapperObj()
+    {
+        for (auto &kv : unk_map_) kv.second->drop();
+        if (res_) res_->drop();
+        free(mem_);
+        pthread_mutex_destroy(&lock_);
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof *piid)) return E_INVALIDARG;
+        if (*piid == tt_mfx_iface::IID_IMF2DBuffer_mfx) { AddRef(); *out = &twod_; return S_OK; }
+        if (*piid == tt_mfx_iface::IID_IMFDXGIBuffer_mfx) { AddRef(); *out = &dxgi_; return S_OK; }
+        return qi(*piid, out, { &IID_IMFMediaBuffer });
+    }
+    HRESULT lock_2d(BYTE **scan0, LONG *pitch)
+    {
+        if (!scan0 || !pitch || !tt_mem_writable(scan0, sizeof *scan0) || !tt_mem_writable(pitch, sizeof *pitch)) return E_POINTER;
+        BYTE *m = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            if (!ensure_buf_locked()) return E_OUTOFMEMORY;
+            m = mem_;
+        }
+        *scan0 = m;
+        *pitch = (LONG)stride_;
+        return S_OK;
+    }
+    HRESULT WINAPI Lock(BYTE **buf, DWORD *max_len, DWORD *cur_len) override
+    {
+        if (!buf || !tt_mem_writable(buf, sizeof *buf)) return E_POINTER;
+        if (max_len && !tt_mem_writable(max_len, sizeof *max_len)) return E_POINTER;
+        if (cur_len && !tt_mem_writable(cur_len, sizeof *cur_len)) return E_POINTER;
+        BYTE *m = nullptr;
+        DWORD cl = 0;
+        {
+            tt::ScopedLock l(lock_);
+            if (!ensure_buf_locked()) return E_OUTOFMEMORY;
+            m = mem_;
+            cl = cur_len_;
+        }
+        *buf = m;
+        if (max_len) *max_len = max_len_;
+        if (cur_len) *cur_len = cl;
+        return S_OK;
+    }
+    HRESULT WINAPI Unlock() override { return S_OK; }
+    HRESULT WINAPI GetCurrentLength(DWORD *n) override
+    {
+        if (!n || !tt_mem_writable(n, sizeof *n)) return E_POINTER;
+        DWORD cl = 0;
+        {
+            tt::ScopedLock l(lock_);
+            cl = cur_len_;
+        }
+        *n = cl;
+        return S_OK;
+    }
+    HRESULT WINAPI SetCurrentLength(DWORD n) override
+    {
+        if (n > max_len_) return E_INVALIDARG;
+        tt::ScopedLock l(lock_);
+        cur_len_ = n;
+        return S_OK;
+    }
+    HRESULT WINAPI GetMaxLength(DWORD *n) override
+    {
+        if (!n || !tt_mem_writable(n, sizeof *n)) return E_POINTER;
+        *n = max_len_;
+        return S_OK;
+    }
+};
+
+class SocketByteStream final : public tt::Com<SocketByteStream, IMFByteStream_> {
+    struct IoRes final : tt::LiveCom<IoRes, tt::IUnknown> {
+        ULONG transferred = 0;
+        explicit IoRes(ULONG n) : transferred(n) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, {}); }
+    };
+    struct ProxyTearOff final : IMFNetProxyLocator_ {
+        SocketByteStream *o;
+        explicit ProxyTearOff(SocketByteStream *owner) : o(owner) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return o->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return o->AddRef(); }
+        ULONG WINAPI Release() override { return o->Release(); }
+        HRESULT WINAPI FindFirstProxy(const WCHAR *h, const WCHAR *u, BOOL r) override { ProxyLocator *p = o->ensure_proxy(); return p ? p->FindFirstProxy(h, u, r) : E_OUTOFMEMORY; }
+        HRESULT WINAPI FindNextProxy() override { ProxyLocator *p = o->ensure_proxy(); return p ? p->FindNextProxy() : E_OUTOFMEMORY; }
+        HRESULT WINAPI RegisterProxyResult(HRESULT hr) override { ProxyLocator *p = o->ensure_proxy(); return p ? p->RegisterProxyResult(hr) : E_OUTOFMEMORY; }
+        HRESULT WINAPI GetCurrentProxy(WCHAR *b, DWORD *c) override { ProxyLocator *p = o->ensure_proxy(); return p ? p->GetCurrentProxy(b, c) : E_OUTOFMEMORY; }
+        HRESULT WINAPI Clone(IMFNetProxyLocator_ **out) override { ProxyLocator *p = o->ensure_proxy(); return p ? p->Clone(out) : E_OUTOFMEMORY; }
+    };
+    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
+    SOCKET_mfx sock_;
+    bool owns_sock_;
+    bool closed_ = false;
+    bool eof_ = false;
+    ProxyLocator *proxy_ = nullptr;
+    ProxyTearOff proxy_iface_{ this };
+    ProxyLocator *ensure_proxy()
+    {
+        tt::ScopedLock l(lock_);
+        if (!proxy_) proxy_ = new (std::nothrow) ProxyLocator(u"");
+        return proxy_;
+    }
+public:
+    SocketByteStream(SOCKET_mfx s, bool owns) : sock_(s), owns_sock_(owns) {}
+    ~SocketByteStream()
+    {
+        if (owns_sock_ && !closed_ && sock_ != INVALID_SOCKET_) ws2().closesocket(sock_);
+        if (proxy_) proxy_->Release();
+        pthread_mutex_destroy(&lock_);
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof *piid)) return E_INVALIDARG;
+        if (*piid == IID_IMFNetProxyLocator) {
+            if (!ensure_proxy()) return E_OUTOFMEMORY;
+            AddRef();
+            *out = static_cast<IMFNetProxyLocator_ *>(&proxy_iface_);
+            return S_OK;
+        }
+        return qi(*piid, out, { &IID_IMFByteStream });
+    }
+    HRESULT WINAPI GetCapabilities(DWORD *caps) override
+    {
+        if (!caps || !tt_mem_writable(caps, sizeof *caps)) return E_POINTER;
+        *caps = 1u /* READABLE */ | 2u /* WRITABLE */ | 0x20u /* IS_REMOTE */;
+        return S_OK;
+    }
+    HRESULT WINAPI GetLength(QWORD *len) override { if (!len || !tt_mem_writable(len, sizeof *len)) return E_POINTER; *len = 0; return E_NOTIMPL; }
+    HRESULT WINAPI SetLength(QWORD) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetCurrentPosition(QWORD *pos) override { if (!pos || !tt_mem_writable(pos, sizeof *pos)) return E_POINTER; *pos = 0; return E_NOTIMPL; }
+    HRESULT WINAPI SetCurrentPosition(QWORD) override { return E_NOTIMPL; }
+    HRESULT WINAPI IsEndOfStream(BOOL *eos) override
+    {
+        if (!eos || !tt_mem_writable(eos, sizeof *eos)) return E_POINTER;
+        tt::ScopedLock l(lock_);
+        *eos = (closed_ || eof_) ? TRUE : FALSE;
+        return S_OK;
+    }
+    HRESULT WINAPI Read(BYTE *buf, ULONG n, ULONG *got) override
+    {
+        if (got && !tt_mem_writable(got, sizeof *got)) return E_POINTER;
+        if (got) *got = 0;
+        if (n && (!buf || !tt_mem_writable(buf, n))) return E_POINTER;
+        SOCKET_mfx s;
+        {
+            tt::ScopedLock l(lock_);
+            if (closed_) return MF_E_SHUTDOWN;
+            s = sock_;
+        }
+        if (!n) return S_OK;
+        auto fn_recv = (int (WINAPI *)(SOCKET_mfx, char *, int, int))tt_mfx_fn("ws2_32", "recv");
+        if (!fn_recv) return E_FAIL;
+        int want = n > 0x7FFFFFFFu ? 0x7FFFFFFF : (int)n;
+        int r = fn_recv(s, (char *)buf, want, 0);
+        if (r < 0) return wsa_error();
+        if (r == 0) { tt::ScopedLock l(lock_); eof_ = true; }
+        if (got) *got = (ULONG)r;
+        return S_OK;
+    }
+    HRESULT WINAPI BeginRead(BYTE *buf, ULONG n, IMFAsyncCallback_ *cb, tt::IUnknown *state) override
+    {
+        if (!cb) return E_POINTER;
+        ULONG got = 0;
+        HRESULT hr = Read(buf, n, &got);
+        auto *io = new (std::nothrow) IoRes(got);
+        if (!io) return E_OUTOFMEMORY;
+        IMFAsyncResult_ *res = nullptr;
+        HRESULT rhr = tt_mf_create_async_result(io, cb, state, &res);
+        io->Release();
+        if (rhr < 0) return rhr;
+        res->SetStatus(hr);
+        tt_mf_invoke(res);
+        res->Release();
+        return S_OK;
+    }
+    HRESULT WINAPI EndRead(IMFAsyncResult_ *r, ULONG *got) override
+    {
+        if (!r || !got || !tt_mem_writable(got, sizeof *got)) return E_POINTER;
+        *got = 0;
+        if (!tt_probe_com_iface(r, 8, true)) return E_INVALIDARG;
+        HRESULT hr;
+        { tt::AppCall app; hr = r->GetStatus(); }
+        if (hr < 0) return hr;
+        tt::IUnknown *u = nullptr;
+        HRESULT ghr;
+        { tt::AppCall app; ghr = r->GetObject(&u); }
+        if (ghr >= 0 && u) {
+            auto io = IoRes::acquire(u);
+            tt::com_release_safe(u);
+            if (io) *got = io->transferred;
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI Write(const BYTE *buf, ULONG n, ULONG *wr) override
+    {
+        if (wr && !tt_mem_writable(wr, sizeof *wr)) return E_POINTER;
+        if (wr) *wr = 0;
+        if (n && (!buf || !tt_mem_readable(buf, n))) return E_POINTER;
+        SOCKET_mfx s;
+        {
+            tt::ScopedLock l(lock_);
+            if (closed_) return MF_E_SHUTDOWN;
+            s = sock_;
+        }
+        if (!n) return S_OK;
+        auto fn_send = (int (WINAPI *)(SOCKET_mfx, const char *, int, int))tt_mfx_fn("ws2_32", "send");
+        if (!fn_send) return E_FAIL;
+        int want = n > 0x7FFFFFFFu ? 0x7FFFFFFF : (int)n;
+        int r = fn_send(s, (const char *)buf, want, 0);
+        if (r < 0) return wsa_error();
+        if (wr) *wr = (ULONG)r;
+        return S_OK;
+    }
+    HRESULT WINAPI BeginWrite(const BYTE *buf, ULONG n, IMFAsyncCallback_ *cb, tt::IUnknown *state) override
+    {
+        if (!cb) return E_POINTER;
+        ULONG wr = 0;
+        HRESULT hr = Write(buf, n, &wr);
+        auto *io = new (std::nothrow) IoRes(wr);
+        if (!io) return E_OUTOFMEMORY;
+        IMFAsyncResult_ *res = nullptr;
+        HRESULT rhr = tt_mf_create_async_result(io, cb, state, &res);
+        io->Release();
+        if (rhr < 0) return rhr;
+        res->SetStatus(hr);
+        tt_mf_invoke(res);
+        res->Release();
+        return S_OK;
+    }
+    HRESULT WINAPI EndWrite(IMFAsyncResult_ *r, ULONG *wr) override { return EndRead(r, wr); }
+    HRESULT WINAPI Seek(int, LONGLONG, DWORD, QWORD *pos) override
+    {
+        if (pos && tt_mem_writable(pos, sizeof *pos)) *pos = 0;
+        return E_NOTIMPL;
+    }
+    HRESULT WINAPI Flush() override { return S_OK; }
+    HRESULT WINAPI Close() override
+    {
+        SOCKET_mfx to_close = INVALID_SOCKET_;
+        {
+            tt::ScopedLock l(lock_);
+            if (closed_) return S_OK;
+            closed_ = true;
+            if (owns_sock_) { to_close = sock_; sock_ = INVALID_SOCKET_; }
+        }
+        if (to_close != INVALID_SOCKET_) ws2().closesocket(to_close);
+        return S_OK;
+    }
+};
+
 static WINAPI HRESULT tt_MFCreateWICDecoderProxy(void *a1, void *a2, void *a3, void *a4, void *a5, void **out)
-{ (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER; *out = nullptr; return E_NOTIMPL; }
+{
+    (void)a2; (void)a3; (void)a4; (void)a5;
+    if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
+    *out = nullptr;
+    tt::IUnknown *fac = nullptr;
+    if (a1) {
+        auto *u = static_cast<tt::IUnknown *>(a1);
+        if (tt_probe_com_iface(u, 3, true)) {
+            HRESULT qhr;
+            { tt::AppCall app; qhr = u->QueryInterface(StackGuid(tt_mfx_iface::IID_IWICImagingFactory_mfx), (void **)&fac); }
+            if (qhr < 0) fac = nullptr;
+        }
+    }
+    if (!fac) {
+        auto wic_create = (HRESULT (WINAPI *)(UINT, void **))tt_mfx_fn("windowscodecs", "WICCreateImagingFactory_Proxy");
+        if (!wic_create) return E_NOTIMPL;
+        HRESULT hr = wic_create(0x236u /* WINCODEC_SDK_VERSION2 */, (void **)&fac);
+        if (hr < 0 || !fac) return hr < 0 ? hr : E_FAIL;
+    }
+    auto *ref = new (std::nothrow) GuestObjRef<tt::IUnknown>(fac);
+    if (!ref) { tt::com_release_safe(fac); return E_OUTOFMEMORY; }
+    auto *proxy = new (std::nothrow) WicDecoderProxyObj(ref);
+    if (!proxy) { ref->drop(); return E_OUTOFMEMORY; }
+    if (!tt_poke(out, static_cast<void *>(proxy))) { proxy->Release(); return E_POINTER; }
+    return S_OK;
+}
 
 static WINAPI HRESULT tt_MFCreateMuxStreamAttributes(void *a1, void **out)
 {
@@ -4789,7 +5265,45 @@ static WINAPI HRESULT tt_MFCreateSecureBufferAllocator(void **out)
     return fn ? fn(&tt_mfx_iface::IID_IMFVideoSampleAllocatorEx_mfx, out) : E_NOTIMPL;
 }
 static WINAPI HRESULT tt_MFCreateStagingSurfaceWrapper(void *a1, void *a2, void **out)
-{ (void)a1; (void)a2; if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER; *out = nullptr; return E_NOTIMPL; }
+{
+    (void)a2;
+    if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
+    *out = nullptr;
+    if (!a1) return E_INVALIDARG;
+    auto *unk = static_cast<tt::IUnknown *>(a1);
+    if (!tt_probe_com_iface(unk, 3, true)) return E_INVALIDARG;
+    tt_mfx_iface::ID3D11Texture2D_mfx *tex = nullptr;
+    HRESULT hr;
+    { tt::AppCall app; hr = unk->QueryInterface(StackGuid(tt_mfx_iface::IID_ID3D11Texture2D_mfx), (void **)&tex); }
+    tt::IUnknown *held = tex;
+    DWORD stride = 0, height = 1, max_len = 0;
+    if (hr >= 0 && tex) {
+        if (tt_probe_com_iface(tex, 11, true)) {
+            tt_mfx_iface::D3D11_TEXTURE2D_DESC_mfx desc{};
+            { tt::AppCall app; tex->GetDesc(&desc); }
+            DWORD bpp = 4;
+            if (desc.Format == 61 /* R8_UNORM */ || desc.Format == 65 /* A8_UNORM */) bpp = 1;
+            else if (desc.Format == 85 /* B5G6R5 */ || desc.Format == 86 /* B5G5R5A1 */ || desc.Format == 49 /* R8G8 */) bpp = 2;
+            uint64_t s64 = 0, tot64 = 0;
+            if (desc.Width > 0 && desc.Height > 0 &&
+                tt::checked_mul<uint64_t>(desc.Width, bpp, &s64) && s64 <= 0x7FFFFFFFu &&
+                tt::checked_mul<uint64_t>(s64, desc.Height, &tot64) && tot64 <= 0x7FFFFFFFu) {
+                stride = (DWORD)s64;
+                height = desc.Height;
+                max_len = (DWORD)tot64;
+            }
+        }
+    } else {
+        { tt::AppCall app; hr = unk->QueryInterface(StackGuid(tt_mfx_iface::IID_IDXGISurface_mfx), (void **)&held); }
+        if (hr < 0 || !held) return hr < 0 ? hr : E_NOINTERFACE;
+    }
+    auto *ref = new (std::nothrow) GuestObjRef<tt::IUnknown>(held);
+    if (!ref) { tt::com_release_safe(held); return E_OUTOFMEMORY; }
+    auto *wrap = new (std::nothrow) StagingSurfaceWrapperObj(ref, stride, height, max_len);
+    if (!wrap) { ref->drop(); return E_OUTOFMEMORY; }
+    if (!tt_poke(out, static_cast<void *>(static_cast<IMFMediaBuffer_ *>(wrap)))) { wrap->Release(); return E_POINTER; }
+    return S_OK;
+}
 static WINAPI HRESULT tt_MFCreateTelemetrySession(void *a1, void *a2, void *a3, void *a4, void *a5, void *a6, void *a7, void *a8, void **out)
 {
     (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7; (void)a8;
@@ -4800,7 +5314,37 @@ static WINAPI HRESULT tt_MFCreateTelemetrySession(void *a1, void *a2, void *a3, 
 static WINAPI HRESULT tt_MFCreateVideoDecryptorContext(const GUID *sys_id, void *dev, const void *cfg, void **out)
 { (void)sys_id; (void)dev; (void)cfg; if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER; *out = nullptr; return E_NOTIMPL; }
 static WINAPI HRESULT tt_MFWrapSocket(void *a1, void *a2, void *a3, void *a4, void *a5, void *a6, void **out)
-{ (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER; *out = nullptr; return E_NOTIMPL; }
+{
+    (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
+    if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
+    *out = nullptr;
+    SOCKET_mfx orig = (SOCKET_mfx)(uintptr_t)a1;
+    if (orig == INVALID_SOCKET_ || orig == 0) return E_INVALIDARG;
+    const Ws2 &ws = ws2();
+    if (!ws.ok) return E_FAIL;
+    auto fn_gso = (int (WINAPI *)(SOCKET_mfx, int, int, char *, int *))tt_mfx_fn("ws2_32", "getsockopt");
+    if (fn_gso) {
+        int stype = 0, slen = sizeof(stype);
+        if (fn_gso(orig, 0xFFFF /* SOL_SOCKET */, 0x1008 /* SO_TYPE */, (char *)&stype, &slen) != 0)
+            return E_INVALIDARG;
+    }
+    /* Duplicate the socket handle when possible so Close()/Release() never double-close caller's SOCKET */
+    SOCKET_mfx wrapped = orig;
+    bool owns = false;
+    auto fn_dup = (int (WINAPI *)(SOCKET_mfx, DWORD, void *))tt_mfx_fn("ws2_32", "WSADuplicateSocketW");
+    auto fn_pid = (DWORD (WINAPI *)(void))tt_mfx_fn("kernel32", "GetCurrentProcessId");
+    if (fn_dup && fn_pid) {
+        BYTE pi[628] = {}; /* sizeof(WSAPROTOCOL_INFOW) */
+        if (fn_dup(orig, fn_pid(), pi) == 0) {
+            SOCKET_mfx ds = ws.WSASocketW(-1 /* FROM_PROTOCOL_INFO */, -1, -1, pi, 0, 1 /* WSA_FLAG_OVERLAPPED */);
+            if (ds != INVALID_SOCKET_) { wrapped = ds; owns = true; }
+        }
+    }
+    auto *sbs = new (std::nothrow) SocketByteStream(wrapped, owns);
+    if (!sbs) { if (owns) ws.closesocket(wrapped); return E_OUTOFMEMORY; }
+    if (!tt_poke(out, static_cast<void *>(static_cast<IMFByteStream_ *>(sbs)))) { sbs->Release(); return E_POINTER; }
+    return S_OK;
+}
 
 /* ================================================================== exports */
 

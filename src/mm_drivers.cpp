@@ -18,7 +18,9 @@
 #include "titania.h"
 #include "com.h"
 #include "util/code_ptr.h"
+#include "util/com_box.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/mpeg_audio.h"
 #include "acm.h"
 #ifdef TT_HAVE_FFMPEG
@@ -2156,8 +2158,76 @@ static LRESULT mci_audio_driver_proc(MciAudioKind kind, DWORD_PTR dwDriverId, HA
 /* ================================================================== dmusic32.dll */
 
 /* IID_IDirectMusicPort {08f2d8c9-37c2-11d2-b9f9-0000f875ac12} */
-static const GUID IID_IDirectMusicPort_ = { 0x08f2d8c9, 0x37c2, 0x11d2, { 0xb9, 0xf9, 0x00, 0x00, 0xf8, 0x75, 0xac, 0x12 } };
-static const GUID IID_IUnknown_         = { 0x00000000, 0x0000, 0x0000, { 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+static const GUID IID_IDirectMusicPort_               = { 0x08f2d8c9, 0x37c2, 0x11d2, { 0xb9, 0xf9, 0x00, 0x00, 0xf8, 0x75, 0xac, 0x12 } };
+static const GUID IID_IDirectMusicDownloadedInst_     = { 0xd2ac287e, 0xb39b, 0x11d1, { 0x87, 0x04, 0x00, 0x60, 0x08, 0x93, 0xb1, 0xbd } };
+static const GUID IID_IReferenceClock_                = { 0x56a86897, 0x0ad4, 0x11ce, { 0xb0, 0x3a, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70 } };
+static const GUID IID_IUnknown_                       = { 0x00000000, 0x0000, 0x0000, { 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+static constexpr HRESULT DMUS_E_NOT_DOWNLOADED_TO_PORT_ = (HRESULT)0x88781131u;
+static constexpr HRESULT DMUS_E_INSUFFICIENTBUFFER_     = (HRESULT)0x88781148u;
+
+struct EmulatedDownloadedInst {
+    const void *const *vtbl;
+    std::atomic<LONG> ref{ 1 };
+};
+static HRESULT WINAPI dmdown_QI(EmulatedDownloadedInst *self, const GUID *riid, void **ppv)
+{
+    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
+    *ppv = nullptr;
+    if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
+    if (!memcmp(riid, &IID_IUnknown_, sizeof(GUID)) || !memcmp(riid, &IID_IDirectMusicDownloadedInst_, sizeof(GUID))) {
+        self->ref.fetch_add(1, std::memory_order_relaxed);
+        *ppv = self;
+        return S_OK;
+    }
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI dmdown_AddRef(EmulatedDownloadedInst *self) { return (ULONG)self->ref.fetch_add(1, std::memory_order_relaxed) + 1; }
+static ULONG WINAPI dmdown_Release(EmulatedDownloadedInst *self)
+{
+    LONG r = self->ref.fetch_sub(1, std::memory_order_acq_rel) - 1;
+    if (r == 0) delete self;
+    return (ULONG)r;
+}
+static const void *const k_dmdown_vtbl[] = {
+    (const void *)dmdown_QI, (const void *)dmdown_AddRef, (const void *)dmdown_Release,
+};
+
+struct EmulatedRefClock {
+    const void *const *vtbl;
+    std::atomic<LONG> ref{ 1 };
+};
+static HRESULT WINAPI dmclk_QI(EmulatedRefClock *self, const GUID *riid, void **ppv)
+{
+    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
+    *ppv = nullptr;
+    if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
+    if (!memcmp(riid, &IID_IUnknown_, sizeof(GUID)) || !memcmp(riid, &IID_IReferenceClock_, sizeof(GUID))) {
+        self->ref.fetch_add(1, std::memory_order_relaxed);
+        *ppv = self;
+        return S_OK;
+    }
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI dmclk_AddRef(EmulatedRefClock *self) { return (ULONG)self->ref.fetch_add(1, std::memory_order_relaxed) + 1; }
+static ULONG WINAPI dmclk_Release(EmulatedRefClock *self)
+{
+    LONG r = self->ref.fetch_sub(1, std::memory_order_acq_rel) - 1;
+    if (r == 0) delete self;
+    return (ULONG)r;
+}
+static HRESULT WINAPI dmclk_GetTime(EmulatedRefClock *, LONGLONG *pTime)
+{
+    if (!pTime || !tt_mem_writable(pTime, sizeof(LONGLONG))) return E_POINTER;
+    *pTime = (LONGLONG)tt_monotonic_100ns();
+    return S_OK;
+}
+static HRESULT WINAPI dmclk_AdviseTime(EmulatedRefClock *, LONGLONG, LONGLONG, HANDLE, DWORD_PTR *) { return E_NOTIMPL; }
+static HRESULT WINAPI dmclk_AdvisePeriodic(EmulatedRefClock *, LONGLONG, LONGLONG, HANDLE, DWORD_PTR *) { return E_NOTIMPL; }
+static HRESULT WINAPI dmclk_Unadvise(EmulatedRefClock *, DWORD_PTR) { return E_NOTIMPL; }
+static const void *const k_dmclk_vtbl[] = {
+    (const void *)dmclk_QI, (const void *)dmclk_AddRef, (const void *)dmclk_Release,
+    (const void *)dmclk_GetTime, (const void *)dmclk_AdviseTime, (const void *)dmclk_AdvisePeriodic, (const void *)dmclk_Unadvise,
+};
 
 struct DMUS_PORTCAPS_ {
     DWORD dwSize;
@@ -2174,6 +2244,11 @@ struct DMUS_PORTCAPS_ {
 };
 
 struct EmulatedDMusicPort {
+    struct DownloadedEntry {
+        void *inst_key;
+        EmulatedDownloadedInst *obj;
+        DWORD count;
+    };
     const void *const *vtbl;
     std::atomic<LONG> ref{ 1 };
     pthread_mutex_t mtx = PTHREAD_MUTEX_INITIALIZER;
@@ -2182,6 +2257,10 @@ struct EmulatedDMusicPort {
     BOOL   active = FALSE;
     DWORD  channel_groups = 1;
     WCHAR  desc[128] = {};
+    EmulatedRefClock *latency_clock = nullptr;
+    std::vector<DownloadedEntry> downloaded;
+    tt::IUnknown *dsound = nullptr;
+    tt::IUnknown *dsbuf = nullptr;
 
     ~EmulatedDMusicPort()
     {
@@ -2190,6 +2269,11 @@ struct EmulatedDMusicPort {
             if (close_fn) close_fn(hmo);
             hmo = nullptr;
         }
+        if (latency_clock) { dmclk_Release(latency_clock); latency_clock = nullptr; }
+        for (auto &e : downloaded) { if (e.obj) dmdown_Release(e.obj); }
+        downloaded.clear();
+        if (dsbuf) { tt::com_release_safe(dsbuf); dsbuf = nullptr; }
+        if (dsound) { tt::com_release_safe(dsound); dsound = nullptr; }
         pthread_mutex_destroy(&mtx);
     }
 };
@@ -2216,9 +2300,73 @@ static ULONG WINAPI dmport_Release(EmulatedDMusicPort *self)
 static HRESULT WINAPI dmport_PlayBuffer(EmulatedDMusicPort *self, void *pBuffer) { (void)self; return pBuffer ? S_OK : E_POINTER; }
 static HRESULT WINAPI dmport_SetReadNotificationHandle(EmulatedDMusicPort *, HANDLE) { return S_OK; }
 static HRESULT WINAPI dmport_Read(EmulatedDMusicPort *, void *) { return S_FALSE; }
-static HRESULT WINAPI dmport_DownloadInstrument(EmulatedDMusicPort *, void *, void **pp, void *, DWORD) { if (pp && tt_mem_writable(pp, sizeof(void *))) *pp = nullptr; return E_NOTIMPL; }
-static HRESULT WINAPI dmport_UnloadInstrument(EmulatedDMusicPort *, void *) { return E_NOTIMPL; }
-static HRESULT WINAPI dmport_GetLatencyClock(EmulatedDMusicPort *, void **pp) { if (pp && tt_mem_writable(pp, sizeof(void *))) *pp = nullptr; return E_NOTIMPL; }
+static HRESULT WINAPI dmport_DownloadInstrument(EmulatedDMusicPort *self, void *pInst, void **pp, void *pNoteRanges, DWORD dwNumNoteRanges)
+{
+    if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
+    *pp = nullptr;
+    if (!pInst || !tt_mem_readable(pInst, sizeof(void *))) return E_POINTER;
+    if (dwNumNoteRanges && (!pNoteRanges || !tt_mem_readable(pNoteRanges, sizeof(DWORD)))) return E_INVALIDARG;
+    EmulatedDownloadedInst *ret = nullptr;
+    {
+        tt::ScopedLock l(self->mtx);
+        for (auto &e : self->downloaded) {
+            if (e.inst_key == pInst) {
+                e.count++;
+                ret = e.obj;
+                dmdown_AddRef(ret);
+                break;
+            }
+        }
+        if (!ret) {
+            auto *di = new (std::nothrow) EmulatedDownloadedInst();
+            if (!di) return E_OUTOFMEMORY;
+            di->vtbl = k_dmdown_vtbl;
+            self->downloaded.push_back({ pInst, di, 1 });
+            dmdown_AddRef(di);
+            ret = di;
+        }
+    }
+    *pp = ret;
+    return S_OK;
+}
+static HRESULT WINAPI dmport_UnloadInstrument(EmulatedDMusicPort *self, void *pDown)
+{
+    if (!pDown || !tt_mem_readable(pDown, sizeof(void *))) return E_POINTER;
+    EmulatedDownloadedInst *drop = nullptr;
+    {
+        tt::ScopedLock l(self->mtx);
+        for (auto it = self->downloaded.begin(); it != self->downloaded.end(); ++it) {
+            if (it->obj == pDown) {
+                if (--it->count > 0) return S_FALSE;
+                drop = it->obj;
+                self->downloaded.erase(it);
+                break;
+            }
+        }
+    }
+    if (!drop) return DMUS_E_NOT_DOWNLOADED_TO_PORT_;
+    dmdown_Release(drop);
+    return S_OK;
+}
+static HRESULT WINAPI dmport_GetLatencyClock(EmulatedDMusicPort *self, void **pp)
+{
+    if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
+    *pp = nullptr;
+    EmulatedRefClock *clk = nullptr;
+    {
+        tt::ScopedLock l(self->mtx);
+        if (!self->latency_clock) {
+            auto *nc = new (std::nothrow) EmulatedRefClock();
+            if (!nc) return E_OUTOFMEMORY;
+            nc->vtbl = k_dmclk_vtbl;
+            self->latency_clock = nc;
+        }
+        clk = self->latency_clock;
+        dmclk_AddRef(clk);
+    }
+    *pp = clk;
+    return S_OK;
+}
 static HRESULT WINAPI dmport_GetRunningStats(EmulatedDMusicPort *, void *pStats)
 {
     if (!pStats || !tt_mem_readable(pStats, sizeof(DWORD))) return E_POINTER;
@@ -2303,12 +2451,51 @@ static HRESULT WINAPI dmport_GetChannelPriority(EmulatedDMusicPort *, DWORD, DWO
     *p = 0;
     return S_OK;
 }
-static HRESULT WINAPI dmport_SetDirectSound(EmulatedDMusicPort *, void *, void *) { return E_NOTIMPL; }
-static HRESULT WINAPI dmport_GetFormat(EmulatedDMusicPort *, void *, DWORD *pFmtSz, DWORD *pBufSz)
+static HRESULT WINAPI dmport_SetDirectSound(EmulatedDMusicPort *self, void *pDS, void *pDSBuf)
 {
-    if (pFmtSz && tt_mem_writable(pFmtSz, sizeof(DWORD))) *pFmtSz = 0;
-    if (pBufSz && tt_mem_writable(pBufSz, sizeof(DWORD))) *pBufSz = 0;
-    return E_NOTIMPL;
+    auto *ds = static_cast<tt::IUnknown *>(pDS);
+    auto *dsb = static_cast<tt::IUnknown *>(pDSBuf);
+    if (ds && !tt_probe_com_iface(ds, 3, true)) return E_POINTER;
+    if (dsb && !tt_probe_com_iface(dsb, 3, true)) return E_POINTER;
+    if (ds && !tt::com_addref_safe(ds)) return E_POINTER;
+    if (dsb && !tt::com_addref_safe(dsb)) { if (ds) tt::com_release_safe(ds); return E_POINTER; }
+    tt::IUnknown *old_ds = nullptr, *old_dsb = nullptr;
+    {
+        tt::ScopedLock l(self->mtx);
+        old_ds = self->dsound;
+        old_dsb = self->dsbuf;
+        self->dsound = ds;
+        self->dsbuf = dsb;
+    }
+    if (old_dsb) tt::com_release_safe(old_dsb);
+    if (old_ds) tt::com_release_safe(old_ds);
+    return S_OK;
+}
+static HRESULT WINAPI dmport_GetFormat(EmulatedDMusicPort *, void *pWF, DWORD *pFmtSz, DWORD *pBufSz)
+{
+    if (!pFmtSz || !tt_mem_writable(pFmtSz, sizeof(DWORD))) return E_POINTER;
+    if (pBufSz && !tt_mem_writable(pBufSz, sizeof(DWORD))) return E_POINTER;
+    static constexpr DWORD kFmtBytes = 18;
+    static constexpr DWORD kBufBytes = 22050u * 2u * 4u;
+    if (!pWF) {
+        *pFmtSz = kFmtBytes;
+        if (pBufSz) *pBufSz = kBufBytes;
+        return S_OK;
+    }
+    DWORD req = *pFmtSz;
+    if (req < kFmtBytes) {
+        *pFmtSz = kFmtBytes;
+        return DMUS_E_INSUFFICIENTBUFFER_;
+    }
+    if (!tt_mem_writable(pWF, kFmtBytes)) return E_POINTER;
+    struct __attribute__((packed)) { WORD wFormatTag, nChannels; DWORD nSamplesPerSec, nAvgBytesPerSec; WORD nBlockAlign, wBitsPerSample, cbSize; } wf = {
+        1 /* WAVE_FORMAT_PCM */, 2, 22050, 88200, 4, 16, 0
+    };
+    static_assert(sizeof(wf) == 18, "WAVEFORMATEX");
+    memcpy(pWF, &wf, sizeof(wf));
+    *pFmtSz = kFmtBytes;
+    if (pBufSz) *pBufSz = kBufBytes;
+    return S_OK;
 }
 
 static const void *const k_dmport_vtbl[] = {

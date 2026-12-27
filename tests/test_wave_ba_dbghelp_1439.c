@@ -85,14 +85,24 @@ static void test_self_modules_dual_arch(void)
     CHECK(pSymRefreshModuleList(self), "SymRefreshModuleList(self) failed: %lu", GetLastError());
     CHECK(pSymCleanup(self), "SymCleanup(self) failed: %lu", GetLastError());
 
-    /* Review finding 2a: SymLoadModuleExW on a fake handle with missing image must not clobber LastError to ERROR_INVALID_HANDLE */
+    /* Review finding 2a + Win11 26100 S143-RP-01: SymLoadModuleExW on a fake handle with missing image
+     * fails 0/ERROR_NO_MORE_FILES when non-deferred, and succeeds with base + LastError=0 under SYMOPT_DEFERRED_LOADS
+     * (never clobbering LastError to ERROR_INVALID_HANDLE). */
     HANDLE fake = (HANDLE)(ULONG_PTR)0x1234;
+    DWORD saved_opts = pSymGetOptions();
     CHECK(pSymInitialize(fake, NULL, FALSE), "SymInitialize(fake) failed: %lu", GetLastError());
+    SetLastError(0);
+    DWORD64 fbase0 = pSymLoadModuleExW(fake, NULL, L"C:\\nonexistent_wave_ba_1439.dll", NULL, 0x20000000ULL, 0x1000, NULL, 0);
+    DWORD fle0 = GetLastError();
+    CHECK(fbase0 == 0 && fle0 == ERROR_NO_MORE_FILES,
+          "fake handle non-deferred missing SymLoadModuleExW: base=0x%llx err=%lu (want 0/18)",
+          (unsigned long long)fbase0, fle0);
+    pSymSetOptions(saved_opts | SYMOPT_DEFERRED_LOADS);
     SetLastError(0);
     DWORD64 fbase = pSymLoadModuleExW(fake, NULL, L"C:\\nonexistent_wave_ba_1439.dll", NULL, 0x20000000ULL, 0x1000, NULL, 0);
     DWORD fle = GetLastError();
-    CHECK(fbase == 0x20000000ULL && fle != ERROR_INVALID_HANDLE,
-          "fake handle SymLoadModuleExW: base=0x%llx err=%lu (must not be ERROR_INVALID_HANDLE)",
+    CHECK(fbase == 0x20000000ULL && fle == 0,
+          "fake handle deferred SymLoadModuleExW: base=0x%llx err=%lu (must be 0, not ERROR_INVALID_HANDLE)",
           (unsigned long long)fbase, fle);
     CHECK(pSymCleanup(fake), "SymCleanup(fake) failed");
 
@@ -133,6 +143,7 @@ static void test_self_modules_dual_arch(void)
         }
     }
 #endif
+    pSymSetOptions(saved_opts);
 }
 
 #ifdef _WIN64

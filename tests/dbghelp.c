@@ -191,7 +191,9 @@ static void test_sym32(void)
     CHECK(!line(proc, (DWORD)two, &ld, &l32));
     CHECK(!line(proc, (DWORD)two, &ld, &l32));
     SetLastError(0xdeadbeef);
-    CHECK(!line(proc, (DWORD)two, &ld, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    /* Win11 26100 (S139-RP-03 & classified.tsv:2174): ANSI SymGetLineFromAddr checks module/lines before NULL line */
+    CHECK(!line(proc, (DWORD)two, &ld, NULL) &&
+          GetLastError() == (((ULONG_PTR)(DWORD)two == two) ? ERROR_INVALID_ADDRESS : ERROR_MOD_NOT_FOUND));
 #ifndef _WIN64
     CHECK(esp_delta((void *)line, (DWORD)proc, (DWORD)two) == 0);
     CHECK(esp_delta((void *)get, (DWORD)proc, (DWORD)two) == 0);

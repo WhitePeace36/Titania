@@ -476,6 +476,13 @@ int main(void)
 
     /* --- H12K-7: Remote/dump base isolation & i386 64-bit base truncation --- */
     {
+        typedef DWORD (WINAPI *pSymGetOptions_)(void);
+        typedef DWORD (WINAPI *pSymSetOptions_)(DWORD);
+        pSymGetOptions_ fnGetOpt = (pSymGetOptions_)GetProcAddress(dh, "SymGetOptions");
+        pSymSetOptions_ fnSetOpt = (pSymSetOptions_)GetProcAddress(dh, "SymSetOptions");
+        /* Win11 26100 S143-RP-01: non-virtual missing image requires SYMOPT_DEFERRED_LOADS (4) */
+        DWORD saved_opts = fnGetOpt ? fnGetOpt() : 0;
+        if (fnSetOpt) fnSetOpt(saved_opts | 0x00000004u /* SYMOPT_DEFERRED_LOADS */);
         DWORD64 self_exe = (DWORD64)(ULONG_PTR)GetModuleHandleA(NULL);
         HANDLE hDump = (HANDLE)(ULONG_PTR)0x55AA1234u;
         CHECK(fnSymInitialize(hDump, NULL, FALSE), "H12K-7: SymInitialize(hDump)");
@@ -503,6 +510,7 @@ int main(void)
               "H12K-7: i386 64-bit dump base must NOT truncate and read local EXE exports");
 #endif
         CHECK(fnSymCleanup(hDump), "H12K-7: SymCleanup(hDump)");
+        if (fnSetOpt) fnSetOpt(saved_opts);
     }
 
     /* --- H12K-8 + H12K-11(TPI): >4 MiB DBI Stream 3 age + SymGetTypeInfo/FromName probes --- */

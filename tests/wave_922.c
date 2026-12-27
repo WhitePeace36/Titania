@@ -133,10 +133,10 @@ static void test_dbghelp(void)
     CHECK(strstr(spath, "C:\\w922_sym2") != NULL, "SearchPath missing _NT_ALT_SYMBOL_PATH: %s", spath);
 
     /* SymLoadModuleEx + overlap replacement + SymAddSymbol SYMFLAG_VIRTUAL */
-    DWORD64 b1 = SymLoadModuleExW(proc, NULL, L"w922_mod_a.dll", L"mod_a", 0x10000000ull, 0x20000, NULL, 0);
+    DWORD64 b1 = SymLoadModuleExW(proc, NULL, L"w922_mod_a.dll", L"mod_a", 0x10000000ull, 0x20000, NULL, SLMFLAG_VIRTUAL);
     CHECK(b1 == 0x10000000ull, "SymLoadModuleExW #1 returned 0x%llx", (unsigned long long)b1);
     /* Overlapping base replaces module */
-    DWORD64 b2 = SymLoadModuleExW(proc, NULL, L"w922_mod_b.dll", L"mod_b", 0x10010000ull, 0x20000, NULL, 0);
+    DWORD64 b2 = SymLoadModuleExW(proc, NULL, L"w922_mod_b.dll", L"mod_b", 0x10010000ull, 0x20000, NULL, SLMFLAG_VIRTUAL);
     CHECK(b2 == 0x10010000ull, "SymLoadModuleExW overlap returned 0x%llx", (unsigned long long)b2);
     CHECK(SymAddSymbolW(proc, b2, L"w922_virt_sym", b2 + 0x100, 0x40, 0), "SymAddSymbolW failed: %lu", GetLastError());
 

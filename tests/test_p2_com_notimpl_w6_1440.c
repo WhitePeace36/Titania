@@ -544,7 +544,7 @@ static void test_part2_dshow_render(void)
             DISPID did = -1;
             CHECK(IVideoWindow_GetIDsOfNames(vw, &IID_NULL, &nm, 1, 0, &did) == S_OK && did != -1, "IVideoWindow GetIDsOfNames");
             LONG fs = 0;
-            CHECK(IVideoWindow_get_FullScreenMode(vw, &fs) == E_NOTIMPL, "IVideoWindow get_FullScreenMode keeps Win11 E_NOTIMPL");
+            CHECK(IVideoWindow_get_FullScreenMode(vw, &fs) == VFW_E_NOT_CONNECTED, "IVideoWindow get_FullScreenMode unconnected -> VFW_E_NOT_CONNECTED");
             IVideoWindow_Release(vw);
         }
         IBasicVideo *bv = NULL;

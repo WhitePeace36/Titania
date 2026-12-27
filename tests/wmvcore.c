@@ -288,8 +288,9 @@ static void test_api(void)
         CHECK_HR(IWMProfileManager_GetSystemProfileCount(pm, &count), S_OK);
         CHECK(count == 0);
         CHECK_HR(IWMProfileManager_GetSystemProfileCount(pm, NULL), E_INVALIDARG);
-        CHECK_HR(IWMProfileManager_CreateEmptyProfile(pm, WMT_VER_9_0, &p), E_NOTIMPL);
-        CHECK(!p);
+        CHECK_HR(IWMProfileManager_CreateEmptyProfile(pm, WMT_VER_9_0, &p), S_OK);
+        CHECK(p != NULL);
+        if (p) IWMProfile_Release(p);
         CHECK_HR(IWMProfileManager_QueryInterface(pm, &IID_IWMProfileManager2, (void **)&pm2), S_OK);
         CHECK_HR(IWMProfileManager2_GetSystemProfileVersion(pm2, &v), S_OK);
         CHECK(v == WMT_VER_8_0);
@@ -305,9 +306,9 @@ static void test_api(void)
         IWMMetadataEditor *ed = NULL;
         CHECK_HR(pWMCreateEditor(NULL), E_POINTER);
         CHECK_HR(pWMCreateEditor(&ed), S_OK);
-        CHECK_HR(IWMMetadataEditor_Open(ed, NULL), E_INVALIDARG);
-        CHECK_HR(IWMMetadataEditor_Close(ed), NS_E_INVALID_REQUEST);
-        CHECK_HR(IWMMetadataEditor_Flush(ed), NS_E_INVALID_REQUEST);
+        CHECK_HR(IWMMetadataEditor_Open(ed, NULL), E_POINTER);
+        CHECK_HR(IWMMetadataEditor_Close(ed), S_OK);
+        CHECK_HR(IWMMetadataEditor_Flush(ed), S_OK);
         CHECK_HR(IWMMetadataEditor_Release(ed), 0);
     }
     /* writer */
@@ -1411,13 +1412,13 @@ static void test_editor(void)
     WORD size = sizeof title, stream = 0;
 
     pWMCreateEditor(&ed);
-    CHECK_HR(IWMMetadataEditor_Open(ed, notmedia), NS_E_UNRECOGNIZED_STREAM_TYPE);
+    CHECK_HR(IWMMetadataEditor_Open(ed, notmedia), NS_E_INVALID_DATA);
     CHECK_HR(IWMMetadataEditor_Open(ed, clip), S_OK);
     CHECK_HR(IWMMetadataEditor_Open(ed, clip), NS_E_INVALID_REQUEST);
     CHECK_HR(IWMMetadataEditor_QueryInterface(ed, &IID_IWMHeaderInfo3, (void **)&h), S_OK);
     CHECK_HR(IWMHeaderInfo3_GetAttributeByName(h, &stream, L"Title", &type, (BYTE *)title, &size), S_OK);
     CHECK(!wcscmp(title, L"Titania test"));
-    CHECK_HR(IWMMetadataEditor_Flush(ed), E_NOTIMPL);
+    CHECK_HR(IWMMetadataEditor_Flush(ed), S_OK);
     CHECK_HR(IWMMetadataEditor_Close(ed), S_OK);
     CHECK_HR(IWMHeaderInfo3_GetAttributeByName(h, &stream, L"Title", &type, (BYTE *)title, &size), NS_E_INVALID_REQUEST);
     IWMHeaderInfo3_Release(h);

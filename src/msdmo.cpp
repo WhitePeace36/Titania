@@ -508,7 +508,8 @@ static WINAPI HRESULT tt_DMORegister(
     const DMO_PARTIAL_MEDIATYPE_ *pOutTypes)
 {
     GUID clsid{}, cat{};
-    if (!szName || !tt_probe_read_guid(clsidDMO, &clsid) || !tt_probe_read_guid(guidCategory, &cat)) return E_POINTER;
+    if (!szName) return E_INVALIDARG;
+    if (!tt_probe_read_guid(clsidDMO, &clsid) || !tt_probe_read_guid(guidCategory, &cat)) return E_POINTER;
     if (cat == GUID_NULL_ || clsid == GUID_NULL_) return E_INVALIDARG;
     if ((cInTypes > 0 && !pInTypes) || (cOutTypes > 0 && !pOutTypes)) return E_INVALIDARG;
     if (cInTypes > MAX_DMO_TYPES || cOutTypes > MAX_DMO_TYPES) return E_INVALIDARG;

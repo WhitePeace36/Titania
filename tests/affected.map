@@ -17881,3 +17881,14 @@ src/shell_ext.cpp                    ^test_stubs_p1_w11_1440\b
 src/windows_storage.cpp              ^test_stubs_p1_w11_1440\b
 src/uxtheme_ext.cpp                  ^test_stubs_p1_w11_1440\b
 tests/test_stubs_p1_w11_1440.c       ^test_stubs_p1_w11_1440\b
+# Whole-Codebase P1 Unimplemented Stubs Wave 5 + S138-OPEN-6 + S139-OPEN-2/6/13
+src/dshow_render.cpp                 ^test_stubs_p1_w5_1440\b
+src/wmvcore.cpp                      ^test_stubs_p1_w5_1440\b
+src/mm_drivers.cpp                   ^test_stubs_p1_w5_1440\b
+src/winmm_mci.cpp                    ^test_stubs_p1_w5_1440\b
+src/qedit.cpp                        ^test_stubs_p1_w5_1440\b
+src/msdmo.cpp                        ^test_stubs_p1_w5_1440\b
+src/mfsinks.cpp                      ^test_stubs_p1_w5_1440\b
+src/mf_ext.cpp                       ^test_stubs_p1_w5_1440\b
+src/dbghelp.cpp                      ^test_stubs_p1_w5_1440\b
+tests/test_stubs_p1_w5_1440.c        ^test_stubs_p1_w5_1440\b

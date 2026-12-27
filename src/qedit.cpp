@@ -140,11 +140,71 @@ public:
     HRESULT WINAPI GetConnectedMediaType(AM_MEDIA_TYPE *mt) override;
     HRESULT WINAPI SetBufferSamples(BOOL buffer) override;
     HRESULT WINAPI GetCurrentBuffer(LONG *size, LONG *buf) override;
-    HRESULT WINAPI GetCurrentSample(IMediaSample_ **s) override { if (s) *s = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetCurrentSample(IMediaSample_ **s) override;
     HRESULT WINAPI SetCallback(ISampleGrabberCB_ *cb, LONG which) override;
 };
 
-constexpr size_t MAX_GRAB_BYTES = 256u * 1024u * 1024u;
+class GrabSample final : public tt::Com<GrabSample, IMediaSample_> {
+    BYTE *buf_ = nullptr;
+    LONG cap_ = 0, actual_ = 0;
+    REFERENCE_TIME t0_ = 0, t1_ = 0;
+    LONGLONG m0_ = 0, m1_ = 0;
+    bool has_time_ = false, has_mtime_ = false, sync_ = false, preroll_ = false, discont_ = false;
+public:
+    GrabSample(BYTE *buf, LONG len, bool ht, REFERENCE_TIME t0, REFERENCE_TIME t1,
+               bool hm, LONGLONG m0, LONGLONG m1, bool sync, bool preroll, bool discont)
+        : buf_(buf), cap_(len), actual_(len), t0_(t0), t1_(t1), m0_(m0), m1_(m1),
+          has_time_(ht), has_mtime_(hm), sync_(sync), preroll_(preroll), discont_(discont) {}
+    ~GrabSample() { free(buf_); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMediaSample }); }
+    HRESULT WINAPI GetPointer(BYTE **p) override
+    {
+        if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER;
+        *p = buf_;
+        return S_OK;
+    }
+    LONG WINAPI GetSize() override { return cap_; }
+    HRESULT WINAPI GetTime(REFERENCE_TIME *s, REFERENCE_TIME *e) override
+    {
+        if (!s || !e || !tt_mem_writable(s, sizeof(*s)) || !tt_mem_writable(e, sizeof(*e))) return E_POINTER;
+        if (!has_time_) return VFW_E_SAMPLE_TIME_NOT_SET_;
+        *s = t0_; *e = t1_;
+        return S_OK;
+    }
+    HRESULT WINAPI SetTime(REFERENCE_TIME *s, REFERENCE_TIME *e) override
+    {
+        if (!s) { has_time_ = false; return S_OK; }
+        if (!tt_mem_readable(s, sizeof(*s))) return E_POINTER;
+        t0_ = *s; t1_ = (e && tt_mem_readable(e, sizeof(*e))) ? *e : t0_;
+        has_time_ = true;
+        return S_OK;
+    }
+    HRESULT WINAPI IsSyncPoint() override { return sync_ ? S_OK : S_FALSE; }
+    HRESULT WINAPI SetSyncPoint(BOOL v) override { sync_ = v != 0; return S_OK; }
+    HRESULT WINAPI IsPreroll() override { return preroll_ ? S_OK : S_FALSE; }
+    HRESULT WINAPI SetPreroll(BOOL v) override { preroll_ = v != 0; return S_OK; }
+    LONG WINAPI GetActualDataLength() override { return actual_; }
+    HRESULT WINAPI SetActualDataLength(LONG n) override { if (n < 0 || n > cap_) return E_INVALIDARG; actual_ = n; return S_OK; }
+    HRESULT WINAPI GetMediaType(AM_MEDIA_TYPE **mt) override { if (!mt || !tt_mem_writable(mt, sizeof(*mt))) return E_POINTER; *mt = nullptr; return S_FALSE; }
+    HRESULT WINAPI SetMediaType(AM_MEDIA_TYPE *) override { return S_OK; }
+    HRESULT WINAPI IsDiscontinuity() override { return discont_ ? S_OK : S_FALSE; }
+    HRESULT WINAPI SetDiscontinuity(BOOL v) override { discont_ = v != 0; return S_OK; }
+    HRESULT WINAPI GetMediaTime(LONGLONG *s, LONGLONG *e) override
+    {
+        if (!s || !e || !tt_mem_writable(s, sizeof(*s)) || !tt_mem_writable(e, sizeof(*e))) return E_POINTER;
+        if (!has_mtime_) return (HRESULT)0x80040249u /* VFW_E_MEDIA_TIME_NOT_SET */;
+        *s = m0_; *e = m1_;
+        return S_OK;
+    }
+    HRESULT WINAPI SetMediaTime(LONGLONG *s, LONGLONG *e) override
+    {
+        if (!s) { has_mtime_ = false; return S_OK; }
+        if (!tt_mem_readable(s, sizeof(*s))) return E_POINTER;
+        m0_ = *s; m1_ = (e && tt_mem_readable(e, sizeof(*e))) ? *e : m0_;
+        has_mtime_ = true;
+        return S_OK;
+    }
+};
 
 class Grabber final : public BaseFilter {
 public:
@@ -155,6 +215,7 @@ public:
     bool one_shot_ = false, buffer_ = false, done_ = false, have_ = false;
     BYTE *buf_ = nullptr;
     size_t buf_len_ = 0;
+    GrabSample *cur_sample_ = nullptr;
     pthread_mutex_t cb_lock_ = PTHREAD_MUTEX_INITIALIZER;
     GrabCbBox *cb_ = nullptr;
     Grabber() : BaseFilter(CLSID_SampleGrabber), in_(new (std::nothrow) GrabIn(this)), out_(in_ ? new (std::nothrow) GrabOut(this, in_) : nullptr)
@@ -166,6 +227,7 @@ public:
     {
         mt_free(&want_);
         free(buf_);
+        if (cur_sample_) cur_sample_->Release();
         if (cb_) cb_->unpin();
     }
     HRESULT query_extra(const GUID &iid, void **out) override
@@ -216,36 +278,60 @@ public:
         }
         BYTE *p = nullptr;
         LONG n = 0;
-        REFERENCE_TIME st = 0;
+        REFERENCE_TIME st = 0, et = 0;
+        LONGLONG mt0 = 0, mt1 = 0;
+        bool has_time = false, has_mtime = false, is_sync = false, is_preroll = false, is_discont = false;
         HRESULT phr = E_FAIL;
+        bool full_meta = do_buf && tt_probe_com_slots(s, { 7, 9, 15, 17 });
         {
             tt::AppCall app;
             phr = s->GetPointer(&p);
             if (phr < 0) p = nullptr;
             n = s->GetActualDataLength();
             REFERENCE_TIME s0 = 0, e0 = 0;
-            if (s->GetTime(&s0, &e0) >= 0) st = s0;
+            if (s->GetTime(&s0, &e0) >= 0) { st = s0; et = e0; has_time = true; }
+            if (full_meta) {
+                is_sync = (s->IsSyncPoint() == S_OK);
+                is_preroll = (s->IsPreroll() == S_OK);
+                is_discont = (s->IsDiscontinuity() == S_OK);
+                LONGLONG ms0 = 0, me0 = 0;
+                if (s->GetMediaTime(&ms0, &me0) >= 0) { mt0 = ms0; mt1 = me0; has_mtime = true; }
+            }
         }
         if (do_buf && phr >= 0 && p && n >= 0) {
             size_t sz = (size_t)n;
-            if (sz > MAX_GRAB_BYTES) return E_OUTOFMEMORY;
             BYTE *staged = nullptr;
+            BYTE *smp_buf = nullptr;
             if (sz) {
                 staged = (BYTE *)malloc(sz);
                 if (!staged) return E_OUTOFMEMORY;
                 tt::UnwindUndo staged_undo(staged, free, false);
                 tt_guest_read(staged, p, sz);
                 staged_undo.end();
+                smp_buf = (BYTE *)malloc(sz);
+                if (smp_buf) memcpy(smp_buf, staged, sz);
             }
+            GrabSample *nsmp = (sz == 0 || smp_buf) ? new (std::nothrow) GrabSample(
+                smp_buf, n, has_time, st, et, has_mtime, mt0, mt1, is_sync, is_preroll, is_discont) : nullptr;
+            if (!nsmp) free(smp_buf);
             BYTE *old = nullptr;
+            GrabSample *old_smp = nullptr;
             {
                 tt::ScopedLock l(lock_);
-                old = buf_;
-                buf_ = staged;
-                buf_len_ = sz;
-                have_ = true;
+                if (buffer_) {
+                    old = buf_;
+                    buf_ = staged;
+                    buf_len_ = sz;
+                    old_smp = cur_sample_;
+                    cur_sample_ = nsmp;
+                    have_ = true;
+                } else {
+                    old = staged;
+                    old_smp = nsmp;
+                }
             }
             free(old);
+            if (old_smp) old_smp->Release();
         }
         GrabCbBox *cbb = nullptr;
         {
@@ -603,7 +689,30 @@ HRESULT GrabberImpl::GetConnectedMediaType(AM_MEDIA_TYPE *mt)
     }
     return S_OK;
 }
-HRESULT GrabberImpl::SetBufferSamples(BOOL buffer) { tt::ScopedLock l(g->lock_); g->buffer_ = buffer != 0; return S_OK; }
+HRESULT GrabberImpl::SetBufferSamples(BOOL buffer)
+{
+    GrabSample *drop = nullptr;
+    {
+        tt::ScopedLock l(g->lock_);
+        g->buffer_ = buffer != 0;
+        if (!g->buffer_) { drop = g->cur_sample_; g->cur_sample_ = nullptr; }
+    }
+    if (drop) drop->Release();
+    return S_OK;
+}
+HRESULT GrabberImpl::GetCurrentSample(IMediaSample_ **s)
+{
+    if (!s || !tt_mem_writable(s, sizeof(*s))) return E_POINTER;
+    *s = nullptr;
+    GrabSample *ret = nullptr;
+    {
+        tt::ScopedLock l(g->lock_);
+        if (!g->buffer_ || !g->cur_sample_ || !g->cur_sample_->try_addref()) return E_NOTIMPL;
+        ret = g->cur_sample_;
+    }
+    *s = ret;
+    return S_OK;
+}
 HRESULT GrabberImpl::GetCurrentBuffer(LONG *size, LONG *buf)
 {
     if (!size) return E_POINTER;

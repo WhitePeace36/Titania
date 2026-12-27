@@ -26,6 +26,7 @@
 #include "util/call_refs.h"
 #include "util/close_error.h"
 #include "util/com_box.h"
+#include "util/endian.h"
 #include "util/fd_io.h"
 #include "util/fd_sync.h"
 #include "util/file_save.h"
@@ -65,8 +66,10 @@ enum : HRESULT {
     NS_E_NO_MORE_SAMPLES = (HRESULT)0xC00D0BCF, NS_E_INVALID_REQUEST = (HRESULT)0xC00D002B,
     NS_E_INVALID_OUTPUT_FORMAT = (HRESULT)0xC00D0BBB, NS_E_AUDIO_CODEC_NOT_INSTALLED = (HRESULT)0xC00D0BC2,
     NS_E_VIDEO_CODEC_NOT_INSTALLED = (HRESULT)0xC00D0BC4, NS_E_INCOMPATIBLE_FORMAT = (HRESULT)0xC00D0041,
-    NS_E_INVALID_NAME = (HRESULT)0xC00D001C, NS_E_NO_STREAM = (HRESULT)0xC00D0033,
+    NS_E_INVALID_NAME = (HRESULT)0xC00D001C, NS_E_FILE_OPEN_FAILED = (HRESULT)0xC00D001D,
+    NS_E_NO_STREAM = (HRESULT)0xC00D0033,
     NS_E_UNRECOGNIZED_STREAM_TYPE = (HRESULT)0xC00D0026,
+    NS_E_INVALID_DATA = (HRESULT)0xC00D002F,
     ASF_E_BUFFERTOOSMALL = (HRESULT)0xC00D07D1, ASF_E_NOTFOUND = (HRESULT)0xC00D07F0, ASF_E_BADMEDIATYPE = (HRESULT)0xC00D0807,
 };
 enum : int { T_DWORD = 0, T_STRING = 1, T_BINARY = 2, T_BOOL = 3, T_QWORD = 4, T_WORD = 5, T_GUID = 6 };
@@ -1090,12 +1093,12 @@ public:
     std::vector<CodecInfo> extra_codecs;
     LONGLONG duration = 0, range_start = 0, range_end = -1;
     tt_asf_header_rates asf_rates{};
-    bool seekable = false, async = false;
+    bool seekable = false, async = false, editor_open = false;
     bool moved = false;              /* the source left its start since open (read or seeked): a seek to 0 is needed */
     bool alloc_locked = false;       /* sync reader: allocator cannot be changed once samples have been read */
 
     ~WmCore() { close(); pthread_mutex_destroy(&lock); }
-    bool is_open() const { return mf != nullptr; }
+    bool is_open() const { return mf != nullptr || editor_open; }
     WmStream *by_number(WORD n) { for (auto &s : streams) if (s.number == n) return &s; return nullptr; }
     WmStream *by_output(DWORD o) { return o < outputs.size() ? &streams[outputs[o]] : nullptr; }
 
@@ -1109,6 +1112,7 @@ public:
         streams.clear(); outputs.clear(); attrs.clear(); markers.clear(); scripts.clear(); extra_codecs.clear();
         if (mf) mf->Release();
         mf = nullptr;
+        editor_open = false;
         duration = range_start = 0; range_end = -1; seekable = false; moved = false; alloc_locked = false;
         asf_rates = {};
     }
@@ -5024,8 +5028,17 @@ class ProfileManager final : public tt::Com<ProfileManager, IWMProfileManager2_>
     }
 public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IWMProfileManager, &IID_IWMProfileManager2 }); }
-    /* CreateEmptyProfile kept E_NOTIMPL: pinned by tests/wmvcore.c */
-    HRESULT WINAPI CreateEmptyProfile(int, IWMProfile_ **p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI CreateEmptyProfile(int ver, IWMProfile_ **p) override
+    {
+        if (!p) return E_INVALIDARG;
+        if (!tt_mem_writable(p, sizeof(*p))) return E_POINTER;
+        *p = nullptr;
+        if (ver != 0x40000 && ver != 0x70000 && ver != 0x80000 && ver != 0x90000) return E_INVALIDARG;
+        auto *prof = new (std::nothrow) StandaloneProfile(ver);
+        if (!prof) return E_OUTOFMEMORY;
+        *p = prof;
+        return S_OK;
+    }
     HRESULT WINAPI LoadProfileByID(const GUID &id, IWMProfile_ **p) override
     {
         if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER;
@@ -5148,10 +5161,382 @@ public:
     }
 };
 
-/* reads the header attributes; writing them back (Flush) is not supported */
+/* ASF header metadata parser & serializer for IWMMetadataEditor::Open / Flush */
+static const BYTE kAsfHdrGuid[16]     = { 0x30,0x26,0xB2,0x75,0x8E,0x66,0xCF,0x11,0xA6,0xD9,0x00,0xAA,0x00,0x62,0xCE,0x6C };
+static const BYTE kAsfFPropGuid[16]   = { 0xA1,0xDC,0xAB,0x8C,0x47,0xA9,0xCF,0x11,0x8E,0xE4,0x00,0xC0,0x0C,0x20,0x53,0x65 };
+static const BYTE kAsfCDescGuid[16]   = { 0x33,0x26,0xB2,0x75,0x8E,0x66,0xCF,0x11,0xA6,0xD9,0x00,0xAA,0x00,0x62,0xCE,0x6C };
+static const BYTE kAsfExtDescGuid[16] = { 0x40,0xA4,0xD0,0xD2,0x07,0xE3,0xD2,0x11,0x97,0xF0,0x00,0xA0,0xC9,0x5E,0xA8,0x50 };
+static const BYTE kAsfHdrExtGuid[16]  = { 0xB5,0x03,0xBF,0x5F,0x2E,0xA9,0xCF,0x11,0x8E,0xE3,0x00,0xC0,0x0C,0x20,0x53,0x65 };
+static const BYTE kAsfMetaGuid[16]    = { 0xEA,0xCB,0xF8,0xC5,0xAF,0x5B,0x77,0x48,0x84,0x67,0xAA,0x8C,0x44,0xFA,0x4C,0xCA };
+static const BYTE kAsfMetaLibGuid[16] = { 0x94,0x1C,0x23,0x44,0x98,0x94,0xD1,0x49,0xA1,0x41,0x1D,0x13,0x4E,0x45,0x70,0x54 };
+static const BYTE kAsfHdrExtRes1[16]  = { 0x11,0xD2,0xD3,0xAB,0xBA,0xA9,0xCF,0x11,0x8E,0xE6,0x00,0xC0,0x0C,0x20,0x53,0x65 };
+
+static std::string asf_u16_bytes_to_u8(const BYTE *p, size_t bytes)
+{
+    size_t n = bytes / 2;
+    while (n > 0 && p[(n - 1) * 2] == 0 && p[(n - 1) * 2 + 1] == 0) n--;
+    if (!n) return "";
+    std::vector<WCHAR> w(n + 1, 0);
+    memcpy(w.data(), p, n * 2);
+    tt::U8 u(w.data());
+    return u.c_str() ? std::string(u.c_str()) : std::string();
+}
+
+static void asf_upsert_attr(WmCore &core, WORD stream, WORD lang, const std::string &name, int type, const BYTE *val, size_t vlen)
+{
+    if (name.empty()) return;
+    std::vector<BYTE> data(val, val + vlen);
+    for (auto &a : core.attrs) {
+        if (a.stream == stream && a.lang == lang && !strcasecmp(a.name.c_str(), name.c_str())) {
+            a.type = type;
+            a.value = std::move(data);
+            return;
+        }
+    }
+    core.attrs.push_back({ stream, lang, name, type, std::move(data) });
+}
+
+static int asf_ext_to_wm_type(uint16_t t)
+{
+    switch (t) {
+    case 0: return T_STRING;
+    case 1: return T_BINARY;
+    case 2: return T_BOOL;
+    case 3: return T_DWORD;
+    case 4: return T_QWORD;
+    case 5: return T_WORD;
+    case 6: return T_GUID;
+    default: return T_BINARY;
+    }
+}
+
+static uint16_t wm_to_asf_ext_type(int t)
+{
+    switch (t) {
+    case T_STRING: return 0;
+    case T_BINARY: return 1;
+    case T_BOOL:   return 2;
+    case T_DWORD:  return 3;
+    case T_QWORD:  return 4;
+    case T_WORD:   return 5;
+    case T_GUID:   return 6;
+    default:       return 1;
+    }
+}
+
+static bool asf_is_computed_attr(const std::string &n)
+{
+    static const char *const kRo[] = {
+        "Duration", "Bitrate", "Seekable", "Stridable", "Broadcast",
+        "Is_Protected", "Is_Trusted", "HasAudio", "HasVideo", "HasImage"
+    };
+    for (const char *r : kRo) if (!strcasecmp(n.c_str(), r)) return true;
+    return false;
+}
+
+static int asf_cdesc_slot(const std::string &n)
+{
+    static const char *const kSlots[5] = { "Title", "Author", "Copyright", "Description", "Rating" };
+    for (int i = 0; i < 5; i++) if (!strcasecmp(n.c_str(), kSlots[i])) return i;
+    return -1;
+}
+
+static void asf_parse_header_metadata(const BYTE *hdr, size_t hdr_sz, WmCore &core)
+{
+    if (hdr_sz < 30 || memcmp(hdr, kAsfHdrGuid, 16) != 0) return;
+    uint32_t nobj = tt_rd32_le(hdr + 24);
+    size_t pos = 30;
+    static const char *const kCdNames[5] = { "Title", "Author", "Copyright", "Description", "Rating" };
+    for (uint32_t oi = 0; oi < nobj && pos + 24 <= hdr_sz; oi++) {
+        const BYTE *obj = hdr + pos;
+        uint64_t osz = tt_rd64_le(obj + 16);
+        if (osz < 24 || osz > hdr_sz - pos) break;
+        const BYTE *body = obj + 24;
+        size_t blen = (size_t)(osz - 24);
+        if (memcmp(obj, kAsfCDescGuid, 16) == 0 && blen >= 10) {
+            uint16_t lens[5];
+            for (int k = 0; k < 5; k++) lens[k] = tt_rd16_le(body + k * 2);
+            size_t off = 10;
+            for (int k = 0; k < 5; k++) {
+                if (lens[k] > blen - off) break;
+                if (lens[k] >= 2) {
+                    asf_upsert_attr(core, 0, 0, kCdNames[k], T_STRING, body + off, lens[k]);
+                } else {
+                    WCHAR z = 0;
+                    asf_upsert_attr(core, 0, 0, kCdNames[k], T_STRING, (const BYTE *)&z, 2);
+                }
+                off += lens[k];
+            }
+        } else if (memcmp(obj, kAsfExtDescGuid, 16) == 0 && blen >= 2) {
+            uint16_t cnt = tt_rd16_le(body);
+            size_t off = 2;
+            for (uint16_t k = 0; k < cnt && off + 2 <= blen; k++) {
+                uint16_t nlen = tt_rd16_le(body + off); off += 2;
+                if (nlen > blen - off) break;
+                std::string nm = asf_u16_bytes_to_u8(body + off, nlen); off += nlen;
+                if (blen - off < 4) break;
+                uint16_t dt = tt_rd16_le(body + off); off += 2;
+                uint16_t vlen = tt_rd16_le(body + off); off += 2;
+                if (vlen > blen - off) break;
+                asf_upsert_attr(core, 0, 0, nm, asf_ext_to_wm_type(dt), body + off, vlen);
+                off += vlen;
+            }
+        } else if (memcmp(obj, kAsfHdrExtGuid, 16) == 0 && blen >= 22) {
+            uint32_t ext_sz = tt_rd32_le(body + 18);
+            size_t epos = 22, eend = (size_t)std::min<uint64_t>((uint64_t)blen, 22ull + (uint64_t)ext_sz);
+            while (epos + 24 <= eend) {
+                const BYTE *so = body + epos;
+                uint64_t ssz = tt_rd64_le(so + 16);
+                if (ssz < 24 || ssz > eend - epos) break;
+                if (memcmp(so, kAsfMetaGuid, 16) == 0 || memcmp(so, kAsfMetaLibGuid, 16) == 0) {
+                    const BYTE *mb = so + 24;
+                    size_t mlen = (size_t)(ssz - 24);
+                    if (mlen >= 2) {
+                        uint16_t cnt = tt_rd16_le(mb);
+                        size_t off = 2;
+                        for (uint16_t k = 0; k < cnt && off + 12 <= mlen; k++) {
+                            uint16_t lang = tt_rd16_le(mb + off);
+                            uint16_t strm = tt_rd16_le(mb + off + 2);
+                            uint16_t nlen = tt_rd16_le(mb + off + 4);
+                            uint16_t dt   = tt_rd16_le(mb + off + 6);
+                            uint32_t vlen = tt_rd32_le(mb + off + 8);
+                            off += 12;
+                            if (nlen > mlen - off) break;
+                            std::string nm = asf_u16_bytes_to_u8(mb + off, nlen); off += nlen;
+                            if (vlen > mlen - off) break;
+                            asf_upsert_attr(core, strm, lang, nm, asf_ext_to_wm_type(dt), mb + off, vlen);
+                            off += vlen;
+                        }
+                    }
+                }
+                epos += (size_t)ssz;
+            }
+        }
+        pos += (size_t)osz;
+    }
+}
+
+static bool asf_append_bytes(std::vector<BYTE> &dst, const void *src, size_t n)
+{
+    if (!n) return true;
+    size_t old = dst.size(), need = 0;
+    if (!tt::checked_add<size_t>(old, n, &need)) return false;
+    if (need > dst.capacity()) {
+        size_t cap = std::max(need, dst.capacity() <= SIZE_MAX / 2 ? dst.capacity() * 2 : need);
+        if (!tt::try_alloc_probe(cap)) {
+            if (!tt::try_alloc_probe(need)) return false;
+            cap = need;
+        }
+        dst.reserve(cap);
+    }
+    dst.resize(need);
+    memcpy(dst.data() + old, src, n);
+    return true;
+}
+
+static bool asf_append_u16(std::vector<BYTE> &dst, uint16_t v) { BYTE b[2]; tt_wr16_le(b, v); return asf_append_bytes(dst, b, 2); }
+static bool asf_append_u32(std::vector<BYTE> &dst, uint32_t v) { BYTE b[4]; tt_wr32_le(b, v); return asf_append_bytes(dst, b, 4); }
+static bool asf_append_u64(std::vector<BYTE> &dst, uint64_t v) { BYTE b[8]; tt_wr64_le(b, v); return asf_append_bytes(dst, b, 8); }
+
+static HRESULT asf_flush_file(const std::string &path, const std::vector<Attr> &attrs)
+{
+    int fd = tt_open_regular_ro(path.c_str());
+    if (fd < 0) return errno == ENOENT ? NS_E_FILE_OPEN_FAILED : E_FAIL;
+    struct stat sb{};
+    if (fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode) || sb.st_size < 30) { ::close(fd); return NS_E_INVALID_DATA; }
+    uint64_t orig_file_sz = (uint64_t)sb.st_size;
+    BYTE head30[30];
+    if (!tt_pread_all(fd, head30, 30, 0) || memcmp(head30, kAsfHdrGuid, 16) != 0) { ::close(fd); return NS_E_INVALID_DATA; }
+    uint64_t orig_hdr_sz = tt_rd64_le(head30 + 16);
+    uint32_t orig_nobj = tt_rd32_le(head30 + 24);
+    if (orig_hdr_sz < 30 || orig_hdr_sz > orig_file_sz || orig_hdr_sz > (uint64_t)SIZE_MAX) { ::close(fd); return NS_E_INVALID_DATA; }
+
+    std::vector<BYTE> orig_hdr;
+    if (!tt::try_alloc_probe((size_t)orig_hdr_sz)) { ::close(fd); return E_OUTOFMEMORY; }
+    orig_hdr.resize((size_t)orig_hdr_sz);
+    if (!tt_pread_all(fd, orig_hdr.data(), orig_hdr.size(), 0)) { ::close(fd); return E_FAIL; }
+
+    std::vector<BYTE> kept_objs, kept_ext_subs;
+    bool had_hdr_ext = false;
+    size_t fprop_off = SIZE_MAX;
+    uint32_t new_nobj = 0;
+
+    size_t pos = 30;
+    for (uint32_t oi = 0; oi < orig_nobj && pos + 24 <= orig_hdr.size(); oi++) {
+        const BYTE *obj = orig_hdr.data() + pos;
+        uint64_t osz = tt_rd64_le(obj + 16);
+        if (osz < 24 || osz > orig_hdr.size() - pos) break;
+        if (memcmp(obj, kAsfCDescGuid, 16) == 0 || memcmp(obj, kAsfExtDescGuid, 16) == 0) {
+            /* Regenerated below */
+        } else if (memcmp(obj, kAsfHdrExtGuid, 16) == 0 && osz >= 46) {
+            had_hdr_ext = true;
+            uint32_t ext_sz = tt_rd32_le(obj + 42);
+            size_t epos = 46, eend = (size_t)std::min<uint64_t>(osz, 46ull + (uint64_t)ext_sz);
+            while (epos + 24 <= eend) {
+                const BYTE *so = obj + epos;
+                uint64_t ssz = tt_rd64_le(so + 16);
+                if (ssz < 24 || ssz > eend - epos) break;
+                if (memcmp(so, kAsfMetaGuid, 16) != 0 && memcmp(so, kAsfMetaLibGuid, 16) != 0) {
+                    if (!asf_append_bytes(kept_ext_subs, so, (size_t)ssz)) { ::close(fd); return E_OUTOFMEMORY; }
+                }
+                epos += (size_t)ssz;
+            }
+        } else {
+            if (memcmp(obj, kAsfFPropGuid, 16) == 0 && osz >= 48) fprop_off = 30 + kept_objs.size();
+            if (!asf_append_bytes(kept_objs, obj, (size_t)osz)) { ::close(fd); return E_OUTOFMEMORY; }
+            new_nobj++;
+        }
+        pos += (size_t)osz;
+    }
+
+    /* Partition attrs into Content Description, Extended Content Description, and Metadata Library */
+    std::vector<BYTE> cd_vals[5];
+    bool has_cd = false;
+    std::vector<const Attr *> ext_attrs, lib_attrs;
+    for (const auto &a : attrs) {
+        if (a.name.empty()) continue;
+        if (a.stream == 0 && a.lang == 0 && asf_is_computed_attr(a.name)) continue;
+        int slot = (a.stream == 0 && a.lang == 0 && a.type == T_STRING) ? asf_cdesc_slot(a.name) : -1;
+        if (slot >= 0 && a.value.size() <= 0xFFFFu) {
+            cd_vals[slot] = a.value;
+            if (cd_vals[slot].size() >= 2 && (cd_vals[slot][0] != 0 || cd_vals[slot][1] != 0)) has_cd = true;
+            continue;
+        }
+        if (a.stream == 0 && a.lang == 0 && a.type != T_GUID && a.value.size() <= 0xFFFFu && ext_attrs.size() < 0xFFFFu)
+            ext_attrs.push_back(&a);
+        else if (lib_attrs.size() < 0xFFFFu)
+            lib_attrs.push_back(&a);
+    }
+
+    std::vector<BYTE> new_hdr;
+    if (!asf_append_bytes(new_hdr, kAsfHdrGuid, 16) || !asf_append_u64(new_hdr, 0) ||
+        !asf_append_u32(new_hdr, 0) || !asf_append_bytes(new_hdr, head30 + 28, 2) ||
+        !asf_append_bytes(new_hdr, kept_objs.data(), kept_objs.size())) {
+        ::close(fd); return E_OUTOFMEMORY;
+    }
+
+    /* 1. Content Description Object */
+    if (has_cd) {
+        std::vector<BYTE> cobj;
+        uint64_t csz = 24 + 10;
+        for (int k = 0; k < 5; k++) csz += cd_vals[k].size();
+        if (!asf_append_bytes(cobj, kAsfCDescGuid, 16) || !asf_append_u64(cobj, csz)) { ::close(fd); return E_OUTOFMEMORY; }
+        for (int k = 0; k < 5; k++) if (!asf_append_u16(cobj, (uint16_t)cd_vals[k].size())) { ::close(fd); return E_OUTOFMEMORY; }
+        for (int k = 0; k < 5; k++) if (!asf_append_bytes(cobj, cd_vals[k].data(), cd_vals[k].size())) { ::close(fd); return E_OUTOFMEMORY; }
+        if (!asf_append_bytes(new_hdr, cobj.data(), cobj.size())) { ::close(fd); return E_OUTOFMEMORY; }
+        new_nobj++;
+    }
+
+    /* 2. Extended Content Description Object */
+    if (!ext_attrs.empty()) {
+        std::vector<BYTE> ebody;
+        if (!asf_append_u16(ebody, 0)) { ::close(fd); return E_OUTOFMEMORY; }
+        uint16_t ext_written = 0;
+        for (const Attr *a : ext_attrs) {
+            tt::U16 wn(a->name.c_str());
+            if (!wn.c_str()) { ::close(fd); return E_OUTOFMEMORY; }
+            size_t nb = (tt_wcslen(wn.c_str()) + 1) * sizeof(WCHAR);
+            if (nb > 0xFFFFu || ext_written == 0xFFFFu) continue;
+            if (!asf_append_u16(ebody, (uint16_t)nb) || !asf_append_bytes(ebody, wn.c_str(), nb) ||
+                !asf_append_u16(ebody, wm_to_asf_ext_type(a->type)) || !asf_append_u16(ebody, (uint16_t)a->value.size()) ||
+                !asf_append_bytes(ebody, a->value.data(), a->value.size())) {
+                ::close(fd); return E_OUTOFMEMORY;
+            }
+            ext_written++;
+        }
+        if (ext_written > 0) {
+            tt_wr16_le(ebody.data(), ext_written);
+            if (!asf_append_bytes(new_hdr, kAsfExtDescGuid, 16) || !asf_append_u64(new_hdr, 24u + ebody.size()) ||
+                !asf_append_bytes(new_hdr, ebody.data(), ebody.size())) {
+                ::close(fd); return E_OUTOFMEMORY;
+            }
+            new_nobj++;
+        }
+    }
+
+    /* 3. Header Extension Object (kept sub-objects + Metadata Library Object) */
+    if (had_hdr_ext || !lib_attrs.empty()) {
+        if (!lib_attrs.empty()) {
+            std::vector<BYTE> mbody;
+            if (!asf_append_u16(mbody, 0)) { ::close(fd); return E_OUTOFMEMORY; }
+            uint16_t lib_written = 0;
+            for (const Attr *a : lib_attrs) {
+                tt::U16 wn(a->name.c_str());
+                if (!wn.c_str()) { ::close(fd); return E_OUTOFMEMORY; }
+                size_t nb = (tt_wcslen(wn.c_str()) + 1) * sizeof(WCHAR);
+                if (nb > 0xFFFFu || a->value.size() > 0xFFFFFFFFu || lib_written == 0xFFFFu) continue;
+                if (!asf_append_u16(mbody, a->lang) || !asf_append_u16(mbody, a->stream) ||
+                    !asf_append_u16(mbody, (uint16_t)nb) || !asf_append_u16(mbody, wm_to_asf_ext_type(a->type)) ||
+                    !asf_append_u32(mbody, (uint32_t)a->value.size()) ||
+                    !asf_append_bytes(mbody, wn.c_str(), nb) ||
+                    !asf_append_bytes(mbody, a->value.data(), a->value.size())) {
+                    ::close(fd); return E_OUTOFMEMORY;
+                }
+                lib_written++;
+            }
+            if (lib_written > 0) {
+                tt_wr16_le(mbody.data(), lib_written);
+                if (!asf_append_bytes(kept_ext_subs, kAsfMetaLibGuid, 16) ||
+                    !asf_append_u64(kept_ext_subs, 24u + mbody.size()) ||
+                    !asf_append_bytes(kept_ext_subs, mbody.data(), mbody.size())) {
+                    ::close(fd); return E_OUTOFMEMORY;
+                }
+            }
+        }
+        if (kept_ext_subs.size() > 0xFFFFFFFFu) { ::close(fd); return E_OUTOFMEMORY; }
+        uint32_t ext_sz = (uint32_t)kept_ext_subs.size();
+        if (!asf_append_bytes(new_hdr, kAsfHdrExtGuid, 16) || !asf_append_u64(new_hdr, 46ull + (uint64_t)ext_sz) ||
+            !asf_append_bytes(new_hdr, kAsfHdrExtRes1, 16) || !asf_append_u16(new_hdr, 6) ||
+            !asf_append_u32(new_hdr, ext_sz) ||
+            !asf_append_bytes(new_hdr, kept_ext_subs.data(), kept_ext_subs.size())) {
+            ::close(fd); return E_OUTOFMEMORY;
+        }
+        new_nobj++;
+    }
+
+    tt_wr64_le(new_hdr.data() + 16, new_hdr.size());
+    tt_wr32_le(new_hdr.data() + 24, new_nobj);
+    uint64_t tail_sz = orig_file_sz - orig_hdr_sz;
+    uint64_t new_file_sz = (uint64_t)new_hdr.size() + tail_sz;
+    if (fprop_off != SIZE_MAX && fprop_off + 48 <= new_hdr.size())
+        tt_wr64_le(new_hdr.data() + fprop_off + 40, new_file_sz);
+
+    /* Stream new header + original Data/Index tail in 64 KiB chunks into a sibling temp file, then atomic rename */
+    static std::atomic<uint64_t> s_asf_tmp_seq{0};
+    uint64_t seq = s_asf_tmp_seq.fetch_add(1, std::memory_order_relaxed);
+    std::string tmp_path = path + ".ttasf." + std::to_string((unsigned long)getpid()) + "." +
+                           std::to_string((unsigned long long)seq) + "." + std::to_string((unsigned long long)tt_monotonic_100ns());
+    int out_fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, sb.st_mode & 0777);
+    if (out_fd < 0) { ::close(fd); return (HRESULT)0x80070005u /* E_ACCESSDENIED */; }
+
+    bool ok = tt_write_all_fd(out_fd, new_hdr.data(), new_hdr.size());
+    if (ok && tail_sz > 0) {
+        std::vector<BYTE> chunk(65536);
+        uint64_t off = orig_hdr_sz;
+        while (off < orig_file_sz) {
+            size_t want = (size_t)std::min<uint64_t>(chunk.size(), orig_file_sz - off);
+            if (!tt_pread_all(fd, chunk.data(), want, (off_t)off) || !tt_write_all_fd(out_fd, chunk.data(), want)) {
+                ok = false;
+                break;
+            }
+            off += want;
+        }
+    }
+    ::close(fd);
+    if (ok) (void)tt_fd_sync(out_fd, false);
+    int cerr = tt_fd_close_error(out_fd);
+    if (::close(out_fd) != 0 || cerr != 0) ok = false;
+    if (!ok || ::rename(tmp_path.c_str(), path.c_str()) != 0) {
+        ::unlink(tmp_path.c_str());
+        return E_FAIL;
+    }
+    return S_OK;
+}
+
 class Editor final : public tt::Com<Editor, IWMMetadataEditor2_> {
     WmCore core_;
     HeaderInfo header_{ this, &core_ };
+    std::string edit_path_;
 public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -5165,15 +5550,54 @@ public:
     }
     HRESULT WINAPI Open(const WCHAR *path) override
     {
-        if (!path) return E_INVALIDARG;
+        if (!path) return E_POINTER;
         size_t plen = 0;
         if (!tt_safe_cwcsnlen(path, 32767, &plen)) return E_POINTER;
         char *u = tt_mf_unix_url(path);
+        if (!u) return E_OUTOFMEMORY;
         tt::UnwindLock l(core_.lock);
         if (core_.is_open()) { free(u); return NS_E_INVALID_REQUEST; }
-        HRESULT hr = core_.open(u, nullptr, false);
+        int fd = tt_open_regular_ro(u);
+        if (fd < 0) {
+            int e = errno;
+            free(u);
+            return (e == ENOENT || e == ENOTDIR) ? NS_E_FILE_OPEN_FAILED : NS_E_INVALID_DATA;
+        }
+        struct stat sb{};
+        if (fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode) || sb.st_size < 30) {
+            ::close(fd);
+            free(u);
+            return NS_E_INVALID_DATA;
+        }
+        BYTE head30[30];
+        if (!tt_pread_all(fd, head30, 30, 0) || memcmp(head30, kAsfHdrGuid, 16) != 0) {
+            ::close(fd);
+            free(u);
+            return NS_E_INVALID_DATA;
+        }
+        uint64_t hdr_sz = tt_rd64_le(head30 + 16);
+        if (hdr_sz < 30 || hdr_sz > (uint64_t)sb.st_size || hdr_sz > (uint64_t)SIZE_MAX) {
+            ::close(fd);
+            free(u);
+            return NS_E_INVALID_DATA;
+        }
+        std::vector<BYTE> hdr;
+        if (!tt::try_alloc_probe((size_t)hdr_sz)) {
+            ::close(fd);
+            free(u);
+            return E_OUTOFMEMORY;
+        }
+        hdr.resize((size_t)hdr_sz);
+        bool rd_ok = tt_pread_all(fd, hdr.data(), hdr.size(), 0);
+        ::close(fd);
+        if (!rd_ok) { free(u); return NS_E_INVALID_DATA; }
+        /* Open via FFmpeg core when available (populates streams/duration/markers), then overlay exact ASF metadata */
+        (void)core_.open(u, nullptr, false);
+        asf_parse_header_metadata(hdr.data(), hdr.size(), core_);
+        core_.editor_open = true;
+        edit_path_ = u;
         free(u);
-        return hr;
+        return S_OK;
     }
     HRESULT WINAPI OpenEx(const WCHAR *path, DWORD, DWORD) override { return Open(path); }
     HRESULT WINAPI Close() override
@@ -5181,22 +5605,29 @@ public:
         std::vector<AllocBox *> old_allocs;
         {
             tt::UnwindLock l(core_.lock);
-            if (!core_.is_open()) return NS_E_INVALID_REQUEST;
+            if (!core_.is_open()) return S_OK;
             for (auto &s : core_.streams) {
                 if (s.alloc_stream) { old_allocs.push_back(s.alloc_stream); s.alloc_stream = nullptr; }
                 if (s.alloc_output) { old_allocs.push_back(s.alloc_output); s.alloc_output = nullptr; }
             }
             core_.close();
+            edit_path_.clear();
         }
         for (AllocBox *b : old_allocs) b->release();
         return S_OK;
     }
     HRESULT WINAPI Flush() override
     {
-        tt::ScopedLock l(core_.lock);
-        if (!core_.is_open()) return NS_E_INVALID_REQUEST;
-        TT_FIXME("wmvcore: IWMMetadataEditor::Flush (writing attributes)\n");
-        return E_NOTIMPL;
+        std::string path;
+        std::vector<Attr> snap;
+        {
+            tt::ScopedLock l(core_.lock);
+            if (!core_.is_open()) return S_OK;
+            if (edit_path_.empty()) return NS_E_INVALID_REQUEST;
+            path = edit_path_;
+            snap = core_.attrs;
+        }
+        return asf_flush_file(path, snap);
     }
 };
 

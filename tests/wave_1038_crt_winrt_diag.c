@@ -539,7 +539,9 @@ static void test_symsrv_store(void)
     CHECK(r && !lstrcmpiA(r, deep_want) && GetFileAttributesA(deep_want) != INVALID_FILE_ATTRIBUTES);
     DeleteFileA(deep_want);
     SetLastError(0xdead);
-    CHECK(store(GetCurrentProcess(), srv, exe, 0x01 /* SYMSTOREOPT_COMPRESS */) == NULL && GetLastError() == ERROR_NOT_SUPPORTED);
+    r = store(GetCurrentProcess(), srv, exe, 0x01 /* SYMSTOREOPT_COMPRESS */);
+    CHECK(r != NULL && GetLastError() == 0 && GetFileAttributesA(r) != INVALID_FILE_ATTRIBUTES);
+    if (r) DeleteFileA(r);
     SetLastError(0xdead);
     CHECK(store(GetCurrentProcess(), "srv*https://example.invalid/symbols", exe, 0) == NULL && GetLastError() == ERROR_NOT_SUPPORTED);
     SetLastError(0xdead);

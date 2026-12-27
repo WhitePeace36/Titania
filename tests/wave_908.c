@@ -348,7 +348,7 @@ static void test_renderers_and_graph(void)
             LONG v = 0;
             CHECK_HR(IVideoWindow_get_Visible(vw, &v), VFW_E_NOT_CONNECTED);
             CHECK_HR(IVideoWindow_put_FullScreenMode(vw, OATRUE), E_NOTIMPL);
-            CHECK_HR(IVideoWindow_get_FullScreenMode(vw, &v), E_NOTIMPL);
+            CHECK_HR(IVideoWindow_get_FullScreenMode(vw, &v), VFW_E_NOT_CONNECTED);
             IVideoWindow_Release(vw);
         }
         CHECK_HR(IBaseFilter_QueryInterface(vr, &IID_IBasicVideo, (void **)&bv), S_OK);

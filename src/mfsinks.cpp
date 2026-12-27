@@ -1830,7 +1830,13 @@ public:
     }
     HRESULT WINAPI DetachObject() override
     {
-        return E_NOTIMPL;
+        if (is_grabber_) return E_NOTIMPL;
+        ComRef<IMFMediaSink_> detached;
+        {
+            tt::ScopedLock l(lock_);
+            detached.swap(sink_);
+        }
+        return S_OK;
     }
 };
 }   /* namespace tt_mfsinks */
