@@ -95,7 +95,7 @@ bool to_base64_try(const BYTE *d, DWORD n, bool wrap, bool cr, bool eol_end, boo
     return flush();
 }
 /* stop_at_junk: CRYPT_STRING_BASE64 ends the data at a foreign character after whole 4-character groups (Win11 26100) */
-bool from_base64(const char *s, size_t n, tt::TryBuf &out, bool &oom, bool stop_at_junk = false, bool uri = false)
+bool from_base64(const char *s, size_t n, tt::TryBuf &out, bool &oom, bool stop_at_junk = false, bool uri = false, bool strict = false)
 {
     unsigned char chunk[1024];
     size_t cpos = 0;
@@ -116,7 +116,17 @@ bool from_base64(const char *s, size_t n, tt::TryBuf &out, bool &oom, bool stop_
         char c = s[i++];
         if (c == '\r' || c == '\n' || c == ' ' || c == '\t') continue;
         if (c == '=') {
-            if (grp == 0) return flush();
+            if (grp == 0) {
+                if (strict) {
+                    int eqs = 1;
+                    while (i < n) {
+                        char c2 = s[i++];
+                        if (c2 == '\r' || c2 == '\n' || c2 == ' ' || c2 == '\t') continue;
+                        if (c2 != '=' || ++eqs > 3) return false;
+                    }
+                }
+                return flush();
+            }
             int need = 4 - grp, eqs = 1;
             while (eqs < need && i < n) {
                 char c2 = s[i++];
@@ -125,6 +135,12 @@ bool from_base64(const char *s, size_t n, tt::TryBuf &out, bool &oom, bool stop_
                 eqs++;
             }
             if (eqs < need) return false;
+            if (strict) {
+                while (i < n) {
+                    char c2 = s[i++];
+                    if (c2 != '\r' && c2 != '\n' && c2 != ' ' && c2 != '\t') return false;
+                }
+            }
             if (grp == 1 && !putb((unsigned char)(((acc << 2) | 4u) & 0xFF))) return false;
             return flush();
         }
@@ -462,27 +478,28 @@ static BOOL string_to_binary(const char *s, size_t slen, bool wide, DWORD flags,
     tt::TryBuf v;
     DWORD skip_pos = 0, resolved = type;
     bool ok = false;
+    bool strict = (flags & 0x20000000u) != 0;   /* CRYPT_STRING_STRICT */
     switch (type) {
     case 1:
-        ok = from_base64(s, slen, v, oom, true);
+        ok = from_base64(s, slen, v, oom, !strict, false, strict);
         resolved = 1;
         break;
     case 0xd:   /* CRYPT_STRING_BASE64URI */
-        ok = from_base64(s, slen, v, oom, false, true);
+        ok = from_base64(s, slen, v, oom, false, true, strict);
         resolved = 0xd;
         break;
     case 0: case 3: case 9: {
         size_t bo = 0, bl = 0;
-        if (find_pem(s, slen, &bo, &bl, &skip_pos)) ok = from_base64(s + bo, bl, v, oom);
+        if (find_pem(s, slen, &bo, &bl, &skip_pos)) ok = from_base64(s + bo, bl, v, oom, false, false, strict);
         resolved = type;
         break;
     }
     case 6: {   /* CRYPT_STRING_BASE64_ANY */
         size_t bo = 0, bl = 0;
-        if (find_pem(s, slen, &bo, &bl, &skip_pos) && from_base64(s + bo, bl, v, oom)) { ok = true; resolved = 0; }
+        if (find_pem(s, slen, &bo, &bl, &skip_pos) && from_base64(s + bo, bl, v, oom, false, false, strict)) { ok = true; resolved = 0; }
         else if (!oom) {
             tt_set_last_error(ERROR_INVALID_DATA);
-            reset_buf(v); skip_pos = 0; ok = from_base64(s, slen, v, oom); resolved = 1;
+            reset_buf(v); skip_pos = 0; ok = from_base64(s, slen, v, oom, false, false, strict); resolved = 1;
         }
         break;
     }
@@ -492,11 +509,11 @@ static BOOL string_to_binary(const char *s, size_t slen, bool wide, DWORD flags,
         break;
     case 7: {   /* CRYPT_STRING_ANY */
         size_t bo = 0, bl = 0;
-        if (find_pem(s, slen, &bo, &bl, &skip_pos) && from_base64(s + bo, bl, v, oom)) { ok = true; resolved = 0; }
+        if (find_pem(s, slen, &bo, &bl, &skip_pos) && from_base64(s + bo, bl, v, oom, false, false, strict)) { ok = true; resolved = 0; }
         else if (!oom) {
             tt_set_last_error(ERROR_INVALID_DATA);
             reset_buf(v); skip_pos = 0;
-            if (from_base64(s, slen, v, oom) && v.size() > 0) { ok = true; resolved = 1; }
+            if (from_base64(s, slen, v, oom, false, false, strict) && v.size() > 0) { ok = true; resolved = 1; }
             else if (oom) { break; }
             /* the raw-bytes fallback is the A form's only: W fails with ERROR_INVALID_USER_BUFFER (Win11 26100) */
             else if (wide) { tt_set_last_error(1784 /* ERROR_INVALID_USER_BUFFER */); return FALSE; }

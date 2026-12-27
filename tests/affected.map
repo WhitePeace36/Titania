@@ -17659,3 +17659,9 @@ src/mfengine.cpp                     ^test_stubs_p0_w1_1440\b
 src/mfdxgi.cpp                       ^test_stubs_p0_w1_1440\b
 src/ntmarta.cpp                      ^test_stubs_p0_w1_1440\b
 tests/test_stubs_p0_w1_1440.c        ^test_stubs_p0_w1_1440\b
+src/kernel32_sysinfo.cpp             ^test_s135_w1_1440\b
+src/menu.cpp                         ^test_s135_w1_1440\b
+src/com_runtime.cpp                  ^test_s135_w1_1440\b
+src/propsys.cpp                      ^test_s135_w1_1440\b
+src/crypt_msg.cpp                    ^test_s135_w1_1440\b
+tests/test_s135_w1_1440.c            ^test_s135_w1_1440\b

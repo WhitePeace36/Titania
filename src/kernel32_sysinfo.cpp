@@ -344,11 +344,11 @@ static NTSTATUS verify_version(const OSVERSIONINFOEXW_ *v, DWORD types, ULONGLON
     if (types & 0x4) ok &= ver_cmp(have_build, lv.build, cond(2));
     if (types & 0x8) ok &= ver_cmp(have_platform, lv.platform, cond(3));
     if (types & 0x80) ok &= ver_cmp(have_product, lv.product, cond(7));
-    if (types & 0x40) {   /* suite: VER_AND = all named bits present, VER_OR = any (none named: passes); others invalid */
+    if ((types & 0x40) && lv.suite) {   /* suite: empty mask passes before condition check (Win11 26100); non-empty requires VER_AND/VER_OR */
         const WORD have_suite = live_suite_mask();
         int c = cond(6);
         if (c != 6 && c != 7) return (NTSTATUS)0xC000000D;
-        ok &= c == 7 ? (!lv.suite || (have_suite & lv.suite) != 0) : (have_suite & lv.suite) == lv.suite;
+        ok &= c == 7 ? (have_suite & lv.suite) != 0 : (have_suite & lv.suite) == lv.suite;
     }
     return ok ? 0 : (NTSTATUS)0xC0000059;
 }

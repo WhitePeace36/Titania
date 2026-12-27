@@ -5172,7 +5172,11 @@ static WINAPI HRESULT tt_InitPropVariantFromStringAsVector(const WCHAR *psz, PRO
     if (!psz) return S_OK;
     size_t len = 0;
     if (!tt_peek_len(psz, &len)) return E_INVALIDARG_;
-    if (len == 0) return S_OK;
+    if (len == 0) {
+        empty.vt = VT_VECTOR | VT_LPWSTR;
+        write_pv(ppropvar, empty);
+        return S_OK;
+    }
     std::vector<std::u16string> parts;
     size_t pos = 0;
     while (pos <= len) {
@@ -5196,7 +5200,11 @@ static WINAPI HRESULT tt_InitPropVariantFromStringAsVector(const WCHAR *psz, PRO
         }
         pos = semi + 1;
     }
-    if (parts.empty()) return S_OK;
+    if (parts.empty()) {
+        empty.vt = VT_VECTOR | VT_LPWSTR;
+        write_pv(ppropvar, empty);
+        return S_OK;
+    }
     size_t ptr_bytes = 0;
     if (!tt::checked_mul(parts.size(), sizeof(const WCHAR *), &ptr_bytes) || !tt::try_alloc_probe(ptr_bytes))
         return E_OUTOFMEMORY_;

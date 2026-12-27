@@ -567,15 +567,36 @@ static WINAPI BOOL tt_SetMenuDefaultItem(HMENU h, UINT pos, UINT bypos)
     i->state |= 0x1000;   /* MFS_DEFAULT */
     return TRUE;
 }
+static UINT menu_default_item_locked(const menu *m, UINT bypos, UINT flags, const menu **seen, int depth)
+{
+    seen[depth] = m;
+    for (size_t k = 0; k < m->items.size(); k++) {
+        const item &it = m->items[k];
+        if (!(it.state & 0x1000u /* MFS_DEFAULT */)) continue;
+        if ((it.state & 3u /* MF_GRAYED | MF_DISABLED */) && !(flags & 1u /* GMDI_USEDISABLED */))
+            continue;
+        if (it.sub && (flags & 2u /* GMDI_GOINTOPOPUPS */) && depth < MAX_MENU_DEPTH) {
+            MenuRef sub = get_menu(it.sub);
+            if (sub) {
+                bool cyc = false;
+                for (int j = 0; j <= depth; j++) if (seen[j] == sub.get()) { cyc = true; break; }
+                if (!cyc) {
+                    UINT r = menu_default_item_locked(sub.get(), bypos, flags, seen, depth + 1);
+                    if (r != (UINT)-1) return r;
+                }
+            }
+        }
+        return bypos ? (UINT)k : it.id;
+    }
+    return (UINT)-1;
+}
 static WINAPI UINT tt_GetMenuDefaultItem(HMENU h, UINT bypos, UINT flags)
 {
-    (void)flags;
     MenuRef m = get_menu(h);
     if (!m) { tt_set_last_error(1401); return (UINT)-1; }
     tt::ScopedLock l(menu_lock);
-    for (size_t k = 0; k < m->items.size(); k++)
-        if (m->items[k].state & 0x1000) return bypos ? (UINT)k : m->items[k].id;
-    return (UINT)-1;
+    const menu *seen[MAX_MENU_DEPTH + 1];
+    return menu_default_item_locked(m.get(), bypos, flags, seen, 0);
 }
 typedef struct { UINT cbSize, fMask, fType, fState, wID; HMENU hSubMenu; HANDLE hbmpChecked, hbmpUnchecked; ULONG_PTR dwItemData; LPWSTR dwTypeData; UINT cch; HANDLE hbmpItem; } MII;
 TT_ASSERT64(sizeof(MII) == 80, "MENUITEMINFOW layout");

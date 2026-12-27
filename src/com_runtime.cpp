@@ -2400,7 +2400,7 @@ public:
         if (!o || !tt_mem_readable(o, sizeof(DWORD))) return E_POINTER;
         DWORD cb = 0;
         memcpy(&cb, o, sizeof(cb));
-        if (cb < 16u /* sizeof(BIND_OPTS) */ || cb > sizeof opts_) return E_INVALIDARG;
+        if (cb < sizeof(DWORD) || cb > sizeof opts_) return E_INVALIDARG;
         if (!tt_mem_readable(o, cb)) return E_POINTER;
         uint8_t buf[sizeof opts_];
         memcpy(buf, o, cb);
