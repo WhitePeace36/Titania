@@ -176,7 +176,7 @@ static void test_shell_paths(void)
     wcscpy(b, L"shell32.dll,-12");
     CHECK(PathParseIconLocationW(b) == -12 && !wcscmp(b, L"shell32.dll"), "negative index");
     CHECK(mex(L".hidden", L"", 0x80) == S_FALSE, "unknown flag");
-    CHECK(mex(L".hidden", L"", 0) == S_OK, "empty spec");
+    CHECK(mex(L".hidden", L"", 0) == S_FALSE, "empty spec");
 }
 
 static const GUID iid_qa = { 0xc46ca590, 0x3c3f, 0x11d2, { 0xbe, 0xe6, 0x00, 0x00, 0xf8, 0x05, 0xca, 0x57 } };

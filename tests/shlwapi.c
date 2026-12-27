@@ -292,7 +292,7 @@ static void test_path_strings(void)
     CHECK(PathMatchSpecA(pa, "* .ext") && PathMatchSpecA(pa, "*. ext") && !PathMatchSpecA(pa, "* . ext") && PathMatchSpecW(L"a b.txt", L"a b.txt"));
     CHECK(PathMatchSpecExA("ab", "a b", PMSF_NORMAL | PMSF_DONT_STRIP_SPACES) == S_FALSE && PathMatchSpecExA("ab", "a b", PMSF_NORMAL) == S_OK);
     CHECK(PathMatchSpecA("ab", "a b") && !PathMatchSpecA("ab", "a  b") && !PathMatchSpecA("ab", "ab ") && PathMatchSpecA("x.c", "*.h; * .c"));
-    CHECK(PathMatchSpecW(L"a.txt", L"") && PathMatchSpecExW(L"a.txt", L"", PMSF_NORMAL) == S_OK);   /* an empty spec matches (Windows 10.0.26100) */
+    CHECK(PathMatchSpecW(L"a.txt", L"") && PathMatchSpecExW(L"a.txt", L"", PMSF_NORMAL) == S_FALSE);   /* empty spec matches in PathMatchSpec, S_FALSE in PathMatchSpecEx (Win11 26100) */
     CHECK(PathMatchSpecA(pa, "*.e?t") && !PathMatchSpecA(pa, "filename.ext") && PathMatchSpecA(pa, "*bar\\filename.ext"));
     CHECK(PathMatchSpecA(pa, " foo; *.ext") && PathMatchSpecA("noext", "*.*") && PathMatchSpecW(L"A.TXT", L"*.txt") && !PathMatchSpecA(NULL, "*"));
     CHECK(PathMatchSpecExA("a.c", "*.h;*.c", PMSF_NORMAL) == S_FALSE && PathMatchSpecExA("a.c", "*.h;*.c", PMSF_MULTIPLE) == S_OK);

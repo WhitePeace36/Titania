@@ -98,8 +98,7 @@ public:
     {
         if (!flags) return E_POINTER;
         GUID a, b;
-        if (GetGUID(MF_MT_MAJOR_TYPE, &a) < 0) {   /* Win11: no major type here -> S_FALSE, flags untouched; NULL other -> E_INVALIDARG */
-            if (other) return S_FALSE;
+        if (GetGUID(MF_MT_MAJOR_TYPE, &a) < 0) {   /* Win11 26100: missing major type -> E_INVALIDARG, *flags = 0 */
             *flags = 0;
             return E_INVALIDARG;
         }
@@ -413,7 +412,7 @@ public:
         has_duration_ = false;
         flags_ = 0;
     }
-    HRESULT WINAPI GetSampleFlags(DWORD *flags) override { if (!flags) return E_POINTER; *flags = flags_; return S_OK; }
+    HRESULT WINAPI GetSampleFlags(DWORD *flags) override { if (!flags) return E_INVALIDARG; *flags = flags_; return S_OK; }
     HRESULT WINAPI SetSampleFlags(DWORD flags) override { flags_ = flags; return S_OK; }
     HRESULT WINAPI GetSampleTime(LONGLONG *t) override { if (!t) return E_INVALIDARG; if (!has_time_) return MF_E_NO_SAMPLE_TIMESTAMP; *t = time_; return S_OK; }
     HRESULT WINAPI SetSampleTime(LONGLONG t) override { time_ = t; has_time_ = true; return S_OK; }

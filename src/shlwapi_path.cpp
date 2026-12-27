@@ -487,7 +487,7 @@ template <class C> static HRESULT WINAPI match_spec_ex(const C *name, const C *s
     if (!name && !spec) return S_FALSE;
     if (!name || !spec) return E_INVALIDARG;
     if (flags & ~(DWORD)(PMSF_MULTIPLE | PMSF_DONT_STRIP_SPACES)) return S_FALSE;   /* unknown flags match nothing (Win11 26100) */
-    if (!*spec) return S_OK;   /* an empty spec matches everything (Windows 10.0.26100) */
+    if (!*spec) return S_FALSE;   /* Win11 26100: empty spec does not match in PathMatchSpecEx */
     if (!(flags & PMSF_MULTIPLE)) {
         if (!(flags & PMSF_DONT_STRIP_SPACES)) while (*spec == ' ') spec++;
         return match_mask(name, spec, spec + slen(spec), !(flags & PMSF_DONT_STRIP_SPACES)) ? S_OK : S_FALSE;
@@ -502,7 +502,7 @@ template <class C> static HRESULT WINAPI match_spec_ex(const C *name, const C *s
 }
 template <class C> static BOOL WINAPI match_spec(const C *name, const C *spec)
 {
-    return name && spec && match_spec_ex(name, spec, PMSF_MULTIPLE) == S_OK;
+    return name && spec && (!*spec || match_spec_ex(name, spec, PMSF_MULTIPLE) == S_OK);
 }
 /* PathUndecorate: "name[n].ext" -> "name.ext" (ASCII digits only, at least nothing else in the brackets) */
 template <class C> static void WINAPI undecorate(C *p)
@@ -887,7 +887,7 @@ static HRESULT match_spec_a(const char *n, const char *s, DWORD f)   /* '?' is o
 {
     return !n || !s || (tt_str_ascii(n) && tt_str_ascii(s)) ? match_spec_ex(n, s, f) : match_spec_ex(to_w(n).c_str(), to_w(s).c_str(), f);
 }
-static WINAPI BOOL tt_PathMatchSpecA(const char *n, const char *s) { return n && s && match_spec_a(n, s, PMSF_MULTIPLE) == S_OK; }
+static WINAPI BOOL tt_PathMatchSpecA(const char *n, const char *s) { return n && s && (!*s || match_spec_a(n, s, PMSF_MULTIPLE) == S_OK); }
 static WINAPI BOOL tt_PathMatchSpecW(const WCHAR *n, const WCHAR *s) { return match_spec(n, s); }
 static WINAPI HRESULT tt_PathMatchSpecExA(const char *n, const char *s, DWORD f) { return match_spec_a(n, s, f); }
 static WINAPI HRESULT tt_PathMatchSpecExW(const WCHAR *n, const WCHAR *s, DWORD f) { return match_spec_ex(n, s, f); }

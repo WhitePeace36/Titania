@@ -1554,7 +1554,8 @@ static UINT get_bits(HGDIOBJ h, int type, UINT n, BYTE *out)
     mf_obj *m = get_mf(h, type);
     if (!m) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
     if (!out) return (UINT)m->data.size();
-    UINT c = n < m->data.size() ? n : (UINT)m->data.size();
+    if (type == G_ENHMETAFILE && (size_t)n < m->data.size()) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
+    UINT c = (size_t)n < m->data.size() ? n : (UINT)m->data.size();
     if (c && (!tt_mem_writable(out, c) || !tt_poke_copy(out, m->data.data(), c))) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     return c;
 }
@@ -1583,8 +1584,11 @@ static WINAPI UINT tt_GetEnhMetaFileHeader(HGDIOBJ h, UINT n, void *out)
     mf_obj *m = get_mf(h, G_ENHMETAFILE);
     if (!m) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
     UINT hs = get32(&m->data[4]);
+    if (hs > 108u) hs = 108u;                                 /* ENHMETAHEADER struct size (excludes description/pixelformat tail) */
     if (hs > m->data.size()) hs = (UINT)m->data.size();      /* a header claiming more than the file */
     if (!out) return hs;
+    UINT min_hdr = hs < 88u ? hs : 88u;                      /* Win11: reject < ENHMETAHEADER v1 (88B); allow 88/100/108B callers */
+    if (n < min_hdr) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
     UINT c = n < hs ? n : hs;
     if (c && (!tt_mem_writable(out, c) || !tt_poke_copy(out, m->data.data(), c))) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     return c;
@@ -2593,6 +2597,7 @@ static WINAPI BOOL tt_EnumEnhMetaFile(HDC h, HGDIOBJ hemf, emfenumproc_t fn, LPA
 }
 static WINAPI BOOL tt_PlayEnhMetaFile(HDC h, HGDIOBJ hemf, const RECT *r)
 {
+    if (!h) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!gdi_get_dc(h) || !hemf) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }   /* no picture: before the rect (Win11 26100) */
     if (!r) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!tt_mem_readable(r, sizeof *r)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }

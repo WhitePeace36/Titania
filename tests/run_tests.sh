@@ -7653,6 +7653,7 @@ run "test_s122_u32_comctl_1440 (Sweep-122 Wave C: S122-OPEN-5/6/7/8/9/20/21/22/2
 run "test_s122_gdip_wic_1440 (Sweep-122 Wave D: S122-OPEN-10/23/24/25/26 Win11 26100 GDI+ LockBits/Pen/WorldBounds/MeasureString & WIC Clipper/FlipRotator)" "TEST_S122_GDIP_WIC_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_s122_gdip_wic_1440.exe
 run "test_s123_w1_reg_1440 (Sweep-123 Wave 1 Registry: NFP-30/21/22/27/24/25 Win11 26100 parity)" "TEST_S123_W1_REG_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_s123_w1_reg_1440.exe
 run "test_s123_w4_sh_gdi_1440 (Sweep 123 Wave 4: CMS-02/09/16/57/59/60 shell/url/memstream/gdi_text/clipboard/atom Win11 26100 parity)" "TEST_S123_W4_SH_GDI_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_s123_w4_sh_gdi_1440.exe
+run "test_s123_w6_mf_path_1440 (Sweep-123 Wave 6: S123-CMS-07/39/40/52/53 PathMatchSpecEx empty, IMFMediaType::IsEqual no-major, IMFSample::GetSampleFlags NULL, PlayEnhMetaFile NULL hdc, GetEnhMetaFileBits/Header short buffer)" "TEST_S123_W6_MF_PATH_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_s123_w6_mf_path_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

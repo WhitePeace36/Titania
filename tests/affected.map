@@ -16846,3 +16846,9 @@ src/gdi_text.cpp                   ^test_s123_w4_sh_gdi_1440\b
 src/clipboard.cpp                  ^test_s123_w4_sh_gdi_1440\b
 src/atom.cpp                       ^test_s123_w4_sh_gdi_1440\b
 tests/test_s123_w4_sh_gdi_1440.c   ^test_s123_w4_sh_gdi_1440\b
+# Sweep-123 Wave 6 (S123-CMS-07/39/40/52/53: shlwapi_path, mfplat, metafile, clipboard CF_METAFILEPICT)
+src/shlwapi_path.cpp               ^test_s123_w6_mf_path_1440\b
+src/mfplat.cpp                     ^test_s123_w6_mf_path_1440\b
+src/metafile.cpp                   ^test_s123_w6_mf_path_1440\b
+src/clipboard.cpp                  ^test_s123_w6_mf_path_1440\b
+tests/test_s123_w6_mf_path_1440.c  ^test_s123_w6_mf_path_1440\b

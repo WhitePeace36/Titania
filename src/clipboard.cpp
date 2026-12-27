@@ -2175,11 +2175,13 @@ HANDLE synthesize(UINT want)
                 if (gwmf(hemf, n, bits, 8 /* MM_ANISOTROPIC */, dc) == n) {
                     if (HANDLE hmf = smf(n, bits)) {
                         METAFILEPICT_ mp = { 8 /* MM_ANISOTROPIC */, 0, 0, hmf };
-                        struct { DWORD type, size; RECT bounds, frame; } emh{};
+                        BYTE eh[108] = {};
                         auto geh = g32<UINT (WINAPI *)(HANDLE, UINT, void *)>("GetEnhMetaFileHeader");
-                        if (geh && geh(hemf, sizeof emh, &emh) >= sizeof emh) {
-                            mp.xExt = emh.frame.right - emh.frame.left;
-                            mp.yExt = emh.frame.bottom - emh.frame.top;
+                        if (geh && geh(hemf, sizeof eh, eh) >= 40) {
+                            RECT frame;
+                            memcpy(&frame, eh + 24, sizeof frame);
+                            mp.xExt = frame.right - frame.left;
+                            mp.yExt = frame.bottom - frame.top;
                         }
                         out = global_from_fixed(&mp, sizeof mp);
                         if (!out) g32<BOOL (WINAPI *)(HANDLE)>("DeleteMetaFile")(hmf);

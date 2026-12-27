@@ -330,7 +330,7 @@ static void test_mf_objects(void)
         DWORD fl = 0xDEAD;
         IMFMediaType_SetGUID(a, &MF_MT_SUBTYPE, &MFAudioFormat_PCM);
         IMFMediaType_SetGUID(b, &MF_MT_MAJOR_TYPE, &MFMediaType_Audio);
-        CHECK(IMFMediaType_IsEqual(a, b, &fl) == S_FALSE && fl == 0xDEAD, "no major: S_FALSE flags %lx", fl);
+        CHECK(IMFMediaType_IsEqual(a, b, &fl) == E_INVALIDARG && fl == 0, "no major: E_INVALIDARG flags %lx", fl);
         CHECK(IMFMediaType_IsEqual(a, NULL, &fl) == E_INVALIDARG && fl == 0, "no major, NULL other: flags %lx", fl);
         fl = 0xDEAD;
         CHECK(IMFMediaType_IsEqual(b, a, &fl) == E_INVALIDARG && fl == 0, "other without major %lx", fl);
