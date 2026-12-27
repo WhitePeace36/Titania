@@ -17349,3 +17349,13 @@ src/proclist.cpp                     ^test_h21_s6_p0_stack_1440\b
 src/builtin_programs.cpp             ^test_h21_s6_p0_stack_1440\b
 src/frame_trace.cpp                  ^test_h21_s6_p0_stack_1440\b
 tests/test_h21_s6_p0_stack_1440.c    ^test_h21_s6_p0_stack_1440\b
+src/controls_ref.h                   ^test_h21_s3_p0_ui_1440\b
+src/user32_geom.cpp                  ^test_h21_s3_p0_ui_1440\b
+src/imm.cpp                          ^test_h21_s3_p0_ui_1440\b
+src/user32_hooks.cpp                 ^test_h21_s3_p0_ui_1440\b
+src/user32_rawinput.cpp              ^test_h21_s3_p0_ui_1440\b
+src/shobj.cpp                        ^test_h21_s3_p0_ui_1440\b
+src/dinput.cpp                       ^test_h21_s3_p0_ui_1440\b
+src/windows_storage.cpp              ^test_h21_s3_p0_ui_1440\b
+src/shortcuts.cpp                    ^test_h21_s3_p0_ui_1440\b
+tests/test_h21_s3_p0_ui_1440.c       ^test_h21_s3_p0_ui_1440\b

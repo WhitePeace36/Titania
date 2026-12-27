@@ -2978,15 +2978,24 @@ WINAPI LONG_PTR tt_user32::extra_read_xthread(tt_window *w, int idx, size_t n)
     if (!x) tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
     return r;
 }
-/* controls_ref.h: cross-thread read/attach/pin/detach/cleanup of control slot 0 synchronized under win_lock */
-static std::unordered_map<const tt_window *, const tt::ctl_ops *> g_ctl_ops;
+/* controls_ref.h: cross-thread read/attach/pin/detach/cleanup of control slot 0 synchronized under win_lock.
+ * Per-HWND-slot atomic type tag array (demand-paged BSS) lets same-thread fast paths verify ctl_ops lock-free. */
 namespace tt {
-bool tt_ctl_extra_xthread(tt_window *w, void **out)
+static_assert(TT_XWIN_MAX == 65536, "tt_ctl_ops_slots size must match TT_XWIN_MAX");
+const ctl_ops *tt_ctl_ops_slots[65536];
+static inline uint32_t ctl_slot_idx(const tt_window *w) { return (uint32_t)(uintptr_t)w->hwnd & 0xFFFFu; }
+
+bool tt_ctl_extra_xthread(tt_window *w, const ctl_ops *expected_ops, void **out)
 {
     pthread_mutex_lock(&win_lock);
     void *s = nullptr;
-    bool ok = w->extra && w->ctl_attached;
-    if (ok) memcpy(&s, w->extra, sizeof s);
+    bool ok = false;
+    if (w->extra && w->ctl_attached) {
+        if (__atomic_load_n(&tt_ctl_ops_slots[ctl_slot_idx(w)], __ATOMIC_ACQUIRE) == expected_ops) {
+            s = __atomic_load_n(reinterpret_cast<void *const *>(w->extra), __ATOMIC_ACQUIRE);
+            ok = s != nullptr;
+        }
+    }
     pthread_mutex_unlock(&win_lock);
     if (out) *out = s;
     return ok;
@@ -2996,8 +3005,8 @@ bool tt_ctl_attach_extra(tt_window *w, void *s, const ctl_ops *ops)
     pthread_mutex_lock(&win_lock);
     bool ok = false;
     if (w->extra && !w->ctl_attached) {
-        memcpy(w->extra, &s, sizeof s);
-        g_ctl_ops[w] = ops;
+        __atomic_store_n(reinterpret_cast<void **>(w->extra), s, __ATOMIC_RELEASE);
+        __atomic_store_n(&tt_ctl_ops_slots[ctl_slot_idx(w)], ops, __ATOMIC_RELEASE);
         __atomic_store_n(&w->ctl_attached, true, __ATOMIC_RELEASE);
         ok = true;
     }
@@ -3010,30 +3019,29 @@ void *tt_ctl_pin_xthread(HWND h, const ctl_ops *expected_ops)
     tt_window *w = tt_window_get(h);
     void *s = nullptr;
     if (w && w->extra && w->ctl_attached) {
-        memcpy(&s, w->extra, sizeof s);
-        if (s) {
-            auto it = g_ctl_ops.find(w);
-            if (it != g_ctl_ops.end() && it->second && it->second == expected_ops) it->second->addref(s);
-            else s = nullptr;
+        const ctl_ops *ops = __atomic_load_n(&tt_ctl_ops_slots[ctl_slot_idx(w)], __ATOMIC_ACQUIRE);
+        if (ops && ops == expected_ops) {
+            s = __atomic_load_n(reinterpret_cast<void *const *>(w->extra), __ATOMIC_ACQUIRE);
+            if (s) ops->addref(s);
         }
     }
     pthread_mutex_unlock(&win_lock);
     return s;
 }
-void *tt_ctl_detach_extra(tt_window *w, const ctl_ops **ops_out)
+void *tt_ctl_detach_extra(tt_window *w, const ctl_ops *expected_ops, const ctl_ops **ops_out)
 {
     if (ops_out) *ops_out = nullptr;
     if (!w) return nullptr;
     pthread_mutex_lock(&win_lock);
     void *s = nullptr;
     if (w->extra && w->ctl_attached) {
-        memcpy(&s, w->extra, sizeof s);
-        void *nil = nullptr;
-        memcpy(w->extra, &nil, sizeof nil);
-        auto it = g_ctl_ops.find(w);
-        if (it != g_ctl_ops.end()) {
-            if (ops_out) *ops_out = it->second;
-            g_ctl_ops.erase(it);
+        uint32_t idx = ctl_slot_idx(w);
+        const ctl_ops *ops = __atomic_load_n(&tt_ctl_ops_slots[idx], __ATOMIC_ACQUIRE);
+        if (ops == expected_ops) {
+            s = __atomic_load_n(reinterpret_cast<void *const *>(w->extra), __ATOMIC_ACQUIRE);
+            __atomic_store_n(&tt_ctl_ops_slots[idx], (const ctl_ops *)nullptr, __ATOMIC_RELEASE);
+            __atomic_store_n(reinterpret_cast<void **>(w->extra), (void *)nullptr, __ATOMIC_RELEASE);
+            if (ops_out) *ops_out = ops;
         }
     }
     pthread_mutex_unlock(&win_lock);
@@ -3044,17 +3052,14 @@ void tt_ctl_destroy_locked(tt_window *w, void **s_out, const ctl_ops **ops_out)
     *s_out = nullptr;
     *ops_out = nullptr;
     if (!w) return;
+    uint32_t idx = ctl_slot_idx(w);
     if (w->extra && w->ctl_attached) {
-        memcpy(s_out, w->extra, sizeof *s_out);
-        void *nil = nullptr;
-        memcpy(w->extra, &nil, sizeof nil);
+        *s_out = __atomic_load_n(reinterpret_cast<void *const *>(w->extra), __ATOMIC_ACQUIRE);
+        __atomic_store_n(reinterpret_cast<void **>(w->extra), (void *)nullptr, __ATOMIC_RELEASE);
     }
+    *ops_out = __atomic_load_n(&tt_ctl_ops_slots[idx], __ATOMIC_ACQUIRE);
+    __atomic_store_n(&tt_ctl_ops_slots[idx], (const ctl_ops *)nullptr, __ATOMIC_RELEASE);
     __atomic_store_n(&w->ctl_attached, false, __ATOMIC_RELEASE);
-    auto it = g_ctl_ops.find(w);
-    if (it != g_ctl_ops.end()) {
-        *ops_out = it->second;
-        g_ctl_ops.erase(it);
-    }
 }
 }
 void *tt_dlgproc_raw(HWND h)

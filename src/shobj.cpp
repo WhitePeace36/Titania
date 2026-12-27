@@ -77,6 +77,9 @@ static_assert(sizeof(tt_shared_page) <= PAGE_SIZE_, "shared page");
  * group. */
 constexpr unsigned GROUP_SOFT = 31, GROUP_HARD = 127, SOFT_RELAYS = 32;
 constexpr size_t RELAY_STACK = 64 << 10;   /* on top of the static TLS glibc carves from it (x86-64: ~50 KB) */
+struct futex_waitv_ { uint64_t val, uaddr; uint32_t flags, reserved; };   /* the same layout for 32-bit processes */
+constexpr uint32_t FUTEX2_SIZE_U32_ = 0x02, FUTEX2_PRIVATE_ = 128;
+
 struct reg_entry { tt_object *o; tt_shobj *s; uint32_t last_seq; };
 struct reg_group {
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -84,6 +87,8 @@ struct reg_group {
     unsigned n = 0;           /* grows only under groups_lock (and lock), shrinks under lock */
     bool running = false;     /* its relay thread started (under groups_lock) */
     reg_entry e[GROUP_HARD];
+    futex_waitv_ relay_w[GROUP_HARD + 1];   /* owned exclusively by this group's relay_main thread */
+    tt_object *relay_fire[GROUP_HARD];
 };
 pthread_mutex_t groups_lock = PTHREAD_MUTEX_INITIALIZER;   /* taken before a group's lock */
 std::vector<reg_group *> *groups;   /* never destroyed: no static destructor at exit while relays run */
@@ -91,15 +96,12 @@ unsigned groups_unstarted;          /* groups whose relay could not start (retri
 int relay_starts_left = -1;         /* test hook (TITANIA_TEST_HOOKS=1, TT_TEST_RELAY_STARTS=n): later thread starts fail */
 uint64_t next_local_id;
 
-struct futex_waitv_ { uint64_t val, uaddr; uint32_t flags, reserved; };   /* the same layout for 32-bit processes */
-constexpr uint32_t FUTEX2_SIZE_U32_ = 0x02, FUTEX2_PRIVATE_ = 128;
-
 void *relay_main(void *arg)
 {
     reg_group *g = (reg_group *)arg;
     pthread_setname_np(pthread_self(), "tt-shobj-relay");
-    futex_waitv_ w[GROUP_HARD + 1];
-    tt_object *fire[GROUP_HARD];
+    futex_waitv_ *w = g->relay_w;
+    tt_object **fire = g->relay_fire;
     uint32_t ctl_seen = 0;
     unsigned nw = 0;
     long r = -1;              /* the first pass builds the list */
@@ -270,8 +272,8 @@ std::string ns_dir(void)
     const char *pfx = tt_prefix ? tt_prefix : "";
     uint64_t h = tt_fnv1a_64(pfx, strlen(pfx));
     char b[64]; snprintf(b, sizeof b, "titania-%08llx-%llx", (unsigned long long)(h & 0xFFFFFFFF), (unsigned long long)tt_pidns_id());
-    char t[PATH_MAX];
-    return tt_shared_run_dir(b, t, sizeof t) ? t : "/nonexistent/" + std::string(b);
+    tt::Malloc<char> t((char *)malloc(PATH_MAX));
+    return (t && tt_shared_run_dir(b, t.get(), PATH_MAX)) ? std::string(t.get()) : "/nonexistent/" + std::string(b);
 }
 }
 /* path (from /proc) is a file of the folder of named objects, a section's for one: nothing the program knows as a file */
@@ -956,12 +958,18 @@ again:
         out->fd = fd;
         return true;
     }
-    fsec_page h;
+    std::unique_ptr<fsec_page> h(new (std::nothrow) fsec_page);
+    if (!h) {
+        ns_release(fd, path.c_str());
+        close(fd);
+        *err = ERROR_NOT_ENOUGH_MEMORY;
+        return false;
+    }
     int data = -1;
     ssize_t r;
-    do { r = pread(fd, &h, sizeof h, 0); } while (r < 0 && errno == EINTR);
-    if (r != (ssize_t)sizeof h || h.magic != FSEC_MAGIC) *err = ERROR_INVALID_HANDLE;
-    else data = fsec_reach(h, err);
+    do { r = pread(fd, h.get(), sizeof *h, 0); } while (r < 0 && errno == EINTR);
+    if (r != (ssize_t)sizeof *h || h->magic != FSEC_MAGIC) *err = ERROR_INVALID_HANDLE;
+    else data = fsec_reach(*h, err);
     if (data < 0) {
         ns_release(fd, path.c_str());
         const bool went = !ns_linked(fd);
@@ -973,7 +981,7 @@ again:
         return false;
     }
     out->slot = fsec_add(fd, data);
-    out->fd = data; out->hold = fd; out->size = h.size; out->prot = h.prot;
+    out->fd = data; out->hold = fd; out->size = h->size; out->prot = h->prot;
     return true;
 }
 void tt_named_section_unhold(int hold, int slot, const char *name)

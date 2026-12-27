@@ -1363,10 +1363,12 @@ public:
         this->AddRef();
         tt::UnwindUndo self_undo(this, [](void *p) { static_cast<DeviceT<C> *>(p)->Release(); });
         tt::UnwindUndo o_undo(o.heap ? (void *)o.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
-        std::vector<dobj> snapshot;
-        pthread_mutex_lock(&v_->lock); snapshot = v_->objs; pthread_mutex_unlock(&v_->lock);
+        auto *snapshot = new (std::nothrow) std::vector<dobj>();
+        if (!snapshot) { o_undo.end(); self_undo.end(); this->Release(); return DIERR_OUTOFMEMORY; }
+        tt::UnwindUndo snap_undo(snapshot, [](void *p) { delete static_cast<std::vector<dobj> *>(p); });
+        pthread_mutex_lock(&v_->lock); *snapshot = v_->objs; pthread_mutex_unlock(&v_->lock);
         HRESULT hr = DI_OK;
-        for (const dobj &ob : snapshot) {
+        for (const dobj &ob : *snapshot) {
             DWORD t = flags & 0xFF;
             if (t && !(t & ob.type & 0xFF)) continue;
             if ((flags & DIDFT_FFACTUATOR) && !(ob.type & DIDFT_FFACTUATOR)) continue;
@@ -1379,6 +1381,8 @@ public:
             { tt::AppCall app; cont = cb(o.get(), ctx); }
             if (cont == DIENUM_STOP) break;
         }
+        snap_undo.end();
+        delete snapshot;
         o_undo.end();
         self_undo.end();
         this->Release();
@@ -1422,7 +1426,11 @@ public:
         HRESULT hr = DI_OK;
         Device *dv = v_;
         bool is_gp = false;                                     /* filled after dv->lock: tt_joy_hid_path may rescan sysfs */
-        tt_joy_info gp_info = {};
+        std::unique_ptr<tt_joy_info> gp_info;
+        if (id == DIPROP_GUIDANDPATH) {
+            gp_info.reset(new (std::nothrow) tt_joy_info{});
+            if (!gp_info) return DIERR_OUTOFMEMORY;
+        }
         bool want_user = false;                                 /* read under di_lock after dv->lock (strict lock order) */
         DWORD out_dw = 0;
         uint32_t joy = 0;
@@ -1504,7 +1512,7 @@ public:
             case DIPROP_GUIDANDPATH: {
                 if (i >= 0 || dv->d.kind != JOY) { hr = DIERR_UNSUPPORTED; break; }
                 is_gp = true;
-                gp_info = dv->d.info;
+                *gp_info = dv->d.info;
                 break;
             }
             case DIPROP_APPDATA: {
@@ -1519,8 +1527,8 @@ public:
         }
         pthread_mutex_unlock(&dv->lock);
         if (has_dw && id == DIPROP_JOYSTICKID) {                /* joyGetPosEx's number, also after a replug (takes joystick locks) */
-            tt_joy_info ji;
-            int n = tt_joy_winmm_index(dv->find_joy(&ji) ? ji.id : joy);
+            std::unique_ptr<tt_joy_info> ji(new (std::nothrow) tt_joy_info{});
+            int n = tt_joy_winmm_index((ji && dv->find_joy(ji.get())) ? ji->id : joy);
             if (n >= 0) { out_dw = (DWORD)n; pthread_mutex_lock(&dv->lock); dv->number = out_dw; pthread_mutex_unlock(&dv->lock); }
         }
         if (has_dw) ((DIPROPDWORD_ *)h)->dwData = out_dw;
@@ -1540,7 +1548,7 @@ public:
             DIPROPGUIDANDPATH_ *gp = (DIPROPGUIDANDPATH_ *)h;
             gp->guidClass = GUID_DEVCLASS_HIDCLASS;
             char path[200];
-            tt_joy_hid_path(&gp_info, path, sizeof path);
+            tt_joy_hid_path(gp_info.get(), path, sizeof path);
             copy_name(gp->wszPath, path, 260);
         }
         return hr;
@@ -3112,8 +3120,11 @@ public:
         this->AddRef();
         tt::UnwindUndo self_undo(this, [](void *p) { static_cast<DInputBase *>(p)->Release(); });
         tt::UnwindUndo inst_undo(inst.heap ? (void *)inst.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
+        auto *all = new (std::nothrow) std::vector<dev_desc>(all_devices());
+        if (!all) { inst_undo.end(); self_undo.end(); this->Release(); return DIERR_OUTOFMEMORY; }
+        tt::UnwindUndo all_undo(all, [](void *p) { delete static_cast<std::vector<dev_desc> *>(p); });
         HRESULT hr = DI_OK;
-        for (const dev_desc &d : all_devices()) {
+        for (const dev_desc &d : *all) {
             if (di8 ? !type_matches8(d, type) : !type_matches7(d, type)) continue;
             if ((flags & DIEDFL_FORCEFEEDBACK) && !d.ff) continue;
             if (!tt_code_callable((const void *)cb)) { hr = DIERR_INVALIDPARAM; break; }
@@ -3123,6 +3134,8 @@ public:
             { tt::AppCall app; cont = cb(inst.get(), ctx); }
             if (cont == DIENUM_STOP) break;
         }
+        all_undo.end();
+        delete all;
         inst_undo.end();
         self_undo.end();
         this->Release();
@@ -3202,38 +3215,42 @@ public:
         GUID zero_g{};
         if (af_snap.guidActionMap == zero_g) return DIERR_INVALIDPARAM;
         if (!this->s_->version) return DIERR_NOTINITIALIZED;
-        std::string uname;
-        if (user && !probe_user_str(user, uname)) return E_POINTER_;
-        ensure_joy_listener();
-        std::vector<dev_desc> matched;
-        for (const dev_desc &d : all_devices()) {
-            if ((flags & DIEDBSFL_FORCEFEEDBACK) && !d.ff) continue;
-            pthread_mutex_lock(&di_lock);
-            std::string own = owner_get_locked(d.instance);
-            pthread_mutex_unlock(&di_lock);
-            bool want_this = (flags & DIEDBSFL_THISUSER) != 0;
-            bool want_avail = (flags & DIEDBSFL_AVAILABLEDEVICES) != 0;
-            if (want_this || want_avail) {
-                bool is_avail = own.empty();
-                bool is_this = !own.empty() && (uname.empty() || own == uname);
-                if (!((want_this && is_this) || (want_avail && is_avail))) continue;
+        auto *matched = new (std::nothrow) std::vector<dev_desc>();
+        if (!matched) return DIERR_OUTOFMEMORY;
+        {
+            std::string uname;
+            if (user && !probe_user_str(user, uname)) { delete matched; return E_POINTER_; }
+            ensure_joy_listener();
+            for (const dev_desc &d : all_devices()) {
+                if ((flags & DIEDBSFL_FORCEFEEDBACK) && !d.ff) continue;
+                pthread_mutex_lock(&di_lock);
+                std::string own = owner_get_locked(d.instance);
+                pthread_mutex_unlock(&di_lock);
+                bool want_this = (flags & DIEDBSFL_THISUSER) != 0;
+                bool want_avail = (flags & DIEDBSFL_AVAILABLEDEVICES) != 0;
+                if (want_this || want_avail) {
+                    bool is_avail = own.empty();
+                    bool is_this = !own.empty() && (uname.empty() || own == uname);
+                    if (!((want_this && is_this) || (want_avail && is_avail))) continue;
+                }
+                matched->push_back(d);
             }
-            matched.push_back(d);
         }
+        tt::UnwindUndo matched_undo(matched, [](void *p) { delete static_cast<std::vector<dev_desc> *>(p); });
         tt::GuestScratch<DIDEVICEINSTANCE_T<C>> inst;
-        if (!inst) return DIERR_OUTOFMEMORY;
+        if (!inst) { matched_undo.end(); delete matched; return DIERR_OUTOFMEMORY; }
         tt::UnwindUndo inst_undo(inst.heap ? (void *)inst.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
         HRESULT hr = DI_OK;
-        for (size_t i = 0; i < matched.size(); i++) {
+        for (size_t i = 0; i < matched->size(); i++) {
             if (!tt_code_callable((const void *)cb)) { hr = DIERR_INVALIDPARAM; break; }
-            const dev_desc &d = matched[i];
+            const dev_desc &d = (*matched)[i];
             DeviceT<C>::fill_instance(inst.get(), (DWORD)sizeof(*inst.get()), d, 0x800);
             Device *v = make_device(d, 0x800);
-            if (!v) { inst_undo.end(); return DIERR_OUTOFMEMORY; }
+            if (!v) { inst_undo.end(); matched_undo.end(); delete matched; return DIERR_OUTOFMEMORY; }
             DeviceT<C> *t = new (std::nothrow) DeviceT<C>(v);
-            if (!t) { v->release(); inst_undo.end(); return DIERR_OUTOFMEMORY; }
+            if (!t) { v->release(); inst_undo.end(); matched_undo.end(); delete matched; return DIERR_OUTOFMEMORY; }
             if (sizeof(C) == 2) v->w = (DeviceT<WCHAR> *)(void *)t; else v->a = (DeviceT<char> *)(void *)t;
-            DWORD rem = (DWORD)(matched.size() - 1 - i);
+            DWORD rem = (DWORD)(matched->size() - 1 - i);
             tt::UnwindUndo undo(t, [](void *p) { static_cast<DeviceT<C> *>(p)->Release(); });
             BOOL cont;
             { tt::AppCall app; cont = cb(inst.get(), t, DIEDBS_MAPPEDPRI1, rem, ctx); }
@@ -3242,6 +3259,8 @@ public:
             if (cont == DIENUM_STOP) break;
         }
         inst_undo.end();
+        matched_undo.end();
+        delete matched;
         return hr;
     }
     HRESULT WINAPI ConfigureDevices(void *, void *, DWORD, void *) override { return DIERR_UNSUPPORTED; }
@@ -3629,23 +3648,30 @@ public:
         tt::GuestScratch<TypeBuf> tb;
         if (!tb) return DIERR_OUTOFMEMORY;
         tt::UnwindUndo tb_undo(tb.heap ? (void *)tb.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
-        tt_joy_list_buf js;
-        std::vector<std::u16string> seen;
-        seen.reserve((size_t)js.n);
+        struct EnumTypesState {
+            tt_joy_list_buf js;
+            std::vector<std::u16string> seen;
+        };
+        auto *st = new (std::nothrow) EnumTypesState();
+        if (!st) { tb_undo.end(); return DIERR_OUTOFMEMORY; }
+        tt::UnwindUndo st_undo(st, [](void *p) { delete static_cast<EnumTypesState *>(p); });
+        st->seen.reserve((size_t)st->js.n);
         HRESULT hr = DI_OK;
-        for (int i = 0; i < js.n; i++) {
-            joy_type_name(js[i], tb->t);
+        for (int i = 0; i < st->js.n; i++) {
+            joy_type_name(st->js[i], tb->t);
             bool dup = false;
-            for (const auto &prev : seen) {
+            for (const auto &prev : st->seen) {
                 if (wcs_ieq((const WCHAR *)prev.c_str(), tb->t)) { dup = true; break; }
             }
             if (dup) continue;
             if (!tt_code_callable((const void *)cb)) { hr = DIERR_INVALIDPARAM; break; }
-            seen.emplace_back((const char16_t *)tb->t);
+            st->seen.emplace_back((const char16_t *)tb->t);
             BOOL cont;
             { tt::AppCall app; cont = cb(tb->t, ctx); }
             if (cont == DIENUM_STOP) break;
         }
+        st_undo.end();
+        delete st;
         tb_undo.end();
         return hr;
     }

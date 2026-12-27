@@ -616,10 +616,28 @@ static __attribute__((noinline)) bool cwp_marshal_call(tt_window *w, UINT m, WPA
 
     HWND h = w->hwnd;
     bool was_gone = w->destroyed;
-    alignas(16) uint8_t stack_buf[CWP_BUF_SZ];
-    alignas(16) uint8_t clean[CWP_BUF_SZ];
-    uint8_t *buf = stack_buf;
-    std::optional<tt::ItemText> item;   /* LB_GETTEXT, CB_GETLBTEXT: a procedure that writes more than it said must not hit this frame */
+    constexpr size_t CWP_SMALL = 256;
+    alignas(16) uint8_t small_buf[CWP_SMALL];
+    alignas(16) uint8_t small_clean[CWP_SMALL];
+    struct HeapBuf {
+        void *p = nullptr;
+        ~HeapBuf() { if (p) tt_heap_free(p); }
+    } hb, hc;
+    uint8_t *buf = small_buf;
+    uint8_t *clean = small_clean;
+    auto ensure_bufs = [&](size_t need, bool force_heap_buf) -> bool {
+        if (force_heap_buf || need > CWP_SMALL) {
+            hb.p = tt_heap_alloc(need, true);
+            if (!hb.p) return false;
+            buf = (uint8_t *)hb.p;
+        }
+        if (need > CWP_SMALL) {
+            hc.p = tt_heap_alloc(need, true);
+            if (!hc.p) return false;
+            clean = (uint8_t *)hc.p;
+        }
+        return true;
+    };
     WPARAM eff_wp = wp;
     LPARAM eff_lp = lp;
     DWORD wp_tmp = 0, lp_tmp = 0;
@@ -638,9 +656,10 @@ static __attribute__((noinline)) bool cwp_marshal_call(tt_window *w, UINT m, WPA
         if (!tt_mem_readable((const void *)lp, sizeof(COPYDATASTRUCT_))) { *out_res = 0; return true; }
         COPYDATASTRUCT_ cds{}; memcpy(&cds, (const void *)lp, sizeof cds);
         size_t extra = (cds.lpData && cds.cbData) ? (size_t)cds.cbData : 1u;
-        if (extra > sizeof(stack_buf) - sizeof(COPYDATASTRUCT_)) return false;
+        if (extra > CWP_BUF_SZ - sizeof(COPYDATASTRUCT_)) return false;
         if (cds.lpData && cds.cbData && !tt_mem_readable(cds.lpData, cds.cbData)) { *out_res = 0; return true; }
         sz = sizeof(COPYDATASTRUCT_) + extra;
+        if (!ensure_bufs(sz, false)) return false;
         memset(buf, 0, sz);
         if (cds.lpData) {
             if (cds.cbData) memcpy(buf + sizeof(COPYDATASTRUCT_), cds.lpData, cds.cbData);
@@ -665,15 +684,14 @@ static __attribute__((noinline)) bool cwp_marshal_call(tt_window *w, UINT m, WPA
             lb_max_chars = (size_t)len + 1u;
             sz = lb_max_chars * text_csz;
             if (sz < 2048u) sz = 2048u;
-            item.emplace((LRESULT)(sz / 2 - 1));
-            if (!item->data) return false;
-            buf = (uint8_t *)item->data;
-            memset(clean, 0, sz);
+            /* LB_GETTEXT / CB_GETLBTEXT: separate program-heap block so an overrunning wndproc cannot hit this frame or clean. */
+            if (!ensure_bufs(sz, true)) return false;
             eff_lp = (LPARAM)buf;
         }
     } else {
         if (copy_in && !tt_mem_readable((const void *)lp, sz)) { *out_res = 0; return true; }
         if (copy_out && !tt_mem_writable((void *)lp, sz)) { *out_res = 0; return true; }
+        if (!ensure_bufs(sz, false)) return false;
         memset(buf, 0, sz);
         if (copy_in) memcpy(buf, (const void *)lp, sz);
         if (is_emline) { WORD cap = (WORD)text_cap; memcpy(buf, &cap, sizeof cap); }
@@ -681,6 +699,8 @@ static __attribute__((noinline)) bool cwp_marshal_call(tt_window *w, UINT m, WPA
         memcpy(clean, buf, sz);
         eff_lp = (LPARAM)buf;
     }
+    tt::UnwindUndo u_buf(hb.p, [](void *p) { if (p) tt_heap_free(p); });
+    tt::UnwindUndo u_clean(hc.p, [](void *p) { if (p) tt_heap_free(p); });
 
     auto restore_buf = [&]() {
         memcpy(buf, clean, sz);

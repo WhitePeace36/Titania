@@ -4511,12 +4511,15 @@ static WINAPI HRESULT tt_ws_BrokerAppSiloShellItemsForApplicationUserModelId(con
 {
     if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
     *ppv = nullptr;
-    std::u16string aumid;
-    if (!tt_windows_storage::read_wstr(pszAumid, aumid, 1024) || aumid.empty()) return E_INVALIDARG;
+    {
+        std::u16string aumid;
+        if (!tt_windows_storage::read_wstr(pszAumid, aumid, 1024) || aumid.empty()) return E_INVALIDARG;
+    }
     if (!psia || !tt_probe_com_slots(psia, { 0 }, false)) return E_INVALIDARG;
-    if (!riid || !tt_mem_readable(riid, sizeof(*riid))) return E_INVALIDARG;
+    GUID iid{};
+    if (!riid || !tt_peek_copy(&iid, riid, sizeof(iid))) return E_INVALIDARG;
     tt::AppCall app;
-    return psia->QueryInterface(*riid, ppv);
+    return psia->QueryInterface(iid, ppv);
 }
 static WINAPI HRESULT tt_ws_BrokerAppSiloShellItemsForPackageFamilyName(const WCHAR *pszPfn, tt::IUnknown *psia, const GUID *riid, void **ppv)
 {
@@ -4643,10 +4646,14 @@ static WINAPI HRESULT tt_ws_STORAGE_PathIsEqualOrSubFolderOfKnownFolders(const W
     std::u16string path;
     if (!tt_windows_storage::read_wstr(pszPath, path) || path.empty()) return E_INVALIDARG;
     if (cKnownFolders == 0) return S_OK;
-    if (!pKnownFolders || cKnownFolders > 4096 || !tt_mem_readable(pKnownFolders, cKnownFolders * sizeof(GUID))) return E_INVALIDARG;
+    size_t kf_bytes = 0;
+    if (!pKnownFolders || !tt::checked_mul((size_t)cKnownFolders, sizeof(GUID), &kf_bytes) ||
+        !tt_mem_readable(pKnownFolders, kf_bytes)) return E_INVALIDARG;
     for (UINT i = 0; i < cKnownFolders; i++) {
+        GUID kf_id{};
+        if (!tt_peek_copy(&kf_id, &pKnownFolders[i], sizeof(kf_id))) return E_INVALIDARG;
         WCHAR *kf = nullptr;
-        if (SUCCEEDED(tt_ws_SHGetKnownFolderPath(&pKnownFolders[i], 0, nullptr, &kf)) && kf) {
+        if (SUCCEEDED(tt_ws_SHGetKnownFolderPath(&kf_id, 0, nullptr, &kf)) && kf) {
             std::u16string kfs;
             bool hit = tt_windows_storage::read_wstr(kf, kfs) && tt_windows_storage::path_is_equal_or_under(path, kfs);
             tt_windows_storage::cotask_free(kf);
@@ -4897,11 +4904,15 @@ static WINAPI HRESULT tt_ws_STORAGE_FillResultWithNullForKeys(tt_windows_storage
 {
     if (!pStore || !tt_probe_com_slots(pStore, { 6 }, false)) return E_INVALIDARG;
     if (cKeys == 0) return S_OK;
-    if (!rgKeys || cKeys > 4096 || !tt_mem_readable(rgKeys, cKeys * sizeof(*rgKeys))) return E_INVALIDARG;
+    size_t key_bytes = 0;
+    if (!rgKeys || !tt::checked_mul((size_t)cKeys, sizeof(*rgKeys), &key_bytes) ||
+        !tt_mem_readable(rgKeys, key_bytes)) return E_INVALIDARG;
     BYTE empty_pv[24] = {}; /* VT_EMPTY PROPVARIANT */
     for (UINT i = 0; i < cKeys; i++) {
+        tt_windows_storage::PROPERTYKEY_ws key{};
+        if (!tt_peek_copy(&key, &rgKeys[i], sizeof(key))) return E_INVALIDARG;
         HRESULT hr = E_FAIL;
-        { tt::AppCall app; hr = pStore->SetValue(&rgKeys[i], empty_pv); }
+        { tt::AppCall app; hr = pStore->SetValue(&key, empty_pv); }
         if (FAILED(hr)) return hr;
     }
     return S_OK;
@@ -5244,16 +5255,28 @@ static WINAPI HRESULT tt_ws_SerializeLinkToText(tt::IUnknown *pLink, WCHAR **pps
     if (FAILED(hr) || !sl) return FAILED(hr) ? hr : E_NOINTERFACE;
     if (!tt_probe_com_slots(sl, { 3, 10 }, false)) { tt::com_release_safe(sl); return E_INVALIDARG; }
     tt::UnwindUndo sl_undo(static_cast<void *>(sl), [](void *p) { tt::com_release_safe(static_cast<tt_windows_storage::IShellLinkW_ws *>(p)); });
-    WCHAR path[1024] = {}, args[1024] = {};
-    { tt::AppCall app; sl->GetPath(path, 1024, nullptr, 0); }
-    { tt::AppCall app; sl->GetArguments(args, 1024); }
+    struct LinkBuf {
+        WCHAR path[1024];
+        WCHAR args[1024];
+    };
+    auto *lb = (LinkBuf *)tt_heap_alloc(sizeof(LinkBuf), true);
+    if (!lb) {
+        sl_undo.end();
+        tt::com_release_safe(sl);
+        return E_OUTOFMEMORY;
+    }
+    tt::UnwindUndo lb_undo(lb, tt_heap_free);
+    { tt::AppCall app; sl->GetPath(lb->path, 1024, nullptr, 0); }
+    { tt::AppCall app; sl->GetArguments(lb->args, 1024); }
     sl_undo.end();
     tt::com_release_safe(sl);
-    path[1023] = 0;
-    args[1023] = 0;
+    lb->path[1023] = 0;
+    lb->args[1023] = 0;
     std::u16string serialized = u"LNK1|";
-    serialized += (const char16_t *)path;
-    if (args[0]) { serialized.push_back(u'|'); serialized += (const char16_t *)args; }
+    serialized += (const char16_t *)lb->path;
+    if (lb->args[0]) { serialized.push_back(u'|'); serialized += (const char16_t *)lb->args; }
+    lb_undo.end();
+    tt_heap_free(lb);
     WCHAR *out = tt_windows_storage::cotask_dup(serialized);
     if (!out) return E_OUTOFMEMORY;
     if (!tt_poke(ppszText, out)) { tt_windows_storage::cotask_free(out); return E_POINTER; }

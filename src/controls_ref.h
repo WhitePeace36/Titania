@@ -85,21 +85,28 @@ struct CtlRef {
     T *get() const { return p; }
 };
 
-bool tt_ctl_extra_xthread(tt_window *w, void **out);                         /* user32_geom.cpp: w->extra under win_lock */
-bool tt_ctl_attach_extra(tt_window *w, void *s, const ctl_ops *ops);         /* user32_geom.cpp: publish slot 0 + ctl_attached under win_lock */
-void *tt_ctl_pin_xthread(HWND h, const ctl_ops *expected_ops);               /* user32_geom.cpp: resolve h + type-check + addref under win_lock */
-void *tt_ctl_detach_extra(tt_window *w, const ctl_ops **ops_out);            /* user32_geom.cpp: take + clear slot 0 under win_lock */
-void tt_ctl_destroy_locked(tt_window *w, void **s_out, const ctl_ops **ops_out); /* user32_geom.cpp: caller holds win_lock */
+extern const ctl_ops *tt_ctl_ops_slots[65536];                                           /* user32_geom.cpp: atomic per-HWND-slot type tag (indexed by hwnd & 0xFFFF) */
+bool tt_ctl_extra_xthread(tt_window *w, const ctl_ops *expected_ops, void **out);        /* user32_geom.cpp: w->extra + type-check under win_lock */
+bool tt_ctl_attach_extra(tt_window *w, void *s, const ctl_ops *ops);                     /* user32_geom.cpp: publish slot 0 + ctl_ops + ctl_attached under win_lock */
+void *tt_ctl_pin_xthread(HWND h, const ctl_ops *expected_ops);                           /* user32_geom.cpp: resolve h + type-check + addref under win_lock */
+void *tt_ctl_detach_extra(tt_window *w, const ctl_ops *expected_ops, const ctl_ops **ops_out); /* user32_geom.cpp: type-check + take + clear slot 0 under win_lock */
+void tt_ctl_destroy_locked(tt_window *w, void **s_out, const ctl_ops **ops_out);         /* user32_geom.cpp: caller holds win_lock */
 
 template <class T>
 inline T *ctl_state(HWND h)
 {
     tt_window *w = tt_window_get(h);
     if (!w || !w->extra || !__atomic_load_n(&w->ctl_attached, __ATOMIC_ACQUIRE)) return nullptr;
+    const ctl_ops *want = ctl_ops_for<T>();
     void *s = nullptr;
-    if (__builtin_expect(tt_thread_has_teb() && w->thread == tt_current(), 1)) s = *(void **)w->extra;
-    else tt_ctl_extra_xthread(w, &s);
-    return (T *)s;
+    if (__builtin_expect(tt_thread_has_teb() && w->thread == tt_current(), 1)) {
+        uint32_t idx = (uint32_t)(uintptr_t)w->hwnd & 0xFFFFu;
+        if (__atomic_load_n(&tt_ctl_ops_slots[idx], __ATOMIC_ACQUIRE) == want)
+            s = __atomic_load_n(reinterpret_cast<void *const *>(w->extra), __ATOMIC_ACQUIRE);
+    } else {
+        tt_ctl_extra_xthread(w, want, &s);
+    }
+    return static_cast<T *>(s);
 }
 
 template <class T>
@@ -107,11 +114,15 @@ inline CtlRef<T> ctl_pin(HWND h)
 {
     tt_window *w = tt_window_get(h);
     if (!w) return CtlRef<T>();
+    const ctl_ops *want = ctl_ops_for<T>();
     if (__builtin_expect(tt_thread_has_teb() && w->thread == tt_current(), 1)) {
         if (!w->extra || !__atomic_load_n(&w->ctl_attached, __ATOMIC_ACQUIRE)) return CtlRef<T>();
-        return CtlRef<T>(*(T **)w->extra);
+        uint32_t idx = (uint32_t)(uintptr_t)w->hwnd & 0xFFFFu;
+        if (__atomic_load_n(&tt_ctl_ops_slots[idx], __ATOMIC_ACQUIRE) != want) return CtlRef<T>();
+        void *p = __atomic_load_n(reinterpret_cast<void *const *>(w->extra), __ATOMIC_ACQUIRE);
+        return CtlRef<T>(static_cast<T *>(p));
     }
-    return CtlRef<T>(static_cast<T *>(tt_ctl_pin_xthread(h, ctl_ops_for<T>())), typename CtlRef<T>::adopt_t{});
+    return CtlRef<T>(static_cast<T *>(tt_ctl_pin_xthread(h, want)), typename CtlRef<T>::adopt_t{});
 }
 
 template <class T>
@@ -140,7 +151,7 @@ inline void ctl_detach(HWND h)
     tt_window *w = tt_window_get(h);
     if (!w) return;
     const ctl_ops *ops = nullptr;
-    void *p = tt_ctl_detach_extra(w, &ops);
+    void *p = tt_ctl_detach_extra(w, ctl_ops_for<T>(), &ops);
     if (p) {
         if (ops) ops->detach(p);
         else {

@@ -4,7 +4,9 @@
 #include "util/nosuspend.h"
 #include "util/steam_input_filter.h"
 #include "util/tls_pointer.h"
+#include "util/try_alloc.h"
 #include "user32_rawpads.h"
+#include <memory>
 
 namespace tt_user32 { extern uint32_t raw_seq[RAW_RING]; }
 
@@ -135,12 +137,32 @@ static WINAPI BOOL tt_RegisterRawInputDevices(const RAWINPUTDEVICE *d, UINT n, U
     if (sz != sizeof(RAWINPUTDEVICE)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!n || !d) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     NTSTATUS probe_st = 0;
-    if (n > 0x10000 || !tt_probe_read_range(d, (size_t)n * sizeof *d, &probe_st)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
-    std::vector<RAWINPUTDEVICE> in(d, d + n);
-    for (const RAWINPUTDEVICE &e : in)
+    size_t in_bytes = 0;
+    if (!tt::checked_mul((size_t)n, sizeof *d, &in_bytes) || !tt_probe_read_range(d, in_bytes, &probe_st)) {
+        tt_set_last_error(ERROR_NOACCESS_);
+        return FALSE;
+    }
+    if (!tt::try_alloc_probe(in_bytes)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    std::vector<RAWINPUTDEVICE> in(n);
+    if (!tt_peek_copy(in.data(), d, in_bytes)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+    size_t n_notify = 0, n_add = 0;
+    for (const RAWINPUTDEVICE &e : in) {
         if (DWORD err = raw_check(e)) { tt_set_last_error(err); return FALSE; }
+        if (!(e.dwFlags & RIDEV_REMOVE)) {
+            n_add++;
+            if ((e.dwFlags & RIDEV_DEVNOTIFY) && e.hwndTarget) n_notify++;
+        }
+    }
     desktop_init_for_rawinput();
     std::vector<RAWINPUTDEVICE> notify;
+    if (n_notify) {
+        size_t nbytes = 0;
+        if (!tt::checked_mul(n_notify, sizeof(RAWINPUTDEVICE), &nbytes) || !tt::try_alloc_probe(nbytes)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        notify.reserve(n_notify);
+    }
     bool pads = false, pads_changed;
     bool drop_coalesced_mm = false;
     HWND mm_target = nullptr;
@@ -149,6 +171,19 @@ static WINAPI BOOL tt_RegisterRawInputDevices(const RAWINPUTDEVICE *d, UINT n, U
     if (pads) raw_pads_look();
     tt_shm_ensure_init();
     pthread_mutex_lock(&raw_lock);
+    auto reserve_regs = [&](std::vector<RAWINPUTDEVICE> &regs) -> bool {
+        size_t want = 0, rbytes = 0;
+        if (!tt::checked_add(regs.size(), n_add, &want)) return false;
+        if (want <= regs.capacity()) return true;
+        if (!tt::checked_mul(want, sizeof(RAWINPUTDEVICE), &rbytes) || !tt::try_alloc_probe(rbytes)) return false;
+        regs.reserve(want);
+        return true;
+    };
+    if (n_add && (!reserve_regs(raw_regs) || !reserve_regs(app_raw_regs))) {
+        pthread_mutex_unlock(&raw_lock);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     bool was_mouse_nolegacy = raw_nolegacy(raw_mouse_rt);
     for (const RAWINPUTDEVICE &e : in) {
         if (!(e.dwFlags & RIDEV_REMOVE) && (e.dwFlags & RIDEV_DEVNOTIFY) && e.hwndTarget) notify.push_back(e);
@@ -693,9 +728,10 @@ static bool raw_device_name(HANDLE dev, char *out, size_t n)
         snprintf(kept.name, sizeof kept.name, "%s", out);
         return true;
     }
-    tt_joy_info j;
-    if (v < RAW_JOY_BASE || !tt_joy_info_of((uint32_t)(v - RAW_JOY_BASE), &j)) return false;
-    tt_joy_hid_path(&j, out, n);
+    if (v < RAW_JOY_BASE) return false;
+    std::unique_ptr<tt_joy_info> j(new (std::nothrow) tt_joy_info{});
+    if (!j || !tt_joy_info_of((uint32_t)(v - RAW_JOY_BASE), j.get())) return false;
+    tt_joy_hid_path(j.get(), out, n);
     /* raw input names are upper case up to the instance part, as on Windows ("\\?\HID#VID_..&PID_..&IG_00#..."):
      * SDL looks for "IG_" there to recognise XInput pads */
     int hashes = 0;
@@ -707,10 +743,15 @@ static UINT raw_device_info(HANDLE dev, UINT cmd, void *data, UINT *size, bool w
     NTSTATUS pst;
     if (!tt_probe_write_range(size, sizeof *size, &pst)) { tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1; }
     uintptr_t v = (uintptr_t)dev;
-    tt_joy_info j = {};
-    bool joy = v >= RAW_JOY_BASE && tt_joy_info_of((uint32_t)(v - RAW_JOY_BASE), &j);
+    bool joy = false;
     raw_pad_ref pad;
-    if (joy && cmd != 0x20000007) { pad = raw_pad_of(j, cmd == 0x20000005); joy = pad != nullptr; }   /* unplugged this moment */
+    if (v >= RAW_JOY_BASE) {
+        std::unique_ptr<tt_joy_info> j(new (std::nothrow) tt_joy_info{});
+        if (j && tt_joy_info_of((uint32_t)(v - RAW_JOY_BASE), j.get())) {
+            joy = true;
+            if (cmd != 0x20000007) { pad = raw_pad_of(*j, cmd == 0x20000005); joy = pad != nullptr; }   /* unplugged this moment */
+        }
+    }
     if (v != 1 && v != 2 && !joy) { tt_set_last_error(ERROR_INVALID_HANDLE); return (UINT)-1; }
     if (cmd == 0x20000007 /* RIDI_DEVICENAME */) {                  /* size in characters */
         char name[256] = {};

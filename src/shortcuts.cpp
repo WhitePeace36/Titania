@@ -106,8 +106,8 @@ std::string data_home() { return tt_xdg_dir("XDG_DATA_HOME", "/.local/share"); }
 std::string config_home() { return tt_xdg_dir("XDG_CONFIG_HOME", "/.config"); }
 std::string self_exe()
 {
-    char b[PATH_MAX];
-    return tt_exe_link_path("/proc/self/exe", b) ? b : "titania";   /* (written down: the new file after an update) */
+    tt::Malloc<char> b((char *)malloc(PATH_MAX));
+    return (b && tt_exe_link_path("/proc/self/exe", b.get())) ? std::string(b.get()) : "titania";   /* (written down: the new file after an update) */
 }
 std::string user_name()
 {
@@ -611,8 +611,9 @@ int sync_prefix(const std::string &prefix_in, bool verbose)
     std::vector<Entry> found;
     if (is_dir(px.root + "/drive_c")) {
         std::string u = user_name();
-        char b[PATH_MAX];   /* each in the prefix's case (audit 11.1) */
-        auto at = [&](const std::string &rel) { return std::string(tt_prefix_path(b, sizeof b, px.root.c_str(), ("drive_c/" + rel).c_str())); };
+        tt::Malloc<char> b((char *)malloc(PATH_MAX));   /* each in the prefix's case (audit 11.1) */
+        if (!b) return 1;
+        auto at = [&](const std::string &rel) { return std::string(tt_prefix_path(b.get(), PATH_MAX, px.root.c_str(), ("drive_c/" + rel).c_str())); };
         collect(px, at("users/" + u + "/AppData/Roaming/Microsoft/Windows/Start Menu/Programs"), "u/", true, 0, found);
         collect(px, at("ProgramData/Microsoft/Windows/Start Menu/Programs"), "c/", true, 0, found);
         collect(px, at("users/" + u + "/Desktop"), "ud/", false, 0, found);

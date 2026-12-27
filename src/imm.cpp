@@ -24,6 +24,7 @@
 #include "util/code_ptr.h"
 #include "util/acp_cut.h"
 #include "util/guest_copy.h"
+#include "util/peek_len.h"
 #include "util/k32_alloc.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
@@ -2908,20 +2909,24 @@ static WINAPI UINT tt_ImmGetRegisterWordStyleW(void *hkl, UINT nItem, STYLEBUFW_
         if (!fn) return 0;
         bool ime_u = (g.info.fdwProperty & IME_PROP_UNICODE_) != 0;
         if (!lpStyleBuf || nItem == 0 || ime_u) { tt::AppCall ac; return fn(nItem, lpStyleBuf); }
-        if (nItem > 65536) return 0;
-        auto *tmp = (STYLEBUFA_ *)tt_heap_alloc((size_t)nItem * sizeof(STYLEBUFA_), true);
+        size_t tmp_bytes = 0;
+        if (!tt::checked_mul((size_t)nItem, sizeof(STYLEBUFA_), &tmp_bytes)) return 0;
+        auto *tmp = (STYLEBUFA_ *)tt_heap_alloc(tmp_bytes, true);
         if (!tmp) return 0;
         tt::UnwindUndo u_tmp(tmp, tt_heap_free);
         UINT r;
         { tt::AppCall ac; r = fn(nItem, tmp); }
-        if (r > 0 && r <= nItem && tt_mem_writable(lpStyleBuf, (size_t)r * sizeof(STYLEBUFW_))) {
+        size_t out_bytes = 0;
+        if (r > 0 && r <= nItem && tt::checked_mul((size_t)r, sizeof(STYLEBUFW_), &out_bytes) &&
+            tt_mem_writable(lpStyleBuf, out_bytes)) {
             for (UINT i = 0; i < r; i++) {
-                lpStyleBuf[i].dwStyle = tmp[i].dwStyle;
+                STYLEBUFW_ dst = {};
+                dst.dwStyle = tmp[i].dwStyle;
                 size_t len = strnlen(tmp[i].szDescription, 32);
                 std::u16string w = from_acp(tmp[i].szDescription, (int)len);
-                memset(lpStyleBuf[i].szDescription, 0, sizeof(lpStyleBuf[i].szDescription));
                 size_t cp = std::min(w.size(), (size_t)31);
-                if (cp) memcpy(lpStyleBuf[i].szDescription, w.data(), cp * sizeof(WCHAR));
+                if (cp) memcpy(dst.szDescription, w.data(), cp * sizeof(WCHAR));
+                if (!tt_poke_copy(&lpStyleBuf[i], &dst, sizeof(dst))) break;
             }
         }
         u_tmp.end();
@@ -2944,21 +2949,25 @@ static WINAPI UINT tt_ImmGetRegisterWordStyleA(void *hkl, UINT nItem, STYLEBUFA_
         if (!fn) return 0;
         bool ime_u = (g.info.fdwProperty & IME_PROP_UNICODE_) != 0;
         if (!lpStyleBuf || nItem == 0 || !ime_u) { tt::AppCall ac; return fn(nItem, lpStyleBuf); }
-        if (nItem > 65536) return 0;
-        auto *tmp = (STYLEBUFW_ *)tt_heap_alloc((size_t)nItem * sizeof(STYLEBUFW_), true);
+        size_t tmp_bytes = 0;
+        if (!tt::checked_mul((size_t)nItem, sizeof(STYLEBUFW_), &tmp_bytes)) return 0;
+        auto *tmp = (STYLEBUFW_ *)tt_heap_alloc(tmp_bytes, true);
         if (!tmp) return 0;
         tt::UnwindUndo u_tmp(tmp, tt_heap_free);
         UINT r;
         { tt::AppCall ac; r = fn(nItem, tmp); }
-        if (r > 0 && r <= nItem && tt_mem_writable(lpStyleBuf, (size_t)r * sizeof(STYLEBUFA_))) {
+        size_t out_bytes = 0;
+        if (r > 0 && r <= nItem && tt::checked_mul((size_t)r, sizeof(STYLEBUFA_), &out_bytes) &&
+            tt_mem_writable(lpStyleBuf, out_bytes)) {
             for (UINT i = 0; i < r; i++) {
-                lpStyleBuf[i].dwStyle = tmp[i].dwStyle;
+                STYLEBUFA_ dst = {};
+                dst.dwStyle = tmp[i].dwStyle;
                 size_t len = 0;
                 while (len < 32 && tmp[i].szDescription[len]) len++;
                 std::string a = to_acp(std::u16string((const char16_t *)tmp[i].szDescription, len));
-                memset(lpStyleBuf[i].szDescription, 0, sizeof(lpStyleBuf[i].szDescription));
                 size_t cp = std::min(a.size(), (size_t)31);
-                if (cp) memcpy(lpStyleBuf[i].szDescription, a.data(), cp);
+                if (cp) memcpy(dst.szDescription, a.data(), cp);
+                if (!tt_poke_copy(&lpStyleBuf[i], &dst, sizeof(dst))) break;
             }
         }
         u_tmp.end();
@@ -3025,22 +3034,31 @@ static LRESULT call_ime_escape(void *hkl, void *himc, UINT uEscape, void *lpData
     case 0x1004 /* IME_ESC_SET_EUDC_DICTIONARY */:
     case 0x1008 /* IME_ESC_HANJA_MODE */:
         if (wide) {
-            std::string a;
-            size_t len = 0;
-            if (tt_safe_wcsnlen((const WCHAR *)lpData, 511, &len))
-                a = to_acp(std::u16string((const char16_t *)lpData, len));
             char abuf[512] = {};
-            size_t cp = std::min(a.size(), sizeof(abuf) - 1);
-            memcpy(abuf, a.data(), cp);
+            {
+                WCHAR tmp[511];
+                size_t len = 0;
+                if (tt_safe_wcsnlen((const WCHAR *)lpData, 511, &len) && len &&
+                    tt_peek_copy(tmp, lpData, len * sizeof(WCHAR))) {
+                    std::string a = to_acp(std::u16string((const char16_t *)tmp, len));
+                    size_t cp = std::min(a.size(), sizeof(abuf) - 1);
+                    if (cp) memcpy(abuf, a.data(), cp);
+                }
+            }
             tt::AppCall ac;
             return fn(himc, uEscape, abuf);
         } else {
-            std::u16string w;
-            size_t n = 0;
-            if (tt_safe_strnlen((const char *)lpData, 1, 511, &n)) w = from_acp((const char *)lpData, (int)n);
             WCHAR wbuf[512] = {};
-            size_t cp = std::min(w.size(), (size_t)511);
-            memcpy(wbuf, w.data(), cp * sizeof(WCHAR));
+            {
+                char tmp[511];
+                size_t n = 0;
+                if (tt_safe_strnlen((const char *)lpData, 1, 511, &n) && n &&
+                    tt_peek_copy(tmp, lpData, n)) {
+                    std::u16string w = from_acp(tmp, (int)n);
+                    size_t cp = std::min(w.size(), (size_t)511);
+                    if (cp) memcpy(wbuf, w.data(), cp * sizeof(WCHAR));
+                }
+            }
             tt::AppCall ac;
             return fn(himc, uEscape, wbuf);
         }
@@ -3175,14 +3193,19 @@ static WINAPI DWORD tt_ImmGetConversionListW(void *hkl, void *himc, LPCWSTR lpSr
     if (uFlag != 1 /* GCL_CONVERSION */ && uFlag != 2 /* GCL_REVERSECONVERSION */ && uFlag != 3 /* GCL_REVERSE_LENGTH */)
         return 0;
     size_t len = 0;
-    if (!tt_safe_wcsnlen(lpSrc, 4096, &len) || len == 0 || len >= 4096) return 0;
+    if (!tt_peek_len(lpSrc, &len) || len == 0 || len > UINT32_MAX) return 0;
     if (uFlag == 3 /* GCL_REVERSE_LENGTH */) return (DWORD)len;
-    size_t str_bytes = (len + 1) * sizeof(WCHAR);
-    DWORD need = (DWORD)(sizeof(CANDIDATELIST_IMM_) + str_bytes);
+    size_t len_plus_1 = 0, str_bytes = 0, total = 0;
+    if (!tt::checked_add(len, (size_t)1, &len_plus_1) ||
+        !tt::checked_mul(len_plus_1, sizeof(WCHAR), &str_bytes) ||
+        !tt::checked_add(sizeof(CANDIDATELIST_IMM_), str_bytes, &total) ||
+        total > UINT32_MAX) return 0;
+    DWORD need = (DWORD)total;
     if (dwBufLen == 0) return need;
     if (!lpDst || dwBufLen < need || !tt_mem_writable(lpDst, need)) return 0;
-    std::u16string copy(len, 0);
-    memcpy(copy.data(), lpSrc, len * sizeof(WCHAR));
+    size_t src_bytes = len * sizeof(WCHAR);
+    tt::Malloc<WCHAR> copy((WCHAR *)malloc(src_bytes));
+    if (!copy || !tt_peek_copy(copy.get(), lpSrc, src_bytes)) return 0;
     CANDIDATELIST_IMM_ hdr = {};
     hdr.dwSize = need;
     hdr.dwStyle = 1 /* IME_CAND_READ */;
@@ -3191,10 +3214,10 @@ static WINAPI DWORD tt_ImmGetConversionListW(void *hkl, void *himc, LPCWSTR lpSr
     hdr.dwPageStart = 0;
     hdr.dwPageSize = 1;
     hdr.dwOffset[0] = sizeof(CANDIDATELIST_IMM_);
-    memcpy(lpDst, &hdr, sizeof hdr);
-    memcpy((BYTE *)lpDst + sizeof hdr, copy.data(), len * sizeof(WCHAR));
     WCHAR nul = 0;
-    memcpy((BYTE *)lpDst + sizeof hdr + len * sizeof(WCHAR), &nul, sizeof nul);
+    if (!tt_poke_copy(lpDst, &hdr, sizeof hdr) ||
+        !tt_poke_copy((BYTE *)lpDst + sizeof hdr, copy.get(), src_bytes) ||
+        !tt_poke_copy((BYTE *)lpDst + sizeof hdr + src_bytes, &nul, sizeof nul)) return 0;
     return need;
 }
 static WINAPI DWORD tt_ImmGetConversionListA(void *hkl, void *himc, LPCSTR lpSrc, void *lpDst, DWORD dwBufLen, UINT uFlag)
@@ -3206,14 +3229,17 @@ static WINAPI DWORD tt_ImmGetConversionListA(void *hkl, void *himc, LPCSTR lpSrc
     if (!lpSrc) return 0;
     if (uFlag != 1 && uFlag != 2 && uFlag != 3) return 0;
     size_t len = 0;
-    if (!tt_safe_strnlen(lpSrc, 1, 4096, &len) || len == 0 || len >= 4096) return 0;
+    if (!tt_peek_len(lpSrc, &len) || len == 0 || len > UINT32_MAX) return 0;
     if (uFlag == 3 /* GCL_REVERSE_LENGTH */) return (DWORD)len;
-    size_t str_bytes = len + 1;
-    DWORD need = (DWORD)(sizeof(CANDIDATELIST_IMM_) + str_bytes);
+    size_t str_bytes = 0, total = 0;
+    if (!tt::checked_add(len, (size_t)1, &str_bytes) ||
+        !tt::checked_add(sizeof(CANDIDATELIST_IMM_), str_bytes, &total) ||
+        total > UINT32_MAX) return 0;
+    DWORD need = (DWORD)total;
     if (dwBufLen == 0) return need;
     if (!lpDst || dwBufLen < need || !tt_mem_writable(lpDst, need)) return 0;
-    std::string copy(len, '\0');
-    memcpy(copy.data(), lpSrc, len);
+    tt::Malloc<char> copy((char *)malloc(len));
+    if (!copy || !tt_peek_copy(copy.get(), lpSrc, len)) return 0;
     CANDIDATELIST_IMM_ hdr = {};
     hdr.dwSize = need;
     hdr.dwStyle = 1;
@@ -3222,9 +3248,10 @@ static WINAPI DWORD tt_ImmGetConversionListA(void *hkl, void *himc, LPCSTR lpSrc
     hdr.dwPageStart = 0;
     hdr.dwPageSize = 1;
     hdr.dwOffset[0] = sizeof(CANDIDATELIST_IMM_);
-    memcpy(lpDst, &hdr, sizeof hdr);
-    memcpy((BYTE *)lpDst + sizeof hdr, copy.data(), len);
-    ((BYTE *)lpDst)[sizeof hdr + len] = 0;
+    char nul = 0;
+    if (!tt_poke_copy(lpDst, &hdr, sizeof hdr) ||
+        !tt_poke_copy((BYTE *)lpDst + sizeof hdr, copy.get(), len) ||
+        !tt_poke_copy((BYTE *)lpDst + sizeof hdr + len, &nul, 1)) return 0;
     return need;
 }
 
@@ -4219,12 +4246,9 @@ static WINAPI BOOL tt_ImmTranslateMessage(HWND hWnd, UINT msg, WPARAM wParam, LP
         WCHAR ch[4];
         TRANSMSGLIST_ list;
     };
-    tt::GuestScratch<ImmTransScratch> sc;
+    auto *sc = (ImmTransScratch *)tt_heap_alloc(sizeof(ImmTransScratch), true);
     if (!sc) return FALSE;
-    memset(sc->kstate, 0, sizeof(sc->kstate));
-    memset(sc->ch, 0, sizeof(sc->ch));
-    memset(&sc->list, 0, sizeof(sc->list));
-    tt::UnwindUndo sc_undo(sc.heap ? (void *)sc.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
+    tt::UnwindUndo sc_undo(sc, tt_heap_free);
     if (auto gks = api<BOOL (WINAPI *)(BYTE *)>("user32", "GetKeyboardState")) gks(sc->kstate);
     UINT vkey = orig_vk;
     UINT vsc = (UINT)((lParam >> 16) & 0xFFFFu);
@@ -4239,7 +4263,7 @@ static WINAPI BOOL tt_ImmTranslateMessage(HWND hWnd, UINT msg, WPARAM wParam, LP
     sc->list.uMsgCount = 256;
     UINT count;
     { tt::AppCall ac; count = fn(vkey, vsc, sc->kstate, &sc->list, 0, c.get()); }
-    if (count == 0 || count == ~0u || count > 256u) { sc_undo.end(); return FALSE; }
+    if (count == 0 || count == ~0u || count > 256u) { sc_undo.end(); tt_heap_free(sc); return FALSE; }
     bool ime_u = (g.info.fdwProperty & IME_PROP_UNICODE_) != 0;
     auto post_w = api<BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("user32", "PostMessageW");
     auto post_a = api<BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("user32", "PostMessageA");
@@ -4248,6 +4272,7 @@ static WINAPI BOOL tt_ImmTranslateMessage(HWND hWnd, UINT msg, WPARAM wParam, LP
         else post_a(hWnd, sc->list.TransMsg[i].message, sc->list.TransMsg[i].wParam, sc->list.TransMsg[i].lParam);
     }
     sc_undo.end();
+    tt_heap_free(sc);
     return TRUE;
 }
 
