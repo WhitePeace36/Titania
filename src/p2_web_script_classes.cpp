@@ -913,14 +913,22 @@ static HRESULT deref_variant(const VARIANT *v, VARIANT *out)
     VARIANT cur;
     if (!v || !tt_peek_copy(&cur, v, sizeof(VARIANT))) return E_INVALIDARG;
     int depth = 0;
-    while ((cur.vt & VT_BYREF) && (cur.vt & VT_TYPEMASK) == VT_VARIANT && depth < 4) {
+    while (cur.vt == (VT_BYREF | VT_VARIANT) && depth < 4) {
         VARIANT inner;
         if (!cur.pvarVal || !tt_peek_copy(&inner, cur.pvarVal, sizeof(VARIANT))) return E_INVALIDARG;
         cur = inner;
         depth++;
     }
+    if (cur.vt == (VT_BYREF | VT_VARIANT)) return E_INVALIDARG;
     *out = cur;
     return S_OK;
+}
+
+static HRESULT copy_disp_arg_ind(const VARIANT *src, VARIANT *dst)
+{
+    VARIANT snap;
+    if (!src || !tt_peek_copy(&snap, src, sizeof(VARIANT))) return E_POINTER;
+    return tt_VariantCopyInd(dst, &snap);
 }
 
 /* Unwraps any VT_BYREF (probing the pointee) into a non-owning by-value VARIANT. */
@@ -10781,9 +10789,15 @@ public:
                 free(pr);
                 fwd->v.reserve(pdp->cArgs);
                 for (UINT k = pdp->cArgs; k > 1; k--) {
-                    VARIANT v; tt_VariantInit(&v); tt_VariantCopy(&v, &pdp->rgvarg[k - 1]); fwd->v.push_back(v);
+                    VARIANT v; tt_VariantInit(&v);
+                    HRESULT chr = copy_disp_arg_ind(&pdp->rgvarg[k - 1], &v);
+                    if (chr < 0) { fwd_u.end(); OwnedVarVec::destroy(fwd); acc_u.end(); acc_raw->Release(); return chr; }
+                    fwd->v.push_back(v);
                 }
-                VARIANT v0; tt_VariantInit(&v0); tt_VariantCopy(&v0, &pdp->rgvarg[0]); fwd->v.push_back(v0);
+                VARIANT v0; tt_VariantInit(&v0);
+                HRESULT chr0 = copy_disp_arg_ind(&pdp->rgvarg[0], &v0);
+                if (chr0 < 0) { fwd_u.end(); OwnedVarVec::destroy(fwd); acc_u.end(); acc_raw->Release(); return chr0; }
+                fwd->v.push_back(v0);
                 VARIANT self_v; tt_VariantInit(&self_v);
                 self_v.vt = VT_DISPATCH; self_v.pdispVal = static_cast<IDispatch *>(this);
                 HRESULT hr = acc_raw->call_with_this(&self_v, fwd->v, nullptr, pspCaller, true);
@@ -10820,7 +10834,10 @@ public:
                             dargs_u.held(dargs);
                             dargs->v.reserve(pdp->cArgs);
                             for (UINT k = pdp->cArgs; k > 0; k--) {
-                                VARIANT v; tt_VariantInit(&v); tt_VariantCopy(&v, &pdp->rgvarg[k - 1]); dargs->v.push_back(v);
+                                VARIANT v; tt_VariantInit(&v);
+                                HRESULT chr = copy_disp_arg_ind(&pdp->rgvarg[k - 1], &v);
+                                if (chr < 0) { dargs_u.end(); OwnedVarVec::destroy(dargs); dsd_u.end(); dsd->Release(); return chr; }
+                                dargs->v.push_back(v);
                             }
                         }
                         VARIANT self_v; tt_VariantInit(&self_v);
@@ -10856,7 +10873,8 @@ public:
                             if (!this_copy) return E_OUTOFMEMORY;
                             tt_VariantInit(this_copy);
                             this_u.held(this_copy);
-                            tt_VariantCopy(this_copy, &pdp->rgvarg[0]);
+                            HRESULT tchr = copy_disp_arg_ind(&pdp->rgvarg[0], this_copy);
+                            if (tchr < 0) { this_u.end(); tt_VariantClear(this_copy); delete this_copy; return tchr; }
                             this_val = this_copy;
                             end_rev = 1;
                         }
@@ -10878,9 +10896,12 @@ public:
                             args->v.reserve(start_rev - end_rev);
                             for (UINT k = start_rev; k > end_rev; k--) {
                                 VARIANT v; tt_VariantInit(&v);
-                                const VARIANT src_v = pdp->rgvarg[k - 1];
-                                tt_VariantCopy(&v, !is_vbs() && src_v.vt == (VT_BYREF | VT_VARIANT) && src_v.pvarVal &&
-                                                   tt_mem_readable(src_v.pvarVal, sizeof(VARIANT)) ? src_v.pvarVal : &src_v);
+                                HRESULT chr = copy_disp_arg_ind(&pdp->rgvarg[k - 1], &v);
+                                if (chr < 0) {
+                                    args_u.end(); OwnedVarVec::destroy(args);
+                                    this_u.end(); if (this_copy) { tt_VariantClear(this_copy); delete this_copy; }
+                                    return chr;
+                                }
                                 if (!is_vbs()) script_js_normalize_var(&v);
                                 args->v.push_back(v);
                             }
@@ -10913,8 +10934,9 @@ public:
         }
 
         if (wFlags & (DISPATCH_PROPERTYPUT_ | DISPATCH_PROPERTYPUTREF_)) {
+            VARIANT arg0_snap;
             if (!pdp || pdp != &one || pdp->cArgs < 1 || !pdp->rgvarg ||
-                !tt_mem_readable(pdp->rgvarg, sizeof(VARIANT)))
+                !tt_peek_copy(&arg0_snap, pdp->rgvarg, sizeof(VARIANT)))
                 return DISP_E_BADPARAMCOUNT_;
             if (pdp->cNamedArgs > pdp->cArgs) return E_INVALIDARG;
             bool is_vbs_cls = is_vbs() && !custom_type_name().empty();
@@ -10945,7 +10967,7 @@ public:
                 else if (want_put && !want_set) acc = let_fn;
                 else {
                     VARIANT pv0;
-                    bool is_obj = SUCCEEDED(unwrap_byref_readonly(&pdp->rgvarg[0], &pv0)) &&
+                    bool is_obj = SUCCEEDED(unwrap_byref_readonly(&arg0_snap, &pv0)) &&
                                   (pv0.vt == VT_DISPATCH || pv0.vt == VT_UNKNOWN);
                     acc = (is_obj && set_fn) ? set_fn : (let_fn ? let_fn : set_fn);
                 }
@@ -10970,9 +10992,15 @@ public:
                     free(pr);
                     fwd->v.reserve(pdp->cArgs);
                     for (UINT k = pdp->cArgs; k > 1; k--) {
-                        VARIANT v; tt_VariantInit(&v); tt_VariantCopy(&v, &pdp->rgvarg[k - 1]); fwd->v.push_back(v);
+                        VARIANT v; tt_VariantInit(&v);
+                        HRESULT chr = copy_disp_arg_ind(&pdp->rgvarg[k - 1], &v);
+                        if (chr < 0) { fwd_u.end(); OwnedVarVec::destroy(fwd); acc_u.end(); acc_raw->Release(); return chr; }
+                        fwd->v.push_back(v);
                     }
-                    VARIANT v0; tt_VariantInit(&v0); tt_VariantCopy(&v0, &pdp->rgvarg[0]); fwd->v.push_back(v0);
+                    VARIANT v0; tt_VariantInit(&v0);
+                    HRESULT chr0 = tt_VariantCopyInd(&v0, &arg0_snap);
+                    if (chr0 < 0) { fwd_u.end(); OwnedVarVec::destroy(fwd); acc_u.end(); acc_raw->Release(); return chr0; }
+                    fwd->v.push_back(v0);
                     VARIANT self_v; tt_VariantInit(&self_v);
                     self_v.vt = VT_DISPATCH; self_v.pdispVal = static_cast<IDispatch *>(this);
                     HRESULT hr = acc_raw->call_with_this(&self_v, fwd->v, nullptr, pspCaller, true);
@@ -10991,14 +11019,15 @@ public:
                             std::vector<LONG> idxs(pdp->cArgs - 1);
                             for (UINT k = 0; k < pdp->cArgs - 1; k++) {
                                 VARIANT iv;
+                                HRESULT uhr = unwrap_byref_readonly(&pdp->rgvarg[pdp->cArgs - 1 - k], &iv);
+                                if (FAILED(uhr)) return uhr;
                                 double d = 0.0;
-                                if (SUCCEEDED(unwrap_byref_readonly(&pdp->rgvarg[pdp->cArgs - 1 - k], &iv)))
-                                    script_to_number(iv, &d, true);
+                                script_to_number(iv, &d, true);
                                 idxs[k] = script_double_to_long(d);
                             }
                             if (sape) {
                                 VARIANT c; tt_VariantInit(&c);
-                                HRESULT chr = tt_VariantCopyInd(&c, &pdp->rgvarg[0]);
+                                HRESULT chr = tt_VariantCopyInd(&c, &arg0_snap);
                                 if (chr < 0) return chr;
                                 HRESULT shr = sape(cur_vb->v.parray, idxs.data(), &c);
                                 tt_VariantClear(&c);
@@ -11010,7 +11039,7 @@ public:
                 }
                 if (want_set && !want_put) {
                     VARIANT pv0;
-                    HRESULT uhr = unwrap_byref_readonly(&pdp->rgvarg[0], &pv0);
+                    HRESULT uhr = unwrap_byref_readonly(&arg0_snap, &pv0);
                     if (FAILED(uhr)) return uhr;
                     if (pv0.vt != VT_DISPATCH && pv0.vt != VT_UNKNOWN) {
                         if (pei && tt_mem_writable(pei, sizeof(EXCEPINFO))) {
@@ -11023,7 +11052,7 @@ public:
             }
             VARIANT copy;
             tt_VariantInit(&copy);
-            const VARIANT *src_put = &pdp->rgvarg[0];
+            const VARIANT *src_put = &arg0_snap;
             VARIANT unwrapped_put;
             bool have_unwrapped = SUCCEEDED(unwrap_byref_readonly(src_put, &unwrapped_put));
             if (!is_vbs() && (wFlags & DISPATCH_PROPERTYPUT_) && !(wFlags & DISPATCH_PROPERTYPUTREF_) &&
@@ -11139,9 +11168,10 @@ public:
                     std::vector<LONG> idxs(use_dp->cArgs);
                     for (UINT k = 0; k < use_dp->cArgs; k++) {
                         VARIANT iv;
+                        HRESULT uhr = unwrap_byref_readonly(&use_dp->rgvarg[use_dp->cArgs - 1 - k], &iv);
+                        if (FAILED(uhr)) return uhr;
                         double d = 0.0;
-                        if (SUCCEEDED(unwrap_byref_readonly(&use_dp->rgvarg[use_dp->cArgs - 1 - k], &iv)))
-                            script_to_number(iv, &d, true);
+                        script_to_number(iv, &d, true);
                         idxs[k] = script_double_to_long(d);
                     }
                     if (sage && pvarRes) {
@@ -11183,7 +11213,9 @@ public:
                             fwd_u.held(fwd);
                             fwd->v.reserve(use_dp->cArgs);
                             for (UINT k = use_dp->cArgs; k > 0; k--) {
-                                VARIANT v; tt_VariantInit(&v); tt_VariantCopy(&v, &use_dp->rgvarg[k - 1]);
+                                VARIANT v; tt_VariantInit(&v);
+                                HRESULT chr = copy_disp_arg_ind(&use_dp->rgvarg[k - 1], &v);
+                                if (chr < 0) { fwd_u.end(); OwnedVarVec::destroy(fwd); sd_u.end(); sd->Release(); return chr; }
                                 fwd->v.push_back(v);
                             }
                         }
@@ -11219,9 +11251,8 @@ public:
                                 fwd->v.reserve(use_dp->cArgs);
                                 for (UINT k = use_dp->cArgs; k > 0; k--) {
                                     VARIANT v; tt_VariantInit(&v);
-                                    const VARIANT sv = use_dp->rgvarg[k - 1];
-                                    tt_VariantCopy(&v, sv.vt == (VT_BYREF | VT_VARIANT) && sv.pvarVal &&
-                                                       tt_mem_readable(sv.pvarVal, sizeof(VARIANT)) ? sv.pvarVal : &sv);
+                                    HRESULT chr = copy_disp_arg_ind(&use_dp->rgvarg[k - 1], &v);
+                                    if (chr < 0) { fwd_u.end(); OwnedVarVec::destroy(fwd); sd_u.end(); sd->Release(); return chr; }
                                     script_js_normalize_var(&v);
                                     fwd->v.push_back(v);
                                 }
@@ -12996,7 +13027,7 @@ static bool script_sa_is_variant(SAFEARRAY *psa, UINT want_dims)
 {
     SAFEARRAY hdr = {};
     if (!probe_safearray_hdr(psa, &hdr, nullptr, 0)) return false;
-    if (want_dims && hdr.cDims != (USHORT)want_dims) return false;
+    if (want_dims && (UINT)hdr.cDims != want_dims) return false;
     return (hdr.fFeatures & 0x0800u /* FADF_VARIANT */) != 0;
 }
 
@@ -18183,7 +18214,17 @@ static bool script_eval_vbs_builtin(ScriptDispatchObj *scope, const std::shared_
                 return true;
             }
         } else {
-            tt_VariantCopy(&arr_v, &args[0]);
+            if (FAILED(tt_VariantCopyInd(&arr_v, &args[0]))) {
+                tt_VariantClear(&arr_v);
+                return vbs_err(13, u"Type mismatch");
+            }
+        }
+        if (arr_v.vt & VT_BYREF) {
+            VARIANT tmp; tt_VariantInit(&tmp);
+            HRESULT uhr = tt_VariantCopyInd(&tmp, &arr_v);
+            tt_VariantClear(&arr_v);
+            if (FAILED(uhr)) return vbs_err(13, u"Type mismatch");
+            arr_v = tmp;
         }
         if (!(arr_v.vt & VT_ARRAY)) {
             tt_VariantClear(&arr_v);
@@ -19684,16 +19725,22 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
             if (FAILED(hr) || (st && __atomic_load_n(&st->err_seq, __ATOMIC_ACQUIRE) != eseq)) { tt_VariantClear(&lv); return hr; }
             hr = script_eval_expr(scope, st, t.substr(pos + oplen), &rv, depth + 1);
             if (FAILED(hr) || (st && __atomic_load_n(&st->err_seq, __ATOMIC_ACQUIRE) != eseq)) { tt_VariantClear(&lv); tt_VariantClear(&rv); return hr; }
-            auto deref_byref = [](VARIANT &v) {
+            auto deref_byref = [](VARIANT &v) -> HRESULT {
                 if (v.vt & VT_BYREF) {
                     VARIANT cp; tt_VariantInit(&cp);
-                    if (tt_VariantCopyInd(&cp, &v) >= 0) {
-                        tt_VariantClear(&v);
-                        v = cp;
-                    }
+                    HRESULT dhr = tt_VariantCopyInd(&cp, &v);
+                    if (FAILED(dhr)) return dhr;
+                    tt_VariantClear(&v);
+                    v = cp;
                 }
+                return S_OK;
             };
-            deref_byref(lv); deref_byref(rv);
+            HRESULT dhr = deref_byref(lv);
+            if (SUCCEEDED(dhr)) dhr = deref_byref(rv);
+            if (FAILED(dhr)) {
+                tt_VariantClear(&lv); tt_VariantClear(&rv);
+                return vbs_raise_var_hr(st, dhr);
+            }
             if (kind == 7 /* Is */) {
                 bool l_obj = (lv.vt == VT_DISPATCH || lv.vt == VT_UNKNOWN);
                 bool r_obj = (rv.vt == VT_DISPATCH || rv.vt == VT_UNKNOWN);
@@ -39436,7 +39483,7 @@ public:
             VARIANT copy;
             tt_VariantInit(&copy);
             HRESULT hr;
-            { tt::AppCall app; hr = tt_VariantCopyInd(&copy, &pdp->rgvarg[0]); }
+            { tt::AppCall app; hr = copy_disp_arg_ind(&pdp->rgvarg[0], &copy); }
             if (hr < 0) return hr;
             VarBox nb = adopt_var(copy);
             if (!nb) return E_OUTOFMEMORY;

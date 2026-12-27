@@ -42,6 +42,7 @@ typedef struct {
     const IDispatchExVtbl *lpVtbl;
     LONG ref;
     int tag;
+    void *unmap_on_def;
 } DummyDispEx;
 
 static HRESULT WINAPI dde_qi(IDispatchEx *iface, REFIID riid, void **ppv)
@@ -68,10 +69,18 @@ static HRESULT WINAPI dde_inv(IDispatchEx *iface, DISPID id, REFIID r, LCID l, W
 static HRESULT WINAPI dde_gdid(IDispatchEx *iface, BSTR n, DWORD f, DISPID *id) { (void)iface; (void)n; (void)f; (void)id; return DISP_E_UNKNOWNNAME; }
 static HRESULT WINAPI dde_invex(IDispatchEx *iface, DISPID id, LCID l, WORD f, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *ei, IServiceProvider *sp)
 {
-    (void)iface; (void)l; (void)dp; (void)ei; (void)sp;
-    if (id == DISPID_VALUE && (f & DISPATCH_PROPERTYGET) && res) {
-        res->vt = VT_BSTR;
-        res->bstrVal = SysAllocString(L"def_ok");
+    DummyDispEx *d = (DummyDispEx *)iface;
+    (void)l; (void)dp; (void)ei; (void)sp;
+    if (id == DISPID_VALUE && (f & DISPATCH_PROPERTYGET)) {
+        if (d->unmap_on_def) {
+            VirtualFree(d->unmap_on_def, 0, MEM_RELEASE);
+            d->unmap_on_def = NULL;
+            return E_FAIL;
+        }
+        if (res) {
+            res->vt = VT_BSTR;
+            res->bstrVal = SysAllocString(L"def_ok");
+        }
         return S_OK;
     }
     return DISP_E_MEMBERNOTFOUND;
@@ -150,6 +159,7 @@ typedef struct {
     LONG i4_val;
     BSTR bstr_val;
     IDispatch *disp_val;
+    SAFEARRAY *var_arr;
     int results[8];
 } CmpHost;
 
@@ -179,6 +189,7 @@ static HRESULT WINAPI ch_gion(IDispatch *iface, REFIID r, LPOLESTR *names, UINT 
     if (_wcsicmp(names[0], L"BadByrefVar") == 0) { ids[0] = 5; return S_OK; }
     if (_wcsicmp(names[0], L"BadByrefI4") == 0)  { ids[0] = 6; return S_OK; }
     if (_wcsicmp(names[0], L"Record") == 0)      { ids[0] = 7; return S_OK; }
+    if (_wcsicmp(names[0], L"ByrefVarArr") == 0) { ids[0] = 8; return S_OK; }
     return DISP_E_UNKNOWNNAME;
 }
 static HRESULT WINAPI ch_inv(IDispatch *iface, DISPID id, REFIID r, LCID l, WORD f, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *ei, UINT *ae)
@@ -202,6 +213,7 @@ static HRESULT WINAPI ch_inv(IDispatch *iface, DISPID id, REFIID r, LCID l, WORD
             VariantClear(&i0); VariantClear(&v0);
         }
         return S_OK;
+    case 8: if (res) { res->vt = VT_BYREF | VT_ARRAY | VT_VARIANT; res->pparray = &h->var_arr; } return S_OK;
     default: return DISP_E_MEMBERNOTFOUND;
     }
 }
@@ -231,10 +243,15 @@ static void test_script_dispatch_byref(void)
         L"  Public lastMode\r\n"
         L"  Public Property Let bothProp(v)\r\n"
         L"    lastMode = \"let\"\r\n"
+        L"    val = v\r\n"
         L"  End Property\r\n"
         L"  Public Property Set bothProp(v)\r\n"
         L"    lastMode = \"set\"\r\n"
+        L"    Set objProp = v\r\n"
         L"  End Property\r\n"
+        L"  Public Function echoVal(v)\r\n"
+        L"    echoVal = v\r\n"
+        L"  End Function\r\n"
         L"End Class\r\n"
         L"Dim gBox\r\n"
         L"Set gBox = New Box\r\n";
@@ -259,8 +276,9 @@ static void test_script_dispatch_byref(void)
         DISPID idArr  = get_dispid(box, L"arr");
         DISPID idBoth = get_dispid(box, L"bothProp");
         DISPID idMode = get_dispid(box, L"lastMode");
+        DISPID idEcho = get_dispid(box, L"echoVal");
         CHECK(idVal != DISPID_UNKNOWN && idObj != DISPID_UNKNOWN && idArr != DISPID_UNKNOWN &&
-              idBoth != DISPID_UNKNOWN && idMode != DISPID_UNKNOWN, "Box member dispids");
+              idBoth != DISPID_UNKNOWN && idMode != DISPID_UNKNOWN && idEcho != DISPID_UNKNOWN, "Box member dispids");
 
         DISPID pidPut = DISPID_PROPERTYPUT;
 
@@ -315,8 +333,42 @@ static void test_script_dispatch_byref(void)
             VariantClear(&res);
         }
 
+        /* R1-3: bad VT_BYREF array index must return E_INVALIDARG and NOT clobber/read arr(0) */
+        {
+            LONG zeroIdx = 0;
+            VARIANT a0[2]; VariantInit(&a0[0]); VariantInit(&a0[1]);
+            a0[0].vt = VT_BSTR; a0[0].bstrVal = SysAllocString(L"keep_zero");
+            a0[1].vt = VT_I4;   a0[1].lVal = zeroIdx;
+            DISPPARAMS dpSet0 = { a0, &pidPut, 2, 1 };
+            CHECK(IDispatch_Invoke(box, idArr, &IID_NULL, 0, DISPATCH_PROPERTYPUT, &dpSet0, NULL, NULL, NULL) == S_OK, "Box.arr(0) seed");
+            VariantClear(&a0[0]);
+
+            VARIANT aBad[2]; VariantInit(&aBad[0]); VariantInit(&aBad[1]);
+            aBad[0].vt = VT_BSTR; aBad[0].bstrVal = SysAllocString(L"clobber");
+            aBad[1].vt = VT_BYREF | VT_I4; aBad[1].plVal = (LONG *)(uintptr_t)0x1000;
+            DISPPARAMS dpBadIdxPut = { aBad, &pidPut, 2, 1 };
+            CHECK(IDispatch_Invoke(box, idArr, &IID_NULL, 0, DISPATCH_PROPERTYPUT, &dpBadIdxPut, NULL, NULL, NULL) == E_INVALIDARG,
+                  "Box.arr(bad byref idx) PUT -> E_INVALIDARG");
+            VariantClear(&aBad[0]);
+
+            VARIANT badIdxGet; VariantInit(&badIdxGet);
+            badIdxGet.vt = VT_BYREF | VT_I4; badIdxGet.plVal = (LONG *)(uintptr_t)0x1000;
+            DISPPARAMS dpBadIdxGet = { &badIdxGet, NULL, 1, 0 };
+            VARIANT res; VariantInit(&res);
+            CHECK(IDispatch_Invoke(box, idArr, &IID_NULL, 0, DISPATCH_PROPERTYGET, &dpBadIdxGet, &res, NULL, NULL) == E_INVALIDARG,
+                  "Box.arr(bad byref idx) GET -> E_INVALIDARG");
+
+            VARIANT okIdx; VariantInit(&okIdx); okIdx.vt = VT_I4; okIdx.lVal = 0;
+            DISPPARAMS dpGet0 = { &okIdx, NULL, 1, 0 };
+            VariantInit(&res);
+            hr = IDispatch_Invoke(box, idArr, &IID_NULL, 0, DISPATCH_PROPERTYGET, &dpGet0, &res, NULL, NULL);
+            CHECK(hr == S_OK && res.vt == VT_BSTR && res.bstrVal && wcscmp(res.bstrVal, L"keep_zero") == 0,
+                  "Box.arr(0) intact after bad-index PUT");
+            VariantClear(&res);
+        }
+
         /* 1c. SIB-DISP-BYREF-10: DISPATCH_PROPERTYPUTREF with VT_BYREF|VT_DISPATCH and VT_BYREF|VT_VARIANT(obj) */
-        DummyDispEx dummy = { &kDummyDispExVtbl, 1, 77 };
+        DummyDispEx dummy = { &kDummyDispExVtbl, 1, 77, NULL };
         IDispatch *dPtr = (IDispatch *)&dummy;
         VARIANT arg; VariantInit(&arg);
         arg.vt = VT_BYREF | VT_DISPATCH;
@@ -345,20 +397,87 @@ static void test_script_dispatch_byref(void)
         CHECK(hr == DISP_E_EXCEPTION && ei.scode == (HRESULT)0x800A01A8u,
               "Box.objProp PUTREF(VT_BYREF|VT_VARIANT->I4) hr=0x%08lx scode=0x%08lx", hr, ei.scode);
 
-        /* Bad byref pointer on PUTREF must fail cleanly (no SIGSEGV) */
+        /* Bad byref pointer & self-referential cycle on PUTREF must fail cleanly (no SIGSEGV) */
         arg.vt = VT_BYREF | VT_DISPATCH; arg.ppdispVal = (IDispatch **)(uintptr_t)0x1000;
         hr = IDispatch_Invoke(box, idObj, &IID_NULL, 0, DISPATCH_PROPERTYPUTREF, &dpSet, NULL, &ei, NULL);
-        CHECK(FAILED(hr), "Box.objProp PUTREF(bad ptr) hr=0x%08lx", hr);
+        CHECK(hr == E_INVALIDARG, "Box.objProp PUTREF(bad ptr) hr=0x%08lx", hr);
+        VARIANT cyc; VariantInit(&cyc); cyc.vt = VT_BYREF | VT_VARIANT; cyc.pvarVal = &cyc;
+        DISPPARAMS dpCyc = { &cyc, &pidPut, 1, 1 };
+        CHECK(IDispatch_Invoke(box, idObj, &IID_NULL, 0, DISPATCH_PROPERTYPUTREF, &dpCyc, NULL, &ei, NULL) == E_INVALIDARG,
+              "Box.objProp PUTREF(cycle VT_BYREF|VT_VARIANT) -> E_INVALIDARG");
 
-        /* Combined PUT|PUTREF with VT_BYREF|VT_DISPATCH picks Property Set, not Property Let */
-        arg.vt = VT_BYREF | VT_DISPATCH; arg.ppdispVal = &dPtr;
-        hr = IDispatch_Invoke(box, idBoth, &IID_NULL, 0, DISPATCH_PROPERTYPUT | DISPATCH_PROPERTYPUTREF, &dpSet, NULL, NULL, NULL);
-        CHECK(hr == S_OK, "Box.bothProp PUT|PUTREF(BYREF|DISPATCH) hr=0x%08lx", hr);
+        /* Combined PUT|PUTREF with VT_BYREF|VT_DISPATCH picks Property Set & deep-copies v (R1-1) */
+        IDispatch **pageDisp = (IDispatch **)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        CHECK(pageDisp != NULL, "VirtualAlloc pageDisp");
+        if (pageDisp) {
+            *pageDisp = dPtr;
+            arg.vt = VT_BYREF | VT_DISPATCH; arg.ppdispVal = pageDisp;
+            hr = IDispatch_Invoke(box, idBoth, &IID_NULL, 0, DISPATCH_PROPERTYPUT | DISPATCH_PROPERTYPUTREF, &dpSet, NULL, NULL, NULL);
+            CHECK(hr == S_OK, "Box.bothProp PUT|PUTREF(BYREF|DISPATCH) hr=0x%08lx", hr);
+            VirtualFree(pageDisp, 0, MEM_RELEASE);
+            VariantInit(&res);
+            hr = IDispatch_Invoke(box, idMode, &IID_NULL, 0, DISPATCH_PROPERTYGET, &dp0, &res, NULL, NULL);
+            CHECK(hr == S_OK && res.vt == VT_BSTR && res.bstrVal && wcscmp(res.bstrVal, L"set") == 0,
+                  "Box.bothProp BYREF|DISPATCH picked '%ls' expected 'set'", res.vt == VT_BSTR && res.bstrVal ? res.bstrVal : L"<non-bstr>");
+            VariantClear(&res);
+            VariantInit(&res);
+            hr = IDispatch_Invoke(box, idObj, &IID_NULL, 0, DISPATCH_PROPERTYGET, &dp0, &res, NULL, NULL);
+            CHECK(hr == S_OK && res.vt == VT_DISPATCH && res.pdispVal == dPtr,
+                  "Box.objProp stored by Property Set after free hr=0x%08lx vt=%u", hr, res.vt);
+            VariantClear(&res);
+        }
+
+        /* R1-1: Property Let with VirtualFree'd VT_BYREF|VT_BSTR deep-copies into Box.val */
+        BSTR *pageLetBstr = (BSTR *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        CHECK(pageLetBstr != NULL, "VirtualAlloc pageLetBstr");
+        if (pageLetBstr) {
+            *pageLetBstr = SysAllocString(L"prop_let_copied");
+            arg.vt = VT_BYREF | VT_BSTR; arg.pbstrVal = pageLetBstr;
+            hr = IDispatch_Invoke(box, idBoth, &IID_NULL, 0, DISPATCH_PROPERTYPUT, &dpSet, NULL, NULL, NULL);
+            CHECK(hr == S_OK, "Box.bothProp Property Let(BYREF|BSTR) hr=0x%08lx", hr);
+            SysFreeString(*pageLetBstr);
+            VirtualFree(pageLetBstr, 0, MEM_RELEASE);
+            VariantInit(&res);
+            hr = IDispatch_Invoke(box, idVal, &IID_NULL, 0, DISPATCH_PROPERTYGET, &dp0, &res, NULL, NULL);
+            CHECK(hr == S_OK && res.vt == VT_BSTR && res.bstrVal && wcscmp(res.bstrVal, L"prop_let_copied") == 0,
+                  "Box.val from Property Let after free hr=0x%08lx vt=%u", hr, res.vt);
+            VariantClear(&res);
+        }
+
+        /* R1-1: Property Let & method call reject invalid VT_BYREF with E_INVALIDARG */
+        arg.vt = VT_BYREF | VT_BSTR; arg.pbstrVal = (BSTR *)(uintptr_t)0x1000;
+        CHECK(IDispatch_Invoke(box, idBoth, &IID_NULL, 0, DISPATCH_PROPERTYPUT, &dpSet, NULL, NULL, NULL) == E_INVALIDARG,
+              "Box.bothProp Property Let(bad BYREF) -> E_INVALIDARG");
+        DISPPARAMS dpBadMeth = { &arg, NULL, 1, 0 };
+        CHECK(IDispatch_Invoke(box, idEcho, &IID_NULL, 0, DISPATCH_METHOD, &dpBadMeth, &res, NULL, NULL) == E_INVALIDARG,
+              "Box.echoVal(bad BYREF) -> E_INVALIDARG");
+
+        BSTR bMeth = SysAllocString(L"meth_byref_ok");
+        arg.vt = VT_BYREF | VT_BSTR; arg.pbstrVal = &bMeth;
+        DISPPARAMS dpOkMeth = { &arg, NULL, 1, 0 };
         VariantInit(&res);
-        hr = IDispatch_Invoke(box, idMode, &IID_NULL, 0, DISPATCH_PROPERTYGET, &dp0, &res, NULL, NULL);
-        CHECK(hr == S_OK && res.vt == VT_BSTR && res.bstrVal && wcscmp(res.bstrVal, L"set") == 0,
-              "Box.bothProp BYREF|DISPATCH picked '%ls' expected 'set'", res.vt == VT_BSTR && res.bstrVal ? res.bstrVal : L"<non-bstr>");
+        hr = IDispatch_Invoke(box, idEcho, &IID_NULL, 0, DISPATCH_METHOD, &dpOkMeth, &res, NULL, NULL);
+        CHECK(hr == S_OK && res.vt == VT_BSTR && res.bstrVal && wcscmp(res.bstrVal, L"meth_byref_ok") == 0,
+              "Box.echoVal(BYREF|BSTR) hr=0x%08lx vt=%u", hr, res.vt);
         VariantClear(&res);
+        SysFreeString(bMeth);
+
+        /* R1-2: VT_BYREF|VT_ARRAY|VT_VARIANT stored cleanly without corrupting SAFEARRAY** */
+        SAFEARRAY *saV = SafeArrayCreateVector(VT_VARIANT, 0, 2);
+        CHECK(saV != NULL, "SafeArrayCreateVector");
+        if (saV) {
+            LONG i0 = 0; VARIANT el0; VariantInit(&el0); el0.vt = VT_I4; el0.lVal = 1234;
+            SafeArrayPutElement(saV, &i0, &el0);
+            arg.vt = VT_BYREF | VT_ARRAY | VT_VARIANT; arg.pparray = &saV;
+            hr = IDispatch_Invoke(box, idVal, &IID_NULL, 0, DISPATCH_PROPERTYPUT, &dpSet, NULL, NULL, NULL);
+            CHECK(hr == S_OK, "Box.val PUT(VT_BYREF|VT_ARRAY|VT_VARIANT) hr=0x%08lx", hr);
+            VariantInit(&res);
+            hr = IDispatch_Invoke(box, idVal, &IID_NULL, 0, DISPATCH_PROPERTYGET, &dp0, &res, NULL, NULL);
+            CHECK(hr == S_OK && res.vt == (VT_ARRAY | VT_VARIANT) && res.parray != NULL,
+                  "Box.val GET(VT_ARRAY|VT_VARIANT) hr=0x%08lx vt=0x%x", hr, res.vt);
+            VariantClear(&res);
+            SafeArrayDestroy(saV);
+        }
 
         /* Combined PUT|PUTREF with VT_BYREF|VT_VARIANT(obj) picks Property Set */
         arg.vt = VT_BYREF | VT_VARIANT; arg.pvarVal = &innerObj;
@@ -440,7 +559,7 @@ static void test_script_dispatch_byref(void)
                 VariantClear(&res);
             }
             /* JScript PUT with VT_BYREF|VT_DISPATCH pointing to external IDispatchEx default property */
-            DummyDispEx dummy = { &kDummyDispExVtbl, 1, 88 };
+            DummyDispEx dummy = { &kDummyDispExVtbl, 1, 88, NULL };
             IDispatch *dPtr = (IDispatch *)&dummy;
             VARIANT arg; VariantInit(&arg);
             arg.vt = VT_BYREF | VT_DISPATCH; arg.ppdispVal = &dPtr;
@@ -453,6 +572,23 @@ static void test_script_dispatch_byref(void)
             CHECK(hr == S_OK && res.vt == VT_BSTR && res.bstrVal && wcscmp(res.bstrVal, L"def_ok") == 0,
                   "JScript o.b default-prop hr=0x%08lx vt=%u", hr, res.vt);
             VariantClear(&res);
+
+            /* R1-5: Re-entrant unmap of rgvarg during guest_dex_invoke fallback must NOT fault (uses arg0_snap) */
+            VARIANT *rgPage = (VARIANT *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            CHECK(rgPage != NULL, "VirtualAlloc rgPage");
+            if (rgPage) {
+                DummyDispEx evil = { &kDummyDispExVtbl, 1, 89, rgPage };
+                VariantInit(rgPage);
+                rgPage->vt = VT_DISPATCH; rgPage->pdispVal = (IDispatch *)&evil;
+                DISPPARAMS dpEvil = { rgPage, &pidPut, 1, 1 };
+                hr = IDispatch_Invoke(jo, idB, &IID_NULL, 0, DISPATCH_PROPERTYPUT, &dpEvil, NULL, NULL, NULL);
+                CHECK(hr == S_OK && evil.unmap_on_def == NULL, "JScript o.b re-entrant rgvarg unmap hr=0x%08lx", hr);
+                VariantInit(&res);
+                hr = IDispatch_Invoke(jo, idB, &IID_NULL, 0, DISPATCH_PROPERTYGET, &dp0, &res, NULL, NULL);
+                CHECK(hr == S_OK && res.vt == VT_DISPATCH && res.pdispVal == (IDispatch *)&evil,
+                      "JScript o.b kept snapshotted dispatch hr=0x%08lx vt=%u", hr, res.vt);
+                VariantClear(&res);
+            }
         }
         VariantClear(&vo);
         if (jroot) IDispatch_Release(jroot);
@@ -472,7 +608,7 @@ static void test_vbs_cmp_deref_byref(void)
     if (!as) return;
     IActiveScript_QueryInterface(as, &IID_IActiveScriptParse_, (void **)&asp);
 
-    DummyDispEx dummy = { &kDummyDispExVtbl, 1, 55 };
+    DummyDispEx dummy = { &kDummyDispExVtbl, 1, 55, NULL };
     CmpHost host;
     memset(&host, 0, sizeof(host));
     host.lpVtbl = &kCmpHostVtbl;
@@ -480,6 +616,7 @@ static void test_vbs_cmp_deref_byref(void)
     host.i4_val = 42;
     host.bstr_val = SysAllocString(L"hello");
     host.disp_val = (IDispatch *)&dummy;
+    host.var_arr = SafeArrayCreateVector(VT_VARIANT, 0, 3);
 
     SimpleSite site = { &kSimpleSiteVtbl, 1, L"host", (IUnknown *)&host };
     IActiveScript_SetScriptSite(as, (IActiveScriptSite *)&site);
@@ -490,13 +627,17 @@ static void test_vbs_cmp_deref_byref(void)
         L"If host.ByrefI4 = 42 Then host.Record 0, 1\r\n"
         L"If host.ByrefBstr = \"hello\" Then host.Record 1, 1\r\n"
         L"If host.ByrefDisp Is host.RawDisp Then host.Record 2, 1\r\n"
+        L"If UBound(host.ByrefVarArr) = 2 Then host.Record 6, 1\r\n"
         L"On Error Resume Next\r\n"
         L"Err.Clear\r\n"
         L"Dim bad1 : bad1 = (host.BadByrefVar = 1)\r\n"
-        L"host.Record 3, 1\r\n"
+        L"If Err.Number <> 0 Then host.Record 3, 1\r\n"
         L"Err.Clear\r\n"
         L"Dim bad2 : bad2 = (host.BadByrefI4 = 1)\r\n"
-        L"host.Record 4, 1\r\n";
+        L"If Err.Number <> 0 Then host.Record 4, 1\r\n"
+        L"Err.Clear\r\n"
+        L"Dim bad3 : bad3 = (host.BadByrefI4 = \"\")\r\n"
+        L"If Err.Number <> 0 Then host.Record 5, 1\r\n";
     EXCEPINFO ei; memset(&ei, 0, sizeof(ei));
     hr = asp->lpVtbl->ParseScriptText(asp, vbs, NULL, NULL, NULL, 0, 0, 0, NULL, &ei);
     CHECK(hr == S_OK, "VBScript cmp ParseScriptText hr=0x%08lx", hr);
@@ -506,12 +647,15 @@ static void test_vbs_cmp_deref_byref(void)
     CHECK(host.results[0] == 1, "VBScript VT_BYREF|VT_I4 = 42 failed (got %d)", host.results[0]);
     CHECK(host.results[1] == 1, "VBScript VT_BYREF|VT_BSTR = \"hello\" failed (got %d)", host.results[1]);
     CHECK(host.results[2] == 1, "VBScript VT_BYREF|VT_DISPATCH Is obj failed (got %d)", host.results[2]);
-    CHECK(host.results[3] == 1, "VBScript bad VT_BYREF|VT_VARIANT comparison survived (got %d)", host.results[3]);
-    CHECK(host.results[4] == 1, "VBScript bad VT_BYREF|VT_I4 comparison survived (got %d)", host.results[4]);
+    CHECK(host.results[3] == 1, "VBScript bad VT_BYREF|VT_VARIANT = 1 must raise Err (got %d)", host.results[3]);
+    CHECK(host.results[4] == 1, "VBScript bad VT_BYREF|VT_I4 = 1 must raise Err (got %d)", host.results[4]);
+    CHECK(host.results[5] == 1, "VBScript bad VT_BYREF|VT_I4 = \"\" must raise Err (got %d)", host.results[5]);
+    CHECK(host.results[6] == 1, "VBScript UBound(VT_BYREF|VT_ARRAY|VT_VARIANT) == 2 (got %d)", host.results[6]);
 
     IActiveScript_Close(as);
     asp->lpVtbl->Release(asp);
     IActiveScript_Release(as);
+    if (host.var_arr) SafeArrayDestroy(host.var_arr);
     SysFreeString(host.bstr_val);
 }
 

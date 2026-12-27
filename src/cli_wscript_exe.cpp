@@ -199,9 +199,9 @@ static bool var_to_i4(const VARIANT *pv, LONG &out_v)
     if (!unwrap_wsh_var(pv, v)) return false;
     if (v.vt == VT_I4) { out_v = v.lVal; return true; }
     if (v.vt == VT_I2) { out_v = v.iVal; return true; }
-    if (v.vt == VT_BSTR) {
-        ws chk;
-        if (!read_guest_bstr(v.bstrVal, chk)) return false;
+    if (v.vt == VT_BSTR && v.bstrVal) {
+        size_t n = 0;
+        if (!tt_peek_len(v.bstrVal, &n)) return false;
     }
     VARIANT tmp; tt_VariantInit(&tmp);
     if (VariantChangeType_() && VariantChangeType_()(&tmp, &v, 0, VT_I4) >= 0) {
@@ -217,9 +217,9 @@ static bool var_to_bool(const VARIANT *pv, bool &out_b)
     VARIANT v;
     if (!unwrap_wsh_var(pv, v)) return false;
     if (v.vt == VT_BOOL) { out_b = (v.boolVal != 0); return true; }
-    if (v.vt == VT_BSTR) {
-        ws chk;
-        if (!read_guest_bstr(v.bstrVal, chk)) return false;
+    if (v.vt == VT_BSTR && v.bstrVal) {
+        size_t n = 0;
+        if (!tt_peek_len(v.bstrVal, &n)) return false;
     }
     VARIANT tmp; tt_VariantInit(&tmp);
     if (VariantChangeType_() && VariantChangeType_()(&tmp, &v, 0, VT_BOOL) >= 0) {
