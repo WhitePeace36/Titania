@@ -17811,3 +17811,11 @@ src/ntdll_nls_ext.cpp                ^test_s137_s139_net_1440\b
 src/kernel32.cpp                     ^test_s137_s139_net_1440\b
 src/security_sd.cpp                  ^test_s137_s139_net_1440\b
 tests/test_s137_s139_net_1440.c      ^test_s137_s139_net_1440\b
+src/ws2_32.cpp                       ^test_stubs_p1_w7_1440\b
+src/iocp.cpp                         ^test_stubs_p1_w7_1440\b
+src/kernel32_heap.cpp                ^test_stubs_p1_w7_1440\b
+src/registry.cpp                     ^test_stubs_p1_w7_1440\b
+src/dbgeng.cpp                       ^test_stubs_p1_w7_1440\b
+src/reg_exe.cpp                      ^test_stubs_p1_w7_1440\b
+src/coremessaging.cpp                ^test_stubs_p1_w7_1440\b
+tests/test_stubs_p1_w7_1440.c        ^test_stubs_p1_w7_1440\b

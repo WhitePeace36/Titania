@@ -23,6 +23,7 @@
 #include "util/known_wait.h"
 #include "util/apc_hold.h"
 #include "util/apc_due.h"
+#include "util/try_alloc.h"
 #include <unordered_map>
 bool tt_trace_budget(unsigned *n, const char *what);   /* process.cpp */
 extern "C" { int tt_vm_program_prot(const void *addr); } /* kernel32_vm.cpp */
@@ -240,7 +241,16 @@ static size_t iov_total(const msghdr *m)
 static __attribute__((noinline, cold)) bool on_own_stack(uintptr_t a)
 {
     tt_thread *me = tt_current_or_null();
-    return me && me->teb && a >= *(uintptr_t *)(me->teb + TEB_DeallocationStack) && a < *(uintptr_t *)(me->teb + TEB_StackBase);
+    if (!me) return false;
+    uintptr_t lo = 0, hi = 0;
+    uint8_t *teb = __atomic_load_n(&me->teb, __ATOMIC_ACQUIRE);
+    if (teb) {
+        void *v = nullptr;
+        if (tt_peek_ptr(teb + TEB_DeallocationStack, &v) && v) lo = (uintptr_t)v;
+        if (!lo && tt_peek_ptr(teb + TEB_StackLimit, &v)) lo = (uintptr_t)v;
+        if (tt_peek_ptr(teb + TEB_StackBase, &v)) hi = (uintptr_t)v;
+    }
+    return lo && hi && a >= lo && a < hi;
 }
 /* Before a receive waits its whole buffer has to be writable, whatever comes later: else it fails with 10014 at once and the
  * connection goes on (sweep216 badpage_*.nothing_waiting, partial.*.nothing_waiting_*). */
@@ -465,13 +475,136 @@ static inline bool user_probe(const void *p, size_t n, bool write)
 }
 bool tt_ws2::user_readable(const void *p, size_t n) { return user_probe(p, n, false); }
 bool tt_ws2::user_writable(void *p, size_t n) { return user_probe(p, n, true); }
-/* validate a WSABUF array before any element is read; the 1M bound keeps the iovec copy's size sane on i386 */
+static inline bool is_loopback_bcast(const sockaddr *to, socklen_t tl);
+static __attribute__((noinline, cold)) ssize_t sendmsg_loopback_bcast(tt_sock *s, int fd, msghdr *m, int flags, bool locked);
+/* Coalesce > IOV_MAX datagram scatter/gather arrays into a single OOM-safe heap buffer so
+ * WSASend/WSASendTo/WSASendMsg and WSARecv/WSARecvFrom/WSARecvMsg never fail on IOV_MAX. */
+static __attribute__((noinline, cold)) ssize_t sendmsg_dgram_coalesce(int fd, const iovec *iov, size_t niov, const msghdr *tpl, int flags, tt_sock *s, bool locked)
+{
+    size_t total = 0;
+    for (size_t i = 0; i < niov; i++) {
+        if (__builtin_add_overflow(total, iov[i].iov_len, &total)) { errno = ENOBUFS; return -1; }
+    }
+    if (total && !tt::can_alloc_hw(total)) { errno = ENOBUFS; return -1; }
+    char *buf = total ? (char *)malloc(total) : nullptr;
+    if (total && !buf) { errno = ENOBUFS; return -1; }
+    size_t off = 0;
+    for (size_t i = 0; i < niov; i++) {
+        if (!iov[i].iov_len) continue;
+        if (!iov[i].iov_base || !tt_peek_copy(buf + off, iov[i].iov_base, iov[i].iov_len)) {
+            free(buf);
+            errno = EFAULT;
+            return -1;
+        }
+        off += iov[i].iov_len;
+    }
+    msghdr cm = *tpl;
+    iovec one = { buf, total };
+    cm.msg_iov = total ? &one : nullptr;
+    cm.msg_iovlen = total ? 1 : 0;
+    ssize_t r;
+    do r = sendmsg(fd, &cm, flags); while (r < 0 && errno == EINTR);
+    if (r < 0 && errno == EACCES && s && is_udp(s) && is_loopback_bcast((const sockaddr *)cm.msg_name, cm.msg_namelen))
+        r = sendmsg_loopback_bcast(s, fd, &cm, flags, locked);
+    int e = errno;
+    free(buf);
+    errno = e;
+    return r;
+}
+static __attribute__((noinline, cold)) ssize_t recv_dgram_coalesce(tt_sock *s, int fd, msghdr *m, int flags, bool at_once, bool locked)
+{
+    size_t total = 0;
+    for (size_t i = 0; i < m->msg_iovlen; i++) {
+        if (__builtin_add_overflow(total, m->msg_iov[i].iov_len, &total)) { errno = ENOBUFS; return -1; }
+    }
+    auto check_bufs = [&](size_t need) -> bool {
+        size_t rem = need;
+        for (size_t i = 0; i < m->msg_iovlen && rem; i++) {
+            size_t take = std::min(m->msg_iov[i].iov_len, rem);
+            if (take) {
+                bool ok = ww_may_overlap(m->msg_iov[i].iov_base, take)
+                    ? ww_range_writable(m->msg_iov[i].iov_base, take)
+                    : tt_ws2::user_writable(m->msg_iov[i].iov_base, take);
+                if (!ok) return false;
+                rem -= take;
+            }
+        }
+        return true;
+    };
+    /* On MSG_PEEK, validate all guest buffers upfront so an empty non-blocking socket with bad
+     * buffer returns WSAEFAULT instead of WSAEWOULDBLOCK (matching recv_bad_buffer). */
+    if ((flags & MSG_PEEK) && !check_bufs(total)) { errno = EFAULT; return -1; }
+    if (!locked) pthread_mutex_lock(&s->m);
+    bool tracked = __atomic_load_n(&s->udp_peek_tracked, __ATOMIC_ACQUIRE) != 0;
+    if (tracked && (flags & MSG_PEEK)) udp_peek_before_msgpeek_locked(s, fd);
+    ssize_t peek_n;
+    do peek_n = recv(fd, nullptr, 0, MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT); while (peek_n < 0 && errno == EINTR);
+    if (peek_n < 0) {
+        int e = errno;
+        if (!locked) pthread_mutex_unlock(&s->m);
+        errno = e;
+        return -1;
+    }
+    /* Verify guest buffers are writable BEFORE dequeuing so EFAULT never drops a datagram. */
+    if (!(flags & MSG_PEEK) && !check_bufs(std::min((size_t)peek_n, total))) {
+        if (!locked) pthread_mutex_unlock(&s->m);
+        errno = EFAULT;
+        return -1;
+    }
+    size_t alloc_sz = std::min((size_t)peek_n, total);
+    if (alloc_sz && !tt::can_alloc_hw(alloc_sz)) {
+        if (!locked) pthread_mutex_unlock(&s->m);
+        errno = ENOBUFS;
+        return -1;
+    }
+    char *buf = alloc_sz ? (char *)malloc(alloc_sz) : nullptr;
+    if (alloc_sz && !buf) {
+        if (!locked) pthread_mutex_unlock(&s->m);
+        errno = ENOBUFS;
+        return -1;
+    }
+    msghdr cm = *m;
+    iovec one = { buf, alloc_sz };
+    cm.msg_iov = alloc_sz ? &one : nullptr;
+    cm.msg_iovlen = alloc_sz ? 1 : 0;
+    ssize_t r;
+    do r = recvmsg(fd, &cm, flags); while (r < 0 && errno == EINTR);
+    int e = errno;
+    if (tracked && r >= 0 && !(flags & MSG_PEEK)) udp_peek_after_recv_locked(s, r, (cm.msg_flags & MSG_TRUNC) != 0);
+    if (!locked) pthread_mutex_unlock(&s->m);
+    if (r >= 0) {
+        m->msg_namelen = cm.msg_namelen;
+        m->msg_controllen = cm.msg_controllen;
+        m->msg_flags = cm.msg_flags;
+    }
+    if (r > 0 && alloc_sz) {
+        size_t left = std::min((size_t)r, alloc_sz), off = 0;
+        for (size_t i = 0; i < m->msg_iovlen && left; i++) {
+            size_t take = std::min(m->msg_iov[i].iov_len, left);
+            if (take) {
+                bool ok = (!at_once && ww_may_overlap(m->msg_iov[i].iov_base, take))
+                    ? tt_write_watch_copy_no_trigger(m->msg_iov[i].iov_base, buf + off, take)
+                    : tt_poke_copy(m->msg_iov[i].iov_base, buf + off, take);
+                if (!ok) {
+                    free(buf);
+                    errno = EFAULT;
+                    return -1;
+                }
+            }
+            off += take;
+            left -= take;
+        }
+    }
+    free(buf);
+    errno = e;
+    return r;
+}
+/* validate a WSABUF array before any element is read */
 bool tt_ws2::bufs_ok(const WSABUF *b, DWORD n, const tt_sock *s)
 {
+    (void)s;
     if (n > UINT32_MAX / sizeof(WSABUF)) { set_wsa(WSAEINVAL); return false; }   /* the array's size does not fit a ULONG (Win11 26100) */
     if (n && !b) { set_wsa(WSAEFAULT); return false; }
-    /* shortcut: a datagram must go in one call, so more than IOV_MAX buffers fail; coalesce into a bounce buffer if a program needs it */
-    if (n > (1u << 20) || (n > TT_IOV_MAX && s->type != SOCK_STREAM)) { set_wsa(WSAENOBUFS); return false; }
     if (n) {
         size_t sz = (size_t)n * sizeof(WSABUF);
         if (!user_readable(b, sz)) { set_wsa(WSAEFAULT); return false; }
@@ -528,8 +661,24 @@ uint32_t tt_ws2::link_local_zone(const in6_addr &a, uint32_t want)
  * the reactor, a thread without a TEB, reports AcceptEx addresses under the socket lock.
  * shortcut: a name another process bound, or a peer's /proc/self/fd one, comes back as its host path; tt_unix_to_win when a program needs it */
 static pthread_mutex_t un_lock = PTHREAD_MUTEX_INITIALIZER;
-struct un_name { std::string host, win; };
-static std::deque<un_name> &un_names() { static auto *d = new std::deque<un_name>(); return *d; }   /* (un_lock) */
+struct UnBound { std::string host, win; };
+static std::unordered_map<int, UnBound> &un_fd_names() { static auto *m = new std::unordered_map<int, UnBound>(); return *m; }   /* (un_lock) */
+static std::unordered_map<std::string, std::string> &un_host_names() { static auto *m = new std::unordered_map<std::string, std::string>(); return *m; }   /* (un_lock) */
+static uint32_t g_un_fd_count = 0;
+static void un_fd_clear(int fd)
+{
+    if (fd < 0 || !__atomic_load_n(&g_un_fd_count, __ATOMIC_ACQUIRE)) return;
+    tt::ScopedLock l(un_lock);
+    auto &fm = un_fd_names();
+    auto it = fm.find(fd);
+    if (it == fm.end()) return;
+    std::string host = std::move(it->second.host);
+    fm.erase(it);
+    __atomic_store_n(&g_un_fd_count, (uint32_t)fm.size(), __ATOMIC_RELEASE);
+    bool still_used = false;
+    for (const auto &kv : fm) if (kv.second.host == host) { still_used = true; break; }
+    if (!still_used) un_host_names().erase(host);
+}
 int tt_ws2::un_path_in(sockaddr_storage &ss, socklen_t &n, un_host *h)
 {
     const auto *w = (const sockaddr_un *)&ss;
@@ -565,10 +714,22 @@ void tt_ws2::un_path_set(tt_sock *s, const un_host &h, bool peer)
     tt::ScopedLock l(un_lock);
     (peer ? s->un_peer : s->un_name) = h.win;
     if (peer || !h.win[0] || h.dirfd >= 0) return;
-    std::deque<un_name> &d = un_names();
-    for (auto it = d.begin(); it != d.end(); ++it) if (it->host == h.a.sun_path) { d.erase(it); break; }
-    if (d.size() >= 64) d.pop_front();   /* shortcut: the latest 64 names; older ones come back as their host path */
-    d.push_back({ h.a.sun_path, h.win });
+    int fd = __atomic_load_n(&s->bound_fd, __ATOMIC_ACQUIRE);
+    if (fd < 0 && s->o) fd = __atomic_load_n(&s->o->u.file.fd, __ATOMIC_ACQUIRE);
+    if (fd >= 0) {
+        auto &fm = un_fd_names();
+        auto prev = fm.find(fd);
+        if (prev != fm.end() && prev->second.host != h.a.sun_path) {
+            std::string old_host = std::move(prev->second.host);
+            fm.erase(prev);
+            bool used = false;
+            for (const auto &kv : fm) if (kv.second.host == old_host) { used = true; break; }
+            if (!used) un_host_names().erase(old_host);
+        }
+        fm[fd] = { h.a.sun_path, h.win };
+        __atomic_store_n(&g_un_fd_count, (uint32_t)fm.size(), __ATOMIC_RELEASE);
+    }
+    un_host_names()[h.a.sun_path] = h.win;
 }
 void tt_ws2::un_name_inherit(tt_sock *to, const tt_sock *from)
 {
@@ -584,7 +745,11 @@ static __attribute__((noinline)) bool un_path_out(const sockaddr_storage *a, soc
     {
         tt::ScopedLock l(un_lock);
         if (own) win = *own;
-        if (win.empty()) for (const un_name &e : un_names()) if (e.host == host) win = e.win;
+        if (win.empty()) {
+            const auto &hm = un_host_names();
+            auto it = hm.find(host);
+            if (it != hm.end()) win = it->second;
+        }
     }
     if (win.empty() || win.size() >= sizeof h->sun_path) return false;
     memset(out, 0, sizeof *out);
@@ -1562,6 +1727,7 @@ void tt_ws2::close_sock_fd(int fd, bool may_block)
             setsockopt(fd, SOL_SOCKET, SO_LINGER, &lg, sizeof lg);
         }
     }
+    un_fd_clear(fd);
     close(fd);
 }
 /* s->m held: the socket stops using fd. A call in flight (an sref taken before) still uses that
@@ -2155,7 +2321,8 @@ static int attempt(tt_sock *s, sock_op *op, DWORD *st, bool at_once = false)
         msghdr m = {}; sockaddr_storage ss; alignas(16) char cbuf[512];
         size_t vn = op->iov_size(), si = 0, sl = 0, sn = vn;
         bool restore_iov = cap_iov_for_ghost(op->iov_data(), vn, ghost_cap, si, sl, sn);
-        m.msg_iov = op->iov_data(); m.msg_iovlen = iov_cap(vn);
+        m.msg_iov = op->iov_data();
+        m.msg_iovlen = (s->type == SOCK_STREAM) ? iov_cap(vn) : vn;
         if (op->from) { m.msg_name = &ss; m.msg_namelen = sizeof ss; }
         if (op->msg) { m.msg_control = cbuf; m.msg_controllen = sizeof cbuf; }
         ssize_t r;
@@ -2167,7 +2334,10 @@ static int attempt(tt_sock *s, sock_op *op, DWORD *st, bool at_once = false)
             return 1;
         }
         for (;;) {
-            r = recv_user(s, fd, &m, (op->flags & ~MSG_WAITALL) | MSG_DONTWAIT, at_once && !(op->flags & MSG_WAITALL), true);
+            if (s->type != SOCK_STREAM && m.msg_iovlen > TT_IOV_MAX)
+                r = recv_dgram_coalesce(s, fd, &m, (op->flags & ~MSG_WAITALL) | MSG_DONTWAIT, at_once && !(op->flags & MSG_WAITALL), true);
+            else
+                r = recv_user(s, fd, &m, (op->flags & ~MSG_WAITALL) | MSG_DONTWAIT, at_once && !(op->flags & MSG_WAITALL), true);
             if (__builtin_expect(r < 0 && errno == EFAULT, 0) && !at_once && !(op->flags & (MSG_PEEK | MSG_WAITALL | MSG_OOB)))
                 r = recv_lost_pages(s, fd, &m, op->flags | MSG_DONTWAIT);
             if (r >= 0) break;
@@ -2223,11 +2393,16 @@ static int attempt(tt_sock *s, sock_op *op, DWORD *st, bool at_once = false)
         for (;;) {
             iovec v[64]; std::vector<iovec> vheap; iovec *vp = nullptr; size_t vn = 0;
             slice_iov(op->iov_data(), op->iov_size(), op->done, v, 64, vheap, &vp, &vn);
-            msghdr m = {}; m.msg_iov = vp; m.msg_iovlen = iov_cap(vn);
+            msghdr m = {}; m.msg_iov = vp; m.msg_iovlen = (s->type == SOCK_STREAM) ? iov_cap(vn) : vn;
             if (op->tolen) { m.msg_name = &op->to; m.msg_namelen = op->tolen; }
             if (op->ctl_len) { m.msg_control = op->ctl_buf; m.msg_controllen = op->ctl_len; }
             ssize_t r;
-            do r = sendmsg_user(fd, &m, MSG_NOSIGNAL | MSG_DONTWAIT | (op->flags & MSG_OOB)); while (r < 0 && udp_icmp_send(s, fd, errno, true));
+            do {
+                if (s->type != SOCK_STREAM && vn > TT_IOV_MAX)
+                    r = sendmsg_dgram_coalesce(fd, vp, vn, &m, MSG_NOSIGNAL | MSG_DONTWAIT | (op->flags & MSG_OOB), s, true);
+                else
+                    r = sendmsg_user(fd, &m, MSG_NOSIGNAL | MSG_DONTWAIT | (op->flags & MSG_OOB));
+            } while (r < 0 && udp_icmp_send(s, fd, errno, true));
             if (r < 0 && errno == EAGAIN) { reenable_locked(s, WS_FD_WRITE, true, false); return 0; }
             if (r < 0) {   /* a datagram too big: STATUS_INVALID_BUFFER_SIZE, not the receive side's BUFFER_OVERFLOW warning */
                 int e = send_epipe_errno(s, fd, errno); note_stream_rst(s, e);
@@ -2652,7 +2827,7 @@ static bool set_iov(sock_op *op, const iovec *v, DWORD n, size_t total)
         for (DWORD i = 0; i < n; i++) op->iov_inline[i] = v[i];
         return true;
     }
-    if (n > SIZE_MAX / sizeof(iovec)) return false;
+    if (n > SIZE_MAX / sizeof(iovec) || !tt::can_alloc_hw((size_t)n * sizeof(iovec))) return false;
     iovec *p = (iovec *)malloc((size_t)n * sizeof(iovec));
     if (!p) return false;
     memcpy(p, v, (size_t)n * sizeof(iovec));
@@ -2668,7 +2843,7 @@ bool tt_ws2::set_bufs(sock_op *op, const WSABUF *b, DWORD n)
         for (DWORD i = 0; i < n; i++) { op->iov_inline[i].iov_base = b[i].buf; op->iov_inline[i].iov_len = b[i].len; op->total += b[i].len; }
         return true;
     }
-    if (n > SIZE_MAX / sizeof(iovec)) return false;
+    if (n > SIZE_MAX / sizeof(iovec) || !tt::can_alloc_hw((size_t)n * sizeof(iovec))) return false;
     iovec *p = (iovec *)malloc((size_t)n * sizeof(iovec));
     if (!p) return false;
     op->iov_heap = p; op->iov_heap_n = n; op->iov_n = 0;
@@ -3526,6 +3701,18 @@ int tt_ws2::pins_add(tt_thread *t, tt_sock *s, tt_object *o, uintptr_t mark)
     return (int)pt->n++;
 }
 void tt_ws2::pins_trim(pin_table *pt) { while (pt->n && !pt->r[pt->n - 1].pin) pt->n--; if (!pt->n) pt->low = UINTPTR_MAX; }
+static inline void ws2_live_stack(const tt_thread *t, uintptr_t *lo_out, uintptr_t *hi_out)
+{
+    uintptr_t lo = 0, hi = 0;
+    uint8_t *teb = t ? __atomic_load_n(&t->teb, __ATOMIC_ACQUIRE) : nullptr;
+    if (teb) {
+        void *v = nullptr;
+        if (lo_out && tt_peek_ptr(teb + TEB_StackLimit, &v)) lo = (uintptr_t)v;
+        if (hi_out && tt_peek_ptr(teb + TEB_StackBase, &v)) hi = (uintptr_t)v;
+    }
+    if (lo_out) *lo_out = lo ? lo : (t ? (uintptr_t)__atomic_load_n(&t->stack_limit, __ATOMIC_ACQUIRE) : 0);
+    if (hi_out) *hi_out = hi ? hi : (t ? (uintptr_t)__atomic_load_n(&t->stack_base, __ATOMIC_ACQUIRE) : 0);
+}
 /* drops t's records of frames below `below` on its current stack (all: every record) with their pins and
  * object references, as the destructors would have */
 void tt_ws2::pins_drop_below(tt_thread *t, uintptr_t below, bool all)
@@ -3535,7 +3722,8 @@ void tt_ws2::pins_drop_below(tt_thread *t, uintptr_t below, bool all)
         bool more = false;
         tt_nosuspend_enter();
         pin_table *pt = (pin_table *)t->sock_pins;
-        uintptr_t lo = (uintptr_t)t->stack_limit, hi = (uintptr_t)t->stack_base;
+        uintptr_t lo = 0, hi = 0;
+        ws2_live_stack(t, &lo, &hi);
         if (pt) {
             uintptr_t low = UINTPTR_MAX;
             for (uint32_t i = 0; i < pt->n; i++) {
@@ -4016,7 +4204,9 @@ void tt_sock_thread_gone(tt_thread *t)
 void tt_sock_unwound(tt_thread *t, uintptr_t sp)
 {
     if (pin_table *pt = (pin_table *)t->sock_pins; pt && pt->n && pt->low < sp) pins_drop_below(t, sp, false);
-    if ((t->sio & 3) && t->sio_stack == t->stack_base && (uintptr_t)t->sio_frame < sp) tt_sio_drop(t);   /* a synchronous socket wait's mark (tt::SyncIo) */
+    uintptr_t live_sb = 0;
+    ws2_live_stack(t, nullptr, &live_sb);
+    if ((t->sio & 3) && (uintptr_t)t->sio_stack == live_sb && (uintptr_t)t->sio_frame < sp) tt_sio_drop(t);   /* a synchronous socket wait's mark (tt::SyncIo) */
 }
 /* false with errno ETIMEDOUT (ms elapsed; 0 waits forever) or EINTR (WSACancelBlockingCall, the socket
  * was closed). The caller's fd is polled only while it is still the socket's (checked at registration). The
@@ -4240,7 +4430,7 @@ ssize_t tt_ws2::do_recvmsg(sref &r, msghdr *m, int flags, bool alertable, bool f
         m->msg_iovlen = niov;
     }
     if (udp_icmp_recv_pending(r.s)) { if (restore_iov) { m->msg_iov[saved_iov_idx].iov_len = saved_iov_len; m->msg_iovlen = saved_iovlen; } int e = errno; reenable(r.s, WS_FD_READ | WS_FD_OOB); errno = e; return -1; }
-    m->msg_iovlen = iov_cap(m->msg_iovlen);   /* (a stream: a short receive) */
+    if (r.s->type == SOCK_STREAM) m->msg_iovlen = iov_cap(m->msg_iovlen);   /* (a stream: a short receive) */
     /* Serialize sync TCP recv behind pending overlapped WSARecv ops so we never steal their stream bytes. */
     if (r.s->type == SOCK_STREAM && !(flags & (MSG_OOB | MSG_PEEK)) && __atomic_load_n(&r.s->rq_len, __ATOMIC_ACQUIRE)) {
         int e = EAGAIN;
@@ -4253,7 +4443,10 @@ ssize_t tt_ws2::do_recvmsg(sref &r, msghdr *m, int flags, bool alertable, bool f
     }
     bool gave_up = false;
     for (;;) {
-        n = recv_user(r.s, r.fd, m, flags | MSG_DONTWAIT, at_once, false);
+        if (r.s->type != SOCK_STREAM && m->msg_iovlen > TT_IOV_MAX)
+            n = recv_dgram_coalesce(r.s, r.fd, m, flags | MSG_DONTWAIT, at_once, false);
+        else
+            n = recv_user(r.s, r.fd, m, flags | MSG_DONTWAIT, at_once, false);
         if (n >= 0) break;
         if (int u = udp_icmp_recv(r.s, r.fd, errno); u >= 0) { if (u) { errno = ECONNRESET; break; } continue; }
         if (errno != EAGAIN || udp_icmp_recv_pending(r.s) || (!force_block && r.s->nonblock)) break;   /* a reset a wait or poll found */
@@ -4450,11 +4643,16 @@ ssize_t tt_ws2::do_sendmsg_raw(sref &r, const iovec *iov, int niov, const sockad
     for (;;) {
         iovec v[64]; std::vector<iovec> vheap; iovec *vp = nullptr; size_t vn = 0;
         slice_iov(iov, (size_t)niov, sent, v, 64, vheap, &vp, &vn);
-        msghdr m = {}; m.msg_iov = vp; m.msg_iovlen = iov_cap(vn); m.msg_name = (void *)to; m.msg_namelen = tl;
+        msghdr m = {}; m.msg_iov = vp; m.msg_iovlen = (r.s->type == SOCK_STREAM) ? iov_cap(vn) : vn; m.msg_name = (void *)to; m.msg_namelen = tl;
         if (ctl && ctl_len) { m.msg_control = (void *)ctl; m.msg_controllen = ctl_len; }
-        ssize_t k = sendmsg_user(r.fd, &m, MSG_NOSIGNAL | MSG_DONTWAIT | (flags & MSG_OOB));
-        if (k < 0 && errno == EACCES && is_udp(r.s) && is_loopback_bcast(to, tl))
-            k = sendmsg_loopback_bcast(r.s, r.fd, &m, MSG_NOSIGNAL | MSG_DONTWAIT | (flags & MSG_OOB), false);
+        ssize_t k;
+        if (r.s->type != SOCK_STREAM && vn > TT_IOV_MAX) {
+            k = sendmsg_dgram_coalesce(r.fd, vp, vn, &m, MSG_NOSIGNAL | MSG_DONTWAIT | (flags & MSG_OOB), r.s, false);
+        } else {
+            k = sendmsg_user(r.fd, &m, MSG_NOSIGNAL | MSG_DONTWAIT | (flags & MSG_OOB));
+            if (k < 0 && errno == EACCES && is_udp(r.s) && is_loopback_bcast(to, tl))
+                k = sendmsg_loopback_bcast(r.s, r.fd, &m, MSG_NOSIGNAL | MSG_DONTWAIT | (flags & MSG_OOB), false);
+        }
         if (k >= 0) {
             if (r.s->type == SOCK_DGRAM) mark_bound(r.s, r.fd);
             else if (r.s->type == SOCK_STREAM && __atomic_load_n(&r.s->state, __ATOMIC_ACQUIRE) == ST_CONNECTING) complete_connecting(r.s);

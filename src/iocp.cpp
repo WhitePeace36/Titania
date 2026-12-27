@@ -2982,6 +2982,13 @@ void tt_iowake_drain(tt_thread *t)
     sio_drain();
     if (t) __atomic_and_fetch(&t->sock_wait, ~2u, __ATOMIC_SEQ_CST);
 }
+static inline void *iocp_live_stack_base(const tt_thread *t)
+{
+    void *sb = nullptr;
+    uint8_t *teb = t ? __atomic_load_n(&t->teb, __ATOMIC_ACQUIRE) : nullptr;
+    if (teb && tt_peek_ptr(teb + TEB_StackBase, &sb) && sb) return sb;
+    return t ? __atomic_load_n(&t->stack_base, __ATOMIC_ACQUIRE) : nullptr;
+}
 bool tt::SyncIo::begin()
 {
     if (t_ || !on_) return on_;
@@ -2991,12 +2998,13 @@ bool tt::SyncIo::begin()
     /* blocked on every wait, as Winsock does: the mask may have been restored behind our back */
     sigset_t m; sigemptyset(&m); sigaddset(&m, SIG_IOWAKE);
     pthread_sigmask(SIG_BLOCK, &m, &open_); sigdelset(&open_, SIG_IOWAKE);
+    void *live_sb = iocp_live_stack_base(t_);
     uint32_t v = __atomic_load_n(&t_->sio, __ATOMIC_ACQUIRE);
     for (;;) {
         /* marked: an outer wait owns it (synchronous I/O from an APC inside a Winsock call), unless its frame is not
            above ours on the same stack: an exception or longjmp out of an APC inside that wait skipped its destructor.
            Take that over. A frame on another stack (a fiber switched to inside an APC) is not comparable: stay out. */
-        if ((v & 3) && (t_->sio_stack != t_->stack_base || (uintptr_t)t_->sio_frame > (uintptr_t)this)) return true;
+        if ((v & 3) && (t_->sio_stack != live_sb || (uintptr_t)t_->sio_frame > (uintptr_t)this)) return true;
         /* a takeover stores its IOSB after the CAS: before it, v still holds the dead generation, which a cancel
            naming our IOSB would end in our stead (and we would drain its kick) */
         __atomic_store_n(&t_->sio_iosb, (v & 3) ? nullptr : tt_sio_io, __ATOMIC_RELAXED);   /* (published by the CAS) */
@@ -3005,7 +3013,7 @@ bool tt::SyncIo::begin()
     if (v & 3) __atomic_store_n(&t_->sio_iosb, tt_sio_io, __ATOMIC_RELEASE);
     if ((v & 3) == 2) tt_iowake_drain(t_);
     t_->sio_frame = this;
-    t_->sio_stack = t_->stack_base;
+    t_->sio_stack = live_sb;
     own_ = true;
     return true;
 }

@@ -6,13 +6,20 @@
  *   reg copy   KEY1 KEY2 [/s] [/f] [/reg:32 | /reg:64]
  *   reg import FILE [/reg:32 | /reg:64]
  *   reg export KEY FILE [/y] [/reg:32 | /reg:64]
+ *   reg restore KEY FILE [/reg:32 | /reg:64]
+ *   reg load KEY FILE [/reg:32 | /reg:64]
+ *   reg unload KEY [/reg:32 | /reg:64]
+ *   reg compare KEY1 KEY2 [/v NAME | /ve] [/s] [/oa | /od | /os | /on] [/reg:32 | /reg:64]
+ *   reg flags KEY [QUERY | SET [DONT_VIRTUALIZE] [DONT_SILENT_FAIL] [RECURSE_FLAG]] [/reg:32 | /reg:64]
  * KEY is ROOT\path with ROOT one of HKLM, HKCU, HKCR, HKU, HKCC or their full names; remote keys (\\machine\...) are
  * not supported. Without /f (/y) a change to something that exists asks on the console (Yes/No; end of input is No).
- * Output, messages and exit codes are Windows': 0 done (also when the user declined), 1 an error. query /f, save,
- * restore, load, unload, compare and flags are not implemented: they print an error and exit 1.
+ * Output, messages and exit codes are Windows': 0 done (also when the user declined), 1 an error (compare: 0 identical,
+ * 2 different, 1 error). query /f and save are not implemented: they print an error and exit 1.
  */
 #include "cli_internal.h"
 #include "util/reg_walk.h"
+#include "util/stack_room.h"
+#include <algorithm>
 #include <string.h>
 
 namespace cli {
@@ -525,6 +532,292 @@ int reg_export_cmd(const std::vector<ws> &a)
     return done();
 }
 
+/* ---------------------------------------------------------------- restore, load, unload, compare, flags */
+
+CLI_API(advapi32, RegRestoreKeyW, LONG, (HANDLE, const WCHAR *, DWORD))
+CLI_API(advapi32, RegLoadKeyW, LONG, (HANDLE, const WCHAR *, const WCHAR *))
+CLI_API(advapi32, RegUnLoadKeyW, LONG, (HANDLE, const WCHAR *))
+CLI_API(advapi32, OpenProcessToken, BOOL, (HANDLE, DWORD, HANDLE *))
+CLI_API(advapi32, LookupPrivilegeValueW, BOOL, (const WCHAR *, const WCHAR *, void *))
+CLI_API(advapi32, AdjustTokenPrivileges, BOOL, (HANDLE, BOOL, void *, DWORD, void *, DWORD *))
+CLI_API(ntdll, NtQueryKey, LONG, (HANDLE, ULONG, void *, ULONG, ULONG *))
+CLI_API(ntdll, NtSetInformationKey, LONG, (HANDLE, ULONG, const void *, ULONG))
+
+void enable_reg_priv(const char16_t *priv)
+{
+    HANDLE tok = nullptr;
+    if (!OpenProcessToken_()((HANDLE)(LONG_PTR)-1, 0x28u /* TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY */, &tok) || !tok)
+        return;
+    struct { DWORD count; uint32_t luid_lo; int32_t luid_hi; DWORD attr; } tp = { 1, 0, 0, 2u /* SE_PRIVILEGE_ENABLED */ };
+    if (LookupPrivilegeValueW_()(nullptr, (const WCHAR *)priv, &tp.luid_lo))
+        AdjustTokenPrivileges_()(tok, FALSE, &tp, (DWORD)sizeof tp, nullptr, nullptr);
+    CloseHandle_()(tok);
+}
+
+int reg_err(LONG r)
+{
+    if (r == 5 || r == 1314) return denied();
+    if (r == 2 || r == 3) return not_found();
+    err(u"ERROR: Error accessing the registry.\n");
+    return 1;
+}
+
+bool is_hive_root(HANDLE r)
+{
+    return r == (HANDLE)(ULONG_PTR)0x80000002u /* HKLM */ || r == (HANDLE)(ULONG_PTR)0x80000003u /* HKU */;
+}
+
+int reg_restore(const std::vector<ws> &a)
+{
+    if (a.size() < 4) return syntax();
+    Key key;
+    if (!parse_key(a[2], key)) return bad_key();
+    DWORD sam = 0; bool bad = false;
+    for (size_t i = 4; i < a.size(); i++) if (!view_opt(a[i], sam, bad)) return syntax();
+    if (bad || a[3].empty()) return syntax();
+    enable_reg_priv(u"SeRestorePrivilege");
+    HANDLE k = nullptr;
+    if (LONG r = RegOpenKeyExW_()(key.root, W(key.rest), 0, K_ALL | sam, &k)) return not_opened(r);
+    LONG r = RegRestoreKeyW_()(k, W(a[3]), 0);
+    RegCloseKey_()(k);
+    return r ? reg_err(r) : done();
+}
+
+int reg_load(const std::vector<ws> &a)
+{
+    if (a.size() < 4) return syntax();
+    Key key;
+    if (!parse_key(a[2], key) || !is_hive_root(key.root) || key.rest.empty() || key.rest.find(u'\\') != ws::npos)
+        return bad_key();
+    DWORD sam = 0; bool bad = false;
+    for (size_t i = 4; i < a.size(); i++) if (!view_opt(a[i], sam, bad)) return syntax();
+    if (bad || a[3].empty()) return syntax();
+    enable_reg_priv(u"SeRestorePrivilege");
+    LONG r = RegLoadKeyW_()(key.root, W(key.rest), W(a[3]));
+    return r ? reg_err(r) : done();
+}
+
+int reg_unload(const std::vector<ws> &a)
+{
+    if (a.size() < 3) return syntax();
+    Key key;
+    if (!parse_key(a[2], key) || !is_hive_root(key.root) || key.rest.empty() || key.rest.find(u'\\') != ws::npos)
+        return bad_key();
+    DWORD sam = 0; bool bad = false;
+    for (size_t i = 3; i < a.size(); i++) if (!view_opt(a[i], sam, bad)) return syntax();
+    if (bad) return syntax();
+    enable_reg_priv(u"SeRestorePrivilege");
+    LONG r = RegUnLoadKeyW_()(key.root, W(key.rest));
+    return r ? reg_err(r) : done();
+}
+
+enum CmpOut { CMP_DIFF, CMP_SAME, CMP_ALL, CMP_NONE };
+
+ws lc_key(ws s) { for (auto &c : s) c = lc(c); return s; }
+
+void cmp_print_val(const char16_t *mark, const ws &path, const ws &name, DWORD type, const std::vector<BYTE> &d)
+{
+    const char16_t *tn = type_name(type);
+    out(ws(mark) + u" Value:  " + path + u"    " + (name.empty() ? ws(u"(Default)") : name) + u"    " +
+        (tn ? ws(tn) : u"0x" + num(type, true)) + u"    " + format_data(type, d) + u"\n");
+}
+
+bool cmp_values_same(const tt_reg_item &x, const tt_reg_item &y)
+{
+    return x.type == y.type && x.data == y.data;
+}
+
+LONG compare_keys(HANDLE k1, const ws &p1, HANDLE k2, const ws &p2, const ws *only_val, bool recurse, CmpOut mode,
+                  DWORD sam, bool &diff, const tt_reg_level &at1, const tt_reg_level &at2)
+{
+    if (tt_stack_ends(32768)) return ERROR_NOT_ENOUGH_MEMORY;
+    if (only_val) {
+        DWORD t1 = 0, t2 = 0; std::vector<BYTE> d1, d2;
+        bool h1 = get_value(k1, only_val, t1, d1);
+        bool h2 = get_value(k2, only_val, t2, d2);
+        if (h1 && h2) {
+            if (t1 == t2 && d1 == d2) {
+                if (mode == CMP_SAME || mode == CMP_ALL) cmp_print_val(u"=", p1, *only_val, t1, d1);
+            } else {
+                diff = true;
+                if (mode == CMP_DIFF || mode == CMP_ALL) {
+                    cmp_print_val(u"<", p1, *only_val, t1, d1);
+                    cmp_print_val(u">", p2, *only_val, t2, d2);
+                }
+            }
+        } else if (h1 != h2) {
+            diff = true;
+            if (mode == CMP_DIFF || mode == CMP_ALL) {
+                if (h1) cmp_print_val(u"<", p1, *only_val, t1, d1);
+                else cmp_print_val(u">", p2, *only_val, t2, d2);
+            }
+        }
+    } else {
+        std::vector<tt_reg_item> v1, v2;
+        if (LONG r = tt_reg_list_values(k1, v1)) return r;
+        if (LONG r = tt_reg_list_values(k2, v2)) return r;
+        auto vcmp = [](const tt_reg_item &a, const tt_reg_item &b) { return lc_key(a.name) < lc_key(b.name); };
+        std::sort(v1.begin(), v1.end(), vcmp);
+        std::sort(v2.begin(), v2.end(), vcmp);
+        size_t i = 0, j = 0;
+        while (i < v1.size() || j < v2.size()) {
+            if (i < v1.size() && (j >= v2.size() || lc_key(v1[i].name) < lc_key(v2[j].name))) {
+                diff = true;
+                if (mode == CMP_DIFF || mode == CMP_ALL) cmp_print_val(u"<", p1, v1[i].name, v1[i].type, v1[i].data);
+                i++;
+            } else if (j < v2.size() && (i >= v1.size() || lc_key(v2[j].name) < lc_key(v1[i].name))) {
+                diff = true;
+                if (mode == CMP_DIFF || mode == CMP_ALL) cmp_print_val(u">", p2, v2[j].name, v2[j].type, v2[j].data);
+                j++;
+            } else {
+                if (cmp_values_same(v1[i], v2[j])) {
+                    if (mode == CMP_SAME || mode == CMP_ALL) cmp_print_val(u"=", p1, v1[i].name, v1[i].type, v1[i].data);
+                } else {
+                    diff = true;
+                    if (mode == CMP_DIFF || mode == CMP_ALL) {
+                        cmp_print_val(u"<", p1, v1[i].name, v1[i].type, v1[i].data);
+                        cmp_print_val(u">", p2, v2[j].name, v2[j].type, v2[j].data);
+                    }
+                }
+                i++; j++;
+            }
+        }
+    }
+    if (!recurse) return 0;
+    std::vector<ws> s1, s2;
+    if (LONG r = tt_reg_list_keys(k1, s1)) return r;
+    if (LONG r = tt_reg_list_keys(k2, s2)) return r;
+    auto kcmp = [](const ws &a, const ws &b) { return lc_key(a) < lc_key(b); };
+    std::sort(s1.begin(), s1.end(), kcmp);
+    std::sort(s2.begin(), s2.end(), kcmp);
+    size_t i = 0, j = 0;
+    while (i < s1.size() || j < s2.size()) {
+        if (i < s1.size() && (j >= s2.size() || lc_key(s1[i]) < lc_key(s2[j]))) {
+            diff = true;
+            if (mode == CMP_DIFF || mode == CMP_ALL) out(u"< Key:    " + p1 + u"\\" + s1[i] + u"\n");
+            i++;
+        } else if (j < s2.size() && (i >= s1.size() || lc_key(s2[j]) < lc_key(s1[i]))) {
+            diff = true;
+            if (mode == CMP_DIFF || mode == CMP_ALL) out(u"> Key:    " + p2 + u"\\" + s2[j] + u"\n");
+            j++;
+        } else {
+            ws np1 = p1 + u"\\" + s1[i], np2 = p2 + u"\\" + s2[j];
+            if (mode == CMP_SAME || mode == CMP_ALL) out(u"= Key:    " + np1 + u"\n");
+            HANDLE c1 = nullptr, c2 = nullptr;
+            LONG r1 = RegOpenKeyExW_()(k1, W(tt_reg_walk_name(s1[i])), 0, K_READ | sam, &c1);
+            LONG r2 = RegOpenKeyExW_()(k2, W(tt_reg_walk_name(s2[j])), 0, K_READ | sam, &c2);
+            if (!r1 && !r2) {
+                const tt_reg_level b1(c1, &at1), b2(c2, &at2);
+                LONG cr = 0;
+                if (!b1.again() && !b2.again())
+                    cr = compare_keys(c1, np1, c2, np2, only_val, true, mode, sam, diff, b1, b2);
+                RegCloseKey_()(c1);
+                RegCloseKey_()(c2);
+                if (cr) return cr;
+            } else {
+                if (c1) RegCloseKey_()(c1);
+                if (c2) RegCloseKey_()(c2);
+                if (r1 && r1 != ERROR_FILE_NOT_FOUND) return r1;
+                if (r2 && r2 != ERROR_FILE_NOT_FOUND) return r2;
+                if (r1 != r2) diff = true;
+            }
+            i++; j++;
+        }
+    }
+    return 0;
+}
+
+int reg_compare(const std::vector<ws> &a)
+{
+    if (a.size() < 4) return syntax();
+    Key k1, k2;
+    if (!parse_key(a[2], k1) || !parse_key(a[3], k2)) return bad_key();
+    if (k2.rest.empty() && !k1.rest.empty()) k2.rest = k1.rest;
+    bool ve = false, have_v = false, recurse = false, have_o = false, bad = false;
+    ws vname;
+    CmpOut mode = CMP_DIFF;
+    DWORD sam = 0;
+    for (size_t i = 4; i < a.size(); i++) {
+        if (view_opt(a[i], sam, bad)) continue;
+        if (opt(a[i], u"v")) { if (have_v || i + 1 >= a.size()) return syntax(); have_v = true; vname = a[++i]; }
+        else if (opt(a[i], u"ve")) { if (ve) return syntax(); ve = true; }
+        else if (opt(a[i], u"s")) { if (recurse) return syntax(); recurse = true; }
+        else if (opt(a[i], u"oa")) { if (have_o) return syntax(); have_o = true; mode = CMP_ALL; }
+        else if (opt(a[i], u"od")) { if (have_o) return syntax(); have_o = true; mode = CMP_DIFF; }
+        else if (opt(a[i], u"os")) { if (have_o) return syntax(); have_o = true; mode = CMP_SAME; }
+        else if (opt(a[i], u"on")) { if (have_o) return syntax(); have_o = true; mode = CMP_NONE; }
+        else return syntax();
+    }
+    if (bad || (have_v && ve)) return syntax();
+    HANDLE h1 = k1.root, h2 = k2.root;
+    if (!k1.rest.empty()) if (LONG r = RegOpenKeyExW_()(k1.root, W(k1.rest), 0, K_READ | sam, &h1)) return not_opened(r);
+    if (!k2.rest.empty()) {
+        if (LONG r = RegOpenKeyExW_()(k2.root, W(k2.rest), 0, K_READ | sam, &h2)) {
+            if (h1 != k1.root) RegCloseKey_()(h1);
+            return not_opened(r);
+        }
+    }
+    ws empty_v;
+    const ws *only_val = have_v ? &vname : ve ? &empty_v : nullptr;
+    bool diff = false;
+    LONG r = compare_keys(h1, k1.display(), h2, k2.display(), only_val, recurse, mode, sam, diff,
+                          tt_reg_level(h1), tt_reg_level(h2));
+    if (h1 != k1.root) RegCloseKey_()(h1);
+    if (h2 != k2.root) RegCloseKey_()(h2);
+    if (r) return not_opened(r);
+    if (mode != CMP_NONE) {
+        out(diff ? u"Result Compared: Different\n" : u"Result Compared: Identical\n");
+        out(u"The operation completed successfully.\n");
+    }
+    return diff ? 2 : 0;
+}
+
+int reg_flags(const std::vector<ws> &a)
+{
+    if (a.size() < 3) return syntax();
+    Key key;
+    if (!parse_key(a[2], key)) return bad_key();
+    bool do_set = false, saw_op = false, bad = false;
+    uint32_t new_flags = 0;
+    DWORD sam = 0;
+    for (size_t i = 3; i < a.size(); i++) {
+        if (view_opt(a[i], sam, bad)) continue;
+        if (!saw_op && ieq(a[i], u"QUERY")) { saw_op = true; do_set = false; continue; }
+        if (!saw_op && ieq(a[i], u"SET")) { saw_op = true; do_set = true; continue; }
+        if (do_set) {
+            if (ieq(a[i], u"DONT_VIRTUALIZE")) new_flags |= 2u;
+            else if (ieq(a[i], u"DONT_SILENT_FAIL")) new_flags |= 4u;
+            else if (ieq(a[i], u"RECURSE_FLAG")) new_flags |= 8u;
+            else return syntax();
+        } else {
+            return syntax();
+        }
+    }
+    if (bad) return syntax();
+    HANDLE k = nullptr;
+    DWORD access = (do_set ? K_ALL : K_READ) | sam;
+    if (LONG r = RegOpenKeyExW_()(key.root, W(key.rest), 0, access, &k)) return not_opened(r);
+    int rc = 0;
+    if (do_set) {
+        LONG st = NtSetInformationKey_()(k, 1 /* KeyWow64FlagsInformation */, &new_flags, (ULONG)sizeof new_flags);
+        if (st < 0) { err(u"ERROR: Access is denied.\n"); rc = 1; }
+    } else {
+        ULONG info[3] = { 0, 0, 0 }, rl = 0;
+        LONG st = NtQueryKey_()(k, 5 /* KeyFlagsInformation */, info, (ULONG)sizeof info, &rl);
+        if (st < 0) { err(u"ERROR: Access is denied.\n"); rc = 1; }
+        else {
+            uint32_t uf = info[0];
+            out(key.display() + u"\n");
+            out(ws(u"REG_KEY_DONT_VIRTUALIZE: ") + ((uf & 2u) ? u"SET\n" : u"CLEAR\n"));
+            out(ws(u"REG_KEY_DONT_SILENT_FAIL: ") + ((uf & 4u) ? u"SET\n" : u"CLEAR\n"));
+            out(ws(u"REG_KEY_RECURSE_FLAG: ") + ((uf & 8u) ? u"SET\n" : u"CLEAR\n"));
+            out(u"\n");
+        }
+    }
+    RegCloseKey_()(k);
+    return rc ? rc : done();
+}
+
 int usage(const ws &op)
 {
     if (op.empty())
@@ -537,6 +830,11 @@ int usage(const ws &op)
     else if (op == u"COPY") out(u"\nREG COPY KeyName1 KeyName2 [/s] [/f] [/reg:32 | /reg:64]\n\n");
     else if (op == u"IMPORT") out(u"\nREG IMPORT FileName [/reg:32 | /reg:64]\n\n");
     else if (op == u"EXPORT") out(u"\nREG EXPORT KeyName FileName [/y] [/reg:32 | /reg:64]\n\n");
+    else if (op == u"RESTORE") out(u"\nREG RESTORE KeyName FileName [/reg:32 | /reg:64]\n\n");
+    else if (op == u"LOAD") out(u"\nREG LOAD KeyName FileName [/reg:32 | /reg:64]\n\n");
+    else if (op == u"UNLOAD") out(u"\nREG UNLOAD KeyName [/reg:32 | /reg:64]\n\n");
+    else if (op == u"COMPARE") out(u"\nREG COMPARE KeyName1 KeyName2 [/v ValueName | /ve] [/s] [/oa | /od | /os | /on] [/reg:32 | /reg:64]\n\n");
+    else if (op == u"FLAGS") out(u"\nREG FLAGS KeyName [QUERY | SET [DONT_VIRTUALIZE] [DONT_SILENT_FAIL] [RECURSE_FLAG]] [/reg:32 | /reg:64]\n\n");
     return 0;
 }
 
@@ -559,7 +857,12 @@ int reg_main()
     if (op_name == u"COPY") return reg_copy(a);
     if (op_name == u"IMPORT") return reg_import_cmd(a);
     if (op_name == u"EXPORT") return reg_export_cmd(a);
-    if (op_name == u"SAVE" || op_name == u"RESTORE" || op_name == u"LOAD" || op_name == u"UNLOAD" || op_name == u"COMPARE" || op_name == u"FLAGS") {
+    if (op_name == u"RESTORE") return reg_restore(a);
+    if (op_name == u"LOAD") return reg_load(a);
+    if (op_name == u"UNLOAD") return reg_unload(a);
+    if (op_name == u"COMPARE") return reg_compare(a);
+    if (op_name == u"FLAGS") return reg_flags(a);
+    if (op_name == u"SAVE") {
         err(u"ERROR: REG " + op_name + u" is not supported.\n");
         return 1;
     }

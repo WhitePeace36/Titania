@@ -3763,10 +3763,20 @@ __attribute__((noinline)) static heap_kind glibc_chunk(const void *p, size_t w)
         if (peek_inline(&s->sig, &sw) && (sw == lfh_slab_sig(s) || sw == ~lfh_slab_sig(s))) return HEAP_BAD;   /* (~: one of the reserve) */
     }
     /* A thread's own stack is never a glibc malloc chunk (prevents stack-adjacent values like MEM_PRIVATE
-     * 0x20000 from false-matching an adjacent mapping 128 KiB past the stack top). */
-    if (tt_thread *t = tt_current(); t && t->stack_limit && t->stack_base &&
-        (uintptr_t)p >= (uintptr_t)t->stack_limit && (uintptr_t)p < (uintptr_t)t->stack_base)
-        return HEAP_BAD;
+     * 0x20000 from false-matching an adjacent mapping 128 KiB past the stack top). Read live guest TEB first. */
+    if (tt_thread *t = tt_current(); t) {
+        uintptr_t lo = 0, hi = 0;
+        uint8_t *teb = __atomic_load_n(&t->teb, __ATOMIC_ACQUIRE);
+        if (teb) {
+            void *v = nullptr;
+            if (tt_peek_ptr(teb + TEB_StackLimit, &v)) lo = (uintptr_t)v;
+            if (tt_peek_ptr(teb + TEB_StackBase, &v)) hi = (uintptr_t)v;
+        }
+        if (!lo) lo = (uintptr_t)__atomic_load_n(&t->stack_limit, __ATOMIC_ACQUIRE);
+        if (!hi) hi = (uintptr_t)__atomic_load_n(&t->stack_base, __ATOMIC_ACQUIRE);
+        if (lo && hi && (uintptr_t)p >= lo && (uintptr_t)p < hi)
+            return HEAP_BAD;
+    }
     if (w & 2) {   /* an mmapped chunk: page-aligned at both ends, as glibc's munmap_chunk checks */
         size_t prev;
         if (w & 4 || !tt_peek_word((const size_t *)p - 2, &prev)) return HEAP_BAD;

@@ -12,11 +12,14 @@
 #include "util/com_box.h"
 #include "util/guest_copy.h"
 #include "util/unwind_undo.h"
+#include "util/try_alloc.h"
+#include <cstdarg>
 #include <new>
 #include <pthread.h>
 #include <stdint.h>
 #include <string.h>
 #include <deque>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -2396,50 +2399,405 @@ static WINAPI HRESULT tt_GetDispatcherQueueForCurrentThread(IDispatcherQueue_CM 
     return S_OK;
 }
 
-/* CoreUICall* CDECL varargs messaging entry points (undecorated in libcoremessaging.a).
- * Retail Windows requires a live CoreMessaging ALPC call host/descriptor; without a
- * CoreUI session (CoreUICreate -> E_NOTIMPL), validate the primary pointer/descriptor
- * and fail cleanly with E_INVALIDARG / E_POINTER / E_NOTIMPL. */
-static HRESULT coreui_call_check_host(const void *host, size_t min_bytes, bool allow_null)
+/* CoreUI session & endpoint objects backed by DispatcherQueueImpl message-queue loop */
+class CoreUISessionImpl;
+class CoreUIEndpointImpl;
+
+pthread_mutex_t g_coreui_lock = PTHREAD_MUTEX_INITIALIZER;
+std::vector<std::pair<DWORD, CoreUISessionImpl *>> g_tid_coreui;
+std::unordered_set<void *> g_coreui_sessions;
+std::unordered_set<void *> g_coreui_endpoints;
+
+class CoreUISessionImpl final : public IUnknown {
+    std::atomic<LONG> refs_{ 1 };
+    DWORD tid_ = 0;
+    DWORD flags_ = 0;
+    DispatcherQueueImpl *queue_ = nullptr;
+    IDispatcherQueueController_CM *ctrl_ = nullptr;
+    bool registered_ = false;
+public:
+    CoreUISessionImpl(DWORD tid, DWORD flags, DispatcherQueueImpl *q, IDispatcherQueueController_CM *c)
+        : tid_(tid), flags_(flags), queue_(q), ctrl_(c)
+    {
+        if (queue_) queue_->AddRef();
+        if (ctrl_) ctrl_->AddRef();
+        pthread_mutex_lock(&g_coreui_lock);
+        g_coreui_sessions.insert(this);
+        if (tid_) { g_tid_coreui.push_back({ tid_, this }); registered_ = true; }
+        pthread_mutex_unlock(&g_coreui_lock);
+    }
+    ~CoreUISessionImpl()
+    {
+        pthread_mutex_lock(&g_coreui_lock);
+        g_coreui_sessions.erase(this);
+        if (registered_) {
+            for (auto it = g_tid_coreui.begin(); it != g_tid_coreui.end();) {
+                if (it->second == this) it = g_tid_coreui.erase(it);
+                else ++it;
+            }
+        }
+        pthread_mutex_unlock(&g_coreui_lock);
+        if (ctrl_ && (flags_ & 1u)) {
+            IAsyncAction_CM *act = nullptr;
+            if (ctrl_->ShutdownQueueAsync(&act) == S_OK && act) act->Release();
+        }
+        if (ctrl_) ctrl_->Release();
+        if (queue_) queue_->Release();
+    }
+    bool try_addref()
+    {
+        LONG cur = refs_.load(std::memory_order_acquire);
+        while (cur > 0) {
+            if (refs_.compare_exchange_weak(cur, cur + 1, std::memory_order_acq_rel, std::memory_order_acquire))
+                return true;
+        }
+        return false;
+    }
+    void wake_dispatcher()
+    {
+        if (!queue_) return;
+        HWND hw = nullptr;
+        pthread_mutex_lock(&g_dq_table_lock);
+        for (const auto &p : g_hwnd_queues) {
+            if (p.second == queue_) { hw = p.first; break; }
+        }
+        pthread_mutex_unlock(&g_dq_table_lock);
+        if (hw) cm_post_message(hw, WM_DQ_WAKE_, 0, 0);
+    }
+    DWORD flags() const { return flags_; }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        GUID g = *piid;
+        if (g == IID_IUnknown || g == IID_IAgileObject) {
+            *out = static_cast<IUnknown *>(this);
+            AddRef();
+            return S_OK;
+        }
+        if ((g == IID_IDispatcherQueue_CM || g == IID_IDispatcherQueue2_CM || g == IID_IInspectable) && queue_)
+            return queue_->QueryInterface(iid, out);
+        if (g == IID_IDispatcherQueueController_CM && ctrl_)
+            return ctrl_->QueryInterface(iid, out);
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)refs_.fetch_add(1, std::memory_order_acq_rel) + 1; }
+    ULONG WINAPI Release() override
+    {
+        LONG r = refs_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (r == 0) delete this;
+        return (ULONG)r;
+    }
+};
+
+class CoreUIEndpointImpl final : public IUnknown {
+    std::atomic<LONG> refs_{ 1 };
+    CoreUISessionImpl *session_ = nullptr;
+    DWORD priority_ = 0;
+    bool conversation_ = false;
+    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
+    std::deque<std::vector<BYTE>> msgs_;
+public:
+    CoreUIEndpointImpl(CoreUISessionImpl *s, DWORD prio, bool conv)
+        : session_(s), priority_(prio), conversation_(conv)
+    {
+        if (session_) session_->AddRef();
+        pthread_mutex_lock(&g_coreui_lock);
+        g_coreui_endpoints.insert(this);
+        pthread_mutex_unlock(&g_coreui_lock);
+    }
+    ~CoreUIEndpointImpl()
+    {
+        pthread_mutex_lock(&g_coreui_lock);
+        g_coreui_endpoints.erase(this);
+        pthread_mutex_unlock(&g_coreui_lock);
+        pthread_mutex_destroy(&lock_);
+        if (session_) session_->Release();
+    }
+    bool try_addref()
+    {
+        LONG cur = refs_.load(std::memory_order_acquire);
+        while (cur > 0) {
+            if (refs_.compare_exchange_weak(cur, cur + 1, std::memory_order_acq_rel, std::memory_order_acquire))
+                return true;
+        }
+        return false;
+    }
+    HRESULT enqueue(const void *data, DWORD size)
+    {
+        if (size && (!data || !tt_mem_readable(data, size))) return E_POINTER;
+        std::vector<BYTE> msg;
+        if (size) {
+            if (!tt::try_vec_grow(msg, size)) return E_OUTOFMEMORY;
+            msg.resize(size);
+            if (!tt_peek_copy(msg.data(), data, size)) return E_POINTER;
+        }
+        pthread_mutex_lock(&lock_);
+        msgs_.push_back(std::move(msg));
+        pthread_mutex_unlock(&lock_);
+        if (session_) session_->wake_dispatcher();
+        return S_OK;
+    }
+    HRESULT dequeue(void *buf, DWORD buf_sz, DWORD *bytes_out)
+    {
+        if (bytes_out && !tt_mem_writable(bytes_out, sizeof(*bytes_out))) return E_POINTER;
+        if (buf_sz && (!buf || !tt_mem_writable(buf, buf_sz))) return E_POINTER;
+        std::vector<BYTE> msg;
+        bool have = false;
+        pthread_mutex_lock(&lock_);
+        if (!msgs_.empty()) {
+            if (msgs_.front().size() > buf_sz) {
+                DWORD need = (DWORD)msgs_.front().size();
+                pthread_mutex_unlock(&lock_);
+                if (bytes_out) tt_poke_copy(bytes_out, &need, sizeof need);
+                return (HRESULT)0x8007007Au; /* HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) */
+            }
+            msg = std::move(msgs_.front());
+            msgs_.pop_front();
+            have = true;
+        }
+        pthread_mutex_unlock(&lock_);
+        if (!have) {
+            DWORD z = 0;
+            if (bytes_out && !tt_poke_copy(bytes_out, &z, sizeof z)) return E_POINTER;
+            return S_FALSE;
+        }
+        if (!msg.empty() && !tt_poke_copy(buf, msg.data(), msg.size())) return E_POINTER;
+        DWORD n = (DWORD)msg.size();
+        if (bytes_out && !tt_poke_copy(bytes_out, &n, sizeof n)) return E_POINTER;
+        return S_OK;
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        GUID g = *piid;
+        if (g == IID_IUnknown || g == IID_IAgileObject) {
+            *out = static_cast<IUnknown *>(this);
+            AddRef();
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)refs_.fetch_add(1, std::memory_order_acq_rel) + 1; }
+    ULONG WINAPI Release() override
+    {
+        LONG r = refs_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (r == 0) delete this;
+        return (ULONG)r;
+    }
+};
+
+CoreUISessionImpl *coreui_ref_session(void *p)
 {
-    if (!host) return allow_null ? E_NOTIMPL : E_INVALIDARG;
-    if (!tt_mem_readable(host, min_bytes)) return E_POINTER;
-    return E_NOTIMPL;
+    if (!p) return nullptr;
+    CoreUISessionImpl *s = nullptr;
+    pthread_mutex_lock(&g_coreui_lock);
+    if (g_coreui_sessions.count(p)) {
+        auto *cand = static_cast<CoreUISessionImpl *>(p);
+        if (cand->try_addref()) s = cand;
+    }
+    pthread_mutex_unlock(&g_coreui_lock);
+    return s;
 }
 
+CoreUIEndpointImpl *coreui_ref_endpoint(void *p)
+{
+    if (!p) return nullptr;
+    CoreUIEndpointImpl *e = nullptr;
+    pthread_mutex_lock(&g_coreui_lock);
+    if (g_coreui_endpoints.count(p)) {
+        auto *cand = static_cast<CoreUIEndpointImpl *>(p);
+        if (cand->try_addref()) e = cand;
+    }
+    pthread_mutex_unlock(&g_coreui_lock);
+    return e;
+}
+
+HRESULT coreui_create_impl(DWORD flags, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    if (flags & ~0x0000FFFFu) return E_INVALIDARG;
+    DWORD tid = cm_current_tid();
+    DispatcherQueueImpl *q = nullptr;
+    IDispatcherQueueController_CM *ctrl = nullptr;
+    if (flags & 1u) {
+        DispatcherQueueOptions_ opts = { sizeof(opts), DQTYPE_DEDICATED_, DQTAT_STA_ };
+        HRESULT hr = create_dq_controller_impl(opts, &ctrl);
+        if (hr < 0) return hr;
+        IDispatcherQueue_CM *iq = nullptr;
+        if (ctrl->get_DispatcherQueue(&iq) == S_OK && iq) {
+            q = static_cast<DispatcherQueueImpl *>(iq);
+        }
+    } else {
+        pthread_mutex_lock(&g_dq_table_lock);
+        for (const auto &p : g_tid_queues) {
+            if (p.first == tid && p.second->try_addref()) { q = p.second; break; }
+        }
+        pthread_mutex_unlock(&g_dq_table_lock);
+        if (!q) {
+            DispatcherQueueOptions_ opts = { sizeof(opts), DQTYPE_CURRENT_, DQTAT_NONE_ };
+            HRESULT hr = create_dq_controller_impl(opts, &ctrl);
+            if (hr < 0) return hr;
+            IDispatcherQueue_CM *iq = nullptr;
+            if (ctrl->get_DispatcherQueue(&iq) == S_OK && iq) {
+                q = static_cast<DispatcherQueueImpl *>(iq);
+            }
+        }
+    }
+    auto *sess = new (std::nothrow) CoreUISessionImpl((flags & 1u) ? 0 : tid, flags, q, ctrl);
+    if (q) q->Release();
+    if (ctrl) ctrl->Release();
+    if (!sess) return E_OUTOFMEMORY;
+    *out = static_cast<IUnknown *>(sess);
+    return S_OK;
+}
+
+/* CoreUICall* CDECL varargs messaging entry points (undecorated in libcoremessaging.a).
+ * Backed by CoreUISessionImpl / CoreUIEndpointImpl over the DispatcherQueue message loop. */
 static CDECL HRESULT tt_CoreUICallComputeMaximumMessageSize(void *a1, ...)
 {
-    return coreui_call_check_host(a1, sizeof(DWORD), false);
+    if (!a1) return E_INVALIDARG;
+    if (!tt_mem_readable(a1, sizeof(DWORD))) return E_POINTER;
+    CoreUIEndpointImpl *ep = coreui_ref_endpoint(a1);
+    CoreUISessionImpl *sess = ep ? nullptr : coreui_ref_session(a1);
+    if (!ep && !sess) return E_NOTIMPL;
+    if (ep) ep->Release();
+    if (sess) sess->Release();
+    tt_va_list ap;
+    tt_va_start(ap, a1);
+    DWORD hint = va_arg(ap, DWORD);
+    DWORD *out_max = va_arg(ap, DWORD *);
+    tt_va_end(ap);
+    if (!out_max || !tt_mem_writable(out_max, sizeof(*out_max))) return E_POINTER;
+    DWORD sz = hint > 65536u ? hint : 65536u;
+    sz = (sz + 7u) & ~7u;
+    if (sz < hint) sz = hint;
+    return tt_poke_copy(out_max, &sz, sizeof sz) ? S_OK : E_POINTER;
 }
 static CDECL HRESULT tt_CoreUICallCreateConversationHost(void *a1, ...)
 {
-    return coreui_call_check_host(a1, sizeof(void *), false);
+    if (!a1) return E_INVALIDARG;
+    if (!tt_mem_readable(a1, sizeof(void *))) return E_POINTER;
+    CoreUISessionImpl *sess = coreui_ref_session(a1);
+    if (!sess) return E_NOTIMPL;
+    tt_va_list ap;
+    tt_va_start(ap, a1);
+    void **out = va_arg(ap, void **);
+    tt_va_end(ap);
+    if (!out || !tt_mem_writable(out, sizeof(*out))) { sess->Release(); return E_POINTER; }
+    *out = nullptr;
+    auto *ep = new (std::nothrow) CoreUIEndpointImpl(sess, 0, true);
+    sess->Release();
+    if (!ep) return E_OUTOFMEMORY;
+    *out = static_cast<IUnknown *>(ep);
+    return S_OK;
 }
 static CDECL HRESULT tt_CoreUICallCreateEndpointHost(void *a1, ...)
 {
-    return coreui_call_check_host(a1, sizeof(void *), false);
+    if (!a1) return E_INVALIDARG;
+    if (!tt_mem_readable(a1, sizeof(void *))) return E_POINTER;
+    CoreUISessionImpl *sess = coreui_ref_session(a1);
+    if (!sess) return E_NOTIMPL;
+    tt_va_list ap;
+    tt_va_start(ap, a1);
+    void **out = va_arg(ap, void **);
+    tt_va_end(ap);
+    if (!out || !tt_mem_writable(out, sizeof(*out))) { sess->Release(); return E_POINTER; }
+    *out = nullptr;
+    auto *ep = new (std::nothrow) CoreUIEndpointImpl(sess, 0, false);
+    sess->Release();
+    if (!ep) return E_OUTOFMEMORY;
+    *out = static_cast<IUnknown *>(ep);
+    return S_OK;
 }
 static CDECL HRESULT tt_CoreUICallCreateEndpointHostWithSendPriority(void *a1, ...)
 {
-    return coreui_call_check_host(a1, sizeof(void *), false);
+    if (!a1) return E_INVALIDARG;
+    if (!tt_mem_readable(a1, sizeof(void *))) return E_POINTER;
+    CoreUISessionImpl *sess = coreui_ref_session(a1);
+    if (!sess) return E_NOTIMPL;
+    tt_va_list ap;
+    tt_va_start(ap, a1);
+    DWORD prio = va_arg(ap, DWORD);
+    void **out = va_arg(ap, void **);
+    tt_va_end(ap);
+    if (!out || !tt_mem_writable(out, sizeof(*out))) { sess->Release(); return E_POINTER; }
+    *out = nullptr;
+    auto *ep = new (std::nothrow) CoreUIEndpointImpl(sess, prio, false);
+    sess->Release();
+    if (!ep) return E_OUTOFMEMORY;
+    *out = static_cast<IUnknown *>(ep);
+    return S_OK;
 }
 static CDECL HRESULT tt_CoreUICallGetAddressOfParameterInBuffer(void *a1, ...)
 {
-    return coreui_call_check_host(a1, sizeof(DWORD), false);
+    if (!a1) return E_INVALIDARG;
+    if (!tt_mem_readable(a1, sizeof(DWORD))) return E_POINTER;
+    tt_va_list ap;
+    tt_va_start(ap, a1);
+    DWORD offset = va_arg(ap, DWORD);
+    void **out_addr = va_arg(ap, void **);
+    tt_va_end(ap);
+    if (!out_addr) return E_POINTER;
+    if (!tt_mem_writable(out_addr, sizeof(*out_addr))) return E_NOTIMPL;
+    uintptr_t base = (uintptr_t)a1, res = 0;
+    if (__builtin_add_overflow(base, (uintptr_t)offset, &res)) return E_INVALIDARG;
+    void *ptr = (void *)res;
+    return tt_poke_copy(out_addr, &ptr, sizeof ptr) ? S_OK : E_POINTER;
 }
 static CDECL HRESULT tt_CoreUICallReceive(void *a1, ...)
 {
-    return coreui_call_check_host(a1, sizeof(void *), false);
+    if (!a1) return E_INVALIDARG;
+    if (!tt_mem_readable(a1, sizeof(void *))) return E_POINTER;
+    CoreUIEndpointImpl *ep = coreui_ref_endpoint(a1);
+    if (!ep) return E_NOTIMPL;
+    tt_va_list ap;
+    tt_va_start(ap, a1);
+    void *buf = va_arg(ap, void *);
+    DWORD buf_sz = va_arg(ap, DWORD);
+    DWORD *bytes_out = va_arg(ap, DWORD *);
+    tt_va_end(ap);
+    HRESULT hr = ep->dequeue(buf, buf_sz, bytes_out);
+    ep->Release();
+    return hr;
 }
 static CDECL HRESULT tt_CoreUICallSend(void *a1, ...)
 {
     /* Callers without a live endpoint (including tests passing NULL) receive E_NOTIMPL;
      * non-NULL unmapped pointers are rejected with E_POINTER. */
-    return coreui_call_check_host(a1, sizeof(void *), true);
+    if (!a1) return E_NOTIMPL;
+    if (!tt_mem_readable(a1, sizeof(void *))) return E_POINTER;
+    CoreUIEndpointImpl *ep = coreui_ref_endpoint(a1);
+    if (!ep) return E_NOTIMPL;
+    tt_va_list ap;
+    tt_va_start(ap, a1);
+    const void *data = va_arg(ap, const void *);
+    DWORD size = va_arg(ap, DWORD);
+    tt_va_end(ap);
+    HRESULT hr = ep->enqueue(data, size);
+    ep->Release();
+    return hr;
 }
 static CDECL HRESULT tt_CoreUICallSendVaList(void *a1, ...)
 {
-    return coreui_call_check_host(a1, sizeof(void *), false);
+    if (!a1) return E_INVALIDARG;
+    if (!tt_mem_readable(a1, sizeof(void *))) return E_POINTER;
+    CoreUIEndpointImpl *ep = coreui_ref_endpoint(a1);
+    if (!ep) return E_NOTIMPL;
+    tt_va_list ap;
+    tt_va_start(ap, a1);
+    const void *data = va_arg(ap, const void *);
+    DWORD size = va_arg(ap, DWORD);
+    tt_va_end(ap);
+    HRESULT hr = ep->enqueue(data, size);
+    ep->Release();
+    return hr;
 }
 
 /* CoreUI* WINAPI entry points (exact libcoremessaging.a @N) */
@@ -2454,22 +2812,20 @@ static WINAPI HRESULT tt_CoreUIConfigureUserIntegration(DWORD flags)
 }
 static WINAPI HRESULT tt_CoreUICreate(void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
-    return E_NOTIMPL;
+    return coreui_create_impl(0, out);
 }
 static WINAPI HRESULT tt_CoreUICreateAnonymousStream(void **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
-    return E_NOTIMPL;
+    typedef HRESULT (WINAPI *cs_t)(HANDLE, BOOL, void **);
+    auto fn = cm_api<cs_t>("ole32", "CreateStreamOnHGlobal");
+    if (!fn) return E_FAIL;
+    return fn(nullptr, TRUE, out);
 }
 static WINAPI HRESULT tt_CoreUICreateEx(DWORD flags, void **out)
 {
-    (void)flags;
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
-    return E_NOTIMPL;
+    return coreui_create_impl(flags, out);
 }
 /* the CoreMessaging test registrar ships only in Windows test builds; CoreUIRouteToTestRegistrar fails the same way */
 static WINAPI HRESULT tt_CoreUIInitializeTestService(void *a1, void *a2, void *a3)
@@ -2486,7 +2842,16 @@ static WINAPI HRESULT tt_CoreUIOpenExisting(void **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
-    return E_NOTIMPL;
+    DWORD tid = cm_current_tid();
+    CoreUISessionImpl *s = nullptr;
+    pthread_mutex_lock(&g_coreui_lock);
+    for (auto it = g_tid_coreui.rbegin(); it != g_tid_coreui.rend(); ++it) {
+        if (it->first == tid && it->second->try_addref()) { s = it->second; break; }
+    }
+    pthread_mutex_unlock(&g_coreui_lock);
+    if (!s) return (HRESULT)0x80070490u; /* HRESULT_FROM_WIN32(ERROR_NOT_FOUND) */
+    *out = static_cast<IUnknown *>(s);
+    return S_OK;
 }
 static WINAPI HRESULT tt_CoreUIRouteToTestRegistrar(void *a1, void *a2)
 {

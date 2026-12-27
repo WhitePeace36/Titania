@@ -673,8 +673,8 @@ void touch(Key *k) { k->write_time = now_ft(); }
  * left behind next to a newer snapshot is ignored. The new log says which log it follows and how long that was (Before), so a
  * process that has the old one only reads what it had not seen of it, not the whole hive (follow). Volatile keys live only in the log, which records
  * the boot it belongs to: after a reboot they are gone. ---- */
-enum OpKind { OP_CREATE, OP_SET, OP_DELVAL, OP_DELKEY, OP_CLEAR, OP_RENAME, OP_SD, OP_CLASS, OP_LINK };
-const char op_letters[] = "CSVDXRAKL";   /* a record's first character; a version that does not know one skips the record */
+enum OpKind { OP_CREATE, OP_SET, OP_DELVAL, OP_DELKEY, OP_CLEAR, OP_RENAME, OP_SD, OP_CLASS, OP_LINK, OP_FLAGS };
+const char op_letters[] = "CSVDXRAKLF";   /* a record's first character; a version that does not know one skips the record */
 /* OP_RENAME: val.name is the new name; OP_CLASS: the class; OP_LINK: Key::link is set; OP_SD: val.data the key's security descriptor (empty: none), val.type its sd_dyn */
 struct Op { OpKind kind; bool vol = false; bool mounted = false; u16 path; Value val; uint64_t time = 0; };
 
@@ -1388,11 +1388,12 @@ bool write_key(FILE *f, Key *k, const u16 &path, bool keep_vol = false, uint64_t
 {
     if (k->builtin || (k->vol && !(keep_vol && k->mounted))) return true;   /* builtin / volatile keys (and their subkeys) */
     ensure_values(k);
-    if (epoch || !k->values.empty() || k->children.empty() || !k->sd.empty() || !k->cls.empty() || k->link) {
+    if (epoch || !k->values.empty() || k->children.empty() || !k->sd.empty() || !k->cls.empty() || k->link || k->user_flags) {
         fprintf(f, "\n[%s] %llu\n", escape(path).c_str(), (unsigned long long)k->write_time);
         if (epoch) fprintf(f, "#titania-epoch=%llu\n", (unsigned long long)epoch);
         if (!k->cls.empty()) fprintf(f, "#class=\"%s\"\n", wine_escape(k->cls).c_str());   /* as in Wine's files */
         if (k->link) fprintf(f, "#link\n");   /* as in Wine's files */
+        if (k->user_flags) fprintf(f, "#flags=%x\n", k->user_flags);
         if (!k->sd.empty()) fprintf(f, "#sd=%s\n", sd_text(k->sd, k->sd_dyn).c_str());
         for (const Value *v : in_order(k->values)) {
             fprintf(f, "\"%s\"=", escape(v->name).c_str());
@@ -1419,6 +1420,7 @@ std::string op_text(const Op &op)
     if (op.kind == OP_SET || op.kind == OP_DELVAL || op.kind == OP_RENAME || op.kind == OP_CLASS) s += " \"" + escape(op.val.name) + "\"";
     if (op.kind == OP_SET) s += "=" + value_text(op.val);
     if (op.kind == OP_SD) s += " " + sd_text(op.val.data, op.val.type != 0);
+    if (op.kind == OP_FLAGS) { char fb[16]; snprintf(fb, sizeof fb, " %x", op.val.type); s += fb; }
     return s + "\n";
 }
 bool parse_op(const char *p, Op &op)
@@ -1448,6 +1450,7 @@ bool parse_op(const char *p, Op &op)
     }
     if (op.kind == OP_SET) return *p == '=' && parse_value(p + 1, op.val);
     if (op.kind == OP_SD) { bool dyn; if (*p != ' ' || !parse_sd(p + 1, op.val.data, &dyn)) return false; op.val.type = dyn; }
+    if (op.kind == OP_FLAGS) { if (*p != ' ') return false; char *fe = nullptr; op.val.type = (DWORD)strtoul(p + 1, &fe, 16); if (fe == p + 1) return false; }
     return true;
 }
 
@@ -1489,6 +1492,9 @@ void apply(Key *root, Op &op, bool live)
         ensure_values(k);
         k->link = true;
         if (live) __atomic_store_n(&have_links, true, __ATOMIC_RELEASE);
+        break;
+    case OP_FLAGS:
+        k->user_flags = op.val.type;
         break;
     case OP_SD:
         k->sd = op.val.data; k->sd_dyn = op.val.type != 0;
@@ -1816,6 +1822,9 @@ uint64_t load_text(Key *root, FILE *f, bool live = false, bool *saw_sd = nullptr
             if (cur->raw_len) materialize_values(cur);
             if (live) __atomic_store_n(&have_links, true, __ATOMIC_RELEASE);
             if (saw_link) *saw_link = true;
+        } else if (llen >= 7 && !memcmp(trim - llen, "#flags=", 7) && cur && ours) {
+            tmp.assign((trim - llen) + 7, llen - 7);
+            cur->user_flags = (uint32_t)strtoul(tmp.c_str(), nullptr, 16);
         } else if (llen >= 18 && !memcmp(trim - llen, "TITANIA REGISTRY 1", 18)) {
             rt->ours = ours = true;
             if (llen > 19 && (trim - llen)[18] == ' ') {
@@ -2291,6 +2300,7 @@ void sync(Key *live, Key *fresh, bool keep_vol = false)   /* keep_vol: live's vo
     live->mounted = fresh->mounted;
     live->cls = fresh->cls;
     live->link = fresh->link;
+    live->user_flags = fresh->user_flags;
     if (live->link) __atomic_store_n(&have_links, true, __ATOMIC_RELEASE);
     if (live->sd != fresh->sd || live->sd_dyn != fresh->sd_dyn) { live->sd = fresh->sd; live->sd_dyn = fresh->sd_dyn; notify(live, NOTIFY_SECURITY); }
     if (!live->sd.empty()) __atomic_store_n(&tt_reg_checks, true, __ATOMIC_RELEASE);
@@ -2721,6 +2731,7 @@ void volatile_records(Key *k, const u16 &path, std::string &out)
             if (!c.second->cls.empty()) { Op a; a.kind = OP_CLASS; a.path = p; a.time = op.time; a.val.name = c.second->cls; out += op_text(a); }
             if (c.second->link) { Op a; a.kind = OP_LINK; a.path = p; a.time = op.time; out += op_text(a); }
             if (!c.second->sd.empty()) { Op a; a.kind = OP_SD; a.path = p; a.time = op.time; a.val.data = c.second->sd; a.val.type = c.second->sd_dyn; out += op_text(a); }
+            if (c.second->user_flags) { Op a; a.kind = OP_FLAGS; a.path = p; a.time = op.time; a.val.type = c.second->user_flags; out += op_text(a); }
             for (const Value *v : in_order(c.second->values)) { Op s; s.kind = OP_SET; s.path = p; s.val = *v; s.time = c.second->write_time; out += op_text(s); }
         }
         volatile_records(c.second, p, out);
@@ -8512,7 +8523,15 @@ LONG tt_reg_set_info(HANDLE h, int cls, const void *info, ULONG len)
         if (len != 4) return ERROR_INVALID_PARAMETER;
         uint32_t uf = 0;
         memcpy(&uf, info, 4);
-        k->user_flags = uf;
+        Txn t(k->hive);
+        if (k->deleted) return ERROR_KEY_DELETED;
+        const bool was_builtin = k->builtin;
+        if (was_builtin) materialize_builtin(k);
+        uint32_t old_uf = std::exchange(k->user_flags, uf);
+        Value fv;
+        fv.type = uf;
+        record(OP_FLAGS, k, &fv);
+        if (LONG e = t.commit()) { k->user_flags = old_uf; if (was_builtin) undo_from_files(k); return e; }
         return ERROR_SUCCESS;
     }
     if (cls == 5) {
@@ -9536,9 +9555,17 @@ static bool on_thread_stack(tt_thread *t, const void *p, size_t n)   /* (before 
     uintptr_t a = (uintptr_t)p, b = a + n;
     if (b < a) return false;
     auto in = [&](uintptr_t lo, uintptr_t hi) { return lo && hi > lo && b > lo && a < hi; };
-    uintptr_t lo = 0;
-    if (t->teb) memcpy(&lo, t->teb + TEB_DeallocationStack, sizeof lo);
-    if (in(lo ? lo : (uintptr_t)t->stack_limit, (uintptr_t)t->stack_base)) return true;
+    uintptr_t lo = 0, hi = 0;
+    uint8_t *teb = __atomic_load_n(&t->teb, __ATOMIC_ACQUIRE);
+    if (teb) {
+        void *v = nullptr;
+        if (tt_peek_ptr(teb + TEB_DeallocationStack, &v) && v) lo = (uintptr_t)v;
+        if (!lo && tt_peek_ptr(teb + TEB_StackLimit, &v)) lo = (uintptr_t)v;
+        if (tt_peek_ptr(teb + TEB_StackBase, &v)) hi = (uintptr_t)v;
+    }
+    if (!lo) lo = (uintptr_t)__atomic_load_n(&t->stack_limit, __ATOMIC_ACQUIRE);
+    if (!hi) hi = (uintptr_t)__atomic_load_n(&t->stack_base, __ATOMIC_ACQUIRE);
+    if (in(lo, hi)) return true;
     if (t->owned_stack && in((uintptr_t)t->owned_stack, (uintptr_t)t->owned_stack + t->owned_stack_size)) return true;
     const tt_win_stack *ws = tt_win_stack_of(t);   /* (it may end on a fiber's) */
     return in((uintptr_t)ws->base, (uintptr_t)ws->base + ws->size);

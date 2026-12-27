@@ -1248,8 +1248,16 @@ static void buffer_arrays(void)
     EXPECT_ERR(WSASendMsg(u, &msg, 0, &sent, &ov, NULL), WSAEINVAL);   /* Win11 26100 sweep162 arrays_overlapped.WSASendMsg.udp_bound.NULL_array_count_1 & sockrobust:1240 */
     msg.lpBuffers = BAD; msg.dwBufferCount = 1;
     EXPECT_ERR(WSASendMsg(u, &msg, 0, &sent, &ov, NULL), WSAEFAULT);
-    msg.lpBuffers = &one; msg.dwBufferCount = 2000;
-    EXPECT_ERR(WSASendMsg(u, &msg, 0, &sent, &ov, NULL), WSAENOBUFS);
+    /* > IOV_MAX WSASendMsg: unreadable tail fails cleanly with WSAEFAULT, and valid 1200-buf coalesced send succeeds */
+    {
+        BYTE *tail_pg = (BYTE *)VirtualAlloc(NULL, 8192, MEM_RESERVE, PAGE_NOACCESS);
+        CHECK(tail_pg && VirtualAlloc(tail_pg, 4096, MEM_COMMIT, PAGE_READWRITE));
+        if (tail_pg) {
+            msg.lpBuffers = (WSABUF *)(tail_pg + 4096 - sizeof(WSABUF)); msg.dwBufferCount = 2000;
+            EXPECT_ERR(WSASendMsg(u, &msg, 0, &sent, &ov, NULL), WSAEFAULT);
+            VirtualFree(tail_pg, 0, MEM_RELEASE);
+        }
+    }
     GUID rg = WSAID_WSARECVMSG; LPFN_WSARECVMSG precvmsg = NULL; DWORD sz;
     CHECK(!WSAIoctl(srv, SIO_GET_EXTENSION_FUNCTION_POINTER, &rg, sizeof rg, &precvmsg, sizeof precvmsg, &sz, NULL, NULL));
     if (precvmsg) {
@@ -1260,8 +1268,50 @@ static void buffer_arrays(void)
         WSAResetEvent(ov.hEvent);
         msg.lpBuffers = BAD; msg.dwBufferCount = 1;
         EXPECT_ERR(precvmsg(srv, &msg, &got, &ov, NULL), WSAEFAULT);
-        msg.lpBuffers = &wb; msg.dwBufferCount = 5000;
-        EXPECT_ERR(precvmsg(srv, &msg, &got, &ov, NULL), WSAENOBUFS);
+        /* > IOV_MAX WSARecvMsg: unreadable tail -> WSAEFAULT, and valid 1200-buf coalesced WSASendMsg + WSARecvMsg roundtrip */
+        {
+            BYTE *tail_pg = (BYTE *)VirtualAlloc(NULL, 8192, MEM_RESERVE, PAGE_NOACCESS);
+            CHECK(tail_pg && VirtualAlloc(tail_pg, 4096, MEM_COMMIT, PAGE_READWRITE));
+            if (tail_pg) {
+                msg.lpBuffers = (WSABUF *)(tail_pg + 4096 - sizeof(WSABUF)); msg.dwBufferCount = 5000;
+                EXPECT_ERR(precvmsg(srv, &msg, &got, &ov, NULL), WSAEFAULT);
+                VirtualFree(tail_pg, 0, MEM_RELEASE);
+            }
+            WSABUF *cb_tx = (WSABUF *)malloc(1200 * sizeof(WSABUF));
+            WSABUF *cb_rx = (WSABUF *)malloc(1200 * sizeof(WSABUF));
+            char *txd = (char *)malloc(1200), *rxd = (char *)malloc(1200);
+            CHECK(cb_tx && cb_rx && txd && rxd);
+            if (cb_tx && cb_rx && txd && rxd) {
+                for (int i = 0; i < 1200; i++) {
+                    txd[i] = (char)(0x20 + (i % 95));
+                    rxd[i] = 0;
+                    cb_tx[i].buf = txd + i; cb_tx[i].len = 1;
+                    cb_rx[i].buf = rxd + i; cb_rx[i].len = 1;
+                }
+                WSAMSG sm = { 0 }, rm = { 0 };
+                sm.lpBuffers = cb_tx; sm.dwBufferCount = 1200;
+                rm.lpBuffers = cb_rx; rm.dwBufferCount = 1200;
+                WSAResetEvent(ov.hEvent);
+                int s_rc = WSASendMsg(u, &sm, 0, &sent, &ov, NULL);
+                if (s_rc == SOCKET_ERROR && WSAGetLastError() == WSA_IO_PENDING) {
+                    DWORD fl2 = 0;
+                    CHECK(WSAGetOverlappedResult(u, &ov, &sent, TRUE, &fl2));
+                } else {
+                    CHECK(s_rc == 0);
+                }
+                CHECK(sent == 1200);
+                WSAResetEvent(ov.hEvent);
+                int r_rc = precvmsg(srv, &rm, &got, &ov, NULL);
+                if (r_rc == SOCKET_ERROR && WSAGetLastError() == WSA_IO_PENDING) {
+                    DWORD fl2 = 0;
+                    CHECK(WSAGetOverlappedResult(srv, &ov, &got, TRUE, &fl2));
+                } else {
+                    CHECK(r_rc == 0);
+                }
+                CHECK(got == 1200 && !memcmp(txd, rxd, 1200));
+            }
+            free(cb_tx); free(cb_rx); free(txd); free(rxd);
+        }
         /* Audit High #13: WSARecvMsg with negative namelen must fail with WSAEFAULT, not wrap & overflow */
         CHECK(send(u, "rm", 2, 0) == 2);
         Sleep(20);
