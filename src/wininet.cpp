@@ -88,6 +88,7 @@ int tt_http_add_headers_sv(std::vector<std::pair<std::string, std::string>> &h, 
 #define ERROR_INTERNET_LOGIN_FAILURE   ERR(15)
 #define ERROR_INTERNET_INVALID_OPERATION ERR(16)
 #define ERROR_WRITE_FAULT              29
+#define ERROR_READ_FAULT               30
 #define ERROR_FTP_TRANSFER_IN_PROGRESS ERR(110)
 #define ERROR_FTP_DROPPED              ERR(111)
 #define ERROR_GOPHER_PROTOCOL_ERROR    ERR(130)
@@ -107,6 +108,15 @@ int tt_http_add_headers_sv(std::vector<std::pair<std::string, std::string>> &h, 
 #define ERROR_NO_MORE_ITEMS 259
 #define ERROR_ALREADY_EXISTS 183
 #define ERROR_NOT_CONNECTED 2250
+#ifndef ERROR_NEGATIVE_SEEK
+#define ERROR_NEGATIVE_SEEK 131
+#endif
+#ifndef ERROR_ARITHMETIC_OVERFLOW
+#define ERROR_ARITHMETIC_OVERFLOW 534
+#endif
+#ifndef INVALID_SET_FILE_POINTER
+#define INVALID_SET_FILE_POINTER ((DWORD)-1)
+#endif
 
 /* ---- connectivity ---- */
 /* Check real network interface reachability: non-loopback IFF_UP interface with an IP address
@@ -298,6 +308,96 @@ inline bool has_gopher_bad(const std::string &s)
 {
     return has_crlf(s) || s.find('\t') != std::string::npos;
 }
+int spool_open_tmpfd()
+{
+    const char *dir = getenv("TMPDIR");
+    if (!dir || !dir[0]) dir = "/tmp";
+    int fd = -1;
+#ifdef O_TMPFILE
+    do { fd = open(dir, O_TMPFILE | O_RDWR | O_CLOEXEC, 0600); } while (fd < 0 && errno == EINTR);
+    if (fd >= 0) return fd;
+    if (strcmp(dir, "/tmp") != 0) {
+        do { fd = open("/tmp", O_TMPFILE | O_RDWR | O_CLOEXEC, 0600); } while (fd < 0 && errno == EINTR);
+        if (fd >= 0) return fd;
+    }
+#endif
+    static const char suffix[] = "/titania-inet-XXXXXX";
+    size_t dlen = strlen(dir);
+    char *p = (char *)malloc(dlen + sizeof(suffix));
+    if (p) {
+        memcpy(p, dir, dlen);
+        memcpy(p + dlen, suffix, sizeof(suffix));
+        fd = mkostemp(p, O_CLOEXEC);
+        if (fd >= 0) unlink(p);
+        free(p);
+        if (fd >= 0) return fd;
+    }
+    if (strcmp(dir, "/tmp") != 0) {
+        char fb[] = "/tmp/titania-inet-XXXXXX";
+        fd = mkostemp(fb, O_CLOEXEC);
+        if (fd >= 0) { unlink(fb); return fd; }
+    }
+    return -1;
+}
+
+/* Per-request seekable spool: <= 1 MiB in RAM, spilling to an unlinked temp fd for arbitrarily large responses. */
+struct InetSpool {
+    static constexpr size_t kMemLimit = 1u << 20;
+    uint64_t seek_pos = 0;
+    uint64_t len = 0;
+    bool eof = false;
+    bool failed = false;
+    tt::TryBuf mem;
+    int fd = -1;
+
+    void reset()
+    {
+        seek_pos = 0;
+        len = 0;
+        eof = false;
+        failed = false;
+        mem = tt::TryBuf();
+        if (fd >= 0) { close(fd); fd = -1; }
+    }
+    bool append(const void *data, size_t n)
+    {
+        if (!n) return true;
+        if (failed) return false;
+        if (fd < 0) {
+            if (n <= kMemLimit && len <= kMemLimit - n && mem.append(data, n)) {
+                len += n;
+                return true;
+            }
+            int tfd = spool_open_tmpfd();
+            if (tfd < 0) { failed = true; return false; }
+            if (mem.size() && !tt_pwrite_all(tfd, mem.data(), mem.size(), 0)) {
+                close(tfd); failed = true; return false;
+            }
+            if (!tt_pwrite_all(tfd, data, n, len)) {
+                close(tfd); failed = true; return false;
+            }
+            fd = tfd;
+            mem = tt::TryBuf();
+            len += n;
+            return true;
+        }
+        if (!tt_pwrite_all(fd, data, n, len)) { failed = true; return false; }
+        len += n;
+        return true;
+    }
+    ssize_t read_at(uint64_t off, void *dst, size_t n) const
+    {
+        if (off >= len || !n) return 0;
+        size_t take = (size_t)std::min<uint64_t>((uint64_t)n, len - off);
+        if (fd < 0) {
+            memcpy(dst, mem.data() + (size_t)off, take);
+            return (ssize_t)take;
+        }
+        return tt_pread_some(fd, dst, take, off);
+    }
+    ~InetSpool() { reset(); }
+};
+
 struct inet {
     uint32_t magic = MAGIC; int kind = 0;
     void *self = nullptr;
@@ -326,6 +426,11 @@ struct inet {
     tt_http_req *req = nullptr;
     tt_http_worker *worker = nullptr;
     std::atomic<int> busy{0};
+    pthread_mutex_t spool_mu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t spool_cv = PTHREAD_COND_INITIALIZER;
+    pid_t spool_reader = 0;
+    uint64_t spool_gen = 0;
+    InetSpool spool;
     /* FTP / Gopher state */
     pthread_cond_t io_cv = PTHREAD_COND_INITIALIZER;
     tt_io_threads io;   /* the threads inside a transfer: a close waits for them */
@@ -366,6 +471,9 @@ struct inet {
         if (req) delete req;
         if (worker) delete worker;
         if (parent) unref(parent);
+        spool.reset();
+        pthread_cond_destroy(&spool_cv);
+        pthread_mutex_destroy(&spool_mu);
         pthread_cond_destroy(&io_cv);
         pthread_mutex_destroy(&mu);
     }
@@ -825,6 +933,11 @@ bool start(inet *h, std::string_view extra_headers, const void *body, DWORD body
     pthread_mutex_unlock(&h->mu);
     tt_http_stop(r);
     h->received.store(false, std::memory_order_release);
+    pthread_mutex_lock(&h->spool_mu);
+    h->spool_gen++;
+    h->spool.reset();
+    pthread_cond_broadcast(&h->spool_cv);
+    pthread_mutex_unlock(&h->spool_mu);
     inet *s = session_of(h);
     r->method = h->verb; r->url = h->url;
     {
@@ -1961,7 +2074,233 @@ static WINAPI BOOL tt_HttpEndRequestA(HANDLE r, void *out, DWORD f, DWORD_PTR c)
     (void)f; (void)c; return end_request(r);
 }
 
-/* ---- reading ---- */
+/* ---- reading & seeking ---- */
+static inline bool spool_active(const inet *h)
+{
+    return h->kind == K_REQUEST && !(h->flags & 0x04000000u /* INTERNET_FLAG_NO_CACHE_WRITE */);
+}
+/* RAII h->io bracket so InternetCloseHandle waits out any in-flight read/drain/poke. */
+struct InetIoGuard {
+    inet *h = nullptr;
+    bool enter(inet *p)
+    {
+        pthread_mutex_lock(&p->mu);
+        if (p->io_closing || __atomic_load_n(&p->closed, __ATOMIC_ACQUIRE)) {
+            pthread_mutex_unlock(&p->mu);
+            return false;
+        }
+        p->io.enter();
+        h = p;
+        pthread_mutex_unlock(&p->mu);
+        return true;
+    }
+    void leave()
+    {
+        if (!h) return;
+        pthread_mutex_lock(&h->mu);
+        h->io_leave();
+        pthread_mutex_unlock(&h->mu);
+        h = nullptr;
+    }
+    ~InetIoGuard() { leave(); }
+};
+/* Acquire exclusive upstream-reader lease under spool_mu without holding spool_mu across blocking HTTP I/O
+ * (holding a region mutex across tt_http_read/tt_http_avail blocks SuspendThread/TerminateThread). */
+static bool spool_lease_acquire_locked(inet *h, uint64_t *gen_out, DWORD *out_err)
+{
+    while (h->spool_reader) {
+        if (__atomic_load_n(&h->closed, __ATOMIC_ACQUIRE)) { *out_err = ERR(17); return false; }
+        if (tt_thread_tid_stopped(h->spool_reader, false)) { h->spool_reader = 0; break; }
+        tt_cond_wait_look(&h->spool_cv, &h->spool_mu);
+    }
+    if (__atomic_load_n(&h->closed, __ATOMIC_ACQUIRE)) { *out_err = ERR(17); return false; }
+    h->spool_reader = tt_current()->tid;
+    *gen_out = h->spool_gen;
+    return true;
+}
+static void spool_lease_release_locked(inet *h)
+{
+    if (h->spool_reader == tt_current()->tid) h->spool_reader = 0;
+    pthread_cond_broadcast(&h->spool_cv);
+}
+/* Pull upstream bytes into spool off-lock until spool.len >= target (or EOF when to_eof).
+ * Caller holds h->spool_mu on entry and exit; caller entered h->io. */
+static bool spool_drain_locked(inet *h, uint64_t target, bool to_eof, DWORD *out_err)
+{
+    constexpr size_t kChunk = 65536;
+    char stk[2048];
+    char *heap = (char *)malloc(kChunk);
+    char *tmp = heap ? heap : stk;
+    size_t chunk = heap ? kChunk : sizeof stk;
+    uint64_t gen = 0;
+    if (!spool_lease_acquire_locked(h, &gen, out_err)) { free(heap); return false; }
+    *out_err = 0;
+    while (!h->spool.eof && (to_eof || h->spool.len < target)) {
+        if (__atomic_load_n(&h->closed, __ATOMIC_ACQUIRE) || h->spool_gen != gen) {
+            *out_err = ERR(17);
+            break;
+        }
+        size_t want = chunk;
+        if (!to_eof && target - h->spool.len < want) want = (size_t)(target - h->spool.len);
+        pthread_mutex_unlock(&h->spool_mu);
+        long k = tt_http_read(h->req, tmp, want, true);
+        tt_http_err herr = tt_http_get_err(h->req);
+        pthread_mutex_lock(&h->spool_mu);
+        if (__atomic_load_n(&h->closed, __ATOMIC_ACQUIRE) || herr == TT_HTTP_CANCELLED || h->spool_gen != gen) {
+            *out_err = ERR(17);
+            break;
+        }
+        if (k < 0) {
+            DWORD err = map_err(herr);
+            *out_err = err ? err : ERROR_INVALID_PARAMETER;
+            break;
+        }
+        if (k == 0) {
+            h->spool.eof = true;
+            break;
+        }
+        if (!h->spool.append(tmp, (size_t)k)) {
+            *out_err = ERROR_NOT_ENOUGH_MEMORY;
+            break;
+        }
+    }
+    spool_lease_release_locked(h);
+    free(heap);
+    return *out_err == 0;
+}
+static bool spool_read_to_guest(inet *h, void *buf, DWORD n, bool fill, DWORD *out_got, DWORD *out_err)
+{
+    *out_got = 0;
+    *out_err = 0;
+    if (!n) return true;
+    constexpr size_t kChunk = 65536;
+    size_t cap = n < kChunk ? (size_t)n : kChunk;
+    char stk[2048];
+    char *heap = cap > sizeof stk ? (char *)malloc(cap) : nullptr;
+    char *tmp = heap ? heap : stk;
+    size_t chunk = heap ? cap : sizeof stk;
+    DWORD total = 0;
+    while (total < n) {
+        size_t copied = 0;
+        bool stop = false;
+        {
+            tt::ScopedLock sl(h->spool_mu);
+            if (__atomic_load_n(&h->closed, __ATOMIC_ACQUIRE)) { *out_err = ERR(17); break; }
+            if (h->spool.seek_pos < h->spool.len) {
+                size_t avail = (size_t)std::min<uint64_t>((uint64_t)(n - total), h->spool.len - h->spool.seek_pos);
+                ssize_t r = h->spool.read_at(h->spool.seek_pos, tmp, std::min(avail, chunk));
+                if (r <= 0) { *out_err = ERROR_READ_FAULT; break; }
+                h->spool.seek_pos += (uint64_t)r;
+                copied = (size_t)r;
+                stop = !fill || (h->spool.eof && h->spool.seek_pos >= h->spool.len);
+            } else if (h->spool.seek_pos > h->spool.len) {
+                if (h->spool.eof) break;
+                if (!spool_drain_locked(h, h->spool.seek_pos, false, out_err)) break;
+                continue;
+            } else {
+                if (h->spool.eof) break;
+                uint64_t gen = 0;
+                if (!spool_lease_acquire_locked(h, &gen, out_err)) break;
+                /* Re-check spool state after waiting for the upstream-reader lease. */
+                if (h->spool.seek_pos != h->spool.len || h->spool.eof) {
+                    spool_lease_release_locked(h);
+                    continue;
+                }
+                size_t want = std::min<size_t>((size_t)(n - total), chunk);
+                pthread_mutex_unlock(&h->spool_mu);
+                long k = tt_http_read(h->req, tmp, want, fill);
+                tt_http_err herr = tt_http_get_err(h->req);
+                pthread_mutex_lock(&h->spool_mu);
+                if (__atomic_load_n(&h->closed, __ATOMIC_ACQUIRE) || herr == TT_HTTP_CANCELLED || h->spool_gen != gen) {
+                    spool_lease_release_locked(h);
+                    *out_err = ERR(17);
+                    break;
+                }
+                if (k < 0) {
+                    spool_lease_release_locked(h);
+                    DWORD e = map_err(herr);
+                    *out_err = e ? e : ERROR_INVALID_PARAMETER;
+                    break;
+                }
+                if (k == 0) {
+                    h->spool.eof = true;
+                    spool_lease_release_locked(h);
+                    break;
+                }
+                if (!h->spool.append(tmp, (size_t)k)) {
+                    spool_lease_release_locked(h);
+                    *out_err = ERROR_NOT_ENOUGH_MEMORY;
+                    break;
+                }
+                h->spool.seek_pos += (uint64_t)k;
+                spool_lease_release_locked(h);
+                copied = (size_t)k;
+                stop = !fill;
+            }
+        }
+        if (copied) {
+            if (!tt_poke_copy((char *)buf + total, tmp, copied)) { *out_err = ERROR_INVALID_PARAMETER; break; }
+            total += (DWORD)copied;
+        }
+        if (stop) break;
+    }
+    free(heap);
+    if (*out_err) return false;
+    *out_got = total;
+    return true;
+}
+static bool spool_query_avail(inet *h, bool wait, uint64_t *out_avail, bool *out_done, DWORD *out_err)
+{
+    *out_avail = 0;
+    *out_done = false;
+    *out_err = 0;
+    tt::ScopedLock sl(h->spool_mu);
+    for (;;) {
+        if (__atomic_load_n(&h->closed, __ATOMIC_ACQUIRE)) { *out_err = ERR(17); return false; }
+        if (h->spool.seek_pos < h->spool.len) {
+            *out_avail = (h->spool.len - h->spool.seek_pos) + (h->spool.eof ? 0 : (uint64_t)tt_http_avail(h->req, false));
+            *out_done = h->spool.eof || tt_http_is_done(h->req);
+            return true;
+        }
+        if (h->spool.seek_pos > h->spool.len) {
+            if (h->spool.eof) { *out_done = true; return true; }
+            if (!wait) {
+                uint64_t hav = (uint64_t)tt_http_avail(h->req, false);
+                uint64_t gap = h->spool.seek_pos - h->spool.len;
+                if (hav > gap) *out_avail = hav - gap;
+                *out_done = tt_http_is_done(h->req);
+                return true;
+            }
+            if (!spool_drain_locked(h, h->spool.seek_pos, false, out_err)) return false;
+            continue;
+        }
+        if (h->spool.eof) { *out_done = true; return true; }
+        if (!wait) {
+            *out_avail = tt_http_avail(h->req, false);
+            *out_done = tt_http_is_done(h->req);
+            return true;
+        }
+        uint64_t gen = 0;
+        if (!spool_lease_acquire_locked(h, &gen, out_err)) return false;
+        if (h->spool.seek_pos != h->spool.len || h->spool.eof) {
+            spool_lease_release_locked(h);
+            continue;
+        }
+        pthread_mutex_unlock(&h->spool_mu);
+        size_t av = tt_http_avail(h->req, true);
+        bool done = tt_http_is_done(h->req);
+        tt_http_err herr = tt_http_get_err(h->req);
+        pthread_mutex_lock(&h->spool_mu);
+        spool_lease_release_locked(h);
+        if (__atomic_load_n(&h->closed, __ATOMIC_ACQUIRE) || herr == TT_HTTP_CANCELLED || h->spool_gen != gen) {
+            *out_err = ERR(17);
+            return false;
+        }
+        *out_avail = av;
+        *out_done = done;
+        return true;
+    }
+}
 static bool ready(inet *h) { if (!h->req || !tt_http_is_started(h->req)) { tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_STATE); return false; } return true; }
 static WINAPI BOOL tt_InternetReadFile(HANDLE r, void *buf, DWORD n, DWORD *got)
 {
@@ -2012,15 +2351,39 @@ static WINAPI BOOL tt_InternetReadFile(HANDLE r, void *buf, DWORD n, DWORD *got)
     if (h->kind != K_REQUEST) { tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_TYPE); return FALSE; }
     /* Win11 26100: InternetReadFile on an unsent HTTP request succeeds with 0 bytes and GLE=0. */
     if (!h->req || !tt_http_is_started(h->req)) { tt_set_last_error(0); return TRUE; }
-    if (h->async && (!n || tt_http_avail(h->req, false) >= n || tt_http_is_done(h->req))) {
-        long k = tt_http_read(h->req, buf, n, false);
-        if (k < 0) {
-            DWORD err = map_err(tt_http_get_err(h->req));
-            tt_set_last_error(err ? err : ERROR_INVALID_PARAMETER);
-            return FALSE;
+    const bool spooled = spool_active(h.get());
+    if (h->async) {
+        bool can_sync = !n;
+        if (!can_sync) {
+            if (spooled) {
+                uint64_t av = 0; bool done = false; DWORD err = 0;
+                spool_query_avail(h.get(), false, &av, &done, &err);
+                can_sync = (av >= n || done);
+            } else {
+                can_sync = (tt_http_avail(h->req, false) >= n || tt_http_is_done(h->req));
+            }
         }
-        *got = (DWORD)k;
-        return TRUE;
+        if (can_sync) {
+            if (spooled) {
+                InetIoGuard iog;
+                if (!iog.enter(h.get())) { tt_set_last_error(ERR(17)); return FALSE; }
+                DWORD dk = 0, err = 0;
+                bool ok = spool_read_to_guest(h.get(), buf, n, true, &dk, &err);
+                bool poke_ok = ok && tt_poke(got, dk);
+                iog.leave();
+                if (!ok) { tt_set_last_error(err ? err : ERROR_INVALID_PARAMETER); return FALSE; }
+                if (!poke_ok) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+                return TRUE;
+            }
+            long k = tt_http_read(h->req, buf, n, false);
+            if (k < 0) {
+                DWORD err = map_err(tt_http_get_err(h->req));
+                tt_set_last_error(err ? err : ERROR_INVALID_PARAMETER);
+                return FALSE;
+            }
+            *got = (DWORD)k;
+            return TRUE;
+        }
     }
     inet *hp = h.get();
     if (hp->async) {
@@ -2030,7 +2393,7 @@ static WINAPI BOOL tt_InternetReadFile(HANDLE r, void *buf, DWORD n, DWORD *got)
             return FALSE;
         }
     }
-    return run(hp, [hp, buf, n, got] {
+    return run(hp, [hp, buf, n, got, spooled] {
         pthread_mutex_lock(&hp->mu);
         if (hp->io_closing || __atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE)) {
             pthread_mutex_unlock(&hp->mu);
@@ -2039,22 +2402,25 @@ static WINAPI BOOL tt_InternetReadFile(HANDLE r, void *buf, DWORD n, DWORD *got)
         hp->io.enter();
         pthread_mutex_unlock(&hp->mu);
 
-        long k = tt_http_read(hp->req, buf, n, true);
-        tt_http_err herr = tt_http_get_err(hp->req);
-        bool cancelled = __atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE) || herr == TT_HTTP_CANCELLED;
-        DWORD dk = (k >= 0) ? (DWORD)k : 0;
+        DWORD dk = 0, err = 0;
         bool poke_ok = true;
-        if (!cancelled && k >= 0) poke_ok = tt_poke(got, dk);
+        if (spooled) {
+            if (spool_read_to_guest(hp, buf, n, true, &dk, &err))
+                poke_ok = tt_poke(got, dk);
+        } else {
+            long k = tt_http_read(hp->req, buf, n, true);
+            tt_http_err herr = tt_http_get_err(hp->req);
+            bool cancelled = __atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE) || herr == TT_HTTP_CANCELLED;
+            if (cancelled) err = ERR(17);
+            else if (k < 0) { err = map_err(herr); if (!err) err = ERROR_INVALID_PARAMETER; }
+            else { dk = (DWORD)k; poke_ok = tt_poke(got, dk); }
+        }
 
         pthread_mutex_lock(&hp->mu);
         hp->io_leave();
         pthread_mutex_unlock(&hp->mu);
 
-        if (cancelled) return (DWORD)ERR(17);
-        if (k < 0) {
-            DWORD err = map_err(herr);
-            return err ? err : (DWORD)ERROR_INVALID_PARAMETER;
-        }
+        if (err) return err;
         if (!poke_ok) return (DWORD)ERROR_INVALID_PARAMETER;
         if (hp->async && !__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE))
             notify(hp, 41 /* RESPONSE_RECEIVED */, &dk, sizeof dk);
@@ -2077,9 +2443,17 @@ static BOOL read_ex(void *r, inet_buffers<char> *b, DWORD flags)
     }
     if (h->kind != K_REQUEST) { tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_TYPE); return FALSE; }
     if (!ready(h.get())) return FALSE;
+    const bool spooled = spool_active(h.get());
     bool no_wait = (flags & 8 /* IRF_NO_WAIT */) != 0;
-    size_t av = tt_http_avail(h->req, false);
-    bool done = tt_http_is_done(h->req);
+    uint64_t av = 0;
+    bool done = false;
+    if (spooled) {
+        DWORD qerr = 0;
+        spool_query_avail(h.get(), false, &av, &done, &qerr);
+    } else {
+        av = tt_http_avail(h->req, false);
+        done = tt_http_is_done(h->req);
+    }
     if ((no_wait && (!n || av > 0 || done)) ||
         (!no_wait && h->async && (!n || av >= n || done))) {
         if (!av && done) {
@@ -2089,6 +2463,17 @@ static BOOL read_ex(void *r, inet_buffers<char> *b, DWORD flags)
                 tt_set_last_error(err ? err : ERROR_INVALID_PARAMETER);
                 return FALSE;
             }
+        }
+        if (spooled) {
+            InetIoGuard iog;
+            if (!iog.enter(h.get())) { tt_set_last_error(ERR(17)); return FALSE; }
+            DWORD got = 0, err = 0;
+            bool ok = !(av > 0 || (done && n)) || spool_read_to_guest(h.get(), buf, n, !no_wait, &got, &err);
+            bool poke_ok = ok && tt_poke(&b->dwBufferLength, got);
+            iog.leave();
+            if (!ok) { tt_set_last_error(err ? err : ERROR_INVALID_PARAMETER); return FALSE; }
+            if (!poke_ok) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+            return TRUE;
         }
         long got = (av > 0 || (done && n)) ? tt_http_read(h->req, buf, n, false) : 0;
         if (got < 0) {
@@ -2108,7 +2493,7 @@ static BOOL read_ex(void *r, inet_buffers<char> *b, DWORD flags)
         }
     }
     if (no_wait && hp->async) {
-        return run(hp, [hp] {
+        return run(hp, [hp, spooled] {
             pthread_mutex_lock(&hp->mu);
             if (hp->io_closing || __atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE)) {
                 pthread_mutex_unlock(&hp->mu);
@@ -2117,24 +2502,33 @@ static BOOL read_ex(void *r, inet_buffers<char> *b, DWORD flags)
             hp->io.enter();
             pthread_mutex_unlock(&hp->mu);
 
-            size_t k = tt_http_avail(hp->req, true);
+            uint64_t k = 0;
+            DWORD qerr = 0;
+            bool ok = true;
+            if (spooled) {
+                bool qdone = false;
+                ok = spool_query_avail(hp, true, &k, &qdone, &qerr);
+            } else {
+                k = tt_http_avail(hp->req, true);
+            }
             tt_http_err e = tt_http_get_err(hp->req);
-            bool cancelled = __atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE) || e == TT_HTTP_CANCELLED;
+            bool cancelled = __atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE) || e == TT_HTTP_CANCELLED || qerr == ERR(17);
 
             pthread_mutex_lock(&hp->mu);
             hp->io_leave();
             pthread_mutex_unlock(&hp->mu);
 
             if (cancelled) return (DWORD)ERR(17);
+            if (!ok) return qerr ? qerr : (DWORD)ERROR_INVALID_PARAMETER;
             if (!k && e != TT_HTTP_OK) return map_err(e);
-            DWORD dk = (DWORD)k;
+            DWORD dk = (DWORD)(k > 0xFFFFFFFFull ? 0xFFFFFFFFu : k);
             if (!__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE))
                 notify(hp, 41 /* RESPONSE_RECEIVED */, &dk, sizeof dk);
             return (DWORD)0;
         });
     }
     bool fill = !no_wait;
-    return run(hp, [hp, b, buf, n, fill] {
+    return run(hp, [hp, b, buf, n, fill, spooled] {
         pthread_mutex_lock(&hp->mu);
         if (hp->io_closing || __atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE)) {
             pthread_mutex_unlock(&hp->mu);
@@ -2143,22 +2537,25 @@ static BOOL read_ex(void *r, inet_buffers<char> *b, DWORD flags)
         hp->io.enter();
         pthread_mutex_unlock(&hp->mu);
 
-        long k = tt_http_read(hp->req, buf, n, fill);
-        tt_http_err herr = tt_http_get_err(hp->req);
-        bool cancelled = __atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE) || herr == TT_HTTP_CANCELLED;
-        DWORD dk = (k >= 0) ? (DWORD)k : 0;
+        DWORD dk = 0, err = 0;
         bool poke_ok = true;
-        if (!cancelled && k >= 0) poke_ok = tt_poke(&b->dwBufferLength, dk);
+        if (spooled) {
+            if (spool_read_to_guest(hp, buf, n, fill, &dk, &err))
+                poke_ok = tt_poke(&b->dwBufferLength, dk);
+        } else {
+            long k = tt_http_read(hp->req, buf, n, fill);
+            tt_http_err herr = tt_http_get_err(hp->req);
+            bool cancelled = __atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE) || herr == TT_HTTP_CANCELLED;
+            if (cancelled) err = ERR(17);
+            else if (k < 0) { err = map_err(herr); if (!err) err = ERROR_INVALID_PARAMETER; }
+            else { dk = (DWORD)k; poke_ok = tt_poke(&b->dwBufferLength, dk); }
+        }
 
         pthread_mutex_lock(&hp->mu);
         hp->io_leave();
         pthread_mutex_unlock(&hp->mu);
 
-        if (cancelled) return (DWORD)ERR(17);
-        if (k < 0) {
-            DWORD err = map_err(herr);
-            return err ? err : (DWORD)ERROR_INVALID_PARAMETER;
-        }
+        if (err) return err;
         if (!poke_ok) return (DWORD)ERROR_INVALID_PARAMETER;
         if (hp->async && !__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE))
             notify(hp, 41 /* RESPONSE_RECEIVED */, &dk, sizeof dk);
@@ -2218,17 +2615,47 @@ static WINAPI BOOL tt_InternetQueryDataAvailable(HANDLE r, DWORD *avail, DWORD f
     }
     if (h->kind != K_REQUEST) { tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_TYPE); return FALSE; }
     if (!ready(h.get())) return FALSE;
-    size_t k = tt_http_avail(h->req, false);
-    if (k || tt_http_is_done(h->req)) { if (avail) *avail = (DWORD)(k > 0xFFFFFFFFu ? 0xFFFFFFFFu : k); return TRUE; }
+    const bool spooled = spool_active(h.get());
+    uint64_t k = 0;
+    bool done = false;
+    if (spooled) {
+        DWORD qerr = 0;
+        spool_query_avail(h.get(), false, &k, &done, &qerr);
+    } else {
+        k = tt_http_avail(h->req, false);
+        done = tt_http_is_done(h->req);
+    }
+    if (k || done) {
+        DWORD dk = (DWORD)(k > 0xFFFFFFFFull ? 0xFFFFFFFFu : k);
+        if (avail && !tt_poke(avail, dk)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        return TRUE;
+    }
     if (!h->async) {
-        k = tt_http_avail(h->req, true);
-        DWORD dk = (DWORD)(k > 0xFFFFFFFFu ? 0xFFFFFFFFu : k);
+        if (spooled) {
+            pthread_mutex_lock(&h->mu);
+            if (h->io_closing || __atomic_load_n(&h->closed, __ATOMIC_ACQUIRE)) {
+                pthread_mutex_unlock(&h->mu);
+                tt_set_last_error(ERR(17));
+                return FALSE;
+            }
+            h->io.enter();
+            pthread_mutex_unlock(&h->mu);
+            DWORD qerr = 0;
+            bool ok = spool_query_avail(h.get(), true, &k, &done, &qerr);
+            pthread_mutex_lock(&h->mu);
+            h->io_leave();
+            pthread_mutex_unlock(&h->mu);
+            if (!ok) { tt_set_last_error(qerr ? qerr : ERROR_INVALID_PARAMETER); return FALSE; }
+        } else {
+            k = tt_http_avail(h->req, true);
+        }
+        DWORD dk = (DWORD)(k > 0xFFFFFFFFull ? 0xFFFFFFFFu : k);
         if (avail && !tt_poke(avail, dk)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         return TRUE;
     }
     inet *hp = h.get();
     hp->busy++;
-    if (!post_job(hp, [hp, avail] {
+    if (!post_job(hp, [hp, avail, spooled] {
         pthread_mutex_lock(&hp->mu);
         if (hp->io_closing || __atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE)) {
             pthread_mutex_unlock(&hp->mu);
@@ -2238,17 +2665,28 @@ static WINAPI BOOL tt_InternetQueryDataAvailable(HANDLE r, DWORD *avail, DWORD f
         hp->io.enter();
         pthread_mutex_unlock(&hp->mu);
 
-        size_t a = tt_http_avail(hp->req, true);
-        DWORD da = (DWORD)(a > 0xFFFFFFFFu ? 0xFFFFFFFFu : a);
-        bool cancelled = __atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE) || tt_http_get_err(hp->req) == TT_HTTP_CANCELLED;
+        uint64_t a = 0;
+        DWORD qerr = 0;
+        bool ok = true;
+        if (spooled) {
+            bool qdone = false;
+            ok = spool_query_avail(hp, true, &a, &qdone, &qerr);
+        } else {
+            a = tt_http_avail(hp->req, true);
+        }
+        DWORD da = (DWORD)(a > 0xFFFFFFFFull ? 0xFFFFFFFFu : a);
+        bool cancelled = __atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE) || tt_http_get_err(hp->req) == TT_HTTP_CANCELLED || qerr == ERR(17);
         bool poke_ok = true;
-        if (!cancelled && avail) poke_ok = tt_poke(avail, da);
+        if (!cancelled && ok && avail) poke_ok = tt_poke(avail, da);
 
         pthread_mutex_lock(&hp->mu);
         hp->io_leave();
         pthread_mutex_unlock(&hp->mu);
 
-        if (!cancelled) complete(hp, poke_ok ? 1 : 0, poke_ok ? da : (DWORD)ERROR_INVALID_PARAMETER);   /* WinINet reports the byte count in dwError */
+        if (!cancelled) {
+            if (!ok) complete(hp, 0, qerr ? qerr : (DWORD)ERROR_INVALID_PARAMETER);
+            else complete(hp, poke_ok ? 1 : 0, poke_ok ? da : (DWORD)ERROR_INVALID_PARAMETER);   /* WinINet reports the byte count in dwError */
+        }
         hp->busy--;
     })) {
         hp->busy--;
@@ -2258,16 +2696,113 @@ static WINAPI BOOL tt_InternetQueryDataAvailable(HANDLE r, DWORD *avail, DWORD f
     tt_set_last_error(ERROR_IO_PENDING);
     return FALSE;
 }
-/* Windows moves within the cache entry of a response; responses are streamed, never cached here, which is
- * Windows' answer for a request made with INTERNET_FLAG_NO_CACHE_WRITE: ERROR_INTERNET_INVALID_OPERATION.
- * shortcut: no seeking at all; upgrade (keep the body) when a program needs to re-read a response */
 static WINAPI DWORD tt_InternetSetFilePointer(HANDLE r, LONG dist, LONG *high, DWORD method, DWORD_PTR ctx)
 {
-    (void)dist; (void)high; (void)ctx;
-    if (!get(r, K_REQUEST)) return (DWORD)-1;
-    if (method > 2 /* FILE_END */) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (DWORD)-1; }
-    tt_set_last_error(ERR(16) /* ERROR_INTERNET_INVALID_OPERATION */);
-    return (DWORD)-1;
+    (void)ctx;
+    href h = get(r);
+    if (!h) return INVALID_SET_FILE_POINTER;
+    if (h->kind != K_REQUEST && h->kind != K_FTP_FILE) {
+        tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_TYPE);
+        return INVALID_SET_FILE_POINTER;
+    }
+    if (method > 2 /* FILE_END */) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return INVALID_SET_FILE_POINTER;
+    }
+    LONG hi_val = 0;
+    if (high) {
+        if (!tt_peek_copy(&hi_val, high, sizeof hi_val) || !tt_mem_writable(high, sizeof *high)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return INVALID_SET_FILE_POINTER;
+        }
+    }
+    if (h->kind != K_REQUEST ||
+        (h->flags & 0x04000000u /* INTERNET_FLAG_NO_CACHE_WRITE */) ||
+        !h->req || !h->received.load(std::memory_order_acquire)) {
+        tt_set_last_error(ERROR_INTERNET_INVALID_OPERATION);
+        return INVALID_SET_FILE_POINTER;
+    }
+    int64_t off = high
+        ? (int64_t)(((uint64_t)(uint32_t)hi_val << 32) | (uint32_t)dist)
+        : (int64_t)dist;
+
+    bool io_entered = false;
+    if (method == 2 /* FILE_END */) {
+        pthread_mutex_lock(&h->mu);
+        if (h->io_closing || __atomic_load_n(&h->closed, __ATOMIC_ACQUIRE)) {
+            pthread_mutex_unlock(&h->mu);
+            tt_set_last_error(ERR(17));
+            return INVALID_SET_FILE_POINTER;
+        }
+        h->io.enter();
+        io_entered = true;
+        pthread_mutex_unlock(&h->mu);
+    }
+
+    uint64_t target = 0;
+    DWORD err = 0;
+    pthread_mutex_lock(&h->spool_mu);
+    if (__atomic_load_n(&h->closed, __ATOMIC_ACQUIRE)) {
+        err = ERR(17);
+    } else {
+        uint64_t base = 0;
+        if (method == 0 /* FILE_BEGIN */) {
+            base = 0;
+        } else if (method == 1 /* FILE_CURRENT */) {
+            base = h->spool.seek_pos;
+        } else {
+            if (h->spool.eof) {
+                base = h->spool.len;
+            } else {
+                long st = tt_http_status(h->req);
+                uint64_t clen = tt_http_content_length(h->req);
+                bool no_body = !tt_ascii_strcasecmp(h->verb.c_str(), "HEAD") || st == 204 || st == 304;
+                if (no_body) {
+                    base = 0;
+                } else if (clen != ~0ull && !tt_http_decompressed(h->req) && h->spool.len <= clen) {
+                    base = clen;
+                } else {
+                    if (spool_drain_locked(h.get(), 0, true, &err))
+                        base = h->spool.len;
+                }
+            }
+        }
+        if (!err) {
+            if (off >= 0) {
+                if (base > (uint64_t)INT64_MAX || (uint64_t)off > (uint64_t)INT64_MAX - base)
+                    err = ERROR_NEGATIVE_SEEK;
+                else
+                    target = base + (uint64_t)off;
+            } else {
+                uint64_t mag = 0ull - (uint64_t)off;
+                if (mag > base)
+                    err = ERROR_NEGATIVE_SEEK;
+                else
+                    target = base - mag;
+            }
+            if (!err && !high && target > 0xFFFFFFFFull)
+                err = ERROR_ARITHMETIC_OVERFLOW;
+            if (!err)
+                h->spool.seek_pos = target;
+        }
+    }
+    pthread_mutex_unlock(&h->spool_mu);
+
+    if (io_entered) {
+        pthread_mutex_lock(&h->mu);
+        h->io_leave();
+        pthread_mutex_unlock(&h->mu);
+    }
+    if (err) {
+        tt_set_last_error(err);
+        return INVALID_SET_FILE_POINTER;
+    }
+    if (high && !tt_poke(high, (LONG)(target >> 32))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return INVALID_SET_FILE_POINTER;
+    }
+    tt_set_last_error(0);
+    return (DWORD)(target & 0xFFFFFFFFu);
 }
 
 /* ---- headers ---- */
@@ -3301,6 +3836,9 @@ static WINAPI BOOL tt_InternetCloseHandle(HANDLE hh)
     for (void *ch : children) tt_InternetCloseHandle(ch);
     tt_set_last_error(saved_err);
     if (h->req) tt_http_cancel(h->req);
+    pthread_mutex_lock(&h->spool_mu);
+    pthread_cond_broadcast(&h->spool_cv);
+    pthread_mutex_unlock(&h->spool_mu);
     pthread_mutex_lock(&h->mu);
     h->io_closing = true;
     if (h->wake_fd >= 0) {
@@ -4289,9 +4827,10 @@ std::map<std::string, DWORD> *g_persite_cookies = nullptr;
 
 std::string norm_site_host(const std::string &in)
 {
-    std::string s = in;
-    while (!s.empty() && isspace((unsigned char)s.front())) s.erase(s.begin());
-    while (!s.empty() && isspace((unsigned char)s.back())) s.pop_back();
+    size_t b = 0, e = in.size();
+    while (b < e && isspace((unsigned char)in[b])) b++;
+    while (e > b && isspace((unsigned char)in[e - 1])) e--;
+    std::string s = in.substr(b, e - b);
     for (char &c : s) c = (char)tt_ascii_tolower((unsigned char)c);
     return s;
 }

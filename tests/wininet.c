@@ -481,11 +481,18 @@ static void misc_tests(HINTERNET s)
     CHECK(InternetErrorDlg(NULL, ok, ERROR_INTERNET_CHG_POST_IS_NON_SECURE, no_ui, NULL) == ERROR_SUCCESS, "POST warning without UI");
     CHECK(InternetErrorDlg(NULL, ok, ERROR_HTTP_COOKIE_NEEDS_CONFIRMATION, no_ui, NULL) == ERROR_HTTP_COOKIE_DECLINED, "cookie without UI");
     CHECK(InternetErrorDlg(NULL, NULL, ERROR_INTERNET_CLIENT_AUTH_CERT_NEEDED, no_ui, NULL) == ERROR_INVALID_PARAMETER, "client cert without request");
-    /* responses are not cached: no seeking, as for INTERNET_FLAG_NO_CACHE_WRITE */
+    /* Win11 26100 (own-tests/classified.tsv:23751): cached response supports seeking; NO_CACHE_WRITE rejects it */
     SetLastError(0xdead);
-    CHECK(InternetSetFilePointer(ok, 0, NULL, FILE_BEGIN, 0) == INVALID_SET_FILE_POINTER && GetLastError() == ERROR_INTERNET_INVALID_OPERATION, "seek");
+    CHECK(InternetSetFilePointer(ok, 0, NULL, FILE_BEGIN, 0) == 0 && GetLastError() == ERROR_SUCCESS, "seek cached");
     CHECK(InternetSetFilePointer(ok, 0, NULL, 7, 0) == INVALID_SET_FILE_POINTER && GetLastError() == ERROR_INVALID_PARAMETER, "seek method");
     CHECK(InternetSetFilePointer(c, 0, NULL, FILE_BEGIN, 0) == INVALID_SET_FILE_POINTER && GetLastError() == ERROR_INTERNET_INCORRECT_HANDLE_TYPE, "seek connect handle");
+    {
+        HINTERNET nc = HttpOpenRequestA(c, "GET", "/hello", NULL, NULL, NULL, INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE, 0);
+        CHECK(nc && HttpSendRequestA(nc, NULL, 0, NULL, 0), "no-cache request");
+        SetLastError(0xdead);
+        CHECK(InternetSetFilePointer(nc, 0, NULL, FILE_BEGIN, 0) == INVALID_SET_FILE_POINTER && GetLastError() == ERROR_INTERNET_INVALID_OPERATION, "seek no-cache");
+        InternetCloseHandle(nc);
+    }
     InternetCloseHandle(au); InternetCloseHandle(ok); InternetCloseHandle(c);
     /* online when the host has a default route */
     DWORD flags = 0;

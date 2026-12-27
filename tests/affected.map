@@ -17451,3 +17451,5 @@ src/msxml_http.cpp                   ^test_h21_s4_p1_rodata_1440\b
 src/odbc32.cpp                       ^test_h21_s4_p1_rodata_1440\b
 src/oleaut32.cpp                     ^test_h21_s4_p1_rodata_1440\b
 tests/test_h21_s4_p1_rodata_1440.c   ^test_h21_s4_p1_rodata_1440\b
+src/wininet.cpp                      ^(test_p4story_wininet_seek_1440|WinINet)\b
+tests/test_p4story_wininet_seek_1440.c ^test_p4story_wininet_seek_1440\b
