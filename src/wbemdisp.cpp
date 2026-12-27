@@ -27,6 +27,12 @@ using namespace ttwmi;
 
 namespace ttwbemdisp {
 
+struct StackGuid {
+    GUID g;
+    __attribute__((always_inline)) StackGuid(const GUID &src) : g(src) { asm volatile("" : "+m"(g)); }
+    __attribute__((always_inline)) operator const GUID &() const { return g; }
+};
+
 /* ------------------------------------------------------------------ GUIDs */
 
 TT_GUID(CLSID_SWbemLocator,       0x76a64158, 0xcb41, 0x11d1, 0x8b, 0x02, 0x00, 0x60, 0x08, 0x06, 0xd9, 0xb6);
@@ -417,7 +423,7 @@ public:
         if (!pvInst || !tt_probe_com_iface(pvInst, 7, true)) return E_INVALIDARG;
         static const GUID kGuidNull = {};
         tt::AppCall app;
-        return ((IDispatch *)pvInst)->Invoke(memid, kGuidNull, 0, flags, dp, res, ei, argerr);
+        return ((IDispatch *)pvInst)->Invoke(memid, StackGuid(kGuidNull), 0, flags, dp, res, ei, argerr);
     }
     HRESULT WINAPI GetDocumentation(MEMBERID memid, BSTR *pName, BSTR *pDoc, DWORD *pHelpCtx, BSTR *pHelpFile) override
     {
@@ -1971,7 +1977,7 @@ static bool invoke_disp_guarded(IDispatch *sink, DISPID id, DISPPARAMS *dp)
         static const GUID kGuidNull = {};
         auto *c = (Ctx *)arg;
         tt::AppCall app;
-        c->sink->Invoke(c->id, kGuidNull, 0, DISPATCH_METHOD_, c->dp, nullptr, nullptr, nullptr);
+        c->sink->Invoke(c->id, StackGuid(kGuidNull), 0, DISPATCH_METHOD_, c->dp, nullptr, nullptr, nullptr);
     }, &ctx, nullptr, nullptr, &ex);
 }
 
@@ -2722,7 +2728,7 @@ struct CtxGuard {
             return { nullptr, false };   /* (never asked for ISWbemNamedValueSet: see CompareTo_) */
         struct Q { IDispatch *d; IWbemContext *ctx; HRESULT hr; } q{ nvs, nullptr, E_NOINTERFACE };
         DWORD ex = 0;   /* swallowed: no caller's local is left behind by an exception out of the program's QueryInterface */
-        if (!tt_seh_guard([](void *arg) { auto *c = (Q *)arg; tt::AppCall app; c->hr = c->d->QueryInterface(IID_IWbemContext, (void **)&c->ctx); },
+        if (!tt_seh_guard([](void *arg) { auto *c = (Q *)arg; tt::AppCall app; c->hr = c->d->QueryInterface(StackGuid(IID_IWbemContext), (void **)&c->ctx); },
                           &q, nullptr, nullptr, &ex)) return { nullptr, false };
         if (SUCCEEDED(q.hr) && q.ctx && tt_probe_com_iface(q.ctx, 3, true))
             return { q.ctx, true };
@@ -3742,13 +3748,17 @@ __attribute__((constructor)) static void wbemdisp_progids(void)
 HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
 static WINAPI HRESULT tt_wbemdisp_DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
-    if (!clsid || !iid) return E_INVALIDARG;
-    if (!(*clsid == CLSID_SWbemLocator) && !(*clsid == CLSID_SWbemNamedValueSet) &&
-        !(*clsid == CLSID_SWbemObjectPath) && !(*clsid == CLSID_WinMGMTS))
+    if (!clsid || !iid || !tt_mem_readable(clsid, sizeof(GUID)) || !tt_mem_readable(iid, sizeof(GUID)))
+        return E_INVALIDARG;
+    GUID c, i;
+    memcpy(&c, clsid, sizeof(GUID));
+    memcpy(&i, iid, sizeof(GUID));
+    if (!(c == CLSID_SWbemLocator) && !(c == CLSID_SWbemNamedValueSet) &&
+        !(c == CLSID_SWbemObjectPath) && !(c == CLSID_WinMGMTS))
         return (HRESULT)0x80040111;   /* CLASS_E_CLASSNOTAVAILABLE */
-    return tt_com_builtin_class_object(*clsid, *iid, out);
+    return tt_com_builtin_class_object(c, i, out);
 }
 static WINAPI HRESULT tt_wbemdisp_DllCanUnloadNow(void) { return S_FALSE; }
 static WINAPI HRESULT tt_wbemdisp_DllRegisterServer(void) { return S_OK; }

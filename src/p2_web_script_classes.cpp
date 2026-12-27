@@ -56,6 +56,8 @@
 #include <pthread.h>
 #include <sys/stat.h>
 #include <ctype.h>
+#include <locale.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -361,6 +363,36 @@ static inline HRESULT guest_qi(T *p, const GUID &iid, void **out)
 }
 
 static void release_com_safe(void *p) { guest_release(static_cast<IUnknown *>(p)); }
+
+struct StackGuid {
+    GUID g;
+    __attribute__((always_inline)) StackGuid(const GUID &src) : g(src) { asm volatile("" : "+m"(g)); }
+    __attribute__((always_inline)) operator const GUID &() const { return g; }
+};
+
+static inline locale_t sc_c_locale() noexcept
+{
+    static const locale_t loc = newlocale(LC_NUMERIC_MASK, "C", (locale_t)0);
+    return loc;
+}
+
+static inline double sc_c_strtod(const char *s, char **end) noexcept
+{
+    locale_t loc = sc_c_locale();
+    return loc ? strtod_l(s, end, loc) : strtod(s, end);
+}
+
+static __attribute__((format(printf, 3, 4))) int sc_c_snprintf(char *buf, size_t sz, const char *fmt, ...) noexcept
+{
+    locale_t loc = sc_c_locale();
+    locale_t prev = loc ? uselocale(loc) : (locale_t)0;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sz, fmt, ap);
+    va_end(ap);
+    if (prev) uselocale(prev);
+    return n;
+}
 static void free_bstr_safe(void *p) { tt_SysFreeString(static_cast<BSTR>(p)); }
 static void free_cotask_safe(void *p) { tt_CoTaskMemFree(p); }
 static void free_var_box_safe(void *p)
@@ -1122,14 +1154,14 @@ public:
         tt::CallRefs refs;
         IDispatch *disp = nullptr;
         HRESULT qhr;
-        { tt::AppCall app; qhr = unk->QueryInterface(IID_IDispatch_, (void **)&disp); }
+        { tt::AppCall app; qhr = unk->QueryInterface(StackGuid(IID_IDispatch_), (void **)&disp); }
         if (qhr < 0 || !disp) return DISP_E_MEMBERNOTFOUND;
         refs.hold(disp, release_com_safe);
         HRESULT hr = DISP_E_MEMBERNOTFOUND;
         if (probe_com_vtable(disp, 7)) {
             static constexpr GUID kNullGuid = {};
             tt::AppCall app;
-            hr = disp->Invoke(memid, kNullGuid, 0, wFlags, pdp, pVarResult, pExcepInfo, puArgErr);
+            hr = disp->Invoke(memid, StackGuid(kNullGuid), 0, wFlags, pdp, pVarResult, pExcepInfo, puArgErr);
         }
         return hr;
     }
@@ -2505,7 +2537,7 @@ class FileTextStreamObj final : public ITextStream_ {
         pthread_mutex_destroy(&mu_);
     }
 
-    bool fill_locked()
+    [[gnu::noinline]] bool fill_locked()
     {
         if (rpos_ < rbuf_.size()) return true;
         if (closed_ || eof_ || h_ == (HANDLE)(LONG_PTR)-1 || !h_) return false;
@@ -2714,22 +2746,22 @@ public:
             return S_OK;
         }
         tt::TryBuf out;
+        union { char16_t u16[512]; char u8[1024]; } chunk;
         if (unicode_) {
-            char16_t chunk[1024];
             size_t cn = 0;
             for (LONG i = 0; i < Characters; i++) {
                 int c = next_char_locked();
                 if (c < 0) break;
-                chunk[cn++] = (char16_t)c;
-                if (cn == 1024) {
-                    if (!out.append(chunk, cn * sizeof(char16_t))) {
+                chunk.u16[cn++] = (char16_t)c;
+                if (cn == 512) {
+                    if (!out.append(chunk.u16, cn * sizeof(char16_t))) {
                         pthread_mutex_unlock(&mu_);
                         return E_OUTOFMEMORY;
                     }
                     cn = 0;
                 }
             }
-            if (cn > 0 && !out.append(chunk, cn * sizeof(char16_t))) {
+            if (cn > 0 && !out.append(chunk.u16, cn * sizeof(char16_t))) {
                 pthread_mutex_unlock(&mu_);
                 return E_OUTOFMEMORY;
             }
@@ -2741,21 +2773,20 @@ public:
             if (!*Text) return E_OUTOFMEMORY;
             return ((LONG)chars < Characters) ? S_FALSE : S_OK;
         } else {
-            char chunk[2048];
             size_t cn = 0;
             for (LONG i = 0; i < Characters; i++) {
                 int c = next_char_locked();
                 if (c < 0) break;
-                chunk[cn++] = (char)c;
-                if (cn == 2048) {
-                    if (!out.append(chunk, cn)) {
+                chunk.u8[cn++] = (char)c;
+                if (cn == 1024) {
+                    if (!out.append(chunk.u8, cn)) {
                         pthread_mutex_unlock(&mu_);
                         return E_OUTOFMEMORY;
                     }
                     cn = 0;
                 }
             }
-            if (cn > 0 && !out.append(chunk, cn)) {
+            if (cn > 0 && !out.append(chunk.u8, cn)) {
                 pthread_mutex_unlock(&mu_);
                 return E_OUTOFMEMORY;
             }
@@ -2775,23 +2806,23 @@ public:
         if (closed_) { pthread_mutex_unlock(&mu_); return CTL_E_VAR_NOT_SET_; }
         if (peek_char_locked() < 0) { pthread_mutex_unlock(&mu_); return CTL_E_ENDOFFILE_; }
         tt::TryBuf out;
+        union { char16_t u16[512]; char u8[1024]; } chunk;
         if (unicode_) {
-            char16_t chunk[1024];
             size_t cn = 0;
             for (;;) {
                 int c = next_char_locked();
                 if (c < 0 || c == '\n') break;
                 if (c == '\r' && peek_char_locked() == '\n') { next_char_locked(); break; }
-                chunk[cn++] = (char16_t)c;
-                if (cn == 1024) {
-                    if (!out.append(chunk, cn * sizeof(char16_t))) {
+                chunk.u16[cn++] = (char16_t)c;
+                if (cn == 512) {
+                    if (!out.append(chunk.u16, cn * sizeof(char16_t))) {
                         pthread_mutex_unlock(&mu_);
                         return E_OUTOFMEMORY;
                     }
                     cn = 0;
                 }
             }
-            if (cn > 0 && !out.append(chunk, cn * sizeof(char16_t))) {
+            if (cn > 0 && !out.append(chunk.u16, cn * sizeof(char16_t))) {
                 pthread_mutex_unlock(&mu_);
                 return E_OUTOFMEMORY;
             }
@@ -2801,22 +2832,21 @@ public:
             *Text = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(out.data()), (UINT)chars);
             return *Text ? S_OK : E_OUTOFMEMORY;
         } else {
-            char chunk[2048];
             size_t cn = 0;
             for (;;) {
                 int c = next_char_locked();
                 if (c < 0 || c == '\n') break;
                 if (c == '\r' && peek_char_locked() == '\n') { next_char_locked(); break; }
-                chunk[cn++] = (char)c;
-                if (cn == 2048) {
-                    if (!out.append(chunk, cn)) {
+                chunk.u8[cn++] = (char)c;
+                if (cn == 1024) {
+                    if (!out.append(chunk.u8, cn)) {
                         pthread_mutex_unlock(&mu_);
                         return E_OUTOFMEMORY;
                     }
                     cn = 0;
                 }
             }
-            if (cn > 0 && !out.append(chunk, cn)) {
+            if (cn > 0 && !out.append(chunk.u8, cn)) {
                 pthread_mutex_unlock(&mu_);
                 return E_OUTOFMEMORY;
             }
@@ -2833,21 +2863,21 @@ public:
         if (mode_ != 1) { pthread_mutex_unlock(&mu_); return CTL_E_BADFILEMODE_; }
         if (closed_) { pthread_mutex_unlock(&mu_); return CTL_E_VAR_NOT_SET_; }
         tt::TryBuf out;
+        union { char16_t u16[512]; char u8[1024]; } chunk;
         if (unicode_) {
-            char16_t chunk[1024];
             size_t cn = 0;
             int c;
             while ((c = next_char_locked()) >= 0) {
-                chunk[cn++] = (char16_t)c;
-                if (cn == 1024) {
-                    if (!out.append(chunk, cn * sizeof(char16_t))) {
+                chunk.u16[cn++] = (char16_t)c;
+                if (cn == 512) {
+                    if (!out.append(chunk.u16, cn * sizeof(char16_t))) {
                         pthread_mutex_unlock(&mu_);
                         return E_OUTOFMEMORY;
                     }
                     cn = 0;
                 }
             }
-            if (cn > 0 && !out.append(chunk, cn * sizeof(char16_t))) {
+            if (cn > 0 && !out.append(chunk.u16, cn * sizeof(char16_t))) {
                 pthread_mutex_unlock(&mu_);
                 return E_OUTOFMEMORY;
             }
@@ -2858,20 +2888,19 @@ public:
             *Text = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(out.data()), (UINT)chars);
             return *Text ? S_FALSE : E_OUTOFMEMORY;
         } else {
-            char chunk[2048];
             size_t cn = 0;
             int c;
             while ((c = next_char_locked()) >= 0) {
-                chunk[cn++] = (char)c;
-                if (cn == 2048) {
-                    if (!out.append(chunk, cn)) {
+                chunk.u8[cn++] = (char)c;
+                if (cn == 1024) {
+                    if (!out.append(chunk.u8, cn)) {
                         pthread_mutex_unlock(&mu_);
                         return E_OUTOFMEMORY;
                     }
                     cn = 0;
                 }
             }
-            if (cn > 0 && !out.append(chunk, cn)) {
+            if (cn > 0 && !out.append(chunk.u8, cn)) {
                 pthread_mutex_unlock(&mu_);
                 return E_OUTOFMEMORY;
             }
@@ -8261,14 +8290,14 @@ public:
         tt::CallRefs refs;
         IDispatch *disp = nullptr;
         HRESULT qhr;
-        { tt::AppCall app; qhr = unk->QueryInterface(IID_IDispatch_, (void **)&disp); }
+        { tt::AppCall app; qhr = unk->QueryInterface(StackGuid(IID_IDispatch_), (void **)&disp); }
         if (qhr < 0 || !disp) return DISP_E_MEMBERNOTFOUND;
         refs.hold(disp, release_com_safe);
         HRESULT hr = DISP_E_MEMBERNOTFOUND;
         if (probe_com_vtable(disp, 7)) {
             static constexpr GUID kNullGuid = {};
             tt::AppCall app;
-            hr = disp->Invoke(memid, kNullGuid, 0, wFlags, pdp, pVarResult, pExcepInfo, puArgErr);
+            hr = disp->Invoke(memid, StackGuid(kNullGuid), 0, wFlags, pdp, pVarResult, pExcepInfo, puArgErr);
         }
         return hr;
     }
@@ -8564,14 +8593,14 @@ public:
         tt::CallRefs refs;
         IDispatch *disp = nullptr;
         HRESULT qhr;
-        { tt::AppCall app; qhr = unk->QueryInterface(IID_IDispatch_, (void **)&disp); }
+        { tt::AppCall app; qhr = unk->QueryInterface(StackGuid(IID_IDispatch_), (void **)&disp); }
         if (qhr < 0 || !disp) return DISP_E_MEMBERNOTFOUND;
         refs.hold(disp, release_com_safe);
         HRESULT hr = DISP_E_MEMBERNOTFOUND;
         if (probe_com_vtable(disp, 7)) {
             static constexpr GUID kNullGuid = {};
             tt::AppCall app;
-            hr = disp->Invoke(memid, kNullGuid, 0, wFlags, pdp, pVarResult, pExcepInfo, puArgErr);
+            hr = disp->Invoke(memid, StackGuid(kNullGuid), 0, wFlags, pdp, pVarResult, pExcepInfo, puArgErr);
         }
         return hr;
     }
@@ -12397,7 +12426,7 @@ static HRESULT script_create_activex_object(const std::shared_ptr<ScriptRuntimeS
             refs.hold(sp, release_com_safe);
             IInternetHostSecurityManager_ *sm = nullptr;
             HRESULT qhr;
-            { tt::AppCall app; qhr = sp->QueryService(IID_IInternetHostSecurityManager_, IID_IInternetHostSecurityManager_, (void **)&sm); }
+            { tt::AppCall app; qhr = sp->QueryService(StackGuid(IID_IInternetHostSecurityManager_), StackGuid(IID_IInternetHostSecurityManager_), (void **)&sm); }
             refs.undo(sp);
             if (FAILED(qhr) || !sm || !probe_com_vtable(sm, 6)) {
                 guest_release(sm);
@@ -12443,7 +12472,7 @@ static HRESULT script_create_activex_object(const std::shared_ptr<ScriptRuntimeS
         HRESULT qhr = E_FAIL;
         if (sm_p && probe_com_vtable(sm_p, 6)) {
             tt::AppCall app;
-            qhr = sm_p->QueryCustomPolicy(GUID_CUSTOM_CONFIRMOBJECTSAFETY_,
+            qhr = sm_p->QueryCustomPolicy(StackGuid(GUID_CUSTOM_CONFIRMOBJECTSAFETY_),
                 &pbuf, &psize, reinterpret_cast<BYTE *>(&cs), sizeof(cs), 0);
         }
         DWORD cpol = 3 /* URLPOLICY_DISALLOW */;
@@ -12899,15 +12928,15 @@ static std::u16string script_to_string(const VARIANT &v, bool vbs, int depth = 0
         if (std::isinf(d)) return std::signbit(d) ? u"-Infinity" : u"Infinity";
         if (d == 0.0) return u"0";
         if (fabs(d) < 1e15 && floor(d) == d) {
-            char buf[64]; snprintf(buf, sizeof buf, "%.0f", d);
+            char buf[64]; sc_c_snprintf(buf, sizeof buf, "%.0f", d);
             return tt_ascii_to_u16(buf);
         }
-        char buf[64]; snprintf(buf, sizeof buf, "%.15g", d);
+        char buf[64]; sc_c_snprintf(buf, sizeof buf, "%.15g", d);
         return tt_ascii_to_u16(buf);
     }
     case VT_CY: {
         double d = (double)v.cyVal.int64 / 10000.0;
-        char buf[64]; snprintf(buf, sizeof buf, "%.15g", d);
+        char buf[64]; sc_c_snprintf(buf, sizeof buf, "%.15g", d);
         return tt_ascii_to_u16(buf);
     }
     case VT_DATE: {
@@ -12982,7 +13011,7 @@ static bool script_to_number(const VARIANT &v, double *out, bool vbs, int depth)
             }
         }
         char *end = nullptr;
-        double d = strtod(s.c_str(), &end);
+        double d = sc_c_strtod(s.c_str(), &end);
         if (end && *end == 0 && end != s.c_str()) { *out = d; return true; }
         *out = NAN;
         return !vbs;
@@ -13416,7 +13445,7 @@ static bool script_parse_number(const std::u16string &t, VARIANT *out, bool is_v
     if (s[0] == '+' || s[0] == '-') return false; /* handled by unary +/- */
     char *end = nullptr;
     if (s.find_first_of(".eE") != std::string::npos) {
-        double d = strtod(s.c_str(), &end);
+        double d = sc_c_strtod(s.c_str(), &end);
         if (end && *end == 0 && end != s.c_str()) {
             out->vt = VT_R8;
             out->dblVal = d;
@@ -14432,7 +14461,7 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
         if (s.rfind("Infinity", 0) == 0 || s.rfind("+Infinity", 0) == 0) { script_set_number(out, INFINITY); return S_OK; }
         if (s.rfind("-Infinity", 0) == 0) { script_set_number(out, -INFINITY); return S_OK; }
         char *end = nullptr;
-        double d = strtod(s.c_str(), &end);
+        double d = sc_c_strtod(s.c_str(), &end);
         script_set_number(out, (end && end != s.c_str()) ? d : NAN);
         return S_OK;
     }
@@ -15834,7 +15863,7 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
             /* JS rounds half away from zero and formats up to 17 significant digits then zero-pads */
             double ad = fabs(d);
             bool neg = (d < 0.0);
-            char sig[64]; snprintf(sig, sizeof sig, dig < 15 ? "%.15e" : "%.16e", ad);
+            char sig[64]; sc_c_snprintf(sig, sizeof sig, dig < 15 ? "%.15e" : "%.16e", ad);
             int exp10 = 0;
             std::string digs;
             {
@@ -15895,7 +15924,7 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
             if (!std::isfinite(d)) { VARIANT nv; script_set_number(&nv, d); out->vt = VT_BSTR; out->bstrVal = alloc_bstr(script_to_string(nv, false)); return S_OK; }
             std::string es;
             if (dig < 0) {
-                char buf[128]; snprintf(buf, sizeof buf, "%.15e", d);
+                char buf[128]; sc_c_snprintf(buf, sizeof buf, "%.15e", d);
                 es = buf;
                 size_t ep = es.find('e');
                 if (ep != std::string::npos) {
@@ -15905,7 +15934,7 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
                     es.erase(p, ep - p);
                 }
             } else {
-                char sig[64]; snprintf(sig, sizeof sig, "%.16e", fabs(d));
+                char sig[64]; sc_c_snprintf(sig, sizeof sig, "%.16e", fabs(d));
                 int exp10 = 0;
                 std::string digs;
                 const char *ep = strchr(sig, 'e');
@@ -15940,7 +15969,7 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
                 int p = (int)dv;
                 if (!out) return S_OK;
                 if (!std::isfinite(d)) { VARIANT nv; script_set_number(&nv, d); out->vt = VT_BSTR; out->bstrVal = alloc_bstr(script_to_string(nv, false)); return S_OK; }
-                char buf[128]; snprintf(buf, sizeof buf, "%#.*g", p, d);
+                char buf[128]; sc_c_snprintf(buf, sizeof buf, "%#.*g", p, d);
                 std::string es(buf);
                 if (!es.empty() && es.back() == '.') es.pop_back();
                 strip_exp_zero(es);
@@ -15955,7 +15984,7 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
         if (bid == JSB_NUM_TOLOCALESTR) {
             if (!out) return S_OK;
             if (!std::isfinite(d) || fabs(d) >= 1e21) { VARIANT nv; script_set_number(&nv, d); out->vt = VT_BSTR; out->bstrVal = alloc_bstr(script_to_string(nv, false)); return S_OK; }
-            char buf[128]; snprintf(buf, sizeof buf, "%.2f", d);
+            char buf[128]; sc_c_snprintf(buf, sizeof buf, "%.2f", d);
             std::string raw_s(buf);
             size_t dot = raw_s.find('.');
             size_t start = (!raw_s.empty() && raw_s[0] == '-') ? 1 : 0;
@@ -16711,7 +16740,7 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
                 }
                 if (pos == ns) return (HRESULT)0x800A03EAu;
                 char *ep = nullptr;
-                double d = strtod(num.c_str(), &ep);
+                double d = sc_c_strtod(num.c_str(), &ep);
                 if (!ep || *ep != 0) return (HRESULT)0x800A03EAu;
                 script_set_number(v, d);
                 return S_OK;
@@ -25455,7 +25484,7 @@ static HRESULT js_preprocess_cc(const std::shared_ptr<ScriptRuntimeState> &rt,
                 std::string ns = tt_u16_to_utf8(s.substr(st2, pos - st2));
                 char *ep = nullptr;
                 double d = (ns.size() >= 2 && ns[0] == '0' && (ns[1] == 'x' || ns[1] == 'X'))
-                    ? (double)strtoull(ns.c_str() + 2, &ep, 16) : strtod(ns.c_str(), &ep);
+                    ? (double)strtoull(ns.c_str() + 2, &ep, 16) : sc_c_strtod(ns.c_str(), &ep);
                 v = { false, d };
             } else {
                 err = (HRESULT)0x800A03EAu;
@@ -25468,7 +25497,7 @@ static HRESULT js_preprocess_cc(const std::shared_ptr<ScriptRuntimeState> &rt,
         if (v.is_bool) return v.num != 0.0 ? u"true" : u"false";
         if (std::isnan(v.num)) return u"(0/0)";
         char buf[64];
-        snprintf(buf, sizeof buf, "%.15g", v.num);
+        sc_c_snprintf(buf, sizeof buf, "%.15g", v.num);
         return tt_ascii_to_u16(buf);
     };
 
@@ -27395,7 +27424,7 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
                         std::string ns;
                         for (size_t k = st; k < i; k++) ns.push_back((char)ln[k]);
                         char *ep = nullptr;
-                        double dv = strtod(ns.c_str(), &ep);
+                        double dv = sc_c_strtod(ns.c_str(), &ep);
                         if (!std::isfinite(dv)) return fail(1031, (ULONG)li, (LONG)i);
                     }
                     Tok tk; tk.text = ln.substr(st, i - st); tk.line = (ULONG)li; tk.col = (LONG)st; tk.is_num = true;
@@ -33449,7 +33478,7 @@ public:
         SelfPinS<SAXAttributesObj> self_pin(this);
         ISAXAttributes_ *sa = nullptr;
         HRESULT hr = E_NOINTERFACE;
-        { tt::AppCall app; hr = unk->QueryInterface(IID_ISAXAttributes_, (void **)&sa); }
+        { tt::AppCall app; hr = unk->QueryInterface(StackGuid(IID_ISAXAttributes_), (void **)&sa); }
         if (hr < 0 || !sa) return hr < 0 ? hr : E_INVALIDARG;
         tt::CallRefs refs;
         refs.hold(sa, release_com_safe);
@@ -33510,7 +33539,7 @@ public:
         SelfPinS<SAXAttributesObj> self_pin(this);
         ISAXAttributes_ *sa = nullptr;
         HRESULT hr = E_NOINTERFACE;
-        { tt::AppCall app; hr = unk->QueryInterface(IID_ISAXAttributes_, (void **)&sa); }
+        { tt::AppCall app; hr = unk->QueryInterface(StackGuid(IID_ISAXAttributes_), (void **)&sa); }
         if (hr < 0 || !sa) return hr < 0 ? hr : E_INVALIDARG;
         tt::CallRefs refs;
         refs.hold(sa, release_com_safe);
@@ -34802,26 +34831,28 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
                 }
             }
 
-            SaxParseCtx ctx;
-            ctx.bytes = &bytes;
-            ctx.ch = ch_raw;
-            ctx.eh = eh_p;
-            ctx.lex = sax_lex_p ? static_cast<ISAXLexicalHandler_ *>(sax_lex_p) : nullptr;
-            ctx.loc = loc;
-            ctx.atts = atts_p;
-            ctx.use_ns = use_ns;
-            ctx.ns_pfx = ns_pfx;
-            ctx.prohibit_dtd = prohibit_dtd;
-            ctx.normalize_lb = normalize_lb;
-            ctx.is_v6 = is_v6;
-            ctx.max_depth = max_depth;
+            auto *ctx = new (std::nothrow) SaxParseCtx();
+            if (!ctx) return E_OUTOFMEMORY;
+            refs.hold(ctx, [](void *x) { delete static_cast<SaxParseCtx *>(x); });
+            ctx->bytes = &bytes;
+            ctx->ch = ch_raw;
+            ctx->eh = eh_p;
+            ctx->lex = sax_lex_p ? static_cast<ISAXLexicalHandler_ *>(sax_lex_p) : nullptr;
+            ctx->loc = loc;
+            ctx->atts = atts_p;
+            ctx->use_ns = use_ns;
+            ctx->ns_pfx = ns_pfx;
+            ctx->prohibit_dtd = prohibit_dtd;
+            ctx->normalize_lb = normalize_lb;
+            ctx->is_v6 = is_v6;
+            ctx->max_depth = max_depth;
             if (bytes.size() >= 2 &&
                 (((unsigned char)bytes[0] == 0xFF && (unsigned char)bytes[1] == 0xFE) ||
                  ((unsigned char)bytes[0] == 0xFE && (unsigned char)bytes[1] == 0xFF) ||
                  bytes[0] == '\0' || bytes[1] == '\0')) {
-                ctx.raw_utf8_input = false;
+                ctx->raw_utf8_input = false;
             }
-            ctx.aborted = &aborted_;
+            ctx->aborted = &aborted_;
 
             xmlSAXHandler sax{};
             sax.initialized = XML_SAX2_MAGIC;
@@ -34833,36 +34864,38 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
             sax.processingInstruction = sax_cb_pi;
             sax.comment = sax_cb_comment;
 
-            xmlParserCtxtPtr ctxt = xmlCreatePushParserCtxt(&sax, &ctx, nullptr, 0, "sax.xml");
+            xmlParserCtxtPtr ctxt = xmlCreatePushParserCtxt(&sax, ctx, nullptr, 0, "sax.xml");
             if (!ctxt) return E_OUTOFMEMORY;
             refs.hold(ctxt, [](void *x) { xmlFreeParserCtxt(static_cast<xmlParserCtxtPtr>(x)); });
-            ctx.ctxt = ctxt;
+            ctx->ctxt = ctxt;
             xmlCtxtUseOptions(ctxt, XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING);
             int rc = xmlParseChunk(ctxt, bytes.data(), (int)bytes.size(), 1);
-            ctx.flush_chars();
-            ctx.check_abort();
-            bool ok = (rc == 0 && ctxt->wellFormed && !ctx.err_reported);
-            if (!ctx.err_reported && !ok) {
+            ctx->flush_chars();
+            ctx->check_abort();
+            bool ok = (rc == 0 && ctxt->wellFormed && !ctx->err_reported);
+            if (!ctx->err_reported && !ok) {
                 int32_t el = ctxt->input ? ctxt->input->line : 1;
                 int32_t ec = ctxt->input ? ctxt->input->col : 1;
                 const xmlError *xe = xmlCtxtGetLastError(ctxt);
                 int xerr = xe ? xe->code : (rc ? rc : ctxt->errNo);
                 HRESULT phr_err = (xerr == XML_ERR_TAG_NAME_MISMATCH) ? (HRESULT)0xC00CEE3Bu /* WC_E_ELEMENTMATCH */ : E_FAIL;
                 loc->set_pos(el, ec);
-                ctx.fail_parse(phr_err, kXmlErr);
+                ctx->fail_parse(phr_err, kXmlErr);
                 if (vb_eh_p) tt_p2_web_sax_report_vb_error(vb_eh_p, el, ec, sys_w, kXmlErr, phr_err);
-            } else if (ctx.dtd_rejected && vb_eh_p) {
+            } else if (ctx->dtd_rejected && vb_eh_p) {
                 static const WCHAR kDtd[] = { 'D','T','D',' ','i','s',' ','p','r','o','h','i','b','i','t','e','d',0 };
                 tt_p2_web_sax_report_vb_error(vb_eh_p, 1, 1, sys_w, kDtd, (HRESULT)0xC00CE50Bu);
             }
-            if (ctx.hr == S_OK && !ctx.err_reported && is_v6) {
+            if (ctx->hr == S_OK && !ctx->err_reported && is_v6) {
                 int32_t el = 1, ec = 1;
-                ctx.pos_at(bytes.size(), &el, &ec);
+                ctx->pos_at(bytes.size(), &el, &ec);
                 loc->set_pos(el, ec > 0 ? ec - 1 : 0);
             }
             refs.undo(ctxt);
-            hr = ctx.hr;
-            if (hr == S_OK && !ctx.err_reported && ch_raw) {
+            hr = ctx->hr;
+            bool had_err = ctx->err_reported;
+            refs.undo(ctx);
+            if (hr == S_OK && !had_err && ch_raw) {
                 if (!is_v6) loc->set_pos(0, 0);
                 { tt::AppCall app; hr = ch_raw->endDocument(); }
                 if ((is_v6 ? FAILED(hr) : (hr != S_OK)) && eh_p && probe_com_vtable(eh_p, 6))

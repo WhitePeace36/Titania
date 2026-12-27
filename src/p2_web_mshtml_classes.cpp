@@ -661,6 +661,14 @@ inline std::string u16_to_utf8(const std::u16string &s)
     return tt_u16_to_utf8(s);
 }
 
+/* Stage a GUID on the current stack frame so host .rodata pointers are never passed to guest COM calls. */
+struct StackGuid {
+    GUID g;
+    __attribute__((always_inline)) StackGuid(const GUID &src) : g(src) { asm volatile("" : "+m"(g)); }
+    __attribute__((always_inline)) operator const GUID &() const { return g; }
+    __attribute__((always_inline)) const GUID *ptr() const { return &g; }
+};
+
 inline std::u16string utf8_to_u16(const uint8_t *data, size_t len)
 {
     std::u16string out;
@@ -668,7 +676,7 @@ inline std::u16string utf8_to_u16(const uint8_t *data, size_t len)
     /* Handle UTF-16LE BOM */
     if (len >= 2 && data[0] == 0xFF && data[1] == 0xFE) {
         size_t chars = (len - 2) / 2;
-        out.resize(chars);
+        if (!tt::try_str_reset_resize(out, chars)) return out;
         if (chars) memcpy(out.data(), data + 2, chars * 2);
         return out;
     }
@@ -3313,7 +3321,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                 { tt::AppCall app; ct->Exec(nullptr, 29 /* OLECMDID_SETDOWNLOADSTATE */, 2 /* DONTPROMPTUSER */, &v0, nullptr); }
                 if (!is_js) {
                     static constexpr GUID CGID_MSHTML_l = { 0xDE4BA900, 0x59CA, 0x11CF, { 0x95,0x92,0x44,0x45,0x53,0x54,0x00,0x00 } };
-                    { tt::AppCall app; ct->Exec(&CGID_MSHTML_l, 2315 /* IDM_PARSECOMPLETE */, 0, nullptr, nullptr); }
+                    { tt::AppCall app; ct->Exec(StackGuid(CGID_MSHTML_l).ptr(), 2315 /* IDM_PARSECOMPLETE */, 0, nullptr, nullptr); }
                     size_t iframe_cnt = tt_mshtml::tt_mshtml_dom_count_tag(o_->dom_tree_, u"IFRAME");
                     if (iframe_cnt > 16) iframe_cnt = 16;
                     for (size_t ic = 0; ic <= iframe_cnt; ic++) {
@@ -3335,7 +3343,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                     if (hist_upd) {
                         static constexpr GUID CGID_Explorer_l = { 0x000214D0, 0x0000, 0x0000, { 0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46 } };
                         VARIANT vh{}; tt_VariantInit(&vh); vh.vt = VT_I4; vh.lVal = 0;
-                        { tt::AppCall app; ct->Exec(&CGID_Explorer_l, 38, 0, &vh, nullptr); }
+                        { tt::AppCall app; ct->Exec(StackGuid(CGID_Explorer_l).ptr(), 38, 0, &vh, nullptr); }
                     }
                     if (!edit && !is_ref) {
                         IServiceProvider_m *sp = nullptr;
@@ -4206,7 +4214,7 @@ public:
             UINT arg_err = 0;
             {
                 tt::AppCall app;
-                s.sink->Invoke(dispid, kGuidNull, 0, 1 /* DISPATCH_METHOD */, &dp, &res, &ei, &arg_err);
+                s.sink->Invoke(dispid, StackGuid(kGuidNull), 0, 1 /* DISPATCH_METHOD */, &dp, &res, &ei, &arg_err);
             }
             free_excepinfo_m(ei);
             if (res.vt == VT_BOOL && res.boolVal == VARIANT_FALSE) cancelled = true;
@@ -6513,6 +6521,71 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
         http_cleanup_cache_file();
     }
 
+    [[gnu::noinline]] static void query_http_resp_meta(
+        HANDLE hReq,
+        BOOL (WINAPI *hqinfo)(HANDLE, DWORD, void *, DWORD *, DWORD *),
+        std::u16string &raw_hdrs, std::u16string &mime, DWORD &clen, bool &has_ar)
+    {
+        DWORD rh_sz = 0, idx = 0;
+        hqinfo(hReq, 22 /* RAW_HEADERS_CRLF */, nullptr, &rh_sz, &idx);
+        if (rh_sz > 0) {
+            auto rb = tt::try_make_unique<WCHAR[]>(rh_sz / sizeof(WCHAR) + 2);
+            idx = 0;
+            if (rb && hqinfo(hReq, 22, rb.get(), &rh_sz, &idx))
+                raw_hdrs.assign((const char16_t *)rb.get());
+        }
+        WCHAR ct_buf[256] = {}; DWORD ct_sz = sizeof(ct_buf); idx = 0;
+        if (hqinfo(hReq, 1 /* CONTENT_TYPE */, ct_buf, &ct_sz, &idx) && ct_buf[0]) {
+            mime.assign((const char16_t *)ct_buf);
+            size_t sc = mime.find(u';');
+            if (sc != std::u16string::npos) mime.resize(sc);
+            while (!mime.empty() && (mime.back() == u' ' || mime.back() == u'\t')) mime.pop_back();
+        }
+        if (mime.empty()) mime = u"text/html";
+        clen = 0; DWORD cl_sz = sizeof(clen); idx = 0;
+        if (!hqinfo(hReq, 5 /* CONTENT_LENGTH */ | 0x20000000u, &clen, &cl_sz, &idx)) clen = 0;
+        WCHAR ar_buf[64] = {}; DWORD ar_sz = sizeof(ar_buf); idx = 0;
+        has_ar = hqinfo(hReq, 42 /* ACCEPT_RANGES */, ar_buf, &ar_sz, &idx) != FALSE;
+    }
+
+    [[gnu::noinline]] static void open_http_cache_file(
+        const tt::TryBuf &first_chunk, bool eof_now, tt::CallRefs &refs,
+        BOOL (WINAPI *wf)(HANDLE, const void *, DWORD, DWORD *, void *),
+        BOOL (WINAPI *ch)(HANDLE),
+        std::u16string &cache_path, HANDLE &cache_hf)
+    {
+        auto gtp = lookup_api<DWORD (WINAPI *)(DWORD, WCHAR *)>("kernel32", "GetTempPathW");
+        auto gtf = lookup_api<UINT (WINAPI *)(const WCHAR *, const WCHAR *, UINT, WCHAR *)>("kernel32", "GetTempFileNameW");
+        auto cf  = lookup_api<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
+        auto df  = lookup_api<BOOL (WINAPI *)(const WCHAR *)>("kernel32", "DeleteFileW");
+        if (!gtp || !gtf || !cf || !wf || !ch) return;
+        WCHAR tdir[260] = {}, tfile[260] = {};
+        static const WCHAR kPfx[] = { 'u','r','l',0 };
+        if (!gtp(260, tdir) || !gtf(tdir, kPfx, 0, tfile)) return;
+        HANDLE hf = cf(tfile, 0x40000000u /* GENERIC_WRITE */, 3 /* FILE_SHARE_READ|WRITE */,
+                       nullptr, 2 /* CREATE_ALWAYS */, 0x80, nullptr);
+        if (hf != INVALID_HANDLE_VALUE) {
+            for (size_t off = 0; off < first_chunk.size(); ) {
+                DWORD part = (DWORD)((first_chunk.size() - off) > 0x7FFFFFFFu ? 0x7FFFFFFFu : (first_chunk.size() - off));
+                DWORD wr = 0;
+                if (!wf(hf, first_chunk.data() + off, part, &wr, nullptr) || wr == 0) break;
+                off += wr;
+            }
+            cache_path.assign((const char16_t *)tfile);
+            cache_hf = hf;
+            refs.hold(cache_hf, [](void *x) {
+                if (auto cfn = lookup_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle"))
+                    cfn(static_cast<HANDLE>(x));
+            });
+            if (eof_now) {
+                refs.undo(cache_hf);
+                cache_hf = INVALID_HANDLE_VALUE;
+            }
+        } else if (df) {
+            df(tfile);
+        }
+    }
+
     void http_worker_main(bool sync_mode)
     {
         auto iopen   = lookup_api<HANDLE (WINAPI *)(const WCHAR *, DWORD, const WCHAR *, const WCHAR *, DWORD)>("wininet", "InternetOpenW");
@@ -6760,41 +6833,22 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
 
             /* Final response headers */
             std::u16string raw_hdrs, mime;
-            DWORD rh_sz = 0; idx = 0;
-            hqinfo(hReq, 22 /* RAW_HEADERS_CRLF */, nullptr, &rh_sz, &idx);
-            if (rh_sz > 0) {
-                auto rb = tt::try_make_unique<WCHAR[]>(rh_sz / sizeof(WCHAR) + 2);
-                idx = 0;
-                if (rb && hqinfo(hReq, 22, rb.get(), &rh_sz, &idx))
-                    raw_hdrs.assign((const char16_t *)rb.get());
-            }
-            WCHAR ct_buf[256] = {}; DWORD ct_sz = sizeof(ct_buf); idx = 0;
-            if (hqinfo(hReq, 1 /* CONTENT_TYPE */, ct_buf, &ct_sz, &idx) && ct_buf[0]) {
-                mime.assign((const char16_t *)ct_buf);
-                size_t sc = mime.find(u';');
-                if (sc != std::u16string::npos) mime.resize(sc);
-                while (!mime.empty() && (mime.back() == u' ' || mime.back() == u'\t')) mime.pop_back();
-            }
-            if (mime.empty()) mime = u"text/html";
-
-            DWORD clen = 0, cl_sz = sizeof(clen); idx = 0;
-            if (!hqinfo(hReq, 5 /* CONTENT_LENGTH */ | 0x20000000u, &clen, &cl_sz, &idx)) clen = 0;
-
-            WCHAR ar_buf[64] = {}; DWORD ar_sz = sizeof(ar_buf); idx = 0;
-            bool has_ar = hqinfo(hReq, 42 /* ACCEPT_RANGES */, ar_buf, &ar_sz, &idx) != FALSE;
+            DWORD clen = 0;
+            bool has_ar = false;
+            query_http_resp_meta(hReq, hqinfo, raw_hdrs, mime, clen, has_ar);
 
             /* Read first chunk (up to 2048 bytes async so large bodies stream; full body when sync) */
             tt::TryBuf first_chunk;
             bool eof_now = false;
+            uint8_t io_tmp[1024];
             size_t chunk_cap = sync_mode ? SIZE_MAX : 2048u;
             while (first_chunk.size() < chunk_cap && !is_aborted()) {
-                uint8_t tmp[2048];
                 size_t rem = chunk_cap - first_chunk.size();
-                DWORD want = (DWORD)(rem < sizeof(tmp) ? rem : sizeof(tmp));
+                DWORD want = (DWORD)(rem < sizeof(io_tmp) ? rem : sizeof(io_tmp));
                 DWORD got = 0;
-                if (!iread(hReq, tmp, want, &got)) { eof_now = true; break; }
+                if (!iread(hReq, io_tmp, want, &got)) { eof_now = true; break; }
                 if (got == 0) { eof_now = true; break; }
-                if (!first_chunk.append(tmp, got)) {
+                if (!first_chunk.append(io_tmp, got)) {
                     drop_active_hh();
                     emit_error(E_OUTOFMEMORY, 0, u"");
                     return;
@@ -6816,37 +6870,8 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
                 }
             };
 
-            if (bindf & BINDF_NEEDFILE_m) {
-                auto gtp = lookup_api<DWORD (WINAPI *)(DWORD, WCHAR *)>("kernel32", "GetTempPathW");
-                auto gtf = lookup_api<UINT (WINAPI *)(const WCHAR *, const WCHAR *, UINT, WCHAR *)>("kernel32", "GetTempFileNameW");
-                auto cf  = lookup_api<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
-                auto df  = lookup_api<BOOL (WINAPI *)(const WCHAR *)>("kernel32", "DeleteFileW");
-                if (gtp && gtf && cf && wf && ch) {
-                    WCHAR tdir[260] = {}, tfile[260] = {};
-                    static const WCHAR kPfx[] = { 'u','r','l',0 };
-                    if (gtp(260, tdir) && gtf(tdir, kPfx, 0, tfile)) {
-                        HANDLE hf = cf(tfile, 0x40000000u /* GENERIC_WRITE */, 3 /* FILE_SHARE_READ|WRITE */,
-                                       nullptr, 2 /* CREATE_ALWAYS */, 0x80, nullptr);
-                        if (hf != INVALID_HANDLE_VALUE) {
-                            for (size_t off = 0; off < first_chunk.size(); ) {
-                                DWORD part = (DWORD)((first_chunk.size() - off) > 0x7FFFFFFFu ? 0x7FFFFFFFu : (first_chunk.size() - off));
-                                DWORD wr = 0;
-                                if (!wf(hf, first_chunk.data() + off, part, &wr, nullptr) || wr == 0) break;
-                                off += wr;
-                            }
-                            cache_path.assign((const char16_t *)tfile);
-                            cache_hf = hf;
-                            refs.hold(cache_hf, [](void *x) {
-                                if (auto cfn = lookup_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle"))
-                                    cfn(static_cast<HANDLE>(x));
-                            });
-                            if (eof_now) close_cache_file();
-                        } else if (df) {
-                            df(tfile);
-                        }
-                    }
-                }
-            }
+            if (bindf & BINDF_NEEDFILE_m)
+                open_http_cache_file(first_chunk, eof_now, refs, wf, ch, cache_path, cache_hf);
 
             bool empty_now = (first_chunk.size() == 0) && eof_now;
             pthread_mutex_lock(&mu_);
@@ -6902,12 +6927,11 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
 
                 tt::TryBuf more;
                 while (more.size() < 16384 && !is_aborted()) {
-                    uint8_t tmp[2048];
-                    DWORD want = (DWORD)std::min<size_t>(sizeof(tmp), 16384 - more.size());
+                    DWORD want = (DWORD)std::min<size_t>(sizeof(io_tmp), 16384 - more.size());
                     DWORD got = 0;
-                    if (!iread(hReq, tmp, want, &got)) { eof_now = true; break; }
+                    if (!iread(hReq, io_tmp, want, &got)) { eof_now = true; break; }
                     if (got == 0) { eof_now = true; break; }
-                    if (!more.append(tmp, got)) { eof_now = true; break; }
+                    if (!more.append(io_tmp, got)) { eof_now = true; break; }
                 }
                 if (is_aborted()) break;
                 if (cache_hf != INVALID_HANDLE_VALUE && more.size() > 0 && wf) {
@@ -7660,7 +7684,7 @@ public:
                         if (tt_probe_com_slots(mon, {9})) {
                             IStream_m *stm = nullptr;
                             HRESULT bhr = E_FAIL;
-                            { tt::AppCall ac; bhr = mon->BindToStorage(bctx, nullptr, IID_IStream_m, (void **)&stm); }
+                            { tt::AppCall ac; bhr = mon->BindToStorage(bctx, nullptr, StackGuid(IID_IStream_m), (void **)&stm); }
                             if (!err_hr(bhr) && stm) {
                                 tt::UnwindUndo stm_u(stm, [](void *x) { tt::com_release_safe(static_cast<IStream_m *>(x)); });
                                 if (tt_probe_com_slots(stm, {3})) {

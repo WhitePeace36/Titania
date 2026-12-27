@@ -1972,7 +1972,7 @@ static WINAPI HRESULT tt_InternalCoRegisterSurrogatedObject(tt::IUnknown *pObjec
 
     tt::IUnknown *id = nullptr;
     HRESULT qhr;
-    { tt::AppCall app; qhr = pObject->QueryInterface(IID_IUnknown, (void **)&id); }
+    { GUID g = IID_IUnknown; asm volatile("" : "+m"(g)); tt::AppCall app; qhr = pObject->QueryInterface(g, (void **)&id); }
     if (qhr < 0 || !probe_com_obj(id, 3)) {
         { tt::AppCall app; pObject->AddRef(); }
         id = pObject;
@@ -2234,8 +2234,10 @@ static WINAPI HRESULT tt_InternalCStdIdentityGetIProxyManager(tt::IUnknown *pStd
     typedef HRESULT (WINAPI *qi_fn_t)(tt::IUnknown *, const GUID &, void **);
     auto fn = (qi_fn_t)foreign_com_slot(pStdId, 0);
     if (!fn) return E_INVALIDARG;
+    GUID g = IID_IMarshal_;
+    asm volatile("" : "+m"(g));
     tt::AppCall app;
-    return fn(pStdId, IID_IMarshal_, ppProxyMgr);
+    return fn(pStdId, g, ppProxyMgr);
 }
 
 static WINAPI HRESULT tt_InternalCStdIdentityGetInternalUnk(tt::IUnknown *pStdId, tt::IUnknown **ppUnk)
@@ -2251,8 +2253,10 @@ static WINAPI HRESULT tt_InternalCStdIdentityGetInternalUnk(tt::IUnknown *pStdId
     typedef HRESULT (WINAPI *qi_fn_t)(tt::IUnknown *, const GUID &, void **);
     auto fn = (qi_fn_t)foreign_com_slot(pStdId, 0);
     if (!fn) return E_INVALIDARG;
+    GUID g = IID_IUnknown;
+    asm volatile("" : "+m"(g));
     tt::AppCall app;
-    return fn(pStdId, IID_IUnknown, (void **)ppUnk);
+    return fn(pStdId, g, (void **)ppUnk);
 }
 
 static WINAPI HRESULT tt_InternalCStdIdentityUpdateFlags(tt::IUnknown *pStdId, DWORD dwFlags)

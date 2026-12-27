@@ -269,7 +269,7 @@ static bool read_guest_wstr(const WCHAR *s, int len_chars, std::u16string &out)
         size_t bytes = 0;
         if (!tt::checked_mul(len, sizeof(WCHAR), &bytes)) return false;
         if (len) {
-            out.resize(len);
+            if (!tt::try_str_reset_resize(out, len)) return false;
             if (!tt_peek_copy(&out[0], s, bytes)) { out.clear(); return false; }
         }
         return true;
@@ -278,7 +278,7 @@ static bool read_guest_wstr(const WCHAR *s, int len_chars, std::u16string &out)
     size_t n = static_cast<size_t>(len_chars);
     size_t bytes = 0;
     if (!tt::checked_mul(n, sizeof(WCHAR), &bytes) || !tt_mem_readable(s, bytes)) return false;
-    out.resize(n);
+    if (!tt::try_str_reset_resize(out, n)) return false;
     if (!tt_peek_copy(&out[0], s, bytes)) { out.clear(); return false; }
     /* Trim at embedded NUL if any */
     size_t nul = out.find(u'\0');
@@ -294,7 +294,7 @@ static bool read_guest_astr(const char *s, int len_bytes, std::string &out)
         size_t len = 0;
         if (!tt_peek_len(s, &len)) return false;
         if (len) {
-            out.resize(len);
+            if (!tt::try_str_reset_resize(out, len)) return false;
             if (!tt_peek_copy(&out[0], s, len)) { out.clear(); return false; }
         }
         return true;
@@ -302,7 +302,7 @@ static bool read_guest_astr(const char *s, int len_bytes, std::string &out)
     if (len_bytes == 0) return true;
     size_t n = static_cast<size_t>(len_bytes);
     if (!tt_mem_readable(s, n)) return false;
-    out.resize(n);
+    if (!tt::try_str_reset_resize(out, n)) return false;
     if (!tt_peek_copy(&out[0], s, n)) { out.clear(); return false; }
     size_t nul = out.find('\0');
     if (nul != std::string::npos) out.resize(nul);
@@ -320,7 +320,8 @@ static bool read_guest_multi_wstr(const WCHAR *s, std::vector<std::u16string> &o
         if (n == 0) return true;
         size_t bytes = 0;
         if (!tt::checked_mul(n, sizeof(WCHAR), &bytes)) return false;
-        std::u16string item(n, u'\0');
+        std::u16string item;
+        if (!tt::try_str_reset_resize(item, n)) return false;
         if (!tt_peek_copy(&item[0], p, bytes)) return false;
         out.push_back(std::move(item));
         p += n + 1;
@@ -336,7 +337,8 @@ static bool read_guest_multi_astr(const char *s, std::vector<std::u16string> &ou
         size_t n = 0;
         if (!tt_peek_len(p, &n)) return false;
         if (n == 0) return true;
-        std::string item(n, '\0');
+        std::string item;
+        if (!tt::try_str_reset_resize(item, n)) return false;
         if (!tt_peek_copy(&item[0], p, n)) return false;
         tt::A16 w(item.c_str(), static_cast<int>(n));
         if (w.c_str()) out.emplace_back(reinterpret_cast<const char16_t *>(w.c_str()));

@@ -52,6 +52,13 @@
  * devirtualize calls to __cxa_pure_virtual. */
 namespace tt_atl_com {
 
+struct StackGuid {
+    GUID g;
+    __attribute__((always_inline)) StackGuid(const GUID &src) : g(src) { asm volatile("" : "+m"(g)); }
+    __attribute__((always_inline)) operator const GUID &() const { return g; }
+    __attribute__((always_inline)) const GUID *ptr() const { return &g; }
+};
+
 struct IConnectionPoint_ : tt::IUnknown {
     virtual HRESULT WINAPI GetConnectionInterface(GUID *pIID) = 0;
     virtual HRESULT WINAPI GetConnectionPointContainer(void **ppCPC) = 0;
@@ -998,7 +1005,7 @@ public:
         if (!hWnd) return S_FALSE;
         IOleObject_ *ole = nullptr;
         HRESULT qhr = E_NOINTERFACE;
-        if (tt_probe_com_iface(pUnkControl, 3, true)) { tt::AppCall app; qhr = pUnkControl->QueryInterface(IID_IOleObject_, (void **)&ole); }
+        if (tt_probe_com_iface(pUnkControl, 3, true)) { tt::AppCall app; qhr = pUnkControl->QueryInterface(StackGuid(IID_IOleObject_), (void **)&ole); }
         if (qhr == S_OK && ole) {
             tt::UnwindUndo ole_u(ole, [](void *x) { tt::com_release_safe(static_cast<IOleObject_ *>(x)); });
             if (tt_probe_com_iface(ole, 4, true)) { tt::AppCall app; ole->SetClientSite(static_cast<IOleClientSite_ *>(&client_site_)); }
@@ -1032,7 +1039,7 @@ public:
         /* the control replaced on this window lets go of its site, as at WM_NCDESTROY (H2) */
         if (old_ctrl && old_ctrl->ptr != pUnkControl && tt_probe_com_iface(old_ctrl->ptr, 3, true)) {
             IOleObject_ *old_ole = nullptr;
-            { tt::AppCall app; qhr = old_ctrl->ptr->QueryInterface(IID_IOleObject_, (void **)&old_ole); }
+            { tt::AppCall app; qhr = old_ctrl->ptr->QueryInterface(StackGuid(IID_IOleObject_), (void **)&old_ole); }
             if (qhr == S_OK && old_ole) {
                 tt::UnwindUndo oole_u(old_ole, [](void *x) { tt::com_release_safe(static_cast<IOleObject_ *>(x)); });
                 if (tt_probe_com_iface(old_ole, 4, true)) { tt::AppCall app; old_ole->SetClientSite(nullptr); }
@@ -1208,7 +1215,7 @@ static WINAPI LRESULT atl_ax_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (ctrl && tt_probe_com_iface(ctrl->ptr, 3, true)) {
             IOleObject_ *ole = nullptr;
             HRESULT qhr;
-            { tt::AppCall app; qhr = ctrl->ptr->QueryInterface(IID_IOleObject_, (void **)&ole); }
+            { tt::AppCall app; qhr = ctrl->ptr->QueryInterface(StackGuid(IID_IOleObject_), (void **)&ole); }
             if (qhr == S_OK && ole) {
                 tt::UnwindUndo ole_u(ole, [](void *x) { tt::com_release_safe(static_cast<IOleObject_ *>(x)); });
                 if (tt_probe_com_iface(ole, 4, true)) { tt::AppCall app; ole->SetClientSite(nullptr); }
@@ -1259,7 +1266,7 @@ static WINAPI HRESULT tt_AtlAdvise(tt::IUnknown *pUnkCP, tt::IUnknown *pUnk, con
     GUID target_iid = *iid;
     IConnectionPointContainer_ *cpc = nullptr;
     HRESULT hr;
-    { tt::AppCall app; hr = pUnkCP->QueryInterface(IID_IConnectionPointContainer_, (void **)&cpc); }
+    { tt::AppCall app; hr = pUnkCP->QueryInterface(StackGuid(IID_IConnectionPointContainer_), (void **)&cpc); }
     if (hr < 0 || !cpc) return hr < 0 ? hr : E_NOINTERFACE;
     tt::CallRefs refs;
     refs.hold(cpc, [](void *p) { tt::com_release_safe((IConnectionPointContainer_ *)p); });
@@ -1280,7 +1287,7 @@ static WINAPI HRESULT tt_AtlUnadvise(tt::IUnknown *pUnkCP, const GUID *iid, DWOR
     GUID target_iid = *iid;
     IConnectionPointContainer_ *cpc = nullptr;
     HRESULT hr;
-    { tt::AppCall app; hr = pUnkCP->QueryInterface(IID_IConnectionPointContainer_, (void **)&cpc); }
+    { tt::AppCall app; hr = pUnkCP->QueryInterface(StackGuid(IID_IConnectionPointContainer_), (void **)&cpc); }
     if (hr < 0 || !cpc) return hr < 0 ? hr : E_NOINTERFACE;
     tt::CallRefs refs;
     refs.hold(cpc, [](void *p) { tt::com_release_safe((IConnectionPointContainer_ *)p); });
@@ -1607,7 +1614,7 @@ static WINAPI HRESULT tt_AtlGetObjectSourceInterface(tt::IUnknown *punkObj, GUID
     if (!tt_probe_com_iface(punkObj, 3, true)) return E_INVALIDARG;
     IProvideClassInfo2_ *pci2 = nullptr;
     HRESULT hr;
-    { tt::AppCall app; hr = punkObj->QueryInterface(IID_IProvideClassInfo2_, (void **)&pci2); }
+    { tt::AppCall app; hr = punkObj->QueryInterface(StackGuid(IID_IProvideClassInfo2_), (void **)&pci2); }
     if (hr == S_OK && pci2) {
         tt::CallRefs refs;
         refs.hold(pci2, [](void *p) { tt::com_release_safe((IProvideClassInfo2_ *)p); });
@@ -1992,7 +1999,7 @@ static WINAPI HRESULT tt_AtlModuleGetClassObject(ATL_MODULEW_ *pM, const GUID *r
                 (void)tt_peek_copy(&cur_cf, &e->pCF, sizeof(cur_cf));
                 if (!cur_cf) {
                     tt::AppCall app;
-                    hr = get_co((void *)e->pfnCreateInstance, &IID_IUnknown, (void **)&e->pCF);
+                    hr = get_co((void *)e->pfnCreateInstance, StackGuid(IID_IUnknown).ptr(), (void **)&e->pCF);
                 }
                 if (!tt_peek_copy(&cf, &e->pCF, sizeof(cf))) cf = nullptr;
                 if (cf && tt::com_addref_safe(cf)) {
@@ -2028,7 +2035,7 @@ static WINAPI HRESULT tt_AtlModuleRegisterClassObjects(ATL_MODULEW_ *pM, DWORD d
         tt::CallRefs refs;
         tt::IUnknown *unk = nullptr;
         HRESULT hr;
-        { tt::AppCall app; hr = get_co((void *)e->pfnCreateInstance, &IID_IUnknown, (void **)&unk); }
+        { tt::AppCall app; hr = get_co((void *)e->pfnCreateInstance, StackGuid(IID_IUnknown).ptr(), (void **)&unk); }
         if (unk) refs.hold(unk, [](void *p) { tt::com_release_safe((tt::IUnknown *)p); });
         if (hr < 0) return hr;
         if (crco) hr = crco(e->pclsid, unk, dwClsContext, dwFlags, &e->dwRegister);

@@ -17437,3 +17437,17 @@ src/ntdll_proc_rtl.cpp               ^test_h21_s1_stack_1440\b
 src/nls.cpp                          ^test_h21_s1_stack_1440\b
 src/process.cpp                      ^test_h21_s1_stack_1440\b
 tests/test_h21_s1_stack_1440.c       ^test_h21_s1_stack_1440\b
+# Bug Hunt 21 Slice 4 P1 (H21-S4-06..15, H21-S4-19, H21-S4-20)
+src/p2_web_mshtml_classes.cpp        ^test_h21_s4_p1_rodata_1440\b
+src/p2_web_script_classes.cpp        ^test_h21_s4_p1_rodata_1440\b
+src/hlink.cpp                        ^test_h21_s4_p1_rodata_1440\b
+src/propsys.cpp                      ^test_h21_s4_p1_rodata_1440\b
+src/p2_web_ifaces.cpp                ^test_h21_s4_p1_rodata_1440\b
+src/ieframe_webbrowser.cpp           ^test_h21_s4_p1_rodata_1440\b
+src/atl.cpp                          ^test_h21_s4_p1_rodata_1440\b
+src/wbemdisp.cpp                     ^test_h21_s4_p1_rodata_1440\b
+src/combase_internal_ext.cpp         ^test_h21_s4_p1_rodata_1440\b
+src/msxml_http.cpp                   ^test_h21_s4_p1_rodata_1440\b
+src/odbc32.cpp                       ^test_h21_s4_p1_rodata_1440\b
+src/oleaut32.cpp                     ^test_h21_s4_p1_rodata_1440\b
+tests/test_h21_s4_p1_rodata_1440.c   ^test_h21_s4_p1_rodata_1440\b

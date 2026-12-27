@@ -28,8 +28,10 @@
 extern DWORD tt_set_last_nt_error(NTSTATUS s);
 #include <ctype.h>
 #include <limits.h>
+#include <locale.h>
 #include <math.h>
 #include <pthread.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -39,6 +41,50 @@ extern DWORD tt_set_last_nt_error(NTSTATUS s);
 #include <vector>
 
 /* COM interfaces outside anonymous namespace (CLAUDE.md) */
+struct StackGuid {
+    GUID g;
+    __attribute__((always_inline)) StackGuid(const GUID &src) : g(src) { asm volatile("" : "+m"(g)); }
+    __attribute__((always_inline)) operator const GUID &() const { return g; }
+    __attribute__((always_inline)) const GUID *ptr() const { return &g; }
+};
+
+static inline locale_t ps_c_locale() noexcept
+{
+    static const locale_t loc = newlocale(LC_NUMERIC_MASK, "C", (locale_t)0);
+    return loc;
+}
+
+static inline double ps_c_strtod(const char *s, char **end) noexcept
+{
+    locale_t loc = ps_c_locale();
+    return loc ? strtod_l(s, end, loc) : strtod(s, end);
+}
+
+static __attribute__((format(printf, 3, 4))) int ps_c_snprintf(char *buf, size_t sz, const char *fmt, ...) noexcept
+{
+    locale_t loc = ps_c_locale();
+    locale_t prev = loc ? uselocale(loc) : (locale_t)0;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sz, fmt, ap);
+    va_end(ap);
+    if (prev) uselocale(prev);
+    return n;
+}
+
+static inline bool ps_read_wstr_unbounded(const WCHAR *s, std::u16string &out)
+{
+    out.clear();
+    if (!s) return false;
+    size_t len = 0, bytes = 0;
+    if (!tt_peek_len(s, &len) || !tt::checked_mul(len, sizeof(WCHAR), &bytes)) return false;
+    if (len) {
+        if (!tt::try_str_reset_resize(out, len)) return false;
+        if (!tt_peek_copy(&out[0], s, bytes)) { out.clear(); return false; }
+    }
+    return true;
+}
+
 struct IPropertyBag_ps : tt::IUnknown {
     virtual HRESULT WINAPI Read(const WCHAR *pszPropName, PROPVARIANT *pVar, void *pErrorLog) = 0;
     virtual HRESULT WINAPI Write(const WCHAR *pszPropName, PROPVARIANT *pVar) = 0;
@@ -1580,12 +1626,12 @@ public:
         if (pUnkFactory) {
             ICreateObject *co = nullptr;
             HRESULT qhr = E_NOINTERFACE;
-            { tt::AppCall app; qhr = pUnkFactory->QueryInterface(IID_ICreateObject, (void **)&co); }
+            { tt::AppCall app; qhr = pUnkFactory->QueryInterface(StackGuid(IID_ICreateObject), (void **)&co); }
             if (qhr == S_OK && co) {
                 if (tt_probe_com_slots(co, { 3 }, false)) {
                     tt::UnwindUndo co_undo(static_cast<void *>(co), ps_com_rel);
                     HRESULT chr = E_FAIL;
-                    { tt::AppCall app; chr = co->CreateObject(&CLSID_InMemoryPropertyStore_, nullptr, riid, ppv); }
+                    { tt::AppCall app; chr = co->CreateObject(StackGuid(CLSID_InMemoryPropertyStore_).ptr(), nullptr, riid, ppv); }
                     co_undo.end();
                     tt::com_release_safe(co);
                     if (chr >= 0 && *ppv) {
@@ -1796,7 +1842,7 @@ bool parse_wstr_num(const WCHAR *s, NumKind target, NumVal *out)
     if (*p) {
         char *end = nullptr;
         if (target == NumKind::Float) {
-            double d = strtod(p, &end);
+            double d = ps_c_strtod(p, &end);
             while (end && (*end == ' ' || *end == '\t')) end++;
             if (end && end != p && !*end) { *out = { NumKind::Float, 0, 0, d }; ok = true; }
         } else if (target == NumKind::Unsigned && *p != '-') {
@@ -1836,8 +1882,8 @@ std::u16string pv_to_u16(const PV &v, bool *ok)
     case VT_UI4: case VT_UINT: snprintf(buf, sizeof buf, "%u", (unsigned)v.ulVal); break;
     case VT_I8: snprintf(buf, sizeof buf, "%lld", (long long)v.hVal); break;
     case VT_UI8: snprintf(buf, sizeof buf, "%llu", (unsigned long long)v.uhVal); break;
-    case VT_R4: snprintf(buf, sizeof buf, "%g", (double)v.fltVal); break;
-    case VT_R8: snprintf(buf, sizeof buf, "%g", v.dblVal); break;
+    case VT_R4: ps_c_snprintf(buf, sizeof buf, "%g", (double)v.fltVal); break;
+    case VT_R8: ps_c_snprintf(buf, sizeof buf, "%g", v.dblVal); break;
     case VT_BOOL: snprintf(buf, sizeof buf, "%d", (int)v.boolVal); break;
     case VT_CLSID: {
         if (!v.puuid) return {};
@@ -1852,7 +1898,7 @@ std::u16string pv_to_u16(const PV &v, bool *ok)
         double mag = hi + (double)dec.Lo64;
         for (BYTE i = 0; i < dec.scale; i++) mag /= 10.0;
         if (dec.sign & 0x80) mag = -mag;
-        snprintf(buf, sizeof buf, "%g", mag);
+        ps_c_snprintf(buf, sizeof buf, "%g", mag);
         break;
     }
     case VT_VECTOR | VT_LPWSTR:
@@ -1887,8 +1933,8 @@ std::u16string pv_to_u16(const PV &v, bool *ok)
             case VT_UI4: snprintf(b2, sizeof b2, "%u", (unsigned)((const ULONG *)p)[i]); break;
             case VT_I8: snprintf(b2, sizeof b2, "%lld", (long long)((const int64_t *)p)[i]); break;
             case VT_UI8: snprintf(b2, sizeof b2, "%llu", (unsigned long long)((const uint64_t *)p)[i]); break;
-            case VT_R4: snprintf(b2, sizeof b2, "%g", (double)((const float *)p)[i]); break;
-            case VT_R8: snprintf(b2, sizeof b2, "%g", ((const double *)p)[i]); break;
+            case VT_R4: ps_c_snprintf(b2, sizeof b2, "%g", (double)((const float *)p)[i]); break;
+            case VT_R8: ps_c_snprintf(b2, sizeof b2, "%g", ((const double *)p)[i]); break;
             }
             for (const char *c = b2; *c; c++) out.push_back((char16_t)(unsigned char)*c);
         }
@@ -2283,9 +2329,9 @@ static WINAPI HRESULT tt_PSGetPropertyKeyFromName(const WCHAR *name, PROPERTYKEY
 
 static WINAPI HRESULT tt_PSGetNameFromPropertyKey(const PROPERTYKEY *pkey, WCHAR **name)
 {
-    if (!name) return E_POINTER_;
+    if (!name || !tt_mem_writable(name, sizeof(*name))) return E_POINTER_;
     *name = nullptr;
-    if (!pkey) return E_INVALIDARG_;
+    if (!pkey || !tt_mem_readable(pkey, sizeof(*pkey))) return E_INVALIDARG_;
     if (tt_com_apartment() < 0) return (HRESULT)0x800401F0 /* CO_E_NOTINITIALIZED */;
     PROPERTYKEY k = read_pkey(pkey);
     for (const auto &e : k_sys_props) {
@@ -2303,13 +2349,20 @@ static WINAPI HRESULT tt_PSStringFromPropertyKey(const PROPERTYKEY *pkey, WCHAR 
 {
     if (!psz) return E_POINTER_;
     if (cch <= 40 /* GUIDSTRING_MAX + 1 */) return HRESULT_INSUFFICIENT_BUFFER_;
-    if (!pkey) { psz[0] = 0; return HRESULT_INSUFFICIENT_BUFFER_; }
+    if (!pkey) {
+        if (!tt_mem_writable(psz, sizeof(WCHAR))) return E_POINTER_;
+        psz[0] = 0;
+        return HRESULT_INSUFFICIENT_BUFFER_;
+    }
+    if (!tt_mem_readable(pkey, sizeof(*pkey))) return E_INVALIDARG_;
     PROPERTYKEY k = read_pkey(pkey);
     WCHAR gw[39];
     format_guid_w(k.fmtid, gw);
     char pid_s[16];
     int pid_n = snprintf(pid_s, sizeof pid_s, "%u", (unsigned)k.pid);
     UINT total = 38 + 1 + (UINT)pid_n;   /* "{...} <pid>" */
+    UINT write_cch = (cch < total + 1) ? cch : (total + 1);
+    if (!tt_mem_writable(psz, (size_t)write_cch * sizeof(WCHAR))) return E_POINTER_;
     if (cch < total + 1) {
         memcpy(psz, gw, 38 * sizeof(WCHAR));
         psz[38] = ' ';
@@ -2327,30 +2380,34 @@ static WINAPI HRESULT tt_PSStringFromPropertyKey(const PROPERTYKEY *pkey, WCHAR 
 
 static WINAPI HRESULT tt_PSPropertyKeyFromString(const WCHAR *psz, PROPERTYKEY *pkey)
 {
-    if (!psz || !pkey) return E_POINTER_;
+    if (!psz || !pkey || !tt_mem_writable(pkey, sizeof(*pkey))) return E_POINTER_;
     PROPERTYKEY k = {};
     memcpy(pkey, &k, sizeof k);
+    std::u16string s;
+    if (!ps_read_wstr_unbounded(psz, s)) return E_INVALIDARG_;
+    const WCHAR *str = (const WCHAR *)s.c_str();
+    const size_t slen = s.size();
     /* Incremental GUID parse: Windows writes each completed field into pkey->fmtid even on failure */
     uint32_t tmp = 0;
-    if (psz[0] != '{') return E_INVALIDARG_;
-    if (!parse_hex_u32(psz + 1, 8, &tmp)) return E_INVALIDARG_;
+    if (slen < 1 || str[0] != '{') return E_INVALIDARG_;
+    if (slen < 9 || !parse_hex_u32(str + 1, 8, &tmp)) return E_INVALIDARG_;
     k.fmtid.d1 = tmp;
-    if (psz[9] != '-' || !parse_hex_u32(psz + 10, 4, &tmp) || psz[14] != '-') { memcpy(pkey, &k, sizeof k); return E_INVALIDARG_; }
+    if (slen < 15 || str[9] != '-' || !parse_hex_u32(str + 10, 4, &tmp) || str[14] != '-') { memcpy(pkey, &k, sizeof k); return E_INVALIDARG_; }
     k.fmtid.d2 = (WORD)tmp;
-    if (!parse_hex_u32(psz + 15, 4, &tmp) || psz[19] != '-') { memcpy(pkey, &k, sizeof k); return E_INVALIDARG_; }
+    if (slen < 20 || !parse_hex_u32(str + 15, 4, &tmp) || str[19] != '-') { memcpy(pkey, &k, sizeof k); return E_INVALIDARG_; }
     k.fmtid.d3 = (WORD)tmp;
-    if (!parse_hex_u32(psz + 20, 2, &tmp)) { memcpy(pkey, &k, sizeof k); return E_INVALIDARG_; }
+    if (slen < 22 || !parse_hex_u32(str + 20, 2, &tmp)) { memcpy(pkey, &k, sizeof k); return E_INVALIDARG_; }
     k.fmtid.d4[0] = (BYTE)tmp;
-    if (!parse_hex_u32(psz + 22, 2, &tmp) || psz[24] != '-') { memcpy(pkey, &k, sizeof k); return E_INVALIDARG_; }
+    if (slen < 25 || !parse_hex_u32(str + 22, 2, &tmp) || str[24] != '-') { memcpy(pkey, &k, sizeof k); return E_INVALIDARG_; }
     k.fmtid.d4[1] = (BYTE)tmp;
     for (int i = 0; i < 5; i++) {
-        if (!parse_hex_u32(psz + 25 + i * 2, 2, &tmp)) { memcpy(pkey, &k, sizeof k); return E_INVALIDARG_; }
+        if (slen < (size_t)(27 + i * 2) || !parse_hex_u32(str + 25 + i * 2, 2, &tmp)) { memcpy(pkey, &k, sizeof k); return E_INVALIDARG_; }
         k.fmtid.d4[2 + i] = (BYTE)tmp;
     }
-    if (!parse_hex_u32(psz + 35, 2, &tmp) || psz[37] != '}') { memcpy(pkey, &k, sizeof k); return E_INVALIDARG_; }
+    if (slen < 38 || !parse_hex_u32(str + 35, 2, &tmp) || str[37] != '}') { memcpy(pkey, &k, sizeof k); return E_INVALIDARG_; }
     k.fmtid.d4[7] = (BYTE)tmp;
 
-    const WCHAR *p = psz + 38;
+    const WCHAR *p = str + 38;
     while (*p == ' ') p++;
     if (!*p) { memcpy(pkey, &k, sizeof k); return E_INVALIDARG_; }
 
@@ -4118,13 +4175,14 @@ public:
 
 HRESULT make_prop_desc(const SysProp *p, const GUID *riid, void **ppv)
 {
-    if (!ppv) return E_POINTER_;
+    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER_;
     *ppv = nullptr;
-    if (!riid) return E_INVALIDARG_;
+    if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG_;
     if (!p) return TYPE_E_ELEMENTNOTFOUND_;
+    GUID g = read_guid(riid);
     PropertyDescriptionImpl *d = new (std::nothrow) PropertyDescriptionImpl(p);
     if (!d) return E_OUTOFMEMORY_;
-    HRESULT hr = d->QueryInterface(*riid, ppv);
+    HRESULT hr = d->QueryInterface(g, ppv);
     d->Release();
     return hr;
 }
@@ -4155,10 +4213,13 @@ const SysProp *resolve_prop_token(const WCHAR *tok)
 
 HRESULT parse_prop_desc_list(const WCHAR *pszPropList, const GUID *riid, void **ppv)
 {
-    if (!ppv) return E_POINTER_;
+    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER_;
     *ppv = nullptr;
-    if (!pszPropList || !riid) return E_INVALIDARG_;
-    const WCHAR *p = pszPropList;
+    if (!pszPropList || !riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG_;
+    std::u16string list_buf;
+    if (!ps_read_wstr_unbounded(pszPropList, list_buf)) return E_INVALIDARG_;
+    GUID target_iid = read_guid(riid);
+    const WCHAR *p = (const WCHAR *)list_buf.c_str();
     while (*p == ' ' || *p == '\t') p++;
     /* Strip optional "prop:" prefix (case-insensitive) */
     if ((p[0] == 'p' || p[0] == 'P') && (p[1] == 'r' || p[1] == 'R') &&
@@ -4184,7 +4245,7 @@ HRESULT parse_prop_desc_list(const WCHAR *pszPropList, const GUID *riid, void **
 
     PropertyDescriptionListImpl *list = new (std::nothrow) PropertyDescriptionListImpl(std::move(items));
     if (!list) return E_OUTOFMEMORY_;
-    HRESULT hr = list->QueryInterface(*riid, ppv);
+    HRESULT hr = list->QueryInterface(target_iid, ppv);
     list->Release();
     return hr;
 }
@@ -4267,12 +4328,12 @@ struct PropSysStoreFactoryTearOff final : IDelayedPropertyStoreFactory {
             if (!tt_probe_com_iface(pUnkFactory, 3, true)) return E_INVALIDARG_;
             ICreateObject *co = nullptr;
             HRESULT qhr;
-            { tt::AppCall app; qhr = pUnkFactory->QueryInterface(IID_ICreateObject, (void **)&co); }
+            { tt::AppCall app; qhr = pUnkFactory->QueryInterface(StackGuid(IID_ICreateObject), (void **)&co); }
             if (qhr == S_OK && co) {
                 HRESULT hr = E_FAIL_;
                 if (tt_probe_com_iface(co, 4, true)) {
                     tt::UnwindUndo co_undo(static_cast<void *>(co), ps_com_rel);
-                    { tt::AppCall app; hr = co->CreateObject(&CLSID_InMemoryPropertyStore_, nullptr, riid, ppv); }
+                    { tt::AppCall app; hr = co->CreateObject(StackGuid(CLSID_InMemoryPropertyStore_).ptr(), nullptr, riid, ppv); }
                     co_undo.end();
                 }
                 tt::com_release_safe(co);
@@ -4651,7 +4712,7 @@ static HRESULT ps_create_store_from_pss(tt::IUnknown *ppss, DWORD grfMode, const
     if (!tt_probe_com_iface(ppss, 3, true)) return E_INVALIDARG_;
     IPropertySetStorage_ps *pss = nullptr;
     HRESULT hr;
-    { tt::AppCall app; hr = ppss->QueryInterface(IID_IPropertySetStorage_ps, (void **)&pss); }
+    { tt::AppCall app; hr = ppss->QueryInterface(StackGuid(IID_IPropertySetStorage_ps), (void **)&pss); }
     if (hr < 0 || !pss) return hr < 0 ? hr : E_NOINTERFACE_;
     if (!tt_probe_com_iface(pss, 7, true)) {
         tt::com_release_safe(pss);
@@ -4690,7 +4751,7 @@ static WINAPI HRESULT tt_PSCreatePropertyStoreFromObject(tt::IUnknown *punk, DWO
      * INamedPropertyStore on it), return it directly without wrapping (M3). */
     IPropertyStore_ *ps = nullptr;
     HRESULT qhr;
-    { tt::AppCall app; qhr = punk->QueryInterface(IID_IPropertyStore_, (void **)&ps); }
+    { tt::AppCall app; qhr = punk->QueryInterface(StackGuid(IID_IPropertyStore_), (void **)&ps); }
     if (qhr >= 0 && ps) {
         HRESULT hr = E_FAIL_;
         if (tt_probe_com_iface(ps, 3, true)) {
@@ -4710,7 +4771,7 @@ static WINAPI HRESULT tt_PSCreatePropertyStoreFromObject(tt::IUnknown *punk, DWO
     }
 
     IPropertySetStorage_ps *pss = nullptr;
-    { tt::AppCall app; qhr = punk->QueryInterface(IID_IPropertySetStorage_ps, (void **)&pss); }
+    { tt::AppCall app; qhr = punk->QueryInterface(StackGuid(IID_IPropertySetStorage_ps), (void **)&pss); }
     if (qhr >= 0 && pss) {
         tt::UnwindUndo pss_undo(static_cast<void *>(pss), ps_com_rel);
         HRESULT hr = ps_create_store_from_pss(pss, grfMode, target, ppv);
@@ -4723,39 +4784,46 @@ static WINAPI HRESULT tt_PSCreatePropertyStoreFromObject(tt::IUnknown *punk, DWO
 
 static WINAPI HRESULT tt_PSGetPropertySystem(const GUID *riid, void **ppv)
 {
-    if (!ppv) return E_POINTER_;
+    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER_;
     *ppv = nullptr;
     if (!riid) return E_INVALIDARG_;
     if (tt_com_apartment() < 0) return (HRESULT)0x800401F0 /* CO_E_NOTINITIALIZED */;
     if (!tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG_;
+    GUID target = read_guid(riid);
     PropertySystemImpl *ps = new (std::nothrow) PropertySystemImpl();
     if (!ps) return E_OUTOFMEMORY_;
-    HRESULT hr = ps->QueryInterface(*riid, ppv);
+    HRESULT hr = ps->QueryInterface(target, ppv);
     ps->Release();
     return hr;
 }
 
 static WINAPI HRESULT tt_PSGetPropertyDescription(const PROPERTYKEY *propkey, const GUID *riid, void **ppv)
 {
-    if (!ppv) return E_POINTER_;
+    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER_;
     *ppv = nullptr;
     if (!propkey || !riid) return E_INVALIDARG_;
     if (tt_com_apartment() < 0) return (HRESULT)0x800401F0 /* CO_E_NOTINITIALIZED */;
-    return make_prop_desc(find_sys_prop_by_key(read_pkey(propkey)), riid, ppv);
+    if (!tt_mem_readable(propkey, sizeof(PROPERTYKEY)) || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG_;
+    PROPERTYKEY k = read_pkey(propkey);
+    GUID g = read_guid(riid);
+    return make_prop_desc(find_sys_prop_by_key(k), &g, ppv);
 }
 
 static WINAPI HRESULT tt_PSGetPropertyDescriptionByName(const WCHAR *pszCanonicalName, const GUID *riid, void **ppv)
 {
-    if (!ppv) return E_POINTER_;
+    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER_;
     *ppv = nullptr;
     if (tt_com_apartment() < 0) return (HRESULT)0x800401F0 /* CO_E_NOTINITIALIZED */;
-    if (!pszCanonicalName || !riid) return E_INVALIDARG_;
-    return make_prop_desc(resolve_prop_token(pszCanonicalName), riid, ppv);
+    if (!pszCanonicalName || !riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG_;
+    std::u16string nm;
+    if (!ps_read_wstr_unbounded(pszCanonicalName, nm)) return E_INVALIDARG_;
+    GUID g = read_guid(riid);
+    return make_prop_desc(resolve_prop_token((const WCHAR *)nm.c_str()), &g, ppv);
 }
 
 static WINAPI HRESULT tt_PSGetPropertyDescriptionListFromString(const WCHAR *pszPropList, const GUID *riid, void **ppv)
 {
-    if (!ppv) return E_POINTER_;
+    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER_;
     *ppv = nullptr;
     if (!pszPropList || !riid) return E_INVALIDARG_;
     if (tt_com_apartment() < 0) return (HRESULT)0x800401F0 /* CO_E_NOTINITIALIZED */;
@@ -6179,7 +6247,7 @@ static WINAPI HRESULT tt_PSCreateMultiplexPropertyStore(tt::IUnknown **prgpunkSt
         if (!tt_probe_com_slots(store_unk, { 0 }, false)) return E_INVALIDARG_;
         IPropertyStore_ *ps = nullptr;
         HRESULT qhr = E_NOINTERFACE;
-        { tt::AppCall app; qhr = store_unk->QueryInterface(IID_IPropertyStore_, (void **)&ps); }
+        { tt::AppCall app; qhr = store_unk->QueryInterface(StackGuid(IID_IPropertyStore_), (void **)&ps); }
         if (qhr >= 0 && ps) {
             refs.hold(ps, ps_com_rel);
             if (tt_probe_com_slots(ps, { 3, 4, 5 }, false)) {

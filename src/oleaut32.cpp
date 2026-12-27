@@ -18,8 +18,10 @@
 #include "util/oleaut_decl.h"
 #include "util/unwind_undo.h"
 #include <atomic>
+#include <locale.h>
 #include <math.h>
 #include <new>
+#include <stdarg.h>
 #include <unordered_map>
 #include <wchar.h>
 #include <wctype.h>
@@ -703,6 +705,17 @@ static HRESULT num_to_int(const num &n, int64_t lo, int64_t hi, int64_t *out)
     *out = (int64_t)r;
     return S_OK;
 }
+static __attribute__((format(printf, 3, 4))) int oa_c_snprintf(char *buf, size_t sz, const char *fmt, ...) noexcept
+{
+    static const locale_t loc = newlocale(LC_NUMERIC_MASK, "C", (locale_t)0);
+    locale_t prev = loc ? uselocale(loc) : (locale_t)0;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sz, fmt, ap);
+    va_end(ap);
+    if (prev) uselocale(prev);
+    return n;
+}
 static BSTR num_to_bstr(const num &n, VARTYPE src_vt, LCID lcid = 0x409)
 {
     char buf[64];
@@ -712,11 +725,11 @@ static BSTR num_to_bstr(const num &n, VARTYPE src_vt, LCID lcid = 0x409)
         /* VarBstrFromR8/R4: 15 (7) significant digits; an exponent that fits in them is written out
          * (1e-7 is "0.0000001", 1e15 stays "1E+15"); no negative zero */
         int nd = src_vt == VT_R4 ? 7 : 15;
-        snprintf(buf, sizeof buf, "%.*G", nd, n.d);
+        oa_c_snprintf(buf, sizeof buf, "%.*G", nd, n.d);
         if (const char *e = strchr(buf, 'E')) {
             const char *dot = strchr(buf, '.');
             if (labs(strtol(e + 1, nullptr, 10)) + (dot ? e - dot - 2 : 0) < nd) {
-                int len = snprintf(buf, sizeof buf, "%.*f", nd, n.d);
+                int len = oa_c_snprintf(buf, sizeof buf, "%.*f", nd, n.d);
                 while (len > 0 && len < (int)sizeof buf && buf[len - 1] == '0') buf[--len] = 0;
             }
         }
@@ -1614,7 +1627,12 @@ static SAFEARRAY *sa_create_ex(VARTYPE vt, UINT dims, const SAFEARRAYBOUND *boun
     psa->fFeatures |= vt_features(vt);
     psa->cbElements = rsize ? rsize : vt_elemsize(vt);
     for (UINT i = 0; i < dims; i++) psa->rgsabound[i] = bounds[dims - 1 - i];   /* stored reversed; before AddRef, which may change them */
-    if (rsize) { { tt::AppCall app; ((IRecordInfo *)extra)->AddRef(); } ((IRecordInfo **)psa)[-1] = (IRecordInfo *)extra; }
+    if (rsize) {
+        tt::UnwindUndo psa_u(psa, [](void *p) { sa_free_descriptor(static_cast<SAFEARRAY *>(p)); });
+        { tt::AppCall app; ((IRecordInfo *)extra)->AddRef(); }
+        psa_u.end();
+        ((IRecordInfo **)psa)[-1] = (IRecordInfo *)extra;
+    }
     if (psa->fFeatures & FADF_HAVEIID) {
         const void *iid = extra ? extra : (vt == VT_DISPATCH ? (const void *)&IID_IDispatch_ : (const void *)&IID_IUnknown_);
         memcpy((uint8_t *)psa - 16, iid, 16);

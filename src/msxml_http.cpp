@@ -400,16 +400,17 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
                 IUnknown *su = probe->p;
                 IServiceProvider_ *sp = NULL;
                 HRESULT qi_sp;
-                { GUID g_sp = IID_IServiceProvider_; tt::AppCall app; qi_sp = su->QueryInterface(g_sp, (void **)&sp); }
+                { GUID g_sp = IID_IServiceProvider_; asm volatile("" : "+m"(g_sp)); tt::AppCall app; qi_sp = su->QueryInterface(g_sp, (void **)&sp); }
                 if (qi_sp >= 0 && sp) refs.hold(sp, safe_rel);
                 if (qi_sp >= 0 && sp && tt_probe_com_iface(sp, 4, true)) {
                     void *p = NULL;
                     HRESULT qs_hr;
-                    { GUID g_bh = SID_SBindHost_; tt::AppCall app; qs_hr = sp->QueryService(g_bh, g_bh, &p); }
+                    { GUID g_bh = SID_SBindHost_; asm volatile("" : "+m"(g_bh)); tt::AppCall app; qs_hr = sp->QueryService(g_bh, g_bh, &p); }
                     if (qs_hr >= 0 && p) safe_rel(p);
                     IUnknown *doc2 = NULL;
                     {
                         GUID g_cd = SID_SContainerDispatch_, g_d2 = IID_IHTMLDocument2_;
+                        asm volatile("" : "+m"(g_cd), "+m"(g_d2));
                         tt::AppCall app;
                         qs_hr = sp->QueryService(g_cd, g_d2, (void **)&doc2);
                     }
@@ -417,6 +418,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
                         doc2 = NULL;
                         {
                             GUID g_sm = SID_SInternetHostSecurityManager_, g_d2 = IID_IHTMLDocument2_;
+                            asm volatile("" : "+m"(g_sm), "+m"(g_d2));
                             tt::AppCall app;
                             qs_hr = sp->QueryService(g_sm, g_d2, (void **)&doc2);
                         }
@@ -427,6 +429,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
                         void *p2 = NULL;
                         {
                             GUID g_sm = SID_SInternetHostSecurityManager_, g_d2 = IID_IHTMLDocument2_;
+                            asm volatile("" : "+m"(g_sm), "+m"(g_d2));
                             tt::AppCall app;
                             qs_hr = sp->QueryService(g_sm, g_d2, &p2);
                         }
@@ -437,6 +440,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
                         IUnknown *sm = NULL;
                         {
                             GUID g_sid = SID_SInternetHostSecurityManager_, g_iid = kIID_IInternetHostSecurityManager;
+                            asm volatile("" : "+m"(g_sid), "+m"(g_iid));
                             tt::AppCall app;
                             qs_hr = sp->QueryService(g_sid, g_iid, (void **)&sm);
                         }
@@ -488,6 +492,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
                     p = NULL;
                     {
                         GUID g_sm = SID_SInternetHostSecurityManager_, g_xd = IID_IXMLDOMDocument_;
+                        asm volatile("" : "+m"(g_sm), "+m"(g_xd));
                         tt::AppCall app;
                         qs_hr = sp->QueryService(g_sm, g_xd, &p);
                     }
@@ -498,10 +503,10 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
                 }
                 void *p = NULL;
                 HRESULT qi_p;
-                { GUID g_xd = IID_IXMLDOMDocument_; tt::AppCall app; qi_p = su->QueryInterface(g_xd, &p); }
+                { GUID g_xd = IID_IXMLDOMDocument_; asm volatile("" : "+m"(g_xd)); tt::AppCall app; qi_p = su->QueryInterface(g_xd, &p); }
                 if (qi_p >= 0 && p) safe_rel(p);
                 p = NULL;
-                { GUID g_cs = IID_IOleClientSite_; tt::AppCall app; qi_p = su->QueryInterface(g_cs, &p); }
+                { GUID g_cs = IID_IOleClientSite_; asm volatile("" : "+m"(g_cs)); tt::AppCall app; qi_p = su->QueryInterface(g_cs, &p); }
                 if (qi_p >= 0 && p) safe_rel(p);
                 if (!doc_url.empty()) {
                     tt::ScopedLock l(owner->mu);
@@ -629,8 +634,10 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
     static void fire(IDispatch *d)
     {
         DISPPARAMS p = {};
+        GUID g_null = GUID_NULL_;
+        asm volatile("" : "+m"(g_null));
         tt::AppCall app;
-        d->Invoke(0, GUID_NULL_, 0x0800 /* LOCALE_SYSTEM_DEFAULT */, 1 /* DISPATCH_METHOD */, &p, NULL, NULL, NULL);
+        d->Invoke(0, g_null, 0x0800 /* LOCALE_SYSTEM_DEFAULT */, 1 /* DISPATCH_METHOD */, &p, NULL, NULL, NULL);
     }
     void unpin_sink_rec_locked(SinkPinRec *rec)
     {
