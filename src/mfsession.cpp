@@ -1770,8 +1770,48 @@ public:
             }
             return S_OK;
         }
+        if (down->type_ == MF_TOPOLOGY_TEE_NODE) {
+            static constexpr GUID kPrimaryOutput = { 0x6304ef99, 0x16b2, 0x4ebe, { 0x9d, 0x67, 0xe4, 0xc5, 0x39, 0xb3, 0xa2, 0x59 } };
+            std::vector<DWORD> order;
+            UINT32 primary = 0;
+            bool has_primary = down->GetUINT32(kPrimaryOutput, &primary) >= 0;
+            if (has_primary && primary < down->outputs_.size() && down->outputs_[primary].node)
+                order.push_back(primary);
+            for (DWORD o = 0; o < down->outputs_.size(); o++) {
+                if (has_primary && o == primary) continue;
+                if (down->outputs_[o].node) order.push_back(o);
+            }
+            if (order.empty()) {
+                restore_optional_chain();
+                return MF_E_TOPO_UNSUPPORTED;
+            }
+            bool any_ok = false;
+            for (DWORD o : order) {
+                Node *next = down->outputs_[o].node;
+                DWORD next_in = down->outputs_[o].index;
+                if (!next) continue;
+                HRESULT hr = connect(ctx, down, o, type, next, next_in, direct_only);
+                if (hr < 0) {
+                    if (node_connect_method(next) & MF_CONNECT_AS_OPTIONAL_BRANCH_) {
+                        down->DisconnectOutput(o);
+                        ctx.optional_rejected = true;
+                        continue;
+                    }
+                    restore_optional_chain();
+                    return hr;
+                }
+                any_ok = true;
+            }
+            if (!any_ok) {
+                restore_optional_chain();
+                return MF_E_TOPO_UNSUPPORTED;
+            }
+            down->SetInputPrefType(0, type);
+            finish_optional_chain(up, up_out, type);
+            return S_OK;
+        }
         restore_optional_chain();
-        return MF_E_TOPO_UNSUPPORTED;   /* tee nodes */
+        return MF_E_TOPO_UNSUPPORTED;
     }
     /* puts transform `t` (input & output types already set) between up and down */
     HRESULT insert(LoadCtx &ctx, Node *up, DWORD up_out, Node *down, DWORD in, IMFTransform_ *t, IMFMediaType_ *in_type,
@@ -3253,6 +3293,9 @@ struct Branch {
     std::vector<ComRef<IMFMediaEventGenerator_>> mft_evgen;
     IMFStreamSink_ *sink = nullptr;
     IMFMediaSink_ *media_sink = nullptr;
+    bool is_tee = false;
+    int tee_parent = -1;
+    std::vector<size_t> tee_children;
     std::deque<IMFSample_ *> queued;   /* source samples not yet consumed */
     int sink_requests = 0, source_pending = 0;
     bool source_eos = false, marker_sent = false, done = false, failed = false, cut = false;
@@ -3617,7 +3660,191 @@ public:
     Branch *branch_of_stream(IMFMediaStream_ *s) { for (auto &b : branches_) if (b.stream.get() == s) return &b; return nullptr; }
     Branch *branch_of_sink(IMFStreamSink_ *s) { for (auto &b : branches_) if (b.sink == s) return &b; return nullptr; }
 
-    /* builds the branches of a resolved topology */
+    /* builds the branches of a resolved topology (including arbitrary / nested MF_TOPOLOGY_TEE_NODE fan-outs) */
+    int build_chain(Node *start_node, DWORD start_in_idx, int tee_parent,
+                    Node *root_source_node, IMFMediaSource_ *root_src, DWORD root_stream_id, LONGLONG root_stop_pos,
+                    std::vector<Node *> &visiting)
+    {
+        Branch b;
+        b.tee_parent = tee_parent;
+        if (tee_parent < 0) {
+            b.source_node = root_source_node;
+            b.source = root_src;
+            b.stream_id = root_stream_id;
+            b.stop_pos = root_stop_pos;
+        }
+        auto cleanup_branch = [&]() {
+            b.mft_evgen.clear();
+            for (auto *tr : b.transforms) { tt::AppCall app; tr->Release(); }
+            if (b.sink) { tt::AppCall app; b.sink->Release(); }
+            if (b.media_sink) { tt::AppCall app; b.media_sink->Release(); }
+            if (b.source) { tt::AppCall app; b.source->Release(); }
+        };
+
+        Node *cur = start_node;
+        DWORD in_idx = start_in_idx;
+        bool advance_first = (tee_parent < 0);
+        for (;;) {
+            if (advance_first) {
+                if (cur->outputs_.empty() || !cur->outputs_[0].node) break;
+                in_idx = cur->outputs_[0].index;
+                cur = cur->outputs_[0].node;
+            }
+            advance_first = true;
+            if (!cur) break;
+            if (std::find(visiting.begin(), visiting.end(), cur) != visiting.end()) break;
+
+            if (cur->type_ == MF_TOPOLOGY_TEE_NODE) {
+                visiting.push_back(cur);
+                b.is_tee = true;
+                for (auto *tr : b.transforms) { tt::AppCall app; tr->ProcessMessage(0x10000000 /* NOTIFY_BEGIN_STREAMING */, 0); }
+                size_t tee_idx = branches_.size();
+                branches_.push_back(std::move(b));
+                std::vector<size_t> children;
+                for (size_t o = 0; o < cur->outputs_.size(); o++) {
+                    Node *nxt = cur->outputs_[o].node;
+                    if (!nxt) continue;
+                    int ci = build_chain(nxt, cur->outputs_[o].index, (int)tee_idx,
+                                         nullptr, nullptr, 0, 0, visiting);
+                    if (ci >= 0) children.push_back((size_t)ci);
+                }
+                visiting.pop_back();
+                if (children.empty()) {
+                    /* Dead-end tee branch with no connected output sinks: release COM refs and pop */
+                    Branch &dead = branches_[tee_idx];
+                    dead.mft_evgen.clear();
+                    for (auto *tr : dead.transforms) tt::com_release_safe(tr);
+                    dead.transforms.clear();
+                    if (dead.source) { tt::com_release_safe(dead.source); dead.source = nullptr; }
+                    if (tee_idx + 1 == branches_.size()) branches_.pop_back();
+                    return -1;
+                }
+                branches_[tee_idx].tee_children = std::move(children);
+                if (tee_parent < 0 && branches_[tee_idx].source) {
+                    bool have = false;
+                    for (const auto &s : sources_) if (s.get() == branches_[tee_idx].source) have = true;
+                    if (!have) {
+                        ComRef<IMFMediaSource_> sr;
+                        if (ComRef<IMFMediaSource_>::retain(branches_[tee_idx].source, sr)) {
+                            tt::ScopedLock lk(lock_);
+                            sources_.push_back(std::move(sr));
+                        }
+                    }
+                }
+                return (int)tee_idx;
+            }
+
+            tt::IUnknown *obj = nullptr;
+            cur->GetObject(&obj);
+            if (!tt_probe_com_iface(obj, 3, true)) break;
+            if (cur->type_ == MF_TOPOLOGY_TRANSFORM_NODE) {
+                IMFTransform_ *tr = nullptr;
+                HRESULT qhr;
+                { tt::AppCall app; qhr = obj->QueryInterface(StackGuid(IID_IMFTransform), (void **)&tr); }
+                if (qhr >= 0 && tt_probe_com_iface(tr, 26, true)) {
+                    bool is_async = TopoLoader::unlock_async_mft(tr);
+                    remember_transform(tr);
+                    ComRef<IMFMediaEventGenerator_> eg;
+                    if (is_async) {
+                        IMFMediaEventGenerator_ *raw_eg = nullptr;
+                        HRESULT ehr;
+                        { tt::AppCall app; ehr = tr->QueryInterface(StackGuid(IID_IMFMediaEventGenerator), (void **)&raw_eg); }
+                        if (ehr >= 0 && tt_probe_com_iface(raw_eg, 7, true))
+                            ComRef<IMFMediaEventGenerator_>::adopt(raw_eg, eg);
+                        else {
+                            if (ehr >= 0 && tt_probe_com_iface(raw_eg, 3, true)) { tt::AppCall app; raw_eg->Release(); }
+                            is_async = false;
+                        }
+                    }
+                    static constexpr GUID kMarkIn = { 0x494bbd00, 0xb031, 0x4e38, { 0x97, 0xc4, 0xd5, 0x42, 0x2d, 0xd6, 0x18, 0xdc } };
+                    UINT32 mi = 0;
+                    if (cur->GetUINT32(kMarkIn, &mi) >= 0 && mi) b.has_markin = true;
+                    b.transforms.push_back(tr);
+                    b.drained.push_back(false);
+                    b.mft_waiting_input.push_back(false);
+                    b.async_mft.push_back(is_async);
+                    b.mft_need_input.push_back(0);
+                    b.mft_have_output.push_back(0);
+                    b.mft_drain_done.push_back(false);
+                    b.mft_evgen.push_back(std::move(eg));
+                } else if (qhr >= 0 && tt_probe_com_iface(tr, 3, true)) { tt::AppCall app; tr->Release(); }
+            } else if (cur->type_ == MF_TOPOLOGY_OUTPUT_NODE) {
+                IMFActivate_ *act = nullptr;
+                if (cur->GetUnknown(TT_TOPONODE_ACTIVATE, StackGuid(IID_IMFActivate), (void **)&act) >= 0 && act) {
+                    remember_activate(act);
+                    { tt::AppCall app; act->Release(); }
+                }
+                if (auto *old_sink = b.sink) { b.sink = nullptr; tt::com_release_safe(old_sink); }
+                IMFStreamSink_ *ss = nullptr;
+                HRESULT qhr;
+                { tt::AppCall app; qhr = obj->QueryInterface(StackGuid(IID_IMFStreamSink), (void **)&ss); }
+                if (qhr >= 0 && ss) {
+                    if (tt_probe_com_iface(ss, 13, true)) b.sink = ss;
+                    else tt::com_release_safe(ss);
+                }
+                if (b.sink) {
+                    IMFMediaType_ *pref = nullptr;
+                    if (cur->GetInputPrefType(in_idx, &pref) >= 0 && pref) {
+                        IMFMediaTypeHandler_ *h = nullptr;
+                        HRESULT hhr;
+                        { tt::AppCall app; hhr = b.sink->GetMediaTypeHandler(&h); }
+                        if (hhr >= 0 && tt_probe_com_iface(h, 9, true)) {
+                            tt::AppCall app;
+                            h->SetCurrentMediaType(pref);
+                            h->Release();
+                        } else if (hhr >= 0 && tt_probe_com_iface(h, 3, true)) {
+                            tt::AppCall app;
+                            h->Release();
+                        }
+                        pref->Release();
+                    }
+                    if (auto *old_ms = b.media_sink) { b.media_sink = nullptr; tt::com_release_safe(old_ms); }
+                    IMFMediaSink_ *ms = nullptr;
+                    HRESULT mhr;
+                    { tt::AppCall app; mhr = b.sink->GetMediaSink(&ms); }
+                    if (mhr >= 0 && ms) {
+                        if (tt_probe_com_iface(ms, 12, true)) b.media_sink = ms;
+                        else tt::com_release_safe(ms);
+                    }
+                }
+                { tt::AppCall app; obj->Release(); }
+                break;
+            }
+            { tt::AppCall app; obj->Release(); }
+        }
+        if (!b.sink) {
+            cleanup_branch();
+            return -1;
+        }
+        if (b.source) {
+            bool have = false;
+            for (const auto &s : sources_) if (s.get() == b.source) have = true;
+            if (!have) {
+                ComRef<IMFMediaSource_> sr;
+                if (ComRef<IMFMediaSource_>::retain(b.source, sr)) {
+                    tt::ScopedLock lk(lock_);
+                    sources_.push_back(std::move(sr));
+                }
+            }
+        }
+        if (b.media_sink) {
+            bool have = false;
+            for (const auto &s : sinks_) if (s.get() == b.media_sink) have = true;
+            if (!have) {
+                remember_sink(b.media_sink);
+                ComRef<IMFMediaSink_> sr;
+                if (ComRef<IMFMediaSink_>::retain(b.media_sink, sr)) {
+                    tt::ScopedLock lk(lock_);
+                    sinks_.push_back(std::move(sr));
+                }
+            }
+        }
+        for (auto *tr : b.transforms) { tt::AppCall app; tr->ProcessMessage(0x10000000 /* NOTIFY_BEGIN_STREAMING */, 0); }
+        size_t idx = branches_.size();
+        branches_.push_back(std::move(b));
+        return (int)idx;
+    }
+
     HRESULT build(Topology *t)
     {
         struct RelNodes { std::vector<Node *> v; ~RelNodes() { for (auto *x : v) x->Release(); } } snap;
@@ -3628,9 +3855,6 @@ public:
         }
         for (auto *n : snap.v) {
             if (n->type_ != MF_TOPOLOGY_SOURCESTREAM_NODE) continue;
-            Node *cur = n;
-            Branch b;
-            b.source_node = n;
             IMFMediaSource_ *src = nullptr;
             HRESULT shr = n->GetUnknown(MF_TOPONODE_SOURCE, StackGuid(IID_IMFMediaSource), (void **)&src);
             if (shr < 0 || !src || !tt_probe_com_iface(src, 13, true)) {
@@ -3644,116 +3868,17 @@ public:
                 tt::com_release_safe(src);
                 return MF_E_TOPO_MISSING_STREAM_DESCRIPTOR;
             }
-            b.source = src;
-            { tt::AppCall app; sd->GetStreamIdentifier(&b.stream_id); sd->Release(); }
+            DWORD stream_id = 0;
+            { tt::AppCall app; sd->GetStreamIdentifier(&stream_id); sd->Release(); }
+            LONGLONG stop_pos = 0;
             UINT64 stop = 0;
-            if (n->GetUINT64(MF_TOPONODE_MEDIASTOP, &stop) >= 0) b.stop_pos = (LONGLONG)stop;
-            while (!cur->outputs_.empty() && cur->outputs_[0].node) {
-                DWORD in_idx = cur->outputs_[0].index;
-                cur = cur->outputs_[0].node;
-                tt::IUnknown *obj = nullptr;
-                cur->GetObject(&obj);
-                if (!tt_probe_com_iface(obj, 3, true)) break;
-                if (cur->type_ == MF_TOPOLOGY_TRANSFORM_NODE) {
-                    IMFTransform_ *tr = nullptr;
-                    HRESULT qhr;
-                    { tt::AppCall app; qhr = obj->QueryInterface(StackGuid(IID_IMFTransform), (void **)&tr); }
-                    if (qhr >= 0 && tt_probe_com_iface(tr, 26, true)) {
-                        bool is_async = TopoLoader::unlock_async_mft(tr);
-                        remember_transform(tr);
-                        ComRef<IMFMediaEventGenerator_> eg;
-                        if (is_async) {
-                            IMFMediaEventGenerator_ *raw_eg = nullptr;
-                            HRESULT ehr;
-                            { tt::AppCall app; ehr = tr->QueryInterface(StackGuid(IID_IMFMediaEventGenerator), (void **)&raw_eg); }
-                            if (ehr >= 0 && tt_probe_com_iface(raw_eg, 7, true))
-                                ComRef<IMFMediaEventGenerator_>::adopt(raw_eg, eg);
-                            else {
-                                if (ehr >= 0 && tt_probe_com_iface(raw_eg, 3, true)) { tt::AppCall app; raw_eg->Release(); }
-                                is_async = false;
-                            }
-                        }
-                        static constexpr GUID kMarkIn = { 0x494bbd00, 0xb031, 0x4e38, { 0x97, 0xc4, 0xd5, 0x42, 0x2d, 0xd6, 0x18, 0xdc } };
-                        UINT32 mi = 0;
-                        if (cur->GetUINT32(kMarkIn, &mi) >= 0 && mi) b.has_markin = true;
-                        b.transforms.push_back(tr);
-                        b.drained.push_back(false);
-                        b.mft_waiting_input.push_back(false);
-                        b.async_mft.push_back(is_async);
-                        b.mft_need_input.push_back(0);
-                        b.mft_have_output.push_back(0);
-                        b.mft_drain_done.push_back(false);
-                        b.mft_evgen.push_back(std::move(eg));
-                    } else if (qhr >= 0 && tt_probe_com_iface(tr, 3, true)) { tt::AppCall app; tr->Release(); }
-                } else if (cur->type_ == MF_TOPOLOGY_OUTPUT_NODE) {
-                    IMFActivate_ *act = nullptr;
-                    if (cur->GetUnknown(TT_TOPONODE_ACTIVATE, StackGuid(IID_IMFActivate), (void **)&act) >= 0 && act) {
-                        remember_activate(act);
-                        { tt::AppCall app; act->Release(); }
-                    }
-                    if (auto *old_sink = b.sink) { b.sink = nullptr; tt::com_release_safe(old_sink); }
-                    IMFStreamSink_ *ss = nullptr;
-                    HRESULT qhr;
-                    { tt::AppCall app; qhr = obj->QueryInterface(StackGuid(IID_IMFStreamSink), (void **)&ss); }
-                    if (qhr >= 0 && ss) {
-                        if (tt_probe_com_iface(ss, 13, true)) b.sink = ss;
-                        else tt::com_release_safe(ss);
-                    }
-                    if (b.sink) {
-                        IMFMediaType_ *pref = nullptr;
-                        if (cur->GetInputPrefType(in_idx, &pref) >= 0 && pref) {
-                            IMFMediaTypeHandler_ *h = nullptr;
-                            HRESULT hhr;
-                            { tt::AppCall app; hhr = b.sink->GetMediaTypeHandler(&h); }
-                            if (hhr >= 0 && tt_probe_com_iface(h, 9, true)) {
-                                tt::AppCall app;
-                                h->SetCurrentMediaType(pref);
-                                h->Release();
-                            } else if (hhr >= 0 && tt_probe_com_iface(h, 3, true)) {
-                                tt::AppCall app;
-                                h->Release();
-                            }
-                            pref->Release();
-                        }
-                        if (auto *old_ms = b.media_sink) { b.media_sink = nullptr; tt::com_release_safe(old_ms); }
-                        IMFMediaSink_ *ms = nullptr;
-                        HRESULT mhr;
-                        { tt::AppCall app; mhr = b.sink->GetMediaSink(&ms); }
-                        if (mhr >= 0 && ms) {
-                            if (tt_probe_com_iface(ms, 12, true)) b.media_sink = ms;
-                            else tt::com_release_safe(ms);
-                        }
-                    }
-                }
-                { tt::AppCall app; obj->Release(); }
-            }
-            if (!b.sink) {   /* a branch without a sink is not played */
-                for (auto *tr : b.transforms) { tt::AppCall app; tr->Release(); }
-                { tt::AppCall app; b.source->Release(); }
-                continue;
-            }
-            bool have = false;
-            for (const auto &s : sources_) if (s.get() == b.source) have = true;
-            if (!have) {
-                ComRef<IMFMediaSource_> sr;
-                if (ComRef<IMFMediaSource_>::retain(b.source, sr)) {
-                    tt::ScopedLock lk(lock_);
-                    sources_.push_back(std::move(sr));
-                }
-            }
-            have = false;
-            for (const auto &s : sinks_) if (s.get() == b.media_sink) have = true;
-            if (!have && b.media_sink) {
-                remember_sink(b.media_sink);
-                ComRef<IMFMediaSink_> sr;
-                if (ComRef<IMFMediaSink_>::retain(b.media_sink, sr)) {
-                    tt::ScopedLock lk(lock_);
-                    sinks_.push_back(std::move(sr));
-                }
-            }
-            for (auto *tr : b.transforms) { tt::AppCall app; tr->ProcessMessage(0x10000000 /* NOTIFY_BEGIN_STREAMING */, 0); }
-            branches_.push_back(std::move(b));
+            if (n->GetUINT64(MF_TOPONODE_MEDIASTOP, &stop) >= 0) stop_pos = (LONGLONG)stop;
+            std::vector<Node *> visiting;
+            visiting.push_back(n);
+            build_chain(n, 0, -1, n, src, stream_id, stop_pos, visiting);
         }
+        bool any_sink = false;
+        for (const auto &b : branches_) if (b.sink) { any_sink = true; break; }
         /* the presentation time source: the first media sink that is one (the audio renderer), else the
          * system time (a new source learns the clock's state with the next Start) */
         IMFPresentationTimeSource_ *ts = nullptr;
@@ -3769,17 +3894,63 @@ public:
         clock_->SetTimeSource(ts);
         { tt::AppCall app; ts->Release(); }
         attached_ = false;
-        return branches_.empty() ? MF_E_TOPO_UNSUPPORTED : S_OK;
+        return any_sink ? S_OK : MF_E_TOPO_UNSUPPORTED;
     }
 
     /* ---- the data path ---- */
     enum Pull { GOT, PENDING, END, FAIL };
+    void mark_tee_eos(size_t idx, bool is_fail, bool is_cut = false)
+    {
+        Branch &b = branches_[idx];
+        if (is_fail) b.failed = true;
+        else b.source_eos = true;
+        if (is_cut) b.cut = true;
+        b.source_pending = 0;
+        for (size_t ci : b.tee_children) mark_tee_eos(ci, is_fail, is_cut);
+    }
+    Pull pull_tee(size_t tee_idx)
+    {
+        Branch &parent = branches_[tee_idx];
+        IMFSample_ *s = nullptr;
+        Pull p = pull(parent, parent.transforms.size(), &s);
+        LONGLONG at = 0;
+        bool was_cut = false;
+        if (p == GOT && parent.stop_pos > 0 && s->GetSampleTime(&at) >= 0 && at >= parent.stop_pos) {
+            { tt::AppCall app; s->Release(); }
+            parent.source_eos = parent.cut = true;
+            was_cut = true;
+            p = END;
+        }
+        if (p == GOT && s) {
+            for (size_t ci : parent.tee_children) {
+                { tt::AppCall app; s->AddRef(); }
+                branches_[ci].queued.push_back(s);
+            }
+            { tt::AppCall app; s->Release(); }
+            return GOT;
+        }
+        if (p == END) {
+            mark_tee_eos(tee_idx, false, was_cut);
+            return END;
+        }
+        if (p == FAIL) {
+            mark_tee_eos(tee_idx, true);
+            return FAIL;
+        }
+        return PENDING;
+    }
     Pull pull(Branch &b, size_t level, IMFSample_ **out)
     {
         *out = nullptr;
         if (level == 0) {
             if (!b.queued.empty()) { *out = b.queued.front(); b.queued.pop_front(); return GOT; }
+            if (b.failed) return FAIL;
             if (b.source_eos) return END;
+            if (b.tee_parent >= 0) {
+                Pull tp = pull_tee((size_t)b.tee_parent);
+                if (!b.queued.empty()) { *out = b.queued.front(); b.queued.pop_front(); return GOT; }
+                return tp;
+            }
             if (!b.source_pending && b.stream) {
                 HRESULT hr;
                 { tt::AppCall app; hr = b.stream.get()->RequestSample(nullptr); }
@@ -3868,7 +4039,7 @@ public:
                     IMFMediaType_ *cur = nullptr, *avail = nullptr;
                     GUID want = {}, sub;
                     IMFMediaTypeHandler_ *h = nullptr;
-                    if (level == b.transforms.size()) {
+                    if (level == b.transforms.size() && b.sink) {
                         HRESULT hhr;
                         { tt::AppCall app; hhr = b.sink->GetMediaTypeHandler(&h); }
                         if (hhr >= 0 && tt_probe_com_iface(h, 9, true)) {
@@ -3929,6 +4100,11 @@ public:
     }
     void pump(Branch &b)
     {
+        if (b.is_tee) {
+            for (size_t ci : b.tee_children) pump(branches_[ci]);
+            return;
+        }
+        if (!b.sink) return;
         if (pending_ != P_NONE && pending_ != P_PREROLL && pending_ != P_SINK_START &&
             !(pending_ == P_SEEK_STOP && b.source_eos)) return;
         if (exec_state_ != STARTED && exec_state_ != PAUSED && pending_ != P_PREROLL) return;
@@ -3987,8 +4163,10 @@ public:
         if (ended_ || exec_state_ != STARTED || pending_ != P_NONE || branches_.empty()) return;
         bool over = source_eop_;
         for (auto &b : branches_) {
+            if (b.cut) over = true;
+            if (b.is_tee || !b.sink) continue;
             if (!b.done) return;
-            if (b.failed || b.cut) over = true;
+            if (b.failed) over = true;
         }
         if (!over) return;
         ended_ = true;
@@ -4458,7 +4636,7 @@ public:
         }
         if (!sinks_listening_) {
             for (auto &b : branches_) {
-                listen(b.sink, 2);
+                if (b.sink) listen(b.sink, 2);
                 for (auto &eg : b.mft_evgen) if (eg) listen(eg.get(), 3);
             }
             sinks_listening_ = true;
@@ -4551,11 +4729,11 @@ public:
                 }
                 if (pending_count_ <= 0) maybe_emit_session_started();
             } else if (l->kind == 0 || l->kind == 1) {
-                for (auto &b : branches_) {
+                for (size_t i = 0; i < branches_.size(); i++) {
+                    auto &b = branches_[i];
                     if ((l->kind == 0 && static_cast<IMFMediaEventGenerator_ *>(b.source) == l->gen) ||
                         (l->kind == 1 && static_cast<IMFMediaEventGenerator_ *>(b.stream.get()) == l->gen)) {
-                        b.source_eos = true;
-                        b.source_pending = 0;
+                        mark_tee_eos(i, false);
                     }
                 }
                 if (pending_count_ <= 0) maybe_emit_session_started();
@@ -4630,7 +4808,7 @@ public:
                 b.trim_active = b.has_markin && has_start_pos_ && start_pos_ > 0;
                 for (auto *x : early) { b.queued.push_back(x); if (b.source_pending) b.source_pending--; }
                 if (eos) { b.source_eos = true; b.source_pending = 0; }
-                if (seek_) {
+                if (seek_ && b.sink) {
                     { tt::AppCall app; b.sink->Flush(); }
                 }
             }
@@ -4674,7 +4852,7 @@ public:
         } else if (p == P_STOP) {
             for (auto &b : branches_) {
                 for (auto *t : b.transforms) { tt::AppCall app; t->ProcessMessage(0 /* COMMAND_FLUSH */, 0); }
-                { tt::AppCall app; b.sink->Flush(); }
+                if (b.sink) { tt::AppCall app; b.sink->Flush(); }
                 b.reset();
                 b.sink_requests = 0;
             }

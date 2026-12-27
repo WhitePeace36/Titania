@@ -385,6 +385,8 @@ public:
     DWORD preload_ = 0;
     bool autoplay_ = false, loop_ = false, muted_ = false, paused_ = true, ended_ = false, seeking_ = false;
     bool real_time_ = false, timeupdate_timer_ = true, mirror_ = false;
+    bool windowless_ = false;
+    HANDLE swapchain_handle_ = nullptr;
     double volume_ = 1.0, balance_ = 0.0, rate_ = 1.0, default_rate_ = 1.0, marker_ = NAN;
     DWORD packing_ = 0, render3d_ = 0;
     double duration_ = NAN;
@@ -505,6 +507,11 @@ public:
         delete frame_;
         delete held_;
         for (size_t i = 0; i < spare_n_; i++) delete spare_[i];
+        if (swapchain_handle_) {
+            auto ch = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "CloseHandle");
+            if (ch) ch(swapchain_handle_);
+            swapchain_handle_ = nullptr;
+        }
         if (audio_sess_) audio_sess_->Release();
         tt_mf_ifaces::delete_timed_text_state(tt_state_);
         tt_mf_ifaces::delete_engine_ext_state(ext_state_);
@@ -1086,11 +1093,12 @@ public:
     HRESULT build_graph(unsigned gen)
     {
         tt_mf_ifaces::ComRef<IMFMediaSource_> *src_ref; tt_mf_ifaces::ComRef<IMFPresentationDescriptor_> *pd_ref;
-        Mode mode; HWND hwnd; bool vid_ok; UINT role; GUID sess_id;
+        Mode mode; HWND hwnd; bool vid_ok; bool windowless; UINT role; GUID sess_id;
         std::vector<EffectEntry> vid_fx, aud_fx;
         {
             tt::ScopedLock l(lock_);
             src_ref = source_; pd_ref = pd_; mode = mode_; hwnd = hwnd_; vid_ok = !(flags_ & CREATE_AUDIOONLY);
+            windowless = windowless_;
             role = role_; sess_id = session_id_;
             src_ref->grab(); pd_ref->grab();
             for (const auto &e : video_effects_) { e.obj->grab(); vid_fx.push_back(e); }
@@ -1118,7 +1126,7 @@ public:
                     act->SetGUID(MF_AUDIO_RENDERER_ATTRIBUTE_SESSION_ID, sess_id);
                     fx = &aud_fx;
                 }
-            } else if (sel && major == MFMediaType_Video && !got_video && vid_ok && mode == MODE_FRAME_SERVER) {
+            } else if (sel && major == MFMediaType_Video && !got_video && vid_ok && (mode == MODE_FRAME_SERVER || windowless)) {
                 bool use_nv12;
                 { tt::ScopedLock l(lock_); use_nv12 = prefer_nv12_; }
                 IMFMediaType_ *t = nullptr;
@@ -1942,10 +1950,14 @@ public:
         tt::UnwindUndo end_self_undo(nullptr, shutdown_self_end_undo, /*at_end=*/true);
         tt::CallRefs refs;
         NotifyRef *n;
+        HANDLE drop_sc = nullptr;
         {
             tt::ScopedLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
             shutdown_ = true;
+            windowless_ = false;
+            drop_sc = swapchain_handle_;
+            swapchain_handle_ = nullptr;
             n = notify_;
             notify_ = nullptr;
             gen_++;
@@ -1953,6 +1965,10 @@ public:
             pthread_cond_broadcast(&cond_);
             self_undo.held(this);
             end_self_undo.held(this);
+        }
+        if (drop_sc) {
+            auto ch = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "CloseHandle");
+            if (ch) ch(drop_sc);
         }
         if (n) refs.hold(n, [](void *p) { drop_notify(static_cast<NotifyRef *>(p)); });
         if (wait_worker()) {   /* in a callback: the worker shuts down after it */
@@ -2714,8 +2730,78 @@ public:
         return S_OK;
     }
     HRESULT WINAPI SetStereo3DRenderMode(DWORD m) override { tt::ScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; render3d_ = m; return S_OK; }
-    HRESULT WINAPI EnableWindowlessSwapchainMode(BOOL) override { TT_FIXME("IMFMediaEngineEx::EnableWindowlessSwapchainMode\n"); return E_NOTIMPL; }
-    HRESULT WINAPI GetVideoSwapchainHandle(HANDLE *h) override { if (h) *h = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI EnableWindowlessSwapchainMode(BOOL enable) override
+    {
+        HANDLE old_h = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            if (shutdown_) return MF_E_SHUTDOWN;
+            if (enable && (flags_ & CREATE_AUDIOONLY)) return MF_E_INVALIDREQUEST;
+            if (!enable) {
+                windowless_ = false;
+                old_h = swapchain_handle_;
+                swapchain_handle_ = nullptr;
+            } else if (windowless_ && swapchain_handle_) {
+                return S_OK;
+            }
+        }
+        if (!enable) {
+            if (old_h) {
+                auto ch = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "CloseHandle");
+                if (ch) ch(old_h);
+            }
+            return S_OK;
+        }
+        auto fn = (HRESULT (WINAPI *)(DWORD, void *, HANDLE *))tt_builtin_lookup("dcomp", "DCompositionCreateSurfaceHandle");
+        if (!fn) return E_NOTIMPL;
+        HANDLE h = nullptr;
+        HRESULT hr = fn(0x0003u /* COMPOSITIONOBJECT_ALL_ACCESS */, nullptr, &h);
+        if (hr < 0 || !h) return hr < 0 ? hr : E_FAIL;
+        HANDLE drop_h = nullptr;
+        HRESULT res = S_OK;
+        {
+            tt::ScopedLock l(lock_);
+            if (shutdown_) {
+                drop_h = h;
+                res = MF_E_SHUTDOWN;
+            } else if (windowless_ && swapchain_handle_) {
+                drop_h = h;
+            } else {
+                windowless_ = true;
+                swapchain_handle_ = h;
+            }
+        }
+        if (drop_h) {
+            auto ch = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "CloseHandle");
+            if (ch) ch(drop_h);
+        }
+        return res;
+    }
+    HRESULT WINAPI GetVideoSwapchainHandle(HANDLE *h) override
+    {
+        if (!h || !tt_probe_write_obj(h)) return E_POINTER;
+        *h = nullptr;
+        HANDLE dup = nullptr;
+        HRESULT hr = S_OK;
+        {
+            tt::ScopedLock l(lock_);
+            if (shutdown_) return MF_E_SHUTDOWN;
+            if (!windowless_ || !swapchain_handle_) return MF_E_INVALIDREQUEST;
+            auto fn_dup = (BOOL (WINAPI *)(HANDLE, HANDLE, HANDLE, HANDLE *, DWORD, BOOL, DWORD))
+                tt_builtin_lookup("kernel32", "DuplicateHandle");
+            if (!fn_dup) return E_FAIL;
+            HANDLE cur = (HANDLE)(LONG_PTR)-1;
+            if (!fn_dup(cur, swapchain_handle_, cur, &dup, 0, FALSE, 2 /* DUPLICATE_SAME_ACCESS */) || !dup)
+                hr = E_FAIL;
+        }
+        if (hr < 0) return hr;
+        if (!tt_poke(h, dup)) {
+            auto ch = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "CloseHandle");
+            if (ch) ch(dup);
+            return E_POINTER;
+        }
+        return S_OK;
+    }
     HRESULT WINAPI EnableHorizontalMirrorMode(BOOL e) override { tt::ScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; mirror_ = e != 0; return S_OK; }
     HRESULT WINAPI GetAudioStreamCategory(UINT *c) override
     {

@@ -12,6 +12,7 @@
 #include "mf_d3d.h"
 #include "mf_attr.h"
 #include "video_device_handles.h"
+#include "util/call_refs.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
@@ -33,6 +34,77 @@ struct StackGuid {
     GUID g;
     __attribute__((always_inline)) StackGuid(const GUID &src) : g(src) { asm volatile("" : "+m"(g)); }
     __attribute__((always_inline)) operator const GUID &() const { return g; }
+};
+
+TT_GUID(IID_ID3D12CommandQueue_, 0x0ec870a6, 0x5d7e, 0x4c22, 0x8c, 0xfc, 0x5b, 0xaa, 0xe0, 0x76, 0x16, 0xed);
+TT_GUID(IID_ID3D12CommandAllocator_, 0x6102dee4, 0xaf59, 0x4b09, 0xb9, 0x99, 0xb4, 0x4d, 0x73, 0xf0, 0x9b, 0x24);
+TT_GUID(IID_ID3D12GraphicsCommandList_, 0x5b160d0f, 0xac1b, 0x4185, 0x8b, 0xa8, 0xb3, 0xae, 0x42, 0xa5, 0xa4, 0x55);
+TT_GUID(IID_ID3D12Fence_, 0x0a753dcf, 0xc4d8, 0x4b91, 0xad, 0xf6, 0xbe, 0x5a, 0x60, 0xd9, 0x5a, 0x76);
+
+struct D3D12_HEAP_PROPERTIES_ { UINT Type, CPUPageProperty, MemoryPoolPreference, CreationNodeMask, VisibleNodeMask; };
+struct D3D12_RESOURCE_DESC_ {
+    UINT Dimension;
+    alignas(8) uint64_t Alignment;
+    alignas(8) uint64_t Width;
+    UINT Height;
+    uint16_t DepthOrArraySize, MipLevels;
+    UINT Format, SampleCount, SampleQuality, Layout, Flags;
+};
+struct D3D12_RANGE_ { SIZE_T Begin, End; };
+struct D3D12_SUBRESOURCE_FOOTPRINT_ { UINT Format, Width, Height, Depth, RowPitch; };
+struct D3D12_PLACED_SUBRESOURCE_FOOTPRINT_ { alignas(8) uint64_t Offset; D3D12_SUBRESOURCE_FOOTPRINT_ Footprint; };
+struct D3D12_TEXTURE_COPY_LOCATION_ {
+    void *pResource;
+    UINT Type;
+    union {
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT_ PlacedFootprint;
+        UINT SubresourceIndex;
+    };
+};
+struct D3D12_COMMAND_QUEUE_DESC_ { UINT Type; int Priority; UINT Flags; UINT NodeMask; };
+
+static_assert(sizeof(D3D12_HEAP_PROPERTIES_) == 20 && sizeof(D3D12_RESOURCE_DESC_) == 56 &&
+              sizeof(D3D12_PLACED_SUBRESOURCE_FOOTPRINT_) == 32 &&
+              sizeof(D3D12_TEXTURE_COPY_LOCATION_) == (sizeof(void *) == 8 ? 48 : 40));
+
+enum : int {
+    D12R_GetDevice = 7, D12R_Map = 8, D12R_Unmap = 9, D12R_GetDesc = 10, D12R_GetHeapProperties = 14,
+    D12D_CreateCommandQueue = 8, D12D_CreateCommandAllocator = 9, D12D_CreateCommandList = 12,
+    D12D_CreateCommittedResource = 27, D12D_CreateFence = 36, D12D_GetCopyableFootprints = 38,
+    D12Q_ExecuteCommandLists = 10, D12Q_Signal = 14,
+    D12A_Reset = 8,
+    D12L_Close = 9, D12L_Reset = 10, D12L_CopyTextureRegion = 16,
+    D12F_GetCompletedValue = 8, D12F_SetEventOnCompletion = 9,
+};
+
+struct D3D12Staging {
+    void *queue = nullptr;
+    void *alloc = nullptr;
+    void *list = nullptr;
+    void *fence = nullptr;
+    void *readback = nullptr;
+    void *upload = nullptr;
+    HANDLE ev = nullptr;
+    uint64_t fence_val = 0;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT_ fp = {};
+    uint64_t total_bytes = 0;
+    BYTE *cpu_buf = nullptr;
+    size_t cpu_cap = 0;
+
+    ~D3D12Staging()
+    {
+        tt::com_release_safe(tt_d3d::unk(readback));
+        tt::com_release_safe(tt_d3d::unk(upload));
+        tt::com_release_safe(tt_d3d::unk(list));
+        tt::com_release_safe(tt_d3d::unk(alloc));
+        tt::com_release_safe(tt_d3d::unk(fence));
+        tt::com_release_safe(tt_d3d::unk(queue));
+        if (ev) {
+            auto ch = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "CloseHandle");
+            if (ch) ch(ev);
+        }
+        free(cpu_buf);
+    }
 };
 }
 
@@ -416,6 +488,7 @@ public:
     DWORD cur_ = 0;
     TtTexturePool *pool_ = nullptr;
     void *staging_ = nullptr;
+    D3D12Staging *d3d12_stg_ = nullptr;
     D3D11_MAPPED_SUBRESOURCE_ map_ = {};
     BYTE *linear_buf_ = nullptr;     /* reused contiguous scratch when staging RowPitch > row_bytes_ */
     size_t linear_cap_ = 0;
@@ -445,6 +518,8 @@ public:
     ~DxgiBuffer()
     {
         if (locks_) unmap(0);   /* destroyed while locked (Lock or Lock2D): the staging copy stays mapped otherwise */
+        delete d3d12_stg_;
+        d3d12_stg_ = nullptr;
         tt_d3d::release(staging_);
         private_.clear();
         if (pool_) pool_->give_back(tex_);
@@ -454,9 +529,237 @@ public:
         pthread_mutex_destroy(&lock_);
     }
     DWORD size() const { return row_bytes_ * rows_; }
+    HRESULT d3d12_exec_copy(D3D12Staging *st, bool to_gpu)
+    {
+        if (!st || !st->queue || !st->alloc || !st->list || !st->fence) return E_FAIL;
+        HRESULT hr = tt_d3d::call<HRESULT>(st->alloc, D12A_Reset);
+        if (hr < 0) return hr;
+        hr = tt_d3d::call<HRESULT>(st->list, D12L_Reset, st->alloc, (void *)nullptr);
+        if (hr < 0) return hr;
+
+        D3D12_TEXTURE_COPY_LOCATION_ tex_loc = {};
+        tex_loc.pResource = tex_;
+        tex_loc.Type = 0; /* D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX */
+        tex_loc.SubresourceIndex = sub_;
+
+        D3D12_TEXTURE_COPY_LOCATION_ buf_loc = {};
+        buf_loc.pResource = to_gpu ? st->upload : st->readback;
+        buf_loc.Type = 1; /* D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT */
+        buf_loc.PlacedFootprint = st->fp;
+
+        if (to_gpu) {
+            tt_d3d::call<void>(st->list, D12L_CopyTextureRegion, &tex_loc, (UINT)0, (UINT)0, (UINT)0, &buf_loc, (const void *)nullptr);
+        } else {
+            tt_d3d::call<void>(st->list, D12L_CopyTextureRegion, &buf_loc, (UINT)0, (UINT)0, (UINT)0, &tex_loc, (const void *)nullptr);
+        }
+        hr = tt_d3d::call<HRESULT>(st->list, D12L_Close);
+        if (hr < 0) return hr;
+
+        void *lists[1] = { st->list };
+        tt_d3d::call<void>(st->queue, D12Q_ExecuteCommandLists, (UINT)1, lists);
+        st->fence_val++;
+        hr = tt_d3d::call<HRESULT>(st->queue, D12Q_Signal, st->fence, st->fence_val);
+        if (hr < 0) return hr;
+
+        uint64_t done = tt_d3d::call<uint64_t>(st->fence, D12F_GetCompletedValue);
+        if (done < st->fence_val) {
+            hr = tt_d3d::call<HRESULT>(st->fence, D12F_SetEventOnCompletion, st->fence_val, st->ev);
+            if (hr < 0) return hr;
+            auto wfso = (DWORD (WINAPI *)(HANDLE, DWORD))tt_builtin_lookup("kernel32", "WaitForSingleObject");
+            if (!wfso || !st->ev) return E_FAIL;
+            DWORD wr = 0;
+            {
+                tt::AppCall app;
+                wr = wfso(st->ev, 5000);
+            }
+            if (wr != 0) return E_FAIL;
+            if (tt_d3d::call<uint64_t>(st->fence, D12F_GetCompletedValue) < st->fence_val) return E_FAIL;
+        }
+        return S_OK;
+    }
+    HRESULT ensure_d3d12_staging(void *dev, const D3D12_RESOURCE_DESC_ &desc)
+    {
+        if (d3d12_stg_) return S_OK;
+        if (!tt_probe_com_slots(dev, { D12D_CreateCommandQueue, D12D_CreateCommandAllocator, D12D_CreateCommandList,
+                                       D12D_CreateCommittedResource, D12D_CreateFence, D12D_GetCopyableFootprints }))
+            return E_FAIL;
+
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT_ fp = {};
+        UINT num_rows = 0;
+        uint64_t row_sz = 0, total = 0;
+        tt_d3d::call<void>(dev, D12D_GetCopyableFootprints, &desc, sub_, (UINT)1, (uint64_t)0, &fp, &num_rows, &row_sz, &total);
+        uint64_t min_total = (uint64_t)(rows_ - 1) * fp.Footprint.RowPitch + row_bytes_;
+        if (fp.Footprint.RowPitch < row_bytes_ || fp.Footprint.RowPitch > 0x7FFFFFFFu ||
+            (uint64_t)fp.Footprint.RowPitch * rows_ > 0xFFFFFFFFu || total < min_total || total > SIZE_MAX) {
+            UINT pitch = (row_bytes_ + 255u) & ~255u;
+            if (pitch < row_bytes_ || pitch > 0x7FFFFFFFu || (uint64_t)pitch * rows_ > 0xFFFFFFFFu) return E_FAIL;
+            UINT levels = desc.MipLevels ? desc.MipLevels : 1u, mip = sub_ % levels;
+            fp = {};
+            fp.Footprint.Format = desc.Format;
+            fp.Footprint.Width = mip_dim((UINT)desc.Width, mip);
+            fp.Footprint.Height = mip_dim(desc.Height, mip);
+            fp.Footprint.Depth = 1;
+            fp.Footprint.RowPitch = pitch;
+            total = (uint64_t)(rows_ - 1) * pitch + row_bytes_;
+        }
+        uint64_t full_span = (uint64_t)fp.Footprint.RowPitch * rows_;
+        uint64_t cpu_sz = total > full_span ? total : full_span;
+        if (!total || cpu_sz > SIZE_MAX) return E_OUTOFMEMORY;
+
+        auto *st = new (std::nothrow) D3D12Staging();
+        if (!st) return E_OUTOFMEMORY;
+        tt::CallRefs srefs;
+        srefs.hold(st, [](void *p) { delete static_cast<D3D12Staging *>(p); });
+        st->fp = fp;
+        st->total_bytes = total;
+        st->cpu_buf = (BYTE *)calloc(1, (size_t)cpu_sz);
+        if (!st->cpu_buf) return E_OUTOFMEMORY;
+        st->cpu_cap = (size_t)cpu_sz;
+
+        D3D12_COMMAND_QUEUE_DESC_ qd = { 0 /* DIRECT */, 0, 0, 0 };
+        StackGuid g_q(IID_ID3D12CommandQueue_), g_a(IID_ID3D12CommandAllocator_),
+                  g_l(IID_ID3D12GraphicsCommandList_), g_f(IID_ID3D12Fence_), g_r(IID_ID3D12Resource);
+        void *tmp = nullptr;
+        HRESULT hr = tt_d3d::call<HRESULT>(dev, D12D_CreateCommandQueue, &qd, &g_q.g, &tmp);
+        if (hr < 0 || !tmp) return hr < 0 ? hr : E_FAIL;
+        if (!tt_probe_com_slots(tmp, { D12Q_ExecuteCommandLists, D12Q_Signal })) { tt::com_release_safe(tt_d3d::unk(tmp)); return E_FAIL; }
+        st->queue = tmp;
+
+        tmp = nullptr;
+        hr = tt_d3d::call<HRESULT>(dev, D12D_CreateCommandAllocator, (UINT)0, &g_a.g, &tmp);
+        if (hr < 0 || !tmp) return hr < 0 ? hr : E_FAIL;
+        if (!tt_probe_com_slots(tmp, { D12A_Reset })) { tt::com_release_safe(tt_d3d::unk(tmp)); return E_FAIL; }
+        st->alloc = tmp;
+
+        tmp = nullptr;
+        hr = tt_d3d::call<HRESULT>(dev, D12D_CreateCommandList, (UINT)0, (UINT)0, st->alloc, (void *)nullptr, &g_l.g, &tmp);
+        if (hr < 0 || !tmp) return hr < 0 ? hr : E_FAIL;
+        if (!tt_probe_com_slots(tmp, { D12L_Close, D12L_Reset, D12L_CopyTextureRegion })) { tt::com_release_safe(tt_d3d::unk(tmp)); return E_FAIL; }
+        st->list = tmp;
+        tt_d3d::call<HRESULT>(st->list, D12L_Close);
+
+        tmp = nullptr;
+        hr = tt_d3d::call<HRESULT>(dev, D12D_CreateFence, (uint64_t)0, (UINT)0, &g_f.g, &tmp);
+        if (hr < 0 || !tmp) return hr < 0 ? hr : E_FAIL;
+        if (!tt_probe_com_slots(tmp, { D12F_GetCompletedValue, D12F_SetEventOnCompletion })) { tt::com_release_safe(tt_d3d::unk(tmp)); return E_FAIL; }
+        st->fence = tmp;
+
+        auto ce = (HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *))tt_builtin_lookup("kernel32", "CreateEventW");
+        st->ev = ce ? ce(nullptr, FALSE, FALSE, nullptr) : nullptr;
+        if (!st->ev) return E_OUTOFMEMORY;
+
+        D3D12_RESOURCE_DESC_ bd = {};
+        bd.Dimension = 1; /* D3D12_RESOURCE_DIMENSION_BUFFER */
+        bd.Width = total;
+        bd.Height = 1;
+        bd.DepthOrArraySize = 1;
+        bd.MipLevels = 1;
+        bd.SampleCount = 1;
+        bd.Layout = 1; /* D3D12_TEXTURE_LAYOUT_ROW_MAJOR */
+
+        tmp = nullptr;
+        D3D12_HEAP_PROPERTIES_ hp_rb = { 3 /* READBACK */, 0, 0, 0, 0 };
+        hr = tt_d3d::call<HRESULT>(dev, D12D_CreateCommittedResource, &hp_rb, (UINT)0, &bd, (UINT)0x400 /* COPY_DEST */, (const void *)nullptr, &g_r.g, &tmp);
+        if (hr < 0 || !tmp) return hr < 0 ? hr : E_FAIL;
+        if (!tt_probe_com_slots(tmp, { D12R_Map, D12R_Unmap })) { tt::com_release_safe(tt_d3d::unk(tmp)); return E_FAIL; }
+        st->readback = tmp;
+
+        tmp = nullptr;
+        D3D12_HEAP_PROPERTIES_ hp_up = { 2 /* UPLOAD */, 0, 0, 0, 0 };
+        hr = tt_d3d::call<HRESULT>(dev, D12D_CreateCommittedResource, &hp_up, (UINT)0, &bd, (UINT)0xAC3 /* GENERIC_READ */, (const void *)nullptr, &g_r.g, &tmp);
+        if (hr < 0 || !tmp) return hr < 0 ? hr : E_FAIL;
+        if (!tt_probe_com_slots(tmp, { D12R_Map, D12R_Unmap })) { tt::com_release_safe(tt_d3d::unk(tmp)); return E_FAIL; }
+        st->upload = tmp;
+
+        srefs.give(st);
+        d3d12_stg_ = st;
+        return S_OK;
+    }
+    HRESULT map_d3d12(DWORD flags)
+    {
+        if (!tex_ || !tt_probe_com_slots(tex_, { D12R_GetDesc })) return E_FAIL;
+        D3D12_RESOURCE_DESC_ desc = {};
+        tt_d3d::call<D3D12_RESOURCE_DESC_ *>(tex_, D12R_GetDesc, &desc);
+
+        D3D12_HEAP_PROPERTIES_ hp = {};
+        UINT hf = 0;
+        bool have_hp = tt_probe_com_slots(tex_, { D12R_GetHeapProperties }) &&
+                       tt_d3d::call<HRESULT>(tex_, D12R_GetHeapProperties, &hp, &hf) >= 0;
+        bool cpu_heap = have_hp && (hp.Type == 2 /* UPLOAD */ || hp.Type == 3 /* READBACK */ ||
+                                    (hp.Type == 4 /* CUSTOM */ && hp.CPUPageProperty >= 2));
+
+        if (cpu_heap && tt_probe_com_slots(tex_, { D12R_Map, D12R_Unmap })) {
+            D3D12_RANGE_ empty_r = { 0, 0 };
+            void *ptr = nullptr;
+            HRESULT hr = tt_d3d::call<HRESULT>(tex_, D12R_Map, sub_, (flags & LOCK_READ) ? (const D3D12_RANGE_ *)nullptr : &empty_r, &ptr);
+            if (hr >= 0 && ptr) {
+                map_.pData = ptr;
+                map_.RowPitch = row_bytes_;
+                map_.DepthPitch = row_bytes_ * rows_;
+                direct_tex_ = true;
+                return S_OK;
+            }
+        }
+
+        if (!tt_probe_com_slots(tex_, { D12R_GetDevice })) return E_FAIL;
+        void *dev = nullptr;
+        StackGuid g_dev(IID_ID3D12Device);
+        HRESULT hr = tt_d3d::call<HRESULT>(tex_, D12R_GetDevice, &g_dev.g, &dev);
+        if (hr < 0 || !dev) return hr < 0 ? hr : E_FAIL;
+        tt::UnwindUndo dev_undo(dev, unwind_d3d_release);
+        hr = ensure_d3d12_staging(dev, desc);
+        dev_undo.end();
+        tt_d3d::release(dev);
+        if (hr < 0) return hr;
+
+        D3D12Staging *st = d3d12_stg_;
+        if (flags & LOCK_READ) {
+            hr = d3d12_exec_copy(st, false);
+            if (hr < 0) return hr;
+            void *rp = nullptr;
+            hr = tt_d3d::call<HRESULT>(st->readback, D12R_Map, (UINT)0, (const D3D12_RANGE_ *)nullptr, &rp);
+            if (hr < 0 || !rp) return hr < 0 ? hr : E_FAIL;
+            if (!tt_mem_readable(rp, (size_t)st->total_bytes)) {
+                D3D12_RANGE_ empty_w = { 0, 0 };
+                tt_d3d::call<void>(st->readback, D12R_Unmap, (UINT)0, &empty_w);
+                return E_FAIL;
+            }
+            memcpy(st->cpu_buf, rp, (size_t)st->total_bytes);
+            D3D12_RANGE_ empty_w = { 0, 0 };
+            tt_d3d::call<void>(st->readback, D12R_Unmap, (UINT)0, &empty_w);
+        }
+        map_.pData = st->cpu_buf;
+        map_.RowPitch = st->fp.Footprint.RowPitch;
+        map_.DepthPitch = (UINT)st->total_bytes;
+        direct_tex_ = false;
+        return S_OK;
+    }
+    void unmap_d3d12(DWORD flags)
+    {
+        bool was_direct = direct_tex_;
+        direct_tex_ = false;
+        memset(&map_, 0, sizeof map_);
+        if (was_direct) {
+            if (tex_ && tt_probe_com_slots(tex_, { D12R_Unmap })) {
+                D3D12_RANGE_ empty_w = { 0, 0 };
+                tt_d3d::call<void>(tex_, D12R_Unmap, sub_, (flags & LOCK_WRITE) ? (const D3D12_RANGE_ *)nullptr : &empty_w);
+            }
+            return;
+        }
+        D3D12Staging *st = d3d12_stg_;
+        if (!st || !(flags & LOCK_WRITE) || !st->upload || !st->cpu_buf) return;
+        D3D12_RANGE_ empty_r = { 0, 0 };
+        void *up = nullptr;
+        HRESULT hr = tt_d3d::call<HRESULT>(st->upload, D12R_Map, (UINT)0, &empty_r, &up);
+        if (hr < 0 || !up) return;
+        if (tt_mem_writable(up, (size_t)st->total_bytes))
+            memcpy(up, st->cpu_buf, (size_t)st->total_bytes);
+        tt_d3d::call<void>(st->upload, D12R_Unmap, (UINT)0, (const D3D12_RANGE_ *)nullptr);
+        d3d12_exec_copy(st, true);
+    }
     HRESULT map(DWORD flags)
     {
-        if (d3d12_) return E_NOTIMPL;
+        if (d3d12_) return map_d3d12(flags);
         if (!tex_) return E_FAIL;
         void *dev = tt_d3d::device_of(tex_);
         if (!dev) return E_FAIL;
@@ -502,6 +805,7 @@ public:
     }
     void unmap(DWORD flags)
     {
+        if (d3d12_) { unmap_d3d12(flags); return; }
         bool was_direct = direct_tex_;
         direct_tex_ = false;
         memset(&map_, 0, sizeof map_);
@@ -1081,13 +1385,61 @@ HRESULT tt_mf_texture_pool_buffer(TtTexturePool *p, void *device, UINT w, UINT h
     return S_OK;
 }
 
+static HRESULT create_d3d12_surface_buffer(tt::IUnknown *surface, UINT sub, IMFMediaBuffer_ **out)
+{
+    if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
+    if (!surface) return E_POINTER;
+    if (!tt_probe_com_iface(surface, 3, true)) return E_INVALIDARG;
+    void *res = nullptr;
+    HRESULT hr;
+    { tt::AppCall app; hr = surface->QueryInterface(StackGuid(IID_ID3D12Resource), &res); }
+    if (hr < 0 || !res) return hr < 0 ? hr : E_NOINTERFACE;
+    tt::UnwindUndo res_undo(res, unwind_d3d_release);
+    if (!tt_probe_com_slots(res, { D12R_GetDesc })) {
+        res_undo.end();
+        tt::com_release_safe(tt_d3d::unk(res));
+        return E_INVALIDARG;
+    }
+    D3D12_RESOURCE_DESC_ d = {};
+    tt_d3d::call<D3D12_RESOURCE_DESC_ *>(res, D12R_GetDesc, &d);
+    if (d.Dimension != 3 /* TEXTURE2D */ || !d.Width || d.Width > 0xFFFFFFFFu || !d.Height) {
+        res_undo.end();
+        tt::com_release_safe(tt_d3d::unk(res));
+        return MF_E_INVALIDMEDIATYPE;
+    }
+    UINT levels = d.MipLevels ? d.MipLevels : 1u, mip = sub % levels;
+    UINT w = mip_dim((UINT)d.Width, mip), h = mip_dim(d.Height, mip);
+    UINT row_bytes = 0, rows = 0;
+    if (!tt_mf_dxgi_layout(d.Format, w, h, &row_bytes, &rows)) {
+        res_undo.end();
+        tt::com_release_safe(tt_d3d::unk(res));
+        return MF_E_INVALIDMEDIATYPE;
+    }
+    DxgiBuffer *b = new (std::nothrow) DxgiBuffer(res, sub);
+    if (!b) { res_undo.end(); tt::com_release_safe(tt_d3d::unk(res)); return E_OUTOFMEMORY; }
+    res_undo.end();
+    b->d3d12_ = true;
+    b->row_bytes_ = row_bytes;
+    b->rows_ = rows;
+    b->planar_ = (d.Format == DXGI_NV12_ || d.Format == DXGI_P010_);
+    if (!tt_poke(out, static_cast<IMFMediaBuffer_ *>(b))) { b->Release(); return E_POINTER; }
+    return S_OK;
+}
+
 static WINAPI HRESULT tt_MFCreateDXGISurfaceBuffer(const GUID *iid, tt::IUnknown *surface, UINT sub, BOOL bottom_up, IMFMediaBuffer_ **out)
 {
     if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
     GUID g;
-    if (!tt_probe_read_guid(iid, &g) || !(g == IID_ID3D11Texture2D)) return E_INVALIDARG;   /* ID3D12Resource buffers: not yet */
-    if (!surface) return E_POINTER;
-    return tt_mf_create_dxgi_buffer(surface, sub, bottom_up != 0, out);
+    if (!tt_probe_read_guid(iid, &g)) return E_INVALIDARG;
+    if (g == IID_ID3D11Texture2D) {
+        if (!surface) return E_POINTER;
+        return tt_mf_create_dxgi_buffer(surface, sub, bottom_up != 0, out);
+    }
+    if (g == IID_ID3D12Resource) {
+        if (!surface) return E_POINTER;
+        return create_d3d12_surface_buffer(surface, sub, out);
+    }
+    return E_INVALIDARG;
 }
 
 TT_EXPORTS("mfplat", mfplat_dxgi,

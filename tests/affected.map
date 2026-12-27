@@ -17653,3 +17653,9 @@ src/gdiplus_region.cpp               ^test_h21_s2_close_1440\b
 src/gdiplus_text.cpp                 ^test_h21_s2_close_1440\b
 src/vblank.cpp                       ^test_h21_s2_close_1440\b
 tests/test_h21_s2_close_1440.c       ^test_h21_s2_close_1440\b
+src/mfsource.cpp                     ^test_stubs_p0_w1_1440\b
+src/mfsession.cpp                    ^test_stubs_p0_w1_1440\b
+src/mfengine.cpp                     ^test_stubs_p0_w1_1440\b
+src/mfdxgi.cpp                       ^test_stubs_p0_w1_1440\b
+src/ntmarta.cpp                      ^test_stubs_p0_w1_1440\b
+tests/test_stubs_p0_w1_1440.c        ^test_stubs_p0_w1_1440\b

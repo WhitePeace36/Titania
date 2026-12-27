@@ -14,6 +14,7 @@
 #include "mf_ffmpeg.h"
 #include "mf_attr.h"
 #include "mf_dxva_ifaces.h"
+#include "http.h"
 #include "util/fd_io.h"
 #include "util/fd_sync.h"
 #include "util/file_url.h"
@@ -3013,6 +3014,8 @@ HRESULT try_local_scheme_handlers(const WCHAR *url, DWORD flags, tt::IUnknown *p
 struct IResolverResult : tt::IUnknown { DWORD type; tt::IUnknown *object; bool cancelled; };
 class ResolverResult final : public tt::Com<ResolverResult, IResolverResult> {
     LONG live_refs_ = 1;
+    pthread_mutex_t cancel_lock_ = PTHREAD_MUTEX_INITIALIZER;
+    tt_http_req *active_http_ = nullptr;
 public:
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&live_refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
@@ -3038,6 +3041,29 @@ public:
         auto *rr = static_cast<ResolverResult *>(static_cast<IResolverResult *>(unk));
         return rr->try_addref() ? rr : nullptr;
     }
+    bool is_cancelled()
+    {
+        tt::ScopedLock l(cancel_lock_);
+        return cancelled;
+    }
+    bool attach_http(tt_http_req *r)
+    {
+        tt::ScopedLock l(cancel_lock_);
+        if (cancelled) return false;
+        active_http_ = r;
+        return true;
+    }
+    void detach_http(tt_http_req *r)
+    {
+        tt::ScopedLock l(cancel_lock_);
+        if (active_http_ == r) active_http_ = nullptr;
+    }
+    void cancel()
+    {
+        tt::ScopedLock l(cancel_lock_);
+        cancelled = true;
+        if (active_http_) tt_http_cancel(active_http_);
+    }
     ResolverResult()
     {
         type = OBJ_INVALID; object = nullptr; cancelled = false;
@@ -3051,6 +3077,7 @@ public:
             g_live_resolver_results.erase(static_cast<void *>(static_cast<IResolverResult *>(this)));
         }
         if (object) { tt::AppCall app; object->Release(); }
+        pthread_mutex_destroy(&cancel_lock_);
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_TtResolverResult }); }
 };
@@ -3093,18 +3120,189 @@ static bool parse_rfc1123_http_date_ft100(const char *s, size_t n, uint64_t *ft_
     return true;
 }
 
-static int http_remaining_ms(const struct timespec &deadline)
+static HRESULT resolve_http_bytestream(const char *u, ResolverResult *cancel_res, IMFByteStream_ **out)
 {
-    struct timespec now{};
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    int64_t diff_ns = ((int64_t)deadline.tv_sec - (int64_t)now.tv_sec) * 1000000000LL +
-                      ((int64_t)deadline.tv_nsec - (int64_t)now.tv_nsec);
-    if (diff_ns <= 0) return 0;
-    int64_t ms = (diff_ns + 999999LL) / 1000000LL;
-    return ms > INT_MAX ? INT_MAX : (int)ms;
+    *out = nullptr;
+    bool is_https = (strncasecmp(u, "https://", 8) == 0);
+    bool is_http = !is_https && (strncasecmp(u, "http://", 7) == 0);
+    if (!is_http && !is_https) return MF_E_UNSUPPORTED_SCHEME;
+
+    /* Parse http(s)://host[:port][/path][?query][#fragment], rejecting header-injection chars */
+    const char *hp = u + (is_https ? 8 : 7);
+    for (const char *q = hp; *q; q++) {
+        unsigned char ch = (unsigned char)*q;
+        if (ch <= 0x20 || ch == 0x7f) return NS_E_SERVER_NOT_FOUND_;
+    }
+    const char *frag = strchr(hp, '#');
+    size_t url_len = frag ? (size_t)(frag - hp) : strlen(hp);
+    size_t split = url_len;
+    for (size_t i = 0; i < url_len; i++) {
+        if (hp[i] == '/' || hp[i] == '?') { split = i; break; }
+    }
+    std::string hostport(hp, split);
+    std::string path;
+    if (split < url_len) {
+        path = (hp[split] == '?') ? (std::string("/") + std::string(hp + split, url_len - split))
+                                  : std::string(hp + split, url_len - split);
+    } else {
+        path = "/";
+    }
+    std::string host = hostport;
+    std::string port = is_https ? "443" : "80";
+    bool explicit_port = false;
+    bool is_ipv6 = false;
+    if (!hostport.empty() && hostport[0] == '[') {
+        size_t rb = hostport.find(']');
+        if (rb == std::string::npos || rb == 1) return NS_E_SERVER_NOT_FOUND_;
+        host = hostport.substr(1, rb - 1);
+        is_ipv6 = true;
+        if (rb + 1 < hostport.size()) {
+            if (hostport[rb + 1] != ':') return NS_E_SERVER_NOT_FOUND_;
+            port = hostport.substr(rb + 2);
+            explicit_port = true;
+        }
+    } else {
+        size_t colon = hostport.rfind(':');
+        if (colon != std::string::npos) {
+            host = hostport.substr(0, colon);
+            port = hostport.substr(colon + 1);
+            explicit_port = true;
+        }
+    }
+    if (host.empty() || port.empty() || port.size() > 5) return NS_E_SERVER_NOT_FOUND_;
+    unsigned port_num = 0;
+    for (char c : port) {
+        if (c < '0' || c > '9') return NS_E_SERVER_NOT_FOUND_;
+        port_num = port_num * 10u + (unsigned)(c - '0');
+    }
+    if (port_num == 0 || port_num > 65535u) return NS_E_SERVER_NOT_FOUND_;
+
+    if (!tt_http_available()) return NS_E_SERVER_NOT_FOUND_;
+
+    std::string host_hdr = is_ipv6 ? ("[" + host + "]") : host;
+    if (explicit_port) host_hdr += ":" + port;
+    std::string clean_url = std::string(is_https ? "https://" : "http://") + host_hdr + path;
+
+    tt_http_req *r = new (std::nothrow) tt_http_req();
+    if (!r) return E_OUTOFMEMORY;
+    r->url = clean_url;
+    r->follow = true;
+    r->https_to_http = true;
+    r->verify = true;
+    r->cookies = false;
+    r->connect_ms = 5000;
+    r->recv_ms = 5000;
+    r->data_recv_ms = 5000;
+
+    if (cancel_res && cancel_res->is_cancelled()) {
+        delete r;
+        return MF_E_OPERATION_CANCELLED;
+    }
+
+    auto cleanup_req = [&]() {
+        tt_http_stop(r);
+        if (cancel_res) cancel_res->detach_http(r);
+        delete r;
+    };
+
+    if (!tt_http_start(r)) {
+        delete r;
+        return NS_E_SERVER_NOT_FOUND_;
+    }
+    if (cancel_res && !cancel_res->attach_http(r)) {
+        tt_http_stop(r);
+        delete r;
+        return MF_E_OPERATION_CANCELLED;
+    }
+    if (!tt_http_wait_headers(r)) {
+        tt_http_err e = tt_http_get_err(r);
+        cleanup_req();
+        return e == TT_HTTP_CANCELLED ? MF_E_OPERATION_CANCELLED : NS_E_SERVER_NOT_FOUND_;
+    }
+
+    long status_code = tt_http_status(r);
+    if (status_code == 404) {
+        cleanup_req();
+        return NS_E_FILE_NOT_FOUND_;
+    }
+    if (status_code < 200 || status_code >= 300) {
+        cleanup_req();
+        return E_FAIL;
+    }
+
+    int mfd = memfd_create("tt_mf_http", MFD_CLOEXEC);
+    if (mfd < 0) {
+        cleanup_req();
+        return E_OUTOFMEMORY;
+    }
+
+    constexpr size_t kChunk = 16384;
+    char *buf = (char *)malloc(kChunk);
+    if (!buf) {
+        close(mfd);
+        cleanup_req();
+        return E_OUTOFMEMORY;
+    }
+
+    uint64_t body_len = 0;
+    HRESULT http_err = S_OK;
+    for (;;) {
+        long got = tt_http_read(r, buf, kChunk, false);
+        if (got > 0) {
+            if (!tt_write_all_fd(mfd, buf, (size_t)got)) { http_err = E_FAIL; break; }
+            body_len += (uint64_t)got;
+        } else if (got == 0) {
+            break;
+        } else {
+            tt_http_err e = tt_http_get_err(r);
+            http_err = (e == TT_HTTP_CANCELLED) ? MF_E_OPERATION_CANCELLED : NS_E_SERVER_NOT_FOUND_;
+            break;
+        }
+    }
+    free(buf);
+
+    uint64_t expected_len = tt_http_content_length(r);
+    std::string eff_url = tt_http_effective_url(r);
+    if (eff_url.empty()) eff_url = clean_url;
+    std::string ct, lm;
+    DWORD qidx = 0;
+    if (tt_http_query(r, 1 /* HTTP_QUERY_CONTENT_TYPE */, "", &qidx, ct) != 0) ct.clear();
+    qidx = 0;
+    if (tt_http_query(r, 11 /* HTTP_QUERY_LAST_MODIFIED */, "", &qidx, lm) != 0) lm.clear();
+
+    cleanup_req();
+
+    if (http_err < 0) { close(mfd); return http_err; }
+    if (expected_len != ~0ull && body_len < expected_len) { close(mfd); return NS_E_SERVER_NOT_FOUND_; }
+
+    lseek(mfd, 0, SEEK_SET);
+    FileStream *fs = new (std::nothrow) FileStream(mfd, 1 /* READ */);
+    if (!fs) { close(mfd); return E_OUTOFMEMORY; }
+
+    IMFAttributes_ *attrs = nullptr;
+    if (fs->QueryInterface(IID_IMFAttributes, (void **)&attrs) >= 0 && attrs) {
+        std::vector<WCHAR> wurl(eff_url.size() + 1);
+        for (size_t i = 0; i < eff_url.size(); i++) wurl[i] = (WCHAR)(unsigned char)eff_url[i];
+        wurl[eff_url.size()] = 0;
+        attrs->SetString(MF_BYTESTREAM_EFFECTIVE_URL_, wurl.data());
+        if (!ct.empty()) {
+            std::vector<WCHAR> wct(ct.size() + 1);
+            for (size_t i = 0; i < ct.size(); i++) wct[i] = (WCHAR)(unsigned char)ct[i];
+            wct[ct.size()] = 0;
+            attrs->SetString(MF_BYTESTREAM_CONTENT_TYPE, wct.data());
+        }
+        if (!lm.empty()) {
+            uint64_t ft = 0;
+            if (parse_rfc1123_http_date_ft100(lm.data(), lm.size(), &ft))
+                attrs->SetBlob(MF_BYTESTREAM_LAST_MODIFIED_TIME_, (const BYTE *)&ft, sizeof ft);
+        }
+        attrs->Release();
+    }
+    *out = fs;
+    return S_OK;
 }
 
-HRESULT resolve_url(const WCHAR *url, DWORD flags, tt::IUnknown *props, DWORD *type, tt::IUnknown **out)
+HRESULT resolve_url(const WCHAR *url, DWORD flags, tt::IUnknown *props, DWORD *type, tt::IUnknown **out, ResolverResult *cancel_res = nullptr)
 {
     if ((flags & RES_MEDIASOURCE) && (flags & RES_BYTESTREAM)) return MF_E_SOURCERESOLVER_MUTUALLY_EXCLUSIVE_FLAGS;
     if (!(flags & (RES_MEDIASOURCE | RES_BYTESTREAM))) return E_INVALIDARG;
@@ -3119,203 +3317,12 @@ HRESULT resolve_url(const WCHAR *url, DWORD flags, tt::IUnknown *props, DWORD *t
         for (int i = 0; schemes[i]; i++) if ((size_t)(scheme_end - u) == strlen(schemes[i]) && !strncasecmp(u, schemes[i], strlen(schemes[i]))) ok = true;
         if (!ok) { free(u); return MF_E_UNSUPPORTED_SCHEME; }
         if (flags & RES_BYTESTREAM) {
-            if (strncasecmp(u, "http://", 7) != 0) { free(u); return MF_E_UNSUPPORTED_SCHEME; }
-            /* Parse http://host[:port][/path][?query][#fragment], rejecting header-injection chars */
-            const char *hp = u + 7;
-            for (const char *q = hp; *q; q++) {
-                unsigned char ch = (unsigned char)*q;
-                if (ch <= 0x20 || ch == 0x7f) { free(u); return NS_E_SERVER_NOT_FOUND_; }
-            }
-            const char *frag = strchr(hp, '#');
-            size_t url_len = frag ? (size_t)(frag - hp) : strlen(hp);
-            size_t split = url_len;
-            for (size_t i = 0; i < url_len; i++) {
-                if (hp[i] == '/' || hp[i] == '?') { split = i; break; }
-            }
-            std::string hostport(hp, split);
-            std::string path;
-            if (split < url_len) {
-                path = (hp[split] == '?') ? (std::string("/") + std::string(hp + split, url_len - split))
-                                          : std::string(hp + split, url_len - split);
-            } else {
-                path = "/";
-            }
-            std::string host = hostport;
-            std::string port = "80";
-            bool is_ipv6 = false;
-            if (!hostport.empty() && hostport[0] == '[') {
-                size_t rb = hostport.find(']');
-                if (rb == std::string::npos || rb == 1) { free(u); return NS_E_SERVER_NOT_FOUND_; }
-                host = hostport.substr(1, rb - 1);
-                is_ipv6 = true;
-                if (rb + 1 < hostport.size()) {
-                    if (hostport[rb + 1] != ':') { free(u); return NS_E_SERVER_NOT_FOUND_; }
-                    port = hostport.substr(rb + 2);
-                }
-            } else {
-                size_t colon = hostport.rfind(':');
-                if (colon != std::string::npos) {
-                    host = hostport.substr(0, colon);
-                    port = hostport.substr(colon + 1);
-                }
-            }
-            if (host.empty() || port.empty() || port.size() > 5) { free(u); return NS_E_SERVER_NOT_FOUND_; }
-            unsigned port_num = 0;
-            for (char c : port) {
-                if (c < '0' || c > '9') { free(u); return NS_E_SERVER_NOT_FOUND_; }
-                port_num = port_num * 10u + (unsigned)(c - '0');
-            }
-            if (port_num == 0 || port_num > 65535u) { free(u); return NS_E_SERVER_NOT_FOUND_; }
-            struct timespec deadline{};
-            clock_gettime(CLOCK_MONOTONIC, &deadline);
-            deadline.tv_sec += 5;
-            struct addrinfo hints = {}, *ai = nullptr;
-            hints.ai_family = is_ipv6 ? AF_INET6 : AF_UNSPEC;
-            hints.ai_socktype = SOCK_STREAM;
-            int gr = getaddrinfo(host.c_str(), port.c_str(), &hints, &ai);
-            if (gr != 0 || !ai) { free(u); return NS_E_SERVER_NOT_FOUND_; }
-            int sock = -1;
-            for (struct addrinfo *p = ai; p; p = p->ai_next) {
-                int rem = http_remaining_ms(deadline);
-                if (rem <= 0) break;
-                int s = socket(p->ai_family, p->ai_socktype | SOCK_CLOEXEC | SOCK_NONBLOCK, p->ai_protocol);
-                if (s < 0) continue;
-                int cr = connect(s, p->ai_addr, p->ai_addrlen);
-                if (cr == 0) { sock = s; break; }
-                if (errno == EINPROGRESS || errno == EINTR) {
-                    if (tt_poll_fd_eintr(s, POLLOUT, rem) > 0) {
-                        int err = 0; socklen_t el = sizeof(err);
-                        if (getsockopt(s, SOL_SOCKET, SO_ERROR, &err, &el) == 0 && err == 0) { sock = s; break; }
-                    }
-                }
-                close(s);
-            }
-            freeaddrinfo(ai);
-            if (sock < 0) { free(u); return NS_E_SERVER_NOT_FOUND_; }
-            std::string host_hdr = is_ipv6 ? ("[" + host + "]:" + port) : (host + ":" + port);
-            std::string req = "GET " + path + " HTTP/1.1\r\nHost: " + host_hdr + "\r\nConnection: close\r\n\r\n";
-            size_t sent = 0;
-            while (sent < req.size()) {
-                int rem = http_remaining_ms(deadline);
-                if (rem <= 0 || tt_poll_fd_eintr(sock, POLLOUT, rem) <= 0) break;
-                ssize_t n = send(sock, req.data() + sent, req.size() - sent, MSG_NOSIGNAL);
-                if (n < 0) {
-                    if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
-                    break;
-                }
-                if (n == 0) break;
-                sent += (size_t)n;
-            }
-            if (sent < req.size()) { close(sock); free(u); return NS_E_SERVER_NOT_FOUND_; }
-            std::string hdrs;
-            int mfd = -1;
-            uint64_t body_len = 0;
-            uint64_t expected_len = 0;
-            bool have_hdrs = false, has_cl = false;
-            char buf[2048];
-            bool clean_eof = false;
-            HRESULT http_err = S_OK;
-            for (;;) {
-                int rem = http_remaining_ms(deadline);
-                if (rem <= 0 || tt_poll_fd_eintr(sock, POLLIN, rem) <= 0) break;
-                ssize_t n = recv(sock, buf, sizeof(buf), 0);
-                if (n < 0) {
-                    if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
-                    break;
-                }
-                if (n == 0) { clean_eof = true; break; }
-                if (!have_hdrs) {
-                    hdrs.append(buf, (size_t)n);
-                    size_t hdr_end = hdrs.find("\r\n\r\n");
-                    if (hdr_end == std::string::npos) continue;
-                    if (hdr_end < 12 || strncasecmp(hdrs.c_str(), "HTTP/", 5) != 0) { http_err = NS_E_SERVER_NOT_FOUND_; break; }
-                    std::string tail = hdrs.substr(hdr_end + 4);
-                    hdrs.resize(hdr_end);
-                    int status_code = 0;
-                    size_t sp = hdrs.find(' ');
-                    if (sp != std::string::npos) status_code = atoi(hdrs.c_str() + sp + 1);
-                    if (status_code == 404) { http_err = NS_E_FILE_NOT_FOUND_; break; }
-                    if (status_code < 200 || status_code >= 300) { http_err = E_FAIL; break; }
-                    const char *p = hdrs.c_str();
-                    while (*p) {
-                        const char *eol = strstr(p, "\r\n");
-                        size_t len = eol ? (size_t)(eol - p) : strlen(p);
-                        if (len > 15 && !strncasecmp(p, "Content-Length:", 15)) {
-                            const char *v = p + 15, *end = p + len;
-                            while (v < end && (*v == ' ' || *v == '\t')) v++;
-                            bool valid_cl = (v < end);
-                            while (v < end && *v != ' ' && *v != '\t') {
-                                if (*v < '0' || *v > '9' || expected_len > (UINT64_MAX - 9ULL) / 10ULL) { valid_cl = false; break; }
-                                expected_len = expected_len * 10ULL + (uint64_t)(*v++ - '0');
-                            }
-                            if (!valid_cl) { http_err = NS_E_SERVER_NOT_FOUND_; break; }
-                            has_cl = true;
-                            break;
-                        }
-                        if (!eol) break;
-                        p = eol + 2;
-                    }
-                    if (http_err < 0) break;
-                    mfd = memfd_create("tt_mf_http", MFD_CLOEXEC);
-                    if (mfd < 0) { http_err = E_OUTOFMEMORY; break; }
-                    if (!tail.empty()) {
-                        if (!tt_write_all_fd(mfd, tail.data(), tail.size())) { http_err = E_FAIL; break; }
-                        body_len += tail.size();
-                    }
-                    have_hdrs = true;
-                } else {
-                    if (!tt_write_all_fd(mfd, buf, (size_t)n)) { http_err = E_FAIL; break; }
-                    body_len += (uint64_t)n;
-                }
-            }
-            close(sock);
-            if (http_err < 0) { if (mfd >= 0) close(mfd); free(u); return http_err; }
-            if (!clean_eof || !have_hdrs || (has_cl && body_len < expected_len)) {
-                if (mfd >= 0) close(mfd);
-                free(u);
-                return NS_E_SERVER_NOT_FOUND_;
-            }
-            lseek(mfd, 0, SEEK_SET);
-            FileStream *fs = new (std::nothrow) FileStream(mfd, 1 /* READ */);
-            if (!fs) { close(mfd); free(u); return E_OUTOFMEMORY; }
-            IMFAttributes_ *attrs = nullptr;
-            if (fs->QueryInterface(IID_IMFAttributes, (void **)&attrs) >= 0 && attrs) {
-                std::string eff = "http://" + host_hdr + path;
-                std::vector<WCHAR> wurl(eff.size() + 1);
-                for (size_t i = 0; i < eff.size(); i++) wurl[i] = (WCHAR)(unsigned char)eff[i];
-                wurl[eff.size()] = 0;
-                attrs->SetString(MF_BYTESTREAM_EFFECTIVE_URL_, wurl.data());
-                /* Extract Content-Type and Last-Modified headers if present */
-                const char *p = hdrs.c_str();
-                while (*p) {
-                    const char *eol = strstr(p, "\r\n");
-                    size_t len = eol ? (size_t)(eol - p) : strlen(p);
-                    if (len > 13 && !strncasecmp(p, "Content-Type:", 13)) {
-                        const char *v = p + 13;
-                        const char *end = p + len;
-                        while (v < end && (*v == ' ' || *v == '\t')) v++;
-                        while (end > v && (end[-1] == ' ' || end[-1] == '\t')) end--;
-                        std::vector<WCHAR> wct((size_t)(end - v) + 1);
-                        for (size_t i = 0; i < (size_t)(end - v); i++) wct[i] = (WCHAR)(unsigned char)v[i];
-                        wct[(size_t)(end - v)] = 0;
-                        attrs->SetString(MF_BYTESTREAM_CONTENT_TYPE, wct.data());
-                    } else if (len > 14 && !strncasecmp(p, "Last-Modified:", 14)) {
-                        const char *v = p + 14;
-                        const char *end = p + len;
-                        while (v < end && (*v == ' ' || *v == '\t')) v++;
-                        while (end > v && (end[-1] == ' ' || end[-1] == '\t')) end--;
-                        uint64_t ft = 0;
-                        if (parse_rfc1123_http_date_ft100(v, (size_t)(end - v), &ft))
-                            attrs->SetBlob(MF_BYTESTREAM_LAST_MODIFIED_TIME_, (const BYTE *)&ft, sizeof ft);
-                    }
-                    if (!eol) break;
-                    p = eol + 2;
-                }
-                attrs->Release();
-            }
+            IMFByteStream_ *bs = nullptr;
+            HRESULT hr = resolve_http_bytestream(u, cancel_res, &bs);
             free(u);
+            if (hr < 0) return hr;
             *type = OBJ_BYTESTREAM;
-            *out = fs;
+            *out = bs;
             return S_OK;
         }
     }
@@ -3334,6 +3341,22 @@ HRESULT resolve_url(const WCHAR *url, DWORD flags, tt::IUnknown *props, DWORD *t
                 if (!(flags & RES_DISABLE_LOCAL_PLUGINS) && has_local_bsh_for_url(url)) {
                     HRESULT lhr = try_local_bytestream_handlers(bs, url, flags, props, type, out);
                     if (lhr >= 0) { hr = lhr; handled = true; }
+                }
+                if (!handled) {
+                    IMFMediaSource_ *src = nullptr;
+                    hr = create_source(nullptr, bs, &src);
+                    if (hr >= 0) { *type = OBJ_MEDIASOURCE; *out = src; }
+                }
+                bs->Release();
+            }
+        } else if (strncasecmp(u, "https://", 8) == 0) {
+            IMFByteStream_ *bs = nullptr;
+            hr = resolve_http_bytestream(u, cancel_res, &bs);
+            if (hr >= 0 && bs) {
+                bool handled = false;
+                if (!(flags & RES_DISABLE_LOCAL_PLUGINS) && has_local_bsh_for_url(url)) {
+                    HRESULT bhr = try_local_bytestream_handlers(bs, url, flags, props, type, out);
+                    if (bhr >= 0) { hr = bhr; handled = true; }
                 }
                 if (!handled) {
                     IMFMediaSource_ *src = nullptr;
@@ -3375,8 +3398,8 @@ class SourceResolver final : public tt::Com<SourceResolver, IMFSourceResolver_> 
         Job *j = (Job *)p;
         HRESULT hr;
         DWORD type = OBJ_INVALID; tt::IUnknown *obj = nullptr;
-        hr = j->bs ? resolve_bytestream(j->bs, j->url, j->flags, j->props, &type, &obj) : resolve_url(j->url, j->flags, j->props, &type, &obj);
-        if (j->res->cancelled) {
+        hr = j->bs ? resolve_bytestream(j->bs, j->url, j->flags, j->props, &type, &obj) : resolve_url(j->url, j->flags, j->props, &type, &obj, j->res);
+        if (j->res->is_cancelled()) {
             if (obj && tt_probe_com_iface(obj, 3, true)) {
                 IMFMediaSource_ *s = nullptr;
                 HRESULT qhr;
@@ -3537,7 +3560,7 @@ public:
         if (!cancel) return E_POINTER;
         ResolverResult *r = ResolverResult::try_acquire(cancel);
         if (!r) return E_INVALIDARG;
-        r->cancelled = true;
+        r->cancel();
         r->Release();
         return S_OK;
     }
