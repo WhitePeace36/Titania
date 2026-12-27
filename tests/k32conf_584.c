@@ -246,8 +246,12 @@ static void actctx_frames(void)
     cs_flags = 0;
     if (!(code2 = setjmp(cs_jmp))) DeactivateActCtx(0, c1);
     CHECK((DWORD)code2 == 0xC015000F && (cs_flags & EXCEPTION_NONCONTINUABLE) && teb_act_stack()->active == f2);
+    cs_flags = 0;
     if (!(code2 = setjmp(cs_jmp))) DeactivateActCtx(0, (ULONG_PTR)0x7654320);
-    CHECK((DWORD)code2 == 0xC0150010 && teb_act_stack()->active == f2);
+    CHECK((DWORD)code2 == 0xC000000D && (cs_flags & EXCEPTION_NONCONTINUABLE) && teb_act_stack()->active == f2);
+    cs_flags = 0;
+    if (!(code2 = setjmp(cs_jmp))) DeactivateActCtx(0, c2 ^ (ULONG_PTR)0x100);
+    CHECK((DWORD)code2 == 0xC0150010 && (cs_flags & EXCEPTION_NONCONTINUABLE) && teb_act_stack()->active == f2);
     CHECK(rtl_off != NULL);
     if (rtl_off && !(code2 = setjmp(cs_jmp))) rtl_off(0, c1);
     CHECK((DWORD)code2 == 0xC015000F && teb_act_stack()->active == f2);

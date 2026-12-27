@@ -739,12 +739,13 @@ static void test_user32_props_zorder_menu(void)
     for (int i = 1; i <= 10; i++) {
         CHECK(GetPropW(parent, (LPCWSTR)(ULONG_PTR)(WORD)i) == (HANDLE)(uintptr_t)(0x200 + i), "GetPropW atom %d", i);
     }
-    CHECK(GetPropW(parent, L"#123") == (HANDLE)(uintptr_t)0x301, "GetPropW #123 distinct from atom");
-    CHECK(GetPropW(parent, (LPCWSTR)(ULONG_PTR)(WORD)123) == (HANDLE)(uintptr_t)0x302, "GetPropW atom 123 distinct");
+    /* Win11 26100 (S121-LU-06): L"#123" and MAKEINTATOM(123) share the same 16-bit integer atom */
+    CHECK(GetPropW(parent, L"#123") == (HANDLE)(uintptr_t)0x302, "GetPropW #123 unified with atom 123");
+    CHECK(GetPropW(parent, (LPCWSTR)(ULONG_PTR)(WORD)123) == (HANDLE)(uintptr_t)0x302, "GetPropW atom 123 unified with #123");
 
     g_enum_count = 0;
     EnumPropsW(parent, enum_prop_cb);
-    CHECK(g_enum_count == 36, "EnumPropsW count=%d expected 36", g_enum_count);
+    CHECK(g_enum_count == 35, "EnumPropsW count=%d expected 35", g_enum_count);
 
     /* Remove half and re-verify */
     for (int i = 0; i < 12; i++) {

@@ -830,15 +830,18 @@ static void test_h13s9_orpc_proxy_qi_and_ndr_unwind(void)
             g_prot_out_page = out_page;
             slot.expect_code = STATUS_ACCESS_VIOLATION;
             slot.caught = 0;
+            volatile HRESULT qhr = S_OK;
             if (setjmp(slot.jb) == 0) {
                 slot.active = 1;
-                (void)IUnknown_QueryInterface(proxy_unk, &IID_IH13OrpcProt, out_page);
+                qhr = IUnknown_QueryInterface(proxy_unk, &IID_IH13OrpcProt, out_page);
                 slot.active = 0;
             }
             g_prot_out_page = NULL;
             DWORD oldp = 0;
             VirtualProtect(out_page, 4096, PAGE_READWRITE, &oldp);
-            CHECK(slot.caught == 1, "9c ndr_proxy *out AV caught cleanly off-lock (caught=%ld)", (long)slot.caught);
+            CHECK(qhr == E_POINTER && slot.caught == 0 && *out_page == NULL,
+                  "9c ndr_proxy *out PAGE_READONLY returns E_POINTER cleanly off-lock (hr=0x%08lx caught=%ld out=%p)",
+                  (unsigned long)qhr, (long)slot.caught, *out_page);
 
             /* Subsequent QI hits cached m->itfs and proves m->lock is NOT wedged! */
             *out_page = NULL;
