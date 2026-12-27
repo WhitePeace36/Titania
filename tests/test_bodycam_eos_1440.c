@@ -125,17 +125,24 @@ static void check_teb_tids(void)
 
 static void check_ntdll_so_mapped(int want)
 {
-#ifdef _WIN64
     DWORD mlen = 0;
     char *maps = slurp_file("Z:\\proc\\self\\maps", &mlen);
     CHECK(maps != NULL && mlen > 0);
-    int has = (maps && strstr(maps, "/ntdll.so") != NULL) ? 1 : 0;
-    if (has != want) printf("  maps ntdll.so=%d (want %d)\n", has, want);
-    CHECK(has == want);
-    free(maps);
+#ifdef _WIN64
+    const char *unix_path = "/x86_64-unix/ntdll.so";
+    int has_unix = (maps && strstr(maps, unix_path) != NULL) ? 1 : 0;
+    int has_any = (maps && strstr(maps, "/ntdll.so") != NULL) ? 1 : 0;
+    int ok = want == 1 ? has_unix : (want == 2 ? (has_any && !has_unix) : !has_any);
+    if (!ok) printf("  maps ntdll.so want=%d has_unix=%d has_any=%d\n", want, has_unix, has_any);
+    CHECK(ok);
 #else
-    (void)want;
+    if (want == 0) {
+        int has_any = (maps && strstr(maps, "/ntdll.so") != NULL) ? 1 : 0;
+        if (has_any) printf("  i386 maps unexpectedly had /ntdll.so\n");
+        CHECK(!has_any);
+    }
 #endif
+    free(maps);
 }
 
 int main(int argc, char **argv)
@@ -150,6 +157,33 @@ int main(int argc, char **argv)
         check_teb_tids();
         check_ntdll_so_mapped(1);
         if (!fails) printf("EOS_CHILD OK\n");
+        return fails ? 1 : 0;
+    }
+
+    if (argc >= 2 && !strcmp(argv[1], "--eos-fallback")) {
+        check_cmdline_comm(want_cmd, want_comm, "--eos-fallback", NULL, NULL);
+        check_teb_tids();
+        check_ntdll_so_mapped(2);
+        if (!fails) printf("EOS_FALLBACK OK\n");
+        return fails ? 1 : 0;
+    }
+
+    if (argc >= 2 && !strcmp(argv[1], "--eos-gpa")) {
+        check_cmdline_comm(want_cmd, want_comm, "--eos-gpa", NULL, NULL);
+        check_teb_tids();
+        check_ntdll_so_mapped(1);
+#ifdef _WIN64
+        HMODULE k32 = GetModuleHandleA("kernel32.dll");
+        CHECK(k32 != NULL);
+        DWORD (WINAPI *gcpid)(void) = (DWORD (WINAPI *)(void))GetProcAddress(k32, "GetCurrentProcessId");
+        CHECK(gcpid != NULL && gcpid() == GetCurrentProcessId());
+        static const unsigned char sentinel[8] = { 0, 1, 2, 3, 4, 5, 6, 7 };
+        FARPROC got = GetProcAddress((HMODULE)(uintptr_t)0xe08, (LPCSTR)sentinel);
+        if (got != (FARPROC)(uintptr_t)0x1440e08ULL)
+            printf("  GetProcAddress(0xe08, sentinel) = %p (want 0x1440e08)\n", (void *)got);
+        CHECK(got == (FARPROC)(uintptr_t)0x1440e08ULL);
+#endif
+        if (!fails) printf("EOS_GPA OK\n");
         return fails ? 1 : 0;
     }
 

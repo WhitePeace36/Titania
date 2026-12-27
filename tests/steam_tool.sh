@@ -77,7 +77,8 @@ SMALL=$T/small/steam
 package() {
 pack
 ck "layout: entry point, manifests, runtime, deps" '[ -x "$P/proton" ] && [ -f "$P/compatibilitytool.vdf" ] && [ -f "$P/toolmanifest.vdf" ] &&
-    [ -x "$P/titania/x86_64/titania" ] && [ -f "$P/titania/x86_64/ntdll.so" ] && [ -f "$P/titania/dxvk/x64/d3d11.dll" ] &&
+    [ -x "$P/titania/x86_64/titania" ] && [ -f "$P/titania/x86_64/ntdll.so" ] && same "$P/titania/x86_64/ntdll.so" "$P/titania/x86_64/x86_64-unix/ntdll.so" &&
+    [ -f "$P/titania/dxvk/x64/d3d11.dll" ] &&
     [ -f "$P/titania/vkd3d-proton/x86/d3d12.dll" ] && [ "$(cat "$P/version")" = 9.9-test ] && [ -f "$P/LICENSE" ]'
 ck "wine64-preloader standalone binary and wine64 hard link of stripped 64-bit runtime" '[ -x "$P/titania/x86_64/wine64-preloader" ] && ! same "$P/titania/x86_64/titania" "$P/titania/x86_64/wine64-preloader" && same "$P/titania/x86_64/titania" "$P/titania/x86_64/wine64"'
 [ -x "$B32/titania" ] && ck "i386/wine-preloader standalone binary and i386/wine hard link of stripped 32-bit runtime" '[ -x "$P/titania/i386/wine-preloader" ] && ! same "$P/titania/i386/titania" "$P/titania/i386/wine-preloader" && same "$P/titania/i386/titania" "$P/titania/i386/wine"'
@@ -91,7 +92,7 @@ ck "vkd3d, 64-bit FFmpeg, lib, fonts, lsteamclient, licences and VERSIONS packag
     [ -f "$P/titania/fonts/LICENSE" ] && [ -f "$P/titania/lsteamclient/x86_64-windows/standin.dll" ] && [ -f "$P/titania/LICENSE.openssl" ] &&
     [ "$(cat "$P/VERSIONS")" = "DXVK test" ]'
 ck "build-time parts of deps/ not packaged (static OpenSSL, headers)" '[ ! -e "$P/titania/openssl" ] && [ ! -e "$P/titania/include" ]'
-if [ -x "$B32/titania" ]; then ck "32-bit runtime packaged" '[ -x "$P/titania/i386/titania" ] && [ -f "$P/titania/i386/ntdll.so" ]'; fi
+if [ -x "$B32/titania" ]; then ck "32-bit runtime packaged" '[ -x "$P/titania/i386/titania" ] && [ -f "$P/titania/i386/ntdll.so" ] && same "$P/titania/i386/ntdll.so" "$P/titania/i386/i386-unix/ntdll.so"'; fi
 ck "compatibilitytool.vdf parses" 'vdf_ok "$P/compatibilitytool.vdf" >"$T/ct"'
 ck "compatibilitytool.vdf: internal name, install_path ., display name, windows->linux" '
     grep -qx "compatibilitytools/compat_tools/Titania-9.9-test/install_path=." "$T/ct" &&

@@ -13,8 +13,8 @@
 #   Titania-<version>/proton                       entry point (Steam verbs, also umu-launcher)
 #   Titania-<version>/compatibilitytool.vdf        registers the tool with Steam ("Titania 0.1.0 (g54192bd)")
 #   Titania-<version>/toolmanifest.vdf             "/proton %verb%", no Steam Linux Runtime (docs/STEAM.md)
-#   Titania-<version>/titania/x86_64/{titania,ntdll.so}   the runtimes (the layout of make install,
-#   Titania-<version>/titania/i386/{titania,ntdll.so}     so they find their DXVK / VKD3D-Proton at ../)
+#   Titania-<version>/titania/x86_64/{titania,ntdll.so,x86_64-unix/ntdll.so} the runtimes (the layout of make install,
+#   Titania-<version>/titania/i386/{titania,ntdll.so,i386-unix/ntdll.so}     so they find their DXVK / VKD3D-Proton at ../)
 #   Titania-<version>/titania/x86_64/wine64-preloader     static -nostdlib preloader (EOS Easy Anti-Cheat, docs/ANTICHEAT.md)
 #   Titania-<version>/titania/x86_64/wine64               hard link of x86_64/titania
 #   Titania-<version>/titania/i386/wine-preloader         static -nostdlib 32-bit preloader
@@ -149,8 +149,12 @@ do_build() {
         for f in "$tmp"/titania/*/titania "$tmp"/titania/*/ntdll.so "$tmp"/titania/*/wine*-preloader; do [ -f "$f" ] && strip --strip-debug "$f"; done
     fi
     # hard links made after strip (which writes a new file); install's cp -a keeps them links
+    mkdir -p "$tmp/titania/x86_64/x86_64-unix"
+    ln -f "$tmp/titania/x86_64/ntdll.so" "$tmp/titania/x86_64/x86_64-unix/ntdll.so"
     ln -f "$tmp/titania/x86_64/titania" "$tmp/titania/x86_64/wine64"
     if [ -f "$tmp/titania/i386/titania" ]; then   # a 32-bit bootstrapper; the 64-bit game it starts runs as <its dir>/wine64-preloader <its dir>/wine64
+        mkdir -p "$tmp/titania/i386/i386-unix"
+        ln -f "$tmp/titania/i386/ntdll.so" "$tmp/titania/i386/i386-unix/ntdll.so"
         ln -f "$tmp/titania/i386/titania" "$tmp/titania/i386/wine"
         ln -f "$tmp/titania/x86_64/wine64-preloader" "$tmp/titania/i386/wine64-preloader"
         ln -f "$tmp/titania/x86_64/titania" "$tmp/titania/i386/wine64"

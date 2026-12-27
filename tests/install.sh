@@ -41,8 +41,9 @@ ck "ALLOW_PARTIAL=1 names what is missing" 'grep -q "lacks.* fonts.*(ALLOW_PARTI
 M=$D/usr/lib/titania/install-manifest
 ck "manifest written" '[ -f "$M" ]'
 ck "binary symlink" '[ -L "$D/usr/bin/titania" ] && [ "$(readlink "$D/usr/bin/titania")" = /usr/lib/titania/x86_64/titania ]'
-ck "runtime and ntdll.so installed" '[ -x "$D/usr/lib/titania/x86_64/titania" ] && [ -f "$D/usr/lib/titania/x86_64/ntdll.so" ]'
+ck "runtime and ntdll.so (+ x86_64-unix/ntdll.so hard link) installed" '[ -x "$D/usr/lib/titania/x86_64/titania" ] && [ -f "$D/usr/lib/titania/x86_64/ntdll.so" ] && [ -f "$D/usr/lib/titania/x86_64/x86_64-unix/ntdll.so" ] && [ "$(stat -c %i "$D/usr/lib/titania/x86_64/ntdll.so")" = "$(stat -c %i "$D/usr/lib/titania/x86_64/x86_64-unix/ntdll.so")" ] && grep -qx /usr/lib/titania/x86_64/x86_64-unix/ "$M" && grep -qx /usr/lib/titania/x86_64/x86_64-unix/ntdll.so "$M"'
 ck "wine64-preloader standalone static binary and wine64 hard link of x86_64/titania" '[ -x "$D/usr/lib/titania/x86_64/wine64-preloader" ] && [ "$(stat -c %i "$D/usr/lib/titania/x86_64/titania")" != "$(stat -c %i "$D/usr/lib/titania/x86_64/wine64-preloader")" ] && [ "$(stat -c %i "$D/usr/lib/titania/x86_64/titania")" = "$(stat -c %i "$D/usr/lib/titania/x86_64/wine64")" ] && grep -qx /usr/lib/titania/x86_64/wine64-preloader "$M" && grep -qx /usr/lib/titania/x86_64/wine64 "$M"'
+[ -x "${B}32/titania" ] && ck "i386/i386-unix/ntdll.so hard link of i386/ntdll.so" '[ -f "$D/usr/lib/titania/i386/i386-unix/ntdll.so" ] && [ "$(stat -c %i "$D/usr/lib/titania/i386/ntdll.so")" = "$(stat -c %i "$D/usr/lib/titania/i386/i386-unix/ntdll.so")" ] && grep -qx /usr/lib/titania/i386/i386-unix/ "$M" && grep -qx /usr/lib/titania/i386/i386-unix/ntdll.so "$M"'
 [ -x "${B}32/titania" ] && ck "i386/wine-preloader standalone static binary and i386/wine hard link of i386/titania" '[ -x "$D/usr/lib/titania/i386/wine-preloader" ] && [ "$(stat -c %i "$D/usr/lib/titania/i386/titania")" != "$(stat -c %i "$D/usr/lib/titania/i386/wine-preloader")" ] && [ "$(stat -c %i "$D/usr/lib/titania/i386/titania")" = "$(stat -c %i "$D/usr/lib/titania/i386/wine")" ] && grep -qx /usr/lib/titania/i386/wine-preloader "$M" && grep -qx /usr/lib/titania/i386/wine "$M"'
 [ -x "${B}32/titania" ] && ck "i386/wine64-preloader and i386/wine64 hard links to x86_64" '[ "$(stat -c %i "$D/usr/lib/titania/x86_64/wine64-preloader")" = "$(stat -c %i "$D/usr/lib/titania/i386/wine64-preloader")" ] && [ "$(stat -c %i "$D/usr/lib/titania/x86_64/titania")" = "$(stat -c %i "$D/usr/lib/titania/i386/wine64")" ] && grep -qx /usr/lib/titania/i386/wine64-preloader "$M" && grep -qx /usr/lib/titania/i386/wine64 "$M"'
 # every installed file and link is in the manifest, every manifest entry exists
@@ -63,6 +64,14 @@ ck "installed runtime runs hello.exe" 'printf "%s" "$out" | grep -q kernel32=yes
 if [ -x "${B}32/titania" ] && [ -f "${B}32/tests/hello.exe" ]; then
     out=$(cd "${B}32/tests" && TITANIA32= "$D/usr/lib/titania/x86_64/titania" hello.exe 2>&1)
     ck "installed 64-bit runtime hands a PE32 program to lib/titania/i386" 'printf "%s" "$out" | grep -q kernel32=yes'
+fi
+if [ -f "$B/tests/anticheat.exe" ]; then
+    out=$(cd "$B/tests" && TITANIA_ANTICHEAT=1 EAC_LAUNCHERDIR=/nowhere "$D/usr/lib/titania/x86_64/wine64-preloader" "$D/usr/lib/titania/x86_64/wine64" anticheat.exe eos-maps 1 ntdll-so 1 2>&1)
+    ck "installed x86_64 wine64-preloader maps x86_64-unix/ntdll.so" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
+    if [ -x "${B}32/titania" ]; then
+        out=$(cd "$B/tests" && TITANIA_ANTICHEAT=1 EAC_LAUNCHERDIR=/nowhere "$D/usr/lib/titania/i386/wine64-preloader" "$D/usr/lib/titania/i386/wine64" anticheat.exe eos-maps 1 ntdll-so 1 2>&1)
+        ck "installed i386/wine64-preloader maps x86_64/x86_64-unix/ntdll.so" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
+    fi
 fi
 
 # Titania's own DXVK/VKD3D-Proton: after TITANIA_DLL_PATH, before Proton's (the last fallback), staged into system32/SysWOW64

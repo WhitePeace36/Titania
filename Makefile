@@ -197,6 +197,7 @@ $(OBJS): $(DEPS_SSL) $(DEPS_XKB) $(DEPS_LIBS) $(wildcard $(FFMPEG_INC)/libavcode
 
 # plain `make` builds the runtime for $(ARCH) (default x86_64); `make all` builds everything
 .DEFAULT_GOAL := runtime
+UNIXARCH   := $(if $(filter i386,$(ARCH)),i386,x86_64)
 PRELOADER  := $(if $(filter i386,$(ARCH)),wine,wine64)-preloader
 WINELOADER := $(if $(filter i386,$(ARCH)),wine,wine64)
 PRELOADER_CFLAGS := $(ARCHFLAGS) -O2 -Wall -Wextra -fno-stack-protector -fno-builtin -ffreestanding -fno-asynchronous-unwind-tables -fno-unwind-tables $(if $(filter i386,$(ARCH)),-fno-pie -fno-pic,-fPIE)
@@ -204,7 +205,7 @@ PRELOADER_LDFLAGS := -static -no-pie -nostdlib -Wl,-e,_start -Wl,--build-id=none
 # the 32-bit build directory also holds the 64-bit preloader + wine64 hard link (below), made by whichever build runs
 # when both runtimes exist
 PRE64_IN32 := $(if $(filter i386,$(ARCH)),$(if $(wildcard $(BUILD_64)/wine64-preloader),$(BUILD)/wine64-preloader) $(if $(wildcard $(BUILD_64)/titania),$(BUILD)/wine64),$(if $(wildcard $(BUILD_32)/titania),$(BUILD_32)/wine64-preloader $(BUILD_32)/wine64))
-runtime: $(BUILD)/titania $(BUILD)/ntdll.so $(BUILD)/$(PRELOADER) $(BUILD)/$(WINELOADER) $(PRE64_IN32)
+runtime: $(BUILD)/titania $(BUILD)/ntdll.so $(BUILD)/$(UNIXARCH)-unix/ntdll.so $(BUILD)/$(PRELOADER) $(BUILD)/$(WINELOADER) $(PRE64_IN32)
 ubsan asan:
 	$(MAKE) SAN=$@ runtime test-bins
 tsan:
@@ -248,9 +249,13 @@ $(BUILD_32)/wine64-preloader: $(BUILD_64)/wine64-preloader
 $(BUILD_32)/wine64: $(BUILD_64)/titania
 	ln -f $< $@
 
-# Wine/Proton unix libraries need "ntdll.so": an empty library with that soname (src/unixlib.cpp)
+# Wine/Proton unix libraries need "ntdll.so": an empty library with that soname (src/unixlib.cpp);
+# also linked under $(UNIXARCH)-unix/ntdll.so to match Wine/Proton's /proc/self/maps layout (EOS EAC)
 $(BUILD)/ntdll.so: | $(BUILD)
-	$(CC) $(ARCHFLAGS) -shared -nostdlib -Wl,-soname,ntdll.so -o $@ -x c /dev/null
+	$(CC) $(ARCHFLAGS) -shared -nostdlib -Wl,-soname,ntdll.so -o $@.tmp -x c /dev/null
+	mv -f $@.tmp $@
+$(BUILD)/$(UNIXARCH)-unix/ntdll.so: $(BUILD)/ntdll.so
+	mkdir -p $(dir $@) && ln -f $< $@
 
 $(BUILD)/audio.o $(BUILD)/audio_pw.o: src/audio_be.h
 $(BUILD)/ntdll_syscalls_ext.o $(BUILD)/ntdll_alpc_ext.o: src/ntdll_alpc_internal.h
@@ -952,7 +957,6 @@ $(patsubst %,$(BUILD)/tests/%.exe,audio dpi dwm i386_user_limit_500 ime iocp msg
 $(BUILD)/tests/dshow.exe $(BUILD)/tests/files.exe $(BUILD)/tests/debugapi.exe $(BUILD)/tests/sync.exe $(BUILD)/tests/process.exe $(BUILD)/tests/test_small_batch2_1440.exe: tests/parts.h
 $(BUILD)/tests/wave_1012_audit15_18.exe: tests/wave_1012_fx_blobs.h
 # a Wine-style split DLL for the unix-library host (<arch>-windows/unixtest.dll + <arch>-unix/unixtest.so)
-UNIXARCH := $(if $(filter i386,$(ARCH)),i386,x86_64)
 UNIXCC   := $(CC) $(if $(filter i386,$(ARCH)),-m32,)
 $(BUILD)/tests/unixcall.exe: tests/unixcall.c $(BUILD)/tests/$(UNIXARCH)-windows/unixtest.dll $(BUILD)/tests/$(UNIXARCH)-unix/unixtest.so $(BUILD)/tests/$(UNIXARCH)-unix/oncelib.so $(BUILD)/tests/forkprobe.so | $(BUILD)/tests
 	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS)
@@ -1055,6 +1059,7 @@ $(BUILD)/tests/anticheat.exe: tests/anticheat.c tests/anticheat_dll.c tests/anti
 	$(UNIXCC) -O2 -shared -fPIC -DROLE=4 -o $(ACFIX)/dlopen_hook.so tests/anticheat_unix.c -ldl
 	for r in launcher eos other belauncher; do $(WINDRES) -o $(ACFIX)/$${r}_rc.o tests/anticheat_$$r.rc && $(MINGW) -O2 -static -o $(ACFIX)/anticheat_$$r.exe $< $(ACFIX)/$${r}_rc.o || exit 1; done
 	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS)
+$(BUILD)/tests/test_bodycam_eos_1440.exe: | $(BUILD)/tests/anticheat.exe
 # Phase 3.3 EAC + BattlEye bridge mock fixtures (real PE DLLs + Linux ELF .so bridges)
 P3ACFIX := $(BUILD)/tests/p3_ac_fix_1440
 $(BUILD)/tests/test_p3_eac_battleye_1440.exe: tests/test_p3_eac_battleye_1440.c tests/p3_ac_bridge_pe.c tests/p3_ac_bridge_unix.c $(BUILD)/ntdll.so | $(BUILD)/tests

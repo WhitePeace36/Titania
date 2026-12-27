@@ -423,7 +423,6 @@ static void cmd_eos_maps(int backed)
             CHECK(ok);
         }
     }
-    free(maps);
 #else
     (void)backed;
 #endif
@@ -431,17 +430,19 @@ static void cmd_eos_maps(int backed)
 
 static void cmd_ntdll_so(int want)
 {
-#ifdef _WIN64
     DWORD len = 0;
     char *maps = slurp("Z:\\proc\\self\\maps", &len);
     CHECK(maps && len);
-    int has = maps && strstr(maps, "/ntdll.so") != NULL;
-    CHECK(has == want);
-    if (has != want) printf("FAIL ntdll-so: want=%d has=%d\n", want, has);
-    free(maps);
+#ifdef _WIN64
+    const char *unix_path = "/x86_64-unix/ntdll.so";
 #else
-    (void)want;
+    const char *unix_path = "/i386-unix/ntdll.so";
 #endif
+    int has_unix = maps && strstr(maps, unix_path) != NULL;
+    int has_any = maps && strstr(maps, "/ntdll.so") != NULL;
+    int ok = want == 1 ? has_unix : (want == 2 ? (has_any && !has_unix) : !has_any);
+    CHECK(ok);
+    if (!ok) printf("FAIL ntdll-so: want=%d has_unix=%d has_any=%d\n", want, has_unix, has_any);
 }
 
 int main(int argc, char **argv)

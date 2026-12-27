@@ -339,7 +339,7 @@ ck "EOS game via static $PRE $LDR: 3 prctls, no libc.so at PRCTL #1, $LDR mapped
 if [ "$X" = x64 ]; then
     rm -f "$T/dlhook.log"
     out=$(cd "$B/tests" && HOME="$EMPTY" TITANIA_ANTICHEAT=1 EAC_LAUNCHERDIR=/nowhere TT_TRACE_LD_PRELOAD="$FIX/dlopen_hook.so" TT_DLHOOK_LOG="$T/dlhook.log" python3 -I ../../tests/prctl_trace.py "$(dirname "$R")/$PRE" "$(dirname "$R")/$LDR" anticheat.exe comm 2>"$T/err" | tr -d '\r')
-    ck "EOS game via static $PRE $LDR + LD_PRELOAD: no libc.so at PRCTL #1 and LD_PRELOAD runs after" 'printf "%s" "$out" | grep -q "^PRCTLS 15 1499557217 15$" && printf "%s" "$out" | grep -q "^MAPS@NAME1 libc=0 ldr=1 pre=1$" && printf "%s" "$out" | grep -q "^COMM anticheat.exe$" && [ "$(head -n 1 "$T/dlhook.log")" = "DLHOOK ntdll.so orig=1 teb=1 ldr=1 maps=1 pro=1 ntso=0" ] && grep -q "^DLHOOK kernel32.so orig=1 teb=1 ldr=1 maps=1 pro=1 ntso=1$" "$T/dlhook.log"'
+    ck "EOS game via static $PRE $LDR + LD_PRELOAD: no libc.so at PRCTL #1 and LD_PRELOAD runs after" 'printf "%s" "$out" | grep -q "^PRCTLS 15 1499557217 15$" && printf "%s" "$out" | grep -q "^MAPS@NAME1 libc=0 ldr=1 pre=1$" && printf "%s" "$out" | grep -q "^COMM anticheat.exe$" && [ "$(head -n 1 "$T/dlhook.log")" = "DLHOOK x86_64-unix/ntdll.so orig=1 teb=1 ldr=1 maps=1 pro=1 ntso=0" ] && grep -q "^DLHOOK kernel32.so orig=1 teb=1 ldr=1 maps=1 pro=1 ntso=1$" "$T/dlhook.log"'
 fi
 out=$(run "$EMPTY" EAC_LAUNCHERDIR=/nowhere -- anticheat.exe comm | tr -d '\r')
 ck "EOS game, no variable set: named after its program" 'printf "%s" "$out" | grep -q "^COMM anticheat.exe$"'
@@ -380,10 +380,15 @@ if [ $X = x64 ]; then
     ck "EOS game with TITANIA_EAC=0: x64 base DLLs remain file-backed and ntdll.so is not preloaded" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
     rm -f "$T/dlhook.log"
     out=$(run "$EMPTY" TITANIA_ANTICHEAT=1 EAC_LAUNCHERDIR=/nowhere LD_PRELOAD="$FIX/dlopen_hook.so" TT_DLHOOK_LOG="$T/dlhook.log" -- anticheat.exe comm | tr -d '\r')
-    ck "EOS game: original thread makes no pre-TEB dlopen, preloads ntdll.so then kernel32.so and kernelbase.so with TEB, PEB->Ldr, file-backed maps and hookable GetProcAddress" 'printf "%s" "$out" | grep -q "^COMM anticheat.exe$" && ! grep -q "^EARLY_DLOPEN " "$T/dlhook.log" && [ "$(head -n 1 "$T/dlhook.log")" = "DLHOOK ntdll.so orig=1 teb=1 ldr=1 maps=1 pro=1 ntso=0" ] && grep -q "^DLHOOK kernel32.so orig=1 teb=1 ldr=1 maps=1 pro=1 ntso=1$" "$T/dlhook.log" && grep -q "^DLHOOK kernelbase.so orig=1 teb=1 ldr=1 maps=1 pro=1 ntso=1$" "$T/dlhook.log"'
+    ck "EOS game: original thread makes no pre-TEB dlopen, preloads x86_64-unix/ntdll.so then kernel32.so and kernelbase.so with TEB, PEB->Ldr, file-backed maps and hookable GetProcAddress" 'printf "%s" "$out" | grep -q "^COMM anticheat.exe$" && ! grep -q "^EARLY_DLOPEN " "$T/dlhook.log" && [ "$(head -n 1 "$T/dlhook.log")" = "DLHOOK x86_64-unix/ntdll.so orig=1 teb=1 ldr=1 maps=1 pro=1 ntso=0" ] && grep -q "^DLHOOK kernel32.so orig=1 teb=1 ldr=1 maps=1 pro=1 ntso=1$" "$T/dlhook.log" && grep -q "^DLHOOK kernelbase.so orig=1 teb=1 ldr=1 maps=1 pro=1 ntso=1$" "$T/dlhook.log"'
     rm -f "$T/dlhook.log"
     out=$(run "$EMPTY" TITANIA_PREFIX="$T/prefix-fresh-dl" TITANIA_ANTICHEAT=1 EAC_LAUNCHERDIR=/nowhere LD_PRELOAD="$FIX/dlopen_hook.so" TT_DLHOOK_LOG="$T/dlhook.log" -- anticheat.exe comm | tr -d '\r')
-    ck "EOS game on fresh prefix: zero pre-TEB dlopen on original thread, ntdll.so preloaded, and Fonts still synced" 'printf "%s" "$out" | grep -q "^COMM anticheat.exe$" && ! grep -q "^EARLY_DLOPEN " "$T/dlhook.log" && [ "$(head -n 1 "$T/dlhook.log")" = "DLHOOK ntdll.so orig=1 teb=1 ldr=1 maps=1 pro=1 ntso=0" ] && grep -q "^DLHOOK kernel32.so orig=1 teb=1 ldr=1 maps=1 pro=1 ntso=1$" "$T/dlhook.log" && grep -q "^DLHOOK kernelbase.so orig=1 teb=1 ldr=1 maps=1 pro=1 ntso=1$" "$T/dlhook.log" && [ -d "$T/prefix-fresh-dl/drive_c/windows/Fonts" ]'
+    ck "EOS game on fresh prefix: zero pre-TEB dlopen on original thread, x86_64-unix/ntdll.so preloaded, and Fonts still synced" 'printf "%s" "$out" | grep -q "^COMM anticheat.exe$" && ! grep -q "^EARLY_DLOPEN " "$T/dlhook.log" && [ "$(head -n 1 "$T/dlhook.log")" = "DLHOOK x86_64-unix/ntdll.so orig=1 teb=1 ldr=1 maps=1 pro=1 ntso=0" ] && grep -q "^DLHOOK kernel32.so orig=1 teb=1 ldr=1 maps=1 pro=1 ntso=1$" "$T/dlhook.log" && grep -q "^DLHOOK kernelbase.so orig=1 teb=1 ldr=1 maps=1 pro=1 ntso=1$" "$T/dlhook.log" && [ -d "$T/prefix-fresh-dl/drive_c/windows/Fonts" ]'
+    # fallback when x86_64-unix/ntdll.so is absent: falls back cleanly to bare ntdll.so
+    FB=$T/fb-unix; mkdir -p "$FB"; cp "$R" "$FB/titania"; cp "$(dirname "$R")/ntdll.so" "$FB/"
+    rm -f "$T/dlhook.log"
+    out=$(cd "$B/tests" && HOME="$EMPTY" TITANIA_ANTICHEAT=1 EAC_LAUNCHERDIR=/nowhere LD_PRELOAD="$FIX/dlopen_hook.so" TT_DLHOOK_LOG="$T/dlhook.log" "$FB/titania" anticheat.exe ntdll-so 2 2>"$T/err" | tr -d '\r')
+    ck "EOS game without x86_64-unix/ntdll.so falls back to bare ntdll.so" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK$" && [ "$(head -n 1 "$T/dlhook.log")" = "DLHOOK ntdll.so orig=1 teb=1 ldr=1 maps=1 pro=1 ntso=0" ] && grep -q "^DLHOOK kernel32.so orig=1 teb=1 ldr=1 maps=1 pro=1 ntso=2$" "$T/dlhook.log"'
     rm -f "$T/dlhook.log"
     out=$(run "$EMPTY" LD_PRELOAD="$FIX/dlopen_hook.so" TT_DLHOOK_LOG="$T/dlhook.log" -- anticheat.exe comm | tr -d '\r')
     ck "ordinary process: no dlopen on the original thread" 'printf "%s" "$out" | grep -q "^COMM anticheat.exe$" && [ ! -s "$T/dlhook.log" ]'
@@ -391,6 +396,13 @@ if [ $X = x64 ]; then
     out=$(run "$EMPTY" TITANIA_EAC=0 EAC_LAUNCHERDIR=/nowhere LD_PRELOAD="$FIX/dlopen_hook.so" TT_DLHOOK_LOG="$T/dlhook.log" -- anticheat.exe comm | tr -d '\r')
     ck "EOS game with TITANIA_EAC=0: no dlopen on the original thread" 'printf "%s" "$out" | grep -q "^COMM anticheat.exe$" && [ ! -s "$T/dlhook.log" ]'
 else
+    out=$(run "$EMPTY" -- anticheat.exe ntdll-so 0)
+    ck "ordinary process (i386): ntdll.so is not preloaded" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
+    out=$(run "$H" TITANIA_ANTICHEAT=1 -- anticheat.exe load "$DLL" bridge ntdll-so 1)
+    ck "i386 unixlib load maps i386-unix/ntdll.so" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
+    FB32=$T/fb32-unix; mkdir -p "$FB32"; cp "$R" "$FB32/titania"; cp "$(dirname "$R")/ntdll.so" "$FB32/"
+    out=$(cd "$B/tests" && HOME="$H" TITANIA_ANTICHEAT=1 "$FB32/titania" anticheat.exe load "$DLL" bridge ntdll-so 2 2>"$T/err")
+    ck "i386 unixlib load without i386-unix/ntdll.so falls back to bare ntdll.so" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
     rm -f "$T/dlhook.log"
     out=$(run "$EMPTY" TITANIA_ANTICHEAT=1 EAC_LAUNCHERDIR=/nowhere LD_PRELOAD="$FIX/dlopen_hook.so" TT_DLHOOK_LOG="$T/dlhook.log" -- anticheat.exe comm | tr -d '\r')
     ck "EOS game (i386): no dlopen on the original thread" 'printf "%s" "$out" | grep -q "^COMM anticheat.exe$" && [ ! -s "$T/dlhook.log" ]'
@@ -471,6 +483,8 @@ if [ "$WARCH" = x86_64 ] && [ -x "$B32/titania" ] && [ -f "$B32/tests/anticheat.
     ck "32-bit dir's wine64-preloader wine64 Z:\\...\\x64.exe: runs in the 64-bit runtime under that name" 'printf "%s" "$out" | grep -q "^SELF $B32/wine64-preloader$" && printf "%s" "$out" | grep -qi "^MODULE Z:.*anticheat.exe$" && printf "%s" "$out" | grep -q "^ARGC 1$"'
     out=$(cd "$T" && HOME="$EMPTY" TITANIA_ANTICHEAT=1 EAC_LAUNCHERDIR=/nowhere python3 -I "$PT" "$B32/wine64-preloader" "$B32/wine64" "$EXE" comm 2>"$T/err" | tr -d '\r')
     ck "32-bit dir's wine64-preloader wine64: 3 prctls, no libc.so at PRCTL #1, wine64 mapped, cmdline shifted" 'printf "%s" "$out" | grep -q "^PRCTLS 15 1499557217 15$" && printf "%s" "$out" | grep -q "^NAMES wine64 anticheat.exe$" && printf "%s" "$out" | grep -q "^EXECS 0$" && printf "%s" "$out" | grep -q "^MAPS@NAME1 libc=0 ldr=1 pre=1$" && printf "%s" "$out" | grep -q "^CMDLINE@NAME1 $B32/wine64$" && printf "%s" "$out" | grep -q "^COMM anticheat.exe$"'
+    out=$(cd "$T" && HOME="$EMPTY" TITANIA_ANTICHEAT=1 EAC_LAUNCHERDIR=/nowhere "$B32/wine64-preloader" "$B32/wine64" "$EXE" eos-maps 1 ntdll-so 1 2>"$T/err" | tr -d '\r')
+    ck "32-bit dir's wine64-preloader wine64 EOS child maps 64-bit x86_64-unix/ntdll.so" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
     if [ -f "$B/tests/process.exe" ]; then
         PROC=$(cd "$B/tests" && pwd)/process.exe
         HB=$T/hb; mkdir -p "$HB"

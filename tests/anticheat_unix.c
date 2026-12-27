@@ -24,6 +24,56 @@ int fake_eac_client(void) { return 77; }
 #include <unistd.h>
 #if defined(__x86_64__)
 #include <asm/prctl.h>
+#include <sys/mman.h>
+
+static void *(__attribute__((ms_abi)) *orig_gpa_tail)(void *, const char *);
+static void *__attribute__((ms_abi)) hook_gpa(void *h, const char *name)
+{
+    if (h == (void *)(uintptr_t)0xe08 && name && (uintptr_t)name >= 0x10000 &&
+        name[0] == 0 && name[1] == 1 && name[2] == 2)
+        return (void *)(uintptr_t)0x1440e08ULL;
+    return orig_gpa_tail(h, name);
+}
+static void *(__attribute__((ms_abi)) *orig_gpafc_tail)(void *, const char *, void *);
+static void *__attribute__((ms_abi)) hook_gpafc(void *h, const char *name, void *caller)
+{
+    if (h == (void *)(uintptr_t)0xe08 && name && (uintptr_t)name >= 0x10000 &&
+        name[0] == 0 && name[1] == 1 && name[2] == 2)
+        return (void *)(uintptr_t)0x1440e08ULL;
+    return orig_gpafc_tail(h, name, caller);
+}
+static int check_pro14(const uint8_t *fn)
+{
+    if (!fn) return 0;
+    for (int i = 0; i < 14; i++)
+        if (fn[i] == 0xCC || (i < 13 && fn[i] == 0xFF && fn[i + 1] == 0x25)) return 0;
+    return 1;
+}
+static int install_detour(uint8_t *fn, void *dst_fn, void **tail_out)
+{
+    if (!check_pro14(fn)) return 0;
+    /* Real EAC-style trampoline: copy the 24-byte plain prologue verbatim, then jump to fn + 24. */
+    uint8_t *tramp = mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (tramp == MAP_FAILED) return 0;
+    memcpy(tramp, fn, 24);
+    uint8_t back[14] = { 0xFF, 0x25, 0, 0, 0, 0 };
+    uint64_t cont = (uint64_t)(uintptr_t)(fn + 24);
+    memcpy(back + 6, &cont, 8);
+    memcpy(tramp + 24, back, 14);
+    uintptr_t ps = (uintptr_t)fn & ~(uintptr_t)0xFFF;
+    uintptr_t pe = ((uintptr_t)fn + 14 + 0xFFF) & ~(uintptr_t)0xFFF;
+    if (mprotect((void *)ps, pe - ps, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+        munmap(tramp, 4096);
+        return 0;
+    }
+    *tail_out = tramp;
+    uint8_t patch[14] = { 0xFF, 0x25, 0, 0, 0, 0 };
+    uint64_t dst = (uint64_t)(uintptr_t)dst_fn;
+    memcpy(patch + 6, &dst, 8);
+    memcpy(fn, patch, 14);
+    mprotect((void *)ps, pe - ps, PROT_READ | PROT_EXEC);
+    return 1;
+}
 
 static int w16_ieq(const uint16_t *w, unsigned bytes, const char *s)
 {
@@ -52,7 +102,7 @@ static int maps_has_vma(const char *maps, uintptr_t addr, const char *perm, cons
     }
     return 0;
 }
-static uint8_t *find_export_gpa(uint8_t *base)
+static uint8_t *find_export_named(uint8_t *base, const char *want)
 {
     uint32_t pe_off = *(const uint32_t *)(base + 0x3c);
     uint32_t exp_rva = *(const uint32_t *)(base + pe_off + 0x88);
@@ -62,9 +112,10 @@ static uint8_t *find_export_gpa(uint8_t *base)
     const uint32_t *names = (const uint32_t *)(base + *(const uint32_t *)(base + exp_rva + 32));
     const uint16_t *ords = (const uint16_t *)(base + *(const uint32_t *)(base + exp_rva + 36));
     for (uint32_t i = 0; i < nnames; i++)
-        if (!strcmp((const char *)base + names[i], "GetProcAddress")) return base + funcs[ords[i]];
+        if (!strcmp((const char *)base + names[i], want)) return base + funcs[ords[i]];
     return NULL;
 }
+static uint8_t *find_export_gpa(uint8_t *base) { return find_export_named(base, "GetProcAddress"); }
 #endif
 void *dlopen(const char *path, int flags)
 {
@@ -77,17 +128,23 @@ void *dlopen(const char *path, int flags)
         const char *tag = NULL;
         if (path) {
             size_t pl = strlen(path);
-            if (pl >= 9 && !strcmp(path + pl - 9, "/ntdll.so")) tag = "ntdll.so";
+            if (pl >= 21 && !strcmp(path + pl - 21, "/x86_64-unix/ntdll.so")) tag = "x86_64-unix/ntdll.so";
+            else if (pl >= 9 && !strcmp(path + pl - 9, "/ntdll.so")) tag = "ntdll.so";
             else if (pl >= 24 && !strcmp(path + pl - 24, "/x86_64-unix/kernel32.so")) tag = "kernel32.so";
             else if (pl >= 26 && !strcmp(path + pl - 26, "/x86_64-unix/kernelbase.so")) tag = "kernelbase.so";
         }
         if (tag) {
             unsigned long gs = 0;
-            int teb_ok = 0, ldr_ok = 0, maps_ok = 0, pro_ok = 0, ntso_ok = 0;
-            uint8_t *k32 = NULL, *kb = NULL;
+            int teb_ok = 0, tid_ok = 0, ldr_ok = 0, maps_ok = 0, pro_ok = 0, ntso_ok = 0, hooked = 0;
+            uint8_t *k32 = NULL, *kb = NULL, *gpa = NULL;
             if (syscall(SYS_arch_prctl, ARCH_GET_GS, &gs) == 0 && gs) {
                 if (*(unsigned long *)(gs + 0x30) == gs && *(unsigned long *)(gs + 0x60) != 0) teb_ok = 1;
                 if (teb_ok) {
+                    uint64_t want_wid = (uint64_t)(4u * (uint32_t)syscall(SYS_gettid) + 4u);
+                    if (*(const uint64_t *)(gs + 0x48) == want_wid &&
+                        *(const uint64_t *)(gs + 0x7E0) == want_wid &&
+                        *(const uint32_t *)(gs + 0x7F4) == (uint32_t)want_wid)
+                        tid_ok = 1;
                     uint8_t *peb = *(uint8_t **)(gs + 0x60);
                     uint8_t *ldr = *(uint8_t **)(peb + 0x18);
                     if (ldr) {
@@ -113,28 +170,34 @@ void *dlopen(const char *path, int flags)
                     while (mlen + 1 < 512 * 1024 && (r = read(mfd, mbuf + mlen, 512 * 1024 - 1 - mlen)) > 0) mlen += (size_t)r;
                     close(mfd);
                     mbuf[mlen] = 0;
-                    ntso_ok = strstr(mbuf, "/ntdll.so") != NULL;
+                    if (strstr(mbuf, "/x86_64-unix/ntdll.so")) ntso_ok = 1;
+                    else if (strstr(mbuf, "/ntdll.so")) ntso_ok = 2;
                     uint32_t pe_off = *(const uint32_t *)(k32 + 0x3c);
                     uint32_t exp_rva = *(const uint32_t *)(k32 + pe_off + 0x88);
                     int hdr_ok = maps_has_vma(mbuf, (uintptr_t)k32, "r--", "/kernel32.dll");
                     int txt_ok = maps_has_vma(mbuf, (uintptr_t)k32 + 0x1000, "r-x", "/kernel32.dll");
                     int dir_ok = exp_rva && maps_has_vma(mbuf, (uintptr_t)k32 + exp_rva, "r--", "/kernel32.dll");
-                    uint8_t *gpa = dir_ok ? find_export_gpa(k32) : NULL;
+                    gpa = dir_ok ? find_export_gpa(k32) : NULL;
                     int gpa_ok = gpa && maps_has_vma(mbuf, (uintptr_t)gpa, "r-x", "/kernel32.dll");
                     maps_ok = hdr_ok && txt_ok && dir_ok && gpa_ok;
-                    if (gpa) {
-                        pro_ok = 1;
-                        for (int i = 0; i < 14; i++)
-                            if (gpa[i] == 0xCC || (i < 13 && gpa[i] == 0xFF && gpa[i + 1] == 0x25)) pro_ok = 0;
-                    }
+                    pro_ok = check_pro14(gpa);
                 }
                 free(mbuf);
             }
+            const char *hmode = getenv("TT_DLHOOK_INSTALL_GPA");
+            if (hmode && orig && teb_ok && tid_ok && ldr_ok && maps_ok && pro_ok && ntso_ok == 1) {
+                if (!strcmp(hmode, "kernel32") && !strcmp(tag, "kernel32.so"))
+                    hooked = install_detour(gpa, (void *)&hook_gpa, (void **)&orig_gpa_tail);
+                else if (!strcmp(hmode, "kernelbase") && !strcmp(tag, "kernelbase.so") && kb)
+                    hooked = install_detour(find_export_named(kb, "GetProcAddressForCaller"),
+                                            (void *)&hook_gpafc, (void **)&orig_gpafc_tail);
+            }
             int fd = open(logp, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
             if (fd >= 0) {
-                char line[160];
-                int n = snprintf(line, sizeof line, "DLHOOK %s orig=%d teb=%d ldr=%d maps=%d pro=%d ntso=%d\n",
-                                 tag, orig, teb_ok, ldr_ok, maps_ok, pro_ok, ntso_ok);
+                char line[224];
+                int n = snprintf(line, sizeof line, "DLHOOK %s orig=%d teb=%d ldr=%d maps=%d pro=%d ntso=%d\n%s%s%s",
+                                 tag, orig, teb_ok && (!orig || tid_ok), ldr_ok, maps_ok, pro_ok, ntso_ok,
+                                 hooked ? "GPA_HOOKED " : "", hooked ? hmode : "", hooked ? "\n" : "");
                 if (n > 0) {
                     size_t wlen = (size_t)n < sizeof line ? (size_t)n : sizeof line - 1;
                     if (write(fd, line, wlen) < 0) {}

@@ -6,10 +6,10 @@
 #
 # Layout (LIBDIR defaults to $PREFIX/lib):
 #   $BINDIR/titania                         symlink to the 64-bit runtime
-#   $LIBDIR/titania/x86_64/titania          64-bit runtime, with its ntdll.so (Wine unix libraries)
+#   $LIBDIR/titania/x86_64/titania          64-bit runtime, with its ntdll.so and x86_64-unix/ntdll.so (Wine unix libraries)
 #   $LIBDIR/titania/x86_64/wine64-preloader static -nostdlib ELF preloader (EOS Easy Anti-Cheat, docs/ANTICHEAT.md)
 #   $LIBDIR/titania/x86_64/wine64           hard link of x86_64/titania (mapped by wine64-preloader)
-#   $LIBDIR/titania/i386/titania            32-bit runtime (when build32/titania exists), its ntdll.so,
+#   $LIBDIR/titania/i386/titania            32-bit runtime (when build32/titania exists), its ntdll.so and i386-unix/ntdll.so,
 #                                           wine-preloader (static ELF) and wine (hard link of i386/titania)
 #   $LIBDIR/titania/i386/wine64-preloader   hard link of x86_64/wine64-preloader (32-bit bootstrapper's 64-bit game)
 #   $LIBDIR/titania/i386/wine64             hard link of x86_64/titania (mapped by i386/wine64-preloader)
@@ -117,15 +117,19 @@ do_install() {
     trap 'rm -f "$tmpman"' EXIT
     own_dir "$TTLIB"
     own_dir "$TTLIB/x86_64"
+    own_dir "$TTLIB/x86_64/x86_64-unix"
     file 755 "$BUILD/titania" "$TTLIB/x86_64/titania"
     file 755 "$BUILD/ntdll.so" "$TTLIB/x86_64/ntdll.so"
+    hardlink "$TTLIB/x86_64/ntdll.so" "$TTLIB/x86_64/x86_64-unix/ntdll.so"
     file 755 "$BUILD/wine64-preloader" "$TTLIB/x86_64/wine64-preloader"
     hardlink "$TTLIB/x86_64/titania" "$TTLIB/x86_64/wine64"
     if [ -x "$BUILD32/titania" ]; then
         [ -x "$BUILD32/wine-preloader" ] || die "$BUILD32/wine-preloader missing: run make all32 first"
         own_dir "$TTLIB/i386"
+        own_dir "$TTLIB/i386/i386-unix"
         file 755 "$BUILD32/titania" "$TTLIB/i386/titania"
         file 755 "$BUILD32/ntdll.so" "$TTLIB/i386/ntdll.so"
+        hardlink "$TTLIB/i386/ntdll.so" "$TTLIB/i386/i386-unix/ntdll.so"
         file 755 "$BUILD32/wine-preloader" "$TTLIB/i386/wine-preloader"
         hardlink "$TTLIB/i386/titania" "$TTLIB/i386/wine"
         hardlink "$TTLIB/x86_64/wine64-preloader" "$TTLIB/i386/wine64-preloader"
