@@ -266,9 +266,17 @@ static void test_odbc(void)
     CHECK(p_SQLSetConnectAttrA(dbc, SQL_ATTR_CURRENT_CATALOG, (SQLPOINTER)"sw94_cat", SQL_NTS) == SQL_SUCCESS,
           "unconn SetConnectAttrA(CURRENT_CATALOG)");
 
-    /* Unconnected GetConnectAttrW(CONNECTION_DEAD / CONNECTION_TIMEOUT / CURRENT_CATALOG / 88888) -> 08003 */
-    const SQLINTEGER kUnconn[] = { SQL_ATTR_CONNECTION_DEAD, SQL_ATTR_CONNECTION_TIMEOUT, SQL_ATTR_CURRENT_CATALOG, 88888 };
-    for (int i = 0; i < 4; i++) {
+    /* Unconnected GetConnectAttrW(CURRENT_CATALOG) returns cached catalog on Win11 26100 */
+    {
+        SQLWCHAR cat[16] = {0}; sl = -1;
+        CHECK(p_SQLGetConnectAttrW(dbc, SQL_ATTR_CURRENT_CATALOG, cat, sizeof(cat), &sl) == SQL_SUCCESS &&
+              sl == 16 && wcscmp(cat, L"sw94_cat") == 0,
+              "unconn getconn CURRENT_CATALOG sl=%d cat=%ls", (int)sl, cat);
+    }
+
+    /* Unconnected GetConnectAttrW(CONNECTION_DEAD / CONNECTION_TIMEOUT / 88888) -> 08003 */
+    const SQLINTEGER kUnconn[] = { SQL_ATTR_CONNECTION_DEAD, SQL_ATTR_CONNECTION_TIMEOUT, 88888 };
+    for (int i = 0; i < 3; i++) {
         SQLWCHAR cat[16]; sl = -1;
         CHECK(p_SQLGetConnectAttrW(dbc, kUnconn[i], cat, sizeof(cat), &sl) == SQL_ERROR && sl == -1, "unconn getconn %d", i);
         CHECK(p_SQLGetDiagRecW(SQL_HANDLE_DBC, dbc, 1, st, &nat, msg, 128, &ml) == SQL_SUCCESS && wcscmp(st, L"08003") == 0, "unconn getconn 08003 %d", i);

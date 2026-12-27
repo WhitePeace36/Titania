@@ -840,8 +840,8 @@ static void test_hidp(void)
     CHECK(HidP_GetUsageValue(HidP_Input, HID_USAGE_PAGE_GENERIC, 0, HID_USAGE_GENERIC_RZ, &v, pp, r, 5) == HIDP_STATUS_USAGE_NOT_FOUND);
     CHECK(HidP_GetScaledUsageValue(HidP_Input, HID_USAGE_PAGE_GENERIC, 0, HID_USAGE_GENERIC_X, &sv, pp, r, 5) == HIDP_STATUS_SUCCESS && sv == -127);
     CHECK(HidP_GetScaledUsageValue(HidP_Input, HID_USAGE_PAGE_GENERIC, 0, HID_USAGE_GENERIC_HATSWITCH, &sv, pp, r, 5) == HIDP_STATUS_SUCCESS && sv == 135);
-    r[4] = 0x0F;   /* the hat's null state */
-    CHECK(HidP_GetScaledUsageValue(HidP_Input, HID_USAGE_PAGE_GENERIC, 0, HID_USAGE_GENERIC_HATSWITCH, &sv, pp, r, 5) == HIDP_STATUS_VALUE_OUT_OF_RANGE && sv == 0);
+    r[4] = 0x0F;   /* the hat's null state (HasNull=1 -> Win11 26100 returns HIDP_STATUS_NULL) */
+    CHECK(HidP_GetScaledUsageValue(HidP_Input, HID_USAGE_PAGE_GENERIC, 0, HID_USAGE_GENERIC_HATSWITCH, &sv, pp, r, 5) == HIDP_STATUS_NULL && sv == 0);
     r[4] = 0x03;
     /* HidP_GetUsages (buttons) */
     USAGE u[8]; ULONG nu = 8;
@@ -998,7 +998,7 @@ static void test_i8042(void)
     /* Print Screen and Pause */
     CHECK(xlate(0x46, MAKE, &m, "e02a e037") && xlate(0x46, BRK, &m, "e0b7 e0aa"));
     CHECK(xlate(0xE2, MAKE, &m, "38") && xlate(0x46, MAKE, &m, "54") && xlate(0x46, BRK, &m, "d4") && xlate(0xE2, BRK, &m, "b8"));   /* Alt: SysRq */
-    CHECK(xlate(0x48, MAKE, &m, "e11d45e19dc5") && xlate(0x48, BRK, &m, ""));
+    CHECK(xlate(0x48, MAKE, &m, "e11d45") && xlate(0x48, BRK, &m, "e19dc5"));
     CHECK(xlate(0xE0, MAKE, &m, "1d") && xlate(0x48, MAKE, &m, "e046e0c6") && xlate(0xE0, BRK, &m, "9d"));   /* Ctrl: Break */
     /* a list: one call per key, up to the first zero */
     USAGE keys[4] = { 0x04, 0x05, 0, 0x06 };

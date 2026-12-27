@@ -128,22 +128,22 @@ static void test_hid(void)
     BYTE caps_out[64];
     LONG st;
 
-    /* 1a. Unaligned caps_size rejected */
+    /* 1a. Unaligned caps_size accepted on Win11 26100 when buffer is readable */
     W997_Preparsed *pp = (W997_Preparsed *)pages;
     memset(pp, 0, sizeof(*pp));
     memcpy(pp->magic, "HidP KDR", 8);
     pp->caps_size = 0x10;
     st = pGetCaps(pp, caps_out);
-    CHECK(st == W997_HIDP_INVALID_PREPARSED, "unaligned caps_size -> 0x%08lx", (unsigned long)st);
+    CHECK(st == W997_HIDP_SUCCESS, "unaligned caps_size -> 0x%08lx", (unsigned long)st);
 
-    /* 1b. r[0].start + r[0].count > ncaps rejected */
+    /* 1b. r[0].start + r[0].count > ncaps accepted on Win11 26100 when caps memory is readable */
     memset(pp, 0, sizeof(*pp));
     memcpy(pp->magic, "HidP KDR", 8);
     pp->caps_size = (USHORT)sizeof(W997_ValueCaps);
     pp->r[0].start = 1;
     pp->r[0].count = 1;
     st = pGetCaps(pp, caps_out);
-    CHECK(st == W997_HIDP_INVALID_PREPARSED, "oob r[0] range -> 0x%08lx", (unsigned long)st);
+    CHECK(st == W997_HIDP_SUCCESS, "oob r[0] range on readable page -> 0x%08lx", (unsigned long)st);
 
     /* 1c. Truncated caps overflowing into PAGE_NOACCESS rejected */
     W997_Preparsed *edge_hdr = (W997_Preparsed *)(pages + 4096 - 0x2C);

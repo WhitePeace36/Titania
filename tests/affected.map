@@ -16886,3 +16886,7 @@ src/crypt_msg.cpp                    ^test_s124_w2_sec_dpapi_1440\b
 src/security_sd.cpp                  ^test_s124_w2_sec_dpapi_1440\b
 src/credman.cpp                      ^test_s124_w2_sec_dpapi_1440\b
 tests/test_s124_w2_sec_dpapi_1440.c  ^test_s124_w2_sec_dpapi_1440\b
+# Sweep-124 Wave 5 (S124-OPEN-25..33 hid/odbc32 Win11 26100 parity)
+src/hid.cpp                          ^test_s124_w5_hid_odbc_1440\b
+src/odbc32.cpp                       ^test_s124_w5_hid_odbc_1440\b
+tests/test_s124_w5_hid_odbc_1440.c   ^test_s124_w5_hid_odbc_1440\b
