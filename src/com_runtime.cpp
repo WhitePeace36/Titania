@@ -354,7 +354,7 @@ static WINAPI HRESULT tt_CoRegisterClassObject(const GUID *clsid, tt::IUnknown *
 {
     long apt = tt_com_apartment();
     if (apt < 0) return CO_E_NOTINITIALIZED;   /* before the arguments */
-    if (!(ctx & 0x7u) || (ctx & ~0x3Fu) || (flags & ~0x1Fu) || ((flags & 3u) == 3u)) return E_INVALIDARG;
+    if ((ctx & ~0x3Fu) || (flags & ~0x1Fu) || ((flags & 3u) == 3u)) return E_INVALIDARG;
     if (!cookie || !obj || !clsid) return E_INVALIDARG;
     GUID local_clsid;
     if (!tt_peek_copy(&local_clsid, clsid, sizeof(local_clsid)) || !tt_mem_writable(cookie, sizeof(DWORD))) return E_INVALIDARG;

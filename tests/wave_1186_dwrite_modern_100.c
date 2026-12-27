@@ -443,8 +443,10 @@ static void test_fontface_resource_paint_and_collections(IDWriteFactory8 *f8)
     DWRITE_GLYPH_IMAGE_FORMATS face_fmts = IDWriteFontFace4_GetGlyphImageFormats(ff4);
     CHECK((face_fmts & (DWRITE_GLYPH_IMAGE_FORMATS_TRUETYPE | DWRITE_GLYPH_IMAGE_FORMATS_CFF)) != 0);
     DWRITE_GLYPH_IMAGE_FORMATS gfmts = DWRITE_GLYPH_IMAGE_FORMATS_NONE;
-    CHECK(IDWriteFontFace4_GetGlyphImageFormats_(ff4, 1, 8, 64, &gfmts) == S_OK && gfmts != DWRITE_GLYPH_IMAGE_FORMATS_NONE);
-    CHECK(IDWriteFontFace4_GetGlyphImageFormats_(ff4, 1, 64, 8, &gfmts) == E_INVALIDARG);
+    /* Win11 26100 (S139-RP-01): 4-arg GetGlyphImageFormats returns S_OK + NONE (0) for monochrome TrueType glyphs
+     * and inverted ppem ranges, while 0-arg GetGlyphImageFormats() reports face-level TRUETYPE/CFF. */
+    CHECK(IDWriteFontFace4_GetGlyphImageFormats_(ff4, 1, 8, 64, &gfmts) == S_OK && gfmts == DWRITE_GLYPH_IMAGE_FORMATS_NONE);
+    CHECK(IDWriteFontFace4_GetGlyphImageFormats_(ff4, 1, 64, 8, &gfmts) == S_OK && gfmts == DWRITE_GLYPH_IMAGE_FORMATS_NONE);
     DWRITE_GLYPH_IMAGE_DATA img = {};
     void *img_ctx = BAD_PTR;
     CHECK(IDWriteFontFace4_GetGlyphImageData(ff4, 1, 16, DWRITE_GLYPH_IMAGE_FORMATS_PNG, &img, &img_ctx) == S_OK && img.imageData == NULL && img_ctx == NULL);

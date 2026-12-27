@@ -17754,3 +17754,10 @@ src/fiber.cpp                        ^test_teb_shell_reds_1440\b
 src/shell32_pidl.cpp                 ^test_teb_shell_reds_1440\b
 src/shell32_menu.cpp                 ^test_teb_shell_reds_1440\b
 tests/test_teb_shell_reds_1440.c     ^test_teb_shell_reds_1440\b
+src/directml.cpp                     ^test_stubs_p0_w6_1440\b
+src/wic.cpp                          ^test_stubs_p0_w6_1440\b
+src/dwrite.cpp                       ^test_stubs_p0_w6_1440\b
+src/xinput.cpp                       ^test_stubs_p0_w6_1440\b
+src/httpapi.cpp                      ^test_stubs_p0_w6_1440\b
+src/com_runtime.cpp                  ^test_stubs_p0_w6_1440\b
+tests/test_stubs_p0_w6_1440.c        ^test_stubs_p0_w6_1440\b

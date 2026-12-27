@@ -25,6 +25,7 @@
 #include "util/call_refs.h"
 #include "util/com_slots.h"
 #include "util/east_asian_fonts.h"
+#include "util/endian.h"
 #include "util/fd_io.h"
 #include "util/filetime.h"
 #include "util/guest_array.h"
@@ -1742,12 +1743,344 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
     }
 
     /* ---- IDWriteFontFace4 */
+    static bool dw_load_sfnt_buf(FT_Face face, FT_ULong tag, std::vector<uint8_t> &out)
+    {
+        FT_ULong len = 0;
+        if (FT_Load_Sfnt_Table(face, tag, 0, nullptr, &len) || len == 0) return false;
+        if ((uint64_t)len > out.max_size() || !tt::try_alloc_probe((size_t)len)) return false;
+        out.resize((size_t)len);
+        FT_ULong got = len;
+        if (FT_Load_Sfnt_Table(face, tag, 0, out.data(), &got) || got < len) { out.clear(); return false; }
+        return true;
+    }
+
+    static bool dw_gunzip(const uint8_t *src, size_t srclen, std::vector<uint8_t> &out)
+    {
+        z_stream zs = {};
+        if (inflateInit2(&zs, 16 + MAX_WBITS) != Z_OK) return false;
+        zs.next_in = const_cast<Bytef *>(src);
+        zs.avail_in = (uInt)std::min<size_t>(srclen, UINT_MAX);
+        size_t in_pos = zs.avail_in;
+        uint8_t tmp[2048];
+        out.clear();
+        int ret = Z_OK;
+        while (ret != Z_STREAM_END) {
+            if (zs.avail_in == 0 && in_pos < srclen) {
+                size_t rem = srclen - in_pos;
+                zs.next_in = const_cast<Bytef *>(src + in_pos);
+                zs.avail_in = (uInt)std::min<size_t>(rem, UINT_MAX);
+                in_pos += zs.avail_in;
+            }
+            zs.next_out = tmp;
+            zs.avail_out = sizeof(tmp);
+            ret = inflate(&zs, Z_NO_FLUSH);
+            if (ret != Z_OK && ret != Z_STREAM_END) { inflateEnd(&zs); out.clear(); return false; }
+            size_t have = sizeof(tmp) - zs.avail_out;
+            if (have > 0) {
+                size_t next_sz = 0;
+                if (!tt::checked_add(out.size(), have, &next_sz) || next_sz > out.max_size()) { inflateEnd(&zs); out.clear(); return false; }
+                if (next_sz > out.capacity()) {
+                    size_t cap = out.capacity() ? out.capacity() : 4096u;
+                    while (cap < next_sz) {
+                        if (__builtin_mul_overflow(cap, (size_t)2, &cap) || cap > out.max_size()) { cap = next_sz; break; }
+                    }
+                    if (!tt::try_alloc_probe(cap)) {
+                        cap = next_sz;
+                        if (!tt::try_alloc_probe(cap)) { inflateEnd(&zs); out.clear(); return false; }
+                    }
+                    out.reserve(cap);
+                }
+                out.insert(out.end(), tmp, tmp + have);
+            }
+            if (ret == Z_OK && zs.avail_in == 0 && in_pos >= srclen && have == 0) {
+                inflateEnd(&zs);
+                out.clear();
+                return false;
+            }
+        }
+        inflateEnd(&zs);
+        return !out.empty();
+    }
+
+    static bool dw_svg_glyph(FT_Face face, UINT16 glyph, std::vector<uint8_t> *out_bytes, UINT32 *out_uid)
+    {
+        std::vector<uint8_t> tbl;
+        if (!dw_load_sfnt_buf(face, 0x53564720 /* 'SVG ' */, tbl) || tbl.size() < 10) return false;
+        uint32_t list_off = tt_rd32_be(tbl.data() + 2);
+        if ((uint64_t)list_off + 2u > tbl.size()) return false;
+        uint16_t num = tt_rd16_be(tbl.data() + list_off);
+        uint64_t recs_end = (uint64_t)list_off + 2u + (uint64_t)num * 12u;
+        if (recs_end > tbl.size()) return false;
+        for (uint16_t i = 0; i < num; ++i) {
+            const uint8_t *r = tbl.data() + list_off + 2u + (size_t)i * 12u;
+            uint16_t g0 = tt_rd16_be(r + 0), g1 = tt_rd16_be(r + 2);
+            if (glyph < g0 || glyph > g1) continue;
+            uint32_t doff = tt_rd32_be(r + 4), dlen = tt_rd32_be(r + 8);
+            uint64_t abs_off = (uint64_t)list_off + (uint64_t)doff;
+            if (dlen == 0 || abs_off > tbl.size() || (uint64_t)dlen > tbl.size() - abs_off) return false;
+            if (!out_bytes) return true;
+            const uint8_t *doc = tbl.data() + abs_off;
+            if (dlen >= 2 && doc[0] == 0x1F && doc[1] == 0x8B) {
+                if (!dw_gunzip(doc, dlen, *out_bytes)) return false;
+            } else {
+                if ((size_t)dlen > out_bytes->max_size() || !tt::try_alloc_probe(dlen)) return false;
+                out_bytes->assign(doc, doc + dlen);
+            }
+            if (out_uid) *out_uid = (UINT32)i + 1u;
+            return true;
+        }
+        return false;
+    }
+
+    static int dw_sbix_tag_fmt(const uint8_t *tag)
+    {
+        if (!memcmp(tag, "png ", 4)) return DWRITE_GLYPH_IMAGE_FORMATS_PNG_;
+        if (!memcmp(tag, "jpg ", 4)) return DWRITE_GLYPH_IMAGE_FORMATS_JPEG_;
+        if (!memcmp(tag, "tiff", 4)) return DWRITE_GLYPH_IMAGE_FORMATS_TIFF_;
+        return DWRITE_GLYPH_IMAGE_FORMATS_NONE_;
+    }
+
+    static bool dw_sbix_glyph(FT_Face face, UINT16 glyph, UINT32 ppem_lo, UINT32 ppem_hi, int want_fmt,
+                              std::vector<uint8_t> *out_bytes, DWRITE_GLYPH_IMAGE_DATA_ *out_meta, int *out_fmts)
+    {
+        std::vector<uint8_t> tbl;
+        if (!dw_load_sfnt_buf(face, 0x73626978 /* 'sbix' */, tbl) || tbl.size() < 8) return false;
+        uint32_t nstrikes = tt_rd32_be(tbl.data() + 4);
+        uint32_t nglyphs = (uint32_t)face->num_glyphs;
+        if (glyph >= nglyphs || nstrikes == 0) return false;
+        if (8u + (uint64_t)nstrikes * 4u > tbl.size()) return false;
+
+        int found_fmts = 0;
+        uint32_t best_strike = UINT32_MAX;
+        uint16_t best_ppem = 0;
+        bool best_ge = false;
+        uint64_t best_off = 0, best_len = 0;
+        int16_t best_ox = 0, best_oy = 0;
+
+        for (uint32_t s = 0; s < nstrikes; ++s) {
+            uint32_t soff = tt_rd32_be(tbl.data() + 8u + (size_t)s * 4u);
+            uint64_t hdr_end = (uint64_t)soff + 4u + ((uint64_t)nglyphs + 1u) * 4u;
+            if (hdr_end > tbl.size()) continue;
+            uint16_t sp = tt_rd16_be(tbl.data() + soff);
+            if (out_fmts && (sp < ppem_lo || sp > ppem_hi)) continue;
+
+            UINT16 cur_g = glyph;
+            int16_t ox = 0, oy = 0;
+            uint64_t data_off = 0, data_len = 0;
+            int gfmt = DWRITE_GLYPH_IMAGE_FORMATS_NONE_;
+            for (int depth = 0; depth < 8; ++depth) {
+                uint32_t o0 = tt_rd32_be(tbl.data() + soff + 4u + (size_t)cur_g * 4u);
+                uint32_t o1 = tt_rd32_be(tbl.data() + soff + 4u + ((size_t)cur_g + 1u) * 4u);
+                if (o1 <= o0 || o1 - o0 < 8u) break;
+                uint64_t abs0 = (uint64_t)soff + (uint64_t)o0;
+                uint64_t abs1 = (uint64_t)soff + (uint64_t)o1;
+                if (abs1 > tbl.size()) break;
+                const uint8_t *gh = tbl.data() + abs0;
+                if (!memcmp(gh + 4, "dupe", 4)) {
+                    if (o1 - o0 < 10u) break;
+                    UINT16 target = tt_rd16_be(gh + 8);
+                    if (target >= nglyphs || target == cur_g) break;
+                    cur_g = target;
+                    continue;
+                }
+                gfmt = dw_sbix_tag_fmt(gh + 4);
+                ox = (int16_t)tt_rd16_be(gh + 0);
+                oy = (int16_t)tt_rd16_be(gh + 2);
+                data_off = abs0 + 8u;
+                data_len = (abs1 - abs0) - 8u;
+                break;
+            }
+            if (!gfmt || data_len == 0) continue;
+            found_fmts |= gfmt;
+            if (want_fmt && gfmt == want_fmt) {
+                bool is_ge = (sp >= ppem_lo);
+                bool take = (best_strike == UINT32_MAX) ||
+                            (is_ge && (!best_ge || sp < best_ppem)) ||
+                            (!is_ge && !best_ge && sp > best_ppem);
+                if (take) {
+                    best_strike = s; best_ppem = sp; best_ge = is_ge;
+                    best_off = data_off; best_len = data_len; best_ox = ox; best_oy = oy;
+                }
+            }
+        }
+        if (out_fmts) *out_fmts |= found_fmts;
+        if (!out_bytes) return found_fmts != 0;
+        if (best_strike == UINT32_MAX) return false;
+        if (best_len > UINT32_MAX || (uint64_t)best_len > out_bytes->max_size() || !tt::try_alloc_probe((size_t)best_len)) return false;
+        out_bytes->assign(tbl.data() + best_off, tbl.data() + best_off + best_len);
+        if (out_meta) {
+            out_meta->pixelsPerEm = best_ppem;
+            out_meta->uniqueDataId = (best_strike << 16) | glyph;
+            out_meta->horizontalLeftOrigin.x = best_ox;
+            out_meta->horizontalLeftOrigin.y = best_oy;
+            if (want_fmt == DWRITE_GLYPH_IMAGE_FORMATS_PNG_ && best_len >= 24 &&
+                !memcmp(out_bytes->data(), "\x89PNG\r\n\x1a\n", 8) &&
+                !memcmp(out_bytes->data() + 12, "IHDR", 4)) {
+                out_meta->pixelSize.width = tt_rd32_be(out_bytes->data() + 16);
+                out_meta->pixelSize.height = tt_rd32_be(out_bytes->data() + 20);
+            }
+        }
+        return true;
+    }
+
+    static bool dw_cbdt_glyph(FT_Face face, UINT16 glyph, UINT32 ppem_lo, UINT32 ppem_hi, int want_fmt,
+                              std::vector<uint8_t> *out_bytes, DWRITE_GLYPH_IMAGE_DATA_ *out_meta, int *out_fmts)
+    {
+        std::vector<uint8_t> cblc, cbdt;
+        if (!dw_load_sfnt_buf(face, 0x43424C43 /* 'CBLC' */, cblc) || cblc.size() < 8) return false;
+        if (!dw_load_sfnt_buf(face, 0x43424454 /* 'CBDT' */, cbdt) || cbdt.size() < 4) return false;
+        uint32_t nsizes = tt_rd32_be(cblc.data() + 4);
+        if (8u + (uint64_t)nsizes * 48u > cblc.size()) nsizes = (uint32_t)((cblc.size() - 8u) / 48u);
+
+        int found_fmts = 0;
+        uint32_t best_strike = UINT32_MAX;
+        uint16_t best_ppem = 0;
+        bool best_ge = false;
+        uint64_t best_off = 0, best_len = 0;
+        int32_t best_ox = 0, best_oy = 0;
+
+        for (uint32_t s = 0; s < nsizes; ++s) {
+            const uint8_t *st = cblc.data() + 8u + (size_t)s * 48u;
+            uint32_t sub_arr_off = tt_rd32_be(st + 0);
+            uint32_t num_sub = tt_rd32_be(st + 8);
+            uint16_t gfirst = tt_rd16_be(st + 40), glast = tt_rd16_be(st + 42);
+            uint8_t ppem_x = st[44], ppem_y = st[45], bpp = st[46];
+            uint16_t sp = ppem_y ? ppem_y : ppem_x;
+            if (glyph < gfirst || glyph > glast) continue;
+            if (out_fmts && (sp < ppem_lo || sp > ppem_hi)) continue;
+            if ((uint64_t)sub_arr_off + (uint64_t)num_sub * 8u > cblc.size()) continue;
+            for (uint32_t j = 0; j < num_sub; ++j) {
+                const uint8_t *se = cblc.data() + sub_arr_off + (size_t)j * 8u;
+                uint16_t fg = tt_rd16_be(se + 0), lg = tt_rd16_be(se + 2);
+                if (glyph < fg || glyph > lg) continue;
+                uint64_t ioff = (uint64_t)sub_arr_off + (uint64_t)tt_rd32_be(se + 4);
+                if (ioff + 8u > cblc.size()) break;
+                uint16_t idx_fmt = tt_rd16_be(cblc.data() + ioff);
+                uint16_t img_fmt = tt_rd16_be(cblc.data() + ioff + 2);
+                uint32_t img_base = tt_rd32_be(cblc.data() + ioff + 4);
+                uint64_t g_off = 0, g_end = 0;
+                uint32_t idx = (uint32_t)(glyph - fg);
+                if (idx_fmt == 1 && ioff + 8u + ((uint64_t)idx + 2u) * 4u <= cblc.size()) {
+                    g_off = (uint64_t)img_base + (uint64_t)tt_rd32_be(cblc.data() + ioff + 8u + (size_t)idx * 4u);
+                    g_end = (uint64_t)img_base + (uint64_t)tt_rd32_be(cblc.data() + ioff + 8u + ((size_t)idx + 1u) * 4u);
+                } else if (idx_fmt == 3 && ioff + 8u + ((uint64_t)idx + 2u) * 2u <= cblc.size()) {
+                    g_off = (uint64_t)img_base + (uint64_t)tt_rd16_be(cblc.data() + ioff + 8u + (size_t)idx * 2u);
+                    g_end = (uint64_t)img_base + (uint64_t)tt_rd16_be(cblc.data() + ioff + 8u + ((size_t)idx + 1u) * 2u);
+                }
+                if (g_end <= g_off || g_end > cbdt.size()) break;
+                if (img_fmt == 17 || img_fmt == 18 || img_fmt == 19) {
+                    size_t mhdr = (img_fmt == 17) ? 5u : ((img_fmt == 18) ? 8u : 0u);
+                    if (g_off + mhdr + 4u > g_end) break;
+                    uint32_t dlen = tt_rd32_be(cbdt.data() + g_off + mhdr);
+                    if (g_off + mhdr + 4u + dlen > g_end || dlen == 0) break;
+                    found_fmts |= DWRITE_GLYPH_IMAGE_FORMATS_PNG_;
+                    if (bpp == 32) found_fmts |= DWRITE_GLYPH_IMAGE_FORMATS_PREMULTIPLIED_B8G8R8A8_;
+                    if (want_fmt == DWRITE_GLYPH_IMAGE_FORMATS_PNG_) {
+                        bool is_ge = (sp >= ppem_lo);
+                        bool take = (best_strike == UINT32_MAX) ||
+                                    (is_ge && (!best_ge || sp < best_ppem)) ||
+                                    (!is_ge && !best_ge && sp > best_ppem);
+                        if (take) {
+                            best_strike = s; best_ppem = sp; best_ge = is_ge;
+                            best_off = g_off + mhdr + 4u; best_len = dlen;
+                            best_ox = (mhdr >= 5) ? (int8_t)cbdt[g_off + 2] : 0;
+                            best_oy = (mhdr >= 5) ? (int8_t)cbdt[g_off + 3] : 0;
+                        }
+                    }
+                }
+                break;
+            }
+        }
+        if (out_fmts) *out_fmts |= found_fmts;
+        if (!out_bytes) return found_fmts != 0;
+        if (best_strike == UINT32_MAX) return false;
+        if (best_len > UINT32_MAX || (uint64_t)best_len > out_bytes->max_size() || !tt::try_alloc_probe((size_t)best_len)) return false;
+        out_bytes->assign(cbdt.data() + best_off, cbdt.data() + best_off + best_len);
+        if (out_meta) {
+            out_meta->pixelsPerEm = best_ppem;
+            out_meta->uniqueDataId = 0x40000000u | (best_strike << 16) | glyph;
+            out_meta->horizontalLeftOrigin.x = best_ox;
+            out_meta->horizontalLeftOrigin.y = best_oy;
+            if (best_len >= 24 && !memcmp(out_bytes->data(), "\x89PNG\r\n\x1a\n", 8) &&
+                !memcmp(out_bytes->data() + 12, "IHDR", 4)) {
+                out_meta->pixelSize.width = tt_rd32_be(out_bytes->data() + 16);
+                out_meta->pixelSize.height = tt_rd32_be(out_bytes->data() + 20);
+            }
+        }
+        return true;
+    }
+
+    static bool dw_bgra_glyph(FT_Face face, UINT16 glyph, UINT32 ppem,
+                              std::vector<uint8_t> *out_bytes, DWRITE_GLYPH_IMAGE_DATA_ *out_meta)
+    {
+        if (!FT_HAS_COLOR(face)) return false;
+        UINT32 req = ppem ? ppem : 32u;
+        UINT32 used_ppem = req;
+        if (face->num_fixed_sizes > 0 && face->available_sizes) {
+            int best = 0;
+            for (int i = 1; i < face->num_fixed_sizes; ++i) {
+                uint32_t cur = (uint32_t)(face->available_sizes[i].y_ppem >> 6);
+                uint32_t bval = (uint32_t)(face->available_sizes[best].y_ppem >> 6);
+                bool cge = cur >= req, bge = bval >= req;
+                if ((cge && (!bge || cur < bval)) || (!cge && !bge && cur > bval)) best = i;
+            }
+            if (FT_Select_Size(face, best)) return false;
+            used_ppem = (uint32_t)(face->available_sizes[best].y_ppem >> 6);
+        } else {
+            if (FT_Set_Pixel_Sizes(face, 0, req)) return false;
+        }
+        if (FT_Load_Glyph(face, glyph, FT_LOAD_COLOR | FT_LOAD_RENDER)) return false;
+        const FT_Bitmap &bm = face->glyph->bitmap;
+        if (bm.pixel_mode != FT_PIXEL_MODE_BGRA || bm.width == 0 || bm.rows == 0 || !bm.buffer) return false;
+        size_t row_cb = 0, tot_cb = 0;
+        if (!tt::checked_mul((size_t)bm.width, (size_t)4, &row_cb) ||
+            !tt::checked_mul(row_cb, (size_t)bm.rows, &tot_cb) ||
+            tot_cb > UINT32_MAX || !tt::try_alloc_probe(tot_cb))
+            return false;
+        out_bytes->resize(tot_cb);
+        int pitch = bm.pitch;
+        for (unsigned y = 0; y < bm.rows; ++y) {
+            const uint8_t *src = pitch >= 0 ? (bm.buffer + (size_t)y * (size_t)pitch)
+                                            : (bm.buffer + (size_t)(bm.rows - 1 - y) * (size_t)(-pitch));
+            memcpy(out_bytes->data() + (size_t)y * row_cb, src, row_cb);
+        }
+        if (out_meta) {
+            out_meta->pixelsPerEm = used_ppem;
+            out_meta->pixelSize.width = bm.width;
+            out_meta->pixelSize.height = bm.rows;
+            out_meta->horizontalLeftOrigin.x = -face->glyph->bitmap_left;
+            out_meta->horizontalLeftOrigin.y = face->glyph->bitmap_top;
+            out_meta->uniqueDataId = 0x80000000u | ((used_ppem & 0x7FFFu) << 16) | glyph;
+        }
+        return true;
+    }
+
+    struct GlyphImageCtx { std::vector<uint8_t> bytes; };
+    static pthread_mutex_t &glyph_img_ctx_lock() { static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER; return m; }
+    static std::unordered_set<GlyphImageCtx *> &glyph_img_live() { static auto *s = new std::unordered_set<GlyphImageCtx *>(); return *s; }
+
     HRESULT WINAPI GetGlyphImageFormats(UINT16 glyph, UINT32 ppem_first, UINT32 ppem_last, DWRITE_GLYPH_IMAGE_FORMATS_ *formats) override
     {
-        if (!formats) return E_INVALIDARG;
+        if (!formats || !tt_mem_writable(formats, sizeof *formats)) {
+            tt_raise_av(true, formats);
+            return E_POINTER;
+        }
         *formats = DWRITE_GLYPH_IMAGE_FORMATS_NONE_;
-        if (ppem_first > ppem_last) return E_INVALIDARG;
-        *formats = dwrite_glyph_image_formats(data.get(), glyph);
+        if (ppem_first > ppem_last) return S_OK;
+        /* Win11 26100 (S139-RP-01): 4-arg GetGlyphImageFormats reports only image/color glyph formats
+         * (COLR/SVG/PNG/JPEG/TIFF/BGRA), returning NONE (0) for monochrome TrueType/CFF outline glyphs. */
+        int fmts = (int)dwrite_glyph_image_formats(data.get(), glyph) &
+                   ~(DWRITE_GLYPH_IMAGE_FORMATS_TRUETYPE_ | DWRITE_GLYPH_IMAGE_FORMATS_CFF_);
+        {
+            tt::ScopedLock l(data->lock);
+            if (glyph < (UINT32)data->face->num_glyphs) {
+                if (dw_svg_glyph(data->face, glyph, nullptr, nullptr))
+                    fmts |= DWRITE_GLYPH_IMAGE_FORMATS_SVG_;
+                dw_sbix_glyph(data->face, glyph, ppem_first, ppem_last, 0, nullptr, nullptr, &fmts);
+                dw_cbdt_glyph(data->face, glyph, ppem_first, ppem_last, 0, nullptr, nullptr, &fmts);
+            }
+        }
+        *formats = (DWRITE_GLYPH_IMAGE_FORMATS_)fmts;
         return S_OK;
     }
     DWRITE_GLYPH_IMAGE_FORMATS_ WINAPI GetGlyphImageFormats() override
@@ -1756,7 +2089,6 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
     }
     HRESULT WINAPI GetGlyphImageData(UINT16 glyph, UINT32 ppem, DWRITE_GLYPH_IMAGE_FORMATS_ format, DWRITE_GLYPH_IMAGE_DATA_ *out_data, void **context) override
     {
-        (void)glyph; (void)ppem;
         if ((out_data && !tt_mem_writable(out_data, sizeof *out_data)) ||
             (context && !tt_mem_writable(context, sizeof *context))) return E_INVALIDARG;
         if (out_data) memset(out_data, 0, sizeof *out_data);
@@ -1766,9 +2098,54 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
             DWRITE_GLYPH_IMAGE_FORMATS_JPEG_ | DWRITE_GLYPH_IMAGE_FORMATS_TIFF_ | DWRITE_GLYPH_IMAGE_FORMATS_PREMULTIPLIED_B8G8R8A8_;
         int f = (int)format;
         if (!f || (f & ~IMG_MASK) || (f & (f - 1))) return E_INVALIDARG;
+        if (glyph >= GetGlyphCount()) return E_INVALIDARG;
+
+        DWRITE_GLYPH_IMAGE_DATA_ res = {};
+        std::vector<uint8_t> bytes;
+        bool found = false;
+        {
+            tt::ScopedLock l(data->lock);
+            if (f == DWRITE_GLYPH_IMAGE_FORMATS_SVG_) {
+                UINT32 uid = 0;
+                found = dw_svg_glyph(data->face, glyph, &bytes, &uid);
+                res.uniqueDataId = uid;
+                res.pixelsPerEm = 0;
+            } else if (f == DWRITE_GLYPH_IMAGE_FORMATS_PNG_ ||
+                       f == DWRITE_GLYPH_IMAGE_FORMATS_JPEG_ ||
+                       f == DWRITE_GLYPH_IMAGE_FORMATS_TIFF_) {
+                found = dw_sbix_glyph(data->face, glyph, ppem, UINT32_MAX, f, &bytes, &res, nullptr);
+                if (!found && f == DWRITE_GLYPH_IMAGE_FORMATS_PNG_)
+                    found = dw_cbdt_glyph(data->face, glyph, ppem, UINT32_MAX, f, &bytes, &res, nullptr);
+            } else if (f == DWRITE_GLYPH_IMAGE_FORMATS_PREMULTIPLIED_B8G8R8A8_) {
+                found = dw_bgra_glyph(data->face, glyph, ppem, &bytes, &res);
+            }
+        }
+        if (!found || bytes.empty()) return S_OK;
+        if (bytes.size() > UINT32_MAX) return E_OUTOFMEMORY;
+        auto *ctx = new (std::nothrow) GlyphImageCtx();
+        if (!ctx) return E_OUTOFMEMORY;
+        ctx->bytes = std::move(bytes);
+        {
+            tt::ScopedLock lk(glyph_img_ctx_lock());
+            glyph_img_live().insert(ctx);
+        }
+        res.imageData = ctx->bytes.data();
+        res.imageDataSize = (UINT32)ctx->bytes.size();
+        memcpy(out_data, &res, sizeof res);
+        *context = ctx;
         return S_OK;
     }
-    void WINAPI ReleaseGlyphImageData(void *context) override { (void)context; }
+    void WINAPI ReleaseGlyphImageData(void *context) override
+    {
+        if (!context) return;
+        auto *ctx = static_cast<GlyphImageCtx *>(context);
+        bool owned = false;
+        {
+            tt::ScopedLock lk(glyph_img_ctx_lock());
+            owned = glyph_img_live().erase(ctx) > 0;
+        }
+        if (owned) delete ctx;
+    }
 
     /* ---- IDWriteFontFace5 */
     UINT32 WINAPI GetFontAxisValueCount() override { return (UINT32)axis_values.size(); }

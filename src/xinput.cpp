@@ -33,6 +33,7 @@
 #include "hid.h"
 #include "util/stdcall_takes.h"
 #include "util/fd_io.h"
+#include "util/guest_copy.h"
 #include "util/poll_eintr.h"
 #include "util/steam_input_filter.h"
 #include "util/try_shared.h"
@@ -150,6 +151,9 @@ struct Pad {
 struct {
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t bat_cond = PTHREAD_COND_INITIALIZER;
+    pthread_cond_t guide_cond = PTHREAD_COND_INITIALIZER;
+    uint64_t guide_gen[4] = {};
+    uint64_t guide_cancel[4] = {};
     pthread_once_t once = PTHREAD_ONCE_INIT;
     std::string dir;
     int ino = -1, dir_wd = -1;
@@ -211,6 +215,7 @@ void publish(int i)   /* xi.lock held */
     if (p && xi.enabled) s.pad = p->cur; else memset(&s.pad, 0, sizeof s.pad);   /* XInputEnable(FALSE): neutral state */
     __atomic_store_n(&s.seq, q + 2, __ATOMIC_RELEASE);
     publish_key_masks();
+    if (!p) pthread_cond_broadcast(&xi.guide_cond);
 }
 /* xi.lock held: hotplug notifications (TT_JOY_ADDED / -1). High-rate input_thread EV_ABS/EV_KEY/EV_SYN
  * batches are staged under xi.lock and dispatched after dropping xi.lock via dispatch_staged(). */
@@ -544,9 +549,14 @@ void commit(Pad &p, bool syn = true, std::vector<tt_joy_event> *staged = nullptr
                 }
             }
         }
+        bool guide_changed = (p.guide != p.guide_pend);
         p.cur = n;
         p.guide = p.guide_pend;
         p.packet++;
+        if (guide_changed && p.slot >= 0 && p.slot < 4) {
+            xi.guide_gen[p.slot]++;
+            pthread_cond_broadcast(&xi.guide_cond);
+        }
         publish(p.slot);
     }
     /* Notify listeners of SYN_REPORT even when XINPUT_GAMEPAD did not change, so non-XInput axes/buttons
@@ -1850,8 +1860,49 @@ static WINAPI DWORD tt_XInputGetAudioDeviceIds(DWORD i, LPWSTR render, UINT *rn,
     return 0;
 }
 static WINAPI DWORD tt_XInputWaitForGuideButton(DWORD i, DWORD flags, void *ev)
-{ (void)i; (void)flags; (void)ev; TT_FIXME("XInputWaitForGuideButton\n"); return 0; }
-static WINAPI DWORD tt_XInputCancelGuideButtonWait(DWORD i) { (void)i; return 0; }
+{
+    (void)ev;
+    if (i >= 4) return ERROR_BAD_ARGUMENTS;
+    if (flags & ~1u) return 87 /* ERROR_INVALID_PARAMETER */;
+    Pad *p = pad_locked(i);
+    if (!p) {
+        pthread_mutex_unlock(&xi.lock);
+        return ERROR_DEVICE_NOT_CONNECTED;
+    }
+    if (flags & 1u) {
+        pthread_mutex_unlock(&xi.lock);
+        return ERROR_SUCCESS;
+    }
+    uint64_t start_gen = xi.guide_gen[i];
+    uint64_t start_cancel = xi.guide_cancel[i];
+    Pad *orig = p;
+    while (!xi.xinput_off && xi.slot[i] == orig &&
+           xi.guide_gen[i] == start_gen && xi.guide_cancel[i] == start_cancel) {
+        pthread_cond_wait(&xi.guide_cond, &xi.lock);
+    }
+    DWORD res;
+    if (xi.xinput_off || xi.slot[i] != orig)
+        res = ERROR_DEVICE_NOT_CONNECTED;
+    else if (xi.guide_cancel[i] != start_cancel)
+        res = 1223 /* ERROR_CANCELLED */;
+    else
+        res = ERROR_SUCCESS;
+    pthread_mutex_unlock(&xi.lock);
+    return res;
+}
+static WINAPI DWORD tt_XInputCancelGuideButtonWait(DWORD i)
+{
+    if (i >= 4) return ERROR_BAD_ARGUMENTS;
+    Pad *p = pad_locked(i);
+    if (!p) {
+        pthread_mutex_unlock(&xi.lock);
+        return ERROR_DEVICE_NOT_CONNECTED;
+    }
+    xi.guide_cancel[i]++;
+    pthread_cond_broadcast(&xi.guide_cond);
+    pthread_mutex_unlock(&xi.lock);
+    return ERROR_SUCCESS;
+}
 /* (audit 5.5: returned ERROR_SUCCESS for any index; a pad cannot be switched off from here, a connected one succeeds) */
 static WINAPI DWORD tt_XInputPowerOffController(DWORD i)
 {
@@ -1860,7 +1911,31 @@ static WINAPI DWORD tt_XInputPowerOffController(DWORD i)
     pthread_mutex_unlock(&xi.lock);
     return p ? ERROR_SUCCESS : ERROR_DEVICE_NOT_CONNECTED;
 }
-static WINAPI DWORD tt_XInputGetBaseBusInformation(DWORD i, void *info) { (void)i; (void)info; return 50; /* ERROR_NOT_SUPPORTED */ }
+static WINAPI DWORD tt_XInputGetBaseBusInformation(DWORD i, void *info)
+{
+    if (i >= 4) return ERROR_BAD_ARGUMENTS;
+    Pad *p = pad_locked(i);
+    if (!p) {
+        pthread_mutex_unlock(&xi.lock);
+        return ERROR_DEVICE_NOT_CONNECTED;
+    }
+    struct {
+        uint16_t vendor;
+        uint16_t product;
+        uint16_t input_id;
+        uint16_t field6;
+        uint32_t field8;
+        uint8_t  field_c[4];
+    } out = {};
+    static_assert(sizeof(out) == 16);
+    out.vendor = p->vendor;
+    out.product = p->product;
+    out.input_id = (uint16_t)p->id;
+    out.field6 = p->bus;
+    pthread_mutex_unlock(&xi.lock);
+    if (!info || !tt_poke_copy(info, &out, sizeof out)) return ERROR_BAD_ARGUMENTS;
+    return ERROR_SUCCESS;
+}
 static WINAPI DWORD tt_xinput14_ord109_stub(void) { return 50; /* ERROR_NOT_SUPPORTED */ }
 
 /* ------------------------------------------------------------------ joystick API (src/joystick.h) */

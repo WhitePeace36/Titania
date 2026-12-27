@@ -307,10 +307,13 @@ static void test_service_config_store(void)
     OVERLAPPED ov = { 0 };
     CHECK(HttpSetServiceConfiguration(NULL, HttpServiceConfigUrlAclInfo, &set, sizeof set, &ov) == ERROR_INVALID_PARAMETER);
     CHECK(HttpQueryServiceConfiguration(NULL, HttpServiceConfigUrlAclInfo, NULL, 0, buf, sizeof buf, &got, NULL) == ERROR_INVALID_PARAMETER);
-    /* configuration kinds this store does not keep */
-    CHECK(HttpSetServiceConfiguration(NULL, HttpServiceConfigSSLCertInfo, &set, sizeof set, NULL) == ERROR_NOT_SUPPORTED);
-    CHECK(HttpDeleteServiceConfiguration(NULL, HttpServiceConfigSSLCertInfo, &set, sizeof set, NULL) == ERROR_NOT_SUPPORTED);
-    CHECK(HttpQueryServiceConfiguration(NULL, HttpServiceConfigSSLCertInfo, &q, sizeof q, buf, sizeof buf, &got, NULL) == ERROR_NOT_SUPPORTED);
+    /* mismatched URLACL structs against SSLCertInfo + unsupported config id */
+    CHECK(HttpSetServiceConfiguration(NULL, HttpServiceConfigSSLCertInfo, &set, sizeof set, NULL) == ERROR_INVALID_PARAMETER);
+    CHECK(HttpDeleteServiceConfiguration(NULL, HttpServiceConfigSSLCertInfo, &set, sizeof set, NULL) == ERROR_INVALID_PARAMETER);
+    CHECK(HttpQueryServiceConfiguration(NULL, HttpServiceConfigSSLCertInfo, &q, sizeof q, buf, sizeof buf, &got, NULL) == ERROR_NO_MORE_ITEMS);
+    CHECK(HttpSetServiceConfiguration(NULL, HttpServiceConfigMax, &set, sizeof set, NULL) == ERROR_NOT_SUPPORTED);
+    CHECK(HttpDeleteServiceConfiguration(NULL, HttpServiceConfigMax, &set, sizeof set, NULL) == ERROR_NOT_SUPPORTED);
+    CHECK(HttpQueryServiceConfiguration(NULL, HttpServiceConfigMax, &q, sizeof q, buf, sizeof buf, &got, NULL) == ERROR_NOT_SUPPORTED);
 
     CHECK(HttpTerminate(HTTP_INITIALIZE_CONFIG, NULL) == NO_ERROR);
     CHECK(HttpTerminate(0, NULL) == ERROR_INVALID_PARAMETER);

@@ -318,15 +318,63 @@ struct DML_BINDING_DESC {
 };
 static_assert(sizeof(DML_BINDING_DESC) == (TT_64 ? 16 : 8));
 
+constexpr UINT32 DML_GRAPH_NODE_TYPE_INVALID  = 0;
+constexpr UINT32 DML_GRAPH_NODE_TYPE_OPERATOR = 1;
+constexpr UINT32 DML_GRAPH_NODE_TYPE_CONSTANT = 2;
+
+constexpr UINT32 DML_GRAPH_EDGE_TYPE_INVALID      = 0;
+constexpr UINT32 DML_GRAPH_EDGE_TYPE_INPUT        = 1;
+constexpr UINT32 DML_GRAPH_EDGE_TYPE_OUTPUT       = 2;
+constexpr UINT32 DML_GRAPH_EDGE_TYPE_INTERMEDIATE = 3;
+
 struct DML_GRAPH_NODE_DESC {
     UINT32      Type;
     const void *Desc;
+};
+
+struct IDMLOperator;
+
+struct DML_OPERATOR_GRAPH_NODE_DESC {
+    IDMLOperator *Operator;
+    const char   *Name;
+};
+
+struct DML_CONSTANT_DATA_GRAPH_NODE_DESC {
+    SIZE_T      DataSize;
+    const void *Data;
+    const char *Name;
 };
 
 struct DML_GRAPH_EDGE_DESC {
     UINT32      Type;
     const void *Desc;
 };
+
+struct DML_INPUT_GRAPH_EDGE_DESC {
+    UINT32      GraphInputIndex;
+    UINT32      ToNodeIndex;
+    UINT32      ToNodeInputIndex;
+    const char *Name;
+};
+
+struct DML_OUTPUT_GRAPH_EDGE_DESC {
+    UINT32      FromNodeIndex;
+    UINT32      FromNodeOutputIndex;
+    UINT32      GraphOutputIndex;
+    const char *Name;
+};
+
+struct DML_INTERMEDIATE_GRAPH_EDGE_DESC {
+    UINT32      FromNodeIndex;
+    UINT32      FromNodeOutputIndex;
+    UINT32      ToNodeIndex;
+    UINT32      ToNodeInputIndex;
+    const char *Name;
+};
+static_assert(sizeof(DML_CONSTANT_DATA_GRAPH_NODE_DESC) == (TT_64 ? 24 : 12));
+static_assert(sizeof(DML_INPUT_GRAPH_EDGE_DESC) == (TT_64 ? 24 : 16));
+static_assert(sizeof(DML_OUTPUT_GRAPH_EDGE_DESC) == (TT_64 ? 24 : 16));
+static_assert(sizeof(DML_INTERMEDIATE_GRAPH_EDGE_DESC) == (TT_64 ? 24 : 20));
 
 struct DML_GRAPH_DESC {
     UINT32                     InputCount;
@@ -1456,16 +1504,145 @@ public:
     HRESULT WINAPI GetDevice(const GUID &riid, void **ppv) override;
 };
 
+struct GraphNode {
+    bool                 is_constant = false;
+    OperatorSpec         spec;
+    std::vector<uint8_t> const_data;
+};
+
+struct GraphSlotSource {
+    enum Kind : uint8_t { None = 0, GraphInput = 1, ConstantNode = 2, TempBuf = 3 } kind = None;
+    UINT32 index = 0;
+};
+
+struct GraphExecStep {
+    UINT32                           node_index = 0;
+    std::vector<GraphSlotSource>     in_sources;
+    std::vector<INT32>               out_temp_idx;
+    std::vector<std::vector<UINT32>> out_graph_outs;
+};
+
+struct GraphDirectCopy {
+    UINT32 src_node = 0;
+    UINT32 graph_out = 0;
+};
+
+struct GraphPlan {
+    bool                         is_graph = false;
+    UINT32                       input_count = 0;
+    UINT32                       output_count = 0;
+    std::vector<GraphNode>       nodes;
+    std::vector<uint64_t>        temp_sizes;
+    std::vector<GraphExecStep>   steps;
+    std::vector<GraphDirectCopy> direct_copies;
+};
+
+static void execute_graph_cpu(const GraphPlan &g,
+                              const std::vector<MappedBinding> &graph_ins,
+                              const std::vector<MappedBinding> &graph_outs)
+{
+    std::vector<std::unique_ptr<uint8_t[]>> temps;
+    if (!g.temp_sizes.empty()) {
+        size_t tvec_cb = 0;
+        if (!tt::checked_mul(g.temp_sizes.size(), sizeof(std::unique_ptr<uint8_t[]>), &tvec_cb) ||
+            !tt::try_alloc_probe(tvec_cb))
+            return;
+        temps.resize(g.temp_sizes.size());
+        for (size_t i = 0; i < g.temp_sizes.size(); ++i) {
+            UINT64 sz = g.temp_sizes[i];
+            if (sz == 0) continue;
+            if (sz > (UINT64)SIZE_MAX) return;
+            temps[i].reset(new (std::nothrow) uint8_t[(size_t)sz]());
+            if (!temps[i]) return;
+        }
+    }
+
+    for (const GraphDirectCopy &dc : g.direct_copies) {
+        if (dc.src_node >= g.nodes.size() || dc.graph_out >= graph_outs.size()) continue;
+        const auto &cd = g.nodes[dc.src_node].const_data;
+        const MappedBinding &dst = graph_outs[dc.graph_out];
+        if (dst.data && !cd.empty()) {
+            size_t n = (size_t)std::min<UINT64>((UINT64)cd.size(), dst.size);
+            memcpy(dst.data, cd.data(), n);
+        }
+    }
+
+    std::vector<MappedBinding> node_ins;
+    std::vector<MappedBinding> node_outs;
+    for (const GraphExecStep &step : g.steps) {
+        if (step.node_index >= g.nodes.size()) continue;
+        const GraphNode &node = g.nodes[step.node_index];
+        if (node.is_constant) continue;
+
+        node_ins.assign(step.in_sources.size(), MappedBinding{});
+        for (size_t i = 0; i < step.in_sources.size(); ++i) {
+            const GraphSlotSource &src = step.in_sources[i];
+            if (src.kind == GraphSlotSource::GraphInput && src.index < graph_ins.size()) {
+                node_ins[i].data = graph_ins[src.index].data;
+                node_ins[i].size = graph_ins[src.index].size;
+                node_ins[i].mapped = graph_ins[src.index].mapped;
+            } else if (src.kind == GraphSlotSource::ConstantNode && src.index < g.nodes.size()) {
+                const auto &cd = g.nodes[src.index].const_data;
+                node_ins[i].data = cd.empty() ? nullptr : const_cast<uint8_t *>(cd.data());
+                node_ins[i].size = cd.size();
+                node_ins[i].mapped = !cd.empty();
+            } else if (src.kind == GraphSlotSource::TempBuf && src.index < temps.size() && temps[src.index]) {
+                node_ins[i].data = temps[src.index].get();
+                node_ins[i].size = g.temp_sizes[src.index];
+                node_ins[i].mapped = true;
+            }
+        }
+
+        size_t nout = node.spec.outputs.size();
+        node_outs.assign(nout, MappedBinding{});
+        for (size_t oi = 0; oi < nout; ++oi) {
+            INT32 ti = oi < step.out_temp_idx.size() ? step.out_temp_idx[oi] : -1;
+            if (ti >= 0 && (size_t)ti < temps.size() && temps[(size_t)ti]) {
+                node_outs[oi].data = temps[(size_t)ti].get();
+                node_outs[oi].size = g.temp_sizes[(size_t)ti];
+                node_outs[oi].mapped = true;
+            } else if (oi < step.out_graph_outs.size() && !step.out_graph_outs[oi].empty()) {
+                UINT32 go = step.out_graph_outs[oi][0];
+                if (go < graph_outs.size()) {
+                    node_outs[oi].data = graph_outs[go].data;
+                    node_outs[oi].size = graph_outs[go].size;
+                    node_outs[oi].mapped = graph_outs[go].mapped;
+                }
+            }
+        }
+
+        execute_operator_cpu(node.spec, node_ins, node_outs);
+
+        /* Fan-out node outputs to any graph output buffers that did not bind directly */
+        for (size_t oi = 0; oi < nout && oi < step.out_graph_outs.size(); ++oi) {
+            if (!node_outs[oi].data || node_outs[oi].size == 0) continue;
+            INT32 ti = oi < step.out_temp_idx.size() ? step.out_temp_idx[oi] : -1;
+            size_t start_k = (ti >= 0) ? 0 : 1;
+            for (size_t k = start_k; k < step.out_graph_outs[oi].size(); ++k) {
+                UINT32 go = step.out_graph_outs[oi][k];
+                if (go < graph_outs.size() && graph_outs[go].data && graph_outs[go].size > 0) {
+                    size_t n = (size_t)std::min<UINT64>(node_outs[oi].size, graph_outs[go].size);
+                    memcpy(graph_outs[go].data, node_outs[oi].data, n);
+                }
+            }
+        }
+    }
+}
+
 class DmlCompiledOperator final : public tt::LiveCom<DmlCompiledOperator, IDMLCompiledOperator> {
     DmlDevice       *dev_;
     PrivateDataStore pdata_;
     OperatorSpec     spec_;
+    GraphPlan        graph_;
     UINT32           exec_flags_;
 public:
     DmlCompiledOperator(DmlDevice *dev, OperatorSpec spec, UINT32 flags);
+    DmlCompiledOperator(DmlDevice *dev, GraphPlan graph, UINT32 flags);
     ~DmlCompiledOperator();
 
     const OperatorSpec &spec() const { return spec_; }
+    bool                is_graph() const { return graph_.is_graph; }
+    const GraphPlan    &graph() const { return graph_; }
     DmlDevice          *device() const { return dev_; }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -1483,7 +1660,9 @@ public:
     {
         if (tt_probe_write_obj(ret)) {
             DML_BINDING_PROPERTIES props = {};
-            props.RequiredDescriptorCount = (UINT32)(spec_.inputs.size() + spec_.outputs.size() + 1);
+            props.RequiredDescriptorCount = graph_.is_graph
+                ? (UINT32)(graph_.input_count + graph_.output_count + 1)
+                : (UINT32)(spec_.inputs.size() + spec_.outputs.size() + 1);
             props.TemporaryResourceSize   = 0;
             props.PersistentResourceSize  = 0;
             memcpy(ret, &props, sizeof(props));
@@ -1843,7 +2022,10 @@ public:
                 map_binding(st->outs[i].res, st->outs[i].offset, st->outs[i].size, true, &st->m_outs[i]);
         }
 
-        execute_operator_cpu(st->co->spec(), st->m_ins, st->m_outs);
+        if (st->co->is_graph())
+            execute_graph_cpu(st->co->graph(), st->m_ins, st->m_outs);
+        else
+            execute_operator_cpu(st->co->spec(), st->m_ins, st->m_outs);
         st->executed = true;
 
         guard.end();
@@ -2072,18 +2254,252 @@ public:
         memcpy(&gd, desc, sizeof(gd));
         if (gd.NodeCount == 0 || !gd.Nodes || !tt_probe_read_array(gd.Nodes, gd.NodeCount, sizeof(DML_GRAPH_NODE_DESC)))
             return E_INVALIDARG;
-        /* Single-node operator graph fast path */
-        if (gd.NodeCount == 1) {
+        if (gd.InputEdgeCount > 0 && (!gd.InputEdges || !tt_probe_read_array(gd.InputEdges, gd.InputEdgeCount, sizeof(DML_GRAPH_EDGE_DESC))))
+            return E_INVALIDARG;
+        if (gd.OutputEdgeCount > 0 && (!gd.OutputEdges || !tt_probe_read_array(gd.OutputEdges, gd.OutputEdgeCount, sizeof(DML_GRAPH_EDGE_DESC))))
+            return E_INVALIDARG;
+        if (gd.IntermediateEdgeCount > 0 && (!gd.IntermediateEdges || !tt_probe_read_array(gd.IntermediateEdges, gd.IntermediateEdgeCount, sizeof(DML_GRAPH_EDGE_DESC))))
+            return E_INVALIDARG;
+
+        /* Single-node operator graph with zero edges preserves legacy fast path */
+        if (gd.NodeCount == 1 && gd.InputEdgeCount == 0 && gd.OutputEdgeCount == 0 && gd.IntermediateEdgeCount == 0) {
             DML_GRAPH_NODE_DESC nd = {};
             memcpy(&nd, gd.Nodes, sizeof(nd));
-            if (nd.Type == 1 /* DML_GRAPH_NODE_TYPE_OPERATOR */ && nd.Desc &&
-                tt_probe_read_obj(static_cast<IDMLOperator *const *>(nd.Desc))) {
-                IDMLOperator *op = nullptr;
-                memcpy(&op, nd.Desc, sizeof(op));
-                return CompileOperator(op, flags, iid, ppv);
+            if (nd.Type == DML_GRAPH_NODE_TYPE_OPERATOR && nd.Desc &&
+                tt_probe_read_obj(static_cast<const DML_OPERATOR_GRAPH_NODE_DESC *>(nd.Desc))) {
+                DML_OPERATOR_GRAPH_NODE_DESC opnd = {};
+                memcpy(&opnd, nd.Desc, sizeof(opnd));
+                return CompileOperator(opnd.Operator, flags, iid, ppv);
+            }
+            return E_INVALIDARG;
+        }
+
+        if ((uint64_t)gd.InputCount + (uint64_t)gd.OutputCount + 1u > UINT32_MAX)
+            return E_INVALIDARG;
+
+        GraphPlan plan;
+        plan.is_graph = true;
+        plan.input_count = gd.InputCount;
+        plan.output_count = gd.OutputCount;
+
+        auto try_push = [](auto &v, auto &&val) -> bool {
+            using T = typename std::remove_reference<decltype(v)>::type::value_type;
+            if (v.size() == v.capacity()) {
+                size_t next = v.capacity() ? v.capacity() : 4u;
+                if (next <= v.size()) {
+                    if (__builtin_mul_overflow(next, (size_t)2, &next)) next = v.size() + 1u;
+                }
+                if (next > v.max_size()) next = v.size() + 1u;
+                if (next > v.max_size()) return false;
+                size_t cb = 0;
+                if (!tt::checked_mul(next, sizeof(T), &cb) || !tt::try_alloc_probe(cb)) {
+                    next = v.size() + 1u;
+                    if (next > v.max_size() || !tt::checked_mul(next, sizeof(T), &cb) || !tt::try_alloc_probe(cb))
+                        return false;
+                }
+                v.reserve(next);
+            }
+            v.push_back(std::forward<decltype(val)>(val));
+            return true;
+        };
+
+        size_t nodes_cb = 0;
+        if ((size_t)gd.NodeCount > plan.nodes.max_size() ||
+            !tt::checked_mul((size_t)gd.NodeCount, sizeof(GraphNode), &nodes_cb) || !tt::try_alloc_probe(nodes_cb))
+            return E_OUTOFMEMORY;
+        plan.nodes.resize(gd.NodeCount);
+
+        for (UINT32 i = 0; i < gd.NodeCount; ++i) {
+            DML_GRAPH_NODE_DESC nd = {};
+            if (!tt_peek_copy(&nd, gd.Nodes + i, sizeof(nd))) return E_INVALIDARG;
+            if (nd.Type == DML_GRAPH_NODE_TYPE_OPERATOR) {
+                if (!nd.Desc || !tt_probe_read_obj(static_cast<const DML_OPERATOR_GRAPH_NODE_DESC *>(nd.Desc)))
+                    return E_INVALIDARG;
+                DML_OPERATOR_GRAPH_NODE_DESC opnd = {};
+                memcpy(&opnd, nd.Desc, sizeof(opnd));
+                auto live_op = DmlOperator::acquire(opnd.Operator);
+                if (!live_op || live_op->device() != this) return E_INVALIDARG;
+                plan.nodes[i].is_constant = false;
+                plan.nodes[i].spec = live_op->spec();
+            } else if (nd.Type == DML_GRAPH_NODE_TYPE_CONSTANT) {
+                if (!nd.Desc || !tt_probe_read_obj(static_cast<const DML_CONSTANT_DATA_GRAPH_NODE_DESC *>(nd.Desc)))
+                    return E_INVALIDARG;
+                DML_CONSTANT_DATA_GRAPH_NODE_DESC cnd = {};
+                memcpy(&cnd, nd.Desc, sizeof(cnd));
+                if (cnd.DataSize > 0 && (!cnd.Data || !tt_mem_readable(cnd.Data, cnd.DataSize)))
+                    return E_INVALIDARG;
+                plan.nodes[i].is_constant = true;
+                if (cnd.DataSize > 0) {
+                    if (cnd.DataSize > plan.nodes[i].const_data.max_size() || !tt::try_alloc_probe(cnd.DataSize))
+                        return E_OUTOFMEMORY;
+                    plan.nodes[i].const_data.resize(cnd.DataSize);
+                    if (!tt_peek_copy(plan.nodes[i].const_data.data(), cnd.Data, cnd.DataSize))
+                        return E_INVALIDARG;
+                }
+            } else {
+                return E_INVALIDARG;
             }
         }
-        return E_NOTIMPL;
+
+        /* Per-node input source tracking & adjacency for Kahn topological sort */
+        size_t n_cnt = gd.NodeCount;
+        size_t u32_cb = 0, per_node_cb = 0, total_vec_cb = 0;
+        constexpr size_t kPerNodeMeta = sizeof(std::vector<GraphSlotSource>) + sizeof(std::vector<INT32>) +
+            sizeof(std::vector<std::vector<UINT32>>) + sizeof(std::vector<UINT32>) + sizeof(UINT32);
+        if (!tt::checked_mul(n_cnt, sizeof(UINT32), &u32_cb) ||
+            !tt::checked_mul(n_cnt, kPerNodeMeta, &per_node_cb) || !tt::try_alloc_probe(per_node_cb))
+            return E_OUTOFMEMORY;
+
+        std::vector<std::vector<GraphSlotSource>> node_in_src(n_cnt);
+        std::vector<std::vector<INT32>> node_out_temp(n_cnt);
+        std::vector<std::vector<std::vector<UINT32>>> node_out_gouts(n_cnt);
+        for (UINT32 i = 0; i < gd.NodeCount; ++i) {
+            if (!plan.nodes[i].is_constant) {
+                size_t nin = plan.nodes[i].spec.inputs.size();
+                size_t nout = plan.nodes[i].spec.outputs.size();
+                size_t c1 = 0, c2 = 0, c3 = 0, ct = 0;
+                if (nin > node_in_src[i].max_size() || nout > node_out_temp[i].max_size() ||
+                    nout > node_out_gouts[i].max_size() ||
+                    !tt::checked_mul(nin, sizeof(GraphSlotSource), &c1) ||
+                    !tt::checked_mul(nout, sizeof(INT32), &c2) ||
+                    !tt::checked_mul(nout, sizeof(std::vector<UINT32>), &c3) ||
+                    !tt::checked_add(c1, c2, &ct) || !tt::checked_add(ct, c3, &ct) ||
+                    !tt::checked_add(total_vec_cb, ct, &total_vec_cb) || !tt::try_alloc_probe(ct))
+                    return E_OUTOFMEMORY;
+                node_in_src[i].resize(nin);
+                node_out_temp[i].assign(nout, -1);
+                node_out_gouts[i].resize(nout);
+            }
+        }
+
+        /* Parse InputEdges */
+        for (UINT32 i = 0; i < gd.InputEdgeCount; ++i) {
+            DML_GRAPH_EDGE_DESC ed = {};
+            if (!tt_peek_copy(&ed, gd.InputEdges + i, sizeof(ed))) return E_INVALIDARG;
+            if (ed.Type != DML_GRAPH_EDGE_TYPE_INPUT || !ed.Desc ||
+                !tt_probe_read_obj(static_cast<const DML_INPUT_GRAPH_EDGE_DESC *>(ed.Desc)))
+                return E_INVALIDARG;
+            DML_INPUT_GRAPH_EDGE_DESC ie = {};
+            memcpy(&ie, ed.Desc, sizeof(ie));
+            if (ie.GraphInputIndex >= gd.InputCount || ie.ToNodeIndex >= gd.NodeCount) return E_INVALIDARG;
+            if (plan.nodes[ie.ToNodeIndex].is_constant) return E_INVALIDARG;
+            if (ie.ToNodeInputIndex >= node_in_src[ie.ToNodeIndex].size()) return E_INVALIDARG;
+            if (node_in_src[ie.ToNodeIndex][ie.ToNodeInputIndex].kind != GraphSlotSource::None) return E_INVALIDARG;
+            node_in_src[ie.ToNodeIndex][ie.ToNodeInputIndex] = { GraphSlotSource::GraphInput, ie.GraphInputIndex };
+        }
+
+        /* Parse IntermediateEdges */
+        std::vector<std::vector<UINT32>> adj(n_cnt);
+        std::vector<UINT32> indegree(n_cnt, 0);
+        for (UINT32 i = 0; i < gd.IntermediateEdgeCount; ++i) {
+            DML_GRAPH_EDGE_DESC ed = {};
+            if (!tt_peek_copy(&ed, gd.IntermediateEdges + i, sizeof(ed))) return E_INVALIDARG;
+            if (ed.Type != DML_GRAPH_EDGE_TYPE_INTERMEDIATE || !ed.Desc ||
+                !tt_probe_read_obj(static_cast<const DML_INTERMEDIATE_GRAPH_EDGE_DESC *>(ed.Desc)))
+                return E_INVALIDARG;
+            DML_INTERMEDIATE_GRAPH_EDGE_DESC me = {};
+            memcpy(&me, ed.Desc, sizeof(me));
+            if (me.FromNodeIndex >= gd.NodeCount || me.ToNodeIndex >= gd.NodeCount || me.FromNodeIndex == me.ToNodeIndex)
+                return E_INVALIDARG;
+            if (plan.nodes[me.ToNodeIndex].is_constant) return E_INVALIDARG;
+            if (me.ToNodeInputIndex >= node_in_src[me.ToNodeIndex].size()) return E_INVALIDARG;
+            if (node_in_src[me.ToNodeIndex][me.ToNodeInputIndex].kind != GraphSlotSource::None) return E_INVALIDARG;
+
+            if (plan.nodes[me.FromNodeIndex].is_constant) {
+                if (me.FromNodeOutputIndex != 0) return E_INVALIDARG;
+                node_in_src[me.ToNodeIndex][me.ToNodeInputIndex] = { GraphSlotSource::ConstantNode, me.FromNodeIndex };
+            } else {
+                const auto &fouts = plan.nodes[me.FromNodeIndex].spec.outputs;
+                if (me.FromNodeOutputIndex >= fouts.size()) return E_INVALIDARG;
+                INT32 &tidx = node_out_temp[me.FromNodeIndex][me.FromNodeOutputIndex];
+                if (tidx < 0) {
+                    if (plan.temp_sizes.size() >= (size_t)INT32_MAX) return E_OUTOFMEMORY;
+                    tidx = (INT32)plan.temp_sizes.size();
+                    UINT64 sz = std::max(fouts[me.FromNodeOutputIndex].total_bytes, fouts[me.FromNodeOutputIndex].required_bytes);
+                    if (!try_push(plan.temp_sizes, sz)) return E_OUTOFMEMORY;
+                }
+                node_in_src[me.ToNodeIndex][me.ToNodeInputIndex] = { GraphSlotSource::TempBuf, (UINT32)tidx };
+            }
+            if (!try_push(adj[me.FromNodeIndex], me.ToNodeIndex)) return E_OUTOFMEMORY;
+            indegree[me.ToNodeIndex]++;
+        }
+
+        /* Parse OutputEdges */
+        std::vector<uint8_t> gout_used;
+        if (gd.OutputCount > 0) {
+            if (!tt::try_alloc_probe(gd.OutputCount)) return E_OUTOFMEMORY;
+            gout_used.assign(gd.OutputCount, 0);
+        }
+        for (UINT32 i = 0; i < gd.OutputEdgeCount; ++i) {
+            DML_GRAPH_EDGE_DESC ed = {};
+            if (!tt_peek_copy(&ed, gd.OutputEdges + i, sizeof(ed))) return E_INVALIDARG;
+            if (ed.Type != DML_GRAPH_EDGE_TYPE_OUTPUT || !ed.Desc ||
+                !tt_probe_read_obj(static_cast<const DML_OUTPUT_GRAPH_EDGE_DESC *>(ed.Desc)))
+                return E_INVALIDARG;
+            DML_OUTPUT_GRAPH_EDGE_DESC oe = {};
+            memcpy(&oe, ed.Desc, sizeof(oe));
+            if (oe.GraphOutputIndex >= gd.OutputCount || oe.FromNodeIndex >= gd.NodeCount) return E_INVALIDARG;
+            if (gout_used[oe.GraphOutputIndex]) return E_INVALIDARG;
+            gout_used[oe.GraphOutputIndex] = 1;
+            if (plan.nodes[oe.FromNodeIndex].is_constant) {
+                if (oe.FromNodeOutputIndex != 0) return E_INVALIDARG;
+                if (!try_push(plan.direct_copies, GraphDirectCopy{ oe.FromNodeIndex, oe.GraphOutputIndex }))
+                    return E_OUTOFMEMORY;
+            } else {
+                if (oe.FromNodeOutputIndex >= node_out_gouts[oe.FromNodeIndex].size()) return E_INVALIDARG;
+                if (!try_push(node_out_gouts[oe.FromNodeIndex][oe.FromNodeOutputIndex], oe.GraphOutputIndex))
+                    return E_OUTOFMEMORY;
+            }
+        }
+
+        /* Kahn's topological sort + cycle detection */
+        std::vector<UINT32> q;
+        if (!tt::try_alloc_probe(u32_cb)) return E_OUTOFMEMORY;
+        q.reserve(n_cnt);
+        for (UINT32 i = 0; i < gd.NodeCount; ++i) {
+            if (indegree[i] == 0) q.push_back(i);
+        }
+        size_t head = 0;
+        while (head < q.size()) {
+            UINT32 u = q[head++];
+            for (UINT32 v : adj[u]) {
+                if (--indegree[v] == 0) q.push_back(v);
+            }
+        }
+        if (q.size() != n_cnt) return E_INVALIDARG; /* cycle detected */
+
+        size_t steps_cb = 0;
+        if (!tt::checked_mul(n_cnt, sizeof(GraphExecStep), &steps_cb) || !tt::try_alloc_probe(steps_cb))
+            return E_OUTOFMEMORY;
+        plan.steps.reserve(n_cnt);
+        for (UINT32 u : q) {
+            if (plan.nodes[u].is_constant) continue;
+            /* Allocate a temp buffer for any output slot fanning out to 2+ graph outputs so an unbound
+             * or smaller first graph output cannot starve or truncate subsequent outputs. */
+            const auto &fouts = plan.nodes[u].spec.outputs;
+            for (size_t oi = 0; oi < node_out_gouts[u].size(); ++oi) {
+                if (node_out_gouts[u][oi].size() > 1 && node_out_temp[u][oi] < 0) {
+                    if (plan.temp_sizes.size() >= (size_t)INT32_MAX) return E_OUTOFMEMORY;
+                    INT32 tidx = (INT32)plan.temp_sizes.size();
+                    UINT64 sz = std::max(fouts[oi].total_bytes, fouts[oi].required_bytes);
+                    if (!try_push(plan.temp_sizes, sz)) return E_OUTOFMEMORY;
+                    node_out_temp[u][oi] = tidx;
+                }
+            }
+            GraphExecStep st;
+            st.node_index = u;
+            st.in_sources = std::move(node_in_src[u]);
+            st.out_temp_idx = std::move(node_out_temp[u]);
+            st.out_graph_outs = std::move(node_out_gouts[u]);
+            plan.steps.push_back(std::move(st));
+        }
+
+        auto *co = new (std::nothrow) DmlCompiledOperator(this, std::move(plan), flags);
+        if (!co) return E_OUTOFMEMORY;
+        co->publish();
+        HRESULT hr = co->QueryInterface(iid, ppv);
+        co->Release();
+        return hr;
     }
 };
 
@@ -2120,6 +2536,8 @@ HRESULT WINAPI DmlOperator::GetDevice(const GUID &riid, void **ppv) { return dev
 
 DmlCompiledOperator::DmlCompiledOperator(DmlDevice *dev, OperatorSpec spec, UINT32 flags)
     : dev_(dev), spec_(std::move(spec)), exec_flags_(flags) { dev_->AddRef(); }
+DmlCompiledOperator::DmlCompiledOperator(DmlDevice *dev, GraphPlan graph, UINT32 flags)
+    : dev_(dev), graph_(std::move(graph)), exec_flags_(flags) { dev_->AddRef(); }
 DmlCompiledOperator::~DmlCompiledOperator() { if (dev_) dev_->Release(); }
 HRESULT WINAPI DmlCompiledOperator::GetDevice(const GUID &riid, void **ppv) { return dev_->QueryInterface(riid, ppv); }
 

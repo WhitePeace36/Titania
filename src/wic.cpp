@@ -10,6 +10,7 @@
 #include "wic.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
+#include "util/com_slots.h"
 #include "util/dib.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
@@ -2138,6 +2139,414 @@ typedef BOOL (WINAPI *readfile_fn)(HANDLE, void *, DWORD, DWORD *, void *);
 typedef BOOL (WINAPI *setfp_fn)(HANDLE, int64_t, int64_t *, DWORD);
 typedef BOOL (WINAPI *getfs_fn)(HANDLE, int64_t *);
 
+/* ===================================================================== IWICImageEncoder (Direct2D bridge) */
+
+} /* close enclosing anonymous namespace before external-linkage COM interface */
+
+namespace tt_wic_imgenc {
+
+TT_GUID(IID_IWICImageEncoder_, 0x04c75bf8, 0x3ce1, 0x473b, 0xac, 0xc5, 0x3c, 0xc4, 0xf5, 0xe9, 0x49, 0x99);
+TT_GUID(IID_ID2D1Device_W,     0x47dd575d, 0xac05, 0x4cdd, 0x80, 0x49, 0x9b, 0x02, 0xcd, 0x16, 0xf4, 0x4c);
+TT_GUID(IID_ID2D1Bitmap_W,     0xa2296057, 0xea42, 0x4099, 0x98, 0x3b, 0x53, 0x9f, 0xb6, 0x50, 0x54, 0x26);
+TT_GUID(IID_ID2D1Bitmap1_W,    0xa898a84c, 0x3873, 0x4588, 0xb0, 0x8b, 0xeb, 0xbf, 0x97, 0x8d, 0xf0, 0x41);
+
+struct D2D_PF_W { UINT32 format; UINT32 alphaMode; };
+struct D2D_SIZE_U_W { UINT32 width, height; };
+struct D2D_POINT_2F_W { float x, y; };
+struct D2D_RECT_F_W { float left, top, right, bottom; };
+struct D2D_COLOR_F_W { float r, g, b, a; };
+struct D2D_MAPPED_W { UINT32 pitch; BYTE *bits; };
+struct D2D_BP1_W { D2D_PF_W pixelFormat; float dpiX, dpiY; UINT32 bitmapOptions; tt::IUnknown *colorContext; };
+struct WICImageParameters_ {
+    D2D_PF_W PixelFormat;
+    float    DpiX;
+    float    DpiY;
+    float    Top;
+    float    Left;
+    UINT32   PixelWidth;
+    UINT32   PixelHeight;
+};
+static_assert(sizeof(WICImageParameters_) == 32, "WICImageParameters ABI");
+static_assert(sizeof(D2D_BP1_W) == (TT_64 ? 32 : 24), "D2D1_BITMAP_PROPERTIES1 ABI");
+
+struct IWICImageEncoder_ : tt::IUnknown {
+    virtual HRESULT WINAPI WriteFrame(tt::IUnknown *image, IWICBitmapFrameEncode_ *frame, const WICImageParameters_ *params) = 0;
+    virtual HRESULT WINAPI WriteFrameThumbnail(tt::IUnknown *image, IWICBitmapFrameEncode_ *frame, const WICImageParameters_ *params) = 0;
+    virtual HRESULT WINAPI WriteThumbnail(tt::IUnknown *image, IWICBitmapEncoder_ *enc, const WICImageParameters_ *params) = 0;
+};
+
+static inline void *d2d_slot(tt::IUnknown *obj, size_t idx)
+{
+    void *vtbl = nullptr;
+    memcpy(&vtbl, obj, sizeof(void *));
+    void *fn = nullptr;
+    memcpy(&fn, static_cast<const BYTE *>(vtbl) + idx * sizeof(void *), sizeof(void *));
+    return fn;
+}
+
+static const wic_pf *d2d_pf_to_wic(UINT32 dxgi_fmt, UINT32 alpha_mode)
+{
+    bool ignore = (alpha_mode == 3);
+    bool straight = (alpha_mode == 2);
+    switch (dxgi_fmt) {
+    case 87: /* DXGI_FORMAT_B8G8R8A8_UNORM */
+    case 91: /* DXGI_FORMAT_B8G8R8A8_UNORM_SRGB */
+        return wic_pf_by_id(ignore ? PFI_BGR32 : (straight ? PFI_BGRA : PFI_PBGRA));
+    case 88: /* DXGI_FORMAT_B8G8R8X8_UNORM */
+        return wic_pf_by_id(PFI_BGR32);
+    case 28: /* DXGI_FORMAT_R8G8B8A8_UNORM */
+    case 29: /* DXGI_FORMAT_R8G8B8A8_UNORM_SRGB */
+        return wic_pf_by_id(ignore ? PFI_RGB32 : (straight ? PFI_RGBA : PFI_PRGBA));
+    case 10: /* DXGI_FORMAT_R16G16B16A16_FLOAT */
+        return wic_pf_by_id(straight ? PFI_RGBA64H : PFI_PRGBA64H);
+    case 2:  /* DXGI_FORMAT_R32G32B32A32_FLOAT */
+        return wic_pf_by_id(straight ? PFI_RGBA128F : PFI_PRGBA128F);
+    case 65: /* DXGI_FORMAT_A8_UNORM */
+        return wic_pf_by_id(PFI_A8);
+    default:
+        return nullptr;
+    }
+}
+
+static void release_com_safe(void *p)
+{
+    if (!p) return;
+    tt::AppCall app;
+    static_cast<tt::IUnknown *>(p)->Release();
+}
+
+} /* namespace tt_wic_imgenc */
+
+namespace {
+class WicImageEncoder final : public PinCom<WicImageEncoder, tt_wic_imgenc::IWICImageEncoder_> {
+    IWICImagingFactory_ *fac_;
+    tt::IUnknown        *d2d_dev_;
+
+    HRESULT render_to_wic(tt::IUnknown *image, const tt_wic_imgenc::WICImageParameters_ *params,
+                          IWICBitmap_ **out_bmp, const wic_pf **out_pf, UINT *out_w, UINT *out_h,
+                          double *out_dpix, double *out_dpiy)
+    {
+        using namespace tt_wic_imgenc;
+        *out_bmp = nullptr;
+        if (!image || !tt_probe_com_iface(image, 4, true)) return E_INVALIDARG;
+
+        WICImageParameters_ p = {};
+        if (params) {
+            if (!tt_probe_read_obj(params)) return E_INVALIDARG;
+            memcpy(&p, params, sizeof(p));
+            if (p.DpiX < 0.0f || p.DpiY < 0.0f || !isfinite(p.DpiX) || !isfinite(p.DpiY) ||
+                !isfinite(p.Left) || !isfinite(p.Top))
+                return E_INVALIDARG;
+        }
+        D2D_PF_W dpf = { 87u /* B8G8R8A8_UNORM */, 1u /* PREMULTIPLIED */ };
+        if (params && p.PixelFormat.format != 0) {
+            dpf.format = p.PixelFormat.format;
+            dpf.alphaMode = p.PixelFormat.alphaMode ? p.PixelFormat.alphaMode : (dpf.format == 88u ? 3u : 1u);
+        } else if (params && p.PixelFormat.alphaMode != 0) {
+            dpf.alphaMode = p.PixelFormat.alphaMode;
+        }
+        const wic_pf *wpf = d2d_pf_to_wic(dpf.format, dpf.alphaMode);
+        if (!wpf) return WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT;
+
+        float dpix = (params && p.DpiX > 0.0f) ? p.DpiX : 96.0f;
+        float dpiy = (params && p.DpiY > 0.0f) ? p.DpiY : 96.0f;
+
+        if (!d2d_dev_ || !tt_probe_com_iface(d2d_dev_, 3, true)) return E_FAIL;
+        tt::IUnknown *real_dev = nullptr;
+        {
+            GUID iid_dev = IID_ID2D1Device_W;
+            HRESULT qhr;
+            { tt::AppCall app; qhr = d2d_dev_->QueryInterface(iid_dev, (void **)&real_dev); }
+            if (FAILED(qhr) || !real_dev) return FAILED(qhr) ? qhr : E_NOINTERFACE;
+        }
+        tt::UnwindUndo dev_guard(real_dev, release_com_safe);
+        if (!tt_probe_com_iface(real_dev, 5, true)) {
+            dev_guard.end();
+            release_com_safe(real_dev);
+            return E_FAIL;
+        }
+        tt::IUnknown *dc = nullptr;
+        {
+            typedef HRESULT (WINAPI *create_dc_t)(tt::IUnknown *, UINT32, tt::IUnknown **);
+            auto fn = (create_dc_t)d2d_slot(real_dev, 4);
+            HRESULT hr;
+            { tt::AppCall app; hr = fn(real_dev, 0, &dc); }
+            dev_guard.end();
+            release_com_safe(real_dev);
+            if (FAILED(hr) || !dc) return FAILED(hr) ? hr : E_FAIL;
+        }
+        tt::UnwindUndo dc_guard(dc, release_com_safe);
+        if (!tt_probe_com_slots(dc, { 47, 48, 49, 51, 57, 70, 74, 83 }, true)) {
+            dc_guard.end();
+            release_com_safe(dc);
+            return E_FAIL;
+        }
+
+        float left = params ? p.Left : 0.0f;
+        float top = params ? p.Top : 0.0f;
+        UINT32 w = params ? p.PixelWidth : 0;
+        UINT32 h = params ? p.PixelHeight : 0;
+        if (w == 0 || h == 0) {
+            D2D_RECT_F_W bounds = {};
+            typedef HRESULT (WINAPI *get_bounds_t)(tt::IUnknown *, tt::IUnknown *, D2D_RECT_F_W *);
+            HRESULT bhr;
+            { tt::AppCall app; bhr = ((get_bounds_t)d2d_slot(dc, 70))(dc, image, &bounds); }
+            if (SUCCEEDED(bhr) && isfinite(bounds.left) && isfinite(bounds.top) &&
+                isfinite(bounds.right) && isfinite(bounds.bottom) &&
+                bounds.right > bounds.left && bounds.bottom > bounds.top) {
+                if (!params) { left = bounds.left; top = bounds.top; }
+                double rw = ceil((double)(bounds.right - bounds.left) * (double)dpix / 96.0);
+                double rh = ceil((double)(bounds.bottom - bounds.top) * (double)dpiy / 96.0);
+                if (rw >= 1.0 && rw <= (double)UINT32_MAX && rh >= 1.0 && rh <= (double)UINT32_MAX) {
+                    if (w == 0) w = (UINT32)rw;
+                    if (h == 0) h = (UINT32)rh;
+                }
+            }
+            if (w == 0 || h == 0) {
+                GUID iid_bmp = IID_ID2D1Bitmap_W;
+                tt::IUnknown *bmp = nullptr;
+                HRESULT qhr;
+                { tt::AppCall app; qhr = image->QueryInterface(iid_bmp, (void **)&bmp); }
+                if (SUCCEEDED(qhr) && bmp) {
+                    tt::UnwindUndo bg(bmp, release_com_safe);
+                    if (tt_probe_com_iface(bmp, 6, true)) {
+                        typedef D2D_SIZE_U_W *(WINAPI *get_px_t)(tt::IUnknown *, D2D_SIZE_U_W *);
+                        D2D_SIZE_U_W sz = {};
+                        { tt::AppCall app; ((get_px_t)d2d_slot(bmp, 5))(bmp, &sz); }
+                        if (w == 0) w = sz.width;
+                        if (h == 0) h = sz.height;
+                    }
+                    bg.end();
+                    release_com_safe(bmp);
+                }
+            }
+        }
+        if (w == 0 || h == 0) {
+            dc_guard.end();
+            release_com_safe(dc);
+            return WINCODEC_ERR_IMAGESIZEOUTOFRANGE;
+        }
+
+        size_t stride_sz = 0, total_sz = 0;
+        if (!wic_alloc_size(w, wpf->bpp / 8u, 1, &stride_sz) || !wic_alloc_size(h, stride_sz, 1, &total_sz)) {
+            dc_guard.end();
+            release_com_safe(dc);
+            return WIC_E_OVERFLOW;
+        }
+
+        /* Create TARGET bitmap, draw image, copy to CPU_READ staging bitmap, map & read back */
+        typedef HRESULT (WINAPI *create_bmp1_t)(tt::IUnknown *, D2D_SIZE_U_W, const void *, UINT32, const D2D_BP1_W *, tt::IUnknown **);
+        auto fn_create_bmp1 = (create_bmp1_t)d2d_slot(dc, 57);
+        D2D_SIZE_U_W sz = { w, h };
+        D2D_BP1_W rt_bp = { dpf, dpix, dpiy, 0x1u /* D2D1_BITMAP_OPTIONS_TARGET */, nullptr };
+        tt::IUnknown *rt_bmp = nullptr;
+        HRESULT hr;
+        { tt::AppCall app; hr = fn_create_bmp1(dc, sz, nullptr, 0, &rt_bp, &rt_bmp); }
+        if (FAILED(hr) || !rt_bmp) {
+            dc_guard.end();
+            release_com_safe(dc);
+            return FAILED(hr) ? hr : E_FAIL;
+        }
+        tt::UnwindUndo rt_guard(rt_bmp, release_com_safe);
+
+        {
+            typedef void (WINAPI *set_target_t)(tt::IUnknown *, tt::IUnknown *);
+            typedef void (WINAPI *set_dpi_t)(tt::IUnknown *, float, float);
+            typedef void (WINAPI *begin_draw_t)(tt::IUnknown *);
+            typedef void (WINAPI *clear_t)(tt::IUnknown *, const D2D_COLOR_F_W *);
+            typedef void (WINAPI *draw_img_t)(tt::IUnknown *, tt::IUnknown *, const D2D_POINT_2F_W *, const D2D_RECT_F_W *, UINT32, UINT32);
+            typedef HRESULT (WINAPI *end_draw_t)(tt::IUnknown *, uint64_t *, uint64_t *);
+            D2D_COLOR_F_W transparent = { 0.0f, 0.0f, 0.0f, 0.0f };
+            D2D_POINT_2F_W off = { -left, -top };
+            tt::AppCall app;
+            ((set_target_t)d2d_slot(dc, 74))(dc, rt_bmp);
+            ((set_dpi_t)d2d_slot(dc, 51))(dc, dpix, dpiy);
+            ((begin_draw_t)d2d_slot(dc, 48))(dc);
+            ((clear_t)d2d_slot(dc, 47))(dc, &transparent);
+            ((draw_img_t)d2d_slot(dc, 83))(dc, image, &off, nullptr, 1u /* LINEAR */, 0u /* SOURCE_OVER */);
+            hr = ((end_draw_t)d2d_slot(dc, 49))(dc, nullptr, nullptr);
+            ((set_target_t)d2d_slot(dc, 74))(dc, nullptr);
+        }
+        if (FAILED(hr)) {
+            rt_guard.end(); release_com_safe(rt_bmp);
+            dc_guard.end(); release_com_safe(dc);
+            return hr;
+        }
+
+        D2D_BP1_W cpu_bp = { dpf, dpix, dpiy, 0x6u /* CANNOT_DRAW | CPU_READ */, nullptr };
+        tt::IUnknown *cpu_bmp = nullptr;
+        { tt::AppCall app; hr = fn_create_bmp1(dc, sz, nullptr, 0, &cpu_bp, &cpu_bmp); }
+        if (FAILED(hr) || !cpu_bmp) {
+            rt_guard.end(); release_com_safe(rt_bmp);
+            dc_guard.end(); release_com_safe(dc);
+            return FAILED(hr) ? hr : E_FAIL;
+        }
+        tt::UnwindUndo cpu_guard(cpu_bmp, release_com_safe);
+        if (!tt_probe_com_slots(cpu_bmp, { 8, 14, 15 }, true)) {
+            cpu_guard.end(); release_com_safe(cpu_bmp);
+            rt_guard.end(); release_com_safe(rt_bmp);
+            dc_guard.end(); release_com_safe(dc);
+            return E_FAIL;
+        }
+
+        {
+            typedef HRESULT (WINAPI *copy_bmp_t)(tt::IUnknown *, const void *, tt::IUnknown *, const void *);
+            tt::AppCall app;
+            hr = ((copy_bmp_t)d2d_slot(cpu_bmp, 8))(cpu_bmp, nullptr, rt_bmp, nullptr);
+        }
+        if (SUCCEEDED(hr)) {
+            typedef HRESULT (WINAPI *map_t)(tt::IUnknown *, UINT32, D2D_MAPPED_W *);
+            typedef HRESULT (WINAPI *unmap_t)(tt::IUnknown *);
+            D2D_MAPPED_W mapped = {};
+            { tt::AppCall app; hr = ((map_t)d2d_slot(cpu_bmp, 14))(cpu_bmp, 1u /* READ */, &mapped); }
+            if (SUCCEEDED(hr)) {
+                auto unmap_fn = [](void *b) {
+                    tt::AppCall app;
+                    ((unmap_t)d2d_slot(static_cast<tt::IUnknown *>(b), 15))(static_cast<tt::IUnknown *>(b));
+                };
+                tt::UnwindUndo map_guard(cpu_bmp, unmap_fn);
+                wic_buf copy;
+                size_t mapped_tot = 0;
+                if (!mapped.bits || mapped.pitch < stride_sz ||
+                    !tt::checked_mul((size_t)h, (size_t)mapped.pitch, &mapped_tot)) {
+                    hr = E_FAIL;
+                } else if (!copy.alloc(total_sz)) {
+                    hr = E_OUTOFMEMORY;
+                } else {
+                    bool ok_read = true;
+                    for (UINT32 y = 0; y < h; ++y) {
+                        if (!tt_peek_copy(copy.p + (size_t)y * stride_sz,
+                                          mapped.bits + (size_t)y * mapped.pitch, stride_sz)) {
+                            ok_read = false;
+                            break;
+                        }
+                    }
+                    if (!ok_read) hr = E_FAIL;
+                    else {
+                        hr = fac_->CreateBitmapFromMemory(w, h, wpf->guid, (UINT)stride_sz, (UINT)total_sz, copy.p, out_bmp);
+                        if (SUCCEEDED(hr) && *out_bmp) (*out_bmp)->SetResolution(dpix, dpiy);
+                    }
+                }
+                map_guard.end();
+                unmap_fn(cpu_bmp);
+            }
+        }
+
+        cpu_guard.end(); release_com_safe(cpu_bmp);
+        rt_guard.end(); release_com_safe(rt_bmp);
+        dc_guard.end(); release_com_safe(dc);
+        if (SUCCEEDED(hr)) {
+            *out_pf = wpf;
+            *out_w = w;
+            *out_h = h;
+            *out_dpix = dpix;
+            *out_dpiy = dpiy;
+        }
+        return hr;
+    }
+
+public:
+    WicImageEncoder(IWICImagingFactory_ *f, tt::IUnknown *dev) : fac_(f), d2d_dev_(dev) { fac_->AddRef(); }
+    ~WicImageEncoder()
+    {
+        tt_wic_imgenc::release_com_safe(d2d_dev_);
+        if (fac_) fac_->Release();
+    }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        return qi(iid, out, { &tt_wic_imgenc::IID_IWICImageEncoder_ });
+    }
+
+    HRESULT WINAPI WriteFrame(tt::IUnknown *image, IWICBitmapFrameEncode_ *frame,
+                              const tt_wic_imgenc::WICImageParameters_ *params) override
+    {
+        SelfPin pin(this);
+        if (!image || !frame || !tt_probe_com_iface(frame, 13, true)) return E_INVALIDARG;
+        IWICBitmap_ *bmp = nullptr;
+        const wic_pf *wpf = nullptr;
+        UINT w = 0, h = 0;
+        double dpix = 96.0, dpiy = 96.0;
+        HRESULT hr = render_to_wic(image, params, &bmp, &wpf, &w, &h, &dpix, &dpiy);
+        if (FAILED(hr) || !bmp) return FAILED(hr) ? hr : E_FAIL;
+        tt::UnwindUndo bg(bmp, tt_wic_imgenc::release_com_safe);
+
+        { tt::AppCall app; hr = frame->SetSize(w, h); }
+        if (SUCCEEDED(hr)) { tt::AppCall app; hr = frame->SetResolution(dpix, dpiy); }
+        GUID target_pf = *wpf->guid;
+        if (SUCCEEDED(hr)) { tt::AppCall app; hr = frame->SetPixelFormat(&target_pf); }
+        if (SUCCEEDED(hr)) {
+            IWICBitmapSource_ *src = bmp;
+            IWICFormatConverter_ *conv = nullptr;
+            if (target_pf != *wpf->guid) {
+                hr = fac_->CreateFormatConverter(&conv);
+                if (SUCCEEDED(hr) && conv) {
+                    hr = conv->Initialize(bmp, &target_pf, 0, nullptr, 0.0, 0);
+                    if (SUCCEEDED(hr)) src = conv;
+                }
+            }
+            tt::UnwindUndo cg(conv, tt_wic_imgenc::release_com_safe);
+            if (SUCCEEDED(hr)) { tt::AppCall app; hr = frame->WriteSource(src, nullptr); }
+            cg.end();
+            if (conv) conv->Release();
+        }
+        bg.end();
+        bmp->Release();
+        return hr;
+    }
+
+    HRESULT WINAPI WriteFrameThumbnail(tt::IUnknown *image, IWICBitmapFrameEncode_ *frame,
+                                       const tt_wic_imgenc::WICImageParameters_ *params) override
+    {
+        SelfPin pin(this);
+        if (!image || !frame || !tt_probe_com_iface(frame, 13, true)) return E_INVALIDARG;
+        IWICBitmap_ *bmp = nullptr;
+        const wic_pf *wpf = nullptr;
+        UINT w = 0, h = 0;
+        double dpix = 96.0, dpiy = 96.0;
+        HRESULT hr = render_to_wic(image, params, &bmp, &wpf, &w, &h, &dpix, &dpiy);
+        if (FAILED(hr) || !bmp) return FAILED(hr) ? hr : E_FAIL;
+        tt::UnwindUndo bg(bmp, tt_wic_imgenc::release_com_safe);
+        { tt::AppCall app; hr = frame->SetThumbnail(bmp); }
+        bg.end();
+        bmp->Release();
+        return hr;
+    }
+
+    HRESULT WINAPI WriteThumbnail(tt::IUnknown *image, IWICBitmapEncoder_ *enc,
+                                  const tt_wic_imgenc::WICImageParameters_ *params) override
+    {
+        SelfPin pin(this);
+        if (!image || !enc || !tt_probe_com_iface(enc, 12, true)) return E_INVALIDARG;
+        IWICBitmap_ *bmp = nullptr;
+        const wic_pf *wpf = nullptr;
+        UINT w = 0, h = 0;
+        double dpix = 96.0, dpiy = 96.0;
+        HRESULT hr = render_to_wic(image, params, &bmp, &wpf, &w, &h, &dpix, &dpiy);
+        if (FAILED(hr) || !bmp) return FAILED(hr) ? hr : E_FAIL;
+        tt::UnwindUndo bg(bmp, tt_wic_imgenc::release_com_safe);
+        { tt::AppCall app; hr = enc->SetThumbnail(bmp); }
+        bg.end();
+        bmp->Release();
+        return hr;
+    }
+};
+} /* namespace */
+
+HRESULT wic_create_image_encoder_impl(IWICImagingFactory_ *fac, tt::IUnknown *device, tt::IUnknown **e)
+{
+    if (!e || !tt_mem_writable(e, sizeof *e)) return E_INVALIDARG;
+    *e = nullptr;
+    if (!device || !tt_probe_com_iface(device, 3, true)) return E_INVALIDARG;
+    /* Win11 26100 (S138-RP-02): CreateImageEncoder accepts any non-NULL IUnknown* and defers ID2D1Device QI to Write* */
+    { tt::AppCall app; device->AddRef(); }
+    auto *enc = new (std::nothrow) WicImageEncoder(fac, device);
+    if (!enc) { tt_wic_imgenc::release_com_safe(device); return E_OUTOFMEMORY; }
+    *e = static_cast<tt::IUnknown *>(enc);
+    return S_OK;
+}
+
+namespace { /* reopen anonymous namespace for Factory */
 static std::atomic<bool> g_wic_cache_warm{false};
 class Factory final : public tt::Com<Factory, IWICComponentFactory_> {
 public:
@@ -2175,9 +2584,7 @@ public:
         HRESULT WINAPI CreateQueryWriterFromReader(IWICMetadataQueryReader_ *a, const GUID *b, IWICMetadataQueryWriter_ **c) override { return outer->CreateQueryWriterFromReader(a, b, c); }
         HRESULT WINAPI CreateImageEncoder(tt::IUnknown *device, tt::IUnknown **e) override
         {
-            if (!device || !e) return E_INVALIDARG;
-            *e = nullptr;
-            return WINCODEC_ERR_UNSUPPORTEDOPERATION;   /* needs Direct2D */
+            return wic_create_image_encoder_impl(outer, device, e);
         }
     };
     Factory2Sub fac2{this};
