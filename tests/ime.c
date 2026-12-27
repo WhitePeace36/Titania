@@ -141,7 +141,7 @@ int main(void)
     CHECK(i >= 0 && (notes[i].lp & GCS_RESULTSTR) && notes[i].wp == 'a' && find(WM_IME_ENDCOMPOSITION, i) > i);
     CHECK(count(WM_IME_CHAR) == 3 && count(WM_CHAR) == 3 && notes[find(WM_CHAR, 0)].wp == 'a');
     CHECK(ImmGetCompositionStringW(def, GCS_RESULTSTR, buf, sizeof buf) == 6 && ImmGetCompositionStringW(def, GCS_COMPSTR, NULL, 0) == 0);
-    CHECK(!ImmNotifyIME(def, NI_COMPOSITIONSTR, CPS_COMPLETE, 0));   /* failure: nothing to complete */
+    CHECK(ImmNotifyIME(def, NI_COMPOSITIONSTR, CPS_COMPLETE, 0));    /* Win11 26100: empty CPS_COMPLETE succeeds */
     ImmSetCompositionStringA(def, SCS_SETSTR, "xy", 2, NULL, 0);
     nnotes = 0;
     CHECK(ImmNotifyIME(def, NI_COMPOSITIONSTR, CPS_CANCEL, 0));

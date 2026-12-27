@@ -1513,7 +1513,7 @@ static WINAPI BOOL tt_ImmNotifyIME(void *himc, DWORD action, DWORD index, DWORD 
     switch (index) {
     case CPS_COMPLETE: {
         tt::ScopedLock l(imm_lock);
-        if (c->comp.empty()) return FALSE;
+        if (c->comp.empty()) return TRUE;   /* Win11 26100: completing an empty composition succeeds without WM_IME_COMPOSITION */
         c->result = c->comp; c->comp.clear(); c->cursor = 0;
         if (c->app_comp) { c->composing = false; c->app_comp = false; }
         had_result = true;

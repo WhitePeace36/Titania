@@ -444,9 +444,9 @@ static void test_uxtheme(void)
     CHECKX(dur, il.iValues[1 + 6 * 0 + 1]);
     CHECKX(GetThemeTransitionDuration(ht, BP_GROUPBOX, 1, 2, TMT_TRANSITIONDURATIONS, &dur), E_PROP_ID_UNSUPPORTED);
 
-    /* Double CloseThemeData + GetWindowTheme retention */
+    /* Double CloseThemeData (Win11 26100 returns E_HANDLE) + GetWindowTheme retention */
     CHECKX(CloseThemeData(ht), S_OK);
-    CHECKX(CloseThemeData(ht), S_OK);
+    CHECKX(CloseThemeData(ht), E_HANDLE);
     CHECK(GetWindowTheme(hw) == ht);
 
     /* Rebar RP_BAND BT_NONE + GetThemeBackgroundRegion E_UNEXPECTED */

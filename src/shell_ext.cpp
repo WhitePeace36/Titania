@@ -2900,7 +2900,6 @@ struct ux_dlg_tex {
 
 pthread_mutex_t ux_theme_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<ux_theme *> ux_live_themes;
-std::vector<void *> ux_closed_themes;
 std::unordered_map<HWND, ux_win_theme> ux_win_themes;
 std::unordered_map<HWND, ux_win_subapp> ux_subapp_wins;
 std::unordered_map<HWND, ux_dlg_tex> ux_dlg_textures;
@@ -3067,8 +3066,6 @@ HANDLE ux_open_theme(HWND h, LPCWSTR classes, DWORD flags, UINT dpi)
         return nullptr;
     }
     tt::ScopedLock l(ux_theme_lock);
-    auto cit = std::find(ux_closed_themes.begin(), ux_closed_themes.end(), (void *)t);
-    if (cit != ux_closed_themes.end()) ux_closed_themes.erase(cit);
     ux_live_themes.push_back(t);
     if (w) {
         ux_win_themes[h] = { h, w, t };
@@ -3772,15 +3769,9 @@ static WINAPI HRESULT tt_CloseThemeData(HANDLE h)
     {
         tt::ScopedLock l(ux_theme_lock);
         auto it = std::find(ux_live_themes.begin(), ux_live_themes.end(), (ux_theme *)h);
-        if (it == ux_live_themes.end()) {
-            /* Windows returns S_OK when closing a previously-closed HTHEME handle a second time */
-            if (std::find(ux_closed_themes.begin(), ux_closed_themes.end(), h) != ux_closed_themes.end()) return 0;
-            return E_HANDLE_;
-        }
+        if (it == ux_live_themes.end()) return E_HANDLE_;
         t = *it;
         ux_live_themes.erase(it);
-        if (ux_closed_themes.size() >= 256) ux_closed_themes.erase(ux_closed_themes.begin());
-        ux_closed_themes.push_back(h);
         /* Windows keeps GetWindowTheme(hwnd) returning the last opened handle even after CloseThemeData */
     }
     ux_theme_unref(t);

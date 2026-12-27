@@ -1495,7 +1495,7 @@ static WINAPI BOOL tt_WTSFreeMemoryExW(DWORD cls, void *p, ULONG count)
     case 2: want = WtsAllocKind::SessionInfoLevel1; break;
     default: tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
     }
-    if (!p) return TRUE;
+    if (!p) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!wts_free_tracked(p, true, want)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     return TRUE;
 }

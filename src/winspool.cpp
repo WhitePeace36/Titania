@@ -1202,7 +1202,7 @@ static BOOL get_printer(HANDLE hp, DWORD level, void *buf, DWORD cb, DWORD *need
     handle_use h(hp);
     if (!h) return FALSE;
     NTSTATUS pst = 0;
-    if (!needed) { tt_set_last_error(RPC_X_NULL_REF_POINTER_); return FALSE; }
+    if (!needed) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!tt_probe_write_range(needed, sizeof(DWORD), &pst)) { tt_set_last_error(ERROR_INVALID_USER_BUFFER_); return FALSE; }
     if (h->server) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     size_t sz = info_size(level);

@@ -1493,8 +1493,8 @@ static void test_uxtheme(void)
                 DestroyWindow(anim_w);
                 CHECK(pRenderAnim(anim_w, hdib_dc) == FALSE);
             }
-            /* Windows retains GetWindowTheme after CloseThemeData and returns S_OK on double-close (Wave 845) */
-            CHECK(pCloseTheme(hbtn) == S_OK && pGetWT(parent) == hbtn && pCloseTheme(hbtn) == S_OK);
+            /* Windows 11 26100 retains GetWindowTheme after CloseThemeData and returns E_HANDLE on double-close */
+            CHECK(pCloseTheme(hbtn) == S_OK && pGetWT(parent) == hbtn && pCloseTheme(hbtn) == E_HANDLE);
             CHECK(pCloseTheme(htv) == S_OK && pGetWT(child) == htv);
             if (hsb) CHECK(pCloseTheme(hsb) == S_OK);
             DeleteDC(hdib_dc); DeleteObject(hbm);

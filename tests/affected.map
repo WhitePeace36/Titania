@@ -16890,3 +16890,10 @@ tests/test_s124_w2_sec_dpapi_1440.c  ^test_s124_w2_sec_dpapi_1440\b
 src/hid.cpp                          ^test_s124_w5_hid_odbc_1440\b
 src/odbc32.cpp                       ^test_s124_w5_hid_odbc_1440\b
 tests/test_s124_w5_hid_odbc_1440.c   ^test_s124_w5_hid_odbc_1440\b
+# Sweep-124 Wave 6 (S124-OPEN-34/35/36/38/39 imm/uxtheme/dwm/winspool/wtsapi Win11 26100 parity)
+src/imm.cpp                          ^test_s124_w6_ui_sys_1440\b
+src/shell_ext.cpp                    ^test_s124_w6_ui_sys_1440\b
+src/misc.cpp                         ^test_s124_w6_ui_sys_1440\b
+src/winspool.cpp                     ^test_s124_w6_ui_sys_1440\b
+src/session.cpp                      ^test_s124_w6_ui_sys_1440\b
+tests/test_s124_w6_ui_sys_1440.c     ^test_s124_w6_ui_sys_1440\b

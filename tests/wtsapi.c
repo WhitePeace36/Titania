@@ -375,7 +375,7 @@ static void test_wts_expanded(void)
     level = 2;
     SetLastError(0);
     CHECK(!pEnumProcExW(hLocal, &level, WTS_ANY_SESSION, &exRaw, &nEx) && GetLastError() == ERROR_INVALID_PARAMETER);
-    CHECK(pFreeExW(0, NULL, 0));
+    CHECK(!pFreeExW(0, NULL, 0));
     SetLastError(0);
     CHECK(!pFreeExW(99, NULL, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
 

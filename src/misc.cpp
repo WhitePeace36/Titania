@@ -38,6 +38,8 @@
 #include "util/win_id.h"
 #include <initializer_list>
 #include <algorithm>
+#include <unordered_map>
+#include <utility>
 #include <unistd.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -2231,6 +2233,41 @@ static bool dwm_is_desktop(HWND h)
     auto fn = (gdw_t)tt_cached_builtin(&slot_, "user32", "GetDesktopWindow");
     return fn && h == fn();
 }
+struct dwm_attr_state {
+    tt_window *win = nullptr;
+    DWORD freeze_rep = 0;     /* 15: DWMWA_FREEZE_REPRESENTATION */
+    DWORD passive_upd = 0;    /* 16: DWMWA_PASSIVE_UPDATE_MODE */
+    DWORD host_backdrop = 0;  /* 19: DWMWA_USE_HOSTBACKDROPBRUSH */
+    DWORD dark_mode = 0;      /* 20: DWMWA_USE_IMMERSIVE_DARK_MODE */
+    DWORD corner_pref = 0;    /* 33: DWMWA_WINDOW_CORNER_PREFERENCE */
+    DWORD backdrop_type = 0;  /* 38: DWMWA_SYSTEMBACKDROP_TYPE */
+};
+static pthread_mutex_t dwm_attr_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_map<HWND, dwm_attr_state> dwm_attr_map;
+static uint32_t dwm_attr_count;
+static size_t dwm_attr_gc_next = 64;
+static void dwm_attr_gc(void)
+{
+    std::vector<std::pair<HWND, tt_window *>> snap;
+    {
+        tt::ScopedLock lk(dwm_attr_lock);
+        if (dwm_attr_map.size() < dwm_attr_gc_next) return;
+        snap.reserve(dwm_attr_map.size());
+        for (const auto &kv : dwm_attr_map) snap.push_back({ kv.first, kv.second.win });
+    }
+    std::vector<std::pair<HWND, tt_window *>> dead;
+    for (const auto &e : snap) {
+        tt_window *cur = tt_window_get(e.first);
+        if (cur != e.second || (!cur && !dwm_is_desktop(e.first))) dead.push_back(e);
+    }
+    tt::ScopedLock lk(dwm_attr_lock);
+    for (const auto &e : dead) {
+        auto it = dwm_attr_map.find(e.first);
+        if (it != dwm_attr_map.end() && it->second.win == e.second) dwm_attr_map.erase(it);
+    }
+    __atomic_store_n(&dwm_attr_count, (uint32_t)dwm_attr_map.size(), __ATOMIC_RELEASE);
+    dwm_attr_gc_next = dwm_attr_map.size() * 2u > 64u ? dwm_attr_map.size() * 2u : 64u;
+}
 static WINAPI LONG tt_DwmGetWindowAttribute(HWND h, DWORD a, void *v, DWORD n)
 {
     if (!v) {
@@ -2271,9 +2308,23 @@ static WINAPI LONG tt_DwmGetWindowAttribute(HWND h, DWORD a, void *v, DWORD n)
         memset(v, 0, 16);
         return S_OK;
     }
-    memset(v, 0, 4);
-    if (a == 1 /* DWMWA_NCRENDERING_ENABLED */) { BOOL en = TRUE; memcpy(v, &en, 4); }
-    else if (a == 14 /* DWMWA_CLOAKED */ && w && w->dwm_cloaked) { DWORD app = 1; memcpy(v, &app, 4); }   /* DWM_CLOAKED_APP */
+    DWORD out = 0;
+    if (a == 1 /* DWMWA_NCRENDERING_ENABLED */) out = TRUE;
+    else if (a == 14 /* DWMWA_CLOAKED */) out = (w && w->dwm_cloaked) ? 1u : 0u;   /* DWM_CLOAKED_APP */
+    else if (!xw && (a == 15 || a == 16 || a == 19 || a == 20 || a == 33 || a == 38) &&
+             __atomic_load_n(&dwm_attr_count, __ATOMIC_ACQUIRE)) {
+        tt::ScopedLock lk(dwm_attr_lock);
+        auto it = dwm_attr_map.find(h);
+        if (it != dwm_attr_map.end() && it->second.win == w) {
+            if (a == 15) out = it->second.freeze_rep;
+            else if (a == 16) out = it->second.passive_upd;
+            else if (a == 19) out = it->second.host_backdrop;
+            else if (a == 20) out = it->second.dark_mode;
+            else if (a == 33) out = it->second.corner_pref;
+            else if (a == 38) out = it->second.backdrop_type;
+        }
+    }
+    memcpy(v, &out, 4);
     return S_OK;
 }
 void tt_window_set_glass_margins(tt_window *w, const int32_t mg[4]);   /* user32_ext.cpp */
@@ -2297,6 +2348,23 @@ static WINAPI LONG tt_DwmSetWindowAttribute(HWND h, DWORD a, const void *v, DWOR
     if (!w && !dwm_is_desktop(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return (LONG)0x80070006; }   /* E_HANDLE */
     /* shortcut: the cloak is reported (DWMWA_CLOAKED) but the surface stays drawn; hide it when an app relies on that */
     if (a == 13 /* DWMWA_CLOAK */ && w) w->dwm_cloaked = val != 0;
+    if (a == 15 || a == 16 || a == 19 || a == 20 || a == 33 || a == 38) {
+        bool need_gc = false;
+        {
+            tt::ScopedLock lk(dwm_attr_lock);
+            auto &st = dwm_attr_map[h];
+            if (st.win != w) st = dwm_attr_state{ w };
+            if (a == 15) st.freeze_rep = val != 0 ? 1u : 0u;
+            else if (a == 16) st.passive_upd = val != 0 ? 1u : 0u;
+            else if (a == 19) st.host_backdrop = val != 0 ? 1u : 0u;
+            else if (a == 20) st.dark_mode = val != 0 ? 1u : 0u;
+            else if (a == 33) st.corner_pref = val;
+            else if (a == 38) st.backdrop_type = val;
+            __atomic_store_n(&dwm_attr_count, (uint32_t)dwm_attr_map.size(), __ATOMIC_RELEASE);
+            need_gc = dwm_attr_map.size() >= dwm_attr_gc_next;
+        }
+        if (need_gc) dwm_attr_gc();
+    }
     /* frame/backdrop attributes affecting glass composition: NCRENDERING_POLICY, DARK_MODE, CAPTION_COLOR, BACKDROP, Mica */
     if (w && (a == 2 || a == 20 || a == 35 || a == 38 || a == 1029)) tt_window_set_glass_attr(w, a, val);
     return S_OK;
