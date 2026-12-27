@@ -429,7 +429,7 @@ static void test_w2c_probes_and_overflows(void)
         if (sid) FreeSid(sid);
     }
 
-    /* 4. com_runtime: BindCtx SetBindOptions / GetBindOptions probes & cbStruct < sizeof(BIND_OPTS) */
+    /* 4. com_runtime: BindCtx SetBindOptions / GetBindOptions probes & cbStruct validation */
     {
         CoInitializeEx(NULL, COINIT_MULTITHREADED);
         IBindCtx *bc = NULL;
@@ -439,7 +439,12 @@ static void test_w2c_probes_and_overflows(void)
             memset(&bo, 0, sizeof(bo));
             bo.cbStruct = 4;
             CHECK(IBindCtx_SetBindOptions(bc, &bo) == E_INVALIDARG, "SetBindOptions(cb=4) == E_INVALIDARG");
-            CHECK(IBindCtx_GetBindOptions(bc, &bo) == E_INVALIDARG, "GetBindOptions(cb=4) == E_INVALIDARG");
+            /* Win11 26100 (S123-CMS-17): GetBindOptions accepts cbStruct >= 4, rejecting < 4 */
+            CHECK(IBindCtx_GetBindOptions(bc, &bo) == S_OK && bo.cbStruct == 4, "GetBindOptions(cb=4) == S_OK");
+            bo.cbStruct = 0;
+            CHECK(IBindCtx_GetBindOptions(bc, &bo) == E_INVALIDARG, "GetBindOptions(cb=0) == E_INVALIDARG");
+            bo.cbStruct = 3;
+            CHECK(IBindCtx_GetBindOptions(bc, &bo) == E_INVALIDARG, "GetBindOptions(cb=3) == E_INVALIDARG");
             CHECK(IBindCtx_SetBindOptions(bc, (BIND_OPTS *)bad) == E_POINTER, "SetBindOptions(bad) == E_POINTER");
             CHECK(IBindCtx_GetBindOptions(bc, (BIND_OPTS *)bad) == E_POINTER, "GetBindOptions(bad) == E_POINTER");
             bo.cbStruct = sizeof(BIND_OPTS);

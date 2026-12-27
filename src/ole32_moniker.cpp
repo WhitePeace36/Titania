@@ -2019,10 +2019,9 @@ static WINAPI HRESULT tt_CreateItemMoniker(const WCHAR *delim, const WCHAR *item
     if (!out) return E_INVALIDARG;
     if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
-    if (!item) return E_INVALIDARG;
     ustr it, dl;
-    HRESULT phr = peek_guest_ustr(item, it);
-    if (phr < 0) return phr;
+    HRESULT phr = S_OK;
+    if (item && (phr = peek_guest_ustr(item, it)) < 0) return phr;
     if (delim && (phr = peek_guest_ustr(delim, dl)) < 0) return phr;
     ItemMoniker *m = new (std::nothrow) ItemMoniker();
     if (!m) return E_OUTOFMEMORY;
@@ -2204,7 +2203,7 @@ public:
         *out = (DWORD)(uintptr_t)obj_;
         return S_OK;
     }
-    HRESULT WINAPI IsRunning(IBindCtx *, IMoniker *, IMoniker *) override { return obj_ ? S_OK : S_FALSE; }
+    HRESULT WINAPI IsRunning(IBindCtx *, IMoniker *, IMoniker *) override { return S_OK; }
     HRESULT WINAPI GetTimeOfLastChange(IBindCtx *, IMoniker *, void *) override { return E_NOTIMPL; }
     HRESULT WINAPI Inverse(IMoniker **out) override
     {
@@ -2273,7 +2272,14 @@ public:
         *out = MKSYS_POINTERMONIKER;
         return S_OK;
     }
+    bool is_null() const { return obj_ == nullptr; }
 };
+
+bool tt_pointer_moniker_is_null(void *mk)
+{
+    auto p = ours<PointerMoniker>(static_cast<IMoniker *>(mk));
+    return p && p->is_null();
+}
 
 static WINAPI HRESULT tt_CreatePointerMoniker(tt::IUnknown *obj, IMoniker **out)
 {

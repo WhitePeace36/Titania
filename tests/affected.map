@@ -16874,3 +16874,10 @@ src/cabinet.cpp                      ^test_s124_w4_pdh_dns_1440\b
 src/lzexpand.cpp                     ^test_s124_w4_pdh_dns_1440\b
 src/services.cpp                     ^test_s124_w4_pdh_dns_1440\b
 tests/test_s124_w4_pdh_dns_1440.c    ^test_s124_w4_pdh_dns_1440\b
+# Sweep-123 Wave 2 COM/OLE/D3D/DbgHelp (CMS-17/18/19/20/23/25/43/45)
+src/oleaut32.cpp                   ^test_s123_w2_com_ole_1440\b
+src/com_runtime.cpp                ^test_s123_w2_com_ole_1440\b
+src/ole32_moniker.cpp              ^test_s123_w2_com_ole_1440\b
+src/d3dcompiler.cpp                ^test_s123_w2_com_ole_1440\b
+src/dbghelp.cpp                    ^test_s123_w2_com_ole_1440\b
+tests/test_s123_w2_com_ole_1440.c  ^test_s123_w2_com_ole_1440\b

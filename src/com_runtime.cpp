@@ -43,6 +43,8 @@
 #include "util/reg_internal.h"
 #include <unordered_set>
 #include <pthread.h>
+
+bool tt_pointer_moniker_is_null(void *mk);   /* ole32_moniker.cpp */
 #include <dirent.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -1806,11 +1808,8 @@ HRESULT rot_prepare_moniker(IMoniker *name, bool for_register, IMoniker **reduce
         if (shr == S_OK && sys == 5 /* MKSYS_POINTERMONIKER */) {
             /* Win11: CreatePointerMoniker(NULL) returns E_INVALIDARG in ROT::Register (unmarshalable NULL),
              * while CreatePointerMoniker(non-NULL) returns E_NOTIMPL. */
-            if (for_register && ret == E_NOTIMPL) {
-                HRESULT ir = S_OK;
-                { tt::AppCall app; ir = use_mk->IsRunning(bc, nullptr, nullptr); }
-                if (ir == S_FALSE) ret = E_INVALIDARG;
-            }
+            if (for_register && ret == E_NOTIMPL && ::tt_pointer_moniker_is_null(use_mk))
+                ret = E_INVALIDARG;
             return ret;
         }
         /* Minimal custom monikers without GetDisplayName/IROTData still match in-process by IsEqual. */
@@ -2197,10 +2196,9 @@ std::vector<BYTE> active_comp(const GUID &clsid)
 
 static WINAPI HRESULT tt_GetRunningObjectTable(DWORD reserved, IRunningObjectTable **out)
 {
+    (void)reserved;
     if (tt_com_apartment() < 0) return CO_E_NOTINITIALIZED;
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
-    *out = nullptr;
-    if (reserved > 1) return E_UNEXPECTED;   /* 1 is taken */
     *out = &the_rot;
     return S_OK;
 }
@@ -2418,14 +2416,14 @@ public:
         DWORD cb = 0;
         memcpy(&cb, o, sizeof(cb));
         DWORD n = cb < sizeof opts_ ? cb : (DWORD)sizeof opts_;
-        if (n < 16u /* sizeof(BIND_OPTS) */) return E_INVALIDARG;
+        if (n < sizeof(DWORD)) return E_INVALIDARG;
         if (!tt_mem_writable(o, n)) return E_POINTER;
         BIND_OPTS3 tmp;
         pthread_mutex_lock(&lock_);
         tmp = opts_;
         pthread_mutex_unlock(&lock_);
+        tmp.cbStruct = n;
         memcpy(o, &tmp, n);
-        o->cbStruct = n;
         return S_OK;
     }
     HRESULT WINAPI GetRunningObjectTable(IRunningObjectTable **out) override { return tt_GetRunningObjectTable(0, out); }

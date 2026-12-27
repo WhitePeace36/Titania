@@ -1822,7 +1822,7 @@ static WINAPI HRESULT tt_D3DSetBlobPart(const void *d, SIZE_T n, int part, UINT 
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG_;
     *out = nullptr;
-    if (part != BLOB_PRIVATE_DATA) return E_NOTIMPL;
+    if (part != BLOB_PRIVATE_DATA) return D3DERR_INVALIDCALL_;
     if (flags || (!data && size) || size > UINT32_MAX) return E_INVALIDARG_;
     DxbcBuf part_snap;
     HRESULT snap_hr = E_INVALIDARG_;

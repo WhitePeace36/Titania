@@ -294,7 +294,7 @@ int main(void)
 
     /* ---- D3DSetBlobPart: only D3D_BLOB_PRIVATE_DATA ---- */
     CHECK(pD3DSetBlobPart(ps, sizeof ps, D3D_BLOB_PRIVATE_DATA, 0, "hello", 5, NULL) == E_INVALIDARG);
-    CHECK(pD3DSetBlobPart(ps, sizeof ps, D3D_BLOB_INPUT_SIGNATURE_BLOB, 0, "hello", 5, &b) == E_NOTIMPL && !b);
+    CHECK(pD3DSetBlobPart(ps, sizeof ps, D3D_BLOB_INPUT_SIGNATURE_BLOB, 0, "hello", 5, &b) == (HRESULT)0x8876086c /* D3DERR_INVALIDCALL */ && !b);
     CHECK(pD3DSetBlobPart(ps, sizeof ps, D3D_BLOB_PRIVATE_DATA, 1, "hello", 5, &b) == E_INVALIDARG && !b);
     CHECK(pD3DSetBlobPart("not a shader at all, really not one", 36, D3D_BLOB_PRIVATE_DATA, 0, "hello", 5, &b) == E_INVALIDARG && !b);
     CHECK(pD3DSetBlobPart(ps, sizeof ps - 1, D3D_BLOB_PRIVATE_DATA, 0, "hello", 5, &b) == E_INVALIDARG && !b);   /* truncated */

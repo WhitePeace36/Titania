@@ -5729,6 +5729,7 @@ static WINAPI DWORD tt_UnDecorateSymbolName(const char *name, char *out, DWORD n
         return 0;
     }
     memcpy(out, tmp.data(), rlen + 1);
+    if (!rlen) tt_set_last_error(ERROR_INVALID_PARAMETER_);
     return (DWORD)rlen;
 }
 static WINAPI DWORD tt_UnDecorateSymbolNameW(const WCHAR *name, WCHAR *out, DWORD n, DWORD flags)
