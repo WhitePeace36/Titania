@@ -2,7 +2,9 @@
 #include "user32_internal.h"
 #include "module_lookup.h"
 #include "util/code_ptr.h"
+#include "util/guest_copy.h"
 #include "util/nosuspend.h"
+#include "util/peek_len.h"
 #include <unordered_map>
 #include <vector>
 
@@ -551,6 +553,276 @@ bool tt_user32::thread_hung(tt_thread *t) { return !hung_in_ms(t); }
  * message is answered right here, on the receiving thread (one thread switch less on the round trip
  * than through the connection's thread): done goes 0 -> 3 (answering: the connection thread neither
  * gives up nor closes the socket meanwhile) -> 1. */
+struct LocalMarshal {
+    enum Kind : uint8_t { LM_NONE = 0, LM_IN_ONLY, LM_FIXED_OUT, LM_TEXT_OUT, LM_GETSEL, LM_NCCALCSIZE };
+    Kind kind = LM_NONE;
+    bool ansi = false;
+    WPARAM orig_w = 0;
+    LPARAM orig_l = 0;
+    size_t out_bytes = 0;
+    void *buf = nullptr;
+    void *aux = nullptr;
+    ~LocalMarshal() { free(buf); free(aux); }
+};
+static inline void free_local_marshal(tt_sent *s)
+{
+    if (s->xkind == 1 && s->xbuf) {
+        delete static_cast<LocalMarshal *>(s->xbuf);
+        s->xbuf = nullptr;
+        s->xkind = 0;
+    }
+}
+static inline void free_local_sent(tt_sent *s)
+{
+    free_local_marshal(s);
+    free(s);
+}
+static inline bool is_ownerdraw_no_strings(const tt_window *w, UINT m)
+{
+    if (!w) return false;
+    bool is_cb = (m == 0x0143 || m == 0x014A || m == 0x014C || m == 0x014D || m == 0x0158);
+    bool is_lb = (m == 0x0180 || m == 0x0181 || m == 0x018C || m == 0x018F || m == 0x01A2);
+    if (is_cb) return (w->style & 0x0030u) && !(w->style & 0x0200u);   /* CBS_OWNERDRAW* without CBS_HASSTRINGS */
+    if (is_lb) return (w->style & 0x0030u) && !(w->style & 0x0040u);   /* LBS_OWNERDRAW* without LBS_HASSTRINGS */
+    return false;
+}
+/* Marshal same-process cross-thread SendMessageTimeout pointer buffers into heap storage owned by s so
+ * timing out while WndProc is running never UAFs the sender's stack. Returns 1 marshaled, 0 unmarshaled, -1 error. */
+[[gnu::noinline]] static int local_marshal_pack(const tt_window *w, UINT m, WPARAM wp, LPARAM lp, uint8_t from, tt_sent *s)
+{
+    auto attach = [&](LocalMarshal *lm, WPARAM nw, LPARAM nl) -> int {
+        s->w = nw; s->l = nl; s->xbuf = lm; s->xkind = 1;
+        return 1;
+    };
+    auto fail = [](DWORD err) -> int { tt_set_last_error(err); return -1; };
+    auto make_lm = [&](LocalMarshal::Kind k) -> LocalMarshal * {
+        auto *lm = new (std::nothrow) LocalMarshal();
+        if (!lm) return nullptr;
+        lm->kind = k; lm->ansi = (from == 1); lm->orig_w = wp; lm->orig_l = lp;
+        return lm;
+    };
+    auto pack_str_in = [&]() -> int {
+        if (!lp || is_ownerdraw_no_strings(w, m)) {
+            auto *lm = make_lm(LocalMarshal::LM_IN_ONLY);
+            return lm ? attach(lm, wp, lp) : fail(ERROR_NOT_ENOUGH_MEMORY);
+        }
+        size_t len = 0;
+        size_t unit = (from == 1) ? 1u : sizeof(WCHAR);
+        bool ok = (from == 1) ? tt_peek_len((const char *)lp, &len) : tt_peek_len((const WCHAR *)lp, &len);
+        if (!ok) return fail(ERROR_NOACCESS);
+        size_t bytes = 0;
+        if (!tt::checked_mul(len + 1u, unit, &bytes)) return fail(ERROR_NOT_ENOUGH_MEMORY);
+        void *buf = malloc(bytes);
+        if (!buf) return fail(ERROR_NOT_ENOUGH_MEMORY);
+        if (!tt_peek_copy(buf, (const void *)lp, bytes)) { free(buf); return fail(ERROR_NOACCESS); }
+        memset((uint8_t *)buf + len * unit, 0, unit);
+        auto *lm = make_lm(LocalMarshal::LM_IN_ONLY);
+        if (!lm) { free(buf); return fail(ERROR_NOT_ENOUGH_MEMORY); }
+        lm->buf = buf;
+        return attach(lm, wp, (LPARAM)buf);
+    };
+    auto pack_fixed = [&](size_t sz, bool in_copy, bool out_copy) -> int {
+        if (!lp) {
+            auto *lm = make_lm(LocalMarshal::LM_IN_ONLY);
+            return lm ? attach(lm, wp, lp) : fail(ERROR_NOT_ENOUGH_MEMORY);
+        }
+        if (out_copy && !tt_mem_writable((void *)lp, sz)) return fail(ERROR_NOACCESS);
+        if (in_copy && !tt_mem_readable((const void *)lp, sz)) return fail(ERROR_NOACCESS);
+        void *buf = calloc(1, sz);
+        if (!buf) return fail(ERROR_NOT_ENOUGH_MEMORY);
+        if (in_copy && !tt_peek_copy(buf, (const void *)lp, sz)) { free(buf); return fail(ERROR_NOACCESS); }
+        auto *lm = make_lm(out_copy ? LocalMarshal::LM_FIXED_OUT : LocalMarshal::LM_IN_ONLY);
+        if (!lm) { free(buf); return fail(ERROR_NOT_ENOUGH_MEMORY); }
+        lm->buf = buf; lm->out_bytes = out_copy ? sz : 0;
+        return attach(lm, wp, (LPARAM)buf);
+    };
+    switch (m) {
+    case 0x000C: case 0x00C2: case 0x001A: case 0x001B:
+    case 0x0143: case 0x0145: case 0x014A: case 0x014C: case 0x014D: case 0x0158:
+    case 0x0180: case 0x0181: case 0x018C: case 0x018D: case 0x018F: case 0x0196: case 0x01A2:
+        return pack_str_in();
+    case 0x000D: case 0x030C: { /* WM_GETTEXT, WM_ASKCBFORMATNAME */
+        if (!lp || (int)wp <= 0) {
+            auto *lm = make_lm(LocalMarshal::LM_IN_ONLY);
+            return lm ? attach(lm, wp, lp) : fail(ERROR_NOT_ENOUGH_MEMORY);
+        }
+        size_t unit = (from == 1) ? 1u : sizeof(WCHAR);
+        size_t bytes = 0;
+        if (!tt::checked_mul((size_t)(UINT)wp, unit, &bytes)) return fail(ERROR_NOT_ENOUGH_MEMORY);
+        if (!tt_mem_writable((void *)lp, bytes)) return fail(ERROR_NOACCESS);
+        void *buf = calloc(1, bytes);
+        if (!buf) return fail(ERROR_NOT_ENOUGH_MEMORY);
+        auto *lm = make_lm(LocalMarshal::LM_TEXT_OUT);
+        if (!lm) { free(buf); return fail(ERROR_NOT_ENOUGH_MEMORY); }
+        lm->buf = buf; lm->out_bytes = bytes;
+        return attach(lm, wp, (LPARAM)buf);
+    }
+    case 0x00C4: { /* EM_GETLINE */
+        if (!lp) {
+            auto *lm = make_lm(LocalMarshal::LM_IN_ONLY);
+            return lm ? attach(lm, wp, lp) : fail(ERROR_NOT_ENOUGH_MEMORY);
+        }
+        uint16_t cap = 0;
+        if (!tt_peek_copy(&cap, (const void *)lp, sizeof cap)) return fail(ERROR_NOACCESS);
+        size_t unit = (from == 1) ? 1u : sizeof(WCHAR);
+        size_t bytes = std::max<size_t>(sizeof(uint16_t), (size_t)cap * unit);
+        if (!tt_mem_writable((void *)lp, bytes)) return fail(ERROR_NOACCESS);
+        void *buf = calloc(1, bytes);
+        if (!buf) return fail(ERROR_NOT_ENOUGH_MEMORY);
+        memcpy(buf, &cap, sizeof cap);
+        auto *lm = make_lm(LocalMarshal::LM_FIXED_OUT);
+        if (!lm) { free(buf); return fail(ERROR_NOT_ENOUGH_MEMORY); }
+        lm->buf = buf; lm->out_bytes = bytes;
+        return attach(lm, wp, (LPARAM)buf);
+    }
+    case 0x004A: { /* WM_COPYDATA */
+        if (!lp) {
+            auto *lm = make_lm(LocalMarshal::LM_IN_ONLY);
+            return lm ? attach(lm, wp, lp) : fail(ERROR_NOT_ENOUGH_MEMORY);
+        }
+        struct CopyData_ { ULONG_PTR dwData; DWORD cbData; void *lpData; };
+        CopyData_ cds{};
+        if (!tt_peek_copy(&cds, (const void *)lp, sizeof cds)) return fail(ERROR_NOACCESS);
+        void *payload = nullptr;
+        if (cds.cbData && cds.lpData) {
+            if (!tt_mem_readable(cds.lpData, cds.cbData)) return fail(ERROR_NOACCESS);
+            payload = malloc(cds.cbData);
+            if (!payload) return fail(ERROR_NOT_ENOUGH_MEMORY);
+            if (!tt_peek_copy(payload, cds.lpData, cds.cbData)) { free(payload); return fail(ERROR_NOACCESS); }
+        }
+        auto *copy = (CopyData_ *)malloc(sizeof(CopyData_));
+        if (!copy) { free(payload); return fail(ERROR_NOT_ENOUGH_MEMORY); }
+        *copy = cds;
+        copy->lpData = payload;
+        auto *lm = make_lm(LocalMarshal::LM_IN_ONLY);
+        if (!lm) { free(copy); free(payload); return fail(ERROR_NOT_ENOUGH_MEMORY); }
+        lm->buf = copy; lm->aux = payload;
+        return attach(lm, wp, (LPARAM)copy);
+    }
+    case 0x0024: return pack_fixed(40, true, true);                 /* WM_GETMINMAXINFO */
+    case 0x0046: return pack_fixed(sizeof(WINDOWPOS), true, true);  /* WM_WINDOWPOSCHANGING */
+    case 0x0047: return pack_fixed(sizeof(WINDOWPOS), true, false); /* WM_WINDOWPOSCHANGED */
+    case 0x007C: return pack_fixed(8, true, true);                  /* WM_STYLECHANGING */
+    case 0x007D: return pack_fixed(8, true, false);                 /* WM_STYLECHANGED */
+    case 0x0087: return pack_fixed(sizeof(MSG), true, false);       /* WM_GETDLGCODE */
+    case 0x00B2: case 0x0152: case 0x0198: return pack_fixed(16, false, true); /* EM_GETRECT, CB_GETDROPPEDCONTROLRECT, LB_GETITEMRECT */
+    case 0x00B3: case 0x00B4: return pack_fixed(16, true, false);   /* EM_SETRECT(NP) */
+    case 0x0214: case 0x0216: return pack_fixed(16, true, true);    /* WM_SIZING, WM_MOVING */
+    case 0x00E9: return pack_fixed(28, true, false);                /* SBM_SETSCROLLINFO */
+    case 0x00EA: return pack_fixed(28, true, true);                 /* SBM_GETSCROLLINFO */
+    case 0x00EB: return pack_fixed(60, true, true);                 /* SBM_GETSCROLLBARINFO */
+    case 0x0229: return pack_fixed(sizeof(BOOL), false, true);      /* WM_MDIGETACTIVE */
+    case 0x00B0: case 0x0140: case 0x00E3: { /* EM_GETSEL, CB_GETEDITSEL, SBM_GETRANGE */
+        if (!wp && !lp) {
+            auto *lm = make_lm(LocalMarshal::LM_IN_ONLY);
+            return lm ? attach(lm, wp, lp) : fail(ERROR_NOT_ENOUGH_MEMORY);
+        }
+        if (wp && !tt_mem_writable((void *)wp, sizeof(DWORD))) return fail(ERROR_NOACCESS);
+        if (lp && !tt_mem_writable((void *)lp, sizeof(DWORD))) return fail(ERROR_NOACCESS);
+        auto *pair = (DWORD *)calloc(2, sizeof(DWORD));
+        if (!pair) return fail(ERROR_NOT_ENOUGH_MEMORY);
+        auto *lm = make_lm(LocalMarshal::LM_GETSEL);
+        if (!lm) { free(pair); return fail(ERROR_NOT_ENOUGH_MEMORY); }
+        lm->buf = pair;
+        return attach(lm, wp ? (WPARAM)&pair[0] : 0, lp ? (LPARAM)&pair[1] : 0);
+    }
+    case 0x0083: { /* WM_NCCALCSIZE */
+        if (!lp) {
+            auto *lm = make_lm(LocalMarshal::LM_IN_ONLY);
+            return lm ? attach(lm, wp, lp) : fail(ERROR_NOT_ENOUGH_MEMORY);
+        }
+        if (!wp) return pack_fixed(16, true, true);
+        struct NcCalc_ { RECT rgrc[3]; WINDOWPOS *lppos; };
+        if (!tt_mem_writable((void *)lp, sizeof(NcCalc_))) return fail(ERROR_NOACCESS);
+        NcCalc_ nc{};
+        if (!tt_peek_copy(&nc, (const void *)lp, sizeof nc)) return fail(ERROR_NOACCESS);
+        WINDOWPOS *wpos = nullptr;
+        if (nc.lppos) {
+            if (!tt_mem_writable(nc.lppos, sizeof(WINDOWPOS))) return fail(ERROR_NOACCESS);
+            wpos = (WINDOWPOS *)malloc(sizeof(WINDOWPOS));
+            if (!wpos) return fail(ERROR_NOT_ENOUGH_MEMORY);
+            if (!tt_peek_copy(wpos, nc.lppos, sizeof(WINDOWPOS))) { free(wpos); return fail(ERROR_NOACCESS); }
+        }
+        auto *copy = (NcCalc_ *)malloc(sizeof(NcCalc_));
+        if (!copy) { free(wpos); return fail(ERROR_NOT_ENOUGH_MEMORY); }
+        *copy = nc; copy->lppos = wpos;
+        auto *lm = make_lm(LocalMarshal::LM_NCCALCSIZE);
+        if (!lm) { free(copy); free(wpos); return fail(ERROR_NOT_ENOUGH_MEMORY); }
+        lm->buf = copy; lm->aux = wpos;
+        return attach(lm, wp, (LPARAM)copy);
+    }
+    case 0x0219: { /* WM_DEVICECHANGE */
+        if (!(wp & 0x8000u) || !lp) {
+            auto *lm = make_lm(LocalMarshal::LM_IN_ONLY);
+            return lm ? attach(lm, wp, lp) : fail(ERROR_NOT_ENOUGH_MEMORY);
+        }
+        DWORD dsz = 0;
+        if (!tt_peek_copy(&dsz, (const void *)lp, sizeof dsz)) return fail(ERROR_NOACCESS);
+        if (dsz < sizeof(DWORD)) return fail(ERROR_INVALID_PARAMETER);
+        if (!tt_mem_readable((const void *)lp, dsz)) return fail(ERROR_NOACCESS);
+        void *buf = malloc(dsz);
+        if (!buf) return fail(ERROR_NOT_ENOUGH_MEMORY);
+        if (!tt_peek_copy(buf, (const void *)lp, dsz)) { free(buf); return fail(ERROR_NOACCESS); }
+        auto *lm = make_lm(LocalMarshal::LM_IN_ONLY);
+        if (!lm) { free(buf); return fail(ERROR_NOT_ENOUGH_MEMORY); }
+        lm->buf = buf;
+        return attach(lm, wp, (LPARAM)buf);
+    }
+    case 0x00CB: case 0x0192: case 0x0191: { /* EM_SETTABSTOPS, LB_SETTABSTOPS, LB_GETSELITEMS */
+        if (!wp || !lp) {
+            auto *lm = make_lm(LocalMarshal::LM_IN_ONLY);
+            return lm ? attach(lm, wp, lp) : fail(ERROR_NOT_ENOUGH_MEMORY);
+        }
+        size_t bytes = 0;
+        if (!tt::checked_mul((size_t)(UINT)wp, sizeof(DWORD), &bytes)) return fail(ERROR_NOT_ENOUGH_MEMORY);
+        bool is_out = (m == 0x0191);
+        return pack_fixed(bytes, !is_out, is_out);
+    }
+    default:
+        return 0;
+    }
+}
+[[gnu::noinline]] static void local_marshal_unpack(LocalMarshal *lm, LRESULT res)
+{
+    if (!lm) return;
+    switch (lm->kind) {
+    case LocalMarshal::LM_FIXED_OUT:
+        if (lm->orig_l && lm->buf && lm->out_bytes)
+            tt_poke_copy((void *)lm->orig_l, lm->buf, lm->out_bytes);
+        break;
+    case LocalMarshal::LM_TEXT_OUT:
+        if (lm->orig_l && lm->buf && lm->out_bytes) {
+            size_t unit = lm->ansi ? 1u : sizeof(WCHAR);
+            size_t copy_n = lm->out_bytes;
+            if (res >= 0) {
+                size_t want = 0;
+                if (tt::checked_mul((size_t)res + 1u, unit, &want) && want < copy_n) copy_n = want;
+            }
+            tt_poke_copy((void *)lm->orig_l, lm->buf, copy_n);
+        }
+        break;
+    case LocalMarshal::LM_GETSEL:
+        if (lm->buf) {
+            const DWORD *pair = (const DWORD *)lm->buf;
+            if (lm->orig_w) tt_poke_copy((void *)lm->orig_w, &pair[0], sizeof(DWORD));
+            if (lm->orig_l) tt_poke_copy((void *)lm->orig_l, &pair[1], sizeof(DWORD));
+        }
+        break;
+    case LocalMarshal::LM_NCCALCSIZE:
+        if (lm->orig_l && lm->buf) {
+            struct NcCalc_ { RECT rgrc[3]; WINDOWPOS *lppos; };
+            const auto *copy = (const NcCalc_ *)lm->buf;
+            tt_poke_copy((void *)lm->orig_l, copy->rgrc, sizeof(copy->rgrc));
+            NcCalc_ orig{};
+            if (lm->aux && tt_peek_copy(&orig, (const void *)lm->orig_l, sizeof orig) && orig.lppos)
+                tt_poke_copy(orig.lppos, lm->aux, sizeof(WINDOWPOS));
+        }
+        break;
+    default:
+        break;
+    }
+}
+
 static void sent_finish(tt_sent *s)
 {
     int z = 0;
@@ -567,7 +839,7 @@ static void sent_finish(tt_sent *s)
     if (__atomic_compare_exchange_n(&s->done, &z, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         if (snd) tt_thread_wake(snd);
         else tt_futex_wake((uint32_t *)&s->done, 1);   /* another process's: its connection thread waits on done */
-    } else free(s);   /* abandoned */
+    } else free_local_sent(s);   /* abandoned */
 }
 /* a handle is its low 32 bits, whatever a 64-bit program keeps above them */
 static inline bool same_hwnd(HWND a, HWND b) { return (uint32_t)(uintptr_t)a == (uint32_t)(uintptr_t)b; }
@@ -587,7 +859,7 @@ static void sent_drop(tt_sent *s)
         return;
     }
     while (z != 2 && !__atomic_compare_exchange_n(&s->done, &z, 4, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { }
-    if (z == 2) free(s);   /* abandoned */
+    if (z == 2) free_local_sent(s);   /* abandoned */
     else if (snd) tt_thread_wake(snd);
     else tt_futex_wake((uint32_t *)&s->done, 1);   /* (a futex wake on freed memory wakes nobody) */
 }
@@ -621,7 +893,7 @@ static void send_unwound(void *p)
     tt_sent *s = (tt_sent *)p;
     if (tt_thread *me = tt_current(); __atomic_load_n(&me->msg_waiting, __ATOMIC_RELAXED)) __atomic_sub_fetch(&me->msg_waiting, 1, __ATOMIC_RELEASE);
     int z = 5;
-    if (!sent_abandon(s) && !__atomic_compare_exchange_n(&s->done, &z, 2, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) free(s);   /* else the receiver frees it */
+    if (!sent_abandon(s) && !__atomic_compare_exchange_n(&s->done, &z, 2, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) free_local_sent(s);   /* else the receiver frees it */
 }
 /* the window procedure of the calling thread's window; from as below but not 0, 3: a builtin control (user mode, no translation) */
 static inline LRESULT send_call(tt_window *w, UINT m, WPARAM wp, LPARAM lp, uint8_t from)
@@ -649,6 +921,7 @@ static inline tt_sent *sent_alloc(void)
 }
 static inline void sent_recycle(tt_sent *s)
 {
+    free_local_marshal(s);
     if (sent_free_n < 4) {
         s->next = sent_free_head;
         sent_free_head = s;
@@ -684,19 +957,21 @@ bool tt_user32::send_message_ex(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t fr
     tt_sent *s = sent_alloc();
     if (!s) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
     s->hwnd = h; s->msg = m; s->w = wp; s->l = lp; s->sender = me; s->kind = SENT_WAIT; s->from = from;
+    if (timeout != XM_NO_TIMEOUT && pointer_message(m, wp, lp)) {
+        if (local_marshal_pack(w, m, wp, lp, from, s) < 0) { sent_recycle(s); return false; }
+    }
     tt_thread *const receiver = w->thread;
     if (!queue_sent(receiver, s)) { sent_recycle(s); tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return false; }
     uint64_t start = timeout != XM_NO_TIMEOUT ? awake_ms() : 0;
     int gave_up = 0;   /* abandoned (the receiver frees s): 1 timeout, 2 the receiver went away */
-    int late = 0;      /* the same, but the receiver runs a pointer message already (done 5): wait for it, then fail */
+    int late = 0;      /* the same, for unmarshaled pointer messages already started (done 5): wait, then fail */
     int d;
     bool pump_sent_msg = !(flags & SMTO_BLOCK_);
     if (pump_sent_msg) __atomic_add_fetch(&me->msg_waiting, 1, __ATOMIC_SEQ_CST);
     tt::UnwindUndo on_unwind(s, send_unwound);
     static __thread unsigned send_spin_misses, send_spin_skips;
-    /* shortcut: a started pointer message is waited for past the timeout, until it is marshaled like xproc_send */
-    /* late: past the timeout, where Windows would already have returned, so SMTO_BLOCK pumps too (a handler
-     * that sends back to us must not deadlock) */
+    /* Marshaled pointer messages (xkind == 1) abandon immediately on timeout without waiting for WndProc;
+     * late covers only unmarshaled opaque pointer messages (done 5), where SMTO_BLOCK pumps to avoid deadlock. */
     auto give_up = [&](int why) {
         if (sent_abandon(s)) gave_up = why;
         else if (__atomic_load_n(&s->done, __ATOMIC_ACQUIRE) == 5) {
@@ -773,6 +1048,8 @@ bool tt_user32::send_message_ex(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t fr
         return false;
     }
     *res = s->result;
+    if (!late && s->xkind == 1 && s->xbuf)
+        local_marshal_unpack(static_cast<LocalMarshal *>(s->xbuf), *res);
     sent_recycle(s);
     if (late) {   /* answered only after the sender had given up: the result is not returned */
         *res = 0;
@@ -992,11 +1269,11 @@ void tt_user32::process_sent(struct tt_msgq *q)
         /* Win11: if a SendMessageTimeout sender already timed out before the receiver starts the message,
          * drop it without calling WndProc (pointer messages also claim done=5 so buffers stay alive once started). */
         if (s->kind == SENT_WAIT && s->sender) {
-            if (pointer_message(s->msg, s->w, s->l)) {
+            if (!s->xkind && pointer_message(s->msg, s->w, s->l)) {
                 int z = 0;
-                if (!__atomic_compare_exchange_n(&s->done, &z, 5, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { free(s); continue; }
+                if (!__atomic_compare_exchange_n(&s->done, &z, 5, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { free_local_sent(s); continue; }
             } else if (__atomic_load_n(&s->done, __ATOMIC_ACQUIRE) == 2) {
-                free(s); continue;
+                free_local_sent(s); continue;
             }
         }
         bool is_xproc = !s->sender && s->xsock != 0;

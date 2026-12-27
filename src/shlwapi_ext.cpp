@@ -543,9 +543,9 @@ struct WrapperStream final : IStream_ {
     }
 
     HRESULT WINAPI Commit(DWORD) override { return S_OK; }
-    HRESULT WINAPI Revert() override { return E_NOTIMPL; }
-    HRESULT WINAPI LockRegion(uint64_t, uint64_t, DWORD) override { return E_NOTIMPL; }
-    HRESULT WINAPI UnlockRegion(uint64_t, uint64_t, DWORD) override { return E_NOTIMPL; }
+    HRESULT WINAPI Revert() override { return S_OK; }
+    HRESULT WINAPI LockRegion(uint64_t, uint64_t, DWORD) override { return STG_E_INVALIDFUNCTION_; }
+    HRESULT WINAPI UnlockRegion(uint64_t, uint64_t, DWORD) override { return STG_E_INVALIDFUNCTION_; }
 
     HRESULT WINAPI Stat(STATSTG_ *pstatstg, DWORD) override
     {

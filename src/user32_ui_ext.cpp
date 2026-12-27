@@ -10,6 +10,7 @@
 #include "user32_internal.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/sid.h"
 #include "util/unwind_undo.h"
 #include "util/win_id.h"
 #include <limits.h>
@@ -71,6 +72,11 @@ std::unordered_set<HWND> g_print_redirected;
 std::unordered_set<HWND> g_intercept_windows;
 std::unordered_set<DWORD> g_touchpad_threads;
 std::unordered_set<HWND> g_touchpad_windows;
+uint64_t g_workstation_lock_count = 0;
+std::unordered_map<HANDLE, std::unordered_set<HWND>> g_job_hwnd_grants;
+std::unordered_map<HANDLE, std::unordered_set<HANDLE>> g_job_other_grants;
+struct winsta_user_rec { uint32_t luid_lo; int32_t luid_hi; std::vector<uint8_t> sid; };
+std::unordered_map<std::u16string, winsta_user_rec> g_winsta_users;
 uint32_t g_uext_hwnd_live = 0;
 uint32_t g_uext_tid_live = 0;
 
@@ -79,7 +85,7 @@ void uext_sync_hwnd_live_locked()
     uint32_t live = (!g_shell_hooks.empty() || !g_sys_menus.empty() || !g_winnls_enabled.empty() ||
                      !g_delegated_input.empty() || !g_print_redirected.empty() ||
                      !g_intercept_windows.empty() || !g_touchpad_windows.empty() ||
-                     !g_comp_attrs.empty() || g_progman_hwnd || g_taskman_hwnd ||
+                     !g_comp_attrs.empty() || !g_job_hwnd_grants.empty() || g_progman_hwnd || g_taskman_hwnd ||
                      g_shell_hwnd || !g_shell_hwnds.empty() || g_shell_lv_hwnd ||
                      g_logon_notify_hwnd) ? 1u : 0u;
     __atomic_store_n(&g_uext_hwnd_live, live, __ATOMIC_RELEASE);
@@ -126,6 +132,10 @@ extern "C" void tt_user32_ui_ext_window_destroyed(HWND h)
     g_intercept_windows.erase(h);
     g_touchpad_windows.erase(h);
     g_comp_attrs.erase(h);
+    for (auto it = g_job_hwnd_grants.begin(); it != g_job_hwnd_grants.end(); ) {
+        it->second.erase(h);
+        it = it->second.empty() ? g_job_hwnd_grants.erase(it) : std::next(it);
+    }
     if (g_progman_hwnd == h) g_progman_hwnd = nullptr;
     if (g_taskman_hwnd == h) g_taskman_hwnd = nullptr;
     if (g_shell_hwnd == h) g_shell_hwnd = nullptr;
@@ -1179,7 +1189,27 @@ static WINAPI WORD tt_SetWindowWord(HWND hWnd, int nIndex, WORD wNewWord)
 
 /* ---- LockWorkStation, OemKeyScan, PrivateExtractIcons*, SetSystemCursor, UserHandleGrantAccess ---- */
 
-static WINAPI BOOL tt_LockWorkStation(void) { return TRUE; }
+static WINAPI BOOL tt_LockWorkStation(void)
+{
+    /* Never lock the host Linux desktop; validate Win32 interactive window station state only. */
+    typedef HANDLE (WINAPI *gpws_t)(void);
+    typedef BOOL (WINAPI *guoi_t)(HANDLE, int, void *, DWORD, DWORD *);
+    static void *s1, *s2;
+    auto pGpws = u_fn<gpws_t>(&s1, "user32", "GetProcessWindowStation");
+    auto pGuoi = u_fn<guoi_t>(&s2, "user32", "GetUserObjectInformationW");
+    if (pGpws && pGuoi) {
+        HANDLE hw = pGpws();
+        struct { BOOL fInherit; BOOL fReserved; DWORD dwFlags; } uof{};
+        DWORD need = 0;
+        if (!hw || !pGuoi(hw, 1 /* UOI_FLAGS */, &uof, sizeof uof, &need) || !(uof.dwFlags & 1u /* WSF_VISIBLE */)) {
+            tt_set_last_error(ERROR_ACCESS_DENIED);
+            return FALSE;
+        }
+    }
+    tt::ScopedLock l(uext_lock);
+    g_workstation_lock_count++;
+    return TRUE;
+}
 
 static WINAPI DWORD tt_OemKeyScan(WORD wOemChar)
 {
@@ -1278,10 +1308,88 @@ static WINAPI BOOL tt_SetSystemCursor(HCURSOR hcur, DWORD id)
     return TRUE;
 }
 
+static bool valid_user_handle_for_grant(HANDLE h)
+{
+    if (!h) return false;
+    if (tt_window_get((HWND)h) || tt_xwin_owner((HWND)h, NULL)) return true;
+    typedef BOOL (WINAPI *ismenu_t)(HMENU);
+    typedef BOOL (WINAPI *guoi_t)(HANDLE, int, void *, DWORD, DWORD *);
+    typedef BOOL (WINAPI *gmi_t)(HANDLE, void *);
+    typedef BOOL (WINAPI *gii_t)(HANDLE, void *);
+    typedef BOOL (WINAPI *delobj_t)(HANDLE);
+    static void *s1, *s2, *s3, *s4, *s5;
+    DWORD saved = tt_get_last_error();
+    auto pIsMenu = u_fn<ismenu_t>(&s1, "user32", "IsMenu");
+    if (pIsMenu && pIsMenu((HMENU)h)) { tt_set_last_error(saved); return true; }
+    auto pGuoi = u_fn<guoi_t>(&s2, "user32", "GetUserObjectInformationW");
+    if (pGuoi) {
+        struct { BOOL fInherit; BOOL fReserved; DWORD dwFlags; } uof{};
+        DWORD need = 0;
+        if (pGuoi(h, 1 /* UOI_FLAGS */, &uof, sizeof uof, &need)) { tt_set_last_error(saved); return true; }
+    }
+    auto pGmi = u_fn<gmi_t>(&s3, "user32", "GetMonitorInfoW");
+    if (pGmi) {
+        struct { DWORD cbSize; RECT rcMonitor; RECT rcWork; DWORD dwFlags; } mi{};
+        mi.cbSize = sizeof mi;
+        if (pGmi(h, &mi)) { tt_set_last_error(saved); return true; }
+    }
+    auto pGii = u_fn<gii_t>(&s4, "user32", "GetIconInfo");
+    if (pGii) {
+        struct { BOOL fIcon; DWORD xHotspot; DWORD yHotspot; HANDLE hbmMask; HANDLE hbmColor; } ii{};
+        if (pGii(h, &ii)) {
+            auto pDel = u_fn<delobj_t>(&s5, "gdi32", "DeleteObject");
+            if (pDel) {
+                if (ii.hbmMask) pDel(ii.hbmMask);
+                if (ii.hbmColor) pDel(ii.hbmColor);
+            }
+            tt_set_last_error(saved);
+            return true;
+        }
+    }
+    tt_set_last_error(saved);
+    return false;
+}
+
 static WINAPI BOOL tt_UserHandleGrantAccess(HANDLE hUserHandle, HANDLE hJob, BOOL bGrant)
 {
-    (void)hJob; (void)bGrant;
-    if (!hUserHandle) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!valid_user_handle_for_grant(hUserHandle) || !hJob) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    typedef BOOL (WINAPI *qijo_t)(HANDLE, int, void *, DWORD, DWORD *);
+    static void *s_qijo;
+    auto pQijo = u_fn<qijo_t>(&s_qijo, "kernel32", "QueryInformationJobObject");
+    DWORD ui_flags = 0, ret_len = 0;
+    /* Win11 26100 (S145-OPEN-3): fails with ERROR_INVALID_PARAMETER (87) for bad handles or jobs lacking JOB_OBJECT_UILIMIT_HANDLES. */
+    if (!pQijo || !pQijo(hJob, 4 /* JobObjectBasicUIRestrictions */, &ui_flags, sizeof ui_flags, &ret_len) ||
+        !(ui_flags & 1u /* JOB_OBJECT_UILIMIT_HANDLES */)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    bool is_hwnd = (tt_window_get((HWND)hUserHandle) != nullptr);
+    tt::ScopedLock l(uext_lock);
+    if (is_hwnd) {
+        if (bGrant) {
+            g_job_hwnd_grants[hJob].insert((HWND)hUserHandle);
+        } else {
+            auto it = g_job_hwnd_grants.find(hJob);
+            if (it != g_job_hwnd_grants.end()) {
+                it->second.erase((HWND)hUserHandle);
+                if (it->second.empty()) g_job_hwnd_grants.erase(it);
+            }
+        }
+        uext_sync_hwnd_live_locked();
+    } else {
+        if (bGrant) {
+            g_job_other_grants[hJob].insert(hUserHandle);
+        } else {
+            auto it = g_job_other_grants.find(hJob);
+            if (it != g_job_other_grants.end()) {
+                it->second.erase(hUserHandle);
+                if (it->second.empty()) g_job_other_grants.erase(it);
+            }
+        }
+    }
     return TRUE;
 }
 
@@ -1917,8 +2025,65 @@ static WINAPI BOOL tt_SetWindowCompositionAttribute(HWND hwnd, const WINDOWCOMPO
 
 static WINAPI BOOL tt_SetWindowStationUser(HANDLE hwinsta, void *luid, void *psid, DWORD cbSid)
 {
-    (void)luid; (void)psid; (void)cbSid;
-    return hwinsta != nullptr ? TRUE : FALSE;
+    if (!hwinsta) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    typedef BOOL (WINAPI *guoi_t)(HANDLE, int, void *, DWORD, DWORD *);
+    static void *s_guoi;
+    auto pGuoi = u_fn<guoi_t>(&s_guoi, "user32", "GetUserObjectInformationW");
+    WCHAR type_buf[64] = {};
+    WCHAR name_buf[256] = {};
+    DWORD need = 0;
+    if (!pGuoi || !pGuoi(hwinsta, 3 /* UOI_TYPE */, type_buf, sizeof type_buf, &need)) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    static const char16_t ws_type[] = u"WindowStation";
+    if (memcmp(type_buf, ws_type, sizeof ws_type) != 0) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    /* Win11 26100 (S145-OPEN-3): restricted to the registered logon process (ERROR_ACCESS_DENIED otherwise). */
+    typedef DWORD (WINAPI *gcpid_t)(void);
+    static void *s_gcpid;
+    auto pGcpid = u_fn<gcpid_t>(&s_gcpid, "kernel32", "GetCurrentProcessId");
+    DWORD my_pid = pGcpid ? pGcpid() : 0;
+    DWORD logon_pid = 0;
+    {
+        tt::ScopedLock l(uext_lock);
+        logon_pid = g_logon_pid;
+    }
+    if (!my_pid || logon_pid != my_pid) {
+        tt_set_last_error(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    need = 0;
+    pGuoi(hwinsta, 2 /* UOI_NAME */, name_buf, sizeof name_buf, &need);
+    if (!luid) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    NTSTATUS pst = 0;
+    struct { uint32_t lo; int32_t hi; } lv{};
+    if (!tt_peek_copy(&lv, luid, sizeof lv)) { tt_set_last_error(998u /* ERROR_NOACCESS */); return FALSE; }
+    std::vector<uint8_t> sid;
+    if (cbSid > 0) {
+        if (!psid) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (!tt_probe_read_range(psid, cbSid, &pst)) { tt_set_last_error(998u /* ERROR_NOACCESS */); return FALSE; }
+        if (cbSid < 8u || cbSid > 68u /* SECURITY_MAX_SID_SIZE */) {
+            tt_set_last_error(1337u /* ERROR_INVALID_SID */);
+            return FALSE;
+        }
+        uint8_t sbuf[68];
+        if (!tt_peek_copy(sbuf, psid, cbSid)) { tt_set_last_error(998u /* ERROR_NOACCESS */); return FALSE; }
+        if (!tt_sid_valid(sbuf, cbSid)) {
+            tt_set_last_error(1337u /* ERROR_INVALID_SID */);
+            return FALSE;
+        }
+        sid.assign(sbuf, sbuf + cbSid);
+    } else if (psid != nullptr) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    std::u16string key((const char16_t *)name_buf);
+    tt::ScopedLock l(uext_lock);
+    g_winsta_users[key] = winsta_user_rec{ lv.lo, lv.hi, std::move(sid) };
+    return TRUE;
 }
 
 namespace {
@@ -2081,14 +2246,35 @@ static WINAPI BOOL tt_IsInterceptWindow(HWND hwnd, BOOL *pfIntercept)
 
 static WINAPI BOOL tt_EnterMoveSizeLoop(HWND hwnd, POINT pt, UINT hitTest)
 {
-    (void)pt; (void)hitTest;
-    if (!hwnd || !tt_window_get(hwnd)) {
+    tt_window *w = tt_window_get(hwnd);
+    if (!w) {
         tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
         return FALSE;
     }
-    /* No interactive window drag session active in headless/non-captured call. */
-    tt_set_last_error(0);
-    return FALSE;
+    if (w->thread != tt_current() || (w->style & WS_DISABLED) || w->maximized || w->fullscreen)
+        return FALSE;
+    if (w->parent && tt_window_get(w->parent))
+        return FALSE;
+    UINT sc = 0;
+    bool is_resize = false;
+    if (hitTest == 0u || hitTest == 2u /* HTCAPTION */) {
+        sc = (hitTest == 2u) ? 0xF012u /* SC_MOVE | HTCAPTION */ : 0xF010u /* SC_MOVE */;
+    } else if (hitTest >= 10u /* HTLEFT */ && hitTest <= 17u /* HTBOTTOMRIGHT */) {
+        sc = 0xF000u /* SC_SIZE */ + (hitTest - 9u);
+        is_resize = true;
+    } else {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (is_resize && !(w->style & 0x00040000u /* WS_THICKFRAME */))
+        return FALSE;
+    typedef LRESULT (WINAPI *dwp_t)(HWND, UINT, WPARAM, LPARAM);
+    static void *s_dwp;
+    auto pDwp = u_fn<dwp_t>(&s_dwp, "user32", "DefWindowProcW");
+    if (!pDwp) return FALSE;
+    LPARAM lp = (LPARAM)((((DWORD)(WORD)pt.y) << 16) | (WORD)pt.x);
+    pDwp(hwnd, 0x0112u /* WM_SYSCOMMAND */, (WPARAM)sc, lp);
+    return TRUE;
 }
 
 static WINAPI BOOL tt_RegisterTouchpadCapableThread(BOOL fCapable)

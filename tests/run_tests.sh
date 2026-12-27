@@ -7937,6 +7937,47 @@ finally:
 print("TEST_BODYCAM_EOS_1440 OK")
 '
 run "test_s145_reds_tail_1440 (Push-185 lock-free get_dc_dpi_step + S145-OPEN-9/11/12 + S143-OPEN-12 + SIB-VK-32-PNEXT-CYCLE)" "TEST_S145_REDS_TAIL_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_s145_reds_tail_1440.exe
+run "test_stubs_p2_w6_1440 (P2 Stubs Wave 6: shlwapi_ext, user32_ui_ext, user32_events EXINPUTSINK, user32_xlate SMTO marshal, hid IOCTLs, wgi hidraw, comdlg_extra, imm, msctf, dinput FFE)" "TEST_STUBS_P2_W6_1440 OK" sh -c 'D=$(mktemp -d) || exit 1; trap "kill \$FP 2>/dev/null; command rm -rf \"\$D\"" EXIT; mkdir -p "$D/in" "$D/hid/dev" "$D/hid/sys/class/hidraw/hidraw0" "$D/hid/sys/devices/pci0000:00/0000:00:14.0/usb1/1-1/1-1:1.0/0003:054C:0CE6.0001/hidraw/hidraw0" "$D/hid/sys/devices/pci0000:00/0000:00:14.0/usb1/1-1/1-1:1.0/0003:054C:0CE6.0001/input/input0" || exit 1; python3 -I -c "
+import os, select, socket, struct, sys, time
+d, is32 = sys.argv[1], bool(sys.argv[2])
+evf = \"iiHHi\" if is32 else \"llHHi\"
+def ev(t, c, v): return struct.pack(evf, 0, 0, t, c, v)
+rd = bytes.fromhex(\"05010905a10185010901150026ff0075089503810285050903750895049102c0\")
+u = f\"{d}/hid/sys/devices/pci0000:00/0000:00:14.0/usb1/1-1\"
+for f, v in ((\"idVendor\", \"054c\"), (\"idProduct\", \"0ce6\"), (\"bNumInterfaces\", \"1\"), (\"bcdDevice\", \"0100\"), (\"manufacturer\", \"W6Mfg\"), (\"product\", \"W6Pad\"), (\"serial\", \"W6SER9\"), (\"string_5\", \"IndexedFive\"), (\"1-1:1.0/bInterfaceNumber\", \"00\"), (\"1-1:1.0/bInterfaceClass\", \"03\"), (\"1-1:1.0/bInterfaceSubClass\", \"00\"), (\"1-1:1.0/bInterfaceProtocol\", \"00\")):
+ open(f\"{u}/{f}\", \"w\").write(v + \"\\n\")
+open(f\"{u}/descriptors\", \"wb\").write(bytes([18,1,0,2,0,0,0,64,0x4c,0x05,0xe6,0x0c,0,1,1,2,3,1]))
+hd0 = f\"{u}/1-1:1.0/0003:054C:0CE6.0001\"
+open(f\"{hd0}/uevent\", \"w\").write(\"DRIVER=hid-generic\\nHID_ID=0003:0000054C:00000CE6\\nHID_NAME=W6Pad\\nHID_PHYS=usb-1/input0\\nHID_UNIQ=W6SER9\\n\")
+open(f\"{hd0}/report_descriptor\", \"wb\").write(rd)
+open(f\"{hd0}/physical_descriptor\", \"wb\").write(b\"\\x11\\x22\\x33\\x44\")
+open(f\"{hd0}/ms_genre_descriptor\", \"wb\").write(b\"\\xaa\\xbb\\xcc\\xdd\")
+os.symlink(hd0, f\"{d}/hid/sys/class/hidraw/hidraw0/device\")
+hs0 = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET); hs0.bind(f\"{d}/hid/dev/hidraw0\"); hs0.listen(16); hs0.setblocking(False)
+ps = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); ps.bind(f\"{d}/new-event0\"); ps.listen(8); ps.setblocking(False); os.rename(f\"{d}/new-event0\", f\"{d}/in/event0\")
+phdr = f\"TITANIA-PAD 1\\nname W6Pad\\nid 054c 0ce6\\nbus 3\\nsys {hd0}/input/input0\\nkey 0x130 0x131 0x133 0x134\\nabs 0 -32768 32767\\nabs 1 -32768 32767\\nabs 3 -32768 32767\\nabs 4 -32768 32767\\nend\\n\".encode() + ev(3, 0, 0) + ev(3, 1, 0) + ev(0, 0, 0)
+hconns, pconns, last_trig = [], [], b\"\"
+open(f\"{d}/ready\", \"w\").write(\"ok\")
+end = time.time() + 25
+while time.time() < end and not os.path.exists(f\"{d}/done\"):
+ r, _, _ = select.select([hs0, ps] + hconns, [], [], 0.015)
+ for s in r:
+  if s is hs0: c, _ = s.accept(); c.setblocking(False); hconns.append(c)
+  elif s is ps: c, _ = ps.accept(); c.sendall(phdr); pconns.append(c)
+  else:
+   try: data = s.recv(4096)
+   except OSError: data = b\"\"
+   if not data: hconns.remove(s); s.close()
+   else: open(f\"{d}/wgi_out.bin\", \"wb\").write(data)
+ if os.path.exists(f\"{d}/trigger\"):
+  try: tv = open(f\"{d}/trigger\", \"rb\").read()
+  except OSError: tv = b\"\"
+  if tv and tv != last_trig:
+   last_trig = tv
+   for c in list(hconns):
+    try: c.send(bytes([1, 0x10, 0x20, 0x30]))
+    except OSError: pass
+" "$D" "'$PAD32'" >/dev/null 2>&1 & FP=$!; i=0; until [ -f "$D/ready" ] || [ $i -ge 200 ]; do sleep 0.02; i=$((i+1)); done; env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_INPUT_DIR="$D/in" TITANIA_HID_ROOT="$D/hid" W6_WGI_OUT_LOG="$D/wgi_out.bin" W6_HID_TRIGGER="$D/trigger" prlimit --core=1 ../titania test_stubs_p2_w6_1440.exe; R=$?; touch "$D/done" 2>/dev/null; kill $FP 2>/dev/null; wait $FP 2>/dev/null; exit $R'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

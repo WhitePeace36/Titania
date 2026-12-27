@@ -143,6 +143,51 @@ struct IMEINFO_ {
 };
 static_assert(sizeof(IMEINFO_) == 28, "IMEINFO size");
 
+extern "C" DWORD tt_msctf_guid_atom_for_attr(BYTE attr);
+extern "C" bool tt_msctf_has_active_thread_mgr(void);
+
+struct IMEINFOEX_ {
+    void *hkl;
+    IMEINFO_ ImeInfo;
+    WCHAR wszUIClass[16];
+    DWORD fdwInitConvMode;
+    BOOL fInitOpen;
+    BOOL fLoadFlag;
+    DWORD dwProdVersion;
+    DWORD dwImeWinVersion;
+    WCHAR wszImeDescription[50];
+    WCHAR wszImeFile[80];
+    DWORD fFlags;
+};
+#if TT_64
+static_assert(sizeof(IMEINFOEX_) == 352, "IMEINFOEX x64 size");
+#else
+static_assert(sizeof(IMEINFOEX_) == 348, "IMEINFOEX i386 size");
+#endif
+
+struct IMEMENUITEMINFOW_ {
+    UINT cbSize;
+    UINT fType;
+    UINT fState;
+    UINT wID;
+    HANDLE hbmpChecked;
+    HANDLE hbmpUnchecked;
+    DWORD dwItemData;
+    WCHAR szString[80];
+    HANDLE hbmpItem;
+};
+struct IMEMENUITEMINFOA_ {
+    UINT cbSize;
+    UINT fType;
+    UINT fState;
+    UINT wID;
+    HANDLE hbmpChecked;
+    HANDLE hbmpUnchecked;
+    DWORD dwItemData;
+    char szString[80];
+    HANDLE hbmpItem;
+};
+
 struct installed_ime {
     std::u16string path;
     std::u16string filename;
@@ -3272,16 +3317,49 @@ static WINAPI DWORD tt_ImmGetGuideLineA(void *himc, DWORD dwIndex, LPSTR lpBuf, 
     return 0;
 }
 
-static WINAPI DWORD tt_ImmGetImeMenuItemsW(void *himc, DWORD dwFlags, DWORD dwType, void *lpImeParentMenu, void *lpImeMenu, DWORD dwSize)
+static DWORD get_ime_menu_items_impl(void *himc, DWORD dwFlags, DWORD dwType, void *lpImeParentMenu, void *lpImeMenu, DWORD dwSize, bool wide)
 {
-    (void)dwFlags; (void)dwType; (void)lpImeParentMenu; (void)lpImeMenu; (void)dwSize;
     imc_ref c = ctx_of(himc);
     if (!c) { tt_set_last_error(6 /* ERROR_INVALID_HANDLE */); return 0; }
+    size_t item_sz = wide ? sizeof(IMEMENUITEMINFOW_) : sizeof(IMEMENUITEMINFOA_);
+    if (lpImeParentMenu && !tt_mem_readable(lpImeParentMenu, item_sz)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return 0;
+    }
+    if (lpImeMenu) {
+        if (dwSize < item_sz) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+        if (!tt_mem_writable(lpImeMenu, dwSize)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+    }
+    void *hkl = nullptr;
+    {
+        tt::ScopedLock l(imm_lock);
+        if (c->selected_hkl) hkl = (void *)(intptr_t)(int32_t)c->selected_hkl;
+        else {
+            auto it = active_ime_layouts.find(c->tid);
+            if (it != active_ime_layouts.end()) hkl = it->second.first;
+        }
+    }
+    if (hkl && real_ime(hkl)) {
+        ime_mod_guard g;
+        if (g.acquire(hkl) && g.mod) {
+            typedef DWORD (WINAPI *gmi_t)(void *, DWORD, DWORD, void *, void *, DWORD);
+            auto gpa = api<void *(WINAPI *)(HINSTANCE, const char *)>("kernel32", "GetProcAddress");
+            auto fn = gpa ? (gmi_t)gpa(g.mod, "ImeGetImeMenuItems") : nullptr;
+            if (fn && tt_code_callable((const void *)fn)) {
+                tt::AppCall ac;
+                return fn(himc, dwFlags, dwType, lpImeParentMenu, lpImeMenu, dwSize);
+            }
+        }
+    }
     return 0;
+}
+static WINAPI DWORD tt_ImmGetImeMenuItemsW(void *himc, DWORD dwFlags, DWORD dwType, void *lpImeParentMenu, void *lpImeMenu, DWORD dwSize)
+{
+    return get_ime_menu_items_impl(himc, dwFlags, dwType, lpImeParentMenu, lpImeMenu, dwSize, true);
 }
 static WINAPI DWORD tt_ImmGetImeMenuItemsA(void *himc, DWORD dwFlags, DWORD dwType, void *lpImeParentMenu, void *lpImeMenu, DWORD dwSize)
 {
-    return tt_ImmGetImeMenuItemsW(himc, dwFlags, dwType, lpImeParentMenu, lpImeMenu, dwSize);
+    return get_ime_menu_items_impl(himc, dwFlags, dwType, lpImeParentMenu, lpImeMenu, dwSize, false);
 }
 
 static WINAPI BOOL tt_ImmGetStatusWindowPos(void *himc, POINT *lpptPos)
@@ -4502,17 +4580,120 @@ static WINAPI LRESULT tt_ImmSendMessageToActiveDefImeWndW(UINT msg, WPARAM wp, L
     auto smw = api<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("user32", "SendMessageW");
     return smw ? smw(def_ime, msg, wp, lp) : 0;
 }
+static void copy_u16_trunc(WCHAR *dst, size_t cap, const std::u16string &src)
+{
+    if (!cap) return;
+    size_t n = std::min(src.size(), cap - 1);
+    if (n) memcpy(dst, src.data(), n * sizeof(WCHAR));
+    dst[n] = 0;
+}
+
+static bool u16_ascii_ieq_imm(const std::u16string &a, const std::u16string &b)
+{
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); i++) {
+        char16_t x = a[i], y = b[i];
+        if (x >= u'A' && x <= u'Z') x = (char16_t)(x + 32);
+        if (y >= u'A' && y <= u'Z') y = (char16_t)(y + 32);
+        if (x != y) return false;
+    }
+    return true;
+}
+
+static void fill_ime_info_ex(IMEINFOEX_ &ex, void *hkl, const installed_ime *e)
+{
+    memset(&ex, 0, sizeof ex);
+    ex.hkl = hkl;
+    ex.dwImeWinVersion = 0x00040000u;
+    if (e) {
+        if (e->info_cached) {
+            ex.ImeInfo = e->info;
+        } else {
+            ex.ImeInfo.fdwProperty = IME_PROP_UNICODE_ | IME_PROP_AT_CARET_ | IME_PROP_COMPLETE_ON_UNSELECT_;
+            ex.ImeInfo.fdwConversionCaps = 0x000Fu;
+            ex.ImeInfo.fdwSentenceCaps = 0x000Fu;
+            ex.ImeInfo.fdwSCSCaps = 0x0003u;
+            ex.ImeInfo.fdwSelectCaps = 0x0003u;
+        }
+        copy_u16_trunc(ex.wszUIClass, 16, e->ui_class);
+        copy_u16_trunc(ex.wszImeDescription, 50, e->desc);
+        copy_u16_trunc(ex.wszImeFile, 80, e->filename);
+        ex.fLoadFlag = e->mod ? 1 : 0;
+    } else {
+        ex.ImeInfo.fdwProperty = IME_PROP_UNICODE_ | IME_PROP_AT_CARET_ | IME_PROP_COMPLETE_ON_UNSELECT_;
+        WCHAR fn[80] = {};
+        if (tt_ImmGetIMEFileNameW(hkl, fn, 80) > 0) memcpy(ex.wszImeFile, fn, sizeof fn);
+        WCHAR desc[50] = {};
+        if (tt_ImmGetDescriptionW(hkl, desc, 50) > 0) memcpy(ex.wszImeDescription, desc, sizeof desc);
+    }
+}
+
 static WINAPI BOOL tt_ImmGetImeInfoEx(void *pImeInfoEx, DWORD searchType, const void *pvSearchKey)
 {
-    (void)searchType; (void)pvSearchKey;
-    if (!pImeInfoEx || !tt_mem_writable(pImeInfoEx, sizeof(DWORD))) return FALSE;
-    return FALSE;
+    if (!pImeInfoEx || !tt_mem_writable(pImeInfoEx, sizeof(IMEINFOEX_)) || !pvSearchKey) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    IMEINFOEX_ ex{};
+    bool found = false;
+    if (searchType == 0u /* ImeInfoExKeyboardLayout */ || searchType == 1u /* ImeInfoExKeyboardLayoutTFS */) {
+        void *hkl = nullptr;
+        if (!tt_peek_copy(&hkl, pvSearchKey, sizeof hkl)) {
+            tt_set_last_error(ERROR_NOACCESS);
+            return FALSE;
+        }
+        if (!hkl) return FALSE;
+        DWORD kl = (DWORD)(uintptr_t)hkl;
+        {
+            tt::ScopedLock l(imm_lock);
+            auto it = installed_imes.find(kl);
+            if (it != installed_imes.end()) {
+                fill_ime_info_ex(ex, hkl, &it->second);
+                found = true;
+            }
+        }
+        if (!found && real_ime(hkl)) {
+            fill_ime_info_ex(ex, hkl, nullptr);
+            found = true;
+        }
+    } else if (searchType == 2u /* ImeInfoExImeWindow */ || searchType == 3u /* ImeInfoExImeFileName */) {
+        size_t klen = 0;
+        if (!tt_safe_cwcsnlen((LPCWSTR)pvSearchKey, 260, &klen) || !klen) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        std::u16string key(klen, u'\0');
+        if (!tt_peek_copy(key.data(), pvSearchKey, klen * sizeof(char16_t))) {
+            tt_set_last_error(ERROR_NOACCESS);
+            return FALSE;
+        }
+        tt::ScopedLock l(imm_lock);
+        for (const auto &kv : installed_imes) {
+            const std::u16string &cand = (searchType == 2u) ? kv.second.ui_class : kv.second.filename;
+            if (!cand.empty() && u16_ascii_ieq_imm(cand, key)) {
+                fill_ime_info_ex(ex, (void *)(intptr_t)(int32_t)kv.first, &kv.second);
+                found = true;
+                break;
+            }
+        }
+    } else {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (!found) return FALSE;
+    return tt_poke_copy(pImeInfoEx, &ex, sizeof ex) ? TRUE : FALSE;
 }
 static WINAPI BOOL tt_ImmLoadLayout(void *hkl, void *pImeInfoEx)
 {
-    (void)hkl;
-    if (!pImeInfoEx || !tt_mem_writable(pImeInfoEx, sizeof(DWORD))) return FALSE;
-    return FALSE;
+    if (!hkl || !pImeInfoEx || !tt_mem_writable(pImeInfoEx, sizeof(IMEINFOEX_))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    {
+        ime_mod_guard g;
+        g.acquire(hkl);
+    }
+    return tt_ImmGetImeInfoEx(pImeInfoEx, 0u /* ImeInfoExKeyboardLayout */, &hkl);
 }
 static WINAPI void *tt_ImmLockClientImc(void *himc) { return lock_imc_impl(himc, false); }
 static WINAPI void tt_ImmUnlockClientImc(void *pClientImc)
@@ -4589,7 +4770,42 @@ static WINAPI DWORD tt_ImmPutImeMenuItemsIntoMappedFile(void *himc)
 {
     imc_ref c = ctx_of(himc);
     if (!c) return 0;
-    return 0; /* no custom IME menu items */
+    c.reset();
+    DWORD count = tt_ImmGetImeMenuItemsW(himc, 0, 0, nullptr, nullptr, 0);
+    if (!count) return 0;
+    size_t items_bytes = 0;
+    if (!tt::checked_mul((size_t)count, sizeof(IMEMENUITEMINFOW_), &items_bytes)) return 0;
+    size_t total = 0;
+    if (!tt::checked_add(sizeof(DWORD), items_bytes, &total) || total > UINT32_MAX) return 0;
+    typedef HANDLE (WINAPI *cfm_t)(HANDLE, void *, DWORD, DWORD, DWORD, LPCWSTR);
+    typedef void *(WINAPI *mvof_t)(HANDLE, DWORD, DWORD, DWORD, SIZE_T);
+    typedef BOOL (WINAPI *uvof_t)(const void *);
+    typedef BOOL (WINAPI *ch_t)(HANDLE);
+    auto pCfm = api<cfm_t>("kernel32", "CreateFileMappingW");
+    auto pMap = api<mvof_t>("kernel32", "MapViewOfFile");
+    auto pUnmap = api<uvof_t>("kernel32", "UnmapViewOfFile");
+    auto pClose = api<ch_t>("kernel32", "CloseHandle");
+    if (!pCfm || !pMap || !pUnmap || !pClose) return 0;
+    HANDLE hm = pCfm(INVALID_HANDLE_VALUE, nullptr, 0x04 /* PAGE_READWRITE */, 0, (DWORD)total, (LPCWSTR)u"ImmMenuInfo");
+    if (!hm) return 0;
+    void *view = pMap(hm, 0x0002 /* FILE_MAP_WRITE */, 0, 0, total);
+    if (!view) { pClose(hm); return 0; }
+    struct MapCleanup { HANDLE hm; void *view; uvof_t pUnmap; ch_t pClose; };
+    MapCleanup mc{ hm, view, pUnmap, pClose };
+    DWORD written = 0;
+    {
+        tt::UnwindUndo map_guard(&mc, [](void *p) {
+            auto *m = static_cast<MapCleanup *>(p);
+            if (m->view) m->pUnmap(m->view);
+            if (m->hm) m->pClose(m->hm);
+        });
+        written = tt_ImmGetImeMenuItemsW(himc, 0, 0, nullptr, (BYTE *)view + sizeof(DWORD), (DWORD)items_bytes);
+        memcpy(view, &written, sizeof(DWORD));
+        map_guard.end();
+    }
+    pUnmap(view);
+    pClose(hm);
+    return written;
 }
 static WINAPI BOOL tt_ImmRegisterClient(void *pSharedInfo, HINSTANCE hDll)
 {
@@ -4659,10 +4875,21 @@ static WINAPI BOOL tt_CtfImmGenerateMessage(void *himc, BOOL fAnsi)
 static WINAPI void *tt_CtfImmGetCompatibleKeyboardLayout(void *hkl) { return hkl; }
 static WINAPI LONG tt_CtfImmGetGuidAtom(void *himc, BYTE bAttr, DWORD *pGuidAtom)
 {
-    (void)himc; (void)bAttr;
     if (!pGuidAtom || !tt_mem_writable(pGuidAtom, sizeof(DWORD))) return (LONG)0x80070057u;
-    *pGuidAtom = 0;
-    return 0;
+    DWORD atom = 0;
+    imc_ref c = ctx_of(himc);
+    if (!c) {
+        *pGuidAtom = 0;
+        return (LONG)0x80004005u; /* E_FAIL */
+    }
+    bool disabled = false;
+    {
+        tt::ScopedLock l(imm_lock);
+        disabled = tsf_disabled_process || tsf_disabled_threads.count(current_tid()) != 0;
+    }
+    if (!disabled) atom = tt_msctf_guid_atom_for_attr(bAttr);
+    *pGuidAtom = atom;
+    return 0; /* S_OK */
 }
 static WINAPI UINT tt_CtfImmGetIMEFileName(void *hkl, WCHAR *buf)
 {
@@ -4675,9 +4902,15 @@ static WINAPI BOOL tt_CtfImmIsGuidMapEnable(void *himc)
 {
     imc_ref c = ctx_of(himc);
     if (!c) return FALSE;
-    tt::ScopedLock l(imm_lock);
-    if (tsf_disabled_process) return FALSE;
-    return FALSE;
+    bool disabled = false, enabled = false;
+    {
+        tt::ScopedLock l(imm_lock);
+        disabled = tsf_disabled_process || tsf_disabled_threads.count(current_tid()) != 0;
+        if (!disabled) enabled = (g_ctf_cicero_started != FALSE);
+    }
+    if (disabled) return FALSE;
+    if (!enabled) enabled = tt_msctf_has_active_thread_mgr();
+    return enabled ? TRUE : FALSE;
 }
 static WINAPI BOOL tt_CtfImmIsTextFrameServiceDisabled(void)
 {
@@ -4736,8 +4969,8 @@ static WINAPI BOOL tt_CtfImmIsComStartedInThread(void)
 }
 static WINAPI BOOL tt_ImmCallImeConsoleIME(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam, UINT *puVKey)
 {
-    (void)msg; (void)wParam; (void)lParam;
-    if (!hWnd) {
+    auto is_win = api<BOOL (WINAPI *)(HWND)>("user32", "IsWindow");
+    if (!hWnd || (is_win && !is_win(hWnd))) {
         tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
         return FALSE;
     }
@@ -4745,7 +4978,41 @@ static WINAPI BOOL tt_ImmCallImeConsoleIME(HWND hWnd, UINT msg, WPARAM wParam, L
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    return FALSE;
+    bool console_active = false;
+    {
+        tt::ScopedLock l(imm_lock);
+        auto it = g_console_ime_active.find(hWnd);
+        if (it != g_console_ime_active.end()) console_active = (it->second.first != FALSE);
+    }
+    if (!console_active) {
+        if (puVKey && (msg == 0x0100u || msg == 0x0104u)) *puVKey = (UINT)(wParam & 0xFFFFu);
+        return FALSE;
+    }
+    void *himc = tt_ImmGetContext(hWnd);
+    if (!himc) return FALSE;
+    BOOL open = tt_ImmGetOpenStatus(himc);
+    BOOL handled = FALSE;
+    if (open && (msg == 0x0100u /* WM_KEYDOWN */ || msg == 0x0104u /* WM_SYSKEYDOWN */)) {
+        UINT vk = (UINT)(wParam & 0xFFFFu);
+        if (vk != 0 && vk != 0xE5u) {
+            void *hkl = nullptr;
+            {
+                tt::ScopedLock l(imm_lock);
+                auto it = active_ime_layouts.find(current_tid());
+                if (it != active_ime_layouts.end()) hkl = it->second.first;
+            }
+            if (hkl && tt_ImmProcessKey(hWnd, hkl, vk, (DWORD)lParam, 0)) {
+                if (puVKey) *puVKey = 0xE5u /* VK_PROCESSKEY */;
+                handled = TRUE;
+            } else if (puVKey) {
+                *puVKey = vk;
+            }
+        }
+    } else if (puVKey && (msg == 0x0100u || msg == 0x0101u || msg == 0x0104u || msg == 0x0105u)) {
+        *puVKey = (UINT)(wParam & 0xFFFFu);
+    }
+    tt_ImmReleaseContext(hWnd, himc);
+    return handled;
 }
 static WINAPI DWORD tt_ImmGetAppCompatFlags(void *himc)
 {

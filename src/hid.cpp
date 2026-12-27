@@ -1734,6 +1734,7 @@ struct tt_hidh {
     pthread_cond_t c;
     uint8_t *ring;                   /* nbuf reports of len[0] bytes */
     uint32_t nbuf, head, count;
+    ULONG poll_freq_msec;
     using apc_t = void (WINAPI *)(DWORD, DWORD, void *);
     struct pend {
         void *ov; uint8_t *buf; uint64_t issuer /* tt_issuer() */; bool busy; apc_t apc; tt_thread *apc_th;
@@ -2086,6 +2087,8 @@ static tt_hid_dev *virtual_hid_dev(int coll)
         d.pid = idx == 0 ? 0x00CB : 0x0750;
         d.ver = 0x0100;
         d.iface = -1;
+        snprintf(d.manufacturer, sizeof d.manufacturer, "%s", "Microsoft");
+        snprintf(d.product, sizeof d.product, "%s", idx == 0 ? "HID-compliant mouse" : "HID Keyboard Device");
         d.present = true;
         d.ncoll = 1;
         d.coll = &vcoll[idx];
@@ -2610,6 +2613,49 @@ static BOOL put_string(const char *s, void *out, DWORD out_len, DWORD *ret)
     return TRUE;
 }
 
+static std::string hid_usb_dev_dir(const tt_hid_dev *d)
+{
+    if (!d || !d->syspath[0]) return {};
+    std::string up = d->syspath;
+    for (int i = 0; i < 4 && up.size() > 1; i++) {
+        size_t sl = up.rfind('/');
+        if (sl == std::string::npos) break;
+        up.resize(sl);
+        if (exists(up + "/idVendor")) return up;
+    }
+    return {};
+}
+
+static bool hid_read_sysfs_bytes(const std::string &path, std::vector<uint8_t> *out)
+{
+    int fd;
+    do { fd = open(path.c_str(), O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+    if (fd < 0) return false;
+    out->clear();
+    uint8_t chunk[1024];
+    for (;;) {
+        ssize_t r;
+        do { r = read(fd, chunk, sizeof chunk); } while (r < 0 && errno == EINTR);
+        if (r < 0) { close(fd); out->clear(); return false; }
+        if (r == 0) break;
+        out->insert(out->end(), chunk, chunk + r);
+    }
+    close(fd);
+    return true;
+}
+
+static BOOL hid_put_sysfs_string(const tt_hid_dev *d, const char *cached, const char *sysfs_name, void *out, DWORD out_len, DWORD *ret)
+{
+    if (cached && *cached) return put_string(cached, out, out_len, ret);
+    std::string usb = hid_usb_dev_dir(d);
+    if (!usb.empty()) {
+        char buf[256] = "";
+        if (read_text(usb + "/" + sysfs_name, buf, sizeof buf) && buf[0])
+            return put_string(buf, out, out_len, ret);
+    }
+    return put_string(cached, out, out_len, ret);
+}
+
 static BOOL hid_ioctl(tt_hidh *h, DWORD code, void *in, DWORD in_len, void *out, DWORD out_len, DWORD *ret, bool probe_in = true)
 {
     *ret = 0;
@@ -2679,20 +2725,62 @@ static BOOL hid_ioctl(tt_hidh *h, DWORD code, void *in, DWORD in_len, void *out,
         return TRUE;
     case IOCTL_HID_GET_POLL_FREQUENCY_MSEC: {
         if (!out || out_len < 4) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-        ULONG z = 0;   /* interrupt-driven, not polled */
+        ULONG z = 0;
+        pthread_mutex_lock(&h->m); z = h->poll_freq_msec; pthread_mutex_unlock(&h->m);
         memcpy(out, &z, 4);
         *ret = 4;
         return TRUE;
     }
+    case IOCTL_HID_SET_POLL_FREQUENCY_MSEC: {
+        if (!in || in_len < 4) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        ULONG v = 0;
+        memcpy(&v, in, 4);
+        if (v > 10000u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        pthread_mutex_lock(&h->m); h->poll_freq_msec = v; pthread_mutex_unlock(&h->m);
+        return TRUE;
+    }
+    case IOCTL_HID_GET_HARDWARE_ID: {
+        if (!out) { tt_set_last_error(1784 /* ERROR_INVALID_USER_BUFFER */); return FALSE; }
+        std::vector<WCHAR> multi;
+        auto push_id = [&](const char *s) {
+            for (const char *p = s; *p; p++) multi.push_back((WCHAR)(unsigned char)*p);
+            multi.push_back(0);
+        };
+        char line[96];
+        if (d->iface >= 0) {
+            if (d->ncoll > 1) {
+                snprintf(line, sizeof line, "HID\\VID_%04X&PID_%04X&REV_%04X&MI_%02X&Col%02X",
+                         d->vid, d->pid, d->ver, d->iface & 0xFF, (h->coll + 1) & 0xFF);
+                push_id(line);
+                snprintf(line, sizeof line, "HID\\VID_%04X&PID_%04X&MI_%02X&Col%02X",
+                         d->vid, d->pid, d->iface & 0xFF, (h->coll + 1) & 0xFF);
+                push_id(line);
+            } else {
+                snprintf(line, sizeof line, "HID\\VID_%04X&PID_%04X&REV_%04X&MI_%02X",
+                         d->vid, d->pid, d->ver, d->iface & 0xFF);
+                push_id(line);
+                snprintf(line, sizeof line, "HID\\VID_%04X&PID_%04X&MI_%02X",
+                         d->vid, d->pid, d->iface & 0xFF);
+                push_id(line);
+            }
+        }
+        snprintf(line, sizeof line, "HID\\VID_%04X&PID_%04X&REV_%04X", d->vid, d->pid, d->ver);
+        push_id(line);
+        snprintf(line, sizeof line, "HID\\VID_%04X&PID_%04X", d->vid, d->pid);
+        push_id(line);
+        multi.push_back(0);
+        DWORD need = (DWORD)(multi.size() * sizeof(WCHAR));
+        if (out_len < need) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+        memcpy(out, multi.data(), need);
+        *ret = need;
+        return TRUE;
+    }
     case IOCTL_HID_GET_MANUFACTURER_STRING:
-        if (h->dev < 0) { tt_set_last_error(50 /* ERROR_NOT_SUPPORTED */); return FALSE; }
-        return put_string(d->manufacturer, out, out_len, ret);
+        return hid_put_sysfs_string(d, d->manufacturer, "manufacturer", out, out_len, ret);
     case IOCTL_HID_GET_PRODUCT_STRING:
-        if (h->dev < 0) { tt_set_last_error(50 /* ERROR_NOT_SUPPORTED */); return FALSE; }
-        return put_string(d->product, out, out_len, ret);
+        return hid_put_sysfs_string(d, d->product, "product", out, out_len, ret);
     case IOCTL_HID_GET_SERIALNUMBER_STRING:
-        if (h->dev < 0) { tt_set_last_error(50 /* ERROR_NOT_SUPPORTED */); return FALSE; }
-        return put_string(d->serial, out, out_len, ret);
+        return hid_put_sysfs_string(d, d->serial, "serial", out, out_len, ret);
     case IOCTL_HID_GET_FEATURE: case IOCTL_HID_SET_FEATURE: case IOCTL_HID_GET_INPUT_REPORT: case IOCTL_HID_SET_OUTPUT_REPORT: {
         bool get = code == IOCTL_HID_GET_FEATURE || code == IOCTL_HID_GET_INPUT_REPORT;
         int type = code == IOCTL_HID_GET_INPUT_REPORT ? 0 : code == IOCTL_HID_SET_OUTPUT_REPORT ? 1 : 2;
@@ -2725,11 +2813,44 @@ static BOOL hid_ioctl(tt_hidh *h, DWORD code, void *in, DWORD in_len, void *out,
         *ret = get ? L : 0;
         return TRUE;
     }
-    case IOCTL_HID_GET_INDEXED_STRING: case IOCTL_GET_PHYSICAL_DESCRIPTOR: case IOCTL_HID_GET_HARDWARE_ID:
-    case IOCTL_HID_SET_POLL_FREQUENCY_MSEC: case IOCTL_HID_GET_MS_GENRE_DESCRIPTOR:
-        /* hidraw has no access to USB string, physical or Microsoft OS descriptors */
+    case IOCTL_HID_GET_INDEXED_STRING: {
+        if (!in || in_len < 4) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (!out || out_len < 2) { tt_set_last_error(1784 /* ERROR_INVALID_USER_BUFFER */); return FALSE; }
+        ULONG idx = 0;
+        memcpy(&idx, in, 4);
+        std::string usb = hid_usb_dev_dir(d);
+        if (!usb.empty()) {
+            char direct[256] = "";
+            if (read_text(usb + "/string_" + std::to_string(idx), direct, sizeof direct) && direct[0])
+                return put_string(direct, out, out_len, ret);
+            std::vector<uint8_t> desc;
+            if (hid_read_sysfs_bytes(usb + "/descriptors", &desc) && desc.size() >= 18 && desc[0] >= 18 && desc[1] == 1) {
+                if (idx != 0 && idx == desc[14]) return hid_put_sysfs_string(d, d->manufacturer, "manufacturer", out, out_len, ret);
+                if (idx != 0 && idx == desc[15]) return hid_put_sysfs_string(d, d->product, "product", out, out_len, ret);
+                if (idx != 0 && idx == desc[16]) return hid_put_sysfs_string(d, d->serial, "serial", out, out_len, ret);
+                tt_set_last_error(ERROR_INVALID_PARAMETER);
+                return FALSE;
+            }
+        }
         tt_set_last_error(ERROR_NOT_SUPPORTED);
         return FALSE;
+    }
+    case IOCTL_GET_PHYSICAL_DESCRIPTOR:
+    case IOCTL_HID_GET_MS_GENRE_DESCRIPTOR: {
+        const char *fname = (code == IOCTL_GET_PHYSICAL_DESCRIPTOR) ? "physical_descriptor" : "ms_genre_descriptor";
+        std::vector<uint8_t> bytes;
+        bool found = d->syspath[0] && hid_read_sysfs_bytes(std::string(d->syspath) + "/" + fname, &bytes);
+        if (!found) {
+            std::string usb = hid_usb_dev_dir(d);
+            if (!usb.empty()) found = hid_read_sysfs_bytes(usb + "/" + fname, &bytes);
+        }
+        if (!found) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
+        if (!out) { tt_set_last_error(1784 /* ERROR_INVALID_USER_BUFFER */); return FALSE; }
+        if (bytes.size() > out_len) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+        if (!bytes.empty()) memcpy(out, bytes.data(), bytes.size());
+        *ret = (DWORD)bytes.size();
+        return TRUE;
+    }
     }
     tt_set_last_error(1 /* ERROR_INVALID_FUNCTION */);
     return FALSE;

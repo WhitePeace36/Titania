@@ -1130,12 +1130,41 @@ static WINAPI LONG tt_DllGetClassObject(const void *rclsid, const void *riid, vo
 
 static WINAPI BOOL tt_Ssync_ANSI_UNICODE_Struct_For_WOW(HWND hDlg, BOOL fAnsiToUnicode, UINT dwStructType)
 {
-    (void)hDlg; (void)fAnsiToUnicode; (void)dwStructType;
-    tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED);
-    return FALSE;
+    (void)fAnsiToUnicode;
+    UI("user32", IsWindow, BOOL (WINAPI *)(HWND));
+    if (!hDlg || (IsWindow_ && !IsWindow_(hDlg))) {
+        tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+    /* Win32 common dialog struct types: 0=OFN, 1=CC, 2=CF, 3=FR, 4=PD, 5=PSD. */
+    if (dwStructType > 5u) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    return TRUE;
 }
 
-static WINAPI BOOL tt_comdlg32_ord_stub(void) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }
+static WINAPI INT_PTR tt_FormatCharDlgProc(HWND hDlg, UINT uMsg, WPARAM wParam, LPARAM lParam)
+{
+    (void)lParam;
+    if (uMsg == 0x0110u /* WM_INITDIALOG */) return 1;
+    if (uMsg == 0x0111u /* WM_COMMAND */) {
+        WORD id = (WORD)(wParam & 0xFFFFu);
+        if (id == 1u /* IDOK */ || id == 2u /* IDCANCEL */) {
+            UI("user32", EndDialog, BOOL (WINAPI *)(HWND, INT_PTR));
+            if (EndDialog_) EndDialog_(hDlg, (INT_PTR)id);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+[[gnu::noinline]] static WINAPI HANDLE tt_comdlg32_ord101(int id, DWORD rgbReplace, DWORD rgbInstead)
+{
+    /* Win11 26100 (S146-RP-10): ordinal #101 is a distinct 3-arg export from #117 (LoadAlterBitmap). */
+    asm volatile("");
+    return tt_LoadAlterBitmap(id, rgbReplace, rgbInstead);
+}
 
 TT_EXPORTS("comdlg32", comdlg32_extra,
     TT_X(FindTextA), TT_X(FindTextW),
@@ -1146,4 +1175,4 @@ TT_EXPORTS("comdlg32", comdlg32_extra,
     TT_X(dwLBSubclass), TT_X(dwOKSubclass),
     TT_X(DllCanUnloadNow), TT_X(DllGetClassObject),
     TT_X(Ssync_ANSI_UNICODE_Struct_For_WOW),
-    { "#100", (void *)TT_TAKES(tt_comdlg32_ord_stub, 4) }, { "#101", (void *)TT_TAKES(tt_comdlg32_ord_stub, 3) })
+    { "#100", (void *)tt_FormatCharDlgProc }, { "#101", (void *)tt_comdlg32_ord101 })

@@ -17981,3 +17981,15 @@ src/shlwapi.cpp                      ^test_s145_reds_tail_1440\b
 src/user32_geom.cpp                  ^test_s145_reds_tail_1440\b
 src/vulkan32.h                       ^test_s145_reds_tail_1440\b
 tests/test_s145_reds_tail_1440.c     ^test_s145_reds_tail_1440\b
+# Slice 3 P2 Stubs Wave 6
+src/shlwapi_ext.cpp                  ^test_stubs_p2_w6_1440\b
+src/user32_ui_ext.cpp                ^test_stubs_p2_w6_1440\b
+src/user32_events.cpp                ^test_stubs_p2_w6_1440\b
+src/user32_xlate.cpp                 ^test_stubs_p2_w6_1440\b
+src/hid.cpp                          ^test_stubs_p2_w6_1440\b
+src/wgi.cpp                          ^test_stubs_p2_w6_1440\b
+src/comdlg_extra.cpp                 ^test_stubs_p2_w6_1440\b
+src/imm.cpp                          ^test_stubs_p2_w6_1440\b
+src/msctf.cpp                        ^test_stubs_p2_w6_1440\b
+src/dinput.cpp                       ^test_stubs_p2_w6_1440\b
+tests/test_stubs_p2_w6_1440.c        ^test_stubs_p2_w6_1440\b

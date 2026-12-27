@@ -26,6 +26,7 @@
 #include "joystick.h"
 #include "util/code_ptr.h"
 #include "util/crc32.h"
+#include "util/endian.h"
 #include "util/fd_io.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
@@ -181,7 +182,34 @@ struct DICONSTANTFORCE_ { LONG lMagnitude; };
 struct DIRAMPFORCE_ { LONG lStart, lEnd; };
 struct DIPERIODIC_ { DWORD dwMagnitude; LONG lOffset; DWORD dwPhase, dwPeriod; };
 struct DICONDITION_ { LONG lOffset, lPositiveCoefficient, lNegativeCoefficient; DWORD dwPositiveSaturation, dwNegativeSaturation; LONG lDeadBand; };
-struct DIEFFESCAPE_;
+struct DIEFFESCAPE_ { DWORD dwSize, dwCommand; void *lpvInBuffer; DWORD cbInBuffer; void *lpvOutBuffer; DWORD cbOutBuffer; };
+struct DIFILEEFFECT_ { DWORD dwSize; GUID GuidEffect; const DIEFFECT_ *lpDiEffect; char szFriendlyName[260]; };
+#if TT_64
+static_assert(sizeof(DIFILEEFFECT_) == 296, "DIFILEEFFECT x64 size");
+#else
+static_assert(sizeof(DIFILEEFFECT_) == 284, "DIFILEEFFECT i386 size");
+#endif
+struct DIRECT_ { LONG left, top, right, bottom; };
+struct DIPOINT_ { LONG x, y; };
+template <class C> struct DIDEVICEIMAGEINFO_T {
+    C tszImagePath[260];
+    DWORD dwFlags, dwViewID;
+    DIRECT_ rcOverlay;
+    DWORD dwObjID, dwcValidPts;
+    DIPOINT_ rgptCalloutLine[5];
+    DIRECT_ rcCalloutRect;
+    DWORD dwTextAlign;
+};
+template <class C> struct DIDEVICEIMAGEINFOHEADER_T {
+    DWORD dwSize, dwSizeImageInfo, dwcViews, dwcButtons, dwcAxes, dwcPOVs, dwBufferSize, dwBufferUsed;
+    DIDEVICEIMAGEINFO_T<C> *lprgImageInfoArray;
+};
+struct DICOLORSET_ { DWORD dwSize, cTextFore, cTextHighlight, cCalloutLine, cCalloutHighlight, cBorder, cControlFill, cHighlightFill, cAreaFill; };
+constexpr DWORD DIFEF_INCLUDENONSTANDARD = 0x00000001u;
+constexpr DWORD DIFEF_MODIFYIFNEEDED = 0x00000010u;
+constexpr DWORD DISDD_CONTINUE = 0x00000001u;
+constexpr DWORD DICD_EDIT = 0x00000001u;
+using enum_effects_file_cb = BOOL (WINAPI *)(const DIFILEEFFECT_ *, void *);
 template <class C> struct DIACTION_T {
     UINT_PTR uAppData; DWORD dwSemantic, dwFlags;
     union { const C *lptszActionName; UINT uResIdString; };
@@ -197,6 +225,15 @@ template <class C> struct DIACTIONFORMAT_T {
     DWORD ftLow, ftHigh;
     DWORD dwCRC;
     C tszActionMap[260];
+};
+template <class C> struct DICONFIGUREDEVICESPARAMS_T {
+    DWORD dwSize, dwcUsers;
+    C *lptszUserNames;
+    DWORD dwcFormats;
+    DIACTIONFORMAT_T<C> *lprgFormats;
+    HWND hwnd;
+    DICOLORSET_ dics;
+    tt::IUnknown *lpUnkDDSTarget;
 };
 struct RAWINPUTDEVICE_ { WORD usUsagePage, usUsage; DWORD dwFlags; HWND hwndTarget; };
 template <class C> using enum_devices_cb = BOOL (WINAPI *)(const DIDEVICEINSTANCE_T<C> *, void *);
@@ -534,7 +571,20 @@ struct Effect final : public tt::Com<Effect, IDirectInputEffect> {
     HRESULT WINAPI GetEffectStatus(DWORD *s) override;
     HRESULT WINAPI Download() override;
     HRESULT WINAPI Unload() override;
-    HRESULT WINAPI Escape(DIEFFESCAPE_ *) override { return DIERR_UNSUPPORTED; }
+    static HRESULT validate_escape(DIEFFESCAPE_ *p)
+    {
+        if (!p) return E_POINTER_;
+        NTSTATUS pst = 0;
+        DIEFFESCAPE_ esc{};
+        if (!tt_probe_read_val(p, &esc, &pst)) return E_POINTER_;
+        if (esc.dwSize != sizeof(DIEFFESCAPE_)) return DIERR_INVALIDPARAM;
+        if (esc.cbInBuffer && (!esc.lpvInBuffer || !tt_probe_read_range(esc.lpvInBuffer, esc.cbInBuffer, &pst)))
+            return E_POINTER_;
+        if (esc.cbOutBuffer && (!esc.lpvOutBuffer || !tt_probe_write_range(esc.lpvOutBuffer, esc.cbOutBuffer, &pst)))
+            return E_POINTER_;
+        return DIERR_UNSUPPORTED;
+    }
+    HRESULT WINAPI Escape(DIEFFESCAPE_ *p) override { return validate_escape(p); }
     HRESULT build(struct ff_effect *fe);
     bool play(uint32_t joy, int id, DWORD n);           /* NO locks held */
     bool still_playing_locked();                        /* dev->lock held: false once its time is over, too */
@@ -2214,7 +2264,7 @@ public:
         delete st;
         return hr;
     }
-    HRESULT WINAPI Escape(DIEFFESCAPE_ *) override { return DIERR_UNSUPPORTED; }
+    HRESULT WINAPI Escape(DIEFFESCAPE_ *p) override { return Effect::validate_escape(p); }
     HRESULT WINAPI TT_NOSP Poll() override
     {
         Device *dv = v_;
@@ -2225,20 +2275,327 @@ public:
         HRESULT hr = dv->handle_input_lost();
         return hr ? hr : DI_NOEFFECT;                         /* event-driven devices need no polling */
     }
-    HRESULT WINAPI SendDeviceData(DWORD size, const DIDEVICEOBJECTDATA_ *, DWORD *inout, DWORD flags) override
+    HRESULT WINAPI SendDeviceData(DWORD size, const DIDEVICEOBJECTDATA_ *rgdod, DWORD *inout, DWORD flags) override
     {
-        if (!inout || flags || (size != sizeof(DIDEVICEOBJECTDATA_) && size != OBJDATA_DX3)) return DIERR_INVALIDPARAM;
+        if (!inout || (flags & ~DISDD_CONTINUE) || (size != sizeof(DIDEVICEOBJECTDATA_) && size != OBJDATA_DX3))
+            return DIERR_INVALIDPARAM;
         NTSTATUS pst = 0;
-        if (!tt_probe_write_range(inout, sizeof(DWORD), &pst)) return E_POINTER_;
+        DWORD count = 0;
+        if (!tt_probe_write_range(inout, sizeof(DWORD), &pst) || !tt_peek_copy(&count, inout, sizeof(DWORD)))
+            return E_POINTER_;
+        /* Preserve test_h17_hiddc_1440.c:222 contract: NULL rgdod with count > 0 reaches DIERR_UNSUPPORTED with *inout = 0. */
+        if (count > 0 && rgdod) {
+            size_t total = 0;
+            if (!tt::checked_mul((size_t)count, (size_t)size, &total) || !tt_probe_read_range(rgdod, total, &pst))
+                return E_POINTER_;
+        }
         HRESULT hr = __atomic_load_n(&v_->is_acquired, __ATOMIC_ACQUIRE) ? DI_OK : DIERR_NOTACQUIRED;
         if (!hr) {
             if (!tt_poke(inout, (DWORD)0)) return E_POINTER_;
-            hr = DIERR_UNSUPPORTED;                           /* no output reports (LEDs) */
+            hr = count == 0 ? DI_OK : DIERR_UNSUPPORTED;      /* 0 items succeeds; no output reports (LEDs) */
         }
         return hr;
     }
-    HRESULT WINAPI EnumEffectsInFile(const C *, void *, void *, DWORD) override { return DIERR_UNSUPPORTED; }
-    HRESULT WINAPI WriteEffectToFile(const C *, DWORD, void *, DWORD) override { return DIERR_UNSUPPORTED; }
+    static bool ffe_open_path(const C *name, std::u16string &wpath)
+    {
+        if (!name) return false;
+        if constexpr (sizeof(C) == 2) {
+            return tt_probe_copy_wstr((const WCHAR *)name, wpath) && !wpath.empty();
+        } else {
+            std::string s;
+            if (!tt_probe_copy_astr((const char *)name, s) || s.empty()) return false;
+            WCHAR *w = tt_acp2w(s.c_str(), -1);
+            if (!w) return false;
+            wpath.assign((const char16_t *)w);
+            free(w);
+            return !wpath.empty();
+        }
+    }
+    HRESULT WINAPI EnumEffectsInFile(const C *fileName, void *cb_raw, void *pvRef, DWORD flags) override
+    {
+        /* Win11 26100 (S146-OPEN-8 / S146-RP-11): NULL fileName returns DIERR_INVALIDPARAM (0x80070057). */
+        if (!fileName) return DIERR_INVALIDPARAM;
+        if (!cb_raw || !tt_code_callable(cb_raw) || (flags & ~DIFEF_MODIFYIFNEEDED))
+            return DIERR_INVALIDPARAM;
+        std::u16string wpath;
+        if (!ffe_open_path(fileName, wpath)) return E_POINTER_;
+        typedef HANDLE (WINAPI *cf_t)(LPCWSTR, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
+        typedef BOOL (WINAPI *rf_t)(HANDLE, void *, DWORD, DWORD *, void *);
+        typedef BOOL (WINAPI *ch_t)(HANDLE);
+        static void *s_cf, *s_rf, *s_ch;
+        auto pCf = (cf_t)tt_cached_builtin(&s_cf, "kernel32", "CreateFileW");
+        auto pRf = (rf_t)tt_cached_builtin(&s_rf, "kernel32", "ReadFile");
+        auto pCh = (ch_t)tt_cached_builtin(&s_ch, "kernel32", "CloseHandle");
+        if (!pCf || !pRf || !pCh) return DIERR_GENERIC;
+        HANDLE fh = pCf((LPCWSTR)wpath.c_str(), 0x80000000u /* GENERIC_READ */, 1u /* FILE_SHARE_READ */,
+                        nullptr, 3u /* OPEN_EXISTING */, 0x80u /* FILE_ATTRIBUTE_NORMAL */, nullptr);
+        if (fh == INVALID_HANDLE_VALUE) {
+            DWORD e = tt_get_last_error();
+            return (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) ? DIERR_NOTFOUND : (HRESULT)(0x80070000u | (e & 0xFFFFu));
+        }
+        std::vector<uint8_t> raw;
+        auto *chunk = (uint8_t *)malloc(65536u);
+        if (!chunk) { pCh(fh); return DIERR_OUTOFMEMORY; }
+        bool read_ok = true;
+        for (;;) {
+            DWORD got = 0;
+            if (!pRf(fh, chunk, 65536u, &got, nullptr)) { read_ok = false; break; }
+            if (got == 0) break;
+            raw.insert(raw.end(), chunk, chunk + got);
+        }
+        free(chunk);
+        pCh(fh);
+        if (!read_ok) return DIERR_GENERIC;
+        if (raw.size() < 12) return DIERR_INVALIDPARAM;
+        bool is_riff = (memcmp(raw.data(), "RIFF", 4) == 0 || memcmp(raw.data(), "FORM", 4) == 0);
+        if (!is_riff || memcmp(raw.data() + 8, "FORC", 4) != 0) return DIERR_INVALIDPARAM;
+        uint32_t riff_sz = tt_rd32_le(raw.data() + 4);
+        uint64_t riff_end = (uint64_t)riff_sz + 8ull;
+        size_t file_end = (riff_end < (uint64_t)raw.size()) ? (size_t)riff_end : raw.size();
+        if (file_end < 12) return DIERR_INVALIDPARAM;
+
+        struct ParsedEff {
+            GUID guid{};
+            char name[260] = {};
+            DIEFFECT_ eff{};
+            DIENVELOPE_ env{};
+            bool has_env = false;
+            std::vector<DWORD> axes;
+            std::vector<LONG> dirs;
+            std::vector<uint8_t> spec;
+        };
+        auto *effects = new (std::nothrow) std::vector<ParsedEff>();
+        if (!effects) return DIERR_OUTOFMEMORY;
+
+        auto parse_efct_list = [&](const uint8_t *p, size_t len) {
+            ParsedEff pe{};
+            bool has_data = false;
+            size_t pos = 0;
+            while (pos + 8 <= len) {
+                const uint8_t *cid = p + pos;
+                uint32_t csz = tt_rd32_le(p + pos + 4);
+                pos += 8;
+                if (csz > len - pos) break;
+                if (memcmp(cid, "data", 4) == 0 && csz >= 56) {
+                    memcpy(&pe.guid, p + pos, 16);
+                    pe.eff.dwSize = sizeof(DIEFFECT_);
+                    pe.eff.dwFlags = tt_rd32_le(p + pos + 16);
+                    pe.eff.dwDuration = tt_rd32_le(p + pos + 20);
+                    pe.eff.dwSamplePeriod = tt_rd32_le(p + pos + 24);
+                    pe.eff.dwGain = tt_rd32_le(p + pos + 28);
+                    pe.eff.dwTriggerButton = tt_rd32_le(p + pos + 32);
+                    pe.eff.dwTriggerRepeatInterval = tt_rd32_le(p + pos + 36);
+                    pe.eff.cAxes = tt_rd32_le(p + pos + 40);
+                    pe.eff.cbTypeSpecificParams = tt_rd32_le(p + pos + 44);
+                    pe.eff.dwStartDelay = tt_rd32_le(p + pos + 48);
+                    uint32_t env_flag = tt_rd32_le(p + pos + 52);
+                    size_t off = 56;
+                    if (env_flag) {
+                        if (off + sizeof(DIENVELOPE_) > csz) break;
+                        memcpy(&pe.env, p + pos + off, sizeof(DIENVELOPE_));
+                        pe.env.dwSize = sizeof(DIENVELOPE_);
+                        pe.has_env = true;
+                        off += sizeof(DIENVELOPE_);
+                    }
+                    size_t ax_bytes = 0, dir_bytes = 0;
+                    if (!tt::checked_mul((size_t)pe.eff.cAxes, sizeof(DWORD), &ax_bytes) ||
+                        !tt::checked_mul((size_t)pe.eff.cAxes, sizeof(LONG), &dir_bytes) ||
+                        ax_bytes > csz - off) break;
+                    pe.axes.resize(pe.eff.cAxes);
+                    if (ax_bytes) memcpy(pe.axes.data(), p + pos + off, ax_bytes);
+                    off += ax_bytes;
+                    if (dir_bytes > csz - off) break;
+                    pe.dirs.resize(pe.eff.cAxes);
+                    if (dir_bytes) memcpy(pe.dirs.data(), p + pos + off, dir_bytes);
+                    off += dir_bytes;
+                    if (pe.eff.cbTypeSpecificParams > csz - off) break;
+                    pe.spec.resize(pe.eff.cbTypeSpecificParams);
+                    if (pe.eff.cbTypeSpecificParams) memcpy(pe.spec.data(), p + pos + off, pe.eff.cbTypeSpecificParams);
+                    has_data = true;
+                } else if (memcmp(cid, "name", 4) == 0) {
+                    size_t n = std::min<size_t>(csz, sizeof(pe.name) - 1);
+                    if (n) memcpy(pe.name, p + pos, n);
+                    pe.name[n] = 0;
+                }
+                pos += csz + (csz & 1u);
+            }
+            if (has_data) effects->push_back(std::move(pe));
+        };
+
+        size_t pos = 12;
+        while (pos + 8 <= file_end) {
+            const uint8_t *cid = raw.data() + pos;
+            uint32_t csz = tt_rd32_le(raw.data() + pos + 4);
+            pos += 8;
+            if (csz > file_end - pos) break;
+            if (memcmp(cid, "LIST", 4) == 0 && csz >= 4) {
+                if (memcmp(raw.data() + pos, "efct", 4) == 0) {
+                    parse_efct_list(raw.data() + pos + 4, csz - 4);
+                } else if (memcmp(raw.data() + pos, "efcs", 4) == 0) {
+                    size_t sp = pos + 4, send = pos + csz;
+                    while (sp + 8 <= send) {
+                        uint32_t sub_sz = tt_rd32_le(raw.data() + sp + 4);
+                        sp += 8;
+                        if (sub_sz > send - sp) break;
+                        if (memcmp(raw.data() + sp - 8, "LIST", 4) == 0 && sub_sz >= 4 &&
+                            memcmp(raw.data() + sp, "efct", 4) == 0)
+                            parse_efct_list(raw.data() + sp + 4, sub_sz - 4);
+                        sp += sub_sz + (sub_sz & 1u);
+                    }
+                }
+            }
+            pos += csz + (csz & 1u);
+        }
+
+        tt::UnwindUndo eff_undo(effects, [](void *p) { delete static_cast<std::vector<ParsedEff> *>(p); });
+        auto cb = (enum_effects_file_cb)cb_raw;
+        for (auto &pe : *effects) {
+            pe.eff.rgdwAxes = pe.axes.empty() ? nullptr : pe.axes.data();
+            pe.eff.rglDirection = pe.dirs.empty() ? nullptr : pe.dirs.data();
+            pe.eff.lpEnvelope = pe.has_env ? &pe.env : nullptr;
+            pe.eff.lpvTypeSpecificParams = pe.spec.empty() ? nullptr : pe.spec.data();
+            DIFILEEFFECT_ fe{};
+            fe.dwSize = sizeof(DIFILEEFFECT_);
+            fe.GuidEffect = pe.guid;
+            fe.lpDiEffect = &pe.eff;
+            memcpy(fe.szFriendlyName, pe.name, sizeof(fe.szFriendlyName));
+            BOOL cont = DIENUM_CONTINUE;
+            { tt::AppCall app; cont = cb(&fe, pvRef); }
+            if (cont == DIENUM_STOP) break;
+        }
+        eff_undo.end();
+        delete effects;
+        return DI_OK;
+    }
+    HRESULT WINAPI WriteEffectToFile(const C *fileName, DWORD dwEntries, void *rgFileEffects, DWORD flags) override
+    {
+        if (!fileName) return E_POINTER_;
+        if (flags & ~DIFEF_INCLUDENONSTANDARD) return DIERR_INVALIDPARAM;
+        if (dwEntries > 0 && !rgFileEffects) return E_POINTER_;
+        std::u16string wpath;
+        if (!ffe_open_path(fileName, wpath)) return E_POINTER_;
+        NTSTATUS pst = 0;
+        size_t arr_bytes = 0;
+        if (dwEntries > 0) {
+            if (!tt::checked_mul((size_t)dwEntries, sizeof(DIFILEEFFECT_), &arr_bytes) ||
+                !tt_probe_read_range(rgFileEffects, arr_bytes, &pst))
+                return E_POINTER_;
+        }
+        auto append_u32 = [](std::vector<uint8_t> &v, uint32_t x) {
+            uint8_t b[4]; tt_wr32_le(b, x); v.insert(v.end(), b, b + 4);
+        };
+        auto append_bytes = [](std::vector<uint8_t> &v, const void *p, size_t n) {
+            if (n) v.insert(v.end(), (const uint8_t *)p, (const uint8_t *)p + n);
+        };
+        std::vector<uint8_t> body;
+        for (DWORD i = 0; i < dwEntries; i++) {
+            DIFILEEFFECT_ fe{};
+            if (!tt_peek_copy(&fe, (const uint8_t *)rgFileEffects + (size_t)i * sizeof(DIFILEEFFECT_), sizeof fe))
+                return E_POINTER_;
+            if (fe.dwSize != sizeof(DIFILEEFFECT_) || !fe.lpDiEffect) return DIERR_INVALIDPARAM;
+            DWORD eff_sz = 0;
+            if (!tt_probe_read_val(&fe.lpDiEffect->dwSize, &eff_sz, &pst)) return E_POINTER_;
+            if (eff_sz != sizeof(DIEFFECT_) && eff_sz != EFFECT_DX5) return DIERR_INVALIDPARAM;
+            DIEFFECT_ eff{};
+            if (!tt_peek_copy(&eff, fe.lpDiEffect, eff_sz)) return E_POINTER_;
+            DIENVELOPE_ env{};
+            bool has_env = false;
+            if (eff.lpEnvelope) {
+                if (!tt_probe_read_val(eff.lpEnvelope, &env, &pst)) return E_POINTER_;
+                if (env.dwSize != sizeof(DIENVELOPE_)) return DIERR_INVALIDPARAM;
+                has_env = true;
+            }
+            size_t ax_bytes = 0, dir_bytes = 0;
+            if (!tt::checked_mul((size_t)eff.cAxes, sizeof(DWORD), &ax_bytes) ||
+                !tt::checked_mul((size_t)eff.cAxes, sizeof(LONG), &dir_bytes))
+                return DIERR_INVALIDPARAM;
+            std::vector<uint8_t> ax_buf, dir_buf, spec_buf;
+            if (ax_bytes) {
+                if (!eff.rgdwAxes || !tt_probe_read_range(eff.rgdwAxes, ax_bytes, &pst)) return E_POINTER_;
+                ax_buf.resize(ax_bytes);
+                if (!tt_peek_copy(ax_buf.data(), eff.rgdwAxes, ax_bytes)) return E_POINTER_;
+            }
+            if (dir_bytes) {
+                if (!eff.rglDirection || !tt_probe_read_range(eff.rglDirection, dir_bytes, &pst)) return E_POINTER_;
+                dir_buf.resize(dir_bytes);
+                if (!tt_peek_copy(dir_buf.data(), eff.rglDirection, dir_bytes)) return E_POINTER_;
+            }
+            if (eff.cbTypeSpecificParams) {
+                if (!eff.lpvTypeSpecificParams || !tt_probe_read_range(eff.lpvTypeSpecificParams, eff.cbTypeSpecificParams, &pst))
+                    return E_POINTER_;
+                spec_buf.resize(eff.cbTypeSpecificParams);
+                if (!tt_peek_copy(spec_buf.data(), eff.lpvTypeSpecificParams, eff.cbTypeSpecificParams))
+                    return E_POINTER_;
+            }
+            std::vector<uint8_t> dchunk;
+            append_bytes(dchunk, &fe.GuidEffect, 16);
+            append_u32(dchunk, eff.dwFlags);
+            append_u32(dchunk, eff.dwDuration);
+            append_u32(dchunk, eff.dwSamplePeriod);
+            append_u32(dchunk, eff.dwGain);
+            append_u32(dchunk, eff.dwTriggerButton);
+            append_u32(dchunk, eff.dwTriggerRepeatInterval);
+            append_u32(dchunk, eff.cAxes);
+            append_u32(dchunk, eff.cbTypeSpecificParams);
+            append_u32(dchunk, eff_sz == sizeof(DIEFFECT_) ? eff.dwStartDelay : 0u);
+            append_u32(dchunk, has_env ? 1u : 0u);
+            if (has_env) append_bytes(dchunk, &env, sizeof(DIENVELOPE_));
+            append_bytes(dchunk, ax_buf.data(), ax_buf.size());
+            append_bytes(dchunk, dir_buf.data(), dir_buf.size());
+            append_bytes(dchunk, spec_buf.data(), spec_buf.size());
+            if constexpr (sizeof(size_t) > 4) { if ((uint64_t)dchunk.size() > UINT32_MAX) return DIERR_INVALIDPARAM; }
+
+            size_t nlen = strnlen(fe.szFriendlyName, sizeof(fe.szFriendlyName) - 1) + 1;
+            std::vector<uint8_t> list_body;
+            append_bytes(list_body, "efct", 4);
+            append_bytes(list_body, "data", 4);
+            append_u32(list_body, (uint32_t)dchunk.size());
+            append_bytes(list_body, dchunk.data(), dchunk.size());
+            if (dchunk.size() & 1u) list_body.push_back(0);
+            append_bytes(list_body, "name", 4);
+            append_u32(list_body, (uint32_t)nlen);
+            append_bytes(list_body, fe.szFriendlyName, nlen - 1);
+            list_body.push_back(0);
+            if (nlen & 1u) list_body.push_back(0);
+            if constexpr (sizeof(size_t) > 4) { if ((uint64_t)list_body.size() > UINT32_MAX) return DIERR_INVALIDPARAM; }
+
+            append_bytes(body, "LIST", 4);
+            append_u32(body, (uint32_t)list_body.size());
+            append_bytes(body, list_body.data(), list_body.size());
+            if (list_body.size() & 1u) body.push_back(0);
+            if ((uint64_t)body.size() > (uint64_t)UINT32_MAX - 4ull) return DIERR_INVALIDPARAM;
+        }
+        std::vector<uint8_t> out;
+        append_bytes(out, "RIFF", 4);
+        append_u32(out, (uint32_t)(4u + body.size()));
+        append_bytes(out, "FORC", 4);
+        append_bytes(out, body.data(), body.size());
+
+        typedef HANDLE (WINAPI *cf_t)(LPCWSTR, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
+        typedef BOOL (WINAPI *wf_t)(HANDLE, const void *, DWORD, DWORD *, void *);
+        typedef BOOL (WINAPI *ch_t)(HANDLE);
+        static void *s_cf, *s_wf, *s_ch;
+        auto pCf = (cf_t)tt_cached_builtin(&s_cf, "kernel32", "CreateFileW");
+        auto pWf = (wf_t)tt_cached_builtin(&s_wf, "kernel32", "WriteFile");
+        auto pCh = (ch_t)tt_cached_builtin(&s_ch, "kernel32", "CloseHandle");
+        if (!pCf || !pWf || !pCh) return DIERR_GENERIC;
+        HANDLE fh = pCf((LPCWSTR)wpath.c_str(), 0x40000000u /* GENERIC_WRITE */, 0, nullptr,
+                        2u /* CREATE_ALWAYS */, 0x80u /* FILE_ATTRIBUTE_NORMAL */, nullptr);
+        if (fh == INVALID_HANDLE_VALUE) {
+            DWORD e = tt_get_last_error();
+            return (HRESULT)(0x80070000u | (e & 0xFFFFu));
+        }
+        size_t off = 0;
+        bool ok = true;
+        while (off < out.size()) {
+            DWORD chunk_sz = (DWORD)std::min<size_t>(out.size() - off, 65536u);
+            DWORD wrote = 0;
+            if (!pWf(fh, out.data() + off, chunk_sz, &wrote, nullptr) || wrote == 0) { ok = false; break; }
+            off += wrote;
+        }
+        pCh(fh);
+        return ok ? DI_OK : DIERR_GENERIC;
+    }
     HRESULT WINAPI BuildActionMap(void *m, const C *u, DWORD f) override
     {
         if (!m) return E_POINTER_;
@@ -2367,7 +2724,28 @@ public:
         pthread_mutex_unlock(&di_lock);
         return (f & DIDSAM_FORCESAVE) ? DI_SETTINGSNOTSAVED : DI_OK;
     }
-    HRESULT WINAPI GetImageInfo(void *) override { return DIERR_UNSUPPORTED; }
+    HRESULT WINAPI GetImageInfo(void *p) override
+    {
+        if (!p) return E_POINTER_;
+        NTSTATUS pst = 0;
+        DIDEVICEIMAGEINFOHEADER_T<C> hdr{};
+        if (!tt_probe_read_val((const DIDEVICEIMAGEINFOHEADER_T<C> *)p, &hdr, &pst) ||
+            !tt_probe_write_range(p, sizeof hdr, &pst))
+            return E_POINTER_;
+        if (hdr.dwSize != sizeof(DIDEVICEIMAGEINFOHEADER_T<C>) ||
+            hdr.dwSizeImageInfo != sizeof(DIDEVICEIMAGEINFO_T<C>))
+            return DIERR_INVALIDPARAM;
+        if (hdr.dwBufferSize > 0) {
+            if (!hdr.lprgImageInfoArray || !tt_probe_write_range(hdr.lprgImageInfoArray, hdr.dwBufferSize, &pst))
+                return E_POINTER_;
+        }
+        hdr.dwcViews = 0;
+        hdr.dwcButtons = (DWORD)v_->n_buttons;
+        hdr.dwcAxes = (DWORD)v_->n_axes;
+        hdr.dwcPOVs = (DWORD)v_->n_povs;
+        hdr.dwBufferUsed = 0;
+        return tt_poke_copy(p, &hdr, sizeof hdr) ? DI_OK : E_POINTER_;
+    }
 
     static void fill_instance(DIDEVICEINSTANCE_T<C> *d, DWORD sz, const dev_desc &dd, DWORD version)
     {
@@ -3263,7 +3641,18 @@ public:
         delete matched;
         return hr;
     }
-    HRESULT WINAPI ConfigureDevices(void *, void *, DWORD, void *) override { return DIERR_UNSUPPORTED; }
+    HRESULT WINAPI ConfigureDevices(void *cb, void *params, DWORD flags, void *pvRef) override
+    {
+        (void)pvRef;
+        if (!params) return DIERR_UNSUPPORTED;
+        if (flags & ~DICD_EDIT) return DIERR_INVALIDPARAM;
+        if (cb && !tt_code_callable(cb)) return DIERR_INVALIDPARAM;
+        NTSTATUS pst = 0;
+        DICONFIGUREDEVICESPARAMS_T<C> p{};
+        if (!tt_probe_read_val((const DICONFIGUREDEVICESPARAMS_T<C> *)params, &p, &pst)) return E_POINTER_;
+        if (p.dwSize != sizeof(DICONFIGUREDEVICESPARAMS_T<C>)) return DIERR_INVALIDPARAM;
+        return DIERR_UNSUPPORTED;
+    }
 };
 template <class C> class DInput7T final : public DInputBase<C, IDirectInput7T<C>> {
     using B = DInputBase<C, IDirectInput7T<C>>;

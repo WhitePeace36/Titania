@@ -23,6 +23,7 @@
  * run on a dispatcher thread (a Windows thread): the input layer's listener only signals it.
  */
 #include "winrt.h"
+#include "hid.h"
 #include "joystick.h"
 #include "com_server.h"
 #include "util/com_alloc.h"
@@ -31,12 +32,20 @@
 #include "util/com_slots.h"
 #include "util/fnv1a.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/pad_layout.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include "util/plain_lock.h"
 #include <dirent.h>
+#include <fcntl.h>
 #include <limits.h>
+#include <linux/hidraw.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
 #include <string>
 #include <vector>
 
@@ -1157,6 +1166,128 @@ public:
 
 /* ------------------------------------------------------------------ custom controller providers & wrappers */
 
+static bool wgi_find_hidraw_node(const tt_joy_info &info, char *out, size_t out_sz)
+{
+    int di = -1, ci = -1;
+    if (tt_joy_hid_coll(&info, &di, &ci) && di >= 0) {
+        bool present = false;
+        if (tt_hid_copy_node(di, out, out_sz, &present) && present && out[0])
+            return true;
+    }
+    if (!info.syspath[0]) return false;
+    std::string cur = info.syspath;
+    const char *dev_dir = tt_hid_dev_dir();
+    if (!dev_dir || !dev_dir[0]) dev_dir = "/dev";
+    for (int up = 0; up < 3 && cur.size() > 1; up++) {
+        std::string hdir = cur + "/hidraw";
+        DIR *d = opendir(hdir.c_str());
+        if (d) {
+            struct dirent *e;
+            while ((e = readdir(d))) {
+                if (strncmp(e->d_name, "hidraw", 6) == 0) {
+                    snprintf(out, out_sz, "%s/%s", dev_dir, e->d_name);
+                    closedir(d);
+                    return access(out, F_OK) == 0;
+                }
+            }
+            closedir(d);
+        }
+        size_t sl = cur.rfind('/');
+        if (sl == std::string::npos) break;
+        cur.resize(sl);
+    }
+    return false;
+}
+
+static int wgi_open_hidraw(const tt_joy_info &info, HRESULT *err_hr)
+{
+    char node[512] = "";
+    if (!wgi_find_hidraw_node(info, node, sizeof node)) {
+        *err_hr = E_NOTIMPL;
+        return -1;
+    }
+    struct stat st{};
+    if (stat(node, &st) == 0 && S_ISSOCK(st.st_mode)) {
+        int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+        if (fd < 0) { *err_hr = E_FAIL; return -1; }
+        struct sockaddr_un a{};
+        a.sun_family = AF_UNIX;
+        if (strlen(node) >= sizeof a.sun_path) { close(fd); *err_hr = E_FAIL; return -1; }
+        snprintf(a.sun_path, sizeof a.sun_path, "%s", node);
+        int cr;
+        do { cr = connect(fd, (struct sockaddr *)&a, sizeof a); } while (cr < 0 && errno == EINTR);
+        if (cr < 0) {
+            int e = errno;
+            close(fd);
+            *err_hr = (e == EACCES || e == EPERM) ? (HRESULT)0x80070005u
+                    : (e == ENOENT || e == ENODEV || e == ECONNREFUSED) ? (HRESULT)0x8007048Fu
+                    : (HRESULT)(0x80070000u | (tt_errno_to_win(e) & 0xFFFFu));
+            return -1;
+        }
+        return fd;
+    }
+    int fd;
+    do { fd = open(node, O_RDWR | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+    if (fd < 0) {
+        int e = errno;
+        *err_hr = (e == EACCES || e == EPERM) ? (HRESULT)0x80070005u
+                : (e == ENOENT || e == ENODEV) ? (HRESULT)0x8007048Fu
+                : (HRESULT)(0x80070000u | (tt_errno_to_win(e) & 0xFFFFu));
+        return -1;
+    }
+    return fd;
+}
+
+static HRESULT wgi_hidraw_report(const tt_joy_info &info, int op /* 0=get_feat, 1=set_feat, 2=out */,
+                                 BYTE reportId, UINT32 len, BYTE *buf)
+{
+    HRESULT hr = S_OK;
+    int fd = wgi_open_hidraw(info, &hr);
+    if (fd < 0) return hr;
+    size_t total = (size_t)len + 1u;
+    if (total < (size_t)len) { close(fd); return E_INVALIDARG; }
+    uint8_t sbuf[256];
+    uint8_t *heap = nullptr;
+    uint8_t *tmp = sbuf;
+    if (total > sizeof sbuf) {
+        heap = (uint8_t *)malloc(total);
+        if (!heap) { close(fd); return E_OUTOFMEMORY; }
+        tmp = heap;
+    }
+    tmp[0] = reportId;
+    if (op == 0) {
+        if (len) memset(tmp + 1, 0, len);
+    } else if (len) {
+        if (!tt_peek_copy(tmp + 1, buf, len)) { free(heap); close(fd); return E_POINTER; }
+    }
+    ssize_t r = -1;
+    if (op == 0) {
+        if (total > 0x3FFFu) { free(heap); close(fd); return E_INVALIDARG; }
+        do { r = ioctl(fd, HIDIOCGFEATURE(total), tmp); } while (r < 0 && errno == EINTR);
+    } else if (op == 1) {
+        if (total > 0x3FFFu) { free(heap); close(fd); return E_INVALIDARG; }
+        do { r = ioctl(fd, HIDIOCSFEATURE(total), tmp); } while (r < 0 && errno == EINTR);
+    } else {
+        do { r = write(fd, tmp, total); } while (r < 0 && errno == EINTR);
+    }
+    int saved_errno = (r < 0) ? errno : 0;
+    close(fd);
+    if (r < 0) {
+        free(heap);
+        if (saved_errno == ENODEV || saved_errno == ENOENT || saved_errno == EPIPE) return (HRESULT)0x8007048Fu;
+        if (saved_errno == EACCES || saved_errno == EPERM) return (HRESULT)0x80070005u;
+        if (saved_errno == ENOTTY || saved_errno == EOPNOTSUPP) return E_NOTIMPL;
+        return (HRESULT)(0x80070000u | (tt_errno_to_win(saved_errno) & 0xFFFFu));
+    }
+    if (op == 0 && len) {
+        bool ok = tt_poke_copy(buf, tmp + 1, len);
+        free(heap);
+        return ok ? S_OK : E_POINTER;
+    }
+    free(heap);
+    return S_OK;
+}
+
 class ProviderObj final : public tt::Com<ProviderObj, IGameControllerProvider> {
 public:
     Dev *dev;
@@ -1177,23 +1308,26 @@ public:
             memcpy(v, &up, sizeof up);
             return S_OK;
         }
-        HRESULT WINAPI GetFeatureReport(BYTE, UINT32 len, BYTE *buf) override
+        HRESULT WINAPI GetFeatureReport(BYTE reportId, UINT32 len, BYTE *buf) override
         {
-            if (len && !buf) return E_POINTER;
+            NTSTATUS pst = 0;
+            if (len && (!buf || !tt_probe_write_range(buf, len, &pst))) return E_POINTER;
             if (!o_->dev->is_connected()) return (HRESULT)0x8007048F;   /* ERROR_DEVICE_NOT_CONNECTED */
-            return E_NOTIMPL;   /* evdev exposes no raw HID feature reports */
+            return wgi_hidraw_report(o_->dev->info, 0, reportId, len, buf);
         }
-        HRESULT WINAPI SendFeatureReport(BYTE, UINT32 len, BYTE *buf) override
+        HRESULT WINAPI SendFeatureReport(BYTE reportId, UINT32 len, BYTE *buf) override
         {
-            if (len && !buf) return E_POINTER;
+            NTSTATUS pst = 0;
+            if (len && (!buf || !tt_probe_read_range(buf, len, &pst))) return E_POINTER;
             if (!o_->dev->is_connected()) return (HRESULT)0x8007048F;
-            return E_NOTIMPL;
+            return wgi_hidraw_report(o_->dev->info, 1, reportId, len, buf);
         }
-        HRESULT WINAPI SendOutputReport(BYTE, UINT32 len, BYTE *buf) override
+        HRESULT WINAPI SendOutputReport(BYTE reportId, UINT32 len, BYTE *buf) override
         {
-            if (len && !buf) return E_POINTER;
+            NTSTATUS pst = 0;
+            if (len && (!buf || !tt_probe_read_range(buf, len, &pst))) return E_POINTER;
             if (!o_->dev->is_connected()) return (HRESULT)0x8007048F;
-            return E_NOTIMPL;
+            return wgi_hidraw_report(o_->dev->info, 2, reportId, len, buf);
         }
     } hid{ this };
     struct XusbPart final : Part<IXusbGameControllerProvider, ProviderObj> {

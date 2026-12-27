@@ -4,10 +4,15 @@
 #include "portal.h"
 #include "util/guest_copy.h"
 #include "util/peek_len.h"
+#include "util/run_dir.h"
 #include "util/unwind_undo.h"
 #include "util/win_id.h"
 #include "user32_rawpads.h"
+#include <fcntl.h>
 #include <limits.h>
+#include <signal.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 
 /* ------------------------------------------------------------------ DefWindowProc */
 
@@ -462,6 +467,8 @@ static LRESULT class_name_index(const tt_window *w)
 #ifndef TT_NOSP
 #define TT_NOSP __attribute__((no_stack_protector))
 #endif
+static void raw_hid_publish_mine(void);
+
 static constexpr bool def_wndproc_is_handled(UINT m)
 {
     switch (m) {
@@ -522,7 +529,10 @@ static WINAPI __attribute__((noinline)) LRESULT def_wndproc_w_slow(HWND h, UINT 
     case WM_CLOSE: tt_DestroyWindow(h); return 0;
     case 0x003D /* WM_GETOBJECT */: return (LONG)lp == -12 /* OBJID_QUERYCLASSNAMEIDX */ ? class_name_index(w) : 0;
     case WM_ACTIVATE:   /* Windows: an activated window that is not minimized gets the keyboard focus (a child that has it keeps it) */
-        if (LOWORD_(wp) && w && !w->minimized && !focus_within(h) && get_active_window() == h) tt_SetFocus(h);
+        if (LOWORD_(wp)) {
+            raw_hid_publish_mine();
+            if (w && !w->minimized && !focus_within(h) && get_active_window() == h) tt_SetFocus(h);
+        }
         return 0;
     case 0x001F /* WM_CANCELMODE */: {
         ::tt_menu_cancel_mode(h);
@@ -1383,9 +1393,117 @@ void tt_user32::xproc_focus_lost(void)
     if (tt_window *cw = alive(tt_window_get(cur_c)); cw && cw->thread)
         tt_post_thread_call(cw->thread, capture_lost_run, cur_c);
 }
+/* Shared lock-free table publishing each process's active HID raw-input pad usage bitmask (bits 0..2 for
+ * usages 4/5/8) so background RIDEV_EXINPUTSINK skips delivery when the foreground process consumes it. */
+struct RawHidSlot { uint32_t pid; uint32_t mask; };
+static constexpr size_t RAW_HID_SHM_SLOTS = 512;
+static RawHidSlot *raw_hid_shm_ptr;
+static pthread_once_t raw_hid_shm_once = PTHREAD_ONCE_INIT;
+static pthread_mutex_t raw_hid_slot_mu = PTHREAD_MUTEX_INITIALIZER;
+static int raw_hid_my_slot = -1;
+static void raw_hid_shm_init(void)
+{
+    char dir[256] = "";
+    if (!tt_shared_run_dir("raw-hid", dir, sizeof dir)) return;
+    std::string path = std::string(dir) + "/regs";
+    int fd;
+    do { fd = open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600); } while (fd < 0 && errno == EINTR);
+    if (fd < 0) return;
+    const size_t sz = RAW_HID_SHM_SLOTS * sizeof(RawHidSlot);
+    struct stat st{};
+    if (fstat(fd, &st) != 0) { close(fd); return; }
+    if ((size_t)st.st_size < sz) {
+        int r;
+        do { r = posix_fallocate(fd, 0, (off_t)sz); } while (r == EINTR);
+        if (r != 0) { close(fd); return; }
+    }
+    void *m = mmap(nullptr, sz, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (m != MAP_FAILED) __atomic_store_n(&raw_hid_shm_ptr, (RawHidSlot *)m, __ATOMIC_RELEASE);
+}
+static inline RawHidSlot *raw_hid_shm_get(void)
+{
+    pthread_once(&raw_hid_shm_once, raw_hid_shm_init);
+    return __atomic_load_n(&raw_hid_shm_ptr, __ATOMIC_ACQUIRE);
+}
+static inline uint32_t raw_hid_usage_bit(USHORT usage)
+{
+    return usage == 4 ? 1u : usage == 5 ? 2u : usage == 8 ? 4u : 0u;
+}
+static inline uint32_t raw_hid_local_mask(void)
+{
+    return ((__atomic_load_n(&raw_pad_rt[0], __ATOMIC_RELAXED) >> 63) ? 1u : 0u) |
+           ((__atomic_load_n(&raw_pad_rt[1], __ATOMIC_RELAXED) >> 63) ? 2u : 0u) |
+           ((__atomic_load_n(&raw_pad_rt[2], __ATOMIC_RELAXED) >> 63) ? 4u : 0u);
+}
+static uint32_t raw_hid_last_pub = UINT32_MAX;
+[[gnu::noinline]] static void raw_hid_publish_mine(void)
+{
+    RawHidSlot *tbl = raw_hid_shm_get();
+    if (!tbl) return;
+    uint32_t me = tt_self_pid();
+    uint32_t mask = raw_hid_local_mask();
+    int slot = __atomic_load_n(&raw_hid_my_slot, __ATOMIC_ACQUIRE);
+    if (slot >= 0 && __atomic_load_n(&tbl[slot].pid, __ATOMIC_RELAXED) == me) {
+        __atomic_store_n(&tbl[slot].mask, mask, __ATOMIC_RELEASE);
+        __atomic_store_n(&raw_hid_last_pub, mask, __ATOMIC_RELEASE);
+        return;
+    }
+    tt::ScopedLock l(raw_hid_slot_mu);
+    mask = raw_hid_local_mask();
+    slot = __atomic_load_n(&raw_hid_my_slot, __ATOMIC_ACQUIRE);
+    if (slot >= 0 && __atomic_load_n(&tbl[slot].pid, __ATOMIC_RELAXED) == me) {
+        __atomic_store_n(&tbl[slot].mask, mask, __ATOMIC_RELEASE);
+        __atomic_store_n(&raw_hid_last_pub, mask, __ATOMIC_RELEASE);
+        return;
+    }
+    for (int pass = 0; pass < 2; pass++) {
+        for (size_t i = 0; i < RAW_HID_SHM_SLOTS; i++) {
+            uint32_t cur = __atomic_load_n(&tbl[i].pid, __ATOMIC_ACQUIRE);
+            if (cur == me) {
+                __atomic_store_n(&tbl[i].mask, mask, __ATOMIC_RELEASE);
+                __atomic_store_n(&raw_hid_my_slot, (int)i, __ATOMIC_RELEASE);
+                __atomic_store_n(&raw_hid_last_pub, mask, __ATOMIC_RELEASE);
+                return;
+            }
+            if (cur == 0 || (pass == 1 && kill((pid_t)cur, 0) < 0 && errno == ESRCH)) {
+                uint32_t exp = cur;
+                if (__atomic_compare_exchange_n(&tbl[i].pid, &exp, me, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                    __atomic_store_n(&tbl[i].mask, mask, __ATOMIC_RELEASE);
+                    __atomic_store_n(&raw_hid_my_slot, (int)i, __ATOMIC_RELEASE);
+                    __atomic_store_n(&raw_hid_last_pub, mask, __ATOMIC_RELEASE);
+                    return;
+                }
+            }
+        }
+    }
+}
+static inline void raw_hid_publish_if_changed(void)
+{
+    uint32_t mask = raw_hid_local_mask();
+    if (__builtin_expect(__atomic_load_n(&raw_hid_last_pub, __ATOMIC_RELAXED) != mask, 0))
+        raw_hid_publish_mine();
+}
+static bool raw_hid_fg_consumed(USHORT usage)
+{
+    uint32_t bit = raw_hid_usage_bit(usage);
+    if (!bit) return false;
+    pid_t fg_pid = 0;
+    if (!xproc_other_fg_active(nullptr, &fg_pid) || fg_pid <= 0) return false;
+    RawHidSlot *tbl = raw_hid_shm_get();
+    if (!tbl) return false;
+    uint32_t target = (uint32_t)fg_pid;
+    for (size_t i = 0; i < RAW_HID_SHM_SLOTS; i++) {
+        if (__atomic_load_n(&tbl[i].pid, __ATOMIC_ACQUIRE) == target)
+            return (__atomic_load_n(&tbl[i].mask, __ATOMIC_ACQUIRE) & bit) != 0;
+    }
+    return false;
+}
+
 /* for raw input, which does not wait for low-level hooks: neither does this (or input is lost after a switch to the game) */
 static void raw_focus(tt_window *w, bool focused)
 {
+    raw_hid_publish_mine();
     HWND h = w->hwnd;
     if (focused) {
         xproc_fg_clear();
@@ -1536,7 +1654,13 @@ raw_route tt_user32::raw_route_get(const uint64_t &w)
     uint64_t v = __atomic_load_n(&w, __ATOMIC_ACQUIRE);
     return raw_route{ (v >> 63) != 0, (DWORD)(v >> 32) & 0x7FFFFFFF, (HWND)(uintptr_t)(uint32_t)v };
 }
-bool tt_user32::raw_on(const uint64_t &w) { return __atomic_load_n(&w, __ATOMIC_RELAXED) >> 63; }
+bool tt_user32::raw_on(const uint64_t &w)
+{
+    bool on = (__atomic_load_n(&w, __ATOMIC_RELAXED) >> 63) != 0;
+    if (__builtin_expect(&w >= &raw_pad_rt[0] && &w <= &raw_pad_rt[2], 0))
+        raw_hid_publish_if_changed();
+    return on;
+}
 
 /* the process has the keyboard focus (a surface of it has wl_keyboard focus): raw input without
  * RIDEV_(EX)INPUTSINK needs it. Set only from the compositor's focus events (tt_user_on_focus); until
@@ -1684,12 +1808,15 @@ void tt_user32::post_raw(RAWINPUT *ri, bool remote_fg_consumed)
     }
     queue_raw(t->thread, t->hwnd, ri);
 }
-/* a controller's input report, p.coll->len[0] bytes with the report ID first (user32_rawpads.cpp). shortcut: RIDEV_EXINPUTSINK in the
- * background always gets it: the foreground process is not asked whether it has registered the usage (as for the keyboard) */
+/* a controller's input report, p.coll->len[0] bytes with the report ID first (user32_rawpads.cpp).
+ * Background RIDEV_EXINPUTSINK skips delivery when the foreground process has an active registration for p.usage. */
 void tt_user32::post_raw_hid(const raw_route &rt, raw_pad &p, const uint8_t *report)
 {
+    raw_hid_publish_if_changed();
+    bool remote_fg = !raw_foreground() && (rt.flags & RIDEV_EXINPUTSINK) && !(rt.flags & RIDEV_INPUTSINK) &&
+                     raw_hid_fg_consumed(p.usage);
     bool fg;
-    tt_window *t = raw_receiver(rt, false, &fg);
+    tt_window *t = raw_receiver(rt, remote_fg, &fg);
     if (!t) return;
     const raw_hid_head head = { p.coll->len[0], 1 };
     uint8_t *heap = nullptr;
