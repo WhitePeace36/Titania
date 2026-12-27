@@ -43,6 +43,10 @@ extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <list>
 #include <map>
 #include <string>
@@ -2393,12 +2397,110 @@ static WINAPI CONFIGRET tt_CM_Unregister_Device_Interface_ExA(const char *pszDev
 static WINAPI CONFIGRET tt_CM_Unregister_Device_InterfaceA(const char *p, ULONG f)
 { return tt_CM_Unregister_Device_Interface_ExA(p, f, NULL); }
 
+namespace {
+pthread_mutex_t g_moved_parent_lock = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_map<DEVINST, DEVINST> g_moved_parents;
+
+struct StagedDriverPkg {
+    std::string dir_unix;
+    std::string file_unix;
+};
+pthread_mutex_t g_drvpkg_lock = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_map<std::string, StagedDriverPkg> g_drvpkgs;
+
+static bool cm_mkdir_p(const std::string &dir)
+{
+    if (dir.empty()) return false;
+    struct stat st = {};
+    if (stat(dir.c_str(), &st) == 0) return S_ISDIR(st.st_mode);
+    size_t sl = dir.find_last_of('/');
+    if (sl != std::string::npos && sl > 0) {
+        if (!cm_mkdir_p(dir.substr(0, sl))) return false;
+    }
+    if (mkdir(dir.c_str(), 0755) != 0 && errno != EEXIST) return false;
+    return stat(dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+static bool cm_copy_file_chunked(const char *src, const char *dst)
+{
+    int in_fd = -1;
+    do { in_fd = open(src, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC); } while (in_fd < 0 && errno == EINTR);
+    if (in_fd < 0) return false;
+    struct stat st = {};
+    if (fstat(in_fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(in_fd); return false; }
+    int out_fd = -1;
+    do { out_fd = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644); } while (out_fd < 0 && errno == EINTR);
+    if (out_fd < 0) { close(in_fd); return false; }
+    std::vector<uint8_t> chunk;
+    if (!tt::try_vec_grow(chunk, 65536)) { close(in_fd); close(out_fd); unlink(dst); return false; }
+    chunk.resize(65536);
+    bool ok = true;
+    for (;;) {
+        ssize_t r;
+        do { r = read(in_fd, chunk.data(), chunk.size()); } while (r < 0 && errno == EINTR);
+        if (r < 0) { ok = false; break; }
+        if (r == 0) break;
+        size_t off = 0;
+        while (off < (size_t)r) {
+            ssize_t w;
+            do { w = write(out_fd, chunk.data() + off, (size_t)r - off); } while (w < 0 && errno == EINTR);
+            if (w <= 0) { ok = false; break; }
+            off += (size_t)w;
+        }
+        if (!ok) break;
+    }
+    close(in_fd);
+    close(out_fd);
+    if (!ok) unlink(dst);
+    return ok;
+}
+} // namespace
+
 static WINAPI CONFIGRET tt_CM_Move_DevNode_Ex(DEVINST dnFrom, DEVINST dnTo, ULONG ulFlags, HMACHINE hMachine)
 {
     CM_LOCAL_ONLY(hMachine);
     if (ulFlags != 0) return CR_INVALID_FLAG;
     if (!validate_devinst(dnFrom) || !validate_devinst(dnTo)) return CR_INVALID_DEVNODE;
-    return CR_CALL_NOT_IMPLEMENTED_;
+    if (dnFrom == dnTo) return CR_INVALID_DEVNODE;
+
+    /* Cycle check: dnTo must not be dnFrom or a descendant of dnFrom */
+    typedef CONFIGRET (WINAPI *gp_t)(DEVINST *, DEVINST, ULONG);
+    auto fn_gp = lookup_fn<gp_t>("cfgmgr32", "CM_Get_Parent");
+    {
+        tt::ScopedLock lk(g_moved_parent_lock);
+        DEVINST cur = dnTo;
+        std::unordered_set<DEVINST> seen;
+        while (cur) {
+            if (cur == dnFrom) return CR_INVALID_DEVNODE;
+            if (!seen.insert(cur).second) break;
+            auto it = g_moved_parents.find(cur);
+            if (it != g_moved_parents.end()) {
+                cur = it->second;
+            } else if (fn_gp) {
+                DEVINST p = 0;
+                if (fn_gp(&p, cur, 0) != CR_SUCCESS) break;
+                cur = p;
+            } else {
+                break;
+            }
+        }
+        g_moved_parents[dnFrom] = dnTo;
+    }
+
+    /* Update DEVPKEY_Device_Parent ({4340a6c5-93fa-4706-972c-7b648008a5a7}, pid=8) in userspace device property store */
+    std::u16string from_id = u16_lower_ascii(devinst_to_id_u16(dnFrom));
+    std::u16string to_id = devinst_to_id_u16(dnTo);
+    if (!from_id.empty() && !to_id.empty()) {
+        DEVPROPKEY_ key_parent = {
+            { 0x4340a6c5u, 0x93fau, 0x4706u, { 0x97u, 0x2cu, 0x7bu, 0x64u, 0x80u, 0x08u, 0xa5u, 0xa7u } }, 8u
+        };
+        std::vector<BYTE> val((to_id.size() + 1u) * sizeof(WCHAR), 0);
+        memcpy(val.data(), to_id.data(), to_id.size() * sizeof(WCHAR));
+        tt::ScopedLock l(g_dq_lock);
+        set_custom_prop_locked(3 /* DevObjectTypeDevice */, from_id, key_parent, 0, {}, 18 /* DEVPROP_TYPE_STRING */,
+                               nullptr, 0, &val);
+    }
+    return CR_SUCCESS;
 }
 static WINAPI CONFIGRET tt_CM_Move_DevNode(DEVINST f, DEVINST t, ULONG fl) { return tt_CM_Move_DevNode_Ex(f, t, fl, NULL); }
 
@@ -2464,11 +2566,57 @@ static WINAPI CONFIGRET tt_CM_Add_Driver_Package_ExW(const WCHAR *inf_path, cons
 {
     (void)flags; (void)a5; (void)a6; (void)a7; (void)a8; (void)a9; (void)a10;
     CM_LOCAL_ONLY(hMachine);
-    std::u16string tmp;
-    if (!inf_path || !probe_read_wstr(inf_path, MAX_CM_STR_LEN, tmp)) return CR_INVALID_POINTER;
-    if (dest_dir && !probe_read_wstr(dest_dir, MAX_CM_STR_LEN, tmp)) return CR_INVALID_POINTER;
-    if (cat_dir && !probe_read_wstr(cat_dir, MAX_CM_STR_LEN, tmp)) return CR_INVALID_POINTER;
-    return CR_CALL_NOT_IMPLEMENTED_;
+    std::u16string inf_w, dest_w, cat_w;
+    if (!inf_path || !probe_read_wstr(inf_path, MAX_CM_STR_LEN, inf_w) || inf_w.empty()) return CR_INVALID_POINTER;
+    if (dest_dir && !probe_read_wstr(dest_dir, MAX_CM_STR_LEN, dest_w)) return CR_INVALID_POINTER;
+    if (cat_dir && !probe_read_wstr(cat_dir, MAX_CM_STR_LEN, cat_w)) return CR_INVALID_POINTER;
+
+    std::string inf_u8 = u16_to_utf8(inf_w);
+    char *src_unix = inf_u8.empty() ? nullptr : tt_win_to_unix(inf_u8.c_str());
+    if (!src_unix) return CR_NO_SUCH_VALUE;
+    struct stat st = {};
+    if (stat(src_unix, &st) != 0 || !S_ISREG(st.st_mode)) {
+        free(src_unix);
+        return CR_NO_SUCH_VALUE;
+    }
+
+    /* Extract filename & build DriverStore\FileRepository\<name>_<hash>\<name> */
+    std::string fname = src_unix;
+    size_t sl = fname.find_last_of('/');
+    if (sl != std::string::npos) fname = fname.substr(sl + 1);
+    if (fname.empty()) { free(src_unix); return CR_INVALID_DATA; }
+
+    uint64_t h = 1469598103934665603ULL;
+    for (unsigned char c : inf_u8) { h ^= (uint64_t)tt_ascii_tolower(c); h *= 1099511628211ULL; }
+    char hbuf[24];
+    snprintf(hbuf, sizeof hbuf, "%016llx", (unsigned long long)h);
+
+    std::string repo_unix;
+    if (!dest_w.empty()) {
+        std::string du8 = u16_to_utf8(dest_w);
+        char *du = tt_win_to_unix(du8.c_str());
+        if (du) { repo_unix = du; free(du); }
+    }
+    if (repo_unix.empty()) {
+        char *du = tt_win_to_unix("C:\\Windows\\System32\\DriverStore\\FileRepository");
+        if (!du) { free(src_unix); return CR_FAILURE; }
+        repo_unix = du;
+        free(du);
+    }
+    std::string pkg_dir = repo_unix + "/" + fname + "_" + hbuf;
+    std::string dst_file = pkg_dir + "/" + fname;
+    if (!cm_mkdir_p(pkg_dir) || !cm_copy_file_chunked(src_unix, dst_file.c_str())) {
+        free(src_unix);
+        return CR_FAILURE;
+    }
+    free(src_unix);
+
+    std::string key = upper_ascii(inf_u8);
+    {
+        tt::ScopedLock lk(g_drvpkg_lock);
+        g_drvpkgs[key] = StagedDriverPkg{ pkg_dir, dst_file };
+    }
+    return CR_SUCCESS;
 }
 static WINAPI CONFIGRET tt_CM_Add_Driver_PackageW(const WCHAR *a1, const WCHAR *a2, const WCHAR *a3, ULONG a4,
                                                   void *a5, void *a6, void *a7, void *a8, void *a9, void *a10)
@@ -2479,10 +2627,64 @@ static WINAPI CONFIGRET tt_CM_Delete_Driver_Package_ExW(const WCHAR *inf_path, c
 {
     (void)flags; (void)a4; (void)a5; (void)a6;
     CM_LOCAL_ONLY(hMachine);
-    std::u16string tmp;
-    if (!inf_path || !probe_read_wstr(inf_path, MAX_CM_STR_LEN, tmp)) return CR_INVALID_POINTER;
-    if (dest_dir && !probe_read_wstr(dest_dir, MAX_CM_STR_LEN, tmp)) return CR_INVALID_POINTER;
-    return CR_CALL_NOT_IMPLEMENTED_;
+    std::u16string inf_w, dest_w;
+    if (!inf_path || !probe_read_wstr(inf_path, MAX_CM_STR_LEN, inf_w) || inf_w.empty()) return CR_INVALID_POINTER;
+    if (dest_dir && !probe_read_wstr(dest_dir, MAX_CM_STR_LEN, dest_w)) return CR_INVALID_POINTER;
+
+    std::string inf_u8 = u16_to_utf8(inf_w);
+    std::string key = upper_ascii(inf_u8);
+    StagedDriverPkg pkg;
+    bool found = false;
+    {
+        tt::ScopedLock lk(g_drvpkg_lock);
+        auto it = g_drvpkgs.find(key);
+        if (it != g_drvpkgs.end()) {
+            pkg = std::move(it->second);
+            g_drvpkgs.erase(it);
+            found = true;
+        }
+    }
+    if (found) {
+        (void)unlink(pkg.file_unix.c_str());
+        (void)rmdir(pkg.dir_unix.c_str());
+        return CR_SUCCESS;
+    }
+    /* Also allow deleting directly by staged DriverStore path strictly inside prefix DriverStore/FileRepository */
+    char *u = inf_u8.empty() ? nullptr : tt_win_to_unix(inf_u8.c_str());
+    if (u) {
+        std::string up(u);
+        free(u);
+        std::string repo_win = dest_w.empty() ? "C:\\Windows\\System32\\DriverStore\\FileRepository" : u16_to_utf8(dest_w);
+        char *ru = repo_win.empty() ? nullptr : tt_win_to_unix(repo_win.c_str());
+        if (ru) {
+            char *repo_real = realpath(ru, nullptr);
+            std::string rroot = repo_real ? std::string(repo_real) : std::string();
+            free(repo_real);
+            free(ru);
+            size_t sl = up.find_last_of('/');
+            if (!rroot.empty() && sl != std::string::npos && sl > 0 && sl + 1 < up.size()) {
+                std::string parent = up.substr(0, sl);
+                std::string fname = up.substr(sl + 1);
+                struct stat lst = {};
+                char *parent_real = (fname != "." && fname != "..") ? realpath(parent.c_str(), nullptr) : nullptr;
+                if (parent_real) {
+                    std::string pr(parent_real);
+                    free(parent_real);
+                    std::string prefix = rroot + "/";
+                    /* Parent must be a direct child package directory strictly inside FileRepository */
+                    if (pr.size() > prefix.size() && pr.compare(0, prefix.size(), prefix) == 0 &&
+                        pr.find('/', prefix.size()) == std::string::npos) {
+                        std::string target = pr + "/" + fname;
+                        if (lstat(target.c_str(), &lst) == 0 && S_ISREG(lst.st_mode) && unlink(target.c_str()) == 0) {
+                            (void)rmdir(pr.c_str());
+                            return CR_SUCCESS;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return CR_NO_SUCH_VALUE;
 }
 static WINAPI CONFIGRET tt_CM_Delete_Driver_PackageW(const WCHAR *a1, const WCHAR *a2, ULONG a3, void *a4, void *a5, void *a6)
 { return tt_CM_Delete_Driver_Package_ExW(a1, a2, a3, a4, a5, a6, NULL); }
@@ -2500,8 +2702,10 @@ static WINAPI DWORD tt_CM_Duplicate_PowerScheme(const GUID_ *src, GUID_ **dst, v
     (void)ctx;
     if (!src || !tt_mem_readable(src, sizeof(*src)) || !dst || !tt_mem_writable(dst, sizeof(*dst)))
         return ERROR_INVALID_PARAMETER;
-    *dst = nullptr;
-    return ERROR_CALL_NOT_IMPLEMENTED;
+    typedef DWORD (WINAPI *fn_t)(HANDLE, const GUID_ *, GUID_ **);
+    auto fn = lookup_fn<fn_t>("powrprof", "PowerDuplicateScheme");
+    if (!fn) { *dst = nullptr; return ERROR_CALL_NOT_IMPLEMENTED; }
+    return fn(nullptr, src, dst);
 }
 static WINAPI DWORD tt_CM_Import_PowerScheme(const WCHAR *path, GUID_ **dst, void *ctx)
 {
@@ -2509,8 +2713,10 @@ static WINAPI DWORD tt_CM_Import_PowerScheme(const WCHAR *path, GUID_ **dst, voi
     std::u16string tmp;
     if (!path || !probe_read_wstr(path, MAX_CM_STR_LEN, tmp) || !dst || !tt_mem_writable(dst, sizeof(*dst)))
         return ERROR_INVALID_PARAMETER;
-    *dst = nullptr;
-    return ERROR_CALL_NOT_IMPLEMENTED;
+    typedef DWORD (WINAPI *fn_t)(HANDLE, const WCHAR *, GUID_ **);
+    auto fn = lookup_fn<fn_t>("powrprof", "PowerImportPowerScheme");
+    if (!fn) { *dst = nullptr; return ERROR_CALL_NOT_IMPLEMENTED; }
+    return fn(nullptr, path, dst);
 }
 static pthread_mutex_t g_cm_power_lock = PTHREAD_MUTEX_INITIALIZER;
 static GUID_ g_cm_active_power_scheme = { 0x381b4222u, 0xf694u, 0x41f0u, { 0x96u, 0x85u, 0xffu, 0x5bu, 0xb2u, 0x60u, 0xdfu, 0x2eu } };

@@ -156,8 +156,18 @@ constexpr ULONG LDAP_RES_COMPARE_       = 0x6f;
 constexpr ULONG LDAP_RES_REFERRAL_      = 0x73;
 constexpr ULONG LDAP_RES_EXTENDED_      = 0x78;
 
-constexpr ULONG LDAP_AUTH_SIMPLE_ = 0x80;
-constexpr ULONG LDAP_AUTH_SASL_   = 0x83;
+constexpr ULONG LDAP_AUTH_SIMPLE_    = 0x80;
+constexpr ULONG LDAP_AUTH_SASL_      = 0x83;
+constexpr ULONG LDAP_AUTH_OTHERKIND_ = 0x86;
+constexpr ULONG LDAP_AUTH_NEGOTIATE_ = (LDAP_AUTH_OTHERKIND_ | 0x0400);
+constexpr ULONG LDAP_AUTH_SSPI_      = LDAP_AUTH_NEGOTIATE_;
+constexpr ULONG LDAP_AUTH_NTLM_      = (LDAP_AUTH_OTHERKIND_ | 0x1000);
+constexpr ULONG LDAP_AUTH_DIGEST_    = (LDAP_AUTH_OTHERKIND_ | 0x4000);
+
+static bool is_sspi_auth_method(ULONG method)
+{
+    return method == LDAP_AUTH_NEGOTIATE_ || method == LDAP_AUTH_NTLM_ || method == LDAP_AUTH_DIGEST_;
+}
 
 constexpr ULONG LDAP_MOD_OP_MASK_ = 0x07;
 constexpr ULONG LDAP_MOD_BVALUES_ = 0x80;
@@ -4215,49 +4225,246 @@ static ULONG simple_bind(LDAP_ *ld, LDAP_ *error_ld, const Char *dn, const Char 
     return do_bind(ld, d, c, LDAP_AUTH_SIMPLE_, "", nullptr, {}, sync, nullptr, nullptr);
 }
 
+/* SASL / SSPI bind loop (LDAP_AUTH_NEGOTIATE / LDAP_AUTH_SSPI / LDAP_AUTH_NTLM / LDAP_AUTH_DIGEST)
+ * driving Titania's SSPI AcquireCredentialsHandleW + InitializeSecurityContextW over LDAPv3 SASL bind. */
+struct LdapSecHandle { ULONG_PTR dwLower, dwUpper; };
+struct LdapSecBuffer { ULONG cbBuffer; ULONG BufferType; void *pvBuffer; };
+struct LdapSecBufferDesc { ULONG ulVersion; ULONG cBuffers; LdapSecBuffer *pBuffers; };
+struct LdapAuthId {
+    void *User; ULONG UserLength;
+    void *Domain; ULONG DomainLength;
+    void *Password; ULONG PasswordLength;
+    ULONG Flags;
+};
+
+static bool probe_auth_identity(const void *cred, LdapAuthId &id_out, std::u16string &u, std::u16string &d, std::u16string &p)
+{
+    if (!cred) return true;
+    if (!probe_read(cred, sizeof(LdapAuthId))) return false;
+    memcpy(&id_out, cred, sizeof(LdapAuthId));
+    const bool is_wide = (id_out.Flags & 2u /* SEC_WINNT_AUTH_IDENTITY_UNICODE */) != 0;
+    auto read_field = [&](const void *ptr, ULONG len, std::u16string &dst) -> bool {
+        if (!len) return true;
+        if (!ptr) return false;
+        size_t bytes = 0;
+        if (!tt::checked_mul((size_t)len, is_wide ? sizeof(WCHAR) : 1u, &bytes)) return false;
+        if (!probe_read(ptr, bytes)) return false;
+        if (is_wide) {
+            if (!tt::try_str_reset_resize(dst, len)) return false;
+            memcpy(dst.data(), ptr, bytes);
+        } else {
+            std::string tmp;
+            tt_wipe_on_exit wipe_tmp{tmp};
+            if (!tt::try_str_reset_resize(tmp, len)) return false;
+            memcpy(tmp.data(), ptr, bytes);
+            WCHAR *w = tt_acp2w(tmp.c_str(), (int)tmp.size());
+            if (!w) return false;
+            size_t wn = 0;
+            while (w[wn]) wn++;
+            dst.assign((const char16_t *)w, wn);
+            explicit_bzero(w, (wn + 1u) * sizeof(WCHAR));
+            free(w);
+        }
+        return true;
+    };
+    return read_field(id_out.User, id_out.UserLength, u) &&
+           read_field(id_out.Domain, id_out.DomainLength, d) &&
+           read_field(id_out.Password, id_out.PasswordLength, p);
+}
+
+template <typename Char>
+static ULONG sspi_bind(LDAP_ *ld, LdapSession *s, const Char *dn, const void *cred, ULONG method, bool sync)
+{
+    const auto to_utf8 = [](const Char *t, bool *ok) { if constexpr (sizeof(Char) == 1) return acp_to_utf8_safe(t, ok); else return wide_to_utf8_safe(t, ok); };
+    bool ok_dn = true;
+    std::string dn_u8 = to_utf8(dn, &ok_dn);
+    if (!ok_dn) { set_ldap_err(&s->pub, LDAP_PARAM_ERROR); return sync ? LDAP_PARAM_ERROR : ~0u; }
+
+    /* C4 probe safety: validate SEC_WINNT_AUTH_IDENTITY pointer & fields before invoking SSPI */
+    LdapAuthId raw_id = {};
+    std::u16string u_w, d_w, p_w;
+    tt_wipe_on_exit wipe_p{p_w};
+    if (cred && !probe_auth_identity(cred, raw_id, u_w, d_w, p_w)) {
+        set_ldap_err(&s->pub, LDAP_PARAM_ERROR);
+        return sync ? LDAP_PARAM_ERROR : ~0u;
+    }
+
+    const WCHAR *pkg_w = (const WCHAR *)u"Negotiate";
+    const char *sasl_mech = "GSS-SPNEGO";
+    if (method == LDAP_AUTH_NTLM_) {
+        pkg_w = (const WCHAR *)u"NTLM";
+        sasl_mech = "NTLM";
+    } else if (method == LDAP_AUTH_DIGEST_) {
+        pkg_w = (const WCHAR *)u"WDigest";
+        sasl_mech = "DIGEST-MD5";
+    }
+
+    typedef LONG (WINAPI *acq_t)(const WCHAR *, const WCHAR *, ULONG, void *, void *, void *, void *, LdapSecHandle *, int64_t *);
+    typedef LONG (WINAPI *isc_t)(LdapSecHandle *, LdapSecHandle *, const WCHAR *, ULONG, ULONG, ULONG, LdapSecBufferDesc *, ULONG, LdapSecHandle *, LdapSecBufferDesc *, ULONG *, int64_t *);
+    typedef LONG (WINAPI *free_cred_t)(LdapSecHandle *);
+    typedef LONG (WINAPI *del_ctx_t)(LdapSecHandle *);
+    typedef LONG (WINAPI *free_buf_t)(void *);
+
+    auto pAcq  = (acq_t)tt_builtin_lookup("secur32", "AcquireCredentialsHandleW");
+    auto pIsc  = (isc_t)tt_builtin_lookup("secur32", "InitializeSecurityContextW");
+    auto pFC   = (free_cred_t)tt_builtin_lookup("secur32", "FreeCredentialsHandle");
+    auto pDC   = (del_ctx_t)tt_builtin_lookup("secur32", "DeleteSecurityContext");
+    auto pFB   = (free_buf_t)tt_builtin_lookup("secur32", "FreeContextBuffer");
+    if (!pAcq || !pIsc || !pFC || !pDC) {
+        set_ldap_err(&s->pub, LDAP_LOCAL_ERROR);
+        return sync ? LDAP_LOCAL_ERROR : ~0u;
+    }
+
+    LdapAuthId wide_id = {};
+    void *auth_ptr = nullptr;
+    if (cred) {
+        wide_id.User = u_w.empty() ? nullptr : (void *)u_w.data();
+        wide_id.UserLength = (ULONG)u_w.size();
+        wide_id.Domain = d_w.empty() ? nullptr : (void *)d_w.data();
+        wide_id.DomainLength = (ULONG)d_w.size();
+        wide_id.Password = p_w.empty() ? nullptr : (void *)p_w.data();
+        wide_id.PasswordLength = (ULONG)p_w.size();
+        wide_id.Flags = 2u; /* SEC_WINNT_AUTH_IDENTITY_UNICODE */
+        auth_ptr = &wide_id;
+    }
+
+    LdapSecHandle hcred = { (ULONG_PTR)-1, (ULONG_PTR)-1 };
+    LdapSecHandle hctx = { (ULONG_PTR)-1, (ULONG_PTR)-1 };
+    bool have_cred = false, have_ctx = false;
+    int64_t expiry = 0;
+
+    LONG ss = pAcq(nullptr, pkg_w, 2u /* SECPKG_CRED_OUTBOUND */, nullptr, auth_ptr, nullptr, nullptr, &hcred, &expiry);
+    if (ss != 0) {
+        ULONG lerr = (ss == (LONG)0x8009030Eu /* SEC_E_NO_CREDENTIALS */) ? LDAP_INVALID_CREDENTIALS : LDAP_LOCAL_ERROR;
+        set_ldap_err(&s->pub, lerr);
+        return sync ? lerr : ~0u;
+    }
+    have_cred = true;
+
+    std::string host_copy;
+    {
+        tt::ScopedLock l(s->lock);
+        host_copy = s->host;
+    }
+    std::string spn_u8 = "ldap/" + (host_copy.empty() ? std::string("localhost") : host_copy);
+    WCHAR *spn_w = tt_u2w(spn_u8.c_str(), (int)spn_u8.size());
+
+    auto cleanup = [&]() {
+        if (spn_w) free(spn_w);
+        if (have_ctx) pDC(&hctx);
+        if (have_cred) pFC(&hcred);
+    };
+
+    std::vector<uint8_t> in_tok;
+    ULONG final_rc = LDAP_LOCAL_ERROR;
+    ULONG async_msgid = ~0u;
+
+    for (int round = 0; round < 16; round++) {
+        LdapSecBuffer in_buf = { (ULONG)in_tok.size(), 2u /* SECBUFFER_TOKEN */, in_tok.empty() ? nullptr : in_tok.data() };
+        LdapSecBufferDesc in_desc = { 0u /* SECBUFFER_VERSION */, 1u, &in_buf };
+
+        std::vector<uint8_t> out_storage(16384);
+        LdapSecBuffer out_buf = { (ULONG)out_storage.size(), 2u /* SECBUFFER_TOKEN */, out_storage.data() };
+        LdapSecBufferDesc out_desc = { 0u, 1u, &out_buf };
+        ULONG ctx_attr = 0;
+
+        LONG isc_rc = pIsc(&hcred, have_ctx ? &hctx : nullptr, spn_w ? spn_w : (const WCHAR *)u"ldap/localhost",
+                           0x00000002u /* ISC_REQ_MUTUAL_AUTH */ | 0x00000800u /* ISC_REQ_CONNECTION */,
+                           0, 0x10u /* SECURITY_NATIVE_DREP */,
+                           have_ctx ? &in_desc : nullptr, 0,
+                           &hctx, &out_desc, &ctx_attr, &expiry);
+        if (isc_rc < 0) {
+            final_rc = (isc_rc == (LONG)0x8009030Cu /* SEC_E_LOGON_DENIED */ ||
+                        isc_rc == (LONG)0x8009030Eu /* SEC_E_NO_CREDENTIALS */)
+                           ? LDAP_INVALID_CREDENTIALS : LDAP_LOCAL_ERROR;
+            break;
+        }
+        have_ctx = true;
+
+        BERVAL_ bv = { out_buf.cbBuffer, (char *)out_buf.pvBuffer };
+        const BERVAL_ *send_bv = out_buf.cbBuffer ? &bv : nullptr;
+        if (!sync) {
+            ULONG mid = 0;
+            ULONG brc = do_bind(ld, dn_u8, "", LDAP_AUTH_SASL_, sasl_mech, send_bv, {}, false, &mid, nullptr);
+            if (out_buf.pvBuffer && out_buf.pvBuffer != out_storage.data() && pFB) pFB(out_buf.pvBuffer);
+            if (brc == LDAP_SUCCESS) { async_msgid = mid; final_rc = LDAP_SUCCESS; }
+            else { final_rc = brc; }
+            break;
+        }
+
+        BERVAL_ *srv_cred = nullptr;
+        ULONG brc = do_bind(ld, dn_u8, "", LDAP_AUTH_SASL_, sasl_mech, send_bv, {}, true, nullptr, &srv_cred);
+        if (out_buf.pvBuffer && out_buf.pvBuffer != out_storage.data() && pFB) pFB(out_buf.pvBuffer);
+        if (brc == LDAP_SUCCESS) {
+            if (srv_cred) tt_ber_bvfree(srv_cred);
+            final_rc = LDAP_SUCCESS;
+            break;
+        }
+        if (brc != LDAP_SASL_BIND_IN_PROGRESS) {
+            if (srv_cred) tt_ber_bvfree(srv_cred);
+            final_rc = brc;
+            break;
+        }
+        in_tok.clear();
+        if (srv_cred && srv_cred->bv_len && srv_cred->bv_val) {
+            if (!tt::try_vec_grow(in_tok, srv_cred->bv_len)) {
+                tt_ber_bvfree(srv_cred);
+                final_rc = LDAP_NO_MEMORY;
+                break;
+            }
+            in_tok.assign((const uint8_t *)srv_cred->bv_val, (const uint8_t *)srv_cred->bv_val + srv_cred->bv_len);
+        }
+        if (srv_cred) tt_ber_bvfree(srv_cred);
+        if (isc_rc == 0 /* SEC_E_OK */) {
+            final_rc = LDAP_LOCAL_ERROR;
+            break;
+        }
+    }
+
+    cleanup();
+    set_ldap_err(&s->pub, final_rc);
+    return sync ? final_rc : (final_rc == LDAP_SUCCESS ? async_msgid : ~0u);
+}
+
 static CDECL ULONG tt_ldap_bindA(LDAP_ *ld, char *dn, char *cred, ULONG method)
 {
     tt_set_last_error(0);
     SessionRef s = session_acquire(ld);
     if (!s) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return ~0u; }
-    if (method != LDAP_AUTH_SIMPLE_) {
-        set_ldap_err(&s->pub, LDAP_AUTH_METHOD_NOT_SUPPORTED);
-        return ~0u;
-    }
-    return simple_bind(ld, &s->pub, dn, cred, false);
+    if (method == LDAP_AUTH_SIMPLE_) return simple_bind(ld, &s->pub, dn, cred, false);
+    if (is_sspi_auth_method(method)) return sspi_bind(ld, s.get(), dn, cred, method, false);
+    set_ldap_err(&s->pub, LDAP_AUTH_METHOD_NOT_SUPPORTED);
+    return ~0u;
 }
 static CDECL ULONG tt_ldap_bindW(LDAP_ *ld, WCHAR *dn, WCHAR *cred, ULONG method)
 {
     tt_set_last_error(0);
     SessionRef s = session_acquire(ld);
     if (!s) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return ~0u; }
-    if (method != LDAP_AUTH_SIMPLE_) {
-        set_ldap_err(&s->pub, LDAP_AUTH_METHOD_NOT_SUPPORTED);
-        return ~0u;
-    }
-    return simple_bind(ld, &s->pub, dn, cred, false);
+    if (method == LDAP_AUTH_SIMPLE_) return simple_bind(ld, &s->pub, dn, cred, false);
+    if (is_sspi_auth_method(method)) return sspi_bind(ld, s.get(), dn, cred, method, false);
+    set_ldap_err(&s->pub, LDAP_AUTH_METHOD_NOT_SUPPORTED);
+    return ~0u;
 }
 static CDECL ULONG tt_ldap_bind_sA(LDAP_ *ld, char *dn, char *cred, ULONG method)
 {
     tt_set_last_error(0);
     SessionRef s = session_acquire(ld);
     if (!s) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
-    if (method != LDAP_AUTH_SIMPLE_) {
-        set_ldap_err(&s->pub, LDAP_AUTH_METHOD_NOT_SUPPORTED);
-        return LDAP_AUTH_METHOD_NOT_SUPPORTED;
-    }
-    return simple_bind(ld, &s->pub, dn, cred, true);
+    if (method == LDAP_AUTH_SIMPLE_) return simple_bind(ld, &s->pub, dn, cred, true);
+    if (is_sspi_auth_method(method)) return sspi_bind(ld, s.get(), dn, cred, method, true);
+    set_ldap_err(&s->pub, LDAP_AUTH_METHOD_NOT_SUPPORTED);
+    return LDAP_AUTH_METHOD_NOT_SUPPORTED;
 }
 static CDECL ULONG tt_ldap_bind_sW(LDAP_ *ld, WCHAR *dn, WCHAR *cred, ULONG method)
 {
     tt_set_last_error(0);
     SessionRef s = session_acquire(ld);
     if (!s) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
-    if (method != LDAP_AUTH_SIMPLE_) {
-        set_ldap_err(&s->pub, LDAP_AUTH_METHOD_NOT_SUPPORTED);
-        return LDAP_AUTH_METHOD_NOT_SUPPORTED;
-    }
-    return simple_bind(ld, &s->pub, dn, cred, true);
+    if (method == LDAP_AUTH_SIMPLE_) return simple_bind(ld, &s->pub, dn, cred, true);
+    if (is_sspi_auth_method(method)) return sspi_bind(ld, s.get(), dn, cred, method, true);
+    set_ldap_err(&s->pub, LDAP_AUTH_METHOD_NOT_SUPPORTED);
+    return LDAP_AUTH_METHOD_NOT_SUPPORTED;
 }
 static CDECL ULONG tt_ldap_simple_bindA(LDAP_ *ld, char *dn, char *passwd)
 {

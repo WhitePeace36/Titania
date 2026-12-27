@@ -35,6 +35,7 @@
 #include "util/sd_tail.h"
 #include "util/volume.h"
 #include "util/service_profile.h"
+#include "util/try_alloc.h"
 #include "util/win_id.h"
 #include <initializer_list>
 #include <algorithm>
@@ -1141,22 +1142,164 @@ struct IObjContext_ : tt::IUnknown {
     virtual void WINAPI Reserved6() = 0;
     virtual void WINAPI Reserved7() = 0;
 };
+struct ContextProperty_ {
+    GUID policyId;
+    DWORD flags;
+    tt::IUnknown *pUnk;
+};
+struct IEnumContextProps_ : tt::IUnknown {
+    virtual HRESULT WINAPI Next(ULONG celt, ContextProperty_ *rgelt, ULONG *pceltFetched) = 0;
+    virtual HRESULT WINAPI Skip(ULONG celt) = 0;
+    virtual HRESULT WINAPI Reset() = 0;
+    virtual HRESULT WINAPI Clone(IEnumContextProps_ **ppenum) = 0;
+    virtual HRESULT WINAPI Count(ULONG *pcProperties) = 0;
+};
 } // namespace tt_misc_com
 GUID &tt_com_logical_tid(void);   /* ole32_ext.cpp */
 namespace {
 using tt_misc_com::IComThreadingInfo_;
 using tt_misc_com::IContextCallback_;
 using tt_misc_com::IObjContext_;
+using tt_misc_com::ContextProperty_;
+using tt_misc_com::IEnumContextProps_;
 TT_GUID(IID_IContextCallback_, 0x000001da, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IObjContext_, 0x000001c6, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IContext_, 0x000001c0, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IEnumContextProps_, 0x000001c1, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IEnterActivityWithNoLock_, 0xd7174f82, 0x36b8, 0x4aa8, 0x80, 0x0a, 0xe9, 0x63, 0xab, 0x2d, 0xfa, 0xb9);
 TT_GUID(IID_IComThreadingInfo_, 0x000001ce, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IUnknown_ctx, 0x00000000, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+
+struct CtxPropEntry {
+    GUID id;
+    DWORD flags;
+    tt::ComBox<tt::IUnknown> unk;
+};
+
+struct EnumContextPropsImpl final : IEnumContextProps_ {
+    LONG refs = 1;
+    pthread_mutex_t mtx = PTHREAD_MUTEX_INITIALIZER;
+    std::vector<CtxPropEntry> items;
+    size_t idx = 0;
+
+    explicit EnumContextPropsImpl(std::vector<CtxPropEntry> &&v, size_t start = 0)
+        : items(std::move(v)), idx(start) {}
+    ~EnumContextPropsImpl() { pthread_mutex_destroy(&mtx); }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        if (*piid == IID_IUnknown_ctx || *piid == IID_IEnumContextProps_) {
+            *out = static_cast<IEnumContextProps_ *>(this);
+            AddRef();
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        ULONG r = (ULONG)__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
+        if (!r) delete this;
+        return r;
+    }
+    HRESULT WINAPI Next(ULONG celt, ContextProperty_ *rgelt, ULONG *pceltFetched) override
+    {
+        if (celt > 1 && !pceltFetched) return E_INVALIDARG;
+        if (pceltFetched) {
+            if (!tt_mem_writable(pceltFetched, sizeof(*pceltFetched))) return E_POINTER;
+            *pceltFetched = 0;
+        }
+        if (celt == 0) return S_OK;
+        size_t bytes = 0;
+        if (!rgelt || !tt::checked_mul((size_t)celt, sizeof(ContextProperty_), &bytes) || !tt_mem_writable(rgelt, bytes))
+            return E_POINTER;
+        std::vector<CtxPropEntry> batch;
+        {
+            tt::ScopedLock lk(mtx);
+            size_t avail = idx < items.size() ? std::min<size_t>(celt, items.size() - idx) : 0u;
+            if (avail) {
+                if (!tt::try_vec_grow(batch, avail)) return E_OUTOFMEMORY;
+                for (size_t k = 0; k < avail; k++) batch.push_back(items[idx + k]);
+                idx += avail;
+            }
+        }
+        ULONG done = 0;
+        for (auto &e : batch) {
+            tt::IUnknown *raw = e.unk.get();
+            if (raw && !tt::com_addref_safe(raw)) {
+                for (ULONG k = 0; k < done; k++) {
+                    if (tt::IUnknown *prev = batch[k].unk.get()) tt::com_release_safe(prev);
+                }
+                return (HRESULT)0x8000FFFFu /* E_UNEXPECTED */;
+            }
+            ContextProperty_ cp{ e.id, e.flags, raw };
+            if (!tt_poke_copy(rgelt + done, &cp, sizeof(cp))) {
+                if (raw) tt::com_release_safe(raw);
+                for (ULONG k = 0; k < done; k++) {
+                    if (tt::IUnknown *prev = batch[k].unk.get()) tt::com_release_safe(prev);
+                }
+                return E_POINTER;
+            }
+            done++;
+        }
+        if (pceltFetched) *pceltFetched = done;
+        return done == celt ? S_OK : S_FALSE;
+    }
+    HRESULT WINAPI Skip(ULONG celt) override
+    {
+        tt::ScopedLock lk(mtx);
+        if (celt > items.size() - idx) { idx = items.size(); return S_FALSE; }
+        idx += celt;
+        return S_OK;
+    }
+    HRESULT WINAPI Reset() override
+    {
+        tt::ScopedLock lk(mtx);
+        idx = 0;
+        return S_OK;
+    }
+    HRESULT WINAPI Clone(IEnumContextProps_ **ppenum) override
+    {
+        if (!ppenum || !tt_mem_writable(ppenum, sizeof(*ppenum))) return E_POINTER;
+        *ppenum = nullptr;
+        std::vector<CtxPropEntry> copy;
+        size_t cur = 0;
+        {
+            tt::ScopedLock lk(mtx);
+            cur = idx;
+            if (!tt::try_vec_grow(copy, items.size())) return E_OUTOFMEMORY;
+            for (const auto &e : items) copy.push_back(e);
+        }
+        auto *cl = new (std::nothrow) EnumContextPropsImpl(std::move(copy), cur);
+        if (!cl) return E_OUTOFMEMORY;
+        *ppenum = cl;
+        return S_OK;
+    }
+    HRESULT WINAPI Count(ULONG *pcProperties) override
+    {
+        if (!pcProperties || !tt_mem_writable(pcProperties, sizeof(*pcProperties))) return E_POINTER;
+        ULONG n = 0;
+        {
+            tt::ScopedLock lk(mtx);
+            n = (ULONG)items.size();
+        }
+        *pcProperties = n;
+        return S_OK;
+    }
+};
+
 struct ComContext final : IComThreadingInfo_, IContextCallback_, IObjContext_ {
     long apt;      /* the STA's thread; 0: the MTA */
     LONG refs;     /* the thread's slot (the MTA's: for ever) counts too, but is not reported, as on Windows */
     bool in_slot;
+    pthread_mutex_t prop_mtx = PTHREAD_MUTEX_INITIALIZER;
+    std::vector<CtxPropEntry> props;
     explicit ComContext(long a) : apt(a), refs(1), in_slot(true) {}
+    ~ComContext() { props.clear(); pthread_mutex_destroy(&prop_mtx); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
@@ -1166,7 +1309,7 @@ struct ComContext final : IComThreadingInfo_, IContextCallback_, IObjContext_ {
         if (apt && apt == tt_com_apartment()) orpc::sta_ready();   /* other apartments may call into it */
         if (*piid == IID_IUnknown_ctx || *piid == IID_IComThreadingInfo_) *out = static_cast<IComThreadingInfo_ *>(this);
         else if (*piid == IID_IContextCallback_) *out = static_cast<IContextCallback_ *>(this);
-        else if (*piid == IID_IObjContext_) *out = static_cast<IObjContext_ *>(this);
+        else if (*piid == IID_IObjContext_ || *piid == IID_IContext_) *out = static_cast<IObjContext_ *>(this);
         else return E_NOINTERFACE;
         AddRef();
         return S_OK;
@@ -1181,10 +1324,103 @@ struct ComContext final : IComThreadingInfo_, IContextCallback_, IObjContext_ {
     }
     void leave_slot() { in_slot = false; Release(); }
     HRESULT WINAPI ContextCallback(HRESULT (WINAPI *cb)(void *), void *param, const GUID *iid, int, tt::IUnknown *) override;
-    HRESULT WINAPI SetProperty(const GUID &, DWORD, tt::IUnknown *) override { return E_NOTIMPL; }
-    HRESULT WINAPI RemoveProperty(const GUID &) override { return E_NOTIMPL; }
-    HRESULT WINAPI GetProperty(const GUID &, DWORD *, tt::IUnknown **unk) override { if (unk) *unk = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI EnumContextProps(tt::IUnknown **out) override { if (out) *out = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI SetProperty(const GUID &rPolicyId, DWORD flags, tt::IUnknown *pUnk) override
+    {
+        const GUID *pid = tt_refiid_ptr(rPolicyId);
+        if (!pid || !tt_mem_readable(pid, sizeof(GUID))) return E_POINTER;
+        if (!pUnk || !tt_probe_com_slots(pUnk, { 0, 1, 2 })) return E_INVALIDARG;
+        GUID g{};
+        memcpy(&g, pid, sizeof(g));
+        auto *node = tt::ComBoxNode<tt::IUnknown>::retain(pUnk);
+        if (!node) return E_OUTOFMEMORY;
+        tt::ComBox<tt::IUnknown> held(node);
+        tt::ComBox<tt::IUnknown> replaced;
+        {
+            tt::ScopedLock lk(prop_mtx);
+            for (auto &e : props) {
+                if (tt_guid_eq(e.id, g)) {
+                    replaced = std::move(e.unk);
+                    e.flags = flags;
+                    e.unk = std::move(held);
+                    return S_OK;
+                }
+            }
+            if (!tt::try_vec_grow(props, props.size() + 1u)) return E_OUTOFMEMORY;
+            props.push_back({ g, flags, std::move(held) });
+        }
+        /* `replaced` (if any) drops off-lock here via ComBox destructor */
+        return S_OK;
+    }
+    HRESULT WINAPI RemoveProperty(const GUID &rPolicyId) override
+    {
+        const GUID *pid = tt_refiid_ptr(rPolicyId);
+        if (!pid || !tt_mem_readable(pid, sizeof(GUID))) return E_POINTER;
+        GUID g{};
+        memcpy(&g, pid, sizeof(g));
+        tt::ComBox<tt::IUnknown> removed;
+        bool found = false;
+        {
+            tt::ScopedLock lk(prop_mtx);
+            for (size_t i = 0; i < props.size(); i++) {
+                if (tt_guid_eq(props[i].id, g)) {
+                    removed = std::move(props[i].unk);
+                    props.erase(props.begin() + (ptrdiff_t)i);
+                    found = true;
+                    break;
+                }
+            }
+        }
+        /* `removed` releases off-lock here via ComBox destructor */
+        return found ? S_OK : E_INVALIDARG;
+    }
+    HRESULT WINAPI GetProperty(const GUID &rGuid, DWORD *pFlags, tt::IUnknown **ppUnk) override
+    {
+        if (ppUnk) {
+            if (!tt_mem_writable(ppUnk, sizeof(*ppUnk))) return E_POINTER;
+            *ppUnk = nullptr;
+        }
+        if (pFlags) {
+            if (!tt_mem_writable(pFlags, sizeof(*pFlags))) return E_POINTER;
+            *pFlags = 0;
+        }
+        const GUID *pid = tt_refiid_ptr(rGuid);
+        if (!pid || !tt_mem_readable(pid, sizeof(GUID)) || !pFlags || !ppUnk) return E_POINTER;
+        GUID g{};
+        memcpy(&g, pid, sizeof(g));
+        tt::ComBox<tt::IUnknown> found_box;
+        DWORD found_flags = 0;
+        {
+            tt::ScopedLock lk(prop_mtx);
+            for (const auto &e : props) {
+                if (tt_guid_eq(e.id, g)) {
+                    found_box = e.unk;
+                    found_flags = e.flags;
+                    break;
+                }
+            }
+        }
+        if (!found_box) return S_OK;
+        tt::IUnknown *raw = found_box.get();
+        if (!tt::com_addref_safe(raw)) return E_FAIL;
+        *pFlags = found_flags;
+        *ppUnk = raw;
+        return S_OK;
+    }
+    HRESULT WINAPI EnumContextProps(tt::IUnknown **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        std::vector<CtxPropEntry> snap;
+        {
+            tt::ScopedLock lk(prop_mtx);
+            if (!tt::try_vec_grow(snap, props.size())) return E_OUTOFMEMORY;
+            for (const auto &e : props) snap.push_back(e);
+        }
+        auto *en = new (std::nothrow) EnumContextPropsImpl(std::move(snap), 0);
+        if (!en) return E_OUTOFMEMORY;
+        *out = static_cast<IEnumContextProps_ *>(en);
+        return S_OK;
+    }
     void WINAPI Reserved1() override {}
     void WINAPI Reserved2() override {}
     void WINAPI Reserved3() override {}
@@ -2348,8 +2584,15 @@ static WINAPI LONG tt_DwmSetWindowAttribute(HWND h, DWORD a, const void *v, DWOR
     if ((a == 8 && val > 2) || (a == 33 && val > 3)) return E_INVALIDARG;
     tt_window *w = tt_window_get(h);
     if (!w && !dwm_is_desktop(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return (LONG)0x80070006; }   /* E_HANDLE */
-    /* shortcut: the cloak is reported (DWMWA_CLOAKED) but the surface stays drawn; hide it when an app relies on that */
-    if (a == 13 /* DWMWA_CLOAK */ && w) w->dwm_cloaked = val != 0;
+    if (a == 13 /* DWMWA_CLOAK */ && w) {
+        bool want = val != 0;
+        if (__atomic_exchange_n(&w->dwm_cloaked, want, __ATOMIC_ACQ_REL) != want) {
+            /* Hide/unhide Wayland surface while preserving WS_VISIBLE & w->visible state */
+            tt_wl_window *wl = __atomic_load_n(&w->wl, __ATOMIC_ACQUIRE);
+            if (wl && !w->wl_parked && !w->destroyed && w->visible)
+                tt_wl_show(wl, !want);
+        }
+    }
     if (a == 15 || a == 16 || a == 19 || a == 20 || a == 33 || a == 38) {
         bool need_gc = false;
         {
@@ -2604,27 +2847,38 @@ int64_t tt_sparse_allocated(int fd)
     if (!(tt_fd_dosattrib(fd) & 0x200) || fstat(fd, &st)) return -1;
     return data_bytes(fd, st.st_size, 0x10000, std::numeric_limits<int64_t>::max());
 }
-/* AllocationSize of the open file fd: st's blocks, but of a sparse file with holes not the single blocks without data
- * that tt_file_grow has to allocate at the end: Windows would have none there.
- * shortcut: 16 ranges are looked at (and, where FIEMAP works, the last block): in a file of more ranges such blocks
- * count, some KiB. All of 10000 ranges took 12 ms a query on tmpfs and 70 ms on btrfs. */
+/* AllocationSize of the open file fd: st's blocks, minus unwritten tail/hole blocks on sparse files
+ * without an artificial 16-range cap (loops dynamically across all FIEMAP extents or SEEK_DATA/SEEK_HOLE ranges). */
 int64_t tt_file_allocated(int fd, const struct stat *st)
 {
     const int64_t blocks = (int64_t)st->st_blocks * 512, unit = 0x1000;
     if (fd < 0 || !S_ISREG(st->st_mode) || !blocks || blocks >= st->st_size || !(tt_fd_dosattrib(fd) & 0x200 /* SPARSE_FILE */)) return blocks;
     int64_t unwritten = 0;
-    for (int64_t at : { (int64_t)0, ((int64_t)st->st_size - 1) & -unit }) {   /* one call for 16 extents, no file offset */
-        alignas(struct fiemap) char buf[sizeof(struct fiemap) + 16 * sizeof(struct fiemap_extent)] = {};
+    uint64_t at = 0;
+    const uint64_t file_end = (uint64_t)st->st_size;
+    constexpr uint32_t kBatch = 32u;
+    alignas(struct fiemap) char buf[sizeof(struct fiemap) + kBatch * sizeof(struct fiemap_extent)];
+    for (;;) {
+        memset(buf, 0, sizeof(struct fiemap));
         struct fiemap *m = (struct fiemap *)buf;
-        m->fm_start = (uint64_t)at; m->fm_length = FIEMAP_MAX_OFFSET - (uint64_t)at; m->fm_extent_count = 16;
-        if (ioctl(fd, FS_IOC_FIEMAP, m)) {   /* tmpfs: SEEK_DATA passes over such blocks */
-            int64_t n = data_bytes(fd, ((int64_t)st->st_size + unit - 1) & -unit, unit, 16);
+        m->fm_start = at;
+        m->fm_length = FIEMAP_MAX_OFFSET - at;
+        m->fm_extent_count = kBatch;
+        if (ioctl(fd, FS_IOC_FIEMAP, m)) {   /* tmpfs / non-FIEMAP: SEEK_DATA passes over unwritten blocks */
+            int64_t n = data_bytes(fd, ((int64_t)st->st_size + unit - 1) & -unit, unit, std::numeric_limits<int64_t>::max());
             return n < 0 ? blocks : std::min(n, blocks);
         }
-        const uint32_t n = std::min(m->fm_mapped_extents, 16u);
-        for (uint32_t i = 0; i < n; i++)
-            if ((m->fm_extents[i].fe_flags & FIEMAP_EXTENT_UNWRITTEN) && m->fm_extents[i].fe_length <= (uint64_t)unit) unwritten += (int64_t)m->fm_extents[i].fe_length;
-        if (n < 16 || (m->fm_extents[n - 1].fe_flags & FIEMAP_EXTENT_LAST)) break;
+        const uint32_t n = std::min(m->fm_mapped_extents, kBatch);
+        if (n == 0) break;
+        for (uint32_t i = 0; i < n; i++) {
+            if ((m->fm_extents[i].fe_flags & FIEMAP_EXTENT_UNWRITTEN) && m->fm_extents[i].fe_length <= (uint64_t)unit)
+                unwritten += (int64_t)m->fm_extents[i].fe_length;
+        }
+        const struct fiemap_extent &last = m->fm_extents[n - 1];
+        if ((last.fe_flags & FIEMAP_EXTENT_LAST) || n < kBatch) break;
+        uint64_t next_at = last.fe_logical + last.fe_length;
+        if (next_at <= at || next_at >= file_end) break;
+        at = next_at;
     }
     return std::max<int64_t>(blocks - unwritten, 0);
 }

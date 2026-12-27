@@ -782,13 +782,196 @@ static WINAPI LONG tt_LsaGetLogonSessionData(const LsaLuid *luid, SecLogonSessio
     return ST_SUCCESS_;
 }
 
+namespace {
+struct MsvInteractiveLogon {
+    ULONG MessageType;
+    LsaUnicodeString LogonDomainName;
+    LsaUnicodeString UserName;
+    LsaUnicodeString Password;
+};
+struct MsvInteractiveProfile {
+    ULONG MessageType;
+    USHORT LogonCount;
+    USHORT BadPasswordCount;
+    alignas(8) int64_t LogonTime;
+    alignas(8) int64_t LogoffTime;
+    alignas(8) int64_t KickOffTime;
+    alignas(8) int64_t PasswordLastSet;
+    alignas(8) int64_t PasswordCanChange;
+    alignas(8) int64_t PasswordMustChange;
+    LsaUnicodeString LogonScript;
+    LsaUnicodeString HomeDirectory;
+    LsaUnicodeString FullName;
+    LsaUnicodeString ProfilePath;
+    LsaUnicodeString HomeDirectoryDrive;
+    LsaUnicodeString LogonServer;
+    ULONG UserFlags;
+};
+struct QuotaLimits {
+    SIZE_T PagedPoolLimit;
+    SIZE_T NonPagedPoolLimit;
+    SIZE_T MinimumWorkingSetSize;
+    SIZE_T MaximumWorkingSetSize;
+    SIZE_T PagefileLimit;
+    alignas(8) int64_t TimeLimit;
+};
+} // namespace
+
 static WINAPI LONG tt_LsaLogonUser(HANDLE h, void *origin, int type, ULONG pkg, void *info, ULONG len, void *groups, void *src, void **prof, ULONG *plen, void *luid, HANDLE *tok, void *quotas, LONG *sub)
 {
-    (void)origin; (void)type; (void)info; (void)len; (void)groups; (void)src; (void)prof; (void)plen; (void)luid; (void)tok; (void)quotas;
+    (void)groups;
+    if (sub && tt_mem_writable(sub, sizeof *sub)) *sub = 0;
+    if (prof && tt_mem_writable(prof, sizeof *prof)) *prof = nullptr;
+    if (plen && tt_mem_writable(plen, sizeof *plen)) *plen = 0;
+    if (tok && tt_mem_writable(tok, sizeof *tok)) *tok = nullptr;
+
     if (!lsa_valid_handle(h)) return ST_INVALID_HANDLE_;
     if (!lsa_valid_pkg(pkg)) return ST_NO_SUCH_PACKAGE_;
-    if (sub && tt_mem_writable(sub, sizeof *sub)) *sub = ST_NOT_SUPPORTED_;
-    return ST_NOT_SUPPORTED_;
+    if (!origin || !info || len < sizeof(ULONG) || !src || !prof || !plen || !luid || !tok)
+        return ST_INVALID_PARAMETER_;
+    if (!tt_mem_readable(origin, sizeof(LsaAnsiString)) || !tt_mem_readable(info, len) ||
+        !tt_mem_readable(src, 16) ||
+        !tt_mem_writable(prof, sizeof *prof) || !tt_mem_writable(plen, sizeof *plen) ||
+        !tt_mem_writable(luid, sizeof(LsaLuid)) || !tt_mem_writable(tok, sizeof *tok) ||
+        (quotas && !tt_mem_writable(quotas, sizeof(QuotaLimits))) ||
+        (sub && !tt_mem_writable(sub, sizeof *sub)))
+        return ST_ACCESS_VIOLATION_;
+    if (type < 2 || type > 12) return ST_INVALID_PARAMETER_;
+
+    ULONG msg_type = 0;
+    memcpy(&msg_type, info, sizeof msg_type);
+    /* Support MsV1_0InteractiveLogon (2), MsV1_0NetworkLogon (3), MsV1_0WorkstationUnlockLogon (7), MsV1_0S4ULogon (12) */
+    if (msg_type != 2u && msg_type != 3u && msg_type != 7u && msg_type != 12u) {
+        if (sub) *sub = ST_NOT_SUPPORTED_;
+        return ST_NOT_SUPPORTED_;
+    }
+
+    auto read_ustr = [](const LsaUnicodeString &us, std::u16string &out) -> bool {
+        if (us.Length == 0) { out.clear(); return true; }
+        if ((us.Length & 1u) || us.Length > us.MaximumLength || !us.Buffer) return false;
+        if (!tt_mem_readable(us.Buffer, us.Length)) return false;
+        size_t chars = us.Length / sizeof(WCHAR);
+        if (!tt::try_str_reset_resize(out, chars)) return false;
+        memcpy(out.data(), us.Buffer, us.Length);
+        return true;
+    };
+
+    std::u16string user_w, dom_w;
+    if (msg_type == 2u || msg_type == 7u || msg_type == 3u) {
+        if (len < sizeof(MsvInteractiveLogon)) return ST_INVALID_PARAMETER_;
+        MsvInteractiveLogon ml = {};
+        memcpy(&ml, info, sizeof ml);
+        if (!read_ustr(ml.UserName, user_w) || !read_ustr(ml.LogonDomainName, dom_w))
+            return ST_INVALID_PARAMETER_;
+        if (ml.Password.Length) {
+            if ((ml.Password.Length & 1u) || ml.Password.Length > ml.Password.MaximumLength)
+                return ST_INVALID_PARAMETER_;
+            if (!ml.Password.Buffer || !tt_mem_readable(ml.Password.Buffer, ml.Password.Length))
+                return ST_ACCESS_VIOLATION_;
+        }
+        if (user_w.empty()) {
+            if (sub) *sub = (LONG)0xC000006Du; /* STATUS_LOGON_FAILURE */
+            return (LONG)0xC000006Du;
+        }
+    } else if (msg_type == 12u) {
+        struct MsvS4ULogon {
+            ULONG MessageType;
+            ULONG Flags;
+            LsaUnicodeString UserPrincipalName;
+            LsaUnicodeString DomainName;
+        };
+        if (len < sizeof(MsvS4ULogon)) return ST_INVALID_PARAMETER_;
+        MsvS4ULogon s4u = {};
+        memcpy(&s4u, info, sizeof s4u);
+        if (!read_ustr(s4u.UserPrincipalName, user_w) || !read_ustr(s4u.DomainName, dom_w))
+            return ST_INVALID_PARAMETER_;
+        if (user_w.empty()) {
+            if (sub) *sub = (LONG)0xC000006Du; /* STATUS_LOGON_FAILURE */
+            return (LONG)0xC000006Du;
+        }
+    }
+
+    /* Mint primary token via Titania's token factory (OpenProcessToken + DuplicateTokenEx) */
+    typedef BOOL (WINAPI *opt_t)(HANDLE, DWORD, HANDLE *);
+    typedef BOOL (WINAPI *dup_t)(HANDLE, DWORD, void *, int, int, HANDLE *);
+    typedef BOOL (WINAPI *close_t)(HANDLE);
+    auto pOpt = (opt_t)tt_builtin_lookup("advapi32", "OpenProcessToken");
+    auto pDup = (dup_t)tt_builtin_lookup("advapi32", "DuplicateTokenEx");
+    auto pClose = (close_t)tt_builtin_lookup("kernel32", "CloseHandle");
+    if (!pOpt || !pDup || !pClose) return ST_NOT_SUPPORTED_;
+
+    HANDLE ptok = nullptr, new_tok = nullptr;
+    if (!pOpt((HANDLE)(intptr_t)-1, 0x2u | 0x8u /* TOKEN_DUPLICATE | TOKEN_QUERY */, &ptok))
+        return (LONG)0xC0000022u; /* STATUS_ACCESS_DENIED */
+    BOOL dup_ok = pDup(ptok, 0xF01FFu /* TOKEN_ALL_ACCESS */, nullptr, 2 /* SecurityImpersonation */, 1 /* TokenPrimary */, &new_tok);
+    pClose(ptok);
+    if (!dup_ok || !new_tok) return ST_NO_MEMORY_;
+    extern void tt_token_of_user(HANDLE h);
+    tt_token_of_user(new_tok);
+
+    /* Allocate MSV1_0_INTERACTIVE_PROFILE via lsa_ret_alloc (freed by LsaFreeReturnBuffer) */
+    std::string srv_u8 = computer_name();
+    std::string fn_u8 = full_name();
+    tt::U16 wsrv(srv_u8.c_str()), wfull(fn_u8.c_str());
+    size_t lsrv = tt_wcslen(wsrv.c_str()), lfull = tt_wcslen(wfull.c_str());
+    size_t off_srv = 0, off_full = 0, off_empty = 0, total = 0;
+    if (!align8_checked(sizeof(MsvInteractiveProfile), &off_srv) ||
+        !align8_checked(off_srv + (lsrv + 1u) * sizeof(WCHAR), &off_full) ||
+        !align8_checked(off_full + (lfull + 1u) * sizeof(WCHAR), &off_empty) ||
+        !tt::checked_add(off_empty, sizeof(WCHAR), &total)) {
+        pClose(new_tok);
+        return ST_NO_MEMORY_;
+    }
+    BYTE *blk = (BYTE *)lsa_ret_alloc(total);
+    if (!blk) { pClose(new_tok); return ST_NO_MEMORY_; }
+    auto *p = (MsvInteractiveProfile *)blk;
+    p->MessageType = 2u; /* MsV1_0InteractiveProfile */
+    p->LogonCount = 1;
+    int64_t now = session_logon_filetime();
+    p->LogonTime = now;
+    p->LogoffTime = INT64_MAX;
+    p->KickOffTime = INT64_MAX;
+    p->PasswordLastSet = now;
+    p->PasswordCanChange = now;
+    p->PasswordMustChange = INT64_MAX;
+    auto set_str = [&](LsaUnicodeString &dst, size_t off, const WCHAR *s, size_t n) {
+        WCHAR *dst_p = (WCHAR *)(blk + off);
+        if (n) memcpy(dst_p, s, n * sizeof(WCHAR));
+        dst_p[n] = 0;
+        dst.Length = (USHORT)(n * sizeof(WCHAR));
+        dst.MaximumLength = (USHORT)((n + 1u) * sizeof(WCHAR));
+        dst.Buffer = dst_p;
+    };
+    auto set_emp = [&](LsaUnicodeString &dst) {
+        dst.Length = 0;
+        dst.MaximumLength = sizeof(WCHAR);
+        dst.Buffer = (WCHAR *)(blk + off_empty);
+    };
+    set_emp(p->LogonScript);
+    set_emp(p->HomeDirectory);
+    set_str(p->FullName, off_full, wfull.c_str(), lfull);
+    set_emp(p->ProfilePath);
+    set_emp(p->HomeDirectoryDrive);
+    set_str(p->LogonServer, off_srv, wsrv.c_str(), lsrv);
+
+    static uint32_t s_logon_luid = 0x1000u;
+    LsaLuid out_luid = { __atomic_add_fetch(&s_logon_luid, 1u, __ATOMIC_RELAXED), 0 };
+    memcpy(luid, &out_luid, sizeof out_luid);
+    if (quotas) {
+        QuotaLimits ql = {};
+        ql.PagedPoolLimit = 0x10000000u;
+        ql.NonPagedPoolLimit = 0x04000000u;
+        ql.MinimumWorkingSetSize = 0x100000u;
+        ql.MaximumWorkingSetSize = 0x10000000u;
+        ql.PagefileLimit = 0x40000000u;
+        ql.TimeLimit = INT64_MAX;
+        memcpy(quotas, &ql, sizeof ql);
+    }
+    *prof = blk;
+    *plen = (ULONG)total;
+    *tok = new_tok;
+    if (sub) *sub = 0;
+    return ST_SUCCESS_;
 }
 
 static WINAPI LONG tt_LsaRegisterPolicyChangeNotification(int cls, HANDLE evt)
@@ -1997,10 +2180,29 @@ static WINAPI BOOL tt_WTSConnectSessionA(ULONG logon_id, ULONG target_logon_id, 
     tt_set_last_error(ERROR_NOT_SUPPORTED);
     return FALSE;
 }
+namespace {
+pthread_mutex_t g_wts_ev_lock = PTHREAD_MUTEX_INITIALIZER;
+pthread_cond_t g_wts_ev_cv = PTHREAD_COND_INITIALIZER;
+uint64_t g_wts_ev_flush_seq = 0;
+uint64_t g_wts_ev_state_seq = 0;
+DWORD g_wts_ev_last_bits = 0;
+
+static void wts_notify_system_event(DWORD bits)
+{
+    tt::ScopedLock lk(g_wts_ev_lock);
+    g_wts_ev_last_bits = bits;
+    g_wts_ev_state_seq++;
+    pthread_cond_broadcast(&g_wts_ev_cv);
+}
+} // namespace
+
 static WINAPI BOOL tt_WTSEnableChildSessions(BOOL enable)
 {
-    tt::ScopedLock l(wts_srv_lock);
-    wts_child_sessions_enabled = enable != 0;
+    {
+        tt::ScopedLock l(wts_srv_lock);
+        wts_child_sessions_enabled = enable != 0;
+    }
+    wts_notify_system_event(0x80u /* WTS_EVENT_STATECHANGE */);
     tt_set_last_error(0);
     return TRUE;
 }
@@ -2009,9 +2211,31 @@ static WINAPI BOOL tt_WTSWaitSystemEvent(HANDLE srv, DWORD mask, DWORD *flags)
     if (!wts_is_valid_server(srv)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!flags || !tt_mem_writable(flags, sizeof *flags)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     *flags = 0;
-    if (mask == 0 || (mask & 0x80000000u /* WTS_EVENT_FLUSH */)) return TRUE;
-    tt_set_last_error(ERROR_NOT_SUPPORTED);
-    return FALSE;
+    if (mask == 0) { tt_set_last_error(0); return TRUE; }
+    if (mask & 0x80000000u /* WTS_EVENT_FLUSH */) {
+        tt::ScopedLock lk(g_wts_ev_lock);
+        g_wts_ev_flush_seq++;
+        pthread_cond_broadcast(&g_wts_ev_cv);
+        tt_set_last_error(0);
+        return TRUE;
+    }
+    DWORD result = 0;
+    {
+        tt::ScopedLock lk(g_wts_ev_lock);
+        uint64_t my_flush = g_wts_ev_flush_seq;
+        uint64_t my_state = g_wts_ev_state_seq;
+        for (;;) {
+            if (g_wts_ev_flush_seq != my_flush) { result = 0; break; }
+            if (g_wts_ev_state_seq != my_state && (g_wts_ev_last_bits & mask)) {
+                result = g_wts_ev_last_bits & mask;
+                break;
+            }
+            pthread_cond_wait(&g_wts_ev_cv, &g_wts_ev_lock);
+        }
+    }
+    *flags = result;
+    tt_set_last_error(0);
+    return TRUE;
 }
 static WINAPI BOOL tt_WTSShutdownSystem(HANDLE srv, DWORD flag)
 {
@@ -2416,12 +2640,34 @@ static WINAPI BOOL tt_WTSVirtualChannelQuery(HANDLE ch, DWORD cls, void **buf, D
     if (!buf || !bytes || !tt_mem_writable(buf, sizeof *buf) || !tt_mem_writable(bytes, sizeof *bytes)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
     }
-    tt::ScopedLock lk(g_wts_vc_lock);
-    auto it = g_wts_vchans.find((ULONG_PTR)ch);
-    if (it == g_wts_vchans.end()) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (cls > 1) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    tt_set_last_error(ERROR_NOT_SUPPORTED);
-    return FALSE;
+    std::vector<uint8_t> payload;
+    {
+        tt::ScopedLock lk(g_wts_vc_lock);
+        auto it = g_wts_vchans.find((ULONG_PTR)ch);
+        if (it == g_wts_vchans.end()) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+        if (cls == 0u /* WTSVirtualClientData */) {
+            if (!it->second.in_buf.empty()) {
+                payload = it->second.in_buf;
+            } else {
+                payload.assign(it->second.name.begin(), it->second.name.end());
+                payload.push_back(0);
+            }
+        } else if (cls == 1u /* WTSVirtualFileHandle */) {
+            HANDLE fh = ch;
+            payload.resize(sizeof(HANDLE));
+            memcpy(payload.data(), &fh, sizeof(HANDLE));
+        } else {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+    }
+    void *out = wts_alloc(payload.size(), WtsAllocKind::Generic);
+    if (!out) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    if (!payload.empty()) memcpy(out, payload.data(), payload.size());
+    *buf = out;
+    *bytes = (DWORD)payload.size();
+    tt_set_last_error(0);
+    return TRUE;
 }
 /* the primary token of the session's user: the console session's is this user's (Titania's services run as
  * the user); session 0 has no user. Windows lets only callers with SeTcbPrivilege (LocalSystem: services) have it,

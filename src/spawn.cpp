@@ -43,6 +43,7 @@
 #include "thread_times.h"
 #include "util/sa_copy.h"
 #include "util/share_hold.h"
+#include <unordered_set>
 #include "util/win_id.h"
 #include "util/wow64_out.h"
 #include "util/named_object.h"
@@ -92,7 +93,14 @@ struct tt_spawn_times { uint64_t created, main_created, main_ended, main_kernel,
 struct tt_spawn_creator { uint32_t holds_job; int32_t page_fd; };
 /* SNU-4: CreateProcess PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY / CHILD_PROCESS_POLICY carried to child's proc_mitigation[]. */
 struct tt_spawn_mitigation { uint64_t mit[2]; uint32_t child_policy, has_mit; };
-static_assert(sizeof(tt_spawn_times) == 48 && sizeof(tt_spawn_creator) == 8 && sizeof(tt_spawn_mitigation) == 24 && sizeof(tt_spawn_shared) % 8 == 0,
+/* Pre-start CONTEXT_XSTATE YMM upper halves (256 bytes: YMM0H..YMM15H; first 128 bytes used on i386). */
+struct tt_spawn_xstate { uint32_t has_ymm, pad; uint8_t ymm[256]; };
+/* Dynamic overflow slots in the spawn page for >4 nested jobs (indices 4..4+cap-1); further slots spill to a shared file. */
+struct tt_spawn_job_ext { uint32_t cap, off, pad1, pad2; };
+struct tt_job_slot { uint32_t owner, id; };
+static_assert(sizeof(tt_spawn_times) == 48 && sizeof(tt_spawn_creator) == 8 && sizeof(tt_spawn_mitigation) == 24 &&
+              sizeof(tt_spawn_xstate) == 264 && sizeof(tt_spawn_job_ext) == 16 && sizeof(tt_job_slot) == 8 &&
+              sizeof(tt_spawn_shared) % 8 == 0,
               "tt_spawn_times: one layout for both runtimes");
 tt_spawn_times *spawn_times(tt_spawn_shared *sh)
 {
@@ -106,6 +114,20 @@ tt_spawn_mitigation *spawn_mitigation(tt_spawn_shared *sh)
 {
     return sh && sh->cmdline_off >= sizeof *sh + sizeof(tt_spawn_times) + sizeof(tt_spawn_creator) + sizeof(tt_spawn_mitigation)
            ? (tt_spawn_mitigation *)(spawn_creator(sh) + 1) : nullptr;
+}
+tt_spawn_xstate *spawn_xstate(tt_spawn_shared *sh)
+{
+    constexpr size_t need = sizeof(tt_spawn_shared) + sizeof(tt_spawn_times) + sizeof(tt_spawn_creator) + sizeof(tt_spawn_mitigation) + sizeof(tt_spawn_xstate);
+    return sh && sh->cmdline_off >= need ? (tt_spawn_xstate *)(spawn_mitigation(sh) + 1) : nullptr;
+}
+tt_spawn_job_ext *spawn_job_ext(tt_spawn_shared *sh)
+{
+    constexpr size_t need = sizeof(tt_spawn_shared) + sizeof(tt_spawn_times) + sizeof(tt_spawn_creator) + sizeof(tt_spawn_mitigation) + sizeof(tt_spawn_xstate) + sizeof(tt_spawn_job_ext);
+    return sh && sh->cmdline_off >= need ? (tt_spawn_job_ext *)(spawn_xstate(sh) + 1) : nullptr;
+}
+const tt_spawn_job_ext *spawn_job_ext(const tt_spawn_shared *sh)
+{
+    return spawn_job_ext(const_cast<tt_spawn_shared *>(sh));
 }
 }
 
@@ -1461,6 +1483,14 @@ void tt_spawn_run_start_apcs(void)
     }
     tt_run_apcs();
 }
+/* Pre-start CONTEXT_XSTATE YMM upper halves (loaded right at thread_start_at so host libc/AVX2 calls
+ * during startup never clobber them). Returns nullptr if unset or host lacks AVX. */
+const uint8_t *tt_spawn_start_ymm(void)
+{
+    if (!(tt_xstate_flags() & TT_XS_AVX)) return nullptr;
+    tt_spawn_xstate *xs = spawn_xstate(tt_spawn_info);
+    return (xs && __atomic_load_n(&xs->has_ymm, __ATOMIC_ACQUIRE)) ? xs->ymm : nullptr;
+}
 /* who would have put us into the jobs has ended before that. When it was ended by its job, or the job ends with it, so do we: on
  * Windows a process is in its jobs from the start (bug: it ran on, in no job). Else nobody ends us */
 static void creator_gone(tt_spawn_shared *sh)
@@ -2767,12 +2797,22 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
     if (opt.pcon_out_fd >= 0 && !fd_at_least(opt.pcon_out_fd, fd_floor)) { abort_inh(); return ERROR_TOO_MANY_OPEN_FILES; }
 
     /* the shared page (uint32_t wire offsets in tt_spawn_shared) */
-    uint64_t hdr64 = (sizeof(tt_spawn_shared) + sizeof(tt_spawn_times) + sizeof(tt_spawn_creator) + sizeof(tt_spawn_mitigation) + 15u) & ~15ull;
+    uint64_t hdr64 = (sizeof(tt_spawn_shared) + sizeof(tt_spawn_times) + sizeof(tt_spawn_creator) + sizeof(tt_spawn_mitigation) +
+                      sizeof(tt_spawn_xstate) + sizeof(tt_spawn_job_ext) + 15u) & ~15ull;
     uint64_t inh_off64 = (hdr64 + ((uint64_t)opt.cmd.size() + 1u) * 2u + (uint64_t)opt.envb.size() * 2u + 7u) & ~7ull;
     uint32_t r2_size = opt.reserved2 && opt.reserved2_size ? opt.reserved2_size : 0;
     uint64_t size64 = inh_off64 + (uint64_t)inh.size() * sizeof(tt_inherit_entry) + (uint64_t)inh_paths.size() + 1u;
     uint64_t r2_off64 = (size64 + 7u) & ~7ull;
     if (r2_size) size64 = r2_off64 + r2_size;
+    /* Reserve generous inline overflow slots for nested jobs beyond the 4 legacy slots in tt_spawn_shared */
+    uint32_t job_ext_cap = 32u;
+    {
+        size_t est = 32u;
+        if (tt_spawn_info) est += __atomic_load_n(&tt_spawn_info->job_n, __ATOMIC_ACQUIRE);
+        if (est > job_ext_cap && est <= 4096u) job_ext_cap = (uint32_t)est;
+    }
+    uint64_t job_ext_off64 = (size64 + 7u) & ~7ull;
+    size64 = job_ext_off64 + (uint64_t)job_ext_cap * sizeof(tt_job_slot);
     /* the child's primary token (CreateProcessAsUser's / PS_ATTRIBUTE_TOKEN, or ours when it is restricted), and room for
      * its primary thread's impersonation token when it starts suspended (SetThreadToken before ResumeThread) */
     /* taken once (review 145 L4: sized and written in two steps, a token changed in between gave the child the default,
@@ -2854,6 +2894,7 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
     sh->magic = SPAWN_MAGIC; sh->size = size;
     sh->suspended = (opt.suspended ? 1u : 0u) | (opt.proc_suspended ? 2u : 0u) | (opt.job_hold ? 4u : 0u);
     sh->cmdline_off = hdr; sh->cmdline_chars = (uint32_t)opt.cmd.size();
+    if (tt_spawn_job_ext *je = spawn_job_ext(sh)) { je->cap = job_ext_cap; je->off = (uint32_t)job_ext_off64; }
     memcpy((BYTE *)sh + hdr, opt.cmd.c_str(), (opt.cmd.size() + 1) * 2);
     sh->env_off = hdr + (uint32_t)(opt.cmd.size() + 1) * 2; sh->env_chars = (uint32_t)opt.envb.size();
     memcpy((BYTE *)sh + sh->env_off, opt.envb.data(), opt.envb.size() * 2);
@@ -3723,9 +3764,24 @@ BOOL tt_rthread_context_machine(tt_object *t, void *c, uint32_t size, uint32_t m
         if (sh->ctx_machine != machine) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* not a thread of that kind */
         DWORD f;   /* ContextFlags (offset 0) stay as they are on both sides */
         memcpy(&f, c, sizeof f);
-        if (!set) { x86_context_copy((uint8_t *)c, sh->ctx, f); return TRUE; }
+        const uint32_t ymm_off = (0x2CCu + 15u) & ~15u; /* aligned tt_ymm after 716-byte WOW64_CONTEXT */
+        const bool has_ymm_buf = (f & TT_CTX_XSTATE) && size >= ymm_off + (uint32_t)sizeof(tt_ymm);
+        tt_spawn_xstate *xs = spawn_xstate(sh);
+        if (!set) {
+            x86_context_copy((uint8_t *)c, sh->ctx, f);
+            if (has_ymm_buf) {
+                tt_ymm *y = (tt_ymm *)((uint8_t *)c + ymm_off);
+                if (xs && __atomic_load_n(&xs->has_ymm, __ATOMIC_ACQUIRE)) { y->state = 4; memcpy(y->h, xs->ymm, 128); }
+                else { y->state = 0; memset(y->h, 0, sizeof y->h); }
+            }
+            return TRUE;
+        }
         x86_context_copy(sh->ctx, (const uint8_t *)c, f);   /* SetThreadContext for the start, as the native path */
         if ((f & 0x00010010u) == 0x00010010u) sanitize_x86_dr(sh->ctx);
+        if (has_ymm_buf && xs) {
+            const tt_ymm *y = (const tt_ymm *)((const uint8_t *)c + ymm_off);
+            if (y->state) { memcpy(xs->ymm, y->h, 128); __atomic_store_n(&xs->has_ymm, 1u, __ATOMIC_RELEASE); }
+        }
         __atomic_store_n(&sh->ctx_dirty, 1, __ATOMIC_RELEASE);
         if (__atomic_load_n(&sh->main_state, __ATOMIC_ACQUIRE) != TT_MAIN_READY) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
         return TRUE;
@@ -3964,19 +4020,25 @@ BOOL tt_rthread_context(tt_object *t, CONTEXT *c, bool set)
     if (rthread_gone(t)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     uint32_t st = rthread_state_wait(t);
     extern void tt_context_copy(CONTEXT *d, const CONTEXT *s, DWORD flags);
-    if (st == TT_MAIN_READY) {   /* not started: its initial context, which SetThreadContext changes for the start */
-        /* shortcut: tt_spawn_shared has no room for YMM upper halves: those set before the start are lost, the rest is set; upgrade when a program does it (CONF-A2) */
+    if (st == TT_MAIN_READY) {   /* not started: its initial context (plus YMM upper halves in tt_spawn_xstate) */
+        tt_spawn_xstate *xs = spawn_xstate(sh);
 #ifdef __x86_64__
         if (sh->ctx_machine == 0x14Cu) {
             WOW64_CONTEXT_ w32 = {};
             memcpy(&w32, sh->ctx, sizeof w32);
             if (!set) {
                 widen_wow64_to_amd64(c, w32);
+                if (ymm) {
+                    memset(ymm->h, 0, sizeof ymm->h);
+                    if (xs && __atomic_load_n(&xs->has_ymm, __ATOMIC_ACQUIRE)) { ymm->state = 4; memcpy(ymm->h, xs->ymm, 128); }
+                    else ymm->state = 0;
+                }
                 return TRUE;
             }
             narrow_amd64_to_wow64(&w32, *c);
             x86_context_copy(sh->ctx, (const uint8_t *)&w32, w32.ContextFlags);
             if (w32.ContextFlags & 0x10u) sanitize_x86_dr(sh->ctx);
+            if (ymm && ymm->state && xs) { memcpy(xs->ymm, ymm->h, 128); __atomic_store_n(&xs->has_ymm, 1u, __ATOMIC_RELEASE); }
             __atomic_store_n(&sh->ctx_dirty, 1, __ATOMIC_RELEASE);
             if (__atomic_load_n(&sh->main_state, __ATOMIC_ACQUIRE) != TT_MAIN_READY) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
             return TRUE;
@@ -3988,7 +4050,12 @@ BOOL tt_rthread_context(tt_object *t, CONTEXT *c, bool set)
         DWORD f = c->ContextFlags;
         const DWORD arch = TT_64 ? 0x00100000u : 0x00010000u;
         if (!set) {
-            if ((f & arch) == arch) tt_context_copy(c, &cur, f & ~(DWORD)0x40 /* no XSTATE part in it */);
+            if ((f & arch) == arch) tt_context_copy(c, &cur, f & ~(DWORD)0x40);
+            if (ymm) {
+                memset(ymm->h, 0, sizeof ymm->h);
+                if (xs && __atomic_load_n(&xs->has_ymm, __ATOMIC_ACQUIRE)) { ymm->state = 4; memcpy(ymm->h, xs->ymm, TT_64 ? 256u : 128u); }
+                else ymm->state = 0;
+            }
             c->ContextFlags = (f & 0x40000000u) ? ((f & ~(DWORD)0x18000000u) | 0x88000000u) : f;
             return TRUE;
         }
@@ -4000,6 +4067,7 @@ BOOL tt_rthread_context(tt_object *t, CONTEXT *c, bool set)
 #endif
         cur.ContextFlags = all;
         memcpy(sh->ctx, &cur, sizeof cur);
+        if (ymm && ymm->state && xs) { memcpy(xs->ymm, ymm->h, TT_64 ? 256u : 128u); __atomic_store_n(&xs->has_ymm, 1u, __ATOMIC_RELEASE); }
         __atomic_store_n(&sh->ctx_dirty, 1, __ATOMIC_RELEASE);
         /* it was resumed meanwhile: too late (the caller's race; on Windows the change would land somewhere else) */
         if (__atomic_load_n(&sh->main_state, __ATOMIC_ACQUIRE) != TT_MAIN_READY) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
@@ -4719,16 +4787,122 @@ static tt_object *job_import_state(uint64_t a, uint64_t b, int fd, int life)
     o->u.custom.kind = 'J';
     return o;
 }
+/* Dynamic job-chain helpers over tt_spawn_shared (slots 0..3 inline, 4..4+cap-1 in spawn_job_ext, further slots in spill file) */
+extern uint64_t tt_pidns_id(void);
+static std::string job_chain_spill_path(pid_t pid)
+{
+    if (pid <= 0) return {};
+    const char *base = tt_prefix_run_dir();
+    if (!base || !*base) return {};
+    uint64_t st = tt_proc_start(pid);
+    if (!st) return {};
+    char buf[128];
+    snprintf(buf, sizeof buf, "/procs/%u-%llx-%llx.j", (unsigned)pid, (unsigned long long)tt_pidns_id(), (unsigned long long)st);
+    return std::string(base) + buf;
+}
+static uint32_t job_chain_count(const tt_spawn_shared *sh)
+{
+    return sh ? __atomic_load_n(&sh->job_n, __ATOMIC_ACQUIRE) : 0u;
+}
+static bool job_chain_get(const tt_spawn_shared *sh, pid_t pid, uint32_t idx, uint32_t *owner_out, uint32_t *id_out)
+{
+    if (!sh) return false;
+    if (idx < 4u) {
+        *owner_out = __atomic_load_n(&sh->job_owner[idx], __ATOMIC_ACQUIRE);
+        *id_out = __atomic_load_n(&sh->job_id[idx], __ATOMIC_ACQUIRE);
+        return *owner_out != 0;
+    }
+    const tt_spawn_job_ext *je = spawn_job_ext(sh);
+    const uint32_t ext_cap = (je && je->off && (uint64_t)je->off + (uint64_t)je->cap * sizeof(tt_job_slot) <= sh->size) ? je->cap : 0u;
+    if (idx - 4u < ext_cap) {
+        const auto *slots = (const tt_job_slot *)((const uint8_t *)sh + je->off);
+        *owner_out = __atomic_load_n(&slots[idx - 4u].owner, __ATOMIC_ACQUIRE);
+        *id_out = __atomic_load_n(&slots[idx - 4u].id, __ATOMIC_ACQUIRE);
+        return *owner_out != 0;
+    }
+    std::string sp = job_chain_spill_path(pid);
+    if (sp.empty()) return false;
+    int fd = -1;
+    do { fd = open(sp.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+    if (fd < 0) return false;
+    tt_job_slot sl = {};
+    uint64_t off = (uint64_t)(idx - 4u - ext_cap) * sizeof(tt_job_slot);
+    bool ok = tt_pread_all(fd, &sl, sizeof sl, off) && sl.owner != 0;
+    close(fd);
+    if (ok) { *owner_out = sl.owner; *id_out = sl.id; }
+    return ok;
+}
+static bool job_chain_add_at(tt_spawn_shared *sh, pid_t pid, pid_t holder, uint32_t id)
+{
+    if (!sh) return false;
+    auto try_slot = [&](uint32_t *ow, uint32_t *ji, uint32_t idx) -> int {
+        uint32_t none = 0;
+        if (__atomic_compare_exchange_n(ow, &none, (uint32_t)holder, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            __atomic_store_n(ji, id, __ATOMIC_RELEASE);
+            uint32_t n = __atomic_load_n(&sh->job_n, __ATOMIC_ACQUIRE);
+            while (n <= idx && !__atomic_compare_exchange_n(&sh->job_n, &n, idx + 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+            return 1;
+        }
+        if (none == (uint32_t)holder && __atomic_load_n(ji, __ATOMIC_ACQUIRE) == id) return 1;
+        return 0;
+    };
+    for (uint32_t i = 0; i < 4u; i++) {
+        if (try_slot(&sh->job_owner[i], &sh->job_id[i], i)) return true;
+    }
+    tt_spawn_job_ext *je = spawn_job_ext(sh);
+    const uint32_t ext_cap = (je && je->off && (uint64_t)je->off + (uint64_t)je->cap * sizeof(tt_job_slot) <= sh->size) ? je->cap : 0u;
+    if (ext_cap) {
+        auto *slots = (tt_job_slot *)((uint8_t *)sh + je->off);
+        for (uint32_t i = 0; i < ext_cap; i++) {
+            if (try_slot(&slots[i].owner, &slots[i].id, 4u + i)) return true;
+        }
+    }
+    /* Spill dynamically to private per-process file beyond inline capacity (no artificial cap) */
+    std::string sp = job_chain_spill_path(pid);
+    if (sp.empty()) return false;
+    int fd = -1;
+    do { fd = open(sp.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600); } while (fd < 0 && errno == EINTR);
+    if (fd < 0) return false;
+    while (flock(fd, LOCK_EX) < 0 && errno == EINTR) {}
+    struct stat st = {};
+    bool ok = false;
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
+        uint32_t count = (uint32_t)((uint64_t)st.st_size / sizeof(tt_job_slot));
+        for (uint32_t i = 0; i < count; i++) {
+            tt_job_slot cur = {};
+            if (tt_pread_all(fd, &cur, sizeof cur, (uint64_t)i * sizeof(tt_job_slot)) &&
+                cur.owner == (uint32_t)holder && cur.id == id) {
+                ok = true;
+                break;
+            }
+        }
+        if (!ok) {
+            tt_job_slot nw = { (uint32_t)holder, id };
+            if (tt_pwrite_all(fd, &nw, sizeof nw, (uint64_t)count * sizeof(tt_job_slot))) {
+                uint32_t idx = 4u + ext_cap + count;
+                uint32_t n = __atomic_load_n(&sh->job_n, __ATOMIC_ACQUIRE);
+                while (n <= idx && !__atomic_compare_exchange_n(&sh->job_n, &n, idx + 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+                ok = true;
+            }
+        }
+    }
+    flock(fd, LOCK_UN);
+    close(fd);
+    return ok;
+}
+
 /* is it a member of jobs with KILL_ON_JOB_CLOSE, all of them ours and still open here: then none of them has ended it */
 static bool jobs_all_open(const tt_object *o)
 {
     const tt_spawn_shared *sh = o->u.process.shared;
-    const uint32_t n = sh ? std::min(__atomic_load_n(&sh->job_n, __ATOMIC_ACQUIRE), 4u) : 0;
+    const uint32_t n = job_chain_count(sh);
     bool line = false;
     if (!n) return false;
     tt::ScopedLock l(job_lock);
     for (uint32_t i = 0; i < n; i++) {
-        const job *j = sh->job_owner[i] == (uint32_t)getpid() ? job_find_locked(sh->job_id[i]) : nullptr;
+        uint32_t ow = 0, jid = 0;
+        if (!job_chain_get(sh, o->u.process.pid, i, &ow, &jid)) return false;
+        const job *j = ow == (uint32_t)getpid() ? job_find_locked(jid) : nullptr;
         if (!j || !j->obj) return false;
     }
     for (const job *j : all_jobs) for (const job::line &x : j->lines) line = line || x.o == o;
@@ -5169,7 +5343,8 @@ NTSTATUS job_plan_assign_locked(job *j, uint32_t cur, std::vector<job *> &attach
     std::vector<job *> chain;
     uint32_t p = j->parent_id;
     bool matched = (p == cur);
-    for (int depth = 0; !matched && p && depth < 64; depth++) {
+    std::unordered_set<uint32_t> seen_parents;
+    while (!matched && p && seen_parents.insert(p).second) {
         job *pj = job_find_locked(p);
         if (!pj) { if (!cur) matched = true; break; }
         chain.push_back(pj);
@@ -5187,30 +5362,23 @@ NTSTATUS job_plan_assign_locked(job *j, uint32_t cur, std::vector<job *> &attach
 /* the job's identity across processes: (the process that holds it, its id there) */
 pid_t job_holder(const job *j) { return j->owner && !j->owner_dead ? j->owner : getpid(); }
 uint32_t job_hid(const job *j) { return j->owner && !j->owner_dead ? j->owner_id : j->id; }
-bool job_chain_has(const tt_spawn_shared *sh, const job *j)
+bool job_chain_has(const tt_spawn_shared *sh, const job *j, pid_t pid = 0)
 {
-    uint32_t n = sh ? __atomic_load_n(&sh->job_n, __ATOMIC_ACQUIRE) : 0;
-    for (uint32_t i = 0; i < n && i < 4; i++) if (sh->job_owner[i] == (uint32_t)job_holder(j) && sh->job_id[i] == job_hid(j)) return true;
-    return false;
-}
-/* the process of this page is in the job: its own CreateProcess asks the job's holder (HB_JOB). Its creator writes the page, and the
- * process itself (job_assign): a place is taken by its job_owner. false: no place
- * shortcut: 4 nested jobs per process; a fifth one's holder is not told about the process's children */
-bool job_chain_add(tt_spawn_shared *sh, pid_t holder, uint32_t id)
-{
-    for (uint32_t i = 0; sh && i < 4; i++) {
-        uint32_t none = 0, n = 0;
-        if (__atomic_compare_exchange_n(&sh->job_owner[i], &none, (uint32_t)holder, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-            __atomic_store_n(&sh->job_id[i], id, __ATOMIC_RELEASE);
-            while (n <= i && !__atomic_compare_exchange_n(&sh->job_n, &n, i + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { }
-            return true;
-        }
-        if (none == (uint32_t)holder && __atomic_load_n(&sh->job_id[i], __ATOMIC_ACQUIRE) == id) return true;
+    uint32_t n = job_chain_count(sh);
+    const uint32_t want_ow = (uint32_t)job_holder(j), want_id = job_hid(j);
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t ow = 0, jid = 0;
+        if (job_chain_get(sh, pid ? pid : getpid(), i, &ow, &jid) && ow == want_ow && jid == want_id) return true;
     }
     return false;
 }
+/* Record that the process owning `sh` is in (holder, id) — unlimited nesting depth. */
+bool job_chain_add(tt_spawn_shared *sh, pid_t holder, uint32_t id, pid_t pid = 0)
+{
+    return job_chain_add_at(sh, pid ? pid : getpid(), holder, id);
+}
 /* attach child process object `o` to job `j` (job_lock held); far: holder already posted NEW_PROCESS */
-void job_attach_locked(job *j, tt_object *o, bool far = false)
+void job_attach_locked(job *j, tt_object *o, bool far = false, bool record_chain = true)
 {
     bool already = (o->u.process.job_id == j->id);
     if (!already && o->u.process.job_id != 0) for (pid_t mp : j->member_pids) if (mp == o->u.process.pid) { already = true; break; }
@@ -5220,7 +5388,7 @@ void job_attach_locked(job *j, tt_object *o, bool far = false)
     j->member_pids.push_back(o->u.process.pid);
     j->total++;
     if (!far) job_post(j, JOB_MSG_NEW_PROCESS, (ULONG_PTR)o->u.process.pid);
-    job_chain_add(o->u.process.shared, job_holder(j), job_hid(j));
+    if (record_chain) job_chain_add(o->u.process.shared, job_holder(j), job_hid(j), o->u.process.pid);
     tt_obj_lock(o);   /* the monitor sets reaping/exited under the object lock, then reports to the jobs */
     bool gone = o->u.process.exited || o->u.process.reaping;
     if (!gone) j->procs.push_back(o);
@@ -5275,7 +5443,7 @@ void self_in_job(void)
 #endif
 }
 uint32_t self_held;   /* the last job of another process that we put ourselves into, its id here (job_lock) */
-uint32_t held_jobs(void) { return tt_spawn_info ? std::min(__atomic_load_n(&tt_spawn_info->job_n, __ATOMIC_ACQUIRE), 4u) : 0; }   /* the jobs in our page */
+uint32_t held_jobs(void) { return job_chain_count(tt_spawn_info); }   /* all nested jobs in our chain (no 4-job cap) */
 uint32_t held_outside_locked(void) { return self_jobs.empty() ? 0 : std::min(self_jobs.back()->held_below, held_jobs()); }
 /* (job_lock) this process into the job. far: its holder has put us in already */
 NTSTATUS job_put_self_locked(job *j, bool far = false)
@@ -5384,7 +5552,7 @@ NTSTATUS job_contains(HANDLE ph, HANDLE jh)
         in = j ? j->has_self || job_chain_has(own, j) : self_in_any_job() || (own && __atomic_load_n(&own->job_n, __ATOMIC_ACQUIRE));
     else if (!j) in = p->u.process.job_id != 0 || (p->u.process.shared && __atomic_load_n(&p->u.process.shared->job_n, __ATOMIC_ACQUIRE));   /* also once it has ended */
     else {
-        in = p->u.process.job_id == j->id || job_chain_has(p->u.process.shared, j);
+        in = p->u.process.job_id == j->id || job_chain_has(p->u.process.shared, j, p->u.process.pid);
         if (!in && p->u.process.job_id != 0) for (pid_t mp : j->member_pids) if (mp == p->u.process.pid) { in = true; break; }
     }
     return in ? J_PROCESS_IN_JOB : J_PROCESS_NOT_IN_JOB;
@@ -5610,14 +5778,27 @@ NTSTATUS job_set(HANDLE jh, ULONG cls, const void *info, ULONG len)
         return J_SUCCESS;   /* the other limits (network, notifications) are accepted, not enforced */
     }
 }
-void job_facts_locked(job *j, ULONG cls, uint32_t from, job_facts *f)
+constexpr uint32_t JOB_FACTS_PIDS_MEMFD = 0x80000000u;
+
+void job_facts_locked(job *j, ULONG cls, uint32_t from, job_facts *f, std::vector<ULONG_PTR> *all_pids_out = nullptr)
 {
     *f = { 1, j->limit_flags, j->active_process_limit, j->ui, j->end_of_job_action, j->priority_class, j->sched_class, { j->cpu_flags, j->cpu_rate },
            j->total, (uint32_t)j->procs.size() + j->has_self, 0, 0, {}, { j->proc_mem, j->job_mem }, { j->ws[0], j->ws[1] }, j->proc_time, j->job_time, {}, {}, 0 };
     if (cls == 3) {
-        const auto pid = [&](DWORD id) { if (f->pids_all++ >= from && f->pids_n < std::size(f->pids)) f->pids[f->pids_n++] = tt_win_id(id); };
-        if (j->has_self) pid((DWORD)getpid());
-        for (const tt_object *o : j->procs) pid((DWORD)o->u.process.pid);
+        if (all_pids_out) {
+            all_pids_out->clear();
+            const size_t need = j->procs.size() + (j->has_self ? 1u : 0u);
+            if (tt::try_vec_grow(*all_pids_out, need)) {
+                if (j->has_self) all_pids_out->push_back(tt_win_id((DWORD)getpid()));
+                for (const tt_object *o : j->procs) all_pids_out->push_back(tt_win_id((DWORD)o->u.process.pid));
+            }
+            f->pids_all = (uint32_t)all_pids_out->size();
+            f->pids_n = 0;
+        } else {
+            const auto pid = [&](DWORD id) { if (f->pids_all++ >= from && f->pids_n < std::size(f->pids)) f->pids[f->pids_n++] = tt_win_id(id); };
+            if (j->has_self) pid((DWORD)getpid());
+            for (const tt_object *o : j->procs) pid((DWORD)o->u.process.pid);
+        }
     }
     if (cls == 1 || cls == 8 || cls == 9) {   /* (only who asks for them pays for them) */
         const job_usage u = job_used_locked(j);
@@ -5629,26 +5810,52 @@ void job_facts_locked(job *j, ULONG cls, uint32_t from, job_facts *f)
 /* j NULL: the innermost job of this process (Windows 11 26100, q1440.taskjob.*), which another process may hold */
 void job_facts_of(job *j, ULONG cls, job_facts *f, std::vector<ULONG_PTR> &pids)
 {
-    const auto whole = [&](auto &&part) {
-        if (!part(0u, f)) { *f = {}; return false; }   /* in no job, or its holder is gone */
-        pids.assign(f->pids, f->pids + f->pids_n);
-        for (job_facts more; pids.size() < f->pids_all && part((uint32_t)pids.size(), &more) && more.pids_n;) pids.insert(pids.end(), more.pids, more.pids + more.pids_n);
+    const auto whole_remote = [&](auto &&part) {
+        int mfd = -1;
+        if (!part(0u, f, &mfd)) { if (mfd >= 0) close(mfd); *f = {}; return false; }
+        if (mfd >= 0 && (f->pids_n & JOB_FACTS_PIDS_MEMFD)) {
+            pids.clear();
+            size_t cnt = f->pids_all, bytes = 0;
+            if (cnt && tt::checked_mul(cnt, sizeof(uint32_t), &bytes) && tt::try_vec_grow(pids, cnt)) {
+                std::vector<uint32_t> raw;
+                if (tt::try_vec_grow(raw, cnt)) {
+                    raw.resize(cnt);
+                    if (tt_pread_all(mfd, raw.data(), bytes, 0)) {
+                        for (uint32_t p : raw) pids.push_back((ULONG_PTR)p);
+                    }
+                }
+            }
+            close(mfd);
+            return true;
+        }
+        if (mfd >= 0) close(mfd);
+        const uint32_t n0 = std::min<uint32_t>(f->pids_n & ~JOB_FACTS_PIDS_MEMFD, (uint32_t)std::size(f->pids));
+        pids.assign(f->pids, f->pids + n0);
+        for (job_facts more; pids.size() < f->pids_all;) {
+            int dummy = -1;
+            if (!part((uint32_t)pids.size(), &more, &dummy)) { if (dummy >= 0) close(dummy); break; }
+            if (dummy >= 0) close(dummy);
+            uint32_t mn = std::min<uint32_t>(more.pids_n & ~JOB_FACTS_PIDS_MEMFD, (uint32_t)std::size(more.pids));
+            if (!mn) break;
+            if (!tt::try_vec_grow(pids, pids.size() + mn)) break;
+            pids.insert(pids.end(), more.pids, more.pids + mn);
+        }
         return true;
     };
-    /* shortcut: more than 160 members come in several answers, and one that ends in between can hide another; one snapshot when that matters */
-    if (j && whole([&](uint32_t from, job_facts *o) { return job_ask(j, JOB_FACTS, cls | from << 8, nullptr, o, sizeof *o); })) return;
+    if (j && whole_remote([&](uint32_t from, job_facts *o, int *mfd) { return job_ask(j, JOB_FACTS, cls | from << 8, nullptr, o, sizeof *o, mfd); })) return;
     const uint32_t n = held_jobs();
     {
         tt::ScopedLock l(job_lock);
         if (!j && !self_jobs.empty() && held_outside_locked() == n) j = self_jobs.back();
-        if (j) { whole([&](uint32_t from, job_facts *o) { job_facts_locked(j, cls, from, o); return true; }); return; }
+        if (j) { job_facts_locked(j, cls, 0, f, &pids); return; }
     }
     const tt_spawn_shared *sh = tt_spawn_info;
-    if (n && whole([&](uint32_t from, job_facts *o) { return tt_hbroker_job_ask((pid_t)sh->job_owner[n - 1], sh->job_id[n - 1], JOB_FACTS, cls | from << 8, -1, o, sizeof *o); })) return;
-    if (n) {
+    uint32_t top_ow = 0, top_id = 0;
+    if (n && job_chain_get(sh, getpid(), n - 1u, &top_ow, &top_id)) {
+        if (whole_remote([&](uint32_t from, job_facts *o, int *mfd) { return tt_hbroker_job_ask((pid_t)top_ow, top_id, JOB_FACTS, cls | from << 8, -1, o, sizeof *o, nullptr, mfd); })) return;
         tt::ScopedLock l(job_lock);
-        if (job *c = job_self_copy_locked((pid_t)sh->job_owner[n - 1], sh->job_id[n - 1]))
-            whole([&](uint32_t from, job_facts *o) { job_facts_locked(c, cls, from, o); return true; });
+        if (job *c = job_self_copy_locked((pid_t)top_ow, top_id))
+            job_facts_locked(c, cls, 0, f, &pids);
     }
 }
 NTSTATUS job_query(HANDLE jh, ULONG cls, void *info, ULONG len, ULONG *ret, bool probe_ret = true)
@@ -5970,10 +6177,11 @@ DWORD tt_job_serve(uint32_t id, uint32_t flags, pid_t child, pid_t sender, uint3
  * h_owner/h_id (optional): effective holder identity for child's tt_spawn_shared */
 static bool held_job_ask(const tt_spawn_shared *sh, uint32_t i, pid_t child, uint32_t flags, uint32_t *out, int *life = nullptr, uint32_t *h_owner = nullptr, uint32_t *h_id = nullptr)
 {
-    const pid_t owner = (pid_t)sh->job_owner[i];
-    const uint32_t owner_id = sh->job_id[i];
+    uint32_t ow = 0, owner_id = 0;
+    if (!job_chain_get(sh, getpid(), i, &ow, &owner_id)) return false;
+    const pid_t owner = (pid_t)ow;
     if (!tt_hbroker_job(owner, owner_id, child, flags, out, life)) {
-        if (h_owner) *h_owner = sh->job_owner[i];
+        if (h_owner) *h_owner = ow;
         if (h_id) *h_id = owner_id;
         return true;
     }
@@ -6008,8 +6216,7 @@ static NTSTATUS spawn_validate_jobs(const tt::TryBuf &job_list, bool breakaway, 
         /* innermost job held by another process: ask it before the child exists, as Windows refuses before creating it
          * (held_jobs_assign asks again after the spawn; a holder that does not answer is decided there) */
         const tt_spawn_shared *sh = tt_spawn_info;
-        uint32_t n = sh ? __atomic_load_n(&sh->job_n, __ATOMIC_ACQUIRE) : 0;
-        if (n > 4) n = 4;
+        uint32_t n = job_chain_count(sh);
         while (!local && n && !held_job_applies(sh, n - 1, parent)) n--;
         uint32_t out = JOB_OUT;
         if (!local && n && held_job_ask(sh, n - 1, 0, 1 | 2 | 4 | 8, &out) && out == JOB_DENIED)
@@ -6074,7 +6281,7 @@ static bool spawn_has_jobs(const tt::TryBuf &job_list, bool breakaway, DWORD par
     job_ends_wait();   /* (one may be closed right now, and we end) */
     /* one that breaks away from all of them does not wait: it lives on when its creator is ended with its job meanwhile */
     const tt_spawn_shared *sh = tt_spawn_info;
-    for (uint32_t i = sh ? std::min(__atomic_load_n(&sh->job_n, __ATOMIC_ACQUIRE), 4u) : 0; i-- > 0;) {
+    for (uint32_t i = job_chain_count(sh); i-- > 0;) {
         if (!held_job_applies(sh, i, parent)) continue;
         uint32_t out = JOB_OUT;
         if (!held_job_ask(sh, i, 0, fl, &out) || out != JOB_OUT) return true;
@@ -6110,7 +6317,7 @@ static NTSTATUS spawn_assign_jobs(HANDLE hproc, const tt::TryBuf &job_list, bool
             }
         for (size_t idx = keep; idx-- > 0;) {
             in.push_back({ (uint32_t)job_holder(self_jobs[idx]), job_hid(self_jobs[idx]) });
-            job_attach_locked(self_jobs[idx], o);
+            job_attach_locked(self_jobs[idx], o, false, false);
             job_lifelines_locked(self_jobs[idx], lines);
         }
         if (keep > 0) o->u.process.job_id = self_jobs[keep - 1]->id;
@@ -6121,9 +6328,10 @@ static NTSTATUS spawn_assign_jobs(HANDLE hproc, const tt::TryBuf &job_list, bool
         if (NTSTATUS st = held_jobs_assign(proc_ref.get(), breakaway, skipping, innermost, parent, 0, outside, in)) return st;
         if (tt_spawn_shared *sh = proc_ref->u.process.shared) {   /* outer -> inner; it does not run yet */
             tt::ScopedLock l(job_lock);
-            uint32_t n = 0;
-            for (size_t i = in.size(); i-- > 0 && n < 4; n++) { sh->job_owner[n] = in[i].first; sh->job_id[n] = in[i].second; }
-            __atomic_store_n(&sh->job_n, n, __ATOMIC_RELEASE);
+            const pid_t cpid = proc_ref->u.process.pid;
+            for (size_t i = in.size(); i-- > 0;) {
+                job_chain_add_at(sh, cpid, (pid_t)in[i].first, in[i].second);
+            }
         }
     }
     const HANDLE *jptr = (const HANDLE *)job_list.data();
@@ -6195,7 +6403,40 @@ bool tt_job_ask_serve(uint32_t id, uint32_t op, uint32_t arg, pid_t sender, int 
     std::vector<job_send> lines;
     if (op == JOB_FACTS) {
         job_facts f;
-        { tt::ScopedLock l(job_lock); job_facts_locked(j, arg & 0xFFu, arg >> 8, &f); }
+        const ULONG cls = arg & 0xFFu;
+        const uint32_t from = arg >> 8;
+        std::vector<ULONG_PTR> snap_pids;
+        {
+            tt::ScopedLock l(job_lock);
+            if (cls == 3 && from == 0 && life && *life < 0) job_facts_locked(j, cls, 0, &f, &snap_pids);
+            else job_facts_locked(j, cls, from, &f);
+        }
+        if (cls == 3 && from == 0 && life && *life < 0) {
+            if (snap_pids.size() <= std::size(f.pids)) {
+                f.pids_all = (uint32_t)snap_pids.size();
+                f.pids_n = (uint32_t)snap_pids.size();
+                for (size_t k = 0; k < snap_pids.size(); k++) f.pids[k] = (uint32_t)snap_pids[k];
+            } else {
+                int mfd = memfd_create("titania-job-pids", MFD_CLOEXEC);
+                std::vector<uint32_t> raw;
+                size_t bytes = 0;
+                bool ok = mfd >= 0 && tt::checked_mul(snap_pids.size(), sizeof(uint32_t), &bytes) && tt::try_vec_grow(raw, snap_pids.size());
+                if (ok) {
+                    for (ULONG_PTR p : snap_pids) raw.push_back((uint32_t)p);
+                    ok = tt_fd_fill(mfd, bytes) && tt_pwrite_all(mfd, raw.data(), bytes, 0);
+                }
+                if (ok) {
+                    f.pids_all = (uint32_t)snap_pids.size();
+                    f.pids_n = JOB_FACTS_PIDS_MEMFD;
+                    *life = mfd;
+                } else {
+                    if (mfd >= 0) close(mfd);
+                    f.pids_all = (uint32_t)snap_pids.size();
+                    f.pids_n = (uint32_t)std::size(f.pids);
+                    for (size_t k = 0; k < std::size(f.pids); k++) f.pids[k] = (uint32_t)snap_pids[k];
+                }
+            }
+        }
         memcpy(io, &f, sizeof f);
     } else if (op == JOB_SET) {
         job_facts v;

@@ -3680,6 +3680,8 @@ static void *win_main_thread(void *p)
     int (WINAPI *entry)(void *) = ((int (WINAPI *)(void*))main_ep);
     void *entry_arg = tt_peb;
     if (ctx_set) {   /* the parent or the debugger changed the initial context */
+        extern const uint8_t *tt_spawn_start_ymm(void);
+        const uint8_t *ymmh = tt_spawn_start_ymm();
         const CONTEXT *ic = &start_ctx;
 #ifdef __x86_64__
         bool moved = ic->Rip != (DWORD64)(uintptr_t)rtl_user_thread_start_addr() || ic->Rsp != init_sp;
@@ -3691,7 +3693,7 @@ static void *win_main_thread(void *p)
         if (moved) {
             /* a return on the stack it was given ends the thread (Windows has no return address there) */
             if ((uintptr_t)ic->TT_CTX_SP == init_sp) *(void **)init_sp = (void *)tt_thread_start_ret;
-            thread_start_at(ic);
+            thread_start_at(ic, ymmh);
         } else {
             alignas(16) CONTEXT sc = *ic;
 #ifdef __x86_64__
@@ -3706,7 +3708,7 @@ static void *win_main_thread(void *p)
             sc.Eip = (DWORD)(uintptr_t)entry;
             sc.Esp = (DWORD)sp;
 #endif
-            thread_start_at(&sc);
+            thread_start_at(&sc, ymmh);
         }
     }
 #ifdef __x86_64__

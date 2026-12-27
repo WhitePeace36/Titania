@@ -17819,3 +17819,13 @@ src/dbgeng.cpp                       ^test_stubs_p1_w7_1440\b
 src/reg_exe.cpp                      ^test_stubs_p1_w7_1440\b
 src/coremessaging.cpp                ^test_stubs_p1_w7_1440\b
 tests/test_stubs_p1_w7_1440.c        ^test_stubs_p1_w7_1440\b
+src/wevtapi.cpp                      ^test_stubs_p1_w6_1440\b
+src/wldap32.cpp                      ^test_stubs_p1_w6_1440\b
+src/cfgmgr32_ext.cpp                 ^test_stubs_p1_w6_1440\b
+src/session.cpp                      ^test_stubs_p1_w6_1440\b
+src/misc.cpp                         ^test_stubs_p1_w6_1440\b
+src/spawn.cpp                        ^test_stubs_p1_w6_1440\b
+src/process.cpp                      ^test_stubs_p1_w6_1440\b
+src/wayland_popup.cpp                ^test_stubs_p1_w6_1440\b
+src/proclist.cpp                     ^test_stubs_p1_w6_1440\b
+tests/test_stubs_p1_w6_1440.c        ^test_stubs_p1_w6_1440\b

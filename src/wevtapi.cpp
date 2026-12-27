@@ -15,6 +15,7 @@
 #include "util/guest_copy.h"
 #include "util/guid.h"
 #include "util/peek_len.h"
+#include "util/stack_room.h"
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include "com.h"
@@ -839,12 +840,11 @@ bool validate_xml_query(const std::u16string &q)
 }
 
 /* an XPath event query outside a QueryList: [/[/]] then "*" or a name (Event, System, ...), predicates with balanced
- * brackets, parentheses and quotes; anything else is ERROR_EVT_INVALID_QUERY (Windows 26100: "!!bad", oracle
- * p13.scm.evt.query_bad_xpath). An empty query is every event. shortcut: a syntax check only, the query
- * is not evaluated; upgrade when events are filtered */
+ * brackets, parentheses and quotes; anything else is ERROR_EVT_INVALID_QUERY (Windows 26100: S138-RP-06, S139-RP-15:
+ * non-NULL empty/whitespace query fails with ERROR_EVT_INVALID_QUERY 15001; NULL or "*" matches all events). */
 bool xpath_query_ok(const std::u16string &t)
 {
-    if (t.empty()) return true;
+    if (t.empty()) return false;
     size_t i = 0;
     while (i < t.size() && i < 2 && t[i] == u'/') i++;
     auto alpha = [](char16_t c) { return (c >= u'a' && c <= u'z') || (c >= u'A' && c <= u'Z') || c == u'_'; };
@@ -1716,6 +1716,7 @@ struct EvtEventData {
     std::u16string channel;
     std::u16string computer;
     uint8_t version = 0;
+    std::vector<std::pair<std::u16string, std::u16string>> event_data;
     std::u16string xml;
 };
 
@@ -1769,13 +1770,28 @@ bool build_event_xml(const EvtEventData &ev, std::u16string &xml)
     static constexpr char16_t kTimeEnd[] = u"'/>";
     static constexpr char16_t kChanBeg[] = u"<Channel>";
     static constexpr char16_t kChanEnd[] = u"</Channel><Computer>";
-    static constexpr char16_t kTail[] = u"</Computer></System><EventData/></Event>";
+    static constexpr char16_t kEndSys[] = u"</Computer></System>";
+    static constexpr char16_t kEmptyData[] = u"<EventData/></Event>";
+    static constexpr char16_t kDataOpen[] = u"<EventData>";
+    static constexpr char16_t kDataClose[] = u"</EventData></Event>";
+
+    size_t ed_len = ev.event_data.empty() ? (sizeof(kEmptyData) / 2 - 1) : ((sizeof(kDataOpen) / 2 - 1) + (sizeof(kDataClose) / 2 - 1));
+    for (const auto &kv : ev.event_data) {
+        size_t ln = 0, lv = 0;
+        if (!xml_escaped_len_u16(kv.first, &ln) || !xml_escaped_len_u16(kv.second, &lv)) return false;
+        size_t item = kv.first.empty() ? 13u /* <Data></Data> */ : 21u /* <Data Name=''></Data> */;
+        if (!tt::checked_add(ed_len, item, &ed_len) ||
+            !tt::checked_add(ed_len, ln, &ed_len) ||
+            !tt::checked_add(ed_len, lv, &ed_len))
+            return false;
+    }
 
     size_t total = (sizeof(kHead) / 2 - 1) + (sizeof(kProvEnd) / 2 - 1) +
                    (sizeof(kTimeBeg) / 2 - 1) + (sizeof(kTimeEnd) / 2 - 1) +
                    (sizeof(kChanBeg) / 2 - 1) + (sizeof(kChanEnd) / 2 - 1) +
-                   (sizeof(kTail) / 2 - 1) + (size_t)n_eid + (size_t)n_mid + ts.size() + (size_t)n_exec;
-    if (!tt::checked_add(total, l_prov, &total) ||
+                   (sizeof(kEndSys) / 2 - 1) + (size_t)n_eid + (size_t)n_mid + ts.size() + (size_t)n_exec;
+    if (!tt::checked_add(total, ed_len, &total) ||
+        !tt::checked_add(total, l_prov, &total) ||
         !tt::checked_add(total, l_chan, &total) ||
         !tt::checked_add(total, l_comp, &total) ||
         !tt::try_str_reserve(xml, total))
@@ -1797,8 +1813,838 @@ bool build_event_xml(const EvtEventData &ev, std::u16string &xml)
     append_xml_escaped_u16(xml, ev.channel);
     xml += kChanEnd;
     append_xml_escaped_u16(xml, ev.computer);
-    xml += kTail;
+    xml += kEndSys;
+    if (ev.event_data.empty()) {
+        xml += kEmptyData;
+    } else {
+        xml += kDataOpen;
+        for (const auto &kv : ev.event_data) {
+            if (kv.first.empty()) {
+                xml += u"<Data>";
+            } else {
+                xml += u"<Data Name='";
+                append_xml_escaped_u16(xml, kv.first);
+                xml += u"'>";
+            }
+            append_xml_escaped_u16(xml, kv.second);
+            xml += u"</Data>";
+        }
+        xml += kDataClose;
+    }
     return true;
+}
+
+/* ------------------------------------------------------------------ XML parsing & XPath predicate evaluator */
+
+bool parse_u64_u16(const std::u16string &s, uint64_t *out)
+{
+    std::u16string t = trim_u16(s);
+    if (t.empty()) return false;
+    int base = 10;
+    size_t i = 0;
+    if (t.size() > 2 && t[0] == u'0' && (t[1] == u'x' || t[1] == u'X')) { base = 16; i = 2; }
+    if (i >= t.size()) return false;
+    uint64_t v = 0;
+    for (; i < t.size(); i++) {
+        char16_t c = t[i];
+        uint64_t d = 0;
+        if (c >= u'0' && c <= u'9') d = (uint64_t)(c - u'0');
+        else if (base == 16 && c >= u'a' && c <= u'f') d = (uint64_t)(c - u'a' + 10);
+        else if (base == 16 && c >= u'A' && c <= u'F') d = (uint64_t)(c - u'A' + 10);
+        else return false;
+        if (v > (UINT64_MAX - d) / (uint64_t)base) return false;
+        v = v * (uint64_t)base + d;
+    }
+    *out = v;
+    return true;
+}
+
+bool parse_iso8601_ft(const std::u16string &s, uint64_t *out)
+{
+    std::u16string t = trim_u16(s);
+    if (t.size() < 19) return false;
+    auto rd = [&](size_t pos, size_t len, int *dst) -> bool {
+        if (pos + len > t.size()) return false;
+        int v = 0;
+        for (size_t k = 0; k < len; k++) {
+            char16_t c = t[pos + k];
+            if (c < u'0' || c > u'9') return false;
+            v = v * 10 + (int)(c - u'0');
+        }
+        *dst = v;
+        return true;
+    };
+    int Y = 0, M = 0, D = 0, h = 0, m = 0, sec = 0;
+    if (!rd(0, 4, &Y) || t[4] != u'-' || !rd(5, 2, &M) || t[7] != u'-' || !rd(8, 2, &D) ||
+        (t[10] != u'T' && t[10] != u't' && t[10] != u' ') ||
+        !rd(11, 2, &h) || t[13] != u':' || !rd(14, 2, &m) || t[16] != u':' || !rd(17, 2, &sec))
+        return false;
+    if (M < 1 || M > 12 || D < 1 || D > 31 || h > 23 || m > 59 || sec > 59) return false;
+    uint32_t frac = 0;
+    size_t pos = 19;
+    if (pos < t.size() && t[pos] == u'.') {
+        pos++;
+        uint32_t scale = 1000000u;
+        while (pos < t.size() && t[pos] >= u'0' && t[pos] <= u'9') {
+            if (scale) { frac += (uint32_t)(t[pos] - u'0') * scale; scale /= 10u; }
+            pos++;
+        }
+    }
+    int64_t days = tt_days_from_civil(Y, (unsigned)M, (unsigned)D);
+    int64_t unix_sec = days * 86400LL + (int64_t)h * 3600LL + (int64_t)m * 60LL + (int64_t)sec;
+    if (unix_sec < -11644473600LL) return false;
+    uint64_t ft = (uint64_t)(unix_sec + 11644473600LL) * TT_FT_TICKS_PER_SEC + frac;
+    *out = ft;
+    return true;
+}
+
+std::u16string xml_unescape_u16(const std::u16string &s)
+{
+    if (s.find(u'&') == std::u16string::npos) return s;
+    std::u16string out;
+    if (!tt::try_str_reserve(out, s.size())) return s;
+    for (size_t i = 0; i < s.size();) {
+        if (s[i] == u'&') {
+            size_t semi = s.find(u';', i + 1);
+            if (semi != std::u16string::npos && semi - i <= 12) {
+                std::u16string ent = s.substr(i + 1, semi - i - 1);
+                if (ent == u"lt") { out.push_back(u'<'); i = semi + 1; continue; }
+                if (ent == u"gt") { out.push_back(u'>'); i = semi + 1; continue; }
+                if (ent == u"amp") { out.push_back(u'&'); i = semi + 1; continue; }
+                if (ent == u"apos") { out.push_back(u'\''); i = semi + 1; continue; }
+                if (ent == u"quot") { out.push_back(u'"'); i = semi + 1; continue; }
+                if (ent.size() >= 2 && ent[0] == u'#') {
+                    bool hex = (ent[1] == u'x' || ent[1] == u'X');
+                    size_t k = hex ? 2 : 1;
+                    uint32_t cp = 0;
+                    bool ok = (k < ent.size());
+                    for (; k < ent.size() && ok; k++) {
+                        char16_t c = ent[k];
+                        uint32_t d = 0;
+                        if (c >= u'0' && c <= u'9') d = (uint32_t)(c - u'0');
+                        else if (hex && c >= u'a' && c <= u'f') d = (uint32_t)(c - u'a' + 10);
+                        else if (hex && c >= u'A' && c <= u'F') d = (uint32_t)(c - u'A' + 10);
+                        else { ok = false; break; }
+                        cp = cp * (hex ? 16u : 10u) + d;
+                        if (cp > 0x10FFFFu) { ok = false; break; }
+                    }
+                    if (ok && cp > 0) {
+                        if (cp <= 0xFFFFu) out.push_back((char16_t)cp);
+                        else {
+                            cp -= 0x10000u;
+                            out.push_back((char16_t)(0xD800u | (cp >> 10)));
+                            out.push_back((char16_t)(0xDC00u | (cp & 0x3FFu)));
+                        }
+                        i = semi + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push_back(s[i++]);
+    }
+    return out;
+}
+
+bool parse_event_xml_record(const std::u16string &xml, EvtEventData &ev)
+{
+    ev = EvtEventData{};
+    ev.xml = xml;
+    size_t pos = 0;
+    auto next_tag = [&](std::u16string &tag, std::u16string &name, bool &closing, bool &self_close, size_t &after) -> bool {
+        size_t lt = xml.find(u'<', pos);
+        if (lt == std::u16string::npos) return false;
+        size_t gt = lt + 1;
+        char16_t q = 0;
+        while (gt < xml.size()) {
+            if (q) { if (xml[gt] == q) q = 0; }
+            else if (xml[gt] == u'\'' || xml[gt] == u'"') q = xml[gt];
+            else if (xml[gt] == u'>') break;
+            gt++;
+        }
+        if (gt >= xml.size()) return false;
+        tag = xml.substr(lt + 1, gt - lt - 1);
+        after = gt + 1;
+        pos = after;
+        closing = !tag.empty() && tag[0] == u'/';
+        self_close = !closing && !tag.empty() && tag.back() == u'/';
+        size_t ns = closing ? 1 : 0, ne = ns;
+        while (ne < tag.size() && tag[ne] != u' ' && tag[ne] != u'\t' && tag[ne] != u'\r' && tag[ne] != u'\n' && tag[ne] != u'/') ne++;
+        name = tag.substr(ns, ne - ns);
+        return true;
+    };
+    auto read_text_until = [&](const std::u16string &end_tag) -> std::u16string {
+        size_t p = pos;
+        std::u16string close_pat = u"</" + end_tag + u">";
+        size_t cpos = xml.find(close_pat, p);
+        if (cpos == std::u16string::npos) return {};
+        std::u16string txt = xml_unescape_u16(xml.substr(p, cpos - p));
+        pos = cpos + close_pat.size();
+        return txt;
+    };
+    bool saw_event = false;
+    std::u16string tag, name;
+    bool closing = false, self_close = false;
+    size_t after = 0;
+    while (next_tag(tag, name, closing, self_close, after)) {
+        if (closing) continue;
+        if (eq_ci(name, u"Event")) { saw_event = true; continue; }
+        if (eq_ci(name, u"Provider")) {
+            std::u16string v;
+            if (extract_tag_attr(tag, u"Name", v)) ev.provider_name = xml_unescape_u16(v);
+            continue;
+        }
+        if (eq_ci(name, u"TimeCreated")) {
+            std::u16string v;
+            uint64_t ft = 0;
+            if (extract_tag_attr(tag, u"SystemTime", v) && parse_iso8601_ft(xml_unescape_u16(v), &ft)) ev.time_created = ft;
+            continue;
+        }
+        if (eq_ci(name, u"Execution")) {
+            std::u16string v;
+            uint64_t n = 0;
+            if (extract_tag_attr(tag, u"ProcessID", v) && parse_u64_u16(v, &n)) ev.process_id = (uint32_t)n;
+            if (extract_tag_attr(tag, u"ThreadID", v) && parse_u64_u16(v, &n)) ev.thread_id = (uint32_t)n;
+            continue;
+        }
+        if (self_close) continue;
+        if (eq_ci(name, u"EventID")) {
+            std::u16string qv; uint64_t n = 0;
+            if (extract_tag_attr(tag, u"Qualifiers", qv) && parse_u64_u16(qv, &n)) ev.qualifiers = (uint16_t)n;
+            if (parse_u64_u16(read_text_until(name), &n)) ev.event_id = (uint16_t)n;
+        } else if (eq_ci(name, u"Version")) {
+            uint64_t n = 0; if (parse_u64_u16(read_text_until(name), &n)) ev.version = (uint8_t)n;
+        } else if (eq_ci(name, u"Level")) {
+            uint64_t n = 0; if (parse_u64_u16(read_text_until(name), &n)) ev.level = (uint8_t)n;
+        } else if (eq_ci(name, u"Task")) {
+            uint64_t n = 0; if (parse_u64_u16(read_text_until(name), &n)) ev.task = (uint16_t)n;
+        } else if (eq_ci(name, u"Opcode")) {
+            uint64_t n = 0; if (parse_u64_u16(read_text_until(name), &n)) ev.opcode = (uint8_t)n;
+        } else if (eq_ci(name, u"Keywords")) {
+            uint64_t n = 0; if (parse_u64_u16(read_text_until(name), &n)) ev.keywords = n;
+        } else if (eq_ci(name, u"EventRecordID")) {
+            uint64_t n = 0; if (parse_u64_u16(read_text_until(name), &n)) ev.record_id = n;
+        } else if (eq_ci(name, u"Channel")) {
+            ev.channel = read_text_until(name);
+        } else if (eq_ci(name, u"Computer")) {
+            ev.computer = read_text_until(name);
+        } else if (eq_ci(name, u"Data")) {
+            std::u16string dname;
+            if (extract_tag_attr(tag, u"Name", dname)) dname = xml_unescape_u16(dname);
+            std::u16string dval = read_text_until(name);
+            if (tt::try_vec_grow(ev.event_data, ev.event_data.size() + 1u))
+                ev.event_data.emplace_back(std::move(dname), std::move(dval));
+        }
+    }
+    if (!ev.time_created) ev.time_created = tt_kuser_system_time();
+    return saw_event;
+}
+
+struct XPathVal {
+    bool ok = false;
+    bool is_num = false;
+    uint64_t num = 0;
+    std::vector<std::u16string> strs;
+    bool is_time = false;
+};
+
+struct XPathEval {
+    const std::u16string &src;
+    const EvtEventData &ev;
+    size_t pos = 0;
+    bool err = false;
+
+    void skip_ws()
+    {
+        while (pos < src.size() && (src[pos] == u' ' || src[pos] == u'\t' || src[pos] == u'\r' || src[pos] == u'\n')) pos++;
+    }
+    bool peek_kw(const char16_t *kw)
+    {
+        skip_ws();
+        size_t klen = 0; while (kw[klen]) klen++;
+        if (pos + klen > src.size()) return false;
+        for (size_t i = 0; i < klen; i++) {
+            char16_t a = src[pos + i], b = kw[i];
+            if (a >= u'A' && a <= u'Z') a = (char16_t)(a - u'A' + u'a');
+            if (b >= u'A' && b <= u'Z') b = (char16_t)(b - u'A' + u'a');
+            if (a != b) return false;
+        }
+        if (pos + klen < src.size()) {
+            char16_t nx = src[pos + klen];
+            if ((nx >= u'a' && nx <= u'z') || (nx >= u'A' && nx <= u'Z') || (nx >= u'0' && nx <= u'9') || nx == u'_')
+                return false;
+        }
+        return true;
+    }
+    bool take_kw(const char16_t *kw)
+    {
+        if (!peek_kw(kw)) return false;
+        size_t klen = 0; while (kw[klen]) klen++;
+        pos += klen;
+        return true;
+    }
+    bool take_ch(char16_t c)
+    {
+        skip_ws();
+        if (pos < src.size() && src[pos] == c) { pos++; return true; }
+        return false;
+    }
+    std::u16string read_ident()
+    {
+        skip_ws();
+        size_t s = pos;
+        while (pos < src.size()) {
+            char16_t c = src[pos];
+            if ((c >= u'a' && c <= u'z') || (c >= u'A' && c <= u'Z') ||
+                (c >= u'0' && c <= u'9') || c == u'_' || c == u'-' || c == u':') pos++;
+            else break;
+        }
+        return src.substr(s, pos - s);
+    }
+    bool read_string(std::u16string &out)
+    {
+        skip_ws();
+        if (pos >= src.size() || (src[pos] != u'\'' && src[pos] != u'"')) return false;
+        char16_t q = src[pos++];
+        size_t s = pos;
+        while (pos < src.size() && src[pos] != q) pos++;
+        if (pos >= src.size()) { err = true; return false; }
+        out = src.substr(s, pos - s);
+        pos++;
+        return true;
+    }
+    bool read_number(uint64_t *out)
+    {
+        skip_ws();
+        size_t s = pos;
+        if (pos + 2 <= src.size() && src[pos] == u'0' && (src[pos + 1] == u'x' || src[pos + 1] == u'X')) {
+            pos += 2;
+            while (pos < src.size() && ((src[pos] >= u'0' && src[pos] <= u'9') ||
+                   (src[pos] >= u'a' && src[pos] <= u'f') || (src[pos] >= u'A' && src[pos] <= u'F'))) pos++;
+        } else {
+            while (pos < src.size() && src[pos] >= u'0' && src[pos] <= u'9') pos++;
+        }
+        if (pos == s) return false;
+        return parse_u64_u16(src.substr(s, pos - s), out);
+    }
+
+    static bool cmp_u64(uint64_t a, uint64_t b, int op)
+    {
+        switch (op) {
+        case 0: return a == b;
+        case 1: return a != b;
+        case 2: return a < b;
+        case 3: return a <= b;
+        case 4: return a > b;
+        case 5: return a >= b;
+        default: return false;
+        }
+    }
+    static bool cmp_str(const std::u16string &a, const std::u16string &b, int op)
+    {
+        int c = 0;
+        size_t n = a.size() < b.size() ? a.size() : b.size();
+        for (size_t i = 0; i < n; i++) {
+            char16_t ca = a[i], cb = b[i];
+            if (ca >= u'A' && ca <= u'Z') ca = (char16_t)(ca - u'A' + u'a');
+            if (cb >= u'A' && cb <= u'Z') cb = (char16_t)(cb - u'A' + u'a');
+            if (ca != cb) { c = ca < cb ? -1 : 1; break; }
+        }
+        if (!c && a.size() != b.size()) c = a.size() < b.size() ? -1 : 1;
+        switch (op) {
+        case 0: return c == 0;
+        case 1: return c != 0;
+        case 2: return c < 0;
+        case 3: return c <= 0;
+        case 4: return c > 0;
+        case 5: return c >= 0;
+        default: return false;
+        }
+    }
+
+    XPathVal resolve_field(const std::u16string &ctx, const std::u16string &path, const std::u16string &data_name, bool has_data_name)
+    {
+        XPathVal v;
+        std::u16string full = path;
+        if (!ctx.empty() && !path.empty() && path[0] != u'/') {
+            if (!eq_ci(path, u"System") && !eq_ci(path, u"EventData") &&
+                path.find(u"System/") != 0 && path.find(u"EventData/") != 0 &&
+                path.find(u"Event/") != 0) {
+                full = ctx + u"/" + path;
+            }
+        }
+        while (!full.empty() && full[0] == u'/') full.erase(full.begin());
+        if (full.size() >= 6 && eq_ci(full.substr(0, 6), u"Event/")) full.erase(0, 6);
+        if (full.size() >= 2 && full[0] == u'*' && full[1] == u'/') full.erase(0, 2);
+
+        auto num_val = [&](uint64_t n) { v.ok = true; v.is_num = true; v.num = n; return v; };
+        auto str_val = [&](const std::u16string &s) { v.ok = true; v.strs.push_back(s); return v; };
+
+        if (eq_ci(full, u"System/EventID") || eq_ci(full, u"EventID")) return num_val(ev.event_id);
+        if (eq_ci(full, u"System/EventID/@Qualifiers") || eq_ci(full, u"EventID/@Qualifiers")) return num_val(ev.qualifiers);
+        if (eq_ci(full, u"System/Level") || eq_ci(full, u"Level")) return num_val(ev.level);
+        if (eq_ci(full, u"System/Task") || eq_ci(full, u"Task")) return num_val(ev.task);
+        if (eq_ci(full, u"System/Opcode") || eq_ci(full, u"Opcode")) return num_val(ev.opcode);
+        if (eq_ci(full, u"System/Version") || eq_ci(full, u"Version")) return num_val(ev.version);
+        if (eq_ci(full, u"System/Keywords") || eq_ci(full, u"Keywords")) return num_val(ev.keywords);
+        if (eq_ci(full, u"System/EventRecordID") || eq_ci(full, u"EventRecordID")) return num_val(ev.record_id);
+        if (eq_ci(full, u"System/Execution/@ProcessID") || eq_ci(full, u"Execution/@ProcessID") || eq_ci(full, u"System/Execution/@ProcessId"))
+            return num_val(ev.process_id);
+        if (eq_ci(full, u"System/Execution/@ThreadID") || eq_ci(full, u"Execution/@ThreadID") || eq_ci(full, u"System/Execution/@ThreadId"))
+            return num_val(ev.thread_id);
+        if (eq_ci(full, u"System/Provider/@Name") || eq_ci(full, u"Provider/@Name")) return str_val(ev.provider_name);
+        if (eq_ci(full, u"System/Provider/@Guid") || eq_ci(full, u"Provider/@Guid")) {
+            char gbuf[40];
+            tt_guid_format_a(ev.provider_guid, gbuf, sizeof gbuf, true, false);
+            return str_val(ascii_to_u16(gbuf));
+        }
+        if (eq_ci(full, u"System/Channel") || eq_ci(full, u"Channel")) return str_val(ev.channel);
+        if (eq_ci(full, u"System/Computer") || eq_ci(full, u"Computer")) return str_val(ev.computer);
+        if (eq_ci(full, u"System/TimeCreated/@SystemTime") || eq_ci(full, u"TimeCreated/@SystemTime")) {
+            v.ok = true;
+            v.is_time = true;
+            v.num = ev.time_created;
+            v.strs.push_back(format_filetime_iso8601(ev.time_created));
+            return v;
+        }
+        if (eq_ci(full, u"EventData/Data") || eq_ci(full, u"Data")) {
+            v.ok = true;
+            for (const auto &kv : ev.event_data) {
+                if (!has_data_name || eq_ci(kv.first, data_name)) v.strs.push_back(kv.second);
+            }
+            return v;
+        }
+        return v;
+    }
+
+    int take_cmp_op()
+    {
+        skip_ws();
+        if (pos + 1 < src.size()) {
+            if (src[pos] == u'!' && src[pos + 1] == u'=') { pos += 2; return 1; }
+            if (src[pos] == u'<' && src[pos + 1] == u'=') { pos += 2; return 3; }
+            if (src[pos] == u'>' && src[pos + 1] == u'=') { pos += 2; return 5; }
+        }
+        if (pos < src.size()) {
+            if (src[pos] == u'=') { pos++; return 0; }
+            if (src[pos] == u'<') { pos++; return 2; }
+            if (src[pos] == u'>') { pos++; return 4; }
+        }
+        return -1;
+    }
+
+    bool eval_val(const std::u16string &ctx, XPathVal &out)
+    {
+        if (tt_stack_ends(16384)) { err = true; return false; }
+        skip_ws();
+        std::u16string s;
+        if (read_string(s)) { out.ok = true; out.strs.push_back(s); return true; }
+        uint64_t num = 0;
+        if (read_number(&num)) { out.ok = true; out.is_num = true; out.num = num; return true; }
+        if (peek_kw(u"band")) {
+            take_kw(u"band");
+            if (!take_ch(u'(')) { err = true; return false; }
+            XPathVal a, b;
+            if (!eval_val(ctx, a) || !take_ch(u',') || !eval_val(ctx, b) || !take_ch(u')')) { err = true; return false; }
+            out.ok = true; out.is_num = true;
+            out.num = (a.is_num && b.is_num) ? (a.num & b.num) : 0;
+            return true;
+        }
+        if (peek_kw(u"timediff")) {
+            take_kw(u"timediff");
+            if (!take_ch(u'(')) { err = true; return false; }
+            XPathVal a;
+            if (!eval_val(ctx, a) || !take_ch(u')')) { err = true; return false; }
+            uint64_t now = tt_kuser_system_time();
+            uint64_t diff_ms = (a.is_time && now >= a.num) ? ((now - a.num) / 10000ULL) : 0ULL;
+            out.ok = true; out.is_num = true; out.num = diff_ms;
+            return true;
+        }
+        /* Path expression */
+        std::u16string path;
+        std::u16string dname;
+        bool has_dname = false;
+        while (pos < src.size()) {
+            skip_ws();
+            if (pos < src.size() && src[pos] == u'@') {
+                if (!path.empty() && path.back() != u'/') path.push_back(u'/');
+                path.push_back(u'@');
+                pos++;
+                path += read_ident();
+            } else {
+                std::u16string id = read_ident();
+                if (id.empty()) break;
+                if (!path.empty() && path.back() != u'/') path.push_back(u'/');
+                path += id;
+            }
+            /* Handle Data[@Name='foo'] selector inline on a value path */
+            skip_ws();
+            if (pos < src.size() && src[pos] == u'[' && (eq_ci(path, u"Data") || eq_ci(path, u"EventData/Data"))) {
+                size_t saved = pos;
+                pos++;
+                skip_ws();
+                if (pos < src.size() && src[pos] == u'@') {
+                    pos++;
+                    std::u16string an = read_ident();
+                    if (eq_ci(an, u"Name") && take_ch(u'=')) {
+                        std::u16string av;
+                        if (read_string(av) && take_ch(u']')) {
+                            dname = av; has_dname = true;
+                        } else pos = saved;
+                    } else pos = saved;
+                } else pos = saved;
+            }
+            skip_ws();
+            if (pos < src.size() && src[pos] == u'/') { pos++; continue; }
+            break;
+        }
+        if (path.empty()) return false;
+        out = resolve_field(ctx, path, dname, has_dname);
+        return true;
+    }
+
+    bool compare_vals(const XPathVal &lhs, const XPathVal &rhs, int op)
+    {
+        if (!lhs.ok || !rhs.ok) return false;
+        if (lhs.is_time || rhs.is_time) {
+            uint64_t a = lhs.is_time ? lhs.num : 0;
+            uint64_t b = rhs.is_time ? rhs.num : 0;
+            if (!lhs.is_time && !lhs.strs.empty() && !parse_iso8601_ft(lhs.strs[0], &a)) return false;
+            if (!rhs.is_time && !rhs.strs.empty() && !parse_iso8601_ft(rhs.strs[0], &b)) return false;
+            return cmp_u64(a, b, op);
+        }
+        if (lhs.is_num && rhs.is_num) return cmp_u64(lhs.num, rhs.num, op);
+        if (lhs.is_num && !rhs.strs.empty()) {
+            uint64_t b = 0;
+            if (parse_u64_u16(rhs.strs[0], &b)) return cmp_u64(lhs.num, b, op);
+        }
+        if (rhs.is_num && !lhs.strs.empty()) {
+            uint64_t a = 0;
+            if (parse_u64_u16(lhs.strs[0], &a)) return cmp_u64(a, rhs.num, op);
+        }
+        /* XPath existential comparison across string node-sets */
+        for (const auto &a : lhs.strs) {
+            for (const auto &b : rhs.strs) {
+                if (cmp_str(a, b, op)) return true;
+            }
+        }
+        return false;
+    }
+
+    bool eval_or(const std::u16string &ctx)
+    {
+        if (tt_stack_ends(16384)) { err = true; return false; }
+        bool v = eval_and(ctx);
+        while (!err && take_kw(u"or")) {
+            bool r = eval_and(ctx);
+            v = v || r;
+        }
+        return v;
+    }
+
+    bool eval_and(const std::u16string &ctx)
+    {
+        if (tt_stack_ends(16384)) { err = true; return false; }
+        bool v = eval_not(ctx);
+        while (!err && take_kw(u"and")) {
+            bool r = eval_not(ctx);
+            v = v && r;
+        }
+        return v;
+    }
+
+    bool eval_not(const std::u16string &ctx)
+    {
+        if (tt_stack_ends(16384)) { err = true; return false; }
+        if (take_kw(u"not")) {
+            if (!take_ch(u'(')) { err = true; return false; }
+            bool v = eval_or(ctx);
+            if (!take_ch(u')')) { err = true; return false; }
+            return !v;
+        }
+        return eval_primary(ctx);
+    }
+
+    bool eval_primary(const std::u16string &ctx)
+    {
+        if (tt_stack_ends(16384)) { err = true; return false; }
+        skip_ws();
+        if (take_ch(u'(')) {
+            bool v = eval_or(ctx);
+            if (!take_ch(u')')) { err = true; return false; }
+            return v;
+        }
+        /* Look ahead for sub-context predicate: Element[inner_expr] (except Data[@Name='...']=...) */
+        size_t saved = pos;
+        std::u16string sub_el = read_ident();
+        skip_ws();
+        if (!sub_el.empty() && pos < src.size() && src[pos] == u'[' && !eq_ci(sub_el, u"Data")) {
+            std::u16string next_ctx = ctx.empty() ? sub_el : (ctx + u"/" + sub_el);
+            bool ok = true;
+            while (pos < src.size() && src[pos] == u'[') {
+                pos++;
+                bool sub_ok = eval_or(next_ctx);
+                if (!take_ch(u']')) { err = true; return false; }
+                ok = ok && sub_ok;
+                skip_ws();
+            }
+            return ok;
+        }
+        pos = saved;
+
+        XPathVal lhs;
+        if (!eval_val(ctx, lhs)) { err = true; return false; }
+        int op = take_cmp_op();
+        if (op < 0) {
+            if (!lhs.ok) return false;
+            if (lhs.is_num) return lhs.num != 0;
+            return !lhs.strs.empty() && !lhs.strs[0].empty();
+        }
+        XPathVal rhs;
+        if (!eval_val(ctx, rhs)) { err = true; return false; }
+        return compare_vals(lhs, rhs, op);
+    }
+
+    bool eval_top()
+    {
+        skip_ws();
+        while (pos < src.size() && src[pos] == u'/') pos++;
+        std::u16string root_ctx;
+        if (pos < src.size() && src[pos] == u'*') {
+            pos++;
+        } else {
+            std::u16string id = read_ident();
+            if (!eq_ci(id, u"Event")) root_ctx = id;
+        }
+        bool ok = true;
+        for (;;) {
+            skip_ws();
+            if (pos < src.size() && src[pos] == u'/') {
+                pos++;
+                std::u16string seg = read_ident();
+                if (!seg.empty()) root_ctx = root_ctx.empty() ? seg : (root_ctx + u"/" + seg);
+                continue;
+            }
+            if (pos < src.size() && src[pos] == u'[') {
+                pos++;
+                bool p_ok = eval_or(root_ctx);
+                if (!take_ch(u']')) { err = true; return false; }
+                ok = ok && p_ok;
+                continue;
+            }
+            break;
+        }
+        return !err && ok;
+    }
+};
+
+bool xpath_matches_event(const std::u16string &query, const EvtEventData &ev)
+{
+    std::u16string qt = trim_u16(query);
+    if (qt.empty() || qt == u"*") return true;
+    if (qt.front() == u'<') {
+        /* Structured <QueryList>: match any <Select> unless matched by a <Suppress> */
+        bool any_select = false, matched = false;
+        size_t pos = 0;
+        while ((pos = qt.find(u"<Select", pos)) != std::u16string::npos) {
+            size_t gt = qt.find(u'>', pos);
+            size_t end = (gt != std::u16string::npos) ? qt.find(u"</Select>", gt + 1) : std::u16string::npos;
+            if (end == std::u16string::npos) break;
+            any_select = true;
+            std::u16string expr = trim_u16(xml_unescape_u16(qt.substr(gt + 1, end - gt - 1)));
+            if (expr.empty() || expr == u"*") { matched = true; }
+            else { XPathEval evl{ expr, ev }; if (evl.eval_top()) matched = true; }
+            pos = end + 9;
+        }
+        if (any_select && !matched) return false;
+        pos = 0;
+        while ((pos = qt.find(u"<Suppress", pos)) != std::u16string::npos) {
+            size_t gt = qt.find(u'>', pos);
+            size_t end = (gt != std::u16string::npos) ? qt.find(u"</Suppress>", gt + 1) : std::u16string::npos;
+            if (end == std::u16string::npos) break;
+            std::u16string expr = trim_u16(xml_unescape_u16(qt.substr(gt + 1, end - gt - 1)));
+            XPathEval evl{ expr, ev };
+            if (!expr.empty() && evl.eval_top()) return false;
+            pos = end + 11;
+        }
+        return true;
+    }
+    XPathEval evl{ qt, ev };
+    return evl.eval_top();
+}
+
+/* Local EVTX XML record persistence (appended after the 4096-byte ElfFile header) */
+constexpr uint32_t LOCAL_EVTX_REC_MAGIC = 0x584C4554u; /* "TELX" */
+
+void load_local_evtx_records(const std::u16string &win_path, bool reverse, std::vector<EvtEventData> &out)
+{
+    std::string u8 = u16_to_utf8(win_path);
+    if (u8.empty()) return;
+    char *up = tt_win_to_unix(u8.c_str());
+    if (!up) return;
+    int fd = open_eintr(up, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    free(up);
+    if (fd < 0) return;
+    struct stat st = {};
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 4096) { ::close(fd); return; }
+    off_t off = 4096;
+    uint64_t seq = 1;
+    std::vector<char16_t> buf;
+    while (off + 8 <= st.st_size) {
+        uint32_t hdr[2] = {};
+        if (!pread_all(fd, hdr, sizeof hdr, off) || hdr[0] != LOCAL_EVTX_REC_MAGIC) break;
+        uint32_t nchars = hdr[1];
+        size_t nbytes = 0;
+        if (!nchars || !tt::checked_mul((size_t)nchars, sizeof(char16_t), &nbytes) ||
+            (uint64_t)off + 8ULL + (uint64_t)nbytes > (uint64_t)st.st_size)
+            break;
+        if (!tt::try_vec_grow(buf, nchars)) break;
+        buf.resize(nchars);
+        if (!pread_all(fd, buf.data(), nbytes, off + 8)) break;
+        std::u16string xml(buf.data(), nchars);
+        EvtEventData ev;
+        if (parse_event_xml_record(xml, ev)) {
+            if (!ev.record_id) ev.record_id = seq;
+            if (tt::try_vec_grow(out, out.size() + 1u)) out.push_back(std::move(ev));
+        }
+        seq++;
+        off += (off_t)(8 + nbytes);
+    }
+    ::close(fd);
+    if (reverse && out.size() > 1) {
+        for (size_t i = 0, j = out.size() - 1; i < j; i++, j--) std::swap(out[i], out[j]);
+    }
+}
+
+/* Compact MS-EVEN6 Binary XML encoder for EvtIntCreateBinXMLFromCustomXML */
+bool encode_custom_xml_to_binxml(const std::u16string &xml, std::vector<uint8_t> &out)
+{
+    std::u16string t = trim_u16(xml);
+    if (t.size() < 3 || t.front() != u'<' || t.back() != u'>') return false;
+    out.clear();
+    auto push_b = [&](uint8_t b) -> bool {
+        if (!tt::try_vec_grow(out, out.size() + 1u)) return false;
+        out.push_back(b);
+        return true;
+    };
+    auto push_u16 = [&](uint16_t v) -> bool {
+        return push_b((uint8_t)(v & 0xFFu)) && push_b((uint8_t)(v >> 8));
+    };
+    auto push_u32 = [&](uint32_t v) -> bool {
+        return push_u16((uint16_t)(v & 0xFFFFu)) && push_u16((uint16_t)(v >> 16));
+    };
+    auto push_name = [&](const std::u16string &nm) -> bool {
+        if (nm.empty() || nm.size() > 0xFFFFu) return false;
+        uint16_t hash = 0;
+        for (char16_t c : nm) hash = (uint16_t)(hash * 65599u + (uint16_t)c);
+        if (!push_u32(0) || !push_u16(hash) || !push_u16((uint16_t)nm.size())) return false;
+        for (char16_t c : nm) if (!push_u16((uint16_t)c)) return false;
+        return push_u16(0);
+    };
+    auto push_wstr_val = [&](const std::u16string &val) -> bool {
+        if (val.size() > 0xFFFFu) return false;
+        if (!push_b(0x05) || !push_b(0x01) || !push_u16((uint16_t)val.size())) return false;
+        for (char16_t c : val) if (!push_u16((uint16_t)c)) return false;
+        return true;
+    };
+
+    /* BinXML FragmentHeader: Token=0x0F, Major=1, Minor=1, Flags=0 */
+    if (!push_b(0x0F) || !push_b(0x01) || !push_b(0x01) || !push_b(0x00)) return false;
+
+    size_t pos = 0;
+    std::vector<std::u16string> open_tags;
+    auto is_ws = [](char16_t c) { return c == u' ' || c == u'\t' || c == u'\r' || c == u'\n'; };
+    while (pos < t.size()) {
+        if (t[pos] == u'<') {
+            if (pos + 1 < t.size() && (t[pos + 1] == u'?' || t[pos + 1] == u'!')) {
+                size_t gt = t.find(u'>', pos + 2);
+                if (gt == std::u16string::npos) return false;
+                pos = gt + 1;
+                continue;
+            }
+            if (pos + 1 < t.size() && t[pos + 1] == u'/') {
+                size_t gt = t.find(u'>', pos + 2);
+                if (gt == std::u16string::npos || open_tags.empty()) return false;
+                std::u16string cname = trim_u16(t.substr(pos + 2, gt - (pos + 2)));
+                if (cname != open_tags.back()) return false;
+                open_tags.pop_back();
+                if (!push_b(0x04 /* EndElementToken */)) return false;
+                pos = gt + 1;
+                continue;
+            }
+            size_t gt = pos + 1;
+            char16_t q = 0;
+            while (gt < t.size()) {
+                if (q) { if (t[gt] == q) q = 0; }
+                else if (t[gt] == u'\'' || t[gt] == u'"') q = t[gt];
+                else if (t[gt] == u'>') break;
+                gt++;
+            }
+            if (gt >= t.size() || q) return false;
+            std::u16string inner = t.substr(pos + 1, gt - pos - 1);
+            bool self_close = !inner.empty() && inner.back() == u'/';
+            if (self_close) inner.pop_back();
+            size_t ne = 0;
+            while (ne < inner.size() && !is_ws(inner[ne])) ne++;
+            if (ne == 0) return false;
+            std::u16string el_name = inner.substr(0, ne);
+            /* Parse attributes */
+            std::vector<std::pair<std::u16string, std::u16string>> attrs;
+            size_t ai = ne;
+            while (ai < inner.size()) {
+                while (ai < inner.size() && is_ws(inner[ai])) ai++;
+                if (ai >= inner.size()) break;
+                size_t ks = ai;
+                while (ai < inner.size() && inner[ai] != u'=' && !is_ws(inner[ai])) ai++;
+                std::u16string aname = inner.substr(ks, ai - ks);
+                if (aname.empty()) return false;
+                while (ai < inner.size() && is_ws(inner[ai])) ai++;
+                if (ai >= inner.size() || inner[ai] != u'=') return false;
+                ai++;
+                while (ai < inner.size() && is_ws(inner[ai])) ai++;
+                if (ai >= inner.size() || (inner[ai] != u'\'' && inner[ai] != u'"')) return false;
+                char16_t aq = inner[ai++];
+                size_t vs = ai;
+                while (ai < inner.size() && inner[ai] != aq) ai++;
+                if (ai >= inner.size()) return false;
+                if (!tt::try_vec_grow(attrs, attrs.size() + 1u)) return false;
+                attrs.emplace_back(std::move(aname), xml_unescape_u16(inner.substr(vs, ai - vs)));
+                ai++;
+            }
+            bool has_attrs = !attrs.empty();
+            if (!push_b(has_attrs ? 0x41u : 0x01u) || !push_u16(0xFFFFu /* DependencyID */) ||
+                !push_u32(0 /* DataSize placeholder */) || !push_name(el_name))
+                return false;
+            if (has_attrs) {
+                size_t alist_sz_pos = out.size();
+                if (!push_u32(0)) return false;
+                size_t alist_start = out.size();
+                for (size_t k = 0; k < attrs.size(); k++) {
+                    bool more = (k + 1 < attrs.size());
+                    if (!push_b(more ? 0x46u : 0x06u) || !push_name(attrs[k].first) || !push_wstr_val(attrs[k].second))
+                        return false;
+                }
+                uint32_t alist_bytes = (uint32_t)(out.size() - alist_start);
+                memcpy(out.data() + alist_sz_pos, &alist_bytes, 4);
+            }
+            if (self_close) {
+                if (!push_b(0x03 /* CloseEmptyElementToken */)) return false;
+            } else {
+                if (!push_b(0x02 /* CloseStartElementToken */)) return false;
+                if (!tt::try_vec_grow(open_tags, open_tags.size() + 1u)) return false;
+                open_tags.push_back(std::move(el_name));
+            }
+            pos = gt + 1;
+        } else {
+            size_t lt = t.find(u'<', pos);
+            if (lt == std::u16string::npos) return false;
+            std::u16string txt = t.substr(pos, lt - pos);
+            if (!txt.empty() && !push_wstr_val(txt)) return false;
+            pos = lt;
+        }
+    }
+    if (!open_tags.empty()) return false;
+    return push_b(0x00 /* EOF */);
 }
 
 void load_classic_evt_records(const std::u16string &canonical, bool reverse, std::vector<EvtEventData> &out)
@@ -1874,7 +2720,31 @@ void load_classic_evt_records(const std::u16string &canonical, bool reverse, std
             if (chars) memcpy(dst.data(), rec_buf.data() + start, chars * sizeof(char16_t));
             return true;
         };
-        if (!read_u16z(ev.provider_name) || !read_u16z(ev.computer) || !build_event_xml(ev, ev.xml)) break;
+        if (!read_u16z(ev.provider_name) || !read_u16z(ev.computer)) break;
+        /* Extract classic EventLog insertion strings (NumStrings at +26, StringOffset at +36) into EventData */
+        uint16_t num_strings = 0;
+        uint32_t str_off = 0;
+        memcpy(&num_strings, rec_buf.data() + 26, 2);
+        memcpy(&str_off, rec_buf.data() + 36, 4);
+        if (num_strings > 0 && str_off >= 56 && str_off < limit) {
+            size_t sp = str_off;
+            for (uint16_t si = 0; si < num_strings && sp + 2 <= limit; si++) {
+                size_t ss = sp, sc = 0;
+                while (sp + 2 <= limit) {
+                    uint16_t ch = 0;
+                    memcpy(&ch, rec_buf.data() + sp, 2);
+                    sp += 2;
+                    if (ch == 0) break;
+                    sc++;
+                }
+                std::u16string sv;
+                if (!tt::try_str_reset_resize(sv, sc)) break;
+                if (sc) memcpy(sv.data(), rec_buf.data() + ss, sc * sizeof(char16_t));
+                if (!tt::try_vec_grow(ev.event_data, ev.event_data.size() + 1u)) break;
+                ev.event_data.emplace_back(std::u16string(), std::move(sv));
+            }
+        }
+        if (!build_event_xml(ev, ev.xml)) break;
         if (!tt::try_vec_grow(out, out.size() + 1u))
             break;
         out.push_back(std::move(ev));
@@ -3014,7 +3884,14 @@ static WINAPI HANDLE tt_EvtQuery(HANDLE session, const WCHAR *path, const WCHAR 
             }
             obj->query_names.push_back(canonical);
             obj->query_statuses.push_back(ERROR_SUCCESS);
-            load_classic_evt_records(canonical, (flags & EVT_QUERY_REVERSE) != 0, obj->events);
+            std::vector<EvtEventData> all_ev;
+            load_classic_evt_records(canonical, (flags & EVT_QUERY_REVERSE) != 0, all_ev);
+            for (auto &ev : all_ev) {
+                if (q_str.empty() || xpath_matches_event(q_str, ev)) {
+                    if (!tt::try_vec_grow(obj->events, obj->events.size() + 1u)) break;
+                    obj->events.push_back(std::move(ev));
+                }
+            }
         } else {
             LogInfoData tmp;
             DWORD fe = inspect_evtx_file(p, tmp);
@@ -3024,6 +3901,14 @@ static WINAPI HANDLE tt_EvtQuery(HANDLE session, const WCHAR *path, const WCHAR 
             }
             obj->query_names.push_back(p);
             obj->query_statuses.push_back(ERROR_SUCCESS);
+            std::vector<EvtEventData> file_ev;
+            load_local_evtx_records(p, (flags & EVT_QUERY_REVERSE) != 0, file_ev);
+            for (auto &ev : file_ev) {
+                if (q_str.empty() || xpath_matches_event(q_str, ev)) {
+                    if (!tt::try_vec_grow(obj->events, obj->events.size() + 1u)) break;
+                    obj->events.push_back(std::move(ev));
+                }
+            }
         }
     } else {
         if (!validate_xml_query(q_str)) {   /* no path and no QueryList: a channel query names no channel */
@@ -3032,10 +3917,19 @@ static WINAPI HANDLE tt_EvtQuery(HANDLE session, const WCHAR *path, const WCHAR 
         }
         obj->query_names.push_back(u"Application");
         obj->query_statuses.push_back(ERROR_SUCCESS);
+        std::vector<EvtEventData> all_ev;
+        load_classic_evt_records(u"Application", (flags & EVT_QUERY_REVERSE) != 0, all_ev);
+        for (auto &ev : all_ev) {
+            if (xpath_matches_event(q_str, ev)) {
+                if (!tt::try_vec_grow(obj->events, obj->events.size() + 1u)) break;
+                obj->events.push_back(std::move(ev));
+            }
+        }
     }
 
     HANDLE h = alloc_handle(std::move(obj));
     if (!h) tt_set_last_error(ERROR_OUTOFMEMORY);
+    else tt_set_last_error(ERROR_SUCCESS);
     return h;
 }
 
@@ -3548,8 +4442,24 @@ static WINAPI HANDLE tt_EvtSubscribe(HANDLE session, HANDLE signal_event, const 
     obj->cb_context = context;
     obj->callback = callback;
     obj->flags = flags;
+    if (how == 2u /* EvtSubscribeStartAtOldestRecord */) {
+        std::vector<EvtEventData> all_ev;
+        load_classic_evt_records(canonical, false, all_ev);
+        for (auto &ev : all_ev) {
+            if (q_str.empty() || xpath_matches_event(q_str, ev)) {
+                if (!tt::try_vec_grow(obj->events, obj->events.size() + 1u)) break;
+                obj->events.push_back(std::move(ev));
+            }
+        }
+    }
+    bool have_events = !obj->events.empty();
     HANDLE h = alloc_handle(std::move(obj));
-    if (!h) tt_set_last_error(ERROR_OUTOFMEMORY);
+    if (!h) { tt_set_last_error(ERROR_OUTOFMEMORY); return nullptr; }
+    if (have_events && signal_event) {
+        auto pSetEvent = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "SetEvent");
+        if (pSetEvent) pSetEvent(signal_event);
+    }
+    tt_set_last_error(ERROR_SUCCESS);
     return h;
 }
 
@@ -4034,9 +4944,25 @@ static WINAPI BOOL tt_EvtIntCreateBinXMLFromCustomXML(const WCHAR *xml, DWORD fl
     std::u16string s;
     DWORD err = 0;
     if (!read_guest_wstr(xml, 65536, s, &err)) { tt_set_last_error(err); return FALSE; }
-    *buf_used = 0;
-    tt_set_last_error(ERROR_NOT_SUPPORTED);
-    return FALSE;
+    std::vector<uint8_t> bin;
+    if (!encode_custom_xml_to_binxml(s, bin)) {
+        *buf_used = 0;
+        tt_set_last_error(ERROR_EVT_MALFORMED_XML_TEXT_);
+        return FALSE;
+    }
+    DWORD need = (DWORD)bin.size();
+    *buf_used = need;
+    if (buf_size < need) {
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    if (need > 0 && !tt_mem_writable(buf, need)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
+    if (need > 0) memcpy(buf, bin.data(), need);
+    tt_set_last_error(ERROR_SUCCESS);
+    return TRUE;
 }
 
 static WINAPI HANDLE tt_EvtIntCreateLocalLogfile(const WCHAR *path, DWORD flags)
@@ -4046,8 +4972,18 @@ static WINAPI HANDLE tt_EvtIntCreateLocalLogfile(const WCHAR *path, DWORD flags)
     std::u16string p;
     DWORD err = 0;
     if (!read_guest_wstr(path, 32768, p, &err)) { tt_set_last_error(err); return nullptr; }
-    tt_set_last_error(ERROR_NOT_SUPPORTED);
-    return nullptr;
+    if (p.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    DWORD we = write_empty_evtx_file(p);
+    if (we != ERROR_SUCCESS) { tt_set_last_error(we); return nullptr; }
+    auto obj = make_evt_obj(EvtKind::Log);
+    if (!obj) { tt_set_last_error(ERROR_OUTOFMEMORY); return nullptr; }
+    obj->log_path = p;
+    obj->log_is_file = true;
+    (void)inspect_evtx_file(p, obj->log_info);
+    HANDLE h = alloc_handle(std::move(obj));
+    if (!h) { tt_set_last_error(ERROR_OUTOFMEMORY); return nullptr; }
+    tt_set_last_error(ERROR_SUCCESS);
+    return h;
 }
 
 static WINAPI BOOL tt_EvtIntGetClassicLogDisplayName(HANDLE session, const WCHAR *log_name, DWORD locale, DWORD flags,
@@ -4122,6 +5058,65 @@ static WINAPI BOOL tt_EvtIntWriteXmlEventToLocalLogfile(HANDLE logfile, const WC
     if (!read_guest_wstr(xml, 65536, s, &err)) { tt_set_last_error(err); return FALSE; }
     auto obj = get_handle(logfile);
     if (!obj || obj->kind != EvtKind::Log) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    EvtEventData ev;
+    if (!parse_event_xml_record(s, ev)) {
+        tt_set_last_error(ERROR_EVT_MALFORMED_XML_TEXT_);
+        return FALSE;
+    }
+    DWORD io_err = ERROR_SUCCESS;
+    {
+        tt::ScopedLock lk(obj->lock);
+        if (!obj->log_is_file || obj->log_path.empty()) {
+            io_err = ERROR_INVALID_HANDLE;
+        } else {
+            std::string u8 = u16_to_utf8(obj->log_path);
+            char *up = u8.empty() ? nullptr : tt_win_to_unix(u8.c_str());
+            if (!up) {
+                io_err = ERROR_PATH_NOT_FOUND;
+            } else {
+                int fd = open_eintr(up, O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+                int open_errno = errno;
+                free(up);
+                if (fd < 0) {
+                    io_err = (open_errno == ENOENT) ? ERROR_FILE_NOT_FOUND :
+                             (open_errno == EACCES || open_errno == EPERM) ? ERROR_ACCESS_DENIED : 29u /* ERROR_WRITE_FAULT */;
+                } else {
+                    struct stat st = {};
+                    uint8_t hdr[128] = {};
+                    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 4096 ||
+                        !pread_all(fd, hdr, sizeof hdr, 0) || memcmp(hdr, "ElfFile\0", 8) != 0) {
+                        io_err = ERROR_EVT_INVALID_EVENT_DATA_;
+                    } else {
+                        uint32_t rec_hdr[2] = { LOCAL_EVTX_REC_MAGIC, (uint32_t)s.size() };
+                        off_t pos = st.st_size;
+                        size_t nbytes = s.size() * sizeof(char16_t);
+                        if (!pwrite_all(fd, rec_hdr, sizeof rec_hdr, pos) ||
+                            (nbytes && !pwrite_all(fd, s.data(), nbytes, pos + 8))) {
+                            io_err = 29u /* ERROR_WRITE_FAULT */;
+                        } else {
+                            uint64_t next_rec = 1;
+                            uint16_t num_chunks = 0;
+                            memcpy(&next_rec, hdr + 24, 8);
+                            memcpy(&num_chunks, hdr + 42, 2);
+                            next_rec++;
+                            if (num_chunks == 0) num_chunks = 1;
+                            memcpy(hdr + 24, &next_rec, 8);
+                            memcpy(hdr + 42, &num_chunks, 2);
+                            uint32_t crc = tt_crc32(hdr, 120);
+                            memcpy(hdr + 124, &crc, 4);
+                            if (!pwrite_all(fd, hdr, sizeof hdr, 0)) io_err = 29u /* ERROR_WRITE_FAULT */;
+                        }
+                    }
+                    ::close(fd);
+                }
+            }
+        }
+    }
+    if (io_err != ERROR_SUCCESS) {
+        tt_set_last_error(io_err);
+        return FALSE;
+    }
+    tt_set_last_error(ERROR_SUCCESS);
     return TRUE;
 }
 

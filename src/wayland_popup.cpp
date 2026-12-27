@@ -938,7 +938,7 @@ void tt_wl_show(struct tt_wl_window *ww, bool show)
     tt_wl_lock();
     if (!ww->win) { tt_wl_unlock(); return; }
     ww->want_show = show;
-    bool want_map = show && !should_defer_empty(ww);
+    bool want_map = show && !__atomic_load_n(&ww->win->dwm_cloaked, __ATOMIC_ACQUIRE) && !should_defer_empty(ww);
     if (want_map == ww->shown) { tt_wl_unlock(); return; }
     TT_TRACE("wayland: %s window %p (%s)\n", want_map ? "show" : "hide", ww->win->hwnd, ww->is_popup ? "popup" : "toplevel");
     if (ww->is_popup) {
