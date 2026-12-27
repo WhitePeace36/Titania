@@ -297,7 +297,10 @@ bool test_thread_fails() { return __builtin_expect(__atomic_load_n(&test_no_thre
 
 DWORD WINAPI notify_main(void *)
 {
-    tt_com_mta_hold mta;   /* callbacks make a new device enumerator */
+    /* callbacks make a new device enumerator; guard MTA hold against SEH unwind */
+    tt::UnwindUndo mta_undo((void *)nullptr, [](void *p) { if (p) tt_com_mta_usage(-1); });
+    tt_com_mta_usage(1);
+    mta_undo.held((void *)1);
     tt::UnwindUndo job_unwind(nullptr, [](void *p) {
         if (!p) return;
         {
@@ -5135,8 +5138,9 @@ class EndpointTopology final : public tt::Com<EndpointTopology, IDeviceTopology>
             if (!to || !tt_probe_com_slots(to, { 0 }, false)) return E_POINTER;
             SelfPin<EndpointTopology> pin(t_);
             IConnector *c = nullptr;
+            GUID iid_con = IID_IConnector;
             HRESULT qhr;
-            { tt::AppCall app; qhr = to->QueryInterface(IID_IConnector, (void **)&c); }
+            { tt::AppCall app; qhr = to->QueryInterface(iid_con, (void **)&c); }
             if (qhr != S_OK || !c) return E_NOINTERFACE;
             tt::UnwindUndo c_undo(c, [](void *p) { tt::com_release_safe(static_cast<IConnector *>(p)); });
             if (!tt_probe_com_slots(c, { 4 }, false)) {
@@ -5242,8 +5246,9 @@ public:
             return E_POINTER;
         for (IPart *p : { from, to }) {
             IPart *q = nullptr;
+            GUID iid_part = IID_IPart;
             HRESULT qhr;
-            { tt::AppCall app; qhr = p->QueryInterface(IID_IPart, (void **)&q); }
+            { tt::AppCall app; qhr = p->QueryInterface(iid_part, (void **)&q); }
             if (qhr != S_OK || !q) return E_NOINTERFACE;
             tt::com_release_safe(q);
         }
@@ -5579,15 +5584,23 @@ public:
          * destroy stack-allocated or non-refcounted IMMNotificationClient objects right away.
          * Never wait when called re-entrantly from notify_main itself. */
         tt_undo_left();
-        pthread_mutex_lock(&nq.lock);
-        if (nq.busy && (!nq.tid_set || !pthread_equal(pthread_self(), nq.tid))) {
-            uint64_t cur = nq.seq;
-            nq.drain_waiters++;
-            while (nq.busy && nq.seq == cur && !tt_process_only_exiter())
-                pthread_cond_wait(&nq.done_cond, &nq.lock);
+        tt::UnwindUndo drain_undo((void *)nullptr, [](void *p) {
+            if (!p) return;
+            tt::PlainLock l(nq.lock);
             nq.drain_waiters--;
+        }, /*at_end=*/true);
+        {
+            tt::ScopedLock l(nq.lock);
+            if (nq.busy && (!nq.tid_set || !pthread_equal(pthread_self(), nq.tid))) {
+                uint64_t cur = nq.seq;
+                nq.drain_waiters++;
+                drain_undo.held((void *)1);
+                while (nq.busy && nq.seq == cur && !tt_process_only_exiter())
+                    tt_cond_wait_look(&nq.done_cond, &nq.lock);
+                nq.drain_waiters--;
+                drain_undo.end();
+            }
         }
-        pthread_mutex_unlock(&nq.lock);
         return S_OK;
     }
 };

@@ -222,7 +222,7 @@ static uint8_t probe_pid_wow64(pid_t pid)
 static uint8_t probe_pe_wow64(const std::string &path)
 {
     if (path.empty()) return 0;
-    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    int fd = tt_open_regular_ro(path.c_str());
     if (fd < 0) return 0;
     uint8_t dos[64] = {};
     ssize_t n;
@@ -1987,7 +1987,7 @@ TT_ASSERT64(sizeof(STARTUPINFOW_) == 104 && sizeof(PROCESS_INFORMATION_) == 24, 
 
 bool is_pe(const std::string &unix_path)
 {
-    int fd = open(unix_path.c_str(), O_RDONLY | O_CLOEXEC);
+    int fd = tt_open_regular_ro(unix_path.c_str());
     if (fd < 0) return false;
     char mz[2] = {}; bool ok = tt_pread_all(fd, mz, 2, 0) && mz[0] == 'M' && mz[1] == 'Z';
     close(fd);
@@ -1999,9 +1999,11 @@ bool is_pe(const std::string &unix_path)
 DWORD program_error(const std::string &unix_path, int *subsys)
 {
     *subsys = 0;
-    const int fd = open(unix_path.c_str(), O_RDONLY | O_CLOEXEC);
+    int fd;
+    do { fd = open(unix_path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
     struct stat st;
     if (fd < 0 || fstat(fd, &st)) { const DWORD e = tt_errno_to_win(errno); if (fd >= 0) close(fd); return e; }
+    if (!S_ISREG(st.st_mode)) { close(fd); return S_ISDIR(st.st_mode) ? ERROR_ACCESS_DENIED : 193 /* ERROR_BAD_EXE_FORMAT */; }
     struct closer { int fd; uint8_t *more; ~closer() { close(fd); free(more); } } c{ fd, nullptr };
     /* an access list on the file itself decides (recorded); by an inherited one it starts with one of the two rights */
     if (DWORD e = tt_file_own_dacl_denies(unix_path.c_str(), 0x100020 /* FILE_EXECUTE | SYNCHRONIZE */)) return e;
@@ -2734,10 +2736,13 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
             if (e.b && !(e.flags & (3u << 16))) tt_share_hand_over_obj(holds, inh_fds[e.fd_slot], hst, e.b);
         }
     /* RH-26: keep an open fd to opt.exe across posix_spawn so an immediate rename cannot stop the child from loading it. */
-    struct exe_fd_guard { int fd; ~exe_fd_guard() { if (fd >= 0) close(fd); } } exe_fg{ open(opt.exe.c_str(), O_RDONLY | O_CLOEXEC) };
     struct stat exe_st = {};
-    bool has_exe_st = exe_fg.fd >= 0 && !fstat(exe_fg.fd, &exe_st) && S_ISREG(exe_st.st_mode);
-    if (!has_exe_st && exe_fg.fd >= 0) { close(exe_fg.fd); exe_fg.fd = -1; }
+    struct exe_fd_guard { int fd; ~exe_fd_guard() { if (fd >= 0) close(fd); } } exe_fg{ tt_open_regular_ro(opt.exe.c_str(), &exe_st) };
+    bool has_exe_st = exe_fg.fd >= 0;
+    if (has_exe_st) {
+        int fl = fcntl(exe_fg.fd, F_GETFL);
+        if (fl >= 0 && (fl & O_NONBLOCK)) (void)fcntl(exe_fg.fd, F_SETFL, fl & ~O_NONBLOCK);
+    }
     if (has_exe_st) tt_share_hand_over(holds, exe_st, 0, 0, true);
     else if (!stat(opt.exe.c_str(), &hst)) tt_share_hand_over(holds, hst, 0, 0, true);
     for (const tt_share_hold &h : holds) {

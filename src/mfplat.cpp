@@ -1131,9 +1131,15 @@ struct ThreadWork { void (*fn)(void *); void *ctx; };
 WINAPI DWORD thread_thunk(void *p)
 {
     ThreadWork *w = (ThreadWork *)p;
-    tt_com_mta_hold mta;   /* it calls the program's callbacks */
-    w->fn(w->ctx);
+    void (*fn)(void *) = w->fn;
+    void *ctx = w->ctx;
     delete w;
+    tt::UnwindUndo mta_undo((void *)nullptr, [](void *q) { if (q) tt_com_mta_usage(-1); });
+    tt_com_mta_usage(1);
+    mta_undo.held((void *)1);
+    fn(ctx);
+    mta_undo.end();
+    tt_com_mta_usage(-1);
     return 0;
 }
 }

@@ -2303,6 +2303,7 @@ LONG tt_rpc_server_inq_if_ids(void **vec_out)
         if (!tt::checked_mul(n, sizeof(RPC_IF_ID_), &snap_bytes)) return RPC_S_OUT_OF_MEMORY;
         if (snap_bytes) {
             void *probe = malloc(snap_bytes);
+            __asm__ volatile("" : "+r"(probe) :: "memory");
             if (!probe) return RPC_S_OUT_OF_MEMORY;
             free(probe);
         }

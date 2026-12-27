@@ -16629,3 +16629,14 @@ src/msxml_http.cpp                    ^test_sib_elided_malloc_p1_1440\b
 src/webservices_xml.cpp               ^test_sib_elided_malloc_p1_1440\b
 src/wic_meta.cpp                      ^test_sib_elided_malloc_p1_1440\b
 tests/test_sib_elided_malloc_p1_1440.c ^test_sib_elided_malloc_p1_1440\b
+
+# test_post140_h19_fifo_1440: Post-140 SIB-FIFO-OPEN-5/8..11/24, H19D-3/4/6, H19B-9, SIB-MTA-3, SIB-ELIDED-MALLOC-15/20
+src/spawn.cpp                        ^test_post140_h19_fifo_1440\b
+src/ntdll_ktm_syscalls.cpp           ^test_post140_h19_fifo_1440\b
+src/mfreader.cpp                     ^test_post140_h19_fifo_1440\b
+src/mftransform.cpp                  ^test_post140_h19_fifo_1440\b
+src/audio.cpp                        ^test_post140_h19_fifo_1440\b
+src/mfplat.cpp                       ^test_post140_h19_fifo_1440\b
+src/gdiplus_image.cpp                ^test_post140_h19_fifo_1440\b
+src/rpc_rt.cpp                       ^test_post140_h19_fifo_1440\b
+tests/test_post140_h19_fifo_1440.c   ^test_post140_h19_fifo_1440\b

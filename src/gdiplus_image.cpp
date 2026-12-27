@@ -425,6 +425,7 @@ static WINAPI GpStatus tt_GdipSetPropertyItem(GpImage *img, const PropertyItem_ 
     GpProp np{ snap.id, snap.type, {} };
     if (snap.length) {
         void *chk = malloc(snap.length);
+        __asm__ volatile("" : "+r"(chk) :: "memory");
         if (!chk) return OutOfMemory;
         free(chk);
         np.v.assign((const BYTE *)snap.value, (const BYTE *)snap.value + snap.length);

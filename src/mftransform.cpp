@@ -168,9 +168,15 @@ static void read_aperture(IMFMediaType_ *mt, int *x, int *y, int *w, int *h)
     if (!mt) return;
     struct { int16_t fx, ox, fy, oy; int32_t cx, cy; } area = {};
     UINT got = 0;
-    if (mt->GetBlob(MF_MT_MINIMUM_DISPLAY_APERTURE, (BYTE *)&area, sizeof area, &got) < 0 || got < sizeof area)
-        if (mt->GetBlob(MF_MT_GEOMETRIC_APERTURE, (BYTE *)&area, sizeof area, &got) < 0 || got < sizeof area)
-            return;
+    GUID k_min = MF_MT_MINIMUM_DISPLAY_APERTURE, k_geo = MF_MT_GEOMETRIC_APERTURE;
+    HRESULT hr;
+    {
+        tt::AppCall app;
+        hr = mt->GetBlob(k_min, (BYTE *)&area, sizeof area, &got);
+        if (hr < 0 || got < sizeof area)
+            hr = mt->GetBlob(k_geo, (BYTE *)&area, sizeof area, &got);
+    }
+    if (hr < 0 || got < sizeof area) return;
     if (area.cx > 0 && area.cy > 0) {
         *x = area.ox; *y = area.oy; *w = area.cx; *h = area.cy;
     }
@@ -543,6 +549,7 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
     IMFAttributes_ *attrs_ = nullptr;
     IMFAttributes_ *out_stream_attrs_ = nullptr;
     IMFMediaType_ *in_ = nullptr, *out_ = nullptr;   /* out_ is complete */
+    tt::ComBoxNode<IMFMediaType_> *in_box_ = nullptr; /* owns in_; pinned off-lock for guest CopyAllItems/read_aperture */
     IMFMediaType_ *geometry_ = nullptr;              /* the input type, completed with what the stream showed */
     UINT32 in_sample_size_ = 0, out_sample_size_ = 0;
     TtAvOut conv_;
@@ -597,6 +604,7 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
     }
     bool is_d3d11_capable() const { return (info_->video && info_->decoder) || is_videoproc(); }
     static void guest_rel_unk(void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); }
+    static void rel_mt_box(void *p) { static_cast<tt::ComBoxNode<IMFMediaType_> *>(p)->release(); }
     static void guest_unlock_buf(void *p) { tt::AppCall app; static_cast<IMFMediaBuffer_ *>(p)->Unlock(); }
     static void guest_unlock_2d(void *p) { tt::AppCall app; static_cast<IMF2DBuffer_ *>(p)->Unlock2D(); }
     static bool lock_2d_buf(IMFMediaBuffer_ *b, DWORD lock_flags, tt::CallRefs &refs,
@@ -604,8 +612,9 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
     {
         *out_b2 = nullptr; *scan0 = nullptr; *pitch = 0; *out_has_bounds = false; *out_start = nullptr; *out_cap = 0;
         IMF2DBuffer2_ *b22 = nullptr;
+        GUID iid_2d2 = IID_IMF2DBuffer2;
         HRESULT qhr;
-        { tt::AppCall app; qhr = b->QueryInterface(IID_IMF2DBuffer2, (void **)&b22); }
+        { tt::AppCall app; qhr = b->QueryInterface(iid_2d2, (void **)&b22); }
         if (qhr >= 0 && b22) {
             if (!tt_probe_com_iface(b22, 12, true)) {
                 tt::com_release_safe(b22);
@@ -625,7 +634,8 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
             }
         }
         IMF2DBuffer_ *b2 = nullptr;
-        { tt::AppCall app; qhr = b->QueryInterface(IID_IMF2DBuffer, (void **)&b2); }
+        GUID iid_2d = IID_IMF2DBuffer;
+        { tt::AppCall app; qhr = b->QueryInterface(iid_2d, (void **)&b2); }
         if (qhr >= 0 && b2) {
             if (!tt_probe_com_iface(b2, 10, true)) {
                 tt::com_release_safe(b2);
@@ -941,7 +951,7 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
         IMFMediaBuffer_ *b = nullptr;
         if (s->ConvertToContiguousBuffer(&b) < 0 || !b) return false;
         refs.hold(b);
-        GUID sub; in_->GetGUID(MF_MT_SUBTYPE, &sub);
+        GUID sub, k_sub = MF_MT_SUBTYPE; in_->GetGUID(k_sub, &sub);
         LONGLONG ts = 0, dur = 0;
         s->GetSampleTime(&ts); s->GetSampleDuration(&dur);
         f->pts = ts; f->best_effort_timestamp = ts; f->duration = dur;
@@ -950,7 +960,7 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
             AVPixelFormat pix = tt_av_pixel_format(sub, &swap);
             CustomYuvKind ck = (pix == AV_PIX_FMT_NONE) ? custom_yuv_kind(sub) : CY_NONE;
             if (pix == AV_PIX_FMT_NONE && ck == CY_NONE) return false;
-            ULONGLONG fs = 0; in_->GetUINT64(MF_MT_FRAME_SIZE, &fs);
+            ULONGLONG fs = 0; GUID k_fs = MF_MT_FRAME_SIZE; in_->GetUINT64(k_fs, &fs);
             f->width = (int)(fs >> 32); f->height = (int)(UINT)fs;
             if (ck != CY_NONE) {
                 BYTE *p = nullptr; DWORD len = 0, max_len = 0;
@@ -1009,7 +1019,8 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
             if (!tt_mem_readable(p, need)) return false;
             av.av_image_fill_arrays(f->data, f->linesize, tt_overread_guard(p, need, src_copy_), pix, f->width, f->height, 1);
             UINT32 stride = 0;
-            bool has_stride = in_->GetUINT32(MF_MT_DEFAULT_STRIDE, &stride) >= 0 && stride != 0;
+            GUID k_stride = MF_MT_DEFAULT_STRIDE;
+            bool has_stride = in_->GetUINT32(k_stride, &stride) >= 0 && stride != 0;
             bool flip_in = (has_stride && (int32_t)stride < 0) || (is_videoproc() && !has_stride && is_rgb_subtype(sub));
             if (flip_in && f->data[0] && !f->data[1]) {
                 f->data[0] += (ptrdiff_t)f->linesize[0] * (f->height - 1);
@@ -1431,8 +1442,8 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
     /* Software VideoProcessorMFT fallback when FFmpeg/libswscale is absent (e.g. i386). */
     HRESULT vp_sw_convert(IMFSample_ **out, tt::CallRefs &refs, bool flip, LONGLONG ts)
     {
-        GUID isub{}; ULONGLONG ifs = 0;
-        if (in_->GetGUID(MF_MT_SUBTYPE, &isub) < 0 || in_->GetUINT64(MF_MT_FRAME_SIZE, &ifs) < 0) return E_INVALIDARG;
+        GUID isub{}, k_sub = MF_MT_SUBTYPE, k_fs = MF_MT_FRAME_SIZE; ULONGLONG ifs = 0;
+        if (in_->GetGUID(k_sub, &isub) < 0 || in_->GetUINT64(k_fs, &ifs) < 0) return E_INVALIDARG;
         int iw = (int)(UINT32)(ifs >> 32), ih = (int)(UINT32)ifs;
         int ow = conv_.w, oh = conv_.h;
         if (iw <= 0 || ih <= 0 || iw > 16384 || ih > 16384 || ow <= 0 || oh <= 0 || ow > 16384 || oh > 16384)
@@ -1482,7 +1493,8 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
             if (in_bpp > 0) {
                 LONG row = (LONG)sw_row_bytes(in_pix, iw);
                 UINT32 stride = 0;
-                bool has_s = in_->GetUINT32(MF_MT_DEFAULT_STRIDE, &stride) >= 0 && stride != 0;
+                GUID k_stride = MF_MT_DEFAULT_STRIDE;
+                bool has_s = in_->GetUINT32(k_stride, &stride) >= 0 && stride != 0;
                 bool flip_in = (has_s && (int32_t)stride < 0) || (!has_s && is_rgb_subtype(isub));
                 if (flip_in) { sp += (ptrdiff_t)row * (ih - 1); spitch = -row; }
                 else spitch = row;
@@ -1934,7 +1946,7 @@ public:
         if (pkt_) av.av_packet_free(&pkt_);
         if (tex_pool_) tt_mf_texture_pool_release(tex_pool_);
         if (d3d_mgr_) d3d_mgr_->release();
-        if (in_) in_->Release();
+        if (in_box_) in_box_->release();
         if (out_) out_->Release();
         if (out_ref_) out_ref_->Release();
         if (geometry_) geometry_->Release();
@@ -2186,22 +2198,26 @@ public:
         *type = nullptr;
         if (id) return MF_E_INVALIDSTREAMNUMBER;
         tt::CallRefs refs;
+        pin_self(refs);
         IMFMediaType_ *res = nullptr;
         IMFMediaType_ *drop = nullptr;
+        tt::ComBoxNode<IMFMediaType_> *vp_in = nullptr;
         bool held = false;
         HRESULT ret = S_OK;
         {
             UnwindLock l(lock_);
             do {
             if (is_videoproc()) {
-                if (!in_) { ret = MF_E_NO_MORE_TYPES; break; }
+                if (!in_box_) { ret = MF_E_NO_MORE_TYPES; break; }
                 if (i == 0) {
                     IMFMediaType_ *mt = nullptr;
                     HRESULT hr = tt_mf_create_media_type(&mt);
                     if (hr < 0 || !mt) { ret = hr < 0 ? hr : E_OUTOFMEMORY; break; }
                     refs.hold(mt);
                     held = true;
-                    { tt::AppCall app; in_->CopyAllItems(mt); }
+                    vp_in = in_box_;
+                    vp_in->pin();
+                    refs.hold(vp_in, rel_mt_box);
                     res = mt;
                     break;
                 }
@@ -2478,6 +2494,7 @@ public:
             } while (0);
         }
         if (drop) drop->Release();
+        if (vp_in) { tt::AppCall app; vp_in->ptr->CopyAllItems(res); }
         if (ret < 0) { if (res && !held) res->Release(); return ret; }
         if (res && !held) refs.hold(res);
         if (!tt_poke(type, res)) return E_POINTER;
@@ -2499,18 +2516,20 @@ public:
     {
         if (id) return MF_E_INVALIDSTREAMNUMBER;
         tt::CallRefs refs;
+        pin_self(refs);
         IMFMediaType_ *type = nullptr;
         HRESULT chr = snapshot_type(user_type, refs, &type);
         if (chr < 0) return chr;
         bool keep_user = is_videoproc() && type && !(flags & MFT_SET_TYPE_TEST_ONLY);
-        if (keep_user) { { tt::AppCall app; user_type->AddRef(); } refs.hold(user_type); }
+        if (keep_user) { { tt::AppCall app; user_type->AddRef(); } refs.hold(user_type, guest_rel_unk); }
         HRESULT res = S_OK;
         {
             UnwindLock l(lock_);
             if (!type) {
                 if (!(flags & MFT_SET_TYPE_TEST_ONLY)) {
                     close_decoder(refs);
-                    if (in_) { refs.hold(in_); in_ = nullptr; }
+                    if (in_box_) { refs.hold(in_box_, rel_mt_box); in_box_ = nullptr; }
+                    in_ = nullptr;
                     in_sample_size_ = 0;
                     has_dmo_in_mt_ = false;
                     dmo_in_fmt_ = tt::TryBuf();
@@ -2618,7 +2637,7 @@ public:
                     if (res >= 0) {
                         IMFMediaType_ *t = nullptr;
                         if (is_videoproc()) {
-                            refs.give(t = user_type);
+                            t = user_type;
                         } else if (is_colorconv() || is_resizer()) {
                             TtAvOut o;
                             if (tt_av_output_type(type, type, &o, &t) < 0 || !t) {
@@ -2651,10 +2670,13 @@ public:
                             }
                         }
                         IMFMediaType_ *geom = nullptr;
-                        if (!t || tt_mf_create_media_type(&geom) < 0 || !geom) {
-                            if (t) refs.hold(t);
+                        auto *in_nb = t ? new (std::nothrow) tt::ComBoxNode<IMFMediaType_>(t) : nullptr;
+                        if (!t || !in_nb || tt_mf_create_media_type(&geom) < 0 || !geom) {
+                            delete in_nb;
+                            if (t && !is_videoproc()) refs.hold(t);
                             res = E_OUTOFMEMORY;
                         } else {
+                            if (is_videoproc()) refs.give(user_type);
                             type->CopyAllItems(geom);
                             if (is_resampler()) {
                                 t->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
@@ -2679,7 +2701,8 @@ public:
                                 t->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &new_sr);
                                 if (tt_guid_eq(old_sub, sub) && old_ch == new_ch && old_sr == new_sr) keep_out = true;
                             }
-                            if (in_) refs.hold(in_);
+                            if (in_box_) refs.hold(in_box_, rel_mt_box);
+                            in_box_ = in_nb;
                             in_ = t;
                             in_sample_size_ = new_in_sz;
                             has_dmo_in_mt_ = false;
@@ -2706,11 +2729,24 @@ public:
     {
         if (id) return MF_E_INVALIDSTREAMNUMBER;
         tt::CallRefs refs;
+        pin_self(refs);
         IMFMediaType_ *type = nullptr;
         HRESULT chr = snapshot_type(user_type, refs, &type);
         if (chr < 0) return chr;
         bool keep_user = is_h264dec() && type && !(flags & MFT_SET_TYPE_TEST_ONLY);
         if (keep_user) { { tt::AppCall app; user_type->AddRef(); } refs.hold(user_type); }
+        int src_x = 0, src_y = 0, src_w = 0, src_h = 0;
+        if (is_videoproc() && type) {
+            tt::ComBoxNode<IMFMediaType_> *in_snap = nullptr;
+            {
+                tt::ScopedLock l(lock_);
+                if (!in_box_) return MF_E_TRANSFORM_TYPE_NOT_SET;
+                in_snap = in_box_;
+                in_snap->pin();
+            }
+            refs.hold(in_snap, rel_mt_box);
+            read_aperture(in_snap->ptr, &src_x, &src_y, &src_w, &src_h);
+        }
         HRESULT res = S_OK;
         {
             UnwindLock l(lock_);
@@ -2728,8 +2764,6 @@ public:
                 }
             } else {
                 if (!in_) return MF_E_TRANSFORM_TYPE_NOT_SET;
-                int src_x = 0, src_y = 0, src_w = 0, src_h = 0;
-                if (is_videoproc()) read_aperture(in_, &src_x, &src_y, &src_w, &src_h);   /* the program's object: before anything changes */
                 GUID major, sub;
                 if (type->GetGUID(MF_MT_MAJOR_TYPE, &major) < 0 || type->GetGUID(MF_MT_SUBTYPE, &sub) < 0) return MF_E_INVALIDMEDIATYPE;
                 if (!tt_guid_eq(major, info_->video ? MFMediaType_Video : MFMediaType_Audio)) return MF_E_INVALIDMEDIATYPE;
@@ -2931,19 +2965,20 @@ public:
         *type = nullptr;
         if (id) return MF_E_INVALIDSTREAMNUMBER;
         tt::CallRefs refs;
-        IMFMediaType_ *mt = nullptr;
-        HRESULT hr = S_OK;
+        pin_self(refs);
+        tt::ComBoxNode<IMFMediaType_> *in_snap = nullptr;
         {
-            UnwindLock l(lock_);
-            if (!in_) return MF_E_TRANSFORM_TYPE_NOT_SET;
-            hr = tt_mf_create_media_type(&mt);
-            if (hr >= 0 && mt) {
-                refs.hold(mt);
-                tt::AppCall app;
-                in_->CopyAllItems(mt);
-            }
+            tt::ScopedLock l(lock_);
+            if (!in_box_) return MF_E_TRANSFORM_TYPE_NOT_SET;
+            in_snap = in_box_;
+            in_snap->pin();
         }
+        refs.hold(in_snap, rel_mt_box);
+        IMFMediaType_ *mt = nullptr;
+        HRESULT hr = tt_mf_create_media_type(&mt);
         if (hr < 0 || !mt) return hr < 0 ? hr : E_OUTOFMEMORY;
+        refs.hold(mt);
+        { tt::AppCall app; in_snap->ptr->CopyAllItems(mt); }
         if (!tt_poke(type, mt)) return E_POINTER;
         refs.give(mt);
         return S_OK;
@@ -3090,7 +3125,8 @@ public:
             else if ((!is_h264dec() && output_ready()) || draining_) hr = MF_E_NOTACCEPTING;
             else {
                 UINT32 disc = 0;
-                { tt::AppCall app; if (sample->GetUINT32(MFSampleExtension_Discontinuity, &disc) >= 0 && disc) discontinuity_ = true; }
+                GUID k_disc = MFSampleExtension_Discontinuity;
+                { tt::AppCall app; if (sample->GetUINT32(k_disc, &disc) >= 0 && disc) discontinuity_ = true; }
                 if (!compressed() || is_mp3dec()) {
                     refs.give(raw_ = sample);
                     mp3_pos_ = 0;
@@ -3157,7 +3193,8 @@ public:
                                         pkt->pts = sample->GetSampleTime(&ts) >= 0 ? ts : AV_NOPTS_VALUE;
                                         if (sample->GetSampleDuration(&dur) >= 0) pkt->duration = dur;
                                         UINT32 key = 0;
-                                        if (sample->GetUINT32(MFSampleExtension_CleanPoint, &key) >= 0 && key) pkt->flags |= AV_PKT_FLAG_KEY;
+                                        GUID k_cp = MFSampleExtension_CleanPoint;
+                                        if (sample->GetUINT32(k_cp, &key) >= 0 && key) pkt->flags |= AV_PKT_FLAG_KEY;
                                     }
                                     int r = av.avcodec_send_packet(dec_, pkt);
                                     if (r == AVERROR(EAGAIN)) hr = MF_E_NOTACCEPTING;
@@ -3230,8 +3267,8 @@ public:
                     bool want_d3d_out = !dst && snap_mgr != nullptr && dxgi_format_for_subtype(snap_out_sub) != 0;
                     bool override_flip = use_2d_dst || want_d3d_out, flip_val = false;
                     if (!override_flip && is_wmvdec() && out_) {
-                        GUID osub = {};
-                        { tt::AppCall app; out_->GetGUID(MF_MT_SUBTYPE, &osub); }
+                        GUID osub = {}, k_sub = MF_MT_SUBTYPE;
+                        { tt::AppCall app; out_->GetGUID(k_sub, &osub); }
                         override_flip = true;
                         flip_val = is_rgb_subtype(osub) && wmv_flip_;
                         if (is_rgb_subtype(osub)) wmv_flip_decided_ = true;
@@ -3382,6 +3419,7 @@ public:
                                 UINT32 disc = 0;
                                 bool has_disc = s->GetUINT32(MFSampleExtension_Discontinuity, &disc) >= 0 && disc;
                                 {
+                                    GUID k_cp = MFSampleExtension_CleanPoint, k_disc = MFSampleExtension_Discontinuity;
                                     tt::AppCall app;
                                     DWORD clen = 0;
                                     if (is_h264dec()) {
@@ -3394,8 +3432,8 @@ public:
                                     if (clen) dst_buf->SetCurrentLength(clen);
                                     dst->SetSampleTime(t);
                                     if (has_dur) dst->SetSampleDuration(d);
-                                    dst->SetUINT32(MFSampleExtension_CleanPoint, 1);
-                                    if (has_disc) dst->SetUINT32(MFSampleExtension_Discontinuity, 1);
+                                    dst->SetUINT32(k_cp, 1);
+                                    if (has_disc) dst->SetUINT32(k_disc, 1);
                                 }
                                 res = S_OK;
                             }
@@ -3433,12 +3471,13 @@ public:
                                         bool has_dur = s->GetSampleDuration(&d) >= 0;
                                         UINT32 disc = 0;
                                         bool has_disc = s->GetUINT32(MFSampleExtension_Discontinuity, &disc) >= 0 && disc;
+                                        GUID k_cp = MFSampleExtension_CleanPoint, k_disc = MFSampleExtension_Discontinuity;
                                         tt::AppCall app;
                                         db->SetCurrentLength(slen);
                                         dst->SetSampleTime(t);
                                         if (has_dur) dst->SetSampleDuration(d);
-                                        dst->SetUINT32(MFSampleExtension_CleanPoint, (is_colorconv() || is_resizer()) ? 0u : 1u);
-                                        if (has_disc) dst->SetUINT32(MFSampleExtension_Discontinuity, 1);
+                                        dst->SetUINT32(k_cp, (is_colorconv() || is_resizer()) ? 0u : 1u);
+                                        if (has_disc) dst->SetUINT32(k_disc, 1);
                                     }
                                 }
                             }
@@ -3573,13 +3612,14 @@ public:
                         res = E_POINTER;
                     } else {
                         {
+                            GUID k_cp = MFSampleExtension_CleanPoint, k_disc = MFSampleExtension_Discontinuity;
                             tt::AppCall app;
                             db->SetCurrentLength(take);
                             if (take) {
                                 dst->SetSampleTime(sample_ts);
                                 dst->SetSampleDuration(dur);
-                                dst->SetUINT32(MFSampleExtension_CleanPoint, 1);
-                                if (had_discont) dst->SetUINT32(MFSampleExtension_Discontinuity, 1);
+                                dst->SetUINT32(k_cp, 1);
+                                if (had_discont) dst->SetUINT32(k_disc, 1);
                             }
                         }
                         if (!take) {
@@ -5045,8 +5085,12 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFAttributes, &IID_IMFActivate }); }
     HRESULT WINAPI ActivateObject(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        GUID iid_g;
+        memcpy(&iid_g, piid, sizeof iid_g);
         tt::CallRefs refs;
         AddRef();
         refs.hold(this);
@@ -5070,7 +5114,7 @@ public:
         if (existing) {
             refs.hold(existing, unpin_box);
             HRESULT hr = E_NOINTERFACE;
-            if (tt_probe_com_iface(existing->p, 3, true)) { tt::AppCall app; hr = static_cast<IMFTransform_ *>(existing->p)->QueryInterface(iid, out); }
+            if (tt_probe_com_iface(existing->p, 3, true)) { tt::AppCall app; hr = static_cast<IMFTransform_ *>(existing->p)->QueryInterface(iid_g, out); }
             return hr;
         }
         IMFTransform_ *created = nullptr;
@@ -5078,12 +5122,14 @@ public:
         if (factory) {
             refs.hold(factory, unpin_box);
             IClassFactory_mft *cf = nullptr;
-            if (tt_probe_com_iface(factory->p, 3, true)) { tt::AppCall app; hr = factory->p->QueryInterface(IID_IClassFactory, (void **)&cf); }
+            GUID iid_cf = IID_IClassFactory;
+            if (tt_probe_com_iface(factory->p, 3, true)) { tt::AppCall app; hr = factory->p->QueryInterface(iid_cf, (void **)&cf); }
             else hr = E_NOINTERFACE;
             refs.undo(factory);
             if (hr >= 0 && cf) {
                 refs.hold(cf, [](void *p) { tt::com_release_safe(static_cast<IClassFactory_mft *>(p)); });
-                if (tt_probe_com_iface(cf, 4, true)) { tt::AppCall app; hr = cf->CreateInstance(nullptr, IID_IMFTransform, (void **)&created); }
+                GUID iid_mft = IID_IMFTransform;
+                if (tt_probe_com_iface(cf, 4, true)) { tt::AppCall app; hr = cf->CreateInstance(nullptr, iid_mft, (void **)&created); }
                 else hr = E_INVALIDARG;
                 refs.undo(cf);
             } else if (hr >= 0) {
@@ -5105,7 +5151,7 @@ public:
         }
         refs.hold(use, unpin_box);
         if (discard) discard->unpin();
-        { tt::AppCall app; hr = static_cast<IMFTransform_ *>(use->p)->QueryInterface(iid, out); }
+        { tt::AppCall app; hr = static_cast<IMFTransform_ *>(use->p)->QueryInterface(iid_g, out); }
         return hr;
     }
     HRESULT WINAPI ShutdownObject() override
@@ -5114,8 +5160,9 @@ public:
         { tt::ScopedLock l(lock_); obj = object_; object_ = nullptr; }
         if (obj) {
             IMFShutdown_ *sd = nullptr;
+            GUID iid_sd = IID_IMFShutdown;
             HRESULT qhr = E_NOINTERFACE;
-            if (tt_probe_com_iface(obj->p, 3, true)) { tt::AppCall app; qhr = obj->p->QueryInterface(IID_IMFShutdown, (void **)&sd); }
+            if (tt_probe_com_iface(obj->p, 3, true)) { tt::AppCall app; qhr = obj->p->QueryInterface(iid_sd, (void **)&sd); }
             if (qhr >= 0 && sd) {
                 if (tt_probe_com_iface(sd, 4, true)) { tt::AppCall app; sd->Shutdown(); }
                 tt::com_release_safe(sd);

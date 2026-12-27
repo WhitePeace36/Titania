@@ -15,8 +15,10 @@
 #include "mf_ffmpeg.h"
 #include "mf_d3d.h"
 #include "mf_dxva_ifaces.h"
+#include "util/fd_io.h"
 #include "util/file_url.h"
 #include "util/guid.h"
+#include "util/io_threads.h"
 #include "util/locked_copy.h"
 #include "util/call_refs.h"
 #include "util/unwind_lock.h"
@@ -568,17 +570,19 @@ public:
             Stream *s = stream(index);
             if (!s) return MF_E_INVALIDSTREAMNUMBER;
             GUID major, sub, nmajor, nsub;
+            GUID k_maj = MF_MT_MAJOR_TYPE, k_sub = MF_MT_SUBTYPE;
             {
                 tt::AppCall app;
-                if (type->GetGUID(MF_MT_MAJOR_TYPE, &major) < 0 || type->GetGUID(MF_MT_SUBTYPE, &sub) < 0) return MF_E_INVALIDMEDIATYPE;
+                if (type->GetGUID(k_maj, &major) < 0 || type->GetGUID(k_sub, &sub) < 0) return MF_E_INVALIDMEDIATYPE;
             }
             s->native->GetGUID(MF_MT_MAJOR_TYPE, &nmajor);
             s->native->GetGUID(MF_MT_SUBTYPE, &nsub);
             if (!tt_guid_eq(major, nmajor)) return MF_E_INVALIDMEDIATYPE;
             UINT bind = 0;
+            GUID k_bind = MF_SA_D3D11_BINDFLAGS;
             {
                 tt::AppCall app;
-                if (dxgi_ && tt_guid_eq(major, MFMediaType_Video) && type->GetUINT32(MF_SA_D3D11_BINDFLAGS, &bind) >= 0 && bind) bind_extra_ = bind;   /* on the output type too */
+                if (dxgi_ && tt_guid_eq(major, MFMediaType_Video) && type->GetUINT32(k_bind, &bind) >= 0 && bind) bind_extra_ = bind;   /* on the output type too */
             }
             IMFMediaType_ *t = nullptr;
             if (tt_guid_eq(sub, nsub)) {   /* the native type */
@@ -873,9 +877,9 @@ public:
         if (!media_type) return E_POINTER;
         if (!tt_probe_com_iface(media_type, 33, true)) return E_INVALIDARG;
         SelfPin<SourceReader> self_pin(this);
-        GUID major = {};
+        GUID major = {}, k_maj = MF_MT_MAJOR_TYPE;
         HRESULT ghr;
-        { tt::AppCall app; ghr = media_type->GetGUID(MF_MT_MAJOR_TYPE, &major); }
+        { tt::AppCall app; ghr = media_type->GetGUID(k_maj, &major); }
         if (ghr < 0) return MF_E_INVALIDMEDIATYPE;
         IMFMediaType_ *copy = nullptr;
         HRESULT hr = tt_mf_create_media_type(&copy);
@@ -927,21 +931,23 @@ public:
         if (!tt_probe_com_iface(transform, 3, true)) return E_INVALIDARG;
         SelfPin<SourceReader> self_pin(this);
         IMFTransform_ *mft = nullptr;
+        GUID iid_mft = IID_IMFTransform;
         HRESULT hr;
-        { tt::AppCall app; hr = transform->QueryInterface(IID_IMFTransform, (void **)&mft); }
+        { tt::AppCall app; hr = transform->QueryInterface(iid_mft, (void **)&mft); }
         tt::CallRefs mft_refs;
         if (hr >= 0 && mft) {
             mft_refs.hold(mft, [](void *p) { tt::com_release_safe((IMFTransform_ *)p); });
         } else {
             mft = nullptr;
             IMFActivate_ *act = nullptr;
+            GUID iid_act = IID_IMFActivate;
             HRESULT ahr;
-            { tt::AppCall app; ahr = transform->QueryInterface(IID_IMFActivate, (void **)&act); }
+            { tt::AppCall app; ahr = transform->QueryInterface(iid_act, (void **)&act); }
             if (ahr >= 0 && act) {
                 tt::CallRefs act_refs;
                 act_refs.hold(act, [](void *p) { tt::com_release_safe((IMFActivate_ *)p); });
                 if (!tt_probe_com_iface(act, 34, true)) return E_INVALIDARG;
-                { tt::AppCall app; hr = act->ActivateObject(IID_IMFTransform, (void **)&mft); }
+                { tt::AppCall app; hr = act->ActivateObject(iid_mft, (void **)&mft); }
                 if (hr >= 0 && mft) mft_refs.hold(mft, [](void *p) { tt::com_release_safe((IMFTransform_ *)p); });
             }
         }
@@ -1069,13 +1075,14 @@ public:
             delete rawp;
             if (!ok) return false;
         } else if (url && *url) {
-            FILE *f = fopen(url, "rbe");
-            if (!f) return false;
-            size_t got;
-            while ((got = fread(tmp, 1, sizeof tmp, f)) > 0) {
-                if (!raw.append(tmp, got)) { fclose(f); return false; }
+            int fd = tt_open_regular_ro(url);
+            if (fd < 0) return false;
+            ssize_t got;
+            while ((got = tt_read_some_fd(fd, tmp, sizeof tmp)) > 0) {
+                if (!raw.append(tmp, (size_t)got)) { close(fd); return false; }
             }
-            fclose(f);
+            close(fd);
+            if (got < 0) return false;
         } else return false;
         if (raw.size() < 44 || memcmp(raw.data(), "RIFF", 4) || memcmp(raw.data() + 8, "WAVE", 4)) return false;
         WORD fmt_tag = 0, ch = 0, align = 0, bits = 0;
@@ -1168,20 +1175,25 @@ public:
         if (!type) return E_POINTER;
         if (!match_stream(idx)) return MF_E_INVALIDSTREAMNUMBER;
         if (!tt_probe_com_iface(type, 33, true)) return E_INVALIDARG;
+        SelfPin<WavSourceReader> self_pin(this);
         GUID maj = {}, sub = {};
+        GUID k_maj = MF_MT_MAJOR_TYPE, k_sub = MF_MT_SUBTYPE;
         HRESULT mhr, shr = E_FAIL;
-        { tt::AppCall app; mhr = type->GetGUID(MF_MT_MAJOR_TYPE, &maj); if (mhr >= 0) shr = type->GetGUID(MF_MT_SUBTYPE, &sub); }
+        { tt::AppCall app; mhr = type->GetGUID(k_maj, &maj); if (mhr >= 0) shr = type->GetGUID(k_sub, &sub); }
         if (mhr < 0 || shr < 0) return E_INVALIDARG;
         if (!tt_guid_eq(maj, MFMediaType_Audio)) return MF_E_INVALIDMEDIATYPE;
         if (!tt_guid_eq(sub, MFAudioFormat_PCM) && !tt_guid_eq(sub, MFAudioFormat_Float)) return MF_E_TOPO_CODEC_NOT_FOUND;
+        tt::CallRefs refs;
         IMFMediaType_ *clone = nullptr, *old = nullptr;
-        if (tt_mf_create_media_type(&clone) < 0) return E_OUTOFMEMORY;
+        if (tt_mf_create_media_type(&clone) < 0 || !clone) return E_OUTOFMEMORY;
+        refs.hold(clone);
         native_->CopyAllItems(clone);
         { tt::AppCall app; type->CopyAllItems(clone); }
         {
             tt::ScopedLock l(lock_);
             old = current_;
             current_ = clone;
+            refs.give(clone);
         }
         if (old) old->Release();
         return S_OK;
@@ -1379,6 +1391,9 @@ static WINAPI HRESULT tt_MFCreateSourceReaderFromURL(const WCHAR *url, IMFAttrib
     tt::CallRefs refs;
     refs.hold(u, free);
     if (!strstr(u, "://")) {
+        struct stat st;
+        if (stat(u, &st) == 0 && !S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode))
+            return MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
         IMFByteStream_ *bs = nullptr;
         HRESULT hr = tt_mf_open_media_url(url, &bs);
         if (hr < 0) return hr;
@@ -1425,9 +1440,14 @@ static void prepare_vp_out_type(IMFMediaType_ *dst, IMFMediaType_ *req, IMFMedia
     dst->DeleteItem(MF_MT_DEFAULT_STRIDE);
     dst->DeleteItem(MF_MT_PIXEL_ASPECT_RATIO);
     ULONGLONG req_fs = 0;
-    if (req && req->GetUINT64(MF_MT_FRAME_SIZE, &req_fs) >= 0 && (UINT32)(req_fs >> 32) && (UINT32)req_fs) {
-        dst->SetUINT64(MF_MT_FRAME_SIZE, req_fs);
-        return;
+    if (req) {
+        GUID k_fs = MF_MT_FRAME_SIZE;
+        HRESULT fhr;
+        { tt::AppCall app; fhr = req->GetUINT64(k_fs, &req_fs); }
+        if (fhr >= 0 && (UINT32)(req_fs >> 32) && (UINT32)req_fs) {
+            dst->SetUINT64(MF_MT_FRAME_SIZE, req_fs);
+            return;
+        }
     }
     ULONGLONG fs = 0, par = 0;
     if (nat && nat->GetUINT64(MF_MT_FRAME_SIZE, &fs) >= 0 &&
@@ -1532,7 +1552,7 @@ class GenericSourceReader final : public tt::Com<GenericSourceReader, tt_mf_ifac
         tt::UnwindUndo u(nullptr, start_over_unwind, /*at_end=*/true);
         {
             tt::ScopedLock sl(start_lock_);
-            while (starting_ && !tt_process_only_exiter()) pthread_cond_wait(&start_cv_, &start_lock_);   /* Win11 sweep170: sent=0 */
+            while (starting_ && !tt_process_only_exiter()) tt_cond_wait_look(&start_cv_, &start_lock_);   /* Win11 sweep170: sent=0 */
             if (starting_) return MF_E_SHUTDOWN;
             starting_ = true;
             u.held(this);
@@ -1563,9 +1583,9 @@ class GenericSourceReader final : public tt::Com<GenericSourceReader, tt_mf_ifac
         tt::CallRefs refs;
         PROPVARIANT pv = {};
         if (has_pos) { pv.vt = VT_I8; pv.hVal = pos_val; }
-        static constexpr GUID kGuidNull = {};
+        GUID guid_null = {};
         HRESULT hr;
-        { tt::AppCall app; hr = source_->Start(pd_, &kGuidNull, &pv); }
+        { tt::AppCall app; hr = source_->Start(pd_, &guid_null, &pv); }
         if (hr < 0) return hr;
         bool got_started = false;
         DWORD got_streams = 0;
@@ -1605,8 +1625,9 @@ class GenericSourceReader final : public tt::Com<GenericSourceReader, tt_mf_ifac
                     tt::IUnknown *u = (tt::IUnknown *)v.punkVal;
                     refs.hold(u, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
                     IMFMediaStream_ *ms = nullptr;
+                    GUID iid_ms = IID_IMFMediaStream;
                     HRESULT qhr = E_FAIL;
-                    if (tt_probe_com_slots(u, { 0 })) { tt::AppCall app; qhr = u->QueryInterface(IID_IMFMediaStream, (void **)&ms); }
+                    if (tt_probe_com_slots(u, { 0 })) { tt::AppCall app; qhr = u->QueryInterface(iid_ms, (void **)&ms); }
                     if (qhr >= 0 && ms) {
                         if (!tt_probe_com_iface(ms, 10, true)) {
                             tt::com_release_safe(ms);
@@ -1789,9 +1810,9 @@ public:
             }
             if (si.native) {
                 if (!tt_probe_com_slots(si.native, { 10, 32 })) return E_INVALIDARG;
-                GUID maj = {};
+                GUID maj = {}, k_maj = MF_MT_MAJOR_TYPE;
                 HRESULT ghr2;
-                { tt::AppCall app; ghr2 = si.native->GetGUID(MF_MT_MAJOR_TYPE, &maj); }
+                { tt::AppCall app; ghr2 = si.native->GetGUID(k_maj, &maj); }
                 if (ghr2 >= 0) {
                     si.video = tt_guid_eq(maj, MFMediaType_Video);
                     si.audio = tt_guid_eq(maj, MFMediaType_Audio);
@@ -1948,26 +1969,30 @@ public:
         bool nat_raw_vid = false;
         if (nat) {
             GUID major = {}, sub = {}, nmajor = {}, nsub = {};
+            GUID k_maj = MF_MT_MAJOR_TYPE, k_sub = MF_MT_SUBTYPE;
             HRESULT mhr, shr = E_FAIL;
-            { tt::AppCall app; mhr = type->GetGUID(MF_MT_MAJOR_TYPE, &major); if (mhr >= 0) shr = type->GetGUID(MF_MT_SUBTYPE, &sub); }
+            { tt::AppCall app; mhr = type->GetGUID(k_maj, &major); if (mhr >= 0) shr = type->GetGUID(k_sub, &sub); }
             if (mhr < 0 || shr < 0)
                 return E_INVALIDARG;
-            nat->GetGUID(MF_MT_MAJOR_TYPE, &nmajor);
-            nat->GetGUID(MF_MT_SUBTYPE, &nsub);
+            { tt::AppCall app; nat->GetGUID(k_maj, &nmajor); nat->GetGUID(k_sub, &nsub); }
             if (!tt_guid_eq(major, nmajor)) return MF_E_INVALIDMEDIATYPE;
             bool same_native = tt_guid_eq(sub, nsub);
             if (same_native && tt_guid_eq(major, MFMediaType_Audio)) {
                 UINT32 nb = 0, rb = 0, nc = 0, rc = 0, ns = 0, rs = 0;
-                HRESULT bhr, chr, srhr;
+                GUID k_bps = MF_MT_AUDIO_BITS_PER_SAMPLE, k_ch = MF_MT_AUDIO_NUM_CHANNELS, k_sr = MF_MT_AUDIO_SAMPLES_PER_SECOND;
+                HRESULT bhr, chr, srhr, nbhr, nchr, nsrhr;
                 {
                     tt::AppCall app;
-                    bhr = type->GetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, &rb);
-                    chr = type->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &rc);
-                    srhr = type->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &rs);
+                    bhr = type->GetUINT32(k_bps, &rb);
+                    chr = type->GetUINT32(k_ch, &rc);
+                    srhr = type->GetUINT32(k_sr, &rs);
+                    nbhr = nat->GetUINT32(k_bps, &nb);
+                    nchr = nat->GetUINT32(k_ch, &nc);
+                    nsrhr = nat->GetUINT32(k_sr, &ns);
                 }
-                if ((nat->GetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, &nb) >= 0 && bhr >= 0 && nb != rb) ||
-                    (nat->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &nc) >= 0 && chr >= 0 && nc != rc) ||
-                    (nat->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &ns) >= 0 && srhr >= 0 && ns != rs))
+                if ((nbhr >= 0 && bhr >= 0 && nb != rb) ||
+                    (nchr >= 0 && chr >= 0 && nc != rc) ||
+                    (nsrhr >= 0 && srhr >= 0 && ns != rs))
                     same_native = false;
             }
             if (same_native) {
@@ -2014,8 +2039,11 @@ public:
         IMFMediaType_ *final_mt = t;
         if (want_dec_mft) {
             IMFMediaType_ *native_ref = nullptr, *cur_ref = nullptr;
-            if (nat && tt_mf_create_media_type(&native_ref) >= 0 && native_ref)
-                nat->CopyAllItems(native_ref);
+            if (nat && tt_mf_create_media_type(&native_ref) >= 0 && native_ref) {
+                tt::UnwindUndo nr_undo(native_ref, [](void *p) { if (p && !tt_unwind_ending) static_cast<IMFMediaType_ *>(p)->Release(); });
+                { tt::AppCall app; nat->CopyAllItems(native_ref); }
+                nr_undo.end();
+            }
             if (tt_mf_create_media_type(&cur_ref) >= 0 && cur_ref)
                 t->CopyAllItems(cur_ref);
 
@@ -2024,19 +2052,21 @@ public:
                 IMFAttributes_ *ma = nullptr;
                 if (cand->GetAttributes(&ma) >= 0 && ma) {
                     static constexpr GUID MF_SA_D3D11_AWARE_ = { 0x206b4fc8, 0xfcf9, 0x4c51, { 0xaf, 0xe3, 0x97, 0x64, 0x36, 0x9e, 0x33, 0xa0 } };
+                    GUID k_d3d = MF_SA_D3D_AWARE, k_d3d11 = MF_SA_D3D11_AWARE_;
                     UINT32 aware = 0, aware11 = 0;
-                    bool ok = (ma->GetUINT32(MF_SA_D3D_AWARE, &aware) >= 0 && aware) ||
-                              (ma->GetUINT32(MF_SA_D3D11_AWARE_, &aware11) >= 0 && aware11);
+                    bool ok = (ma->GetUINT32(k_d3d, &aware) >= 0 && aware) ||
+                              (ma->GetUINT32(k_d3d11, &aware11) >= 0 && aware11);
                     ma->Release();
                     if (ok) cand->ProcessMessage(2 /* MFT_MESSAGE_SET_D3D_MANAGER */, (ULONG_PTR)d3d_mgr_);
                 }
             };
             auto try_set_direct_out = [&](IMFTransform_ *cand, const GUID &want_sub) -> bool {
+                GUID k_sub = MF_MT_SUBTYPE;
                 for (DWORD j = 0; j < 32; j++) {
                     IMFMediaType_ *avail = nullptr;
                     if (cand->GetOutputAvailableType(0, j, &avail) < 0 || !avail) break;
                     GUID asub = {};
-                    bool match = (avail->GetGUID(MF_MT_SUBTYPE, &asub) >= 0 && tt_guid_eq(asub, want_sub));
+                    bool match = (avail->GetGUID(k_sub, &asub) >= 0 && tt_guid_eq(asub, want_sub));
                     if (match && cand->SetOutputType(0, avail, 0) >= 0) {
                         avail->Release();
                         return true;
@@ -2171,24 +2201,28 @@ public:
             if (use_tail_type) {
                 IMFMediaType_ *actual_out = nullptr;
                 if (tail->GetOutputCurrentType(0, &actual_out) >= 0 && actual_out) {
-                    if (tt_guid_eq(nmajor_saved, MFMediaType_Video)) actual_out->SetUINT32(MF_MT_COMPRESSED, 0);
+                    GUID k_comp = MF_MT_COMPRESSED;
+                    if (tt_guid_eq(nmajor_saved, MFMediaType_Video)) actual_out->SetUINT32(k_comp, 0);
                     if (!vp_mft) {
                         ULONGLONG u64 = 0;
                         UINT32 u32 = 0;
-                        if (actual_out->GetUINT64(MF_MT_FRAME_RATE, &u64) < 0 &&
+                        GUID k_fr = MF_MT_FRAME_RATE;
+                        if (actual_out->GetUINT64(k_fr, &u64) < 0 &&
                             ((cur_ref && cur_ref->GetUINT64(MF_MT_FRAME_RATE, &u64) >= 0) ||
                              (native_ref && native_ref->GetUINT64(MF_MT_FRAME_RATE, &u64) >= 0)))
-                            actual_out->SetUINT64(MF_MT_FRAME_RATE, u64);
+                            actual_out->SetUINT64(k_fr, u64);
                         if (native_ref) {
-                            if (actual_out->GetUINT32(MF_MT_AVG_BIT_ERROR_RATE, &u32) < 0 &&
+                            GUID k_ber = MF_MT_AVG_BIT_ERROR_RATE, k_im = MF_MT_INTERLACE_MODE;
+                            if (actual_out->GetUINT32(k_ber, &u32) < 0 &&
                                 native_ref->GetUINT32(MF_MT_AVG_BIT_ERROR_RATE, &u32) >= 0)
-                                actual_out->SetUINT32(MF_MT_AVG_BIT_ERROR_RATE, u32);
+                                actual_out->SetUINT32(k_ber, u32);
                             if (native_ref->GetUINT32(MF_MT_INTERLACE_MODE, &u32) >= 0)
-                                actual_out->SetUINT32(MF_MT_INTERLACE_MODE, u32);
+                                actual_out->SetUINT32(k_im, u32);
                             static constexpr GUID MF_MT_VIDEO_ROTATION_ = { 0xc380465d, 0x2271, 0x428c, { 0x9b, 0x83, 0xec, 0xea, 0x3b, 0x4a, 0x85, 0xc1 } };
-                            if (actual_out->GetUINT32(MF_MT_VIDEO_ROTATION_, &u32) < 0 &&
+                            GUID k_rot = MF_MT_VIDEO_ROTATION_;
+                            if (actual_out->GetUINT32(k_rot, &u32) < 0 &&
                                 native_ref->GetUINT32(MF_MT_VIDEO_ROTATION_, &u32) >= 0)
-                                actual_out->SetUINT32(MF_MT_VIDEO_ROTATION_, u32);
+                                actual_out->SetUINT32(k_rot, u32);
                         }
                     }
                     final_mt->Release();
@@ -2643,14 +2677,14 @@ public:
                                 if (pre && pre != odb.pSample) refs.undo(pre);
                                 if (ohr == (HRESULT)0xC00D6D61 /* MF_E_TRANSFORM_STREAM_CHANGE */) {
                                     if (odb.pSample) refs.undo(odb.pSample);
-                                    GUID want_sub = {};
+                                    GUID want_sub = {}, k_sub = MF_MT_SUBTYPE;
                                     bool has_want = false;
                                     IMFMediaType_ *old_out = nullptr;
                                     HRESULT ghr;
                                     { tt::AppCall app; ghr = mft->GetOutputCurrentType(0, &old_out); }
                                     if (ghr >= 0 && old_out) {
                                         refs.hold(old_out, [](void *p) { tt::com_release_safe(static_cast<IMFMediaType_ *>(p)); });
-                                        { tt::AppCall app; has_want = (old_out->GetGUID(MF_MT_SUBTYPE, &want_sub) >= 0); }
+                                        { tt::AppCall app; has_want = (old_out->GetGUID(k_sub, &want_sub) >= 0); }
                                         refs.undo(old_out);
                                     }
                                     IMFMediaType_ *new_t = nullptr, *fallback_t = nullptr;
@@ -2666,7 +2700,7 @@ public:
                                         }
                                         GUID csub = {};
                                         bool eq = false;
-                                        if (has_want) { tt::AppCall app; eq = (cand_t->GetGUID(MF_MT_SUBTYPE, &csub) >= 0 && tt_guid_eq(csub, want_sub)); }
+                                        if (has_want) { tt::AppCall app; eq = (cand_t->GetGUID(k_sub, &csub) >= 0 && tt_guid_eq(csub, want_sub)); }
                                         if (eq) {
                                             new_t = cand_t;
                                             break;
@@ -3016,8 +3050,9 @@ static WINAPI HRESULT tt_MFCreateSourceReaderFromMediaSource(tt::IUnknown *sourc
     IMFByteStream_ *bs = nullptr;
     if (!tt_mf_source_origin(source, &url, &bs)) {
         IMFMediaSource_ *ms = nullptr;
+        GUID iid_src = IID_IMFMediaSource;
         HRESULT hr;
-        { tt::AppCall app; hr = source->QueryInterface(IID_IMFMediaSource, (void **)&ms); }
+        { tt::AppCall app; hr = source->QueryInterface(iid_src, (void **)&ms); }
         if (hr < 0 || !ms) return E_INVALIDARG;
         tt::CallRefs refs;
         refs.hold(ms, [](void *p) { tt::com_release_safe((IMFMediaSource_ *)p); });

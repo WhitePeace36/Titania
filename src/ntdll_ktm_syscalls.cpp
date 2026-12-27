@@ -939,10 +939,7 @@ static void tx_recover(void)
     }
     closedir(d);
     for (const std::string &p : logs) {
-        int fd;
-        do {
-            fd = open(p.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-        } while (fd < 0 && errno == EINTR);
+        int fd = tt_open_regular_ro(p.c_str(), nullptr, /*nofollow=*/true);
         if (fd < 0) continue;
         struct stat st{};
         std::vector<uint8_t> log;
