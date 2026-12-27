@@ -2587,7 +2587,6 @@ static int poll_sockets(pollfd *p, sref *refs, size_t n, int64_t timeout_ns, boo
         else if (!timeout_ns) return 0;
     }
 }
-static constexpr size_t MAX_POLL_FDS = 1u << 20;
 static WINAPI int tt_select(int nfds, WS_FD_SET *rs, WS_FD_SET *ws, WS_FD_SET *es, const WS_TIMEVAL *tv)
 {
     if (not_started()) return SOCKET_ERROR;
@@ -2607,7 +2606,6 @@ static WINAPI int tt_select(int nfds, WS_FD_SET *rs, WS_FD_SET *ws, WS_FD_SET *e
         if (n > SIZE_MAX - cap) return fault();
         cap += n;
     }
-    if (cap > MAX_POLL_FDS) { set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
     for (int i = 0; i < 3; i++) {
         if (counts[i] && !user_writable(sets[i], offsetof(WS_FD_SET, fd_array) + (size_t)counts[i] * sizeof(SOCKET))) return fault();
     }
@@ -2624,6 +2622,12 @@ static WINAPI int tt_select(int nfds, WS_FD_SET *rs, WS_FD_SET *ws, WS_FD_SET *e
     bool gsmall[8] = {}; std::unique_ptr<bool[]> gbig;
     pollfd *pfd = psmall; SOCKET *sock = ssmall; int *owner = osmall; bool *gone = gsmall;   /* owner: bitmask of which sets the socket came from */
     if (cap > 8) {
+        size_t tmp_bytes = 0;
+        if (!tt::checked_mul(cap, sizeof(pollfd), &tmp_bytes) ||
+            !tt::checked_mul(cap, sizeof(SOCKET), &tmp_bytes) ||
+            !tt::checked_mul(cap, sizeof(int), &tmp_bytes)) {
+            set_wsa(WSAENOBUFS); return SOCKET_ERROR;
+        }
         pbig.reset(new (std::nothrow) pollfd[cap]);
         sbig.reset(new (std::nothrow) SOCKET[cap]);
         obig.reset(new (std::nothrow) int[cap]);
@@ -2637,7 +2641,8 @@ static WINAPI int tt_select(int nfds, WS_FD_SET *rs, WS_FD_SET *ws, WS_FD_SET *e
     if (cap > 64) {
         size_t sz = 128;
         while (sz / 2 < cap && sz <= (SIZE_MAX >> 1)) { sz <<= 1; hshift--; }
-        if (sz > cap) {
+        size_t hbytes = 0;
+        if (sz > cap && tt::checked_mul(sz, sizeof(size_t), &hbytes)) {
             htab.reset(new (std::nothrow) size_t[sz]);
             if (!htab) { set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
             std::fill_n(htab.get(), sz, SIZE_MAX);
@@ -2782,13 +2787,14 @@ WINAPI int tt_ws2::tt_WSAPoll(WSAPOLLFD *fds, ULONG n, int timeout)
     if (not_started()) return SOCKET_ERROR;
     if (!n) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }   /* bug: an empty array slept for the timeout and succeeded */
     if (!fds || (size_t)n > SIZE_MAX / sizeof *fds || !user_writable(fds, sizeof *fds)) return fault();
-    if (n > MAX_POLL_FDS) { set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
     if (!user_writable(fds, (size_t)n * sizeof *fds)) return fault();
     pollfd psmall[32]; std::unique_ptr<pollfd[]> pbig;
     bool gsmall[32] = {}; std::unique_ptr<bool[]> gbig;
     uint8_t fsmall[32] = {}; std::unique_ptr<uint8_t[]> fbig; /* bit 1: fresh_idle, bit 2: WP_RDNORM, bit 4: WP_WRNORM */
     pollfd *p = psmall; bool *gone = gsmall; uint8_t *fl = fsmall;
     if (n > 32) {
+        size_t tmp_bytes = 0;
+        if (!tt::checked_mul((size_t)n, sizeof(pollfd), &tmp_bytes)) { set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
         pbig.reset(new (std::nothrow) pollfd[n]);
         gbig.reset(new (std::nothrow) bool[n]());
         fbig.reset(new (std::nothrow) uint8_t[n]());

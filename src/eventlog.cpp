@@ -26,6 +26,8 @@
 #include "util/host_clock.h"
 #include "util/reg_internal.h"
 #include "util/reg_list.h"
+#include "util/guest_copy.h"
+#include "util/try_alloc.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -669,7 +671,10 @@ static WINAPI BOOL tt_ReportEventW(HANDLE h, WORD type, WORD cat, DWORD id, void
         if (sp) {
             size_t slen = 0;
             if (!tt_safe_cwcsnlen(sp, 32768, &slen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-            v.emplace_back(reinterpret_cast<const char16_t *>(sp), slen);
+            std::u16string local;
+            if (!tt::try_str_reset_resize(local, slen)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            if (slen && !tt_peek_copy(&local[0], sp, slen * sizeof(WCHAR))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+            v.push_back(std::move(local));
         } else {
             v.emplace_back();
         }
@@ -688,7 +693,10 @@ static WINAPI BOOL tt_ReportEventA(HANDLE h, WORD type, WORD cat, DWORD id, void
         if (sp) {
             size_t slen = 0;
             if (!tt_safe_cstrnlen(sp, 32768, &slen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-            tt::A16 w(sp);
+            std::string local;
+            if (!tt::try_str_reset_resize(local, slen)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            if (slen && !tt_peek_copy(&local[0], sp, slen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+            tt::A16 w(local.c_str());
             v.push_back(w.c_str() ? (const char16_t *)w.c_str() : u"");
         } else {
             v.emplace_back();

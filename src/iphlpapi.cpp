@@ -1930,7 +1930,12 @@ void find_owners(std::vector<conn> &v)
     int64_t now = (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
     DWORD self = (DWORD)getpid();
     tt::ScopedLock l(lk);
-    if (!owned) { owned = new std::vector<std::pair<unsigned long, DWORD>>(); unowned = new std::vector<unsigned long>(); }
+    if (!owned) {
+        auto *o = new (std::nothrow) std::vector<std::pair<unsigned long, DWORD>>();
+        auto *u = o ? new (std::nothrow) std::vector<unsigned long>() : nullptr;
+        if (!o || !u) { delete o; delete u; return; }
+        owned = o; unowned = u;
+    }
     auto refresh = [&](bool full) {
         if (full) {
             owned->clear(); unowned->clear();

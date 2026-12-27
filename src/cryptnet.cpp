@@ -1310,8 +1310,11 @@ static WINAPI BOOL tt_CryptGetObjectUrl(const char *pszUrlOid, void *pvPara, DWO
     };
 
     packer sza{ nullptr, 0 }, szi{ nullptr, 0 };
-    DWORD need_arr = (DWORD)build_arr(sza);
-    DWORD need_info = pcbUrlInfo ? (DWORD)build_info(szi) : 0;
+    size_t need_arr_sz = build_arr(sza);
+    size_t need_info_sz = pcbUrlInfo ? build_info(szi) : 0;
+    if (need_arr_sz > UINT32_MAX || need_info_sz > UINT32_MAX) return fail(ERROR_NOT_ENOUGH_MEMORY);
+    DWORD need_arr = (DWORD)need_arr_sz;
+    DWORD need_info = (DWORD)need_info_sz;
 
     bool too_small = false;
     if (pUrlArray && *pcbUrlArray < need_arr) too_small = true;

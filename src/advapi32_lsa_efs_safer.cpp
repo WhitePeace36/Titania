@@ -362,8 +362,15 @@ static bool read_lsa_us_val(const LSA_US_ &u, std::u16string &out, bool allow_em
         return false;
     }
     size_t chars = u.Length / 2;
-    out.resize(chars);
-    memcpy(out.data(), u.Buffer, u.Length);
+    if (!tt::try_str_reset_resize(out, chars)) {
+        if (st_out) *st_out = ST_NO_MEMORY_;
+        return false;
+    }
+    if (!tt_peek_copy(out.data(), u.Buffer, u.Length)) {
+        out.clear();
+        if (st_out) *st_out = ST_ACCESS_VIOLATION_;
+        return false;
+    }
     return true;
 }
 
@@ -394,7 +401,7 @@ static bool safe_read_wstr(const WCHAR *s, size_t, std::u16string &out)
     if (!len) return true;
     size_t bytes = 0;
     if (!tt::checked_mul(len, sizeof(WCHAR), &bytes)) return false;
-    out.resize(len);
+    if (!tt::try_str_reset_resize(out, len)) return false;
     if (!tt_peek_copy(&out[0], s, bytes)) { out.clear(); return false; }
     return true;
 }
@@ -405,7 +412,7 @@ static bool safe_read_astr(const char *s, size_t, std::string &out)
     size_t len = 0;
     if (!tt_peek_len(s, &len)) return false;
     if (!len) return true;
-    out.resize(len);
+    if (!tt::try_str_reset_resize(out, len)) return false;
     if (!tt_peek_copy(&out[0], s, len)) { out.clear(); return false; }
     return true;
 }

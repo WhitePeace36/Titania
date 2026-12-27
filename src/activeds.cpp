@@ -336,7 +336,7 @@ struct ADsSecurityDescriptorObj final : IADsSecurityDescriptor_ {
             if (!probe_com_vtable(p)) return E_INVALIDARG;
             { tt::AppCall app; p->AddRef(); }
             next = tt::ComBoxNode<IDispatch_ads>::adopt(p);
-            if (!next) return E_OUTOFMEMORY;
+            if (!next) { tt::com_release_safe(p); return E_OUTOFMEMORY; }
         }
         tt::ComBoxNode<IDispatch_ads> *old = nullptr;
         { tt::ScopedLock lk(mu_); old = dacl_; dacl_ = next; }
@@ -385,7 +385,7 @@ struct ADsSecurityDescriptorObj final : IADsSecurityDescriptor_ {
             if (!probe_com_vtable(p)) return E_INVALIDARG;
             { tt::AppCall app; p->AddRef(); }
             next = tt::ComBoxNode<IDispatch_ads>::adopt(p);
-            if (!next) return E_OUTOFMEMORY;
+            if (!next) { tt::com_release_safe(p); return E_OUTOFMEMORY; }
         }
         tt::ComBoxNode<IDispatch_ads> *old = nullptr;
         { tt::ScopedLock lk(mu_); old = sacl_; sacl_ = next; }

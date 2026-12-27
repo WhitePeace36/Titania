@@ -367,7 +367,8 @@ static void share_unlock(CURL *, curl_lock_data d, void *p)
 }
 static tt_http_share_box *box_new(unsigned trust_gen)
 {
-    tt_http_share_box *b = new tt_http_share_box;
+    tt_http_share_box *b = new (std::nothrow) tt_http_share_box;
+    if (!b) return nullptr;
     b->trust_gen = trust_gen;
     for (auto &s : b->locks) pthread_mutex_init(&s.m, nullptr);
     if (!cu_ready()) return b;
@@ -430,23 +431,31 @@ static tt_http_share_box *share_box_for(tt_http_share *s, unsigned trust_gen)
     if (!s || !cu_ready()) return nullptr;
     tt_http_share_box *old = nullptr;
     pthread_mutex_lock(&s->sh_mu);
-    if (!s->box->sh || s->box->trust_gen != trust_gen) { old = s->box; s->box = box_new(trust_gen); }
+    if (!s->box || !s->box->sh || s->box->trust_gen != trust_gen) {
+        tt_http_share_box *nb = box_new(trust_gen);
+        if (!nb) { pthread_mutex_unlock(&s->sh_mu); return nullptr; }
+        old = s->box;
+        s->box = nb;
+    }
     tt_http_share_box *b = box_ref(s->box);
     pthread_mutex_unlock(&s->sh_mu);
     box_unref(old);
     return b;
 }
 
+static void share_unref(tt_http_share *s);
 tt_http_share *tt_http_share_new(void)
 {
-    tt_http_share *s = new tt_http_share;
+    tt_http_share *s = new (std::nothrow) tt_http_share;
+    if (!s) return nullptr;
     unsigned gen = ossl_trust_eff_gen.load(std::memory_order_acquire);
     s->box = box_new(gen ? gen : 1);
+    if (!s->box) { share_unref(s); return nullptr; }
     return s;
 }
 static pthread_once_t global_once = PTHREAD_ONCE_INIT;
 static tt_http_share *global_share;
-static void global_init(void) { global_share = tt_http_share_new(); global_share->is_global = true; }
+static void global_init(void) { global_share = tt_http_share_new(); if (global_share) global_share->is_global = true; }
 tt_http_share *tt_http_share_global(void) { pthread_once(&global_once, global_init); return global_share; }
 static tt_http_share *share_ref(tt_http_share *s)
 {
@@ -783,6 +792,7 @@ static std::string long_cookies_for(tt_http_share *s, const char *url) { return 
  * libcurl fails a request of more than 1 MB: what goes beyond one domain's most (180 cookies of 5117 bytes) stays out */
 static std::string request_cookies(tt_http_share *s, const char *url)
 {
+    if (!s) return {};
     bool https; std::string r, path, host = url_host(url, &path, &https);
     int64_t now = tt_host_clock(CLOCK_REALTIME).sec;
     tt::ScopedLock l(s->jar_mu);
@@ -1148,6 +1158,7 @@ std::string cookie_url(xfer *x)
 void jar_load(xfer *x)
 {
     cu.easy_setopt(x->h, CURLOPT_COOKIELIST, "ALL");
+    if (!x->sh) return;
     int64_t now = tt_host_clock(CLOCK_REALTIME).sec;
     tt::ScopedLock l(x->sh->jar_mu);
     for (const jar_cookie &c : x->sh->cookies)
@@ -1656,6 +1667,7 @@ int on_progress(void *u, curl_off_t, curl_off_t dlnow, curl_off_t ultotal, curl_
  * the full handshake sent, as Schannel keeps the chain with its session */
 void share_chain(tt_http_share *s, std::vector<std::string> &certs)
 {
+    if (!s) return;
     pthread_mutex_lock(&s->chain_mu);
     auto &c = s->chains;
     auto it = std::find_if(c.begin(), c.end(), [&](const std::vector<std::string> &v) { return v[0] == certs[0]; });
@@ -1844,7 +1856,8 @@ unsigned ossl_sync_trust()
         ossl_trust_raw_gen.store(raw, std::memory_order_release);
         return eff;
     }
-    OsslTrust *t = new OsslTrust;
+    OsslTrust *t = new (std::nothrow) OsslTrust;
+    if (!t) return ossl_trust_eff_gen.load(std::memory_order_acquire);
     t->gen = eff;
     t->roots.reserve(root_ders.size());
     for (const std::string &der : root_ders) {
@@ -2465,7 +2478,8 @@ tt_ws_conn *tt_ws_take(tt_http_req *r)
     if (!h) { box_unref(bx); share_unref(sh); return nullptr; }
     curl_socket_t fd = CURL_SOCKET_BAD;
     if (cu.easy_getinfo(h, CURLINFO_ACTIVESOCKET, &fd) != CURLE_OK || fd == CURL_SOCKET_BAD) { ws_curl_cleanup(h); cu.slist_free_all(hl); box_unref(bx); share_unref(sh); return nullptr; }
-    tt_ws_conn *c = new tt_ws_conn;
+    tt_ws_conn *c = new (std::nothrow) tt_ws_conn;
+    if (!c) { ws_curl_cleanup(h); cu.slist_free_all(hl); box_unref(bx); share_unref(sh); return nullptr; }
     c->h = h; c->hl = hl; c->share = sh; c->box = bx; c->fd = fd; c->wake = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     ws_own_bios(c, r->proxy);
     return c;

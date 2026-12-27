@@ -2183,6 +2183,7 @@ bool run_decoder(const coder *cd, const BYTE *d, size_t n, DWORD flags, BYTE *bu
     dctx c1{ sz, flags };
     c1.size_only = !buf;
     if (!cd->dec(c1, t)) { *err = c1.err ? c1.err : E_ASN1_CORRUPT; return false; }
+    if (sz.pos > UINT32_MAX) { *err = ERROR_NOT_ENOUGH_MEMORY; return false; }
     *need = sz.pos;
     if (!buf) return true;
     if (cap < sz.pos) { *err = ERROR_MORE_DATA; return false; }

@@ -500,22 +500,47 @@ struct OwnedIndirectData {
     }
 };
 
-std::vector<BYTE> encode_spc_indirect(const OwnedIndirectData &id)
+bool encode_spc_indirect(const OwnedIndirectData &id, std::vector<BYTE> &out)
 {
+    out.clear();
+    auto try_reserve = [](std::vector<BYTE> &v, size_t n) -> bool {
+        if (n <= v.capacity()) return true;
+        if (!tt::try_alloc_probe(n)) return false;
+        v.reserve(n);
+        return true;
+    };
+    std::vector<BYTE> data_oid_der = der_oid(id.data_oid.empty() ? "1.3.6.1.4.1.311.2.1.18" : id.data_oid.c_str());
+    size_t n = 0;
+    if (!tt::checked_add(data_oid_der.size(), id.data_val.size(), &n)) return false;
     std::vector<BYTE> data_body;
-    append(data_body, der_oid(id.data_oid.empty() ? "1.3.6.1.4.1.311.2.1.18" : id.data_oid.c_str()));
+    if (!try_reserve(data_body, n)) return false;
+    append(data_body, data_oid_der);
     if (!id.data_val.empty()) append(data_body, id.data_val);
+
+    std::vector<BYTE> alg_oid_der = der_oid(id.alg_oid.empty() ? "1.3.14.3.2.26" : id.alg_oid.c_str());
+    size_t ap_len = id.alg_params.empty() ? 2u : id.alg_params.size();
+    if (!tt::checked_add(alg_oid_der.size(), ap_len, &n)) return false;
     std::vector<BYTE> alg_body;
-    append(alg_body, der_oid(id.alg_oid.empty() ? "1.3.14.3.2.26" : id.alg_oid.c_str()));
+    if (!try_reserve(alg_body, n)) return false;
+    append(alg_body, alg_oid_der);
     if (!id.alg_params.empty()) append(alg_body, id.alg_params);
     else { static const BYTE der_null[2] = { 0x05, 0x00 }; alg_body.insert(alg_body.end(), der_null, der_null + 2); }
+
+    if (!tt::checked_add(alg_body.size(), id.digest.size(), &n) || !tt::checked_add(n, (size_t)24, &n)) return false;
     std::vector<BYTE> di_body;
-    append(di_body, der_wrap(0x30, alg_body));
+    if (!try_reserve(di_body, n)) return false;
+    der_put(di_body, 0x30, alg_body);
     der_put(di_body, 0x04, id.digest);
+
+    if (!tt::checked_add(data_body.size(), di_body.size(), &n) || !tt::checked_add(n, (size_t)24, &n)) return false;
     std::vector<BYTE> outer;
-    append(outer, der_wrap(0x30, data_body));
-    append(outer, der_wrap(0x30, di_body));
-    return der_wrap(0x30, outer);
+    if (!try_reserve(outer, n)) return false;
+    der_put(outer, 0x30, data_body);
+    der_put(outer, 0x30, di_body);
+
+    if (!tt::checked_add(outer.size(), (size_t)12, &n) || !try_reserve(out, n)) return false;
+    der_put(out, 0x30, outer);
+    return true;
 }
 
 bool decode_spc_indirect(const BYTE *d, size_t n, OwnedIndirectData &out)
@@ -528,19 +553,28 @@ bool decode_spc_indirect(const BYTE *d, size_t n, OwnedIndirectData &out)
     der_reader rd(t_data.v, t_data.len);
     tlv t_doid, t_dval;
     if (!rd.expect(0x06, t_doid)) return false;
-    out.data_oid = oid_decode(t_doid.v, t_doid.len);
-    out.data_val.clear();
-    if (rd.more() && rd.next(t_dval)) out.data_val.assign(t_dval.start, t_dval.start + t_dval.total);
+    OwnedIndirectData tmp;
+    tmp.data_oid = oid_decode(t_doid.v, t_doid.len);
+    if (rd.more() && rd.next(t_dval) && t_dval.total) {
+        if (!tt::try_alloc_probe(t_dval.total)) return false;
+        tmp.data_val.assign(t_dval.start, t_dval.start + t_dval.total);
+    }
     der_reader rdi(t_di.v, t_di.len);
     tlv t_alg, t_dig;
     if (!rdi.expect(0x30, t_alg) || !rdi.expect(0x04, t_dig)) return false;
     der_reader ra(t_alg.v, t_alg.len);
     tlv t_aoid, t_aparam;
     if (!ra.expect(0x06, t_aoid)) return false;
-    out.alg_oid = oid_decode(t_aoid.v, t_aoid.len);
-    out.alg_params.clear();
-    if (ra.more() && ra.next(t_aparam)) out.alg_params.assign(t_aparam.start, t_aparam.start + t_aparam.total);
-    out.digest.assign(t_dig.v, t_dig.v + t_dig.len);
+    tmp.alg_oid = oid_decode(t_aoid.v, t_aoid.len);
+    if (ra.more() && ra.next(t_aparam) && t_aparam.total) {
+        if (!tt::try_alloc_probe(t_aparam.total)) return false;
+        tmp.alg_params.assign(t_aparam.start, t_aparam.start + t_aparam.total);
+    }
+    if (t_dig.len) {
+        if (!tt::try_alloc_probe(t_dig.len)) return false;
+        tmp.digest.assign(t_dig.v, t_dig.v + t_dig.len);
+    }
+    out = std::move(tmp);
     out.bind();
     return true;
 }
@@ -995,8 +1029,11 @@ static WINAPI void wt_free(void *p) { if (p) tt_heap_free(p); }
 template <class T> static bool wt_append(T *&array, DWORD &count, T item)
 {
     const DWORD c = *(volatile DWORD *)&count;
-    if (c >= 0x100000) return false;
-    T *old = *(T *volatile *)&array, *n = (T *)tt_heap_realloc(old, (size_t)(c + 1) * sizeof(T), false);
+    size_t next_c = 0, bytes = 0;
+    if (c == UINT32_MAX || !tt::checked_add((size_t)c, (size_t)1, &next_c) ||
+        !tt::checked_mul(next_c, sizeof(T), &bytes))
+        return false;
+    T *old = *(T *volatile *)&array, *n = (T *)tt_heap_realloc(old, bytes, false);
     if (!n) return false;
     n[c] = item;
     array = n;
@@ -3315,6 +3352,38 @@ static WINAPI CRYPTCATATTRIBUTE_ *tt_CryptCATGetCatAttrInfo(HANDLE hCatalog, WCH
     return nullptr;
 }
 
+static bool cat_copy_guest_wstr_z(const WCHAR *src, size_t len, std::vector<WCHAR> &dst, DWORD &err)
+{
+    size_t n1 = 0, bytes = 0, copy_bytes = 0;
+    if (!tt::checked_add(len, (size_t)1, &n1) || !tt::checked_mul(n1, sizeof(WCHAR), &bytes) ||
+        !tt::checked_mul(len, sizeof(WCHAR), &copy_bytes) || !tt::try_alloc_probe(bytes)) {
+        err = ERROR_NOT_ENOUGH_MEMORY;
+        return false;
+    }
+    dst.resize(n1);
+    if (copy_bytes && !tt_peek_copy(dst.data(), src, copy_bytes)) {
+        dst.clear();
+        err = ERROR_INVALID_PARAMETER;
+        return false;
+    }
+    dst[len] = 0;
+    return true;
+}
+static bool cat_copy_guest_astr(const char *src, size_t len, std::string &dst, DWORD &err)
+{
+    if (!tt::try_str_reset_resize(dst, len)) { err = ERROR_NOT_ENOUGH_MEMORY; return false; }
+    if (len && !tt_peek_copy(&dst[0], src, len)) { dst.clear(); err = ERROR_INVALID_PARAMETER; return false; }
+    return true;
+}
+static bool cat_copy_guest_bytes(const BYTE *src, size_t len, std::vector<BYTE> &dst, DWORD &err)
+{
+    if (!len) { dst.clear(); return true; }
+    if (!tt::try_alloc_probe(len)) { err = ERROR_NOT_ENOUGH_MEMORY; return false; }
+    dst.resize(len);
+    if (!tt_peek_copy(dst.data(), src, len)) { dst.clear(); err = ERROR_INVALID_PARAMETER; return false; }
+    return true;
+}
+
 static WINAPI CRYPTCATMEMBER_ *tt_CryptCATPutMemberInfo(HANDLE hCatalog, WCHAR *pwszFileName, WCHAR *pwszReferenceTag,
                                                         GUID_ *pgSubjectType, DWORD dwCertVersion, DWORD cbSIPIndirectData, BYTE *pbSIPIndirectData)
 {
@@ -3322,20 +3391,20 @@ static WINAPI CRYPTCATMEMBER_ *tt_CryptCATPutMemberInfo(HANDLE hCatalog, WCHAR *
     if (!pwszReferenceTag || !tt_peek_len(pwszReferenceTag, &tl) || tl == 0) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr;
     }
-    if (cbSIPIndirectData > 0 && (!pbSIPIndirectData || !tt_mem_readable(pbSIPIndirectData, 1))) {
+    BYTE first_byte = 0;
+    if (cbSIPIndirectData > 0 && (!pbSIPIndirectData || !tt_peek_copy(&first_byte, pbSIPIndirectData, 1))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr;
     }
 
     auto m = std::unique_ptr<CatMemberEntry>(new (std::nothrow) CatMemberEntry());
     if (!m) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
-    m->tag.assign(pwszReferenceTag, pwszReferenceTag + tl);
-    m->tag.push_back(0);
+    DWORD cerr = 0;
+    if (!cat_copy_guest_wstr_z(pwszReferenceTag, tl, m->tag, cerr)) { tt_set_last_error(cerr); return nullptr; }
     size_t fl = 0;
     if (pwszFileName && tt_peek_len(pwszFileName, &fl) && fl > 0) {
-        m->filename.assign(pwszFileName, pwszFileName + fl);
-        m->filename.push_back(0);
+        if (!cat_copy_guest_wstr_z(pwszFileName, fl, m->filename, cerr)) { tt_set_last_error(cerr); return nullptr; }
     }
-    if (pgSubjectType && tt_mem_readable(pgSubjectType, sizeof *pgSubjectType)) m->pub.gSubjectType = *pgSubjectType;
+    if (pgSubjectType) tt_peek_copy(&m->pub.gSubjectType, pgSubjectType, sizeof m->pub.gSubjectType);
     m->pub.dwCertVersion = dwCertVersion ? dwCertVersion : 0x200;
     m->enc_memberinfo = encode_cat_memberinfo(m->pub.gSubjectType, m->pub.dwCertVersion);
 
@@ -3345,45 +3414,58 @@ static WINAPI CRYPTCATMEMBER_ *tt_CryptCATPutMemberInfo(HANDLE hCatalog, WCHAR *
          * pbSIPIndirectData points to a SIP_INDIRECT_DATA struct). */
         auto oid_data = std::unique_ptr<OwnedIndirectData>(new (std::nothrow) OwnedIndirectData());
         if (!oid_data) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
-        if (pbSIPIndirectData[0] == 0x30 &&
-            tt_mem_readable(pbSIPIndirectData, cbSIPIndirectData) &&
-            decode_spc_indirect(pbSIPIndirectData, cbSIPIndirectData, *oid_data)) {
-            void *probe = malloc(cbSIPIndirectData);
-            if (!probe) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
-            free(probe);
-            m->enc_indirect.assign(pbSIPIndirectData, pbSIPIndirectData + cbSIPIndirectData);
-            m->indirect = std::move(oid_data);
-        } else if (cbSIPIndirectData >= sizeof(SIP_INDIRECT_DATA_)) {
-            if (!tt_mem_readable(pbSIPIndirectData, sizeof(SIP_INDIRECT_DATA_))) {
+        bool decoded_der = false;
+        if (first_byte == 0x30 && tt_mem_readable(pbSIPIndirectData, cbSIPIndirectData)) {
+            std::vector<BYTE> snap;
+            if (!cat_copy_guest_bytes(pbSIPIndirectData, cbSIPIndirectData, snap, cerr)) {
+                tt_set_last_error(cerr); return nullptr;
+            }
+            if (decode_spc_indirect(snap.data(), snap.size(), *oid_data)) {
+                m->enc_indirect = std::move(snap);
+                m->indirect = std::move(oid_data);
+                decoded_der = true;
+            }
+        }
+        if (!decoded_der && cbSIPIndirectData >= sizeof(SIP_INDIRECT_DATA_)) {
+            SIP_INDIRECT_DATA_ tmp{};
+            if (!tt_peek_copy(&tmp, pbSIPIndirectData, sizeof tmp)) {
                 tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr;
             }
-            SIP_INDIRECT_DATA_ tmp{};
-            memcpy(&tmp, pbSIPIndirectData, sizeof tmp);
             size_t olen = 0;
-            if (tmp.Data.pszObjId && tt_peek_len(tmp.Data.pszObjId, &olen))
-                oid_data->data_oid.assign(tmp.Data.pszObjId, olen);
+            if (tmp.Data.pszObjId && tt_peek_len(tmp.Data.pszObjId, &olen)) {
+                if (!cat_copy_guest_astr(tmp.Data.pszObjId, olen, oid_data->data_oid, cerr)) {
+                    tt_set_last_error(cerr); return nullptr;
+                }
+            }
             if (tmp.Data.Value.cbData &&
                 tmp.Data.Value.pbData && tt_mem_readable(tmp.Data.Value.pbData, tmp.Data.Value.cbData)) {
-                void *probe = malloc(tmp.Data.Value.cbData);
-                if (!probe) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
-                free(probe);
-                oid_data->data_val.assign(tmp.Data.Value.pbData, tmp.Data.Value.pbData + tmp.Data.Value.cbData);
+                if (!cat_copy_guest_bytes(tmp.Data.Value.pbData, tmp.Data.Value.cbData, oid_data->data_val, cerr)) {
+                    tt_set_last_error(cerr); return nullptr;
+                }
             }
-            if (tmp.DigestAlgorithm.pszObjId && tt_peek_len(tmp.DigestAlgorithm.pszObjId, &olen))
-                oid_data->alg_oid.assign(tmp.DigestAlgorithm.pszObjId, olen);
+            if (tmp.DigestAlgorithm.pszObjId && tt_peek_len(tmp.DigestAlgorithm.pszObjId, &olen)) {
+                if (!cat_copy_guest_astr(tmp.DigestAlgorithm.pszObjId, olen, oid_data->alg_oid, cerr)) {
+                    tt_set_last_error(cerr); return nullptr;
+                }
+            }
             if (tmp.DigestAlgorithm.Parameters.cbData &&
                 tmp.DigestAlgorithm.Parameters.pbData &&
                 tt_mem_readable(tmp.DigestAlgorithm.Parameters.pbData, tmp.DigestAlgorithm.Parameters.cbData)) {
-                void *probe = malloc(tmp.DigestAlgorithm.Parameters.cbData);
-                if (!probe) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
-                free(probe);
-                oid_data->alg_params.assign(tmp.DigestAlgorithm.Parameters.pbData, tmp.DigestAlgorithm.Parameters.pbData + tmp.DigestAlgorithm.Parameters.cbData);
+                if (!cat_copy_guest_bytes(tmp.DigestAlgorithm.Parameters.pbData, tmp.DigestAlgorithm.Parameters.cbData,
+                                          oid_data->alg_params, cerr)) {
+                    tt_set_last_error(cerr); return nullptr;
+                }
             }
             if (tmp.Digest.cbData && tmp.Digest.cbData <= EVP_MAX_MD_SIZE &&
-                tmp.Digest.pbData && tt_mem_readable(tmp.Digest.pbData, tmp.Digest.cbData))
-                oid_data->digest.assign(tmp.Digest.pbData, tmp.Digest.pbData + tmp.Digest.cbData);
+                tmp.Digest.pbData && tt_mem_readable(tmp.Digest.pbData, tmp.Digest.cbData)) {
+                if (!cat_copy_guest_bytes(tmp.Digest.pbData, tmp.Digest.cbData, oid_data->digest, cerr)) {
+                    tt_set_last_error(cerr); return nullptr;
+                }
+            }
             oid_data->bind();
-            m->enc_indirect = encode_spc_indirect(*oid_data);
+            if (!encode_spc_indirect(*oid_data, m->enc_indirect)) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr;
+            }
             m->indirect = std::move(oid_data);
         }
     }
@@ -3407,17 +3489,14 @@ static WINAPI CRYPTCATATTRIBUTE_ *tt_CryptCATPutAttrInfo(HANDLE hCatalog, CRYPTC
     if (cbData > 0 && (!pbData || !tt_mem_readable(pbData, cbData))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr;
     }
-    if (cbData > 0) {
-        void *probe = malloc(cbData);
-        if (!probe) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
-        free(probe);
-    }
     auto ae = std::unique_ptr<CatAttrEntry>(new (std::nothrow) CatAttrEntry());
     if (!ae) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
-    ae->tag.assign(pwszReferenceTag, pwszReferenceTag + tl);
-    ae->tag.push_back(0);
+    DWORD cerr = 0;
+    if (!cat_copy_guest_wstr_z(pwszReferenceTag, tl, ae->tag, cerr)) { tt_set_last_error(cerr); return nullptr; }
     ae->pub.dwAttrTypeAndAction = dwAttrTypeAndAction;
-    if (cbData && pbData) ae->val.assign(pbData, pbData + cbData);
+    if (cbData && pbData && !cat_copy_guest_bytes(pbData, cbData, ae->val, cerr)) {
+        tt_set_last_error(cerr); return nullptr;
+    }
     ae->bind();
 
     tt::ScopedLock l(catstore_lock);
@@ -3440,17 +3519,14 @@ static WINAPI CRYPTCATATTRIBUTE_ *tt_CryptCATPutCatAttrInfo(HANDLE hCatalog, WCH
     if (cbData > 0 && (!pbData || !tt_mem_readable(pbData, cbData))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr;
     }
-    if (cbData > 0) {
-        void *probe = malloc(cbData);
-        if (!probe) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
-        free(probe);
-    }
     auto ae = std::unique_ptr<CatAttrEntry>(new (std::nothrow) CatAttrEntry());
     if (!ae) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
-    ae->tag.assign(pwszReferenceTag, pwszReferenceTag + tl);
-    ae->tag.push_back(0);
+    DWORD cerr = 0;
+    if (!cat_copy_guest_wstr_z(pwszReferenceTag, tl, ae->tag, cerr)) { tt_set_last_error(cerr); return nullptr; }
     ae->pub.dwAttrTypeAndAction = dwAttrTypeAndAction;
-    if (cbData && pbData) ae->val.assign(pbData, pbData + cbData);
+    if (cbData && pbData && !cat_copy_guest_bytes(pbData, cbData, ae->val, cerr)) {
+        tt_set_last_error(cerr); return nullptr;
+    }
     ae->bind();
 
     tt::ScopedLock l(catstore_lock);
@@ -4412,7 +4488,8 @@ static bool cdf_enum_member_core(CRYPTCATCDF_ *pCDF, const CRYPTCATMEMBER_ *pPre
         ind->alg_oid = alg_oid;
         ind->digest.assign(digest.begin(), digest.end());
         ind->bind();
-        std::vector<BYTE> enc_ind = encode_spc_indirect(*ind);
+        std::vector<BYTE> enc_ind;
+        if (!encode_spc_indirect(*ind, enc_ind)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return finish_sc(false); }
 
         std::string ref_tag_s;
         if (sc->tag.size() >= 6 && !strncasecmp(sc->tag.c_str(), "<hash>", 6)) {
@@ -4663,10 +4740,6 @@ static bool wvt_validate_decode_args(DWORD enc, const BYTE *pbEncoded, DWORD cbE
         tt_set_last_error(pbEncoded ? E_ASN1_EOD : E_ACCESS_VIOLATION);
         return false;
     }
-    if (cbEncoded > 64u * 1024u * 1024u) {
-        tt_set_last_error(E_ASN1_LARGE);
-        return false;
-    }
     if (!pbEncoded || !tt_mem_readable(pbEncoded, cbEncoded)) {
         tt_set_last_error(E_ACCESS_VIOLATION);
         return false;
@@ -4751,19 +4824,81 @@ struct WvtDerReader {
     bool opt(BYTE tag, tlv &t) { if (peek() != tag) return false; return next(t); }
 };
 
+static bool wvt_vec_ensure(std::vector<BYTE> &dst, size_t add_bytes, DWORD &err, bool grow_doubling = false)
+{
+    size_t need = 0;
+    if (!tt::checked_add(dst.size(), add_bytes, &need) || need > 0x7FFFFFFFu) { err = E_ASN1_LARGE; return false; }
+    if (need <= dst.capacity()) return true;
+    size_t target = need;
+    if (grow_doubling && dst.capacity()) {
+        size_t dbl = dst.capacity() <= (0x7FFFFFFFu / 2u) ? dst.capacity() * 2u : 0x7FFFFFFFu;
+        if (dbl > target) target = dbl;
+    }
+    if (!tt::try_alloc_probe(target)) {
+        if (target == need || !tt::try_alloc_probe(need)) { err = ERROR_NOT_ENOUGH_MEMORY; return false; }
+        target = need;
+    }
+    dst.reserve(target);
+    return true;
+}
+
+static bool wvt_try_append_guest(std::vector<BYTE> &dst, const BYTE *src, size_t n, DWORD &err)
+{
+    if (!n) return true;
+    if (!src) { err = E_ACCESS_VIOLATION; return false; }
+    if (!wvt_vec_ensure(dst, n, err)) return false;
+    size_t old_sz = dst.size();
+    dst.resize(old_sz + n);
+    if (!tt_peek_copy(dst.data() + old_sz, src, n)) {
+        dst.resize(old_sz);
+        err = E_ACCESS_VIOLATION;
+        return false;
+    }
+    return true;
+}
+
+static bool wvt_try_der_put_guest(std::vector<BYTE> &dst, BYTE tag, const BYTE *src, size_t n, DWORD &err)
+{
+    if (n && !src) { err = E_ACCESS_VIOLATION; return false; }
+    size_t add = 0;
+    if (!tt::checked_add(n, (size_t)12, &add) || !wvt_vec_ensure(dst, add, err)) return false;
+    size_t saved = dst.size();
+    dst.push_back(tag);
+    der_len(dst, n);
+    if (!wvt_try_append_guest(dst, src, n, err)) {
+        dst.resize(saved);
+        return false;
+    }
+    return true;
+}
+
+static bool wvt_try_der_put(std::vector<BYTE> &dst, BYTE tag, const std::vector<BYTE> &src, DWORD &err, bool grow_doubling = false)
+{
+    size_t add = 0;
+    if (!tt::checked_add(src.size(), (size_t)12, &add) || !wvt_vec_ensure(dst, add, err, grow_doubling)) return false;
+    der_put(dst, tag, src);
+    return true;
+}
+
+static BOOL wvt_try_der_wrap_put(BYTE tag, const std::vector<BYTE> &body, BYTE *pbEncoded, DWORD *pcbEncoded)
+{
+    std::vector<BYTE> wrapped;
+    DWORD err = 0;
+    if (!wvt_try_der_put(wrapped, tag, body, err)) return fail(err);
+    return wvt_put_encoded(wrapped, pbEncoded, pcbEncoded);
+}
+
 static bool wvt_read_guest_wstr(const WCHAR *src, std::vector<WCHAR> &out, DWORD &err)
 {
     out.clear();
     if (!src) return true;
-    constexpr size_t MAX_WVT_STR = 16u * 1024u * 1024u;
-    std::u16string tmp;
-    if (!tt_read_guest_wstr(src, tmp, MAX_WVT_STR)) {
-        size_t len = 0;
-        err = (tt_safe_wcsnlen(src, MAX_WVT_STR, &len) && len >= MAX_WVT_STR) ? E_ASN1_LARGE : E_ACCESS_VIOLATION;
-        return false;
-    }
-    out.assign(reinterpret_cast<const WCHAR *>(tmp.data()),
-               reinterpret_cast<const WCHAR *>(tmp.data()) + tmp.size());
+    size_t len = 0, bytes = 0;
+    if (!tt_peek_len(src, &len)) { err = E_ACCESS_VIOLATION; return false; }
+    if (!len) return true;
+    if (!tt::checked_mul(len, sizeof(WCHAR), &bytes)) { err = E_ASN1_LARGE; return false; }
+    if (!tt::try_alloc_probe(bytes)) { err = ERROR_NOT_ENOUGH_MEMORY; return false; }
+    out.resize(len);
+    if (!tt_peek_copy(out.data(), src, bytes)) { out.clear(); err = E_ACCESS_VIOLATION; return false; }
     return true;
 }
 
@@ -4771,11 +4906,13 @@ static bool wvt_encode_bmp_tagged(BYTE tag, const WCHAR *src, std::vector<BYTE> 
 {
     std::vector<WCHAR> w;
     if (!wvt_read_guest_wstr(src, w, err)) return false;
-    size_t byte_len = 0;
-    if (!tt::checked_mul(w.size(), (size_t)2, &byte_len) || byte_len > 32u * 1024u * 1024u) {
+    size_t byte_len = 0, add = 0;
+    if (!tt::checked_mul(w.size(), (size_t)2, &byte_len) ||
+        !tt::checked_add(byte_len, (size_t)12, &add)) {
         err = E_ASN1_LARGE;
         return false;
     }
+    if (!wvt_vec_ensure(out, add, err)) return false;
     std::unique_ptr<BYTE, decltype(&free)> be(byte_len ? (BYTE *)malloc(byte_len) : nullptr, free);
     if (byte_len && !be) { err = ERROR_NOT_ENOUGH_MEMORY; return false; }
     for (size_t i = 0; i < w.size(); i++) {
@@ -4791,8 +4928,7 @@ static bool wvt_decode_bmp_body(const BYTE *v, size_t len, tt::TryBuf &out, DWOR
     out.drop_front(out.size());
     if (len & 1u) { err = E_ASN1_CORRUPT; return false; }
     size_t n = len / 2, cnt = 0, bytes_n = 0;
-    if (!tt::checked_add(n, (size_t)1, &cnt) || !tt::checked_mul(cnt, sizeof(WCHAR), &bytes_n) ||
-        bytes_n > 32u * 1024u * 1024u) {
+    if (!tt::checked_add(n, (size_t)1, &cnt) || !tt::checked_mul(cnt, sizeof(WCHAR), &bytes_n)) {
         err = E_ASN1_LARGE;
         return false;
     }
@@ -4813,8 +4949,7 @@ static bool wvt_decode_spc_string(const BYTE *v, size_t len, tt::TryBuf &out, DW
     if (s.tag == 0x81) {
         out.drop_front(out.size());
         size_t cnt = 0, bytes_n = 0;
-        if (!tt::checked_add(s.len, (size_t)1, &cnt) || !tt::checked_mul(cnt, sizeof(WCHAR), &bytes_n) ||
-            bytes_n > 32u * 1024u * 1024u) {
+        if (!tt::checked_add(s.len, (size_t)1, &cnt) || !tt::checked_mul(cnt, sizeof(WCHAR), &bytes_n)) {
             err = E_ASN1_LARGE;
             return false;
         }
@@ -4842,6 +4977,7 @@ static bool wvt_decode_int32(const tlv &t, DWORD &out, DWORD &err)
 static bool wvt_encode_oid(const char *pszObjId, std::vector<BYTE> &out, DWORD &err)
 {
     if (!pszObjId) {
+        if (!wvt_vec_ensure(out, 2, err, true)) return false;
         static const BYTE empty_oid[2] = { 0x06, 0x00 };
         out.insert(out.end(), empty_oid, empty_oid + 2);
         return true;
@@ -4850,15 +4986,17 @@ static bool wvt_encode_oid(const char *pszObjId, std::vector<BYTE> &out, DWORD &
     if (!tt_safe_strnlen(pszObjId, 1, 1024, &len)) { err = E_ACCESS_VIOLATION; return false; }
     if (len >= 1024) { err = E_ASN1_LARGE; return false; }
     if (len == 0) {
+        if (!wvt_vec_ensure(out, 2, err, true)) return false;
         static const BYTE empty_oid[2] = { 0x06, 0x00 };
         out.insert(out.end(), empty_oid, empty_oid + 2);
         return true;
     }
-    std::string oid_s(pszObjId, len);
+    std::string oid_s;
+    if (!tt::try_str_reset_resize(oid_s, len)) { err = ERROR_NOT_ENOUGH_MEMORY; return false; }
+    if (!tt_peek_copy(&oid_s[0], pszObjId, len)) { err = E_ACCESS_VIOLATION; return false; }
     std::vector<BYTE> content;
     if (!oid_encode(oid_s.c_str(), content)) { err = CRYPT_E_ASN1_ERROR_; return false; }
-    der_put(out, 0x06, content);
-    return true;
+    return wvt_try_der_put(out, 0x06, content, err, true);
 }
 
 static bool wvt_decode_oid(const BYTE *d, size_t n, std::string &out, DWORD &err)
@@ -4907,8 +5045,9 @@ static bool wvt_encode_spc_link(const SPC_LINK_ *link, std::vector<BYTE> &out, D
     case SPC_URL_LINK_CHOICE_: {
         std::vector<WCHAR> w;
         if (!wvt_read_guest_wstr(copy.pwszUrl, w, err)) return false;
+        if (w.size() > 0x7FFFFFFFu) { err = E_ASN1_LARGE; return false; }
         std::vector<BYTE> ascii;
-        ascii.reserve(w.size());
+        if (!wvt_vec_ensure(ascii, w.size(), err)) return false;
         for (size_t i = 0; i < w.size(); i++) {
             if (w[i] > 0x7Fu) {
                 err = E_INVALID_IA5;
@@ -4918,27 +5057,23 @@ static bool wvt_encode_spc_link(const SPC_LINK_ *link, std::vector<BYTE> &out, D
             }
             ascii.push_back((BYTE)w[i]);
         }
-        der_put(out, 0x80, ascii);
-        return true;
+        return wvt_try_der_put(out, 0x80, ascii, err);
     }
     case SPC_MONIKER_LINK_CHOICE_: {
         const BLOB sd = copy.Moniker.SerializedData;
-        if (sd.cbData > 0x10000000u) { err = E_ASN1_LARGE; return false; }
         if (sd.cbData > 0 && (!sd.pbData || !tt_mem_readable(sd.pbData, sd.cbData))) {
             err = E_ACCESS_VIOLATION;
             return false;
         }
         std::vector<BYTE> body;
         der_put(body, 0x04, copy.Moniker.ClassId, sizeof copy.Moniker.ClassId);
-        der_put(body, 0x04, sd.pbData, sd.cbData);
-        der_put(out, 0xA1, body);
-        return true;
+        if (!wvt_try_der_put_guest(body, 0x04, sd.pbData, sd.cbData, err)) return false;
+        return wvt_try_der_put(out, 0xA1, body, err);
     }
     case SPC_FILE_LINK_CHOICE_: {
         std::vector<BYTE> inner;
         if (!wvt_encode_bmp_tagged(0x80, copy.pwszFile, inner, err)) return false;
-        der_put(out, 0xA2, inner);
-        return true;
+        return wvt_try_der_put(out, 0xA2, inner, err);
     }
     default:
         err = E_INVALIDARG_;
@@ -4953,8 +5088,7 @@ static bool wvt_decode_spc_link(const BYTE *d, size_t n, bool exact_len, Decoded
     if (exact_len && t.total != n) { err = E_ASN1_CORRUPT; return false; }
     if (t.tag == 0x80) {
         size_t cnt = 0, bytes_n = 0;
-        if (!tt::checked_add(t.len, (size_t)1, &cnt) || !tt::checked_mul(cnt, sizeof(WCHAR), &bytes_n) ||
-            bytes_n > 32u * 1024u * 1024u) {
+        if (!tt::checked_add(t.len, (size_t)1, &cnt) || !tt::checked_mul(cnt, sizeof(WCHAR), &bytes_n)) {
             err = E_ASN1_LARGE;
             return false;
         }
@@ -5095,7 +5229,6 @@ static WINAPI BOOL tt_WVTAsn1SpcPeImageDataEncode(DWORD enc, const char *type, c
     memcpy(&img, pvStructInfo, sizeof img);
 
     std::vector<BYTE> body;
-    if (img.Flags.cbData > 0x10000000u) return fail(E_ASN1_LARGE);
     if (img.Flags.cbData > 0) {
         if (!img.Flags.pbData || !tt_mem_readable(img.Flags.pbData, img.Flags.cbData))
             return fail(E_ACCESS_VIOLATION);
@@ -5110,14 +5243,18 @@ static WINAPI BOOL tt_WVTAsn1SpcPeImageDataEncode(DWORD enc, const char *type, c
             data_bytes = (size_t)((used_bits + 7u) / 8u);
             unused_bits = (BYTE)(data_bytes * 8u - used_bits);
         }
+        size_t bs_need = 0;
+        if (!tt::checked_add((size_t)1, data_bytes, &bs_need) || bs_need > 0x7FFFFFFFu) return fail(E_ASN1_LARGE);
+        if (!tt::try_alloc_probe(bs_need)) return fail(ERROR_NOT_ENOUGH_MEMORY);
         std::vector<BYTE> bs;
-        bs.reserve(1 + data_bytes);
-        bs.push_back(unused_bits);
+        bs.resize(bs_need);
+        bs[0] = unused_bits;
         if (data_bytes > 0) {
-            bs.insert(bs.end(), img.Flags.pbData, img.Flags.pbData + data_bytes);
+            if (!tt_peek_copy(bs.data() + 1, img.Flags.pbData, data_bytes)) return fail(E_ACCESS_VIOLATION);
             bs.back() &= (BYTE)(0xFFu << unused_bits);
         }
-        der_put(body, 0x03, bs);
+        DWORD err = 0;
+        if (!wvt_try_der_put(body, 0x03, bs, err)) return fail(err);
     }
     if (img.pFile) {
         std::vector<BYTE> link_der;
@@ -5128,9 +5265,9 @@ static WINAPI BOOL tt_WVTAsn1SpcPeImageDataEncode(DWORD enc, const char *type, c
             if (has_err_sz) *pcbEncoded = err_sz;
             return fail(err);
         }
-        der_put(body, 0xA0, link_der);
+        if (!wvt_try_der_put(body, 0xA0, link_der, err)) return fail(err);
     }
-    return wvt_put_encoded(der_wrap(0x30, body), pbEncoded, pcbEncoded);
+    return wvt_try_der_wrap_put(0x30, body, pbEncoded, pcbEncoded);
 }
 
 static WINAPI BOOL tt_WVTAsn1SpcPeImageDataDecode(DWORD enc, const char *type, const BYTE *pbEncoded, DWORD cbEncoded,
@@ -5212,40 +5349,37 @@ static WINAPI BOOL tt_WVTAsn1SpcIndirectDataContentEncode(DWORD enc, const char 
     DWORD err = 0;
     std::vector<BYTE> data_body;
     if (!wvt_encode_oid(id.Data.pszObjId, data_body, err)) return fail(err);
-    if (id.Data.Value.cbData > 0x10000000u) return fail(E_ASN1_LARGE);
     if (id.Data.Value.cbData > 0) {
         if (!id.Data.Value.pbData || !tt_mem_readable(id.Data.Value.pbData, id.Data.Value.cbData))
             return fail(E_ACCESS_VIOLATION);
-        data_body.insert(data_body.end(), id.Data.Value.pbData, id.Data.Value.pbData + id.Data.Value.cbData);
+        if (!wvt_try_append_guest(data_body, id.Data.Value.pbData, id.Data.Value.cbData, err)) return fail(err);
     }
 
     std::vector<BYTE> alg_body;
     if (!wvt_encode_oid(id.DigestAlgorithm.pszObjId, alg_body, err)) return fail(err);
     const bool alg_oid_nonempty = alg_body.size() > 2;
-    if (id.DigestAlgorithm.Parameters.cbData > 0x10000000u) return fail(E_ASN1_LARGE);
     if (id.DigestAlgorithm.Parameters.cbData > 0) {
         if (!id.DigestAlgorithm.Parameters.pbData ||
             !tt_mem_readable(id.DigestAlgorithm.Parameters.pbData, id.DigestAlgorithm.Parameters.cbData))
             return fail(E_ACCESS_VIOLATION);
-        alg_body.insert(alg_body.end(),
-                        id.DigestAlgorithm.Parameters.pbData,
-                        id.DigestAlgorithm.Parameters.pbData + id.DigestAlgorithm.Parameters.cbData);
+        if (!wvt_try_append_guest(alg_body, id.DigestAlgorithm.Parameters.pbData,
+                                  id.DigestAlgorithm.Parameters.cbData, err))
+            return fail(err);
     } else if (alg_oid_nonempty) {
         static const BYTE der_null[2] = { 0x05, 0x00 };
         alg_body.insert(alg_body.end(), der_null, der_null + 2);
     }
 
-    if (id.Digest.cbData > 0x10000000u) return fail(E_ASN1_LARGE);
     if (id.Digest.cbData > 0 && (!id.Digest.pbData || !tt_mem_readable(id.Digest.pbData, id.Digest.cbData)))
         return fail(E_ACCESS_VIOLATION);
     std::vector<BYTE> di_body;
-    append(di_body, der_wrap(0x30, alg_body));
-    der_put(di_body, 0x04, id.Digest.pbData, id.Digest.cbData);
+    if (!wvt_try_der_put(di_body, 0x30, alg_body, err)) return fail(err);
+    if (!wvt_try_der_put_guest(di_body, 0x04, id.Digest.pbData, id.Digest.cbData, err)) return fail(err);
 
     std::vector<BYTE> outer;
-    append(outer, der_wrap(0x30, data_body));
-    append(outer, der_wrap(0x30, di_body));
-    return wvt_put_encoded(der_wrap(0x30, outer), pbEncoded, pcbEncoded);
+    if (!wvt_try_der_put(outer, 0x30, data_body, err)) return fail(err);
+    if (!wvt_try_der_put(outer, 0x30, di_body, err)) return fail(err);
+    return wvt_try_der_wrap_put(0x30, outer, pbEncoded, pcbEncoded);
 }
 
 static WINAPI BOOL tt_WVTAsn1SpcIndirectDataContentDecode(DWORD enc, const char *type, const BYTE *pbEncoded,
@@ -5336,7 +5470,7 @@ static WINAPI BOOL tt_WVTAsn1SpcSpOpusInfoEncode(DWORD enc, const char *type, co
     if (info.pwszProgramName) {
         std::vector<BYTE> inner;
         if (!wvt_encode_bmp_tagged(0x80, info.pwszProgramName, inner, err)) return fail(err);
-        der_put(body, 0xA0, inner);
+        if (!wvt_try_der_put(body, 0xA0, inner, err)) return fail(err);
     }
     if (info.pMoreInfo) {
         std::vector<BYTE> link_der;
@@ -5344,7 +5478,7 @@ static WINAPI BOOL tt_WVTAsn1SpcSpOpusInfoEncode(DWORD enc, const char *type, co
             if (has_err_sz) *pcbEncoded = err_sz;
             return fail(err);
         }
-        der_put(body, 0xA1, link_der);
+        if (!wvt_try_der_put(body, 0xA1, link_der, err)) return fail(err);
     }
     if (info.pPublisherInfo) {
         std::vector<BYTE> link_der;
@@ -5352,9 +5486,9 @@ static WINAPI BOOL tt_WVTAsn1SpcSpOpusInfoEncode(DWORD enc, const char *type, co
             if (has_err_sz) *pcbEncoded = err_sz;
             return fail(err);
         }
-        der_put(body, 0xA2, link_der);
+        if (!wvt_try_der_put(body, 0xA2, link_der, err)) return fail(err);
     }
-    return wvt_put_encoded(der_wrap(0x30, body), pbEncoded, pcbEncoded);
+    return wvt_try_der_wrap_put(0x30, body, pbEncoded, pcbEncoded);
 }
 
 static WINAPI BOOL tt_WVTAsn1SpcSpOpusInfoDecode(DWORD enc, const char *type, const BYTE *pbEncoded, DWORD cbEncoded,
@@ -5427,8 +5561,10 @@ static WINAPI BOOL tt_WVTAsn1CatMemberInfoEncode(DWORD enc, const char *type, co
     std::vector<BYTE> body;
     DWORD err = 0;
     if (!wvt_encode_bmp_tagged(0x1E, info.pwszSubjGuid, body, err)) return fail(err);
-    append(body, der_int((int32_t)info.dwCertVersion));
-    return wvt_put_encoded(der_wrap(0x30, body), pbEncoded, pcbEncoded);
+    std::vector<BYTE> ver = der_int((int32_t)info.dwCertVersion);
+    if (!wvt_vec_ensure(body, ver.size(), err)) return fail(err);
+    append(body, ver);
+    return wvt_try_der_wrap_put(0x30, body, pbEncoded, pcbEncoded);
 }
 
 static WINAPI BOOL tt_WVTAsn1CatMemberInfoDecode(DWORD enc, const char *type, const BYTE *pbEncoded, DWORD cbEncoded,
@@ -5467,16 +5603,17 @@ static WINAPI BOOL tt_WVTAsn1CatNameValueEncode(DWORD enc, const char *type, con
         return fail(E_ACCESS_VIOLATION);
     CAT_NAMEVALUE_ val{};
     memcpy(&val, pvStructInfo, sizeof val);
-    if (val.Value.cbData > 0x10000000u) return fail(E_ASN1_LARGE);
     if (val.Value.cbData > 0 && (!val.Value.pbData || !tt_mem_readable(val.Value.pbData, val.Value.cbData)))
         return fail(E_ACCESS_VIOLATION);
 
     std::vector<BYTE> body;
     DWORD err = 0;
     if (!wvt_encode_bmp_tagged(0x1E, val.pwszTag, body, err)) return fail(err);
-    append(body, der_int((int32_t)val.fdwFlags));
-    der_put(body, 0x04, val.Value.pbData, val.Value.cbData);
-    return wvt_put_encoded(der_wrap(0x30, body), pbEncoded, pcbEncoded);
+    std::vector<BYTE> fl = der_int((int32_t)val.fdwFlags);
+    if (!wvt_vec_ensure(body, fl.size(), err)) return fail(err);
+    append(body, fl);
+    if (!wvt_try_der_put_guest(body, 0x04, val.Value.pbData, val.Value.cbData, err)) return fail(err);
+    return wvt_try_der_wrap_put(0x30, body, pbEncoded, pcbEncoded);
 }
 
 static WINAPI BOOL tt_WVTAsn1CatNameValueDecode(DWORD enc, const char *type, const BYTE *pbEncoded, DWORD cbEncoded,
@@ -5731,12 +5868,12 @@ static WINAPI BOOL tt_WVTAsn1SpcSpAgencyInfoEncode(DWORD enc, const char *type, 
             if (has_err_sz) *pcbEncoded = err_sz;
             return fail(err);
         }
-        der_put(body, 0xA0, link_der);
+        if (!wvt_try_der_put(body, 0xA0, link_der, err)) return fail(err);
     }
     if (v.pwszPolicyDisplayText) {
         std::vector<BYTE> txt;
         if (!wvt_encode_bmp_tagged(0x80, v.pwszPolicyDisplayText, txt, err)) return fail(err);
-        der_put(body, 0xA1, txt);
+        if (!wvt_try_der_put(body, 0xA1, txt, err)) return fail(err);
     }
     if (v.pLogoImage) {
         if (!tt_mem_readable(v.pLogoImage, sizeof(SPC_IMAGE_))) return fail(E_ACCESS_VIOLATION);
@@ -5749,7 +5886,7 @@ static WINAPI BOOL tt_WVTAsn1SpcSpAgencyInfoEncode(DWORD enc, const char *type, 
                 if (has_err_sz) *pcbEncoded = err_sz;
                 return fail(err);
             }
-            der_put(img_body, 0xA0, il_der);
+            if (!wvt_try_der_put(img_body, 0xA0, il_der, err)) return fail(err);
         }
         const struct { BYTE tag; BLOB blob; } img_blobs[4] = {
             { 0x81, img.Bitmap }, { 0x82, img.Metafile },
@@ -5757,12 +5894,11 @@ static WINAPI BOOL tt_WVTAsn1SpcSpAgencyInfoEncode(DWORD enc, const char *type, 
         };
         for (const auto &ib : img_blobs) {
             if (ib.blob.cbData > 0) {
-                if (ib.blob.cbData > 0x10000000u) return fail(E_ASN1_LARGE);
                 if (!ib.blob.pbData || !tt_mem_readable(ib.blob.pbData, ib.blob.cbData)) return fail(E_ACCESS_VIOLATION);
-                der_put(img_body, ib.tag, ib.blob.pbData, ib.blob.cbData);
+                if (!wvt_try_der_put_guest(img_body, ib.tag, ib.blob.pbData, ib.blob.cbData, err)) return fail(err);
             }
         }
-        der_put(body, 0xA2, img_body);
+        if (!wvt_try_der_put(body, 0xA2, img_body, err)) return fail(err);
     }
     if (v.pLogoLink) {
         std::vector<BYTE> link_der;
@@ -5770,9 +5906,9 @@ static WINAPI BOOL tt_WVTAsn1SpcSpAgencyInfoEncode(DWORD enc, const char *type, 
             if (has_err_sz) *pcbEncoded = err_sz;
             return fail(err);
         }
-        der_put(body, 0xA3, link_der);
+        if (!wvt_try_der_put(body, 0xA3, link_der, err)) return fail(err);
     }
-    return wvt_put_encoded(der_wrap(0x30, body), pbEncoded, pcbEncoded);
+    return wvt_try_der_wrap_put(0x30, body, pbEncoded, pcbEncoded);
 }
 
 static WINAPI BOOL tt_WVTAsn1SpcSpAgencyInfoDecode(DWORD enc, const char *type, const BYTE *pbEncoded, DWORD cbEncoded,
@@ -5890,18 +6026,21 @@ static WINAPI BOOL tt_WVTAsn1SpcStatementTypeEncode(DWORD enc, const char *type,
     if (!pvStructInfo || !tt_mem_readable(pvStructInfo, sizeof(SPC_STATEMENT_TYPE_))) return fail(E_ACCESS_VIOLATION);
     SPC_STATEMENT_TYPE_ v{};
     memcpy(&v, pvStructInfo, sizeof v);
-    if (v.cKeyPurposeId > 256) return fail(ERROR_INVALID_PARAMETER);
-    if (v.cKeyPurposeId > 0 && (!v.rgpszQuotedPurposeId || !tt_mem_readable(v.rgpszQuotedPurposeId, v.cKeyPurposeId * sizeof(char *))))
+    size_t ptr_bytes = 0;
+    if (v.cKeyPurposeId > 0 && (!v.rgpszQuotedPurposeId ||
+                                !tt::checked_mul((size_t)v.cKeyPurposeId, sizeof(char *), &ptr_bytes) ||
+                                !tt_mem_readable(v.rgpszQuotedPurposeId, ptr_bytes)))
         return fail(E_ACCESS_VIOLATION);
     std::vector<BYTE> body;
     DWORD err = 0;
     for (DWORD i = 0; i < v.cKeyPurposeId; i++) {
         char *oid = nullptr;
-        memcpy(&oid, &v.rgpszQuotedPurposeId[i], sizeof oid);
-        if (!oid || !tt_mem_readable(oid, 1) || !*oid) return fail(ERROR_INVALID_PARAMETER);
+        if (!tt_peek_copy(&oid, &v.rgpszQuotedPurposeId[i], sizeof oid)) return fail(E_ACCESS_VIOLATION);
+        char c0 = 0;
+        if (!oid || !tt_peek_copy(&c0, oid, 1) || !c0) return fail(ERROR_INVALID_PARAMETER);
         if (!wvt_encode_oid(oid, body, err)) return fail(err);
     }
-    return wvt_put_encoded(der_wrap(0x30, body), pbEncoded, pcbEncoded);
+    return wvt_try_der_wrap_put(0x30, body, pbEncoded, pcbEncoded);
 }
 
 static WINAPI BOOL tt_WVTAsn1SpcStatementTypeDecode(DWORD enc, const char *type, const BYTE *pbEncoded, DWORD cbEncoded,
@@ -5972,8 +6111,6 @@ static WINAPI BOOL tt_WVTAsn1SealingSignatureAttributeEncode(DWORD enc, const ch
         return fail(E_ACCESS_VIOLATION);
     SEALING_SIGNATURE_ATTRIBUTE_ v{};
     memcpy(&v, pvStructInfo, sizeof v);
-    if (v.signatureAlgorithm.Parameters.cbData > 0x10000000u || v.encryptedDigest.cbData > 0x10000000u)
-        return fail(E_ASN1_LARGE);
     if (v.signatureAlgorithm.Parameters.cbData > 0 &&
         (!v.signatureAlgorithm.Parameters.pbData ||
          !tt_mem_readable(v.signatureAlgorithm.Parameters.pbData, v.signatureAlgorithm.Parameters.cbData)))
@@ -5985,16 +6122,17 @@ static WINAPI BOOL tt_WVTAsn1SealingSignatureAttributeEncode(DWORD enc, const ch
     std::vector<BYTE> alg_body;
     DWORD err = 0;
     if (!wvt_encode_oid(v.signatureAlgorithm.pszObjId, alg_body, err)) return fail(err);
-    if (v.signatureAlgorithm.Parameters.cbData > 0)
-        alg_body.insert(alg_body.end(), v.signatureAlgorithm.Parameters.pbData,
-                        v.signatureAlgorithm.Parameters.pbData + v.signatureAlgorithm.Parameters.cbData);
+    if (v.signatureAlgorithm.Parameters.cbData > 0 &&
+        !wvt_try_append_guest(alg_body, v.signatureAlgorithm.Parameters.pbData,
+                              v.signatureAlgorithm.Parameters.cbData, err))
+        return fail(err);
 
     std::vector<BYTE> body;
     append(body, der_int((int32_t)v.version));
     append(body, der_int((int32_t)v.signerIndex));
-    append(body, der_wrap(0x30, alg_body));
-    der_put(body, 0x04, v.encryptedDigest.pbData, v.encryptedDigest.cbData);
-    return wvt_put_encoded(der_wrap(0x30, body), pbEncoded, pcbEncoded);
+    if (!wvt_try_der_put(body, 0x30, alg_body, err)) return fail(err);
+    if (!wvt_try_der_put_guest(body, 0x04, v.encryptedDigest.pbData, v.encryptedDigest.cbData, err)) return fail(err);
+    return wvt_try_der_wrap_put(0x30, body, pbEncoded, pcbEncoded);
 }
 
 static WINAPI BOOL tt_WVTAsn1SealingSignatureAttributeDecode(DWORD enc, const char *type, const BYTE *pbEncoded, DWORD cbEncoded,
@@ -6057,16 +6195,17 @@ static WINAPI BOOL tt_WVTAsn1SealingTimestampAttributeEncode(DWORD enc, const ch
         return fail(E_ACCESS_VIOLATION);
     SEALING_TIMESTAMP_ATTRIBUTE_ v{};
     memcpy(&v, pvStructInfo, sizeof v);
-    if (v.sealTimeStampToken.cbData > 0x10000000u) return fail(E_ASN1_LARGE);
     if (v.sealTimeStampToken.cbData > 0 &&
         (!v.sealTimeStampToken.pbData || !tt_mem_readable(v.sealTimeStampToken.pbData, v.sealTimeStampToken.cbData)))
         return fail(E_ACCESS_VIOLATION);
 
     std::vector<BYTE> body;
+    DWORD err = 0;
     append(body, der_int((int32_t)v.version));
     append(body, der_int((int32_t)v.signerIndex));
-    der_put(body, 0x04, v.sealTimeStampToken.pbData, v.sealTimeStampToken.cbData);
-    return wvt_put_encoded(der_wrap(0x30, body), pbEncoded, pcbEncoded);
+    if (!wvt_try_der_put_guest(body, 0x04, v.sealTimeStampToken.pbData, v.sealTimeStampToken.cbData, err))
+        return fail(err);
+    return wvt_try_der_wrap_put(0x30, body, pbEncoded, pcbEncoded);
 }
 
 static WINAPI BOOL tt_WVTAsn1SealingTimestampAttributeDecode(DWORD enc, const char *type, const BYTE *pbEncoded, DWORD cbEncoded,
