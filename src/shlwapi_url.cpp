@@ -820,7 +820,8 @@ template <class C> static BOOL url_is(const C *u, int what)
     case URLIS_FILEURL_: return s == S_FILE;
     case URLIS_APPLIABLE_: return FALSE;   /* Win11 26100 kernelbase!UrlIs returns FALSE for URLIS_APPLIABLE */
     case URLIS_DIRECTORY_: {
-        size_t n = slen(u);
+        size_t n = 0;
+        while (u[n] && u[n] != '?' && u[n] != '#') n++;
         if (n && is_slash(u[n - 1])) return TRUE;
         if (!has_host(s) || s == S_FILE) return FALSE;
         const C *h = schr(u, ':') + 1;   /* a host alone is the site's root folder */

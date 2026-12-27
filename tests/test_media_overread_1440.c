@@ -5,7 +5,7 @@
  *   convert, encode    the sink writer's converter and encoder with such frames
  *   aperture, narrow, rgb8  8-bit planes written outside their rectangle or their row
  *   bottomup, y41p     the same in the DirectShow MPEG video decoder (RGB8, Y41P)
- *   badvideo, badaudio a media sample whose memory is not readable: an access violation, not the end of the process
+ *   badvideo, badaudio a media sample whose memory is not readable: E_POINTER, not an unhandled fault or end of process
  *   yvu9               planes of an odd width scaled from 4:1:0 to 4:2:0
  *   bad-*              the MFTs and the sink writer with an IMFMediaBuffer whose memory is not readable: an error (H.264:
  *                      an access violation in ProcessInput), and usable afterwards
@@ -839,7 +839,8 @@ static void test_bad_sample(BOOL video)
     memset(p, 0, 65536);
     IMediaSample_SetActualDataLength(s, 65536);
     CHECK(VirtualProtect((void *)(((ULONG_PTR)p + 8191) & ~(ULONG_PTR)4095), 32768, PAGE_NOACCESS, &old), "VirtualProtect");
-    CHECK(RAISES_AV(IMemInputPin_Receive(mem, s)), "no access violation");
+    HRESULT rhr = IMemInputPin_Receive(mem, s);
+    CHECK(rhr == E_POINTER, "unreadable sample expected E_POINTER got %#lx", (unsigned long)rhr);
 }
 
 /* ------------------------------------------------------------------ media engine */

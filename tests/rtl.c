@@ -3172,7 +3172,7 @@ int main(int argc, char **argv)
         CHECK(pRtlGUIDFromString(&s, &g) == ST_OK && g.Data1 == 0x12345678 && g.Data2 == 0x9ABC && g.Data3 == 0xDEF0 && g.Data4[0] == 0x12 && g.Data4[7] == 0xF0);
         USTR o = { 0 };
         CHECK(pRtlStringFromGUID(NULL, &o) == ST_INVALID);
-        CHECK(pRtlStringFromGUID(&g, &o) == ST_OK && o.Length == 76 && !wcscmp(o.Buffer, L"{12345678-9ABC-DEF0-1234-56789ABCDEF0}"));
+        CHECK(pRtlStringFromGUID(&g, &o) == ST_OK && o.Length == 76 && !wcscmp(o.Buffer, L"{12345678-9abc-def0-1234-56789abcdef0}"));
         pRtlFreeUnicodeString(&o);
     }
 

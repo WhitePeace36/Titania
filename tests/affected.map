@@ -17798,3 +17798,16 @@ src/oleaut32_typelib.cpp             ^test_stubs_p0_w5_1440\b
 src/p2_inst_ext.cpp                  ^test_stubs_p0_w5_1440\b
 src/p3_zero_empty.cpp                ^test_stubs_p0_w5_1440\b
 tests/test_stubs_p0_w5_1440.c        ^test_stubs_p0_w5_1440\b
+# Sweep 137/138/139 + WinINet/WinHTTP mTLS & PAC/WPAD
+src/http.cpp                         ^test_s137_s139_net_1440\b
+src/wininet.cpp                      ^test_s137_s139_net_1440\b
+src/winhttp.cpp                      ^test_s137_s139_net_1440\b
+src/nls.cpp                          ^test_s137_s139_net_1440\b
+src/user32_misc.cpp                  ^test_s137_s139_net_1440\b
+src/shlwapi_url.cpp                  ^test_s137_s139_net_1440\b
+src/shlwapi_path.cpp                 ^test_s137_s139_net_1440\b
+src/rtl.cpp                          ^test_s137_s139_net_1440\b
+src/ntdll_nls_ext.cpp                ^test_s137_s139_net_1440\b
+src/kernel32.cpp                     ^test_s137_s139_net_1440\b
+src/security_sd.cpp                  ^test_s137_s139_net_1440\b
+tests/test_s137_s139_net_1440.c      ^test_s137_s139_net_1440\b

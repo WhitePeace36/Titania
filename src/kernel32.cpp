@@ -1273,7 +1273,7 @@ static WINAPI __attribute__((noinline)) bool peek_wchars_len_ms(const WCHAR *s, 
 }
 static WINAPI TT_K32_NOSP int tt_CompareStringOrdinal(LPCWSTR a, int la, LPCWSTR b, int lb, BOOL ci)
 {
-    if (__builtin_expect(!a || !b || la < -1 || lb < -1 ||
+    if (__builtin_expect(!a || !b || la < -1 || lb < -1 || (unsigned)ci > 1u ||
                          !peek_wchars_len_ms(a, la, &la) || !peek_wchars_len_ms(b, lb, &lb), 0)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return 0;

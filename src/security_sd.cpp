@@ -108,7 +108,7 @@ static DWORD sddl_acl(const char *p, const char *e, bool sacl, std::vector<BYTE>
         else if (*p == 'P') { *ctrl |= sacl ? 0x2000 : 0x1000; p++; }                         /* SE_[DS]ACL_PROTECTED */
         else if (e - p >= 2 && p[0] == 'A' && p[1] == 'R') { *ctrl |= sacl ? 0x0200 : 0x0100; p += 2; }   /* AUTO_INHERIT_REQ */
         else if (e - p >= 2 && p[0] == 'A' && p[1] == 'I') { *ctrl |= sacl ? 0x0800 : 0x0400; p += 2; }   /* AUTO_INHERITED */
-        else return ERROR_INVALID_ACL;
+        else return memchr(p, '(', (size_t)(e - p)) ? ERROR_INVALID_ACL : ERROR_INVALID_PARAMETER;
         skip_sp(p, e);
     }
     acl.assign(8, 0);

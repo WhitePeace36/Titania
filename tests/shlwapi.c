@@ -212,7 +212,7 @@ static void test_path_strings(void)
     CHECK(PathGetDriveNumberA("z:x") == 25 && PathGetDriveNumberA("1:") == -1 && PathGetDriveNumberA(NULL) == -1);
     CHECK(PathGetDriveNumberA("\\\\?\\c:\\") == -1 && PathGetDriveNumberW(L"\\\\?\\c:\\") == 2);
     strcpy(a, "zz"); CHECK(PathBuildRootA(a, 1) == a && AEQ(a, "B:\\"));
-    strcpy(a, "zz"); CHECK(PathBuildRootA(a, 26) == a && AEQ(a, "zz") && PathBuildRootA(a, -1) == a && PathBuildRootW(NULL, 0) == NULL);
+    strcpy(a, "zz"); CHECK(PathBuildRootA(a, 26) == a && AEQ(a, "") && (strcpy(a, "zz"), PathBuildRootA(a, -1) == a && AEQ(a, "")) && PathBuildRootW(NULL, 0) == NULL);
 
     /* PathCommonPrefix / PathIsPrefix / PathIsSameRoot */
     strcpy(a, "zz");

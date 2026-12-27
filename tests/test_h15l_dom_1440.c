@@ -1535,7 +1535,7 @@ static void test_h15l_32(void)
     CHECK(xhr != NULL, "H15L-32: create XHR");
     if (!xhr) goto done;
 
-    /* (a) Oversized SAFEARRAY (>64 MiB) returns E_OUTOFMEMORY cleanly */
+    /* (a) Fake SAFEARRAY with NULL pvData (65 MiB) returns E_INVALIDARG cleanly */
     {
         SAFEARRAY fake_sa;
         memset(&fake_sa, 0, sizeof(fake_sa));
@@ -1550,7 +1550,7 @@ static void test_h15l_32(void)
         BSTR bu = SysAllocString(L"http://127.0.0.1:1/oom");
         ((fn_xhr_open)vtbl_of(xhr)[16])(xhr, bm, bu, va, ve, ve);
         HRESULT hr = ((fn_xhr_send)vtbl_of(xhr)[17])(xhr, vb);
-        CHECK(hr == E_OUTOFMEMORY, "H15L-32a: >64MiB SAFEARRAY returns E_OUTOFMEMORY (hr=%lx)", (unsigned long)hr);
+        CHECK(hr == E_INVALIDARG, "H15L-32a: NULL pvData SAFEARRAY returns E_INVALIDARG (hr=%lx)", (unsigned long)hr);
         SysFreeString(bm); SysFreeString(bu);
     }
 

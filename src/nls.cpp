@@ -1983,11 +1983,11 @@ static bool bcp47_icu(const WCHAR *name, char (&icu)[100], bool *has_region_out)
     }
     if ((lens[0] != 2 && lens[0] != 3) || !all_alpha(parts[0], lens[0])) return false;
     int idx = 1;
-    bool has_script = false, has_region = false;
-    if (idx < np && lens[idx] == 4 && all_alpha(parts[idx], 4)) { has_script = true; idx++; }
+    bool has_region = false;
+    if (idx < np && lens[idx] == 4 && all_alpha(parts[idx], 4)) idx++;
     if (idx < np && ((lens[idx] == 2 && all_alpha(parts[idx], 2)) || (lens[idx] == 3 && all_digit(parts[idx], 3)))) { has_region = true; idx++; }
     if (idx < np) {
-        if (!has_script && !has_region) return false;
+        if (!has_region) return false;   /* Win11 26100 rejects lang-script-variant without region (e.g. "zz-ZZZZ-invalid") */
         size_t vl = lens[idx];
         bool ok_var = (vl >= 5 && vl <= 8 && all_alnum(parts[idx], vl)) ||
                       (vl == 4 && is_digit(parts[idx][0]) && all_alnum(parts[idx], 4));
@@ -3118,7 +3118,23 @@ template <class F> BOOL enum_formats(const tt_nls_locale *L, bool proc, bool tim
     }
     void *heap_p = dyn ? (void *)dyn : (sc.heap ? (void *)sc.ptr : nullptr);
     tt::UnwindUndo sc_u(heap_p, [](void *p) { if (p) tt_heap_free(p); });
-    fn(dst);
+    WCHAR primary_copy[32] = {};
+    size_t primary_len = (!time && lt == 0x1F) ? tt_wcslen(dst) : 0;
+    if (primary_len > 0 && primary_len < 32) memcpy(primary_copy, dst, (primary_len + 1) * sizeof(WCHAR));
+    bool cont = fn(dst);
+    if (cont && !time && lt == 0x1F /* DATE_SHORTDATE */ && sc) {
+        static constexpr const char16_t *k_short_dates[] = {
+            u"M/d/yyyy", u"M/d/yy", u"MM/dd/yy", u"MM/dd/yyyy",
+            u"yy/MM/dd", u"yyyy-MM-dd", u"dd-MMM-yy",
+        };
+        for (const char16_t *cand : k_short_dates) {
+            size_t clen = std::char_traits<char16_t>::length(cand);
+            if (primary_len == clen && primary_len < 32 && memcmp(primary_copy, cand, clen * sizeof(WCHAR)) == 0)
+                continue;
+            memcpy(sc->s, cand, (clen + 1) * sizeof(WCHAR));
+            if (!fn(sc->s)) break;
+        }
+    }
     sc_u.end();
     if (dyn) tt_heap_free(dyn);
     return TRUE;
@@ -3198,7 +3214,7 @@ typedef BOOL (WINAPI *TIMEFMT_ENUMPROCEX_)(WCHAR *, LPARAM);
 static WINAPI BOOL tt_EnumDateFormatsW(DATEFMT_ENUMPROCW_ p, DWORD lcid, DWORD flags)
 {
     if (!tt_code_callable((const void *)p)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    return enum_formats(lcid_or_fail(lcid), true, false, flags, [&](WCHAR *s) { tt::AppCall app; p(s); });
+    return enum_formats(lcid_or_fail(lcid), true, false, flags, [&](WCHAR *s) { tt::AppCall app; return p(s) != 0; });
 }
 static WINAPI BOOL tt_EnumDateFormatsA(DATEFMT_ENUMPROCA_ p, DWORD lcid, DWORD flags)
 {
@@ -3209,12 +3225,12 @@ static WINAPI BOOL tt_EnumDateFormatsA(DATEFMT_ENUMPROCA_ p, DWORD lcid, DWORD f
     if (!sc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     tt::UnwindUndo sc_u(sc.heap ? (void *)sc.ptr : nullptr, [](void *x) { if (x) tt_heap_free(x); });
     unsigned cp = locale_acp(L, flags);
-    return enum_formats(L, true, false, flags, [&](WCHAR *s) { fill_a_buf(sc->s, s, cp); tt::AppCall app; p(sc->s); });
+    return enum_formats(L, true, false, flags, [&](WCHAR *s) { fill_a_buf(sc->s, s, cp); tt::AppCall app; return p(sc->s) != 0; });
 }
 static WINAPI BOOL tt_EnumDateFormatsExW(DATEFMT_ENUMPROCEXW_ p, DWORD lcid, DWORD flags)
 {
     if (!tt_code_callable((const void *)p)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    return enum_formats(lcid_or_fail(lcid), true, false, flags, [&](WCHAR *s) { tt::AppCall app; p(s, CAL_GREGORIAN); });
+    return enum_formats(lcid_or_fail(lcid), true, false, flags, [&](WCHAR *s) { tt::AppCall app; return p(s, CAL_GREGORIAN) != 0; });
 }
 static WINAPI BOOL tt_EnumDateFormatsExA(DATEFMT_ENUMPROCEXA_ p, DWORD lcid, DWORD flags)
 {
@@ -3225,17 +3241,17 @@ static WINAPI BOOL tt_EnumDateFormatsExA(DATEFMT_ENUMPROCEXA_ p, DWORD lcid, DWO
     if (!sc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     tt::UnwindUndo sc_u(sc.heap ? (void *)sc.ptr : nullptr, [](void *x) { if (x) tt_heap_free(x); });
     unsigned cp = locale_acp(L, flags);
-    return enum_formats(L, true, false, flags, [&](WCHAR *s) { fill_a_buf(sc->s, s, cp); tt::AppCall app; p(sc->s, CAL_GREGORIAN); });
+    return enum_formats(L, true, false, flags, [&](WCHAR *s) { fill_a_buf(sc->s, s, cp); tt::AppCall app; return p(sc->s, CAL_GREGORIAN) != 0; });
 }
 static WINAPI BOOL tt_EnumDateFormatsExEx(DATEFMT_ENUMPROCEXEX_ p, const WCHAR *loc, DWORD flags, LPARAM lp)
 {
     if (!tt_code_callable((const void *)p)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    return enum_formats(name_or_fail(loc), true, false, flags, [&](WCHAR *s) { tt::AppCall app; p(s, CAL_GREGORIAN, lp); });
+    return enum_formats(name_or_fail(loc), true, false, flags, [&](WCHAR *s) { tt::AppCall app; return p(s, CAL_GREGORIAN, lp) != 0; });
 }
 static WINAPI BOOL tt_EnumTimeFormatsW(DATEFMT_ENUMPROCW_ p, DWORD lcid, DWORD flags)
 {
     if (!tt_code_callable((const void *)p)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    return enum_formats(lcid_or_fail(lcid), true, true, flags, [&](WCHAR *s) { tt::AppCall app; p(s); });
+    return enum_formats(lcid_or_fail(lcid), true, true, flags, [&](WCHAR *s) { tt::AppCall app; return p(s) != 0; });
 }
 static WINAPI BOOL tt_EnumTimeFormatsA(DATEFMT_ENUMPROCA_ p, DWORD lcid, DWORD flags)
 {
@@ -3248,12 +3264,12 @@ static WINAPI BOOL tt_EnumTimeFormatsA(DATEFMT_ENUMPROCA_ p, DWORD lcid, DWORD f
     if (!sc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     tt::UnwindUndo sc_u(sc.heap ? (void *)sc.ptr : nullptr, [](void *x) { if (x) tt_heap_free(x); });
     unsigned cp = locale_acp(L, flags);
-    return enum_formats(L, true, true, flags, [&](WCHAR *s) { fill_a_buf(sc->s, s, cp); tt::AppCall app; p(sc->s); });
+    return enum_formats(L, true, true, flags, [&](WCHAR *s) { fill_a_buf(sc->s, s, cp); tt::AppCall app; return p(sc->s) != 0; });
 }
 static WINAPI BOOL tt_EnumTimeFormatsEx(TIMEFMT_ENUMPROCEX_ p, const WCHAR *loc, DWORD flags, LPARAM lp)
 {
     if (!tt_code_callable((const void *)p)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    return enum_formats(name_or_fail(loc), true, true, flags, [&](WCHAR *s) { tt::AppCall app; p(s, lp); });
+    return enum_formats(name_or_fail(loc), true, true, flags, [&](WCHAR *s) { tt::AppCall app; return p(s, lp) != 0; });
 }
 
 static WINAPI BOOL tt_IsValidLanguageGroup(DWORD id, DWORD flags)

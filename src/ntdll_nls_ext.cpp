@@ -1438,7 +1438,7 @@ static WINAPI NTSTATUS tt_RtlStringFromGUIDEx(const void *guid, UNICODE_STRING *
     uint32_t d1 = 0; uint16_t d2 = 0, d3 = 0;
     memcpy(&d1, g, 4); memcpy(&d2, g + 4, 2); memcpy(&d3, g + 6, 2);
     char tmp[64];
-    int n = snprintf(tmp, sizeof tmp, "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}",
+    int n = snprintf(tmp, sizeof tmp, "{%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x}",
                      d1, d2, d3, g[8], g[9], g[10], g[11], g[12], g[13], g[14], g[15]);
     if (n < 0 || n >= (int)sizeof(tmp)) return ST_INVALID_PARAMETER;
     WCHAR wtmp[64];
@@ -1457,9 +1457,11 @@ static WINAPI NTSTATUS tt_RtlStringFromGUIDEx(const void *guid, UNICODE_STRING *
     }
     UNICODE_STRING pu = {};
     if (!nls_peek_val(out, &pu, &st)) return st ? st : ST_ACCESS_VIOLATION;
-    if (!pu.Buffer || pu.MaximumLength < bytes) return ST_BUFFER_TOO_SMALL;
-    if (!tt_probe_write_range(pu.Buffer, bytes, &st)) return st ? st : ST_ACCESS_VIOLATION;
-    if (!tt_poke_copy(pu.Buffer, wtmp, bytes)) return ST_ACCESS_VIOLATION;
+    if (pu.MaximumLength < bytes) return ST_BUFFER_TOO_SMALL;
+    if (pu.Buffer) {
+        if (!tt_probe_write_range(pu.Buffer, bytes, &st)) return st ? st : ST_ACCESS_VIOLATION;
+        if (!tt_poke_copy(pu.Buffer, wtmp, bytes)) return ST_ACCESS_VIOLATION;
+    }
     USHORT new_len = (USHORT)(n * 2);
     if (!tt_poke_copy(&out->Length, &new_len, sizeof(new_len))) return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;

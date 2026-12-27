@@ -21,6 +21,8 @@ DWORD tt_ws_send_close(tt_ws_conn *c, USHORT status, const void *reason, DWORD l
 DWORD tt_ws_close_sync(tt_ws_conn *c, USHORT status, const void *reason, DWORD len);                /* src/http.cpp */
 DWORD tt_ws_query_close(tt_ws_conn *c, USHORT *status, std::string &reason);                        /* src/http.cpp */
 int tt_http_add_headers_sv(std::vector<std::pair<std::string, std::string>> &h, const char *data, size_t len, DWORD flags, bool keep_trailing = false); /* src/http.cpp */
+DWORD tt_http_set_client_cert_ctx(tt_http_req *r, const void *buf, DWORD len); /* src/winhttp.cpp */
+bool tt_winhttp_eval_pac_url(const std::string &pac_url, const std::string &target_url, bool &is_direct, std::string &proxy_out); /* src/winhttp.cpp */
 #include "crypt_int.h"
 #include "nls.h"
 #include "util/stdcall_takes.h"
@@ -928,21 +930,33 @@ struct GlobalPerConn_ : PerConn_ {
 static GlobalPerConn_ g_per_conn;
 constexpr DWORD ACCESS_AS_OPENED = ~0u;   /* inet::access: what InternetOpen got */
 
-/* the proxy of a session for a transfer: r->proxy "": the host's settings, "-": none
- * shortcut: the script of PROXY_TYPE_AUTO_PROXY_URL is only given back (WNET-1), such a session stays as it was opened */
+/* the proxy of a session for a transfer: r->proxy "": the host's settings, "-": none */
 void pick_proxy(inet *s, tt_http_req *r, bool secure)
 {
-    std::string list, bypass;
+    std::string list, bypass, pac_url;
     pthread_mutex_lock(&s->mu);
     DWORD acc = s->access;
     if (acc == 3 /* PROXY */) { list = s->proxy; bypass = s->bypass; }
+    if ((s->per_conn_flags & 4u /* PROXY_TYPE_AUTO_PROXY_URL */) && !s->autoconfig_url.empty())
+        pac_url = s->autoconfig_url;
     pthread_mutex_unlock(&s->mu);
     if (acc == 3 && tt_proxy_pick(list, secure).empty()) acc = ACCESS_AS_OPENED;   /* nothing for this scheme */
     if (acc == ACCESS_AS_OPENED) { acc = s->open_access; list = s->open_proxy; bypass = s->open_bypass; }
     if (acc != 1 && acc != 3 && __atomic_load_n(&g_per_conn.set, __ATOMIC_ACQUIRE)) {   /* PRECONFIG */
         tt::ScopedLock l(g_per_conn.mu);
+        if (pac_url.empty() && (g_per_conn.flags & 4u /* PROXY_TYPE_AUTO_PROXY_URL */) && !g_per_conn.autoconfig_url.empty())
+            pac_url = g_per_conn.autoconfig_url;
         if ((g_per_conn.flags & 2 /* PROXY_TYPE_PROXY */) && !tt_proxy_pick(g_per_conn.proxy, secure).empty()) { acc = 3; list = g_per_conn.proxy; bypass = g_per_conn.bypass; }
         else if (g_per_conn.flags == 1 /* PROXY_TYPE_DIRECT */) acc = 1;
+    }
+    if (!pac_url.empty()) {
+        bool pac_direct = false;
+        std::string pac_proxy;
+        if (tt_winhttp_eval_pac_url(pac_url, r->url, pac_direct, pac_proxy)) {
+            r->noproxy.clear();
+            r->proxy = pac_direct ? "-" : std::move(pac_proxy);
+            return;
+        }
     }
     r->noproxy.clear();
     if (acc != 3) { r->proxy = acc == 1 /* DIRECT */ ? "-" : ""; return; }
@@ -1917,8 +1931,10 @@ static BOOL add_headers(void *r, std::string_view text, DWORD mod)
             pos = end;
         }
     }
+    /* Win11 26100: WinINet REPLACE-only with non-empty value inserts when missing (unlike WinHTTP) */
+    DWORD eff_mod = ((mod & 0x80000000u) && !(mod & 0x30000000u)) ? (mod | 0x20000000u) : mod;
     pthread_mutex_lock(&h->mu);
-    int rerr = tt_http_add_headers_sv(h->headers, text.data(), text.size(), mod);
+    int rerr = tt_http_add_headers_sv(h->headers, text.data(), text.size(), eff_mod);
     pthread_mutex_unlock(&h->mu);
     if (rerr) {
         DWORD err = rerr == -1 ? ERROR_NOT_ENOUGH_MEMORY
@@ -1928,6 +1944,7 @@ static BOOL add_headers(void *r, std::string_view text, DWORD mod)
         tt_set_last_error(err);
         return FALSE;
     }
+    tt_set_last_error(0);
     return TRUE;
 }
 static WINAPI BOOL tt_HttpAddRequestHeadersW(HANDLE r, const WCHAR *hd, DWORD n, DWORD mod)
@@ -4027,6 +4044,10 @@ template <class C> static BOOL set_option(void *hh, DWORD opt, void *buf, DWORD 
         tt_set_last_error(0);
         return TRUE;
     }
+    if (opt == 84 /* INTERNET_OPTION_CLIENT_CERT_CONTEXT */ && !h) {
+        tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_TYPE);
+        return FALSE;
+    }
     if (!h) {   /* other process-wide settings (proxy refresh, settings changed, ...): accepted; unknown numbers are not */
         if (opt == 39 /* SETTINGS_CHANGED */ || opt == 42 /* END_BROWSER_SESSION */) clear_resolved_hosts();
         if (opt == 42 /* END_BROWSER_SESSION */) tt_http_end_session_cookies(tt_http_share_global());
@@ -4071,7 +4092,12 @@ template <class C> static BOOL set_option(void *hh, DWORD opt, void *buf, DWORD 
         tt::ScopedLock l(h->mu);
         (opt == 28 ? h->user : opt == 29 ? h->pass : opt == 43 ? h->proxy_user : h->proxy_pass).swap(t);
     } break;
-    default: TT_TRACE("InternetSetOption(%p, %u, %u bytes): no effect\n", hh, opt, len); break;   /* (84, the client certificate: CLR-20) */
+    case 84: /* INTERNET_OPTION_CLIENT_CERT_CONTEXT */
+        if (h->kind != K_REQUEST) { tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_TYPE); return FALSE; }
+        if (!h->req) { tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_STATE); return FALSE; }
+        if (DWORD ce = tt_http_set_client_cert_ctx(h->req, buf, len)) { tt_set_last_error(ce); return FALSE; }
+        break;
+    default: TT_TRACE("InternetSetOption(%p, %u, %u bytes): no effect\n", hh, opt, len); break;
     case 41: {
         if (h->kind != K_SESSION) { tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_TYPE); return FALSE; }
         if (!buf || !len) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }

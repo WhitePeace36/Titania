@@ -3597,13 +3597,13 @@ int tt_http_add_headers_sv(std::vector<std::pair<std::string, std::string>> &hv,
             hv.emplace_back(std::move(name), std::move(value));
             return true;
         };
-        if (flags & 0x80000000u) {   /* REPLACE: remove; with a value, add (if ADD also set or already exists) */
+        if (flags & 0x10000000u) {   /* ADD_IF_NEW (takes precedence over REPLACE on Win11 26100) */
+            if (exists) { if (!err) err = 2; }
+            else if (!push_pair()) return -1;
+        } else if (flags & 0x80000000u) {   /* REPLACE: remove; with a value, add (if ADD also set or already exists) */
             if (!exists && (!(flags & 0x20000000u) || val_sv.empty())) { if (!err) err = 3; continue; }
             if (exists) hv.erase(it);
             if (!val_sv.empty() && !push_pair()) return -1;
-        } else if (flags & 0x10000000u) {   /* ADD_IF_NEW */
-            if (exists) { if (!err) err = 2; }
-            else if (!push_pair()) return -1;
         } else if (flags & (0x40000000u | 0x01000000u)) {   /* COALESCE with comma / semicolon */
             if (exists) {
                 if (!try_str_coalesce_sv(it->second, flags & 0x01000000u ? "; " : ", ", val_sv)) return -1;

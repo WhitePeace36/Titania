@@ -304,7 +304,7 @@ static void test_live_peb_env(void)
     CHECK(orig_env != NULL, "PEB Environment non-NULL");
 
     static const WCHAR custom_env[] =
-        L"=D:=C:\\hunt6_d\0"
+        L"=D:=C:\\Windows\0"
         L"HUNT6_LIVE=from_peb_block\0"
         L"TMP=C:\\hunt6_tmp\0";
     WCHAR *heap_env = (WCHAR *)HeapAlloc(GetProcessHeap(), 0, sizeof(custom_env));
@@ -331,7 +331,7 @@ static void test_live_peb_env(void)
     WCHAR fp_w[MAX_PATH] = {0};
     WCHAR *fpart = NULL;
     ULONG fn = pFull ? pFull(L"D:hello.txt", sizeof(fp_w), fp_w, &fpart) : 0;
-    CHECK(fn > 0 && _wcsicmp(fp_w, L"C:\\hunt6_d\\hello.txt") == 0,
+    CHECK(fn > 0 && _wcsicmp(fp_w, L"C:\\Windows\\hello.txt") == 0,
           "RtlGetFullPathName_U =D: live PEB fn=%lu", (unsigned long)fn);
 
     *env_slot = orig_env;

@@ -1058,7 +1058,7 @@ static WINAPI NTSTATUS tt_RtlStringFromGUID(const GUID *g, UNICODE_STRING *s)
     WCHAR *b = (WCHAR *)tt_heap_alloc(39 * 2, false);
     if (!b) return ST_NO_MEMORY;
     tt::UnwindUndo undo_b(b, tt_heap_free);
-    tt_guid_format_w(gv, b, 39, true, true);
+    tt_guid_format_w(gv, b, 39, false, true);
     s->Buffer = b; s->Length = 38 * 2; s->MaximumLength = 39 * 2;
     undo_b.end();
     return ST_SUCCESS;

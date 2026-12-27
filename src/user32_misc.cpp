@@ -2018,10 +2018,28 @@ static bool props_snapshot(HWND h, std::vector<prop_snap> &out)
         tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
         return false;
     }
-    tt::ScopedRdLock l(prop_lock);
-    for (tt_prop *p = w->props; p; p = p->next) {
-        prop_snap s = { p->name ? 0 : p->atom, p->name ? std::u16string((const char16_t *)p->name) : u"", p->data };
-        out.push_back(std::move(s));
+    {
+        tt::ScopedRdLock l(prop_lock);
+        for (tt_prop *p = w->props; p; p = p->next) {
+            prop_snap s = { p->name ? 0 : p->atom, p->name ? std::u16string((const char16_t *)p->name) : u"", p->data };
+            out.push_back(std::move(s));
+        }
+    }
+    /* Win11 26100 resolves global string atoms (>= 0xC000) to their string names in EnumProps* */
+    auto ggan = (UINT (WINAPI *)(WORD, WCHAR *, int))tt_builtin_lookup("kernel32", "GlobalGetAtomNameW");
+    if (ggan) {
+        DWORD saved_err = tt_get_last_error();
+        for (auto &s : out) {
+            if (s.name.empty() && s.atom >= 0xC000u && s.atom <= 0xFFFFu) {
+                WCHAR buf[256];
+                UINT n = ggan((WORD)s.atom, buf, 256);
+                if (n > 0 && n < 256) {
+                    s.name.assign((const char16_t *)buf, n);
+                    s.atom = 0;
+                }
+            }
+        }
+        tt_set_last_error(saved_err);
     }
     return true;
 }

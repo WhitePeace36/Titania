@@ -529,7 +529,8 @@ static void test_wininet(HMODULE hWininet)
         }
     }
 
-    /* R2 #4: WinINet HttpAddRequestHeadersA REPLACE of missing header -> 12150 */
+    /* R2 #4: WinINet HttpAddRequestHeadersA REPLACE-only on missing header
+     * (Win11 26100 S137-RP-01: non-empty inserts + clears GLE=0; empty -> FALSE/12150) */
     {
         typedef void *(WINAPI *fn_openA)(const char *, DWORD, const char *, const char *, DWORD);
         typedef void *(WINAPI *fn_connA)(void *, const char *, WORD, const char *, const char *, DWORD, DWORD, DWORD_PTR);
@@ -545,11 +546,16 @@ static void test_wininet(HMODULE hWininet)
         void *hc = hs ? pConnA(hs, "localhost", 80, NULL, NULL, 3, 0, 0) : NULL;
         void *hr = hc ? pReqA(hc, "GET", "/", NULL, NULL, NULL, 0, 0) : NULL;
         if (hr) {
+            SetLastError(12345);
+            CHECK(pAddA(hr, "X-Missing: val", (DWORD)-1, 0x80000000u /* REPLACE only */),
+                  "WinINet HttpAddRequestHeadersA REPLACE non-empty missing inserts");
+            CHECK(GetLastError() == 0,
+                  "WinINet REPLACE non-empty missing GLE=%lu expected 0", GetLastError());
             SetLastError(0);
-            CHECK(!pAddA(hr, "X-Missing: val", (DWORD)-1, 0x80000000u /* REPLACE only */),
-                  "WinINet HttpAddRequestHeadersA REPLACE missing");
+            CHECK(!pAddA(hr, "X-Missing-Empty:", (DWORD)-1, 0x80000000u /* REPLACE only */),
+                  "WinINet HttpAddRequestHeadersA REPLACE empty missing fails");
             CHECK(GetLastError() == 12150 /* ERROR_HTTP_HEADER_NOT_FOUND */,
-                  "WinINet REPLACE missing GLE=%lu expected 12150", GetLastError());
+                  "WinINet REPLACE empty missing GLE=%lu expected 12150", GetLastError());
         }
         if (hr) pClose(hr);
         if (hc) pClose(hc);

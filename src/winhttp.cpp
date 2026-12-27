@@ -55,6 +55,7 @@ int tt_http_add_headers_sv(std::vector<std::pair<std::string, std::string>> &h, 
 #include "util/stack_room.h"
 #include "util/url_pct.h"
 #include "util/k32_alloc.h"
+#include "util/wipe.h"
 #include <openssl/evp.h>
 #include <openssl/x509.h>
 #include <atomic>
@@ -63,6 +64,8 @@ int tt_http_add_headers_sv(std::vector<std::pair<std::string, std::string>> &h, 
 #include <unistd.h>
 #include <new>
 #include <arpa/inet.h>
+#include <netdb.h>
+#include <sys/socket.h>
 
 #define ERROR_WINHTTP(n) (12000 + (n))
 #define ERROR_WINHTTP_INCORRECT_HANDLE_TYPE ERROR_WINHTTP(18)
@@ -518,11 +521,21 @@ static WINAPI BOOL tt_WinHttpSetDefaultProxyConfiguration(PROXY_INFO *p)
     tt_set_last_error(0);
     return TRUE;
 }
-/* WPAD: shortcut: neither the DHCP option 252 nor a wpad.<domain> lookup is tried; upgrade when a game's network needs PAC */
+static bool detect_wpad_dns_a(std::string &url_out, tt::TryBuf *body_out = nullptr);
 static WINAPI BOOL tt_WinHttpDetectAutoProxyConfigUrl(DWORD flags, WCHAR **url)
 {
     if (!flags || (flags & ~3u) || !url || !tt_mem_writable(url, sizeof *url)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     *url = nullptr;
+    if (flags & 2u /* WINHTTP_AUTO_DETECT_TYPE_DNS_A */) {
+        std::string found;
+        if (detect_wpad_dns_a(found)) {
+            WCHAR *w = wdup(found);
+            if (!w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            *url = w;
+            tt_set_last_error(0);
+            return TRUE;
+        }
+    }
     tt_set_last_error(ERROR_WINHTTP_AUTODETECTION_FAILED);
     return FALSE;
 }
@@ -2411,6 +2424,7 @@ static bool safe_opt_wstr(const void *buf, DWORD len, std::string &out)
     return safe_wstr_u8((const WCHAR *)buf, out);
 }
 
+DWORD tt_http_set_client_cert_ctx(tt_http_req *r, const void *buf, DWORD len);
 static WINAPI BOOL tt_WinHttpSetOption(void *hh, DWORD opt, void *buf, DWORD len)
 {
     ensure_inited();   /* Win11 26100: GlobalDataInitialize() runs at entry */
@@ -2528,6 +2542,7 @@ static WINAPI BOOL tt_WinHttpSetOption(void *hh, DWORD opt, void *buf, DWORD len
         }
         if (opt == 47 /* CLIENT_CERT_CONTEXT */) {
             if (!h->secure) { tt_set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_STATE); return FALSE; }
+            if (DWORD ce = tt_http_set_client_cert_ctx(h->req, buf, len)) { tt_set_last_error(ce); return FALSE; }
         } else if (opt == 114 /* UPGRADE_TO_WEB_SOCKET */) {
             h->ws_upgrade = true;
         }
@@ -3317,6 +3332,214 @@ static bool fetch_pac_url(const std::string &u, tt::TryBuf &body_out)
     return ok;
 }
 
+static bool parse_pac_directive(const std::string &pac_res, bool &is_direct, std::string &proxy_out)
+{
+    size_t semi = pac_res.find(';');
+    std::string dir = semi == std::string::npos ? pac_res : pac_res.substr(0, semi);
+    size_t a = 0, b = dir.size();
+    while (a < b && (unsigned char)dir[a] <= ' ') a++;
+    while (b > a && (unsigned char)dir[b - 1] <= ' ') b--;
+    dir = dir.substr(a, b - a);
+
+    std::string up = dir;
+    for (char &c : up) c = (char)toupper((unsigned char)c);
+    if (up == "DIRECT" || (up.size() > 6 && up.compare(0, 6, "DIRECT") == 0 && (unsigned char)up[6] <= ' ')) {
+        is_direct = true;
+        proxy_out.clear();
+        return true;
+    }
+    size_t kw = 0;
+    bool is_https = false;
+    if (up.size() > 6 && up.compare(0, 5, "PROXY") == 0 && (unsigned char)up[5] <= ' ') kw = 5;
+    else if (up.size() > 5 && up.compare(0, 4, "HTTP") == 0 && (unsigned char)up[4] <= ' ') kw = 4;
+    else if (up.size() > 6 && up.compare(0, 5, "HTTPS") == 0 && (unsigned char)up[5] <= ' ') { kw = 5; is_https = true; }
+    if (kw) {
+        size_t k = kw;
+        while (k < dir.size() && (unsigned char)dir[k] <= ' ') k++;
+        std::string px = dir.substr(k);
+        if (!px.empty()) {
+            is_direct = false;
+            proxy_out = (is_https && px.find("://") == std::string::npos) ? ("https://" + px) : std::move(px);
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool detect_wpad_dns_a(std::string &url_out, tt::TryBuf *body_out)
+{
+    const char *th = getenv("TITANIA_TEST_HOOKS");
+    if (th && *th && strcmp(th, "0")) {
+        char wp_buf[32] = {};
+        const char *wp = getenv("TITANIA_TEST_WPAD_PORT");
+        if (!wp || !*wp) {
+            typedef DWORD (WINAPI *geva_t)(const char *, char *, DWORD);
+            auto geva = (geva_t)tt_builtin_lookup("kernel32", "GetEnvironmentVariableA");
+            DWORD saved_err = tt_get_last_error();
+            DWORD n = geva ? geva("TITANIA_TEST_WPAD_PORT", wp_buf, sizeof wp_buf) : 0;
+            tt_set_last_error(saved_err);
+            if (n > 0 && n < sizeof wp_buf) wp = wp_buf;
+        }
+        if (wp && *wp) {
+            char *endp = nullptr;
+            unsigned long port = strtoul(wp, &endp, 10);
+            if (endp != wp && *endp == '\0' && port > 0 && port <= 65535) {
+                struct addrinfo hints{}, *res = nullptr;
+                hints.ai_family = AF_INET;
+                hints.ai_socktype = SOCK_STREAM;
+                if (getaddrinfo("127.0.0.1", nullptr, &hints, &res) == 0 && res) {
+                    freeaddrinfo(res);
+                    std::string cand_url = "http://127.0.0.1:" + std::to_string(port) + "/wpad.dat";
+                    tt::TryBuf body;
+                    if (fetch_pac_url(cand_url, body)) {
+                        url_out = std::move(cand_url);
+                        if (body_out) body_out->swap(body);
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+    }
+
+    std::vector<std::string> cands;
+    auto add_cand = [&](const std::string &h) {
+        for (const auto &e : cands) if (!tt_ascii_strcasecmp(e.c_str(), h.c_str())) return;
+        cands.push_back(h);
+    };
+    auto add_domain_walk = [&](std::string d) {
+        while (!d.empty() && d.back() == '.') d.pop_back();
+        while (!d.empty()) {
+            size_t dot = d.find('.');
+            if (dot == std::string::npos) break;   /* stop before single-label TLD */
+            add_cand("wpad." + d);
+            d.erase(0, dot + 1);
+        }
+    };
+    if (FILE *f = fopen("/etc/resolv.conf", "r")) {
+        char line[512];
+        while (fgets(line, sizeof line, f)) {
+            const char *p = line;
+            while (*p == ' ' || *p == '\t') p++;
+            if (!strncmp(p, "search", 6) && (p[6] == ' ' || p[6] == '\t')) p += 6;
+            else if (!strncmp(p, "domain", 6) && (p[6] == ' ' || p[6] == '\t')) p += 6;
+            else continue;
+            while (*p && *p != '#' && *p != ';' && *p != '\n' && *p != '\r') {
+                while (*p == ' ' || *p == '\t') p++;
+                const char *s = p;
+                while (*p && *p != ' ' && *p != '\t' && *p != '#' && *p != ';' && *p != '\n' && *p != '\r') p++;
+                if (p > s) add_domain_walk(std::string(s, (size_t)(p - s)));
+            }
+        }
+        fclose(f);
+    }
+    char hn[256] = {};
+    if (gethostname(hn, sizeof hn - 1) == 0) {
+        if (const char *dot = strchr(hn, '.')) add_domain_walk(std::string(dot + 1));
+    }
+    add_cand("wpad");
+
+    for (const auto &host : cands) {
+        struct addrinfo hints{}, *res = nullptr;
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_STREAM;
+        if (getaddrinfo(host.c_str(), "80", &hints, &res) == 0 && res) {
+            freeaddrinfo(res);
+            std::string cand_url = "http://" + host + "/wpad.dat";
+            tt::TryBuf body;
+            if (fetch_pac_url(cand_url, body)) {
+                url_out = std::move(cand_url);
+                if (body_out) body_out->swap(body);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+DWORD tt_http_set_client_cert_ctx(tt_http_req *r, const void *buf, DWORD len)
+{
+    if (!r) return ERROR_WINHTTP_INCORRECT_HANDLE_STATE;
+    if (!buf) {
+        if (len != 0) return ERROR_INVALID_PARAMETER;
+        tt_http_set_client_cert(r, nullptr, 0, nullptr, 0);
+        return 0;
+    }
+    cr::CERT_CONTEXT cc{};
+    if (len != sizeof(cr::CERT_CONTEXT) || !tt_peek_copy(&cc, buf, sizeof cc))
+        return ERROR_INVALID_PARAMETER;
+    if (!cc.pbCertEncoded || !cc.cbCertEncoded ||
+        (sizeof(long) < 8 && cc.cbCertEncoded > (DWORD)LONG_MAX) ||
+        !tt_mem_readable(cc.pbCertEncoded, cc.cbCertEncoded))
+        return ERROR_INVALID_PARAMETER;
+
+    std::string cert_der;
+    if (!tt::try_str_reset_resize(cert_der, cc.cbCertEncoded)) return ERROR_NOT_ENOUGH_MEMORY;
+    if (!tt_peek_copy(cert_der.data(), cc.pbCertEncoded, cc.cbCertEncoded)) return ERROR_INVALID_PARAMETER;
+
+    typedef BOOL (WINAPI *acpk_t)(const void *, DWORD, void *, ULONG_PTR *, DWORD *, BOOL *);
+    typedef BOOL (WINAPI *crc_t)(ULONG_PTR, DWORD);
+    typedef LONG (WINAPI *nfo_t)(ULONG_PTR);
+    auto acpk = (acpk_t)tt_builtin_lookup("crypt32", "CryptAcquireCertificatePrivateKey");
+    auto crc = (crc_t)tt_builtin_lookup("advapi32", "CryptReleaseContext");
+    auto nfo = (nfo_t)tt_builtin_lookup("ncrypt", "NCryptFreeObject");
+    if (!acpk) return ERROR_INVALID_PARAMETER;
+
+    ULONG_PTR hkey = 0;
+    DWORD key_spec = 0;
+    BOOL free_key = FALSE;
+    DWORD saved_err = tt_get_last_error();
+    BOOL ok = acpk(buf, 0x00010000u /* CRYPT_ACQUIRE_ALLOW_NCRYPT_KEY_FLAG */, nullptr, &hkey, &key_spec, &free_key);
+    EVP_PKEY *pk = nullptr;
+    if (ok) {
+        pk = (key_spec == 0xFFFFFFFFu /* CERT_NCRYPT_KEY_SPEC */)
+            ? cr::ncrypt_key_pkey(hkey)
+            : cr::capi_prov_key(hkey, key_spec ? key_spec : 1u);
+        if (!pk && key_spec != 0xFFFFFFFFu && key_spec != 2u)
+            pk = cr::capi_prov_key(hkey, 2u);
+        if (free_key && hkey) {
+            if (key_spec == 0xFFFFFFFFu) { if (nfo) nfo(hkey); }
+            else { if (crc) crc(hkey, 0); }
+        }
+    }
+    tt_set_last_error(saved_err);
+    if (!pk) return ERROR_INVALID_PARAMETER;
+
+    int klen = i2d_PrivateKey(pk, nullptr);
+    std::string key_der;
+    tt_wipe_on_exit wipe_k{ key_der };
+    if (klen <= 0 || !tt::try_str_reset_resize(key_der, (size_t)klen)) {
+        EVP_PKEY_free(pk);
+        return klen <= 0 ? ERROR_INVALID_PARAMETER : ERROR_NOT_ENOUGH_MEMORY;
+    }
+    unsigned char *kp = (unsigned char *)key_der.data();
+    int wrote = i2d_PrivateKey(pk, &kp);
+    EVP_PKEY_free(pk);
+    if (wrote != klen) return ERROR_INVALID_PARAMETER;
+
+    if (!tt_http_set_client_cert(r, (const uint8_t *)cert_der.data(), cert_der.size(),
+                                 (const uint8_t *)key_der.data(), key_der.size()))
+        return ERROR_NOT_ENOUGH_MEMORY;
+    return 0;
+}
+
+bool tt_winhttp_eval_pac_url(const std::string &pac_url, const std::string &target_url, bool &is_direct, std::string &proxy_out)
+{
+    tt_url_parts p;
+    if (!tt_url_split(target_url.c_str(), target_url.size(), p) || !p.authority || p.host[1] == p.host[0])
+        return false;
+    tt::TryBuf pac_body;
+    if (!fetch_pac_url(pac_url, pac_body)) return false;
+    std::string norm_url = target_url;
+    for (size_t i = p.scheme[0]; i < p.scheme[1]; i++)
+        norm_url[i] = (char)tolower((unsigned char)norm_url[i]);
+    std::string host = target_url.substr(p.host[0], p.host[1] - p.host[0]);
+    std::string pac_res;
+    std::string_view pac_sv = pac_body.size() ? std::string_view(pac_body.data(), pac_body.size()) : std::string_view();
+    if (!eval_pac_script(pac_sv, norm_url, host, pac_res)) return false;
+    return parse_pac_directive(pac_res, is_direct, proxy_out);
+}
+
 static WINAPI BOOL tt_WinHttpGetProxyForUrl(void *h, const WCHAR *url, void *opts, void *info)
 {
     if (!h) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
@@ -3366,9 +3589,16 @@ static WINAPI BOOL tt_WinHttpGetProxyForUrl(void *h, const WCHAR *url, void *opt
         return FALSE;
     }
 
-    if (o->dwFlags & F_CONFIG_URL) {
-        tt::TryBuf pac_body;
-        if (!fetch_pac_url(pac_u, pac_body)) {
+    tt::TryBuf pac_body;
+    bool have_body = false;
+    bool use_pac = (o->dwFlags & F_CONFIG_URL) != 0;
+    if (!use_pac && (o->dwFlags & F_AUTODETECT) && (o->dwAutoDetectFlags & 2u /* WINHTTP_AUTO_DETECT_TYPE_DNS_A */)) {
+        use_pac = detect_wpad_dns_a(pac_u, &pac_body);
+        have_body = use_pac;
+    }
+
+    if (use_pac) {
+        if (!have_body && !fetch_pac_url(pac_u, pac_body)) {
             tt_set_last_error(12167 /* ERROR_WINHTTP_UNABLE_TO_DOWNLOAD_SCRIPT */);
             return FALSE;
         }
@@ -3388,42 +3618,29 @@ static WINAPI BOOL tt_WinHttpGetProxyForUrl(void *h, const WCHAR *url, void *opt
             tt_set_last_error(12166 /* ERROR_WINHTTP_BAD_AUTO_PROXY_SCRIPT */);
             return FALSE;
         }
-        /* Parse first ';'-separated PAC directive */
-        size_t semi = pac_res.find(';');
-        std::string dir = semi == std::string::npos ? pac_res : pac_res.substr(0, semi);
-        size_t a = 0, b = dir.size();
-        while (a < b && (unsigned char)dir[a] <= ' ') a++;
-        while (b > a && (unsigned char)dir[b - 1] <= ' ') b--;
-        dir = dir.substr(a, b - a);
-
-        std::string up = dir;
-        for (char &c : up) c = (char)toupper((unsigned char)c);
-        if (up == "DIRECT" || (up.size() > 6 && up.compare(0, 6, "DIRECT") == 0 && (unsigned char)up[6] <= ' ')) {
+        bool is_direct = false;
+        std::string px;
+        if (!parse_pac_directive(pac_res, is_direct, px)) {
+            tt_set_last_error(12166 /* ERROR_WINHTTP_BAD_AUTO_PROXY_SCRIPT */);
+            return FALSE;
+        }
+        if (is_direct) {
             pi->dwAccessType = 1 /* WINHTTP_ACCESS_TYPE_NO_PROXY */;
             pi->lpszProxy = nullptr;
             pi->lpszProxyBypass = nullptr;
             tt_set_last_error(0);
             return TRUE;
         }
-        if (up.size() > 6 && up.compare(0, 5, "PROXY") == 0 && (unsigned char)up[5] <= ' ') {
-            size_t k = 5;
-            while (k < dir.size() && (unsigned char)dir[k] <= ' ') k++;
-            std::string px = dir.substr(k);
-            if (!px.empty()) {
-                WCHAR *pxw = wdup(px);
-                if (!pxw) {
-                    tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */);
-                    return FALSE;
-                }
-                pi->dwAccessType = 3 /* WINHTTP_ACCESS_TYPE_NAMED_PROXY */;
-                pi->lpszProxy = pxw;
-                pi->lpszProxyBypass = nullptr;
-                tt_set_last_error(0);
-                return TRUE;
-            }
+        WCHAR *pxw = wdup(px);
+        if (!pxw) {
+            tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */);
+            return FALSE;
         }
-        tt_set_last_error(12166 /* ERROR_WINHTTP_BAD_AUTO_PROXY_SCRIPT */);
-        return FALSE;
+        pi->dwAccessType = 3 /* WINHTTP_ACCESS_TYPE_NAMED_PROXY */;
+        pi->lpszProxy = pxw;
+        pi->lpszProxyBypass = nullptr;
+        tt_set_last_error(0);
+        return TRUE;
     }
 
     if (o->dwFlags & F_ALLOW_STATIC) {

@@ -811,7 +811,7 @@ static void test_adsldpc_all(void)
         T_LDAPOBJECT out_o; memset(&out_o, 0, sizeof(out_o));
         DWORD st = 99;
         HRESULT hr = pAdsDnBinToLdap(&av, &out_o, &st);
-        CHECK(hr == E_OUTOFMEMORY, "H13Z-67 CopyDNWithBinary(40000) expected E_OUTOFMEMORY got %#lx", hr);
+        CHECK(hr == S_OK && out_o.strVal != NULL, "H13Z-67 CopyDNWithBinary(40000) expected S_OK got %#lx", hr);
         if (out_o.strVal) pFreeStr(out_o.strVal);
         free(big);
 

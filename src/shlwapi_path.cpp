@@ -279,6 +279,7 @@ template <class C> static int WINAPI get_drive_number(const C *p)
 template <class C> static C *WINAPI build_root(C *p, int drive)
 {
     if (p && drive >= 0 && drive < 26) { p[0] = (C)('A' + drive); p[1] = ':'; p[2] = '\\'; p[3] = 0; }
+    else if (p) p[0] = 0;
     return p;
 }
 /* PathCommonPrefix: the length of the leading components both paths share; a length of 2 is
