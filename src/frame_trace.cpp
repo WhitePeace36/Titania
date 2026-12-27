@@ -1050,7 +1050,11 @@ int put_wait(char *out, size_t size, const waited &w)
  * those and of the three busiest */
 void put_threads(char *out, size_t size, uint32_t who, uint64_t from, uint64_t to, late_part &busiest)
 {
-    struct { uint32_t tid; bool has, measured; waited w; uint64_t cpu; napping naps; } t[8] = {};
+    struct thr_row { uint32_t tid; bool has, measured; waited w; uint64_t cpu; napping naps; };
+    static_assert(sizeof(thr_row) % alignof(thr_row) == 0);
+    tt::Malloc<thr_row> t((thr_row *)aligned_alloc(alignof(thr_row), 8 * sizeof(thr_row)));
+    if (!t) return;
+    memset(t.get(), 0, 8 * sizeof(thr_row));
     unsigned chained = 0, all;
     uint64_t span = 0, before = to, looked_from = 0;
     for (uint32_t id = who; id && chained < 5; chained++) {
@@ -1106,7 +1110,7 @@ void put_threads(char *out, size_t size, uint32_t who, uint64_t from, uint64_t t
     if (!span) return;
     n += (size_t)snprintf(out + n, size - n, "; on the CPU in the last %.1f ms:", (double)span / MS);
     for (unsigned i = 0; i < all && room(); i++) {
-        if (std::any_of(t, t + i, [&](const auto &x) { return x.tid == t[i].tid; })) continue;   /* (the chain came back to it) */
+        if (std::any_of(t.get(), t.get() + i, [&](const auto &x) { return x.tid == t[i].tid; })) continue;   /* (the chain came back to it) */
         n += (size_t)snprintf(out + n, size - n, i ? ", " : " ");
         n += (size_t)put_name(out + n, size - n, t[i].tid);
         if (t[i].measured) n += (size_t)snprintf(out + n, size - n, " %.1f ms", (double)t[i].cpu / MS);

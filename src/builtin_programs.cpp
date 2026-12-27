@@ -838,10 +838,18 @@ bool place_new(const char *tmp, const char *path);
 /* write want to path unless it is there already or a real file (installed by something else) has that name. As
  * write_image (review 578 F5): regular files only and nothing through a symbolic link (Z: is the host's root), a
  * temporary file of our own making, no rename over a file that is not a stub of ours. */
-void temp_path(char *out, size_t n, const char *path)
+std::string make_temp_path(const char *path)
 {
     static uint64_t seq;
-    snprintf(out, n, "%s.tt-%d-%llu", path, (int)getpid(), (unsigned long long)__atomic_add_fetch(&seq, 1, __ATOMIC_RELAXED));
+    char tail[48];
+    snprintf(tail, sizeof tail, ".tt-%d-%llu", (int)getpid(), (unsigned long long)__atomic_add_fetch(&seq, 1, __ATOMIC_RELAXED));
+    return std::string(path) + tail;
+}
+std::string prefix_path_str(const char *base, const char *rel)
+{
+    tt::Malloc<char> b((char *)malloc(4096));
+    if (!b) return "";
+    return *tt_prefix_path(b.get(), 4096, base, rel) ? std::string(b.get()) : "";
 }
 bool write_file(const char *path, const std::vector<uint8_t> &want, const char *file, bool dll)
 {
@@ -859,10 +867,9 @@ bool write_file(const char *path, const std::vector<uint8_t> &want, const char *
         if (!ok_r || !stub_of(have.data(), got, file, dll)) return true;
         ours = true;
     }
-    char tmp[4200];
-    temp_path(tmp, sizeof tmp, path);
-    unlink(tmp);
-    int fd = open_eintr(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0755);
+    std::string tmp = make_temp_path(path);
+    unlink(tmp.c_str());
+    int fd = open_eintr(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0755);
     if (fd < 0) return false;
     size_t off = 0;
     while (off < want.size()) {
@@ -873,9 +880,9 @@ bool write_file(const char *path, const std::vector<uint8_t> &want, const char *
     }
     bool ok = off == want.size();
     if (close(fd)) ok = false;
-    if (!ok) { unlink(tmp); return false; }
-    if (!ours) return place_new(tmp, path);
-    if (rename(tmp, path)) { unlink(tmp); return false; }
+    if (!ok) { unlink(tmp.c_str()); return false; }
+    if (!ours) return place_new(tmp.c_str(), path);
+    if (rename(tmp.c_str(), path)) { unlink(tmp.c_str()); return false; }
     return true;
 }
 
@@ -899,10 +906,9 @@ bool write_missing(const char *path, const uint8_t *b, size_t n)
 {
     struct stat st;
     if (!lstat(path, &st)) return true;
-    char tmp[4200];
-    temp_path(tmp, sizeof tmp, path);
-    unlink(tmp);
-    int fd = open_eintr(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+    std::string tmp = make_temp_path(path);
+    unlink(tmp.c_str());
+    int fd = open_eintr(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
     if (fd < 0) return false;
     size_t off = 0;
     while (off < n) {
@@ -913,7 +919,7 @@ bool write_missing(const char *path, const uint8_t *b, size_t n)
     }
     bool ok = off == n;
     if (close(fd)) ok = false;
-    return ok ? place_new(tmp, path) : (unlink(tmp), false);
+    return ok ? place_new(tmp.c_str(), path) : (unlink(tmp.c_str()), false);
 }
 
 /* true when d already ends in a known Windows binary/data file extension (never mistake dotted WinRT DLL names
@@ -1001,10 +1007,9 @@ bool write_image(const char *path, const std::vector<uint8_t> &want)
         if (!empty && !cut && !image_nt_off(have.data(), got) && !old_stub) return true;
         ours = true;
     }
-    char tmp[4200];
-    temp_path(tmp, sizeof tmp, path);
-    unlink(tmp);
-    int fd = open_eintr(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+    std::string tmp = make_temp_path(path);
+    unlink(tmp.c_str());
+    int fd = open_eintr(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
     if (fd < 0) return false;
     bool ok = !ftruncate_eintr(fd, (off_t)want.size());
     static const uint8_t zero[0x1000] = {};
@@ -1017,9 +1022,9 @@ bool write_image(const char *path, const std::vector<uint8_t> &want)
     /* Avoid sequential per-file fsync() across ~125 generated prefix stubs: atomic temp+rename
      * keeps readers consistent, and any power-loss empty/partial file is regenerated above. */
     if (close(fd)) ok = false;
-    if (!ok) { unlink(tmp); return false; }
-    if (!ours) return place_new(tmp, path);
-    if (rename(tmp, path)) { unlink(tmp); return false; }
+    if (!ok) { unlink(tmp.c_str()); return false; }
+    if (!ours) return place_new(tmp.c_str(), path);
+    if (rename(tmp.c_str(), path)) { unlink(tmp.c_str()); return false; }
     return true;
 }
 
@@ -1061,16 +1066,17 @@ void remove_stale_temps(const char *prefix)
     };
     for (const char *rel : { "drive_c/windows", "drive_c/windows/system32", "drive_c/windows/SysWOW64", "drive_c/windows/system32/wbem", "drive_c/windows/SysWOW64/wbem",
                              "drive_c/windows/system32/drivers", "drive_c/windows/SysWOW64/drivers" }) {
-        char dir[4096];
-        if (*tt_prefix_path(dir, sizeof dir, prefix, rel)) clean_dir(dir);
+        std::string dir = prefix_path_str(prefix, rel);
+        if (!dir.empty()) clean_dir(dir.c_str());
     }
-    char sxs[4096];
+    std::string sxs = prefix_path_str(prefix, "drive_c/windows/winsxs");
     struct stat sst;
-    if (*tt_prefix_path(sxs, sizeof sxs, prefix, "drive_c/windows/winsxs") && !lstat(sxs, &sst) && S_ISDIR(sst.st_mode)) {
+    if (!sxs.empty() && !lstat(sxs.c_str(), &sst) && S_ISDIR(sst.st_mode)) {
         for (int arch64 = 0; arch64 < 2; arch64++) {
-            char key[192], dir[4096];
+            char key[192];
             comctl32_v6_sxs_key(key, sizeof key, arch64 != 0);
-            if (*tt_prefix_path(dir, sizeof dir, sxs, key)) clean_dir(dir);
+            std::string dir = prefix_path_str(sxs.c_str(), key);
+            if (!dir.empty()) clean_dir(dir.c_str());
         }
     }
 }
@@ -1095,11 +1101,9 @@ struct PrefixInstallLock {
     tt::ScopedFlockFd lk;
     explicit PrefixInstallLock(const char *prefix)
     {
-        char lp[4200];
-        int wn = snprintf(lp, sizeof lp, "%s/.titania-images.lock", prefix);
-        if (wn <= 0 || wn >= (int)sizeof lp) return;
+        std::string lp = std::string(prefix) + "/.titania-images.lock";
         int fd;
-        do { fd = open(lp, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0644); } while (fd < 0 && errno == EINTR);
+        do { fd = open(lp.c_str(), O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0644); } while (fd < 0 && errno == EINTR);
         if (fd >= 0) {
             lk.reset(fd);
             lk.lock(LOCK_EX);
@@ -1115,114 +1119,112 @@ bool tt_write_missing(const char *path, const uint8_t *b, size_t n) { return wri
  * changed (an update brings new stubs) or the stamp is missing. A stub deleted meanwhile stays deleted until then. */
 void tt_builtin_programs_install(const char *prefix)
 {
-    char p[4096], key[160] = "";
+    char key[160] = "";
     struct stat st;
     if (!stat(tt_runtime_binary_path(), &st))
         snprintf(key, sizeof key, "%llx:%llx:%llx:%lld.%09ld", (unsigned long long)st.st_dev, (unsigned long long)st.st_ino,
                  (unsigned long long)st.st_size, (long long)st.st_mtim.tv_sec, st.st_mtim.tv_nsec);
-    char stamp[4200];
-    snprintf(stamp, sizeof stamp, "%s/.titania-stubs-%d", prefix, TT_64 ? 64 : 32);
-    if (stamp_matches(stamp, key)) return;
+    std::string stamp = std::string(prefix) + (TT_64 ? "/.titania-stubs-64" : "/.titania-stubs-32");
+    if (stamp_matches(stamp.c_str(), key)) return;
     PrefixInstallLock lk(prefix);
-    if (stamp_matches(stamp, key)) return;
+    if (stamp_matches(stamp.c_str(), key)) return;
     remove_stale_temps(prefix);
     bool all = true;
-    char win[4096], sys64[4096], sys32[4096];   /* in the prefix's case: a Wine-made one has windows/syswow64 (audit 6.6) */
-    tt_prefix_path(win, sizeof win, prefix, "drive_c/windows");
-    tt_prefix_path(sys64, sizeof sys64, prefix, "drive_c/windows/system32");
-    tt_prefix_path(sys32, sizeof sys32, prefix, "drive_c/windows/SysWOW64");
-    if (!*win || !*sys64 || !*sys32) return;
+    std::string win = prefix_path_str(prefix, "drive_c/windows");   /* in the prefix's case: a Wine-made one has windows/syswow64 (audit 6.6) */
+    std::string sys64 = prefix_path_str(prefix, "drive_c/windows/system32");
+    std::string sys32 = prefix_path_str(prefix, "drive_c/windows/SysWOW64");
+    if (win.empty() || sys64.empty() || sys32.empty()) return;
+    std::string p;
     for (const Program &pr : programs) {
         if (pr.entry == tt_belauncher_main) continue;   /* tt_belauncher_install: only for a BattlEye launcher */
         if (pr.entry == tt_iexplore_main) {
             for (int arch64 = 0; arch64 < 2; arch64++) {
-                char pf[4096], ie[4096];
                 const char *pf_rel = arch64 ? "drive_c/Program Files" : "drive_c/Program Files (x86)";
                 const char *ie_rel = arch64 ? "drive_c/Program Files/Internet Explorer" : "drive_c/Program Files (x86)/Internet Explorer";
                 bool skipped = false;
-                if (!*tt_prefix_path(pf, sizeof pf, prefix, pf_rel) || !safe_prefix_dir(pf, &skipped)) {
+                std::string pf = prefix_path_str(prefix, pf_rel);
+                if (pf.empty() || !safe_prefix_dir(pf.c_str(), &skipped)) {
                     if (!skipped) all = false;
                     continue;
                 }
-                if (!*tt_prefix_path(ie, sizeof ie, prefix, ie_rel) || !safe_prefix_dir(ie, &skipped)) {
+                std::string ie = prefix_path_str(prefix, ie_rel);
+                if (ie.empty() || !safe_prefix_dir(ie.c_str(), &skipped)) {
                     if (!skipped) all = false;
                     continue;
                 }
-                snprintf(p, sizeof p, "%s/%s.exe", ie, pr.name);
-                all &= write_stub(p, arch64 != 0, pr.name, false);
+                p = ie + "/" + pr.name + ".exe";
+                all &= write_stub(p.c_str(), arch64 != 0, pr.name, false);
             }
             continue;
         }
         if (pr.entry == tt_unsecapp_main) {   /* C:\windows\system32\wbem\unsecapp.exe and SysWOW64\wbem\unsecapp.exe */
             for (int arch64 = 0; arch64 < 2; arch64++) {
-                char wb[4096];
                 bool skipped = false;
                 const char *wb_rel = arch64 ? "drive_c/windows/system32/wbem" : "drive_c/windows/SysWOW64/wbem";
-                if (!*tt_prefix_path(wb, sizeof wb, prefix, wb_rel) || !safe_prefix_dir(wb, &skipped)) {
+                std::string wb = prefix_path_str(prefix, wb_rel);
+                if (wb.empty() || !safe_prefix_dir(wb.c_str(), &skipped)) {
                     if (!skipped) all = false;
                     continue;
                 }
-                snprintf(p, sizeof p, "%s/%s.exe", wb, pr.name);
-                all &= write_stub(p, arch64 != 0, pr.name, false);
+                p = wb + "/" + pr.name + ".exe";
+                all &= write_stub(p.c_str(), arch64 != 0, pr.name, false);
             }
             continue;
         }
         if (pr.entry == tt_explorer_main || pr.entry == tt_regedit_main) {   /* C:\windows\explorer.exe, regedit.exe, and the 32-bit ones in SysWOW64 */
-            snprintf(p, sizeof p, "%s/%s.exe", win, pr.name);
-            all &= write_stub(p, true, pr.name, false);
+            p = win + "/" + pr.name + ".exe";
+            all &= write_stub(p.c_str(), true, pr.name, false);
         } else {
-            snprintf(p, sizeof p, "%s/%s.exe", sys64, pr.name);
-            all &= write_stub(p, true, pr.name, false);
+            p = sys64 + "/" + pr.name + ".exe";
+            all &= write_stub(p.c_str(), true, pr.name, false);
         }
-        snprintf(p, sizeof p, "%s/%s.exe", sys32, pr.name);
-        all &= write_stub(p, false, pr.name, false);
+        p = sys32 + "/" + pr.name + ".exe";
+        all &= write_stub(p.c_str(), false, pr.name, false);
     }
     /* mscoree/taskschd for this architecture are installed as full builtin PE images by tt_builtin_images_install;
      * write the cross-arch stub only for the other directory (upgraded to a full image when that arch runs). */
     for (const char *d : stub_dlls) {
         if (TT_64) {
-            snprintf(p, sizeof p, "%s/%s.dll", sys32, d);
-            all &= write_stub(p, false, d, true);
+            p = sys32 + "/" + d + ".dll";
+            all &= write_stub(p.c_str(), false, d, true);
         } else {
-            snprintf(p, sizeof p, "%s/%s.dll", sys64, d);
-            all &= write_stub(p, true, d, true);
+            p = sys64 + "/" + d + ".dll";
+            all &= write_stub(p.c_str(), true, d, true);
         }
     }
     for (const char *d : resource_dlls) {
-        snprintf(p, sizeof p, "%s/%s.dll", sys64, d);
-        all &= write_stub(p, true, d, true);
-        snprintf(p, sizeof p, "%s/%s.dll", sys32, d);
-        all &= write_stub(p, false, d, true);
+        p = sys64 + "/" + d + ".dll";
+        all &= write_stub(p.c_str(), true, d, true);
+        p = sys32 + "/" + d + ".dll";
+        all &= write_stub(p.c_str(), false, d, true);
     }
     for (const KernelStub &ks : kernel_stubs) {
-        int wn = snprintf(p, sizeof p, "%s/%s", sys64, ks.file);
-        if (wn < 0 || wn >= (int)sizeof p) { all = false; continue; }
+        p = sys64 + "/" + ks.file;
         bool dll = is_dll_file(ks.file);
-        all &= write_file(p, stub_pe(true, ks.file, dll), ks.file, dll);
+        all &= write_file(p.c_str(), stub_pe(true, ks.file, dll), ks.file, dll);
     }
     for (const char *rel : { "drive_c/windows/system32/drivers", "drive_c/windows/SysWOW64/drivers" }) {
-        char drv[4096];
-        if (!*tt_prefix_path(drv, sizeof drv, prefix, rel)) continue;
-        mkdir(drv, 0755);
+        std::string drv = prefix_path_str(prefix, rel);
+        if (drv.empty()) continue;
+        mkdir(drv.c_str(), 0755);
         struct stat dst;
-        if (lstat(drv, &dst) || !S_ISDIR(dst.st_mode)) { all = false; continue; }
+        if (lstat(drv.c_str(), &dst) || !S_ISDIR(dst.st_mode)) { all = false; continue; }
         for (const char *ds : driver_stubs) {
-            int wn = snprintf(p, sizeof p, "%s/%s", drv, ds);
-            if (wn < 0 || wn >= (int)sizeof p) { all = false; continue; }
-            all &= write_file(p, stub_pe(true, ds, false), ds, false);
+            p = drv + "/" + ds;
+            all &= write_file(p.c_str(), stub_pe(true, ds, false), ds, false);
         }
     }
-    snprintf(p, sizeof p, "%s/stdole2.tlb", sys64);
-    all &= write_missing(p, tt_stdole2_w64, (size_t)(tt_stdole2_w64_end - tt_stdole2_w64));
-    snprintf(p, sizeof p, "%s/stdole2.tlb", sys32);
-    all &= write_missing(p, tt_stdole2_w32, (size_t)(tt_stdole2_w32_end - tt_stdole2_w32));
+    p = sys64 + "/stdole2.tlb";
+    all &= write_missing(p.c_str(), tt_stdole2_w64, (size_t)(tt_stdole2_w64_end - tt_stdole2_w64));
+    p = sys32 + "/stdole2.tlb";
+    all &= write_missing(p.c_str(), tt_stdole2_w32, (size_t)(tt_stdole2_w32_end - tt_stdole2_w32));
     if (!key[0] || !all) return;   /* a stub that could not be written: tried again at the next start */
-    temp_path(p, sizeof p, stamp);
-    int fd = open_eintr(p, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    p = make_temp_path(stamp.c_str());
+    int fd = open_eintr(p.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (fd < 0) return;
     bool ok = tt_write_all_fd(fd, key, strlen(key));
     close(fd);
-    if (!ok || rename(p, stamp)) unlink(p);
+    if (!ok || rename(p.c_str(), stamp.c_str())) unlink(p.c_str());
 }
 
 /* what the images depend on: this runtime's binary and whether ntdll's stubs are the native ones ("": not known) */
@@ -1258,12 +1260,12 @@ int tt_builtin_image_proof(const char *lname, int fd, const struct stat &st, boo
         return key[0] && tt_syscall_stubs_active() && tt_boot_id(boot) ? std::string(key) + " " + boot : std::string();
     }();
     if (at == std::size(image_dlls) || now_id.empty()) return -1;
-    char want[LINE] = {}, have[LINE], p[4200];
+    char want[LINE] = {}, have[LINE];
     snprintf(want, sizeof want, "%s %s %llx:%llx:%llx:%lld.%09ld:%lld.%09ld\n", lname, now_id.c_str(), (unsigned long long)st.st_dev,
              (unsigned long long)st.st_ino, (unsigned long long)st.st_size, (long long)st.st_mtim.tv_sec, st.st_mtim.tv_nsec,
              (long long)st.st_ctim.tv_sec, st.st_ctim.tv_nsec);
-    snprintf(p, sizeof p, "%s/.titania-images-same", tt_prefix);
-    int pf = open_eintr(p, (store ? O_WRONLY | O_CREAT : O_RDONLY) | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0644);
+    std::string p = std::string(tt_prefix) + "/.titania-images-same";
+    int pf = open_eintr(p.c_str(), (store ? O_WRONLY | O_CREAT : O_RDONLY) | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0644);
     bool ok = pf >= 0 && (store ? tt_pwrite_all(pf, want, LINE, at * LINE) :
                                   tt_pread_all(pf, have, LINE, at * LINE) && !memcmp(have, want, LINE));
     if (pf >= 0) close(pf);
@@ -1280,27 +1282,26 @@ void tt_builtin_images_install(const char *prefix)
     extern bool tt_builtin_image_file(const char *lname, std::vector<uint8_t> &out);   /* loader.cpp */
     extern bool tt_syscall_stubs_active(void);
     if (TT_64 && !tt_syscall_stubs_active()) return;
-    char p[4096], key[160];
+    char key[160];
     images_key(key);
-    char stamp[4200];
-    snprintf(stamp, sizeof stamp, "%s/.titania-images-%d", prefix, TT_64 ? 64 : 32);
-    if (stamp_matches(stamp, key)) return;
+    std::string stamp = std::string(prefix) + (TT_64 ? "/.titania-images-64" : "/.titania-images-32");
+    if (stamp_matches(stamp.c_str(), key)) return;
     PrefixInstallLock lk(prefix);
-    if (stamp_matches(stamp, key)) return;
+    if (stamp_matches(stamp.c_str(), key)) return;
     remove_stale_temps(prefix);
     bool all = true;
     std::vector<uint8_t> img;
-    char sys[4096];   /* in the prefix's case: a Wine-made one has windows/syswow64 (audit 6.6) */
-    if (!*tt_prefix_path(sys, sizeof sys, prefix, TT_64 ? "drive_c/windows/system32" : "drive_c/windows/SysWOW64")) return;
+    std::string sys = prefix_path_str(prefix, TT_64 ? "drive_c/windows/system32" : "drive_c/windows/SysWOW64");   /* in the prefix's case: a Wine-made one has windows/syswow64 (audit 6.6) */
+    if (sys.empty()) return;
+    std::string p;
     for (const char *d : image_dlls) {
-        snprintf(p, sizeof p, "%s/%s", sys, image_file(d).c_str());
-        all &= tt_builtin_image_file(d, img) && write_image(p, img);
+        p = sys + "/" + image_file(d);
+        all &= tt_builtin_image_file(d, img) && write_image(p.c_str(), img);
         /* Remove stale extensionless dotted Titania images left by earlier prefixes before has_file_ext() */
         if (strchr(d, '.') && !has_file_ext(d)) {
-            char stale[4200];
-            snprintf(stale, sizeof stale, "%s/%s", sys, d);
+            std::string stale = sys + "/" + d;
             struct stat sst;
-            if (!lstat(stale, &sst) && S_ISREG(sst.st_mode) && file_is_image(stale)) unlink(stale);
+            if (!lstat(stale.c_str(), &sst) && S_ISREG(sst.st_mode) && file_is_image(stale.c_str())) unlink(stale.c_str());
         }
     }
     /* Remove retired/arch-specific Titania synthetic images left on upgraded prefixes. */
@@ -1315,38 +1316,36 @@ void tt_builtin_images_install(const char *prefix)
 #endif
     };
     for (const char *r : retired_image_dlls) {
-        char stale[4200];
-        snprintf(stale, sizeof stale, "%s/%s", sys, r);
+        std::string stale = sys + "/" + r;
         struct stat sst;
-        if (!lstat(stale, &sst) && S_ISREG(sst.st_mode) && file_is_image(stale)) unlink(stale);
+        if (!lstat(stale.c_str(), &sst) && S_ISREG(sst.st_mode) && file_is_image(stale.c_str())) unlink(stale.c_str());
     }
-    char wbem[4200];
-    snprintf(wbem, sizeof wbem, "%s/wbem", sys);
-    mkdir(wbem, 0755);
+    std::string wbem = sys + "/wbem";
+    mkdir(wbem.c_str(), 0755);
     for (const char *d : wbem_image_dlls) {
-        snprintf(p, sizeof p, "%s/%s", wbem, image_file(d).c_str());
-        all &= tt_builtin_image_file(d, img) && write_image(p, img);
+        p = wbem + "/" + image_file(d);
+        all &= tt_builtin_image_file(d, img) && write_image(p.c_str(), img);
     }
     /* WinSxS Common-Controls v6 (amd64 & x86): current arch gets the full synthetic comctl32_v6 PE image
      * (matching loader.cpp's FullDllName for CreateFile/CryptQueryObject/integrity scans); the other arch
      * gets a PE32/PE32+ stub with v6 version info (upgraded cleanly by write_image when that arch runs). */
-    char sxs[4096];
+    std::string sxs = prefix_path_str(prefix, "drive_c/windows/winsxs");
     bool sxs_skipped = false;
-    if (*tt_prefix_path(sxs, sizeof sxs, prefix, "drive_c/windows/winsxs") && safe_prefix_dir(sxs, &sxs_skipped)) {
+    if (!sxs.empty() && safe_prefix_dir(sxs.c_str(), &sxs_skipped)) {
         for (int arch64 = 0; arch64 < 2; arch64++) {
-            char key[192], sxs_dir[4096];
-            comctl32_v6_sxs_key(key, sizeof key, arch64 != 0);
+            char skey[192];
+            comctl32_v6_sxs_key(skey, sizeof skey, arch64 != 0);
             bool dir_skipped = false;
-            if (!*tt_prefix_path(sxs_dir, sizeof sxs_dir, sxs, key) || !safe_prefix_dir(sxs_dir, &dir_skipped)) {
+            std::string sxs_dir = prefix_path_str(sxs.c_str(), skey);
+            if (sxs_dir.empty() || !safe_prefix_dir(sxs_dir.c_str(), &dir_skipped)) {
                 if (!dir_skipped) all = false;
                 continue;
             }
-            int wn = snprintf(p, sizeof p, "%s/comctl32.dll", sxs_dir);
-            if (wn < 0 || wn >= (int)sizeof p) { all = false; continue; }
+            p = sxs_dir + "/comctl32.dll";
             if ((arch64 != 0) == (TT_64 != 0))
-                all &= tt_builtin_image_file("comctl32_v6", img) && write_image(p, img);
+                all &= tt_builtin_image_file("comctl32_v6", img) && write_image(p.c_str(), img);
             else
-                all &= write_file(p, stub_pe(arch64 != 0, "comctl32_v6.dll", true), "comctl32_v6.dll", true);
+                all &= write_file(p.c_str(), stub_pe(arch64 != 0, "comctl32_v6.dll", true), "comctl32_v6.dll", true);
         }
     } else if (!sxs_skipped) {
         all = false;
@@ -1356,9 +1355,9 @@ void tt_builtin_images_install(const char *prefix)
      * system32/ for WoW64 callers that disable FS redirection (version:info, msi:install). write_file()
      * never overwrites existing full 64-bit images or native DLLs, and write_image() upgrades these
      * stubs cleanly once a 64-bit process runs. */
-    char sys64[4096];
+    std::string sys64 = prefix_path_str(prefix, "drive_c/windows/system32");
     bool sys64_skipped = false;
-    if (*tt_prefix_path(sys64, sizeof sys64, prefix, "drive_c/windows/system32") && safe_prefix_dir(sys64, &sys64_skipped)) {
+    if (!sys64.empty() && safe_prefix_dir(sys64.c_str(), &sys64_skipped)) {
         static const char *const x86_only[] = {
             "olepro32", "dmime", "dmstyle", "dmband", "dmcompos", "dmscript", "msscript.ocx",
         };
@@ -1366,18 +1365,16 @@ void tt_builtin_images_install(const char *prefix)
             for (const char *x : x86_only) if (!strcmp(name, x)) return true;
             return false;
         };
-        auto install_sys64_stub = [&](const char *dir, const char *d) {
+        auto install_sys64_stub = [&](const std::string &dir, const char *d) {
             std::string fn = image_file(d);
-            int wn = snprintf(p, sizeof p, "%s/%s", dir, fn.c_str());
-            if (wn < 0 || wn >= (int)sizeof p) { all = false; return; }
-            all &= write_file(p, stub_pe(true, fn.c_str(), true), fn.c_str(), true);
+            p = dir + "/" + fn;
+            all &= write_file(p.c_str(), stub_pe(true, fn.c_str(), true), fn.c_str(), true);
         };
         for (const char *d : image_dlls) if (!is_x86_only(d)) install_sys64_stub(sys64, d);
         for (const char *d : x64_only_image_dlls) install_sys64_stub(sys64, d);
-        char wbem64[4200];
-        int wn = snprintf(wbem64, sizeof wbem64, "%s/wbem", sys64);
+        std::string wbem64 = sys64 + "/wbem";
         bool wbem_skipped = false;
-        if (wn > 0 && wn < (int)sizeof wbem64 && safe_prefix_dir(wbem64, &wbem_skipped)) {
+        if (safe_prefix_dir(wbem64.c_str(), &wbem_skipped)) {
             for (const char *d : wbem_image_dlls) install_sys64_stub(wbem64, d);
         } else if (!wbem_skipped) {
             all = false;
@@ -1387,12 +1384,12 @@ void tt_builtin_images_install(const char *prefix)
     }
 #endif
     if (!key[0] || !all) return;
-    temp_path(p, sizeof p, stamp);
-    int fd = open_eintr(p, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    p = make_temp_path(stamp.c_str());
+    int fd = open_eintr(p.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (fd < 0) return;
     bool ok = tt_write_all_fd(fd, key, strlen(key));
     close(fd);
-    if (!ok || rename(p, stamp)) unlink(p);
+    if (!ok || rename(p.c_str(), stamp.c_str())) unlink(p.c_str());
 }
 
 /* WMI's builtins live in system32\wbem, as on Windows: their FullDllName (loader.cpp builtin_module) and image files */
@@ -1404,18 +1401,18 @@ bool tt_builtin_in_wbem(const char *lname)
 
 /* this process's system32 (x86: SysWOW64), the mtime of tt_builtin_images_install's stamp (an update rewrites it) and
  * whether files can be written there: once per process (rev-837: ~500 system calls per start otherwise) */
-struct ImageDir { char sys[4096]; timespec stamp; bool writable; };
+struct ImageDir { std::string sys; timespec stamp; bool writable; };
 static const ImageDir &image_dir()
 {
     static const ImageDir d = [] {
         ImageDir r{};
-        if (!tt_prefix || !*tt_prefix_path(r.sys, sizeof r.sys, nullptr, TT_64 ? "drive_c/windows/system32" : "drive_c/windows/SysWOW64"))
-            return r;
-        char stamp[4200];
-        snprintf(stamp, sizeof stamp, "%s/.titania-images-%d", tt_prefix, TT_64 ? 64 : 32);
+        if (!tt_prefix) return r;
+        r.sys = prefix_path_str(nullptr, TT_64 ? "drive_c/windows/system32" : "drive_c/windows/SysWOW64");
+        if (r.sys.empty()) return r;
+        std::string stamp = std::string(tt_prefix) + (TT_64 ? "/.titania-images-64" : "/.titania-images-32");
         struct stat st;
-        if (!stat(stamp, &st)) r.stamp = st.st_mtim;
-        r.writable = !access(r.sys, W_OK);
+        if (!stat(stamp.c_str(), &st)) r.stamp = st.st_mtim;
+        r.writable = !access(r.sys.c_str(), W_OK);
         return r;
     }();
     return d;
@@ -1436,19 +1433,19 @@ void tt_builtin_image_ensure(const char *lname)
     for (const char *d : resource_dlls) if (!strcmp(lname, d)) return;
     const ImageDir &dir = image_dir();
     if (!dir.writable) return;   /* a read-only prefix: no image built for nothing */
-    char p[4096];
     struct stat st;
-    if (!*tt_prefix_path(p, sizeof p, dir.sys, image_file(lname).c_str())) return;   /* in any case: a native DLL is found */
-    bool had = !lstat(p, &st);
+    std::string p = prefix_path_str(dir.sys.c_str(), image_file(lname).c_str());
+    if (p.empty()) return;   /* in any case: a native DLL is found */
+    bool had = !lstat(p.c_str(), &st);
     if (had) {
         if (!S_ISREG(st.st_mode)) return;   /* a symbolic link or anything else: not ours */
         bool older = st.st_mtim.tv_sec < dir.stamp.tv_sec ||
                      (st.st_mtim.tv_sec == dir.stamp.tv_sec && st.st_mtim.tv_nsec < dir.stamp.tv_nsec);
-        if (st.st_size > 0 && (!older || !file_is_image(p))) return;   /* current, or a native DLL */
+        if (st.st_size > 0 && (!older || !file_is_image(p.c_str()))) return;   /* current, or a native DLL */
     }
     std::vector<uint8_t> img;
     /* an unchanged image keeps its old mtime in write_image: touched, so the next start takes the fast path */
-    if (tt_builtin_image_file(lname, img) && write_image(p, img) && had) utimensat(AT_FDCWD, p, nullptr, AT_SYMLINK_NOFOLLOW);
+    if (tt_builtin_image_file(lname, img) && write_image(p.c_str(), img) && had) utimensat(AT_FDCWD, p.c_str(), nullptr, AT_SYMLINK_NOFOLLOW);
 }
 
 /* titania --builtin NAME (Wine's command line, the Steam tool's files/bin/wine): the stub of the builtin program NAME
@@ -1463,23 +1460,22 @@ bool tt_builtin_program_stub(const char *prefix, const char *name, char *buf, si
     for (const Program &pr : programs) {
         if (pr.entry == tt_belauncher_main || pr.entry == tt_redist_ui_main || pr.entry == tt_svchost_main || pr.entry == tt_services_main || pr.entry == tt_unsecapp_main) continue;
         if (strlen(pr.name) != l || strncasecmp(name, pr.name, l)) continue;
-        char dir[4096];   /* in the prefix's case (audit 6.6) */
         const char *rel = pr.entry == tt_iexplore_main
             ? (TT_64 ? "drive_c/Program Files/Internet Explorer" : "drive_c/Program Files (x86)/Internet Explorer")
             : ((pr.entry == tt_explorer_main || pr.entry == tt_regedit_main) && TT_64) ? "drive_c/windows"
             : TT_64 ? "drive_c/windows/system32" : "drive_c/windows/SysWOW64";
         /* too long: buf "", never a path from the host's root (review 220 R-L2) */
-        if (!*tt_prefix_path(dir, sizeof dir, prefix, rel)) {
+        std::string dir = prefix_path_str(prefix, rel);   /* in the prefix's case (audit 6.6) */
+        if (dir.empty()) {
             if (n) buf[0] = 0;
             return true;
         }
         bool can_write = restore;
         if (restore && pr.entry == tt_iexplore_main) {
-            char pf[4096];
-            can_write = *tt_prefix_path(pf, sizeof pf, prefix, TT_64 ? "drive_c/Program Files" : "drive_c/Program Files (x86)") &&
-                        safe_prefix_dir(pf, nullptr) && safe_prefix_dir(dir, nullptr);
+            std::string pf = prefix_path_str(prefix, TT_64 ? "drive_c/Program Files" : "drive_c/Program Files (x86)");
+            can_write = !pf.empty() && safe_prefix_dir(pf.c_str(), nullptr) && safe_prefix_dir(dir.c_str(), nullptr);
         }
-        snprintf(buf, n, "%s/%s.exe", dir, pr.name);
+        snprintf(buf, n, "%s/%s.exe", dir.c_str(), pr.name);
         if (can_write && access(buf, F_OK)) write_stub(buf, TT_64, pr.name, false);
         return true;
     }
@@ -1490,11 +1486,10 @@ bool tt_builtin_program_stub(const char *prefix, const char *name, char *buf, si
  * (tt_anticheat_launcher 3: BattlEye on, a runtime installed): other prefixes never get it. True when it is there. */
 bool tt_belauncher_install(const char *prefix)
 {
-    char p[4096];
-    tt_prefix_path(p, sizeof p, prefix, "drive_c/windows/SysWOW64/belauncher.exe");   /* in the prefix's case (audit 6.6) */
-    write_stub(p, false, "belauncher", false);
-    tt_prefix_path(p, sizeof p, prefix, "drive_c/windows/system32/belauncher.exe");
-    return write_stub(p, true, "belauncher", false);
+    std::string p = prefix_path_str(prefix, "drive_c/windows/SysWOW64/belauncher.exe");   /* in the prefix's case (audit 6.6) */
+    if (!p.empty()) write_stub(p.c_str(), false, "belauncher", false);
+    p = prefix_path_str(prefix, "drive_c/windows/system32/belauncher.exe");
+    return !p.empty() && write_stub(p.c_str(), true, "belauncher", false);
 }
 
 bool tt_builtin_image_at(const char *unix_path);

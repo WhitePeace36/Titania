@@ -407,13 +407,15 @@ inline share_hint *get_hint(void)
     if (__builtin_expect(!h, 0)) { dir_path(); h = __atomic_load_n(&hint_ptr, __ATOMIC_ACQUIRE); }
     return h;
 }
-using lock_name = char[PATH_MAX + 64];
 /* the lock file of an inode and the place of its bytes there: the same for 32- and 64-bit processes */
 int open_lock_file(dev_t dev, ino_t ino)
 {
-    lock_name p;
-    snprintf(p, sizeof p, "%s/locks-%llx-%02x", dir_path(), (unsigned long long)dev, (unsigned)((uint64_t)ino % LOCK_FILES));
-    return open(p, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 01600);   /* (sticky: kept by those who tidy up runtime directories) */
+    const char *d = dir_path();
+    const size_t need = strlen(d) + 64;
+    tt::Malloc<char> p((char *)malloc(need));
+    if (!p) { errno = ENOMEM; return -1; }
+    snprintf(p.get(), need, "%s/locks-%llx-%02x", d, (unsigned long long)dev, (unsigned)((uint64_t)ino % LOCK_FILES));
+    return open(p.get(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 01600);   /* (sticky: kept by those who tidy up runtime directories) */
 }
 int open_lock_file_eintr(dev_t dev, ino_t ino)
 {

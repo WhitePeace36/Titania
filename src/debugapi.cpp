@@ -1130,13 +1130,14 @@ bool tt_dbg_sec_image(void *base, int fd, bool load)
         i.base = (uint64_t)(uintptr_t)base;
         memcpy(&i.dbg_off, nt + 12, 4);
         memcpy(&i.dbg_size, nt + 16, 4);
-        char lnk[64], upath[4096];
+        char lnk[64];
+        tt::Malloc<char> upath((char *)malloc(4096));
         snprintf(lnk, sizeof lnk, "/proc/self/fd/%d", fd);
-        ssize_t n = readlink(lnk, upath, sizeof upath - 1);
+        ssize_t n = upath ? readlink(lnk, upath.get(), 4095) : -1;
         if (n > 0) {
-            upath[n] = 0;
-            i.unix_path = upath;
-            if (char *wp = tt_unix_to_win(upath)) { i.path = wp; free(wp); }
+            upath.get()[n] = 0;
+            i.unix_path = upath.get();
+            if (char *wp = tt_unix_to_win(upath.get())) { i.path = wp; free(wp); }
         }
         fill_dll(&m, i, gettid_());
         img = image_fd(i);
@@ -1584,14 +1585,15 @@ HANDLE image_handle(int fd)
     if (fd < 0) return NULL;
     if (fstat(fd, &st) || !S_ISREG(st.st_mode)) { close(fd); return NULL; }
     int fl = fcntl(fd, F_GETFL); if (fl >= 0) fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
-    char lp[48], path[4096];
+    char lp[48];
+    tt::Malloc<char> path((char *)malloc(4096));
     snprintf(lp, sizeof lp, "/proc/self/fd/%d", fd);
-    ssize_t n = readlink(lp, path, sizeof path - 1);
-    path[n > 0 ? n : 0] = 0;
+    ssize_t n = path ? readlink(lp, path.get(), 4095) : -1;
+    if (path) path.get()[n > 0 ? n : 0] = 0;
     tt_object *o = tt_object_new(TT_OBJ_FILE);
     if (!o) { close(fd); return NULL; }
     o->u.file.fd = fd;
-    o->u.file.path = n > 0 ? strdup(path) : NULL;
+    o->u.file.path = n > 0 ? strdup(path.get()) : NULL;
     o->u.file.access = 0x120089;   /* FILE_GENERIC_READ */
     HANDLE h = tt_handle_alloc(o);
     if (!h) tt_object_release(o);
@@ -1878,10 +1880,10 @@ NTSTATUS wait_dbg_obj(tt_object *obj, debug_object *d, uint64_t end_100ns, bool 
         for (target *t : d->t) {
             if (!t->pending && t->attach_pos < t->attach_q.size()) {
                 if (!guest_probed) { need_probe = true; break; }
-                queued_ev q = t->attach_q[t->attach_pos++];
-                if (t->attach_pos >= t->attach_q.size()) { t->attach_q.clear(); t->attach_pos = 0; }
+                const queued_ev &q = t->attach_q[t->attach_pos++];
                 if (win_ev) convert_win(t, q.m, win_ev, ex, q.fd);
                 else convert_nt(t, q.m, nt_ev, q.fd);
+                if (t->attach_pos >= t->attach_q.size()) { t->attach_q.clear(); t->attach_pos = 0; }
                 pthread_mutex_unlock(&d->mu);
                 return DBG_ST_SUCCESS;
             }
@@ -1952,12 +1954,15 @@ NTSTATUS wait_dbg_obj(tt_object *obj, debug_object *d, uint64_t end_100ns, bool 
         }
 
         pthread_mutex_lock(&d->mu);
+        tt::Malloc<dbg_msg> mb((dbg_msg *)malloc(sizeof(dbg_msg)));
+        if (!mb) { pthread_mutex_unlock(&d->mu); return (NTSTATUS)0xC0000017u; }
         for (size_t i = target_base; i < pf.size(); i++) {
             if (!pf[i].revents) continue;
             size_t wi = i - target_base;
             target *t = find_target_locked(d, who[wi].first);
             if (!t || t->fd != who[wi].second || t->hung || t->pending) continue;
-            dbg_msg m; int fd;
+            dbg_msg &m = *mb;
+            int fd;
             int k = recv_rec(t->fd, &m, &fd, MSG_DONTWAIT);
             if (k == -2) continue;
             if (k <= 0) { t->hung = true; if (fd >= 0) close(fd); continue; }
@@ -1970,8 +1975,8 @@ NTSTATUS wait_dbg_obj(tt_object *obj, debug_object *d, uint64_t end_100ns, bool 
                 if (!hp) { close(fd); continue; }
                 int fl = fcntl(fd, F_GETFD); if (fl >= 0) fcntl(fd, F_SETFD, fl | FD_CLOEXEC);
                 if (!add_target_locked(d, (DWORD)m.a[0], fd, hp)) {
-                    dbg_msg dm = {}; dm.op = DBGM_DETACH;
-                    send_rec(fd, dm, -1, true);
+                    m = {}; m.op = DBGM_DETACH;
+                    send_rec(fd, m, -1, true);
                     close(fd);
                     tt_handle_close(hp);
                 }
@@ -1990,20 +1995,19 @@ NTSTATUS wait_dbg_obj(tt_object *obj, debug_object *d, uint64_t end_100ns, bool 
                 } else if (m.code == 1 && m.exc_code == 0x80000003u && (m.flags & 1) &&
                            !t->is_attach && !t->wow64_init_bp_done) {
                     t->wow64_init_bp_done = true;
-                    queued_ev q = {};
+                    t->attach_q.emplace_back();
+                    queued_ev &q = t->attach_q.back();
                     q.m = m;
                     q.m.exc_code = 0x4000001Fu;   /* STATUS_WX86_BREAKPOINT */
                     q.fd = -1;
-                    t->attach_q.push_back(q);
                     m.exc_addr = (uint64_t)(uintptr_t)tt_ntdll_export("DbgBreakPoint");   /* the first one is the 64-bit ntdll's (at the base its LOAD_DLL told) */
                 }
             }
 #endif
             if (!guest_probed) {
-                queued_ev q = {};
-                q.m = m;
-                q.fd = fd;
-                t->attach_q.insert(t->attach_q.begin() + (ptrdiff_t)t->attach_pos, q);
+                auto it = t->attach_q.emplace(t->attach_q.begin() + (ptrdiff_t)t->attach_pos);
+                it->m = m;
+                it->fd = fd;
                 need_probe = true;
                 break;
             }

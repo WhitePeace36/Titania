@@ -675,14 +675,6 @@ void fill_ip_cmpt(int fam, NSI_IP_CMPT_RW *rw, NSI_IP_CMPT_DYN *dyn)
     }
 }
 
-void fill_ip_icmpstats(int fam, NSI_IP_ICMPSTATS_DYN *dyn)
-{
-    static_assert(sizeof(NSI_IP_ICMPSTATS_DYN) == sizeof(tt_net::icmp_stats_ex), "icmp_stats_ex layout");
-    tt_net::icmp_stats_ex ex;
-    tt_net::fill_icmp_stats(fam == AF_INET6, &ex);
-    memcpy(dyn, &ex, sizeof ex);
-}
-
 void fill_ip_ipstats(int fam, NSI_IP_IPSTATS_DYN *dyn, NSI_IP_IPSTATS_STAT *stat)
 {
     snmp_vals s = tt_net::read_snmp();
@@ -1087,9 +1079,11 @@ DWORD do_get_all(uint32_t mod, UINT table, const table_spec &sp,
         }
         if (table == NSI_IP_ICMPSTATS_TABLE) {
             if (dyn_sz) {
-                NSI_IP_ICMPSTATS_DYN d;
-                fill_ip_icmpstats(fam, &d);
-                memcpy(dyn_p, &d, dyn_sz);
+                static_assert(sizeof(NSI_IP_ICMPSTATS_DYN) == sizeof(tt_net::icmp_stats_ex), "icmp_stats_ex layout");
+                tt::Malloc<tt_net::icmp_stats_ex> ex((tt_net::icmp_stats_ex *)malloc(sizeof *ex.get()));
+                if (!ex) return NSI_ERR_NOT_ENOUGH_MEM;
+                tt_net::fill_icmp_stats(fam == AF_INET6, ex.get());
+                memcpy(dyn_p, ex.get(), dyn_sz);
             }
             return NSI_ERR_SUCCESS;
         }

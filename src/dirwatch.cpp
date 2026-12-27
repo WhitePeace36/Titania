@@ -1324,7 +1324,10 @@ static void catch_up(tt_object *o)
 static void *watcher(void *)
 {
     on_dw_watcher = true;
-    alignas(inotify_event) char buf[16384];
+    tt::Malloc<char> hbuf((char *)malloc(16384));
+    alignas(inotify_event) char sbuf[2048];
+    char *buf = hbuf ? hbuf.get() : sbuf;
+    const size_t bufsz = hbuf ? 16384 : sizeof sbuf;
     for (;;) {
         epoll_event evs[16];
         int n;
@@ -1338,11 +1341,11 @@ static void *watcher(void *)
             if (it == inos.end()) continue;
             const auto &users = it->second->users;
             if (users.size() == 1 && users[0]->id) pending.insert(users[0]->id);   /* (it reads them itself) */
-            else read_instance_locked(it->second, nullptr, buf, sizeof buf);
+            else read_instance_locked(it->second, nullptr, buf, bufsz);
         }
         ids.swap(pending);
         pthread_mutex_unlock(&dw_lock);
-        for (uint64_t id : ids) drain_watch_by_id(id, buf, sizeof buf, false);
+        for (uint64_t id : ids) drain_watch_by_id(id, buf, bufsz, false);
     }
     return nullptr;
 }
@@ -1640,10 +1643,13 @@ void tt_dirwatch_thread_gone(tt_thread *t)
 
 static std::string dir_path(tt_object *o)
 {
-    char link[64], p[PATH_MAX];
+    char link[64];
     snprintf(link, sizeof link, "/proc/self/fd/%d", o->u.file.fd);
-    ssize_t n = readlink(link, p, sizeof p - 1);
-    if (n > 0) { p[n] = 0; return p; }
+    tt::Malloc<char> p((char *)malloc(PATH_MAX));
+    if (p) {
+        ssize_t n = readlink(link, p.get(), PATH_MAX - 1);
+        if (n > 0) { p.get()[n] = 0; return std::string(p.get(), (size_t)n); }
+    }
     tt::Malloc<char> fp(tt_file_path_dup(o));
     return fp ? std::string(fp.get()) : "";
 }

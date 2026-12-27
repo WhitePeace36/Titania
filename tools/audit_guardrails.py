@@ -6061,7 +6061,7 @@ SHARED_LAYOUTS: Tuple[str, ...] = (
     'named pipes | src/pipe.cpp | NS_MAGIC=0x54504E37 | ns_page S_FREE SQOS_* rioc_msg PIPE_SD_OFF_ | e567d40cb172',
     'RPC | src/rpc_rt.cpp | - | T_HELLO Hello ReqHdr RepHdr | 93803709c592',
     'COM servers of other processes | src/orpc.cpp | - | M_CALL Hdr | 8f2024645bb3',
-    'share modes, delete pending, image marks | src/share.cpp | SHARE_SCHEME=2 | share_hint HINT_MAGIC B_GUARD B_ACC B_DENY OBJ_DEV LNK_DEV PEND_NORMAL LOCK_FILES open_lock_file lock_place | 3cec3ba88b60',
+    'share modes, delete pending, image marks | src/share.cpp | SHARE_SCHEME=2 | share_hint HINT_MAGIC B_GUARD B_ACC B_DENY OBJ_DEV LNK_DEV PEND_NORMAL LOCK_FILES open_lock_file lock_place | 413bc33aa03f',
     'byte-range locks, page | src/file_lock.cpp | - | hint_counter | a9a16930abd7',
     'D3DKMT fences | src/d3dkmt.cpp | KMT_FS_MAGIC=0x53464B54u | kmt_fence_shm | a39b4193fd55',
     'D3DKMT mutexes | src/d3dkmt.cpp | KMT_KM_SHM_MAGIC=0x4D4B544Bu | kmt_mutex_shm KMT_KM_* | 9b7980c87198',

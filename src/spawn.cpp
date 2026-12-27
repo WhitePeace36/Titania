@@ -2010,23 +2010,27 @@ DWORD program_error(const std::string &unix_path, int *subsys)
     if (tt_file_xattr_access_check(unix_path.c_str(), false, 0x20 /* FILE_EXECUTE */, nullptr))
         if (DWORD e = tt_file_xattr_access_check(unix_path.c_str(), false, 1 /* FILE_READ_DATA */, nullptr)) return e;
     if (tt_share_check(st.st_dev, st.st_ino, 0x20 /* FILE_EXECUTE */, 5 /* no writer */) == 32) return 32 /* ERROR_SHARING_VIOLATION */;
-    uint8_t head[4096];
-    const uint8_t *f = head;
+    c.more = (uint8_t *)malloc(4096);
+    if (!c.more) return ERROR_NOT_ENOUGH_MEMORY;
+    const uint8_t *f = c.more;
     const uint64_t size = (uint64_t)st.st_size;
-    const ssize_t got = tt_pread_some(fd, head, sizeof head, 0);
+    const ssize_t got = tt_pread_some(fd, c.more, 4096, 0);
     if (got < 0) return tt_errno_to_win(errno);
-    if (got < 2 || head[0] != 'M' || head[1] != 'Z') {
+    if (got < 2 || f[0] != 'M' || f[1] != 'Z') {
         const char *ext = unix_path.size() > 4 ? unix_path.c_str() + unix_path.size() - 4 : "";
         if (!size || (strcasecmp(ext, ".exe") && strcasecmp(ext, ".com") && strcasecmp(ext, ".pif"))) return 193 /* ERROR_BAD_EXE_FORMAT */;
-        return std::all_of(head, head + got, [](uint8_t b) { return !b; }) ? 1392 /* ERROR_FILE_CORRUPT */ : 216 /* ERROR_EXE_MACHINE_TYPE_MISMATCH */;
+        return std::all_of(f, f + got, [](uint8_t b) { return !b; }) ? 1392 /* ERROR_FILE_CORRUPT */ : 216 /* ERROR_EXE_MACHINE_TYPE_MISMATCH */;
     }
+    size_t have_n = (size_t)got;
     auto have = [&](uint64_t n) -> DWORD {   /* f: the first n bytes */
         if (n > size || n > 0x10000000u) return 193;
-        if (f == head && n <= (uint64_t)got) return 0;
+        if (n <= have_n) return 0;
         uint8_t *m = (uint8_t *)realloc(c.more, (size_t)n);
         if (!m) return ERROR_NOT_ENOUGH_MEMORY;
         f = c.more = m;
-        return tt_pread_all(fd, m, (size_t)n, 0) ? 0 : 193;
+        if (!tt_pread_all(fd, m, (size_t)n, 0)) return 193;
+        have_n = (size_t)n;
+        return 0;
     };
     if (size < 0x40) return 216;
     if (DWORD e = have(0x40)) return e;
@@ -3246,8 +3250,9 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
     /* a batch file runs in the command processor, as on Windows: cmd.exe /c "<command line>" */
     opt.batch = opt.exe.size() > 4 && (!strcasecmp(opt.exe.c_str() + opt.exe.size() - 4, ".bat") || !strcasecmp(opt.exe.c_str() + opt.exe.size() - 4, ".cmd")) && !is_pe(opt.exe);
     if (opt.batch) {
-        char b[PATH_MAX];   /* the prefix's case: a Wine-made one has windows/syswow64 (audit 6.6) */
-        opt.exe = tt_prefix_path(b, sizeof b, NULL, TT_64 ? "drive_c/windows/system32/cmd.exe" : "drive_c/windows/SysWOW64/cmd.exe");
+        tt::Malloc<char> b((char *)malloc(PATH_MAX));   /* the prefix's case: a Wine-made one has windows/syswow64 (audit 6.6) */
+        if (!b) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        opt.exe = tt_prefix_path(b.get(), PATH_MAX, NULL, TT_64 ? "drive_c/windows/system32/cmd.exe" : "drive_c/windows/SysWOW64/cmd.exe");
         opt.cmd = u"C:\\windows\\system32\\cmd.exe /c \"" + opt.cmd + u"\"";
     }
     if (DWORD e = program_error(opt.exe, &opt.subsys)) { tt_set_last_error(e); return FALSE; }
@@ -3269,7 +3274,7 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
             DWORD used = al->count;
             if (used <= 64 && (!used || tt_mem_readable(al->a, used * sizeof(attr_entry_)))) {
                 auto append_guest_handles = [](tt::TryBuf &dst, const void *src, SIZE_T bytes) -> DWORD {
-                    HANDLE chunk[256]; /* <= 2048 B on x64 */
+                    HANDLE chunk[64]; /* <= 512 B on x64 */
                     for (SIZE_T off = 0; off < bytes; ) {
                         SIZE_T n = bytes - off;
                         if (n > sizeof chunk) n = sizeof chunk;
@@ -4824,9 +4829,10 @@ HANDLE job_handle(tt_object *o, bool inherit, DWORD access, DWORD tracked_overri
  * byte 1 serializes create/open initialization. */
 std::string job_shm_path(const char *name)
 {
-    char b[PATH_MAX];
-    if (!tt_shared_run_dir("titania-jobs", b, sizeof b)) return "";
-    const std::string dir = b;
+    tt::Malloc<char> b((char *)malloc(PATH_MAX));
+    if (!b) { errno = ENOMEM; return ""; }
+    if (!tt_shared_run_dir("titania-jobs", b.get(), PATH_MAX)) return "";
+    const std::string dir = b.get();
     uint64_t h = TT_FNV1A_64_OFFSET;
     if (tt_prefix) {
         for (const char *p = tt_prefix; *p; p++) { h ^= (unsigned char)*p; h *= TT_FNV1A_64_PRIME; }
@@ -6890,7 +6896,9 @@ static WINAPI NTSTATUS tt_NtCreateUserProcess(
     if (!ProcessParameters) return UP_INVALID_PARAMETER;
     constexpr size_t MIN_RUPP = offsetof(UP_RUPP_, StartingX);
     constexpr size_t MID_RUPP = offsetof(UP_RUPP_, CurrentDirectores);
-    UP_RUPP_ pp = {};
+    tt::Malloc<UP_RUPP_> pp_box((UP_RUPP_ *)calloc(1, sizeof(UP_RUPP_)));
+    if (!pp_box) return UP_NO_MEMORY;
+    UP_RUPP_ &pp = *pp_box;
     size_t pp_avail = 0;
     if (!tt_probe_read_range(ProcessParameters, MIN_RUPP, &pst)) return pst;
     memcpy(&pp, ProcessParameters, MIN_RUPP);
@@ -7027,7 +7035,7 @@ static WINAPI NTSTATUS tt_NtCreateUserProcess(
             }
             tt::TryBuf &dst = is_hl ? handle_list : job_list;
             if (a.Size > 0) {
-                HANDLE chunk[256]; /* <= 2048 B on x64 */
+                HANDLE chunk[64]; /* <= 512 B on x64 */
                 for (SIZE_T off = 0; off < a.Size; ) {
                     SIZE_T n = a.Size - off;
                     if (n > sizeof chunk) n = sizeof chunk;

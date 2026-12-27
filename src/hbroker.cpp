@@ -596,7 +596,7 @@ void refuse_thread_op(int c, const hb_msg &m)
     hb_msg r = {}; r.op = m.op; r.status = ERROR_ACCESS_DENIED;
     send_msg(c, r, -1, NULL, 0, 50);
 }
-int serve(int c, bool need_pidfd)
+[[gnu::noinline]] int serve(int c, bool need_pidfd)
 {
     hb_msg m = {}; int fd; pid_t sender; uid_t suid; int spfd;
     /* HB_THREAD's CONTEXT or a thread's name, in the request's record (R2: was a second record, 50 ms later at most) */
@@ -1939,20 +1939,24 @@ static int window_embed(pid_t pid, uint32_t child, uint32_t parent, uint32_t via
 DWORD tt_hbroker_tthread(pid_t pid, DWORD tid, int op, DWORD arg, void *ctx, uint32_t ctx_size, uint32_t machine, DWORD *out,
                          tt_rthread_info *info, tt_rthread_ent *list, uint32_t *n)
 {
-    hb_msg m = {}; m.op = HB_TTHREAD; m.handle = (uint32_t)op; m.flags = tid; m.access = machine;
-    hb_tt q = { tt_process_il(), arg };
-    memcpy(m.path, &q, sizeof q);
     bool has_ctx = op == TT_MT_GETCTX || op == TT_MT_SETCTX;
     if (has_ctx && (!ctx || ctx_size > 2048)) return ERROR_INVALID_PARAMETER;
     bool brief = (op == TT_MT_INFO && arg == 1);
     if (brief && tt_proc_stopped(pid)) return ERROR_ACCESS_DENIED;
-    alignas(16) uint8_t tmp[2048];
-    if (has_ctx) memcpy(tmp, ctx, ctx_size);
-    hb_msg r = {};
-    DWORD err = thread_call(pid, m, tmp, has_ctx ? ctx_size : 0, brief, &r);
+    struct tt_msgs { hb_msg m, r; };
+    tt::Malloc<tt_msgs> msgs_own((tt_msgs *)calloc(1, sizeof(tt_msgs)));
+    if (!msgs_own) return ERROR_NOT_ENOUGH_MEMORY;
+    hb_msg &m = msgs_own.get()->m, &r = msgs_own.get()->r;
+    m.op = HB_TTHREAD; m.handle = (uint32_t)op; m.flags = tid; m.access = machine;
+    hb_tt q = { tt_process_il(), arg };
+    memcpy(m.path, &q, sizeof q);
+    tt::Malloc<uint8_t> tmp(has_ctx ? (uint8_t *)malloc(ctx_size ? ctx_size : 1) : nullptr);
+    if (has_ctx && !tmp) return ERROR_NOT_ENOUGH_MEMORY;
+    if (has_ctx) memcpy(tmp.get(), ctx, ctx_size);
+    DWORD err = thread_call(pid, m, tmp.get(), has_ctx ? ctx_size : 0, brief, &r);
     if (err && ended_by_it(op)) { err = 0; r = {}; r.handle = op == TT_MT_RESUME; }   /* (a thread that did it was suspended once) */
     if (err || (err = (DWORD)r.status)) return err;
-    if (op == TT_MT_GETCTX) { DWORD f; memcpy(&f, (uint8_t *)ctx + (machine == 0x8664u ? 0x30 : 0), 4); memcpy(ctx, tmp, ctx_size); memcpy((uint8_t *)ctx + (machine == 0x8664u ? 0x30 : 0), &f, 4); }
+    if (op == TT_MT_GETCTX) { DWORD f; memcpy(&f, (uint8_t *)ctx + (machine == 0x8664u ? 0x30 : 0), 4); memcpy(ctx, tmp.get(), ctx_size); memcpy((uint8_t *)ctx + (machine == 0x8664u ? 0x30 : 0), &f, 4); }
     if (out) *out = r.handle;
     if (op == TT_MT_INFO && info) memcpy(info, r.path, sizeof *info);
     if (op == TT_MT_LIST && list && n) {
@@ -2258,8 +2262,10 @@ NTSTATUS tt_hbroker_vm_mapped_name(pid_t pid, uint64_t addr, std::string *out_ut
     if (claim) q.il = (uint32_t)claim;
     memcpy(m.path, &q, sizeof q);
     hb_msg r; int fd;
-    char pbuf[PATH_MAX]; size_t got = 0;
-    DWORD err = (DWORD)call(pid, m, -1, &r, &fd, NULL, NULL, pbuf, sizeof pbuf - 1, &got);
+    tt::Malloc<char> pbuf((char *)malloc(PATH_MAX));
+    if (!pbuf) return (NTSTATUS)0xC0000017u /* STATUS_NO_MEMORY */;
+    size_t got = 0;
+    DWORD err = (DWORD)call(pid, m, -1, &r, &fd, NULL, NULL, pbuf.get(), PATH_MAX - 1, &got);
     if (fd >= 0) close(fd);
     tt_hb_vm_noanswer = err == ERROR_INVALID_HANDLE || err == 109 /* ERROR_BROKEN_PIPE */ || err == 1460 || err == ERROR_NOT_SUPPORTED;
     if (err) {
@@ -2269,8 +2275,8 @@ NTSTATUS tt_hbroker_vm_mapped_name(pid_t pid, uint64_t addr, std::string *out_ut
     hb_vm a; memcpy(&a, r.path, sizeof a);
     if (a.ntst) return (NTSTATUS)a.ntst;
     if (a.err) return tt_vm_status(a.err, TT_VM_MAPPED_NAME);
-    if (got != a.size || got >= sizeof pbuf) return (NTSTATUS)0xC000000D;
-    if (out_utf8) out_utf8->assign(pbuf, got);
+    if (got != a.size || got >= PATH_MAX) return (NTSTATUS)0xC000000D;
+    if (out_utf8) out_utf8->assign(pbuf.get(), got);
     return 0;
 }
 /* remote MemoryRegionInformation (TT_VM_REGION): returns 0 + 64-bit region info, or exact NTSTATUS */

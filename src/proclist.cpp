@@ -672,10 +672,16 @@ void rt_list_init(void)
         }
         rt_list.push_back({ dev, ino, path });
     };
+    /* Heap-allocate temporary PATH_MAX buffers once so listener/caller stacks stay small
+     * and zero static BSS is retained after pthread_once finishes (UNF-14). */
+    struct tmp_paths { char cand[4][PATH_MAX]; char own[5][PATH_MAX]; char pre[PATH_MAX]; char rp[PATH_MAX]; };
+    tt::Malloc<tmp_paths> tmp_own((tmp_paths *)malloc(sizeof(tmp_paths)));
+    if (!tmp_own) return;
+    tmp_paths *tmp = tmp_own.get();
     auto add = [&](const char *p, bool is_link, bool keep_missing) {
         if (!p[0]) return;
         struct stat st;
-        char rp[PATH_MAX];
+        char *rp = tmp->rp;
         rp[0] = '\0';
         if (stat(p, &st) != 0) {
             if (keep_missing) push((dev_t)-1, (ino_t)-1, p);
@@ -686,11 +692,6 @@ void rt_list_init(void)
         push(st.st_dev, st.st_ino, rp);
     };
     add("/proc/self/exe", true, false);
-    /* Heap-allocate temporary PATH_MAX buffers once so listener/caller stacks stay small
-     * and zero static BSS is retained after pthread_once finishes (UNF-14). */
-    struct tmp_paths { char cand[4][PATH_MAX]; char own[5][PATH_MAX]; char pre[PATH_MAX]; };
-    tmp_paths *tmp = (tmp_paths *)malloc(sizeof *tmp);
-    if (!tmp) return;
     if (!rt_list.empty() && !rt_list[0].path.empty()) {
         const char *p0 = rt_list[0].path.c_str();
         const char *sl = strrchr(p0, '/');
@@ -730,7 +731,6 @@ void rt_list_init(void)
             }
         }
     }
-    free(tmp);
 }
 } // namespace
 
@@ -740,13 +740,15 @@ int tt_pid_is_runtime_exe(pid_t pid, char *out_path)
 {
     tt_runtime_exe_init();
     if (out_path && rt_list.empty()) return -1;
-    char proc_exe[48], local_path[PATH_MAX];
+    char proc_exe[48];
     snprintf(proc_exe, sizeof proc_exe, "/proc/%d/exe", (int)pid);
     struct stat st;
     if (stat(proc_exe, &st) != 0) return -1;
     for (const auto &r : rt_list)
         if (r.dev != (dev_t)-1 && r.dev == st.st_dev && r.ino == st.st_ino) return 1;
-    char *dst = out_path ? out_path : local_path;
+    tt::Malloc<char> local_path(out_path ? nullptr : (char *)malloc(PATH_MAX));
+    char *dst = out_path ? out_path : local_path.get();
+    if (!dst) return 0;
     if (!tt_exe_link_path(proc_exe, dst)) return out_path ? -1 : 0;
     for (const auto &r : rt_list)
         if (!r.path.empty() && r.path == dst) return 1;
@@ -757,9 +759,10 @@ int tt_pid_is_runtime_exe(pid_t pid, char *out_path)
  * NULL: never a Titania runtime binary (same-arch, cross-arch titania32/preloader, or unlinked/upgraded) */
 static WCHAR *host_parent_image(DWORD pid)
 {
-    char target[PATH_MAX];
-    if (tt_pid_is_runtime_exe((pid_t)pid, target) != 0) return nullptr;
-    char *win = tt_unix_to_win(target);
+    tt::Malloc<char> target((char *)malloc(PATH_MAX));
+    if (!target) return nullptr;
+    if (tt_pid_is_runtime_exe((pid_t)pid, target.get()) != 0) return nullptr;
+    char *win = tt_unix_to_win(target.get());
     if (!win) return nullptr;
     WCHAR *w = tt_u2w(win, -1);
     free(win);

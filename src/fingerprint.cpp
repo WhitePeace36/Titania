@@ -217,18 +217,23 @@ static std::string disk_of_block(std::string name, int depth)
  * (`fake`: TITANIA_FP_ROOT's, for the tests) */
 static bool mount_of(const std::string &target, std::string *src, std::string *type, bool fake)
 {
+    struct mbuf { char line[4096]; char mp[2048]; char s[1024]; };
+    tt::Malloc<mbuf> mb_own((mbuf *)malloc(sizeof(mbuf)));
+    if (!mb_own) return false;
+    mbuf *mb = mb_own.get();
     FILE *f = fopen(fake ? host_path("/proc/self/mountinfo").c_str() : "/proc/self/mountinfo", "re");
     if (!f) return false;
-    std::string best_mp; bool found = false; char line[4096];
-    while (fgets(line, sizeof line, f)) {
-        std::string l(line);
+    std::string best_mp; bool found = false;
+    while (fgets(mb->line, sizeof mb->line, f)) {
+        std::string l(mb->line);
         size_t sep = l.find(" - ");
         if (sep == std::string::npos) continue;
-        char mp[2048] = "", fstype[64] = "", s[1024] = "";
-        if (sscanf(l.c_str(), "%*s %*s %*s %*s %2047s", mp) != 1 || sscanf(l.c_str() + sep + 3, "%63s %1023s", fstype, s) != 2) continue;
-        std::string m = mi_unescape(mp);
+        char fstype[64] = "";
+        mb->mp[0] = mb->s[0] = 0;
+        if (sscanf(l.c_str(), "%*s %*s %*s %*s %2047s", mb->mp) != 1 || sscanf(l.c_str() + sep + 3, "%63s %1023s", fstype, mb->s) != 2) continue;
+        std::string m = mi_unescape(mb->mp);
         bool under = m == "/" || target == m || (!target.compare(0, m.size(), m) && target[m.size()] == '/');
-        if (under && m.size() >= best_mp.size()) { best_mp = m; *src = mi_unescape(s); *type = fstype; found = true; }
+        if (under && m.size() >= best_mp.size()) { best_mp = m; *src = mi_unescape(mb->s); *type = fstype; found = true; }
     }
     fclose(f);
     return found;
@@ -817,7 +822,13 @@ static uint32_t compute_serial(dev_t dev, int fd, const char *path)
         }
     } else {   /* no block device: the size floats (NFS, FUSE, tmpfs); the mount source does not */
         std::string src, t, at = path ? std::string(path) : std::string();
-        if (fd >= 0) { char l[64], b[4096]; snprintf(l, sizeof l, "/proc/self/fd/%d", fd); ssize_t n = readlink(l, b, sizeof b - 1); if (n > 0) at.assign(b, (size_t)n); }
+        if (fd >= 0) {
+            char l[64];
+            tt::Malloc<char> b((char *)malloc(4096));
+            snprintf(l, sizeof l, "/proc/self/fd/%d", fd);
+            ssize_t n = b ? readlink(l, b.get(), 4095) : -1;
+            if (n > 0) at.assign(b.get(), (size_t)n);
+        }
         if (!at.empty()) mount_of(real(at), &src, &t, false);
         snprintf(key, sizeof key, "%c:%08lX:%.200s", letter, type, src.c_str());
     }
@@ -957,7 +968,10 @@ uint32_t volume_serial(dev_t dev, int fd, const char *path)
     }
     uint32_t s = compute_serial(dev, fd, path);   /* unlocked: it may call the registry */
     tt::ScopedLock l(vol_lock);
-    if (!vol_cache) vol_cache = new std::map<dev_t, uint32_t>;
+    if (!vol_cache) {
+        vol_cache = new (std::nothrow) std::map<dev_t, uint32_t>;
+        if (!vol_cache) return s;
+    }
     return vol_cache->emplace(dev, s).first->second;   /* a racing thread's value wins if it was first */
 }
 

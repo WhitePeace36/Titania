@@ -17337,3 +17337,15 @@ src/crypto_ncrypt.inc                ^test_h21_s5_p0_sec_1440\b
 src/ws2_32_ws1.cpp                   ^test_h21_s5_p0_sec_1440\b
 src/schannel.cpp                     ^test_h21_s5_p0_sec_1440\b
 tests/test_h21_s5_p0_sec_1440.c      ^test_h21_s5_p0_sec_1440\b
+src/spawn.cpp                        ^test_h21_s6_p0_stack_1440\b
+src/debugapi.cpp                     ^test_h21_s6_p0_stack_1440\b
+src/hbroker.cpp                      ^test_h21_s6_p0_stack_1440\b
+src/fingerprint.cpp                  ^test_h21_s6_p0_stack_1440\b
+src/nsi.cpp                          ^test_h21_s6_p0_stack_1440\b
+src/win32u_ext.cpp                   ^test_h21_s6_p0_stack_1440\b
+src/share.cpp                        ^test_h21_s6_p0_stack_1440\b
+src/dirwatch.cpp                     ^test_h21_s6_p0_stack_1440\b
+src/proclist.cpp                     ^test_h21_s6_p0_stack_1440\b
+src/builtin_programs.cpp             ^test_h21_s6_p0_stack_1440\b
+src/frame_trace.cpp                  ^test_h21_s6_p0_stack_1440\b
+tests/test_h21_s6_p0_stack_1440.c    ^test_h21_s6_p0_stack_1440\b

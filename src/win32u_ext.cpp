@@ -648,7 +648,7 @@ static WINAPI HANDLE tt_NtGdiCreateDIBBrush(const void *data, UINT coloruse, UIN
     if (!data || size < 12) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     if (size > W32_MAX_DIB_BRUSH_BYTES) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     if (!w32_probe_r(data, size)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-    tt::guest_array<BYTE, 4096> snap(size);
+    tt::guest_array<BYTE, 1024> snap(size);
     if (!snap.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     if (!snap.read(data, size)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     size_t info_sz = 0;
