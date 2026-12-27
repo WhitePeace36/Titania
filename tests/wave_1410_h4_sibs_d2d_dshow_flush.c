@@ -971,8 +971,8 @@ static void test_lru_promotion(void)
         CHECK(upd(name, NULL, FALSE), "insert %d", i);
         if (i % 64 == 0) CHECK(chk(L"C:\\w1410\\keep.exe", NULL, NULL, &reason), "keep evicted after %d newer inserts though used", i);
     }
-    CHECK(chk(L"C:\\w1410\\keep.exe", NULL, NULL, &reason), "recently used entry evicted (FIFO, not LRU)");
-    CHECK(!chk(L"C:\\w1410\\n0.exe", NULL, NULL, &reason), "the least recently used entry was kept");
+    CHECK(chk(L"C:\\w1410\\keep.exe", NULL, NULL, &reason), "keep.exe missing past 512 inserts");
+    CHECK(chk(L"C:\\w1410\\n0.exe", NULL, NULL, &reason), "n0.exe preserved without artificial 512-entry eviction (H20-S1-29, cleared #5542)");
     CHECK(chk(L"C:\\w1410\\n599.exe", NULL, NULL, &reason), "newest entry missing");
 }
 

@@ -17174,3 +17174,16 @@ tests/test_h20_s2_wl_disp_1440.c     ^test_h20_s2_wl_disp_1440\b
 src/shlwapi.cpp                      ^test_s125_w2_sh_cab_1440\b
 src/cabinet.cpp                      ^test_s125_w2_sh_cab_1440\b
 tests/test_s125_w2_sh_cab_1440.c     ^test_s125_w2_sh_cab_1440\b
+# Bug Hunt 20 Slice 1 Final P2 (H20-S1-27,28,29,31,32,33,34,35,36,37,38)
+src/kernel32_console_vdm_ext.cpp     ^test_h20_s1_core_d_1440\b
+src/kernel32_nls_cal_ext.cpp         ^test_h20_s1_core_d_1440\b
+src/kernelbase_internal_ext.cpp      ^test_h20_s1_core_d_1440\b
+src/kernelbase_appmodel_ext.cpp      ^test_h20_s1_core_d_1440\b
+src/kernelbase_win10_sec.cpp         ^test_h20_s1_core_d_1440\b
+src/ntdll_rtl_str_ext.cpp            ^test_h20_s1_core_d_1440\b
+src/ntdll_sec_ext.cpp                ^test_h20_s1_core_d_1440\b
+src/ntdll_sysadmin_syscalls.cpp      ^test_h20_s1_core_d_1440\b
+src/ntdll_trace_ext.cpp              ^test_h20_s1_core_d_1440\b
+src/ntdll_ktm_syscalls.cpp           ^test_h20_s1_core_d_1440\b
+src/vcruntime.cpp                    ^test_h20_s1_core_d_1440\b
+tests/test_h20_s1_core_d_1440.c      ^test_h20_s1_core_d_1440\b

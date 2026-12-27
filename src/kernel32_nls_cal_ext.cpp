@@ -16,6 +16,7 @@
 #include "util/filetime.h"
 #include "util/guest_probe.h"
 #include "util/str_conv.h"
+#include "util/try_alloc.h"
 #include "nls.h"
 #include "codepage.h"
 #include "fingerprint.h"
@@ -870,29 +871,33 @@ static bool uaw_read_str(const void *p, size_t max_chars, std::u16string &out)
  * Group 2C: Sort Handle Table, Console NLS Mode, Daylight Flag
  * ================================================================== */
 
-constexpr uint32_t SORT_HANDLE_TAG_K2 = 0x53540000u; /* 'ST' */
-constexpr size_t   MAX_SORT_HANDLES   = 4096u;
+template <class Map>
+static bool map_insert_oom_ok(const Map &m)
+{
+    size_t need = sizeof(typename Map::value_type) + 64u;
+    if (m.size() + 1u > m.bucket_count()) {
+        size_t nb = m.bucket_count() ? m.bucket_count() * 2u : 16u;
+        size_t bbytes = 0;
+        if (!tt::checked_mul(nb, sizeof(void *), &bbytes) || !tt::checked_add(need, bbytes, &need))
+            return false;
+    }
+    return tt::try_alloc_probe(need);
+}
+
+constexpr uintptr_t SORT_HANDLE_TAG_K2 = 0x53540000u; /* 'ST' */
 
 struct SortHandleSlot {
-    bool in_use = false;
-    uint16_t gen = 0;
     HANDLE handle = nullptr;
     const tt_nls_locale *loc = nullptr;
     DWORD flags = 0;
 };
 
 pthread_mutex_t g_sort_lock = PTHREAD_MUTEX_INITIALIZER;
-std::vector<SortHandleSlot> g_sort_slots;
-std::vector<size_t> g_sort_free_slots;
+std::unordered_map<uintptr_t, SortHandleSlot> g_sort_slots;
+uintptr_t g_next_sort_handle = SORT_HANDLE_TAG_K2 + 1u;
 
-struct ConsoleNlsEntry {
-    DWORD mode = 0;
-    uint64_t seq = 0;
-};
 pthread_mutex_t g_console_nls_lock = PTHREAD_MUTEX_INITIALIZER;
-std::unordered_map<const void *, ConsoleNlsEntry> g_console_nls_modes;
-uint64_t g_console_nls_seq = 0;
-constexpr size_t MAX_CONSOLE_NLS_ENTRIES = 1024u;
+std::unordered_map<const void *, DWORD> g_console_nls_modes;
 
 extern "C" void tt_console_nls_destroy(const void *key)
 {
@@ -921,8 +926,8 @@ std::atomic<DWORD> g_daylight_flag{0};
  * Group 3: Heap Tag Table (guest-heap-backed names) & Heap Flags
  * ================================================================== */
 
-constexpr size_t MAX_TAGGED_HEAPS = 64u;
-constexpr size_t MAX_TAGS_PER_HEAP = 256u;
+/* Genuine Win32 14-bit heap tag index limit: HeapCreateTagsW returns first_index << 18 in DWORD */
+constexpr size_t MAX_WIN32_HEAP_TAG_INDEX = 0x3FFFu;
 
 struct HeapTagEntry {
     WCHAR *guest_name = nullptr; /* allocated via tt_heap_alloc(25 * 2) */
@@ -952,7 +957,6 @@ static bool validate_heap_handle(HANDLE hHeap)
  * Group 4: Alternate Computer Names Store & ComPlus Status
  * ================================================================== */
 
-constexpr size_t MAX_ALT_COMP_NAMES = 64u;
 pthread_mutex_t g_comp_names_lock = PTHREAD_MUTEX_INITIALIZER;
 bool g_comp_names_init = false;
 std::u16string g_primary_comp_name;
@@ -991,7 +995,18 @@ static DWORD add_alt_comp_name_impl(const std::u16string &name, ULONG ulFlags)
     for (const auto &e : g_alt_comp_names) {
         if (u16_ieq(e, name)) return ERR_ALREADY_EXISTS_K2;
     }
-    if (g_alt_comp_names.size() >= MAX_ALT_COMP_NAMES) return ERR_NOT_ENOUGH_MEMORY_K2;
+    if (g_alt_comp_names.size() == g_alt_comp_names.capacity()) {
+        size_t new_cap = g_alt_comp_names.capacity() ? g_alt_comp_names.capacity() * 2u : 8u;
+        size_t bytes = 0;
+        if (new_cap <= g_alt_comp_names.size() ||
+            !tt::checked_mul(new_cap, sizeof(std::u16string), &bytes) ||
+            !tt::try_alloc_probe(bytes)) {
+            new_cap = g_alt_comp_names.size() + 1u;
+            if (!tt::checked_mul(new_cap, sizeof(std::u16string), &bytes) || !tt::try_alloc_probe(bytes))
+                return ERR_NOT_ENOUGH_MEMORY_K2;
+        }
+        g_alt_comp_names.reserve(new_cap);
+    }
     g_alt_comp_names.push_back(name);
     return ERR_SUCCESS_K2;
 }
@@ -1681,7 +1696,7 @@ static WINAPI BOOL tt_GetConsoleNlsMode(HANDLE hConsole, DWORD *lpdwNlsMode)
     {
         tt::ScopedLock l(g_console_nls_lock);
         auto it = g_console_nls_modes.find(key);
-        if (it != g_console_nls_modes.end()) mode = it->second.mode;
+        if (it != g_console_nls_modes.end()) mode = it->second;
     }
     *lpdwNlsMode = mode;
     return TRUE;
@@ -1702,14 +1717,16 @@ static WINAPI BOOL tt_SetConsoleNlsMode(HANDLE hConsole, DWORD fdwNlsMode)
     }
     {
         tt::ScopedLock l(g_console_nls_lock);
-        if (g_console_nls_modes.size() >= MAX_CONSOLE_NLS_ENTRIES
-            && g_console_nls_modes.find(key) == g_console_nls_modes.end()) {
-            auto oldest = g_console_nls_modes.begin();
-            for (auto it = g_console_nls_modes.begin(); it != g_console_nls_modes.end(); ++it)
-                if (it->second.seq < oldest->second.seq) oldest = it;
-            if (oldest != g_console_nls_modes.end()) g_console_nls_modes.erase(oldest);
+        auto it = g_console_nls_modes.find(key);
+        if (it != g_console_nls_modes.end()) {
+            it->second = fdwNlsMode;
+        } else {
+            if (!map_insert_oom_ok(g_console_nls_modes)) {
+                tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_K2);
+                return FALSE;
+            }
+            g_console_nls_modes.emplace(key, fdwNlsMode);
         }
-        g_console_nls_modes[key] = { fdwNlsMode, ++g_console_nls_seq };
     }
     return TRUE;
 }
@@ -1934,51 +1951,34 @@ static WINAPI HANDLE tt_SortGetHandle(const WCHAR *lpLocaleName, DWORD dwFlags, 
     }
 
     tt::ScopedLock l(g_sort_lock);
-    size_t idx = 0;
-    if (!g_sort_free_slots.empty()) {
-        idx = g_sort_free_slots.back();
-        g_sort_free_slots.pop_back();
-    } else {
-        idx = g_sort_slots.size();
-        if (idx >= MAX_SORT_HANDLES) {
-            tt_set_last_error(ERR_OUTOFMEMORY_K2);
-            return nullptr;
-        }
-        g_sort_slots.push_back({});
+    if (!map_insert_oom_ok(g_sort_slots)) {
+        tt_set_last_error(ERR_OUTOFMEMORY_K2);
+        return nullptr;
     }
-    SortHandleSlot &s = g_sort_slots[idx];
-    s.gen = (uint16_t)((s.gen + 1u) & 0x0Fu);
-    if (s.gen == 0) s.gen = 1;
-    uint32_t raw = SORT_HANDLE_TAG_K2 | (((uint32_t)s.gen & 0x0Fu) << 12) | (uint32_t)(idx & 0x0FFFu);
-    s.handle = (HANDLE)(uintptr_t)raw;
-    s.loc = loc;
-    s.flags = dwFlags;
-    s.in_use = true;
-    return s.handle;
+    uintptr_t raw = 0;
+    do {
+        raw = g_next_sort_handle++;
+        if (!raw) raw = g_next_sort_handle++;
+    } while (g_sort_slots.count(raw));
+    HANDLE h = (HANDLE)raw;
+    g_sort_slots.emplace(raw, SortHandleSlot{ h, loc, dwFlags });
+    return h;
 }
 
 static WINAPI BOOL tt_SortCloseHandle(HANDLE hSortHandle)
 {
     uintptr_t raw = (uintptr_t)hSortHandle;
-    if (!raw || raw > 0xFFFFFFFFu) {
+    if (!raw) {
         tt_set_last_error(ERR_INVALID_HANDLE_K2);
         return FALSE;
     }
-    uint32_t v = (uint32_t)raw;
-    if ((v & 0xFFFF0000u) != SORT_HANDLE_TAG_K2) {
-        tt_set_last_error(ERR_INVALID_HANDLE_K2);
-        return FALSE;
-    }
-    size_t idx = (size_t)(v & 0x0FFFu);
     tt::ScopedLock l(g_sort_lock);
-    if (idx >= g_sort_slots.size() || !g_sort_slots[idx].in_use || g_sort_slots[idx].handle != hSortHandle) {
+    auto it = g_sort_slots.find(raw);
+    if (it == g_sort_slots.end()) {
         tt_set_last_error(ERR_INVALID_HANDLE_K2);
         return FALSE;
     }
-    g_sort_slots[idx].in_use = false;
-    g_sort_slots[idx].handle = nullptr;
-    g_sort_slots[idx].loc = nullptr;
-    g_sort_free_slots.push_back(idx);
+    g_sort_slots.erase(it);
     return TRUE;
 }
 
@@ -2356,6 +2356,13 @@ static WINAPI DWORD tt_HeapCreateTagsW(HANDLE hHeap, DWORD dwFlags, const WCHAR 
     if (names.empty()) names.push_back(prefix.empty() ? u"Tag" : prefix);
 
     /* Pre-allocate guest tag strings outside g_heap_k2_lock (avoids AB-BA with HeapLock(GetProcessHeap())). */
+    size_t added_bytes = 0;
+    if (names.size() > MAX_WIN32_HEAP_TAG_INDEX ||
+        !tt::checked_mul(names.size(), sizeof(HeapTagEntry), &added_bytes) ||
+        !tt::try_alloc_probe(added_bytes)) {
+        tt_set_last_error(ERR_OUTOFMEMORY_K2);
+        return 0u;
+    }
     std::vector<HeapTagEntry> added;
     added.reserve(names.size());
     for (const auto &nm : names) {
@@ -2377,12 +2384,20 @@ static WINAPI DWORD tt_HeapCreateTagsW(HANDLE hHeap, DWORD dwFlags, const WCHAR 
     bool ok = false;
     {
         tt::ScopedLock l(g_heap_k2_lock);
-        if (g_heap_tags_k2.size() < MAX_TAGGED_HEAPS || g_heap_tags_k2.find(hHeap) != g_heap_tags_k2.end()) {
-            HeapTagState &st = g_heap_tags_k2[hHeap];
-            if (st.tags.size() + added.size() <= MAX_TAGS_PER_HEAP) {
-                first_index = (DWORD)(st.tags.size() + 1u);
-                for (auto &e : added) st.tags.push_back(e);
-                ok = true;
+        auto it = g_heap_tags_k2.find(hHeap);
+        if (it != g_heap_tags_k2.end() || map_insert_oom_ok(g_heap_tags_k2)) {
+            HeapTagState &st = (it != g_heap_tags_k2.end()) ? it->second : g_heap_tags_k2[hHeap];
+            if (added.size() <= MAX_WIN32_HEAP_TAG_INDEX &&
+                st.tags.size() <= MAX_WIN32_HEAP_TAG_INDEX - added.size()) {
+                size_t new_n = st.tags.size() + added.size();
+                size_t vec_bytes = 0;
+                if (new_n <= st.tags.capacity() ||
+                    (tt::checked_mul(new_n, sizeof(HeapTagEntry), &vec_bytes) && tt::try_alloc_probe(vec_bytes))) {
+                    st.tags.reserve(new_n);
+                    first_index = (DWORD)(st.tags.size() + 1u);
+                    for (auto &e : added) st.tags.push_back(e);
+                    ok = true;
+                }
             }
         }
     }

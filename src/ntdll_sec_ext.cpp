@@ -5,6 +5,8 @@
  */
 #include "security_internal.h"
 #include "nls.h"
+#include "util/guest_copy.h"
+#include "util/try_alloc.h"
 #include <openssl/sha.h>
 
 namespace {
@@ -1236,14 +1238,24 @@ static WINAPI NTSTATUS tt_RtlCopySidAndAttributesArray(ULONG count, const SID_AT
     }
     if (!src || !dst) return ST_INVALID_PARAMETER;
     size_t arr_bytes = 0;
-    if (count > 65536u || !tt::checked_mul((size_t)count, sizeof(SID_ATTR_), &arr_bytes))
+    if (!tt::checked_mul((size_t)count, sizeof(SID_ATTR_), &arr_bytes))
         return ST_INVALID_PARAMETER;
     if (!tt_probe_read_range(src, arr_bytes, &st)) return st;
     if (!tt_probe_write_range(dst, arr_bytes, &st)) return st;
-    std::vector<SID_ATTR_> snap(count);
-    memcpy(snap.data(), src, arr_bytes);
+    if (!tt::try_alloc_probe(arr_bytes)) return ST_NO_MEMORY;
+    std::vector<SID_ATTR_> snap;
+    snap.resize(count);
+    if (!tt_peek_copy(snap.data(), src, arr_bytes)) return ST_ACCESS_VIOLATION;
     uint64_t total = 0;
+    /* Each valid SID is >= 8 bytes, so at most target_size/8 entries fit before BUFFER_TOO_SMALL. */
+    size_t max_sids = (size_t)count;
+    size_t fit_cap = (size_t)(target_size / 8u) + 1u;
+    if (max_sids > fit_cap) max_sids = fit_cap;
+    size_t sids_bytes = 0;
+    if (!tt::checked_mul(max_sids, sizeof(sid_buf), &sids_bytes) || !tt::try_alloc_probe(sids_bytes))
+        return ST_NO_MEMORY;
     std::vector<sid_buf> sids;
+    sids.reserve(max_sids);
     for (ULONG i = 0; i < count; i++) {
         sid_buf sb;
         DWORD sl = 0;
@@ -1281,11 +1293,13 @@ static NTSTATUS create_and_set_sd_impl(const RTL_ACE_DATA_ *ace_data, ULONG ace_
     if (ace_count > 0) {
         if (!ace_data) return ST_INVALID_PARAMETER;
         size_t bytes = 0;
-        if (ace_count > 4096u || !tt::checked_mul((size_t)ace_count, sizeof(RTL_ACE_DATA_), &bytes))
+        if (!tt::checked_mul((size_t)ace_count, sizeof(RTL_ACE_DATA_), &bytes))
             return ST_INVALID_PARAMETER;
         if (!tt_probe_read_range(ace_data, bytes, &st)) return st;
-        std::vector<RTL_ACE_DATA_> snap(ace_count);
-        memcpy(snap.data(), ace_data, bytes);
+        if (!tt::try_alloc_probe(bytes)) return ST_NO_MEMORY;
+        std::vector<RTL_ACE_DATA_> snap;
+        snap.resize(ace_count);
+        if (!tt_peek_copy(snap.data(), ace_data, bytes)) return ST_ACCESS_VIOLATION;
         for (ULONG i = 0; i < ace_count; i++) {
             const RTL_ACE_DATA_ &ad = snap[i];
             if (!ad.Sid) return ST_INVALID_SID;
@@ -1307,7 +1321,18 @@ static NTSTATUS create_and_set_sd_impl(const RTL_ACE_DATA_ *ace_data, ULONG ace_
             }
             if (sizeof(ACL_) + dst_vec->size() + ace_len > 0xFFF8u) return ST_ALLOTTED_SPACE_EXCEEDED;
             size_t pos = dst_vec->size();
-            dst_vec->resize(pos + ace_len);
+            size_t need = pos + ace_len;
+            if (need > dst_vec->capacity()) {
+                size_t cap = dst_vec->capacity() ? dst_vec->capacity() * 2u : 256u;
+                if (cap < need) cap = need;
+                if (cap > 0xFFF8u) cap = 0xFFF8u;
+                if (!tt::try_alloc_probe(cap)) {
+                    cap = need;
+                    if (!tt::try_alloc_probe(cap)) return ST_NO_MEMORY;
+                }
+                dst_vec->reserve(cap);
+            }
+            dst_vec->resize(need);
             BYTE *e = dst_vec->data() + pos;
             e[0] = ad.AceType;
             e[1] = flags;

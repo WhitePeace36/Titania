@@ -6,6 +6,7 @@
 #include "titania.h"
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "nls.h"
 #include "fingerprint.h"
@@ -341,11 +342,13 @@ static NTSTATUS multi_append_ustr_buf_impl(RTL_UNICODE_STRING_BUFFER_ *dst,
     if (count == 0) return ST_SUCCESS;
     if (!srcs) return ST_INVALID_PARAMETER;
     size_t arr_bytes = 0;
-    if (count > 65536u || !tt::checked_mul((size_t)count, sizeof(UNICODE_STRING), &arr_bytes))
+    if (!tt::checked_mul((size_t)count, sizeof(UNICODE_STRING), &arr_bytes))
         return ST_INVALID_PARAMETER;
     if (probe_srcs && !tt_probe_read_range(srcs, arr_bytes, &st)) return st;
-    std::vector<UNICODE_STRING> snap(count);
-    memcpy(snap.data(), srcs, arr_bytes);
+    if (!tt::try_alloc_probe(arr_bytes)) return ST_NO_MEMORY;
+    std::vector<UNICODE_STRING> snap;
+    snap.resize(count);
+    if (!tt_peek_copy(snap.data(), srcs, arr_bytes)) return ST_ACCESS_VIOLATION;
     SIZE_T total = d.String.Length;
     for (ULONG i = 0; i < count; i++) {
         if ((snap[i].Length & 1u) || snap[i].Length > snap[i].MaximumLength)
@@ -358,17 +361,26 @@ static NTSTATUS multi_append_ustr_buf_impl(RTL_UNICODE_STRING_BUFFER_ *dst,
         total += snap[i].Length;
     }
     /* Copy source payloads first in case any source aliases dst->String.Buffer */
+    SIZE_T add_bytes = total - d.String.Length;
     std::vector<BYTE> payload;
-    payload.reserve(total - d.String.Length);
-    for (ULONG i = 0; i < count; i++) {
-        if (snap[i].Length > 0) {
-            const BYTE *p = (const BYTE *)snap[i].Buffer;
-            payload.insert(payload.end(), p, p + snap[i].Length);
+    if (add_bytes > 0) {
+        if (!tt::try_alloc_probe(add_bytes)) return ST_NO_MEMORY;
+        payload.resize(add_bytes);
+        SIZE_T off = 0;
+        for (ULONG i = 0; i < count; i++) {
+            if (snap[i].Length > 0) {
+                if (!tt_peek_copy(payload.data() + off, snap[i].Buffer, snap[i].Length))
+                    return ST_ACCESS_VIOLATION;
+                off += snap[i].Length;
+            }
         }
     }
     SIZE_T orig_len = d.String.Length;
     if (orig_len > 0 && d.String.Buffer != (WCHAR *)d.ByteBuffer.Buffer) {
-        std::vector<BYTE> orig((const BYTE *)d.String.Buffer, (const BYTE *)d.String.Buffer + orig_len);
+        if (!tt::try_alloc_probe(orig_len)) return ST_NO_MEMORY;
+        std::vector<BYTE> orig;
+        orig.resize(orig_len);
+        if (!tt_peek_copy(orig.data(), d.String.Buffer, orig_len)) return ST_ACCESS_VIOLATION;
         st = tt_RtlpEnsureBufferSize(1u /* NO_COPY */, &dst->ByteBuffer, total + sizeof(WCHAR));
         if (st != ST_SUCCESS) return st;
         memcpy(dst->ByteBuffer.Buffer, orig.data(), orig_len);

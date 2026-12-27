@@ -266,7 +266,12 @@ static void test_registry(void)
     arm_guard(guard_page);
     CHECKX(pCK(1, (HANDLE *)(guard_page + 1)), ST_MISALIGNED);
     CHECKX(pCK(1, (HANDLE *)guard_page), ST_GUARD);
-    CHECKX(pCK(0x20000, ks), ST_INVALID_PARAMETER);
+    CHECKX(pCK(0x20000, ks), ST_AV);                  /* H20-S1-35 (#5565): uncapped count probes undersized ks[2] -> AV */
+#ifdef _WIN64
+    CHECKX(pCK(0xFFFFFFFFu, ks), ST_AV);              /* 0xFFFFFFFF * 8 fits in 64-bit size_t -> probes ks -> AV */
+#else
+    CHECKX(pCK(0xFFFFFFFFu, ks), ST_INVALID_PARAMETER); /* 0xFFFFFFFF * 4 overflows 32-bit size_t */
+#endif
 
     /* NtInitializeRegistry: boot-time only */
     CHECKX(pInit(0), ST_ACCESS_DENIED);

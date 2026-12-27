@@ -13,6 +13,7 @@
 #include "util/handle_rights.h"
 #include "util/pe_view.h"
 #include "util/sd_probe.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "fingerprint.h"
 #include "nt_hook_call.h"
@@ -710,18 +711,81 @@ static WINAPI BOOL tt_AddScopedPolicyIDAce(ACL_KB1_ *pAcl, DWORD dwAceRevision, 
     return TRUE;
 }
 
-static void append_aligned4(std::vector<BYTE> &buf, const void *src, size_t len)
+static bool append_aligned4_bounded(std::vector<BYTE> &buf, const void *src, size_t len,
+                                    size_t max_bytes, DWORD *err_out)
 {
+    size_t padded = len;
+    if (padded & 3u) {
+        size_t pad = 4u - (padded & 3u);
+        if (!tt::checked_add(padded, pad, &padded)) {
+            if (err_out) *err_out = ERROR_INVALID_PARAMETER;
+            return false;
+        }
+    }
+    if (padded > max_bytes - buf.size()) {
+        if (err_out) *err_out = ERROR_INVALID_PARAMETER;
+        return false;
+    }
+    size_t need = buf.size() + padded;
+    if (need > buf.capacity()) {
+        size_t cap = buf.capacity() ? buf.capacity() * 2u : 256u;
+        if (cap < need) cap = need;
+        if (cap > max_bytes) cap = max_bytes;
+        if (!tt::try_alloc_probe(cap)) {
+            cap = need;
+            if (!tt::try_alloc_probe(cap)) {
+                if (err_out) *err_out = ERROR_NOT_ENOUGH_MEMORY;
+                return false;
+            }
+        }
+        buf.reserve(cap);
+    }
     if (len) {
         size_t pos = buf.size();
         buf.resize(pos + len);
         memcpy(buf.data() + pos, src, len);
     }
     while (buf.size() & 3u) buf.push_back(0);
+    return true;
+}
+
+static bool append_wstr_aligned4_bounded(std::vector<BYTE> &buf, const std::u16string &s,
+                                         size_t max_bytes, DWORD *err_out)
+{
+    size_t raw_bytes = 0, padded = 0;
+    if (!tt::checked_mul(s.size() + 1u, sizeof(WCHAR), &raw_bytes)) {
+        if (err_out) *err_out = ERROR_INVALID_PARAMETER;
+        return false;
+    }
+    padded = (raw_bytes + 3u) & ~(size_t)3u;
+    if (padded > max_bytes - buf.size()) {
+        if (err_out) *err_out = ERROR_INVALID_PARAMETER;
+        return false;
+    }
+    size_t need = buf.size() + padded;
+    if (need > buf.capacity()) {
+        size_t cap = buf.capacity() ? buf.capacity() * 2u : 256u;
+        if (cap < need) cap = need;
+        if (cap > max_bytes) cap = max_bytes;
+        if (!tt::try_alloc_probe(cap)) {
+            cap = need;
+            if (!tt::try_alloc_probe(cap)) {
+                if (err_out) *err_out = ERROR_NOT_ENOUGH_MEMORY;
+                return false;
+            }
+        }
+        buf.reserve(cap);
+    }
+    size_t pos = buf.size();
+    buf.resize(pos + padded, 0);
+    if (!s.empty()) memcpy(buf.data() + pos, s.data(), s.size() * sizeof(WCHAR));
+    return true;
 }
 
 static bool serialize_resource_attr(const CLAIM_ATTRS_INFO_KB1_ *info_ptr, std::vector<BYTE> &rel_out, DWORD *err_out)
 {
+    /* Genuine Windows 11 16-bit ACE wire limit (AceSize <= 0xFFFF, payload <= 0xFF00). */
+    constexpr size_t kMaxAceAttrBytes = 0xFF00u;
     rel_out.clear();
     if (!info_ptr) { if (err_out) *err_out = ERROR_INVALID_PARAMETER; return false; }
     CLAIM_ATTRS_INFO_KB1_ info{};
@@ -733,99 +797,157 @@ static bool serialize_resource_attr(const CLAIM_ATTRS_INFO_KB1_ *info_ptr, std::
     }
     CLAIM_ATTR_V1_KB1_ attr{};
     if (!tt_probe_read_val(info.pAttributeV1, &attr, &st)) { if (err_out) *err_out = ERROR_NOACCESS; return false; }
-    if (attr.Reserved != 0u || attr.ValueCount == 0u || attr.ValueCount > 1024u ||
+    if (attr.Reserved != 0u || attr.ValueCount == 0u ||
         (attr.Flags & ~(0x3Fu | 0xFFFF0000u)) != 0u) {
         if (err_out) *err_out = ERROR_INVALID_PARAMETER;
         return false;
     }
+    /* Header is 16B + 4*ValueCount; must fit within the 16-bit ACE payload limit. */
+    size_t offs_sz = 0, hdr_sz = 0;
+    if (!tt::checked_mul((size_t)attr.ValueCount, sizeof(DWORD), &offs_sz) ||
+        !tt::checked_add((size_t)16u, offs_sz, &hdr_sz) ||
+        hdr_sz > kMaxAceAttrBytes) {
+        if (err_out) *err_out = ERROR_INVALID_PARAMETER;
+        return false;
+    }
+
     std::u16string name;
-    if (!tt_probe_copy_wstr_err(attr.Name, name, 2048u, err_out)) return false;
+    if (!tt_probe_copy_wstr_err(attr.Name, name, kMaxAceAttrBytes / sizeof(WCHAR), err_out)) return false;
     if (name.empty()) { if (err_out) *err_out = ERROR_INVALID_PARAMETER; return false; }
 
-    /* Reserve CLAIM_SECURITY_ATTRIBUTE_RELATIVE_V1 header: 16B + 4*ValueCount */
-    size_t hdr_sz = 16u + 4u * (size_t)attr.ValueCount;
+    if (!tt::try_alloc_probe(hdr_sz)) { if (err_out) *err_out = ERROR_NOT_ENOUGH_MEMORY; return false; }
+    rel_out.reserve(hdr_sz);
     rel_out.assign(hdr_sz, 0);
 
     DWORD name_off = (DWORD)rel_out.size();
-    std::vector<WCHAR> name_z(name.size() + 1, 0);
-    memcpy(name_z.data(), name.data(), name.size() * 2u);
-    append_aligned4(rel_out, name_z.data(), name_z.size() * 2u);
+    if (!append_wstr_aligned4_bounded(rel_out, name, kMaxAceAttrBytes, err_out)) return false;
 
-    std::vector<DWORD> val_offs(attr.ValueCount, 0);
+    if (!tt::try_alloc_probe(offs_sz)) { if (err_out) *err_out = ERROR_NOT_ENOUGH_MEMORY; return false; }
+    std::vector<DWORD> val_offs;
+    val_offs.resize(attr.ValueCount, 0);
+
     switch (attr.ValueType) {
     case 1u: /* INT64 */
     case 2u: /* UINT64 */
     case 6u: /* BOOLEAN */ {
-        if (!attr.Values.pUint64) { if (err_out) *err_out = ERROR_INVALID_PARAMETER; return false; }
-        size_t bytes = (size_t)attr.ValueCount * sizeof(uint64_t);
+        size_t bytes = 0;
+        if (!attr.Values.pUint64 || !tt::checked_mul((size_t)attr.ValueCount, sizeof(uint64_t), &bytes)) {
+            if (err_out) *err_out = ERROR_INVALID_PARAMETER;
+            return false;
+        }
         if (!tt_probe_read(attr.Values.pUint64, bytes)) { if (err_out) *err_out = ERROR_NOACCESS; return false; }
-        std::vector<uint64_t> vals(attr.ValueCount);
-        memcpy(vals.data(), attr.Values.pUint64, bytes);
         for (DWORD i = 0; i < attr.ValueCount; i++) {
+            uint64_t v = 0;
+            if (!tt_peek_copy(&v, attr.Values.pUint64 + i, sizeof(v))) {
+                if (err_out) *err_out = ERROR_NOACCESS;
+                return false;
+            }
             val_offs[i] = (DWORD)rel_out.size();
-            append_aligned4(rel_out, &vals[i], sizeof(uint64_t));
+            if (!append_aligned4_bounded(rel_out, &v, sizeof(v), kMaxAceAttrBytes, err_out)) return false;
         }
         break;
     }
     case 3u: /* STRING */ {
-        if (!attr.Values.ppString) { if (err_out) *err_out = ERROR_INVALID_PARAMETER; return false; }
-        size_t pbytes = (size_t)attr.ValueCount * sizeof(WCHAR *);
+        size_t pbytes = 0;
+        if (!attr.Values.ppString || !tt::checked_mul((size_t)attr.ValueCount, sizeof(WCHAR *), &pbytes)) {
+            if (err_out) *err_out = ERROR_INVALID_PARAMETER;
+            return false;
+        }
         if (!tt_probe_read(attr.Values.ppString, pbytes)) { if (err_out) *err_out = ERROR_NOACCESS; return false; }
-        std::vector<WCHAR *> ptrs(attr.ValueCount);
-        memcpy(ptrs.data(), attr.Values.ppString, pbytes);
         for (DWORD i = 0; i < attr.ValueCount; i++) {
+            WCHAR *sp = nullptr;
+            if (!tt_peek_copy(&sp, attr.Values.ppString + i, sizeof(sp))) {
+                if (err_out) *err_out = ERROR_NOACCESS;
+                return false;
+            }
             std::u16string sv;
-            if (!tt_probe_copy_wstr_err(ptrs[i], sv, 4096u, err_out)) return false;
+            if (!tt_probe_copy_wstr_err(sp, sv, (kMaxAceAttrBytes - rel_out.size()) / sizeof(WCHAR), err_out))
+                return false;
             val_offs[i] = (DWORD)rel_out.size();
-            std::vector<WCHAR> sz(sv.size() + 1, 0);
-            if (!sv.empty()) memcpy(sz.data(), sv.data(), sv.size() * 2u);
-            append_aligned4(rel_out, sz.data(), sz.size() * 2u);
+            if (!append_wstr_aligned4_bounded(rel_out, sv, kMaxAceAttrBytes, err_out)) return false;
         }
         break;
     }
     case 4u: /* FQBN */ {
-        if (!attr.Values.pFqbn) { if (err_out) *err_out = ERROR_INVALID_PARAMETER; return false; }
-        size_t fbytes = (size_t)attr.ValueCount * sizeof(CLAIM_FQBN_KB1_);
+        size_t fbytes = 0;
+        if (!attr.Values.pFqbn || !tt::checked_mul((size_t)attr.ValueCount, sizeof(CLAIM_FQBN_KB1_), &fbytes)) {
+            if (err_out) *err_out = ERROR_INVALID_PARAMETER;
+            return false;
+        }
         if (!tt_probe_read(attr.Values.pFqbn, fbytes)) { if (err_out) *err_out = ERROR_NOACCESS; return false; }
-        std::vector<CLAIM_FQBN_KB1_> fvals(attr.ValueCount);
-        memcpy(fvals.data(), attr.Values.pFqbn, fbytes);
         for (DWORD i = 0; i < attr.ValueCount; i++) {
+            CLAIM_FQBN_KB1_ fv{};
+            if (!tt_peek_copy(&fv, attr.Values.pFqbn + i, sizeof(fv))) {
+                if (err_out) *err_out = ERROR_NOACCESS;
+                return false;
+            }
+            size_t avail = kMaxAceAttrBytes - rel_out.size();
+            if (avail < sizeof(uint64_t) + sizeof(DWORD)) {
+                if (err_out) *err_out = ERROR_INVALID_PARAMETER;
+                return false;
+            }
             std::u16string fn;
-            if (!tt_probe_copy_wstr_err(fvals[i].Name, fn, 4096u, err_out)) return false;
+            if (!tt_probe_copy_wstr_err(fv.Name, fn, (avail - sizeof(uint64_t) - sizeof(DWORD)) / sizeof(WCHAR), err_out))
+                return false;
             /* Relative CLAIM_SECURITY_ATTRIBUTE_FQBN_VALUE: { DWORD64 Version; DWORD NameOffset; } */
             val_offs[i] = (DWORD)rel_out.size();
             DWORD fqbn_name_off = (DWORD)(rel_out.size() + sizeof(uint64_t) + sizeof(DWORD));
-            append_aligned4(rel_out, &fvals[i].Version, sizeof(uint64_t));
-            append_aligned4(rel_out, &fqbn_name_off, sizeof(DWORD));
-            std::vector<WCHAR> fz(fn.size() + 1, 0);
-            if (!fn.empty()) memcpy(fz.data(), fn.data(), fn.size() * 2u);
-            append_aligned4(rel_out, fz.data(), fz.size() * 2u);
+            if (!append_aligned4_bounded(rel_out, &fv.Version, sizeof(uint64_t), kMaxAceAttrBytes, err_out)) return false;
+            if (!append_aligned4_bounded(rel_out, &fqbn_name_off, sizeof(DWORD), kMaxAceAttrBytes, err_out)) return false;
+            if (!append_wstr_aligned4_bounded(rel_out, fn, kMaxAceAttrBytes, err_out)) return false;
         }
         break;
     }
     case 5u:    /* SID */
     case 0x10u: /* OCTET_STRING */ {
-        if (!attr.Values.pOctetString) { if (err_out) *err_out = ERROR_INVALID_PARAMETER; return false; }
-        size_t obytes = (size_t)attr.ValueCount * sizeof(CLAIM_OCTET_KB1_);
+        size_t obytes = 0;
+        if (!attr.Values.pOctetString || !tt::checked_mul((size_t)attr.ValueCount, sizeof(CLAIM_OCTET_KB1_), &obytes)) {
+            if (err_out) *err_out = ERROR_INVALID_PARAMETER;
+            return false;
+        }
         if (!tt_probe_read(attr.Values.pOctetString, obytes)) { if (err_out) *err_out = ERROR_NOACCESS; return false; }
-        std::vector<CLAIM_OCTET_KB1_> ovals(attr.ValueCount);
-        memcpy(ovals.data(), attr.Values.pOctetString, obytes);
         for (DWORD i = 0; i < attr.ValueCount; i++) {
-            if (ovals[i].ValueLength > 16384u) { if (err_out) *err_out = ERROR_INVALID_PARAMETER; return false; }
-            if (ovals[i].ValueLength && !tt_probe_read(ovals[i].pValue, ovals[i].ValueLength)) {
+            CLAIM_OCTET_KB1_ ov{};
+            if (!tt_peek_copy(&ov, attr.Values.pOctetString + i, sizeof(ov))) {
                 if (err_out) *err_out = ERROR_NOACCESS;
                 return false;
             }
-            std::vector<BYTE> data(ovals[i].ValueLength);
-            if (ovals[i].ValueLength) memcpy(data.data(), ovals[i].pValue, ovals[i].ValueLength);
+            size_t vlen = ov.ValueLength;
+            size_t padded_vlen = 0;
+            if (vlen > kMaxAceAttrBytes ||
+                !tt::checked_add(vlen, (size_t)3u, &padded_vlen)) {
+                if (err_out) *err_out = ERROR_INVALID_PARAMETER;
+                return false;
+            }
+            padded_vlen &= ~(size_t)3u;
+            if (sizeof(DWORD) + padded_vlen > kMaxAceAttrBytes - rel_out.size()) {
+                if (err_out) *err_out = ERROR_INVALID_PARAMETER;
+                return false;
+            }
+            if (vlen && !tt_probe_read(ov.pValue, vlen)) {
+                if (err_out) *err_out = ERROR_NOACCESS;
+                return false;
+            }
+            std::vector<BYTE> data;
+            if (vlen) {
+                if (!tt::try_alloc_probe(vlen)) {
+                    if (err_out) *err_out = ERROR_NOT_ENOUGH_MEMORY;
+                    return false;
+                }
+                data.resize(vlen);
+                if (!tt_peek_copy(data.data(), ov.pValue, vlen)) {
+                    if (err_out) *err_out = ERROR_NOACCESS;
+                    return false;
+                }
+            }
             if (attr.ValueType == 5u && (data.size() < 8u || data[0] != 1u || data[1] > 15u || data.size() != 8u + 4u * (size_t)data[1])) {
                 if (err_out) *err_out = ERROR_INVALID_SID_KB1;
                 return false;
             }
             val_offs[i] = (DWORD)rel_out.size();
-            DWORD vlen = ovals[i].ValueLength;
-            append_aligned4(rel_out, &vlen, sizeof vlen);
-            append_aligned4(rel_out, data.data(), data.size());
+            DWORD dlen = ov.ValueLength;
+            if (!append_aligned4_bounded(rel_out, &dlen, sizeof(dlen), kMaxAceAttrBytes, err_out)) return false;
+            if (!append_aligned4_bounded(rel_out, data.data(), data.size(), kMaxAceAttrBytes, err_out)) return false;
         }
         break;
     }
@@ -834,7 +956,7 @@ static bool serialize_resource_attr(const CLAIM_ATTRS_INFO_KB1_ *info_ptr, std::
         return false;
     }
 
-    if (rel_out.size() > 0xFF00u) {
+    if (rel_out.size() > kMaxAceAttrBytes) {
         if (err_out) *err_out = ERROR_INVALID_PARAMETER;
         return false;
     }
@@ -844,7 +966,7 @@ static bool serialize_resource_attr(const CLAIM_ATTRS_INFO_KB1_ *info_ptr, std::
     memcpy(rel_out.data() + 6,  &zero_res, 2);
     memcpy(rel_out.data() + 8,  &attr.Flags, 4);
     memcpy(rel_out.data() + 12, &attr.ValueCount, 4);
-    memcpy(rel_out.data() + 16, val_offs.data(), 4u * (size_t)attr.ValueCount);
+    memcpy(rel_out.data() + 16, val_offs.data(), offs_sz);
     return true;
 }
 

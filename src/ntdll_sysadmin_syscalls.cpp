@@ -25,6 +25,7 @@
 extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access);
 #include "nls.h"
 #include "nt_internal.h"
+#include "util/guest_copy.h"
 #include "util/handle_rights.h"
 #include "util/sd_tail.h"
 #include "util/secureboot.h"
@@ -589,12 +590,18 @@ NTSTATUS set_order(const ULONG *ids, ULONG count)
 {
     NTSTATUS st = 0;
     size_t bytes = 0;
-    if (count > 0x10000u || __builtin_mul_overflow((size_t)count, sizeof(ULONG), &bytes)) return ST_INVALID_PARAMETER;
+    if (__builtin_mul_overflow((size_t)count, sizeof(ULONG), &bytes)) return ST_INVALID_PARAMETER;
     if (count && !rd(ids, bytes, sizeof(ULONG), &st)) return st;
-    std::vector<ULONG> v(count);
-    if (count) memcpy(v.data(), ids, bytes);
     if (NTSTATUS e = boot_store_gate()) return e;
-    for (ULONG id : v) if (id > 0xFFFFu) return ST_INVALID_PARAMETER;
+    ULONG chunk[256];
+    for (ULONG done = 0; done < count; ) {
+        ULONG n = count - done > 256u ? 256u : (count - done);
+        if (!tt_peek_copy(chunk, ids + done, (size_t)n * sizeof(ULONG)))
+            return ST_ACCESS_VIOLATION;
+        for (ULONG i = 0; i < n; i++)
+            if (chunk[i] > 0xFFFFu) return ST_INVALID_PARAMETER;
+        done += n;
+    }
     return ST_ACCESS_DENIED;
 }
 
@@ -775,12 +782,17 @@ static WINAPI NTSTATUS tt_NtCompactKeys(ULONG count, const HANDLE *keys)
 {
     NTSTATUS st = 0;
     size_t bytes = 0;
-    if (count > 0x10000u || __builtin_mul_overflow((size_t)count, sizeof(HANDLE), &bytes)) return ST_INVALID_PARAMETER;
+    if (__builtin_mul_overflow((size_t)count, sizeof(HANDLE), &bytes)) return ST_INVALID_PARAMETER;
     if (count && !rd(keys, bytes, sizeof(HANDLE), &st)) return st;
-    std::vector<HANDLE> v(count);
-    if (count) memcpy(v.data(), keys, bytes);
-    for (HANDLE k : v)
-        if (NTSTATUS e = key_handle(k, KEY_SET_VALUE_ | KEY_CREATE_SUB_KEY_)) return e;
+    HANDLE chunk[256];
+    for (ULONG done = 0; done < count; ) {
+        ULONG n = count - done > 256u ? 256u : (count - done);
+        if (!tt_peek_copy(chunk, keys + done, (size_t)n * sizeof(HANDLE)))
+            return ST_ACCESS_VIOLATION;
+        for (ULONG i = 0; i < n; i++)
+            if (NTSTATUS e = key_handle(chunk[i], KEY_SET_VALUE_ | KEY_CREATE_SUB_KEY_)) return e;
+        done += n;
+    }
     return ST_OK;
 }
 

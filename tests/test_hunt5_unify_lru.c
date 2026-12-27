@@ -378,16 +378,16 @@ static void test_k32_wer_lru(void)
     HMODULE got = NULL;
     CHECK(pLkp(strs[0], &got) == S_OK && got == (HMODULE)(uintptr_t)0x1000, "WerpLookup touch[0]");
 
-    /* Insert #256 -> must evict strs[1], keep strs[0] and strs[256] */
+    /* Insert #256 -> grows dynamically without artificial 256-entry eviction (H20-S1-27, cleared #5542) */
     strs[256][0] = L'Z'; strs[256][1] = 0;
     CHECK(pNtf((HMODULE)(uintptr_t)0x2000, strs[256], NULL, 0, NULL) == S_OK, "WerpNotify 256");
 
     got = NULL;
-    CHECK(pLkp(strs[0], &got) == S_OK && got == (HMODULE)(uintptr_t)0x1000, "Werp LRU kept hot strs[0]");
+    CHECK(pLkp(strs[0], &got) == S_OK && got == (HMODULE)(uintptr_t)0x1000, "Werp kept strs[0]");
     got = NULL;
-    CHECK(FAILED(pLkp(strs[1], &got)), "Werp LRU evicted cold strs[1]");
+    CHECK(pLkp(strs[1], &got) == S_OK && got == (HMODULE)(uintptr_t)0x1001, "Werp preserved strs[1] without artificial eviction");
     got = NULL;
-    CHECK(pLkp(strs[256], &got) == S_OK && got == (HMODULE)(uintptr_t)0x2000, "Werp LRU kept new strs[256]");
+    CHECK(pLkp(strs[256], &got) == S_OK && got == (HMODULE)(uintptr_t)0x2000, "Werp kept new strs[256]");
     pCln();
 
     /* Also exercise SetConsoleNumberOfCommandsW past kMaxConCmdExeEntries (256) */

@@ -46,6 +46,7 @@
 #include <cstring>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits>
 #include <new>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -1944,24 +1945,58 @@ static WINAPI NTSTATUS tt_NtGetNotificationResourceManager(HANDLE rm_handle, voi
     }
 
     if (has_timeout) {
-        int64_t rel_ns = tt_nt_timeout_to_rel_ns(&tv);
-        if (rel_ns <= 0) {
+        uint64_t rem_100ns = (tv < 0) ? (0ull - (uint64_t)tv) : tt_kuser_until_100ns((uint64_t)tv);
+        if (rem_100ns == 0) {
             pthread_mutex_unlock(&r->nq_mu);
+            if (tv > 0) tt_kuser_reach(tv);
             write_opt_retlen(ret_len, 0);
             return ST_TIMEOUT;
         }
+        /* Clamp single sleep step only to the genuine time_t / kernel ktime_t ceiling and re-arm if longer. */
+        constexpr int64_t kKernelMaxSec = INT64_MAX / 1000000000LL;
+        constexpr int64_t kTimeTMax = (int64_t)std::numeric_limits<time_t>::max();
+        constexpr int64_t kMaxAbsSec = (kTimeTMax < kKernelMaxSec ? kTimeTMax : kKernelMaxSec) - 1;
+        auto arm_deadline = [](uint64_t r100, struct timespec &ts_out, uint64_t &step_s_out,
+                               uint64_t &step_ns_out, bool &clamped_out) {
+            struct timespec now{};
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            int64_t max_add = ((int64_t)now.tv_sec < kMaxAbsSec) ? (kMaxAbsSec - (int64_t)now.tv_sec) : 0;
+            uint64_t rem_s = r100 / 10000000ull;
+            uint64_t rem_ns = (r100 % 10000000ull) * 100ull;
+            if (rem_s > (uint64_t)max_add) {
+                step_s_out = (uint64_t)max_add;
+                step_ns_out = 0;
+                clamped_out = true;
+            } else {
+                step_s_out = rem_s;
+                step_ns_out = rem_ns;
+                clamped_out = false;
+            }
+            ts_out = now;
+            ts_out.tv_sec += (time_t)step_s_out;
+            ts_out.tv_nsec += (long)step_ns_out;
+            if (ts_out.tv_nsec >= 1000000000L) { ts_out.tv_sec++; ts_out.tv_nsec -= 1000000000L; }
+        };
         struct timespec ts{};
-        clock_gettime(CLOCK_MONOTONIC, &ts);
-        int64_t sec_add = rel_ns / 1000000000LL;
-        int64_t nsec_add = rel_ns % 1000000000LL;
-        if (sec_add > 31536000LL) sec_add = 31536000LL; /* cap to 1 year to avoid timespec overflow */
-        ts.tv_sec += (time_t)sec_add;
-        ts.tv_nsec += (long)nsec_add;
-        if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+        uint64_t step_s = 0, step_ns = 0;
+        bool clamped = false;
+        arm_deadline(rem_100ns, ts, step_s, step_ns, clamped);
         while (r->nq.empty() && !r->closed) {
             int rc = pthread_cond_clockwait(&r->nq_cv, &r->nq_mu, CLOCK_MONOTONIC, &ts);
             if (!r->nq.empty() || r->closed) break;
             if (rc == ETIMEDOUT) {
+                if (clamped) {
+                    if (tv < 0) {
+                        uint64_t done_100ns = step_s * 10000000ull + step_ns / 100ull;
+                        rem_100ns = (rem_100ns > done_100ns) ? (rem_100ns - done_100ns) : 0ull;
+                    } else {
+                        rem_100ns = tt_kuser_until_100ns((uint64_t)tv);
+                    }
+                    if (rem_100ns > 0) {
+                        arm_deadline(rem_100ns, ts, step_s, step_ns, clamped);
+                        continue;
+                    }
+                }
                 pthread_mutex_unlock(&r->nq_mu);
                 if (tv > 0) tt_kuser_reach(tv);
                 ULONG z = 0;

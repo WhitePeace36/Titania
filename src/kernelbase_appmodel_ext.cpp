@@ -23,6 +23,7 @@
 #include "util/sd_probe.h"
 #include "util/sid.h"
 #include "util/str_conv.h"
+#include "util/try_alloc.h"
 #include "fingerprint.h"
 
 #include <algorithm>
@@ -1768,20 +1769,29 @@ static WINAPI BOOL tt_CreateAppContainerToken(HANDLE ExistingTokenHandle,
 
     std::vector<std::pair<std::vector<BYTE>, DWORD>> cap_list;
     if (sc.CapabilityCount > 0) {
-        if (!sc.Capabilities || sc.CapabilityCount > 4096u) {
+        size_t arr_sz = 0, vec_sz = 0;
+        if (!sc.Capabilities ||
+            !tt::checked_mul((size_t)sc.CapabilityCount, sizeof(SID_AND_ATTRIBUTES_KB2), &arr_sz)) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
-        size_t arr_sz = (size_t)sc.CapabilityCount * sizeof(SID_AND_ATTRIBUTES_KB2);
         if (!tt_probe_read(sc.Capabilities, arr_sz)) {
             tt_set_last_error(ERROR_NOACCESS);
+            return FALSE;
+        }
+        if (!tt::checked_mul((size_t)sc.CapabilityCount, sizeof(cap_list[0]), &vec_sz) ||
+            !tt::try_alloc_probe(vec_sz)) {
+            tt_set_last_error(ERROR_OUTOFMEMORY_KB2);
             return FALSE;
         }
         cap_list.reserve(sc.CapabilityCount);
         const auto *caps = (const SID_AND_ATTRIBUTES_KB2 *)sc.Capabilities;
         for (DWORD i = 0; i < sc.CapabilityCount; i++) {
-            SID_AND_ATTRIBUTES_KB2 entry;
-            memcpy(&entry, &caps[i], sizeof(entry));
+            SID_AND_ATTRIBUTES_KB2 entry{};
+            if (!tt_peek_copy(&entry, &caps[i], sizeof(entry))) {
+                tt_set_last_error(ERROR_NOACCESS);
+                return FALSE;
+            }
             std::vector<BYTE> csid;
             if (!tt_sid_probe_copy(entry.Sid, csid, &err)) {
                 tt_set_last_error(err);

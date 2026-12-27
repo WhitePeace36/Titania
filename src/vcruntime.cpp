@@ -13,6 +13,7 @@
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
 #include "util/peek_len.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "util/leaf.h"
 #ifdef __x86_64__
@@ -533,13 +534,51 @@ struct MsvcDemangler {
         explicit DepthGuard(int &x) : d(x) { ++d; }
         ~DepthGuard() { --d; }
     };
-    static constexpr size_t MAX_OUT = 65536;
     const char *p;
     unsigned flags;
     int depth = 0;
     bool ok = true;
     std::vector<std::string> names;
     std::vector<std::string> types;
+
+    static bool safe_append(std::string &dst, const char *s, size_t n)
+    {
+        if (!n) return true;
+        size_t need = 0;
+        if (__builtin_add_overflow(dst.size(), n, &need)) return false;
+        if (need > dst.capacity()) {
+            size_t grow = 0, cap = need, probe = 0;
+            if (!__builtin_add_overflow(dst.capacity(), dst.capacity() / 2u, &grow) && grow > need &&
+                !__builtin_add_overflow(grow, (size_t)1u, &probe) && tt::try_alloc_probe(probe)) {
+                cap = grow;
+            } else {
+                if (__builtin_add_overflow(need, (size_t)1u, &probe) || !tt::try_alloc_probe(probe))
+                    return false;
+            }
+            dst.reserve(cap);
+        }
+        dst.append(s, n);
+        return true;
+    }
+    static bool safe_append(std::string &dst, const std::string &s)
+    {
+        return safe_append(dst, s.data(), s.size());
+    }
+    static bool safe_push_part(std::vector<std::string> &v, std::string &&s)
+    {
+        if (v.size() == v.capacity()) {
+            size_t cap = v.capacity() ? v.capacity() * 2u : 8u;
+            size_t bytes = 0;
+            if (cap <= v.size() || !tt::checked_mul(cap, sizeof(std::string), &bytes) || !tt::try_alloc_probe(bytes)) {
+                cap = v.size() + 1u;
+                if (!tt::checked_mul(cap, sizeof(std::string), &bytes) || !tt::try_alloc_probe(bytes))
+                    return false;
+            }
+            v.reserve(cap);
+        }
+        v.push_back(std::move(s));
+        return true;
+    }
 
     std::string fail() { ok = false; return {}; }
     DType fail_t() { ok = false; return {}; }
@@ -796,9 +835,9 @@ struct MsvcDemangler {
             } else {
                 a = sub.parse_datatype().format();
             }
-            if (!sub.ok || args.size() + a.size() > MAX_OUT) return fail();
-            if (!args.empty()) args += ',';
-            args += a;
+            if (!sub.ok) return fail();
+            if (!args.empty() && !safe_append(args, ",", 1)) return fail();
+            if (!safe_append(args, a)) return fail();
         }
         if (*sub.p == '@') { p = sub.p + 1; }
         else if (allow_eof && *sub.p == '\0') { p = sub.p; }
@@ -806,10 +845,14 @@ struct MsvcDemangler {
         if (is_ctor_out) *is_ctor_out = is_ctor;
         if (is_dtor_out) *is_dtor_out = is_dtor;
         if (is_conv_out) *is_conv_out = is_conv;
-        std::string tail = "<" + args + (!args.empty() && args.back() == '>' ? " >" : ">");
+        std::string tail;
+        if (!safe_append(tail, "<", 1) || !safe_append(tail, args) ||
+            !safe_append(tail, (!args.empty() && args.back() == '>') ? " >" : ">",
+                         (!args.empty() && args.back() == '>') ? 2u : 1u))
+            return fail();
         if (is_conv && conv_targs) *conv_targs = tail;
-        std::string r = base + tail;
-        if (r.size() > MAX_OUT) return fail();
+        std::string r;
+        if (!safe_append(r, base) || !safe_append(r, tail)) return fail();
         if (record_name && names.size() < 10) names.push_back(r);
         return r;
     }
@@ -867,17 +910,19 @@ struct MsvcDemangler {
         size_t total = 0;
         while (*p && *p != '@') {
             std::string f = parse_fragment();
-            if (!ok || total + f.size() + 2 > MAX_OUT) return fail();
-            total += f.size() + 2;
-            parts.push_back(std::move(f));
+            size_t add = 0;
+            if (!ok || __builtin_add_overflow(f.size(), (size_t)2u, &add) ||
+                __builtin_add_overflow(total, add, &total) ||
+                !safe_push_part(parts, std::move(f)))
+                return fail();
         }
         if (*p != '@') return fail();
         p++;
         if (first_part && !parts.empty()) *first_part = parts[0];
         std::string r;
         for (size_t i = parts.size(); i-- > 0; ) {
-            if (!r.empty()) r += "::";
-            r += parts[i];
+            if (!r.empty() && !safe_append(r, "::", 2)) return fail();
+            if (!safe_append(r, parts[i])) return fail();
         }
         return r;
     }
@@ -901,12 +946,15 @@ struct MsvcDemangler {
                 if (consumed > 1 && !(consumed == 2 && start[0] == '_') && types.size() < 10)
                     types.push_back(a);
             }
-            if (args.size() + a.size() + 1 > MAX_OUT) return fail();
-            if (!args.empty()) args += ',';
-            args += a;
+            if (!args.empty() && !safe_append(args, ",", 1)) return fail();
+            if (!safe_append(args, a)) return fail();
         }
         if (*p == '@') { p++; }
-        else if (*p == 'Z') { p++; if (!args.empty()) args += ','; args += "..."; }
+        else if (*p == 'Z') {
+            p++;
+            if (!args.empty() && !safe_append(args, ",", 1)) return fail();
+            if (!safe_append(args, "...", 3)) return fail();
+        }
         else return fail();
         return args;
     }
@@ -1018,16 +1066,20 @@ struct MsvcDemangler {
                 while (*p && *p != '@') {
                     const char *s = p;
                     while (*p && *p != '@') p++;
-                    if (p == s || total + (size_t)(p - s) + 2 > MAX_OUT) return fail_t();
-                    parts.emplace_back(s, (size_t)(p - s));
-                    total += parts.back().size() + 2;
+                    size_t slen = (size_t)(p - s), add = 0;
+                    if (slen == 0 || __builtin_add_overflow(slen, (size_t)2u, &add) ||
+                        __builtin_add_overflow(total, add, &total))
+                        return fail_t();
+                    std::string part;
+                    if (!safe_append(part, s, slen) || !safe_push_part(parts, std::move(part)))
+                        return fail_t();
                     if (*p == '@') p++;
                 }
                 if (*p == '\0' && !parts.empty()) {
                     std::string r = " ?? ";
                     for (size_t i = parts.size(); i-- > 0; ) {
-                        r += "::";
-                        r += parts[i];
+                        if (!safe_append(r, "::", 2) || !safe_append(r, parts[i]))
+                            return fail_t();
                     }
                     return { r, "" };
                 }
@@ -1482,14 +1534,14 @@ static std::string undecorate_symbol(const char *mangled, unsigned flags)
         const char *s = (*mangled == '.') ? mangled + 1 : mangled;
         MsvcDemangler d{ s, flags };
         std::string r = d.parse_datatype().format();
-        if (d.ok && *d.p == '\0' && r.size() <= MsvcDemangler::MAX_OUT) return r;
+        if (d.ok && *d.p == '\0') return r;
         return mangled;
     }
     if (mangled[0] == '.') return undecorate_type(mangled);
     if (mangled[0] != '?') return mangled;
     MsvcDemangler d{ mangled, flags };
     std::string r = d.demangle_symbol_inner();
-    if (d.ok && (*d.p == '\0' || (flags & UNDF_NAME_ONLY)) && r.size() <= MsvcDemangler::MAX_OUT) return r;
+    if (d.ok && (*d.p == '\0' || (flags & UNDF_NAME_ONLY))) return r;
     return mangled;
 }
 } // namespace
@@ -1502,7 +1554,7 @@ static CDECL char *tt___unDNameEx(char *buf, const char *mangled, int len, void 
     if (!buf) {
         if (!alloc || !tt_code_callable((const void *)alloc)) return nullptr;
         auto *box = new (std::nothrow) std::string(undecorate_symbol(mangled, flags));
-        if (!box) return nullptr;
+        if (!box || box->size() == SIZE_MAX) { delete box; return nullptr; }
         struct BoxGuard { std::string *p; ~BoxGuard() { delete p; } } guard{ box };
         {
             tt::UnwindUndo undo(box, [](void *p) { delete (std::string *)p; });

@@ -347,8 +347,6 @@ namespace {
 
 constexpr ULONG kTraceDbMagic = 0xABCDAAAAu;
 constexpr ULONG kTraceBlockMagic = 0xABCDCCCCu;
-constexpr ULONG kMaxTraceCount = 65536u;
-constexpr ULONG kMaxTraceBuckets = 1u << 20;
 
 typedef ULONG (WINAPI *RTL_TRACE_HASH_FN)(ULONG count, void **trace);
 
@@ -508,7 +506,7 @@ bool compute_trace_hash_staged(RTL_TRACE_DATABASE_ *db, ULONG count, void **loca
 
 static WINAPI RTL_TRACE_DATABASE_ *tt_RtlTraceDatabaseCreate(ULONG buckets, SIZE_T max_size, ULONG flags, ULONG tag, RTL_TRACE_HASH_FN hash_fn)
 {
-    if (buckets == 0 || buckets > kMaxTraceBuckets) return nullptr;
+    if (buckets == 0) return nullptr;
     size_t bucket_bytes = 0;
     if (__builtin_mul_overflow((size_t)buckets, sizeof(RTL_TRACE_BLOCK_ *), &bucket_bytes)) return nullptr;
     size_t init_bytes = 0;
@@ -587,7 +585,7 @@ static WINAPI BOOLEAN tt_RtlTraceDatabaseAdd(RTL_TRACE_DATABASE_ *db, ULONG coun
     if (!db) return FALSE;
     TraceDbRef ref(db);
     if (!ref) return FALSE;
-    if (count == 0 || count > kMaxTraceCount) return FALSE;
+    if (count == 0) return FALSE;
     size_t trace_bytes = 0;
     if (__builtin_mul_overflow((size_t)count, sizeof(void *), &trace_bytes)) return FALSE;
     if (!trace || !tt_probe_read_range(trace, trace_bytes, &pst)) return FALSE;
@@ -602,7 +600,7 @@ static WINAPI BOOLEAN tt_RtlTraceDatabaseAdd(RTL_TRACE_DATABASE_ *db, ULONG coun
         if (!heap_trace.p) return FALSE;
         local_trace = (void **)heap_trace.p;
     }
-    memcpy(local_trace, trace, trace_bytes);
+    if (!tt_peek_copy(local_trace, trace, trace_bytes)) return FALSE;
     ULONG h = 0;
     if (!compute_trace_hash_staged(db, count, local_trace, trace_bytes, heap_trace.p, &h))
         return FALSE;
@@ -658,7 +656,7 @@ static WINAPI BOOLEAN tt_RtlTraceDatabaseFind(RTL_TRACE_DATABASE_ *db, ULONG cou
     if (!db) return FALSE;
     TraceDbRef ref(db);
     if (!ref) return FALSE;
-    if (count == 0 || count > kMaxTraceCount) return FALSE;
+    if (count == 0) return FALSE;
     size_t trace_bytes = 0;
     if (__builtin_mul_overflow((size_t)count, sizeof(void *), &trace_bytes)) return FALSE;
     if (!trace || !tt_probe_read_range(trace, trace_bytes, &pst)) return FALSE;
@@ -672,7 +670,7 @@ static WINAPI BOOLEAN tt_RtlTraceDatabaseFind(RTL_TRACE_DATABASE_ *db, ULONG cou
         if (!heap_trace.p) return FALSE;
         local_trace = (void **)heap_trace.p;
     }
-    memcpy(local_trace, trace, trace_bytes);
+    if (!tt_peek_copy(local_trace, trace, trace_bytes)) return FALSE;
     ULONG h = 0;
     if (!compute_trace_hash_staged(db, count, local_trace, trace_bytes, heap_trace.p, &h))
         return FALSE;
@@ -789,7 +787,7 @@ static WINAPI BOOLEAN tt_RtlTraceDatabaseValidate(RTL_TRACE_DATABASE_ *db)
         for (RTL_TRACE_BLOCK_ *b = db->Buckets[i]; b; ) {
             RTL_TRACE_BLOCK_ blk{};
             if (!tt_peek_copy(&blk, b, sizeof(blk)) || blk.Magic != kTraceBlockMagic ||
-                !blk.Trace || blk.Size == 0 || blk.Size > kMaxTraceCount) {
+                !blk.Trace || blk.Size == 0) {
                 ok = false;
                 break;
             }

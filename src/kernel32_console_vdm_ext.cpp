@@ -39,8 +39,10 @@
 #include "titania.h"
 #include "util/k32_alloc.h"
 #include "util/ascii.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/code_ptr.h"
+#include "util/try_alloc.h"
 #include "codepage.h"
 
 #include <limits.h>
@@ -52,7 +54,6 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
-#include "util/lru_map.h"
 
 extern int tt_console_kind(HANDLE h);
 extern bool tt_file_apis_oem;
@@ -205,8 +206,19 @@ static bool is_wide_cjk_char(WCHAR ch)
  * Group 1: Console Internals (24 exports)
  * ============================================================================ */
 
-constexpr size_t kMaxConCmdExeEntries = 256;
-constexpr size_t kMaxConEudcEntries   = 256;
+template <class Map>
+static bool map_insert_oom_ok(const Map &m, size_t extra_bytes = 0)
+{
+    size_t need = sizeof(typename Map::value_type) + 64u;
+    if (!tt::checked_add(need, extra_bytes, &need)) return false;
+    if (m.size() + 1u > m.bucket_count()) {
+        size_t nb = m.bucket_count() ? m.bucket_count() * 2u : 16u;
+        size_t bbytes = 0;
+        if (!tt::checked_mul(nb, sizeof(void *), &bbytes) || !tt::checked_add(need, bbytes, &need))
+            return false;
+    }
+    return tt::try_alloc_probe(need);
+}
 
 struct ConsoleExtState {
     DWORD menu_cmd_low  = 0;
@@ -228,8 +240,8 @@ struct ConsoleExtState {
     bool  ime_registered = false;
     HWND  ime_hwnd = nullptr;
     DWORD ime_tid = 0;
-    tt::LruMap<std::u16string, DWORD> exe_num_commands;
-    tt::LruMap<WORD, std::vector<BYTE>> eudc_glyphs;
+    std::unordered_map<std::u16string, DWORD> exe_num_commands;
+    std::unordered_map<WORD, std::vector<BYTE>> eudc_glyphs;
 };
 
 static pthread_mutex_t g_con_ext_state_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -533,10 +545,27 @@ static WINAPI BOOL tt_SetConsoleLocalEUDC(HANDLE hConsoleHandle, WORD wCodePoint
         tt_set_last_error(ERR_NOACCESS_K32);
         return FALSE;
     }
-    std::vector<BYTE> glyph(total_bytes);
-    memcpy(glyph.data(), lpSB, total_bytes);
+    if (!tt::try_alloc_probe(total_bytes)) {
+        tt_set_last_error(ERR_NOT_ENOUGH_MEM_K32);
+        return FALSE;
+    }
+    std::vector<BYTE> glyph;
+    glyph.resize(total_bytes);
+    if (!tt_peek_copy(glyph.data(), lpSB, total_bytes)) {
+        tt_set_last_error(ERR_NOACCESS_K32);
+        return FALSE;
+    }
     tt::ScopedLock lk(g_con_ext_state_lock);
-    g_con_state.eudc_glyphs.put(wCodePoint, std::move(glyph), kMaxConEudcEntries);
+    auto it = g_con_state.eudc_glyphs.find(wCodePoint);
+    if (it != g_con_state.eudc_glyphs.end()) {
+        it->second = std::move(glyph);
+    } else {
+        if (!map_insert_oom_ok(g_con_state.eudc_glyphs)) {
+            tt_set_last_error(ERR_NOT_ENOUGH_MEM_K32);
+            return FALSE;
+        }
+        g_con_state.eudc_glyphs.emplace(wCodePoint, std::move(glyph));
+    }
     return TRUE;
 }
 
@@ -569,7 +598,16 @@ static BOOL set_console_num_commands_impl(DWORD dwNumber, const std::u16string &
     }
     std::u16string key = to_lower_ascii(exe);
     tt::ScopedLock lk(g_con_ext_state_lock);
-    g_con_state.exe_num_commands.put(key, dwNumber, kMaxConCmdExeEntries);
+    auto it = g_con_state.exe_num_commands.find(key);
+    if (it != g_con_state.exe_num_commands.end()) {
+        it->second = dwNumber;
+    } else {
+        if (!map_insert_oom_ok(g_con_state.exe_num_commands)) {
+            tt_set_last_error(ERR_NOT_ENOUGH_MEM_K32);
+            return FALSE;
+        }
+        g_con_state.exe_num_commands.emplace(std::move(key), dwNumber);
+    }
     return TRUE;
 }
 
@@ -666,8 +704,6 @@ static WINAPI BOOL tt_UnregisterConsoleIME(void)
 /* ============================================================================
  * Group 2: VDM / WOW16 / Session Path (12 exports)
  * ============================================================================ */
-
-constexpr size_t kMaxVdmCurDirsBytes = 65536u;
 
 static pthread_mutex_t g_vdm_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::string g_vdm_cur_dirs(1, '\0');
@@ -835,15 +871,23 @@ static WINAPI DWORD tt_GetVDMCurrentDirectories(DWORD cch, char *lpszBuffer)
         }
     }
     std::string snap;
+    DWORD needed = 0;
     {
         tt::ScopedLock lk(g_vdm_lock);
-        snap = g_vdm_cur_dirs;
+        needed = (DWORD)g_vdm_cur_dirs.size();
+        if (cch == 0 || cch < needed) return needed;
+        size_t probe_sz = 0;
+        if (!tt::checked_add(g_vdm_cur_dirs.size(), (size_t)1u, &probe_sz) || !tt::try_alloc_probe(probe_sz)) {
+            tt_set_last_error(ERR_NOT_ENOUGH_MEM_K32);
+            return 0;
+        }
+        snap.reserve(g_vdm_cur_dirs.size());
+        snap.assign(g_vdm_cur_dirs);
     }
-    DWORD needed = (DWORD)snap.size();
-    if (cch == 0 || cch < needed) {
-        return needed;
+    if (needed > 0 && !tt_poke_copy(lpszBuffer, snap.data(), needed)) {
+        tt_set_last_error(ERR_NOACCESS_K32);
+        return 0;
     }
-    if (needed > 0) memcpy(lpszBuffer, snap.data(), needed);
     return needed;
 }
 
@@ -870,10 +914,6 @@ static WINAPI BOOL tt_RegisterWowExec(HANDLE hExec)
 /* 32. SetVDMCurrentDirectories (i386 @8) */
 static WINAPI BOOL tt_SetVDMCurrentDirectories(DWORD cch, const char *lpszBuffer)
 {
-    if (cch > kMaxVdmCurDirsBytes) {
-        tt_set_last_error(ERR_INVALID_PARAM_K32);
-        return FALSE;
-    }
     if (cch > 0) {
         if (!lpszBuffer) {
             tt_set_last_error(ERR_INVALID_PARAM_K32);
@@ -885,8 +925,20 @@ static WINAPI BOOL tt_SetVDMCurrentDirectories(DWORD cch, const char *lpszBuffer
         }
     }
     std::string next;
-    if (cch > 0) next.assign(lpszBuffer, (size_t)cch);
-    else next.assign(1, '\0');
+    if (cch > 0) {
+        size_t probe_sz = 0;
+        if (!tt::checked_add((size_t)cch, (size_t)1u, &probe_sz) || !tt::try_alloc_probe(probe_sz)) {
+            tt_set_last_error(ERR_NOT_ENOUGH_MEM_K32);
+            return FALSE;
+        }
+        next.resize((size_t)cch);
+        if (!tt_peek_copy(&next[0], lpszBuffer, (size_t)cch)) {
+            tt_set_last_error(ERR_NOACCESS_K32);
+            return FALSE;
+        }
+    } else {
+        next.assign(1, '\0');
+    }
     tt::ScopedLock lk(g_vdm_lock);
     g_vdm_cur_dirs = std::move(next);
     return TRUE;
@@ -975,10 +1027,6 @@ static WINAPI BOOL tt_WriteConsoleInputVDMW(HANDLE hConsoleInput, const void *lp
  * Group 3: Base* / Basep* / AppCompat / Elevation / WER / LS-SL Callbacks (35)
  * ============================================================================ */
 
-constexpr size_t kMaxLsCallbacks      = 4096u;
-constexpr size_t kMaxActCtxBlocks     = 4096u;
-constexpr size_t kMaxWerStringEntries = 256u;
-
 struct LsCallbackDesc {
     DWORD magic;
     DWORD flags;
@@ -1002,13 +1050,6 @@ static WINAPI void *tt_AllocLSCallback(void *target, void *tmpl)
         tt_set_last_error(ERR_INVALID_PARAM_K32);
         return nullptr;
     }
-    {
-        tt::ScopedLock lk(g_ls_cb_lock);
-        if (g_ls_callbacks.size() >= kMaxLsCallbacks) {
-            tt_set_last_error(ERR_NOT_ENOUGH_MEM_K32);
-            return nullptr;
-        }
-    }
     LsCallbackDesc *desc = (LsCallbackDesc *)tt_heap_alloc(sizeof(LsCallbackDesc), true);
     if (!desc) {
         tt_set_last_error(ERR_NOT_ENOUGH_MEM_K32);
@@ -1021,8 +1062,8 @@ static WINAPI void *tt_AllocLSCallback(void *target, void *tmpl)
     bool ok = false;
     {
         tt::ScopedLock lk(g_ls_cb_lock);
-        if (g_ls_callbacks.size() < kMaxLsCallbacks) {
-            g_ls_callbacks[desc] = { target, tmpl };
+        if (map_insert_oom_ok(g_ls_callbacks)) {
+            g_ls_callbacks.emplace(desc, LsCallbackRecord{ target, tmpl });
             ok = true;
         }
     }
@@ -1373,8 +1414,8 @@ static WINAPI NTSTATUS tt_BasepAllocateActivationContextActivationBlock(DWORD Fl
     bool inserted = false;
     {
         tt::ScopedLock lk(g_actctx_blk_lock);
-        if (g_actctx_blocks.size() < kMaxActCtxBlocks) {
-            g_actctx_blocks[blk] = h_cur;
+        if (map_insert_oom_ok(g_actctx_blocks)) {
+            g_actctx_blocks.emplace(blk, h_cur);
             inserted = true;
         }
     }
@@ -1743,7 +1784,7 @@ struct WerStringEntry {
 };
 
 static pthread_mutex_t g_wer_str_lock = PTHREAD_MUTEX_INITIALIZER;
-static tt::LruMap<const void *, WerStringEntry> g_wer_strings;
+static std::unordered_map<const void *, WerStringEntry> g_wer_strings;
 
 /* 68. WerpCleanupMessageMapping (i386 @0) */
 static WINAPI void tt_WerpCleanupMessageMapping(void)
@@ -1789,7 +1830,14 @@ static WINAPI HRESULT tt_WerpNotifyLoadStringResourceEx(HMODULE hModule,
     }
 
     tt::ScopedLock lk(g_wer_str_lock);
-    g_wer_strings.put(lpszString, { hModule, std::move(str) }, kMaxWerStringEntries);
+    auto it = g_wer_strings.find(lpszString);
+    if (it != g_wer_strings.end()) {
+        it->second = { hModule, std::move(str) };
+    } else {
+        if (!map_insert_oom_ok(g_wer_strings))
+            return hr_from_win32_k32(ERR_NOT_ENOUGH_MEM_K32);
+        g_wer_strings.emplace(lpszString, WerStringEntry{ hModule, std::move(str) });
+    }
     return S_OK;
 }
 
@@ -1805,11 +1853,11 @@ static WINAPI HRESULT tt_WerpStringLookup(void *pAddress, void *pOutInfo)
     HMODULE found_mod = nullptr;
     {
         tt::ScopedLock lk(g_wer_str_lock);
-        auto *ent = g_wer_strings.find(pAddress);
-        if (!ent) {
+        auto it = g_wer_strings.find(pAddress);
+        if (it == g_wer_strings.end()) {
             return hr_from_win32_k32(ERR_NOT_FOUND_K32);
         }
-        found_mod = ent->h_module;
+        found_mod = it->second.h_module;
     }
     write_guest((HMODULE *)pOutInfo, found_mod);
     return S_OK;

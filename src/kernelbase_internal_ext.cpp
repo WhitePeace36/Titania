@@ -131,8 +131,6 @@ constexpr int KIND_PCW_NOTIFIER_ = 0x5043574E; /* 'PCWN' */
 
 /* Self-relative SD architectural max (2x 64 KiB ACLs + header + SIDs, matching util/sd_tail.h) */
 constexpr size_t MAX_SD_BYTES_KB5        = 0x20100u;
-/* Win11 AppCompatCache / ShimCache fixed-size 512-entry LRU */
-constexpr size_t MAX_APPCOMPAT_CACHE_     = 512u;
 constexpr DWORD  PIPE_ATTR_INTERNAL_EV_   = 0x50455654u; /* 'PEVT': invisible to Win32 attr_type 0..2 */
 
 struct SECURITY_ATTRIBUTES_KB5 {
@@ -1428,7 +1426,6 @@ static WINAPI void tt_RegKrnSetTermsrvRegistryExtensionFlags(DWORD flags)
 static pthread_mutex_t g_ac_mu = PTHREAD_MUTEX_INITIALIZER;
 static std::atomic<bool> g_ac_inited{false};
 static std::unordered_map<std::u16string, ULONG> g_ac_cache;
-static std::deque<std::u16string> g_ac_order;
 static std::unordered_set<void *> g_ac_data_allocs;
 
 static WINAPI BOOL tt_BaseInitAppcompatCacheSupport(void)
@@ -1443,7 +1440,6 @@ static WINAPI BOOL tt_BaseCleanupAppcompatCacheSupport(void *param)
     {
         tt::ScopedLock lk(g_ac_mu);
         g_ac_cache.clear();
-        g_ac_order.clear();
     }
     g_ac_inited.store(false, std::memory_order_release);
     return TRUE;
@@ -1482,8 +1478,6 @@ static BOOL check_appcompat_cache_impl(LPCWSTR app_name, HANDLE file_handle,
         auto it = g_ac_cache.find(key);
         if (it != g_ac_cache.end()) {
             reason = it->second;
-            auto o = std::find(g_ac_order.begin(), g_ac_order.end(), key);   /* LRU: most recent last */
-            if (o != g_ac_order.end()) std::rotate(o, o + 1, g_ac_order.end());
             found = TRUE;
         }
     }
@@ -1530,21 +1524,27 @@ static WINAPI BOOL tt_BaseUpdateAppcompatCache(LPCWSTR app_name, HANDLE file_han
     tt::ScopedLock lk(g_ac_mu);
     if (remove_from_cache) {
         g_ac_cache.erase(key);
-        g_ac_order.erase(std::remove(g_ac_order.begin(), g_ac_order.end(), key), g_ac_order.end());
         return TRUE;
     }
-    if (!g_ac_cache.count(key)) {
-        while (g_ac_cache.size() >= MAX_APPCOMPAT_CACHE_ && !g_ac_order.empty()) {
-            std::u16string oldest = std::move(g_ac_order.front());
-            g_ac_order.pop_front();
-            g_ac_cache.erase(oldest);
-        }
-        g_ac_order.push_back(key);
+    auto it = g_ac_cache.find(key);
+    if (it != g_ac_cache.end()) {
+        it->second = 1u;
     } else {
-        auto o = std::find(g_ac_order.begin(), g_ac_order.end(), key);
-        if (o != g_ac_order.end()) std::rotate(o, o + 1, g_ac_order.end());
+        size_t need = sizeof(std::pair<const std::u16string, ULONG>) + 64u;
+        if (g_ac_cache.size() + 1u > g_ac_cache.bucket_count()) {
+            size_t nb = g_ac_cache.bucket_count() ? g_ac_cache.bucket_count() * 2u : 16u;
+            size_t bbytes = 0;
+            if (!tt::checked_mul(nb, sizeof(void *), &bbytes) || !tt::checked_add(need, bbytes, &need)) {
+                tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_);
+                return FALSE;
+            }
+        }
+        if (!tt::try_alloc_probe(need)) {
+            tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_);
+            return FALSE;
+        }
+        g_ac_cache.emplace(std::move(key), 1u);
     }
-    g_ac_cache[key] = 1u;
     return TRUE;
 }
 
