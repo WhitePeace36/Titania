@@ -18555,3 +18555,23 @@ src/builtin_programs.cpp             ^test_p8r2_fuzz_k32_kbase_1440\b
 src/file_lock.cpp                    ^test_p8r2_fuzz_k32_kbase_1440\b
 tests/seq_fuzz/seq_fuzz_common.h     ^test_p8r2_fuzz_k32_kbase_1440\b
 tests/test_p8r2_fuzz_k32_kbase_1440.c ^test_p8r2_fuzz_k32_kbase_1440\b
+# test_p8r3_fuzz_crt_eh_1440: Phase 8 Pass 2 Suite 3 (CRT / Locale / MBCS / FEnv / IO / EH — 17 target files)
+src/crt_c99.cpp                      ^test_p8r3_fuzz_crt_eh_1440\b
+src/crt_legacy.cpp                   ^test_p8r3_fuzz_crt_eh_1440\b
+src/crt_locale.cpp                   ^test_p8r3_fuzz_crt_eh_1440\b
+src/msvcirt.cpp                      ^test_p8r3_fuzz_crt_eh_1440\b
+src/msvcrt40_20.cpp                  ^test_p8r3_fuzz_crt_eh_1440\b
+src/msvcrt_cxx.cpp                   ^test_p8r3_fuzz_crt_eh_1440\b
+src/msvcrt_eh32.cpp                  ^test_p8r3_fuzz_crt_eh_1440\b
+src/msvcrt_ext.cpp                   ^test_p8r3_fuzz_crt_eh_1440\b
+src/msvcrt_extra.cpp                 ^test_p8r3_fuzz_crt_eh_1440\b
+src/msvcrt_fenv.cpp                  ^test_p8r3_fuzz_crt_eh_1440\b
+src/msvcrt_file.cpp                  ^test_p8r3_fuzz_crt_eh_1440\b
+src/msvcrt_io.cpp                    ^test_p8r3_fuzz_crt_eh_1440\b
+src/msvcrt_math32.cpp                ^test_p8r3_fuzz_crt_eh_1440\b
+src/msvcrt_mbcs.cpp                  ^test_p8r3_fuzz_crt_eh_1440\b
+src/msvcrt_scanf.cpp                 ^test_p8r3_fuzz_crt_eh_1440\b
+src/vcruntime.cpp                    ^test_p8r3_fuzz_crt_eh_1440\b
+src/cxx_eh64.cpp                     ^test_p8r3_fuzz_crt_eh_1440\b
+tests/seq_fuzz/seq_fuzz_common.h     ^test_p8r3_fuzz_crt_eh_1440\b
+tests/test_p8r3_fuzz_crt_eh_1440.c   ^test_p8r3_fuzz_crt_eh_1440\b
