@@ -14,6 +14,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/read_once.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "util/plain_lock.h"
 #include "com.h"
@@ -1157,9 +1158,6 @@ struct ArenaWriter {
     }
 };
 
-constexpr size_t MAX_OBJECT_PAYLOAD = 16u * 1024 * 1024;
-constexpr size_t MAX_WFP_STRING_CHARS = 65536u;
-
 /* ---- Guest pointer probing helpers ---- */
 template <class T>
 DWORD probe_read_struct(const T *p, T &out)
@@ -1182,7 +1180,8 @@ DWORD probe_read_bytes(const UINT8 *p, UINT32 sz, std::vector<uint8_t> &out)
     out.clear();
     if (sz == 0) return 0;
     if (!p) return FWP_E_NULL_POINTER_;
-    if (sz > MAX_OBJECT_PAYLOAD || !tt_mem_readable(p, sz)) return FWP_E_INVALID_PARAMETER_;
+    if (!tt_mem_readable(p, sz)) return FWP_E_INVALID_PARAMETER_;
+    if (!tt::try_alloc_probe(sz)) return 8 /* ERROR_NOT_ENOUGH_MEMORY */;
     out.assign(p, p + sz);
     return 0;
 }
@@ -1191,10 +1190,18 @@ bool probe_read_wstr(const WCHAR *p, std::u16string &out, DWORD &err)
 {
     out.clear();
     if (!p) { err = FWP_E_NULL_POINTER_; return false; }
-    if (!tt_read_guest_wstr(p, out, MAX_WFP_STRING_CHARS)) {
+    size_t len = 0;
+    if (!tt_safe_cwcsnlen(p, SIZE_MAX / sizeof(WCHAR), &len)) {
         err = FWP_E_INVALID_PARAMETER_;
         return false;
     }
+    size_t bytes = 0;
+    if (!tt::checked_mul(len, sizeof(WCHAR), &bytes) || (bytes && !tt::try_alloc_probe(bytes))) {
+        err = 8 /* ERROR_NOT_ENOUGH_MEMORY */;
+        return false;
+    }
+    out.resize(len);
+    if (bytes) memcpy(out.data(), p, bytes);
     return true;
 }
 
@@ -1280,7 +1287,7 @@ DWORD read_sd_in(const void *p, SecurityDescRec &out)
     if (rel.Control & SE_SELF_RELATIVE_) {
         const uint8_t *base = (const uint8_t *)p;
         auto rel_ptr = [&](UINT32 off) -> const uint8_t * {
-            if (off < sizeof(SD_RELATIVE_W) || (off & 3u) != 0 || off > MAX_OBJECT_PAYLOAD) return nullptr;
+            if (off < sizeof(SD_RELATIVE_W) || (off & 3u) != 0) return nullptr;
             if ((uintptr_t)base > UINTPTR_MAX - off) return nullptr;
             return base + off;
         };
@@ -2468,25 +2475,28 @@ DWORD copy_ipsec_proposals_in(UINT32 count, const IPSEC_PROPOSAL0_W *src, std::v
     out.clear();
     if (count == 0) return 0;
     if (!src) return FWP_E_NULL_POINTER_;
-    if (count > 256) return FWP_E_INVALID_PARAMETER_;
-    size_t arr_bytes = 0;
+    size_t arr_bytes = 0, rbytes = 0;
     if (__builtin_mul_overflow((size_t)count, sizeof(IPSEC_PROPOSAL0_W), &arr_bytes)) return FWP_E_INVALID_PARAMETER_;
     if (!tt_mem_readable(src, arr_bytes)) return FWP_E_INVALID_PARAMETER_;
+    if (__builtin_mul_overflow((size_t)count, sizeof(IpsecProposalRec), &rbytes) || !tt::try_alloc_probe(rbytes))
+        return 8 /* ERROR_NOT_ENOUGH_MEMORY */;
     out.reserve(count);
     for (UINT32 i = 0; i < count; i++) {
         IPSEC_PROPOSAL0_W p = {};
         memcpy(&p, src + i, sizeof p);
         if (p.pfsGroup >= IPSEC_PFS_MAX_) return FWP_E_INVALID_PARAMETER_;
         if (p.numSaTransforms > 0 && !p.saTransforms) return FWP_E_NULL_POINTER_;
-        if (p.numSaTransforms > 16) return FWP_E_INVALID_PARAMETER_;
         IpsecProposalRec pr;
         pr.lifetime = p.lifetime;
         pr.pfs_group = p.pfsGroup;
         if (p.numSaTransforms > 0) {
-            size_t tbytes = 0;
+            size_t tbytes = 0, trbytes = 0;
             if (__builtin_mul_overflow((size_t)p.numSaTransforms, sizeof(IPSEC_SA_TRANSFORM0_W), &tbytes))
                 return FWP_E_INVALID_PARAMETER_;
             if (!tt_mem_readable(p.saTransforms, tbytes)) return FWP_E_INVALID_PARAMETER_;
+            if (__builtin_mul_overflow((size_t)p.numSaTransforms, sizeof(IpsecTransformRec), &trbytes) ||
+                !tt::try_alloc_probe(trbytes))
+                return 8 /* ERROR_NOT_ENOUGH_MEMORY */;
             pr.transforms.reserve(p.numSaTransforms);
             for (UINT32 j = 0; j < p.numSaTransforms; j++) {
                 IPSEC_SA_TRANSFORM0_W t = {};
@@ -2635,11 +2645,11 @@ DWORD copy_provider_context_in(const FWPM_PROVIDER_CONTEXT0_W *src_ptr, const vo
         IPSEC_KEYING_POLICY0_W kp = {};
         if (DWORD e = probe_read_struct(pc.keyingPolicy, kp)) return e;
         if (kp.numKeyMods > 0 && !kp.keyModKeys) return FWP_E_NULL_POINTER_;
-        if (kp.numKeyMods > 1024) return FWP_E_INVALID_PARAMETER_;
         if (kp.numKeyMods > 0) {
             size_t gbytes = 0;
             if (__builtin_mul_overflow((size_t)kp.numKeyMods, sizeof(GUID), &gbytes)) return FWP_E_INVALID_PARAMETER_;
             if (!tt_mem_readable(kp.keyModKeys, gbytes)) return FWP_E_INVALID_PARAMETER_;
+            if (!tt::try_alloc_probe(gbytes)) return 8 /* ERROR_NOT_ENOUGH_MEMORY */;
             rec.keying_mods.resize(kp.numKeyMods);
             memcpy(rec.keying_mods.data(), kp.keyModKeys, gbytes);
         }
@@ -2650,13 +2660,14 @@ DWORD copy_provider_context_in(const FWPM_PROVIDER_CONTEXT0_W *src_ptr, const vo
         FWPM_CLASSIFY_OPTIONS0_W co = {};
         if (DWORD e = probe_read_struct(pc.classifyOptions, co)) return e;
         if (co.numOptions > 0 && !co.options) return FWP_E_NULL_POINTER_;
-        if (co.numOptions > 1024) return FWP_E_INVALID_PARAMETER_;
-        size_t payload = rec.provider_data.size();
         if (co.numOptions > 0) {
-            size_t obytes = 0;
+            size_t obytes = 0, rbytes = 0;
             if (__builtin_mul_overflow((size_t)co.numOptions, sizeof(FWPM_CLASSIFY_OPTION0_W), &obytes))
                 return FWP_E_INVALID_PARAMETER_;
             if (!tt_mem_readable(co.options, obytes)) return FWP_E_INVALID_PARAMETER_;
+            if (__builtin_mul_overflow((size_t)co.numOptions, sizeof(ClassifyOptionRec), &rbytes) ||
+                !tt::try_alloc_probe(rbytes))
+                return 8 /* ERROR_NOT_ENOUGH_MEMORY */;
             rec.classify_opts.reserve(co.numOptions);
             for (UINT32 i = 0; i < co.numOptions; i++) {
                 FWPM_CLASSIFY_OPTION0_W opt = {};
@@ -2664,8 +2675,6 @@ DWORD copy_provider_context_in(const FWPM_PROVIDER_CONTEXT0_W *src_ptr, const vo
                 ClassifyOptionRec cr;
                 cr.type = opt.type;
                 if (!copy_simple_value_in(opt.value, cr.value, err)) return err;
-                payload += value_payload(cr.value);
-                if (payload > MAX_OBJECT_PAYLOAD) return FWP_E_INVALID_PARAMETER_;
                 rec.classify_opts.push_back(std::move(cr));
             }
         }
@@ -2843,12 +2852,11 @@ DWORD check_sa_bundle(const IPSEC_SA_BUNDLE0_W *src_ptr)
     if (b.ipVersion != FWP_IP_VERSION_V4_ && b.ipVersion != FWP_IP_VERSION_V6_) return FWP_E_INVALID_PARAMETER_;
     if (b.pfsGroup >= IPSEC_PFS_MAX_) return FWP_E_INVALID_PARAMETER_;
     if (b.numSAs > 0 && !b.saList) return FWP_E_NULL_POINTER_;
-    if (b.numSAs > 64) return FWP_E_INVALID_PARAMETER_;
 
     size_t payload = 0;
     auto add_payload = [&](size_t n) -> bool {
         size_t next = 0;
-        if (__builtin_add_overflow(payload, n, &next) || next > MAX_OBJECT_PAYLOAD) return false;
+        if (__builtin_add_overflow(payload, n, &next)) return false;
         payload = next;
         return true;
     };
@@ -2875,8 +2883,9 @@ DWORD check_sa_bundle(const IPSEC_SA_BUNDLE0_W *src_ptr)
         if (DWORD e = name(id.mmTargetName)) return e;
         if (DWORD e = name(id.emTargetName)) return e;
         if (id.numTokens > 0 && !id.tokens) return FWP_E_NULL_POINTER_;
-        if (id.numTokens > 64) return FWP_E_INVALID_PARAMETER_;
-        size_t tbytes = id.numTokens * sizeof(IPSEC_TOKEN0_W);
+        size_t tbytes = 0;
+        if (__builtin_mul_overflow((size_t)id.numTokens, sizeof(IPSEC_TOKEN0_W), &tbytes))
+            return FWP_E_INVALID_PARAMETER_;
         if (tbytes && (!add_payload(tbytes) || !tt_mem_readable(id.tokens, tbytes))) return FWP_E_INVALID_PARAMETER_;
     }
     if (b.keyModuleState) {
@@ -3858,7 +3867,6 @@ static WINAPI DWORD tt_FwpmFilterAdd0(HANDLE engineHandle, const FWPM_FILTER0_W 
     if ((filter->action.type & FWP_ACTION_FLAG_CALLOUT_) && is_zero_guid(filter->action.calloutKey))
         return FWP_E_CALLOUT_NOT_FOUND_;
     if (filter->numFilterConditions > 0 && !filter->filterCondition) return FWP_E_NULL_POINTER_;
-    if (filter->numFilterConditions > 65536) return FWP_E_INVALID_PARAMETER_;
 
     FilterRec rec;
     DWORD serr = 0;
@@ -3904,22 +3912,29 @@ static WINAPI DWORD tt_FwpmFilterAdd0(HANDLE engineHandle, const FWPM_FILTER0_W 
         return FWP_E_INVALID_WEIGHT_;
     }
 
-    /* Deep copy conditions. The total the filter makes the engine hold (its providerData plus every condition
-     * value) has one budget, so a filter cannot pin 65536 x 16 MiB or overflow the size of one marshalled
-     * FWPM_FILTER0 on i386. */
-    size_t payload = rec.provider_data.size();
-    rec.conditions.reserve(filter->numFilterConditions);
-    for (UINT32 i = 0; i < filter->numFilterConditions; i++) {
-        FWPM_FILTER_CONDITION0_W fc{};
-        if (DWORD e = probe_read_struct(&filter->filterCondition[i], fc)) return e;
-        ConditionRec cr;
-        cr.field_key = fc.fieldKey;
-        cr.match_type = fc.matchType;
-        if (cr.match_type >= 13u) return FWP_E_INVALID_PARAMETER_;
-        if (!copy_cond_value_in(fc.conditionValue, cr.value, err)) return err;
-        payload += value_payload(cr.value);
-        if (payload > MAX_OBJECT_PAYLOAD) return FWP_E_INVALID_PARAMETER_;
-        rec.conditions.push_back(std::move(cr));
+    /* Deep copy conditions after probing the full guest array and checking allocation overflow/OOM. */
+    if (filter->numFilterConditions > 0) {
+        size_t cbytes = 0, rbytes = 0;
+        if (__builtin_mul_overflow((size_t)filter->numFilterConditions, sizeof(FWPM_FILTER_CONDITION0_W), &cbytes))
+            return FWP_E_INVALID_PARAMETER_;
+        if (!tt_mem_readable(filter->filterCondition, cbytes)) return FWP_E_INVALID_PARAMETER_;
+        if (__builtin_mul_overflow((size_t)filter->numFilterConditions, sizeof(ConditionRec), &rbytes) ||
+            !tt::try_alloc_probe(rbytes))
+            return 8 /* ERROR_NOT_ENOUGH_MEMORY */;
+        size_t payload = rec.provider_data.size();
+        rec.conditions.reserve(filter->numFilterConditions);
+        for (UINT32 i = 0; i < filter->numFilterConditions; i++) {
+            FWPM_FILTER_CONDITION0_W fc{};
+            if (DWORD e = probe_read_struct(&filter->filterCondition[i], fc)) return e;
+            ConditionRec cr;
+            cr.field_key = fc.fieldKey;
+            cr.match_type = fc.matchType;
+            if (cr.match_type >= 13u) return FWP_E_INVALID_PARAMETER_;
+            if (!copy_cond_value_in(fc.conditionValue, cr.value, err)) return err;
+            if (__builtin_add_overflow(payload, value_payload(cr.value), &payload))
+                return 8 /* ERROR_NOT_ENOUGH_MEMORY */;
+            rec.conditions.push_back(std::move(cr));
+        }
     }
 
     UINT64 assigned;
@@ -4863,7 +4878,6 @@ static WINAPI DWORD tt_FwpmFilterSubscribeChanges0(HANDLE engineHandle, const FW
         if (DWORD e = probe_read_struct(s.enumTemplate, t)) return e;
         if (t.enumType >= 2u) return FWP_E_INVALID_PARAMETER_;
         if (t.numFilterConditions > 0 && !t.filterCondition) return FWP_E_NULL_POINTER_;
-        if (t.numFilterConditions > 65536) return FWP_E_INVALID_PARAMETER_;
         tmpl.has_template = true;
         tmpl.filter_enum_type = t.enumType;
         tmpl.filter_flags = t.flags;
@@ -4890,10 +4904,13 @@ static WINAPI DWORD tt_FwpmFilterSubscribeChanges0(HANDLE engineHandle, const FW
             }
         }
         if (t.numFilterConditions > 0) {
-            size_t cbytes = 0;
+            size_t cbytes = 0, rbytes = 0;
             if (__builtin_mul_overflow((size_t)t.numFilterConditions, sizeof(FWPM_FILTER_CONDITION0_W), &cbytes))
                 return FWP_E_INVALID_PARAMETER_;
             if (!tt_mem_readable(t.filterCondition, cbytes)) return FWP_E_INVALID_PARAMETER_;
+            if (__builtin_mul_overflow((size_t)t.numFilterConditions, sizeof(ConditionRec), &rbytes) ||
+                !tt::try_alloc_probe(rbytes))
+                return 8 /* ERROR_NOT_ENOUGH_MEMORY */;
             size_t payload = 0;
             tmpl.filter_conditions.reserve(t.numFilterConditions);
             for (UINT32 i = 0; i < t.numFilterConditions; i++) {
@@ -4905,8 +4922,8 @@ static WINAPI DWORD tt_FwpmFilterSubscribeChanges0(HANDLE engineHandle, const FW
                 cr.match_type = fc.matchType;
                 DWORD err = 0;
                 if (!copy_cond_value_in(fc.conditionValue, cr.value, err)) return err;
-                payload += value_payload(cr.value);
-                if (payload > MAX_OBJECT_PAYLOAD) return FWP_E_INVALID_PARAMETER_;
+                if (__builtin_add_overflow(payload, value_payload(cr.value), &payload))
+                    return 8 /* ERROR_NOT_ENOUGH_MEMORY */;
                 tmpl.filter_conditions.push_back(std::move(cr));
             }
         }
@@ -5019,7 +5036,6 @@ static WINAPI DWORD tt_FwpmNetEventCreateEnumHandle0(HANDLE engineHandle, const 
         FWPM_NET_EVENT_ENUM_TEMPLATE0_W t = {};
         if (DWORD e = probe_read_struct(tmpl, t)) return e;
         if (t.numFilterConditions > 0 && !t.filterCondition) return FWP_E_NULL_POINTER_;
-        if (t.numFilterConditions > 65536) return FWP_E_INVALID_PARAMETER_;
         if (t.numFilterConditions > 0) {
             size_t cbytes = 0;
             if (__builtin_mul_overflow((size_t)t.numFilterConditions, sizeof(FWPM_FILTER_CONDITION0_W), &cbytes))
@@ -5067,7 +5083,6 @@ static WINAPI DWORD tt_FwpmIPsecTunnelAdd0(HANDLE engineHandle, UINT32 flags,
     if (flags & ~(FWPM_TUNNEL_FLAG_POINT_TO_POINT_ | FWPM_TUNNEL_FLAG_ENABLE_VIRTUAL_IF_TUNNELING_ | FWPM_TUNNEL_FLAG_RESERVED0_))
         return FWP_E_INVALID_FLAGS_;
     if (numFilterConditions > 0 && !filterConditions) return FWP_E_NULL_POINTER_;
-    if (numFilterConditions > 65536) return FWP_E_INVALID_PARAMETER_;
 
     ProviderContextRec tunnel_pc;
     if (DWORD err = copy_provider_context_in(tunnelPolicy, sd, tunnel_pc)) return err;
@@ -5099,8 +5114,8 @@ static WINAPI DWORD tt_FwpmIPsecTunnelAdd0(HANDLE engineHandle, UINT32 flags,
             ValueRec value;
             DWORD err = 0;
             if (!copy_cond_value_in(fc.conditionValue, value, err)) return err;
-            payload += value_payload(value);
-            if (payload > MAX_OBJECT_PAYLOAD) return FWP_E_INVALID_PARAMETER_;
+            if (__builtin_add_overflow(payload, value_payload(value), &payload))
+                return 8 /* ERROR_NOT_ENOUGH_MEMORY */;
         }
     }
 

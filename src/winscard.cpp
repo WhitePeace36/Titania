@@ -90,7 +90,6 @@ constexpr DWORD SCARD_STATE_EMPTY_   = 0x00000010u;
 constexpr DWORD SCARD_ABSENT_        = 1;
 constexpr DWORD SCARD_READER_TYPE_USB_ = 0x20;
 constexpr DWORD MAX_ATR_LEN_         = 36;
-constexpr DWORD MAX_CACHE_BYTES_     = 16u * 1024u * 1024u;
 
 struct SCARD_IO_REQUEST_ {
     DWORD dwProtocol;
@@ -547,10 +546,10 @@ static LONG list_cards_impl(SCARDCONTEXT_ hContext, LPCBYTE_ pbAtr, const GUID *
     std::vector<GUID> ifaces;
     if (cguidInterfaceCount > 0) {
         size_t bytes = 0;
-        if (cguidInterfaceCount > 4096u ||
-            __builtin_mul_overflow((size_t)cguidInterfaceCount, sizeof(GUID), &bytes) ||
+        if (__builtin_mul_overflow((size_t)cguidInterfaceCount, sizeof(GUID), &bytes) ||
             !tt_mem_readable(rgguidInterfaces, bytes))
             return SCARD_E_INVALID_PARAMETER_;
+        if (!tt::try_alloc_probe(bytes)) return SCARD_E_NO_MEMORY_;
         ifaces.resize(cguidInterfaceCount);
         if (!tt_peek_copy(ifaces.data(), rgguidInterfaces, bytes))
             return SCARD_E_INVALID_PARAMETER_;
@@ -584,13 +583,13 @@ static LONG introduce_card_type_impl(SCARDCONTEXT_ hContext, const std::string &
     if (name.empty() || cbAtrLen > MAX_ATR_LEN_) return SCARD_E_INVALID_PARAMETER_;
     if (pguidPrimaryProvider && !tt_mem_readable(pguidPrimaryProvider, sizeof(GUID)))
         return SCARD_E_INVALID_PARAMETER_;
-    constexpr DWORD kMaxInterfaces = 1024u;
     if (dwInterfaceCount > 0) {
-        if (dwInterfaceCount > kMaxInterfaces || !rgguidInterfaces) return SCARD_E_INVALID_PARAMETER_;
+        if (!rgguidInterfaces) return SCARD_E_INVALID_PARAMETER_;
         size_t bytes = 0;
         if (__builtin_mul_overflow((size_t)dwInterfaceCount, sizeof(GUID), &bytes) ||
             !tt_mem_readable(rgguidInterfaces, bytes))
             return SCARD_E_INVALID_PARAMETER_;
+        if (!tt::try_alloc_probe(bytes)) return SCARD_E_NO_MEMORY_;
     }
     if (cbAtrLen > 0) {
         if (!pbAtr || !tt_mem_readable(pbAtr, cbAtrLen)) return SCARD_E_INVALID_PARAMETER_;
@@ -934,13 +933,17 @@ static LONG write_cache_impl(SCARDCONTEXT_ hContext, const GUID *cardId, DWORD f
                              const std::string &lookupName, const BYTE *data, DWORD dataLen)
 {
     if (!cardId || !tt_mem_readable(cardId, sizeof(GUID))) return SCARD_E_INVALID_PARAMETER_;
-    if (lookupName.empty() || dataLen > MAX_CACHE_BYTES_) return SCARD_E_INVALID_PARAMETER_;
+    if (lookupName.empty()) return SCARD_E_INVALID_PARAMETER_;
     if (dataLen > 0 && (!data || !tt_mem_readable(data, dataLen))) return SCARD_E_INVALID_PARAMETER_;
 
     CacheKey key { *cardId, lookupName };
     CacheEntry entry;
     entry.freshness = freshness;
-    if (dataLen > 0) entry.data.assign(data, data + dataLen);
+    if (dataLen > 0) {
+        if (!tt::try_alloc_probe(dataLen)) return SCARD_E_NO_MEMORY_;
+        entry.data.resize(dataLen);
+        if (!tt_peek_copy(entry.data.data(), data, dataLen)) return SCARD_E_INVALID_PARAMETER_;
+    }
 
     pthread_mutex_lock(&g_scard_lock);
     if (!context_valid_locked(hContext, false)) {
@@ -2357,13 +2360,15 @@ static LONG WINAPI tt_SCardGetAttrib(SCARDHANDLE_ hCard, DWORD dwAttrId, BYTE *p
 static LONG WINAPI tt_SCardSetAttrib(SCARDHANDLE_ hCard, DWORD dwAttrId, LPCBYTE_ pbAttr, DWORD cbAttrLen)
 {
     std::vector<BYTE> v;
-    bool attr_ok = (cbAttrLen <= 65536);
-    if (attr_ok && cbAttrLen > 0) {
+    LONG attr_err = SCARD_S_SUCCESS_;
+    if (cbAttrLen > 0) {
         if (!pbAttr || !tt_mem_readable(pbAttr, cbAttrLen)) {
-            attr_ok = false;
+            attr_err = SCARD_E_INVALID_PARAMETER_;
+        } else if (!tt::try_alloc_probe(cbAttrLen)) {
+            attr_err = SCARD_E_NO_MEMORY_;
         } else {
             v.resize(cbAttrLen);
-            if (!tt_peek_copy(v.data(), pbAttr, cbAttrLen)) attr_ok = false;
+            if (!tt_peek_copy(v.data(), pbAttr, cbAttrLen)) attr_err = SCARD_E_INVALID_PARAMETER_;
         }
     }
     pthread_mutex_lock(&g_scard_lock);
@@ -2372,9 +2377,9 @@ static LONG WINAPI tt_SCardSetAttrib(SCARDHANDLE_ hCard, DWORD dwAttrId, LPCBYTE
         pthread_mutex_unlock(&g_scard_lock);
         return ERROR_INVALID_HANDLE;
     }
-    if (!attr_ok) {
+    if (attr_err != SCARD_S_SUCCESS_) {
         pthread_mutex_unlock(&g_scard_lock);
-        return SCARD_E_INVALID_PARAMETER_;
+        return attr_err;
     }
     it->second->attribs[dwAttrId] = std::move(v);
     pthread_mutex_unlock(&g_scard_lock);

@@ -16,6 +16,7 @@
 #include "util/host_clock.h"
 #include "util/str_conv.h"
 #include "util/time64.h"
+#include "util/try_alloc.h"
 #include "netapi32_internal.h"
 #include <algorithm>
 #include <cctype>
@@ -2222,7 +2223,7 @@ static WINAPI DWORD tt_DsMergeForestTrustInformationW(LPCWSTR domain_name,
     ULONG ncount = new_hdr.RecordCount;
     ULONG ocount = old_fti ? old_hdr.RecordCount : 0;
     size_t total = 0;
-    if (!tt::checked_add((size_t)ncount, (size_t)ocount, &total) || total > 65536)
+    if (!tt::checked_add((size_t)ncount, (size_t)ocount, &total))
         return ERROR_INVALID_PARAMETER;
     std::vector<LSA_FOREST_TRUST_RECORD_ *> new_ptrs, old_ptrs;
     if (ncount > 0) {
@@ -2230,6 +2231,7 @@ static WINAPI DWORD tt_DsMergeForestTrustInformationW(LPCWSTR domain_name,
         if (!new_hdr.Entries || !tt::checked_mul((size_t)ncount, sizeof(LSA_FOREST_TRUST_RECORD_ *), &b) ||
             !tt_mem_readable(new_hdr.Entries, b))
             return new_hdr.Entries ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER;
+        if (!tt::try_alloc_probe(b)) return ERROR_NOT_ENOUGH_MEMORY;
         new_ptrs.resize(ncount);
         memcpy(new_ptrs.data(), new_hdr.Entries, b);
     }
@@ -2238,6 +2240,7 @@ static WINAPI DWORD tt_DsMergeForestTrustInformationW(LPCWSTR domain_name,
         if (!old_hdr.Entries || !tt::checked_mul((size_t)ocount, sizeof(LSA_FOREST_TRUST_RECORD_ *), &b) ||
             !tt_mem_readable(old_hdr.Entries, b))
             return old_hdr.Entries ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER;
+        if (!tt::try_alloc_probe(b)) return ERROR_NOT_ENOUGH_MEMORY;
         old_ptrs.resize(ocount);
         memcpy(old_ptrs.data(), old_hdr.Entries, b);
     }
@@ -2252,11 +2255,10 @@ static WINAPI DWORD tt_DsMergeForestTrustInformationW(LPCWSTR domain_name,
         std::u16string netbios_name;
         std::vector<BYTE> bin_data;
     };
-    constexpr size_t MAX_FTI_TOTAL_BYTES = 16u * 1024u * 1024u;
     size_t total_payload = 0;
     auto charge_payload = [&](size_t bytes) -> bool {
         size_t next = 0;
-        if (!tt::checked_add(total_payload, bytes, &next) || next > MAX_FTI_TOTAL_BYTES)
+        if (!tt::checked_add(total_payload, bytes, &next))
             return false;
         total_payload = next;
         return true;
@@ -2305,9 +2307,9 @@ static WINAPI DWORD tt_DsMergeForestTrustInformationW(LPCWSTR domain_name,
             } else {
                 const auto &bd = rec.ForestTrustData.Data;
                 if (bd.Length > 0) {
-                    if (bd.Length > 1024u * 1024u || !bd.Buffer) return ERROR_INVALID_PARAMETER;
+                    if (!bd.Buffer) return ERROR_INVALID_PARAMETER;
                     if (!tt_mem_readable(bd.Buffer, bd.Length)) return ERROR_NOACCESS;
-                    if (!charge_payload(bd.Length)) return ERROR_NOT_ENOUGH_MEMORY;
+                    if (!charge_payload(bd.Length) || !tt::try_alloc_probe(bd.Length)) return ERROR_NOT_ENOUGH_MEMORY;
                     c.bin_data.assign(bd.Buffer, bd.Buffer + bd.Length);
                 }
             }

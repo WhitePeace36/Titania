@@ -234,18 +234,18 @@ static void test_h12n9_cm_prop_cap(HMODULE hcm)
     GUID cls = { 0x87654321, 0x3333, 0x4444, { 9, 8, 7, 6, 5, 4, 3, 2 } };
     const WCHAR *iface = L"\\\\?\\ROOT#H12N9#0000#{87654321-3333-4444-0908-070605040302}";
 
-    const ULONG big_sz = 2u * 1024u * 1024u; /* 2 MiB > 1 MiB cap */
+    const ULONG big_sz = 2u * 1024u * 1024u; /* 2 MiB (no artificial 1 MiB cap, H20-S5-34) */
     BYTE *big = (BYTE *)VirtualAlloc(NULL, big_sz, MEM_COMMIT | MEM_RESERVE, PAGE_READONLY);
     CHECK(big != NULL, "VirtualAlloc 2 MiB failed");
     if (big) {
         cr = pSetDn(dn, &key, 0x1003 /* DEVPROP_TYPE_BINARY */, big, big_sz, 0);
-        CHECK(cr == T_CR_INVALID_DATA, "CM_Set_DevNode_PropertyW 2MiB cr=%lu (want CR_INVALID_DATA=31)", (unsigned long)cr);
+        CHECK(cr == T_CR_SUCCESS, "CM_Set_DevNode_PropertyW 2MiB cr=%lu (want CR_SUCCESS=0)", (unsigned long)cr);
 
         cr = pSetCls(&cls, &key, 0x1003, big, big_sz, 0);
-        CHECK(cr == T_CR_INVALID_DATA, "CM_Set_Class_PropertyW 2MiB cr=%lu (want CR_INVALID_DATA=31)", (unsigned long)cr);
+        CHECK(cr == T_CR_SUCCESS, "CM_Set_Class_PropertyW 2MiB cr=%lu (want CR_SUCCESS=0)", (unsigned long)cr);
 
         cr = pSetIf(iface, &key, 0x1003, big, big_sz, 0);
-        CHECK(cr == T_CR_INVALID_DATA, "CM_Set_Device_Interface_PropertyW 2MiB cr=%lu (want CR_INVALID_DATA=31)", (unsigned long)cr);
+        CHECK(cr == T_CR_SUCCESS, "CM_Set_Device_Interface_PropertyW 2MiB cr=%lu (want CR_SUCCESS=0)", (unsigned long)cr);
 
         VirtualFree(big, 0, MEM_RELEASE);
     }
@@ -309,18 +309,24 @@ static void test_h12n7_netapi_caps_and_offlock(void)
     rc = NetLocalGroupAdd(NULL, 0, (LPBYTE)&lgi, NULL);
     CHECK(rc == NERR_Success, "NetLocalGroupAdd rc=%lu", (unsigned long)rc);
 
-    /* Cap test: 65537 valid entries must be rejected with ERROR_INVALID_PARAMETER (not accepted / OOM) */
+    /* Large-count test: 65537 valid entries accepted without artificial cap (H20-S5-37);
+     * duplicate SIDs in AddMembers hit ERROR_MEMBER_IN_ALIAS (1378) and absent SIDs in DelMembers hit ERROR_MEMBER_NOT_IN_ALIAS (1377). */
     const DWORD over = 65537u;
     GROUP_USERS_INFO_0 *garr = (GROUP_USERS_INFO_0 *)VirtualAlloc(NULL, over * sizeof(*garr), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     CHECK(garr != NULL, "VirtualAlloc garr failed");
     if (garr) {
         for (DWORD i = 0; i < over; i++) garr[i].grui0_name = (LPWSTR)gname;
         rc = NetUserSetGroups(NULL, uname, 0, (LPBYTE)garr, over);
-        CHECK(rc == ERROR_INVALID_PARAMETER, "NetUserSetGroups(65537) rc=%lu (want ERROR_INVALID_PARAMETER=87)", (unsigned long)rc);
+        CHECK(rc == NERR_Success, "NetUserSetGroups(65537) rc=%lu (want NERR_Success=0)", (unsigned long)rc);
 
         for (DWORD i = 0; i < over; i++) garr[i].grui0_name = (LPWSTR)uname;
         rc = NetGroupSetUsers(NULL, gname, 0, (LPBYTE)garr, over);
-        CHECK(rc == ERROR_INVALID_PARAMETER, "NetGroupSetUsers(65537) rc=%lu (want ERROR_INVALID_PARAMETER=87)", (unsigned long)rc);
+        CHECK(rc == NERR_Success, "NetGroupSetUsers(65537) rc=%lu (want NERR_Success=0)", (unsigned long)rc);
+
+        /* Overflow / unmapped count must still reject cleanly */
+        rc = NetUserSetGroups(NULL, uname, 0, (LPBYTE)garr, 0x40000001u);
+        CHECK(rc == ERROR_INVALID_PARAMETER || rc == ERROR_NOACCESS,
+              "NetUserSetGroups(overflow) rc=%lu", (unsigned long)rc);
 
         VirtualFree(garr, 0, MEM_RELEASE);
     }
@@ -335,11 +341,11 @@ static void test_h12n7_netapi_caps_and_offlock(void)
     if (marr) {
         for (DWORD i = 0; i < over; i++) marr[i].lgrmi0_sid = (PSID)sid_bytes;
         rc = NetLocalGroupSetMembers(NULL, lgname, 0, (LPBYTE)marr, over);
-        CHECK(rc == ERROR_INVALID_PARAMETER, "NetLocalGroupSetMembers(65537) rc=%lu (want ERROR_INVALID_PARAMETER=87)", (unsigned long)rc);
+        CHECK(rc == NERR_Success, "NetLocalGroupSetMembers(65537) rc=%lu (want NERR_Success=0)", (unsigned long)rc);
         rc = NetLocalGroupAddMembers(NULL, lgname, 0, (LPBYTE)marr, over);
-        CHECK(rc == ERROR_INVALID_PARAMETER, "NetLocalGroupAddMembers(65537) rc=%lu (want ERROR_INVALID_PARAMETER=87)", (unsigned long)rc);
+        CHECK(rc == ERROR_MEMBER_IN_ALIAS, "NetLocalGroupAddMembers(65537 dup) rc=%lu (want ERROR_MEMBER_IN_ALIAS=1378)", (unsigned long)rc);
         rc = NetLocalGroupDelMembers(NULL, lgname, 0, (LPBYTE)marr, over);
-        CHECK(rc == ERROR_INVALID_PARAMETER, "NetLocalGroupDelMembers(65537) rc=%lu (want ERROR_INVALID_PARAMETER=87)", (unsigned long)rc);
+        CHECK(rc == NERR_Success, "NetLocalGroupDelMembers(65537) rc=%lu (want NERR_Success=0)", (unsigned long)rc);
         VirtualFree(marr, 0, MEM_RELEASE);
     }
 
@@ -654,7 +660,7 @@ static void test_h12n15_ds_merge_fti(void)
     CHECK(pMerge != NULL, "DsMergeForestTrustInformationW export missing");
     if (!pMerge) return;
 
-    /* 15a: 20 binary records x 1 MiB = 20 MiB > 16 MiB cumulative payload cap must fail with ERROR_NOT_ENOUGH_MEMORY */
+    /* 15a: 20 binary records x 1 MiB = 20 MiB succeeds without artificial 16 MiB cap (H20-S5-37) */
     const ULONG blob_sz = 1024u * 1024u;
     const ULONG nrecs = 20u;
     BYTE *blob = (BYTE *)VirtualAlloc(NULL, blob_sz + nrecs, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
@@ -673,9 +679,9 @@ static void test_h12n15_ds_merge_fti(void)
         T_LSA_FT_INFO fti = { nrecs, ptrs };
         T_LSA_FT_INFO *merged = NULL;
         DWORD rc = pMerge(L"corp.example", &fti, NULL, &merged);
-        CHECK(rc == ERROR_NOT_ENOUGH_MEMORY && merged == NULL,
-              "15a DsMergeForestTrustInformationW(20MiB) rc=%lu merged=%p (want ERROR_NOT_ENOUGH_MEMORY=8)",
-              (unsigned long)rc, (void *)merged);
+        CHECK(rc == NERR_Success && merged != NULL && merged->RecordCount == nrecs,
+              "15a DsMergeForestTrustInformationW(20MiB) rc=%lu merged=%p cnt=%lu",
+              (unsigned long)rc, (void *)merged, merged ? (unsigned long)merged->RecordCount : 0ul);
         if (merged) NetApiBufferFree(merged);
         VirtualFree(blob, 0, MEM_RELEASE);
     }

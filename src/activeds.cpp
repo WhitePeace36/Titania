@@ -940,11 +940,12 @@ static WINAPI HRESULT tt_ConvertSecDescriptorToVariant(const WCHAR *server, void
     (void)server; (void)creds; (void)flags;
     if (!out_var || !tt_mem_writable(out_var, sizeof(*out_var))) return E_ADS_BAD_PARAMETER;
     memset(out_var, 0, sizeof(*out_var));
-    if (!sd || sd_len < 20 || sd_len > 65536 || !tt_mem_readable(sd, sd_len)) return E_ADS_BAD_PARAMETER;
-    std::vector<BYTE> copy(sd, sd + sd_len);
+    if (!sd || sd_len < 20 || !tt_mem_readable(sd, sd_len)) return E_ADS_BAD_PARAMETER;
+    tt::TryBuf copy;
+    if (!copy.append(sd, sd_len)) return E_OUTOFMEMORY;
     auto *obj = new (std::nothrow) tt_activeds::ADsSecurityDescriptorObj();
     if (!obj) return E_OUTOFMEMORY;
-    if (!obj->init_from_sd(copy.data(), (DWORD)copy.size())) {
+    if (!obj->init_from_sd((const BYTE *)copy.data(), (DWORD)copy.size())) {
         obj->Release();
         return E_ADS_BAD_PARAMETER;
     }

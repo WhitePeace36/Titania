@@ -33,6 +33,7 @@
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/sized_read.h"
+#include "util/try_alloc.h"
 #include "util/io_threads.h"
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include <algorithm>
@@ -165,9 +166,7 @@ constexpr ULONG CM_REGISTER_DEVICE_DRIVER_BITS  = 0x00000003;
 constexpr ULONG MAX_CONFIG_VALUE                = 9999;
 constexpr ULONG MAX_PROFILE_LEN                 = 80;
 constexpr ULONG MAX_PATH_                       = 260;
-constexpr ULONG MAX_RESDES_LEN                  = 16u << 20;
 constexpr ULONG MAX_CM_STR_LEN                  = 4096;
-constexpr ULONG MAX_CM_PROP_BUF_SIZE            = 1024u * 1024u;
 constexpr WORD  CONFIGMG_VERSION_               = 0x0400;
 
 #define CM_LOCAL_ONLY(m) do { if (m) return CR_ACCESS_DENIED; } while (0)
@@ -944,8 +943,9 @@ static WINAPI CONFIGRET tt_CM_Add_Res_Des_Ex(RES_DES *prdResDes, LOG_CONF lcLogC
     if (prdResDes && !tt_mem_writable(prdResDes, sizeof(*prdResDes))) return CR_INVALID_POINTER;
     if (ulFlags) return CR_INVALID_FLAG;
     if (ResourceID == ResType_None) return CR_INVALID_RESOURCEID;
-    if (ResourceLen == 0 || ResourceLen > MAX_RESDES_LEN) return CR_INVALID_DATA;
+    if (ResourceLen == 0) return CR_INVALID_DATA;
     if (!ResourceData || !tt_mem_readable(ResourceData, ResourceLen)) return CR_INVALID_POINTER;
+    if (!tt::try_alloc_probe(ResourceLen)) return CR_OUT_OF_MEMORY;
 
     std::vector<BYTE> data(ResourceLen);
     memcpy(data.data(), ResourceData, ResourceLen);
@@ -980,8 +980,9 @@ static WINAPI CONFIGRET tt_CM_Modify_Res_Des_Ex(RES_DES *prdResDes, RES_DES rdRe
     if (!prdResDes || !tt_mem_writable(prdResDes, sizeof(*prdResDes))) return CR_INVALID_POINTER;
     if (ulFlags) return CR_INVALID_FLAG;
     if (ResourceID == ResType_None) return CR_INVALID_RESOURCEID;
-    if (ResourceLen == 0 || ResourceLen > MAX_RESDES_LEN) return CR_INVALID_DATA;
+    if (ResourceLen == 0) return CR_INVALID_DATA;
     if (!ResourceData || !tt_mem_readable(ResourceData, ResourceLen)) return CR_INVALID_POINTER;
+    if (!tt::try_alloc_probe(ResourceLen)) return CR_OUT_OF_MEMORY;
 
     std::vector<BYTE> data(ResourceLen);
     memcpy(data.data(), ResourceData, ResourceLen);
@@ -1231,7 +1232,7 @@ static WINAPI CONFIGRET tt_CM_Detect_Resource_Conflict_Ex(DEVINST dnDevInst, RES
         return CR_INVALID_POINTER;
     if (ulFlags) return CR_INVALID_FLAG;
     if (ResourceID == ResType_None) return CR_INVALID_RESOURCEID;
-    if (ResourceLen == 0 || ResourceLen > MAX_RESDES_LEN) return CR_INVALID_DATA;
+    if (ResourceLen == 0) return CR_INVALID_DATA;
     if (!ResourceData || !tt_mem_readable(ResourceData, ResourceLen)) return CR_INVALID_POINTER;
     if (!validate_devinst(dnDevInst)) return CR_INVALID_DEVNODE;
 
@@ -1257,7 +1258,7 @@ static WINAPI CONFIGRET tt_CM_Query_Resource_Conflict_List(CONFLICT_LIST *pclCon
         return CR_INVALID_POINTER;
     if (ulFlags) return CR_INVALID_FLAG;
     if (ResourceID == ResType_None) return CR_INVALID_RESOURCEID;
-    if (ResourceLen == 0 || ResourceLen > MAX_RESDES_LEN) return CR_INVALID_DATA;
+    if (ResourceLen == 0) return CR_INVALID_DATA;
     if (!ResourceData || !tt_mem_readable(ResourceData, ResourceLen)) return CR_INVALID_POINTER;
     if (!validate_devinst(dnDevInst)) return CR_INVALID_DEVNODE;
 
@@ -2156,8 +2157,14 @@ static std::u16string devinst_to_id_u16(DEVINST dn)
 }
 
 static void set_custom_prop_locked(DWORD obj_type, const std::u16string &id_low, const DEVPROPKEY_ &key,
-                                   DWORD store, const std::u16string &locale, DWORD type, const BYTE *buf, ULONG sz)
+                                   DWORD store, const std::u16string &locale, DWORD type, const BYTE *buf, ULONG sz,
+                                   std::vector<BYTE> *take = nullptr)
 {
+    auto assign_data = [&](std::vector<BYTE> &dst) {
+        if (take) dst = std::move(*take);
+        else if (sz && buf) dst.assign(buf, buf + sz);
+        else dst.clear();
+    };
     CustomPropKey_ map_key{ obj_type, id_low };
     auto mit = g_custom_obj_props.find(map_key);
     if (mit != g_custom_obj_props.end()) {
@@ -2173,7 +2180,7 @@ static void set_custom_prop_locked(DWORD obj_type, const std::u16string &id_low,
                     return;
                 }
                 it->type = type;
-                it->data.assign(buf, buf + sz);
+                assign_data(it->data);
                 g_custom_obj_props_lru.splice(g_custom_obj_props_lru.end(), g_custom_obj_props_lru, mit->second.second);
                 return;
             }
@@ -2185,7 +2192,7 @@ static void set_custom_prop_locked(DWORD obj_type, const std::u16string &id_low,
         sp.store = store;
         sp.locale = locale;
         sp.type = type;
-        if (sz && buf) sp.data.assign(buf, buf + sz);
+        assign_data(sp.data);
         vec.push_back(std::move(sp));
         g_custom_obj_props_lru.splice(g_custom_obj_props_lru.end(), g_custom_obj_props_lru, mit->second.second);
         return;
@@ -2201,7 +2208,7 @@ static void set_custom_prop_locked(DWORD obj_type, const std::u16string &id_low,
     sp.store = store;
     sp.locale = locale;
     sp.type = type;
-    if (sz && buf) sp.data.assign(buf, buf + sz);
+    assign_data(sp.data);
     std::vector<StoredDevProp> v;
     v.push_back(std::move(sp));
     g_custom_obj_props.emplace(std::move(map_key), std::make_pair(std::move(v), std::prev(g_custom_obj_props_lru.end())));
@@ -2215,15 +2222,14 @@ static WINAPI CONFIGRET tt_CM_Set_DevNode_Property_ExW(DEVINST dnDevInst, const 
     if (ulFlags != 0) return CR_INVALID_FLAG;
     if (!PropertyKey || !tt_mem_readable(PropertyKey, sizeof(*PropertyKey))) return CR_INVALID_POINTER;
     if (PropertyBufferSize > 0) {
-        if (!PropertyBuffer) return CR_INVALID_POINTER;
-        if (PropertyBufferSize > MAX_CM_PROP_BUF_SIZE) return CR_INVALID_DATA;
-        if (!tt_mem_readable(PropertyBuffer, PropertyBufferSize)) return CR_INVALID_POINTER;
+        if (!PropertyBuffer || !tt_mem_readable(PropertyBuffer, PropertyBufferSize)) return CR_INVALID_POINTER;
     }
     if (!validate_devinst(dnDevInst)) return CR_INVALID_DEVNODE;
     DEVPROPKEY_ k{};
     memcpy(&k, PropertyKey, sizeof k);
     std::vector<BYTE> local_buf;
     if (PropertyBufferSize > 0) {
+        if (!tt::try_alloc_probe(PropertyBufferSize)) return CR_OUT_OF_MEMORY;
         local_buf.resize(PropertyBufferSize);
         memcpy(local_buf.data(), PropertyBuffer, PropertyBufferSize);
     }
@@ -2231,7 +2237,7 @@ static WINAPI CONFIGRET tt_CM_Set_DevNode_Property_ExW(DEVINST dnDevInst, const 
     if (!id.empty()) {
         tt::ScopedLock l(g_dq_lock);
         set_custom_prop_locked(3 /* DevObjectTypeDevice */, id, k, 0, {}, PropertyType,
-                               local_buf.empty() ? nullptr : local_buf.data(), PropertyBufferSize);
+                               nullptr, 0, &local_buf);
     }
     return CR_SUCCESS;
 }
@@ -2248,9 +2254,7 @@ static WINAPI CONFIGRET tt_CM_Set_Class_Property_ExW(const GUID_ *ClassGUID, con
         !PropertyKey || !tt_mem_readable(PropertyKey, sizeof(*PropertyKey)))
         return CR_INVALID_POINTER;
     if (PropertyBufferSize > 0) {
-        if (!PropertyBuffer) return CR_INVALID_POINTER;
-        if (PropertyBufferSize > MAX_CM_PROP_BUF_SIZE) return CR_INVALID_DATA;
-        if (!tt_mem_readable(PropertyBuffer, PropertyBufferSize)) return CR_INVALID_POINTER;
+        if (!PropertyBuffer || !tt_mem_readable(PropertyBuffer, PropertyBufferSize)) return CR_INVALID_POINTER;
     }
     GUID_ g{};
     DEVPROPKEY_ k{};
@@ -2258,13 +2262,14 @@ static WINAPI CONFIGRET tt_CM_Set_Class_Property_ExW(const GUID_ *ClassGUID, con
     memcpy(&k, PropertyKey, sizeof k);
     std::vector<BYTE> local_buf;
     if (PropertyBufferSize > 0) {
+        if (!tt::try_alloc_probe(PropertyBufferSize)) return CR_OUT_OF_MEMORY;
         local_buf.resize(PropertyBufferSize);
         memcpy(local_buf.data(), PropertyBuffer, PropertyBufferSize);
     }
     DWORD otype = (ulFlags & 1u) ? 4u /* DeviceInterfaceClass */ : 7u /* DeviceInstallerClass */;
     tt::ScopedLock l(g_dq_lock);
     set_custom_prop_locked(otype, u16_lower_ascii(format_guid_u16(g)), k, 0, {}, PropertyType,
-                           local_buf.empty() ? nullptr : local_buf.data(), PropertyBufferSize);
+                           nullptr, 0, &local_buf);
     return CR_SUCCESS;
 }
 static WINAPI CONFIGRET tt_CM_Set_Class_PropertyW(const GUID_ *g, const DEVPROPKEY_ *k, DWORD t, const BYTE *b, ULONG s, ULONG f)
@@ -2281,20 +2286,19 @@ static WINAPI CONFIGRET tt_CM_Set_Device_Interface_Property_ExW(const WCHAR *psz
     if (!probe_read_wstr(pszDeviceInterface, MAX_CM_STR_LEN, iface) || iface.empty()) return CR_INVALID_POINTER;
     if (!PropertyKey || !tt_mem_readable(PropertyKey, sizeof(*PropertyKey))) return CR_INVALID_POINTER;
     if (PropertyBufferSize > 0) {
-        if (!PropertyBuffer) return CR_INVALID_POINTER;
-        if (PropertyBufferSize > MAX_CM_PROP_BUF_SIZE) return CR_INVALID_DATA;
-        if (!tt_mem_readable(PropertyBuffer, PropertyBufferSize)) return CR_INVALID_POINTER;
+        if (!PropertyBuffer || !tt_mem_readable(PropertyBuffer, PropertyBufferSize)) return CR_INVALID_POINTER;
     }
     DEVPROPKEY_ k{};
     memcpy(&k, PropertyKey, sizeof k);
     std::vector<BYTE> local_buf;
     if (PropertyBufferSize > 0) {
+        if (!tt::try_alloc_probe(PropertyBufferSize)) return CR_OUT_OF_MEMORY;
         local_buf.resize(PropertyBufferSize);
         memcpy(local_buf.data(), PropertyBuffer, PropertyBufferSize);
     }
     tt::ScopedLock l(g_dq_lock);
     set_custom_prop_locked(1 /* DevObjectTypeDeviceInterface */, u16_lower_ascii(iface), k, 0, {}, PropertyType,
-                           local_buf.empty() ? nullptr : local_buf.data(), PropertyBufferSize);
+                           nullptr, 0, &local_buf);
     return CR_SUCCESS;
 }
 static WINAPI CONFIGRET tt_CM_Set_Device_Interface_PropertyW(const WCHAR *p, const DEVPROPKEY_ *k, DWORD t, const BYTE *b, ULONG s, ULONG f)

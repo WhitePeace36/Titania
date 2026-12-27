@@ -17057,3 +17057,14 @@ src/dssenh.cpp                       ^test_h20_s5_sec_p2_1440\b
 src/msi_db.cpp                       ^test_h20_s5_sec_p2_1440\b
 src/msi_package.cpp                  ^test_h20_s5_sec_p2_1440\b
 tests/test_h20_s5_sec_p2_1440.c      ^test_h20_s5_sec_p2_1440\b
+# Bug Hunt 20 Slice 5 Final P2 (H20-S5-33..37: remove artificial caps across 9 net/sec/cfgmgr32 files)
+src/activeds.cpp                     ^test_h20_s5_net_p2_1440\b
+src/cfgmgr32_ext.cpp                 ^test_h20_s5_net_p2_1440\b
+src/fwpuclnt.cpp                     ^test_h20_s5_net_p2_1440\b
+src/wldap32.cpp                      ^test_h20_s5_net_p2_1440\b
+src/wlanapi.cpp                      ^test_h20_s5_net_p2_1440\b
+src/security_access.cpp              ^test_h20_s5_net_p2_1440\b
+src/netapi32.cpp                     ^test_h20_s5_net_p2_1440\b
+src/netapi32_ext.cpp                 ^test_h20_s5_net_p2_1440\b
+src/winscard.cpp                     ^test_h20_s5_net_p2_1440\b
+tests/test_h20_s5_net_p2_1440.c      ^test_h20_s5_net_p2_1440\b

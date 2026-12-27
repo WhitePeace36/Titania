@@ -18,6 +18,7 @@
  */
 #include "titania.h"
 #include "util/guest_copy.h"
+#include "util/try_alloc.h"
 #include "util/nosuspend.h"
 #include "util/unwind_undo.h"
 #include "util/guest_probe.h"
@@ -205,11 +206,7 @@ constexpr const char *OID_VLV_REQ      = "2.16.840.1.113730.3.4.9";
 constexpr const char *OID_VLV_RESP     = "2.16.840.1.113730.3.4.10";
 constexpr const char *OID_START_TLS    = "1.3.6.1.4.1.1466.20037";
 
-constexpr size_t BER_MAX_BYTES     = 64u * 1024u * 1024u;
 constexpr size_t BER_MAX_DEPTH     = 64u;
-constexpr size_t STR_MAX_UNITS     = 1024u * 1024u;
-constexpr size_t MAX_PTR_ARRAY     = 65536u;
-constexpr int    MAX_TRANSACT_MSGS = 100000;
 
 /* ---- Windows ABI structs (winldap.h / winber.h / schannel.h) ---- */
 
@@ -379,12 +376,38 @@ static inline bool probe_write(void *p, size_t n)
     return p && (n == 0 || tt_mem_writable(p, n));
 }
 
-static bool safe_read_cstr(const char *s, std::string &out, size_t max_len = BER_MAX_BYTES) { return tt_read_guest_astr(s, out, max_len, true); }
-static bool safe_read_wstr(const WCHAR *w, std::u16string &out, size_t max_len = BER_MAX_BYTES / 2) { return tt_read_guest_wstr(w, out, max_len, true); }
+static inline bool safe_read_cstr(const char *s, std::string &out, size_t max_len = SIZE_MAX)
+{
+    out.clear();
+    if (!s) return true;
+    size_t len = 0;
+    if (!tt_safe_cstrnlen(s, max_len, &len)) return false;
+    if (len && !tt::try_alloc_probe(len)) return false;
+    out.assign(s, len);
+    return true;
+}
+static inline bool safe_read_wstr(const WCHAR *w, std::u16string &out, size_t max_len = SIZE_MAX / sizeof(WCHAR))
+{
+    out.clear();
+    if (!w) return true;
+    size_t len = 0, bytes = 0;
+    if (!tt_safe_cwcsnlen(w, max_len, &len) || !tt::checked_mul(len, sizeof(WCHAR), &bytes)) return false;
+    if (bytes && !tt::try_alloc_probe(bytes)) return false;
+    out.resize(len);
+    if (bytes) memcpy(&out[0], w, bytes);
+    return true;
+}
+
+template <typename T>
+static inline bool ptr_arr_slot(T *const *arr, size_t i, T **out)
+{
+    if (!arr || i > (UINTPTR_MAX - (uintptr_t)arr) / sizeof(T *)) return false;
+    return tt_peek_copy(out, arr + i, sizeof(*out));
+}
 
 /* a counted value of the program: our copy of it (the length is read once), its bytes readable.
  * Uses non-clamped tt_peek_copy/probe_read so internal host-stack callers work on non-LAA i386 (H14L-2). */
-static bool berval_read(const BERVAL_ *p, BERVAL_ &v) { return p && tt_peek_copy(&v, p, sizeof(v)) && v.bv_len <= BER_MAX_BYTES && (!v.bv_len || probe_read(v.bv_val, v.bv_len)); }
+static bool berval_read(const BERVAL_ *p, BERVAL_ &v) { return p && tt_peek_copy(&v, p, sizeof(v)) && (!v.bv_len || probe_read(v.bv_val, v.bv_len)); }
 
 /* ---- Ownership tracker (prevents double-free / foreign-pointer free) ---- */
 
@@ -520,8 +543,9 @@ static char *dup_cstr_raw(const std::string &s)
 
 static char *alloc_str_tracked(const void *data, size_t len)
 {
-    if (len > BER_MAX_BYTES) return nullptr;
-    char *p = (char *)tt_heap_alloc(len + 1, false);
+    size_t alloc_sz = 0;
+    if (!tt::checked_add(len, (size_t)1, &alloc_sz)) return nullptr;
+    char *p = (char *)tt_heap_alloc(alloc_sz, false);
     if (!p) return nullptr;
     if (len && data) memcpy(p, data, len);
     p[len] = '\0';
@@ -531,11 +555,12 @@ static char *alloc_str_tracked(const void *data, size_t len)
 
 static BERVAL_ *alloc_berval(const void *data, size_t len)
 {
-    if (len > BER_MAX_BYTES || (len && !data)) return nullptr;
+    size_t alloc_sz = 0;
+    if (len > UINT32_MAX || (len && !data) || !tt::checked_add(len, (size_t)1, &alloc_sz)) return nullptr;
     BERVAL_ *bv = (BERVAL_ *)tt_heap_alloc(sizeof(BERVAL_), true);
     if (!bv) return nullptr;
     bv->bv_len = (ULONG)len;
-    bv->bv_val = (char *)tt_heap_alloc(len + 1, false);
+    bv->bv_val = (char *)tt_heap_alloc(alloc_sz, false);
     if (!bv->bv_val) { tt_heap_free(bv); return nullptr; }
     if (len) memcpy(bv->bv_val, data, len);
     bv->bv_val[len] = '\0';
@@ -625,11 +650,23 @@ static void ber_append_len(std::vector<uint8_t> &out, size_t len)
     }
 }
 
-static bool ber_check_capacity(const std::vector<uint8_t> &out, size_t add_len)
+static bool ber_check_capacity(std::vector<uint8_t> &out, size_t add_len)
 {
     size_t total = 0;
     if (!tt::checked_add(out.size(), add_len, &total)) return false;
-    return total <= BER_MAX_BYTES;
+    if (total > out.capacity()) {
+        size_t grow = total;
+        size_t dbl = 0;
+        if (out.capacity() && tt::checked_mul(out.capacity(), (size_t)2, &dbl) && dbl > grow)
+            grow = dbl;
+        if (tt::try_alloc_probe(grow)) {
+            out.reserve(grow);
+        } else {
+            if (!tt::try_alloc_probe(total)) return false;
+            out.reserve(total);
+        }
+    }
+    return true;
 }
 
 static void ber_encode_int_bytes(std::vector<uint8_t> &out, int64_t v)
@@ -652,8 +689,9 @@ static void ber_encode_int_bytes(std::vector<uint8_t> &out, int64_t v)
 
 static bool ber_write_tlv(std::vector<uint8_t> &out, ULONG tag, const void *data, size_t len)
 {
-    if (len > BER_MAX_BYTES || (len && !data)) return false;
-    if (!ber_check_capacity(out, len + 10)) return false;
+    size_t need = 0;
+    if ((len && !data) || !tt::checked_add(len, (size_t)10, &need)) return false;
+    if (!ber_check_capacity(out, need)) return false;
     ber_append_tag(out, tag);
     ber_append_len(out, len);
     if (len) {
@@ -684,7 +722,8 @@ static bool ber_write_octets(std::vector<uint8_t> &out, ULONG tag, const std::st
 
 static bool ber_wrap_constructed(std::vector<uint8_t> &out, ULONG tag, const std::vector<uint8_t> &inner)
 {
-    if (inner.size() > BER_MAX_BYTES || !ber_check_capacity(out, inner.size() + 10)) return false;
+    size_t need = 0;
+    if (!tt::checked_add(inner.size(), (size_t)10, &need) || !ber_check_capacity(out, need)) return false;
     ber_append_tag(out, tag);
     ber_append_len(out, inner.size());
     out.insert(out.end(), inner.begin(), inner.end());
@@ -716,7 +755,7 @@ static bool ber_read_tag_len(const uint8_t *data, size_t limit, size_t pos, ULON
         if (nbytes == 0 || nbytes > 4 || nbytes > limit - pos) return false;
         for (unsigned i = 0; i < nbytes; i++) len = (len << 8) | data[pos++];
     }
-    if (len > BER_MAX_BYTES || len > limit - pos) return false;
+    if (len > limit - pos) return false;
     if (tag_out) *tag_out = tag;
     if (len_out) *len_out = len;
     if (val_pos_out) *val_pos_out = pos;
@@ -1662,9 +1701,8 @@ static ULONG ldap_message_need(const uint8_t *p, size_t have, size_t *need)
         if (have < *need) return LDAP_SUCCESS;
         body = 0;
         for (unsigned i = 0; i < nbytes; i++) body = (body << 8) | p[2 + i];
-        if (body > BER_MAX_BYTES) return LDAP_RESULTS_TOO_LARGE;
     }
-    *need += body;
+    if (!tt::checked_add(*need, body, need)) return LDAP_RESULTS_TOO_LARGE;
     return LDAP_SUCCESS;
 }
 
@@ -1675,7 +1713,10 @@ static ULONG session_fill_locked(LdapSession *s, short *events)
     size_t old = s->in.size(), need = 0, want = s->use_udp ? 65535 : 16384;
     if (!s->use_udp && !s->ssl && ldap_message_need(s->in.data(), old, &need) == LDAP_SUCCESS && need > old + want)
         want = std::min<size_t>(need - old, 262144);
-    s->in.resize(old + want);
+    size_t next_sz = 0;
+    if (!tt::checked_add(old, want, &next_sz) || (next_sz > s->in.capacity() && !tt::try_alloc_probe(next_sz)))
+        return LDAP_NO_MEMORY;
+    s->in.resize(next_sz);
     ssize_t n;
     for (;;) {
         *events = POLLIN;
@@ -1862,13 +1903,17 @@ static bool wrap_ldap_message(ULONG msgid, ULONG op_tag, const std::vector<uint8
                               const std::vector<ParsedControl> &ctrls, std::vector<uint8_t> &msg_out)
 {
     std::vector<uint8_t> head, tail;
-    if (op_body.size() > BER_MAX_BYTES || !ber_write_int(head, 0x02, (int64_t)msgid) || !append_controls_ber(tail, ctrls)) return false;
+    if (!ber_write_int(head, 0x02, (int64_t)msgid) || !append_controls_ber(tail, ctrls)) return false;
     ber_append_tag(head, op_tag);
     ber_append_len(head, op_body.size());
-    const size_t size = head.size() + op_body.size() + tail.size();
+    size_t size = 0, need = 0;
+    if (!tt::checked_add(head.size(), op_body.size(), &size) ||
+        !tt::checked_add(size, tail.size(), &size) ||
+        !tt::checked_add(size, (size_t)10, &need))
+        return false;
     msg_out.clear();
-    if (!ber_check_capacity(msg_out, size + 10)) return false;
-    msg_out.reserve(size + 10);   /* (what grows leaves copies of a password behind) */
+    if (!ber_check_capacity(msg_out, need)) return false;
+    msg_out.reserve(need);   /* (what grows leaves copies of a password behind) */
     ber_append_tag(msg_out, 0x30);
     ber_append_len(msg_out, size);
     msg_out.insert(msg_out.end(), head.begin(), head.end());
@@ -2017,10 +2062,10 @@ static bool extract_controls(Control **ctrls, std::vector<ParsedControl> &out)
 {
     out.clear();
     if (!ctrls) return true;
-    for (size_t i = 0; i < MAX_PTR_ARRAY; i++) {
+    for (size_t i = 0; ; i++) {
         Control *p = nullptr, c;
         /* Non-clamped fault-safe copy: host-calloc LDAPControl* / LDAPControl** may exceed 2 GiB on non-LAA i386 */
-        if (!tt_peek_copy(&p, &ctrls[i], sizeof(p))) return false;
+        if (!ptr_arr_slot(ctrls, i, &p)) return false;
         if (!p) return true;
         BERVAL_ v;
         bool ok = true;
@@ -2029,10 +2074,12 @@ static bool extract_controls(Control **ctrls, std::vector<ParsedControl> &out)
         pc.oid = ctrl_oid(c.ldctl_oid, &ok);
         if (!ok) return false;
         pc.critical = c.ldctl_iscritical != 0;
-        if (v.bv_len) pc.value.assign((const uint8_t *)v.bv_val, (const uint8_t *)v.bv_val + v.bv_len);
+        if (v.bv_len) {
+            if (!tt::try_alloc_probe(v.bv_len)) return false;
+            pc.value.assign((const uint8_t *)v.bv_val, (const uint8_t *)v.bv_val + v.bv_len);
+        }
         out.push_back(std::move(pc));
     }
-    return false;
 }
 
 /* Hands the complete messages in s->in to the requests they answer; one without an id goes to msgid (0: none reads) */
@@ -2085,13 +2132,6 @@ static ULONG session_dispatch_locked(LdapSession *s, ULONG msgid)
             LdapWaiter &w = to->second;
             others |= to->first != msgid;
             w.done = !w.search || is_search_result(md);
-            if (!w.done && w.got.size() >= MAX_TRANSACT_MSGS) {
-                *md = MsgData();
-                md->msgid = to->first;
-                md->msgtype = LDAP_RES_SEARCH_RESULT_;
-                md->result_code = LDAP_RESULTS_TOO_LARGE;
-                w.done = true;
-            }
             w.got.push_back(md);
         } else {
             delete md;   /* a request that was given up */
@@ -2428,10 +2468,8 @@ static ULONG session_transact(LdapSession *s, ULONG msgid, const std::vector<uin
     LdapWaiter &waiter = s->waiting[msgid];
 
     LDAPMessage_ *head = nullptr, *tail = nullptr;
-    int msg_count = 0;
     for (bool last = false; !last;) {
-        if (++msg_count > MAX_TRANSACT_MSGS) rc = LDAP_RESULTS_TOO_LARGE;
-        else rc = session_wait_reply_locked(s, msgid, waiter.gen, deadline, [&] { return !waiter.got.empty(); });
+        rc = session_wait_reply_locked(s, msgid, waiter.gen, deadline, [&] { return !waiter.got.empty(); });
         if (rc == LDAP_TIMEOUT && op == Op::Search && !s->use_udp) session_abandon_locked(s, msgid);
         if (rc != LDAP_SUCCESS) {
             free_ldap_msg_chain_untracked(head);
@@ -2590,23 +2628,20 @@ static bool needs_filter_escape(unsigned char c)
     return c == '*' || c == '(' || c == ')' || c == '\\' || c < 0x20 || c >= 0x7F;
 }
 
-static std::string escape_filter_bytes(const char *src, ULONG srclen)
+static bool escape_filter_bytes(const char *src, ULONG srclen, tt::TryBuf &out)
 {
     static const char hex[] = "0123456789ABCDEF";
-    std::string out;
-    if (!src || !srclen) return out;
-    out.reserve(srclen);
+    if (!src || !srclen) return true;
     for (ULONG i = 0; i < srclen; i++) {
         unsigned char c = (unsigned char)src[i];
         if (needs_filter_escape(c)) {
-            out.push_back('\\');
-            out.push_back(hex[c >> 4]);
-            out.push_back(hex[c & 0x0F]);
+            char esc[3] = { '\\', hex[c >> 4], hex[c & 0x0F] };
+            if (!out.append(esc, 3)) return false;
         } else {
-            out.push_back((char)c);
+            if (!out.append(&c, 1)) return false;
         }
     }
-    return out;
+    return true;
 }
 
 /* ---- Control encoding helpers ---- */
@@ -2772,30 +2807,33 @@ static bool extract_mods_a(LDAPModA_ **mods, std::vector<ModItem> &out)
 {
     out.clear();
     if (!mods) return true;
-    for (size_t i = 0; i < MAX_PTR_ARRAY; i++) {
-        if (!probe_read(&mods[i], sizeof(mods[i]))) return false;
-        if (!mods[i]) return true;
-        if (!probe_read(mods[i], sizeof(LDAPModA_))) return false;
+    for (size_t i = 0; ; i++) {
+        LDAPModA_ *m = nullptr;
+        if (!ptr_arr_slot(mods, i, &m)) return false;
+        if (!m) return true;
+        if (!probe_read(m, sizeof(LDAPModA_))) return false;
         ModItem mi;
-        mi.op = mods[i]->mod_op & LDAP_MOD_OP_MASK_;
+        mi.op = m->mod_op & LDAP_MOD_OP_MASK_;
         bool ok = true;
-        if (mods[i]->mod_type) { mi.type = acp_to_utf8_safe(mods[i]->mod_type, &ok); if (!ok) return false; }
-        if (mods[i]->mod_op & LDAP_MOD_BVALUES_) {
-            if (mods[i]->mod_vals.modv_bvals) {
-                for (size_t j = 0; j < MAX_PTR_ARRAY; j++) {
-                    if (!probe_read(&mods[i]->mod_vals.modv_bvals[j], sizeof(BERVAL_ *))) return false;
-                    BERVAL_ *bv = mods[i]->mod_vals.modv_bvals[j];
+        if (m->mod_type) { mi.type = acp_to_utf8_safe(m->mod_type, &ok); if (!ok) return false; }
+        if (m->mod_op & LDAP_MOD_BVALUES_) {
+            if (m->mod_vals.modv_bvals) {
+                for (size_t j = 0; ; j++) {
+                    BERVAL_ *bv = nullptr;
+                    if (!ptr_arr_slot(m->mod_vals.modv_bvals, j, &bv)) return false;
                     if (!bv) break;
                     BERVAL_ v;
                     if (!berval_read(bv, v)) return false;
-                    if (v.bv_len) mi.vals.emplace_back((const uint8_t *)v.bv_val, (const uint8_t *)v.bv_val + v.bv_len);
-                    else mi.vals.emplace_back();
+                    if (v.bv_len) {
+                        if (!tt::try_alloc_probe(v.bv_len)) return false;
+                        mi.vals.emplace_back((const uint8_t *)v.bv_val, (const uint8_t *)v.bv_val + v.bv_len);
+                    } else mi.vals.emplace_back();
                 }
             }
-        } else if (mods[i]->mod_vals.modv_strvals) {
-            for (size_t j = 0; j < MAX_PTR_ARRAY; j++) {
-                if (!probe_read(&mods[i]->mod_vals.modv_strvals[j], sizeof(char *))) return false;
-                char *sv = mods[i]->mod_vals.modv_strvals[j];
+        } else if (m->mod_vals.modv_strvals) {
+            for (size_t j = 0; ; j++) {
+                char *sv = nullptr;
+                if (!ptr_arr_slot(m->mod_vals.modv_strvals, j, &sv)) return false;
                 if (!sv) break;
                 std::string u = acp_to_utf8_safe(sv, &ok);
                 if (!ok) return false;
@@ -2804,37 +2842,39 @@ static bool extract_mods_a(LDAPModA_ **mods, std::vector<ModItem> &out)
         }
         out.push_back(std::move(mi));
     }
-    return false;
 }
 
 static bool extract_mods_w(LDAPModW_ **mods, std::vector<ModItem> &out)
 {
     out.clear();
     if (!mods) return true;
-    for (size_t i = 0; i < MAX_PTR_ARRAY; i++) {
-        if (!probe_read(&mods[i], sizeof(mods[i]))) return false;
-        if (!mods[i]) return true;
-        if (!probe_read(mods[i], sizeof(LDAPModW_))) return false;
+    for (size_t i = 0; ; i++) {
+        LDAPModW_ *m = nullptr;
+        if (!ptr_arr_slot(mods, i, &m)) return false;
+        if (!m) return true;
+        if (!probe_read(m, sizeof(LDAPModW_))) return false;
         ModItem mi;
-        mi.op = mods[i]->mod_op & LDAP_MOD_OP_MASK_;
+        mi.op = m->mod_op & LDAP_MOD_OP_MASK_;
         bool ok = true;
-        if (mods[i]->mod_type) { mi.type = wide_to_utf8_safe(mods[i]->mod_type, &ok); if (!ok) return false; }
-        if (mods[i]->mod_op & LDAP_MOD_BVALUES_) {
-            if (mods[i]->mod_vals.modv_bvals) {
-                for (size_t j = 0; j < MAX_PTR_ARRAY; j++) {
-                    if (!probe_read(&mods[i]->mod_vals.modv_bvals[j], sizeof(BERVAL_ *))) return false;
-                    BERVAL_ *bv = mods[i]->mod_vals.modv_bvals[j];
+        if (m->mod_type) { mi.type = wide_to_utf8_safe(m->mod_type, &ok); if (!ok) return false; }
+        if (m->mod_op & LDAP_MOD_BVALUES_) {
+            if (m->mod_vals.modv_bvals) {
+                for (size_t j = 0; ; j++) {
+                    BERVAL_ *bv = nullptr;
+                    if (!ptr_arr_slot(m->mod_vals.modv_bvals, j, &bv)) return false;
                     if (!bv) break;
                     BERVAL_ v;
                     if (!berval_read(bv, v)) return false;
-                    if (v.bv_len) mi.vals.emplace_back((const uint8_t *)v.bv_val, (const uint8_t *)v.bv_val + v.bv_len);
-                    else mi.vals.emplace_back();
+                    if (v.bv_len) {
+                        if (!tt::try_alloc_probe(v.bv_len)) return false;
+                        mi.vals.emplace_back((const uint8_t *)v.bv_val, (const uint8_t *)v.bv_val + v.bv_len);
+                    } else mi.vals.emplace_back();
                 }
             }
-        } else if (mods[i]->mod_vals.modv_strvals) {
-            for (size_t j = 0; j < MAX_PTR_ARRAY; j++) {
-                if (!probe_read(&mods[i]->mod_vals.modv_strvals[j], sizeof(WCHAR *))) return false;
-                WCHAR *sv = mods[i]->mod_vals.modv_strvals[j];
+        } else if (m->mod_vals.modv_strvals) {
+            for (size_t j = 0; ; j++) {
+                WCHAR *sv = nullptr;
+                if (!ptr_arr_slot(m->mod_vals.modv_strvals, j, &sv)) return false;
                 if (!sv) break;
                 std::string u = wide_to_utf8_safe(sv, &ok);
                 if (!ok) return false;
@@ -2843,7 +2883,6 @@ static bool extract_mods_w(LDAPModW_ **mods, std::vector<ModItem> &out)
         }
         out.push_back(std::move(mi));
     }
-    return false;
 }
 
 static ULONG do_add(LDAP_ *ld, const std::string &dn, const std::vector<ModItem> &mods,
@@ -3000,28 +3039,28 @@ static bool extract_attrs_a(char **attrs, std::vector<std::string> &out)
 {
     out.clear();
     if (!attrs) return true;
-    for (size_t i = 0; i < MAX_PTR_ARRAY; i++) {
-        if (!probe_read(&attrs[i], sizeof(attrs[i]))) return false;
-        if (!attrs[i]) return true;
+    for (size_t i = 0; ; i++) {
+        char *a = nullptr;
+        if (!ptr_arr_slot(attrs, i, &a)) return false;
+        if (!a) return true;
         bool ok = true;
-        out.push_back(acp_to_utf8_safe(attrs[i], &ok));
+        out.push_back(acp_to_utf8_safe(a, &ok));
         if (!ok) return false;
     }
-    return false;
 }
 
 static bool extract_attrs_w(WCHAR **attrs, std::vector<std::string> &out)
 {
     out.clear();
     if (!attrs) return true;
-    for (size_t i = 0; i < MAX_PTR_ARRAY; i++) {
-        if (!probe_read(&attrs[i], sizeof(attrs[i]))) return false;
-        if (!attrs[i]) return true;
+    for (size_t i = 0; ; i++) {
+        WCHAR *a = nullptr;
+        if (!ptr_arr_slot(attrs, i, &a)) return false;
+        if (!a) return true;
         bool ok = true;
-        out.push_back(wide_to_utf8_safe(attrs[i], &ok));
+        out.push_back(wide_to_utf8_safe(a, &ok));
         if (!ok) return false;
     }
-    return false;
 }
 
 } // namespace
@@ -3206,7 +3245,7 @@ static CDECL INT tt_ber_printf(BerElement_ *ber, const char *fmt, ...)
         case 'o': {
             const char *s = va_arg(ap, const char *);
             ULONG n = va_arg(ap, ULONG);
-            if (n > BER_MAX_BYTES || (n && !probe_read(s, n))) { ret = -1; goto done; }
+            if (n && !probe_read(s, n)) { ret = -1; goto done; }
             if (!ber_write_tlv(b->buf, ber_take_tag(b, 0x04), n ? s : nullptr, n)) { ret = -1; goto done; }
             break;
         }
@@ -3229,10 +3268,12 @@ static CDECL INT tt_ber_printf(BerElement_ *ber, const char *fmt, ...)
             const char *bits = va_arg(ap, const char *);
             ULONG nbits = va_arg(ap, ULONG);
             uint64_t nbytes = ((uint64_t)nbits + 7u) / 8u;
-            if (nbytes > BER_MAX_BYTES || (nbytes && !probe_read(bits, (size_t)nbytes))) { ret = -1; goto done; }
+            size_t tmp_sz = 0;
+            if (nbytes > SIZE_MAX || !tt::checked_add((size_t)nbytes, (size_t)1, &tmp_sz) ||
+                (nbytes && !probe_read(bits, (size_t)nbytes)) || !tt::try_alloc_probe(tmp_sz)) { ret = -1; goto done; }
             uint8_t unused = (uint8_t)((8u - (nbits & 7u)) & 7u);
             std::vector<uint8_t> tmp;
-            tmp.reserve((size_t)nbytes + 1);
+            tmp.reserve(tmp_sz);
             tmp.push_back(unused);
             if (nbytes) tmp.insert(tmp.end(), (const uint8_t *)bits, (const uint8_t *)bits + (size_t)nbytes);
             if (!ber_write_tlv(b->buf, ber_take_tag(b, 0x03), tmp.data(), tmp.size())) { ret = -1; goto done; }
@@ -3242,11 +3283,12 @@ static CDECL INT tt_ber_printf(BerElement_ *ber, const char *fmt, ...)
             char **vec = va_arg(ap, char **);
             b->has_tag = false;
             if (vec) {
-                for (size_t i = 0; i < MAX_PTR_ARRAY; i++) {
-                    if (!probe_read(&vec[i], sizeof(vec[i]))) { ret = -1; goto done; }
-                    if (!vec[i]) break;
+                for (size_t i = 0; ; i++) {
+                    char *sv = nullptr;
+                    if (!ptr_arr_slot(vec, i, &sv)) { ret = -1; goto done; }
+                    if (!sv) break;
                     std::string item;
-                    if (!safe_read_cstr(vec[i], item)) { ret = -1; goto done; }
+                    if (!safe_read_cstr(sv, item)) { ret = -1; goto done; }
                     if (!ber_write_tlv(b->buf, 0x04, item.empty() ? nullptr : item.data(), item.size())) { ret = -1; goto done; }
                 }
             }
@@ -3256,9 +3298,9 @@ static CDECL INT tt_ber_printf(BerElement_ *ber, const char *fmt, ...)
             BERVAL_ **vec = va_arg(ap, BERVAL_ **);
             b->has_tag = false;
             if (vec) {
-                for (size_t i = 0; i < MAX_PTR_ARRAY; i++) {
-                    if (!probe_read(&vec[i], sizeof(vec[i]))) { ret = -1; goto done; }
-                    const BERVAL_ *bv = vec[i];
+                for (size_t i = 0; ; i++) {
+                    BERVAL_ *bv = nullptr;
+                    if (!ptr_arr_slot(vec, i, &bv)) { ret = -1; goto done; }
                     if (!bv) break;
                     BERVAL_ v;
                     if (!berval_read(bv, v)) { ret = -1; goto done; }
@@ -3558,13 +3600,13 @@ static CDECL INT tt_LdapUTF8ToUnicode(LPCSTR src, INT cch_src, LPWSTR dst, INT c
     int slen = 0;
     if (cch_src < 0) {
         size_t n = 0;
-        if (!tt_safe_strnlen(src, 1, STR_MAX_UNITS, &n) || n >= STR_MAX_UNITS) {
+        if (!tt_safe_strnlen(src, 1, (size_t)INT_MAX, &n) || n >= (size_t)INT_MAX) {
             tt_set_last_error(87);
             return 0;
         }
         slen = (int)(n + 1);
     } else {
-        if ((size_t)cch_src > STR_MAX_UNITS || (cch_src > 0 && !probe_read(src, (size_t)cch_src))) {
+        if (cch_src > 0 && !probe_read(src, (size_t)cch_src)) {
             tt_set_last_error(87);
             return 0;
         }
@@ -3591,14 +3633,14 @@ static CDECL INT tt_LdapUnicodeToUTF8(LPCWSTR src, INT cch_src, LPSTR dst, INT c
     int wlen = 0;
     if (cch_src < 0) {
         size_t n = 0;
-        if (!tt_safe_wcsnlen(src, STR_MAX_UNITS / 2, &n) || n >= STR_MAX_UNITS / 2) {
+        if (!tt_safe_wcsnlen(src, (size_t)INT_MAX, &n) || n >= (size_t)INT_MAX) {
             tt_set_last_error(87);
             return 0;
         }
         wlen = (int)(n + 1);
     } else {
         size_t src_bytes = 0;
-        if ((size_t)cch_src > STR_MAX_UNITS / 2 || !tt::checked_mul((size_t)cch_src, sizeof(WCHAR), &src_bytes) ||
+        if (!tt::checked_mul((size_t)cch_src, sizeof(WCHAR), &src_bytes) ||
             (src_bytes > 0 && !probe_read(src, src_bytes))) {
             tt_set_last_error(87);
             return 0;
@@ -3682,7 +3724,8 @@ static CDECL ULONG tt_ldap_count_valuesA(char **vals)
 {
     if (!vals) return 0;
     ULONG n = 0;
-    while (n < MAX_PTR_ARRAY && probe_read(&vals[n], sizeof(vals[n])) && vals[n]) n++;
+    char *p = nullptr;
+    while (n < UINT32_MAX && ptr_arr_slot(vals, n, &p) && p) n++;
     return n;
 }
 
@@ -3690,7 +3733,8 @@ static CDECL ULONG tt_ldap_count_valuesW(WCHAR **vals)
 {
     if (!vals) return 0;
     ULONG n = 0;
-    while (n < MAX_PTR_ARRAY && probe_read(&vals[n], sizeof(vals[n])) && vals[n]) n++;
+    WCHAR *p = nullptr;
+    while (n < UINT32_MAX && ptr_arr_slot(vals, n, &p) && p) n++;
     return n;
 }
 
@@ -3698,7 +3742,8 @@ static CDECL ULONG tt_ldap_count_values_len(BERVAL_ **vals)
 {
     if (!vals) return 0;
     ULONG n = 0;
-    while (n < MAX_PTR_ARRAY && probe_read(&vals[n], sizeof(vals[n])) && vals[n]) n++;
+    BERVAL_ *p = nullptr;
+    while (n < UINT32_MAX && ptr_arr_slot(vals, n, &p) && p) n++;
     return n;
 }
 
@@ -5388,25 +5433,30 @@ static CDECL ULONG tt_ldap_ufn2dnW(WCHAR *ufn, WCHAR **dn)
 
 static CDECL ULONG tt_ldap_escape_filter_elementA(char *src, ULONG srclen, char *dst, ULONG dstlen)
 {
-    if (srclen > BER_MAX_BYTES || (srclen && !probe_read(src, srclen))) return LDAP_PARAM_ERROR;
-    std::string esc = escape_filter_bytes(src, srclen);
-    ULONG need = (ULONG)esc.size() + 1;
-    if (!dst) return need;
-    if (!src || dstlen < need || !probe_write(dst, need)) return LDAP_PARAM_ERROR;
-    memcpy(dst, esc.data(), esc.size());
+    if (srclen && !probe_read(src, srclen)) return LDAP_PARAM_ERROR;
+    tt::TryBuf esc;
+    if (!escape_filter_bytes(src, srclen, esc)) return LDAP_NO_MEMORY;
+    size_t need = 0;
+    if (!tt::checked_add(esc.size(), (size_t)1, &need) || need > UINT32_MAX) return LDAP_PARAM_ERROR;
+    if (!dst) return (ULONG)need;
+    if (!src || dstlen < (ULONG)need || !probe_write(dst, need)) return LDAP_PARAM_ERROR;
+    if (esc.size()) memcpy(dst, esc.data(), esc.size());
     dst[esc.size()] = '\0';
     return LDAP_SUCCESS;
 }
 
 static CDECL ULONG tt_ldap_escape_filter_elementW(char *src, ULONG srclen, WCHAR *dst, ULONG dstlen)
 {
-    if (srclen > BER_MAX_BYTES || (srclen && !probe_read(src, srclen))) return LDAP_PARAM_ERROR;
-    std::string esc = escape_filter_bytes(src, srclen);
-    size_t need_bytes = 0;
-    if (!tt::checked_mul(esc.size() + 1, sizeof(WCHAR), &need_bytes) || need_bytes > 0xFFFFFFFFu) return LDAP_PARAM_ERROR;
+    if (srclen && !probe_read(src, srclen)) return LDAP_PARAM_ERROR;
+    tt::TryBuf esc;
+    if (!escape_filter_bytes(src, srclen, esc)) return LDAP_NO_MEMORY;
+    size_t need_chars = 0, need_bytes = 0;
+    if (!tt::checked_add(esc.size(), (size_t)1, &need_chars) ||
+        !tt::checked_mul(need_chars, sizeof(WCHAR), &need_bytes) || need_bytes > 0xFFFFFFFFu)
+        return LDAP_PARAM_ERROR;
     if (!dst) return (ULONG)need_bytes;
     if (!src || dstlen < (ULONG)need_bytes || !probe_write(dst, need_bytes)) return LDAP_PARAM_ERROR;
-    for (size_t i = 0; i < esc.size(); i++) dst[i] = (WCHAR)(unsigned char)esc[i];
+    for (size_t i = 0; i < esc.size(); i++) dst[i] = (WCHAR)(unsigned char)esc.data()[i];
     dst[esc.size()] = 0;
     return LDAP_SUCCESS;
 }
@@ -5482,7 +5532,7 @@ static CDECL ULONG tt_ldap_create_page_controlW(LDAP_ *ld, ULONG page_size, BERV
 
 static ULONG parse_page_control_val(const uint8_t *data, size_t len, ULONG *total_count, BERVAL_ **cookie)
 {
-    if (len > BER_MAX_BYTES || (len && !probe_read(data, len))) return LDAP_PARAM_ERROR;
+    if (len && !probe_read(data, len)) return LDAP_PARAM_ERROR;
     ULONG stag = 0; size_t slen = 0, svpos = 0;
     if (!ber_read_tag_len(data, len, 0, &stag, &slen, &svpos) || stag != 0x30) return LDAP_DECODING_ERROR;
     size_t send = svpos + slen, pos = svpos;
@@ -5508,11 +5558,13 @@ static CDECL ULONG tt_ldap_parse_page_controlA(LDAP_ *ld, LDAPControlA_ **sctrls
     }
     if (cookie) *cookie = nullptr;
     if (!sctrls) { set_ldap_err(s ? &s->pub : nullptr, LDAP_CONTROL_NOT_FOUND); return LDAP_CONTROL_NOT_FOUND; }
-    for (size_t i = 0; i < MAX_PTR_ARRAY && probe_read(&sctrls[i], sizeof(sctrls[i])) && sctrls[i]; i++) {
-        if (!probe_read(sctrls[i], sizeof(LDAPControlA_))) return LDAP_PARAM_ERROR;
+    for (size_t i = 0; ; i++) {
+        LDAPControlA_ *c = nullptr;
+        if (!ptr_arr_slot(sctrls, i, &c) || !c) break;
+        if (!probe_read(c, sizeof(LDAPControlA_))) return LDAP_PARAM_ERROR;
         std::string oid;
-        if (sctrls[i]->ldctl_oid && safe_read_cstr(sctrls[i]->ldctl_oid, oid) && oid == OID_PAGED_RESULT)
-            return parse_page_control_val((const uint8_t *)sctrls[i]->ldctl_value.bv_val, sctrls[i]->ldctl_value.bv_len, total_count, cookie);
+        if (c->ldctl_oid && safe_read_cstr(c->ldctl_oid, oid) && oid == OID_PAGED_RESULT)
+            return parse_page_control_val((const uint8_t *)c->ldctl_value.bv_val, c->ldctl_value.bv_len, total_count, cookie);
     }
     set_ldap_err(s ? &s->pub : nullptr, LDAP_CONTROL_NOT_FOUND);
     return LDAP_CONTROL_NOT_FOUND;
@@ -5528,11 +5580,13 @@ static CDECL ULONG tt_ldap_parse_page_controlW(LDAP_ *ld, LDAPControlW_ **sctrls
     }
     if (cookie) *cookie = nullptr;
     if (!sctrls) { set_ldap_err(s ? &s->pub : nullptr, LDAP_CONTROL_NOT_FOUND); return LDAP_CONTROL_NOT_FOUND; }
-    for (size_t i = 0; i < MAX_PTR_ARRAY && probe_read(&sctrls[i], sizeof(sctrls[i])) && sctrls[i]; i++) {
-        if (!probe_read(sctrls[i], sizeof(LDAPControlW_))) return LDAP_PARAM_ERROR;
+    for (size_t i = 0; ; i++) {
+        LDAPControlW_ *c = nullptr;
+        if (!ptr_arr_slot(sctrls, i, &c) || !c) break;
+        if (!probe_read(c, sizeof(LDAPControlW_))) return LDAP_PARAM_ERROR;
         bool ok = true;
-        if (sctrls[i]->ldctl_oid && wide_to_utf8_safe(sctrls[i]->ldctl_oid, &ok) == OID_PAGED_RESULT && ok)
-            return parse_page_control_val((const uint8_t *)sctrls[i]->ldctl_value.bv_val, sctrls[i]->ldctl_value.bv_len, total_count, cookie);
+        if (c->ldctl_oid && wide_to_utf8_safe(c->ldctl_oid, &ok) == OID_PAGED_RESULT && ok)
+            return parse_page_control_val((const uint8_t *)c->ldctl_value.bv_val, c->ldctl_value.bv_len, total_count, cookie);
     }
     set_ldap_err(s ? &s->pub : nullptr, LDAP_CONTROL_NOT_FOUND);
     return LDAP_CONTROL_NOT_FOUND;
@@ -5542,18 +5596,19 @@ static bool encode_sort_keys_a(LDAPSortKeyA_ **keys, std::vector<uint8_t> &seq)
 {
     seq.clear();
     std::vector<uint8_t> all;
-    for (size_t i = 0; keys && i < MAX_PTR_ARRAY; i++) {
-        if (!probe_read(&keys[i], sizeof(keys[i]))) return false;
-        if (!keys[i]) break;
-        if (!probe_read(keys[i], sizeof(LDAPSortKeyA_))) return false;
+    for (size_t i = 0; keys; i++) {
+        LDAPSortKeyA_ *k = nullptr;
+        if (!ptr_arr_slot(keys, i, &k)) return false;
+        if (!k) break;
+        if (!probe_read(k, sizeof(LDAPSortKeyA_))) return false;
         bool o1 = true, o2 = true;
-        std::string a = acp_to_utf8_safe(keys[i]->sk_attrtype, &o1);
-        std::string r = acp_to_utf8_safe(keys[i]->sk_matchruleoid, &o2);
+        std::string a = acp_to_utf8_safe(k->sk_attrtype, &o1);
+        std::string r = acp_to_utf8_safe(k->sk_matchruleoid, &o2);
         if (!o1 || !o2) return false;
         std::vector<uint8_t> item;
         if (!ber_write_octets(item, 0x04, a)) return false;
-        if (keys[i]->sk_matchruleoid && !ber_write_octets(item, 0x80, r)) return false;
-        if (keys[i]->sk_reverseorder && !ber_write_bool(item, 0x81, true)) return false;
+        if (k->sk_matchruleoid && !ber_write_octets(item, 0x80, r)) return false;
+        if (k->sk_reverseorder && !ber_write_bool(item, 0x81, true)) return false;
         if (!ber_wrap_constructed(all, 0x30, item)) return false;
     }
     return ber_wrap_constructed(seq, 0x30, all);
@@ -5563,18 +5618,19 @@ static bool encode_sort_keys_w(LDAPSortKeyW_ **keys, std::vector<uint8_t> &seq)
 {
     seq.clear();
     std::vector<uint8_t> all;
-    for (size_t i = 0; keys && i < MAX_PTR_ARRAY; i++) {
-        if (!probe_read(&keys[i], sizeof(keys[i]))) return false;
-        if (!keys[i]) break;
-        if (!probe_read(keys[i], sizeof(LDAPSortKeyW_))) return false;
+    for (size_t i = 0; keys; i++) {
+        LDAPSortKeyW_ *k = nullptr;
+        if (!ptr_arr_slot(keys, i, &k)) return false;
+        if (!k) break;
+        if (!probe_read(k, sizeof(LDAPSortKeyW_))) return false;
         bool o1 = true, o2 = true;
-        std::string a = wide_to_utf8_safe(keys[i]->sk_attrtype, &o1);
-        std::string r = wide_to_utf8_safe(keys[i]->sk_matchruleoid, &o2);
+        std::string a = wide_to_utf8_safe(k->sk_attrtype, &o1);
+        std::string r = wide_to_utf8_safe(k->sk_matchruleoid, &o2);
         if (!o1 || !o2) return false;
         std::vector<uint8_t> item;
         if (!ber_write_octets(item, 0x04, a)) return false;
-        if (keys[i]->sk_matchruleoid && !ber_write_octets(item, 0x80, r)) return false;
-        if (keys[i]->sk_reverseorder && !ber_write_bool(item, 0x81, true)) return false;
+        if (k->sk_matchruleoid && !ber_write_octets(item, 0x80, r)) return false;
+        if (k->sk_reverseorder && !ber_write_bool(item, 0x81, true)) return false;
         if (!ber_wrap_constructed(all, 0x30, item)) return false;
     }
     return ber_wrap_constructed(seq, 0x30, all);
@@ -5669,7 +5725,7 @@ static CDECL ULONG tt_ldap_encode_sort_controlW(LDAP_ *ld, LDAPSortKeyW_ **keys,
 
 static ULONG parse_sort_control_val(const uint8_t *data, size_t len, ULONG *result, std::string &attr_out)
 {
-    if (len > BER_MAX_BYTES || (len && !probe_read(data, len))) return LDAP_PARAM_ERROR;
+    if (len && !probe_read(data, len)) return LDAP_PARAM_ERROR;
     ULONG stag = 0; size_t slen = 0, svpos = 0;
     if (!ber_read_tag_len(data, len, 0, &stag, &slen, &svpos) || stag != 0x30) return LDAP_DECODING_ERROR;
     size_t send = svpos + slen, pos = svpos;
@@ -5696,12 +5752,14 @@ static CDECL ULONG tt_ldap_parse_sort_controlA(LDAP_ *ld, LDAPControlA_ **ctrls,
     }
     if (attr) *attr = nullptr;
     if (!ctrls) { set_ldap_err(s ? &s->pub : nullptr, LDAP_CONTROL_NOT_FOUND); return LDAP_CONTROL_NOT_FOUND; }
-    for (size_t i = 0; i < MAX_PTR_ARRAY && probe_read(&ctrls[i], sizeof(ctrls[i])) && ctrls[i]; i++) {
-        if (!probe_read(ctrls[i], sizeof(LDAPControlA_))) return LDAP_PARAM_ERROR;
+    for (size_t i = 0; ; i++) {
+        LDAPControlA_ *c = nullptr;
+        if (!ptr_arr_slot(ctrls, i, &c) || !c) break;
+        if (!probe_read(c, sizeof(LDAPControlA_))) return LDAP_PARAM_ERROR;
         std::string oid;
-        if (ctrls[i]->ldctl_oid && safe_read_cstr(ctrls[i]->ldctl_oid, oid) && oid == OID_SORT_RESP) {
+        if (c->ldctl_oid && safe_read_cstr(c->ldctl_oid, oid) && oid == OID_SORT_RESP) {
             std::string a;
-            ULONG rc = parse_sort_control_val((const uint8_t *)ctrls[i]->ldctl_value.bv_val, ctrls[i]->ldctl_value.bv_len, result, a);
+            ULONG rc = parse_sort_control_val((const uint8_t *)c->ldctl_value.bv_val, c->ldctl_value.bv_len, result, a);
             if (rc == LDAP_SUCCESS && attr && !a.empty()) *attr = utf8_to_acp_tracked(a);
             return rc;
         }
@@ -5719,12 +5777,14 @@ static CDECL ULONG tt_ldap_parse_sort_controlW(LDAP_ *ld, LDAPControlW_ **ctrls,
     }
     if (attr) *attr = nullptr;
     if (!ctrls) { set_ldap_err(s ? &s->pub : nullptr, LDAP_CONTROL_NOT_FOUND); return LDAP_CONTROL_NOT_FOUND; }
-    for (size_t i = 0; i < MAX_PTR_ARRAY && probe_read(&ctrls[i], sizeof(ctrls[i])) && ctrls[i]; i++) {
-        if (!probe_read(ctrls[i], sizeof(LDAPControlW_))) return LDAP_PARAM_ERROR;
+    for (size_t i = 0; ; i++) {
+        LDAPControlW_ *c = nullptr;
+        if (!ptr_arr_slot(ctrls, i, &c) || !c) break;
+        if (!probe_read(c, sizeof(LDAPControlW_))) return LDAP_PARAM_ERROR;
         bool ok = true;
-        if (ctrls[i]->ldctl_oid && wide_to_utf8_safe(ctrls[i]->ldctl_oid, &ok) == OID_SORT_RESP && ok) {
+        if (c->ldctl_oid && wide_to_utf8_safe(c->ldctl_oid, &ok) == OID_SORT_RESP && ok) {
             std::string a;
-            ULONG rc = parse_sort_control_val((const uint8_t *)ctrls[i]->ldctl_value.bv_val, ctrls[i]->ldctl_value.bv_len, result, a);
+            ULONG rc = parse_sort_control_val((const uint8_t *)c->ldctl_value.bv_val, c->ldctl_value.bv_len, result, a);
             if (rc == LDAP_SUCCESS && attr && !a.empty()) *attr = utf8_to_wide_tracked(a);
             return rc;
         }
@@ -5782,7 +5842,7 @@ static CDECL INT tt_ldap_create_vlv_controlW(LDAP_ *ld, LDAPVLVInfo_ *info, UCHA
 
 static INT parse_vlv_val(const uint8_t *data, size_t len, ULONG *target_pos, ULONG *list_count, BERVAL_ **context, INT *errcode)
 {
-    if (len > BER_MAX_BYTES || (len && !probe_read(data, len))) return (INT)LDAP_PARAM_ERROR;
+    if (len && !probe_read(data, len)) return (INT)LDAP_PARAM_ERROR;
     ULONG stag = 0; size_t slen = 0, svpos = 0;
     if (!ber_read_tag_len(data, len, 0, &stag, &slen, &svpos) || stag != 0x30) return (INT)LDAP_DECODING_ERROR;
     size_t send = svpos + slen, pos = svpos;
@@ -5816,11 +5876,13 @@ static CDECL INT tt_ldap_parse_vlv_controlA(LDAP_ *ld, LDAPControlA_ **ctrls, UL
         return (INT)LDAP_PARAM_ERROR;
     }
     if (!ctrls) { set_ldap_err(s ? &s->pub : nullptr, LDAP_CONTROL_NOT_FOUND); return (INT)LDAP_CONTROL_NOT_FOUND; }
-    for (size_t i = 0; i < MAX_PTR_ARRAY && probe_read(&ctrls[i], sizeof(ctrls[i])) && ctrls[i]; i++) {
-        if (!probe_read(ctrls[i], sizeof(LDAPControlA_))) return (INT)LDAP_PARAM_ERROR;
+    for (size_t i = 0; ; i++) {
+        LDAPControlA_ *c = nullptr;
+        if (!ptr_arr_slot(ctrls, i, &c) || !c) break;
+        if (!probe_read(c, sizeof(LDAPControlA_))) return (INT)LDAP_PARAM_ERROR;
         std::string oid;
-        if (ctrls[i]->ldctl_oid && safe_read_cstr(ctrls[i]->ldctl_oid, oid) && oid == OID_VLV_RESP)
-            return parse_vlv_val((const uint8_t *)ctrls[i]->ldctl_value.bv_val, ctrls[i]->ldctl_value.bv_len, target_pos, list_count, context, errcode);
+        if (c->ldctl_oid && safe_read_cstr(c->ldctl_oid, oid) && oid == OID_VLV_RESP)
+            return parse_vlv_val((const uint8_t *)c->ldctl_value.bv_val, c->ldctl_value.bv_len, target_pos, list_count, context, errcode);
     }
     set_ldap_err(s ? &s->pub : nullptr, LDAP_CONTROL_NOT_FOUND);
     return (INT)LDAP_CONTROL_NOT_FOUND;
@@ -5837,11 +5899,13 @@ static CDECL INT tt_ldap_parse_vlv_controlW(LDAP_ *ld, LDAPControlW_ **ctrls, UL
         return (INT)LDAP_PARAM_ERROR;
     }
     if (!ctrls) { set_ldap_err(s ? &s->pub : nullptr, LDAP_CONTROL_NOT_FOUND); return (INT)LDAP_CONTROL_NOT_FOUND; }
-    for (size_t i = 0; i < MAX_PTR_ARRAY && probe_read(&ctrls[i], sizeof(ctrls[i])) && ctrls[i]; i++) {
-        if (!probe_read(ctrls[i], sizeof(LDAPControlW_))) return (INT)LDAP_PARAM_ERROR;
+    for (size_t i = 0; ; i++) {
+        LDAPControlW_ *c = nullptr;
+        if (!ptr_arr_slot(ctrls, i, &c) || !c) break;
+        if (!probe_read(c, sizeof(LDAPControlW_))) return (INT)LDAP_PARAM_ERROR;
         bool ok = true;
-        if (ctrls[i]->ldctl_oid && wide_to_utf8_safe(ctrls[i]->ldctl_oid, &ok) == OID_VLV_RESP && ok)
-            return parse_vlv_val((const uint8_t *)ctrls[i]->ldctl_value.bv_val, ctrls[i]->ldctl_value.bv_len, target_pos, list_count, context, errcode);
+        if (c->ldctl_oid && wide_to_utf8_safe(c->ldctl_oid, &ok) == OID_VLV_RESP && ok)
+            return parse_vlv_val((const uint8_t *)c->ldctl_value.bv_val, c->ldctl_value.bv_len, target_pos, list_count, context, errcode);
     }
     set_ldap_err(s ? &s->pub : nullptr, LDAP_CONTROL_NOT_FOUND);
     return (INT)LDAP_CONTROL_NOT_FOUND;

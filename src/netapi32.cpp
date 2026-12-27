@@ -11,6 +11,7 @@
 #include "util/guest_probe.h"
 #include "util/code_ptr.h"
 #include "util/str_conv.h"
+#include "util/try_alloc.h"
 #include "fingerprint.h"
 #include "iphlpapi_shared.h"
 #include "netapi32_internal.h"
@@ -73,7 +74,6 @@ enum : DWORD {
 };
 
 constexpr DWORD MAX_PREFERRED_LEN_ = 0xFFFFFFFFu;
-constexpr DWORD MAX_NETAPI_MEMBER_ENTRIES_ = 65536u;
 constexpr DWORD PLATFORM_ID_NT_    = 500;
 constexpr DWORD SV_TYPE_WORKSTATION_ = 0x00000001u;
 constexpr DWORD SV_TYPE_SERVER_      = 0x00000002u;
@@ -3518,12 +3518,14 @@ static WINAPI DWORD tt_NetUserSetGroups(LPCWSTR servername, LPCWSTR username, DW
     if (!read_guest_wstr(username, uname, 256)) return ERROR_NOACCESS;
     if (uname.empty()) return NERR_UserNotFound_;
 
-    size_t arr_bytes = 0;
+    size_t arr_bytes = 0, vec_bytes = 0;
     if (num_entries > 0) {
-        if (num_entries > MAX_NETAPI_MEMBER_ENTRIES_) return ERROR_INVALID_PARAMETER;
         if (!tt::checked_mul((size_t)num_entries, sizeof(GROUP_USERS_INFO_0_), &arr_bytes))
             return ERROR_INVALID_PARAMETER;
         if (!tt_mem_readable(buf, arr_bytes)) return ERROR_NOACCESS;
+        if (!tt::checked_mul((size_t)num_entries, sizeof(std::u16string), &vec_bytes) ||
+            !tt::try_alloc_probe(vec_bytes))
+            return ERROR_NOT_ENOUGH_MEMORY;
     }
     std::vector<std::u16string> desired;
     desired.reserve(std::min<DWORD>(num_entries, 1024u));
@@ -4110,12 +4112,14 @@ static WINAPI DWORD tt_NetGroupSetUsers(LPCWSTR servername, LPCWSTR groupname, D
     if (!read_guest_wstr(groupname, gname, 256)) return ERROR_NOACCESS;
 
     size_t elem_sz = (level == 0) ? sizeof(GROUP_USERS_INFO_0_) : sizeof(GROUP_USERS_INFO_1_);
-    size_t arr_bytes = 0;
+    size_t arr_bytes = 0, vec_bytes = 0;
     if (totalentries > 0) {
-        if (totalentries > MAX_NETAPI_MEMBER_ENTRIES_) return ERROR_INVALID_PARAMETER;
         if (!tt::checked_mul((size_t)totalentries, elem_sz, &arr_bytes))
             return ERROR_INVALID_PARAMETER;
         if (!tt_mem_readable(buf, arr_bytes)) return ERROR_NOACCESS;
+        if (!tt::checked_mul((size_t)totalentries, sizeof(std::u16string), &vec_bytes) ||
+            !tt::try_alloc_probe(vec_bytes))
+            return ERROR_NOT_ENOUGH_MEMORY;
     }
     std::vector<std::u16string> members;
     members.reserve(std::min<DWORD>(totalentries, 1024u));
@@ -4517,11 +4521,15 @@ static void stage_member_inputs(DWORD level, LPBYTE buf, DWORD totalentries, Sta
     if (totalentries == 0) return;
     if (!buf) { in.err = ERROR_INVALID_PARAMETER; return; }
     if (level != 0 && level != 3) { in.err = ERR_INVALID_LEVEL_; return; }
-    if (totalentries > MAX_NETAPI_MEMBER_ENTRIES_) { in.err = ERROR_INVALID_PARAMETER; return; }
     size_t elem_sz = (level == 0) ? sizeof(LOCALGROUP_MEMBERS_INFO_0_) : sizeof(LOCALGROUP_MEMBERS_INFO_3_);
-    size_t bytes = 0;
+    size_t bytes = 0, vec_bytes = 0;
     if (!tt::checked_mul((size_t)totalentries, elem_sz, &bytes)) { in.err = ERROR_INVALID_PARAMETER; return; }
     if (!tt_mem_readable(buf, bytes)) { in.err = ERROR_NOACCESS; return; }
+    size_t item_sz = (level == 0) ? sizeof(tt_sec::sid_buf) : sizeof(std::u16string);
+    if (!tt::checked_mul((size_t)totalentries, item_sz, &vec_bytes) || !tt::try_alloc_probe(vec_bytes)) {
+        in.err = ERROR_NOT_ENOUGH_MEMORY;
+        return;
+    }
 
     if (level == 0) {
         in.sids.reserve(std::min<DWORD>(totalentries, 1024u));

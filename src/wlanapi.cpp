@@ -15,6 +15,7 @@
 #include "util/poll_eintr.h"
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include <new>
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
@@ -558,21 +559,24 @@ void copy_utf8_to_wbuf(const std::string &s, WCHAR *dst, size_t cap)
     dst[len] = 0;
 }
 
-constexpr size_t WLAN_MAX_BLOB_SIZE  = 1024 * 1024;
-constexpr size_t WLAN_MAX_STR_CHARS  = 512 * 1024;
-constexpr size_t WLAN_MAX_PROFILES   = 256;
-
-bool bounded_wcslen(const WCHAR *s, size_t max_chars, size_t *out_len)
+bool read_wlan_str(const WCHAR *s, std::u16string &out, bool *oom = nullptr)
 {
-    return s && tt_safe_cwcsnlen(s, max_chars + 1, out_len);
-}
-
-bool read_wlan_str(const WCHAR *s, size_t max_chars, std::u16string &out)
-{
+    if (oom) *oom = false;
+    out.clear();
+    if (!s) return false;
     size_t len = 0;
-    if (!bounded_wcslen(s, max_chars, &len)) return false;
+    if (!tt_safe_cwcsnlen(s, SIZE_MAX / sizeof(WCHAR), &len)) return false;
+    size_t bytes = 0;
+    if (!tt::checked_mul(len, sizeof(WCHAR), &bytes)) {
+        if (oom) *oom = true;
+        return false;
+    }
+    if (bytes && !tt::try_alloc_probe(bytes)) {
+        if (oom) *oom = true;
+        return false;
+    }
     out.resize(len);
-    if (len && !tt_peek_copy(out.data(), s, len * sizeof(WCHAR))) return false;
+    if (bytes && !tt_peek_copy(out.data(), s, bytes)) return false;
     return true;
 }
 
@@ -795,7 +799,6 @@ bool nl_send_recv(int fd, const void *req, size_t req_len, uint32_t seq,
         if (peek < 0) break;
         if (peek == 0) { ok = true; break; }
         size_t need = (size_t)peek;
-        if (need > WLAN_MAX_BLOB_SIZE) need = WLAN_MAX_BLOB_SIZE;
         if (need > buf_cap) {
             BYTE *nb = (BYTE *)realloc(buf, need);
             if (!nb) break;
@@ -2191,7 +2194,7 @@ static WINAPI DWORD tt_WlanGetProfile(HANDLE hClientHandle, const GUID *pInterfa
         !tt_mem_writable(pstrProfileXml, sizeof *pstrProfileXml) ||
         (pdwFlags && !tt_mem_writable(pdwFlags, sizeof *pdwFlags)) ||
         (pdwGrantedAccess && !tt_mem_writable(pdwGrantedAccess, sizeof *pdwGrantedAccess)) ||
-        !read_wlan_str(strProfileName, WLAN_MAX_STR_CHARS, want) || want.empty())
+        !read_wlan_str(strProfileName, want) || want.empty())
         return ERR_INVALID_PARAMETER_;
     DWORD herr = check_handle(hClientHandle);
     if (herr) return herr;
@@ -2227,7 +2230,9 @@ static WINAPI DWORD tt_WlanSetProfile(HANDLE hClientHandle, const GUID *pInterfa
     if (!hClientHandle || !pInterfaceGuid || !strProfileXml || pReserved || !pdwReasonCode)
         return ERR_INVALID_PARAMETER_;
     std::u16string xml_copy;
-    if (!read_wlan_str(strProfileXml, WLAN_MAX_STR_CHARS, xml_copy)) return ERR_INVALID_PARAMETER_;
+    bool oom = false;
+    if (!read_wlan_str(strProfileXml, xml_copy, &oom))
+        return oom ? ERR_NOT_ENOUGH_MEMORY_ : ERR_INVALID_PARAMETER_;
     DWORD herr = check_handle(hClientHandle);
     if (herr) return herr;
     wlan_if_snap snap;
@@ -2260,18 +2265,14 @@ static WINAPI DWORD tt_WlanSetProfile(HANDLE hClientHandle, const GUID *pInterfa
             }
         }
         if (!found) {
-            if (c.profiles.size() >= WLAN_MAX_PROFILES) {
-                rc = ERR_NOT_ENOUGH_MEMORY_;
-            } else {
-                wlan_profile np;
-                np.name = std::move(name);
-                np.xml = std::move(xml_copy);
-                np.flags = dwFlags;
-                c.profiles.push_back(std::move(np));
-                reason = WLAN_REASON_SUCCESS;
-                write_reason = true;
-                rc = ERR_SUCCESS_;
-            }
+            wlan_profile np;
+            np.name = std::move(name);
+            np.xml = std::move(xml_copy);
+            np.flags = dwFlags;
+            c.profiles.push_back(std::move(np));
+            reason = WLAN_REASON_SUCCESS;
+            write_reason = true;
+            rc = ERR_SUCCESS_;
         }
     }
     if (write_reason) *pdwReasonCode = reason;
@@ -2283,7 +2284,7 @@ static WINAPI DWORD tt_WlanDeleteProfile(HANDLE hClientHandle, const GUID *pInte
 {
     std::u16string want;
     if (!hClientHandle || !pInterfaceGuid || pReserved ||
-        !read_wlan_str(strProfileName, WLAN_MAX_STR_CHARS, want) || want.empty())
+        !read_wlan_str(strProfileName, want) || want.empty())
         return ERR_INVALID_PARAMETER_;
     DWORD herr = check_handle(hClientHandle);
     if (herr) return herr;
@@ -2304,8 +2305,8 @@ static WINAPI DWORD tt_WlanRenameProfile(HANDLE hClientHandle, const GUID *pInte
 {
     std::u16string oldn, newn;
     if (!hClientHandle || !pInterfaceGuid || pReserved ||
-        !read_wlan_str(strOldProfileName, WLAN_MAX_STR_CHARS, oldn) || oldn.empty() ||
-        !read_wlan_str(strNewProfileName, WLAN_MAX_STR_CHARS, newn) || newn.empty())
+        !read_wlan_str(strOldProfileName, oldn) || oldn.empty() ||
+        !read_wlan_str(strNewProfileName, newn) || newn.empty())
         return ERR_INVALID_PARAMETER_;
     DWORD herr = check_handle(hClientHandle);
     if (herr) return herr;
@@ -2332,7 +2333,7 @@ static WINAPI DWORD tt_WlanGetProfileCustomUserData(HANDLE hClientHandle, const 
     std::u16string want;
     if (!hClientHandle || !pInterfaceGuid || pReserved || !pdwDataSize || !ppData ||
         !tt_mem_writable(pdwDataSize, sizeof *pdwDataSize) || !tt_mem_writable(ppData, sizeof *ppData) ||
-        !read_wlan_str(strProfileName, WLAN_MAX_STR_CHARS, want) || want.empty())
+        !read_wlan_str(strProfileName, want) || want.empty())
         return ERR_INVALID_PARAMETER_;
     DWORD herr = check_handle(hClientHandle);
     if (herr) return herr;
@@ -2363,8 +2364,8 @@ static WINAPI DWORD tt_WlanSetProfileCustomUserData(HANDLE hClientHandle, const 
 {
     std::u16string want;
     if (!hClientHandle || !pInterfaceGuid || pReserved ||
-        !read_wlan_str(strProfileName, WLAN_MAX_STR_CHARS, want) || want.empty() ||
-        (dwDataSize && !pData) || dwDataSize > WLAN_MAX_BLOB_SIZE)
+        !read_wlan_str(strProfileName, want) || want.empty() ||
+        (dwDataSize && (!pData || !tt_mem_readable(pData, dwDataSize))))
         return ERR_INVALID_PARAMETER_;
     DWORD herr = check_handle(hClientHandle);
     if (herr) return herr;
@@ -2373,8 +2374,9 @@ static WINAPI DWORD tt_WlanSetProfileCustomUserData(HANDLE hClientHandle, const 
 
     std::vector<BYTE> data_copy;
     if (dwDataSize) {
-        if (!tt_mem_readable(pData, dwDataSize)) return ERR_INVALID_PARAMETER_;
-        data_copy.assign(pData, pData + dwDataSize);
+        if (!tt::try_alloc_probe(dwDataSize)) return ERR_NOT_ENOUGH_MEMORY_;
+        data_copy.resize(dwDataSize);
+        if (!tt_peek_copy(data_copy.data(), pData, dwDataSize)) return ERR_INVALID_PARAMETER_;
     }
     wlan_state &st = state();
     tt::ScopedLock l(st.lock);
@@ -2437,7 +2439,7 @@ static WINAPI DWORD tt_WlanSetProfilePosition(HANDLE hClientHandle, const GUID *
 {
     std::u16string want;
     if (!hClientHandle || !pInterfaceGuid || pReserved ||
-        !read_wlan_str(strProfileName, WLAN_MAX_STR_CHARS, want) || want.empty())
+        !read_wlan_str(strProfileName, want) || want.empty())
         return ERR_INVALID_PARAMETER_;
     DWORD herr = check_handle(hClientHandle);
     if (herr) return herr;
@@ -2465,8 +2467,8 @@ static WINAPI DWORD tt_WlanSetProfileEapUserData(HANDLE hClientHandle, const GUI
 {
     std::u16string want;
     if (!hClientHandle || !pInterfaceGuid || pReserved ||
-        !read_wlan_str(strProfileName, WLAN_MAX_STR_CHARS, want) || want.empty() ||
-        (dwEapUserDataSize && !pbEapUserData) || dwEapUserDataSize > WLAN_MAX_BLOB_SIZE)
+        !read_wlan_str(strProfileName, want) || want.empty() ||
+        (dwEapUserDataSize && (!pbEapUserData || !tt_mem_readable(pbEapUserData, dwEapUserDataSize))))
         return ERR_INVALID_PARAMETER_;
     DWORD herr = check_handle(hClientHandle);
     if (herr) return herr;
@@ -2475,8 +2477,9 @@ static WINAPI DWORD tt_WlanSetProfileEapUserData(HANDLE hClientHandle, const GUI
 
     std::vector<BYTE> eap_copy;
     if (dwEapUserDataSize) {
-        if (!tt_mem_readable(pbEapUserData, dwEapUserDataSize)) return ERR_INVALID_PARAMETER_;
-        eap_copy.assign(pbEapUserData, pbEapUserData + dwEapUserDataSize);
+        if (!tt::try_alloc_probe(dwEapUserDataSize)) return ERR_NOT_ENOUGH_MEMORY_;
+        eap_copy.resize(dwEapUserDataSize);
+        if (!tt_peek_copy(eap_copy.data(), pbEapUserData, dwEapUserDataSize)) return ERR_INVALID_PARAMETER_;
     }
     wlan_state &st = state();
     tt::ScopedLock l(st.lock);
@@ -2495,10 +2498,11 @@ static WINAPI DWORD tt_WlanSetProfileEapXmlUserData(HANDLE hClientHandle, const 
                                                     const WCHAR *strEapXmlUserData, void *pReserved)
 {
     std::u16string want, eap_xml_copy;
+    bool oom = false;
     if (!hClientHandle || !pInterfaceGuid || pReserved ||
-        !read_wlan_str(strProfileName, WLAN_MAX_STR_CHARS, want) || want.empty() ||
-        !read_wlan_str(strEapXmlUserData, WLAN_MAX_STR_CHARS, eap_xml_copy))
-        return ERR_INVALID_PARAMETER_;
+        !read_wlan_str(strProfileName, want) || want.empty() ||
+        !read_wlan_str(strEapXmlUserData, eap_xml_copy, &oom))
+        return oom ? ERR_NOT_ENOUGH_MEMORY_ : ERR_INVALID_PARAMETER_;
     DWORD herr = check_handle(hClientHandle);
     if (herr) return herr;
     wlan_if_snap snap;
@@ -2521,7 +2525,7 @@ static WINAPI DWORD tt_WlanSaveTemporaryProfile(HANDLE hClientHandle, const GUID
 {
     std::u16string want;
     if (!hClientHandle || !pInterfaceGuid || pReserved ||
-        !read_wlan_str(strProfileName, WLAN_MAX_STR_CHARS, want) || want.empty())
+        !read_wlan_str(strProfileName, want) || want.empty())
         return ERR_INVALID_PARAMETER_;
     DWORD herr = check_handle(hClientHandle);
     if (herr) return herr;
@@ -2609,11 +2613,15 @@ static WINAPI DWORD tt_WlanSetFilterList(HANDLE hClientHandle, DWORD wlanFilterL
         if (!tt_mem_readable(pNetworkList, offsetof(DOT11_NETWORK_LIST_, Network)))
             return ERR_INVALID_PARAMETER_;
         DWORD n = pNetworkList->dwNumberOfItems;
-        if (n > 4096) return ERR_INVALID_PARAMETER_;
         if (n > 0) {
-            if (!tt_mem_readable(pNetworkList->Network, (size_t)n * sizeof(DOT11_NETWORK_)))
+            size_t bytes = 0;
+            if (!tt::checked_mul((size_t)n, sizeof(DOT11_NETWORK_), &bytes) ||
+                !tt_mem_readable(pNetworkList->Network, bytes))
                 return ERR_INVALID_PARAMETER_;
-            items.assign(pNetworkList->Network, pNetworkList->Network + n);
+            if (!tt::try_alloc_probe(bytes)) return ERR_NOT_ENOUGH_MEMORY_;
+            items.resize(n);
+            if (!tt_peek_copy(items.data(), pNetworkList->Network, bytes))
+                return ERR_INVALID_PARAMETER_;
         }
     }
     {
@@ -2654,9 +2662,10 @@ static WINAPI DWORD tt_WlanGetSecuritySettings(HANDLE hClientHandle, DWORD Secur
 static WINAPI DWORD tt_WlanSetSecuritySettings(HANDLE hClientHandle, DWORD SecurableObject, const WCHAR *strModifiedSDDL)
 {
     std::u16string sddl_copy;
+    bool oom = false;
     if (!hClientHandle || SecurableObject >= 17 ||
-        !read_wlan_str(strModifiedSDDL, WLAN_MAX_STR_CHARS, sddl_copy) || sddl_copy.empty())
-        return ERR_INVALID_PARAMETER_;
+        !read_wlan_str(strModifiedSDDL, sddl_copy, &oom) || sddl_copy.empty())
+        return oom ? ERR_NOT_ENOUGH_MEMORY_ : ERR_INVALID_PARAMETER_;
     DWORD herr = check_handle(hClientHandle);
     if (herr) return herr;
     wlan_state &st = state();
@@ -2669,14 +2678,15 @@ static WINAPI DWORD tt_WlanExtractPsdIEDataList(HANDLE hClientHandle, DWORD dwIe
                                                 const WCHAR *strFormat, void *pReserved, WLAN_RAW_DATA_LIST_ **ppPsdIEDataList)
 {
     std::u16string fmt;
-    if (!hClientHandle || !dwIeDataSize || dwIeDataSize > WLAN_MAX_BLOB_SIZE || !pRawIeData || pReserved ||
+    if (!hClientHandle || !dwIeDataSize || !pRawIeData || pReserved ||
         !ppPsdIEDataList || !tt_mem_writable(ppPsdIEDataList, sizeof *ppPsdIEDataList) ||
-        !read_wlan_str(strFormat, WLAN_MAX_STR_CHARS, fmt) || fmt.empty() ||
+        !read_wlan_str(strFormat, fmt) || fmt.empty() ||
         !tt_mem_readable(pRawIeData, dwIeDataSize))
         return ERR_INVALID_PARAMETER_;
     DWORD herr = check_handle(hClientHandle);
     if (herr) return herr;
 
+    if (!tt::try_alloc_probe(dwIeDataSize)) return ERR_NOT_ENOUGH_MEMORY_;
     std::vector<BYTE> raw(dwIeDataSize);
     if (!tt_peek_copy(raw.data(), pRawIeData, dwIeDataSize)) return ERR_INVALID_PARAMETER_;
 
@@ -2717,7 +2727,7 @@ static WINAPI DWORD tt_WlanSetPsdIEDataList(HANDLE hClientHandle, const WCHAR *s
                                             const WLAN_RAW_DATA_LIST_ *, void *pReserved)
 {
     std::u16string fmt;
-    if (!hClientHandle || pReserved || !read_wlan_str(strFormat, WLAN_MAX_STR_CHARS, fmt) || fmt.empty())
+    if (!hClientHandle || pReserved || !read_wlan_str(strFormat, fmt) || fmt.empty())
         return ERR_INVALID_PARAMETER_;
     DWORD herr = check_handle(hClientHandle);
     if (herr) return herr;

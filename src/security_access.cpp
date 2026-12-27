@@ -553,14 +553,12 @@ static WINAPI NTSTATUS_S tt_NtAccessCheckByType(SD_ *sd, void *self, HANDLE toke
 static NTSTATUS_S check_result_list(const SD_ *sd, const void *self, HANDLE token_h, DWORD desired, const OBJECT_TYPE_LIST_ *list, ULONG nlist,
                                     const GENERIC_MAPPING_ *map, void *privs, ULONG *privlen, tt::TryBuf &g_out, tt::TryBuf &s_out, bool probe_privs = true)
 {
-    constexpr ULONG MAX_OTL_LIST = 65536u;
     NTSTATUS pst = 0;
     size_t list_bytes = 0;
     if (!tt::checked_mul((size_t)nlist, sizeof(OBJECT_TYPE_LIST_), &list_bytes)) return (NTSTATUS_S)0xC0000005;
     sid_buf self_sid;
     if (!self_copy(self, self_sid, &pst)) return (NTSTATUS_S)pst;
     if (!tt_probe_read_range(list, list_bytes, &pst)) return (NTSTATUS_S)pst;
-    if (nlist > MAX_OTL_LIST) return (NTSTATUS_S)0xC000009A;   /* STATUS_INSUFFICIENT_RESOURCES */
     tt::TryBuf lcopy_buf, guids_buf;
     if (!lcopy_buf.append(list, list_bytes)) return (NTSTATUS_S)0xC000009A;
     const OBJECT_TYPE_LIST_ *lcopy = (const OBJECT_TYPE_LIST_ *)lcopy_buf.data();
@@ -587,15 +585,13 @@ static NTSTATUS_S check_result_list(const SD_ *sd, const void *self, HANDLE toke
             return (NTSTATUS_S)0xC000000D;
     }
     ac_out priv_res = {};
+    const GUID *anc[5] = {};
     for (ULONG i = 0; i < nlist; i++) {
+        ULONG lvl = lcopy[i].Level;
+        anc[lvl] = &guids[i];
         const GUID *types[5];
         int n = 0;
-        for (ULONG j = i + 1, lvl = (ULONG)lcopy[i].Level + 1; j-- > 0 && n < 5; ) {   /* the element and its ancestors */
-            if ((ULONG)lcopy[j].Level < lvl) {
-                types[n++] = &guids[j];
-                lvl = lcopy[j].Level;
-            }
-        }
+        for (ULONG l = lvl + 1; l-- > 0; ) types[n++] = anc[l];
         ac_out r = {};
         access_check(v, tk, desired, &lmap, self, types, n, r);
         if (i == 0) priv_res = r;
@@ -1454,7 +1450,6 @@ static constexpr DWORD LSA_POLICY_READ_              = 0x00020006u;
 static constexpr DWORD LSA_POLICY_WRITE_             = 0x000207F8u;
 static constexpr DWORD LSA_POLICY_EXECUTE_           = 0x00020801u;
 static constexpr DWORD LSA_POLICY_ALL_ACCESS_        = 0x000F0FFFu;
-static constexpr size_t LSA_MAX_RIGHTS_REG_BYTES_    = 1024u * 1024u;
 
 static pthread_mutex_t lsa_rights_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -1509,10 +1504,16 @@ static LONG lsa_validate_sid_subkey(const void *sid, std::u16string &subkey_out)
 static LONG lsa_parse_rights_array(const void *rights_in, ULONG count, std::vector<std::u16string> &out)
 {
     out.clear();
-    if (!rights_in || count == 0 || count > 4096) return ST_LSA_INVALID_PARAMETER_;
+    if (!rights_in || count == 0) return ST_LSA_INVALID_PARAMETER_;
     NTSTATUS pst = 0;
-    if (!tt_probe_read_range(rights_in, (size_t)count * sizeof(LSA_UNICODE_STRING_), &pst))
+    size_t arr_bytes = 0, vec_bytes = 0;
+    if (!tt::checked_mul((size_t)count, sizeof(LSA_UNICODE_STRING_), &arr_bytes))
+        return (LONG)0xC0000005;
+    if (!tt_probe_read_range(rights_in, arr_bytes, &pst))
         return (LONG)pst;
+    if (!tt::checked_mul((size_t)count, sizeof(std::u16string), &vec_bytes) ||
+        !tt::try_alloc_probe(vec_bytes))
+        return ST_LSA_INSUFFICIENT_RESOURCES_;
     const auto *arr = (const LSA_UNICODE_STRING_ *)rights_in;
     out.reserve(count);
     for (ULONG i = 0; i < count; i++) {
@@ -1551,7 +1552,7 @@ static bool lsa_reg_read_rights(const std::u16string &subkey, std::vector<std::u
 
     DWORD type = 0, cb = 0;
     LONG r = reg_query(hk, u"Rights", NULL, &type, NULL, &cb);
-    if (r != 0 || type != 7 /* REG_MULTI_SZ */ || cb < 2 || cb > LSA_MAX_RIGHTS_REG_BYTES_) {
+    if (r != 0 || type != 7 /* REG_MULTI_SZ */ || cb < 2 || !tt::try_alloc_probe(cb)) {
         reg_close(hk);
         return false;
     }
@@ -1589,17 +1590,22 @@ static bool lsa_reg_write_rights(const std::u16string &subkey, const std::vector
     if (reg_create(hklm, subkey.c_str(), 0, NULL, 0, 0x20006 /* KEY_WRITE */, NULL, &hk, NULL) != 0 || !hk)
         return false;
 
-    std::vector<char16_t> multi;
+    tt::TryBuf multi;
+    const char16_t nul = u'\0';
     for (const auto &s : list) {
-        if ((multi.size() + s.size() + 2) * sizeof(char16_t) > LSA_MAX_RIGHTS_REG_BYTES_) {
+        size_t bytes = 0;
+        if (!tt::checked_mul(s.size(), sizeof(char16_t), &bytes) ||
+            (bytes && !multi.append(s.data(), bytes)) ||
+            !multi.append(&nul, sizeof nul)) {
             reg_close(hk);
             return false;
         }
-        multi.insert(multi.end(), s.begin(), s.end());
-        multi.push_back(u'\0');
     }
-    multi.push_back(u'\0');
-    LONG r = reg_set(hk, u"Rights", 0, 7 /* REG_MULTI_SZ */, (const BYTE *)multi.data(), (DWORD)(multi.size() * sizeof(char16_t)));
+    if (!multi.append(&nul, sizeof nul) || multi.size() > UINT32_MAX) {
+        reg_close(hk);
+        return false;
+    }
+    LONG r = reg_set(hk, u"Rights", 0, 7 /* REG_MULTI_SZ */, (const BYTE *)multi.data(), (DWORD)multi.size());
     reg_close(hk);
     return r == 0;
 }

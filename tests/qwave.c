@@ -1688,7 +1688,7 @@ static void test_fwpuclnt_review346(void)
         CHECK(p_FwpmFilterAdd0(a, &f, NULL, &id) == ERROR_SUCCESS);
         CHECK(p_FwpmFilterDeleteByKey0(a, &kFX) == ERROR_SUCCESS);
 
-        /* H1: one filter's providerData plus condition values have one 16 MiB budget */
+        /* H1/H20-S5-35: filters with >16 MiB combined providerData + condition values succeed (no artificial cap) */
         FWP_BYTE_BLOB big = { 9u * 1024 * 1024, NULL };
         big.data = (UINT8 *)calloc(1, big.size);
         if (big.data) {
@@ -1699,10 +1699,12 @@ static void test_fwpuclnt_review346(void)
                 two[i].conditionValue.type = FWP_BYTE_BLOB_TYPE; two[i].conditionValue.byteBlob = &big;
             }
             f.numFilterConditions = 2; f.filterCondition = two;
-            CHECK(p_FwpmFilterAdd0(a, &f, NULL, &id) == (DWORD)FWP_E_INVALID_PARAMETER);
+            CHECK(p_FwpmFilterAdd0(a, &f, NULL, &id) == ERROR_SUCCESS);
+            CHECK(p_FwpmFilterDeleteByKey0(a, &kFX) == ERROR_SUCCESS);
             f.numFilterConditions = 1;
             f.providerData.size = 8u * 1024 * 1024; f.providerData.data = big.data;
-            CHECK(p_FwpmFilterAdd0(a, &f, NULL, &id) == (DWORD)FWP_E_INVALID_PARAMETER);
+            CHECK(p_FwpmFilterAdd0(a, &f, NULL, &id) == ERROR_SUCCESS);
+            CHECK(p_FwpmFilterDeleteByKey0(a, &kFX) == ERROR_SUCCESS);
             f.providerData.size = 0; f.providerData.data = NULL;
             CHECK(p_FwpmFilterAdd0(a, &f, NULL, &id) == ERROR_SUCCESS);
             CHECK(p_FwpmFilterGetByKey0(a, &kFX, &fo) == ERROR_SUCCESS && fo);

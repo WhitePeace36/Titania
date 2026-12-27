@@ -177,7 +177,7 @@ static void test_h8p3_access_check_result_list(void)
                                      (PPRIVILEGE_SET)priv_buf, &priv_len, granted, status);
     CHECK(!ok && GetLastError() == ERROR_NOACCESS, "overflow nlist ok=%d err=%lu", ok, (unsigned long)GetLastError());
 
-    /* 2e: Valid mapped nlist = 65537 (> 65536 cap) -> ERROR_NO_SYSTEM_RESOURCES / STATUS_INSUFFICIENT_RESOURCES */
+    /* 2e: Valid mapped nlist = 65537 succeeds without artificial 65536 cap (H20-S5-37) */
     const DWORD big_n = 65537u;
     OBJECT_TYPE_LIST *big_list = (OBJECT_TYPE_LIST *)VirtualAlloc(NULL, big_n * sizeof(OBJECT_TYPE_LIST), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     DWORD *big_g = (DWORD *)VirtualAlloc(NULL, big_n * sizeof(DWORD), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
@@ -196,8 +196,9 @@ static void test_h8p3_access_check_result_list(void)
         SetLastError(0);
         ok = AccessCheckByTypeResultList(sd, NULL, imp_tok, 0x00010001u, big_list, big_n, &gm,
                                          (PPRIVILEGE_SET)priv_buf, &priv_len, big_g, big_s);
-        CHECK(!ok && GetLastError() == ERROR_NO_SYSTEM_RESOURCES,
-              "nlist=65537 Win32 ok=%d err=%lu (expected 1450)", ok, (unsigned long)GetLastError());
+        CHECK(ok && big_s[0] == 0 && big_s[big_n - 1] == 0 && (big_g[0] & 0x00010001u) == 0x00010001u,
+              "nlist=65537 Win32 ok=%d err=%lu st0=%lu stLast=%lu",
+              ok, (unsigned long)GetLastError(), (unsigned long)big_s[0], (unsigned long)big_s[big_n - 1]);
 
         typedef LONG (WINAPI *fn_NtACRL)(PSECURITY_DESCRIPTOR, PSID, HANDLE, DWORD, POBJECT_TYPE_LIST, ULONG,
                                          PGENERIC_MAPPING, PPRIVILEGE_SET, PULONG, LPDWORD, LONG *);
@@ -207,7 +208,8 @@ static void test_h8p3_access_check_result_list(void)
             ULONG np = sizeof priv_buf;
             LONG st = pNtACRL(sd, NULL, imp_tok, 0x00010001u, big_list, big_n, &gm,
                               (PPRIVILEGE_SET)priv_buf, &np, big_g, (LONG *)big_s);
-            CHECK(st == STATUS_INSUFFICIENT_RESOURCES, "nlist=65537 Nt st=%#lx (expected 0xC000009A)", (unsigned long)st);
+            CHECK(st == 0 && big_s[0] == 0 && big_s[big_n - 1] == 0,
+                  "nlist=65537 Nt st=%#lx", (unsigned long)st);
         }
     }
     if (big_list) VirtualFree(big_list, 0, MEM_RELEASE);
