@@ -1451,7 +1451,7 @@ static void test_oleclip(void)
         clip = NULL;
     }
 
-    /* Live owner accepting SetData -> SetData(fRelease=FALSE) duplicates IStream/GDI/ENHMF cleanly */
+    /* Live owner accepting SetData -> delegates to owner without injecting synthetic Win32 clipboard data (Win11 26100 S150-RP-23) */
     ClipOwnerW7 acc = { { &g_co_vtbl }, 1, S_OK, 0 };
     CHECK(OleSetClipboard(&acc.iface) == E_NOTIMPL);
     CHECK(OleGetClipboard(&clip) == S_OK && clip);
@@ -1468,6 +1468,7 @@ static void test_oleclip(void)
         STGMEDIUM m; memset(&m, 0, sizeof m);
         m.tymed = TYMED_ISTREAM; m.pstm = stm;
         CHECK(IDataObject_SetData(clip, &f, &m, FALSE) == S_OK);
+        CHECK(acc.set_calls == 1);
         /* Caller still owns stm and can read it */
         LARGE_INTEGER z = { 0 };
         CHECK(IStream_Seek(stm, z, STREAM_SEEK_SET, NULL) == S_OK);
@@ -1477,13 +1478,7 @@ static void test_oleclip(void)
 
         FORMATETC fg = { cf_s, NULL, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
         STGMEDIUM mg; memset(&mg, 0, sizeof mg);
-        CHECK(IDataObject_GetData(clip, &fg, &mg) == S_OK);
-        if (mg.tymed == TYMED_HGLOBAL && mg.hGlobal) {
-            void *p = GlobalLock(mg.hGlobal);
-            CHECK(p && memcmp(p, "ClipStmW7", 9) == 0);
-            GlobalUnlock(mg.hGlobal);
-            ReleaseStgMedium(&mg);
-        }
+        CHECK(IDataObject_GetData(clip, &fg, &mg) == DV_E_FORMATETC);
     }
 
     /* SetData(fRelease=FALSE) with TYMED_GDI (HBITMAP) */
@@ -1496,13 +1491,13 @@ static void test_oleclip(void)
         STGMEDIUM m; memset(&m, 0, sizeof m);
         m.tymed = TYMED_GDI; m.hBitmap = hbm;
         CHECK(IDataObject_SetData(clip, &f, &m, FALSE) == S_OK);
+        CHECK(acc.set_calls == 2);
         BITMAP bm; memset(&bm, 0, sizeof bm);
         CHECK(GetObjectW(hbm, sizeof bm, &bm) > 0 && bm.bmWidth == 8);
         DeleteObject(hbm);
 
         STGMEDIUM mg; memset(&mg, 0, sizeof mg);
-        CHECK(IDataObject_GetData(clip, &f, &mg) == S_OK && mg.tymed == TYMED_GDI && mg.hBitmap != NULL);
-        if (mg.hBitmap) ReleaseStgMedium(&mg);
+        CHECK(IDataObject_GetData(clip, &f, &mg) == DV_E_FORMATETC);
     }
 
     /* SetData(fRelease=FALSE) with TYMED_ENHMF */
@@ -1516,12 +1511,12 @@ static void test_oleclip(void)
             STGMEDIUM m; memset(&m, 0, sizeof m);
             m.tymed = TYMED_ENHMF; m.hEnhMetaFile = hemf;
             CHECK(IDataObject_SetData(clip, &f, &m, FALSE) == S_OK);
+            CHECK(acc.set_calls == 3);
             CHECK(GetEnhMetaFileBits(hemf, 0, NULL) > 0);
             DeleteEnhMetaFile(hemf);
 
             STGMEDIUM mg; memset(&mg, 0, sizeof mg);
-            CHECK(IDataObject_GetData(clip, &f, &mg) == S_OK && mg.tymed == TYMED_ENHMF && mg.hEnhMetaFile != NULL);
-            if (mg.hEnhMetaFile) ReleaseStgMedium(&mg);
+            CHECK(IDataObject_GetData(clip, &f, &mg) == DV_E_FORMATETC);
         }
     }
 

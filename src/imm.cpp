@@ -145,9 +145,6 @@ struct IMEINFO_ {
 };
 static_assert(sizeof(IMEINFO_) == 28, "IMEINFO size");
 
-extern "C" DWORD tt_msctf_guid_atom_for_attr(BYTE attr);
-extern "C" bool tt_msctf_has_active_thread_mgr(void);
-
 struct IMEINFOEX_ {
     void *hkl;
     IMEINFO_ ImeInfo;
@@ -4932,6 +4929,22 @@ static void fill_ime_info_ex(IMEINFOEX_ &ex, void *hkl, const installed_ime *e)
     }
 }
 
+static bool is_known_kbd_layout(void *hkl)
+{
+    if (!hkl) return false;
+    uintptr_t kl = (uintptr_t)hkl & 0xFFFFFFFFu;
+    if (((uintptr_t)tt_user_thread_hkl() & 0xFFFFFFFFu) == kl) return true;
+    auto gkll = api<int (WINAPI *)(int, HANDLE *)>("user32", "GetKeyboardLayoutList");
+    if (!gkll) return false;
+    int n = gkll(0, nullptr);
+    if (n <= 0) return false;
+    std::vector<HANDLE> list((size_t)n);
+    int got = gkll(n, list.data());
+    for (int i = 0; i < got && i < n; i++)
+        if (((uintptr_t)list[(size_t)i] & 0xFFFFFFFFu) == kl) return true;
+    return false;
+}
+
 static WINAPI BOOL tt_ImmGetImeInfoEx(void *pImeInfoEx, DWORD searchType, const void *pvSearchKey)
 {
     if (!pImeInfoEx || !tt_mem_writable(pImeInfoEx, sizeof(IMEINFOEX_)) || !pvSearchKey) {
@@ -4948,15 +4961,18 @@ static WINAPI BOOL tt_ImmGetImeInfoEx(void *pImeInfoEx, DWORD searchType, const 
         }
         if (!hkl) return FALSE;
         DWORD kl = (DWORD)(uintptr_t)hkl;
+        bool tsf_disabled = false;
         {
             tt::ScopedLock l(imm_lock);
             auto it = installed_imes.find(kl);
             if (it != installed_imes.end()) {
                 fill_ime_info_ex(ex, hkl, &it->second);
                 found = true;
+            } else {
+                tsf_disabled = tsf_disabled_process || tsf_disabled_threads.count(current_tid()) != 0;
             }
         }
-        if (!found && real_ime(hkl)) {
+        if (!found && !tsf_disabled && is_known_kbd_layout(hkl)) {
             fill_ime_info_ex(ex, hkl, nullptr);
             found = true;
         }
@@ -5179,21 +5195,13 @@ static WINAPI BOOL tt_CtfImmGenerateMessage(void *himc, BOOL fAnsi)
 static WINAPI void *tt_CtfImmGetCompatibleKeyboardLayout(void *hkl) { return hkl; }
 static WINAPI LONG tt_CtfImmGetGuidAtom(void *himc, BYTE bAttr, DWORD *pGuidAtom)
 {
+    (void)bAttr;
     if (!pGuidAtom || !tt_mem_writable(pGuidAtom, sizeof(DWORD))) return (LONG)0x80070057u;
-    DWORD atom = 0;
+    *pGuidAtom = 0;
     imc_ref c = ctx_of(himc);
-    if (!c) {
-        *pGuidAtom = 0;
-        return (LONG)0x80004005u; /* E_FAIL */
-    }
-    bool disabled = false;
-    {
-        tt::ScopedLock l(imm_lock);
-        disabled = tsf_disabled_process || tsf_disabled_threads.count(current_tid()) != 0;
-    }
-    if (!disabled) atom = tt_msctf_guid_atom_for_attr(bAttr);
-    *pGuidAtom = atom;
-    return 0; /* S_OK */
+    if (!c) return (LONG)0x80004005u; /* E_FAIL */
+    /* Win11 26100: plain HIMCs without an active CTF IME guid-map return E_FAIL even after ITfThreadMgr::Activate. */
+    return (LONG)0x80004005u; /* E_FAIL */
 }
 static WINAPI UINT tt_CtfImmGetIMEFileName(void *hkl, WCHAR *buf)
 {
@@ -5206,15 +5214,8 @@ static WINAPI BOOL tt_CtfImmIsGuidMapEnable(void *himc)
 {
     imc_ref c = ctx_of(himc);
     if (!c) return FALSE;
-    bool disabled = false, enabled = false;
-    {
-        tt::ScopedLock l(imm_lock);
-        disabled = tsf_disabled_process || tsf_disabled_threads.count(current_tid()) != 0;
-        if (!disabled) enabled = (g_ctf_cicero_started != FALSE);
-    }
-    if (disabled) return FALSE;
-    if (!enabled) enabled = tt_msctf_has_active_thread_mgr();
-    return enabled ? TRUE : FALSE;
+    /* Win11 26100: FALSE unless the HIMC has an active CTF IME guid-map (not merely ITfThreadMgr::Activate). */
+    return FALSE;
 }
 static WINAPI BOOL tt_CtfImmIsTextFrameServiceDisabled(void)
 {

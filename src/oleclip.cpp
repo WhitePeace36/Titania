@@ -745,43 +745,14 @@ public:
         if (box) box->pin();
         HWND w = clip_wnd;
         pthread_mutex_unlock(&clip_lock);
-        U32(OpenClipboard, BOOL (WINAPI *)(HWND));
-        U32(SetClipboardData, HANDLE (WINAPI *)(UINT, HANDLE));
-        U32(CloseClipboard, BOOL (WINAPI *)(void));
         U32(GetClipboardOwner, HWND (WINAPI *)(void));
         if (!box || !w || GetClipboardOwner_() != w) {
             if (box) box->unpin();
             return E_NOTIMPL;
         }
         ClipRef ref(box);
-        DWORD orig_tymed = lm.tymed;
-        HANDLE h = (orig_tymed == TYMED_HGLOBAL_) ? copy_global(lm.h)
-                 : (orig_tymed == TYMED_MFPICT_)  ? copy_mfpict(lm.h)
-                 : medium_to_clip(lf.cfFormat, lm);
-        if (!h) return E_OUTOFMEMORY;
-        struct ClipH { DWORD ty; HANDLE h; };
-        ClipH *ch = new (std::nothrow) ClipH{ orig_tymed, h };
-        if (!ch) { free_clip_handle(orig_tymed, h); return E_OUTOFMEMORY; }
-        tt::UnwindUndo h_u(ch, [](void *p) {
-            ClipH *q = static_cast<ClipH *>(p);
-            if (q->h) free_clip_handle(q->ty, q->h);
-            delete q;
-        }, false);
         HRESULT shr = E_NOTIMPL;
         if (tt_probe_com_slots(box->p, { 7 })) { tt::AppCall app; shr = box->p->SetData(f, m, release); }
-        if (shr < 0) {
-            h_u.end();
-            free_clip_handle(ch->ty, ch->h);
-            delete ch;
-            return shr;
-        }
-        if (OpenClipboard_(w)) {
-            if (SetClipboardData_(lf.cfFormat, h)) { ch->h = nullptr; h = nullptr; }
-            CloseClipboard_();
-        }
-        h_u.end();
-        if (ch->h) free_clip_handle(ch->ty, ch->h);
-        delete ch;
         return shr;
     }
     HRESULT WINAPI EnumFormatEtc(DWORD dir, IEnumFORMATETC_ **out) override

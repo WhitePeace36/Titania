@@ -49,6 +49,32 @@ struct StackGuid {
     __attribute__((always_inline)) operator const GUID &() const { return g; }
 };
 
+static bool is_pcm_or_float_sub(const GUID &sub)
+{
+    return tt_guid_eq(sub, MFAudioFormat_PCM) || tt_guid_eq(sub, MFAudioFormat_Float);
+}
+
+static bool audio_params_match_native(IMFMediaType_ *type, IMFMediaType_ *nat)
+{
+    UINT32 nb = 0, rb = 0, nc = 0, rc = 0, ns = 0, rs = 0;
+    GUID k_bps = MF_MT_AUDIO_BITS_PER_SAMPLE, k_ch = MF_MT_AUDIO_NUM_CHANNELS, k_sr = MF_MT_AUDIO_SAMPLES_PER_SECOND;
+    HRESULT bhr, chr, srhr, nbhr, nchr, nsrhr;
+    {
+        tt::AppCall app;
+        bhr = type->GetUINT32(k_bps, &rb);
+        chr = type->GetUINT32(k_ch, &rc);
+        srhr = type->GetUINT32(k_sr, &rs);
+        nbhr = nat->GetUINT32(k_bps, &nb);
+        nchr = nat->GetUINT32(k_ch, &nc);
+        nsrhr = nat->GetUINT32(k_sr, &ns);
+    }
+    if ((nbhr >= 0 && bhr >= 0 && nb != rb) ||
+        (nchr >= 0 && chr >= 0 && nc != rc) ||
+        (nsrhr >= 0 && srhr >= 0 && ns != rs))
+        return false;
+    return true;
+}
+
 template <class R>
 class ReaderRateControl final : public tt::Com<ReaderRateControl<R>, IMFRateControl_> {
     R *r_;
@@ -232,6 +258,7 @@ template <class R> void async_worker(void *p)
             else r->in_flight_ = true;
         }
         if (q.flush) {   /* after the reads before it, before those after it; OnFlush on this thread */
+            r->post_flush(q.stream);
             { tt::AppCall app; r->callback_->OnFlush(q.stream); }
             continue;
         }
@@ -271,7 +298,7 @@ struct Stream {
     TtAvAnnexB annexb;                   /* native H.264/HEVC packets -> Annex B */
     std::deque<AVPacket *> packets;      /* demuxed, not yet consumed */
     size_t packet_bytes = 0;
-    bool demux_eof = false, flushed = false, eos = false, type_changed = false;
+    bool demux_eof = false, flushed = false, swr_flushed = false, eos = false, type_changed = false;
     tt_mf_ifaces::ComRef<IMFTransform_> *dec_mft = nullptr;
     std::vector<tt_mf_ifaces::ComRef<IMFTransform_> *> transforms;
 };
@@ -433,7 +460,34 @@ class SourceReader final : public tt::Com<SourceReader, tt_mf_ifaces::IMFSourceR
                 }
                 return hr;
             }
-            if (r == AVERROR_EOF) { s.eos = true; return S_FALSE; }
+            if (r == AVERROR_EOF) {
+                if (s.out && !s.out->video && s.out->swr && !s.swr_flushed) {
+                    s.swr_flushed = true;
+                    int bps = av.av_get_bytes_per_sample(s.out->sfmt) * s.out->channels;
+                    int out_n = av.swr_get_out_samples(s.out->swr, 0);
+                    if (bps > 0 && s.out->rate > 0 && out_n > 0 && out_n <= INT_MAX - 32) {
+                        int max = out_n + 32;
+                        if ((size_t)max <= SIZE_MAX / (size_t)bps) {
+                            uint8_t *tmp = (uint8_t *)malloc((size_t)max * (size_t)bps);
+                            if (!tmp) return E_OUTOFMEMORY;
+                            uint8_t *outp = tmp;
+                            int got = av.swr_convert(s.out->swr, &outp, max, nullptr, 0);
+                            if (got > 0) {
+                                LONGLONG ts = s.out->next_ts >= 0 ? s.out->next_ts : 0;
+                                LONGLONG dur = (LONGLONG)((double)got * 1e7 / s.out->rate);
+                                s.out->next_ts = ts + dur;
+                                HRESULT fhr = tt_av_sample(tmp, (size_t)got * (size_t)bps, ts, dur, out);
+                                free(tmp);
+                                if (fhr >= 0) (*out)->SetUINT32(MFSampleExtension_CleanPoint, 1);
+                                return fhr;
+                            }
+                            free(tmp);
+                        }
+                    }
+                }
+                s.eos = true;
+                return S_FALSE;
+            }
             if (r != AVERROR(EAGAIN)) return E_FAIL;
             /* the decoder wants input */
             while (s.packets.empty() && !s.demux_eof) demux();
@@ -793,11 +847,16 @@ public:
                 has_misc = tt_mf_d3d11_shared_misc(type, &misc);
             }
             IMFMediaType_ *t = nullptr;
-            if (tt_guid_eq(sub, nsub)) {   /* the native type */
+            bool same_native = tt_guid_eq(sub, nsub);
+            if (same_native && tt_guid_eq(major, MFMediaType_Audio))
+                same_native = audio_params_match_native(type, s->native);
+            if (same_native) {   /* the native type */
                 if (tt_mf_create_media_type(&t) < 0 || !t) return E_OUTOFMEMORY;
                 refs.hold(t);
+                if (tt_guid_eq(major, MFMediaType_Audio)) s->native->CopyAllItems(t);
                 { tt::AppCall app; type->CopyAllItems(t); }
                 s->decode = false;
+                s->swr_flushed = false;
             } else {
                 TtAvOut *o = new (std::nothrow) TtAvOut;
                 if (!o) return E_OUTOFMEMORY;
@@ -824,6 +883,7 @@ public:
                     delete s->out;
                     s->out = o;
                     s->decode = true;
+                    s->swr_flushed = false;
                     want_dec_mft = true;
                     is_video = s->video;
                     nsub_saved = nsub;
@@ -919,7 +979,7 @@ public:
             clear_packets(s);
             if (s.dec) av.avcodec_flush_buffers(s.dec);
             if (s.out) s.out->reset();
-            s.demux_eof = s.flushed = s.eos = false;
+            s.demux_eof = s.flushed = s.swr_flushed = s.eos = false;
         }
         return S_OK;
     }
@@ -937,7 +997,7 @@ public:
             if (kick) tt_mf_queue_work(async_worker<SourceReader>, this);
             return S_OK;
         }
-        if (!sflags) return E_POINTER;
+        if (!sflags || (!sample && !(flags & 1u /* MF_SOURCE_READER_CONTROLF_DRAIN */))) return E_POINTER;
         /* Touch non-NULL out-pointers off-lock before SelfPin/read_one so bad pointers raise C0000005 cleanly. */
         *sflags = 0;
         if (actual) *actual = 0;
@@ -963,11 +1023,13 @@ public:
             if (s.dec) av.avcodec_flush_buffers(s.dec);
             if (s.out) s.out->reset();
             s.flushed = false;
+            s.swr_flushed = false;
             s.eos = false;
         };
         if (index == ALL_STREAMS) for (auto &s : streams_) flush(s);
         else if (Stream *s = stream(index)) flush(*s);
     }
+    void post_flush(DWORD) {}
     /* Asynchronous mode, as Windows: returns at once; the stream's pending reads are cancelled without OnReadSample;
        a read already running delivers its sample first, then the worker flushes and calls OnFlush. */
     HRESULT WINAPI Flush(DWORD index) override
@@ -1380,6 +1442,10 @@ class WavSourceReader final : public tt::Com<WavSourceReader, IMFSourceReader_> 
     tt::TryBuf data_;
     size_t pos_ = 0;
     UINT32 block_align_ = 1, avg_bps_ = 1;
+    bool in_float_ = false, out_float_ = false, need_convert_ = false;
+    UINT32 in_bits_ = 16, in_ch_ = 1, in_rate_ = 44100;
+    UINT32 out_bits_ = 16, out_ch_ = 1, out_rate_ = 44100, out_block_align_ = 2, out_avg_bps_ = 88200;
+    uint64_t out_frame_pos_ = 0;
     bool selected_ = true;
     float rate_ = 1.0f;
     bool thin_ = false;
@@ -1457,6 +1523,18 @@ public:
         uint64_t calc = bps ? (uint64_t)bps : (uint64_t)rate * align;
         if (!calc || calc > UINT32_MAX) return false;
         avg_bps_ = (UINT32)calc;
+        in_float_ = (fmt_tag == 3);
+        in_bits_ = bits;
+        in_ch_ = ch;
+        in_rate_ = rate;
+        out_float_ = in_float_;
+        out_bits_ = in_bits_;
+        out_ch_ = in_ch_;
+        out_rate_ = in_rate_;
+        out_block_align_ = block_align_;
+        out_avg_bps_ = avg_bps_;
+        need_convert_ = false;
+        out_frame_pos_ = 0;
         if (tt_mf_create_media_type(&native_) < 0 || tt_mf_create_media_type(&current_) < 0) return false;
         native_->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
         native_->SetGUID(MF_MT_SUBTYPE, fmt_tag == 3 ? MFAudioFormat_Float : MFAudioFormat_PCM);
@@ -1509,6 +1587,51 @@ public:
         *type = copy;
         return hr;
     }
+    static double read_pcm_sample(const BYTE *p, bool is_float, UINT32 bits)
+    {
+        if (is_float) {
+            if (bits == 64) { double v = 0; memcpy(&v, p, 8); return v; }
+            float v = 0; memcpy(&v, p, 4); return (double)v;
+        }
+        if (bits == 8) return ((double)p[0] - 128.0) / 128.0;
+        if (bits == 24) {
+            int32_t v = (int32_t)((uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16));
+            if (v & 0x800000) v |= ~0xFFFFFF;
+            return (double)v / 8388608.0;
+        }
+        if (bits == 32) { int32_t v = 0; memcpy(&v, p, 4); return (double)v / 2147483648.0; }
+        int16_t v = 0; memcpy(&v, p, 2); return (double)v / 32768.0;
+    }
+    static void write_pcm_sample(BYTE *p, double s, bool is_float, UINT32 bits)
+    {
+        if (is_float) {
+            if (bits == 64) { memcpy(p, &s, 8); return; }
+            float v = (float)s; memcpy(p, &v, 4); return;
+        }
+        if (!(s >= -1.0)) s = (s == s) ? -1.0 : 0.0; /* clamp NaN to 0.0 and < -1.0 to -1.0 */
+        if (s > 1.0) s = 1.0;
+        if (bits == 8) {
+            int v = (int)(s * 128.0 + 128.5);
+            if (v < 0) v = 0;
+            if (v > 255) v = 255;
+            p[0] = (BYTE)v;
+        } else if (bits == 24) {
+            double sc = s * 8388608.0;
+            int32_t v = sc >= 8388607.0 ? 8388607 : (sc <= -8388608.0 ? -8388608 : (int32_t)sc);
+            uint32_t u = (uint32_t)v;
+            p[0] = (BYTE)(u & 0xFFu);
+            p[1] = (BYTE)((u >> 8) & 0xFFu);
+            p[2] = (BYTE)((u >> 16) & 0xFFu);
+        } else if (bits == 32) {
+            double sc = s * 2147483648.0;
+            int32_t v = sc >= 2147483647.0 ? INT32_MAX : (sc <= -2147483648.0 ? INT32_MIN : (int32_t)sc);
+            memcpy(p, &v, 4);
+        } else {
+            double sc = s * 32768.0;
+            int16_t v = sc >= 32767.0 ? INT16_MAX : (sc <= -32768.0 ? INT16_MIN : (int16_t)sc);
+            memcpy(p, &v, 2);
+        }
+    }
     HRESULT WINAPI SetCurrentMediaType(DWORD idx, DWORD *res, IMFMediaType_ *type) override
     {
         if (res) return E_INVALIDARG;
@@ -1522,18 +1645,55 @@ public:
         { tt::AppCall app; mhr = type->GetGUID(k_maj, &maj); if (mhr >= 0) shr = type->GetGUID(k_sub, &sub); }
         if (mhr < 0 || shr < 0) return E_INVALIDARG;
         if (!tt_guid_eq(maj, MFMediaType_Audio)) return MF_E_INVALIDMEDIATYPE;
-        if (!tt_guid_eq(sub, MFAudioFormat_PCM) && !tt_guid_eq(sub, MFAudioFormat_Float)) return MF_E_TOPO_CODEC_NOT_FOUND;
+        if (!is_pcm_or_float_sub(sub)) return MF_E_TOPO_CODEC_NOT_FOUND;
+        bool want_float = tt_guid_eq(sub, MFAudioFormat_Float);
+        UINT32 bits = 0, ch = 0, rate = 0;
+        {
+            tt::AppCall app;
+            type->GetUINT32(StackGuid(MF_MT_AUDIO_BITS_PER_SAMPLE), &bits);
+            type->GetUINT32(StackGuid(MF_MT_AUDIO_NUM_CHANNELS), &ch);
+            type->GetUINT32(StackGuid(MF_MT_AUDIO_SAMPLES_PER_SECOND), &rate);
+        }
+        if (!bits) bits = (want_float == in_float_) ? in_bits_ : (want_float ? 32u : 16u);
+        if (!ch) ch = in_ch_;
+        if (!rate) rate = in_rate_;
+        bool ok_bits = want_float ? (bits == 32u || bits == 64u) : (bits == 8u || bits == 16u || bits == 24u || bits == 32u);
+        if (!ok_bits || !ch || ch > 64u || !rate) return MF_E_INVALIDMEDIATYPE;
+        uint64_t ba = (uint64_t)(bits / 8u) * ch;
+        uint64_t avg = ba * rate;
+        if (!ba || ba > UINT32_MAX || !avg || avg > UINT32_MAX) return MF_E_INVALIDMEDIATYPE;
+        bool conv = (want_float != in_float_ || bits != in_bits_ || ch != in_ch_ || rate != in_rate_);
+        if (conv) {
+            bool ok_in = in_float_ ? (in_bits_ == 32u || in_bits_ == 64u)
+                                   : (in_bits_ == 8u || in_bits_ == 16u || in_bits_ == 24u || in_bits_ == 32u);
+            if (!ok_in || block_align_ < (in_bits_ / 8u) * in_ch_) return MF_E_TOPO_CODEC_NOT_FOUND;
+        }
         tt::CallRefs refs;
         IMFMediaType_ *clone = nullptr, *old = nullptr;
         if (tt_mf_create_media_type(&clone) < 0 || !clone) return E_OUTOFMEMORY;
         refs.hold(clone);
         native_->CopyAllItems(clone);
         { tt::AppCall app; type->CopyAllItems(clone); }
+        clone->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, bits);
+        clone->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, ch);
+        clone->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, rate);
+        clone->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, (UINT32)ba);
+        clone->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, (UINT32)avg);
+        clone->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
+        clone->SetUINT32(MF_MT_FIXED_SIZE_SAMPLES, 1);
         {
             tt::ScopedLock l(lock_);
             old = current_;
             current_ = clone;
             refs.give(clone);
+            out_float_ = want_float;
+            out_bits_ = bits;
+            out_ch_ = ch;
+            out_rate_ = rate;
+            out_block_align_ = (UINT32)ba;
+            out_avg_bps_ = (UINT32)avg;
+            need_convert_ = conv;
+            out_frame_pos_ = ((uint64_t)(pos_ / block_align_) * out_rate_) / in_rate_;
         }
         if (old) old->Release();
         return S_OK;
@@ -1557,46 +1717,137 @@ public:
                 pos_ = off < data_.size() ? (size_t)off : data_.size();
             }
         } else pos_ = 0;
+        out_frame_pos_ = ((uint64_t)(pos_ / block_align_) * out_rate_) / in_rate_;
         return S_OK;
     }
-    HRESULT WINAPI ReadSample(DWORD idx, DWORD, DWORD *actual, DWORD *sflags, LONGLONG *ts, IMFSample_ **sample) override
+    HRESULT WINAPI ReadSample(DWORD idx, DWORD flags, DWORD *actual, DWORD *sflags, LONGLONG *ts, IMFSample_ **sample) override
     {
-        if (!sflags) return E_POINTER;
+        if (!sflags || (!sample && !(flags & 1u /* MF_SOURCE_READER_CONTROLF_DRAIN */))) return E_POINTER;
         if (actual) *actual = idx;
         *sflags = 0;
         if (ts) *ts = 0;
         if (sample) *sample = nullptr;
         if (idx != ALL_STREAMS && !match_stream(idx)) { *sflags = RF_ERROR; return MF_E_INVALIDSTREAMNUMBER; }
+        if ((flags & 1u /* MF_SOURCE_READER_CONTROLF_DRAIN */) && !sample) {
+            if (!tt::locked_copy(lock_, selected_)) { *sflags = RF_ERROR; return MF_E_INVALIDREQUEST; }
+            if (actual) *actual = 0;
+            *sflags = RF_ENDOFSTREAM;
+            return S_OK;
+        }
         size_t off = 0, chunk = 0;
-        bool selected;
+        uint64_t start_out_frame = 0, chunk_out_frames = 0;
+        bool selected = false, conv = false, ofloat = false;
+        UINT32 obits = 16, och = 1, orate = 44100, oba = 2;
         {
             tt::ScopedLock l(lock_);
             selected = selected_;
-            if (selected && pos_ < data_.size()) {
-                off = pos_;
-                chunk = std::min<size_t>(data_.size() - pos_, std::max<size_t>(block_align_, (avg_bps_ / 20 / block_align_) * block_align_));
-                pos_ += chunk;
+            conv = need_convert_;
+            ofloat = out_float_;
+            obits = out_bits_;
+            och = out_ch_;
+            orate = out_rate_;
+            oba = out_block_align_;
+            if (selected) {
+                if (!conv) {
+                    if (pos_ < data_.size()) {
+                        off = pos_;
+                        chunk = std::min<size_t>(data_.size() - pos_, std::max<size_t>(block_align_, (avg_bps_ / 20 / block_align_) * block_align_));
+                        pos_ += chunk;
+                        out_frame_pos_ = ((uint64_t)(pos_ / block_align_) * orate) / in_rate_;
+                    }
+                } else {
+                    uint64_t total_in = data_.size() / block_align_;
+                    uint64_t total_out = (total_in * orate) / in_rate_;
+                    if (out_frame_pos_ < total_out) {
+                        start_out_frame = out_frame_pos_;
+                        uint64_t want = std::max<uint64_t>(1u, orate / 20u);
+                        chunk_out_frames = std::min<uint64_t>(total_out - out_frame_pos_, want);
+                        out_frame_pos_ += chunk_out_frames;
+                        uint64_t in_done = (out_frame_pos_ * in_rate_) / orate;
+                        pos_ = (size_t)std::min<uint64_t>(data_.size(), in_done * block_align_);
+                    }
+                }
             }
         }
         if (!selected) { *sflags = RF_ERROR; return MF_E_INVALIDREQUEST; }
         if (actual) *actual = 0;
-        if (!chunk) { *sflags = RF_ENDOFSTREAM; return S_OK; }
-        LONGLONG t = (LONGLONG)((uint64_t)off * 10000000ull / avg_bps_);
+        if (!conv) {
+            if (!chunk) { *sflags = RF_ENDOFSTREAM; return S_OK; }
+            LONGLONG t = (LONGLONG)((uint64_t)off * 10000000ull / avg_bps_);
+            if (ts) *ts = t;
+            if (!sample) return S_OK;
+            IMFSample_ *smp = nullptr;
+            IMFMediaBuffer_ *mb = nullptr;
+            if (tt_mf_create_sample(&smp) < 0 || tt_mf_create_memory_buffer((DWORD)chunk, &mb) < 0) {
+                if (smp) smp->Release();
+                return E_OUTOFMEMORY;
+            }
+            BYTE *dst = nullptr;
+            if (mb->Lock(&dst, nullptr, nullptr) >= 0) {
+                memcpy(dst, data_.data() + off, chunk);
+                mb->Unlock();
+                mb->SetCurrentLength((DWORD)chunk);
+            }
+            LONGLONG d = (LONGLONG)((uint64_t)chunk * 10000000ull / avg_bps_);
+            smp->AddBuffer(mb);
+            mb->Release();
+            smp->SetSampleTime(t);
+            smp->SetSampleDuration(d);
+            *sample = smp;
+            return S_OK;
+        }
+        if (!chunk_out_frames) { *sflags = RF_ENDOFSTREAM; return S_OK; }
+        uint64_t out_bytes64 = chunk_out_frames * oba;
+        if (!out_bytes64 || out_bytes64 > UINT32_MAX) return E_OUTOFMEMORY;
+        LONGLONG t = (LONGLONG)(start_out_frame * 10000000ull / orate);
         if (ts) *ts = t;
         if (!sample) return S_OK;
         IMFSample_ *smp = nullptr;
         IMFMediaBuffer_ *mb = nullptr;
-        if (tt_mf_create_sample(&smp) < 0 || tt_mf_create_memory_buffer((DWORD)chunk, &mb) < 0) {
+        if (tt_mf_create_sample(&smp) < 0 || tt_mf_create_memory_buffer((DWORD)out_bytes64, &mb) < 0) {
             if (smp) smp->Release();
             return E_OUTOFMEMORY;
         }
         BYTE *dst = nullptr;
         if (mb->Lock(&dst, nullptr, nullptr) >= 0) {
-            memcpy(dst, data_.data() + off, chunk);
+            uint64_t total_in = data_.size() / block_align_;
+            UINT32 in_bps = in_bits_ / 8u, out_bps = obits / 8u;
+            double ratio = (double)in_rate_ / (double)orate;
+            for (uint64_t i = 0; i < chunk_out_frames; i++) {
+                double sp = (double)(start_out_frame + i) * ratio;
+                uint64_t f0 = (uint64_t)sp;
+                double frac = sp - (double)f0;
+                if (f0 >= total_in) { f0 = total_in - 1; frac = 0.0; }
+                uint64_t f1 = (f0 + 1 < total_in) ? (f0 + 1) : f0;
+                const BYTE *p0 = (const BYTE *)data_.data() + f0 * block_align_;
+                const BYTE *p1 = (const BYTE *)data_.data() + f1 * block_align_;
+                BYTE *od = dst + i * oba;
+                for (UINT32 c = 0; c < och; c++) {
+                    double val = 0.0;
+                    if (in_ch_ == 1) {
+                        double s0 = read_pcm_sample(p0, in_float_, in_bits_);
+                        double s1 = read_pcm_sample(p1, in_float_, in_bits_);
+                        val = s0 + (s1 - s0) * frac;
+                    } else if (och == 1) {
+                        double sum = 0.0;
+                        for (UINT32 ic = 0; ic < in_ch_; ic++) {
+                            double s0 = read_pcm_sample(p0 + ic * in_bps, in_float_, in_bits_);
+                            double s1 = read_pcm_sample(p1 + ic * in_bps, in_float_, in_bits_);
+                            sum += s0 + (s1 - s0) * frac;
+                        }
+                        val = sum / (double)in_ch_;
+                    } else if (c < in_ch_) {
+                        double s0 = read_pcm_sample(p0 + c * in_bps, in_float_, in_bits_);
+                        double s1 = read_pcm_sample(p1 + c * in_bps, in_float_, in_bits_);
+                        val = s0 + (s1 - s0) * frac;
+                    }
+                    write_pcm_sample(od + c * out_bps, val, ofloat, obits);
+                }
+            }
             mb->Unlock();
-            mb->SetCurrentLength((DWORD)chunk);
+            mb->SetCurrentLength((DWORD)out_bytes64);
         }
-        LONGLONG d = (LONGLONG)((uint64_t)chunk * 10000000ull / avg_bps_);
+        LONGLONG d = (LONGLONG)(chunk_out_frames * 10000000ull / orate);
         smp->AddBuffer(mb);
         mb->Release();
         smp->SetSampleTime(t);
@@ -1897,6 +2148,9 @@ class GenericSourceReader final : public tt::Com<GenericSourceReader, tt_mf_ifac
         tt_mf_ifaces::ComRef<IMFTransform_> *vp_mft = nullptr;
         bool video = false;
         bool audio = false;
+        bool is_audio_effect = false;
+        bool mft_fed = false;
+        bool mft_draining = false;
         bool eos = false;
         bool has_ts = false;
         LONGLONG last_ts = 0;
@@ -1926,7 +2180,44 @@ class GenericSourceReader final : public tt::Com<GenericSourceReader, tt_mf_ifac
     int flushes_ = 0;                                /* asynchronous flushes queued, not yet done */
     template <class R> friend void async_worker(void *);
     template <class R> friend bool async_kick_locked(R *);
-    void flush_locked(DWORD) {}                      /* samples are pulled from the source per read: nothing queued here */
+    void flush_locked(DWORD index)
+    {
+        auto reset_one = [](StreamInfo &s) { s.mft_fed = false; s.mft_draining = false; };
+        if (index == ALL_STREAMS) { for (auto &s : streams_) reset_one(s); }
+        else if (StreamInfo *s = stream_of(index)) reset_one(*s);
+    }
+    void flush_mfts_unlocked(DWORD index)
+    {
+        for (size_t i = 0; ; i++) {
+            tt_mf_ifaces::ComRef<IMFTransform_> *m = nullptr;
+            {
+                tt::ScopedLock l(lock_);
+                if (index == ALL_STREAMS) {
+                    if (i >= streams_.size()) break;
+                    StreamInfo &s = streams_[i];
+                    s.mft_fed = false;
+                    s.mft_draining = false;
+                    if (s.dec_mft) { m = s.dec_mft; m->grab(); }
+                } else {
+                    if (i > 0) break;
+                    StreamInfo *s = stream_of(index);
+                    if (!s) break;
+                    s->mft_fed = false;
+                    s->mft_draining = false;
+                    if (s->dec_mft) { m = s->dec_mft; m->grab(); }
+                }
+            }
+            if (m) {
+                tt::CallRefs mrefs;
+                mrefs.hold(m, [](void *p) { static_cast<tt_mf_ifaces::ComRef<IMFTransform_> *>(p)->drop(); });
+                if (tt_probe_com_slots(m->ptr, { 23 }, false)) {
+                    tt::AppCall app;
+                    m->ptr->ProcessMessage(0x00000000u /* MFT_MESSAGE_COMMAND_FLUSH */, 0);
+                }
+            }
+        }
+    }
+    void post_flush(DWORD index) { flush_mfts_unlocked(index); }
 
     /* the start is over; also when the program's source raised or the thread ended in it */
     static void start_over_unwind(void *self)
@@ -2360,6 +2651,7 @@ public:
         GUID nmajor_saved = {}, nsub_saved = {}, major_saved = {}, sub_saved = {};
         bool want_dec_mft = false;
         bool nat_raw_vid = false;
+        bool nat_raw_aud = false;
         UINT bind_upd = 0, misc_upd = 0;
         bool has_bind_upd = false, has_misc_upd = false;
         if (nat) {
@@ -2380,32 +2672,18 @@ public:
                 has_misc_upd = tt_mf_d3d11_shared_misc(type, &misc_upd);
             }
             bool same_native = tt_guid_eq(sub, nsub);
-            if (same_native && tt_guid_eq(major, MFMediaType_Audio)) {
-                UINT32 nb = 0, rb = 0, nc = 0, rc = 0, ns = 0, rs = 0;
-                GUID k_bps = MF_MT_AUDIO_BITS_PER_SAMPLE, k_ch = MF_MT_AUDIO_NUM_CHANNELS, k_sr = MF_MT_AUDIO_SAMPLES_PER_SECOND;
-                HRESULT bhr, chr, srhr, nbhr, nchr, nsrhr;
-                {
-                    tt::AppCall app;
-                    bhr = type->GetUINT32(k_bps, &rb);
-                    chr = type->GetUINT32(k_ch, &rc);
-                    srhr = type->GetUINT32(k_sr, &rs);
-                    nbhr = nat->GetUINT32(k_bps, &nb);
-                    nchr = nat->GetUINT32(k_ch, &nc);
-                    nsrhr = nat->GetUINT32(k_sr, &ns);
-                }
-                if ((nbhr >= 0 && bhr >= 0 && nb != rb) ||
-                    (nchr >= 0 && chr >= 0 && nc != rc) ||
-                    (nsrhr >= 0 && srhr >= 0 && ns != rs))
-                    same_native = false;
-            }
+            if (same_native && tt_guid_eq(major, MFMediaType_Audio))
+                same_native = audio_params_match_native(type, nat);
             if (same_native) {
                 HRESULT hr = tt_mf_create_media_type(&t);
                 if (hr < 0 || !t) return hr < 0 ? hr : E_OUTOFMEMORY;
                 tt::UnwindUndo t_undo(t, [](void *p) { if (p && !tt_unwind_ending) static_cast<IMFMediaType_ *>(p)->Release(); });
+                if (tt_guid_eq(major, MFMediaType_Audio)) { tt::AppCall app; nat->CopyAllItems(t); }
                 { tt::AppCall app; type->CopyAllItems(t); }
                 t_undo.end();
             } else {
-                if (tt_guid_eq(major, MFMediaType_Audio) && tt_guid_eq(sub, nsub))
+                nat_raw_aud = tt_guid_eq(major, MFMediaType_Audio) && is_pcm_or_float_sub(nsub) && is_pcm_or_float_sub(sub);
+                if (tt_guid_eq(major, MFMediaType_Audio) && tt_guid_eq(sub, nsub) && !nat_raw_aud)
                     return MF_E_TOPO_CODEC_NOT_FOUND;
                 bool sw = false;
                 if (tt_guid_eq(major, MFMediaType_Video)) {
@@ -2505,6 +2783,31 @@ public:
                     if (vpo) vpo->Release();
                 }
                 /* else: enable_vp_ && YUV->RGB32: built-in simple converter, no exposed MFT */
+            } else if (nat_raw_aud && native_ref && cur_ref) {
+                UINT32 nch = 0, nrate = 0, nbits = 0, nba = 0, navg = 0;
+                if (native_ref->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &nch) >= 0 && nch &&
+                    native_ref->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &nrate) >= 0 && nrate &&
+                    native_ref->GetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, &nbits) >= 0 && nbits) {
+                    uint64_t exp_ba = (uint64_t)(nbits / 8u) * nch;
+                    uint64_t exp_avg = exp_ba * nrate;
+                    if (exp_ba && exp_ba <= UINT32_MAX && exp_avg && exp_avg <= UINT32_MAX) {
+                        if (native_ref->GetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, &nba) < 0 || !nba)
+                            native_ref->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, (UINT32)exp_ba);
+                        if (native_ref->GetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, &navg) < 0 || !navg)
+                            native_ref->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, (UINT32)exp_avg);
+                    }
+                }
+                IMFTransform_ *rs = nullptr;
+                if (tt_com_create(CLSID_CResamplerMediaObject, IID_IMFTransform, (void **)&rs) >= 0 && rs) {
+                    if (rs->SetInputType(0, native_ref, 0) >= 0 && rs->SetOutputType(0, cur_ref, 0) >= 0) {
+                        mft = rs;
+                    } else {
+                        rs->Release();
+                        setup_hr = MF_E_TOPO_CODEC_NOT_FOUND;
+                    }
+                } else {
+                    setup_hr = MF_E_TOPO_CODEC_NOT_FOUND;
+                }
             } else if (native_ref && cur_ref) {
                 struct MFT_RTI_ { GUID major, sub; };
                 typedef HRESULT (WINAPI *enum_ex_t)(GUID, UINT32, const MFT_RTI_ *, const MFT_RTI_ *, IMFActivate_ ***, UINT32 *);
@@ -2668,6 +2971,9 @@ public:
             s->dec_mft = ref;
             old_vp = s->vp_mft;
             s->vp_mft = vp_ref;
+            s->is_audio_effect = nat_raw_aud && ref != nullptr;
+            s->mft_fed = false;
+            s->mft_draining = false;
         }
         if (old) old->unpin();
         if (old_mft) old_mft->drop();
@@ -2682,13 +2988,17 @@ public:
         PROPVARIANT pos_snap = {};
         memcpy(&pos_snap, ppos, sizeof(pos_snap));
         asm volatile("" : "+m"(pos_snap));
-        tt::ScopedLock l(lock_);
-        if (!requests_.empty() || in_flight_) return MF_E_INVALIDREQUEST;   /* reads pending (asynchronous mode) */
-        for (auto &s : streams_) { s.eos = false; s.has_ts = false; s.last_ts = 0; }
-        need_restart_ = true;
-        restart_gen_++;
-        if (pos_snap.vt == VT_I8) { has_pending_pos_ = true; pending_pos_ = pos_snap.hVal; }
-        else { has_pending_pos_ = false; pending_pos_ = 0; }
+        SelfPin<GenericSourceReader> self_pin(this);
+        {
+            tt::ScopedLock l(lock_);
+            if (!requests_.empty() || in_flight_) return MF_E_INVALIDREQUEST;   /* reads pending (asynchronous mode) */
+            for (auto &s : streams_) { s.eos = false; s.has_ts = false; s.last_ts = 0; }
+            need_restart_ = true;
+            restart_gen_++;
+            if (pos_snap.vt == VT_I8) { has_pending_pos_ = true; pending_pos_ = pos_snap.hVal; }
+            else { has_pending_pos_ = false; pending_pos_ = 0; }
+        }
+        flush_mfts_unlocked(ALL_STREAMS);
         return S_OK;
     }
     HRESULT WINAPI ReadSample(DWORD index, DWORD flags, DWORD *actual, DWORD *stream_flags, LONGLONG *ts, IMFSample_ **sample) override
@@ -2705,8 +3015,10 @@ public:
             if (kick) tt_mf_queue_work(async_worker<GenericSourceReader>, this);
             return S_OK;
         }
+        if (!stream_flags || (!sample && !(flags & 1u /* MF_SOURCE_READER_CONTROLF_DRAIN */)))
+            return E_POINTER;
         if ((actual && !tt_probe_write_obj(actual)) ||
-            (stream_flags && !tt_probe_write_obj(stream_flags)) ||
+            !tt_probe_write_obj(stream_flags) ||
             (ts && !tt_probe_write_obj(ts)) ||
             (sample && !tt_probe_out_ptr((void **)sample)))
             return E_POINTER;
@@ -2775,21 +3087,105 @@ public:
         }
         tt::CallRefs refs;
         StreamBox *sb = nullptr;
+        tt_mf_ifaces::ComRef<IMFTransform_> *poll_mft = nullptr;
+        bool was_fed = false, was_draining = false;
         {
             tt::ScopedLock l(lock_);
-            if (idx < streams_.size() && streams_[idx].stream) {
-                sb = streams_[idx].stream;
-                sb->pin();
+            if (idx < streams_.size()) {
+                if (streams_[idx].stream) { sb = streams_[idx].stream; sb->pin(); }
+                if (streams_[idx].audio && !streams_[idx].vp_mft && streams_[idx].dec_mft && streams_[idx].mft_fed) {
+                    poll_mft = streams_[idx].dec_mft;
+                    poll_mft->grab();
+                    was_fed = true;
+                    was_draining = streams_[idx].mft_draining;
+                }
+            }
+        }
+        if (sb) refs.hold(sb, [](void *p) { static_cast<StreamBox *>(p)->unpin(); });
+        if (poll_mft) refs.hold(poll_mft, [](void *p) { static_cast<tt_mf_ifaces::ComRef<IMFTransform_> *>(p)->drop(); });
+        auto try_pull_mft_only = [&](tt_mf_ifaces::ComRef<IMFTransform_> *mref, bool send_drain) -> HRESULT {
+            if (!mref) return MF_E_TRANSFORM_NEED_MORE_INPUT;
+            IMFTransform_ *mft = mref->ptr;
+            if (send_drain) {
+                tt::AppCall app;
+                mft->ProcessMessage(0x00000001u /* MFT_MESSAGE_COMMAND_DRAIN */, 0);
+            }
+            MFT_OUTPUT_STREAM_INFO_ osi{};
+            { tt::AppCall app; mft->GetOutputStreamInfo(0, &osi); }
+            MFT_OUTPUT_DATA_BUFFER_ odb{};
+            odb.dwStreamID = 0;
+            IMFSample_ *pre = nullptr;
+            if (!(osi.dwFlags & (0x100u | 0x200u))) {
+                IMFMediaBuffer_ *ob = nullptr;
+                DWORD align = osi.cbSize ? osi.cbSize : 1u;
+                DWORD cb = osi.cbSize >= 65536u ? osi.cbSize : (65536u / align * align);
+                if (!cb) cb = align;
+                if (tt_mf_create_sample(&pre) >= 0 && pre) {
+                    if (tt_mf_create_memory_buffer(cb, &ob) >= 0 && ob) {
+                        pre->AddBuffer(ob);
+                        ob->Release();
+                    } else {
+                        pre->Release();
+                        pre = nullptr;
+                    }
+                }
+            }
+            odb.pSample = pre;
+            if (pre) refs.hold(pre, [](void *p) { tt::com_release_safe(static_cast<IMFSample_ *>(p)); });
+            DWORD status = 0;
+            HRESULT ohr;
+            { tt::AppCall app; ohr = mft->ProcessOutput(0, 1, &odb, &status); }
+            if (odb.pEvents) tt::com_release_safe(odb.pEvents);
+            if (odb.pSample && odb.pSample != pre)
+                refs.hold(odb.pSample, [](void *p) { tt::com_release_safe(static_cast<IMFSample_ *>(p)); });
+            if (pre && pre != odb.pSample) refs.undo(pre);
+            if (ohr >= 0 && odb.pSample) {
+                LONGLONG st = 0;
+                { tt::AppCall app; if (odb.pSample->GetSampleTime(&st) < 0) st = 0; }
+                {
+                    tt::ScopedLock l(lock_);
+                    if (idx < streams_.size()) { streams_[idx].has_ts = true; streams_[idx].last_ts = st; }
+                }
+                if (ts) *ts = st;
+                if (sample) { *sample = odb.pSample; refs.give(odb.pSample); }
+                else refs.undo(odb.pSample);
+                return S_OK;
+            }
+            if (odb.pSample) refs.undo(odb.pSample);
+            return ohr < 0 ? ohr : MF_E_TRANSFORM_NEED_MORE_INPUT;
+        };
+        auto try_drain_mft = [&]() -> bool {
+            tt_mf_ifaces::ComRef<IMFTransform_> *drain_mft = nullptr;
+            {
+                tt::ScopedLock l(lock_);
+                if (idx < streams_.size() && streams_[idx].audio && !streams_[idx].vp_mft &&
+                    streams_[idx].dec_mft && streams_[idx].mft_fed && !streams_[idx].mft_draining) {
+                    drain_mft = streams_[idx].dec_mft;
+                    drain_mft->grab();
+                    streams_[idx].mft_draining = true;
+                }
+            }
+            if (!drain_mft) return false;
+            refs.hold(drain_mft, [](void *p) { static_cast<tt_mf_ifaces::ComRef<IMFTransform_> *>(p)->drop(); });
+            return try_pull_mft_only(drain_mft, true) >= 0;
+        };
+        if (poll_mft && was_fed) {
+            HRESULT phr = try_pull_mft_only(poll_mft, false);
+            if (phr >= 0) return S_OK;
+            if (was_draining) {
+                set_eos(idx);
+                if (stream_flags) *stream_flags = RF_ENDOFSTREAM;
+                return S_OK;
             }
         }
         if (!sb) {
             if (stream_flags) *stream_flags = RF_ENDOFSTREAM;
             return S_OK;
         }
-        refs.hold(sb, [](void *p) { static_cast<StreamBox *>(p)->unpin(); });
         { tt::AppCall app; hr = sb->p->RequestSample(nullptr); }
         if (hr < 0) {
             if (hr == (HRESULT)0xC00D3E84 /* MF_E_END_OF_STREAM */) {
+                if (try_drain_mft()) return S_OK;
                 set_eos(idx);
                 if (stream_flags) *stream_flags = RF_ENDOFSTREAM;
                 return S_OK;
@@ -3079,6 +3475,7 @@ public:
                         HRESULT phr;
                         { tt::AppCall app; phr = mft->ProcessInput(0, smp, 0); }
                         if (phr >= 0) {
+                            { tt::ScopedLock l(lock_); if (idx < streams_.size() && streams_[idx].audio && !streams_[idx].vp_mft) streams_[idx].mft_fed = true; }
                             MFT_OUTPUT_STREAM_INFO_ osi{};
                             { tt::AppCall app; mft->GetOutputStreamInfo(0, &osi); }
                             for (int attempt = 0; attempt < 2; attempt++) {
@@ -3237,6 +3634,7 @@ public:
                         { tt::AppCall app; rhr = sb->p->RequestSample(nullptr); }
                         if (rhr < 0) {
                             if (rhr == (HRESULT)0xC00D3E84 /* MF_E_END_OF_STREAM */) {
+                                if (try_drain_mft()) return S_OK;
                                 set_eos(idx);
                                 if (stream_flags) *stream_flags |= RF_ENDOFSTREAM;
                                 return S_OK;
@@ -3268,6 +3666,8 @@ public:
                 return S_OK;
             }
             if (et == MEEndOfStream) {
+                refs.undo(ev);
+                if (try_drain_mft()) return S_OK;
                 set_eos(idx);
                 if (stream_flags) *stream_flags = RF_ENDOFSTREAM;
                 return S_OK;
@@ -3279,25 +3679,30 @@ public:
     }
     HRESULT WINAPI Flush(DWORD index) override
     {
-        bool kick = false;
+        bool kick = false, do_sync_flush = false;
+        SelfPin<GenericSourceReader> self_pin(this);
         {
             tt::ScopedLock l(lock_);
             DWORD real = index;
             StreamInfo *target = index == ALL_STREAMS ? nullptr : stream_of(index, &real);
             if (callback_) flush_sticky_ = true;
             if (index != ALL_STREAMS && !target) return MF_E_INVALIDSTREAMNUMBER;
-            if (!callback_) return S_OK;
-            if (flushes_) return MF_E_INVALIDREQUEST;   /* one flush at a time */
-            flush_sticky_ = false;
-            /* as SourceReader::Flush: the stream's queued reads are dropped without OnReadSample, then OnFlush */
-            std::deque<ReadRequest> keep;
-            for (const ReadRequest &q : requests_)
-                if (target && q.stream != ALL_STREAMS && stream_of(q.stream) != target) keep.push_back(q);
-            requests_.swap(keep);
-            requests_.push_back({ real, 0, true });
-            flushes_++;
-            kick = async_kick_locked(this);
+            if (!callback_) {
+                do_sync_flush = true;
+            } else {
+                if (flushes_) return MF_E_INVALIDREQUEST;   /* one flush at a time */
+                flush_sticky_ = false;
+                /* as SourceReader::Flush: the stream's queued reads are dropped without OnReadSample, then OnFlush */
+                std::deque<ReadRequest> keep;
+                for (const ReadRequest &q : requests_)
+                    if (target && q.stream != ALL_STREAMS && stream_of(q.stream) != target) keep.push_back(q);
+                requests_.swap(keep);
+                requests_.push_back({ real, 0, true });
+                flushes_++;
+                kick = async_kick_locked(this);
+            }
         }
+        if (do_sync_flush) flush_mfts_unlocked(index);
         if (kick) tt_mf_queue_work(async_worker<GenericSourceReader>, this);
         return S_OK;
     }
@@ -3414,7 +3819,7 @@ public:
             memset(category, 0, sizeof(*category));
         }
         tt_mf_ifaces::ComRef<IMFTransform_> *ref = nullptr;
-        bool is_video = false, is_vp = false;
+        bool is_video = false, is_vp = false, is_ae = false;
         {
             tt::ScopedLock l(lock_);
             StreamInfo *s = stream_of(index);
@@ -3424,6 +3829,7 @@ public:
                     ref = s->dec_mft;
                     ref->grab();
                     is_video = s->video;
+                    is_ae = s->is_audio_effect;
                 } else if (s->vp_mft) {
                     ref = s->vp_mft;
                     ref->grab();
@@ -3445,7 +3851,8 @@ public:
         refs.hold(ref, [](void *p) { static_cast<tt_mf_ifaces::ComRef<IMFTransform_> *>(p)->drop(); });
         if (!tt_probe_com_slots(ref->ptr, { 1 }, false)) return E_INVALIDARG;
         if (category) *category = is_vp ? MFT_CATEGORY_VIDEO_PROCESSOR
-                                        : (is_video ? MFT_CATEGORY_VIDEO_DECODER : MFT_CATEGORY_AUDIO_DECODER);
+                                        : (is_video ? MFT_CATEGORY_VIDEO_DECODER
+                                                    : (is_ae ? MFT_CATEGORY_AUDIO_EFFECT : MFT_CATEGORY_AUDIO_DECODER));
         { tt::AppCall app; ref->ptr->AddRef(); }
         if (!tt_poke(transform, ref->ptr)) { tt::com_release_safe(ref->ptr); return E_POINTER; }
         return S_OK;

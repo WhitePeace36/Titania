@@ -939,7 +939,7 @@ static void test_h17c2_generic_reader(void)
             VirtualFree(ro, 0, MEM_RELEASE);
         }
 
-        /* 2f (R1-F1): PROVIDES_SAMPLES VP (with D3D manager attached) + ReadSample(..., NULL) must not leak vodb.pSample/texture */
+        /* 2f (R1-F1): sync flags==0 ppSample==NULL -> E_POINTER (Win11 26100 S150-RP-32); PROVIDES_SAMPLES VP must not leak texture */
         {
             void *srex = NULL;
             if (SUCCEEDED(IMFSourceReader_QueryInterface(sr, &L_IID_IMFSourceReaderEx, &srex)) && srex) {
@@ -948,13 +948,21 @@ static void test_h17c2_generic_reader(void)
                 /* IMFSourceReaderEx::GetTransformForStream is vtable slot 15 */
                 if (SUCCEEDED(((gtfs_t)(*(void ***)srex)[15])(srex, MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &cat, &vp_t)) && vp_t) {
                     IMFTransform_ProcessMessage(vp_t, MFT_MESSAGE_SET_D3D_MANAGER, (ULONG_PTR)&mgr.iface);
-                    LONG refs_before = dev.refs;
                     hr = IMFSourceReader_ReadSample(sr, MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &idx, &fl, &ts, NULL);
-                    CHECK(SUCCEEDED(hr), "H17C-2f PROVIDES_SAMPLES ReadSample(NULL) hr=0x%08lx", (unsigned long)hr);
+                    CHECK(hr == E_POINTER, "H17C-2f sync flags=0 ReadSample(NULL) hr=0x%08lx (want E_POINTER)", (unsigned long)hr);
+                    LONG refs_before = dev.refs;
+                    IMFSample *psmp = NULL;
+                    hr = IMFSourceReader_ReadSample(sr, MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &idx, &fl, &ts, &psmp);
+                    CHECK(SUCCEEDED(hr) && psmp, "H17C-2f PROVIDES_SAMPLES ReadSample hr=0x%08lx", (unsigned long)hr);
+                    if (psmp) { IMFSample_Release(psmp); psmp = NULL; }
                     /* VP's texture pool holds at most 1 pooled texture; read 3 more times and verify refs stay bounded (not leaking per frame) */
                     LONG refs_after1 = dev.refs;
-                    for (int k = 0; k < 3; k++)
-                        IMFSourceReader_ReadSample(sr, MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &idx, &fl, &ts, NULL);
+                    for (int k = 0; k < 3; k++) {
+                        if (SUCCEEDED(IMFSourceReader_ReadSample(sr, MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &idx, &fl, &ts, &psmp)) && psmp) {
+                            IMFSample_Release(psmp);
+                            psmp = NULL;
+                        }
+                    }
                     CHECK(dev.refs == refs_after1 && refs_after1 <= refs_before + 1,
                           "H17C-2f PROVIDES_SAMPLES leaked per-frame texture! before=%ld after1=%ld after4=%ld",
                           (long)refs_before, (long)refs_after1, (long)dev.refs);

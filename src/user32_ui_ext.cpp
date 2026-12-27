@@ -2266,12 +2266,13 @@ static WINAPI BOOL tt_EnterMoveSizeLoop(HWND hwnd, POINT pt, UINT hitTest)
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (is_resize && !(w->style & 0x00040000u /* WS_THICKFRAME */))
+    if (is_resize && (!(w->style & 0x00040000u /* WS_THICKFRAME */) || !w->visible))
         return FALSE;
     typedef LRESULT (WINAPI *dwp_t)(HWND, UINT, WPARAM, LPARAM);
     static void *s_dwp;
     auto pDwp = u_fn<dwp_t>(&s_dwp, "user32", "DefWindowProcW");
     if (!pDwp) return FALSE;
+    tt_set_last_error(0);
     LPARAM lp = (LPARAM)((((DWORD)(WORD)pt.y) << 16) | (WORD)pt.x);
     pDwp(hwnd, 0x0112u /* WM_SYSCOMMAND */, (WPARAM)sc, lp);
     return TRUE;

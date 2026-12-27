@@ -970,12 +970,12 @@ static WINAPI BOOL tt_SetThreadDesktop(HANDLE h)
     user_handle *uh = user_handle_locked(h);
     user_object *o = uh ? &user_objects[uh->obj] : NULL;
     if (!o || !o->desktop) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    HANDLE cur_desk = thread_desktop_locked(ser);
+    if (has_wnd && cur_desk != h) { tt_set_last_error(170 /* ERROR_BUSY */); return FALSE; }
     if ((uh->access & 0x0081u) != 0x0081u /* DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS */) {
         tt_set_last_error(ERROR_ACCESS_DENIED);
         return FALSE;
     }
-    HANDLE cur_desk = thread_desktop_locked(ser);
-    if (has_wnd && cur_desk != h) { tt_set_last_error(170 /* ERROR_BUSY */); return FALSE; }
     if (uh->obj != 1) __atomic_store_n(&has_custom_desktop, true, __ATOMIC_RELEASE);
     for (auto &e : thread_desktops) if (e.first == ser) { e.second = h; return TRUE; }
     thread_desktops.push_back({ ser, h });

@@ -889,7 +889,7 @@ static void test_mf_d3d11_shared_and_reader(void)
                 IMFMediaSource_Release(ms);
             }
 
-            /* 3c. SourceReader::ReadSample(..., NULL) succeeds & drains without leaking */
+            /* 3c. Sync ReadSample(..., 0, NULL) -> E_POINTER (Win11 26100 S150-RP-32); DRAIN + NULL -> S_OK */
             IMFMediaType *rgb = NULL;
             CHECK_HR(MFCreateMediaType(&rgb), S_OK);
             IMFMediaType_SetGUID(rgb, &MF_MT_MAJOR_TYPE, &MFMediaType_Video);
@@ -900,20 +900,25 @@ static void test_mf_d3d11_shared_and_reader(void)
             DWORD actual = 99, sflags = 0;
             LONGLONG ts = -1;
             IMFSample *dummy_s = NULL;
-            /* sflags == NULL MUST still return E_POINTER */
+            /* sflags == NULL and sync flags==0 ppSample == NULL MUST return E_POINTER */
             CHECK_HR(IMFSourceReader_ReadSample(r, MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &actual, NULL, &ts, &dummy_s), E_POINTER);
+            CHECK_HR(IMFSourceReader_ReadSample(r, MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &actual, &sflags, &ts, NULL), E_POINTER);
 
             int got_samples = 0;
             int got_eos = 0;
             for (int iter = 0; iter < 16; iter++) {
-                actual = 99; sflags = 0; ts = -1;
-                CHECK_HR(IMFSourceReader_ReadSample(r, MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &actual, &sflags, &ts, NULL), S_OK);
+                actual = 99; sflags = 0; ts = -1; dummy_s = NULL;
+                CHECK_HR(IMFSourceReader_ReadSample(r, MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &actual, &sflags, &ts, &dummy_s), S_OK);
+                if (dummy_s) IMFSample_Release(dummy_s);
                 if (sflags & MF_SOURCE_READERF_ENDOFSTREAM) { got_eos = 1; break; }
                 CHECK(actual == 1); /* MP4 audio=0, video=1 */
                 CHECK(ts >= 0);
                 got_samples++;
             }
             CHECK(got_samples >= 1 && got_eos == 1);
+            /* DRAIN with ppSample == NULL succeeds without leaking */
+            actual = 99; sflags = 0; ts = -1;
+            CHECK_HR(IMFSourceReader_ReadSample(r, MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READER_CONTROLF_DRAIN, &actual, &sflags, &ts, NULL), S_OK);
             IMFSourceReader_Release(r);
         }
     }

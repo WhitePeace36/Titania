@@ -18500,3 +18500,10 @@ src/dwrite_layout.cpp                ^test_fuzz_f8_1440\b
 src/dwrite_text.cpp                  ^test_fuzz_f8_1440\b
 src/comctl32.cpp                     ^test_fuzz_f8_1440\b
 tests/test_fuzz_f8_1440.c            ^test_fuzz_f8_1440\b
+# test_s150_tail_1440: Sweep 150 Final Closure + NH-35
+src/user32_ui_ext.cpp                ^test_s150_tail_1440\b
+src/user32_misc.cpp                  ^test_s150_tail_1440\b
+src/imm.cpp                          ^test_s150_tail_1440\b
+src/oleclip.cpp                      ^test_s150_tail_1440\b
+src/mfreader.cpp                     ^test_s150_tail_1440\b
+tests/test_s150_tail_1440.c          ^test_s150_tail_1440\b

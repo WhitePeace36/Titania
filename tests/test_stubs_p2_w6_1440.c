@@ -182,10 +182,16 @@ static void test_user32_ui_ext(void)
         CHECK(!pEmsl(hw, pt, 99) && GetLastError() == ERROR_INVALID_PARAMETER,
               "EnterMoveSizeLoop(bad hitTest) -> ERROR_INVALID_PARAMETER");
         g_ms_enter = 0; g_ms_exit = 0;
-        CHECK(pEmsl(hw, pt, HTCAPTION) == TRUE, "EnterMoveSizeLoop(HTCAPTION) -> TRUE");
+        SetLastError(0x12345);
+        CHECK(pEmsl(hw, pt, HTCAPTION) == TRUE && GetLastError() == 0, "EnterMoveSizeLoop(HTCAPTION) -> TRUE, gle=0");
         CHECK(g_ms_enter == 1 && g_ms_exit == 1, "EnterMoveSizeLoop fired ENTER/EXIT (%d/%d)", g_ms_enter, g_ms_exit);
+        /* Win11 26100 (S150-RP-03): HTRIGHT on hidden window returns FALSE without entering loop; visible succeeds. */
         g_ms_enter = 0; g_ms_exit = 0;
-        CHECK(pEmsl(hw, pt, HTRIGHT) == TRUE, "EnterMoveSizeLoop(HTRIGHT) -> TRUE");
+        CHECK(pEmsl(hw, pt, HTRIGHT) == FALSE && g_ms_enter == 0 && g_ms_exit == 0,
+              "EnterMoveSizeLoop(HTRIGHT, hidden) -> FALSE (0/0)");
+        ShowWindow(hw, SW_SHOW);
+        g_ms_enter = 0; g_ms_exit = 0;
+        CHECK(pEmsl(hw, pt, HTRIGHT) == TRUE, "EnterMoveSizeLoop(HTRIGHT, visible) -> TRUE");
         CHECK(g_ms_enter == 1 && g_ms_exit == 1, "EnterMoveSizeLoop resize fired ENTER/EXIT (%d/%d)", g_ms_enter, g_ms_exit);
     }
 
@@ -944,17 +950,11 @@ static void test_imm_and_msctf(void)
         DWORD tid = 0;
         CHECK(tm->lpVtbl->Activate(tm, &tid) == S_OK, "ITfThreadMgr::Activate");
         if (himc && pGme && pGa) {
-            CHECK(pGme(himc) == TRUE, "CtfImmIsGuidMapEnable TRUE when ITfThreadMgr active");
-            DWORD atom = 0;
-            CHECK(pGa(himc, 1 /* ATTR_TARGET_CONVERTED */, &atom) == S_OK && atom != 0,
-                  "CtfImmGetGuidAtom returned non-zero atom=%lu", (unsigned long)atom);
-            struct { const T_CatVtbl *lpVtbl; } *cat = NULL;
-            if (pCcm && pCcm((void **)&cat) == S_OK && cat) {
-                GUID g, zg; memset(&g, 0, sizeof g); memset(&zg, 0, sizeof zg);
-                CHECK(cat->lpVtbl->GetGUID(cat, atom, &g) == S_OK && !IsEqualGUID(&g, &zg),
-                      "ITfCategoryMgr::GetGUID resolved CtfImmGetGuidAtom atom");
-                cat->lpVtbl->Release(cat);
-            }
+            /* Win11 26100 (S150-RP-06): plain ImmCreateContext() without active CTF IME guid-map returns FALSE / E_FAIL. */
+            CHECK(pGme(himc) == FALSE, "CtfImmIsGuidMapEnable FALSE on plain HIMC even after ITfThreadMgr::Activate");
+            DWORD atom = 0xDEADBEEFu;
+            CHECK(pGa(himc, 1 /* ATTR_TARGET_CONVERTED */, &atom) == E_FAIL && atom == 0,
+                  "CtfImmGetGuidAtom returned E_FAIL and zeroed atom=%lu", (unsigned long)atom);
         }
         struct { const T_DmVtbl *lpVtbl; } *dm = NULL;
         if (tm->lpVtbl->CreateDocumentMgr(tm, (void **)&dm) == S_OK && dm) {
