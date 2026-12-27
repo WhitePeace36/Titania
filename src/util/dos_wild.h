@@ -6,6 +6,7 @@
 #pragma once
 #include "titania.h"
 #include "nls.h"
+#include "try_alloc.h"
 #include <stdint.h>
 #include <string.h>
 #include <vector>
@@ -19,15 +20,17 @@ static inline bool tt_dos_wild_match(const WCHAR *expr, size_t elen,
     /* Directory enumeration special-cases ".." as "." for DOS wildcard matching */
     if (dir_dots && nlen == 2 && name[0] == u'.' && name[1] == u'.') nlen = 1;
 
-    int last_dot = -1;
-    for (size_t i = 0; i < nlen; i++) if (name[i] == u'.') last_dot = (int)i;
+    size_t last_dot = (size_t)-1;
+    for (size_t i = 0; i < nlen; i++) if (name[i] == u'.') last_dot = i;
 
     bool leading_dots_only = false;
     size_t last_non_gt = elen;
     if (dir_dots) {
-        leading_dots_only = (last_dot >= 0);
-        for (int k = 0; k < last_dot; k++)
-            if (name[(size_t)k] != u'.') { leading_dots_only = false; break; }
+        leading_dots_only = (last_dot != (size_t)-1);
+        if (leading_dots_only) {
+            for (size_t k = 0; k < last_dot; k++)
+                if (name[k] != u'.') { leading_dots_only = false; break; }
+        }
         while (last_non_gt > 0 && expr[last_non_gt - 1] == u'>') last_non_gt--;
     }
 
@@ -39,9 +42,15 @@ static inline bool tt_dos_wild_match(const WCHAR *expr, size_t elen,
         cur = stack_buf;
         nxt = stack_buf + (nlen + 1);
     } else {
-        heap_buf.resize((nlen + 1) * 2);
+        size_t row = 0, need = 0;
+        if (__builtin_add_overflow(nlen, (size_t)1, &row) ||
+            __builtin_mul_overflow(row, (size_t)2, &need) ||
+            need > heap_buf.max_size() ||
+            !tt::try_alloc_probe(need))
+            return false;
+        heap_buf.resize(need);
         cur = heap_buf.data();
-        nxt = cur + (nlen + 1);
+        nxt = cur + row;
     }
     memset(cur, 0, nlen + 1);
     cur[0] = 1;
@@ -67,7 +76,7 @@ static inline bool tt_dos_wild_match(const WCHAR *expr, size_t elen,
             for (size_t i = 0; i <= nlen; i++) {
                 if (cur[i]) seen = true;
                 if (seen) nxt[i] = 1;
-                if (!match_all && last_dot >= 0 && i == (size_t)(last_dot + 1)) seen = cur[i] != 0;
+                if (!match_all && last_dot != (size_t)-1 && i == last_dot + 1) seen = cur[i] != 0;
             }
         } else if (mc == u'?') {
             for (size_t i = 0; i < nlen; i++) if (cur[i]) nxt[i + 1] = 1;
@@ -87,7 +96,7 @@ static inline bool tt_dos_wild_match(const WCHAR *expr, size_t elen,
                         nxt[i + 1] = 1;
                     }
                 } else {
-                    if (name[i] == u'.' && (int)i == last_dot) nxt[i] = 1;
+                    if (name[i] == u'.' && i == last_dot) nxt[i] = 1;
                     else nxt[i + 1] = 1;
                 }
             }

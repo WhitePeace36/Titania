@@ -6,6 +6,7 @@
 #include "titania.h"
 #include "close_error.h"
 #include "flock_ns.h"
+#include "try_alloc.h"
 #include <algorithm>
 #include <errno.h>
 #include <fcntl.h>
@@ -162,14 +163,28 @@ static inline DWORD tt_save_handle(HANDLE h, bool readable, const void *data, si
     if (!e && !size(h, &old_len)) e = tt_get_last_error();
     if (!e) e = tt_save_tail(h, nullptr, 0, 0);   /* (seeks) */
     std::string old;
-    if (!e && readable) old.resize((size_t)std::min<uint64_t>((uint64_t)old_len, len));
+    const uint64_t olen = old_len > 0 ? (uint64_t)old_len : 0;
+    if (!e && readable) {
+        const size_t keep = (size_t)std::min<uint64_t>(olen, len);
+        if (keep > old.capacity()) {
+            const size_t cap = old.capacity();
+            const size_t alloc_chars = (cap <= old.max_size() / 2 && keep < cap * 2) ? cap * 2 : keep;
+            size_t bytes = 0;
+            if (keep > old.max_size() || alloc_chars > old.max_size() ||
+                __builtin_add_overflow(alloc_chars, (size_t)1, &bytes) ||
+                !tt::try_alloc_probe(bytes)) {
+                e = ERROR_NOT_ENOUGH_MEMORY;
+            }
+        }
+        if (!e && keep) old.resize(keep);
+    }
     for (size_t got = 0; !e && got < old.size();) {
         DWORD n = 0;
         if (!read(h, &old[got], (DWORD)std::min<size_t>(old.size() - got, 1u << 30), &n, nullptr)) e = tt_get_last_error();
         else if (!n) { old.resize(got); old_len = (LONGLONG)got; }   /* cut by someone else meanwhile */
         got += n;
     }
-    return e ? e : tt_save_over(h, readable ? old.data() : nullptr, (uint64_t)old_len, (const char *)data, len);
+    return e ? e : tt_save_over(h, readable ? old.data() : nullptr, old_len > 0 ? (uint64_t)old_len : 0, (const char *)data, len);
 }
 /* the file path (created if missing) holds data; 0 or the Win32 error. share: what others may do meanwhile; 7 denies them nothing.
  * anew: for a function that Windows gives CREATE_ALWAYS: a hidden, system or mapped file is refused, ARCHIVE is set */

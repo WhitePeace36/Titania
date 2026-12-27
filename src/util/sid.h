@@ -1,6 +1,7 @@
 #pragma once
 /* Canonical binary Windows SID validation and string formatting (Win11 10.0.26100).
  * Authority values >= 2^32 format as uppercase hex without leading zeroes ("S-1-0x10203040506"). */
+#include "try_alloc.h"
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -51,7 +52,18 @@ static inline std::u16string tt_sid_format_u16(const void *sid, size_t max_len =
     int n = tt_sid_format_a(sid, buf, sizeof buf);
     if (n <= 0) return {};
     std::u16string out;
-    out.reserve((size_t)n);
+    const size_t un = (size_t)n;
+    if (un > out.capacity()) {
+        const size_t cap = out.capacity();
+        const size_t alloc_chars = (cap <= out.max_size() / 2 && un < cap * 2) ? cap * 2 : un;
+        size_t n1 = 0, bytes = 0;
+        if (un > out.max_size() || alloc_chars > out.max_size() ||
+            __builtin_add_overflow(alloc_chars, (size_t)1, &n1) ||
+            __builtin_mul_overflow(n1, sizeof(char16_t), &bytes) ||
+            !tt::try_alloc_probe(bytes))
+            return {};
+        out.reserve(un);
+    }
     for (int i = 0; i < n; i++) out.push_back((char16_t)(unsigned char)buf[i]);
     return out;
 }
@@ -134,7 +146,19 @@ static inline bool tt_sid_parse_w(const char16_t *s, size_t n, uint8_t *out, siz
                                   int max_sub = 15, unsigned flags = 0)
 {
     if (!s || !n) return false;
+    char stack[256];
+    if (n < sizeof(stack)) {
+        for (size_t i = 0; i < n; i++) {
+            if (s[i] == 0 || s[i] >= 0x80u) return false;
+            stack[i] = (char)s[i];
+        }
+        stack[n] = '\0';
+        return tt_sid_parse_a(stack, out, len_out, max_sub, flags);
+    }
     std::string a;
+    size_t bytes = 0;
+    if (n > a.max_size() || __builtin_add_overflow(n, (size_t)1, &bytes) || !tt::try_alloc_probe(bytes))
+        return false;
     a.reserve(n);
     for (size_t i = 0; i < n; i++) {
         if (s[i] == 0 || s[i] >= 0x80u) return false;

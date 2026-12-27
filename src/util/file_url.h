@@ -4,6 +4,7 @@
  */
 #include "titania.h"
 #include "ascii.h"
+#include "try_alloc.h"
 #include <string>
 #include <string_view>
 #include <unistd.h>
@@ -43,8 +44,18 @@ static inline bool tt_posix_file_uri_to_path(std::string_view uri, std::string &
         if (c >= 'A' && c <= 'F') return c - 'A' + 10;
         return -1;
     };
+    const size_t rem = uri.size() - s;
     std::string path;
-    path.reserve(uri.size() - s);
+    if (rem > path.capacity()) {
+        const size_t cap = path.capacity();
+        const size_t alloc_chars = (cap <= path.max_size() / 2 && rem < cap * 2) ? cap * 2 : rem;
+        size_t bytes = 0;
+        if (rem > path.max_size() || alloc_chars > path.max_size() ||
+            __builtin_add_overflow(alloc_chars, (size_t)1, &bytes) ||
+            !tt::try_alloc_probe(bytes))
+            return false;
+        path.reserve(rem);
+    }
     for (size_t i = s; i < uri.size(); i++) {
         char ch = uri[i];
         if (ch == '\0') return false;

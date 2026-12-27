@@ -12,6 +12,7 @@
 
 #include "endian.h"
 #include "str_conv.h"
+#include "try_alloc.h"
 #include <algorithm>
 #include <limits.h>
 #include <memory>
@@ -91,18 +92,57 @@ static inline bool tt_regf_decode_name(const uint8_t *p, uint32_t byte_len, bool
 {
     out.clear();
     if (!byte_len) return true;
-    if (compressed) {
-        out = tt_ascii_to_u16(reinterpret_cast<const char *>(p), byte_len);
-        return true;
+    if (!compressed && (byte_len & 1u)) return false;
+    const size_t chars = compressed ? (size_t)byte_len : (size_t)(byte_len / 2u);
+    if (chars > out.capacity()) {
+        std::u16string().swap(out);
+        const size_t cap = out.capacity();
+        const size_t alloc_chars = (cap <= out.max_size() / 2 && chars < cap * 2) ? cap * 2 : chars;
+        size_t n1 = 0, bytes = 0;
+        if (chars > out.max_size() || alloc_chars > out.max_size() ||
+            __builtin_add_overflow(alloc_chars, (size_t)1, &n1) ||
+            __builtin_mul_overflow(n1, sizeof(char16_t), &bytes) ||
+            !tt::try_alloc_probe(bytes))
+            return false;
     }
-    if (byte_len & 1u) return false;
-    size_t chars = byte_len / 2u;
     out.resize(chars);
-    for (size_t i = 0; i < chars; i++) out[i] = (char16_t)tt_rd16_le(p + i * 2u);
+    if (compressed) {
+        for (size_t i = 0; i < chars; i++) out[i] = (char16_t)p[i];
+    } else {
+        for (size_t i = 0; i < chars; i++) out[i] = (char16_t)tt_rd16_le(p + i * 2u);
+    }
     return true;
 }
 
 namespace tt_regf_detail {
+
+template <typename T>
+static inline bool try_vec_reserve_exact(std::vector<T> &v, size_t n)
+{
+    if (n <= v.capacity()) return true;
+    if (n > v.max_size()) return false;
+    size_t bytes = 0;
+    if (__builtin_mul_overflow(n, sizeof(T), &bytes)) return false;
+    if (v.empty()) std::vector<T>().swap(v);
+    if (!tt::try_alloc_probe(bytes)) return false;
+    v.reserve(n);
+    return true;
+}
+
+template <typename T>
+static inline bool try_vec_push(std::vector<T> &v, const T &val)
+{
+    if (v.size() == v.capacity()) {
+        size_t cap = v.capacity();
+        size_t min_cap = v.size() + 1u;
+        size_t grow = cap ? (cap <= v.max_size() / 2 ? cap * 2 : min_cap) : 16u;
+        if (grow < min_cap) grow = min_cap;
+        if (!try_vec_reserve_exact(v, grow) && (grow == min_cap || !try_vec_reserve_exact(v, min_cap)))
+            return false;
+    }
+    v.push_back(val);
+    return true;
+}
 
 struct BinWriter {
     std::vector<uint8_t> bins;
@@ -135,7 +175,18 @@ struct BinWriter {
                 return TT_REGF_NO_CELL;
             }
             hbin_start = (uint32_t)bins.size();
-            bins.resize((size_t)hbin_start + hbin_sz, 0);
+            const size_t new_sz = (size_t)hbin_start + hbin_sz;
+            if (new_sz > bins.capacity()) {
+                size_t cap = bins.capacity();
+                size_t grow = (cap && cap <= bins.max_size() / 2 && cap * 2 > new_sz) ? cap * 2 : new_sz;
+                if (grow > TT_REGF_MAX_HIVE_BYTES) grow = new_sz;
+                if (!try_vec_reserve_exact(bins, grow) &&
+                    (grow == new_sz || !try_vec_reserve_exact(bins, new_sz))) {
+                    failed = true;
+                    return TT_REGF_NO_CELL;
+                }
+            }
+            bins.resize(new_sz, 0);
             uint8_t *hp = bins.data() + hbin_start;
             memcpy(hp, "hbin", 4);
             tt_wr32_le(hp + 4, hbin_start);
@@ -175,6 +226,7 @@ struct WriterCtx {
     uint32_t get_sk(const uint8_t *sd, size_t sd_len)
     {
         if (!sd || sd_len < 20u || sd_len > 65536u) return TT_REGF_NO_CELL;
+        if (!tt::try_alloc_probe(sd_len + 1u)) { bw.failed = true; return TT_REGF_NO_CELL; }
         std::string key(reinterpret_cast<const char *>(sd), sd_len);
         auto it = sk_map.find(key);
         if (it != sk_map.end()) {
@@ -192,8 +244,8 @@ struct WriterCtx {
         tt_wr32_le(sp + 12, 1u);
         tt_wr32_le(sp + 16, (uint32_t)sd_len);
         memcpy(sp + 20, sd, sd_len);
+        if (!try_vec_push(sk_order, off)) { bw.failed = true; return TT_REGF_NO_CELL; }
         sk_map.emplace(std::move(key), off);
-        sk_order.push_back(off);
         return off;
     }
 
@@ -231,7 +283,7 @@ struct WriterCtx {
             size_t nseg = (data_len + TT_REGF_BIG_DATA_LIMIT - 1u) / TT_REGF_BIG_DATA_LIMIT;
             if (nseg > 0xFFFFu) { bw.failed = true; return TT_REGF_NO_CELL; }
             std::vector<uint32_t> seg_offs;
-            seg_offs.reserve(nseg);
+            if (!try_vec_reserve_exact(seg_offs, nseg)) { bw.failed = true; return TT_REGF_NO_CELL; }
             size_t pos = 0;
             for (size_t i = 0; i < nseg; i++) {
                 uint32_t chunk = (uint32_t)std::min<size_t>(TT_REGF_BIG_DATA_LIMIT, data_len - pos);
@@ -301,14 +353,16 @@ struct WriterCtx {
     {
         if (items.empty()) return TT_REGF_NO_CELL;
         if (items.size() <= TT_REGF_LEAF_CHUNK) return write_subkey_leaf(items, 0, items.size());
+        const size_t nleaves = (items.size() + TT_REGF_LEAF_CHUNK - 1u) / TT_REGF_LEAF_CHUNK;
+        if (nleaves > 0xFFFFu) { bw.failed = true; return TT_REGF_NO_CELL; }
         std::vector<uint32_t> leaves;
+        if (!try_vec_reserve_exact(leaves, nleaves)) { bw.failed = true; return TT_REGF_NO_CELL; }
         for (size_t pos = 0; pos < items.size(); pos += TT_REGF_LEAF_CHUNK) {
             size_t cnt = std::min<size_t>(TT_REGF_LEAF_CHUNK, items.size() - pos);
             uint32_t lo = write_subkey_leaf(items, pos, cnt);
             if (lo == TT_REGF_NO_CELL) return TT_REGF_NO_CELL;
             leaves.push_back(lo);
         }
-        if (leaves.size() > 0xFFFFu) { bw.failed = true; return TT_REGF_NO_CELL; }
         uint32_t ri_off = bw.alloc_cell(4u + (uint32_t)(leaves.size() * 4u));
         if (ri_off == TT_REGF_NO_CELL) return TT_REGF_NO_CELL;
         uint8_t *rp = bw.bins.data() + ri_off + 4u;
@@ -385,7 +439,7 @@ struct WriterCtx {
             if (bw.failed) return;
             uint32_t vko = write_vk(vname, vtype, vdata, vlen);
             if (vko == TT_REGF_NO_CELL) return;
-            vk_offs.push_back(vko);
+            if (!try_vec_push(vk_offs, vko)) { bw.failed = true; return; }
             uint32_t vnb = (uint32_t)(vname.size() * 2u);
             if (vnb > max_vn) max_vn = vnb;
             if (vlen > max_vd) max_vd = (uint32_t)vlen;
@@ -403,14 +457,16 @@ struct WriterCtx {
         using KeyPtr = const typename Adapter::Key *;
         std::vector<KeyPtr> kids;
         a.for_each_child(k, [&](KeyPtr ch) {
-            if (!a.skip(ch, keep_vol)) kids.push_back(ch);
+            if (bw.failed) return;
+            if (!a.skip(ch, keep_vol) && !try_vec_push(kids, ch)) bw.failed = true;
         });
+        if (bw.failed) return TT_REGF_NO_CELL;
         std::sort(kids.begin(), kids.end(), [&](KeyPtr x, KeyPtr y) {
             return tt_regf_upcase_less(a.name(x), a.name(y));
         });
 
         std::vector<std::pair<uint32_t, std::u16string_view>> sub_entries;
-        sub_entries.reserve(kids.size());
+        if (!try_vec_reserve_exact(sub_entries, kids.size())) { bw.failed = true; return TT_REGF_NO_CELL; }
         uint32_t max_sn = 0, max_sc = 0;
         for (KeyPtr ch : kids) {
             uint32_t co = write_nk(ch, a, nk_off, false, depth + 1u);
@@ -615,7 +671,7 @@ struct ReaderCtx {
         if (num_subs > 0u) {
             if (num_subs > bins_size / 8u) return false;
             std::vector<uint32_t> child_offs;
-            child_offs.reserve(num_subs);
+            if (!try_vec_reserve_exact(child_offs, num_subs)) return false;
             if (!collect_subkeys(subs_off, child_offs, num_subs, 0u)) return false;
             if (child_offs.size() != num_subs) return false;
             for (uint32_t co : child_offs) {
@@ -644,8 +700,13 @@ static inline bool tt_regf_write(const typename Adapter::Key *root, const Adapte
     ctx.link_sk_ring();
     ctx.bw.finish();
 
-    uint8_t hdr[TT_REGF_HDR_SIZE];
-    memset(hdr, 0, sizeof hdr);
+    size_t total = 0;
+    if (__builtin_add_overflow((size_t)TT_REGF_HDR_SIZE, ctx.bw.bins.size(), &total) ||
+        !tt_regf_detail::try_vec_reserve_exact(out, total))
+        return false;
+    out.resize(total);
+    uint8_t *hdr = out.data();
+    memset(hdr, 0, TT_REGF_HDR_SIZE);
     memcpy(hdr, "regf", 4);
     tt_wr32_le(hdr + 0x04, 1u);
     tt_wr32_le(hdr + 0x08, 1u);
@@ -664,9 +725,8 @@ static inline bool tt_regf_write(const typename Adapter::Key *root, const Adapte
     for (size_t i = 0; i < rchars; i++) tt_wr16_le(hdr + 0x30u + i * 2u, (uint16_t)rname[i]);
     tt_wr32_le(hdr + 0x1FC, tt_regf_checksum(hdr));
 
-    out.reserve(TT_REGF_HDR_SIZE + ctx.bw.bins.size());
-    out.insert(out.end(), hdr, hdr + TT_REGF_HDR_SIZE);
-    out.insert(out.end(), ctx.bw.bins.begin(), ctx.bw.bins.end());
+    if (!ctx.bw.bins.empty())
+        memcpy(out.data() + TT_REGF_HDR_SIZE, ctx.bw.bins.data(), ctx.bw.bins.size());
     return true;
 }
 

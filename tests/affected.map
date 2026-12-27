@@ -17287,3 +17287,14 @@ src/opcservices.cpp                  ^test_sib_str_cpp_1440\b
 src/dsound.cpp                       ^test_sib_str_cpp_1440\b
 src/msi_api.cpp                      ^test_sib_str_cpp_1440\b
 tests/test_sib_str_cpp_1440.c        ^test_sib_str_cpp_1440\b
+src/util/file_save.h                 ^test_sib_util_p2_1440\b
+src/util/overread.h                  ^test_sib_util_p2_1440\b
+src/util/url_pct.h                   ^test_sib_util_p2_1440\b
+src/util/dos_wild.h                  ^test_sib_util_p2_1440\b
+src/util/file_url.h                  ^test_sib_util_p2_1440\b
+src/util/sid.h                       ^test_sib_util_p2_1440\b
+src/util/regf.h                      ^test_sib_util_p2_1440\b
+src/util/http_url.h                  ^test_sib_util_p2_1440\b
+src/util/dir_sort.h                  ^test_sib_util_p2_1440\b
+src/util/ascii.h                     ^test_sib_util_p2_1440\b
+tests/test_sib_util_p2_1440.c        ^test_sib_util_p2_1440\b

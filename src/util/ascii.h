@@ -7,6 +7,7 @@
 #ifndef TT_ASCII_H
 #define TT_ASCII_H
 
+#include "try_alloc.h"
 #include <stddef.h>
 #include <stdint.h>
 #include <string>
@@ -45,6 +46,14 @@ static inline int tt_ascii_strncasecmp(const char *a, const char *b, size_t n)
 
 static inline std::string tt_ascii_lower_str(std::string_view s)
 {
+    std::string cap_probe;
+    if (s.size() > cap_probe.capacity()) {
+        size_t bytes = 0;
+        if (s.size() > cap_probe.max_size() ||
+            __builtin_add_overflow(s.size(), (size_t)1, &bytes) ||
+            !tt::try_alloc_probe(bytes))
+            return {};
+    }
     std::string r(s);
     for (char &c : r) c = static_cast<char>(tt_ascii_tolower(static_cast<unsigned char>(c)));
     return r;
@@ -52,6 +61,15 @@ static inline std::string tt_ascii_lower_str(std::string_view s)
 
 static inline std::u16string tt_u16_ascii_lower(std::u16string_view s)
 {
+    std::u16string cap_probe;
+    if (s.size() > cap_probe.capacity()) {
+        size_t n1 = 0, bytes = 0;
+        if (s.size() > cap_probe.max_size() ||
+            __builtin_add_overflow(s.size(), (size_t)1, &n1) ||
+            __builtin_mul_overflow(n1, sizeof(char16_t), &bytes) ||
+            !tt::try_alloc_probe(bytes))
+            return {};
+    }
     std::u16string r(s);
     for (char16_t &c : r) c = static_cast<char16_t>(tt_ascii_tolower(static_cast<uint16_t>(c)));
     return r;
@@ -59,6 +77,15 @@ static inline std::u16string tt_u16_ascii_lower(std::u16string_view s)
 
 static inline std::u16string tt_u16_ascii_upper(std::u16string_view s)
 {
+    std::u16string cap_probe;
+    if (s.size() > cap_probe.capacity()) {
+        size_t n1 = 0, bytes = 0;
+        if (s.size() > cap_probe.max_size() ||
+            __builtin_add_overflow(s.size(), (size_t)1, &n1) ||
+            __builtin_mul_overflow(n1, sizeof(char16_t), &bytes) ||
+            !tt::try_alloc_probe(bytes))
+            return {};
+    }
     std::u16string r(s);
     for (char16_t &c : r) c = static_cast<char16_t>(tt_ascii_toupper(static_cast<uint16_t>(c)));
     return r;

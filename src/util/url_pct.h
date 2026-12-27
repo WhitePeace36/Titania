@@ -7,10 +7,41 @@
 
 #include "guid.h"
 #include "str_conv.h"
+#include "try_alloc.h"
 #include <stddef.h>
 #include <stdint.h>
 #include <string>
 #include <type_traits>
+
+template <typename CharT>
+static inline bool tt_url_pct_try_reserve(std::basic_string<CharT> &s, size_t want)
+{
+    if (want <= s.capacity()) return true;
+    if (want > s.max_size()) return false;
+    if (s.empty()) std::basic_string<CharT>().swap(s);
+    const size_t cap = s.capacity();
+    const size_t alloc_chars = (cap <= s.max_size() / 2 && want < cap * 2) ? cap * 2 : want;
+    size_t n1 = 0, bytes = 0;
+    if (!__builtin_add_overflow(alloc_chars, (size_t)1, &n1) &&
+        !__builtin_mul_overflow(n1, sizeof(CharT), &bytes) &&
+        tt::try_alloc_probe(bytes)) {
+        s.reserve(want);
+        return true;
+    }
+    if (s.empty() || alloc_chars == want) return false;
+    std::basic_string<CharT> tmp;
+    if (cap <= tmp.capacity()) return false;
+    const size_t tcap = tmp.capacity();
+    const size_t tchars = (tcap <= tmp.max_size() / 2 && want < tcap * 2) ? tcap * 2 : want;
+    if (__builtin_add_overflow(tchars, (size_t)1, &n1) ||
+        __builtin_mul_overflow(n1, sizeof(CharT), &bytes) ||
+        !tt::try_alloc_probe(bytes))
+        return false;
+    tmp.reserve(want);
+    tmp.assign(s);
+    s.swap(tmp);
+    return true;
+}
 
 /* RFC 3986 unreserved character set: ALPHA / DIGIT / "-" / "." / "_" / "~". */
 static inline bool tt_pct_is_unreserved(uint32_t c)
@@ -24,7 +55,7 @@ template <typename CharT>
 static inline bool tt_pct_decode_byte(const CharT *s, size_t len, size_t pos, uint8_t *out)
 {
     using UCharT = typename std::make_unsigned<CharT>::type;
-    if (!s || pos + 2u >= len || s[pos] != static_cast<CharT>('%')) return false;
+    if (!s || pos >= len || len - pos < 3u || s[pos] != static_cast<CharT>('%')) return false;
     int hi = tt_hex_val(static_cast<uint32_t>(static_cast<UCharT>(s[pos + 1u])));
     if (hi < 0) return false;
     int lo = tt_hex_val(static_cast<uint32_t>(static_cast<UCharT>(s[pos + 2u])));
@@ -51,6 +82,8 @@ static inline bool tt_pct_decode_byte_z(const CharT *p, uint8_t *out)
 template <typename CharT>
 static inline void tt_pct_append_byte(std::basic_string<CharT> &out, uint8_t b, bool upper = true)
 {
+    size_t need = 0;
+    if (__builtin_add_overflow(out.size(), (size_t)3, &need) || !tt_url_pct_try_reserve(out, need)) return;
     const char *hex = upper ? "0123456789ABCDEF" : "0123456789abcdef";
     out.push_back(static_cast<CharT>('%'));
     out.push_back(static_cast<CharT>(hex[(b >> 4) & 0xFu]));
@@ -85,7 +118,7 @@ static inline std::basic_string<CharT> tt_pct_decode_units(const CharT *s, size_
 {
     std::basic_string<CharT> out;
     if (!s || !len) return out;
-    out.reserve(len);
+    if (!tt_url_pct_try_reserve(out, len)) return {};
     bool stopped = false;
     for (size_t i = 0; i < len; i++) {
         CharT c = s[i];
@@ -112,7 +145,7 @@ template <typename CharT>
 static inline std::basic_string<CharT> tt_pct_decode_unreserved(const std::basic_string<CharT> &in)
 {
     std::basic_string<CharT> out;
-    out.reserve(in.size());
+    if (!tt_url_pct_try_reserve(out, in.size())) return {};
     for (size_t i = 0; i < in.size(); i++) {
         uint8_t b = 0;
         if (tt_pct_decode_byte(in.data(), in.size(), i, &b) && tt_pct_is_unreserved(b)) {
@@ -133,26 +166,37 @@ static inline std::u16string tt_pct_decode_utf8_u16(const Char16 *s, size_t len,
     static_assert(sizeof(Char16) == 2, "expected 16-bit character type");
     std::u16string out;
     if (!s || !len) return out;
-    out.reserve(len);
+    if (!tt_url_pct_try_reserve(out, len)) return {};
     std::string bytes;
-    auto flush = [&]() {
+    auto flush = [&]() -> bool {
         if (!bytes.empty()) {
-            out += tt_utf8_to_u16(bytes.data(), bytes.size());
+            if (bytes.size() > 7u) {
+                size_t n1 = 0, ubytes = 0;
+                if (__builtin_add_overflow(bytes.size(), (size_t)1, &n1) ||
+                    __builtin_mul_overflow(n1, sizeof(char16_t), &ubytes) ||
+                    !tt::try_alloc_probe(ubytes))
+                    return false;
+            }
+            std::u16string u = tt_utf8_to_u16(bytes.data(), bytes.size());
+            if (u.empty()) return false;
+            out += u;
             bytes.clear();
         }
+        return true;
     };
     for (size_t i = 0; i < len; ) {
         uint8_t b = 0;
         if (tt_pct_decode_byte(s, len, i, &b) && (!skip_nul || b != 0)) {
+            if (bytes.size() == bytes.capacity() && !tt_url_pct_try_reserve(bytes, bytes.size() + 1u)) return {};
             bytes.push_back(static_cast<char>(b));
             i += 3;
             continue;
         }
-        flush();
+        if (!flush()) return {};
         char16_t ch = static_cast<char16_t>(s[i++]);
         out.push_back((plus_as_space && ch == u'+') ? u' ' : ch);
     }
-    flush();
+    if (!flush()) return {};
     return out;
 }
 
@@ -164,8 +208,17 @@ static inline std::basic_string<CharT> tt_pct_encode_pred(const CharT *s, size_t
     using UCharT = typename std::make_unsigned<CharT>::type;
     std::basic_string<CharT> out;
     if (!s || !len) return out;
-    out.reserve(len);
+    size_t out_len = 0;
     bool stopped = false;
+    for (size_t i = 0; i < len; i++) {
+        CharT c = s[i];
+        if (stop_extra && (c == static_cast<CharT>('?') || c == static_cast<CharT>('#'))) stopped = true;
+        uint32_t uc = static_cast<uint32_t>(static_cast<UCharT>(c));
+        size_t add = (!stopped && uc <= 0xFFu && need_escape(c)) ? 3u : 1u;
+        if (__builtin_add_overflow(out_len, add, &out_len)) return {};
+    }
+    if (!tt_url_pct_try_reserve(out, out_len)) return {};
+    stopped = false;
     for (size_t i = 0; i < len; i++) {
         CharT c = s[i];
         if (stop_extra && (c == static_cast<CharT>('?') || c == static_cast<CharT>('#'))) stopped = true;
