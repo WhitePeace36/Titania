@@ -667,10 +667,11 @@ static void test_trees(void)
     VALENTA v[2] = { { (char *)"value" }, { (char *)"" } };
     char mbuf[64]; DWORD total = sizeof mbuf;
     r = RegQueryMultipleValuesA(src, v, 2, mbuf, &total);
-    CHECK(r == 0 && total == 11 && v[0].ve_valuelen == 6 && v[0].ve_type == REG_SZ && !strcmp((char *)v[0].ve_valueptr, "data2") &&
+    CHECK(r == 0 && total == 13 && v[0].ve_valuelen == 6 && v[0].ve_type == REG_SZ && !strcmp((char *)v[0].ve_valueptr, "data2") &&
+          v[0].ve_valueptr == (DWORD_PTR)mbuf && v[1].ve_valueptr == (DWORD_PTR)(mbuf + 8) &&
           v[1].ve_valuelen == 5 && !strcmp((char *)v[1].ve_valueptr, "data"), "RegQueryMultipleValuesA r=%ld total=%lu", r, total);
     total = 4;
-    CHECK(RegQueryMultipleValuesA(src, v, 2, mbuf, &total) == ERROR_MORE_DATA && total == 11, "RegQueryMultipleValues small buffer total=%lu", total);
+    CHECK(RegQueryMultipleValuesA(src, v, 2, mbuf, &total) == ERROR_MORE_DATA && total == 13, "RegQueryMultipleValues small buffer total=%lu", total);
     VALENTW vw[1] = { { (WCHAR *)L"missing" } };
     WCHAR wbuf[32]; total = sizeof wbuf;
     CHECK(RegQueryMultipleValuesW(src, vw, 1, wbuf, &total) == ERROR_FILE_NOT_FOUND, "RegQueryMultipleValues missing value");
@@ -761,16 +762,21 @@ static void test_trees(void)
     CHECK(RegConnectRegistryA(NULL, HKEY_LOCAL_MACHINE, &h) == 0 && h == HKEY_LOCAL_MACHINE, "RegConnectRegistry local");
     CHECK(RegConnectRegistryA(comp, HKEY_LOCAL_MACHINE, &h) == 0 && RegConnectRegistryA(unc, HKEY_USERS, &h) == 0, "RegConnectRegistry by name");
     CHECK(RegConnectRegistryA("\\\\no-such-machine", HKEY_LOCAL_MACHINE, &h) == ERROR_BAD_NETPATH, "RegConnectRegistry remote");
-    /* RegOpenUserClassesRoot: HKCU\Software\Classes */
-    CHECK(RegOpenUserClassesRoot(NULL, 0, KEY_READ | KEY_WRITE, &h) == 0, "RegOpenUserClassesRoot");   /* (its rights: the handle is checked once a descriptor is stored) */
+    /* RegOpenUserClassesRoot: HKCU\Software\Classes (Win11 26100 requires a valid token; NULL -> 87) */
+    HANDLE ucr_tok = NULL;
+    CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &ucr_tok) && ucr_tok, "OpenProcessToken for RegOpenUserClassesRoot");
+    CHECK(RegOpenUserClassesRoot(NULL, 0, KEY_READ | KEY_WRITE, &h) == ERROR_INVALID_PARAMETER, "RegOpenUserClassesRoot NULL token");
+    CHECK(RegOpenUserClassesRoot(ucr_tok, 0, KEY_READ | KEY_WRITE, &h) == 0, "RegOpenUserClassesRoot");   /* (its rights: the handle is checked once a descriptor is stored) */
     put_dword(h, NULL, "TitaniaUcr", 3);
     CHECK(get_dword(HKEY_CURRENT_USER, "Software\\Classes", "TitaniaUcr") == 3, "user classes root is HKCU\\Software\\Classes");
     RegDeleteValueA(h, "TitaniaUcr"); RegCloseKey(h);
-    CHECK(RegOpenUserClassesRoot(NULL, 1, KEY_READ, &h) == ERROR_INVALID_PARAMETER, "RegOpenUserClassesRoot options");
-    /* reflection: none (one registry view) */
+    CHECK(RegOpenUserClassesRoot(ucr_tok, 1, KEY_READ, &h) == ERROR_INVALID_PARAMETER, "RegOpenUserClassesRoot options");
+    CloseHandle(ucr_tok);
+    /* reflection: none (Win11 26100 unconditionally returns 0 and sets TRUE) */
     BOOL dis = FALSE;
     CHECK(RegDisableReflectionKey(root) == 0 && RegEnableReflectionKey(root) == 0 && RegQueryReflectionKey(root, &dis) == 0 && dis, "reflection calls");
-    CHECK(RegQueryReflectionKey((HKEY)0x1234, &dis) == ERROR_INVALID_HANDLE, "reflection bad key");
+    dis = FALSE;
+    CHECK(RegQueryReflectionKey((HKEY)0x1234, &dis) == 0 && dis, "reflection bad key");
     DeleteFileA(file); DeleteFileA(newf); DeleteFileA(oldf); DeleteFileA(app);
     RegCloseKey(src); RegCloseKey(dst); RegCloseKey(root);
     RegDeleteTreeA(HKEY_CURRENT_USER, "Software\\TitaniaTrees"); RegDeleteKeyA(HKEY_CURRENT_USER, "Software\\TitaniaTrees");
@@ -1325,11 +1331,15 @@ static void test_hkcr(void)
 
     /* RegOpenUserClassesRoot: the user's half alone */
     put_sz(HKEY_CURRENT_USER, UCLS, "u", "1");
-    CHECK(RegOpenUserClassesRoot(NULL, 0, KEY_READ, &k) == 0, "hkcr: RegOpenUserClassesRoot");
+    HANDLE ucr_tok = NULL;
+    CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &ucr_tok) && ucr_tok, "hkcr: OpenProcessToken");
+    CHECK(RegOpenUserClassesRoot(NULL, 0, KEY_READ, &k) == ERROR_INVALID_PARAMETER, "hkcr: RegOpenUserClassesRoot NULL token");
+    CHECK(RegOpenUserClassesRoot(ucr_tok, 0, KEY_READ, &k) == 0, "hkcr: RegOpenUserClassesRoot");
     CHECK(!strcmp(sz(k, "TitaniaCls", "u", b, sizeof b), "1"), "hkcr: user classes root has the user's value");
     CHECK(!strcmp(sz(k, "TitaniaCls", "v1", b, sizeof b), "<none>"), "hkcr: ... but not the machine's");
     RegCloseKey(k);
-    CHECK(RegOpenUserClassesRoot(NULL, 1, KEY_READ, &k) == ERROR_INVALID_PARAMETER, "hkcr: RegOpenUserClassesRoot options");
+    CHECK(RegOpenUserClassesRoot(ucr_tok, 1, KEY_READ, &k) == ERROR_INVALID_PARAMETER, "hkcr: RegOpenUserClassesRoot options");
+    CloseHandle(ucr_tok);
 
     /* WOW64: both halves redirect CLSID to Classes\Wow6432Node in the 32-bit view */
     {
@@ -1906,8 +1916,9 @@ static void test_audit_fixes(void)
             BYTE buf[256];
             DWORD total = sizeof buf;
             LONG r = RegQueryMultipleValuesW(qk, v, 2, (LPWSTR)buf, &total);
-            if (r != ERROR_SUCCESS || total != v[0].ve_valuelen + v[1].ve_valuelen ||
-                v[0].ve_valueptr != (DWORD_PTR)buf || v[1].ve_valueptr != (DWORD_PTR)(buf + v[0].ve_valuelen) ||
+            DWORD off1 = (v[0].ve_valuelen + 3u) & ~3u;
+            if (r != ERROR_SUCCESS || total != off1 + v[1].ve_valuelen ||
+                v[0].ve_valueptr != (DWORD_PTR)buf || v[1].ve_valueptr != (DWORD_PTR)(buf + off1) ||
                 total > sizeof buf) { bad++; break; }
             const WCHAR *s0 = (const WCHAR *)v[0].ve_valueptr, *s1 = (const WCHAR *)v[1].ve_valueptr;
             if ((wcscmp(s0, L"short") && wcscmp(s0, L"much_longer_value_0123456789")) ||
@@ -1919,7 +1930,7 @@ static void test_audit_fixes(void)
         /* NULL buf sizing + n==0 + L2 bogus large n fails fast on first missing entry without OOM */
         VALENTW v[2] = { { L"V1", 0, 0, 0 }, { L"V2", 0, 0, 0 } };
         DWORD total = 0;
-        CHECK(RegQueryMultipleValuesW(qk, v, 2, NULL, &total) == ERROR_MORE_DATA && total == v[0].ve_valuelen + v[1].ve_valuelen, "qmv null buf");
+        CHECK(RegQueryMultipleValuesW(qk, v, 2, NULL, &total) == ERROR_MORE_DATA && total == (((v[0].ve_valuelen + 3u) & ~3u) + v[1].ve_valuelen), "qmv null buf");
         total = 0;
         CHECK(RegQueryMultipleValuesW(qk, NULL, 0, NULL, &total) == ERROR_SUCCESS && total == 0, "qmv n=0");
         VALENTW miss = { L"NoSuchValueForQmv", 0, 0, 0 };
@@ -2255,7 +2266,7 @@ static void test_keys_588(void)
     /* class names */
     n = 64; r = RegQueryInfoKeyW(k, w, &n, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL); CHECK(r == 0 && n == 8 && !wcscmp(w, L"my class"), "class W %ld %lu", r, n);
     n = 4; w[0] = 'x'; r = RegQueryInfoKeyW(k, w, &n, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL); CHECK(r == ERROR_MORE_DATA && n == 8 && w[0] == 'x', "class short W %ld %lu", r, n);   /* Win11 26100 */
-    n = 8; w[0] = 'x'; r = RegQueryInfoKeyW(k, w, &n, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL); CHECK(r == ERROR_INSUFFICIENT_BUFFER && n == 8 && w[0] == 'x', "class no room for NUL W %ld %lu", r, n);
+    n = 8; w[0] = 'x'; r = RegQueryInfoKeyW(k, w, &n, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL); CHECK(r == ERROR_INSUFFICIENT_BUFFER && n == 7 && w[0] == 'x', "class no room for NUL W %ld %lu", r, n);   /* Win11 26100 */
     n = 4; r = RegQueryInfoKeyA(k, a, &n, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL); CHECK(r == ERROR_MORE_DATA && n == 3 && !strcmp(a, "my "), "class short A %ld %lu", r, n);
     n = 0; a[0] = 'x'; r = RegQueryInfoKeyA(k, a, &n, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL); CHECK(r == 0 && n == 0 && a[0] == 'x', "class no room %ld %lu", r, n);
     CHECK(RegQueryInfoKeyW(k, w, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL) == ERROR_INVALID_PARAMETER, "class without length");

@@ -16834,3 +16834,6 @@ src/gdiplus_draw.cpp                 ^test_s122_gdip_wic_1440\b
 src/gdiplus_path.cpp                 ^test_s122_gdip_wic_1440\b
 src/wic.cpp                          ^test_s122_gdip_wic_1440\b
 tests/test_s122_gdip_wic_1440.c      ^test_s122_gdip_wic_1440\b
+# Sweep-123 Wave 1 Registry (NFP-30/21/22/27/24/25 Win11 26100 parity)
+src/registry.cpp                   ^test_s123_w1_reg_1440\b
+tests/test_s123_w1_reg_1440.c      ^test_s123_w1_reg_1440\b

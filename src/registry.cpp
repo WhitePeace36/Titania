@@ -5692,9 +5692,10 @@ void set_link(Key *k);
 /* the key sub below p in a view, created (with its parents) when missing and create is set; enforce: the program's
  * create needs KEY_CREATE_SUB_KEY on the deepest existing key (re-checked after Txn catch_up) */
 LONG find_key(Key *p, const char16_t *sub, int view, bool create, DWORD opt, Key **out, bool *created, bool enforce = false, HANDLE ph = nullptr,
-              const std::vector<uint8_t> *init_sd = nullptr, bool init_sd_dyn = false, const u16 *cls = nullptr, DWORD ph_acc = 0)
+              const std::vector<uint8_t> *init_sd = nullptr, bool init_sd_dyn = false, const u16 *cls = nullptr, DWORD ph_acc = 0, bool *multipart = nullptr)
 {
     *out = nullptr; *created = false;
+    if (multipart) *multipart = false;
     Key *p0 = p;
     const bool vol = opt & REG_OPTION_VOLATILE, link = opt & REG_OPTION_CREATE_LINK;
     PathBufs bufs;
@@ -5791,6 +5792,7 @@ LONG find_key(Key *p, const char16_t *sub, int view, bool create, DWORD opt, Key
             *created = false;
             return e;
         }
+        if (multipart && !(opt & OPT_NO_PARENTS) && k->parent != a) *multipart = true;
     }
     *out = k;
     return ERROR_SUCCESS;
@@ -5897,8 +5899,14 @@ LONG open_key_impl(HANDLE parent, const char16_t *sub, bool create, HANDLE *out,
             return ERROR_KEY_DELETED;
         }
     }
+    bool trailing_slash = false;
+    if (create && sub && *sub) {
+        const char16_t *e = sub;
+        while (*e) e++;
+        trailing_slash = e[-1] == u'\\';
+    }
     Key *k = nullptr;
-    bool created = false;
+    bool created = false, multipart = false;
     LONG r;
     if (cr.on) {
         /* HKCR: both halves; a new key where the deepest existing part of its path is (HKLM on a tie) */
@@ -5917,18 +5925,19 @@ LONG open_key_impl(HANDLE parent, const char16_t *sub, bool create, HANDLE *out,
         }
         if (!create) { *out = nullptr; return ERROR_FILE_NOT_FOUND; }
         bool user = existing_depth(cr.user, sub, view) > existing_depth(cr.mach, sub, view);
-        r = find_key(user ? cr.user : cr.mach, sub, view, true, opt, &k, &created, true, parent, init_sd, init_sd_dyn, cls, p_acc);
+        r = find_key(user ? cr.user : cr.mach, sub, view, true, opt, &k, &created, true, parent, init_sd, init_sd_dyn, cls, p_acc, &multipart);
         if (!r) r = grant(k, created, &g);
         if (r) { *out = nullptr; return r; }
-        if (disp) *disp = created ? 1 /* REG_CREATED_NEW_KEY */ : 2 /* REG_OPENED_EXISTING_KEY */;
+        /* Win11 BaseRegCreateMultipartKey opens "" after a trailing backslash, yielding REG_OPENED_EXISTING_KEY (2) */
+        if (disp) *disp = (created && !(multipart && trailing_slash)) ? 1 /* REG_CREATED_NEW_KEY */ : 2 /* REG_OPENED_EXISTING_KEY */;
         *out = user ? new_cr_handle(k, nullptr, view, g, key_births, false, inherit) : new_cr_handle(nullptr, k, view, g, key_births, false, inherit);
         return *out ? ERROR_SUCCESS : ERROR_NO_SYSTEM_RESOURCES;
     }
-    r = find_key(p, sub, view, create, opt, &k, &created, true, parent, init_sd, init_sd_dyn, cls, p_acc);
+    r = find_key(p, sub, view, create, opt, &k, &created, true, parent, init_sd, init_sd_dyn, cls, p_acc, &multipart);
     if (r == ERROR_CHILD_MUST_BE_VOLATILE && k && disp) *disp = 2;   /* the existing parent's (Windows) */
     if (!r) r = grant(k, created, &g);
     if (r) { *out = nullptr; return r; }
-    if (disp) *disp = created ? 1 /* REG_CREATED_NEW_KEY */ : 2 /* REG_OPENED_EXISTING_KEY */;
+    if (disp) *disp = (created && !(multipart && trailing_slash)) ? 1 /* REG_CREATED_NEW_KEY */ : 2 /* REG_OPENED_EXISTING_KEY */;
     if (!create && !(opt & REG_OPTION_OPEN_LINK) && k->hive == 0 &&
         ((k->name.size() == 3 && comp_is({ k->name.data(), 3 }, "009", 3)) ||
          (k->name.size() == 15 && comp_is({ k->name.data(), 15 }, "currentlanguage", 15)))) {
@@ -6727,7 +6736,7 @@ LONG get_value(HANDLE h, const char16_t *sub, const char16_t *name, DWORD flags,
     if (r != ERROR_SUCCESS) { if (type) *type = 0; if (len && !data) *len = 0; return done(r); }
     LONG bad = !type_allowed(flags, t) ? ERROR_UNSUPPORTED_TYPE : 0;
     DWORD rt = flags & 0xFFFF;
-    if (t == REG_BINARY && ((rt == 0x18 && vlen != 4) || (rt == 0x48 && vlen != 8))) bad = 1629 /* ERROR_DATATYPE_MISMATCH */;
+    if (t == REG_BINARY && ((rt == 0x18 && vlen > 4) || (rt == 0x48 && vlen > 8))) bad = 1629 /* ERROR_DATATYPE_MISMATCH */;
     DWORD raw_stored = (DWORD)vlen;
     auto push_zeroes = [&](size_t cnt) {
         if (!using_heap && vlen + cnt <= sizeof sbuf) {
@@ -6746,8 +6755,8 @@ LONG get_value(HANDLE h, const char16_t *sub, const char16_t *name, DWORD flags,
             if (using_heap) hbuf.resize(vlen);
         }
         if (vlen < unit || vptr[vlen - 1] || (unit == 2 && vptr[vlen - 2])) push_zeroes(unit);
-        /* a REG_MULTI_SZ ends in two terminators: "one\0two\0" comes back with one more (Win11 26100) */
-        if (t == REG_MULTI_SZ && vlen >= 2 * unit && (vptr[vlen - unit - 1] || (unit == 2 && vptr[vlen - unit - 2]))) push_zeroes(unit);
+        /* a REG_MULTI_SZ ends in two terminators: empty and single-NUL values get a second terminator (Win11 26100) */
+        if (t == REG_MULTI_SZ && (vlen < 2 * unit || vptr[vlen - unit - 1] || (unit == 2 && vptr[vlen - unit - 2]))) push_zeroes(unit);
     }
     bool was_expand = t == REG_EXPAND_SZ;
     DWORD raw_need = (DWORD)vlen;
@@ -9171,9 +9180,10 @@ static LONG query_default_value(HANDLE k, const char16_t *sub, void *d, LONG *l,
         }
         if (!check) {
             DWORD unit = ansi ? 1 : 2;
-            if (d && l && n < unit) { *l = (LONG)unit; return ERROR_MORE_DATA; }
-            if (d && !mem_out(d, unit)) return ERROR_NOACCESS;
-            if (d) memset(d, 0, unit);
+            if (d && (!l || n >= unit)) {
+                if (!mem_out(d, unit)) return ERROR_NOACCESS;
+                memset(d, 0, unit);
+            }
             if (l) *l = (LONG)unit;
             return ERROR_SUCCESS;
         }
@@ -9334,6 +9344,8 @@ static LONG query_info_key(HANDLE k, void *cls, DWORD *cl, DWORD *nsub, DWORD *m
         if (!mem_out(cls, (n + 1) * unit)) return ERROR_NOACCESS;
         memcpy(cls, ansi ? (const void *)a.c_str() : name.c_str(), n * unit);
         memset((char *)cls + n * unit, 0, unit);
+    } else if (cls && r == ERROR_INSUFFICIENT_BUFFER) {
+        n = room - 1;
     }
     const DWORD vals[] = { (DWORD)n, (DWORD)nk, ms, mc, (DWORD)nv, mvn, mvd, sd_len };
     for (size_t i = 0; i < sizeof vals / sizeof *vals; i++) if (outs[i] && (!r || !i)) *outs[i] = vals[i];
@@ -9662,7 +9674,8 @@ static LONG query_multiple(HANDLE h, V *list, DWORD n, BYTE *buf, DWORD *total, 
             it.converted = true;
         }
         size_t sz = it.converted ? it.conv.size() : found->data.size();
-        if (sz > UINT32_MAX - sum) return 534 /* ERROR_ARITHMETIC_OVERFLOW */;
+        if (i) sum = (sum + 3u) & ~(uint64_t)3u;
+        if (sum > UINT32_MAX || sz > UINT32_MAX - sum) return 534 /* ERROR_ARITHMETIC_OVERFLOW */;
         sum += sz;
         if (!put_u32(&list[i].type, found->type) || !put_u32(&list[i].len, (uint32_t)sz)) return ERROR_NOACCESS;
         items.push_back(std::move(it));
@@ -9671,10 +9684,18 @@ static LONG query_multiple(HANDLE h, V *list, DWORD n, BYTE *buf, DWORD *total, 
     if (n && (!buf || sum > max)) return ERROR_MORE_DATA;
     size_t off = 0;
     for (DWORD i = 0; i < n; i++) {
+        if (i) {
+            size_t aligned = (off + 3u) & ~(size_t)3u;
+            if (aligned > off) {
+                static const uint8_t z[3] = {};
+                if (!copy_user(buf + off, z, aligned - off)) return ERROR_NOACCESS;
+                off = aligned;
+            }
+        }
         const std::vector<uint8_t> &data = items[i].converted ? items[i].conv : items[i].val->data;
         size_t sz = data.size();
         ULONG_PTR at = (ULONG_PTR)(buf + off);
-        if (!copy_user(buf + off, data.data(), sz) || !copy_user(&list[i].ptr, &at, sizeof at)) return ERROR_NOACCESS;
+        if ((sz && !copy_user(buf + off, data.data(), sz)) || !copy_user(&list[i].ptr, &at, sizeof at)) return ERROR_NOACCESS;
         off += sz;
     }
     return ERROR_SUCCESS;
@@ -9715,11 +9736,11 @@ static WINAPI LONG tt_RegConnectRegistryA(LPCSTR machine, HANDLE k, HANDLE *out)
 /* HKCU\Software\Classes: the user's part of HKCR */
 static WINAPI LONG tt_RegOpenUserClassesRoot(HANDLE token, DWORD opt, DWORD sam, HANDLE *out)
 {
-    if (opt) return ERROR_INVALID_PARAMETER;
+    if (!token || opt) return ERROR_INVALID_PARAMETER;
     TT_REG_CALL_ARGS(out_ok(out));
-    if (token && token != (HANDLE)(LONG_PTR)-4 && token != (HANDLE)(LONG_PTR)-5 && token != (HANDLE)(LONG_PTR)-6) {
+    if (token != (HANDLE)(LONG_PTR)-4 && token != (HANDLE)(LONG_PTR)-5 && token != (HANDLE)(LONG_PTR)-6) {
         tt::Ref tk = tt::handle(token, TT_OBJ_CUSTOM);
-        if (!tk || tk->u.custom.kind != 'T') return ERROR_INVALID_HANDLE;
+        if (!tk || tk->u.custom.kind != 'K') return ERROR_INVALID_HANDLE;
     }
     return open_key(HKEY_CURRENT_USER, u"Software\\Classes", true, out, nullptr, false, sam);
 }
@@ -9731,10 +9752,10 @@ static WINAPI LONG tt_RegEnableReflectionKey(HANDLE k) { TT_REG_CALL; (void)k; r
 static WINAPI LONG tt_RegQueryReflectionKey(HANDLE k, BOOL *disabled)
 {
     TT_REG_CALL_ARGS(out_ok(disabled));
+    (void)k;
     if (!disabled) return ERROR_INVALID_PARAMETER;
-    LONG r = reflection_key(k);
-    if (!r) *disabled = TRUE;
-    return r;
+    *disabled = TRUE;
+    return ERROR_SUCCESS;
 }
 
 TT_EXPORTS("advapi32", registry_more,
