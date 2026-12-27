@@ -589,9 +589,11 @@ static WINAPI LONG tt_SHCreateDirectoryExW(HWND h, LPCWSTR p, const void *sa)
 {
     (void)h;
     if (!p || !*p) { tt_set_last_error(161 /* ERROR_BAD_PATHNAME */); return 161; }
-    bool qualified = ((p[0] && p[1] == u':' && (p[2] == u'\\' || p[2] == u'/')) ||
+    bool qualified = ((p[0] && p[1] == u':' && p[2] == u'\\') ||
                       (p[0] == u'\\' && p[1] == u'\\'));
-    if (!qualified) { tt_set_last_error(0); return 1223 /* ERROR_CANCELLED */; }
+    if (!qualified) { tt_set_last_error(161 /* ERROR_BAD_PATHNAME */); return 161; }
+    for (LPCWSTR q = p; *q; ++q)
+        if (*q == u'/') { tt_set_last_error(ERROR_PATH_NOT_FOUND); return ERROR_PATH_NOT_FOUND; }
     tt_sa_copy own;   /* one copy for every folder of the way */
     if (DWORD bad = own.check(sa)) { tt_set_last_error(bad); return (LONG)bad; }
     char *a = tt_w2u(p, -1);
@@ -606,17 +608,13 @@ static WINAPI LONG tt_SHCreateDirectoryExW(HWND h, LPCWSTR p, const void *sa)
     bool final_file = false;
     int r = mkdir_p_nofollow(u, &e, &final_file, sa);
     free(u);
-    DWORD err = r == 0 || (device && e == EEXIST) ? 0 : e == EEXIST ? ERROR_ALREADY_EXISTS
-              : final_file && !device ? 80 /* ERROR_FILE_EXISTS */ : e == ENOSPC ? 112 /* ERROR_DISK_FULL */ : ERROR_PATH_NOT_FOUND;
+    DWORD err = r == 0 || (device && e == EEXIST) ? 0 : (e == EEXIST || (final_file && !device)) ? ERROR_ALREADY_EXISTS
+              : e == ENOSPC ? 112 /* ERROR_DISK_FULL */ : ERROR_PATH_NOT_FOUND;
     tt_set_last_error(err);
     return (LONG)err;
 }
 static WINAPI int tt_SHCreateDirectory(HWND h, LPCWSTR p)
 {
-    if (!p || !*p) { tt_set_last_error(161 /* ERROR_BAD_PATHNAME */); return 161; }
-    bool qualified = ((p[0] && p[1] == u':' && (p[2] == u'\\' || p[2] == u'/')) ||
-                      (p[0] == u'\\' && p[1] == u'\\'));
-    if (!qualified) { tt_set_last_error(161 /* ERROR_BAD_PATHNAME */); return 161; }
     return (int)tt_SHCreateDirectoryExW(h, p, NULL);
 }   /* shell32 #165 */
 static WINAPI LONG tt_SHCreateDirectoryExA(HWND h, LPCSTR p, void *sa)

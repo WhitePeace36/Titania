@@ -2890,7 +2890,7 @@ static WINAPI __attribute__((noinline, cold)) HWND get_ancestor_slow(HWND h, UIN
     if (!w && !tt_xwin_owner(h, NULL)) { if (h != tt_GetDesktopWindow() && h != message_window()) tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return NULL; }
     /* the chain may cross into other processes (SetParent across processes) */
     if (f == 1 /* GA_PARENT */) { HWND p = any_parent(h); return p && any_window(p) ? p : (w && w->message_only ? message_window() : tt_GetDesktopWindow()); }
-    if (f != 2 /* GA_ROOT */ && f != 3 /* GA_ROOTOWNER */) return NULL;
+    if (f != 2 /* GA_ROOT */ && f != 3 /* GA_ROOTOWNER */) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     HWND r = h;
     if (f == 3) {
         HWND msgw = message_window();
@@ -2939,7 +2939,7 @@ WINAPI TT_NOSP HWND tt_user32::tt_GetAncestor(HWND h, UINT f)
         }
         return r;
     }
-    return NULL;
+    return get_ancestor_slow(h, f);
 }
 /* SetParent across processes (a browser's window embedded in its host's, WebView2, CEF): the window's own
  * thread re-parents it (another process's window: asked through its owner), and the new parent's

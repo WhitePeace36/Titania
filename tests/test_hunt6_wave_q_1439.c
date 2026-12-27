@@ -514,7 +514,8 @@ static void test_misc_cotaskmem_and_shdir(void)
     if (hf != INVALID_HANDLE_VALUE) CloseHandle(hf);
 
     LONG r_file = SHCreateDirectoryExW(NULL, regf, NULL);
-    CHECK(r_file == ERROR_FILE_EXISTS, "SHCreateDirectoryExW over regular file expected 80, got %ld", r_file);
+    /* Win11 26100 (S127-WO-21): existing regular file at final path returns ERROR_ALREADY_EXISTS (183). */
+    CHECK(r_file == ERROR_ALREADY_EXISTS, "SHCreateDirectoryExW over regular file expected 183, got %ld", r_file);
     LONG r_fsub = SHCreateDirectoryExW(NULL, regf_sub, NULL);
     CHECK(r_fsub == ERROR_PATH_NOT_FOUND, "SHCreateDirectoryExW under regular file expected 3, got %ld", r_fsub);
 

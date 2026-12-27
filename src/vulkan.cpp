@@ -24,6 +24,7 @@
 #include "util/code_ptr.h"
 #include "util/io_threads.h"
 #include "util/poll_eintr.h"
+#include "util/try_alloc.h"
 #include <algorithm>
 #include <atomic>
 #include <climits>
@@ -4494,6 +4495,26 @@ static std::shared_ptr<kmt_mutex_obj> ext_lookup_km_locked(VkDevice dev, void *q
     return nullptr;
 }
 
+template <class T>
+static bool vk_vec_grow(std::vector<T> &v, size_t add)
+{
+    size_t need = 0;
+    if (!tt::checked_add(v.size(), add, &need) || need > v.max_size()) return false;
+    if (need <= v.capacity()) return true;
+    size_t cap = v.capacity();
+    size_t want = (cap && cap <= v.max_size() - cap) ? std::max(need, cap * 2) : need;
+    auto probe = [](size_t n) {
+        size_t bytes = 0;
+        return tt::checked_mul(n, sizeof(T), &bytes) && tt::try_alloc_probe(bytes);
+    };
+    if (!probe(want)) {
+        if (want == need || !probe(need)) return false;
+        want = need;
+    }
+    v.reserve(want);
+    return true;
+}
+
 static VkResult submit_snapshot_km(const VkWin32KeyedMutexAcquireReleaseInfoKHR_ *km_ptr,
                                    std::vector<raw_km_acq> &acqs, std::vector<raw_km_rel> &rels)
 {
@@ -4510,9 +4531,17 @@ static VkResult submit_snapshot_km(const VkWin32KeyedMutexAcquireReleaseInfoKHR_
             !vk_can_read(km.pAcquireKeys, b_key) ||
             !vk_can_read(km.pAcquireTimeouts, b_to))
             return VK_ERROR_INVALID_EXTERNAL_HANDLE;
-        acqs.reserve(acqs.size() + km.acquireCount);
-        for (uint32_t j = 0; j < km.acquireCount; j++)
-            acqs.push_back({ km.pAcquireSyncs[j], km.pAcquireKeys[j], km.pAcquireTimeouts[j] });
+        if (!vk_vec_grow(acqs, km.acquireCount)) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        for (uint32_t j = 0; j < km.acquireCount; j++) {
+            VkDeviceMemory mem = VK_NULL_HANDLE;
+            uint64_t key = 0;
+            uint32_t to = 0;
+            if (!vk_read_val(&km.pAcquireSyncs[j], &mem) ||
+                !vk_read_val(&km.pAcquireKeys[j], &key) ||
+                !vk_read_val(&km.pAcquireTimeouts[j], &to))
+                return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+            acqs.push_back({ mem, key, to });
+        }
     }
     if (km.releaseCount) {
         size_t b_sync = 0, b_key = 0;
@@ -4523,9 +4552,15 @@ static VkResult submit_snapshot_km(const VkWin32KeyedMutexAcquireReleaseInfoKHR_
         if (!vk_can_read(km.pReleaseSyncs, b_sync) ||
             !vk_can_read(km.pReleaseKeys, b_key))
             return VK_ERROR_INVALID_EXTERNAL_HANDLE;
-        rels.reserve(rels.size() + km.releaseCount);
-        for (uint32_t j = 0; j < km.releaseCount; j++)
-            rels.push_back({ km.pReleaseSyncs[j], km.pReleaseKeys[j] });
+        if (!vk_vec_grow(rels, km.releaseCount)) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        for (uint32_t j = 0; j < km.releaseCount; j++) {
+            VkDeviceMemory mem = VK_NULL_HANDLE;
+            uint64_t key = 0;
+            if (!vk_read_val(&km.pReleaseSyncs[j], &mem) ||
+                !vk_read_val(&km.pReleaseKeys[j], &key))
+                return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+            rels.push_back({ mem, key });
+        }
     }
     return VK_SUCCESS;
 }
@@ -4534,6 +4569,8 @@ static VkResult submit_resolve_km_locked(const std::vector<raw_km_acq> &raw_acqs
                                          std::vector<submit_km_acq> &acqs, std::vector<submit_km_rel> &rels,
                                          VkDevice dev, void *qkey, bool ambiguous)
 {
+    if (!vk_vec_grow(acqs, raw_acqs.size()) || !vk_vec_grow(rels, raw_rels.size()))
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
     for (const auto &ra : raw_acqs) {
         auto obj = ext_lookup_km_locked(dev, qkey, ambiguous, ra.mem);
         if (!obj) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
@@ -4724,7 +4761,16 @@ static __attribute__((noinline)) VkResult vk_queue_submit_win32_slow(
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     void *qkey = NULL;
     if (q && !vk_read_val((void *const *)q, &qkey)) return VK_ERROR_DEVICE_LOST;
-    std::vector<VkSubmitInfo> subs(pSubmits, pSubmits + submitCount);
+    if (submitCount) {
+        size_t vec_bytes = 0;
+        const size_t per_sub = sizeof(VkSubmitInfo) + sizeof(std::vector<raw_km_acq>) +
+            sizeof(std::vector<raw_km_rel>) + sizeof(std::vector<submit_km_acq>) +
+            sizeof(std::vector<submit_km_rel>);
+        if (!tt::checked_mul((size_t)submitCount, per_sub, &vec_bytes) || !tt::try_alloc_probe(vec_bytes))
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    std::vector<VkSubmitInfo> subs(submitCount);
+    if (sbytes && !tt_peek_copy(subs.data(), pSubmits, sbytes)) return VK_ERROR_OUT_OF_HOST_MEMORY;
     std::deque<std::vector<char>> bufs;
     std::deque<VkTimelineSemaphoreSubmitInfo> tl_infos;
     std::vector<std::vector<raw_km_acq>> raw_acqs(submitCount);
@@ -4844,7 +4890,16 @@ static __attribute__((noinline)) VkResult vk_queue_submit2_win32_slow(
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     void *qkey = NULL;
     if (q && !vk_read_val((void *const *)q, &qkey)) return VK_ERROR_DEVICE_LOST;
-    std::vector<VkSubmitInfo2> subs(pSubmits, pSubmits + submitCount);
+    if (submitCount) {
+        size_t vec_bytes = 0;
+        const size_t per_sub = sizeof(VkSubmitInfo2) + sizeof(std::vector<raw_km_acq>) +
+            sizeof(std::vector<raw_km_rel>) + sizeof(std::vector<submit_km_acq>) +
+            sizeof(std::vector<submit_km_rel>);
+        if (!tt::checked_mul((size_t)submitCount, per_sub, &vec_bytes) || !tt::try_alloc_probe(vec_bytes))
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    std::vector<VkSubmitInfo2> subs(submitCount);
+    if (sbytes && !tt_peek_copy(subs.data(), pSubmits, sbytes)) return VK_ERROR_OUT_OF_HOST_MEMORY;
     std::deque<std::vector<char>> bufs;
     std::vector<std::vector<raw_km_acq>> raw_acqs(submitCount);
     std::vector<std::vector<raw_km_rel>> raw_rels(submitCount);

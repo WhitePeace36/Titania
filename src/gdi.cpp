@@ -1267,7 +1267,7 @@ static WINAPI HGDIOBJ tt_CreateBitmap(int w, int h, UINT planes, UINT bpp, const
 {
     ensure_stock();
     if (!w || !h) return stock[21];
-    if (w < 0 || h < 0 || planes != 1 || bpp > 32) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    if (w < 0 || h < 0 || planes > 1 || bpp > 32) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     int b = bpp <= 1 ? 1 : bpp <= 4 ? 4 : bpp <= 8 ? 8 : bpp <= 16 ? 16 : bpp <= 24 ? 24 : 32;
     int stride; size_t size;
     if (w <= 0x7FFFFFF && !bitmap_size(w, h, b, &stride, &size)) return nullptr;   /* the last error stays (own test gdi.c:861 on Windows) */

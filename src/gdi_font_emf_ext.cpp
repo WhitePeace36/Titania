@@ -465,6 +465,8 @@ std::vector<eudc_link_entry> g_eudc_links;
 std::unordered_map<std::u16string, ULONG> g_eudc_face_ts;
 std::unordered_map<HDC, form_page_state> g_form_pages;
 std::unordered_map<HDC, gls_dc_state> g_gls_state;
+size_t g_form_prune_at = 64;
+size_t g_gls_prune_at = 64;
 uint32_t g_font_emf_has_dc = 0;
 
 extern "C" void tt_gdi_font_emf_dc_erase(HDC hdc)
@@ -473,6 +475,10 @@ extern "C" void tt_gdi_font_emf_dc_erase(HDC hdc)
     tt::ScopedLock l(g_font_emf_lock);
     g_form_pages.erase(hdc);
     g_gls_state.erase(hdc);
+    if (g_form_pages.size() < g_form_prune_at / 4)
+        g_form_prune_at = std::max<size_t>(64, g_form_pages.size() * 2);
+    if (g_gls_state.size() < g_gls_prune_at / 4)
+        g_gls_prune_at = std::max<size_t>(64, g_gls_state.size() * 2);
     if (g_form_pages.empty() && g_gls_state.empty())
         __atomic_store_n(&g_font_emf_has_dc, 0u, __ATOMIC_RELEASE);
 }
@@ -491,55 +497,55 @@ void prune_stale_dc_maps()
 {
     std::vector<std::pair<HDC, const gdi_obj *>> form_snap;
     std::vector<std::pair<HDC, const gdi_obj *>> gls_snap;
+    bool scanned_form = false, scanned_gls = false;
     {
         tt::ScopedLock l(g_font_emf_lock);
-        if (g_form_pages.size() > 64) {
+        if (g_form_pages.size() > g_form_prune_at) {
+            scanned_form = true;
             form_snap.reserve(g_form_pages.size());
             for (const auto &kv : g_form_pages) form_snap.push_back({ kv.first, kv.second.obj });
         }
-        if (g_gls_state.size() > 64) {
+        if (g_gls_state.size() > g_gls_prune_at) {
+            scanned_gls = true;
             gls_snap.reserve(g_gls_state.size());
             for (const auto &kv : g_gls_state) gls_snap.push_back({ kv.first, kv.second.obj });
         }
     }
-    if (form_snap.empty() && gls_snap.empty()) return;
+    if (!scanned_form && !scanned_gls) return;
 
-    std::vector<HDC> dead_form, dead_gls;
+    std::vector<std::pair<HDC, const gdi_obj *>> dead_form, dead_gls;
     {
         gdi_guard g;
         for (const auto &p : form_snap) {
             if (static_cast<const gdi_obj *>(gdi_get_dc(p.first)) != p.second)
-                dead_form.push_back(p.first);
+                dead_form.push_back(p);
         }
         for (const auto &p : gls_snap) {
             if (static_cast<const gdi_obj *>(gdi_get_dc(p.first)) != p.second)
-                dead_gls.push_back(p.first);
+                dead_gls.push_back(p);
         }
     }
-    if (dead_form.empty() && dead_gls.empty()) return;
     tt::ScopedLock l(g_font_emf_lock);
-    for (HDC h : dead_form) {
-        auto it = g_form_pages.find(h);
-        if (it != g_form_pages.end()) {
-            for (const auto &p : form_snap) {
-                if (p.first == h && it->second.obj == p.second) {
-                    g_form_pages.erase(it);
-                    break;
-                }
-            }
-        }
+    for (const auto &p : dead_form) {
+        auto it = g_form_pages.find(p.first);
+        if (it != g_form_pages.end() && it->second.obj == p.second)
+            g_form_pages.erase(it);
     }
-    for (HDC h : dead_gls) {
-        auto it = g_gls_state.find(h);
-        if (it != g_gls_state.end()) {
-            for (const auto &p : gls_snap) {
-                if (p.first == h && it->second.obj == p.second) {
-                    g_gls_state.erase(it);
-                    break;
-                }
-            }
-        }
+    for (const auto &p : dead_gls) {
+        auto it = g_gls_state.find(p.first);
+        if (it != g_gls_state.end() && it->second.obj == p.second)
+            g_gls_state.erase(it);
     }
+    if (scanned_form) {
+        size_t sz = g_form_pages.size();
+        g_form_prune_at = std::max<size_t>(64, sz <= SIZE_MAX / 2 ? sz * 2 : SIZE_MAX);
+    }
+    if (scanned_gls) {
+        size_t sz = g_gls_state.size();
+        g_gls_prune_at = std::max<size_t>(64, sz <= SIZE_MAX / 2 ? sz * 2 : SIZE_MAX);
+    }
+    if (g_form_pages.empty() && g_gls_state.empty())
+        __atomic_store_n(&g_font_emf_has_dc, 0u, __ATOMIC_RELEASE);
 }
 
 bool is_valid_spool_handle(HANDLE h)

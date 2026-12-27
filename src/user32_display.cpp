@@ -109,7 +109,7 @@ static WINAPI HMONITOR tt_MonitorFromWindow(HWND h, DWORD f)
     if (foreign(h, &xi)) return monitor_by_flags(xi.monitor, !xi.off_screen, f);
     if (h == tt_GetDesktopWindow()) return HMONITOR_OF(0);   /* covers the primary */
     tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
-    return (f & 3) ? HMONITOR_OF(0) : NULL;
+    return (!h && (f & 3)) ? HMONITOR_OF(0) : NULL;
 }
 static HMONITOR monitor_from_rect_inner(const RECT *r, DWORD f)
 {

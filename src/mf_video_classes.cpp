@@ -1309,6 +1309,7 @@ public:
         auto hold_c = [&](void *p) { if (p) refs.hold(p, [](void *q) { tt::com_release_safe(static_cast<tt::IUnknown *>(q)); }); };
         auto hold_ul = [&](IMFMediaBuffer_ *b) { if (b) refs.hold(b, [](void *q) { tt::AppCall a; static_cast<IMFMediaBuffer_ *>(q)->Unlock(); }); };
         auto hold_box = [&](MtBox *b) { if (b) refs.hold(b, [](void *q) { static_cast<MtBox *>(q)->unpin(); }); };
+        auto hold_tb = [&](tt::TryBuf *tb) { if (tb) refs.hold(tb, [](void *q) { delete static_cast<tt::TryBuf *>(q); }); };
 
         /* Minimal valid H.264 Annex-B AUD NAL unit (00 00 00 01 09 10) preserving timestamp/duration */
         static const BYTE aud_nal[6] = { 0x00, 0x00, 0x00, 0x01, 0x09, 0x10 };
@@ -1333,7 +1334,9 @@ public:
 
         IMFSample_ *in_sample = nullptr;
         MtBox *in_box = nullptr, *out_box = nullptr;
-        tt::TryBuf payload;
+        auto *payload = new (std::nothrow) tt::TryBuf();
+        if (!payload) return E_OUTOFMEMORY;
+        hold_tb(payload);
         LONGLONG out_ts = 0, out_dur = 0;
         bool has_ts = false, has_dur = false;
         HRESULT lock_hr = S_OK;
@@ -1344,7 +1347,7 @@ public:
             } else {
 #ifdef TT_HAVE_FFMPEG
                 if (!encoded_q_.empty()) {
-                    payload = std::move(encoded_q_.front());
+                    *payload = std::move(encoded_q_.front());
                     out_ts = encoded_ts_.front().first;
                     out_dur = encoded_ts_.front().second;
                     has_ts = true; has_dur = true;
@@ -1366,7 +1369,7 @@ public:
         if (in_box) hold_box(in_box);
         if (out_box) hold_box(out_box);
         if (lock_hr < 0) return lock_hr;
-        if (!in_sample && payload.size() == 0) return MF_E_TRANSFORM_NEED_MORE_INPUT;
+        if (!in_sample && payload->size() == 0) return MF_E_TRANSFORM_NEED_MORE_INPUT;
         if (in_sample) {
             {
                 tt::AppCall app;
@@ -1394,7 +1397,9 @@ public:
             if (w > 0 && h > 0) { tt::AppCall app; chr = in_sample->ConvertToContiguousBuffer(&ib); }
             if (chr >= 0 && ib) {
                 hold_c(ib);
-                tt::TryBuf in_copy;
+                auto *in_copy = new (std::nothrow) tt::TryBuf();
+                if (!in_copy) return E_OUTOFMEMORY;
+                hold_tb(in_copy);
                 DWORD in_slen = 0;
                 if (probe_obj(ib, 5)) {
                     BYTE *sp = nullptr; DWORD slen = 0;
@@ -1404,10 +1409,10 @@ public:
                         hold_ul(ib);
                         if (sp && slen > 0 && slen <= 64u * 1024u * 1024u && tt_mem_readable(sp, slen)) {
                             static const BYTE zpad[TT_OVERREAD] = {};
-                            if (in_copy.append(sp, slen) && in_copy.append(zpad, sizeof(zpad)))
+                            if (in_copy->append(sp, slen) && in_copy->append(zpad, sizeof(zpad)))
                                 in_slen = slen;
                             else
-                                in_copy = tt::TryBuf();
+                                *in_copy = tt::TryBuf();
                         }
                         refs.undo(ib);
                     }
@@ -1415,12 +1420,13 @@ public:
                 refs.undo(ib);
                 if (in_slen > 0) {
                     tt::ScopedLock l(lock_);
-                    if (encode_sample_locked((const BYTE *)in_copy.data(), in_slen, in_sub, w, h, fps_n, fps_d, (int)br, out_ts, out_dur) && !encoded_q_.empty()) {
-                        payload = std::move(encoded_q_.front());
+                    if (encode_sample_locked((const BYTE *)in_copy->data(), in_slen, in_sub, w, h, fps_n, fps_d, (int)br, out_ts, out_dur) && !encoded_q_.empty()) {
+                        *payload = std::move(encoded_q_.front());
                         encoded_q_.pop_front();
                         encoded_ts_.pop_front();
                     }
                 }
+                refs.undo(in_copy);
             }
 #endif
             if (out_box) { refs.undo(out_box); out_box = nullptr; }
@@ -1428,18 +1434,18 @@ public:
             refs.undo(in_sample);
             in_sample = nullptr;
         }
-        if (payload.size() == 0) {
-            if (!payload.append(aud_nal, sizeof(aud_nal))) return E_OUTOFMEMORY;
+        if (payload->size() == 0) {
+            if (!payload->append(aud_nal, sizeof(aud_nal))) return E_OUTOFMEMORY;
         }
         if (caller_buf) {
             DWORD max_len = 0;
             HRESULT bhr;
             { tt::AppCall app; bhr = caller_buf->GetMaxLength(&max_len); }
-            if (bhr < 0 || max_len < payload.size()) {
+            if (bhr < 0 || max_len < payload->size()) {
 #ifdef TT_HAVE_FFMPEG
-                if (bhr >= 0 && max_len < payload.size()) {
+                if (bhr >= 0 && max_len < payload->size()) {
                     tt::ScopedLock l(lock_);
-                    encoded_q_.push_front(std::move(payload));
+                    encoded_q_.push_front(std::move(*payload));
                     encoded_ts_.push_front({ (int64_t)out_ts, (int64_t)out_dur });
                 }
 #endif
@@ -1458,7 +1464,7 @@ public:
         IMFMediaBuffer_ *buf = caller_buf;
         bool added_buf = false;
         if (!buf) {
-            HRESULT hr = tt_mf_create_memory_buffer((DWORD)payload.size(), &buf);
+            HRESULT hr = tt_mf_create_memory_buffer((DWORD)payload->size(), &buf);
             if (hr < 0 || !buf) return hr < 0 ? hr : E_OUTOFMEMORY;
             hold_c(buf);
             added_buf = true;
@@ -1472,15 +1478,18 @@ public:
             bool unlocked = false;
             if (!dst) {
                 hr = E_POINTER;
-            } else if (lock_max < payload.size()) {
+            } else if (lock_max < payload->size()) {
                 hr = MF_E_BUFFERTOOSMALL;
-            } else if (!tt_mem_writable(dst, payload.size())) {
+            } else if (!tt_mem_writable(dst, payload->size())) {
                 hr = E_POINTER;
             } else {
-                memcpy(dst, payload.data(), payload.size());
+                DWORD out_sz = (DWORD)payload->size();
+                memcpy(dst, payload->data(), out_sz);
+                refs.undo(payload);
+                payload = nullptr;
                 refs.undo(buf);   /* unlocks buf before SetCurrentLength */
                 unlocked = true;
-                { tt::AppCall app; hr = buf->SetCurrentLength((DWORD)payload.size()); }
+                { tt::AppCall app; hr = buf->SetCurrentLength(out_sz); }
             }
             if (!unlocked) refs.undo(buf);
         }

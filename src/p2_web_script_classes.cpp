@@ -773,16 +773,18 @@ static bool safe_read_wstr(const WCHAR *s, std::u16string *out, bool allow_null 
     if (!s) return allow_null;
     size_t len = 0;
     if (!tt_peek_len(s, &len)) return false;
-    size_t bytes = 0, probe = 0;
+    if (!len) return true;
+    if (len > out->max_size()) return false;
+    size_t bytes = 0;
     if (!tt::checked_mul(len, sizeof(WCHAR), &bytes)) return false;
-    if (bytes) {
-        if (!tt::checked_add(bytes, sizeof(WCHAR) + 64u, &probe)) return false;
-        void *volatile p = malloc(probe);
-        if (!p) return false;
-        free(p);
+    if (len > out->capacity()) {
+        std::u16string().swap(*out);
+        size_t probe = 0;
+        if (!tt::checked_add(bytes, sizeof(WCHAR) + 64u, &probe) || !tt::try_alloc_probe(probe))
+            return false;
     }
     out->resize(len);
-    if (bytes && !tt_peek_copy(out->data(), s, bytes)) { out->clear(); return false; }
+    if (!tt_peek_copy(out->data(), s, bytes)) { out->clear(); return false; }
     return true;
 }
 
@@ -793,13 +795,17 @@ static bool safe_read_wstr_len(const WCHAR *s, int n, std::u16string *out)
     out->clear();
     if (n == 0) return true;
     if (!s) return false;
-    size_t bytes = 0, probe = 0;
-    if (!tt::checked_mul((size_t)n, sizeof(WCHAR), &bytes)) return false;
-    if (!tt::checked_add(bytes, sizeof(WCHAR) + 64u, &probe)) return false;
-    void *volatile p = malloc(probe);
-    if (!p) return false;
-    free(p);
-    out->resize((size_t)n);
+    const size_t len = (size_t)n;
+    if (len > out->max_size()) return false;
+    size_t bytes = 0;
+    if (!tt::checked_mul(len, sizeof(WCHAR), &bytes) || !tt_mem_readable(s, bytes)) return false;
+    if (len > out->capacity()) {
+        std::u16string().swap(*out);
+        size_t probe = 0;
+        if (!tt::checked_add(bytes, sizeof(WCHAR) + 64u, &probe) || !tt::try_alloc_probe(probe))
+            return false;
+    }
+    out->resize(len);
     if (!tt_peek_copy(out->data(), s, bytes)) { out->clear(); return false; }
     return true;
 }
@@ -33687,7 +33693,7 @@ class LiveSAXLocatorObj final : public ISAXLocator_ {
     AttrsTearOff attrs_to_{ this };
     ~LiveSAXLocatorObj() { pthread_mutex_destroy(&mu_); }
 public:
-    LiveSAXLocatorObj(std::u16string sys_id, bool expose_attrs, ComBox<SAXAttributesObj> attrs, IUnknown *reader = nullptr)
+    LiveSAXLocatorObj(const std::u16string &sys_id, bool expose_attrs, ComBox<SAXAttributesObj> attrs, IUnknown *reader = nullptr)
         : expose_attrs_(expose_attrs), reader_(reader), attrs_(std::move(attrs))
     {
         if (!sys_id.empty()) sys_id_guest_ = arena_.intern(sys_id);
@@ -34642,13 +34648,17 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
     {
         SelfPinS<SAXXMLReaderObj> self_pin(this);
         __atomic_store_n(&aborted_, 0, __ATOMIC_RELEASE);
+        tt::CallRefs refs;
+        auto *sys_id = new (std::nothrow) std::u16string();
+        if (!sys_id) return E_OUTOFMEMORY;
+        refs.hold(sys_id, [](void *x) { delete static_cast<std::u16string *>(x); });
         ComBox<ISAXContentHandler_> ch;
         ComBox<ISAXErrorHandler_> eh;
         ComBox<IUnknown> dtd, vb_ch, vb_eh, vb_dtd, sax_lex, vb_lex, sax_decl, vb_decl;
         ComBox<SAXAttributesObj> atts_box;
-        std::u16string sys_id;
         bool use_ns = true, ns_pfx = true, prohibit_dtd = false, normalize_lb = true, is_v6 = false;
         int32_t max_xml_kb = 0, max_depth = 5000;
+        bool sys_oom = false;
         pthread_mutex_lock(&mu_);
         ch = content_;
         eh = error_;
@@ -34660,7 +34670,14 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
         vb_lex = vb_lexical_;
         sax_decl = sax_decl_;
         vb_decl = vb_decl_;
-        sys_id = base_url_;
+        if (!base_url_.empty()) {
+            size_t sb = 0;
+            if (!tt::checked_mul(base_url_.size() + 1u, sizeof(char16_t), &sb) ||
+                (sb > 64u && !tt::try_alloc_probe(sb)))
+                sys_oom = true;
+            else
+                *sys_id = base_url_;
+        }
         use_ns = feat_namespaces_;
         ns_pfx = feat_ns_prefixes_;
         prohibit_dtd = feat_prohibit_dtd_;
@@ -34670,8 +34687,8 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
         max_depth = max_elem_depth_;
         atts_box = reader_attrs_;
         pthread_mutex_unlock(&mu_);
+        if (sys_oom) return E_OUTOFMEMORY;
 
-        tt::CallRefs refs;
         ISAXContentHandler_ *ch_p = pin_box(refs, ch);
         ISAXErrorHandler_ *eh_p = pin_box(refs, eh);
         IUnknown *dtd_p = pin_box(refs, dtd);
@@ -34683,12 +34700,12 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
         IUnknown *sax_decl_p = pin_box(refs, sax_decl);
         IUnknown *vb_decl_p = pin_box(refs, vb_decl);
 
-        const WCHAR *sys_w = sys_id.empty() ? nullptr : reinterpret_cast<const WCHAR *>(sys_id.c_str());
+        const WCHAR *sys_w = sys_id->empty() ? nullptr : reinterpret_cast<const WCHAR *>(sys_id->c_str());
         if (max_xml_kb > 0 && (uint64_t)bytes.size() > (uint64_t)max_xml_kb * 1024ull) {
             HRESULT sz_hr = is_v6 ? (HRESULT)0xC00CEE91u : E_FAIL;
             static const WCHAR kSz[] = { 'M','a','x',' ','X','M','L',' ','s','i','z','e',' ','e','x','c','e','e','d','e','d',0 };
             auto *loc = (eh_p && probe_com_vtable(eh_p, 6))
-                ? new (std::nothrow) LiveSAXLocatorObj(sys_id, is_v6, atts_box, nullptr) : nullptr;
+                ? new (std::nothrow) LiveSAXLocatorObj(*sys_id, is_v6, atts_box, nullptr) : nullptr;
             atts_box.reset();
             if (loc) {
                 refs.hold(loc, release_com_safe);
@@ -34717,7 +34734,7 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
 
         if ((ch_p && probe_com_vtable(ch_p, 14)) || (!vb_ch_p && !vb_lex_p && !sax_decl_p && !vb_decl_p && !dtd_p && !vb_dtd_p)) {
             ran_sax_stream = true;
-            auto *loc = new (std::nothrow) LiveSAXLocatorObj(sys_id, is_v6, atts_box, is_v6 ? static_cast<IUnknown *>(this) : nullptr);
+            auto *loc = new (std::nothrow) LiveSAXLocatorObj(*sys_id, is_v6, atts_box, is_v6 ? static_cast<IUnknown *>(this) : nullptr);
             if (!loc) return E_OUTOFMEMORY;
             SAXAttributesObj *atts_p = pin_box(refs, atts_box);
             if (!atts_p) { loc->Release(); return E_OUTOFMEMORY; }
@@ -38888,11 +38905,13 @@ static bool wsc_read_file(const std::u16string &url, std::string *out)
     }
     close_h(hf);
     if (raw.size()) {
-        size_t probe = 0;
-        if (!tt::checked_add(raw.size(), 65u, &probe)) return false;
-        void *volatile pr = malloc(probe);
-        if (!pr) return false;
-        free(pr);
+        if (raw.size() > out->max_size()) return false;
+        if (raw.size() > out->capacity()) {
+            std::string().swap(*out);
+            size_t probe = 0;
+            if (!tt::checked_add(raw.size(), 65u, &probe) || !tt::try_alloc_probe(probe))
+                return false;
+        }
         out->assign(reinterpret_cast<const char *>(raw.data()), raw.size());
     }
     return !out->empty();
