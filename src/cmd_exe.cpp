@@ -734,7 +734,8 @@ struct Parser {
     {
         if (!a) return b;
         if (!b) return a;
-        NodeP n(new Node);
+        NodeP n(new (std::nothrow) Node);
+        if (!n) { bad = true; return nullptr; }
         n->kind = k; n->sb = a->sb; n->se = b->se;
         n->l = std::move(a); n->r = std::move(b);
         return n;
@@ -751,6 +752,7 @@ struct Parser {
                 NodeP r = pipe(one_line);
                 if (bad || !n || !r) { bad = true; return n; }
                 n = join(k, std::move(n), std::move(r));
+                if (bad) return nullptr;
             } else return n;
         }
     }
@@ -765,6 +767,7 @@ struct Parser {
                 NodeP r = command(one_line);
                 if (bad || !n || !r) { bad = true; return n; }
                 n = join(Node::PIPE, std::move(n), std::move(r));
+                if (bad) return nullptr;
             } else return n;
         }
     }
@@ -784,10 +787,13 @@ struct Parser {
         }
         if (i >= s.size()) {
             if (lead_redirs.empty()) return nullptr;
-            NodeP n(new Node); n->kind = Node::CMD; n->quiet = quiet; n->redirs = std::move(lead_redirs); n->sb = n->se = i;
+            NodeP n(new (std::nothrow) Node);
+            if (!n) { bad = true; return nullptr; }
+            n->kind = Node::CMD; n->quiet = quiet; n->redirs = std::move(lead_redirs); n->sb = n->se = i;
             return n;
         }
-        NodeP n(new Node);
+        NodeP n(new (std::nothrow) Node);
+        if (!n) { bad = true; return nullptr; }
         n->quiet = quiet;
         n->sb = i;
         n->redirs = std::move(lead_redirs);

@@ -871,45 +871,61 @@ HRESULT bind_sink(Node *n, IMFStreamSink_ **out)
     *out = nullptr;
     tt::IUnknown *obj = nullptr;
     if (n->GetObject(&obj) < 0 || !tt_probe_com_iface(obj, 3, true)) return MF_E_TOPO_UNSUPPORTED;
+    tt::CallRefs refs;
+    auto rel_unk = [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); };
+    refs.hold(obj, rel_unk);
     HRESULT hr;
     { tt::AppCall app; hr = obj->QueryInterface(StackGuid(IID_IMFStreamSink), (void **)out); }
-    if (hr >= 0 && tt_probe_com_iface(*out, 13, true)) { { tt::AppCall app; obj->Release(); } return S_OK; }
-    if (hr >= 0 && *out) {
-        if (tt_probe_com_iface(*out, 3, true)) { tt::AppCall app; (*out)->Release(); }
-        *out = nullptr;
+    if (hr >= 0 && tt_probe_com_iface(*out, 13, true)) {
+        refs.hold(*out, rel_unk);
+        refs.undo(obj);
+        refs.give(*out);
+        return S_OK;
     }
+    if (hr >= 0 && *out && tt_probe_com_iface(*out, 3, true)) tt::com_release_safe(*out);
+    *out = nullptr;
     IMFActivate_ *act = nullptr;
-    {
-        tt::AppCall app;
-        hr = obj->QueryInterface(StackGuid(IID_IMFActivate), (void **)&act);
-        obj->Release();
-    }
-    if (hr < 0 || !probe_activate(act)) {
-        if (hr >= 0 && tt_probe_com_iface(act, 3, true)) { tt::AppCall app; act->Release(); }
-        return MF_E_TOPO_UNSUPPORTED;
-    }
+    { tt::AppCall app; hr = obj->QueryInterface(StackGuid(IID_IMFActivate), (void **)&act); }
+    refs.undo(obj);
+    if (hr < 0 || !act) return MF_E_TOPO_UNSUPPORTED;
+    refs.hold(act, rel_unk);
+    if (!probe_activate(act)) return MF_E_TOPO_UNSUPPORTED;
     IMFMediaSink_ *sink = nullptr;
     { tt::AppCall app; hr = act->ActivateObject(StackGuid(IID_IMFMediaSink), (void **)&sink); }
-    if (hr >= 0 && tt_probe_com_iface(sink, 12, true)) {
-        UINT id = 0;
-        n->GetUINT32(MF_TOPONODE_STREAMID, &id);
-        {
-            tt::AppCall app;
-            hr = sink->GetStreamSinkById(id, out);
-            if (hr < 0) hr = sink->AddStreamSink(id, nullptr, out);
-            sink->Release();
-        }
-        if (hr >= 0 && !tt_probe_com_iface(*out, 13, true)) {
-            if (tt_probe_com_iface(*out, 3, true)) { tt::AppCall app; (*out)->Release(); }
-            *out = nullptr;
+    if (hr >= 0 && sink) {
+        refs.hold(sink, rel_unk);
+        if (tt_probe_com_iface(sink, 12, true)) {
+            UINT id = 0;
+            n->GetUINT32(MF_TOPONODE_STREAMID, &id);
+            { tt::AppCall app; hr = sink->GetStreamSinkById(id, out); }
+            if (hr < 0) {
+                *out = nullptr;
+                { tt::AppCall app; hr = sink->AddStreamSink(id, nullptr, out); }
+            }
+            if (hr >= 0 && *out) {
+                refs.hold(*out, rel_unk);
+                if (!tt_probe_com_iface(*out, 13, true)) {
+                    refs.undo(*out);
+                    *out = nullptr;
+                    hr = MF_E_TOPO_UNSUPPORTED;
+                }
+            } else {
+                *out = nullptr;
+                if (hr >= 0) hr = MF_E_TOPO_UNSUPPORTED;
+            }
+        } else {
             hr = MF_E_TOPO_UNSUPPORTED;
         }
+        refs.undo(sink);
     } else if (hr >= 0) {
-        if (tt_probe_com_iface(sink, 3, true)) { tt::AppCall app; sink->Release(); }
         hr = MF_E_TOPO_UNSUPPORTED;
     }
-    if (hr >= 0) { n->SetObject(*out); n->SetUnknown(TT_TOPONODE_ACTIVATE, act); }
-    { tt::AppCall app; act->Release(); }
+    if (hr >= 0) {
+        n->SetObject(*out);
+        n->SetUnknown(TT_TOPONODE_ACTIVATE, act);
+        refs.undo(act);
+        refs.give(*out);
+    }
     return hr;
 }
 

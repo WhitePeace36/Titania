@@ -59,6 +59,14 @@ extern bool tt_process_only_exiter(void); /* process_thread.cpp */
 
 extern "C" volatile int tt_process_exiting;
 
+namespace {
+struct StackGuid {
+    GUID g;
+    __attribute__((always_inline)) StackGuid(const GUID &src) : g(src) { asm volatile("" : "+m"(g)); }
+    __attribute__((always_inline)) const GUID *ptr() const { return &g; }
+};
+}
+
 extern HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
 extern HRESULT tt_p123_create_dp8_threadpool(const GUID &iid, void **out);
 
@@ -4225,8 +4233,9 @@ static HRESULT dp4_enum_conn_impl(bool unicode, void *cb, void *ctx, DWORD dwFla
         memcpy(p, &GUID_NULL_, 16);             p += 16;
         memcpy(p, &sz0, 4);                     p += 4;
         DWORD cb_flags = dwFlags ? (dwFlags & (DPCONNECTION_DIRECTPLAY_ | DPCONNECTION_DIRECTPLAYLOBBY_)) : DPCONNECTION_DIRECTPLAY_;
+        StackGuid sg(*sp.guid);
         BOOL cont;
-        { tt::AppCall app; cont = ((EnumConnCb)cb)(sp.guid, conn, sizeof(conn), &nm, cb_flags, ctx); }
+        { tt::AppCall app; cont = ((EnumConnCb)cb)(sg.ptr(), conn, sizeof(conn), &nm, cb_flags, ctx); }
         if (!cont)
             break;
     }
@@ -4572,8 +4581,9 @@ static HRESULT WINAPI dpl_EnumAddrTypes(DPLobbyObj *, void *cb_ptr, const GUID *
     if (flags != 0) return DPERR_INVALIDFLAGS_;
     typedef BOOL (WINAPI *EnumAddrTypeCb)(const GUID *, void *, DWORD);
     if (tt_guid_eq(*sp, DPSPGUID_TCPIP_)) {
+        StackGuid sg(DPAID_INet_);
         tt::AppCall app;
-        ((EnumAddrTypeCb)cb_ptr)(&DPAID_INet_, ctx, 0);
+        ((EnumAddrTypeCb)cb_ptr)(sg.ptr(), ctx, 0);
     }
     return DP_OK_;
 }
@@ -5235,7 +5245,8 @@ static HRESULT WINAPI tt_DirectPlayEnumerateA(void *lpEnumCallback, void *lpCont
     if (!lpEnumCallback || !tt_code_callable(lpEnumCallback)) return E_INVALIDARG;
     typedef BOOL (WINAPI *DpEnumCbA)(const GUID *, char *, DWORD, DWORD, void *);
     char name[] = "Internet TCP/IP Connection For DirectPlay";
-    { tt::AppCall app; ((DpEnumCbA)lpEnumCallback)(&DPSPGUID_TCPIP_, name, 6, 0, lpContext); }
+    StackGuid sg(DPSPGUID_TCPIP_);
+    { tt::AppCall app; ((DpEnumCbA)lpEnumCallback)(sg.ptr(), name, 6, 0, lpContext); }
     return DP_OK_;
 }
 
@@ -5244,7 +5255,8 @@ static HRESULT WINAPI tt_DirectPlayEnumerateW(void *lpEnumCallback, void *lpCont
     if (!lpEnumCallback || !tt_code_callable(lpEnumCallback)) return E_INVALIDARG;
     typedef BOOL (WINAPI *DpEnumCbW)(const GUID *, WCHAR *, DWORD, DWORD, void *);
     char16_t name[] = u"Internet TCP/IP Connection For DirectPlay";
-    { tt::AppCall app; ((DpEnumCbW)lpEnumCallback)(&DPSPGUID_TCPIP_, (WCHAR *)name, 6, 0, lpContext); }
+    StackGuid sg(DPSPGUID_TCPIP_);
+    { tt::AppCall app; ((DpEnumCbW)lpEnumCallback)(sg.ptr(), (WCHAR *)name, 6, 0, lpContext); }
     return DP_OK_;
 }
 

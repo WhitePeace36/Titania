@@ -3418,40 +3418,53 @@ class SourceResolver final : public tt::Com<SourceResolver, IMFSourceResolver_> 
         if (bs && !tt_probe_com_iface(bs, 18, true)) return E_INVALIDARG;
         if (props && !tt_probe_com_iface(props, 3, true)) return E_INVALIDARG;
         if (state && !tt_probe_com_iface(state, 3, true)) return E_INVALIDARG;
+        tt::CallRefs refs;
         ResolverResult *res = new (std::nothrow) ResolverResult;
         if (!res) return E_OUTOFMEMORY;
+        refs.hold(res);
         WCHAR *copy = nullptr;
         if (url) {
             size_t n = (tt_wcslen(url) + 1) * sizeof(WCHAR);
             copy = (WCHAR *)malloc(n);
-            if (!copy) { res->Release(); return E_OUTOFMEMORY; }
+            if (!copy) return E_OUTOFMEMORY;
+            refs.hold(copy, free);
             memcpy(copy, url, n);
         }
         Job *j = new (std::nothrow) Job{ this, copy, bs, props, flags, res, cb, state };
-        if (!j) { free(copy); res->Release(); return E_OUTOFMEMORY; }
+        if (!j) return E_OUTOFMEMORY;
+        refs.hold(j, [](void *p) { delete static_cast<Job *>(p); });
         AddRef();
-        {
-            tt::AppCall app;
-            cb->AddRef();
-            if (state) state->AddRef();
-            if (bs) bs->AddRef();
-            if (props) props->AddRef();
+        refs.hold(this);
+        auto rel_unk = [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); };
+        { tt::AppCall app; cb->AddRef(); }
+        refs.hold(cb, rel_unk);
+        if (state) {
+            { tt::AppCall app; state->AddRef(); }
+            refs.hold(state, rel_unk);
+        }
+        if (bs) {
+            { tt::AppCall app; bs->AddRef(); }
+            refs.hold(bs, rel_unk);
+        }
+        if (props) {
+            { tt::AppCall app; props->AddRef(); }
+            refs.hold(props, rel_unk);
         }
         if (cancel) {
             res->AddRef();
             if (!tt_poke(cancel, static_cast<tt::IUnknown *>(res))) {
                 res->Release();
-                if (props) tt::com_release_safe(props);
-                if (bs) tt::com_release_safe(bs);
-                if (state) tt::com_release_safe(state);
-                tt::com_release_safe(cb);
-                Release();
-                free(copy);
-                res->Release();
-                delete j;
                 return E_POINTER;
             }
         }
+        if (props) refs.give(props);
+        if (bs) refs.give(bs);
+        if (state) refs.give(state);
+        refs.give(cb);
+        refs.give(this);
+        refs.give(j);
+        if (copy) refs.give(copy);
+        refs.give(res);
         tt_mf_queue_work(run, j);
         return S_OK;
     }
@@ -3460,23 +3473,21 @@ class SourceResolver final : public tt::Com<SourceResolver, IMFSourceResolver_> 
         if (!result || !type || !out || !tt_mem_writable(type, sizeof(*type)) || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr; *type = OBJ_INVALID;
         if (!tt_probe_com_iface(result, 8, true)) return E_INVALIDARG;
+        tt::CallRefs refs;
         tt::IUnknown *o = nullptr;
         HRESULT ghr;
         { tt::AppCall app; ghr = result->GetObject(&o); }
         if (ghr < 0 || !o) return E_INVALIDARG;
         ResolverResult *r = ResolverResult::try_acquire(o);
+        if (r) refs.hold(r);
         if (tt_probe_com_iface(o, 3, true)) { tt::AppCall app; o->Release(); }
         if (!r) return E_INVALIDARG;
         HRESULT hr;
         { tt::AppCall app; hr = result->GetStatus(); }
         if (hr >= 0 && r->object) {
-            if (!tt_poke(type, r->type) || !tt_poke(out, r->object)) {
-                r->Release();
-                return E_POINTER;
-            }
+            if (!tt_poke(type, r->type) || !tt_poke(out, r->object)) return E_POINTER;
             r->object = nullptr;
         }
-        r->Release();
         return hr;
     }
 public:

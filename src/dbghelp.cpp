@@ -3757,11 +3757,16 @@ bool read_pe_sig_info(const char *unix_path, DWORD *out_ts, DWORD *out_imgsz,
 }
 
 /* Shared helper for FindDebugInfoFile{,Ex,ExW} and FindExecutableImage{,Ex,ExW} */
+struct find_file_state {
+    std::string fn, sp, base, dir, cand, sf, full_utf8;
+    std::vector<std::string> tried;
+};
+
 template <class C>
-HANDLE find_file_in_path_open(const std::string &file_name, const std::string &sym_path,
+HANDLE find_file_in_path_open(find_file_state &st,
                               C *out_path, BOOL (WINAPI *cb)(HANDLE, const C *, void *), void *caller_data)
 {
-    if (file_name.empty() || !out_path || !tt_mem_writable(out_path, sizeof(C))) {
+    if (st.fn.empty() || !out_path || !tt_mem_writable(out_path, sizeof(C))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return NULL;
     }
@@ -3775,44 +3780,49 @@ HANDLE find_file_in_path_open(const std::string &file_name, const std::string &s
     ch_t ch = api<ch_t>("kernel32", "CloseHandle");
     if (!cf || !ch) { tt_set_last_error(ERROR_FILE_NOT_FOUND_); return NULL; }
 
-    std::vector<std::string> tried;
     bool fatal_err = false;
     auto try_open = [&](const std::string &cand) -> HANDLE {
         if (cand.empty()) return NULL;
-        tt::U16 wcand(cand.c_str());
         WCHAR wtmp[260] = {};
-        DWORD r = gfpn ? gfpn(wcand.c_str(), 260, wtmp, nullptr) : 0;
+        DWORD r = 0;
+        {
+            tt::U16 wcand(cand.c_str());
+            r = gfpn ? gfpn(wcand.c_str(), 260, wtmp, nullptr) : 0;
+        }
         if (r >= 260) return NULL;
-        std::string full_utf8;
+        st.full_utf8.clear();
         if (r) {
             char *u = tt_w2u(wtmp, -1);
             if (!u) return NULL;
-            full_utf8.assign(u);
+            st.full_utf8.assign(u);
             free(u);
         } else {
             if (cand.size() >= 260) return NULL;
-            full_utf8 = cand;
+            st.full_utf8 = cand;
             tt_utf8_to_utf16(cand.c_str(), -1, wtmp, 260);
         }
         if constexpr (sizeof(C) == 1) {
-            tt::UA a(full_utf8.c_str(), tt_file_cp());
+            tt::UA a(st.full_utf8.c_str(), tt_file_cp());
             if (!a.c_str() || strlen(a.c_str()) >= 260) return NULL;
         }
-        for (const std::string &prev : tried)
-            if (!strcasecmp(prev.c_str(), full_utf8.c_str())) return NULL;
+        for (const std::string &prev : st.tried)
+            if (!strcasecmp(prev.c_str(), st.full_utf8.c_str())) return NULL;
 
         HANDLE h = cf(wtmp, 0x80000000u /* GENERIC_READ */, 1 /* FILE_SHARE_READ */, nullptr,
                       3 /* OPEN_EXISTING */, 0x80 /* FILE_ATTRIBUTE_NORMAL */, NULL);
         if (h == (HANDLE)(LONG_PTR)-1) return NULL;
-        tried.push_back(full_utf8);
+        st.tried.push_back(st.full_utf8);
 
         if (cb) {
             tt::UnwindUndo close_h(h, [](void *p) { tt_handle_close((HANDLE)p); });
             DbgGuestBuf gbuf;
             BOOL accepted = FALSE;
             if constexpr (sizeof(C) == 1) {
-                tt::UA a(full_utf8.c_str(), tt_file_cp());
-                const char *gp = gbuf.copy_a(a.c_str());
+                const char *gp = nullptr;
+                {
+                    tt::UA a(st.full_utf8.c_str(), tt_file_cp());
+                    gp = gbuf.copy_a(a.c_str());
+                }
                 if (gp) { tt::AppCall ac; accepted = cb(h, gp, caller_data); }
             } else {
                 const WCHAR *gp = gbuf.copy_w(wtmp);
@@ -3822,28 +3832,30 @@ HANDLE find_file_in_path_open(const std::string &file_name, const std::string &s
             if (!accepted) { ch(h); return NULL; }
         }
         bool wrote = false;
-        if constexpr (sizeof(C) == 1) wrote = write_guest_str_a((char *)out_path, 260, full_utf8);
-        else wrote = write_guest_str_w((WCHAR *)out_path, 260, full_utf8);
+        if constexpr (sizeof(C) == 1) wrote = write_guest_str_a((char *)out_path, 260, st.full_utf8);
+        else wrote = write_guest_str_w((WCHAR *)out_path, 260, st.full_utf8);
         if (!wrote) { ch(h); tt_set_last_error(ERROR_INVALID_PARAMETER_); fatal_err = true; return NULL; }
         return h;
     };
 
-    std::string base = file_of_path(file_name);
-    bool has_dir = (file_name.size() >= 2 && file_name[1] == ':') || file_name.find_first_of("\\/") != std::string::npos;
+    st.base = file_of_path(st.fn);
+    bool has_dir = (st.fn.size() >= 2 && st.fn[1] == ':') || st.fn.find_first_of("\\/") != std::string::npos;
     DWORD dir_err = 0;
     if (has_dir) {
-        if (HANDLE h = try_open(file_name)) return h;
+        if (HANDLE h = try_open(st.fn)) return h;
         if (fatal_err) return NULL;
         dir_err = tt_get_last_error();
     }
-    if (!sym_path.empty()) {
+    if (!st.sp.empty()) {
         size_t pos = 0;
-        while (pos <= sym_path.size()) {
-            size_t semi = sym_path.find(';', pos);
-            std::string dir = (semi == std::string::npos) ? sym_path.substr(pos) : sym_path.substr(pos, semi - pos);
-            if (!dir.empty()) {
-                if (dir.back() != '\\' && dir.back() != '/') dir.push_back('\\');
-                if (HANDLE h = try_open(dir + base)) return h;
+        while (pos <= st.sp.size()) {
+            size_t semi = st.sp.find(';', pos);
+            st.dir = (semi == std::string::npos) ? st.sp.substr(pos) : st.sp.substr(pos, semi - pos);
+            if (!st.dir.empty()) {
+                if (st.dir.back() != '\\' && st.dir.back() != '/') st.dir.push_back('\\');
+                st.cand = st.dir;
+                st.cand += st.base;
+                if (HANDLE h = try_open(st.cand)) return h;
                 if (fatal_err) return NULL;
             }
             if (semi == std::string::npos) break;
@@ -3851,18 +3863,22 @@ HANDLE find_file_in_path_open(const std::string &file_name, const std::string &s
         }
     }
     if (!has_dir) {
-        if (HANDLE h = try_open(file_name)) return h;
+        if (HANDLE h = try_open(st.fn)) return h;
         if (fatal_err) return NULL;
     }
-    if (sp && !base.empty()) {
-        tt::U16 wbase(base.c_str());
+    if (sp && !st.base.empty()) {
         WCHAR found[260] = {};
-        if (sp(nullptr, wbase.c_str(), nullptr, 260, found, nullptr)) {
+        DWORD sr = 0;
+        {
+            tt::U16 wbase(st.base.c_str());
+            sr = sp(nullptr, wbase.c_str(), nullptr, 260, found, nullptr);
+        }
+        if (sr) {
             char *u = tt_w2u(found, -1);
             if (u) {
-                std::string sf(u);
+                st.sf.assign(u);
                 free(u);
-                if (HANDLE h = try_open(sf)) return h;
+                if (HANDLE h = try_open(st.sf)) return h;
                 if (fatal_err) return NULL;
             }
         }
@@ -4002,25 +4018,27 @@ std::string format_pdb_symstore_key(const uint8_t guid[16], DWORD age)
 static WINAPI HANDLE tt_FindDebugInfoFileEx(const char *file_name, const char *sym_path, char *debug_file_path,
                                             BOOL (WINAPI *cb)(HANDLE, const char *, void *), void *caller_data)
 {
-    std::string fn, sp;
-    if (!file_name || !debug_file_path || !read_guest_cstr(file_name, 1024, fn)) {
+    UnwindBox<find_file_state> st;
+    if (!st) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    if (!file_name || !debug_file_path || !read_guest_cstr(file_name, 1024, st->fn)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return NULL;
     }
-    if (fn.empty()) return NULL;
-    if (sym_path && !read_guest_cstr(sym_path, 4096, sp)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return NULL; }
-    return find_file_in_path_open<char>(fn, sp, debug_file_path, cb, caller_data);
+    if (st->fn.empty()) return NULL;
+    if (sym_path && !read_guest_cstr(sym_path, 4096, st->sp)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return NULL; }
+    return find_file_in_path_open<char>(*st, debug_file_path, cb, caller_data);
 }
 static WINAPI HANDLE tt_FindDebugInfoFileExW(const WCHAR *file_name, const WCHAR *sym_path, WCHAR *debug_file_path,
                                              BOOL (WINAPI *cb)(HANDLE, const WCHAR *, void *), void *caller_data)
 {
-    std::string fn, sp;
-    if (!read_guest_wstr(file_name, 1024, fn) || fn.empty() || !debug_file_path) {
+    UnwindBox<find_file_state> st;
+    if (!st) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    if (!read_guest_wstr(file_name, 1024, st->fn) || st->fn.empty() || !debug_file_path) {
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return NULL;
     }
-    if (sym_path && !read_guest_wstr(sym_path, 4096, sp)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return NULL; }
-    return find_file_in_path_open<WCHAR>(fn, sp, debug_file_path, cb, caller_data);
+    if (sym_path && !read_guest_wstr(sym_path, 4096, st->sp)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return NULL; }
+    return find_file_in_path_open<WCHAR>(*st, debug_file_path, cb, caller_data);
 }
 static WINAPI HANDLE tt_FindDebugInfoFile(const char *file_name, const char *sym_path, char *debug_file_path)
 {
@@ -4030,24 +4048,26 @@ static WINAPI HANDLE tt_FindDebugInfoFile(const char *file_name, const char *sym
 static WINAPI HANDLE tt_FindExecutableImageEx(const char *file_name, const char *sym_path, char *image_file_path,
                                               BOOL (WINAPI *cb)(HANDLE, const char *, void *), void *caller_data)
 {
-    std::string fn, sp;
-    if (!read_guest_cstr(file_name, 1024, fn) || fn.empty() || !image_file_path) {
+    UnwindBox<find_file_state> st;
+    if (!st) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    if (!read_guest_cstr(file_name, 1024, st->fn) || st->fn.empty() || !image_file_path) {
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return NULL;
     }
-    if (sym_path && !read_guest_cstr(sym_path, 4096, sp)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return NULL; }
-    return find_file_in_path_open<char>(fn, sp, image_file_path, cb, caller_data);
+    if (sym_path && !read_guest_cstr(sym_path, 4096, st->sp)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return NULL; }
+    return find_file_in_path_open<char>(*st, image_file_path, cb, caller_data);
 }
 static WINAPI HANDLE tt_FindExecutableImageExW(const WCHAR *file_name, const WCHAR *sym_path, WCHAR *image_file_path,
                                                BOOL (WINAPI *cb)(HANDLE, const WCHAR *, void *), void *caller_data)
 {
-    std::string fn, sp;
-    if (!read_guest_wstr(file_name, 1024, fn) || fn.empty() || !image_file_path) {
+    UnwindBox<find_file_state> st;
+    if (!st) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    if (!read_guest_wstr(file_name, 1024, st->fn) || st->fn.empty() || !image_file_path) {
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return NULL;
     }
-    if (sym_path && !read_guest_wstr(sym_path, 4096, sp)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return NULL; }
-    return find_file_in_path_open<WCHAR>(fn, sp, image_file_path, cb, caller_data);
+    if (sym_path && !read_guest_wstr(sym_path, 4096, st->sp)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return NULL; }
+    return find_file_in_path_open<WCHAR>(*st, image_file_path, cb, caller_data);
 }
 static WINAPI HANDLE tt_FindExecutableImage(const char *file_name, const char *sym_path, char *image_file_path)
 {
@@ -7705,7 +7725,10 @@ static WINAPI void *tt_MapDebugInformation(HANDLE file_handle, char *file_name, 
     char resolved[MAX_PATH] = {};
     if (!fa.empty()) {
         DWORD saved_gle = tt_get_last_error();
-        HANDLE h = find_file_in_path_open<char>(fa, sa, resolved, nullptr, nullptr);
+        find_file_state st;
+        st.fn = std::move(fa);
+        st.sp = std::move(sa);
+        HANDLE h = find_file_in_path_open<char>(st, resolved, nullptr, nullptr);
         if (!h) { tt_set_last_error(saved_gle); return nullptr; }
         auto close_handle = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
         if (close_handle) close_handle(h);
@@ -8075,8 +8098,9 @@ static WINAPI BOOL tt_SymGetLineFromAddrW(HANDLE process, DWORD addr, DWORD *dis
 static WINAPI HANDLE tt_SymFindDebugInfoFile(HANDLE process, const char *file_name, char *debug_file_path,
                                              BOOL (WINAPI *cb)(HANDLE, const char *, void *), void *caller_data)
 {
-    std::string fn, sp;
-    if (!file_name || !debug_file_path || !read_guest_cstr(file_name, 1024, fn)) {
+    UnwindBox<find_file_state> st;
+    if (!st) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    if (!file_name || !debug_file_path || !read_guest_cstr(file_name, 1024, st->fn)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return nullptr;
     }
@@ -8086,31 +8110,40 @@ static WINAPI HANDLE tt_SymFindDebugInfoFile(HANDLE process, const char *file_na
         if (!p) return nullptr;
         if (!p->search.empty()) {
             char *u = tt_w2u(p->search.c_str(), -1);
-            if (u) { sp.assign(u); free(u); }
+            if (u) { st->sp.assign(u); free(u); }
         }
     }
-    if (fn.empty()) return nullptr;
-    return find_file_in_path_open<char>(fn, sp, debug_file_path, cb, caller_data);
+    if (st->fn.empty()) return nullptr;
+    return find_file_in_path_open<char>(*st, debug_file_path, cb, caller_data);
 }
 
 static WINAPI HANDLE tt_SymFindDebugInfoFileW(HANDLE process, const WCHAR *file_name, WCHAR *debug_file_path,
                                               BOOL (WINAPI *cb)(HANDLE, const WCHAR *, void *), void *caller_data)
 {
-    std::basic_string<WCHAR> sp;
+    UnwindBox<find_file_state> st;
+    if (!st) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     {
         tt::ScopedLock l(sym_lock);
         sym_process *p = find_proc(process);
         if (!p) return nullptr;
-        sp = p->search;
+        if (!p->search.empty()) {
+            char *u = tt_w2u(p->search.c_str(), -1);
+            if (u) { st->sp.assign(u); free(u); }
+        }
     }
-    return tt_FindDebugInfoFileExW(file_name, sp.empty() ? nullptr : sp.c_str(), debug_file_path, cb, caller_data);
+    if (!read_guest_wstr(file_name, 1024, st->fn) || st->fn.empty() || !debug_file_path) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER_);
+        return nullptr;
+    }
+    return find_file_in_path_open<WCHAR>(*st, debug_file_path, cb, caller_data);
 }
 
 static WINAPI HANDLE tt_SymFindExecutableImage(HANDLE process, const char *file_name, char *image_file_path,
                                                BOOL (WINAPI *cb)(HANDLE, const char *, void *), void *caller_data)
 {
-    std::string fn, sp;
-    if (!read_guest_cstr(file_name, 1024, fn) || fn.empty() || !image_file_path) {
+    UnwindBox<find_file_state> st;
+    if (!st) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    if (!read_guest_cstr(file_name, 1024, st->fn) || st->fn.empty() || !image_file_path) {
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return nullptr;
     }
@@ -8120,23 +8153,31 @@ static WINAPI HANDLE tt_SymFindExecutableImage(HANDLE process, const char *file_
         if (!p) return nullptr;
         if (!p->search.empty()) {
             char *u = tt_w2u(p->search.c_str(), -1);
-            if (u) { sp.assign(u); free(u); }
+            if (u) { st->sp.assign(u); free(u); }
         }
     }
-    return find_file_in_path_open<char>(fn, sp, image_file_path, cb, caller_data);
+    return find_file_in_path_open<char>(*st, image_file_path, cb, caller_data);
 }
 
 static WINAPI HANDLE tt_SymFindExecutableImageW(HANDLE process, const WCHAR *file_name, WCHAR *image_file_path,
                                                 BOOL (WINAPI *cb)(HANDLE, const WCHAR *, void *), void *caller_data)
 {
-    std::basic_string<WCHAR> sp;
+    UnwindBox<find_file_state> st;
+    if (!st) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     {
         tt::ScopedLock l(sym_lock);
         sym_process *p = find_proc(process);
         if (!p) return nullptr;
-        sp = p->search;
+        if (!p->search.empty()) {
+            char *u = tt_w2u(p->search.c_str(), -1);
+            if (u) { st->sp.assign(u); free(u); }
+        }
     }
-    return tt_FindExecutableImageExW(file_name, sp.empty() ? nullptr : sp.c_str(), image_file_path, cb, caller_data);
+    if (!read_guest_wstr(file_name, 1024, st->fn) || st->fn.empty() || !image_file_path) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER_);
+        return nullptr;
+    }
+    return find_file_in_path_open<WCHAR>(*st, image_file_path, cb, caller_data);
 }
 
 static WINAPI BOOL tt_SymFromToken(HANDLE process, DWORD64 base, DWORD token, SYMBOL_INFO_T<char> *si)

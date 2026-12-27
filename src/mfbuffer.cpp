@@ -636,9 +636,10 @@ public:
             D3D12_RESOURCE_DESC_ rd = { 3 /* TEXTURE2D */, 0, cfg.width, cfg.height, 1, 1, fmt, 1, 0, cfg.d3d12_layout, cfg.d3d12_flags };
             void *res = nullptr;
             HRESULT hr;
+            StackGuid iid_res(IID_ID3D12Resource);
             /* ID3D12Device::CreateCommittedResource = slot 27 */
             { tt::AppCall app; hr = tt_d3d::call<HRESULT>(device, 27, &hp, cfg.d3d12_heap_flags, &rd, (UINT)0 /* COMMON */,
-                                                          (const void *)nullptr, &IID_ID3D12Resource, &res); }
+                                                          (const void *)nullptr, &iid_res.g, &res); }
             if (hr < 0 || !res) return hr < 0 ? hr : E_FAIL;
             if (!tt_probe_com_iface(res, 3, true)) return E_NOINTERFACE;
             refs.hold(res, [](void *p) { tt::com_release_safe(tt_d3d::unk(p)); });

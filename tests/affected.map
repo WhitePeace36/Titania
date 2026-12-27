@@ -17359,3 +17359,13 @@ src/dinput.cpp                       ^test_h21_s3_p0_ui_1440\b
 src/windows_storage.cpp              ^test_h21_s3_p0_ui_1440\b
 src/shortcuts.cpp                    ^test_h21_s3_p0_ui_1440\b
 tests/test_h21_s3_p0_ui_1440.c       ^test_h21_s3_p0_ui_1440\b
+src/mfbuffer.cpp                     ^test_h21_s6_p1_rodata_1440\b
+src/shcore_ext.cpp                   ^test_h21_s6_p1_rodata_1440\b
+src/hnetcfg.cpp                      ^test_h21_s6_p1_rodata_1440\b
+src/upnp.cpp                         ^test_h21_s6_p1_rodata_1440\b
+src/dplay.cpp                        ^test_h21_s6_p1_rodata_1440\b
+src/mfsource.cpp                     ^test_h21_s6_p1_rodata_1440\b
+src/mfsession.cpp                    ^test_h21_s6_p1_rodata_1440\b
+src/cmd_exe.cpp                      ^test_h21_s6_p1_rodata_1440\b
+src/dbghelp.cpp                      ^test_h21_s6_p1_rodata_1440\b
+tests/test_h21_s6_p1_rodata_1440.c   ^test_h21_s6_p1_rodata_1440\b
