@@ -17415,3 +17415,13 @@ src/kernel32_nls_cal_ext.cpp         ^test_s130_h21_s1_core_1440\b
 src/ntdll_vm.cpp                     ^test_s130_h21_s1_core_1440\b
 src/wnf.cpp                          ^test_s130_h21_s1_core_1440\b
 tests/test_s130_h21_s1_core_1440.c   ^test_s130_h21_s1_core_1440\b
+src/amd_ags.cpp                      ^test_h21_s2_p1_gfx_1440\b
+src/amd_gpu.cpp                      ^test_h21_s2_p1_gfx_1440\b
+src/d2d1_target.cpp                  ^test_h21_s2_p1_gfx_1440\b
+src/d2d1_effect.cpp                  ^test_h21_s2_p1_gfx_1440\b
+src/dwrite_text.cpp                  ^test_h21_s2_p1_gfx_1440\b
+src/gdi_misc.cpp                     ^test_h21_s2_p1_gfx_1440\b
+src/ddraw.cpp                        ^test_h21_s2_p1_gfx_1440\b
+src/wic_convert.cpp                  ^test_h21_s2_p1_gfx_1440\b
+src/nvcuda.cpp                       ^test_h21_s2_p1_gfx_1440\b
+tests/test_h21_s2_p1_gfx_1440.c      ^test_h21_s2_p1_gfx_1440\b

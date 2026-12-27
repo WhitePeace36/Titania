@@ -17,8 +17,10 @@
  *     v1 32-bit entry points convert safely to/from host v2 symbols when needed.
  */
 #include "titania.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include <atomic>
+#include <memory>
 #include <dlfcn.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -914,16 +916,31 @@ static WINAPI CUresult tt_cuModuleLoadDataEx(CUmodule *module, const void *image
 {
     if (!tt_probe_write_obj(module) || !image || !tt_mem_readable(image, 4))
         return CUDA_ERROR_INVALID_VALUE;
-    std::vector<int> opts;
-    std::vector<void *> vals;
+    int opts_s[16];
+    void *vals_s[16];
+    std::unique_ptr<int, decltype(&free)> opts_h(nullptr, free);
+    std::unique_ptr<void *, decltype(&free)> vals_h(nullptr, free);
+    int *opts = nullptr;
+    void **vals = nullptr;
     if (numOptions > 0) {
-        if (!tt_probe_read_array(options, numOptions, sizeof(int)) ||
+        size_t obytes = 0, vbytes = 0;
+        if (!tt::checked_mul((size_t)numOptions, sizeof(int), &obytes) ||
+            !tt::checked_mul((size_t)numOptions, sizeof(void *), &vbytes) ||
+            !tt_probe_read_array(options, numOptions, sizeof(int)) ||
             !tt_probe_read_array(optionValues, numOptions, sizeof(void *)))
             return CUDA_ERROR_INVALID_VALUE;
-        opts.resize(numOptions);
-        vals.resize(numOptions);
-        memcpy(opts.data(), options, (size_t)numOptions * sizeof(int));
-        memcpy(vals.data(), optionValues, (size_t)numOptions * sizeof(void *));
+        if (numOptions <= 16) {
+            opts = opts_s;
+            vals = vals_s;
+        } else {
+            opts_h.reset((int *)malloc(obytes));
+            vals_h.reset((void **)malloc(vbytes));
+            if (!opts_h || !vals_h) return CUDA_ERROR_OUT_OF_MEMORY;
+            opts = opts_h.get();
+            vals = vals_h.get();
+        }
+        if (!tt_peek_copy(opts, options, obytes) || !tt_peek_copy(vals, optionValues, vbytes))
+            return CUDA_ERROR_INVALID_VALUE;
 
         /* Validate JIT log buffer pointers and output optionValues slots before host libcuda.so.1 */
         constexpr int CU_JIT_THREADS_PER_BLOCK = 1;
@@ -979,7 +996,8 @@ static WINAPI CUresult tt_cuModuleLoadDataEx(CUmodule *module, const void *image
                     return CUDA_ERROR_INVALID_VALUE;
                 for (size_t j = 0; j < sym_cnt; j++) {
                     const char *s = nullptr;
-                    memcpy(&s, sym_names + j, sizeof(s));
+                    if (!tt_peek_copy(&s, sym_names + j, sizeof(s)))
+                        return CUDA_ERROR_INVALID_VALUE;
                     size_t slen = 0;
                     if (!s || !tt_safe_cstrnlen(s, (size_t)INT_MAX, &slen) || slen == 0)
                         return CUDA_ERROR_INVALID_VALUE;
@@ -993,14 +1011,14 @@ static WINAPI CUresult tt_cuModuleLoadDataEx(CUmodule *module, const void *image
     if (!host_cuModuleLoadDataEx) return cu_no_host_err();
     CUmodule mod = nullptr;
     CUresult r = host_cuModuleLoadDataEx(&mod, image, numOptions,
-                                         numOptions ? opts.data() : nullptr,
-                                         numOptions ? vals.data() : nullptr);
+                                         numOptions ? opts : nullptr,
+                                         numOptions ? vals : nullptr);
     for (unsigned int i = 0; i < numOptions; i++) {
         int o = opts[i];
-        if ((o == 1 || o == 2 || o == 4 || o == 6) && tt_mem_writable(optionValues + i, sizeof(void *)))
-            memcpy(optionValues + i, &vals[i], sizeof(void *));
+        if (o == 1 || o == 2 || o == 4 || o == 6)
+            (void)tt_poke_copy(optionValues + i, &vals[i], sizeof(void *));
     }
-    if (r == CUDA_SUCCESS) memcpy(module, &mod, sizeof(mod));
+    if (r == CUDA_SUCCESS) (void)tt_poke_copy(module, &mod, sizeof(mod));
     return r;
 }
 

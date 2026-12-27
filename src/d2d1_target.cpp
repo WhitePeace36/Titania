@@ -760,8 +760,8 @@ struct RT {
             inst = dev->ginst.data();
             return true;
         };
-        /* process in fixed stack chunks so large glyphCount never allocates O(n) throwing vectors */
-        constexpr UINT32 CHUNK = 256;
+        /* process in fixed stack chunks (< 4 KiB frame) so large glyphCount never allocates O(n) throwing vectors */
+        constexpr UINT32 CHUNK = 64;
         struct GM { int32_t lsb; UINT32 aw; int32_t rsb, tsb; UINT32 ah; int32_t bsb, voy; };
         using GOff = std::remove_cv_t<std::remove_reference_t<decltype(*run->glyphOffsets)>>;
         UINT16 gbuf[CHUNK];
@@ -4192,10 +4192,12 @@ HRESULT WINAPI Factory::CreateWicBitmapRenderTarget(IWICBitmap_ *bmp, const D2D1
     if (pf.alphaMode == D2D1_ALPHA_MODE_UNKNOWN) pf.alphaMode = wic_alpha;
     if (pf.format != wic_dxgi || pf.alphaMode != wic_alpha) return E_INVALIDARG;
     { tt::AppCall ac; bmp->AddRef(); }
+    tt::UnwindUndo bmp_undo(bmp, safe_guest_rel);
     Device *dev = nullptr;
     hr = shared_device(&dev);
     PlainRTObj *o = nullptr;
     if (SUCCEEDED(hr)) {
+        tt::UnwindUndo dev_undo(dev, [](void *p) { if (p) ((Device *)p)->Release(); });
         FLock l(this);
         Bitmap *b = nullptr;
         hr = bitmap_create(dev, { w, h }, nullptr, 0, pf, dx, dy, D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW | rt_gdi(&rp), &b);
@@ -4205,18 +4207,21 @@ HRESULT WINAPI Factory::CreateWicBitmapRenderTarget(IWICBitmap_ *bmp, const D2D1
             if (!o) { b->Release(); hr = E_OUTOFMEMORY; }
             else {
                 rt_setup(o->core, this, dev, RT_WIC, dx, dy);
+                dev_undo.end();
                 dev = nullptr;
                 o->core.rt_type = rp.type == D2D1_RENDER_TARGET_TYPE_SOFTWARE ? D2D1_RENDER_TARGET_TYPE_SOFTWARE : D2D1_RENDER_TARGET_TYPE_HARDWARE;
                 o->core.usage = rp.usage;
                 o->core.pf = pf;
                 o->core.wic = bmp;
+                bmp_undo.end();
                 o->core.set_target(b);
                 b->Release();
             }
         }
+        dev_undo.end();
     }
     if (dev) dev->Release();
-    if (FAILED(hr)) { { tt::AppCall ac; bmp->Release(); } return hr; }
+    if (FAILED(hr)) { bmp_undo.end(); safe_guest_rel(bmp); return hr; }
     o->publish();
     if (!tt_poke(out, static_cast<ID2D1RenderTarget *>(o))) {
         o->Release();

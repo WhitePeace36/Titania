@@ -591,13 +591,20 @@ enum { D3D11_VK_EXT_MULTI_DRAW_INDIRECT, D3D11_VK_EXT_MULTI_DRAW_INDIRECT_COUNT,
 enum { X11_UAV_OVERLAP = 1 << 2, X11_DEPTH_BOUNDS = 1 << 3, X11_MDI = 1 << 4, X11_MDI_COUNT = 1 << 5,
        X11_MDI_DEFERRED = 1 << 13, X11_UAV_OVERLAP_DEFERRED = 1 << 14, X11_DEPTH_BOUNDS_DEFERRED = 1 << 15 };
 
+/* Stage .rodata GUIDs on the stack before crossing into guest COM AppCalls */
+struct StackGuid {
+    GUID g;
+    __attribute__((always_inline)) StackGuid(const GUID &src) : g(src) { asm volatile("" : "+m"(g)); }
+    operator const GUID &() const { return g; }
+};
+
 /* the DXVK extensions of a device (AGS 6 bit layout) */
 unsigned dx11_extensions(tt::IUnknown *dev)
 {
     if (!tt_probe_com_slots(dev, { 0 }, false)) return 0;
     ID3D11VkExtDevice *ext = nullptr;
     HRESULT hr = E_FAIL;
-    { tt::AppCall app; hr = dev->QueryInterface(IID_ID3D11VkExtDevice, (void **)&ext); }
+    { tt::AppCall app; hr = dev->QueryInterface(StackGuid(IID_ID3D11VkExtDevice), (void **)&ext); }
     if (hr < 0 || !ext) return 0;
     tt::UnwindUndo ext_undo(ext, ags_com_release_undo);
     unsigned r = 0;
@@ -1103,7 +1110,7 @@ static inline __attribute__((always_inline)) ID3D11VkExtContext *ags_ext_ctx_hot
     if (!ags_com_slot_ok(dc, 0)) return nullptr;
     ID3D11VkExtContext *e = nullptr;
     HRESULT hr;
-    { AgsAppCall app; hr = dc->QueryInterface(IID_ID3D11VkExtContext, (void **)&e); }
+    { AgsAppCall app; hr = dc->QueryInterface(StackGuid(IID_ID3D11VkExtContext), (void **)&e); }
     if (hr < 0 || !e) return nullptr;
     if (!ags_com_slot_ok(e, need_slot)) {
         if (ags_com_slot_ok(e, 2)) { AgsAppCall app; e->Release(); }
@@ -1345,7 +1352,7 @@ static unsigned dx12_extensions(Ver v, tt::IUnknown *dev, unsigned uav_slot, boo
     if (!tt_probe_com_slots(dev, { 0 }, false)) return 0;
     ID3D12DeviceExt3 *ext = nullptr;
     HRESULT hr = E_FAIL;
-    { tt::AppCall app; hr = dev->QueryInterface(IID_ID3D12DeviceExt3, (void **)&ext); }
+    { tt::AppCall app; hr = dev->QueryInterface(StackGuid(IID_ID3D12DeviceExt3), (void **)&ext); }
     if (hr < 0 || !ext) return 0;
     tt::UnwindUndo ext_undo(ext, ags_com_release_undo);
     unsigned bits = 0;   /* AGS 6 bitfield = VKD3D-Proton's D3D12_AGS_EXTENSION numbering */

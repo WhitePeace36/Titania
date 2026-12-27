@@ -6,6 +6,7 @@
 #include "util/call_refs.h"
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
@@ -1137,8 +1138,10 @@ public:
             }
         }
         UINT32 w = hi[0] - lo[0], h = dims_ >= 2 ? hi[1] - lo[1] : 1u, dep = dims_ >= 3 ? hi[2] - lo[2] : 1u;
-        UINT32 row_bytes = w * bpp_;
-        UINT32 src_row_stride = row_bytes, src_slice_stride = row_bytes * h;
+        uint64_t row_bytes = 0, src_slice_stride = 0;
+        if (!tt::checked_mul((uint64_t)w, (uint64_t)bpp_, &row_bytes)) return E_INVALIDARG;
+        uint64_t src_row_stride = row_bytes;
+        if (dims_ == 3 && !strides && !tt::checked_mul(row_bytes, (uint64_t)h, &src_slice_stride)) return E_INVALIDARG;
         if (dims_ >= 2) {
             if (strides) {
                 if (!tt_mem_readable(strides, (dims_ - 1) * sizeof(UINT32))) return E_INVALIDARG;
@@ -1146,19 +1149,28 @@ public:
                 if (h > 1 && src_row_stride < row_bytes) return E_INVALIDARG;
                 if (dims_ == 3) {
                     src_slice_stride = strides[1];
-                    if (dep > 1 && (uint64_t)src_slice_stride < (uint64_t)(h - 1) * src_row_stride + row_bytes) return E_INVALIDARG;
+                    uint64_t min_slice = 0;
+                    if (dep > 1 && (!tt::checked_mul((uint64_t)(h - 1), src_row_stride, &min_slice) ||
+                                    !tt::checked_add(min_slice, row_bytes, &min_slice) ||
+                                    src_slice_stride < min_slice))
+                        return E_INVALIDARG;
                 }
             }
         }
-        uint64_t need = (uint64_t)(dep - 1) * src_slice_stride + (uint64_t)(h - 1) * src_row_stride + row_bytes;
-        if (need > data_count) return E_INVALIDARG;
+        uint64_t need_z = 0, need_y = 0, need = 0;
+        if (!tt::checked_mul((uint64_t)(dep - 1), src_slice_stride, &need_z) ||
+            !tt::checked_mul((uint64_t)(h - 1), src_row_stride, &need_y) ||
+            !tt::checked_add(need_z, need_y, &need) ||
+            !tt::checked_add(need, row_bytes, &need) ||
+            need > data_count)
+            return E_INVALIDARG;
         size_t dst_row_stride = (size_t)extents_[0] * bpp_;
         size_t dst_slice_stride = dst_row_stride * extents_[1];
         for (UINT32 z = 0; z < dep; z++) {
             for (UINT32 y = 0; y < h; y++) {
-                const BYTE *sp = data + (size_t)z * src_slice_stride + (size_t)y * src_row_stride;
+                const BYTE *sp = data + (size_t)((uint64_t)z * src_slice_stride + (uint64_t)y * src_row_stride);
                 BYTE *dp = data_.data() + (size_t)(lo[2] + z) * dst_slice_stride + (size_t)(lo[1] + y) * dst_row_stride + (size_t)lo[0] * bpp_;
-                memcpy(dp, sp, row_bytes);
+                memcpy(dp, sp, (size_t)row_bytes);
             }
         }
         return S_OK;
@@ -2170,40 +2182,67 @@ public:
             }
             return E_INVALIDARG;
         }
-        bool need_unk = false;
+        tt::TryBuf vcopy;
+        if (n && !vcopy.append(v, n)) return E_OUTOFMEMORY;
+        bool need_unk = false, need_str = false;
         tt::IUnknown *nu_pre = nullptr;
         {
-            tt::TryBuf vcopy;
-            if (n && !vcopy.append(v, n)) return E_OUTOFMEMORY;
             FLock l(dev->factory);
             Entry *e = find(i);
             if (!e) return D2DERR_INVALID_PROPERTY;
             if (e->ro || (type != T_UNKNOWN && type != e->type)) return E_INVALIDARG;
             if (e->type == T_STRING) {
                 if (n < 2 || (n & 1u)) return E_INVALIDARG;
-                UINT32 chars = n / 2;
-                std::u16string u16;
-                u16.reserve(chars);
-                for (UINT32 k = 0; k < chars; k++) {
-                    char16_t c = 0;
-                    memcpy(&c, vcopy.data() + k * 2, 2);
-                    if (!c) break;
-                    u16.push_back(c);
-                }
-                e->str = tt_u16_to_utf8(u16);
-                if (i != P_CACHED) { pending_change |= 1u; dirty_all = true; dirty.clear(); }
-                return S_OK;
-            }
-            if (n != e->size) return E_INVALIDARG;
-            if (e->type == T_IUNKNOWN) {
-                memcpy(&nu_pre, vcopy.data(), sizeof nu_pre);
-                need_unk = true;
+                need_str = true;
             } else {
-                if (i == P_PRECISION) { UINT32 u; memcpy(&u, vcopy.data(), 4); if (u > 5) return E_INVALIDARG; }
-                memcpy(e->b, vcopy.data(), n);
-                if (i != P_CACHED) { pending_change |= 1u; dirty_all = true; dirty.clear(); }
-                return S_OK;
+                if (n != e->size) return E_INVALIDARG;
+                if (e->type == T_IUNKNOWN) {
+                    memcpy(&nu_pre, vcopy.data(), sizeof nu_pre);
+                    need_unk = true;
+                } else {
+                    if (i == P_PRECISION) { UINT32 u; memcpy(&u, vcopy.data(), 4); if (u > 5) return E_INVALIDARG; }
+                    memcpy(e->b, vcopy.data(), n);
+                    if (i != P_CACHED) { pending_change |= 1u; dirty_all = true; dirty.clear(); }
+                    return S_OK;
+                }
             }
+        }
+        if (need_str) {
+            UINT32 chars = n / 2;
+            size_t u16_len = 0;
+            while (u16_len < chars) {
+                WCHAR c = 0;
+                memcpy(&c, vcopy.data() + u16_len * 2, 2);
+                if (!c) break;
+                u16_len++;
+            }
+            std::string utf8;
+            if (u16_len) {
+                tt::TryBuf u8buf;
+                constexpr size_t CHUNK = 256;
+                WCHAR wbuf[CHUNK + 1];
+                char cbuf[(CHUNK + 1) * 3];
+                for (size_t off = 0; off < u16_len; ) {
+                    size_t take = std::min(CHUNK, u16_len - off);
+                    memcpy(wbuf, vcopy.data() + off * 2, take * 2);
+                    if (take == CHUNK && off + take < u16_len && (wbuf[take - 1] & 0xFC00u) == 0xD800u) {
+                        memcpy(wbuf + take, vcopy.data() + (off + take) * 2, 2);
+                        take++;
+                    }
+                    int got = tt_utf16_to_utf8(wbuf, (int)take, cbuf, (int)sizeof cbuf);
+                    if (got > 0 && !u8buf.append(cbuf, (size_t)got)) return E_OUTOFMEMORY;
+                    off += take;
+                }
+                if (!d2d_bytes_fit_ram(u8buf.size()) || !tt_probe_try_resize_str(utf8, u8buf.size()))
+                    return E_OUTOFMEMORY;
+                if (u8buf.size()) memcpy(&utf8[0], u8buf.data(), u8buf.size());
+            }
+            FLock l(dev->factory);
+            Entry *e = find(i);
+            if (!e || e->ro || e->type != T_STRING) return E_INVALIDARG;
+            e->str.swap(utf8);
+            if (i != P_CACHED) { pending_change |= 1u; dirty_all = true; dirty.clear(); }
+            return S_OK;
         }
         if (need_unk && nu_pre) {
             if (!tt_probe_com_iface(nu_pre, 3, true)) return E_INVALIDARG;
@@ -2346,10 +2385,16 @@ public:
             graph = ng;
             ng->AddRef();
         }
+        tt::UnwindUndo ng_undo(ng, [](void *p) { if (p) ((TransformGraphImpl *)p)->Release(); });
+        tt::UnwindUndo old_g_undo(old_g, [](void *p) {
+            if (p) { auto *g = (TransformGraphImpl *)p; g->detach(); g->Release(); }
+        });
         gone.clear();
         HRESULT hr = S_OK;
         if (impl) { tt::AppCall ac; hr = impl->SetGraph(ng); }
+        ng_undo.end();
         ng->Release();
+        old_g_undo.end();
         if (old_g) { old_g->detach(); old_g->Release(); }
         return hr;
     }

@@ -2965,8 +2965,8 @@ DWORD fmt_key_mask(const Fmt &f) { return f.kind == K_RGB ? (f.masks[0] | f.mask
  * sbits: the source's pixels (a copy of them when source and destination share storage, taken once for all clip
  * rectangles: bug, the second rectangle read rows the first had written). Sizes in 64 bits: a clipped destination
  * may span the whole LONG range (bug: dw overflowed). Fault-safe when either surface uses client memory. */
-bool blit(Surface *dst, const RECT &dr, Surface *src, const RECT &sr, const RECT &clip, const Key &sk, const Key &dk, bool mirror_x, bool mirror_y,
-          const uint8_t *sbits)
+HRESULT blit(Surface *dst, const RECT &dr, Surface *src, const RECT &sr, const RECT &clip, const Key &sk, const Key &dk, bool mirror_x, bool mirror_y,
+             const uint8_t *sbits)
 {
     const int dB = fmt_bytes(dst->fmt), sB = fmt_bytes(src->fmt);
     const int64_t dw = (int64_t)dr.right - dr.left, dh = (int64_t)dr.bottom - dr.top, sw = (int64_t)sr.right - sr.left, sh = (int64_t)sr.bottom - sr.top;
@@ -2975,11 +2975,14 @@ bool blit(Surface *dst, const RECT &dr, Surface *src, const RECT &sr, const RECT
     const PALETTEENTRY *spal = convert ? palette_of(src) : nullptr;
     const DWORD vmask = fmt_value_mask(src->fmt), skmask = fmt_key_mask(src->fmt), dkmask = fmt_key_mask(dst->fmt);
     /* the source rows/columns each destination row/column takes */
-    std::vector<LONG> col((size_t)(clip.right - clip.left));
+    size_t col_n = (size_t)(clip.right - clip.left), col_bytes = 0;
+    if (!tt::checked_mul(col_n, sizeof(LONG), &col_bytes)) return DDERR_OUTOFMEMORY;
+    std::unique_ptr<LONG, decltype(&free)> col((LONG *)malloc(col_bytes ? col_bytes : 1), free);
+    if (!col) return DDERR_OUTOFMEMORY;
     for (LONG x = clip.left; x < clip.right; x++) {
         int64_t i = (int64_t)x - dr.left;
         if (mirror_x) i = dw - 1 - i;
-        col[(size_t)(x - clip.left)] = sr.left + (LONG)(i * sw / dw);
+        col.get()[(size_t)(x - clip.left)] = sr.left + (LONG)(i * sw / dw);
     }
     LONG spitch = src->st->pitch;
     const bool pal4_s = src->fmt.kind == K_PAL4, pal4_d = dst->fmt.kind == K_PAL4;
@@ -2987,18 +2990,20 @@ bool blit(Surface *dst, const RECT &dr, Surface *src, const RECT &sr, const RECT
     const bool src_client = src->st->client && (sbits == src->st->bits);
     const bool dst_client = dst->st->client;
     size_t s_lo = 0, s_bytes = 0, d_lo = 0, d_bytes = 0;
-    std::vector<uint8_t> sbuf, dbuf;
+    std::unique_ptr<uint8_t, decltype(&free)> sbuf(nullptr, free), dbuf(nullptr, free);
     if (src_client) {
         s_lo = pal4_s ? ((size_t)sr.left >> 1) : (size_t)sr.left * (size_t)sB;
         size_t s_hi = pal4_s ? ((size_t)(sr.right + 1) >> 1) : (size_t)sr.right * (size_t)sB;
         s_bytes = s_hi - s_lo;
-        sbuf.resize(s_bytes);
+        sbuf.reset((uint8_t *)malloc(s_bytes ? s_bytes : 1));
+        if (!sbuf) return DDERR_OUTOFMEMORY;
     }
     if (dst_client) {
         d_lo = pal4_d ? ((size_t)clip.left >> 1) : (size_t)clip.left * (size_t)dB;
         size_t d_hi = pal4_d ? ((size_t)(clip.right + 1) >> 1) : (size_t)clip.right * (size_t)dB;
         d_bytes = d_hi - d_lo;
-        dbuf.resize(d_bytes);
+        dbuf.reset((uint8_t *)malloc(d_bytes ? d_bytes : 1));
+        if (!dbuf) return DDERR_OUTOFMEMORY;
     }
     for (LONG y = clip.top; y < clip.bottom; y++) {
         int64_t j = (int64_t)y - dr.top;
@@ -3008,27 +3013,27 @@ bool blit(Surface *dst, const RECT &dr, Surface *src, const RECT &sr, const RECT
         uint8_t *drow_raw = dst->st->bits + (ptrdiff_t)y * dst->st->pitch;
         const uint8_t *srow = srow_raw;
         if (src_client) {
-            if (!tt_peek_copy(sbuf.data(), srow_raw + s_lo, s_bytes)) return false;
-            srow = sbuf.data() - s_lo;
+            if (!tt_peek_copy(sbuf.get(), srow_raw + s_lo, s_bytes)) return DDERR_INVALIDPARAMS;
+            srow = sbuf.get() - s_lo;
         }
         if (plain) {
             size_t nbytes = (size_t)(clip.right - clip.left) * (size_t)dB;
             if (dst_client) {
-                if (!tt_poke_copy(drow_raw + d_lo, srow + (size_t)col[0] * (size_t)sB, nbytes)) return false;
+                if (!tt_poke_copy(drow_raw + d_lo, srow + (size_t)col.get()[0] * (size_t)sB, nbytes)) return DDERR_INVALIDPARAMS;
             } else {
-                memcpy(drow_raw + (size_t)clip.left * (size_t)dB, srow + (size_t)col[0] * (size_t)sB, nbytes);
+                memcpy(drow_raw + (size_t)clip.left * (size_t)dB, srow + (size_t)col.get()[0] * (size_t)sB, nbytes);
             }
             continue;
         }
         uint8_t *drow = drow_raw;
         if (dst_client) {
             if (sk.on || dk.on || pal4_d) {
-                if (!tt_peek_copy(dbuf.data(), drow_raw + d_lo, d_bytes)) return false;
+                if (!tt_peek_copy(dbuf.get(), drow_raw + d_lo, d_bytes)) return DDERR_INVALIDPARAMS;
             }
-            drow = dbuf.data() - d_lo;
+            drow = dbuf.get() - d_lo;
         }
         for (LONG x = clip.left; x < clip.right; x++) {
-            LONG sx = col[(size_t)(x - clip.left)];
+            LONG sx = col.get()[(size_t)(x - clip.left)];
             uint32_t v = pal4_s ? rd_pal4(srow, sx) : (rd_px(srow + (size_t)sx * sB, sB) & vmask);
             if (sk.on && key_hit(sk, v & skmask)) continue;
             if (pal4_d) {
@@ -3042,12 +3047,12 @@ bool blit(Surface *dst, const RECT &dr, Surface *src, const RECT &sr, const RECT
                 wr_px(dp, dB, v);
             }
         }
-        if (dst_client && !tt_poke_copy(drow_raw + d_lo, dbuf.data(), d_bytes)) return false;
+        if (dst_client && !tt_poke_copy(drow_raw + d_lo, dbuf.get(), d_bytes)) return DDERR_INVALIDPARAMS;
     }
-    return true;
+    return DD_OK;
 }
-/* keep: bits of each pixel the fill leaves alone (a depth fill keeps the stencil); false on client-mem fault */
-bool fill(Surface *dst, const RECT &r, DWORD value, DWORD keep = 0)
+/* keep: bits of each pixel the fill leaves alone (a depth fill keeps the stencil) */
+HRESULT fill(Surface *dst, const RECT &r, DWORD value, DWORD keep = 0)
 {
     const bool pal4 = dst->fmt.kind == K_PAL4;
     if (dst->st->client) {
@@ -3055,28 +3060,29 @@ bool fill(Surface *dst, const RECT &r, DWORD value, DWORD keep = 0)
         size_t lo = pal4 ? ((size_t)r.left >> 1) : (size_t)r.left * (size_t)B;
         size_t hi = pal4 ? ((size_t)(r.right + 1) >> 1) : (size_t)r.right * (size_t)B;
         size_t nbytes = hi - lo;
-        std::vector<uint8_t> row_buf(nbytes);
-        uint8_t *drow = row_buf.data() - lo;
+        std::unique_ptr<uint8_t, decltype(&free)> row_buf((uint8_t *)malloc(nbytes ? nbytes : 1), free);
+        if (!row_buf) return DDERR_OUTOFMEMORY;
+        uint8_t *drow = row_buf.get() - lo;
         for (LONG y = r.top; y < r.bottom; y++) {
             uint8_t *raw = dst->st->bits + (ptrdiff_t)y * dst->st->pitch + lo;
             if (keep || pal4) {
-                if (!tt_peek_copy(row_buf.data(), raw, nbytes)) return false;
+                if (!tt_peek_copy(row_buf.get(), raw, nbytes)) return DDERR_INVALIDPARAMS;
             }
             if (pal4) {
                 for (LONG x = r.left; x < r.right; x++)
                     wr_pal4(drow, x, keep ? ((rd_pal4(drow, x) & keep) | value) : value);
             } else if (keep) {
-                uint8_t *p = row_buf.data();
+                uint8_t *p = row_buf.get();
                 for (LONG x = r.left; x < r.right; x++, p += B) wr_px(p, B, (rd_px(p, B) & keep) | value);
             } else if (B == 1) {
-                memset(row_buf.data(), (int)(value & 0xFF), nbytes);
+                memset(row_buf.get(), (int)(value & 0xFF), nbytes);
             } else {
-                uint8_t *p = row_buf.data();
+                uint8_t *p = row_buf.get();
                 for (LONG x = r.left; x < r.right; x++, p += B) wr_px(p, B, value);
             }
-            if (!tt_poke_copy(raw, row_buf.data(), nbytes)) return false;
+            if (!tt_poke_copy(raw, row_buf.get(), nbytes)) return DDERR_INVALIDPARAMS;
         }
-        return true;
+        return DD_OK;
     }
     if (pal4) {
         for (LONG y = r.top; y < r.bottom; y++) {
@@ -3084,7 +3090,7 @@ bool fill(Surface *dst, const RECT &r, DWORD value, DWORD keep = 0)
             for (LONG x = r.left; x < r.right; x++)
                 wr_pal4(row, x, keep ? ((rd_pal4(row, x) & keep) | value) : value);
         }
-        return true;
+        return DD_OK;
     }
     const int B = fmt_bytes(dst->fmt);
     for (LONG y = r.top; y < r.bottom; y++) {
@@ -3093,7 +3099,7 @@ bool fill(Surface *dst, const RECT &r, DWORD value, DWORD keep = 0)
         if (B == 1) { memset(row, (int)(value & 0xFF), (size_t)(r.right - r.left)); continue; }
         for (LONG x = r.left; x < r.right; x++, row += B) wr_px(row, B, value);
     }
-    return true;
+    return DD_OK;
 }
 /* the rectangles a blit to s may touch (surface coordinates), from its clipper; false: no clipper */
 bool clip_list(Surface *s, std::vector<RECT> &out)
@@ -3162,11 +3168,11 @@ static HRESULT WINAPI __attribute__((noinline)) do_blt_complex(
         DWORD zmask = dst->desc.pf.dwGBitMask & fmt_value_mask(dst->fmt);
         if (!zmask) zmask = fmt_value_mask(dst->fmt);
         fillv = (fillv << __builtin_ctz(zmask)) & zmask;
-        for (const RECT &c : clips) { RECT r = rect_and(c, dr); if (!rect_empty(r) && !fill(dst, r, fillv, ~zmask & fmt_value_mask(dst->fmt))) return DDERR_INVALIDPARAMS; }
+        for (const RECT &c : clips) { RECT r = rect_and(c, dr); if (!rect_empty(r)) { HRESULT fr = fill(dst, r, fillv, ~zmask & fmt_value_mask(dst->fmt)); if (fr != DD_OK) return fr; } }
     } else if (is_fill) {
         if ((dst->fmt.kind == K_PAL8 || dst->fmt.kind == K_PAL4) && (flags & DDBLT_ROP) && fillv) fillv = fmt_value_mask(dst->fmt);
         fillv &= fmt_value_mask(dst->fmt);
-        for (const RECT &c : clips) { RECT r = rect_and(c, dr); if (!rect_empty(r) && !fill(dst, r, fillv)) return DDERR_INVALIDPARAMS; }
+        for (const RECT &c : clips) { RECT r = rect_and(c, dr); if (!rect_empty(r)) { HRESULT fr = fill(dst, r, fillv); if (fr != DD_OK) return fr; } }
     } else {
         if (!src) return DDERR_INVALIDPARAMS;
         RECT sr = psr ? *psr : full_rect(src);
@@ -3210,7 +3216,7 @@ static HRESULT WINAPI __attribute__((noinline)) do_blt_complex(
             }
             sbits = buf - (ptrdiff_t)sr.top * sp;
         }
-        for (const RECT &c : clips) { RECT r = rect_and(c, dr); if (!rect_empty(r) && !blit(dst, dr, src, sr, r, sk, dk, mx, my, sbits)) return DDERR_INVALIDPARAMS; }
+        for (const RECT &c : clips) { RECT r = rect_and(c, dr); if (!rect_empty(r)) { HRESULT br = blit(dst, dr, src, sr, r, sk, dk, mx, my, sbits); if (br != DD_OK) return br; } }
     }
     dst->uniq++;
     if (pj) *pj = primary_damage(dst, dr);
@@ -4346,9 +4352,8 @@ bool same_format(Surface *a, Surface *b)
 }
 /* the next smaller level's coordinates (Windows: a point and the rectangle's start halve, its end rounds up) */
 void halve(RECT &r, POINT &p) { p.x /= 2; p.y /= 2; r.left /= 2; r.top /= 2; r.right = (r.right + 1) / 2; r.bottom = (r.bottom + 1) / 2; }
-/* r of src to p in dst, same format, inside both (checked by the caller); compressed: whole 4x4 blocks.
- * Returns false on client-memory fault. */
-bool copy_rect(Surface *dst, POINT p, Surface *src, const RECT &r)
+/* r of src to p in dst, same format, inside both (checked by the caller); compressed: whole 4x4 blocks. */
+HRESULT copy_rect(Surface *dst, POINT p, Surface *src, const RECT &r)
 {
     LONG sx = r.left, sy = r.top, w = r.right - r.left, h = r.bottom - r.top, dx = p.x, dy = p.y;
     const bool any_client = src->st->client || dst->st->client;
@@ -4356,19 +4361,21 @@ bool copy_rect(Surface *dst, POINT p, Surface *src, const RECT &r)
         if (any_client) {
             size_t slo = (size_t)sx >> 1, shi = (size_t)(sx + w + 1) >> 1, sn = shi - slo;
             size_t dlo = (size_t)dx >> 1, dhi = (size_t)(dx + w + 1) >> 1, dn = dhi - dlo;
-            std::vector<uint8_t> sbuf(sn), dbuf(dn);
+            std::unique_ptr<uint8_t, decltype(&free)> sbuf((uint8_t *)malloc(sn ? sn : 1), free);
+            std::unique_ptr<uint8_t, decltype(&free)> dbuf((uint8_t *)malloc(dn ? dn : 1), free);
+            if (!sbuf || !dbuf) return DDERR_OUTOFMEMORY;
             for (LONG y = 0; y < h; y++) {
                 const uint8_t *sraw = src->st->bits + (size_t)(sy + y) * src->st->pitch + slo;
                 uint8_t *draw = dst->st->bits + (size_t)(dy + y) * dst->st->pitch + dlo;
-                if (!tt_peek_copy(sbuf.data(), sraw, sn)) return false;
-                if (!tt_peek_copy(dbuf.data(), draw, dn)) return false;
-                const uint8_t *srow = sbuf.data() - slo;
-                uint8_t *drow = dbuf.data() - dlo;
+                if (!tt_peek_copy(sbuf.get(), sraw, sn)) return DDERR_INVALIDPARAMS;
+                if (!tt_peek_copy(dbuf.get(), draw, dn)) return DDERR_INVALIDPARAMS;
+                const uint8_t *srow = sbuf.get() - slo;
+                uint8_t *drow = dbuf.get() - dlo;
                 for (LONG x = 0; x < w; x++) wr_pal4(drow, dx + x, rd_pal4(srow, sx + x));
-                if (!tt_poke_copy(draw, dbuf.data(), dn)) return false;
+                if (!tt_poke_copy(draw, dbuf.get(), dn)) return DDERR_INVALIDPARAMS;
             }
             dst->uniq++;
-            return true;
+            return DD_OK;
         }
         for (LONG y = 0; y < h; y++) {
             const uint8_t *srow = src->st->bits + (size_t)(sy + y) * src->st->pitch;
@@ -4376,28 +4383,29 @@ bool copy_rect(Surface *dst, POINT p, Surface *src, const RECT &r)
             for (LONG x = 0; x < w; x++) wr_pal4(drow, dx + x, rd_pal4(srow, sx + x));
         }
         dst->uniq++;
-        return true;
+        return DD_OK;
     }
     size_t bpx;
     if (src->fmt.kind == K_BLOCK) { bpx = src->fmt.bpp == 4 ? 8 : 16; sx /= 4; sy /= 4; dx /= 4; dy /= 4; w = (w + 3) / 4; h = (h + 3) / 4; }
     else bpx = (size_t)fmt_bytes(src->fmt);
     size_t nbytes = (size_t)w * bpx;
     if (any_client) {
-        std::vector<uint8_t> row_buf(nbytes);
+        std::unique_ptr<uint8_t, decltype(&free)> row_buf((uint8_t *)malloc(nbytes ? nbytes : 1), free);
+        if (!row_buf) return DDERR_OUTOFMEMORY;
         for (LONG y = 0; y < h; y++) {
             const uint8_t *sraw = src->st->bits + (size_t)(sy + y) * src->st->pitch + (size_t)sx * bpx;
             uint8_t *draw = dst->st->bits + (size_t)(dy + y) * dst->st->pitch + (size_t)dx * bpx;
-            if (!tt_peek_copy(row_buf.data(), sraw, nbytes)) return false;
-            if (!tt_poke_copy(draw, row_buf.data(), nbytes)) return false;
+            if (!tt_peek_copy(row_buf.get(), sraw, nbytes)) return DDERR_INVALIDPARAMS;
+            if (!tt_poke_copy(draw, row_buf.get(), nbytes)) return DDERR_INVALIDPARAMS;
         }
         dst->uniq++;
-        return true;
+        return DD_OK;
     }
     for (LONG y = 0; y < h; y++)
         memmove(dst->st->bits + (size_t)(dy + y) * dst->st->pitch + (size_t)dx * bpx, src->st->bits + (size_t)(sy + y) * src->st->pitch + (size_t)sx * bpx,
                 nbytes);
     dst->uniq++;
-    return true;
+    return DD_OK;
 }
 bool load_state_ok(Surface *a, HRESULT *hr)
 {
@@ -4432,7 +4440,7 @@ HRESULT device_load(Surface *dst, const POINT *dpt, Surface *src, const RECT *sr
         if (!load_state_ok(d, &hr) || !load_state_ok(s, &hr)) return hr;
         RECT c = { r.left, r.top, std::min(r.right, (LONG)s->desc.dwWidth), std::min(r.bottom, (LONG)s->desc.dwHeight) };
         c.right = std::min(c.right, c.left + (LONG)d->desc.dwWidth - p.x); c.bottom = std::min(c.bottom, c.top + (LONG)d->desc.dwHeight - p.y);
-        if (!rect_empty(c) && !copy_rect(d, p, s, c)) return DDERR_INVALIDPARAMS;
+        if (!rect_empty(c)) { HRESULT cr = copy_rect(d, p, s, c); if (cr != DD_OK) return cr; }
     }
     if (dst->pal && src->pal) copy_palette(dst, src);
     if (src->desc.dwFlags & DDSD_CKSRCBLT) { dst->desc.dwFlags |= DDSD_CKSRCBLT; dst->desc.ckSrcBlt = src->desc.ckSrcBlt; }
@@ -4451,7 +4459,7 @@ HRESULT texture_load(Surface *dst, Surface *src)
     if (!same_format(dst, src) || src->desc.dwWidth != dst->desc.dwWidth || src->desc.dwHeight != dst->desc.dwHeight) return DDERR_INVALIDPARAMS;
     for (Surface *d = dst, *s = src; d && s && d->desc.dwWidth == s->desc.dwWidth && d->desc.dwHeight == s->desc.dwHeight; d = mip_next(d), s = mip_next(s)) {
         if (!load_state_ok(d, &hr) || !load_state_ok(s, &hr)) return hr;
-        if (!copy_rect(d, POINT{ 0, 0 }, s, full_rect(s))) return DDERR_INVALIDPARAMS;
+        HRESULT cr = copy_rect(d, POINT{ 0, 0 }, s, full_rect(s)); if (cr != DD_OK) return cr;
     }
     if (dst->pal && src->pal) copy_palette(dst, src);
     if (src->desc.dwFlags & DDSD_CKSRCBLT) { dst->desc.dwFlags |= DDSD_CKSRCBLT; dst->desc.ckSrcBlt = src->desc.ckSrcBlt; }
@@ -4871,7 +4879,7 @@ public:
             vp = vp_;
         }
         RECT vp_rc = { (LONG)vp.dwX, (LONG)vp.dwY, (LONG)(vp.dwX + vp.dwWidth), (LONG)(vp.dwY + vp.dwHeight) };
-        constexpr DWORD kChunk = 256;
+        constexpr DWORD kChunk = 64;
         RECT chunk[kChunk];
         HRESULT hr = DD_OK;
         DWORD total = count ? count : 1u;
@@ -4907,7 +4915,8 @@ public:
                         for (DWORD i = 0; i < n; i++) {
                             RECT cl = rect_and(chunk[i], bound);
                             if (!rect_empty(cl)) {
-                                if (!fill(t, cl, px)) { hr = DDERR_INVALIDPARAMS; break; }
+                                HRESULT fr = fill(t, cl, px);
+                                if (fr != DD_OK) { hr = fr; break; }
                                 damage = rect_or(damage, cl);
                                 chunk_t = true;
                             }
@@ -4942,7 +4951,8 @@ public:
                         for (DWORD i = 0; i < n; i++) {
                             RECT cl = rect_and(chunk[i], bound);
                             if (!rect_empty(cl)) {
-                                if (!fill(zbuf, cl, val, keep)) { hr = DDERR_INVALIDPARAMS; break; }
+                                HRESULT fr = fill(zbuf, cl, val, keep);
+                                if (fr != DD_OK) { hr = fr; break; }
                                 chunk_z = true;
                             }
                         }

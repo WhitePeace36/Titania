@@ -636,7 +636,7 @@ void wic_convert(const wic_pf *s, const BYTE *src, size_t ss, const wic_pf *d, B
         }
         return;
     }
-    constexpr UINT STRIP = 256;   /* multiple of 8 pixels -> byte-aligned offsets for 1/2/4-bpp formats, zero heap alloc */
+    constexpr UINT STRIP = 128;   /* multiple of 8 pixels -> byte-aligned offsets for 1/2/4-bpp formats, < 4 KiB frame, zero heap alloc */
     px row[STRIP];
     bool gray8_lut = did == PFI_G8 && !(s->flags & PF_GRAY) && !(s->id == PFI_A8);
     for (UINT y = 0; y < h; y++) {

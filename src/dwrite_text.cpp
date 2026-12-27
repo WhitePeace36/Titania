@@ -1061,7 +1061,7 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
             memcpy(dy.p, use->dy.data(), (size_t)n * sizeof(int32_t));
         }
         if (!(use && use->positioned) || sideways) {   /* sideways: the vertical advance, plus GPOS' change of it */
-            constexpr UINT32 CHUNK = 256;
+            constexpr UINT32 CHUNK = 64;
             DWRITE_GLYPH_METRICS_ gm[CHUNK];
             for (UINT32 off = 0; off < n; off += CHUNK) {
                 UINT32 k = std::min(CHUNK, n - off);

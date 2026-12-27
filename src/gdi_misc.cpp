@@ -2,7 +2,11 @@
 #include "gdi_internal.h"
 #include "gamma.h"
 #include "util/code_ptr.h"
+#include "util/guest_probe.h"
 #include "util/guest_raise.h"
+#include "util/peek_len.h"
+#include <memory>
+#include <new>
 #include <unordered_map>
 
 /* ---- palette and brush odds and ends */
@@ -122,10 +126,14 @@ static WINAPI int tt_SetDIBitsToDevice(HDC hd, int x, int y, DWORD w, DWORD h, i
     dib_header info;
     if (bi && !dib_fetch(bi, usage, &info)) { tt_raise_av(false, bi); return 0; }
     if (bi) bi = info.bih();
+    /* Keep dib_info + gdi_bitmap off-stack so SetDIBitsToDevice stays well under 4 KiB on both arches */
+    struct DibWork { dib_info d; gdi_bitmap view; };
+    std::unique_ptr<DibWork> work(new (std::nothrow) DibWork());
+    if (!work) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+    dib_info &d = work->d;
     gdi_held_present present(hd);
     gdi_guard g;
     gdi_dc *dc = gdi_get_dc(hd);
-    dib_info d;
     bool bad_param = false;
     if (!dc) return 0;
     if (!bits || !dib_parse(bi, usage, dc, true, &d, &bad_param)) { if (bad_param) tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
@@ -198,9 +206,8 @@ static WINAPI int tt_SetDIBitsToDevice(HDC hd, int x, int y, DWORD w, DWORD h, i
     if ((uint64_t)lines * (unsigned)d.stride > UINT32_MAX) return 0;
     double top_y = (double)start + (double)lines - (double)sy - (double)h;
     if (!bottom_up && top_y >= lines) return (int)lines;   /* the source rectangle is above the lines passed */
-    dib_info part = d;
-    part.h = bottom_up ? (int)lines : -(int)std::min(lines, height);
-    gdi_bitmap view; dib_to_view(part, bits, &view);
+    d.h = bottom_up ? (int)lines : -(int)std::min(lines, height);
+    gdi_bitmap &view = work->view; dib_to_view(d, bits, &view);
     src_info si = dib_source(dc, &view);
     if (w > 0x7FFFFFFF || h > 0x7FFFFFFF) { view.top = nullptr; return (int)lines; }
     /* SetDIBitsToDevice transforms only destination (x,y); (w,h) are device pixels without mirroring. */
@@ -490,18 +497,69 @@ static int start_doc(HDC h, const WCHAR *name, const WCHAR *output)
     p->job = j;
     return tt_print_job_id(j);
 }
+static bool snap_doc_wstr(const WCHAR *s, std::u16string &out, bool &has, bool &oom)
+{
+    has = false;
+    if (!s) return true;
+    size_t len = 0;
+    if (!tt_peek_len(s, &len)) return false;
+    if (!tt_probe_try_resize_str(out, len)) { oom = true; return false; }
+    if (len && !tt_peek_copy(&out[0], s, len * sizeof(WCHAR))) return false;
+    has = true;
+    return true;
+}
+static bool snap_doc_astr(const char *s, std::u16string &out, bool &has, bool &oom)
+{
+    has = false;
+    if (!s) return true;
+    size_t len = 0;
+    if (!tt_peek_len(s, &len)) return false;
+    std::string a;
+    if (!tt_probe_try_resize_str(a, len)) { oom = true; return false; }
+    if (len && !tt_peek_copy(&a[0], s, len)) return false;
+    if (len > (size_t)INT_MAX) { oom = true; return false; }
+    int wlen = len ? tt_acp_to_utf16(a.data(), (int)len, nullptr, 0) : 0;
+    if (wlen < 0) return false;
+    if (!tt_probe_try_resize_str(out, (size_t)wlen)) { oom = true; return false; }
+    if (wlen) tt_acp_to_utf16(a.data(), (int)len, (WCHAR *)&out[0], wlen);
+    has = true;
+    return true;
+}
 static WINAPI int tt_StartDocW(HDC h, const void *d)
 {
-    const DOCINFOW_ *di = (const DOCINFOW_ *)d;
-    if (!di) { gdi_guard g; if (print_dc(h)) tt_set_last_error(ERROR_INVALID_PARAMETER); return SP_ERROR_; }
-    return start_doc(h, di->lpszDocName, di->lpszOutput);
+    DOCINFOW_ di{};
+    if (!d || !tt_peek_copy(&di, d, sizeof di)) {
+        gdi_guard g;
+        if (print_dc(h)) tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return SP_ERROR_;
+    }
+    std::u16string name, out;
+    bool has_name = false, has_out = false, oom = false;
+    if (!snap_doc_wstr(di.lpszDocName, name, has_name, oom) ||
+        !snap_doc_wstr(di.lpszOutput, out, has_out, oom)) {
+        gdi_guard g;
+        if (print_dc(h)) tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
+        return oom ? SP_OUTOFMEMORY_ : SP_ERROR_;
+    }
+    return start_doc(h, has_name ? (const WCHAR *)name.c_str() : nullptr, has_out ? (const WCHAR *)out.c_str() : nullptr);
 }
 static WINAPI int tt_StartDocA(HDC h, const void *d)
 {
-    const DOCINFOA_ *di = (const DOCINFOA_ *)d;
-    if (!di) { gdi_guard g; if (print_dc(h)) tt_set_last_error(ERROR_INVALID_PARAMETER); return SP_ERROR_; }
-    tt::A16 name(di->lpszDocName), out(di->lpszOutput);
-    return start_doc(h, di->lpszDocName ? name.c_str() : nullptr, di->lpszOutput ? out.c_str() : nullptr);
+    DOCINFOA_ di{};
+    if (!d || !tt_peek_copy(&di, d, sizeof di)) {
+        gdi_guard g;
+        if (print_dc(h)) tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return SP_ERROR_;
+    }
+    std::u16string name, out;
+    bool has_name = false, has_out = false, oom = false;
+    if (!snap_doc_astr(di.lpszDocName, name, has_name, oom) ||
+        !snap_doc_astr(di.lpszOutput, out, has_out, oom)) {
+        gdi_guard g;
+        if (print_dc(h)) tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
+        return oom ? SP_OUTOFMEMORY_ : SP_ERROR_;
+    }
+    return start_doc(h, has_name ? (const WCHAR *)name.c_str() : nullptr, has_out ? (const WCHAR *)out.c_str() : nullptr);
 }
 static __attribute__((noinline, cold)) void print_test_sleep_ms(int ms)
 {
