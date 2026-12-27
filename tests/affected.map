@@ -17219,3 +17219,8 @@ src/user32_ext.cpp                   ^test_s126_w1_1440\b
 src/shlwapi_str.cpp                  ^test_s126_w1_1440\b
 src/user32_window.cpp                ^test_s126_w1_1440\b
 tests/test_s126_w1_1440.c            ^test_s126_w1_1440\b
+# Sweep 126 W3 (S126-OPEN-6/9) + Push-158-unlocked siblings (p2_web_script_classes, msi_db)
+src/p2_web_script_classes.cpp        ^test_s126_w3_post158_1440\b
+src/user32_display.cpp               ^test_s126_w3_post158_1440\b
+src/msi_db.cpp                       ^test_s126_w3_post158_1440\b
+tests/test_s126_w3_post158_1440.c    ^test_s126_w3_post158_1440\b

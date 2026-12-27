@@ -2567,7 +2567,11 @@ static int metric_for_dpi(int i, int v96, UINT dpi)
     }
     return v96;                                       /* screen sizes, borders/edges, counts, flags: no DPI */
 }
-static WINAPI int tt_GetSystemMetricsForDpi(int i, UINT d) { return metric_for_dpi(i, tt_GetSystemMetrics(i), d); }
+static WINAPI int tt_GetSystemMetricsForDpi(int i, UINT d)
+{
+    if (d == 0 || (int)d < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    return metric_for_dpi(i, tt_GetSystemMetrics(i), d);
+}
 /* SystemParametersInfo structures that start with cbSize. Windows accepts exactly these sizes, else FALSE and
  * ERROR_INVALID_PARAMETER with nothing written (Wine's sysparams tests, run on Windows: NONCLIENTMETRICS with and
  * without iPaddedBorderWidth, and +-1 of the old size fail). uiParam is not checked except for AUDIODESCRIPTION.

@@ -129,39 +129,32 @@ bool ieq(const ustr &a, const ustr &b)
 bool probe_wstr(const WCHAR *s, ustr &out, size_t max_chars)
 {
     (void)max_chars;
-    out.clear();
+    ustr().swap(out);
     if (!s) return false;
-    size_t len = 0, bytes = 0;
-    if (!tt_peek_len(s, &len) || !tt::checked_mul(len, sizeof(WCHAR), &bytes)) return false;
+    size_t len = 0, bytes = 0, alloc_bytes = 0;
+    if (!tt_peek_len(s, &len) || len > out.max_size() ||
+        !tt::checked_mul(len, sizeof(WCHAR), &bytes) ||
+        !tt::checked_add(bytes, sizeof(char16_t) + (size_t)64u, &alloc_bytes))
+        return false;
     if (!len) return true;
-    tt::TryBuf tb;
-    uint8_t chunk[2048];
-    size_t done = 0;
-    while (done < bytes) {
-        size_t take = std::min(sizeof(chunk), bytes - done);
-        if (!tt_peek_copy(chunk, (const uint8_t *)s + done, take) || !tb.append(chunk, take)) return false;
-        done += take;
-    }
-    out.assign((const char16_t *)tb.data(), len);
+    if (!tt::try_alloc_probe(alloc_bytes)) return false;
+    out.resize(len);
+    if (!tt_peek_copy(&out[0], s, bytes)) { ustr().swap(out); return false; }
     return true;
 }
 bool probe_astr(const char *s, std::string &out, size_t max_chars)
 {
     (void)max_chars;
-    out.clear();
+    std::string().swap(out);
     if (!s) return false;
-    size_t len = 0;
-    if (!tt_peek_len(s, &len)) return false;
+    size_t len = 0, alloc_bytes = 0;
+    if (!tt_peek_len(s, &len) || len > out.max_size() ||
+        !tt::checked_add(len, (size_t)65u, &alloc_bytes))
+        return false;
     if (!len) return true;
-    tt::TryBuf tb;
-    uint8_t chunk[2048];
-    size_t done = 0;
-    while (done < len) {
-        size_t take = std::min(sizeof(chunk), len - done);
-        if (!tt_peek_copy(chunk, (const uint8_t *)s + done, take) || !tb.append(chunk, take)) return false;
-        done += take;
-    }
-    out.assign(tb.data(), len);
+    if (!tt::try_alloc_probe(alloc_bytes)) return false;
+    out.resize(len);
+    if (!tt_peek_copy(&out[0], s, len)) { std::string().swap(out); return false; }
     return true;
 }
 UINT copy_out_w(const ustr &s, WCHAR *buf, DWORD *len)
@@ -1237,17 +1230,22 @@ Table *Database::table(const ustr &name)
             if (d.size() % alt == 0) { rs = alt; ref = 2; for (size_t c = 0; c < w.size(); c++) if (is_string(t->cols[c].type) && !is_binary(t->cols[c].type)) w[c] = 2; }
         }
         size_t nrows = rs ? d.size() / rs : 0;
-        size_t row_vec_bytes = 0, fields_bytes = 0, per_row = 0, est_total = 0;
-        if (!tt::checked_mul(nrows, sizeof(std::shared_ptr<Row>), &row_vec_bytes) ||
+        size_t fields_bytes = 0, per_row = 0, est_total = 0;
+        if (nrows > t->rows.max_size() ||
             !tt::checked_mul(t->cols.size(), sizeof(Field), &fields_bytes) ||
             !tt::checked_add(sizeof(std::shared_ptr<Row>) + sizeof(Row) + (size_t)64u, fields_bytes, &per_row) ||
             !tt::checked_mul(nrows, per_row, &est_total))
             return nullptr;
-        if (row_vec_bytes) {
-            if (!tt::try_alloc_probe(row_vec_bytes)) return nullptr;
+        if (est_total) {
+            if (!tt::try_alloc_probe(est_total)) return nullptr;
             t->rows.reserve(nrows);
         }
-        for (size_t r = 0; r < nrows; r++) { auto row = try_shared<Row>(); if (!row) return nullptr; row->v.resize(t->cols.size()); t->rows.push_back(row); }
+        for (size_t r = 0; r < nrows; r++) {
+            auto row = try_shared<Row>();
+            if (!row || (fields_bytes && !tt::try_alloc_probe(fields_bytes))) return nullptr;
+            row->v.resize(t->cols.size());
+            t->rows.push_back(std::move(row));
+        }
         size_t base = 0;
         for (size_t c = 0; c < t->cols.size(); c++) {
             int type = t->cols[c].type;

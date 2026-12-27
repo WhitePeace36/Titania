@@ -13516,14 +13516,25 @@ constexpr size_t SCRIPT_APPLY_MAX = (size_t)1 << 20;  /* arguments of one call: 
 /* room for a text of n characters; false: Out of memory */
 static bool script_str_room(std::u16string *s, double n)
 {
-    if (n > (double)SCRIPT_STR_MAX) return false;
+    if (!(n <= (double)SCRIPT_STR_MAX)) return false;
     if (n < 65536 || n <= (double)s->capacity()) return true;
-    /* Asked before reserve() takes the same: a std::u16string has no way to say that there is no memory, the program would end.
-     * volatile: GCC leaves out a malloc whose result is only freed, and takes it for successful. */
-    void *volatile p = malloc(std::max((size_t)n, 2 * s->capacity()) * sizeof(char16_t) + 64);
-    if (!p) return false;
-    free(p);
-    s->reserve((size_t)n);
+    size_t need = (size_t)n;
+    if (need > s->max_size()) return false;
+    size_t cap = s->capacity();
+    size_t cap_lim = std::min(SCRIPT_STR_MAX, s->max_size());
+    size_t want = (cap <= cap_lim - cap) ? std::max(need, cap * 2) : cap_lim;
+    size_t bytes = 0, probe = 0;
+    if (!tt::checked_mul(want, sizeof(char16_t), &bytes) ||
+        !tt::checked_add(bytes, (size_t)64, &probe) ||
+        !tt::try_alloc_probe(probe)) {
+        if (want == need ||
+            !tt::checked_mul(need, sizeof(char16_t), &bytes) ||
+            !tt::checked_add(bytes, (size_t)64, &probe) ||
+            !tt::try_alloc_probe(probe))
+            return false;
+        want = need;
+    }
+    s->reserve(want);
     return true;
 }
 /* *s += more, with room for `later` characters behind it; false: Out of memory */
@@ -28875,7 +28886,7 @@ public:
     HRESULT WINAPI AddNamedItem(const WCHAR *pstrName, DWORD dwFlags) override
     {
         std::u16string nm;
-        if (!safe_read_wstr(pstrName, &nm, false) || nm.empty()) return E_INVALIDARG;
+        if (!safe_read_wstr(pstrName, &nm, false)) return E_INVALIDARG;
         SelfPinS<ActiveScriptEngineObj> self_pin(this);
         tt::CallRefs refs;
         ComBox<IActiveScriptSite_> site_ref;
@@ -28887,6 +28898,7 @@ public:
         site_ref = rt_->site;
         pthread_mutex_unlock(&rt_->mu);
         if (!site_ref) return E_UNEXPECTED_;
+        if (nm.empty()) return S_OK; /* Win11 26100 S126-RP-06: L"" returns S_OK on JScript & VBScript without polluting named_items */
         auto *site_holder = new (std::nothrow) ComBox<IActiveScriptSite_>(std::move(site_ref));
         if (!site_holder) return E_OUTOFMEMORY;
         refs.hold(site_holder, [](void *x) { delete static_cast<ComBox<IActiveScriptSite_> *>(x); });
@@ -37231,25 +37243,32 @@ public:
     {
         if (ulChars > 0) {
             if (!pData) return E_INVALIDARG;
+            std::string chunk;
             size_t probe = 0;
-            if (!tt::checked_add((size_t)ulChars, 65u, &probe)) return E_OUTOFMEMORY;
-            void *volatile pr = malloc(probe);
-            if (!pr) return E_OUTOFMEMORY;
-            free(pr);
-            std::string chunk((size_t)ulChars, '\0');
+            if ((size_t)ulChars > chunk.max_size() ||
+                !tt::checked_add((size_t)ulChars, 65u, &probe) ||
+                !tt::try_alloc_probe(probe))
+                return E_OUTOFMEMORY;
+            chunk.resize((size_t)ulChars);
             if (!tt_peek_copy(chunk.data(), pData, ulChars)) return E_INVALIDARG;
             pthread_mutex_lock(&mu_);
             size_t new_sz = 0;
-            if (!tt::checked_add(data_.size(), chunk.size(), &new_sz) ||
-                !tt::checked_add(new_sz, 65u, &probe)) {
+            if (!tt::checked_add(data_.size(), chunk.size(), &new_sz) || new_sz > data_.max_size()) {
                 pthread_mutex_unlock(&mu_);
                 return E_OUTOFMEMORY;
             }
             if (new_sz > data_.capacity()) {
-                void *volatile pr2 = malloc(probe);
-                if (!pr2) { pthread_mutex_unlock(&mu_); return E_OUTOFMEMORY; }
-                free(pr2);
-                data_.reserve(new_sz);
+                size_t cap = data_.capacity();
+                size_t want = (cap && cap <= data_.max_size() - cap) ? std::max(new_sz, cap * 2) : new_sz;
+                size_t probe2 = 0;
+                if (!tt::checked_add(want, 65u, &probe2) || !tt::try_alloc_probe(probe2)) {
+                    if (want == new_sz || !tt::checked_add(new_sz, 65u, &probe2) || !tt::try_alloc_probe(probe2)) {
+                        pthread_mutex_unlock(&mu_);
+                        return E_OUTOFMEMORY;
+                    }
+                    want = new_sz;
+                }
+                data_.reserve(want);
             }
             data_.append(chunk);
             pthread_mutex_unlock(&mu_);
