@@ -16798,3 +16798,8 @@ src/gdiplus_path.cpp               ^(test_sib_partial_gdip_1440|gdiplus|gdipluse
 src/gdiplus_draw.cpp               ^(test_sib_partial_gdip_1440|gdiplus|gdiplusext)\b
 src/gdiplus_text.cpp               ^(test_sib_partial_gdip_1440|gdiplus|gdiplusext)\b
 tests/test_sib_partial_gdip_1440.c ^test_sib_partial_gdip_1440\b
+# Golden reds P0/P1 (peek_len NULL out, NtLockFile/NtUnlockFile handle-before-probe, msvcrt_printf store_limit)
+src/util/peek_len.h                ^test_golden_reds_p0_1440\b
+src/file_lock.cpp                  ^test_golden_reds_p0_1440\b
+src/msvcrt_printf.cpp              ^test_golden_reds_p0_1440\b
+tests/test_golden_reds_p0_1440.c   ^test_golden_reds_p0_1440\b

@@ -176,21 +176,31 @@ static void test_printf_bounds(void)
     r = p_sprintf_p(buf, sizeof buf, "%101$d", 1);
     CHECK(r == -1 && *p_errno() == EINVAL, "_sprintf_p 101 positional r=%d errno=%d", r, *p_errno());
 
+    /* No artificial MAX_OUT cap (0cfae4378): bounded snprintf uses O(n) storage and returns full C99/Win11 count */
+    ULONGLONG t0 = GetTickCount64();
     *p_errno() = 0;
     r = p_snprintf(buf, 16, "%2000000000d", 1);
-    CHECK(r == -1 && *p_errno() == ENOMEM, "snprintf huge width r=%d errno=%d", r, *p_errno());
+    CHECK(r == 2000000000 && *p_errno() == 0 && memcmp(buf, "               ", 15) == 0 && buf[15] == 0,
+          "snprintf huge width r=%d errno=%d", r, *p_errno());
 
     *p_errno() = 0;
     r = p_snprintf(buf, 16, "%.2000000000d", 1);
-    CHECK(r == -1 && *p_errno() == ENOMEM, "snprintf huge int prec r=%d errno=%d", r, *p_errno());
+    CHECK(r == 2000000000 && *p_errno() == 0 && memcmp(buf, "000000000000000", 15) == 0 && buf[15] == 0,
+          "snprintf huge int prec r=%d errno=%d", r, *p_errno());
 
     *p_errno() = 0;
     r = p_snprintf(buf, 16, "%.2000000000f", 1.0);
-    CHECK(r == -1 && *p_errno() == ENOMEM, "snprintf huge float prec r=%d errno=%d", r, *p_errno());
+    CHECK(r == 2000000002 && *p_errno() == 0 && memcmp(buf, "1.0000000000000", 15) == 0 && buf[15] == 0,
+          "snprintf huge float prec r=%d errno=%d", r, *p_errno());
 
     *p_errno() = 0;
     r = p_snprintf(NULL, 0, "%.*d", 64 << 20, -1);
-    CHECK(r == -1 && *p_errno() == ENOMEM, "snprintf boundary prefix+prec r=%d errno=%d", r, *p_errno());
+    CHECK(r == (64 << 20) + 1 && *p_errno() == 0, "snprintf boundary prefix+prec r=%d errno=%d", r, *p_errno());
+
+    *p_errno() = 0;
+    r = p_snprintf(NULL, 0, "%*d%d", 2147483647, 1, 2);
+    CHECK(r == -1 && *p_errno() == ENOMEM, "snprintf INT_MAX overflow r=%d errno=%d", r, *p_errno());
+    CHECK(GetTickCount64() - t0 < 1000, "snprintf huge widths must be O(n) memory and fast");
 
     /* Normal snprintf(NULL, 0, ...) count query and %.2000000000s on short string still work */
     r = p_snprintf(NULL, 0, "%d %s", 42, "ok");

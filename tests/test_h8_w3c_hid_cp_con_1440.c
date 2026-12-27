@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
+#include <setjmp.h>
 
 static int g_checks = 0;
 static int g_fails = 0;
@@ -567,15 +568,37 @@ static void test_h8p12_scrolldc_yup(void)
     DeleteDC(dc);
 }
 
+static jmp_buf g_eto_av_jb;
+static volatile int g_eto_av_armed = 0;
+static volatile DWORD g_eto_av_code = 0;
+static LONG CALLBACK eto_av_veh(EXCEPTION_POINTERS *e)
+{
+    if (!g_eto_av_armed || e->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION)
+        return EXCEPTION_CONTINUE_SEARCH;
+    g_eto_av_armed = 0;
+    g_eto_av_code = e->ExceptionRecord->ExceptionCode;
+    longjmp(g_eto_av_jb, 1);
+}
+
 static void test_h8p20_exttextouta(void)
 {
     HDC dc = CreateCompatibleDC(NULL);
     HBITMAP bmp = CreateCompatibleBitmap(dc, 64, 32);
     HGDIOBJ old = SelectObject(dc, bmp);
 
-    /* > 16 MiB must fail cleanly without abort */
-    CHECK(!ExtTextOutA(dc, 0, 0, 0, NULL, "A", 16u * 1024u * 1024u + 1u, NULL),
-          "ExtTextOutA >16MiB must fail");
+    /* Win11 26100 (RUN3-ANSWERS.md:11,22, 2b1296e4b): unreadable span raises 0xC0000005; > INT_MAX returns FALSE */
+    PVOID vh = AddVectoredExceptionHandler(1, eto_av_veh);
+    g_eto_av_code = 0;
+    if (setjmp(g_eto_av_jb) == 0) {
+        g_eto_av_armed = 1;
+        (void)ExtTextOutA(dc, 0, 0, 0, NULL, "A", 16u * 1024u * 1024u + 1u, NULL);
+        g_eto_av_armed = 0;
+    }
+    if (vh) RemoveVectoredExceptionHandler(vh);
+    CHECK(g_eto_av_code == EXCEPTION_ACCESS_VIOLATION,
+          "ExtTextOutA unreadable 16MiB+1 span must raise 0xC0000005 (got 0x%08lx)", (unsigned long)g_eto_av_code);
+    CHECK(!ExtTextOutA(dc, 0, 0, 0, NULL, "A", 0x80000000u, NULL),
+          "ExtTextOutA >INT_MAX must fail");
     /* Empty / NULL string */
     CHECK(ExtTextOutA(dc, 0, 0, 0, NULL, NULL, 0, NULL), "ExtTextOutA NULL,0");
     /* Multibyte UTF-8 / ACP + ETO_PDY dx pairs */

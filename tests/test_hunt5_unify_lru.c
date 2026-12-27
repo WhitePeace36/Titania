@@ -412,7 +412,7 @@ static void test_user32_rim_lru(void)
     typedef BOOL (WINAPI *PFN_GetExtPtrProp)(HANDLE, void *);
     typedef BOOL (WINAPI *PFN_InitHid)(const T_GENERIC_HID_INFO *, HANDLE *);
     typedef BOOL (WINAPI *PFN_SetFeat)(HANDLE, const void *, DWORD);
-    typedef LONG (WINAPI *PFN_RIMOpen)(void *, HANDLE, void *, DWORD, DWORD, void *, void *, HANDLE *);
+    typedef LONG (WINAPI *PFN_RIMOpen)(DWORD, const void *, DWORD, DWORD, HANDLE, void *, void *, DWORD, DWORD, HANDLE *);
     typedef LONG (WINAPI *PFN_RIMClose)(HANDLE);
     typedef LONG (WINAPI *PFN_RIMIoCtl)(HANDLE, HANDLE, DWORD, void *, DWORD, void *, DWORD, DWORD *, DWORD);
     PFN_RIMSetExtProp pSetProp = (PFN_RIMSetExtProp)(void *)GetProcAddress(u32, "RIMSetExtendedDeviceProperty");
@@ -425,30 +425,29 @@ static void test_user32_rim_lru(void)
     CHECK(pSetProp && pGetProp && pInitHid && pSetFeat && pRimOpen && pRimClose && pRimIoCtl, "user32 RIM exports");
     if (!pSetProp || !pGetProp) return;
 
-    /* A. g_ext_dev_props LRU (cap = 256) */
+    /* A. g_ext_dev_props grows dynamically without artificial 256-entry eviction (52a079b8b) */
     HANDLE dev1 = (HANDLE)(uintptr_t)1;
     for (DWORD id = 1; id <= 256; id++) {
         T_EXT_PTR_PROP p = { id, 0xA0000000u | id };
         CHECK(pSetProp(dev1, &p, sizeof(p)) == 0, "RIMSetExtProp %lu", (unsigned long)id);
     }
-    /* Touch ID 1 via getter -> MRU; ID 2 is now LRU */
     T_EXT_PTR_PROP g = { 1u, 0u };
     CHECK(pGetProp(dev1, &g) && g.dwValue == 0xA0000001u, "GetExtPtrProp touch 1");
     T_EXT_PTR_PROP p257 = { 257u, 0xA0000101u };
     CHECK(pSetProp(dev1, &p257, sizeof(p257)) == 0, "RIMSetExtProp 257");
 
     g.dwPropertyId = 1u; g.dwValue = 0u;
-    CHECK(pGetProp(dev1, &g) && g.dwValue == 0xA0000001u, "RIM ext prop LRU kept hot id=1 (got=%#lx)", (unsigned long)g.dwValue);
+    CHECK(pGetProp(dev1, &g) && g.dwValue == 0xA0000001u, "RIM ext prop kept id=1 (got=%#lx)", (unsigned long)g.dwValue);
     g.dwPropertyId = 2u; g.dwValue = 0xDEADBEEFu;
-    CHECK(pGetProp(dev1, &g) && g.dwValue == 0u, "RIM ext prop LRU evicted cold id=2 (got=%#lx)", (unsigned long)g.dwValue);
+    CHECK(pGetProp(dev1, &g) && g.dwValue == 0xA0000002u, "RIM ext prop preserved id=2 without eviction (got=%#lx)", (unsigned long)g.dwValue);
     g.dwPropertyId = 257u; g.dwValue = 0u;
-    CHECK(pGetProp(dev1, &g) && g.dwValue == 0xA0000101u, "RIM ext prop LRU kept new id=257");
+    CHECK(pGetProp(dev1, &g) && g.dwValue == 0xA0000101u, "RIM ext prop kept new id=257");
 
-    /* B. InjDeviceObj::feature_reports LRU (cap = 64) */
+    /* B. InjDeviceObj::feature_reports grows dynamically without artificial 64-entry eviction (52a079b8b) */
     if (pInitHid && pSetFeat && pRimOpen && pRimClose && pRimIoCtl) {
         HANDLE hRim = NULL;
         HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
-        if (pRimOpen(NULL, ev, NULL, 0x04u, 0, NULL, NULL, &hRim) == 0 && hRim) {
+        if (pRimOpen(0x04u, NULL, 0, 0, ev, NULL, NULL, 0, 0, &hRim) == 0 && hRim) {
             T_GENERIC_HID_INFO hi = { 0xFF00u, 1u, 0x1234u, 0x5678u, 0x0100u, 0, 0 };
             HANDLE hHid = NULL;
             if (pInitHid(&hi, &hHid) && hHid) {
@@ -456,7 +455,6 @@ static void test_user32_rim_lru(void)
                     BYTE rep[4] = { rid, 0x11, 0x22, rid };
                     CHECK(pSetFeat(hHid, rep, sizeof(rep)), "SetFeatureReportResponse %u", rid);
                 }
-                /* Touch report ID 1 -> MRU; report ID 2 is now LRU */
                 BYTE out[8] = { 1, 0 };
                 DWORD ret = 0;
                 CHECK(pRimIoCtl(hRim, hHid, 0x000B0192u, NULL, 0, out, sizeof(out), &ret, 0) == 0 && ret == 4 && out[3] == 1,
@@ -466,13 +464,13 @@ static void test_user32_rim_lru(void)
 
                 memset(out, 0, sizeof(out)); out[0] = 1; ret = 0;
                 CHECK(pRimIoCtl(hRim, hHid, 0x000B0192u, NULL, 0, out, sizeof(out), &ret, 0) == 0 && out[3] == 1,
-                      "feature_reports LRU kept hot rid=1");
+                      "feature_reports kept rid=1");
                 memset(out, 0, sizeof(out)); out[0] = 2; ret = 0;
-                CHECK(pRimIoCtl(hRim, hHid, 0x000B0192u, NULL, 0, out, sizeof(out), &ret, 0) != 0,
-                      "feature_reports LRU evicted cold rid=2");
+                CHECK(pRimIoCtl(hRim, hHid, 0x000B0192u, NULL, 0, out, sizeof(out), &ret, 0) == 0 && ret == 4 && out[3] == 2,
+                      "feature_reports preserved rid=2 without eviction");
                 memset(out, 0, sizeof(out)); out[0] = 65; ret = 0;
                 CHECK(pRimIoCtl(hRim, hHid, 0x000B0192u, NULL, 0, out, sizeof(out), &ret, 0) == 0 && out[3] == 65,
-                      "feature_reports LRU kept new rid=65");
+                      "feature_reports kept new rid=65");
                 CloseHandle(hHid);
             }
             pRimClose(hRim);

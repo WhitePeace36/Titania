@@ -260,18 +260,18 @@ static void test_h16f11_nt_lock_probe(void)
     off.QuadPart = 0;
     len.QuadPart = 16;
 
-    /* Invalid handle + bad pointers MUST return STATUS_ACCESS_VIOLATION (0xC0000005), NOT STATUS_INVALID_HANDLE */
-    CHECK(pLock(bad_h, NULL, NULL, NULL, (IOSB_ *)ro, &off, &len, 0, TRUE, TRUE) == (NTSTATUS_)0xC0000005,
+    /* Win11 26100 (sweep127_win26100_x64.tsv / realgame_arc_probe_496): handle is validated BEFORE pointer probes */
+    CHECK(pLock(bad_h, NULL, NULL, NULL, (IOSB_ *)ro, &off, &len, 0, TRUE, TRUE) == (NTSTATUS_)0xC0000008,
           "H16F-11: NtLockFile bad_h + ro io");
-    CHECK(pLock(bad_h, NULL, NULL, NULL, &io, (LARGE_INTEGER *)(uintptr_t)0x10, &len, 0, TRUE, TRUE) == (NTSTATUS_)0xC0000005,
+    CHECK(pLock(bad_h, NULL, NULL, NULL, &io, (LARGE_INTEGER *)(uintptr_t)0x10, &len, 0, TRUE, TRUE) == (NTSTATUS_)0xC0000008,
           "H16F-11: NtLockFile bad_h + bad off");
-    CHECK(pLock(bad_h, NULL, NULL, NULL, &io, &off, (LARGE_INTEGER *)(uintptr_t)0x10, 0, TRUE, TRUE) == (NTSTATUS_)0xC0000005,
+    CHECK(pLock(bad_h, NULL, NULL, NULL, &io, &off, (LARGE_INTEGER *)(uintptr_t)0x10, 0, TRUE, TRUE) == (NTSTATUS_)0xC0000008,
           "H16F-11: NtLockFile bad_h + bad len");
-    CHECK(pUnlock(bad_h, (IOSB_ *)ro, &off, &len, 0) == (NTSTATUS_)0xC0000005,
+    CHECK(pUnlock(bad_h, (IOSB_ *)ro, &off, &len, 0) == (NTSTATUS_)0xC0000008,
           "H16F-11: NtUnlockFile bad_h + ro io");
-    CHECK(pUnlock(bad_h, &io, (LARGE_INTEGER *)(uintptr_t)0x10, &len, 0) == (NTSTATUS_)0xC0000005,
+    CHECK(pUnlock(bad_h, &io, (LARGE_INTEGER *)(uintptr_t)0x10, &len, 0) == (NTSTATUS_)0xC0000008,
           "H16F-11: NtUnlockFile bad_h + bad off");
-    CHECK(pUnlock(bad_h, &io, &off, (LARGE_INTEGER *)(uintptr_t)0x10, 0) == (NTSTATUS_)0xC0000005,
+    CHECK(pUnlock(bad_h, &io, &off, (LARGE_INTEGER *)(uintptr_t)0x10, 0) == (NTSTATUS_)0xC0000008,
           "H16F-11: NtUnlockFile bad_h + bad len");
 
     /* Valid pointers + invalid handle still returns STATUS_INVALID_HANDLE */
@@ -280,7 +280,7 @@ static void test_h16f11_nt_lock_probe(void)
     CHECK(pUnlock(bad_h, &io, &off, &len, 0) == (NTSTATUS_)0xC0000008,
           "H16F-11: NtUnlockFile bad_h + valid ptrs");
 
-    /* Valid file handle lock/unlock sanity */
+    /* Valid file handle + bad pointers MUST return STATUS_ACCESS_VIOLATION (0xC0000005), then lock/unlock sanity */
     char dir[MAX_PATH], path[MAX_PATH];
     GetTempPathA(MAX_PATH, dir);
     GetTempFileNameA(dir, "h16", 0, path);
@@ -288,6 +288,18 @@ static void test_h16f11_nt_lock_probe(void)
                            NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     CHECK(f != INVALID_HANDLE_VALUE, "H16F-11: CreateFileA");
     if (f != INVALID_HANDLE_VALUE) {
+        CHECK(pLock(f, NULL, NULL, NULL, (IOSB_ *)ro, &off, &len, 0, TRUE, TRUE) == (NTSTATUS_)0xC0000005,
+              "H16F-11: NtLockFile valid_h + ro io");
+        CHECK(pLock(f, NULL, NULL, NULL, &io, (LARGE_INTEGER *)(uintptr_t)0x10, &len, 0, TRUE, TRUE) == (NTSTATUS_)0xC0000005,
+              "H16F-11: NtLockFile valid_h + bad off");
+        CHECK(pLock(f, NULL, NULL, NULL, &io, &off, (LARGE_INTEGER *)(uintptr_t)0x10, 0, TRUE, TRUE) == (NTSTATUS_)0xC0000005,
+              "H16F-11: NtLockFile valid_h + bad len");
+        CHECK(pUnlock(f, (IOSB_ *)ro, &off, &len, 0) == (NTSTATUS_)0xC0000005,
+              "H16F-11: NtUnlockFile valid_h + ro io");
+        CHECK(pUnlock(f, &io, (LARGE_INTEGER *)(uintptr_t)0x10, &len, 0) == (NTSTATUS_)0xC0000005,
+              "H16F-11: NtUnlockFile valid_h + bad off");
+        CHECK(pUnlock(f, &io, &off, (LARGE_INTEGER *)(uintptr_t)0x10, 0) == (NTSTATUS_)0xC0000005,
+              "H16F-11: NtUnlockFile valid_h + bad len");
         CHECK(pLock(f, NULL, NULL, NULL, &io, &off, &len, 0, TRUE, TRUE) == 0, "H16F-11: NtLockFile ok");
         CHECK(pUnlock(f, &io, &off, &len, 0) == 0 && io.Status == 0, "H16F-11: NtUnlockFile ok");
         CloseHandle(f);

@@ -1396,12 +1396,12 @@ static NTSTATUS nt_lock_handle(HANDLE h)
 static WINAPI NTSTATUS tt_NtLockFile(HANDLE h, HANDLE ev, void *apc, void *ctx, IO_STATUS_BLOCK_ *io, const LARGE_INTEGER_ *off,
                                      const LARGE_INTEGER_ *len, ULONG key, BOOLEAN fail_now, BOOLEAN excl)
 {
+    if (NTSTATUS st = nt_lock_handle(h)) return st;
     NTSTATUS pst = 0;
     int64_t off_val = 0, len_val = 0;
     if (!tt_probe_write_iosb(io, &pst)) return pst;
     if (!tt_probe_read_i64((const LONGLONG *)off, &off_val, &pst)) return pst;
     if (!tt_probe_read_i64((const LONGLONG *)len, &len_val, &pst)) return pst;
-    if (NTSTATUS st = nt_lock_handle(h)) return st;
     if (apc) { tt::Ref f = tt::handle(h, TT_OBJ_FILE); if (f && __atomic_load_n(&f->port, __ATOMIC_ACQUIRE)) return (NTSTATUS)0xC000000D; }   /* an APC and a port: STATUS_INVALID_PARAMETER */
     tt::Ref ev_ref;
     if (ev) {
@@ -1422,12 +1422,12 @@ static WINAPI NTSTATUS tt_NtLockFile(HANDLE h, HANDLE ev, void *apc, void *ctx, 
 }
 static WINAPI NTSTATUS tt_NtUnlockFile(HANDLE h, IO_STATUS_BLOCK_ *io, const LARGE_INTEGER_ *off, const LARGE_INTEGER_ *len, ULONG key)
 {
+    if (NTSTATUS st = nt_lock_handle(h)) return st;
     NTSTATUS pst = 0;
     int64_t off_val = 0, len_val = 0;
     if (!tt_probe_write_iosb(io, &pst)) return pst;
     if (!tt_probe_read_i64((const LONGLONG *)off, &off_val, &pst)) return pst;
     if (!tt_probe_read_i64((const LONGLONG *)len, &len_val, &pst)) return pst;
-    if (NTSTATUS st = nt_lock_handle(h)) return st;
     DWORD saved = tt_get_last_error();
     BOOL ok = unlock_range(h, (uint64_t)off_val, (uint64_t)len_val, key);
     NTSTATUS st = ok ? 0 : lock_status(tt_get_last_error(), (NTSTATUS)0xC0000054);

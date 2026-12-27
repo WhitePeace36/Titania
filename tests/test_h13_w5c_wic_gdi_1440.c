@@ -250,16 +250,17 @@ static void test_wic_h13u12(void)
     CHECKHR(hr, S_OK);
     if (!fac) return;
 
-    /* 12a: uncapped stream_bytes -> must fail with E_OUTOFMEMORY at cap (512 MiB x64 / 256 MiB i386) */
-    const uint64_t expected_cap = (sizeof(void *) == 8) ? (512ULL << 20) : (256ULL << 20);
-    HugeStream huge = { { &g_hs_vtbl }, 1, 0, expected_cap + (8ULL << 20), 0, NULL, 0, 0 };
+    /* 12a: no artificial stream cap (587e2dec0); invalid all-zero stream returns WINCODEC_ERR_UNKNOWNIMAGEFORMAT */
+    const uint64_t invalid_len = 4ULL << 20;
+    HugeStream huge = { { &g_hs_vtbl }, 1, 0, invalid_len, 0, NULL, 0, 0 };
     IWICBitmapDecoder *dec = NULL;
     CHECKHR(IWICImagingFactory_CreateDecoder(fac, &GUID_ContainerFormatPng, NULL, &dec), S_OK);
     if (dec) {
         hr = IWICBitmapDecoder_Initialize(dec, &huge.iface, WICDecodeMetadataCacheOnLoad);
-        CHECKHR(hr, E_OUTOFMEMORY);
-        CHECK(huge.total_read > 0);
-        CHECK(huge.total_read <= expected_cap + 65536ULL);
+        CHECKHR(hr, (HRESULT)0x88982f07 /* WINCODEC_ERR_UNKNOWNIMAGEFORMAT */);
+        CHECK(huge.total_read == invalid_len);
+        IWICBitmapFrameDecode *bad_f = NULL;
+        CHECK(FAILED(IWICBitmapDecoder_GetFrame(dec, 0, &bad_f)) && !bad_f);
         IWICBitmapDecoder_Release(dec);
     }
     CHECK(huge.refs == 1);

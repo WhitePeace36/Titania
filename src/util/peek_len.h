@@ -21,7 +21,7 @@ template <class C> static inline bool tt_peek_len(const C *s, size_t *len)
         }
         C c;
         if (!tt_peek_char(s + n, &c)) return false;
-        if (!c) { *len = n; return true; }
+        if (!c) { if (len) *len = n; return true; }
         n++;
     }
 }

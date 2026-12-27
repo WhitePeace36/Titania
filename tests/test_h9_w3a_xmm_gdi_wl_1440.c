@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
+#include <setjmp.h>
 
 static int g_fails;
 #define CHECK(cond, fmt, ...) do { \
@@ -21,6 +22,18 @@ static int g_fails;
         g_fails++; \
     } \
 } while (0)
+
+static jmp_buf g_h9_av_jb;
+static volatile int g_h9_av_armed = 0;
+static volatile DWORD g_h9_av_code = 0;
+static LONG CALLBACK h9_av_veh(EXCEPTION_POINTERS *e)
+{
+    if (!g_h9_av_armed || e->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION)
+        return EXCEPTION_CONTINUE_SEARCH;
+    g_h9_av_armed = 0;
+    g_h9_av_code = e->ExceptionRecord->ExceptionCode;
+    longjmp(g_h9_av_jb, 1);
+}
 
 static HBITMAP make_dib32(HDC dc, int w, int h, DWORD **out_bits)
 {
@@ -238,11 +251,31 @@ static void test_h9g12_text_region(void)
     LONG tw3 = TabbedTextOutW(dc, 59, 0, L"\t", 1, 1, &tab40, 100);
     CHECK(LOWORD(tw3) == 1, "TabbedTextOutW neg-origin (59->60, step 40) expected width 1, got %u", (unsigned)LOWORD(tw3));
 
-    /* Huge n in GetTabbedTextExtentW / DrawTextW / DrawTextA must fail cleanly */
-    CHECK(GetTabbedTextExtentW(dc, L"a", 0x02000000, 0, NULL) == 0, "GetTabbedTextExtentW huge n should fail");
+    /* Win11 26100 (RUN3-ANSWERS.md:24,46, 2b1296e4b): unreadable 0x02000000 spans raise 0xC0000005 */
     RECT drc = { 0, 0, 100, 100 };
-    CHECK(DrawTextW(dc, L"a", 0x02000000, &drc, DT_CALCRECT) == 0, "DrawTextW huge n should fail");
-    CHECK(DrawTextA(dc, "a", 0x02000000, &drc, DT_CALCRECT) == 0, "DrawTextA huge n should fail");
+    PVOID vh = AddVectoredExceptionHandler(1, h9_av_veh);
+    g_h9_av_code = 0;
+    if (setjmp(g_h9_av_jb) == 0) {
+        g_h9_av_armed = 1;
+        (void)GetTabbedTextExtentW(dc, L"a", 0x02000000, 0, NULL);
+        g_h9_av_armed = 0;
+    }
+    CHECK(g_h9_av_code == EXCEPTION_ACCESS_VIOLATION, "GetTabbedTextExtentW unreadable span must raise 0xC0000005");
+    g_h9_av_code = 0;
+    if (setjmp(g_h9_av_jb) == 0) {
+        g_h9_av_armed = 1;
+        (void)DrawTextW(dc, L"a", 0x02000000, &drc, DT_CALCRECT);
+        g_h9_av_armed = 0;
+    }
+    CHECK(g_h9_av_code == EXCEPTION_ACCESS_VIOLATION, "DrawTextW unreadable span must raise 0xC0000005");
+    g_h9_av_code = 0;
+    if (setjmp(g_h9_av_jb) == 0) {
+        g_h9_av_armed = 1;
+        (void)DrawTextA(dc, "a", 0x02000000, &drc, DT_CALCRECT);
+        g_h9_av_armed = 0;
+    }
+    CHECK(g_h9_av_code == EXCEPTION_ACCESS_VIOLATION, "DrawTextA unreadable span must raise 0xC0000005");
+    if (vh) RemoveVectoredExceptionHandler(vh);
 
     /* 4. ExtCreateRegion huge nCount and valid multi-rect region */
     struct { RGNDATAHEADER hdr; RECT rc[2]; } rd;

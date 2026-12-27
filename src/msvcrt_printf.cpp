@@ -195,7 +195,7 @@ template <class C> struct out_buf {
     C *heap = nullptr;
     size_t len = 0;
     size_t cap = INLINE_CAP;
-    bool count_only = false;
+    size_t store_limit = SIZE_MAX;   /* cap stored buffer at caller's output bound while counting full len */
     bool fault = false;   /* O_SAFE_PTRS: an unreadable string or unwritable %n pointer (STATUS_ACCESS_VIOLATION) */
     bool encoding_err = false;
     bool oom = false;
@@ -222,6 +222,7 @@ template <class C> struct out_buf {
             if (ncap > SIZE_MAX / (2u * sizeof(C)) || ncap > MAX_FMT_INT / 2u) { ncap = need; break; }
             ncap *= 2u;
         }
+        if (ncap > store_limit) ncap = store_limit;
         C *p = heap ? (C *)realloc(heap, ncap * sizeof(C)) : (C *)malloc(ncap * sizeof(C));
         if (!p && ncap > need) {
             ncap = need;
@@ -236,33 +237,43 @@ template <class C> struct out_buf {
     bool ensure(size_t add)
     {
         if (!can_add(add)) return false;
-        if (count_only) return true;
-        size_t need = len + add;
+        if (len >= store_limit) return true;
+        size_t keep = store_limit - len;
+        if (keep > add) keep = add;
+        size_t need = len + keep;
         return __builtin_expect(need <= cap, 1) ? true : grow(need);
     }
     void put(C c, size_t n = 1)
     {
         if (!n || !ensure(n)) return;
-        if (!count_only) {
+        if (len < store_limit) {
+            size_t keep = store_limit - len;
+            if (keep > n) keep = n;
             C *dst = buf_ptr() + len;
-            if constexpr (sizeof(C) == 1) memset(dst, (unsigned char)c, n);
-            else for (size_t i = 0; i < n; i++) dst[i] = c;
+            if constexpr (sizeof(C) == 1) memset(dst, (unsigned char)c, keep);
+            else for (size_t i = 0; i < keep; i++) dst[i] = c;
         }
         len += n;
     }
     void append(const C *p, size_t n)
     {
         if (!n || !ensure(n)) return;
-        if (!count_only) memcpy(buf_ptr() + len, p, n * sizeof(C));
+        if (len < store_limit) {
+            size_t keep = store_limit - len;
+            if (keep > n) keep = n;
+            memcpy(buf_ptr() + len, p, keep * sizeof(C));
+        }
         len += n;
     }
     void put_ascii(const char *a, size_t n)
     {
         if (!n || !ensure(n)) return;
-        if (!count_only) {
+        if (len < store_limit) {
+            size_t keep = store_limit - len;
+            if (keep > n) keep = n;
             C *dst = buf_ptr() + len;
-            if constexpr (sizeof(C) == 1) memcpy(dst, a, n);
-            else for (size_t i = 0; i < n; i++) dst[i] = (C)(unsigned char)a[i];
+            if constexpr (sizeof(C) == 1) memcpy(dst, a, keep);
+            else for (size_t i = 0; i < keep; i++) dst[i] = (C)(unsigned char)a[i];
         }
         len += n;
     }
@@ -1007,22 +1018,22 @@ static CDECL int tt___stdio_common_vfwprintf_s(uint64_t opt, void *f, const WCHA
 static CDECL int tt___stdio_common_vfprintf_p(uint64_t opt, void *f, const char *fmt, void *loc, void *args) { return tt___stdio_common_vfprintf(opt | O_POSITIONAL, f, fmt, loc, args); }
 static CDECL int tt___stdio_common_vfwprintf_p(uint64_t opt, void *f, const WCHAR *fmt, void *loc, void *args) { return tt___stdio_common_vfwprintf(opt | O_POSITIONAL, f, fmt, loc, args); }
 static CDECL int tt___stdio_common_vsprintf(uint64_t opt, char *buf, size_t n, const char *fmt, void *loc, void *args)
-{ out_buf<char> s; s.count_only = (!buf || !n); return run(s, fmt, args, opt, loc) ? bounded(buf, n, s, opt) : -1; }
+{ out_buf<char> s; s.store_limit = buf ? n : 0; return run(s, fmt, args, opt, loc) ? bounded(buf, n, s, opt) : -1; }
 static CDECL int tt___stdio_common_vswprintf(uint64_t opt, WCHAR *buf, size_t n, const WCHAR *fmt, void *loc, void *args)
-{ out_buf<WCHAR> s; s.count_only = (!buf || !n); return run(s, fmt, args, opt, loc) ? bounded(buf, n, s, opt) : -1; }
+{ out_buf<WCHAR> s; s.store_limit = buf ? n : 0; return run(s, fmt, args, opt, loc) ? bounded(buf, n, s, opt) : -1; }
 /* the UCRT's _s and _p functions: a bad conversion (not a NULL format) empties the buffer (Windows 26100, oracle
  * p13.crt.fmt.bad_spec / pct_n) */
 template <class C> static int failed_s(C *buf, size_t n, const C *fmt) { if (fmt && buf && n) buf[0] = 0; return -1; }
 static CDECL int tt___stdio_common_vsprintf_s(uint64_t opt, char *buf, size_t n, const char *fmt, void *loc, void *args)
-{ out_buf<char> s; s.count_only = (!buf || !n); return run(s, fmt, args, opt, loc) ? secure(buf, n, s) : failed_s(buf, n, fmt); }
+{ out_buf<char> s; s.store_limit = buf ? n : 0; return run(s, fmt, args, opt, loc) ? secure(buf, n, s) : failed_s(buf, n, fmt); }
 static CDECL int tt___stdio_common_vswprintf_s(uint64_t opt, WCHAR *buf, size_t n, const WCHAR *fmt, void *loc, void *args)
-{ out_buf<WCHAR> s; s.count_only = (!buf || !n); return run(s, fmt, args, opt, loc) ? secure(buf, n, s) : failed_s(buf, n, fmt); }
+{ out_buf<WCHAR> s; s.store_limit = buf ? n : 0; return run(s, fmt, args, opt, loc) ? secure(buf, n, s) : failed_s(buf, n, fmt); }
 /* NULL buffer, size 0 and count 0: nothing to do, 0 (the UCRT checks it before the buffer) */
 static CDECL int tt___stdio_common_vsnprintf_s(uint64_t opt, char *buf, size_t n, size_t count, const char *fmt, void *loc, void *args)
 {
     if (fmt && !buf && !n && !count) return 0;
     out_buf<char> s;
-    s.count_only = (!buf || !n);
+    s.store_limit = buf ? (count < n ? count + 1 : n) : 0;
     bool ok = run(s, fmt, args, opt, loc);
     return fmt ? secure_count(buf, n, count, ok ? &s : nullptr, opt) : -1;
 }
@@ -1030,14 +1041,14 @@ static CDECL int tt___stdio_common_vsnwprintf_s(uint64_t opt, WCHAR *buf, size_t
 {
     if (fmt && !buf && !n && !count) return 0;
     out_buf<WCHAR> s;
-    s.count_only = (!buf || !n);
+    s.store_limit = buf ? (count < n ? count + 1 : n) : 0;
     bool ok = run(s, fmt, args, opt, loc);
     return fmt ? secure_count(buf, n, count, ok ? &s : nullptr, opt) : -1;
 }
 static CDECL int tt___stdio_common_vsprintf_p(uint64_t opt, char *buf, size_t n, const char *fmt, void *loc, void *args)
-{ out_buf<char> s; s.count_only = (!buf || !n); return run(s, fmt, args, opt | O_POSITIONAL, loc) ? secure(buf, n, s) : failed_s(buf, n, fmt); }
+{ out_buf<char> s; s.store_limit = buf ? n : 0; return run(s, fmt, args, opt | O_POSITIONAL, loc) ? secure(buf, n, s) : failed_s(buf, n, fmt); }
 static CDECL int tt___stdio_common_vswprintf_p(uint64_t opt, WCHAR *buf, size_t n, const WCHAR *fmt, void *loc, void *args)
-{ out_buf<WCHAR> s; s.count_only = (!buf || !n); return run(s, fmt, args, opt | O_POSITIONAL, loc) ? secure(buf, n, s) : failed_s(buf, n, fmt); }
+{ out_buf<WCHAR> s; s.store_limit = buf ? n : 0; return run(s, fmt, args, opt | O_POSITIONAL, loc) ? secure(buf, n, s) : failed_s(buf, n, fmt); }
 static CDECL int tt__set_printf_count_output(int v) { return __atomic_exchange_n(&count_output, v ? 1 : 0, __ATOMIC_RELAXED); }
 static CDECL int tt__get_printf_count_output(void) { return __atomic_load_n(&count_output, __ATOMIC_RELAXED); }
 
@@ -1050,7 +1061,7 @@ int tt_dbg_vsnprintf(char *buf, size_t size, const char *fmt, const void *args)
     size_t fl;
     if (fmt && !tt_safe_strnlen(fmt, 1, (size_t)-1, &fl)) return -3;
     out_buf<char> o;
-    o.count_only = (!size);
+    o.store_limit = buf ? size : 0;
     if (!format(o, fmt, (const uint8_t *)args, O_LEGACY_WIDE | O_LEGACY_MSVCRT | O_MSVCRT_DLL | O_THREE_DIGIT_EXP | O_SAFE_PTRS, nullptr)) return o.fault ? -3 : -2;
     size_t n = o.size();
     if (n > size) { if (size) memcpy(buf, o.data(), size); return -1; }
@@ -1062,7 +1073,7 @@ int tt_dbg_vsnprintf(char *buf, size_t size, const char *fmt, const void *args)
 #define VA_BEGIN(last) tt_va_list ap_; tt_va_start(ap_, last); void *args = (void *)ap_
 #define VA_END() tt_va_end(ap_)
 static uint64_t M() { return msvcrt_options(); }
-template <class C> static int m_count(const C *fmt, void *loc, void *args, uint64_t extra) { out_buf<C> s; s.count_only = true; return run(s, fmt, args, M() | extra, loc) ? (int)s.size() : -1; }
+template <class C> static int m_count(const C *fmt, void *loc, void *args, uint64_t extra) { out_buf<C> s; s.store_limit = 0; return run(s, fmt, args, M() | extra, loc) ? (int)s.size() : -1; }
 template <class C> static int m_file(void *f, const C *fmt, void *loc, void *args, uint64_t extra)
 { if (!f) { tt_crt_invalid_parameter(); set_errno(EINVAL_); return -1; } out_buf<C> s; return run(s, fmt, args, M() | extra, loc) ? to_file(f, s) : -1; }
 template <class C> static int m_cons(const C *fmt, void *loc, void *args, uint64_t extra) { out_buf<C> s; return run(s, fmt, args, M() | extra, loc) ? to_console(s) : -1; }
@@ -1079,18 +1090,18 @@ template <class C> static int m_unbounded(C *buf, const C *fmt, void *loc, void 
 template <class C> static int m_counted(C *buf, size_t n, const C *fmt, void *loc, void *args, uint64_t mode)
 {
     out_buf<C> s;
-    s.count_only = (!buf || !n);
+    s.store_limit = buf ? n : 0;
     if (!run(s, fmt, args, M(), loc)) { if (buf && n) buf[0] = 0; return -1; }
     int r = bounded(buf, n, s, mode);
     if ((mode & O_LEGACY_VSPRINTF_NULL) && buf && (sizeof(C) == 2 ? s.size() >= n : s.size() > n)) set_errno(ERANGE_);
     return r;
 }
 template <class C> static int m_secure(C *buf, size_t n, const C *fmt, void *loc, void *args, uint64_t extra)
-{ out_buf<C> s; s.count_only = (!buf || !n); return run(s, fmt, args, M() | extra, loc) ? secure(buf, n, s) : failed_s(buf, n, fmt); }
+{ out_buf<C> s; s.store_limit = buf ? n : 0; return run(s, fmt, args, M() | extra, loc) ? secure(buf, n, s) : failed_s(buf, n, fmt); }
 template <class C> static int m_secure_count(C *buf, size_t n, size_t count, const C *fmt, void *loc, void *args)
 {
     out_buf<C> s;
-    s.count_only = (!buf || !n);
+    s.store_limit = buf ? (count < n ? count + 1 : n) : 0;
     bool ok = run(s, fmt, args, M() | O_MSVCRT_S, loc);
     return fmt ? secure_count(buf, n, count, ok ? &s : nullptr, M()) : -1;
 }
@@ -1098,7 +1109,7 @@ template <class C> static int m_secure_count(C *buf, size_t n, size_t count, con
 template <class C> static int m_c(C *buf, size_t n, const C *fmt, void *loc, void *args)
 {
     out_buf<C> s;
-    s.count_only = (!buf || !n);
+    s.store_limit = buf ? n : 0;
     if (!run(s, fmt, args, M(), loc)) return -1;
     if (!buf || !n) { if (!buf && n) { tt_crt_invalid_parameter(); set_errno(EINVAL_); return -1; } return (int)s.size(); }
     size_t k = s.size() < n ? s.size() : n - 1;
