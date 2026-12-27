@@ -16,6 +16,7 @@
 #include "util/peek_len.h"
 #include "util/code_ptr.h"
 #include "util/locked_copy.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "util/win_path.h"
 #include "util/file_save.h"
@@ -5411,9 +5412,11 @@ static HANDLE WINAPI progman_dde_callback(UINT wType, UINT wFmt, HANDLE hConv, H
         auto dgd = (dgd_t)tt_builtin_lookup("user32", "DdeGetData");
         if (!dgd || !hData) return (HANDLE)(uintptr_t)0;
         DWORD len = dgd(hData, nullptr, 0, 0);
-        if (len == 0 || len > 65536) return (HANDLE)(uintptr_t)0;
-        std::string buf(len, '\0');
+        if (len == 0) return (HANDLE)(uintptr_t)0;
+        std::string buf;
+        if (!tt::try_str_reset_resize(buf, len)) return (HANDLE)(uintptr_t)0;
         DWORD got = dgd(hData, (BYTE *)buf.data(), len, 0);
+        if (got > buf.size()) got = (DWORD)buf.size();
         buf.resize(got);
         while (!buf.empty() && buf.back() == '\0') buf.pop_back();
         return (HANDLE)(uintptr_t)(progman_parse_and_exec(buf) ? 0x8000u /* DDE_FACK */ : 0u /* DDE_FNOTPROCESSED */);

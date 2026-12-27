@@ -17589,3 +17589,16 @@ src/wintab32.cpp                     ^test_h21_s4s6_tail_1440\b
 src/ui_satellites.cpp                ^test_h21_s4s6_tail_1440\b
 src/rasapi32.cpp                     ^test_h21_s4s6_tail_1440\b
 tests/test_h21_s4s6_tail_1440.c      ^test_h21_s4s6_tail_1440\b
+src/shell32_pidl.cpp                 ^test_h21_s3_p2_ui_1440\b
+src/combobox.cpp                     ^test_h21_s3_p2_ui_1440\b
+src/wgi.cpp                          ^test_h21_s3_p2_ui_1440\b
+src/clipboard.cpp                    ^test_h21_s3_p2_ui_1440\b
+src/user32_misc.cpp                  ^test_h21_s3_p2_ui_1440\b
+src/user32_xproc.cpp                 ^test_h21_s3_p2_ui_1440\b
+src/shell_ext.cpp                    ^test_h21_s3_p2_ui_1440\b
+src/shlwapi_misc.cpp                 ^test_h21_s3_p2_ui_1440\b
+src/shlwapi_ext.cpp                  ^test_h21_s3_p2_ui_1440\b
+src/shell32_ui.cpp                   ^test_h21_s3_p2_ui_1440\b
+src/security_access.cpp              ^test_h21_s3_p2_ui_1440\b
+src/xinput.cpp                       ^test_h21_s3_p2_ui_1440\b
+tests/test_h21_s3_p2_ui_1440.c       ^test_h21_s3_p2_ui_1440\b

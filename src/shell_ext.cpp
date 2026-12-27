@@ -1272,7 +1272,16 @@ static WINAPI UINT tt_DragQueryFileW(HANDLE drop, UINT i, LPWSTR buf, UINT n)
     if (i >= c) return 0;
     if (!buf || !n) return (UINT)f.size();
     UINT k = (UINT)f.size() < n - 1 ? (UINT)f.size() : n - 1;
-    memcpy(buf, f.data(), k * 2); buf[k] = 0;
+    size_t wbytes = 0;
+    if (!tt::checked_mul((size_t)k + 1u, sizeof(WCHAR), &wbytes) || !tt_mem_writable(buf, wbytes)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return 0;
+    }
+    WCHAR nul = 0;
+    if ((k && !tt_poke_copy(buf, f.data(), (size_t)k * sizeof(WCHAR))) || !tt_poke_copy(buf + k, &nul, sizeof(WCHAR))) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return 0;
+    }
     return k;
 }
 static WINAPI UINT tt_DragQueryFileA(HANDLE drop, UINT i, LPSTR buf, UINT n)
@@ -1285,7 +1294,15 @@ static WINAPI UINT tt_DragQueryFileA(HANDLE drop, UINT i, LPSTR buf, UINT n)
     UINT len = (UINT)strlen(a.c_str());
     if (!buf || !n) return len;
     UINT k = len < n - 1 ? len : n - 1;
-    memcpy(buf, a.c_str(), k); buf[k] = 0;
+    if (!tt_mem_writable(buf, (size_t)k + 1u)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return 0;
+    }
+    char nul = 0;
+    if ((k && !tt_poke_copy(buf, a.c_str(), k)) || !tt_poke_copy(buf + k, &nul, 1)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return 0;
+    }
     return k;
 }
 /* the drop point in the window's client coordinates; FALSE when it was in the non-client area */
@@ -1294,8 +1311,9 @@ static WINAPI BOOL tt_DragQueryPoint(HANDLE drop, POINT *pt)
     BOOL nc = TRUE;
     POINT p = { 0, 0 };
     if (!drop) return FALSE;
+    if (pt && !tt_mem_writable(pt, sizeof(*pt))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     drop_files(drop, 0, nullptr, &p, &nc);
-    if (pt) *pt = p;
+    if (pt && !tt_poke_copy(pt, &p, sizeof(p))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return !nc;
 }
 /* DragAcceptFiles: WS_EX_ACCEPTFILES, which makes the window a target for files dropped from other programs */
@@ -1711,23 +1729,31 @@ static bool shcn_watch_matches(const shcn_watch &w, const std::vector<uint8_t> &
 }
 static WINAPI ULONG tt_SHChangeNotifyRegister(HWND h, int src, LONG ev, UINT msg, int n, const void *entries)
 {
-    if (!h || !tt_window_get(h) || !msg || n < 0 || n > 4096) return 0;
-    if (n > 0 && (!entries || !tt_mem_readable(entries, (size_t)n * sizeof(SHChangeNotifyEntry_)))) return 0;
+    if (!h || !tt_window_get(h) || !msg || n < 0) return 0;
+    size_t in_bytes = 0, vec_bytes = 0;
+    if (n > 0) {
+        if (!entries || !tt::checked_mul((size_t)n, sizeof(SHChangeNotifyEntry_), &in_bytes) ||
+            !tt_mem_readable(entries, in_bytes)) return 0;
+        if (!tt::checked_mul((size_t)n, sizeof(shcn_watch), &vec_bytes) || !tt::try_alloc_probe(vec_bytes)) return 0;
+    }
     shcn_reg reg;
     reg.hwnd = h;
     reg.sources = src;
     reg.events = ev;
     reg.msg = msg;
+    if (n > 0) reg.entries.reserve((size_t)n);
     const SHChangeNotifyEntry_ *arr = (const SHChangeNotifyEntry_ *)entries;
     for (int i = 0; i < n; i++) {
+        SHChangeNotifyEntry_ ent{};
+        if (!tt_peek_copy(&ent, &arr[i], sizeof(ent))) return 0;
         shcn_watch w;
-        w.recursive = arr[i].fRecursive != 0;
-        if (!arr[i].pidl) {
+        w.recursive = ent.fRecursive != 0;
+        if (!ent.pidl) {
             w.wildcard = true;
             w.malformed = false;
         } else {
             w.wildcard = false;
-            w.pidl = tt_shell::pidl_copy(arr[i].pidl);
+            w.pidl = tt_shell::pidl_copy(ent.pidl);
             w.malformed = w.pidl.empty();
             auto path = tt_pidl_to_path(w.pidl.data());
             w.path = shcn_norm_path(path.data(), path.size());

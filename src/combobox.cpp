@@ -25,6 +25,7 @@
 #include "user.h"
 #include "controls_ref.h"
 #include "nls.h"
+#include "util/guest_copy.h"
 #include "util/sent_text.h"
 #include "util/unwind_undo.h"
 #include <wctype.h>
@@ -687,11 +688,17 @@ LRESULT create(HWND h, const CREATESTRUCT_ *cs_in)
 
 BOOL get_info(Combo *c, COMBOBOXINFO_ *ci)
 {
-    if (!ci || ci->cbSize != sizeof *ci) return FALSE;
-    ci->rcItem = field_rect(c);
-    ci->rcButton = button_rect(c);
-    ci->stateButton = !drops(c) ? 0x8000 /* STATE_SYSTEM_INVISIBLE */ : c->pressed ? 0x8 /* STATE_SYSTEM_PRESSED */ : 0;
-    ci->hwndCombo = c->hwnd; ci->hwndItem = c->edit ? c->edit : c->hwnd; ci->hwndList = c->list;
+    if (!ci) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    DWORD cb = 0;
+    if (!tt_peek_u32(&ci->cbSize, &cb)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (cb != sizeof *ci) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    COMBOBOXINFO_ out = {};
+    out.cbSize = sizeof out;
+    out.rcItem = field_rect(c);
+    out.rcButton = button_rect(c);
+    out.stateButton = !drops(c) ? 0x8000 /* STATE_SYSTEM_INVISIBLE */ : c->pressed ? 0x8 /* STATE_SYSTEM_PRESSED */ : 0;
+    out.hwndCombo = c->hwnd; out.hwndItem = c->edit ? c->edit : c->hwnd; out.hwndList = c->list;
+    if (!tt_mem_writable(ci, sizeof out) || !tt_poke_copy(ci, &out, sizeof out)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }
 LRESULT combo_msg(Combo *c, UINT m, WPARAM wp, LPARAM lp, bool *handled)
@@ -1053,7 +1060,8 @@ static WINAPI BOOL tt_GetComboBoxInfo(HWND h, void *info)
     tt_window *w = tt_window_get(h);
     if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     tt::CtlRef<Combo> c = find_combo(h);
-    if (c ? !get_info(c.get(), (COMBOBOXINFO_ *)info) : !SendMessageW_(h, 0x0164 /* CB_GETCOMBOBOXINFO */, 0, (LPARAM)info)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (c) return get_info(c.get(), (COMBOBOXINFO_ *)info);
+    if (!SendMessageW_(h, 0x0164 /* CB_GETCOMBOBOXINFO */, 0, (LPARAM)info)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     return TRUE;
 }
 

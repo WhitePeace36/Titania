@@ -353,8 +353,11 @@ static void test_user32_win32u_safety(void)
             }
             CloseClipboard();
             SetLastError(0);
-            CHECK(GetPriorityClipboardFormat(&fmt, 0x7FFFFFFF) == -1 && GetLastError() == ERROR_INVALID_PARAMETER,
-                  "GetPriorityClipboardFormat non-empty huge n");
+            CHECK(GetPriorityClipboardFormat(&fmt, 0x7FFFFFFF) == -1 && GetLastError() == ERROR_NOACCESS,
+                  "GetPriorityClipboardFormat non-empty short stack buf");
+            SetLastError(0);
+            CHECK(GetPriorityClipboardFormat(&fmt, -1) == -1 && GetLastError() == 0,
+                  "GetPriorityClipboardFormat non-empty negative n");
             SetLastError(0);
             CHECK(GetPriorityClipboardFormat((UINT *)bad, 4) == -1 && GetLastError() == ERROR_NOACCESS,
                   "GetPriorityClipboardFormat non-empty unmapped ptr");

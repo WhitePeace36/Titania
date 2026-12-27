@@ -3182,10 +3182,11 @@ static WINAPI int tt_GetPriorityClipboardFormat(UINT *list, int n)
     }
     if (fmts.empty()) return 0;
     if (!list || n <= 0) return -1;
-    if (n > 65536) { tt_set_last_error(ERROR_INVALID_PARAMETER); return -1; }
-    if (!tt_mem_readable(list, (size_t)n * sizeof(UINT))) { tt_set_last_error(ERROR_NOACCESS); return -1; }
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)n, sizeof(UINT), &bytes) || !tt_mem_readable(list, bytes)) { tt_set_last_error(ERROR_NOACCESS); return -1; }
     for (int i = 0; i < n; i++) {
-        UINT f = list[i];
+        UINT f = 0;
+        if (!tt_peek_u32(&list[i], &f)) { tt_set_last_error(ERROR_NOACCESS); return -1; }
         for (UINT cur : fmts) if (cur == f) return (int)f;
     }
     return -1;
@@ -3471,11 +3472,12 @@ static WINAPI LONG tt_TitaniaClipTest(int op, void *p)
         read_fd = fd[0];
         tt_user_on_clip_send((const char *)p, fd[1]);
     } else if (op == 4) {
-        char b[4096];
+        char *b = (char *)malloc(4096);
+        if (!b) return -3;
         for (LONG n = 0;;) {
-            if (tt_poll_fd_eintr(read_fd, POLLIN, (int)(intptr_t)p) <= 0) return -1;
-            ssize_t k = tt_read_some_fd(read_fd, b, sizeof b);
-            if (k <= 0) return n;
+            if (tt_poll_fd_eintr(read_fd, POLLIN, (int)(intptr_t)p) <= 0) { free(b); return -1; }
+            ssize_t k = tt_read_some_fd(read_fd, b, 4096);
+            if (k <= 0) { free(b); return n; }
             n += (LONG)k;
         }
     } else if (op == 10) {
@@ -3532,18 +3534,20 @@ static WINAPI LONG tt_TitaniaClipTest(int op, void *p)
             if ((flags & 2u /* MOCK_ONE_SHOT */) && call_num > 1) return false;
             if (flags & 4u /* MOCK_LARGE_5M */) {
                 if (cap && len > cap) return false;
-                char chunk[4096];
-                memset(chunk, 'A', sizeof chunk);
+                char *chunk = (char *)malloc(4096);
+                if (!chunk) return false;
+                memset(chunk, 'A', 4096);
                 uint32_t done = 0;
                 while (done < len) {
-                    uint32_t step = (len - done) < sizeof chunk ? (len - done) : (uint32_t)sizeof chunk;
+                    uint32_t step = (len - done) < 4096u ? (len - done) : 4096u;
                     if (done == 0) chunk[0] = 'B';
                     if (done + step == len) chunk[step - 1] = 'Z';
-                    if (!out.append(chunk, step)) return false;
+                    if (!out.append(chunk, step)) { free(chunk); return false; }
                     if (done == 0) chunk[0] = 'A';
                     if (done + step == len) chunk[step - 1] = 'A';
                     done += step;
                 }
+                free(chunk);
                 return true;
             }
             if (cap && data.size() > cap) return false;
@@ -3565,7 +3569,7 @@ static WINAPI LONG tt_TitaniaClipTest(int op, void *p)
             }
             if (clip_mono_ns() >= end) return 0;
             struct timespec ts = { 0, 2000000 };
-            nanosleep(&ts, nullptr);
+            while (nanosleep(&ts, &ts) < 0 && errno == EINTR && clip_mono_ns() < end) {}
         }
     } else if (op == 13) {
         static std::vector<std::string> gap_mimes;

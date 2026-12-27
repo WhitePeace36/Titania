@@ -1064,9 +1064,13 @@ static uint32_t token_blob_sd(token *t, const std::vector<BYTE> *sd, uint8_t *bu
     tt::ScopedLock l(t->lock);
     uint32_t dl = t->dacl ? (uint32_t)t->dacl->size() : 0;
     uint32_t sl = sd ? (uint32_t)sd->size() : 0;
-    uint32_t ncaps = t->appcontainer ? (uint32_t)t->caps.size() : 0;
-    uint32_t ac_extra = t->appcontainer ? ((uint32_t)sizeof(sid_buf) + 4u + ncaps * ((uint32_t)sizeof(sid_buf) + 4u)) : 0u;
-    uint32_t size = (uint32_t)sizeof(tok_blob) + (uint32_t)t->nprivs * 8 + (uint32_t)t->nrestrict * (uint32_t)sizeof(sid_buf) + ac_extra + dl + sl;
+    uint64_t ncaps64 = t->appcontainer ? (uint64_t)t->caps.size() : 0u;
+    if (ncaps64 > UINT32_MAX) return 0;
+    uint32_t ncaps = (uint32_t)ncaps64;
+    uint64_t ac_extra = t->appcontainer ? ((uint64_t)sizeof(sid_buf) + 4u + ncaps64 * ((uint64_t)sizeof(sid_buf) + 4u)) : 0u;
+    uint64_t size64 = (uint64_t)sizeof(tok_blob) + (uint64_t)t->nprivs * 8u + (uint64_t)t->nrestrict * (uint64_t)sizeof(sid_buf) + ac_extra + dl + sl;
+    if (size64 > UINT32_MAX) return 0;
+    uint32_t size = (uint32_t)size64;
     if (!buf || cap < size) return size;
     tok_blob b = {};
     b.magic = TOK_BLOB_MAGIC; b.size = size; b.kind = t->kind; b.deny_only = t->deny_only;
@@ -1101,23 +1105,35 @@ bool token_unblob(token *t, const uint8_t *buf, uint32_t size)
     tok_blob b;
     if (!buf || size < sizeof b) return false;
     memcpy(&b, buf, sizeof b);
-    if (b.magic != TOK_BLOB_MAGIC || b.size != size || b.nprivs > (uint32_t)MAX_PRIVS || b.nrestrict > 4096) return false;
+    if (b.magic != TOK_BLOB_MAGIC || b.size != size || b.nprivs > (uint32_t)MAX_PRIVS) return false;
     uint64_t base_off = (uint64_t)sizeof b + (uint64_t)b.nprivs * 8 + (uint64_t)b.nrestrict * sizeof(sid_buf);
+    if (base_off > size) return false;
     uint32_t ncaps = 0;
     sid_buf pkg = {};
     uint64_t ac_extra = 0;
     if (b.flags & TB_APPCONTAINER) {
-        if (base_off + sizeof(sid_buf) + 4u > size) return false;
+        if (size - base_off < sizeof(sid_buf) + 4u) return false;
         memcpy(&pkg, buf + base_off, sizeof(sid_buf));
         memcpy(&ncaps, buf + base_off + sizeof(sid_buf), 4);
-        if (ncaps > 4096u || !sid_valid(pkg.b)) return false;
+        if (!sid_valid(pkg.b)) return false;
         ac_extra = (uint64_t)sizeof(sid_buf) + 4u + (uint64_t)ncaps * (sizeof(sid_buf) + 4u);
+        if (ac_extra > size - base_off) return false;
     }
-    if (base_off + ac_extra + b.dacl_len + b.sd_len != size) return false;
+    if (base_off + ac_extra + (uint64_t)b.dacl_len + (uint64_t)b.sd_len != size) return false;
     const uint8_t *p = buf + sizeof b;
+    std::vector<sid_buf> restrict_tmp;
+    if (b.nrestrict) {
+        size_t rbytes = 0;
+        if (!tt::checked_mul((size_t)b.nrestrict, sizeof(sid_buf), &rbytes) || !tt::try_alloc_probe(rbytes)) return false;
+        restrict_tmp.resize(b.nrestrict);
+        const uint8_t *rp = buf + sizeof b + (size_t)b.nprivs * 8u;
+        for (uint32_t i = 0; i < b.nrestrict; i++) { memcpy(&restrict_tmp[i], rp, sizeof(sid_buf)); rp += sizeof(sid_buf); }
+    }
     std::vector<group_def> caps_tmp;
     if (b.flags & TB_APPCONTAINER) {
         const uint8_t *cp = buf + base_off + sizeof(sid_buf) + 4u;
+        size_t cbytes = 0;
+        if (!tt::checked_mul((size_t)ncaps, sizeof(group_def), &cbytes) || (ncaps && !tt::try_alloc_probe(cbytes))) return false;
         caps_tmp.resize(ncaps);
         for (uint32_t i = 0; i < ncaps; i++) {
             memcpy(&caps_tmp[i].sid, cp, sizeof(sid_buf)); cp += sizeof(sid_buf);
@@ -1128,6 +1144,7 @@ bool token_unblob(token *t, const uint8_t *buf, uint32_t size)
     }
     std::vector<BYTE> *nd = nullptr;
     if (b.flags & TB_DACL) {
+        if (b.dacl_len && !tt::try_alloc_probe(b.dacl_len)) return false;
         const uint8_t *dp = buf + base_off + ac_extra;
         nd = new (std::nothrow) std::vector<BYTE>(dp, dp + b.dacl_len);
         if (!nd) return false;
@@ -1135,10 +1152,8 @@ bool token_unblob(token *t, const uint8_t *buf, uint32_t size)
     tt::ScopedLock l(t->lock);
     t->nprivs = (int)b.nprivs;
     for (int i = 0; i < t->nprivs; i++) { memcpy(&t->p[i].luid, p, 4); memcpy(&t->p[i].attrs, p + 4, 4); p += 8; }
-    t->restrict_sids.resize(b.nrestrict);
-    for (uint32_t i = 0; i < b.nrestrict; i++) { memcpy(&t->restrict_sids[i], p, sizeof(sid_buf)); p += sizeof(sid_buf); }
+    t->restrict_sids = std::move(restrict_tmp);
     t->nrestrict = (int)b.nrestrict;
-    p += ac_extra;
     t->appcontainer = (b.flags & TB_APPCONTAINER) != 0;
     t->pkg_sid = t->appcontainer ? pkg : sid_buf{};
     t->caps = std::move(caps_tmp);
@@ -1274,7 +1289,8 @@ int tt_token_export_fd(void *tok_ptr, uint32_t *size_out, tt_object *obj)
     uint32_t n = 0;
     for (int tries = 0; tries < 8; tries++) {
         n = token_blob_sd(t, have_sd ? &sd_raw : nullptr, NULL, 0);
-        if (!n || n > 256u * 1024u) return -1;
+        if (!n) return -1;
+        if (n > buf.capacity() && !tt::try_alloc_probe(n)) return -2;
         buf.resize(n);
         if (token_blob_sd(t, have_sd ? &sd_raw : nullptr, buf.data(), n) == n) break;
         if (tries == 7) return -1;
@@ -1292,7 +1308,7 @@ int tt_token_export_fd(void *tok_ptr, uint32_t *size_out, tt_object *obj)
 tt_object *tt_token_import_fd(int fd, uint32_t size)
 {
     if (fd < 0) return NULL;
-    if (size < sizeof(tok_blob) || size > 256u * 1024u) { close(fd); return NULL; }
+    if (size < sizeof(tok_blob) || !tt::try_alloc_probe(size)) { close(fd); return NULL; }
     std::vector<uint8_t> buf(size);
     bool ok = tt_pread_all(fd, buf.data(), size, 0);
     close(fd);
@@ -2252,7 +2268,9 @@ static WINAPI NTSTATUS_S tt_NtCreateLowBoxToken(HANDLE *out, HANDLE base_token, 
         size_t cap_bytes = 0;
         if (!caps || !tt::checked_mul((size_t)cap_count, sizeof(SID_ATTR_LB_), &cap_bytes)) return (NTSTATUS_S)0xC0000005;
         if (!tt_probe_read_range(caps, cap_bytes, &pst)) return (NTSTATUS_S)pst;   /* a guard page keeps its status */
-        if (cap_count > 4096u) return (NTSTATUS_S)0xC000000D;
+        size_t vec_bytes = 0;
+        if (!tt::checked_mul((size_t)cap_count, sizeof(group_def), &vec_bytes) ||
+            !tt::try_alloc_probe(vec_bytes)) return (NTSTATUS_S)0xC000009A; /* STATUS_INSUFFICIENT_RESOURCES */
         cap_list.reserve(cap_count);
         for (ULONG i = 0; i < cap_count; i++) {
             SID_ATTR_LB_ sa = {};

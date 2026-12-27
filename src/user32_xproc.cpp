@@ -1,5 +1,6 @@
 /* user32_xproc.cpp: messages to other processes' windows, the watcher of other processes, their windows in the window tree (split from user32.cpp) */
 #include "user32_internal.h"
+#include "util/guest_copy.h"
 #include "util/k32_alloc.h"
 #include "util/poll_eintr.h"
 #include "util/try_alloc.h"
@@ -412,11 +413,13 @@ bool tt_user32::xproc_send(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t from, U
         break;
     }
     case MK_DEVBCAST: {
-        if (!tt_mem_readable((const void *)lp, 4)) { tt_set_last_error(ERROR_NOACCESS_); return false; }
-        uint32_t size; memcpy(&size, (const void *)lp, 4);
-        if (size < 12 || size > 65536) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
+        uint32_t size = 0;
+        if (!tt_peek_u32((const void *)lp, &size)) { tt_set_last_error(ERROR_NOACCESS_); return false; }
+        if (size < 12) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
         if (!tt_mem_readable((const void *)lp, size)) { tt_set_last_error(ERROR_NOACCESS_); return false; }
-        put(data, (const void *)lp, size);
+        if (!tt::try_alloc_probe(size)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
+        data.resize(size);
+        if (!tt_peek_copy(data.data(), (const void *)lp, size)) { tt_set_last_error(ERROR_NOACCESS_); return false; }
         memcpy(data.data(), &size, 4);   /* keep snapshotted dbch_size consistent */
         break;
     }
@@ -585,7 +588,7 @@ static bool xm_build(const tt_xm_hdr *q, const uint8_t *d, size_t n, tt_window *
         break;
     }
     case MK_MSG_IN: if (n != sizeof(xm_msgw)) return false; extra = sizeof(MSG); break;
-    case MK_DEVBCAST: { uint32_t sz; if (n < 12 || n > 65536) return false; memcpy(&sz, d, 4); if (sz != n) return false; extra = n; break; }
+    case MK_DEVBCAST: { uint32_t sz; if (n < 12 || n > UINT32_MAX) return false; memcpy(&sz, d, 4); if (sz != n) return false; extra = n; break; }
     case MK_MDICREATE: {
         if (n < sizeof(xm_mdicreate)) return false;
         xm_mdicreate hdr; memcpy(&hdr, d, sizeof hdr);

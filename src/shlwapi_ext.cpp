@@ -29,6 +29,7 @@
 #include "util/com_alloc.h"
 #include "util/fnv1a.h"
 #include "util/k32_alloc.h"
+#include "util/try_alloc.h"
 #include <algorithm>
 #include <atomic>
 #include <cstring>
@@ -148,15 +149,63 @@ wstr wlower(const wstr &s)
 
 wstr expand_env_w(const wstr &in)
 {
-    if (in.empty()) return in;
-    DWORD need = K32(ExpandEnvironmentStringsW, DWORD, const WCHAR *, WCHAR *, DWORD)(in.c_str(), nullptr, 0);
-    if (!need || need > 32768u) return in;
-    std::vector<WCHAR> out(need, 0);
-    DWORD got = K32(ExpandEnvironmentStringsW, DWORD, const WCHAR *, WCHAR *, DWORD)(in.c_str(), out.data(), need);
-    if (!got || got > need) return in;
-    size_t len = got;
-    while (len > 0 && out[len - 1] == 0) len--;
-    return wstr(out.data(), len);
+    if (in.empty() || in.find(u'%') == wstr::npos) return in;
+    auto gev = K32(GetEnvironmentVariableW, DWORD, const WCHAR *, WCHAR *, DWORD);
+    wstr out;
+    if (!tt::try_str_reserve(out, in.size())) return in;
+    DWORD saved_err = tt_get_last_error();
+    auto grow = [&](size_t add) {
+        size_t want = 0;
+        return tt::checked_add(out.size(), add, &want) && tt::try_str_reserve(out, want);
+    };
+    size_t i = 0, n = in.size();
+    while (i < n) {
+        if (in[i] != u'%') {
+            size_t j = i + 1;
+            while (j < n && in[j] != u'%') j++;
+            if (!grow(j - i)) { tt_set_last_error(saved_err); return in; }
+            out.append(in, i, j - i);
+            i = j;
+            continue;
+        }
+        size_t j = i + 1;
+        while (j < n && in[j] != u'%') j++;
+        if (j >= n) {
+            if (!grow(n - i)) { tt_set_last_error(saved_err); return in; }
+            out.append(in, i, n - i);
+            break;
+        }
+        if (j > i + 1) {
+            wstr name;
+            if (!tt::try_str_reserve(name, j - i - 1)) { tt_set_last_error(saved_err); return in; }
+            name.assign(in, i + 1, j - i - 1);
+            DWORD need = gev(name.c_str(), nullptr, 0);
+            if (need > 0) {
+                wstr val;
+                DWORD got = 0, err = 0;
+                bool found = false;
+                for (int tries = 0; tries < 4 && need > 0; tries++) {
+                    if (!tt::try_str_reset_resize(val, need)) { tt_set_last_error(saved_err); return in; }
+                    tt_set_last_error(0);
+                    got = gev(name.c_str(), val.data(), need);
+                    err = tt_get_last_error();
+                    if (got < need) { found = (got > 0 || err == 0); break; }
+                    need = got;
+                }
+                if (found) {
+                    if (got && !grow(got)) { tt_set_last_error(saved_err); return in; }
+                    if (got) out.append(val.data(), got);
+                    i = j + 1;
+                    continue;
+                }
+            }
+        }
+        if (!grow(j - i)) { tt_set_last_error(saved_err); return in; }
+        out.append(in, i, j - i);
+        i = j;
+    }
+    tt_set_last_error(saved_err);
+    return out;
 }
 
 bool reg_query_wstr(HKEY root, const WCHAR *subkey, const WCHAR *val_name, wstr &out)
@@ -165,16 +214,31 @@ bool reg_query_wstr(HKEY root, const WCHAR *subkey, const WCHAR *val_name, wstr 
     if (ADV(RegOpenKeyExW, LONG, HKEY, const WCHAR *, DWORD, DWORD, HKEY *)(
             root, subkey, 0, KEY_READ_, &hk) != 0)
         return false;
-    WCHAR buf[512] = {};
-    DWORD type = 0, cb = (DWORD)(sizeof(buf) - sizeof(WCHAR));
-    LONG rc = ADV(RegQueryValueExW, LONG, HKEY, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *)(
-        hk, val_name, nullptr, &type, (BYTE *)buf, &cb);
+    auto qv = ADV(RegQueryValueExW, LONG, HKEY, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
+    DWORD type = 0, cb = 1024;
+    wstr s;
+    LONG rc = 0;
+    for (int tries = 0; tries < 8; tries++) {
+        if (cb > 0xFFFFFFFEu) { rc = 14; break; }
+        size_t bytes = ((size_t)cb + sizeof(WCHAR) - 1u) & ~(sizeof(WCHAR) - 1u);
+        if (bytes < sizeof(WCHAR)) bytes = sizeof(WCHAR);
+        size_t chars = bytes / sizeof(WCHAR);
+        if (!tt::try_str_reset_resize(s, chars)) { rc = 14; break; }
+        DWORD qcb = (DWORD)bytes;
+        rc = qv(hk, val_name, nullptr, &type, (BYTE *)s.data(), &qcb);
+        if (rc == 234 /* ERROR_MORE_DATA */) {
+            if (qcb <= bytes) { rc = 234; break; }
+            cb = qcb;
+            continue;
+        }
+        cb = qcb;
+        break;
+    }
     ADV(RegCloseKey, LONG, HKEY)(hk);
     if (rc != 0 || (type != REG_SZ_ && type != REG_EXPAND_SZ_)) return false;
-    size_t chars = std::min<size_t>(cb / sizeof(WCHAR), 511u);
-    buf[chars] = 0;
-    while (chars > 0 && buf[chars - 1] == 0) chars--;
-    wstr s(buf, chars);
+    size_t chars = std::min<size_t>(cb / sizeof(WCHAR), s.size());
+    while (chars > 0 && s[chars - 1] == 0) chars--;
+    s.resize(chars);
     if (type == REG_EXPAND_SZ_) s = expand_env_w(s);
     out = std::move(s);
     return true;

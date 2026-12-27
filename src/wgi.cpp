@@ -307,6 +307,23 @@ public:
     HRESULT WINAPI GetMany(UINT32 cap, IInspectable **items, UINT32 *n) override;
 };
 
+template <class T> inline bool zero_out(T **p) { return tt_poke(p, (T *)nullptr); }
+inline bool zero_out(void *p, size_t n) { return tt_poke_zero(p, n); }
+
+template <class T> HRESULT wgi_out_ptr(T **out, T *obj, bool addref = false)
+{
+    if (!out || !tt_mem_writable(out, sizeof *out)) {
+        if (!addref && obj) obj->Release();
+        return E_POINTER;
+    }
+    if (addref && obj) obj->AddRef();
+    if (!tt_poke(out, obj)) {
+        if (obj) obj->Release();
+        return E_POINTER;
+    }
+    return S_OK;
+}
+
 class View final : public tt::Com<View, IVectorView> {
 public:
     std::vector<IInspectable *> items;   /* referenced */
@@ -315,9 +332,10 @@ public:
         using Part::Part;
         HRESULT WINAPI First(IIterator **v) override
         {
-            if (!v) return E_POINTER;
-            *v = new (std::nothrow) Iterator(o_);
-            return *v ? S_OK : E_OUTOFMEMORY;
+            if (!v || !tt_mem_writable(v, sizeof *v)) return E_POINTER;
+            IIterator *it = new (std::nothrow) Iterator(o_);
+            if (!it) return E_OUTOFMEMORY;
+            return wgi_out_ptr(v, it);
         }
     } iterable{ this };
     explicit View(const ViewIids *i) : ids(i) {}
@@ -337,11 +355,9 @@ public:
     HRESULT WINAPI GetTrustLevel(int *t) override { return trust(t); }
     HRESULT WINAPI GetAt(UINT32 i, IInspectable **v) override
     {
-        if (!v) return E_POINTER;
-        *v = nullptr;
+        if (!v || !tt_mem_writable(v, sizeof *v) || !zero_out(v)) return E_POINTER;
         if (i >= items.size()) return E_BOUNDS;
-        (*v = items[i])->AddRef();
-        return S_OK;
+        return wgi_out_ptr(v, items[i], true);
     }
     HRESULT WINAPI get_Size(UINT32 *v) override { if (!v) return E_POINTER; *v = (UINT32)items.size(); return S_OK; }
     HRESULT WINAPI IndexOf(IInspectable *item, UINT32 *i, BYTE *found) override
@@ -353,19 +369,28 @@ public:
     }
     HRESULT WINAPI GetMany(UINT32 start, UINT32 cap, IInspectable **out, UINT32 *n) override
     {
-        if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER;
-        *n = 0;
+        if (!n || !tt_mem_writable(n, sizeof(*n)) || !tt_poke(n, (UINT32)0)) return E_POINTER;
         if (cap) {
             size_t bytes = 0;
-            if (!out || !tt::checked_mul((size_t)cap, sizeof(*out), &bytes) || !tt_mem_writable(out, bytes))
+            if (!out || !tt::checked_mul((size_t)cap, sizeof(*out), &bytes) || !tt_mem_writable(out, bytes) || !zero_out(out, bytes))
                 return E_POINTER;
-            memset(out, 0, bytes);
         }
         /* Win11 26100 WGI IVectorView::GetMany returns E_BOUNDS when start >= size (commit 51fd6394e). */
         if (start >= items.size()) return E_BOUNDS;
         UINT32 k = 0;
-        for (; k < cap && start + k < items.size(); k++) (out[k] = items[start + k])->AddRef();
-        *n = k;
+        for (; k < cap && start + k < items.size(); k++) {
+            IInspectable *item = items[start + k];
+            item->AddRef();
+            if (!tt_poke(&out[k], item)) {
+                item->Release();
+                for (UINT32 j = 0; j < k; j++) { items[start + j]->Release(); tt_poke(&out[j], (IInspectable *)nullptr); }
+                return E_POINTER;
+            }
+        }
+        if (!tt_poke(n, k)) {
+            for (UINT32 j = 0; j < k; j++) { items[start + j]->Release(); tt_poke(&out[j], (IInspectable *)nullptr); }
+            return E_POINTER;
+        }
         return S_OK;
     }
 };
@@ -383,11 +408,9 @@ HRESULT WINAPI Iterator::QueryInterface(const GUID &iid, void **out)
 HRESULT WINAPI Iterator::GetIids(ULONG *c, GUID **g) { return tt_winrt_iids(c, g, { v_->ids->iterator }); }
 HRESULT WINAPI Iterator::get_Current(IInspectable **v)
 {
-    if (!v) return E_POINTER;
-    *v = nullptr;
+    if (!v || !tt_mem_writable(v, sizeof *v) || !tt_poke(v, (IInspectable *)nullptr)) return E_POINTER;
     if (i_ >= v_->items.size()) return E_BOUNDS;
-    (*v = v_->items[i_])->AddRef();
-    return S_OK;
+    return wgi_out_ptr(v, v_->items[i_], true);
 }
 HRESULT WINAPI Iterator::get_HasCurrent(BYTE *v) { if (!v) return E_POINTER; *v = i_ < v_->items.size(); return S_OK; }
 HRESULT WINAPI Iterator::MoveNext(BYTE *v)
@@ -399,13 +422,26 @@ HRESULT WINAPI Iterator::MoveNext(BYTE *v)
 }
 HRESULT WINAPI Iterator::GetMany(UINT32 cap, IInspectable **out, UINT32 *n)
 {
-    if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER;
+    if (!n || !tt_mem_writable(n, sizeof(*n)) || !tt_poke(n, (UINT32)0)) return E_POINTER;
     size_t bytes = 0;
-    if (cap && (!out || !tt::checked_mul((size_t)cap, sizeof(*out), &bytes) || !tt_mem_writable(out, bytes)))
+    if (cap && (!out || !tt::checked_mul((size_t)cap, sizeof(*out), &bytes) || !tt_mem_writable(out, bytes) || !zero_out(out, bytes)))
         return E_POINTER;
-    UINT32 k = 0;
-    for (; k < cap && i_ < v_->items.size(); k++, i_++) (out[k] = v_->items[i_])->AddRef();
-    *n = k;
+    UINT32 base = i_, k = 0;
+    for (; k < cap && i_ < v_->items.size(); k++, i_++) {
+        IInspectable *item = v_->items[i_];
+        item->AddRef();
+        if (!tt_poke(&out[k], item)) {
+            item->Release();
+            for (UINT32 j = 0; j < k; j++) { v_->items[base + j]->Release(); tt_poke(&out[j], (IInspectable *)nullptr); }
+            i_ = base;
+            return E_POINTER;
+        }
+    }
+    if (!tt_poke(n, k)) {
+        for (UINT32 j = 0; j < k; j++) { v_->items[base + j]->Release(); tt_poke(&out[j], (IInspectable *)nullptr); }
+        i_ = base;
+        return E_POINTER;
+    }
     return S_OK;
 }
 
@@ -465,10 +501,7 @@ public:
         using Part::Part;
         HRESULT WINAPI TryGetBatteryReport(IInspectable **v) override
         {
-            if (!v) return E_POINTER;
-            *v = this->o_->battery_report;
-            if (*v) (*v)->AddRef();
-            return S_OK;
+            return wgi_out_ptr(v, this->o_->battery_report, true);
         }
     } battery{ this };
     HeadsetObj(std::u16string cap, std::u16string ren) : capture_id(std::move(cap)), render_id(std::move(ren)) {}
@@ -680,7 +713,7 @@ template <class O> struct ControllerPart final : Part<IGameController, O> {
     HRESULT WINAPI remove_UserChanged(EventRegistrationToken t) override { return remove_handler(user, t); }
     HRESULT WINAPI get_Headset(IHeadset **v) override
     {
-        if (!v) return E_POINTER;
+        if (!v || !tt_mem_writable(v, sizeof *v)) return E_POINTER;
         WgiBox<HeadsetObj> *box = nullptr;
         if (__atomic_load_n(&this->o_->dev->headset, __ATOMIC_ACQUIRE)) {
             tt::ScopedLock l(this->o_->dev->lock);
@@ -690,16 +723,12 @@ template <class O> struct ControllerPart final : Part<IGameController, O> {
         IHeadset *h = box ? box->p : nullptr;
         if (h) h->AddRef();
         if (box) box->release();
-        *v = h;
-        return S_OK;
+        return wgi_out_ptr(v, h);
     }
     HRESULT WINAPI get_IsWireless(BYTE *v) override { if (!v) return E_POINTER; *v = this->o_->dev->info.bustype == BUS_BLUETOOTH; return S_OK; }
     HRESULT WINAPI get_User(IInspectable **v) override
     {
-        if (!v) return E_POINTER;
-        *v = this->o_->dev->paired_user;
-        if (*v) (*v)->AddRef();
-        return S_OK;
+        return wgi_out_ptr(v, this->o_->dev->paired_user, true);
     }
 };
 /* ------------------------------------------------------------------ battery reports */
@@ -739,49 +768,32 @@ public:
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return tt_winrt_iids(c, g, { &IID_IBatteryReport }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return class_name(u"Windows.Devices.Power.BatteryReport", n); }
     HRESULT WINAPI GetTrustLevel(int *t) override { return trust(t); }
-    HRESULT WINAPI get_ChargeRateInMilliwatts(IReferenceInt32 **v) override
+    static HRESULT make_i32_ref(INT32 val, IReferenceInt32 **v)
     {
-        if (!v) return E_POINTER;
-        if (rate == INT32_MIN) { *v = nullptr; return S_OK; }
-        *v = new (std::nothrow) Int32Ref(rate);
-        return *v ? S_OK : E_OUTOFMEMORY;
+        if (!v || !tt_mem_writable(v, sizeof *v)) return E_POINTER;
+        if (val == INT32_MIN) return tt_poke(v, (IReferenceInt32 *)nullptr) ? S_OK : E_POINTER;
+        IReferenceInt32 *r = new (std::nothrow) Int32Ref(val);
+        if (!r) return E_OUTOFMEMORY;
+        return wgi_out_ptr(v, r);
     }
-    HRESULT WINAPI get_DesignCapacityInMilliwattHours(IReferenceInt32 **v) override
-    {
-        if (!v) return E_POINTER;
-        if (design == INT32_MIN) { *v = nullptr; return S_OK; }
-        *v = new (std::nothrow) Int32Ref(design);
-        return *v ? S_OK : E_OUTOFMEMORY;
-    }
-    HRESULT WINAPI get_FullChargeCapacityInMilliwattHours(IReferenceInt32 **v) override
-    {
-        if (!v) return E_POINTER;
-        if (full == INT32_MIN) { *v = nullptr; return S_OK; }
-        *v = new (std::nothrow) Int32Ref(full);
-        return *v ? S_OK : E_OUTOFMEMORY;
-    }
-    HRESULT WINAPI get_RemainingCapacityInMilliwattHours(IReferenceInt32 **v) override
-    {
-        if (!v) return E_POINTER;
-        if (remaining == INT32_MIN) { *v = nullptr; return S_OK; }
-        *v = new (std::nothrow) Int32Ref(remaining);
-        return *v ? S_OK : E_OUTOFMEMORY;
-    }
+    HRESULT WINAPI get_ChargeRateInMilliwatts(IReferenceInt32 **v) override { return make_i32_ref(rate, v); }
+    HRESULT WINAPI get_DesignCapacityInMilliwattHours(IReferenceInt32 **v) override { return make_i32_ref(design, v); }
+    HRESULT WINAPI get_FullChargeCapacityInMilliwattHours(IReferenceInt32 **v) override { return make_i32_ref(full, v); }
+    HRESULT WINAPI get_RemainingCapacityInMilliwattHours(IReferenceInt32 **v) override { return make_i32_ref(remaining, v); }
     HRESULT WINAPI get_Status(INT32 *v) override { if (!v) return E_POINTER; *v = status; return S_OK; }
 };
 
 /* the controller's battery (cached async snapshot from src/xinput.cpp's battery_thread) */
 HRESULT controller_battery(uint32_t id, IInspectable **out)
 {
-    *out = nullptr;
+    if (!out || !tt_mem_writable(out, sizeof *out) || !tt_poke(out, (IInspectable *)nullptr)) return E_POINTER;
     tt_joy_battery_info b;
     if (!::tt_joy_battery_cached(id, &b)) return S_OK;
     BatteryReport *r = new (std::nothrow) BatteryReport;
     if (!r) return E_OUTOFMEMORY;
     r->status = b.status; r->remaining = b.remaining; r->full = b.full; r->design = b.design;
     if (b.has_rate) r->rate = b.rate;
-    *out = r;
-    return S_OK;
+    return wgi_out_ptr(out, static_cast<IInspectable *>(r));
 }
 
 template <class O> struct BatteryPart final : Part<IGameControllerBatteryInfo, O> {
@@ -930,12 +942,10 @@ public:
         using Part::Part;
         HRESULT WINAPI get_SimpleHapticsControllers(IInspectable **v) override
         {
-            if (!v) return E_POINTER;
-            *v = nullptr;
+            if (!v || !tt_mem_writable(v, sizeof *v) || !tt_poke(v, (IInspectable *)nullptr)) return E_POINTER;
             View *view = new (std::nothrow) View(&vv_haptics);   /* no haptics (HID LampArray/haptic pages) */
             if (!view) return E_OUTOFMEMORY;
-            *v = static_cast<IVectorView *>(view);
-            return S_OK;
+            return wgi_out_ptr(v, static_cast<IInspectable *>(static_cast<IVectorView *>(view)));
         }
         HRESULT WINAPI get_NonRoamableId(HSTRING *v) override
         {
@@ -970,13 +980,11 @@ public:
     HRESULT WINAPI get_ButtonCount(INT32 *v) override { if (!v) return E_POINTER; *v = dev->raw_button_count(); return S_OK; }
     HRESULT WINAPI get_ForceFeedbackMotors(IInspectable **v) override
     {
-        if (!v) return E_POINTER;
-        *v = nullptr;
+        if (!v || !tt_mem_writable(v, sizeof *v) || !tt_poke(v, (IInspectable *)nullptr)) return E_POINTER;
         View *view = new (std::nothrow) View(&vv_motor);
         if (!view) return E_OUTOFMEMORY;
         if (IInspectable *m = dev->ff_motor()) view->items.push_back(m);
-        *v = static_cast<IVectorView *>(view);
-        return S_OK;
+        return wgi_out_ptr(v, static_cast<IInspectable *>(static_cast<IVectorView *>(view)));
     }
     HRESULT WINAPI get_HardwareProductId(UINT16 *v) override { if (!v) return E_POINTER; *v = dev->info.product; return S_OK; }
     HRESULT WINAPI get_HardwareVendorId(UINT16 *v) override { if (!v) return E_POINTER; *v = dev->info.vendor; return S_OK; }
@@ -1059,7 +1067,11 @@ public:
     HRESULT WINAPI get_HasPatternShifter(BYTE *v) override { if (!v) return E_POINTER; *v = 0; return S_OK; }
     HRESULT WINAPI get_MaxPatternShifterGear(INT32 *v) override { if (!v) return E_POINTER; *v = 0; return S_OK; }
     HRESULT WINAPI get_MaxWheelAngle(DOUBLE *v) override { if (!v) return E_POINTER; *v = 900; return S_OK; }   /* the usual lock-to-lock range; evdev does not report it */
-    HRESULT WINAPI get_WheelMotor(IInspectable **v) override { if (!v) return E_POINTER; *v = dev->ff_motor(); return S_OK; }
+    HRESULT WINAPI get_WheelMotor(IInspectable **v) override
+    {
+        if (!v || !tt_mem_writable(v, sizeof *v)) return E_POINTER;
+        return wgi_out_ptr(v, dev->ff_motor());
+    }
     HRESULT WINAPI GetButtonLabel(UINT32 b, INT32 *label) override
     {
         if (!label) return E_POINTER;
@@ -2040,12 +2052,10 @@ public:
         HRESULT WINAPI remove_Removed(EventRegistrationToken t) override { return remove_handler(removed[o_->k], t); }
         HRESULT WINAPI get_List(IInspectable **v) override
         {
-            if (!v) return E_POINTER;
-            *v = nullptr;
+            if (!v || !tt_mem_writable(v, sizeof *v) || !tt_poke(v, (IInspectable *)nullptr)) return E_POINTER;
             View *lv = list_view(o_->k);
             if (!lv) return E_OUTOFMEMORY;
-            *v = static_cast<IVectorView *>(lv);
-            return S_OK;
+            return wgi_out_ptr(v, static_cast<IInspectable *>(static_cast<IVectorView *>(lv)));
         }
         HRESULT WINAPI FromGameController(IGameController *gc, IInspectable **v) override { return from_controller(o_->k, gc, v); }
     } statics{ this };

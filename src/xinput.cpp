@@ -987,9 +987,13 @@ void open_device(const std::string &path)
     }
     if (S_ISSOCK(st.st_mode)) {   /* a socket: like the FIFO, but every process that connects gets the device */
         p->fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-        struct sockaddr_un a = {}; a.sun_family = AF_UNIX;
-        snprintf(a.sun_path, sizeof a.sun_path, "%s", path.c_str());
-        if (p->fd >= 0 && connect(p->fd, (struct sockaddr *)&a, sizeof a)) { close(p->fd); p->fd = -1; }
+        if (p->fd >= 0) {
+            struct sockaddr_un a = {}; a.sun_family = AF_UNIX;
+            snprintf(a.sun_path, sizeof a.sun_path, "%s", path.c_str());
+            int rc;
+            do { rc = connect(p->fd, (struct sockaddr *)&a, sizeof a); } while (rc < 0 && errno == EINTR);
+            if (rc < 0 && errno != EISCONN) { close(p->fd); p->fd = -1; }
+        }
     } else if (p->synthetic) p->fd = open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     else {
         p->fd = open(path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);   /* write access is only needed for rumble */

@@ -16,6 +16,7 @@
 #include "util/poll_eintr.h"
 #include "util/run_dir.h"
 #include "util/rwlock.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "util/win_id.h"
 #include <memory>
@@ -3624,16 +3625,19 @@ static bool clip_axis(double a, double d, double lo, double hi, double *t0, doub
 static WINAPI BOOL tt_EvaluateProximityToPolygon(UINT32 n, const POINT *poly, const TOUCH_HIT_TESTING_INPUT_ *in,
                                                  TOUCH_HIT_TESTING_PROXIMITY_EVALUATION_ *out)
 {
-    if (n < 3 || n > 4096u || !poly || !in || !out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (n < 3 || !poly || !in || !out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    size_t poly_bytes = 0;
+    if (!tt::checked_mul((size_t)n, sizeof(POINT), &poly_bytes)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     TOUCH_HIT_TESTING_INPUT_ inp = {};
     if (!tt_peek_copy(&inp, in, sizeof inp) ||
-        !tt_probe_read_array(poly, n, sizeof(POINT)) ||
+        !tt_mem_readable(poly, poly_bytes) ||
         !tt_mem_writable(out, sizeof *out)) {
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
+    if (!tt::try_alloc_probe(poly_bytes)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     std::vector<POINT> pts(n);
-    memcpy(pts.data(), poly, (size_t)n * sizeof(POINT));
+    if (!tt_peek_copy(pts.data(), poly, poly_bytes)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     const POINT *pv = pts.data();
     const POINT pt = inp.point;
     RECT tb = inp.nonOccludedBoundingBox;
@@ -3642,12 +3646,12 @@ static WINAPI BOOL tt_EvaluateProximityToPolygon(UINT32 n, const POINT *poly, co
     eval.adjustedPoint = pt;
     if (point_in_polygon(pt.x, pt.y, pv, n)) {
         eval.score = TOUCH_HIT_TESTING_PROXIMITY_CLOSEST_;
-        memcpy(out, &eval, sizeof eval);
+        if (!tt_poke_copy(out, &eval, sizeof eval)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
         return TRUE;
     }
     eval.score = TOUCH_HIT_TESTING_PROXIMITY_FARTHEST_;
     if (tb.left >= tb.right || tb.top >= tb.bottom) {
-        memcpy(out, &eval, sizeof eval);
+        if (!tt_poke_copy(out, &eval, sizeof eval)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
         return TRUE;
     }
     const double l = tb.left, t = tb.top, r = (double)tb.right - 1, b = (double)tb.bottom - 1;
@@ -3663,13 +3667,13 @@ static WINAPI BOOL tt_EvaluateProximityToPolygon(UINT32 n, const POINT *poly, co
         if (best < 0.0 || d2 < best) { best = d2; bx = px; by = py; }
     }
     if (best < 0.0) {
-        memcpy(out, &eval, sizeof eval);
+        if (!tt_poke_copy(out, &eval, sizeof eval)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
         return TRUE;   /* the contact does not touch the polygon */
     }
     eval.adjustedPoint.x = (LONG)floor(bx + 0.5);
     eval.adjustedPoint.y = (LONG)floor(by + 0.5);
     eval.score = proximity_score(sqrt((bx - pt.x) * (bx - pt.x) + (by - pt.y) * (by - pt.y)), tb);
-    memcpy(out, &eval, sizeof eval);
+    if (!tt_poke_copy(out, &eval, sizeof eval)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }
 

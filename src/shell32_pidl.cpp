@@ -3001,28 +3001,39 @@ static WINAPI HRESULT tt_SHCreateShellItem(const void *pidlParent, IShellFolder_
 static WINAPI HRESULT tt_SHCreateItemFromRelativeName(IShellItem_s32 *psiParent, const WCHAR *pszName, void *pbc, const GUID *riid, void **ppv)
 {
     (void)pbc;
-    if (!ppv || !tt_shell::can_write(ppv, sizeof(*ppv))) return E_INVALIDARG;
-    *ppv = nullptr;
-    if (!pszName || !riid || !tt_probe_com_iface(psiParent, 6, true) || !tt_shell::can_read(riid, sizeof(GUID))) return E_INVALIDARG;
-    wstr rel;
-    if (!safe_read_wstr(pszName, rel) || rel.empty()) return E_INVALIDARG;
+    if (!ppv || !tt_shell::can_write(ppv, sizeof(*ppv)) || !tt_poke(ppv, (void *)nullptr)) return E_INVALIDARG;
+    GUID iid{};
+    if (!pszName || !riid || !tt_probe_com_iface(psiParent, 6, true) || !tt_peek_copy(&iid, riid, sizeof(iid))) return E_INVALIDARG;
+    auto *rel = new (std::nothrow) wstr();
+    if (!rel) return E_OUTOFMEMORY;
+    if (!safe_read_wstr(pszName, *rel) || rel->empty()) { delete rel; return E_INVALIDARG; }
 
     WCHAR *base_p = nullptr;
     HRESULT hr;
-    { tt::AppCall app; hr = psiParent->GetDisplayName(0x80058000 /* SIGDN_FILESYSPATH */, &base_p); }
+    {
+        tt::UnwindUndo undo_rel(rel, [](void *p) { delete static_cast<wstr *>(p); });
+        { tt::AppCall app; hr = psiParent->GetDisplayName(0x80058000 /* SIGDN_FILESYSPATH */, &base_p); }
+    }
+    wstr rel_s = std::move(*rel);
+    delete rel;
     if (hr < 0 || !base_p) return hr < 0 ? hr : E_FAIL;
     wstr base_s;
     bool base_ok = safe_read_wstr(base_p, base_s);
     sh_free_mem(base_p);
     if (!base_ok) return E_FAIL;
-    wstr full = full_path_w(join_win_path(base_s.c_str(), rel).c_str());
+    wstr full = full_path_w(join_win_path(base_s.c_str(), rel_s).c_str());
     if (get_file_attrs_w(full) == 0xFFFFFFFFu) return (HRESULT)0x80070002;
     tt_shell::Pidl abs = tt_shell::pidl_for_path(full);
     if (abs.empty()) return E_INVALIDARG;
     auto *item = new (std::nothrow) ShellItem2Impl(std::move(abs));
     if (!item) return E_OUTOFMEMORY;
-    hr = item->QueryInterface(*riid, ppv);
+    void *out = nullptr;
+    hr = item->QueryInterface(iid, &out);
     item->Release();
+    if (hr >= 0 && !tt_poke(ppv, out)) {
+        if (out) static_cast<tt::IUnknown *>(out)->Release();
+        return E_INVALIDARG;
+    }
     return hr;
 }
 

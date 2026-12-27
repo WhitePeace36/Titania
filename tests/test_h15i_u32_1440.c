@@ -696,7 +696,11 @@ static void test_h15i_12(HMODULE u32, void *noacc, void *ro_page)
     SetLastError(0);
     CHECK(!fnEP(3, (const POINT *)noacc, &inp, &ev) && GetLastError() == ERROR_NOACCESS, "H15I-12 EvalPoly noacc poly");
     SetLastError(0);
-    CHECK(!fnEP(100000u, poly, &inp, &ev) && GetLastError() == ERROR_INVALID_PARAMETER, "H15I-12 EvalPoly huge n");
+    CHECK(!fnEP(100000u, poly, &inp, &ev) && GetLastError() == ERROR_NOACCESS, "H15I-12 EvalPoly short stack poly");
+    SetLastError(0);
+    CHECK(!fnEP(0x40000000u, poly, &inp, &ev) && GetLastError() == ERROR_NOACCESS, "H15I-12 EvalPoly overflow n");
+    SetLastError(0);
+    CHECK(!fnEP(0, poly, &inp, &ev) && GetLastError() == ERROR_INVALID_PARAMETER, "H15I-12 EvalPoly zero n");
     SetLastError(0);
     CHECK(!fnEP(3, poly, &inp, (TEST_THT_EVAL *)ro_page) && GetLastError() == ERROR_NOACCESS, "H15I-12 EvalPoly ro out");
     CHECK(fnEP(3, poly, &inp, &ev) && ev.score == 0, "H15I-12 EvalPoly valid");
