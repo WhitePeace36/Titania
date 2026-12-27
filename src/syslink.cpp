@@ -16,7 +16,9 @@
 #include "controls_ref.h"
 #include "nls.h"
 #include "com.h"
+#include "util/guest_copy.h"
 #include "util/oleaut_decl.h"
+#include <pthread.h>
 #include <atomic>
 #include <vector>
 
@@ -39,13 +41,16 @@ struct NMLINK_ { NMHDR_ hdr; LITEM_ item; };
 struct link { std::u16string id, url; UINT state = LIS_ENABLED; std::vector<RECT> rects; };
 struct run { std::u16string text; int link = -1; };   /* plain text, or part of link `link` */
 struct syslink : tt::ctl_base {
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;   /* guards runs, links, font, focus, layout_gen for cross-thread IAccessible */
     HWND hwnd = nullptr;
     std::u16string markup;
     std::vector<run> runs;
     std::vector<link> links;
+    uint64_t layout_gen = 0;
     int focus = -1, pressed = -1;
     HANDLE font = nullptr;
     bool focused = false;
+    ~syslink() { pthread_mutex_destroy(&mu); }
 };
 
 /* attribute value after name= in a tag body */
@@ -73,12 +78,12 @@ std::u16string attr(const std::u16string &tag, const char16_t *name)
 }
 void parse(syslink *s)
 {
-    std::vector<link> old = s->links;
-    s->runs.clear(); s->links.clear();
+    std::vector<run> new_runs;
+    std::vector<link> new_links;
     const std::u16string &t = s->markup;
     int cur = -1;
     std::u16string text;
-    auto flush = [&] { if (!text.empty()) { s->runs.push_back({ text, cur }); text.clear(); } };
+    auto flush = [&] { if (!text.empty()) { new_runs.push_back({ text, cur }); text.clear(); } };
     for (size_t i = 0; i < t.size(); i++) {
         if (t[i] == u'<') {
             size_t e = t.find(u'>', i);
@@ -87,8 +92,8 @@ void parse(syslink *s)
                 if (cur < 0 && !tag.empty() && (tag[0] == u'a' || tag[0] == u'A') && (tag.size() == 1 || tag[1] == u' ')) {
                     flush();
                     link l; l.id = attr(tag, u"id"); l.url = attr(tag, u"href");
-                    s->links.push_back(l);
-                    cur = (int)s->links.size() - 1;
+                    new_links.push_back(std::move(l));
+                    cur = (int)new_links.size() - 1;
                     i = e;
                     continue;
                 }
@@ -98,20 +103,36 @@ void parse(syslink *s)
         text += t[i];
     }
     flush();
+    tt::ScopedLock lk(s->mu);
     /* states that applications set survive a new text for the same links */
-    for (size_t i = 0; i < s->links.size() && i < old.size(); i++) s->links[i].state = old[i].state;
+    for (size_t i = 0; i < new_links.size() && i < s->links.size(); i++) new_links[i].state = s->links[i].state;
+    s->runs = std::move(new_runs);
+    s->links = std::move(new_links);
+    s->layout_gen++;
     if (s->focus >= (int)s->links.size()) s->focus = -1;
 }
 
 /* lay the runs out in width w: word by word; with a DC, each link's rectangles are kept */
-int layout(syslink *s, HDC dc, int w, bool draw, int *max_x_out = nullptr)
+int layout(syslink *s, HDC dc, int w, bool draw, int *max_x_out = nullptr, bool update_rects = true)
 {
+    std::vector<run> runs;
+    std::vector<UINT> lstates;
+    HANDLE font = nullptr;
+    uint64_t gen = 0;
+    {
+        tt::ScopedLock lk(s->mu);
+        runs = s->runs;
+        font = s->font;
+        gen = s->layout_gen;
+        lstates.resize(s->links.size());
+        for (size_t i = 0; i < s->links.size(); i++) lstates[i] = s->links[i].state;
+    }
     gdi g(dc);
-    HANDLE of = s->font ? g.select(s->font) : nullptr;
+    HANDLE of = font ? g.select(font) : nullptr;
     int lh = g.line_height(), x = 0, y = 0, max_x = 0;
     DWORD st = style_of(s->hwnd);
     bool prefix = !(st & LWS_NOPREFIX);
-    for (link &l : s->links) l.rects.clear();
+    std::vector<std::vector<RECT>> new_rects(lstates.size());
     /* words with their link; a line's words are placed when it is full (LWS_RIGHT shifts them) */
     struct word { std::u16string text; int link; int x, w; bool space_before; };
     std::vector<word> line;
@@ -124,10 +145,10 @@ int layout(syslink *s, HDC dc, int w, bool draw, int *max_x_out = nullptr)
         }
         for (word &wd : line) {
             RECT r = { wd.x + shift, y, wd.x + shift + wd.w, y + lh };
-            if (wd.link >= 0) s->links[(size_t)wd.link].rects.push_back(r);
+            if (wd.link >= 0 && (size_t)wd.link < new_rects.size()) new_rects[(size_t)wd.link].push_back(r);
             if (draw) {
-                bool islink = wd.link >= 0;
-                UINT lst = islink ? s->links[(size_t)wd.link].state : 0;
+                bool islink = wd.link >= 0 && (size_t)wd.link < lstates.size();
+                UINT lst = islink ? lstates[(size_t)wd.link] : 0;
                 g.fg(syscolor(!enabled(s->hwnd) || (islink && !(lst & LIS_ENABLED)) ? COLOR_GRAYTEXT : islink ? COLOR_HOTLIGHT : COLOR_WINDOWTEXT));
                 g.text(wd.text, r, 0x20 | (prefix ? 0 : 0x800));
                 if (islink) g.line(r.left, r.bottom - 2, r.right, r.bottom - 1, syscolor(lst & LIS_ENABLED ? COLOR_HOTLIGHT : COLOR_GRAYTEXT));
@@ -136,7 +157,7 @@ int layout(syslink *s, HDC dc, int w, bool draw, int *max_x_out = nullptr)
         line.clear();
         if (!last) { y += lh; x = 0; }
     };
-    for (const run &r : s->runs) {
+    for (const run &r : runs) {
         size_t i = 0;
         while (i < r.text.size()) {
             if (r.text[i] == u'\n' || r.text[i] == u'\r') { emit(false); i += (r.text[i] == u'\r' && i + 1 < r.text.size() && r.text[i + 1] == u'\n') ? 2 : 1; continue; }
@@ -163,6 +184,12 @@ int layout(syslink *s, HDC dc, int w, bool draw, int *max_x_out = nullptr)
     }
     emit(true);
     if (of) g.select(of);
+    if (update_rects) {
+        tt::ScopedLock lk(s->mu);
+        if (s->layout_gen == gen && s->links.size() == new_rects.size()) {
+            for (size_t i = 0; i < new_rects.size(); i++) s->links[i].rects = std::move(new_rects[i]);
+        }
+    }
     if (max_x_out) *max_x_out = max_x;
     return y + lh;
 }
@@ -200,11 +227,19 @@ void paint(syslink *s, HDC dc)
     if (!notify_ctlcolor_and_cd(s, dc, c, true)) return;
     g.mode(1);
     layout(s, dc, c.right - c.left, true);
-    if (s->focused && s->focus >= 0) for (const RECT &r : s->links[(size_t)s->focus].rects) g.focus(r);
+    if (s->focused) {
+        std::vector<RECT> frects;
+        {
+            tt::ScopedLock lk(s->mu);
+            if (s->focus >= 0 && (size_t)s->focus < s->links.size()) frects = s->links[(size_t)s->focus].rects;
+        }
+        for (const RECT &r : frects) g.focus(r);
+    }
 }
 
 int hit(syslink *s, POINT p)
 {
+    tt::ScopedLock lk(s->mu);
     for (size_t i = 0; i < s->links.size(); i++) for (const RECT &r : s->links[i].rects) if (pt_in(r, p)) return (int)i;
     return -1;
 }
@@ -218,10 +253,13 @@ void fill_item(syslink *s, int i, LITEM_ *it)
 }
 void send_notify(syslink *s, int i, int code)
 {
-    if (i < 0 || i >= (int)s->links.size()) return;
     NMLINK_ nm = {};
-    nm.item.mask = LIF_ITEMINDEX | LIF_STATE | LIF_ITEMID | LIF_URL;
-    fill_item(s, i, &nm.item);
+    {
+        tt::ScopedLock lk(s->mu);
+        if (i < 0 || i >= (int)s->links.size()) return;
+        nm.item.mask = LIF_ITEMINDEX | LIF_STATE | LIF_ITEMID | LIF_URL;
+        fill_item(s, i, &nm.item);
+    }
     notify(s->hwnd, &nm.hdr, (UINT)code);
 }
 /* the link an LITEM names: by index, else by id */
@@ -290,8 +328,8 @@ LRESULT WINAPI syslink_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         parse(s); relayout(s); invalidate(h);
         return r;
     }
-    case 0x0030: s->font = (HANDLE)wp; relayout(s); if (lp) invalidate(h); return 0;
-    case 0x0031: return (LRESULT)s->font;
+    case 0x0030: { { tt::ScopedLock lk(s->mu); s->font = (HANDLE)wp; } relayout(s); if (lp) invalidate(h); return 0; }
+    case 0x0031: { tt::ScopedLock lk(s->mu); return (LRESULT)s->font; }
     case 0x0007:   /* WM_SETFOCUS: the first link (Shift+Tab: the last) */
         s->focused = true;
         if (s->focus < 0) s->focus = key_down(0x10) ? next_link(s, (int)s->links.size(), -1) : next_link(s, -1, 1);
@@ -366,48 +404,53 @@ LRESULT WINAPI syslink_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         RECT c; client_rect(h, &c);
         int w = wp ? (int)wp : c.right - c.left;
         int max_x = 0;
-        int height = d.dc ? layout(s, d.dc, w, false, &max_x) : 0;
+        int height = d.dc ? layout(s, d.dc, w, false, &max_x, wp == 0) : 0;
         if (lp) {
             ((SIZE *)lp)->cx = w > 0 ? std::min(w, max_x) : max_x;
             ((SIZE *)lp)->cy = height;
         }
-        if (d.dc && wp) relayout(s);
         return height;
     }
     case 0x0400 + 0x302: {   /* LM_SETITEM */
-        LITEM_ *it = (LITEM_ *)lp;
-        if (!it || !tt_mem_readable(it, sizeof(*it))) return FALSE;
-        int i = find(s, it);
-        if (i < 0) return FALSE;
-        link &l = s->links[(size_t)i];
-        if (it->mask & LIF_STATE) {
-            UINT st = (l.state | (i == s->focus ? LIS_FOCUSED : 0)) & ~it->stateMask;
-            st |= it->state & it->stateMask;
-            if (st & LIS_FOCUSED) s->focus = i; else if (s->focus == i) s->focus = -1;
-            l.state = st & ~(UINT)LIS_FOCUSED;
-        }
-        if ((it->mask & LIF_ITEMID) && (it->mask & LIF_ITEMINDEX)) {
-            size_t n = 0;
-            if (tt_safe_wcsnlen(it->szID, MAX_LINKID_TEXT, &n)) l.id.assign((const char16_t *)it->szID, n);
-        }
-        if (it->mask & LIF_URL) {
-            size_t n = 0;
-            if (tt_safe_wcsnlen(it->szUrl, L_MAX_URL_LENGTH, &n)) l.url.assign((const char16_t *)it->szUrl, n);
+        LITEM_ it_copy = {};
+        if (!lp || !tt_peek_copy(&it_copy, (const void *)lp, sizeof it_copy)) return FALSE;
+        {
+            tt::ScopedLock lk(s->mu);
+            int i = find(s, &it_copy);
+            if (i < 0) return FALSE;
+            link &l = s->links[(size_t)i];
+            if (it_copy.mask & LIF_STATE) {
+                UINT st = (l.state | (i == s->focus ? LIS_FOCUSED : 0)) & ~it_copy.stateMask;
+                st |= it_copy.state & it_copy.stateMask;
+                if (st & LIS_FOCUSED) s->focus = i; else if (s->focus == i) s->focus = -1;
+                l.state = st & ~(UINT)LIS_FOCUSED;
+            }
+            if ((it_copy.mask & LIF_ITEMID) && (it_copy.mask & LIF_ITEMINDEX)) {
+                size_t n = 0;
+                if (tt_safe_wcsnlen(it_copy.szID, MAX_LINKID_TEXT, &n)) l.id.assign((const char16_t *)it_copy.szID, n);
+            }
+            if (it_copy.mask & LIF_URL) {
+                size_t n = 0;
+                if (tt_safe_wcsnlen(it_copy.szUrl, L_MAX_URL_LENGTH, &n)) l.url.assign((const char16_t *)it_copy.szUrl, n);
+            }
         }
         invalidate(h);
         return TRUE;
     }
     case 0x0400 + 0x303: {   /* LM_GETITEM */
-        LITEM_ *it = (LITEM_ *)lp;
-        if (!it || !tt_mem_readable(it, sizeof(*it)) || !tt_mem_writable(it, sizeof(*it))) return FALSE;
-        int i = find(s, it);
-        if (i < 0) return FALSE;
-        link &l = s->links[(size_t)i];
-        if (it->mask & LIF_STATE) it->state = (l.state | (i == s->focus ? LIS_FOCUSED : 0)) & it->stateMask;
-        if (it->mask & LIF_ITEMID) text_out(l.id, it->szID, MAX_LINKID_TEXT, false);
-        if (it->mask & LIF_URL) text_out(l.url, it->szUrl, L_MAX_URL_LENGTH, false);
-        if (it->mask & LIF_ITEMINDEX) it->iLink = i;
-        return TRUE;
+        LITEM_ it_copy = {};
+        if (!lp || !tt_peek_copy(&it_copy, (const void *)lp, sizeof it_copy)) return FALSE;
+        {
+            tt::ScopedLock lk(s->mu);
+            int i = find(s, &it_copy);
+            if (i < 0) return FALSE;
+            link &l = s->links[(size_t)i];
+            if (it_copy.mask & LIF_STATE) it_copy.state = (l.state | (i == s->focus ? LIS_FOCUSED : 0)) & it_copy.stateMask;
+            if (it_copy.mask & LIF_ITEMID) text_out(l.id, it_copy.szID, MAX_LINKID_TEXT, false);
+            if (it_copy.mask & LIF_URL) text_out(l.url, it_copy.szUrl, L_MAX_URL_LENGTH, false);
+            if (it_copy.mask & LIF_ITEMINDEX) it_copy.iLink = i;
+        }
+        return tt_poke_copy((void *)lp, &it_copy, sizeof it_copy) ? TRUE : FALSE;
     }
     }
     return defproc(h, m, wp, lp);
@@ -521,7 +564,12 @@ public:
         if (!cnt || !tt_mem_writable(cnt, sizeof *cnt)) return (HRESULT)0x80004003u;
         auto r = pin();
         syslink *s = r.get();
-        *cnt = s ? (LONG)s->links.size() : 0;
+        LONG n = 0;
+        if (s) {
+            tt::ScopedLock lk(s->mu);
+            n = (LONG)s->links.size();
+        }
+        *cnt = n;
         return 0;
     }
     HRESULT WINAPI get_accChild(SlVar v, IDispatch_sl **pp) override
@@ -531,7 +579,11 @@ public:
         LONG id = 0;
         auto r = pin();
         syslink *s = r.get();
-        if (!child_id(v, &id) || !s || id < 0 || id > (LONG)s->links.size()) return (HRESULT)0x80070057u;
+        if (!child_id(v, &id) || !s || id < 0) return (HRESULT)0x80070057u;
+        {
+            tt::ScopedLock lk(s->mu);
+            if (id > (LONG)s->links.size()) return (HRESULT)0x80070057u;
+        }
         return 1 /* S_FALSE */;
     }
     HRESULT WINAPI get_accName(SlVar v, WCHAR **out) override
@@ -541,12 +593,16 @@ public:
         LONG id = 0;
         auto r = pin();
         syslink *s = r.get();
-        if (!child_id(v, &id) || !s || id < 0 || id > (LONG)s->links.size()) return (HRESULT)0x80070057u;
+        if (!child_id(v, &id) || !s || id < 0) return (HRESULT)0x80070057u;
         std::u16string name;
-        if (id == 0) {
-            for (const run &rn : s->runs) name += rn.text;
-        } else {
-            for (const run &rn : s->runs) if (rn.link == id - 1) name += rn.text;
+        {
+            tt::ScopedLock lk(s->mu);
+            if (id > (LONG)s->links.size()) return (HRESULT)0x80070057u;
+            if (id == 0) {
+                for (const run &rn : s->runs) name += rn.text;
+            } else {
+                for (const run &rn : s->runs) if (rn.link == id - 1) name += rn.text;
+            }
         }
         *out = alloc_bstr(name);
         return *out ? 0 : (HRESULT)0x8007000Eu;
@@ -559,7 +615,11 @@ public:
         LONG id = 0;
         auto r = pin();
         syslink *s = r.get();
-        if (!child_id(v, &id) || !s || id < 0 || id > (LONG)s->links.size()) return (HRESULT)0x80070057u;
+        if (!child_id(v, &id) || !s || id < 0) return (HRESULT)0x80070057u;
+        {
+            tt::ScopedLock lk(s->mu);
+            if (id > (LONG)s->links.size()) return (HRESULT)0x80070057u;
+        }
         memset(out, 0, sizeof *out);
         out->vt = 3 /* VT_I4 */;
         out->lVal = (id == 0) ? 10 /* ROLE_SYSTEM_CLIENT */ : 30 /* ROLE_SYSTEM_LINK */;
@@ -571,7 +631,11 @@ public:
         LONG id = 0;
         auto r = pin();
         syslink *s = r.get();
-        if (!child_id(v, &id) || !s || id < 0 || id > (LONG)s->links.size()) return (HRESULT)0x80070057u;
+        if (!child_id(v, &id) || !s || id < 0) return (HRESULT)0x80070057u;
+        {
+            tt::ScopedLock lk(s->mu);
+            if (id > (LONG)s->links.size()) return (HRESULT)0x80070057u;
+        }
         memset(out, 0, sizeof *out);
         out->vt = 3 /* VT_I4 */;
         out->lVal = (id == 0) ? 0x00100000 /* STATE_SYSTEM_FOCUSABLE */
@@ -590,7 +654,11 @@ public:
         LONG id = 0;
         auto r = pin();
         syslink *s = r.get();
-        if (!child_id(v, &id) || !s || id < 0 || id > (LONG)s->links.size()) return (HRESULT)0x80070057u;
+        if (!child_id(v, &id) || !s || id < 0) return (HRESULT)0x80070057u;
+        {
+            tt::ScopedLock lk(s->mu);
+            if (id > (LONG)s->links.size()) return (HRESULT)0x80070057u;
+        }
         if (id == 0) return 1 /* S_FALSE */;
         *out = alloc_bstr(u"Click");
         return *out ? 0 : (HRESULT)0x8007000Eu;
@@ -605,15 +673,25 @@ public:
         LONG id = 0;
         auto r = pin();
         syslink *s = r.get();
-        if (!child_id(v, &id) || !s || id < 0 || id > (LONG)s->links.size()) return (HRESULT)0x80070057u;
+        if (!child_id(v, &id) || !s || id < 0) return (HRESULT)0x80070057u;
+        std::vector<RECT> rs;
+        {
+            tt::ScopedLock lk(s->mu);
+            if (id > (LONG)s->links.size()) return (HRESULT)0x80070057u;
+            if (id > 0) rs = s->links[(size_t)(id - 1)].rects;
+        }
         if (id == 0) {
             RECT rc = {};
             window_rect(hwnd_, &rc);
             *px = rc.left; *py = rc.top; *pcx = rc.right - rc.left; *pcy = rc.bottom - rc.top;
             return 0;
         }
-        const auto &rs = s->links[(size_t)(id - 1)].rects;
-        if (rs.empty()) relayout(s);
+        if (rs.empty()) {
+            relayout(s);
+            tt::ScopedLock lk(s->mu);
+            if (id > (LONG)s->links.size()) return (HRESULT)0x80070057u;
+            rs = s->links[(size_t)(id - 1)].rects;
+        }
         RECT u = {};
         for (size_t k = 0; k < rs.size(); k++) {
             if (k == 0) u = rs[k];
@@ -636,7 +714,11 @@ public:
         LONG id = 0;
         auto r = pin();
         syslink *s = r.get();
-        if (!child_id(v, &id) || !s || id <= 0 || id > (LONG)s->links.size()) return (HRESULT)0x80070057u /* E_INVALIDARG */;
+        if (!child_id(v, &id) || !s || id <= 0) return (HRESULT)0x80070057u /* E_INVALIDARG */;
+        {
+            tt::ScopedLock lk(s->mu);
+            if (id > (LONG)s->links.size()) return (HRESULT)0x80070057u;
+        }
         send_notify(s, (int)(id - 1), NM_CLICK);
         return 0;
     }

@@ -7527,12 +7527,12 @@ struct TomDocAdapter final : tt_tom::ITextDocument2Old_ {
             DWORD err = GetLastError_ ? GetLastError_() : 2u;
             return (HRESULT)(0x80070000u | (err & 0xFFFFu));
         }
-        std::string raw;
-        char buf[4096];
+        tt::TryBuf raw;
+        std::unique_ptr<char[]> buf(new (std::nothrow) char[65536]);
+        if (!buf) { CloseHandle_(hf); return E_OUTOFMEMORY; }
         DWORD got = 0;
-        while (ReadFile_(hf, buf, sizeof buf, &got, nullptr) && got > 0) {
-            if (raw.size() + got > 16u * 1024u * 1024u) break;
-            raw.append(buf, got);
+        while (ReadFile_(hf, buf.get(), 65536, &got, nullptr) && got > 0) {
+            if (!raw.append(buf.get(), got)) { CloseHandle_(hf); return E_OUTOFMEMORY; }
         }
         bool keep_open = (flags & (0x200 /* tomShareDenyRead */ | 0x400 /* tomShareDenyWrite */)) != 0;
         if (!ed) { CloseHandle_(hf); return E_CO_RELEASED; }
@@ -7547,12 +7547,14 @@ struct TomDocAdapter final : tt_tom::ITextDocument2Old_ {
             return S_OK;
         }
         std::u16string text;
-        if (raw.size() >= 2 && (unsigned char)raw[0] == 0xFF && (unsigned char)raw[1] == 0xFE) {
+        const unsigned char *rp = (const unsigned char *)raw.data();
+        if (raw.size() >= 2 && rp[0] == 0xFF && rp[1] == 0xFE) {
             size_t nch = (raw.size() - 2) / 2;
+            if (nch && !tt::try_alloc_probe(nch * sizeof(char16_t))) return E_OUTOFMEMORY;
             text.resize(nch);
             if (nch) memcpy(&text[0], raw.data() + 2, nch * 2);
         } else {
-            size_t off = (raw.size() >= 3 && (unsigned char)raw[0] == 0xEF && (unsigned char)raw[1] == 0xBB && (unsigned char)raw[2] == 0xBF) ? 3 : 0;
+            size_t off = (raw.size() >= 3 && rp[0] == 0xEF && rp[1] == 0xBB && rp[2] == 0xBF) ? 3 : 0;
             UINT use_cp = (cp == 65001 || off == 3) ? 65001u : (UINT)(cp > 0 ? cp : 0);
             text = cp_decode(use_cp, raw.data() + off, raw.size() - off);
         }

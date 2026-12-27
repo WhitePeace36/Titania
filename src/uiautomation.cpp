@@ -2854,6 +2854,25 @@ static void *try_frag_nav(IRawElementProviderSimple_ *p, int dir, HWND parent_hw
     return out_node;
 }
 
+struct UiaNodeKey {
+    uintptr_t prov;
+    uintptr_t hwnd;
+    bool operator==(const UiaNodeKey &o) const { return prov == o.prov && hwnd == o.hwnd; }
+};
+struct UiaNodeKeyHash {
+    size_t operator()(const UiaNodeKey &k) const { return (size_t)(k.prov ^ (k.hwnd * 0x9e3779b9u)); }
+};
+static UiaNodeKey uia_node_key(void *h)
+{
+    UiaNode *u = acquire_node(h);
+    if (!u) return { 0, 0 };
+    pthread_mutex_lock(&g_uia_lock);
+    UiaNodeKey k{ u->prov_holder ? (uintptr_t)u->prov_holder->prov : 0, (uintptr_t)u->hwnd };
+    pthread_mutex_unlock(&g_uia_lock);
+    tt_UiaNodeRelease(u);
+    return k;
+}
+
 void *navigate_one_step(void *huianode, int dir)
 {
     UiaNode *node = acquire_node(huianode);
@@ -4251,10 +4270,13 @@ class ComElement final : public tt::Com<ComElement, IUIAutomationElement9_> {
         return ok ? S_OK : E_POINTER;
     }
 
-    void collect_matches(void *cur, int scope, IUIAutomationCondition_ *cond, bool first_only,
-                         int depth, std::vector<IUIAutomationElement_ *> &out)
+    void collect_matches_rec(void *cur, int scope, IUIAutomationCondition_ *cond, bool first_only,
+                             int depth, std::unordered_set<UiaNodeKey, UiaNodeKeyHash> &seen,
+                             std::vector<IUIAutomationElement_ *> &out)
     {
-        if (depth > 32 || (first_only && !out.empty())) return;
+        if (tt_stack_ends(65536) || (first_only && !out.empty())) return;
+        UiaNodeKey ck = uia_node_key(cur);
+        if ((ck.prov || ck.hwnd) && !seen.insert(ck).second) return;
         if ((scope & Scope_Element) && depth == 0) {
             if (eval_com_condition(cur, cond, 0)) {
                 out.push_back(make_com_element_from_node(cur, is_v8_));
@@ -4263,14 +4285,16 @@ class ComElement final : public tt::Com<ComElement, IUIAutomationElement9_> {
         }
         if ((scope & Scope_Children) || (scope & Scope_Descendants)) {
             void *ch = navigate_one_step(cur, Nav_FirstChild);
-            int guard = 0;
-            while (ch && guard++ < 512) {
+            std::unordered_set<UiaNodeKey, UiaNodeKeyHash> sib_seen;
+            while (ch) {
+                UiaNodeKey k = uia_node_key(ch);
+                if ((k.prov || k.hwnd) && !sib_seen.insert(k).second) { tt_UiaNodeRelease(ch); ch = nullptr; break; }
                 if (eval_com_condition(ch, cond, 0)) {
                     out.push_back(make_com_element_from_node(ch, is_v8_));
                     if (first_only) { tt_UiaNodeRelease(ch); return; }
                 }
                 if (scope & Scope_Descendants) {
-                    collect_matches(ch, Scope_Descendants, cond, first_only, depth + 1, out);
+                    collect_matches_rec(ch, Scope_Descendants, cond, first_only, depth + 1, seen, out);
                     if (first_only && !out.empty()) { tt_UiaNodeRelease(ch); return; }
                 }
                 void *next = navigate_one_step(ch, Nav_NextSibling);
@@ -4279,6 +4303,12 @@ class ComElement final : public tt::Com<ComElement, IUIAutomationElement9_> {
             }
             if (ch) tt_UiaNodeRelease(ch);
         }
+    }
+    void collect_matches(void *cur, int scope, IUIAutomationCondition_ *cond, bool first_only,
+                         int depth, std::vector<IUIAutomationElement_ *> &out)
+    {
+        std::unordered_set<UiaNodeKey, UiaNodeKeyHash> seen;
+        collect_matches_rec(cur, scope, cond, first_only, depth, seen, out);
     }
 
     IUIAutomationElement_ *cached_parent_ = nullptr;
@@ -4935,10 +4965,16 @@ class ComTreeWalker final : public tt::Com<ComTreeWalker, IUIAutomationTreeWalke
         }
         hn->Release();
         tt::UnwindUndo next_undo(next, [](void *p) { if (p) tt_UiaNodeRelease(p); });
-        int guard = 0;
-        while (next && guard++ < 512) {
+        auto *seen = new (std::nothrow) std::unordered_set<UiaNodeKey, UiaNodeKeyHash>();
+        if (!seen) { next_undo.end(); if (next) tt_UiaNodeRelease(next); return E_OUTOFMEMORY; }
+        tt::UnwindUndo seen_undo(seen, [](void *p) { delete static_cast<std::unordered_set<UiaNodeKey, UiaNodeKeyHash> *>(p); });
+        while (next) {
+            UiaNodeKey k = uia_node_key(next);
+            if ((k.prov || k.hwnd) && !seen->insert(k).second) break;
             if (eval_com_condition(next, cond_, 0)) {
                 IUIAutomationElement_ *res = make_com_element_from_node(next, is_v8_);
+                seen_undo.end();
+                delete seen;
                 next_undo.held(nullptr);
                 tt_UiaNodeRelease(next);
                 if (!res) return E_OUTOFMEMORY;
@@ -4951,6 +4987,8 @@ class ComTreeWalker final : public tt::Com<ComTreeWalker, IUIAutomationTreeWalke
             tt_UiaNodeRelease(next);
             next = adv;
         }
+        seen_undo.end();
+        delete seen;
         next_undo.end();
         if (next) tt_UiaNodeRelease(next);
         return S_OK;
@@ -5460,16 +5498,20 @@ public:
         size_t bytes = 0;
         if (!el || !handler) return E_POINTER;
         if (!tt_probe_com_iface(el, 3, true) || !tt_probe_com_iface(handler, 4, true)) return E_INVALIDARG;
-        if (cnt < 0 || cnt > 512 ||
+        if (cnt < 0 ||
             (cnt > 0 && (__builtin_mul_overflow((size_t)cnt, sizeof(int), &bytes) || !props || !tt_mem_readable(props, bytes))))
             return E_INVALIDARG;
+        if (cnt > 0 && !tt::try_alloc_probe(bytes)) return E_OUTOFMEMORY;
         UiaEventSub *sub = new (std::nothrow) UiaEventSub();
         if (!sub) return E_OUTOFMEMORY;
         tt::UnwindUndo sub_undo(sub, [](void *p) { static_cast<UiaEventSub *>(p)->release(); });
         sub->event_id = EVT_AutomationPropertyChanged;
         sub->scope = scope;
         sub->is_v8_sub = is_v8_;
-        if (cnt > 0) { sub->prop_ids.resize((size_t)cnt); memcpy(sub->prop_ids.data(), props, bytes); }
+        if (cnt > 0) {
+            sub->prop_ids.resize((size_t)cnt);
+            if (!tt_peek_copy(sub->prop_ids.data(), props, bytes)) { sub_undo.end(); sub->release(); return E_INVALIDARG; }
+        }
         { tt::AppCall app; handler->AddRef(); }
         sub->com_prop_handler = handler;
         if (!capture_com_element_root(el, sub)) { sub_undo.end(); sub->release(); return E_OUTOFMEMORY; }
@@ -5487,17 +5529,19 @@ public:
         std::vector<int> props;
         if (propArr) {
             size_t cnt = 0, bytes = 0;
-            if (!sa_validate_1d(propArr, sizeof(int), VT_I4, false, 512, &cnt, &bytes))
+            if (!sa_validate_1d(propArr, sizeof(int), VT_I4, false, &cnt, &bytes) || cnt > (size_t)INT_MAX)
                 return E_INVALIDARG;
             if (cnt > 0) {
+                if (!tt::try_alloc_probe(bytes)) return E_OUTOFMEMORY;
                 int *d = nullptr;
                 if (sa_access(propArr, (void **)&d) < 0 || !d || !tt_mem_readable(d, bytes)) {
                     if (d) sa_unaccess(propArr);
                     return E_INVALIDARG;
                 }
                 props.resize(cnt);
-                memcpy(props.data(), d, bytes);
+                bool ok = tt_peek_copy(props.data(), d, bytes);
                 sa_unaccess(propArr);
+                if (!ok) return E_INVALIDARG;
             }
         }
         return AddPropertyChangedEventHandlerNativeArray(el, scope, cr, handler, props.empty() ? nullptr : props.data(), (int)props.size());
@@ -5984,16 +6028,20 @@ public:
         if (!el || !handler) return E_POINTER;
         if (!tt_probe_com_iface(el, 3, true) || !tt_probe_com_iface(handler, 4, true)) return E_INVALIDARG;
         size_t bytes = 0;
-        if (changesCount < 0 || changesCount > 512 ||
+        if (changesCount < 0 ||
             (changesCount > 0 && (__builtin_mul_overflow((size_t)changesCount, sizeof(int), &bytes) || !changeTypes || !tt_mem_readable(changeTypes, bytes))))
             return E_INVALIDARG;
+        if (changesCount > 0 && !tt::try_alloc_probe(bytes)) return E_OUTOFMEMORY;
         UiaEventSub *sub = new (std::nothrow) UiaEventSub();
         if (!sub) return E_OUTOFMEMORY;
         tt::UnwindUndo sub_undo(sub, [](void *p) { static_cast<UiaEventSub *>(p)->release(); });
         sub->event_id = EVT_Changes;
         sub->scope = scope;
         sub->is_v8_sub = is_v8_;
-        if (changesCount > 0) { sub->change_types.resize((size_t)changesCount); memcpy(sub->change_types.data(), changeTypes, bytes); }
+        if (changesCount > 0) {
+            sub->change_types.resize((size_t)changesCount);
+            if (!tt_peek_copy(sub->change_types.data(), changeTypes, bytes)) { sub_undo.end(); sub->release(); return E_INVALIDARG; }
+        }
         { tt::AppCall app; handler->AddRef(); }
         sub->com_changes_handler = handler;
         if (!capture_com_element_root(el, sub)) { sub_undo.end(); sub->release(); return E_OUTOFMEMORY; }
@@ -6783,16 +6831,18 @@ static WINAPI HRESULT tt_UiaGetUpdatedCache(void *huianode, UiaCacheRequest_ *ca
 
     UiaCacheRequest_ cr = {};
     memcpy(&cr, cache_req, sizeof cr);
-    if (cr.cProperties < 0 || cr.cProperties > 512) { node->Release(); return E_INVALIDARG; }
+    size_t pbytes = 0;
+    if (cr.cProperties < 0 ||
+        (cr.cProperties > 0 && (__builtin_mul_overflow((size_t)cr.cProperties, sizeof(int), &pbytes) || !cr.pProperties || !tt_mem_readable(cr.pProperties, pbytes)))) {
+        node->Release();
+        return E_INVALIDARG;
+    }
 
     std::vector<int> props;
     if (cr.cProperties > 0) {
-        if (!cr.pProperties || !tt_mem_readable(cr.pProperties, (size_t)cr.cProperties * sizeof(int))) {
-            node->Release();
-            return E_INVALIDARG;
-        }
+        if (!tt::try_alloc_probe(pbytes)) { node->Release(); return E_OUTOFMEMORY; }
         props.resize((size_t)cr.cProperties);
-        memcpy(props.data(), cr.pProperties, (size_t)cr.cProperties * sizeof(int));
+        if (!tt_peek_copy(props.data(), cr.pProperties, pbytes)) { node->Release(); return E_INVALIDARG; }
     }
 
     const UiaCondition_ *cond = nullptr;
@@ -6808,9 +6858,11 @@ static WINAPI HRESULT tt_UiaGetUpdatedCache(void *huianode, UiaCacheRequest_ *ca
     if (cond && !eval_condition(target, cond, 0)) {
         /* Walk upward until normalized condition holds */
         void *cur = navigate_one_step(target, Nav_Parent);
-        int guard = 0;
+        std::unordered_set<UiaNodeKey, UiaNodeKeyHash> up_seen;
         bool matched = false;
-        while (cur && guard++ < 64) {
+        while (cur) {
+            UiaNodeKey k = uia_node_key(cur);
+            if ((k.prov || k.hwnd) && !up_seen.insert(k).second) break;
             if (eval_condition(cur, cond, 0)) { matched = true; break; }
             void *p = navigate_one_step(cur, Nav_Parent);
             tt_UiaNodeRelease(cur);
@@ -6850,9 +6902,11 @@ static WINAPI HRESULT tt_UiaNavigate(void *huianode, int dir, UiaCondition_ *nav
     node->Release();
 
     void *cur = navigate_one_step(huianode, dir);
-    int guard = 0;
+    std::unordered_set<UiaNodeKey, UiaNodeKeyHash> nav_seen;
     bool matched = false;
-    while (cur && guard++ < 512) {
+    while (cur) {
+        UiaNodeKey k = uia_node_key(cur);
+        if ((k.prov || k.hwnd) && !nav_seen.insert(k).second) break;
         if (!nav_condition || eval_condition(cur, nav_condition, 0)) { matched = true; break; }
         int step = (dir == Nav_FirstChild) ? Nav_NextSibling : (dir == Nav_LastChild ? Nav_PreviousSibling : dir);
         void *next = navigate_one_step(cur, step);
@@ -6894,37 +6948,24 @@ static WINAPI HRESULT tt_UiaFind(void *huianode, UiaFindParams_ *find_params, Ui
     memcpy(&fp, find_params, sizeof fp);
     UiaCacheRequest_ cr = {};
     memcpy(&cr, cache_req, sizeof cr);
-    if (cr.cProperties < 0 || cr.cProperties > 512) { root->Release(); return E_INVALIDARG; }
+    size_t pbytes = 0;
+    if (cr.cProperties < 0 ||
+        (cr.cProperties > 0 && (__builtin_mul_overflow((size_t)cr.cProperties, sizeof(int), &pbytes) || !cr.pProperties || !tt_mem_readable(cr.pProperties, pbytes)))) {
+        root->Release();
+        return E_INVALIDARG;
+    }
 
     std::vector<int> props;
     if (cr.cProperties > 0) {
-        if (!cr.pProperties || !tt_mem_readable(cr.pProperties, (size_t)cr.cProperties * sizeof(int))) {
-            root->Release();
-            return E_INVALIDARG;
-        }
+        if (!tt::try_alloc_probe(pbytes)) { root->Release(); return E_OUTOFMEMORY; }
         props.resize((size_t)cr.cProperties);
-        memcpy(props.data(), cr.pProperties, (size_t)cr.cProperties * sizeof(int));
+        if (!tt_peek_copy(props.data(), cr.pProperties, pbytes)) { root->Release(); return E_INVALIDARG; }
     }
 
     std::vector<void *> matched;
-    struct FindKey {
-        uintptr_t prov;
-        uintptr_t hwnd;
-        bool operator==(const FindKey &o) const { return prov == o.prov && hwnd == o.hwnd; }
-    };
-    struct FindKeyHash {
-        size_t operator()(const FindKey &k) const { return (size_t)(k.prov ^ (k.hwnd * 0x9e3779b9u)); }
-    };
-    std::unordered_set<FindKey, FindKeyHash> seen;
-    auto find_key = [](void *h) -> FindKey {
-        UiaNode *u = acquire_node(h);
-        if (!u) return { 0, 0 };
-        pthread_mutex_lock(&g_uia_lock);
-        FindKey k{ u->prov_holder ? (uintptr_t)u->prov_holder->prov : 0, (uintptr_t)u->hwnd };
-        pthread_mutex_unlock(&g_uia_lock);
-        tt_UiaNodeRelease(u);
-        return k;
-    };
+    using FindKey = UiaNodeKey;
+    std::unordered_set<FindKey, UiaNodeKeyHash> seen;
+    auto find_key = uia_node_key;
     const int max_depth = fp.MaxDepth;
 
     auto dfs = [&](auto &&self, void *cur, int depth, bool at_root) -> void {
@@ -6989,8 +7030,10 @@ static WINAPI HRESULT tt_UiaFind(void *huianode, UiaFindParams_ *find_params, Ui
 
     auto find_next_sibling_in_view = [&](void *start) -> void * {
         void *cur = acquire_node(start);
-        int up_guard = 0;
-        while (cur && up_guard++ < 64) {
+        std::unordered_set<FindKey, UiaNodeKeyHash> up_seen;
+        while (cur) {
+            FindKey uk = find_key(cur);
+            if ((uk.prov || uk.hwnd) && !up_seen.insert(uk).second) break;
             void *nx = navigate_one_step(cur, Nav_NextSibling);
             if (nx) { tt_UiaNodeRelease(cur); return nx; }
             if (!cr.pViewCondition) { tt_UiaNodeRelease(cur); return nullptr; }
@@ -7225,9 +7268,19 @@ static WINAPI HRESULT tt_UiaAddEvent(void *huianode, int event_id, UiaEventCallb
     *huiaevent = nullptr;
     if (!huianode || !callback || !tt_code_callable((const void *)callback) || !cache_req || !tt_mem_readable(cache_req, sizeof *cache_req))
         return E_INVALIDARG;
-    if (prop_ids_count < 0 || prop_ids_count > 512) return E_INVALIDARG;
-    if (prop_ids_count > 0 && (!prop_ids || !tt_mem_readable(prop_ids, (size_t)prop_ids_count * sizeof(int))))
+    size_t pbytes = 0;
+    if (prop_ids_count < 0 ||
+        (prop_ids_count > 0 && (__builtin_mul_overflow((size_t)prop_ids_count, sizeof(int), &pbytes) || !prop_ids || !tt_mem_readable(prop_ids, pbytes))))
         return E_INVALIDARG;
+    if (prop_ids_count > 0 && !tt::try_alloc_probe(pbytes)) return E_OUTOFMEMORY;
+
+    UiaCacheRequest_ cr = {};
+    memcpy(&cr, cache_req, sizeof cr);
+    size_t cbytes = 0;
+    bool copy_cache_props = cr.cProperties > 0 && cr.pProperties &&
+        !__builtin_mul_overflow((size_t)cr.cProperties, sizeof(int), &cbytes) &&
+        tt_mem_readable(cr.pProperties, cbytes);
+    if (copy_cache_props && !tt::try_alloc_probe(cbytes)) return E_OUTOFMEMORY;
 
     UiaNode *node = acquire_node(huianode);
     if (!node) return E_INVALIDARG;
@@ -7239,14 +7292,11 @@ static WINAPI HRESULT tt_UiaAddEvent(void *huianode, int event_id, UiaEventCallb
     sub->c_callback = callback;
     if (prop_ids_count > 0) {
         sub->prop_ids.resize((size_t)prop_ids_count);
-        memcpy(sub->prop_ids.data(), prop_ids, (size_t)prop_ids_count * sizeof(int));
+        if (!tt_peek_copy(sub->prop_ids.data(), prop_ids, pbytes)) { sub->release(); node->Release(); return E_INVALIDARG; }
     }
-    UiaCacheRequest_ cr = {};
-    memcpy(&cr, cache_req, sizeof cr);
-    if (cr.cProperties > 0 && cr.cProperties <= 512 && cr.pProperties &&
-        tt_mem_readable(cr.pProperties, (size_t)cr.cProperties * sizeof(int))) {
+    if (copy_cache_props) {
         sub->cache_props.resize((size_t)cr.cProperties);
-        memcpy(sub->cache_props.data(), cr.pProperties, (size_t)cr.cProperties * sizeof(int));
+        if (!tt_peek_copy(sub->cache_props.data(), cr.pProperties, cbytes)) sub->cache_props.clear();
     }
     IRawElementProviderSimple_ *p = nullptr;
     bool disc = false;

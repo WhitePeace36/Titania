@@ -88,6 +88,8 @@ struct Combo : tt::ctl_base {
     int closed_w;       /* the width before a wider drop-down */
     HANDLE font;
     wndproc_t edit_old, list_old;
+    bool in_list = false;
+    ~Combo() { if (in_list) tt_combo_forget(hwnd); }
 };
 
 UINT type_of(const Combo *c) { UINT t = c->style & 3; return t ? t : CBS_SIMPLE; }
@@ -157,10 +159,12 @@ void measure(Combo *c)
     if (owner_draw(c) && c->parent) {
         MEASUREITEMSTRUCT_ mi = { 3 /* ODT_COMBOBOX */, (UINT)ctl_id(c->hwnd), (UINT)-1, 0, (UINT)(fh + 2), 0 };
         send(c->parent, 0x002C /* WM_MEASUREITEM */, (WPARAM)ctl_id(c->hwnd), (LPARAM)&mi);
+        if (c->dead) return;
         c->field_h = (int)mi.itemHeight;
         if (c->style & CBS_OWNERDRAWFIXED) {
             MEASUREITEMSTRUCT_ m0 = { 3, (UINT)ctl_id(c->hwnd), 0, 0, (UINT)fh, 0 };
             send(c->parent, 0x002C, (WPARAM)ctl_id(c->hwnd), (LPARAM)&m0);
+            if (c->dead) return;
             item_h = (int)m0.itemHeight;
         }
     }
@@ -638,7 +642,7 @@ LRESULT create(HWND h, const CREATESTRUCT_ *cs_in)
     c->hwnd = h; c->parent = cs->parent; c->style = (UINT)cs->style; c->unicode = !tw || tw->unicode;
     c->v6 = comctl_v6_active();
     c->min_visible = 30; c->sel_at_drop = -1;
-    pthread_mutex_lock(&combos_lock); c->next = combos; combos = c; pthread_mutex_unlock(&combos_lock);
+    pthread_mutex_lock(&combos_lock); c->next = combos; combos = c; c->in_list = true; pthread_mutex_unlock(&combos_lock);
     /* as on Windows the combo has no frame or scroll bars of its own: those belong to its list */
     DWORD orig_scroll = tw ? (tw->style & 0x00300000u /* WS_HSCROLL | WS_VSCROLL */) : 0;
     if (tw && ((tw->style & 0x00B00000 /* WS_BORDER | WS_HSCROLL | WS_VSCROLL */) || (tw->exstyle & 0x200 /* WS_EX_CLIENTEDGE */))) {
@@ -672,6 +676,7 @@ LRESULT create(HWND h, const CREATESTRUCT_ *cs_in)
         c->edit_old = (wndproc_t)subclass(c->edit, -4 /* GWLP_WNDPROC */, (LONG_PTR)edit_sub);
     }
     measure(c);
+    if (c->dead) return -1;
     c->dropped_h = cs->cy;
     if (drops(c)) {
         c->resizing = true;
@@ -836,6 +841,7 @@ LRESULT WINAPI combo_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (!(c->style & CBS_OWNERDRAWFIXED)) {
             int old_fh = c->field_h;
             measure(c);
+            if (c->dead) return 0;
             if (drops(c)) c->dropped_h += c->field_h - old_fh;
             if (drops(c) && !c->dropped) { c->resizing = true; set_pos(h, nullptr, 0, 0, width(c), closed_h(c), 0x16); c->resizing = false; }
         }
@@ -1017,7 +1023,7 @@ LRESULT WINAPI combo_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 void tt_combo_forget(HWND h)
 {
     tt::ScopedLock l(combos_lock);
-    for (Combo **pp = &combos; *pp; pp = &(*pp)->next) if ((*pp)->hwnd == h) { *pp = (*pp)->next; break; }
+    for (Combo **pp = &combos; *pp; pp = &(*pp)->next) if ((*pp)->hwnd == h) { (*pp)->in_list = false; *pp = (*pp)->next; break; }
 }
 
 bool tt_is_combobox(HWND h)

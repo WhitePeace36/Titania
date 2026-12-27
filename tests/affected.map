@@ -16931,3 +16931,18 @@ src/gdiplus_metafile.cpp             ^test_h20_s2_gfx_p1_1440\b
 src/wayland_input.cpp                ^test_h20_s2_gfx_p1_1440\b
 src/vulkan32.h                       ^test_h20_s2_gfx_p1_1440\b
 tests/test_h20_s2_gfx_p1_1440.c      ^test_h20_s2_gfx_p1_1440\b
+# Bug Hunt 20 Slice 3 P0 & P1 (H20-S3-01..07,09..12)
+src/controls_ref.h                   ^test_h20_s3_ui_p0_1440\b
+src/user32_geom.cpp                  ^test_h20_s3_ui_p0_1440\b
+src/user32_window.cpp                ^test_h20_s3_ui_p0_1440\b
+src/combobox.cpp                     ^test_h20_s3_ui_p0_1440\b
+src/syslink.cpp                      ^test_h20_s3_ui_p0_1440\b
+src/shobj.cpp                        ^test_h20_s3_ui_p0_1440\b
+src/dde.cpp                          ^test_h20_s3_ui_p0_1440\b
+src/menu.cpp                         ^test_h20_s3_ui_p0_1440\b
+src/comctl32.cpp                     ^test_h20_s3_ui_p0_1440\b
+src/richedit.cpp                     ^test_h20_s3_ui_p0_1440\b
+src/uiautomation.cpp                 ^test_h20_s3_ui_p0_1440\b
+src/uia_patterns.inc                 ^test_h20_s3_ui_p0_1440\b
+src/shell32_pidl.cpp                 ^test_h20_s3_ui_p0_1440\b
+tests/test_h20_s3_ui_p0_1440.c       ^test_h20_s3_ui_p0_1440\b

@@ -1,5 +1,6 @@
 /* user32_window.cpp: WinEvent hooks, CreateWindow, update regions, DestroyWindow, ShowWindow, the window tree, FindWindow and EnumWindows (split from user32.cpp) */
 #include "user32_internal.h"
+#include "controls_ref.h"
 #include "user_focus.h"
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
@@ -2163,9 +2164,13 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
     unpromote_owners_locked(w);
     free(w->title);   /* readers on other threads hold win_lock; the struct stays, its title (up to 1 MiB) need not */
     w->title = NULL;
+    void *orphan_ctl = nullptr;
+    const tt::ctl_ops *orphan_ops = nullptr;
     uint8_t *extra = w->extra;   /* other threads copy it under win_lock (extra_copy), this one is its own */
+    tt::tt_ctl_destroy_locked(w, &orphan_ctl, &orphan_ops);
     __atomic_store_n(&w->extra, (uint8_t *)NULL, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&win_lock);
+    if (orphan_ctl && orphan_ops) orphan_ops->detach(orphan_ctl);
     free(extra);
     tt_xwin_free(h);
     tt_imm_window_destroyed(how == DESTROY_THREAD_END);

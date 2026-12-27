@@ -47,6 +47,8 @@
 #include <time.h>
 #include <unistd.h>
 #include <algorithm>
+#include <memory>
+#include <new>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -1082,10 +1084,13 @@ std::unordered_set<uintptr_t> g_bds;
 bool bd_valid(const void *p)
 {
     if (!p) return false;
-    tt::ScopedLock l(g_bd_lock);
-    if (!g_bds.count((uintptr_t)p) || !tt_mem_readable(p, sizeof(bd_head))) return false;
-    const bd_head *h = (const bd_head *)p;
-    return h->magic == BD_MAGIC && h->total >= sizeof(bd_head) && h->total <= BD_MAX_TOTAL;
+    {
+        tt::ScopedLock l(g_bd_lock);
+        if (!g_bds.count((uintptr_t)p)) return false;
+    }
+    bd_head h = {};
+    if (!tt_peek_copy(&h, p, sizeof h)) return false;
+    return h.magic == BD_MAGIC && h.total >= sizeof(bd_head) && h.total <= BD_MAX_TOTAL;
 }
 bool bd_add(void **bd, uint32_t type, const void *data, uint32_t size, bool reject_dup_label = false)
 {
@@ -1180,6 +1185,37 @@ void pns_destroy(void *d)
     close(n->fd);
     delete n;
 }
+static NTSTATUS pns_bd_snapshot(const void *bd, std::unique_ptr<uint8_t[]> &snap, bool nt_probe)
+{
+    NTSTATUS st = 0;
+    bd_head h = {};
+    if (nt_probe) {
+        if (!tt_probe_read_val((const bd_head *)bd, &h, &st)) return st;
+    } else {
+        if (!tt_peek_copy(&h, bd, sizeof h)) return (NTSTATUS)0xC000000D;
+    }
+    if (h.magic != BD_MAGIC || h.total < sizeof h || h.total > BD_MAX_TOTAL) return (NTSTATUS)0xC000000D;   /* STATUS_INVALID_PARAMETER */
+    if (nt_probe && !tt_probe_read_range(bd, h.total, &st)) return st;
+    std::unique_ptr<uint8_t[]> buf(new (std::nothrow) uint8_t[h.total]);
+    if (!buf) return (NTSTATUS)0xC0000017;   /* STATUS_NO_MEMORY */
+    if (!tt_peek_copy(buf.get(), bd, h.total)) return nt_probe ? (NTSTATUS)0xC0000005 : (NTSTATUS)0xC000000D;
+    bd_head h2 = {};
+    memcpy(&h2, buf.get(), sizeof h2);
+    if (h2.magic != BD_MAGIC || h2.total != h.total) return (NTSTATUS)0xC000000D;
+    const uint8_t *p = buf.get() + sizeof h2, *end = buf.get() + h2.total;
+    while (p < end) {
+        bd_entry e;
+        if ((size_t)(end - p) < sizeof e) return (NTSTATUS)0xC000000D;
+        memcpy(&e, p, sizeof e);
+        if (e.size > (size_t)(end - p) - sizeof e) return (NTSTATUS)0xC000000D;
+        size_t padded = ((size_t)e.size + 3) & ~(size_t)3;
+        if (padded > (size_t)(end - p) - sizeof e) return (NTSTATUS)0xC000000D;
+        p += sizeof e + padded;
+    }
+    snap = std::move(buf);
+    return 0;
+}
+
 HANDLE pns_open(void *sa, const void *bd, const WCHAR *alias, bool create, bool alias_optional = false, DWORD access = 0, bool inherit = false, bool bd_probed = false)
 {
     tt_sa_copy own;
@@ -1190,24 +1226,20 @@ HANDLE pns_open(void *sa, const void *bd, const WCHAR *alias, bool create, bool 
         return NULL;
     }
     if (refused) sa_p = &own.own;
-    std::vector<uint8_t> bd_snap;
+    std::unique_ptr<uint8_t[]> bd_snap;
     if (!bd_probed) {
-        bool ok = false;
+        bool known = false;
         if (bd) {
             tt::ScopedLock l(g_bd_lock);
-            if (g_bds.count((uintptr_t)bd) && tt_mem_readable(bd, sizeof(bd_head))) {
-                bd_head hdr;
-                memcpy(&hdr, bd, sizeof hdr);
-                if (hdr.magic == BD_MAGIC && hdr.total >= sizeof(bd_head) && hdr.total <= BD_MAX_TOTAL &&
-                    tt_mem_readable(bd, hdr.total)) {
-                    bd_snap.resize(hdr.total);
-                    memcpy(bd_snap.data(), bd, hdr.total);
-                    ok = true;
-                }
-            }
+            known = g_bds.count((uintptr_t)bd) != 0;
         }
-        if (!ok) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
-        bd = bd_snap.data();
+        if (!known) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+        NTSTATUS bst = pns_bd_snapshot(bd, bd_snap, false);
+        if (bst) {
+            tt_set_last_error(bst == (NTSTATUS)0xC0000017 ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
+            return NULL;
+        }
+        bd = bd_snap.get();
     }
     std::vector<WCHAR> alias_buf;
     if (alias) {
@@ -1457,35 +1489,6 @@ static WINAPI BOOLEAN tt_ClosePrivateNamespace(HANDLE h, ULONG flags)
     return TRUE;
 }
 
-/* ---- ntdll: NtCreatePrivateNamespace / NtOpenPrivateNamespace / NtDeletePrivateNamespace ----
- * The boundary descriptor comes from the program: probed (zero-syscall, a consumed guard page keeps
- * STATUS_GUARD_PAGE_VIOLATION), snapshotted into host memory, and walked entry by entry inside the snapshot so a
- * concurrent writer cannot mutate h.total/e.size before bd_key reads it. The alias (the attributes' name) is
- * optional: Windows programs reach an ntdll namespace through RootDirectory. */
-static NTSTATUS pns_bd_probe(const void *bd, std::vector<uint8_t> &snap)
-{
-    NTSTATUS st = 0;
-    bd_head h;
-    if (!tt_probe_read_val((const bd_head *)bd, &h, &st)) return st;
-    if (h.magic != BD_MAGIC || h.total < sizeof h || h.total > (1u << 20)) return (NTSTATUS)0xC000000D;   /* STATUS_INVALID_PARAMETER */
-    if (!tt_probe_read_range(bd, h.total, &st)) return st;
-    snap.resize(h.total);
-    memcpy(snap.data(), bd, h.total);
-    bd_head h2;
-    memcpy(&h2, snap.data(), sizeof h2);
-    if (h2.magic != BD_MAGIC || h2.total != h.total) return (NTSTATUS)0xC000000D;
-    const uint8_t *p = snap.data() + sizeof h2, *end = snap.data() + h2.total;
-    while (p < end) {
-        bd_entry e;
-        if ((size_t)(end - p) < sizeof e) return (NTSTATUS)0xC000000D;
-        memcpy(&e, p, sizeof e);
-        if (e.size > (size_t)(end - p) - sizeof e) return (NTSTATUS)0xC000000D;
-        size_t padded = ((size_t)e.size + 3) & ~(size_t)3;
-        if (padded > (size_t)(end - p) - sizeof e) return (NTSTATUS)0xC000000D;
-        p += sizeof e + padded;
-    }
-    return 0;
-}
 static NTSTATUS pns_err_nt(DWORD e)
 {
     switch (e) {
@@ -1502,11 +1505,11 @@ static NTSTATUS pns_err_nt(DWORD e)
 NTSTATUS tt_pns_open_nt(void *sa, const void *bd, const WCHAR *alias, bool create, DWORD access, bool inherit, HANDLE *out)
 {
     if (!bd) return (NTSTATUS)0xC000000D;
-    std::vector<uint8_t> snap;
-    if (NTSTATUS st = pns_bd_probe(bd, snap)) return st;
+    std::unique_ptr<uint8_t[]> snap;
+    if (NTSTATUS st = pns_bd_snapshot(bd, snap, true)) return st;
     if (alias) for (const WCHAR *c = alias; *c; c++) if (*c == '\\') return (NTSTATUS)0xC0000033;   /* STATUS_OBJECT_NAME_INVALID */
     DWORD saved = tt_get_last_error();
-    HANDLE h = pns_open(sa, snap.data(), alias, create, true, access, inherit, /*bd_probed=*/true);
+    HANDLE h = pns_open(sa, snap.get(), alias, create, true, access, inherit, /*bd_probed=*/true);
     DWORD e = h ? 0 : tt_get_last_error();
     tt_set_last_error(saved);
     if (!h) return pns_err_nt(e);

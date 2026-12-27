@@ -129,7 +129,6 @@ constexpr UINT DDE_FACK_ = 0x8000;
 constexpr UINT DDE_FBUSY_ = 0x4000;
 constexpr UINT DDE_FNOTPROCESSED_ = 0x0000;
 
-constexpr size_t MAX_DDE_DATA_BYTES = 256u * 1024u * 1024u;
 constexpr size_t MAX_DDE_STRING_CHARS = 65535u;
 
 static inline HANDLE cbr_block() { return (HANDLE)(intptr_t)-1; }
@@ -205,10 +204,37 @@ struct DdeString {
     }
 };
 
+struct DdeBytes {
+    uint8_t *p = nullptr;
+    size_t n = 0;
+    DdeBytes() = default;
+    ~DdeBytes() { free(p); }
+    DdeBytes(const DdeBytes &) = delete;
+    DdeBytes &operator=(const DdeBytes &) = delete;
+    DdeBytes(DdeBytes &&o) noexcept : p(o.p), n(o.n) { o.p = nullptr; o.n = 0; }
+    DdeBytes &operator=(DdeBytes &&o) noexcept
+    {
+        if (this != &o) { free(p); p = o.p; n = o.n; o.p = nullptr; o.n = 0; }
+        return *this;
+    }
+    uint8_t *data() const { return p; }
+    size_t size() const { return n; }
+    bool empty() const { return n == 0; }
+    bool resize_zero(size_t want)
+    {
+        if (want <= n) { n = want; return true; }
+        uint8_t *q = p ? (uint8_t *)realloc(p, want) : (uint8_t *)calloc(1, want);
+        if (!q) return false;
+        if (p) memset(q + n, 0, want - n);
+        p = q; n = want;
+        return true;
+    }
+};
+
 struct DdeData {
     HANDLE handle = nullptr;
     DWORD owner_inst = 0;
-    std::vector<uint8_t> bytes;
+    DdeBytes bytes;
     UINT fmt = 0;
     bool app_owned = false;
     uint32_t access_count = 0;
@@ -424,7 +450,7 @@ static HANDLE hsz_intern_locked(DWORD inst_id, const std::u16string &text, bool 
 static HANDLE data_alloc_locked(DWORD inst_id, const void *src, size_t cb, size_t off, UINT fmt, bool app_owned)
 {
     size_t total = 0;
-    if (__builtin_add_overflow(cb, off, &total) || total > MAX_DDE_DATA_BYTES) return nullptr;
+    if (__builtin_add_overflow(cb, off, &total) || total > (size_t)UINT32_MAX) return nullptr;
     uintptr_t hval = 0;
     for (uint32_t tries = 0; tries < 0x100000u; tries++) {
         uint32_t seq = next_data_id++;
@@ -439,7 +465,7 @@ static HANDLE data_alloc_locked(DWORD inst_id, const void *src, size_t cb, size_
     d->owner_inst = inst_id;
     d->fmt = fmt;
     d->app_owned = app_owned;
-    d->bytes.assign(total, 0);
+    if (total > 0 && !d->bytes.resize_zero(total)) return nullptr;
     if (src && cb > 0) memcpy(d->bytes.data() + off, src, cb);
     HANDLE res = d->handle;
     data_handles[hval] = std::move(d);
@@ -1118,19 +1144,23 @@ static LRESULT raw_dde_srv_proc_common(HWND h, UINT m, WPARAM wp, LPARAM lp, boo
         }
         bool sent_data = false;
         if (ret && ret != cbr_block()) {
-            std::vector<uint8_t> dbytes;
+            DdeBytes dbytes;
             UINT dfmt = wFmt;
             bool found_data = false;
             pthread_mutex_lock(&dde_lock);
             if (DdeData *dd = find_data_locked(ret)) {
-                dbytes = dd->bytes;
-                if (dd->fmt) dfmt = dd->fmt;
-                found_data = true;
+                bool copied = dd->bytes.empty() || dbytes.resize_zero(dd->bytes.size());
+                if (copied) {
+                    if (!dd->bytes.empty()) memcpy(dbytes.data(), dd->bytes.data(), dd->bytes.size());
+                    if (dd->fmt) dfmt = dd->fmt;
+                    found_data = true;
+                }
                 if (!dd->app_owned) data_handles.erase((uintptr_t)ret);
             }
             pthread_mutex_unlock(&dde_lock);
-            if (found_data && pack && pm) {
-                void *hg = tt_GlobalAlloc(0x2002 /* GMEM_DDESHARE | GMEM_MOVEABLE */, 4 + dbytes.size());
+            size_t alloc_sz = 0;
+            if (found_data && pack && pm && !__builtin_add_overflow((size_t)4, dbytes.size(), &alloc_sz)) {
+                void *hg = tt_GlobalAlloc(0x2002 /* GMEM_DDESHARE | GMEM_MOVEABLE */, alloc_sz);
                 if (hg) {
                     BYTE *p = (BYTE *)tt_GlobalLock(hg);
                     if (p) {
@@ -1713,7 +1743,7 @@ static HANDLE raw_client_transaction(DWORD cli_inst_id, HWND cli_hwnd, HWND srv_
                 std::unique_ptr<uint8_t[]> bounce;
                 bool read_ok = tt_peek_copy(&flags, p, 2) && tt_peek_copy(&fmt, p + 2, 2);
                 if (read_ok && pay_len > 0) {
-                    if (pay_len > MAX_DDE_DATA_BYTES) read_ok = false;
+                    if (pay_len > (size_t)UINT32_MAX) read_ok = false;
                     else {
                         bounce.reset(new (std::nothrow) uint8_t[pay_len]);
                         read_ok = bounce && tt_peek_copy(bounce.get(), p + 4, pay_len);
@@ -2226,7 +2256,7 @@ static WINAPI HANDLE tt_DdeCreateDataHandle(DWORD idInst, BYTE *pSrc, DWORD cb, 
 {
     (void)hszItem;
     size_t total = 0;
-    if (__builtin_add_overflow((size_t)cb, (size_t)cbOff, &total) || total > MAX_DDE_DATA_BYTES) {
+    if (__builtin_add_overflow((size_t)cb, (size_t)cbOff, &total) || total > (size_t)UINT32_MAX) {
         pthread_mutex_lock(&dde_lock);
         set_entry_err_locked(idInst, DMLERR_INVALIDPARAMETER_);
         pthread_mutex_unlock(&dde_lock);
@@ -2270,14 +2300,21 @@ static WINAPI HANDLE tt_DdeCreateDataHandle(DWORD idInst, BYTE *pSrc, DWORD cb, 
 static WINAPI HANDLE tt_DdeAddData(HANDLE hData, BYTE *pSrc, DWORD cb, DWORD cbOff)
 {
     size_t total = 0;
-    if (__builtin_add_overflow((size_t)cb, (size_t)cbOff, &total) || total > MAX_DDE_DATA_BYTES) {
+    if (__builtin_add_overflow((size_t)cb, (size_t)cbOff, &total) || total > (size_t)UINT32_MAX) {
         return nullptr;
     }
     std::unique_ptr<uint8_t[]> bounce;
     if (pSrc && cb > 0) {
         if (!tt_mem_readable(pSrc, cb)) return nullptr;
         bounce.reset(new (std::nothrow) uint8_t[cb]);
-        if (!bounce || !tt_peek_copy(bounce.get(), pSrc, cb)) return nullptr;
+        if (!bounce) {
+            pthread_mutex_lock(&dde_lock);
+            if (DdeData *d = find_data_locked(hData)) set_inst_err_locked(d->owner_inst, DMLERR_MEMORY_ERROR_);
+            else set_thread_err_locked(DMLERR_MEMORY_ERROR_);
+            pthread_mutex_unlock(&dde_lock);
+            return nullptr;
+        }
+        if (!tt_peek_copy(bounce.get(), pSrc, cb)) return nullptr;
     }
 
     pthread_mutex_lock(&dde_lock);
@@ -2292,7 +2329,11 @@ static WINAPI HANDLE tt_DdeAddData(HANDLE hData, BYTE *pSrc, DWORD cb, DWORD cbO
         pthread_mutex_unlock(&dde_lock);
         return nullptr;
     }
-    if (total > d->bytes.size()) d->bytes.resize(total, 0);
+    if (total > d->bytes.size() && !d->bytes.resize_zero(total)) {
+        set_inst_err_locked(d->owner_inst, DMLERR_MEMORY_ERROR_);
+        pthread_mutex_unlock(&dde_lock);
+        return nullptr;
+    }
     if (bounce && cb > 0) memcpy(d->bytes.data() + cbOff, bounce.get(), cb);
     pthread_mutex_unlock(&dde_lock);
     return hData;
@@ -2317,17 +2358,22 @@ static WINAPI DWORD tt_DdeGetData(HANDLE hData, BYTE *pDst, DWORD cbMax, DWORD c
         pthread_mutex_unlock(&dde_lock);
         return 0;
     }
-    std::vector<uint8_t> copy(d->bytes.begin() + cbOff, d->bytes.begin() + cbOff + n);
+    std::unique_ptr<uint8_t[]> copy(new (std::nothrow) uint8_t[n]);
     DWORD owner = d->owner_inst;
+    if (!copy) {
+        set_inst_err_locked(owner, DMLERR_MEMORY_ERROR_);
+        pthread_mutex_unlock(&dde_lock);
+        return 0;
+    }
+    memcpy(copy.get(), d->bytes.data() + cbOff, n);
     pthread_mutex_unlock(&dde_lock);
 
-    if (!tt_mem_writable(pDst, n)) {
+    if (!tt_poke_copy(pDst, copy.get(), n)) {
         pthread_mutex_lock(&dde_lock);
         set_inst_err_locked(owner, DMLERR_INVALIDPARAMETER_);
         pthread_mutex_unlock(&dde_lock);
         return 0;
     }
-    memcpy(pDst, copy.data(), n);
     return (DWORD)n;
 }
 
@@ -2847,10 +2893,10 @@ static WINAPI HANDLE tt_DdeClientTransaction(BYTE *pData, DWORD cbData, HANDLE h
 
     /* Probe raw input buffer BEFORE locking or consuming EC_ENABLEONE_ */
     bool raw_in_data = (base_type == XTYP_POKE_ || base_type == XTYP_EXECUTE_) && (cbData != 0xFFFFFFFFu);
-    std::vector<uint8_t> raw_in_copy;
+    DdeBytes raw_in_copy;
     if (raw_in_data) {
         if ((base_type == XTYP_EXECUTE_ && !pData && cbData == 0) ||
-            cbData > MAX_DDE_DATA_BYTES || (cbData > 0 && (!pData || !tt_mem_readable(pData, cbData)))) {
+            (cbData > 0 && (!pData || !tt_mem_readable(pData, cbData)))) {
             DWORD err = (base_type == XTYP_EXECUTE_ && !pData && cbData == 0) ? DMLERR_MEMORY_ERROR_ : DMLERR_INVALIDPARAMETER_;
             pthread_mutex_lock(&dde_lock);
             if (DdeConv *c = find_conv_locked(hConv)) set_inst_err_locked(c->inst_id, err);
@@ -2859,8 +2905,20 @@ static WINAPI HANDLE tt_DdeClientTransaction(BYTE *pData, DWORD cbData, HANDLE h
             return nullptr;
         }
         if (cbData > 0) {
-            raw_in_copy.resize(cbData);
-            memcpy(raw_in_copy.data(), pData, cbData);
+            if (!raw_in_copy.resize_zero(cbData)) {
+                pthread_mutex_lock(&dde_lock);
+                if (DdeConv *c = find_conv_locked(hConv)) set_inst_err_locked(c->inst_id, DMLERR_MEMORY_ERROR_);
+                else set_thread_err_locked(DMLERR_MEMORY_ERROR_);
+                pthread_mutex_unlock(&dde_lock);
+                return nullptr;
+            }
+            if (!tt_peek_copy(raw_in_copy.data(), pData, cbData)) {
+                pthread_mutex_lock(&dde_lock);
+                if (DdeConv *c = find_conv_locked(hConv)) set_inst_err_locked(c->inst_id, DMLERR_INVALIDPARAMETER_);
+                else set_thread_err_locked(DMLERR_INVALIDPARAMETER_);
+                pthread_mutex_unlock(&dde_lock);
+                return nullptr;
+            }
         }
     }
 
@@ -2904,7 +2962,7 @@ static WINAPI HANDLE tt_DdeClientTransaction(BYTE *pData, DWORD cbData, HANDLE h
             pthread_mutex_unlock(&dde_lock);
             return nullptr;
         }
-        std::vector<uint8_t> raw_payload;
+        DdeBytes raw_payload;
         if (base_type == XTYP_POKE_ || base_type == XTYP_EXECUTE_) {
             if (cbData == 0xFFFFFFFFu) {
                 DdeData *pd = find_data_locked((HANDLE)pData);
@@ -2913,7 +2971,14 @@ static WINAPI HANDLE tt_DdeClientTransaction(BYTE *pData, DWORD cbData, HANDLE h
                     pthread_mutex_unlock(&dde_lock);
                     return nullptr;
                 }
-                raw_payload = pd->bytes;
+                if (!pd->bytes.empty()) {
+                    if (!raw_payload.resize_zero(pd->bytes.size())) {
+                        cli->last_error = DMLERR_MEMORY_ERROR_;
+                        pthread_mutex_unlock(&dde_lock);
+                        return nullptr;
+                    }
+                    memcpy(raw_payload.data(), pd->bytes.data(), pd->bytes.size());
+                }
             } else {
                 raw_payload = std::move(raw_in_copy);
             }

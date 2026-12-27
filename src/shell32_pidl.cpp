@@ -1044,7 +1044,7 @@ public:
             DWORD disp = (flags & 0x2u /* TSF_OVERWRITE_EXIST */) ? 2u /* CREATE_ALWAYS */ : 1u /* CREATE_NEW */;
             HANDLE hf = cf(full.c_str(), 0x40000000u /* GENERIC_WRITE */, 3u, nullptr, disp, dwAttributes ? dwAttributes : 0x80u, nullptr);
             if (hf == (HANDLE)(intptr_t)-1) return last_err_hr();
-            if (ullSize > 0 && ullSize <= (64ull << 20)) {
+            if (ullSize > 0 && ullSize <= (uint64_t)INT64_MAX) {
                 auto sfpe = TT_BUILTIN_FN("kernel32", SetFilePointerEx, BOOL, HANDLE, int64_t, int64_t *, DWORD);
                 auto seof = TT_BUILTIN_FN("kernel32", SetEndOfFile, BOOL, HANDLE);
                 if (sfpe && seof && sfpe(hf, (int64_t)ullSize, nullptr, 0)) seof(hf);

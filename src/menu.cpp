@@ -2443,13 +2443,17 @@ static WINAPI BOOL tt_TrackPopupMenuEx(HMENU h, UINT flags, int x, int y, HWND w
     if (!m) { tt_set_last_error(1401 /* ERROR_INVALID_MENU_HANDLE */); return FALSE; }
     if (!tt_window_get(w)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     if (cur) { tt_set_last_error(1446 /* ERROR_POPUP_ALREADY_ACTIVE */); return FALSE; }
-    if (tpm && tpm->cbSize != sizeof *tpm) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    TPMPARAMS_ tpm_snap = {};
+    if (tpm) {
+        if (!tt_peek_copy(&tpm_snap, tpm, sizeof tpm_snap)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+        if (tpm_snap.cbSize != sizeof tpm_snap) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    }
     menu_hold hold;
     std::unique_ptr<tracker> tp(new (std::nothrow) tracker);
     if (!tp) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     tracker &t = *tp;
     t.owner = w; t.flags = flags; t.root = std::move(m);
-    if (tpm) t.exclude = tpm->rcExclude;
+    if (tpm) t.exclude = tpm_snap.rcExclude;
     DWORD saved_err = tt_get_last_error();
     bool chosen = false, aborted = false;
     {

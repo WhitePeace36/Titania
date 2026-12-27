@@ -374,7 +374,6 @@ static HRESULT uia_prov_sa_to_tr_array(SAFEARRAY *sa, bool is_v8, IUIAutomationT
         if (sa_get_vartype(sa, &vt) == S_OK && sa_get_lbound(sa, 1, &lb) == S_OK &&
             sa_get_ubound(sa, 1, &ub) == S_OK && ub >= lb) {
             size_t cnt = (size_t)((int64_t)ub - (int64_t)lb + 1);
-            if (cnt > 4096) cnt = 4096;
             for (size_t i = 0; i < cnt; ++i) {
                 LONG idx = lb + (LONG)i;
                 IUnknown *unk = nullptr;
@@ -432,7 +431,6 @@ static HRESULT uia_prov_sa_to_elem_array(SAFEARRAY *sa, bool is_v8, IUIAutomatio
         if (sa_get_vartype(sa, &vt) == S_OK && sa_get_lbound(sa, 1, &lb) == S_OK &&
             sa_get_ubound(sa, 1, &ub) == S_OK && ub >= lb) {
             size_t cnt = (size_t)((int64_t)ub - (int64_t)lb + 1);
-            if (cnt > 4096) cnt = 4096;
             for (size_t i = 0; i < cnt; ++i) {
                 LONG idx = lb + (LONG)i;
                 IUnknown *unk = nullptr;
@@ -1784,9 +1782,10 @@ public:
         std::vector<UINT> evs;
         if (winEvents) {
             size_t cnt = 0, bytes = 0;
-            if (!sa_validate_1d(winEvents, sizeof(UINT), VT_EMPTY, false, 4096, &cnt, &bytes))
+            if (!sa_validate_1d(winEvents, sizeof(UINT), VT_EMPTY, false, &cnt, &bytes))
                 return E_INVALIDARG;
             if (cnt > 0) {
+                if (!tt::try_alloc_probe(bytes)) return E_OUTOFMEMORY;
                 UINT *data = nullptr;
                 if (sa_access(winEvents, (void **)&data) < 0 || !data) {
                     if (data) sa_unaccess(winEvents);
@@ -1858,9 +1857,10 @@ class ComProxyFactoryMapping final : public tt::Com<ComProxyFactoryMapping, IUIA
     {
         if (!sa) return S_OK;
         size_t cnt = 0, bytes = 0;
-        if (!sa_validate_1d(sa, sizeof(IUnknown *), VT_EMPTY, true, 1024, &cnt, &bytes))
+        if (!sa_validate_1d(sa, sizeof(IUnknown *), VT_EMPTY, true, &cnt, &bytes))
             return E_INVALIDARG;
         if (cnt == 0) return S_OK;
+        if (!tt::try_alloc_probe(bytes)) return E_OUTOFMEMORY;
         tt::CallRefs refs;
         auto *raw_ptrs = new (std::nothrow) std::vector<IUnknown *>(cnt);
         auto *staged = new (std::nothrow) std::vector<EntrySlot *>();
@@ -2156,9 +2156,10 @@ public:
     {
         if (!h) return E_POINTER;
         size_t bytes = 0;
-        if (changesCount < 0 || changesCount > 512 ||
+        if (changesCount < 0 ||
             (changesCount > 0 && (__builtin_mul_overflow((size_t)changesCount, sizeof(int), &bytes) || !changeTypes || !tt_mem_readable(changeTypes, bytes))))
             return E_INVALIDARG;
+        if (changesCount > 0 && !tt::try_alloc_probe(bytes)) return E_OUTOFMEMORY;
         UiaSelfPin<ComEventHandlerGroup> self_pin(this);
         if (!tt::com_addref_safe(h)) return E_INVALIDARG;
         tt::CallRefs refs;
@@ -2191,9 +2192,10 @@ public:
     {
         if (!h) return E_POINTER;
         size_t bytes = 0;
-        if (cnt < 0 || cnt > 512 ||
+        if (cnt < 0 ||
             (cnt > 0 && (__builtin_mul_overflow((size_t)cnt, sizeof(int), &bytes) || !props || !tt_mem_readable(props, bytes))))
             return E_INVALIDARG;
+        if (cnt > 0 && !tt::try_alloc_probe(bytes)) return E_OUTOFMEMORY;
         UiaSelfPin<ComEventHandlerGroup> self_pin(this);
         if (!tt::com_addref_safe(h)) return E_INVALIDARG;
         tt::CallRefs refs;

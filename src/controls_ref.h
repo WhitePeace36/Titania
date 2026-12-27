@@ -17,6 +17,7 @@
 #pragma once
 #include "titania.h"
 #include "user.h"
+#include <new>
 
 namespace tt {
 
@@ -24,6 +25,25 @@ struct ctl_base {
     uint32_t refs = 1;
     bool dead = false;
 };
+
+struct ctl_ops {
+    void (*addref)(void *);
+    void (*detach)(void *);
+};
+
+template <class T>
+inline const ctl_ops *ctl_ops_for()
+{
+    static constexpr ctl_ops ops = {
+        [](void *p) { __atomic_add_fetch(&static_cast<T *>(p)->refs, 1u, __ATOMIC_RELAXED); },
+        [](void *p) {
+            T *s = static_cast<T *>(p);
+            __atomic_store_n(&s->dead, true, __ATOMIC_RELEASE);
+            if (__atomic_sub_fetch(&s->refs, 1u, __ATOMIC_ACQ_REL) == 0) delete s;
+        },
+    };
+    return &ops;
+}
 
 template <class T>
 struct CtlRef {
@@ -60,17 +80,22 @@ struct CtlRef {
     }
 
     explicit operator bool() const { return p != nullptr; }
-    bool alive() const { return p && !p->dead; }
+    bool alive() const { return p && !__atomic_load_n(&p->dead, __ATOMIC_ACQUIRE); }
     T *operator->() const { return p; }
     T *get() const { return p; }
 };
 
-bool tt_ctl_extra_xthread(tt_window *w, void **out);   /* user32_geom.cpp: w->extra under win_lock (its thread frees it) */
+bool tt_ctl_extra_xthread(tt_window *w, void **out);                         /* user32_geom.cpp: w->extra under win_lock */
+bool tt_ctl_attach_extra(tt_window *w, void *s, const ctl_ops *ops);         /* user32_geom.cpp: publish slot 0 + ctl_attached under win_lock */
+void *tt_ctl_pin_xthread(HWND h);                                            /* user32_geom.cpp: resolve h + read slot 0 + addref under win_lock */
+void *tt_ctl_detach_extra(tt_window *w, const ctl_ops **ops_out);            /* user32_geom.cpp: take + clear slot 0 under win_lock */
+void tt_ctl_destroy_locked(tt_window *w, void **s_out, const ctl_ops **ops_out); /* user32_geom.cpp: caller holds win_lock */
+
 template <class T>
 inline T *ctl_state(HWND h)
 {
     tt_window *w = tt_window_get(h);
-    if (!w || !w->extra || !w->ctl_attached) return nullptr;
+    if (!w || !w->extra || !__atomic_load_n(&w->ctl_attached, __ATOMIC_ACQUIRE)) return nullptr;
     void *s = nullptr;
     if (__builtin_expect(tt_thread_has_teb() && w->thread == tt_current(), 1)) s = *(void **)w->extra;
     else tt_ctl_extra_xthread(w, &s);
@@ -80,7 +105,13 @@ inline T *ctl_state(HWND h)
 template <class T>
 inline CtlRef<T> ctl_pin(HWND h)
 {
-    return CtlRef<T>(ctl_state<T>(h));
+    tt_window *w = tt_window_get(h);
+    if (!w) return CtlRef<T>();
+    if (__builtin_expect(tt_thread_has_teb() && w->thread == tt_current(), 1)) {
+        if (!w->extra || !__atomic_load_n(&w->ctl_attached, __ATOMIC_ACQUIRE)) return CtlRef<T>();
+        return CtlRef<T>(*(T **)w->extra);
+    }
+    return CtlRef<T>(static_cast<T *>(tt_ctl_pin_xthread(h)), typename CtlRef<T>::adopt_t{});
 }
 
 template <class T>
@@ -90,10 +121,16 @@ inline T *ctl_attach(HWND h)
     if (!w || !w->extra) return nullptr;
     /* what a superclass procedure stored in the slot before the control saw the window is no state pointer
      * (bug: it was taken for one: SetWindowLong(h, 0, 1) in a superclass's WM_NCCREATE crashed the control) */
-    if (w->ctl_attached && *(T **)w->extra) return *(T **)w->extra;
-    T *s = new T();
-    *(T **)w->extra = s;
-    w->ctl_attached = true;
+    if (__atomic_load_n(&w->ctl_attached, __ATOMIC_ACQUIRE)) {
+        if (T *cur = ctl_state<T>(h)) return cur;
+        return nullptr;
+    }
+    T *s = new (std::nothrow) T();
+    if (!s) return nullptr;
+    if (!tt_ctl_attach_extra(w, s, ctl_ops_for<T>())) {
+        delete s;
+        return ctl_state<T>(h);
+    }
     return s;
 }
 
@@ -101,12 +138,16 @@ template <class T>
 inline void ctl_detach(HWND h)
 {
     tt_window *w = tt_window_get(h);
-    if (!w || !w->extra || !w->ctl_attached) return;
-    T *s = *(T **)w->extra;
-    *(T **)w->extra = nullptr;
-    if (s) {
-        s->dead = true;
-        if (__atomic_sub_fetch(&s->refs, 1u, __ATOMIC_ACQ_REL) == 0) delete s;
+    if (!w) return;
+    const ctl_ops *ops = nullptr;
+    void *p = tt_ctl_detach_extra(w, &ops);
+    if (p) {
+        if (ops) ops->detach(p);
+        else {
+            T *s = static_cast<T *>(p);
+            __atomic_store_n(&s->dead, true, __ATOMIC_RELEASE);
+            if (__atomic_sub_fetch(&s->refs, 1u, __ATOMIC_ACQ_REL) == 0) delete s;
+        }
     }
 }
 

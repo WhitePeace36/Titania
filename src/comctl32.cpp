@@ -5971,7 +5971,7 @@ HRESULT il_read_dib(com_IStream *stm, HANDLE *out_dib, int *out_w, int *out_h, b
     }
     uint64_t pad = bmfh.bfOffBits - min_off;
     while (pad > 0) {
-        uint8_t skip[4096];
+        uint8_t skip[512];
         size_t chunk = pad > sizeof(skip) ? sizeof(skip) : (size_t)pad;
         hr = stm_read_all_hr(stm, skip, chunk);
         if (hr < 0) return hr;

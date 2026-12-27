@@ -1,5 +1,6 @@
 /* user32_geom.cpp: window text, the geometry APIs (split from user32.cpp) */
 #include "user32_internal.h"
+#include "controls_ref.h"
 #include "util/guest_copy.h"
 #include "util/peek_len.h"
 #include "util/rwlock.h"
@@ -2931,7 +2932,7 @@ static WINAPI BOOL tt_SetWindowPlacement(HWND h, const WINDOWPLACEMENT_ *p)
 bool tt_user32::extra_ok(const tt_window *w, int idx, size_t size)
 {
     if (!w->extra || idx < 0 || (int64_t)idx + (int64_t)size > (int64_t)w->wnd_extra) return false;
-    return !(w->ctl_attached && (size_t)idx < sizeof(void *));
+    return !(__atomic_load_n(&w->ctl_attached, __ATOMIC_ACQUIRE) && (size_t)idx < sizeof(void *));
 }
 static bool ptr_only_window_index(int idx)
 {
@@ -2964,8 +2965,85 @@ WINAPI LONG_PTR tt_user32::extra_read_xthread(tt_window *w, int idx, size_t n)
     if (!x) tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
     return r;
 }
-/* controls_ref.h ctl_state: another thread's control */
-namespace tt { bool tt_ctl_extra_xthread(tt_window *w, void **out) { return extra_copy_xthread(w, 0, out, nullptr, sizeof *out); } }
+/* controls_ref.h: cross-thread read/attach/pin/detach/cleanup of control slot 0 synchronized under win_lock */
+static std::unordered_map<const tt_window *, const tt::ctl_ops *> g_ctl_ops;
+namespace tt {
+bool tt_ctl_extra_xthread(tt_window *w, void **out)
+{
+    pthread_mutex_lock(&win_lock);
+    void *s = nullptr;
+    bool ok = w->extra && w->ctl_attached;
+    if (ok) memcpy(&s, w->extra, sizeof s);
+    pthread_mutex_unlock(&win_lock);
+    if (out) *out = s;
+    return ok;
+}
+bool tt_ctl_attach_extra(tt_window *w, void *s, const ctl_ops *ops)
+{
+    pthread_mutex_lock(&win_lock);
+    bool ok = false;
+    if (w->extra && !w->ctl_attached) {
+        memcpy(w->extra, &s, sizeof s);
+        g_ctl_ops[w] = ops;
+        __atomic_store_n(&w->ctl_attached, true, __ATOMIC_RELEASE);
+        ok = true;
+    }
+    pthread_mutex_unlock(&win_lock);
+    return ok;
+}
+void *tt_ctl_pin_xthread(HWND h)
+{
+    pthread_mutex_lock(&win_lock);
+    tt_window *w = tt_window_get(h);
+    void *s = nullptr;
+    if (w && w->extra && w->ctl_attached) {
+        memcpy(&s, w->extra, sizeof s);
+        if (s) {
+            auto it = g_ctl_ops.find(w);
+            if (it != g_ctl_ops.end() && it->second) it->second->addref(s);
+            else s = nullptr;
+        }
+    }
+    pthread_mutex_unlock(&win_lock);
+    return s;
+}
+void *tt_ctl_detach_extra(tt_window *w, const ctl_ops **ops_out)
+{
+    if (ops_out) *ops_out = nullptr;
+    if (!w) return nullptr;
+    pthread_mutex_lock(&win_lock);
+    void *s = nullptr;
+    if (w->extra && w->ctl_attached) {
+        memcpy(&s, w->extra, sizeof s);
+        void *nil = nullptr;
+        memcpy(w->extra, &nil, sizeof nil);
+        auto it = g_ctl_ops.find(w);
+        if (it != g_ctl_ops.end()) {
+            if (ops_out) *ops_out = it->second;
+            g_ctl_ops.erase(it);
+        }
+    }
+    pthread_mutex_unlock(&win_lock);
+    return s;
+}
+void tt_ctl_destroy_locked(tt_window *w, void **s_out, const ctl_ops **ops_out)
+{
+    *s_out = nullptr;
+    *ops_out = nullptr;
+    if (!w) return;
+    if (w->extra && w->ctl_attached) {
+        memcpy(s_out, w->extra, sizeof *s_out);
+        void *nil = nullptr;
+        memcpy(w->extra, &nil, sizeof nil);
+    }
+    __atomic_store_n(&w->ctl_attached, false, __ATOMIC_RELEASE);
+    auto it = g_ctl_ops.find(w);
+    if (it != g_ctl_ops.end()) {
+        *ops_out = it->second;
+        g_ctl_ops.erase(it);
+    }
+}
+}
 void *tt_dlgproc_raw(HWND h)
 {
     tt_window *w = tt_window_get(h);
