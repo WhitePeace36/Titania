@@ -17711,3 +17711,13 @@ src/user32_display.cpp               ^test_stubs_p0_w2_1440\b
 src/gdiplus_image.cpp                ^test_stubs_p0_w2_1440\b
 src/gdiplus_brush.cpp                ^test_stubs_p0_w2_1440\b
 tests/test_stubs_p0_w2_1440.c        ^test_stubs_p0_w2_1440\b
+# Sweep 134 closure (OPEN-1/8), Sweep 135 W3/W4 (OPEN-1/5/6/7), Sweep 136 W1 (OPEN-1/6/7)
+src/wininet.cpp                      ^test_s135w34_s136w1_1440\b
+src/crypt_asn1.cpp                   ^test_s135w34_s136w1_1440\b
+src/comm.cpp                         ^test_s135w34_s136w1_1440\b
+src/registry.cpp                     ^test_s135w34_s136w1_1440\b
+src/nls.cpp                          ^test_s135w34_s136w1_1440\b
+src/gdi_text.cpp                     ^test_s135w34_s136w1_1440\b
+src/ole32_moniker.cpp                ^test_s135w34_s136w1_1440\b
+src/ntdll_vm.cpp                     ^test_s135w34_s136w1_1440\b
+tests/test_s135w34_s136w1_1440.c     ^test_s135w34_s136w1_1440\b

@@ -2990,6 +2990,11 @@ static WINAPI DWORD tt_GetGlyphOutlineW(HDC h, UINT ch, UINT fmt, GLYPHMETRICS_ 
         tt_set_last_error(ERROR_NOACCESS);
         return (DWORD)0xFFFFFFFF;
     };
+    /* Win11 26100 (S135-WO-37): GGO_METRICS returns the DWORD-aligned 1bpp monochrome glyph bitmap size */
+    auto metrics_bytes = [](const GLYPHMETRICS_ &m) -> DWORD {
+        uint64_t st = 0, sz = 0;
+        return tt_dib_size(m.gmBlackBoxX, m.gmBlackBoxY, 1u, &st, &sz, 0xFFFFFFFEu) ? (DWORD)sz : 0xFFFFFFFFu;
+    };
     if (!tt_mem_writable(gm, sizeof *gm) || !tt_peek_copy(mat, pmat, sizeof *mat)) {
         tt_set_last_error(ERROR_NOACCESS);
         return 0xFFFFFFFF;
@@ -3020,7 +3025,8 @@ static WINAPI DWORD tt_GetGlyphOutlineW(HDC h, UINT ch, UINT fmt, GLYPHMETRICS_ 
             out_gm.gmBlackBoxX = (UINT)vbw; out_gm.gmBlackBoxY = (UINT)vbh;
             out_gm.gmptGlyphOrigin = { vx0, vy1 };
             out_gm.gmCellIncX = (short)(vadv + (fi->synth_bold ? 1 : 0)); out_gm.gmCellIncY = 0;
-            return answer(out_gm, 1);
+            DWORD mb = metrics_bytes(out_gm);
+            return mb == 0xFFFFFFFFu ? 0xFFFFFFFFu : answer(out_gm, mb);
         }
     }
     /* hints fit the untransformed pixel grid: a scaled or rotated glyph is loaded unhinted (linear advance) */
@@ -3046,7 +3052,8 @@ static WINAPI DWORD tt_GetGlyphOutlineW(HDC h, UINT ch, UINT fmt, GLYPHMETRICS_ 
         if (y1 - (long)out_gm.gmBlackBoxY < -fi->descent) y1 = std::min<long>(fi->ascent, -fi->descent + (long)out_gm.gmBlackBoxY);
         out_gm.gmptGlyphOrigin = { (LONG)x0, (LONG)y1 };
         out_gm.gmCellIncX = (short)(((adv_x + 32) >> 6) + (fi->synth_bold ? 1 : 0)); out_gm.gmCellIncY = 0;
-        return answer(out_gm, 1);
+        DWORD mb = metrics_bytes(out_gm);
+        return mb == 0xFFFFFFFFu ? 0xFFFFFFFFu : answer(out_gm, mb);
     }
     /* Face already pinned above; run FreeType glyph load / outline / rasterization off global gdi_lock under per-file mutex. */
     ft_file *ftf = fi->file;
@@ -3086,7 +3093,7 @@ static WINAPI DWORD tt_GetGlyphOutlineW(HDC h, UINT ch, UINT fmt, GLYPHMETRICS_ 
             out_gm.gmptGlyphOrigin = { (LONG)x0, (LONG)y1 };
             out_gm.gmCellIncX = (short)(((adv.x + 32) >> 6) + (fi_synth_bold ? 1 : 0)); out_gm.gmCellIncY = (short)-((adv.y + 32) >> 6);
             if (kind == 0) {
-                ret_val = 1;
+                ret_val = metrics_bytes(out_gm);
             } else if (kind == 2 || kind == 3) {
                 outline_writer w; w.cubic = kind == 3;
                 bool has_cubic = false;

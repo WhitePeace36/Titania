@@ -574,15 +574,16 @@ static const bcase cases[] = {
     { "4000000000,O,7,1.5,X", TRUE, 4000000000u, 7, 1, 1, 1, 1, 0, 0, 1, 1, 0, 0, FALSE },
     { "96,N,8,1 to=on", FALSE }, { "96,NO,8,1", FALSE }, { "96,N,4,1", FALSE }, { "96,N,9,1", FALSE },
     { "96,N,8,0", FALSE }, { "96,N,8,3", FALSE }, { "96,N,8,1,K", FALSE }, { "COM0:baud=115200", FALSE },
-    { "COMx:baud=38400 data=8", TRUE, 38400, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, FALSE },
-    { "COMx  :to=on stop=1.5", TRUE, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 60000, TRUE },
-    { "COMx:               baud=12345     data=7", TRUE, 12345, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, FALSE },
-    { "COMx : xon=on odsr=off", TRUE, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, FALSE },
+    /* Win11 26100 (S134-WO-02 & S135-RP-01): COM*: prefixes are rejected with FALSE + ERROR_INVALID_PARAMETER */
+    { "COMx:baud=38400 data=8", FALSE },
+    { "COMx  :to=on stop=1.5", FALSE },
+    { "COMx:               baud=12345     data=7", FALSE },
+    { "COMx : xon=on odsr=off", FALSE },
     { "COM0:9600,N,8,1", FALSE },
-    { "COMx:9600,N,8,1", TRUE, 9600, 8, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, FALSE },
-    { "COMx:  11,E,7,2", TRUE, 110, 7, 2, 2, 0, 0, 0, 0, 1, 1, 0, 0, FALSE },
-    { "COMx  :19,M,5,1", TRUE, 19200, 5, 3, 0, 0, 0, 0, 0, 1, 1, 0, 0, FALSE },
-    { "COMx  :    57600,S,6,2,x", TRUE, 57600, 6, 4, 2, 1, 1, 0, 0, 1, 1, 0, 0, FALSE },
+    { "COMx:9600,N,8,1", FALSE },
+    { "COMx:  11,E,7,2", FALSE },
+    { "COMx  :19,M,5,1", FALSE },
+    { "COMx  :    57600,S,6,2,x", FALSE },
 };
 
 static void test_build(void)
@@ -617,7 +618,7 @@ static void test_build(void)
     }
     /* untouched fields of the 0xff DCB for some rows (Windows-observed) */
     DCB f; memset(&f, 0xff, sizeof f);
-    CHECK(BuildCommDCBA("COMx:baud=38400 data=8", &f) && f.Parity == 0xff && f.StopBits == 0 && f.fDtrControl == 3 && f.fRtsControl == 3 && f.BaudRate == 38400);
+    CHECK(BuildCommDCBA("baud=38400 data=8", &f) && f.Parity == 0xff && f.StopBits == 0 && f.fDtrControl == 3 && f.fRtsControl == 3 && f.BaudRate == 38400);
     memset(&f, 0xff, sizeof f);
     CHECK(BuildCommDCBA("PaRiTy=s           Data=7          DTR=on", &f) && f.BaudRate == 0xFFFFFFFF && f.StopBits == 0 && f.fDtrControl == 1 && f.fRtsControl == 3);
     memset(&f, 0xff, sizeof f);

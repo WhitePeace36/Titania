@@ -27,6 +27,7 @@
 #define U_SHOW_CPLUSPLUS_API 0
 #define U_HIDE_OBSOLETE_UTF_OLD_H 1
 #include <unicode/ucal.h>
+#include <unicode/ucasemap.h>
 #include <unicode/uchar.h>
 #include <unicode/uscript.h>
 #include <unicode/ucol.h>
@@ -1897,7 +1898,7 @@ static int lcmap(const tt_nls_locale *L, DWORD flags, const WCHAR *s, int sl, WC
     default:
         tt_set_last_error(ERROR_INVALID_FLAGS); return 0;
     }
-    if (casef == (LCMAP_LOWERCASE | LCMAP_UPPERCASE)) {      /* LCMAP_TITLECASE (Win11 26100 title-cases invariant locale too) */
+    if (casef == (LCMAP_LOWERCASE | LCMAP_UPPERCASE)) {      /* LCMAP_TITLECASE (Win11 26100: title-cases without lowercasing subsequent chars) */
         size_t tcap = 0;
         if (r.size() > (size_t)INT32_MAX || !tt::checked_mul(r.size(), (size_t)3, &tcap) ||
             !tt::checked_add(tcap, (size_t)4, &tcap) || tcap > (size_t)INT32_MAX) {
@@ -1906,12 +1907,23 @@ static int lcmap(const tt_nls_locale *L, DWORD flags, const WCHAR *s, int sl, WC
         std::unique_ptr<UChar[]> t(new (std::nothrow) UChar[tcap]);
         if (!t) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
         UErrorCode e = U_ZERO_ERROR;
-        int32_t n = u_strToTitle(t.get(), (int32_t)tcap, (const UChar *)r.data(), (int32_t)r.size(), nullptr, L->icu, &e);
-        if (U_SUCCESS(e)) r.assign((const char16_t *)t.get(), (size_t)n);
+        UCaseMap *csm = ucasemap_open(L->icu, U_TITLECASE_NO_LOWERCASE, &e);
+        if (U_SUCCESS(e) && csm) {
+            e = U_ZERO_ERROR;
+            int32_t n = ucasemap_toTitle(csm, t.get(), (int32_t)tcap, (const UChar *)r.data(), (int32_t)r.size(), &e);
+            if (e == U_BUFFER_OVERFLOW_ERROR && n > 0) {
+                t.reset(new (std::nothrow) UChar[(size_t)n + 1]);
+                if (!t) { ucasemap_close(csm); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+                e = U_ZERO_ERROR;
+                n = ucasemap_toTitle(csm, t.get(), n + 1, (const UChar *)r.data(), (int32_t)r.size(), &e);
+            }
+            ucasemap_close(csm);
+            if (U_SUCCESS(e)) r.assign((const char16_t *)t.get(), (size_t)n);
+        }
     } else if (casef) case_map((flags & LCMAP_LINGUISTIC_CASING) ? L : nullptr, casef == LCMAP_UPPERCASE, (WCHAR *)r.data(), (int)r.size());
     if (flags & LCMAP_BYTEREV) for (auto &c : r) c = (char16_t)((c >> 8) | (c << 8));
     int ret = put_out(r, d, dl);
-    if (ret > 0 && casef == (LCMAP_LOWERCASE | LCMAP_UPPERCASE)) tt_set_last_error(0);   /* Win11 26100 (S131-WO-40) */
+    if (ret > 0 && L->invariant && casef == (LCMAP_LOWERCASE | LCMAP_UPPERCASE)) tt_set_last_error(0);   /* Win11 26100: invariant clears LastError (S131-WO-40), en-US keeps it (S136-WO-27) */
     return ret;
 }
 
@@ -1943,6 +1955,22 @@ static bool bcp47_icu(const WCHAR *name, char (&icu)[100], bool *has_region_out)
     auto all_alpha = [&](const char *s, size_t k) { for (size_t i = 0; i < k; i++) if (!is_alpha(s[i])) return false; return true; };
     auto all_digit = [&](const char *s, size_t k) { for (size_t i = 0; i < k; i++) if (!is_digit(s[i])) return false; return true; };
     auto all_alnum = [&](const char *s, size_t k) { for (size_t i = 0; i < k; i++) if (!is_alpha(s[i]) && !is_digit(s[i])) return false; return true; };
+    /* BCP-47 private-use tags: x-<1..8 alnum>(-<1..8 alnum>)* (Win11 26100: valid, LCID 0x1000) */
+    if ((tag[0] == 'x' || tag[0] == 'X') && tag[1] == '-') {
+        for (const char *p = tag + 2; ; ) {
+            const char *q = strchr(p, '-');
+            size_t len = q ? (size_t)(q - p) : strlen(p);
+            if (len < 1 || len > 8 || !all_alnum(p, len)) return false;
+            if (!q) break;
+            p = q + 1;
+        }
+        icu[0] = 0;
+        int32_t parsed = 0; UErrorCode e = U_ZERO_ERROR;
+        uloc_forLanguageTag(tag, icu, sizeof icu, &parsed, &e);
+        if (U_FAILURE(e) || parsed != (int32_t)n || !icu[0]) return false;
+        *has_region_out = true;
+        return true;
+    }
     const char *parts[5]; size_t lens[5]; int np = 0;
     for (const char *p = tag; ; ) {
         if (np >= 4) return false;
@@ -2072,21 +2100,26 @@ static WINAPI BOOL tt_IsValidLocale(DWORD lcid, DWORD flags)
     if (lcid == 0x400 || lcid == 0x800 || lcid == 0) return FALSE;
     return tt_nls_from_lcid(lcid) != nullptr;
 }
+static bool normalize_locale_us(const WCHAR *name, WCHAR (&norm)[100])
+{
+    size_t i = 0; bool had_us = false;
+    for (; name[i] && i + 1 < 100; i++) {
+        WCHAR c = name[i];
+        if (c == '_') { c = '-'; had_us = true; }
+        norm[i] = c;
+    }
+    if (!had_us || name[i]) return false;
+    norm[i] = 0;
+    return true;
+}
 /* LOCALE_NAME_SYSTEM_DEFAULT is an alias, not a locale name (Windows: FALSE).
  * IsValidLocaleName normalizes '_' separators to '-' (e.g. "DE_de_PHONEB", "DE_de-phoneb"). */
 static WINAPI BOOL tt_IsValidLocaleName(const WCHAR *name)
 {
     if (!name || ieq(name, (const WCHAR *)u"!x-sys-default-locale")) return FALSE;
     if (tt_nls_from_name(name) || valid_tag(name)) return TRUE;
-    WCHAR norm[100]; size_t i = 0; bool had_us = false;
-    for (; name[i] && i + 1 < 100; i++) {
-        WCHAR c = name[i];
-        if (c == '_') { c = '-'; had_us = true; }
-        norm[i] = c;
-    }
-    if (!had_us || name[i]) return FALSE;
-    norm[i] = 0;
-    return tt_nls_from_name(norm) != nullptr;
+    WCHAR norm[100];
+    return normalize_locale_us(name, norm) && tt_nls_from_name(norm) != nullptr;
 }
 
 static const tt_nls_locale *specific(const tt_nls_locale *l);
@@ -2167,6 +2200,10 @@ static WINAPI DWORD tt_LocaleNameToLCID(const WCHAR *name, DWORD flags)
 {
     if (flags & ~ALLOW_NEUTRAL) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     const tt_nls_locale *l = tt_nls_from_name_any(name);
+    if (!l && name) {
+        WCHAR norm[100];
+        if (normalize_locale_us(name, norm)) l = tt_nls_from_name(norm);
+    }
     if (!l && valid_tag(name)) return 0x1000;   /* "xx-XX": LOCALE_CUSTOM_UNSPECIFIED (Win11 26100), also past the cap */
     if (!l) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     if (l->neutral && !(flags & ALLOW_NEUTRAL)) l = specific(l);

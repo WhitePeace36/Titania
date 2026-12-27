@@ -1436,15 +1436,8 @@ bool parse_new(parser &s, DCB_ &d, COMMTIMEOUTS_ *to, bool *to_set)
         else if (word(s, "odsr=")) { if (!on_off(s, &v)) return false; d.fOutxDsrFlow = v; }
         else if (word(s, "octs=")) { if (!on_off(s, &v)) return false; d.fOutxCtsFlow = v; }
         else if (word(s, "idsr=")) { if (!on_off(s, &v)) return false; d.fDsrSensitivity = v; }
-        else if (word(s, "dtr=")) {
-            if (word(s, "on")) d.fDtrControl = 1; else if (word(s, "off")) d.fDtrControl = 0; else if (word(s, "hs")) d.fDtrControl = 2; else return false;
-            if (!end_of_value(s)) return false;
-        }
-        else if (word(s, "rts=")) {
-            if (word(s, "on")) d.fRtsControl = 1; else if (word(s, "off")) d.fRtsControl = 0; else if (word(s, "hs")) d.fRtsControl = 2;
-            else if (word(s, "tg")) d.fRtsControl = 3; else return false;
-            if (!end_of_value(s)) return false;
-        }
+        else if (word(s, "dtr=")) { if (!on_off(s, &v)) return false; d.fDtrControl = v ? 1 : 0; }
+        else if (word(s, "rts=")) { if (!on_off(s, &v)) return false; d.fRtsControl = v ? 1 : 0; }
         else return false;
         eat_ws(s);
         if (!*s.p) break;
@@ -1457,18 +1450,6 @@ bool build_dcb(const char *str, DCB_ *out, COMMTIMEOUTS_ *tout)
 {
     parser s = { str };
     if (!*s.p) return true;   /* Win11 26100 (S133-RP-02): empty string succeeds leaving DCB/timeouts/LastError untouched */
-    if (!strncasecmp(s.p, "COM", 3)) {   /* "COMn:" (any name but COM0) */
-        const char *colon = strchr(s.p, ':');
-        if (!colon) return false;
-        const char *q = s.p + 3;
-        while (q < colon && (*q == ' ' || *q == '\t')) q++;
-        bool digits = q < colon;
-        DWORD n = 0;
-        for (const char *x = q; x < colon && *x != ' '; x++) { if (*x < '0' || *x > '9') digits = false; else n = n * 10 + (DWORD)(*x - '0'); }
-        if (digits && !n) return false;
-        s.p = colon + 1;
-        eat_ws(s);
-    }
     DCB_ d = *out;
     COMMTIMEOUTS_ to = {};
     if (tout) to = *tout;

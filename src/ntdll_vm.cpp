@@ -824,7 +824,10 @@ static NTSTATUS create_section(HANDLE *out, DWORD access, const OA *oa, const LA
     };
     ADDR_REQ req;
     if (NTSTATUS st = ext_params(params, count, &req)) return finish(st);
-    if (!(attrs & (SEC_COMMIT | SEC_RESERVE | SEC_IMAGE | SEC_FILE))) return finish(ST_INVALID_PARAMETER_6);
+    if (!(attrs & (SEC_COMMIT | SEC_RESERVE | SEC_IMAGE | SEC_FILE)) ||
+        ((attrs & SEC_COMMIT) && (attrs & SEC_RESERVE)) ||
+        ((attrs & SEC_IMAGE) && (attrs & (SEC_COMMIT | SEC_RESERVE))))
+        return finish(ST_INVALID_PARAMETER_6);
     if (!valid_section_prot(prot)) return finish(ST_INVALID_PAGE_PROTECTION);
     extern __thread bool tt_nt_create_no_openif;
     struct NoOpenIfGuard {

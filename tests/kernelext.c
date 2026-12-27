@@ -352,7 +352,7 @@ static void test_nls(void)
     CHECK(LocaleNameToLCID(L"zzzz", 0) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
     CHECK(LocaleNameToLCID(L"xx-YY", 0) == 0x1000);   /* well-formed: a transient custom locale (Win11 26100) */
     SetLastError(0xdeadbeef);
-    CHECK(LocaleNameToLCID(L"de_DE", 0) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(LocaleNameToLCID(L"de_DE", 0) == 0x0407);   /* Win11 26100 (S135-WO-21): normalizes '_' -> '-' */
     SetLastError(0xdeadbeef);
     CHECK(LocaleNameToLCID(L"de-DE", 0x10) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
     CHECK(LCIDToLocaleName(0x0407, b, 128, 0) == 6 && !wcscmp(b, L"de-DE"));

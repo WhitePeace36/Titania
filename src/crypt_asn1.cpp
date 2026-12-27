@@ -2735,7 +2735,7 @@ const oid_info_row oid_table[] = {
 namespace cr {
 const char *oid_from_algid(DWORD a)
 {
-    if (!a || a == 0xffffffffu || a == 0xfffffffeu) return nullptr;
+    if (!a || a == 0xfffffffeu) return nullptr;
     for (auto &r : oid_table) if ((r.group == 1 || r.group == 2 || r.group == 3) && r.algid == a) return r.oid;
     if (a == 0x2400) return "1.2.840.113549.1.1.1";   /* CALG_RSA_SIGN */
     return nullptr;

@@ -8060,7 +8060,8 @@ LONG load_mui_string(HANDLE h, const char16_t *value, WCHAR *buf, DWORD bytes, D
         if (k) if (LONG e = need(h, k, h_acc, KEY_QUERY)) return e;
         if (!k) return ERROR_INVALID_HANDLE;
         const Value *v = find_value(k, cr, value);
-        if (!v || (v->type != REG_SZ && v->type != REG_EXPAND_SZ) || v->data.empty()) return ERROR_FILE_NOT_FOUND;
+        if (!v) return ERROR_FILE_NOT_FOUND;
+        if ((v->type != REG_SZ && v->type != REG_EXPAND_SZ) || v->data.empty()) return ERROR_INVALID_DATA;
         raw = v->data;
     }
     if (raw.size() & 1) raw.push_back(0);

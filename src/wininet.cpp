@@ -3125,6 +3125,12 @@ template <class C> static BOOL query_info(void *r, DWORD level, void *buf, DWORD
     }
     href h = get(r, K_REQUEST);
     if (!h) return FALSE;
+    DWORD qid = level & 0xFFFFu;
+    if ((qid == 21 /* HTTP_QUERY_RAW_HEADERS */ || qid == 22 /* HTTP_QUERY_RAW_HEADERS_CRLF */) &&
+        (level & 0x68000000u /* FLAG_NUMBER | FLAG_NUMBER64 | FLAG_SYSTEMTIME */)) {
+        tt_set_last_error(ERROR_HTTP_INVALID_QUERY_REQUEST);
+        return FALSE;
+    }
     bool reqh = level & 0x80000000u;
     bool received = h->req && h->received.load(std::memory_order_acquire);   /* not just arrived on the wire */
     if (!reqh && (level & 0xFFFF) == 19 /* HTTP_QUERY_STATUS_CODE */ && !received) {
@@ -3165,7 +3171,6 @@ template <class C> static BOOL query_info(void *r, DWORD level, void *buf, DWORD
         tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
     }
     std::string custom;
-    DWORD qid = level & 0xFFFFu;
     if (qid == 0xFFFFu && buf) {
         bool ok_s = sizeof(C) == 1 ? safe_raw_a((const char *)buf, custom)
                                    : safe_u8((const WCHAR *)buf, custom);

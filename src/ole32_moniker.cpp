@@ -20,6 +20,7 @@
 #include "util/peek_len.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
+#include "util/win_path.h"
 #include <pthread.h>
 #include <string.h>
 #include <string>
@@ -697,7 +698,12 @@ public:
         bool all_bs = !common.empty();
         for (char16_t ch : common) if (ch != u'\\') { all_bs = false; break; }
         if (all_bs && common.size() >= 2) return MK_E_NOPREFIX;
-        /* the prefix keeps its trailing backslash: C:\dir\a + C:\dir\b\c -> C:\dir\ (Win11 26100) */
+        /* Win11 26100 (S136-RP-01): when mismatching leaf segments share >= 1 leading char,
+         * char-by-char backtracking omits the trailing '\' except on a root (C:\, \, \\srv\sh\). */
+        if (common.size() > 1 && common.back() == u'\\' &&
+            !a[k].empty() && !b[k].empty() && up(a[k][0]) == up(b[k][0]) &&
+            tt_win_path_root_len(common.c_str(), common.size()) != (ptrdiff_t)common.size())
+            common.pop_back();
         return api<HRESULT (WINAPI *)(const WCHAR *, IMoniker **)>("ole32", "CreateFileMoniker")((const WCHAR *)common.c_str(), out);
     }
     HRESULT WINAPI RelativePathTo(IMoniker *other, IMoniker **out) override
