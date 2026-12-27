@@ -1340,11 +1340,27 @@ struct IPropDataImpl final : IPropData_ {
             /* Snapshot matching properties under mu_ using internal MAPI allocator (never call guest alloc_ under mu_) */
             pthread_mutex_lock(&mu_);
             if (!lpTags) {
+                size_t tbytes = 0;
+                if (!checked_mul_sz(props_.size(), sizeof(ULONG), &tbytes) ||
+                    (tbytes && !tt::try_alloc_probe(tbytes))) {
+                    pthread_mutex_unlock(&mu_);
+                    return finish(MAPI_E_NOT_ENOUGH_MEMORY);
+                }
+                st->tags_out.reserve(props_.size());
                 for (const auto &e : props_) st->tags_out.push_back(e.val->ulPropTag);
             } else {
                 st->tags_out = std::move(want_tags);
             }
-            st->snap.resize(st->tags_out.size(), nullptr);
+            size_t cnt = st->tags_out.size();
+            size_t out_bytes = 0, snap_bytes = 0;
+            if (!checked_mul_sz(cnt, sizeof(SPropValue), &out_bytes) || out_bytes > UINT32_MAX ||
+                !checked_mul_sz(cnt, sizeof(SPropValue *), &snap_bytes) ||
+                (snap_bytes && !tt::try_alloc_probe(snap_bytes))) {
+                pthread_mutex_unlock(&mu_);
+                return finish(MAPI_E_NOT_ENOUGH_MEMORY);
+            }
+            st->snap.reserve(cnt);
+            st->snap.resize(cnt, nullptr);
             for (size_t i = 0; i < st->tags_out.size(); i++) {
                 ULONG wantTag = st->tags_out[i];
                 for (const auto &e : props_) {
@@ -1456,10 +1472,31 @@ struct IPropDataImpl final : IPropData_ {
         staged.reserve(cValues);
         staged.assign(cValues, nullptr);
         std::vector<SPropProblem> probs;
+        auto push_prob = [&](SPropProblem pr) -> bool {
+            if (!lppProblems) return true;
+            if (probs.size() == probs.capacity()) {
+                size_t cap = probs.capacity();
+                size_t grow = cap ? (cap / 2u < 16u ? 16u : cap / 2u) : 16u;
+                size_t next_cap = 0, pb = 0;
+                if (__builtin_add_overflow(cap, grow, &next_cap) ||
+                    !checked_mul_sz(next_cap, sizeof(SPropProblem), &pb) || !tt::try_alloc_probe(pb)) {
+                    next_cap = cap + 1u;
+                    if (!checked_mul_sz(next_cap, sizeof(SPropProblem), &pb) || !tt::try_alloc_probe(pb))
+                        return false;
+                }
+                probs.reserve(next_cap);
+            }
+            probs.push_back(pr);
+            return true;
+        };
+        size_t valid_cnt = 0;
         for (ULONG i = 0; i < cValues; i++) {
             USHORT pt = PROP_TYPE(lpProps[i].ulPropTag);
             if (pt == PT_ERROR || pt == PT_NULL || pt == PT_OBJECT || !is_valid_prop_type(pt)) {
-                probs.push_back({ i, lpProps[i].ulPropTag, MAPI_E_INVALID_PARAMETER });
+                if (!push_prob({ i, lpProps[i].ulPropTag, MAPI_E_INVALID_PARAMETER })) {
+                    for (SPropValue *p : staged) if (p) mapi_free_buffer(p);
+                    return MAPI_E_NOT_ENOUGH_MEMORY;
+                }
                 continue;
             }
             LPVOID mem = nullptr;
@@ -1475,14 +1512,34 @@ struct IPropDataImpl final : IPropData_ {
                 return sc;
             }
             staged[i] = (SPropValue *)mem;
+            valid_cnt++;
         }
 
         std::vector<SPropValue *> to_free;
+        if (valid_cnt) {
+            size_t tf_bytes = 0;
+            if (!checked_mul_sz(valid_cnt, sizeof(SPropValue *), &tf_bytes) || !tt::try_alloc_probe(tf_bytes)) {
+                for (SPropValue *p : staged) if (p) mapi_free_buffer(p);
+                return MAPI_E_NOT_ENOUGH_MEMORY;
+            }
+            to_free.reserve(valid_cnt);
+        }
         pthread_mutex_lock(&mu_);
         if (obj_access_ == 1) { /* IPROP_READONLY */
             pthread_mutex_unlock(&mu_);
             for (SPropValue *p : staged) if (p) mapi_free_buffer(p);
             return MAPI_E_NO_ACCESS;
+        }
+        if (valid_cnt) {
+            size_t need_props = 0, props_bytes = 0;
+            if (__builtin_add_overflow(props_.size(), valid_cnt, &need_props) ||
+                !checked_mul_sz(need_props, sizeof(Entry), &props_bytes) ||
+                (need_props > props_.capacity() && !tt::try_alloc_probe(props_bytes))) {
+                pthread_mutex_unlock(&mu_);
+                for (SPropValue *p : staged) if (p) mapi_free_buffer(p);
+                return MAPI_E_NOT_ENOUGH_MEMORY;
+            }
+            if (need_props > props_.capacity()) props_.reserve(need_props);
         }
         for (ULONG i = 0; i < cValues; i++) {
             SPropValue *copy = staged[i];
@@ -1492,7 +1549,7 @@ struct IPropDataImpl final : IPropData_ {
                 if (PROP_ID(e.val->ulPropTag) == PROP_ID(copy->ulPropTag)) {
                     if (e.access == 1) {
                         to_free.push_back(copy);
-                        probs.push_back({ i, copy->ulPropTag, MAPI_E_NO_ACCESS });
+                        (void)push_prob({ i, copy->ulPropTag, MAPI_E_NO_ACCESS });
                     } else {
                         to_free.push_back(e.val);
                         e.val = copy;
@@ -1680,7 +1737,13 @@ struct IPropDataImpl final : IPropData_ {
         size_t abytes = 0;
         if (!checked_mul_sz(tags.size(), sizeof(ULONG), &abytes)) return MAPI_E_INVALID_PARAMETER;
         if (!tags.empty() && !tt_mem_readable(rgulAccess, abytes)) return MAPI_E_INVALID_PARAMETER;
-        std::vector<ULONG> acc(rgulAccess, rgulAccess + tags.size());
+        if (abytes && !tt::try_alloc_probe(abytes)) return MAPI_E_NOT_ENOUGH_MEMORY;
+        std::vector<ULONG> acc;
+        if (!tags.empty()) {
+            acc.reserve(tags.size());
+            acc.resize(tags.size());
+            if (!tt_peek_copy(acc.data(), rgulAccess, abytes)) return MAPI_E_INVALID_PARAMETER;
+        }
         pthread_mutex_lock(&mu_);
         for (size_t i = 0; i < tags.size(); i++) {
             for (auto &e : props_) {
@@ -2074,9 +2137,11 @@ struct MapiMemoryStream final : IStream_ {
                 return (HRESULT)0x80030070; /* STG_E_MEDIUMFULL */
             }
             if (end > data_.capacity()) {
-                size_t cap = end;
-                if (data_.capacity() && end < data_.capacity() + data_.capacity() / 2)
-                    cap = data_.capacity() + data_.capacity() / 2;
+                size_t cap = end, grown = 0;
+                if (data_.capacity() &&
+                    !__builtin_add_overflow(data_.capacity(), data_.capacity() / 2, &grown) &&
+                    grown > cap)
+                    cap = grown;
                 if (!tt::try_alloc_probe(cap)) {
                     cap = end;
                     if (!tt::try_alloc_probe(cap)) {
@@ -3772,7 +3837,7 @@ struct MapiTableViewImpl final : IMAPITable_ {
     std::map<ULONG_PTR, tt::ComBox<IMAPIAdviseSink_>> sinks_;
     ULONG_PTR next_cxn_ = 1;
 
-    MapiTableViewImpl(MapiTableDataImpl *owner, const std::vector<ULONG> &cols, PFN_CALLERRELEASE cb, ULONG data);
+    MapiTableViewImpl(MapiTableDataImpl *owner, std::vector<ULONG> &&cols, PFN_CALLERRELEASE cb, ULONG data);
     ~MapiTableViewImpl();
 
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
@@ -3974,8 +4039,8 @@ struct MapiTableDataImpl final : ITableData_ {
     std::vector<ULONG> default_cols_;
     std::vector<StoredRow> rows_;
 
-    MapiTableDataImpl(ULONG index_col, const std::vector<ULONG> &cols)
-        : index_col_(index_col), default_cols_(cols) {}
+    MapiTableDataImpl(ULONG index_col, std::vector<ULONG> &&cols)
+        : index_col_(index_col), default_cols_(std::move(cols)) {}
     ~MapiTableDataImpl() {
         for (auto &r : rows_) if (r.props) mapi_free_buffer(r.props);
         pthread_mutex_destroy(&mu_);
@@ -4037,10 +4102,19 @@ struct MapiTableDataImpl final : ITableData_ {
     HRESULT WINAPI HrGetView(SSortOrderSet *, PFN_CALLERRELEASE lpRel, ULONG ulData, void **lppTable) override {
         if (!lppTable || !tt_mem_writable(lppTable, sizeof(void *))) return MAPI_E_INVALID_PARAMETER;
         *lppTable = nullptr;
+        std::vector<ULONG> cols;
         pthread_mutex_lock(&mu_);
-        std::vector<ULONG> cols = default_cols_;
+        if (!default_cols_.empty()) {
+            size_t cbytes = 0;
+            if (!checked_mul_sz(default_cols_.size(), sizeof(ULONG), &cbytes) || !tt::try_alloc_probe(cbytes)) {
+                pthread_mutex_unlock(&mu_);
+                return MAPI_E_NOT_ENOUGH_MEMORY;
+            }
+            cols.reserve(default_cols_.size());
+            cols.assign(default_cols_.begin(), default_cols_.end());
+        }
         pthread_mutex_unlock(&mu_);
-        MapiTableViewImpl *v = new (std::nothrow) MapiTableViewImpl(this, cols, lpRel, ulData);
+        MapiTableViewImpl *v = new (std::nothrow) MapiTableViewImpl(this, std::move(cols), lpRel, ulData);
         if (!v) return MAPI_E_NOT_ENOUGH_MEMORY;
         *lppTable = static_cast<IMAPITable_ *>(v);
         return S_OK;
@@ -4202,8 +4276,8 @@ struct MapiTableDataImpl final : ITableData_ {
     }
 };
 
-MapiTableViewImpl::MapiTableViewImpl(MapiTableDataImpl *owner, const std::vector<ULONG> &cols, PFN_CALLERRELEASE cb, ULONG data)
-    : owner_(owner), rel_cb_(cb), rel_data_(data), cols_(cols) { if (owner_) owner_->AddRef(); }
+MapiTableViewImpl::MapiTableViewImpl(MapiTableDataImpl *owner, std::vector<ULONG> &&cols, PFN_CALLERRELEASE cb, ULONG data)
+    : owner_(owner), rel_cb_(cb), rel_data_(data), cols_(std::move(cols)) { if (owner_) owner_->AddRef(); }
 MapiTableViewImpl::~MapiTableViewImpl() {
     if (owner_) owner_->Release();
     pthread_mutex_destroy(&mu_);
@@ -5553,7 +5627,7 @@ static WINAPI SCODE tt_CreateTable(const GUID *lpInterface, PFN_ALLOCATEBUFFER l
             if (!tt_peek_copy(cols.data(), lpSPTAView->aulPropTag, bytes)) return MAPI_E_INVALID_PARAMETER;
         }
     }
-    MapiTableDataImpl *tbl = new (std::nothrow) MapiTableDataImpl(ulPropTagIndexColumn, cols);
+    MapiTableDataImpl *tbl = new (std::nothrow) MapiTableDataImpl(ulPropTagIndexColumn, std::move(cols));
     if (!tbl) return MAPI_E_NOT_ENOUGH_MEMORY;
     *lppTableData = static_cast<ITableData_ *>(tbl);
     return S_OK;

@@ -4331,15 +4331,27 @@ public:
         if (!tt_probe_out_ptr((void **)ppTrack)) return E_POINTER;
         auto *c = new (std::nothrow) DirectMusicTrackObj(kind_);
         if (!c) return E_OUTOFMEMORY;
+        bool oom = false;
         {
             tt::ScopedLock l(mtx_);
-            c->tempo_ = tempo_;
-            c->timesig_ = timesig_;
-            c->auto_download_ = auto_download_;
-            c->bands_ = bands_;
-            c->chordmap_ = chordmap_;
-            c->seq_events_ = seq_events_;
+            size_t sbytes = 0;
+            if (!seq_events_.empty() &&
+                (!tt::checked_mul(seq_events_.size(), sizeof(MidiSegEvent), &sbytes) ||
+                 !tt::try_alloc_probe(sbytes))) {
+                oom = true;
+            } else {
+                c->tempo_ = tempo_;
+                c->timesig_ = timesig_;
+                c->auto_download_ = auto_download_;
+                c->bands_ = bands_;
+                c->chordmap_ = chordmap_;
+                if (!seq_events_.empty()) {
+                    c->seq_events_.reserve(seq_events_.size());
+                    c->seq_events_.assign(seq_events_.begin(), seq_events_.end());
+                }
+            }
         }
+        if (oom) { delete c; return E_OUTOFMEMORY; }
         *ppTrack = c;
         return S_OK;
     }

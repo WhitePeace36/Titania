@@ -38,6 +38,27 @@ typedef struct {
     ULONG aulPropTag[1];
 } T_SPropTagArray;
 
+typedef struct {
+    ULONG ulPropTag;
+    ULONG dwAlignPad;
+    union {
+        LONG l;
+        ULONGLONG ull;
+        struct { ULONG cb; BYTE *lpb; } bin;
+    } Value;
+} T_SPropValue;
+
+typedef struct {
+    ULONG ulIndex;
+    ULONG ulPropTag;
+    SCODE scode;
+} T_SPropProblem;
+
+typedef struct {
+    ULONG cProblem;
+    T_SPropProblem aProblem[1];
+} T_SPropProblemArray;
+
 static void test_mapi32(void)
 {
     HMODULE hm = LoadLibraryA("mapi32.dll");
@@ -46,10 +67,14 @@ static void test_mapi32(void)
 
     typedef HRESULT (WINAPI *open_stm_t)(void *, void *, ULONG, LPCSTR, LPCSTR, IStream **);
     typedef SCODE (WINAPI *create_tbl_t)(const GUID *, void *, void *, void *, void *, ULONG, ULONG, T_SPropTagArray *, void **);
+    typedef SCODE (WINAPI *create_iprop_t)(const GUID *, void *, void *, void *, void *, void **);
+    typedef ULONG (WINAPI *free_buf_t)(LPVOID);
     open_stm_t pOpen = (open_stm_t)(void *)GetProcAddress(hm, "OpenStreamOnFile");
     create_tbl_t pCreateTbl = (create_tbl_t)(void *)GetProcAddress(hm, "CreateTable@36");
-    CHECK(pOpen != NULL && pCreateTbl != NULL, "mapi32 exports present");
-    if (!pOpen || !pCreateTbl) return;
+    create_iprop_t pCreateIProp = (create_iprop_t)(void *)GetProcAddress(hm, "CreateIProp@24");
+    free_buf_t pFreeBuf = (free_buf_t)(void *)GetProcAddress(hm, "MAPIFreeBuffer");
+    CHECK(pOpen != NULL && pCreateTbl != NULL && pCreateIProp != NULL && pFreeBuf != NULL, "mapi32 exports present");
+    if (!pOpen || !pCreateTbl || !pCreateIProp || !pFreeBuf) return;
 
     char tmp_dir[MAX_PATH], path[MAX_PATH];
     GetTempPathA(sizeof(tmp_dir), tmp_dir);
@@ -76,7 +101,7 @@ static void test_mapi32(void)
     }
     DeleteFileA(path);
 
-    /* CreateTable with > 65536 tags (sibling kMaxMapiTags cap) */
+    /* CreateTable(65537) -> HrGetView -> QueryColumns + IPropData SetProps/GetProps/HrSetPropAccess (>65536) */
     const ULONG ntags = 65537u;
     size_t tbytes = sizeof(ULONG) + (size_t)ntags * sizeof(ULONG);
     T_SPropTagArray *tags = (T_SPropTagArray *)VirtualAlloc(NULL, tbytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
@@ -87,7 +112,77 @@ static void test_mapi32(void)
         IUnknown *tbl = NULL;
         SCODE sc = pCreateTbl(NULL, NULL, NULL, NULL, NULL, 2, 0x3E000003u, tags, (void **)&tbl);
         CHECK(sc == S_OK && tbl != NULL, "CreateTable(65537 tags) sc=0x%08lx", (unsigned long)sc);
-        if (tbl) IUnknown_Release(tbl);
+        if (tbl) {
+            /* ITableData::HrGetView is vtable slot 3 */
+            typedef HRESULT (WINAPI *hr_get_view_t)(void *, void *, void *, ULONG, void **);
+            void **tvt = *(void ***)tbl;
+            IUnknown *view = NULL;
+            hr = ((hr_get_view_t)tvt[3])(tbl, NULL, NULL, 0, (void **)&view);
+            CHECK(hr == S_OK && view != NULL, "ITableData::HrGetView(65537) hr=0x%08lx", (unsigned long)hr);
+            if (view) {
+                /* IMAPITable::QueryColumns is vtable slot 8 */
+                typedef HRESULT (WINAPI *query_cols_t)(void *, ULONG, T_SPropTagArray **);
+                void **vvt = *(void ***)view;
+                T_SPropTagArray *qcols = NULL;
+                hr = ((query_cols_t)vvt[8])(view, 0, &qcols);
+                CHECK(hr == S_OK && qcols != NULL && qcols->cValues == ntags &&
+                      qcols->aulPropTag[ntags - 1] == tags->aulPropTag[ntags - 1],
+                      "IMAPITable::QueryColumns(65537) hr=0x%08lx c=%lu",
+                      (unsigned long)hr, qcols ? (unsigned long)qcols->cValues : 0ul);
+                if (qcols) pFreeBuf(qcols);
+                IUnknown_Release(view);
+            }
+            IUnknown_Release(tbl);
+        }
+
+        /* CreateIProp: SetProps(65537 invalid -> probs growth) + 1 valid + GetProps(65537) + HrSetPropAccess(65537) */
+        IUnknown *iprop = NULL;
+        sc = pCreateIProp(NULL, NULL, NULL, NULL, NULL, (void **)&iprop);
+        CHECK(sc == S_OK && iprop != NULL, "CreateIProp sc=0x%08lx", (unsigned long)sc);
+        if (iprop) {
+            void **pvt = *(void ***)iprop;
+            /* IMAPIProp: 5=GetProps, 8=SetProps; IPropData: 15=HrSetPropAccess */
+            typedef HRESULT (WINAPI *get_props_t)(void *, T_SPropTagArray *, ULONG, ULONG *, T_SPropValue **);
+            typedef HRESULT (WINAPI *set_props_t)(void *, ULONG, T_SPropValue *, T_SPropProblemArray **);
+            typedef HRESULT (WINAPI *set_acc_t)(void *, T_SPropTagArray *, ULONG *);
+
+            T_SPropValue *in_props = (T_SPropValue *)VirtualAlloc(NULL, (size_t)ntags * sizeof(T_SPropValue),
+                                                                  MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            CHECK(in_props != NULL, "VirtualAlloc 65537 SPropValue");
+            if (in_props) {
+                /* Entry 0 valid PT_LONG; entries 1..65536 PT_ERROR -> exercises probs growth on 65536 problems */
+                in_props[0].ulPropTag = tags->aulPropTag[0];
+                in_props[0].Value.l = 0x1440;
+                for (ULONG i = 1; i < ntags; i++)
+                    in_props[i].ulPropTag = 0x000Au /* PT_ERROR */ | ((i + 1u) << 16);
+                T_SPropProblemArray *probs = NULL;
+                hr = ((set_props_t)pvt[8])(iprop, ntags, in_props, &probs);
+                CHECK(hr == S_OK && probs != NULL && probs->cProblem == ntags - 1u,
+                      "IPropData::SetProps(65537) hr=0x%08lx cProb=%lu",
+                      (unsigned long)hr, probs ? (unsigned long)probs->cProblem : 0ul);
+                if (probs) pFreeBuf(probs);
+                VirtualFree(in_props, 0, MEM_RELEASE);
+            }
+
+            ULONG got_cnt = 0;
+            T_SPropValue *got_vals = NULL;
+            hr = ((get_props_t)pvt[5])(iprop, tags, 0, &got_cnt, &got_vals);
+            CHECK(SUCCEEDED(hr) && got_cnt == ntags && got_vals != NULL && got_vals[0].Value.l == 0x1440,
+                  "IPropData::GetProps(65537) hr=0x%08lx cnt=%lu", (unsigned long)hr, (unsigned long)got_cnt);
+            if (got_vals) pFreeBuf(got_vals);
+
+            ULONG *acc = (ULONG *)VirtualAlloc(NULL, (size_t)ntags * sizeof(ULONG),
+                                               MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            CHECK(acc != NULL, "VirtualAlloc 65537 rgulAccess");
+            if (acc) {
+                for (ULONG i = 0; i < ntags; i++) acc[i] = 2u; /* IPROP_READWRITE */
+                hr = ((set_acc_t)pvt[15])(iprop, tags, acc);
+                CHECK(hr == S_OK, "IPropData::HrSetPropAccess(65537) hr=0x%08lx", (unsigned long)hr);
+                VirtualFree(acc, 0, MEM_RELEASE);
+            }
+            IUnknown_Release(iprop);
+        }
+
         VirtualFree(tags, 0, MEM_RELEASE);
     }
 }
