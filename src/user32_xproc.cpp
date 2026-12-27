@@ -176,16 +176,24 @@ static __attribute__((noinline)) bool xm_wait_reply(int fd, UINT flags, UINT tim
     __atomic_sub_fetch(&mq->xwaiting, 1, __ATOMIC_SEQ_CST);
     return ok;
 }
+static bool trybuf_to_vec(const tt::TryBuf &tb, std::vector<uint8_t> *out)
+{
+    std::vector<uint8_t>().swap(*out);
+    if (!tb.size()) return true;
+    if (tb.size() > out->max_size() || !tt::try_alloc_probe(tb.size())) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return false;
+    }
+    const uint8_t *p = (const uint8_t *)tb.data();
+    out->assign(p, p + tb.size());
+    return true;
+}
 static bool xm_wait_reply(int fd, UINT flags, UINT timeout, tt_xm_hdr *rep, std::vector<uint8_t> *out)
 {
     tt::TryBuf tb;
-    out->clear();
+    std::vector<uint8_t>().swap(*out);
     if (!xm_wait_reply(fd, flags, timeout, rep, &tb)) return false;
-    if (tb.size()) {
-        const uint8_t *p = (const uint8_t *)tb.data();
-        out->assign(p, p + tb.size());
-    }
-    return true;
+    return trybuf_to_vec(tb, out);
 }
 /* Cross-process WM_DDE_EXECUTE allocates a receiver-local HGLOBAL copy (g); map g -> sender's
  * original HGLOBAL so WM_DDE_ACK restores the exact handle the client expects (bounded FIFO). */
@@ -304,13 +312,9 @@ static bool xm_call_try(HWND h, tt_xm_hdr *req, const void *data, size_t n, tt_x
 bool tt_user32::xm_call(HWND h, tt_xm_hdr *req, const void *data, size_t n, tt_xm_hdr *rep, std::vector<uint8_t> *out, UINT flags, UINT timeout)
 {
     tt::TryBuf tb;
-    out->clear();
+    std::vector<uint8_t>().swap(*out);
     if (!xm_call_try(h, req, data, n, rep, &tb, flags, timeout)) return false;
-    if (tb.size()) {
-        const uint8_t *p = (const uint8_t *)tb.data();
-        out->assign(p, p + tb.size());
-    }
-    return true;
+    return trybuf_to_vec(tb, out);
 }
 /* SendMessage(Timeout) to another process's window */
 bool tt_user32::xproc_send(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t from, UINT flags, UINT timeout, LRESULT *res)

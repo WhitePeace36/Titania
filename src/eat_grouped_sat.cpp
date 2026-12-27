@@ -258,12 +258,7 @@ void xor_stream(uint8_t *buf, size_t len, uint32_t salt)
     }
 }
 
-/* Base64 encode/decode for CredProtect/CredUnprotect */
-std::string b64_encode(const uint8_t *data, size_t len)
-{
-    return tt_base64_encode(data, len);
-}
-
+/* Base64 decode for CredUnprotect */
 bool b64_decode(const std::string &in, std::vector<uint8_t> &out)
 {
     return tt_base64_decode(in.data(), in.size(), out, TT_B64_STRICT | TT_B64_REQUIRE_PAD);
@@ -2195,6 +2190,53 @@ static WINAPI BOOLEAN tt_AuditSetSecurity(DWORD sec_info, void *p_sd)
 
 /* --- Credential Manager (23) --- */
 
+static bool b64_encode_prefixed(const char *prefix, const uint8_t *data, size_t len, std::string &out)
+{
+    std::string().swap(out);
+    size_t plen = strlen(prefix);
+    size_t b64_len = 0, need = 0;
+    if (!tt::checked_mul((len / 3u) + ((len % 3u) ? 1u : 0u), (size_t)4u, &b64_len) ||
+        !tt::checked_add(plen, b64_len, &need) ||
+        need >= out.max_size() ||
+        !tt::try_alloc_probe(need + 1u))
+        return false;
+    out.reserve(need);
+    out.append(prefix, plen);
+    size_t i = 0;
+    while (i + 3u <= len) {
+        uint32_t v = ((uint32_t)data[i] << 16) | ((uint32_t)data[i + 1] << 8) | (uint32_t)data[i + 2];
+        out.push_back(TT_BASE64_TABLE[(v >> 18) & 63u]);
+        out.push_back(TT_BASE64_TABLE[(v >> 12) & 63u]);
+        out.push_back(TT_BASE64_TABLE[(v >> 6) & 63u]);
+        out.push_back(TT_BASE64_TABLE[v & 63u]);
+        i += 3u;
+    }
+    if (i < len) {
+        uint32_t v = (uint32_t)data[i] << 16;
+        if (i + 1u < len) v |= (uint32_t)data[i + 1] << 8;
+        out.push_back(TT_BASE64_TABLE[(v >> 18) & 63u]);
+        out.push_back(TT_BASE64_TABLE[(v >> 12) & 63u]);
+        out.push_back(i + 1u < len ? TT_BASE64_TABLE[(v >> 6) & 63u] : '=');
+        out.push_back('=');
+    }
+    return true;
+}
+
+/* Genuine Win32 DWORD *pcch_max output bound + combined peak (sealed + prefixed base64) OOM check. */
+static bool cred_protect_probe_peak(size_t in_bytes, bool wide)
+{
+    uint64_t est_b64 = (((uint64_t)in_bytes / 3u) + 64u) * 4u + strlen(kCredProtPrefixA) + 1u;
+    size_t est_wbytes = 0, sealed_est = 0, peak = 0;
+    if (est_b64 > UINT32_MAX ||
+        (wide && !tt::checked_mul((size_t)est_b64, sizeof(WCHAR), &est_wbytes)) ||
+        !tt::checked_add(in_bytes, (size_t)28u, &sealed_est) ||
+        sealed_est > std::vector<BYTE>().max_size() ||
+        !tt::checked_add(sealed_est, (size_t)est_b64, &peak) ||
+        !tt::try_alloc_probe(peak))
+        return false;
+    return true;
+}
+
 static WINAPI BOOL tt_CredProtectW(BOOL f_as_self, WCHAR *psz_cred, DWORD cch_cred,
                                    WCHAR *psz_prot, DWORD *pcch_max, DWORD *prot_type)
 {
@@ -2211,22 +2253,24 @@ static WINAPI BOOL tt_CredProtectW(BOOL f_as_self, WCHAR *psz_cred, DWORD cch_cr
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
     }
-    /* Genuine Win32 DWORD *pcch_max output bound + upfront OOM check (base64 expands by 4/3 + prefix + NUL). */
-    uint64_t est_b64 = (((uint64_t)in_bytes / 3u) + 64u) * 4u + strlen(kCredProtPrefixA) + 1u;
-    size_t est_wbytes = 0;
-    if (est_b64 > UINT32_MAX || !tt::checked_mul((size_t)est_b64, sizeof(WCHAR), &est_wbytes)) {
+    if (!cred_protect_probe_peak(in_bytes, true)) {
         tt_set_last_error(ERR_OUTOFMEMORY_);
         return FALSE;
     }
-    if (!tt::try_alloc_probe((size_t)est_b64)) { tt_set_last_error(ERR_OUTOFMEMORY_); return FALSE; }
     std::vector<BYTE> sealed;
     static const BYTE kAadW[] = "CredProtectW";
     if (!tt_dpapi_seal((const BYTE *)psz_cred, in_bytes, sealed, kAadW, sizeof(kAadW) - 1)) {
         tt_set_last_error(ERROR_ACCESS_DENIED);
         return FALSE;
     }
-    std::string encoded = std::string(kCredProtPrefixA) + b64_encode(sealed.data(), sealed.size());
+    std::string encoded;
+    bool ok_enc = b64_encode_prefixed(kCredProtPrefixA, sealed.data(), sealed.size(), encoded);
     explicit_bzero(sealed.data(), sealed.size());
+    std::vector<BYTE>().swap(sealed);
+    if (!ok_enc) {
+        tt_set_last_error(ERR_OUTOFMEMORY_);
+        return FALSE;
+    }
     size_t out_bytes = 0;
     if (encoded.size() >= UINT32_MAX || !tt::checked_mul(encoded.size() + 1u, sizeof(WCHAR), &out_bytes)) {
         tt_set_last_error(ERR_OUTOFMEMORY_);
@@ -2263,20 +2307,24 @@ static WINAPI BOOL tt_CredProtectA(BOOL f_as_self, char *psz_cred, DWORD cch_cre
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
     }
-    uint64_t est_b64 = (((uint64_t)cch_cred / 3u) + 64u) * 4u + strlen(kCredProtPrefixA) + 1u;
-    if (est_b64 > UINT32_MAX) {
+    if (!cred_protect_probe_peak(cch_cred, false)) {
         tt_set_last_error(ERR_OUTOFMEMORY_);
         return FALSE;
     }
-    if (!tt::try_alloc_probe((size_t)est_b64)) { tt_set_last_error(ERR_OUTOFMEMORY_); return FALSE; }
     std::vector<BYTE> sealed;
     static const BYTE kAadA[] = "CredProtectA";
     if (!tt_dpapi_seal((const BYTE *)psz_cred, cch_cred, sealed, kAadA, sizeof(kAadA) - 1)) {
         tt_set_last_error(ERROR_ACCESS_DENIED);
         return FALSE;
     }
-    std::string encoded = std::string(kCredProtPrefixA) + b64_encode(sealed.data(), sealed.size());
+    std::string encoded;
+    bool ok_enc = b64_encode_prefixed(kCredProtPrefixA, sealed.data(), sealed.size(), encoded);
     explicit_bzero(sealed.data(), sealed.size());
+    std::vector<BYTE>().swap(sealed);
+    if (!ok_enc) {
+        tt_set_last_error(ERR_OUTOFMEMORY_);
+        return FALSE;
+    }
     if (encoded.size() >= UINT32_MAX) {
         tt_set_last_error(ERR_OUTOFMEMORY_);
         return FALSE;

@@ -1860,13 +1860,24 @@ class ComProxyFactoryMapping final : public tt::Com<ComProxyFactoryMapping, IUIA
         if (!sa_validate_1d(sa, sizeof(IUnknown *), VT_EMPTY, true, &cnt, &bytes))
             return E_INVALIDARG;
         if (cnt == 0) return S_OK;
-        if (!tt::try_alloc_probe(bytes)) return E_OUTOFMEMORY;
+        size_t staged_bytes = 0, slots_bytes = 0, total_bytes = 0;
+        if (cnt > std::vector<IUnknown *>().max_size() ||
+            cnt > std::vector<EntrySlot *>().max_size() ||
+            __builtin_mul_overflow(cnt, sizeof(EntrySlot *), &staged_bytes) ||
+            __builtin_mul_overflow(cnt, sizeof(EntrySlot), &slots_bytes) ||
+            __builtin_add_overflow(bytes, staged_bytes, &total_bytes) ||
+            __builtin_add_overflow(total_bytes, slots_bytes, &total_bytes) ||
+            !tt::try_alloc_probe(total_bytes))
+            return E_OUTOFMEMORY;
         tt::CallRefs refs;
-        auto *raw_ptrs = new (std::nothrow) std::vector<IUnknown *>(cnt);
+        auto *raw_ptrs = new (std::nothrow) std::vector<IUnknown *>();
         auto *staged = new (std::nothrow) std::vector<EntrySlot *>();
         if (!raw_ptrs || !staged) { delete raw_ptrs; delete staged; return E_OUTOFMEMORY; }
         refs.hold(raw_ptrs, [](void *p) { delete static_cast<std::vector<IUnknown *> *>(p); });
         refs.hold(staged, drop_slot_vec);
+        raw_ptrs->resize(cnt);
+        if (!tt::try_alloc_probe(staged_bytes)) return E_OUTOFMEMORY;
+        staged->reserve(cnt);
         IUnknown **data = nullptr;
         if (sa_access(sa, (void **)&data) < 0 || !data) {
             if (data) sa_unaccess(sa);
@@ -1988,6 +1999,15 @@ public:
             pthread_mutex_unlock(&mu_);
             return E_INVALIDARG;
         }
+        size_t need = 0, grow_bytes = 0;
+        if (__builtin_add_overflow(entries_.size(), incoming->size(), &need) ||
+            need > entries_.max_size() ||
+            (need > entries_.capacity() &&
+             (__builtin_mul_overflow(need, sizeof(EntrySlot *), &grow_bytes) || !tt::try_alloc_probe(grow_bytes)))) {
+            pthread_mutex_unlock(&mu_);
+            return E_OUTOFMEMORY;
+        }
+        if (need > entries_.capacity()) entries_.reserve(need);
         entries_.insert(entries_.begin() + (ptrdiff_t)before, incoming->begin(), incoming->end());
         incoming->clear();
         pthread_mutex_unlock(&mu_);

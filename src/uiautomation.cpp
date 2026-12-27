@@ -3325,6 +3325,9 @@ void dispatch_uia_event(IRawElementProviderSimple_ *provider, int event_id, int 
         targets.push_back(sub);
     }
     pthread_mutex_unlock(&g_uia_lock);
+    raised_change_tb = tt::TryBuf{};
+    std::vector<HWND>().swap(prov_ancestors);
+    std::vector<int>().swap(prov_rt_id);
 
     if (targets.empty()) return;
 
@@ -5256,7 +5259,8 @@ public:
         *c = new (std::nothrow) ComPropCondition(pid, v, fl);
         return *c ? S_OK : E_OUTOFMEMORY;
     }
-    HRESULT WINAPI CreateAndCondition(IUIAutomationCondition_ *c1, IUIAutomationCondition_ *c2, IUIAutomationCondition_ **out) override
+    template <class MultiCond>
+    HRESULT create_cond_pair(IUIAutomationCondition_ *c1, IUIAutomationCondition_ *c2, IUIAutomationCondition_ **out)
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
         *out = nullptr;
@@ -5265,15 +5269,35 @@ public:
         IUIAutomationCondition_ *q1 = nullptr, *q2 = nullptr;
         HRESULT hr1 = uia_qi_local(c1, IID_IUIAutomationCondition_, &q1);
         if (hr1 != S_OK || !tt_probe_com_iface(q1, 3, true)) return E_FAIL;
+        tt::UnwindUndo q1_undo(q1, uia_unwind_release);
         HRESULT hr2 = uia_qi_local(c2, IID_IUIAutomationCondition_, &q2);
-        if (hr2 != S_OK || !tt_probe_com_iface(q2, 3, true)) { tt::com_release_safe(q1); return E_FAIL; }
+        if (hr2 != S_OK || !tt_probe_com_iface(q2, 3, true)) {
+            q1_undo.end();
+            tt::com_release_safe(q1);
+            return E_FAIL;
+        }
+        tt::UnwindUndo q2_undo(q2, uia_unwind_release);
         IUIAutomationCondition_ *pair[2] = { q1, q2 };
         tt::TryBuf tb;
-        IUIAutomationCondition_ *res = tb.append(pair, sizeof pair) ? new (std::nothrow) ComAndCondition(std::move(tb)) : nullptr;
-        { tt::AppCall app; q1->Release(); q2->Release(); }
-        if (!res) return E_OUTOFMEMORY;
-        if (!uia_poke(out, res)) { res->Release(); return E_POINTER; }
+        auto *res = tb.append(pair, sizeof pair) ? new (std::nothrow) MultiCond(AdoptTag{}) : nullptr;
+        if (!res) {
+            tb = tt::TryBuf{};
+            q2_undo.end();
+            tt::com_release_safe(q2);
+            q1_undo.end();
+            tt::com_release_safe(q1);
+            return E_OUTOFMEMORY;
+        }
+        res->adopt_children(std::move(tb));
+        q2_undo.end();
+        q1_undo.end();
+        IUIAutomationCondition_ *out_c = res;
+        if (!uia_poke(out, out_c)) { res->Release(); return E_POINTER; }
         return S_OK;
+    }
+    HRESULT WINAPI CreateAndCondition(IUIAutomationCondition_ *c1, IUIAutomationCondition_ *c2, IUIAutomationCondition_ **out) override
+    {
+        return create_cond_pair<ComAndCondition>(c1, c2, out);
     }
     struct CondArrayState {
         SAFEARRAY *sa = nullptr;
@@ -5379,22 +5403,7 @@ public:
     }
     HRESULT WINAPI CreateOrCondition(IUIAutomationCondition_ *c1, IUIAutomationCondition_ *c2, IUIAutomationCondition_ **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
-        *out = nullptr;
-        if (!c1 || !c2) return E_POINTER;
-        if (!tt_probe_com_iface(c1, 3, true) || !tt_probe_com_iface(c2, 3, true)) return E_INVALIDARG;
-        IUIAutomationCondition_ *q1 = nullptr, *q2 = nullptr;
-        HRESULT hr1 = uia_qi_local(c1, IID_IUIAutomationCondition_, &q1);
-        if (hr1 != S_OK || !tt_probe_com_iface(q1, 3, true)) return E_FAIL;
-        HRESULT hr2 = uia_qi_local(c2, IID_IUIAutomationCondition_, &q2);
-        if (hr2 != S_OK || !tt_probe_com_iface(q2, 3, true)) { tt::com_release_safe(q1); return E_FAIL; }
-        IUIAutomationCondition_ *pair[2] = { q1, q2 };
-        tt::TryBuf tb;
-        IUIAutomationCondition_ *res = tb.append(pair, sizeof pair) ? new (std::nothrow) ComOrCondition(std::move(tb)) : nullptr;
-        { tt::AppCall app; q1->Release(); q2->Release(); }
-        if (!res) return E_OUTOFMEMORY;
-        if (!uia_poke(out, res)) { res->Release(); return E_POINTER; }
-        return S_OK;
+        return create_cond_pair<ComOrCondition>(c1, c2, out);
     }
     HRESULT WINAPI CreateOrConditionFromArray(SAFEARRAY *sa, IUIAutomationCondition_ **out) override
     {
@@ -7272,7 +7281,6 @@ static WINAPI HRESULT tt_UiaAddEvent(void *huianode, int event_id, UiaEventCallb
     if (prop_ids_count < 0 ||
         (prop_ids_count > 0 && (__builtin_mul_overflow((size_t)prop_ids_count, sizeof(int), &pbytes) || !prop_ids || !tt_mem_readable(prop_ids, pbytes))))
         return E_INVALIDARG;
-    if (prop_ids_count > 0 && !tt::try_alloc_probe(pbytes)) return E_OUTOFMEMORY;
 
     UiaCacheRequest_ cr = {};
     memcpy(&cr, cache_req, sizeof cr);
@@ -7280,7 +7288,13 @@ static WINAPI HRESULT tt_UiaAddEvent(void *huianode, int event_id, UiaEventCallb
     bool copy_cache_props = cr.cProperties > 0 && cr.pProperties &&
         !__builtin_mul_overflow((size_t)cr.cProperties, sizeof(int), &cbytes) &&
         tt_mem_readable(cr.pProperties, cbytes);
-    if (copy_cache_props && !tt::try_alloc_probe(cbytes)) return E_OUTOFMEMORY;
+    size_t total_bytes = 0;
+    const size_t max_ints = std::vector<int>().max_size();
+    if ((prop_ids_count > 0 && (size_t)prop_ids_count > max_ints) ||
+        (copy_cache_props && (size_t)cr.cProperties > max_ints) ||
+        __builtin_add_overflow(pbytes, copy_cache_props ? cbytes : 0, &total_bytes) ||
+        (total_bytes > 0 && !tt::try_alloc_probe(total_bytes)))
+        return E_OUTOFMEMORY;
 
     UiaNode *node = acquire_node(huianode);
     if (!node) return E_INVALIDARG;
@@ -7295,6 +7309,7 @@ static WINAPI HRESULT tt_UiaAddEvent(void *huianode, int event_id, UiaEventCallb
         if (!tt_peek_copy(sub->prop_ids.data(), prop_ids, pbytes)) { sub->release(); node->Release(); return E_INVALIDARG; }
     }
     if (copy_cache_props) {
+        if (prop_ids_count > 0 && !tt::try_alloc_probe(cbytes)) { sub->release(); node->Release(); return E_OUTOFMEMORY; }
         sub->cache_props.resize((size_t)cr.cProperties);
         if (!tt_peek_copy(sub->cache_props.data(), cr.pProperties, cbytes)) sub->cache_props.clear();
     }

@@ -576,22 +576,65 @@ static void test_ds_quote_rdn(void)
     CHECK(pUA(qlen, abuf, &ulen, ubufA) == ERROR_SUCCESS && ulen == strlen(rawA) && memcmp(ubufA, rawA, ulen) == 0,
           "DsUnquoteRdnValueA round-trip");
 
-    /* Oversized length (> 65536 cap) with real readable VirtualAlloc mapping must fail cleanly */
+    /* Uncapped length (> 65536) succeeds (size query + full round-trip), while overflow/unreadable fail cleanly */
     const DWORD over = 65537u;
-    void *big = VirtualAlloc(NULL, (SIZE_T)over * sizeof(WCHAR), MEM_RESERVE | MEM_COMMIT, PAGE_READONLY);
-    CHECK(big != NULL, "VirtualAlloc(132KiB) failed");
-    if (big) {
+    WCHAR *bigW = (WCHAR *)VirtualAlloc(NULL, (SIZE_T)(over + 4u) * sizeof(WCHAR), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    char  *bigA = (char *)VirtualAlloc(NULL, (SIZE_T)(over + 4u), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    WCHAR *qbigW = (WCHAR *)VirtualAlloc(NULL, (SIZE_T)(over + 4u) * sizeof(WCHAR), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    WCHAR *ubigW = (WCHAR *)VirtualAlloc(NULL, (SIZE_T)(over + 4u) * sizeof(WCHAR), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    char  *qbigA = (char *)VirtualAlloc(NULL, (SIZE_T)(over + 4u), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    char  *ubigA = (char *)VirtualAlloc(NULL, (SIZE_T)(over + 4u), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    CHECK(bigW && bigA && qbigW && ubigW && qbigA && ubigA, "VirtualAlloc(65537) failed");
+    if (bigW && bigA && qbigW && ubigW && qbigA && ubigA) {
+        for (DWORD i = 0; i < over; i++) { bigW[i] = L'A'; bigA[i] = 'A'; }
+        bigW[100] = L','; bigA[100] = ','; /* triggers outer quoting (+2 chars) */
         DWORD out_len = 0;
-        CHECK(pQW(over, (const WCHAR *)big, &out_len, NULL) == ERROR_INVALID_PARAMETER,
-              "DsQuoteRdnValueW(65537) must reject oversized input");
-        CHECK(pQA(over, (const char *)big, &out_len, NULL) == ERROR_INVALID_PARAMETER,
-              "DsQuoteRdnValueA(65537) must reject oversized input");
-        CHECK(pUW(over, (const WCHAR *)big, &out_len, NULL) == ERROR_INVALID_PARAMETER,
-              "DsUnquoteRdnValueW(65537) must reject oversized input");
-        CHECK(pUA(over, (const char *)big, &out_len, NULL) == ERROR_INVALID_PARAMETER,
-              "DsUnquoteRdnValueA(65537) must reject oversized input");
-        VirtualFree(big, 0, MEM_RELEASE);
+        CHECK(pQW(over, bigW, &out_len, NULL) == ERROR_BUFFER_OVERFLOW && out_len == over + 2u,
+              "DsQuoteRdnValueW(65537) uncapped size query");
+        CHECK(pQW(over, bigW, &out_len, qbigW) == ERROR_SUCCESS && out_len == over + 2u &&
+              qbigW[0] == L'"' && qbigW[out_len - 1] == L'"',
+              "DsQuoteRdnValueW(65537) uncapped write");
+        DWORD uout_len = 0;
+        CHECK(pUW(out_len, qbigW, &uout_len, NULL) == ERROR_BUFFER_OVERFLOW && uout_len == over,
+              "DsUnquoteRdnValueW(65539) uncapped size query");
+        CHECK(pUW(out_len, qbigW, &uout_len, ubigW) == ERROR_SUCCESS && uout_len == over &&
+              memcmp(ubigW, bigW, (SIZE_T)over * sizeof(WCHAR)) == 0,
+              "DsUnquoteRdnValueW(65539) uncapped round-trip");
+
+        out_len = 0;
+        CHECK(pQA(over, bigA, &out_len, NULL) == ERROR_BUFFER_OVERFLOW && out_len == over + 2u,
+              "DsQuoteRdnValueA(65537) uncapped size query");
+        CHECK(pQA(over, bigA, &out_len, qbigA) == ERROR_SUCCESS && out_len == over + 2u &&
+              qbigA[0] == '"' && qbigA[out_len - 1] == '"',
+              "DsQuoteRdnValueA(65537) uncapped write");
+        uout_len = 0;
+        CHECK(pUA(out_len, qbigA, &uout_len, NULL) == ERROR_BUFFER_OVERFLOW && uout_len == over,
+              "DsUnquoteRdnValueA(65539) uncapped size query");
+        CHECK(pUA(out_len, qbigA, &uout_len, ubigA) == ERROR_SUCCESS && uout_len == over &&
+              memcmp(ubigA, bigA, (SIZE_T)over) == 0,
+              "DsUnquoteRdnValueA(65539) uncapped round-trip");
+
+        /* Overflow lengths and unreadable pointers must still fail cleanly */
+        out_len = 0;
+        CHECK(pQW(0xFFFFFFFFu, bigW, &out_len, NULL) == ERROR_INVALID_PARAMETER,
+              "DsQuoteRdnValueW overflow length rejection");
+        CHECK(pQA(0x80000001u, bigA, &out_len, NULL) == ERROR_INVALID_PARAMETER,
+              "DsQuoteRdnValueA overflow length rejection");
+        CHECK(pUW(0xFFFFFFFFu, bigW, &out_len, NULL) == ERROR_INVALID_PARAMETER,
+              "DsUnquoteRdnValueW overflow length rejection");
+        CHECK(pUA(0x80000001u, bigA, &out_len, NULL) == ERROR_INVALID_PARAMETER,
+              "DsUnquoteRdnValueA overflow length rejection");
+        CHECK(pQW(over, (const WCHAR *)(uintptr_t)0x1000, &out_len, NULL) == ERROR_INVALID_PARAMETER,
+              "DsQuoteRdnValueW unreadable pointer rejection");
+        CHECK(pQA(over, (const char *)(uintptr_t)0x1000, &out_len, NULL) == ERROR_INVALID_PARAMETER,
+              "DsQuoteRdnValueA unreadable pointer rejection");
     }
+    if (bigW) VirtualFree(bigW, 0, MEM_RELEASE);
+    if (bigA) VirtualFree(bigA, 0, MEM_RELEASE);
+    if (qbigW) VirtualFree(qbigW, 0, MEM_RELEASE);
+    if (ubigW) VirtualFree(ubigW, 0, MEM_RELEASE);
+    if (qbigA) VirtualFree(qbigA, 0, MEM_RELEASE);
+    if (ubigA) VirtualFree(ubigA, 0, MEM_RELEASE);
 
     FreeLibrary(hn);
 }

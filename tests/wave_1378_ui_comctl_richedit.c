@@ -113,7 +113,7 @@ static int run_copydata_child(const char *arg)
     DWORD e2 = GetLastError();
     if (r2 != 0 || e2 != ERROR_NOACCESS) { printf("child 1b: r=%Id gle=%lu\n", (intptr_t)r2, e2); return 4; }
 
-    /* 1c. Oversized cbData (> 64 MiB TT_XM_MAX) -> ERROR_NOT_ENOUGH_MEMORY */
+    /* 1c. Large cbData (70 MiB) pointing at undersized stack buffer -> ERROR_NOACCESS (uncapped since 7a3b2c4ba) */
     COPYDATASTRUCT big_data;
     big_data.dwData = 0x66;
     big_data.cbData = 70u * 1024u * 1024u;
@@ -121,7 +121,7 @@ static int run_copydata_child(const char *arg)
     SetLastError(0);
     LRESULT r3 = SendMessageW(target, WM_COPYDATA, 0, (LPARAM)&big_data);
     DWORD e3 = GetLastError();
-    if (r3 != 0 || e3 != ERROR_NOT_ENOUGH_MEMORY) { printf("child 1c: r=%Id gle=%lu\n", (intptr_t)r3, e3); return 5; }
+    if (r3 != 0 || e3 != ERROR_NOACCESS) { printf("child 1c: r=%Id gle=%lu\n", (intptr_t)r3, e3); return 5; }
 
     /* 1d. Valid payload -> parent returns 0x1378 */
     const char payload[] = "Wave1378-CopyData-OK";

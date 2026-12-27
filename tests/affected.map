@@ -17231,3 +17231,13 @@ src/file_path.cpp                    ^test_s127_w1_1440\b
 src/crypto_cng_props.inc             ^test_s127_w1_1440\b
 src/oleaut32_var.cpp                 ^test_s127_w1_1440\b
 tests/test_s127_w1_1440.c            ^test_s127_w1_1440\b
+# Systemic Sibling Batch A (SIB-UNCAP-OOM, SIB-O-N2-REGRESSION, SIB-UNWIND-HEAP-LEAK)
+src/uiautomation.cpp                 ^test_sib_oom_a_1440\b
+src/uia_patterns.inc                 ^test_sib_oom_a_1440\b
+src/user32_xproc.cpp                 ^test_sib_oom_a_1440\b
+src/eat_grouped_sat.cpp              ^test_sib_oom_a_1440\b
+src/richedit.cpp                     ^test_sib_oom_a_1440\b
+src/websocket.cpp                    ^test_sib_oom_a_1440\b
+src/dde.cpp                          ^test_sib_oom_a_1440\b
+src/uxtheme_ext.cpp                  ^test_sib_oom_a_1440\b
+tests/test_sib_oom_a_1440.c          ^test_sib_oom_a_1440\b

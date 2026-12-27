@@ -305,6 +305,7 @@ static std::unordered_map<uintptr_t, std::unique_ptr<DdeData>> data_handles;
 static std::unordered_map<uintptr_t, std::unique_ptr<DdeConv>> convs;
 static std::unordered_map<uintptr_t, std::unique_ptr<DdeConvList>> conv_lists;
 static std::unordered_map<HWND, SQOS_> hwnd_qos;
+static size_t hwnd_qos_prune_at = 256;
 static uint32_t hwnd_qos_live = 0;
 static uint8_t empty_data_sentinel[1] = { 0 };
 
@@ -313,6 +314,7 @@ extern "C" void tt_dde_window_destroyed(HWND h)
     if (!h || !__atomic_load_n(&hwnd_qos_live, __ATOMIC_ACQUIRE)) return;
     pthread_mutex_lock(&dde_lock);
     hwnd_qos.erase(h);
+    if (hwnd_qos.empty()) hwnd_qos_prune_at = 256;
     __atomic_store_n(&hwnd_qos_live, hwnd_qos.empty() ? 0u : 1u, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&dde_lock);
 }
@@ -3458,11 +3460,14 @@ static WINAPI BOOL tt_DdeSetQualityOfService(HWND hwndClient, const SQOS_ *pqosN
 
     SQOS_ prev = { sizeof(SQOS_), 2 /* SecurityImpersonation */, 1 /* SECURITY_DYNAMIC_TRACKING */, 1 };
     pthread_mutex_lock(&dde_lock);
-    if (hwnd_qos.size() > 256) {
+    if (hwnd_qos.size() > hwnd_qos_prune_at) {
         for (auto it = hwnd_qos.begin(); it != hwnd_qos.end(); ) {
             if (!tt_window_get(it->first)) it = hwnd_qos.erase(it);
             else ++it;
         }
+        size_t sz = hwnd_qos.size();
+        size_t next_at = (sz > SIZE_MAX / 2) ? SIZE_MAX : sz * 2;
+        hwnd_qos_prune_at = next_at > 256 ? next_at : 256;
     }
     auto it = hwnd_qos.find(hwndClient);
     if (it != hwnd_qos.end()) prev = it->second;

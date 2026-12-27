@@ -987,74 +987,100 @@ HRESULT emit_recv_action(WsHandle *h, bool allow_send_fallback,
 
 /* ---- 13 exported APIs ---- */
 
-static bool snap_ws_headers(const WEB_SOCKET_HTTP_HEADER *hdrs, ULONG count,
-                            std::vector<std::pair<std::string, std::string>> &out, bool &bad_content)
+static HRESULT snap_ws_headers(const WEB_SOCKET_HTTP_HEADER *hdrs, ULONG count,
+                               std::vector<std::pair<std::string, std::string>> &out, bool &bad_content)
 {
     bad_content = false;
-    out.clear();
-    if (!count) return true;
+    std::vector<std::pair<std::string, std::string>>().swap(out);
+    if (!count) return WS_S_OK;
     size_t bytes = 0;
     if (!hdrs || !tt::checked_mul<size_t>(count, sizeof *hdrs, &bytes) || !tt_mem_readable(hdrs, bytes))
-        return false;
+        return WS_E_INVALIDARG;
     struct Slice { size_t n_off, n_len, v_off, v_len; };
-    std::vector<Slice> slices;
-    slices.reserve(std::min<ULONG>(count, 64));
+    tt::TryBuf slice_tb;
     tt::TryBuf buf;
     size_t total_bytes = 0;
     for (ULONG i = 0; i < count; i++) {
         WEB_SOCKET_HTTP_HEADER h{};
-        if (!tt_peek_copy(&h, &hdrs[i], sizeof h)) return false;
+        if (!tt_peek_copy(&h, &hdrs[i], sizeof h)) return WS_E_INVALIDARG;
         if (!h.pcName || h.ulNameLength == 0 || (h.ulValueLength > 0 && !h.pcValue)) {
             bad_content = true;
-            return true;
+            return WS_S_OK;
         }
         size_t next_tot = 0;
         if (!tt::checked_add<size_t>(total_bytes, h.ulNameLength, &next_tot) ||
             !tt::checked_add<size_t>(next_tot, h.ulValueLength, &next_tot))
-            return false;
+            return WS_E_INVALIDARG;
         if (!tt_mem_readable(h.pcName, h.ulNameLength) ||
             (h.ulValueLength > 0 && !tt_mem_readable(h.pcValue, h.ulValueLength)))
-            return false;
+            return WS_E_INVALIDARG;
         size_t n_off = buf.size();
-        if (!buf.append(h.pcName, h.ulNameLength)) return false;
+        if (!buf.append(h.pcName, h.ulNameLength)) return WS_E_OUTOFMEMORY;
         size_t v_off = buf.size();
-        if (h.ulValueLength > 0 && !buf.append(h.pcValue, h.ulValueLength)) return false;
-        slices.push_back({ n_off, h.ulNameLength, v_off, h.ulValueLength });
+        if (h.ulValueLength > 0 && !buf.append(h.pcValue, h.ulValueLength)) return WS_E_OUTOFMEMORY;
+        Slice sl = { n_off, h.ulNameLength, v_off, h.ulValueLength };
+        if (!slice_tb.append(&sl, sizeof sl)) return WS_E_OUTOFMEMORY;
         total_bytes = next_tot;
     }
-    out.reserve(slices.size());
-    for (const auto &sl : slices) {
-        out.emplace_back(std::string(buf.data() + sl.n_off, sl.n_len),
-                         sl.v_len ? std::string(buf.data() + sl.v_off, sl.v_len) : std::string());
+    size_t n_slices = slice_tb.size() / sizeof(Slice);
+    size_t vec_bytes = 0, nul_bytes = 0, probe_bytes = 0;
+    if (n_slices > out.max_size() || total_bytes >= std::string().max_size() ||
+        !tt::checked_mul<size_t>(n_slices, sizeof(out[0]), &vec_bytes) ||
+        !tt::checked_mul<size_t>(n_slices, 2u, &nul_bytes) ||
+        !tt::checked_add<size_t>(vec_bytes, total_bytes, &probe_bytes) ||
+        !tt::checked_add<size_t>(probe_bytes, nul_bytes, &probe_bytes) ||
+        !tt::try_alloc_probe(probe_bytes))
+        return WS_E_OUTOFMEMORY;
+    out.reserve(n_slices);
+    const Slice *sp = (const Slice *)slice_tb.data();
+    for (size_t i = 0; i < n_slices; i++) {
+        out.emplace_back(std::string(buf.data() + sp[i].n_off, sp[i].n_len),
+                         sp[i].v_len ? std::string(buf.data() + sp[i].v_off, sp[i].v_len) : std::string());
     }
-    return true;
+    return WS_S_OK;
 }
 
-static bool snap_ws_cstrs(const char **arr, ULONG count, std::vector<std::string> &out, bool &bad_content)
+static HRESULT snap_ws_cstrs(const char **arr, ULONG count, std::vector<std::string> &out, bool &bad_content)
 {
     bad_content = false;
-    out.clear();
-    if (!count) return true;
+    std::vector<std::string>().swap(out);
+    if (!count) return WS_S_OK;
     size_t bytes = 0;
     if (!arr || !tt::checked_mul<size_t>(count, sizeof *arr, &bytes) || !tt_mem_readable(arr, bytes))
-        return false;
-    out.reserve(std::min<ULONG>(count, 32));
+        return WS_E_INVALIDARG;
+    struct CSlice { size_t off, len; };
+    tt::TryBuf slice_tb;
+    tt::TryBuf buf;
     size_t total_bytes = 0;
     for (ULONG i = 0; i < count; i++) {
         const char *s = nullptr;
-        if (!tt_peek_copy(&s, &arr[i], sizeof s)) return false;
-        if (!s) { bad_content = true; return true; }
+        if (!tt_peek_copy(&s, &arr[i], sizeof s)) return WS_E_INVALIDARG;
+        if (!s) { bad_content = true; return WS_S_OK; }
         size_t n = 0;
-        if (!tt_peek_len(s, &n)) return false;
+        if (!tt_peek_len(s, &n)) return WS_E_INVALIDARG;
         size_t next_tot = 0;
         if (!tt::checked_add<size_t>(total_bytes, n, &next_tot))
-            return false;
-        tt::TryBuf tmp;
-        if (n && !tmp.append(s, n)) return false;
-        out.emplace_back(n ? std::string(tmp.data(), n) : std::string());
+            return WS_E_INVALIDARG;
+        size_t off = buf.size();
+        if (n && !buf.append(s, n)) return WS_E_OUTOFMEMORY;
+        CSlice sl = { off, n };
+        if (!slice_tb.append(&sl, sizeof sl)) return WS_E_OUTOFMEMORY;
         total_bytes = next_tot;
     }
-    return true;
+    size_t n_slices = slice_tb.size() / sizeof(CSlice);
+    size_t vec_bytes = 0, probe_bytes = 0;
+    if (n_slices > out.max_size() || total_bytes >= std::string().max_size() ||
+        !tt::checked_mul<size_t>(n_slices, sizeof(std::string), &vec_bytes) ||
+        !tt::checked_add<size_t>(vec_bytes, total_bytes, &probe_bytes) ||
+        !tt::checked_add<size_t>(probe_bytes, n_slices, &probe_bytes) ||
+        !tt::try_alloc_probe(probe_bytes))
+        return WS_E_OUTOFMEMORY;
+    out.reserve(n_slices);
+    const CSlice *sp = (const CSlice *)slice_tb.data();
+    for (size_t i = 0; i < n_slices; i++) {
+        out.emplace_back(sp[i].len ? std::string(buf.data() + sp[i].off, sp[i].len) : std::string());
+    }
+    return WS_S_OK;
 }
 
 static WINAPI HRESULT tt_WebSocketGetGlobalProperty(WEB_SOCKET_PROPERTY_TYPE eType, PVOID pvValue, ULONG *pulSize)
@@ -1177,10 +1203,10 @@ static WINAPI HRESULT tt_WebSocketBeginClientHandshake(
     std::vector<std::pair<std::string, std::string>> init_hdrs;
     std::vector<std::string> subprotos, exts;
     bool bad_hdr = false, bad_sub = false, bad_ext = false;
-    if (!snap_ws_headers(pInitialHeaders, ulInitialHeaderCount, init_hdrs, bad_hdr) ||
-        !snap_ws_cstrs(pszSubprotocols, ulSubprotocolCount, subprotos, bad_sub) ||
-        !snap_ws_cstrs(pszExtensions, ulExtensionCount, exts, bad_ext))
-        return WS_E_INVALIDARG;
+    HRESULT shr = snap_ws_headers(pInitialHeaders, ulInitialHeaderCount, init_hdrs, bad_hdr);
+    if (shr == WS_S_OK) shr = snap_ws_cstrs(pszSubprotocols, ulSubprotocolCount, subprotos, bad_sub);
+    if (shr == WS_S_OK) shr = snap_ws_cstrs(pszExtensions, ulExtensionCount, exts, bad_ext);
+    if (shr != WS_S_OK) return shr;
 
     WsRef h = ws_get(hWebSocket);
     if (!h) return WS_E_INVALIDARG;
@@ -1255,8 +1281,8 @@ static WINAPI HRESULT tt_WebSocketEndClientHandshake(
 
     std::vector<std::pair<std::string, std::string>> resp_hdrs;
     bool bad_hdr = false;
-    if (!snap_ws_headers(pResponseHeaders, ulResponseHeaderCount, resp_hdrs, bad_hdr))
-        return WS_E_INVALIDARG;
+    HRESULT shr = snap_ws_headers(pResponseHeaders, ulResponseHeaderCount, resp_hdrs, bad_hdr);
+    if (shr != WS_S_OK) return shr;
 
     WsRef h = ws_get(hWebSocket);
     if (!h) return WS_E_INVALIDARG;
@@ -1377,9 +1403,9 @@ static WINAPI HRESULT tt_WebSocketBeginServerHandshake(
     std::vector<std::pair<std::string, std::string>> req_hdrs;
     std::vector<std::string> ext_sels;
     bool bad_hdr = false, bad_ext = false;
-    if (!snap_ws_headers(pRequestHeaders, ulRequestHeaderCount, req_hdrs, bad_hdr) ||
-        !snap_ws_cstrs(pszExtensionSelected, ulExtensionSelectedCount, ext_sels, bad_ext))
-        return WS_E_INVALIDARG;
+    HRESULT shr = snap_ws_headers(pRequestHeaders, ulRequestHeaderCount, req_hdrs, bad_hdr);
+    if (shr == WS_S_OK) shr = snap_ws_cstrs(pszExtensionSelected, ulExtensionSelectedCount, ext_sels, bad_ext);
+    if (shr != WS_S_OK) return shr;
 
     WsRef h = ws_get(hWebSocket);
     if (!h) return WS_E_INVALIDARG;

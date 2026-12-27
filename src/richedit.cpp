@@ -7026,31 +7026,37 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
             *delta = 0;
         }
         if (!ed) return E_CO_RELEASED;
-        if (!cset || !tt_mem_readable(cset, sizeof(PROPVARIANT))) return E_INVALIDARG;
+        PROPVARIANT pv = {};
+        if (!cset || !tt_peek_copy(&pv, cset, sizeof pv)) return E_INVALIDARG;
         bool is_str = false;
         std::u16string chars;
         LONG ctype = 0;
-        if (cset->vt == 8 /* VT_BSTR */) {
+        const WCHAR *src_str = nullptr;
+        if (pv.vt == 8 /* VT_BSTR */) {
             is_str = true;
-            if (cset->pwszVal) {
-                size_t clen = 0;
-                if (!tt_peek_len(cset->pwszVal, &clen)) return E_INVALIDARG;
-                chars.assign((const char16_t *)cset->pwszVal, clen);
-            }
-        } else if (cset->vt == (0x4000 | 8) && cset->punkVal && tt_mem_readable(cset->punkVal, sizeof(void *))) {
+            src_str = pv.pwszVal;
+        } else if (pv.vt == (0x4000 | 8) && pv.punkVal && tt_peek_copy(&src_str, pv.punkVal, sizeof src_str)) {
             is_str = true;
-            const WCHAR *s = *reinterpret_cast<const WCHAR *const *>(cset->punkVal);
-            if (s) {
-                size_t clen = 0;
-                if (!tt_peek_len(s, &clen)) return E_INVALIDARG;
-                chars.assign((const char16_t *)s, clen);
-            }
-        } else if (cset->vt == 3 /* VT_I4 */ || cset->vt == 22 /* VT_INT */ || cset->vt == 19 /* VT_UI4 */) {
-            ctype = cset->lVal;
-        } else if (cset->vt == 2 /* VT_I2 */) {
-            ctype = (int16_t)(cset->lVal & 0xFFFF);
+        } else if (pv.vt == 3 /* VT_I4 */ || pv.vt == 22 /* VT_INT */ || pv.vt == 19 /* VT_UI4 */) {
+            ctype = pv.lVal;
+        } else if (pv.vt == 2 /* VT_I2 */) {
+            ctype = (int16_t)(pv.lVal & 0xFFFF);
         } else {
             return E_INVALIDARG;
+        }
+        if (is_str && src_str) {
+            size_t clen = 0;
+            if (!tt_peek_len(src_str, &clen)) return E_INVALIDARG;
+            if (clen > 0) {
+                size_t cbytes = 0, pbytes = 0;
+                if (clen > chars.max_size() ||
+                    __builtin_mul_overflow(clen, sizeof(char16_t), &cbytes) ||
+                    __builtin_add_overflow(cbytes, sizeof(char16_t), &pbytes) ||
+                    !tt::try_alloc_probe(pbytes))
+                    return E_OUTOFMEMORY;
+                chars.resize(clen);
+                if (!tt_peek_copy(&chars[0], src_str, cbytes)) return E_INVALIDARG;
+            }
         }
         if (count == 0) return S_FALSE;
         LONG lo, hi; get_bounds(lo, hi);
@@ -7550,14 +7556,30 @@ struct TomDocAdapter final : tt_tom::ITextDocument2Old_ {
         const unsigned char *rp = (const unsigned char *)raw.data();
         if (raw.size() >= 2 && rp[0] == 0xFF && rp[1] == 0xFE) {
             size_t nch = (raw.size() - 2) / 2;
-            if (nch && !tt::try_alloc_probe(nch * sizeof(char16_t))) return E_OUTOFMEMORY;
-            text.resize(nch);
-            if (nch) memcpy(&text[0], raw.data() + 2, nch * 2);
+            if (nch) {
+                size_t pbytes = 0;
+                if (nch > text.max_size() ||
+                    __builtin_mul_overflow(nch + 1, sizeof(char16_t), &pbytes) ||
+                    !tt::try_alloc_probe(pbytes))
+                    return E_OUTOFMEMORY;
+                text.resize(nch);
+                memcpy(&text[0], raw.data() + 2, nch * sizeof(char16_t));
+            }
         } else {
             size_t off = (raw.size() >= 3 && rp[0] == 0xEF && rp[1] == 0xBB && rp[2] == 0xBF) ? 3 : 0;
             UINT use_cp = (cp == 65001 || off == 3) ? 65001u : (UINT)(cp > 0 ? cp : 0);
-            text = cp_decode(use_cp, raw.data() + off, raw.size() - off);
+            size_t slen = raw.size() - off;
+            if (slen > 0) {
+                size_t est_bytes = 0;
+                if (slen > text.max_size() ||
+                    __builtin_mul_overflow(slen, 2 * sizeof(char16_t), &est_bytes) ||
+                    __builtin_add_overflow(est_bytes, sizeof(char16_t), &est_bytes) ||
+                    !tt::try_alloc_probe(est_bytes))
+                    return E_OUTOFMEMORY;
+                text = cp_decode(use_cp, raw.data() + off, slen);
+            }
         }
+        raw = tt::TryBuf{};
         if (paste) insert_text(ed, text, false, false, false);
         else { set_document(ed, text_doc(ed, text), false); if (ed) ed->modified = false; }
         return S_OK;
