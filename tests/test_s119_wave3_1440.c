@@ -311,6 +311,36 @@ static const BYTE g_df_raw[16] = {
 static const BYTE g_gz_bad[16] = {
     0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff
 };
+/* 8192 bytes of repeated "Sweep119Wave3-StreamingInflate-0123456789ABCDEF\n" (> 2048 B inflate buf) */
+static const BYTE g_big_gz[115] = {
+    0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x03, 0xed, 0xca, 0xbd, 0x0e, 0x40, 0x30,
+    0x14, 0x80, 0xd1, 0xdd, 0xbb, 0x34, 0x51, 0xf5, 0xd7, 0x11, 0x25, 0x31, 0x77, 0x30, 0x77, 0xb8,
+    0x44, 0x42, 0x23, 0xd2, 0xf0, 0xfa, 0x5e, 0xc3, 0xf0, 0x9d, 0xf9, 0xf8, 0x57, 0xe4, 0xd2, 0xda,
+    0x2e, 0xe1, 0x11, 0xa3, 0x7c, 0xba, 0x25, 0x9c, 0x7b, 0xdc, 0xe6, 0xb8, 0x1e, 0x21, 0x89, 0xca,
+    0x75, 0x61, 0xca, 0xaa, 0x6e, 0x5a, 0xdb, 0xf5, 0x83, 0x1b, 0xa7, 0xcc, 0xf3, 0xf9, 0x7c, 0x3e,
+    0x9f, 0xcf, 0xe7, 0xf3, 0xf9, 0x7c, 0x3e, 0x9f, 0xcf, 0xe7, 0xf3, 0xf9, 0x7c, 0x3e, 0x9f, 0xcf,
+    0xe7, 0xf3, 0xf9, 0x7c, 0x3e, 0x9f, 0xcf, 0xff, 0xdd, 0xff, 0x00, 0x73, 0x47, 0x1e, 0x11, 0x00,
+    0x20, 0x00, 0x00
+};
+static const BYTE g_big_raw[97] = {
+    0xed, 0xca, 0xbd, 0x0e, 0x40, 0x30, 0x14, 0x80, 0xd1, 0xdd, 0xbb, 0x34, 0x51, 0xf5, 0xd7, 0x11,
+    0x25, 0x31, 0x77, 0x30, 0x77, 0xb8, 0x44, 0x42, 0x23, 0xd2, 0xf0, 0xfa, 0x5e, 0xc3, 0xf0, 0x9d,
+    0xf9, 0xf8, 0x57, 0xe4, 0xd2, 0xda, 0x2e, 0xe1, 0x11, 0xa3, 0x7c, 0xba, 0x25, 0x9c, 0x7b, 0xdc,
+    0xe6, 0xb8, 0x1e, 0x21, 0x89, 0xca, 0x75, 0x61, 0xca, 0xaa, 0x6e, 0x5a, 0xdb, 0xf5, 0x83, 0x1b,
+    0xa7, 0xcc, 0xf3, 0xf9, 0x7c, 0x3e, 0x9f, 0xcf, 0xe7, 0xf3, 0xf9, 0x7c, 0x3e, 0x9f, 0xcf, 0xe7,
+    0xf3, 0xf9, 0x7c, 0x3e, 0x9f, 0xcf, 0xe7, 0xf3, 0xf9, 0x7c, 0x3e, 0x9f, 0xcf, 0xff, 0xdd, 0xff,
+    0x00
+};
+/* 8192 'A' bytes raw deflate (26 B -> 8192 B: exhausts avail_in while avail_out == 0 on 2048 B chunks) */
+static const BYTE g_big_a_raw[26] = {
+    0xed, 0xc1, 0x01, 0x0d, 0x00, 0x00, 0x00, 0xc2, 0xa0, 0x6c, 0xef, 0x5f, 0xca, 0x1c, 0x6e, 0x40,
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xef, 0x06
+};
+/* Valid RFC 1951 raw deflate ("cmf-raw-split-test") whose byte 0 is 0x78 (valid zlib CMF) and (0x78<<8|0x12)%31 != 0 */
+static const BYTE g_cmf_raw[28] = {
+    0x78, 0x12, 0x00, 0xed, 0xff, 0x63, 0x6d, 0x66, 0x2d, 0x72, 0x61, 0x77, 0x2d, 0x73, 0x70, 0x6c,
+    0x69, 0x74, 0x2d, 0x74, 0x65, 0x73, 0x74, 0x01, 0x00, 0x00, 0xff, 0xff
+};
 
 static SOCKET g_srv = INVALID_SOCKET;
 static WORD g_port = 0;
@@ -351,16 +381,28 @@ static DWORD WINAPI srv_conn(void *arg)
     const char *ce = "gzip";
     const BYTE *body = g_gz_hello;
     int blen = (int)sizeof g_gz_hello;
+    int split_first_byte = 0;
     if (strstr(req, "GET /df_zlib ")) { ce = "deflate"; body = g_df_zlib; blen = (int)sizeof g_df_zlib; }
     else if (strstr(req, "GET /df_raw ")) { ce = "deflate"; body = g_df_raw; blen = (int)sizeof g_df_raw; }
     else if (strstr(req, "GET /id ")) { ce = "identity"; body = (const BYTE *)"HELLO"; blen = 5; }
     else if (strstr(req, "GET /gz_bad ")) { ce = "gzip"; body = g_gz_bad; blen = (int)sizeof g_gz_bad; }
+    else if (strstr(req, "GET /gz_trunc ")) { ce = "gzip"; body = g_gz_hello; blen = 15; }
+    else if (strstr(req, "GET /big_gz ")) { ce = "gzip"; body = g_big_gz; blen = (int)sizeof g_big_gz; }
+    else if (strstr(req, "GET /big_raw ")) { ce = "deflate"; body = g_big_raw; blen = (int)sizeof g_big_raw; }
+    else if (strstr(req, "GET /big_a_raw ")) { ce = "deflate"; body = g_big_a_raw; blen = (int)sizeof g_big_a_raw; }
+    else if (strstr(req, "GET /cmf_split ")) { ce = "deflate"; body = g_cmf_raw; blen = (int)sizeof g_cmf_raw; split_first_byte = 1; }
 
     int hn = snprintf(hdr, sizeof hdr,
                       "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nX-Keep: yes\r\nContent-Encoding: %s\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
                       ce, blen);
     send(s, hdr, hn, 0);
-    send(s, (const char *)body, blen, 0);
+    if (split_first_byte && blen > 1) {
+        send(s, (const char *)body, 1, 0);
+        Sleep(30);
+        send(s, (const char *)body + 1, blen - 1, 0);
+    } else {
+        send(s, (const char *)body, blen, 0);
+    }
     shutdown(s, SD_SEND);
     recv(s, req, sizeof req, 0);
     closesocket(s);
@@ -514,7 +556,7 @@ static void test_s119_open3_http_decomp(void)
             pWhClose(r);
         }
 
-        /* 3. Corrupt gzip stream must fail cleanly on read (no crash/hang) */
+        /* 3. Corrupt gzip stream must fail with FALSE on read (R1 #2) */
         {
             void *r = pWhReq(wc, L"GET", L"/gz_bad", NULL, NULL, NULL, 0);
             DWORD mask = 1u;
@@ -523,8 +565,73 @@ static void test_s119_open3_http_decomp(void)
                   "gz_bad send/recv");
             char b[64];
             DWORD got = 0;
-            BOOL ok = pWhRead(r, b, sizeof b, &got);
-            CHECK(!ok || got == 0, "gz_bad must not return bogus data (ok=%d got=%lu)", ok, (unsigned long)got);
+            BOOL ok = TRUE;
+            while ((ok = pWhRead(r, b, sizeof b, &got)) && got) {}
+            CHECK(!ok, "gz_bad must fail read (ok=%d got=%lu)", ok, (unsigned long)got);
+            pWhClose(r);
+        }
+
+        /* 4. Truncated gzip stream (valid prefix, missing CRC/ISIZE trailer) must fail with FALSE (R1 #2) */
+        {
+            void *r = pWhReq(wc, L"GET", L"/gz_trunc", NULL, NULL, NULL, 0);
+            DWORD mask = 1u;
+            CHECK(r && pWhSet(r, 118, &mask, sizeof mask) &&
+                  pWhSend(r, NULL, 0, NULL, 0, 0, 0) && pWhRecv(r, NULL),
+                  "gz_trunc send/recv");
+            char b[64];
+            DWORD got = 0;
+            BOOL ok = TRUE;
+            while ((ok = pWhRead(r, b, sizeof b, &got)) && got) {}
+            CHECK(!ok, "gz_trunc must fail read at truncated EOF (ok=%d got=%lu)", ok, (unsigned long)got);
+            pWhClose(r);
+        }
+
+        /* 5. Large (> 2048 B uncompressed) gzip & raw deflate streams must decode all 8192 bytes (R1 #1) */
+        {
+            static const char pat[] = "Sweep119Wave3-StreamingInflate-0123456789ABCDEF\n";
+            size_t patlen = sizeof(pat) - 1;
+            static const struct { const char *name; DWORD mask; const WCHAR *path; int all_a; } lcases[] = {
+                { "big_gz",    1u, L"/big_gz",    0 },
+                { "big_raw",   2u, L"/big_raw",   0 },
+                { "big_a_raw", 2u, L"/big_a_raw", 1 },
+            };
+            char *buf = (char *)malloc(8192 + 64);
+            CHECK(buf != NULL, "malloc 8 KiB");
+            if (buf) {
+                for (int i = 0; i < 3; i++) {
+                    void *r = pWhReq(wc, L"GET", lcases[i].path, NULL, NULL, NULL, 0);
+                    DWORD mask = lcases[i].mask;
+                    CHECK(r && pWhSet(r, 118, &mask, sizeof mask) &&
+                          pWhSend(r, NULL, 0, NULL, 0, 0, 0) && pWhRecv(r, NULL),
+                          "%s send/recv", lcases[i].name);
+                    DWORD total = 0, got = 0;
+                    BOOL ok = TRUE;
+                    while ((ok = pWhRead(r, buf + total, 8192 + 64 - total, &got)) && got) total += got;
+                    CHECK(ok && total == 8192u, "%s ok=%d total=%lu want 8192", lcases[i].name, ok, (unsigned long)total);
+                    int mismatch = 0;
+                    for (DWORD k = 0; k < total && k < 8192u; k++)
+                        if (buf[k] != (lcases[i].all_a ? 'A' : pat[k % patlen])) { mismatch = 1; break; }
+                    CHECK(!mismatch, "%s byte content mismatch", lcases[i].name);
+                    pWhClose(r);
+                }
+                free(buf);
+            }
+        }
+
+        /* 6. 1-byte split raw deflate starting with valid zlib CMF byte 0x78 (R1 #3) */
+        {
+            void *r = pWhReq(wc, L"GET", L"/cmf_split", NULL, NULL, NULL, 0);
+            DWORD mask = 2u;
+            CHECK(r && pWhSet(r, 118, &mask, sizeof mask) &&
+                  pWhSend(r, NULL, 0, NULL, 0, 0, 0) && pWhRecv(r, NULL),
+                  "cmf_split send/recv");
+            char body[64] = "";
+            DWORD total = 0, got = 0;
+            BOOL ok = TRUE;
+            while ((ok = pWhRead(r, body + total, sizeof body - 1 - total, &got)) && got) total += got;
+            body[total] = 0;
+            CHECK(ok && strcmp(body, "cmf-raw-split-test") == 0,
+                  "cmf_split ok=%d len=%lu body='%s'", ok, (unsigned long)total, body);
             pWhClose(r);
         }
     }

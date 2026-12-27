@@ -990,7 +990,9 @@ struct xfer {
     unsigned decomp_mask = 0;
     int decomp_mode = 0;       /* 0: none, 1: gzip, 2: deflate (RFC 1950 zlib with RFC 1951 raw fallback) */
     z_stream zs{};
-    bool zs_init = false, zs_raw_fallback = false, zs_done = false, zs_member_end = false;
+    bool zs_init = false, zs_raw_fallback = false, zs_done = false, zs_member_end = false, zs_any_in = false;
+    uint8_t zs_hdr[2] = {};
+    uint8_t zs_hdr_n = 0;
     uint64_t start_ms = 0, ul_ms = 0, ul_chk_ms = 0, resp_start_ms = 0;
     long resp_hdr_ms = 0;
     curl_off_t last_ul = 0, last_dl = 0;
@@ -1005,7 +1007,8 @@ struct xfer {
         if (zs_init) { inflateEnd(&zs); zs_init = false; }
         memset(&zs, 0, sizeof(zs));
         decomp_mode = 0;
-        zs_raw_fallback = zs_done = zs_member_end = false;
+        zs_raw_fallback = zs_done = zs_member_end = zs_any_in = false;
+        zs_hdr_n = 0;
     }
     ~xfer() { reset_decomp(); }
 };
@@ -1370,6 +1373,79 @@ size_t on_header(char *p, size_t sz, size_t n, void *u)
     pthread_mutex_unlock(&r->mu);
     return len;
 }
+bool inflate_feed(xfer *x, tt_http_req *r, const uint8_t *data, size_t len)
+{
+    char out[2048];
+    size_t off = 0;
+    while (off < len && !x->zs_done) {
+        if (x->zs_member_end) {
+            if (x->decomp_mode == 1 && data[off] == 0x1f) {
+                if (inflateReset(&x->zs) != Z_OK) {
+                    pthread_mutex_lock(&r->mu);
+                    if (r->err == TT_HTTP_OK) { r->err = TT_HTTP_PROTOCOL; r->errtext = "decompression reset failed"; }
+                    pthread_mutex_unlock(&r->mu);
+                    return false;
+                }
+                x->zs_member_end = false;
+            } else {
+                x->zs_done = true;
+                break;
+            }
+        }
+        uInt step = (uInt)std::min(len - off, (size_t)0x40000000u);
+        x->zs.next_in = (Bytef *)(data + off);
+        x->zs.avail_in = step;
+        do {
+            x->zs.next_out = (Bytef *)out;
+            x->zs.avail_out = (uInt)sizeof(out);
+            int rc = inflate(&x->zs, Z_NO_FLUSH);
+            if (rc != Z_OK && rc != Z_STREAM_END && rc != Z_BUF_ERROR) {
+                pthread_mutex_lock(&r->mu);
+                if (r->err == TT_HTTP_OK) { r->err = TT_HTTP_PROTOCOL; r->errtext = "decompression failed"; }
+                pthread_mutex_unlock(&r->mu);
+                return false;
+            }
+            size_t produced = sizeof(out) - x->zs.avail_out;
+            if (produced) {
+                pthread_mutex_lock(&r->mu);
+                while (!r->cancel && r->body.size() - r->body_pos >= BODY_MAX)
+                    pthread_cond_wait(&r->cv, &r->mu);
+                if (r->cancel) { pthread_mutex_unlock(&r->mu); return false; }
+                if (r->body_pos > (1u << 20) && r->body_pos * 2 > r->body.size()) { r->body.erase(0, r->body_pos); r->body_pos = 0; }
+                r->body.append(out, produced);
+                r->received += produced;
+                r->last_data_ms = now_ms();
+                pthread_cond_broadcast(&r->cv);
+                pthread_mutex_unlock(&r->mu);
+            }
+            if (rc == Z_STREAM_END) {
+                if (x->decomp_mode == 1) {
+                    if (x->zs.avail_in > 0 && x->zs.next_in[0] == 0x1f) {
+                        if (inflateReset(&x->zs) != Z_OK) {
+                            pthread_mutex_lock(&r->mu);
+                            if (r->err == TT_HTTP_OK) { r->err = TT_HTTP_PROTOCOL; r->errtext = "decompression reset failed"; }
+                            pthread_mutex_unlock(&r->mu);
+                            return false;
+                        }
+                    } else if (x->zs.avail_in == 0) {
+                        x->zs_member_end = true;
+                        break;
+                    } else {
+                        x->zs_done = true;
+                        break;
+                    }
+                } else {
+                    x->zs_done = true;
+                    break;
+                }
+            } else if (rc == Z_BUF_ERROR && !produced) {
+                break;
+            }
+        } while (!x->zs_done && (x->zs.avail_in > 0 || x->zs.avail_out == 0));
+        off += step;
+    }
+    return true;
+}
 size_t on_body(char *p, size_t sz, size_t n, void *u)
 {
     xfer *x = (xfer *)u;
@@ -1395,92 +1471,34 @@ size_t on_body(char *p, size_t sz, size_t n, void *u)
     if (r->body.size() - r->body_pos >= BODY_MAX) { r->paused = true; pthread_mutex_unlock(&r->mu); return CURL_WRITEFUNC_PAUSE; }
     pthread_mutex_unlock(&r->mu);
     if (!len || x->zs_done) return len;
-    char out[2048];
-    size_t off = 0;
-    while (off < len && !x->zs_done) {
-        if (x->zs_member_end) {
-            if (x->decomp_mode == 1 && (unsigned char)p[off] == 0x1f) {
-                if (inflateReset(&x->zs) != Z_OK) {
-                    pthread_mutex_lock(&r->mu);
-                    if (r->err == TT_HTTP_OK) { r->err = TT_HTTP_PROTOCOL; r->errtext = "decompression reset failed"; }
-                    pthread_mutex_unlock(&r->mu);
-                    return 0;
-                }
-                x->zs_member_end = false;
-            } else {
-                x->zs_done = true;
-                break;
-            }
+    x->zs_any_in = true;
+    const uint8_t *src = (const uint8_t *)p;
+    size_t rem = len;
+    if (x->zs_raw_fallback) {
+        while (x->zs_hdr_n < 2 && rem > 0) {
+            x->zs_hdr[x->zs_hdr_n++] = *src++;
+            rem--;
         }
-        uInt step = (uInt)std::min(len - off, (size_t)0x40000000u);
-        x->zs.next_in = (Bytef *)(p + off);
-        x->zs.avail_in = step;
-        while (x->zs.avail_in > 0 && !x->zs_done) {
-            x->zs.next_out = (Bytef *)out;
-            x->zs.avail_out = (uInt)sizeof(out);
-            int rc = inflate(&x->zs, Z_NO_FLUSH);
-            if (rc == Z_DATA_ERROR && x->zs_raw_fallback) {
-                x->zs_raw_fallback = false;
-                inflateEnd(&x->zs);
-                memset(&x->zs, 0, sizeof(x->zs));
-                if (inflateInit2(&x->zs, -MAX_WBITS) != Z_OK) {
-                    x->zs_init = false;
-                    pthread_mutex_lock(&r->mu);
-                    if (r->err == TT_HTTP_OK) { r->err = TT_HTTP_OTHER; r->errtext = "zlib raw init failed"; }
-                    pthread_mutex_unlock(&r->mu);
-                    return 0;
-                }
-                x->zs.next_in = (Bytef *)(p + off);
-                x->zs.avail_in = step;
-                continue;
-            }
-            if (rc != Z_OK && rc != Z_STREAM_END && rc != Z_BUF_ERROR) {
+        if (x->zs_hdr_n < 2) return len;
+        bool looks_zlib = ((x->zs_hdr[0] & 0x0Fu) == 8u) &&
+                          ((x->zs_hdr[0] >> 4) <= 7u) &&
+                          ((((unsigned)x->zs_hdr[0] << 8) | x->zs_hdr[1]) % 31u == 0u);
+        x->zs_raw_fallback = false;
+        if (!looks_zlib) {
+            inflateEnd(&x->zs);
+            memset(&x->zs, 0, sizeof(x->zs));
+            if (inflateInit2(&x->zs, -MAX_WBITS) != Z_OK) {
+                x->zs_init = false;
                 pthread_mutex_lock(&r->mu);
-                if (r->err == TT_HTTP_OK) { r->err = TT_HTTP_PROTOCOL; r->errtext = "decompression failed"; }
+                if (r->err == TT_HTTP_OK) { r->err = TT_HTTP_OTHER; r->errtext = "zlib raw init failed"; }
                 pthread_mutex_unlock(&r->mu);
                 return 0;
             }
-            x->zs_raw_fallback = false;
-            size_t produced = sizeof(out) - x->zs.avail_out;
-            if (produced) {
-                pthread_mutex_lock(&r->mu);
-                while (!r->cancel && r->body.size() - r->body_pos >= BODY_MAX)
-                    pthread_cond_wait(&r->cv, &r->mu);
-                if (r->cancel) { pthread_mutex_unlock(&r->mu); return 0; }
-                if (r->body_pos > (1u << 20) && r->body_pos * 2 > r->body.size()) { r->body.erase(0, r->body_pos); r->body_pos = 0; }
-                r->body.append(out, produced);
-                r->received += produced;
-                r->last_data_ms = now_ms();
-                pthread_cond_broadcast(&r->cv);
-                pthread_mutex_unlock(&r->mu);
-            }
-            if (rc == Z_STREAM_END) {
-                if (x->decomp_mode == 1) {
-                    if (x->zs.avail_in > 0 && x->zs.next_in[0] == 0x1f) {
-                        if (inflateReset(&x->zs) != Z_OK) {
-                            pthread_mutex_lock(&r->mu);
-                            if (r->err == TT_HTTP_OK) { r->err = TT_HTTP_PROTOCOL; r->errtext = "decompression reset failed"; }
-                            pthread_mutex_unlock(&r->mu);
-                            return 0;
-                        }
-                    } else if (x->zs.avail_in == 0) {
-                        x->zs_member_end = true;
-                        break;
-                    } else {
-                        x->zs_done = true;
-                        break;
-                    }
-                } else {
-                    x->zs_done = true;
-                    break;
-                }
-            } else if (rc == Z_BUF_ERROR && !produced) {
-                break;
-            }
         }
-        off += step;
+        if (!inflate_feed(x, r, x->zs_hdr, 2)) return 0;
+        if (!rem || x->zs_done) return len;
     }
-    return len;
+    return inflate_feed(x, r, src, rem) ? len : 0;
 }
 /* (r->mu) What went out is kept, for a 401 or a redirect that wants it again, until it is more than 4 MB and half of all: each byte
  * is then moved once at most (bug: with every piece everything that waited was moved, 96 MB took 4 s of processor time) */
@@ -2237,6 +2255,10 @@ void transfer_one(tt_http_req *r)
         r->err = map_error(c, r);
         if (r->websocket && r->err != TT_HTTP_OK && r->status && r->status != 101 && r->headers_done) r->err = TT_HTTP_OK;   /* upgrade refused: an ordinary response */
         if (r->err != TT_HTTP_OK) r->errtext = errbuf[0] ? errbuf : cu.easy_strerror(c);
+        if (c == CURLE_OK && r->err == TT_HTTP_OK && x.decomp_mode && x.zs_any_in && !x.zs_done && !x.zs_member_end) {
+            r->err = TT_HTTP_PROTOCOL;
+            r->errtext = "truncated compressed response";
+        }
         if (r->err == TT_HTTP_OK && !r->headers_done) { r->headers_done = true; }   /* e.g. a redirect without a body we stopped following */
     }
     const bool is_ws = r->websocket;
