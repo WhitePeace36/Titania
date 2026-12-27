@@ -21,6 +21,8 @@
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include <pthread.h>
+#include <sched.h>
+#include <time.h>
 #include <memory>
 #include <vector>
 #include <new>
@@ -347,6 +349,41 @@ static bool poke_rows(BYTE *dst, UINT dpitch, const BYTE *src, UINT spitch, UINT
 }
 
 static void unwind_d3d_release(void *p) { if (p && !tt_unwind_ending) tt_d3d::release(p); }
+static void unwind_km_release_sync(void *p) { if (p && !tt_unwind_ending) tt_d3d::km_release(p, 0); }
+
+/* DXVK's ID3D11DeviceContext::Flush() is asynchronous (enqueues onto dxvk-cs without waiting for
+ * Vulkan submission/completion), and non-keyed-mutex MISC_SHARED textures have no cross-VkDevice
+ * Vulkan semaphore. Waiting on a D3D11_QUERY_EVENT guarantees the write is visible to another
+ * D3D11 device before ReadSample / Unlock2D / TransferVideoFrame returns. */
+static void sync_shared_write(void *dev, void *ctx, UINT misc)
+{
+    if (!ctx || !tt_d3d::is_shared_misc(misc)) return;
+    if (!(misc & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX_) &&
+        dev && tt_probe_com_slots(dev, { 24 }) && tt_probe_com_slots(ctx, { 28, 29, 111 })) {
+        D3D11_QUERY_DESC_ qd = { 0 /* D3D11_QUERY_EVENT */, 0 };
+        void *q = nullptr;
+        if (tt_d3d::create_query(dev, &qd, &q) >= 0 && q) {
+            tt::UnwindUndo q_undo(q, unwind_d3d_release);
+            tt_d3d::end_query(ctx, q);
+            tt_d3d::flush(ctx);
+            BOOL done = FALSE;
+            struct timespec ts_now = {};
+            clock_gettime(CLOCK_MONOTONIC, &ts_now);
+            uint64_t deadline = (uint64_t)ts_now.tv_sec * 1000000000ULL + (uint64_t)ts_now.tv_nsec + 2000000000ULL;
+            for (int spin = 0; tt_d3d::get_data(ctx, q, &done, sizeof done, 0) == S_FALSE; spin++) {
+                clock_gettime(CLOCK_MONOTONIC, &ts_now);
+                uint64_t now = (uint64_t)ts_now.tv_sec * 1000000000ULL + (uint64_t)ts_now.tv_nsec;
+                if (now >= deadline) break;
+                if (spin < 16) sched_yield();
+                else { struct timespec sl = { 0, 100000 }; nanosleep(&sl, nullptr); }
+            }
+            q_undo.end();
+            tt_d3d::release(q);
+            return;
+        }
+    }
+    if (tt_probe_com_slots(ctx, { 111 })) tt_d3d::flush(ctx);
+}
 
 HRESULT tt_mf_d3d11_write(void *tex, UINT sub, const BYTE *data, UINT pitch)
 {
@@ -378,6 +415,7 @@ HRESULT tt_mf_d3d11_write(void *tex, UINT sub, const BYTE *data, UINT pitch)
             tt_d3d::unmap(ctx, tex, sub);
         }
     } else hr = E_INVALIDARG;   /* immutable */
+    if (hr >= 0) sync_shared_write(dev, ctx, d.MiscFlags);
     ctx_undo.end();
     tt_d3d::release(ctx);
     dev_undo.end();
@@ -814,11 +852,21 @@ public:
         void *ctx = tt_d3d::immediate_context(dev);
         tt::UnwindUndo ctx_undo(ctx, unwind_d3d_release);
         if (ctx) {
+            bool wrote = false;
             if (was_direct) {
                 tt_d3d::unmap(ctx, tex_, sub_);
+                wrote = (flags & LOCK_WRITE) != 0;
             } else if (staging_) {
                 tt_d3d::unmap(ctx, staging_, 0);
-                if (flags & LOCK_WRITE) tt_d3d::copy_region(ctx, tex_, sub_, staging_, 0);
+                if (flags & LOCK_WRITE) {
+                    tt_d3d::copy_region(ctx, tex_, sub_, staging_, 0);
+                    wrote = true;
+                }
+            }
+            if (wrote) {
+                D3D11_TEXTURE2D_DESC_ d = {};
+                tt_d3d::tex_desc(tex_, &d);
+                sync_shared_write(dev, ctx, d.MiscFlags);
             }
         }
         ctx_undo.end();
@@ -1349,13 +1397,16 @@ HRESULT tt_mf_create_d3d12_buffer(tt::IUnknown *resource, UINT sub, UINT w, UINT
 }
 
 HRESULT tt_mf_texture_pool_buffer_ex(TtTexturePool *p, void *device, UINT w, UINT h, UINT format, UINT bind, UINT misc,
-                                     const BYTE *data, UINT pitch, IMFMediaBuffer_ **out)
+                                     const BYTE *data, UINT pitch, IMFMediaBuffer_ **out, UINT usage)
 {
     if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
     if (!p) return E_OUTOFMEMORY;
     UINT row_bytes = 0, rows = 0;
     if (!tt_mf_dxgi_layout(format, w, h, &row_bytes, &rows)) return MF_E_INVALIDMEDIATYPE;
-    D3D11_TEXTURE2D_DESC_ d = { w, h, 1, 1, format, 1, 0, D3D11_USAGE_DEFAULT_, bind, 0, misc };
+    if (usage == D3D11_USAGE_IMMUTABLE_ || usage > D3D11_USAGE_STAGING_) usage = D3D11_USAGE_DEFAULT_;
+    UINT cpu_access = usage == D3D11_USAGE_DYNAMIC_ ? (UINT)D3D11_CPU_ACCESS_WRITE_
+                    : usage == D3D11_USAGE_STAGING_ ? (UINT)(D3D11_CPU_ACCESS_READ_ | D3D11_CPU_ACCESS_WRITE_) : 0u;
+    D3D11_TEXTURE2D_DESC_ d = { w, h, 1, 1, format, 1, 0, usage, bind, cpu_access, misc };
     void *tex = nullptr;
     std::vector<void *> stale;
     {
@@ -1370,7 +1421,41 @@ HRESULT tt_mf_texture_pool_buffer_ex(TtTexturePool *p, void *device, UINT w, UIN
     for (void *t : stale) tt_d3d::release(t);
     if (!tex) { HRESULT hr = tt_d3d::create_tex2d(device, &d, &tex); if (hr < 0 || !tex) return hr < 0 ? hr : E_FAIL; }
     tt::UnwindUndo tex_undo(tex, unwind_d3d_release);
-    HRESULT hr = tt_mf_d3d11_write(tex, 0, data, pitch);
+    void *km = nullptr;
+    bool km_locked = false;
+    tt::UnwindUndo km_undo(nullptr, unwind_d3d_release);
+    tt::UnwindUndo km_sync_undo(nullptr, unwind_km_release_sync);
+    HRESULT hr = S_OK;
+    if (misc & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX_) {
+        { tt::AppCall app; hr = tt_d3d::unk(tex)->QueryInterface(StackGuid(IID_IDXGIKeyedMutex), &km); }
+        if (hr >= 0 && km) {
+            km_undo.held(km);
+            if (!tt_probe_com_slots(km, { 8, 9 })) {
+                hr = E_NOINTERFACE;
+            } else {
+                hr = tt_d3d::km_acquire(km, 0, INFINITE);
+                if (hr == S_OK || hr == (HRESULT)WAIT_ABANDONED_0) {
+                    km_locked = true;
+                    km_sync_undo.held(km);
+                    hr = S_OK;
+                } else if (hr >= 0) {
+                    hr = E_FAIL;
+                }
+            }
+        } else {
+            hr = hr < 0 ? hr : E_NOINTERFACE;
+        }
+    }
+    if (hr >= 0) hr = tt_mf_d3d11_write(tex, 0, data, pitch);
+    if (km_locked) {
+        km_sync_undo.end();
+        HRESULT rhr = tt_d3d::km_release(km, 0);
+        if (hr >= 0 && rhr < 0) hr = rhr;
+    }
+    if (km) {
+        km_undo.end();
+        tt_d3d::release(km);
+    }
     if (hr < 0) { tex_undo.end(); tt_d3d::release(tex); return hr; }
     DxgiBuffer *b = new (std::nothrow) DxgiBuffer(tex, 0);
     if (!b) { tex_undo.end(); tt_d3d::release(tex); return E_OUTOFMEMORY; }

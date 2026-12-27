@@ -38,11 +38,6 @@ TT_GUID(IID_IMFVideoSampleAllocator, 0x86cbc910, 0xe533, 0x4751, 0x8e, 0x3b, 0xf
 TT_GUID(IID_IMFVideoSampleAllocatorEx, 0x545b3a48, 0x3283, 0x4f62, 0x86, 0x6f, 0xa6, 0x2d, 0x8f, 0x59, 0x8f, 0x9f);
 TT_GUID(IID_IMFVideoSampleAllocatorCallback, 0x992388b4, 0x3372, 0x4f67, 0x8b, 0x6f, 0xc8, 0x4c, 0x07, 0x1f, 0x47, 0x51);
 TT_GUID(MF_SA_BUFFERS_PER_SAMPLE, 0x873c5171, 0x1e3d, 0x4e25, 0x98, 0x8d, 0xb4, 0x33, 0xce, 0x04, 0x19, 0x83);
-TT_GUID(MF_SA_D3D11_USAGE, 0xe85fe442, 0x2ca3, 0x486e, 0xa9, 0xc7, 0x10, 0x9d, 0xda, 0x60, 0x98, 0x80);
-TT_GUID(MF_SA_D3D11_SHARED, 0x7b8f32c3, 0x6d96, 0x4b89, 0x92, 0x03, 0xdd, 0x38, 0xb6, 0x14, 0x14, 0xf3);
-TT_GUID(MF_SA_D3D11_SHARED_WITHOUT_MUTEX, 0x39dbd44d, 0x2e44, 0x4931, 0xa4, 0xc8, 0x35, 0x2d, 0x3d, 0xc4, 0x21, 0x15);
-constexpr UINT D3D11_RESOURCE_MISC_SHARED_ = 0x2u;
-constexpr UINT D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX_ = 0x100u;
 TT_GUID(MF_MT_D3D_RESOURCE_VERSION, 0x174f1e85, 0xfe26, 0x453d, 0xb5, 0x2e, 0x5b, 0xdd, 0x4e, 0x55, 0xb9, 0x44);
 TT_GUID(MF_MT_D3D12_TEXTURE_LAYOUT, 0x97c85caa, 0x0beb, 0x4ee1, 0x97, 0x15, 0xf2, 0x2f, 0xad, 0x8c, 0x10, 0xf5);
 TT_GUID(MF_MT_D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, 0xeeac2585, 0x3430, 0x498c, 0x84, 0xa2, 0x77, 0xb1, 0xbb, 0xa5, 0x70, 0xf6);
@@ -853,19 +848,16 @@ public:
         cfg.width = (UINT)(size >> 32); cfg.height = (UINT)size; cfg.code = sub.d1;
         cfg.buffers = buffers ? buffers : 1; cfg.usage = usage; cfg.d3d12 = want_d3d12;
         bool rgb = sub.d1 == 21 || sub.d1 == 22;
-        if (usage == D3D11_USAGE_DEFAULT_) cfg.bind = rgb ? D3D11_BIND_SHADER_RESOURCE_ | D3D11_BIND_RENDER_TARGET_ : 0;
+        if (usage == D3D11_USAGE_DEFAULT_) cfg.bind = rgb ? (D3D11_BIND_SHADER_RESOURCE_ | D3D11_BIND_RENDER_TARGET_) : (UINT)D3D11_BIND_SHADER_RESOURCE_;
         else if (usage == D3D11_USAGE_DYNAMIC_) cfg.bind = D3D11_BIND_SHADER_RESOURCE_;
         if (attrs) {
-            UINT32 bind = cfg.bind, sh_nm = 0, sh = 0;
-            HRESULT hr_nm, hr_sh;
+            UINT32 bind = cfg.bind;
             {
                 tt::AppCall app;
                 if (attrs->GetUINT32(StackGuid(MF_SA_D3D11_BINDFLAGS), &bind) >= 0) cfg.bind = bind;
-                hr_nm = attrs->GetUINT32(StackGuid(MF_SA_D3D11_SHARED_WITHOUT_MUTEX), &sh_nm);
-                hr_sh = attrs->GetUINT32(StackGuid(MF_SA_D3D11_SHARED), &sh);
             }
-            if (hr_nm >= 0 && sh_nm) cfg.misc = D3D11_RESOURCE_MISC_SHARED_;
-            else if (hr_sh >= 0 && sh) cfg.misc = D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX_;
+            UINT misc = 0;
+            if (tt_mf_d3d11_shared_misc(attrs, &misc)) cfg.misc = misc;
         }
         if (want_d3d12) {
             tt::AppCall app;
@@ -884,10 +876,12 @@ public:
             /* Match Win11 implicit heap deny flags for committed Texture2D samples. */
             cfg.d3d12_heap_flags = (cfg.d3d12_flags & 0x3u) ? 0x84u /* ALLOW_ONLY_RT_DS_TEXTURES */
                                                             : 0x44u /* ALLOW_ONLY_NON_RT_DS_TEXTURES */;
+            bool has_heap_flags = false;
             if (attrs) {
                 if (attrs->GetUINT32(StackGuid(MF_SA_D3D12_HEAP_TYPE), &v) >= 0) cfg.d3d12_heap_type = v;
-                if (attrs->GetUINT32(StackGuid(MF_SA_D3D12_HEAP_FLAGS), &v) >= 0) cfg.d3d12_heap_flags = v;
+                if (attrs->GetUINT32(StackGuid(MF_SA_D3D12_HEAP_FLAGS), &v) >= 0) { cfg.d3d12_heap_flags = v; has_heap_flags = true; }
             }
+            if (!has_heap_flags && cfg.misc) cfg.d3d12_heap_flags |= 0x1u /* D3D12_HEAP_FLAG_SHARED */;
         }
         for (;;) {
             DevHold *dh = new (std::nothrow) DevHold{};

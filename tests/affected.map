@@ -18330,3 +18330,10 @@ src/security_objects.cpp             ^test_nh_d1_kern_1440\b
 src/security_internal.h              ^test_nh_d1_kern_1440\b
 src/util/wow64_redir.h               ^test_nh_d1_kern_1440\b
 tests/test_nh_d1_kern_1440.c         ^test_nh_d1_kern_1440\b
+# MF <-> D3D11 cross-device handoffs (BattleBit Push 190 + H-3/H-4)
+src/mf_d3d.h                         ^test_mf_d3d11_handoff_1440\b
+src/mfdxgi.cpp                       ^test_mf_d3d11_handoff_1440\b
+src/mfreader.cpp                     ^test_mf_d3d11_handoff_1440\b
+src/mftransform.cpp                  ^test_mf_d3d11_handoff_1440\b
+src/mfbuffer.cpp                     ^test_mf_d3d11_handoff_1440\b
+tests/test_mf_d3d11_handoff_1440.c   ^test_mf_d3d11_handoff_1440\b

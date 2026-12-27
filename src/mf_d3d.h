@@ -13,12 +13,16 @@ TT_GUID(IID_IMFDXGIBuffer, 0xe7174cfa, 0x1c9e, 0x48b1, 0x88, 0x66, 0x62, 0x62, 0
 TT_GUID(IID_IMF2DBuffer2, 0x33ae5ea6, 0x4316, 0x436f, 0x8d, 0xdd, 0xd7, 0x3d, 0x22, 0xf8, 0x29, 0xec);
 TT_GUID(IID_ID3D11Device, 0xdb6f6ddb, 0xac77, 0x4e88, 0x82, 0x53, 0x81, 0x9d, 0xf9, 0xbb, 0xf1, 0x40);
 TT_GUID(IID_ID3D11Texture2D, 0x6f15aaf2, 0xd208, 0x4e89, 0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c);
+TT_GUID(IID_IDXGIKeyedMutex, 0x9d8e1289, 0xd7b3, 0x465f, 0x81, 0x26, 0x25, 0x0e, 0x34, 0x9a, 0xf8, 0x5d);
 TT_GUID(IID_ID3D10Multithread, 0x9b7e4e00, 0x342c, 0x4106, 0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0);
 TT_GUID(IID_ID3D12Device, 0x189819f1, 0x1db6, 0x4b57, 0xbe, 0x54, 0x18, 0x21, 0x33, 0x9b, 0x85, 0xf7);
 TT_GUID(IID_ID3D12Resource, 0x696442be, 0xa72e, 0x4059, 0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad);
 TT_GUID(MF_SOURCE_READER_D3D_MANAGER, 0xec822da2, 0xe1e9, 0x4b29, 0xa0, 0xd8, 0x56, 0x3c, 0x71, 0x9f, 0x52, 0x69);
 TT_GUID(MF_SOURCE_READER_DISABLE_DXVA, 0xaa456cfd, 0x3943, 0x4a1e, 0xa7, 0x7d, 0x18, 0x38, 0xc0, 0xea, 0x2e, 0x35);
 TT_GUID(MF_SA_D3D11_BINDFLAGS, 0xeacf97ad, 0x065c, 0x4408, 0xbe, 0xe3, 0xfd, 0xcb, 0xfd, 0x12, 0x8b, 0xe2);
+TT_GUID(MF_SA_D3D11_USAGE, 0xe85fe442, 0x2ca3, 0x486e, 0xa9, 0xc7, 0x10, 0x9d, 0xda, 0x60, 0x98, 0x80);
+TT_GUID(MF_SA_D3D11_SHARED, 0x7b8f32c3, 0x6d96, 0x4b89, 0x92, 0x03, 0xdd, 0x38, 0xb6, 0x14, 0x14, 0xf3);
+TT_GUID(MF_SA_D3D11_SHARED_WITHOUT_MUTEX, 0x39dbd44d, 0x2e44, 0x4931, 0xa4, 0xc8, 0x35, 0x2d, 0x3d, 0xc4, 0x21, 0x15);
 
 constexpr HRESULT MF_E_DXGI_DEVICE_NOT_INITIALIZED = (HRESULT)0x80041000, MF_E_DXGI_NEW_VIDEO_DEVICE = (HRESULT)0x80041001,
     MF_E_DXGI_VIDEO_DEVICE_LOCKED = (HRESULT)0x80041002, E_HANDLE_ = (HRESULT)0x80070006,
@@ -34,9 +38,12 @@ enum : UINT { D3D11_USAGE_DEFAULT_, D3D11_USAGE_IMMUTABLE_, D3D11_USAGE_DYNAMIC_
 enum : UINT { D3D11_MAP_READ_ = 1, D3D11_MAP_WRITE_ = 2, D3D11_MAP_READ_WRITE_ = 3, D3D11_MAP_WRITE_DISCARD_ = 4 };
 enum : UINT { D3D11_BIND_SHADER_RESOURCE_ = 0x8, D3D11_BIND_RENDER_TARGET_ = 0x20, D3D11_BIND_DECODER_ = 0x200,
               D3D11_CPU_ACCESS_WRITE_ = 0x10000, D3D11_CPU_ACCESS_READ_ = 0x20000 };
+enum : UINT { D3D11_RESOURCE_MISC_SHARED_ = 0x2u, D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX_ = 0x100u,
+              D3D11_RESOURCE_MISC_SHARED_NTHANDLE_ = 0x800u };
 struct D3D11_TEXTURE2D_DESC_ { UINT Width, Height, MipLevels, ArraySize, Format, SampleCount, SampleQuality, Usage, BindFlags, CPUAccessFlags, MiscFlags; };
 struct D3D11_MAPPED_SUBRESOURCE_ { void *pData; UINT RowPitch, DepthPitch; };
 struct D3D11_BOX_ { UINT left, top, front, right, bottom, back; };
+struct D3D11_QUERY_DESC_ { UINT Query, MiscFlags; };
 
 /* ID3D11* methods by vtable slot: every one of them takes the object first (ms_abi) */
 namespace tt_d3d {
@@ -76,6 +83,33 @@ inline void protect(void *dev)
     release(mt);
 }
 inline void update(void *ctx, void *dst, UINT sub, const D3D11_BOX_ *box, const void *data, UINT pitch, UINT depth) { if (ctx) call<void>(ctx, 48, dst, sub, box, data, pitch, depth); }
+inline HRESULT create_query(void *dev, const D3D11_QUERY_DESC_ *qd, void **out) { return dev ? call<HRESULT>(dev, 24, qd, out) : E_FAIL; }
+inline void end_query(void *ctx, void *q) { if (ctx && q) call<void>(ctx, 28, q); }
+inline HRESULT get_data(void *ctx, void *q, void *data, UINT size, UINT flags) { return (ctx && q) ? call<HRESULT>(ctx, 29, q, data, size, flags) : E_FAIL; }
+inline void flush(void *ctx) { if (ctx) call<void>(ctx, 111); }
+inline bool is_shared_misc(UINT misc) { return (misc & (D3D11_RESOURCE_MISC_SHARED_ | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX_ | D3D11_RESOURCE_MISC_SHARED_NTHANDLE_)) != 0; }
+/* IDXGIKeyedMutex: IUnknown 0..2, IDXGIObject 3..6, IDXGIDeviceSubObject 7, AcquireSync 8, ReleaseSync 9 */
+inline HRESULT km_acquire(void *km, UINT64 key, DWORD timeout_ms) { return km ? call<HRESULT>(km, 8, key, timeout_ms) : E_INVALIDARG; }
+inline HRESULT km_release(void *km, UINT64 key) { return km ? call<HRESULT>(km, 9, key) : E_INVALIDARG; }
+}
+
+inline bool tt_mf_d3d11_shared_misc(IMFAttributes_ *a, UINT *misc_out)
+{
+    if (!a || !misc_out) return false;
+    UINT32 sh_nm = 0, sh = 0;
+    HRESULT hr_nm, hr_sh;
+    GUID k_nm = MF_SA_D3D11_SHARED_WITHOUT_MUTEX, k_sh = MF_SA_D3D11_SHARED;
+    asm volatile("" : "+m"(k_nm), "+m"(k_sh));
+    {
+        tt::AppCall app;
+        hr_nm = a->GetUINT32(k_nm, &sh_nm);
+        hr_sh = a->GetUINT32(k_sh, &sh);
+    }
+    if (hr_nm < 0 && hr_sh < 0) return false;
+    if (hr_nm >= 0 && sh_nm) *misc_out = D3D11_RESOURCE_MISC_SHARED_;
+    else if (hr_sh >= 0 && sh) *misc_out = D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX_;
+    else *misc_out = 0;
+    return true;
 }
 
 struct IMF2DBuffer_ : tt::IUnknown {
@@ -127,3 +161,5 @@ void tt_mf_texture_pool_release(TtTexturePool *p);   /* the owner lets go; buffe
 /* a buffer over a texture of the pool (w x h, format, bind flags) on `device`, holding the CPU image */
 HRESULT tt_mf_texture_pool_buffer(TtTexturePool *p, void *device, UINT w, UINT h, UINT format, UINT bind,
                                   const BYTE *data, UINT pitch, IMFMediaBuffer_ **out);
+HRESULT tt_mf_texture_pool_buffer_ex(TtTexturePool *p, void *device, UINT w, UINT h, UINT format, UINT bind, UINT misc,
+                                     const BYTE *data, UINT pitch, IMFMediaBuffer_ **out, UINT usage = D3D11_USAGE_DEFAULT_);

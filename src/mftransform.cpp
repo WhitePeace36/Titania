@@ -771,14 +771,33 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
                 if (pool) { tt_mf_texture_pool_pin(pool); pool_undo.held(pool); }
             }
             if (pool) {
-                const UINT binds[3] = {
-                    is_h264dec() ? (D3D11_BIND_DECODER_ | D3D11_BIND_SHADER_RESOURCE_)
-                                 : (D3D11_BIND_SHADER_RESOURCE_ | D3D11_BIND_RENDER_TARGET_),
-                    D3D11_BIND_SHADER_RESOURCE_,
-                    0u,
-                };
-                for (UINT b : binds) {
-                    { tt::AppCall app; hr = tt_mf_texture_pool_buffer(pool, d3d_dev, (UINT)w, (UINT)h, fmt, b, sp, row_bytes, &dxgi_buf); }
+                UINT misc = 0;
+                if (!tt_mf_d3d11_shared_misc(out_stream_attrs_, &misc))
+                    tt_mf_d3d11_shared_misc(attrs_, &misc);
+                UINT32 user_bind = 0;
+                bool has_user_bind = false;
+                if (out_stream_attrs_ && out_stream_attrs_->GetUINT32(MF_SA_D3D11_BINDFLAGS, &user_bind) >= 0 && user_bind)
+                    has_user_bind = true;
+                else if (attrs_ && attrs_->GetUINT32(MF_SA_D3D11_BINDFLAGS, &user_bind) >= 0 && user_bind)
+                    has_user_bind = true;
+                UINT32 usage = D3D11_USAGE_DEFAULT_;
+                if (!(out_stream_attrs_ && out_stream_attrs_->GetUINT32(MF_SA_D3D11_USAGE, &usage) >= 0))
+                    if (attrs_) attrs_->GetUINT32(MF_SA_D3D11_USAGE, &usage);
+                if (usage == D3D11_USAGE_IMMUTABLE_ || usage > D3D11_USAGE_STAGING_)
+                    usage = D3D11_USAGE_DEFAULT_;
+                UINT binds[4];
+                int nbinds = 0;
+                if (has_user_bind) binds[nbinds++] = user_bind;
+                if (usage == D3D11_USAGE_STAGING_) {
+                    binds[nbinds++] = 0u;
+                } else {
+                    binds[nbinds++] = is_h264dec() ? (D3D11_BIND_DECODER_ | D3D11_BIND_SHADER_RESOURCE_)
+                                                   : (D3D11_BIND_SHADER_RESOURCE_ | D3D11_BIND_RENDER_TARGET_);
+                    binds[nbinds++] = D3D11_BIND_SHADER_RESOURCE_;
+                    binds[nbinds++] = 0u;
+                }
+                for (int bi = 0; bi < nbinds; bi++) {
+                    { tt::AppCall app; hr = tt_mf_texture_pool_buffer_ex(pool, d3d_dev, (UINT)w, (UINT)h, fmt, binds[bi], misc, sp, row_bytes, &dxgi_buf, usage); }
                     if (hr >= 0) break;
                 }
                 pool_undo.end();

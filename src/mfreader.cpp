@@ -40,13 +40,7 @@
 #include <new>
 
 constexpr DWORD FIRST_VIDEO = 0xFFFFFFFC, FIRST_AUDIO = 0xFFFFFFFD, ALL_STREAMS = 0xFFFFFFFE, MEDIASOURCE = 0xFFFFFFFF;
-TT_GUID(MF_SA_D3D11_SHARED, 0x7b8f32c3, 0x6d96, 0x4b89, 0x92, 0x03, 0xdd, 0x38, 0xb6, 0x14, 0x14, 0xf3);
-TT_GUID(MF_SA_D3D11_SHARED_WITHOUT_MUTEX, 0x39dbd44d, 0x2e44, 0x4931, 0xa4, 0xc8, 0x35, 0x2d, 0x3d, 0xc4, 0x21, 0x15);
-constexpr UINT D3D11_RESOURCE_MISC_SHARED_ = 0x2u;
-constexpr UINT D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX_ = 0x100u;
 constexpr HRESULT MF_E_REVERSE_UNSUPPORTED_ = (HRESULT)0xC00D36D2;
-extern HRESULT tt_mf_texture_pool_buffer_ex(TtTexturePool *p, void *device, UINT w, UINT h, UINT format, UINT bind, UINT misc,
-                                            const BYTE *data, UINT pitch, IMFMediaBuffer_ **out);
 
 namespace {
 struct StackGuid {
@@ -54,23 +48,6 @@ struct StackGuid {
     __attribute__((always_inline)) StackGuid(const GUID &src) : g(src) { asm volatile("" : "+m"(g)); }
     __attribute__((always_inline)) operator const GUID &() const { return g; }
 };
-
-static bool read_d3d11_shared_misc(IMFAttributes_ *a, UINT *misc_out)
-{
-    if (!a) return false;
-    UINT32 sh_nm = 0, sh = 0;
-    HRESULT hr_nm, hr_sh;
-    {
-        tt::AppCall app;
-        hr_nm = a->GetUINT32(StackGuid(MF_SA_D3D11_SHARED_WITHOUT_MUTEX), &sh_nm);
-        hr_sh = a->GetUINT32(StackGuid(MF_SA_D3D11_SHARED), &sh);
-    }
-    if (hr_nm < 0 && hr_sh < 0) return false;
-    if (hr_nm >= 0 && sh_nm) *misc_out = D3D11_RESOURCE_MISC_SHARED_;
-    else if (hr_sh >= 0 && sh) *misc_out = D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX_;
-    else *misc_out = 0;
-    return true;
-}
 
 template <class R>
 class ReaderRateControl final : public tt::Com<ReaderRateControl<R>, IMFRateControl_> {
@@ -310,6 +287,18 @@ static const GUID *decoder_mft_clsid(const GUID &sub)
     return nullptr;
 }
 
+static std::string reader_mime_type(const AVFormatContext *fmt)
+{
+    if (!fmt || !fmt->iformat) return {};
+    if (fmt->iformat->mime_type && fmt->iformat->mime_type[0]) {
+        std::string m = fmt->iformat->mime_type;
+        m = m.substr(0, m.find(','));
+        if (!m.empty()) return m;
+    }
+    if (tt_av_is_mp4_format(fmt)) return "video/mp4";
+    return {};
+}
+
 class SourceReader final : public tt::Com<SourceReader, tt_mf_ifaces::IMFSourceReaderEx_> {
     pthread_mutex_t lock_ = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
     using UnwindLock = tt::UnwindLock;
@@ -330,7 +319,15 @@ class SourceReader final : public tt::Com<SourceReader, tt_mf_ifaces::IMFSourceR
     UINT misc_flags_ = 0;                            /* MF_SA_D3D11_SHARED / MF_SA_D3D11_SHARED_WITHOUT_MUTEX */
     float rate_ = 1.0f;
     bool thin_ = false;
-    struct TexSpec { AVPixelFormat pix; int w, h; UINT bind, misc; bool want; };
+    bool has_file_size_ = false;
+    ULONGLONG file_size_ = 0;
+    struct TexSpec {
+        AVPixelFormat pix;
+        int w, h;
+        UINT bind, misc;
+        bool want;
+        tt_mf_ifaces::ComRef<IMFTransform_> *dec_mft;
+    };
     AVFrame *frame_ = nullptr;                       /* persistent reusable decode frame */
     std::vector<uint8_t> nal_tmp_;                   /* persistent scratch for Annex B conversion */
     friend class ReaderRateControl<SourceReader>;
@@ -416,7 +413,11 @@ class SourceReader final : public tt::Com<SourceReader, tt_mf_ifaces::IMFSourceR
             av.av_frame_unref(frame_);
             av.av_packet_free(&p);
             if (!got) continue;
-            if (hr >= 0 && dxgi_ && s.out->video && tex) *tex = { s.out->pix, s.out->w, s.out->h, bind_extra_, misc_flags_, true };
+            if (hr >= 0 && dxgi_ && s.out->video && tex) {
+                auto *mft = s.dec_mft ? s.dec_mft : (!s.transforms.empty() ? s.transforms[0] : nullptr);
+                if (mft) mft->grab();
+                *tex = { s.out->pix, s.out->w, s.out->h, bind_extra_, misc_flags_, true, mft };
+            }
             return hr;
         }
         for (;;) {
@@ -425,7 +426,11 @@ class SourceReader final : public tt::Com<SourceReader, tt_mf_ifaces::IMFSourceR
             if (r == 0) {
                 HRESULT hr = tt_av_convert(*s.out, frame_, s.st->time_base, fps(s), out);
                 av.av_frame_unref(frame_);
-                if (hr >= 0 && dxgi_ && s.out->video && tex) *tex = { s.out->pix, s.out->w, s.out->h, bind_extra_, misc_flags_, true };
+                if (hr >= 0 && dxgi_ && s.out->video && tex) {
+                    auto *mft = s.dec_mft ? s.dec_mft : (!s.transforms.empty() ? s.transforms[0] : nullptr);
+                    if (mft) mft->grab();
+                    *tex = { s.out->pix, s.out->w, s.out->h, bind_extra_, misc_flags_, true, mft };
+                }
                 return hr;
             }
             if (r == AVERROR_EOF) { s.eos = true; return S_FALSE; }
@@ -446,11 +451,30 @@ class SourceReader final : public tt::Com<SourceReader, tt_mf_ifaces::IMFSourceR
     void to_texture(const TexSpec &o, IMFSample_ *smp)
     {
         if (!dxgi_) return;
-        UINT fmt = o.pix == AV_PIX_FMT_NV12 ? (UINT)DXGI_NV12_ : o.pix == AV_PIX_FMT_BGR0 ? (UINT)DXGI_B8G8R8X8_UNORM_
-                 : o.pix == AV_PIX_FMT_BGRA ? (UINT)DXGI_B8G8R8A8_UNORM_ : 0;
-        if (!fmt || (fmt == DXGI_NV12_ && ((o.w | o.h) & 1))) return;
+        UINT fmt = o.pix == AV_PIX_FMT_NV12 ? (UINT)DXGI_NV12_
+                 : o.pix == AV_PIX_FMT_BGR0 ? (UINT)DXGI_B8G8R8X8_UNORM_
+                 : o.pix == AV_PIX_FMT_BGRA ? (UINT)DXGI_B8G8R8A8_UNORM_
+                 : o.pix == AV_PIX_FMT_RGBA ? (UINT)DXGI_R8G8B8A8_UNORM_
+                 : o.pix == AV_PIX_FMT_YUYV422 ? (UINT)DXGI_YUY2_ : 0;
+        if (!fmt || (fmt == DXGI_NV12_ && ((o.w | o.h) & 1)) || (fmt == DXGI_YUY2_ && (o.w & 1))) return;
         SelfPin<SourceReader> self_pin(this);
         tt::CallRefs refs;
+        UINT bind_ov = o.bind, misc_ov = o.misc;
+        if (o.dec_mft && o.dec_mft->ptr && tt_probe_com_slots(o.dec_mft->ptr, { 10 }, false)) {
+            IMFAttributes_ *osa = nullptr;
+            HRESULT ohr;
+            { tt::AppCall app; ohr = o.dec_mft->ptr->GetOutputStreamAttributes(0, &osa); }
+            if (ohr >= 0 && osa) {
+                refs.hold(osa, [](void *x) { tt::com_release_safe(static_cast<IMFAttributes_ *>(x)); });
+                if (tt_probe_com_slots(osa, { 7 }, true)) {
+                    UINT32 b32 = 0;
+                    { tt::AppCall app; if (osa->GetUINT32(StackGuid(MF_SA_D3D11_BINDFLAGS), &b32) >= 0 && b32) bind_ov = b32; }
+                    UINT m32 = 0;
+                    if (tt_mf_d3d11_shared_misc(osa, &m32)) misc_ov = m32;
+                }
+                refs.undo(osa);
+            }
+        }
         IMFMediaBuffer_ *mem = nullptr, *tex = nullptr;
         BYTE *p = nullptr; DWORD len = 0;
         if (smp->GetBufferByIndex(0, &mem) < 0 || !mem) return;
@@ -503,8 +527,10 @@ class SourceReader final : public tt::Com<SourceReader, tt_mf_ifaces::IMFSourceR
              * protection for this; games forget it, and DXVK's context is unprotected by default. A Titania
              * safeguard: on every lock, because the application may turn it off again or reset the device. */
             tt_d3d::protect(ds->dev);
-            UINT pitch = fmt == DXGI_NV12_ ? (UINT)o.w : (UINT)o.w * 4;
-            UINT bind = o.bind ? o.bind : D3D11_BIND_SHADER_RESOURCE_ | (fmt == DXGI_NV12_ ? 0u : (UINT)D3D11_BIND_RENDER_TARGET_);
+            UINT pitch = fmt == DXGI_NV12_ ? (UINT)o.w
+                       : fmt == DXGI_YUY2_ ? (((UINT)o.w + 1u) / 2u) * 4u
+                       : (UINT)o.w * 4u;
+            UINT bind = bind_ov ? bind_ov : D3D11_BIND_SHADER_RESOURCE_ | ((fmt == DXGI_NV12_ || fmt == DXGI_YUY2_) ? 0u : (UINT)D3D11_BIND_RENDER_TARGET_);
             TtTexturePool *pool = nullptr;
             {
                 tt::ScopedLock tl(tex_lock_);
@@ -513,7 +539,7 @@ class SourceReader final : public tt::Com<SourceReader, tt_mf_ifaces::IMFSourceR
             }
             if (pool) {
                 tt::AppCall app;   /* the program's device */
-                tt_mf_texture_pool_buffer_ex(pool, ds->dev, (UINT)o.w, (UINT)o.h, fmt, bind, o.misc, p, pitch, &tex);
+                tt_mf_texture_pool_buffer_ex(pool, ds->dev, (UINT)o.w, (UINT)o.h, fmt, bind, misc_ov, p, pitch, &tex);
             }
         }
         if (tex) refs.hold(tex);
@@ -560,6 +586,8 @@ class SourceReader final : public tt::Com<SourceReader, tt_mf_ifaces::IMFSourceR
             tt::AppCall app;
             hr = read_locked(index, flags, actual, sflags, ts, sample, want_tex ? &tex : nullptr);
         }
+        tt::CallRefs tex_refs;
+        if (tex.dec_mft) tex_refs.hold(tex.dec_mft, [](void *p) { static_cast<tt_mf_ifaces::ComRef<IMFTransform_> *>(p)->drop(); });
         if (hr >= 0 && want_tex && tex.want && *sample) to_texture(tex, *sample);
         return hr;
     }
@@ -631,9 +659,17 @@ public:
             { tt::AppCall app; attrs->GetUINT32(k_bind, &bind); }
             bind_extra_ = bind;
             UINT misc = misc_flags_;
-            if (read_d3d11_shared_misc(attrs, &misc)) misc_flags_ = misc;
+            if (tt_mf_d3d11_shared_misc(attrs, &misc)) misc_flags_ = misc;
         }   /* the textures' bind/shared flags (default: shader resource, + render target for RGB) */
         if (bs) { { tt::AppCall app; bs->AddRef(); } bytes_ = bs; }
+        {
+            QWORD fsz = 0;
+            struct stat fst;
+            HRESULT bs_lhr = E_FAIL;
+            if (bs) { tt::AppCall app; bs_lhr = bs->GetLength(&fsz); }
+            if (bs && bs_lhr >= 0) { has_file_size_ = true; file_size_ = fsz; }
+            else if (url && url[0] && !stat(url, &fst)) { has_file_size_ = true; file_size_ = (ULONGLONG)fst.st_size; }
+        }
         HRESULT hr;
         { tt::AppCall app; hr = tt_av_open(url, bs, &fmt_, &io_); }
         if (hr < 0) return hr;
@@ -732,7 +768,7 @@ public:
         IMFMediaType_ *native_ref = nullptr, *cur_ref = nullptr, *expected_cur = nullptr;
         tt_mf_ifaces::ComRef<IMFTransform_> *drop_mft = nullptr;
         GUID nsub_saved = {};
-        bool want_dec_mft = false;
+        bool want_dec_mft = false, is_video = false;
         HRESULT res = S_OK;
         {
             UnwindLock l(lock_);
@@ -754,7 +790,7 @@ public:
                     tt::AppCall app;
                     if (type->GetUINT32(StackGuid(MF_SA_D3D11_BINDFLAGS), &b32) >= 0 && b32) { bind = b32; has_bind = true; }
                 }
-                has_misc = read_d3d11_shared_misc(type, &misc);
+                has_misc = tt_mf_d3d11_shared_misc(type, &misc);
             }
             IMFMediaType_ *t = nullptr;
             if (tt_guid_eq(sub, nsub)) {   /* the native type */
@@ -789,6 +825,7 @@ public:
                     s->out = o;
                     s->decode = true;
                     want_dec_mft = true;
+                    is_video = s->video;
                     nsub_saved = nsub;
                 }
             }
@@ -802,10 +839,14 @@ public:
                 drop_mft = s->dec_mft;
                 s->dec_mft = nullptr;
                 if (want_dec_mft) {
-                    if (s->native && tt_mf_create_media_type(&native_ref) >= 0 && native_ref)
+                    if (s->native && tt_mf_create_media_type(&native_ref) >= 0 && native_ref) {
+                        refs.hold(native_ref);
                         s->native->CopyAllItems(native_ref);
-                    if (s->current && tt_mf_create_media_type(&cur_ref) >= 0 && cur_ref)
+                    }
+                    if (s->current && tt_mf_create_media_type(&cur_ref) >= 0 && cur_ref) {
+                        refs.hold(cur_ref);
                         s->current->CopyAllItems(cur_ref);
+                    }
                 }
             }
         }
@@ -815,10 +856,31 @@ public:
             if (const GUID *clsid = decoder_mft_clsid(nsub_saved)) {
                 IMFTransform_ *mft = nullptr;
                 if (tt_com_create(*clsid, IID_IMFTransform, (void **)&mft) >= 0 && mft) {
-                    if (mft->SetInputType(0, native_ref, 0) >= 0 && mft->SetOutputType(0, cur_ref, 0) >= 0) {
+                    refs.hold(mft);
+                    bool ok = mft->SetInputType(0, native_ref, 0) >= 0;
+                    if (ok && mft->SetOutputType(0, cur_ref, 0) < 0) {
+                        ok = false;
+                        if (is_video) {
+                            /* Video decoder MFTs only emit YUV (e.g. NV12) even when SourceReader converts
+                             * to RGB32/ARGB32; keep dec_mft alive on its preferred YUV output. */
+                            for (DWORD ti = 0; ti < 8; ti++) {
+                                IMFMediaType_ *pref = nullptr;
+                                if (mft->GetOutputAvailableType(0, ti, &pref) < 0 || !pref) break;
+                                HRESULT ohr = mft->SetOutputType(0, pref, 0);
+                                pref->Release();
+                                if (ohr >= 0) { ok = true; break; }
+                            }
+                        }
+                    }
+                    if (ok) {
+                        if (dxgi_ && is_video) {
+                            tt::AppCall app;
+                            mft->ProcessMessage(2 /* MFT_MESSAGE_SET_D3D_MANAGER */, (ULONG_PTR)dxgi_);
+                        }
+                        refs.give(mft);
                         auto *ref = tt_mf_ifaces::ComRef<IMFTransform_>::adopt(mft);
                         tt_mf_ifaces::ComRef<IMFTransform_> *old_mft = nullptr;
-                        {
+                        if (ref) {
                             tt::ScopedLock l(lock_);
                             if (Stream *s = stream(index); s && s->decode && s->current == expected_cur) {
                                 old_mft = s->dec_mft;
@@ -828,14 +890,10 @@ public:
                         }
                         if (ref) ref->drop();
                         if (old_mft) old_mft->drop();
-                    } else {
-                        mft->Release();
                     }
                 }
             }
         }
-        if (native_ref) native_ref->Release();
-        if (cur_ref) cur_ref->Release();
         return res;
     }
     HRESULT WINAPI SetCurrentPosition(const GUID &format, const PROPVARIANT &pos) override
@@ -971,12 +1029,14 @@ public:
             *out = nullptr;
             struct StreamSnap { DWORD id; bool selected; IMFMediaType_ *mt; };
             std::vector<StreamSnap> snaps;
-            bool has_dur = false;
-            ULONGLONG dur = 0;
+            bool has_dur = false, has_size = false;
+            ULONGLONG dur = 0, fsize = 0;
             std::string mime;
             HRESULT hr = S_OK;
             {
                 tt::ScopedLock l(r_->lock_);
+                has_size = r_->has_file_size_;
+                fsize = r_->file_size_;
                 bool ids_ok = !r_->streams_.empty();
                 for (size_t i = 0; i < r_->streams_.size() && ids_ok; i++) {
                     if (!r_->streams_[i].st || r_->streams_[i].st->id <= 0) { ids_ok = false; break; }
@@ -997,10 +1057,7 @@ public:
                 }
                 if (hr >= 0 && r_->fmt_) {
                     if (r_->fmt_->duration != AV_NOPTS_VALUE) { has_dur = true; dur = (ULONGLONG)r_->fmt_->duration * 10; }
-                    if (r_->fmt_->iformat && r_->fmt_->iformat->mime_type) {
-                        mime = r_->fmt_->iformat->mime_type;
-                        mime = mime.substr(0, mime.find(','));
-                    }
+                    mime = reader_mime_type(r_->fmt_);
                 }
             }
             if (hr < 0) {
@@ -1031,6 +1088,7 @@ public:
             for (size_t i = 0; i < snaps.size(); i++)
                 if (snaps[i].selected) pd->SelectStream((DWORD)i);
             if (has_dur) pd->SetUINT64(MF_PD_DURATION, dur);
+            if (has_size) pd->SetUINT64(MF_PD_TOTAL_FILE_SIZE, fsize);
             if (!mime.empty()) {
                 if (WCHAR *w = tt_u2w(mime.c_str(), -1)) {
                     pd->SetString(MF_PD_MIME_TYPE, w);
@@ -1104,22 +1162,45 @@ public:
         if (!pattr || !tt_mem_readable(pattr, sizeof(GUID))) return E_POINTER;
         GUID attr_snap = *pattr;
         memset(value, 0, sizeof *value);
-        UnwindLock l(lock_);
-        if (index == MEDIASOURCE) {
-            if (tt_guid_eq(attr_snap, MF_PD_DURATION)) {
-                if (fmt_->duration == AV_NOPTS_VALUE) return MF_E_ATTRIBUTENOTFOUND;
-                value->vt = VT_UI8; value->uhVal = (ULONGLONG)fmt_->duration * 10;
-                return S_OK;
+        std::string mime_copy;
+        {
+            UnwindLock l(lock_);
+            if (index == MEDIASOURCE) {
+                if (tt_guid_eq(attr_snap, MF_PD_DURATION)) {
+                    if (fmt_->duration == AV_NOPTS_VALUE) return MF_E_ATTRIBUTENOTFOUND;
+                    value->vt = VT_UI8; value->uhVal = (ULONGLONG)fmt_->duration * 10;
+                    return S_OK;
+                }
+                if (tt_guid_eq(attr_snap, MF_PD_TOTAL_FILE_SIZE)) {
+                    if (!has_file_size_) return MF_E_ATTRIBUTENOTFOUND;
+                    value->vt = VT_UI8; value->uhVal = file_size_;
+                    return S_OK;
+                }
+                if (tt_guid_eq(attr_snap, MF_PD_MIME_TYPE)) {
+                    mime_copy = reader_mime_type(fmt_);
+                    if (mime_copy.empty()) return MF_E_ATTRIBUTENOTFOUND;
+                } else if (tt_guid_eq(attr_snap, MF_SOURCE_READER_MEDIASOURCE_CHARACTERISTICS)) {
+                    value->vt = VT_UI4;
+                    value->ulVal = 0x4 /* CAN_PAUSE */ | ((fmt_->pb && (fmt_->pb->seekable & AVIO_SEEKABLE_NORMAL)) ? 0x2 /* CAN_SEEK */ : 0);
+                    return S_OK;
+                } else {
+                    return MF_E_ATTRIBUTENOTFOUND;
+                }
+            } else {
+                if (!stream(index)) return MF_E_INVALIDSTREAMNUMBER;
+                return MF_E_ATTRIBUTENOTFOUND;
             }
-            if (tt_guid_eq(attr_snap, MF_SOURCE_READER_MEDIASOURCE_CHARACTERISTICS)) {
-                value->vt = VT_UI4;
-                value->ulVal = 0x4 /* CAN_PAUSE */ | ((fmt_->pb && (fmt_->pb->seekable & AVIO_SEEKABLE_NORMAL)) ? 0x2 /* CAN_SEEK */ : 0);
-                return S_OK;
-            }
-            return MF_E_ATTRIBUTENOTFOUND;
         }
-        if (!stream(index)) return MF_E_INVALIDSTREAMNUMBER;
-        return MF_E_ATTRIBUTENOTFOUND;
+        WCHAR *w = tt_u2w(mime_copy.c_str(), -1);
+        if (!w) return E_OUTOFMEMORY;
+        size_t bytes = (tt_wcslen(w) + 1) * sizeof(WCHAR);
+        WCHAR *co = (WCHAR *)tt_CoTaskMemAlloc(bytes);
+        if (!co) { free(w); return E_OUTOFMEMORY; }
+        memcpy(co, w, bytes);
+        free(w);
+        value->vt = VT_LPWSTR;
+        value->pwszVal = co;
+        return S_OK;
     }
 
     /* ---- IMFSourceReaderEx ---- */
@@ -2061,7 +2142,7 @@ public:
             UINT32 bind = 0;
             { tt::AppCall app; if (attrs->GetUINT32(StackGuid(MF_SA_D3D11_BINDFLAGS), &bind) >= 0 && bind) bind_extra_ = bind; }
             UINT misc = 0;
-            if (read_d3d11_shared_misc(attrs, &misc)) misc_flags_ = misc;
+            if (tt_mf_d3d11_shared_misc(attrs, &misc)) misc_flags_ = misc;
             IMFSourceReaderCallback_ *cb = nullptr;
             GUID k_cb = MF_SOURCE_READER_ASYNC_CALLBACK, iid_cb = IID_IMFSourceReaderCallback;
             HRESULT cbhr;
@@ -2296,7 +2377,7 @@ public:
                     tt::AppCall app;
                     if (type->GetUINT32(StackGuid(MF_SA_D3D11_BINDFLAGS), &b32) >= 0 && b32) { bind_upd = b32; has_bind_upd = true; }
                 }
-                has_misc_upd = read_d3d11_shared_misc(type, &misc_upd);
+                has_misc_upd = tt_mf_d3d11_shared_misc(type, &misc_upd);
             }
             bool same_native = tt_guid_eq(sub, nsub);
             if (same_native && tt_guid_eq(major, MFMediaType_Audio)) {
@@ -2877,15 +2958,24 @@ public:
                                                 { tt::AppCall app; ahr = t_mft->GetOutputStreamAttributes(0, &osa); }
                                                 if (ahr >= 0 && osa) {
                                                     mrefs.hold(osa, [](void *p) { tt::com_release_safe(static_cast<IMFAttributes_ *>(p)); });
-                                                    GUID bind_k = MF_SA_D3D11_BINDFLAGS;
-                                                    asm volatile("" : "+m"(bind_k));
-                                                    {
-                                                        tt::AppCall app;
-                                                        osa->SetUINT32(bind_k, bind_cur ? bind_cur : 1024u);
-                                                        if (misc_cur == D3D11_RESOURCE_MISC_SHARED_)
-                                                            osa->SetUINT32(StackGuid(MF_SA_D3D11_SHARED_WITHOUT_MUTEX), 1);
-                                                        else if (misc_cur == D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX_)
-                                                            osa->SetUINT32(StackGuid(MF_SA_D3D11_SHARED), 1);
+                                                    if (tt_probe_com_slots(osa, { 7, 21 }, true)) {
+                                                        GUID bind_k = MF_SA_D3D11_BINDFLAGS;
+                                                        asm volatile("" : "+m"(bind_k));
+                                                        UINT32 osa_bind = 0;
+                                                        HRESULT hr_ob;
+                                                        { tt::AppCall app; hr_ob = osa->GetUINT32(bind_k, &osa_bind); }
+                                                        if (hr_ob >= 0 && osa_bind && osa_bind != 1024u) bind_cur = osa_bind;
+                                                        else if (hr_ob < 0) { tt::AppCall app; osa->SetUINT32(bind_k, bind_cur ? bind_cur : 1024u); }
+                                                        UINT osa_misc = 0;
+                                                        if (tt_mf_d3d11_shared_misc(osa, &osa_misc)) {
+                                                            misc_cur = osa_misc;
+                                                        } else {
+                                                            tt::AppCall app;
+                                                            if (misc_cur == D3D11_RESOURCE_MISC_SHARED_)
+                                                                osa->SetUINT32(StackGuid(MF_SA_D3D11_SHARED_WITHOUT_MUTEX), 1);
+                                                            else if (misc_cur == D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX_)
+                                                                osa->SetUINT32(StackGuid(MF_SA_D3D11_SHARED), 1);
+                                                        }
                                                     }
                                                     mrefs.undo(osa);
                                                 }
