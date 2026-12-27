@@ -3500,6 +3500,7 @@ static DWORD mailslot_nt_to_win32(NTSTATUS st)
     case 0xC000000Du: return ERROR_INVALID_PARAMETER;
     case 0xC0000034u: return ERROR_FILE_NOT_FOUND;
     case 0xC0000011u: return 38; /* ERROR_HANDLE_EOF */
+    case 0xC0000017u: return ERROR_NOT_ENOUGH_MEMORY;
     case 0xC000009Au: return 1450; /* ERROR_NO_SYSTEM_RESOURCES */
     case 0xC00000E8u: return 1784; /* ERROR_INVALID_USER_BUFFER */
     case 0xC0000120u: return 995; /* ERROR_OPERATION_ABORTED */

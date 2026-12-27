@@ -24,6 +24,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+extern void tt_memory_register_flags(void *base, size_t size, DWORD prot, DWORD type, void *alloc_base, uint8_t flags);
 extern void tt_memory_unregister_unmap(void *base, size_t size);
 
 struct SD_;
@@ -420,7 +421,8 @@ static WINAPI NTSTATUS tt_NtAlpcCreateSectionView(HANDLE port_h, ULONG flags, AL
     void *base = tt_vm_mmap_user(reg_sz, PROT_READ | PROT_WRITE, MAP_SHARED, dup_fd, 0);
     close(dup_fd);
     if (base == MAP_FAILED) return ST_NO_MEMORY;
-    tt_memory_register(base, reg_sz, 0x04 /* PAGE_READWRITE */, 0x40000 /* MEM_MAPPED */, base);
+    /* flags=8 blocks UnmapViewOfFile/NtUnmapViewOfSection so only NtAlpcDeleteSectionView/PortChannel::~PortChannel unmaps it. */
+    tt_memory_register_flags(base, reg_sz, 0x04 /* PAGE_READWRITE */, 0x40000 /* MEM_MAPPED */, base, 8);
 
     {
         tt::ScopedLock l(ch->mu);

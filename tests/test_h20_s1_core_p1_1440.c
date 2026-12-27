@@ -83,6 +83,7 @@ typedef NTSTATUS (WINAPI *pRtlExtendCorrelationVector)(CORR_VEC_ *);
 typedef NTSTATUS (WINAPI *pKiUserCallbackDispatcher)(ULONG, void *, ULONG);
 typedef NTSTATUS (WINAPI *pNtCallbackReturn)(void *, ULONG, NTSTATUS);
 typedef NTSTATUS (WINAPI *pNtFreeVirtualMemory)(HANDLE, void **, SIZE_T *, ULONG);
+typedef NTSTATUS (WINAPI *pNtUnmapViewOfSection)(HANDLE, void *);
 
 static HMODULE nt;
 
@@ -133,6 +134,12 @@ static void test_alpc(void)
     /* Write and read back through view */
     ((volatile DWORD *)va.ViewBase)[0] = 0xCAFEBABEu;
     CHECKX(((volatile DWORD *)va.ViewBase)[0], 0xCAFEBABEu, "ALPC view RW");
+
+    /* Review finding #1: UnmapViewOfFile / NtUnmapViewOfSection must NOT unmap ALPC section view */
+    pNtUnmapViewOfSection fnUnmapSec = (pNtUnmapViewOfSection)(void *)GetProcAddress(nt, "NtUnmapViewOfSection");
+    CHECK(!UnmapViewOfFile(va.ViewBase), "UnmapViewOfFile refuses ALPC view");
+    if (fnUnmapSec) CHECK(fnUnmapSec(GetCurrentProcess(), va.ViewBase) != ST_OK, "NtUnmapViewOfSection refuses ALPC view");
+    CHECKX(((volatile DWORD *)va.ViewBase)[0], 0xCAFEBABEu, "ALPC view still mapped/readable after refused UnmapViewOfFile");
 
     /* Delete view -> must unregister from VM table (MEM_FREE) */
     void *old_base = va.ViewBase;
