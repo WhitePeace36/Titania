@@ -1142,17 +1142,16 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
         std::vector<FontProp> own;
         if ((num_values && (!axis_values || !tt::checked_mul((size_t)num_values, sizeof(DWRITE_FONT_AXIS_VALUE_), &cb) || !tt_mem_readable(axis_values, cb))) ||
             (property && !read_props(property, 1, own))) return E_INVALIDARG;
-        std::vector<DWRITE_FONT_AXIS_VALUE_> av;
+        std::unique_ptr<DWRITE_FONT_AXIS_VALUE_[]> av(num_values ? new (std::nothrow) DWRITE_FONT_AXIS_VALUE_[num_values] : nullptr);
         if (num_values) {
-            if (!tt::try_alloc_probe(cb)) return E_OUTOFMEMORY;
-            av.reserve(num_values);
-            av.assign(axis_values, axis_values + num_values);
+            if (!av) return E_OUTOFMEMORY;
+            if (!tt_peek_copy(av.get(), axis_values, cb)) return E_INVALIDARG;
         }
         std::vector<std::pair<double, size_t>> scored;
         for (size_t i = 0; i < entries.size(); i++) {
             if (!own.empty() && !entries[i]->matches_prop(own[0])) continue;
             if (!vec_ready(scored)) return E_OUTOFMEMORY;
-            scored.push_back({ entries[i]->axis_distance(av.data(), num_values), i });
+            scored.push_back({ entries[i]->axis_distance(av.get(), num_values), i });
         }
         std::stable_sort(scored.begin(), scored.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
         auto *fs = new (std::nothrow) FontSet();
@@ -1298,11 +1297,10 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
         size_t cb = 0;
         if (num_ranges && (!axis_ranges || !tt::checked_mul((size_t)num_ranges, sizeof(DWRITE_FONT_AXIS_RANGE_), &cb) || !tt_mem_readable(axis_ranges, cb)))
             return E_INVALIDARG;
-        std::vector<DWRITE_FONT_AXIS_RANGE_> ar;
+        std::unique_ptr<DWRITE_FONT_AXIS_RANGE_[]> ar(num_ranges ? new (std::nothrow) DWRITE_FONT_AXIS_RANGE_[num_ranges] : nullptr);
         if (num_ranges) {
-            if (!tt::try_alloc_probe(cb)) return E_OUTOFMEMORY;
-            ar.reserve(num_ranges);
-            ar.assign(axis_ranges, axis_ranges + num_ranges);
+            if (!ar) return E_OUTOFMEMORY;
+            if (!tt_peek_copy(ar.get(), axis_ranges, cb)) return E_INVALIDARG;
         }
         auto *fs = new (std::nothrow) FontSet();
         if (!fs) return E_OUTOFMEMORY;
@@ -1357,11 +1355,10 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
         if ((num_ranges && (!ranges || !tt::checked_mul((size_t)num_ranges, sizeof(DWRITE_FONT_AXIS_RANGE_), &cb) || !tt_mem_readable(ranges, cb))) ||
             (num_indices && !indices))
             return E_INVALIDARG;
-        std::vector<DWRITE_FONT_AXIS_RANGE_> ar;
+        std::unique_ptr<DWRITE_FONT_AXIS_RANGE_[]> ar(num_ranges ? new (std::nothrow) DWRITE_FONT_AXIS_RANGE_[num_ranges] : nullptr);
         if (num_ranges) {
-            if (!tt::try_alloc_probe(cb)) return E_OUTOFMEMORY;
-            ar.reserve(num_ranges);
-            ar.assign(ranges, ranges + num_ranges);
+            if (!ar) return E_OUTOFMEMORY;
+            if (!tt_peek_copy(ar.get(), ranges, cb)) return E_INVALIDARG;
         }
         std::vector<UINT32> found;
         for (size_t idx = 0; idx < entries.size(); idx++) {
@@ -1541,17 +1538,16 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
         if (!family_name || !read_guest_wstr_unbounded(family_name, fam, false) || (allowed_simulations & ~3) != 0 ||
             (axis_value_count && (!axis_values || !tt::checked_mul((size_t)axis_value_count, sizeof(DWRITE_FONT_AXIS_VALUE_), &cb) || !tt_mem_readable(axis_values, cb))))
             return E_INVALIDARG;
-        std::vector<DWRITE_FONT_AXIS_VALUE_> ax_copy;
+        std::unique_ptr<DWRITE_FONT_AXIS_VALUE_[]> ax_copy(axis_value_count ? new (std::nothrow) DWRITE_FONT_AXIS_VALUE_[axis_value_count] : nullptr);
         if (axis_value_count) {
-            if (!tt::try_alloc_probe(cb)) return E_OUTOFMEMORY;
-            ax_copy.reserve(axis_value_count);
-            ax_copy.assign(axis_values, axis_values + axis_value_count);
+            if (!ax_copy) return E_OUTOFMEMORY;
+            if (!tt_peek_copy(ax_copy.get(), axis_values, cb)) return E_INVALIDARG;
         }
         std::vector<std::pair<double, size_t>> scored;
         for (size_t i = 0; i < entries.size(); i++) {
             if (!entries[i]->matches_family(fam)) continue;
             if (!vec_ready(scored)) return E_OUTOFMEMORY;
-            scored.push_back({ entries[i]->axis_distance(ax_copy.empty() ? nullptr : ax_copy.data(), axis_value_count), i });
+            scored.push_back({ entries[i]->axis_distance(ax_copy.get(), axis_value_count), i });
         }
         std::stable_sort(scored.begin(), scored.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
         auto *fs = new (std::nothrow) FontSet();
@@ -1873,8 +1869,14 @@ struct FontSetBuilder final : tt::Com<FontSetBuilder, IDWriteFontSetBuilder2> {
         if (!wk->e) return E_OUTOFMEMORY;
         if (ax_tot && !tt::try_alloc_probe(ax_tot)) return E_OUTOFMEMORY;
         auto &e = wk->e;
-        if (num_values) { e->axis_values.reserve(num_values); e->axis_values.assign(axis_values, axis_values + num_values); }
-        if (num_ranges) { e->axis_ranges.reserve(num_ranges); e->axis_ranges.assign(axis_ranges, axis_ranges + num_ranges); }
+        if (num_values) {
+            e->axis_values.resize(num_values);
+            if (!tt_peek_copy(e->axis_values.data(), axis_values, val_cb)) return E_INVALIDARG;
+        }
+        if (num_ranges) {
+            e->axis_ranges.resize(num_ranges);
+            if (!tt_peek_copy(e->axis_ranges.data(), axis_ranges, rng_cb)) return E_INVALIDARG;
+        }
         { tt::AppCall app; fontfile->AddRef(); }
         refs.hold(fontfile, com_release_app);
         e->unix_path = dwrite_font_file_unix_path(fontfile);
@@ -1960,8 +1962,8 @@ HRESULT dwrite_create_font_face_ref1(IDWriteFontFile *file, const std::string &u
     std::vector<DWRITE_FONT_AXIS_VALUE_> own_axes;
     if (num_axes) {
         if (!tt::try_alloc_probe(cb)) return E_OUTOFMEMORY;
-        own_axes.reserve(num_axes);
-        own_axes.assign(axes, axes + num_axes);
+        own_axes.resize(num_axes);
+        if (!tt_peek_copy(own_axes.data(), axes, cb)) return E_INVALIDARG;
     }
     tt::CallRefs refs;
     if (file) {

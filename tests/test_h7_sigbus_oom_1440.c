@@ -519,8 +519,20 @@ static void test_h7p15_wic(void)
         snprintf(needle, sizeof needle, "h7p15_wic_%lu.bin", (unsigned long)pid);
         CHECK(!proc_maps_contains_ascii(needle));
 
-        /* Truncate file to 0 bytes on disk BEFORE touching later pages:
-         * before fix, Read() at offset 32768 triggered SIGBUS -> fatal host fault! */
+        /* Verify streaming FILEFD reads exact bytes at offset 32768 before truncation */
+        LARGE_INTEGER off; off.QuadPart = 32768;
+        ULARGE_INTEGER np = { 0 };
+        CHECK(IWICStream_Seek(ws, off, STREAM_SEEK_SET, &np) == S_OK && np.QuadPart == 32768);
+        BYTE rbuf[16384];
+        memset(rbuf, 0, sizeof rbuf);
+        ULONG got = 0;
+        CHECK(IWICStream_Read(ws, rbuf, sizeof rbuf, &got) == S_OK && got == sizeof rbuf);
+        CHECK(memcmp(rbuf, pat + 32768, sizeof rbuf) == 0);
+
+        /* Truncate file to 0 bytes on disk:
+         * before H7P-15 fix, Read() at offset 32768 triggered SIGBUS -> fatal host fault!
+         * With uncapped streaming FILEFD (587e2dec0+70bb630d6), Read() past EOF must succeed
+         * cleanly with got == 0 and leave the caller buffer untouched. */
         HANDLE hf = CreateFileW(img_p, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                 NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
         CHECK(hf != INVALID_HANDLE_VALUE);
@@ -530,14 +542,16 @@ static void test_h7p15_wic(void)
             CloseHandle(hf);
         }
 
-        LARGE_INTEGER off; off.QuadPart = 32768;
-        ULARGE_INTEGER np = { 0 };
+        np.QuadPart = 0;
         CHECK(IWICStream_Seek(ws, off, STREAM_SEEK_SET, &np) == S_OK && np.QuadPart == 32768);
-        BYTE rbuf[16384];
-        memset(rbuf, 0, sizeof rbuf);
-        ULONG got = 0;
-        CHECK(IWICStream_Read(ws, rbuf, sizeof rbuf, &got) == S_OK && got == sizeof rbuf);
-        CHECK(memcmp(rbuf, pat + 32768, sizeof rbuf) == 0);
+        memset(rbuf, 0xA5, sizeof rbuf);
+        got = 0xDEADBEEFu;
+        CHECK(IWICStream_Read(ws, rbuf, sizeof rbuf, &got) == S_OK && got == 0);
+        int sentinel_ok = 1;
+        for (size_t si = 0; si < sizeof rbuf; si++) {
+            if (rbuf[si] != 0xA5) { sentinel_ok = 0; break; }
+        }
+        CHECK(sentinel_ok == 1);
 
         /* Read-only file stream must still refuse Write with E_ACCESSDENIED / STG_E_ACCESSDENIED */
         ULONG wr = 0;

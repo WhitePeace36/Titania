@@ -486,6 +486,29 @@ static void test_msvfw32(void)
               "IYUV ICM_DECOMPRESS_GET_FORMAT(32770x2) r=%ld w=%ld", (long)fr, (long)bi_out.biWidth);
         pICClose(hyuv);
     }
+
+    /* (c) Cinepak ('cvid') genuine 16-bit wire-format dimension limit (<= 65535) & 32-bit biSizeImage bound */
+    HIC hcv = pICOpen(ICTYPE_VIDEO, mmioFOURCC('c','v','i','d'), ICMODE_DECOMPRESS);
+    if (hcv) {
+        BITMAPINFOHEADER bi_cv;
+        memset(&bi_cv, 0, sizeof(bi_cv));
+        bi_cv.biSize = sizeof(bi_cv);
+        bi_cv.biWidth = 65535;
+        bi_cv.biHeight = 4;
+        bi_cv.biPlanes = 1;
+        bi_cv.biBitCount = 24;
+        bi_cv.biCompression = mmioFOURCC('c','v','i','d');
+        CHECK(pICSend(hcv, ICM_DECOMPRESS_QUERY, (DWORD_PTR)&bi_cv, 0) == ICERR_OK,
+              "cvid 65535x4 query must return ICERR_OK");
+        bi_cv.biWidth = 65536;
+        CHECK(pICSend(hcv, ICM_DECOMPRESS_QUERY, (DWORD_PTR)&bi_cv, 0) == ICERR_BADFORMAT,
+              "cvid 65536x4 query (>16-bit wire limit) must return ICERR_BADFORMAT");
+        bi_cv.biWidth = 0x20000;
+        bi_cv.biHeight = 0x20000;
+        CHECK(pICSend(hcv, ICM_DECOMPRESS_QUERY, (DWORD_PTR)&bi_cv, 0) == ICERR_BADFORMAT,
+              "cvid 0x20000x0x20000 query must return ICERR_BADFORMAT");
+        pICClose(hcv);
+    }
 }
 
 /* ================================================================== 6. dmusic */
@@ -521,6 +544,121 @@ static IDirectMusicTool8Vtbl g_fake_tool_vtbl = {
     ft_QI, ft_AddRef, ft_Release, ft_Init, ft_GetMsgDeliveryType,
     ft_GetMediaTypeArraySize, ft_GetMediaTypes, ft_ProcessPMsg, ft_Flush, ft_Clone
 };
+
+/* H21-S6-04: tight-stack guard-page check for DirectMusicSynth::Render & DirectMusicLoader::GetObject */
+typedef struct {
+    IDirectMusicSynth8  *synth;
+    IDirectMusicLoader8 *loader;
+    int16_t             *pcm;
+    DMUS_OBJECTDESC      gd;
+    HRESULT              hr;
+    int                  near_guard_ok;
+} DmTightStackCtx;
+
+__attribute__((noinline))
+static void dm_burn_and_call(DmTightStackCtx *ctx, int depth)
+{
+    volatile BYTE pad[256];
+    pad[0] = (BYTE)depth;
+    pad[255] = (BYTE)(depth ^ 0xA5);
+    ULONG_PTR sp = (ULONG_PTR)&pad[0];
+    ULONG_PTR lim = (ULONG_PTR)((NT_TIB *)NtCurrentTeb())->StackLimit;
+    if (sp > lim && (sp - lim) > 768 && depth < 1024) {
+        dm_burn_and_call(ctx, depth + 1);
+        return;
+    }
+    if (sp > lim && (sp - lim) <= 768) ctx->near_guard_ok = 1;
+    if (ctx->synth) {
+        ctx->hr = IDirectMusicSynth8_Render(ctx->synth, ctx->pcm, 600, 0);
+    } else if (ctx->loader) {
+        IDirectMusicCollection *coll = NULL;
+        ctx->hr = IDirectMusicLoader8_GetObject(ctx->loader, &ctx->gd, &IID_IDirectMusicCollection, (void **)&coll);
+        if (coll) IDirectMusicCollection_Release(coll);
+    }
+    (void)pad[0];
+}
+
+static DWORD WINAPI dm_tight_stack_thread(void *arg)
+{
+    DmTightStackCtx *ctx = (DmTightStackCtx *)arg;
+    dm_burn_and_call(ctx, 0);
+    return 0;
+}
+
+static void test_dmusic_h21_s6_04_stack(void)
+{
+    IDirectMusicSynth8 *synth = NULL;
+    IDirectMusicSynthSink *sink = NULL;
+    IDirectMusicLoader8 *loader = NULL;
+    HRESULT hr = CoCreateInstance(&CLSID_DirectMusicSynth, NULL, CLSCTX_INPROC_SERVER,
+                                  &IID_IDirectMusicSynth8, (void **)&synth);
+    if (FAILED(hr) || !synth) return;
+    hr = CoCreateInstance(&CLSID_DirectMusicSynthSink, NULL, CLSCTX_INPROC_SERVER,
+                          &IID_IDirectMusicSynthSink, (void **)&sink);
+    if (SUCCEEDED(hr) && sink) {
+        IDirectMusicSynth8_SetSynthSink(synth, sink);
+        if (SUCCEEDED(IDirectMusicSynth8_Open(synth, NULL))) {
+            HRESULT ahr = IDirectMusicSynth8_Activate(synth, TRUE);
+            CHECK(SUCCEEDED(ahr), "H21-S6-04 Synth::Activate hr=0x%08lx", (unsigned long)ahr);
+        }
+    }
+    hr = CoCreateInstance(&CLSID_DirectMusicLoader, NULL, CLSCTX_INPROC_SERVER,
+                          &IID_IDirectMusicLoader8, (void **)&loader);
+    CHECK(SUCCEEDED(hr) && loader != NULL, "H21-S6-04 CoCreate DirectMusicLoader hr=0x%08lx", (unsigned long)hr);
+    if (loader) {
+        DMUS_OBJECTDESC md;
+        memset(&md, 0, sizeof(md));
+        md.dwSize = sizeof(md);
+        md.dwValidData = DMUS_OBJ_CLASS | DMUS_OBJ_OBJECT | DMUS_OBJ_NAME;
+        md.guidClass = CLSID_DirectMusicCollection;
+        md.guidObject = GUID_DefaultGMCollection;
+        wcscpy(md.wszName, L"DefaultGM");
+        IDirectMusicLoader8_SetObject(loader, &md);
+    }
+
+    int16_t pcm[600 * 2];
+    memset(pcm, 0x5A, sizeof(pcm));
+    DmTightStackCtx ctx_r;
+    memset(&ctx_r, 0, sizeof(ctx_r));
+    ctx_r.synth = synth;
+    ctx_r.pcm = pcm;
+    ctx_r.hr = E_FAIL;
+    HANDLE th_r = CreateThread(NULL, 128 * 1024, dm_tight_stack_thread, &ctx_r, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    CHECK(th_r != NULL, "H21-S6-04 CreateThread(Render)");
+    if (th_r) {
+        DWORD w = WaitForSingleObject(th_r, 5000);
+        CHECK(w == WAIT_OBJECT_0, "H21-S6-04 Render thread wait=%lu", (unsigned long)w);
+        CloseHandle(th_r);
+    }
+    CHECK(ctx_r.near_guard_ok == 1, "H21-S6-04 Render positioned within 768 B of live guard page");
+    CHECK(ctx_r.hr == S_OK, "H21-S6-04 DirectMusicSynth::Render tight-stack hr=0x%08lx", (unsigned long)ctx_r.hr);
+
+    DmTightStackCtx ctx_g;
+    memset(&ctx_g, 0, sizeof(ctx_g));
+    ctx_g.loader = loader;
+    ctx_g.gd.dwSize = sizeof(ctx_g.gd);
+    ctx_g.gd.dwValidData = DMUS_OBJ_CLASS | DMUS_OBJ_OBJECT;
+    ctx_g.gd.guidClass = CLSID_DirectMusicCollection;
+    ctx_g.gd.guidObject = GUID_DefaultGMCollection;
+    ctx_g.hr = E_FAIL;
+    HANDLE th_g = CreateThread(NULL, 128 * 1024, dm_tight_stack_thread, &ctx_g, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    CHECK(th_g != NULL, "H21-S6-04 CreateThread(GetObject)");
+    if (th_g) {
+        DWORD w = WaitForSingleObject(th_g, 5000);
+        CHECK(w == WAIT_OBJECT_0, "H21-S6-04 GetObject thread wait=%lu", (unsigned long)w);
+        CloseHandle(th_g);
+    }
+    CHECK(ctx_g.near_guard_ok == 1, "H21-S6-04 GetObject positioned within 768 B of live guard page");
+    CHECK(ctx_g.hr == S_OK, "H21-S6-04 DirectMusicLoader::GetObject tight-stack hr=0x%08lx", (unsigned long)ctx_g.hr);
+
+    if (loader) IDirectMusicLoader8_Release(loader);
+    if (synth) {
+        IDirectMusicSynth8_Activate(synth, FALSE);
+        IDirectMusicSynth8_Close(synth);
+        IDirectMusicSynth8_Release(synth);
+    }
+    if (sink) IDirectMusicSynthSink_Release(sink);
+}
 
 static void test_dmusic(void)
 {
@@ -615,6 +753,8 @@ static void test_dmusic(void)
         }
         IDirectMusicSynth8_Release(synth);
     }
+
+    test_dmusic_h21_s6_04_stack();
 
     CoUninitialize();
 }

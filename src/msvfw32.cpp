@@ -1631,11 +1631,23 @@ static LRESULT ffmpeg_query_ok(const FfmpegState *st, const BITMAPINFOHEADER_ *b
     uint32_t iw = 0, ih = 0;
     if (!dib_dims(biIn, &iw, &ih)) return ICERR_BADFORMAT_;
     if (!ffmpeg_fcc_matches(st->desc, biIn->biCompression)) return ICERR_BADFORMAT_;
+    /* Cinepak bitstream frame/strip headers encode dimensions as 16-bit unsigned integers. */
+    if (st->desc->codec_id == AV_CODEC_ID_CINEPAK && (iw > 65535u || ih > 65535u))
+        return ICERR_BADFORMAT_;
     if (st->desc->codec_id == AV_CODEC_ID_MSVIDEO1 && biIn->biBitCount != 8 && biIn->biBitCount != 16)
         return ICERR_BADFORMAT_;
-    if (!biOut) return ICERR_OK_;
+    if (!biOut) {
+        /* Decompressed DIB must fit in 32-bit BITMAPINFOHEADER::biSizeImage at codec's narrowest output depth. */
+        const uint16_t min_bpp = (st->desc->codec_id == AV_CODEC_ID_CINEPAK || st->desc->codec_id == AV_CODEC_ID_MSVIDEO1) ? 8u : 16u;
+        size_t min_stride = 0;
+        uint64_t min_bytes = 0;
+        if (!dib_stride((int32_t)iw, min_bpp, &min_stride) || !tt_dib_bytes(min_stride, ih, &min_bytes, UINT32_MAX) || min_bytes == 0)
+            return ICERR_BADFORMAT_;
+        return ICERR_OK_;
+    }
     uint32_t ow = 0, oh = 0;
-    if (!dib_dims(biOut, &ow, &oh)) return ICERR_BADFORMAT_;
+    size_t out_bytes = 0;
+    if (!dib_image_bytes(biOut, &out_bytes, nullptr, &ow, &oh)) return ICERR_BADFORMAT_;
     if (ow != iw || oh != ih || biOut->biCompression != BI_RGB_) return ICERR_BADFORMAT_;
     if (biOut->biBitCount == 8 && (st->desc->codec_id == AV_CODEC_ID_CINEPAK || st->desc->codec_id == AV_CODEC_ID_MSVIDEO1))
         return ICERR_OK_;
@@ -1787,6 +1799,8 @@ static WINAPI LRESULT ffmpeg_driver_proc(DWORD_PTR id, HANDLE, UINT msg, LPARAM 
         uint32_t iw = 0, ih = 0;
         if (!dib_dims(biIn, &iw, &ih)) return ICERR_BADFORMAT_;
         if (!ffmpeg_fcc_matches(st->desc, biIn->biCompression)) return ICERR_BADFORMAT_;
+        if (st->desc->codec_id == AV_CODEC_ID_CINEPAK && (iw > 65535u || ih > 65535u))
+            return ICERR_BADFORMAT_;
         uint32_t ow = iw, oh = ih;
         WORD obpp = 24;
         if (st->desc->codec_id == AV_CODEC_ID_MSVIDEO1) {
@@ -1796,13 +1810,13 @@ static WINAPI LRESULT ffmpeg_driver_proc(DWORD_PTR id, HANDLE, UINT msg, LPARAM 
             if (ow == 0 || oh == 0) return ICERR_BADFORMAT_;
             obpp = biIn->biBitCount;
         }
-        if (!biOut) return (LRESULT)(sizeof(BITMAPINFOHEADER_) + (obpp == 8 ? 256u * 4u : 0u));
-        const size_t pal_size = obpp == 8 ? in.ncolors * sizeof(RGBQUAD_) : 0;
-        if (!tt_mem_writable(biOut, sizeof(BITMAPINFOHEADER_) + pal_size)) return ICERR_BADPARAM_;
         size_t stride = 0;
         uint64_t img_sz = 0;
         if (!dib_stride((int32_t)ow, obpp, &stride) || !tt_dib_bytes(stride, oh, &img_sz, UINT32_MAX) || img_sz == 0)
             return ICERR_BADFORMAT_;
+        if (!biOut) return (LRESULT)(sizeof(BITMAPINFOHEADER_) + (obpp == 8 ? 256u * 4u : 0u));
+        const size_t pal_size = obpp == 8 ? in.ncolors * sizeof(RGBQUAD_) : 0;
+        if (!tt_mem_writable(biOut, sizeof(BITMAPINFOHEADER_) + pal_size)) return ICERR_BADPARAM_;
         memset(biOut, 0, sizeof(BITMAPINFOHEADER_));
         biOut->biSize = sizeof(BITMAPINFOHEADER_);
         biOut->biWidth = (LONG)ow;

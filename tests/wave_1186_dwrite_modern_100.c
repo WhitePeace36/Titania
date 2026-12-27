@@ -532,7 +532,17 @@ static void test_fontface_resource_paint_and_collections(IDWriteFactory8 *f8)
     CHECK(IDWritePaintReader_SetColorPaletteIndex(pr, 0) == S_OK);
     CHECK(IDWritePaintReader_SetCustomColorPalette(pr, &tc, 1) == S_OK);
     CHECK(IDWritePaintReader_SetCustomColorPalette(pr, (const DWRITE_COLOR_F *)BAD_PTR, 1) == E_INVALIDARG);
-    CHECK(IDWritePaintReader_SetCustomColorPalette(pr, &tc, 100000) == E_OUTOFMEMORY);
+    CHECK(IDWritePaintReader_SetCustomColorPalette(pr, &tc, 100000) == E_INVALIDARG);
+    {
+        DWRITE_COLOR_F *big_pal = (DWRITE_COLOR_F *)calloc(65537, sizeof(DWRITE_COLOR_F));
+        CHECK(big_pal != NULL);
+        if (big_pal) {
+            big_pal[0] = tc;
+            CHECK(IDWritePaintReader_SetCustomColorPalette(pr, big_pal, 65537) == S_OK);
+            free(big_pal);
+        }
+        CHECK(IDWritePaintReader_SetCustomColorPalette(pr, &tc, 1) == S_OK);
+    }
     DWRITE_PAINT_ELEMENT pel = {};
     D2D_RECT_F cbox = {};
     DWRITE_PAINT_ATTRIBUTES pattrs = DWRITE_PAINT_ATTRIBUTES_NONE;
@@ -609,7 +619,17 @@ static void test_fontsets_and_builders(IDWriteFactory8 *f8)
     CHECK(IDWriteFontSet1_GetFilteredFonts__(fs1, pick, 1, &sub) == S_OK && sub != NULL && IDWriteFontSet1_GetFontCount(sub) == 1);
     IDWriteFontSet1_Release(sub);
     sub = (IDWriteFontSet1 *)BAD_PTR;
-    CHECK(IDWriteFontSet1_GetFilteredFonts__(fs1, pick, 100000, &sub) == E_OUTOFMEMORY && sub == NULL);
+    CHECK(IDWriteFontSet1_GetFilteredFonts__(fs1, pick, 100000, &sub) == E_INVALIDARG && sub == NULL);
+    {
+        UINT32 *big_pick = (UINT32 *)calloc(65537, sizeof(UINT32));
+        CHECK(big_pick != NULL);
+        if (big_pick) {
+            sub = NULL;
+            CHECK(IDWriteFontSet1_GetFilteredFonts__(fs1, big_pick, 65537, &sub) == S_OK && sub != NULL && IDWriteFontSet1_GetFontCount(sub) == 65537);
+            if (sub) IDWriteFontSet1_Release(sub);
+            free(big_pick);
+        }
+    }
     sub = (IDWriteFontSet1 *)BAD_PTR;
     CHECK(IDWriteFontSet1_GetFilteredFonts__(fs1, (const UINT32 *)BAD_PTR, 1, &sub) == E_INVALIDARG && sub == NULL);
 
@@ -693,6 +713,15 @@ static void test_fontsets_and_builders(IDWriteFactory8 *f8)
     DWRITE_FONT_PROPERTY custom_props[1] = { { DWRITE_FONT_PROPERTY_ID_WEIGHT_STRETCH_STYLE_FAMILY_NAME, L"CustomTestFam1186", L"en-us" } };
     CHECK(IDWriteFontSetBuilder2_AddFont(b2, ffile, 0, DWRITE_FONT_SIMULATIONS_NONE, &qax, 1, &wrng, 1, custom_props, 1) == S_OK);
     CHECK(IDWriteFontSetBuilder2_AddFont(b2, ffile, 0, DWRITE_FONT_SIMULATIONS_NONE, &qax, 0x40000000u, NULL, 0, NULL, 0) == E_INVALIDARG);
+    {
+        DWRITE_FONT_AXIS_VALUE *big_qax = (DWRITE_FONT_AXIS_VALUE *)malloc(10001 * sizeof(DWRITE_FONT_AXIS_VALUE));
+        CHECK(big_qax != NULL);
+        if (big_qax) {
+            for (UINT32 bi = 0; bi < 10001; bi++) big_qax[bi] = qax;
+            CHECK(IDWriteFontSetBuilder2_AddFont(b2, ffile, 0, DWRITE_FONT_SIMULATIONS_NONE, big_qax, 10001, NULL, 0, custom_props, 1) == S_OK);
+            free(big_qax);
+        }
+    }
     CHECK(IDWriteFontSetBuilder2_AddFont(b2, ffile, 0, DWRITE_FONT_SIMULATIONS_NONE, (const DWRITE_FONT_AXIS_VALUE *)BAD_PTR, 1, NULL, 0, NULL, 0) == E_INVALIDARG);
     CHECK(IDWriteFontSetBuilder2_AddFontFile(b2, src_path) == S_OK);
     IDWriteFontSet *built2 = NULL;
@@ -787,7 +816,19 @@ static void test_bitmap_render_target_fallback_and_layout4(IDWriteFactory8 *f8)
     CHECK(mlen == 5 && scale > 0.0f && mface != NULL);
     if (mface) IDWriteFontFace5_Release(mface);
     mface = (IDWriteFontFace5 *)BAD_PTR;
-    CHECK(IDWriteFontFallback1_MapCharacters(fb1, &ssrc.iface, 0, 5, NULL, L"Arial", fax, 10000, &mlen, &scale, &mface) == E_OUTOFMEMORY && mface == NULL);
+    CHECK(IDWriteFontFallback1_MapCharacters(fb1, &ssrc.iface, 0, 5, NULL, L"Arial", fax, 10000, &mlen, &scale, &mface) == E_INVALIDARG && mface == NULL);
+    {
+        DWRITE_FONT_AXIS_VALUE *big_fax = (DWRITE_FONT_AXIS_VALUE *)malloc(10001 * sizeof(DWRITE_FONT_AXIS_VALUE));
+        CHECK(big_fax != NULL);
+        if (big_fax) {
+            for (UINT32 bi = 0; bi < 10001; bi++) big_fax[bi] = fax[0];
+            mface = NULL; mlen = 0; scale = 0.0f;
+            CHECK(IDWriteFontFallback1_MapCharacters(fb1, &ssrc.iface, 0, 5, NULL, L"Arial", big_fax, 10001, &mlen, &scale, &mface) == S_OK);
+            CHECK(mlen == 5 && scale > 0.0f && mface != NULL);
+            if (mface) IDWriteFontFace5_Release(mface);
+            free(big_fax);
+        }
+    }
     mface = (IDWriteFontFace5 *)BAD_PTR;
     CHECK(IDWriteFontFallback1_MapCharacters(fb1, &ssrc.iface, 0, 5, NULL, L"Arial", (const DWRITE_FONT_AXIS_VALUE *)BAD_PTR, 1, &mlen, &scale, &mface) == E_INVALIDARG && mface == NULL);
     IDWriteFontFallback1_Release(fb1);
@@ -799,10 +840,25 @@ static void test_bitmap_render_target_fallback_and_layout4(IDWriteFactory8 *f8)
         { DWRITE_FONT_AXIS_TAG_WIDTH, 100.0f }
     };
     IDWriteTextFormat3 *tf3 = NULL;
-    CHECK(IDWriteFactory6_CreateTextFormat(f6, L"Arial", NULL, tf_ax, 10000, 16.0f, L"en-us", &tf3) == E_OUTOFMEMORY && tf3 == NULL);
+    CHECK(IDWriteFactory6_CreateTextFormat(f6, L"Arial", NULL, tf_ax, 10000, 16.0f, L"en-us", &tf3) == E_INVALIDARG && tf3 == NULL);
+    {
+        DWRITE_FONT_AXIS_VALUE *big_ax = (DWRITE_FONT_AXIS_VALUE *)malloc(10001 * sizeof(DWRITE_FONT_AXIS_VALUE));
+        CHECK(big_ax != NULL);
+        if (big_ax) {
+            for (UINT32 bi = 0; bi < 10001; bi++) big_ax[bi] = tf_ax[bi & 1];
+            IDWriteTextFormat3 *tf3_big = NULL;
+            CHECK(IDWriteFactory6_CreateTextFormat(f6, L"Arial", NULL, big_ax, 10001, 16.0f, L"en-us", &tf3_big) == S_OK && tf3_big != NULL);
+            if (tf3_big) {
+                CHECK(IDWriteTextFormat3_GetFontAxisValueCount(tf3_big) == 10001);
+                CHECK(IDWriteTextFormat3_SetFontAxisValues(tf3_big, big_ax, 10001) == S_OK);
+                IDWriteTextFormat3_Release(tf3_big);
+            }
+            free(big_ax);
+        }
+    }
     CHECK(IDWriteFactory6_CreateTextFormat(f6, L"Arial", NULL, (const DWRITE_FONT_AXIS_VALUE *)BAD_PTR, 1, 16.0f, L"en-us", &tf3) == E_INVALIDARG && tf3 == NULL);
     CHECK(IDWriteFactory6_CreateTextFormat(f6, L"Arial", NULL, tf_ax, 2, 16.0f, L"en-us", &tf3) == S_OK && tf3 != NULL);
-    CHECK(IDWriteTextFormat3_SetFontAxisValues(tf3, tf_ax, 10000) == E_OUTOFMEMORY);
+    CHECK(IDWriteTextFormat3_SetFontAxisValues(tf3, tf_ax, 10000) == E_INVALIDARG);
     CHECK(IDWriteTextFormat3_SetFontAxisValues(tf3, (const DWRITE_FONT_AXIS_VALUE *)BAD_PTR, 1) == E_INVALIDARG);
     CHECK(IDWriteTextFormat3_GetFontAxisValues(tf3, (DWRITE_FONT_AXIS_VALUE *)BAD_PTR, 2) == E_INVALIDARG);
     CHECK(IDWriteTextFormat3_GetFontAxisValueCount(tf3) == 2);
@@ -828,7 +884,18 @@ static void test_bitmap_render_target_fallback_and_layout4(IDWriteFactory8 *f8)
     DWRITE_FONT_AXIS_VALUE span_ax[1] = { { DWRITE_FONT_AXIS_TAG_WEIGHT, 800.0f } };
     DWRITE_TEXT_RANGE rng = { 6, 5 };
     CHECK(IDWriteTextLayout4_SetFontAxisValues(tl4, span_ax, 1, rng) == S_OK);
-    CHECK(IDWriteTextLayout4_SetFontAxisValues(tl4, span_ax, 10000, rng) == E_OUTOFMEMORY);
+    CHECK(IDWriteTextLayout4_SetFontAxisValues(tl4, span_ax, 10000, rng) == E_INVALIDARG);
+    {
+        DWRITE_FONT_AXIS_VALUE *big_sp = (DWRITE_FONT_AXIS_VALUE *)malloc(10001 * sizeof(DWRITE_FONT_AXIS_VALUE));
+        CHECK(big_sp != NULL);
+        if (big_sp) {
+            for (UINT32 bi = 0; bi < 10001; bi++) big_sp[bi] = span_ax[0];
+            CHECK(IDWriteTextLayout4_SetFontAxisValues(tl4, big_sp, 10001, rng) == S_OK);
+            CHECK(IDWriteTextLayout4_GetFontAxisValueCount(tl4, 7) == 10001);
+            free(big_sp);
+        }
+        CHECK(IDWriteTextLayout4_SetFontAxisValues(tl4, span_ax, 1, rng) == S_OK);
+    }
     CHECK(IDWriteTextLayout4_SetFontAxisValues(tl4, (const DWRITE_FONT_AXIS_VALUE *)BAD_PTR, 1, rng) == E_INVALIDARG);
     CHECK(IDWriteTextLayout4_GetFontAxisValueCount(tl4, 0) == 2);
     CHECK(IDWriteTextLayout4_GetFontAxisValueCount(tl4, 7) == 1);

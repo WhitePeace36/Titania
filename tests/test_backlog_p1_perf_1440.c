@@ -108,6 +108,7 @@ typedef struct {
     IBindCtx *bc;
     BOOL ok;
     ULONG_PTR min_avail;
+    ULONG_PTR stack_delta;
 } LowStackCtx;
 
 __attribute__((noinline))
@@ -123,7 +124,10 @@ static void burn_and_bind(ULONG_PTR low, ULONG_PTR target_avail, LowStackCtx *ct
         return;
     }
     ctx->min_avail = avail;
+    ULONG_PTR lim_before = (ULONG_PTR)((NT_TIB *)NtCurrentTeb())->StackLimit;
     ctx->ok = bind_and_verify_chm(ctx->mk, ctx->bc);
+    ULONG_PTR lim_after = (ULONG_PTR)((NT_TIB *)NtCurrentTeb())->StackLimit;
+    ctx->stack_delta = (lim_before > lim_after) ? (lim_before - lim_after) : 0;
     (void)pad[0];
 }
 
@@ -147,16 +151,17 @@ static DWORD WINAPI lowstack_worker(void *arg)
             } else {
                 ULONG_PTR low = 0, high = 0;
                 GetCurrentThreadStackLimits(&low, &high);
-                /* Sweep remaining stack from 54 KiB down to 26 KiB (all safely above SCRIPT_STACK_KEEP's
-                 * guard margin after fix, guaranteed to land chm_read_object's old 49.4 KiB frame right on
-                 * the stack guard / below low on golden). */
+                /* Sweep remaining stack from 54 KiB down to 38 KiB (above Titania's lo+0x9000 quiet-reset
+                 * floor, strictly below chm_read_object's old 49.4 KiB frame) and verify TEB.StackLimit
+                 * growth during bind_and_verify_chm stays <= 16 KiB on fresh uncommitted pages. */
                 BOOL all_ok = TRUE;
-                for (ULONG_PTR want = 54 * 1024; want >= 26 * 1024 && all_ok; want -= 4096) {
-                    LowStackCtx ctx = { mk, bc, FALSE, 0 };
+                for (ULONG_PTR want = 54 * 1024; want >= 38 * 1024 && all_ok; want -= 4096) {
+                    LowStackCtx ctx = { mk, bc, FALSE, 0, 0 };
                     burn_and_bind(low, want, &ctx, 0);
-                    if (!ctx.ok || ctx.min_avail > want + 2048) {
-                        printf("lowstack want=%lu failed: ok=%d avail=%lu\n",
-                               (unsigned long)want, ctx.ok, (unsigned long)ctx.min_avail);
+                    if (!ctx.ok || ctx.min_avail > want + 2048 || ctx.stack_delta > 16 * 1024) {
+                        printf("lowstack want=%lu failed: ok=%d avail=%lu delta=%lu\n",
+                               (unsigned long)want, ctx.ok, (unsigned long)ctx.min_avail,
+                               (unsigned long)ctx.stack_delta);
                         fflush(stdout);
                         all_ok = FALSE;
                     }

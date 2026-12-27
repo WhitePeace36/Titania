@@ -972,8 +972,8 @@ static bool parse_operator_desc(const DML_OPERATOR_DESC *desc, OperatorSpec *spe
         memcpy(&c, d, sizeof(c));
         TensorInfo in, out;
         if (!parse_tensor_desc(c.InputTensor, &in) || !parse_tensor_desc(c.OutputTensor, &out)) return false;
+        if (c.ChannelCount > (in.sizes.size() >= 2 ? in.sizes[1] : 0u)) return false;
         if (c.ChannelCount > 0 && c.Bias) {
-            if (in.sizes.size() >= 2 && c.ChannelCount > in.sizes[1]) return false;
             size_t cb = 0;
             if (!tt::checked_mul((size_t)c.ChannelCount, sizeof(float), &cb) || !tt_probe_read_array(c.Bias, c.ChannelCount, sizeof(float)))
                 return false;

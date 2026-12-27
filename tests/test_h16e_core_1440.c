@@ -41,6 +41,9 @@ typedef LONG NTSTATUS;
 #ifndef STATUS_ACCESS_VIOLATION
 #define STATUS_ACCESS_VIOLATION ((NTSTATUS)0xC0000005L)
 #endif
+#ifndef STATUS_INVALID_PARAMETER
+#define STATUS_INVALID_PARAMETER ((NTSTATUS)0xC000000DL)
+#endif
 #ifndef STATUS_BUFFER_TOO_SMALL
 #define STATUS_BUFFER_TOO_SMALL ((NTSTATUS)0xC0000023L)
 #endif
@@ -602,7 +605,9 @@ static void test_h16e5_fiber_migration(void)
 /* ================================================================== H16E-7 */
 static void test_h16e7_persisted_state(void)
 {
-    /* 4096 non-NUL WCHARs ending right at a PAGE_NOACCESS guard page */
+    /* 4096 non-NUL WCHARs ending right at a PAGE_NOACCESS guard page:
+     * H19A-8 (74d416781) lifted the artificial 4096-WCHAR cap to Win11's 32768 UNICODE_STRING bound,
+     * so scanning past 4096 must catch the PAGE_NOACCESS fault and return STATUS_ACCESS_VIOLATION. */
     BYTE *reg = (BYTE *)VirtualAlloc(NULL, 3 * 4096, MEM_RESERVE, PAGE_NOACCESS);
     CHECK(reg != NULL, "H16E-7 VirtualAlloc reserve");
     void *committed = VirtualAlloc(reg, 2 * 4096, MEM_COMMIT, PAGE_READWRITE);
@@ -610,16 +615,40 @@ static void test_h16e7_persisted_state(void)
     WCHAR *def_path = (WCHAR *)reg;
     for (int i = 0; i < 4096; i++) def_path[i] = L'A';
 
-    WCHAR *out = (WCHAR *)calloc(4098, sizeof(WCHAR));
-    for (int i = 0; i < 4098; i++) out[i] = 0x5555;
+    WCHAR *out = (WCHAR *)calloc(5002, sizeof(WCHAR));
+    for (int i = 0; i < 5002; i++) out[i] = 0x5555;
     ULONG req = 0;
     NTSTATUS st = pRtlGetPersistedStateLocation(L"SrcId", NULL, def_path, 0, out, 4097 * sizeof(WCHAR), &req);
-    CHECK(st == STATUS_SUCCESS, "H16E-7 4096-WCHAR st=0x%lx", (unsigned long)st);
-    CHECK(req == 4097 * sizeof(WCHAR), "H16E-7 req=%lu (expected %lu)", (unsigned long)req, (unsigned long)(4097 * sizeof(WCHAR)));
-    CHECK(out[0] == L'A' && out[4095] == L'A' && out[4096] == 0,
-          "H16E-7 output content/NUL mismatch out[4095]=0x%x out[4096]=0x%x", (unsigned)out[4095], (unsigned)out[4096]);
-    free(out);
+    CHECK(st == STATUS_ACCESS_VIOLATION, "H16E-7 4096 non-NUL -> AV st=0x%lx", (unsigned long)st);
     VirtualFree(reg, 0, MEM_RELEASE);
+
+    /* 5000 NUL-terminated WCHARs (> old 4096 cap) ending flush against PAGE_NOACCESS -> STATUS_SUCCESS */
+    BYTE *reg5k = (BYTE *)VirtualAlloc(NULL, 4 * 4096, MEM_RESERVE, PAGE_NOACCESS);
+    CHECK(reg5k != NULL, "H16E-7 VirtualAlloc 5k reserve");
+    if (reg5k && VirtualAlloc(reg5k, 3 * 4096, MEM_COMMIT, PAGE_READWRITE) == reg5k) {
+        WCHAR *p5k = (WCHAR *)(reg5k + 3 * 4096) - 5001;
+        for (int i = 0; i < 5000; i++) p5k[i] = L'A';
+        p5k[5000] = 0;
+        req = 0;
+        st = pRtlGetPersistedStateLocation(L"SrcId", NULL, p5k, 0, out, 5001 * sizeof(WCHAR), &req);
+        CHECK(st == STATUS_SUCCESS, "H16E-7 5000-WCHAR st=0x%lx", (unsigned long)st);
+        CHECK(req == 5001 * sizeof(WCHAR), "H16E-7 5000-WCHAR req=%lu (expected %lu)", (unsigned long)req, (unsigned long)(5001 * sizeof(WCHAR)));
+        CHECK(out[0] == L'A' && out[4999] == L'A' && out[5000] == 0,
+              "H16E-7 5000-WCHAR content/NUL mismatch out[4999]=0x%x out[5000]=0x%x", (unsigned)out[4999], (unsigned)out[5000]);
+    }
+    if (reg5k) VirtualFree(reg5k, 0, MEM_RELEASE);
+
+    /* 32768 non-NUL WCHARs (>= UNICODE_STRING 32768-WCHAR bound) -> STATUS_INVALID_PARAMETER */
+    WCHAR *p32k = (WCHAR *)malloc(32769 * sizeof(WCHAR));
+    if (p32k) {
+        for (int i = 0; i < 32768; i++) p32k[i] = L'B';
+        p32k[32768] = 0;
+        req = 0;
+        st = pRtlGetPersistedStateLocation(L"SrcId", NULL, p32k, 0, out, 5001 * sizeof(WCHAR), &req);
+        CHECK(st == STATUS_INVALID_PARAMETER, "H16E-7 32768 non-NUL -> STATUS_INVALID_PARAMETER st=0x%lx", (unsigned long)st);
+        free(p32k);
+    }
+    free(out);
 
     /* Unprobed guest pointers must return STATUS_ACCESS_VIOLATION, never crash */
     WCHAR small[64];

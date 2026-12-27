@@ -152,8 +152,9 @@ static void test_sync_and_zcache(void)
     HANDLE extra = CreateEventW(NULL, FALSE, FALSE, NULL);
     CHECK(GetProcessHandleCount(GetCurrentProcess(), &hc2) && hc2 == hc1 + 1, "GetProcessHandleCount tracks +1");
 
-    /* DuplicateHandle(DUPLICATE_CLOSE_SOURCE) on protected handle (Win11 26100 parity):
-     * valid target succeeds keeping protected source open; close-only (NULL dst) fails with no handle leak. */
+    /* DuplicateHandle(DUPLICATE_CLOSE_SOURCE) on protected handle (Win11 26100 parity, S123-NFP-39):
+     * valid target succeeds keeping protected source open; close-only (NULL dst) also succeeds with
+     * LastError==0, keeps the protected source open & protected, and leaks 0 handles. */
     CHECK(SetHandleInformation(extra, HANDLE_FLAG_PROTECT_FROM_CLOSE, HANDLE_FLAG_PROTECT_FROM_CLOSE), "protect handle");
     HANDLE dup = NULL;
     SetLastError(0);
@@ -163,9 +164,13 @@ static void test_sync_and_zcache(void)
     DWORD hc3 = 0;
     CHECK(GetProcessHandleCount(GetCurrentProcess(), &hc3) && hc3 == hc2 + 1, "DuplicateHandle with target adds 1 handle");
     if (dup) CloseHandle(dup);
+    SetLastError(0);
     BOOL dok_close = DuplicateHandle(GetCurrentProcess(), extra, GetCurrentProcess(), NULL,
                                      0, FALSE, DUPLICATE_CLOSE_SOURCE);
-    CHECK(!dok_close && GetLastError() == ERROR_INVALID_HANDLE, "DuplicateHandle close-only fails on protected handle");
+    CHECK(dok_close && GetLastError() == 0, "DuplicateHandle close-only succeeds on Win11 for protected handle");
+    DWORD extra_fl = 0;
+    CHECK(GetHandleInformation(extra, &extra_fl) && (extra_fl & HANDLE_FLAG_PROTECT_FROM_CLOSE),
+          "DuplicateHandle close-only keeps protected handle open and protected");
     CHECK(GetProcessHandleCount(GetCurrentProcess(), &hc3) && hc3 == hc2, "DuplicateHandle close-only leaves no leaked handle");
     CHECK(SetHandleInformation(extra, HANDLE_FLAG_PROTECT_FROM_CLOSE, 0), "unprotect handle");
     CloseHandle(extra);

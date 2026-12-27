@@ -1038,6 +1038,38 @@ static void test_directml_caps(void)
     if (op) IUnknown_Release((IUnknown *)op);
 #endif
 
+    /* Group S1 regression: DML_OP_VALUE_SCALE_2D ChannelCount vs input channel dim with Bias == NULL */
+    {
+        UINT32 vs_sizes[4] = { 1, 2, 1, 2 };
+        struct { UINT32 dt, fl, nd; const UINT32 *sz, *st; UINT64 tot; UINT32 base_align; } vs_btd = {};
+        vs_btd.dt = 1 /* FLOAT32 */; vs_btd.nd = 4; vs_btd.sz = vs_sizes; vs_btd.tot = 16;
+        struct { UINT32 Type; const void *Desc; } vs_td = { 1 /* BUFFER */, &vs_btd };
+        struct { const void *In; const void *Out; float Scale; UINT32 ChannelCount; const float *Bias; } vs_d = { &vs_td, &vs_td, 1.0f, 0u, NULL };
+        struct { UINT32 Type; const void *Desc; } vs_od = { 65 /* DML_OP_VALUE_SCALE_2D */, &vs_d };
+
+        op = NULL;
+        hr = ((pCreateOp)(*(void ***)dev)[8])(dev, &vs_od, &kIID_DMLOp, &op);
+        CHECK(hr == S_OK && op != NULL, "S1: VALUE_SCALE_2D(ChannelCount=0, Bias=NULL) hr=%#lx", (unsigned long)hr);
+        if (op) IUnknown_Release((IUnknown *)op);
+
+        vs_d.ChannelCount = 2u; op = NULL;
+        hr = ((pCreateOp)(*(void ***)dev)[8])(dev, &vs_od, &kIID_DMLOp, &op);
+        CHECK(hr == S_OK && op != NULL, "S1: VALUE_SCALE_2D(ChannelCount=2, Bias=NULL) hr=%#lx", (unsigned long)hr);
+        if (op) IUnknown_Release((IUnknown *)op);
+
+        vs_d.ChannelCount = 3u; op = NULL;
+        hr = ((pCreateOp)(*(void ***)dev)[8])(dev, &vs_od, &kIID_DMLOp, &op);
+        CHECK(hr == E_INVALIDARG && op == NULL, "S1: VALUE_SCALE_2D(ChannelCount=3 > sizes[1]=2, Bias=NULL) hr=%#lx", (unsigned long)hr);
+        if (op) IUnknown_Release((IUnknown *)op);
+
+        UINT32 vs_big[4] = { 1, 70000, 1, 1 };
+        vs_btd.sz = vs_big; vs_btd.tot = 70000ULL * 4ULL;
+        vs_d.ChannelCount = 70000u; op = NULL;
+        hr = ((pCreateOp)(*(void ***)dev)[8])(dev, &vs_od, &kIID_DMLOp, &op);
+        CHECK(hr == S_OK && op != NULL, "S1: VALUE_SCALE_2D(ChannelCount=70000 == sizes[1], Bias=NULL) hr=%#lx", (unsigned long)hr);
+        if (op) IUnknown_Release((IUnknown *)op);
+    }
+
     IUnknown_Release((IUnknown *)dev);
 }
 

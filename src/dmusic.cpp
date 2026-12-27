@@ -2212,12 +2212,13 @@ public:
             return E_INVALIDARG;
         if (!pBuffer || !tt_mem_writable(pBuffer, byte_len)) return E_POINTER;
 
-        /* Render in 512-frame chunks via tt_midi::Engine (stereo float -> 16-bit PCM) */
-        float tmp[512 * 2] = {};   /* no engine: silence */
-        int16_t out[512 * 2];
+        /* Render in 128-frame chunks (1536 B stack, <4 KiB guard-page safe) via tt_midi::Engine */
+        constexpr DWORD kChunk = 128u;
+        float tmp[kChunk * 2] = {};   /* no engine: silence */
+        int16_t out[kChunk * 2];
         DWORD done = 0;
         while (done < dwLength) {
-            DWORD chunk = std::min<DWORD>(dwLength - done, 512u);
+            DWORD chunk = std::min<DWORD>(dwLength - done, kChunk);
             if (engine_) engine_->render(tmp, chunk);
             if (audio_channels_ == 2) {
                 for (DWORD i = 0; i < chunk * 2; i++) {
@@ -8318,7 +8319,8 @@ public:
 
         /* 1. Check cache first (loaded object OR metadata-only entry from ScanDirectory/SetObject) */
         ComRef<IDirectMusicObject_> cached;
-        DMUS_OBJECTDESC_ meta_hit = {};
+        std::unique_ptr<DMUS_OBJECTDESC_> meta_hit(new (std::nothrow) DMUS_OBJECTDESC_{});
+        if (!meta_hit) return E_OUTOFMEMORY;
         bool found_meta = false;
         {
             tt::ScopedLock l(mtx_);
@@ -8328,40 +8330,42 @@ public:
                         cached = e.obj;
                         break;
                     } else if (!found_meta) {
-                        meta_hit = e.desc;
+                        *meta_hit = e.desc;
                         found_meta = true;
                     }
                 }
             }
         }
         if (cached) {
+            meta_hit.reset();
             if (!tt_probe_com_slots(cached.get(), { 0 })) return E_POINTER;
             { tt::AppCall app; return cached.get()->QueryInterface(&want_iid, ppv); }
         }
         if (found_meta) {
             /* Merge missing source/identity fields from ScanDirectory/SetObject entry */
             if (!(d.dwValidData & (DMUS_OBJ_FILENAME_ | DMUS_OBJ_FULLPATH_ | DMUS_OBJ_MEMORY_ | DMUS_OBJ_STREAM_)) &&
-                (meta_hit.dwValidData & (DMUS_OBJ_FILENAME_ | DMUS_OBJ_FULLPATH_))) {
-                memcpy(d.wszFileName, meta_hit.wszFileName, sizeof(d.wszFileName));
-                d.dwValidData |= (meta_hit.dwValidData & (DMUS_OBJ_FILENAME_ | DMUS_OBJ_FULLPATH_));
+                (meta_hit->dwValidData & (DMUS_OBJ_FILENAME_ | DMUS_OBJ_FULLPATH_))) {
+                memcpy(d.wszFileName, meta_hit->wszFileName, sizeof(d.wszFileName));
+                d.dwValidData |= (meta_hit->dwValidData & (DMUS_OBJ_FILENAME_ | DMUS_OBJ_FULLPATH_));
             }
-            if (!(d.dwValidData & DMUS_OBJ_OBJECT_) && (meta_hit.dwValidData & DMUS_OBJ_OBJECT_)) {
-                d.guidObject = meta_hit.guidObject;
+            if (!(d.dwValidData & DMUS_OBJ_OBJECT_) && (meta_hit->dwValidData & DMUS_OBJ_OBJECT_)) {
+                d.guidObject = meta_hit->guidObject;
                 d.dwValidData |= DMUS_OBJ_OBJECT_;
             }
-            if (!(d.dwValidData & DMUS_OBJ_NAME_) && (meta_hit.dwValidData & DMUS_OBJ_NAME_)) {
-                memcpy(d.wszName, meta_hit.wszName, sizeof(d.wszName));
+            if (!(d.dwValidData & DMUS_OBJ_NAME_) && (meta_hit->dwValidData & DMUS_OBJ_NAME_)) {
+                memcpy(d.wszName, meta_hit->wszName, sizeof(d.wszName));
                 d.dwValidData |= DMUS_OBJ_NAME_;
             }
-            if (!(d.dwValidData & DMUS_OBJ_CATEGORY_) && (meta_hit.dwValidData & DMUS_OBJ_CATEGORY_)) {
-                memcpy(d.wszCategory, meta_hit.wszCategory, sizeof(d.wszCategory));
+            if (!(d.dwValidData & DMUS_OBJ_CATEGORY_) && (meta_hit->dwValidData & DMUS_OBJ_CATEGORY_)) {
+                memcpy(d.wszCategory, meta_hit->wszCategory, sizeof(d.wszCategory));
                 d.dwValidData |= DMUS_OBJ_CATEGORY_;
             }
-            if (!(d.dwValidData & DMUS_OBJ_VERSION_) && (meta_hit.dwValidData & DMUS_OBJ_VERSION_)) {
-                d.vVersion = meta_hit.vVersion;
+            if (!(d.dwValidData & DMUS_OBJ_VERSION_) && (meta_hit->dwValidData & DMUS_OBJ_VERSION_)) {
+                d.vVersion = meta_hit->vVersion;
                 d.dwValidData |= DMUS_OBJ_VERSION_;
             }
         }
+        meta_hit.reset();
 
         /* 2. Build stream from MEMORY / STREAM / FILENAME (or default GM collection) */
         IStream_ *load_stm = nullptr;
@@ -8434,16 +8438,15 @@ public:
             if (hr < 0) return hr;
         }
 
-        DMUS_OBJECTDESC_ meta = d;
-        sanitize_desc(meta);
-        if (tt_probe_com_slots(dmobj_raw, { 4 })) { tt::AppCall app; (void)dmobj_raw->SetDescriptor(&meta); }
+        sanitize_desc(d);
+        if (tt_probe_com_slots(dmobj_raw, { 4 })) { tt::AppCall app; (void)dmobj_raw->SetDescriptor(&d); }
 
         /* Refresh descriptor from object to capture any RIFF-parsed metadata (guid/UNAM/vers/LOADED) */
         DMUS_OBJECTDESC_ final_desc = {};
         final_desc.dwSize = sizeof(final_desc);
         HRESULT ghr = E_FAIL;
         if (tt_probe_com_slots(dmobj_raw, { 3 })) { tt::AppCall app; ghr = dmobj_raw->GetDescriptor(&final_desc); }
-        if (ghr < 0) final_desc = meta;
+        if (ghr < 0) final_desc = d;
         sanitize_desc(final_desc);
         final_desc.dwValidData |= DMUS_OBJ_LOADED_;
 
@@ -8461,7 +8464,7 @@ public:
             if (is_cache_enabled_locked(d.guidClass)) {
                 bool updated = false;
                 for (auto &e : cache_) {
-                    if (desc_matches(e.desc, final_desc) || desc_matches(e.desc, meta)) {
+                    if (desc_matches(e.desc, final_desc) || desc_matches(e.desc, d)) {
                         replaced_obj = std::move(e.obj);
                         e.desc = final_desc;
                         e.obj = dmobj;
