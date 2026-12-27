@@ -7763,6 +7763,7 @@ if have_dll d3d11.dll && have_dll dxgi.dll; then
 else
     run "test_stubs_p1_w2_1440 (P1 Stubs Wave 2: d3dcompiler_link clip-plane & multi-lib FLG, uiautomation C pattern/TextRange & UiaIAccessibleFromProvider, shell32_ui msctls_netaddress, shell_ext AssocCreateForClasses, combase InternalIrot2/3; without GPU)" "TEST_STUBS_P1_W2_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_stubs_p1_w2_1440.exe nogpu
 fi
+run "test_sib_vulkan_probes_1440 (W1 Vulkan probe/OOM/pNext-cycle/cap-removal siblings: QueuePresent, QueueSubmit{,2,2KHR}, ReleaseSwapchainImages, CreateInstance/Device/Swapchain/Image/Buffer/Mem/Sem/Fence, Enumerate*, Get*ProcAddr)" "TEST_SIB_VULKAN_PROBES_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_sib_vulkan_probes_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
