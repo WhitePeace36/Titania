@@ -918,7 +918,8 @@ static bool dll_manifest_smallest_id(const std::string &unix_path, std::string &
         uint32_t e_lfanew = tt_pe_rd32(hdr.get() + 0x3Cu);
         uint8_t coff[24];
         size_t need_hdr = 0;
-        if (e_lfanew < 0x40u || (uint64_t)e_lfanew + 24u > fsize || !tt_pread_all(fd, coff, sizeof coff, e_lfanew)) {
+        if (e_lfanew < 0x40u || (uint64_t)e_lfanew + 24u > fsize || !tt_pread_all(fd, coff, sizeof coff, e_lfanew) ||
+            tt_pe_rd32(coff) != 0x00004550u) {
             close(fd); return false;
         }
         uint16_t num_sec = tt_pe_rd16(coff + 6u);
@@ -1053,7 +1054,8 @@ static bool dll_manifest_smallest_id(const std::string &unix_path, std::string &
     if (!data_sz) { close(fd); return false; }
     uint64_t data_foff = 0;
     if (!rva_to_off64(data_rva, data_sz, &data_foff)) { close(fd); return false; }
-    if (!tt::try_alloc_probe((size_t)data_sz + 1u)) { close(fd); return false; }
+    size_t probe_sz = 0;
+    if (__builtin_add_overflow((size_t)data_sz, (size_t)1u, &probe_sz) || !tt::try_alloc_probe(probe_sz)) { close(fd); return false; }
     xml_out.resize(data_sz);
     bool ok = tt_pread_all(fd, &xml_out[0], data_sz, data_foff);
     close(fd);

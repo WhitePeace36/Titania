@@ -475,7 +475,9 @@ static const topo &get_topo(void)
 static int topo_count(void) { int n = get_topo().n; return n > 0 ? n : 1; }
 static const std::vector<uint64_t> &get_nodes(void)
 {
-    topo &t = const_cast<topo &>(get_topo());
+    const topo &ct = get_topo();
+    if (!ct.n) { static const std::vector<uint64_t> empty_nodes; return empty_nodes; }
+    topo &t = const_cast<topo &>(ct);
     if (auto *v = __atomic_load_n(&t.nodes, __ATOMIC_ACQUIRE)) return *v;
     std::vector<uint64_t> *nv = new (std::nothrow) std::vector<uint64_t>(tt_topo_nodes(tt_fp::host_path(""), t.ids));
     if (!nv) { static const std::vector<uint64_t> empty_nodes; return empty_nodes; }
@@ -489,7 +491,9 @@ static const std::vector<uint64_t> &get_nodes(void)
  * when that thread is traced, as the 32-bit EOS Easy Anti-Cheat bootstrapper traces BattleBit Remastered's game) */
 static const tt_cpu_topo &get_topo_full(void)
 {
-    topo &t = const_cast<topo &>(get_topo());
+    const topo &ct = get_topo();
+    if (!ct.n) { static const tt_cpu_topo empty_full; return empty_full; }
+    topo &t = const_cast<topo &>(ct);
     if (tt_cpu_topo *f = __atomic_load_n(&t.full, __ATOMIC_ACQUIRE)) return *f;
     tt_cpu_topo *nf = tt_cpu_topo_read(tt_fp::host_path(""), t.ids);
     if (!nf) { static const tt_cpu_topo empty_full; return empty_full; }

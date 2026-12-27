@@ -8546,10 +8546,11 @@ static WINAPI NTSTATUS_ tt_NtQueryMultipleValueKey(HANDLE k, KEY_VALUE_ENTRY_ *l
     if (NTSTATUS_ st = key_ref(k)) return st;
     if (!len) return ST_INVALID_PARAMETER;
     if (count && !list) return ST_INVALID_PARAMETER;
-    size_t nbytes = 0, rbytes = 0;
+    size_t nbytes = 0, rbytes = 0, tot = 0;
     if (count && (tt::mul_overflow((size_t)count, sizeof(std::u16string), &nbytes) ||
                   tt::mul_overflow((size_t)count, sizeof(DWORD) + sizeof(std::vector<uint8_t>), &rbytes) ||
-                  !tt::try_alloc_probe(nbytes) || !tt::try_alloc_probe(rbytes)))
+                  tt::add_overflow(nbytes, rbytes, &tot) ||
+                  !tt::try_alloc_probe(tot)))
         return ST_NO_MEMORY;
     std::vector<std::u16string> names;
     names.resize(count);

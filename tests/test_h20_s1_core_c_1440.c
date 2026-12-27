@@ -353,6 +353,54 @@ static void test_h20_s1_42_actctx(void)
         ReleaseActCtx(hCtx);
     }
 
+    /* Review R1 #3: non-PE "MZ" file with large bogus e_lfanew & huge num_sections must fail cleanly */
+    {
+        WCHAR bad_dll[MAX_PATH], bad_man[MAX_PATH];
+        wsprintfW(bad_dll, L"%s\\H20BadMz.dll", dir);
+        wsprintfW(bad_man, L"%s\\bad_app.manifest", dir);
+        const DWORD bogus_off = 0x100400u;
+        BYTE *bimg = (BYTE *)VirtualAlloc(NULL, bogus_off + 64u, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        CHECK(bimg != NULL, "H20-S1-42(R1#3): VirtualAlloc");
+        if (bimg) {
+            bimg[0] = 'M'; bimg[1] = 'Z';
+            wr32(bimg + 0x3Cu, bogus_off);
+            /* Deliberately NOT "PE\0\0" + bogus max num_sections/opt_sz */
+            bimg[bogus_off] = 'N'; bimg[bogus_off + 1] = 'O';
+            wr16(bimg + bogus_off + 6, 0xFFFFu);
+            wr16(bimg + bogus_off + 20, 0xFFFFu);
+            HANDLE hb = CreateFileW(bad_dll, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (hb != INVALID_HANDLE_VALUE) {
+                DWORD wr = 0;
+                WriteFile(hb, bimg, bogus_off + 64u, &wr, NULL);
+                CloseHandle(hb);
+            }
+            VirtualFree(bimg, 0, MEM_RELEASE);
+        }
+        static const char bad_xml[] =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+            "<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">"
+            "<dependency><dependentAssembly>"
+            "<assemblyIdentity type=\"win32\" name=\"H20BadMz\" version=\"1.0.0.0\"/>"
+            "</dependentAssembly></dependency>"
+            "</assembly>";
+        HANDLE hm = CreateFileW(bad_man, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hm != INVALID_HANDLE_VALUE) {
+            DWORD wr = 0;
+            WriteFile(hm, bad_xml, sizeof(bad_xml) - 1, &wr, NULL);
+            CloseHandle(hm);
+        }
+        ACTCTXW bac = { 0 };
+        bac.cbSize = sizeof(bac);
+        bac.lpSource = bad_man;
+        SetLastError(0);
+        HANDLE hBad = CreateActCtxW(&bac);
+        CHECK(hBad == INVALID_HANDLE_VALUE && GetLastError() == ERROR_SXS_CANT_GEN_ACTCTX,
+              "H20-S1-42(R1#3): non-PE MZ with large e_lfanew got h=%p gle=%lu", hBad, GetLastError());
+        if (hBad != INVALID_HANDLE_VALUE) ReleaseActCtx(hBad);
+        DeleteFileW(bad_man);
+        DeleteFileW(bad_dll);
+    }
+
     DeleteFileW(man_path);
     DeleteFileW(dll_path);
     RemoveDirectoryW(dir);
