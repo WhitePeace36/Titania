@@ -17016,3 +17016,15 @@ src/imagehlp.cpp                     ^test_h20_s6_misc_p1_1440\b
 src/p3_nobuiltin_a.cpp               ^test_h20_s6_misc_p1_1440\b
 src/mscms.cpp                        ^test_h20_s6_misc_p1_1440\b
 tests/test_h20_s6_misc_p1_1440.c     ^test_h20_s6_misc_p1_1440\b
+# Bug Hunt 20 Slice 5 P2 (H20-S5-05, 08..10, 18..21, 31, 32)
+src/ws2_32.cpp                       ^test_h20_s5_cry_p2_1440\b
+src/cab.cpp                          ^test_h20_s5_cry_p2_1440\b
+src/lzms.cpp                         ^test_h20_s5_cry_p2_1440\b
+src/lzexpand.cpp                     ^test_h20_s5_cry_p2_1440\b
+src/winhttp.cpp                      ^test_h20_s5_cry_p2_1440\b
+src/dnsapi.cpp                       ^test_h20_s5_cry_p2_1440\b
+src/wpcap.cpp                        ^test_h20_s5_cry_p2_1440\b
+src/credman.cpp                      ^test_h20_s5_cry_p2_1440\b
+src/dhcpcsvc.cpp                     ^test_h20_s5_cry_p2_1440\b
+src/wevtapi.cpp                      ^test_h20_s5_cry_p2_1440\b
+tests/test_h20_s5_cry_p2_1440.c      ^test_h20_s5_cry_p2_1440\b

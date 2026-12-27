@@ -146,7 +146,7 @@ static __attribute__((noinline)) ssize_t recvmsg_no_ww_slow(int fd, msghdr *m, i
         if (!fits(total)) { errno = EFAULT; return -1; }
     }
     if (at_once) return recvmsg_eintr(fd, m, flags);
-    char stk[4096];
+    char stk[2048];
     if (total > sizeof stk && (flags & MSG_DONTWAIT)) {
         pollfd pf = { fd, (short)(POLLIN | ((flags & MSG_OOB) ? POLLPRI : 0)), 0 };
         int pr;

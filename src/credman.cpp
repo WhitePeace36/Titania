@@ -33,6 +33,7 @@
 #include "util/random.h"
 #include "nls.h"
 #include <dirent.h>
+#include <memory>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <locale.h>
@@ -294,6 +295,27 @@ bool file_save(const std::string &path, const std::vector<cred_rec> &recs)
     if (!ok) return false;
     return tt_write_file_atomic(path.c_str(), out.data(), out.size(), 0600, true);
 }
+int open_reg_rw_eintr(const char *path, mode_t mode)
+{
+    int fd;
+    do { fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, mode); } while (fd < 0 && errno == EINTR);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        int e = errno;
+        close(fd);
+        errno = e;
+        return -1;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        close(fd);
+        errno = EACCES;
+        return -1;
+    }
+    int fl = fcntl(fd, F_GETFL);
+    if (fl >= 0 && (fl & O_NONBLOCK)) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
+    return fd;
+}
 /* whole-file read-modify-write under an flock on "<file>.lock" (other Titania processes) */
 struct file_lock {
     int fd;
@@ -301,7 +323,7 @@ struct file_lock {
     bool locked = false;
     explicit file_lock(const std::string &path)
     {
-        fd = open((path + ".lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+        fd = open_reg_rw_eintr((path + ".lock").c_str(), 0600);
         if (fd < 0) { err = errno; return; }
         if (tt_flock_lock_ns_for(fd, LOCK_EX, 1000) == 0) locked = true;
         else err = errno;
@@ -323,13 +345,13 @@ std::string session_dir()
     std::string dir;
     const char *rt = getenv("XDG_RUNTIME_DIR");
     if (rt && *rt && tt_safe_parent_dir(rt)) {
-        char d[PATH_MAX];
-        if ((size_t)snprintf(d, sizeof d, "%s/titania-cred-%u", rt, (unsigned)getuid()) < sizeof d && tt_private_dir(d))
-            dir = d;
+        std::string cand = std::string(rt) + "/titania-cred-" + std::to_string((unsigned)getuid());
+        if (tt_private_dir(cand.c_str()))
+            dir = std::move(cand);
     }
     if (dir.empty()) {
-        char t[PATH_MAX];
-        dir = tt_tmp_private_dir("titania", t, sizeof t) ? t : "/nonexistent/titania";
+        std::unique_ptr<char[]> t(new (std::nothrow) char[PATH_MAX]);
+        dir = (t && tt_tmp_private_dir("titania", t.get(), PATH_MAX)) ? std::string(t.get()) : "/nonexistent/titania";
     }
     return dir;
 }
@@ -371,7 +393,7 @@ void session_alive_init_locked()
     if (g_session_alive_fd >= 0 && g_session_alive_prefix == ph) return;
     std::string dir = session_dir();
     std::string alive = dir + "/titania-cred-" + ph + ".alive";
-    int fd = open(alive.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+    int fd = open_reg_rw_eintr(alive.c_str(), 0600);
     if (fd < 0) return;
     /* A child spawned by CreateProcess (TITANIA_SPAWN_FD / tt_spawn_info) inherits an active
      * prefix session even if its parent exits immediately after CreateProcess returns; never

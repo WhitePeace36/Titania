@@ -625,7 +625,7 @@ bool tt_lzms_compress(const uint8_t *in, size_t n, bool max_effort, tt::TryBuf &
     if (rc.oom || bs.oom) return false;
     size_t back = bs.units.size();
     const char *src = bs.units.data();
-    uint8_t rev[4096];
+    uint8_t rev[2048];
     while (back >= 2) {
         size_t chunk = back < sizeof rev ? back : sizeof rev;
         chunk &= ~(size_t)1;

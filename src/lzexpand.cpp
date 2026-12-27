@@ -190,9 +190,16 @@ const WCHAR *W(const std::u16string &s) { return (const WCHAR *)s.c_str(); }
 std::u16string full_path(const std::u16string &name)
 {
     typedef DWORD (WINAPI *gfp_t)(const WCHAR *, DWORD, WCHAR *, WCHAR **);
-    WCHAR b[1024];
-    DWORD n = api<gfp_t>("GetFullPathNameW")(W(name), 1024, b, nullptr);
-    return n && n < 1024 ? std::u16string((const char16_t *)b, n) : std::u16string();
+    auto gfp = api<gfp_t>("GetFullPathNameW");
+    std::u16string b;
+    for (int tries = 0; tries < 4; tries++) {
+        DWORD cap = (DWORD)b.size();
+        DWORD n = gfp(W(name), cap, cap ? (WCHAR *)b.data() : nullptr, nullptr);
+        if (!n) return std::u16string();
+        if (n < cap) { b.resize(n); return b; }
+        b.resize(n);
+    }
+    return std::u16string();
 }
 /* p for szPathName, into out; false (out untouched): no path, or one that does not fit */
 bool report(const std::u16string &p, char (&out)[128])
@@ -242,25 +249,34 @@ static int open_file(std::u16string want, OFSTRUCT_ *ofs, UINT mode)
         code = tt_get_last_error();
     } else {
         typedef DWORD (WINAPI *sp_t)(const WCHAR *, const WCHAR *, const WCHAR *, DWORD, WCHAR *, WCHAR **);
-        WCHAR found[1024];
-        DWORD n = api<sp_t>("SearchPathW")(nullptr, W(want), nullptr, 1024, found, nullptr);
+        auto sp = api<sp_t>("SearchPathW");
+        std::u16string found;
+        DWORD n = 0;
+        bool fit = false;
+        for (int tries = 0; tries < 4; tries++) {
+            DWORD cap = (DWORD)found.size();
+            n = sp(nullptr, W(want), nullptr, cap, cap ? (WCHAR *)found.data() : nullptr, nullptr);
+            if (!n) break;
+            if (n < cap) { found.resize(n); fit = true; break; }
+            found.resize(n);
+        }
         if (!n) {
             DWORD err = tt_get_last_error();
             report(full_path(want), ofs->szPathName);
             tt_set_last_error(err);
             goto fail;
         }
-        if (n >= 1024 || !report(std::u16string((const char16_t *)found, n), ofs->szPathName)) { tt_set_last_error(ERROR_FILENAME_EXCED_RANGE_); goto fail; }
+        if (!fit || !report(found, ofs->szPathName)) { tt_set_last_error(ERROR_FILENAME_EXCED_RANGE_); goto fail; }
         if (mode & OF_DELETE) {
             typedef BOOL (WINAPI *df_t)(const WCHAR *);
-            if (!api<df_t>("DeleteFileW")(found)) goto fail;
+            if (!api<df_t>("DeleteFileW")(W(found))) goto fail;
             ofs->cBytes = sizeof *ofs; ofs->fFixedDisk = 1; ofs->nErrCode = 0;
             tt_set_last_error(0);
             return 1;
         }
         static const DWORD access[] = { 0x80000000 /* GENERIC_READ */, 0x40000000 /* GENERIC_WRITE */, 0xC0000000 };
         /* (OF_EXIST: also a file that is open without sharing) */
-        h = create(found, mode & OF_EXIST ? 0 : access[(mode & 3) < 3 ? (mode & 3) : 0], share_of(mode), 3 /* OPEN_EXISTING */);
+        h = create(W(found), mode & OF_EXIST ? 0 : access[(mode & 3) < 3 ? (mode & 3) : 0], share_of(mode), 3 /* OPEN_EXISTING */);
         if (h == INVALID_HANDLE_VALUE) goto fail;
     }
     {
@@ -442,7 +458,7 @@ static WINAPI LONG tt_LZCopy(int src, int dst)
         orig_gen = ls ? ls->gen : 0;
     }
     typedef BOOL (WINAPI *wf_t)(HANDLE, const void *, DWORD, DWORD *, void *);
-    char buf[4096];
+    char buf[2048];
     uint64_t total = 0;
     LONG err = 0;
     for (;;) {

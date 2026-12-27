@@ -2551,7 +2551,7 @@ static CDECL uint8_t *tt_pcap_ether_hostton(const char *name)
     size_t nlen = 0;
     if (!name || !tt_safe_strnlen(name, 1, 256, &nlen)) return nullptr;
     std::string target(name, nlen);
-    FILE *fp = fopen("/etc/ethers", "r");
+    FILE *fp = fopen("/etc/ethers", "re");
     if (!fp) return nullptr;
     char line[512];
     uint8_t found_mac[6];
@@ -2706,7 +2706,7 @@ static CDECL int tt_pcap_oid_get_request(PcapHandle *p, uint32_t oid, void *data
         uint8_t mac[6] = { 0x02, 0x54, 0x49, 0x54, 0x41, 0x01 };
         if (!p->device.empty() && p->device.find('/') == std::string::npos) {
             std::string sysp = "/sys/class/net/" + p->device + "/address";
-            FILE *fp = fopen(sysp.c_str(), "r");
+            FILE *fp = fopen(sysp.c_str(), "re");
             if (fp) {
                 char buf[64] = {};
                 if (fgets(buf, (int)sizeof(buf), fp)) (void)parse_mac_str(buf, mac);

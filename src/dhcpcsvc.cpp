@@ -406,7 +406,7 @@ std::string read_small_file(const char *path, size_t max_bytes = 65536)
     do { fd = open(path, O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
     if (fd < 0) return {};
     std::string out;
-    char buf[4096];
+    char buf[2048];
     while (out.size() < max_bytes) {
         size_t want = std::min(sizeof buf, max_bytes - out.size());
         ssize_t n;

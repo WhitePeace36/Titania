@@ -107,7 +107,7 @@ bool tt_cab::open_chain(const std::function<bool(const std::string &, tt_cab &)>
             if (f.folder == 0xFFFE) f.folder = last_f;
     }
     const tt_cab *prev = this;
-    for (int hops = 0; hops < 64 && (prev->flags & 2 /* cfhdrNEXT_CABINET */); hops++) {
+    for (int hops = 0; hops < 0xFFFF && prev->index < 0xFFFF && (prev->flags & 2 /* cfhdrNEXT_CABINET */); hops++) {
         std::unique_ptr<tt_cab> nc(new (std::nothrow) tt_cab());
         if (!nc) { error = "out of memory"; return false; }
         if (!open_next(prev->next_cab, *nc)) {
@@ -181,18 +181,18 @@ bool tt_cab::open_chain(const std::function<bool(const std::string &, tt_cab &)>
 
 bool tt_cab::extract(const std::function<bool(size_t, const uint8_t *, size_t, bool)> &out, const std::vector<bool> &want)
 {
+    for (size_t i = 0; i < files.size(); i++) {
+        if (files[i].folder >= 0xFFFD && (want.empty() || (i < want.size() && want[i]))) {
+            error = "file " + files[i].name + " continues across cabinets (not supported)";
+            return false;
+        }
+    }
     bool ok = true;
     for (size_t fi = 0; fi < folders.size() && ok; fi++) {
         /* the files of this folder in folder order */
         std::vector<size_t> list;
         for (size_t i = 0; i < files.size(); i++) {
-            if (files[i].folder != fi) {
-                if (files[i].folder >= 0xFFFD && (want.empty() || (i < want.size() && want[i])) && fi == 0) {
-                    error = "file " + files[i].name + " continues across cabinets (not supported)";
-                    ok = false;
-                }
-                continue;
-            }
+            if (files[i].folder != fi) continue;
             if (want.empty() || (i < want.size() && want[i])) list.push_back(i);
         }
         if (list.empty()) continue;

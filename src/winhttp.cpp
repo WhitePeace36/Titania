@@ -2956,7 +2956,7 @@ static bool pac_unescape_str(const std::string &s, size_t &i, std::string &out)
     i++;
     return true;
 }
-static bool eval_pac_script(const std::string &script, std::string v_url, std::string v_host, std::string &out)
+static bool eval_pac_script(std::string_view script, std::string v_url, std::string v_host, std::string &out)
 {
     auto tb_to_str = [](const tt::TryBuf &tb, std::string &dst) -> bool {
         if (tb.size() > (size_t)INT_MAX) return false;
@@ -2979,7 +2979,7 @@ static bool eval_pac_script(const std::string &script, std::string v_url, std::s
         else if (c == '}' && --depth == 0) { close = i; break; }
     }
     if (close == std::string::npos) return false;
-    std::string body = script.substr(open + 1, close - open - 1);
+    std::string_view body = script.substr(open + 1, close - open - 1);
     auto trim = [](std::string s) {
         size_t a = 0, b = s.size();
         while (a < b && (unsigned char)s[a] <= ' ') a++;
@@ -2997,7 +2997,7 @@ static bool eval_pac_script(const std::string &script, std::string v_url, std::s
                 char q = c; end++;
                 while (end < body.size() && body[end] != q) { if (body[end] == '\\' && end + 1 < body.size()) end++; end++; }
                 if (end < body.size()) end++;
-                raw_st.append(body, start, end - start);
+                raw_st.append(body.data() + start, end - start);
                 continue;
             }
             if (c == '/' && end + 1 < body.size() && body[end + 1] == '/') {
@@ -3026,7 +3026,7 @@ static bool eval_pac_script(const std::string &script, std::string v_url, std::s
                     }
                 }
                 if (end < body.size()) end++;
-                raw_st.append(body, start, end - start);
+                raw_st.append(body.data() + start, end - start);
                 continue;
             }
             raw_st.push_back(c);
@@ -3196,7 +3196,7 @@ static bool read_guest_wstr_u8(const WCHAR *w, std::string &out)
     return true;
 }
 
-static bool fetch_pac_url(const std::string &u, std::string &body_out)
+static bool fetch_pac_url(const std::string &u, tt::TryBuf &body_out)
 {
     tt_url_parts p;
     if (!tt_url_split(u.c_str(), u.size(), p) || !p.authority || p.host[1] == p.host[0]) return false;
@@ -3235,17 +3235,17 @@ static bool fetch_pac_url(const std::string &u, std::string &body_out)
         if (tt_WinHttpQueryHeaders(req, 0x20000013u /* STATUS_CODE | NUMBER */, nullptr, &status, &slen, nullptr))
             ok = (status >= 200 && status < 300);
     }
-    body_out.clear();
+    tt::TryBuf tmp;
     if (ok) {
-        char chunk[4096];
+        char chunk[2048];
         for (;;) {
             DWORD got = 0;
             if (!tt_WinHttpReadData(req, chunk, sizeof chunk, &got)) { ok = false; break; }
             if (got == 0) break;
-            if (body_out.size() + got > 1024u * 1024u) { ok = false; break; }
-            body_out.append(chunk, got);
+            if (!tmp.append(chunk, got)) { ok = false; break; }
         }
     }
+    if (ok) body_out.swap(tmp);
     tt_WinHttpCloseHandle(req);
     tt_WinHttpCloseHandle(con);
     tt_WinHttpCloseHandle(ses);
@@ -3302,7 +3302,7 @@ static WINAPI BOOL tt_WinHttpGetProxyForUrl(void *h, const WCHAR *url, void *opt
     }
 
     if (o->dwFlags & F_CONFIG_URL) {
-        std::string pac_body;
+        tt::TryBuf pac_body;
         if (!fetch_pac_url(pac_u, pac_body)) {
             tt_set_last_error(12167 /* ERROR_WINHTTP_UNABLE_TO_DOWNLOAD_SCRIPT */);
             return FALSE;
@@ -3318,7 +3318,8 @@ static WINAPI BOOL tt_WinHttpGetProxyForUrl(void *h, const WCHAR *url, void *opt
                 norm_url[i] = (char)tolower((unsigned char)norm_url[i]);
         }
         std::string pac_res;
-        if (!eval_pac_script(pac_body, norm_url, host, pac_res)) {
+        std::string_view pac_sv = pac_body.size() ? std::string_view(pac_body.data(), pac_body.size()) : std::string_view();
+        if (!eval_pac_script(pac_sv, norm_url, host, pac_res)) {
             tt_set_last_error(12166 /* ERROR_WINHTTP_BAD_AUTO_PROXY_SCRIPT */);
             return FALSE;
         }

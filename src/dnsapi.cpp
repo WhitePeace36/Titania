@@ -3216,6 +3216,24 @@ int open_mdns_sock6()
     return fd;
 }
 
+ssize_t sendto_eintr(int fd, const void *buf, size_t len, int flags, const sockaddr *dst, socklen_t dlen)
+{
+    ssize_t r;
+    do { r = sendto(fd, buf, len, flags, dst, dlen); } while (r < 0 && errno == EINTR);
+    return r;
+}
+
+ssize_t recvfrom_eintr(int fd, void *buf, size_t len, int flags, sockaddr *src, socklen_t *slen)
+{
+    ssize_t r;
+    socklen_t cap = slen ? *slen : 0;
+    do {
+        if (slen) *slen = cap;
+        r = recvfrom(fd, buf, len, flags, src, slen);
+    } while (r < 0 && errno == EINTR);
+    return r;
+}
+
 void mdns_send_multicast(const std::vector<BYTE> &pkt)
 {
     if (pkt.empty()) return;
@@ -3232,14 +3250,14 @@ void mdns_send_multicast(const std::vector<BYTE> &pkt)
             dst.sin_port = htons(5353);
             inet_pton(AF_INET, "224.0.0.251", &dst.sin_addr);
         }
-        (void)sendto(s4, pkt.data(), pkt.size(), MSG_DONTWAIT, (const sockaddr *)&dst, sizeof dst);
+        (void)sendto_eintr(s4, pkt.data(), pkt.size(), MSG_DONTWAIT, (const sockaddr *)&dst, sizeof dst);
     }
     if (!test_port && s6 >= 0) {
         sockaddr_in6 dst = {};
         dst.sin6_family = AF_INET6;
         dst.sin6_port = htons(5353);
         inet_pton(AF_INET6, "ff02::fb", &dst.sin6_addr);
-        (void)sendto(s6, pkt.data(), pkt.size(), MSG_DONTWAIT, (const sockaddr *)&dst, sizeof dst);
+        (void)sendto_eintr(s6, pkt.data(), pkt.size(), MSG_DONTWAIT, (const sockaddr *)&dst, sizeof dst);
     }
 }
 
@@ -3317,7 +3335,7 @@ bool mdns_resolve_local_name(const char *name, bool want_v4, bool want_v6, bool 
         if (q.size() >= 12) {
             /* Request unicast response (QU bit) so ephemeral-port reply arrives directly on fd. */
             q[q.size() - 2] |= 0x80u;
-            if (sendto(fd, q.data(), q.size(), MSG_DONTWAIT, (const sockaddr *)&dst, sizeof dst) > 0)
+            if (sendto_eintr(fd, q.data(), q.size(), MSG_DONTWAIT, (const sockaddr *)&dst, sizeof dst) > 0)
                 sent = true;
         }
     };
@@ -3342,7 +3360,7 @@ bool mdns_resolve_local_name(const char *name, bool want_v4, bool want_v6, bool 
         int pr = tt_poll_eintr(&pfd, 1, (int)rem);
         if (pr <= 0 || !(pfd.revents & POLLIN)) break;
         for (int iter = 0; iter < 16; iter++) {
-            ssize_t n = recvfrom(fd, buf.get(), kMdnsRxBuf, MSG_DONTWAIT, nullptr, nullptr);
+            ssize_t n = recvfrom_eintr(fd, buf.get(), kMdnsRxBuf, MSG_DONTWAIT, nullptr, nullptr);
             if (n <= 0) break;
             parsed_mdns_pkt pkt;
             if (!parse_mdns_packet(buf.get(), (size_t)n, pkt) || !pkt.is_response) continue;
@@ -3811,7 +3829,7 @@ void mdns_handle_incoming(const BYTE *buf, size_t len, const sockaddr_storage &f
         for (const mdns_reply &r : replies) {
             sd_record_sent_resp(r.pkt);
             if (r.unicast && recv_sock >= 0 && from_len > 0)
-                (void)sendto(recv_sock, r.pkt.data(), r.pkt.size(), MSG_DONTWAIT, (const sockaddr *)&from, from_len);
+                (void)sendto_eintr(recv_sock, r.pkt.data(), r.pkt.size(), MSG_DONTWAIT, (const sockaddr *)&from, from_len);
             else
                 mdns_send_multicast(r.pkt);
         }
@@ -3979,7 +3997,7 @@ void drain_stale_udp(int fd)
     if (fd < 0) return;
     BYTE discard[64];
     for (int i = 0; i < 256; i++) {
-        if (recvfrom(fd, discard, sizeof discard, MSG_DONTWAIT, nullptr, nullptr) <= 0) break;
+        if (recvfrom_eintr(fd, discard, sizeof discard, MSG_DONTWAIT, nullptr, nullptr) <= 0) break;
     }
 }
 
@@ -4076,7 +4094,7 @@ WINAPI DWORD mdns_pump_thread(void *)
             for (int iter = 0; iter < 64; iter++) {
                 sockaddr_storage from = {};
                 socklen_t flen = sizeof from;
-                ssize_t n = recvfrom(pfds[k].fd, buf, kMdnsPumpBuf, MSG_DONTWAIT, (sockaddr *)&from, &flen);
+                ssize_t n = recvfrom_eintr(pfds[k].fd, buf, kMdnsPumpBuf, MSG_DONTWAIT, (sockaddr *)&from, &flen);
                 if (n <= 0) break;
                 mdns_handle_incoming(buf, (size_t)n, from, flen, pfds[k].fd);
             }

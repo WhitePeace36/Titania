@@ -1464,6 +1464,11 @@ DWORD write_empty_evtx_file(const std::u16string &win_path)
     if (u8.empty()) return ERROR_INVALID_PARAMETER;
     char *up = tt_win_to_unix(u8.c_str());
     if (!up) return ERROR_PATH_NOT_FOUND;
+    std::unique_ptr<uint8_t[]> hdr(new (std::nothrow) uint8_t[4096]);
+    if (!hdr) {
+        free(up);
+        return ERROR_NOT_ENOUGH_MEMORY;
+    }
     int fd = open_eintr(up, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) {
         int e = errno;
@@ -1472,9 +1477,8 @@ DWORD write_empty_evtx_file(const std::u16string &win_path)
         if (e == ENOENT || e == ENOTDIR) return ERROR_PATH_NOT_FOUND;
         return ERROR_ACCESS_DENIED;
     }
-    uint8_t hdr[4096];
-    build_empty_evtx_header(hdr);
-    bool ok = pwrite_all(fd, hdr, sizeof(hdr), 0);
+    build_empty_evtx_header(hdr.get());
+    bool ok = pwrite_all(fd, hdr.get(), 4096, 0);
     ::close(fd);
     if (!ok) {
         ::unlink(up);
