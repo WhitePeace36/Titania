@@ -950,14 +950,14 @@ static void test_wine_contracts(void)
     GdipDeleteRegion(rg);
     GdipDeleteRegion(big);
 
-    /* world bounds: fewer than 2 points have none; a 2-point line widens by half the pen */
+    /* world bounds: fewer than 2 points have none; Win11 26100 expands a 2-point line by pen width w per side */
     GpRectF b;
     GpPen *pen = NULL;
     GdipCreatePen1(0xff000000, 4, UnitPixel, &pen);
     GdipResetPath(path);
     GdipAddPathLine(path, 0, 0, 10, 0);
     EXPECT(GdipGetPathWorldBounds(path, &b, NULL, pen), Ok);
-    CHECK(fabsf(b.Y + 2) < 0.01f && fabsf(b.Height - 4) < 0.01f);
+    CHECK(fabsf(b.Y + 4) < 0.01f && fabsf(b.Height - 8) < 0.01f);
     GdipDeletePath(path);
 
     GpBitmap *bmp = NULL;

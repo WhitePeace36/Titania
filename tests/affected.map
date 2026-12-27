@@ -16828,3 +16828,9 @@ src/listview.cpp                     ^test_s122_u32_comctl_1440\b
 src/progress.cpp                     ^test_s122_u32_comctl_1440\b
 src/trackbar.cpp                     ^test_s122_u32_comctl_1440\b
 tests/test_s122_u32_comctl_1440.c    ^test_s122_u32_comctl_1440\b
+# test_s122_gdip_wic_1440: Sweep-122 Wave D (S122-OPEN-10/23/24/25/26)
+src/gdiplus.cpp                      ^test_s122_gdip_wic_1440\b
+src/gdiplus_draw.cpp                 ^test_s122_gdip_wic_1440\b
+src/gdiplus_path.cpp                 ^test_s122_gdip_wic_1440\b
+src/wic.cpp                          ^test_s122_gdip_wic_1440\b
+tests/test_s122_gdip_wic_1440.c      ^test_s122_gdip_wic_1440\b

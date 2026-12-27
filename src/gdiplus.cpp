@@ -1020,7 +1020,6 @@ static bool probe_user_scan0(const void *scan0, INT stride, UINT width, UINT hei
     if (!scan0 || !stride) return false;
     uint64_t row_bytes = wic_row_bytes(bpp, width);
     uint64_t abs_stride = stride < 0 ? (uint64_t)(-(int64_t)stride) : (uint64_t)stride;
-    if (abs_stride < row_bytes) return false;
     uint64_t span_rows = height ? (uint64_t)(height - 1) : 0;
     if (span_rows && abs_stride > (UINT64_MAX - row_bytes) / span_rows) return false;
     uint64_t off_span = span_rows * abs_stride;
@@ -1057,10 +1056,12 @@ static WINAPI GpStatus tt_GdipBitmapLockBits(GpBitmap *b, const GpRect *rc, UINT
                               (mode & ImageLockModeRead) != 0, (mode & ImageLockModeWrite) != 0))
             return InvalidParameter;
     }
+    if (__atomic_load_n(&b->busy, __ATOMIC_ACQUIRE)) return WrongState;
     int unlocked = 0;
-    if (__atomic_load_n(&b->busy, __ATOMIC_ACQUIRE) || !__atomic_compare_exchange_n(&b->locked, &unlocked, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return WrongState;
+    if (!__atomic_compare_exchange_n(&b->locked, &unlocked, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+        return (unlocked == 2 && !(mode & ImageLockModeWrite)) ? Win32Error : WrongState;
     GpStatus st = lock_bits(b, r, mode, fmt, pf, d, user_scan0, user_stride);
-    __atomic_store_n(&b->locked, st == Ok ? 2 : 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&b->locked, st == Ok ? ((mode & ImageLockModeWrite) ? 3 : 2) : 0, __ATOMIC_RELEASE);
     return st;
 }
 /* LockBits with b->locked held at 1 */
@@ -1110,8 +1111,13 @@ static GpStatus lock_bits(GpBitmap *b, const GpRect &r, UINT mode, PixelFormat f
 static WINAPI GpStatus tt_GdipBitmapUnlockBits(GpBitmap *b, GpBitmapData *d)
 {
     if (!b || !d) return InvalidParameter;
-    int was = 2;
-    if (!__atomic_compare_exchange_n(&b->locked, &was, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return WrongState;
+    int was = __atomic_load_n(&b->locked, __ATOMIC_RELAXED);
+    while (was == 2 || was == 3) {
+        if (__atomic_compare_exchange_n(&b->locked, &was, 1, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+            goto got_unlock;
+    }
+    return Win32Error;
+got_unlock:
     GpStatus st = Ok;
     BYTE *src = b->lock_tmp ? b->lock_tmp : (BYTE *)b->lock_user;
     const GpRect &rc = b->lock_rc;

@@ -898,7 +898,7 @@ static WINAPI GpStatus tt_GdipGetPathWorldBounds(GpPath *p, GpRectF *r, const Gp
             REAL disc = s2 * s2 - 4.0f * det * det;
             w *= sqrtf(0.5f * (s2 + (disc > 0.0f ? sqrtf(disc) : 0.0f)));
         }
-        REAL hw = w / 2;
+        REAL hw = w;
         if (p->pts.size() > 2) hw = std::max(hw, w * pen->miter_limit / 2);
         if (pen->end_cap & 0x10 /* LineCapNoAnchor and the other anchors */)
             hw = std::max(hw, 2.0f * w + 4.0f);

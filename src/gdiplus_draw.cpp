@@ -1922,7 +1922,7 @@ static WINAPI GpStatus tt_GdipCreatePen1(ARGB c, REAL w, INT unit, GpPen **out)
     *out = nullptr;
     GpPen *p = new (std::nothrow) GpPen();
     if (!p) return OutOfMemory;
-    p->width = w; p->unit = unit; p->brush.color = c;
+    p->width = w < 0.0f ? 1.0f : w; p->unit = unit; p->brush.color = c;
     gp_obj_reg(p, GP_KIND_PEN);
     *out = p;
     return Ok;
@@ -1934,7 +1934,7 @@ static WINAPI GpStatus tt_GdipCreatePen2(GpBrush *b, REAL w, INT unit, GpPen **o
     *out = nullptr;
     GpPen *p = new (std::nothrow) GpPen();
     if (!p) return OutOfMemory;
-    p->width = w; p->unit = unit; p->brush = *b;
+    p->width = w < 0.0f ? 1.0f : w; p->unit = unit; p->brush = *b;
     gp_obj_reg(p, GP_KIND_PEN);
     *out = p;
     return Ok;
@@ -3225,7 +3225,7 @@ static WINAPI GpStatus tt_GdipMeasureString(GpGraphics *g, const WCHAR *s, INT n
         if (!tt_safe_wcsnlen(s, (size_t)INT_MAX, &slen)) return InvalidParameter;
         n = (INT)slen;
     }
-    if (n < 0) return InvalidParameter;
+    if (n < 0) return OutOfMemory;
     if (n && !tt_probe_read_array(s, (size_t)n, sizeof(WCHAR))) return InvalidParameter;
     GpRectF out_b{};
     INT out_fit = 0, out_lines = 0;
@@ -3268,7 +3268,7 @@ static WINAPI GpStatus tt_GdipMeasureString(GpGraphics *g, const WCHAR *s, INT n
                 INT align = fmt ? fmt->align : 0;
                 tl.x = lx + (align == 1 ? (lw - tl.w) / 2 : align == 2 ? lw - tl.w : 0);
             }
-        } else { tl.x = lx; tl.y = ly; }
+        }
         f.SelectObject(dc, oldf);
         if (hf) f.DeleteObject(hf);
         f.DeleteDC(dc);

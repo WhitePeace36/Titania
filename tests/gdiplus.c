@@ -448,7 +448,7 @@ static void test_lockbits(void)
     ARGB c;
     EXPECT(GdipBitmapGetPixel(b, 0, 0, &c), WrongState);
     EXPECT(GdipBitmapUnlockBits(b, &bd), Ok);
-    EXPECT(GdipBitmapUnlockBits(b, &bd), WrongState);
+    EXPECT(GdipBitmapUnlockBits(b, &bd), Win32Error);
     CHECK(pixel(b, 2, 1) == 0xff0000ff);
     /* converted: 24 bpp drops alpha, PARGB premultiplies, 565 packs */
     EXPECT(GdipBitmapLockBits(b, NULL, ImageLockModeRead, PixelFormat24bppRGB, &bd), Ok);
@@ -1670,17 +1670,29 @@ static void test_graphics_busy(void)
     GdipDisposeImage((GpImage *)b);
 }
 
-/* LockBits with the caller's buffer: a stride smaller than a row would overlap rows and run past the buffer */
+/* LockBits with the caller's buffer: Win11 26100 accepts nonzero |stride| < row_bytes when the span is accessible,
+ * while stride == 0 and unmapped spans fail with InvalidParameter */
 static void test_lock_user_stride(void)
 {
     GpBitmap *b = new_bitmap(4, 2, PixelFormat32bppARGB);
     if (!b) return;
     BitmapData bd;
     BYTE user[64];
+    bd.Scan0 = user; bd.Stride = 0;
+    EXPECT(GdipBitmapLockBits(b, NULL, ImageLockModeRead | ImageLockModeUserInputBuf, PixelFormat32bppARGB, &bd), InvalidParameter);
+    BYTE *guard = (BYTE *)VirtualAlloc(NULL, 0x2000, MEM_RESERVE, PAGE_NOACCESS);
+    if (guard) {
+        VirtualAlloc(guard, 0x1000, MEM_COMMIT, PAGE_READWRITE);
+        bd.Scan0 = guard + 0x1000 - 16; bd.Stride = 12; /* span 12+16=28 crosses into PAGE_NOACCESS */
+        EXPECT(GdipBitmapLockBits(b, NULL, ImageLockModeRead | ImageLockModeUserInputBuf, PixelFormat32bppARGB, &bd), InvalidParameter);
+        VirtualFree(guard, 0, MEM_RELEASE);
+    }
     const INT strides[] = { 12, -12, 4, 1 };
     for (size_t i = 0; i < sizeof strides / sizeof *strides; i++) {
-        bd.Scan0 = user; bd.Stride = strides[i];
-        EXPECT(GdipBitmapLockBits(b, NULL, ImageLockModeRead | ImageLockModeUserInputBuf, PixelFormat32bppARGB, &bd), InvalidParameter);
+        bd.Scan0 = strides[i] < 0 ? user + (-strides[i]) : user;
+        bd.Stride = strides[i];
+        EXPECT(GdipBitmapLockBits(b, NULL, ImageLockModeRead | ImageLockModeUserInputBuf, PixelFormat32bppARGB, &bd), Ok);
+        EXPECT(GdipBitmapUnlockBits(b, &bd), Ok);
     }
     /* exactly a row, either direction: fine; 24 bpp rows of 12 bytes take 12 */
     bd.Scan0 = user; bd.Stride = 16;

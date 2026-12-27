@@ -664,7 +664,7 @@ static void test_transforms(void)
     b = bitmap_of(3, 2, &GUID_WICPixelFormat32bppBGRA, 12, q);
     IWICBitmapFlipRotator *f;
     IWICImagingFactory_CreateBitmapFlipRotator(fac, &f);
-    CHECKHR(IWICBitmapFlipRotator_GetSize(f, &w, &h), WINCODEC_ERR_WRONGSTATE);
+    CHECKHR(IWICBitmapFlipRotator_GetSize(f, &w, &h), WINCODEC_ERR_NOTINITIALIZED);
     CHECKHR(IWICBitmapFlipRotator_Initialize(f, (IWICBitmapSource *)b, WICBitmapTransformRotate90), S_OK);
     IWICBitmapFlipRotator_GetSize(f, &w, &h); CHECK(w == 2 && h == 3);
     CHECKHR(IWICBitmapFlipRotator_CopyPixels(f, NULL, 8, 24, (BYTE *)out), S_OK);
