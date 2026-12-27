@@ -901,12 +901,12 @@ int main(int argc, char **argv)
         CHECK(!ShowCaret(top));
         CHECK(CreateCaret(top, NULL, 2, 14));
         CHECK(!HideCaret((HWND)(ULONG_PTR)0x12340));                                         /* another window */
-        CHECK(ShowCaret(top) && !ShowCaret(top));                                            /* created hidden: one show allowed */
+        CHECK(ShowCaret(top) && ShowCaret(top));                                             /* Win11 26100: showing visible caret is a TRUE no-op */
         CHECK(HideCaret(top) && ShowCaret(NULL));
         CHECK(SetCaretPos(7, 9) && GetCaretPos(&pt) && pt.x == 7 && pt.y == 9);
         CHECK(!GetCaretPos(NULL));
         CHECK(DestroyCaret());
-        CHECK(!SetCaretBlinkTime(0) && SetCaretBlinkTime(400) && GetCaretBlinkTime() == 400);
+        CHECK(SetCaretBlinkTime(0) && GetCaretBlinkTime() == 0 && SetCaretBlinkTime(400) && GetCaretBlinkTime() == 400);
         SetCaretBlinkTime(530);
     }
     DestroyWindow(top);

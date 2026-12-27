@@ -1482,11 +1482,11 @@ void apply_item(listview *v, lv_item &it, const LVITEMW_ *li, bool ansi)
 int insert_item(listview *v, const LVITEMW_ *li_in, bool ansi)
 {
     LVITEMW_ snap{};
-    if (!lv_read_item(li_in, v->v6, &snap) || snap.iSubItem) return -1;
+    if (!lv_read_item(li_in, v->v6, &snap) || snap.iSubItem || snap.iItem < 0) return -1;
     const LVITEMW_ *li = &snap;
     if (owner_data(v)) {
         int n = v->od_count;
-        int at = li->iItem < 0 ? n : (li->iItem > n ? n : li->iItem);
+        int at = li->iItem > n ? n : li->iItem;
         UINT ist = (v->ex & LVS_EX_CHECKBOXES) ? 0x1000u : 0u;
         if (n == 0 || v->od_state.empty()) {
             v->od_state.clear();
@@ -1538,7 +1538,7 @@ int insert_item(listview *v, const LVITEMW_ *li_in, bool ansi)
         if (non_sel & LVIS_STATEIMAGEMASK) it.state = (it.state & ~LVIS_STATEIMAGEMASK) | non_sel;
         else it.state |= non_sel;
     }
-    int n = (int)v->items.size(), at = li->iItem < 0 ? n : li->iItem > n ? n : li->iItem;
+    int n = (int)v->items.size(), at = li->iItem > n ? n : li->iItem;
     DWORD s = lv_style(v);
     if ((s & (LVS_SORTASCENDING | LVS_SORTDESCENDING)) && !it.cb) {   /* sorted lists place by text */
         bool desc = s & LVS_SORTDESCENDING;
@@ -2499,7 +2499,9 @@ int set_view(listview *v, int nv)
 typedef int (WINAPI *compare_t)(LPARAM, LPARAM, LPARAM);
 bool sort_items(listview *v, compare_t cmp, LPARAM data, bool by_index)
 {
-    if (!cmp || !tt_code_callable((const void *)cmp) || owner_data(v)) return false;
+    if (owner_data(v)) return false;
+    if (!cmp) return true;
+    if (!tt_code_callable((const void *)cmp)) return false;
     std::vector<int> idx(v->items.size());
     for (size_t k = 0; k < idx.size(); k++) idx[k] = (int)k;
     /* the items stay where they are while the callback runs: LVM_SORTITEMSEX passes their indices */

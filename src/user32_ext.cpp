@@ -178,12 +178,12 @@ static WINAPI HANDLE tt_CreateAcceleratorTableW(const ACCEL_ *a, int n)
 static WINAPI BOOL tt_DestroyAcceleratorTable(HANDLE h)
 {
     uintptr_t raw = (uintptr_t)h;
-    if (!raw || raw > 0x7FFFFFFFu) return FALSE;
+    if (!raw || raw > 0x7FFFFFFFu) { tt_set_last_error(1403 /* ERROR_INVALID_ACCEL_HANDLE */); return FALSE; }
     uint32_t v = (uint32_t)raw;
-    if ((v & 0x00F00003u) != ACCEL_HANDLE_TAG) return FALSE;
+    if ((v & 0x00F00003u) != ACCEL_HANDLE_TAG) { tt_set_last_error(1403 /* ERROR_INVALID_ACCEL_HANDLE */); return FALSE; }
     size_t idx = (v >> 2) & 0xFFFFu;
     tt::ScopedLock l(accel_lock);
-    if (idx >= accel_slots.size() || !accel_slots[idx].a || accel_slots[idx].handle != h) return FALSE;
+    if (idx >= accel_slots.size() || !accel_slots[idx].a || accel_slots[idx].handle != h) { tt_set_last_error(1403 /* ERROR_INVALID_ACCEL_HANDLE */); return FALSE; }
     delete accel_slots[idx].a;
     accel_slots[idx].a = nullptr;
     accel_slots[idx].handle = nullptr;
@@ -789,7 +789,7 @@ static WINAPI int tt_SetWindowRgn(HWND h, HANDLE rgn, BOOL redraw)
         r = (pixman_region32_t *)malloc(sizeof *r);
         if (!r) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
         pixman_region32_init(r);
-        if (!tt_gdi_region_get(rgn, r)) { pixman_region32_fini(r); free(r); tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+        if (!tt_gdi_region_get(rgn, r)) { pixman_region32_fini(r); free(r); return 0; }
         ((BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("gdi32", "DeleteObject"))(rgn);
     }
     pthread_mutex_lock(&tt_wrgn_lock);   /* another thread's hit test may be reading the old one */

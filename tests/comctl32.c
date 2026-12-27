@@ -272,7 +272,7 @@ static void test_listview_report(void)
     CHECK(ListView_SortItemsEx(lv, by_text_desc, 0));
     CHECK(!wcscmp(text_of(lv, 0, 0), L"gamma") && !wcscmp(text_of(lv, 1, 0), L"beta") && !wcscmp(text_of(lv, 2, 0), L"alpha"));
     CHECK(ListView_SortItems(lv, by_param, 0) && !wcscmp(text_of(lv, 0, 0), L"alpha"));
-    CHECK(!ListView_SortItems(lv, NULL, 0));
+    CHECK(ListView_SortItems(lv, NULL, 0) && !wcscmp(text_of(lv, 0, 0), L"alpha"));   /* Win11 26100: NULL comparator -> TRUE no-op */
 
     /* geometry and hit-testing */
     RECT hr; GetWindowRect(hdr, &hr);
@@ -1364,7 +1364,7 @@ static void test_trackbar(void)
     CHECK(SendMessageW(tb, TBM_GETTIC, 0, 0) == 2 && SendMessageW(tb, TBM_GETTIC, 3, 0) == 8);
     CHECK(SendMessageW(tb, TBM_GETTIC, 4, 0) == -1);   /* failure: no such tic */
     CHECK(SendMessageW(tb, TBM_SETTIC, 0, 5) && !SendMessageW(tb, TBM_SETTIC, 0, 11));   /* outside the range: refused */
-    CHECK(SendMessageW(tb, TBM_GETTIC, 2, 0) == 5);   /* sorted */
+    CHECK(SendMessageW(tb, TBM_GETTIC, 4, 0) == 5);   /* Win11 26100: insertion order */
     DWORD *tics = (DWORD *)SendMessageW(tb, TBM_GETPTICS, 0, 0);
     CHECK(tics != NULL);
     int p2 = (int)SendMessageW(tb, TBM_GETTICPOS, 0, 0), p8 = (int)SendMessageW(tb, TBM_GETTICPOS, 4, 0);

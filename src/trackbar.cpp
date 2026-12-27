@@ -361,7 +361,6 @@ LRESULT WINAPI trackbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0400 + 2: return t->hi;      /* TBM_GETRANGEMAX */
     case 0x0400 + 3: {   /* TBM_GETTIC */
         if ((int)wp < 0 || (size_t)wp >= t->tics.size()) return -1;
-        std::sort(t->tics.begin(), t->tics.end(), [](DWORD a, DWORD b) { return (LONG)a < (LONG)b; });
         return (LONG)t->tics[wp];
     }
     case 0x0400 + 4: {   /* TBM_SETTIC */
@@ -432,7 +431,6 @@ LRESULT WINAPI trackbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0400 + 14: return t->tics.empty() ? 0 : (LRESULT)t->tics.data();   /* TBM_GETPTICS */
     case 0x0400 + 15: {   /* TBM_GETTICPOS: client coordinate of a tic */
         if ((int)wp < 0 || (size_t)wp >= t->tics.size()) return -1;
-        std::sort(t->tics.begin(), t->tics.end(), [](DWORD a, DWORD b) { return (LONG)a < (LONG)b; });
         return tic_place(t, (LONG)t->tics[wp]);
     }
     case 0x0400 + 16: return (tb_style(t) & TBS_NOTICKS) ? 0 : (LRESULT)t->tics.size() + 2;   /* TBM_GETNUMTICS: with both ends */

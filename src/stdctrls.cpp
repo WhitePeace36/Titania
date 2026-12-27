@@ -2521,14 +2521,13 @@ static WINAPI BOOL tt_HideCaret(HWND h)
 }
 static WINAPI BOOL tt_ShowCaret(HWND h)
 {
-    if (!caret.hwnd || (h && h != caret.hwnd) || !caret.hidden) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
-    caret.hidden--;
-    tt_imm_caret_changed();
+    if (!caret.hwnd || (h && h != caret.hwnd)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    if (caret.hidden) { caret.hidden--; tt_imm_caret_changed(); }
     return TRUE;
 }
 static WINAPI UINT tt_GetCaretBlinkTime(void) { return blink_ms; }
-/* 0 is refused (Windows: ERROR_INVALID_PARAMETER); -1 (INFINITE) means no blinking */
-static WINAPI BOOL tt_SetCaretBlinkTime(UINT ms) { if (!ms) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } blink_ms = ms; return TRUE; }
+/* Win11 26100 accepts 0 (leaving LastError untouched); -1 (INFINITE) means no blinking */
+static WINAPI BOOL tt_SetCaretBlinkTime(UINT ms) { blink_ms = ms; return TRUE; }
 
 /* what a program reads as these classes' procedure: thunks in user32's image (include/titania.h) */
 TT_IMAGE_PROCS("user32", wndproc_stdctrls, (void *)button_proc, (void *)static_proc, (void *)edit_proc)

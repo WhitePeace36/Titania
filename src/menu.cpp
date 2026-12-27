@@ -727,8 +727,7 @@ static WINAPI BOOL tt_ModifyMenuW(HMENU h, UINT pos, UINT flags, UINT_PTR id, LP
     std::u16string tbuf; const WCHAR *tptr = nullptr;
     if (!copy_flags_text(flags, text, &tbuf, &tptr)) return FALSE;
     HMENU old = nullptr, new_sub = nullptr;
-    menu *old_ref = nullptr;
-    bool clear_sub = false;
+    bool replace_sub = false;
     {
         tt::ScopedLock l(menu_lock);
         menu *o; int k;
@@ -738,19 +737,13 @@ static WINAPI BOOL tt_ModifyMenuW(HMENU h, UINT pos, UINT flags, UINT_PTR id, LP
         }
         MII mi;
         if (!flags_info(flags, id, tptr, &mi)) return FALSE;
+        replace_sub = (mi.fMask & MIIM_SUBMENU_) != 0;
         new_sub = mi.hSubMenu;
         item &i = o->items[k];
         old = i.sub;
-        old_ref = i.sub_ref;
-        clear_sub = !(mi.fMask & MIIM_SUBMENU_);
-        if (clear_sub) { i.sub = nullptr; i.sub_ref = nullptr; }
-        if (!set_info_host(o, &i, &mi)) {
-            if (clear_sub) { i.sub = old; i.sub_ref = old_ref; }
-            return FALSE;
-        }
+        if (!set_info_host(o, &i, &mi)) return FALSE;
     }
-    if (old && old != new_sub) tt_DestroyMenu(old);   /* MSDN: the replaced submenu is destroyed */
-    if (clear_sub && old_ref) menu_release_pin(old_ref);
+    if (replace_sub && old && old != new_sub) tt_DestroyMenu(old);   /* Win11: only MF_POPUP replaces & destroys old submenu */
     return TRUE;
 }
 /* What Windows answers (Wine user32:menu test_menu_iteminfo, win32u get_menu_item_info): MIIM_TYPE excludes the

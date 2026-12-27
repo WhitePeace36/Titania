@@ -2019,11 +2019,8 @@ static HANDLE load_bitmap(HINSTANCE inst, LPCWSTR name, int cx, int cy, UINT fla
         b = data ? dib_to_bitmap(data, size, dib_section) : NULL;
     }
     if (b && (cx > 0 || cy > 0 || (flags & 0x1 /* LR_MONOCHROME */))) {
-        HANDLE scaled = tt_CopyImage(b, 0, cx, cy, (flags & (0x2000u | 0x1u)) | 0x8u /* LR_COPYDELETEORG */);
-        if (!scaled) {
-            ((BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("gdi32", "DeleteObject"))(b);
-            return NULL;
-        }
+        HANDLE scaled = tt_CopyImage(b, 0, cx, cy, flags & (0x2000u | 0x1u));
+        ((BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("gdi32", "DeleteObject"))(b);
         b = scaled;
     }
     return b;
@@ -2165,7 +2162,6 @@ static WINAPI HANDLE tt_CopyImage(HANDLE h, UINT type, int cx, int cy, UINT flag
     if (src) ((ddc_t)tt_builtin_lookup("gdi32", "DeleteDC"))(src);
     if (dst) ((ddc_t)tt_builtin_lookup("gdi32", "DeleteDC"))(dst);
     ((reldc_t)tt_builtin_lookup("user32", "ReleaseDC"))(NULL, screen_dc);
-    if (copy && (flags & 0x8 /* LR_COPYDELETEORG */)) ((dobj_t)tt_builtin_lookup("gdi32", "DeleteObject"))(h);
     return copy;
 }
 /* ICONINFO { BOOL fIcon; DWORD xHotspot, yHotspot; HBITMAP hbmMask, hbmColor; }: 32 bytes on x64, 20 on x86 */

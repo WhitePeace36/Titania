@@ -30,7 +30,7 @@ struct progress : tt::ctl_base {
     UINT state = PBST_NORMAL;
 };
 
-void clamp(progress *p) { if (p->pos < p->lo) p->pos = p->lo; if (p->pos > p->hi) p->pos = p->hi; }
+void clamp(progress *p) { if (p->pos > p->hi) p->pos = p->hi; if (p->pos < p->lo) p->pos = p->lo; }
 
 int block_size(const RECT &r, bool vertical)
 {
@@ -142,18 +142,18 @@ LRESULT WINAPI progress_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0400 + 2: {   /* PBM_SETPOS */
         if (style_of(h) & PBS_MARQUEE) { advance_marquee(h, p); return 1; }
         int old = p->pos; p->pos = (int)wp; clamp(p); changed(h, p, old);
-        return (UINT)old;
+        return old;
     }
     case 0x0400 + 3: {   /* PBM_DELTAPOS */
         int old = p->pos;
         if (wp) {
             int64_t next = (int64_t)p->pos + (int)wp;
-            if (next < p->lo) next = p->lo;
             if (next > p->hi) next = p->hi;
+            if (next < p->lo) next = p->lo;
             p->pos = (int)next;
             changed(h, p, old);
         }
-        return (UINT)old;
+        return old;
     }
     case 0x0400 + 4: { int old = p->step; p->step = (int)wp; return old; }   /* PBM_SETSTEP */
     case 0x0400 + 5: {   /* PBM_STEPIT: past the end it wraps around */
@@ -166,7 +166,7 @@ LRESULT WINAPI progress_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             p->pos = (int)next;
             changed(h, p, old);
         }
-        return (UINT)old;
+        return old;
     }
     case 0x0400 + 6: return set_range(h, p, (int)wp, (int)lp);   /* PBM_SETRANGE32 */
     case 0x0400 + 7: {   /* PBM_GETRANGE: wParam TRUE asks for the low limit */

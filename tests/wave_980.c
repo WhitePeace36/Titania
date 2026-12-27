@@ -160,9 +160,16 @@ static void test_extcreateregion_bounds(void)
 /* ---- 6. DrawTextExW/A huge positive count ---- */
 static jmp_buf ro_params_jb;
 static BYTE *volatile ro_params;
+static volatile DWORD dt_read_av_code;
+static volatile int dt_expect_read_av;
 static LONG CALLBACK ro_params_veh(EXCEPTION_POINTERS *e)
 {
     const EXCEPTION_RECORD *r = e->ExceptionRecord;
+    if (dt_expect_read_av && r->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && r->ExceptionInformation[0] == 0) {
+        dt_read_av_code = r->ExceptionCode;
+        dt_expect_read_av = 0;
+        longjmp(ro_params_jb, 1);
+    }
     if (r->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || r->ExceptionInformation[0] != 1 ||
         r->ExceptionInformation[1] - (ULONG_PTR)ro_params >= sizeof(DRAWTEXTPARAMS)) return EXCEPTION_CONTINUE_SEARCH;
     ro_params = NULL;
@@ -174,8 +181,17 @@ static void test_drawtext_bounds(void)
     RECT rc = { 0, 0, 100, 100 };
     WCHAR ws[] = L"hello";
     char as[] = "hello";
-    CHECK(DrawTextExW(dc, ws, INT_MAX, &rc, DT_CALCRECT, NULL) == 0, "DrawTextExW(INT_MAX) should fail");
-    CHECK(DrawTextExA(dc, as, INT_MAX, &rc, DT_CALCRECT, NULL) == 0, "DrawTextExA(INT_MAX) should fail");
+    /* Win11 26100 (own-tests/table.tsv:wave_980.c:162-163): INT_MAX over tiny stack buf raises 0xC0000005 */
+    void *dt_veh = AddVectoredExceptionHandler(1, ro_params_veh);
+    dt_read_av_code = 0; dt_expect_read_av = 1;
+    if (!setjmp(ro_params_jb)) { DrawTextExW(dc, ws, INT_MAX, &rc, DT_CALCRECT, NULL); CHECK(0, "DrawTextExW(INT_MAX) should raise 0xC0000005"); }
+    dt_expect_read_av = 0;
+    CHECK(dt_read_av_code == EXCEPTION_ACCESS_VIOLATION, "DrawTextExW(INT_MAX) must raise 0xC0000005 (got 0x%lx)", (unsigned long)dt_read_av_code);
+    dt_read_av_code = 0; dt_expect_read_av = 1;
+    if (!setjmp(ro_params_jb)) { DrawTextExA(dc, as, INT_MAX, &rc, DT_CALCRECT, NULL); CHECK(0, "DrawTextExA(INT_MAX) should raise 0xC0000005"); }
+    dt_expect_read_av = 0;
+    CHECK(dt_read_av_code == EXCEPTION_ACCESS_VIOLATION, "DrawTextExA(INT_MAX) must raise 0xC0000005 (got 0x%lx)", (unsigned long)dt_read_av_code);
+    RemoveVectoredExceptionHandler(dt_veh);
     CHECK(DrawTextExW(dc, ws, 5, &rc, DT_CALCRECT, NULL) > 0, "valid DrawTextExW failed");
     CHECK(DrawTextExA(dc, as, 5, &rc, DT_CALCRECT, NULL) > 0, "valid DrawTextExA failed");
 
