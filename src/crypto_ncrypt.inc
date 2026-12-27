@@ -18,9 +18,14 @@
  * /dev/tpmrm0 backend); the smart card provider does not exist here and fails as without the device. */
 #include <set>
 #include <dirent.h>
+#include <poll.h>
+#include <sys/eventfd.h>
+#include <sys/inotify.h>
 #include <openssl/pkcs12.h>
 #include "util/filetime.h"
+#include "util/known_wait.h"
 #include "util/peek_len.h"
+#include "util/tpm.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 
@@ -37,7 +42,7 @@ constexpr LONG NTE_INVALID_HANDLE__ = (LONG)0x80090026, NTE_INVALID_PARAMETER__ 
                NTE_BAD_KEYSET___ = (LONG)0x80090016, NTE_NO_MORE_ITEMS__ = (LONG)0x8009002A, NTE_PERM___ = (LONG)0x80090010, NTE_FAIL__ = (LONG)0x80090020,
                NTE_BAD_SIGNATURE___ = (LONG)0x80090006, NTE_NOT_FOUND__ = (LONG)0x80090011, NTE_DEVICE_NOT_FOUND__ = (LONG)0x80090035,
                NTE_BAD_KEY_STATE___ = (LONG)0x8009000B, RPC_NULL_REF = (LONG)0x800706F4, NTE_NO_MEMORY__ = (LONG)0x8009000E,
-               NTE_BAD_TYPE__ = (LONG)0x8009000A;
+               NTE_BAD_TYPE__ = (LONG)0x8009000A, NTE_DEVICE_NOT_READY__ = (LONG)0x80090030;
 const char *const KSP = "Microsoft Software Key Storage Provider";
 const char *const PCP = "Microsoft Platform Crypto Provider";
 
@@ -157,6 +162,7 @@ const nc_alg nc_algs[] = {
     { "ECDH_P256", 4, 0x8 }, { "ECDH_P384", 4, 0x8 }, { "ECDH_P521", 4, 0x8 },
     { "ECDSA_P256", 5, 0x10 }, { "ECDSA_P384", 5, 0x10 }, { "ECDSA_P521", 5, 0x10 },
     { "ECDH", 4, 0x8 }, { "ECDSA", 5, 0x10 },
+    { "ML-KEM", 8 /* NCRYPT_KEY_ENCAPSULATION_INTERFACE */, 0x80 /* NCRYPT_KEY_ENCAPSULATION_OPERATION */ },
     { "AES", 1 /* NCRYPT_CIPHER_INTERFACE */, 0x1 /* NCRYPT_CIPHER_OPERATION */ },
     { "3DES", 1 /* NCRYPT_CIPHER_INTERFACE */, 0x1 /* NCRYPT_CIPHER_OPERATION */ },
 };
@@ -165,9 +171,14 @@ const nc_alg *nc_alg_find(const WCHAR *w)
     for (const nc_alg &a : nc_algs) if (wieq(w, a.name)) return &a;
     return nullptr;
 }
+const alg_desc *nc_cng_alg(const std::string &a)
+{
+    if (!strcasecmp(a.c_str(), "ML-KEM")) return &mlkem_alg_desc;
+    return alg_find(a);
+}
 int kind_of(const std::string &a)
 {
-    const alg_desc *d = alg_find(a);
+    const alg_desc *d = nc_cng_alg(a);
     return d ? (int)d->asym : (int)AK_NONE;
 }
 /* defaults and limits (NCRYPT_LENGTHS_PROPERTY): RSA as Windows 10's KSP reports them; DH/DSA from
@@ -179,6 +190,7 @@ nc_lengths lengths_of(int kind, int bits)
     case AK_RSA: return { 512, 16384, 8, 1024 };
     case AK_DH: return { 512, 4096, 64, 1024 };
     case AK_DSA: return { 512, 3072, 64, 1024 };
+    case AK_MLKEM: return { 512, 1024, 256, 768 };
     default: if (bits) return { (DWORD)bits, (DWORD)bits, 0, (DWORD)bits }; return { 160, 521, 0, 256 };
     }
 }
@@ -189,6 +201,7 @@ nc_lengths lengths_of(int kind, int bits)
 std::string alg_for(EVP_PKEY *pk, int kind_hint, bool generic)
 {
     if (!pk) return "";
+    if (mlkem_ps_from_pkey(pk)) return "ML-KEM";
     if (EVP_PKEY_get_base_id(pk) == EVP_PKEY_RSA) return "RSA";
     if (EVP_PKEY_get_base_id(pk) == EVP_PKEY_DSA) return "DSA";
     if (EVP_PKEY_get_base_id(pk) == EVP_PKEY_DH || EVP_PKEY_get_base_id(pk) == EVP_PKEY_DHX) return "DH";
@@ -210,13 +223,20 @@ cng_akey *akey_of(EVP_PKEY *pk, const std::string &alg)
     a->pk = pk; a->finalized = true;
     a->alg = alg;
     a->kind = kind_of(alg);
-    a->generic = (a->kind == AK_ECDH || a->kind == AK_ECDSA) && !alg_find(alg)->curve;
-    if (a->kind == AK_ECDH || a->kind == AK_ECDSA) {
+    const alg_desc *ad = nc_cng_alg(alg);
+    a->generic = (a->kind == AK_ECDH || a->kind == AK_ECDSA) && ad && !ad->curve;
+    if (a->kind == AK_MLKEM) {
+        a->mlkem_set = mlkem_ps_from_pkey(pk);
+        a->bits = a->mlkem_set;
+        size_t dkl = 0;
+        a->priv = EVP_PKEY_get_octet_string_param(pk, OSSL_PKEY_PARAM_PRIV_KEY, nullptr, 0, &dkl) == 1 && dkl > 0;
+    } else if (a->kind == AK_ECDH || a->kind == AK_ECDSA) {
         a->curve = curve_from_pkey(pk);
         a->bits = a->curve >= 0 ? curve_bits(a->curve) : EVP_PKEY_get_bits(pk);
     } else a->bits = (a->kind == AK_RSA) ? ((EVP_PKEY_get_bits(pk) + 7) & ~7) : EVP_PKEY_get_bits(pk);
     BIGNUM *d = nullptr;
-    if (EVP_PKEY_is_a(pk, "X25519")) { unsigned char raw[32]; size_t l = 32; a->priv = EVP_PKEY_get_raw_private_key(pk, raw, &l) == 1; OPENSSL_cleanse(raw, sizeof raw); }
+    if (a->kind == AK_MLKEM) { /* handled above */ }
+    else if (EVP_PKEY_is_a(pk, "X25519")) { unsigned char raw[32]; size_t l = 32; a->priv = EVP_PKEY_get_raw_private_key(pk, raw, &l) == 1; OPENSSL_cleanse(raw, sizeof raw); }
     else a->priv = EVP_PKEY_get_bn_param(pk, a->kind == AK_RSA ? OSSL_PKEY_PARAM_RSA_D : OSSL_PKEY_PARAM_PRIV_KEY, &d);
     BN_clear_free(d);
     ERR_clear_error();
@@ -226,7 +246,7 @@ cng_akey *akey_of(EVP_PKEY *pk, const std::string &alg)
 /* an unfinalized key of algorithm alg */
 cng_akey *akey_unfinalized(const std::string &alg)
 {
-    const alg_desc *d = alg_find(alg);
+    const alg_desc *d = nc_cng_alg(alg);
     cng_akey *a = akey_new();
     if (!a) return nullptr;
     a->alg = d->name; a->kind = d->asym;
@@ -234,7 +254,7 @@ cng_akey *akey_unfinalized(const std::string &alg)
     a->curve = d->curve ? curve_of_bits(d->curve) : -1;
     a->bits = a->curve >= 0 ? curve_bits(a->curve) :
               (d->cls == CLS_CIPHER && d->key_min) ? (int)d->key_min : (int)lengths_of(a->kind, 0).def;
-    if (a->generic) a->bits = 0;
+    if (a->generic || a->kind == AK_MLKEM) a->bits = 0;
     akey_publish(a);
     return a;
 }
@@ -360,7 +380,7 @@ bool read_file(const std::string &path, tt::TryBuf &f)
  * one) must fit the key material (bug: a DSA key labelled ECDSA_P256 opened and signed) */
 bool alg_fits(EVP_PKEY *pk, const std::string &alg)
 {
-    const alg_desc *d = alg_find(alg);
+    const alg_desc *d = nc_cng_alg(alg);
     if (!d) return false;
     std::string a = alg_for(pk, d->asym, !d->curve);
     return !a.empty() && !strcasecmp(a.c_str(), d->name);
@@ -383,7 +403,7 @@ bool nc_parse(const tt::TryBuf &f, nc_file *o, bool with_key)
         o->cert = tt::try_make_shared<tt::TryBuf>();
         if (!o->cert || !o->cert->append(c, cl)) return false;
     } else o->cert.reset();
-    if (!alg_find(o->alg) || !kind_of(o->alg) || (o->flags & ~1u)) return false;
+    if (!nc_cng_alg(o->alg) || !kind_of(o->alg) || (o->flags & ~1u)) return false;
     std::vector<BYTE> der;
     if (!cr::dpapi_open(key, kl, der, fp, hdr)) return false;
     if (with_key) {
@@ -546,7 +566,11 @@ static WINAPI LONG tt_NCryptCreatePersistedKey(ULONG_PTR prov, ULONG_PTR *out, c
     if (alen) memcpy(aw.data(), alg, alen * sizeof(WCHAR));
     const nc_alg *a = nc_alg_find(aw.data());
     if (!a) return NTE_NOT_SUPPORTED__;   /* symmetric keys (AES, 3DES) are not stored by this KSP */
-    if (p->is_pcp) return NTE_NOT_SUPPORTED__;   /* PCP stub: no hardware TPM key creation */
+    if (p->is_pcp) {
+        struct stat tst{};
+        if (stat("/dev/tpmrm0", &tst) == 0) return NTE_DEVICE_NOT_READY__;
+        return NTE_NOT_SUPPORTED__;
+    }
     std::string n;
     if (name) {
         size_t nlen = 0;
@@ -562,7 +586,7 @@ static WINAPI LONG tt_NCryptCreatePersistedKey(ULONG_PTR prov, ULONG_PTR *out, c
     nc_key *k = new (std::nothrow) nc_key();
     if (!k) return NTE_NO_MEMORY__;
     k->prov = nc_prov_ref(p.get());
-    k->alg = alg_find(a->name)->name; k->name = n; k->machine = machine; k->keyspec = keyspec;
+    k->alg = nc_cng_alg(a->name)->name; k->name = n; k->machine = machine; k->keyspec = keyspec;
     k->k = akey_unfinalized(k->alg);
     if (!k->k) { nc_put(k); return NTE_NO_MEMORY__; }
     nc_register(k);
@@ -624,6 +648,52 @@ static WINAPI LONG tt_NCryptDeleteKey(ULONG_PTR h, DWORD flags)
 /* ---- properties ---- */
 namespace {
 bool pn(const WCHAR *p, const char *n) { return wieq(p, n); }
+/* Probe /dev/tpmrm0 for live TPM 2.0 readiness (TPM2_GetCapability TPM2_PT_FAMILY_INDICATOR) */
+bool pcp_probe_tpmrm0(bool *present_out)
+{
+    struct stat st{};
+    bool dev_exists = (stat("/dev/tpmrm0", &st) == 0);
+    if (present_out) *present_out = dev_exists;
+    if (!dev_exists) return false;
+    int fd = -1;
+    do { fd = open("/dev/tpmrm0", O_RDWR | O_CLOEXEC | O_NONBLOCK); } while (fd < 0 && errno == EINTR);
+    if (fd < 0) return false;
+    static const BYTE cmd[22] = {
+        0x80, 0x01,             /* TPM_ST_NO_SESSIONS */
+        0x00, 0x00, 0x00, 0x16, /* commandSize = 22 */
+        0x00, 0x00, 0x01, 0x7A, /* TPM_CC_GetCapability */
+        0x00, 0x00, 0x00, 0x06, /* TPM_CAP_TPM_PROPERTIES */
+        0x00, 0x00, 0x01, 0x00, /* TPM_PT_FAMILY_INDICATOR */
+        0x00, 0x00, 0x00, 0x01  /* propertyCount = 1 */
+    };
+    ssize_t w = -1;
+    do { w = write(fd, cmd, sizeof cmd); } while (w < 0 && errno == EINTR);
+    bool ok = false;
+    if (w == (ssize_t)sizeof cmd) {
+        struct timespec ts0{}, ts1{};
+        clock_gettime(CLOCK_MONOTONIC, &ts0);
+        int64_t deadline_ms = (int64_t)ts0.tv_sec * 1000 + ts0.tv_nsec / 1000000 + 200;
+        struct pollfd pfd = { fd, POLLIN, 0 };
+        int pr = 0;
+        for (;;) {
+            clock_gettime(CLOCK_MONOTONIC, &ts1);
+            int64_t rem = deadline_ms - ((int64_t)ts1.tv_sec * 1000 + ts1.tv_nsec / 1000000);
+            if (rem <= 0) { pr = 0; break; }
+            pr = poll(&pfd, 1, (int)rem);
+            if (pr < 0 && errno == EINTR) continue;
+            break;
+        }
+        if (pr > 0 && (pfd.revents & POLLIN)) {
+            BYTE resp[64] = {};
+            ssize_t r = -1;
+            do { r = read(fd, resp, sizeof resp); } while (r < 0 && errno == EINTR);
+            if (r >= 10 && resp[6] == 0 && resp[7] == 0 && resp[8] == 0 && resp[9] == 0) ok = true;
+        }
+    }
+    close(fd);
+    return ok;
+}
+
 LONG provider_property(const nc_prov *p, const WCHAR *prop, BYTE *out, DWORD cb, DWORD *res)
 {
     if (pn(prop, "Name")) return put_wprop(p->is_pcp ? PCP : KSP, out, cb, res);
@@ -635,6 +705,20 @@ LONG provider_property(const nc_prov *p, const WCHAR *prop, BYTE *out, DWORD cb,
     if (pn(prop, "Version")) { DWORD v = 0x00010000; return put_prop(&v, 4, out, cb, res); }
     if (pn(prop, "Security Descr Support")) { DWORD v = 1; return put_prop(&v, 4, out, cb, res); }
     if (pn(prop, "Use Context")) return NTE_NOT_FOUND__;
+    if (p->is_pcp && (pn(prop, "PCP_TPM_VERSION") || pn(prop, "PCP_PLATFORM_TYPE") || pn(prop, "PCP_PROVIDER_VERSION"))) {
+        bool dev_present = false;
+        bool ready = pcp_probe_tpmrm0(&dev_present);
+        if (pn(prop, "PCP_TPM_VERSION")) {
+            if (ready) return put_wprop("2.0", out, cb, res);
+            return NTE_DEVICE_NOT_READY__;
+        }
+        if (ready) {
+            if (pn(prop, "PCP_PLATFORM_TYPE")) return put_wprop("TPM 2.0", out, cb, res);
+            if (pn(prop, "PCP_PROVIDER_VERSION")) { DWORD v = 1; return put_prop(&v, 4, out, cb, res); }
+        } else if (dev_present) {
+            return NTE_DEVICE_NOT_READY__;
+        }
+    }
     return NTE_NOT_SUPPORTED__;
 }
 DWORD sig_bytes(cng_akey *a)
@@ -758,6 +842,18 @@ LONG key_property(nc_key *k, const WCHAR *prop, BYTE *out, DWORD cb, DWORD *res)
             if (kind != AK_ECDH && kind != AK_ECDSA) status = NTE_NOT_SUPPORTED__;
             else if (a->curve < 0) status = NTE_NOT_FOUND__;
             else status = stage_wstr(curves[a->curve].win);
+        } else if (pn(prop, "ParameterSetName")) {
+            if (kind != AK_MLKEM) status = NTE_NOT_SUPPORTED__;
+            else if (!a->mlkem_set) status = NTE_NOT_FOUND__;
+            else status = stage_wstr(mlkem_ps_name(a->mlkem_set));
+        } else if (kind == AK_MLKEM && pn(prop, "SharedSecretLength")) {
+            v = 32u; status = stage_bytes(&v, 4);
+        } else if (kind == AK_MLKEM && pn(prop, "CipherTextLength") && a->mlkem_set) {
+            v = mlkem_ct_bytes(a->mlkem_set); status = stage_bytes(&v, 4);
+        } else if (kind == AK_MLKEM && pn(prop, "EncapsulationKeyLength") && a->mlkem_set) {
+            v = mlkem_ek_bytes(a->mlkem_set); status = stage_bytes(&v, 4);
+        } else if (kind == AK_MLKEM && pn(prop, "DecapsulationKeyLength") && a->mlkem_set) {
+            v = mlkem_dk_bytes(a->mlkem_set); status = stage_bytes(&v, 4);
         } else if ((pn(prop, "DHParameters") && kind == AK_DH) || (pn(prop, "DSAParameters") && kind == AK_DSA)) {
             if (!a->pk && !a->params) status = NTE_NOT_FOUND__;
             else {
@@ -904,6 +1000,19 @@ static WINAPI LONG tt_NCryptSetProperty(ULONG_PTR h, const WCHAR *prop, BYTE *in
             if (v & ~NC_USAGE_ALL) return NTE_INVALID_PARAMETER__;
             k->usage = v;
         }
+        return 0;
+    }
+    if (pn(pname, "ParameterSetName")) {
+        if (k->finalized) return NTE_PERM___;
+        cng_akey *a = k->k;
+        tt::ScopedLock la(a->lock);
+        if (a->finalized) return NTE_PERM___;
+        if (a->kind != AK_MLKEM) return NTE_NOT_SUPPORTED__;
+        if (!in_ptr || cb < 2) return NTE_INVALID_PARAMETER__;
+        int ps = mlkem_parse_ps(prop_str(in_ptr, cb));
+        if (!ps) return NTE_INVALID_PARAMETER__;
+        a->mlkem_set = ps;
+        a->bits = ps;
         return 0;
     }
     if (pn(pname, "ECCCurveName") || pn(pname, "DHParameters") || pn(pname, "DSAParameters")) {
@@ -1097,7 +1206,8 @@ LONG pkcs8_kdf_ok(const X509_SIG *es)
 bool public_blob(const WCHAR *type)
 {
     static const char *const pub[] = { "PUBLICBLOB", "RSAPUBLICBLOB", "ECCPUBLICBLOB", "ECCFULLPUBLICBLOB", "DHPUBLICBLOB", "DSAPUBLICBLOB",
-                                       "CAPIPUBLICBLOB", "CAPIDSAPUBLICBLOB", "V2CAPIDSAPUBLICBLOB", "CAPIDHPUBLICBLOB" };
+                                       "CAPIPUBLICBLOB", "CAPIDSAPUBLICBLOB", "V2CAPIDSAPUBLICBLOB", "CAPIDHPUBLICBLOB",
+                                       "MLKEMPUBLICBLOB", "MLKEMENCAPSULATIONBLOB" };
     for (const char *t : pub) if (wieq(type, t)) return true;
     return false;
 }
@@ -1106,9 +1216,68 @@ bool known_private_blob(const WCHAR *type)
 {
     static const char *const priv[] = { "PRIVATEBLOB", "RSAPRIVATEBLOB", "RSAFULLPRIVATEBLOB", "ECCPRIVATEBLOB", "ECCFULLPRIVATEBLOB", "DHPRIVATEBLOB",
                                         "DSAPRIVATEBLOB", "CAPIPRIVATEBLOB", "CAPIDSAPRIVATEBLOB", "V2CAPIDSAPRIVATEBLOB", "CAPIDHPRIVATEBLOB",
-                                        "PKCS8_PRIVATEKEY" };
+                                        "PKCS8_PRIVATEKEY", "MLKEMPRIVATEBLOB", "MLKEMDECAPSULATIONBLOB", "MLKEMPRIVATESEEDBLOB" };
     for (const char *t : priv) if (wieq(type, t)) return true;
     return false;
+}
+/* RSA-OAEP-SHA256 + AES-256-WRAP-PAD envelope ("TNEW") or symmetric AES-WRAP-PAD for wrapped NCryptExportKey/ImportKey */
+constexpr DWORD NC_WRAP_MAGIC = 0x57454E54u; /* "TNEW" */
+LONG nc_wrap_with_key(ULONG_PTR wrap_h, bool wrap, const BYTE *in, size_t n, std::vector<BYTE> &out)
+{
+    nc_ref<nc_key> nk(as_nckey(wrap_h));
+    if (nk) {
+        if (!nk->finalized || !nk->k || !nk->k->pk) return NTE_BAD_KEY_STATE___;
+        if (nk->k->kind != AK_RSA) return NTE_NOT_SUPPORTED__;
+        if (wrap) {
+            BYTE ephem[32];
+            if (!tt_getrandom_full(ephem, sizeof ephem)) return NTE_FAIL__;
+            std::vector<unsigned char> wrapped_body;
+            NTSTATUS_ wst = aes_wrap_pad(ephem, sizeof ephem, true, in, n, wrapped_body);
+            if (wst) { OPENSSL_cleanse(ephem, sizeof ephem); return nt2nte(wst); }
+            oaep_info oi = { (const WCHAR *)u"SHA256", nullptr, 0 };
+            ULONG enc_len = 0;
+            NTSTATUS_ st = rsa_crypt(nk->k, true, ephem, sizeof ephem, &oi, nullptr, 0, &enc_len, PAD_OAEP);
+            std::vector<BYTE> enc_key(st ? 0 : enc_len);
+            if (!st) st = rsa_crypt(nk->k, true, ephem, sizeof ephem, &oi, enc_key.data(), enc_len, &enc_len, PAD_OAEP);
+            OPENSSL_cleanse(ephem, sizeof ephem);
+            if (st) { OPENSSL_cleanse(wrapped_body.data(), wrapped_body.size()); return nt2nte(st); }
+            enc_key.resize(enc_len);
+            DWORD hdr[2] = { NC_WRAP_MAGIC, (DWORD)enc_key.size() };
+            out.assign((const BYTE *)hdr, (const BYTE *)hdr + sizeof hdr);
+            out.insert(out.end(), enc_key.begin(), enc_key.end());
+            out.insert(out.end(), wrapped_body.begin(), wrapped_body.end());
+            OPENSSL_cleanse(wrapped_body.data(), wrapped_body.size());
+            return 0;
+        } else {
+            if (!nk->k->priv) return NTE_BAD_KEY_STATE___;
+            if (n < 8) return NTE_BAD_DATA___;
+            DWORD hdr[2];
+            memcpy(hdr, in, sizeof hdr);
+            if (hdr[0] != NC_WRAP_MAGIC || hdr[1] == 0 || hdr[1] > n - 8) return NTE_BAD_DATA___;
+            oaep_info oi = { (const WCHAR *)u"SHA256", nullptr, 0 };
+            ULONG dec_len = 0;
+            NTSTATUS_ st = rsa_crypt(nk->k, false, (BYTE *)(in + 8), hdr[1], &oi, nullptr, 0, &dec_len, PAD_OAEP);
+            if (st || dec_len != 32) return NTE_BAD_DATA___;
+            BYTE ephem[32];
+            st = rsa_crypt(nk->k, false, (BYTE *)(in + 8), hdr[1], &oi, ephem, sizeof ephem, &dec_len, PAD_OAEP);
+            if (st || dec_len != 32) { OPENSSL_cleanse(ephem, sizeof ephem); return NTE_BAD_DATA___; }
+            std::vector<unsigned char> plain;
+            NTSTATUS_ ust = aes_wrap_pad(ephem, sizeof ephem, false, in + 8 + hdr[1], n - 8 - hdr[1], plain);
+            OPENSSL_cleanse(ephem, sizeof ephem);
+            if (ust) return ust == ST_NO_MEMORY ? NTE_NO_MEMORY__ : NTE_BAD_DATA___;
+            out = std::move(plain);
+            return 0;
+        }
+    }
+    ref<cng_key> sk(key_get((void *)wrap_h));
+    if (sk) {
+        std::vector<unsigned char> res;
+        NTSTATUS_ st = sym_wrap_blob(sk.get(), wrap, in, n, res);
+        if (st) return nt2nte(st);
+        out = std::move(res);
+        return 0;
+    }
+    return NTE_INVALID_HANDLE__;
 }
 /* the export policy check of NCryptExportKey for every blob type (0: allowed); encrypted: a
  * password-encrypted PKCS#8 export, which NCRYPT_ALLOW_EXPORT_FLAG suffices for */
@@ -1129,13 +1298,25 @@ static WINAPI LONG tt_NCryptImportKey(ULONG_PTR prov, ULONG_PTR impkey, const WC
     if (!out || !type) return RPC_NULL_REF;
     if (!tt_mem_writable(out, sizeof *out) || !tt_safe_cwcsnlen(type, 256, nullptr)) return NTE_INVALID_PARAMETER__;
     if (flags & ~(NCRYPT_SILENT | NCRYPT_MACHINE_KEY | NCRYPT_OVERWRITE | NCRYPT_DO_NOT_FINALIZE | NCRYPT_NO_KEY_VALIDATION | 0x1 /* legacy */)) return NTE_BAD_FLAGS__;
-    if (impkey) { nc_ref<nc_key> ik(as_nckey(impkey)); return ik ? NTE_NOT_SUPPORTED__ : NTE_INVALID_HANDLE__; }   /* encrypted (wrapped) import */
     if (!data || !n || !tt_mem_readable(data, n)) return NTE_INVALID_PARAMETER__;
     if (!nc_params_readable(params)) return NTE_INVALID_PARAMETER__;
     if (p->is_pcp) {
         ULONG_PTR z = 0; memcpy(out, &z, sizeof z);
+        struct stat tst{};
+        if (stat("/dev/tpmrm0", &tst) == 0) return NTE_DEVICE_NOT_READY__;
         return NTE_NOT_SUPPORTED__;
     }
+    std::vector<BYTE> unwrapped_buf;
+    if (impkey) {
+        LONG ur = nc_wrap_with_key(impkey, false, data, n, unwrapped_buf);
+        if (ur) return ur;
+        data = unwrapped_buf.data();
+        n = (DWORD)unwrapped_buf.size();
+    }
+    struct UnwrapCleanse {
+        std::vector<BYTE> &b;
+        ~UnwrapCleanse() { if (!b.empty()) OPENSSL_cleanse(b.data(), b.size()); }
+    } unwrap_cleanse{ unwrapped_buf };
     EVP_PKEY *pk = nullptr;
     std::string alg;
     if (wieq(type, "PKCS8_PRIVATEKEY")) {
@@ -1173,7 +1354,8 @@ static WINAPI LONG tt_NCryptImportKey(ULONG_PTR prov, ULONG_PTR impkey, const WC
         if (n < 8) return NTE_BAD_DATA___;
         DWORD magic; memcpy(&magic, data, 4);
         bool full = wieq(type, "ECCFULLPUBLICBLOB") || wieq(type, "ECCFULLPRIVATEBLOB");
-        const char *a = blob_alg(magic, full);
+        const char *a = (magic == MLKEM_PUB_MAGIC || magic == MLKEM_PRIV_MAGIC || magic == MLKEM_SEED_MAGIC)
+            ? "ML-KEM" : blob_alg(magic, full);
         if (!a) return NTE_INVALID_PARAMETER__;
         /* an RSA blob name over an ECC blob (or the reverse) is bad data (Win11 26100) */
         bool rsa_name = wieq(type, "RSAPUBLICBLOB") || wieq(type, "RSAPRIVATEBLOB") || wieq(type, "RSAFULLPRIVATEBLOB");
@@ -1197,6 +1379,7 @@ static WINAPI LONG tt_NCryptImportKey(ULONG_PTR prov, ULONG_PTR impkey, const WC
         cng_akey *ak = nullptr;
         NTSTATUS_ st = import_pair(&ca, type, &ak, data, n, flags & NCRYPT_NO_KEY_VALIDATION);
         if (st) return (DWORD)st == 0xC000000D && magic == 0x31415352 ? NTE_BAD_DATA___ : nt2nte(st);
+        if (!ak->pk) { obj_put(ak); return NTE_NOT_SUPPORTED__; }
         pk = ak->pk; EVP_PKEY_up_ref(pk);
         alg = alg_for(pk, ak->kind, ak->generic);
         obj_put(ak);   /* never published */
@@ -1230,12 +1413,16 @@ static WINAPI LONG tt_NCryptExportKey(ULONG_PTR h, ULONG_PTR expkey, const WCHAR
     if (out && cb && !tt_mem_writable(out, cb)) return NTE_INVALID_PARAMETER__;
     if (flags & ~(NCRYPT_SILENT | 0x800 /* NCRYPT_EXPORT_LEGACY_FLAG */)) return NTE_BAD_FLAGS__;
     if (!k->finalized) return NTE_BAD_KEY_STATE___;
-    if (expkey) { nc_ref<nc_key> ek(as_nckey(expkey)); return ek ? NTE_NOT_SUPPORTED__ : NTE_INVALID_HANDLE__; }
     if (!nc_params_readable(params)) return NTE_INVALID_PARAMETER__;
+    if (expkey) {
+        nc_ref<nc_key> ek(as_nckey(expkey));
+        ref<cng_key> sk(ek ? nullptr : key_get((void *)expkey));
+        if (!ek && !sk) return NTE_INVALID_HANDLE__;
+    }
     cng_akey *a = k->k;
     bool pkcs8 = wieq(type, "PKCS8_PRIVATEKEY");
     const nc_buffer *sec = pkcs8 ? param_find(params, NCB_PKCS_SECRET) : nullptr;
-    if (LONG r = export_allowed(k.get(), type, sec != nullptr)) return r;
+    if (LONG r = export_allowed(k.get(), type, sec != nullptr || expkey != 0)) return r;
     std::vector<BYTE> b;
     if (pkcs8 && a->pk && EVP_PKEY_get_base_id(a->pk) == EVP_PKEY_X25519) return NTE_NOT_SUPPORTED__;   /* see the import: no PKCS#8 form */
     if (pkcs8) {
@@ -1293,6 +1480,13 @@ static WINAPI LONG tt_NCryptExportKey(ULONG_PTR h, ULONG_PTR expkey, const WCHAR
         st = tt_BCryptExportKey(a, nullptr, type, b.data(), need, &need, 0);
         if (st) { OPENSSL_cleanse(b.data(), b.size()); return nt2nte(st); }
         b.resize(need);
+    }
+    if (expkey) {
+        std::vector<BYTE> wrapped;
+        LONG wr = nc_wrap_with_key(expkey, true, b.data(), b.size(), wrapped);
+        OPENSSL_cleanse(b.data(), b.size());
+        if (wr) return wr;
+        b = std::move(wrapped);
     }
     *res = (DWORD)b.size();
     LONG r = 0;
@@ -1441,14 +1635,136 @@ static WINAPI LONG tt_NCryptVerifyClaim(ULONG_PTR subj, ULONG_PTR auth, DWORD ty
     if (!s || (auth && !a)) return NTE_INVALID_HANDLE__;
     return NTE_NOT_SUPPORTED__;
 }
+namespace {
+struct NcNotifyReg {
+    HANDLE ev_handle = nullptr;
+    tt::Ref ev_obj;
+    int ifd = -1;
+    int stop_efd = -1;
+    pthread_t thr{};
+    bool started = false;
+};
+pthread_mutex_t nc_notify_lock = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_map<HANDLE, NcNotifyReg *> *nc_notify_map;
+
+void *nc_notify_thread(void *arg)
+{
+    NcNotifyReg *r = (NcNotifyReg *)arg;
+    tt_own_thread own;
+    struct pollfd pfds[2] = {
+        { r->ifd, POLLIN, 0 },
+        { r->stop_efd, POLLIN, 0 }
+    };
+    char buf[1024];
+    for (;;) {
+        int pr = poll(pfds, 2, -1);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (pfds[1].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) break;
+        if (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) break;
+        if (pfds[0].revents & POLLIN) {
+            bool any = false;
+            for (;;) {
+                ssize_t n = read(r->ifd, buf, sizeof buf);
+                if (n > 0) { any = true; continue; }
+                if (n < 0 && errno == EINTR) continue;
+                break;
+            }
+            if (any && r->ev_obj) tt_event_set(r->ev_obj.get());
+        }
+    }
+    return nullptr;
+}
+} // namespace
+
 static WINAPI LONG tt_NCryptNotifyChangeKey(ULONG_PTR prov, HANDLE *event, DWORD flags)
 {
-    (void)event;
     nc_ref<nc_prov> p(as_ncprov(prov));
     if (!p) return NTE_INVALID_HANDLE__;
     if (!event) return RPC_NULL_REF;
+    if (!tt_mem_writable(event, sizeof(*event))) return NTE_INVALID_PARAMETER__;
     if (flags & ~(1u | 2u | NCRYPT_MACHINE_KEY | NCRYPT_SILENT) || !(flags & 3) || (flags & 3) == 3) return NTE_BAD_FLAGS__;
-    return NTE_NOT_SUPPORTED__;   /* no key change notifications */
+
+    if (flags & 2u /* NCRYPT_UNREGISTER_NOTIFY_FLAG */) {
+        HANDLE h = nullptr;
+        memcpy(&h, event, sizeof h);
+        if (!h) return NTE_INVALID_HANDLE__;
+        NcNotifyReg *reg = nullptr;
+        {
+            tt::ScopedLock lk(nc_notify_lock);
+            if (nc_notify_map) {
+                auto it = nc_notify_map->find(h);
+                if (it != nc_notify_map->end()) {
+                    reg = it->second;
+                    nc_notify_map->erase(it);
+                }
+            }
+        }
+        if (!reg) return NTE_INVALID_HANDLE__;
+        uint64_t one = 1;
+        while (write(reg->stop_efd, &one, sizeof one) < 0 && errno == EINTR) {}
+        if (reg->started) pthread_join(reg->thr, nullptr);
+        if (reg->ifd >= 0) close(reg->ifd);
+        if (reg->stop_efd >= 0) close(reg->stop_efd);
+        tt_handle_close_if(reg->ev_handle, reg->ev_obj.get());
+        delete reg;
+        HANDLE z = nullptr;
+        memcpy(event, &z, sizeof z);
+        return 0;
+    }
+
+    /* NCRYPT_REGISTER_NOTIFY_FLAG (1): re-arm existing registration without leaking */
+    {
+        HANDLE existing = nullptr;
+        memcpy(&existing, event, sizeof existing);
+        if (existing) {
+            tt::ScopedLock lk(nc_notify_lock);
+            if (nc_notify_map && nc_notify_map->find(existing) != nc_notify_map->end())
+                return 0;
+        }
+    }
+    {
+        tt::ScopedLock lk(nc_notify_lock);
+        if (!nc_notify_map) nc_notify_map = new (std::nothrow) std::unordered_map<HANDLE, NcNotifyReg *>();
+        if (!nc_notify_map) return NTE_NO_MEMORY__;
+    }
+    std::string dir = cr::key_dir("cng", (flags & NCRYPT_MACHINE_KEY) != 0);
+    int ifd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (ifd < 0) return NTE_FAIL__;
+    int wd = inotify_add_watch(ifd, dir.c_str(), IN_CREATE | IN_DELETE | IN_MOVED_TO | IN_MOVED_FROM | IN_CLOSE_WRITE);
+    if (wd < 0) { close(ifd); return NTE_FAIL__; }
+    int efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (efd < 0) { close(ifd); return NTE_FAIL__; }
+
+    static std::atomic<void *> create_ev_fn { nullptr };
+    void *f = create_ev_fn.load(std::memory_order_acquire);
+    if (!f) { f = tt_builtin_lookup("kernel32", "CreateEventW"); create_ev_fn.store(f, std::memory_order_release); }
+    auto cfn = (HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *))f;
+    HANDLE h = cfn ? cfn(nullptr, FALSE, FALSE, nullptr) : nullptr;
+    if (!h) { close(efd); close(ifd); return NTE_NO_MEMORY__; }
+    tt::Ref ev = tt::handle(h, TT_OBJ_EVENT);
+    if (!ev) { tt_handle_close(h); close(efd); close(ifd); return NTE_NO_MEMORY__; }
+
+    NcNotifyReg *reg = new (std::nothrow) NcNotifyReg();
+    if (!reg) { tt_handle_close_if(h, ev.get()); close(efd); close(ifd); return NTE_NO_MEMORY__; }
+    reg->ev_handle = h;
+    reg->ev_obj = std::move(ev);
+    reg->ifd = ifd;
+    reg->stop_efd = efd;
+    if (pthread_create(&reg->thr, nullptr, nc_notify_thread, reg) != 0) {
+        tt_handle_close_if(reg->ev_handle, reg->ev_obj.get());
+        close(efd); close(ifd); delete reg;
+        return NTE_NO_MEMORY__;
+    }
+    reg->started = true;
+    {
+        tt::ScopedLock lk(nc_notify_lock);
+        (*nc_notify_map)[h] = reg;
+    }
+    memcpy(event, &h, sizeof h);
+    return 0;
 }
 namespace {
 struct NC_ALG_NAME { WCHAR *pszName; DWORD dwClass, dwAlgOperations, dwFlags; };
@@ -1462,7 +1778,7 @@ static WINAPI LONG tt_NCryptEnumAlgorithms(ULONG_PTR prov, DWORD ops, DWORD *cou
     if (!count || !list) return RPC_NULL_REF;
     if (!tt_mem_writable(count, sizeof *count) || !tt_mem_writable(list, sizeof *list)) return NTE_INVALID_PARAMETER__;
     if (flags & ~NCRYPT_SILENT) return NTE_BAD_FLAGS__;
-    if (ops & ~0x1Fu) return NTE_BAD_FLAGS__;
+    if (ops & ~(0x1Fu | 0x80u)) return NTE_BAD_FLAGS__;
     std::vector<const nc_alg *> pick;
     for (const nc_alg &a : nc_algs) if (!ops || (a.ops & ops)) pick.push_back(&a);
     if (pick.empty()) return NTE_NOT_SUPPORTED__;   /* cipher/hash operations: no symmetric keys */
@@ -2603,6 +2919,71 @@ static WINAPI NTSTATUS_ tt_GetSignatureInterface(const WCHAR *, const WCHAR *alg
 static WINAPI NTSTATUS_ tt_GetRngInterface(const WCHAR *, void **tbl, ULONG) { return tt_bcp_get_interface(6, nullptr, tbl); }
 
 /* ---- NCrypt Provider Interface Getters & Auditing ---- */
+namespace {
+/* KSP provider table thunks (matching exact WDK ncrypt_provider.h calling conventions & arg counts) */
+static WINAPI LONG ksp_get_prov_prop(ULONG_PTR prov, const WCHAR *prop, BYTE *out, DWORD cb, DWORD *res, DWORD flags) { return tt_NCryptGetProperty(prov, prop, out, cb, res, flags); }
+static WINAPI LONG ksp_get_key_prop(ULONG_PTR, ULONG_PTR key, const WCHAR *prop, BYTE *out, DWORD cb, DWORD *res, DWORD flags) { return tt_NCryptGetProperty(key, prop, out, cb, res, flags); }
+static WINAPI LONG ksp_set_prov_prop(ULONG_PTR prov, const WCHAR *prop, BYTE *in, DWORD cb, DWORD flags) { return tt_NCryptSetProperty(prov, prop, in, cb, flags); }
+static WINAPI LONG ksp_set_key_prop(ULONG_PTR, ULONG_PTR key, const WCHAR *prop, BYTE *in, DWORD cb, DWORD flags) { return tt_NCryptSetProperty(key, prop, in, cb, flags); }
+static WINAPI LONG ksp_finalize_key(ULONG_PTR, ULONG_PTR key, DWORD flags) { return tt_NCryptFinalizeKey(key, flags); }
+static WINAPI LONG ksp_delete_key(ULONG_PTR, ULONG_PTR key, DWORD flags) { return tt_NCryptDeleteKey(key, flags); }
+static WINAPI LONG ksp_free_prov(ULONG_PTR prov) { return tt_NCryptFreeObject(prov); }
+static WINAPI LONG ksp_free_key(ULONG_PTR, ULONG_PTR key) { return tt_NCryptFreeObject(key); }
+static WINAPI LONG ksp_encrypt(ULONG_PTR, ULONG_PTR key, BYTE *in, DWORD cbin, void *pad, BYTE *out, DWORD cbout, DWORD *res, DWORD flags) { return tt_NCryptEncrypt(key, in, cbin, pad, out, cbout, res, flags); }
+static WINAPI LONG ksp_decrypt(ULONG_PTR, ULONG_PTR key, BYTE *in, DWORD cbin, void *pad, BYTE *out, DWORD cbout, DWORD *res, DWORD flags) { return tt_NCryptDecrypt(key, in, cbin, pad, out, cbout, res, flags); }
+static WINAPI LONG ksp_export_key(ULONG_PTR, ULONG_PTR key, ULONG_PTR expkey, const WCHAR *type, nc_buffer_desc *params, BYTE *out, DWORD cb, DWORD *res, DWORD flags) { return tt_NCryptExportKey(key, expkey, type, params, out, cb, res, flags); }
+static WINAPI LONG ksp_sign_hash(ULONG_PTR, ULONG_PTR key, void *pad, BYTE *hash, DWORD cbhash, BYTE *sig, DWORD cbsig, DWORD *res, DWORD flags) { return tt_NCryptSignHash(key, pad, hash, cbhash, sig, cbsig, res, flags); }
+static WINAPI LONG ksp_verify_sig(ULONG_PTR, ULONG_PTR key, void *pad, BYTE *hash, DWORD cbhash, BYTE *sig, DWORD cbsig, DWORD flags) { return tt_NCryptVerifySignature(key, pad, hash, cbhash, sig, cbsig, flags); }
+static WINAPI LONG ksp_prompt_user(ULONG_PTR, ULONG_PTR, const WCHAR *, DWORD) { return 0; }
+static WINAPI LONG ksp_secret_agree(ULONG_PTR, ULONG_PTR priv, ULONG_PTR pub, ULONG_PTR *out, DWORD flags) { return tt_NCryptSecretAgreement(priv, pub, out, flags); }
+static WINAPI LONG ksp_derive_key(ULONG_PTR, ULONG_PTR secret, const WCHAR *kdf, nc_buffer_desc *params, BYTE *out, DWORD cb, DWORD *res, DWORD flags) { return tt_NCryptDeriveKey(secret, kdf, params, out, cb, res, flags); }
+static WINAPI LONG ksp_free_secret(ULONG_PTR, ULONG_PTR secret) { return tt_NCryptFreeObject(secret); }
+static WINAPI LONG ksp_key_deriv(ULONG_PTR, ULONG_PTR key, nc_buffer_desc *params, BYTE *out, DWORD cb, DWORD *res, DWORD flags) { return tt_NCryptKeyDerivation(key, params, out, cb, res, flags); }
+static WINAPI LONG ksp_create_claim(ULONG_PTR, ULONG_PTR subj, ULONG_PTR auth, DWORD type, void *params, BYTE *out, DWORD cb, DWORD *res, DWORD flags) { return tt_NCryptCreateClaim(subj, auth, type, params, out, cb, res, flags); }
+static WINAPI LONG ksp_verify_claim(ULONG_PTR, ULONG_PTR subj, ULONG_PTR auth, DWORD type, void *params, BYTE *claim, DWORD cbclaim, void *out, DWORD flags) { return tt_NCryptVerifyClaim(subj, auth, type, params, claim, cbclaim, out, flags); }
+
+struct NC_KSP_FUNC_TABLE {
+    USHORT MajorVersion, MinorVersion;
+    void *fn[30];
+};
+const NC_KSP_FUNC_TABLE ksp_func_table = {
+    2, 0, {
+        (void *)tt_NCryptOpenStorageProvider,
+        (void *)tt_NCryptOpenKey,
+        (void *)tt_NCryptCreatePersistedKey,
+        (void *)ksp_get_prov_prop,
+        (void *)ksp_get_key_prop,
+        (void *)ksp_set_prov_prop,
+        (void *)ksp_set_key_prop,
+        (void *)ksp_finalize_key,
+        (void *)ksp_delete_key,
+        (void *)ksp_free_prov,
+        (void *)ksp_free_key,
+        (void *)tt_NCryptFreeBuffer,
+        (void *)ksp_encrypt,
+        (void *)ksp_decrypt,
+        (void *)tt_NCryptIsAlgSupported,
+        (void *)tt_NCryptEnumAlgorithms,
+        (void *)tt_NCryptEnumKeys,
+        (void *)tt_NCryptImportKey,
+        (void *)ksp_export_key,
+        (void *)ksp_sign_hash,
+        (void *)ksp_verify_sig,
+        (void *)ksp_prompt_user,
+        (void *)tt_NCryptNotifyChangeKey,
+        (void *)ksp_secret_agree,
+        (void *)ksp_derive_key,
+        (void *)ksp_free_secret,
+        (void *)ksp_key_deriv,
+        (void *)ksp_create_claim,
+        (void *)ksp_verify_claim,
+        nullptr,
+    }
+};
+} // namespace
+
+static LONG nc_get_schannel_iface(const WCHAR *prov, void **tbl, ULONG flags);
+
 static LONG nc_get_iface(const WCHAR *prov, void **tbl, ULONG flags)
 {
     (void)flags;
@@ -2615,8 +2996,21 @@ static LONG nc_get_iface(const WCHAR *prov, void **tbl, ULONG flags)
     return NTE_NOT_SUPPORTED__;
 }
 static WINAPI LONG tt_GetIsolationServerInterface(const WCHAR *prov, void **tbl, ULONG flags) { return nc_get_iface(prov, tbl, flags); }
-static WINAPI LONG tt_GetKeyStorageInterface(const WCHAR *prov, void **tbl, ULONG flags) { return nc_get_iface(prov, tbl, flags); }
-static WINAPI LONG tt_GetSChannelInterface(const WCHAR *prov, void **tbl, ULONG flags) { return nc_get_iface(prov, tbl, flags); }
+static WINAPI LONG tt_GetKeyStorageInterface(const WCHAR *prov, void **tbl, ULONG flags)
+{
+    (void)flags;
+    if (!tbl || !tt_mem_writable(tbl, sizeof(*tbl))) return NTE_INVALID_PARAMETER__;
+    *tbl = nullptr;
+    if (prov) {
+        std::string ps;
+        if (!cng_read_wstr(prov, ps)) return NTE_INVALID_PARAMETER__;
+        if (!ps.empty() && strcasecmp(ps.c_str(), KSP) != 0 && strcasecmp(ps.c_str(), PCP) != 0)
+            return NTE_NOT_FOUND__;
+    }
+    *tbl = (void *)&ksp_func_table;
+    return 0;
+}
+static WINAPI LONG tt_GetSChannelInterface(const WCHAR *prov, void **tbl, ULONG flags) { return nc_get_schannel_iface(prov, tbl, flags); }
 static WINAPI LONG tt_NCryptSetAuditingInterface(void *iface)
 {
     if (!iface || !tt_mem_readable(iface, sizeof(void *))) return NTE_INVALID_PARAMETER__;

@@ -3122,6 +3122,104 @@ static WINAPI NTSTATUS_ tt_BCryptDestroyHash_wrap(void *h)
     return tt_BCryptDestroyHash(h);
 }
 
+static WINAPI NTSTATUS_ tt_BCryptOpenAlgorithmProvider_wrap(void **out, const WCHAR *id, const WCHAR *impl, ULONG flags)
+{
+    size_t idlen = 0;
+    if (id && tt_safe_cwcsnlen(id, 256, &idlen) && idlen > 0 && idlen < 256) {
+        WCHAR idbuf[256] = {};
+        memcpy(idbuf, id, idlen * sizeof(WCHAR));
+        std::string n = wstr8(idbuf);
+        for (auto &c : n) c = (char)toupper((unsigned char)c);
+        if (n == "ML-KEM") {
+            if (!out || !tt_mem_writable(out, sizeof *out)) return ST_INVALID_PARAMETER;
+            if (flags) return ST_INVALID_PARAMETER;
+            if (impl) {
+                size_t imlen = 0;
+                if (!tt_safe_cwcsnlen(impl, 256, &imlen) || imlen >= 256)
+                    return (NTSTATUS_)0xC0000225u; /* STATUS_NOT_FOUND */
+                WCHAR imbuf[256] = {};
+                if (imlen) memcpy(imbuf, impl, imlen * sizeof(WCHAR));
+                std::string imp = wstr8(imbuf);
+                if (!imp.empty() && strcasecmp(imp.c_str(), "Microsoft Primitive Provider") != 0)
+                    return (NTSTATUS_)0xC0000225u; /* STATUS_NOT_FOUND */
+            }
+            cng_alg *a = alg_new(&mlkem_alg_desc, 0);
+            if (!a) return ST_NO_MEMORY;
+            publish(a, MAGIC_ALG);
+            *out = a;
+            return ST_OK;
+        }
+    }
+    return tt_BCryptOpenAlgorithmProvider(out, id, impl, flags);
+}
+
+static WINAPI NTSTATUS_ tt_BCryptGetProperty_wrap(void *h, const WCHAR *prop, BYTE *out, ULONG cb, ULONG *res, ULONG flags)
+{
+    size_t plen = 0;
+    if (!flags && prop && res && tt_mem_writable(res, sizeof *res) && tt_safe_cwcsnlen(prop, 256, &plen) && plen > 0) {
+        std::vector<WCHAR> pbuf(plen + 1, 0);
+        memcpy(pbuf.data(), prop, plen * sizeof(WCHAR));
+        const WCHAR *pname = pbuf.data();
+        if (ref<cng_akey> k{ akey_get(h) }) {
+            if (k->kind == AK_MLKEM) {
+                int ps = 0;
+                {
+                    tt::ScopedLock l(k->lock);
+                    ps = k->mlkem_set;
+                }
+                if (is(pname, "ParameterSetName")) {
+                    const char *psn = mlkem_ps_name(ps);
+                    if (!psn) return ST_NOT_SUPPORTED;
+                    return put_wstr(psn, out, cb, res);
+                }
+                if (is(pname, "SignatureLength")) return ST_NOT_SUPPORTED;
+                if (is(pname, "SharedSecretLength")) return put_dword(32u, out, cb, res);
+                if (is(pname, "CipherTextLength") && ps) return put_dword(mlkem_ct_bytes(ps), out, cb, res);
+                if (is(pname, "EncapsulationKeyLength") && ps) return put_dword(mlkem_ek_bytes(ps), out, cb, res);
+                if (is(pname, "DecapsulationKeyLength") && ps) return put_dword(mlkem_dk_bytes(ps), out, cb, res);
+            }
+        }
+    }
+    return tt_BCryptGetProperty(h, prop, out, cb, res, flags);
+}
+
+static WINAPI NTSTATUS_ tt_BCryptSetProperty_wrap(void *h, const WCHAR *prop, BYTE *in, ULONG cb, ULONG flags)
+{
+    size_t plen = 0;
+    if (prop && tt_safe_cwcsnlen(prop, 256, &plen) && plen > 0 && !small_handle(h)) {
+        std::vector<WCHAR> pbuf(plen + 1, 0);
+        memcpy(pbuf.data(), prop, plen * sizeof(WCHAR));
+        const WCHAR *pname = pbuf.data();
+        if (is(pname, "ParameterSetName")) {
+            if (ref<cng_akey> k{ akey_get(h) }) {
+                if (flags) return ST_INVALID_PARAMETER;
+                if (!in) return ST_INVALID_PARAMETER;
+                if (cb && (cb > 256 || !tt_mem_readable(in, cb))) return ST_INVALID_PARAMETER;
+                if (!cb && !tt_safe_cwcsnlen((const WCHAR *)in, 128, nullptr)) return ST_INVALID_PARAMETER;
+                int ps = mlkem_parse_ps(prop_str(in, cb));
+                tt::ScopedLock l(k->lock);
+                if (k->kind != AK_MLKEM) return ST_NOT_SUPPORTED;
+                if (k->finalized) return ST_INVALID_HANDLE;
+                if (!ps) return ST_INVALID_PARAMETER;
+                k->mlkem_set = ps;
+                k->bits = ps;
+                return ST_OK;
+            }
+        }
+        if (is(pname, "ECCParameters")) {
+            if (ref<cng_akey> k{ akey_get(h) }) {
+                if (flags) return ST_INVALID_PARAMETER;
+                if (!in || !cb || !tt_mem_readable(in, cb)) return ST_INVALID_PARAMETER;
+                if (!tt::try_alloc_probe(cb)) return ST_NO_MEMORY;
+                std::vector<BYTE> snap(in, in + cb);
+                tt::ScopedLock l(k->lock);
+                return set_ecc_explicit_params(k.get(), snap.data(), cb);
+            }
+        }
+    }
+    return tt_BCryptSetProperty(h, prop, in, cb, flags);
+}
+
 static WINAPI NTSTATUS_ tt_BCryptEncapsulate(void *hKey, BYTE *pbSecretKey, ULONG cbSecretKey, ULONG *pcbSecretKey,
                                              BYTE *pbCipherText, ULONG cbCipherText, ULONG *pcbCipherText, ULONG dwFlags)
 {
@@ -3135,7 +3233,36 @@ static WINAPI NTSTATUS_ tt_BCryptEncapsulate(void *hKey, BYTE *pbSecretKey, ULON
         return ST_INVALID_PARAMETER;
     if (cbSecretKey && (!pbSecretKey || !tt_mem_writable(pbSecretKey, cbSecretKey))) return ST_INVALID_PARAMETER;
     if (cbCipherText && (!pbCipherText || !tt_mem_writable(pbCipherText, cbCipherText))) return ST_INVALID_PARAMETER;
-    return ST_NOT_SUPPORTED;
+    if (!ak || ak->kind != AK_MLKEM) return ST_NOT_SUPPORTED;
+    if (!ak->finalized || !ak->pk) return ST_INVALID_HANDLE;
+    int ps = ak->mlkem_set ? ak->mlkem_set : mlkem_ps_from_pkey(ak->pk);
+    ULONG ct_need = mlkem_ct_bytes(ps), ss_need = 32u;
+    if (!ct_need) return ST_INTERNAL_ERROR;
+    *pcbSecretKey = ss_need;
+    *pcbCipherText = ct_need;
+    if (!pbSecretKey && !pbCipherText) return ST_OK;
+    if (!pbSecretKey || !pbCipherText) return ST_INVALID_PARAMETER;
+    if (cbSecretKey < ss_need || cbCipherText < ct_need) return ST_BUFFER_TOO_SMALL;
+    if (!tt_mem_writable(pbSecretKey, ss_need) || !tt_mem_writable(pbCipherText, ct_need)) return ST_INVALID_PARAMETER;
+
+    EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new_from_pkey(NULL, ak->pk, NULL);
+    std::vector<BYTE> ct(ct_need), ss(ss_need);
+    size_t ct_len = ct.size(), ss_len = ss.size();
+    bool ok = ctx && EVP_PKEY_encapsulate_init(ctx, NULL) == 1 &&
+              EVP_PKEY_encapsulate(ctx, ct.data(), &ct_len, ss.data(), &ss_len) == 1 &&
+              ct_len == ct_need && ss_len == ss_need;
+    EVP_PKEY_CTX_free(ctx);
+    ERR_clear_error();
+    if (!ok) {
+        OPENSSL_cleanse(ss.data(), ss.size());
+        return ST_INTERNAL_ERROR;
+    }
+    memcpy(pbSecretKey, ss.data(), ss_need);
+    memcpy(pbCipherText, ct.data(), ct_need);
+    OPENSSL_cleanse(ss.data(), ss.size());
+    *pcbSecretKey = ss_need;
+    *pcbCipherText = ct_need;
+    return ST_OK;
 }
 
 static WINAPI NTSTATUS_ tt_BCryptDecapsulate(void *hKey, BYTE *pbCipherText, ULONG cbCipherText,
@@ -3148,7 +3275,34 @@ static WINAPI NTSTATUS_ tt_BCryptDecapsulate(void *hKey, BYTE *pbCipherText, ULO
     if (dwFlags != 0 || !pcbSecretKey || !tt_mem_writable(pcbSecretKey, sizeof(ULONG))) return ST_INVALID_PARAMETER;
     if (cbCipherText && (!pbCipherText || !tt_mem_readable(pbCipherText, cbCipherText))) return ST_INVALID_PARAMETER;
     if (cbSecretKey && (!pbSecretKey || !tt_mem_writable(pbSecretKey, cbSecretKey))) return ST_INVALID_PARAMETER;
-    return ST_NOT_SUPPORTED;
+    if (!ak || ak->kind != AK_MLKEM) return ST_NOT_SUPPORTED;
+    if (!ak->finalized || !ak->pk || !ak->priv) return ST_INVALID_HANDLE;
+    int ps = ak->mlkem_set ? ak->mlkem_set : mlkem_ps_from_pkey(ak->pk);
+    ULONG ct_need = mlkem_ct_bytes(ps), ss_need = 32u;
+    if (!ct_need) return ST_INTERNAL_ERROR;
+    *pcbSecretKey = ss_need;
+    if (!pbSecretKey) return ST_OK;
+    if (!pbCipherText || cbCipherText != ct_need) return ST_INVALID_PARAMETER;
+    if (cbSecretKey < ss_need) return ST_BUFFER_TOO_SMALL;
+    if (!tt_mem_writable(pbSecretKey, ss_need)) return ST_INVALID_PARAMETER;
+
+    std::vector<BYTE> ct_snap(pbCipherText, pbCipherText + ct_need);
+    EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new_from_pkey(NULL, ak->pk, NULL);
+    std::vector<BYTE> ss(ss_need);
+    size_t ss_len = ss.size();
+    bool ok = ctx && EVP_PKEY_decapsulate_init(ctx, NULL) == 1 &&
+              EVP_PKEY_decapsulate(ctx, ss.data(), &ss_len, ct_snap.data(), ct_snap.size()) == 1 &&
+              ss_len == ss_need;
+    EVP_PKEY_CTX_free(ctx);
+    ERR_clear_error();
+    if (!ok) {
+        OPENSSL_cleanse(ss.data(), ss.size());
+        return ST_INTERNAL_ERROR;
+    }
+    memcpy(pbSecretKey, ss.data(), ss_need);
+    OPENSSL_cleanse(ss.data(), ss.size());
+    *pcbSecretKey = ss_need;
+    return ST_OK;
 }
 
 /* ---- Windows 24H2 NCrypt ML-KEM & TLS 1.3 / Session Ticket SSL Provider APIs (20 exports) ---- */
@@ -3164,7 +3318,13 @@ static WINAPI LONG tt_NCryptEncapsulate(ULONG_PTR hKey, BYTE *pbSecretKey, DWORD
         return NTE_INVALID_PARAMETER__;
     if (cbSecretKey && (!pbSecretKey || !tt_mem_writable(pbSecretKey, cbSecretKey))) return NTE_INVALID_PARAMETER__;
     if (cbCipherText && (!pbCipherText || !tt_mem_writable(pbCipherText, cbCipherText))) return NTE_INVALID_PARAMETER__;
-    return NTE_NOT_SUPPORTED__;
+    if (!k->finalized) return NTE_BAD_KEY_STATE___;
+    if (!k->k || k->k->kind != AK_MLKEM) return NTE_NOT_SUPPORTED__;
+    ULONG ss_r = 0, ct_r = 0;
+    NTSTATUS_ st = tt_BCryptEncapsulate(k->k, pbSecretKey, cbSecretKey, &ss_r, pbCipherText, cbCipherText, &ct_r, 0);
+    *pcbSecretKey = ss_r;
+    *pcbCipherText = ct_r;
+    return nt2nte(st);
 }
 
 static WINAPI LONG tt_NCryptDecapsulate(ULONG_PTR hKey, BYTE *pbCipherText, DWORD cbCipherText,
@@ -3176,7 +3336,67 @@ static WINAPI LONG tt_NCryptDecapsulate(ULONG_PTR hKey, BYTE *pbCipherText, DWOR
     if (dwFlags != 0 || !pcbSecretKey || !tt_mem_writable(pcbSecretKey, sizeof(DWORD))) return NTE_INVALID_PARAMETER__;
     if (cbCipherText && (!pbCipherText || !tt_mem_readable(pbCipherText, cbCipherText))) return NTE_INVALID_PARAMETER__;
     if (cbSecretKey && (!pbSecretKey || !tt_mem_writable(pbSecretKey, cbSecretKey))) return NTE_INVALID_PARAMETER__;
-    return NTE_NOT_SUPPORTED__;
+    if (!k->finalized) return NTE_BAD_KEY_STATE___;
+    if (!k->k || k->k->kind != AK_MLKEM) return NTE_NOT_SUPPORTED__;
+    ULONG ss_r = 0;
+    NTSTATUS_ st = tt_BCryptDecapsulate(k->k, pbCipherText, cbCipherText, pbSecretKey, cbSecretKey, &ss_r, 0);
+    *pcbSecretKey = ss_r;
+    return nt2nte(st);
+}
+
+static LONG nc_get_schannel_iface(const WCHAR *prov, void **tbl, ULONG flags)
+{
+    (void)flags;
+    if (!tbl || !tt_mem_writable(tbl, sizeof(*tbl))) return NTE_INVALID_PARAMETER__;
+    *tbl = nullptr;
+    if (prov) {
+        std::string ps;
+        if (!cng_read_wstr(prov, ps)) return NTE_INVALID_PARAMETER__;
+        if (!ps.empty() && strcasecmp(ps.c_str(), "Microsoft SSL Protocol Provider") != 0)
+            return NTE_NOT_FOUND__;
+    }
+    struct NC_SSL_FUNC_TABLE {
+        USHORT MajorVersion, MinorVersion;
+        void *fn[32];
+    };
+    static const NC_SSL_FUNC_TABLE ssl_func_table = {
+        1, 0, {
+            (void *)tt_SslOpenProvider,
+            (void *)tt_SslFreeObject,
+            (void *)tt_SslFreeBuffer,
+            (void *)tt_SslIncrementProviderReferenceCount,
+            (void *)tt_SslDecrementProviderReferenceCount,
+            (void *)tt_SslEnumProtocolProviders,
+            (void *)tt_SslEnumCipherSuites,
+            (void *)tt_SslEnumEccCurves,
+            (void *)tt_SslLookupCipherSuiteInfo,
+            (void *)tt_SslLookupCipherLengths,
+            (void *)tt_SslGetCipherSuitePRFHashAlgorithm,
+            (void *)tt_SslGetProviderProperty,
+            (void *)tt_SslGetKeyProperty,
+            (void *)tt_SslOpenPrivateKey,
+            (void *)tt_SslCreateEphemeralKey,
+            (void *)tt_SslCreateHandshakeHash,
+            (void *)tt_SslHashHandshake,
+            (void *)tt_SslComputeSessionHash,
+            (void *)tt_SslComputeFinishedHash,
+            (void *)tt_SslCreateClientAuthHash,
+            (void *)tt_SslComputeClientAuthHash,
+            (void *)tt_SslGeneratePreMasterKey,
+            (void *)tt_SslGenerateMasterKey,
+            (void *)tt_SslImportMasterKey,
+            (void *)tt_SslGenerateSessionKeys,
+            (void *)tt_SslExportKey,
+            (void *)tt_SslImportKey,
+            (void *)tt_SslEncryptPacket,
+            (void *)tt_SslDecryptPacket,
+            (void *)tt_SslSignHash,
+            (void *)tt_SslVerifySignature,
+            (void *)tt_SslExportKeyingMaterial,
+        }
+    };
+    *tbl = (void *)&ssl_func_table;
+    return 0;
 }
 
 namespace {
@@ -3721,10 +3941,10 @@ static WINAPI LONG tt_SslUnprotectSessionTicket(ULONG_PTR hProv, ULONG_PTR hKey,
 /* ---- bcryptprimitives!Get*Interface: the primitive provider's dispatch tables (bcrypt_provider.h
  * BCRYPT_*_FUNCTION_TABLE: an interface version, then function pointers), routed to the BCrypt* entry
  * points above. shortcut: the KDF and KEM table layouts follow the other tables' pattern, unverified. */
-static WINAPI NTSTATUS_ bcp_open(void **out, const WCHAR *id, ULONG flags) { return tt_BCryptOpenAlgorithmProvider(out, id, nullptr, flags); }
+static WINAPI NTSTATUS_ bcp_open(void **out, const WCHAR *id, ULONG flags) { return tt_BCryptOpenAlgorithmProvider_wrap(out, id, nullptr, flags); }
 namespace {
 struct bcp_table { USHORT major, minor; void *fn[14]; };
-#define BCP_PROV (void *)bcp_open, (void *)tt_BCryptGetProperty, (void *)tt_BCryptSetProperty, (void *)tt_BCryptCloseAlgorithmProvider
+#define BCP_PROV (void *)bcp_open, (void *)tt_BCryptGetProperty_wrap, (void *)tt_BCryptSetProperty_wrap, (void *)tt_BCryptCloseAlgorithmProvider
 const bcp_table bcp_tables[] = {   /* indexed by kind - 1: the CLS_* order, then 8 = key encapsulation */
     { 1, 0, { BCP_PROV, (void *)tt_BCryptGenerateSymmetricKey, (void *)tt_BCryptEncrypt, (void *)tt_BCryptDecrypt,
               (void *)tt_BCryptImportKey, (void *)tt_BCryptExportKey, (void *)tt_BCryptDuplicateKey, (void *)tt_BCryptDestroyKey } },
@@ -3771,7 +3991,8 @@ extern "C" NTSTATUS tt_bcp_get_interface(int kind, const WCHAR *alg, void **out)
 }
 
 TT_EXPORTS("bcrypt", bcrypt_cng,
-    TT_X(BCryptOpenAlgorithmProvider), TT_X(BCryptCloseAlgorithmProvider), TT_X(BCryptGetProperty), TT_X(BCryptSetProperty),
+    { "BCryptOpenAlgorithmProvider", (void *)tt_BCryptOpenAlgorithmProvider_wrap }, TT_X(BCryptCloseAlgorithmProvider),
+    { "BCryptGetProperty", (void *)tt_BCryptGetProperty_wrap }, { "BCryptSetProperty", (void *)tt_BCryptSetProperty_wrap },
     TT_X(BCryptCreateHash), TT_X(BCryptCreateMultiHash), TT_X(BCryptHashData), TT_X(BCryptFinishHash),
     TT_X(BCryptProcessMultiOperations), { "BCryptDestroyHash", (void *)tt_BCryptDestroyHash_wrap }, TT_X(BCryptDuplicateHash),
     TT_X(BCryptEncapsulate), TT_X(BCryptDecapsulate),
@@ -3828,7 +4049,8 @@ TT_EXPORTS("ncrypt", ncrypt,
     TT_X(SslExpandWriteKey), TT_X(SslExtractEarlyKey), TT_X(SslExtractHandshakeKey), TT_X(SslExtractMasterKey),
     TT_X(SslGetSessionTicketProtectionHeaderSize), TT_X(SslProtectSessionTicket), TT_X(SslUnprotectSessionTicket),
     /* BCRYPT.* forwarders exported by ncrypt.dll on Windows 10.0.26100 (60 exports) */
-    TT_X(BCryptOpenAlgorithmProvider), TT_X(BCryptCloseAlgorithmProvider), TT_X(BCryptGetProperty), TT_X(BCryptSetProperty),
+    { "BCryptOpenAlgorithmProvider", (void *)tt_BCryptOpenAlgorithmProvider_wrap }, TT_X(BCryptCloseAlgorithmProvider),
+    { "BCryptGetProperty", (void *)tt_BCryptGetProperty_wrap }, { "BCryptSetProperty", (void *)tt_BCryptSetProperty_wrap },
     TT_X(BCryptCreateHash), TT_X(BCryptCreateMultiHash), TT_X(BCryptHashData), TT_X(BCryptFinishHash),
     TT_X(BCryptProcessMultiOperations), { "BCryptDestroyHash", (void *)tt_BCryptDestroyHash_wrap }, TT_X(BCryptDuplicateHash),
     TT_X(BCryptEncapsulate), TT_X(BCryptDecapsulate),

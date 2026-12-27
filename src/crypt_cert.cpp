@@ -867,13 +867,32 @@ static WINAPI BOOL tt_CryptVerifyCertificateSignatureEx(ULONG_PTR prov, DWORD en
                   key_snap = ici.SubjectPublicKeyInfo; key = &key_snap;
               }
               break; }   /* ISSUER_CERT */
-    case 3: return fail(E_NOTIMPL_);                                                       /* ISSUER_CHAIN */
+    case 3: {   /* ISSUER_CHAIN: leaf element rgpChain[0]->rgpElement[0]->pCertContext */
+              struct CH_ELEM { DWORD cbSize; const CERT_CONTEXT *pCertContext; };
+              struct CH_SIMPLE { DWORD cbSize; DWORD dwErr, dwInfo, cElement; CH_ELEM **rgpElement; };
+              struct CH_CTX { DWORD cbSize; DWORD dwErr, dwInfo, cChain; CH_SIMPLE **rgpChain; };
+              CH_CTX ch{}; CH_SIMPLE *s0 = nullptr, sc{}; CH_ELEM *e0 = nullptr, el{};
+              CERT_CONTEXT ic{}; CERT_INFO ici{};
+              if (issuer && tt_peek_copy(&ch, issuer, sizeof ch) &&
+                  ch.cbSize >= sizeof ch && ch.cChain > 0 && ch.rgpChain &&
+                  tt_peek_copy(&s0, ch.rgpChain, sizeof s0) && s0 &&
+                  tt_peek_copy(&sc, s0, sizeof sc) &&
+                  sc.cbSize >= sizeof sc && sc.cElement > 0 && sc.rgpElement &&
+                  tt_peek_copy(&e0, sc.rgpElement, sizeof e0) && e0 &&
+                  tt_peek_copy(&el, e0, sizeof el) &&
+                  el.cbSize >= sizeof el && el.pCertContext &&
+                  tt_peek_copy(&ic, el.pCertContext, sizeof ic) &&
+                  ic.pCertInfo && tt_peek_copy(&ici, ic.pCertInfo, sizeof ici)) {
+                  key_snap = ici.SubjectPublicKeyInfo; key = &key_snap;
+              }
+              break; }
     case 4: return fail(E_INVALIDARG_);                                                    /* ISSUER_NULL */
     default: return fail(E_INVALIDARG_);
     }
     if (!key) return fail(E_INVALIDARG_);
     DWORD err = 0;
     if (!verify_signed_blob(d, n, key, &err)) return fail(err);
+    tt_set_last_error(0);
     return TRUE;
 }
 static WINAPI BOOL tt_CryptVerifyCertificateSignature(ULONG_PTR prov, DWORD enc, const BYTE *d, DWORD n, const SPKI *key)

@@ -4,6 +4,7 @@
  */
 #include "titania.h"
 #include "util/guest_probe.h"
+#include "util/try_alloc.h"
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -105,16 +106,34 @@ struct SsoEntry {
     }
 };
 
+struct SspiCredUiEntry {
+    BYTE cred_type[16] = {};
+    DWORD logon_lo = 0;
+    LONG logon_hi = 0;
+    ULONG auth_error = 0;
+    std::u16string target;
+    std::vector<BYTE> flat_data;
+
+    void wipe()
+    {
+        if (!flat_data.empty()) explicit_bzero(flat_data.data(), flat_data.size());
+        flat_data.clear();
+    }
+};
+
 struct CredUiState {
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     bool controls_inited = false;
     std::vector<PendingCred> pending;
     std::unordered_map<std::string, SsoEntry> sso;
+    uintptr_t next_sspi_handle = 0x53430001u;
+    std::unordered_map<uintptr_t, SspiCredUiEntry> sspi_ctxs;
 
     ~CredUiState()
     {
         for (auto &p : pending) p.wipe();
         for (auto &kv : sso) kv.second.wipe();
+        for (auto &kv : sspi_ctxs) kv.second.wipe();
     }
 };
 
@@ -974,39 +993,305 @@ static WINAPI ULONG tt_SspiPromptForCredentialsA(const char *pszTargetName, void
                                         ppAuthIdentity, pfSave, dwFlags);
 }
 
+/* ---- SSPI CredUI context marshal/unmarshal & update ---- */
+namespace {
+constexpr ULONG SEC_E_OK_                   = 0x00000000u;
+constexpr ULONG SEC_E_INSUFFICIENT_MEMORY_  = 0x80090300u;
+constexpr ULONG SEC_E_INVALID_HANDLE_       = 0x80090301u;
+constexpr ULONG SEC_E_SECPKG_NOT_FOUND_     = 0x80090305u;
+constexpr ULONG SEC_E_INVALID_TOKEN_        = 0x80090308u;
+constexpr ULONG SEC_E_INVALID_PARAMETER_    = 0x80090361u;
+
+struct SSPI_UNICODE_STRING_ {
+    USHORT Length;
+    USHORT MaximumLength;
+    WCHAR *Buffer;
+};
+struct SSPI_BYTE_VECTOR_ {
+    ULONG  ByteArrayOffset;
+    USHORT ByteArrayLength;
+};
+struct SSPI_CREDUI_CONTEXT_VECTOR_ {
+    ULONG  CredUIContextArrayOffset;
+    USHORT CredUIContextCount;
+};
+struct SSPI_MARSHALED_CONTEXT_ {
+    BYTE   StructureType[16];
+    USHORT cbHeaderLength;
+    DWORD  LogonIdLo;
+    LONG   LogonIdHi;
+    BYTE   MarshaledDataType[16];
+    ULONG  MarshaledDataOffset;
+    USHORT MarshaledDataLength;
+};
+struct SSPI_CREDUI_CONTEXT_ {
+    USHORT               cbHeaderLength;
+    HANDLE               CredUIContextHandle;
+    void                *UIInfo;
+    ULONG                dwAuthError;
+    void                *pInputAuthIdentity;
+    SSPI_UNICODE_STRING_ *TargetName;
+};
+static_assert(sizeof(SSPI_CREDUI_CONTEXT_VECTOR_) == 8, "SEC_WINNT_CREDUI_CONTEXT_VECTOR ABI size");
+static_assert(sizeof(SSPI_BYTE_VECTOR_) == 8, "SEC_WINNT_AUTH_BYTE_VECTOR ABI size");
+static_assert(sizeof(SSPI_CREDUI_CONTEXT_) == (sizeof(void *) == 8 ? 48 : 24), "SEC_WINNT_CREDUI_CONTEXT ABI size");
+
+bool is_known_sspi_cred_type(const BYTE g[16])
+{
+    /* SEC_WINNT_AUTH_DATA_TYPE_PASSWORD, CERT, CSP_DATA */
+    static const BYTE k_known[3][16] = {
+        { 0x2f, 0xc3, 0xbf, 0x28, 0xf6, 0x10, 0x38, 0x47, 0x98, 0xd1, 0x1a, 0xc0, 0x61, 0xdf, 0x71, 0x6a },
+        { 0xad, 0x69, 0x5f, 0x23, 0xfb, 0x73, 0xbc, 0x4d, 0x82, 0x03, 0x06, 0x29, 0xe7, 0x39, 0x33, 0x9b },
+        { 0x79, 0x98, 0xfd, 0x68, 0x9c, 0x07, 0xfe, 0x4d, 0x82, 0x81, 0x57, 0x8a, 0xad, 0xc1, 0xc1, 0x00 },
+    };
+    for (int i = 0; i < 3; i++)
+        if (memcmp(g, k_known[i], 16) == 0) return true;
+    return false;
+}
+} /* namespace */
+
 static WINAPI ULONG tt_SspiGetCredUIContext(HANDLE ContextHandle, const void *CredType, void *Luid,
                                             void **CredUIContextHandles, HANDLE *TokenHandle)
 {
-    (void)ContextHandle; (void)Luid;
     if (CredUIContextHandles && tt_mem_writable(CredUIContextHandles, sizeof(*CredUIContextHandles)))
         *CredUIContextHandles = nullptr;
-    if (TokenHandle && tt_mem_writable(TokenHandle, sizeof(*TokenHandle)))
+    if (TokenHandle) {
+        if (!tt_mem_writable(TokenHandle, sizeof(*TokenHandle))) return SEC_E_INVALID_HANDLE_;
         *TokenHandle = nullptr;
-    if (!CredType || !tt_mem_readable(CredType, 16)) return 0x80090305u; /* SEC_E_SECPKG_NOT_FOUND */
+    }
+    if (!CredType || !tt_mem_readable(CredType, 16)) return SEC_E_SECPKG_NOT_FOUND_;
     if (!CredUIContextHandles || !tt_mem_writable(CredUIContextHandles, sizeof(*CredUIContextHandles)))
-        return 0x80090302u;
-    return 0x80090302u; /* SEC_E_UNSUPPORTED_FUNCTION */
+        return SEC_E_INVALID_HANDLE_;
+    if (Luid && !tt_mem_readable(Luid, 8)) return SEC_E_INVALID_HANDLE_;
+
+    BYTE want_type[16];
+    memcpy(want_type, CredType, 16);
+    if (!ContextHandle) return SEC_E_INVALID_HANDLE_;
+
+    std::vector<BYTE> data;
+    BYTE stored_type[16] = {};
+    bool found = false;
+    bool oom = false;
+    {
+        auto &st = credui_state();
+        tt::ScopedLock lk(st.mu);
+        auto it = st.sspi_ctxs.find((uintptr_t)ContextHandle);
+        if (it != st.sspi_ctxs.end()) {
+            found = true;
+            memcpy(stored_type, it->second.cred_type, 16);
+            size_t sz = it->second.flat_data.size();
+            if (sz) {
+                if (!tt::try_alloc_probe(sz)) oom = true;
+                else data.assign(it->second.flat_data.begin(), it->second.flat_data.end());
+            }
+        }
+    }
+    if (oom) return SEC_E_INSUFFICIENT_MEMORY_;
+    if (!found) {
+        if (!is_known_sspi_cred_type(want_type)) return SEC_E_SECPKG_NOT_FOUND_;
+        return SEC_E_INVALID_HANDLE_;
+    }
+    if (!is_known_sspi_cred_type(want_type) && memcmp(want_type, stored_type, 16) != 0) {
+        if (!data.empty()) explicit_bzero(data.data(), data.size());
+        return SEC_E_SECPKG_NOT_FOUND_;
+    }
+    if (data.size() > 0xFFFFu) {
+        explicit_bzero(data.data(), data.size());
+        return SEC_E_INSUFFICIENT_MEMORY_;
+    }
+
+    size_t hdr_sz = sizeof(SSPI_CREDUI_CONTEXT_VECTOR_) + sizeof(SSPI_BYTE_VECTOR_);
+    size_t total = 0;
+    if (!tt::checked_add(hdr_sz, data.size(), &total)) {
+        if (!data.empty()) explicit_bzero(data.data(), data.size());
+        return SEC_E_INSUFFICIENT_MEMORY_;
+    }
+    BYTE *buf = (BYTE *)tt_local_alloc(total, true);
+    if (!buf) {
+        if (!data.empty()) explicit_bzero(data.data(), data.size());
+        return SEC_E_INSUFFICIENT_MEMORY_;
+    }
+    SSPI_CREDUI_CONTEXT_VECTOR_ vec{};
+    vec.CredUIContextArrayOffset = (ULONG)sizeof(SSPI_CREDUI_CONTEXT_VECTOR_);
+    vec.CredUIContextCount = 1;
+    SSPI_BYTE_VECTOR_ bv{};
+    bv.ByteArrayOffset = (ULONG)hdr_sz;
+    bv.ByteArrayLength = (USHORT)data.size();
+    memcpy(buf, &vec, sizeof vec);
+    memcpy(buf + sizeof vec, &bv, sizeof bv);
+    if (!data.empty()) {
+        memcpy(buf + hdr_sz, data.data(), data.size());
+        explicit_bzero(data.data(), data.size());
+    }
+    *CredUIContextHandles = buf;
+
+    if (TokenHandle && tt_mem_writable(TokenHandle, sizeof(*TokenHandle))) {
+        typedef HANDLE (WINAPI *gcp_t)(void);
+        typedef BOOL (WINAPI *opt_t)(HANDLE, DWORD, HANDLE *);
+        auto gcp = (gcp_t)tt_builtin_lookup("kernel32", "GetCurrentProcess");
+        auto opt = (opt_t)tt_builtin_lookup("advapi32", "OpenProcessToken");
+        HANDLE tok = nullptr;
+        if (gcp && opt && opt(gcp(), 0x0008u /* TOKEN_QUERY */, &tok))
+            *TokenHandle = tok;
+    }
+    return SEC_E_OK_;
 }
 
 static WINAPI ULONG tt_SspiUpdateCredentials(HANDLE ContextHandle, const void *CredType,
                                              ULONG FlatCredUIContextLength, const BYTE *FlatCredUIContext)
 {
-    (void)ContextHandle;
-    if (!CredType || !tt_mem_readable(CredType, 16)) return 0x80090302u;
+    if (!ContextHandle) return SEC_E_INVALID_PARAMETER_;
+    if (!CredType || !tt_mem_readable(CredType, 16)) return SEC_E_INVALID_PARAMETER_;
     if (FlatCredUIContextLength && (!FlatCredUIContext || !tt_mem_readable(FlatCredUIContext, FlatCredUIContextLength)))
-        return 0x80090302u;
-    return 0x80090302u; /* SEC_E_UNSUPPORTED_FUNCTION */
+        return SEC_E_INVALID_PARAMETER_;
+
+    BYTE ctype[16];
+    memcpy(ctype, CredType, 16);
+    std::vector<BYTE> staged;
+    if (FlatCredUIContextLength) {
+        if (!tt::try_alloc_probe(FlatCredUIContextLength)) return SEC_E_INSUFFICIENT_MEMORY_;
+        staged.resize(FlatCredUIContextLength);
+        memcpy(staged.data(), FlatCredUIContext, FlatCredUIContextLength);
+    }
+
+    auto &st = credui_state();
+    tt::ScopedLock lk(st.mu);
+    auto it = st.sspi_ctxs.find((uintptr_t)ContextHandle);
+    if (it == st.sspi_ctxs.end()) {
+        if (!staged.empty()) explicit_bzero(staged.data(), staged.size());
+        return SEC_E_INVALID_HANDLE_;
+    }
+    it->second.wipe();
+    memcpy(it->second.cred_type, ctype, 16);
+    it->second.flat_data = std::move(staged);
+    return SEC_E_OK_;
 }
 
 static WINAPI ULONG tt_SspiUnmarshalCredUIContext(const BYTE *MarshaledCredUIContext,
                                                   ULONG MarshaledCredUIContextLength, void **CredUIContext)
 {
-    if (!CredUIContext || !tt_mem_writable(CredUIContext, sizeof(*CredUIContext))) return 0x80090302u;
+    if (!CredUIContext || !tt_mem_writable(CredUIContext, sizeof(*CredUIContext))) return SEC_E_INVALID_TOKEN_;
     *CredUIContext = nullptr;
-    if (MarshaledCredUIContextLength &&
-        (!MarshaledCredUIContext || !tt_mem_readable(MarshaledCredUIContext, MarshaledCredUIContextLength)))
-        return 0x80090302u;
-    return 0x80090302u; /* SEC_E_UNSUPPORTED_FUNCTION */
+    if (!MarshaledCredUIContext || MarshaledCredUIContextLength < sizeof(SSPI_CREDUI_CONTEXT_) ||
+        !tt_mem_readable(MarshaledCredUIContext, MarshaledCredUIContextLength))
+        return SEC_E_INVALID_TOKEN_;
+
+    if (!tt::try_alloc_probe(MarshaledCredUIContextLength)) return SEC_E_INSUFFICIENT_MEMORY_;
+    std::vector<BYTE> snap(MarshaledCredUIContextLength);
+    memcpy(snap.data(), MarshaledCredUIContext, MarshaledCredUIContextLength);
+
+    SspiCredUiEntry entry;
+    bool parsed = false;
+
+    /* Format 1: CREDUIWIN_MARSHALED_CONTEXT */
+    if (snap.size() >= sizeof(SSPI_MARSHALED_CONTEXT_)) {
+        SSPI_MARSHALED_CONTEXT_ mc{};
+        memcpy(&mc, snap.data(), sizeof mc);
+        size_t data_end = 0;
+        if (mc.cbHeaderLength >= sizeof(SSPI_MARSHALED_CONTEXT_) &&
+            mc.cbHeaderLength <= snap.size() &&
+            tt::checked_add((size_t)mc.MarshaledDataOffset, (size_t)mc.MarshaledDataLength, &data_end) &&
+            data_end <= snap.size() &&
+            (mc.MarshaledDataLength == 0 || mc.MarshaledDataOffset >= mc.cbHeaderLength)) {
+            memcpy(entry.cred_type, mc.MarshaledDataType, 16);
+            entry.logon_lo = mc.LogonIdLo;
+            entry.logon_hi = mc.LogonIdHi;
+            if (mc.MarshaledDataLength) {
+                if (!tt::try_alloc_probe(mc.MarshaledDataLength)) {
+                    explicit_bzero(snap.data(), snap.size());
+                    return SEC_E_INSUFFICIENT_MEMORY_;
+                }
+                entry.flat_data.assign(snap.data() + mc.MarshaledDataOffset, snap.data() + data_end);
+            }
+            parsed = true;
+        }
+    }
+
+    /* Format 2: Flat SEC_WINNT_CREDUI_CONTEXT */
+    if (!parsed) {
+        SSPI_CREDUI_CONTEXT_ sc{};
+        memcpy(&sc, snap.data(), sizeof sc);
+        if (sc.cbHeaderLength == sizeof(SSPI_CREDUI_CONTEXT_)) {
+            entry.auth_error = sc.dwAuthError;
+            if (sc.TargetName && tt_mem_readable(sc.TargetName, sizeof(SSPI_UNICODE_STRING_))) {
+                SSPI_UNICODE_STRING_ us{};
+                memcpy(&us, sc.TargetName, sizeof us);
+                if (us.Length > 0xFFFCu) {
+                    explicit_bzero(snap.data(), snap.size());
+                    return SEC_E_INVALID_TOKEN_;
+                }
+                if (us.Length && us.Buffer && (us.Length % sizeof(WCHAR)) == 0 &&
+                    tt_mem_readable(us.Buffer, us.Length)) {
+                    size_t nch = us.Length / sizeof(WCHAR);
+                    if (!tt::try_alloc_probe(us.Length)) {
+                        explicit_bzero(snap.data(), snap.size());
+                        return SEC_E_INSUFFICIENT_MEMORY_;
+                    }
+                    entry.target.resize(nch);
+                    memcpy(&entry.target[0], us.Buffer, us.Length);
+                }
+            }
+            if (snap.size() > sizeof(SSPI_CREDUI_CONTEXT_)) {
+                size_t extra = snap.size() - sizeof(SSPI_CREDUI_CONTEXT_);
+                if (!tt::try_alloc_probe(extra)) {
+                    explicit_bzero(snap.data(), snap.size());
+                    entry.wipe();
+                    return SEC_E_INSUFFICIENT_MEMORY_;
+                }
+                entry.flat_data.assign(snap.data() + sizeof(SSPI_CREDUI_CONTEXT_), snap.data() + snap.size());
+            }
+            parsed = true;
+        }
+    }
+    explicit_bzero(snap.data(), snap.size());
+    if (!parsed) {
+        entry.wipe();
+        return SEC_E_INVALID_TOKEN_;
+    }
+
+    size_t total = sizeof(SSPI_CREDUI_CONTEXT_);
+    size_t tbytes = 0;
+    if (!entry.target.empty()) {
+        if (!tt::checked_mul(entry.target.size() + 1, sizeof(WCHAR), &tbytes) ||
+            !tt::checked_add(total, sizeof(SSPI_UNICODE_STRING_), &total) ||
+            !tt::checked_add(total, tbytes, &total)) {
+            entry.wipe();
+            return SEC_E_INSUFFICIENT_MEMORY_;
+        }
+    }
+    BYTE *out = (BYTE *)tt_local_alloc(total, true);
+    if (!out) {
+        entry.wipe();
+        return SEC_E_INSUFFICIENT_MEMORY_;
+    }
+
+    uintptr_t hval = 0;
+    std::u16string target_copy = entry.target;
+    ULONG auth_err = entry.auth_error;
+    {
+        auto &st = credui_state();
+        tt::ScopedLock lk(st.mu);
+        hval = st.next_sspi_handle++;
+        if (!hval) hval = st.next_sspi_handle++;
+        st.sspi_ctxs[hval] = std::move(entry);
+    }
+
+    SSPI_CREDUI_CONTEXT_ *ctx = (SSPI_CREDUI_CONTEXT_ *)out;
+    ctx->cbHeaderLength = sizeof(SSPI_CREDUI_CONTEXT_);
+    ctx->CredUIContextHandle = (HANDLE)hval;
+    ctx->dwAuthError = auth_err;
+    if (!target_copy.empty()) {
+        SSPI_UNICODE_STRING_ *us = (SSPI_UNICODE_STRING_ *)(out + sizeof(SSPI_CREDUI_CONTEXT_));
+        WCHAR *wbuf = (WCHAR *)(out + sizeof(SSPI_CREDUI_CONTEXT_) + sizeof(SSPI_UNICODE_STRING_));
+        memcpy(wbuf, target_copy.data(), target_copy.size() * sizeof(WCHAR));
+        wbuf[target_copy.size()] = 0;
+        us->Length = (USHORT)(target_copy.size() * sizeof(WCHAR));
+        us->MaximumLength = (USHORT)((target_copy.size() + 1) * sizeof(WCHAR));
+        us->Buffer = wbuf;
+        ctx->TargetName = us;
+    }
+    *CredUIContext = out;
+    return SEC_E_OK_;
 }
 
 static WINAPI BOOLEAN tt_SspiIsPromptingNeeded(ULONG ErrorOrNtStatus)

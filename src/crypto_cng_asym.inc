@@ -18,6 +18,31 @@ constexpr ULONG ECDH_PUB_GENERIC = 0x504B4345, ECDH_PRIV_GENERIC = 0x564B4345, E
 constexpr ULONG RSA_PUB_MAGIC = 0x31415352, RSA_PRIV_MAGIC = 0x32415352, RSA_FULL_MAGIC = 0x33415352;
 constexpr ULONG DH_PUB_MAGIC = 0x42504844, DH_PRIV_MAGIC = 0x56504844, DH_PARAMS_MAGIC = 0x4d504844;
 constexpr ULONG DSA_PUB_MAGIC = 0x42505344, DSA_PRIV_MAGIC = 0x56505344, DSA_PUB_V2 = 0x32425044, DSA_PRIV_V2 = 0x32565044, DSA_PARAMS_MAGIC = 0x4d505344, DSA_PARAMS_V2 = 0x324d5044;
+constexpr ULONG MLKEM_PUB_MAGIC = 0x504B4C4Du, MLKEM_PRIV_MAGIC = 0x524B4C4Du, MLKEM_SEED_MAGIC = 0x534B4C4Du;
+constexpr int AK_MLKEM = 6;
+constexpr BYTE CLS_KEM = 8;
+const alg_desc mlkem_alg_desc = { "ML-KEM", CLS_KEM, 0, 0, 0, AK_MLKEM, 0, 0, 0, 0, 0, 0, 512, 1024, 256, 0 };
+
+int mlkem_parse_ps(const std::string &s)
+{
+    if (!strcasecmp(s.c_str(), "512") || !strcasecmp(s.c_str(), "ML-KEM-512")) return 512;
+    if (!strcasecmp(s.c_str(), "768") || !strcasecmp(s.c_str(), "ML-KEM-768")) return 768;
+    if (!strcasecmp(s.c_str(), "1024") || !strcasecmp(s.c_str(), "ML-KEM-1024")) return 1024;
+    return 0;
+}
+const char *mlkem_ps_name(int ps) { return ps == 512 ? "512" : ps == 768 ? "768" : ps == 1024 ? "1024" : nullptr; }
+const char *mlkem_ossl_name(int ps) { return ps == 512 ? "ML-KEM-512" : ps == 768 ? "ML-KEM-768" : ps == 1024 ? "ML-KEM-1024" : nullptr; }
+ULONG mlkem_ek_bytes(int ps) { return ps == 512 ? 800u : ps == 768 ? 1184u : ps == 1024 ? 1568u : 0u; }
+ULONG mlkem_dk_bytes(int ps) { return ps == 512 ? 1632u : ps == 768 ? 2400u : ps == 1024 ? 3168u : 0u; }
+ULONG mlkem_ct_bytes(int ps) { return ps == 512 ? 768u : ps == 768 ? 1088u : ps == 1024 ? 1568u : 0u; }
+int mlkem_ps_from_pkey(EVP_PKEY *pk)
+{
+    if (!pk) return 0;
+    if (EVP_PKEY_is_a(pk, "ML-KEM-512")) return 512;
+    if (EVP_PKEY_is_a(pk, "ML-KEM-768")) return 768;
+    if (EVP_PKEY_is_a(pk, "ML-KEM-1024")) return 1024;
+    return 0;
+}
 
 /* the curves of BCRYPT_ECC_CURVE_NAME_LIST that OpenSSL implements */
 struct curve_def { const char *win, *ossl; WORD strength; };
@@ -66,6 +91,7 @@ int curve_bits(int c)
 unsigned ec_bytes(int bits) { return (unsigned)(bits + 7) / 8; }
 int curve_from_pkey(EVP_PKEY *pk)
 {
+    if (!pk) return -1;
     if (EVP_PKEY_is_a(pk, "X25519")) return CURVE_25519;
     char g[64] = ""; size_t l = 0;
     if (!EVP_PKEY_get_utf8_string_param(pk, OSSL_PKEY_PARAM_GROUP_NAME, g, sizeof g, &l)) return -1;
@@ -77,14 +103,27 @@ int curve_from_pkey(EVP_PKEY *pk)
 struct cng_akey : cng_obj, pooled<cng_akey> {
     cng_alg *prov = nullptr;                   /* a reference (nullptr for NCrypt's keys) */
     std::string alg;                           /* the provider's name (AlgorithmName) */
-    int kind = AK_NONE, bits = 0;              /* bits: RSA/DH/DSA modulus, ECC field size */
-    int curve = -1;                            /* ECC: index into curves */
+    int kind = AK_NONE, bits = 0;              /* bits: RSA/DH/DSA modulus, ECC field size, ML-KEM param set */
+    int curve = -1;                            /* ECC: index into curves (-1 for explicit non-named curves) */
+    int mlkem_set = 0;                         /* ML-KEM: 512 / 768 / 1024 */
     bool generic = false, priv = false;
     std::atomic<bool> finalized { false };     /* set last: the readers of pk take no lock */
     EVP_PKEY *pk = nullptr;
     EVP_PKEY *params = nullptr;                /* DH/DSA domain parameters set before BCryptFinalizeKeyPair */
+    EC_GROUP *custom_ec_group = nullptr;       /* explicit non-named prime short-Weierstrass EC_GROUP */
+    EC_POINT *custom_ec_pub = nullptr;         /* public point Q on custom_ec_group */
+    BIGNUM *custom_ec_priv = nullptr;          /* private scalar d on custom_ec_group */
+    std::vector<unsigned char> custom_ec_seed;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;   /* finalizing and the properties set before it */
-    ~cng_akey() { if (pk) EVP_PKEY_free(pk); if (params) EVP_PKEY_free(params); pthread_mutex_destroy(&lock); obj_put(prov); }
+    ~cng_akey() {
+        if (pk) EVP_PKEY_free(pk);
+        if (params) EVP_PKEY_free(params);
+        if (custom_ec_pub) EC_POINT_free(custom_ec_pub);
+        if (custom_ec_priv) BN_clear_free(custom_ec_priv);
+        if (custom_ec_group) EC_GROUP_free(custom_ec_group);
+        pthread_mutex_destroy(&lock);
+        obj_put(prov);
+    }
 };
 struct cng_secret : cng_obj, pooled<cng_secret> { std::vector<unsigned char> z; ~cng_secret() { OPENSSL_cleanse(z.data(), z.size()); } };
 cng_akey *akey_get(void *h) { return obj_get<cng_akey>(h, MAGIC_AKEY); }
@@ -93,7 +132,14 @@ void akey_publish(cng_akey *k) { publish(k, MAGIC_AKEY); }
 void akey_put(cng_akey *k) { if (k && k->magic.load() == MAGIC_AKEY) obj_destroy<cng_akey>(k, MAGIC_AKEY); else if (k) obj_put(k); }
 /* the key strength Windows reports: the size, except curve25519 (253) */
 int akey_strength(const cng_akey *k) { return k->curve >= 0 ? curves[k->curve].strength : k->bits; }
-bool asym_alg_init(cng_alg *a, const std::string &n) { const alg_desc *d = alg_find(n); if (!d || !d->asym) return false; a->d = d; return true; }
+bool asym_alg_init(cng_alg *a, const std::string &n)
+{
+    if (!strcasecmp(n.c_str(), "ML-KEM")) { a->d = &mlkem_alg_desc; return true; }
+    const alg_desc *d = alg_find(n);
+    if (!d || !d->asym) return false;
+    a->d = d;
+    return true;
+}
 
 struct bn_guard { BIGNUM *b = nullptr; ~bn_guard() { BN_clear_free(b); } };
 OSSL_PARAM *build(OSSL_PARAM_BLD *b) { OSSL_PARAM *p = OSSL_PARAM_BLD_to_param(b); OSSL_PARAM_BLD_free(b); return p; }
@@ -547,6 +593,9 @@ static WINAPI NTSTATUS_ tt_BCryptGenerateKeyPair(void *alg, void **out, ULONG bi
     else if (kind == AK_RSA && (bits < 512 || bits > 16384 || bits % 64)) st = ST_INVALID_PARAMETER;
     else if (kind == AK_DH && (bits < 512 || bits > 4096 || bits % 64)) st = ST_INVALID_PARAMETER;
     else if (kind == AK_DSA && (bits < 512 || bits > 3072 || bits % 64 || (bits > 1024 && bits != 2048 && bits != 3072))) st = ST_INVALID_PARAMETER;
+    else if (kind == AK_MLKEM) {
+        if (bits && bits != 512 && bits != 768 && bits != 1024) st = ST_INVALID_PARAMETER;
+    }
     else if (kind == AK_ECDH || kind == AK_ECDSA) {
         curve = a->d->curve ? curve_of_bits(a->d->curve) : a->curve.load() - 1;
         if (curve >= 0 && bits && bits != (ULONG)curve_bits(curve)) st = ST_INVALID_PARAMETER;
@@ -560,6 +609,7 @@ static WINAPI NTSTATUS_ tt_BCryptGenerateKeyPair(void *alg, void **out, ULONG bi
             obj_ref(a);
             k->prov = a; k->alg = a->d->name; k->kind = kind; k->generic = (kind == AK_ECDH || kind == AK_ECDSA) && !a->d->curve;
             k->curve = curve; k->bits = curve >= 0 ? curve_bits(curve) : (int)bits;
+            if (kind == AK_MLKEM) k->mlkem_set = (int)bits;
             publish(k, MAGIC_AKEY);
             *out = k;
         }
@@ -578,6 +628,23 @@ static NTSTATUS_ finalize_pair(cng_akey *k)
     switch (k->kind) {
     case AK_RSA: k->pk = EVP_PKEY_Q_keygen(NULL, NULL, "RSA", (size_t)k->bits); break;
     case AK_ECDH: case AK_ECDSA:
+        if (k->curve < 0 && k->custom_ec_group) {
+            const BIGNUM *ord = EC_GROUP_get0_order(k->custom_ec_group);
+            if (!ord || BN_is_zero(ord) || BN_is_one(ord)) return ST_INVALID_PARAMETER;
+            bn_guard d, ord1;
+            d.b = BN_new(); ord1.b = BN_dup(ord);
+            EC_POINT *q = EC_POINT_new(k->custom_ec_group);
+            bool ok = d.b && ord1.b && q && BN_sub_word(ord1.b, 1) && BN_rand_range(d.b, ord1.b) && BN_add_word(d.b, 1) &&
+                      EC_POINT_mul(k->custom_ec_group, q, d.b, NULL, NULL, NULL) == 1 &&
+                      !EC_POINT_is_at_infinity(k->custom_ec_group, q);
+            if (!ok) { EC_POINT_free(q); ERR_clear_error(); return ST_INTERNAL_ERROR; }
+            if (k->custom_ec_pub) EC_POINT_free(k->custom_ec_pub);
+            if (k->custom_ec_priv) BN_clear_free(k->custom_ec_priv);
+            k->custom_ec_pub = q;
+            k->custom_ec_priv = d.b; d.b = nullptr;
+            k->priv = true; k->finalized = true;
+            return ST_OK;
+        }
         if (k->curve < 0) return ST_INVALID_PARAMETER;   /* generic ECDH/ECDSA without a curve */
         k->pk = k->curve == CURVE_25519 ? EVP_PKEY_Q_keygen(NULL, NULL, "X25519") : EVP_PKEY_Q_keygen(NULL, NULL, "EC", curves[k->curve].ossl);
         break;
@@ -589,6 +656,13 @@ static NTSTATUS_ finalize_pair(cng_akey *k)
         if (!k->params && !(k->params = dsa_gen_params(k->bits))) return ST_INTERNAL_ERROR;
         k->pk = dsa_keygen(k->params);
         break;
+    case AK_MLKEM: {
+        const char *on = mlkem_ossl_name(k->mlkem_set);
+        if (!on) return ST_INVALID_PARAMETER;
+        k->pk = EVP_PKEY_Q_keygen(NULL, NULL, on);
+        k->bits = k->mlkem_set;
+        break;
+    }
     default: return ST_NOT_SUPPORTED;
     }
     ERR_clear_error();
@@ -769,16 +843,30 @@ NTSTATUS_ import_ecc_full(cng_alg *a, cng_akey *k, bool priv_type, const BYTE *i
     if (pk && (priv ? validate && !pkey_check(pk, true) : !pkey_check(pk, false))) { EVP_PKEY_free(pk); pk = nullptr; }
     ERR_clear_error();
     if (!pk) {
-        /* OpenSSL 4 takes explicit parameters only when they name a known curve: valid parameters of
-         * another curve are STATUS_NOT_SUPPORTED here (Windows takes them), invalid ones INVALID_PARAMETER */
+        /* OpenSSL 4 refuses non-named explicit curves in EVP_PKEY; build & retain EC_GROUP/EC_POINT/BIGNUM directly. */
         EC_GROUP *g = EC_GROUP_new_curve_GFp(bp.b, ba.b, bb.b, NULL);
         EC_POINT *pg = g ? EC_POINT_new(g) : nullptr, *pq = g ? EC_POINT_new(g) : nullptr;
         bool valid = pg && pq && EC_POINT_oct2point(g, pg, gen.data(), gen.size(), NULL) && EC_POINT_oct2point(g, pq, pub.data(), pub.size(), NULL) &&
+                     !EC_POINT_is_at_infinity(g, pg) && !EC_POINT_is_at_infinity(g, pq) &&
                      EC_POINT_is_on_curve(g, pg, NULL) == 1 && EC_POINT_is_on_curve(g, pq, NULL) == 1 &&
-                     EC_GROUP_set_generator(g, pg, bn.b, bh.b) == 1 && EC_GROUP_check_named_curve(g, 0, NULL) <= 0;   /* a named curve failed on its key */
-        EC_POINT_free(pg); EC_POINT_free(pq); EC_GROUP_free(g);
+                     EC_GROUP_set_generator(g, pg, bn.b, bh.b) == 1 && EC_GROUP_check_named_curve(g, 0, NULL) <= 0;
+        EC_POINT_free(pg);
         ERR_clear_error();
-        return valid ? ST_NOT_SUPPORTED : ST_INVALID_PARAMETER;
+        if (!valid) { EC_POINT_free(pq); EC_GROUP_free(g); return ST_INVALID_PARAMETER; }
+        if (a->d->curve) { EC_POINT_free(pq); EC_GROUP_free(g); return ST_INVALID_PARAMETER; }
+        if (h.cbseed) {
+            EC_GROUP_set_seed(g, S, h.cbseed);
+            k->custom_ec_seed.assign(S, S + h.cbseed);
+        }
+        k->custom_ec_group = g;
+        k->custom_ec_pub = pq;
+        if (priv) {
+            k->custom_ec_priv = BN_dup(bd.b);
+            if (!k->custom_ec_priv) return ST_NO_MEMORY;
+        }
+        k->curve = -1; k->bits = BN_num_bits(bp.b); k->priv = priv;
+        k->generic = true;
+        return ST_OK;
     }
     int curve = curve_from_pkey(pk);   /* explicit parameters of a known curve name it */
     if (a->d->curve && curve != curve_of_bits(a->d->curve)) { EVP_PKEY_free(pk); return ST_INVALID_PARAMETER; }
@@ -869,7 +957,133 @@ NTSTATUS_ import_dsa(cng_akey *k, const WCHAR *type, const BYTE *in, ULONG cbin)
     k->priv = priv; k->bits = (int)cbkey * 8;
     return ST_OK;
 }
+NTSTATUS_ import_mlkem(cng_akey *k, const WCHAR *type, const BYTE *in, ULONG cbin)
+{
+    struct mlkem_hdr { ULONG magic, cb_ps, cb_key; };
+    if (!in || cbin < sizeof(mlkem_hdr)) return ST_INVALID_PARAMETER;
+    mlkem_hdr h{};
+    memcpy(&h, in, sizeof h);
+    bool is_pub = blob_is(type, "MLKEMPUBLICBLOB") || blob_is(type, "MLKEMENCAPSULATIONBLOB") || blob_is(type, "PUBLICBLOB");
+    bool is_priv = blob_is(type, "MLKEMPRIVATEBLOB") || blob_is(type, "MLKEMDECAPSULATIONBLOB") || blob_is(type, "PRIVATEBLOB");
+    bool is_seed = blob_is(type, "MLKEMPRIVATESEEDBLOB");
+    if (!is_pub && !is_priv && !is_seed) return ST_NOT_SUPPORTED;
+    if ((is_pub && h.magic != MLKEM_PUB_MAGIC) ||
+        (is_priv && h.magic != MLKEM_PRIV_MAGIC) ||
+        (is_seed && h.magic != MLKEM_SEED_MAGIC))
+        return ST_INVALID_PARAMETER;
+    if (h.cb_ps < 4 || (h.cb_ps & 1) || h.cb_ps > 64 || !h.cb_key) return ST_INVALID_PARAMETER;
+    uint64_t need = (uint64_t)sizeof h + h.cb_ps + h.cb_key;
+    if (cbin != need) return ST_INVALID_PARAMETER;
+    std::string ps_str = prop_str(in + sizeof h, h.cb_ps);
+    int ps = mlkem_parse_ps(ps_str);
+    if (!ps) return ST_INVALID_PARAMETER;
+    ULONG want_key = is_pub ? mlkem_ek_bytes(ps) : is_seed ? 64u : mlkem_dk_bytes(ps);
+    if (h.cb_key != want_key) return ST_INVALID_PARAMETER;
+
+    const BYTE *key_bytes = in + sizeof h + h.cb_ps;
+    OSSL_PARAM_BLD *b = OSSL_PARAM_BLD_new();
+    if (!b) return ST_NO_MEMORY;
+    const char *pname = is_pub ? OSSL_PKEY_PARAM_PUB_KEY : is_seed ? OSSL_PKEY_PARAM_ML_KEM_SEED : OSSL_PKEY_PARAM_PRIV_KEY;
+    OSSL_PARAM_BLD_push_octet_string(b, pname, key_bytes, h.cb_key);
+    int sel = is_pub ? EVP_PKEY_PUBLIC_KEY : EVP_PKEY_KEYPAIR;
+    EVP_PKEY *pk = pkey_fromdata(mlkem_ossl_name(ps), sel, build(b));
+    ERR_clear_error();
+    if (!pk) return ST_INVALID_PARAMETER;
+    k->pk = pk;
+    k->mlkem_set = ps;
+    k->bits = ps;
+    k->priv = !is_pub;
+    return ST_OK;
+}
+/* Set explicit short-Weierstrass EC_GROUP from BCRYPT_ECC_PARAMETERS / ECCFULLKEY_BLOB parameter prefix */
+NTSTATUS_ set_ecc_explicit_params(cng_akey *k, const BYTE *in, ULONG cbin)
+{
+    if (k->finalized) return ST_INVALID_HANDLE;
+    if (!k->generic || (k->kind != AK_ECDH && k->kind != AK_ECDSA)) return ST_NOT_SUPPORTED;
+    /* Layout: BCRYPT_ECC_PARAMETERS / BCRYPT_ECCFULLKEY_BLOB header (32 bytes) followed by P, A, B, Gx, Gy, N, H [, Seed] */
+    if (!in || cbin < sizeof(eccfull_hdr)) return ST_INVALID_PARAMETER;
+    eccfull_hdr h{};
+    memcpy(&h, in, sizeof h);
+    if (h.version != ECC_FULLKEY_V1) return ST_INVALID_PARAMETER;
+    if (h.curve_type != ECC_PRIME_SHORT_WEIERSTRASS) return ST_NOT_SUPPORTED;
+    if (!h.cbfield || h.cbfield > 128 || !h.cborder || h.cborder > h.cbfield + 1 || !h.cbcofactor || h.cbcofactor > h.cbfield || h.cbseed > 1024)
+        return ST_INVALID_PARAMETER;
+    uint64_t need = sizeof h + 5ull * h.cbfield + h.cborder + h.cbcofactor + h.cbseed;
+    if (cbin != need) return ST_INVALID_PARAMETER;
+    const BYTE *P = in + sizeof h, *A = P + h.cbfield, *B = A + h.cbfield, *G = B + h.cbfield,
+               *N = G + 2 * h.cbfield, *H = N + h.cborder, *S = H + h.cbcofactor;
+    bn_guard bp, ba, bb, bn, bh;
+    bp.b = BN_bin2bn(P, (int)h.cbfield, NULL); ba.b = BN_bin2bn(A, (int)h.cbfield, NULL); bb.b = BN_bin2bn(B, (int)h.cbfield, NULL);
+    bn.b = BN_bin2bn(N, (int)h.cborder, NULL); bh.b = BN_bin2bn(H, (int)h.cbcofactor, NULL);
+    if (!bp.b || !ba.b || !bb.b || !bn.b || !bh.b) return ST_NO_MEMORY;
+    if (BN_is_zero(bn.b) || BN_is_zero(bh.b) || !BN_is_odd(bp.b) || BN_num_bits(bp.b) < 64 || BN_cmp(ba.b, bp.b) >= 0 || BN_cmp(bb.b, bp.b) >= 0)
+        return ST_INVALID_PARAMETER;
+    std::vector<unsigned char> gen(1 + 2 * h.cbfield);
+    gen[0] = 4;
+    memcpy(&gen[1], G, 2 * h.cbfield);
+    EC_GROUP *g = EC_GROUP_new_curve_GFp(bp.b, ba.b, bb.b, NULL);
+    EC_POINT *pg = g ? EC_POINT_new(g) : nullptr;
+    bool ok = pg && EC_POINT_oct2point(g, pg, gen.data(), gen.size(), NULL) &&
+              !EC_POINT_is_at_infinity(g, pg) && EC_POINT_is_on_curve(g, pg, NULL) == 1 &&
+              EC_GROUP_set_generator(g, pg, bn.b, bh.b) == 1;
+    EC_POINT_free(pg);
+    ERR_clear_error();
+    if (!ok) { EC_GROUP_free(g); return ST_INVALID_PARAMETER; }
+    if (h.cbseed) {
+        EC_GROUP_set_seed(g, S, h.cbseed);
+        k->custom_ec_seed.assign(S, S + h.cbseed);
+    } else k->custom_ec_seed.clear();
+    if (k->custom_ec_group) EC_GROUP_free(k->custom_ec_group);
+    k->custom_ec_group = g;
+    k->curve = -1;
+    k->bits = BN_num_bits(bp.b);
+    return ST_OK;
+}
 } // namespace
+
+static NTSTATUS_ aes_wrap_pad(const BYTE *kek, size_t kek_len, bool wrap, const BYTE *in, size_t n, std::vector<unsigned char> &out)
+{
+    if (n > 0x7FFFFFFF || (kek_len != 16 && kek_len != 24 && kek_len != 32)) return wrap ? ST_INVALID_PARAMETER : ST_DATA_ERROR;
+    if (wrap && n == 0) return ST_INVALID_PARAMETER;
+    if (!wrap && (n < 16 || (n % 8) != 0)) return ST_DATA_ERROR;
+    size_t need = 0;
+    if (!tt::checked_add(n, (size_t)24, &need) || !tt::try_alloc_probe(need)) return ST_NO_MEMORY;
+    const char *name = kek_len == 16 ? "AES-128-WRAP-PAD" : kek_len == 24 ? "AES-192-WRAP-PAD" : "AES-256-WRAP-PAD";
+    EVP_CIPHER *ci = cr::cipher_fetch(name);
+    EVP_CIPHER_CTX *c = EVP_CIPHER_CTX_new();
+    out.assign(need, 0);
+    int l = 0, l2 = 0;
+    bool ok = ci && c;
+    if (ok) EVP_CIPHER_CTX_set_flags(c, EVP_CIPHER_CTX_FLAG_WRAP_ALLOW);
+    ok = ok && EVP_CipherInit_ex(c, ci, NULL, kek, NULL, wrap ? 1 : 0) == 1 &&
+         EVP_CipherUpdate(c, out.data(), &l, in, (int)n) == 1 &&
+         EVP_CipherFinal_ex(c, out.data() + l, &l2) == 1;
+    EVP_CIPHER_CTX_free(c); EVP_CIPHER_free(ci);
+    ERR_clear_error();
+    if (!ok) { OPENSSL_cleanse(out.data(), out.size()); out.clear(); return wrap ? ST_INTERNAL_ERROR : ST_DATA_ERROR; }
+    out.resize((size_t)(l + l2));
+    return ST_OK;
+}
+
+static NTSTATUS_ sym_wrap_blob(cng_key *wk, bool wrap, const BYTE *in, size_t n, std::vector<unsigned char> &out)
+{
+    if (!wk || wk->d->cls != CLS_CIPHER) return ST_NOT_SUPPORTED;
+    if (wk->d->cipher == C_AES)
+        return aes_wrap_pad(wk->key.data(), wk->key.size(), wrap, in, n, out);
+    if (!wk->d->block || wk->d->block < 8) return ST_NOT_SUPPORTED;
+    bool use_iv = (wk->mode != MODE_ECB);
+    BYTE iv[16] = {};
+    ULONG res = 0;
+    NTSTATUS_ st = sym_crypt(wk, wrap, (BYTE *)in, (ULONG)n, nullptr, use_iv ? iv : nullptr, use_iv ? wk->d->block : 0, nullptr, 0, &res, 1 /* BCRYPT_BLOCK_PADDING */);
+    if (st) return st;
+    if (res && !tt::try_alloc_probe(res)) return ST_NO_MEMORY;
+    out.assign(res, 0);
+    memset(iv, 0, sizeof iv);
+    st = sym_crypt(wk, wrap, (BYTE *)in, (ULONG)n, nullptr, use_iv ? iv : nullptr, use_iv ? wk->d->block : 0, out.data(), res, &res, 1 /* BCRYPT_BLOCK_PADDING */);
+    if (st) { OPENSSL_cleanse(out.data(), out.size()); out.clear(); return st; }
+    out.resize(res);
+    return ST_OK;
+}
 
 static NTSTATUS_ import_pair(cng_alg *a, const WCHAR *type, cng_akey **out, const BYTE *in, ULONG cbin, ULONG flags)
 {
@@ -889,6 +1103,7 @@ static NTSTATUS_ import_pair(cng_alg *a, const WCHAR *type, cng_akey **out, cons
         break;
     case AK_DH: st = import_dh(k.get(), type, in, cbin); break;
     case AK_DSA: st = import_dsa(k.get(), type, in, cbin); break;
+    case AK_MLKEM: st = import_mlkem(k.get(), type, in, cbin); break;
     default: st = ST_NOT_SUPPORTED;
     }
     ERR_clear_error();
@@ -899,16 +1114,28 @@ static NTSTATUS_ import_pair(cng_alg *a, const WCHAR *type, cng_akey **out, cons
 static WINAPI NTSTATUS_ tt_BCryptImportKeyPair(void *alg, void *import_key, const WCHAR *type, void **out, BYTE *in, ULONG cbin, ULONG flags)
 {
     cng_alg *a = alg_get(alg);
+    ref<cng_key> wk(import_key ? key_get(import_key) : nullptr);
     NTSTATUS_ st;
     cng_akey *k = nullptr;
     if (!a || !a->d->asym) st = ST_INVALID_HANDLE;
-    else if (import_key) st = ST_NOT_SUPPORTED;   /* encrypted key blobs */
+    else if (import_key && !wk) st = ST_INVALID_HANDLE;
     else if (!out || !in || !type || !tt_mem_writable(out, sizeof *out) ||
              !tt_safe_cwcsnlen(type, 128, nullptr) || (cbin && !tt_mem_readable(in, cbin))) st = ST_INVALID_PARAMETER;
-    else if (!(st = import_pair(a, type, &k, in, cbin, flags))) {
-        obj_ref(a); k->prov = a;
-        publish(k, MAGIC_AKEY);
-        *out = k;
+    else {
+        std::vector<unsigned char> unwrapped;
+        const BYTE *src = in;
+        ULONG cbsrc = cbin;
+        st = ST_OK;
+        if (wk) {
+            st = sym_wrap_blob(wk.get(), false, in, cbin, unwrapped);
+            if (!st) { src = unwrapped.data(); cbsrc = (ULONG)unwrapped.size(); }
+        }
+        if (!st && !(st = import_pair(a, type, &k, src, cbsrc, flags))) {
+            obj_ref(a); k->prov = a;
+            publish(k, MAGIC_AKEY);
+            *out = k;
+        }
+        if (!unwrapped.empty()) OPENSSL_cleanse(unwrapped.data(), unwrapped.size());
     }
     if (__builtin_expect(tt_debug, 0)) {
         extern bool tt_trace_budget(unsigned *n, const char *what);
@@ -931,10 +1158,17 @@ static NTSTATUS_ export_blob(std::vector<unsigned char> &v, ULONG cb, BYTE *out,
 /* BCRYPT_ECCFULLPUBLIC_BLOB / ECCFULLPRIVATE_BLOB of an EC key (named or explicit curve) */
 static NTSTATUS_ export_ecc_full(cng_akey *k, bool priv, std::vector<unsigned char> &v)
 {
-    OSSL_PARAM *prm = nullptr;
-    if (EVP_PKEY_todata(k->pk, EVP_PKEY_KEY_PARAMETERS, &prm) != 1) { ERR_clear_error(); return ST_INTERNAL_ERROR; }
-    EC_GROUP *g = EC_GROUP_new_from_params(prm, NULL, NULL);
-    OSSL_PARAM_free(prm);
+    EC_GROUP *g = nullptr;
+    bool owned_g = false;
+    if (k->pk) {
+        OSSL_PARAM *prm = nullptr;
+        if (EVP_PKEY_todata(k->pk, EVP_PKEY_KEY_PARAMETERS, &prm) != 1) { ERR_clear_error(); return ST_INTERNAL_ERROR; }
+        g = EC_GROUP_new_from_params(prm, NULL, NULL);
+        OSSL_PARAM_free(prm);
+        owned_g = true;
+    } else if (k->custom_ec_group) {
+        g = k->custom_ec_group;
+    }
     if (!g) { ERR_clear_error(); return ST_INTERNAL_ERROR; }
     bn_guard p, a, b;
     p.b = BN_new(); a.b = BN_new(); b.b = BN_new();
@@ -945,7 +1179,8 @@ static NTSTATUS_ export_ecc_full(cng_akey *k, bool priv, std::vector<unsigned ch
                        ECC_FULLKEY_V1, ECC_PRIME_SHORT_WEIERSTRASS, 0, 0, 0, 0, 0 };
     if (!st) {
         hd.cbfield = (ULONG)BN_num_bytes(p.b); hd.cborder = (ULONG)BN_num_bytes(n);
-        hd.cbcofactor = std::max(1u, (unsigned)BN_num_bytes(h)); hd.cbseed = (ULONG)EC_GROUP_get_seed_len(g);
+        hd.cbcofactor = std::max(1u, (unsigned)BN_num_bytes(h));
+        hd.cbseed = k->pk ? (ULONG)EC_GROUP_get_seed_len(g) : (ULONG)k->custom_ec_seed.size();
         const unsigned F = hd.cbfield;
         v.resize(sizeof hd);
         memcpy(v.data(), &hd, sizeof hd);
@@ -954,15 +1189,28 @@ static NTSTATUS_ export_ecc_full(cng_akey *k, bool priv, std::vector<unsigned ch
         bool ok = put(p.b, F) && put(a.b, F) && put(b.b, F) &&
                   EC_POINT_point2oct(g, EC_GROUP_get0_generator(g), POINT_CONVERSION_UNCOMPRESSED, gen.data(), gen.size(), NULL) == gen.size();
         if (ok) { v.insert(v.end(), gen.begin() + 1, gen.end()); ok = put(n, hd.cborder) && put(h, hd.cbcofactor); }
-        if (ok && hd.cbseed) { const unsigned char *s = EC_GROUP_get0_seed(g); v.insert(v.end(), s, s + hd.cbseed); }
+        if (ok && hd.cbseed) {
+            const unsigned char *s = k->pk ? EC_GROUP_get0_seed(g) : k->custom_ec_seed.data();
+            v.insert(v.end(), s, s + hd.cbseed);
+        }
         if (ok) {
             size_t o = v.size(); v.resize(o + 2 * F);
-            ok = bn_out(k->pk, OSSL_PKEY_PARAM_EC_PUB_X, v.data() + o, F) && bn_out(k->pk, OSSL_PKEY_PARAM_EC_PUB_Y, v.data() + o + F, F);
+            if (k->pk) {
+                ok = bn_out(k->pk, OSSL_PKEY_PARAM_EC_PUB_X, v.data() + o, F) && bn_out(k->pk, OSSL_PKEY_PARAM_EC_PUB_Y, v.data() + o + F, F);
+            } else {
+                std::vector<unsigned char> qoct(1 + 2 * F);
+                ok = k->custom_ec_pub && EC_POINT_point2oct(g, k->custom_ec_pub, POINT_CONVERSION_UNCOMPRESSED, qoct.data(), qoct.size(), NULL) == qoct.size();
+                if (ok) memcpy(v.data() + o, qoct.data() + 1, 2 * F);
+            }
         }
-        if (ok && priv) { size_t o = v.size(); v.resize(o + hd.cborder); ok = bn_out(k->pk, OSSL_PKEY_PARAM_PRIV_KEY, v.data() + o, hd.cborder); }
+        if (ok && priv) {
+            size_t o = v.size(); v.resize(o + hd.cborder);
+            if (k->pk) ok = bn_out(k->pk, OSSL_PKEY_PARAM_PRIV_KEY, v.data() + o, hd.cborder);
+            else ok = k->custom_ec_priv && BN_bn2binpad(k->custom_ec_priv, v.data() + o, (int)hd.cborder) == (int)hd.cborder;
+        }
         if (!ok) { OPENSSL_cleanse(v.data(), v.size()); v.clear(); st = ST_INTERNAL_ERROR; }
     }
-    EC_GROUP_free(g);
+    if (owned_g) EC_GROUP_free(g);
     ERR_clear_error();
     return st;
 }
@@ -998,7 +1246,7 @@ static NTSTATUS_ export_akey(cng_akey *k, const WCHAR *type, std::vector<unsigne
         int curve = k->curve >= 0 ? k->curve : curve_from_pkey(k->pk);   /* read-only: no write without the key lock */
         if (full_pub || full_priv) return curve == CURVE_25519 ? ST_NOT_SUPPORTED : export_ecc_full(k, full_priv, v);
         /* a key on explicit parameters of no named curve: the generic magic with the field size */
-        if (curve < 0 && !EVP_PKEY_is_a(k->pk, "EC")) return ST_NOT_SUPPORTED;
+        if (curve < 0 && (!k->pk || !EVP_PKEY_is_a(k->pk, "EC")) && !k->custom_ec_group) return ST_NOT_SUPPORTED;
         unsigned cb = curve >= 0 ? ec_bytes(curve_bits(curve)) : ec_bytes(k->bits);
         put32(ecc_magic(k->kind, curve >= 0 ? curve : 3, priv, k->generic || curve < 0)); put32(cb);
         if (curve == CURVE_25519) {
@@ -1014,6 +1262,16 @@ static NTSTATUS_ export_akey(cng_akey *k, const WCHAR *type, std::vector<unsigne
                 OPENSSL_cleanse(raw, sizeof raw);
             }
             return ST_OK;
+        }
+        if (!k->pk && k->custom_ec_group) {
+            std::vector<unsigned char> qoct(1 + 2 * cb);
+            bool ok = k->custom_ec_pub && EC_POINT_point2oct(k->custom_ec_group, k->custom_ec_pub, POINT_CONVERSION_UNCOMPRESSED, qoct.data(), qoct.size(), NULL) == qoct.size();
+            if (ok) v.insert(v.end(), qoct.begin() + 1, qoct.end());
+            if (ok && priv) {
+                size_t o = v.size(); v.resize(o + cb);
+                ok = k->custom_ec_priv && BN_bn2binpad(k->custom_ec_priv, v.data() + o, (int)cb) == (int)cb;
+            }
+            return ok ? ST_OK : ST_INVALID_PARAMETER;
         }
         bool ok = putbn(OSSL_PKEY_PARAM_EC_PUB_X, cb) && putbn(OSSL_PKEY_PARAM_EC_PUB_Y, cb);
         if (priv) ok = ok && putbn(OSSL_PKEY_PARAM_PRIV_KEY, cb);
@@ -1070,6 +1328,36 @@ static NTSTATUS_ export_akey(cng_akey *k, const WCHAR *type, std::vector<unsigne
         if (priv) ok = ok && putbn(OSSL_PKEY_PARAM_PRIV_KEY, cq);
         return ok ? ST_OK : ST_INVALID_PARAMETER;
     }
+    case AK_MLKEM: {
+        bool is_pub = blob_is(type, "MLKEMPUBLICBLOB") || blob_is(type, "MLKEMENCAPSULATIONBLOB") || generic_pub;
+        bool is_priv = blob_is(type, "MLKEMPRIVATEBLOB") || blob_is(type, "MLKEMDECAPSULATIONBLOB") || generic_priv;
+        bool is_seed = blob_is(type, "MLKEMPRIVATESEEDBLOB");
+        if (!is_pub && !is_priv && !is_seed) return ST_NOT_SUPPORTED;
+        if (!is_pub && !k->priv) return ST_INVALID_PARAMETER;
+        int ps = k->mlkem_set ? k->mlkem_set : mlkem_ps_from_pkey(k->pk);
+        const char *psn = mlkem_ps_name(ps);
+        if (!psn || !k->pk) return ST_INVALID_PARAMETER;
+        ULONG cb_ps = (ULONG)((strlen(psn) + 1) * sizeof(WCHAR));
+        ULONG cb_key = is_pub ? mlkem_ek_bytes(ps) : is_seed ? 64u : mlkem_dk_bytes(ps);
+        const char *pname = is_pub ? OSSL_PKEY_PARAM_PUB_KEY : is_seed ? OSSL_PKEY_PARAM_ML_KEM_SEED : OSSL_PKEY_PARAM_PRIV_KEY;
+        std::vector<unsigned char> kb(cb_key);
+        size_t got = cb_key;
+        if (EVP_PKEY_get_octet_string_param(k->pk, pname, kb.data(), kb.size(), &got) != 1 || got != cb_key) {
+            OPENSSL_cleanse(kb.data(), kb.size());
+            ERR_clear_error();
+            return is_seed ? ST_NOT_SUPPORTED : ST_INTERNAL_ERROR;
+        }
+        put32(is_pub ? MLKEM_PUB_MAGIC : is_seed ? MLKEM_SEED_MAGIC : MLKEM_PRIV_MAGIC);
+        put32(cb_ps);
+        put32(cb_key);
+        for (size_t i = 0; i <= strlen(psn); i++) {
+            WCHAR wc = (WCHAR)psn[i];
+            v.insert(v.end(), (unsigned char *)&wc, (unsigned char *)&wc + 2);
+        }
+        v.insert(v.end(), kb.begin(), kb.end());
+        OPENSSL_cleanse(kb.data(), kb.size());
+        return ST_OK;
+    }
     }
     return ST_NOT_SUPPORTED;
 }
@@ -1101,21 +1389,38 @@ static WINAPI NTSTATUS_ tt_BCryptExportKey(void *key, void *export_key, const WC
     ref<cng_key> wk(export_key ? key_get(export_key) : nullptr);
     if (!ak && !sk) st = ST_INVALID_HANDLE;
     else if (export_key && !wk) st = ST_INVALID_HANDLE;
-    else if (ak) st = !ak->finalized ? ST_INVALID_HANDLE : export_key ? ST_NOT_SUPPORTED : export_akey(ak.get(), type, v);
+    else if (ak) {
+        if (!ak->finalized) st = ST_INVALID_HANDLE;
+        else {
+            st = export_akey(ak.get(), type, v);
+            if (!st && wk) {
+                std::vector<unsigned char> wrapped;
+                st = sym_wrap_blob(wk.get(), true, v.data(), v.size(), wrapped);
+                OPENSSL_cleanse(v.data(), v.size());
+                v = std::move(wrapped);
+            }
+        }
+    }
     else if (sk->d->cls != CLS_CIPHER) st = ST_NOT_SUPPORTED;
     else if (blob_is(type, "KeyDataBlob")) {   /* BCRYPT_KEY_DATA_BLOB_HEADER: 'KDBM', version 1, key length */
-        if (export_key) st = ST_NOT_SUPPORTED;
-        else {
-            ULONG hdr[3] = { 0x4d42444b, 1, (ULONG)sk->key.size() };
-            v.assign((unsigned char *)hdr, (unsigned char *)hdr + 12); v.insert(v.end(), sk->key.begin(), sk->key.end());
-            st = ST_OK;
+        ULONG hdr[3] = { 0x4d42444b, 1, (ULONG)sk->key.size() };
+        v.assign((unsigned char *)hdr, (unsigned char *)hdr + 12); v.insert(v.end(), sk->key.begin(), sk->key.end());
+        st = ST_OK;
+        if (wk) {
+            std::vector<unsigned char> wrapped;
+            st = sym_wrap_blob(wk.get(), true, v.data(), v.size(), wrapped);
+            OPENSSL_cleanse(v.data(), v.size());
+            v = std::move(wrapped);
         }
     } else if (blob_is(type, "OpaqueKeyBlob")) {   /* only this implementation reads it back: magic, version, algorithm, mode, key */
-        if (export_key) st = ST_NOT_SUPPORTED;
-        else {
-            ULONG hdr[5] = { 0x4b505454 /* "TTPK" */, 1, (ULONG)(sk->d - cng_algs), (ULONG)sk->mode, (ULONG)sk->key.size() };
-            v.assign((unsigned char *)hdr, (unsigned char *)hdr + 20); v.insert(v.end(), sk->key.begin(), sk->key.end());
-            st = ST_OK;
+        ULONG hdr[5] = { 0x4b505454 /* "TTPK" */, 1, (ULONG)(sk->d - cng_algs), (ULONG)sk->mode, (ULONG)sk->key.size() };
+        v.assign((unsigned char *)hdr, (unsigned char *)hdr + 20); v.insert(v.end(), sk->key.begin(), sk->key.end());
+        st = ST_OK;
+        if (wk) {
+            std::vector<unsigned char> wrapped;
+            st = sym_wrap_blob(wk.get(), true, v.data(), v.size(), wrapped);
+            OPENSSL_cleanse(v.data(), v.size());
+            v = std::move(wrapped);
         }
     } else if (blob_is(type, "Rfc3565KeyWrapBlob")) {   /* BCRYPT_AES_WRAP_KEY_BLOB: the key wrapped with an AES key */
         if (!wk) st = ST_INVALID_PARAMETER;
@@ -1147,22 +1452,39 @@ static WINAPI NTSTATUS_ tt_BCryptImportKey(void *alg, void *import_key, const WC
         return ST_INVALID_PARAMETER;
     std::vector<unsigned char> secret;
     if (blob_is(type, "KeyDataBlob")) {
-        if (wk) return ST_NOT_SUPPORTED;
+        BYTE *src = in; ULONG cbsrc = cbin;
+        if (wk) {
+            NTSTATUS_ wst = sym_wrap_blob(wk.get(), false, in, cbin, secret);
+            if (wst) return wst;
+            src = secret.data(); cbsrc = (ULONG)secret.size();
+        }
         ULONG hdr[3];
-        if (cbin < 12) return ST_INVALID_PARAMETER;
-        memcpy(hdr, in, 12);
-        if (hdr[0] != 0x4d42444b) return ST_INVALID_PARAMETER;
-        if (hdr[1] != 1) return ST_NOT_SUPPORTED;
-        if (hdr[2] > cbin - 12) return ST_INVALID_PARAMETER;
-        return generate_sym(a, out, obj, cbobj, in + 12, hdr[2], flags);
+        if (cbsrc < 12) { OPENSSL_cleanse(secret.data(), secret.size()); return ST_INVALID_PARAMETER; }
+        memcpy(hdr, src, 12);
+        if (hdr[0] != 0x4d42444b) { OPENSSL_cleanse(secret.data(), secret.size()); return ST_INVALID_PARAMETER; }
+        if (hdr[1] != 1) { OPENSSL_cleanse(secret.data(), secret.size()); return ST_NOT_SUPPORTED; }
+        if (hdr[2] > cbsrc - 12) { OPENSSL_cleanse(secret.data(), secret.size()); return ST_INVALID_PARAMETER; }
+        NTSTATUS_ st = generate_sym(a, out, obj, cbobj, src + 12, hdr[2], flags);
+        if (!secret.empty()) OPENSSL_cleanse(secret.data(), secret.size());
+        return st;
     }
     if (blob_is(type, "OpaqueKeyBlob")) {
-        if (wk) return ST_NOT_SUPPORTED;
+        BYTE *src = in; ULONG cbsrc = cbin;
+        if (wk) {
+            NTSTATUS_ wst = sym_wrap_blob(wk.get(), false, in, cbin, secret);
+            if (wst) return wst;
+            src = secret.data(); cbsrc = (ULONG)secret.size();
+        }
         ULONG hdr[5];
-        if (cbin < 20) return ST_INVALID_PARAMETER;
-        memcpy(hdr, in, 20);
-        if (hdr[0] != 0x4b505454 || hdr[1] != 1 || hdr[2] >= N_ALGS || &cng_algs[hdr[2]] != a->d || hdr[4] != cbin - 20) return ST_INVALID_PARAMETER;
-        return generate_sym(a, out, obj, cbobj, in + 20, hdr[4], flags, hdr[3] <= MODE_GCM && (a->d->modes & MB(hdr[3])) ? (int)hdr[3] : -1);
+        if (cbsrc < 20) { OPENSSL_cleanse(secret.data(), secret.size()); return ST_INVALID_PARAMETER; }
+        memcpy(hdr, src, 20);
+        if (hdr[0] != 0x4b505454 || hdr[1] != 1 || hdr[2] >= N_ALGS || &cng_algs[hdr[2]] != a->d || hdr[4] != cbsrc - 20) {
+            if (!secret.empty()) OPENSSL_cleanse(secret.data(), secret.size());
+            return ST_INVALID_PARAMETER;
+        }
+        NTSTATUS_ st = generate_sym(a, out, obj, cbobj, src + 20, hdr[4], flags, hdr[3] <= MODE_GCM && (a->d->modes & MB(hdr[3])) ? (int)hdr[3] : -1);
+        if (!secret.empty()) OPENSSL_cleanse(secret.data(), secret.size());
+        return st;
     }
     if (blob_is(type, "Rfc3565KeyWrapBlob")) {
         if (!wk) return ST_INVALID_PARAMETER;
@@ -1215,6 +1537,31 @@ static WINAPI NTSTATUS_ tt_BCryptSecretAgreement(void *priv, void *pub, void **o
     if (!a || !b || !a->finalized || !b->finalized) st = ST_INVALID_HANDLE;
     else if (!out || flags || !tt_mem_writable(out, sizeof *out)) st = ST_INVALID_PARAMETER;
     else if ((a->kind != AK_ECDH && a->kind != AK_DH) || a->kind != b->kind || !a->priv) st = ST_INVALID_PARAMETER;
+    else if (a->kind == AK_ECDH && (!a->pk || !b->pk)) {
+        if (!a->custom_ec_group || !b->custom_ec_group || !a->custom_ec_priv || !b->custom_ec_pub ||
+            EC_GROUP_cmp(a->custom_ec_group, b->custom_ec_group, NULL) != 0) {
+            st = ST_INVALID_PARAMETER;
+        } else {
+            cng_secret *s = new (std::nothrow) cng_secret();
+            if (!s) st = ST_NO_MEMORY;
+            else {
+                EC_POINT *sp = EC_POINT_new(a->custom_ec_group);
+                bn_guard sx, sy;
+                sx.b = BN_new(); sy.b = BN_new();
+                unsigned cb = ec_bytes(a->bits);
+                s->z.resize(cb);
+                bool ok = sp && sx.b && sy.b &&
+                          EC_POINT_mul(a->custom_ec_group, sp, NULL, b->custom_ec_pub, a->custom_ec_priv, NULL) == 1 &&
+                          !EC_POINT_is_at_infinity(a->custom_ec_group, sp) &&
+                          EC_POINT_get_affine_coordinates(a->custom_ec_group, sp, sx.b, sy.b, NULL) == 1 &&
+                          BN_bn2binpad(sx.b, s->z.data(), (int)cb) == (int)cb;
+                EC_POINT_free(sp);
+                ERR_clear_error();
+                if (!ok) { obj_put(s); st = ST_INVALID_PARAMETER; }
+                else { publish(s, MAGIC_SECRET); *out = s; }
+            }
+        }
+    }
     else if (a->kind == AK_ECDH && a->curve != b->curve && curve_from_pkey(a->pk) != curve_from_pkey(b->pk)) st = ST_INVALID_PARAMETER;
     else if (a->kind == AK_DH && a->bits != b->bits) st = ST_INVALID_PARAMETER;
     else {
@@ -1530,10 +1877,76 @@ static ULONG sig_len(cng_akey *k)
 {
     switch (k->kind) {
     case AK_RSA: return ec_bytes(k->bits);
-    case AK_ECDSA: { int c = k->curve >= 0 ? k->curve : curve_from_pkey(k->pk); return 2 * ec_bytes(c >= 0 ? curve_bits(c) : k->bits); }
+    case AK_ECDSA: {
+        if (!k->pk && k->custom_ec_group) {
+            const BIGNUM *ord = EC_GROUP_get0_order(k->custom_ec_group);
+            return ord ? 2u * (ULONG)BN_num_bytes(ord) : 2u * ec_bytes(k->bits);
+        }
+        int c = k->curve >= 0 ? k->curve : curve_from_pkey(k->pk);
+        return 2 * ec_bytes(c >= 0 ? curve_bits(c) : k->bits);
+    }
     case AK_DSA: return 2 * q_bytes(k->pk);
     }
     return 0;
+}
+static NTSTATUS_ custom_ec_sign(cng_akey *k, const BYTE *in, ULONG cbin, BYTE *out, ULONG need)
+{
+    EC_GROUP *g = k->custom_ec_group;
+    const BIGNUM *n = g ? EC_GROUP_get0_order(g) : nullptr;
+    if (!g || !n || !k->custom_ec_priv) return ST_INVALID_PARAMETER;
+    unsigned h = need / 2;
+    BN_CTX *ctx = BN_CTX_new();
+    bn_guard z, kv, r, s, kinv, tmp, n1;
+    z.b = BN_bin2bn(in, (int)std::min<ULONG>(cbin, (ULONG)BN_num_bytes(n)), NULL);
+    int nbits = BN_num_bits(n);
+    if (z.b && (int)std::min<ULONG>(cbin, (ULONG)BN_num_bytes(n)) * 8 > nbits)
+        BN_rshift(z.b, z.b, (int)std::min<ULONG>(cbin, (ULONG)BN_num_bytes(n)) * 8 - nbits);
+    kv.b = BN_new(); r.b = BN_new(); s.b = BN_new(); kinv.b = BN_new(); tmp.b = BN_new(); n1.b = BN_dup(n);
+    EC_POINT *R = EC_POINT_new(g);
+    bool ok = ctx && z.b && kv.b && r.b && s.b && kinv.b && tmp.b && n1.b && R && BN_sub_word(n1.b, 1);
+    for (int tries = 0; ok && tries < 64; tries++) {
+        if (!BN_rand_range(kv.b, n1.b) || !BN_add_word(kv.b, 1)) { ok = false; break; }
+        if (EC_POINT_mul(g, R, kv.b, NULL, NULL, ctx) != 1 || EC_POINT_is_at_infinity(g, R)) continue;
+        if (EC_POINT_get_affine_coordinates(g, R, r.b, NULL, ctx) != 1) { ok = false; break; }
+        if (!BN_mod(r.b, r.b, n, ctx) || BN_is_zero(r.b)) continue;
+        if (!BN_mod_inverse(kinv.b, kv.b, n, ctx)) continue;
+        if (!BN_mod_mul(tmp.b, r.b, k->custom_ec_priv, n, ctx) || !BN_mod_add(tmp.b, tmp.b, z.b, n, ctx) ||
+            !BN_mod_mul(s.b, kinv.b, tmp.b, n, ctx) || BN_is_zero(s.b))
+            continue;
+        ok = BN_bn2binpad(r.b, out, (int)h) == (int)h && BN_bn2binpad(s.b, out + h, (int)h) == (int)h;
+        EC_POINT_free(R); BN_CTX_free(ctx); ERR_clear_error();
+        return ok ? ST_OK : ST_INTERNAL_ERROR;
+    }
+    EC_POINT_free(R); BN_CTX_free(ctx); ERR_clear_error();
+    return ST_INTERNAL_ERROR;
+}
+static NTSTATUS_ custom_ec_verify(cng_akey *k, const BYTE *hash, ULONG cbhash, const BYTE *sig, ULONG cbsig)
+{
+    EC_GROUP *g = k->custom_ec_group;
+    const BIGNUM *n = g ? EC_GROUP_get0_order(g) : nullptr;
+    if (!g || !n || !k->custom_ec_pub) return ST_INVALID_PARAMETER;
+    unsigned h = sig_len(k) / 2;
+    if (cbsig != 2 * h) return ST_INVALID_SIGNATURE;
+    if (cbsig && !tt_mem_readable(sig, cbsig)) return ST_INVALID_PARAMETER;
+    BN_CTX *ctx = BN_CTX_new();
+    bn_guard r, s, z, w, u1, u2, x;
+    r.b = BN_bin2bn(sig, (int)h, NULL); s.b = BN_bin2bn(sig + h, (int)h, NULL);
+    z.b = BN_bin2bn(hash, (int)std::min<ULONG>(cbhash, (ULONG)BN_num_bytes(n)), NULL);
+    int nbits = BN_num_bits(n);
+    if (z.b && (int)std::min<ULONG>(cbhash, (ULONG)BN_num_bytes(n)) * 8 > nbits)
+        BN_rshift(z.b, z.b, (int)std::min<ULONG>(cbhash, (ULONG)BN_num_bytes(n)) * 8 - nbits);
+    w.b = BN_new(); u1.b = BN_new(); u2.b = BN_new(); x.b = BN_new();
+    EC_POINT *P = EC_POINT_new(g);
+    bool ok = ctx && r.b && s.b && z.b && w.b && u1.b && u2.b && x.b && P &&
+              !BN_is_zero(r.b) && BN_cmp(r.b, n) < 0 && !BN_is_zero(s.b) && BN_cmp(s.b, n) < 0 &&
+              BN_mod_inverse(w.b, s.b, n, ctx) &&
+              BN_mod_mul(u1.b, z.b, w.b, n, ctx) && BN_mod_mul(u2.b, r.b, w.b, n, ctx) &&
+              EC_POINT_mul(g, P, u1.b, k->custom_ec_pub, u2.b, ctx) == 1 &&
+              !EC_POINT_is_at_infinity(g, P) &&
+              EC_POINT_get_affine_coordinates(g, P, x.b, NULL, ctx) == 1 &&
+              BN_mod(x.b, x.b, n, ctx) && BN_cmp(x.b, r.b) == 0;
+    EC_POINT_free(P); BN_CTX_free(ctx); ERR_clear_error();
+    return ok ? ST_OK : ST_INVALID_SIGNATURE;
 }
 static WINAPI NTSTATUS_ tt_BCryptSignHash(void *key, void *pad, BYTE *in, ULONG cbin, BYTE *out, ULONG cb, ULONG *res, ULONG flags)
 {
@@ -1541,7 +1954,7 @@ static WINAPI NTSTATUS_ tt_BCryptSignHash(void *key, void *pad, BYTE *in, ULONG 
     ref<cng_akey> k(akey_get(key));
     NTSTATUS_ st = ST_OK;
     if (!k) st = ST_INVALID_HANDLE;
-    else if (k->kind == AK_ECDH || k->kind == AK_DH) st = ST_NOT_SUPPORTED;
+    else if (k->kind == AK_ECDH || k->kind == AK_DH || k->kind == AK_MLKEM) st = ST_NOT_SUPPORTED;
     else if (!k->finalized) st = ST_INVALID_PARAMETER;   /* signing with a key pair not finalized yet (Windows 11) */
     else if (k->kind == AK_ECDSA && !cbin) st = ST_INVALID_PARAMETER;   /* an empty hash, even for the size query (Win11) */
     else {
@@ -1552,21 +1965,25 @@ static WINAPI NTSTATUS_ tt_BCryptSignHash(void *key, void *pad, BYTE *in, ULONG 
         if (cb < need) return ST_BUFFER_TOO_SMALL;
         if (need && !tt_mem_writable(out, need)) return ST_INVALID_PARAMETER;
         if (k->kind == AK_DSA && cbin > q_bytes(k->pk) && q_bytes(k->pk) == 20) return ST_INVALID_PARAMETER;   /* FIPS 186-2: a SHA-1 hash */
-        EVP_PKEY_CTX *c = EVP_PKEY_CTX_new_from_pkey(NULL, k->pk, NULL);
-        if (!c || EVP_PKEY_sign_init(c) <= 0) st = ST_INVALID_PARAMETER;
-        else st = sig_ctx(k.get(), pad, cbin, flags, c);
-        std::vector<unsigned char> sig;
-        size_t sl = 0;
-        if (!st && (EVP_PKEY_sign(c, NULL, &sl, in, cbin) <= 0 || (sig.resize(sl), EVP_PKEY_sign(c, sig.data(), &sl, in, cbin) <= 0))) st = ST_INVALID_PARAMETER;
-        EVP_PKEY_CTX_free(c);
-        ERR_clear_error();
-        if (!st && k->kind == AK_RSA) { memset(out, 0, need); memcpy(out + need - sl, sig.data(), sl); }
-        else if (!st) {   /* DER (ECDSA-Sig-Value / Dss-Sig-Value: the same SEQUENCE of two INTEGERs) to r || s */
-            const unsigned char *p = sig.data();
-            ECDSA_SIG *es = d2i_ECDSA_SIG(NULL, &p, (long)sl);
-            unsigned h = need / 2;
-            if (!es || BN_bn2binpad(ECDSA_SIG_get0_r(es), out, (int)h) != (int)h || BN_bn2binpad(ECDSA_SIG_get0_s(es), out + h, (int)h) != (int)h) st = ST_INVALID_PARAMETER;
-            ECDSA_SIG_free(es);
+        if (k->kind == AK_ECDSA && !k->pk && k->custom_ec_group) {
+            st = custom_ec_sign(k.get(), in, cbin, out, need);
+        } else {
+            EVP_PKEY_CTX *c = EVP_PKEY_CTX_new_from_pkey(NULL, k->pk, NULL);
+            if (!c || EVP_PKEY_sign_init(c) <= 0) st = ST_INVALID_PARAMETER;
+            else st = sig_ctx(k.get(), pad, cbin, flags, c);
+            std::vector<unsigned char> sig;
+            size_t sl = 0;
+            if (!st && (EVP_PKEY_sign(c, NULL, &sl, in, cbin) <= 0 || (sig.resize(sl), EVP_PKEY_sign(c, sig.data(), &sl, in, cbin) <= 0))) st = ST_INVALID_PARAMETER;
+            EVP_PKEY_CTX_free(c);
+            ERR_clear_error();
+            if (!st && k->kind == AK_RSA) { memset(out, 0, need); memcpy(out + need - sl, sig.data(), sl); }
+            else if (!st) {   /* DER (ECDSA-Sig-Value / Dss-Sig-Value: the same SEQUENCE of two INTEGERs) to r || s */
+                const unsigned char *p = sig.data();
+                ECDSA_SIG *es = d2i_ECDSA_SIG(NULL, &p, (long)sl);
+                unsigned h = need / 2;
+                if (!es || BN_bn2binpad(ECDSA_SIG_get0_r(es), out, (int)h) != (int)h || BN_bn2binpad(ECDSA_SIG_get0_s(es), out + h, (int)h) != (int)h) st = ST_INVALID_PARAMETER;
+                ECDSA_SIG_free(es);
+            }
         }
     }
     if (tt_debug) TT_TRACE("BCryptSignHash(%s, %u bytes, flags %#x) -> %#x\n", k ? k->alg.c_str() : "?", cbin, flags, (unsigned)st);
@@ -1577,9 +1994,12 @@ static WINAPI NTSTATUS_ tt_BCryptVerifySignature(void *key, void *pad, BYTE *has
     ref<cng_akey> k(akey_get(key));
     NTSTATUS_ st = ST_OK;
     if (!k) st = ST_INVALID_HANDLE;
-    else if (k->kind == AK_ECDH || k->kind == AK_DH) st = ST_NOT_SUPPORTED;
+    else if (k->kind == AK_ECDH || k->kind == AK_DH || k->kind == AK_MLKEM) st = ST_NOT_SUPPORTED;
     else if (!k->finalized) st = ST_INVALID_HANDLE;
     else if (!hash || !sig || (cbhash && !tt_mem_readable(hash, cbhash))) st = ST_INVALID_PARAMETER;
+    else if (k->kind == AK_ECDSA && !k->pk && k->custom_ec_group) {
+        st = custom_ec_verify(k.get(), hash, cbhash, sig, cbsig);
+    }
     else {
         std::vector<unsigned char> der;
         if (k->kind == AK_ECDSA || k->kind == AK_DSA) {

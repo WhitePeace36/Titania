@@ -1773,9 +1773,86 @@ static store *open_store(const char *provider, DWORD enc, ULONG_PTR prov, DWORD 
     }
     case 9: case 10: case 12: case 13: {   /* system stores & system registry stores by name */
         bool is_sys_reg = (id == 12 || id == 13);
-        if (!para) { *err = is_sys_reg || (flags & OPEN_DELETE) ? E_INVALIDARG_ : (DWORD)ERROR_FILE_NOT_FOUND; return nullptr; }
-        /* CERT_SYSTEM_STORE_RELOCATE_FLAG: para is a CERT_SYSTEM_STORE_RELOCATE_PARA, not a name (unsupported) */
-        if (flags & 0x80000000u) { *err = is_sys_reg ? E_INVALIDARG_ : (DWORD)ERROR_FILE_NOT_FOUND; return nullptr; }
+        if (!para) { *err = is_sys_reg || (flags & (OPEN_DELETE | 0x80000000u)) ? E_INVALIDARG_ : (DWORD)ERROR_FILE_NOT_FOUND; return nullptr; }
+        /* CERT_SYSTEM_STORE_RELOCATE_FLAG: para is CERT_SYSTEM_STORE_RELOCATE_PARA { HKEY hKeyBase; const void *pvSystemStore; } */
+        if (flags & 0x80000000u) {
+            if (!loc || loc > LOC_LM_ENT || loc == 3) { *err = is_sys_reg ? E_INVALIDARG_ : (DWORD)ERROR_FILE_NOT_FOUND; return nullptr; }
+            struct RELOC_PARA_ { HANDLE hKeyBase; const void *pvSystemStore; };
+            RELOC_PARA_ rp{};
+            if (!tt_peek_copy(&rp, para, sizeof rp) || !rp.hKeyBase || !rp.pvSystemStore) { *err = E_INVALIDARG_; return nullptr; }
+            /* Win11 26100: CERT_STORE_PROV_SYSTEM_* rejects predefined root HKEYs (e.g. HKEY_CURRENT_USER, sign-extended on x64) with ERROR_FILE_NOT_FOUND */
+            uintptr_t hkv = (uintptr_t)rp.hKeyBase;
+            uint32_t hk32 = (uint32_t)hkv;
+            bool predef_hkey = hk32 >= 0x80000000u && hk32 <= 0x80000060u &&
+                               (hkv == (uintptr_t)(intptr_t)(int32_t)hk32 || hkv == (uintptr_t)hk32);
+            if (!is_sys_reg && predef_hkey) {
+                *err = ERROR_FILE_NOT_FOUND;
+                return nullptr;
+            }
+            std::string name;
+            if (id == 9 || id == 12) {
+                std::string ap;
+                if (!tt_read_guest_astr((const char *)rp.pvSystemStore, ap, 32768)) { *err = E_INVALIDARG_; return nullptr; }
+                name = tt::AU(ap.c_str()).c_str();
+            } else {
+                std::u16string wp;
+                if (!tt_read_guest_wstr((const WCHAR *)rp.pvSystemStore, wp, 32768)) { *err = E_INVALIDARG_; return nullptr; }
+                name = w2u((const WCHAR *)wp.c_str());
+            }
+            if (name.empty()) { *err = E_INVALIDARG_; return nullptr; }
+            std::string sub = canon_name(name);
+            std::vector<WCHAR> w = u2w(sub);
+            if (flags & OPEN_CREATE_NEW) {
+                HANDLE k = nullptr;
+                if (!api<reg_open_t>("advapi32", "RegOpenKeyExW")(rp.hKeyBase, w.data(), 0, 0x20019, &k)) {
+                    api<reg_close_t>("advapi32", "RegCloseKey")(k);
+                    *err = ERROR_FILE_EXISTS;
+                    return nullptr;
+                }
+            }
+            if (flags & OPEN_DELETE) {
+                if (is_sys_reg) {
+                    HANDLE k = nullptr;
+                    *err = (DWORD)api<reg_create_t>("advapi32", "RegCreateKeyExW")(rp.hKeyBase, w.data(), 0, nullptr, 0, 0xF003F, nullptr, &k, nullptr);
+                    if (!*err) { *err = reg_delete_contents(k); api<reg_close_t>("advapi32", "RegCloseKey")(k); }
+                } else {
+                    *err = (DWORD)api<reg_delete_tree_t>("advapi32", "RegDeleteTreeW")(rp.hKeyBase, w.data());
+                }
+                trust_changed();
+                if (is_tls_trust_name(sub)) tls_trust_changed();
+                return nullptr;
+            }
+            HANDLE k = nullptr;
+            LONG r;
+            DWORD sflags = flags & ~0x80FF0000u;
+            if (sflags & (OPEN_READONLY | OPEN_EXISTING))
+                r = api<reg_open_t>("advapi32", "RegOpenKeyExW")(rp.hKeyBase, w.data(), 0, (sflags & OPEN_READONLY) ? 0x20019 : 0xF003F, &k);
+            else
+                r = api<reg_create_t>("advapi32", "RegCreateKeyExW")(rp.hKeyBase, w.data(), 0, nullptr, 0, 0xF003F, nullptr, &k, nullptr);
+            if (r == 5 /* ERROR_ACCESS_DENIED */ && !(sflags & OPEN_READONLY))
+                r = api<reg_open_t>("advapi32", "RegOpenKeyExW")(rp.hKeyBase, w.data(), 0, 0x20019, &k);
+            if (r) {
+                if (!is_sys_reg && r == ERROR_FILE_NOT_FOUND && (sflags & OPEN_READONLY) && !(sflags & OPEN_EXISTING)) {
+                    store *s = new (std::nothrow) store();
+                    if (!s) { *err = ERROR_NOT_ENOUGH_MEMORY; return nullptr; }
+                    s->flags = sflags;
+                    s->readonly = true;
+                    s->access = (loc == LOC_LM || loc == LOC_LM_GP) ? 6 : 2;
+                    s->tls_trust = is_tls_trust_name(sub);
+                    tt_set_last_error(ERROR_FILE_NOT_FOUND);
+                    return s;
+                }
+                *err = (DWORD)r;
+                return nullptr;
+            }
+            store *s = reg_store(k, sflags, err);
+            api<reg_close_t>("advapi32", "RegCloseKey")(k);
+            if (s) {
+                s->access |= (loc == LOC_LM || loc == LOC_LM_GP) ? 6 : 2;
+                s->tls_trust = is_tls_trust_name(sub);
+            }
+            return s;
+        }
         std::string name;
         if (id == 9 || id == 12) {
             std::string ap;

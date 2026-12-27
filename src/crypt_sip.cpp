@@ -136,6 +136,7 @@ struct SipCacheEntry {
     GUID_ guid;
     SIP_DISPATCH_INFO_ disp;
     BOOL (WINAPI *pfGetCaps)(SIP_SUBJECTINFO_ *, SIP_CAP_SET_V3_ *);
+    BOOL (WINAPI *pfGetSealedDigest)(SIP_SUBJECTINFO_ *, const BYTE *, DWORD, BYTE *, DWORD *);
 };
 
 pthread_mutex_t sip_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -701,6 +702,7 @@ static WINAPI BOOL tt_CryptSIPLoad(const GUID_ *pgSubject, DWORD dwFlags, SIP_DI
     d.pfVerify = (BOOL (WINAPI *)(SIP_SUBJECTINFO_ *, SIP_INDIRECT_DATA_ *))load_sip_reg_func(subj, "VerifyIndirectData", loaded_mods, &mod);
     d.pfRemove = (BOOL (WINAPI *)(SIP_SUBJECTINFO_ *, DWORD))load_sip_reg_func(subj, "RemoveSignedDataMsg", loaded_mods, &mod);
     auto pfCaps = (BOOL (WINAPI *)(SIP_SUBJECTINFO_ *, SIP_CAP_SET_V3_ *))load_sip_reg_func(subj, "GetCaps", loaded_mods, &mod);
+    auto pfSealed = (BOOL (WINAPI *)(SIP_SUBJECTINFO_ *, const BYTE *, DWORD, BYTE *, DWORD *))load_sip_reg_func(subj, "GetSealedDigest", loaded_mods, &mod);
 
     bool custom = d.pfGet || d.pfPut || d.pfCreate || d.pfVerify || d.pfRemove;
     if (custom) {
@@ -734,8 +736,8 @@ static WINAPI BOOL tt_CryptSIPLoad(const GUID_ *pgSubject, DWORD dwFlags, SIP_DI
             if (!g_sip_cache) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         }
         bool exists = false;
-        for (auto &e : *g_sip_cache) if (guid_eq(e.guid, subj)) { e.disp = d; e.pfGetCaps = pfCaps; exists = true; break; }
-        if (!exists) g_sip_cache->push_back(SipCacheEntry{ subj, d, pfCaps });
+        for (auto &e : *g_sip_cache) if (guid_eq(e.guid, subj)) { e.disp = d; e.pfGetCaps = pfCaps; e.pfGetSealedDigest = pfSealed; exists = true; break; }
+        if (!exists) g_sip_cache->push_back(SipCacheEntry{ subj, d, pfCaps, pfSealed });
     }
     d.cbSize = saved_sz;
     if (!tt_poke_copy(pSipDispatch, &d, sizeof d)) return fail(ERROR_INVALID_PARAMETER);
@@ -1334,13 +1336,106 @@ static WINAPI BOOL tt_CryptSIPGetRegWorkingFlags(DWORD *pdwState)
 static WINAPI BOOL tt_CryptSIPGetSealedDigest(void *pSubjectInfo, const BYTE *pSig, DWORD dwSig,
                                               BYTE *pbDigest, DWORD *pcbDigest)
 {
-    if (!pSubjectInfo || !tt_mem_readable(pSubjectInfo, sizeof(DWORD)) ||
+    SIP_SUBJECTINFO_ sis{};
+    if (!pSubjectInfo || !tt_peek_copy(&sis, pSubjectInfo, sizeof sis) ||
+        sis.cbSize < sizeof sis || sis.cbSize > 4096 ||
         !pcbDigest || !tt_mem_writable(pcbDigest, sizeof(DWORD)))
         return fail(ERROR_INVALID_PARAMETER);
     if (dwSig > 0 && (!pSig || !tt_mem_readable(pSig, dwSig))) return fail(ERROR_INVALID_PARAMETER);
-    if (pbDigest && *pcbDigest > 0 && !tt_mem_writable(pbDigest, *pcbDigest)) return fail(ERROR_INVALID_PARAMETER);
-    *pcbDigest = 0;
-    return fail(ERROR_NOT_SUPPORTED);
+    DWORD avail = 0;
+    if (!tt_peek_copy(&avail, pcbDigest, sizeof avail)) return fail(ERROR_INVALID_PARAMETER);
+    if (pbDigest && avail > 0 && !tt_mem_writable(pbDigest, avail)) return fail(ERROR_INVALID_PARAMETER);
+
+    /* Dispatch to custom registered SIP's pfnGetSealedDigest if present */
+    GUID_ subj{};
+    if (sis.pgSubjectType && tt_peek_copy(&subj, sis.pgSubjectType, sizeof subj) && !is_builtin_sip(subj)) {
+        typedef BOOL (WINAPI *sealed_t)(SIP_SUBJECTINFO_ *, const BYTE *, DWORD, BYTE *, DWORD *);
+        sealed_t custom_sealed = nullptr;
+        bool in_cache = false;
+        {
+            tt::ScopedLock l(sip_lock);
+            if (g_sip_cache) {
+                for (const auto &e : *g_sip_cache) {
+                    if (guid_eq(e.guid, subj)) { custom_sealed = e.pfGetSealedDigest; in_cache = true; break; }
+                }
+            }
+        }
+        if (!in_cache) {
+            SIP_DISPATCH_INFO_ d{}; d.cbSize = sizeof d;
+            if (tt_CryptSIPLoad(&subj, 0, &d)) {
+                tt::ScopedLock l(sip_lock);
+                if (g_sip_cache) {
+                    for (const auto &e : *g_sip_cache) {
+                        if (guid_eq(e.guid, subj)) { custom_sealed = e.pfGetSealedDigest; break; }
+                    }
+                }
+            } else {
+                std::vector<std::pair<std::string, HANDLE>> mods;
+                custom_sealed = (sealed_t)load_sip_reg_func(subj, "GetSealedDigest", mods);
+            }
+        }
+        if (custom_sealed && tt_code_callable((const void *)custom_sealed) &&
+            tt_builtin_thunk_target((const void *)custom_sealed) != (const void *)tt_CryptSIPGetSealedDigest) {
+            SipDepthGuard guard;
+            if (!guard.ok) return fail(TRUST_E_SUBJECT_FORM_UNKNOWN_);
+            tt::AppCall app;
+            return custom_sealed((SIP_SUBJECTINFO_ *)pSubjectInfo, pSig, dwSig, pbDigest, pcbDigest);
+        }
+        *pcbDigest = 0;
+        return fail(TRUST_E_SUBJECT_FORM_UNKNOWN_);
+    }
+
+    /* Built-in SIPs (PE, CAB, MSI, CAT, FLAT): compute Authenticode subject digest (+ sealing signature if supplied) */
+    std::string alg_oid_buf = "2.16.840.1.101.3.4.2.1"; /* SHA-256 default for sealing */
+    if (sis.DigestAlgorithm.pszObjId) {
+        size_t oid_len = 0;
+        if (!tt_safe_cstrnlen(sis.DigestAlgorithm.pszObjId, 256, &oid_len))
+            return fail(ERROR_INVALID_PARAMETER);
+        if (oid_len > 0) alg_oid_buf.assign(sis.DigestAlgorithm.pszObjId, oid_len);
+    }
+    const EVP_MD *md = md_of_oid(alg_oid_buf.c_str());
+    if (!md) return fail(NTE_BAD_ALGID_);
+
+    SubjectFd sf;
+    FileView f;
+    bool is_fd = false;
+    if (!open_subject_source(&sis, sf, f, &is_fd)) return fail(ERROR_FILE_NOT_FOUND_);
+
+    std::vector<unsigned char> subj_digest;
+    bool ok = is_fd
+        ? compute_subject_digest_fd(&sis, sf.fd, sf.size, md, subj_digest, nullptr)
+        : compute_subject_digest(&sis, f, md, subj_digest, nullptr);
+    if (!ok) return fail(TRUST_E_SUBJECT_FORM_UNKNOWN_);
+
+    unsigned char final_dig[EVP_MAX_MD_SIZE];
+    unsigned int final_len = 0;
+    if (dwSig > 0) {
+        EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+        if (!ctx) return fail(ERROR_NOT_ENOUGH_MEMORY);
+        bool hok = EVP_DigestInit_ex(ctx, md, nullptr) == 1 &&
+                   EVP_DigestUpdate(ctx, subj_digest.data(), subj_digest.size()) == 1 &&
+                   EVP_DigestUpdate(ctx, pSig, dwSig) == 1 &&
+                   EVP_DigestFinal_ex(ctx, final_dig, &final_len) == 1;
+        EVP_MD_CTX_free(ctx);
+        if (!hok) return fail(E_BAD_ENCODE);
+    } else {
+        if (subj_digest.size() > sizeof final_dig) return fail(E_BAD_ENCODE);
+        memcpy(final_dig, subj_digest.data(), subj_digest.size());
+        final_len = (unsigned int)subj_digest.size();
+    }
+
+    if (!pbDigest) {
+        *pcbDigest = final_len;
+        return TRUE;
+    }
+    if (avail < final_len) {
+        *pcbDigest = final_len;
+        return fail(ERROR_INSUFFICIENT_BUFFER_);
+    }
+    if (!tt_mem_writable(pbDigest, final_len)) return fail(ERROR_INVALID_PARAMETER);
+    memcpy(pbDigest, final_dig, final_len);
+    *pcbDigest = final_len;
+    return TRUE;
 }
 
 static WINAPI LONG tt_mssip32_DllRegisterServer(void)

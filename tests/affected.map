@@ -17761,3 +17761,13 @@ src/xinput.cpp                       ^test_stubs_p0_w6_1440\b
 src/httpapi.cpp                      ^test_stubs_p0_w6_1440\b
 src/com_runtime.cpp                  ^test_stubs_p0_w6_1440\b
 tests/test_stubs_p0_w6_1440.c        ^test_stubs_p0_w6_1440\b
+src/bcryptprimitives.cpp             ^test_stubs_p1_w3_1440\b
+src/crypt_cert.cpp                   ^test_stubs_p1_w3_1440\b
+src/crypt_sip.cpp                    ^test_stubs_p1_w3_1440\b
+src/crypt32.cpp                      ^test_stubs_p1_w3_1440\b
+src/cryptnet.cpp                     ^test_stubs_p1_w3_1440\b
+src/crypto_cng_asym.inc              ^test_stubs_p1_w3_1440\b
+src/crypto_ncrypt.inc                ^test_stubs_p1_w3_1440\b
+src/crypto.cpp                       ^test_stubs_p1_w3_1440\b
+src/credui.cpp                       ^test_stubs_p1_w3_1440\b
+tests/test_stubs_p1_w3_1440.c        ^test_stubs_p1_w3_1440\b

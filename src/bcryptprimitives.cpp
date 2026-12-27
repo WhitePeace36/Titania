@@ -5,8 +5,13 @@
 #include "titania.h"
 #include "com.h"
 #include "util/random.h"
+#include "util/try_alloc.h"
 
 #include <cstring>
+#include <vector>
+#include <openssl/bn.h>
+#include <openssl/crypto.h>
+#include <openssl/err.h>
 
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 extern "C" NTSTATUS tt_bcp_get_interface(int kind, const WCHAR *alg, void **out);   /* src/crypto.cpp */
@@ -14,7 +19,8 @@ extern "C" NTSTATUS tt_bcp_get_interface(int kind, const WCHAR *alg, void **out)
 namespace {
 
 constexpr NTSTATUS ST_INVALID_PARAMETER_ = (NTSTATUS)0xC000000Du;
-constexpr NTSTATUS ST_NOT_SUPPORTED_ = (NTSTATUS)0xC00000BBu;
+constexpr NTSTATUS ST_NO_MEMORY_ = (NTSTATUS)0xC0000017u;
+constexpr NTSTATUS ST_BUFFER_TOO_SMALL_ = (NTSTATUS)0xC0000023u;
 constexpr NTSTATUS NTE_BAD_DATA_ = (NTSTATUS)0x80090005u;
 
 static bool fill_csprng(void *buf, size_t n)
@@ -58,17 +64,108 @@ static WINAPI NTSTATUS tt_GetKeyEncapsulationInterface(const WCHAR *, const WCHA
 static WINAPI NTSTATUS tt_MSCryptConvertRsaPrivateBlobToFullRsaBlob(
     const void *in_blob, ULONG in_len, void *out_blob, ULONG out_len, ULONG *res_len)
 {
-    if (res_len) {
-        if (!tt_mem_writable(res_len, sizeof(*res_len))) return ST_INVALID_PARAMETER_;
-        *res_len = 0;
+    /* Win11 26100: missing/malformed blob returns NTE_BAD_DATA without touching *res_len */
+    struct rsa_hdr { ULONG magic, bits, cbe, cbn, cbp, cbq; };
+    if (!in_blob || in_len < sizeof(rsa_hdr) || !tt_mem_readable(in_blob, in_len)) return NTE_BAD_DATA_;
+    if (!res_len || !tt_mem_writable(res_len, sizeof(*res_len))) return ST_INVALID_PARAMETER_;
+
+    /* Snapshot input once to avoid guest TOCTOU */
+    if (!tt::try_alloc_probe(in_len)) return ST_NO_MEMORY_;
+    std::vector<BYTE> snap(in_len);
+    memcpy(snap.data(), in_blob, in_len);
+
+    rsa_hdr h{};
+    memcpy(&h, snap.data(), sizeof h);
+    size_t in_need = sizeof h, out_need = 0;
+    if (h.magic != 0x32415352u /* "RSA2" */ || h.bits < 512 || !h.cbe || !h.cbn || !h.cbp || !h.cbq ||
+        h.cbe > 0x7FFFFFFFu || h.cbn > 0x7FFFFFFFu || h.cbp > 0x7FFFFFFFu || h.cbq > 0x7FFFFFFFu ||
+        (h.bits + 7u) / 8u != h.cbn ||
+        !tt::checked_add(in_need, (size_t)h.cbe, &in_need) ||
+        !tt::checked_add(in_need, (size_t)h.cbn, &in_need) ||
+        !tt::checked_add(in_need, (size_t)h.cbp, &in_need) ||
+        !tt::checked_add(in_need, (size_t)h.cbq, &in_need) ||
+        in_len != in_need) {
+        OPENSSL_cleanse(snap.data(), snap.size());
+        return NTE_BAD_DATA_;
     }
-    /* Win11 26100: a missing or malformed blob (no BCRYPT_RSAPRIVATE_MAGIC header) is NTE_BAD_DATA */
-    ULONG magic = 0;
-    if (!in_blob || in_len < 24 /* BCRYPT_RSAKEY_BLOB */ || !tt_mem_readable(in_blob, in_len)) return NTE_BAD_DATA_;
-    memcpy(&magic, in_blob, sizeof magic);
-    if (magic != 0x32415352u /* "RSA2" */) return NTE_BAD_DATA_;
-    (void)out_blob; (void)out_len;
-    return ST_NOT_SUPPORTED_;
+    out_need = in_need;
+    if (!tt::checked_add(out_need, (size_t)h.cbp, &out_need) ||
+        !tt::checked_add(out_need, (size_t)h.cbq, &out_need) ||
+        !tt::checked_add(out_need, (size_t)h.cbp, &out_need) ||
+        !tt::checked_add(out_need, (size_t)h.cbn, &out_need) ||
+        out_need > 0xFFFFFFFFu) {
+        OPENSSL_cleanse(snap.data(), snap.size());
+        return NTE_BAD_DATA_;
+    }
+
+    const BYTE *pe = snap.data() + sizeof h;
+    const BYTE *pn = pe + h.cbe;
+    const BYTE *pp = pn + h.cbn;
+    const BYTE *pq = pp + h.cbp;
+
+    struct bn_guard { BIGNUM *b = nullptr; ~bn_guard() { BN_clear_free(b); } };
+    bn_guard N, E, P, Q, D, DP, DQ, QI, p1, q1, phi, prod;
+    N.b = BN_bin2bn(pn, (int)h.cbn, nullptr);
+    E.b = BN_bin2bn(pe, (int)h.cbe, nullptr);
+    P.b = BN_bin2bn(pp, (int)h.cbp, nullptr);
+    Q.b = BN_bin2bn(pq, (int)h.cbq, nullptr);
+    D.b = BN_new(); DP.b = BN_new(); DQ.b = BN_new(); QI.b = BN_new();
+    p1.b = BN_new(); q1.b = BN_new(); phi.b = BN_new(); prod.b = BN_new();
+    BN_CTX *ctx = BN_CTX_new();
+
+    bool ok = ctx && N.b && E.b && P.b && Q.b && D.b && DP.b && DQ.b && QI.b &&
+              p1.b && q1.b && phi.b && prod.b &&
+              !BN_is_zero(N.b) && !BN_is_zero(E.b) && !BN_is_one(E.b) &&
+              !BN_is_zero(P.b) && !BN_is_one(P.b) && !BN_is_zero(Q.b) && !BN_is_one(Q.b) &&
+              BN_mul(prod.b, P.b, Q.b, ctx) && BN_cmp(prod.b, N.b) == 0 &&
+              BN_sub(p1.b, P.b, BN_value_one()) && BN_sub(q1.b, Q.b, BN_value_one()) &&
+              BN_mul(phi.b, p1.b, q1.b, ctx) &&
+              BN_mod_inverse(D.b, E.b, phi.b, ctx) &&
+              BN_mod(DP.b, D.b, p1.b, ctx) &&
+              BN_mod(DQ.b, D.b, q1.b, ctx) &&
+              BN_mod_inverse(QI.b, Q.b, P.b, ctx);
+    BN_CTX_free(ctx);
+    ERR_clear_error();
+    if (!ok) {
+        OPENSSL_cleanse(snap.data(), snap.size());
+        return NTE_BAD_DATA_;
+    }
+
+    *res_len = (ULONG)out_need;
+    if (!out_blob) {
+        OPENSSL_cleanse(snap.data(), snap.size());
+        return 0;
+    }
+    if (out_len < out_need) {
+        OPENSSL_cleanse(snap.data(), snap.size());
+        return ST_BUFFER_TOO_SMALL_;
+    }
+    if (!tt_mem_writable(out_blob, out_need)) {
+        OPENSSL_cleanse(snap.data(), snap.size());
+        return ST_INVALID_PARAMETER_;
+    }
+    if (!tt::try_alloc_probe(out_need)) {
+        OPENSSL_cleanse(snap.data(), snap.size());
+        return ST_NO_MEMORY_;
+    }
+
+    std::vector<BYTE> out(out_need);
+    h.magic = 0x33415352u; /* "RSA3" = BCRYPT_RSAFULLPRIVATE_MAGIC */
+    memcpy(out.data(), &h, sizeof h);
+    memcpy(out.data() + sizeof h, snap.data() + sizeof h, in_need - sizeof h);
+    BYTE *dst = out.data() + in_need;
+    bool ser = BN_bn2binpad(DP.b, dst, (int)h.cbp) == (int)h.cbp &&
+               BN_bn2binpad(DQ.b, dst + h.cbp, (int)h.cbq) == (int)h.cbq &&
+               BN_bn2binpad(QI.b, dst + h.cbp + h.cbq, (int)h.cbp) == (int)h.cbp &&
+               BN_bn2binpad(D.b, dst + 2u * h.cbp + h.cbq, (int)h.cbn) == (int)h.cbn;
+    OPENSSL_cleanse(snap.data(), snap.size());
+    if (!ser) {
+        OPENSSL_cleanse(out.data(), out.size());
+        return NTE_BAD_DATA_;
+    }
+    memcpy(out_blob, out.data(), out_need);
+    OPENSSL_cleanse(out.data(), out.size());
+    return 0;
 }
 
 } /* namespace */

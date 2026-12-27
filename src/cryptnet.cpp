@@ -29,6 +29,7 @@
 #include <openssl/pkcs7.h>
 #include <openssl/rand.h>
 #include <openssl/x509v3.h>
+#include <unicode/uidna.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -1697,7 +1698,9 @@ static WINAPI BOOL tt_CertDllVerifyCTLUsage(DWORD dwEncodingType, DWORD dwSubjec
                                             const void *pSubjectUsage, DWORD dwFlags,
                                             void *pVerifyUsagePara, void *pVerifyUsageStatus)
 {
-    (void)dwEncodingType; (void)dwSubjectType; (void)pSubjectUsage; (void)dwFlags; (void)pVerifyUsagePara;
+    typedef BOOL (WINAPI *verify_ctl_t)(DWORD, DWORD, void *, const void *, DWORD, void *, void *);
+    auto fn = (verify_ctl_t)tt_builtin_lookup("crypt32", "CertVerifyCTLUsage");
+    if (fn) return fn(dwEncodingType, dwSubjectType, pvSubject, pSubjectUsage, dwFlags, pVerifyUsagePara, pVerifyUsageStatus);
     if (!pvSubject || !pVerifyUsageStatus || !tt_mem_writable(pVerifyUsageStatus, sizeof(DWORD) * 4))
         return fail(E_INVALIDARG_);
     DWORD *st = (DWORD *)pVerifyUsageStatus;
@@ -1876,31 +1879,226 @@ static WINAPI BOOL tt_I_CryptNetIsConnected(void)
 static WINAPI LONG tt_DllRegisterServer(void) { return 0; }
 static WINAPI LONG tt_DllUnregisterServer(void) { return 0; }
 
+static bool iri_idn_convert(bool to_unicode, const std::u16string &host, std::u16string &out)
+{
+    out.clear();
+    if (host.empty()) return true;
+    /* Try normaliz!IdnToUnicode / IdnToAscii on Windows threads (handles dynamic sizing with no artificial cap) */
+    if (tt_thread_has_teb()) {
+        typedef int (WINAPI *idn_fn_t)(DWORD, const WCHAR *, int, WCHAR *, int);
+        auto fn = (idn_fn_t)tt_builtin_lookup("normaliz", to_unicode ? "IdnToUnicode" : "IdnToAscii");
+        if (fn && host.size() <= (size_t)INT_MAX) {
+            int need = fn(0, (const WCHAR *)host.data(), (int)host.size(), nullptr, 0);
+            if (need > 0) {
+                size_t bytes = 0;
+                if (!tt::checked_mul((size_t)need, sizeof(char16_t), &bytes) || !tt::try_alloc_probe(bytes))
+                    return false;
+                out.resize((size_t)need);
+                int got = fn(0, (const WCHAR *)host.data(), (int)host.size(), (WCHAR *)out.data(), need);
+                if (got > 0) {
+                    out.resize((size_t)got);
+                    return true;
+                }
+                out.clear();
+            }
+        }
+    }
+    if (host.size() > (size_t)INT32_MAX) return false;
+    /* ICU UTS #46 fallback */
+    UErrorCode ue = U_ZERO_ERROR;
+    UIDNA *uh = uidna_openUTS46(UIDNA_NONTRANSITIONAL_TO_ASCII | UIDNA_NONTRANSITIONAL_TO_UNICODE | UIDNA_CHECK_CONTEXTJ, &ue);
+    if (!uh || U_FAILURE(ue)) { if (uh) uidna_close(uh); return false; }
+    UIDNAInfo uinfo = UIDNA_INFO_INITIALIZER;
+    size_t cap_sz = (host.size() <= (size_t)(INT32_MAX - 64) / 4) ? (host.size() * 4 + 64) : (size_t)INT32_MAX;
+    int32_t cap = (int32_t)cap_sz;
+    for (int pass = 0; pass < 2; pass++) {
+        size_t bytes = 0;
+        if (cap <= 0 || !tt::checked_mul((size_t)cap, sizeof(char16_t), &bytes) || !tt::try_alloc_probe(bytes)) {
+            uidna_close(uh);
+            return false;
+        }
+        out.resize((size_t)cap);
+        ue = U_ZERO_ERROR;
+        uinfo = UIDNA_INFO_INITIALIZER;
+        int32_t n = to_unicode
+            ? uidna_nameToUnicode(uh, (const UChar *)host.data(), (int32_t)host.size(), (UChar *)out.data(), cap, &uinfo, &ue)
+            : uidna_nameToASCII(uh, (const UChar *)host.data(), (int32_t)host.size(), (UChar *)out.data(), cap, &uinfo, &ue);
+        if (ue == U_BUFFER_OVERFLOW_ERROR && n > cap) {
+            if (n >= INT32_MAX) { uidna_close(uh); out.clear(); return false; }
+            cap = n + 1;
+            continue;
+        }
+        uint32_t errs = uinfo.errors & ~(UIDNA_ERROR_LEADING_HYPHEN | UIDNA_ERROR_TRAILING_HYPHEN | UIDNA_ERROR_HYPHEN_3_4);
+        if (U_FAILURE(ue) || errs || n < 0) { uidna_close(uh); out.clear(); return false; }
+        out.resize((size_t)n);
+        uidna_close(uh);
+        return true;
+    }
+    uidna_close(uh);
+    out.clear();
+    return false;
+}
+
+static bool iri_pct_encode_non_ascii(const std::u16string &in, size_t start, size_t end, std::u16string &out)
+{
+    for (size_t i = start; i < end; ) {
+        uint32_t cp = in[i++];
+        if (cp >= 0xD800u && cp <= 0xDBFFu && i < end && in[i] >= 0xDC00u && in[i] <= 0xDFFFu) {
+            uint32_t lo = in[i++];
+            cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+        }
+        if (cp < 0x80u) {
+            if (!tt_url_pct_try_reserve(out, out.size() + 1)) return false;
+            out.push_back((char16_t)cp);
+        } else {
+            size_t before = out.size();
+            tt_pct_append_utf8_cp(out, cp, true);
+            if (out.size() == before) return false;
+        }
+    }
+    return true;
+}
+
+static bool iri_pct_decode_non_ascii(const std::u16string &in, size_t start, size_t end, std::u16string &out)
+{
+    size_t i = start;
+    while (i < end) {
+        uint8_t b0 = 0;
+        if (in[i] == u'%' && tt_pct_decode_byte(in.data(), end, i, &b0) && b0 >= 0xC2u && b0 <= 0xF4u) {
+            /* Decode one strict multi-byte UTF-8 sequence (2..4 %XX triples) at a time in O(N) */
+            size_t seq_len = (b0 < 0xE0u) ? 2 : (b0 < 0xF0u) ? 3 : 4;
+            char seq[4];
+            seq[0] = (char)b0;
+            bool ok = true;
+            for (size_t k = 1; k < seq_len; k++) {
+                uint8_t bk = 0;
+                if (i + k * 3 >= end || in[i + k * 3] != u'%' ||
+                    !tt_pct_decode_byte(in.data(), end, i + k * 3, &bk) || (bk & 0xC0u) != 0x80u) {
+                    ok = false;
+                    break;
+                }
+                seq[k] = (char)bk;
+            }
+            if (ok) {
+                std::u16string dec;
+                if (tt_utf8_to_u16_strict(seq, seq_len, dec)) {
+                    if (!tt_url_pct_try_reserve(out, out.size() + dec.size())) return false;
+                    out.append(dec);
+                    i += seq_len * 3;
+                    continue;
+                }
+            }
+        }
+        if (!tt_url_pct_try_reserve(out, out.size() + 1)) return false;
+        out.push_back(in[i++]);
+    }
+    return true;
+}
+
 static WINAPI BOOL tt_I_CryptConvertIriToAsciiOrUnicodeWithFlags(DWORD dwFlags, BOOL fToUnicode,
                                                                  const WCHAR *pwszInput, WCHAR **ppwszOutput)
 {
-    (void)dwFlags; (void)fToUnicode;
+    (void)dwFlags;
     if (!ppwszOutput || !tt_mem_writable(ppwszOutput, sizeof *ppwszOutput)) {
         tt_raise_av(1, ppwszOutput);
         return fail(ERROR_INVALID_PARAMETER);
     }
     *ppwszOutput = nullptr;
     if (!pwszInput) return fail(ERROR_INVALID_PARAMETER);
-    size_t len = 0, out_chars = 0, out_bytes = 0;
+    size_t len = 0;
     if (!tt_peek_len(pwszInput, &len)) {
         tt_raise_av(0, pwszInput);
         return fail(ERROR_INVALID_PARAMETER);
     }
-    if (!tt::checked_add(len, (size_t)1, &out_chars) || !tt::checked_mul(out_chars, sizeof(WCHAR), &out_bytes))
+    size_t in_bytes = 0;
+    if (len && (!tt::checked_mul(len, sizeof(char16_t), &in_bytes) || !tt::try_alloc_probe(in_bytes)))
         return fail(ERROR_NOT_ENOUGH_MEMORY);
-    WCHAR *out = (WCHAR *)tt_LocalAlloc(0x0040u /* LPTR */, out_bytes);
-    if (!out) return fail(ERROR_NOT_ENOUGH_MEMORY);
-    if (len && !tt_peek_copy(out, pwszInput, len * sizeof(WCHAR))) {
-        tt_LocalFree(out);
+    std::u16string src(len, 0);
+    if (len && !tt_peek_copy(src.data(), pwszInput, in_bytes)) {
         tt_raise_av(0, pwszInput);
         return fail(ERROR_INVALID_PARAMETER);
     }
-    out[len] = 0;
+
+    std::u16string dst;
+    size_t pos = 0;
+    /* Detect scheme://authority */
+    size_t scheme_end = std::u16string::npos;
+    for (size_t i = 0; i + 2 < len; i++) {
+        char16_t c = src[i];
+        if (c == u':' && src[i + 1] == u'/' && src[i + 2] == u'/') {
+            if (i > 0) scheme_end = i;
+            break;
+        }
+        if (c == u'/' || c == u'?' || c == u'#') break;
+    }
+
+    if (scheme_end != std::u16string::npos) {
+        if (!tt_url_pct_try_reserve(dst, scheme_end + 3)) return fail(ERROR_NOT_ENOUGH_MEMORY);
+        dst.append(src, 0, scheme_end + 3);
+        pos = scheme_end + 3;
+        /* Authority ends at '/', '?', '#' or end of string */
+        size_t auth_end = pos;
+        while (auth_end < len && src[auth_end] != u'/' && src[auth_end] != u'?' && src[auth_end] != u'#')
+            auth_end++;
+        /* Optional userinfo@ */
+        size_t host_start = pos;
+        size_t at = src.find(u'@', pos);
+        if (at != std::u16string::npos && at < auth_end) {
+            bool uok = fToUnicode ? iri_pct_decode_non_ascii(src, pos, at + 1, dst)
+                                  : iri_pct_encode_non_ascii(src, pos, at + 1, dst);
+            if (!uok) return fail(ERROR_NOT_ENOUGH_MEMORY);
+            host_start = at + 1;
+        }
+        /* Host (excluding IPv6 [...] and optional :port) */
+        size_t host_end = auth_end;
+        bool is_ipv6 = (host_start < auth_end && src[host_start] == u'[');
+        if (is_ipv6) {
+            size_t rb = src.find(u']', host_start + 1);
+            if (rb != std::u16string::npos && rb < auth_end) host_end = rb + 1;
+            if (!tt_url_pct_try_reserve(dst, dst.size() + (auth_end - host_start))) return fail(ERROR_NOT_ENOUGH_MEMORY);
+            dst.append(src, host_start, auth_end - host_start);
+        } else {
+            size_t colon = src.find(u':', host_start);
+            if (colon != std::u16string::npos && colon < auth_end) host_end = colon;
+            std::u16string host = src.substr(host_start, host_end - host_start);
+            bool need_idn = false;
+            if (fToUnicode) {
+                for (size_t k = 0; k + 4 <= host.size(); k++) {
+                    if ((host[k] == u'x' || host[k] == u'X') && (host[k + 1] == u'n' || host[k + 1] == u'N') &&
+                        host[k + 2] == u'-' && host[k + 3] == u'-') { need_idn = true; break; }
+                }
+            } else {
+                for (char16_t ch : host) if (ch >= 0x80u) { need_idn = true; break; }
+            }
+            std::u16string conv_host;
+            if (need_idn && iri_idn_convert(fToUnicode != FALSE, host, conv_host)) {
+                if (!tt_url_pct_try_reserve(dst, dst.size() + conv_host.size())) return fail(ERROR_NOT_ENOUGH_MEMORY);
+                dst.append(conv_host);
+            } else {
+                if (!tt_url_pct_try_reserve(dst, dst.size() + host.size())) return fail(ERROR_NOT_ENOUGH_MEMORY);
+                dst.append(host);
+            }
+            if (host_end < auth_end) {
+                if (!tt_url_pct_try_reserve(dst, dst.size() + (auth_end - host_end))) return fail(ERROR_NOT_ENOUGH_MEMORY);
+                dst.append(src, host_end, auth_end - host_end);
+            }
+        }
+        pos = auth_end;
+    }
+
+    if (pos < len) {
+        bool rok = fToUnicode ? iri_pct_decode_non_ascii(src, pos, len, dst)
+                              : iri_pct_encode_non_ascii(src, pos, len, dst);
+        if (!rok) return fail(ERROR_NOT_ENOUGH_MEMORY);
+    }
+
+    size_t out_chars = 0, out_bytes = 0;
+    if (!tt::checked_add(dst.size(), (size_t)1, &out_chars) || !tt::checked_mul(out_chars, sizeof(WCHAR), &out_bytes))
+        return fail(ERROR_NOT_ENOUGH_MEMORY);
+    WCHAR *out = (WCHAR *)tt_LocalAlloc(0x0040u /* LPTR */, out_bytes);
+    if (!out) return fail(ERROR_NOT_ENOUGH_MEMORY);
+    if (!dst.empty()) memcpy(out, dst.data(), dst.size() * sizeof(WCHAR));
+    out[dst.size()] = 0;
     *ppwszOutput = out;
     return TRUE;
 }
