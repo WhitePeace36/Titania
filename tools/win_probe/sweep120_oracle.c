@@ -2805,15 +2805,15 @@ static void grp_nsc_core(int arg)
     }
 
     if (CASE("S120-NSC-27.getfullpathname_lasterr_and_smallbuf")) {
-        WCHAR buf[MAX_PATH], small[4] = L"ABC", *part = NULL;
+        WCHAR buf[MAX_PATH], sbuf[4] = L"ABC", *part = NULL;
         DWORD r1, r2, r3, e1, e2, e3;
         char b1[16], b2[16];
         SetLastError(SEED); r1 = GetFullPathNameW(L"s120_x.txt", MAX_PATH, buf, &part); e1 = GetLastError();
-        SetLastError(SEED); r2 = GetFullPathNameW(L"s120_x.txt", 4, small, &part); e2 = GetLastError();
+        SetLastError(SEED); r2 = GetFullPathNameW(L"s120_x.txt", 4, sbuf, &part); e2 = GetLastError();
         SetLastError(SEED); r3 = GetFullPathNameW(L"", MAX_PATH, buf, &part); e3 = GetLastError();
         g_ret = r1 > 0; g_err = e1;
         ROW("ok_le=%s small=%d/%s/%u empty=%lu/%lu",
-            fmt_err(e1, b1), r2 == r1 + 1, fmt_err(e2, b2), (unsigned)small[0],
+            fmt_err(e1, b1), r2 == r1 + 1, fmt_err(e2, b2), (unsigned)sbuf[0],
             (unsigned long)r3, (unsigned long)e3);
     }
 
