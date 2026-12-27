@@ -606,6 +606,13 @@ src/kernel32_vm.cpp     ^followups_589\b
 src/fiber.cpp           ^followups_589\b
 src/actctx.cpp          ^followups_589\b
 src/iocp.cpp            ^followups_589\b
+src/credman.cpp         ^test_sib_fifo_h19p2_1440\b
+src/taskschd_model.cpp  ^test_sib_fifo_h19p2_1440\b
+src/taskschd_engine.cpp ^test_sib_fifo_h19p2_1440\b
+src/registry.cpp        ^test_sib_fifo_h19p2_1440\b
+src/dsound_internal.h   ^test_sib_fifo_h19p2_1440\b
+src/joystick.h          ^test_sib_fifo_h19p2_1440\b
+src/crypt_msg.cpp       ^test_sib_fifo_h19p2_1440\b
 src/credman.cpp         ^followups_589\b
 tests/runtime_av_605.c  ^runtime_av_605\b
 tests/bench.c           NONE

@@ -34,18 +34,29 @@ static inline bool tt_joy_bit(const uint8_t *bits, int b) { return bits[b / 8] &
 /* connected devices (starts discovery on first use); returns the count, fills up to max */
 int tt_joy_list(tt_joy_info *out, int max);
 #ifdef __cplusplus
-/* heap-backed snapshot of up to max devices (avoids 32-66 KiB stack frames on 64 KiB fiber stacks) */
+/* heap-backed snapshot of connected devices (avoids 32-66 KiB stack frames on 64 KiB fiber stacks).
+ * max == 0: dynamically enumerate all devices without cap; max > 0: cap at max while sizing to live count. */
 struct tt_joy_list_buf {
     std::unique_ptr<tt_joy_info[]> data;
     int n = 0;
-    explicit tt_joy_list_buf(int max = 16)
+    explicit tt_joy_list_buf(int max = 0)
     {
-        if (max <= 0) return;
-        data.reset(new (std::nothrow) tt_joy_info[(size_t)max]);
-        if (!data) return;
-        n = tt_joy_list(data.get(), max);
-        if (n < 0) n = 0;
-        if (n > max) n = max;
+        if (max < 0) return;
+        int cap = tt_joy_list(nullptr, 0);
+        if (cap <= 0) return;
+        for (int attempt = 0; attempt < 4; attempt++) {
+            if (max > 0 && cap > max) cap = max;
+            std::unique_ptr<tt_joy_info[]> buf(new (std::nothrow) tt_joy_info[(size_t)cap]);
+            if (!buf) return;
+            int got = tt_joy_list(buf.get(), cap);
+            if (got <= 0) return;
+            if (got <= cap || (max > 0 && cap >= max) || attempt == 3) {
+                data = std::move(buf);
+                n = got > cap ? cap : got;
+                return;
+            }
+            cap = got;
+        }
     }
     const tt_joy_info &operator[](int i) const { return data[(size_t)i]; }
 };

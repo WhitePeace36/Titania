@@ -741,14 +741,13 @@ bool first_in(const std::string &path, const std::string &id)
 {
     if (id.empty()) return false;
     char b[128] = "";
-    int fd;
-    do { fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW); } while (fd < 0 && errno == EINTR);
-    ssize_t n = -1;
+    int fd = tt_open_regular_ro(path.c_str(), nullptr, /*nofollow=*/true);
+    size_t n = 0;
     if (fd >= 0) {
-        do { n = read(fd, b, sizeof b - 1); } while (n < 0 && errno == EINTR);
+        if (!tt_read_all_fd(fd, b, sizeof b - 1, &n)) n = 0;
         close(fd);
     }
-    if (n > 0 && std::string(b, (size_t)n) == id) return false;
+    if (n > 0 && std::string(b, n) == id) return false;
     return tt_write_file_atomic(path.c_str(), id.data(), id.size(), 0600, false);
 }
 bool first_since(const char *name, const std::string &id) { return first_in(state_dir(nullptr) + "/" + name, id); }
@@ -760,8 +759,7 @@ bool first_logon(void)
     std::string idf = state_dir(nullptr) + "/instance", id;
     {
         char b[64] = "";
-        int fd;
-        do { fd = open(idf.c_str(), O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+        int fd = tt_open_regular_ro(idf.c_str());
         size_t n = 0;
         if (fd >= 0) {
             if (!tt_read_all_fd(fd, b, sizeof b - 1, &n)) n = 0;

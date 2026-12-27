@@ -1549,7 +1549,7 @@ std::string log_path(int hive) { return hive_path(hive) + ".log"; }
  * are repeated. */
 FILE *open_read(const std::string &path)
 {
-    int fd = (int)TEMP_FAILURE_RETRY(open(path.c_str(), O_RDONLY | O_CLOEXEC));
+    int fd = tt_open_regular_ro(path.c_str());
     if (fd < 0) return nullptr;
     FILE *f = fdopen(fd, "r");
     if (!f) { close(fd); errno = ENOMEM; }
@@ -1950,12 +1950,12 @@ int read_log(const std::string &path, LogFile &l, std::string &s, bool *header, 
 {
     *header = *boot = false;
     /* titania --check-prefix: read only (a read-only or another user's prefix still has its log applied) */
-    l.fd = (int)TEMP_FAILURE_RETRY(open(path.c_str(), (reg.no_seed ? O_RDONLY : O_RDWR | O_APPEND) | O_CLOEXEC));
+    l.fd = (int)TEMP_FAILURE_RETRY(open(path.c_str(), (reg.no_seed ? O_RDONLY : O_RDWR | O_APPEND) | O_NONBLOCK | O_CLOEXEC));
     l.ro = l.fd < 0 && (errno == EACCES || errno == EROFS) ? errno : 0;
-    if (l.ro) l.fd = (int)TEMP_FAILURE_RETRY(open(path.c_str(), O_RDONLY | O_CLOEXEC));
+    if (l.ro) l.fd = (int)TEMP_FAILURE_RETRY(open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC));
     if (l.fd < 0) return errno == ENOENT ? 0 : errno;
     struct stat st;
-    int err = fstat(l.fd, &st) ? errno : 0;
+    int err = fstat(l.fd, &st) ? errno : (!S_ISREG(st.st_mode) ? (S_ISDIR(st.st_mode) ? EISDIR : EINVAL) : 0);
     if (!err) { l.dev = st.st_dev; l.ino = st.st_ino; s = read_from(l.fd, 0, &err); }
     if (err) { close(l.fd); l.fd = -1; return err; }
     *header = s.find('\n') != s.npos && parse_log_header(s.c_str(), &l.epoch, boot);
@@ -2016,7 +2016,7 @@ int load_hive(Key *root, int hive, LogFile &l, bool lazy = false)
 int log_epoch(const std::string &path, uint64_t *epoch)
 {
     *epoch = UINT64_MAX;
-    int fd = (int)TEMP_FAILURE_RETRY(open(path.c_str(), O_RDONLY | O_CLOEXEC));
+    int fd = tt_open_regular_ro(path.c_str());
     if (fd < 0) return errno == ENOENT ? 0 : errno;
     char head[96] = ""; bool boot;
     ssize_t n = TEMP_FAILURE_RETRY(pread(fd, head, sizeof head - 1, 0));
@@ -2044,10 +2044,18 @@ int lock_fd(int hive, bool *none)
     Registry::Hive &h = reg.hv[hive];
     /* titania --check-prefix creates nothing: flock works on a read-only descriptor */
     std::string path = hive_path(hive) + ".lock";
-    if (h.lock_fd < 0 && !reg.no_seed) h.lock_fd = (int)TEMP_FAILURE_RETRY(open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644));
+    if (h.lock_fd < 0 && !reg.no_seed) {
+        int fd = (int)TEMP_FAILURE_RETRY(open(path.c_str(), O_RDWR | O_CREAT | O_NONBLOCK | O_CLOEXEC, 0644));
+        if (fd >= 0) {
+            struct stat st;
+            if (fstat(fd, &st) != 0) { int e = errno; close(fd); errno = e; }
+            else if (!S_ISREG(st.st_mode)) { close(fd); errno = S_ISDIR(st.st_mode) ? EISDIR : EINVAL; }
+            else h.lock_fd = fd;
+        }
+    }
     if (h.lock_fd < 0 && (reg.no_seed || errno == EACCES || errno == EROFS)) {
         int err = reg.no_seed ? ENOENT : errno;
-        h.lock_fd = (int)TEMP_FAILURE_RETRY(open(path.c_str(), O_RDONLY | O_CLOEXEC));
+        h.lock_fd = tt_open_regular_ro(path.c_str());
         *none = h.lock_fd < 0 && errno == ENOENT;
         if (*none) errno = err;   /* (bug: the first one was lost, and with it the reason a change fails) */
     }
@@ -8594,16 +8602,15 @@ bool tt_key_dup_access(HANDLE src, DWORD granted, DWORD access, DWORD opts, DWOR
  * over and the "#" line after them): only that head is read, the file size says the rest */
 static bool log_has_changes(int hive)
 {
-    int fd = (int)TEMP_FAILURE_RETRY(open(log_path(hive).c_str(), O_RDONLY | O_CLOEXEC));
-    if (fd < 0) return false;
     struct stat st;
+    int fd = tt_open_regular_ro(log_path(hive).c_str(), &st);
+    if (fd < 0) return false;
     std::string s;
     std::vector<char> b(65536);
     ssize_t n;
     size_t base = std::string::npos;
-    if (!fstat(fd, &st))
-        while (base == std::string::npos && ((n = pread(fd, b.data(), b.size(), (off_t)s.size())) > 0 || (n < 0 && errno == EINTR)))
-            if (n > 0) { s.append(b.data(), (size_t)n); base = s.find("\n#\n", s.size() > (size_t)n + 2 ? s.size() - (size_t)n - 2 : 0); }
+    while (base == std::string::npos && ((n = pread(fd, b.data(), b.size(), (off_t)s.size())) > 0 || (n < 0 && errno == EINTR)))
+        if (n > 0) { s.append(b.data(), (size_t)n); base = s.find("\n#\n", s.size() > (size_t)n + 2 ? s.size() - (size_t)n - 2 : 0); }
     close(fd);
     if (base != std::string::npos) return (size_t)st.st_size > base + 3;
     size_t nl = s.find('\n');
@@ -8812,9 +8819,13 @@ tt_reg_hklm_snap *tt_reg_hklm_open(const std::string &prefix)
     uint64_t epoch = 0;
     std::string sp = prefix + "/system.reg";
     std::string lockp = sp + ".lock";
-    int lfd = (int)TEMP_FAILURE_RETRY(open(lockp.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644));
-    if (lfd < 0 && (errno == EACCES || errno == EROFS))
-        lfd = (int)TEMP_FAILURE_RETRY(open(lockp.c_str(), O_RDONLY | O_CLOEXEC));
+    int lfd = (int)TEMP_FAILURE_RETRY(open(lockp.c_str(), O_RDWR | O_CREAT | O_NONBLOCK | O_CLOEXEC, 0644));
+    if (lfd >= 0) {
+        struct stat st;
+        if (fstat(lfd, &st) != 0 || !S_ISREG(st.st_mode)) { close(lfd); lfd = -1; }
+    } else if (errno == EACCES || errno == EROFS) {
+        lfd = tt_open_regular_ro(lockp.c_str());
+    }
     tt::ScopedFlockFd lk(lfd);
     if (lfd >= 0) lk.lock_for(LOCK_SH, 5000);
     if (FILE *f = open_read(sp)) epoch = load_text(&s->root, f, false, nullptr, nullptr, &err, true);

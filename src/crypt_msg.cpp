@@ -1757,6 +1757,7 @@ bool read_reg_wstr(HANDLE key, const WCHAR *val_name, WCHAR *buf, size_t cap_cha
 FileView::~FileView()
 {
     if (mapped_) {
+        (void)mprotect((void *)data(), size(), PROT_NONE);
         tt_vm_unhide_range(data(), size());
         munmap((void *)data(), size());
     }
@@ -1764,6 +1765,7 @@ FileView::~FileView()
 bool FileView::map_fd(int fd, size_t max)
 {
     if (mapped_) {
+        (void)mprotect((void *)data(), size(), PROT_NONE);
         tt_vm_unhide_range(data(), size());
         munmap((void *)data(), size());
         static_cast<Bytes &>(*this) = Bytes();
@@ -1775,12 +1777,18 @@ bool FileView::map_fd(int fd, size_t max)
     if (max == SIZE_MAX && file_size > (uint64_t)SIZE_MAX) return false;
     size_t n = file_size < max ? (size_t)file_size : max;
     if (!n) return true;   /* an empty file: nothing to read */
-    /* Read into an anonymous mapping via tt_pread_all so concurrent truncation returns EOF instead of SIGBUS.
+    /* Stage as PROT_NONE -> tt_vm_hide_range -> RW (and PROT_NONE -> unhide -> munmap on teardown) so a
+     * concurrent VirtualQuery scan never observes an unhidden PAGE_READWRITE host mapping.
      * For large sparse files (e.g. 2 GiB PE images), copy only allocated SEEK_DATA extents so holes remain
      * demand-zero anonymous pages costing zero RSS. */
-    void *p = mmap(nullptr, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    void *p = mmap(nullptr, n, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (p == MAP_FAILED) return false;
     tt_vm_hide_range(p, n);
+    if (mprotect(p, n, PROT_READ | PROT_WRITE) != 0) {
+        tt_vm_unhide_range(p, n);
+        munmap(p, n);
+        return false;
+    }
     bool ok = false;
     if (n <= (4u << 20)) {
         ok = tt_pread_all(fd, p, n, 0);
@@ -1838,6 +1846,7 @@ bool FileView::map_fd(int fd, size_t max)
         }
     }
     if (!ok) {
+        (void)mprotect(p, n, PROT_NONE);
         tt_vm_unhide_range(p, n);
         munmap(p, n);
         return false;
@@ -2458,35 +2467,41 @@ static WINAPI BOOL tt_CryptQueryObject(DWORD t, const void *o, DWORD ect, DWORD 
         if (m) *m = msg; else msg_close(msg);
         return TRUE;
     };
-    auto decode_b64_a = [&](std::vector<unsigned char> &out) -> bool {
+    auto decode_b64_any = [&](const char *s_in, size_t slen, tt::TryBuf &out) -> bool {
+        tt::TryBuf empty; out.swap(empty);
+        bool oom = false;
+        size_t bo = 0, bl = 0;
+        if (find_pem(s_in, slen, &bo, &bl, nullptr) && from_base64(s_in + bo, bl, out, oom)) return !oom && out.size() > 0;
+        if (oom) return false;
+        tt::TryBuf empty2; out.swap(empty2);
+        return from_base64(s_in, slen, out, oom) && !oom && out.size() > 0;
+    };
+    auto decode_b64_a = [&](tt::TryBuf &out) -> bool {
         if (data.empty()) return false;
         /* Reject UTF-16LE buffers (embedded NULs before trailing NUL) for ASCII Base64 */
         size_t slen = data.size();
         while (slen > 0 && data[slen - 1] == 0) slen--;
         if (!slen) return false;
         for (size_t i = 0; i < slen; i++) if (data[i] == 0) return false;
-        DWORD need = 0;
-        if (!tt_CryptStringToBinaryA((const char *)data.data(), (DWORD)slen, 6 /* CRYPT_STRING_BASE64_ANY */, nullptr, &need, nullptr, nullptr) || !need)
-            return false;
-        out.resize(need);
-        if (!tt_CryptStringToBinaryA((const char *)data.data(), (DWORD)slen, 6, out.data(), &need, nullptr, nullptr)) { out.clear(); return false; }
-        out.resize(need);
-        return !out.empty();
+        return decode_b64_any((const char *)data.data(), slen, out);
     };
-    auto decode_b64_w = [&](std::vector<unsigned char> &out) -> bool {
+    auto decode_b64_w = [&](tt::TryBuf &out) -> bool {
         if (data.size() < 4 || (data.size() & 1u)) return false;
         size_t wlen = data.size() / 2;
         while (wlen > 0 && !data[2 * wlen - 1] && !data[2 * wlen - 2]) wlen--;
-        if (!wlen || wlen > (32u << 20)) return false;   /* CryptStringToBinaryW's limit: no copy of a big binary file */
-        std::vector<WCHAR> wbuf(wlen);
-        memcpy(wbuf.data(), data.data(), wlen * sizeof(WCHAR));
-        DWORD need = 0;
-        if (!tt_CryptStringToBinaryW(wbuf.data(), (DWORD)wlen, 6 /* CRYPT_STRING_BASE64_ANY */, nullptr, &need, nullptr, nullptr) || !need)
-            return false;
-        out.resize(need);
-        if (!tt_CryptStringToBinaryW(wbuf.data(), (DWORD)wlen, 6, out.data(), &need, nullptr, nullptr)) { out.clear(); return false; }
-        out.resize(need);
-        return !out.empty();
+        if (!wlen) return false;
+        tt::TryBuf ascii;
+        char chunk[1024];
+        for (size_t off = 0; off < wlen;) {
+            size_t take = std::min<size_t>(sizeof chunk, wlen - off);
+            for (size_t i = 0; i < take; i++) {
+                uint16_t ch = tt_rd16_le(data.data() + (off + i) * 2);
+                chunk[i] = ch < 128 ? (char)ch : '?';
+            }
+            if (!ascii.append(chunk, take)) return false;
+            off += take;
+        }
+        return decode_b64_any(ascii.data(), ascii.size(), out);
     };
     std::vector<unsigned char> sig;
     if (stream_pe) {
@@ -2526,10 +2541,10 @@ static WINAPI BOOL tt_CryptQueryObject(DWORD t, const void *o, DWORD ect, DWORD 
         if (void *msg = msg_decode(data.data(), data.size(), true, &e)) return out_msg(msg, 8, 1);
     }
     if (allow_b64 && (ect & (1u << 8))) {
-        std::vector<unsigned char> dec;
+        tt::TryBuf dec;
         if (decode_b64_a(dec) || decode_b64_w(dec)) {
             DWORD e;
-            if (void *msg = msg_decode(dec.data(), dec.size(), true, &e)) return out_msg(msg, 8, 2);
+            if (void *msg = msg_decode((const unsigned char *)dec.data(), dec.size(), true, &e)) return out_msg(msg, 8, 2);
         }
     }
     if (ect & (1u << 1)) {   /* CERT_QUERY_CONTENT_FLAG_CERT: DER or ASCII Base64/PEM */
@@ -2551,8 +2566,8 @@ static WINAPI BOOL tt_CryptQueryObject(DWORD t, const void *o, DWORD ect, DWORD 
         };
         if (allow_bin && is_der && try_cert(data, 1)) return TRUE;
         if (allow_b64) {
-            std::vector<unsigned char> dec;
-            if (decode_b64_a(dec) && try_cert(dec, 2)) return TRUE;
+            tt::TryBuf dec;
+            if (decode_b64_a(dec) && try_cert(Bytes((const unsigned char *)dec.data(), dec.size()), 2)) return TRUE;
         }
     }
     if (allow_bin && is_der && (ect & (1u << 12))) {   /* CERT_QUERY_CONTENT_FLAG_PFX */
@@ -3105,16 +3120,24 @@ static LONG win_verify_trust(HWND hwnd, const GUID *action, void *data)
         if (!got_cat || !is_catalog_bytes(cat)) return finish((LONG)0x800B0003, kEmptyBytes, true, nullptr);
 
         /* Require an explicit member binding (calculated hash OR readable member file): never skip! */
-        std::vector<BYTE> calc_hash_buf;
+        tt::TryBuf calc_hash_buf;
         const BYTE *calc_hash = nullptr;
         DWORD calc_hash_len = 0;
         FileView member_bytes;
         const Bytes *member_ptr = nullptr;
         if (cis.pbCalculatedFileHash && cis.cbCalculatedFileHash) {
-            if (cis.cbCalculatedFileHash > 256 || !tt_mem_readable(cis.pbCalculatedFileHash, cis.cbCalculatedFileHash))
+            if (!tt_mem_readable(cis.pbCalculatedFileHash, cis.cbCalculatedFileHash))
                 return finish((LONG)0x80070057, kEmptyBytes, true, nullptr);
-            calc_hash_buf.assign(cis.pbCalculatedFileHash, cis.pbCalculatedFileHash + cis.cbCalculatedFileHash);
-            calc_hash = calc_hash_buf.data();
+            BYTE hchunk[1024];
+            for (size_t off = 0; off < cis.cbCalculatedFileHash;) {
+                size_t take = std::min<size_t>(sizeof hchunk, (size_t)cis.cbCalculatedFileHash - off);
+                if (!tt_peek_copy(hchunk, cis.pbCalculatedFileHash + off, take))
+                    return finish((LONG)0x80070057, kEmptyBytes, true, nullptr);
+                if (!calc_hash_buf.append(hchunk, take))
+                    return finish((LONG)0x8007000E, kEmptyBytes, true, nullptr);
+                off += take;
+            }
+            calc_hash = (const BYTE *)calc_hash_buf.data();
             calc_hash_len = (DWORD)calc_hash_buf.size();
         } else {
             size_t mlen = 0;
@@ -3197,7 +3220,7 @@ static LONG win_verify_trust(HWND hwnd, const GUID *action, void *data)
         if (!cis.psCertContext || !tt_mem_readable(cis.psCertContext, sizeof(CERT_CONTEXT)))
             return finish(ERROR_INVALID_PARAMETER, kEmptyBytes, false, nullptr);
         memcpy(&cert_snap, cis.psCertContext, sizeof cert_snap);
-        if (!cert_snap.pbCertEncoded || !cert_snap.cbCertEncoded || cert_snap.cbCertEncoded > (1u << 20) ||
+        if (!cert_snap.pbCertEncoded || !cert_snap.cbCertEncoded ||
             !tt_mem_readable(cert_snap.pbCertEncoded, cert_snap.cbCertEncoded))
             return finish(ERROR_INVALID_PARAMETER, kEmptyBytes, false, nullptr);
         /* Build an owned refcounted CERT_CONTEXT from the snapshotted DER so CertGetCertificateChain /
@@ -3207,16 +3230,29 @@ static LONG win_verify_trust(HWND hwnd, const GUID *action, void *data)
         if (extra_store && cert_snap.hCertStore)
             copy_store_into(extra_store, cert_snap.hCertStore);
         if (cis.cbStruct >= offsetof(WINTRUST_CERT_INFO_, pahStores) + sizeof(void *) && cis.chStores) {
-            if (cis.chStores > 64 || !cis.pahStores ||
-                !tt_mem_readable(cis.pahStores, (size_t)cis.chStores * sizeof(void *))) {
+            size_t stores_bytes = 0;
+            if (!cis.pahStores ||
+                !tt::checked_mul((size_t)cis.chStores, sizeof(void *), &stores_bytes) ||
+                !tt_mem_readable(cis.pahStores, stores_bytes)) {
                 if (extra_store) store_close(extra_store);
                 if (leaf_cert) cert_free(leaf_cert);
                 return finish((LONG)0x80070057, kEmptyBytes, false, nullptr);
             }
-            std::vector<void *> stores_snap(cis.chStores);
-            memcpy(stores_snap.data(), cis.pahStores, (size_t)cis.chStores * sizeof(void *));
-            for (void *st_h : stores_snap)
-                if (extra_store && st_h) copy_store_into(extra_store, st_h);
+            void **stores_snap = (void **)malloc(stores_bytes);
+            if (!stores_snap) {
+                if (extra_store) store_close(extra_store);
+                if (leaf_cert) cert_free(leaf_cert);
+                return finish((LONG)0x8007000E, kEmptyBytes, false, nullptr);
+            }
+            if (!tt_peek_copy(stores_snap, cis.pahStores, stores_bytes)) {
+                free(stores_snap);
+                if (extra_store) store_close(extra_store);
+                if (leaf_cert) cert_free(leaf_cert);
+                return finish((LONG)0x80070057, kEmptyBytes, false, nullptr);
+            }
+            for (DWORD i = 0; i < cis.chStores; i++)
+                if (extra_store && stores_snap[i]) copy_store_into(extra_store, stores_snap[i]);
+            free(stores_snap);
         }
         uint64_t ts = 0;
         if (cis.cbStruct >= sizeof(WINTRUST_CERT_INFO_) && cis.psftVerifyAsOf) {

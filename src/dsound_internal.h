@@ -5,6 +5,7 @@
 #include "mmcss.h"
 #include "util/audio_keep.h"
 #include "util/known_wait.h"
+#include "util/unwind_undo.h"
 #include <math.h>
 #include <mutex>
 #include <string>
@@ -824,18 +825,28 @@ public:
     }
     ~DSound()
     {
-        typedef HRESULT (WINAPI *dec_t)(void *);
-        if (mta_cookie) if (auto dec = (dec_t)tt_builtin_lookup("ole32", "CoDecrementMTAUsage")) dec(mta_cookie);
-        if (!dev) return;
-        dev->shutdown();
-        dev->lock.lock();
-        for (Buffer *b : dev->buffers) b->playing = false;
-        Buffer *p = dev->primary;
-        if (p) p->playing = false;
-        dev->primary = nullptr;
-        dev->lock.unlock();
-        if (p) p->iface_down();   /* drop DSound's owner ref; caller refs keep p and p->dev alive */
-        dev->release();
+        void *cookie = mta_cookie;
+        mta_cookie = nullptr;
+        auto drop_mta = [](void *c) {
+            if (!c) return;
+            typedef HRESULT (WINAPI *dec_t)(void *);
+            if (auto dec = (dec_t)tt_builtin_lookup("ole32", "CoDecrementMTAUsage")) dec(c);
+        };
+        /* Keep implicit MTA alive until mixer shutdown and buffer/device release complete (SIB-MTA-5). */
+        tt::UnwindUndo undo_mta(cookie, +drop_mta);
+        if (dev) {
+            dev->shutdown();
+            dev->lock.lock();
+            for (Buffer *b : dev->buffers) b->playing = false;
+            Buffer *p = dev->primary;
+            if (p) p->playing = false;
+            dev->primary = nullptr;
+            dev->lock.unlock();
+            if (p) p->iface_down();   /* drop DSound's owner ref; caller refs keep p and p->dev alive */
+            dev->release();
+        }
+        undo_mta.end();
+        drop_mta(cookie);
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {

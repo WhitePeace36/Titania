@@ -26,6 +26,7 @@
  * as Windows reports them (ERROR_NOT_FOUND, ERROR_BAD_USERNAME, ERROR_INVALID_PARAMETER, ...).
  */
 #include "titania.h"
+#include "util/fd_io.h"
 #include "util/filetime.h"
 #include "util/flock_ns.h"
 #include "util/guest_copy.h"
@@ -217,7 +218,7 @@ void file_set_aside(const std::string &path, const char *why)
 bool file_load(const std::string &path, std::vector<cred_rec> *out)
 {
     out->clear();
-    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    int fd = tt_open_regular_ro(path.c_str());
     if (fd < 0) return errno == ENOENT;
     std::string data; std::vector<char> buf(65536); ssize_t k;
     for (;;) {
