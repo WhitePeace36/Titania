@@ -740,9 +740,12 @@ public:
         size_t total_anti = 0, start_b = 0;
         if (anti != o->anti) {
             /* Relative monikers with differing leading ".." counts: ascending further from `this`
-             * (anti < o->anti) reaches `other`'s base; descending (anti > o->anti) cannot know the lost dir name. */
+             * (anti < o->anti) reaches `other`'s base; descending (anti > o->anti) cannot know the lost dir name.
+             * Win11 26100 (S147-RP-16): `this` is a file path unless trailing-slash, so exclude the leaf segment. */
             if (anti > o->anti) return return_him(other, out);
-            total_anti = a.size() + (size_t)(o->anti - anti);
+            bool dir_a = !path.empty() && (path.back() == u'\\' || path.back() == u'/');
+            size_t dirs_a = a.empty() ? 0 : (dir_a ? a.size() : a.size() - 1);
+            total_anti = dirs_a + (size_t)(o->anti - anti);
             start_b = 0;
         } else {
             size_t k = 0;

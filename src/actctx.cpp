@@ -41,6 +41,7 @@
 #include "util/fd_io.h"
 #include "util/file_sources.h"
 #include "util/guest_copy.h"
+#include "util/random.h"
 #include "nt_internal.h"
 #include "sxs_com.h"
 #include "module_lookup.h"
@@ -144,8 +145,18 @@ static void ctx_release(actctx *c);
 static constexpr int ACT_COOKIE_TYPE_SHIFT = (int)(sizeof(ULONG_PTR) * 8 - 4);
 static constexpr ULONG_PTR ACT_COOKIE_TYPE_MASK = (ULONG_PTR)0xFu << ACT_COOKIE_TYPE_SHIFT;
 static constexpr ULONG_PTR ACT_COOKIE_TYPE_NORMAL = (ULONG_PTR)1u << ACT_COOKIE_TYPE_SHIFT;
-static constexpr ULONG_PTR ACT_COOKIE_SEQ_MASK = ~ACT_COOKIE_TYPE_MASK;
-static ULONG_PTR next_cookie = 0x1000;
+static constexpr ULONG_PTR ACT_COOKIE_SEQ_MASK = TT_64 ? (ULONG_PTR)0xFFFFFFFFu : (ULONG_PTR)0xFFFu;
+static constexpr ULONG_PTR ACT_COOKIE_PREFIX_MASK = ~ACT_COOKIE_SEQ_MASK;
+__attribute__((noinline, cold)) static ULONG_PTR act_cookie_prefix_init(void)
+{
+    ULONG_PTR r = 0;
+    tt_getrandom_full(&r, sizeof r);
+    ULONG_PTR tag = r & (ACT_COOKIE_PREFIX_MASK & ~ACT_COOKIE_TYPE_MASK);
+    if (!tag) tag = (ULONG_PTR)0xA5A5u << (TT_64 ? 32 : 12);
+    return ACT_COOKIE_TYPE_NORMAL | tag;
+}
+static const ULONG_PTR act_cookie_prefix = act_cookie_prefix_init();
+static ULONG_PTR next_cookie = 0x100;
 __thread bool tt_actctx_used;   /* false: no context is active on this thread (threadpool.cpp asks at a submit and after a callback) */
 /* pushes c (the frame takes its reference) on the running stack; its cookie, 0 when there is no room (c released) */
 static ULONG_PTR act_push(actctx *c)
@@ -184,7 +195,7 @@ static ULONG_PTR act_push(actctx *c)
     }
     ULONG_PTR seq;
     while (!(seq = __atomic_add_fetch(&next_cookie, 1, __ATOMIC_RELAXED) & ACT_COOKIE_SEQ_MASK)) {}   /* 0: no cookie (a wrap on i386) */
-    ULONG_PTR k = ACT_COOKIE_TYPE_NORMAL | seq;
+    ULONG_PTR k = act_cookie_prefix | seq;
     act_frame &f = s.stack[s.depth];
     f = { c, k, { s.depth ? s.stack[s.depth - 1].shown : nullptr, c, 8 /* heap allocated: not a caller's frame */ }, nullptr };
     f.shown = &f.rtl;
@@ -2653,7 +2664,7 @@ static WINAPI BOOL tt_DeactivateActCtx(DWORD flags, ULONG_PTR cookie)
 {
     if (flags & ~1u /* DEACTIVATE_ACTCTX_FLAG_FORCE_EARLY_DEACTIVATION */) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!cookie) return TRUE;
-    if ((cookie & ACT_COOKIE_TYPE_MASK) != ACT_COOKIE_TYPE_NORMAL) {
+    if (__builtin_expect((cookie - act_cookie_prefix) - 1u >= ACT_COOKIE_SEQ_MASK, 0)) {
         tt_RaiseException(0xC000000D /* STATUS_INVALID_PARAMETER */, EXCEPTION_NONCONTINUABLE, 0, nullptr);
         return FALSE;
     }

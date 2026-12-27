@@ -9,6 +9,7 @@
 #include "util/filetime.h"
 #include "util/try_alloc.h"
 #include "util/wipe.h"
+#include <openssl/err.h>
 #include <openssl/pkcs12.h>
 #include <openssl/rand.h>
 #include <openssl/ec.h>
@@ -439,9 +440,22 @@ bool pfx_parse(const BLOB *b, const WCHAR *pw, PKCS12 **out)
 bool pfx_mac_ok(PKCS12 *p12, const WCHAR *pw, std::string &utf8, const char **use)
 {
     utf8 = pw ? w2u(pw) : "";
-    if (!PKCS12_mac_present(p12)) { *use = utf8.c_str(); return true; }
+    if (!PKCS12_mac_present(p12)) {
+        /* MAC-less PFX: verify safe-bag decryption instead of blindly accepting any password */
+        auto try_parse = [&](const char *p) {
+            EVP_PKEY *k = nullptr; X509 *x = nullptr; STACK_OF(X509) *ca = nullptr;
+            int ok = PKCS12_parse(p12, p, &k, &x, &ca);
+            EVP_PKEY_free(k); X509_free(x); sk_X509_pop_free(ca, X509_free);
+            if (!ok) ERR_clear_error();
+            return ok != 0;
+        };
+        if (try_parse(utf8.c_str())) { *use = utf8.c_str(); return true; }
+        if (utf8.empty() && try_parse(nullptr)) { *use = nullptr; return true; }
+        return false;
+    }
     if (PKCS12_verify_mac(p12, utf8.c_str(), -1)) { *use = utf8.c_str(); return true; }
     if (utf8.empty() && PKCS12_verify_mac(p12, NULL, 0)) { *use = nullptr; return true; }
+    ERR_clear_error();
     return false;
 }
 }
@@ -628,7 +642,7 @@ static WINAPI BOOL tt_PFXExportCertStoreEx(void *store, BLOB *out, const WCHAR *
             sk_PKCS7_free(empty_safes);
         } else {
             p12 = PKCS12_create(u.c_str(), friendly.empty() ? nullptr : friendly.c_str(), key, keycert, ca,
-                                NID_aes_256_cbc, NID_aes_256_cbc, PKCS12_DEFAULT_ITER, -1, 0);
+                                NID_aes_256_cbc, NID_aes_256_cbc, PKCS12_DEFAULT_ITER, PKCS12_DEFAULT_ITER, 0);
         }
         unsigned char *d = NULL; int l = p12 ? i2d_PKCS12(p12, &d) : 0;
         if (l > 0) der.assign(d, d + l); else { ok = FALSE; err = NTE_FAIL_; }

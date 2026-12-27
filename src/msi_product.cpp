@@ -4700,7 +4700,9 @@ static UINT apply_patch_api(const ustr *patch, const ustr *pkg, int type, const 
     if (type != 0 && type != 2) return ERROR_INVALID_PARAMETER;
     if (type == 2 && (!pkg || !valid_guid(*pkg))) return ERROR_INVALID_PARAMETER;
     if (type == 2 && !product_registered(*pkg)) return E_UNKNOWN_PRODUCT;
-    return apply_patches({ win_full_path(*patch) }, type == 2 ? pkg : nullptr, cl);
+    UINT r = apply_patches({ win_full_path(*patch) }, type == 2 ? pkg : nullptr, cl);
+    /* Win11 26100 (S147-RP-02): MsiApplyPatchW/A reports ERROR_PATCH_PACKAGE_INVALID (1636) for missing .msp */
+    return r == E_PATCH_PACKAGE_OPEN_FAILED ? E_PATCH_PACKAGE_INVALID : r;
 }
 static WINAPI UINT tt_MsiApplyPatchW(const WCHAR *patch, const WCHAR *pkg, int type, const WCHAR *cl)
 {

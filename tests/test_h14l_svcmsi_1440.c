@@ -860,7 +860,8 @@ static void test_h14l_etw(void *nx_page)
         lf.ProcessTraceMode = 0x00000100; /* REAL_TIME */
         lf.BufferCallback = nx_page;
         ULONG64 bad_ht = pOpen(&lf);
-        CHECK(bad_ht == (ULONG64)-1 && GetLastError() == ERROR_INVALID_PARAMETER,
+        /* Win11 26100 <evntrace.h> (S147-OPEN-2): INVALID_PROCESSTRACE_HANDLE is (TRACEHANDLE)(uintptr_t)-1 (0xFFFFFFFF on i386, ~0ULL on x64). */
+        CHECK(bad_ht == (ULONG64)(uintptr_t)-1 && GetLastError() == ERROR_INVALID_PARAMETER,
               "H14L-12: OpenTraceW accepted NX BufferCallback");
 
         /* Now open valid trace, stop session so ProcessTrace runs 1 pass & calls BufferCallback, then longjmp out */
@@ -869,11 +870,11 @@ static void test_h14l_etw(void *nx_page)
         lf.ProcessTraceMode = 0x00000100;
         lf.BufferCallback = (void *)etw_unwind_buf_cb;
         ULONG64 ht = pOpen(&lf);
-        CHECK(ht != (ULONG64)-1, "OpenTraceW failed %lu", (unsigned long)GetLastError());
+        CHECK(ht != (ULONG64)(uintptr_t)-1, "OpenTraceW failed %lu", (unsigned long)GetLastError());
 
         /* Stop the session so ProcessTrace sees !any_rt_active and fires first_pass BufferCallback */
         /* Note: BufferCallback on first_pass runs for non-realtime, OR we write an event to fire BufferCallback! */
-        if (ht != (ULONG64)-1) {
+        if (ht != (ULONG64)(uintptr_t)-1) {
             typedef ULONG (WINAPI *pEnableTraceEx2_t)(ULONG64, const GUID *, ULONG, UCHAR, ULONGLONG, ULONGLONG, ULONG, void *);
             typedef ULONG (WINAPI *pEventWriteString_t)(ULONGLONG, UCHAR, ULONGLONG, LPCWSTR);
             pEnableTraceEx2_t pEnable = (pEnableTraceEx2_t)GetProcAddress(hAdv, "EnableTraceEx2");

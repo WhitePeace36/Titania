@@ -335,7 +335,7 @@ constexpr ULONG MAX_PROVIDERS = 2048;           /* Win11 per-process EventRegist
 constexpr ULONG MAX_SESSIONS = 64;
 constexpr ULONG MAX_PROCESS_TRACE_HANDLES = 64; /* Win11 ProcessTrace documented per-call limit */
 constexpr ULONG MAX_EVENT_DATA_DESCRIPTORS = 128;
-constexpr ULONG64 INVALID_PROCESSTRACE = ~0ull;
+constexpr ULONG64 INVALID_PROCESSTRACE = (ULONG64)(uintptr_t)-1; /* Win11 <evntrace.h>: 0xFFFFFFFF on i386, ~0ULL on x64 */
 
 constexpr ULONG ETW_REAL_TIME_MODE = 0x00000100;
 constexpr ULONG ETW_PROC_REAL_TIME = 0x00000100;
@@ -926,7 +926,7 @@ static TraceSession *find_session_by_name_locked(const std::string &name)
 
 static TraceConsumer *find_consumer_by_handle_locked(ULONG64 h)
 {
-    if (!h || h == INVALID_PROCESSTRACE) return nullptr;
+    if (!h || h == INVALID_PROCESSTRACE || h == ~0ull) return nullptr;
     uint32_t idx = (uint32_t)(h & 0xFFFFFFFFu);
     if (idx < 1 || idx > consumers.size()) return nullptr;
     TraceConsumer &c = consumers[idx - 1];
@@ -4041,7 +4041,7 @@ static WINAPI ULONG tt_ProcessTraceBufferDecrementReference(const void *buf)
 
 static WINAPI ULONG tt_TraceConfigureLastBranchRecord(ULONG64 handle, ULONG flags, const void *guids, ULONG count)
 {
-    if (!handle || handle == INVALID_PROCESSTRACE) return ERROR_INVALID_HANDLE;
+    if (!handle || handle == INVALID_PROCESSTRACE || handle == ~0ull) return ERROR_INVALID_HANDLE;
     if (count > 0) {
         size_t bytes = 0;
         if (!guids || __builtin_mul_overflow((size_t)count, sizeof(GUID), &bytes) || !tt_mem_readable(guids, bytes))

@@ -18024,3 +18024,12 @@ src/registry.cpp                     ^test_stubs_p2_w9_1440\b
 src/shlwapi_stream.cpp               ^test_stubs_p2_w9_1440\b
 src/cabinet.cpp                      ^test_stubs_p2_w9_1440\b
 tests/test_stubs_p2_w9_1440.c        ^test_stubs_p2_w9_1440\b
+src/crypt_keys.cpp                   ^test_s147_w1_1440\b
+src/etw.cpp                          ^test_s147_w1_1440\b
+src/actctx.cpp                       ^test_s147_w1_1440\b
+src/ole32_moniker.cpp                ^test_s147_w1_1440\b
+src/ole32_ext.cpp                    ^test_s147_w1_1440\b
+src/cryptnet.cpp                     ^test_s147_w1_1440\b
+src/msi_product.cpp                  ^test_s147_w1_1440\b
+src/bcryptprimitives.cpp             ^test_s147_w1_1440\b
+tests/test_s147_w1_1440.c            ^test_s147_w1_1440\b

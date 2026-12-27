@@ -678,13 +678,17 @@ static void test_cryptnet_iri_abi(void)
           cch == 128 && wcscmp(buf, L"https://xn--bcher-kva.example/a") == 0,
           "2: I_CryptConvertIriToAsciiOrUnicode(1, xn-- URL) round-trip");
 
-    /* Bare IDN hostnames convert Unicode <-> Punycode */
+    /* Win11 26100 (S147-RP-01): bare non-ASCII host -> FALSE + ERROR_INVALID_NAME (cch kept);
+     * bare xn-- host with fToUnicode=TRUE -> TRUE + unchanged verbatim */
     cch = 128;
-    CHECK(pIri(FALSE, L"m\u00fcnchen.de", &cch, buf) && wcscmp(buf, L"xn--mnchen-3ya.de") == 0,
-          "2: bare IDN -> ASCII Punycode");
+    SetLastError(0);
+    CHECK(!pIri(FALSE, L"m\u00fcnchen.de", &cch, buf) && GetLastError() == ERROR_INVALID_NAME && cch == 128,
+          "2: bare non-ASCII host -> ERROR_INVALID_NAME");
     cch = 128;
-    CHECK(pIri(TRUE, L"xn--mnchen-3ya.de", &cch, buf) && wcscmp(buf, L"m\u00fcnchen.de") == 0,
-          "2: bare Punycode -> Unicode");
+    SetLastError(0x13572468u);
+    CHECK(pIri(TRUE, L"xn--mnchen-3ya.de", &cch, buf) && GetLastError() == 0x13572468u &&
+          wcscmp(buf, L"xn--mnchen-3ya.de") == 0,
+          "2: bare Punycode host kept verbatim");
 
     FreeLibrary(h);
 }

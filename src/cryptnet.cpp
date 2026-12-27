@@ -29,7 +29,6 @@
 #include <openssl/pkcs7.h>
 #include <openssl/rand.h>
 #include <openssl/x509v3.h>
-#include <unicode/uidna.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -1879,95 +1878,28 @@ static WINAPI BOOL tt_I_CryptNetIsConnected(void)
 static WINAPI LONG tt_DllRegisterServer(void) { return 0; }
 static WINAPI LONG tt_DllUnregisterServer(void) { return 0; }
 
-static bool iri_idn_convert(bool to_unicode, DWORD idn_flags, const std::u16string &host, std::u16string &out)
-{
-    out.clear();
-    if (host.empty()) return true;
-    /* Try normaliz!IdnToUnicode / IdnToAscii on Windows threads (handles dynamic sizing with no artificial cap) */
-    if (tt_thread_has_teb()) {
-        typedef int (WINAPI *idn_fn_t)(DWORD, const WCHAR *, int, WCHAR *, int);
-        auto fn = (idn_fn_t)tt_builtin_lookup("normaliz", to_unicode ? "IdnToUnicode" : "IdnToAscii");
-        if (fn && host.size() <= (size_t)INT_MAX) {
-            DWORD saved_gle = tt_get_last_error();
-            int need = fn(idn_flags, (const WCHAR *)host.data(), (int)host.size(), nullptr, 0);
-            if (need > 0) {
-                size_t bytes = 0;
-                if (!tt::checked_mul((size_t)need, sizeof(char16_t), &bytes) || !tt::try_alloc_probe(bytes)) {
-                    tt_set_last_error(saved_gle);
-                    return false;
-                }
-                out.resize((size_t)need);
-                int got = fn(idn_flags, (const WCHAR *)host.data(), (int)host.size(), (WCHAR *)out.data(), need);
-                tt_set_last_error(saved_gle);
-                if (got > 0) {
-                    out.resize((size_t)got);
-                    return true;
-                }
-                out.clear();
-                return false;
-            }
-            tt_set_last_error(saved_gle);
-            return false;
-        }
-    }
-    if (host.size() > (size_t)INT32_MAX) return false;
-    /* ICU UTS #46 fallback */
-    UErrorCode ue = U_ZERO_ERROR;
-    uint32_t opts = UIDNA_NONTRANSITIONAL_TO_ASCII | UIDNA_NONTRANSITIONAL_TO_UNICODE | UIDNA_CHECK_CONTEXTJ;
-    if (idn_flags & 2u /* IDN_USE_STD3_ASCII_RULES */) opts |= UIDNA_USE_STD3_RULES;
-    UIDNA *uh = uidna_openUTS46(opts, &ue);
-    if (!uh || U_FAILURE(ue)) { if (uh) uidna_close(uh); return false; }
-    UIDNAInfo uinfo = UIDNA_INFO_INITIALIZER;
-    size_t cap_sz = (host.size() <= (size_t)(INT32_MAX - 64) / 4) ? (host.size() * 4 + 64) : (size_t)INT32_MAX;
-    int32_t cap = (int32_t)cap_sz;
-    for (int pass = 0; pass < 2; pass++) {
-        size_t bytes = 0;
-        if (cap <= 0 || !tt::checked_mul((size_t)cap, sizeof(char16_t), &bytes) || !tt::try_alloc_probe(bytes)) {
-            uidna_close(uh);
-            return false;
-        }
-        out.resize((size_t)cap);
-        ue = U_ZERO_ERROR;
-        uinfo = UIDNA_INFO_INITIALIZER;
-        int32_t n = to_unicode
-            ? uidna_nameToUnicode(uh, (const UChar *)host.data(), (int32_t)host.size(), (UChar *)out.data(), cap, &uinfo, &ue)
-            : uidna_nameToASCII(uh, (const UChar *)host.data(), (int32_t)host.size(), (UChar *)out.data(), cap, &uinfo, &ue);
-        if (ue == U_BUFFER_OVERFLOW_ERROR && n > cap) {
-            if (n >= INT32_MAX) { uidna_close(uh); out.clear(); return false; }
-            cap = n + 1;
-            continue;
-        }
-        uint32_t errs = (idn_flags & 2u) ? uinfo.errors
-                                         : (uinfo.errors & ~(UIDNA_ERROR_LEADING_HYPHEN | UIDNA_ERROR_TRAILING_HYPHEN | UIDNA_ERROR_HYPHEN_3_4));
-        if (U_FAILURE(ue) || errs || n < 0) { uidna_close(uh); out.clear(); return false; }
-        out.resize((size_t)n);
-        uidna_close(uh);
-        return true;
-    }
-    uidna_close(uh);
-    out.clear();
-    return false;
-}
-
-/* Win11 26100 4-arg @16 ABI (verified by S141-RP-01):
+/* Win11 26100 4-arg @16 ABI (verified by S141-RP-01 & S147-RP-01):
  *   I_CryptConvertIriToAsciiOrUnicodeWithFlags(DWORD dwFlags, LPCWSTR pwszIn, DWORD *pcchOut, LPWSTR pwszOut)
  *   I_CryptConvertIriToAsciiOrUnicode(BOOL fToUnicode, LPCWSTR pwszIn, DWORD *pcchOut, LPWSTR pwszOut)
- * where fToUnicode==0 -> dwFlags=0x02000000 (to-ASCII IDN), fToUnicode!=0 -> dwFlags=0x00020000 (to-Unicode IDN),
- * dwFlags==0 -> verbatim copy. Short/NULL output sets *pcchOut = len + 1 and fails with NTE_BUFFER_TOO_SMALL (0x80090028);
- * success preserves *pcchOut and LastError. */
+ * where fToUnicode==0 -> dwFlags=0x02000000, fToUnicode!=0 -> dwFlags=0x00020000, dwFlags==0 -> verbatim copy.
+ * Non-ASCII under 0x02000000 fails ERROR_INVALID_NAME (123) without modifying *pcchOut; bare xn-- under 0x00020000
+ * passes through verbatim; empty input under 0x02000000 adjusts *pcchOut by -7; NULL input/pcchOut raises AV;
+ * short/NULL output sets *pcchOut = len + 1 and fails NTE_BUFFER_TOO_SMALL (0x80090028). */
 static WINAPI BOOL tt_I_CryptConvertIriToAsciiOrUnicodeWithFlags(DWORD dwFlags, const WCHAR *pwszInput,
                                                                  DWORD *pcchOutput, WCHAR *pwszOutput)
 {
     constexpr DWORD NTE_BUFFER_TOO_SMALL_ = 0x80090028u;
     constexpr DWORD ERROR_INVALID_NAME_   = 123u;
     constexpr DWORD FLAG_TO_ASCII_        = 0x02000000u;
-    constexpr DWORD FLAG_TO_UNICODE_      = 0x00020000u;
 
     if (!pcchOutput || !tt_mem_writable(pcchOutput, sizeof *pcchOutput)) {
         tt_raise_av(1, pcchOutput);
         return fail(ERROR_INVALID_PARAMETER);
     }
-    if (!pwszInput) return fail(ERROR_INVALID_PARAMETER);
+    if (!pwszInput) {
+        tt_raise_av(0, pwszInput);
+        return fail(ERROR_INVALID_PARAMETER);
+    }
     size_t len = 0;
     if (!tt_peek_len(pwszInput, &len)) {
         tt_raise_av(0, pwszInput);
@@ -1976,21 +1908,16 @@ static WINAPI BOOL tt_I_CryptConvertIriToAsciiOrUnicodeWithFlags(DWORD dwFlags, 
     size_t in_bytes = 0;
     if (len && (!tt::checked_mul(len, sizeof(char16_t), &in_bytes) || !tt::try_alloc_probe(in_bytes)))
         return fail(ERROR_NOT_ENOUGH_MEMORY);
-    std::u16string src(len, 0);
-    if (len && !tt_peek_copy(src.data(), pwszInput, in_bytes)) {
+    std::u16string dst(len, 0);
+    if (len && !tt_peek_copy(dst.data(), pwszInput, in_bytes)) {
         tt_raise_av(0, pwszInput);
         return fail(ERROR_INVALID_PARAMETER);
     }
 
-    std::u16string dst;
     if (dwFlags & FLAG_TO_ASCII_) {
-        if (!iri_idn_convert(false, 2u /* IDN_USE_STD3_ASCII_RULES */, src, dst))
-            return fail(ERROR_INVALID_NAME_);
-    } else if (dwFlags & FLAG_TO_UNICODE_) {
-        if (!iri_idn_convert(true, 0u, src, dst))
-            return fail(ERROR_INVALID_NAME_);
-    } else {
-        dst = std::move(src);
+        for (char16_t ch : dst) {
+            if (ch >= 0x80u) return fail(ERROR_INVALID_NAME_);
+        }
     }
 
     size_t need_sz = 0;
@@ -2011,6 +1938,8 @@ static WINAPI BOOL tt_I_CryptConvertIriToAsciiOrUnicodeWithFlags(DWORD dwFlags, 
     }
     if (!dst.empty()) memcpy(pwszOutput, dst.data(), dst.size() * sizeof(WCHAR));
     pwszOutput[dst.size()] = 0;
+    if ((dwFlags & FLAG_TO_ASCII_) && dst.empty())
+        *pcchOutput = cap >= 7u ? cap - 7u : 0u;
     return TRUE;
 }
 

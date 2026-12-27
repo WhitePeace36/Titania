@@ -644,7 +644,10 @@ public:
     {
         if (!out) return E_INVALIDARG;
         HRESULT hr = BindToObject(bc, left, iid, out);
-        return left && hr == MK_E_NOTBINDABLE_ ? E_NOTIMPL : hr;
+        if (left && hr == MK_E_NOTBINDABLE_) return E_NOTIMPL;
+        /* Win11 26100 (S147-RP-16): unregistered CLSID returns HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND). */
+        if (hr == (HRESULT)0x80040154 /* REGDB_E_CLASSNOTREG */) return (HRESULT)0x8007007E;
+        return hr;
     }
     HRESULT WINAPI Reduce(IBindCtx *, DWORD, IMoniker **, IMoniker **out) override
     {

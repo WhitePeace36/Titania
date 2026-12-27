@@ -429,7 +429,7 @@ static void test_apply_patch(void)
     CHECKR(MsiApplyPatchA(other, NULL, INSTALLTYPE_DEFAULT, NULL), ERROR_PATCH_TARGET_NOT_FOUND);
     CHECKR(MsiApplyPatchA(base, NULL, INSTALLTYPE_DEFAULT, NULL), ERROR_PATCH_PACKAGE_INVALID);
     snprintf(b, sizeof b, "%s\\nosuch.msp", dir);
-    CHECKR(MsiApplyPatchA(b, NULL, INSTALLTYPE_DEFAULT, NULL), ERROR_PATCH_PACKAGE_OPEN_FAILED);
+    CHECKR(MsiApplyPatchA(b, NULL, INSTALLTYPE_DEFAULT, NULL), ERROR_PATCH_PACKAGE_INVALID); /* Win11 26100 (S147-RP-02) */
     CHECKR(MsiApplyPatchA(patch1, "bogus", INSTALLTYPE_SINGLE_INSTANCE, NULL), ERROR_INVALID_PARAMETER);
     CHECKR(MsiApplyPatchA(patch1, NULL, 7, NULL), ERROR_INVALID_PARAMETER);
     CHECK(text_is("a.txt", "version 1\r\n"));

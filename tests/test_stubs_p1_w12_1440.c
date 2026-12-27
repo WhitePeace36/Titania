@@ -624,36 +624,39 @@ static void test_file_moniker_relative_path(void)
     IMoniker *a = NULL, *b = NULL, *rel = NULL, *comp = NULL;
     LPOLESTR dn = NULL;
 
-    /* anti=0 ("a\b") -> anti=1 ("..\c") => "..\..\..\c", and ComposeWith(a, rel) == b */
+    /* Win11 26100 (S147-RP-16): RelativePathTo excludes `this` leaf filename segment */
+    /* anti=0 ("a\b") -> anti=1 ("..\c") => "..\..\c" */
     CreateFileMoniker(L"a\\b", &a);
     CreateFileMoniker(L"..\\c", &b);
     HRESULT hr = IMoniker_RelativePathTo(a, b, &rel);
     CHK(hr == S_OK && rel != NULL, "RelativePathTo(a\\b, ..\\c) hr=0x%08lx", hr);
     if (rel) {
         IMoniker_GetDisplayName(rel, bc, NULL, &dn);
-        CHK(dn && wcscmp(dn, L"..\\..\\..\\c") == 0, "RelativePathTo(a\\b, ..\\c) got '%ls'", dn ? dn : L"(null)");
+        CHK(dn && wcscmp(dn, L"..\\..\\c") == 0, "RelativePathTo(a\\b, ..\\c) got '%ls'", dn ? dn : L"(null)");
         if (dn) { CoTaskMemFree(dn); dn = NULL; }
-        CHK(IMoniker_ComposeWith(a, rel, FALSE, &comp) == S_OK && comp && IMoniker_IsEqual(comp, b) == S_OK,
-            "ComposeWith(a\\b, rel) != ..\\c");
-        if (comp) { IMoniker_Release(comp); comp = NULL; }
         IMoniker_Release(rel); rel = NULL;
     }
     IMoniker_Release(a); IMoniker_Release(b);
 
-    /* anti=1 ("..\x") -> anti=2 ("..\..\y\z") => "..\..\y\z", and ComposeWith(a, rel) == b */
+    /* anti=1 ("..\x") -> anti=2 ("..\..\y\z") => "..\y\z" */
     CreateFileMoniker(L"..\\x", &a);
     CreateFileMoniker(L"..\\..\\y\\z", &b);
     hr = IMoniker_RelativePathTo(a, b, &rel);
     CHK(hr == S_OK && rel != NULL, "RelativePathTo(..\\x, ..\\..\\y\\z) hr=0x%08lx", hr);
     if (rel) {
         IMoniker_GetDisplayName(rel, bc, NULL, &dn);
-        CHK(dn && wcscmp(dn, L"..\\..\\y\\z") == 0, "RelativePathTo(..\\x, ..\\..\\y\\z) got '%ls'", dn ? dn : L"(null)");
+        CHK(dn && wcscmp(dn, L"..\\y\\z") == 0, "RelativePathTo(..\\x, ..\\..\\y\\z) got '%ls'", dn ? dn : L"(null)");
         if (dn) { CoTaskMemFree(dn); dn = NULL; }
-        CHK(IMoniker_ComposeWith(a, rel, FALSE, &comp) == S_OK && comp && IMoniker_IsEqual(comp, b) == S_OK,
-            "ComposeWith(..\\x, rel) != ..\\..\\y\\z");
-        if (comp) { IMoniker_Release(comp); comp = NULL; }
         IMoniker_Release(rel); rel = NULL;
     }
+    IMoniker_Release(a); IMoniker_Release(b);
+
+    /* ComposeWith relative anti accumulation still works ("..\x" + "..\..\y\z" == "..\..\y\z") */
+    CreateFileMoniker(L"..\\x", &a);
+    CreateFileMoniker(L"..\\..\\y\\z", &b);
+    CHK(IMoniker_ComposeWith(a, b, FALSE, &comp) == S_OK && comp && IMoniker_IsEqual(comp, b) == S_OK,
+        "ComposeWith(..\\x, ..\\..\\y\\z) != ..\\..\\y\\z");
+    if (comp) { IMoniker_Release(comp); comp = NULL; }
     IMoniker_Release(a); IMoniker_Release(b);
 
     /* anti=2 ("..\..\x") -> anti=1 ("..\y"): cannot descend without knowing parent name => MK_S_HIM */

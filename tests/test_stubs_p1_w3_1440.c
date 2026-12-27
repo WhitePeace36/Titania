@@ -521,19 +521,20 @@ static void test_cryptnet_ctl_and_iri(void)
         CHECK(pIri(0, url_in, &cch, buf) && wcscmp(buf, url_in) == 0,
               "5b: WithFlags(0) verbatim copy");
 
-        /* dwFlags=0x02000000: IDN -> ASCII (bare host succeeds; URL with :// -> ERROR_INVALID_NAME) */
+        /* Win11 26100 (S147-RP-01): dwFlags=0x02000000 rejects non-ASCII hosts & URLs with ERROR_INVALID_NAME */
         cch = 128;
-        CHECK(pIri(0x02000000u, host_uni, &cch, buf) && wcscmp(buf, host_asc) == 0,
-              "5b: WithFlags(0x02000000) IDN -> ASCII");
+        SetLastError(0);
+        CHECK(!pIri(0x02000000u, host_uni, &cch, buf) && GetLastError() == ERROR_INVALID_NAME && cch == 128,
+              "5b: WithFlags(0x02000000) bare Unicode host -> ERROR_INVALID_NAME");
         cch = 128;
         SetLastError(0);
         CHECK(!pIri(0x02000000u, L"https://m\u00fcnchen.de/a", &cch, buf) && GetLastError() == ERROR_INVALID_NAME,
               "5b: WithFlags(0x02000000) URL -> ERROR_INVALID_NAME");
 
-        /* dwFlags=0x00020000: Punycode -> Unicode */
+        /* Win11 26100 (S147-RP-01): dwFlags=0x00020000 leaves bare xn-- host unchanged */
         cch = 128;
-        CHECK(pIri(0x00020000u, host_asc, &cch, buf) && wcscmp(buf, host_uni) == 0,
-              "5b: WithFlags(0x00020000) ASCII -> Unicode round-trip");
+        CHECK(pIri(0x00020000u, host_asc, &cch, buf) && wcscmp(buf, host_asc) == 0,
+              "5b: WithFlags(0x00020000) bare Punycode kept verbatim");
     }
 }
 

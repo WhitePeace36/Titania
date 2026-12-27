@@ -823,18 +823,21 @@ static void test_etw(void)
     CHECK(EnableTrace(5, 0, TRACE_LEVEL_VERBOSE, &prov, 1) == ERROR_INVALID_PARAMETER);
     CHECK(EnableTraceEx(&prov, NULL, 1, 1, TRACE_LEVEL_VERBOSE, 0, 0, 0, NULL) == ERROR_INVALID_HANDLE);
     /* consumers: a real-time session that does not exist, a log file that does not exist */
+    /* Win11 26100 (S147-RP-08): MSVC <evntrace.h> INVALID_PROCESSTRACE_HANDLE is (TRACEHANDLE)(ULONG_PTR)-1
+     * (0x00000000FFFFFFFF on i386, ~0ULL on x64); MinGW GCC sign-extends (void*)-1 to ~0ULL on i386. */
+    const TRACEHANDLE inv_pt = (TRACEHANDLE)(ULONG_PTR)-1;
     EVENT_TRACE_LOGFILEW lf; memset(&lf, 0, sizeof lf);
     lf.LoggerName = (WCHAR *)L"TitaniaTest"; lf.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
     SetLastError(0xdeadbeef);
-    CHECK(OpenTraceW(&lf) == INVALID_PROCESSTRACE_HANDLE && GetLastError() == ERROR_WMI_INSTANCE_NOT_FOUND);
+    CHECK(OpenTraceW(&lf) == inv_pt && GetLastError() == ERROR_WMI_INSTANCE_NOT_FOUND);
     memset(&lf, 0, sizeof lf); lf.LogFileName = (WCHAR *)L"C:\\no\\such\\trace.etl";
     SetLastError(0xdeadbeef);
-    CHECK(OpenTraceW(&lf) == INVALID_PROCESSTRACE_HANDLE && GetLastError() == ERROR_FILE_NOT_FOUND);
+    CHECK(OpenTraceW(&lf) == inv_pt && GetLastError() == ERROR_FILE_NOT_FOUND);
     memset(&lf, 0, sizeof lf);
-    SetLastError(0xdeadbeef); CHECK(OpenTraceW(&lf) == INVALID_PROCESSTRACE_HANDLE && GetLastError() == ERROR_INVALID_PARAMETER);
-    SetLastError(0xdeadbeef); CHECK(OpenTraceW(NULL) == INVALID_PROCESSTRACE_HANDLE && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef); CHECK(OpenTraceW(&lf) == inv_pt && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef); CHECK(OpenTraceW(NULL) == inv_pt && GetLastError() == ERROR_INVALID_PARAMETER);
     EVENT_TRACE_LOGFILEA lfa; memset(&lfa, 0, sizeof lfa); lfa.LogFileName = (char *)"C:\\no\\such\\trace.etl";
-    SetLastError(0xdeadbeef); CHECK(OpenTraceA(&lfa) == INVALID_PROCESSTRACE_HANDLE && GetLastError() == ERROR_FILE_NOT_FOUND);
+    SetLastError(0xdeadbeef); CHECK(OpenTraceA(&lfa) == inv_pt && GetLastError() == ERROR_FILE_NOT_FOUND);
     h = 1;
     CHECK(ProcessTrace(&h, 1, NULL, NULL) == ERROR_INVALID_HANDLE);
     CHECK(ProcessTrace(NULL, 1, NULL, NULL) == ERROR_INVALID_PARAMETER);

@@ -67,7 +67,6 @@ static WINAPI NTSTATUS tt_MSCryptConvertRsaPrivateBlobToFullRsaBlob(
     /* Win11 26100: missing/malformed blob returns NTE_BAD_DATA without touching *res_len */
     struct rsa_hdr { ULONG magic, bits, cbe, cbn, cbp, cbq; };
     if (!in_blob || in_len < sizeof(rsa_hdr) || !tt_mem_readable(in_blob, in_len)) return NTE_BAD_DATA_;
-    if (!res_len || !tt_mem_writable(res_len, sizeof(*res_len))) return ST_INVALID_PARAMETER_;
 
     /* Snapshot input once to avoid guest TOCTOU */
     if (!tt::try_alloc_probe(in_len)) return ST_NO_MEMORY_;
@@ -131,6 +130,10 @@ static WINAPI NTSTATUS tt_MSCryptConvertRsaPrivateBlobToFullRsaBlob(
         return NTE_BAD_DATA_;
     }
 
+    if (!res_len || !tt_mem_writable(res_len, sizeof(*res_len))) {
+        OPENSSL_cleanse(snap.data(), snap.size());
+        return ST_INVALID_PARAMETER_;
+    }
     *res_len = (ULONG)out_need;
     if (!out_blob) {
         OPENSSL_cleanse(snap.data(), snap.size());
