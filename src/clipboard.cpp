@@ -1588,8 +1588,9 @@ void wait_resend_locked()
         pthread_mutex_lock(&clip_lock);
     }
 }
-HWND offer_locked(const std::vector<std::string> &mimes);
-void offer_told(HWND old);
+HWND offer_locked(const std::vector<std::string> &mimes, bool *remote_defer = nullptr);
+void offer_told(HWND old, bool remote_defer = false);
+void notify_listeners(bool local_on = true, bool remote_on = true);
 /* bridge worker. shortcut: the same text copied again elsewhere while we had no focus is taken for the resend (no
  * wl_data_device event tells them apart); ext-data-control would, where the compositor offers it. */
 void check_resend()
@@ -1614,13 +1615,13 @@ void check_resend()
     SharedBytes cache_sb = (read_ok && !same && !has_password_hint(mimes)) ? SharedBytes::copy_of(b.data(), b.size()) : SharedBytes();
     bool acted = pgen ? decide_pending_call(pgen, !same) : true;
     HWND old = nullptr;
-    bool tell = false;
+    bool tell = false, remote_defer = false;
     {
         tt::ScopedLock l(clip_lock);
         if (!resend_pending || resend_gen != gen) return;   /* a newer selection event or local set decides */
         if (!same && acted) {
             queued_foreign_hash = 0;
-            old = offer_locked(mimes);   /* new (or unreadable): someone else's selection after all */
+            old = offer_locked(mimes, &remote_defer);   /* new (or unreadable): someone else's selection after all */
             if (read_ok) {
                 foreign_text_hash = got_hash;
                 bridge_text = std::move(imported_u16);
@@ -1633,7 +1634,7 @@ void check_resend()
         }
         set_resend_locked(false);
     }
-    if (tell) offer_told(old);
+    if (tell) offer_told(old, remote_defer);
 }
 ShmBuf bridge_blob(int64_t ns, const std::string *text)
 {
@@ -1667,6 +1668,7 @@ void *bridge_worker(void *)
         std::string text;
         SharedBytes cached_raw;
         bool have_cached = false;
+        bool skip_bridge = false;
         {
             tt::ScopedLock l(clip_lock);
             if (resend_pending) continue;
@@ -1678,10 +1680,9 @@ void *bridge_worker(void *)
             seq = clip_seq; offer_id = foreign_offer_id; ns = foreign_ns; mine = bridged_shm_seq;
             have_s0 = bridge_s0_for == seq; s0 = bridge_s0;
             static const char src[] = "application/x-titania-source;";   /* clip_marker (wayland.cpp) */
-            bool skip = false;
             for (const std::string &m : foreign_mimes)
-                skip |= !m.compare(0, sizeof src - 1, src) || m == "x-kde-passwordManagerHint";
-            if (!skip) tries = ranked_text_mimes(foreign_mimes);
+                skip_bridge |= !m.compare(0, sizeof src - 1, src) || m == "x-kde-passwordManagerHint";
+            if (!skip_bridge) tries = ranked_text_mimes(foreign_mimes);
             if (!tries.empty() && bridge_text_seq == seq) text = std::move(given);
             if (!tries.empty() && text.empty()) {
                 wait_foreign_read_locked(offer_id, std::string(), 5500);
@@ -1739,13 +1740,18 @@ void *bridge_worker(void *)
             /* text: over what was there at the selection; withdrawal: only our mirror */
             pub = publish_clip_shm(bridge_blob(ns, text.empty() ? nullptr : &text), gen, text.empty() ? mine : s0, 1, 1, true);
         }
-        tt::ScopedLock l(clip_lock);
-        if (pub) advance_local_shm_seq(pub);
-        bridged_shm_seq = text.empty() ? 0 : pub;   /* a withdrawal, or a write of someone else's: no mirror left */
-        if (clip_seq != seq) continue;
-        if (read_hash) foreign_text_hash = read_hash;
-        if (!retry) bridged_clip_seq = seq;
-        if (!tries.empty()) { bridge_s0_for = seq; bridge_s0 = pub ? pub : s0; }   /* our withdrawal is no newer copy */
+        bool notify_remote = false;
+        {
+            tt::ScopedLock l(clip_lock);
+            if (pub) advance_local_shm_seq(pub);
+            bridged_shm_seq = text.empty() ? 0 : pub;   /* a withdrawal, or a write of someone else's: no mirror left */
+            if (clip_seq != seq) continue;
+            if (read_hash) foreign_text_hash = read_hash;
+            if (!retry) bridged_clip_seq = seq;
+            if (!tries.empty()) { bridge_s0_for = seq; bridge_s0 = pub ? pub : s0; }   /* our withdrawal is no newer copy */
+            notify_remote = (pub != 0) || (!skip_bridge && !tries.empty());
+        }
+        if (notify_remote) notify_listeners(false, true);
     }
 }
 /* clip_lock held: (re)run the bridge for the current selection */
@@ -2493,7 +2499,8 @@ void draw_clipboard(HWND viewer, HWND owner)
     u32<BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("SendNotifyMessageW")(viewer, 0x0308 /* WM_DRAWCLIPBOARD */, (WPARAM)owner, 0);
     in_draw_clipboard = false;
 }
-void notify_listeners()
+extern "C" bool tt_xproc_post_native(HWND h, UINT msg, WPARAM wp, LPARAM lp, bool notify);
+void notify_listeners(bool local_on, bool remote_on)
 {
     std::vector<HWND> l; HWND viewer = nullptr, owner = nullptr;
     { tt::ScopedLock lk(clip_lock); l = clip_listeners; viewer = clip_viewer; owner = clip_owner; }
@@ -2512,13 +2519,24 @@ void notify_listeners()
         }
     }
     for (HWND h : l) {
-        if (tt_window_get(h)) tt_post_native(h, 0x031D /* WM_CLIPBOARDUPDATE */, 0, 0);
-        else if (tt_thread_has_teb() && tt_xwin_owner(h, nullptr))
-            u32<BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("PostMessageW")(h, 0x031D /* WM_CLIPBOARDUPDATE */, 0, 0);
+        if (tt_window_get(h)) {
+            if (local_on) tt_post_native(h, 0x031D /* WM_CLIPBOARDUPDATE */, 0, 0);
+        } else if (remote_on && tt_xwin_owner(h, nullptr)) {
+            if (tt_thread_has_teb())
+                u32<BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("PostMessageW")(h, 0x031D /* WM_CLIPBOARDUPDATE */, 0, 0);
+            else
+                tt_xproc_post_native(h, 0x031D /* WM_CLIPBOARDUPDATE */, 0, 0, false);
+        }
     }
-    if (!viewer || (!tt_window_get(viewer) && !tt_xwin_owner(viewer, nullptr))) return;
-    if (tt_thread_has_teb()) draw_clipboard(viewer, owner);
-    else if (tt_window_get(viewer)) tt_post_native(viewer, 0x0308 /* WM_DRAWCLIPBOARD */, (WPARAM)owner, 0);
+    if (!viewer) return;
+    if (tt_window_get(viewer)) {
+        if (!local_on) return;
+        if (tt_thread_has_teb()) draw_clipboard(viewer, owner);
+        else tt_post_native(viewer, 0x0308 /* WM_DRAWCLIPBOARD */, (WPARAM)owner, 0);
+    } else if (remote_on && tt_xwin_owner(viewer, nullptr)) {
+        if (tt_thread_has_teb()) draw_clipboard(viewer, owner);
+        else tt_xproc_post_native(viewer, 0x0308 /* WM_DRAWCLIPBOARD */, (WPARAM)owner, 0, true);
+    }
 }
 
 }   // namespace
@@ -2558,7 +2576,7 @@ void tt_clip_write_async(int fd, const std::string &bytes)
 namespace {
 /* clip_lock held: someone else's selection (empty: none) replaces ours, applied by the next clipboard call;
  * returns the owner offer_told tells */
-HWND offer_locked(const std::vector<std::string> &mimes)
+HWND offer_locked(const std::vector<std::string> &mimes, bool *remote_defer)
 {
     foreign_pending = true;
     foreign_mimes = mimes;
@@ -2570,26 +2588,41 @@ HWND offer_locked(const std::vector<std::string> &mimes)
     struct timespec ts{};
     clock_gettime(CLOCK_MONOTONIC, &ts);
     foreign_ns = (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
-    bool text = false;
-    for (const std::string &m : mimes) text |= is_text_mime(m);
-    if (text || bridged_shm_seq || bridge_running) bridge_kick_locked();   /* something to mirror or to withdraw */
+    static const char src[] = "application/x-titania-source;";
+    bool text = false, peer_src = false, skip = false;
+    for (const std::string &m : mimes) {
+        text |= is_text_mime(m);
+        bool is_peer = !m.compare(0, sizeof src - 1, src);
+        peer_src |= is_peer;
+        skip |= is_peer || m == "x-kde-passwordManagerHint";
+    }
+    bool had_mirror = bridged_shm_seq != 0;
+    if (text || had_mirror || bridge_running) bridge_kick_locked();   /* something to mirror or to withdraw */
+    /* A peer Titania process's Wayland echo already sent WM_DESTROYCLIPBOARD and remote listener/viewer
+     * notifications when publishing to SHM; suppress duplicate remote notifications and never destroy
+     * the peer's own live clipboard owner. */
+    if (remote_defer) *remote_defer = peer_src || (bridge_running && ((!skip && text) || had_mirror));
     /* the owner learns at once that someone else emptied the clipboard (OleIsCurrentClipboard, editors that
      * drop their delayed data); it stayed the owner until the next clipboard call in this process */
     HWND old = clip_owner;
     clip_owner = nullptr; clip_owner_thread = nullptr;
+    if (peer_src && old && !tt_window_get(old)) old = nullptr;
     return old;
 }
-void offer_told(HWND old)
+void offer_told(HWND old, bool remote_defer)
 {
-    if (old && tt_window_get(old)) tt_post_native(old, 0x0307 /* WM_DESTROYCLIPBOARD */, 0, 0);
-    notify_listeners();
+    if (old) {
+        if (tt_window_get(old)) tt_post_native(old, 0x0307 /* WM_DESTROYCLIPBOARD */, 0, 0);
+        else if (tt_xwin_owner(old, nullptr)) tt_xproc_post_native(old, 0x0307 /* WM_DESTROYCLIPBOARD */, 0, 0, false);
+    }
+    notify_listeners(true, !remote_defer);
 }
 }   // namespace
 /* event thread: someone else's selection (empty: none); pending_gen != 0: deciding a same-MIME queued set */
 void tt_user_on_clip_offer(const std::vector<std::string> &mimes, uint32_t pending_gen)
 {
     HWND old = nullptr;
-    bool commit_pending = false, drop_pending = false;
+    bool commit_pending = false, drop_pending = false, remote_defer = false;
     unsigned my_gen = 0;
     {
         tt::ScopedLock l(clip_lock);
@@ -2619,7 +2652,7 @@ void tt_user_on_clip_offer(const std::vector<std::string> &mimes, uint32_t pendi
                 if (bridge_running) return;
             }
             set_resend_locked(false);
-            old = offer_locked(mimes);
+            old = offer_locked(mimes, &remote_defer);
         }
     }
     if (commit_pending) {
@@ -2632,12 +2665,12 @@ void tt_user_on_clip_offer(const std::vector<std::string> &mimes, uint32_t pendi
             tt::ScopedLock l(clip_lock);
             if (resend_gen != my_gen) return;
             queued_foreign_hash = 0;
-            old = offer_locked(mimes);
+            old = offer_locked(mimes, &remote_defer);
         }
-        offer_told(old);
+        offer_told(old, remote_defer);
         return;
     }
-    offer_told(old);
+    offer_told(old, remote_defer);
 }
 /* event thread: our selection was replaced while we could not see by whom (no keyboard focus, so no
  * selection event): the clipboard is someone else's and empty here until the focus brings their offer;
@@ -2880,7 +2913,8 @@ static WINAPI BOOL tt_CloseClipboard(void)
         if (added > 0) clip_seq += (DWORD)added;
         if (changed || added > 0) {
             if (changed) {
-                clip_owner_thread = tt_ensure_thread();
+                tt_window *ow = clip_owner ? tt_window_get(clip_owner) : nullptr;
+                clip_owner_thread = (ow && ow->thread) ? ow->thread : tt_ensure_thread();
                 tt_thread_pin(clip_owner_thread);
                 prepare_exports();
                 for (export_item &x : exports) mimes.push_back(x.mime);
@@ -3617,6 +3651,25 @@ static WINAPI LONG tt_TitaniaClipTest(int op, void *p)
         }
         if (!tt_poke_copy(p, &g, sizeof g)) return -3;
         return 0x14400016;
+    } else if (op == 17) {
+        /* Run tt_user_on_clip_offer on a native TEB-less thread (mirrors Wayland event thread). */
+        ClipOfferArgGuest a{};
+        if (!p || !tt_peek_copy(&a, p, sizeof a)) return -3;
+        struct OfferJob { std::vector<std::string> mimes; uint32_t pgen; };
+        OfferJob *job = new (std::nothrow) OfferJob{ split_mimes(a.mimes), a.pending_gen };
+        if (!job) return -3;
+        pthread_t th;
+        if (pthread_create(&th, nullptr, [](void *arg) -> void * {
+            OfferJob *j = (OfferJob *)arg;
+            tt_user_on_clip_offer(j->mimes, j->pgen);
+            delete j;
+            return nullptr;
+        }, job)) {
+            delete job;
+            return -3;
+        }
+        pthread_join(th, nullptr);
+        return 0x14400017;
     }
     return 1;
 }

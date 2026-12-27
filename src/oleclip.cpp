@@ -802,8 +802,37 @@ public:
         }
         if (v.empty()) {
             UINT priv = ole_private_format(), dobj = data_object_format();
+            U32(GetClipboardData, HANDLE (WINAPI *)(UINT));
+            U32(IsClipboardFormatAvailable, BOOL (WINAPI *)(UINT));
+            if (priv) {
+                if (HANDLE hp = GetClipboardData_(priv)) {
+                    SIZE_T sz = tt_GlobalSize(hp);
+                    if (sz >= 8) {
+                        const uint32_t *p = (const uint32_t *)tt_GlobalLock(hp);
+                        if (p) {
+                            uint32_t count = p[0];
+                            if (p[1] == 0 && (size_t)count <= (sz - 8) / 16 && sz == 8 + (size_t)count * 16) {
+                                for (uint32_t i = 0; i < count; i++) {
+                                    FORMATETC_ fe = {};
+                                    fe.cfFormat = (WORD)p[2 + i * 4];
+                                    fe.dwAspect = p[3 + i * 4];
+                                    fe.lindex = (LONG)(int32_t)p[4 + i * 4];
+                                    fe.tymed = p[5 + i * 4];
+                                    if (fe.cfFormat != priv && fe.cfFormat != dobj &&
+                                        IsClipboardFormatAvailable_(fe.cfFormat))
+                                        v.push_back(fe);
+                                }
+                            }
+                            tt_GlobalUnlock(hp);
+                        }
+                    }
+                }
+            }
             for (UINT cf = EnumClipboardFormats_(0); cf; cf = EnumClipboardFormats_(cf)) {
-                if (cf != priv && cf != dobj) {
+                if (cf == priv || cf == dobj) continue;
+                bool dup = false;
+                for (const FORMATETC_ &e : v) if (e.cfFormat == (WORD)cf) { dup = true; break; }
+                if (!dup) {
                     DWORD ty = tymed_for(cf);
                     if (ty == TYMED_HGLOBAL_) ty |= TYMED_ISTREAM_;
                     v.push_back({ (WORD)cf, nullptr, 1, -1, ty });

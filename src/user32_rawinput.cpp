@@ -254,6 +254,14 @@ extern "C" void tt_user_dinput_raw_input(USHORT usage, DWORD flags, HWND target)
     tt_shm_ensure_init();
     pthread_mutex_lock(&raw_lock);
     raw_apply_entry(raw_regs, e);
+    if (flags & RIDEV_REMOVE) {
+        for (const RAWINPUTDEVICE &a : app_raw_regs) {
+            if (a.usUsagePage == 1 && a.usUsage == usage) {
+                raw_apply_entry(raw_regs, a);
+                break;
+            }
+        }
+    }
     raw_route mouse = raw_effective_route(2), kbd = raw_effective_route(6);
     __atomic_store_n(&raw_mouse_rt, raw_route_word(mouse), __ATOMIC_RELEASE);
     __atomic_store_n(&raw_kbd_rt, raw_route_word(kbd), __ATOMIC_RELEASE);
@@ -276,6 +284,12 @@ void tt_user32::rawinput_window_destroyed(HWND h)
         else i++;
     }
     if (erased) {
+        for (const RAWINPUTDEVICE &a : app_raw_regs) {
+            bool present = false;
+            for (const RAWINPUTDEVICE &r : raw_regs)
+                if (r.usUsagePage == a.usUsagePage && r.usUsage == a.usUsage) { present = true; break; }
+            if (!present) raw_apply_entry(raw_regs, a);
+        }
         raw_route mouse = raw_effective_route(2), kbd = raw_effective_route(6);
         __atomic_store_n(&raw_mouse_rt, raw_route_word(mouse), __ATOMIC_RELEASE);
         __atomic_store_n(&raw_kbd_rt, raw_route_word(kbd), __ATOMIC_RELEASE);

@@ -70,7 +70,7 @@ static_assert(sizeof(xm_mdicreate) == 48, "one layout for 32- and 64-bit process
 static bool xm_item_data(HWND h, UINT m)
 {
     bool lb = (m >= 0x0180 && m <= 0x01A2), cb = (m >= 0x0143 && m <= 0x0158);
-    if ((!lb && !cb) || m == 0x018D || m == 0x0145) return false;   /* LB_DIR / CB_DIR always take a path */
+    if ((!lb && !cb) || m == 0x018D || m == 0x0145 || m == 0x0196) return false;   /* LB_DIR, CB_DIR, LB_ADDFILE always take a path */
     tt_xwin_info xi;
     if (!tt_xwin_query(h, &xi)) return false;
     DWORD od = 0x30 /* OWNERDRAWFIXED | OWNERDRAWVARIABLE */, has = lb ? 0x40 : 0x200;
@@ -1070,6 +1070,21 @@ static inline uint64_t pack_xproc_fg(pid_t p, HWND h)
 
 bool tt_user32::xproc_other_fg_active(HWND *out_hwnd, pid_t *out_pid)
 {
+    uint64_t sv = tt_shm_fg_read();
+    pid_t sp = (pid_t)(uint32_t)(sv >> 32);
+    HWND sh = (HWND)(uintptr_t)(uint32_t)sv;
+    if (sp > 0 && sh) {
+        if ((uint32_t)sp == tt_self_pid()) {
+            if (tt_window_get(sh)) return false;
+            tt_shm_fg_clear_if(sv);
+        } else if (tt_xwin_owner(sh, NULL) == sp) {
+            if (out_hwnd) *out_hwnd = sh;
+            if (out_pid) *out_pid = sp;
+            return true;
+        } else {
+            tt_shm_fg_clear_if(sv);
+        }
+    }
     uint64_t v = __atomic_load_n(&xproc_fg, __ATOMIC_ACQUIRE);
     pid_t p = (pid_t)(uint32_t)(v >> 32);
     HWND h = (HWND)(uintptr_t)(uint32_t)v;
@@ -1080,17 +1095,6 @@ bool tt_user32::xproc_other_fg_active(HWND *out_hwnd, pid_t *out_pid)
             return true;
         }
         __atomic_compare_exchange_n(&xproc_fg, &v, 0ull, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
-    }
-    uint64_t sv = tt_shm_fg_read();
-    pid_t sp = (pid_t)(uint32_t)(sv >> 32);
-    HWND sh = (HWND)(uintptr_t)(uint32_t)sv;
-    if (sp > 0 && (uint32_t)sp != tt_self_pid() && sh) {
-        if (tt_xwin_owner(sh, NULL) == sp) {
-            if (out_hwnd) *out_hwnd = sh;
-            if (out_pid) *out_pid = sp;
-            return true;
-        }
-        tt_shm_fg_clear_if(sv);
     }
     return false;
 }
@@ -1245,6 +1249,24 @@ void tt_user32::xproc_notify_foreground(HWND h)
     DWORD saved_err = tt_thread_has_teb() ? tt_get_last_error() : 0;
     for (pid_t pid : pids) xm_send_one_peer(pid, req, nullptr, 0, nullptr, false, 200);
     if (tt_thread_has_teb()) tt_set_last_error(saved_err);
+}
+
+/* TEB-less safe cross-process PostMessage / SendNotifyMessage (used by Wayland / bridge clipboard threads). */
+extern "C" bool tt_xproc_post_native(HWND h, UINT msg, WPARAM wp, LPARAM lp, bool notify)
+{
+    pid_t pid = tt_xwin_owner(h, NULL);
+    if (!pid) return false;
+    tt_xm_hdr req = {};
+    req.op = notify ? XM_NOTIFY : XM_POST;
+    req.hwnd = (uint32_t)(uintptr_t)h;
+    req.msg = msg;
+    req.wp = (uint64_t)wp;
+    req.lp = (uint64_t)(int64_t)(intptr_t)lp;
+    req.from = 2; /* W */
+    DWORD saved_err = tt_thread_has_teb() ? tt_get_last_error() : 0;
+    bool ok = xm_send_one_peer(pid, req, nullptr, 0, nullptr, false, 200);
+    if (tt_thread_has_teb()) tt_set_last_error(saved_err);
+    return ok;
 }
 
 static bool broadcast_raw_mouse_impl(LONG dx, LONG dy, USHORT usFlags, USHORT btn_flags, USHORT btn_data,

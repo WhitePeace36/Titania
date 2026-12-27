@@ -18381,3 +18381,13 @@ src/mf_ffmpeg.h                      ^test_nh_d4_audio_1440\b
 src/wasapi_com.h                     ^test_nh_d4_audio_1440\b
 src/registry.cpp                     ^test_nh_d4_audio_1440\b
 tests/test_nh_d4_audio_1440.c        ^test_nh_d4_audio_1440\b
+# test_nh_d3_clip_1440: Push-188 Non-Graphical Handoffs D3 (NH-20..23, NH-29..32)
+src/clipboard.cpp                    ^test_nh_d3_clip_1440\b
+src/oledrag.cpp                      ^test_nh_d3_clip_1440\b
+src/oleclip.cpp                      ^test_nh_d3_clip_1440\b
+src/user32_xproc.cpp                 ^test_nh_d3_clip_1440\b
+src/user32_misc.cpp                  ^test_nh_d3_clip_1440\b
+src/user32_geom.cpp                  ^test_nh_d3_clip_1440\b
+src/user32_rawinput.cpp              ^test_nh_d3_clip_1440\b
+src/dinput.cpp                       ^test_nh_d3_clip_1440\b
+tests/test_nh_d3_clip_1440.c         ^test_nh_d3_clip_1440\b

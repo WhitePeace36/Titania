@@ -96,7 +96,7 @@ using namespace tt_ole;
 
 namespace {
 
-constexpr DWORD MK_LBUTTON = 1, TYMED_HGLOBAL = 1, TYMED_ISTREAM = 4, TYMED_GDI = 16, TYMED_MFPICT = 32, TYMED_ENHMF = 64, DVASPECT_CONTENT = 1;
+constexpr DWORD MK_LBUTTON = 1, MK_RBUTTON = 2, MK_MBUTTON = 0x10, TYMED_HGLOBAL = 1, TYMED_ISTREAM = 4, TYMED_GDI = 16, TYMED_MFPICT = 32, TYMED_ENHMF = 64, DVASPECT_CONTENT = 1;
 constexpr DWORD DROPEFFECT_COPY = 1, DROPEFFECT_MOVE = 2;
 
 struct DropBox {
@@ -229,7 +229,7 @@ std::vector<UINT> formats_of(IDataObject_ *d)
         tt::com_release_safe(en);
     }
     if (out.empty())
-        for (UINT c : { 13u, 1u, 15u, 8u }) {
+        for (UINT c : { 13u, 1u, 15u, 8u, 17u }) {
             FORMATETC_ f = { (WORD)c, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
             HRESULT qhr;
             { tt::AppCall app; qhr = d->QueryGetData(&f); }
@@ -252,7 +252,11 @@ bool data_bytes(IDataObject_ *d, UINT fmt, std::string &out)
     STGMEDIUM_ m = {};
     HRESULT ghr;
     { tt::AppCall app; ghr = d->GetData(&f, &m); }
-    if (FAILED(ghr) || m.tymed != TYMED_HGLOBAL) return false;
+    if (FAILED(ghr)) return false;
+    if (m.tymed != TYMED_HGLOBAL) {
+        api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(&m);
+        return false;
+    }
     out = global_bytes(m.hGlobal);
     api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(&m);
     return true;
@@ -842,7 +846,8 @@ void on_dnd(void *p)
     tt::CallRefs refs;   /* the target may raise an exception */
     refs.hold(e, event_over);
     POINTL_ pt = { e->pt.x, e->pt.y };
-    DWORD keys = key_state() | MK_LBUTTON;
+    DWORD cur_k = key_state();
+    DWORD keys = cur_k | ((cur_k & (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON)) ? 0u : MK_LBUTTON);
     HWND th = nullptr;
     IDropTarget_ *t = e->kind == 2 ? nullptr : target_of(e->target, &th);
     if (t) refs.hold(t);
@@ -953,7 +958,7 @@ void on_dnd(void *p)
         if (can_drop) {
             eff = drop_allowed;
             HRESULT dhr = E_INVALIDARG;
-            if (tt_probe_com_iface(drop_obj->t, 7, true)) { tt::AppCall app; dhr = drop_obj->t->Drop(drop_obj->data, keys & ~MK_LBUTTON, pt, &eff); }
+            if (tt_probe_com_iface(drop_obj->t, 7, true)) { tt::AppCall app; dhr = drop_obj->t->Drop(drop_obj->data, keys & ~(MK_LBUTTON | MK_RBUTTON | MK_MBUTTON), pt, &eff); }
             if (FAILED(dhr)) eff = 0;
             eff &= drop_allowed;
         } else if (do_leave && drop_obj && drop_obj->t && tt_probe_com_iface(drop_obj->t, 7, true)) {
@@ -1099,6 +1104,8 @@ void on_src_event(void *p)   /* the dragging thread */
         bool got = false;
         if (fmt == 13 /* CF_UNICODETEXT */) {   /* text from whichever text format the object has */
             for (UINT t : { 13u, 1u, 7u }) if (!got && data_bytes(src.data, t, raw)) { got = true; use = t; }
+        } else if (fmt == 8 /* CF_DIB */) {     /* image from whichever DIB format the object has */
+            for (UINT t : { 8u, 17u }) if (!got && data_bytes(src.data, t, raw)) { got = true; use = t; }
         } else if (fmt) got = data_bytes(src.data, fmt, raw);
         if (got) { tt_clip_write_async(e->fd, tt_clip_export(e->mime, use, raw)); e->fd = -1; }
         break;
@@ -1116,7 +1123,10 @@ void src_callback(int ev, const char *mime, int fd, uint32_t action)   /* the ev
     tt::ScopedLock l(drop_lock);
     if (!src.active || !src_posted.post(src.thread, on_src_event, e)) src_event_over(e);
 }
-HRESULT wayland_drag(IDropSource_ *source, DWORD ok, DWORD *effect)
+bool test_wl_drag_arm = false, test_wl_drag_active = false;   /* drop_lock */
+std::vector<std::string> test_wl_drag_mimes;                   /* drop_lock */
+int test_wl_send_fd = -1;                                      /* drop_lock */
+HRESULT wayland_drag(IDropSource_ *source, DWORD ok, DWORD *effect, DWORD drag_btn)
 {
     typedef BOOL (WINAPI *pm_t)(MSG *, HWND, UINT, UINT, UINT); typedef LRESULT (WINAPI *dm_t)(const MSG *);
     typedef DWORD (WINAPI *mw_t)(DWORD, const HANDLE *, BOOL, DWORD, DWORD); typedef SHORT (WINAPI *gaks_t)(int);
@@ -1124,7 +1134,15 @@ HRESULT wayland_drag(IDropSource_ *source, DWORD ok, DWORD *effect)
     mw_t mw = api<mw_t>("user32", "MsgWaitForMultipleObjects"); gaks_t gaks = api<gaks_t>("user32", "GetAsyncKeyState");
     tt::CallRefs refs;   /* as in local_drag */
     refs.hold(api<HANDLE (WINAPI *)(void)>("user32", "GetCursor")(), set_cursor);
-    refs.hold(&src, [](void *) { tt_wl_drag_end(); });
+    refs.hold(&src, [](void *) {
+        bool was_test = false;
+        {
+            tt::ScopedLock l(drop_lock);
+            was_test = test_wl_drag_active;
+            test_wl_drag_active = false;
+        }
+        if (!was_test) tt_wl_drag_end();
+    });
     DWORD last_fb = (DWORD)-1;
     HRESULT result = DRAGDROP_S_CANCEL;
     *effect = 0;
@@ -1140,22 +1158,32 @@ HRESULT wayland_drag(IDropSource_ *source, DWORD ok, DWORD *effect)
             dm(msg.get());
         }
         if (gaks(0x1B) < 0) escape = true;
-        if (src.cancelled) { { tt::AppCall app; source->QueryContinueDrag(FALSE, key_state() & ~MK_LBUTTON); } break; }   /* nobody took it */
+        if (src.cancelled) { { tt::AppCall app; source->QueryContinueDrag(FALSE, key_state() & ~drag_btn); } break; }   /* nobody took it */
         if (src.dropped || src.finished) {   /* released over a target: the source decides, as on Windows */
             HRESULT q;
-            { tt::AppCall app; q = source->QueryContinueDrag(FALSE, key_state() & ~MK_LBUTTON); }
+            { tt::AppCall app; q = source->QueryContinueDrag(FALSE, key_state() & ~drag_btn); }
             if (q == DRAGDROP_S_CANCEL || FAILED(q)) break;
-            /* the target reads the data now: serve it until dnd_finished (or a cancel) */
+            /* the target reads the data now: serve it until dnd_finished (or a cancel), preserving any WM_QUIT */
+            struct QuitSave { bool seen; int code; } qs = { false, 0 };
+            tt::UnwindUndo quit_undo(&qs, [](void *p) {
+                QuitSave *s = (QuitSave *)p;
+                if (s->seen) api<void (WINAPI *)(int)>("user32", "PostQuitMessage")(s->code);
+            }, false);
             for (int k = 0; k < 1000 && !src.finished && !src.cancelled; k++) {
                 mw(0, nullptr, FALSE, 10, 0x04FF);
-                while (pm(msg.get(), nullptr, 0, 0, 1)) if (!is_input(msg->message)) dm(msg.get());
+                while (pm(msg.get(), nullptr, 0, 0, 1)) {
+                    if (msg->message == 0x0012 /* WM_QUIT */) { qs.seen = true; qs.code = (int)msg->wParam; continue; }
+                    if (!is_input(msg->message)) dm(msg.get());
+                }
             }
+            quit_undo.end();
+            if (qs.seen) api<void (WINAPI *)(int)>("user32", "PostQuitMessage")(qs.code);
             DWORD eff = effect_of_action(src.action) & ok;
             if (eff && src.finished && !src.cancelled) { result = DRAGDROP_S_DROP; *effect = eff; }
             break;
         }
         HRESULT q;
-        { tt::AppCall app; q = source->QueryContinueDrag(escape, key_state() | MK_LBUTTON); }   /* the compositor holds the button */
+        { tt::AppCall app; q = source->QueryContinueDrag(escape, key_state() | drag_btn); }   /* the compositor holds the button */
         if (q == DRAGDROP_S_CANCEL || FAILED(q)) break;
         DWORD fb = effect_of_action(src.action) & ok;
         if (fb != last_fb) {
@@ -1286,7 +1314,28 @@ static WINAPI HRESULT tt_DoDragDrop(IDataObject_ *data, IDropSource_ *source, DW
     }
     if (gone) tt::com_release_safe(gone);
     tt_drag_icon icon = { img.w, img.h, (int)img.hot.x, (int)img.hot.y, img.px.get() };
-    if (!mimes.empty() && tt_wl_drag_start(mimes, actions_of_effect(ok), src_callback, icon.px ? &icon : nullptr)) { src.wayland = true; return wayland_drag(source, ok, effect); }
+    DWORD drag_btn = key_state() & (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON);
+    if (!drag_btn) drag_btn = MK_LBUTTON;
+    if (!mimes.empty()) {
+        bool use_test = false;
+        {
+            tt::ScopedLock l(drop_lock);
+            if (test_wl_drag_arm) {
+                test_wl_drag_arm = false;
+                test_wl_drag_active = true;
+                test_wl_drag_mimes = mimes;
+                use_test = true;
+            }
+        }
+        if (use_test) {
+            src.wayland = true;
+            return wayland_drag(source, ok, effect, drag_btn);
+        }
+        if (tt_wl_drag_start(mimes, actions_of_effect(ok), src_callback, icon.px ? &icon : nullptr)) {
+            src.wayland = true;
+            return wayland_drag(source, ok, effect, drag_btn);
+        }
+    }
     return local_drag(data, source, ok, effect);
 }
 /* the test hook (TITANIA_TEST_HOOKS=1): a fake Wayland offer through the same path. Kinds 0-3 as
@@ -1303,6 +1352,62 @@ static WINAPI LONG tt_TitaniaInjectDrag(int kind, HWND top, int x, int y, const 
         return (LONG)test_offer.last_effect;
     }
     if (kind == 5) return test_offer.finished ? (LONG)test_offer.finish_effect : -1;
+    if (kind == 10) {
+        /* Arm fake Wayland DoDragDrop source mode (headless test hook). */
+        tt::ScopedLock l(drop_lock);
+        test_wl_drag_arm = (allowed != 0);
+        test_wl_drag_mimes.clear();
+        return 1;
+    }
+    if (kind == 11) {
+        /* Trigger src_callback(TT_DRAG_SEND, items, pipe_w, 0) from any thread; read result via kind 13. */
+        int pfd[2];
+        if (!items || pipe2(pfd, 0x80000 /* O_CLOEXEC */)) return -3;
+        int old_fd = -1;
+        {
+            tt::ScopedLock l(drop_lock);
+            old_fd = test_wl_send_fd;
+            test_wl_send_fd = pfd[0];
+        }
+        if (old_fd >= 0) close(old_fd);
+        src_callback(TT_DRAG_SEND, items, pfd[1], 0);
+        return 1;
+    }
+    if (kind == 12) {
+        /* Trigger src_callback(ev=x, nullptr, -1, action=actions_of_effect(allowed)). */
+        src_callback(x, nullptr, -1, actions_of_effect(allowed));
+        return 1;
+    }
+    if (kind == 13) {
+        /* Read bytes written by kind 11 into mime_out (capacity = allowed); returns byte count or -1. */
+        int rfd = -1;
+        {
+            tt::ScopedLock l(drop_lock);
+            rfd = test_wl_send_fd;
+            test_wl_send_fd = -1;
+        }
+        if (rfd < 0) return -1;
+        size_t cap = (size_t)allowed;
+        if (cap && (!mime_out || !tt_mem_writable(mime_out, cap))) { close(rfd); return -3; }
+        size_t got = 0;
+        char scratch[256];
+        for (;;) {
+            ssize_t r = read(rfd, (got < cap) ? (mime_out + got) : scratch,
+                             (got < cap) ? (cap - got) : sizeof scratch);
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) break;
+            got += (size_t)r;
+        }
+        close(rfd);
+        return (LONG)got;
+    }
+    if (kind == 14) {
+        /* Query whether test_wl_drag_mimes contains MIME `items`. */
+        tt::ScopedLock l(drop_lock);
+        if (!items) return (LONG)test_wl_drag_mimes.size();
+        for (const std::string &m : test_wl_drag_mimes) if (m == items) return 1;
+        return 0;
+    }
     if (kind == 0) {
         test_offer = fake_offer();
         for (const char *p = items; p && *p; ) {

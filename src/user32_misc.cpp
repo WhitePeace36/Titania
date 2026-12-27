@@ -5,6 +5,7 @@
 #include "proclist.h"
 #include "security_internal.h"
 #include "util/sa_copy.h"
+#include "util/byte_lock.h"
 #include "util/fd_io.h"
 #include "util/fnv1a.h"
 #include "util/guest_copy.h"
@@ -114,25 +115,326 @@ static WINAPI UINT tt_RegisterWindowMessageA(LPCSTR n)
     free(w);
     return r;
 }
-/* The foreground permission is the compositor's (xdg_activation tokens, tt_wl_activate): a process that may bring its
- * windows to the front may pass that on. Windows' errors: a process that does not exist (ERROR_INVALID_PARAMETER;
- * ASFW_ANY is any), a caller that is not allowed itself (ERROR_ACCESS_DENIED). A Titania child gets the permission
- * with its start (CreateProcess hands it a token); one already running cannot be given one afterwards. */
+/* Cross-process AllowSetForegroundWindow / LockSetForegroundWindow shared state (NH-31). */
+static uint64_t read_proc_starttime(pid_t pid, bool require_live = false);
+namespace {
+struct alignas(8) fg_ctrl_shm {
+    uint32_t magic;
+    uint32_t asfw_pid;         /* 0 = none, 0xFFFFFFFF = ASFW_ANY, else Linux PID */
+    uint32_t asfw_grantor;     /* Linux PID that granted asfw_pid */
+    uint32_t lsfw_owner_pid;   /* 0 = unlocked, else Linux PID holding LSFW_LOCK */
+    uint64_t asfw_start_time;  /* /proc/<asfw_pid>/stat starttime (0 for ASFW_ANY) */
+    uint64_t lsfw_start_time;  /* /proc/<lsfw_owner_pid>/stat starttime */
+    uint32_t token_seq;        /* seqlock: odd while writing token */
+    uint32_t token_pid;        /* target Linux PID (or 0xFFFFFFFF) for token[] */
+    char token[512];           /* optional Wayland xdg_activation token */
+};
+static_assert(sizeof(fg_ctrl_shm) == 552 && offsetof(fg_ctrl_shm, asfw_start_time) == 16 &&
+              offsetof(fg_ctrl_shm, lsfw_start_time) == 24 && offsetof(fg_ctrl_shm, token) == 40,
+              "32/64 shared fg_ctrl_shm layout");
+constexpr uint32_t FG_CTRL_MAGIC = 0x46474354u; /* 'FGCT' */
+pthread_mutex_t fg_ctrl_init_lock = PTHREAD_MUTEX_INITIALIZER;
+pthread_mutex_t fg_ctrl_write_lock = PTHREAD_MUTEX_INITIALIZER;
+fg_ctrl_shm *fg_ctrl_ptr = nullptr;
+int fg_ctrl_fd = -1;
+uint64_t fg_self_start_time = 0;
+
+/* Serializes intra-process threads (mutex) and cross-process writers (suspend-safe OFD byte lock). */
+struct FgCtrlWriteGuard {
+    int fd = -1;
+    FgCtrlWriteGuard()
+    {
+        pthread_mutex_lock(&fg_ctrl_write_lock);
+        tt_nosuspend_enter();
+        fd = __atomic_load_n(&fg_ctrl_fd, __ATOMIC_ACQUIRE);
+        if (fd >= 0) tt_byte_lock_wait(fd, 4096, F_WRLCK);
+    }
+    ~FgCtrlWriteGuard()
+    {
+        if (fd >= 0) tt_byte_lock_wait(fd, 4096, F_UNLCK);
+        tt_nosuspend_leave();
+        pthread_mutex_unlock(&fg_ctrl_write_lock);
+    }
+    FgCtrlWriteGuard(const FgCtrlWriteGuard &) = delete;
+    FgCtrlWriteGuard &operator=(const FgCtrlWriteGuard &) = delete;
+};
+
+/* Must be called while holding FgCtrlWriteGuard. */
+void fg_ctrl_write_asfw_locked(fg_ctrl_shm *s, uint32_t target, uint32_t grantor, uint64_t target_st, const char *tok)
+{
+    uint32_t seq = __atomic_load_n(&s->token_seq, __ATOMIC_RELAXED);
+    if (seq & 1u) seq++;
+    __atomic_store_n(&s->token_seq, seq + 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&s->asfw_pid, target, __ATOMIC_RELAXED);
+    __atomic_store_n(&s->asfw_grantor, grantor, __ATOMIC_RELAXED);
+    __atomic_store_n(&s->asfw_start_time, target_st, __ATOMIC_RELAXED);
+    __atomic_store_n(&s->token_pid, (tok && tok[0]) ? target : 0u, __ATOMIC_RELAXED);
+    if (tok && tok[0]) memcpy(s->token, tok, sizeof s->token);
+    else s->token[0] = '\0';
+    __atomic_store_n(&s->token_seq, seq + 2u, __ATOMIC_RELEASE);
+}
+
+struct FgAsfwSnap {
+    uint32_t apid, grantor, tpid;
+    uint64_t ast;
+    char tok[512];
+};
+
+bool fg_ctrl_read_asfw_snap(fg_ctrl_shm *s, FgAsfwSnap *out, bool want_tok)
+{
+    for (int tries = 0; tries < 8; tries++) {
+        uint32_t seq1 = __atomic_load_n(&s->token_seq, __ATOMIC_ACQUIRE);
+        if (seq1 & 1u) continue;
+        out->apid = __atomic_load_n(&s->asfw_pid, __ATOMIC_RELAXED);
+        out->grantor = __atomic_load_n(&s->asfw_grantor, __ATOMIC_RELAXED);
+        out->ast = __atomic_load_n(&s->asfw_start_time, __ATOMIC_RELAXED);
+        out->tpid = __atomic_load_n(&s->token_pid, __ATOMIC_RELAXED);
+        if (want_tok && out->tpid && out->tpid == out->apid) memcpy(out->tok, s->token, sizeof out->tok);
+        else out->tok[0] = '\0';
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        uint32_t seq2 = __atomic_load_n(&s->token_seq, __ATOMIC_ACQUIRE);
+        if (seq1 == seq2) {
+            out->tok[sizeof(out->tok) - 1] = '\0';
+            return true;
+        }
+    }
+    return false;
+}
+
+uint64_t fg_my_start_time(void)
+{
+    uint64_t st = __atomic_load_n(&fg_self_start_time, __ATOMIC_ACQUIRE);
+    if (!st) {
+        st = read_proc_starttime((pid_t)tt_self_pid(), false);
+        if (st) __atomic_store_n(&fg_self_start_time, st, __ATOMIC_RELEASE);
+    }
+    return st;
+}
+
+fg_ctrl_shm *fg_ctrl_map(void)
+{
+    fg_ctrl_shm *p = __atomic_load_n(&fg_ctrl_ptr, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(p != nullptr, 1)) return p;
+    tt::ScopedLock lk(fg_ctrl_init_lock);
+    if (fg_ctrl_ptr) return fg_ctrl_ptr;
+    char name[96];
+    void *m = MAP_FAILED;
+    int fd = tt_session_shm_name(name, sizeof name, "fgctrl", nullptr) ? tt_session_shm_open(name) : -1;
+    if (fd >= 0) {
+        struct stat st;
+        if (!fstat(fd, &st) && st.st_uid == getuid() && !(st.st_mode & 077) && tt_fd_fill(fd, 4096))
+            m = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (m == MAP_FAILED) { close(fd); fd = -1; }
+    }
+    if (m != MAP_FAILED) {
+        fg_ctrl_shm *s = (fg_ctrl_shm *)m;
+        uint32_t zero = 0;
+        if (!__atomic_compare_exchange_n(&s->magic, &zero, FG_CTRL_MAGIC, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) &&
+            zero != FG_CTRL_MAGIC) {
+            munmap(m, 4096);
+            if (fd >= 0) { close(fd); fd = -1; }
+            m = MAP_FAILED;
+        }
+    }
+    if (m == MAP_FAILED) {
+        m = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (m == MAP_FAILED) return nullptr;
+        ((fg_ctrl_shm *)m)->magic = FG_CTRL_MAGIC;
+    }
+    __atomic_store_n(&fg_ctrl_fd, fd, __ATOMIC_RELEASE);
+    fg_ctrl_shm *s = (fg_ctrl_shm *)m;
+    __atomic_store_n(&fg_ctrl_ptr, s, __ATOMIC_RELEASE);
+    return s;
+}
+
+bool fg_pid_alive(uint32_t pid, uint64_t expected_st)
+{
+    if (!pid) return false;
+    uint64_t st = read_proc_starttime((pid_t)pid, true);
+    return st != 0 && (!expected_st || st == expected_st);
+}
+}   // namespace
+
+namespace tt_user32 {
+bool fg_locked_by_other(void)
+{
+    fg_ctrl_shm *s = fg_ctrl_map();
+    if (!s) return false;
+    uint32_t owner = __atomic_load_n(&s->lsfw_owner_pid, __ATOMIC_ACQUIRE);
+    if (!owner || owner == tt_self_pid()) return false;
+    uint64_t st = __atomic_load_n(&s->lsfw_start_time, __ATOMIC_ACQUIRE);
+    if (fg_pid_alive(owner, st)) return true;
+    FgCtrlWriteGuard wg;
+    uint32_t cur = __atomic_load_n(&s->lsfw_owner_pid, __ATOMIC_ACQUIRE);
+    uint64_t cst = __atomic_load_n(&s->lsfw_start_time, __ATOMIC_ACQUIRE);
+    if (cur == owner && cst == st && !fg_pid_alive(cur, cst)) {
+        __atomic_store_n(&s->lsfw_owner_pid, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&s->lsfw_start_time, 0ull, __ATOMIC_RELEASE);
+    }
+    return false;
+}
+
+/* Returns 1 if ASFW explicitly grants this process permission, 0 if no grant applies,
+ * or -1 if the current foreground process explicitly granted ASFW to a different live PID. */
+int fg_asfw_check(bool consume, char *tok_out, size_t tok_cap)
+{
+    if (tok_out && tok_cap) tok_out[0] = '\0';
+    fg_ctrl_shm *s = fg_ctrl_map();
+    if (!s) return 0;
+    if (!__atomic_load_n(&s->asfw_pid, __ATOMIC_ACQUIRE)) return 0;
+    FgAsfwSnap snap = {};
+    if (!fg_ctrl_read_asfw_snap(s, &snap, tok_out && tok_cap > 1)) {
+        FgCtrlWriteGuard wg;
+        if (!fg_ctrl_read_asfw_snap(s, &snap, tok_out && tok_cap > 1)) return 0;
+    }
+    if (!snap.apid) return 0;
+    uint32_t me = tt_self_pid();
+    if (snap.apid == me || snap.apid == 0xFFFFFFFFu) {
+        if (snap.apid == me && snap.ast && snap.ast != fg_my_start_time()) {
+            FgCtrlWriteGuard wg;
+            if (__atomic_load_n(&s->asfw_pid, __ATOMIC_RELAXED) == snap.apid &&
+                __atomic_load_n(&s->asfw_start_time, __ATOMIC_RELAXED) == snap.ast)
+                fg_ctrl_write_asfw_locked(s, 0u, 0u, 0ull, nullptr);
+            return 0;
+        }
+        if (consume) {
+            FgCtrlWriteGuard wg;
+            FgAsfwSnap cur = {};
+            if (!fg_ctrl_read_asfw_snap(s, &cur, tok_out && tok_cap > 1)) return 0;
+            if (cur.apid != me && cur.apid != 0xFFFFFFFFu) return 0;
+            if (cur.apid == me && cur.ast && cur.ast != fg_my_start_time()) {
+                fg_ctrl_write_asfw_locked(s, 0u, 0u, 0ull, nullptr);
+                return 0;
+            }
+            if (tok_out && tok_cap > 1 && cur.tok[0]) {
+                size_t n = strlen(cur.tok);
+                if (n >= tok_cap) n = tok_cap - 1;
+                memcpy(tok_out, cur.tok, n);
+                tok_out[n] = '\0';
+            }
+            fg_ctrl_write_asfw_locked(s, 0u, 0u, 0ull, nullptr);
+            return 1;
+        }
+        if (tok_out && tok_cap > 1 && snap.tok[0]) {
+            size_t n = strlen(snap.tok);
+            if (n >= tok_cap) n = tok_cap - 1;
+            memcpy(tok_out, snap.tok, n);
+            tok_out[n] = '\0';
+        }
+        return 1;
+    }
+    if (snap.grantor == me) return 0;
+    if (!fg_pid_alive(snap.apid, snap.ast)) {
+        FgCtrlWriteGuard wg;
+        if (__atomic_load_n(&s->asfw_pid, __ATOMIC_RELAXED) == snap.apid &&
+            __atomic_load_n(&s->asfw_start_time, __ATOMIC_RELAXED) == snap.ast)
+            fg_ctrl_write_asfw_locked(s, 0u, 0u, 0ull, nullptr);
+        return 0;
+    }
+    if (tt_wl_available()) return tt_wl_may_activate() ? 0 : -1;
+    pid_t fgp = 0;
+    if (!xproc_other_fg_active(nullptr, &fgp) || (uint32_t)fgp != snap.grantor) {
+        FgCtrlWriteGuard wg;
+        if (__atomic_load_n(&s->asfw_pid, __ATOMIC_RELAXED) == snap.apid &&
+            __atomic_load_n(&s->asfw_grantor, __ATOMIC_RELAXED) == snap.grantor)
+            fg_ctrl_write_asfw_locked(s, 0u, 0u, 0ull, nullptr);
+        return 0;
+    }
+    return -1;
+}
+
+void fg_on_foreground_taken(bool clear_own)
+{
+    fg_ctrl_shm *s = fg_ctrl_map();
+    if (!s) return;
+    uint32_t apid = __atomic_load_n(&s->asfw_pid, __ATOMIC_ACQUIRE);
+    if (!apid) return;
+    if (!clear_own && __atomic_load_n(&s->asfw_grantor, __ATOMIC_ACQUIRE) == tt_self_pid()) return;
+    FgCtrlWriteGuard wg;
+    uint32_t cur = __atomic_load_n(&s->asfw_pid, __ATOMIC_RELAXED);
+    if (cur && (clear_own || __atomic_load_n(&s->asfw_grantor, __ATOMIC_RELAXED) != tt_self_pid()))
+        fg_ctrl_write_asfw_locked(s, 0u, 0u, 0ull, nullptr);
+}
+}   // namespace tt_user32
+
 static WINAPI BOOL tt_AllowSetForegroundWindow(DWORD pid)
 {
-    if (pid != (DWORD)-1 /* ASFW_ANY */ && !tt_process_scope(tt_linux_id(pid))) {
+    pid_t lpid = 0;
+    if (pid != (DWORD)-1 /* ASFW_ANY */) {
+        lpid = tt_linux_id(pid);
+        if (lpid <= 0 || !tt_process_scope(lpid)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+    }
+    if (fg_locked_by_other()) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    bool wl = tt_wl_available();
+    bool has_right = wl ? tt_wl_may_activate() : !xproc_other_fg_active(nullptr, nullptr);
+    char inherited_tok[512] = "";
+    if (!has_right && fg_asfw_check(false, inherited_tok, sizeof inherited_tok) != 1) {
+        tt_set_last_error(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    fg_ctrl_shm *s = fg_ctrl_map();
+    if (!s) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    uint32_t target = (pid == (DWORD)-1) ? 0xFFFFFFFFu : (uint32_t)lpid;
+    uint64_t target_st = (pid == (DWORD)-1) ? 0ull : read_proc_starttime(lpid, true);
+    if (pid != (DWORD)-1 && !target_st) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!tt_wl_may_activate()) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    char tok[512] = "";
+    if (wl) {
+        void *ct = tt_wl_child_token_begin();
+        tt_wl_child_token_end(ct, tok, sizeof tok);
+        if (!tok[0] && inherited_tok[0]) memcpy(tok, inherited_tok, sizeof tok);
+    }
+    FgCtrlWriteGuard wg;
+    fg_ctrl_write_asfw_locked(s, target, tt_self_pid(), target_st, tok);
     return TRUE;
 }
-/* LSFW_LOCK / LSFW_UNLOCK: no other process takes the foreground with SetForegroundWindow while locked. Only the
- * caller's own windows can be activated from here (tt_SetForegroundWindow), which the lock does not cover. */
+/* LSFW_LOCK / LSFW_UNLOCK: blocks other processes from taking foreground with SetForegroundWindow until unlocked
+ * (or until the locking process exits). */
 static WINAPI BOOL tt_LockSetForegroundWindow(UINT code)
 {
-    if (code != 1 /* LSFW_LOCK */ && code != 2 /* LSFW_UNLOCK */) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!tt_wl_may_activate()) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    if (code != 1 /* LSFW_LOCK */ && code != 2 /* LSFW_UNLOCK */) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    fg_ctrl_shm *s = fg_ctrl_map();
+    if (!s) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    if (fg_locked_by_other()) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    uint32_t me = tt_self_pid();
+    bool wl = tt_wl_available();
+    bool has_right = wl ? tt_wl_may_activate() : !xproc_other_fg_active(nullptr, nullptr);
+    bool asfw_ok = has_right ? false : (fg_asfw_check(false, nullptr, 0) == 1);
+    FgCtrlWriteGuard wg;
+    uint32_t cur_owner = __atomic_load_n(&s->lsfw_owner_pid, __ATOMIC_ACQUIRE);
+    if (cur_owner && cur_owner != me) {
+        uint64_t cst = __atomic_load_n(&s->lsfw_start_time, __ATOMIC_ACQUIRE);
+        if (fg_pid_alive(cur_owner, cst)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+        __atomic_store_n(&s->lsfw_owner_pid, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&s->lsfw_start_time, 0ull, __ATOMIC_RELEASE);
+        cur_owner = 0;
+    }
+    if (code == 2 /* LSFW_UNLOCK */) {
+        if (cur_owner == me) {
+            __atomic_store_n(&s->lsfw_owner_pid, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&s->lsfw_start_time, 0ull, __ATOMIC_RELEASE);
+            return TRUE;
+        }
+        if (!has_right && !asfw_ok) {
+            tt_set_last_error(ERROR_ACCESS_DENIED);
+            return FALSE;
+        }
+        return TRUE;
+    }
+    if (!has_right && cur_owner != me && !asfw_ok) {
+        tt_set_last_error(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    __atomic_store_n(&s->lsfw_start_time, fg_my_start_time(), __ATOMIC_RELAXED);
+    __atomic_store_n(&s->lsfw_owner_pid, me, __ATOMIC_RELEASE);
     return TRUE;
 }
 /* Window stations and desktops: separate underlying objects from per-open handles
@@ -1702,7 +2004,7 @@ static_assert(sizeof(tt_idle_shm) == 32 && offsetof(tt_idle_shm, start_time) == 
 static constexpr uint32_t TT_IDLE_MAGIC = 0x49444C45u;
 static constexpr uint64_t TT_IDLE_PEEK_WINDOW_100NS = 1500000ull; /* 150 ms */
 
-static uint64_t read_proc_starttime(pid_t pid)
+static uint64_t read_proc_starttime(pid_t pid, bool require_live)
 {
     char path[64], buf[512];
     snprintf(path, sizeof path, "/proc/%d/stat", (int)pid);
@@ -1714,6 +2016,7 @@ static uint64_t read_proc_starttime(pid_t pid)
     buf[n] = 0;
     const char *rp = strrchr(buf, ')');
     if (!rp || rp[1] != ' ') return 0;
+    if (require_live && (rp[2] == 'Z' || rp[2] == 'X' || rp[2] == 'x')) return 0;
     const char *p = rp + 2;
     /* field 3 is state; skip 19 space-separated fields to reach field 22 (starttime) */
     for (int f = 3; f < 22; f++) {
