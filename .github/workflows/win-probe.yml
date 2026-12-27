@@ -3,6 +3,7 @@ on:
   push:
     branches:
       - 'win-probe/core-oracle'
+      - 'win-probe/sweep129-oracle'
   workflow_dispatch:
 
 permissions:
@@ -15,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: ["sweep118"]
+        suite: ["sweep129"]
         arch: [x64, x86]
     steps:
       - uses: actions/checkout@v4
