@@ -700,7 +700,7 @@ static void call_ff_analyze(void *ff)
     VCALL(ff, 5, HRESULT, (void *, BOOL *, int *, int *, UINT32 *))(ff, &sup, &ft, &fct, &nf);
 }
 
-/* --- Custom IDWriteTypography returning huge GetFontFeatureCount (H14K-18) --- */
+/* --- Custom IDWriteTypography returning >4096 GetFontFeatureCount (H14K-18 / b4dc506f6 uncapped) --- */
 typedef struct {
     void **vtbl;
     LONG refs;
@@ -710,7 +710,7 @@ static HRESULT WINAPI ht_qi(void *s, const GUID *i, void **o) { (void)s; (void)i
 static ULONG WINAPI ht_addref(void *s) { return (ULONG)InterlockedIncrement(&((HugeTypo *)s)->refs); }
 static ULONG WINAPI ht_release(void *s) { return (ULONG)InterlockedDecrement(&((HugeTypo *)s)->refs); }
 static HRESULT WINAPI ht_add(void *s, UINT32 t, UINT32 p) { (void)s; (void)t; (void)p; return S_OK; }
-static UINT32 WINAPI ht_count(void *s) { (void)s; return 0x40000000u; }
+static UINT32 WINAPI ht_count(void *s) { (void)s; return 5000u; }
 static HRESULT WINAPI ht_get(void *s, UINT32 idx, UINT32 *out)
 {
     HugeTypo *t = (HugeTypo *)s;
@@ -1016,7 +1016,7 @@ static void test_dwrite_all(void)
                 CHECK(hr == S_OK, "SetTypography huge mock (0x%08lX)", (unsigned long)hr);
                 BYTE tm[40] = { 0 };
                 hr = VCALL(lay, 60, HRESULT, (void *, void *))(lay, tm);
-                CHECK(hr == S_OK && ht.get_calls <= 4096, "H14K-18 TextLayout capped GetFontFeatureCount (hr=0x%08lX calls=%ld)", (unsigned long)hr, (long)ht.get_calls);
+                CHECK(hr == S_OK && ht.get_calls == 5000, "H14K-18 TextLayout uncapped GetFontFeatureCount (hr=0x%08lX calls=%ld)", (unsigned long)hr, (long)ht.get_calls);
                 VCALL(lay, 2, ULONG, (void *))(lay);
             }
             VCALL(fmt, 2, ULONG, (void *))(fmt);
