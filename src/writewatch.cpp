@@ -20,7 +20,6 @@
 #include <sys/mman.h>
 #include <sys/uio.h>
 #include <unistd.h>
-#include <vector>
 
 namespace {
 pthread_mutex_t ww_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -413,11 +412,11 @@ static WINAPI NTSTATUS tt_NtGetWriteWatch(HANDLE process, ULONG flags, void *bas
     if (!ww_page_bounds(base, size, &a, &e)) return ST_BAD_PARAM;
     size_t max_out = (size_t)((e - a) >> 12);
     if (want < max_out) max_out = (size_t)want;
-    void *sbuf[256];
-    void **staged = max_out <= 256 ? sbuf : (void **)malloc(max_out * sizeof(void *));
+    void *sbuf[128];
+    void **staged = max_out <= 128 ? sbuf : (void **)malloc(max_out * sizeof(void *));
     if (!staged) return (NTSTATUS)0xC0000017;   /* STATUS_NO_MEMORY */
     struct StagedGuard { void **p, **s; ~StagedGuard() { if (p && p != s) free(p); } } sg{ staged, sbuf };
-    std::vector<struct page_region> out(64);   /* (before ww_lock: mem_lock's holders take it, see watches) */
+    struct page_region out[64];   /* stack SBO (<2 KiB); PAGEMAP_SCAN streams arbitrarily many regions in 64-entry chunks */
     ww_pretouch_stack();
     ULONG_PTR got = 0;
     {
@@ -443,7 +442,7 @@ static WINAPI NTSTATUS tt_NtGetWriteWatch(HANDLE process, ULONG flags, void *bas
             s.size = sizeof s;
             s.flags = reset ? PM_SCAN_WP_MATCHING | PM_SCAN_CHECK_WPASYNC : 0;
             s.start = at; s.end = e;
-            s.vec = (uintptr_t)out.data(); s.vec_len = out.size();
+            s.vec = (uintptr_t)out; s.vec_len = 64;
             s.max_pages = max_out - got;
             s.category_mask = PAGE_IS_WRITTEN; s.return_mask = PAGE_IS_WRITTEN;
             long n;

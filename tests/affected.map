@@ -17576,3 +17576,7 @@ src/util/own_symbols.h               ^test_newworld_frametrace_1440\b
 tests/test_newworld_frametrace_1440.c ^test_newworld_frametrace_1440\b
 tests/nw_ft_memfd.c                  ^test_newworld_frametrace_1440\b
 tests/nw_own_sym_test.cpp            ^test_newworld_frametrace_1440\b
+# New World VM hot-path perf + Class 3 siblings (KVM-1/2/3, WW-1)
+src/kernel32_vm.cpp                  ^test_newworld_vm_perf_1440\b
+src/writewatch.cpp                   ^test_newworld_vm_perf_1440\b
+tests/test_newworld_vm_perf_1440.c   ^test_newworld_vm_perf_1440\b
