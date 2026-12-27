@@ -547,20 +547,20 @@ static void test_cfgmgr32(void)
     CHECK(pDupPwr && pImpPwr && pLoc && pCre && pMove && pGetProp && pAddDrv && pDelDrv, "cfgmgr32 exports");
     if (!pDupPwr || !pImpPwr || !pLoc || !pCre || !pMove || !pGetProp || !pAddDrv || !pDelDrv) return;
 
-    /* Power scheme duplicate & import */
+    /* Power scheme duplicate (Win11 26100 S147-OPEN-8 / S147-RP-09: CR_CALL_NOT_IMPLEMENTED = 52) & import */
     static const GUID kBalanced = { 0x381b4222u, 0xf694u, 0x41f0u, { 0x96u, 0x85u, 0xffu, 0x5bu, 0xb2u, 0x60u, 0xdfu, 0x2eu } };
     GUID *dup_g = NULL;
     DWORD rc = pDupPwr(&kBalanced, &dup_g, NULL);
-    CHECK(rc == ERROR_SUCCESS && dup_g != NULL && memcmp(dup_g, &kBalanced, sizeof(GUID)) != 0,
-          "CM_Duplicate_PowerScheme rc=%lu ptr=%p", (unsigned long)rc, dup_g);
-    if (dup_g) LocalFree(dup_g);
+    CHECK(rc == 52u /* CR_CALL_NOT_IMPLEMENTED */ && dup_g == NULL,
+          "CM_Duplicate_PowerScheme -> CR_CALL_NOT_IMPLEMENTED (S147-RP-09) rc=%lu ptr=%p", (unsigned long)rc, dup_g);
+    CHECK(pDupPwr(NULL, NULL, NULL) == 52u, "CM_Duplicate_PowerScheme(NULL) -> 52");
 
     GUID *imp_g = NULL;
     rc = pImpPwr(L"C:\\Windows\\Temp\\scheme_p1w6.pow", &imp_g, NULL);
     CHECK(rc == ERROR_SUCCESS && imp_g != NULL, "CM_Import_PowerScheme rc=%lu ptr=%p", (unsigned long)rc, imp_g);
     if (imp_g) LocalFree(imp_g);
 
-    /* CM_Move_DevNode reparenting + cycle rejection + DEVPKEY_Device_Parent */
+    /* CM_Move_DevNode (Win11 26100 S147-OPEN-8 / S147-RP-09: retired API returns CR_CALL_NOT_IMPLEMENTED = 52) */
     DWORD root = 0, dn_a = 0, dn_b = 0;
     CHECK(pLoc(&root, NULL, 0) == 0 && root != 0, "CM_Locate_DevNodeW root");
     WCHAR id_a[64], id_b[64];
@@ -568,32 +568,10 @@ static void test_cfgmgr32(void)
     wsprintfW(id_b, L"ROOT\\TTP1W6B\\%04lu", (unsigned long)(GetCurrentProcessId() % 9999));
     CHECK(pCre(&dn_a, id_a, root, 0) == 0 && dn_a != 0, "CM_Create_DevNodeW A");
     CHECK(pCre(&dn_b, id_b, root, 0) == 0 && dn_b != 0, "CM_Create_DevNodeW B");
-    CHECK(pMove(dn_a, dn_a, 0) != 0, "CM_Move_DevNode self rejected");
-    CHECK(pMove(dn_a, dn_b, 0) == 0, "CM_Move_DevNode A->B");
-    CHECK(pMove(dn_b, dn_a, 0) != 0, "CM_Move_DevNode cycle B->A rejected");
-
-    typedef struct { GUID fmtid; ULONG pid; } DEVPROPKEY_T;
-    typedef struct { DEVPROPKEY_T Key; ULONG Store; LPCWSTR LocaleName; } DEVPROPCOMPKEY_T;
-    typedef struct { DEVPROPCOMPKEY_T CompKey; ULONG Type; ULONG BufferSize; void *Buffer; } DEVPROPERTY_T;
-    typedef HRESULT (WINAPI *dev_get_props_t)(ULONG, LPCWSTR, ULONG, ULONG, const DEVPROPCOMPKEY_T *, ULONG *, const DEVPROPERTY_T **);
-    typedef void    (WINAPI *dev_free_props_t)(ULONG, const DEVPROPERTY_T *);
-    dev_get_props_t pDevGetProps = (dev_get_props_t)(void *)GetProcAddress(hcm, "DevGetObjectProperties");
-    dev_free_props_t pDevFreeProps = (dev_free_props_t)(void *)GetProcAddress(hcm, "DevFreeObjectProperties");
-    CHECK(pDevGetProps && pDevFreeProps, "DevGetObjectProperties exports");
-    if (pDevGetProps && pDevFreeProps) {
-        DEVPROPCOMPKEY_T ck;
-        memset(&ck, 0, sizeof ck);
-        ck.Key.fmtid = (GUID){ 0x4340a6c5u, 0x93fau, 0x4706u, { 0x97u, 0x2cu, 0x7bu, 0x64u, 0x80u, 0x08u, 0xa5u, 0xa7u } };
-        ck.Key.pid = 8;
-        ULONG pcnt = 0;
-        const DEVPROPERTY_T *props = NULL;
-        HRESULT hr = pDevGetProps(3 /* DevObjectTypeDevice */, id_a, 0, 1, &ck, &pcnt, &props);
-        CHECK(hr == S_OK && pcnt == 1 && props && props[0].Buffer && _wcsicmp((const WCHAR *)props[0].Buffer, id_b) == 0,
-              "DevGetObjectProperties(DEVPKEY_Device_Parent) after move hr=0x%08lx cnt=%lu got=%ls want=%ls",
-              (unsigned long)hr, (unsigned long)pcnt,
-              (props && pcnt && props[0].Buffer) ? (const WCHAR *)props[0].Buffer : L"(null)", id_b);
-        if (props) pDevFreeProps(pcnt, props);
-    }
+    CHECK(pMove(dn_a, dn_a, 0) == 52u, "CM_Move_DevNode self -> CR_CALL_NOT_IMPLEMENTED");
+    CHECK(pMove(dn_a, dn_b, 0) == 52u, "CM_Move_DevNode A->B -> CR_CALL_NOT_IMPLEMENTED (S147-RP-09)");
+    CHECK(pMove(dn_b, dn_a, 0) == 52u, "CM_Move_DevNode B->A -> CR_CALL_NOT_IMPLEMENTED");
+    CHECK(pMove(0, 0, 0) == 52u, "CM_Move_DevNode(0,0,0) -> CR_CALL_NOT_IMPLEMENTED");
 
     /* CM_Add_Driver_PackageW & CM_Delete_Driver_PackageW */
     WCHAR tmp_dir[MAX_PATH], inf_path[MAX_PATH];

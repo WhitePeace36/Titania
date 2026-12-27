@@ -1205,22 +1205,24 @@ static void test_msxml(void)
     IDispEx_T *dex = NULL;
     CHECK(IDispatch_QueryInterface(doc, &IID_IDispatchEx_T, (void **)&dex) == S_OK && dex, "QI IDispatchEx on DOMDocument");
     if (dex) {
+        /* Win11 26100 (S147-OPEN-15 / S147-RP-25): DOMDocument60::GetNextDispID returns E_NOTIMPL. */
         DISPID id = DISPID_STARTENUM;
-        int count = 0;
-        int found_nodeName = 0;
-        while (dex->lpVtbl->GetNextDispID(dex, 0, id, &id) == S_OK) {
-            count++;
+        CHECK(dex->lpVtbl->GetNextDispID(dex, 0, id, &id) == E_NOTIMPL,
+              "DOMDocument60 IDispatchEx::GetNextDispID -> E_NOTIMPL (S147-RP-25)");
+        BSTR qname = SysAllocString(L"nodeName");
+        DISPID nn_id = -1;
+        CHECK(dex->lpVtbl->GetDispID(dex, qname, 0, &nn_id) == S_OK && nn_id != -1,
+              "IDispatchEx::GetDispID(nodeName)");
+        SysFreeString(qname);
+        if (nn_id != -1) {
             BSTR nm = NULL;
             DWORD props = 0;
-            CHECK(dex->lpVtbl->GetMemberName(dex, id, &nm) == S_OK && nm && nm[0],
-                  "IDispatchEx::GetMemberName dispid=%ld", (long)id);
-            CHECK(dex->lpVtbl->GetMemberProperties(dex, id, 0xFFFF, &props) == S_OK && props != 0,
-                  "IDispatchEx::GetMemberProperties dispid=%ld", (long)id);
-            if (nm && _wcsicmp(nm, L"nodeName") == 0) found_nodeName = 1;
+            CHECK(dex->lpVtbl->GetMemberName(dex, nn_id, &nm) == S_OK && nm && _wcsicmp(nm, L"nodeName") == 0,
+                  "IDispatchEx::GetMemberName(nodeName)");
+            CHECK(dex->lpVtbl->GetMemberProperties(dex, nn_id, 0xFFFF, &props) == S_OK && props != 0,
+                  "IDispatchEx::GetMemberProperties(nodeName)");
             SysFreeString(nm);
-            if (count > 500) break;
         }
-        CHECK(count >= 10 && found_nodeName, "IDispatchEx enumerated DOMDocument members (count=%d nodeName=%d)", count, found_nodeName);
         dex->lpVtbl->Release(dex);
     }
 

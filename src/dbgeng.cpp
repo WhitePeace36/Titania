@@ -163,7 +163,7 @@ struct DebugClientObj {
     /* Options */
     ULONG engine_options = 0;
     ULONG process_options = 0;
-    ULONG symbol_options = 0;
+    ULONG symbol_options = 0x00030237u; /* Win11 26100 dbgeng default (CASE_INSENSITIVE|UNDNAME|DEFERRED_LOADS|LOAD_LINES|OMAP_FIND_NEAREST|FAIL_CRITICAL_ERRORS|AUTO_PUBLICS|NO_IMAGE_SEARCH) */
     ULONG output_mask = 0x3F7; /* DEBUG_OUTPUT_NORMAL..SYMBOLS (VERBOSE 0x8 off, matches Win11 26100) */
     ULONG output_width = 80;
     ULONG code_level = 1; /* DEBUG_LEVEL_ASSEMBLY */
@@ -3003,8 +3003,13 @@ static WINAPI ULONG   adv_Release(void *s) { return obj_release(from_advanced(s)
 
 static WINAPI HRESULT adv_GetThreadContext(void *s, void *ctx, ULONG ctx_sz)
 {
-    if (!ctx || ctx_sz < sizeof(CONTEXT) || !tt_mem_writable(ctx, ctx_sz)) return E_INVALIDARG;
     DebugClientObj *o = from_advanced(s);
+    /* Win11 26100 (S147-RP-10): unattached check precedes context buffer validation. */
+    {
+        tt::ScopedLock l(o->lock);
+        if (!o->attached) return E_UNEXPECTED_;
+    }
+    if (!ctx || ctx_sz < sizeof(CONTEXT) || !tt_mem_writable(ctx, ctx_sz)) return E_INVALIDARG;
     std::unique_ptr<BYTE[]> snap;
     size_t snap_sz = 0;
     {

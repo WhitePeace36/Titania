@@ -7985,6 +7985,7 @@ run "test_s147_w1_1440 (Sweep 147 P1 Core Bugs S147-OPEN-1..4 + P2 Stub Parity S
 if have_av; then
     run "test_battlebit_menu_1440 (BattleBit 671860 menu regression: D3DKMTEscape rt_sz==0 open on OpenResource2/FromNtHandle, MF_SA_D3D11_SHARED/_WITHOUT_MUTEX cross-device DXVK open, SourceReader MF_RATE_CONTROL_SERVICE/CreatePresentationDescriptor/ReadSample(NULL))" "TEST_BATTLEBIT_MENU_1440 OK" env -u TITANIA_BUNDLED WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_AUDIO=null TITANIA_STRICT=1 DXVK_LOG_LEVEL=warn prlimit --core=1 ../titania test_battlebit_menu_1440.exe
 else skip "test_battlebit_menu_1440" "no FFmpeg for this runtime (titania --ffmpeg)"; fi
+run "test_s147_w2_1440 (Sweep 147 P2 Win11 26100 parity S147-OPEN-8..15,17: setupapi/cfgmgr32, dbgeng, dbghelp, winspool/msisip, shell32, uxtheme, mfplat/msdmo, msxml6, gdi32)" "TEST_S147_W2_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_AUDIO=null TITANIA_STRICT=1 prlimit --core=1 ../titania test_s147_w2_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

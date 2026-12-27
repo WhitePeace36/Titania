@@ -739,10 +739,8 @@ template <class Owner, bool ZeroResOnErr = true> struct MsxDispExTearOff final :
     {
         return msx_dispex_name(owner->msx_disp_table(), id, out);
     }
-    HRESULT WINAPI GetNextDispID(DWORD grfdex, DISPID id, DISPID *pid) override
-    {
-        return msx_dispex_next(owner->msx_disp_table(), grfdex, id, pid, 0, 0);
-    }
+    /* Win11 26100 (S147-RP-25): DOMDocument/non-collection msxml6 IDispatchEx::GetNextDispID returns E_NOTIMPL. */
+    HRESULT WINAPI GetNextDispID(DWORD, DISPID, DISPID *) override { return E_NOTIMPL; }
     HRESULT WINAPI GetNameSpaceParent(IUnknown **) override { return E_NOTIMPL; }
 };
 
@@ -10180,7 +10178,8 @@ HRESULT WINAPI XslTemplate::createProcessor(IXSLProcessor **out)
     XslProcessor *p = NULL;
     {
         LOCK;
-        if (!compiled) return (HRESULT)0x8000FFFF;   /* E_UNEXPECTED */   /* no stylesheet yet */
+        /* Win11 26100 (S147-RP-25): createProcessor without stylesheet returns E_FAIL. */
+        if (!compiled) return E_FAIL;
         p = new (std::nothrow) XslProcessor(this);
     }
     *out = p;

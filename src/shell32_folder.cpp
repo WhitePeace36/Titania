@@ -1176,7 +1176,9 @@ public:
             *out = static_cast<IShellFolder2_s32 *>(this);
             return S_OK;
         }
-        if (*piid == IID_IPersist_s32 || *piid == IID_IPersistFolder_s32 || *piid == IID_IPersistFolder2_s32 || *piid == IID_IPersistFolder3_s32) {
+        /* Win11 26100 (S147-RP-19): Desktop root IShellFolder exposes IPersist/Folder/Folder2, not IPersistFolder3. */
+        if (*piid == IID_IPersist_s32 || *piid == IID_IPersistFolder_s32 || *piid == IID_IPersistFolder2_s32 ||
+            (*piid == IID_IPersistFolder3_s32 && loc().kind != Ns::Desktop)) {
             auto *p = new (std::nothrow) ShellFolderPersist(this);
             if (!p) return E_OUTOFMEMORY;
             *out = static_cast<IPersistFolder3_s32 *>(p);

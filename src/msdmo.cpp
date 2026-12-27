@@ -508,9 +508,10 @@ static WINAPI HRESULT tt_DMORegister(
     const DMO_PARTIAL_MEDIATYPE_ *pOutTypes)
 {
     GUID clsid{}, cat{};
-    if (!szName) return E_INVALIDARG;
     if (!tt_probe_read_guid(clsidDMO, &clsid) || !tt_probe_read_guid(guidCategory, &cat)) return E_POINTER;
     if (cat == GUID_NULL_ || clsid == GUID_NULL_) return E_INVALIDARG;
+    /* Win11 26100: GUID_NULL checked first -> E_INVALIDARG (S140-RP-08); NULL szName with valid GUIDs -> E_FAIL (S147-RP-23). */
+    if (!szName) return E_FAIL;
     if ((cInTypes > 0 && !pInTypes) || (cOutTypes > 0 && !pOutTypes)) return E_INVALIDARG;
     if (cInTypes > MAX_DMO_TYPES || cOutTypes > MAX_DMO_TYPES) return E_INVALIDARG;
     if (cInTypes > 0 && !tt_probe_read_array(pInTypes, cInTypes, sizeof(DMO_PARTIAL_MEDIATYPE_))) return E_POINTER;
@@ -583,14 +584,16 @@ static WINAPI HRESULT tt_DMOUnregister(const GUID *clsidDMO, const GUID *guidCat
     if (!ensure_reg_api()) return E_FAIL;
 
     RegKey root;
-    if (g_reg.RegOpenKeyExW(hkcr_handle(), wstr_u16(u"DirectShow\\MediaObjects"),
-                            0, KEY_READ_ | KEY_WRITE_ | KEY_DELETE_, root.put()) != ERROR_SUCCESS_)
-        return S_FALSE;
+    LONG root_err = g_reg.RegOpenKeyExW(hkcr_handle(), wstr_u16(u"DirectShow\\MediaObjects"),
+                                        0, KEY_READ_ | KEY_WRITE_ | KEY_DELETE_, root.put());
+    if (root_err != ERROR_SUCCESS_)
+        return (cat != GUID_NULL_ && tt_reg_gone(root_err)) ? S_OK : S_FALSE;
 
     WCHAR dmo_str[37];
     format_dmo_guid(clsid, dmo_str);
 
     bool removed_any = false;
+    bool missing_cat = false;
     RegKey cats;
     LONG cats_err = g_reg.RegOpenKeyExW(root.h, wstr_u16(u"Categories"),
                                         0, KEY_READ_ | KEY_WRITE_ | KEY_ENUMERATE_SUB_KEYS_, cats.put());
@@ -613,19 +616,26 @@ static WINAPI HRESULT tt_DMOUnregister(const GUID *clsidDMO, const GUID *guidCat
             WCHAR cat_str[37];
             format_dmo_guid(cat, cat_str);
             RegKey cat_key;
-            if (g_reg.RegOpenKeyExW(cats.h, cat_str, 0, KEY_READ_ | KEY_WRITE_ | KEY_DELETE_, cat_key.put()) == ERROR_SUCCESS_) {
+            LONG cat_err = g_reg.RegOpenKeyExW(cats.h, cat_str, 0, KEY_READ_ | KEY_WRITE_ | KEY_DELETE_, cat_key.put());
+            if (cat_err == ERROR_SUCCESS_) {
                 if (tt_reg_delete_tree(cat_key.h, (const char16_t *)dmo_str) == ERROR_SUCCESS_)
                     removed_any = true;
+            } else if (tt_reg_gone(cat_err)) {
+                missing_cat = true;
             }
         }
+    } else if (cat != GUID_NULL_) {
+        missing_cat = true;
     }
 
-    if (!is_dmo_referenced_in_any_category(cats.h, dmo_str)) {
+    bool referenced = is_dmo_referenced_in_any_category(cats.h, dmo_str);
+    if (!referenced) {
         if (tt_reg_delete_tree(root.h, (const char16_t *)dmo_str) == ERROR_SUCCESS_)
             removed_any = true;
     }
 
-    return removed_any ? S_OK : S_FALSE;
+    /* Win11 26100: missing category key on unreferenced DMO returns S_OK (S147-RP-23); existing category without DMO returns S_FALSE (S140-RP-08). */
+    return (removed_any || (missing_cat && !referenced)) ? S_OK : S_FALSE;
 }
 
 namespace {

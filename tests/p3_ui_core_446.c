@@ -744,8 +744,12 @@ static void test_gdi32(HWND hwnd)
         CHECK(pDcs(hcs), "DeleteColorSpace");
     }
 
-    SIZE ar = {0};
-    CHECK(pGar && pGar(dc, &ar) && ar.cx == 1 && ar.cy == 1, "GetAspectRatioFilterEx");
+    /* Win11 26100 (S147-OPEN-17 / S147-WO-44): (0,0) when ASPECT_FILTERING is off, (1,1) when enabled. */
+    SIZE ar = {99, 99};
+    CHECK(pGar && pGar(dc, &ar) && ar.cx == 0 && ar.cy == 0, "GetAspectRatioFilterEx default (0,0)");
+    DWORD old_mf = SetMapperFlags(dc, 1 /* ASPECT_FILTERING */);
+    CHECK(pGar && pGar(dc, &ar) && ar.cx == 1 && ar.cy == 1, "GetAspectRatioFilterEx ASPECT_FILTERING (1,1)");
+    SetMapperFlags(dc, old_mf);
     CHECK(pGcp && pGcp(dc) > 0, "GdiGetCodePage");
 
     DEVMODEA dma = {0};

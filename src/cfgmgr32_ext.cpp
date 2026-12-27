@@ -2398,9 +2398,6 @@ static WINAPI CONFIGRET tt_CM_Unregister_Device_InterfaceA(const char *p, ULONG 
 { return tt_CM_Unregister_Device_Interface_ExA(p, f, NULL); }
 
 namespace {
-pthread_mutex_t g_moved_parent_lock = PTHREAD_MUTEX_INITIALIZER;
-std::unordered_map<DEVINST, DEVINST> g_moved_parents;
-
 struct StagedDriverPkg {
     std::string dir_unix;
     std::string file_unix;
@@ -2456,51 +2453,11 @@ static bool cm_copy_file_chunked(const char *src, const char *dst)
 }
 } // namespace
 
+/* Win11 26100 (S147-RP-09): retired Win9x/NT4 API unconditionally returns CR_CALL_NOT_IMPLEMENTED (52). */
 static WINAPI CONFIGRET tt_CM_Move_DevNode_Ex(DEVINST dnFrom, DEVINST dnTo, ULONG ulFlags, HMACHINE hMachine)
 {
-    CM_LOCAL_ONLY(hMachine);
-    if (ulFlags != 0) return CR_INVALID_FLAG;
-    if (!validate_devinst(dnFrom) || !validate_devinst(dnTo)) return CR_INVALID_DEVNODE;
-    if (dnFrom == dnTo) return CR_INVALID_DEVNODE;
-
-    /* Cycle check: dnTo must not be dnFrom or a descendant of dnFrom */
-    typedef CONFIGRET (WINAPI *gp_t)(DEVINST *, DEVINST, ULONG);
-    auto fn_gp = lookup_fn<gp_t>("cfgmgr32", "CM_Get_Parent");
-    {
-        tt::ScopedLock lk(g_moved_parent_lock);
-        DEVINST cur = dnTo;
-        std::unordered_set<DEVINST> seen;
-        while (cur) {
-            if (cur == dnFrom) return CR_INVALID_DEVNODE;
-            if (!seen.insert(cur).second) break;
-            auto it = g_moved_parents.find(cur);
-            if (it != g_moved_parents.end()) {
-                cur = it->second;
-            } else if (fn_gp) {
-                DEVINST p = 0;
-                if (fn_gp(&p, cur, 0) != CR_SUCCESS) break;
-                cur = p;
-            } else {
-                break;
-            }
-        }
-        g_moved_parents[dnFrom] = dnTo;
-    }
-
-    /* Update DEVPKEY_Device_Parent ({4340a6c5-93fa-4706-972c-7b648008a5a7}, pid=8) in userspace device property store */
-    std::u16string from_id = u16_lower_ascii(devinst_to_id_u16(dnFrom));
-    std::u16string to_id = devinst_to_id_u16(dnTo);
-    if (!from_id.empty() && !to_id.empty()) {
-        DEVPROPKEY_ key_parent = {
-            { 0x4340a6c5u, 0x93fau, 0x4706u, { 0x97u, 0x2cu, 0x7bu, 0x64u, 0x80u, 0x08u, 0xa5u, 0xa7u } }, 8u
-        };
-        std::vector<BYTE> val((to_id.size() + 1u) * sizeof(WCHAR), 0);
-        memcpy(val.data(), to_id.data(), to_id.size() * sizeof(WCHAR));
-        tt::ScopedLock l(g_dq_lock);
-        set_custom_prop_locked(3 /* DevObjectTypeDevice */, from_id, key_parent, 0, {}, 18 /* DEVPROP_TYPE_STRING */,
-                               nullptr, 0, &val);
-    }
-    return CR_SUCCESS;
+    (void)dnFrom; (void)dnTo; (void)ulFlags; (void)hMachine;
+    return CR_CALL_NOT_IMPLEMENTED_;
 }
 static WINAPI CONFIGRET tt_CM_Move_DevNode(DEVINST f, DEVINST t, ULONG fl) { return tt_CM_Move_DevNode_Ex(f, t, fl, NULL); }
 
@@ -2697,15 +2654,11 @@ static WINAPI DWORD tt_CM_Delete_PowerScheme(const GUID_ *scheme, void *ctx)
     if (!scheme || !tt_mem_readable(scheme, sizeof(*scheme))) return ERROR_INVALID_PARAMETER;
     return ERROR_ACCESS_DENIED;
 }
+/* Win11 26100 (S147-RP-09): retired cfgmgr32 power scheme stub returns CR_CALL_NOT_IMPLEMENTED (52). */
 static WINAPI DWORD tt_CM_Duplicate_PowerScheme(const GUID_ *src, GUID_ **dst, void *ctx)
 {
-    (void)ctx;
-    if (!src || !tt_mem_readable(src, sizeof(*src)) || !dst || !tt_mem_writable(dst, sizeof(*dst)))
-        return ERROR_INVALID_PARAMETER;
-    typedef DWORD (WINAPI *fn_t)(HANDLE, const GUID_ *, GUID_ **);
-    auto fn = lookup_fn<fn_t>("powrprof", "PowerDuplicateScheme");
-    if (!fn) { *dst = nullptr; return ERROR_CALL_NOT_IMPLEMENTED; }
-    return fn(nullptr, src, dst);
+    (void)src; (void)dst; (void)ctx;
+    return CR_CALL_NOT_IMPLEMENTED_;
 }
 static WINAPI DWORD tt_CM_Import_PowerScheme(const WCHAR *path, GUID_ **dst, void *ctx)
 {

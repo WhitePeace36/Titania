@@ -556,6 +556,11 @@ static WINAPI BOOL tt_MsiSIPCreateIndirectData(MSISIP_SUBJECTINFO *pSubjectInfo,
         return FALSE;
     }
 
+    if ((!subj.hFile || subj.hFile == (HANDLE)(intptr_t)-1) && !subj.pwsFileName) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+
     SubjectFd sf;
     if (!open_subject_fd(subj, sf, false)) {
         tt_set_last_error(ERROR_FILE_NOT_FOUND);

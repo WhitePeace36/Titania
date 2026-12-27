@@ -1109,7 +1109,7 @@ static void dtpb_ex_restore(void *p)
 
 static WINAPI HRESULT tt_DrawThemeParentBackgroundEx(HWND hwnd, HDC hdc, DWORD dwFlags, const RECT *prc)
 {
-    if (!hwnd || !hdc) return UX_E_INVALIDARG;
+    if (!hwnd || !hdc) return UX_E_HANDLE;
     RECT rc_copy{};
     if (prc && (!tt_mem_readable(prc, sizeof(RECT)) || !tt_peek_copy(&rc_copy, prc, sizeof(RECT))))
         return UX_E_POINTER;
@@ -1134,7 +1134,7 @@ static WINAPI HRESULT tt_DrawThemeParentBackgroundEx(HWND hwnd, HDC hdc, DWORD d
     auto off_org = ux_fn<BOOL (WINAPI *)(HDC, int, int, POINT *)>(&s_ovo, "gdi32", "OffsetViewportOrgEx");
     auto del_obj = ux_fn<BOOL (WINAPI *)(HANDLE)>(&s_del, "gdi32", "DeleteObject");
     if (is_win && !is_win(hwnd)) return UX_E_HANDLE;
-    if (get_ot && !get_ot(hdc)) return UX_E_INVALIDARG;
+    if (get_ot && !get_ot(hdc)) return UX_E_HANDLE;
     HWND parent = get_anc ? get_anc(hwnd, 1 /* GA_PARENT */) : nullptr;
     if (!parent || (get_desk && parent == get_desk())) return UX_S_OK;
 
@@ -1229,7 +1229,7 @@ static_assert(sizeof(TA_TRANSFORM_OPACITY_ux_) == 28);
 static WINAPI HRESULT tt_GetThemeAnimationProperty(HANDLE hTheme, int iStoryboardId, int iTargetId, int eProperty,
                                                    void *pvProperty, DWORD cbSize, DWORD *pcbSizeOut)
 {
-    if (!ux_valid_theme(hTheme)) return UX_E_HANDLE;
+    if (!ux_valid_theme(hTheme)) return UX_E_INVALIDARG;
     if (pcbSizeOut) {
         if (!tt_mem_writable(pcbSizeOut, sizeof(DWORD))) return UX_E_POINTER;
         *pcbSizeOut = 0;
@@ -1264,7 +1264,7 @@ static WINAPI HRESULT tt_GetThemeAnimationTransform(HANDLE hTheme, int iStoryboa
                                                     DWORD dwTransformIndex, void *pTransform, DWORD cbSize,
                                                     DWORD *pcbSizeOut)
 {
-    if (!ux_valid_theme(hTheme)) return UX_E_HANDLE;
+    if (!ux_valid_theme(hTheme)) return UX_E_INVALIDARG;
     if (pcbSizeOut) {
         if (!tt_mem_writable(pcbSizeOut, sizeof(DWORD))) return UX_E_POINTER;
         *pcbSizeOut = 0;
@@ -1290,7 +1290,7 @@ static WINAPI HRESULT tt_GetThemeAnimationTransform(HANDLE hTheme, int iStoryboa
 static WINAPI HRESULT tt_GetThemeTimingFunction(HANDLE hTheme, int iTimingFunctionId, void *pTimingFunction,
                                                 DWORD cbSize, DWORD *pcbSizeOut)
 {
-    if (!ux_valid_theme(hTheme)) return UX_E_HANDLE;
+    if (!ux_valid_theme(hTheme)) return UX_E_INVALIDARG;
     if (pcbSizeOut) {
         if (!tt_mem_writable(pcbSizeOut, sizeof(DWORD))) return UX_E_POINTER;
         *pcbSizeOut = 0;

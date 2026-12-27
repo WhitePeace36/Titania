@@ -1329,8 +1329,13 @@ int main(void)
         if (hdmo) {
             typedef HRESULT (WINAPI *fn_Reg)(LPCWSTR, REFCLSID, REFGUID, DWORD, DWORD, const void *, DWORD, const void *);
             fn_Reg pReg = (fn_Reg)GetProcAddress(hdmo, "DMORegister");
-            if (pReg) CHECK(pReg(NULL, &kIID_ISampleGrabber, &kIID_ISampleGrabber, 0, 0, NULL, 0, NULL) == E_INVALIDARG,
-                            "DMORegister(NULL) -> E_INVALIDARG (S140-OPEN-7)");
+            if (pReg) {
+                static const GUID z_guid = { 0 };
+                CHECK(pReg(NULL, &kIID_ISampleGrabber, &z_guid, 0, 0, NULL, 0, NULL) == E_INVALIDARG,
+                      "DMORegister(NULL, valid, GUID_NULL) -> E_INVALIDARG (S140-RP-08)");
+                CHECK(pReg(NULL, &kIID_ISampleGrabber, &kIID_ISampleGrabber, 0, 0, NULL, 0, NULL) == E_FAIL,
+                      "DMORegister(NULL, valid, valid) -> E_FAIL (S147-RP-23)");
+            }
             FreeLibrary(hdmo);
         }
     }

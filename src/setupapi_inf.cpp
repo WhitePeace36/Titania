@@ -9623,15 +9623,15 @@ static WINAPI BOOL tt_SetupDiLoadDeviceIcon(void *devinfo, void *devdata, UINT c
     (void)flags;
     if (!icon_out || !tt_mem_writable(icon_out, sizeof(HICON))) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     *icon_out = nullptr;
-    if (!devinfo || devinfo == (void *)(intptr_t)-1 || !devdata || !tt_mem_readable(devdata, 28)) {
-        set_error(ERR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    DWORD cb = 0;
-    memcpy(&cb, devdata, sizeof cb);
-    if (cb < 28) { set_error(ERR_INVALID_USER_BUFFER); return FALSE; }
+    /* Win11 26100 (S147-RP-09): invalid/NULL devinfo or NULL devdata falls back to the default class icon. */
     GUID cls = {};
-    memcpy(&cls, (const BYTE *)devdata + 4, sizeof cls);
+    if (devinfo && devinfo != (void *)(intptr_t)-1 && devdata) {
+        if (!tt_mem_readable(devdata, 28)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+        DWORD cb = 0;
+        memcpy(&cb, devdata, sizeof cb);
+        if (cb < 28) { set_error(ERR_INVALID_USER_BUFFER); return FALSE; }
+        memcpy(&cls, (const BYTE *)devdata + 4, sizeof cls);
+    }
     auto load_cls = (BOOL (WINAPI *)(const GUID *, HANDLE *, INT *))tt_builtin_lookup("setupapi", "SetupDiLoadClassIcon");
     if (!load_cls) { set_error(ERROR_NOT_SUPPORTED); return FALSE; }
     HANDLE hico = nullptr;
@@ -9913,11 +9913,11 @@ static WINAPI BOOL tt_pSetupDoLastKnownGoodBackup(const WCHAR *path, DWORD flags
     if (!s_lkg_checked.exchange(true, std::memory_order_acq_rel)) set_error(1150u /* ERROR_OLD_WIN_VERSION */);
     return FALSE;
 }
-static bool find_driver_ver_ctx(void *hinf, const WCHAR *sec, INFCONTEXT &ctx)
+static bool find_driver_ver_ctx(void *hinf, const WCHAR *sec, INFCONTEXT &ctx, bool zero_bad_handle_err = false)
 {
     auto hsp = inf_of(hinf);
     Inf *h = hsp.get();
-    if (!h) { set_error(ERR_INVALID_HANDLE); return false; }
+    if (!h) { set_error(zero_bad_handle_err ? 0u : ERR_INVALID_HANDLE); return false; }
     ustr s;
     if (!probe_opt_wstr(sec, s)) { set_error(ERR_INVALID_PARAMETER); return false; }
     ustr key = u"DriverVer";
@@ -9946,7 +9946,8 @@ static WINAPI BOOL tt_pSetupGetDriverDate(void *hinf, const WCHAR *sec, void *ft
     if (!ft_out || !tt_mem_writable(ft_out, 8)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     memset(ft_out, 0, 8);
     INFCONTEXT ctx = {};
-    if (!find_driver_ver_ctx(hinf, sec, ctx)) return FALSE;
+    /* Win11 26100 (S147-RP-09): invalid HINF clears LastError to 0. */
+    if (!find_driver_ver_ctx(hinf, sec, ctx, true)) return FALSE;
     std::string s8 = u8(ini_trim(inf_field(&ctx, 1)));
     const char *p = s8.c_str();
     unsigned m = 0, d = 0, y = 0;

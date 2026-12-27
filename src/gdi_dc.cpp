@@ -871,6 +871,7 @@ static WINAPI COLORREF tt_SetDCPenColor(HDC h, COLORREF v)
 static WINAPI int tt_GetTextCharacterExtra(HDC h) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); return dc ? dc->s.charextra : (int)0x80000000; }
 static WINAPI int tt_SetTextCharacterExtra(HDC h, int v)
 {
+    if (v == (int)0x80000000) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (int)0x80000000; }
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (int)0x80000000; }
     int o = dc->s.charextra; dc->s.charextra = v; return o;

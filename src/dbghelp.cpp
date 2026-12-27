@@ -9886,7 +9886,8 @@ static WINAPI BOOL tt_SymGetDiaSession(HANDLE process, DWORD64 base, void **sess
         sym_process *p = find_proc(process);
         if (!p) return FALSE;
         module_info *m = module_at(p, base);
-        if (!m) { tt_set_last_error(ERROR_MOD_NOT_FOUND_); return FALSE; }
+        /* Win11 26100 (S147-RP-11): unmapped module base sets E_INVALIDARG (0x80070057). */
+        if (!m) { tt_set_last_error(0x80070057u /* E_INVALIDARG */); return FALSE; }
         if (!m->dia_session && !m->dia_session_box) { tt_set_last_error(1168u /* ERROR_NOT_FOUND */); return FALSE; }
         pin = m->dia_session_box;
         s = pin ? static_cast<void *>(pin.get()) : m->dia_session;

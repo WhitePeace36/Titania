@@ -5551,10 +5551,11 @@ static WINAPI BOOL tt_GetPrintExecutionData(void *data)
 
 static WINAPI LONG tt_GetPrintOutputInfo(HWND hwnd, LPCWSTR prn, HANDLE *ph_file, LPWSTR *ppsz_out)
 {
-    (void)hwnd; (void)prn;
+    (void)hwnd;
     NTSTATUS st = 0;
     if (ph_file && tt_probe_write_range(ph_file, sizeof(HANDLE), &st)) *ph_file = nullptr;
     if (ppsz_out && tt_probe_write_range(ppsz_out, sizeof(LPWSTR), &st)) *ppsz_out = nullptr;
+    if (!non_empty_wstr(prn) || !ph_file || !ppsz_out) return (LONG)0x80070057; /* E_INVALIDARG */
     return (LONG)0x80004001; /* E_NOTIMPL */
 }
 

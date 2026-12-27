@@ -528,14 +528,41 @@ static WINAPI int tt_NamedEscape(HDC hdc, LPCWSTR pDriver, int iEscape, int cjIn
     return 0;
 }
 
+extern "C" bool tt_mf_has_mapper_flags(void);
+
 static WINAPI BOOL tt_GetAspectRatioFilterEx(HDC hdc, SIZE *lpsize)
 {
-    if (!valid_dc(hdc) || !lpsize || !tt_mem_writable(lpsize, sizeof(SIZE))) {
+    if (!hdc || !lpsize || !tt_mem_writable(lpsize, sizeof(SIZE))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    lpsize->cx = 1;
-    lpsize->cy = 1;
+    typedef DWORD (WINAPI *smf_t)(HDC, DWORD);
+    static void *smf_slot_;
+    auto pSmf = g_fn<smf_t>(&smf_slot_, "gdi32", "SetMapperFlags");
+    DWORD flags = 0;
+    {
+        gdi_guard g;
+        gdi_dc *dc = gdi_get_dc(hdc);
+        if (!dc) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        if (tt_mf_has_mapper_flags() && pSmf) {
+            /* Read per-DC mapper_flags atomically under recursive gdi_lock via canonical HDC without recording a metafile entry. */
+            HDC canon = (HDC)dc->handle;
+            gdi_mf *saved_mf = dc->mf;
+            dc->mf = nullptr;
+            DWORD old = pSmf(canon, 0);
+            if (old != (DWORD)-1) {
+                flags = old;
+                if (old != 0) pSmf(canon, old);
+                else tt_mf_dc_erase(canon);
+            }
+            dc->mf = saved_mf;
+        }
+    }
+    lpsize->cx = (flags & 1u /* ASPECT_FILTERING */) ? 1 : 0;
+    lpsize->cy = (flags & 1u /* ASPECT_FILTERING */) ? 1 : 0;
     return TRUE;
 }
 

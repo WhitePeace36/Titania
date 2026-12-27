@@ -2209,8 +2209,11 @@ static void test_msdmo(void)
     fn_unreg(&dmo_b, &guid_null);
     fn_unreg(&dmo_c, &guid_null);
 
-    /* Validation and absent-DMO behavior (Win11 26100 S140-RP-08: DMORegister(NULL, ...) -> E_INVALIDARG) */
-    CHECK_HR(fn_reg(NULL, &dmo_a, &cat1, 0, 0, NULL, 0, NULL), E_INVALIDARG);
+    /* Validation and absent-DMO behavior (Win11 26100 S140-RP-08 & S147-RP-23):
+     * GUID_NULL checked before szName -> E_INVALIDARG; NULL szName with valid GUIDs -> E_FAIL;
+     * DMOUnregister on absent category key -> S_OK (existing category without DMO -> S_FALSE). */
+    CHECK_HR(fn_reg(NULL, &dmo_a, &cat1, 0, 0, NULL, 0, NULL), E_FAIL);
+    CHECK_HR(fn_reg(NULL, &dmo_a, &guid_null, 0, 0, NULL, 0, NULL), E_INVALIDARG);
     CHECK_HR(fn_reg(L"bad", NULL, &cat1, 0, 0, NULL, 0, NULL), E_POINTER);
     CHECK_HR(fn_reg(L"bad", &dmo_a, NULL, 0, 0, NULL, 0, NULL), E_POINTER);
     CHECK_HR(fn_reg(L"bad", &dmo_a, &guid_null, 0, 0, NULL, 0, NULL), E_INVALIDARG);
@@ -2220,7 +2223,7 @@ static void test_msdmo(void)
 
     CHECK_HR(fn_unreg(NULL, &cat1), E_POINTER);
     CHECK_HR(fn_unreg(&dmo_a, NULL), E_POINTER);
-    CHECK_HR(fn_unreg(&dmo_a, &cat1), S_FALSE);
+    CHECK_HR(fn_unreg(&dmo_a, &cat1), S_OK);
     CHECK_HR(fn_unreg(&dmo_a, &guid_null), S_FALSE);
 
     WCHAR namebuf[80];

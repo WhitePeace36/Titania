@@ -5269,7 +5269,7 @@ static WINAPI HRESULT tt_MFCreateStagingSurfaceWrapper(void *a1, void *a2, void 
     (void)a2;
     if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
     *out = nullptr;
-    if (!a1) return E_INVALIDARG;
+    if (!a1) return E_POINTER;
     auto *unk = static_cast<tt::IUnknown *>(a1);
     if (!tt_probe_com_iface(unk, 3, true)) return E_INVALIDARG;
     tt_mfx_iface::ID3D11Texture2D_mfx *tex = nullptr;
