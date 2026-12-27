@@ -17631,3 +17631,5 @@ src/d3dkmt.cpp                       ^test_s132_s133_close_1440\b
 src/directml.cpp                     ^test_s132_s133_close_1440\b
 src/xps.cpp                          ^test_s132_s133_close_1440\b
 tests/test_s132_s133_close_1440.c    ^test_s132_s133_close_1440\b
+src/wininet.cpp                      ^test_sib_wininet_w2_1440\b
+tests/test_sib_wininet_w2_1440.c     ^test_sib_wininet_w2_1440\b
