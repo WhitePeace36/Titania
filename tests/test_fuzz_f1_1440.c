@@ -510,8 +510,9 @@ static void test_rtl_replace_sysdir(void)
 
     /* Bad inputs & PAGE_READONLY no-op safety */
     CHECK(fn(NULL, 0x014Cu, 0x8664u, 0) == (NTSTATUS)0xC000000Du, "NULL path -> INVALID_PARAMETER");
+    /* Win11 26100 (p8s1 step 47): short/malformed UNICODE_STRING {3, 2, NULL} is a no-op returning STATUS_SUCCESS (0). */
     F1_UNICODE_STRING bad = { 3, 2, NULL };
-    CHECK(fn(&bad, 0x014Cu, 0x8664u, 0) == (NTSTATUS)0xC000000Du, "odd/bad UNICODE_STRING -> INVALID_PARAMETER");
+    CHECK(fn(&bad, 0x014Cu, 0x8664u, 0) == 0, "short/malformed UNICODE_STRING -> STATUS_SUCCESS");
 
     WCHAR *ro = (WCHAR *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     if (ro) {

@@ -18488,3 +18488,9 @@ src/wic_meta.cpp                     ^test_fuzz_f7_1440\b
 src/wic_formats.cpp                  ^test_fuzz_f7_1440\b
 src/wic_codecs.cpp                   ^test_fuzz_f7_1440\b
 tests/test_fuzz_f7_1440.c            ^test_fuzz_f7_1440\b
+# test_fuzz_f4_1440: Pass-1 Win11 26100 Wave F4 + F5 tail (httpapi, ws2_32_ws1, opengl, ntdll_nls_ext)
+src/httpapi.cpp                      ^test_fuzz_f4_1440\b
+src/ws2_32_ws1.cpp                   ^test_fuzz_f4_1440\b
+src/opengl.cpp                       ^test_fuzz_f4_1440\b
+src/ntdll_nls_ext.cpp                ^test_fuzz_f4_1440\b
+tests/test_fuzz_f4_1440.c            ^test_fuzz_f4_1440\b

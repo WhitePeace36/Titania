@@ -733,12 +733,12 @@ static void test_ws2_ws1(void)
         DWORD ret = 0;
         int r = WSANSPIoctl(lh, 0x88000019u /* SIO_NSP_NOTIFY_CHANGE */, NULL, 0, NULL, 0, &ret, &comp);
         CHECK(r == SOCKET_ERROR && WSAGetLastError() == WSA_IO_PENDING, "WSANSPIoctl(PORT) r=%d err=%d", r, WSAGetLastError());
-        /* Closing lookup handle must cancel and post completion to IOCP */
+        /* Win11 26100 (p8s6 step 13): WSALookupServiceEnd cancels silently without posting to IOCP. */
         CHECK(WSALookupServiceEnd(lh) == 0, "NLA end (PORT)");
         DWORD bytes = 0; ULONG_PTR key = 0; LPOVERLAPPED pov = NULL;
-        BOOL gq = GetQueuedCompletionStatus(iocp, &bytes, &key, &pov, 1000);
-        CHECK(!gq && GetLastError() == ERROR_OPERATION_ABORTED && key == 0x55AAu && pov == &ov,
-              "WSANSPIoctl(PORT) cancel delivered gq=%d err=%lu key=%Ix", gq, (unsigned long)GetLastError(), (size_t)key);
+        BOOL gq = GetQueuedCompletionStatus(iocp, &bytes, &key, &pov, 50);
+        CHECK(!gq && GetLastError() == WAIT_TIMEOUT && key == 0 && pov == NULL,
+              "WSANSPIoctl(PORT) cancel silent gq=%d err=%lu key=%Ix", gq, (unsigned long)GetLastError(), (size_t)key);
         CloseHandle(iocp);
     }
 
@@ -753,12 +753,14 @@ static void test_ws2_ws1(void)
         comp.Parameters.Apc.lpfnCompletionProc = nsp_apc_cb;
         DWORD ret = 0;
         g_nsp_apc_called = 0;
+        g_nsp_apc_err = 0;
         int r = WSANSPIoctl(lh, 0x88000019u, NULL, 0, NULL, 0, &ret, &comp);
         CHECK(r == SOCKET_ERROR && WSAGetLastError() == WSA_IO_PENDING, "WSANSPIoctl(APC) r=%d err=%d", r, WSAGetLastError());
+        /* Win11 26100 (p8s6 step 14): WSALookupServiceEnd cancels silently without queueing an APC. */
         CHECK(WSALookupServiceEnd(lh) == 0, "NLA end (APC)");
         SleepEx(50, TRUE);
-        CHECK(g_nsp_apc_called == 1 && g_nsp_apc_err == WSA_OPERATION_ABORTED,
-              "WSANSPIoctl(APC) cancel delivered called=%ld err=%lu", (long)g_nsp_apc_called, (unsigned long)g_nsp_apc_err);
+        CHECK(g_nsp_apc_called == 0 && g_nsp_apc_err == 0,
+              "WSANSPIoctl(APC) cancel silent called=%ld err=%lu", (long)g_nsp_apc_called, (unsigned long)g_nsp_apc_err);
     }
 
     /* HWND completion */
@@ -808,49 +810,77 @@ static void test_ws2_ws1(void)
     CHECK(msw != NULL, "LoadLibrary(mswsock.dll)");
     if (!msw) return;
 
+    typedef struct { USHORT Length, MaximumLength; WCHAR *Buffer; } wsh_ustr_t;
+    typedef int (WINAPI *wsh_open_t)(int *, int *, int *, wsh_ustr_t *, void **, DWORD *);
+    typedef int (WINAPI *wsh_notify_t)(void *, SOCKET, HANDLE, HANDLE, DWORD);
     typedef int (WINAPI *wsh_get_t)(void *, SOCKET, HANDLE, HANDLE, int, int, char *, int *);
     typedef int (WINAPI *wsh_set_t)(void *, SOCKET, HANDLE, HANDLE, int, int, char *, int);
     typedef int (WINAPI *wsh_ioc_t)(void *, SOCKET, HANDLE, HANDLE, DWORD, void *, DWORD, void *, DWORD, DWORD *, WSAOVERLAPPED *, void *, int *);
     typedef int (WINAPI *wsh_jl_t)(void *, SOCKET, HANDLE, HANDLE, void *, SOCKET, void *, DWORD, void *, void *, void *, void *, DWORD);
 
-    wsh_get_t pGet4 = (wsh_get_t)(void *)GetProcAddress(msw, "Tcpip4_WSHGetSocketInformation");
-    wsh_set_t pSet4 = (wsh_set_t)(void *)GetProcAddress(msw, "Tcpip4_WSHSetSocketInformation");
-    wsh_ioc_t pIoc4 = (wsh_ioc_t)(void *)GetProcAddress(msw, "Tcpip4_WSHIoctl");
-    wsh_jl_t  pJl4  = (wsh_jl_t)(void *)GetProcAddress(msw, "Tcpip4_WSHJoinLeaf");
-    wsh_get_t pGet6 = (wsh_get_t)(void *)GetProcAddress(msw, "Tcpip6_WSHGetSocketInformation");
-    wsh_set_t pSet6 = (wsh_set_t)(void *)GetProcAddress(msw, "Tcpip6_WSHSetSocketInformation");
-    wsh_ioc_t pIoc6 = (wsh_ioc_t)(void *)GetProcAddress(msw, "Tcpip6_WSHIoctl");
-    wsh_jl_t  pJl6  = (wsh_jl_t)(void *)GetProcAddress(msw, "Tcpip6_WSHJoinLeaf");
+    wsh_open_t   pOpen4 = (wsh_open_t)(void *)GetProcAddress(msw, "Tcpip4_WSHOpenSocket");
+    wsh_notify_t pNot4  = (wsh_notify_t)(void *)GetProcAddress(msw, "Tcpip4_WSHNotify");
+    wsh_get_t    pGet4  = (wsh_get_t)(void *)GetProcAddress(msw, "Tcpip4_WSHGetSocketInformation");
+    wsh_set_t    pSet4  = (wsh_set_t)(void *)GetProcAddress(msw, "Tcpip4_WSHSetSocketInformation");
+    wsh_ioc_t    pIoc4  = (wsh_ioc_t)(void *)GetProcAddress(msw, "Tcpip4_WSHIoctl");
+    wsh_jl_t     pJl4   = (wsh_jl_t)(void *)GetProcAddress(msw, "Tcpip4_WSHJoinLeaf");
+    wsh_open_t   pOpen6 = (wsh_open_t)(void *)GetProcAddress(msw, "Tcpip6_WSHOpenSocket");
+    wsh_notify_t pNot6  = (wsh_notify_t)(void *)GetProcAddress(msw, "Tcpip6_WSHNotify");
+    wsh_get_t    pGet6  = (wsh_get_t)(void *)GetProcAddress(msw, "Tcpip6_WSHGetSocketInformation");
+    wsh_set_t    pSet6  = (wsh_set_t)(void *)GetProcAddress(msw, "Tcpip6_WSHSetSocketInformation");
+    wsh_ioc_t    pIoc6  = (wsh_ioc_t)(void *)GetProcAddress(msw, "Tcpip6_WSHIoctl");
+    wsh_jl_t     pJl6   = (wsh_jl_t)(void *)GetProcAddress(msw, "Tcpip6_WSHJoinLeaf");
 
     SOCKET s4 = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    int af4 = AF_INET, ty4 = SOCK_DGRAM, pr4 = IPPROTO_UDP;
+    wsh_ustr_t dev4 = { 0 }; void *ctx4 = NULL; DWORD ev4 = 0;
+    CHECK(pOpen4 && pOpen4(&af4, &ty4, &pr4, &dev4, &ctx4, &ev4) == 0 && ctx4 != NULL, "Tcpip4_WSHOpenSocket");
     int on = 1, got = 0, glen = sizeof got;
-    CHECK(pSet4(NULL, s4, NULL, NULL, SOL_SOCKET, SO_REUSEADDR, (char *)&on, sizeof on) == 0, "Tcpip4_WSHSetSocketInformation");
-    CHECK(pGet4(NULL, s4, NULL, NULL, SOL_SOCKET, SO_REUSEADDR, (char *)&got, &glen) == 0 && got != 0, "Tcpip4_WSHGetSocketInformation");
+    /* Win11 26100 (p8s6 steps 16-18): NULL HelperDllSocketContext -> WSAEINVAL (10022). */
+    CHECK(pSet4(NULL, s4, NULL, NULL, SOL_SOCKET, SO_REUSEADDR, (char *)&on, sizeof on) == WSAEINVAL, "Tcpip4_WSHSetSocketInformation(NULL ctx)");
+    CHECK(pGet4(NULL, s4, NULL, NULL, SOL_SOCKET, SO_REUSEADDR, (char *)&got, &glen) == WSAEINVAL, "Tcpip4_WSHGetSocketInformation(NULL ctx)");
     u_long avail = 0xDEADBEEFu; DWORD retb = 0; int comp = 0;
-    CHECK(pIoc4(NULL, s4, NULL, NULL, FIONREAD, NULL, 0, &avail, sizeof avail, &retb, NULL, NULL, &comp) == 0 && avail == 0 && comp == 1,
-          "Tcpip4_WSHIoctl(FIONREAD)");
+    CHECK(pIoc4(NULL, s4, NULL, NULL, FIONREAD, NULL, 0, &avail, sizeof avail, &retb, NULL, NULL, &comp) == WSAEINVAL && comp == 0,
+          "Tcpip4_WSHIoctl(NULL ctx)");
     struct sockaddr_in mc4 = { 0 };
     mc4.sin_family = AF_INET;
     mc4.sin_addr.s_addr = inet_addr("239.255.1.1");
     mc4.sin_port = htons(5000);
-    CHECK(pJl4(NULL, s4, NULL, NULL, NULL, INVALID_SOCKET, &mc4, sizeof mc4, NULL, NULL, NULL, NULL, 1 /* JL_SENDER_ONLY */) == 0,
+    CHECK(pJl4(NULL, s4, NULL, NULL, NULL, INVALID_SOCKET, &mc4, sizeof mc4, NULL, NULL, NULL, NULL, 1 /* JL_SENDER_ONLY */) == WSAEINVAL,
+          "Tcpip4_WSHJoinLeaf(NULL ctx)");
+    CHECK(pSet4(ctx4, s4, NULL, NULL, SOL_SOCKET, SO_REUSEADDR, (char *)&on, sizeof on) == 0, "Tcpip4_WSHSetSocketInformation");
+    CHECK(pGet4(ctx4, s4, NULL, NULL, SOL_SOCKET, SO_REUSEADDR, (char *)&got, &glen) == 0 && got != 0, "Tcpip4_WSHGetSocketInformation");
+    avail = 0xDEADBEEFu; retb = 0; comp = 0;
+    CHECK(pIoc4(ctx4, s4, NULL, NULL, FIONREAD, NULL, 0, &avail, sizeof avail, &retb, NULL, NULL, &comp) == 0 && avail == 0 && comp == 1,
+          "Tcpip4_WSHIoctl(FIONREAD)");
+    CHECK(pJl4(ctx4, s4, NULL, NULL, NULL, INVALID_SOCKET, &mc4, sizeof mc4, NULL, NULL, NULL, NULL, 1 /* JL_SENDER_ONLY */) == 0,
           "Tcpip4_WSHJoinLeaf(multicast)");
+    if (pNot4 && ctx4) CHECK(pNot4(ctx4, s4, NULL, NULL, 0x80u /* WSH_NOTIFY_CLOSE */) == 0, "Tcpip4_WSHNotify(CLOSE)");
     closesocket(s4);
 
     SOCKET s6 = socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP);
     if (s6 != INVALID_SOCKET) {
+        int af6 = AF_INET6, ty6 = SOCK_DGRAM, pr6 = IPPROTO_UDP;
+        wsh_ustr_t dev6 = { 0 }; void *ctx6 = NULL; DWORD ev6 = 0;
+        CHECK(pOpen6 && pOpen6(&af6, &ty6, &pr6, &dev6, &ctx6, &ev6) == 0 && ctx6 != NULL, "Tcpip6_WSHOpenSocket");
         on = 1; got = 0; glen = sizeof got;
-        CHECK(pSet6(NULL, s6, NULL, NULL, SOL_SOCKET, SO_REUSEADDR, (char *)&on, sizeof on) == 0, "Tcpip6_WSHSetSocketInformation");
-        CHECK(pGet6(NULL, s6, NULL, NULL, SOL_SOCKET, SO_REUSEADDR, (char *)&got, &glen) == 0 && got != 0, "Tcpip6_WSHGetSocketInformation");
+        CHECK(pSet6(NULL, s6, NULL, NULL, SOL_SOCKET, SO_REUSEADDR, (char *)&on, sizeof on) == WSAEINVAL, "Tcpip6_WSHSetSocketInformation(NULL ctx)");
+        CHECK(pGet6(NULL, s6, NULL, NULL, SOL_SOCKET, SO_REUSEADDR, (char *)&got, &glen) == WSAEINVAL, "Tcpip6_WSHGetSocketInformation(NULL ctx)");
         avail = 0xDEADBEEFu; retb = 0; comp = 0;
-        CHECK(pIoc6(NULL, s6, NULL, NULL, FIONREAD, NULL, 0, &avail, sizeof avail, &retb, NULL, NULL, &comp) == 0 && avail == 0 && comp == 1,
+        CHECK(pIoc6(NULL, s6, NULL, NULL, FIONREAD, NULL, 0, &avail, sizeof avail, &retb, NULL, NULL, &comp) == WSAEINVAL && comp == 0,
+              "Tcpip6_WSHIoctl(NULL ctx)");
+        CHECK(pSet6(ctx6, s6, NULL, NULL, SOL_SOCKET, SO_REUSEADDR, (char *)&on, sizeof on) == 0, "Tcpip6_WSHSetSocketInformation");
+        CHECK(pGet6(ctx6, s6, NULL, NULL, SOL_SOCKET, SO_REUSEADDR, (char *)&got, &glen) == 0 && got != 0, "Tcpip6_WSHGetSocketInformation");
+        avail = 0xDEADBEEFu; retb = 0; comp = 0;
+        CHECK(pIoc6(ctx6, s6, NULL, NULL, FIONREAD, NULL, 0, &avail, sizeof avail, &retb, NULL, NULL, &comp) == 0 && avail == 0 && comp == 1,
               "Tcpip6_WSHIoctl(FIONREAD)");
         struct sockaddr_in6 mc6 = { 0 };
         mc6.sin6_family = AF_INET6;
         mc6.sin6_addr.s6_addr[0] = 0xFF; mc6.sin6_addr.s6_addr[1] = 0x02; mc6.sin6_addr.s6_addr[15] = 0x01;
         mc6.sin6_port = htons(5000);
-        CHECK(pJl6(NULL, s6, NULL, NULL, NULL, INVALID_SOCKET, &mc6, sizeof mc6, NULL, NULL, NULL, NULL, 1 /* JL_SENDER_ONLY */) == 0,
+        CHECK(pJl6(ctx6, s6, NULL, NULL, NULL, INVALID_SOCKET, &mc6, sizeof mc6, NULL, NULL, NULL, NULL, 1 /* JL_SENDER_ONLY */) == 0,
               "Tcpip6_WSHJoinLeaf(multicast)");
+        if (pNot6 && ctx6) CHECK(pNot6(ctx6, s6, NULL, NULL, 0x80u /* WSH_NOTIFY_CLOSE */) == 0, "Tcpip6_WSHNotify(CLOSE)");
         closesocket(s6);
     }
 }

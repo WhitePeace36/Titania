@@ -1579,12 +1579,6 @@ static WINAPI NTSTATUS tt_RtlReplaceSystemDirectoryInPath(UNICODE_STRING *path, 
     if (!path) return ST_INVALID_PARAMETER;
     UNICODE_STRING u{};
     if (!tt_probe_read_val(path, &u, &pst)) return pst;
-    if (!tt_probe_write_range(path, sizeof u, &pst)) return pst;
-    if ((u.Length & 1u) || (u.MaximumLength & 1u) || u.Length > u.MaximumLength)
-        return ST_INVALID_PARAMETER;
-    if (!u.Length) return ST_SUCCESS;
-    if (!u.Buffer) return ST_INVALID_PARAMETER;
-    if (!tt_probe_read_range(u.Buffer, u.Length, &pst)) return pst;
 
     /* Win11 26100 RtlReplaceSystemDirectoryInPath(Destination, Machine, TargetMachine, IncludePathSeparator):
      * Machine selects the source directory to match; TargetMachine selects the replacement directory. */
@@ -1606,12 +1600,28 @@ static WINAPI NTSTATUS tt_RtlReplaceSystemDirectoryInPath(UNICODE_STRING *path, 
     const WCHAR *rep = machine_dir(target_machine);
     if (!src_dir || !rep || src_dir == rep) return ST_SUCCESS;
 
+    auto is_sep = [](WCHAR c) { return c == u'\\' || c == u'/'; };
+    const WCHAR *sroot = tt_RtlGetNtSystemRoot();
+    size_t sr_len = 0;
+    while (sroot[sr_len] && sr_len < 260) sr_len++;
+    while (sr_len > 0 && is_sep(sroot[sr_len - 1])) sr_len--;
+
+    constexpr size_t old_len = 8, rep_len = 8;
+    bool req_sep = (include_sep & 0xFFu) != 0;
+    size_t min_chars = 12u + old_len + (req_sep ? 1u : 0u);
+    if (sr_len > 0 && sr_len + 1u + old_len + (req_sep ? 1u : 0u) < min_chars)
+        min_chars = sr_len + 1u + old_len + (req_sep ? 1u : 0u);
+
+    /* Win11 26100 returns STATUS_SUCCESS without touching Buffer when Length cannot hold a system-dir prefix. */
+    if ((size_t)u.Length < min_chars * sizeof(WCHAR)) return ST_SUCCESS;
+    if (!u.Buffer) return ST_INVALID_PARAMETER;
+
     size_t n = u.Length / 2u;
+    if (!tt_probe_read_range(u.Buffer, n * sizeof(WCHAR), &pst)) return pst;
     NlsScratch<WCHAR, 260> cur;
     if (!cur.alloc(n)) return ST_NO_MEMORY;
-    memcpy(cur.ptr, u.Buffer, u.Length);
+    memcpy(cur.ptr, u.Buffer, n * sizeof(WCHAR));
 
-    auto is_sep = [](WCHAR c) { return c == u'\\' || c == u'/'; };
     auto ieq_at = [&](size_t pos, const WCHAR *lit, size_t len) -> bool {
         if (pos + len > n) return false;
         for (size_t i = 0; i < len; i++) {
@@ -1624,11 +1634,6 @@ static WINAPI NTSTATUS tt_RtlReplaceSystemDirectoryInPath(UNICODE_STRING *path, 
 
     /* Match prefix before the system subdirectory:
      *   \??\<SystemRoot>\   or \\?\<SystemRoot>\  or <SystemRoot>\  or \SystemRoot\ */
-    const WCHAR *sroot = tt_RtlGetNtSystemRoot();
-    size_t sr_len = 0;
-    while (sroot[sr_len] && sr_len < 260) sr_len++;
-    while (sr_len > 0 && is_sep(sroot[sr_len - 1])) sr_len--;
-
     size_t dir_pos = (size_t)-1;
     static const WCHAR kNtPref[] = { '\\','?','?','\\',0 };
     static const WCHAR kDosPref[] = { '\\','\\','?','\\',0 };
@@ -1644,9 +1649,7 @@ static WINAPI NTSTATUS tt_RtlReplaceSystemDirectoryInPath(UNICODE_STRING *path, 
     if (dir_pos == (size_t)-1) return ST_SUCCESS;
 
     /* Match only Machine's system directory component at component boundary */
-    constexpr size_t old_len = 8, rep_len = 8;
     if (!ieq_at(dir_pos, src_dir, old_len)) return ST_SUCCESS;
-    bool req_sep = (include_sep & 0xFFu) != 0;
     if (req_sep) {
         if (dir_pos + old_len >= n || !is_sep(cur.ptr[dir_pos + old_len])) return ST_SUCCESS;
     } else {
@@ -1658,6 +1661,7 @@ static WINAPI NTSTATUS tt_RtlReplaceSystemDirectoryInPath(UNICODE_STRING *path, 
     if (new_chars > 0x7FFFu) return ST_BUFFER_TOO_SMALL;
     USHORT new_bytes = (USHORT)(new_chars * 2u);
     if (new_bytes > u.MaximumLength) return ST_BUFFER_TOO_SMALL;
+    if (!tt_probe_write_range(path, sizeof u, &pst)) return pst;
     if (!tt_probe_write_range(u.Buffer, new_bytes, &pst)) return pst;
 
     if (rep_len != old_len && tail_len)

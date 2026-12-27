@@ -4334,7 +4334,7 @@ static ULONG set_or_update_service_config(HANDLE h, ULONG id, void *info, ULONG 
         pthread_mutex_unlock(&g_mu);
         return NO_ERROR;
     }
-    if (id != HttpServiceConfigUrlAclInfo) return ERR_NOT_SUPPORTED;
+    if (id != HttpServiceConfigUrlAclInfo) return ERR_INVALID_PARAMETER;
     if (!info || len < sizeof(URLACL_SET)) return ERR_INVALID_PARAMETER;
     if (!tt_mem_readable(info, sizeof(URLACL_SET))) return ERR_NOACCESS;
     URLACL_SET s;
@@ -4418,7 +4418,7 @@ static WINAPI ULONG tt_HttpDeleteServiceConfiguration(HANDLE h, ULONG id, void *
         pthread_mutex_unlock(&g_mu);
         return ssl_reg_delete_binding(ep);
     }
-    if (id != HttpServiceConfigUrlAclInfo) return ERR_NOT_SUPPORTED;
+    if (id != HttpServiceConfigUrlAclInfo) return ERR_INVALID_PARAMETER;
     if (!info || len < sizeof(URLACL_SET)) return ERR_INVALID_PARAMETER;
     if (!tt_mem_readable(info, sizeof(URLACL_SET))) return ERR_NOACCESS;
     URLACL_SET s;
@@ -4493,7 +4493,7 @@ static WINAPI ULONG tt_HttpQueryServiceConfiguration(HANDLE h, ULONG id, void *i
         }
         return ERR_INVALID_PARAMETER;
     }
-    if (id != HttpServiceConfigUrlAclInfo) return ERR_NOT_SUPPORTED;
+    if (id != HttpServiceConfigUrlAclInfo) return ERR_INVALID_PARAMETER;
     if (inlen < sizeof(URLACL_QUERY)) return ERR_INVALID_PARAMETER;
     if (!tt_mem_readable(in, sizeof(URLACL_QUERY))) return ERR_NOACCESS;
     URLACL_QUERY q;
@@ -6595,7 +6595,7 @@ static WINAPI ULONG tt_HttpFindUrlGroupId(const WCHAR *url, HANDLE queue, uint64
     if (!out_group_id) return ERR_INVALID_PARAMETER;
     if (!tt_mem_writable(out_group_id, sizeof *out_group_id)) return ERR_NOACCESS;
     *out_group_id = 0;
-    if (!url) return ERR_INVALID_PARAMETER;
+    if (!url || !queue) return ERR_INVALID_PARAMETER;
     ParsedUrl parsed;
     ULONG pe = parse_url_prefix(url, parsed, true);
     if (pe == ERR_NOACCESS || pe == ERR_OUTOFMEMORY || pe == ERR_INVALID_PARAMETER) return pe;

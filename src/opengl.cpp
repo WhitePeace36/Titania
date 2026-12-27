@@ -4899,9 +4899,13 @@ static BOOL use_font_outlines(HDC dc, DWORD first, DWORD count, DWORD base, floa
         tt_set_last_error(ERROR_INVALID_OPERATION_);
         return FALSE;
     }
+    /* Win11 26100 opengl32 sets ERROR_NOT_ENOUGH_MEMORY (8) on invalid format or negative extrusion. */
     if ((format != 0 /* WGL_FONT_LINES */ && format != 1 /* WGL_FONT_POLYGONS */) ||
-        !std::isfinite(deviation) || deviation < 0.0f ||
         !std::isfinite(extrusion) || extrusion < 0.0f) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    if (!std::isfinite(deviation) || deviation < 0.0f) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }

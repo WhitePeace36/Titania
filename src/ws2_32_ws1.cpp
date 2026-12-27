@@ -1006,9 +1006,10 @@ void nsp_waiter_complete(nsp_waiter *w, DWORD status, DWORD wsa_err)
         tt_poke(&w->ov->InternalHigh, (ULONG_PTR)0);
         tt_poke<true>(&w->ov->Internal, (ULONG_PTR)status);
         tt_ov_wake_if_needed(w->ov);
-        if (w->port) tt_iocp_post(w->port.get(), w->key, w->ov, status, 0);
+        /* Win11 26100: WSALookupServiceEnd cancels silently without posting ERROR_OPERATION_ABORTED to IOCP. */
+        if (status == 0 && w->port) tt_iocp_post(w->port.get(), w->key, w->ov, status, 0);
     } else if (w->type == 4 /* NSP_NOTIFY_APC */) {
-        if (w->apc && w->issuer) {
+        if (status == 0 && w->apc && w->issuer) {
             tt_apc *a = tt_apc_hold(w->issuer, apc_tramp, apc_args{ w->apc, wsa_err, 0, w->ov });
             tt_poke(&w->ov->InternalHigh, (ULONG_PTR)0);
             tt_poke<true>(&w->ov->Internal, (ULONG_PTR)status);
@@ -2408,7 +2409,8 @@ template <bool V6>
 int wsh_notify(void *ctx, SOCKET s, HANDLE tdi_addr, HANDLE tdi_conn, DWORD ev)
 {
     (void)s; (void)tdi_addr; (void)tdi_conn;
-    if (ev == 0x80u /* WSH_NOTIFY_CLOSE */ && ctx) {
+    if (!ctx) return WSAEINVAL;
+    if (ev == 0x80u /* WSH_NOTIFY_CLOSE */) {
         WshOpenCtx *found = nullptr;
         pthread_mutex_lock(&g_wsh_ctx_mu);
         if (g_wsh_ctxs) {
@@ -2429,6 +2431,7 @@ template <bool V6>
 int wsh_get_sock_info(void *ctx, SOCKET s, HANDLE a, HANDLE cn, int lv, int opt, char *v, int *l)
 {
     (void)a; (void)cn;
+    if (!ctx) return WSAEINVAL;
     if (!l || !user_writable(l, sizeof *l)) return WSAEFAULT;
     int cap = 0;
     tt_read_once(cap, l);
@@ -2437,15 +2440,13 @@ int wsh_get_sock_info(void *ctx, SOCKET s, HANDLE a, HANDLE cn, int lv, int opt,
     if (lv == 0xFFFF /* SOL_SOCKET */ && opt == 0x700B /* SO_CONTEXT */) {
         if (cap < 12) { *l = 12; return WSAENOBUFS; }
         int triple[3] = { V6 ? WS_AF_INET6 : AF_INET, SOCK_STREAM, IPPROTO_TCP };
-        if (ctx) {
-            pthread_mutex_lock(&g_wsh_ctx_mu);
-            if (g_wsh_ctxs) {
-                for (WshOpenCtx *e : *g_wsh_ctxs) {
-                    if (e == ctx) { triple[0] = e->af; triple[1] = e->type; triple[2] = e->proto; break; }
-                }
+        pthread_mutex_lock(&g_wsh_ctx_mu);
+        if (g_wsh_ctxs) {
+            for (WshOpenCtx *e : *g_wsh_ctxs) {
+                if (e == ctx) { triple[0] = e->af; triple[1] = e->type; triple[2] = e->proto; break; }
             }
-            pthread_mutex_unlock(&g_wsh_ctx_mu);
         }
+        pthread_mutex_unlock(&g_wsh_ctx_mu);
         memcpy(v, triple, 12);
         *l = 12;
         return 0;
@@ -2464,20 +2465,19 @@ template <bool V6>
 int wsh_set_sock_info(void *ctx, SOCKET s, HANDLE a, HANDLE cn, int lv, int opt, char *v, int l)
 {
     (void)a; (void)cn;
+    if (!ctx) return WSAEINVAL;
     if (l < 0 || (l > 0 && (!v || !user_readable(v, (size_t)l)))) return WSAEFAULT;
     if (lv == 0xFFFF /* SOL_SOCKET */ && opt == 0x700B /* SO_CONTEXT */) {
         if (l < 12) return WSAEINVAL;
         int triple[3] = {};
         memcpy(triple, v, 12);
-        if (ctx) {
-            pthread_mutex_lock(&g_wsh_ctx_mu);
-            if (g_wsh_ctxs) {
-                for (WshOpenCtx *e : *g_wsh_ctxs) {
-                    if (e == ctx) { e->af = triple[0]; e->type = triple[1]; e->proto = triple[2]; break; }
-                }
+        pthread_mutex_lock(&g_wsh_ctx_mu);
+        if (g_wsh_ctxs) {
+            for (WshOpenCtx *e : *g_wsh_ctxs) {
+                if (e == ctx) { e->af = triple[0]; e->type = triple[1]; e->proto = triple[2]; break; }
             }
-            pthread_mutex_unlock(&g_wsh_ctx_mu);
         }
+        pthread_mutex_unlock(&g_wsh_ctx_mu);
         return 0;
     }
     typedef int (WINAPI *fn_t)(SOCKET, int, int, const char *, int);
@@ -2493,7 +2493,8 @@ int wsh_set_sock_info(void *ctx, SOCKET s, HANDLE a, HANDLE cn, int lv, int opt,
 template <bool V6>
 int wsh_ioctl(void *ctx, SOCKET s, HANDLE a, HANDLE cn, DWORD code, void *in, DWORD inl, void *out, DWORD outl, DWORD *ret, WSAOV *ov, void *cb, int *comp)
 {
-    (void)ctx; (void)a; (void)cn;
+    (void)a; (void)cn;
+    if (!ctx) return WSAEINVAL;
     if (comp && !user_writable(comp, sizeof *comp)) return WSAEFAULT;
     if (comp) *comp = 1;
     typedef int (WINAPI *fn_t)(SOCKET, DWORD, void *, DWORD, void *, DWORD, DWORD *, WSAOV *, void *);
@@ -2510,7 +2511,8 @@ int wsh_ioctl(void *ctx, SOCKET s, HANDLE a, HANDLE cn, DWORD code, void *in, DW
 template <bool V6>
 int wsh_join_leaf(void *ctx, SOCKET s, HANDLE a, HANDLE cn, void *lc, SOCKET ls, void *sa, DWORD sl, void *cd, void *ced, void *sq, void *gq, DWORD fl)
 {
-    (void)ctx; (void)a; (void)cn; (void)lc; (void)ls;
+    (void)a; (void)cn; (void)lc; (void)ls;
+    if (!ctx) return WSAEINVAL;
     DWORD need = V6 ? (DWORD)sizeof(struct sockaddr_in6) : (DWORD)sizeof(struct sockaddr_in);
     if (!sa || sl < need || !user_readable(sa, need)) return WSAEFAULT;
     uint16_t fam = 0;

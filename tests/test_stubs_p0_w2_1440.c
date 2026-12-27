@@ -566,11 +566,12 @@ static void test_opengl(void)
     memset(gmf, 0, sizeof(gmf));
     SetLastError(0);
     CHECK(!pOutW(NULL, 'A', 1, base, 0.0f, 0.0f, 1, gmf), "wglUseFontOutlinesW NULL dc");
+    /* Win11 26100 (p8s3 step 26): invalid format & negative extrusion set ERROR_NOT_ENOUGH_MEMORY (8). */
     SetLastError(0);
-    CHECK(!pOutW(hdc, 'A', 1, base, 0.0f, 0.0f, 99, gmf) && GetLastError() == ERROR_INVALID_PARAMETER,
+    CHECK(!pOutW(hdc, 'A', 1, base, 0.0f, 0.0f, 99, gmf) && GetLastError() == ERROR_NOT_ENOUGH_MEMORY,
           "wglUseFontOutlinesW bad format gle=%lu", (unsigned long)GetLastError());
     SetLastError(0);
-    CHECK(!pOutW(hdc, 'A', 1, base, 0.0f, -1.0f, 1, gmf) && GetLastError() == ERROR_INVALID_PARAMETER,
+    CHECK(!pOutW(hdc, 'A', 1, base, 0.0f, -1.0f, 1, gmf) && GetLastError() == ERROR_NOT_ENOUGH_MEMORY,
           "wglUseFontOutlinesW negative extrusion gle=%lu", (unsigned long)GetLastError());
     SetLastError(0);
     CHECK(!pOutW(hdc, 'A', 1, base, -0.5f, 0.0f, 1, gmf) && GetLastError() == ERROR_INVALID_PARAMETER,
