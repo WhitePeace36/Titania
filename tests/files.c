@@ -3851,7 +3851,7 @@ int main(int argc, char **argv) {
             /* Refuse drive root, bad syntax, pseudo-handle RootDirectory, bad/guard pointers */
             F_USTR root_u = { 14, 16, L"\\??\\C:\\" };
             F_OA root_oa = { sizeof root_oa, NULL, &root_u, 0x40, NULL, NULL };
-            RCHECK(pNtDel(&root_oa) == (LONG)0xC0000121);
+            RCHECK(pNtDel(&root_oa) == (LONG)0xC0000043);
             F_USTR badsyn_u = { 14, 16, L"foo.tmp" };
             F_OA badsyn_oa = { sizeof badsyn_oa, NULL, &badsyn_u, 0x40, NULL, NULL };
             RCHECK(pNtDel(&badsyn_oa) == (LONG)0xC000003B);

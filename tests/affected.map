@@ -16897,3 +16897,11 @@ src/misc.cpp                         ^test_s124_w6_ui_sys_1440\b
 src/winspool.cpp                     ^test_s124_w6_ui_sys_1440\b
 src/session.cpp                      ^test_s124_w6_ui_sys_1440\b
 tests/test_s124_w6_ui_sys_1440.c     ^test_s124_w6_ui_sys_1440\b
+# test_s123_w5_nt_file_1440: Sweep-123 Wave 5 (NFP-03/05/07/09/10/14/19/36/39/51/57/58)
+src/ntdll.cpp                        ^test_s123_w5_nt_file_1440\b
+src/ntdll_nls_ext.cpp                ^test_s123_w5_nt_file_1440\b
+src/file.cpp                         ^test_s123_w5_nt_file_1440\b
+src/process_thread.cpp               ^test_s123_w5_nt_file_1440\b
+src/file_lock.cpp                    ^test_s123_w5_nt_file_1440\b
+src/sync.cpp                         ^test_s123_w5_nt_file_1440\b
+tests/test_s123_w5_nt_file_1440.c    ^test_s123_w5_nt_file_1440\b

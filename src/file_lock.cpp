@@ -1341,7 +1341,7 @@ static void overlapped_done(OVERLAPPED *o)
 }
 static WINAPI BOOL tt_LockFileEx(HANDLE h, DWORD flags, DWORD reserved, DWORD nlo, DWORD nhi, OVERLAPPED *o)
 {
-    if (!o || reserved || (flags & ~3u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!o || reserved) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!tt_mem_writable(o, sizeof(*o))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     static void *s_ntlf;
     if (void *fn = tt_ntdll_hooked(&s_ntlf, "NtLockFile"))

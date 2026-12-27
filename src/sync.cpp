@@ -1465,13 +1465,12 @@ bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst,
 
     /* DUPLICATE_SAME_ATTRIBUTES: the source's inherit and protect-from-close flags (local or cross-process) */
     uint8_t flags = (opts & 4) ? src_flags : (inherit ? 1 : 0);
-    HANDLE created_nh = nullptr;
     if ((!dst && tpid == me) || !tpid) drop_o();
     else if (tpid == me) {
         HANDLE nh = nullptr;
         /* DUPLICATE_CLOSE_SOURCE in our own process: the copy takes the source's canonical value (Windows) */
         if (close_src && spid == me && src_hold && handle_replace(src, src_hold.get(), o, flags, want, pinned)) { close_src = false; nh = (HANDLE)((uintptr_t)src & ~(uintptr_t)3); }
-        if (!nh) { nh = handle_alloc_flags_access(o, flags, want, pinned); created_nh = nh; }
+        if (!nh) nh = handle_alloc_flags_access(o, flags, want, pinned);
         if (!nh) { tt_object_release(o); return fail(ERROR_NOT_ENOUGH_MEMORY); }
         memcpy(dst, &nh, sizeof nh);
     } else {   /* into another process: through a temporary handle of ours */
@@ -1502,21 +1501,10 @@ bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst,
         if (dst) { HANDLE out_h = (HANDLE)(uintptr_t)v; memcpy(dst, &out_h, sizeof out_h); }
     }
     if (close_src) {
-        NTSTATUS cst = src_hold ? tt_handle_close_if_nt(src, src_hold.get()) : tt_handle_close_nt(src);
-        if (cst == (NTSTATUS)0xC0000235) {
-            /* Win11 26100: DuplicateHandle(..., DUPLICATE_CLOSE_SOURCE) with a valid target handle on a
-             * HANDLE_FLAG_PROTECT_FROM_CLOSE source succeeds (returning the new duplicate while keeping src open);
-             * close-only (!tpid || !dst) still fails with STATUS_HANDLE_NOT_CLOSABLE. */
-            if (!tpid || !dst) {
-                if (created_nh) {
-                    tt_object *expect = src_hold ? src_hold.get() : o;
-                    handle_close_impl(created_nh, expect, (flags & 2) != 0);
-                }
-                tt_dup_not_closable = true;
-                tt_set_last_error(ERROR_INVALID_HANDLE);
-                return false;
-            }
-        }
+        /* Win11 26100 (S123-NFP-39, own-tests wave_1374a:707-720): DuplicateHandle/NtDuplicateObject with
+         * DUPLICATE_CLOSE_SOURCE on a HANDLE_FLAG_PROTECT_FROM_CLOSE source succeeds while keeping src open
+         * (with or without target). */
+        (void)(src_hold ? tt_handle_close_if_nt(src, src_hold.get()) : tt_handle_close_nt(src));
     }
     return true;
 }

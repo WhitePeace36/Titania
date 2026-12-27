@@ -1859,7 +1859,7 @@ static void test_query_attributes(void)
     CHECK(pNtQueryFullAttributesFile(&roa, &fl) == (NTSTATUS)0xC0000034);
     CloseHandle(dh);
     nt_path(path, L"qa dir\\a file.txt\\"); us(&name, path);
-    CHECK(pNtQueryAttributesFile(&oa, &b) == (NTSTATUS)0xC0000033);
+    CHECK(pNtQueryAttributesFile(&oa, &b) == (NTSTATUS)0xC0000103);
     nt_path(path, L"qa dir\\"); us(&name, path);
     CHECK(pNtQueryAttributesFile(&oa, &b) == 0 && (b.Attributes & FILE_ATTRIBUTE_DIRECTORY));
     /* review 258 L1: a delete-pending file is STATUS_DELETE_PENDING (was STATUS_ACCESS_DENIED), gone after the last close */

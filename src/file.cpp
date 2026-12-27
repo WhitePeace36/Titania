@@ -54,6 +54,12 @@ static std::unordered_map<tt_object *, DWORD> *mode_extra_map;
 static uint32_t mode_extra_count = 0;
 static std::unordered_set<tt_object *> *dyn_wt_set;
 static uint32_t dyn_wt_count = 0;
+struct FileTimeFreeze {
+    uint8_t mask;   /* bit 0: access, bit 1: write */
+    tt_ftime atime, mtime;
+};
+static std::unordered_map<tt_object *, FileTimeFreeze> *time_freeze_map;
+static uint32_t time_freeze_count = 0;
 static bool regular_fd(int fd);
 
 static bool file_needs_dyn_wt(tt_object *o)
@@ -76,10 +82,13 @@ static void file_set_mode_extra(tt_object *o, DWORD extra)
 }
 static void file_clear_mode_extra(tt_object *o)
 {
-    if (!o || (!__atomic_load_n(&mode_extra_count, __ATOMIC_ACQUIRE) && !__atomic_load_n(&dyn_wt_count, __ATOMIC_ACQUIRE))) return;
+    if (!o || (!__atomic_load_n(&mode_extra_count, __ATOMIC_ACQUIRE) &&
+               !__atomic_load_n(&dyn_wt_count, __ATOMIC_ACQUIRE) &&
+               !__atomic_load_n(&time_freeze_count, __ATOMIC_ACQUIRE))) return;
     tt::ScopedLock l(mode_extra_lock);
     if (mode_extra_map && mode_extra_map->erase(o)) __atomic_sub_fetch(&mode_extra_count, 1, __ATOMIC_RELEASE);
     if (dyn_wt_set && dyn_wt_set->erase(o)) __atomic_sub_fetch(&dyn_wt_count, 1, __ATOMIC_RELEASE);
+    if (time_freeze_map && time_freeze_map->erase(o)) __atomic_sub_fetch(&time_freeze_count, 1, __ATOMIC_RELEASE);
 }
 extern "C" void tt_file_set_mode_extra(tt_object *o, DWORD extra)
 {
@@ -140,6 +149,87 @@ static inline bool file_is_dyn_wt(tt_object *o)
 static __attribute__((noinline)) int file_dyn_wt_sync(tt_object *o, int fd)
 {
     return file_is_dyn_wt_slow(o) ? tt_fd_sync(fd, true) : 0;
+}
+static __attribute__((noinline)) bool file_has_time_freeze_slow(tt_object *o)
+{
+    tt::ScopedLock l(mode_extra_lock);
+    return time_freeze_map && time_freeze_map->count(o) != 0;
+}
+static inline bool file_has_time_freeze(tt_object *o)
+{
+    if (__builtin_expect(!__atomic_load_n(&time_freeze_count, __ATOMIC_ACQUIRE), 1)) return false;
+    return file_has_time_freeze_slow(o);
+}
+void tt_file_update_time_freeze(tt_object *o, int64_t a, int64_t w)
+{
+    if (!o || o->u.file.fd < 0 || o->u.file.pipe || o->u.file.sock) return;
+    bool need_freeze = (a == -1 || w == -1);
+    bool need_unfreeze = (a == -2 || w == -2);
+    if (!need_freeze && !need_unfreeze && !file_has_time_freeze(o)) return;
+    struct stat st; tt_btime birth;
+    bool have_st = need_freeze && !tt_stat_birth(o->u.file.fd, "", AT_EMPTY_PATH, &st, &birth);
+    tt::ScopedLock l(mode_extra_lock);
+    if (!time_freeze_map) {
+        if (!need_freeze) return;
+        time_freeze_map = new (std::nothrow) std::unordered_map<tt_object *, FileTimeFreeze>();
+        if (!time_freeze_map) return;
+    }
+    auto it = time_freeze_map->find(o);
+    if (it == time_freeze_map->end()) {
+        if (!need_freeze || !have_st) return;
+        FileTimeFreeze f = {};
+        if (a == -1) { f.mask |= 1u; f.atime = tt_atime(st, birth); }
+        if (w == -1) { f.mask |= 2u; f.mtime = tt_mtime(st, birth); }
+        if (f.mask) {
+            time_freeze_map->emplace(o, f);
+            __atomic_add_fetch(&time_freeze_count, 1, __ATOMIC_RELEASE);
+        }
+        return;
+    }
+    FileTimeFreeze &f = it->second;
+    if (a == -1 && have_st) { f.mask |= 1u; f.atime = tt_atime(st, birth); }
+    else if (a == -2) f.mask &= ~1u;
+    else if (a > 0 && (f.mask & 1u)) f.atime = tt_ft100_to_ftime((uint64_t)a);
+    if (w == -1 && have_st) { f.mask |= 2u; f.mtime = tt_mtime(st, birth); }
+    else if (w == -2) f.mask &= ~2u;
+    else if (w > 0 && (f.mask & 2u)) f.mtime = tt_ft100_to_ftime((uint64_t)w);
+    if (!f.mask) {
+        time_freeze_map->erase(it);
+        __atomic_sub_fetch(&time_freeze_count, 1, __ATOMIC_RELEASE);
+    }
+}
+static __attribute__((noinline)) void file_restore_frozen_times_slow(tt_object *o, bool is_write)
+{
+    if (!o || o->u.file.fd < 0 || o->u.file.pipe || o->u.file.sock) return;
+    FileTimeFreeze f = {};
+    {
+        tt::ScopedLock l(mode_extra_lock);
+        if (!time_freeze_map) return;
+        auto it = time_freeze_map->find(o);
+        if (it == time_freeze_map->end()) return;
+        f = it->second;
+    }
+    tt_ftime ts[2] = { { 0, UTIME_OMIT }, { 0, UTIME_OMIT } };
+    bool any = false;
+    if (f.mask & 1u) { ts[0] = f.atime; any = true; }
+    if (is_write && (f.mask & 2u)) { ts[1] = f.mtime; any = true; }
+    if (!any) return;
+    int saved_errno = errno;
+    if (tt_set_ftimes(o->u.file.fd, nullptr, ts) && errno == EBADF) {
+        std::string cur;
+        if (tt_handle_name(o, &cur))
+            (void)tt_set_ftimes(AT_FDCWD, cur.c_str(), ts, o->u.file.link == TT_FILE_LINK ? AT_SYMLINK_NOFOLLOW : 0);
+    }
+    errno = saved_errno;
+}
+static inline void file_restore_frozen_times(tt_object *o, bool is_write)
+{
+    if (__builtin_expect(__atomic_load_n(&time_freeze_count, __ATOMIC_ACQUIRE) != 0, 0))
+        file_restore_frozen_times_slow(o, is_write);
+}
+void tt_file_restore_frozen_times(tt_object *o, bool is_write)
+{
+    file_restore_frozen_times(o, is_write);
 }
 static inline int open_eintr(const char *path, int of, mode_t mode = 0)
 {
@@ -2098,7 +2188,7 @@ static BOOL file_read(HANDLE h, void *buf, DWORD n, DWORD *nread, OVERLAPPED *ov
     if (ov && !seek && o->u.file.overlapped) {
         return tt_async_io(h, o.get(), ov, buf, n, false, nread) == 1;
     }
-    if (ov && seek && o->u.file.overlapped) {
+    if (ov && seek && o->u.file.overlapped && !file_has_time_freeze(o.get())) {
         int u = tt_uring_file_io(h, o.get(), ov, buf, n, false, nread, NULL);
         if (u == 0) {
             DWORD e = tt_get_last_error();   /* (8: no request to be had, uring.cpp has stored the status in the same words) */
@@ -2107,19 +2197,30 @@ static BOOL file_read(HANDLE h, void *buf, DWORD n, DWORD *nread, OVERLAPPED *ov
         if (u != -2) return u == 1;
     }
     int64_t r;
+    bool pipe_eof_0 = false;
     off_t at = seek ? ((off_t)ov->OffsetHigh << 32) | ov->Offset : 0;
     DWORD first = n > 1 && fd > 2 && sync_rshort_hook() && regular_fd(fd) ? n / 2 : n;
     if (seek) { do r = pread(fd, buf, first, at); while (r < 0 && errno == EINTR); r = read_rest(fd, buf, n, r, at); }
     else if (__builtin_expect(!ov && !fd, 0) && tt_console_is_input_fd(fd)) r = tt_console_read_bytes(o.get(), buf, n, true);
     else if (const uint8_t w = sync_waits(o.get(), fd); w == 1) {
         tt_sio_on on(o.get()); tt::SyncIo sio;
-        /* 0 bytes of an anonymous pipe wait for data, and take none (26100, run 25 HM 2, HW 2) */
+        /* 0 bytes of an anonymous pipe wait for data, and take none (26100, run 25 HM 2, HW 2);
+         * if writer closed with no data buffered (POLLHUP without POLLIN), report ERROR_BROKEN_PIPE (S123-NFP-36). */
         struct pollfd pf = { fd, POLLIN, 0 };
-        if (!n && tt_pipe_anon_mode(o.get()) >= 0) do r = closed_before(o.get()) ? 0 : std::min(sio.poll(&pf, 1, -1), 0); while (r < 0 && errno == EINTR);
+        if (!n && tt_pipe_anon_mode(o.get()) >= 0) {
+            do r = closed_before(o.get()) ? 0 : std::min(sio.poll(&pf, 1, -1), 0); while (r < 0 && errno == EINTR);
+            if (r == 0 && !(pf.revents & POLLIN) && (pf.revents & (POLLHUP | POLLERR))) pipe_eof_0 = true;
+        }
         else r = closed_before(o.get()) ? 0 : sio.read(fd, buf, n, &o->u.file.waits);
     }
     else if (__builtin_expect(w == 3, 0)) {
-        r = tt_pipe_anon_io(o.get(), buf, n, false);
+        if (!n) {
+            struct pollfd pf = { fd, POLLIN, 0 };
+            int pr;
+            do pr = poll(&pf, 1, 0); while (pr < 0 && errno == EINTR);
+            if (pr > 0 && !(pf.revents & POLLIN) && (pf.revents & (POLLHUP | POLLERR))) { r = 0; pipe_eof_0 = true; }
+            else r = tt_pipe_anon_io(o.get(), buf, n, false);
+        } else r = tt_pipe_anon_io(o.get(), buf, n, false);
         if (r < 0 && errno == EAGAIN) {
             if (nread) *nread = 0;
             if (ov) tt_overlapped_complete(o.get(), ov, 0xC00000D9 /* STATUS_PIPE_EMPTY */, 0, false);
@@ -2130,8 +2231,9 @@ static BOOL file_read(HANDLE h, void *buf, DWORD n, DWORD *nread, OVERLAPPED *ov
     else { do r = read(fd, buf, first); while (r < 0 && errno == EINTR); r = read_rest(fd, buf, n, r, -1); }
     if (r < 0) { DWORD e = errno == EBADF ? ERROR_ACCESS_DENIED /* no read access (bug: ERROR_INVALID_HANDLE) */ : tt_errno_to_win(errno); return read_refused(o.get(), nread, ov, e, win32_to_file_ntstatus(e), false); }
     if (seek && !o->u.file.overlapped) lseek(fd, at + r, SEEK_SET);   /* a synchronous handle: the file pointer follows the transfer */
+    file_restore_frozen_times(o.get(), false);
     if (nread) *nread = (DWORD)r;
-    bool eof = r == 0 && n;
+    bool eof = r == 0 && (n || pipe_eof_0);
     if (!seek && eof && !isatty(fd)) {   /* a pipe whose writer closed */
         struct stat st;
         if (!fstat(fd, &st) && (S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode))) {
@@ -2327,7 +2429,7 @@ static BOOL file_write(HANDLE h, const void *buf, DWORD n, DWORD *written, OVERL
     if (ov) tt_overlapped_start(ov);
     if (io_locked(o.get(), fd, ov, seek, n, true, key)) { if (written) *written = 0; set_file_win_err(ERROR_LOCK_VIOLATION); return FALSE; }
     if (ov && !seek && o->u.file.overlapped) return tt_async_io(h, o.get(), ov, (void *)buf, n, true, written) == 1;
-    if (ov && seek && o->u.file.overlapped && !o->u.file.append && !to_end && !file_is_dyn_wt(o.get())) { int u = tt_uring_file_io(h, o.get(), ov, (void *)buf, n, true, written, NULL); if (u != -2) return u == 1; }
+    if (ov && seek && o->u.file.overlapped && !o->u.file.append && !to_end && !file_is_dyn_wt(o.get()) && !file_has_time_freeze(o.get())) { int u = tt_uring_file_io(h, o.get(), ov, (void *)buf, n, true, written, NULL); if (u != -2) return u == 1; }
     int64_t r;
     DWORD first = n > 1 && fd > 2 && sync_wfail_hook() && regular_fd(fd) ? n / 2 : n;
     if (seek && !o->u.file.append && !to_end) {
@@ -2339,9 +2441,26 @@ static BOOL file_write(HANDLE h, const void *buf, DWORD n, DWORD *written, OVERL
     else if (!ov && console_conv(fd)) r = console_write(fd, buf, n);
     else if (const uint8_t w = o->u.file.append ? 0 : sync_waits(o.get(), fd); w == 1) {
         tt_sio_on on(o.get()); tt::SyncIo sio;
-        if (closed_before(o.get())) { r = -1; errno = ECONNRESET; } else r = sio.write(fd, buf, n, &o->u.file.waits);
+        if (closed_before(o.get())) { r = -1; errno = ECONNRESET; }
+        else if (!n && tt_pipe_anon_mode(o.get()) >= 0) {
+            /* 0-byte write on anonymous pipe still detects closed reader via POLLERR -> ERROR_NO_DATA (S123-NFP-36). */
+            struct pollfd pf = { fd, POLLOUT, 0 };
+            int pr;
+            do pr = poll(&pf, 1, 0); while (pr < 0 && errno == EINTR);
+            if (pr > 0 && (pf.revents & (POLLERR | POLLHUP))) { r = -1; errno = EPIPE; }
+            else r = 0;
+        }
+        else r = sio.write(fd, buf, n, &o->u.file.waits);
     }   /* (never a regular file: first == n) */
-    else if (__builtin_expect(w == 3, 0)) r = tt_pipe_anon_io(o.get(), (void *)buf, n, true);
+    else if (__builtin_expect(w == 3, 0)) {
+        if (!n) {
+            struct pollfd pf = { fd, POLLOUT, 0 };
+            int pr;
+            do pr = poll(&pf, 1, 0); while (pr < 0 && errno == EINTR);
+            if (pr > 0 && (pf.revents & (POLLERR | POLLHUP))) { r = -1; errno = EPIPE; }
+            else r = 0;
+        } else r = tt_pipe_anon_io(o.get(), (void *)buf, n, true);
+    }
     else if (to_end) r = write_at_end(fd, buf, n, !o->u.file.overlapped);   /* (FILE_APPEND_DATA-only handles: the fd is O_APPEND) */
     else {
         do r = write(fd, buf, first); while (r < 0 && errno == EINTR);
@@ -2354,6 +2473,7 @@ static BOOL file_write(HANDLE h, const void *buf, DWORD n, DWORD *written, OVERL
         if (written) *written = 0;
         return FALSE;
     }
+    file_restore_frozen_times(o.get(), true);
     if (__builtin_expect(__atomic_load_n(&dyn_wt_count, __ATOMIC_ACQUIRE) != 0, 0) && r > 0) {
         if (int se = file_dyn_wt_sync(o.get(), fd)) {
             set_file_win_err(tt_errno_to_win(se));
@@ -2480,7 +2600,7 @@ static BOOL file_io_ex(HANDLE h, void *b, DWORD n, OVERLAPPED *ov, io_completion
         if (told) return ex_ends(ov, cb, (NTSTATUS)0xC0000054 /* STATUS_FILE_LOCK_CONFLICT */, ERROR_LOCK_VIOLATION, 0);
         tt_set_last_error(ERROR_LOCK_VIOLATION); return FALSE;   /* no routine */
     }
-    if (o->u.file.overlapped && !(write && o->u.file.append) && !(write && file_is_dyn_wt(o.get()))) {
+    if (o->u.file.overlapped && !(write && o->u.file.append) && !(write && file_is_dyn_wt(o.get())) && !file_has_time_freeze(o.get())) {
         int u = tt_uring_file_io(h, o.get(), ov, b, n, write, NULL, (io_completion_t)cb);
         if (u == 1 || u == -1) { tt_set_last_error(last); return TRUE; }
         if (u == 0) return FALSE;
@@ -2493,6 +2613,7 @@ static BOOL file_io_ex(HANDLE h, void *b, DWORD n, OVERLAPPED *ov, io_completion
         r = write ? write_rest(fd, b, n, r, off) : read_rest(fd, b, n, r, off);   /* (as file_read/file_write) */
     }
     if (r < 0) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; }
+    file_restore_frozen_times(o.get(), write);
     if (write && __builtin_expect(__atomic_load_n(&dyn_wt_count, __ATOMIC_ACQUIRE) != 0, 0) && r > 0) {
         if (int se = file_dyn_wt_sync(o.get(), fd)) { tt_set_last_error(tt_errno_to_win(se)); return FALSE; }
     }
@@ -2575,6 +2696,7 @@ static BOOL scatter_gather(HANDLE h, FILE_SEGMENT_ELEMENT_ *seg, DWORD n, DWORD 
         skip = left;
     }
     if (write && (DWORD)r < n) { tt_set_last_error(112 /* ERROR_DISK_FULL */); return FALSE; }
+    file_restore_frozen_times(o.get(), write);
     if (write && __builtin_expect(__atomic_load_n(&dyn_wt_count, __ATOMIC_ACQUIRE) != 0, 0) && r > 0) {
         if (int se = file_dyn_wt_sync(o.get(), fd)) { tt_set_last_error(tt_errno_to_win(se)); return FALSE; }
     }
@@ -2965,9 +3087,13 @@ static BOOL file_set_pointer_ex(HANDLE h, LONGLONG dist, LONGLONG *newpos, DWORD
     if (tt_ntdll_hooked(&s_sif, "NtSetInformationFile") || tt_ntdll_hooked(&s_qif, "NtQueryInformationFile"))
         return set_fp_via_nt(h, dist, newpos, method, limit32);
     tt::Ref o = file_handle(h); int fd = o ? o->u.file.fd : -1;
-    if (fd < 0) { if (o) tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!o || (fd < 0 && !o->u.file.pipe)) { if (o) tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (method > 2) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (newpos && !tt_mem_writable(newpos, sizeof *newpos)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (o->u.file.pipe) {
+        if (method == 1 && dist == 0) { if (newpos) *newpos = 0; return TRUE; }
+        tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE;
+    }
     if (o->u.file.link == TT_FILE_LINK && !o->u.file.is_dir) {
         extern bool tt_reparse_link_seek(tt_object *o, LONGLONG dist, DWORD method, LONGLONG *newpos);
         LONGLONG old_p = 0, np = 0;
@@ -2985,7 +3111,13 @@ static BOOL file_set_pointer_ex(HANDLE h, LONGLONG dist, LONGLONG *newpos, DWORD
     if (limit32 && method != 0) {
         if (method == 1) {
             off_t cur = lseek(fd, 0, SEEK_CUR);
-            if (cur < 0) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; }
+            if (cur < 0) {
+                if (dist == 0 && errno == ESPIPE) {
+                    struct stat pst;
+                    if (!fstat(fd, &pst) && S_ISFIFO(pst.st_mode)) { if (newpos) *newpos = 0; return TRUE; }
+                }
+                tt_set_last_error(tt_errno_to_win(errno)); return FALSE;
+            }
             int64_t tgt;
             if (__builtin_add_overflow((int64_t)cur, (int64_t)dist, &tgt) || tgt < 0) { tt_set_last_error(131 /* ERROR_NEGATIVE_SEEK */); return FALSE; }
             if ((uint64_t)tgt > 0xFFFFFFFFULL) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -3013,7 +3145,13 @@ static BOOL file_set_pointer_ex(HANDLE h, LONGLONG dist, LONGLONG *newpos, DWORD
         return TRUE;
     }
     off_t r = lseek(fd, dist, method == 0 ? SEEK_SET : method == 1 ? SEEK_CUR : SEEK_END);
-    if (r < 0) { tt_set_last_error(errno == EINVAL ? 131 /* ERROR_NEGATIVE_SEEK */ : tt_errno_to_win(errno)); return FALSE; }
+    if (r < 0) {
+        if (method == 1 && dist == 0 && errno == ESPIPE) {
+            struct stat pst;
+            if (!fstat(fd, &pst) && S_ISFIFO(pst.st_mode)) { if (newpos) *newpos = 0; return TRUE; }
+        }
+        tt_set_last_error(errno == EINVAL ? 131 /* ERROR_NEGATIVE_SEEK */ : tt_errno_to_win(errno)); return FALSE;
+    }
     if (newpos) *newpos = r;
     return TRUE;
 }
@@ -3430,6 +3568,7 @@ static WINAPI BOOL tt_SetEndOfFile(HANDLE h)
         }
     }
     if (DWORD e = shorter ? tt_share_cut(fd, st, pos) : ftruncate_eintr(fd, pos) ? tt_errno_to_win(errno) : 0) { tt_set_last_error(e); return FALSE; }
+    file_restore_frozen_times(o.get(), true);
     if (have_st) {
         extern void tt_vdl_note_eof(dev_t dev, ino_t ino, LONGLONG prev_size, LONGLONG new_size);
         tt_vdl_note_eof(st.st_dev, st.st_ino, (LONGLONG)st.st_size, (LONGLONG)pos);
@@ -3856,12 +3995,11 @@ static WINAPI BOOL tt_GetFileTime(HANDLE h, FILETIME *c, FILETIME *a, FILETIME *
     if (w) unix_to_ft(&tt_mtime(st, birth), w);
     return TRUE;
 }
-/* NULL, 0 and 0xFFFFFFFF'FFFFFFFF leave a time unchanged */
-static bool ft_to_ftime(const FILETIME *f, tt_ftime *t)
+/* NULL, 0, -1 (freeze) and -2 (unfreeze) leave the on-disk time unchanged; < -2 is invalid */
+static bool ft_to_ftime_val(int64_t v, tt_ftime *t)
 {
-    uint64_t v = f ? tt_filetime_to_ft100(*f) : 0;
-    if (!v || v == ~0ull) { t->tv_sec = 0; t->tv_nsec = UTIME_OMIT; return false; }
-    *t = tt_ft100_to_ftime(v);
+    if (v <= 0) { t->tv_sec = 0; t->tv_nsec = UTIME_OMIT; return false; }
+    *t = tt_ft100_to_ftime((uint64_t)v);
     return true;
 }
 static __attribute__((noinline)) WINAPI BOOL set_ftime_via_nt(void *fn, HANDLE h, const FILETIME *c, const FILETIME *a, const FILETIME *w)
@@ -3885,8 +4023,18 @@ static WINAPI BOOL tt_SetFileTime(HANDLE h, const FILETIME *c, const FILETIME *a
     if (!o || o->u.file.fd < 0 || o->u.file.pipe || o->u.file.sock) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     DWORD eff_acc = ha ? ha : o->u.file.access;
     if (!(eff_acc & 0x0100u /* FILE_WRITE_ATTRIBUTES */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    FILETIME fc = {}, fa = {}, fw = {};
+    NTSTATUS pst = 0;
+    if ((c && !tt_probe_read_val(c, &fc, &pst)) || (a && !tt_probe_read_val(a, &fa, &pst)) || (w && !tt_probe_read_val(w, &fw, &pst))) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
+    int64_t cv = c ? (int64_t)tt_filetime_to_ft100(fc) : 0;
+    int64_t av = a ? (int64_t)tt_filetime_to_ft100(fa) : 0;
+    int64_t wv = w ? (int64_t)tt_filetime_to_ft100(fw) : 0;
+    if (cv < -2 || av < -2 || wv < -2) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     tt_ftime ts[2];
-    bool any = ft_to_ftime(a, &ts[0]) | ft_to_ftime(w, &ts[1]);
+    bool any = ft_to_ftime_val(av, &ts[0]) | ft_to_ftime_val(wv, &ts[1]);
     if (any && tt_set_ftimes(o->u.file.fd, nullptr, ts)) {
         int e = errno;
         if (e == EBADF) {
@@ -3896,7 +4044,8 @@ static WINAPI BOOL tt_SetFileTime(HANDLE h, const FILETIME *c, const FILETIME *a
             if (tt_handle_name(o.get(), &cur)) {
                 if (!tt_set_ftimes(AT_FDCWD, cur.c_str(), ts, o->u.file.link == TT_FILE_LINK ? AT_SYMLINK_NOFOLLOW : 0)) {
                     if (is_lnk) tt_link_mark_refresh_mtime(cur.c_str(), &old_ls);
-                    if (c) tt_fd_created_set(o->u.file.fd, tt_filetime_to_ft100(*c));
+                    if (cv > 0) tt_fd_created_set(o->u.file.fd, (uint64_t)cv);
+                    tt_file_update_time_freeze(o.get(), av, wv);
                     return TRUE;
                 }
                 e = errno;
@@ -3905,7 +4054,8 @@ static WINAPI BOOL tt_SetFileTime(HANDLE h, const FILETIME *c, const FILETIME *a
         tt_set_last_error(tt_errno_to_win(e));
         return FALSE;
     }
-    if (c) tt_fd_created_set(o->u.file.fd, tt_filetime_to_ft100(*c));
+    if (cv > 0) tt_fd_created_set(o->u.file.fd, (uint64_t)cv);
+    tt_file_update_time_freeze(o.get(), av, wv);
     return TRUE;
 }
 static __attribute__((noinline)) WINAPI BOOL get_finfo_ex_via_nt(void *fn, HANDLE h, int cls, void *buf, DWORD size)

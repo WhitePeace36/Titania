@@ -1294,23 +1294,46 @@ static WINAPI BOOLEAN tt_RtlDoesNameContainWildCards(const UNICODE_STRING *expr)
     return FALSE;
 }
 
-static WINAPI BOOLEAN tt_RtlIsNameInExpression(const UNICODE_STRING *expr, const UNICODE_STRING *name,
-                                               BOOLEAN ignore_case, const WCHAR *upcase_table)
+static BOOLEAN rtl_name_in_expr_impl(const UNICODE_STRING *expr, const UNICODE_STRING *name,
+                                     BOOLEAN ignore_case, const WCHAR *upcase_table, bool upcase_expr)
 {
-    (void)upcase_table;
     NTSTATUS pst = ST_SUCCESS;
     UNICODE_STRING e = {}, nm = {};
     if (!expr || !name) return FALSE;
     if (!tt_probe_read_val(expr, &e, &pst) || !tt_probe_read_val(name, &nm, &pst)) return FALSE;
     if (e.Length && (!e.Buffer || !tt_probe_read_range(e.Buffer, e.Length & ~1u, &pst))) return FALSE;
     if (nm.Length && (!nm.Buffer || !tt_probe_read_range(nm.Buffer, nm.Length & ~1u, &pst))) return FALSE;
-    return wildcard_match(e.Buffer, e.Length / 2, nm.Buffer, nm.Length / 2, ignore_case) ? TRUE : FALSE;
+    size_t elen = e.Length / 2, nlen = nm.Length / 2;
+    if (!ignore_case || upcase_expr) {
+        (void)upcase_table;
+        return wildcard_match(e.Buffer, elen, nm.Buffer, nlen, ignore_case) ? TRUE : FALSE;
+    }
+    /* Win11 RtlIsNameInExpression(IgnoreCase=TRUE) requires Expression to be already upcased
+     * and only upcases Name (S123-NFP-10). */
+    WCHAR stack_up[256];
+    std::vector<WCHAR> heap_up;
+    WCHAR *up = stack_up;
+    if (nlen > 256) {
+        heap_up.resize(nlen);
+        up = heap_up.data();
+    }
+    if (upcase_table && !tt_probe_read_range(upcase_table, 65536u * sizeof(WCHAR), &pst))
+        return FALSE;
+    for (size_t i = 0; i < nlen; i++)
+        up[i] = upcase_table ? upcase_table[nm.Buffer[i]] : tt_upcase16_hot(nm.Buffer[i]);
+    return wildcard_match(e.Buffer, elen, up, nlen, FALSE) ? TRUE : FALSE;
+}
+
+static WINAPI BOOLEAN tt_RtlIsNameInExpression(const UNICODE_STRING *expr, const UNICODE_STRING *name,
+                                               BOOLEAN ignore_case, const WCHAR *upcase_table)
+{
+    return rtl_name_in_expr_impl(expr, name, ignore_case, upcase_table, false);
 }
 
 static WINAPI BOOLEAN tt_RtlIsNameInUnUpcasedExpression(const UNICODE_STRING *expr, const UNICODE_STRING *name,
                                                         BOOLEAN ignore_case, const WCHAR *upcase_table)
 {
-    return tt_RtlIsNameInExpression(expr, name, ignore_case, upcase_table);
+    return rtl_name_in_expr_impl(expr, name, ignore_case, upcase_table, true);
 }
 
 static inline WCHAR upcase_if(WCHAR c, BOOLEAN icase) { return icase ? tt_upcase16(c) : c; }

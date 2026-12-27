@@ -696,7 +696,6 @@ static void test_shobj_and_xproc(const WCHAR *self_exe)
 static void test_dup_close_protected(void)
 {
     HMODULE nt = GetModuleHandleA("ntdll.dll");
-    NTSTATUS_ (WINAPI *pGetLastNt)(void) = (void *)GetProcAddress(nt, "RtlGetLastNtStatus");
     NTSTATUS_ (WINAPI *pNtDup)(HANDLE, HANDLE, HANDLE, HANDLE *, DWORD, ULONG, ULONG) =
         (void *)GetProcAddress(nt, "NtDuplicateObject");
     HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
@@ -704,21 +703,25 @@ static void test_dup_close_protected(void)
           "protect event handle");
     SetLastError(0);
     BOOL ok = DuplicateHandle(GetCurrentProcess(), ev, NULL, NULL, 0, FALSE, DUPLICATE_CLOSE_SOURCE);
-    CHECK(!ok && GetLastError() == ERROR_INVALID_HANDLE, "DuplicateHandle(CLOSE_SOURCE) on protected -> ERROR_INVALID_HANDLE");
-    if (pGetLastNt) CHECK(pGetLastNt() == (NTSTATUS_)0xC0000235, "RtlGetLastNtStatus == STATUS_HANDLE_NOT_CLOSABLE");
+    CHECK(ok && GetLastError() == 0, "DuplicateHandle(CLOSE_SOURCE) on protected -> TRUE/0 (Win11 26100 S123-NFP-39)");
+    {
+        DWORD fl0 = 0;
+        CHECK(GetHandleInformation(ev, &fl0) && (fl0 & HANDLE_FLAG_PROTECT_FROM_CLOSE),
+              "protected handle stays open after DuplicateHandle(NULL, NULL, CLOSE_SOURCE)");
+    }
     if (pNtDup) {
         NTSTATUS_ st = pNtDup(GetCurrentProcess(), ev, NULL, NULL, 0, 0, DUPLICATE_CLOSE_SOURCE);
-        CHECK(st == (NTSTATUS_)0xC0000235, "NtDuplicateObject(CLOSE_SOURCE) on protected -> STATUS_HANDLE_NOT_CLOSABLE");
-        /* Win11 10.0.26100 (kernel32:process:2569-2579): close-only (NULL dst) fails with
-         * STATUS_HANDLE_NOT_CLOSABLE and leaks 0 handles; with a valid target &dst it succeeds,
-         * returning a new distinct handle while leaving the protected source open. */
+        CHECK(st == 0, "NtDuplicateObject(CLOSE_SOURCE) on protected -> STATUS_SUCCESS (Win11 26100)");
+        /* Win11 10.0.26100 (S123-NFP-39, own-tests wave_1374a:707-720): close-only (NULL dst) succeeds
+         * leaving the protected source open and leaking 0 handles; with a valid target &dst it also
+         * succeeds, returning a new distinct handle while leaving the protected source open. */
         DWORD hc0 = 0, hc1 = 0, hc2 = 0;
         GetProcessHandleCount(GetCurrentProcess(), &hc0);
         NTSTATUS_ st_nodst = pNtDup(GetCurrentProcess(), ev, GetCurrentProcess(), NULL, 0, 0,
                                     DUPLICATE_CLOSE_SOURCE | DUPLICATE_SAME_ACCESS | 4 /* DUPLICATE_SAME_ATTRIBUTES */);
         GetProcessHandleCount(GetCurrentProcess(), &hc1);
-        CHECK(st_nodst == (NTSTATUS_)0xC0000235 && hc1 == hc0,
-              "NtDuplicateObject(CLOSE_SOURCE+SAME_ATTRS, NULL dst) -> STATUS_HANDLE_NOT_CLOSABLE with 0 leaks");
+        CHECK(st_nodst == 0 && hc1 == hc0,
+              "NtDuplicateObject(CLOSE_SOURCE+SAME_ATTRS, NULL dst) -> STATUS_SUCCESS with 0 leaks");
         HANDLE dup_out = (HANDLE)(uintptr_t)0x1234;
         NTSTATUS_ st2 = pNtDup(GetCurrentProcess(), ev, GetCurrentProcess(), &dup_out, 0, 0,
                                DUPLICATE_CLOSE_SOURCE | DUPLICATE_SAME_ACCESS | 4 /* DUPLICATE_SAME_ATTRIBUTES */);

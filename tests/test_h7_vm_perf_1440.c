@@ -688,12 +688,12 @@ static void test_hpp78(void)
     FSTAT_ fs = { 0 };
     CHECK(qibn(&oa, &iosb, &fs, sizeof fs, 68) == 0 && fs.EndOfFile.QuadPart == 6);
 
-    /* Trailing slash on regular file -> STATUS_OBJECT_NAME_INVALID (0xC0000033) */
+    /* Trailing slash on regular file -> STATUS_NOT_A_DIRECTORY (0xC0000103) */
     WCHAR trail[MAX_PATH + 20];
     _snwprintf(trail, MAX_PATH + 20, L"%s\\", ntpath);
     USTR_ ut = { (USHORT)(wcslen(trail) * 2), (USHORT)((wcslen(trail) + 1) * 2), trail };
     OA_ oat = { sizeof oat, NULL, &ut, 0x40, NULL, NULL };
-    CHECK(qaf(&oat, &fb) == (NTSTATUS_)0xC0000033);
+    CHECK(qaf(&oat, &fb) == (NTSTATUS_)0xC0000103);
 
     /* Missing file in existing dir -> STATUS_OBJECT_NAME_NOT_FOUND (0xC0000034) */
     _snwprintf(fpath, MAX_PATH, L"%s\\does_not_exist_12345.bin", dir);
