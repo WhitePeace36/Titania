@@ -1497,34 +1497,58 @@ public:
     {
         if (major == GUID_NULL_) return false;
         tt::IUnknown *mu = ensure_mapper();
-        if (!mu) return false;
+        if (!mu || !tt_probe_com_slots(mu, {})) return false;
+        tt::CallRefs mrefs;
         IFilterMapper2_q *fm = nullptr;
-        if (mu->QueryInterface(IID_IFilterMapper2_, (void **)&fm) < 0 || !fm) return false;
+        HRESULT qhr;
+        { tt::AppCall app; qhr = mu->QueryInterface(StackGuid(IID_IFilterMapper2_), (void **)&fm); }
+        if (qhr < 0 || !fm) return false;
+        mrefs.hold(fm, release_com_safe_undo);
+        if (!tt_probe_com_slots(fm, { 6 })) return false;
         GUID types[2] = { major, sub };
         IEnumMoniker_q *em = nullptr;
-        HRESULT hr = fm->EnumMatchingFilters(&em, 0, FALSE, 0x00200001u,
-                                             TRUE, 1, types, nullptr, nullptr, FALSE, TRUE, 0, nullptr, nullptr, nullptr);
-        fm->Release();
+        HRESULT hr;
+        {
+            tt::AppCall app;
+            hr = fm->EnumMatchingFilters(&em, 0, FALSE, 0x00200001u,
+                                         TRUE, 1, types, nullptr, nullptr, FALSE, TRUE, 0, nullptr, nullptr, nullptr);
+        }
+        mrefs.undo(fm);
         if (hr < 0 || !em) return false;
+        mrefs.hold(em, release_com_safe_undo);
+        if (!tt_probe_com_slots(em, { 3 })) return false;
         bool linked = false;
         IMoniker_q *mk = nullptr;
         ULONG got = 0;
-        for (int tried = 0; !linked && tried < 32 && em->Next(1, &mk, &got) == S_OK && got == 1 && mk; ++tried) {
+        for (int tried = 0; !linked && tried < 32; ++tried) {
+            HRESULT nhr;
+            { tt::AppCall app; nhr = em->Next(1, &mk, &got); }
+            if (nhr != S_OK || got != 1 || !mk) break;
+            mrefs.hold(mk, release_com_safe_undo);
             IBaseFilter_ *f = nullptr;
-            if (mk->BindToObject(nullptr, nullptr, StackGuid(IID_IBaseFilter), (void **)&f) >= 0 && f) {
+            HRESULT bhr = E_FAIL;
+            if (tt_probe_com_slots(mk, { 8 })) { tt::AppCall app; bhr = mk->BindToObject(nullptr, nullptr, StackGuid(IID_IBaseFilter), (void **)&f); }
+            if (bhr >= 0 && f) {
+                mrefs.hold(f, release_com_safe_undo);
                 GUID clsid = {};
-                bool skip = f->GetClassID(&clsid) >= 0 && is_stub_mapper_clsid(clsid);
+                HRESULT ghr = E_FAIL;
+                if (tt_probe_com_slots(f, { 3 })) { tt::AppCall app; ghr = f->GetClassID(&clsid); }
+                bool skip = ghr >= 0 && is_stub_mapper_clsid(clsid);
                 if (!skip && AddFilter(f, nullptr) >= 0) {
                     if (connect_to_filter(out, f, nullptr) >= 0) {
+                        tt::CallRefs orefs;
                         std::vector<IPin_ *> outs = filter_pins(f, PINDIR_OUTPUT);
+                        for (auto *o : outs) orefs.hold(o, release_com_safe_undo);
                         for (auto *o : outs) {
-                            if (!is_connected(o) && o->Connect(in, nullptr) >= 0) {
+                            if (is_connected(o) || !tt_probe_com_slots(o, { 3 })) continue;
+                            HRESULT chr;
+                            { tt::AppCall app; chr = o->Connect(in, nullptr); }
+                            if (chr >= 0) {
                                 __atomic_add_fetch(&version_, 1, __ATOMIC_RELEASE);
                                 linked = true;
                                 break;
                             }
                         }
-                        release_all(outs);
                         if (linked) *res = linked_hr(f);
                     }
                     if (!linked) {
@@ -1532,11 +1556,11 @@ public:
                         RemoveFilter(f);
                     }
                 }
-                f->Release();
+                mrefs.undo(f);
             }
-            mk->Release();
+            mrefs.undo(mk);
+            mk = nullptr;
         }
-        em->Release();
         return linked;
     }
     /* renders the output pin `out`: filters already in the graph (LIFO), then Titania's built-ins, then FilterMapper2 */

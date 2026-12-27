@@ -431,18 +431,23 @@ void Engine::drain_doomed()
  * (and the voice) until the whole chain is done. Stops after the final Release. True: every effect says that nothing is
  * left to hear. A silent buffer may hold anything: it is cleared. The next effect gets silence as samples: whether it has a
  * tail is not known. */
-bool Engine::apply_fx(Voice *v, std::vector<float> *&buf, UINT32 frames, UINT32 *ch)
+bool Engine::apply_fx(Voice *v, FloatBuf *&buf, UINT32 frames, UINT32 *ch)
 {
     if (v->fx.empty()) return true;
     bool all_silent = true;
     set_busy(&fx_busy, v);
     for (size_t i = 0; i < v->fx.size() && !quit && !v->dead; i++) {   /* DestroyVoice meanwhile: the rest of the chain is skipped (review 238 L2) */
         Fx &f = v->fx[i];
-        std::vector<float> *outb = buf == &v->a ? &v->b : &v->a;
+        FloatBuf *outb = buf == &v->a ? &v->b : &v->a;
         XAPO_PROCESS_BUFFER_PARAMETERS in = { buf->data(), 1 /* XAPO_BUFFER_VALID */, frames }, out;
         if (f.inplace && f.out_ch == *ch) out = in;
         else {
-            outb->assign((size_t)frames * f.out_ch, 0.0f);
+            size_t osz = 0;
+            if (!tt::checked_mul((size_t)frames, (size_t)f.out_ch, &osz) || !outb->assign_zero(osz)) {
+                if (buf->size()) memset(buf->data(), 0, buf->size() * sizeof(float));
+                all_silent = true;
+                break;
+            }
             out = { outb->data(), 1, frames };
         }
         IXAPO *x = f.xapo;
@@ -496,7 +501,9 @@ void Engine::mix_to_sends_unlocked(Voice *v, float *buf, UINT32 frames, UINT32 c
         Voice *d = sn.dst;
         const float *src = buf;
         if (sn.flags & XAUDIO2_SEND_USEFILTER) {
-            v->tmp.assign(buf, buf + (size_t)frames * ch);
+            size_t tsz = 0;
+            if (!tt::checked_mul((size_t)frames, (size_t)ch, &tsz) || !v->tmp.assign_copy(buf, tsz))
+                continue;
             run_filter(sn.filt, v->sends[sn.send_idx].fstate, v->tmp.data(), frames, ch);
             src = v->tmp.data();
         }
@@ -651,7 +658,11 @@ static void decode_pcm_adpcm(Voice *v, const SrcFormat &f, const BYTE *data, UIN
             UINT32 s = pos + i, blk = s / f.spb, off = s % f.spb, k = f.spb - off;
             if (k > n - i) k = n - i;
             if (v->cached_block != (int)blk || v->cached_data != data) {
-                v->blockbuf.resize((size_t)f.spb * ch);
+                size_t bsz = 0;
+                if (!tt::checked_mul((size_t)f.spb, (size_t)ch, &bsz) || !v->blockbuf.resize(bsz)) {
+                    memset(dst + (size_t)i * ch, 0, (size_t)(n - i) * ch * sizeof(float));
+                    break;
+                }
                 adpcm_decode(f, data + (size_t)blk * f.block, v->blockbuf.data());
                 v->cached_block = (int)blk; v->cached_data = data;
             }
@@ -696,15 +707,17 @@ bool Engine::decode(Voice *v, UINT32 need)
             size_t dpds_n = qb.dpds.size();
             bool is_comp = compressed(f);
             bool err = false;
+            bool oom = false;
             UINT32 got = n;
             set_busy(&dsp_busy, v);
             callout([&]() {
                 float *dst = v->rs.push_space(n);
+                if (!dst) { got = 0; oom = true; return; }
                 if (is_comp) {
                     got = fetch_compressed(v, f, data, audio_bytes, dpds, dpds_n, pos, n, dst, &err);
                     if (got < n) {
                         v->rs.frames -= n - got;
-                        v->rs.fifo.resize((size_t)v->rs.frames * f.ch);
+                        v->rs.fifo.shrink_len((size_t)v->rs.frames * f.ch);
                     }
                 } else {
                     decode_pcm_adpcm(v, f, data, pos, n, dst);
@@ -712,7 +725,7 @@ bool Engine::decode(Voice *v, UINT32 need)
             });
             if (!v->dead && !v->q.empty()) {
                 QBuf &qb2 = v->q.front();
-                if (is_comp && got < n) {
+                if (!oom && is_comp && got < n) {
                     qb2.total = qb2.play_end = qb2.pos + got;
                     if (qb2.loop_end > qb2.total) qb2.loop_end = qb2.total;
                     if (qb2.loop_begin >= qb2.loop_end) qb2.loop_begin = 0;
@@ -722,6 +735,7 @@ bool Engine::decode(Voice *v, UINT32 need)
             }
             clear_busy(&dsp_busy);
             if (v->dead || quit) return false;
+            if (oom) return true;
             if (err) voice_cb(v, [&](IXAudio2VoiceCallback *cb) { tt::AppCall app; cb->OnVoiceError(ctx, (HRESULT)0x88960002 /* XAUDIO2_E_XMA_DECODER_ERROR */); });
             /* OnBufferEnd may submit a broken buffer again and again: the pass goes on without this voice */
             if (!got && ++empty == XAUDIO2_MAX_QUEUED_BUFFERS) return true;
@@ -769,11 +783,11 @@ UINT32 Engine::bytes_required(Voice *v, UINT32 need)
 /* the voice's effects on v->a, then its volume and its sends */
 void Engine::mix_fx(Voice *v, UINT32 n)
 {
-    std::vector<float> *buf = &v->a;
+    FloatBuf *buf = &v->a;
     UINT32 c = v->in_ch;
     const bool tail = !v->now().started;
     const bool silent = apply_fx(v, buf, n, &c);
-    if (v->dead || quit) return;   /* destroyed by another thread while its effects ran */
+    if (v->dead || quit || buf->size() < (size_t)n * c) return;   /* destroyed or OOM while effects ran */
     if (tail && v->tails) {
         bool heard = false;
         for (size_t i = 0; !silent && !heard && i < (size_t)n * c; i++) heard = fabsf((*buf)[i]) > 1e-6f;
@@ -801,7 +815,8 @@ void Engine::process_source(Voice *v)
     if (!v->now().started) {
         if (!v->now().tails || v->fx.empty()) return;
         UINT32 n = pass_frames(out_rate(v), pass);   /* Stop(XAUDIO2_PLAY_TAILS): silence for the effects */
-        v->a.assign((size_t)n * v->in_ch, 0.0f);
+        size_t asz = 0;
+        if (!tt::checked_mul((size_t)n, (size_t)v->in_ch, &asz) || !v->a.assign_zero(asz)) return;
         mix_fx(v, n);
         return;
     }
@@ -838,25 +853,33 @@ void Engine::process_source(Voice *v)
             UINT32 used = 0;
             set_busy(&dsp_busy, v);
             callout([&]() {
-                v->a.resize((size_t)n * ch);
+                size_t asz = 0;
+                if (!tt::checked_mul((size_t)n, (size_t)ch, &asz) || !v->a.resize(asz)) {
+                    dec_n = 0;
+                    return;
+                }
                 if (unity && dec_n && v->rs.pos >= 0.0 && v->rs.pos <= (double)v->rs.frames && v->rs.frames <= (UINT32)INT32_MAX) {
                     /* Unity-pitch direct decode: write straight into v->a, skipping rs.fifo copy & memmove,
                      * and keep only the final frame at fifo[0] as history in case ratio changes next pass. */
                     UINT32 i0 = (UINT32)(int)v->rs.pos;
                     UINT32 avail = v->rs.frames - i0;
-                    if (avail) memcpy(v->a.data(), v->rs.fifo.data() + (size_t)i0 * ch, (size_t)avail * ch * sizeof(float));
+                    if (avail && v->rs.fifo.data()) memcpy(v->a.data(), v->rs.fifo.data() + (size_t)i0 * ch, (size_t)avail * ch * sizeof(float));
+                    else if (avail) memset(v->a.data(), 0, (size_t)avail * ch * sizeof(float));
                     decode_pcm_adpcm(v, f, data, pos, dec_n, v->a.data() + (size_t)avail * ch);
-                    if (v->rs.fifo.size() < ch) v->rs.fifo.resize(ch);
-                    memcpy(v->rs.fifo.data(), v->a.data() + (size_t)(n - 1) * ch, (size_t)ch * sizeof(float));
-                    v->rs.fifo.resize(ch);
-                    v->rs.frames = 1;
+                    if (v->rs.fifo.resize(ch)) {
+                        memcpy(v->rs.fifo.data(), v->a.data() + (size_t)(n - 1) * ch, (size_t)ch * sizeof(float));
+                        v->rs.frames = 1;
+                    } else {
+                        v->rs.frames = 0;
+                    }
                     v->rs.pos = 1.0;
                     v->rs.pad = 0;
                     used = n;
                 } else {
                     if (dec_n) {
                         float *dst = v->rs.push_space(dec_n);
-                        decode_pcm_adpcm(v, f, data, pos, dec_n, dst);
+                        if (dst) decode_pcm_adpcm(v, f, data, pos, dec_n, dst);
+                        else dec_n = 0;
                     }
                     UINT32 made = need ? v->rs.run(v->a.data(), n, step, &used) : 0;
                     if (made < n) memset(v->a.data() + (size_t)made * ch, 0, (size_t)(n - made) * ch * sizeof(float));
@@ -889,8 +912,12 @@ void Engine::process_source(Voice *v)
         snapshot_sends(v);
         set_busy(&dsp_busy, v);
         callout([&]() {
+            size_t asz = 0;
+            if (!tt::checked_mul((size_t)n, (size_t)ch, &asz) || !v->a.resize(asz)) {
+                if (!more) v->rs.reset(ch);
+                return;
+            }
             if (pad_needed && run_need) v->rs.pad_to(run_need);
-            v->a.resize((size_t)n * ch);
             UINT32 made = run_need ? v->rs.run(v->a.data(), n, step, &used) : 0;
             if (made < n) memset(v->a.data() + (size_t)made * ch, 0, (size_t)(n - made) * ch * sizeof(float));
             if (!more) v->rs.reset(ch);
@@ -905,10 +932,16 @@ void Engine::process_source(Voice *v)
     }
 
     /* Voice has XAPO effects: unlock resample+filter -> run XAPO (unlocked) -> unlock gain+mix */
+    bool a_ok = true;
     set_busy(&dsp_busy, v);
     callout([&]() {
+        size_t asz = 0;
+        if (!tt::checked_mul((size_t)n, (size_t)ch, &asz) || !v->a.resize(asz)) {
+            a_ok = false;
+            if (!more) v->rs.reset(ch);
+            return;
+        }
         if (pad_needed && run_need) v->rs.pad_to(run_need);
-        v->a.resize((size_t)n * ch);
         UINT32 made = run_need ? v->rs.run(v->a.data(), n, step, &used) : 0;
         if (made < n) memset(v->a.data() + (size_t)made * ch, 0, (size_t)(n - made) * ch * sizeof(float));
         if (!more) v->rs.reset(ch);
@@ -917,7 +950,7 @@ void Engine::process_source(Voice *v)
     if (!v->dead) { v->played = more ? v->played + used : 0; v->publish_state(); }
     clear_busy(&dsp_busy);
     if (v->dead || quit) return;
-    mix_fx(v, n);
+    if (a_ok) mix_fx(v, n);
     if (!v->dead && !quit) voice_cb(v, [&](IXAudio2VoiceCallback *cb) { tt::AppCall app; cb->OnVoiceProcessingPassEnd(); });
 }
 
@@ -926,7 +959,7 @@ static inline float clamp_sample(float s)
     return !(s >= -1.0f) ? (s < -1.0f ? -1.0f : 0.0f) : (s > 1.0f ? 1.0f : s);
 }
 
-static void clamp_to_master(float *master_out, UINT32 master_frames, UINT32 in_ch, const std::vector<float> &buf, UINT32 m_och)
+static void clamp_to_master(float *master_out, UINT32 master_frames, UINT32 in_ch, const FloatBuf &buf, UINT32 m_och)
 {
     size_t total = (size_t)master_frames * in_ch;
     if (m_och == in_ch && total <= buf.size()) {
@@ -947,7 +980,11 @@ void Engine::process_mix(Voice *v, float *master_out, UINT32 master_frames)
 {
     v->walk &= (uint8_t)~Voice::TO_COME;
     UINT32 n = pass_frames(v->in_rate, pass), c = v->in_ch;
-    std::vector<float> *buf = &v->in;
+    FloatBuf *buf = &v->in;
+    if (buf->size() < (size_t)n * c) {
+        if (v->kind == MASTER && master_out) memset(master_out, 0, (size_t)master_frames * v->in_ch * sizeof(float));
+        return;
+    }
     bool use_filt = v->kind == SUBMIX && (v->flags & XAUDIO2_VOICE_USEFILTER);
     if (v->fx.empty()) {
         XAUDIO2_FILTER_PARAMETERS filt = v->now().filt;
@@ -965,12 +1002,14 @@ void Engine::process_mix(Voice *v, float *master_out, UINT32 master_frames)
             } else if (orate == v->in_rate) {
                 mix_to_sends_unlocked(v, buf->data(), n, c);
             } else {
-                if (v->rs.ch != c) v->rs.reset(c);
-                v->rs.push(buf->data(), n);
-                v->mix_buf.resize((size_t)on * c);
-                UINT32 made = v->rs.run(v->mix_buf.data(), on, (double)v->in_rate / orate, nullptr);
-                if (made < on) memset(v->mix_buf.data() + (size_t)made * c, 0, (size_t)(on - made) * c * sizeof(float));
-                mix_to_sends_unlocked(v, v->mix_buf.data(), on, c);
+                size_t msz = 0;
+                if (tt::checked_mul((size_t)on, (size_t)c, &msz) && v->mix_buf.resize(msz)) {
+                    if (v->rs.ch != c) v->rs.reset(c);
+                    v->rs.push(buf->data(), n);
+                    UINT32 made = v->rs.run(v->mix_buf.data(), on, (double)v->in_rate / orate, nullptr);
+                    if (made < on) memset(v->mix_buf.data() + (size_t)made * c, 0, (size_t)(on - made) * c * sizeof(float));
+                    mix_to_sends_unlocked(v, v->mix_buf.data(), on, c);
+                }
             }
         });
         clear_busy(&dsp_busy);
@@ -998,12 +1037,14 @@ void Engine::process_mix(Voice *v, float *master_out, UINT32 master_frames)
         } else if (orate == v->in_rate) {
             mix_to_sends_unlocked(v, buf->data(), n, c);
         } else {
-            if (v->rs.ch != c) v->rs.reset(c);
-            v->rs.push(buf->data(), n);
-            v->mix_buf.resize((size_t)on * c);
-            UINT32 made = v->rs.run(v->mix_buf.data(), on, (double)v->in_rate / orate, nullptr);
-            if (made < on) memset(v->mix_buf.data() + (size_t)made * c, 0, (size_t)(on - made) * c * sizeof(float));
-            mix_to_sends_unlocked(v, v->mix_buf.data(), on, c);
+            size_t msz = 0;
+            if (tt::checked_mul((size_t)on, (size_t)c, &msz) && v->mix_buf.resize(msz)) {
+                if (v->rs.ch != c) v->rs.reset(c);
+                v->rs.push(buf->data(), n);
+                UINT32 made = v->rs.run(v->mix_buf.data(), on, (double)v->in_rate / orate, nullptr);
+                if (made < on) memset(v->mix_buf.data() + (size_t)made * c, 0, (size_t)(on - made) * c * sizeof(float));
+                mix_to_sends_unlocked(v, v->mix_buf.data(), on, c);
+            }
         }
     });
     clear_busy(&dsp_busy);
@@ -1031,7 +1072,11 @@ void Engine::process_pass(float *out, UINT32 frames)
     order.assign(voices.begin(), voices.end());   /* voices created by callbacks start with the next pass */
     for (Voice *v : order) {
         v->walk = Voice::TO_COME;
-        if (v->kind != SOURCE && !v->dead) v->in.assign((size_t)pass_frames(v->in_rate, pass) * v->in_ch, 0.0f);
+        if (v->kind != SOURCE && !v->dead) {
+            size_t isz = 0;
+            if (!tt::checked_mul((size_t)pass_frames(v->in_rate, pass), (size_t)v->in_ch, &isz) || !v->in.assign_zero(isz))
+                v->in.shrink_len(0);
+        }
     }
     for (Voice *v : order) if (v->kind == SOURCE && !v->dead && !quit) process_source(v);
     if (!quit) {   /* after the final Release no effect (XAPO) and no callback runs */

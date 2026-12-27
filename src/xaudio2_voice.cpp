@@ -447,10 +447,8 @@ public:
         { EngineHold l(e()->lock); v = v_->vol; }
         *vol = v;
     }
-    HRESULT WINAPI TT_NOSP SetChannelVolumes(UINT32 n, const float *vols, UINT32 opset) override
+    WINAPI TT_NOSP __attribute__((noinline)) HRESULT set_chvol_body(UINT32 n, const float *vols, UINT32 opset)
     {
-        if (__builtin_expect(!vols || !n || n > XAUDIO2_MAX_AUDIO_CHANNELS || !probe_r(vols, (size_t)n * sizeof(float)), 0))
-            return XAUDIO2_E_INVALID_CALL;
         float lv[XAUDIO2_MAX_AUDIO_CHANNELS];
         for (UINT32 i = 0; i < n; i++) {
             float f = vols[i];
@@ -463,6 +461,12 @@ public:
         if (__builtin_expect(n != ch, 0)) return XAUDIO2_E_INVALID_CALL;
         for (UINT32 i = 0; i < n; i++) v_->chvol[i] = lv[i];
         return S_OK;
+    }
+    HRESULT WINAPI TT_NOSP SetChannelVolumes(UINT32 n, const float *vols, UINT32 opset) override
+    {
+        if (__builtin_expect(!vols || !n || n > XAUDIO2_MAX_AUDIO_CHANNELS || !probe_r(vols, (size_t)n * sizeof(float)), 0))
+            return XAUDIO2_E_INVALID_CALL;
+        return set_chvol_body(n, vols, opset);
     }
     void WINAPI TT_NOSP GetChannelVolumes(UINT32 n, float *vols) override
     {
@@ -766,9 +770,8 @@ public:
         v_->started = false; v_->tails = flags ? TAIL_PASSES : 0;
         return S_OK;
     }
-    HRESULT WINAPI TT_NOSP SubmitSourceBuffer(const XAUDIO2_BUFFER *b, const XAUDIO2_BUFFER_WMA *wma) override
+    WINAPI TT_NOSP __attribute__((noinline)) HRESULT submit_source_body(const XAUDIO2_BUFFER *b, const XAUDIO2_BUFFER_WMA *wma)
     {
-        if (__builtin_expect(!b || !probe_r(b, sizeof *b), 0)) return XAUDIO2_E_INVALID_CALL;
         XAUDIO2_BUFFER bl = *b;
         if (__builtin_expect(!bl.pAudioData || !bl.AudioBytes || bl.AudioBytes > 0x80000000u || (bl.Flags & ~XAUDIO2_END_OF_STREAM) ||
                              !probe_r(bl.pAudioData, bl.AudioBytes), 0))
@@ -812,6 +815,11 @@ public:
         if (__builtin_expect(!v_->q.try_push_back(std::move(q)), 0)) return E_OUTOFMEMORY;
         v_->publish_state();
         return S_OK;
+    }
+    HRESULT WINAPI TT_NOSP SubmitSourceBuffer(const XAUDIO2_BUFFER *b, const XAUDIO2_BUFFER_WMA *wma) override
+    {
+        if (__builtin_expect(!b || !probe_r(b, sizeof *b), 0)) return XAUDIO2_E_INVALID_CALL;
+        return submit_source_body(b, wma);
     }
     HRESULT WINAPI FlushSourceBuffers() override
     {
@@ -995,7 +1003,7 @@ public:
         }
         v->kind = SOURCE; v->e = e; v->flags = flags; v->cb = cb; v->max_ratio = max_ratio;
         v->in_ch = v->out_ch = v->fmt.ch; v->in_rate = v->fmt.rate; v->in_mask = v->fmt.mask;
-        v->rs.reset(v->in_ch);
+        if (!v->rs.reset(v->in_ch)) { v_undo.end(); tt_xa_codec_close(v->codec); delete v; return E_OUTOFMEMORY; }
         FxHold nfx;
         if (!nfx) { v_undo.end(); tt_xa_codec_close(v->codec); delete v; return E_OUTOFMEMORY; }
         UINT32 fx_rate = v->in_rate, out_ch = v->in_ch;
@@ -1032,6 +1040,7 @@ public:
                     v->free_iface = [](IXAudio2Voice *i) { delete static_cast<SourceVoice *>(i); };
                     v->fx.swap(nfx.vec());
                     v->fx_rate = fx_rate;
+                    v->presize_dsp(cur_rate, !v->fx.empty());
                     e->voices.push_back(v);
                     v_undo.end();
                     break;
@@ -1090,6 +1099,7 @@ public:
                         v->free_iface = [](IXAudio2Voice *i) { delete static_cast<SubmixVoice *>(i); };
                         v->fx.swap(nfx.vec());
                         v->fx_rate = rate;
+                        v->presize_dsp(e->out_rate(v), !v->fx.empty());
                         e->voices.push_back(v);
                     }
                 } else {
@@ -1164,6 +1174,7 @@ public:
                         v->fx.swap(nfx.vec());
                         v->fx_rate = v->in_rate;
                     }
+                    v->presize_dsp(v->in_rate, !v->fx.empty());
                     e->voices.push_back(v);
                     e->master = v;
                     need_sync = e->running;

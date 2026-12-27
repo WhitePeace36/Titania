@@ -20,6 +20,7 @@
 #include "util/call_refs.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
+#include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/guest_raise.h"
@@ -39,6 +40,11 @@ extern bool tt_process_only_exiter(void);
 #include <math.h>
 
 /* Direct3D 9 slices the VMR calls (SDK vtable order up to the last method used) */
+struct StackGuid {
+    GUID g;
+    __attribute__((always_inline)) StackGuid(const GUID &src) : g(src) { asm volatile("" : "+m"(g)); }
+    __attribute__((always_inline)) operator const GUID &() const { return g; }
+};
 struct D3DSURFACE_DESC_ { UINT Format, Type; DWORD Usage; UINT Pool, MultiSampleType; DWORD MultiSampleQuality; UINT Width, Height; };
 struct D3DLOCKED_RECT_ { INT Pitch; void *pBits; };
 struct IDirect3DSurface9_ : tt::IUnknown {
@@ -1682,6 +1688,14 @@ public:
     }
 
     /* ---- types ---- */
+    static bool dims_fit(LONG w, LONG h, size_t bpp)
+    {
+        if (w <= 0 || h <= 0) return false;
+        size_t row = 0, total = 0;
+        if (!tt::checked_mul((size_t)(uint32_t)w, bpp, &row) || !tt::checked_add(row, (size_t)3u, &row)) return false;
+        row &= ~(size_t)3u;
+        return tt::checked_mul(row, (size_t)(uint32_t)h, &total);
+    }
     HRESULT accept(const AM_MEDIA_TYPE *mt) override
     {
         if (!(mt->majortype == MEDIATYPE_Video)) return S_FALSE;
@@ -1699,7 +1713,7 @@ public:
                 if (b->biBitCount == 0 && b->biWidth >= 0 && b->biHeight != INT32_MIN) return S_OK;
                 if (b->biWidth <= 0 || !b->biHeight || b->biHeight == INT32_MIN) return S_FALSE;
                 LONG ah = b->biHeight < 0 ? -b->biHeight : b->biHeight;
-                if (b->biWidth > 16384 || ah > 16384) return S_FALSE;
+                if (!dims_fit(b->biWidth, ah, 4)) return S_FALSE;
                 if (b->biBitCount == 32 || b->biBitCount == 24) return S_OK;
                 if (known_rgb && (b->biBitCount == 16 || b->biBitCount == 15)) return S_OK;
                 return S_FALSE;
@@ -1707,7 +1721,7 @@ public:
             if (!known_yuv) return S_FALSE;
             if (b->biWidth <= 0 || !b->biHeight || b->biHeight == INT32_MIN) return S_FALSE;
             LONG ah = b->biHeight < 0 ? -b->biHeight : b->biHeight;
-            if (b->biWidth > 16384 || ah > 16384) return S_FALSE;
+            if (!dims_fit(b->biWidth, ah, 2)) return S_FALSE;
             return b->biBitCount == 16 ? S_OK : S_FALSE;
         }
         if (kind_ == KIND_VMR9) {
@@ -1722,7 +1736,7 @@ public:
             if (b->biBitCount == 0 && b->biWidth >= 0 && b->biHeight != INT32_MIN) return S_OK;
             if (b->biWidth <= 0 || !b->biHeight || b->biHeight == INT32_MIN) return S_FALSE;
             LONG ah = b->biHeight < 0 ? -b->biHeight : b->biHeight;
-            if (b->biWidth > 16384 || ah > 16384) return S_FALSE;
+            if (!dims_fit(b->biWidth, ah, (ok_rl && b->biBitCount == 12) ? 2 : 4)) return S_FALSE;
             if (b->biBitCount != 32 && b->biBitCount != 24 && b->biBitCount != 16 && b->biBitCount != 15 && !(ok_rl && b->biBitCount == 12)) return S_FALSE;
             return S_OK;
         }
@@ -1734,7 +1748,7 @@ public:
         if (b->biBitCount == 0 && b->biWidth >= 0 && b->biHeight != INT32_MIN) return S_OK;
         if (b->biWidth <= 0 || !b->biHeight || b->biHeight == INT32_MIN) return S_FALSE;
         LONG ah = b->biHeight < 0 ? -b->biHeight : b->biHeight;
-        if (b->biWidth > 16384 || ah > 16384) return S_FALSE;
+        if (!dims_fit(b->biWidth, ah, 4)) return S_FALSE;
         if (b->biBitCount != 32 && b->biBitCount != 24 && b->biBitCount != 16 && b->biBitCount != 15 && b->biBitCount != 8) return S_FALSE;
         return S_OK;
     }
@@ -1778,6 +1792,7 @@ public:
     }
     void free_surfaces7()
     {
+        tt::CallRefs refs;
         DsrRefPtr<Surfaces7Box> old_s7;
         ApBox *a7_box = nullptr;
         DWORD_PTR id7 = 0;
@@ -1792,10 +1807,11 @@ public:
                 ap7_allocated_ = false;
             }
         }
+        if (a7_box) refs.hold(a7_box, [](void *x) { static_cast<ApBox *>(x)->unpin(); });
         old_s7.reset();
         if (a7_box) {
-            static_cast<IVMRSurfaceAllocator7_ *>(a7_box->p)->FreeSurface(id7);
-            a7_box->unpin();
+            auto *a7 = static_cast<IVMRSurfaceAllocator7_ *>(a7_box->p);
+            if (tt_probe_com_slots(a7, { 4 })) { tt::AppCall app; a7->FreeSurface(id7); }
         }
     }
     void disconnected() override
@@ -1853,7 +1869,6 @@ public:
         const BITMAPINFOHEADER_ *b = mt_bih(&in_->mt_);
         if (!b || b->biWidth <= 0 || !b->biHeight || b->biHeight == INT32_MIN) return;
         LONG rows = b->biHeight < 0 ? -b->biHeight : b->biHeight;
-        if (b->biWidth > 16384 || rows > 16384) return;
         const GUID &sub = in_->mt_.subtype;
         bool is_nv12 = (sub == MEDIASUBTYPE_NV12);
         bool is_yv12 = (sub == MEDIASUBTYPE_YV12);
@@ -1861,30 +1876,37 @@ public:
         bool is_uyvy = (sub == MEDIASUBTYPE_UYVY_r);
         if (mode_ == VMRMode_Renderless && (kind_ == KIND_VMR7 || kind_ == KIND_VMR9) &&
             (b->biBitCount == 0 || b->biBitCount == 12 || is_uyvy || is_yuy2 || is_nv12 || is_yv12)) {
-            size_t src_stride = 0;
-            uint64_t total64 = 0;
+            size_t src_stride = 0, total = 0;
+            bool size_ok = false;
+            size_t bw = (size_t)(uint32_t)b->biWidth, rh = (size_t)(uint32_t)rows;
             if (is_nv12) {
-                src_stride = (size_t)(uint32_t)b->biWidth;
-                uint64_t uv_h = ((uint64_t)(uint32_t)rows + 1ull) / 2ull;
-                total64 = (uint64_t)src_stride * ((uint64_t)(uint32_t)rows + uv_h);
+                src_stride = bw;
+                size_t uv_h = rh / 2u + (rh & 1u), tot_h = 0;
+                size_ok = tt::checked_add(rh, uv_h, &tot_h) && tt::checked_mul(src_stride, tot_h, &total);
             } else if (is_yv12) {
-                src_stride = (size_t)(uint32_t)b->biWidth;
-                uint64_t uv_stride = ((uint64_t)src_stride + 1ull) / 2ull;
-                uint64_t uv_h = ((uint64_t)(uint32_t)rows + 1ull) / 2ull;
-                total64 = (uint64_t)src_stride * (uint64_t)(uint32_t)rows + 2ull * uv_stride * uv_h;
+                src_stride = bw;
+                size_t uv_stride = bw / 2u + (bw & 1u), uv_h = rh / 2u + (rh & 1u);
+                size_t y_bytes = 0, uv_bytes = 0, uv2 = 0;
+                size_ok = tt::checked_mul(src_stride, rh, &y_bytes) &&
+                          tt::checked_mul(uv_stride, uv_h, &uv_bytes) &&
+                          tt::checked_mul(uv_bytes, (size_t)2u, &uv2) &&
+                          tt::checked_add(y_bytes, uv2, &total);
             } else if (is_yuy2 || is_uyvy) {
-                src_stride = (size_t)(((uint64_t)(uint32_t)b->biWidth * 2ull + 3ull) & ~3ull);
-                total64 = (uint64_t)src_stride * (uint64_t)(uint32_t)rows;
+                size_t row = 0;
+                if (tt::checked_mul(bw, (size_t)2u, &row) && tt::checked_add(row, (size_t)3u, &row)) {
+                    src_stride = row & ~(size_t)3u;
+                    size_ok = tt::checked_mul(src_stride, rh, &total);
+                }
             }
             LONG actual = s->GetActualDataLength();
             LONG fw, fh;
             { tt::ScopedLock l(frame_lock_); fw = w_; fh = h_; take_next_locked(); }
             fill_.clear();
-            if (total64 > 0 && actual >= 0 && (uint64_t)actual >= total64 && total64 <= SIZE_MAX) {
-                FrameBuf *rb = FrameBuf::alloc((size_t)total64);
+            if (size_ok && total > 0 && actual >= 0 && (size_t)(uint32_t)actual >= total) {
+                FrameBuf *rb = FrameBuf::alloc(total);
                 if (rb) {
                     tt::UnwindUndo rb_undo(rb, [](void *x) { static_cast<FrameBuf *>(x)->unpin(); }, false);
-                    tt_guest_read(rb->p, p, (size_t)total64);
+                    tt_guest_read(rb->p, p, total);
                     rb_undo.end();
                     fill_raw_.reset(rb);
                     next_raw_sub_ = sub;
@@ -1910,30 +1932,33 @@ public:
         }
         DWORD bpp = b->biBitCount == 8 ? 1 : (b->biBitCount == 16 || b->biBitCount == 15) ? 2 : b->biBitCount == 24 ? 3 : b->biBitCount == 32 ? 4 : 0;
         if (!bpp) return;
-        uint64_t stride64 = ((uint64_t)(uint32_t)b->biWidth * bpp + 3u) & ~3ull;
-        uint64_t total64 = stride64 * (uint64_t)(uint32_t)rows;
+        size_t stride = 0, total = 0;
+        if (!tt::checked_mul((size_t)(uint32_t)b->biWidth, (size_t)bpp, &stride) ||
+            !tt::checked_add(stride, (size_t)3u, &stride)) return;
+        stride &= ~(size_t)3u;
+        if (!tt::checked_mul(stride, (size_t)(uint32_t)rows, &total)) return;
         LONG actual = s->GetActualDataLength();
-        if (actual < 0 || (uint64_t)actual < total64 || total64 > SIZE_MAX) return;
-        if (kind_ == KIND_VR && !tt_mem_readable(p, (size_t)total64)) return;   /* Receive takes it, nothing is drawn (Win11 26100) */
-        size_t stride = (size_t)stride64;
+        if (actual < 0 || (size_t)(uint32_t)actual < total) return;
+        if (kind_ == KIND_VR && !tt_mem_readable(p, total)) return;   /* Receive takes it, nothing is drawn (Win11 26100) */
         LONG fw, fh;
-        uint64_t dst_bytes;
+        size_t dst_bytes = 0;
         {
             tt::ScopedLock l(frame_lock_);
             fw = w_; fh = h_;
-            if (rows < fh || fw <= 0 || fh <= 0 || fw > b->biWidth || fw > 16384 || fh > 16384) return;
-            dst_bytes = (uint64_t)(uint32_t)fw * (uint64_t)(uint32_t)fh * 4ull;
-            if (dst_bytes > SIZE_MAX) return;
+            if (rows < fh || fw <= 0 || fh <= 0 || fw > b->biWidth) return;
+            size_t px = 0;
+            if (!tt::checked_mul((size_t)(uint32_t)fw, (size_t)(uint32_t)fh, &px) ||
+                !tt::checked_mul(px, (size_t)4u, &dst_bytes)) return;
             take_next_locked();
         }
-        FrameBuf *src_b = FrameBuf::alloc((size_t)total64);
+        FrameBuf *src_b = FrameBuf::alloc(total);
         if (!src_b) return;
         {
             tt::UnwindUndo sb_undo(src_b, [](void *x) { static_cast<FrameBuf *>(x)->unpin(); }, false);
-            tt_guest_read(src_b->p, p, (size_t)total64);
+            tt_guest_read(src_b->p, p, total);
             sb_undo.end();
         }
-        if (!fill_.ensure_unique((size_t)dst_bytes)) { src_b->unpin(); return; }
+        if (!fill_.ensure_unique(dst_bytes)) { src_b->unpin(); return; }
         const BYTE *sp = src_b->p;
         size_t wu = (size_t)(uint32_t)fw;
         for (LONG y = 0; y < fh; y++) {
@@ -2317,6 +2342,7 @@ public:
     HRESULT init_surfaces7(DWORD req_bufs)
     {
         if (!req_bufs) req_bufs = 1;
+        tt::CallRefs refs;
         ApBox *a7_box = nullptr;
         bool need_pres = false;
         DWORD_PTR id = 0;
@@ -2340,69 +2366,82 @@ public:
             info.dwInterlaceFlags = 0;
             info.szNativeSize = { w_, h_ };
         }
+        refs.hold(a7_box, [](void *x) { static_cast<ApBox *>(x)->unpin(); });
         auto *a7 = static_cast<IVMRSurfaceAllocator7_ *>(a7_box->p);
-        if (need_pres) {
+        if (need_pres && tt_probe_com_slots(a7, {})) {
             IVMRImagePresenter7_ *pr = nullptr;
-            if (a7->QueryInterface(IID_IVMRImagePresenter7_, (void **)&pr) >= 0 && pr) {
-                ApBox *pb = ApBox::adopt(pr);
-                if (pb) {
-                    ApBox *drop = nullptr;
-                    {
-                        tt::ScopedLock p(present_lock_);
-                        if (alloc7_box_ == a7_box && !pres7_box_) pres7_box_ = pb;
-                        else drop = pb;
+            HRESULT qhr;
+            { tt::AppCall app; qhr = a7->QueryInterface(StackGuid(IID_IVMRImagePresenter7_), (void **)&pr); }
+            if (qhr >= 0 && pr) {
+                if (!tt_probe_com_slots(pr, { 3, 4, 5 })) {
+                    tt::com_release_safe(pr);
+                } else {
+                    ApBox *pb = ApBox::adopt(pr);
+                    if (pb) {
+                        ApBox *drop = nullptr;
+                        {
+                            tt::ScopedLock p(present_lock_);
+                            if (alloc7_box_ == a7_box && !pres7_box_) pres7_box_ = pb;
+                            else drop = pb;
+                        }
+                        if (drop) drop->unpin();
                     }
-                    if (drop) drop->unpin();
                 }
             }
         }
+        if (!tt_probe_com_slots(a7, { 3 })) return E_FAIL;
         DWORD n = req_bufs;
         void *front_raw = nullptr;
-        HRESULT hr = a7->AllocateSurface(id, &info, &n, &front_raw);
-        if (hr < 0 || !front_raw) {
-            a7_box->unpin();
-            return hr < 0 ? hr : E_FAIL;
-        }
-        DsrRefPtr<Surfaces7Box> box(new (std::nothrow) Surfaces7Box());
-        if (!box) {
-            a7->FreeSurface(id);
-            a7_box->unpin();
+        HRESULT hr;
+        { tt::AppCall app; hr = a7->AllocateSurface(id, &info, &n, &front_raw); }
+        if (hr < 0 || !front_raw) return hr < 0 ? hr : E_FAIL;
+        Surfaces7Box *box_raw = new (std::nothrow) Surfaces7Box();
+        if (!box_raw) {
+            if (tt_probe_com_slots(a7, { 4 })) { tt::AppCall app; a7->FreeSurface(id); }
             return E_OUTOFMEMORY;
         }
+        auto drop_s7 = [](void *x) {
+            auto *b = static_cast<Surfaces7Box *>(x);
+            if (b->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete b;
+        };
+        refs.hold(box_raw, drop_s7);
         auto *front = static_cast<IDirectDrawSurface7_r_ *>(front_raw);
-        box->v.push_back(front);
+        box_raw->v.push_back(front);
         IDirectDrawSurface7_r_ *cur = front;
         DWORD limit = std::min(n, kMaxVmrSurfaces);
         for (DWORD i = 1; i < limit; ++i) {
+            if (!tt_probe_com_slots(cur, { 12 })) break;
             DDSCAPS2_VMR7 caps{};
             caps.dwCaps = 0x10u /* DDSCAPS_FLIP */;
             IDirectDrawSurface7_r_ *nxt = nullptr;
-            HRESULT ghr = cur->GetAttachedSurface(&caps, &nxt);
+            HRESULT ghr;
+            { tt::AppCall app; ghr = cur->GetAttachedSurface(&caps, &nxt); }
             if (ghr < 0 || !nxt || nxt == front) {
-                if (ghr >= 0 && nxt) nxt->Release();
+                if (ghr >= 0 && nxt) tt::com_release_safe(nxt);
                 break;
             }
-            box->v.push_back(nxt);
+            box_raw->v.push_back(nxt);
             cur = nxt;
         }
-        DsrRefPtr<Surfaces7Box> old_box;
+        Surfaces7Box *old_raw = nullptr;
         bool committed = false;
         {
             tt::ScopedLock p(present_lock_);
             if (alloc7_box_ == a7_box) {
-                old_box.swap(surfaces7_);
-                surfaces7_ = std::move(box);
+                old_raw = surfaces7_.p;
+                surfaces7_.p = box_raw;
+                refs.give(box_raw);
                 present7_idx_ = 0;
                 ap7_allocated_ = true;
                 req_buffers_ = req_bufs;
                 committed = true;
-            } else {
-                old_box = std::move(box);
             }
         }
-        old_box.reset();
-        if (!committed) a7->FreeSurface(id);
-        a7_box->unpin();
+        if (old_raw) refs.hold(old_raw, drop_s7);
+        if (!committed) {
+            refs.undo(box_raw);
+            if (tt_probe_com_slots(a7, { 4 })) { tt::AppCall app; a7->FreeSurface(id); }
+        }
         return committed ? S_OK : VFW_E_WRONG_STATE;
     }
     void present7()

@@ -17397,3 +17397,9 @@ src/d3d10.cpp                        ^test_h20_s2_gfx_p2_1440\b
 src/d3drm.cpp                        ^test_h20_s2_gfx_p2_1440\b
 src/directml.cpp                     ^test_h20_s2_gfx_p2_1440\b
 tests/test_h20_s2_gfx_p2_1440.c      ^test_h20_s2_gfx_p2_1440\b
+src/dshow_render.cpp                 ^test_h21_s6_p0_media_1440\b
+src/quartz.cpp                       ^test_h21_s6_p0_media_1440\b
+src/xaudio2_internal.h               ^test_h21_s6_p0_media_1440\b
+src/xaudio2.cpp                      ^test_h21_s6_p0_media_1440\b
+src/xaudio2_voice.cpp                ^test_h21_s6_p0_media_1440\b
+tests/test_h21_s6_p0_media_1440.c    ^test_h21_s6_p0_media_1440\b

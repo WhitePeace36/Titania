@@ -223,30 +223,100 @@ constexpr UINT32 XMA_PACKET = 2048;
 inline bool compressed(const SrcFormat &f) { return f.tag == WAVE_FORMAT_WMAUDIO2 || f.tag == WAVE_FORMAT_WMAUDIO3 || f.tag == WAVE_FORMAT_XMA2; }
 inline UINT32 packet_bytes(const SrcFormat &f) { return f.tag == WAVE_FORMAT_XMA2 ? XMA_PACKET : f.block; }
 struct Svf { float low = 0, band = 0; };
+/* Fallible float buffer for the real-time DSP thread (-fno-exceptions): retains capacity across passes
+ * so pre-sized voices do zero heap allocations on DSP, and fails cleanly instead of aborting on OOM. */
+struct FloatBuf {
+    float *p = nullptr;
+    size_t n = 0, cap = 0;
+    FloatBuf() = default;
+    FloatBuf(const FloatBuf &) = delete;
+    FloatBuf &operator=(const FloatBuf &) = delete;
+    ~FloatBuf() { free(p); }
+    float *data() { return p; }
+    const float *data() const { return p; }
+    size_t size() const { return n; }
+    float &operator[](size_t i) { return p[i]; }
+    const float &operator[](size_t i) const { return p[i]; }
+    bool reserve(size_t want)
+    {
+        if (want <= cap) return true;
+        size_t nc = want;
+        if (cap && cap <= SIZE_MAX / 2u && nc < cap + cap / 2u) nc = cap + cap / 2u;
+        size_t bytes = 0;
+        if (!tt::checked_mul(nc, sizeof(float), &bytes)) {
+            nc = want;
+            if (!tt::checked_mul(nc, sizeof(float), &bytes)) return false;
+        }
+        float *q = (float *)realloc(p, bytes);
+        if (!q && nc > want) {
+            nc = want;
+            if (!tt::checked_mul(nc, sizeof(float), &bytes)) return false;
+            q = (float *)realloc(p, bytes);
+        }
+        if (!q) return false;
+        p = q; cap = nc;
+        return true;
+    }
+    bool resize(size_t cnt) { if (!reserve(cnt)) return false; n = cnt; return true; }
+    bool assign_zero(size_t cnt) { if (!resize(cnt)) return false; if (cnt) memset(p, 0, cnt * sizeof(float)); return true; }
+    bool assign_copy(const float *src, size_t cnt) { if (!resize(cnt)) return false; if (cnt) memcpy(p, src, cnt * sizeof(float)); return true; }
+    void shrink_len(size_t cnt) { if (cnt < n) n = cnt; }
+};
 struct Resampler {
-    std::vector<float> fifo;   /* frames x ch */
+    FloatBuf fifo;   /* frames x ch */
     UINT32 frames = 0, ch = 0, pad = 0;
     double pos = 1.0;
-    void reset(UINT32 c) { ch = c; fifo.assign(ch, 0.0f); frames = 1; pos = 1.0; pad = 0; }
+    bool reset(UINT32 c)
+    {
+        ch = c;
+        if (!fifo.assign_zero(c)) { frames = 0; pos = 1.0; pad = 0; return false; }
+        frames = 1; pos = 1.0; pad = 0;
+        return true;
+    }
     /* frames of the stream not played yet */
-    UINT32 unplayed() const { UINT32 i = (UINT32)pos, end = frames - pad; return end > i ? end - i : 0; }
-    void pad_to(UINT32 need) { if (frames < need) { UINT32 n = need - frames; push(nullptr, n); pad += n; } }
+    UINT32 unplayed() const { UINT32 i = (UINT32)pos, end = frames > pad ? frames - pad : 0; return end > i ? end - i : 0; }
+    bool pad_to(UINT32 need)
+    {
+        if (frames < need) {
+            UINT32 n = need - frames;
+            if (!push(nullptr, n)) return false;
+            pad += n;
+        }
+        return true;
+    }
     void unpad()
     {
         if (!pad) return;
-        frames -= pad; pad = 0;
-        fifo.resize((size_t)frames * ch);
+        frames = frames > pad ? frames - pad : 0;
+        pad = 0;
+        fifo.shrink_len((size_t)frames * ch);
         if (pos > frames) pos = frames;
     }
-    void push(const float *src, UINT32 n)
+    bool push(const float *src, UINT32 n)
     {
-        if (!n) return;
-        fifo.resize((size_t)(frames + n) * ch);
+        if (!n) return true;
+        UINT32 nf = 0;
+        size_t need_floats = 0;
+        if (!tt::checked_add(frames, n, &nf) || !tt::checked_mul((size_t)nf, (size_t)ch, &need_floats))
+            return false;
+        if (!fifo.resize(need_floats)) return false;
         if (src) memcpy(fifo.data() + (size_t)frames * ch, src, (size_t)n * ch * sizeof(float));
         else memset(fifo.data() + (size_t)frames * ch, 0, (size_t)n * ch * sizeof(float));
-        frames += n;
+        frames = nf;
+        return true;
     }
-    float *push_space(UINT32 n) { fifo.resize((size_t)(frames + n) * ch); float *p = fifo.data() + (size_t)frames * ch; frames += n; return p; }
+    float *push_space(UINT32 n)
+    {
+        if (!n) return fifo.data() + (size_t)frames * ch;
+        UINT32 nf = 0;
+        size_t need_floats = 0;
+        if (!tt::checked_add(frames, n, &nf) || !tt::checked_mul((size_t)nf, (size_t)ch, &need_floats))
+            return nullptr;
+        if (!fifo.resize(need_floats)) return nullptr;
+        float *p = fifo.data() + (size_t)frames * ch;
+        frames = nf;
+        return p;
+    }
     bool is_unity(double step) const
     {
         if (step != 1.0 || !(pos >= 0.0) || pos > (double)INT32_MAX) return false;
@@ -255,8 +325,13 @@ struct Resampler {
     /* input frames needed to produce n output frames at this step */
     UINT32 need(UINT32 n, double step) const
     {
-        if (is_unity(step)) return (UINT32)pos + n;
-        return (UINT32)(pos + (n ? n - 1 : 0) * step) + 3;
+        if (is_unity(step)) {
+            UINT32 out = 0;
+            return tt::checked_add((UINT32)pos, n, &out) ? out : UINT32_MAX;
+        }
+        double req = pos + (double)(n ? n - 1 : 0) * step + 3.0;
+        if (!(req >= 0.0) || req > (double)UINT32_MAX) return UINT32_MAX;
+        return (UINT32)req;
     }
     /* the weights of the four frames around a position, for one (float) or four (__m128) */
     template <class T> static __attribute__((always_inline)) inline void cubic(T t, T *c)
@@ -285,6 +360,7 @@ struct Resampler {
      * stream frames the read position passed (not the padding) */
     UINT32 run(float *out, UINT32 n, double step, UINT32 *consumed)
     {
+        if (!frames || !ch || !fifo.data()) { if (consumed) *consumed = 0; return 0; }
         UINT32 made = 0;
         double p = pos;
         if (is_unity(step)) {   /* rates match: a copy, exact */
@@ -296,8 +372,8 @@ struct Resampler {
             const float *f = fifo.data();
             for (; made + 4 <= n; made += 4) {   /* four output frames at a time, the same operations in the same order */
                 double p1 = p + step, p2 = p1 + step, p3 = p2 + step;
-                int i[4] = { (int)p, (int)p1, (int)p2, (int)p3 };
-                if ((UINT32)i[3] + 2 >= frames) break;
+                if (!(p >= 1.0) || p3 + 2.0 >= (double)frames) break;
+                UINT32 i[4] = { (UINT32)p, (UINT32)p1, (UINT32)p2, (UINT32)p3 };
                 __m128 c[4];
                 cubic(_mm_setr_ps((float)(p - i[0]), (float)(p1 - i[1]), (float)(p2 - i[2]), (float)(p3 - i[3])), c);
                 if (ch == 1) {
@@ -311,8 +387,8 @@ struct Resampler {
                 p = p3 + step;
             }
             for (; made < n; made++) {   /* the last ones */
+                if (!(p >= 1.0) || p + 2.0 >= (double)frames) break;
                 UINT32 i = (UINT32)p;
-                if (i + 2 >= frames) break;
                 float c[4];
                 cubic((float)(p - i), c);
                 const float *s0 = f + (size_t)(i - 1) * ch, *s1 = s0 + ch, *s2 = s1 + ch, *s3 = s2 + ch;
@@ -321,19 +397,19 @@ struct Resampler {
                 p += step;
             }
         }
-        UINT32 drop = (UINT32)p - 1;   /* keep one history frame */
+        UINT32 drop = p >= 1.0 ? (UINT32)p - 1 : 0;   /* keep one history frame */
         if (drop > frames - 1) drop = frames - 1;
-        UINT32 real_end = frames - pad, from = (UINT32)pos, to = (UINT32)p;
-        if (from > real_end) from = real_end;
-        if (to > real_end) to = real_end;
+        UINT32 real_end = frames > pad ? frames - pad : 0;
+        UINT32 from = pos >= 0.0 ? (pos < (double)real_end ? (UINT32)pos : real_end) : 0;
+        UINT32 to = p >= 0.0 ? (p < (double)real_end ? (UINT32)p : real_end) : 0;
         if (drop) {
             memmove(fifo.data(), fifo.data() + (size_t)drop * ch, (size_t)(frames - drop) * ch * sizeof(float));
             frames -= drop;
-            fifo.resize((size_t)frames * ch);
+            fifo.shrink_len((size_t)frames * ch);
             if (pad > frames - 1) pad = frames - 1;   /* the history frame is never removed as padding */
         }
         pos = p - drop;
-        if (consumed) *consumed = to - from;
+        if (consumed) *consumed = to > from ? to - from : 0;
         return made;
     }
 };
@@ -606,7 +682,7 @@ struct Voice : Settings {
     std::vector<Svf> fstate;
     SendList sends;
     std::vector<Fx> fx;
-    std::vector<float> in, a, b, tmp, mix_buf;   /* input mix (submix/master), work buffers */
+    FloatBuf in, a, b, tmp, mix_buf;   /* input mix (submix/master), work buffers */
     /* source voices */
     SrcFormat fmt;
     IXAudio2VoiceCallback *cb = nullptr;
@@ -635,7 +711,7 @@ struct Voice : Settings {
     }
     int cached_block = -1;
     const BYTE *cached_data = nullptr;
-    std::vector<float> blockbuf;
+    FloatBuf blockbuf;
     /* compressed sources: the decoder, the decoded frames from cbase on, the next packet to decode */
     tt_xa_codec *codec = nullptr;
     std::vector<float> cache;
@@ -654,6 +730,29 @@ struct Voice : Settings {
     uint32_t send_refcount = 0;        /* number of active sends targeting this voice */
     void (*free_iface)(IXAudio2Voice *) = nullptr;   /* frees the interface object (VoiceImpl subclass) */
     Voice() { for (float &v : chvol) v = 1.0f; }
+    /* Pre-size DSP buffers off the real-time audio thread for normal 10 ms quantum/channel counts. */
+    void presize_dsp(UINT32 out_r, bool has_fx)
+    {
+        UINT32 orate = out_r ? out_r : in_rate;
+        UINT32 in_q = in_rate / 100u + 4u;
+        UINT32 out_q = orate / 100u + 2u;
+        UINT32 mch = out_ch > in_ch ? out_ch : in_ch;
+        size_t sz = 0;
+        if (kind == SOURCE) {
+            if (tt::checked_mul((size_t)out_q, (size_t)mch, &sz)) a.reserve(sz);
+            if (has_fx && tt::checked_mul((size_t)out_q, (size_t)mch, &sz)) b.reserve(sz);
+            if (tt::checked_mul((size_t)in_q, (size_t)in_ch, &sz)) rs.fifo.reserve(sz);
+            if (fmt.tag == 2 && fmt.spb && tt::checked_mul((size_t)fmt.spb, (size_t)fmt.ch, &sz)) blockbuf.reserve(sz);
+            if (tt::checked_mul((size_t)out_q, (size_t)mch, &sz)) tmp.reserve(sz);
+        } else {
+            if (tt::checked_mul((size_t)in_q, (size_t)in_ch, &sz)) in.reserve(sz);
+            if (has_fx && tt::checked_mul((size_t)in_q, (size_t)mch, &sz)) { a.reserve(sz); b.reserve(sz); }
+            if (kind == SUBMIX && orate != in_rate) {
+                if (tt::checked_mul((size_t)in_q, (size_t)mch, &sz)) rs.fifo.reserve(sz);
+                if (tt::checked_mul((size_t)out_q, (size_t)mch, &sz)) mix_buf.reserve(sz);
+            }
+        }
+    }
 };
 inline void SendList::swap(std::vector<Send> &other)
 {
@@ -1155,7 +1254,7 @@ public:
     void process_mix(Voice *v, float *master_out, UINT32 master_frames);
     void snapshot_sends(Voice *v);
     void mix_to_sends_unlocked(Voice *v, float *buf, UINT32 frames, UINT32 ch);
-    bool apply_fx(Voice *v, std::vector<float> *&buf, UINT32 frames, UINT32 *ch);
+    bool apply_fx(Voice *v, FloatBuf *&buf, UINT32 frames, UINT32 *ch);
     void mix_fx(Voice *v, UINT32 n);
     UINT32 out_rate(Voice *v) { return v->sends.empty() ? (v->kind == MASTER ? v->in_rate : v->in_rate) : v->sends[0].dst->in_rate; }
     bool decode(Voice *v, UINT32 need);
