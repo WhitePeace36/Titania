@@ -140,6 +140,41 @@ static DWORD WINAPI fls_conc_freer(LPVOID param)
     return 0;
 }
 
+/* Review regression (R1): RtlProcessFlsData(teb->FlsSlots, 1) -> callback calls ExitThread(0x42).
+ * tt_fls_thread_free frees TEB_FLS_DATA_ before tt_fls_thread_gone -> fls_run_end runs; must not UAF or recurse. */
+typedef VOID (WINAPI *pfn_RtlProcessFlsData)(PVOID, ULONG);
+static pfn_RtlProcessFlsData g_pRtlProcessFlsData = NULL;
+static DWORD g_exit_cb_slot = FLS_OUT_OF_INDEXES;
+static volatile LONG g_exit_cb_calls = 0;
+static void * volatile g_exit_cb_get = NULL;
+
+static void *read_teb_fls_slots(void)
+{
+    void *p = NULL;
+#ifdef _WIN64
+    __asm__ volatile ("mov %%gs:0x17C8, %0" : "=r"(p));
+#else
+    __asm__ volatile ("mov %%fs:0xFB4, %0" : "=r"(p));
+#endif
+    return p;
+}
+
+static VOID WINAPI fls_exit_in_cb(PVOID v)
+{
+    (void)v;
+    InterlockedIncrement(&g_exit_cb_calls);
+    g_exit_cb_get = FlsGetValue(g_exit_cb_slot);
+    ExitThread(0x42);
+}
+
+static DWORD WINAPI fls_exit_in_cb_worker(LPVOID param)
+{
+    FlsSetValue(g_exit_cb_slot, param);
+    void *fls = read_teb_fls_slots();
+    if (g_pRtlProcessFlsData && fls) g_pRtlProcessFlsData(fls, 1);
+    return 0x99;
+}
+
 static void test_s120_open_11_fls(void)
 {
     void *sentinel = (void *)(uintptr_t)0x5120BEEFu;
@@ -216,6 +251,38 @@ static void test_s120_open_11_fls(void)
     if (g_conc_in_cb_ev) CloseHandle(g_conc_in_cb_ev);
     if (g_conc_let_go_ev) CloseHandle(g_conc_let_go_ev);
     g_conc_slot = FLS_OUT_OF_INDEXES;
+
+    /* R1 review regression: RtlProcessFlsData(teb->FlsSlots, 1) -> callback calls ExitThread(0x42) */
+    HMODULE hnt = GetModuleHandleA("ntdll.dll");
+    g_pRtlProcessFlsData = hnt ? (pfn_RtlProcessFlsData)(void *)GetProcAddress(hnt, "RtlProcessFlsData") : NULL;
+    CHECK(g_pRtlProcessFlsData != NULL, "GetProcAddress(RtlProcessFlsData) failed");
+    if (g_pRtlProcessFlsData) {
+        g_exit_cb_slot = FlsAlloc(fls_exit_in_cb);
+        CHECK(g_exit_cb_slot != FLS_OUT_OF_INDEXES, "FlsAlloc exit_cb slot failed");
+        if (g_exit_cb_slot != FLS_OUT_OF_INDEXES) {
+            for (int iter = 0; iter < 16; iter++) {
+                void *tag = (void *)(uintptr_t)(0x5120E000u + (unsigned)iter);
+                g_exit_cb_calls = 0;
+                g_exit_cb_get = NULL;
+                HANDLE th = CreateThread(NULL, 0, fls_exit_in_cb_worker, tag, 0, NULL);
+                CHECK(th != NULL, "CreateThread exit_in_cb iter=%d failed", iter);
+                if (th) {
+                    DWORD ec = 0;
+                    CHECK(WaitForSingleObject(th, 5000) == WAIT_OBJECT_0, "exit_in_cb wait iter=%d failed", iter);
+                    CHECK(GetExitCodeThread(th, &ec) && ec == 0x42, "exit_in_cb iter=%d ec=0x%lx want 0x42", iter, (unsigned long)ec);
+                    CloseHandle(th);
+                }
+                /* Heap churn matching TEB_FLS_DATA / chunk sizes to catch UAF writes */
+                void *churn[8];
+                for (int k = 0; k < 8; k++) churn[k] = HeapAlloc(GetProcessHeap(), 0, 128);
+                for (int k = 0; k < 8; k++) if (churn[k]) HeapFree(GetProcessHeap(), 0, churn[k]);
+                CHECK(g_exit_cb_calls == 1, "exit_in_cb iter=%d calls=%ld want 1", iter, g_exit_cb_calls);
+                CHECK(g_exit_cb_get == tag, "exit_in_cb iter=%d get=%p want %p", iter, g_exit_cb_get, tag);
+            }
+            CHECK(FlsFree(g_exit_cb_slot), "FlsFree exit_cb slot failed");
+            g_exit_cb_slot = FLS_OUT_OF_INDEXES;
+        }
+    }
 }
 
 /* =========================================================================

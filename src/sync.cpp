@@ -7456,20 +7456,29 @@ static void fls_run_begin(DWORD slot, TEB_FLS_DATA_ *data)
     fls_runs.push_back({ slot, tt_current()->serial, data });
     __atomic_store_n(&fls_runs_n, (uint32_t)fls_runs.size(), __ATOMIC_RELEASE);
 }
-static void fls_run_end(uint64_t thread, bool all)   /* the thread's newest, or all */
+static bool fls_run_active(DWORD slot, TEB_FLS_DATA_ *data)
 {
+    for (const fls_run &r : fls_runs) if (r.slot == slot && r.data == data) return true;
+    return false;
+}
+static bool fls_run_end(uint64_t thread, bool all)   /* the thread's newest, or all; true if any entry's block was already freed */
+{
+    bool freed = false;
     for (size_t k = fls_runs.size(); k--; )
         if (fls_runs[k].thread == thread) {
             if (TEB_FLS_DATA_ *d = fls_runs[k].data) {
                 unsigned in_c = 0, c = fls_chunk_of(fls_runs[k].slot, &in_c);
                 if (void **dc = __atomic_load_n(&d->fls_data_chunks[c], __ATOMIC_ACQUIRE))
                     __atomic_store_n(&dc[in_c + 1], (void *)NULL, __ATOMIC_RELEASE);
+            } else {
+                freed = true;
             }
             fls_runs.erase(fls_runs.begin() + (ptrdiff_t)k);
             if (!all) break;
         }
     __atomic_store_n(&fls_runs_n, (uint32_t)fls_runs.size(), __ATOMIC_RELEASE);
     if (fls_waits) pthread_cond_broadcast(&fls_cond);
+    return freed;
 }
 void tt_fls_thread_gone(tt_thread *t)   /* it ended, perhaps in a callback */
 {
@@ -7546,9 +7555,7 @@ static WINAPI BOOL tt_FlsFree(DWORD i)
     pthread_mutex_lock(&fls_list_lock);
     for (FLS_LIST_ENTRY_ *e = g_fls_data.fls_list_head.Flink; e && e != &g_fls_data.fls_list_head; e = e->Flink) {
         TEB_FLS_DATA_ *d = (TEB_FLS_DATA_ *)e;
-        bool active = false;
-        for (const fls_run &r : fls_runs) if (r.slot == i && r.data == d) { active = true; break; }
-        if (active) continue;   /* callback already running on this block; fls_run_end clears slot & wakes fls_wait_runs */
+        if (fls_run_active(i, d)) continue;   /* callback already running on this block; fls_run_end clears slot & wakes fls_wait_runs */
         void **dc = __atomic_load_n(&d->fls_data_chunks[c], __ATOMIC_ACQUIRE);
         if (!dc) continue;
         void *v = __atomic_exchange_n(&dc[in_c + 1], (void *)NULL, __ATOMIC_ACQ_REL);
@@ -7685,11 +7692,16 @@ static void fls_run_callbacks(TEB_FLS_DATA_ *d)
                 continue;
             }
             /* Win11 26100 (sweep120 S120-NSC-43): keep slot readable via FlsGetValue during cb, clear in fls_run_end */
-            fls_run_begin((0x10u << c) - 0x10u + j, d);
+            DWORD slot = (0x10u << c) - 0x10u + j;
+            if (fls_run_active(slot, d)) continue;
+            fls_run_begin(slot, d);
             pthread_mutex_unlock(&tls_lock);
             if (tt_code_callable(cb)) { tt::AppCall app; ((fls_cb_t)cb)(v); }   /* (at the process's end the loader lock is held: a fault it handles was fatal) */
             pthread_mutex_lock(&tls_lock);
-            fls_run_end(tt_current()->serial, false);
+            if (fls_run_end(tt_current()->serial, false)) {
+                pthread_mutex_unlock(&tls_lock);
+                return;
+            }
         }
     }
     pthread_mutex_lock(&fls_list_lock);
@@ -7709,9 +7721,13 @@ static WINAPI void tt_RtlProcessFlsData(void *teb_fls_data, ULONG flags)
         fls_run_callbacks(d);
     }
     if (flags & 2) {
+        pthread_mutex_lock(&tls_lock);
         pthread_mutex_lock(&fls_list_lock);
         fls_unlink_locked(d);
         pthread_mutex_unlock(&fls_list_lock);
+        for (fls_run &r : fls_runs)
+            if (r.data == d) r.data = NULL;
+        pthread_mutex_unlock(&tls_lock);
         for (unsigned c = 0; c < FLS_CHUNKS; c++) {
             if (d->fls_data_chunks[c]) {
                 tt_heap_free(d->fls_data_chunks[c]);
