@@ -839,7 +839,12 @@ public:
             std::u16string s; if (!read_bstr_dc(v, s)) return E_INVALIDARG;
             return tt_mshtml_dom_get_elements_by_class(e_->tree_, s, out);
         }
-        HRESULT WINAPI createProcessingInstruction(BSTR, BSTR, void **p) override { if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER; *p = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI createProcessingInstruction(BSTR, BSTR, void **p) override
+        {
+            if (p && tt_mem_writable(p, sizeof(void *))) *p = nullptr;
+            /* Win11 26100 Trident (S143-RP-04): HTML documents return DOM_E_NOT_SUPPORTED_ERR */
+            return (HRESULT)0x80700009;
+        }
         HRESULT WINAPI adoptNode(void *src, void **out) override { return tt_mshtml_dom_adopt_node(e_->tree_, src, out); }
         HRESULT WINAPI put_onmssitemodejumplistitemremoved(VARIANT) override { return S_OK; }
         HRESULT WINAPI get_onmssitemodejumplistitemremoved(VARIANT *p) override { return var_null_dc(p); }
@@ -1463,7 +1468,14 @@ public:
         }
         HRESULT WINAPI ReactivateAndUndo() override { return E_NOTIMPL; }
         HRESULT WINAPI OnWindowMessage(UINT, WPARAM, LPARAM, LRESULT *p) override { if (p && tt_mem_writable(p, sizeof(LRESULT))) *p = 0; return S_FALSE; }
-        HRESULT WINAPI GetDropTarget(void **p) override { if (p && tt_mem_writable(p, sizeof(void *))) *p = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI GetDropTarget(void **p) override
+        {
+            if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
+            *p = nullptr;
+            e_->host_->host_addref();
+            *p = static_cast<IDropTarget_dc *>(&e_->drop_target_);
+            return S_OK;
+        }
     };
 
     struct InPlaceActiveSub final : IOleInPlaceActiveObject_dc {
@@ -1690,7 +1702,12 @@ public:
         HRESULT WINAPI UnRegisterForDirtyRange(DWORD) override { return E_NOTIMPL; }
         HRESULT WINAPI GetAndClearDirtyRange(DWORD, void *, void *) override { return E_NOTIMPL; }
         LONG    WINAPI GetVersionNumber() override { return 1; }
-        HRESULT WINAPI GetMasterElement(void **p) override { if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER; *p = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI GetMasterElement(void **p) override
+        {
+            if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
+            *p = nullptr;
+            return tt_mshtml_dom_get_document_element(e_->tree_, p);
+        }
     };
 
     struct TargetContSub final : ITargetContainer_dc {
@@ -1870,12 +1887,254 @@ public:
         }
     };
 
+    struct IDropTarget_dc : tt::IUnknown {
+        virtual HRESULT WINAPI DragEnter(void *pDataObj, DWORD grfKeyState, POINT pt, DWORD *pdwEffect) = 0;
+        virtual HRESULT WINAPI DragOver(DWORD grfKeyState, POINT pt, DWORD *pdwEffect) = 0;
+        virtual HRESULT WINAPI DragLeave() = 0;
+        virtual HRESULT WINAPI Drop(void *pDataObj, DWORD grfKeyState, POINT pt, DWORD *pdwEffect) = 0;
+    };
+    struct DropTargetSub final : IDropTarget_dc {
+        DocExtensionsImpl *e_; explicit DropTargetSub(DocExtensionsImpl *e) : e_(e) {}
+        DOC_IUNK_DELEGATE
+        HRESULT WINAPI DragEnter(void *, DWORD, POINT, DWORD *pdwEffect) override
+        {
+            if (pdwEffect && !tt_mem_writable(pdwEffect, sizeof(DWORD))) return E_POINTER;
+            if (pdwEffect) *pdwEffect = 0;
+            return S_OK;
+        }
+        HRESULT WINAPI DragOver(DWORD, POINT, DWORD *pdwEffect) override
+        {
+            if (pdwEffect && !tt_mem_writable(pdwEffect, sizeof(DWORD))) return E_POINTER;
+            if (pdwEffect) *pdwEffect = 0;
+            return S_OK;
+        }
+        HRESULT WINAPI DragLeave() override { return S_OK; }
+        HRESULT WINAPI Drop(void *, DWORD, POINT, DWORD *pdwEffect) override
+        {
+            if (pdwEffect && !tt_mem_writable(pdwEffect, sizeof(DWORD))) return E_POINTER;
+            if (pdwEffect) *pdwEffect = 0;
+            return S_OK;
+        }
+    };
+
+    struct ISelectionServices_dc : tt::IUnknown {
+        virtual HRESULT WINAPI SetSelectionType(DWORD eType, void *pIListener) = 0;
+        virtual HRESULT WINAPI GetMarkupContainer(void **ppIContainer) = 0;
+        virtual HRESULT WINAPI AddSegment(void *pIStart, void *pIEnd, void **ppISegmentAdded) = 0;
+        virtual HRESULT WINAPI AddElementSegment(void *pIElement, void **ppISegmentAdded) = 0;
+        virtual HRESULT WINAPI RemoveSegment(void *pISegment) = 0;
+        virtual HRESULT WINAPI GetSelectionServicesListener(void **ppISelectionServicesListener) = 0;
+    };
+    struct ISegment_dc : tt::IUnknown {
+        virtual HRESULT WINAPI GetPointers(void *pIStart, void *pIEnd) = 0;
+    };
+    struct IElementSegment_dc : ISegment_dc {
+        virtual HRESULT WINAPI GetElement(void **ppIElement) = 0;
+        virtual HRESULT WINAPI SetPrimary(BOOL fPrimary) = 0;
+        virtual HRESULT WINAPI IsPrimary(BOOL *pfPrimary) = 0;
+    };
+    struct SegmentObj final : IElementSegment_dc {
+        LONG refs_ = 1;
+        pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+        tt::ComBox<tt::IUnknown> elem_;
+        BOOL primary_ = FALSE;
+        explicit SegmentObj(tt::ComBox<tt::IUnknown> el) : elem_(std::move(el)) {}
+        ~SegmentObj() { elem_.reset(); pthread_mutex_destroy(&mu_); }
+        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+        {
+            static constexpr GUID kIID_ISeg = { 0x3050F683, 0x98B5, 0x11CF, { 0xBB,0x82,0x00,0xAA,0x00,0xBD,0xCE,0x0B } };
+            static constexpr GUID kIID_IElemSeg = { 0x3050F68F, 0x98B5, 0x11CF, { 0xBB,0x82,0x00,0xAA,0x00,0xBD,0xCE,0x0B } };
+            HRESULT err = E_NOINTERFACE; GUID giid{};
+            if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
+            if (giid == IID_IUnknown || giid == kIID_ISeg || giid == kIID_IElemSeg) {
+                AddRef(); *ppv = static_cast<IElementSegment_dc *>(this); return S_OK;
+            }
+            return E_NOINTERFACE;
+        }
+        ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+        ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) delete this; return (ULONG)r; }
+        HRESULT WINAPI GetPointers(void *, void *) override { return S_OK; }
+        HRESULT WINAPI GetElement(void **pp) override
+        {
+            if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
+            *pp = nullptr;
+            AddRef();
+            tt::UnwindUndo self_u(this, [](void *p) { static_cast<SegmentObj *>(p)->Release(); });
+            pthread_mutex_lock(&mu_);
+            tt::ComBox<tt::IUnknown> e = elem_;
+            pthread_mutex_unlock(&mu_);
+            HRESULT hr = S_OK;
+            if (e) {
+                tt::IUnknown *u = e.get();
+                if (!u || !tt_probe_com_slots(u, {1})) {
+                    hr = E_FAIL;
+                } else {
+                    { tt::AppCall app; u->AddRef(); }
+                    if (!tt_poke(pp, static_cast<void *>(u))) {
+                        tt::com_release_safe(u);
+                        hr = E_POINTER;
+                    }
+                }
+            }
+            e.reset();
+            self_u.end();
+            Release();
+            return hr;
+        }
+        HRESULT WINAPI SetPrimary(BOOL f) override { pthread_mutex_lock(&mu_); primary_ = f ? TRUE : FALSE; pthread_mutex_unlock(&mu_); return S_OK; }
+        HRESULT WINAPI IsPrimary(BOOL *pf) override
+        {
+            if (!pf || !tt_mem_writable(pf, sizeof(BOOL))) return E_POINTER;
+            *pf = tt::locked_copy(mu_, primary_);
+            return S_OK;
+        }
+    };
+    struct SelectionServicesObj final : ISelectionServices_dc {
+        LONG refs_ = 1;
+        pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+        IMshtmlDocumentHost *host_ = nullptr;
+        DWORD sel_type_ = 0;
+        tt::ComBox<tt::IUnknown> listener_;
+        explicit SelectionServicesObj(IMshtmlDocumentHost *h) : host_(h) { if (host_) host_->host_addref(); }
+        ~SelectionServicesObj() { listener_.reset(); if (host_) host_->host_release(); pthread_mutex_destroy(&mu_); }
+        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+        {
+            static constexpr GUID kIID_ISelSvc = { 0x3050F684, 0x98B5, 0x11CF, { 0xBB,0x82,0x00,0xAA,0x00,0xBD,0xCE,0x0B } };
+            HRESULT err = E_NOINTERFACE; GUID giid{};
+            if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
+            if (giid == IID_IUnknown || giid == kIID_ISelSvc) { AddRef(); *ppv = static_cast<ISelectionServices_dc *>(this); return S_OK; }
+            return E_NOINTERFACE;
+        }
+        ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+        ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) delete this; return (ULONG)r; }
+        HRESULT WINAPI SetSelectionType(DWORD eType, void *pListener) override
+        {
+            AddRef();
+            tt::UnwindUndo self_u(this, [](void *p) { static_cast<SelectionServicesObj *>(p)->Release(); });
+            tt::ComBox<tt::IUnknown> nb;
+            HRESULT hr = S_OK;
+            if (pListener) {
+                auto *u = static_cast<tt::IUnknown *>(pListener);
+                if (!tt_probe_com_slots(u, {1, 2})) hr = E_INVALIDARG;
+                else {
+                    nb = tt::ComBox<tt::IUnknown>::retain(u);
+                    if (!nb) hr = E_OUTOFMEMORY;
+                }
+            }
+            if (hr == S_OK) {
+                tt::ComBox<tt::IUnknown> old;
+                pthread_mutex_lock(&mu_);
+                sel_type_ = eType;
+                old = std::move(listener_);
+                listener_ = std::move(nb);
+                pthread_mutex_unlock(&mu_);
+            }
+            self_u.end();
+            Release();
+            return hr;
+        }
+        HRESULT WINAPI GetMarkupContainer(void **pp) override
+        {
+            if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
+            *pp = nullptr;
+            return host_ ? host_->host_qi_doc(IID_IMarkupContainer_dc, pp) : E_FAIL;
+        }
+        HRESULT WINAPI AddSegment(void *, void *, void **pp) override
+        {
+            if (pp) {
+                if (!tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
+                *pp = nullptr;
+            }
+            auto *seg = new (std::nothrow) SegmentObj(tt::ComBox<tt::IUnknown>{});
+            if (!seg) return E_OUTOFMEMORY;
+            if (pp) {
+                if (!tt_poke(pp, static_cast<void *>(static_cast<ISegment_dc *>(seg)))) {
+                    seg->Release();
+                    return E_POINTER;
+                }
+            } else {
+                seg->Release();
+            }
+            return S_OK;
+        }
+        HRESULT WINAPI AddElementSegment(void *pElem, void **pp) override
+        {
+            if (pp) {
+                if (!tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
+                *pp = nullptr;
+            }
+            AddRef();
+            tt::UnwindUndo self_u(this, [](void *p) { static_cast<SelectionServicesObj *>(p)->Release(); });
+            tt::ComBox<tt::IUnknown> eb;
+            HRESULT hr = S_OK;
+            if (pElem) {
+                auto *u = static_cast<tt::IUnknown *>(pElem);
+                if (!tt_probe_com_slots(u, {1, 2})) hr = E_INVALIDARG;
+                else {
+                    eb = tt::ComBox<tt::IUnknown>::retain(u);
+                    if (!eb) hr = E_OUTOFMEMORY;
+                }
+            }
+            if (hr == S_OK) {
+                auto *seg = new (std::nothrow) SegmentObj(std::move(eb));
+                if (!seg) hr = E_OUTOFMEMORY;
+                else if (pp) {
+                    if (!tt_poke(pp, static_cast<void *>(static_cast<IElementSegment_dc *>(seg)))) {
+                        seg->Release();
+                        hr = E_POINTER;
+                    }
+                } else {
+                    seg->Release();
+                }
+            }
+            self_u.end();
+            Release();
+            return hr;
+        }
+        HRESULT WINAPI RemoveSegment(void *) override { return S_OK; }
+        HRESULT WINAPI GetSelectionServicesListener(void **pp) override
+        {
+            if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
+            *pp = nullptr;
+            AddRef();
+            tt::UnwindUndo self_u(this, [](void *p) { static_cast<SelectionServicesObj *>(p)->Release(); });
+            pthread_mutex_lock(&mu_);
+            tt::ComBox<tt::IUnknown> l = listener_;
+            pthread_mutex_unlock(&mu_);
+            HRESULT hr = S_OK;
+            if (l) {
+                tt::IUnknown *u = l.get();
+                if (!u || !tt_probe_com_slots(u, {1})) {
+                    hr = E_FAIL;
+                } else {
+                    { tt::AppCall app; u->AddRef(); }
+                    if (!tt_poke(pp, static_cast<void *>(u))) {
+                        tt::com_release_safe(u);
+                        hr = E_POINTER;
+                    }
+                }
+            }
+            l.reset();
+            self_u.end();
+            Release();
+            return hr;
+        }
+    };
+
     struct HtmlEditServicesSub final : IHTMLEditServices_dc {
         DocExtensionsImpl *e_; explicit HtmlEditServicesSub(DocExtensionsImpl *e) : e_(e) {}
         DOC_IUNK_DELEGATE
         HRESULT WINAPI AddDesigner(void *) override { return S_OK; }
         HRESULT WINAPI RemoveDesigner(void *) override { return S_OK; }
-        HRESULT WINAPI GetSelectionServices(void *, void **pp) override { if (pp && tt_mem_writable(pp, sizeof(void *))) *pp = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI GetSelectionServices(void *, void **pp) override
+        {
+            if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
+            *pp = nullptr;
+            auto *s = new (std::nothrow) SelectionServicesObj(e_->host_);
+            if (!s) return E_OUTOFMEMORY;
+            *pp = static_cast<ISelectionServices_dc *>(s);
+            return S_OK;
+        }
         HRESULT WINAPI MoveToSelectionAnchor(void *) override { return S_OK; }
         HRESULT WINAPI MoveToSelectionEnd(void *) override { return S_OK; }
         HRESULT WINAPI SelectRange(void *, void *, DWORD) override { return S_OK; }
@@ -1911,6 +2170,7 @@ public:
     ActiveScriptSiteSub script_site_;
     WindowForBindingUISub binding_ui_;
     HostSecMgrSub       sec_mgr_;
+    DropTargetSub       drop_target_;
     HtmlEditServicesSub edit_svc_;
 
     DocExtensionsImpl(IMshtmlDocumentHost *host, std::shared_ptr<DomTree> tree)
@@ -1920,7 +2180,8 @@ public:
           hlink_(this), doc_view_(this), ole_doc_(this), ole_cont_(this), ole_ctrl_(this),
           inplace_(this), inplace_active_(this), view_obj_(this), custom_doc_(this),
           safety_(this), service_prov_(this), support_err_(this), provide_cls_(this),
-          markup_cont_(this), target_cont_(this), script_site_(this), binding_ui_(this), sec_mgr_(this), edit_svc_(this) {}
+          markup_cont_(this), target_cont_(this), script_site_(this), binding_ui_(this), sec_mgr_(this),
+          drop_target_(this), edit_svc_(this) {}
 
     void activate_in_place()
     {
@@ -2103,6 +2364,10 @@ public:
         }
         if (giid == IID_IInternetHostSecurityMgr_dc) {
             host_->host_addref(); *ppv = static_cast<IInternetHostSecurityManager_dc *>(&sec_mgr_); return S_OK;
+        }
+        static constexpr GUID IID_IDropTarget_dc = { 0x00000122, 0x0000, 0x0000, { 0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46 } };
+        if (giid == IID_IDropTarget_dc) {
+            host_->host_addref(); *ppv = static_cast<IDropTarget_dc *>(&drop_target_); return S_OK;
         }
         return E_NOINTERFACE;
     }

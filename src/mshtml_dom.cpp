@@ -16,6 +16,7 @@
 #include "util/peek_len.h"
 #include "util/locked_copy.h"
 #include "util/unwind_undo.h"
+#include "util/url_pct.h"
 #include "wic.h"
 
 #include <algorithm>
@@ -1540,6 +1541,7 @@ enum DomNodeType : LONG {
     DOM_NODE_ATTRIBUTE         = 2,
     DOM_NODE_TEXT              = 3,
     DOM_NODE_CDATA_SECTION     = 4,
+    DOM_NODE_PROCESSING_INSTRUCTION = 7,
     DOM_NODE_COMMENT           = 8,
     DOM_NODE_DOCUMENT          = 9,
     DOM_NODE_DOCUMENT_TYPE     = 10,
@@ -3398,9 +3400,15 @@ public:
         {
             return n_->elem_insert_adjacent_element(where, ins, out);
         }
-        HRESULT WINAPI applyElement(IHTMLElement_d *, BSTR, IHTMLElement_d **p) override { if (p && tt_mem_writable(p, sizeof(void *))) *p = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI applyElement(IHTMLElement_d *apply, BSTR where, IHTMLElement_d **p) override
+        {
+            return n_->elem_apply_element(apply, where, p);
+        }
         HRESULT WINAPI getAdjacentText(BSTR where, BSTR *text) override { return n_->elem_get_adjacent_text(where, text); }
-        HRESULT WINAPI replaceAdjacentText(BSTR, BSTR, BSTR *p) override { if (p && tt_mem_writable(p, sizeof(BSTR))) *p = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI replaceAdjacentText(BSTR where, BSTR newText, BSTR *p) override
+        {
+            return n_->elem_replace_adjacent_text(where, newText, p);
+        }
         HRESULT WINAPI get_canHaveChildren(VARIANT_BOOL *p) override
         {
             if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER;
@@ -4666,6 +4674,130 @@ public:
         el->Release(); /* drop downcast ref */
         return hr;
     }
+    HRESULT elem_apply_element(IHTMLElement_d *apply, BSTR where, IHTMLElement_d **out)
+    {
+        if (out) { if (!tt_mem_writable(out, sizeof(void *))) return E_POINTER; *out = nullptr; }
+        std::u16string w;
+        if (where && !read_bstr_d(where, w)) return E_INVALIDARG;
+        std::u16string wl = w.empty() ? std::u16string(u"outside") : to_lower_u16(w);
+        bool outside = (wl == u"outside"), inside = (wl == u"inside");
+        if (!outside && !inside) return E_INVALIDARG;
+        DomSelfPin<DomNode> self_pin(this);
+        DomNode *el = downcast_node(apply);
+        if (!el || el->type_ != DOM_NODE_ELEMENT) { if (el) el->Release(); return E_INVALIDARG; }
+        if (el == this) { el->Release(); return E_INVALIDARG; }
+
+        DomNode *old_par_drop = nullptr;
+        DomTreeLock _tlk(this);
+        if (el->load_tree() != _tlk.ptr() || el->is_ancestor_or_self_locked(this) || this->is_ancestor_or_self_locked(el)) {
+            _tlk.unlock();
+            el->Release();
+            return E_INVALIDARG;
+        }
+        if (outside) {
+            if (!parent_ || parent_->type_ == DOM_NODE_DOCUMENT) {
+                _tlk.unlock();
+                el->Release();
+                return E_INVALIDARG;
+            }
+            DomNode *par = parent_;
+            size_t par_d = par->depth_locked();
+            if (par_d + 1 + subtree_height_locked(el) > kMaxDomDepth ||
+                par_d + 2 + subtree_height_locked(this) > kMaxDomDepth) {
+                _tlk.unlock();
+                el->Release();
+                return E_INVALIDARG;
+            }
+            auto it = std::find(par->children_.begin(), par->children_.end(), this);
+            if (it == par->children_.end()) { _tlk.unlock(); el->Release(); return E_FAIL; }
+            if (el->parent_) {
+                auto &os = el->parent_->children_;
+                auto oit = std::find(os.begin(), os.end(), el);
+                if (oit != os.end()) { os.erase(oit); old_par_drop = el; }
+                el->parent_ = nullptr;
+                /* Re-locate `this` in `par->children_` if `el` was a sibling in `par`. */
+                it = std::find(par->children_.begin(), par->children_.end(), this);
+            }
+            el->add_ref();
+            el->parent_ = par;
+            *it = el; /* el takes our slot in par (par's ref on `this` moves into el->children_) */
+            this->parent_ = el;
+            el->children_.push_back(this);
+        } else {
+            size_t my_d = this->depth_locked();
+            if (my_d + 1 + subtree_height_locked(el) > kMaxDomDepth ||
+                (!children_.empty() && my_d + 1 + subtree_height_locked(this) > kMaxDomDepth)) {
+                _tlk.unlock();
+                el->Release();
+                return E_INVALIDARG;
+            }
+            if (el->parent_) {
+                auto &os = el->parent_->children_;
+                auto oit = std::find(os.begin(), os.end(), el);
+                if (oit != os.end()) { os.erase(oit); old_par_drop = el; }
+                el->parent_ = nullptr;
+            }
+            for (DomNode *ch : children_) {
+                ch->parent_ = el;
+                el->children_.push_back(ch);
+            }
+            children_.clear();
+            el->add_ref();
+            el->parent_ = this;
+            children_.push_back(el);
+        }
+        if (out) el->add_ref();
+        _tlk.unlock();
+        if (old_par_drop) old_par_drop->Release();
+        HRESULT hr = S_OK;
+        if (out && !tt_poke(out, static_cast<IHTMLElement_d *>(&el->elem_))) { el->Release(); hr = E_POINTER; }
+        el->Release();
+        return hr;
+    }
+    HRESULT elem_replace_adjacent_text(BSTR where, BSTR newText, BSTR *out)
+    {
+        if (out) { if (!tt_mem_writable(out, sizeof(BSTR))) return E_POINTER; *out = nullptr; }
+        std::u16string w, nt;
+        if (!read_bstr_d(where, w)) return E_INVALIDARG;
+        if (newText && !read_bstr_d(newText, nt)) return E_INVALIDARG;
+        std::u16string wl = to_lower_u16(w);
+        bool bb = (wl == u"beforebegin"), ab = (wl == u"afterbegin");
+        bool be = (wl == u"beforeend"),   ae = (wl == u"afterend");
+        if (!bb && !ab && !be && !ae) return E_INVALIDARG;
+
+        std::u16string old_s;
+        DomTreeLock _tlk(this);
+        DomNode *target = (bb || ae) ? parent_ : this;
+        if (!target || target->type_ == DOM_NODE_DOCUMENT) { _tlk.unlock(); return E_INVALIDARG; }
+        DomNode *adj = nullptr;
+        size_t ins_pos = target->children_.size();
+        if (ab) {
+            ins_pos = 0;
+            if (!children_.empty() && children_.front()->type_ == DOM_NODE_TEXT) adj = children_.front();
+        } else if (be) {
+            ins_pos = children_.size();
+            if (!children_.empty() && children_.back()->type_ == DOM_NODE_TEXT) adj = children_.back();
+        } else {
+            auto &sibs = target->children_;
+            auto it = std::find(sibs.begin(), sibs.end(), this);
+            if (it == sibs.end()) { _tlk.unlock(); return E_FAIL; }
+            size_t idx = (size_t)(it - sibs.begin());
+            ins_pos = ae ? idx + 1 : idx;
+            if (bb && idx > 0 && sibs[idx - 1]->type_ == DOM_NODE_TEXT) adj = sibs[idx - 1];
+            else if (ae && idx + 1 < sibs.size() && sibs[idx + 1]->type_ == DOM_NODE_TEXT) adj = sibs[idx + 1];
+        }
+        if (adj) {
+            old_s = adj->data_;
+            adj->data_ = nt;
+        } else if (!nt.empty()) {
+            DomNode *tn = new (std::nothrow) DomNode(_tlk.ptr(), DOM_NODE_TEXT, u"#text", nt);
+            if (!tn) { _tlk.unlock(); return E_OUTOFMEMORY; }
+            tn->parent_ = target;
+            target->children_.insert(target->children_.begin() + (ptrdiff_t)ins_pos, tn);
+        }
+        _tlk.unlock();
+        return out ? mshtml_alloc_bstr(old_s, out) : S_OK;
+    }
     HRESULT elem_get_adjacent_text(BSTR where, BSTR *out)
     {
         if (!out || !tt_mem_writable(out, sizeof(BSTR))) return E_POINTER;
@@ -5008,7 +5140,8 @@ public:
         };
         size_t my_depth = depth_locked();
         if (type_ == DOM_NODE_TEXT || type_ == DOM_NODE_COMMENT || type_ == DOM_NODE_CDATA_SECTION ||
-            type_ == DOM_NODE_DOCUMENT_TYPE || my_depth >= kMaxDomDepth || is_ancestor_or_self_locked(nc)) {
+            type_ == DOM_NODE_PROCESSING_INSTRUCTION || type_ == DOM_NODE_DOCUMENT_TYPE ||
+            my_depth >= kMaxDomDepth || is_ancestor_or_self_locked(nc)) {
             hr = E_INVALIDARG;
         }
         size_t pos = children_.size();
@@ -5367,7 +5500,8 @@ public:
     }
     HRESULT WINAPI put_nodeValue(VARIANT v) override
     {
-        if (type_ != DOM_NODE_TEXT && type_ != DOM_NODE_COMMENT && type_ != DOM_NODE_CDATA_SECTION)
+        if (type_ != DOM_NODE_TEXT && type_ != DOM_NODE_COMMENT && type_ != DOM_NODE_CDATA_SECTION &&
+            type_ != DOM_NODE_PROCESSING_INSTRUCTION)
             return S_OK;
         std::u16string s;
         if (!variant_to_u16(v, s)) return E_INVALIDARG;
@@ -5380,7 +5514,8 @@ public:
     {
         if (!p || !tt_mem_writable(p, sizeof(VARIANT))) return E_POINTER;
         tt_VariantInit(p);
-        if (type_ != DOM_NODE_TEXT && type_ != DOM_NODE_COMMENT && type_ != DOM_NODE_CDATA_SECTION) {
+        if (type_ != DOM_NODE_TEXT && type_ != DOM_NODE_COMMENT && type_ != DOM_NODE_CDATA_SECTION &&
+            type_ != DOM_NODE_PROCESSING_INSTRUCTION) {
             p->vt = VT_NULL;
             return S_OK;
         }
@@ -9132,6 +9267,100 @@ static MshtmlParsedUrl parse_elem_href(DomNode *n)
     return tt_mshtml_parse_url(raw);
 }
 
+static std::u16string rebuild_elem_href(const MshtmlParsedUrl &p)
+{
+    if (p.hierarchical) {
+        std::u16string scheme = p.protocol;
+        if (!scheme.empty() && scheme.back() == u':') scheme.pop_back();
+        const char16_t *def_port = (scheme == u"http") ? u"80" : (scheme == u"https") ? u"443" : (scheme == u"ftp") ? u"21" : nullptr;
+        std::u16string u = p.protocol + u"//";
+        if (p.has_host) {
+            u += p.hostname;
+            if (p.has_port && !p.port.empty() && (!def_port || p.port != def_port))
+                u += u":" + p.port;
+        }
+        u += u"/";
+        if (!p.pathname.empty() && p.pathname[0] == u'/') u += p.pathname.substr(1);
+        else u += p.pathname;
+        if (p.has_search) u += p.search;
+        if (p.has_hash) u += p.hash;
+        return u;
+    }
+    std::u16string u = p.protocol + p.pathname;
+    if (p.has_search) u += p.search;
+    if (p.has_hash) u += p.hash;
+    return u;
+}
+
+static bool valid_href_port(const std::u16string &s)
+{
+    if (s.empty() || s.size() > 5) return false;
+    unsigned v = 0;
+    for (char16_t c : s) { if (c < u'0' || c > u'9') return false; v = v * 10u + (unsigned)(c - u'0'); }
+    return v <= 65535u;
+}
+
+enum HrefPart { HP_HOST, HP_HOSTNAME, HP_PATHNAME, HP_PORT, HP_PROTOCOL, HP_SEARCH, HP_HASH };
+
+static HRESULT set_elem_href_part(DomNode *n, HrefPart part, BSTR v)
+{
+    std::u16string s;
+    if (v && !read_bstr_d(v, s)) return E_INVALIDARG;
+    MshtmlParsedUrl u = parse_elem_href(n);
+    if (u.href.empty() && part != HP_PROTOCOL) return S_OK;
+    switch (part) {
+    case HP_PROTOCOL:
+        if (s.empty()) return E_INVALIDARG;
+        s = tt_u16_ascii_lower(s);
+        if (s.back() != u':') s.push_back(u':');
+        u.protocol = std::move(s);
+        break;
+    case HP_HOST: {
+        if (!u.has_host) return S_OK;
+        size_t col = s.rfind(u':');
+        if (col != std::u16string::npos && (s.empty() || s[0] != u'[' || s.find(u']') < col)) {
+            std::u16string pp = s.substr(col + 1);
+            if (!pp.empty() && !valid_href_port(pp)) return E_INVALIDARG;
+            u.hostname = tt_u16_ascii_lower(s.substr(0, col));
+            u.port = std::move(pp);
+            u.has_port = !u.port.empty();
+        } else {
+            u.hostname = tt_u16_ascii_lower(s);
+            u.port.clear();
+            u.has_port = false;
+        }
+        break;
+    }
+    case HP_HOSTNAME:
+        if (!u.has_host) return S_OK;
+        u.hostname = tt_u16_ascii_lower(s);
+        break;
+    case HP_PORT:
+        if (!s.empty() && !valid_href_port(s)) return E_INVALIDARG;
+        if (!u.has_host) return S_OK;
+        u.port = std::move(s);
+        u.has_port = !u.port.empty();
+        break;
+    case HP_PATHNAME:
+        u.pathname = (!s.empty() && s[0] == u'/' && u.hierarchical) ? s.substr(1) : s;
+        break;
+    case HP_SEARCH:
+        if (s.empty()) { u.search.clear(); u.has_search = false; }
+        else { u.search = (s[0] == u'?') ? s : (std::u16string(u"?") + s); u.has_search = true; }
+        break;
+    case HP_HASH:
+        if (s.empty()) { u.hash.clear(); u.has_hash = false; }
+        else { u.hash = (s[0] == u'#') ? s : (std::u16string(u"#") + s); u.has_hash = true; }
+        break;
+    }
+    std::u16string rebuilt = rebuild_elem_href(u);
+    BSTR b = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(rebuilt.c_str()), (UINT)rebuilt.size());
+    if (!b) return E_OUTOFMEMORY;
+    HRESULT hr = n->set_attr_bstr(u"href", b);
+    tt_SysFreeString(b);
+    return hr;
+}
+
 struct HtmlAnchorSub final : ITypedElemSub, IHTMLAnchorElement_d {
     DomNode *n_; explicit HtmlAnchorSub(DomNode *n) : n_(n) {}
     HRESULT qi(const GUID &iid, void **ppv) override {
@@ -9157,19 +9386,19 @@ struct HtmlAnchorSub final : ITypedElemSub, IHTMLAnchorElement_d {
     HRESULT WINAPI get_Methods(BSTR *p) override { return n_->get_attr_bstr_opt(u"methods", p); }
     HRESULT WINAPI put_name(BSTR v) override { return n_->set_attr_bstr(u"name", v); }
     HRESULT WINAPI get_name(BSTR *p) override { return n_->get_attr_bstr_opt(u"name", p); }
-    HRESULT WINAPI put_host(BSTR) override { return S_OK; }
+    HRESULT WINAPI put_host(BSTR v) override { return set_elem_href_part(n_, HP_HOST, v); }
     HRESULT WINAPI get_host(BSTR *p) override { auto u = parse_elem_href(n_); return mshtml_alloc_bstr_opt(u.host, u.has_host, p); }
-    HRESULT WINAPI put_hostname(BSTR) override { return S_OK; }
+    HRESULT WINAPI put_hostname(BSTR v) override { return set_elem_href_part(n_, HP_HOSTNAME, v); }
     HRESULT WINAPI get_hostname(BSTR *p) override { auto u = parse_elem_href(n_); return mshtml_alloc_bstr_opt(u.hostname, u.has_host, p); }
-    HRESULT WINAPI put_pathname(BSTR) override { return S_OK; }
+    HRESULT WINAPI put_pathname(BSTR v) override { return set_elem_href_part(n_, HP_PATHNAME, v); }
     HRESULT WINAPI get_pathname(BSTR *p) override { auto u = parse_elem_href(n_); return mshtml_alloc_bstr_opt(u.pathname, !u.pathname.empty(), p); }
-    HRESULT WINAPI put_port(BSTR) override { return S_OK; }
+    HRESULT WINAPI put_port(BSTR v) override { return set_elem_href_part(n_, HP_PORT, v); }
     HRESULT WINAPI get_port(BSTR *p) override { auto u = parse_elem_href(n_); return mshtml_alloc_bstr_opt(u.port, u.has_port, p); }
-    HRESULT WINAPI put_protocol(BSTR) override { return S_OK; }
+    HRESULT WINAPI put_protocol(BSTR v) override { return set_elem_href_part(n_, HP_PROTOCOL, v); }
     HRESULT WINAPI get_protocol(BSTR *p) override { auto u = parse_elem_href(n_); return mshtml_alloc_bstr_opt(u.protocol, !u.protocol.empty(), p); }
-    HRESULT WINAPI put_search(BSTR) override { return S_OK; }
+    HRESULT WINAPI put_search(BSTR v) override { return set_elem_href_part(n_, HP_SEARCH, v); }
     HRESULT WINAPI get_search(BSTR *p) override { auto u = parse_elem_href(n_); return mshtml_alloc_bstr_opt(u.search, u.has_search, p); }
-    HRESULT WINAPI put_hash(BSTR) override { return S_OK; }
+    HRESULT WINAPI put_hash(BSTR v) override { return set_elem_href_part(n_, HP_HASH, v); }
     HRESULT WINAPI get_hash(BSTR *p) override { auto u = parse_elem_href(n_); return mshtml_alloc_bstr_opt(u.hash, u.has_hash, p); }
     HRESULT WINAPI put_onblur(VARIANT) override { return S_OK; }
     HRESULT WINAPI get_onblur(VARIANT *p) override { return variant_set_bstr_opt(u"", false, p); }
@@ -9205,19 +9434,19 @@ struct HtmlAreaSub final : ITypedElemSub, IHTMLAreaElement_d {
     HRESULT WINAPI get_alt(BSTR *p) override { return n_->get_attr_bstr_opt(u"alt", p); }
     HRESULT WINAPI put_noHref(VARIANT_BOOL v) override { return n_->set_bool_attr(u"nohref", v != VARIANT_FALSE); }
     HRESULT WINAPI get_noHref(VARIANT_BOOL *p) override { return n_->get_bool_attr(u"nohref", p); }
-    HRESULT WINAPI put_host(BSTR) override { return S_OK; }
+    HRESULT WINAPI put_host(BSTR v) override { return set_elem_href_part(n_, HP_HOST, v); }
     HRESULT WINAPI get_host(BSTR *p) override { auto u = parse_elem_href(n_); return mshtml_alloc_bstr_opt(u.host, u.has_host, p); }
-    HRESULT WINAPI put_hostname(BSTR) override { return S_OK; }
+    HRESULT WINAPI put_hostname(BSTR v) override { return set_elem_href_part(n_, HP_HOSTNAME, v); }
     HRESULT WINAPI get_hostname(BSTR *p) override { auto u = parse_elem_href(n_); return mshtml_alloc_bstr_opt(u.hostname, u.has_host, p); }
-    HRESULT WINAPI put_pathname(BSTR) override { return S_OK; }
+    HRESULT WINAPI put_pathname(BSTR v) override { return set_elem_href_part(n_, HP_PATHNAME, v); }
     HRESULT WINAPI get_pathname(BSTR *p) override { auto u = parse_elem_href(n_); return mshtml_alloc_bstr_opt(u.pathname, !u.pathname.empty(), p); }
-    HRESULT WINAPI put_port(BSTR) override { return S_OK; }
+    HRESULT WINAPI put_port(BSTR v) override { return set_elem_href_part(n_, HP_PORT, v); }
     HRESULT WINAPI get_port(BSTR *p) override { auto u = parse_elem_href(n_); return mshtml_alloc_bstr_opt(u.port, u.has_port, p); }
-    HRESULT WINAPI put_protocol(BSTR) override { return S_OK; }
+    HRESULT WINAPI put_protocol(BSTR v) override { return set_elem_href_part(n_, HP_PROTOCOL, v); }
     HRESULT WINAPI get_protocol(BSTR *p) override { auto u = parse_elem_href(n_); return mshtml_alloc_bstr_opt(u.protocol, !u.protocol.empty(), p); }
-    HRESULT WINAPI put_search(BSTR) override { return S_OK; }
+    HRESULT WINAPI put_search(BSTR v) override { return set_elem_href_part(n_, HP_SEARCH, v); }
     HRESULT WINAPI get_search(BSTR *p) override { auto u = parse_elem_href(n_); return mshtml_alloc_bstr_opt(u.search, u.has_search, p); }
-    HRESULT WINAPI put_hash(BSTR) override { return S_OK; }
+    HRESULT WINAPI put_hash(BSTR v) override { return set_elem_href_part(n_, HP_HASH, v); }
     HRESULT WINAPI get_hash(BSTR *p) override { auto u = parse_elem_href(n_); return mshtml_alloc_bstr_opt(u.hash, u.has_hash, p); }
     HRESULT WINAPI put_onblur(VARIANT) override { return S_OK; }
     HRESULT WINAPI get_onblur(VARIANT *p) override { return variant_set_bstr_opt(u"", false, p); }
@@ -9297,8 +9526,119 @@ struct HtmlFormSub final : ITypedElemSub, IHTMLFormElement_d {
     HRESULT WINAPI get_onsubmit(VARIANT *p) override { return n_->get_ev_on(u"submit", p); }
     HRESULT WINAPI put_onreset(VARIANT v) override { return n_->put_ev_on(u"reset", v); }
     HRESULT WINAPI get_onreset(VARIANT *p) override { return n_->get_ev_on(u"reset", p); }
-    HRESULT WINAPI submit() override { return S_OK; }
-    HRESULT WINAPI reset() override { return S_OK; }
+    HRESULT WINAPI submit() override
+    {
+        std::u16string action, method, query;
+        IMshtmlDocumentHost *h = nullptr;
+        {
+            DomTreeLock _tlk(n_);
+            n_->get_attr_locked(u"action", action);
+            n_->get_attr_locked(u"method", method);
+            h = _tlk->try_lock_host_locked();
+            std::vector<DomNode *> st;
+            for (size_t i = n_->children_.size(); i > 0; i--) st.push_back(n_->children_[i - 1]);
+            auto url_enc = [](const std::u16string &s) -> std::u16string {
+                std::string u8 = tt_u16_to_utf8(s.c_str(), s.size());
+                std::string enc;
+                for (unsigned char c : u8) {
+                    if (c == ' ') enc.push_back('+');
+                    else if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                             c == '-' || c == '_' || c == '.' || c == '*') enc.push_back((char)c);
+                    else tt_pct_append_byte(enc, c);
+                }
+                return tt_utf8_to_u16(enc.data(), enc.size());
+            };
+            while (!st.empty()) {
+                DomNode *cur = st.back(); st.pop_back();
+                if (cur->type_ == DOM_NODE_ELEMENT && !cur->has_attr_locked(u"disabled")) {
+                    std::u16string nm;
+                    if (cur->get_attr_locked(u"name", nm) && !nm.empty()) {
+                        std::u16string val;
+                        bool include = false;
+                        if (cur->name_ == u"INPUT") {
+                            std::u16string ty;
+                            cur->get_attr_locked(u"type", ty);
+                            ty = to_lower_u16(ty);
+                            if (ty == u"checkbox" || ty == u"radio") {
+                                bool ck = cur->checked_dirty_ ? cur->cur_checked_ : cur->has_attr_locked(u"checked");
+                                if (ck) {
+                                    include = true;
+                                    if (cur->value_dirty_) val = cur->cur_value_;
+                                    else if (!cur->get_attr_locked(u"value", val)) val = u"on";
+                                }
+                            } else if (ty != u"submit" && ty != u"reset" && ty != u"button") {
+                                include = true;
+                                if (cur->value_dirty_) val = cur->cur_value_;
+                                else cur->get_attr_locked(u"value", val);
+                            }
+                        } else if (cur->name_ == u"TEXTAREA") {
+                            include = true;
+                            val = cur->value_dirty_ ? cur->cur_value_ : collect_text_locked(cur);
+                        } else if (cur->name_ == u"SELECT") {
+                            for (DomNode *ch : cur->children_) {
+                                if (ch->type_ == DOM_NODE_ELEMENT && ch->name_ == u"OPTION") {
+                                    bool sel = ch->selected_dirty_ ? ch->cur_selected_ : ch->has_attr_locked(u"selected");
+                                    if (sel) {
+                                        include = true;
+                                        if (!ch->get_attr_locked(u"value", val)) val = collect_text_locked(ch);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if (include) {
+                            if (!query.empty()) query.push_back(u'&');
+                            query += url_enc(nm) + u"=" + url_enc(val);
+                        }
+                    }
+                }
+                for (size_t i = cur->children_.size(); i > 0; i--) st.push_back(cur->children_[i - 1]);
+            }
+        }
+        if (h) {
+            std::u16string base = h->host_get_url();
+            std::u16string target = action.empty() ? base : action;
+            if (!target.empty() && to_lower_u16(method) != u"post" && !query.empty()) {
+                size_t hash_pos = target.find(u'#');
+                std::u16string frag;
+                if (hash_pos != std::u16string::npos) { frag = target.substr(hash_pos); target.erase(hash_pos); }
+                target += (target.find(u'?') != std::u16string::npos ? u"&" : u"?") + query + frag;
+            }
+            if (!target.empty()) {
+                h->host_set_url(tt_mshtml_parse_url(target).href);
+                h->host_post_nav_ready(false, false);
+            }
+            h->host_release_inner();
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI reset() override
+    {
+        DomTreeLock _tlk(n_);
+        std::vector<DomNode *> st;
+        for (size_t i = n_->children_.size(); i > 0; i--) st.push_back(n_->children_[i - 1]);
+        while (!st.empty()) {
+            DomNode *cur = st.back(); st.pop_back();
+            if (cur->type_ == DOM_NODE_ELEMENT) {
+                if (cur->name_ == u"INPUT") {
+                    cur->value_dirty_ = false;
+                    cur->cur_value_.clear();
+                    cur->checked_dirty_ = false;
+                    cur->cur_checked_ = false;
+                    cur->indeterminate_ = false;
+                } else if (cur->name_ == u"TEXTAREA") {
+                    cur->value_dirty_ = false;
+                    cur->cur_value_.clear();
+                } else if (cur->name_ == u"OPTION") {
+                    cur->selected_dirty_ = false;
+                    cur->cur_selected_ = false;
+                }
+            }
+            for (size_t i = cur->children_.size(); i > 0; i--) st.push_back(cur->children_[i - 1]);
+        }
+        _tlk.unlock();
+        return S_OK;
+    }
     HRESULT WINAPI put_length(LONG) override { return E_NOTIMPL; }
     HRESULT WINAPI get_length(LONG *p) override
     {
@@ -10196,7 +10536,49 @@ struct HtmlTableSub final : ITypedElemSub {
         HRESULT WINAPI firstPage() override { return S_OK; }
         HRESULT WINAPI lastPage() override { return S_OK; }
         HRESULT WINAPI get_cells(IHTMLElementCollection_d **p) override { return create_elem_collection(n_->load_tree(), n_, 111, {}, reinterpret_cast<void **>(p)); }
-        HRESULT WINAPI moveRow(LONG, LONG, IDispatch **p) override { if (p && tt_mem_writable(p, sizeof(void *))) *p = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI moveRow(LONG indexFrom, LONG indexTo, IDispatch **p) override
+        {
+            if (p) { if (!tt_mem_writable(p, sizeof(void *))) return E_POINTER; *p = nullptr; }
+            DomTreeLock _tlk(n_);
+            std::vector<DomNode *> rows;
+            auto gather = [&](DomNode *cur, auto &self) -> void {
+                for (DomNode *ch : cur->children_) {
+                    if (ch->type_ != DOM_NODE_ELEMENT) continue;
+                    if (ch->name_ == u"TR") rows.push_back(ch);
+                    else if (ch->name_ == u"TBODY" || ch->name_ == u"THEAD" || ch->name_ == u"TFOOT") self(ch, self);
+                }
+            };
+            gather(n_, gather);
+            if (rows.empty()) { _tlk.unlock(); return E_INVALIDARG; }
+            if (indexFrom == -1) indexFrom = (LONG)rows.size() - 1;
+            if (indexTo == -1) indexTo = (LONG)rows.size() - 1;
+            if (indexFrom < 0 || (size_t)indexFrom >= rows.size() || indexTo < 0 || (size_t)indexTo >= rows.size()) {
+                _tlk.unlock();
+                return E_INVALIDARG;
+            }
+            DomNode *src = rows[(size_t)indexFrom];
+            DomNode *dst = rows[(size_t)indexTo];
+            if (indexFrom != indexTo && src->parent_ && dst->parent_) {
+                auto &ss = src->parent_->children_;
+                auto sit = std::find(ss.begin(), ss.end(), src);
+                if (sit != ss.end()) {
+                    ss.erase(sit);
+                    DomNode *dpar = dst->parent_;
+                    auto &ds = dpar->children_;
+                    auto dit = std::find(ds.begin(), ds.end(), dst);
+                    if (indexFrom < indexTo && dit != ds.end()) ++dit;
+                    src->parent_ = dpar;
+                    ds.insert(dit, src);
+                }
+            }
+            if (p) src->add_ref();
+            _tlk.unlock();
+            if (p && !tt_poke(p, static_cast<IDispatch *>(static_cast<IHTMLElement_d *>(&src->elem_)))) {
+                src->Release();
+                return E_POINTER;
+            }
+            return S_OK;
+        }
     };
     struct T3 final : IHTMLTable3_d {
         DomNode *n_; explicit T3(DomNode *n) : n_(n) {}
@@ -12267,6 +12649,8 @@ class HtmlStyleSheetObj final : public IHTMLStyleSheet_d {
     LONG refs_ = 1;
     std::shared_ptr<DomTree> tree_;
     DomNode *owner_;
+    std::u16string standalone_href_;
+    std::vector<std::u16string> imports_;
     SimpleDispExSub<HtmlStyleSheetObj> dispex_{ this };
     ~HtmlStyleSheetObj()
     {
@@ -12276,6 +12660,10 @@ class HtmlStyleSheetObj final : public IHTMLStyleSheet_d {
             if (it != g_ss_cache.end() && it->second == this) g_ss_cache.erase(it);
             pthread_mutex_unlock(&g_ss_cache_mu);
             owner_->Release();
+        }
+        if (parent_sheet_) {
+            parent_sheet_->Release();
+            parent_sheet_ = nullptr;
         }
     }
 public:
@@ -12290,7 +12678,12 @@ public:
         }
         return false;
     }
-    HtmlStyleSheetObj(std::shared_ptr<DomTree> tree, DomNode *owner) : tree_(std::move(tree)), owner_(owner) { if (owner_) owner_->AddRef(); }
+    HtmlStyleSheetObj(std::shared_ptr<DomTree> tree, DomNode *owner, std::u16string href = {}, HtmlStyleSheetObj *parent = nullptr)
+        : tree_(std::move(tree)), owner_(owner), standalone_href_(std::move(href)), parent_sheet_(parent)
+    {
+        if (owner_) owner_->AddRef();
+        if (parent_sheet_) parent_sheet_->AddRef();
+    }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
         HRESULT err = E_NOINTERFACE; GUID giid{};
@@ -12329,12 +12722,127 @@ public:
     HRESULT WINAPI put_disabled(VARIANT_BOOL v) override { return owner_ ? owner_->set_bool_attr(u"disabled", v != VARIANT_FALSE) : S_OK; }
     HRESULT WINAPI get_disabled(VARIANT_BOOL *p) override { return owner_ ? owner_->get_bool_attr(u"disabled", p) : E_FAIL; }
     HRESULT WINAPI get_readOnly(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = VARIANT_FALSE; return S_OK; }
-    HRESULT WINAPI get_imports(IHTMLStyleSheetsCol_d **p) override { if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER; *p = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI put_href(BSTR v) override { return owner_ ? owner_->set_attr_bstr(u"href", v) : S_OK; }
-    HRESULT WINAPI get_href(BSTR *p) override { return owner_ ? owner_->get_attr_bstr_opt(u"href", p) : mshtml_alloc_bstr_opt(u"", false, p); }
+    class ImportColObj final : public IHTMLStyleSheetsCol_d {
+        LONG refs_ = 1;
+        HtmlStyleSheetObj *parent_;
+        SimpleDispExSub<ImportColObj> dispex_{ this };
+        ~ImportColObj() { if (parent_) parent_->Release(); }
+    public:
+        explicit ImportColObj(HtmlStyleSheetObj *p) : parent_(p) { if (parent_) parent_->AddRef(); }
+        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+        {
+            HRESULT err = E_NOINTERFACE; GUID giid{};
+            if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
+            if (giid == IID_IUnknown || giid == IID_IDispatch_d || giid == IID_IHTMLStyleSheetsCol_d) { AddRef(); *ppv = static_cast<IHTMLStyleSheetsCol_d *>(this); return S_OK; }
+            if (giid == IID_IDispatchEx_d) { AddRef(); *ppv = static_cast<IDispatchEx_d *>(&dispex_); return S_OK; }
+            return E_NOINTERFACE;
+        }
+        ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+        ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) delete this; return (ULONG)r; }
+        HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
+        HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { if (!t || !tt_mem_writable(t, sizeof(void *))) return E_POINTER; *t = nullptr; return i == 0 ? tt_mshtml_create_disp_typeinfo(DIID_DispHTMLStyleSheetsCol_d, t) : (HRESULT)0x8002000Bu; }
+        HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return kDispEUnknown; }
+        HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *, VARIANT *res, EXCEPINFO *, UINT *) override
+        {
+            if (res) { if (!tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER; tt_VariantInit(res); }
+            if (id == 0 && (flags & 2) && res) { BSTR b = nullptr; HRESULT hr = mshtml_alloc_bstr(u"[object]", &b); if (hr >= 0) { res->vt = VT_BSTR; res->bstrVal = b; } return hr; }
+            return kDispEMember;
+        }
+        HRESULT WINAPI get_length(LONG *p) override
+        {
+            if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER;
+            pthread_mutex_lock(&parent_->tree_->mu_);
+            LONG n = (LONG)parent_->imports_.size();
+            pthread_mutex_unlock(&parent_->tree_->mu_);
+            *p = n;
+            return S_OK;
+        }
+        HRESULT WINAPI get__newEnum(tt::IUnknown **p) override
+        {
+            if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
+            *p = nullptr;
+            std::vector<std::u16string> urls;
+            pthread_mutex_lock(&parent_->tree_->mu_);
+            urls = parent_->imports_;
+            pthread_mutex_unlock(&parent_->tree_->mu_);
+            std::vector<IDispatch *> snap;
+            if (!tt::try_vec_grow(snap, urls.size())) return E_OUTOFMEMORY;
+            for (const auto &u : urls) {
+                auto *ss = new (std::nothrow) HtmlStyleSheetObj(parent_->tree_, nullptr, u, parent_);
+                if (!ss) {
+                    for (IDispatch *d : snap) d->Release();
+                    return E_OUTOFMEMORY;
+                }
+                snap.push_back(ss);
+            }
+            auto *e = new (std::nothrow) DomEnumVariant(std::move(snap));
+            if (!e) { for (IDispatch *d : snap) d->Release(); return E_OUTOFMEMORY; }
+            *p = e;
+            return S_OK;
+        }
+        HRESULT WINAPI item(VARIANT *pvarIndex, VARIANT *pvarResult) override
+        {
+            if (!pvarResult || !tt_mem_writable(pvarResult, sizeof(VARIANT))) return E_POINTER;
+            tt::DispResult result(pvarResult);
+            if (!pvarIndex || !tt_mem_readable(pvarIndex, sizeof(VARIANT))) return E_INVALIDARG;
+            LONG idx = -1;
+            if (!variant_to_long(*pvarIndex, idx) || idx < 0) return E_INVALIDARG;
+            std::u16string u;
+            bool ok = false;
+            pthread_mutex_lock(&parent_->tree_->mu_);
+            if ((size_t)idx < parent_->imports_.size()) { u = parent_->imports_[(size_t)idx]; ok = true; }
+            pthread_mutex_unlock(&parent_->tree_->mu_);
+            if (!ok) return E_INVALIDARG;
+            auto *ss = new (std::nothrow) HtmlStyleSheetObj(parent_->tree_, nullptr, u, parent_);
+            if (!ss) return E_OUTOFMEMORY;
+            pvarResult->vt = VT_DISPATCH;
+            pvarResult->pdispVal = ss;
+            return S_OK;
+        }
+    };
+    HRESULT WINAPI get_imports(IHTMLStyleSheetsCol_d **p) override
+    {
+        if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
+        *p = nullptr;
+        auto *col = new (std::nothrow) ImportColObj(this);
+        if (!col) return E_OUTOFMEMORY;
+        *p = col;
+        return S_OK;
+    }
+    HRESULT WINAPI put_href(BSTR v) override
+    {
+        if (owner_) return owner_->set_attr_bstr(u"href", v);
+        std::u16string s;
+        if (v && !read_bstr_d(v, s)) return E_INVALIDARG;
+        pthread_mutex_lock(&tree_->mu_);
+        standalone_href_ = std::move(s);
+        pthread_mutex_unlock(&tree_->mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI get_href(BSTR *p) override
+    {
+        if (owner_) return owner_->get_attr_bstr_opt(u"href", p);
+        pthread_mutex_lock(&tree_->mu_);
+        std::u16string s = standalone_href_;
+        pthread_mutex_unlock(&tree_->mu_);
+        return mshtml_alloc_bstr_opt(s, !s.empty(), p);
+    }
     HRESULT WINAPI get_type(BSTR *p) override { return owner_ ? owner_->get_attr_bstr_def(u"type", u"text/css", p) : mshtml_alloc_bstr(u"text/css", p); }
     HRESULT WINAPI get_id(BSTR *p) override { return owner_ ? owner_->get_attr_bstr_opt(u"id", p) : mshtml_alloc_bstr_opt(u"", false, p); }
-    HRESULT WINAPI addImport(BSTR, LONG, LONG *pl) override { if (pl && tt_mem_writable(pl, sizeof(LONG))) *pl = 0; return E_NOTIMPL; }
+    HRESULT WINAPI addImport(BSTR bstrURL, LONG lIndex, LONG *pl) override
+    {
+        if (pl && !tt_mem_writable(pl, sizeof(LONG))) return E_POINTER;
+        std::u16string u;
+        if (!read_bstr_d(bstrURL, u) || u.empty()) return E_INVALIDARG;
+        LONG inserted = 0;
+        pthread_mutex_lock(&tree_->mu_);
+        size_t pos = (lIndex < 0 || (size_t)lIndex > imports_.size()) ? imports_.size() : (size_t)lIndex;
+        imports_.insert(imports_.begin() + (ptrdiff_t)pos, std::move(u));
+        inserted = (LONG)pos;
+        pthread_mutex_unlock(&tree_->mu_);
+        if (pl) *pl = inserted;
+        return S_OK;
+    }
     HRESULT WINAPI addRule(BSTR bstrSelector, BSTR bstrStyle, LONG lIndex, LONG *plNewIndex) override
     {
         if (plNewIndex) {
@@ -12373,7 +12881,15 @@ public:
         }
         return S_OK;
     }
-    HRESULT WINAPI removeImport(LONG) override { return E_NOTIMPL; }
+    HRESULT WINAPI removeImport(LONG lIndex) override
+    {
+        if (lIndex < 0) return E_INVALIDARG;
+        pthread_mutex_lock(&tree_->mu_);
+        if ((size_t)lIndex >= imports_.size()) { pthread_mutex_unlock(&tree_->mu_); return E_INVALIDARG; }
+        imports_.erase(imports_.begin() + (ptrdiff_t)lIndex);
+        pthread_mutex_unlock(&tree_->mu_);
+        return S_OK;
+    }
     HRESULT WINAPI removeRule(LONG lIndex) override
     {
         if (!owner_ || lIndex < 0) return E_INVALIDARG;

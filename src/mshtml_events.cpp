@@ -24,6 +24,8 @@ bool tt_is_script_dispatch(const void *p);
 
 namespace tt_mshtml {
 
+HRESULT tt_mshtml_create_data_transfer(bool clipboard_backed, void **ppv);
+
 #define EV_GUID(name, d1, d2, d3, b0, b1, b2, b3, b4, b5, b6, b7) \
     static constexpr GUID name = { d1, d2, d3, { b0, b1, b2, b3, b4, b5, b6, b7 } }
 
@@ -347,6 +349,7 @@ struct EventData {
     tt::ComBox<tt::IUnknown> from_elem;
     tt::ComBox<tt::IUnknown> to_elem;
     tt::ComBox<tt::IUnknown> src_filter;
+    tt::ComBox<tt::IUnknown> data_transfer;
     tt::ComBox<tt::IUnknown> view;
     tt::ComBox<tt::IUnknown> related_target;
     tt::ComBox<tt::IUnknown> msg_source;
@@ -616,7 +619,36 @@ class HtmlEventObj final : public IHTMLEventObj_ev {
         HRESULT WINAPI get_screenY(LONG *p) override { return o_->get_screenY(p); }
         HRESULT WINAPI putref_srcFilter(IDispatch *v) override { EvSelfPin<HtmlEventObj> pin(o_); auto nb = box_from_guest(v); tt::ComBox<tt::IUnknown> ob; pthread_mutex_lock(&o_->d_->mu_); ob = std::move(o_->d_->src_filter); o_->d_->src_filter = std::move(nb); pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
         HRESULT WINAPI get_srcFilter(IDispatch **p) override { return o_->get_srcFilter(p); }
-        HRESULT WINAPI get_dataTransfer(void **p) override { if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER; *p = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI get_dataTransfer(void **p) override
+        {
+            if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
+            *p = nullptr;
+            std::u16string ty;
+            tt::ComBox<tt::IUnknown> cur;
+            pthread_mutex_lock(&o_->d_->mu_);
+            ty = tt_u16_ascii_lower(o_->d_->type);
+            cur = o_->d_->data_transfer;
+            pthread_mutex_unlock(&o_->d_->mu_);
+            if (cur) {
+                return qi_com_box_locked(o_->d_->mu_, o_->d_->data_transfer, IID_IUnknown, p);
+            }
+            bool is_cb = (ty == u"copy" || ty == u"cut" || ty == u"paste" ||
+                          ty == u"beforecopy" || ty == u"beforecut" || ty == u"beforepaste");
+            bool is_dnd = (ty == u"drag" || ty == u"dragstart" || ty == u"dragenter" ||
+                           ty == u"dragover" || ty == u"dragleave" || ty == u"drop" || ty == u"dragend");
+            if (!is_cb && !is_dnd) return S_OK;
+            void *raw = nullptr;
+            HRESULT hr = tt_mshtml_create_data_transfer(is_cb, &raw);
+            if (hr < 0 || !raw) return hr < 0 ? hr : E_OUTOFMEMORY;
+            auto *u = static_cast<tt::IUnknown *>(raw);
+            auto nb = tt::ComBox<tt::IUnknown>::retain(u);
+            u->Release();
+            if (!nb) return E_OUTOFMEMORY;
+            pthread_mutex_lock(&o_->d_->mu_);
+            if (!o_->d_->data_transfer) o_->d_->data_transfer = std::move(nb);
+            pthread_mutex_unlock(&o_->d_->mu_);
+            return qi_com_box_locked(o_->d_->mu_, o_->d_->data_transfer, IID_IUnknown, p);
+        }
     } ev2_{ this };
 
     struct Ev3Sub final : public IHTMLEventObj3_ev {

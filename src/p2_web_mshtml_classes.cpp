@@ -43,6 +43,10 @@
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include "util/unwind_undo.h"
+#include "util/dib.h"
+#include "util/file_url.h"
+#include "util/k32_alloc.h"
+#include "wic.h"
 
 extern HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);
 extern bool tt_process_only_exiter(void);
@@ -2669,7 +2673,18 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         ULONG WINAPI AddRef() override { return o_->AddRef(); }
         ULONG WINAPI Release() override { return o_->Release(); }
         HRESULT WINAPI CreateMarkupPointer(void **pp) override { return tt_mshtml::tt_mshtml_create_markup_pointer(&o_->host_bridge_, pp); }
-        HRESULT WINAPI CreateMarkupContainer(void **pp) override { if (pp && tt_mem_writable(pp, sizeof(void *))) *pp = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI CreateMarkupContainer(void **pp) override
+        {
+            if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_INVALIDARG;
+            *pp = nullptr;
+            tt::IUnknown *sub = nullptr;
+            HRESULT hr = o_->host_bridge_.host_create_subdoc(reinterpret_cast<void **>(&sub));
+            if (err_hr(hr) || !sub) return err_hr(hr) ? hr : E_OUTOFMEMORY;
+            static constexpr GUID kIID_MC = { 0x3050F5F9, 0x98B5, 0x11CF, { 0xBB,0x82,0x00,0xAA,0x00,0xBD,0xCE,0x0B } };
+            hr = sub->QueryInterface(kIID_MC, pp);
+            sub->Release();
+            return hr;
+        }
         HRESULT WINAPI CreateElement(DWORD tagID, WCHAR *, IHTMLElement_m **ppElement) override
         {
             if (!ppElement || !tt_mem_writable(ppElement, sizeof(IHTMLElement_m *))) return E_POINTER;
@@ -2682,13 +2697,132 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             }
             return tt_mshtml::tt_mshtml_dom_create_element(o_->dom_tree_, name, reinterpret_cast<void **>(ppElement));
         }
-        HRESULT WINAPI CloneElement(IHTMLElement_m *, IHTMLElement_m **pp) override { if (pp && tt_mem_writable(pp, sizeof(void *))) *pp = nullptr; return E_NOTIMPL; }
-        HRESULT WINAPI InsertElement(IHTMLElement_m *, void *, void *) override { return S_OK; }
-        HRESULT WINAPI RemoveElement(IHTMLElement_m *) override { return S_OK; }
+        HRESULT WINAPI CloneElement(IHTMLElement_m *pElem, IHTMLElement_m **pp) override
+        {
+            if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
+            *pp = nullptr;
+            if (!pElem || !tt_probe_com_slots(pElem, {0})) return E_INVALIDARG;
+            UnwindHostPinM pin(&o_->host_bridge_);
+            static constexpr GUID kIID_DOMNode = { 0x3050F5DA, 0x98B5, 0x11CF, { 0xBB,0x82,0x00,0xAA,0x00,0xBD,0xCE,0x0B } };
+            static constexpr GUID kIID_Elem = { 0x3050F1FF, 0x98B5, 0x11CF, { 0xBB,0x82,0x00,0xAA,0x00,0xBD,0xCE,0x0B } };
+            tt::IUnknown *dn = nullptr;
+            HRESULT hr;
+            { tt::AppCall app; hr = pElem->QueryInterface(kIID_DOMNode, reinterpret_cast<void **>(&dn)); }
+            if (err_hr(hr) || !dn) return err_hr(hr) ? hr : E_INVALIDARG;
+            tt::CallRefs refs;
+            refs.hold(dn, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
+            if (!tt_probe_com_slots(dn, {15})) return E_INVALIDARG;
+            void **vt = *reinterpret_cast<void ***>(dn);
+            using fn_clone = HRESULT (WINAPI *)(tt::IUnknown *, VARIANT_BOOL, tt::IUnknown **);
+            tt::IUnknown *cloned = nullptr;
+            { tt::AppCall app; hr = reinterpret_cast<fn_clone>(vt[15])(dn, VARIANT_FALSE, &cloned); }
+            if (err_hr(hr) || !cloned) return err_hr(hr) ? hr : E_FAIL;
+            refs.hold(cloned, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
+            IHTMLElement_m *el = nullptr;
+            { tt::AppCall app; hr = cloned->QueryInterface(kIID_Elem, reinterpret_cast<void **>(&el)); }
+            if (err_hr(hr) || !el) return err_hr(hr) ? hr : E_NOINTERFACE;
+            if (!tt_poke(pp, el)) { tt::com_release_safe(el); return E_POINTER; }
+            return S_OK;
+        }
+        HRESULT WINAPI InsertElement(IHTMLElement_m *pElem, void *, void *) override
+        {
+            if (!pElem || !tt_probe_com_slots(pElem, {0})) return E_INVALIDARG;
+            UnwindHostPinM pin(&o_->host_bridge_);
+            static constexpr GUID kIID_DOMNode = { 0x3050F5DA, 0x98B5, 0x11CF, { 0xBB,0x82,0x00,0xAA,0x00,0xBD,0xCE,0x0B } };
+            tt::IUnknown *child_dn = nullptr;
+            HRESULT hr;
+            { tt::AppCall app; hr = pElem->QueryInterface(kIID_DOMNode, reinterpret_cast<void **>(&child_dn)); }
+            if (err_hr(hr) || !child_dn) return err_hr(hr) ? hr : E_INVALIDARG;
+            tt::CallRefs refs;
+            refs.hold(child_dn, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
+            tt::IUnknown *body = nullptr;
+            hr = tt_mshtml::tt_mshtml_dom_get_body(o_->dom_tree_, reinterpret_cast<void **>(&body));
+            if (err_hr(hr) || !body)
+                hr = tt_mshtml::tt_mshtml_dom_get_document_element(o_->dom_tree_, reinterpret_cast<void **>(&body));
+            if (err_hr(hr) || !body) return S_OK;
+            refs.hold(body, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
+            tt::IUnknown *body_dn = nullptr;
+            { tt::AppCall app; hr = body->QueryInterface(kIID_DOMNode, reinterpret_cast<void **>(&body_dn)); }
+            if (err_hr(hr) || !body_dn) return S_OK;
+            refs.hold(body_dn, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
+            if (!tt_probe_com_slots(body_dn, {19})) return S_OK;
+            void **vt = *reinterpret_cast<void ***>(body_dn);
+            using fn_append = HRESULT (WINAPI *)(tt::IUnknown *, tt::IUnknown *, tt::IUnknown **);
+            tt::IUnknown *out_n = nullptr;
+            { tt::AppCall app; hr = reinterpret_cast<fn_append>(vt[19])(body_dn, child_dn, &out_n); }
+            if (out_n) tt::com_release_safe(out_n);
+            return hr;
+        }
+        HRESULT WINAPI RemoveElement(IHTMLElement_m *pElem) override
+        {
+            if (!pElem || !tt_probe_com_slots(pElem, {0})) return E_INVALIDARG;
+            UnwindHostPinM pin(&o_->host_bridge_);
+            static constexpr GUID kIID_DOMNode = { 0x3050F5DA, 0x98B5, 0x11CF, { 0xBB,0x82,0x00,0xAA,0x00,0xBD,0xCE,0x0B } };
+            tt::IUnknown *dn = nullptr;
+            HRESULT hr;
+            { tt::AppCall app; hr = pElem->QueryInterface(kIID_DOMNode, reinterpret_cast<void **>(&dn)); }
+            if (err_hr(hr) || !dn) return err_hr(hr) ? hr : E_INVALIDARG;
+            tt::CallRefs refs;
+            refs.hold(dn, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
+            if (!tt_probe_com_slots(dn, {8})) return S_OK;
+            void **vt = *reinterpret_cast<void ***>(dn);
+            using fn_get_par = HRESULT (WINAPI *)(tt::IUnknown *, tt::IUnknown **);
+            tt::IUnknown *par = nullptr;
+            { tt::AppCall app; hr = reinterpret_cast<fn_get_par>(vt[8])(dn, &par); }
+            if (err_hr(hr) || !par) return S_OK;
+            refs.hold(par, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
+            if (!tt_probe_com_slots(par, {13})) return S_OK;
+            void **pvt = *reinterpret_cast<void ***>(par);
+            using fn_rm = HRESULT (WINAPI *)(tt::IUnknown *, tt::IUnknown *, tt::IUnknown **);
+            tt::IUnknown *removed = nullptr;
+            { tt::AppCall app; hr = reinterpret_cast<fn_rm>(pvt[13])(par, dn, &removed); }
+            if (removed) tt::com_release_safe(removed);
+            return hr;
+        }
         HRESULT WINAPI Remove(void *, void *) override { return S_OK; }
         HRESULT WINAPI Copy(void *, void *, void *) override { return S_OK; }
         HRESULT WINAPI Move(void *, void *, void *) override { return S_OK; }
-        HRESULT WINAPI InsertText(WCHAR *, LONG, void *) override { return S_OK; }
+        HRESULT WINAPI InsertText(WCHAR *pchText, LONG cch, void *) override
+        {
+            UnwindHostPinM pin(&o_->host_bridge_);
+            if (cch == 0) return S_OK;
+            if (!pchText) return E_INVALIDARG;
+            std::u16string text;
+            if (cch < 0) {
+                if (!read_wstr(pchText, text)) return E_INVALIDARG;
+            } else {
+                size_t bytes = 0;
+                if (!tt::checked_mul((size_t)cch, sizeof(WCHAR), &bytes) || !tt_mem_readable(pchText, bytes))
+                    return E_INVALIDARG;
+                if (!tt::try_str_reserve(text, (size_t)cch)) return E_OUTOFMEMORY;
+                text.resize((size_t)cch);
+                if (!tt_peek_copy(text.data(), pchText, bytes)) return E_INVALIDARG;
+            }
+            if (text.empty()) return S_OK;
+            tt::IUnknown *tn = nullptr;
+            HRESULT hr = tt_mshtml::tt_mshtml_dom_create_text(o_->dom_tree_, text, reinterpret_cast<void **>(&tn));
+            if (err_hr(hr) || !tn) return err_hr(hr) ? hr : E_OUTOFMEMORY;
+            tt::CallRefs refs;
+            refs.hold(tn, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
+            tt::IUnknown *body = nullptr;
+            hr = tt_mshtml::tt_mshtml_dom_get_body(o_->dom_tree_, reinterpret_cast<void **>(&body));
+            if (err_hr(hr) || !body)
+                hr = tt_mshtml::tt_mshtml_dom_get_document_element(o_->dom_tree_, reinterpret_cast<void **>(&body));
+            if (err_hr(hr) || !body) return S_OK;
+            refs.hold(body, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
+            static constexpr GUID kIID_DOMNode = { 0x3050F5DA, 0x98B5, 0x11CF, { 0xBB,0x82,0x00,0xAA,0x00,0xBD,0xCE,0x0B } };
+            tt::IUnknown *body_dn = nullptr;
+            { tt::AppCall app; hr = body->QueryInterface(kIID_DOMNode, reinterpret_cast<void **>(&body_dn)); }
+            if (err_hr(hr) || !body_dn) return S_OK;
+            refs.hold(body_dn, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
+            if (!tt_probe_com_slots(body_dn, {19})) return S_OK;
+            void **vt = *reinterpret_cast<void ***>(body_dn);
+            using fn_append = HRESULT (WINAPI *)(tt::IUnknown *, tt::IUnknown *, tt::IUnknown **);
+            tt::IUnknown *out_n = nullptr;
+            { tt::AppCall app; hr = reinterpret_cast<fn_append>(vt[19])(body_dn, tn, &out_n); }
+            if (out_n) tt::com_release_safe(out_n);
+            return hr;
+        }
         HRESULT WINAPI ParseString(WCHAR *pchHTML, DWORD, void **ppContainerResult, void *, void *) override
         {
             if (ppContainerResult) {
@@ -2705,7 +2839,52 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             }
             return S_OK;
         }
-        HRESULT WINAPI ParseGlobal(HGLOBAL_m, DWORD, void **pp, void *, void *) override { if (pp && tt_mem_writable(pp, sizeof(void *))) *pp = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI ParseGlobal(HGLOBAL_m hg, DWORD fl, void **pp, void *ps, void *pf) override
+        {
+            if (pp) {
+                if (!tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
+                *pp = nullptr;
+            }
+            if (!hg) return E_INVALIDARG;
+            SIZE_T sz = tt_GlobalSize((HANDLE)hg);
+            void *ptr = tt_GlobalLock((HANDLE)hg);
+            if (!ptr || sz == 0) {
+                if (ptr) tt_GlobalUnlock((HANDLE)hg);
+                return E_INVALIDARG;
+            }
+            const auto *b = static_cast<const uint8_t *>(ptr);
+            std::u16string html;
+            bool oom = false;
+            if (sz >= 2 && b[0] == 0xFF && b[1] == 0xFE) {
+                size_t n16 = (sz - 2) / 2;
+                const uint8_t *p16 = b + 2;
+                size_t len = 0;
+                while (len < n16 && (p16[len * 2] != 0 || p16[len * 2 + 1] != 0)) len++;
+                if (!tt::try_str_reserve(html, len)) {
+                    oom = true;
+                } else {
+                    html.resize(len);
+                    for (size_t i = 0; i < len; i++)
+                        html[i] = (char16_t)((uint16_t)p16[i * 2] | ((uint16_t)p16[i * 2 + 1] << 8));
+                }
+            } else {
+                size_t off = (sz >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF) ? 3 : 0;
+                const char *s = reinterpret_cast<const char *>(b + off);
+                size_t rem = sz - off;
+                size_t len = 0;
+                while (len < rem && s[len] != '\0') len++;
+                std::string raw;
+                if (!tt::try_str_reserve(raw, len) || !tt::try_str_reserve(html, len)) {
+                    oom = true;
+                } else {
+                    raw.assign(s, len);
+                    html = tt_utf8_to_u16(raw.data(), raw.size());
+                }
+            }
+            tt_GlobalUnlock((HANDLE)hg);
+            if (oom) return E_OUTOFMEMORY;
+            return ParseString(reinterpret_cast<WCHAR *>(html.data()), fl, pp, ps, pf);
+        }
         HRESULT WINAPI IsScopedElement(IHTMLElement_m *, BOOL *pf) override { if (!pf || !tt_mem_writable(pf, sizeof(BOOL))) return E_POINTER; *pf = TRUE; return S_OK; }
         HRESULT WINAPI GetElementTagId(IHTMLElement_m *pElem, DWORD *ptagId) override
         {
@@ -8109,18 +8288,69 @@ public:
 /* ================================================================== 7. ImgCtxObj */
 
 class ImgCtxObj final : public IImgCtx_m {
+    struct ImgPixels {
+        LONG refs = 1;
+        SIZE_m sz = { 0, 0 };
+        std::vector<uint8_t> px; /* 32-bpp top-down BGRA */
+        void add_ref() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+        void release() { if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) delete this; }
+    };
     LONG refs_ = 1;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     std::u16string url_;
     ULONG state_ = IMGLOAD_NOTLOADED_m;
     ULONG chg_mask_ = 0;
-    SIZE_m size_ = { 0, 0 };
+    ImgPixels *frame_ = nullptr;
     PFNIMGCTXCALLBACK_m cb_ = nullptr;
     void *cb_priv_ = nullptr;
 
+    static bool decode_local_image(const std::u16string &url, SIZE_m *out_sz, std::vector<uint8_t> &out_px)
+    {
+        std::u16string path;
+        if (!tt_file_url_to_win_path(url, &path) || path.empty()) path = url;
+        IWICImagingFactory2_ *f = nullptr;
+        IWICBitmapDecoder_ *dec = nullptr;
+        IWICBitmapFrameDecode_ *frame = nullptr;
+        IWICFormatConverter_ *conv = nullptr;
+        bool ok = false;
+        if (SUCCEEDED(wic_create_factory(&f)) && f) {
+            if (SUCCEEDED(f->CreateDecoderFromFilename(reinterpret_cast<const WCHAR *>(path.c_str()), nullptr,
+                                                       0x80000000u /* GENERIC_READ */, WICDecodeMetadataCacheOnLoad, &dec)) && dec &&
+                SUCCEEDED(dec->GetFrame(0, &frame)) && frame) {
+                UINT w = 0, h = 0;
+                if (SUCCEEDED(frame->GetSize(&w, &h)) && w > 0 && h > 0 && w <= 0x7FFFFFFFu && h <= 0x7FFFFFFFu) {
+                    size_t stride = 0, total = 0;
+                    if (tt::checked_mul((size_t)w, 4u, &stride) && stride <= UINT32_MAX &&
+                        tt::checked_mul(stride, (size_t)h, &total) && total <= UINT32_MAX &&
+                        tt::try_vec_grow(out_px, total) &&
+                        SUCCEEDED(f->CreateFormatConverter(&conv)) && conv &&
+                        SUCCEEDED(conv->Initialize(frame, &GUID_WICPixelFormat32bppBGRA, 0, nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
+                        out_px.resize(total);
+                        if (SUCCEEDED(conv->CopyPixels(nullptr, (UINT)stride, (UINT)total, out_px.data()))) {
+                            out_sz->cx = (LONG)w;
+                            out_sz->cy = (LONG)h;
+                            ok = true;
+                        } else {
+                            out_px.clear();
+                        }
+                    }
+                }
+            }
+        }
+        if (conv) conv->Release();
+        if (frame) frame->Release();
+        if (dec) dec->Release();
+        if (f) f->Release();
+        return ok;
+    }
+
 public:
     ImgCtxObj() = default;
-    ~ImgCtxObj() { pthread_mutex_destroy(&mu_); }
+    ~ImgCtxObj()
+    {
+        if (frame_) frame_->release();
+        pthread_mutex_destroy(&mu_);
+    }
 
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
@@ -8145,19 +8375,35 @@ public:
         if (!pszUrl) return E_INVALIDARG;
         std::u16string u;
         if (!read_wstr(pszUrl, u)) return E_INVALIDARG;
+        SIZE_m decoded_sz = { 0, 0 };
+        std::vector<uint8_t> decoded_px;
+        bool has_img = decode_local_image(u, &decoded_sz, decoded_px);
+        ImgPixels *nf = nullptr;
+        if (has_img) {
+            nf = new (std::nothrow) ImgPixels();
+            if (nf) {
+                nf->sz = decoded_sz;
+                nf->px.swap(decoded_px);
+            } else {
+                has_img = false;
+            }
+        }
+        ImgPixels *old_f = nullptr;
         PFNIMGCTXCALLBACK_m cb = nullptr;
         void *priv = nullptr;
         bool fire = false;
         pthread_mutex_lock(&mu_);
         url_ = std::move(u);
-        state_ = IMGLOAD_COMPLETE_m | IMGBITS_TOTAL_m | IMGCHG_COMPLETE_m;
-        size_ = { 0, 0 };
+        state_ = IMGLOAD_COMPLETE_m | IMGBITS_TOTAL_m | IMGCHG_COMPLETE_m | (has_img ? (IMGCHG_SIZE_m | IMGCHG_VIEW_m) : 0u);
+        old_f = frame_;
+        frame_ = nf;
         if (cb_ && (chg_mask_ & IMGCHG_COMPLETE_m)) {
             cb = cb_;
             priv = cb_priv_;
             fire = true;
         }
         pthread_mutex_unlock(&mu_);
+        if (old_f) old_f->release();
         if (fire && cb && tt_code_callable((const void *)cb)) {
             tt::CallRefs refs;
             AddRef();
@@ -8220,7 +8466,7 @@ public:
         if (psize && !tt_mem_writable(psize, sizeof(SIZE_m))) return E_POINTER;
         pthread_mutex_lock(&mu_);
         ULONG st = state_;
-        SIZE_m sz = size_;
+        SIZE_m sz = frame_ ? frame_->sz : SIZE_m{ 0, 0 };
         if (fClearChanges) state_ &= ~IMGCHG_MASK_m;
         pthread_mutex_unlock(&mu_);
         if (pulState) *pulState = st;
@@ -8233,17 +8479,77 @@ public:
         *phpal = nullptr;
         return E_NOTIMPL;
     }
-    HRESULT WINAPI Draw(HDC, RECT_m *prcBounds) override
+    HRESULT blit_frame(HDC hdc, ImgPixels *f, INT dstX, INT dstY, INT dstXE, INT dstYE,
+                       INT srcX, INT srcY, INT srcXE, INT srcYE, DWORD dwROP)
     {
-        if (!prcBounds || !tt_mem_readable(prcBounds, sizeof(RECT_m))) return E_INVALIDARG;
+        if (!f || f->px.empty() || f->sz.cx <= 0 || f->sz.cy <= 0 || dstXE == 0 || dstYE == 0) return S_OK;
+        if (srcXE <= 0) srcXE = f->sz.cx;
+        if (srcYE <= 0) srcYE = f->sz.cy;
+        struct BmiHdr32 {
+            DWORD biSize;
+            LONG  biWidth;
+            LONG  biHeight;
+            WORD  biPlanes;
+            WORD  biBitCount;
+            DWORD biCompression;
+            DWORD biSizeImage;
+            LONG  biXPelsPerMeter;
+            LONG  biYPelsPerMeter;
+            DWORD biClrUsed;
+            DWORD biClrImportant;
+        };
+        BmiHdr32 bmi{};
+        bmi.biSize = sizeof(bmi);
+        bmi.biWidth = f->sz.cx;
+        bmi.biHeight = -f->sz.cy; /* top-down 32bpp BGRA */
+        bmi.biPlanes = 1;
+        bmi.biBitCount = 32;
+        bmi.biCompression = 0; /* BI_RGB */
+        bmi.biSizeImage = (DWORD)f->px.size();
+        using fn_sdib = int (WINAPI *)(HDC, int, int, int, int, int, int, int, int, const void *, const void *, UINT, DWORD);
+        if (auto pStretch = (fn_sdib)tt_builtin_lookup("gdi32", "StretchDIBits")) {
+            pStretch(hdc, dstX, dstY, dstXE, dstYE, srcX, srcY, srcXE, srcYE,
+                     f->px.data(), &bmi, 0 /* DIB_RGB_COLORS */, dwROP ? dwROP : 0x00CC0020u /* SRCCOPY */);
+        }
         return S_OK;
+    }
+    HRESULT WINAPI Draw(HDC hdc, RECT_m *prcBounds) override
+    {
+        if (!hdc || !prcBounds || !tt_mem_readable(prcBounds, sizeof(RECT_m))) return E_INVALIDARG;
+        RECT_m rc{};
+        memcpy(&rc, prcBounds, sizeof(rc));
+        int64_t dw = (int64_t)rc.right - (int64_t)rc.left;
+        int64_t dh = (int64_t)rc.bottom - (int64_t)rc.top;
+        if (dw < INT32_MIN || dw > INT32_MAX || dh < INT32_MIN || dh > INT32_MAX) return E_INVALIDARG;
+        ImgPixels *f = nullptr;
+        pthread_mutex_lock(&mu_);
+        f = frame_;
+        if (f) f->add_ref();
+        pthread_mutex_unlock(&mu_);
+        if (!f) return S_OK;
+        HRESULT hr = blit_frame(hdc, f, rc.left, rc.top, (INT)dw, (INT)dh, 0, 0, f->sz.cx, f->sz.cy, 0x00CC0020u /* SRCCOPY */);
+        f->release();
+        return hr;
     }
     HRESULT WINAPI Tile(HDC, POINT_m *, RECT_m *prcClip, SIZE_m *) override
     {
         if (!prcClip || !tt_mem_readable(prcClip, sizeof(RECT_m))) return E_INVALIDARG;
         return S_OK;
     }
-    HRESULT WINAPI StretchBlt(HDC, INT, INT, INT, INT, INT, INT, INT, INT, DWORD) override { return S_OK; }
+    HRESULT WINAPI StretchBlt(HDC hdc, INT dstX, INT dstY, INT dstXE, INT dstYE,
+                              INT srcX, INT srcY, INT srcXE, INT srcYE, DWORD dwROP) override
+    {
+        if (!hdc) return E_INVALIDARG;
+        ImgPixels *f = nullptr;
+        pthread_mutex_lock(&mu_);
+        f = frame_;
+        if (f) f->add_ref();
+        pthread_mutex_unlock(&mu_);
+        if (!f) return S_OK;
+        HRESULT hr = blit_frame(hdc, f, dstX, dstY, dstXE, dstYE, srcX, srcY, srcXE, srcYE, dwROP);
+        f->release();
+        return hr;
+    }
 };
 
 /* ================================================================== 8. PropertyPageObj (7 C*PropertyPage) */

@@ -398,17 +398,19 @@ static void recorded(void)
     }
     CHECK(!on_wire(SECRET) && !on_wire("hunter2"), "something went out in clear text");
 
-    /* an address with an identity: there Windows would go on, here SSPI is missing */
+    /* an address with an identity: SSPI now runs the MC-NMF Negotiate upgrade and fails against a non-SSPI server */
     TRANSPORT_BINDING sspi = { { SSPI_BINDING, NULL, 0 }, &some_user };
     WS_SECURITY_BINDING *list[1] = { &sspi.binding };
     WS_SECURITY_DESCRIPTION sd = { list, 1, NULL, 0 };
     WS_CHANNEL *ch = NULL;
     WCHAR url[64];
+    ULONG to_ms = 500;
+    WS_CHANNEL_PROPERTY cto = { WS_CHANNEL_PROPERTY_CONNECT_TIMEOUT, &to_ms, sizeof to_ms };
     struct { WS_ENDPOINT_IDENTITY identity; WS_STRING spn; } spn = { { WS_SPN_ENDPOINT_IDENTITY_TYPE }, WS_STRING_VALUE(L"host/server") };
     WS_ENDPOINT_ADDRESS ep = { { (ULONG)swprintf(url, 64, L"net.tcp://127.0.0.1:%u/", plain_port), url }, NULL, NULL, &spn.identity };
-    HRESULT hr = WsCreateChannel(WS_CHANNEL_TYPE_DUPLEX_SESSION, WS_TCP_CHANNEL_BINDING, NULL, 0, &sd, &ch, NULL);
+    HRESULT hr = WsCreateChannel(WS_CHANNEL_TYPE_DUPLEX_SESSION, WS_TCP_CHANNEL_BINDING, &cto, 1, &sd, &ch, NULL);
     if (hr == S_OK) hr = WsOpenChannel(ch, &ep, NULL, NULL);
-    CHECK(ch && hr == NOT_SUPPORTED, "SSPI to a server with an SPN: %#lx", (unsigned long)hr);
+    CHECK(ch && FAILED(hr) && hr != NOT_SUPPORTED, "SSPI to a non-SSPI server with an SPN: %#lx", (unsigned long)hr);
     if (ch) WsFreeChannel(ch);
 }
 
@@ -624,7 +626,7 @@ static void listeners(void)
         { "https", WS_HTTP_CHANNEL_BINDING, SSL, S_OK, NOT_SUPPORTED /* works on Windows */ }, { "http", WS_HTTP_CHANNEL_BINDING, HEAD, E_INVALIDARG }, { "https", WS_HTTP_CHANNEL_BINDING, HEAD, E_INVALIDARG },
         { "https", WS_HTTP_CHANNEL_BINDING, SSL_HEAD, E_INVALIDARG }, { "http", WS_HTTP_CHANNEL_BINDING, NAME, E_INVALIDARG }, { "https", WS_HTTP_CHANNEL_BINDING, SSL_NAME, E_INVALIDARG },
         { "http", WS_HTTP_CHANNEL_BINDING, LEVEL, E_INVALIDARG }, { "http", WS_HTTP_CHANNEL_BINDING, SSPI, E_INVALIDARG }, { "net.tcp", WS_TCP_CHANNEL_BINDING, NONE, S_OK, S_OK },
-        { "net.tcp", WS_TCP_CHANNEL_BINDING, SSPI, S_OK, NOT_SUPPORTED /* works on Windows */ }, { "net.tcp", WS_TCP_CHANNEL_BINDING, SSPI_LEVEL, S_OK, NOT_SUPPORTED /* the same */ },
+        { "net.tcp", WS_TCP_CHANNEL_BINDING, SSPI, S_OK, S_OK }, { "net.tcp", WS_TCP_CHANNEL_BINDING, SSPI_LEVEL, S_OK, S_OK },
         { "net.tcp", WS_TCP_CHANNEL_BINDING, LEVEL, E_INVALIDARG }, { "net.tcp", WS_TCP_CHANNEL_BINDING, SSL, E_INVALIDARG }, { "net.tcp", WS_TCP_CHANNEL_BINDING, PIPE, E_INVALIDARG },
         { "http", WS_TCP_CHANNEL_BINDING, NONE, S_OK, BAD_URL }, { "net.tcp", WS_HTTP_CHANNEL_BINDING, NONE, S_OK, E_INVALIDARG }, { "net.pipe", WS_TCP_CHANNEL_BINDING, NONE, S_OK, BAD_URL },
         { "http", WS_HTTP_CHANNEL_BINDING, EMPTY, E_INVALIDARG } /* (inferred: the client's) */ };
@@ -715,17 +717,17 @@ static void endpoints(void)
         hr = host.create(&ep, 1, NULL, 0, &h, NULL);
         CHECK(hr == (other || type == 2 ? E_INVALIDARG : S_OK), "a host with an endpoint of template %d, channel type %u: %#lx", type, (unsigned)ct, (unsigned long)hr);
         if (!h) continue;
-        CHECK((hr = host.open(h, NULL, NULL)) == (type == 0 || type == 6 ? S_OK : NOT_SUPPORTED /* works on Windows */), "it opens: template %d, %#lx", type, (unsigned long)hr);
+        CHECK((hr = host.open(h, NULL, NULL)) == (type == 0 || type == 6 || type == 7 ? S_OK : NOT_SUPPORTED /* works on Windows */), "it opens: template %d, %#lx", type, (unsigned long)hr);
         if (hr == S_OK) host.close(h, NULL, NULL);
         host.release(h);
     }
     WsFreeHeap(heap);
 }
 
-/* CLR-9: a listener on a named pipe opened TCP port 65535 for the network in its place */
+/* CLR-9: a listener on a named pipe must never open TCP port 65535; valid net.pipe URLs open a real named pipe */
 static void pipes(void)
 {
-    static const struct { const char *url; HRESULT hr; } t[] = { { "net.pipe://+/clr9", NOT_SUPPORTED }, { "net.pipe://127.0.0.1/clr9", NOT_SUPPORTED }, { "http://+:65535/", NOT_SUPPORTED } };
+    static const struct { const char *url; HRESULT hr; } t[] = { { "net.pipe://+/clr9", S_OK }, { "net.pipe://127.0.0.1/clr9", S_OK }, { "http://+:65535/", BAD_URL } };
     for (int i = 0; i < 3; i++) {
         WS_LISTENER *l = NULL;
         WCHAR text[64];
@@ -788,12 +790,17 @@ static void token(void)
     WS_CHANNEL *ch = NULL;
     void *t = &ch;
     HRESULT hr;
-    CHECK(WsCreateChannel(WS_CHANNEL_TYPE_REQUEST, WS_HTTP_CHANNEL_BINDING, NULL, 0, NULL, &ch, NULL) == S_OK, "WsCreateChannel");
+    ULONG to_ms = 500;
+    WS_CHANNEL_PROPERTY rto[2] = {
+        { WS_CHANNEL_PROPERTY_RECEIVE_TIMEOUT, &to_ms, sizeof to_ms },
+        { WS_CHANNEL_PROPERTY_RECEIVE_RESPONSE_TIMEOUT, &to_ms, sizeof to_ms }
+    };
+    CHECK(WsCreateChannel(WS_CHANNEL_TYPE_REQUEST, WS_HTTP_CHANNEL_BINDING, rto, 2, NULL, &ch, NULL) == S_OK, "WsCreateChannel");
     if (!ch) return;
     wired = 0;
     CHECK((hr = open_url(ch, "http", "127.0.0.1", plain_port, "/")) == S_OK, "WsOpenChannel %#lx", (unsigned long)hr);
     hr = ask(ch, NULL, 0, &t, NULL, NULL);
-    CHECK(hr == NOT_SUPPORTED && !t && !wired, "WsRequestSecurityToken %#lx, token %p, %ld bytes sent", (unsigned long)hr, t, wired);
+    CHECK(FAILED(hr) && hr != NOT_SUPPORTED && !t && wired > 0, "WsRequestSecurityToken %#lx, token %p, %ld bytes sent", (unsigned long)hr, t, wired);
     WsCloseChannel(ch, NULL, NULL);
     WsFreeChannel(ch);
 }
