@@ -1245,7 +1245,7 @@ static WINAPI int tt_connect(SOCKET h, const void *a, int len)
         int e = errno;
         if (ss.ss_family == AF_UNIX) e = tt_ws2_un_err_map(ss, e, false);
         if (e == EISCONN) complete_connecting(r.s);
-        else if (e != EALREADY && r.s->type == SOCK_STREAM && __atomic_load_n(&r.s->state, __ATOMIC_ACQUIRE) == ST_FRESH) {
+        else if (e != EALREADY && e != EADDRNOTAVAIL && r.s->type == SOCK_STREAM && __atomic_load_n(&r.s->state, __ATOMIC_ACQUIRE) == ST_FRESH) {
             pthread_mutex_lock(&r.s->m);
             r.s->connect_err = e;
             __atomic_store_n(&r.s->errs[4], errno_to_wsa(e), __ATOMIC_RELEASE);
@@ -2196,7 +2196,7 @@ static int getsockopt_impl(SOCKET h, int level, int opt, char *val, int *len)
         else if (host_int(hl, ho, &v)) return SOCKET_ERROR;
         if (ho == SO_TYPE && hl == SOL_SOCKET) v = r.s->type;
         if (hl == SOL_SOCKET && (ho == SO_RCVBUF || ho == SO_SNDBUF) && !emu_find(r.s, level, opt, &v))
-            v = is_udp(r.s) || (ho == SO_SNDBUF && r.s->type == SOCK_STREAM) ? 0x20000 : 65536;   /* Windows' defaults (Win11 26100: UDP both, TCP sends 128 KiB) */
+            v = (is_udp(r.s) || r.s->type == SOCK_STREAM) ? 0x20000 : 65536;   /* Windows' defaults (Win11 26100: TCP & UDP send/recv 128 KiB) */
         if (stream_tos(r.s, hl, ho)) emu_find(r.s, level, opt, &v);
         if (is_ttl_opt(level, opt)) {
             int sv = 0;

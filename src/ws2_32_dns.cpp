@@ -718,6 +718,7 @@ static WINAPI int tt_GetHostNameW(LPWSTR n, int len)
     int l = tt_utf8_to_utf16(b, -1, nullptr, 0);
     if (!n || len < l || !user_writable(n, (size_t)l * sizeof(WCHAR))) return fault();
     tt_utf8_to_utf16(b, -1, n, len);
+    set_wsa(0);
     return 0;
 }
 

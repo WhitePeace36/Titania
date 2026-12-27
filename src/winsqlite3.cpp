@@ -1903,8 +1903,8 @@ static bool format_sqlite_va(const char *fmt, void *va_ptr, tt::TryBuf &out)
         bool has_width = false;
         if (*p == '*') {
             int64_t w = static_cast<int64_t>(va.next_slot<int32_t>());
-            if (w < 0) { flag_minus = true; w = -w; }
-            width = std::min<int64_t>(w, INT_MAX);
+            if (w < 0) { flag_minus = true; w = (w >= -INT_MAX) ? -w : 0; }
+            width = w;
             has_width = true;
             ++p;
         } else {

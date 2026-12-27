@@ -1707,11 +1707,6 @@ static WINAPI __attribute__((no_stack_protector)) BOOL tt_DuplicateHandle(HANDLE
     return duplicate_handle_slow(sp, src, tp, dst, access, inherit, opts);
 }
 
-static inline bool is_pseudo_handle(HANDLE h)
-{
-    return h == (HANDLE)(LONG_PTR)-1 || h == (HANDLE)(LONG_PTR)-2 ||
-           h == (HANDLE)(LONG_PTR)-4 || h == (HANDLE)(LONG_PTR)-5 || h == (HANDLE)(LONG_PTR)-6;
-}
 static WINAPI __attribute__((noinline, cold)) BOOL get_handle_info_slow(HANDLE h, DWORD *f)
 {
     if (!f) { tt_set_last_nt_error((NTSTATUS)0xC0000008); return FALSE; }
@@ -1745,7 +1740,7 @@ static WINAPI __attribute__((no_stack_protector)) BOOL tt_GetHandleInformation(H
 }
 static WINAPI BOOL tt_SetHandleInformation(HANDLE h, DWORD m, DWORD f)
 {
-    if (is_pseudo_handle(h)) { tt_set_last_nt_error((NTSTATUS)0xC0000022 /* STATUS_ACCESS_DENIED */); return FALSE; }
+    if (h == (HANDLE)(LONG_PTR)-1 || h == (HANDLE)(LONG_PTR)-2) { tt_set_last_nt_error((NTSTATUS)0xC0000022 /* STATUS_ACCESS_DENIED */); return FALSE; }
     tt::Ref o = tt::handle(h, 0);
     if (!o) {
         if ((uintptr_t)h - 0x4E00u < 64u && tt_user_object_set_flags(h, (uint8_t)(m & 3u), (uint8_t)(f & 3u))) return TRUE;
@@ -7452,19 +7447,27 @@ static WINAPI DWORD tt_FlsAlloc(fls_cb_t cb)
 static constexpr ULONG_PTR FLS_CB_FREEING_ = ~(ULONG_PTR)1;
 /* The callbacks in progress of ending threads and deleted fibers (tls_lock): FlsFree waits for those of its slot (recorded,
  * q1440.fls.while_the_callback_runs.*; bug: a DLL unloaded right after its FlsFree was executed after its unmap) */
-struct fls_run { DWORD slot; uint64_t thread; };
+struct fls_run { DWORD slot; uint64_t thread; TEB_FLS_DATA_ *data; };
 static std::vector<fls_run> fls_runs;
 static uint32_t fls_runs_n, fls_waits;
 static pthread_cond_t fls_cond = PTHREAD_COND_INITIALIZER;
-static void fls_run_begin(DWORD slot)
+static void fls_run_begin(DWORD slot, TEB_FLS_DATA_ *data)
 {
-    fls_runs.push_back({ slot, tt_current()->serial });
+    fls_runs.push_back({ slot, tt_current()->serial, data });
     __atomic_store_n(&fls_runs_n, (uint32_t)fls_runs.size(), __ATOMIC_RELEASE);
 }
 static void fls_run_end(uint64_t thread, bool all)   /* the thread's newest, or all */
 {
     for (size_t k = fls_runs.size(); k--; )
-        if (fls_runs[k].thread == thread) { fls_runs.erase(fls_runs.begin() + (ptrdiff_t)k); if (!all) break; }
+        if (fls_runs[k].thread == thread) {
+            if (TEB_FLS_DATA_ *d = fls_runs[k].data) {
+                unsigned in_c = 0, c = fls_chunk_of(fls_runs[k].slot, &in_c);
+                if (void **dc = __atomic_load_n(&d->fls_data_chunks[c], __ATOMIC_ACQUIRE))
+                    __atomic_store_n(&dc[in_c + 1], (void *)NULL, __ATOMIC_RELEASE);
+            }
+            fls_runs.erase(fls_runs.begin() + (ptrdiff_t)k);
+            if (!all) break;
+        }
     __atomic_store_n(&fls_runs_n, (uint32_t)fls_runs.size(), __ATOMIC_RELEASE);
     if (fls_waits) pthread_cond_broadcast(&fls_cond);
 }
@@ -7543,6 +7546,9 @@ static WINAPI BOOL tt_FlsFree(DWORD i)
     pthread_mutex_lock(&fls_list_lock);
     for (FLS_LIST_ENTRY_ *e = g_fls_data.fls_list_head.Flink; e && e != &g_fls_data.fls_list_head; e = e->Flink) {
         TEB_FLS_DATA_ *d = (TEB_FLS_DATA_ *)e;
+        bool active = false;
+        for (const fls_run &r : fls_runs) if (r.slot == i && r.data == d) { active = true; break; }
+        if (active) continue;   /* callback already running on this block; fls_run_end clears slot & wakes fls_wait_runs */
         void **dc = __atomic_load_n(&d->fls_data_chunks[c], __ATOMIC_ACQUIRE);
         if (!dc) continue;
         void *v = __atomic_exchange_n(&dc[in_c + 1], (void *)NULL, __ATOMIC_ACQ_REL);
@@ -7671,12 +7677,15 @@ static void fls_run_callbacks(TEB_FLS_DATA_ *d)
         if (!dc) continue;
         FLS_INFO_CHUNK_ *ch = g_fls_data.fls_callback_chunks[c];
         for (unsigned j = c == 0, sz = fls_chunk_size(c); j < sz; j++) {
-            void *v = dc[j + 1];
+            void *v = __atomic_load_n(&dc[j + 1], __ATOMIC_ACQUIRE);
             if (!v) continue;
-            dc[j + 1] = NULL;
             void *cb = ch ? ch->callbacks[j].callback : NULL;
-            if (!cb || cb == (void *)~(ULONG_PTR)0 || cb == (void *)FLS_CB_FREEING_) continue;
-            fls_run_begin((0x10u << c) - 0x10u + j);
+            if (!cb || cb == (void *)~(ULONG_PTR)0 || cb == (void *)FLS_CB_FREEING_) {
+                __atomic_store_n(&dc[j + 1], (void *)NULL, __ATOMIC_RELEASE);
+                continue;
+            }
+            /* Win11 26100 (sweep120 S120-NSC-43): keep slot readable via FlsGetValue during cb, clear in fls_run_end */
+            fls_run_begin((0x10u << c) - 0x10u + j, d);
             pthread_mutex_unlock(&tls_lock);
             if (tt_code_callable(cb)) { tt::AppCall app; ((fls_cb_t)cb)(v); }   /* (at the process's end the loader lock is held: a fault it handles was fatal) */
             pthread_mutex_lock(&tls_lock);

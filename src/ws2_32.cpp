@@ -618,6 +618,12 @@ static bool any_addr(const sockaddr *a, socklen_t n)
     return (a->sa_family == AF_INET && n >= (socklen_t)sizeof(sockaddr_in) && !((const sockaddr_in *)a)->sin_addr.s_addr) ||
         (a->sa_family == AF_INET6 && n >= (socklen_t)sizeof(sockaddr_in6) && IN6_IS_ADDR_UNSPECIFIED(&((const sockaddr_in6 *)a)->sin6_addr));
 }
+/* Win11 26100 (sweep120 S120-NSC-01..04): TCP connect/ConnectEx to port 0 fails synchronously with WSAEADDRNOTAVAIL; UDP succeeds */
+static bool zero_port(const sockaddr *a, socklen_t n)
+{
+    return (a->sa_family == AF_INET && n >= (socklen_t)sizeof(sockaddr_in) && !((const sockaddr_in *)a)->sin_port) ||
+        (a->sa_family == AF_INET6 && n >= (socklen_t)sizeof(sockaddr_in6) && !((const sockaddr_in6 *)a)->sin6_port);
+}
 static void swap_fd_locked(tt_sock *s, int nfd);
 /* (s->m held) the connection ends here, as Windows does it: a reset for the peer, WSAECONNABORTED for every later call */
 void tt_ws2::abort_conn_locked(tt_sock *s, int fd)
@@ -655,6 +661,7 @@ int tt_ws2::host_connect(int fd, const sockaddr *a, socklen_t n)
  * and an explicit broadcast destination still needs it (bcast_denied; Wine sock.c test_broadcast). */
 int tt_ws2::sock_connect(tt_sock *s, int fd, const sockaddr *a, socklen_t n)
 {
+    if (s->type == SOCK_STREAM && zero_port(a, n)) { errno = EADDRNOTAVAIL; return -1; }
     if (s->family != AF_INET || s->type != SOCK_DGRAM) {
         int rc = host_connect(fd, a, n);
         /* a full AF_UNIX backlog fails at once, blocking or not (Win11 26100 sweep115: WSAENOBUFS). EAGAIN would tell the

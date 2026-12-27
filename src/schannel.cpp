@@ -3601,7 +3601,9 @@ static WINAPI SECURITY_STATUS tt_AcquireCredentialsHandleW(const WCHAR *principa
         if (!r) return SEC_E_INVALID_PARAMETER;
         if (r == 2) return SEC_E_SECPKG_NOT_FOUND;
     }
-    return acquire(pname, use, auth, cred, expiry);
+    SECURITY_STATUS st = acquire(pname, use, auth, cred, expiry);
+    if (st >= 0) tt_set_last_error(0);
+    return st;
 }
 static WINAPI SECURITY_STATUS tt_AcquireCredentialsHandleA(const char *principal, const char *package, ULONG use, void *logon, void *auth, void *fn, void *arg, SecHandle *cred, int64_t *expiry)
 {
@@ -3612,7 +3614,9 @@ static WINAPI SECURITY_STATUS tt_AcquireCredentialsHandleA(const char *principal
         if (!r) return SEC_E_INVALID_PARAMETER;
         if (r == 2) return SEC_E_SECPKG_NOT_FOUND;
     }
-    return acquire(pname, use, auth, cred, expiry);
+    SECURITY_STATUS st = acquire(pname, use, auth, cred, expiry);
+    if (st >= 0) tt_set_last_error(0);
+    return st;
 }
 static WINAPI SECURITY_STATUS tt_FreeCredentialsHandle(SecHandle *h)
 {
@@ -3706,6 +3710,7 @@ static SECURITY_STATUS traced_initialize(SecHandle *cred, SecHandle *ctx, const 
                      tout ? tout->cbBuffer : 0, outcap, (out && tt_mem_readable(out, sizeof *out)) ? out->cBuffers : 0, (unsigned)st, extra);
         }
     }
+    if (st >= 0) tt_set_last_error(0);
     return st;
 }
 /* What Windows 11 26100 raises for, with all three packages alike (sweep142 q1440.sspi_*.InitializeSecurityContextW.*), before anything

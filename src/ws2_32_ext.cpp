@@ -127,9 +127,9 @@ static WINAPI BOOL tt_ConnectEx(SOCKET h, const void *name, int namelen, void *s
     /* NETST-14: after DisconnectEx(TF_REUSE_SOCKET) rebind_connector binds the new fd to the old local port;
      * Linux briefly refuses connect to the same peer with EADDRNOTAVAIL while the old 4-tuple settles. */
     if (rc < 0 && errno == EADDRNOTAVAIL && r.s->ex_connector && (ss.ss_family == AF_INET || ss.ss_family == AF_INET6)) {
-        bool is_any = (ss.ss_family == AF_INET && !((const sockaddr_in *)&ss)->sin_addr.s_addr) ||
-                      (ss.ss_family == AF_INET6 && IN6_IS_ADDR_UNSPECIFIED(&((const sockaddr_in6 *)&ss)->sin6_addr));
-        for (int tries = 0; !is_any && tries < 80 && rc < 0 && errno == EADDRNOTAVAIL && !__atomic_load_n(&r.s->closed, __ATOMIC_ACQUIRE); tries++) {
+        bool is_bad_dest = (ss.ss_family == AF_INET && (!((const sockaddr_in *)&ss)->sin_addr.s_addr || !((const sockaddr_in *)&ss)->sin_port)) ||
+                           (ss.ss_family == AF_INET6 && (IN6_IS_ADDR_UNSPECIFIED(&((const sockaddr_in6 *)&ss)->sin6_addr) || !((const sockaddr_in6 *)&ss)->sin6_port));
+        for (int tries = 0; !is_bad_dest && tries < 80 && rc < 0 && errno == EADDRNOTAVAIL && !__atomic_load_n(&r.s->closed, __ATOMIC_ACQUIRE); tries++) {
             usleep(1000);
             rc = sock_connect(r.s, r.fd, (sockaddr *)&ss, n);
         }
@@ -860,7 +860,7 @@ static WINAPI int tt_WSAEventSelect(SOCKET h, HANDLE ev, LONG mask)
     update_interest(s);
     pthread_mutex_unlock(&s->m);
     if (old) tt_object_release(old);
-    return 0;
+    return wsa_ok(0);
 }
 /* WSAAsyncSelect: the WSAEventSelect machinery with messages instead of an event. A new selection
  * (also of the other kind) replaces the old one and starts over: whatever is ready now (data, a
@@ -899,7 +899,7 @@ static WINAPI int tt_WSAAsyncSelect(SOCKET h, HWND hwnd, UINT msg, LONG mask)
     update_interest(s);
     pthread_mutex_unlock(&s->m);
     if (old) tt_object_release(old);
-    return 0;
+    return wsa_ok(0);
 }
 static WINAPI int tt_WSAEnumNetworkEvents(SOCKET h, HANDLE ev, WSANETWORKEVENTS_ *ne)
 {
